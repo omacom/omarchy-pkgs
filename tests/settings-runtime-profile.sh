@@ -95,6 +95,8 @@ x86_backup=(
   etc/systemd/zram-generator.conf
 )
 keyboard_unit=default/systemd/user/omarchy-brightness-keyboard-auto.service
+framework_unit=default/systemd/user/omarchy-framework16-speaker-levels.service
+framework_mixer=default/wireplumber/wireplumber.conf.d/framework16-ai300-soft-mixer.conf
 nvpcr_dropins=(
   default/systemd/system/systemd-tpm2-setup-early.service.d/10-omarchy-nvpcr.conf
   default/systemd/system/systemd-pcrproduct.service.d/10-omarchy-nvpcr.conf
@@ -149,8 +151,17 @@ in_list() {
 fixtures=$BUILD_ROOT/tests/fixtures/settings-boot
 make_source "$scratch/legacy"
 cp "$fixtures/omarchy_hooks-v4.0.4.conf" "$scratch/legacy/etc/mkinitcpio.conf.d/omarchy_hooks.conf"
-make_source "$scratch/profile" default/settings-runtime-profile "$keyboard_unit" "${nvpcr_dropins[@]}" "$camera_dropin" "$soundwire_dropin"
+make_source "$scratch/profile" default/settings-runtime-profile "$keyboard_unit" "$framework_unit" "$framework_mixer" "${nvpcr_dropins[@]}" "$camera_dropin" "$soundwire_dropin"
 cp "$fixtures"/omarchy-13362/*.conf "$scratch/profile/etc/mkinitcpio.conf.d/"
+printf '[Service]\nExecStart=/usr/bin/omarchy-apply-framework16-speaker-levels\n' >"$scratch/profile/$framework_unit"
+
+# Pair the real settings package output with the minimal runtime archive that
+# the checker needs; no initializer is executed or installed on the host.
+initializer=omarchy-apply-framework16-speaker-levels
+install -Dm755 /dev/null "$scratch/runtime/usr/bin/$initializer"
+mkdir -p "$scratch/runtime/usr/share/omarchy/bin"
+ln -s "/usr/bin/$initializer" "$scratch/runtime/usr/share/omarchy/bin/$initializer"
+tar -cf "$scratch/runtime.tar" -C "$scratch/runtime" .
 
 for recipe in omarchy-settings omarchy-settings-dev; do
   rm -rf "${scratch:?}"/legacy-* "${scratch:?}"/profile-*
@@ -189,6 +200,8 @@ for recipe in omarchy-settings omarchy-settings-dev; do
     fail 'a source without the WirePlumber camera drop-in ships none'
   ! in_list "usr/lib/${soundwire_dropin#default/}" "$scratch/legacy-x86_64.files" ||
     fail 'a source without the WirePlumber SoundWire drop-in ships none'
+  ! in_list usr/lib/systemd/user/omarchy-framework16-speaker-levels.service "$scratch/legacy-x86_64.files" ||
+    fail 'a source without the Framework speaker unit ships none'
   echo "PASS: $recipe: an older source keeps its per-architecture package"
 
   # A runtime-profile source ships the same tree and metadata on both.
@@ -229,12 +242,32 @@ for recipe in omarchy-settings omarchy-settings-dev; do
   soundwire_installed=$scratch/profile-aarch64/usr/lib/${soundwire_dropin#default/}
   cmp -s "$scratch/profile/$soundwire_dropin" "$soundwire_installed" && [[ $(stat -c %a "$soundwire_installed") == 644 ]] ||
     fail 'the WirePlumber SoundWire drop-in ships as it is, mode 644, when the source has it'
+  cmp -s "$scratch/profile/$framework_unit" "$scratch/profile-x86_64/usr/lib/systemd/user/omarchy-framework16-speaker-levels.service" ||
+    fail 'Framework speaker setup can enable the package-owned unit'
+  [[ $(stat -c '%a' "$scratch/profile-x86_64/usr/lib/systemd/user/omarchy-framework16-speaker-levels.service") == 644 ]] ||
+    fail 'the Framework speaker unit ships with normal unit permissions'
   comm -13 "$scratch/legacy-x86_64.files" "$scratch/profile-x86_64.files" >"$scratch/added"
   for conf in 00-omarchy-hooks.conf omarchy_hooks.conf; do
     cmp -s "$fixtures/omarchy-13362/$conf" "$scratch/profile-aarch64/etc/mkinitcpio.conf.d/$conf" ||
       fail "runtime-profile source ships its $conf as it is on aarch64"
   done
-  [[ $(cat "$scratch/added") == "$(printf '%s\n' usr/lib/systemd/user/omarchy-brightness-keyboard-auto.service usr/share/omarchy/default/settings-runtime-profile "usr/share/omarchy/$keyboard_unit" etc/mkinitcpio.conf.d/00-omarchy-hooks.conf "${nvpcr_dropins[@]/#default/usr/lib}" "${nvpcr_dropins[@]/#/usr/share/omarchy/}" "usr/lib/${camera_dropin#default/}" "usr/share/omarchy/$camera_dropin" "usr/lib/${soundwire_dropin#default/}" "usr/share/omarchy/$soundwire_dropin" | sort)" ]] ||
+  [[ $(cat "$scratch/added") == "$(printf '%s\n' usr/lib/systemd/user/omarchy-brightness-keyboard-auto.service usr/lib/systemd/user/omarchy-framework16-speaker-levels.service usr/share/omarchy/default/settings-runtime-profile "usr/share/omarchy/$keyboard_unit" "usr/share/omarchy/$framework_unit" "usr/share/omarchy/$framework_mixer" etc/mkinitcpio.conf.d/00-omarchy-hooks.conf "${nvpcr_dropins[@]/#default/usr/lib}" "${nvpcr_dropins[@]/#/usr/share/omarchy/}" "usr/lib/${camera_dropin#default/}" "usr/share/omarchy/$camera_dropin" "usr/lib/${soundwire_dropin#default/}" "usr/share/omarchy/$soundwire_dropin" | sort)" ]] ||
     fail 'x86_64 gains only the new source files from a runtime-profile source' "$(cat "$scratch/added")"
+  tar -cf "$scratch/settings.tar" -C "$scratch/profile-x86_64" .
+  "$BUILD_ROOT/tests/framework16-speaker-artifacts.sh" "$scratch/settings.tar" "$scratch/runtime.tar"
   echo "PASS: $recipe: a runtime-profile source ships the full set on aarch64"
 done
+
+rm "$scratch/profile-x86_64/usr/lib/systemd/user/${framework_unit##*/}"
+tar -cf "$scratch/missing-unit.tar" -C "$scratch/profile-x86_64" .
+if "$BUILD_ROOT/tests/framework16-speaker-artifacts.sh" "$scratch/missing-unit.tar" "$scratch/runtime.tar" >"$scratch/missing-unit.log" 2>&1; then
+  fail 'the artifact checker accepts a settings archive without its vendor unit'
+fi
+grep -Fxq 'FAIL: settings package has no vendor speaker unit' "$scratch/missing-unit.log" || fail 'missing vendor unit is rejected for the intended reason'
+rm "$scratch/runtime/usr/bin/$initializer"
+tar -cf "$scratch/missing-initializer.tar" -C "$scratch/runtime" .
+if "$BUILD_ROOT/tests/framework16-speaker-artifacts.sh" "$scratch/settings.tar" "$scratch/missing-initializer.tar" >"$scratch/missing-initializer.log" 2>&1; then
+  fail 'the artifact checker accepts a runtime archive without its initializer'
+fi
+grep -Fxq 'FAIL: runtime package does not ship the executable named by ExecStart' "$scratch/missing-initializer.log" || fail 'missing initializer is rejected for the intended reason'
+echo 'PASS: artifact checker rejects missing package dependencies'
