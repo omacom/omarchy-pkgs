@@ -1,0 +1,143 @@
+#!/usr/bin/python3 -I
+"""speakerguardd-legacy-gate: whether Omarchy's older speaker protection
+daemons start on this Mac.
+
+    speakerguardd-legacy-gate [--dt DIR] [--setting FILE] [--wait S]
+
+Omarchy ships two speaker stacks. The older daemons (speakersafetyd,
+speakerguardd 0.1, speakerguardd-k114) are the default; speakerguardd v2 is a
+per-Mac opt-in (aurora-speaker-upgrade). Upstream's gate no longer answers for
+the older daemons: where Aurora ships, v2 is the only stack, and
+`speakerguardd-gate legacy` is a constant no. This program is that answer
+here: the ExecCondition of the older daemons' units (the package's drop-in)
+and the gate omarchy-mac's speaker-protection-select runs before it selects
+"Speaker Volume Unlock". Upstream's gate stays as upstream ships it.
+
+The kernel and the upgrade's persistent switch decide, never v2's records of
+the moment: provisioning and the silent switch test run after boot, and an
+answer that followed them would race them.
+
+- a kernel without the v2 interface ("Speaker Protection" absent): the older
+  daemons start, switched or not. v2 cannot run there.
+- a kernel that serves only v2: they never start. They have nothing to own;
+  v2 holds the speakers, or the kernel's own limit does.
+- a kernel that serves both ("Speaker Protection Interface"): they start
+  until aurora-speaker-upgrade switches this Mac (their switch file says
+  "v2"), and never after. A switched Mac is v2's or the kernel's: when v2
+  cannot run on a boot, nothing runs and the kernel's own limit holds the
+  speakers. Going back is stopping speakerguardd-v2, removing that file
+  (upstream's --revert is gone) and rebooting.
+- not an Apple Silicon Mac: they start, as before this package.
+- an Apple Silicon Mac with no speaker card in the wait, or one whose
+  controls could not be read: the same as above by its switch, except that a
+  switched Mac does not start them without an answer: never beside a v2 that
+  may run.
+
+Exit 0: start the unit. Exit 1: skip it (systemd logs the condition). This
+program exits 0 or 1 only: any failure is one of them, never a status systemd
+would take for a failed unit. The reason goes to stderr, so the journal says
+why.
+
+The kernel's interface and the upgrade's switch are read with
+speakerguardd-gate's own functions from this directory: one card lookup and
+one control probe for both stacks.
+"""
+import argparse
+import importlib.machinery
+import importlib.util
+import os
+import sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+GATE = os.path.join(HERE, "speakerguardd-gate")
+DT = "/proc/device-tree"
+SETTING = "/var/lib/aurora-speaker-upgrade/interface"
+SWITCHED = "v2"
+
+
+def log(*a):
+    print("speakerguardd-legacy-gate:", *a, file=sys.stderr, flush=True)
+
+
+def load_gate(path):
+    """speakerguardd-gate as a module, for board_of, kernel_interface and
+    upgrade_setting."""
+    loader = importlib.machinery.SourceFileLoader("speakerguardd_gate", str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    gate = importlib.util.module_from_spec(spec)
+    loader.exec_module(gate)
+    return gate
+
+
+def look(path, wait, dt, setting_path):
+    """(Apple Silicon Mac, interface, card, switched, error): what the gate's
+    own functions say; switched is None when the gate could not be loaded or
+    the switch could not be read, and the question cannot be answered."""
+    dt, setting_path = str(dt), str(setting_path)
+    try:
+        gate = load_gate(path)
+        setting = gate.upgrade_setting(setting_path)
+    except Exception as e:  # noqa: BLE001 - unanswerable below
+        return None, None, None, None, f"{type(e).__name__}: {e}"
+    if setting == "unreadable":
+        return None, None, None, None, (f"cannot read the upgrade's switch {setting_path} as uid {os.geteuid()} "
+                                        "(the gate must run as root, ExecCondition=+...)")
+    on = setting == SWITCHED
+    try:
+        if gate.board_of(dt) is None:
+            return False, None, None, on, ""
+        iface, card = gate.kernel_interface(wait, dt=dt)
+        return True, iface, card, on, ""
+    except Exception as e:  # noqa: BLE001 - answered below, like a card that cannot be read
+        return None, None, None, on, f"{type(e).__name__}: {e}"
+
+
+def decide(apple, iface, card, on, error=""):
+    """(start the older daemons, reason)."""
+    if apple is False:
+        return True, "no Apple device tree: not an Apple Silicon Mac, the older daemons start as before"
+    if iface == "v2":
+        return False, f"the kernel serves only the v2 interface on {card}: the older daemons have nothing to own"
+    if iface == "dual":
+        if on:
+            return False, (f"the kernel serves both interfaces on {card} and aurora-speaker-upgrade switched this "
+                           "Mac to v2: speakerguardd v2 protects the speakers, or the kernel's own limit does")
+        return True, (f"the kernel serves both interfaces on {card} and aurora-speaker-upgrade has not switched "
+                      "this Mac: the older daemons protect the speakers")
+    if iface == "legacy":
+        return True, f"the kernel has no v2 interface on {card}: the older daemons protect the speakers"
+    # No usable answer from the speaker card.
+    if on:
+        why = "no speaker card in the wait" if card is None else f"the controls of speaker card {card} could not be read"
+        return False, (f"switched to v2, and {why}: the older daemons do not start without an answer from the "
+                       "kernel; speakerguardd v2 protects the speakers, or the kernel's own limit does")
+    if card is not None:
+        return True, (f"not switched, and the controls of speaker card {card} could not be read: the older daemons "
+                      "protect the speakers")
+    if error:
+        return True, (f"not switched, and the kernel's speaker interface could not be read ({error}): the older "
+                      "daemons start, as before speakerguardd-v2")
+    return True, "no speaker card in the wait: the older daemons start and decide for themselves"
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="speakerguardd-legacy-gate")
+    ap.add_argument("--dt", default=DT)
+    ap.add_argument("--setting", default=SETTING, help="the upgrade's persistent interface choice")
+    ap.add_argument("--wait", type=float, default=15.0, help="seconds to wait for the speaker card")
+    ap.add_argument("--gate", default=GATE, help=argparse.SUPPRESS)
+    args = ap.parse_args(argv)
+    try:
+        apple, iface, card, on, error = look(args.gate, args.wait, args.dt, args.setting)
+        if on is None:
+            start, why = False, (f"{error}: the older daemons do not start beside a v2 that may run")
+        else:
+            start, why = decide(apple, iface, card, on, error)
+    except Exception as e:  # noqa: BLE001 - exit 1 only, whatever went wrong
+        start, why = False, f"the gate failed ({type(e).__name__}: {e}): the older daemons do not start beside a v2 that may run"
+    log(("starting the older daemons: " if start else "not starting the older daemons: ") + why)
+    return 0 if start else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
