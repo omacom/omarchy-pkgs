@@ -19,6 +19,11 @@ The package contains no Microsoft or Qualcomm firmware; `microsoft-surface-lapto
     ```
 
   UPower and the bar's battery tooltip still show 0 cycles, because they read the kernel. Fixing that there takes a change in both `qcom_battmgr` and the Surface drivers: a power-supply extension can't supply a property the battery already has.
+- **Sound card profiles at login** (`surface-laptop-7-audio-profiles.service`, a user service). The sound card appears about ten seconds into boot, and WirePlumber, started at login half a second later, sometimes looks at it before it can be opened; it does not look again. The card is then left with only "Off" and "Pro Audio" (no speakers, no internal microphone), or with one profile that lacks the headphone and one DisplayPort output, until WirePlumber is restarted. The service runs once after WirePlumber starts:
+  - It waits, up to 30 seconds, until the card's use-case configuration (UCM) opens, then compares the devices UCM defines (`alsaucm list _devices/HiFi`) with the devices named in the profiles WirePlumber offers (`pw-dump`).
+  - If one is missing it restarts WirePlumber and looks again, at most twice. A login that went well costs those two commands and no restart.
+  - A restart cuts audio and camera streams for a moment, a few seconds after login.
+  - If the card is still short after two restarts the service fails, and `systemctl --user status surface-laptop-7-audio-profiles` names the missing devices. A UCM configuration that defines a device WirePlumber can never offer would do that at every login: `systemctl --user mask surface-laptop-7-audio-profiles.service` turns the check off.
 - **Front camera as a webcam.** The front camera (OmniVision OV02C10) is a raw sensor that only libcamera can run, through its simple pipeline and software ISP. Apps that read only V4L2 cameras, such as Monologue and anything built on Qt Multimedia's FFmpeg backend, found no camera. As Omarchy's IPU7 camera does with icamerasrc, the package relays it to a regular V4L2 device:
   - `V4L2LOOPBACK-MODULE` provides the `v4l2loopback` kernel module: the prebuilt, kernel-signed `linux-omarchy-v4l2loopback` on `linux-omarchy` (so it loads under Secure Boot without DKMS), or `v4l2loopback-dkms` on other kernels.
   - `v4l2loopback` creates `/dev/video50`, "Front Camera" (`/usr/lib/modprobe.d/surface-laptop-7-camera.conf`).
@@ -37,11 +42,12 @@ The package contains no Microsoft or Qualcomm firmware; `microsoft-surface-lapto
     Measured on a 13.8": 12 of 12 quick camera on/off cycles with 1-3 s gaps got frames, against a failure after five to eight before. Opening the camera during a restart works. A forced allocation failure was recovered within the same open. It survives a restart and a deep suspend. Idle, it uses about 0.1 s of CPU a minute.
 - **Camera pickers**: a WirePlumber rule that leaves "Front Camera" as the only camera. It hides the monochrome infrared sensor (ST VD55G0, 15"), the front camera's own libcamera entry, which the relay owns, and the camera subsystem's 16 raw `qcom-camss` nodes (bus path `platform-acb7000.isp`), none of them a usable camera. The libcamera rules name the sensors by their device tree paths, so they do nothing on a tree without them.
 
-The battery timer and its service check for the `microsoft,romulus13` or `microsoft,romulus15` device tree and do nothing elsewhere. Tested on a 13.8": 69 cycles, 94% health, same placeholder battery data as the 15".
+The battery timer and its service check for the `microsoft,romulus13` or `microsoft,romulus15` device tree and do nothing elsewhere. The sound card check looks for `microsoft,romulus15` only: the 13.8" has the same sound card, but the check hasn't been tested there. Tested on a 13.8": 69 cycles, 94% health, same placeholder battery data as the 15".
 
 ## Retirement
 
 - Battery: drop once the kernel's battery reports the pack's cycle count and identity.
+- Sound card profiles: drop once WirePlumber or the kernel no longer lets the card be probed before it can be opened.
 - Camera guard: drop once libcamera 0.8.0 is in the repositories; it stands down by itself where 0.8.0 is installed. 0.8.0 fixes both faults: `a00a4ca2` "debayer_egl: Avoid EGL context leaks" and `0f045015`, which skips stop when the ISP worker has not started.
 - Camera relay: drop once the apps Omarchy ships read cameras through PipeWire or libcamera. Drop the digital gain once libcamera's simple pipeline uses it, or lengthens frames, and the tuning file once libcamera ships one for the OV02C10.
 - Camera pickers: keep while the laptop's tree describes the infrared sensor, and while the relay owns the front camera.
