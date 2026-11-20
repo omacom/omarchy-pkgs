@@ -2,8 +2,11 @@
 # Run as root in a disposable Arch/Omarchy builder container, never on the host.
 # Usage: tests/markov-bin-install.sh <markov-bin package> [old markov package]
 set -euo pipefail
-package=${1:?package required}
+package=$(realpath -e -- "${1:?package required}")
 old=${2:-}
+if [[ -n $old ]]; then
+  old=$(realpath -e -- "$old")
+fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 chown builder:builder "$work"
