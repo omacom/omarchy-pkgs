@@ -72,6 +72,15 @@ void test_gamepad_classification() {
   set_bit(prop, INPUT_PROP_ACCELEROMETER);
   CHECK(!is_gamepad_caps(ev, key, abs, prop));
 
+  // Drawing tablets whose ExpressKeys alias BTN_GAMEPAD must be rejected.
+  prop.fill(0);
+  set_bit(key, BTN_STYLUS);
+  CHECK(!is_gamepad_caps(ev, key, abs, prop));
+  key.fill(0);
+  set_bit(key, BTN_SOUTH);
+  set_bit(key, BTN_TOOL_PEN);
+  CHECK(!is_gamepad_caps(ev, key, abs, prop));
+
   // Standalone left Joy-Con (BTN_THUMBL + BTN_DPAD_UP + ABS_X/Y, no BTN_SOUTH).
   ev.fill(0);
   key.fill(0);
@@ -196,6 +205,46 @@ void test_axis_deadzone_and_steam_controller_hats() {
   ev.value = 25000;
   CHECK(is_activity_event(ev, unseeded));
   CHECK(unseeded.has_displaced());
+
+  // DualSense / DS4 unsigned stick range (0..255, neutral at 128) must NOT be
+  // marked displaced at rest, must detect deflection in both directions, and
+  // must keep triggers (ABS_Z 0..255) resting at 0.
+  AxisTracker ps;
+  ps.seed_axis(ABS_X, AxisRange{0, 255, 0}, 128);
+  ps.seed_axis(ABS_Y, AxisRange{0, 255, 0}, 255);  // held during hotplug
+  ps.seed_axis(ABS_Z, AxisRange{0, 255, 0}, 0);    // trigger at rest
+  CHECK(ps.has_displaced());  // from ABS_Y held at 255
+  ev.code = ABS_Y;
+  ev.value = 128;  // release held Y back to center
+  CHECK(is_activity_event(ev, ps));
+  CHECK(!ps.has_displaced());  // ABS_X at 128 and ABS_Z at 0 are at rest!
+
+  ev.code = ABS_X;
+  ev.value = 132;  // tiny drift around 128
+  CHECK(!is_activity_event(ev, ps));
+  CHECK(!ps.has_displaced());
+  ev.value = 230;  // deliberate push right
+  CHECK(is_activity_event(ev, ps));
+  CHECK(ps.has_displaced());
+  ev.value = 128;  // return to center
+  CHECK(is_activity_event(ev, ps));
+  CHECK(!ps.has_displaced());
+  ev.value = 0;  // deliberate push full left
+  CHECK(is_activity_event(ev, ps));
+  CHECK(ps.has_displaced());
+  ev.value = 128;  // return to center
+  CHECK(is_activity_event(ev, ps));
+  CHECK(!ps.has_displaced());
+
+  ev.code = ABS_Z;
+  ev.value = 10;  // trigger noise near 0
+  CHECK(!is_activity_event(ev, ps));
+  ev.value = 150;  // deliberate trigger pull
+  CHECK(is_activity_event(ev, ps));
+  CHECK(ps.has_displaced());
+  ev.value = 0;
+  CHECK(is_activity_event(ev, ps));
+  CHECK(!ps.has_displaced());
 }
 
 void test_device_input_state_guide_and_syn_dropped() {
@@ -240,6 +289,57 @@ void test_device_input_state_guide_and_syn_dropped() {
   ev.code = BTN_MODE;
   ev.value = 0;
   CHECK(!state.on_event(ev, 10300).launch_guide);
+
+  // Reverse-order chord (South already held before Guide tap) must NOT launch.
+  ev.code = BTN_SOUTH;
+  ev.value = 1;
+  CHECK(!state.on_event(ev, 10400).launch_guide);
+  ev.code = BTN_MODE;
+  ev.value = 1;
+  CHECK(!state.on_event(ev, 10450).launch_guide);
+  ev.value = 0;
+  CHECK(!state.on_event(ev, 10550).launch_guide);
+  ev.code = BTN_SOUTH;
+  ev.value = 0;
+  CHECK(!state.on_event(ev, 10600).launch_guide);
+
+  // D-pad EV_ABS chord (Guide + ABS_HAT0X) must NOT launch.
+  state.tracker().seed_axis(ABS_HAT0X, AxisRange{-1, 1, 0}, 0);
+  ev.type = EV_KEY;
+  ev.code = BTN_MODE;
+  ev.value = 1;
+  CHECK(!state.on_event(ev, 10700).launch_guide);
+  ev.type = EV_ABS;
+  ev.code = ABS_HAT0X;
+  ev.value = 1;
+  CHECK(!state.on_event(ev, 10750).launch_guide);
+  ev.value = 0;
+  CHECK(!state.on_event(ev, 10800).launch_guide);
+  ev.type = EV_KEY;
+  ev.code = BTN_MODE;
+  ev.value = 0;
+  CHECK(!state.on_event(ev, 10850).launch_guide);
+
+  // Evdev timestamps distinguish a queued 2s hold from a short tap even if
+  // read in a single stalled batch.
+  struct input_event press_ev {};
+  press_ev.input_event_sec = 100;
+  press_ev.input_event_usec = 500000;
+  press_ev.type = EV_KEY;
+  press_ev.code = BTN_MODE;
+  press_ev.value = 1;
+  struct input_event release_ev {};
+  release_ev.input_event_sec = 102;
+  release_ev.input_event_usec = 600000;
+  release_ev.type = EV_KEY;
+  release_ev.code = BTN_MODE;
+  release_ev.value = 0;
+  CHECK(input_event_time_ms(press_ev, 999999) == 100500);
+  CHECK(input_event_time_ms(release_ev, 999999) == 102600);
+  CHECK(!state.on_event(press_ev, input_event_time_ms(press_ev, 999999))
+             .launch_guide);
+  CHECK(!state.on_event(release_ev, input_event_time_ms(release_ev, 999999))
+             .launch_guide);
 
   // Key repeat (value=2) is ignored.
   ev.code = BTN_SOUTH;
@@ -354,6 +454,26 @@ void test_debouncer_uevent_and_cli() {
 
   const char* missing_val[] = {"omarchy-gamepadd", "--state-file"};
   CHECK(!parse_cli_args(2, missing_val, opts, err));
+
+  // Seat active UID parsing and POSIX ACL uaccess evaluation.
+  CHECK(parse_seat_active_uid("IS_SEAT0=1\nACTIVE_UID=1000\nSESSIONS=1\n") ==
+        1000u);
+  CHECK(!parse_seat_active_uid("IS_SEAT0=1\nSESSIONS=1\n").has_value());
+
+  struct AclBlob {
+    uint32_t version;
+    uint16_t tag1;
+    uint16_t perm1;
+    uint32_t id1;
+    uint16_t tag2;
+    uint16_t perm2;
+    uint32_t id2;
+  };
+  AclBlob acl {2, 0x0001, 0x06, 0xFFFFFFFFu, 0x0002, 0x06, 1000u};
+  std::array<uint8_t, sizeof(AclBlob)> raw_acl {};
+  std::memcpy(raw_acl.data(), &acl, sizeof(acl));
+  CHECK(posix_acl_allows_uid(raw_acl, 1000u));
+  CHECK(!posix_acl_allows_uid(raw_acl, 1001u));
 }
 
 void test_json_utf8_and_atomic_write() {

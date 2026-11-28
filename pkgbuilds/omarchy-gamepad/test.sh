@@ -20,14 +20,17 @@ g++ -std=c++20 -O2 -Wall -Wextra -Werror -Wpedantic \
   -o "$tmpdir/omarchy-gamepadd" \
   "$pkg_dir/omarchy-gamepadd.cpp"
 
-# Verify CLI validation rejects unknown flags and bad grace-seconds values.
-if "$tmpdir/omarchy-gamepadd" --bogus >/dev/null 2>&1; then
-  echo "FAIL: --bogus should exit non-zero" >&2
-  exit 1
-fi
-if "$tmpdir/omarchy-gamepadd" --grace-seconds 0 >/dev/null 2>&1; then
-  echo "FAIL: --grace-seconds 0 should exit non-zero" >&2
-  exit 1
-fi
+# Verify CLI validation exits with exact status 2 (bounded against hangs).
+for bad_args in "--bogus" "--grace-seconds 0" "--state-file"; do
+  set +e
+  # shellcheck disable=SC2086
+  timeout 5 "$tmpdir/omarchy-gamepadd" $bad_args >/dev/null 2>&1
+  rc=$?
+  set -e
+  if (( rc != 2 )); then
+    echo "FAIL: '$bad_args' exited $rc (expected 2)" >&2
+    exit 1
+  fi
+done
 
 echo "ok - omarchy-gamepad"

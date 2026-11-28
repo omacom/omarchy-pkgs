@@ -13,6 +13,7 @@
 #include <sys/timerfd.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -76,12 +77,51 @@ bool is_discrete_hat_axis(uint16_t code, const AxisRange* range) noexcept {
          range->maximum > range->minimum;
 }
 
-int32_t expected_neutral(const AxisRange& range) noexcept {
-  if (range.minimum < 0 && range.maximum > 0) {
+bool is_stick_axis(uint16_t code, const AxisRange& range) noexcept {
+  switch (code) {
+    case ABS_X:
+    case ABS_Y:
+    case ABS_RX:
+    case ABS_RY:
+      return true;
+    case ABS_HAT0X:
+    case ABS_HAT0Y:
+    case ABS_HAT1X:
+    case ABS_HAT1Y:
+      // Wide-range trackpads/sticks mapped onto HAT0/HAT1 by hid-steam.
+      return !is_discrete_hat_axis(code, &range);
+    default:
+      return false;
+  }
+}
+
+int32_t expected_neutral(uint16_t code, const AxisRange& range) noexcept {
+  if ((range.minimum < 0 && range.maximum > 0) || is_stick_axis(code, range)) {
     return static_cast<int32_t>(
         (static_cast<int64_t>(range.minimum) + range.maximum) / 2);
   }
   return range.minimum;
+}
+
+bool is_near_resting_anchor(uint16_t code,
+                            const AxisRange& range,
+                            int32_t value,
+                            int64_t threshold) noexcept {
+  const int32_t neutral = expected_neutral(code, range);
+  if (std::llabs(static_cast<int64_t>(value) - neutral) < threshold) {
+    return true;
+  }
+  // For unknown unsigned non-trigger axes, also accept resting near midpoint.
+  if (range.minimum >= 0 && !is_stick_axis(code, range) && code != ABS_Z &&
+      code != ABS_RZ && code != ABS_GAS && code != ABS_BRAKE &&
+      code != ABS_HAT2X && code != ABS_HAT2Y) {
+    const int32_t mid = static_cast<int32_t>(
+        (static_cast<int64_t>(range.minimum) + range.maximum) / 2);
+    if (std::llabs(static_cast<int64_t>(value) - mid) < threshold) {
+      return true;
+    }
+  }
+  return false;
 }
 
 int64_t compute_axis_threshold(const AxisRange* range) noexcept {
@@ -213,15 +253,30 @@ void launch_steam_bigpicture() {
 
   if (use_uwsm) {
     // Launch as a transient user service rather than a scope so Steam does not
-    // inherit this daemon's PrivateTmp/NoNewPrivileges namespaces.
-    char arg0[] = "uwsm-app";
-    char arg1[] = "-t";
-    char arg2[] = "service";
-    char arg3[] = "--";
-    char arg4[] = "steam";
-    char arg5[] = "-bigpicture";
-    char* const argv[] = {arg0, arg1, arg2, arg3, arg4, arg5, nullptr};
-    execvp(arg0, argv);
+    // inherit this daemon's PrivateTmp/NoNewPrivileges namespaces. Wait for
+    // uwsm-app's handoff exit status so runtime app-daemon failures fall back
+    // to systemd-run.
+    pid_t uwsm_pid = fork();
+    if (uwsm_pid == 0) {
+      char arg0[] = "uwsm-app";
+      char arg1[] = "-t";
+      char arg2[] = "service";
+      char arg3[] = "--";
+      char arg4[] = "steam";
+      char arg5[] = "-bigpicture";
+      char* const argv[] = {arg0, arg1, arg2, arg3, arg4, arg5, nullptr};
+      execvp(arg0, argv);
+      _exit(127);
+    }
+    if (uwsm_pid > 0) {
+      int status = 0;
+      while (waitpid(uwsm_pid, &status, 0) < 0) {
+        if (errno != EINTR) break;
+      }
+      if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+        _exit(0);
+      }
+    }
   }
 
   if (use_systemd_run) {
@@ -322,14 +377,93 @@ bool test_bit(std::span<const unsigned long> bits, unsigned int bit) noexcept {
   return (bits[word] & (1UL << (bit % kBitsPerLong))) != 0;
 }
 
+int64_t input_event_time_ms(const struct input_event& ev,
+                            int64_t fallback_ms) noexcept {
+  if (ev.input_event_sec == 0 && ev.input_event_usec == 0) {
+    return fallback_ms;
+  }
+  return static_cast<int64_t>(ev.input_event_sec) * 1000 +
+         static_cast<int64_t>(ev.input_event_usec) / 1000;
+}
+
+std::optional<uid_t> parse_seat_active_uid(std::string_view content) noexcept {
+  size_t pos = 0;
+  while (pos < content.size()) {
+    size_t end = content.find('\n', pos);
+    if (end == std::string_view::npos) end = content.size();
+    std::string_view line = content.substr(pos, end - pos);
+    if (line.starts_with("ACTIVE_UID=")) {
+      std::string raw = trim_copy(line.substr(11));
+      if (raw.empty()) return std::nullopt;
+      char* num_end = nullptr;
+      errno = 0;
+      unsigned long val = std::strtoul(raw.c_str(), &num_end, 10);
+      if (errno != 0 || !num_end || num_end == raw.c_str() ||
+          *num_end != '\0' || val > std::numeric_limits<uid_t>::max()) {
+        return std::nullopt;
+      }
+      return static_cast<uid_t>(val);
+    }
+    pos = end + 1;
+  }
+  return std::nullopt;
+}
+
+// Parses Linux POSIX ACL binary xattr (system.posix_acl_access).
+// If any ACL_USER (tag 0x0002) entry is present (logind uaccess), requires
+// that uid has read permission (0x04) in one of them. If no ACL_USER entries
+// exist, returns true so callers fall back to standard access(R_OK) checks.
+bool posix_acl_allows_uid(std::span<const uint8_t> acl_xattr,
+                          uid_t uid) noexcept {
+  struct AclHeader {
+    uint32_t version;
+  };
+  struct AclEntry {
+    uint16_t tag;
+    uint16_t perm;
+    uint32_t id;
+  };
+  constexpr uint32_t kAclVersion = 2;
+  constexpr uint16_t kAclUser = 0x0002;
+  constexpr uint16_t kAclRead = 0x04;
+
+  if (acl_xattr.size() < sizeof(AclHeader)) return true;
+  AclHeader hdr {};
+  std::memcpy(&hdr, acl_xattr.data(), sizeof(hdr));
+  if (hdr.version != kAclVersion) return true;
+
+  const size_t body = acl_xattr.size() - sizeof(AclHeader);
+  if (body % sizeof(AclEntry) != 0) return true;
+  const size_t count = body / sizeof(AclEntry);
+
+  bool saw_acl_user = false;
+  bool uid_allowed = false;
+  for (size_t i = 0; i < count; ++i) {
+    AclEntry entry {};
+    std::memcpy(&entry, acl_xattr.data() + sizeof(AclHeader) + i * sizeof(AclEntry),
+                sizeof(entry));
+    if (entry.tag == kAclUser) {
+      saw_acl_user = true;
+      if (entry.id == static_cast<uint32_t>(uid) && (entry.perm & kAclRead) != 0) {
+        uid_allowed = true;
+      }
+    }
+  }
+  return !saw_acl_user || uid_allowed;
+}
+
 bool is_gamepad_caps(std::span<const unsigned long> ev_bits,
                      std::span<const unsigned long> key_bits,
                      std::span<const unsigned long> abs_bits,
                      std::span<const unsigned long> prop_bits) noexcept {
-  // Never treat standalone IMU / motion sensor nodes as gamepads.
+  // Never treat standalone IMU / motion sensor nodes or drawing tablets
+  // (whose ExpressKeys can alias BTN_GAMEPAD/BTN_A) as gamepads.
   if (test_bit(prop_bits, INPUT_PROP_ACCELEROMETER)) return false;
 
   if (!test_bit(ev_bits, EV_KEY)) return false;
+  if (test_bit(key_bits, BTN_STYLUS) || test_bit(key_bits, BTN_TOOL_PEN)) {
+    return false;
+  }
 
   const bool has_gamepad_btn = test_bit(key_bits, BTN_GAMEPAD) ||
                                test_bit(key_bits, BTN_TRIGGER) ||
@@ -373,11 +507,9 @@ void AxisTracker::seed_axis(uint16_t code,
     return;
   }
 
-  const int32_t neutral = expected_neutral(range);
+  const int32_t neutral = expected_neutral(code, range);
   const int64_t threshold = compute_axis_threshold(&range);
-  const int64_t delta =
-      std::llabs(static_cast<int64_t>(current_value) - neutral);
-  if (delta < threshold) {
+  if (is_near_resting_anchor(code, range, current_value, threshold)) {
     // Mild resting stick drift: calibrate around the observed rest position.
     st.baseline = current_value;
     st.displaced = false;
@@ -450,9 +582,8 @@ bool AxisTracker::on_abs_event(uint16_t code, int32_t value) {
     st.initialized = true;
     st.last_value = value;
     if (range) {
-      const int32_t neutral = expected_neutral(*range);
-      const int64_t delta = std::llabs(static_cast<int64_t>(value) - neutral);
-      if (delta >= threshold) {
+      const int32_t neutral = expected_neutral(code, *range);
+      if (!is_near_resting_anchor(code, *range, value, threshold)) {
         st.baseline = neutral;
         st.displaced = true;
         return true;
@@ -524,7 +655,9 @@ EventAction DeviceInputState::on_event(const struct input_event& ev,
       held_keys_.insert(ev.code);
       if (ev.code == BTN_MODE) {
         guide_press_ms_ = now_ms;
-        guide_chord_used_ = false;
+        // If another button was already held before Guide went down (or in the
+        // same HID frame), treat this as a chord rather than a standalone tap.
+        guide_chord_used_ = (held_keys_.size() > 1);
       } else if (guide_press_ms_.has_value()) {
         guide_chord_used_ = true;
       }
@@ -548,7 +681,12 @@ EventAction DeviceInputState::on_event(const struct input_event& ev,
   }
 
   if (ev.type == EV_ABS) {
-    return EventAction{tracker_.on_abs_event(ev.code, ev.value), false, false};
+    const bool act = tracker_.on_abs_event(ev.code, ev.value);
+    if (act && guide_press_ms_.has_value()) {
+      // D-pad or stick movement while Guide is held is a chord, not a tap.
+      guide_chord_used_ = true;
+    }
+    return EventAction{act, false, false};
   }
 
   return {};
@@ -1017,6 +1155,50 @@ enum class ProbeResult {
   kUnavailable,
 };
 
+std::string resolve_seat_path() {
+  std::string seat = "seat0";
+  if (const char* env_seat = std::getenv("XDG_SEAT");
+      env_seat && env_seat[0] != '\0') {
+    std::string_view sv(env_seat);
+    bool ok = true;
+    for (char c : sv) {
+      if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_')) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) seat.assign(sv);
+  }
+  return "/run/systemd/seats/" + seat;
+}
+
+bool is_seat_active_for_uid(const std::string& seat_path, uid_t my_uid) {
+  if (auto content = read_small_file(seat_path, 512)) {
+    if (auto active_uid = parse_seat_active_uid(*content)) {
+      return *active_uid == my_uid;
+    }
+  }
+  return true;
+}
+
+bool device_accessible_for_active_seat(const std::string& dev_path,
+                                       const std::string& seat_path,
+                                       uid_t my_uid) {
+  if (access(dev_path.c_str(), R_OK) != 0) return false;
+  if (!is_seat_active_for_uid(seat_path, my_uid)) return false;
+
+  std::array<uint8_t, 512> acl_buf {};
+  ssize_t n = getxattr(dev_path.c_str(), "system.posix_acl_access",
+                       acl_buf.data(), acl_buf.size());
+  if (n > 0) {
+    return posix_acl_allows_uid(
+        std::span<const uint8_t>(acl_buf.data(), static_cast<size_t>(n)),
+        my_uid);
+  }
+  return true;
+}
+
 ProbeResult probe_gamepad(const std::string& event_name,
                           const NodeIdentity& node_id,
                           OpenDevice& out) {
@@ -1026,6 +1208,11 @@ ProbeResult probe_gamepad(const std::string& event_name,
     return (errno == EACCES || errno == EPERM) ? ProbeResult::kAccessDenied
                                                : ProbeResult::kUnavailable;
   }
+
+  // Request monotonic timestamps on evdev events so queued Guide press/release
+  // durations are immune to daemon stalls and wall-clock adjustments.
+  int clk_id = CLOCK_MONOTONIC;
+  (void)ioctl(fd.get(), EVIOCSCLOCKID, &clk_id);
 
   std::array<unsigned long, words_for(EV_MAX)> ev_bits {};
   std::array<unsigned long, words_for(KEY_MAX)> key_bits {};
@@ -1130,6 +1317,8 @@ class Daemon {
  public:
   Daemon(std::string state_path, int grace_seconds)
       : state_path_(std::move(state_path)),
+        seat_path_(resolve_seat_path()),
+        my_uid_(getuid()),
         activity_(static_cast<int64_t>(grace_seconds) * 1000) {
     const char* home = std::getenv("HOME");
     if (home) home_dir_ = home;
@@ -1138,12 +1327,12 @@ class Daemon {
   int run() {
     signal(SIGPIPE, SIG_IGN);
     signal(SIGCHLD, SIG_IGN);
+    signal(SIGHUP, SIG_IGN);
 
     sigset_t mask;
     sigemptyset(&mask);
     sigaddset(&mask, SIGTERM);
     sigaddset(&mask, SIGINT);
-    sigaddset(&mask, SIGHUP);
     if (sigprocmask(SIG_BLOCK, &mask, nullptr) < 0) return 1;
 
     sig_fd_.reset(signalfd(-1, &mask, SFD_NONBLOCK | SFD_CLOEXEC));
@@ -1266,16 +1455,21 @@ class Daemon {
     return fd;
   }
 
-  static int open_input_inotify() {
+  int open_input_inotify() {
     int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     if (fd < 0) return -1;
     // IN_ATTRIB catches systemd-udevd uaccess ACL grants and logind VT switches
     // without polling or missing slow udev runs.
-    if (inotify_add_watch(fd, "/dev/input",
-                          IN_CREATE | IN_ATTRIB | IN_DELETE) < 0) {
+    input_wd_ =
+        inotify_add_watch(fd, "/dev/input", IN_CREATE | IN_ATTRIB | IN_DELETE);
+    if (input_wd_ < 0) {
       close(fd);
       return -1;
     }
+    // Also watch logind seat state so VT switches revoke/restore access even
+    // when the user belongs to the input group.
+    seat_wd_ = inotify_add_watch(fd, "/run/systemd/seats",
+                                 IN_MOVED_TO | IN_CLOSE_WRITE | IN_CREATE);
     return fd;
   }
 
@@ -1373,6 +1567,11 @@ class Daemon {
           schedule = true;
           continue;
         }
+        if (seat_wd_ >= 0 && ev->wd == seat_wd_) {
+          pending_device_rescan_ = true;
+          schedule = true;
+          continue;
+        }
         if (ev->len > 0) {
           std::string_view name(ev->name, strnlen(ev->name, ev->len));
           if (is_event_device_name(name)) {
@@ -1424,9 +1623,10 @@ class Daemon {
         stale.push_back(id);
         continue;
       }
-      // Drop open fds if logind revoked uaccess for this session on VT switch.
+      // Drop open fds if logind revoked uaccess or active seat ownership
+      // (including when this user also belongs to the input group).
       std::string dev_path = "/dev/input/" + id;
-      if (access(dev_path.c_str(), R_OK) != 0) {
+      if (!device_accessible_for_active_seat(dev_path, seat_path_, my_uid_)) {
         stale.push_back(id);
       }
     }
@@ -1451,6 +1651,11 @@ class Daemon {
 
       if (auto rej = rejected_nodes_.find(id);
           rej != rejected_nodes_.end() && rej->second == node_id) {
+        continue;
+      }
+
+      std::string dev_path = "/dev/input/" + id;
+      if (!device_accessible_for_active_seat(dev_path, seat_path_, my_uid_)) {
         continue;
       }
 
@@ -1519,12 +1724,22 @@ class Daemon {
         break;
       }
       const size_t count = static_cast<size_t>(n) / sizeof(struct input_event);
+      bool resynced = false;
       for (size_t i = 0; i < count; ++i) {
-        const auto action = dev_it->second.input.on_event(events[i], now);
+        const int64_t ev_ms = input_event_time_ms(events[i], now);
+        const auto action = dev_it->second.input.on_event(events[i], ev_ms);
         if (action.activity) saw_activity = true;
         if (action.launch_guide) saw_guide_launch = true;
-        if (action.need_resync) resync_open_device(dev_it->second);
+        if (action.need_resync) {
+          // Discard remaining events in this already-read buffer because
+          // EVIOCGKEY/EVIOCGABS snapshot newer kernel state and flush the
+          // kernel queue up to the snapshot.
+          resync_open_device(dev_it->second);
+          resynced = true;
+          break;
+        }
       }
+      if (resynced) break;
     }
 
     if (disconnected) {
@@ -1544,7 +1759,8 @@ class Daemon {
     }
 
     if (saw_guide_launch) {
-      if (!is_steam_running(home_dir_) && debouncer_.allow(now)) {
+      if (is_seat_active_for_uid(seat_path_, my_uid_) &&
+          !is_steam_running(home_dir_) && debouncer_.allow(now)) {
         launch_steam_bigpicture();
       }
     }
@@ -1576,7 +1792,11 @@ class Daemon {
   }
 
   std::string state_path_;
+  std::string seat_path_;
   std::string home_dir_;
+  uid_t my_uid_ = 0;
+  int input_wd_ = -1;
+  int seat_wd_ = -1;
   ActivityController activity_;
   std::string last_written_;
   bool state_dirty_ = false;

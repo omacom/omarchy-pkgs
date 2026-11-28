@@ -167,6 +167,11 @@ bool parse_cli_args(int argc,
 
 bool is_event_device_name(std::string_view name) noexcept;
 bool test_bit(std::span<const unsigned long> bits, unsigned int bit) noexcept;
+int64_t input_event_time_ms(const struct input_event& ev,
+                            int64_t fallback_ms) noexcept;
+std::optional<uid_t> parse_seat_active_uid(std::string_view content) noexcept;
+bool posix_acl_allows_uid(std::span<const uint8_t> acl_xattr,
+                          uid_t uid) noexcept;
 
 // Classifies an evdev device from its capability bitmasks.
 // Accepts gamepads/joysticks and rejects accelerometers, mice, and keyboards.
