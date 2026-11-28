@@ -1,0 +1,635 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+
+set -euo pipefail
+
+share_dir=${OMARCHY_T2_SHARE_DIR:-/usr/share/omarchy-t2-touchid}
+sys_root=${OMARCHY_T2_SYS_ROOT:-/sys}
+pam_dir=${OMARCHY_T2_PAM_DIR:-/etc/pam.d}
+state_dir=${OMARCHY_T2_STATE_DIR:-/var/lib/t2-touchid}
+backup_dir=${OMARCHY_T2_BACKUP_DIR:-$state_dir/pam-backups}
+pam_lock=${OMARCHY_T2_PAM_LOCK:-/run/lock/t2-touchid-pam.lock}
+config_file=${OMARCHY_T2_CONFIG_FILE:-/etc/t2-touchid.conf}
+
+macos_guard_override_flag=--this-mac-does-not-run-macos
+macos_guard_confirmation="this Mac does not run macOS"
+macos_guard_partition_types=(
+  7c3457ef-0000-11aa-aa11-00306543ecac
+  48465300-0000-11aa-aa11-00306543ecac
+  426f6f74-0000-11aa-aa11-00306543ecac
+  53746f72-6167-11aa-aa11-00306543ecac
+  apple_apfs
+  apple_hfs
+  apple_corestorage
+)
+macos_guard_filesystems=(apfs hfs hfsplus hfsx)
+
+usage() {
+  cat <<'EOF'
+Usage: omarchy-t2-touchid-setup [--check] [--this-mac-does-not-run-macos] [--force-pam]
+
+Provision Linux-native Apple T2 Touch ID on a Linux-only Intel T2 Mac.
+
+Options:
+  --check                        Run hardware, applesmc, and macOS-storage checks without changing anything.
+  --this-mac-does-not-run-macos  Override Apple-storage detection after explicit confirmation.
+  --force-pam                    Allow overwriting customized sudo, polkit-1, or lock PAM files (still backed up).
+EOF
+}
+
+check_only=0
+macos_override=0
+force_pam=0
+for arg in "$@"; do
+  case $arg in
+    --check) check_only=1 ;;
+    --this-mac-does-not-run-macos) macos_override=1 ;;
+    --force-pam) force_pam=1 ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; exit 2 ;;
+  esac
+done
+
+install_owned() {
+  if (( EUID == 0 )); then
+    install -o root -g root "$@"
+  else
+    install "$@"
+  fi
+}
+
+has_t2_hardware() {
+  local path vendor device
+  for path in "$sys_root"/bus/pci/devices/*; do
+    [[ -r $path/vendor && -r $path/device ]] || continue
+    vendor=$(<"$path/vendor")
+    device=$(<"$path/device")
+    [[ $vendor == "0x106b" && $device == "0x1802" ]] && return 0
+  done
+  for path in "$sys_root"/bus/usb/devices/*/idVendor; do
+    [[ -r $path && -r ${path%/*}/idProduct ]] || continue
+    vendor=$(<"$path")
+    device=$(<"${path%/*}/idProduct")
+    [[ $vendor == "05ac" && $device == "8233" ]] && return 0
+  done
+  return 1
+}
+
+find_macos_storage() {
+  local listing line path type parttype fstype known
+  local pairs='^PATH="([^"]*)" TYPE="([^"]*)" PARTTYPE="([^"]*)" FSTYPE="([^"]*)"$'
+  if ! listing=$(lsblk --noheadings --pairs --output PATH,TYPE,PARTTYPE,FSTYPE 2>&1); then
+    printf '  lsblk could not list disks: %s\n' "${listing:-no output}"
+    return 0
+  fi
+  if [[ -z ${listing//[[:space:]]/} ]]; then
+    echo "  lsblk listed no disks"
+    return 0
+  fi
+  while IFS= read -r line; do
+    [[ -n $line ]] || continue
+    if [[ ! $line =~ $pairs ]]; then
+      printf '  lsblk output not understood: %s\n' "$line"
+      continue
+    fi
+    path=${BASH_REMATCH[1]}
+    type=${BASH_REMATCH[2]}
+    parttype=${BASH_REMATCH[3],,}
+    fstype=${BASH_REMATCH[4],,}
+    for known in "${macos_guard_partition_types[@]}"; do
+      if [[ $parttype == "$known" ]]; then
+        printf '  %s: Apple partition type %s\n' "$path" "$parttype"
+        continue 2
+      fi
+    done
+    for known in "${macos_guard_filesystems[@]}"; do
+      if [[ $fstype == "$known" ]]; then
+        printf '  %s: Apple filesystem %s\n' "$path" "$fstype"
+        continue 2
+      fi
+    done
+    if [[ $type == "part" && -z $parttype ]]; then
+      printf '  %s: partition type unreadable\n' "$path"
+    fi
+  done <<<"$listing"
+}
+
+check_macos_guard() {
+  local findings answer
+  findings=$(find_macos_storage)
+  [[ -n $findings ]] || return 0
+  if (( macos_override )) && [[ ${OMARCHY_T2_MACOS_CONFIRMED:-0} == "1" ]]; then
+    return 0
+  fi
+  if (( ! macos_override )); then
+    cat >&2 <<EOF
+Stopped before changing anything: cannot rule out macOS on this Mac.
+
+Running Linux-native T2 Touch ID on a Mac that also boots macOS can cause macOS
+to remove Touch ID fingerprints and replace its keybag and login keychain.
+
+Found:
+$findings
+
+If this Mac never boots macOS from any disk, rerun with $macos_guard_override_flag.
+EOF
+    return 1
+  fi
+  cat >&2 <<EOF
+Cannot rule out macOS on this Mac.
+
+Found:
+$findings
+
+Continue only if this Mac cannot start macOS from any disk.
+To continue, type: $macos_guard_confirmation
+EOF
+  if ! read -r -p "> " answer || [[ $answer != "$macos_guard_confirmation" ]]; then
+    echo "Not confirmed. Stopped before changing anything." >&2
+    return 1
+  fi
+  macos_guard_confirmed=1
+}
+
+applesmc_boot_result() {
+  local path value
+  local -a results=()
+  for path in "$sys_root"/bus/acpi/devices/APP0001:*/t2_sep_boot_state \
+    "$sys_root"/bus/platform/devices/applesmc*/t2_sep_boot_state; do
+    [[ -e $path ]] || continue
+    [[ -r $path ]] || { echo "unavailable"; return 0; }
+    value=$(<"$path")
+    results+=("$value")
+  done
+  if (( ${#results[@]} == 0 )); then
+    echo "absent"
+  elif (( ${#results[@]} == 1 )); then
+    echo "${results[0]}"
+  else
+    echo "ambiguous"
+  fi
+}
+
+detect_t2_interface() {
+  local path driver properties iface
+  local -a candidates=()
+  for path in "$sys_root"/class/net/*; do
+    [[ -e $path ]] || continue
+    driver=$(basename -- "$(readlink -f -- "$path/device/driver" 2>/dev/null)" 2>/dev/null || true)
+    [[ $driver == "cdc_ncm" ]] || continue
+    if [[ -r $path/device/../idVendor && -r $path/device/../idProduct ]]; then
+      if [[ $(<"$path/device/../idVendor") == "05ac" && $(<"$path/device/../idProduct") == "8233" ]]; then
+        candidates+=("${path##*/}")
+        continue
+      fi
+    fi
+    properties=$(udevadm info -q property -p "$path" 2>/dev/null || true)
+    if grep -Fxq 'ID_VENDOR_ID=05ac' <<<"$properties" &&
+      grep -Fxq 'ID_MODEL_ID=8233' <<<"$properties"; then
+      candidates+=("${path##*/}")
+    fi
+  done
+  if (( ${#candidates[@]} != 1 )); then
+    echo "Expected one Apple T2 CDC-NCM network interface; found ${#candidates[@]}." >&2
+    return 1
+  fi
+  iface=${candidates[0]}
+  if [[ ! $iface =~ ^[A-Za-z0-9_.:-]{1,15}$ ]]; then
+    echo "Unsafe T2 network interface name: $iface" >&2
+    return 1
+  fi
+  echo "$iface"
+}
+
+validate_home_dir() {
+  local home=$1
+  [[ $home =~ ^/[A-Za-z0-9._/-]+$ ]] &&
+    [[ $home != *//* && $home != */../* && $home != */./* && $home != */.. && $home != */. ]] &&
+    [[ -d $home && $(realpath -e -- "$home") == "$home" ]]
+}
+
+rebuild_boot_images() {
+  if command -v omarchy-boot-rebuild >/dev/null 2>&1; then
+    omarchy-boot-rebuild
+  elif command -v limine-mkinitcpio >/dev/null 2>&1; then
+    limine-mkinitcpio
+  else
+    mkinitcpio -P
+  fi
+}
+
+# Accept standard stock Arch/Omarchy PAM stacks on first install, and refuse
+# stacks customized with other modules (e.g. pam_u2f) unless --force-pam is set.
+is_known_default_pam() {
+  local name=$1 target=$2 normalized
+  normalized=$(sed -e 's/#.*//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e '/^$/d' -e 's/[[:space:]]\+/ /g' "$target")
+  case $name in
+    sudo)
+      [[ $normalized == $'auth include system-auth\naccount include system-auth\nsession include system-auth\nsession optional pam_systemd.so class=none' ||
+         $normalized == $'auth include system-auth\naccount include system-auth\nsession include system-auth' ]]
+      ;;
+    polkit-1)
+      [[ $normalized == $'auth include system-auth\naccount include system-auth\npassword include system-auth\nsession include system-auth' ]]
+      ;;
+    omarchy-lock-fingerprint)
+      [[ $normalized == $'auth required pam_fprintd.so\naccount include system-local-login' ]]
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+install_pam_file() {
+  local name=$1 source=$2 mode=${3:-apply} target=$pam_dir/$1
+  local backup=$backup_dir/$1.original absent=$backup_dir/$1.absent installed=$backup_dir/$1.installed
+  local managed_before=0 tmp=""
+
+  [[ -f $source ]] || { echo "Missing PAM template: $source" >&2; return 1; }
+  [[ ! -L $target ]] || { echo "Refusing to modify symlinked PAM file: $target" >&2; return 1; }
+  [[ -e $backup || -e $absent ]] && managed_before=1
+
+  if (( ! managed_before )) && [[ -e $target ]]; then
+    if (( ! force_pam )) && ! cmp -s -- "$target" "$source" && ! is_known_default_pam "$name" "$target"; then
+      echo "Refusing to overwrite customized PAM file: $target (use --force-pam to override)" >&2
+      return 1
+    fi
+  fi
+
+  if (( managed_before )) && [[ -e $target && ! -e $installed ]]; then
+    if (( ! force_pam )) && ! cmp -s -- "$target" "$source"; then
+      echo "Refusing to overwrite PAM file missing receipt: $target (use --force-pam to override)" >&2
+      return 1
+    fi
+  fi
+
+  if [[ -e $installed && -e $target ]] && ! cmp -s -- "$target" "$installed"; then
+    if (( ! force_pam )); then
+      echo "Refusing to overwrite modified PAM file: $target (use --force-pam to override)" >&2
+      return 1
+    fi
+  fi
+
+  [[ $mode == "check" ]] && return 0
+
+  install_owned -d -m 0700 "$backup_dir"
+  if (( ! managed_before )); then
+    if [[ -e $target ]]; then
+      install_owned -m 0600 "$target" "$backup"
+    else
+      install_owned -m 0600 /dev/null "$absent"
+    fi
+  fi
+
+  tmp=$(mktemp "$pam_dir/.$name.t2.XXXXXX")
+  trap '[[ -z ${tmp:-} ]] || rm -f -- "$tmp"; trap - RETURN' RETURN
+  install_owned -m 0644 "$source" "$tmp"
+  mv -f -- "$tmp" "$target"
+  tmp=""
+  install_owned -m 0600 "$source" "$installed"
+}
+
+preflight_pam_stack() {
+  install_pam_file sudo "$share_dir/pam/sudo" check || return 1
+  install_pam_file polkit-1 "$share_dir/pam/polkit-1" check || return 1
+  if [[ -e $pam_dir/omarchy-lock-password ]]; then
+    install_pam_file omarchy-lock-fingerprint "$share_dir/pam/omarchy-lock-fingerprint" check || return 1
+  fi
+}
+
+apply_pam_stack() {
+  install_pam_file sudo "$share_dir/pam/sudo" apply || return 1
+  install_pam_file polkit-1 "$share_dir/pam/polkit-1" apply || return 1
+  if [[ -e $pam_dir/omarchy-lock-password ]]; then
+    install_pam_file omarchy-lock-fingerprint "$share_dir/pam/omarchy-lock-fingerprint" apply || return 1
+  fi
+}
+
+start_stage() {
+  local unit=$1 label=$2
+  if systemctl start "$unit"; then
+    return 0
+  fi
+  echo "Touch ID setup stopped at $label ($unit)." >&2
+  systemctl --no-pager --full status "$unit" >&2 || true
+  echo "Run 'sudo t2-touchid-doctor' for diagnostics." >&2
+  return 1
+}
+
+if [[ ${OMARCHY_T2_SOURCE_ONLY:-0} == "1" ]]; then
+  return 0 2>/dev/null || exit 0
+fi
+
+if (( check_only )); then
+  echo "T2 hardware:     $(has_t2_hardware && echo 'detected' || echo 'not detected')"
+  echo "applesmc state:  $(applesmc_boot_result)"
+  echo "T2 net iface:    $(detect_t2_interface 2>/dev/null || echo 'not detected')"
+  findings=$(find_macos_storage)
+  if [[ -z $findings ]]; then
+    echo "macOS storage:   none detected (safe)"
+  else
+    echo "macOS storage:   FOUND"
+    printf '%s\n' "$findings"
+  fi
+  exit 0
+fi
+
+if (( EUID == 0 )); then
+  target_user=${SUDO_USER:-}
+  if [[ -z $target_user || $target_user == "root" ]]; then
+    echo "Run omarchy-t2-touchid-setup as your normal Omarchy desktop user (not root)." >&2
+    exit 1
+  fi
+else
+  target_user=$(id -un)
+fi
+
+if [[ ! $target_user =~ ^[a-z_][a-z0-9_-]*$ ]]; then
+  echo "Unsupported username: $target_user" >&2
+  exit 1
+fi
+
+has_t2_hardware || {
+  echo "No Apple T2 hardware detected (PCI 106b:1802 or USB 05ac:8233)." >&2
+  exit 1
+}
+
+macos_guard_confirmed=0
+check_macos_guard || exit 1
+
+if (( EUID != 0 )); then
+  args=()
+  (( ! force_pam )) || args+=(--force-pam)
+  (( ! macos_override )) || args+=("$macos_guard_override_flag")
+  exec sudo env OMARCHY_T2_MACOS_CONFIRMED="$macos_guard_confirmed" "$0" "${args[@]}"
+fi
+
+running_kernel=$(uname -r)
+target_uid=$(id -u -- "$target_user")
+target_home=$(getent passwd "$target_user" | cut -d: -f6)
+if ! validate_home_dir "$target_home"; then
+  echo "Could not validate home directory for $target_user." >&2
+  exit 1
+fi
+
+installed_srcversion=$(modinfo -k "$running_kernel" -F srcversion t2_sep_transport 2>/dev/null || true)
+live_srcversion=""
+live_transport_matches=0
+if [[ -d $sys_root/module/t2_sep_transport ]]; then
+  live_srcversion=$(cat "$sys_root/module/t2_sep_transport/srcversion" 2>/dev/null || true)
+  if [[ -z $live_srcversion || -z $installed_srcversion || $live_srcversion != "$installed_srcversion" ]]; then
+    echo "A different t2_sep_transport build is already pinned by SEP; reboot before running setup." >&2
+    exit 2
+  fi
+  live_transport_matches=1
+fi
+
+active_installed_upgrade=0
+if (( live_transport_matches )) && [[ -f $config_file && ! -L $config_file ]]; then
+  active_installed_upgrade=1
+  for unit in t2-bridge-network.service t2-biometric-port-refresh.service \
+    t2-sep-transport.service t2-native-first-run.service \
+    t2-biometric-ready.service fprintd.service; do
+    if ! systemctl is-active --quiet "$unit"; then
+      active_installed_upgrade=0
+      break
+    fi
+  done
+fi
+
+boot_state=$(applesmc_boot_result)
+case $boot_state in
+  response-received:1)
+    ;;
+  response-received:3)
+    if (( ! active_installed_upgrade )); then
+      echo "T2 boot policy requested a reboot (response-received:3). Reboot once and rerun." >&2
+      exit 3
+    fi
+    ;;
+  absent|disabled)
+    if ! modinfo -k "$running_kernel" -p applesmc 2>/dev/null | grep -q '^t2_sep_boot_state:'; then
+      echo "Installed applesmc module for $running_kernel lacks t2_sep_boot_state." >&2
+      echo "Update to a linux-t2 kernel with the applesmc T2 SEP boot-state patch, reboot, and rerun." >&2
+      exit 1
+    fi
+    install -d -o root -g root -m 0755 /etc/modprobe.d
+    cat >/etc/modprobe.d/t2-sep-boot-state.conf <<'EOF'
+options applesmc t2_sep_boot_state=1 t2_sep_epoch_major=1 t2_sep_epoch_minor=0
+softdep t2_sep_transport pre: applesmc
+EOF
+    chmod 0644 /etc/modprobe.d/t2-sep-boot-state.conf
+    depmod -a "$running_kernel"
+    rebuild_boot_images
+    printf '\nNEXT STEP\nReboot once so patched applesmc publishes T2 SEP boot state, then rerun:\n  omarchy-t2-touchid-setup\n\n'
+    exit 3
+    ;;
+  *)
+    echo "Unexpected applesmc boot-state result: $boot_state" >&2
+    exit 2
+    ;;
+esac
+
+if [[ -z $installed_srcversion ]]; then
+  echo "t2_sep_transport kernel module is missing for $running_kernel." >&2
+  echo "Install t2-sep-transport-dkms (and matching kernel headers), then rerun." >&2
+  exit 1
+fi
+
+# Validate PAM compatibility and existing config/state before mutating services.
+install -d -o root -g root -m 0755 "$(dirname -- "$pam_lock")"
+exec 9>"$pam_lock"
+flock -x 9
+preflight_pam_stack
+
+if [[ -L $config_file ]]; then
+  echo "Refusing symlinked config file: $config_file" >&2
+  exit 1
+fi
+if [[ -f $config_file ]]; then
+  existing_user=$(sed -n 's/^T2_TOUCHID_USER=//p' "$config_file" | tail -n 1)
+  existing_mode=$(sed -n 's/^T2_TOUCHID_AUTHORITY_MODE=//p' "$config_file" | tail -n 1)
+  if [[ $existing_user != "$target_user" ]]; then
+    echo "$config_file is configured for '$existing_user', not '$target_user'. Refusing to rebind." >&2
+    exit 1
+  fi
+  if [[ $existing_mode != "linux-native" ]]; then
+    echo "$config_file uses authority mode '${existing_mode:-unset}'; only linux-native is supported." >&2
+    exit 1
+  fi
+fi
+
+native_mapping=$state_dir/users.json
+native_journal=$state_dir/native-provisioning.jsonl
+native_credential=/etc/credstore.encrypted/t2-touchid-password
+if [[ -e $native_mapping && ! -e $native_journal ]] || [[ ! -e $native_mapping && -e $native_journal ]]; then
+  echo "Incomplete Linux-native state under $state_dir; inspect with 'sudo t2-touchid-doctor'." >&2
+  exit 1
+fi
+if [[ -e $native_credential ]]; then
+  if [[ ! -f $native_credential || -L $native_credential ]] ||
+    [[ $(stat -c '%u:%g:%a:%h' "$native_credential" 2>/dev/null) != "0:0:600:1" ]]; then
+    echo "Unsafe credential file at $native_credential (must be regular root:root 0600)." >&2
+    exit 1
+  fi
+fi
+
+t2_interface=$(detect_t2_interface)
+
+if [[ ! -f $config_file ]]; then
+  install -o root -g root -m 0600 "$share_dir/t2-touchid.conf.example" "$config_file"
+  sed -i \
+    -e "s/^T2_TOUCHID_USER=.*/T2_TOUCHID_USER=$target_user/" \
+    -e "s/^T2_TOUCHID_INTERFACE=.*/T2_TOUCHID_INTERFACE=$t2_interface/" \
+    -e "s/^T2_TOUCHID_HOST=.*/T2_TOUCHID_HOST=fe80::aede:48ff:fe33:4455/" \
+    "$config_file"
+  echo "Configured Apple T2 Controller on $t2_interface for $target_user."
+fi
+chmod 0600 "$config_file"
+
+install -d -o root -g root -m 0700 \
+  "$state_dir" \
+  "$state_dir/activation" \
+  "$state_dir/biolockout" \
+  "$state_dir/catacomb" \
+  "$state_dir/external-reconciliation-backups" \
+  "$state_dir/fprint-sequence" \
+  "$state_dir/mutations" \
+  "$state_dir/native-match" \
+  "$state_dir/native-recovery-artifacts" \
+  "$backup_dir" \
+  "$state_dir/recovery-anchors" \
+  "$state_dir/replacement-archive" \
+  "$state_dir/users" \
+  "$state_dir/users/$target_uid" \
+  "$state_dir/users/$target_uid/identities" \
+  /run/t2-touchid \
+  /run/t2-touchid/workers
+chmod 0700 /run/t2-touchid /run/t2-touchid/workers
+
+if [[ ! -e $native_mapping && ! -e $native_journal && ! -e $native_credential ]]; then
+  install -d -o root -g root -m 0700 /etc/credstore.encrypted
+  identity_credential=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
+  if [[ ! $identity_credential =~ ^[0-9a-f]{64}$ ]]; then
+    unset identity_credential
+    echo "Could not generate private identity credential." >&2
+    exit 1
+  fi
+  (
+    umask 077
+    printf '%s\n' "$identity_credential" | systemd-creds encrypt --name=t2-touchid-password - "$native_credential"
+  )
+  unset identity_credential
+  chmod 0600 "$native_credential"
+fi
+
+install -o root -g root -m 0644 "$share_dir/systemd/fprintd.service" /etc/systemd/system/fprintd.service
+install -d -o root -g root -m 0755 \
+  /etc/systemd/system/fprintd.service.d \
+  /etc/systemd/system/t2-native-first-run.service.d \
+  /etc/systemd/system/t2-touchid-adaptive-sync.service.d
+
+printf '[Service]\nBindReadOnlyPaths=%s\n' "$target_home" \
+  >/etc/systemd/system/fprintd.service.d/05-account-home.conf
+printf '[Unit]\n# Linux-native E4 authority owns activation.\n' \
+  >/etc/systemd/system/fprintd.service.d/10-authority.conf
+printf '[Service]\nSetCredential=t2-touchid-password:native-first-run-credential-unavailable\nLoadCredentialEncrypted=t2-touchid-password:/etc/credstore.encrypted/t2-touchid-password\n' \
+  >/etc/systemd/system/t2-native-first-run.service.d/10-authority.conf
+printf '[Service]\nBindReadOnlyPaths=%s\nEnvironment=SUDO_UID=%s\n' "$target_home" "$target_uid" \
+  >/etc/systemd/system/t2-touchid-adaptive-sync.service.d/05-account-home.conf
+chmod 0644 \
+  /etc/systemd/system/fprintd.service.d/05-account-home.conf \
+  /etc/systemd/system/fprintd.service.d/10-authority.conf \
+  /etc/systemd/system/t2-native-first-run.service.d/10-authority.conf \
+  /etc/systemd/system/t2-touchid-adaptive-sync.service.d/05-account-home.conf
+
+modprobe_changed=0
+install -d -o root -g root -m 0755 /etc/modprobe.d /etc/dbus-1/system.d
+transport_conf='# observation-only by default; t2-sep-transport-load passes register_ool=1 explicitly'
+boot_state_conf=$'options applesmc t2_sep_boot_state=1 t2_sep_epoch_major=1 t2_sep_epoch_minor=0\nsoftdep t2_sep_transport pre: applesmc'
+if [[ ! -f /etc/modprobe.d/t2-sep-transport.conf ]] || [[ $(</etc/modprobe.d/t2-sep-transport.conf) != "$transport_conf" ]]; then
+  printf '%s\n' "$transport_conf" >/etc/modprobe.d/t2-sep-transport.conf
+  chmod 0644 /etc/modprobe.d/t2-sep-transport.conf
+  modprobe_changed=1
+fi
+if [[ ! -f /etc/modprobe.d/t2-sep-boot-state.conf ]] || [[ $(</etc/modprobe.d/t2-sep-boot-state.conf) != "$boot_state_conf" ]]; then
+  printf '%s\n' "$boot_state_conf" >/etc/modprobe.d/t2-sep-boot-state.conf
+  chmod 0644 /etc/modprobe.d/t2-sep-boot-state.conf
+  modprobe_changed=1
+fi
+if (( modprobe_changed )); then
+  rebuild_boot_images
+fi
+
+cat >/etc/dbus-1/system.d/99-t2-touchid-fprint.conf <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <policy context="default"><deny send_destination="net.reactivated.Fprint"/></policy>
+  <policy user="root"><allow own="net.reactivated.Fprint"/><allow send_destination="net.reactivated.Fprint"/></policy>
+  <policy user="$target_user"><allow send_destination="net.reactivated.Fprint"/></policy>
+</busconfig>
+EOF
+chmod 0644 /etc/dbus-1/system.d/99-t2-touchid-fprint.conf
+
+runuser -u "$target_user" -- install -d -m 0755 "$target_home/.config/systemd/user"
+runuser -u "$target_user" -- install -m 0644 \
+  "$share_dir/systemd-user/"*.service \
+  "$target_home/.config/systemd/user/"
+
+systemd-tmpfiles --create /usr/lib/tmpfiles.d/t2-touchid.conf >/dev/null
+systemctl daemon-reload
+systemctl reload dbus.service
+systemctl enable \
+  t2-sep-transport.service \
+  t2-biometric-port-refresh.service \
+  t2-biometric-ready.service \
+  fprintd.service
+systemctl disable --now t2-keybag-load.service t2-credential-unlock.service t2-interactive-unlock.service 2>/dev/null || true
+
+target_runtime_dir=/run/user/$target_uid
+if [[ -S $target_runtime_dir/bus ]]; then
+  runuser -u "$target_user" -- env \
+    XDG_RUNTIME_DIR="$target_runtime_dir" \
+    DBUS_SESSION_BUS_ADDRESS="unix:path=$target_runtime_dir/bus" \
+    systemctl --user daemon-reload || true
+fi
+
+# Stop upper services (including any running stock fprintd) while keeping a
+# matching SEP-pinned live transport resident.
+systemctl stop \
+  fprintd.service \
+  t2-touchid-post-reboot.service \
+  t2-native-first-run.service \
+  t2-biometric-ready.service 2>/dev/null || true
+if (( ! live_transport_matches )); then
+  systemctl stop t2-sep-transport.service t2-biometric-port-refresh.service t2-bridge-network.service 2>/dev/null || true
+fi
+systemctl reset-failed \
+  t2-bridge-network.service \
+  t2-biometric-port-refresh.service \
+  t2-sep-transport.service \
+  t2-native-first-run.service \
+  t2-biometric-ready.service \
+  t2-touchid-post-reboot.service \
+  fprintd.service 2>/dev/null || true
+
+start_stage t2-biometric-port-refresh.service "BridgeOS biometric port discovery"
+start_stage t2-native-first-run.service "Linux-native authority provisioning"
+start_stage t2-biometric-ready.service "biometric transport readiness"
+start_stage t2-touchid-post-reboot.service "mutation reconciliation"
+start_stage fprintd.service "fprintd activation"
+
+apply_pam_stack
+
+cat <<'EOF'
+
+Apple T2 Touch ID is provisioned and active.
+Password authentication remains available as fallback everywhere.
+
+Next steps:
+  t2-touchid-enroll
+  t2-touchid-verify
+  omarchy-t2-touchid-status
+EOF

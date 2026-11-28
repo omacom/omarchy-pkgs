@@ -1,0 +1,92 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+
+set -euo pipefail
+
+sys_root=${OMARCHY_T2_SYS_ROOT:-/sys}
+pam_dir=${OMARCHY_T2_PAM_DIR:-/etc/pam.d}
+running_kernel=$(uname -r)
+
+t2_hw="absent"
+for path in "$sys_root"/bus/pci/devices/*; do
+  [[ -r $path/vendor && -r $path/device ]] || continue
+  if [[ $(<"$path/vendor") == "0x106b" && $(<"$path/device") == "0x1802" ]]; then
+    t2_hw="present (PCI 106b:1802)"
+    break
+  fi
+done
+if [[ $t2_hw == "absent" ]]; then
+  for path in "$sys_root"/bus/usb/devices/*/idVendor; do
+    [[ -r $path && -r ${path%/*}/idProduct ]] || continue
+    if [[ $(<"$path") == "05ac" && $(<"${path%/*}/idProduct") == "8233" ]]; then
+      t2_hw="present (USB 05ac:8233)"
+      break
+    fi
+  done
+fi
+
+applesmc_results=()
+for path in "$sys_root"/bus/acpi/devices/APP0001:*/t2_sep_boot_state \
+  "$sys_root"/bus/platform/devices/applesmc*/t2_sep_boot_state; do
+  [[ -e $path ]] || continue
+  if [[ -r $path ]]; then
+    applesmc_results+=("$(<"$path")")
+  else
+    applesmc_results+=("unavailable")
+  fi
+done
+if (( ${#applesmc_results[@]} == 0 )); then
+  applesmc_state="absent"
+elif (( ${#applesmc_results[@]} == 1 )); then
+  applesmc_state=${applesmc_results[0]}
+else
+  applesmc_state="ambiguous"
+fi
+
+transport_state="not loaded"
+if [[ -d $sys_root/module/t2_sep_transport ]]; then
+  transport_state="loaded"
+  [[ -e /dev/t2-aks && -e /dev/t2-acm ]] && transport_state="loaded (/dev/t2-aks, /dev/t2-acm)"
+elif modinfo -k "$running_kernel" -n t2_sep_transport >/dev/null 2>&1; then
+  transport_state="installed on disk (not loaded)"
+fi
+
+pam_active=()
+if [[ -f $pam_dir/sudo ]] && grep -q 't2-pam-fingerprint-ready' "$pam_dir/sudo" 2>/dev/null; then
+  pam_active+=(sudo)
+fi
+if [[ -f $pam_dir/polkit-1 ]] && grep -q 't2-pam-fingerprint-ready' "$pam_dir/polkit-1" 2>/dev/null; then
+  pam_active+=(polkit-1)
+fi
+if [[ -f $pam_dir/omarchy-lock-fingerprint ]] && grep -q 'pam_t2touch_action_prompt\.so' "$pam_dir/omarchy-lock-fingerprint" 2>/dev/null; then
+  pam_active+=(omarchy-lock-fingerprint)
+fi
+if (( ${#pam_active[@]} == 0 )); then
+  pam_state="inactive"
+else
+  pam_state="active (${pam_active[*]})"
+fi
+
+printf '%-28s %s\n' "Kernel:" "$running_kernel"
+printf '%-28s %s\n' "T2 SEP hardware:" "$t2_hw"
+printf '%-28s %s\n' "applesmc state:" "$applesmc_state"
+printf '%-28s %s\n' "T2 transport:" "$transport_state"
+printf '%-28s %s\n' "PAM integration:" "$pam_state"
+
+for unit in \
+  t2-bridge-network.service \
+  t2-biometric-port-refresh.service \
+  t2-sep-transport.service \
+  t2-native-first-run.service \
+  t2-biometric-ready.service \
+  t2-touchid-post-reboot.service \
+  fprintd.service; do
+  state=$(systemctl is-active "$unit" 2>/dev/null || true)
+  printf '%-28s %s\n' "${unit%.service}:" "${state:-inactive}"
+done
+
+target_user=${SUDO_USER:-$(id -un)}
+if command -v fprintd-list >/dev/null 2>&1 && systemctl is-active --quiet fprintd.service 2>/dev/null; then
+  echo
+  fprintd-list "$target_user" 2>&1 || true
+fi
