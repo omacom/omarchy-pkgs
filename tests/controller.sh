@@ -3,6 +3,8 @@
 #
 # The controller's two API functions are overridden with canned responses and
 # a recorder, then each scenario asserts which creates and deletes it issued.
+# Scenarios set variables that the sourced controller reads.
+# shellcheck disable=SC2034
 set -euo pipefail
 ROOT=$(realpath "${BASH_SOURCE[0]%/*}/..")
 
@@ -10,6 +12,11 @@ export REPO=o/r DIGITALOCEAN_TOKEN=x GITHUB_TOKEN=x
 export LOCK=/tmp/controller-test.lock
 unset MAX_AGE_MINUTES MAX_BOOT_MINUTES RUNNER_VERSION RUNNER_SHA256 CLOUD_INIT
 CONTROLLER_LIBRARY_ONLY=1 source "$ROOT/ci/controller.sh"
+
+# The clock stands still, so ages land exactly on their limits.
+TEST_NOW=$(date +%s)
+date() { if [[ $* == +%s ]]; then echo "$TEST_NOW"; else command date "$@"; fi; }
+ago() { date -u -d "@$((TEST_NOW - $1))" +%FT%TZ; }
 
 # Calls are recorded to a file: the controller invokes the API functions
 # inside command substitutions, and a subshell cannot append to an array.
@@ -140,11 +147,11 @@ PY
 MAX_WORKFLOW_TIMEOUT=${INVARIANT_OUT%%$'\t'*}
 echo "${INVARIANT_OUT#*$'\t'}"
 
-NOW=$(date -u +%FT%TZ)
-AT_JOB_WITH_BOOT=$(date -u -d "$((MAX_WORKFLOW_TIMEOUT + MAX_BOOT_MINUTES)) minutes ago" +%FT%TZ)
-AT_MAX_AGE=$(date -u -d "$MAX_AGE_MINUTES minutes ago" +%FT%TZ)
-OLD=$(date -u -d "$((MAX_AGE_MINUTES + 1)) minutes ago" +%FT%TZ)
-STUCK=$(date -u -d "$((MAX_BOOT_MINUTES + 5)) minutes ago" +%FT%TZ)
+NOW=$(ago 0)
+AT_JOB_WITH_BOOT=$(ago $(((MAX_WORKFLOW_TIMEOUT + MAX_BOOT_MINUTES) * 60)))
+AT_MAX_AGE=$(ago $((MAX_AGE_MINUTES * 60)))
+OLD=$(ago $((MAX_AGE_MINUTES * 60 + 1)))
+STUCK=$(ago $(((MAX_BOOT_MINUTES + 5) * 60)))
 
 # Scenario state: DROPLETS is "id status created" lines, QUEUED a count,
 # BUSY a count.
@@ -172,7 +179,10 @@ gh_api() {
 
 creates() { grep -c '^do droplets -X POST' "$CALLS_FILE" || true; }
 deletes() { grep -c '^do droplets/.* -X DELETE' "$CALLS_FILE" || true; }
-run() { : >"$CALLS_FILE"; controller_tick >/dev/null; }
+run() { # run [expected status]
+  local rc=0; : >"$CALLS_FILE"; controller_tick >/dev/null 2>&1 || rc=$?
+  [[ $rc == "${1:-0}" ]] || { echo "FAIL: tick exited $rc, want ${1:-0}"; cat "$CALLS_FILE"; exit 1; }
+}
 check() { # check <name> <expected creates> <expected deletes>
   local c d; c=$(creates); d=$(deletes)
   if [[ "$c" == "$2" && "$d" == "$3" ]]; then echo "PASS: $1"; else echo "FAIL: $1 (creates=$c want $2, deletes=$d want $3)"; cat "$CALLS_FILE"; exit 1; fi
@@ -185,7 +195,7 @@ DROPLETS="1 active $NOW" QUEUED=1 BUSY=0; run; check "one queued, one live and i
 DROPLETS="1 off $NOW" QUEUED=0 BUSY=0; run; check "powered-off droplet reaped" 0 1
 DROPLETS="1 active $AT_JOB_WITH_BOOT" QUEUED=0 BUSY=0; run; check "active droplet at workflow timeout plus boot (${MAX_WORKFLOW_TIMEOUT}m + ${MAX_BOOT_MINUTES}m) is not reaped" 0 0
 DROPLETS="1 active $AT_MAX_AGE" QUEUED=0 BUSY=0; run; check "active droplet at MAX_AGE_MINUTES (${MAX_AGE_MINUTES}m) boundary is not reaped" 0 0
-DROPLETS="1 active $OLD" QUEUED=0 BUSY=0; run; check "over-age droplet reaped even if active" 0 1
+DROPLETS="1 active $OLD" QUEUED=0 BUSY=0; run; check "droplet 1s over MAX_AGE_MINUTES reaped even if active" 0 1
 DROPLETS="1 new $STUCK" QUEUED=1 BUSY=0; run; check "droplet stuck provisioning reaped and replaced" 1 1
 DROPLETS="1 new $NOW" QUEUED=1 BUSY=0; run; check "droplet still provisioning is left to boot" 0 0
 DROPLETS=$'1 active '"$NOW"$'\n2 active '"$NOW"$'\n3 active '"$NOW"$'\n4 active '"$NOW" QUEUED=3 BUSY=4; MAX_DROPLETS=4; run; check "at cap: no creates" 0 0
@@ -200,8 +210,11 @@ do_api() {
   case "$path" in
     sizes\?*) echo '{"sizes":[{"slug":"g5-32vcpu-64gb-50gb","available":true,"regions":["ric1"]},{"slug":"g5-64vcpu-128gb-80gb","available":true,"regions":["ric1"]}]}' ;;
     droplets\?*) printf '%s\n' "$DROPLETS" | jq -Rs '{droplets: [split("\n")[] | select(length>0) | split(" ") | {id: .[0]|tonumber, status: .[1], created_at: .[2], tags: (["omarchy-builder"] + (.[3] // "" | split(",") | map(select(length>0))))}]}' ;;
-    droplets) jq -c . <<<"${*: -1}" >>"$CALLS_FILE"; echo '{"droplet":{"id":999}}' ;;
-    droplets/*) echo '{}' ;;
+    droplets) jq -c . <<<"${*: -1}" >>"$CALLS_FILE"; [[ ${POST_RC:-0} == 0 ]] || { [[ $POST_RC != 22 ]] || echo '{"id":"server_error"}'; return "$POST_RC"; }; echo '{"droplet":{"id":999}}' ;;
+    droplets/*)
+      [[ " ${DELETE_FAIL:-} " != *" ${path#droplets/} "* ]] || { echo '{"id":"server_error","message":"boom"}'; return 22; }
+      [[ " ${DELETE_GONE:-} " != *" ${path#droplets/} "* ]] || { echo '{"id":"not_found"}'; return 22; }
+      echo '{}' ;;
   esac
 }
 gh_api() {
@@ -252,6 +265,26 @@ DROPLETS="" QUEUED=1 QUEUED_LARGE=1; run
   && echo "PASS: the default pool creates before the large pool" \
   || { echo "FAIL: pool order"; grep '^{"name"' "$CALLS_FILE" | jq -r .size; exit 1; }
 
+BOOT=$((MAX_BOOT_MINUTES * 60)) MAX_DROPLETS=2 QUEUED_LARGE=0
+DROPLETS=$'1 off '"$NOW"$'\n2 off '"$NOW" QUEUED=1 DELETE_FAIL=1; run 1
+check "a failed DELETE does not stop the others, and the job gets a new droplet" 1 2
+DROPLETS=$'1 off '"$NOW"$'\n2 active '"$NOW" QUEUED=2; run 1
+check "the droplet left behind holds its slot under the cap" 0 1
+DROPLETS="1 off $NOW" QUEUED=1 DELETE_FAIL="" DELETE_GONE=1; run
+check "a droplet already gone counts as deleted and is replaced" 1 1
+DELETE_GONE=""
+DROPLETS="1 new $(ago "$BOOT")"; run; check "a droplet provisioning for exactly MAX_BOOT_MINUTES is left to boot" 0 0
+DROPLETS="1 new $(ago $((BOOT + 1)))"; run; check "a droplet provisioning 1s past MAX_BOOT_MINUTES is replaced" 1 1
+DROPLETS="1 active garbage"; run 1; check "an unreadable timestamp fails the tick" 0 0
+grep -q '^gh' "$CALLS_FILE" && { echo "FAIL: an unreadable timestamp still scanned the queue"; exit 1; }
+# A create that times out (no body) or gets a 5xx may have started a droplet:
+# the second size is not tried.
+for POST_RC in 28 22; do
+  DROPLETS="" QUEUED=2; SIZES="g5-32vcpu-64gb-50gb g5-64vcpu-128gb-80gb" run 1
+  check "a create failing with curl exit $POST_RC is not retried with another size" 1 0
+done
+POST_RC=0 MAX_DROPLETS=6
+
 # A large in-progress matrix has no waiting jobs on page one. The queued
 # workflow is on page two of the run listing; the same run can appear in
 # both status queries while GitHub updates it, so count its jobs once.
@@ -280,6 +313,30 @@ gh_api() {
 }
 if queued_jobs >/dev/null; then echo "FAIL: a failed later page looks like an empty queue"; exit 1; fi
 echo "PASS: API failures stop the queue query"
+
+# Later pages of droplets and runners count. A failed droplet list fails the
+# tick before the queue scan; it no longer hides behind a process substitution.
+do_api() {
+  echo "do $*" >>"$CALLS_FILE"
+  case "$1" in
+    droplets\?*page=1) [[ -z ${LIST_FAILS:-} ]] || return 22; jq -nc --arg t "$NOW" '{droplets: [range(1; 201) | {id: ., status: "active", created_at: $t}]}' ;;
+    droplets\?*page=2) jq -nc --arg t "$NOW" '{droplets: [{id: 201, status: "off", created_at: $t}]}' ;;
+    *) echo '{}' ;;
+  esac
+}
+gh_api() {
+  echo "gh $1" >>"$CALLS_FILE"
+  case "$1" in
+    */actions/runners\?*page=1) jq -nc '{runners: [range(100) | {busy: false, labels: []}]}' ;;
+    */actions/runners\?*page=2) echo '{"runners":[{"busy":true,"labels":[{"name":"omarchy-builder"}]}]}' ;;
+    *) echo '{"workflow_runs":[]}' ;;
+  esac
+}
+run; grep -q '^do droplets/201 -X DELETE' "$CALLS_FILE" && [[ $(busy_runners) == 1 ]] \
+  && echo "PASS: droplets and runners on second pages count" \
+  || { echo "FAIL: second pages"; cat "$CALLS_FILE"; exit 1; }
+LIST_FAILS=1; run 1; check "a failed droplet list fails the tick" 0 0
+grep -q '^gh' "$CALLS_FILE" && { echo "FAIL: a failed droplet list still scanned the queue"; exit 1; }
 
 # The create body must carry the tag (reaper scope) and substituted user-data.
 BODY_FILE=$(mktemp); trap 'rm -f "$CALLS_FILE" "$BODY_FILE"' EXIT
@@ -329,6 +386,23 @@ for env_case in "RUNNER_VERSION=0.0.0-obsolete" "RUNNER_SHA256=deadbeef" "CLOUD_
   fi
 done
 echo "PASS: obsolete RUNNER_VERSION, RUNNER_SHA256, and CLOUD_INIT env vars warn and use bundled template"
+
+# SSH keys reach user-data literally; anything but one array of strings is
+# refused before a registration token is spent.
+keys='["ssh-ed25519 AAAA a&b|c\\1 $HOME"]'
+CANDIDATES=""; SSH_KEYS_JSON=$keys create_droplet >/dev/null
+jq -e --arg keys "$keys" '.user_data | contains("ssh_authorized_keys: \($keys)\n")' "$BODY_FILE" >/dev/null \
+  && echo "PASS: &, |, backslash and \$ in SSH_KEYS_JSON reach user-data unchanged" \
+  || { echo "FAIL: SSH keys in user-data"; jq -r .user_data "$BODY_FILE" | grep ssh_authorized_keys; exit 1; }
+gh_api() { echo asked >>"$CALLS_FILE"; echo '{"token":"TOK"}'; }
+for bad in 'not-json' '[1]' '["a"] ["b"]'; do
+  : >"$CALLS_FILE"; CANDIDATES=""
+  if SSH_KEYS_JSON=$bad create_droplet >/dev/null 2>&1 || [[ -s $CALLS_FILE ]]; then
+    echo "FAIL: SSH_KEYS_JSON '$bad' was used"; exit 1
+  fi
+done
+echo "PASS: SSH_KEYS_JSON that is not one array of strings creates nothing and asks for no token"
+gh_api() { echo '{"token":"TOK"}'; }
 
 
 # Sizes are tried in SIZES order, each in the regions DigitalOcean lists it
