@@ -335,3 +335,40 @@ fastring --to rc && [[ $(plan_action fast) == current ]] && pass "--fast-ring is
 if "$BIN/promote-channel" --remote "$REMOTE" --fast-ring --from rc --to stable --arch x86_64 >"$T/out" 2>&1; then
   fail "--fast-ring from rc should refuse"
 else grep -q 'fast ring follows edge' "$T/out" && pass "--fast-ring only follows edge" || fail "fast-ring direction reason"; fi
+
+# Disjoint-arch recipes sharing a pkgbase must not clobber each other regardless of dir order.
+recipe disjoint-a '{"source": "local"}' disjoint x86_64
+recipe disjoint-z '{"source": "local", "release_ring": "fast"}' disjoint aarch64
+recipe disjoint2-a '{"source": "local", "release_ring": "fast"}' disjoint2 aarch64
+recipe disjoint2-z '{"source": "local"}' disjoint2 x86_64
+recipe disjoint-unpub-a '{"source": "local"}' disjoint-unpub x86_64
+recipe disjoint-unpub-z '{"source": "local"}' disjoint-unpub aarch64
+mkpkg_par "disjoint 1" "disjoint2 1"
+pub edge "$(pkgf disjoint 1)" "$(pkgf disjoint2 1)"
+: > "$T/record"
+promote disjoint disjoint2 || fail "disjoint-arch promotion failed"
+[[ $(plan_action disjoint) == promote && $(plan_action disjoint2) == promote ]] \
+  && [[ "$(entries rc)" == *"disjoint-1.0-1 "* && "$(entries rc)" == *"disjoint2-1.0-1 "* ]] \
+  && pass "disjoint-arch recipes sharing a pkgbase promote on x86_64 regardless of dir order" || fail "disjoint-arch promotion"
+promote disjoint-unpub && grep -q "disjoint-unpub is not in edge/x86_64; skipping" "$T/out" \
+  && pass "missing named disjoint-arch pkgbase warns instead of misreporting unsupported arch" || fail "disjoint-unpub skip"
+
+# Ambiguous recipes sharing a pkgbase on the target arch must fail closed.
+recipe ambig-a '{"source": "local"}' ambig any
+recipe ambig-z '{"source": "local"}' ambig x86_64
+if promote --dry-run; then fail "ambiguous recipes should fail closed"
+else grep -q "Ambiguous recipes for ambig on x86_64" "$T/out" && pass "ambiguous recipes on target arch fail closed" || fail "ambiguous reason"; fi
+rm -rf "$PKGBUILDS_DIR/ambig-a" "$PKGBUILDS_DIR/ambig-z"
+
+# pinned:true + release_ring:fast is held on edge -> rc (including --fast-ring) and promotes rc -> stable.
+recipe pinned-fast '{"source": "local", "pinned": true, "release_ring": "fast"}'
+mkpkg pinned-fast 1 >/dev/null
+pub edge "$(pkgf pinned-fast 1)"
+: > "$T/record"
+promote pinned-fast && [[ $(plan_action pinned-fast) == hold ]] \
+  && fastring --to rc pinned-fast && [[ $(plan_action pinned-fast) == hold ]] \
+  && pass "pinned+fast package is held on edge -> rc under regular and --fast-ring" || fail "pinned-fast edge->rc"
+pub rc "$(pkgf pinned-fast 1)"
+: > "$T/record"
+"$BIN/promote-channel" --remote "$REMOTE" --from rc --to stable --arch x86_64 --record "$T/record" pinned-fast >"$T/out" 2>&1 \
+  && [[ $(plan_action pinned-fast) == promote ]] && pass "pinned+fast package promotes on rc -> stable" || fail "pinned-fast rc->stable"
