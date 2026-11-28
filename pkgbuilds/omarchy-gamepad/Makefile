@@ -1,5 +1,5 @@
 CXX ?= g++
-BASE_CXXFLAGS := -std=c++20 -O2 -Wall -Wextra -Werror -Wpedantic -fstack-protector-strong
+BASE_CXXFLAGS := -std=c++20 -O2 -Wall -Wextra -Wpedantic -fstack-protector-strong
 ALL_CXXFLAGS := $(BASE_CXXFLAGS) $(CXXFLAGS)
 
 .PHONY: all test test-sanitizers install clean

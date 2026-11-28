@@ -5,7 +5,6 @@
 #include <unistd.h>
 
 #include <array>
-#include <cassert>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -15,6 +14,16 @@
 namespace {
 
 using namespace omarchy::gamepad;
+
+// Always evaluate test conditions even if -DNDEBUG is supplied via CXXFLAGS.
+#define CHECK(cond)                                                          \
+  do {                                                                       \
+    if (!(cond)) {                                                           \
+      std::fprintf(stderr, "CHECK failed at %s:%d: %s\n", __FILE__, __LINE__, \
+                   #cond);                                                   \
+      std::abort();                                                          \
+    }                                                                        \
+  } while (0)
 
 constexpr size_t kBitsPerLong = sizeof(unsigned long) * 8;
 constexpr size_t words_for(unsigned int max_code) {
@@ -28,18 +37,18 @@ void set_bit(std::array<unsigned long, N>& bits, unsigned int bit) {
 
 void write_text(const std::string& path, const std::string& content) {
   int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
-  assert(fd >= 0);
+  CHECK(fd >= 0);
   ssize_t n = write(fd, content.data(), content.size());
-  assert(n == static_cast<ssize_t>(content.size()));
+  CHECK(n == static_cast<ssize_t>(content.size()));
   close(fd);
 }
 
 std::string read_text(const std::string& path) {
   int fd = open(path.c_str(), O_RDONLY);
-  assert(fd >= 0);
-  std::string out(1024, '\0');
+  CHECK(fd >= 0);
+  std::string out(2048, '\0');
   ssize_t n = read(fd, out.data(), out.size());
-  assert(n >= 0);
+  CHECK(n >= 0);
   out.resize(static_cast<size_t>(n));
   close(fd);
   return out;
@@ -57,13 +66,26 @@ void test_gamepad_classification() {
   set_bit(key, BTN_SOUTH);
   set_bit(key, BTN_MODE);
   set_bit(abs, ABS_X);
-  assert(is_gamepad_caps(ev, key, abs, prop));
+  CHECK(is_gamepad_caps(ev, key, abs, prop));
 
   // Motion sensor / IMU node must be rejected even if it had keys/abs.
   set_bit(prop, INPUT_PROP_ACCELEROMETER);
-  assert(!is_gamepad_caps(ev, key, abs, prop));
+  CHECK(!is_gamepad_caps(ev, key, abs, prop));
 
-  // Pure mouse (e.g. Steam Controller lizard mode mouse) must be rejected.
+  // Standalone left Joy-Con (BTN_THUMBL + BTN_DPAD_UP + ABS_X/Y, no BTN_SOUTH).
+  ev.fill(0);
+  key.fill(0);
+  abs.fill(0);
+  prop.fill(0);
+  set_bit(ev, EV_KEY);
+  set_bit(ev, EV_ABS);
+  set_bit(key, BTN_THUMBL);
+  set_bit(key, BTN_DPAD_UP);
+  set_bit(abs, ABS_X);
+  set_bit(abs, ABS_Y);
+  CHECK(is_gamepad_caps(ev, key, abs, prop));
+
+  // Pure mouse (e.g. Steam Controller Puck lizard-mode mouse) must be rejected.
   ev.fill(0);
   key.fill(0);
   abs.fill(0);
@@ -72,7 +94,7 @@ void test_gamepad_classification() {
   set_bit(ev, EV_REL);
   set_bit(key, BTN_LEFT);
   set_bit(key, BTN_RIGHT);
-  assert(!is_gamepad_caps(ev, key, abs, prop));
+  CHECK(!is_gamepad_caps(ev, key, abs, prop));
 
   // Pure keyboard must be rejected.
   ev.fill(0);
@@ -80,101 +102,271 @@ void test_gamepad_classification() {
   set_bit(ev, EV_KEY);
   set_bit(key, KEY_A);
   set_bit(key, KEY_ENTER);
-  assert(!is_gamepad_caps(ev, key, abs, prop));
+  CHECK(!is_gamepad_caps(ev, key, abs, prop));
 
   // Out-of-bounds bit query must safely return false.
-  assert(!test_bit(prop, 99999));
+  CHECK(!test_bit(prop, 99999));
+
+  CHECK(is_event_device_name("event0"));
+  CHECK(is_event_device_name("event21"));
+  CHECK(!is_event_device_name("event"));
+  CHECK(!is_event_device_name("event21a"));
+  CHECK(!is_event_device_name("js0"));
 }
 
-void test_axis_deadzone_and_buttons() {
+void test_axis_deadzone_and_steam_controller_hats() {
   AxisTracker tracker;
-  tracker.set_range(ABS_X, AxisRange{-32768, 32767, 128});
-  tracker.set_range(ABS_Z, AxisRange{0, 255, 0});
+  // Seeded centered stick: first deliberate flick must count immediately.
+  tracker.seed_axis(ABS_X, AxisRange{-32767, 32767, 0}, 0);
+  CHECK(!tracker.has_displaced());
+
+  struct input_event ev {};
+  ev.type = EV_ABS;
+  ev.code = ABS_X;
+  ev.value = 20000;
+  CHECK(is_activity_event(ev, tracker));
+  CHECK(tracker.has_displaced());
+
+  // Small jitter around held position shouldn't re-trigger; larger move should.
+  ev.value = 20100;
+  CHECK(!is_activity_event(ev, tracker));
+  ev.value = 30000;
+  CHECK(is_activity_event(ev, tracker));
+
+  // Deliberate return to neutral refreshes grace and clears displaced flag.
+  ev.value = 0;
+  CHECK(is_activity_event(ev, tracker));
+  CHECK(!tracker.has_displaced());
+
+  // Off-center resting stick drift calibrated via seed_axis must stay quiet.
+  tracker.seed_axis(ABS_Y, AxisRange{-32768, 32767, 128}, 1800);
+  CHECK(!tracker.has_displaced());
+  ev.code = ABS_Y;
+  ev.value = 2400;
+  CHECK(!is_activity_event(ev, tracker));
+  ev.value = 1200;
+  CHECK(!is_activity_event(ev, tracker));
+
+  // Stick already held during hotplug keeps expected neutral baseline (0).
+  tracker.seed_axis(ABS_RX, AxisRange{-32767, 32767, 0}, 28000);
+  CHECK(tracker.has_displaced());
+  ev.code = ABS_RX;
+  ev.value = 0;
+  CHECK(is_activity_event(ev, tracker));
+  CHECK(!tracker.has_displaced());
+
+  // Steam Controller Puck analog trackpad (ABS_HAT0X: -32767..32767) and
+  // analog trigger (ABS_HAT2X: 0..32767) must apply analog deadzone, NOT
+  // digital hat rules.
+  tracker.seed_axis(ABS_HAT0X, AxisRange{-32767, 32767, 0}, 0);
+  tracker.seed_axis(ABS_HAT2X, AxisRange{0, 32767, 0}, 0);
+
+  ev.code = ABS_HAT0X;
+  ev.value = 200;  // tiny trackpad noise
+  CHECK(!is_activity_event(ev, tracker));
+  ev.value = 20000;  // deliberate trackpad swipe
+  CHECK(is_activity_event(ev, tracker));
+  ev.value = 0;
+  CHECK(is_activity_event(ev, tracker));
+
+  ev.code = ABS_HAT2X;
+  ev.value = 1;  // trigger rest wobble must not inhibit idle
+  CHECK(!is_activity_event(ev, tracker));
+  ev.value = 10000;  // deliberate trigger pull (>20% of 32767 = 6553)
+  CHECK(is_activity_event(ev, tracker));
+  CHECK(tracker.has_displaced());
+  ev.value = 0;
+  CHECK(is_activity_event(ev, tracker));
+  CHECK(!tracker.has_displaced());
+
+  // Standard discrete D-pad hat (-1..1) still counts immediately.
+  tracker.seed_axis(ABS_HAT1X, AxisRange{-1, 1, 0}, 0);
+  ev.code = ABS_HAT1X;
+  ev.value = -1;
+  CHECK(is_activity_event(ev, tracker));
+  CHECK(tracker.has_displaced());
+  ev.value = 0;
+  CHECK(is_activity_event(ev, tracker));
+  CHECK(!tracker.has_displaced());
+
+  // First event on an unseeded axis that is already a fast flick must count.
+  AxisTracker unseeded;
+  unseeded.set_range(ABS_X, AxisRange{-32767, 32767, 0});
+  ev.code = ABS_X;
+  ev.value = 25000;
+  CHECK(is_activity_event(ev, unseeded));
+  CHECK(unseeded.has_displaced());
+}
+
+void test_device_input_state_guide_and_syn_dropped() {
+  DeviceInputState state;
+  state.tracker().seed_axis(ABS_X, AxisRange{-32767, 32767, 0}, 0);
 
   struct input_event ev {};
 
-  // First sample establishes resting baseline (off-center stick drift).
-  ev.type = EV_ABS;
-  ev.code = ABS_X;
-  ev.value = 1800;
-  assert(!is_activity_event(ev, tracker));
-
-  // Small drift around resting position must not wake/inhibit idle.
-  ev.value = 2400;
-  assert(!is_activity_event(ev, tracker));
-  ev.value = 1200;
-  assert(!is_activity_event(ev, tracker));
-
-  // Deliberate stick push (>20% of 65535 = 13107) must count as activity.
-  ev.value = 20000;
-  assert(is_activity_event(ev, tracker));
-
-  // Resting jitter near held position shouldn't re-trigger unnecessarily; moving
-  // further should.
-  ev.value = 20100;
-  assert(!is_activity_event(ev, tracker));
-  ev.value = 30000;
-  assert(is_activity_event(ev, tracker));
-
-  // Trigger pull from 0 -> 100 (>20% of 255 = 51).
-  ev.code = ABS_Z;
-  ev.value = 0;
-  assert(!is_activity_event(ev, tracker));
-  ev.value = 10;
-  assert(!is_activity_event(ev, tracker));
-  ev.value = 120;
-  assert(is_activity_event(ev, tracker));
-
-  // D-pad hat press counts immediately.
-  ev.code = ABS_HAT0X;
-  ev.value = -1;
-  assert(is_activity_event(ev, tracker));
-  ev.value = 0;
-  assert(is_activity_event(ev, tracker));
-
-  // Button press and release count; key repeat (value=2) does not.
+  // Short Guide tap launches on release, not on initial press.
   ev.type = EV_KEY;
-  ev.code = BTN_SOUTH;
-  ev.value = 1;
-  assert(is_activity_event(ev, tracker));
-  assert(!is_guide_button_press(ev));
-  ev.value = 2;
-  assert(!is_activity_event(ev, tracker));
-  ev.value = 0;
-  assert(is_activity_event(ev, tracker));
-
-  // Guide / Steam button press detection.
   ev.code = BTN_MODE;
   ev.value = 1;
-  assert(is_guide_button_press(ev));
+  auto act = state.on_event(ev, 1000);
+  CHECK(act.activity);
+  CHECK(!act.launch_guide);
+  CHECK(state.has_held_input());
+
   ev.value = 0;
-  assert(!is_guide_button_press(ev));
+  act = state.on_event(ev, 1300);
+  CHECK(act.activity);
+  CHECK(act.launch_guide);
+  CHECK(!state.has_held_input());
+
+  // Long Guide hold (e.g. powering off wireless controller) must NOT launch.
+  ev.value = 1;
+  act = state.on_event(ev, 5000);
+  CHECK(!act.launch_guide);
+  ev.value = 0;
+  act = state.on_event(ev, 7500);
+  CHECK(act.activity);
+  CHECK(!act.launch_guide);
+
+  // Guide chord (Guide + South) must NOT launch Steam.
+  ev.code = BTN_MODE;
+  ev.value = 1;
+  CHECK(!state.on_event(ev, 10000).launch_guide);
+  ev.code = BTN_SOUTH;
+  ev.value = 1;
+  CHECK(!state.on_event(ev, 10100).launch_guide);
+  ev.value = 0;
+  CHECK(!state.on_event(ev, 10200).launch_guide);
+  ev.code = BTN_MODE;
+  ev.value = 0;
+  CHECK(!state.on_event(ev, 10300).launch_guide);
+
+  // Key repeat (value=2) is ignored.
+  ev.code = BTN_SOUTH;
+  ev.value = 2;
+  CHECK(!state.on_event(ev, 11000).activity);
+
+  // SYN_DROPPED discards events until SYN_REPORT, cancels pending Guide, and
+  // requests resync.
+  ev.code = BTN_MODE;
+  ev.value = 1;
+  (void)state.on_event(ev, 12000);
+
+  ev.type = EV_SYN;
+  ev.code = SYN_DROPPED;
+  ev.value = 0;
+  act = state.on_event(ev, 12010);
+  CHECK(!act.activity && !act.launch_guide && !act.need_resync);
+
+  ev.type = EV_KEY;
+  ev.code = BTN_MODE;
+  ev.value = 0;
+  act = state.on_event(ev, 12020);
+  CHECK(!act.activity && !act.launch_guide);
+
+  ev.type = EV_SYN;
+  ev.code = SYN_REPORT;
+  ev.value = 0;
+  act = state.on_event(ev, 12030);
+  CHECK(act.need_resync);
+
+  // Resyncing with BTN_MODE held must track held state without launching on
+  // subsequent release.
+  std::array<unsigned long, words_for(KEY_MAX)> key_bits {};
+  set_bit(key_bits, BTN_MODE);
+  state.resync_keys(key_bits);
+  CHECK(state.has_held_input());
+
+  ev.type = EV_KEY;
+  ev.code = BTN_MODE;
+  ev.value = 0;
+  act = state.on_event(ev, 12100);
+  CHECK(!act.launch_guide);
+  CHECK(!state.has_held_input());
 }
 
-void test_debouncer_and_uevent_filter() {
+void test_activity_controller_held_and_stale_expiry() {
+  ActivityController ctrl(60000, 180000);
+  CHECK(!ctrl.active());
+  CHECK(ctrl.on_activity(1000));
+  CHECK(ctrl.active());
+
+  // Stale epoll timerfd event (expirations == 0) must NOT clear active.
+  CHECK(ctrl.on_grace_expired(61000, false, 0) == GraceExpiryAction::kNone);
+  CHECK(ctrl.active());
+
+  // Held input extends active up to the safety cap.
+  int64_t next_ms = 0;
+  CHECK(ctrl.on_grace_expired(61000, true, 1, &next_ms) ==
+        GraceExpiryAction::kExtend);
+  CHECK(next_ms == 60000);
+  CHECK(ctrl.active());
+
+  // Once continuous held duration hits cap without new events, deactivate.
+  CHECK(ctrl.on_grace_expired(181000, true, 1, &next_ms) ==
+        GraceExpiryAction::kDeactivate);
+  CHECK(!ctrl.active());
+
+  // Normal unheld expiry deactivates immediately.
+  CHECK(ctrl.on_activity(200000));
+  CHECK(ctrl.on_grace_expired(260000, false, 1) ==
+        GraceExpiryAction::kDeactivate);
+  CHECK(!ctrl.active());
+}
+
+void test_debouncer_uevent_and_cli() {
   LaunchDebouncer debouncer(3000);
-  assert(debouncer.allow(1000));
-  assert(!debouncer.allow(2000));
-  assert(!debouncer.allow(3999));
-  assert(debouncer.allow(4000));
-  assert(!debouncer.allow(5000));
+  CHECK(debouncer.allow(1000));
+  CHECK(!debouncer.allow(2000));
+  CHECK(!debouncer.allow(3999));
+  CHECK(debouncer.allow(4000));
+  CHECK(!debouncer.allow(5000));
 
   const char input_uevent[] = "add@/devices/pci/input\0ACTION=add\0SUBSYSTEM=input\0";
-  assert(uevent_is_relevant(std::string_view(input_uevent, sizeof(input_uevent))));
+  CHECK(classify_uevent(std::string_view(input_uevent, sizeof(input_uevent))) ==
+        UeventKind::kInput);
+  CHECK(uevent_is_relevant(std::string_view(input_uevent, sizeof(input_uevent))));
 
   const char ps_uevent[] = "change@/devices/ps\0SUBSYSTEM=power_supply\0";
-  assert(uevent_is_relevant(std::string_view(ps_uevent, sizeof(ps_uevent))));
+  CHECK(classify_uevent(std::string_view(ps_uevent, sizeof(ps_uevent))) ==
+        UeventKind::kPowerSupply);
 
   const char net_uevent[] = "add@/devices/virtual/net/veth0\0SUBSYSTEM=net\0";
-  assert(!uevent_is_relevant(std::string_view(net_uevent, sizeof(net_uevent))));
+  CHECK(classify_uevent(std::string_view(net_uevent, sizeof(net_uevent))) ==
+        UeventKind::kNone);
+  CHECK(!uevent_is_relevant(std::string_view(net_uevent, sizeof(net_uevent))));
+
+  // CLI validation rejects bad flags/values instead of silently ignoring them.
+  CliOptions opts;
+  std::string err;
+  const char* good_argv[] = {"omarchy-gamepadd", "--state-file", "/tmp/x.json",
+                             "--grace-seconds", "45"};
+  CHECK(parse_cli_args(5, good_argv, opts, err));
+  CHECK(opts.state_path == "/tmp/x.json");
+  CHECK(opts.grace_seconds == 45);
+  CHECK(!opts.show_help);
+
+  const char* bad_flag[] = {"omarchy-gamepadd", "--unknown"};
+  CHECK(!parse_cli_args(2, bad_flag, opts, err));
+
+  const char* bad_grace[] = {"omarchy-gamepadd", "--grace-seconds", "0"};
+  CHECK(!parse_cli_args(3, bad_grace, opts, err));
+
+  const char* missing_val[] = {"omarchy-gamepadd", "--state-file"};
+  CHECK(!parse_cli_args(2, missing_val, opts, err));
 }
 
-void test_json_and_atomic_write() {
+void test_json_utf8_and_atomic_write() {
+  // Valid multibyte UTF-8 passes through; truncated/invalid bytes become U+FFFD.
+  CHECK(json_escape("caf\xc3\xa9") == "caf\xc3\xa9");
+  CHECK(json_escape(std::string_view("pad\xc3", 4)) == "pad\xef\xbf\xbd");
+  CHECK(json_escape(std::string_view("bad\xff!", 5)) == "bad\xef\xbf\xbd!");
+
   ControllerState c1;
   c1.id = "event7";
   c1.name = "Valve \"Steam\"\nController\t\\2026";
   c1.vendor = hex_id(0x28de);
-  c1.product = hex_id(0x1302);
+  c1.product = hex_id(0x1304);
   c1.transport = transport_name(BUS_USB);
   c1.battery = 87;
   c1.battery_status = "Discharging";
@@ -187,20 +379,21 @@ void test_json_and_atomic_write() {
   c2.transport = transport_name(BUS_BLUETOOTH);
 
   std::string json = serialize_state_json(4242, true, {c1, c2});
-  assert(json.find("\"version\":1") != std::string::npos);
-  assert(json.find("\"pid\":4242") != std::string::npos);
-  assert(json.find("\"active\":true") != std::string::npos);
-  assert(json.find("Valve \\\"Steam\\\"\\nController\\t\\\\2026") != std::string::npos);
-  assert(json.find("\"vendor\":\"28de\"") != std::string::npos);
-  assert(json.find("\"battery\":87") != std::string::npos);
-  assert(json.find("\"battery\":null") != std::string::npos);
+  CHECK(json.find("\"version\":1") != std::string::npos);
+  CHECK(json.find("\"pid\":4242") != std::string::npos);
+  CHECK(json.find("\"active\":true") != std::string::npos);
+  CHECK(json.find("Valve \\\"Steam\\\"\\nController\\t\\\\2026") !=
+        std::string::npos);
+  CHECK(json.find("\"vendor\":\"28de\"") != std::string::npos);
+  CHECK(json.find("\"battery\":87") != std::string::npos);
+  CHECK(json.find("\"battery\":null") != std::string::npos);
 
   char tmpl[] = "/tmp/omarchy-gamepadd-test-XXXXXX";
   char* dir = mkdtemp(tmpl);
-  assert(dir != nullptr);
+  CHECK(dir != nullptr);
   std::string state_file = std::string(dir) + "/sub/state.json";
-  assert(write_file_atomic(state_file, json));
-  assert(read_text(state_file) == json);
+  CHECK(write_file_atomic(state_file, json));
+  CHECK(read_text(state_file) == json);
 
   unlink(state_file.c_str());
   rmdir((std::string(dir) + "/sub").c_str());
@@ -208,70 +401,125 @@ void test_json_and_atomic_write() {
 }
 
 void test_steam_pid_and_battery_parsing() {
-  assert(!parse_pid_string("").has_value());
-  assert(!parse_pid_string("0").has_value());
-  assert(!parse_pid_string("1").has_value());
-  assert(!parse_pid_string("abc").has_value());
-  assert(parse_pid_string(" 12345\n") == 12345);
-  assert(is_steam_process_comm("steam\n"));
-  assert(is_steam_process_comm("steamwebhelper"));
-  assert(!is_steam_process_comm("steam-runtime"));
+  CHECK(!parse_pid_string("").has_value());
+  CHECK(!parse_pid_string("0").has_value());
+  CHECK(!parse_pid_string("1").has_value());
+  CHECK(!parse_pid_string("abc").has_value());
+  CHECK(parse_pid_string(" 12345\n") == 12345);
+  CHECK(is_steam_process_comm("steam\n"));
+  CHECK(!is_steam_process_comm("steamwebhelper"));
+  CHECK(!is_steam_process_comm("steam-runtime"));
+  CHECK(is_proc_stat_alive("1234 (steam) S 1 1234 1234 0 -1"));
+  CHECK(!is_proc_stat_alive("1234 (steam) Z 1 1234 1234 0 -1"));
 
   // Synthetic home + proc tree to test Steam detection without touching host.
   char tmpl[] = "/tmp/omarchy-steam-test-XXXXXX";
   char* root = mkdtemp(tmpl);
-  assert(root != nullptr);
+  CHECK(root != nullptr);
 
   std::string base(root);
-  assert(mkdir((base + "/home").c_str(), 0700) == 0);
-  assert(mkdir((base + "/home/.steam").c_str(), 0700) == 0);
-  assert(mkdir((base + "/proc").c_str(), 0700) == 0);
-  assert(mkdir((base + "/proc/9999").c_str(), 0700) == 0);
+  CHECK(mkdir((base + "/home").c_str(), 0700) == 0);
+  CHECK(mkdir((base + "/home/.steam").c_str(), 0700) == 0);
+  CHECK(mkdir((base + "/proc").c_str(), 0700) == 0);
+  CHECK(mkdir((base + "/proc/9999").c_str(), 0700) == 0);
 
   write_text(base + "/home/.steam/steam.pid", "9999\n");
   write_text(base + "/proc/9999/comm", "bash\n");
-  assert(!is_steam_running(base + "/home", base + "/proc"));
+  CHECK(!is_steam_running(base + "/home", base + "/proc"));
 
+  // Zombie steam process must not suppress launch.
   write_text(base + "/proc/9999/comm", "steam\n");
-  assert(is_steam_running(base + "/home", base + "/proc"));
+  write_text(base + "/proc/9999/stat", "9999 (steam) Z 1 9999 9999 0 -1\n");
+  CHECK(!is_steam_running(base + "/home", base + "/proc"));
 
-  // Synthetic sysfs tree to test controller battery reading.
-  assert(mkdir((base + "/sys").c_str(), 0700) == 0);
-  assert(mkdir((base + "/sys/devices").c_str(), 0700) == 0);
-  assert(mkdir((base + "/sys/devices/hid0").c_str(), 0700) == 0);
-  assert(mkdir((base + "/sys/devices/hid0/input0").c_str(), 0700) == 0);
-  assert(mkdir((base + "/sys/devices/hid0/power_supply").c_str(), 0700) == 0);
-  assert(mkdir((base + "/sys/devices/hid0/power_supply/steam-controller-battery").c_str(), 0700) == 0);
-  assert(mkdir((base + "/sys/class").c_str(), 0700) == 0);
-  assert(mkdir((base + "/sys/class/input").c_str(), 0700) == 0);
-  assert(mkdir((base + "/sys/class/input/event42").c_str(), 0700) == 0);
-  assert(symlink((base + "/sys/devices/hid0/input0").c_str(),
-                 (base + "/sys/class/input/event42/device").c_str()) == 0);
+  // Live steam process owned by current user must be detected.
+  write_text(base + "/proc/9999/stat", "9999 (steam) S 1 9999 9999 0 -1\n");
+  CHECK(is_steam_running(base + "/home", base + "/proc"));
 
-  write_text(base + "/sys/devices/hid0/power_supply/steam-controller-battery/scope", "Device\n");
-  write_text(base + "/sys/devices/hid0/power_supply/steam-controller-battery/capacity", "74\n");
-  write_text(base + "/sys/devices/hid0/power_supply/steam-controller-battery/status", "Discharging\n");
+  // Synthetic sysfs tree matching real depth-2 hid-steam layout:
+  // /sys/devices/usb3/0003:28DE:1304.0006/input/input39 (depth 0)
+  // /sys/devices/usb3/0003:28DE:1304.0006/power_supply/steam-FXA... (depth 2)
+  CHECK(mkdir((base + "/sys").c_str(), 0700) == 0);
+  CHECK(mkdir((base + "/sys/devices").c_str(), 0700) == 0);
+  CHECK(mkdir((base + "/sys/devices/usb3").c_str(), 0700) == 0);
+  CHECK(mkdir((base + "/sys/devices/usb3/0003:28DE:1304.0006").c_str(), 0700) ==
+        0);
+  CHECK(mkdir((base + "/sys/devices/usb3/0003:28DE:1304.0006/input").c_str(),
+              0700) == 0);
+  CHECK(mkdir((base + "/sys/devices/usb3/0003:28DE:1304.0006/input/input39")
+                  .c_str(),
+              0700) == 0);
+  CHECK(mkdir((base + "/sys/devices/usb3/0003:28DE:1304.0006/power_supply")
+                  .c_str(),
+              0700) == 0);
+  CHECK(mkdir((base + "/sys/devices/usb3/0003:28DE:1304.0006/power_supply/"
+                      "steam-FXA99635047C7")
+                  .c_str(),
+              0700) == 0);
+  CHECK(mkdir((base + "/sys/devices/usb3/0003:28DE:1304.0006/power_supply/"
+                      "aaa-usb-port")
+                  .c_str(),
+              0700) == 0);
+  CHECK(mkdir((base + "/sys/class").c_str(), 0700) == 0);
+  CHECK(mkdir((base + "/sys/class/input").c_str(), 0700) == 0);
+  CHECK(mkdir((base + "/sys/class/input/event21").c_str(), 0700) == 0);
+  CHECK(symlink(
+            (base + "/sys/devices/usb3/0003:28DE:1304.0006/input/input39")
+                .c_str(),
+            (base + "/sys/class/input/event21/device").c_str()) == 0);
 
-  auto batt = read_controller_battery("event42", base + "/sys");
-  assert(batt.has_value());
-  assert(batt->capacity == 74);
-  assert(batt->status == "Discharging");
+  // Non-battery supply sorted before the real battery must be ignored.
+  write_text(base + "/sys/devices/usb3/0003:28DE:1304.0006/power_supply/"
+                    "aaa-usb-port/type",
+             "USB\n");
+  write_text(base + "/sys/devices/usb3/0003:28DE:1304.0006/power_supply/"
+                    "aaa-usb-port/scope",
+             "Device\n");
+  write_text(base + "/sys/devices/usb3/0003:28DE:1304.0006/power_supply/"
+                    "aaa-usb-port/capacity",
+             "10\n");
+
+  write_text(base + "/sys/devices/usb3/0003:28DE:1304.0006/power_supply/"
+                    "steam-FXA99635047C7/type",
+             "Battery\n");
+  write_text(base + "/sys/devices/usb3/0003:28DE:1304.0006/power_supply/"
+                    "steam-FXA99635047C7/scope",
+             "Device\n");
+  write_text(base + "/sys/devices/usb3/0003:28DE:1304.0006/power_supply/"
+                    "steam-FXA99635047C7/capacity",
+             "74\n");
+  write_text(base + "/sys/devices/usb3/0003:28DE:1304.0006/power_supply/"
+                    "steam-FXA99635047C7/status",
+             "Discharging\n");
+
+  auto batt = read_controller_battery("event21", base + "/sys");
+  CHECK(batt.has_value());
+  CHECK(batt->capacity == 74);
+  CHECK(batt->status == "Discharging");
+
+  // Out-of-range bogus capacity (-1) must be ignored, not clamped to 0.
+  write_text(base + "/sys/devices/usb3/0003:28DE:1304.0006/power_supply/"
+                    "steam-FXA99635047C7/capacity",
+             "-1\n");
+  CHECK(!read_controller_battery("event21", base + "/sys").has_value());
 
   // Traversal attempt must be rejected.
-  assert(!read_controller_battery("../event42", base + "/sys").has_value());
+  CHECK(!read_controller_battery("../event21", base + "/sys").has_value());
 
   // Clean up synthetic tree.
   std::string cmd = "rm -rf '" + base + "'";
-  assert(std::system(cmd.c_str()) == 0);
+  CHECK(std::system(cmd.c_str()) == 0);
 }
 
 }  // namespace
 
 int main() {
   test_gamepad_classification();
-  test_axis_deadzone_and_buttons();
-  test_debouncer_and_uevent_filter();
-  test_json_and_atomic_write();
+  test_axis_deadzone_and_steam_controller_hats();
+  test_device_input_state_guide_and_syn_dropped();
+  test_activity_controller_held_and_stale_expiry();
+  test_debouncer_uevent_and_cli();
+  test_json_utf8_and_atomic_write();
   test_steam_pid_and_battery_parsing();
   std::printf("All omarchy-gamepadd tests passed.\n");
   return 0;

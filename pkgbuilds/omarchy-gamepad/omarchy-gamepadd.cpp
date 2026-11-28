@@ -5,6 +5,7 @@
 #include <linux/netlink.h>
 #include <signal.h>
 #include <sys/epoll.h>
+#include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
@@ -66,8 +67,31 @@ std::optional<std::string> read_small_file(const std::string& path,
   return out;
 }
 
-bool is_hat_axis(uint16_t code) noexcept {
-  return code >= ABS_HAT0X && code <= ABS_HAT3Y;
+// Distinguish digital D-pad hats (-1..1) from analog axes that hid-steam maps
+// onto ABS_HAT0X..ABS_HAT2Y (trackpads -32767..32767 and triggers 0..32767).
+bool is_discrete_hat_axis(uint16_t code, const AxisRange* range) noexcept {
+  if (code < ABS_HAT0X || code > ABS_HAT3Y) return false;
+  if (!range) return true;
+  return range->minimum >= -1 && range->maximum <= 1 &&
+         range->maximum > range->minimum;
+}
+
+int32_t expected_neutral(const AxisRange& range) noexcept {
+  if (range.minimum < 0 && range.maximum > 0) {
+    return static_cast<int32_t>(
+        (static_cast<int64_t>(range.minimum) + range.maximum) / 2);
+  }
+  return range.minimum;
+}
+
+int64_t compute_axis_threshold(const AxisRange* range) noexcept {
+  if (!range) return 1024;
+  const int64_t span = static_cast<int64_t>(range->maximum) -
+                       static_cast<int64_t>(range->minimum);
+  const int64_t pct_threshold = span > 0 ? std::max<int64_t>(1, span / 5) : 1024;
+  const int64_t flat_threshold =
+      range->flat > 0 ? static_cast<int64_t>(range->flat) * 2 : 0;
+  return std::max(pct_threshold, flat_threshold);
 }
 
 bool is_numeric_name(const char* name) noexcept {
@@ -78,20 +102,11 @@ bool is_numeric_name(const char* name) noexcept {
   return true;
 }
 
-bool is_ignored_power_supply(std::string_view name) noexcept {
+bool is_system_power_supply_name(std::string_view name) noexcept {
   return name.starts_with("BAT") || name.starts_with("AC") ||
          name.starts_with("ADP") || name.starts_with("ucsi") ||
          name.starts_with("macsmc");
 }
-
-#ifndef OMARCHY_GAMEPADD_TESTING
-int64_t monotonic_ms() noexcept {
-  struct timespec ts {};
-  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
-  return static_cast<int64_t>(ts.tv_sec) * 1000 +
-         static_cast<int64_t>(ts.tv_nsec) / 1000000;
-}
-#endif
 
 bool ensure_parent_dir(std::string_view path) {
   auto slash = path.rfind('/');
@@ -101,7 +116,28 @@ bool ensure_parent_dir(std::string_view path) {
   return false;
 }
 
+bool proc_entry_is_live_steam(const std::string& entry_dir, uid_t my_uid) {
+  struct stat st {};
+  if (stat(entry_dir.c_str(), &st) != 0 || st.st_uid != my_uid) return false;
+
+  auto comm = read_small_file(entry_dir + "/comm", 64);
+  if (!comm || !is_steam_process_comm(*comm)) return false;
+
+  // Reject zombies/dead processes if /proc/<pid>/stat is present.
+  if (auto stat_raw = read_small_file(entry_dir + "/stat", 256)) {
+    if (!is_proc_stat_alive(*stat_raw)) return false;
+  }
+  return true;
+}
+
 #ifndef OMARCHY_GAMEPADD_TESTING
+int64_t monotonic_ms() noexcept {
+  struct timespec ts {};
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+  return static_cast<int64_t>(ts.tv_sec) * 1000 +
+         static_cast<int64_t>(ts.tv_nsec) / 1000000;
+}
+
 bool has_executable_in_path(std::string_view binary) {
   if (binary.empty()) return false;
   if (binary.find('/') != std::string_view::npos) {
@@ -130,36 +166,78 @@ bool has_executable_in_path(std::string_view binary) {
   return false;
 }
 
+void write_stderr_literal(std::string_view msg) noexcept {
+  size_t off = 0;
+  while (off < msg.size()) {
+    ssize_t n = write(STDERR_FILENO, msg.data() + off, msg.size() - off);
+    if (n <= 0) break;
+    off += static_cast<size_t>(n);
+  }
+}
+
 void launch_steam_bigpicture() {
   if (!has_executable_in_path("steam")) return;
 
   const bool use_uwsm = has_executable_in_path("uwsm-app");
+  const bool use_systemd_run = has_executable_in_path("systemd-run");
+  if (!use_uwsm && !use_systemd_run) {
+    // Never exec Steam directly inside omarchy-gamepad.service's 16M cgroup
+    // and PrivateTmp/NoNewPrivileges sandbox.
+    write_stderr_literal(
+        "omarchy-gamepadd: cannot launch steam outside service sandbox "
+        "(neither uwsm-app nor systemd-run found)\n");
+    return;
+  }
+
   pid_t pid = fork();
   if (pid != 0) return;
 
-  // Child: detach into a new session and close stdio.
+  // Restore default signal mask and dispositions before exec so uwsm-app's
+  // SIGPIPE timeout trap and Steam's signal handling work normally.
+  sigset_t empty;
+  sigemptyset(&empty);
+  (void)sigprocmask(SIG_SETMASK, &empty, nullptr);
+  signal(SIGPIPE, SIG_DFL);
+  signal(SIGCHLD, SIG_DFL);
+  signal(SIGTERM, SIG_DFL);
+  signal(SIGINT, SIG_DFL);
+  signal(SIGHUP, SIG_DFL);
+
   (void)setsid();
   int devnull = open("/dev/null", O_RDWR);
   if (devnull >= 0) {
     (void)dup2(devnull, STDIN_FILENO);
     (void)dup2(devnull, STDOUT_FILENO);
-    (void)dup2(devnull, STDERR_FILENO);
     if (devnull > STDERR_FILENO) close(devnull);
   }
 
   if (use_uwsm) {
+    // Launch as a transient user service rather than a scope so Steam does not
+    // inherit this daemon's PrivateTmp/NoNewPrivileges namespaces.
     char arg0[] = "uwsm-app";
-    char arg1[] = "--";
-    char arg2[] = "steam";
-    char arg3[] = "-bigpicture";
-    char* const argv[] = {arg0, arg1, arg2, arg3, nullptr};
+    char arg1[] = "-t";
+    char arg2[] = "service";
+    char arg3[] = "--";
+    char arg4[] = "steam";
+    char arg5[] = "-bigpicture";
+    char* const argv[] = {arg0, arg1, arg2, arg3, arg4, arg5, nullptr};
     execvp(arg0, argv);
   }
 
-  char arg0[] = "steam";
-  char arg1[] = "-bigpicture";
-  char* const argv[] = {arg0, arg1, nullptr};
-  execvp(arg0, argv);
+  if (use_systemd_run) {
+    char arg0[] = "systemd-run";
+    char arg1[] = "--user";
+    char arg2[] = "--quiet";
+    char arg3[] = "--collect";
+    char arg4[] = "--";
+    char arg5[] = "steam";
+    char arg6[] = "-bigpicture";
+    char* const argv[] = {arg0, arg1, arg2, arg3, arg4, arg5, arg6, nullptr};
+    execvp(arg0, argv);
+  }
+
+  write_stderr_literal(
+      "omarchy-gamepadd: failed to exec uwsm-app or systemd-run for steam\n");
   _exit(127);
 }
 #endif
@@ -187,6 +265,57 @@ void UniqueFd::reset(int fd) noexcept {
   fd_ = fd;
 }
 
+bool parse_cli_args(int argc,
+                    const char* const* argv,
+                    CliOptions& out,
+                    std::string& error) {
+  error.clear();
+  for (int i = 1; i < argc; ++i) {
+    std::string_view arg(argv[i]);
+    if (arg == "--help" || arg == "-h") {
+      out.show_help = true;
+      return true;
+    }
+    if (arg == "--state-file") {
+      if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+        error = "missing value for --state-file";
+        return false;
+      }
+      out.state_path = argv[++i];
+      continue;
+    }
+    if (arg == "--grace-seconds") {
+      if (i + 1 >= argc) {
+        error = "missing value for --grace-seconds";
+        return false;
+      }
+      const char* raw = argv[++i];
+      char* end = nullptr;
+      errno = 0;
+      long val = std::strtol(raw, &end, 10);
+      if (errno != 0 || !end || end == raw || *end != '\0' || val < 1 ||
+          val > 3600) {
+        error = "invalid --grace-seconds (expected integer 1..3600)";
+        return false;
+      }
+      out.grace_seconds = static_cast<int>(val);
+      continue;
+    }
+    error = "unknown option: ";
+    error.append(arg);
+    return false;
+  }
+  return true;
+}
+
+bool is_event_device_name(std::string_view name) noexcept {
+  if (!name.starts_with("event") || name.size() <= 5) return false;
+  for (size_t i = 5; i < name.size(); ++i) {
+    if (name[i] < '0' || name[i] > '9') return false;
+  }
+  return true;
+}
+
 bool test_bit(std::span<const unsigned long> bits, unsigned int bit) noexcept {
   const size_t word = bit / kBitsPerLong;
   if (word >= bits.size()) return false;
@@ -202,17 +331,24 @@ bool is_gamepad_caps(std::span<const unsigned long> ev_bits,
 
   if (!test_bit(ev_bits, EV_KEY)) return false;
 
-  const bool has_gamepad_btn =
-      test_bit(key_bits, BTN_GAMEPAD) || test_bit(key_bits, BTN_SOUTH) ||
-      test_bit(key_bits, BTN_TRIGGER) || test_bit(key_bits, BTN_THUMB);
+  const bool has_gamepad_btn = test_bit(key_bits, BTN_GAMEPAD) ||
+                               test_bit(key_bits, BTN_TRIGGER) ||
+                               test_bit(key_bits, BTN_THUMB);
   if (has_gamepad_btn) return true;
 
-  // Fallback for controllers that expose BTN_MODE alongside gamepad axes
-  // (excluding mice/touchpads which expose BTN_LEFT).
+  // Reject mice/touchpads (e.g. Steam Controller Puck lizard-mode mouse).
   if (test_bit(key_bits, BTN_LEFT)) return false;
-  if (test_bit(key_bits, BTN_MODE) && test_bit(ev_bits, EV_ABS) &&
+
+  const bool has_gamepad_axes =
+      test_bit(ev_bits, EV_ABS) &&
       (test_bit(abs_bits, ABS_X) || test_bit(abs_bits, ABS_Y) ||
-       test_bit(abs_bits, ABS_HAT0X))) {
+       test_bit(abs_bits, ABS_HAT0X));
+  if (!has_gamepad_axes) return false;
+
+  // Accept controllers exposing BTN_MODE, or standalone Joy-Con (L) which
+  // exposes BTN_THUMBL / BTN_DPAD_* / BTN_TL without BTN_SOUTH or BTN_MODE.
+  if (test_bit(key_bits, BTN_MODE) || test_bit(key_bits, BTN_THUMBL) ||
+      test_bit(key_bits, BTN_DPAD_UP)) {
     return true;
   }
 
@@ -223,51 +359,139 @@ void AxisTracker::set_range(uint16_t code, AxisRange range) {
   ranges_[code] = range;
 }
 
-bool AxisTracker::on_abs_event(uint16_t code, int32_t value) {
+void AxisTracker::seed_axis(uint16_t code,
+                            AxisRange range,
+                            int32_t current_value) {
+  ranges_[code] = range;
   auto& st = states_[code];
-  if (is_hat_axis(code)) {
+  st.initialized = true;
+  st.last_value = current_value;
+
+  if (is_discrete_hat_axis(code, &range)) {
+    st.baseline = 0;
+    st.displaced = (current_value != 0);
+    return;
+  }
+
+  const int32_t neutral = expected_neutral(range);
+  const int64_t threshold = compute_axis_threshold(&range);
+  const int64_t delta =
+      std::llabs(static_cast<int64_t>(current_value) - neutral);
+  if (delta < threshold) {
+    // Mild resting stick drift: calibrate around the observed rest position.
+    st.baseline = current_value;
+    st.displaced = false;
+  } else {
+    // Axis is already held away from neutral on hotplug; keep expected neutral.
+    st.baseline = neutral;
+    st.displaced = true;
+  }
+}
+
+void AxisTracker::resync_value(uint16_t code, int32_t current_value) {
+  const AxisRange* range = nullptr;
+  if (auto it = ranges_.find(code); it != ranges_.end()) {
+    range = &it->second;
+  }
+  auto& st = states_[code];
+  if (!st.initialized) {
+    if (range) {
+      seed_axis(code, *range, current_value);
+    } else {
+      st.initialized = true;
+      st.baseline = current_value;
+      st.last_value = current_value;
+      st.displaced = false;
+    }
+    return;
+  }
+
+  st.last_value = current_value;
+  if (is_discrete_hat_axis(code, range)) {
+    st.displaced = (current_value != 0);
+    return;
+  }
+
+  const int64_t threshold = compute_axis_threshold(range);
+  const int64_t delta =
+      std::llabs(static_cast<int64_t>(current_value) - st.baseline);
+  if (delta >= threshold) {
+    st.displaced = true;
+  } else if (delta < threshold / 2) {
+    st.displaced = false;
+  }
+}
+
+bool AxisTracker::on_abs_event(uint16_t code, int32_t value) {
+  const AxisRange* range = nullptr;
+  if (auto it = ranges_.find(code); it != ranges_.end()) {
+    range = &it->second;
+  }
+
+  auto& st = states_[code];
+  if (is_discrete_hat_axis(code, range)) {
     if (!st.initialized) {
       st.initialized = true;
-      st.baseline = value;
+      st.baseline = 0;
       st.last_value = value;
+      st.displaced = (value != 0);
       return value != 0;
     }
     if (value != st.last_value) {
       st.last_value = value;
+      st.displaced = (value != 0);
       return true;
     }
     return false;
   }
 
+  const int64_t threshold = compute_axis_threshold(range);
   if (!st.initialized) {
     st.initialized = true;
-    st.baseline = value;
     st.last_value = value;
+    if (range) {
+      const int32_t neutral = expected_neutral(*range);
+      const int64_t delta = std::llabs(static_cast<int64_t>(value) - neutral);
+      if (delta >= threshold) {
+        st.baseline = neutral;
+        st.displaced = true;
+        return true;
+      }
+    }
+    st.baseline = value;
+    st.displaced = false;
     return false;
-  }
-
-  int64_t threshold = 1024;
-  if (auto it = ranges_.find(code); it != ranges_.end()) {
-    const int64_t span = static_cast<int64_t>(it->second.maximum) -
-                         static_cast<int64_t>(it->second.minimum);
-    const int64_t pct_threshold = span > 0 ? std::max<int64_t>(1, span / 5) : 1024;
-    const int64_t flat_threshold =
-        it->second.flat > 0 ? static_cast<int64_t>(it->second.flat) * 2 : 0;
-    threshold = std::max(pct_threshold, flat_threshold);
   }
 
   const int64_t delta_from_rest =
       std::llabs(static_cast<int64_t>(value) - static_cast<int64_t>(st.baseline));
   const int64_t delta_from_last =
       std::llabs(static_cast<int64_t>(value) - static_cast<int64_t>(st.last_value));
+  const int64_t step = std::max<int64_t>(1, threshold / 4);
 
-  if (delta_from_rest >= threshold && delta_from_last >= std::max<int64_t>(1, threshold / 4)) {
-    st.last_value = value;
-    return true;
+  if (delta_from_rest >= threshold) {
+    const bool newly_displaced = !st.displaced;
+    st.displaced = true;
+    if (newly_displaced || delta_from_last >= step) {
+      st.last_value = value;
+      return true;
+    }
+    return false;
   }
 
   if (delta_from_rest < threshold / 2) {
+    const bool returning_to_rest = st.displaced;
+    st.displaced = false;
     st.last_value = value;
+    return returning_to_rest;
+  }
+
+  return false;
+}
+
+bool AxisTracker::has_displaced() const noexcept {
+  for (const auto& [_, st] : states_) {
+    if (st.displaced) return true;
   }
   return false;
 }
@@ -275,6 +499,120 @@ bool AxisTracker::on_abs_event(uint16_t code, int32_t value) {
 void AxisTracker::clear() {
   ranges_.clear();
   states_.clear();
+}
+
+EventAction DeviceInputState::on_event(const struct input_event& ev,
+                                       int64_t now_ms) {
+  if (ev.type == EV_SYN) {
+    if (ev.code == SYN_DROPPED) {
+      dropping_sync_ = true;
+      guide_press_ms_.reset();
+      guide_chord_used_ = false;
+      return {};
+    }
+    if (ev.code == SYN_REPORT && dropping_sync_) {
+      dropping_sync_ = false;
+      return EventAction{false, false, true};
+    }
+    return {};
+  }
+
+  if (dropping_sync_) return {};
+
+  if (ev.type == EV_KEY) {
+    if (ev.value == 1) {
+      held_keys_.insert(ev.code);
+      if (ev.code == BTN_MODE) {
+        guide_press_ms_ = now_ms;
+        guide_chord_used_ = false;
+      } else if (guide_press_ms_.has_value()) {
+        guide_chord_used_ = true;
+      }
+      return EventAction{true, false, false};
+    }
+    if (ev.value == 0) {
+      held_keys_.erase(ev.code);
+      bool launch = false;
+      if (ev.code == BTN_MODE && guide_press_ms_.has_value()) {
+        const int64_t held_ms = now_ms - *guide_press_ms_;
+        if (!guide_chord_used_ && held_ms >= 0 &&
+            held_ms <= kGuideShortPressMaxMs) {
+          launch = true;
+        }
+        guide_press_ms_.reset();
+        guide_chord_used_ = false;
+      }
+      return EventAction{true, launch, false};
+    }
+    return {};
+  }
+
+  if (ev.type == EV_ABS) {
+    return EventAction{tracker_.on_abs_event(ev.code, ev.value), false, false};
+  }
+
+  return {};
+}
+
+void DeviceInputState::resync_keys(
+    std::span<const unsigned long> key_state_bits) {
+  held_keys_.clear();
+  guide_press_ms_.reset();
+  guide_chord_used_ = false;
+  for (unsigned int code = 0; code <= KEY_MAX; ++code) {
+    if (test_bit(key_state_bits, code)) {
+      held_keys_.insert(static_cast<uint16_t>(code));
+    }
+  }
+}
+
+bool DeviceInputState::has_held_input() const noexcept {
+  return !held_keys_.empty() || tracker_.has_displaced();
+}
+
+void DeviceInputState::clear() {
+  tracker_.clear();
+  held_keys_.clear();
+  dropping_sync_ = false;
+  guide_press_ms_.reset();
+  guide_chord_used_ = false;
+}
+
+bool ActivityController::on_activity(int64_t now_ms) noexcept {
+  last_event_ms_ = now_ms;
+  if (!active_) {
+    active_ = true;
+    return true;
+  }
+  return false;
+}
+
+GraceExpiryAction ActivityController::on_grace_expired(
+    int64_t now_ms,
+    bool any_held,
+    uint64_t expirations,
+    int64_t* next_timer_ms) noexcept {
+  if (expirations == 0 || !active_) return GraceExpiryAction::kNone;
+
+  if (any_held) {
+    const int64_t elapsed = now_ms - last_event_ms_;
+    if (elapsed >= 0 && elapsed < max_held_extend_ms_) {
+      if (next_timer_ms) {
+        *next_timer_ms =
+            std::min(grace_ms_, max_held_extend_ms_ - elapsed);
+      }
+      return GraceExpiryAction::kExtend;
+    }
+  }
+
+  active_ = false;
+  return GraceExpiryAction::kDeactivate;
+}
+
+bool ActivityController::deactivate() noexcept {
+  if (!active_) return false;
+  active_ = false;
+  return true;
 }
 
 bool LaunchDebouncer::allow(int64_t now_ms) noexcept {
@@ -299,18 +637,21 @@ bool is_guide_button_press(const struct input_event& ev) noexcept {
   return ev.type == EV_KEY && ev.code == BTN_MODE && ev.value == 1;
 }
 
-bool uevent_is_relevant(std::string_view payload) noexcept {
+UeventKind classify_uevent(std::string_view payload) noexcept {
   size_t pos = 0;
   while (pos < payload.size()) {
     size_t end = payload.find('\0', pos);
     if (end == std::string_view::npos) end = payload.size();
     std::string_view line = payload.substr(pos, end - pos);
-    if (line == "SUBSYSTEM=input" || line == "SUBSYSTEM=power_supply") {
-      return true;
-    }
+    if (line == "SUBSYSTEM=input") return UeventKind::kInput;
+    if (line == "SUBSYSTEM=power_supply") return UeventKind::kPowerSupply;
     pos = end + 1;
   }
-  return false;
+  return UeventKind::kNone;
+}
+
+bool uevent_is_relevant(std::string_view payload) noexcept {
+  return classify_uevent(payload) != UeventKind::kNone;
 }
 
 std::string transport_name(uint16_t bustype) {
@@ -331,40 +672,91 @@ std::string hex_id(uint16_t value) {
 }
 
 std::string json_escape(std::string_view input) {
+  constexpr std::string_view kReplacement = "\xef\xbf\xbd";
   std::string out;
   out.reserve(input.size() + 8);
-  for (unsigned char c : input) {
-    switch (c) {
-      case '"':
-        out += "\\\"";
-        break;
-      case '\\':
-        out += "\\\\";
-        break;
-      case '\b':
-        out += "\\b";
-        break;
-      case '\f':
-        out += "\\f";
-        break;
-      case '\n':
-        out += "\\n";
-        break;
-      case '\r':
-        out += "\\r";
-        break;
-      case '\t':
-        out += "\\t";
-        break;
-      default:
-        if (c < 0x20) {
-          char esc[8];
-          std::snprintf(esc, sizeof(esc), "\\u%04x", static_cast<unsigned>(c));
-          out += esc;
-        } else {
-          out.push_back(static_cast<char>(c));
+
+  size_t i = 0;
+  while (i < input.size()) {
+    const unsigned char c = static_cast<unsigned char>(input[i]);
+    if (c < 0x80) {
+      ++i;
+      switch (c) {
+        case '"':
+          out += "\\\"";
+          break;
+        case '\\':
+          out += "\\\\";
+          break;
+        case '\b':
+          out += "\\b";
+          break;
+        case '\f':
+          out += "\\f";
+          break;
+        case '\n':
+          out += "\\n";
+          break;
+        case '\r':
+          out += "\\r";
+          break;
+        case '\t':
+          out += "\\t";
+          break;
+        default:
+          if (c < 0x20) {
+            char esc[8];
+            std::snprintf(esc, sizeof(esc), "\\u%04x",
+                          static_cast<unsigned>(c));
+            out += esc;
+          } else {
+            out.push_back(static_cast<char>(c));
+          }
+          break;
+      }
+      continue;
+    }
+
+    // Validate UTF-8 multibyte sequences so truncated EVIOCGNAME buffers never
+    // emit malformed JSON.
+    size_t len = 0;
+    uint32_t cp = 0;
+    if ((c & 0xE0) == 0xC0) {
+      len = 2;
+      cp = c & 0x1F;
+    } else if ((c & 0xF0) == 0xE0) {
+      len = 3;
+      cp = c & 0x0F;
+    } else if ((c & 0xF8) == 0xF0) {
+      len = 4;
+      cp = c & 0x07;
+    }
+
+    bool valid = (len >= 2) && (i + len <= input.size());
+    if (valid) {
+      for (size_t j = 1; j < len; ++j) {
+        const unsigned char cont = static_cast<unsigned char>(input[i + j]);
+        if ((cont & 0xC0) != 0x80) {
+          valid = false;
+          break;
         }
-        break;
+        cp = (cp << 6) | (cont & 0x3F);
+      }
+      if (valid) {
+        if ((len == 2 && cp < 0x80) || (len == 3 && cp < 0x800) ||
+            (len == 4 && (cp < 0x10000 || cp > 0x10FFFF)) ||
+            (cp >= 0xD800 && cp <= 0xDFFF)) {
+          valid = false;
+        }
+      }
+    }
+
+    if (valid) {
+      out.append(input.substr(i, len));
+      i += len;
+    } else {
+      out.append(kReplacement);
+      ++i;
     }
   }
   return out;
@@ -422,8 +814,16 @@ std::optional<pid_t> parse_pid_string(std::string_view content) noexcept {
 }
 
 bool is_steam_process_comm(std::string_view comm) noexcept {
-  std::string trimmed = trim_copy(comm);
-  return trimmed == "steam" || trimmed == "steamwebhelper";
+  return trim_copy(comm) == "steam";
+}
+
+bool is_proc_stat_alive(std::string_view stat_content) noexcept {
+  auto rparen = stat_content.rfind(')');
+  if (rparen == std::string_view::npos || rparen + 2 >= stat_content.size()) {
+    return false;
+  }
+  const char state = stat_content[rparen + 2];
+  return state != 'Z' && state != 'X' && state != 'x';
 }
 
 bool is_steam_running(std::string_view home_dir, std::string_view proc_root) {
@@ -434,13 +834,10 @@ bool is_steam_running(std::string_view home_dir, std::string_view proc_root) {
     pid_path += "/.steam/steam.pid";
     if (auto content = read_small_file(pid_path, 32)) {
       if (auto pid = parse_pid_string(*content)) {
-        std::string comm_path(proc_root);
-        comm_path += "/";
-        comm_path += std::to_string(static_cast<long long>(*pid));
-        comm_path += "/comm";
-        if (auto comm = read_small_file(comm_path, 64)) {
-          if (is_steam_process_comm(*comm)) return true;
-        }
+        std::string entry_dir(proc_root);
+        entry_dir.push_back('/');
+        entry_dir += std::to_string(static_cast<long long>(*pid));
+        if (proc_entry_is_live_steam(entry_dir, my_uid)) return true;
       }
     }
   }
@@ -456,15 +853,9 @@ bool is_steam_running(std::string_view home_dir, std::string_view proc_root) {
     entry_dir.push_back('/');
     entry_dir += ent->d_name;
 
-    struct stat st {};
-    if (stat(entry_dir.c_str(), &st) != 0 || st.st_uid != my_uid) continue;
-
-    std::string comm_path = entry_dir + "/comm";
-    if (auto comm = read_small_file(comm_path, 64)) {
-      if (is_steam_process_comm(*comm)) {
-        found = true;
-        break;
-      }
+    if (proc_entry_is_live_steam(entry_dir, my_uid)) {
+      found = true;
+      break;
     }
   }
   closedir(dir);
@@ -490,22 +881,31 @@ std::optional<BatteryInfo> read_controller_battery(
     std::string ps_dir = cur + "/power_supply";
     DIR* dir = opendir(ps_dir.c_str());
     if (dir) {
+      std::vector<std::string> entries;
       while (struct dirent* ent = readdir(dir)) {
         std::string_view name(ent->d_name);
-        if (name == "." || name == ".." || is_ignored_power_supply(name)) {
-          continue;
+        if (name == "." || name == "..") continue;
+        entries.emplace_back(name);
+      }
+      closedir(dir);
+      std::sort(entries.begin(), entries.end());
+
+      for (const auto& name : entries) {
+        std::string item = ps_dir + "/" + name;
+
+        if (auto type_raw = read_small_file(item + "/type", 32)) {
+          if (trim_copy(*type_raw) != "Battery") continue;
         }
-        std::string item = ps_dir + "/" + ent->d_name;
 
         if (auto scope = read_small_file(item + "/scope", 32)) {
           if (trim_copy(*scope) != "Device") continue;
         } else {
+          if (is_system_power_supply_name(name)) continue;
           // Without an explicit scope file, only accept batteries under a
-          // USB, HID, Bluetooth, or input device hierarchy.
+          // USB, HID, or Bluetooth device ancestor (not bare /input).
           if (cur.find("/usb") == std::string::npos &&
               cur.find("/hid") == std::string::npos &&
-              cur.find("/bluetooth") == std::string::npos &&
-              cur.find("/input") == std::string::npos) {
+              cur.find("/bluetooth") == std::string::npos) {
             continue;
           }
         }
@@ -519,16 +919,15 @@ std::optional<BatteryInfo> read_controller_battery(
         errno = 0;
         long cap = std::strtol(cap_str.c_str(), &end, 10);
         if (errno != 0 || end == cap_str.c_str() || *end != '\0') continue;
+        if (cap < 0 || cap > 100) continue;
 
         BatteryInfo info;
-        info.capacity = static_cast<int>(std::clamp<long>(cap, 0, 100));
+        info.capacity = static_cast<int>(cap);
         if (auto status_raw = read_small_file(item + "/status", 32)) {
           info.status = trim_copy(*status_raw);
         }
-        closedir(dir);
         return info;
       }
-      closedir(dir);
     }
 
     auto slash = cur.rfind('/');
@@ -542,13 +941,25 @@ std::optional<BatteryInfo> read_controller_battery(
 bool write_file_atomic(std::string_view path, std::string_view content) {
   if (path.empty() || !ensure_parent_dir(path)) return false;
 
-  std::string tmp_path(path);
-  tmp_path += ".tmp.";
-  tmp_path += std::to_string(static_cast<long long>(getpid()));
+  std::string tmpl;
+  auto slash = path.rfind('/');
+  if (slash == std::string_view::npos) {
+    tmpl = ".";
+    tmpl.append(path);
+    tmpl += ".tmp.XXXXXX";
+  } else {
+    tmpl.append(path.substr(0, slash + 1));
+    tmpl.push_back('.');
+    tmpl.append(path.substr(slash + 1));
+    tmpl += ".tmp.XXXXXX";
+  }
 
-  UniqueFd fd(open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC,
-                   0600));
+  std::vector<char> tmpl_buf(tmpl.begin(), tmpl.end());
+  tmpl_buf.push_back('\0');
+
+  UniqueFd fd(mkostemp(tmpl_buf.data(), O_CLOEXEC));
   if (!fd.valid()) return false;
+  std::string tmp_path(tmpl_buf.data());
 
   size_t written = 0;
   while (written < content.size()) {
@@ -575,16 +986,46 @@ bool write_file_atomic(std::string_view path, std::string_view content) {
 
 namespace {
 
-struct OpenDevice {
-  UniqueFd fd;
-  ControllerState state;
-  AxisTracker tracker;
+constexpr uint64_t kTokenSignal = 1;
+constexpr uint64_t kTokenNetlink = 2;
+constexpr uint64_t kTokenInotify = 3;
+constexpr uint64_t kTokenGraceTimer = 4;
+constexpr uint64_t kTokenRescanTimer = 5;
+constexpr uint64_t kFirstDeviceToken = 100;
+
+struct NodeIdentity {
+  dev_t st_dev = 0;
+  ino_t st_ino = 0;
+  dev_t st_rdev = 0;
+
+  bool operator==(const NodeIdentity&) const noexcept = default;
 };
 
-bool probe_gamepad(const std::string& event_name, OpenDevice& out) {
+struct OpenDevice {
+  uint64_t token = 0;
+  NodeIdentity node_id {};
+  UniqueFd fd;
+  ControllerState state;
+  DeviceInputState input;
+  std::vector<uint16_t> abs_codes;
+};
+
+enum class ProbeResult {
+  kGamepad,
+  kNotGamepad,
+  kAccessDenied,
+  kUnavailable,
+};
+
+ProbeResult probe_gamepad(const std::string& event_name,
+                          const NodeIdentity& node_id,
+                          OpenDevice& out) {
   std::string dev_path = "/dev/input/" + event_name;
   UniqueFd fd(open(dev_path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC));
-  if (!fd.valid()) return false;
+  if (!fd.valid()) {
+    return (errno == EACCES || errno == EPERM) ? ProbeResult::kAccessDenied
+                                               : ProbeResult::kUnavailable;
+  }
 
   std::array<unsigned long, words_for(EV_MAX)> ev_bits {};
   std::array<unsigned long, words_for(KEY_MAX)> key_bits {};
@@ -592,7 +1033,7 @@ bool probe_gamepad(const std::string& event_name, OpenDevice& out) {
   std::array<unsigned long, words_for(INPUT_PROP_MAX)> prop_bits {};
 
   if (ioctl(fd.get(), EVIOCGBIT(0, sizeof(ev_bits)), ev_bits.data()) < 0) {
-    return false;
+    return ProbeResult::kNotGamepad;
   }
   if (test_bit(ev_bits, EV_KEY)) {
     (void)ioctl(fd.get(), EVIOCGBIT(EV_KEY, sizeof(key_bits)), key_bits.data());
@@ -603,7 +1044,7 @@ bool probe_gamepad(const std::string& event_name, OpenDevice& out) {
   (void)ioctl(fd.get(), EVIOCGPROP(sizeof(prop_bits)), prop_bits.data());
 
   if (!is_gamepad_caps(ev_bits, key_bits, abs_bits, prop_bits)) {
-    return false;
+    return ProbeResult::kNotGamepad;
   }
 
   struct input_id id {};
@@ -615,17 +1056,26 @@ bool probe_gamepad(const std::string& event_name, OpenDevice& out) {
     std::snprintf(name_buf, sizeof(name_buf), "Gamepad");
   }
 
-  out.tracker.clear();
+  out.input.clear();
+  out.abs_codes.clear();
   if (test_bit(ev_bits, EV_ABS)) {
     for (uint16_t code = 0; code <= ABS_MAX; ++code) {
       if (!test_bit(abs_bits, code)) continue;
       struct input_absinfo info {};
       if (ioctl(fd.get(), EVIOCGABS(code), &info) == 0) {
-        out.tracker.set_range(code, AxisRange{info.minimum, info.maximum, info.flat});
+        out.abs_codes.push_back(code);
+        out.input.tracker().seed_axis(
+            code, AxisRange{info.minimum, info.maximum, info.flat}, info.value);
       }
     }
   }
 
+  std::array<unsigned long, words_for(KEY_MAX)> key_state {};
+  if (ioctl(fd.get(), EVIOCGKEY(sizeof(key_state)), key_state.data()) >= 0) {
+    out.input.resync_keys(key_state);
+  }
+
+  out.node_id = node_id;
   out.state.id = event_name;
   out.state.name = trim_copy(name_buf);
   out.state.vendor = hex_id(id.vendor);
@@ -640,7 +1090,21 @@ bool probe_gamepad(const std::string& event_name, OpenDevice& out) {
   }
 
   out.fd = std::move(fd);
-  return true;
+  return ProbeResult::kGamepad;
+}
+
+void resync_open_device(OpenDevice& dev) {
+  std::array<unsigned long, words_for(KEY_MAX)> key_state {};
+  if (ioctl(dev.fd.get(), EVIOCGKEY(sizeof(key_state)), key_state.data()) >=
+      0) {
+    dev.input.resync_keys(key_state);
+  }
+  for (uint16_t code : dev.abs_codes) {
+    struct input_absinfo info {};
+    if (ioctl(dev.fd.get(), EVIOCGABS(code), &info) == 0) {
+      dev.input.tracker().resync_value(code, info.value);
+    }
+  }
 }
 
 void arm_timer_ms(int tfd, int64_t ms) noexcept {
@@ -652,17 +1116,21 @@ void arm_timer_ms(int tfd, int64_t ms) noexcept {
   (void)timerfd_settime(tfd, 0, &its, nullptr);
 }
 
-void drain_timer(int tfd) noexcept {
+uint64_t drain_timer(int tfd) noexcept {
+  uint64_t total = 0;
   uint64_t expirations = 0;
-  while (read(tfd, &expirations, sizeof(expirations)) > 0) {
+  while (read(tfd, &expirations, sizeof(expirations)) ==
+         static_cast<ssize_t>(sizeof(expirations))) {
+    total += expirations;
   }
+  return total;
 }
 
 class Daemon {
  public:
   Daemon(std::string state_path, int grace_seconds)
       : state_path_(std::move(state_path)),
-        grace_ms_(static_cast<int64_t>(grace_seconds) * 1000) {
+        activity_(static_cast<int64_t>(grace_seconds) * 1000) {
     const char* home = std::getenv("HOME");
     if (home) home_dir_ = home;
   }
@@ -691,58 +1159,91 @@ class Daemon {
     }
 
     netlink_fd_.reset(open_netlink());
-    if (!add_epoll(sig_fd_.get()) || !add_epoll(grace_timer_fd_.get()) ||
-        !add_epoll(rescan_timer_fd_.get())) {
+    inotify_fd_.reset(open_input_inotify());
+    if (!netlink_fd_.valid() && !inotify_fd_.valid()) {
+      write_stderr_literal(
+          "omarchy-gamepadd: failed to open both netlink and inotify\n");
       return 1;
     }
-    if (netlink_fd_.valid()) {
-      (void)add_epoll(netlink_fd_.get());
+    if (!netlink_fd_.valid()) {
+      write_stderr_literal(
+          "omarchy-gamepadd: warning: netlink unavailable, battery hotplug "
+          "updates disabled\n");
     }
 
+    if (!add_epoll(sig_fd_.get(), kTokenSignal) ||
+        !add_epoll(grace_timer_fd_.get(), kTokenGraceTimer) ||
+        !add_epoll(rescan_timer_fd_.get(), kTokenRescanTimer)) {
+      return 1;
+    }
+    if (netlink_fd_.valid() && !add_epoll(netlink_fd_.get(), kTokenNetlink)) {
+      return 1;
+    }
+    if (inotify_fd_.valid() && !add_epoll(inotify_fd_.get(), kTokenInotify)) {
+      return 1;
+    }
+
+    pending_device_rescan_ = true;
+    pending_battery_refresh_ = true;
     rescan_devices();
     publish_state(true);
 
     std::array<struct epoll_event, 32> events {};
     bool running = true;
+    int exit_code = 0;
     while (running) {
       int n = epoll_wait(epoll_fd_.get(), events.data(),
                          static_cast<int>(events.size()), -1);
       if (n < 0) {
         if (errno == EINTR) continue;
+        write_stderr_literal("omarchy-gamepadd: epoll_wait failed\n");
+        exit_code = 1;
         break;
       }
 
       for (int i = 0; i < n; ++i) {
-        const int fd = events[i].data.fd;
-        if (fd == sig_fd_.get()) {
+        const uint64_t token = events[i].data.u64;
+        if (token == kTokenSignal) {
           running = false;
           break;
         }
-        if (fd == netlink_fd_.get()) {
+        if (token == kTokenNetlink) {
           handle_netlink();
-        } else if (fd == rescan_timer_fd_.get()) {
-          drain_timer(rescan_timer_fd_.get());
-          rescan_devices();
-          publish_state(false);
-        } else if (fd == grace_timer_fd_.get()) {
-          drain_timer(grace_timer_fd_.get());
-          if (active_) {
-            active_ = false;
+        } else if (token == kTokenInotify) {
+          handle_inotify();
+        } else if (token == kTokenRescanTimer) {
+          if (drain_timer(rescan_timer_fd_.get()) > 0) {
+            rescan_armed_ = false;
+            rescan_devices();
+            publish_state(false);
+          }
+        } else if (token == kTokenGraceTimer) {
+          const uint64_t expirations = drain_timer(grace_timer_fd_.get());
+          int64_t next_ms = 0;
+          const auto action = activity_.on_grace_expired(
+              monotonic_ms(), any_device_held(), expirations, &next_ms);
+          if (action == GraceExpiryAction::kExtend) {
+            arm_timer_ms(grace_timer_fd_.get(), next_ms);
+          } else if (action == GraceExpiryAction::kDeactivate) {
             publish_state(false);
           }
         } else {
-          handle_input_fd(fd, events[i].events);
+          handle_input_token(token, events[i].events);
         }
+      }
+
+      if (state_dirty_) {
+        publish_state(false);
       }
     }
 
     // Clean shutdown: clear active/connected state so omarchy.idle and the bar
     // never linger on stale data.
     devices_.clear();
-    fd_to_id_.clear();
-    active_ = false;
+    token_to_id_.clear();
+    activity_.deactivate();
     publish_state(true);
-    return 0;
+    return exit_code;
   }
 
  private:
@@ -765,125 +1266,248 @@ class Daemon {
     return fd;
   }
 
-  bool add_epoll(int fd) const noexcept {
+  static int open_input_inotify() {
+    int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (fd < 0) return -1;
+    // IN_ATTRIB catches systemd-udevd uaccess ACL grants and logind VT switches
+    // without polling or missing slow udev runs.
+    if (inotify_add_watch(fd, "/dev/input",
+                          IN_CREATE | IN_ATTRIB | IN_DELETE) < 0) {
+      close(fd);
+      return -1;
+    }
+    return fd;
+  }
+
+  bool add_epoll(int fd, uint64_t token) const noexcept {
     struct epoll_event ev {};
     ev.events = EPOLLIN;
-    ev.data.fd = fd;
+    ev.data.u64 = token;
     return epoll_ctl(epoll_fd_.get(), EPOLL_CTL_ADD, fd, &ev) == 0;
+  }
+
+  void schedule_rescan(int64_t delay_ms) noexcept {
+    // Do not push back an already-armed coalescing timer, preventing
+    // starvation during continuous hotplug or power_supply bursts.
+    if (!rescan_armed_) {
+      rescan_armed_ = true;
+      arm_timer_ms(rescan_timer_fd_.get(), delay_ms);
+    }
+  }
+
+  bool any_device_held() const noexcept {
+    for (const auto& [_, dev] : devices_) {
+      if (dev.input.has_held_input()) return true;
+    }
+    return false;
   }
 
   void remove_device(const std::string& id) {
     auto it = devices_.find(id);
     if (it == devices_.end()) return;
-    int fd = it->second.fd.get();
+    const int fd = it->second.fd.get();
     if (fd >= 0) {
       (void)epoll_ctl(epoll_fd_.get(), EPOLL_CTL_DEL, fd, nullptr);
-      fd_to_id_.erase(fd);
     }
+    token_to_id_.erase(it->second.token);
     devices_.erase(it);
-    if (devices_.empty() && active_) {
-      active_ = false;
+    if (devices_.empty() && activity_.deactivate()) {
       arm_timer_ms(grace_timer_fd_.get(), 0);
     }
   }
 
   void handle_netlink() {
     std::array<char, 4096> buf {};
-    bool relevant = false;
+    bool schedule = false;
     while (true) {
       ssize_t n = recv(netlink_fd_.get(), buf.data(), buf.size(), MSG_DONTWAIT);
       if (n < 0) {
         if (errno == EAGAIN || errno == EWOULDBLOCK) break;
         if (errno == ENOBUFS) {
-          relevant = true;
+          rejected_nodes_.clear();
+          pending_device_rescan_ = true;
+          pending_battery_refresh_ = true;
+          schedule = true;
           continue;
         }
         break;
       }
       if (n == 0) break;
-      if (uevent_is_relevant(std::string_view(buf.data(), static_cast<size_t>(n)))) {
-        relevant = true;
+      const auto kind = classify_uevent(
+          std::string_view(buf.data(), static_cast<size_t>(n)));
+      if (kind == UeventKind::kInput) {
+        pending_device_rescan_ = true;
+        schedule = true;
+      } else if (kind == UeventKind::kPowerSupply) {
+        pending_battery_refresh_ = true;
+        schedule = true;
       }
     }
-    if (relevant) {
-      // Coalesce multi-interface USB hotplug bursts and give udev time to
-      // apply uaccess ACLs before opening newly added event nodes.
-      arm_timer_ms(rescan_timer_fd_.get(), 150);
+    if (schedule) {
+      schedule_rescan(150);
+    }
+  }
+
+  void handle_inotify() {
+    alignas(struct inotify_event) std::array<char, 4096> buf {};
+    bool schedule = false;
+    while (true) {
+      ssize_t n = read(inotify_fd_.get(), buf.data(), buf.size());
+      if (n < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+        if (errno == EINTR) continue;
+        break;
+      }
+      if (n == 0) break;
+      size_t off = 0;
+      while (off + sizeof(struct inotify_event) <= static_cast<size_t>(n)) {
+        const auto* ev =
+            reinterpret_cast<const struct inotify_event*>(buf.data() + off);
+        const size_t step = sizeof(struct inotify_event) + ev->len;
+        if (off + step > static_cast<size_t>(n)) break;
+        off += step;
+
+        if ((ev->mask & IN_Q_OVERFLOW) != 0) {
+          rejected_nodes_.clear();
+          pending_device_rescan_ = true;
+          schedule = true;
+          continue;
+        }
+        if (ev->len > 0) {
+          std::string_view name(ev->name, strnlen(ev->name, ev->len));
+          if (is_event_device_name(name)) {
+            rejected_nodes_.erase(std::string(name));
+            pending_device_rescan_ = true;
+            schedule = true;
+          }
+        }
+      }
+    }
+    if (schedule) {
+      schedule_rescan(50);
     }
   }
 
   void rescan_devices() {
+    const bool do_devices = pending_device_rescan_;
+    const bool do_battery = pending_battery_refresh_ || do_devices;
+    pending_device_rescan_ = false;
+    pending_battery_refresh_ = false;
+
+    if (!do_devices && !do_battery) return;
+
+    if (!do_devices) {
+      for (auto& [id, dev] : devices_) {
+        refresh_battery(id, dev);
+      }
+      return;
+    }
+
     DIR* dir = opendir("/dev/input");
     if (!dir) return;
 
-    std::map<std::string, bool> present;
+    std::map<std::string, NodeIdentity> present;
     while (struct dirent* ent = readdir(dir)) {
       std::string_view name(ent->d_name);
-      if (!name.starts_with("event")) continue;
-      if (!is_numeric_name(ent->d_name + 5)) continue;
-      present[std::string(name)] = true;
+      if (!is_event_device_name(name)) continue;
+      std::string dev_path = "/dev/input/" + std::string(name);
+      struct stat st {};
+      if (stat(dev_path.c_str(), &st) != 0) continue;
+      present[std::string(name)] = NodeIdentity{st.st_dev, st.st_ino, st.st_rdev};
     }
     closedir(dir);
 
     std::vector<std::string> stale;
-    for (const auto& [id, _] : devices_) {
-      if (present.find(id) == present.end()) stale.push_back(id);
+    for (const auto& [id, dev] : devices_) {
+      auto it = present.find(id);
+      if (it == present.end() || !(it->second == dev.node_id)) {
+        stale.push_back(id);
+        continue;
+      }
+      // Drop open fds if logind revoked uaccess for this session on VT switch.
+      std::string dev_path = "/dev/input/" + id;
+      if (access(dev_path.c_str(), R_OK) != 0) {
+        stale.push_back(id);
+      }
     }
     for (const auto& id : stale) {
       remove_device(id);
     }
 
-    for (const auto& [id, _] : present) {
+    for (auto it = rejected_nodes_.begin(); it != rejected_nodes_.end();) {
+      auto p = present.find(it->first);
+      if (p == present.end() || !(p->second == it->second)) {
+        it = rejected_nodes_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+
+    for (const auto& [id, node_id] : present) {
       if (auto it = devices_.find(id); it != devices_.end()) {
-        // Refresh battery telemetry for already-open devices (e.g. after
-        // power_supply uevents).
-        if (auto batt = read_controller_battery(id)) {
-          it->second.state.battery = batt->capacity;
-          it->second.state.battery_status = batt->status;
-        } else {
-          it->second.state.battery = std::nullopt;
-          it->second.state.battery_status.clear();
-        }
+        refresh_battery(id, it->second);
+        continue;
+      }
+
+      if (auto rej = rejected_nodes_.find(id);
+          rej != rejected_nodes_.end() && rej->second == node_id) {
         continue;
       }
 
       OpenDevice dev;
-      if (probe_gamepad(id, dev)) {
-        const int fd = dev.fd.get();
-        if (add_epoll(fd)) {
-          fd_to_id_[fd] = id;
+      const auto res = probe_gamepad(id, node_id, dev);
+      if (res == ProbeResult::kGamepad) {
+        const uint64_t token = next_device_token_++;
+        dev.token = token;
+        if (add_epoll(dev.fd.get(), token)) {
+          token_to_id_[token] = id;
           devices_.emplace(id, std::move(dev));
         }
+      } else if (res == ProbeResult::kNotGamepad) {
+        rejected_nodes_[id] = node_id;
       }
     }
   }
 
-  void handle_input_fd(int fd, uint32_t epoll_events) {
-    auto id_it = fd_to_id_.find(fd);
-    if (id_it == fd_to_id_.end()) {
-      (void)epoll_ctl(epoll_fd_.get(), EPOLL_CTL_DEL, fd, nullptr);
+  static void refresh_battery(const std::string& id, OpenDevice& dev) {
+    if (auto batt = read_controller_battery(id)) {
+      dev.state.battery = batt->capacity;
+      dev.state.battery_status = batt->status;
+    } else {
+      dev.state.battery = std::nullopt;
+      dev.state.battery_status.clear();
+    }
+  }
+
+  void handle_input_token(uint64_t token, uint32_t epoll_events) {
+    auto id_it = token_to_id_.find(token);
+    if (id_it == token_to_id_.end()) {
+      // Stale event from an fd closed earlier in this epoll_wait batch.
       return;
     }
     std::string id = id_it->second;
     auto dev_it = devices_.find(id);
-    if (dev_it == devices_.end()) {
-      fd_to_id_.erase(id_it);
+    if (dev_it == devices_.end() || dev_it->second.token != token) {
+      token_to_id_.erase(id_it);
       return;
     }
 
     if ((epoll_events & (EPOLLERR | EPOLLHUP)) != 0) {
       remove_device(id);
+      pending_device_rescan_ = true;
+      schedule_rescan(150);
       publish_state(false);
       return;
     }
 
     std::array<struct input_event, 32> events {};
     bool saw_activity = false;
-    bool saw_guide_press = false;
+    bool saw_guide_launch = false;
     bool disconnected = false;
+    const int64_t now = monotonic_ms();
 
     while (true) {
-      ssize_t n = read(fd, events.data(), sizeof(events));
+      ssize_t n = read(dev_it->second.fd.get(), events.data(), sizeof(events));
       if (n < 0) {
         if (errno == EAGAIN || errno == EWOULDBLOCK) break;
         if (errno == EINTR) continue;
@@ -896,31 +1520,30 @@ class Daemon {
       }
       const size_t count = static_cast<size_t>(n) / sizeof(struct input_event);
       for (size_t i = 0; i < count; ++i) {
-        if (is_guide_button_press(events[i])) {
-          saw_guide_press = true;
-        }
-        if (is_activity_event(events[i], dev_it->second.tracker)) {
-          saw_activity = true;
-        }
+        const auto action = dev_it->second.input.on_event(events[i], now);
+        if (action.activity) saw_activity = true;
+        if (action.launch_guide) saw_guide_launch = true;
+        if (action.need_resync) resync_open_device(dev_it->second);
       }
     }
 
     if (disconnected) {
       remove_device(id);
+      pending_device_rescan_ = true;
+      schedule_rescan(150);
       publish_state(false);
       return;
     }
 
     if (saw_activity) {
-      arm_timer_ms(grace_timer_fd_.get(), grace_ms_);
-      if (!active_) {
-        active_ = true;
+      const bool became_active = activity_.on_activity(now);
+      arm_timer_ms(grace_timer_fd_.get(), activity_.grace_ms());
+      if (became_active) {
         publish_state(false);
       }
     }
 
-    if (saw_guide_press) {
-      const int64_t now = monotonic_ms();
+    if (saw_guide_launch) {
       if (!is_steam_running(home_dir_) && debouncer_.allow(now)) {
         launch_steam_bigpicture();
       }
@@ -936,28 +1559,44 @@ class Daemon {
       list.push_back(dev.state);
     }
 
-    std::string payload = serialize_state_json(getpid(), active_, list);
-    if (!force && payload == last_written_) return;
+    std::string payload =
+        serialize_state_json(getpid(), activity_.active(), list);
+    if (!force && !state_dirty_ && payload == last_written_) return;
     if (write_file_atomic(state_path_, payload)) {
       last_written_ = std::move(payload);
+      state_dirty_ = false;
+      publish_retries_ = 0;
+    } else {
+      state_dirty_ = true;
+      if (publish_retries_ < 5) {
+        ++publish_retries_;
+        schedule_rescan(2000);
+      }
     }
   }
 
   std::string state_path_;
   std::string home_dir_;
-  int64_t grace_ms_ = 60000;
-  bool active_ = false;
+  ActivityController activity_;
   std::string last_written_;
+  bool state_dirty_ = false;
+  int publish_retries_ = 0;
+  bool rescan_armed_ = false;
+  bool pending_device_rescan_ = false;
+  bool pending_battery_refresh_ = false;
   LaunchDebouncer debouncer_;
+  uint64_t next_device_token_ = kFirstDeviceToken;
 
   UniqueFd epoll_fd_;
   UniqueFd sig_fd_;
   UniqueFd netlink_fd_;
+  UniqueFd inotify_fd_;
   UniqueFd grace_timer_fd_;
   UniqueFd rescan_timer_fd_;
 
   std::map<std::string, OpenDevice> devices_;
-  std::unordered_map<int, std::string> fd_to_id_;
+  std::unordered_map<uint64_t, std::string> token_to_id_;
+  std::unordered_map<std::string, NodeIdentity> rejected_nodes_;
 };
 
 std::string default_state_path() {
@@ -977,28 +1616,22 @@ std::string default_state_path() {
 #ifndef OMARCHY_GAMEPADD_TESTING
 
 int main(int argc, char** argv) {
-  std::string state_path = omarchy::gamepad::default_state_path();
-  int grace_seconds = 60;
+  omarchy::gamepad::CliOptions opts;
+  opts.state_path = omarchy::gamepad::default_state_path();
 
-  for (int i = 1; i < argc; ++i) {
-    std::string_view arg(argv[i]);
-    if (arg == "--state-file" && i + 1 < argc) {
-      state_path = argv[++i];
-    } else if (arg == "--grace-seconds" && i + 1 < argc) {
-      char* end = nullptr;
-      errno = 0;
-      long val = std::strtol(argv[++i], &end, 10);
-      if (errno == 0 && end && *end == '\0' && val >= 1 && val <= 3600) {
-        grace_seconds = static_cast<int>(val);
-      }
-    } else if (arg == "--help" || arg == "-h") {
-      std::printf(
-          "Usage: omarchy-gamepadd [--state-file PATH] [--grace-seconds N]\n");
-      return 0;
-    }
+  std::string error;
+  if (!omarchy::gamepad::parse_cli_args(argc, argv, opts, error)) {
+    std::fprintf(stderr, "omarchy-gamepadd: %s\n", error.c_str());
+    return 2;
+  }
+  if (opts.show_help) {
+    std::printf(
+        "Usage: omarchy-gamepadd [--state-file PATH] [--grace-seconds N]\n");
+    return 0;
   }
 
-  omarchy::gamepad::Daemon daemon(std::move(state_path), grace_seconds);
+  omarchy::gamepad::Daemon daemon(std::move(opts.state_path),
+                                  opts.grace_seconds);
   return daemon.run();
 }
 
