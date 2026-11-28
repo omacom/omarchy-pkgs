@@ -270,6 +270,9 @@ DROPLETS=$'1 off '"$NOW"$'\n2 off '"$NOW" QUEUED=1 DELETE_FAIL=1; run 1
 check "a failed DELETE does not stop the others, and the job gets a new droplet" 1 2
 DROPLETS=$'1 off '"$NOW"$'\n2 active '"$NOW" QUEUED=2; run 1
 check "the droplet left behind holds its slot under the cap" 0 1
+DROPLETS=$'1 active '"$OLD"$'\n2 active '"$NOW" QUEUED=1 BUSY=1 MAX_DROPLETS=3; run 1
+check "an over-age builder that failed to delete still counts its busy runner" 0 1
+BUSY=0 MAX_DROPLETS=2
 DROPLETS="1 off $NOW" QUEUED=1 DELETE_FAIL="" DELETE_GONE=1; run
 check "a droplet already gone counts as deleted and is replaced" 1 1
 DELETE_GONE=""

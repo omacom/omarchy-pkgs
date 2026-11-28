@@ -153,14 +153,16 @@ queued_jobs() {
 }
 
 # One pool's droplets in reap's snapshot, as "<live> <ready>". Every one left
-# is live and takes a slot, one whose delete failed included; only those not
-# marked .reap are ready to take a job. A droplet tagged LARGE_LABEL is in the
-# large pool; every other one, including those created before the large pool
-# existed, is in the default pool.
+# is live and takes a slot, one whose delete failed included. Ready ones can
+# hold a runner: not powered off and not stuck provisioning. An over-age one
+# whose delete failed still counts, since its runner may be busy. A droplet
+# tagged LARGE_LABEL is in the large pool; every other one, including those
+# created before the large pool existed, is in the default pool.
 pool_droplets() { # pool_droplets <label>
   jq -rs --arg large "$LARGE_LABEL" --arg label "$1" '
     map(select(((.tags // [] | index($large)) != null) == ($label == $large)))
-    | "\(length) \(map(select(.reap | not)) | length)"' <<< "$TICK_DROPLETS"
+    | "\(length) \(map(select(.status != "off" and (.status != "new" or (.reap | not)))) | length)"' \
+    <<< "$TICK_DROPLETS"
 }
 
 busy_runners() {
