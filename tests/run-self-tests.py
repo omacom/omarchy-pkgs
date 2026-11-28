@@ -13,6 +13,7 @@ Preserves every check that .github/workflows/test.yml runs sequentially:
 """
 import concurrent.futures
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -116,9 +117,83 @@ def build_test_list():
     return off_cpu, cpu_bound
 
 
+TEST_SUFFIXES = {".sh", ".bash", ".py", ".cjs", ".mjs", ".js", ".lua"}
+
+# Tests under tests/ invoked outside build_test_list() and pkgbuilds/*/test.sh,
+# mapped to the file that calls them so stale entries fail if either moves.
+EXPLICITLY_INVOKED = {
+    "tests/aurora-edge/configure.py": ".github/workflows/aurora-config.yml",
+    "tests/build-isolation.sh": ".github/workflows/test.yml",
+    "tests/builder-image.cjs": ".github/workflows/test.yml",
+    "tests/neovim-remote-clipboard.lua": "tests/neovim-remote-clipboard.sh",
+    "tests/pr-workflow-approval.cjs": ".github/workflows/test.yml",
+    "tests/runner-tarball-sha256.py": "tests/controller.sh",
+    "tests/sync-upstream-summary.cjs": ".github/workflows/test.yml",
+}
+
+
+def _caller_references(caller, test_path):
+    if not caller.is_file():
+        return False
+    pattern = re.compile(rf"""(?:^|[\s"'(;&|])(?:\./|\$\{{?\w+\}}?/)?{re.escape(test_path)}(?:$|[\s"';&|)<>])""")
+    return any(
+        pattern.search(re.sub(r"(?:^|\s)#.*", "", line))
+        for line in caller.read_text(encoding="utf-8").splitlines()
+        if not re.match(r"\s*- (?!run:)", line)
+    )
+
+
+def check_registered_tests(off_cpu, cpu_bound):
+    """Fail if any script under tests/ is not wired into CI, or an entry is stale."""
+    registered = set(EXPLICITLY_INVOKED)
+    pkg_wrappers = []
+    for _, cmd, _ in off_cpu + cpu_bound:
+        for arg in cmd:
+            norm = arg.removeprefix("./")
+            if norm.startswith("tests/"):
+                registered.add(norm)
+            elif norm.startswith("pkgbuilds/") and norm.endswith("/test.sh"):
+                pkg_wrappers.append(ROOT / norm)
+
+    errors = []
+    for test_path, caller_path in sorted(EXPLICITLY_INVOKED.items()):
+        if not (ROOT / test_path).is_file():
+            errors.append(f"{test_path}: listed in EXPLICITLY_INVOKED but missing")
+        elif not _caller_references(ROOT / caller_path, test_path):
+            errors.append(f"{test_path}: no longer referenced by {caller_path}")
+
+    for path in sorted((ROOT / "tests").rglob("*")):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(ROOT)
+        if any(part in {"fixtures", "__pycache__"} for part in rel.parts[1:-1]):
+            continue
+        rel_str = rel.as_posix()
+        if rel_str == "tests/run-self-tests.py" or path.name == "__init__.py":
+            continue
+        if path.suffix not in TEST_SUFFIXES and not (path.stat().st_mode & 0o111):
+            with path.open("rb") as f:
+                if f.read(2) != b"#!":
+                    continue
+        if rel_str not in registered and not any(_caller_references(w, rel_str) for w in pkg_wrappers):
+            errors.append(f"{rel_str}: unregistered test script (wire into build_test_list(), EXPLICITLY_INVOKED, or pkgbuilds/*/test.sh)")
+    return errors
+
+
 def main():
     t_start = time.monotonic()
     workers = cpu_limit()
+    off_cpu, cpu_bound = build_test_list()
+
+    t_check = time.monotonic()
+    orphan_errors = check_registered_tests(off_cpu, cpu_bound)
+    dt_check = time.monotonic() - t_check
+    if orphan_errors:
+        print(f"=== registered-tests [FAIL, {dt_check:.2f}s] ===", flush=True)
+        for err in orphan_errors:
+            print(err, flush=True)
+        return 1
+    print(f"=== registered-tests [PASS, {dt_check:.2f}s] ===", flush=True)
 
     # Pre-create `fixture` user once when running as root so concurrent makepkg
     # tests never race on useradd / /etc/passwd.
@@ -146,7 +221,6 @@ def main():
             conf_path.chmod(0o644)
             base_env["MAKEPKG_CONF"] = str(conf_path)
 
-        off_cpu, cpu_bound = build_test_list()
         print_lock = threading.Lock()
         results = []
 
