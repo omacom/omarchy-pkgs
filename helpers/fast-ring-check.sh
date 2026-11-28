@@ -98,23 +98,38 @@ prepare() {
   local conf=${PACMAN_CONF:-/etc/pacman.conf}
   local -a foreign=()
   server=$(channel_mirror "$channel" "$arch") || { echo "unknown channel $channel for $arch" >&2; exit 2; }
-  printf 'Server = %s\n' "$server" > /etc/pacman.d/mirrorlist
-  sed -i '/^\[omarchy\]/,/^$/d' "$conf"
+  printf 'Server = %s\n' "$server" > "${PACMAN_MIRRORLIST:-/etc/pacman.d/mirrorlist}" || return 1
+  sed -i '/^\[omarchy\]/,/^$/d' "$conf" || return 1
   if [[ $mode != --no-omarchy ]]; then
-    sed -i "/^\[core\]$/i [omarchy]\nSigLevel = Required DatabaseOptional\nServer = $base/$channel/$arch\n" "$conf"
+    sed -i "/^\[core\]$/i [omarchy]\nSigLevel = Required DatabaseOptional\nServer = $base/$channel/$arch\n" "$conf" || return 1
   fi
   # -yy: the image's databases are edge's and newer than the channel's, so
   # a plain -y would call them current and keep them.
-  pacman -Syy --noconfirm
+  pacman -Syy --noconfirm || return 1
   # A package edge added and the channel does not have yet would otherwise
   # stay installed and satisfy a dependency no machine on the channel can.
   # Removed first: its dependencies could hold back the downgrade.
   mapfile -t foreign < <(pacman -Qmq || true)
   if (( ${#foreign[@]} )); then
-    pacman -Rdd --noconfirm "${foreign[@]}"
+    pacman -Rdd --noconfirm "${foreign[@]}" || return 1
   fi
   # -uu: a channel's snapshot is older than the image's, so this downgrades.
-  pacman -Suu --noconfirm
+  pacman -Suu --noconfirm || return 1
+}
+
+# db_entry_name <desc>: set REPLY to the package's %NAME% without forking.
+db_entry_name() {
+  local line
+  REPLY=""
+  [[ -r $1 ]] || return 1
+  while IFS= read -r line; do
+    if [[ $line == "%NAME%" ]]; then
+      IFS= read -r REPLY || true
+      [[ -n $REPLY ]]
+      return
+    fi
+  done < "$1"
+  return 1
 }
 
 # split_db <channel db> <from db> <promoted db> <name>...: the channel as a
@@ -123,7 +138,7 @@ prepare() {
 # entries from <from db>, so no dependency can resolve to a version the
 # promotion replaces.
 split_db() {
-  local channel=$1 from=$2 promoted=$3 t name dir
+  local channel=$1 from=$2 promoted=$3 t name dir REPLY
   shift 3
   local -A in_channel=() in_from=()
   t=$(mktemp -d)
@@ -134,11 +149,13 @@ split_db() {
   fi
   for dir in "$t/channel"/*/; do
     [[ -d $dir ]] || continue
-    in_channel[$(sed -n '/^%NAME%$/{n;p;q}' "$dir/desc")]=$dir
+    db_entry_name "$dir/desc" || { echo "missing %NAME% in $dir" >&2; rm -rf "$t"; return 1; }
+    in_channel[$REPLY]=$dir
   done
   for dir in "$t/from"/*/; do
     [[ -d $dir ]] || continue
-    in_from[$(sed -n '/^%NAME%$/{n;p;q}' "$dir/desc")]=$dir
+    db_entry_name "$dir/desc" || { echo "missing %NAME% in $dir" >&2; rm -rf "$t"; return 1; }
+    in_from[$REPLY]=$dir
   done
   for name in "$@"; do
     [[ -n ${in_from[$name]:-} ]] || { echo "$name is not in the source database" >&2; rm -rf "$t"; return 1; }
@@ -254,6 +271,14 @@ problem() {
   done
 }
 
+# is_elf <path>: true when the file starts with the 4-byte ELF magic.
+# -d '' stops at NUL, so leading or embedded NUL bytes never match.
+is_elf() {
+  local magic=""
+  { LC_ALL=C IFS= read -r -d '' -n 4 magic < "$1"; } 2>/dev/null || true
+  [[ $magic == $'\x7fELF' ]]
+}
+
 # inspect_files: the installed paths on stdin, one per line. Prints a
 # problem record for everything that would break on this system.
 inspect_files() {
@@ -284,7 +309,7 @@ inspect_files() {
       fi
     fi
     [[ -f $path && ! -L $path && $path != /usr/lib/debug/* ]] || continue
-    [[ "$(head -c4 "$path" | od -An -c | tr -d ' ')" == '177ELF' ]] || continue
+    is_elf "$path" || continue
     # Bundled foreign-architecture code (box64's x86 libraries, firmware).
     [[ "$(readelf -h "$path" 2>/dev/null | sed -n 's/^ *Machine: *//p')" == "$machine" ]] || continue
     # Static binaries have no dynamic section to check. Captured whole:
