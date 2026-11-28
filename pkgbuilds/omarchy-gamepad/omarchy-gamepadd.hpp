@@ -56,6 +56,7 @@ struct AxisRange {
 
 class AxisTracker {
  public:
+  void set_has_rx_ry(bool has_rx_ry) noexcept { has_rx_ry_ = has_rx_ry; }
   void set_range(uint16_t code, AxisRange range);
   void seed_axis(uint16_t code, AxisRange range, int32_t current_value);
   void resync_value(uint16_t code, int32_t current_value);
@@ -72,6 +73,7 @@ class AxisTracker {
     int32_t last_value = 0;
   };
 
+  bool has_rx_ry_ = false;
   std::unordered_map<uint16_t, AxisRange> ranges_;
   std::unordered_map<uint16_t, AxisState> states_;
 };
@@ -86,6 +88,9 @@ class DeviceInputState {
  public:
   static constexpr int64_t kGuideShortPressMaxMs = 1000;
 
+  void set_ignore_thumb_touch_chords(bool ignore) noexcept {
+    ignore_thumb_touch_chords_ = ignore;
+  }
   AxisTracker& tracker() noexcept { return tracker_; }
   const AxisTracker& tracker() const noexcept { return tracker_; }
 
@@ -95,9 +100,12 @@ class DeviceInputState {
   void clear();
 
  private:
+  [[nodiscard]] bool is_chord_key(uint16_t code) const noexcept;
+
   AxisTracker tracker_;
   std::unordered_set<uint16_t> held_keys_;
   bool dropping_sync_ = false;
+  bool ignore_thumb_touch_chords_ = false;
   std::optional<int64_t> guide_press_ms_;
   bool guide_chord_used_ = false;
 };

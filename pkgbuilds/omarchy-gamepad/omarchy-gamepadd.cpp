@@ -77,13 +77,20 @@ bool is_discrete_hat_axis(uint16_t code, const AxisRange* range) noexcept {
          range->maximum > range->minimum;
 }
 
-bool is_stick_axis(uint16_t code, const AxisRange& range) noexcept {
+bool is_stick_axis(uint16_t code,
+                   const AxisRange& range,
+                   bool has_rx_ry) noexcept {
   switch (code) {
     case ABS_X:
     case ABS_Y:
     case ABS_RX:
     case ABS_RY:
       return true;
+    case ABS_Z:
+    case ABS_RZ:
+      // Xbox Bluetooth / 8BitDo D-input / generic pads without ABS_RX/ABS_RY
+      // map the right stick onto ABS_Z/ABS_RZ (triggers move to BRAKE/GAS).
+      return !has_rx_ry;
     case ABS_HAT0X:
     case ABS_HAT0Y:
     case ABS_HAT1X:
@@ -95,8 +102,11 @@ bool is_stick_axis(uint16_t code, const AxisRange& range) noexcept {
   }
 }
 
-int32_t expected_neutral(uint16_t code, const AxisRange& range) noexcept {
-  if ((range.minimum < 0 && range.maximum > 0) || is_stick_axis(code, range)) {
+int32_t expected_neutral(uint16_t code,
+                         const AxisRange& range,
+                         bool has_rx_ry) noexcept {
+  if ((range.minimum < 0 && range.maximum > 0) ||
+      is_stick_axis(code, range, has_rx_ry)) {
     return static_cast<int32_t>(
         (static_cast<int64_t>(range.minimum) + range.maximum) / 2);
   }
@@ -105,16 +115,17 @@ int32_t expected_neutral(uint16_t code, const AxisRange& range) noexcept {
 
 bool is_near_resting_anchor(uint16_t code,
                             const AxisRange& range,
+                            bool has_rx_ry,
                             int32_t value,
                             int64_t threshold) noexcept {
-  const int32_t neutral = expected_neutral(code, range);
+  const int32_t neutral = expected_neutral(code, range, has_rx_ry);
   if (std::llabs(static_cast<int64_t>(value) - neutral) < threshold) {
     return true;
   }
   // For unknown unsigned non-trigger axes, also accept resting near midpoint.
-  if (range.minimum >= 0 && !is_stick_axis(code, range) && code != ABS_Z &&
-      code != ABS_RZ && code != ABS_GAS && code != ABS_BRAKE &&
-      code != ABS_HAT2X && code != ABS_HAT2Y) {
+  if (range.minimum >= 0 && !is_stick_axis(code, range, has_rx_ry) &&
+      code != ABS_Z && code != ABS_RZ && code != ABS_GAS &&
+      code != ABS_BRAKE && code != ABS_HAT2X && code != ABS_HAT2Y) {
     const int32_t mid = static_cast<int32_t>(
         (static_cast<int64_t>(range.minimum) + range.maximum) / 2);
     if (std::llabs(static_cast<int64_t>(value) - mid) < threshold) {
@@ -490,12 +501,14 @@ bool is_gamepad_caps(std::span<const unsigned long> ev_bits,
 }
 
 void AxisTracker::set_range(uint16_t code, AxisRange range) {
+  if (code == ABS_RX || code == ABS_RY) has_rx_ry_ = true;
   ranges_[code] = range;
 }
 
 void AxisTracker::seed_axis(uint16_t code,
                             AxisRange range,
                             int32_t current_value) {
+  if (code == ABS_RX || code == ABS_RY) has_rx_ry_ = true;
   ranges_[code] = range;
   auto& st = states_[code];
   st.initialized = true;
@@ -507,9 +520,10 @@ void AxisTracker::seed_axis(uint16_t code,
     return;
   }
 
-  const int32_t neutral = expected_neutral(code, range);
+  const int32_t neutral = expected_neutral(code, range, has_rx_ry_);
   const int64_t threshold = compute_axis_threshold(&range);
-  if (is_near_resting_anchor(code, range, current_value, threshold)) {
+  if (is_near_resting_anchor(code, range, has_rx_ry_, current_value,
+                             threshold)) {
     // Mild resting stick drift: calibrate around the observed rest position.
     st.baseline = current_value;
     st.displaced = false;
@@ -582,8 +596,8 @@ bool AxisTracker::on_abs_event(uint16_t code, int32_t value) {
     st.initialized = true;
     st.last_value = value;
     if (range) {
-      const int32_t neutral = expected_neutral(code, *range);
-      if (!is_near_resting_anchor(code, *range, value, threshold)) {
+      const int32_t neutral = expected_neutral(code, *range, has_rx_ry_);
+      if (!is_near_resting_anchor(code, *range, has_rx_ry_, value, threshold)) {
         st.baseline = neutral;
         st.displaced = true;
         return true;
@@ -628,8 +642,20 @@ bool AxisTracker::has_displaced() const noexcept {
 }
 
 void AxisTracker::clear() {
+  has_rx_ry_ = false;
   ranges_.clear();
   states_.clear();
+}
+
+bool DeviceInputState::is_chord_key(uint16_t code) const noexcept {
+  if (code == BTN_MODE) return false;
+  // On 2015 Steam Controllers (28de:1102/1142), hid-steam reports capacitive
+  // trackpad touch as BTN_THUMB/BTN_THUMB2; a resting thumb is not a chord.
+  if (ignore_thumb_touch_chords_ &&
+      (code == BTN_THUMB || code == BTN_THUMB2)) {
+    return false;
+  }
+  return true;
 }
 
 EventAction DeviceInputState::on_event(const struct input_event& ev,
@@ -655,10 +681,19 @@ EventAction DeviceInputState::on_event(const struct input_event& ev,
       held_keys_.insert(ev.code);
       if (ev.code == BTN_MODE) {
         guide_press_ms_ = now_ms;
-        // If another button was already held before Guide went down (or in the
-        // same HID frame), treat this as a chord rather than a standalone tap.
-        guide_chord_used_ = (held_keys_.size() > 1);
-      } else if (guide_press_ms_.has_value()) {
+        // If another button or displaced D-pad/stick is already held when
+        // Guide goes down, treat this as a chord rather than a standalone tap.
+        bool pre_held = tracker_.has_displaced();
+        if (!pre_held) {
+          for (uint16_t k : held_keys_) {
+            if (is_chord_key(k)) {
+              pre_held = true;
+              break;
+            }
+          }
+        }
+        guide_chord_used_ = pre_held;
+      } else if (guide_press_ms_.has_value() && is_chord_key(ev.code)) {
         guide_chord_used_ = true;
       }
       return EventAction{true, false, false};
@@ -712,6 +747,7 @@ void DeviceInputState::clear() {
   tracker_.clear();
   held_keys_.clear();
   dropping_sync_ = false;
+  ignore_thumb_touch_chords_ = false;
   guide_press_ms_.reset();
   guide_chord_used_ = false;
 }
@@ -1175,9 +1211,10 @@ std::string resolve_seat_path() {
 
 bool is_seat_active_for_uid(const std::string& seat_path, uid_t my_uid) {
   if (auto content = read_small_file(seat_path, 512)) {
-    if (auto active_uid = parse_seat_active_uid(*content)) {
-      return *active_uid == my_uid;
-    }
+    // Logind manages this seat: an omitted ACTIVE_UID means an unused VT or
+    // greeter with no active user session, so deny access.
+    auto active_uid = parse_seat_active_uid(*content);
+    return active_uid.has_value() && *active_uid == my_uid;
   }
   return true;
 }
@@ -1244,8 +1281,14 @@ ProbeResult probe_gamepad(const std::string& event_name,
   }
 
   out.input.clear();
+  out.input.set_ignore_thumb_touch_chords(
+      id.vendor == 0x28de && (id.product == 0x1102 || id.product == 0x1142));
   out.abs_codes.clear();
   if (test_bit(ev_bits, EV_ABS)) {
+    // Inform AxisTracker before seeding ABS_Z/ABS_RZ (codes 2/5) whether
+    // ABS_RX/ABS_RY (codes 3/4) exist on this device.
+    out.input.tracker().set_has_rx_ry(test_bit(abs_bits, ABS_RX) ||
+                                      test_bit(abs_bits, ABS_RY));
     for (uint16_t code = 0; code <= ABS_MAX; ++code) {
       if (!test_bit(abs_bits, code)) continue;
       struct input_absinfo info {};
@@ -1281,6 +1324,14 @@ ProbeResult probe_gamepad(const std::string& event_name,
 }
 
 void resync_open_device(OpenDevice& dev) {
+  // Drain stale queued events before snapshotting EVIOCGKEY/EVIOCGABS so old
+  // buffered EV_ABS deflections do not replay after the snapshot.
+  std::array<struct input_event, 32> discard {};
+  for (int i = 0; i < 64; ++i) {
+    ssize_t n = read(dev.fd.get(), discard.data(), sizeof(discard));
+    if (n <= 0) break;
+  }
+
   std::array<unsigned long, words_for(KEY_MAX)> key_state {};
   if (ioctl(dev.fd.get(), EVIOCGKEY(sizeof(key_state)), key_state.data()) >=
       0) {
@@ -1731,9 +1782,9 @@ class Daemon {
         if (action.activity) saw_activity = true;
         if (action.launch_guide) saw_guide_launch = true;
         if (action.need_resync) {
-          // Discard remaining events in this already-read buffer because
-          // EVIOCGKEY/EVIOCGABS snapshot newer kernel state and flush the
-          // kernel queue up to the snapshot.
+          // Discard remaining already-read events and drain the fd before
+          // snapshotting EVIOCGKEY/EVIOCGABS so stale events do not overwrite
+          // the resynced state.
           resync_open_device(dev_it->second);
           resynced = true;
           break;

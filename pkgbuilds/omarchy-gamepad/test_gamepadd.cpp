@@ -206,10 +206,10 @@ void test_axis_deadzone_and_steam_controller_hats() {
   CHECK(is_activity_event(ev, unseeded));
   CHECK(unseeded.has_displaced());
 
-  // DualSense / DS4 unsigned stick range (0..255, neutral at 128) must NOT be
-  // marked displaced at rest, must detect deflection in both directions, and
-  // must keep triggers (ABS_Z 0..255) resting at 0.
+  // DualSense / DS4 unsigned stick range (0..255, neutral at 128) with ABS_RX
+  // present so ABS_Z/ABS_RZ are triggers resting at 0.
   AxisTracker ps;
+  ps.set_has_rx_ry(true);
   ps.seed_axis(ABS_X, AxisRange{0, 255, 0}, 128);
   ps.seed_axis(ABS_Y, AxisRange{0, 255, 0}, 255);  // held during hotplug
   ps.seed_axis(ABS_Z, AxisRange{0, 255, 0}, 0);    // trigger at rest
@@ -245,6 +245,39 @@ void test_axis_deadzone_and_steam_controller_hats() {
   ev.value = 0;
   CHECK(is_activity_event(ev, ps));
   CHECK(!ps.has_displaced());
+
+  // Xbox One S / Series Bluetooth (no ABS_RX/ABS_RY): right stick maps to
+  // ABS_Z/ABS_RZ (0..65535, neutral 32767) and triggers to ABS_BRAKE/ABS_GAS.
+  AxisTracker xbox_bt;
+  xbox_bt.seed_axis(ABS_X, AxisRange{0, 65535, 0}, 32768);
+  xbox_bt.seed_axis(ABS_Z, AxisRange{0, 65535, 0}, 32768);
+  xbox_bt.seed_axis(ABS_RZ, AxisRange{0, 65535, 0}, 0);  // held at hotplug
+  xbox_bt.seed_axis(ABS_GAS, AxisRange{0, 1023, 0}, 0);
+  CHECK(xbox_bt.has_displaced());  // from ABS_RZ held at 0
+  ev.code = ABS_RZ;
+  ev.value = 32767;
+  CHECK(is_activity_event(ev, xbox_bt));
+  CHECK(!xbox_bt.has_displaced());  // ABS_Z at 32768 is at rest!
+
+  ev.code = ABS_Z;
+  ev.value = 33000;  // mild drift around 32768
+  CHECK(!is_activity_event(ev, xbox_bt));
+  ev.value = 60000;  // deliberate right-stick push
+  CHECK(is_activity_event(ev, xbox_bt));
+  CHECK(xbox_bt.has_displaced());
+  ev.value = 32768;
+  CHECK(is_activity_event(ev, xbox_bt));
+  CHECK(!xbox_bt.has_displaced());
+
+  ev.code = ABS_GAS;
+  ev.value = 20;
+  CHECK(!is_activity_event(ev, xbox_bt));
+  ev.value = 600;
+  CHECK(is_activity_event(ev, xbox_bt));
+  CHECK(xbox_bt.has_displaced());
+  ev.value = 0;
+  CHECK(is_activity_event(ev, xbox_bt));
+  CHECK(!xbox_bt.has_displaced());
 }
 
 void test_device_input_state_guide_and_syn_dropped() {
@@ -319,6 +352,44 @@ void test_device_input_state_guide_and_syn_dropped() {
   ev.code = BTN_MODE;
   ev.value = 0;
   CHECK(!state.on_event(ev, 10850).launch_guide);
+
+  // Pre-held D-pad direction before Guide tap must also be treated as a chord.
+  ev.type = EV_ABS;
+  ev.code = ABS_HAT0X;
+  ev.value = 1;
+  CHECK(!state.on_event(ev, 10900).launch_guide);
+  ev.type = EV_KEY;
+  ev.code = BTN_MODE;
+  ev.value = 1;
+  CHECK(!state.on_event(ev, 10950).launch_guide);
+  ev.value = 0;
+  CHECK(!state.on_event(ev, 11050).launch_guide);
+  ev.type = EV_ABS;
+  ev.code = ABS_HAT0X;
+  ev.value = 0;
+  CHECK(!state.on_event(ev, 11100).launch_guide);
+
+  // 2015 Steam Controller: capacitive trackpad touch (BTN_THUMB) resting while
+  // tapping Guide must still launch, whereas a real button chord must not.
+  DeviceInputState sc2015;
+  sc2015.set_ignore_thumb_touch_chords(true);
+  ev.type = EV_KEY;
+  ev.code = BTN_THUMB;
+  ev.value = 1;
+  CHECK(!sc2015.on_event(ev, 20000).launch_guide);
+  ev.code = BTN_MODE;
+  ev.value = 1;
+  CHECK(!sc2015.on_event(ev, 20100).launch_guide);
+  ev.value = 0;
+  CHECK(sc2015.on_event(ev, 20250).launch_guide);
+  ev.code = BTN_SOUTH;
+  ev.value = 1;
+  CHECK(!sc2015.on_event(ev, 20300).launch_guide);
+  ev.code = BTN_MODE;
+  ev.value = 1;
+  CHECK(!sc2015.on_event(ev, 20350).launch_guide);
+  ev.value = 0;
+  CHECK(!sc2015.on_event(ev, 20450).launch_guide);
 
   // Evdev timestamps distinguish a queued 2s hold from a short tap even if
   // read in a single stalled batch.
