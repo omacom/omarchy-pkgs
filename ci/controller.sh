@@ -64,49 +64,69 @@ LOCK=${LOCK:-/tmp/omarchy-controller.lock}
 log() { echo "$(date '+%F %T') $*"; }
 
 # The only two places the outside world is touched. The self-test overrides
-# both, so every decision below is exercised against canned responses.
+# both, so every decision below is exercised against canned responses. Every
+# request is bounded and none is retried: the timer runs the next tick a
+# minute later, and a retried create could start a second droplet.
 do_api() { # do_api <path> [curl args...]
   local path=$1; shift
   # --fail-with-body: a refused create still prints why.
-  curl -sS --fail-with-body -H "Authorization: Bearer $DIGITALOCEAN_TOKEN" \
+  curl -sS --fail-with-body --connect-timeout 10 --max-time 30 \
+    -H "Authorization: Bearer $DIGITALOCEAN_TOKEN" \
     -H "Content-Type: application/json" "https://api.digitalocean.com/v2/$path" "$@"
 }
 gh_api() { # gh_api <path> [curl args...]
   local path=$1; shift
-  curl -fsS -H "Authorization: Bearer $GITHUB_TOKEN" \
+  curl -fsS --connect-timeout 10 --max-time 30 -H "Authorization: Bearer $GITHUB_TOKEN" \
     -H "Accept: application/vnd.github+json" "https://api.github.com/$path" "$@"
 }
 
 # --- reap ------------------------------------------------------------------
+# Keep the tick's one snapshot of the pool in TICK_DROPLETS, each droplet
+# marked .reap when it is off, over MAX_AGE_MINUTES, or still provisioning
+# after MAX_BOOT_MINUTES, in exact seconds. One jq run over the whole list, so
+# a timestamp it cannot read fails the tick rather than drop that droplet from
+# the counts. Delete the marked ones, carrying on past a failure; a droplet
+# already gone counts as deleted, and a deleted one leaves the snapshot.
 reap() {
-  local now id status created age
-  now=$(date +%s)
-  while read -r id status created; do
-    [[ -n "$id" ]] || continue
-    age=$(( (now - $(date -d "$created" +%s)) / 60 ))
-    if [[ $status == off ]] || (( age > MAX_AGE_MINUTES )) ||
-       { [[ $status == new ]] && (( age > MAX_BOOT_MINUTES )); }; then
-      log "deleting droplet $id (status=$status age=${age}m)"
-      do_api "droplets/$id" -X DELETE
+  local list doomed id status age response failed=0
+  list=$(do_items "droplets?tag_name=$TAG" droplets) || return 1
+  list=$(jq -sc --argjson now "$(date +%s)" \
+    --argjson max_age "$((MAX_AGE_MINUTES * 60))" --argjson boot "$((MAX_BOOT_MINUTES * 60))" '
+    map(.secs = ($now - (.created_at | fromdateiso8601))
+      | .reap = (.status == "off" or .secs > $max_age or (.status == "new" and .secs > $boot)))[]' \
+    <<< "$list") || return 1
+  TICK_DROPLETS=$list
+  doomed=$(jq -r 'select(.reap) | "\(.id) \(.status) \(.secs / 60 | floor)"' <<< "$list") || return 1
+  while read -r id status age; do
+    [[ -n $id ]] || continue
+    log "deleting droplet $id (status=$status age=${age}m)"
+    if response=$(do_api "droplets/$id" -X DELETE) ||
+       jq -e '.id == "not_found"' <<< "$response" >/dev/null 2>&1; then
+      TICK_DROPLETS=$(jq -c --argjson id "$id" 'select(.id != $id)' <<< "$TICK_DROPLETS") || return 1
+    else
+      log "deleting droplet $id failed: $response"
+      failed=1
     fi
-  done < <(do_api "droplets?tag_name=$TAG&per_page=200" |
-    jq -r '.droplets[] | "\(.id) \(.status) \(.created_at)"')
+  done <<< "$doomed"
+  return "$failed"
 }
 
 # --- demand ----------------------------------------------------------------
-# Emit every item, including later pages of large build matrices. Keep API
-# failures fatal so a failed query cannot look like an empty queue.
-gh_items() {
-  local path=$1 key=$2 page=1 response count separator="?"
+# Emit every item, including later pages. Keep API failures fatal so a failed
+# query cannot look like an empty list.
+api_items() { # api_items <do_api|gh_api> <page size> <path> <key>
+  local api=$1 size=$2 path=$3 key=$4 page=1 response count separator="?"
   [[ $path != *"?"* ]] || separator="&"
   while :; do
-    response=$(gh_api "${path}${separator}per_page=100&page=$page") || return 1
+    response=$("$api" "${path}${separator}per_page=$size&page=$page") || return 1
     count=$(jq -er --arg key "$key" '.[$key] | arrays | length' <<< "$response") || return 1
     jq -c --arg key "$key" '.[$key][]' <<< "$response" || return 1
-    (( count == 100 )) || break
+    (( count == size )) || break
     ((page += 1))
   done
 }
+gh_items() { api_items gh_api 100 "$@"; }
+do_items() { api_items do_api 200 "$@"; }
 
 # Every queued job, once: one line per job, its id and labels as JSON.
 queued_job_labels() {
@@ -132,35 +152,30 @@ queued_jobs() {
   jq -s --arg l "$LABEL" '[.[] | select(.labels | index($l))] | length' <<< "$jobs"
 }
 
-# One pool's droplets alive. A droplet tagged LARGE_LABEL is in the large
-# pool; every other one, including those created before the large pool
-# existed, is in the default pool.
-live_droplets() { # live_droplets <label>
-  # Not the ones reap() just deleted: DigitalOcean can list them for a while.
-  do_api "droplets?tag_name=$TAG&per_page=200" | jq --argjson boot "$MAX_BOOT_MINUTES" \
-    --arg large "$LARGE_LABEL" --arg label "$1" '
-    [.droplets[] | select(.status != "off")
-      | select(.status != "new" or (now - (.created_at | fromdateiso8601)) / 60 <= $boot)
-      | select(((.tags // [] | index($large)) != null) == ($label == $large))] | length'
+# One pool's droplets in reap's snapshot, as "<live> <ready>". Every one left
+# is live and takes a slot, one whose delete failed included. Ready ones can
+# hold a runner: not powered off and not stuck provisioning. An over-age one
+# whose delete failed still counts, since its runner may be busy. A droplet
+# tagged LARGE_LABEL is in the large pool; every other one, including those
+# created before the large pool existed, is in the default pool.
+pool_droplets() { # pool_droplets <label>
+  jq -rs --arg large "$LARGE_LABEL" --arg label "$1" '
+    map(select(((.tags // [] | index($large)) != null) == ($label == $large)))
+    | "\(length) \(map(select(.status != "off" and (.status != "new" or (.reap | not)))) | length)"' \
+    <<< "$TICK_DROPLETS"
 }
 
 busy_runners() {
-  gh_api "repos/$REPO/actions/runners?per_page=100" \
-    | jq --arg l "$LABEL" '[.runners[] | select(.busy) | select(any(.labels[]; .name == $l))] | length'
+  gh_items "repos/$REPO/actions/runners" runners |
+    jq -s --arg l "$LABEL" '[.[] | select(.busy) | select(any(.labels[]; .name == $l))] | length'
 }
 
 # --- capacity --------------------------------------------------------------
 # "size region" lines to try, best first: SIZES order, then REGIONS order,
 # then every other region where DigitalOcean lists the size in stock.
 candidates() {
-  local page=1 response count catalog=""
-  while :; do
-    response=$(do_api "sizes?per_page=200&page=$page") || return 1
-    count=$(jq -er '.sizes | arrays | length' <<< "$response") || return 1
-    catalog+=$(jq -c '.sizes[]' <<< "$response")$'\n'
-    (( count == 200 )) || break
-    ((page += 1))
-  done
+  local catalog
+  catalog=$(do_items sizes sizes) || return 1
   jq -rs --arg sizes "$SIZES" --arg regions "$REGIONS" '
     ($regions | split(" ") | map(select(length > 0))) as $pref
     | INDEX(.slug) as $by
@@ -175,7 +190,7 @@ candidates() {
 # Built once per tick by the first create; a refused pair is dropped from it.
 CANDIDATES=""
 create_droplet() {
-  local token userdata name size region body response
+  local ssh_keys token userdata name size region body response
   if [[ -n ${RUNNER_VERSION:-} || -n ${RUNNER_SHA256:-} ]]; then
     log "ignoring RUNNER_VERSION/RUNNER_SHA256 from environment; runner pin lives in $BUNDLED_CLOUD_INIT"
   fi
@@ -186,6 +201,10 @@ create_droplet() {
     log "cloud-init template $BUNDLED_CLOUD_INIT is unreadable, so no droplet is created"
     return 1
   fi
+  if ! ssh_keys=$(jq -cen --argjson k "$SSH_KEYS_JSON" '$k | select(type == "array" and all(type == "string"))' 2>/dev/null); then
+    log "SSH_KEYS_JSON is not one JSON array of strings, so no droplet is created"
+    return 1
+  fi
   [[ -n $CANDIDATES ]] || CANDIDATES=$(candidates) || return 1
   # Checked here, not left to errexit: pool_tick calls this in an || list,
   # where errexit is off, and a droplet without a token never registers.
@@ -193,9 +212,11 @@ create_droplet() {
     log "no runner registration token from GitHub, so no droplet is created"
     return 1
   fi
-  userdata=$(sed -e "s|__REPO__|$REPO|g" -e "s|__RUNNER_TOKEN__|$token|g" \
-                 -e "s|__RUNNER_LABELS__|$LABEL|g" \
-                 -e "s|__SSH_KEYS_JSON__|$SSH_KEYS_JSON|" "$BUNDLED_CLOUD_INIT") || return 1
+  # Literal replacement: sed would read & and \ in a key as commands.
+  userdata=$(jq -Rrs --arg repo "$REPO" --arg token "$token" --arg labels "$LABEL" --arg keys "$ssh_keys" '
+    split("__REPO__") | join($repo) | split("__RUNNER_TOKEN__") | join($token)
+    | split("__RUNNER_LABELS__") | join($labels) | split("__SSH_KEYS_JSON__") | join($keys)' \
+    "$BUNDLED_CLOUD_INIT") || return 1
   name="$TAG-$(date +%s)-$RANDOM"
   while read -r size region; do
     [[ -n $size ]] || continue
@@ -207,6 +228,13 @@ create_droplet() {
     if response=$(do_api droplets -X POST -d "$body"); then
       jq -r '"created droplet \(.droplet.id)"' <<< "$response"
       return 0
+    fi
+    # Only DigitalOcean's 422 refusal (out of stock, droplet limit) moves on.
+    # A timeout or a 5xx may have created the droplet, which the next tick
+    # counts.
+    if ! jq -e '.id == "unprocessable_entity"' <<< "$response" >/dev/null 2>&1; then
+      log "creating $name failed: $response"
+      return 1
     fi
     log "$size in $region refused: $(jq -r .message <<< "$response" 2>/dev/null || echo "$response")"
     CANDIDATES=$(grep -Fvx "$size $region" <<< "$CANDIDATES" || true)
@@ -222,14 +250,15 @@ create_droplet() {
 # off, so every failure is checked here.
 pool_tick() { # pool_tick <label> <sizes> <max droplets>
   local LABEL=$1 SIZES=$2 max=$3 CANDIDATES=""
-  local queued live busy available need room
+  local queued counts live ready busy available need room
   queued=$(queued_jobs) || return 1
   (( queued > 0 )) || return 0
-  live=$(live_droplets "$LABEL") || return 1
+  counts=$(pool_droplets "$LABEL") || return 1
+  read -r live ready <<< "$counts"
   busy=$(busy_runners) || return 1
-  # A live droplet whose runner is busy is spoken for. Only droplets still
+  # A ready droplet whose runner is busy is spoken for. Only droplets still
   # booting or listening can absorb a queued job.
-  available=$(( live - busy )); (( available < 0 )) && available=0
+  available=$(( ready - busy )); (( available < 0 )) && available=0
   need=$(( queued - available ))
   (( need > 0 )) || return 0
   room=$(( max - live ))
@@ -243,12 +272,14 @@ pool_tick() { # pool_tick <label> <sizes> <max droplets>
 }
 
 # The default pool goes first, so a slow or failing large create never
-# delays ordinary builds. Both pools are tried even when the first fails, and
-# the tick fails after, so the unit shows it.
+# delays ordinary builds. Both pools are tried even when reap or the first
+# pool fails, and the tick fails after, so the unit shows it.
 controller_tick() {
-  local failed=0 TICK_QUEUE
-  reap
-  TICK_QUEUE=$(queued_job_labels)
+  local failed=0 TICK_QUEUE TICK_DROPLETS
+  reap || failed=1
+  # Without the snapshot no pool can be counted.
+  [[ -n ${TICK_DROPLETS+set} ]] || return 1
+  TICK_QUEUE=$(queued_job_labels) || return 1
   pool_tick "$LABEL" "$SIZES" "$MAX_DROPLETS" || failed=1
   pool_tick "$LARGE_LABEL" "$LARGE_SIZES" "$MAX_LARGE_DROPLETS" || failed=1
   return "$failed"
