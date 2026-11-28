@@ -24,7 +24,9 @@ aura Mach-O Stage 1 loads `m1n1/boot-ctxr.bin` into a 16 MiB slot, not
 boot. When `update-m1n1` picks the system ESP itself (no `TARGET`) and that ESP
 has a regular, non-link `m1n1/boot-ctxr.bin`, it writes the same image there
 too. It stages `boot-ctxr.bin.new` before `boot.bin` changes, so an image over
-16 MiB, or one it cannot stage, changes neither file and fails. A current
+16 MiB, or one it cannot stage, changes neither file and fails. Any later exit
+before `boot-ctxr.bin` is in place, such as no room for `boot.bin.old`, removes
+what it staged and unmounts the ESP. A current
 `boot-ctxr.bin` is not rewritten, and a changed one keeps the previous image as
 `boot-ctxr.bin.old`, or goes in with a warning when there is no room for that.
 A Mac without `boot-ctxr.bin`, and a run given a `TARGET`, behave as the tag does. omarchy-mac-boot's boot-ctxr hook

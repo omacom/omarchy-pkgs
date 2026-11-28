@@ -124,6 +124,18 @@ fi
 grep -qx "umount $esp" "$scratch/calls" || fail "update-m1n1 left the ESP mounted after a failed staging"
 pass "a failed staging changes neither image"
 
+# Room for both staged images but not boot.bin.old: what was staged goes and the ESP is unmounted.
+reset_esp
+printf 'old boot-ctxr.bin\n' >"$esp/m1n1/boot-ctxr.bin"
+if out=$(CP_FAIL=boot.bin.old run_update 2>&1); then
+  fail "update-m1n1 succeeded without boot.bin.old" "$out"
+fi
+[[ $(cat "$esp/m1n1/boot.bin") == "old boot.bin" && $(cat "$esp/m1n1/boot-ctxr.bin") == "old boot-ctxr.bin" ]] ||
+  fail "a failed boot.bin.old changed an image"
+[[ ! -e $esp/m1n1/boot.bin.new && ! -e $esp/m1n1/boot-ctxr.bin.new ]] || fail "a failed boot.bin.old left staged files behind" "$(ls -a "$esp/m1n1")"
+grep -qx "umount $esp" "$scratch/calls" || fail "update-m1n1 left the ESP mounted after a failed boot.bin.old"
+pass "a failed boot.bin.old removes what was staged"
+
 # No room for boot-ctxr.bin.old: the new image still goes in, with a warning.
 reset_esp
 printf 'old boot-ctxr.bin\n' >"$esp/m1n1/boot-ctxr.bin"
