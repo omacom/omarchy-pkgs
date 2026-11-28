@@ -24,6 +24,8 @@ upstream=$package_dir/tests/update-m1n1.upstream
 grep -Fqx "        update-m1n1-boot-ctxr.patch)" "$package_dir/PKGBUILD" ||
   fail "the PKGBUILD does not list update-m1n1-boot-ctxr.patch as a source"
 
+# /bin/sh is bash on Arch, which cleans up on SIGTERM by itself; dash needs the signal trap.
+update_shell=${UPDATE_M1N1_SHELL:-sh}
 work=$scratch/work
 esp=$scratch/esp
 mkdir -p "$work" "$scratch/bin" "$scratch/inputs"
@@ -41,12 +43,17 @@ cat >"$scratch/bin/umount" <<EOF
 #!/bin/bash
 echo "umount \$*" >>"$scratch/calls"
 EOF
-# CP_FAIL names a destination suffix cp refuses, to stand in for a full ESP.
+# CP_FAIL names a destination suffix cp refuses, to stand in for a full ESP;
+# CP_TERM one at which update-m1n1 itself gets SIGTERM.
 cat >"$scratch/bin/cp" <<'EOF'
 #!/bin/bash
 if [[ -n ${CP_FAIL:-} && ${!#} == *"$CP_FAIL" ]]; then
   echo "cp: no space left on device" >&2
   exit 1
+fi
+if [[ -n ${CP_TERM:-} && ${!#} == *"$CP_TERM" ]]; then
+  kill -TERM "$PPID"
+  exit 0
 fi
 exec /usr/bin/cp "$@"
 EOF
@@ -61,7 +68,7 @@ run_update() {
   : >"$scratch/calls"
   PATH=$scratch/bin:$PATH M1N1=$scratch/inputs/m1n1.bin U_BOOT=$scratch/inputs/u-boot-nodtb.bin \
     DTBS="$scratch/inputs/a.dtb $scratch/inputs/b.dtb" CONFIG=$work/no-m1n1.conf \
-    sh "$work/update-m1n1" "$@"
+    "$update_shell" "$work/update-m1n1" "$@"
 }
 expected() {
   cat "$scratch/inputs/m1n1.bin" "$scratch/inputs/a.dtb" "$scratch/inputs/b.dtb"
@@ -136,6 +143,18 @@ fi
 grep -qx "umount $esp" "$scratch/calls" || fail "update-m1n1 left the ESP mounted after a failed boot.bin.old"
 pass "a failed boot.bin.old removes what was staged"
 
+# SIGTERM after staging: the same cleanup, and a failing exit.
+reset_esp
+printf 'old boot-ctxr.bin\n' >"$esp/m1n1/boot-ctxr.bin"
+if out=$(CP_TERM=boot.bin.old run_update 2>&1); then
+  fail "update-m1n1 succeeded after SIGTERM" "$out"
+fi
+[[ $(cat "$esp/m1n1/boot.bin") == "old boot.bin" && $(cat "$esp/m1n1/boot-ctxr.bin") == "old boot-ctxr.bin" ]] ||
+  fail "SIGTERM after staging changed an image"
+[[ ! -e $esp/m1n1/boot.bin.new && ! -e $esp/m1n1/boot-ctxr.bin.new ]] || fail "SIGTERM after staging left staged files behind" "$(ls -a "$esp/m1n1")"
+grep -qx "umount $esp" "$scratch/calls" || fail "update-m1n1 left the ESP mounted after SIGTERM"
+pass "SIGTERM after staging removes what was staged"
+
 # No room for boot-ctxr.bin.old: the new image still goes in, with a warning.
 reset_esp
 printf 'old boot-ctxr.bin\n' >"$esp/m1n1/boot-ctxr.bin"
@@ -178,3 +197,7 @@ reset_esp
 out=$(run_update 2>&1) || fail "update-m1n1 refused a large image on a Mac without boot-ctxr.bin" "$out"
 [[ $(stat -c %s "$esp/m1n1/boot.bin") -gt $((16 << 20)) ]] || fail "the large image did not reach boot.bin"
 pass "an image over 16 MiB is refused only where boot-ctxr.bin exists"
+
+if [[ -z ${UPDATE_M1N1_SHELL:-} ]] && command -v dash >/dev/null; then
+  UPDATE_M1N1_SHELL=dash bash "${BASH_SOURCE[0]}" | sed 's/$/ (dash)/'
+fi
