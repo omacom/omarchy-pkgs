@@ -13,6 +13,7 @@ TCS3430 -> sensor core on the ADSP <- hexagonrpcd (serves config and registry)
 - `libssc` from `DylanVanAssche/libssc`, pinned, with a patch that reads illuminance from Microsoft's `color` sensor, because the standard `ambient_light` sensor reports zero on this model. It is installed privately under `/usr/lib/surface-pro-11-sensors/` and used only by iio-sensor-proxy, through a drop-in.
 - `surface-pro-11-sensors.service`, which runs hexagonrpcd sandboxed against `/var/lib/surface-pro-11-sensors/root`. It starts when the ADSP's FastRPC device appears, so a missing or failed DSP never holds up boot, and it runs only on the Surface Pro 11's device trees (`microsoft,denali`, which the OLED and LCD trees both carry).
 - A sleep hook that stops iio-sensor-proxy across suspend: an open light stream otherwise wakes the SoC shortly into every deep suspend.
+- A udev rule that also enables the accelerometer (`ssc-accel`) on the ADSP, with the mount matrix that makes iio-sensor-proxy's orientation match the device. iio-sensor-proxy only enables light and compass there by default.
 - `surface-pro-11-sensors-extract`.
 
 ## Sensor configuration
