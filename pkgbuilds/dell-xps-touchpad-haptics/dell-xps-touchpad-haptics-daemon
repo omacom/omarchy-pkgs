@@ -7,6 +7,7 @@ import glob
 import os
 import select
 import signal
+import stat
 import struct
 import sys
 import time
@@ -22,10 +23,47 @@ DEBUG = os.environ.get("DELL_XPS_TOUCHPAD_HAPTICS_DEBUG", "").lower() not in (
     "false",
     "no",
 )
-USER_HOME = Path(
-    os.environ.get("DELL_XPS_TOUCHPAD_HAPTICS_HOME", str(Path.home()))
-)
-CONFIG_PATH = USER_HOME / ".config/omarchy/dell-haptic.conf"
+CONFIG_SUFFIX = ".config/omarchy/dell-haptic.conf"
+FALLBACK_CONFIG_PATH = Path.home() / CONFIG_SUFFIX
+PASSWD_PATH = Path("/etc/passwd")
+DISCOVERY_INTERVAL = 2.0
+
+
+def _discover_user_config():
+    try:
+        lines = PASSWD_PATH.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        parts = line.split(":")
+        if len(parts) < 7:
+            continue
+        name, _, uid_str, _, _, home_dir, shell = parts[:7]
+        try:
+            uid = int(uid_str)
+        except ValueError:
+            continue
+        if uid < 1000 or name == "nobody" or shell.endswith(("nologin", "false")):
+            continue
+        path = Path(home_dir) / CONFIG_SUFFIX
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def config_path(force_scan=False, allow_discovery=True):
+    home = os.environ.get("DELL_XPS_TOUCHPAD_HAPTICS_HOME")
+    if home and os.path.isdir(home):
+        return Path(home) / CONFIG_SUFFIX
+    cached = STATE["config_path"]
+    if not allow_discovery:
+        return cached if cached is not None and os.path.isfile(cached) else FALLBACK_CONFIG_PATH
+    now = time.monotonic()
+    if force_scan or now >= STATE["next_scan_at"]:
+        STATE["next_scan_at"] = now + DISCOVERY_INTERVAL
+        discovered = _discover_user_config()
+        return discovered if discovered is not None else FALLBACK_CONFIG_PATH
+    return cached if cached is not None and os.path.isfile(cached) else FALLBACK_CONFIG_PATH
 
 EVENT_FORMAT = "llHHi"
 EVENT_SIZE = struct.calcsize(EVENT_FORMAT)
@@ -56,7 +94,9 @@ READBACK_UNSUPPORTED = object()
 STATE = {
     "apply_requested": None,
     "intensity": DEFAULT_INTENSITY,
+    "config_path": None,
     "config_mtime_ns": None,
+    "next_scan_at": 0.0,
     "readback_supported": None,
     "report": struct.pack("BB", REPORT_ID, DEFAULT_INTENSITY),
 }
@@ -95,11 +135,20 @@ def log_debug(message):
         log(message)
 
 
-def load_intensity():
+def load_intensity(path):
     try:
-        raw = CONFIG_PATH.read_text(encoding="utf-8")
+        fd = os.open(path, os.O_PATH)
     except OSError:
         return DEFAULT_INTENSITY
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return DEFAULT_INTENSITY
+        with open(f"/proc/self/fd/{fd}", "rb") as file:
+            raw = file.read(4096).decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return DEFAULT_INTENSITY
+    finally:
+        os.close(fd)
 
     for line in raw.splitlines():
         line = line.strip()
@@ -114,7 +163,7 @@ def load_intensity():
             return clamp_intensity(int(value))
         except ValueError:
             print(
-                f"Ignoring invalid intensity in {CONFIG_PATH}: {value!r}; using default {DEFAULT_INTENSITY}",
+                f"Ignoring invalid intensity in {path}: {value!r}; using default {DEFAULT_INTENSITY}",
                 file=sys.stderr,
                 flush=True,
             )
@@ -123,23 +172,34 @@ def load_intensity():
     return DEFAULT_INTENSITY
 
 
-def config_mtime_ns():
+def config_mtime_ns(path):
     try:
-        return CONFIG_PATH.stat().st_mtime_ns
+        return path.stat().st_mtime_ns
     except OSError:
         return None
 
 
-def refresh_intensity(signum=None, _frame=None, force=False):
-    mtime_ns = config_mtime_ns()
+def refresh_intensity(signum=None, _frame=None, force=False, allow_discovery=True):
+    path = config_path(
+        force_scan=(force or signum == signal.SIGHUP),
+        allow_discovery=allow_discovery,
+    )
+    mtime_ns = config_mtime_ns(path)
     previous_intensity = STATE["intensity"]
+    previous_path = STATE["config_path"]
     previous_mtime_ns = STATE["config_mtime_ns"]
 
-    if not force and signum != signal.SIGHUP and mtime_ns == STATE["config_mtime_ns"]:
-        return
+    if (
+        not force
+        and signum != signal.SIGHUP
+        and path == previous_path
+        and mtime_ns == previous_mtime_ns
+    ):
+        return False
 
-    intensity = load_intensity()
+    intensity = load_intensity(path)
     STATE["intensity"] = intensity
+    STATE["config_path"] = path
     STATE["config_mtime_ns"] = mtime_ns
     STATE["report"] = struct.pack("BB", REPORT_ID, intensity)
 
@@ -153,11 +213,12 @@ def refresh_intensity(signum=None, _frame=None, force=False):
     if (
         force
         or signum == signal.SIGHUP
+        or path != previous_path
         or mtime_ns != previous_mtime_ns
         or intensity != previous_intensity
     ):
         log(
-            f"Loaded haptic level={level_for_intensity(intensity)} intensity={intensity} reason={reason} config={CONFIG_PATH}"
+            f"Loaded haptic level={level_for_intensity(intensity)} intensity={intensity} reason={reason} config={path}"
         )
 
         return True
@@ -319,7 +380,7 @@ def main():
             hidraw, event, hidraw_fd, event_fd = open_device_pair()
 
             log(
-                f"Haptic touchpad ready hidraw={hidraw} input={event} level={level_for_intensity(STATE['intensity'])} intensity={STATE['intensity']} debug={int(DEBUG)} config={CONFIG_PATH}"
+                f"Haptic touchpad ready hidraw={hidraw} input={event} level={level_for_intensity(STATE['intensity'])} intensity={STATE['intensity']} debug={int(DEBUG)} config={STATE['config_path']}"
             )
             apply_current_report(hidraw_fd, ioctl_set_req, ioctl_get_req, "startup")
 
@@ -356,7 +417,7 @@ def main():
 
                 _, _, ev_type, code, value = struct.unpack(EVENT_FORMAT, data)
                 if ev_type == EV_KEY and code in (BTN_LEFT, BTN_RIGHT, BTN_MIDDLE) and value in (0, 1):
-                    if refresh_intensity():
+                    if refresh_intensity(allow_discovery=False):
                         apply_current_report(
                             hidraw_fd,
                             ioctl_set_req,
