@@ -69,7 +69,7 @@ def build_test_list():
         ("dispatch-on-mirror-sync", ["./tests/dispatch-on-mirror-sync.sh"], {}),
         ("pkgname-unique", ["./tests/pkgname-unique.sh"], {}),
         ("limine-mkinitcpio-hook", ["./tests/limine-mkinitcpio-hook.sh"], {}),
-        ("sync-rebuilds --self-test", ["./bin/sync-rebuilds", "--self-test"], {}),
+        ("sync-rebuilds", ["python", "tests/sync-rebuilds.py"], {}),
         ("pgp-keys-vendored", ["./tests/pgp-keys-vendored.sh"], {}),
         ("passwordless-package-files", ["./tests/passwordless-package-files.sh"], {}),
         ("settings-runtime-profile", ["./tests/settings-runtime-profile.sh"], {}),

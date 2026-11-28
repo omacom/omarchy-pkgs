@@ -74,3 +74,22 @@ package_in_lane "$T/five" five-minute && ! package_in_lane "$T/five" auto-merge 
   pass "a five-minute package syncs only in the five-minute group" || fail "a five-minute package is in the hourly group"
 out=$(review five-reviewed "{\"source\": \"local\", \"sync_cadence\": \"five-minute\", $watch}") && fail "five-minute without auto_merge accepted"
 [[ $out == *"only an auto-merged package"* ]] && pass "five-minute without auto_merge is refused" || fail "unexpected message: $out"
+
+# package_pkgbuild_var evaluates PKGBUILDs under the requested CARCH.
+mkdir -p "$T/carch-branch/.omarchy"
+cat > "$T/carch-branch/PKGBUILD" <<'PKG'
+pkgname=t-carch
+case "$CARCH" in
+    x86_64) _suffix=x64 ;;
+    aarch64) _suffix=arm64 ;;
+    *) return 1 ;;
+esac
+pkgver=1.0
+pkgrel=3
+arch=(x86_64 aarch64)
+PKG
+echo '{"source":"local"}' > "$T/carch-branch/.omarchy/package.json"
+[[ $(package_pkgbuild_var "$T/carch-branch" pkgver x86_64) == "1.0" ]] && pass "package_pkgbuild_var reads pkgver for x86_64" || fail "pkgver read for x86_64"
+[[ $(package_pkgbuild_var "$T/carch-branch" pkgrel x86_64) == "3" ]] && pass "package_pkgbuild_var reads pkgrel for x86_64" || fail "pkgrel read for x86_64"
+[[ $(package_pkgbuild_var "$T/carch-branch" _suffix aarch64) == "arm64" ]] && pass "package_pkgbuild_var follows CARCH" || fail "arch-specific value follows CARCH"
+! package_pkgbuild_var "$T/carch-branch" pkgver armv7h >/dev/null 2>&1 && pass "package_pkgbuild_var reports failure on unsupported arch" || fail "package_pkgbuild_var accepted unsupported arch"

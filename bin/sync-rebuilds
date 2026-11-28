@@ -1,1033 +1,699 @@
-#!/bin/bash
-set -euo pipefail
-
-BUILD_ROOT=$(realpath "${BASH_SOURCE[0]%/*}/..")
-source "$BUILD_ROOT/helpers/message-helpers.sh"
-source "$BUILD_ROOT/helpers/paths.sh"
-source "$BUILD_ROOT/helpers/package-metadata.sh"
-
-TEMP_DIR=$(mktemp -d)
-trap 'rm -rf "$TEMP_DIR"' EXIT
-
-SPECIFIC_PACKAGES=()
-SELF_TEST=false
-
-# Only the repositories a user actually installs from. A Qt release sitting in
-# testing or kde-unstable is not what the build container will link against, and
-# rebuilding for it would ship a package built against the wrong ABI.
-OFFICIAL_REPOS=" core extra multilib core-debug extra-debug "
-
-# The published repositories are the floor a bumped pkgrel has to clear.
-PUBLISHED_BASE_URL="${OMARCHY_PUBLISHED_BASE_URL:-https://pkgs.omarchy.org}"
-PUBLISHED_MIRRORS=(edge stable)
-
-# The edge mirror of Arch Linux ARM the aarch64 builder resolves
-# (build/Dockerfile); override it only when the builder mirror changes.
-ALARM_BASE_URL="${OMARCHY_ALARM_BASE_URL:-https://arm-mirror.omarchy.org/aarch64}"
-ALARM_REPOS=(core extra alarm aur)
-
-usage() {
-  cat <<EOF
-Usage: $0 [PACKAGE...]
-
-Bump pkgrel for packages that have to be rebuilt when a dependency changes
-underneath them, rather than when their own source moves.
-
-A package opts in by naming those dependencies in .omarchy/package.json:
-
-  { "source": "aur", "sync": false, "rebuild_on": ["qt6-base"] }
-
-The versions the current pkgrel was bumped for are recorded per published
-architecture in rebuilt_against, and written by this command:
-
-  { "rebuild_on": ["qt6-base"], "rebuilt_against": {
-      "x86_64": { "qt6-base": "6.11.2-3" },
-      "aarch64": { "qt6-base": "6.11.2-2" }
-  } }
-
-pkgrel is bumped unless every package named in rebuild_on is recorded and still
-matches. A name that is missing from the record counts as changed, so opting a
-package in, or adding a dependency to one already opted in, buys one rebuild
-rather than a record that certifies a build nobody checked.
-
-The bump has to happen in git rather than in the builder, because a rebuild that
-reuses the published version string is a package pacman will never offer anyone.
-For the same reason the bumped version is checked against the published one and
-refused if it would not be an upgrade.
-
-Arguments:
-  PACKAGE      One or more package names to update (optional)
-
-Options:
-  --self-test  Run the built-in regression tests and exit
-  -h, --help   Show this help
-
-Examples:
-  $0                   # Update every package that declares rebuild_on
-  $0 quickshell-git    # Update specific packages
-
-x86_64 trigger versions come from the local pacman database; aarch64 versions
-come from the live Arch Linux ARM repository database. A trigger this
-repository carries for an architecture shadows both, so its version is the
-checked-in recipe's once edge publishes it. Every architecture in CI_ARCHES
-(what a merge builds) that the package supports is considered.
-EOF
-}
-
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    -h|--help)
-      usage
-      exit 0
-      ;;
-    --self-test)
-      SELF_TEST=true
-      shift
-      ;;
-    --*)
-      print_error "Unknown option: $1"
-      exit 1
-      ;;
-    *)
-      SPECIFIC_PACKAGES+=("$1")
-      shift
-      ;;
-  esac
-done
-
-UPDATED=0
-SKIPPED=0
-FAILED=0
-SPECIFIC_MODE=false
-
-# The version of a trigger package as the build container would resolve it.
-# A name pacman does not know reports nothing rather than failing, so the caller
-# gets to say which package was left alone instead of the run dying here.
-native_repo_version() {
-  local package="$1"
-  local info
-
-  info=$(LC_ALL=C pacman -Si "$package" 2>/dev/null) || return 0
-
-  awk -v allowed="$OFFICIAL_REPOS" '
-    /^Repository[[:space:]]*:/ { repo = $3 }
-    /^Version[[:space:]]*:/ {
-      if (index(allowed, " " repo " ") > 0) { print $3; exit }
-    }
-  ' <<<"$info"
-}
-
-load_alarm_repo() {
-  local repo="$1" db index
-  index="$TEMP_DIR/alarm-$repo.index"
-  [[ -f "$index" ]] && return 0
-
-  db="$TEMP_DIR/alarm-$repo.db"
-  if ! curl -fsSL --max-time 120 -o "$db" "$ALARM_BASE_URL/$repo/$repo.db" 2>/dev/null; then
-    print_error "Could not read the aarch64 $repo repository database"
-    return 1
-  fi
-  if ! tar -tf "$db" >/dev/null 2>&1; then
-    print_error "Unreadable aarch64 $repo repository database"
-    return 1
-  fi
-
-  tar -xOf "$db" --wildcards '*/desc' 2>/dev/null | awk '
-    function emit() {
-      if (name != "" && version != "") {
-        print name "\t" version
-        if (base != "" && base != name) print base "\t" version
-      }
-      name=""; base=""; version=""
-    }
-    $0 == "%FILENAME%" { emit(); next }
-    $0 == "%NAME%" { if (name != "" && version != "") emit(); getline; name=$0; next }
-    $0 == "%BASE%" { getline; base=$0; next }
-    $0 == "%VERSION%" { getline; version=$0; next }
-    END { emit() }
-  ' >"$index"
-}
-
-alarm_repo_version() {
-  local package="$1" repo version
-  for repo in "${ALARM_REPOS[@]}"; do
-    load_alarm_repo "$repo" || return 1
-    version=$(awk -F '\t' -v package="$package" '$1 == package { print $2; exit }' "$TEMP_DIR/alarm-$repo.index")
-    if [[ -n "$version" ]]; then
-      echo "$version"
-      return 0
-    fi
-  done
-}
-
-repo_version() { # repo_version <arch> <package>
-  case "$1" in
-    x86_64) native_repo_version "$2" ;;
-    aarch64) alarm_repo_version "$2" ;;
-    *) return 1 ;;
-  esac
-}
-
-declare -A PUBLISHED_VERSION=()
-declare -A EDGE_VERSION=()
-declare -A EDGE_READ=()
-PUBLISHED_LOADED=false
-
-remember_published() {
-  local name="$1"
-  local version="$2"
-  local known="${PUBLISHED_VERSION[$name]:-}"
-
-  # A package can be in both mirrors at different revisions. The floor is the
-  # highest of them, because that is what a user could already have installed.
-  if [[ -z "$known" || "$(vercmp "$version" "$known")" -gt 0 ]]; then
-    PUBLISHED_VERSION["$name"]="$version"
-  fi
-}
-
-# Versions currently published, read from the repository databases. Split
-# packages are stored under their own pkgname, so both %NAME% and %BASE% are
-# recorded to make a pkgbase findable.
-load_published_versions() {
-  [[ "$PUBLISHED_LOADED" == true ]] && return 0
-  PUBLISHED_LOADED=true
-
-  local arch mirror db name base version
-
-  for arch in $(ci_arches); do
-    for mirror in "${PUBLISHED_MIRRORS[@]}"; do
-      db="$TEMP_DIR/published-$mirror-$arch.db.tar.zst"
-
-      if ! curl -fsSL --max-time 120 -o "$db" \
-        "$PUBLISHED_BASE_URL/$mirror/$arch/omarchy.db.tar.zst" 2>/dev/null; then
-        print_warning "Could not read the published $mirror/$arch database; bumps are not checked against it this run"
-        continue
-      fi
-      if ! tar -tf "$db" >/dev/null 2>&1; then
-        print_warning "Unreadable published $mirror/$arch database; bumps are not checked against it this run"
-        continue
-      fi
-      [[ "$mirror" == edge ]] && EDGE_READ["$arch"]=1
-
-      while IFS=$'\t' read -r name base version; do
-        [[ -n "$name" && -n "$version" ]] && remember_published "$name" "$version"
-        [[ -n "$base" && -n "$version" ]] && remember_published "$base" "$version"
-        if [[ "$mirror" == edge && -n "$version" ]]; then
-          [[ -z "$name" ]] || EDGE_VERSION["$arch/$name"]="$version"
-          [[ -z "$base" ]] || EDGE_VERSION["$arch/$base"]="$version"
-        fi
-      done < <(
-        tar -xOf "$db" --wildcards '*/desc' 2>/dev/null | awk '
-          function emit() {
-            if (name != "" && version != "") print name "\t" base "\t" version
-            name=""; base=""; version=""
-          }
-          $0 == "%FILENAME%" { emit(); next }
-          $0 == "%NAME%" { if (name != "" && version != "") emit(); getline; name=$0; next }
-          $0 == "%BASE%" { getline; base=$0; next }
-          $0 == "%VERSION%" { getline; version=$0; next }
-          END { emit() }
-        '
-      )
-    done
-  done
-}
-
-published_version() {
-  local package="$1"
-
-  load_published_versions
-  echo "${PUBLISHED_VERSION[$package]:-}"
-}
-
-# A trigger this repository builds for the architecture. The builder lists
-# [omarchy] ahead of the distribution repositories, so this recipe, not Arch or
-# Arch Linux ARM, decides what a dependent links against.
-carried_trigger_dir() { # carried_trigger_dir <arch> <trigger>
-  local pkgdir
-  pkgdir=$(package_dir_for_name "$2") || return 1
-  package_has_metadata "$pkgdir" || return 1
-  package_builds_for_mirror "$pkgdir" edge || return 1
-  package_supports_arch "$pkgdir" "$1" || return 1
-  echo "$pkgdir"
-}
-
-carried_version() { # carried_version <arch> <pkgdir>
-  local epoch pkgver pkgrel
-  epoch=$(package_pkgbuild_var "$2" epoch "$1") || return 1
-  pkgver=$(package_pkgbuild_var "$2" pkgver "$1") || return 1
-  pkgrel=$(package_pkgbuild_var "$2" pkgrel "$1") || return 1
-  [[ -n "$pkgver" && -n "$pkgrel" ]] || return 1
-  # makepkg leaves a zero epoch out of the published version
-  [[ "$epoch" != 0 ]] || epoch=""
-  echo "${epoch:+$epoch:}$pkgver-$pkgrel"
-}
-
-# The pkgver of a full version string, with any epoch and pkgrel removed.
-version_pkgver() {
-  local version="${1#*:}"
-  echo "${version%-*}"
-}
-
-pkgbuild_field() {
-  local package_dir="$1"
-  local field="$2"
-
-  package_pkgbuild_var "$package_dir" "$field"
-}
-
-# 2 -> 3, and 1.1 -> 1.2. Anything else is a pkgrel this command has no business
-# rewriting.
-bump_pkgrel() {
-  local pkgrel="$1"
-
-  [[ "$pkgrel" =~ ^[0-9]+(\.[0-9]+)?$ ]] || return 1
-
-  local head tail
-  if [[ "$pkgrel" == *.* ]]; then
-    head="${pkgrel%.*}."
-    tail="${pkgrel##*.}"
-  else
-    head=""
-    tail="$pkgrel"
-  fi
-
-  echo "${head}$((tail + 1))"
-}
-
-write_pkgrel() {
-  local package_dir="$1"
-  local pkgrel="$2"
-  local pkgbuild="$package_dir/PKGBUILD"
-
-  if [[ $(grep -c '^pkgrel=' "$pkgbuild") -ne 1 ]]; then
-    print_error "Expected exactly one pkgrel assignment in $pkgbuild"
-    return 1
-  fi
-
-  # Every edit lands on a scratch copy that replaces the PKGBUILD in one rename,
-  # so a failed rewrite leaves the original alone rather than half updated.
-  local scratch="$pkgbuild.sync-rebuilds"
-  cp "$pkgbuild" "$scratch" || return 1
-  sed -i "s/^pkgrel=.*/pkgrel=$pkgrel/" "$scratch"
-
-  if ! bash -n "$scratch" 2>/dev/null; then
-    print_error "Rewritten PKGBUILD is not valid shell"
-    rm -f "$scratch"
-    return 1
-  fi
-
-  local written
-  written=$(CARCH=x86_64 bash -c 'source "$1" >/dev/null 2>&1 || exit 1; echo "$pkgrel"' _ "$scratch" 2>/dev/null)
-  if [[ "$written" != "$pkgrel" ]]; then
-    print_error "Rewritten PKGBUILD reads back pkgrel=$written, not $pkgrel"
-    rm -f "$scratch"
-    return 1
-  fi
-
-  chmod --reference="$pkgbuild" "$scratch"
-  mv "$scratch" "$pkgbuild"
-}
-
-# A package built against a trigger's ABI pins it exactly, once per architecture
-# because Arch Linux ARM can trail x86_64: depends_x86_64=('hyprland=0.56.2').
-# Rebuilding against a newer trigger has to move that pin with it, or the
-# rebuilt package demands the version it no longer loads into. Unpinned
-# dependencies, and pins outside the per-architecture arrays, are left alone.
-write_pins() {
-  local package_dir="$1"
-  local current="$2"
-  local pkgbuild="$package_dir/PKGBUILD"
-  local scratch="$pkgbuild.sync-rebuilds"
-  local arch trigger version pattern
-
-  cp "$pkgbuild" "$scratch" || return 1
-  while IFS=$'\t' read -r arch trigger version; do
-    pattern=$(printf '%s' "$trigger" | sed 's/[][\.*^$+?(){}|/]/\\&/g')
-    if ! awk -v array="depends_$arch" -v pattern="$pattern" -v pin="$trigger=$(version_pkgver "$version")" '
-      $0 ~ "^" array "=\\(" { inside = 1 }
-      inside { gsub("[\"\047]" pattern "=[^\"\047]*[\"\047]", "\047" pin "\047") }
-      inside && /\)/ { inside = 0 }
-      { print }
-    ' "$scratch" > "$scratch.new"; then
-      rm -f "$scratch" "$scratch.new"
-      return 1
-    fi
-    mv "$scratch.new" "$scratch"
-  done < <(jq -r 'to_entries[] | .key as $arch | .value | to_entries[] | [$arch, .key, .value] | @tsv' <<<"$current")
-
-  if ! bash -n "$scratch" 2>/dev/null; then
-    print_error "PKGBUILD with moved pins is not valid shell"
-    rm -f "$scratch"
-    return 1
-  fi
-
-  chmod --reference="$pkgbuild" "$scratch"
-  mv "$scratch" "$pkgbuild"
-}
-
-write_metadata() {
-  local package_dir="$1"
-  local filter="$2"
-  shift 2
-  local metadata
-  metadata=$(metadata_file_for_dir "$package_dir")
-
-  local scratch="$metadata.sync-rebuilds"
-  jq "$@" "$filter" "$metadata" > "$scratch" || { rm -f "$scratch"; return 1; }
-  chmod --reference="$metadata" "$scratch"
-  mv "$scratch" "$metadata"
-}
-
-record_triggers() {
-  local package_dir="$1"
-  local current="$2"
-
-  # A flat record is the legacy x86_64 shape. Preserve records for
-  # architectures outside this run, then replace the ones just rebuilt.
-  write_metadata "$package_dir" '
-    (.rebuilt_against // {}) as $old |
-    (if ($old | length) == 0 then {}
-     elif ($old | to_entries | all(.value | type == "string"))
-     then {x86_64: $old}
-     else $old
-     end) as $by_arch |
-    .rebuilt_against = ($by_arch * $current)
-  ' --argjson current "$current"
-}
-
-# Metadata that does not parse would otherwise drop its package out of the run
-# without a word, because every query of it reports nothing and an absent
-# rebuild_on is indistinguishable from an unreadable one.
-check_metadata_readable() {
-  local package_dir="$1"
-  local metadata
-  metadata=$(metadata_file_for_dir "$package_dir")
-
-  [[ -f "$metadata" ]] || return 0
-
-  if ! jq empty "$metadata" 2>/dev/null; then
-    print_error "Unreadable metadata, skipping $(basename "$package_dir"): $metadata"
-    ((++FAILED))
-    return 1
-  fi
-}
-
-sync_package() {
-  local package="$1"
-  local package_dir="$PKGBUILDS_DIR/$package"
-
-  if [[ ! -f "$package_dir/PKGBUILD" ]]; then
-    print_error "Package $package has no PKGBUILD"
-    ((++FAILED))
-    return 0
-  fi
-
-  check_metadata_readable "$package_dir" || return 0
-
-  local triggers=()
-  mapfile -t triggers < <(package_rebuild_triggers "$package_dir")
-
-  if [[ ${#triggers[@]} -eq 0 ]]; then
-    if [[ "$SPECIFIC_MODE" == true ]]; then
-      print_error "Package $package does not declare rebuild_on"
-      ((++FAILED))
-    else
-      print_info "Skipping $package: no rebuild triggers"
-      ((++SKIPPED))
-    fi
-    return 0
-  fi
-
-  print_info "Checking $package against ${triggers[*]}..."
-
-  local current="{}" arch arch_current trigger version carried considered=0
-  for arch in $(ci_arches); do
-    package_supports_arch "$package_dir" "$arch" || continue
-    considered=$((considered + 1))
-    arch_current="{}"
-    for trigger in "${triggers[@]}"; do
-      if carried=$(carried_trigger_dir "$arch" "$trigger"); then
-        if ! version=$(carried_version "$arch" "$carried"); then
-          print_error "  Could not read the $arch version of $trigger from its recipe; leaving $package alone"
-          ((++FAILED))
-          return 0
-        fi
-        load_published_versions
-        if [[ -z "${EDGE_READ[$arch]:-}" ]]; then
-          print_error "  Could not read the published edge/$arch database for $trigger; leaving $package alone"
-          ((++FAILED))
-          return 0
-        fi
-        # Until edge publishes the recipe's version the builder still links
-        # against the previous one, and recording the new version now would
-        # certify a build that never saw it.
-        if [[ "${EDGE_VERSION[$arch/$trigger]:-}" != "$version" ]]; then
-          print_warning "  $trigger $version is not published on edge/$arch yet; leaving $package alone until it is"
-          ((++SKIPPED))
-          return 0
-        fi
-      elif ! version=$(repo_version "$arch" "$trigger"); then
-        print_error "  Could not read $arch repository versions; leaving $package alone"
-        ((++FAILED))
-        return 0
-      fi
-      if [[ -z "$version" ]]; then
-        print_error "  $trigger is in no $arch repository; leaving $package alone"
-        ((++FAILED))
-        return 0
-      fi
-      if ! arch_current=$(jq -c --arg name "$trigger" --arg version "$version" '.[$name] = $version' <<<"$arch_current"); then
-        print_error "  Could not record $arch/$trigger $version for $package"
-        ((++FAILED))
-        return 0
-      fi
-    done
-    if ! current=$(jq -c --arg arch "$arch" --argjson versions "$arch_current" '.[$arch] = $versions' <<<"$current"); then
-      print_error "  Could not record $arch trigger versions for $package"
-      ((++FAILED))
-      return 0
-    fi
-  done
-
-  if ((considered == 0)); then
-    print_info "  Skipping: not built for any published architecture"
-    ((++SKIPPED))
-    return 0
-  fi
-
-  local recorded
-  if ! recorded=$(package_metadata_value "$package_dir" '.rebuilt_against' ""); then
-    print_error "  Could not read .omarchy/package.json for $package"
-    ((++FAILED))
-    return 0
-  fi
-  [[ -n "$recorded" && "$recorded" != "null" ]] || recorded="{}"
-
-  # Before architecture-specific records existed, rebuilt_against described
-  # x86_64. Read it that way without forcing a metadata-only migration.
-  if jq -e 'to_entries | all(.value | type == "string")' >/dev/null <<<"$recorded"; then
-    recorded=$(jq -c '{x86_64: .}' <<<"$recorded")
-  fi
-
-  # Walk the declared triggers rather than the record, so a name the record does
-  # not carry reads as changed instead of going unexamined forever.
-  local moved
-  if ! moved=$(jq -r --argjson recorded "$recorded" '
-    [to_entries[] as $arch
-     | $arch.value | to_entries[] as $trigger
-     | select($recorded[$arch.key][$trigger.key] != $trigger.value)
-     | "\($arch.key)/\($trigger.key) \($recorded[$arch.key][$trigger.key] // "unrecorded") -> \($trigger.value)"]
-    | join(", ")
-  ' <<<"$current"); then
-    print_error "  Could not compare recorded trigger versions for $package"
-    ((++FAILED))
-    return 0
-  fi
-
-  if [[ -z "$moved" ]]; then
-    print_info "  Already rebuilt against every published architecture"
-    ((++SKIPPED))
-    return 0
-  fi
-
-  local pkgrel next_pkgrel
-  pkgrel=$(pkgbuild_field "$package_dir" pkgrel)
-
-  # An AUR-synced package gets its PKGBUILD replaced wholesale on the next sync,
-  # so the bump only survives as the dotted Omarchy suffix that sync-aur
-  # reapplies from .omarchy/package.json.
-  local suffix=""
-  if package_sync_enabled "$package_dir"; then
-    if [[ "$pkgrel" == *.* ]]; then
-      next_pkgrel=$(bump_pkgrel "$pkgrel") || next_pkgrel=""
-      suffix="${next_pkgrel##*.}"
-    else
-      next_pkgrel="$pkgrel.1"
-      suffix="1"
-    fi
-  else
-    next_pkgrel=$(bump_pkgrel "$pkgrel") || next_pkgrel=""
-  fi
-
-  if [[ -z "$next_pkgrel" ]]; then
-    print_error "  Cannot bump pkgrel=$pkgrel for $package; bump it by hand"
-    ((++FAILED))
-    return 0
-  fi
-
-  local pkgver epoch old_version new_version
-  pkgver=$(pkgbuild_field "$package_dir" pkgver)
-  epoch=$(pkgbuild_field "$package_dir" epoch)
-  old_version="${epoch:+$epoch:}$pkgver-$pkgrel"
-  new_version="${epoch:+$epoch:}$pkgver-$next_pkgrel"
-
-  if [[ "$(vercmp "$new_version" "$old_version")" -le 0 ]]; then
-    print_error "  pkgrel $pkgrel -> $next_pkgrel would not be an upgrade for $package"
-    ((++FAILED))
-    return 0
-  fi
-
-  # The checked-in version is not the floor. What a user already has is, and a
-  # checkout that has fallen behind the repository can otherwise be bumped to
-  # something pacman orders below what it would replace.
-  local floor
-  load_published_versions
-  floor=$(published_version "$package")
-  if [[ -n "$floor" && "$(version_pkgver "$floor")" == "$pkgver" ]]; then
-    if [[ "$(vercmp "$new_version" "$floor")" -le 0 ]]; then
-      print_error "  $new_version would not be an upgrade over the published $floor; leaving $package alone"
-      ((++FAILED))
-      return 0
-    fi
-  fi
-
-  if ! write_pkgrel "$package_dir" "$next_pkgrel"; then
-    print_error "  Failed to bump pkgrel for $package"
-    ((++FAILED))
-    return 0
-  fi
-
-  if ! write_pins "$package_dir" "$current"; then
-    print_error "  Failed to move pinned trigger versions for $package"
-    ((++FAILED))
-    return 0
-  fi
-
-  if [[ -n "$suffix" ]] && ! write_metadata "$package_dir" '.pkgrel.suffix = ($suffix | tonumber)' --arg suffix "$suffix"; then
-    print_error "  Failed to record pkgrel suffix for $package"
-    ((++FAILED))
-    return 0
-  fi
-
-  if ! record_triggers "$package_dir" "$current"; then
-    print_error "  Failed to record trigger versions for $package"
-    ((++FAILED))
-    return 0
-  fi
-
-  print_success "  $moved; pkgrel $pkgrel -> $next_pkgrel"
-  ((++UPDATED))
-}
-
-run_sync() {
-  if [[ ${#SPECIFIC_PACKAGES[@]} -gt 0 ]]; then
-    SPECIFIC_MODE=true
-    for package in "${SPECIFIC_PACKAGES[@]}"; do
-      sync_package "$package"
-    done
-  else
-    # Enumerated up front rather than streamed, so a producer that dies partway
-    # cannot quietly shorten the list of packages considered.
-    local packages=()
-    mapfile -t packages < <(package_dirs)
-
-    local package_dir
-    for package_dir in "${packages[@]}"; do
-      check_metadata_readable "$package_dir" || continue
-      if package_has_rebuild_triggers "$package_dir"; then
-        sync_package "$(basename "$package_dir")"
-      fi
-    done
-  fi
-
-  echo ""
-  if [[ $FAILED -gt 0 ]]; then
-    print_error "Rebuild trigger sync completed with failures"
-  else
-    print_success "Rebuild trigger sync complete!"
-  fi
-  echo "  Target: $PKGBUILDS_DIR"
-  echo "  Updated: $UPDATED"
-  echo "  Skipped: $SKIPPED"
-  echo "  Failed: $FAILED"
-
-  [[ $FAILED -eq 0 ]]
-}
-
-# --- self-test ---------------------------------------------------------------
-
-# Each case runs the real script against a throwaway repository root, with
-# pacman and curl replaced by stubs, so what is exercised is the decision path
-# itself rather than a restatement of it.
-selftest_root() {
-  local name="$1"
-  local root="$TEMP_DIR/case-$name"
-
-  mkdir -p "$root/bin" "$root/helpers" "$root/pkgbuilds" "$root/stub"
-  cp "$BUILD_ROOT/bin/sync-rebuilds" "$root/bin/"
-  cp "$BUILD_ROOT"/helpers/*.sh "$root/helpers/"
-  echo "$root"
-}
-
-selftest_package() {
-  local root="$1" name="$2" pkgrel="$3" metadata="$4" pkgver="${5:-1.0}" arches="${6:-x86_64}"
-  local dir="$root/pkgbuilds/$name"
-
-  mkdir -p "$dir/.omarchy"
-  printf 'pkgname=%s\npkgver=%s\npkgrel=%s\narch=(%s)\n' "$name" "$pkgver" "$pkgrel" "$arches" > "$dir/PKGBUILD"
-  printf '%s\n' "$metadata" > "$dir/.omarchy/package.json"
-}
-
-selftest_pacman() {
-  local root="$1"
-  shift
-  printf '%s\n' "$@" > "$root/stub/versions"
-
-  cat > "$root/stub/pacman" <<'STUB'
-#!/bin/bash
-[[ "$1" == "-Si" ]] || exit 1
-version=$(awk -F= -v p="$2" '$1 == p { print $2; exit }' "$(dirname "$0")/versions")
-[[ -n "$version" ]] || exit 1
-printf 'Repository      : extra\nName            : %s\nVersion         : %s\n\n' "$2" "$version"
-STUB
-  chmod +x "$root/stub/pacman"
-}
-
-# A repository database assembled by hand from name=version pairs.
-selftest_db() {
-  local out="$1"
-  shift
-  local staging="$out.d" entry name version
-
-  rm -rf "$staging"
-  mkdir -p "$staging"
-  for entry in "$@"; do
-    name="${entry%=*}"
-    version="${entry#*=}"
-    mkdir -p "$staging/$name-$version"
-    printf '%%FILENAME%%\n%s-%s-x86_64.pkg.tar.zst\n\n%%NAME%%\n%s\n\n%%BASE%%\n%s\n\n%%VERSION%%\n%s\n' \
-      "$name" "$version" "$name" "$name" "$version" > "$staging/$name-$version/desc"
-  done
-  tar --zstd -cf "$out" -C "$staging" .
-}
-
-# Serves one published database for every channel and architecture. With no
-# pairs given the stub fails, which is how the unreachable-repository path is
-# exercised.
-selftest_published() {
-  local root="$1"
-  shift
-
-  if [[ $# -gt 0 ]]; then
-    selftest_db "$root/stub/omarchy.db.tar.zst" "$@"
-  fi
-
-  cat > "$root/stub/curl" <<'STUB'
-#!/bin/bash
-out=""
-url=""
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    -o) out="$2"; shift 2 ;;
-    *) url="$1"; shift ;;
-  esac
-done
-case "$url" in
-  */omarchy.db.tar.zst)
-    channel="${url%/omarchy.db.tar.zst}"
-    arch="${channel##*/}"
-    channel="${channel%/*}"
-    db="$(dirname "$0")/omarchy-${channel##*/}-$arch.db.tar.zst"
-    [[ -f "$db" ]] || db="$(dirname "$0")/omarchy.db.tar.zst"
-    ;;
-  */aarch64/*)
-    repo="${url%/*}"
-    db="$(dirname "$0")/alarm-${repo##*/}.db"
-    ;;
-  *) db="" ;;
-esac
-[[ -f "$db" && -n "$out" ]] || exit 22
-cp "$db" "$out"
-STUB
-  chmod +x "$root/stub/curl"
-}
-
-# Serves one channel and architecture its own published database.
-selftest_channel() { # selftest_channel <root> <channel> <arch> [name=version...]
-  local root="$1" channel="$2" arch="$3"
-  shift 3
-  selftest_db "$root/stub/omarchy-$channel-$arch.db.tar.zst" "$@"
-}
-
-selftest_alarm() {
-  local root="$1"
-  shift
-  local repo staging="$root/stub/alarm-db" entry name version
-
-  for repo in core extra; do
-    rm -rf "$staging"
-    mkdir -p "$staging"
-    if [[ "$repo" == "core" ]]; then
-      mkdir -p "$staging/unrelated-1-1"
-      printf '%%FILENAME%%\nunrelated-1-1-aarch64.pkg.tar.zst\n\n%%NAME%%\nunrelated\n\n%%BASE%%\nunrelated\n\n%%VERSION%%\n1-1\n' \
-        > "$staging/unrelated-1-1/desc"
-    else
-      for entry in "$@"; do
-        name="${entry%=*}"
-        version="${entry#*=}"
-        mkdir -p "$staging/$name-$version"
-        printf '%%FILENAME%%\n%s-%s-aarch64.pkg.tar.zst\n\n%%NAME%%\n%s\n\n%%BASE%%\n%s\n\n%%VERSION%%\n%s\n' \
-          "$name" "$version" "$name" "$name" "$version" > "$staging/$name-$version/desc"
-      done
-    fi
-    tar -czf "$root/stub/alarm-$repo.db" -C "$staging" .
-  done
-}
-
-cmd_self_test() {
-  local failures=0
-  local root
-
-  check() {
-    local label="$1" expected="$2" got="$3"
-    if [[ "$got" == "$expected" ]]; then
-      echo "  ok: $label"
-    else
-      echo "  FAIL: $label -> $got (expected $expected)"
-      failures=$((failures + 1))
-    fi
-  }
-
-  # SELFTEST_ARCHES stands in for CI_ARCHES; "default" leaves it unset, as the
-  # scheduled workflow does.
-  run_case() {
-    local root="$1"
-    shift
-    local status=0 arches=(CI_ARCHES="${SELFTEST_ARCHES:-x86_64}")
-    [[ "${SELFTEST_ARCHES:-}" != default ]] || arches=(-u CI_ARCHES)
-    env "${arches[@]}" PATH="$root/stub:$PATH" \
-      "$root/bin/sync-rebuilds" "$@" > "$root/output" 2>&1 || status=$?
-    echo "$status"
-  }
-
-  pkgrel_of() {
-    grep -m1 '^pkgrel=' "$1/PKGBUILD" | cut -d= -f2
-  }
-
-  print_header "sync-rebuilds self-test"
-
-  echo "A trigger missing from the record counts as changed:"
-  root=$(selftest_root partial)
-  selftest_package "$root" t-partial 1 '{"source":"local","rebuild_on":["dep-a","dep-b"],"rebuilt_against":{"dep-a":"1-1"}}'
-  selftest_pacman "$root" dep-a=1-1 dep-b=2-2
-  selftest_published "$root"
-  check "run succeeds" 0 "$(run_case "$root")"
-  check "pkgrel bumped" 2 "$(pkgrel_of "$root/pkgbuilds/t-partial")"
-  check "unrecorded trigger now recorded" "2-2" \
-    "$(jq -r '.rebuilt_against.x86_64["dep-b"]' "$root/pkgbuilds/t-partial/.omarchy/package.json")"
-
-  echo "Opting a package in buys a rebuild rather than a bare record:"
-  root=$(selftest_root fresh)
-  selftest_package "$root" t-fresh 1 '{"source":"local","rebuild_on":["dep-a"]}'
-  selftest_pacman "$root" dep-a=1-1
-  selftest_published "$root"
-  check "run succeeds" 0 "$(run_case "$root")"
-  check "pkgrel bumped" 2 "$(pkgrel_of "$root/pkgbuilds/t-fresh")"
-  check "trigger recorded" "1-1" \
-    "$(jq -r '.rebuilt_against.x86_64["dep-a"]' "$root/pkgbuilds/t-fresh/.omarchy/package.json")"
-
-  echo "An unchanged package is left alone:"
-  root=$(selftest_root current)
-  selftest_package "$root" t-current 1 '{"source":"local","rebuild_on":["dep-a"],"rebuilt_against":{"dep-a":"1-1"}}'
-  selftest_pacman "$root" dep-a=1-1
-  selftest_published "$root"
-  check "run succeeds" 0 "$(run_case "$root")"
-  check "pkgrel untouched" 1 "$(pkgrel_of "$root/pkgbuilds/t-current")"
-
-  echo "A rebuild moves the trigger's exact pin for the architecture it ran for:"
-  root=$(selftest_root pins)
-  selftest_package "$root" t-pins 1 '{"source":"local","rebuild_on":["dep-a"],"rebuilt_against":{"dep-a":"1.0-1"}}'
-  printf "depends_x86_64=('dep-a=1.0' 'dep-b')\ndepends_aarch64=('dep-a=1.0')\n" >> "$root/pkgbuilds/t-pins/PKGBUILD"
-  selftest_pacman "$root" dep-a=2.0-1
-  selftest_published "$root"
-  check "run succeeds" 0 "$(run_case "$root")"
-  check "pkgrel bumped" 2 "$(pkgrel_of "$root/pkgbuilds/t-pins")"
-  check "x86_64 pin moved" "depends_x86_64=('dep-a=2.0' 'dep-b')" "$(grep '^depends_x86_64=' "$root/pkgbuilds/t-pins/PKGBUILD")"
-  check "aarch64 pin left for its own run" "depends_aarch64=('dep-a=1.0')" "$(grep '^depends_aarch64=' "$root/pkgbuilds/t-pins/PKGBUILD")"
-
-  echo "Metadata that does not parse fails the run instead of vanishing from it:"
-  root=$(selftest_root unreadable)
-  selftest_package "$root" t-broken 1 '{"source":"local","rebuild_on":["dep-a"'
-  selftest_package "$root" t-good 1 '{"source":"local","rebuild_on":["dep-a"]}'
-  selftest_pacman "$root" dep-a=1-1
-  selftest_published "$root"
-  check "run fails" 1 "$(run_case "$root")"
-  check "the readable package is still processed" 2 "$(pkgrel_of "$root/pkgbuilds/t-good")"
-
-  echo "A bump that pacman would not order above the published package is refused:"
-  root=$(selftest_root floor)
-  selftest_package "$root" t-floor 1 '{"source":"local","rebuild_on":["dep-a"],"rebuilt_against":{"dep-a":"0-0"}}'
-  selftest_pacman "$root" dep-a=1-1
-  selftest_published "$root" t-floor=1.0-5
-  check "run fails" 1 "$(run_case "$root")"
-  check "pkgrel untouched" 1 "$(pkgrel_of "$root/pkgbuilds/t-floor")"
-  check "record untouched" "0-0" \
-    "$(jq -r '.rebuilt_against["dep-a"]' "$root/pkgbuilds/t-floor/.omarchy/package.json")"
-
-  echo "An AUR-synced package is bumped as a dotted suffix that sync-aur reapplies:"
-  root=$(selftest_root aur)
-  selftest_package "$root" t-aur 3 '{"source":"aur","rebuild_on":["dep-a"],"rebuilt_against":{"dep-a":"0-0"}}'
-  selftest_pacman "$root" dep-a=1-1
-  selftest_published "$root"
-  check "run succeeds" 0 "$(run_case "$root")"
-  check "pkgrel suffixed" "3.1" "$(pkgrel_of "$root/pkgbuilds/t-aur")"
-  check "suffix recorded for the next AUR sync" 1 \
-    "$(jq -r '.pkgrel.suffix' "$root/pkgbuilds/t-aur/.omarchy/package.json")"
-
-  echo "A dependency is tracked independently for both published architectures:"
-  root=$(selftest_root multiarch)
-  selftest_package "$root" t-multi 1 '{"source":"local","rebuild_on":["dep-a"],"rebuilt_against":{"dep-a":"1-1"}}' 1.0 'x86_64 aarch64'
-  selftest_pacman "$root" dep-a=1-1
-  selftest_published "$root"
-  selftest_alarm "$root" dep-a=2-1
-  SELFTEST_ARCHES="x86_64 aarch64"
-  check "run succeeds" 0 "$(run_case "$root")"
-  unset SELFTEST_ARCHES
-  check "pkgrel bumped once" 2 "$(pkgrel_of "$root/pkgbuilds/t-multi")"
-  check "x86_64 trigger recorded" "1-1" \
-    "$(jq -r '.rebuilt_against.x86_64["dep-a"]' "$root/pkgbuilds/t-multi/.omarchy/package.json")"
-  check "aarch64 trigger recorded" "2-1" \
-    "$(jq -r '.rebuilt_against.aarch64["dep-a"]' "$root/pkgbuilds/t-multi/.omarchy/package.json")"
-
-  echo "An ARM-only run records only the ARM dependency state:"
-  root=$(selftest_root arm-only)
-  selftest_package "$root" t-arm 1 '{"source":"local","rebuild_on":["dep-a"]}' 1.0 'x86_64 aarch64'
-  selftest_pacman "$root"
-  selftest_published "$root"
-  selftest_alarm "$root" dep-a=2-1
-  SELFTEST_ARCHES=aarch64
-  check "run succeeds" 0 "$(run_case "$root")"
-  unset SELFTEST_ARCHES
-  check "pkgrel bumped" 2 "$(pkgrel_of "$root/pkgbuilds/t-arm")"
-  check "ARM trigger recorded" "2-1" \
-    "$(jq -r '.rebuilt_against.aarch64["dep-a"]' "$root/pkgbuilds/t-arm/.omarchy/package.json")"
-  check "x86_64 was not consulted" "false" \
-    "$(jq -r '.rebuilt_against | has("x86_64")' "$root/pkgbuilds/t-arm/.omarchy/package.json")"
-
-  echo "An x86-only package ignores ARM during a dual-architecture run:"
-  root=$(selftest_root x86-package)
-  selftest_package "$root" t-x86 1 '{"source":"local","rebuild_on":["dep-a"],"rebuilt_against":{"dep-a":"1-1"}}'
-  selftest_pacman "$root" dep-a=1-1
-  selftest_published "$root"
-  selftest_alarm "$root" dep-a=2-1
-  SELFTEST_ARCHES="x86_64 aarch64"
-  check "run succeeds" 0 "$(run_case "$root")"
-  unset SELFTEST_ARCHES
-  check "pkgrel untouched" 1 "$(pkgrel_of "$root/pkgbuilds/t-x86")"
-
-  echo "An ARM-only package is checked when no architecture list is given:"
-  root=$(selftest_root arm-default)
-  selftest_package "$root" t-arm-default 1 '{"source":"local","rebuild_on":["dep-a"],"rebuilt_against":{"aarch64":{"dep-a":"1-1"}}}' 1.0 aarch64
-  selftest_pacman "$root"
-  selftest_published "$root"
-  selftest_alarm "$root" dep-a=2-1
-  SELFTEST_ARCHES=default
-  check "run succeeds" 0 "$(run_case "$root")"
-  unset SELFTEST_ARCHES
-  check "pkgrel bumped" 2 "$(pkgrel_of "$root/pkgbuilds/t-arm-default")"
-  check "ARM trigger recorded" "2-1" \
-    "$(jq -r '.rebuilt_against.aarch64["dep-a"]' "$root/pkgbuilds/t-arm-default/.omarchy/package.json")"
-
-  echo "A dependency carried here for ARM is read from its recipe once edge publishes it:"
-  root=$(selftest_root carried)
-  selftest_package "$root" t-carried 1.1 '{"source":"local"}' 0.15.1 aarch64
-  selftest_package "$root" t-linked 3 '{"source":"local","rebuild_on":["t-carried"],"rebuilt_against":{"x86_64":{"t-carried":"0.15.1-1"},"aarch64":{"t-carried":"0.15.0-2"}}}' 1.0 'x86_64 aarch64'
-  selftest_pacman "$root" t-carried=0.15.1-1
-  selftest_published "$root"
-  selftest_alarm "$root" t-carried=0.15.1-1
-  selftest_channel "$root" edge aarch64 t-carried=0.15.1-1.1
-  SELFTEST_ARCHES=default
-  check "run succeeds" 0 "$(run_case "$root")"
-  check "pkgrel bumped" 4 "$(pkgrel_of "$root/pkgbuilds/t-linked")"
-  check "the carried version is recorded, not Arch Linux ARM's" "0.15.1-1.1" \
-    "$(jq -r '.rebuilt_against.aarch64["t-carried"]' "$root/pkgbuilds/t-linked/.omarchy/package.json")"
-  check "x86_64, where nothing is carried, still reads the distribution" "0.15.1-1" \
-    "$(jq -r '.rebuilt_against.x86_64["t-carried"]' "$root/pkgbuilds/t-linked/.omarchy/package.json")"
-  check "a second run succeeds" 0 "$(run_case "$root")"
-  unset SELFTEST_ARCHES
-  check "a second run leaves it alone" 4 "$(pkgrel_of "$root/pkgbuilds/t-linked")"
-
-  echo "A carried dependency that edge does not publish yet leaves its dependents alone:"
-  root=$(selftest_root carried-in-flight)
-  selftest_package "$root" t-carried 1.2 '{"source":"local"}' 0.15.1 aarch64
-  selftest_package "$root" t-linked 4 '{"source":"local","rebuild_on":["t-carried"],"rebuilt_against":{"aarch64":{"t-carried":"0.15.1-1.1"}}}' 1.0 aarch64
-  selftest_pacman "$root"
-  selftest_published "$root"
-  selftest_alarm "$root" t-carried=0.15.1-1
-  selftest_channel "$root" edge aarch64 t-carried=0.15.1-1.1
-  SELFTEST_ARCHES=aarch64
-  check "run succeeds" 0 "$(run_case "$root")"
-  unset SELFTEST_ARCHES
-  check "pkgrel untouched" 4 "$(pkgrel_of "$root/pkgbuilds/t-linked")"
-  check "record untouched" "0.15.1-1.1" \
-    "$(jq -r '.rebuilt_against.aarch64["t-carried"]' "$root/pkgbuilds/t-linked/.omarchy/package.json")"
-
-  echo "A carried dependency whose edge database cannot be read fails the run:"
-  root=$(selftest_root carried-unreadable)
-  selftest_package "$root" t-carried 1.1 '{"source":"local"}' 0.15.1 aarch64
-  selftest_package "$root" t-linked 3 '{"source":"local","rebuild_on":["t-carried"],"rebuilt_against":{"aarch64":{"t-carried":"0.15.0-2"}}}' 1.0 aarch64
-  selftest_pacman "$root"
-  selftest_published "$root"
-  selftest_alarm "$root" t-carried=0.15.1-1
-  SELFTEST_ARCHES=aarch64
-  check "run fails" 1 "$(run_case "$root")"
-  check "pkgrel untouched" 3 "$(pkgrel_of "$root/pkgbuilds/t-linked")"
-  printf 'not a database\n' > "$root/stub/omarchy-edge-aarch64.db.tar.zst"
-  check "a corrupt download fails the run too" 1 "$(run_case "$root")"
-  unset SELFTEST_ARCHES
-  check "pkgrel still untouched" 3 "$(pkgrel_of "$root/pkgbuilds/t-linked")"
-
-  echo "A PKGBUILD that branches on CARCH at file scope still reads its version:"
-  root=$(selftest_root carch-branch)
-  mkdir -p "$root/pkgbuilds/t-carch/.omarchy"
-  cat > "$root/pkgbuilds/t-carch/PKGBUILD" <<'PKG'
-pkgname=t-carch
-case "$CARCH" in
-    x86_64) _suffix=x64 ;;
-    aarch64) _suffix=arm64 ;;
-    *) return 1 ;;
-esac
-pkgver=1.0
-pkgrel=3
-arch=(x86_64 aarch64)
-PKG
-  echo '{"source":"local"}' > "$root/pkgbuilds/t-carch/.omarchy/package.json"
-  check "pkgver read for x86_64" "1.0" "$(package_pkgbuild_var "$root/pkgbuilds/t-carch" pkgver x86_64)"
-  check "pkgrel read for x86_64" "3" "$(package_pkgbuild_var "$root/pkgbuilds/t-carch" pkgrel x86_64)"
-  check "arch-specific value follows CARCH" "arm64" "$(package_pkgbuild_var "$root/pkgbuilds/t-carch" _suffix aarch64)"
-  check "unsupported arch reports failure" 1 "$(package_pkgbuild_var "$root/pkgbuilds/t-carch" pkgver armv7h >/dev/null; echo $?)"
-
-  echo "A carried recipe's version is spelled the way makepkg publishes it:"
-  root=$(selftest_root carried-epoch)
-  selftest_package "$root" t-epoch 1.1 '{"source":"local"}' 0.15.1 aarch64
-  check "no epoch" "0.15.1-1.1" "$(carried_version aarch64 "$root/pkgbuilds/t-epoch")"
-  echo 'epoch=0' >> "$root/pkgbuilds/t-epoch/PKGBUILD"
-  check "a zero epoch is left out" "0.15.1-1.1" "$(carried_version aarch64 "$root/pkgbuilds/t-epoch")"
-  echo 'epoch=2' >> "$root/pkgbuilds/t-epoch/PKGBUILD"
-  check "a real epoch is kept" "2:0.15.1-1.1" "$(carried_version aarch64 "$root/pkgbuilds/t-epoch")"
-
-  echo ""
-  if [[ "$failures" -eq 0 ]]; then
-    print_success "Self-test passed"
-    return 0
-  fi
-  print_error "$failures self-test failure(s)"
-  return 1
-}
-
-if [[ "$SELF_TEST" == true ]]; then
-  cmd_self_test
-  exit $?
-fi
-
-for tool in pacman vercmp jq curl tar; do
-  if ! command -v "$tool" >/dev/null 2>&1; then
-    print_error "$tool not found: rebuild trigger sync cannot run"
-    exit 1
-  fi
-done
-
-print_header "Rebuild Trigger Sync"
-
-run_sync
+#!/usr/bin/env python3
+"""Bump pkgrel and exact dependency pins for packages with rebuild_on triggers."""
+
+from __future__ import annotations
+
+import argparse, dataclasses, fcntl, json, os, re, shutil, signal, subprocess, sys, tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+VALID_ARCHES = ("x86_64", "aarch64")
+OFFICIAL_REPOS = frozenset({"core", "extra", "multilib", "core-debug", "extra-debug"})
+PUBLISHED_MIRRORS = ("edge", "stable")
+ALARM_REPOS = ("core", "extra", "alarm", "aur")
+CMD_TIMEOUT, DOWNLOAD_TIMEOUT, SELFTEST_TIMEOUT = 30, 135, 120
+
+PKGREL_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?$")
+PKGREL_LINE_RE = re.compile(r"^pkgrel=.*$", re.MULTILINE)
+PKGREL_SIMPLE_RE = re.compile(r"""^pkgrel=(['"]?[0-9]+(?:\.[0-9]+)?['"]?)([ \t]*(?:#.*)?)$""")
+DEPENDS_OPEN_RE = re.compile(r"^[ \t]*(depends(?:_[A-Za-z0-9_]+)?)\+?=\(")
+INLINE_DEPENDS_RE = re.compile(r"(?:^|[\s;&|()!]|\{[ \t]+)(depends(?:_[A-Za-z0-9_]+)?)(?:\[.*?\])?\+?=")
+_SHELL_ATOM = r"""\\.(?:\\.|[^\s;&|()<>'"\\$])*|\$\{[^{}'"\\\n]*\}|\$'(?:\\.|[^'\\])*'|(?<!(?<!\\)\$)'[^']*'|"[^"\\]*(?:\\.[^"\\]*)*"|(?<![^\s;&|()<>])#.*"""
+STRIP_QUOTES_COMMENTS_RE = re.compile(_SHELL_ATOM)
+HEREDOC_RE = re.compile(_SHELL_ATOM + r"""|<<<|\(\(.*?\)\)|<<(-)?[ \t]*(?:\$?'([^'\n]+)'|"([^"\n]+)"|\\?([^\s;&|()<>'"\\]+))""")
+ARRAY_TOK_RE = re.compile(r"""'([^'\n]*)'|"((?:\\.|[^"\\\n])*)"|(#[^\n]*)|(\))|(['"])|([^\s#)'"][^\s)'"]*)""")
+
+class SyncError(Exception): pass
+def print_header(t: str) -> None: print(f"================================\n{t}\n================================")
+def print_info(t: str) -> None: print(f"==> {t}")
+def print_success(t: str) -> None: print(f"✓ {t}")
+def print_warning(t: str) -> None: print(f"⚠ {t}")
+def print_error(t: str) -> None: print(f"✗ {t}")
+def run_cmd(cmd: list[str], *, cwd: Path | None = None, env: dict[str, str] | None = None, timeout: int = CMD_TIMEOUT):
+    try:
+        return subprocess.run(
+            cmd, cwd=cwd, env=env, capture_output=True, encoding="utf-8", errors="replace", timeout=timeout, check=False
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+def _arch_env(arch: str) -> dict[str, str]:
+    return {**{k: v for k, v in os.environ.items() if k != "OMARCHY_SRC"}, "CARCH": arch}
+def vercmp(a: str, b: str) -> int:
+    proc = run_cmd(["vercmp", a, b])
+    if proc is None or proc.returncode != 0:
+        raise SyncError(f"vercmp failed comparing {a!r} and {b!r}")
+    try:
+        return int(proc.stdout.strip())
+    except ValueError as exc:
+        raise SyncError(f"Unexpected vercmp output: {proc.stdout!r}") from exc
+def version_normalized(version: str) -> str:
+    return version[2:] if version.startswith("0:") else version
+def version_without_pkgrel(version: str) -> str:
+    return version_normalized(version).rsplit("-", 1)[0]
+def bump_pkgrel(pkgrel: str) -> str | None:
+    if not PKGREL_RE.fullmatch(pkgrel):
+        return None
+    if "." in pkgrel:
+        head, tail = pkgrel.rsplit(".", 1)
+        return f"{head}.{int(tail) + 1}"
+    return str(int(pkgrel) + 1)
+
+@dataclasses.dataclass(frozen=True)
+class RecipeFields:
+    epoch: str; pkgver: str; pkgrel: str; arches: tuple[str, ...]
+
+_READ_FIELDS_BASH = r"""
+unset arch epoch pkgver pkgrel
+source ./PKGBUILD >/dev/null 2>&1; rc=$?
+if ! declare -p arch >/dev/null 2>&1; then (( rc != 0 )) && printf '__UNSET__\0'; exit 1; fi
+printf '%s\0%s\0%s\0' "${epoch:-}" "${pkgver:-}" "${pkgrel:-}"
+for a in "${arch[@]}"; do printf '%s\0' "$a"; done
+exit "$rc"
+"""
+def read_pkgbuild_fields(pkgdir: Path, arch: str = "x86_64") -> RecipeFields | None:
+    """Return recipe fields for arch, or None if the PKGBUILD returned early before declaring arch."""
+    proc = run_cmd(["bash", "-c", _READ_FIELDS_BASH], cwd=pkgdir, env=_arch_env(arch))
+    if proc is not None and proc.stdout == "__UNSET__\0":
+        return None
+    parts = proc.stdout.split("\0") if proc is not None else []
+    arches = tuple(a for a in parts[3:-1] if a) if len(parts) >= 4 else ()
+    if proc is None or not arches or (proc.returncode != 0 and (arch in arches or "any" in arches)):
+        raise SyncError(f"Could not evaluate {pkgdir.name}/PKGBUILD for {arch}")
+    return RecipeFields(parts[0], parts[1], parts[2], arches)
+def package_supports_arch(pkgdir: Path, target: str) -> bool:
+    if (fields := read_pkgbuild_fields(pkgdir, target)) is not None:
+        return target in fields.arches or "any" in fields.arches
+    peer = "aarch64" if target == "x86_64" else "x86_64"
+    peer_fields = read_pkgbuild_fields(pkgdir, peer)
+    if peer_fields is None or target in peer_fields.arches or "any" in peer_fields.arches:
+        raise SyncError(f"Could not evaluate {pkgdir.name}/PKGBUILD for {target}")
+    return False
+def format_carried_version(fields: RecipeFields) -> str | None:
+    if not fields.pkgver or not fields.pkgrel:
+        return None
+    epoch = "" if fields.epoch in ("", "0") else f"{fields.epoch}:"
+    return f"{epoch}{fields.pkgver}-{fields.pkgrel}"
+def resolve_carried_trigger(pkgbuilds_dir: Path, arch: str, trigger: str) -> tuple[bool, str | None]:
+    if not trigger or "/" in trigger or trigger in (".", ".."):
+        return False, None
+    pkgdir = pkgbuilds_dir / trigger
+    # Every recipe with PKGBUILD + metadata builds for edge (package_builds_for_mirror edge).
+    if not ((pkgdir / "PKGBUILD").is_file() and (pkgdir / ".omarchy" / "package.json").is_file()):
+        return False, None
+    if not package_supports_arch(pkgdir, arch):
+        return False, None
+    fields = read_pkgbuild_fields(pkgdir, arch)
+    return True, (format_carried_version(fields) if fields else None)
+def parse_alpm_desc_stream(text: str) -> list[tuple[str, str, str]]:
+    entries: list[tuple[str, str, str]] = []
+    cur = {"%NAME%": "", "%BASE%": "", "%VERSION%": ""}
+    pending: str | None = None
+    for line in text.splitlines():
+        if pending is not None:
+            cur[pending], pending = line, None
+        elif line == "%FILENAME%" or (line == "%NAME%" and cur["%NAME%"] and cur["%VERSION%"]):
+            if cur["%NAME%"] and cur["%VERSION%"]:
+                entries.append((cur["%NAME%"], cur["%BASE%"], cur["%VERSION%"]))
+            cur = {"%NAME%": "", "%BASE%": "", "%VERSION%": ""}
+            pending = line if line == "%NAME%" else None
+        elif line in cur:
+            pending = line
+    if cur["%NAME%"] and cur["%VERSION%"]:
+        entries.append((cur["%NAME%"], cur["%BASE%"], cur["%VERSION%"]))
+    return entries
+
+class RepoCache:
+    def __init__(self, temp_dir: Path, ci_arches: list[str]) -> None:
+        self.temp_dir, self.ci_arches = temp_dir, ci_arches
+        self.published_base_url = os.environ.get("OMARCHY_PUBLISHED_BASE_URL") or "https://pkgs.omarchy.org"
+        self.alarm_base_url = os.environ.get("OMARCHY_ALARM_BASE_URL") or "https://arm-mirror.omarchy.org/aarch64"
+        self._native: dict[str, str | None] = {}
+        self._alarm: dict[str, dict[str, str]] = {}
+        self._published_loaded = False
+        self.published_versions: dict[tuple[str, str], str] = {}
+        self.edge_versions: dict[tuple[str, str], str] = {}
+        self.edge_read: set[str] = set()
+    def _fetch_db(self, url: str, dest: Path) -> tuple[bool, list[tuple[str, str, str]] | None]:
+        proc = run_cmd(["curl", "-fsSL", "--max-time", "120", "-o", str(dest), url], timeout=DOWNLOAD_TIMEOUT)
+        if proc is None or proc.returncode != 0: return False, None
+        listing = run_cmd(["tar", "-tf", str(dest)])
+        if listing is None or listing.returncode != 0: return True, None
+        if not any(l.endswith("/desc") for l in listing.stdout.splitlines()): return True, []
+        out = run_cmd(["tar", "-xOf", str(dest), "--wildcards", "*/desc"])
+        return True, (parse_alpm_desc_stream(out.stdout) if (out is not None and out.returncode == 0) else None)
+    def native_version(self, package: str) -> str | None:
+        if package not in self._native:
+            proc = run_cmd(["pacman", "-Si", package], env={**os.environ, "LC_ALL": "C"})
+            version, repo = None, ""
+            if proc is not None and proc.returncode == 0:
+                for line in proc.stdout.splitlines():
+                    key, sep, val = line.partition(":")
+                    if sep:
+                        key, val = key.strip(), val.strip()
+                        if key == "Repository":
+                            repo = val
+                        elif key == "Version" and repo in OFFICIAL_REPOS:
+                            version = val
+                            break
+            self._native[package] = version
+        return self._native[package]
+    def alarm_version(self, package: str) -> str | None:
+        for repo in ALARM_REPOS:
+            if repo not in self._alarm:
+                fetched, entries = self._fetch_db(f"{self.alarm_base_url}/{repo}/{repo}.db", self.temp_dir / f"alarm-{repo}.db")
+                if not fetched or entries is None:
+                    raise SyncError(f"{'Could not read the' if not fetched else 'Unreadable'} aarch64 {repo} repository database")
+                index: dict[str, str] = {}
+                for name, base, ver in entries:
+                    index.setdefault(name, ver)
+                    if base and base != name:
+                        index.setdefault(base, ver)
+                self._alarm[repo] = index
+            if version := self._alarm[repo].get(package):
+                return version
+        return None
+    def repo_version(self, arch: str, package: str) -> str | None:
+        if arch == "x86_64":
+            return self.native_version(package)
+        if arch == "aarch64":
+            return self.alarm_version(package)
+        raise SyncError(f"Unsupported architecture: {arch}")
+    def load_published(self) -> None:
+        if self._published_loaded:
+            return
+        published: dict[tuple[str, str], str] = {}
+        edge_versions: dict[tuple[str, str], str] = {}
+        edge_read: set[str] = set()
+        for arch in self.ci_arches:
+            for mirror in PUBLISHED_MIRRORS:
+                url = f"{self.published_base_url}/{mirror}/{arch}/omarchy.db.tar.zst"
+                fetched, entries = self._fetch_db(url, self.temp_dir / f"published-{mirror}-{arch}.db.tar.zst")
+                if not fetched or entries is None:
+                    print_warning(f"{'Could not read' if not fetched else 'Unreadable'} published {mirror}/{arch} database; bumps are not checked against it this run")
+                    continue
+                if mirror == "edge":
+                    edge_read.add(arch)
+                for name, base, version in entries:
+                    for key in (name, base):
+                        if key:
+                            known = published.get((arch, key))
+                            if not known or vercmp(version, known) > 0:
+                                published[(arch, key)] = version
+                            if mirror == "edge":
+                                edge_versions[(arch, key)] = version
+        self.published_versions, self.edge_versions, self.edge_read = published, edge_versions, edge_read
+        self._published_loaded = True
+def rewrite_pkgrel_text(text: str, next_pkgrel: str) -> str:
+    matches = PKGREL_LINE_RE.findall(text)
+    if len(matches) != 1:
+        raise SyncError(f"Expected exactly one pkgrel assignment, found {len(matches)}")
+    m = PKGREL_SIMPLE_RE.fullmatch(matches[0])
+    if not m:
+        raise SyncError(f"Unsupported pkgrel assignment: {matches[0]!r}")
+    return PKGREL_LINE_RE.sub(lambda _: f"pkgrel={next_pkgrel}{m.group(2)}", text, count=1)
+def _unquoted_code(line: str) -> str:
+    return STRIP_QUOTES_COMMENTS_RE.sub(lambda m: "" if m.group(0).startswith("#") else " " * len(m.group(0)), line)
+def _rewrite_pin(value: str, array_name: str, all_triggers: set[str], resolve) -> str:
+    if any(c in value for c in ("$", "`")):
+        literal = re.split(r"[$`]", value, maxsplit=1)[0]
+        head = literal.split("=", 1)[0]
+        ranged = re.match(r"(?:[^$`{}<>]|\$(?=\w)|\$\{[^{}]*\})*[<>]", value) is not None
+        if (head in all_triggers and head != literal) or (
+            not ranged and (not head or (head == literal and any(t.startswith(literal) for t in all_triggers)))
+        ):
+            raise SyncError(f"Unsupported dynamic dependency expression '{value}' in {array_name}")
+        return value
+    if "\\" in value or "=" not in value:
+        return value
+    dep_name, old_ver = value.split("=", 1)
+    if not dep_name or not old_ver or old_ver.startswith("="):
+        return value
+    target = resolve(dep_name, "-" in old_ver)
+    return f"{dep_name}={target}" if target is not None else value
+def _rewrite_array_block(
+    lines: list[str], start_idx: int, open_col: int, array_name: str, all_triggers: set[str], resolve
+) -> tuple[list[str], int, str]:
+    out_lines, idx, col = [], start_idx, open_col
+    while idx < len(lines):
+        line = lines[idx]
+        nl = "\n" if line.endswith("\n") else ""
+        body = line[:-1] if nl else line
+        parts, pos = ([body[:col]] if col else []), col
+        for m in ARRAY_TOK_RE.finditer(body, col):
+            parts.append(body[pos : m.start()])
+            sq, dq, comment, close, stray_q, bare = m.groups()
+            if stray_q is not None:
+                raise SyncError(f"Unclosed quote in {array_name}=( array")
+            if close is not None:
+                out_lines.append("".join(parts) + body[m.start() :] + nl)
+                return out_lines, idx + 1, body[m.end() :]
+            if comment is not None and m.start() > col and body[m.start() - 1] not in " \t(":
+                raise SyncError(f"Unsupported '#' after token in {array_name}")
+            if (dq is not None and ("$(" in dq or "`" in dq)) or (
+                bare is not None and (("#" in re.sub(r"\$\{[^{}]*\}", "", bare)) or re.search(r"^\[|\$\(|`|\\(?![<>])|(?<!\$)\{|\$\{[^}]*(?:$|\$\{)", bare))
+            ):
+                raise SyncError(f"Unsupported shell expansion in {array_name}")
+            concat = comment is None and ((m.start() > col and body[m.start() - 1] not in " \t(") or (m.end() < len(body) and body[m.end()] not in " \t#)"))
+            if concat:
+                if any(c in m.group(0) for c in ("$", "`")):
+                    raise SyncError(f"Unsupported concatenated dynamic token in {array_name}")
+                if m.start() == col or body[m.start() - 1] in " \t(":
+                    word = re.match(r"""(?:'[^']*'|"(?:\\.|[^"\\])*"|[^\s)'"])+""", body[m.start() :])
+                    flat = "".join(f[1:-1] if f[0] in "'\"" else f for f in re.findall(r"""'[^']*'|"(?:\\.|[^"\\])*"|[^\s)'"]+""", word.group(0))) if word else ""
+                    if _rewrite_pin(flat, array_name, all_triggers, resolve) != flat:
+                        raise SyncError(f"Unsupported concatenated pin in {array_name}")
+            if comment is not None or concat:
+                parts.append(m.group(0))
+            elif sq is not None:
+                parts.append(f"'{_rewrite_pin(sq, array_name, all_triggers, resolve)}'")
+            elif dq is not None:
+                parts.append(f'"{_rewrite_pin(dq, array_name, all_triggers, resolve)}"')
+            else:
+                parts.append(_rewrite_pin(bare, array_name, all_triggers, resolve))
+            pos = m.end()
+        out_lines.append("".join(parts) + body[pos:] + nl)
+        idx, col = idx + 1, 0
+    raise SyncError(f"Unclosed {array_name}=( array in PKGBUILD")
+def rewrite_pins_text(text: str, current: dict[str, dict[str, str]], supported_arches: list[str]) -> str:
+    all_triggers = {t for triggers in current.values() for t in triggers}
+    missing_arches = [a for a in supported_arches if a not in current]
+    def make_resolver(array_name: str):
+        if array_name == "depends":
+            def resolve_shared(dep: str, has_pkgrel: bool) -> str | None:
+                if dep not in all_triggers:
+                    return None
+                if missing_arches:
+                    raise SyncError(f"Cannot rewrite shared depends pin for {dep} without checking {', '.join(missing_arches)}")
+                targets = {
+                    version_normalized(current[a][dep]) if has_pkgrel else version_without_pkgrel(current[a][dep])
+                    for a in supported_arches if dep in current[a]
+                }
+                if len(targets) != 1:
+                    raise SyncError(f"Shared depends pin for {dep} disagrees across architectures")
+                return next(iter(targets))
+
+            return resolve_shared
+        arch = array_name.removeprefix("depends_")
+        if arch not in current:
+            return None
+        triggers = current[arch]
+        return lambda dep, has_pkgrel: (
+            None if dep not in triggers
+            else (version_normalized(triggers[dep]) if has_pkgrel else version_without_pkgrel(triggers[dep]))
+        )
+    def check_inline(code_line: str, raw: bool = False) -> None:
+        for inline in INLINE_DEPENDS_RE.finditer(code_line if raw else _unquoted_code(code_line)):
+            if make_resolver(inline.group(1)) is not None:
+                raise SyncError(f"Unsupported inline {inline.group(1)} assignment in PKGBUILD")
+    def scan_tail(code_line: str, bol: bool = False) -> None:
+        nonlocal open_q, arith_depth, open_param, prev_cont
+        st = _unquoted_code(code_line)
+        qm = re.search(r"(\$\x27|[\x27\x22])", st)
+        limit = qm.start() if qm else len(st)
+        arith_st = re.sub(r"\[\[.*?\]\]", lambda m: " " * len(m.group(0)), st[:limit])
+        depth, open_at, hd_buf = 0, -1, list(code_line[:limit])
+        for pm in re.finditer(r"\(\(|\)\)|[()]", arith_st):
+            tok = pm.group(0)
+            if depth == 0 and tok == "((": depth, open_at = 2, pm.start()
+            elif depth > 0:
+                depth += 2 if tok == "((" else (-2 if tok == "))" else (1 if tok == "(" else -1))
+                if depth <= 0: depth = 0; hd_buf[open_at : pm.end()] = " " * (pm.end() - open_at)
+        if depth > 0: arith_depth, hd_buf = depth, hd_buf[:open_at]
+        if qm:
+            if any(m.group(0)[0] == '"' and ("$(" in m.group(0) or "`" in m.group(0)) for m in STRIP_QUOTES_COMMENTS_RE.finditer(code_line[:limit])): raise SyncError("Unsupported quote nested in command substitution")
+            open_q = qm.group(1)
+        for hm in HEREDOC_RE.finditer("".join(hd_buf)):
+            if delim := (hm.group(2) or hm.group(3) or hm.group(4)): heredocs.append((delim, hm.group(1) == "-"))
+        pre, dropped = code_line[: len(st.rstrip("\r\n"))], code_line[len(st.rstrip("\r\n")) :]
+        suspect = len(st) < len(code_line) and bool(open_q or open_param or (pre[-1] in "()<>|" if pre else not bol) or st.count("${") > st.count("}") or st.count("[[") > st.count("]]") or any(m.group(0)[0] == '"' and any(t in re.sub(r"\\.|\$\((?:(?!\bcase\b|\$')[^(){}'\"`\\]|'[^']*')*\)|`(?:[^`\\'\"$]|'[^']*')*`|\$\{[^{}'\"`\\$]*\}", "", m.group(0)) for t in ("$(", "`", "${")) for m in STRIP_QUOTES_COMMENTS_RE.finditer(pre)))
+        if suspect and not open_q and "<<" in dropped: raise SyncError("Unsupported heredoc after ambiguous '#'")
+        check_inline(code_line if suspect else pre, raw=bool(suspect or open_q or arith_depth or re.search(r"\$[({\[]|`|=~", pre)))
+        psrc = code_line if suspect else st[:limit]
+        open_param = max(0, open_param + psrc.count("${") - psrc.count("}"))
+        prev_cont = not open_q and not arith_depth and ((not bol and pre == "\\") or bool(re.search(r"(?:[^\s\\]|(?<!\\)(?:\\\\)*\\\s|(?<!\\)\\\\)(?:\\\\)*\\$", (code_line if suspect else pre).rstrip("\r\n"))))
+    lines, out, idx, heredocs, open_q, arith_depth, open_param, prev_cont = text.splitlines(keepends=True), [], 0, [], None, 0, 0, False
+    while idx < len(lines):
+        line = lines[idx]
+        if open_q is not None:
+            out.append(line); check_inline(line, raw=True)
+            close_pat = r"'" if open_q == "'" else (r"(?<!\\)(?:\\\\)*'" if open_q == "$'" else r'(?<!\\)(?:\\\\)*"')
+            if close_m := re.search(close_pat, line): open_q = None; scan_tail(line[close_m.end() :])
+            idx += 1; continue
+        if arith_depth > 0:
+            out.append(line); check_inline(line, raw=True)
+            for pm in re.finditer(r"\(\(|\)\)|[()]", _unquoted_code(line)):
+                tok = pm.group(0)
+                arith_depth += 2 if tok == "((" else (-2 if tok == "))" else (1 if tok == "(" else -1))
+                if arith_depth <= 0: arith_depth = 0; scan_tail(line[pm.end() :]); break
+            idx += 1; continue
+        if heredocs:
+            out.append(line)
+            delim, strip_tabs = heredocs[0]
+            if (line.lstrip("\t") if strip_tabs else line).rstrip("\r\n") == delim: heredocs.pop(0); prev_cont = False
+            idx += 1; continue
+        match = DEPENDS_OPEN_RE.match(line)
+        if match and (resolver := make_resolver(match.group(1))) is not None:
+            block, idx, tail = _rewrite_array_block(lines, idx, match.end(), match.group(1), all_triggers, resolver)
+            scan_tail(tail); out.extend(block); continue
+        scan_tail(line, bol=not prev_cont and not open_param); out.append(line); idx += 1
+    if heredocs or open_q is not None or arith_depth:
+        raise SyncError("Unterminated shell construct in PKGBUILD")
+    return "".join(out)
+
+_VALIDATE_BASH = r"""
+source "${MAKEPKG_LIBRARY:-/usr/share/makepkg}/srcinfo.sh" >/dev/null 2>&1 || exit 1
+source "$1" >/dev/null 2>&1 || exit 1
+write_srcinfo
+"""
+def _srcinfo_lines(package_dir: Path, path: Path, arch: str) -> list[str]:
+    proc = run_cmd(["bash", "-c", _VALIDATE_BASH, "_", str(path.resolve())], cwd=package_dir, env=_arch_env(arch))
+    if proc is None or proc.returncode != 0:
+        raise SyncError(f"Could not evaluate rewritten PKGBUILD for {arch} via libmakepkg srcinfo.sh")
+    return [line.strip() for line in proc.stdout.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+def _check_srcinfo_diff(arch: str, base_lines: list[str], new_lines: list[str], current: dict[str, dict[str, str]]) -> None:
+    if len(base_lines) != len(new_lines):
+        raise SyncError(f"Rewritten PKGBUILD altered {arch} SRCINFO structure")
+    for old_l, new_l in zip(base_lines, new_lines):
+        if old_l != new_l:
+            k, _, ov = old_l.partition(" = ")
+            nk, _, nv = new_l.partition(" = ")
+            tmap = current.get(arch) if k == "depends" else current.get(k.removeprefix("depends_"))
+            if not (k == nk and tmap and "=" in ov and "=" in nv and ov.split("=", 1)[0] == nv.split("=", 1)[0] in tmap):
+                raise SyncError(f"Rewritten PKGBUILD unexpectedly changed {arch} metadata: {old_l!r} -> {new_l!r}")
+def validate_staged_pkgbuild(
+    package_dir: Path, staged_path: Path, next_pkgrel: str, current: dict[str, dict[str, str]],
+    expected_versions: dict[str, tuple[str, str]] | None = None, baseline_path: Path | None = None,
+    supported_arches: list[str] | None = None,
+) -> None:
+    staged = staged_path.resolve()
+    syntax = run_cmd(["bash", "-n", str(staged)])
+    if syntax is None or syntax.returncode != 0:
+        raise SyncError("Rewritten PKGBUILD is not valid shell")
+
+    for arch, triggers in current.items():
+        new_lines = _srcinfo_lines(package_dir, staged, arch)
+        if baseline_path is not None:
+            _check_srcinfo_diff(arch, _srcinfo_lines(package_dir, baseline_path, arch), new_lines, current)
+        pkgrel_read = pkgver_read = epoch_read = ""
+        deps, arch_dep_key = [], f"depends_{arch}"
+        for line in new_lines:
+            key, sep, val = line.partition(" =")
+            if sep:
+                val = val.strip()
+                if key == "pkgrel" and not pkgrel_read: pkgrel_read = val
+                elif key == "pkgver" and not pkgver_read: pkgver_read = val
+                elif key == "epoch" and not epoch_read: epoch_read = val
+                elif key in ("depends", arch_dep_key):
+                    if not val:
+                        raise SyncError(f"Unresolved empty {key} entry for {arch}")
+                    deps.append(val)
+        if pkgrel_read != next_pkgrel:
+            raise SyncError(f"Rewritten PKGBUILD reads back pkgrel={pkgrel_read}, not {next_pkgrel}")
+        if expected_versions and arch in expected_versions:
+            exp_ep, exp_ver = expected_versions[arch]
+            if pkgver_read != exp_ver or (epoch_read or "0") != (exp_ep or "0"):
+                raise SyncError(f"Rewritten PKGBUILD changed {arch} version to {epoch_read}:{pkgver_read}")
+        for trigger, version in triggers.items():
+            prefix = f"{trigger}="
+            for dep in deps:
+                if dep.startswith(prefix):
+                    eff = dep[len(prefix) :]
+                    if eff and not eff.startswith("="):
+                        expected = version_normalized(version) if "-" in eff else version_without_pkgrel(version)
+                        if eff != expected:
+                            raise SyncError(f"Effective {arch} dependency pin '{dep}' does not match target '{trigger}={expected}'")
+    if baseline_path is not None and supported_arches:
+        for arch in supported_arches:
+            if arch not in current:
+                _check_srcinfo_diff(arch, _srcinfo_lines(package_dir, baseline_path, arch), _srcinfo_lines(package_dir, staged, arch), current)
+def normalize_recorded(recorded: object) -> dict[str, dict[str, str]]:
+    if not recorded:
+        return {}
+    if not isinstance(recorded, dict):
+        raise SyncError("rebuilt_against must be a JSON object")
+    if all(isinstance(v, str) for v in recorded.values()):
+        return {"x86_64": dict(recorded)}
+    result: dict[str, dict[str, str]] = {}
+    for arch, mapping in recorded.items():
+        if not isinstance(arch, str) or not isinstance(mapping, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in mapping.items()
+        ):
+            raise SyncError("rebuilt_against must map architectures to version maps")
+        result[arch] = dict(mapping)
+    return result
+def _unlink_quiet(path: Path | None) -> None:
+    if path is not None:
+        try: path.unlink(missing_ok=True)
+        except OSError: pass
+def _write_staged(target: Path, content: bytes, mode: int) -> Path:
+    fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.sync-rebuilds.")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_path, mode)
+        return tmp_path
+    except BaseException:
+        _unlink_quiet(tmp_path)
+        raise
+def apply_package_update(
+    package_dir: Path, next_pkgrel: str, current: dict[str, dict[str, str]], supported_arches: list[str],
+    metadata: dict, suffix: int | None, expected_versions: dict[str, tuple[str, str]] | None = None,
+) -> None:
+    pkgbuild_path = package_dir / "PKGBUILD"
+    metadata_path = package_dir / ".omarchy" / "package.json"
+    orig_pb = pkgbuild_path.read_bytes()
+    pb_mode, meta_mode = pkgbuild_path.stat().st_mode & 0o7777, metadata_path.stat().st_mode & 0o7777
+
+    base_pb = rewrite_pkgrel_text(orig_pb.decode("utf-8"), next_pkgrel)
+    new_pb = rewrite_pins_text(base_pb, current, supported_arches)
+    updated = dict(metadata)
+    if suffix is not None:
+        pkgrel_meta = updated.get("pkgrel")
+        if pkgrel_meta is not None and not isinstance(pkgrel_meta, dict):
+            raise SyncError("pkgrel metadata must be a JSON object")
+        updated["pkgrel"] = {**(pkgrel_meta or {}), "suffix": suffix}
+    by_arch = normalize_recorded(updated.get("rebuilt_against"))
+    for arch, triggers in current.items():
+        by_arch[arch] = {**by_arch.get(arch, {}), **triggers}
+    updated["rebuilt_against"] = by_arch
+    new_meta = (json.dumps(updated, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+    staged_pb = base_staged = staged_meta = backup_pb = None
+    preserve_backup = False
+    try:
+        staged_pb = _write_staged(pkgbuild_path, new_pb.encode("utf-8"), pb_mode)
+        if new_pb != base_pb:
+            base_staged = _write_staged(pkgbuild_path, base_pb.encode("utf-8"), pb_mode)
+        validate_staged_pkgbuild(package_dir, staged_pb, next_pkgrel, current, expected_versions, base_staged, supported_arches)
+        _unlink_quiet(base_staged)
+        base_staged = None
+        backup_pb = _write_staged(pkgbuild_path, orig_pb, pb_mode)
+        staged_meta = _write_staged(metadata_path, new_meta, meta_mode)
+
+        prev_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT})
+        try:
+            os.replace(staged_pb, pkgbuild_path)
+            staged_pb = None
+            try:
+                os.replace(staged_meta, metadata_path)
+                staged_meta = None
+            except BaseException:
+                preserve_backup = True
+                os.replace(backup_pb, pkgbuild_path)
+                backup_pb = None
+                preserve_backup = False
+                raise
+            _unlink_quiet(backup_pb)
+            backup_pb = None
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, prev_mask)
+    finally:
+        _unlink_quiet(staged_pb)
+        _unlink_quiet(base_staged)
+        _unlink_quiet(staged_meta)
+        if not preserve_backup:
+            _unlink_quiet(backup_pb)
+def load_metadata(package_dir: Path) -> dict | None:
+    path = package_dir / ".omarchy" / "package.json"
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise SyncError(f"Unreadable metadata, skipping {package_dir.name}: {path}") from exc
+    if not isinstance(data, dict):
+        raise SyncError(f"Unreadable metadata, skipping {package_dir.name}: {path}")
+    return data
+def _read_triggers(metadata: dict | None) -> list[str]:
+    raw = metadata.get("rebuild_on") if metadata else None
+    return [t for t in raw if isinstance(t, str) and t] if isinstance(raw, list) else []
+
+
+@dataclasses.dataclass
+class SyncStats:
+    updated: int = 0; skipped: int = 0; failed: int = 0
+def _sync_package(
+    package: str, pkgbuilds_dir: Path, ci_arches: list[str], repo: RepoCache, stats: SyncStats, specific: bool
+) -> None:
+    if not package or "/" in package or package in (".", ".."):
+        raise SyncError(f"Invalid package name: {package}")
+    package_dir = pkgbuilds_dir / package
+    if not (package_dir / "PKGBUILD").is_file():
+        raise SyncError(f"Package {package} has no PKGBUILD")
+
+    lock_fd = os.open(package_dir, os.O_RDONLY)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        metadata = load_metadata(package_dir)
+        triggers = _read_triggers(metadata)
+        if not triggers:
+            if specific:
+                raise SyncError(f"Package {package} does not declare rebuild_on")
+            print_info(f"Skipping {package}: no rebuild triggers")
+            stats.skipped += 1
+            return
+
+        print_info(f"Checking {package} against {' '.join(triggers)}...")
+        supported_arches = [a for a in VALID_ARCHES if package_supports_arch(package_dir, a)]
+        current: dict[str, dict[str, str]] = {}
+        for arch in ci_arches:
+            if arch not in supported_arches:
+                continue
+            arch_current: dict[str, str] = {}
+            for trigger in triggers:
+                is_carried, carried_ver = resolve_carried_trigger(pkgbuilds_dir, arch, trigger)
+                if is_carried:
+                    if not carried_ver:
+                        raise SyncError(f"  Could not read the {arch} version of {trigger} from its recipe; leaving {package} alone")
+                    repo.load_published()
+                    if arch not in repo.edge_read:
+                        raise SyncError(f"  Could not read the published edge/{arch} database for {trigger}; leaving {package} alone")
+                    if repo.edge_versions.get((arch, trigger)) != carried_ver:
+                        print_warning(f"  {trigger} {carried_ver} is not published on edge/{arch} yet; leaving {package} alone until it is")
+                        stats.skipped += 1
+                        return
+                    version = carried_ver
+                else:
+                    version = repo.repo_version(arch, trigger)
+                if not version:
+                    raise SyncError(f"  {trigger} is in no {arch} repository; leaving {package} alone")
+                arch_current[trigger] = version
+            current[arch] = arch_current
+
+        if not current:
+            print_info("  Skipping: not built for any published architecture")
+            stats.skipped += 1
+            return
+
+        recorded = normalize_recorded(metadata.get("rebuilt_against") if metadata else None)
+        moved = [
+            f"{arch}/{trigger} {recorded.get(arch, {}).get(trigger, 'unrecorded')} -> {ver}"
+            for arch, tmap in current.items() for trigger, ver in tmap.items()
+            if recorded.get(arch, {}).get(trigger) != ver
+        ]
+        if not moved:
+            print_info("  Already rebuilt against every published architecture")
+            stats.skipped += 1
+            return
+
+        fields = read_pkgbuild_fields(package_dir, next(iter(current)))
+        if fields is None or not fields.pkgver or not fields.pkgrel:
+            raise SyncError(f"  Could not read pkgver/pkgrel for {package}; leaving it alone")
+
+        suffix: int | None = None
+        if metadata and metadata.get("source") == "aur" and metadata.get("sync", True) not in (False, "false"):
+            next_pkgrel = bump_pkgrel(fields.pkgrel) if "." in fields.pkgrel else (f"{fields.pkgrel}.1" if PKGREL_RE.fullmatch(fields.pkgrel) else None)
+            suffix = int(next_pkgrel.rsplit(".", 1)[1]) if next_pkgrel else None
+        else:
+            next_pkgrel = bump_pkgrel(fields.pkgrel)
+        if not next_pkgrel:
+            raise SyncError(f"  Cannot bump pkgrel={fields.pkgrel} for {package}; bump it by hand")
+
+        repo.load_published()
+        expected_versions: dict[str, tuple[str, str]] = {}
+        for arch in current:
+            af = read_pkgbuild_fields(package_dir, arch)
+            if af is None or not af.pkgver or not af.pkgrel:
+                raise SyncError(f"  Could not read {arch} pkgver/pkgrel for {package}; leaving it alone")
+            old_v = format_carried_version(af)
+            new_v = format_carried_version(RecipeFields(af.epoch, af.pkgver, next_pkgrel, af.arches))
+            assert old_v and new_v
+            if vercmp(new_v, old_v) <= 0:
+                raise SyncError(f"  pkgrel {af.pkgrel} -> {next_pkgrel} would not be an upgrade for {package} ({arch})")
+            floor = repo.published_versions.get((arch, package), "")
+            if floor and vercmp(new_v, floor) <= 0:
+                raise SyncError(f"  {new_v} would not be an upgrade over the published {arch} {floor}; leaving {package} alone")
+            expected_versions[arch] = (af.epoch, af.pkgver)
+
+        apply_package_update(package_dir, next_pkgrel, current, supported_arches, metadata or {}, suffix, expected_versions)
+        print_success(f"  {', '.join(moved)}; pkgrel {fields.pkgrel} -> {next_pkgrel}")
+        stats.updated += 1
+    finally:
+        try:
+            os.close(lock_fd)
+        except OSError:
+            pass
+def run_sync(packages: list[str]) -> int:
+    for tool in ("pacman", "vercmp", "curl", "tar"):
+        if shutil.which(tool) is None:
+            print_error(f"{tool} not found: rebuild trigger sync cannot run")
+            return 1
+
+    print_header("Rebuild Trigger Sync")
+    pkgbuilds_dir = Path(os.environ["PKGBUILDS_DIR"]) if os.environ.get("PKGBUILDS_DIR") else ROOT / "pkgbuilds"
+    ci_arches = (os.environ.get("CI_ARCHES") or " ".join(VALID_ARCHES)).split()
+    if not ci_arches or any(a not in VALID_ARCHES for a in ci_arches):
+        raise SyncError(f"Invalid CI_ARCHES: {' '.join(ci_arches)!r}")
+    stats = SyncStats()
+
+    targets = list(packages)
+    if not targets and pkgbuilds_dir.is_dir():
+        for entry in sorted(pkgbuilds_dir.iterdir()):
+            if not (entry.is_dir() and (entry / "PKGBUILD").is_file() and (entry / ".omarchy" / "package.json").is_file()):
+                continue
+            try:
+                if _read_triggers(load_metadata(entry)):
+                    targets.append(entry.name)
+            except SyncError as exc:
+                print_error(str(exc))
+                stats.failed += 1
+
+    with tempfile.TemporaryDirectory(prefix="sync-rebuilds-") as tmp:
+        repo = RepoCache(Path(tmp), ci_arches)
+        for pkg in targets:
+            try:
+                _sync_package(pkg, pkgbuilds_dir, ci_arches, repo, stats, bool(packages))
+            except (SyncError, OSError, ValueError) as exc:
+                print_error(str(exc))
+                stats.failed += 1
+
+    print("")
+    (print_error if stats.failed else print_success)(
+        "Rebuild trigger sync completed with failures" if stats.failed else "Rebuild trigger sync complete!"
+    )
+    print(f"  Target: {pkgbuilds_dir}\n  Updated: {stats.updated}\n  Skipped: {stats.skipped}\n  Failed: {stats.failed}")
+    return 0 if stats.failed == 0 else 1
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="sync-rebuilds", description="Bump pkgrel and exact dependency pins for packages whose rebuild_on dependencies moved.")
+    parser.add_argument("--self-test", action="store_true", help="Run the regression tests and exit")
+    parser.add_argument("packages", nargs="*", metavar="PACKAGE", help="Specific package names to update")
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else 1
+        return 1 if code == 2 else code
+    if args.self_test:
+        return subprocess.run([sys.executable, str(ROOT / "tests" / "sync-rebuilds.py")], timeout=SELFTEST_TIMEOUT, check=False).returncode
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    try:
+        return run_sync(args.packages)
+    except SyncError as exc:
+        print_error(str(exc))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
