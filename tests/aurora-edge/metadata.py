@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 NAMES = ['linux-aurora', 'aurora-userpages', 'mesa-aurora', 'aura', 'm1n1-aurora', 'uboot-aurora', 'aurora-bless',
          'speakerguardd', 'aurora-audio', 'alsa-ucm-conf-aurora', 'omarchy-aurora-firmware',
          'speakersafetyd', 'bankstown', 'triforce-lv2', 'lzfse', 'aurora-scripts', 'aurora-fwextract',
-         'muvm', 'fex-emu', 'widevine']
+         'muvm', 'fex-emu', 'fex-emu-rootfs-arch', 'widevine']
 # Same-name imports from asahi-alarm, with the version each replaces on installed Macs.
 # Each tracks its upstream through a reviewed watch (docs/upstream-sources.md).
 ASAHI_ALARM_IMPORTS = {'speakersafetyd': '2.0.1-1', 'bankstown': '1.1.0-2', 'triforce-lv2': '0.3.2-1',
@@ -185,6 +185,16 @@ class EdgeMetadataTests(unittest.TestCase):
         self.assertIn('xxhash', package['depends'])
         self.assertNotIn('qt6-declarative', package['depends'])
         self.assertTrue(any(o.startswith('qt6-declarative: FEXConfig') for o in package['optdepends']))
+
+    def test_fex_emu_rootfs_arch_upgrades_asahi_alarm_without_muvm(self):
+        package = srcinfo('fex-emu-rootfs-arch')['fex-emu-rootfs-arch']
+        self.assertNotIn('epoch', package)
+        new = package['pkgver'][0] + '-' + package['pkgrel'][0]
+        self.assertGreater(int(subprocess.check_output(['vercmp', new, '20260318-1'], text=True)), 0)
+        self.assertEqual(package.get('depends', []), [])
+        self.assertNotIn('depends_aarch64', package)
+        for field in ['provides', 'conflicts', 'replaces']:
+            self.assertNotIn(field, package)
 
     def test_stock_names_are_provided_but_never_replaced(self):
         # A replaces= on a stock name swaps it on every machine using [omarchy],
