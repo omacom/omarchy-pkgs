@@ -9,3 +9,7 @@ Imported from `asahi-alarm/PKGBUILDs`, pinned to `asahi-alarm`'s `2026-10-12`
 `[asahi-alarm]` is retired, with the legacy `muvm` hard dependency removed so
 `user4k`-native FEX setups do not pull in `muvm`, `libkrun`, or
 `virglrenderer`.
+
+Note: `asahi-alarm`'s `rootfs` GitHub release overwrites `default.erofs.xz` in
+place on refresh; the SHA-256 pin rejects unexpected changes cleanly, and future
+revisions should mirror or build the EROFS image at an immutable Omarchy URL.

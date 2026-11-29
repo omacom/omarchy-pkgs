@@ -191,7 +191,8 @@ class EdgeMetadataTests(unittest.TestCase):
         self.assertNotIn('epoch', package)
         new = package['pkgver'][0] + '-' + package['pkgrel'][0]
         self.assertGreater(int(subprocess.check_output(['vercmp', new, '20260318-1'], text=True)), 0)
-        self.assertNotIn('muvm', package.get('depends', []))
+        self.assertEqual(package.get('depends', []), [])
+        self.assertNotIn('depends_aarch64', package)
         for field in ['provides', 'conflicts', 'replaces']:
             self.assertNotIn(field, package)
 
