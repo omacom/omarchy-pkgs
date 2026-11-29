@@ -20,7 +20,7 @@ NAMES = ['linux-aurora', 'aurora-userpages', 'mesa-aurora', 'aura', 'm1n1-aurora
 # Each tracks its upstream through a reviewed watch (docs/upstream-sources.md).
 ASAHI_ALARM_IMPORTS = {'speakersafetyd': '2.0.1-1', 'bankstown': '1.1.0-2', 'triforce-lv2': '0.3.2-1',
                        'lzfse': '1.0-1', 'muvm': '0.7.0-1'}
-REVIEWED = [*ASAHI_ALARM_IMPORTS, 'aurora-scripts', 'aurora-fwextract', 'fex-emu', 'widevine']
+REVIEWED = [*ASAHI_ALARM_IMPORTS, 'aurora-scripts', 'aurora-fwextract', 'widevine']
 
 
 _FAST_LIB_DIR = None
@@ -181,10 +181,26 @@ class EdgeMetadataTests(unittest.TestCase):
                 self.assertIn('/usr/share/licenses/$pkgname/LICENSE', (ROOT / 'pkgbuilds' / name / 'PKGBUILD').read_text())
 
     def test_fex_emu_declares_the_libraries_its_tools_link(self):
-        package = srcinfo('fex-emu')['fex-emu']
-        self.assertIn('xxhash', package['depends'])
+        packages = srcinfo('fex-emu')
+        package = packages['fex-emu']
+        for dep in ('xxhash', 'fmt', 'erofsfuse', 'squashfuse', 'fex-emu-rootfs-arch', 'util-linux'):
+            self.assertIn(dep, package['depends'])
+        self.assertNotIn('muvm', package['depends'])
         self.assertNotIn('qt6-declarative', package['depends'])
         self.assertTrue(any(o.startswith('qt6-declarative: FEXConfig') for o in package['optdepends']))
+        self.assertEqual(package['backup'], ['usr/share/fex-emu/Config.json'])
+        # Must sort strictly above edge's upstream FEX-2611.1-1 without an epoch.
+        self.assertNotIn('epoch', package)
+        new = package['pkgver'][0] + '-' + package['pkgrel'][0]
+        self.assertGreater(int(subprocess.check_output(['vercmp', new, '2611.1-1'], text=True)), 0)
+        # Split Steam compatibility tool package shares the Apple Silicon group.
+        steam_tool = packages['fex-emu-steam']
+        self.assertEqual(steam_tool['groups'], ['omarchy-platform-apple-silicon'])
+        # Runtime-only depends stay inside package_fex-emu(), not build scope.
+        build_depends = subprocess.check_output(
+            ['bash', '-c', 'source "$1"; printf "%s\\n" "${depends[@]}"',
+             'fixture', str(ROOT / 'pkgbuilds/fex-emu/PKGBUILD')], text=True)
+        self.assertEqual(build_depends.strip(), '')
 
     def test_fex_emu_rootfs_arch_upgrades_asahi_alarm_without_muvm(self):
         package = srcinfo('fex-emu-rootfs-arch')['fex-emu-rootfs-arch']
