@@ -1,0 +1,761 @@
+#!/bin/bash -p
+# omarchy-googlebook-boot: build and write the boot images a Googlebook's
+# firmware (Depthcharge) boots.
+#
+# A Googlebook has no UEFI and no boot loader on the disk. Depthcharge reads
+# Android boot partitions from the disk the system is on:
+#   boot_a         the kernel (Android boot image v4, legacy lz4)
+#   vendor_boot_a  the initramfs and the kernel command line (vendor boot v4)
+#   init_boot_a    an empty ramdisk (Depthcharge appends it to the initramfs)
+#   dtbo_a         the device tree (Android DT table: base tree + empty overlay)
+# This tool packs those four from the installed linux-omarchy kernel, its
+# mkinitcpio initramfs and linux-omarchy-dtbs, and writes the ones that changed.
+# It never touches the _b slot, vbmeta, the partition table or userdata.
+#
+# The layout matches the images proven on the Dell XPS 13 9345 Googlebook
+# ("Mica"): mkbootimg reproduces those byte for byte from these arguments.
+
+set -euo pipefail
+export LC_ALL=C
+umask 077
+
+# Root reads only the live system with a fixed PATH. Unprivileged tests may
+# point the tool at a fixture root and at file-backed partitions.
+GB_ROOT=""
+GB_PARTS=""
+if ((EUID == 0)); then
+  export PATH=/usr/local/sbin:/usr/local/bin:/usr/bin
+else
+  GB_ROOT=${OMARCHY_GOOGLEBOOK_BOOT_ROOT:-}
+  GB_PARTS=${OMARCHY_GOOGLEBOOK_BOOT_PARTS:-}
+fi
+
+PROG=omarchy-googlebook-boot
+# Steps whose failure must not be ignored run in a fresh process: bash skips
+# set -e inside anything called from an if or || condition.
+SELF=$GB_ROOT/usr/bin/$PROG
+KERNEL_PKGBASE=linux-omarchy
+SHARE=$GB_ROOT/usr/share/omarchy-googlebook-boot
+STATE_DIR=$GB_ROOT/var/lib/omarchy-googlebook-boot
+if ((EUID == 0)); then
+  LOCK_FILE=/run/lock/omarchy-googlebook-boot.lock
+else
+  LOCK_FILE=${GB_ROOT:-${TMPDIR:-/tmp}}/omarchy-googlebook-boot.lock
+fi
+
+# The generic provisioning path stages the install key in these three files
+# (bin/omarchy-provision-owner, bin/omarchy-system-factory-reset).
+PROVISIONING_FILES=(
+  /etc/omarchy/provisioning.key
+  /etc/limine-entry-tool.d/99-omarchy-provisioning-unlock.conf
+  /etc/mkinitcpio.conf.d/99-omarchy-provisioning-key.conf
+)
+PROVISIONING_STAGED=/var/lib/omarchy/provisioning/luks-key
+
+BOOT_PARTS=(boot_a init_boot_a vendor_boot_a dtbo_a)
+GUARD_PARTS=(vbmeta_a boot_b init_boot_b vendor_boot_b dtbo_b vbmeta_b)
+
+# Vendor boot load addresses and page size of the Snapdragon X1 Googlebooks.
+VENDOR_ARGS=(--header_version 4 --pagesize 0x00000800 --base 0x00000000
+  --kernel_offset 0x10008000 --ramdisk_offset 0x11000000
+  --tags_offset 0x10000100 --dtb_offset 0x0000000011f00000 --board '')
+# init_boot keeps the OS version of the image the firmware shipped with.
+INIT_BOOT_ARGS=(--header_version 4 --os_version 17.0.0 --os_patch_level 2026-09)
+
+die() {
+  printf '%s: %s\n' "$PROG" "$*" >&2
+  exit 1
+}
+
+note() {
+  printf '%s: %s\n' "$PROG" "$*" >&2
+}
+
+# Joins words with single spaces, without expanding globs.
+words() {
+  local list
+  read -ra list <<<"$*"
+  echo "${list[*]}"
+}
+
+# ---------------------------------------------------------------------------
+# Board
+
+# The device tree each supported board boots. An unknown Googlebook is an
+# error rather than a guess: the wrong tree can leave it without a keyboard.
+board_dtb() {
+  case $1 in
+    google,mica) echo qcom/x1e80100-google-mica.dtb ;;
+    *) return 1 ;;
+  esac
+}
+
+# Every supported board: its compatible string and its device tree under
+# /boot/dtbs/<kernel package>/.
+BOARDS=('google,mica')
+
+compatible_file() {
+  local file
+  for file in "$GB_ROOT/proc/device-tree/compatible" "$GB_ROOT/sys/firmware/devicetree/base/compatible"; do
+    [[ -r $file ]] && { echo "$file"; return 0; }
+  done
+  return 1
+}
+
+# Prints the first compatible string of the running machine that this package
+# supports. Fails when the machine is not a Googlebook it knows.
+board() {
+  local file compat
+  file=$(compatible_file) || return 1
+  while IFS= read -r -d '' compat; do
+    board_dtb "$compat" >/dev/null && { echo "$compat"; return 0; }
+  done <"$file"
+  return 1
+}
+
+is_googlebook() {
+  local file
+  file=$(compatible_file) || return 1
+  tr '\0' '\n' <"$file" | grep -q '^google,'
+}
+
+# ---------------------------------------------------------------------------
+# Inputs
+
+initramfs_image() { echo "$GB_ROOT/boot/initramfs-$KERNEL_PKGBASE.img"; }
+dtb_file() { echo "$GB_ROOT/boot/dtbs/$KERNEL_PKGBASE/$(board_dtb "$1")"; }
+
+# The kernel version the initramfs was built for: its one module directory.
+initramfs_kernel_version() {
+  local versions
+  versions=$(lsinitcpio -l "$1" 2>/dev/null |
+    sed -n 's|^\(usr/\)\{0,1\}lib/modules/\([^/]*\)/.*|\2|p' | sort -u)
+  [[ -n $versions && $versions != *$'\n'* ]] || return 1
+  echo "$versions"
+}
+
+# The kernel the initramfs was built for, from its module directory. Omarchy
+# boots a UKI and never copies the kernel to /boot, so /boot has no vmlinuz.
+kernel_image() {
+  local version
+  version=$(initramfs_kernel_version "$(initramfs_image)") || return 1
+  echo "$GB_ROOT/usr/lib/modules/$version/vmlinuz"
+}
+
+# Proves the initramfs in /boot belongs to the installed kernel package, whose
+# image then comes from that kernel's module directory.
+check_kernel_coherent() {
+  local initramfs version
+  initramfs=$(initramfs_image)
+  [[ -f $initramfs ]] || die "$initramfs is missing; run: mkinitcpio -p $KERNEL_PKGBASE"
+  version=$(initramfs_kernel_version "$initramfs") ||
+    die "cannot tell which kernel $initramfs was built for"
+  [[ $(cat "$GB_ROOT/usr/lib/modules/$version/pkgbase" 2>/dev/null) == "$KERNEL_PKGBASE" ]] ||
+    die "$initramfs was built for $version, which is not the installed $KERNEL_PKGBASE"
+  [[ -f $GB_ROOT/usr/lib/modules/$version/vmlinuz ]] ||
+    die "$GB_ROOT/usr/lib/modules/$version/vmlinuz is missing; is $KERNEL_PKGBASE installed?"
+}
+
+# The kernel command line, from the same files Limine's entry tool reads, so
+# every Omarchy drop-in (the root and its unlock, quiet boot, hardware fixes,
+# the provisioning unlock) reaches a Googlebook too. Only
+# KERNEL_CMDLINE[default] lines count; += appends with a space, = replaces.
+cmdline_from_config() {
+  local files=() file line value cmdline=""
+  for file in "$GB_ROOT"/usr/share/limine-entry-tool.d/*.conf; do files+=("$file"); done
+  files+=("$GB_ROOT/etc/limine-entry-tool.conf")
+  for file in "$GB_ROOT"/etc/limine-entry-tool.d/*.conf; do files+=("$file"); done
+  files+=("$GB_ROOT/etc/default/limine")
+  local re='^[[:space:]]*KERNEL_CMDLINE\[("default"|default)\][[:space:]]*(\+?=)[[:space:]]*(.*)$'
+  for file in "${files[@]}"; do
+    [[ -f $file ]] || continue
+    while IFS= read -r line || [[ -n $line ]]; do
+      [[ $line =~ $re ]] || continue
+      value=${BASH_REMATCH[3]}
+      value=${value%%[[:space:]]#*}
+      value=${value%"${value##*[![:space:]]}"}
+      if [[ $value == \"*\" || $value == \'*\' ]]; then
+        value=${value:1:-1}
+      fi
+      if [[ ${BASH_REMATCH[2]} == "=" ]]; then
+        cmdline=$value
+      else
+        cmdline+=" $value"
+      fi
+    done <"$file"
+  done
+  words "$cmdline"
+}
+
+has_param() {
+  local param=$1 cmdline=" $2 "
+  [[ $cmdline == *" $param "* || $cmdline == *" $param="* ]]
+}
+
+# The Googlebook's own parameters: its firmware hands over clocks and power
+# domains Linux must not switch off before their drivers load, it suspends to
+# idle (no PSCI system suspend), and its console is the panel.
+cmdline() {
+  local line
+  line=$(cmdline_from_config)
+  has_param clk_ignore_unused "$line" || line+=" clk_ignore_unused"
+  has_param pd_ignore_unused "$line" || line+=" pd_ignore_unused"
+  has_param mem_sleep_default "$line" || line+=" mem_sleep_default=s2idle"
+  has_param console "$line" || line+=" console=tty0"
+  words "$line"
+}
+
+# ---------------------------------------------------------------------------
+# Build
+
+be32() {
+  local v=$1
+  # shellcheck disable=SC2059 # the format is the octal escapes built here
+  printf "$(printf '\\%03o\\%03o\\%03o\\%03o' $((v >> 24 & 255)) $((v >> 16 & 255)) $((v >> 8 & 255)) $((v & 255)))"
+}
+
+# Android DT table v1: the board's tree and an empty overlay, each lz4
+# compressed, every entry matching any board revision.
+build_dtbo() {
+  local dtb=$1 out=$2 work=$3 offset=96 size blob
+  lz4 -q -9 -c "$dtb" >"$work/dtb.lz4"
+  lz4 -q -9 -c "$SHARE/empty-overlay.dtbo" >"$work/overlay.lz4"
+  {
+    local total=$((96 + $(stat -c %s "$work/dtb.lz4") + $(stat -c %s "$work/overlay.lz4")))
+    for v in 0xd7b7ab1e "$total" 32 32 2 32 2048 1; do be32 "$((v))"; done
+    for blob in "$work/dtb.lz4" "$work/overlay.lz4"; do
+      size=$(stat -c %s "$blob")
+      for v in "$size" "$offset" 0 0xffff0000 3 0 0xffffffff 0; do be32 "$((v))"; done
+      offset=$((offset + size))
+    done
+    cat "$work/dtb.lz4" "$work/overlay.lz4"
+  } >"$out"
+}
+
+# Packs boot.img, init_boot.img, vendor_boot.img and dtbo.img into OUT from a
+# kernel image, an initramfs, a board's device tree and a command line.
+# init_boot carries an empty archive: Depthcharge requires a ramdisk there and
+# appends it to vendor_boot's, and the initramfs itself rides in vendor_boot,
+# which has room for it (32 MiB against init_boot's 8).
+pack_images() {
+  local kernel=$1 initramfs=$2 dtb=$3 cmd=$4 out=$5 work image
+  local file
+  for file in "$kernel" "$initramfs" "$dtb"; do
+    [[ -s $file ]] || die "$file is missing"
+  done
+  ((${#cmd} < 2048)) || die "the kernel command line is ${#cmd} bytes; vendor_boot holds 2047"
+
+  mkdir -p "$out"
+  work=$(mktemp -d "$out/.work.XXXXXX")
+  lz4 -q -l -9 -c "$kernel" >"$work/kernel"
+  mkbootimg --header_version 4 --kernel "$work/kernel" --cmdline '' --output "$out/boot.img"
+
+  mkbootimg "${INIT_BOOT_ARGS[@]}" --ramdisk "$SHARE/empty-ramdisk.cpio.gz" --cmdline '' --output "$out/init_boot.img"
+
+  mkbootimg "${VENDOR_ARGS[@]}" --vendor_cmdline "$cmd" \
+    --vendor_bootconfig "$SHARE/bootconfig" \
+    --ramdisk_type 1 --ramdisk_name initramfs --vendor_ramdisk_fragment "$initramfs" \
+    --vendor_boot "$out/vendor_boot.img"
+
+  build_dtbo "$dtb" "$out/dtbo.img" "$work"
+  rm -rf "$work"
+  for image in boot init_boot vendor_boot dtbo; do
+    [[ -s $out/$image.img ]] || die "building $image.img failed"
+  done
+  printf '%s\n' "$cmd" >"$out/cmdline"
+}
+
+# Builds the four images for the installed system into $1.
+build_images() {
+  local out=$1 board_name cmd
+  board_name=$(board) || die "this machine is not a supported Googlebook"
+  check_kernel_coherent
+  [[ -f $(dtb_file "$board_name") ]] ||
+    die "$(dtb_file "$board_name") is missing; is $KERNEL_PKGBASE-dtbs installed?"
+  cmd=$(cmdline)
+  has_param root "$cmd" || die "the kernel command line has no root= (check /etc/default/limine)"
+  pack_images "$(kernel_image)" "$(initramfs_image)" "$(dtb_file "$board_name")" "$cmd" "$out"
+}
+
+# ---------------------------------------------------------------------------
+# Partitions
+
+declare -A PART=() PART_SIZE=()
+
+part_size() {
+  if [[ -b $1 ]]; then blockdev --getsize64 "$1"; else stat -c %s "$1"; fi
+}
+
+# Resolves every slot partition on the disk the running root lives on, never
+# through /dev/disk/by-partlabel, since a plugged-in installer stick carries
+# the same labels.
+resolve_partitions() {
+  local name
+  if [[ -n $GB_PARTS ]]; then
+    for name in "${BOOT_PARTS[@]}" "${GUARD_PARTS[@]}"; do
+      [[ -f $GB_PARTS/$name && ! -L $GB_PARTS/$name ]] || die "missing test partition $GB_PARTS/$name"
+      PART[$name]=$GB_PARTS/$name
+      PART_SIZE[$name]=$(part_size "$GB_PARTS/$name")
+    done
+    return 0
+  fi
+
+  local source disks disk root_parts matches
+  source=$(findmnt -nvo SOURCE /) || die "cannot find the root file system's device"
+  disks=$(lsblk -nrpso NAME,TYPE "$source" | awk '$2 == "disk" { print $1 }' | sort -u)
+  [[ -n $disks && $disks != *$'\n'* ]] || die "the root file system is not on exactly one disk"
+  disk=$disks
+  root_parts=$(lsblk -nrpso NAME,TYPE,PARTLABEL "$source" | awk '$2 == "part" { print $3 }')
+  [[ $root_parts == userdata ]] ||
+    die "the root file system is not on $disk's userdata partition; is this a Googlebook install?"
+
+  local seen=" "
+  for name in "${BOOT_PARTS[@]}" "${GUARD_PARTS[@]}"; do
+    matches=$(lsblk -nrpo NAME,TYPE,PARTLABEL "$disk" | awk -v l="$name" '$2 == "part" && $3 == l { print $1 }')
+    [[ -n $matches && $matches != *$'\n'* ]] || die "expected exactly one $name partition on $disk"
+    [[ $seen != *" $matches "* ]] || die "$matches carries two boot labels"
+    seen+="$matches "
+    PART[$name]=$matches
+    PART_SIZE[$name]=$(part_size "$matches")
+  done
+}
+
+guard_hashes() {
+  local name
+  for name in "${GUARD_PARTS[@]}"; do
+    printf '%s %s\n' "$name" "$(sha256sum <"${PART[$name]}" | cut -d' ' -f1)"
+  done
+}
+
+# Pads an image to its partition's size, so a write replaces every byte and a
+# comparison covers the whole partition.
+stage_image() {
+  local name=$1 image=$2 staged=$3 size
+  [[ -s $image ]] || die "$image is missing"
+  size=$(stat -c %s "$image")
+  ((size <= PART_SIZE[$name])) ||
+    die "$(basename "$image") is $size bytes; $name holds ${PART_SIZE[$name]}"
+  cp "$image" "$staged"
+  truncate -s "${PART_SIZE[$name]}" "$staged"
+}
+
+# cmp reads the device through the page cache; blockdev --flushbufs drops it
+# after a write, so the read-back comes from the disk.
+write_partition() {
+  local name=$1 staged=$2 dev=${PART[$1]}
+  if cmp -s "$dev" "$staged"; then
+    echo "$name: unchanged"
+    return 0
+  fi
+  dd if="$staged" of="$dev" bs=1M conv=fsync,notrunc status=none
+  [[ ! -b $dev ]] || blockdev --flushbufs "$dev"
+  cmp -s "$dev" "$staged" ||
+    die "$name ($dev) does not read back what was written; boot the installer stick and run: $PROG rebuild"
+  echo "$name: written"
+}
+
+image_for() {
+  case $1 in
+    boot_a) echo boot.img ;;
+    init_boot_a) echo init_boot.img ;;
+    vendor_boot_a) echo vendor_boot.img ;;
+    dtbo_a) echo dtbo.img ;;
+  esac
+}
+
+require_writer() {
+  ((EUID == 0)) || [[ -n $GB_PARTS ]] || die "run as root"
+}
+
+with_lock() {
+  mkdir -p "$(dirname "$LOCK_FILE")"
+  exec 9>"$LOCK_FILE"
+  flock -w 300 9 || die "another $PROG is still running"
+}
+
+# ---------------------------------------------------------------------------
+# Commands
+
+cmd_build() {
+  local out=${1:?usage: $PROG build OUTDIR}
+  build_images "$out"
+  ls -l "$out"
+}
+
+# For image builders (the installer stick): packs given files, on any machine.
+cmd_pack() {
+  (($# == 5)) || die "usage: $PROG pack OUTDIR KERNEL INITRAMFS DTB CMDLINE"
+  pack_images "$2" "$3" "$4" "$5" "$1"
+}
+
+cmd_boards() {
+  local compat
+  for compat in "${BOARDS[@]}"; do
+    printf '%s %s\n' "$compat" "$(board_dtb "$compat")"
+  done
+}
+
+cmd_update() {
+  local hook=0
+  [[ ${1:-} != --hook ]] || hook=1
+  if ((hook)); then
+    if ! is_googlebook; then
+      note "not a Googlebook; nothing to write"
+      return 0
+    fi
+    if ! has_param root "$(cmdline_from_config)"; then
+      note "the kernel command line has no root= yet; boot images not written (setup-boot writes them)"
+      return 0
+    fi
+  fi
+  require_writer
+  with_lock
+  resolve_partitions
+
+  local tmp before name
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/$PROG.XXXXXX")
+  # Expanded now: $tmp is local and gone when the process exits.
+  # shellcheck disable=SC2064
+  trap "rm -rf '$tmp'" EXIT
+  build_images "$tmp/images"
+  for name in "${BOOT_PARTS[@]}"; do
+    stage_image "$name" "$tmp/images/$(image_for "$name")" "$tmp/$name"
+  done
+
+  before=$(guard_hashes)
+  # An interrupted update can leave the slot mixed. The installer stick's
+  # live session repairs it: chroot into the system and run rebuild.
+  for name in dtbo_a init_boot_a vendor_boot_a boot_a; do
+    write_partition "$name" "$tmp/$name"
+  done
+  [[ $(guard_hashes) == "$before" ]] || die "a partition outside the A boot slot changed during the update"
+  sync
+}
+
+# Arch's stock preset: the initramfs this tool packs, and no UKI. Omarchy's
+# image ships one that builds only a UKI for Limine, which a Googlebook never
+# reads; with it a kernel update (90-mkinitcpio-install runs the preset) would
+# leave /boot's initramfs built for the old kernel.
+write_preset() {
+  install -Dm644 /dev/stdin "/etc/mkinitcpio.d/$KERNEL_PKGBASE.preset" <<EOF
+# mkinitcpio preset for $KERNEL_PKGBASE on a Googlebook, written by
+# omarchy-googlebook-boot: the firmware boots this initramfs, never a UKI.
+ALL_kver="/boot/vmlinuz-$KERNEL_PKGBASE"
+PRESETS=('default')
+default_image="/boot/initramfs-$KERNEL_PKGBASE.img"
+EOF
+}
+
+# Rebuilds the initramfs, then writes the boot images.
+cmd_rebuild() {
+  require_writer
+  if ((EUID == 0)); then
+    local version
+    version=$(basename "$(dirname "$(grep -lx "$KERNEL_PKGBASE" /usr/lib/modules/*/pkgbase | head -n1)")")
+    [[ -f /usr/lib/modules/$version/vmlinuz ]] || die "no installed $KERNEL_PKGBASE kernel"
+    write_preset
+    # Where the stock preset and Arch's kernel install script keep it.
+    install -Dm644 "/usr/lib/modules/$version/vmlinuz" "/boot/vmlinuz-$KERNEL_PKGBASE"
+    mkinitcpio -k "$version" -g "/boot/initramfs-$KERNEL_PKGBASE.img" --nopost
+  fi
+  cmd_update
+}
+
+# Read-only: the A slot holds exactly what the installed kernel, initramfs,
+# device tree and command line build.
+cmd_verify() {
+  resolve_partitions
+  local tmp name failed=0
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/$PROG.XXXXXX")
+  # shellcheck disable=SC2064 # expanded now: $tmp is local
+  trap "rm -rf '$tmp'" EXIT
+  build_images "$tmp/images" >/dev/null
+  for name in "${BOOT_PARTS[@]}"; do
+    stage_image "$name" "$tmp/images/$(image_for "$name")" "$tmp/$name"
+    if cmp -s "${PART[$name]}" "$tmp/$name"; then
+      echo "$name: current"
+    else
+      echo "$name: STALE"
+      failed=1
+    fi
+  done
+  if ((failed)); then
+    note "the boot partitions do not match the installed kernel; run: sudo $PROG update"
+    return 1
+  fi
+}
+
+# Lists a ramdisk's files, early archive included. Fails when it can't be read,
+# so an unreadable ramdisk never counts as one without a key.
+ramdisk_files() {
+  lsinitcpio -l "$1" 2>/dev/null || die "cannot list the ramdisk $1"
+}
+
+# Prints "present: <where>" while any boot-time copy of the staged install key,
+# or its unlock configuration, remains (in /etc, on the command line, or in the
+# ramdisks the A slot boots), and "absent" when none does. Both exit 0; any
+# failure to look exits non-zero, so callers act only on a definite answer.
+staged_unlock_state() {
+  local file list
+  for file in "${PROVISIONING_FILES[@]}"; do
+    [[ ! -e $GB_ROOT$file ]] || { echo "present: $file"; return 0; }
+  done
+  if has_param cryptkey "$(cmdline)"; then
+    echo "present: cryptkey= on the configured command line"
+    return 0
+  fi
+
+  resolve_partitions
+  local tmp
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/$PROG.XXXXXX")
+  # shellcheck disable=SC2064 # expanded now: $tmp is local
+  trap "rm -rf '$tmp'" EXIT
+  cp "${PART[vendor_boot_a]}" "$tmp/vendor_boot.img"
+  cp "${PART[init_boot_a]}" "$tmp/init_boot.img"
+  unpack_bootimg --boot_img "$tmp/vendor_boot.img" --out "$tmp/vendor" >/dev/null 2>&1 ||
+    die "cannot unpack vendor_boot_a"
+  unpack_bootimg --boot_img "$tmp/init_boot.img" --out "$tmp/init" >/dev/null 2>&1 ||
+    die "cannot unpack init_boot_a"
+
+  # The vendor boot v4 header holds the command line at bytes 28-2075.
+  if head -c 2076 "$tmp/vendor_boot.img" | tr '\0' '\n' | grep -c 'cryptkey=' >/dev/null; then
+    echo "present: cryptkey= on vendor_boot_a's command line"
+    return 0
+  fi
+  local found=0
+  for file in "$tmp"/vendor/vendor_ramdisk*; do
+    [[ -f $file ]] || continue
+    found=1
+    list=$(ramdisk_files "$file")
+    if grep -c '\.key$' <<<"$list" >/dev/null; then
+      echo "present: a key in vendor_boot_a's ramdisk"
+      return 0
+    fi
+  done
+  ((found)) || die "vendor_boot_a has no ramdisk"
+  if [[ -s $tmp/init/ramdisk ]]; then
+    list=$(ramdisk_files "$tmp/init/ramdisk")
+    if grep -c '\.key$' <<<"$list" >/dev/null; then
+      echo "present: a key in init_boot_a's ramdisk"
+      return 0
+    fi
+  fi
+  echo absent
+}
+
+# Exit 0 only on a definite "absent".
+staged_unlock_absent() {
+  local state
+  state=$("$SELF" staged-unlock) || return 1
+  [[ $state == absent ]]
+}
+
+cmd_provision_prepare() {
+  board >/dev/null || die "this machine is not a supported Googlebook"
+  resolve_partitions
+  local tool
+  for tool in mkbootimg unpack_bootimg lz4 mkinitcpio lsinitcpio bsdtar cryptsetup; do
+    command -v "$tool" >/dev/null || die "$tool is missing"
+  done
+  check_kernel_coherent
+}
+
+cmd_provision_commit() {
+  require_writer
+  rm -f "${PROVISIONING_FILES[@]/#/$GB_ROOT}"
+  if "$SELF" rebuild && staged_unlock_absent; then
+    return 0
+  fi
+  # Put the staged unlock back while the staged key still exists, so the
+  # retry boots unattended as before.
+  if [[ -f $GB_ROOT$PROVISIONING_STAGED ]]; then
+    note "rebuild failed; restoring the staged unlock for the retry"
+    install -Dm600 "$GB_ROOT$PROVISIONING_STAGED" "$GB_ROOT/etc/omarchy/provisioning.key"
+    mkdir -p "$GB_ROOT/etc/limine-entry-tool.d" "$GB_ROOT/etc/mkinitcpio.conf.d"
+    echo 'KERNEL_CMDLINE[default]+=" cryptkey=rootfs:/etc/omarchy/provisioning.key"' \
+      >"$GB_ROOT/etc/limine-entry-tool.d/99-omarchy-provisioning-unlock.conf"
+    echo 'FILES+=(/etc/omarchy/provisioning.key)' >"$GB_ROOT/etc/mkinitcpio.conf.d/99-omarchy-provisioning-key.conf"
+    "$SELF" rebuild || true
+  fi
+  return 1
+}
+
+# Read-only, for owner provisioning: exit 0 only when the boot chain holds no
+# staged key or unlock configuration.
+cmd_provision_verify() {
+  local state
+  state=$("$SELF" staged-unlock) || die "cannot tell whether the staged unlock remains"
+  [[ $state == absent ]] || { note "the staged unlock remains ($state)"; return 1; }
+}
+
+# Read-only, after omarchy update: slot A boots the installed kernel and holds
+# no staged unlock.
+cmd_update_verify() {
+  board >/dev/null || die "this machine is not a supported Googlebook"
+  "$SELF" verify || return 1
+  cmd_provision_verify
+}
+
+# ---------------------------------------------------------------------------
+# LUKS key slots
+
+# The installer writes cryptdevice=UUID= with rd.luks.name=; older installs
+# name the partition by PARTUUID.
+luks_device() {
+  local token uuid tokens
+  read -ra tokens <<<"$(cmdline)"
+  for token in "${tokens[@]}"; do
+    case $token in
+      cryptdevice=UUID=*) uuid=${token#cryptdevice=UUID=}; uuid=${uuid%%:*} ;;
+      cryptdevice=PARTUUID=*)
+        token=${token#cryptdevice=PARTUUID=}
+        echo "/dev/disk/by-partuuid/${token%%:*}"
+        return 0
+        ;;
+      rd.luks.name=*) uuid=${token#rd.luks.name=}; uuid=${uuid%%=*} ;;
+      cryptdevice=/dev/*) token=${token#cryptdevice=}; echo "${token%%:*}"; return 0 ;;
+      *) continue ;;
+    esac
+    echo "/dev/disk/by-uuid/$uuid"
+    return 0
+  done
+  return 1
+}
+
+luks_slots_in_header() {
+  cryptsetup luksDump "$1" | awk '
+    /^Keyslots:/ { k = 1; next }
+    k && /^[^ \t]/ { k = 0 }
+    k && /^  [0-9]+: / { sub(":", "", $1); print $1 }
+    /^Key Slot [0-9]+: ENABLED/ { sub(":", "", $3); print $3 }'
+}
+
+slot_in_header() {
+  local slot
+  for slot in $2; do [[ $slot == "$1" ]] && return 0; done
+  return 1
+}
+
+cmd_luks_slots() {
+  local record=$STATE_DIR/luks-slots device slots
+  device=$(luks_device) || die "the kernel command line names no encrypted root"
+  slots=$(luks_slots_in_header "$device") || die "cannot read the LUKS header of $device"
+
+  if [[ ${1:-} == --owner ]]; then
+    (($# == 1)) || die "luks-slots --owner takes no other arguments"
+    local owner
+    [[ -f $record ]] || { echo "No owner key slot is recorded" >&2; exit 4; }
+    owner=$(sed -n 's/^owner=//p' "$record")
+    [[ $owner =~ ^[0-9]+$ ]] || die "the recorded owner slot '$owner' is not a slot number"
+    slot_in_header "$owner" "$slots" || die "the recorded owner slot $owner is not in $device's header"
+    echo "$owner"
+    return 0
+  fi
+
+  local arg owner="" recovery="" recovery_set=0
+  for arg in "$@"; do
+    case $arg in
+      owner=*) owner=${arg#owner=} ;;
+      recovery=*) recovery=${arg#recovery=}; recovery_set=1 ;;
+      *) die "unknown luks-slots argument: $arg" ;;
+    esac
+  done
+  [[ $owner =~ ^[0-9]+$ ]] || die "owner= needs a slot number"
+  slot_in_header "$owner" "$slots" || die "slot $owner is not in $device's header"
+  if ((!recovery_set)) && [[ -f $record ]]; then
+    recovery=$(sed -n 's/^recovery=//p' "$record")
+  fi
+  if [[ -n $recovery ]]; then
+    [[ $recovery =~ ^[0-9]+$ ]] || die "recovery= needs a slot number or nothing"
+    slot_in_header "$recovery" "$slots" || die "slot $recovery is not in $device's header"
+  fi
+  mkdir -p "$STATE_DIR"
+  printf 'owner=%s\nrecovery=%s\n' "$owner" "$recovery" >"$record.new"
+  mv "$record.new" "$record"
+}
+
+# ---------------------------------------------------------------------------
+# Update takeover: files this package or its kernel hooks generate stay ours.
+
+cmd_update_takeover() {
+  local path refused=0
+  for path in "$@"; do
+    case $path in
+      /boot/vmlinuz-"$KERNEL_PKGBASE" | /boot/initramfs-"$KERNEL_PKGBASE"*.img | \
+        /etc/mkinitcpio.d/"$KERNEL_PKGBASE".preset | /var/lib/omarchy-googlebook-boot/* | \
+        /etc/omarchy/provisioning.key | /etc/limine-entry-tool.d/99-omarchy-provisioning-unlock.conf | \
+        /etc/mkinitcpio.conf.d/99-omarchy-provisioning-key.conf)
+        note "refusing to move aside $path: the Googlebook boot images are built from it"
+        refused=1
+        ;;
+    esac
+  done
+  return "$refused"
+}
+
+cmd_setup_boot() {
+  if [[ ${1:-} == image-first-boot ]]; then
+    mkdir -p "$GB_ROOT/var/lib/omarchy/image"
+    touch "$GB_ROOT/var/lib/omarchy/image/boot-rebuild"
+    return 0
+  fi
+  [[ -z ${1:-} ]] || die "unknown setup-boot argument: $1"
+  cmd_rebuild
+}
+
+cmd_status() {
+  local board_name
+  board_name=$(board) || board_name="(not a supported Googlebook)"
+  echo "board: $board_name"
+  echo "kernel: $(kernel_image || echo unknown)"
+  echo "initramfs: $(initramfs_image) ($(initramfs_kernel_version "$(initramfs_image)" 2>/dev/null || echo unknown))"
+  echo "cmdline: $(cmdline)"
+  echo "staged unlock: $("$SELF" staged-unlock 2>/dev/null || echo unknown)"
+  "$SELF" verify || true
+}
+
+usage() {
+  cat <<EOF
+Usage: $PROG COMMAND
+
+  status              Show the board, kernel, command line and slot A state
+  build OUTDIR        Build the four boot images into OUTDIR
+  pack OUTDIR KERNEL INITRAMFS DTB CMDLINE
+                      Build the four boot images from the given files, on any
+                      machine (for installer images)
+  boards              List the supported boards and their device trees
+  update [--hook]     Build and write the boot images that changed
+  rebuild             Rebuild the initramfs, then update
+  verify              Check slot A holds what the installed system builds
+  cmdline             Print the kernel command line the images carry
+  staged-unlock       Print "present: <where>" or "absent" for the staged
+                      install key's boot-time unlock
+EOF
+}
+
+main() {
+  local command=${1:-}
+  (($#)) && shift
+  case $command in
+    status) cmd_status ;;
+    build) cmd_build "$@" ;;
+    pack) cmd_pack "$@" ;;
+    boards) cmd_boards ;;
+    update) cmd_update "$@" ;;
+    rebuild) cmd_rebuild ;;
+    verify) cmd_verify ;;
+    cmdline) cmdline ;;
+    staged-unlock) staged_unlock_state ;;
+    provision-prepare) cmd_provision_prepare ;;
+    provision-commit) cmd_provision_commit ;;
+    provision-verify) cmd_provision_verify ;;
+    update-verify) cmd_update_verify ;;
+    luks-slots) cmd_luks_slots "$@" ;;
+    update-takeover) cmd_update_takeover "$@" ;;
+    setup-boot) cmd_setup_boot "$@" ;;
+    -h | --help | help) usage ;;
+    *) usage >&2; exit 2 ;;
+  esac
+}
+
+main "$@"
