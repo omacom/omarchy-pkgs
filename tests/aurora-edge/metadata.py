@@ -266,8 +266,19 @@ class EdgeMetadataTests(unittest.TestCase):
         headers = packages['linux-aurora-headers']
         ver = kernel['pkgver'][0]
         recipe = (ROOT / 'pkgbuilds' / 'linux-aurora' / 'PKGBUILD').read_text()
-        m1n1_floor = next(line.split('=', 1)[1] for line in recipe.splitlines()
-                          if line.startswith('_m1n1_version='))
+        aura_floor = next(line.split('=', 1)[1] for line in recipe.splitlines()
+                          if line.startswith('_aura_version='))
+        self.assertGreaterEqual(
+            int(subprocess.check_output(['vercmp', aura_floor, '1.0.0b13'], text=True)),
+            0,
+        )
+        aura_pkg = srcinfo('aura')['aura']
+        self.assertGreaterEqual(
+            int(subprocess.check_output(['vercmp', aura_pkg['pkgver'][0], aura_floor], text=True)),
+            0,
+        )
+        m1n1_pkg = srcinfo('m1n1-aurora')['m1n1-aurora']
+        self.assertFalse(any(p == 'aura' or p.startswith('aura=') for p in m1n1_pkg.get('provides', [])))
         self.assertEqual(kernel['pkgdesc'], ['The AArch64 Apple Silicon (Aurora kernel) kernel and modules'])
         self.assertEqual(
             headers['pkgdesc'],
@@ -275,7 +286,7 @@ class EdgeMetadataTests(unittest.TestCase):
         )
         self.assertCountEqual(
             kernel['depends'],
-            ['coreutils', 'kmod', 'initramfs', f'm1n1>={m1n1_floor}'],
+            ['coreutils', 'kmod', 'initramfs', f'aura>={aura_floor}'],
         )
         self.assertCountEqual(
             kernel['optdepends'],
