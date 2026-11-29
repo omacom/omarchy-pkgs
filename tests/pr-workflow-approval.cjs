@@ -290,7 +290,7 @@ test('build-pr.yml runs gate before planning and package build jobs', () => {
   assert.ok(gate && changes && build && result);
   assert.doesNotMatch(gate.body, /git\s+(?:fetch|checkout)\b|pkgbuilds\/|bin\/build-matrix|bin\/build\b|head\.sha \}\}|head\.ref \}\}|refs\/pull\//);
   assert.equal((gate.body.match(/actions\/checkout/g) || []).length, 1);
-  assert.match(gate.body, /permissions:\n      contents: read\n      pull-requests: read\n    outputs:\n/);
+  assert.match(gate.body, /permissions:\n      contents: read\n      issues: read\n      pull-requests: read\n    outputs:\n/);
   assert.doesNotMatch(gate.body, /: write\b/);
   assert.match(gate.body, /ref: refs\/heads\/\$\{\{ github\.event\.repository\.default_branch \}\}\n          sparse-checkout: \.github\n          persist-credentials: false\n/);
   assert.deepEqual(changes.needs, ['gate']);
@@ -319,17 +319,27 @@ test('build-pr.yml gate uses authorStatus and honors build-approved only on buil
     .split('\n').map(line => line.replace(/^            /, '')).join('\n');
   const execute = new (Object.getPrototypeOf(async function () {}).constructor)('github', 'context', 'core', 'require', vouchScript);
   const autoMerge = require('../.github/scripts/auto-merge-pr.cjs');
-  const runVouch = async ({ login = 'stranger', action = 'labeled', label = { name: 'build-approved' }, current = pr, payloadPr = pr, permission, permError, pullError } = {}) => {
+  const runVouch = async ({ login = 'stranger', action = 'labeled', label = { name: 'build-approved' }, current = pr, payloadPr = pr, permission, permError, pullError, events = [], eventsError } = {}) => {
     let pullReads = 0;
     const outputs = {};
-    const github = { rest: {
-      repos: { getCollaboratorPermissionLevel: async () => {
-        if (permError) throw permError;
-        if (permission === undefined) throw Object.assign(new Error('404'), { status: 404 });
-        return { data: { permission } };
-      } },
-      pulls: { get: async () => { pullReads++; if (pullError) throw pullError; return { data: current }; } },
-    } };
+    const repo = { owner: 'omacom', repo: 'omarchy-pkgs' };
+    const github = {
+      rest: {
+        repos: { getCollaboratorPermissionLevel: async () => {
+          if (permError) throw permError;
+          if (permission === undefined) throw Object.assign(new Error('404'), { status: 404 });
+          return { data: { permission } };
+        } },
+        pulls: { get: async () => { pullReads++; if (pullError) throw pullError; return { data: current }; } },
+        issues: { listEvents() {} },
+      },
+      paginate: async (method, args) => {
+        assert.equal(method, github.rest.issues.listEvents);
+        assert.deepEqual(args, { ...repo, issue_number: payloadPr.number, per_page: 100 });
+        if (eventsError) throw eventsError;
+        return events;
+      },
+    };
     const fakeRequire = id => id === 'fs' ? { readFileSync: () => 'github:vic\n-github:mallory spam\n' } : autoMerge;
     const payload = { action, ...(label == null ? {} : { label }), pull_request: { ...payloadPr, user: { login }, labels: [] } };
     await execute(github, { repo: { owner: 'omacom', repo: 'omarchy-pkgs' }, payload },
@@ -372,7 +382,17 @@ test('build-pr.yml gate uses authorStatus and honors build-approved only on buil
     assert.equal(res.pullReads, 0, desc);
   }
 
+  assert.deepEqual((await runVouch({ events: [
+    { event: 'labeled', label: { name: 'build-approved' }, created_at: time },
+    { event: 'reopened', created_at: time },
+  ] })).outputs, { status: 'unknown', approved: false }, 'reopen after build-approved denies');
+  assert.deepEqual((await runVouch({ events: [
+    { event: 'reopened', created_at: time },
+    { event: 'labeled', label: { name: 'build-approved' }, created_at: time },
+  ] })).outputs, { status: 'unknown', approved: true }, 'same-second reopen then build-approved allows');
+
   await assert.rejects(runVouch({ pullError: Object.assign(new Error('503'), { status: 503 }) }), /503/);
+  await assert.rejects(runVouch({ eventsError: Object.assign(new Error('503'), { status: 503 }) }), /503/);
 });
 
 test('the build gate permits a missing vouch only with approval, never a denouncement or lookup failure', () => {
