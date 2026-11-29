@@ -100,7 +100,15 @@ existing=$(do_api "droplets?tag_name=omarchy-controller" | jq '.droplets | lengt
 if (( existing > 0 )); then echo "a controller droplet already exists" >&2; exit 1; fi
 
 known_hosts=$(mktemp)
-trap 'rm -f "$known_hosts"' EXIT
+droplet_id=""
+installed=0
+cleanup() {
+  rm -f "$known_hosts"
+  if [[ -n $droplet_id && $installed == 0 ]]; then
+    echo "controller droplet $droplet_id was created without /etc/omarchy-controller.env; delete it (doctl compute droplet delete $droplet_id) before rerunning create.sh, or install /etc/omarchy-controller.env and enable omarchy-*.timer manually" >&2
+  fi
+}
+trap cleanup EXIT
 
 created=$(do_api droplets -X POST --data-binary @- <<<"$body")
 droplet_id=$(jq -er '.droplet.id | select(type == "number" and . == floor and . > 0)' <<<"$created")
@@ -170,4 +178,5 @@ mv -f "$tmp" /etc/omarchy-controller.env
 for u in /etc/systemd/system/omarchy-*.timer; do
   systemctl enable --now "${u##*/}"
 done'
+installed=1
 echo "installed /etc/omarchy-controller.env on $ip"

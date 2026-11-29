@@ -372,6 +372,7 @@ class ControllerBoxTest(unittest.TestCase):
         proc = self.run_create(DO_SSH_KEYS="[123]", SSH_HOST_KEY_FAIL="1")
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("Host key verification failed", proc.stderr)
+        self.assertIn("doctl compute droplet delete 42", proc.stderr)
         self.assertEqual(len(self.ssh_invocations()), 1)
         self.assertFalse(self.installed_env.exists())
 
@@ -379,6 +380,7 @@ class ControllerBoxTest(unittest.TestCase):
         proc = self.run_create(DO_SSH_KEYS="[123]", SSH_CLOUD_INIT_FAIL="1")
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("cloud-init failed", proc.stderr)
+        self.assertIn("doctl compute droplet delete 42", proc.stderr)
         self.assertEqual(len(self.ssh_invocations()), 1)
         self.assertFalse(self.installed_env.exists())
 
