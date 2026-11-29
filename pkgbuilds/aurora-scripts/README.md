@@ -18,6 +18,10 @@ when the partition has its size free, with a tenth and 1 MiB more, and removes a
 staging copy that could not be finished. Either way the live firmware is not
 touched and the script fails.
 
+`asahi-fwupdate-unmount-on-exit.patch` unmounts the EFI system partition from
+`/run/.system-efi` on every exit. Without it the mount stays when there is no
+firmware tarball or the extraction fails.
+
 `update-m1n1-boot-ctxr.patch` changes `update-m1n1` for M4 and later Macs. Their
 aura Mach-O Stage 1 loads `m1n1/boot-ctxr.bin` into a 16 MiB slot, not
 `m1n1/boot.bin`, so the tag's `update-m1n1` rebuilt a Stage 2 those Macs never
