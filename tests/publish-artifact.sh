@@ -558,10 +558,10 @@ printf '%s\n' "$base_pkginfo" > "$desc_stage/.PKGINFO/ .PKGINFO"
 ( cd "$desc_stage" && bsdtar --zstd -cf "$bad_pkg" ".PKGINFO/ .PKGINFO" )
 expect_bad_pkginfo "nested .PKGINFO descendant refused before remote access" "$bad_pkg" "Malformed .PKGINFO"
 
-# Prove an unmodified repack passes (validating the repack helper) and keeps all
-# metadata and UTF-8 paths intact in the generated database desc entry, and real
+# Prove a repack without xdata or a trailing newline passes (matching repo-add)
+# and keeps all metadata and UTF-8 paths intact in the database, and real
 # makepkg E1 passes too.
-printf '%s\n' "$base_pkginfo" | repack_pkginfo "$bad_pkg"
+printf '%s' "$(grep -v '^xdata = ' <<<"$base_pkginfo")" | repack_pkginfo "$bad_pkg"
 if LC_ALL=C.UTF-8 pub "$bad_pkg" && [[ "$(entries)" == "alpha-1.0-3/ beta-1.0-1/ delta-1.0-1/ epsilon-1.0-1/ " ]]; then
   eps_desc=$(tar -xO --zstd -f "$REMOTE/edge/x86_64/omarchy.db.tar.zst" epsilon-1.0-1/desc)
   eps_files=$(LC_ALL=C.UTF-8 tar -xO --zstd -f "$REMOTE/edge/x86_64/omarchy.files.tar.zst" epsilon-1.0-1/files)
@@ -572,6 +572,7 @@ if LC_ALL=C.UTF-8 pub "$bad_pkg" && [[ "$(entries)" == "alpha-1.0-3/ beta-1.0-1/
     && grep -qF 'bash>=5.0' <<<"$eps_desc" \
     && grep -qF 'jq: json helper' <<<"$eps_desc" \
     && grep -qF 'epsilon-virtual=1.0' <<<"$eps_desc" \
+    && grep -qF 'shunit2' <<<"$eps_desc" \
     && grep -Fxq "usr/share/$(printf '%0100d-café' 0)" <<<"$eps_files" \
     && LC_ALL=C.UTF-8 pub "$E1" && grep -qF 'nothing published' "$T/out"; then
     pass "valid .PKGINFO with all makepkg fields and UTF-8 accepted"
