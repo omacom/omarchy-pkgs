@@ -197,6 +197,16 @@ class SteamLauncherTests(unittest.TestCase):
         records, _ = self.run_launcher_result()
         self.assertIsNone(records[-1]['graphics_provider'])
 
+    def test_force_muvm_zero_still_prefers_native_user4k_steam(self):
+        self.env['TEST_USERPAGES_RC'] = '0'
+        self.env['OMARCHY_STEAM_FORCE_MUVM'] = '0'
+        records, stderr = self.run_launcher_result('steam://open/main')
+        self.assertEqual([r['argv'] for r in records], [
+            ['userpages', '4k', 'steam', 'steam://open/main'],
+            ['steam', 'steam://open/main'],
+        ])
+        self.assertEqual(stderr, '')
+
     def test_force_muvm_override_selects_legacy_path_even_when_user4k_active(self):
         self.env['TEST_USERPAGES_RC'] = '0'
         self.env['OMARCHY_STEAM_FORCE_MUVM'] = '1'
@@ -329,7 +339,7 @@ class SteamLauncherTests(unittest.TestCase):
                 records, stderr = self.run_launcher_result('arg with spaces', expected=23)
                 self.assertEqual([r['argv'] for r in records], [['steam', 'arg with spaces']])
                 self.assertEqual(records[0]['graphics_provider'], str(self.provider))
-                self.assertEqual(stderr, '')
+                self.assertIn('4 KiB user pages are unavailable', stderr)
                 self.assertFalse(self.desktop.exists())
                 self.calls_path.unlink()
                 self.mock(missing)
