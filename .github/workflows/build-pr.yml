@@ -44,7 +44,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
+      actions: read
       contents: read
+      issues: read
       pull-requests: read
     outputs:
       trusted: ${{ steps.gate.outputs.trusted }}
@@ -70,15 +72,60 @@ jobs:
               vouched: readFileSync('.github/VOUCHED.td', 'utf8'),
             });
             core.setOutput('status', status);
+            const reopenedAfter = (events, since) => {
+              if (!Number.isFinite(since)) return true;
+              let invalid = false;
+              for (const e of events) {
+                const at = Date.parse(e.created_at);
+                if (e.event === 'reopened' && at >= since) invalid = true;
+                else if (e.event === 'labeled' && e.label?.name === 'build-approved' && at >= since) invalid = false;
+              }
+              return invalid;
+            };
             let approved = false;
-            if (status === 'unknown' && context.payload.action === 'labeled' &&
-                context.payload.label?.name === 'build-approved') {
+            if (status === 'unknown' && context.payload.action === 'labeled') {
               const expected = context.payload.pull_request;
               const { data: pr } = await github.rest.pulls.get({
                 ...context.repo, pull_number: expected.number,
               });
-              approved = pr.state === 'open' && pr.head.sha === expected.head.sha &&
+              const live = pr.state === 'open' && pr.head.sha === expected.head.sha &&
                 pr.labels.some(label => label.name === 'build-approved');
+              if (live && context.payload.label?.name === 'build-approved') {
+                const events = await github.paginate(github.rest.issues.listEvents, {
+                  ...context.repo, issue_number: expected.number, per_page: 100,
+                });
+                approved = !reopenedAfter(events, Date.parse(expected.updated_at));
+              } else if (live) {
+                // Preserve required `result` on the latest check suite when another
+                // label is added after this exact head already passed build-pr.yml.
+                // Skip unstarted/evicted runs, require the newest started run to
+                // have passed `result`, and deny if a reopen invalidated it.
+                const runs = (await github.paginate(github.rest.actions.listWorkflowRuns, {
+                  ...context.repo, workflow_id: 'build-pr.yml',
+                  event: 'pull_request', head_sha: expected.head.sha, per_page: 100,
+                })).filter(run =>
+                  run.id < context.runId && run.head_sha === expected.head.sha &&
+                  !['queued', 'pending'].includes(run.status) && run.conclusion !== 'action_required' &&
+                  expected.head.repo?.id != null && run.head_repository?.id === expected.head.repo.id &&
+                  run.head_branch === expected.head.ref &&
+                  (!run.pull_requests?.length || run.pull_requests.some(p => p.number === expected.number))
+                ).sort((a, b) => b.id - a.id);
+                for (const run of runs) {
+                  const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
+                    ...context.repo, run_id: run.id, per_page: 100,
+                  });
+                  if (!jobs.length && run.conclusion === 'cancelled') continue;
+                  const passed = run.status === 'completed' && run.conclusion === 'success' &&
+                    jobs.some(job => job.name === 'result' && job.conclusion === 'success');
+                  if (passed) {
+                    const events = await github.paginate(github.rest.issues.listEvents, {
+                      ...context.repo, issue_number: expected.number, per_page: 100,
+                    });
+                    approved = !reopenedAfter(events, Date.parse(run.created_at));
+                  }
+                  break;
+                }
+              }
             }
             core.setOutput('approved', approved);
       - id: gate
