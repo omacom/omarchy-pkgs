@@ -3,6 +3,7 @@
 import argparse
 import json
 from pathlib import Path, PurePosixPath
+import re
 import stat
 import struct
 import sys
@@ -118,10 +119,18 @@ def check_lib64(payload):
 def check_icd(payload, arch, libdir, elf_class, machine):
     name = f'usr/share/vulkan/icd.d/asahi_icd.{arch}.json'
     data = payload.json(name)
-    icd = data.get('ICD') if isinstance(data, dict) else None
+    if not isinstance(data, dict):
+        raise ValueError(f'{name}: root JSON value must be an object')
+    ffv = data.get('file_format_version')
+    if not isinstance(ffv, str) or not re.fullmatch(r'\d+\.\d+\.\d+', ffv):
+        raise ValueError(f'{name}: file_format_version must be an X.Y.Z version string')
+    icd = data.get('ICD')
     expected = f'/usr/{libdir}/libvulkan_asahi.so'
     if not isinstance(icd, dict) or icd.get('library_path') != expected:
         raise ValueError(f'{name}: ICD.library_path must be {expected!r}')
+    api = icd.get('api_version')
+    if not isinstance(api, str) or not re.fullmatch(r'\d+\.\d+\.\d+', api):
+        raise ValueError(f'{name}: ICD.api_version must be an X.Y.Z version string')
     payload.elf(expected, elf_class, machine)
 
 

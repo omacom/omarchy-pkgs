@@ -416,18 +416,15 @@ class EdgeMetadataTests(unittest.TestCase):
         guest = srcinfo('mesa-aurora-fex-guest')['mesa-aurora-fex-guest']
         self.assertEqual(guest['epoch'], mesa['epoch'])
         self.assertEqual(guest['pkgver'], mesa['pkgver'])
-        self.assertEqual(guest['pkgrel'], mesa['pkgrel'])
         self.assertEqual(guest['url'], mesa['url'])
-        self.assertEqual(guest['arch'], ['any'])
+        self.assertEqual(guest['arch'], ['aarch64'])
         self.assertEqual(guest['groups'], ['omarchy-platform-apple-silicon'])
-        mesa_recipe = (ROOT / 'pkgbuilds' / 'mesa-aurora' / 'PKGBUILD').read_text()
-        guest_recipe = (ROOT / 'pkgbuilds' / 'mesa-aurora-fex-guest' / 'PKGBUILD').read_text()
-        mesa_commit = next(line.split('=', 1)[1] for line in mesa_recipe.splitlines()
-                           if line.startswith('_commit='))
-        guest_commit = next(line.split('=', 1)[1] for line in guest_recipe.splitlines()
-                            if line.startswith('_commit='))
-        self.assertEqual(guest_commit, mesa_commit)
-        exact = f"{mesa['epoch'][0]}:{mesa['pkgver'][0]}-{mesa['pkgrel'][0]}"
+        mesa_git = next(s for s in mesa['source'] if '#commit=' in s)
+        guest_git = next(s for s in guest['source'] if '#commit=' in s)
+        self.assertEqual(guest_git.split('#commit=', 1)[1], mesa_git.split('#commit=', 1)[1])
+        # Pin epoch:pkgver without -pkgrel so host-only rebuild_on pkgrel bumps
+        # of mesa-aurora do not break pacman -Syu for Steam users.
+        exact = f"{mesa['epoch'][0]}:{mesa['pkgver'][0]}"
         self.assertEqual(guest['depends'], [f'mesa-aurora={exact}', f'vulkan-aurora={exact}', 'util-linux'])
         build_dependencies = subprocess.check_output(
             ['bash', '-c', 'source "$1"; printf "%s\\n" "${depends[@]}"',

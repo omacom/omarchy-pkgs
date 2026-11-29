@@ -44,7 +44,13 @@ class FinishedPayloadTests(unittest.TestCase):
                 self.write(f'usr/{libdir}/{name}', elf(elf_class, machine))
             (self.layer / f'usr/{libdir}/libEGL_mesa.so.0').symlink_to('libEGL_mesa.so.0.0.0')
             self.write(f'usr/share/vulkan/icd.d/asahi_icd.{icd_arch}.json',
-                       json.dumps({'ICD': {'library_path': f'/usr/{libdir}/libvulkan_asahi.so'}}))
+                       json.dumps({
+                           'file_format_version': '1.0.0',
+                           'ICD': {
+                               'api_version': '1.4.363',
+                               'library_path': f'/usr/{libdir}/libvulkan_asahi.so',
+                           },
+                       }))
         self.provider = {'graphics_provider_v0': {'root': './', 'architectures': architectures}}
         self.write('graphics_provider.json', json.dumps(self.provider))
 
@@ -86,7 +92,10 @@ class FinishedPayloadTests(unittest.TestCase):
         (self.layer / 'graphics_provider.json').unlink()
         for arch, libdir in (('x86_64', 'lib64'), ('i686', 'lib')):
             self.write(f'usr/share/vulkan/icd.d/asahi_icd.{arch}.json',
-                       json.dumps({'ICD': {'library_path': f'/usr/{libdir}/libvulkan_asahi.so'}}))
+                       json.dumps({
+                           'file_format_version': '1.0.0',
+                           'ICD': {'api_version': '1.4.363', 'library_path': f'/usr/{libdir}/libvulkan_asahi.so'},
+                       }))
         errors = self.errors()
         for message in ('usr/lib64: real path shadows', 'graphics_provider.json: missing',
                         'ELF64', 'usr/lib32', 'ICD.library_path'):
@@ -234,6 +243,17 @@ class FinishedPayloadTests(unittest.TestCase):
         result, _, err = self.cli('--package-root', self.package)
         self.assertEqual(result, 1)
         self.assertIn('must not be redirected', err)
+
+    def test_icd_requires_file_format_version_and_api_version(self):
+        for name, payload, expected in (
+            ('missing file_format_version', {'ICD': {'api_version': '1.4.363', 'library_path': '/usr/lib/libvulkan_asahi.so'}}, 'file_format_version'),
+            ('bad file_format_version', {'file_format_version': '1.0', 'ICD': {'api_version': '1.4.363', 'library_path': '/usr/lib/libvulkan_asahi.so'}}, 'file_format_version'),
+            ('missing api_version', {'file_format_version': '1.0.0', 'ICD': {'library_path': '/usr/lib/libvulkan_asahi.so'}}, 'ICD.api_version'),
+            ('bad api_version', {'file_format_version': '1.0.0', 'ICD': {'api_version': 'invalid', 'library_path': '/usr/lib/libvulkan_asahi.so'}}, 'ICD.api_version'),
+        ):
+            with self.subTest(case=name):
+                self.write('usr/share/vulkan/icd.d/asahi_icd.x86_64.json', json.dumps(payload))
+                self.assertIn(expected, self.errors())
 
     def test_check_does_not_modify_payload(self):
         def snapshot():
