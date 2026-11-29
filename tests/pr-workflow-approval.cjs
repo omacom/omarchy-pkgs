@@ -1,5 +1,5 @@
 const assert = require('node:assert/strict');
-const { readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync } = require('node:fs');
+const { readdirSync, readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync } = require('node:fs');
 const { join } = require('node:path');
 const { tmpdir } = require('node:os');
 const { test } = require('node:test');
@@ -229,11 +229,8 @@ test('API failure is reported rather than silently treated as approval', async (
   assert.deepEqual(state.approved, []);
 });
 
-// Execute the actual build workflow's approval script and shell gate. This
-// covers the stale event payload that originally accompanied held PR runs.
+// Execute the actual build workflow's vouch/approval script and shell gate.
 const workflow = readFileSync(join(__dirname, '../.github/workflows/build-pr.yml'), 'utf8');
-const approvalScript = workflow.match(/- id: approval[\s\S]*?script: \|\n([\s\S]*?)(?=      - id: gate)/)[1]
-  .split('\n').map(line => line.replace(/^            /, '')).join('\n');
 const gateScript = workflow.match(/          case "\$STATUS" in[\s\S]*?          esac/)[0] + '\nprintf "%s" "$trusted"';
 
 function parseWorkflowJobs(text) {
@@ -266,6 +263,19 @@ function parseWorkflowJobs(text) {
 }
 
 test('build-pr.yml runs gate before planning and package build jobs', () => {
+  const scanDir = dir => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) scanDir(full);
+      else if (/\.ya?ml$/.test(entry.name)) {
+        const uses = readFileSync(full, 'utf8').split('\n').filter(l => /^\s*(?:-\s*)?uses:/.test(l)).join('\n');
+        assert.doesNotMatch(uses, /mitchellh\/vouch|hustcer\/setup-nu/, full);
+      }
+    }
+  };
+  scanDir(join(__dirname, '../.github/workflows'));
+  scanDir(join(__dirname, '../.github/actions'));
+
   const jobs = parseWorkflowJobs(workflow);
   const gate = jobs.get('gate');
   const changes = jobs.get('changes');
@@ -273,8 +283,18 @@ test('build-pr.yml runs gate before planning and package build jobs', () => {
   const result = jobs.get('result');
 
   assert.ok(gate && changes && build && result);
-  const checkoutOrPlan = /actions\/checkout|git\s+(?:fetch|checkout)\b|pkgbuilds\/|bin\/build-matrix|bin\/build\b/;
-  assert.doesNotMatch(gate.body, checkoutOrPlan);
+  const prCodeOrPlan = /git\s+(?:fetch|checkout)\b|pkgbuilds\/|bin\/build-matrix|bin\/build\b|head\.sha \}\}|head\.ref \}\}|refs\/pull\//;
+  assert.doesNotMatch(gate.body, prCodeOrPlan);
+  assert.equal((gate.body.match(/actions\/checkout/g) || []).length, 1, 'gate must have exactly one checkout');
+  assert.match(gate.body, /permissions:\n      contents: read\n      issues: read\n      pull-requests: read\n/);
+  assert.doesNotMatch(gate.body, /: write\b/);
+  assert.match(gate.body, /- if: github\.event_name == 'pull_request'\n        uses: actions\/checkout@[0-9a-f]{40} # v[^\n]+\n        with:\n          ref: refs\/heads\/\$\{\{ github\.event\.repository\.default_branch \}\}\n          sparse-checkout: \.github\n          persist-credentials: false\n/);
+  assert.match(gate.body, /outputs:\n      trusted: \$\{\{ steps\.gate\.outputs\.trusted \}\}\n      vouch_status: \$\{\{ steps\.vouch\.outputs\.status \}\}\n/);
+  assert.match(gate.body, /STATUS: \$\{\{ github\.event_name == 'workflow_dispatch' && 'dispatch' \|\| steps\.vouch\.outputs\.status \}\}/);
+  assert.match(gate.body, /APPROVED: \$\{\{ steps\.vouch\.outputs\.approved \|\| 'false' \}\}/);
+  assert.match(gate.body, /require\('\.\/\.github\/scripts\/auto-merge-pr\.cjs'\)/);
+  assert.match(gate.body, /require\('\.\/\.github\/scripts\/approve-pr-workflows\.cjs'\)/);
+  assert.match(gate.body, /readFileSync\('\.github\/VOUCHED\.td', 'utf8'\)/);
   assert.deepEqual(changes.needs, ['gate']);
   assert.equal(changes.condition, "needs.gate.outputs.trusted == 'true'");
   assert.deepEqual(build.needs, ['changes']);
@@ -282,6 +302,7 @@ test('build-pr.yml runs gate before planning and package build jobs', () => {
   assert.deepEqual([...result.needs].sort(), ['build', 'changes', 'gate']);
   assert.equal(result.condition, 'always()');
 
+  const checkoutOrPlan = /actions\/checkout|git\s+(?:fetch|checkout)\b|pkgbuilds\/|bin\/build-matrix|bin\/build\b/;
   const behindGate = (name, seen = new Set()) => {
     const job = !seen.has(name) && jobs.get(name);
     if (!job || /\b(?:always|failure|cancelled)\s*\(/.test(job.condition)) return false;
@@ -289,38 +310,207 @@ test('build-pr.yml runs gate before planning and package build jobs', () => {
     return name === 'changes' || job.needs.some(dep => behindGate(dep, seen));
   };
   for (const job of jobs.values()) {
-    if (checkoutOrPlan.test(job.body)) {
+    if (job.name !== 'gate' && checkoutOrPlan.test(job.body)) {
       assert.ok(behindGate(job.name), `${job.name} must run behind gate`);
     }
   }
 });
 
-test('the build reads the live label rather than its pre-label event payload', async () => {
-  const execute = new (Object.getPrototypeOf(async function () {}).constructor)('github', 'context', 'core', approvalScript);
-  for (const [current, approved] of [
-    [pr, true], [{ ...pr, labels: [] }, false],
-    [{ ...pr, head: { ...pr.head, sha: 'new-sha' } }, false],
-    [{ ...pr, state: 'closed' }, false],
-  ]) {
+test('build-pr.yml gate resolves authorStatus from default-branch VOUCHED.td and verifies synchronize/reopened approval', async () => {
+  const match = workflow.match(/      - id: vouch\n(?:        [^\n]*\n)*?        with:\n          script: \|\n([\s\S]*?)(?=      - id: gate)/);
+  assert.ok(match, 'gate vouch step must run github-script');
+  const vouchScript = match[1].split('\n').map(line => line.replace(/^            /, '')).join('\n');
+  const execute = new (Object.getPrototypeOf(async function () {}).constructor)('github', 'context', 'core', 'require', vouchScript);
+  const autoMerge = require('../.github/scripts/auto-merge-pr.cjs');
+  const approveWorkflows = require('../.github/scripts/approve-pr-workflows.cjs');
+  const vouched = 'github:vic\n-github:mallory spam\n';
+
+  const runVouch = async ({
+    login = 'stranger', action = 'labeled', current = pr, permission, permError,
+    pullError, eventPages = [[]], failEvents = false, updatedAt = '2026-11-28T10:00:00Z',
+    approveMod = approveWorkflows,
+  } = {}) => {
+    let pullReads = 0;
+    let eventReads = 0;
     const outputs = {};
-    await execute({ rest: { pulls: { get: async () => ({ data: current }) } } },
-      { repo: {}, payload: { pull_request: { ...pr, labels: [] } } },
-      { setOutput: (key, value) => { outputs[key] = value; } });
-    assert.equal(outputs.approved, approved);
+    const github = {
+      rest: {
+        repos: {
+          getCollaboratorPermissionLevel: async ({ username }) => {
+            assert.equal(username, login);
+            if (permError) throw permError;
+            if (permission === undefined) throw Object.assign(new Error('404'), { status: 404 });
+            return { data: { permission } };
+          },
+        },
+        pulls: {
+          get: async ({ pull_number }) => {
+            assert.equal(pull_number, pr.number);
+            pullReads++;
+            if (pullError) throw pullError;
+            return { data: typeof current === 'function' ? current(pullReads) : current };
+          },
+        },
+        issues: {
+          listEvents: async ({ page = 1 }) => {
+            eventReads++;
+            if (failEvents) throw Object.assign(new Error('503'), { status: 503 });
+            return { data: eventPages[page - 1] || [] };
+          },
+        },
+      },
+    };
+    const fakeRequire = id => {
+      if (id === 'fs') {
+        return {
+          readFileSync: (file, encoding) => {
+            assert.equal(file, '.github/VOUCHED.td');
+            assert.equal(encoding, 'utf8');
+            return vouched;
+          },
+        };
+      }
+      if (id === './.github/scripts/auto-merge-pr.cjs') return autoMerge;
+      if (id === './.github/scripts/approve-pr-workflows.cjs') return approveMod;
+      throw new Error(`unexpected require: ${id}`);
+    };
+    await execute(
+      github,
+      {
+        repo: { owner: 'omacom', repo: 'omarchy-pkgs' },
+        payload: { action, pull_request: { ...pr, updated_at: updatedAt, user: { login }, labels: [] } },
+      },
+      { setOutput: (key, value) => { outputs[key] = value; } },
+      fakeRequire,
+    );
+    return { outputs, pullReads, eventReads };
+  };
+
+  // Trusted, denounced, and error statuses never read build-approved.
+  for (const [desc, opts, status] of [
+    ['bot', { login: 'omarchy-pkgs-sync[bot]' }, 'bot'],
+    ['collaborator write', { login: 'wes', permission: 'write' }, 'collaborator'],
+    ['collaborator admin', { login: 'ann', permission: 'admin' }, 'collaborator'],
+    ['vouched', { login: 'vic' }, 'vouched'],
+    ['denounced', { login: 'mallory' }, 'denounced'],
+    ['non-retryable API error', { login: 'stranger', permError: Object.assign(new Error('422'), { status: 422 }) }, 'error'],
+    ['malformed permission', { login: 'stranger', permission: 'bogus' }, 'error'],
+  ]) {
+    const res = await runVouch(opts);
+    assert.deepEqual(res.outputs, { status, approved: false }, desc);
+    assert.equal(res.pullReads, 0, `${desc} should not read PR labels`);
   }
+
+  // Pre-merge default branch compatibility: older approve-pr-workflows.cjs without isBuildApproved
+  // must keep trusted authors passing and fail closed for unknown authors without throwing.
+  const preMergeModule = Object.assign(() => {}, { resetBuildApproval: approveWorkflows.resetBuildApproval });
+  const preTrusted = await runVouch({ login: 'wes', permission: 'write', approveMod: preMergeModule });
+  assert.deepEqual(preTrusted.outputs, { status: 'collaborator', approved: false });
+  const preUnknown = await runVouch({ login: 'stranger', action: 'labeled', approveMod: preMergeModule });
+  assert.deepEqual(preUnknown.outputs, { status: 'unknown', approved: false });
+
+  // Unknown authors read live PR approval on opened and labeled (ignoring stale event payload).
+  for (const action of ['opened', 'labeled']) {
+    for (const [desc, current, approved] of [
+      ['open with matching head and label', pr, true],
+      ['missing label', { ...pr, labels: [] }, false],
+      ['moved head sha', { ...pr, head: { ...pr.head, sha: 'new-sha' } }, false],
+      ['closed PR', { ...pr, state: 'closed' }, false],
+    ]) {
+      const res = await runVouch({ action, current });
+      assert.deepEqual(res.outputs, { status: 'unknown', approved }, `${action}: ${desc}`);
+      assert.equal(res.pullReads, 1, `${action}: ${desc}`);
+      assert.equal(res.eventReads, 0, `${action}: ${desc}`);
+    }
+  }
+
+  // Future unknown action fails closed without reading PR labels.
+  const futureAction = await runVouch({ action: 'edited', current: pr });
+  assert.deepEqual(futureAction.outputs, { status: 'unknown', approved: false });
+  assert.equal(futureAction.pullReads, 0);
+
+  // synchronize/reopened fail closed on stale build-approved, honor fresh reapplication,
+  // and recheck live PR state/head/label after the event scan.
+  const staleLabel = { event: 'labeled', label: { name: 'build-approved' }, created_at: '2026-11-28T09:55:00Z' };
+  const freshLabel = { event: 'labeled', label: { name: 'build-approved' }, created_at: '2026-11-28T10:00:05Z' };
+  const laterReopen = { event: 'reopened', created_at: '2026-11-28T10:00:10Z' };
+  const laterForcePush = { event: 'head_ref_force_pushed', created_at: '2026-11-28T10:00:10Z' };
+  const laterUnlabel = { event: 'unlabeled', label: { name: 'build-approved' }, created_at: '2026-11-28T10:00:10Z' };
+  const sameSecondReopen = { event: 'reopened', created_at: '2026-11-28T10:00:00Z' };
+  const sameSecondForcePush = { event: 'head_ref_force_pushed', created_at: '2026-11-28T10:00:00Z' };
+  const sameSecondLabel = { event: 'labeled', label: { name: 'build-approved' }, created_at: '2026-11-28T10:00:00Z' };
+
+  for (const action of ['synchronize', 'reopened']) {
+    const noLabel = await runVouch({ action, current: { ...pr, labels: [] } });
+    assert.deepEqual(noLabel.outputs, { status: 'unknown', approved: false }, `${action}: no live label`);
+    assert.equal(noLabel.eventReads, 0, `${action}: no live label skips listEvents`);
+
+    const stale = await runVouch({ action, eventPages: [[staleLabel]] });
+    assert.deepEqual(stale.outputs, { status: 'unknown', approved: false }, `${action}: stale label`);
+
+    const fresh = await runVouch({ action, eventPages: [[staleLabel, freshLabel]] });
+    assert.deepEqual(fresh.outputs, { status: 'unknown', approved: true }, `${action}: fresh reapproval`);
+    assert.equal(fresh.pullReads, 2, `${action}: rechecks live PR after history scan`);
+
+    const movedDuringScan = await runVouch({
+      action, eventPages: [[freshLabel]],
+      current: n => n === 1 ? pr : { ...pr, head: { ...pr.head, sha: 'moved-sha' } },
+    });
+    assert.deepEqual(movedDuringScan.outputs, { status: 'unknown', approved: false }, `${action}: head move during scan`);
+
+    for (const [why, inv] of [['reopened', laterReopen], ['force-push', laterForcePush], ['unlabeled', laterUnlabel]]) {
+      const invalidated = await runVouch({ action, eventPages: [[freshLabel, inv]] });
+      assert.deepEqual(invalidated.outputs, { status: 'unknown', approved: false }, `${action}: invalidated by ${why}`);
+    }
+  }
+  assert.deepEqual((await runVouch({ action: 'synchronize', eventPages: [[sameSecondReopen, sameSecondLabel]] })).outputs,
+    { status: 'unknown', approved: false }, 'same-second label on synchronize fails closed');
+  assert.deepEqual((await runVouch({ action: 'reopened', eventPages: [[sameSecondReopen, sameSecondLabel]] })).outputs,
+    { status: 'unknown', approved: true }, 'same-second label after reopened passes');
+  assert.deepEqual((await runVouch({ action: 'reopened', eventPages: [[sameSecondReopen, sameSecondLabel, sameSecondForcePush]] })).outputs,
+    { status: 'unknown', approved: false }, 'same-second force-push after label invalidates approval');
+  assert.deepEqual((await runVouch({ action: 'reopened', eventPages: [[sameSecondReopen, sameSecondForcePush, sameSecondLabel]] })).outputs,
+    { status: 'unknown', approved: true }, 'same-second label ordered after reopened and force-push passes');
+
+  // API errors fail closed by throwing so the gate job fails.
+  await assert.rejects(runVouch({ action: 'labeled', pullError: Object.assign(new Error('503'), { status: 503 }) }), /503/);
+  await assert.rejects(runVouch({ action: 'synchronize', failEvents: true }), /503/);
 });
 
 test('the build gate permits a missing vouch only with approval, never a denouncement or lookup failure', () => {
+  const gateStep = workflow.match(/      - id: gate\n[\s\S]*?        run: \|\n([\s\S]*?)(?=\n  changes:)/)[1]
+    .split('\n').map(line => line.replace(/^          /, '')).join('\n');
   for (const [status, approved, expected] of [
-    ['unknown', 'true', 'true'], ['unknown', 'false', 'false'],
-    ['denounced', 'true', 'false'], ['', 'true', 'false'], ['unexpected', 'true', 'false'],
+    ['unknown', 'true', 'true'], ['unknown', 'false', 'false'], ['unknown', 'bogus', 'false'],
+    ['denounced', 'true', 'false'], ['error', 'true', 'false'], ['error', 'false', 'false'],
+    ['', 'true', 'false'], ['unexpected', 'true', 'false'],
     ['vouched', 'false', 'true'], ['collaborator', 'false', 'true'],
     ['bot', 'false', 'true'], ['dispatch', 'false', 'true'],
   ]) {
     assert.equal(execFileSync('bash', ['-c', gateScript], {
       env: { ...process.env, STATUS: status, APPROVED: approved }, encoding: 'utf8',
-    }), expected);
+    }), expected, `${status}/${approved}`);
   }
+  const runGate = (status, approved) => {
+    const dir = mkdtempSync(join(tmpdir(), 'build-gate-'));
+    const outFile = join(dir, 'out');
+    try {
+      const res = spawnSync('bash', ['-e', '-c', gateStep], {
+        env: { ...process.env, STATUS: status, AUTHOR: 'stranger', APPROVED: approved, GITHUB_OUTPUT: outFile },
+        encoding: 'utf8',
+      });
+      assert.equal(res.status, 0, res.stderr);
+      return { stdout: res.stdout, output: readFileSync(outFile, 'utf8').trim() };
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+  assert.match(runGate('denounced', 'true').stdout, /denounced in \.github\/VOUCHED\.td/);
+  assert.match(runGate('unknown', 'false').stdout, /apply the 'build-approved' label/);
+  const errGate = runGate('error', 'true');
+  assert.equal(errGate.output, 'trusted=false');
+  assert.match(errGate.stdout, /Author trust could not be verified \(error\)/);
+  assert.doesNotMatch(errGate.stdout, /apply the 'build-approved' label/);
 });
 
 // Exercise the actual reporting job, including its GitHub check name: a
@@ -389,6 +579,7 @@ test('trusted tooling-only PRs still satisfy the required result without a packa
 
 for (const [name, overrides] of [
   ['denounced author', { vouch: 'denounced' }],
+  ['vouch lookup error', { vouch: 'error' }],
   ['failed trust lookup', { vouch: '', gate: 'failure' }],
   ['cancelled trust lookup', { vouch: '', gate: 'cancelled' }],
   ['missing trust result', { vouch: '' }],

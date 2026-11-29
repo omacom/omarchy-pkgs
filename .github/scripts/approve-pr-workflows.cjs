@@ -92,6 +92,67 @@ async function approve({ github, context, core, vouchStatus,
   throw new Error('Timed out waiting for PR workflows. Remove and reapply build-approved to retry.');
 }
 
+// Whether build-approved was reapplied after this synchronize/reopened event
+// and not subsequently invalidated by another reopen, force-push, or removal.
+async function hasFreshBuildApproval({ github, context }) {
+  const pr = context.payload.pull_request;
+  const eventTime = Date.parse(pr.updated_at);
+  if (!Number.isFinite(eventTime)) return false;
+  let sawReopened = false;
+  let fresh = false;
+  for (let page = 1; ; page++) {
+    const { data: events } = await github.rest.issues.listEvents({
+      ...context.repo, issue_number: pr.number, per_page: 100, page,
+    });
+    for (const e of events) {
+      const at = Date.parse(e.created_at);
+      if (e.event === 'reopened' && at >= eventTime) {
+        if (context.payload.action === 'reopened') sawReopened = true;
+        fresh = false;
+      } else if (e.event === 'head_ref_force_pushed' && at >= eventTime) {
+        fresh = false;
+      } else if (e.event === 'unlabeled' && e.label?.name === 'build-approved') {
+        fresh = false;
+      } else if (e.event === 'labeled' && e.label?.name === 'build-approved' &&
+        (at > eventTime || (sawReopened && at >= eventTime))) {
+        fresh = true;
+      }
+    }
+    if (events.length < 100) break;
+  }
+  return fresh;
+}
+
+// Whether an unknown author's PR run is authorized by build-approved.
+// Checks live PR state, head SHA, and label; on synchronize/reopened also
+// requires build-approved to have been applied after the event so a non-held
+// run cannot race ahead of resetBuildApproval, while a delayed or rerun run
+// still honors a fresh reapproval.
+async function isBuildApproved({ github, context, vouchStatus }) {
+  if (vouchStatus !== 'unknown') return false;
+  const action = context.payload.action;
+  if (!['opened', 'synchronize', 'reopened', 'labeled'].includes(action)) return false;
+  const expected = context.payload.pull_request;
+
+  const liveApproved = async () => {
+    const { data: pr } = await github.rest.pulls.get({
+      ...context.repo, pull_number: expected.number,
+    });
+    // Approving or rerunning a held run keeps its original event, which may
+    // predate the label. Read the current PR state, head SHA, and label instead.
+    return pr.state === 'open' && pr.head.sha === expected.head.sha &&
+      pr.labels.some(label => label.name === 'build-approved');
+  };
+
+  if (!await liveApproved()) return false;
+  if (action === 'synchronize' || action === 'reopened') {
+    if (!await hasFreshBuildApproval({ github, context })) return false;
+    // Recheck live PR state/head/label after the paginated event scan.
+    return liveApproved();
+  }
+  return true;
+}
+
 // Clear build-approved after synchronize or reopened for authors who are not
 // collaborators, bots, or vouched, unless the label was reapplied afterward.
 async function resetBuildApproval({ github, context, core, vouchStatus }) {
@@ -100,28 +161,9 @@ async function resetBuildApproval({ github, context, core, vouchStatus }) {
     core.info(`Author ${pr.user.login} is trusted (${vouchStatus}); keeping build-approved.`);
     return;
   }
-  const eventTime = Date.parse(pr.updated_at);
-  if (vouchStatus !== 'denounced' && Number.isFinite(eventTime)) {
+  if (vouchStatus !== 'denounced') {
     try {
-      let sawReopened = false;
-      let fresh = false;
-      for (let page = 1; ; page++) {
-        const { data: events } = await github.rest.issues.listEvents({
-          ...context.repo, issue_number: pr.number, per_page: 100, page,
-        });
-        for (const e of events) {
-          const at = Date.parse(e.created_at);
-          if (context.payload.action === 'reopened' && e.event === 'reopened' && at >= eventTime) {
-            sawReopened = true;
-            fresh = false;
-          } else if (e.event === 'labeled' && e.label?.name === 'build-approved' &&
-            (at > eventTime || (sawReopened && at >= eventTime))) {
-            fresh = true;
-          }
-        }
-        if (events.length < 100) break;
-      }
-      if (fresh) {
+      if (await hasFreshBuildApproval({ github, context })) {
         core.info(`build-approved was reapplied after ${context.payload.action} on #${pr.number}; keeping.`);
         return;
       }
@@ -144,4 +186,5 @@ async function resetBuildApproval({ github, context, core, vouchStatus }) {
 }
 
 module.exports = approve;
+module.exports.isBuildApproved = isBuildApproved;
 module.exports.resetBuildApproval = resetBuildApproval;
