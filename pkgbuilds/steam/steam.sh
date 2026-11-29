@@ -73,7 +73,8 @@ ln -sfn "$steamroot/linuxarm64" "$HOME/.steam/sdkarm64"
 # Silicon) cannot exec it. There, ask linux-aurora for 4K user pages, which
 # the client's whole process tree inherits.
 client=("$steamroot/steamrtarm64/steam")
-if [[ $(getconf PAGESIZE) != 4096 ]]; then
+pagesize=$(getconf PAGESIZE 2>/dev/null || true)
+if [[ $pagesize =~ ^[0-9]+$ && $pagesize -ne 4096 ]]; then
   client=(/usr/lib/steam/steam-4k-pages "${client[@]}")
 fi
 

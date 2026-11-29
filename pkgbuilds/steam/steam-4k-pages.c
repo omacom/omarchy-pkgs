@@ -24,10 +24,11 @@ int main(int argc, char **argv)
 	}
 
 	if (prctl(PR_AURORA_SET_DEFAULT_PAGE_SIZE, 4096UL, 0UL, 0UL, 0UL)) {
+		int err = errno;
 		fprintf(stderr,
 			"steam: this kernel uses %ld-byte pages and cannot give Steam 4K pages (%s).\n"
-			"steam: boot linux-aurora with user4k=on, or start Steam in a VM with omarchy-launch-steam.\n",
-			sysconf(_SC_PAGESIZE), strerror(errno));
+			"steam: boot linux-aurora with user4k=on.\n",
+			sysconf(_SC_PAGESIZE), strerror(err));
 		return 1;
 	}
 
