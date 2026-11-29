@@ -38,6 +38,10 @@ def make_tarball(path: Path, marker_body: bytes) -> str:
         b'    echo "2026-11-29 00:00:00Z: Listening for Jobs"\n'
         b'    echo "after-listen-line"\n'
         b"    ;;\n"
+        b"  running-job)\n"
+        b'    echo "2026-11-29 00:00:01Z: Running job: build-package"\n'
+        b'    echo "after-running-job-line"\n'
+        b"    ;;\n"
         b"  listen-stay-alive)\n"
         b'    echo "2026-11-29 00:00:00Z: Listening for Jobs"\n'
         b'    while echo "post-listen-heartbeat"; do sleep 0.05; done\n'
@@ -216,8 +220,7 @@ def test_runcmd_bootstrap(runcmd: list[str], jit_content: str, tmp: Path) -> Non
         "#!/bin/bash\n"
         'echo "iptables:$*" >> "$RUNCMD_LOG"\n'
         'if [[ ${FAIL_CMD:-} == "iptables" ]]; then exit 1; fi\n'
-        'if [[ $* == *"-N DOCKER-USER"* && ${DOCKER_USER_EXISTS:-0} == 1 ]]; then exit 1; fi\n'
-        'if [[ $* == *"-I DOCKER-USER"* && ${FAIL_CMD:-} == "iptables-docker" ]]; then exit 1; fi\n',
+        'if [[ $* == *"-N DOCKER-USER"* && ${DOCKER_USER_EXISTS:-0} == 1 ]]; then exit 1; fi\n',
         encoding="utf-8",
     )
     (runcmd_bin / "iptables").chmod(0o755)
@@ -264,11 +267,10 @@ def test_runcmd_bootstrap(runcmd: list[str], jit_content: str, tmp: Path) -> Non
         sudo_stdin = sudo_stdin_file.read_text(encoding="utf-8") if sudo_stdin_file.exists() else ""
         return proc, log, home_runner, jit_file, sudo_stdin
 
-    want_output_rule = "iptables:-w -I OUTPUT -d 169.254.169.254/32 -m owner ! --uid-owner 0 -j REJECT\n"
     want_docker_chain = "iptables:-w -N DOCKER-USER\n"
     want_docker_rule = "iptables:-w -I DOCKER-USER -d 169.254.169.254/32 -j REJECT\n"
 
-    # Happy path with both missing and pre-existing DOCKER-USER, asserting firewall rules precede runner startup.
+    # Happy path with both missing and pre-existing DOCKER-USER, asserting container metadata rule precedes runner startup.
     for exists in (False, True):
         proc, log, home_runner, jit_file, sudo_stdin = run_runcmd(docker_user_exists=exists)
         lines = log.splitlines()
@@ -276,10 +278,8 @@ def test_runcmd_bootstrap(runcmd: list[str], jit_content: str, tmp: Path) -> Non
         require(
             proc.returncode == 0
             and "chage:-d 2026-01-01 -M -1 root\n" in log
-            and want_output_rule in log
-            and want_docker_chain in log
-            and want_docker_rule in log
-            and log.index(want_output_rule) < log.index(want_docker_chain) < log.index(want_docker_rule) < log.index("systemctl:--no-block enable --now docker\n") < log.index(sudo_line)
+            and [line for line in lines if line.startswith("iptables:")] == [want_docker_chain.strip(), want_docker_rule.strip()]
+            and log.index(want_docker_chain) < log.index(want_docker_rule) < log.index("systemctl:--no-block enable --now docker\n") < log.index(sudo_line)
             and f"chown:-R runner:runner {home_runner}\n" in log
             and "jit_file_still_present" not in log
             and not jit_file.exists()
@@ -307,7 +307,6 @@ def test_runcmd_bootstrap(runcmd: list[str], jit_content: str, tmp: Path) -> Non
     # Fatal bootstrap failures stop before later commands and exit non-zero so cloud-init records them before power_state.
     for fail_cmd, skipped in (
         ("iptables", ("systemctl:", "chown:", "sudo:")),
-        ("iptables-docker", ("systemctl:", "chown:", "sudo:")),
         ("systemctl", ("chown:", "sudo:")),
         ("chown", ("sudo:",)),
         ("sudo", ()),
@@ -610,30 +609,34 @@ def main(argv) -> int:
         )
 
         # 3. Valid tarball verifies exact curl flags, checksum, extraction, docker readiness, env JIT handoff,
-        #    and deadline disarm ONLY after run.sh logs "Listening for Jobs" (with subsequent output forwarded).
+        #    and deadline disarm ONLY after run.sh logs "Listening for Jobs" or "Running job:" (with subsequent output forwarded).
         fixture_start = rendered_start.replace(f"RUNNER_SHA256={pinned_sha}", f"RUNNER_SHA256={good_sha}", 1)
-        proc, log, curl_args, marker, tarball_left = run_start(fixture_start, good_tar)
         want_run_args = "run-args:\n"
         want_run_env = f"run-env-jit:{jit_value}\n"
         want_disarm = "sudo:systemctl stop runner-bootstrap-deadline.timer\n"
-        require(
-            proc.returncode == 0
-            and marker
-            and not tarball_left
-            and curl_args == want_curl_args
-            and log.count("timeout:-k 1 3 docker info\n") == 1
-            and log.count("docker:info\n") == 1
-            and "sleep:" not in log
-            and "tar:" in log
-            and want_run_args in log
-            and want_run_env in log
-            and want_disarm in log
-            and log.index("docker:info\n") < log.index(want_run_args) < log.index(want_disarm)
-            and "2026-11-29 00:00:00Z: Listening for Jobs\n" in proc.stdout
-            and "after-listen-line\n" in proc.stdout
-            and "poweroff" not in log,
-            f"valid tarball failed: rc={proc.returncode} marker={marker} left={tarball_left} curl={curl_args!r} log={log!r} out={proc.stdout!r} err={proc.stderr!r}",
-        )
+        for run_mode, trigger_line, trailing_line in (
+            ("listen", "2026-11-29 00:00:00Z: Listening for Jobs\n", "after-listen-line\n"),
+            ("running-job", "2026-11-29 00:00:01Z: Running job: build-package\n", "after-running-job-line\n"),
+        ):
+            proc, log, curl_args, marker, tarball_left = run_start(fixture_start, good_tar, run_mode=run_mode)
+            require(
+                proc.returncode == 0
+                and marker
+                and not tarball_left
+                and curl_args == want_curl_args
+                and log.count("timeout:-k 1 3 docker info\n") == 1
+                and log.count("docker:info\n") == 1
+                and "sleep:" not in log
+                and "tar:" in log
+                and want_run_args in log
+                and want_run_env in log
+                and want_disarm in log
+                and log.index("docker:info\n") < log.index(want_run_args) < log.index(want_disarm)
+                and trigger_line in proc.stdout
+                and trailing_line in proc.stdout
+                and "poweroff" not in log,
+                f"valid tarball ({run_mode}) failed: rc={proc.returncode} marker={marker} left={tarball_left} curl={curl_args!r} log={log!r} out={proc.stdout!r} err={proc.stderr!r}",
+            )
         test_real_curl_retries(curl_args, want_url, good_tar, tmp)
 
         # 4. Failed download exits non-zero before checksum verification, tar, docker, or run.
@@ -698,7 +701,7 @@ def main(argv) -> int:
             f"disarm failure test failed: rc={proc.returncode} log={log!r}",
         )
 
-    print("PASS: rendered cloud-init verifies JIT handoff, metadata firewall rules, curl retries, tarball SHA-256, docker readiness, and power_state shutdown")
+    print("PASS: rendered cloud-init verifies JIT handoff, metadata firewall rule, curl retries, tarball SHA-256, docker readiness, and power_state shutdown")
     return 0
 
 
