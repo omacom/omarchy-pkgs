@@ -44,10 +44,12 @@ pass "chromium builds on the large droplet pool for both architectures, and only
 
 [[ $(package_build_host chromium aarch64) == x86_64 ]] || fail "chromium for aarch64 builds on $(package_build_host chromium aarch64)"
 [[ $(package_build_host chromium x86_64) == x86_64 ]] || fail "chromium for x86_64 builds on $(package_build_host chromium x86_64)"
+[[ $(package_build_host mesa-aurora-fex-guest aarch64) == x86_64 ]] || fail "mesa-aurora-fex-guest for aarch64 builds on $(package_build_host mesa-aurora-fex-guest aarch64)"
+check "$DROPLET" mesa-aurora-fex-guest aarch64
 for package in omarchy-settings hyprland linux-aurora chromium-widevine; do
   [[ $(package_build_host "$package" aarch64) == aarch64 ]] || fail "$package for aarch64 builds on $(package_build_host "$package" aarch64)"
 done
-pass "only chromium cross-compiles: its aarch64 build runs on an x86_64 builder"
+pass "only chromium and mesa-aurora-fex-guest cross-compile: their aarch64 builds run on x86_64 builders"
 
 for package in omarchy-settings gliff hyprland nvidia-open-dkms alinux; do
   check "$GITHUB_ARM" "$package" aarch64
