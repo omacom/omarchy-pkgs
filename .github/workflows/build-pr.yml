@@ -20,32 +20,31 @@ on:
         description: "Space-separated package directories to build"
         required: true
 
-# A new push normally cancels the PR's in-flight build. The bots' branches
-# (auto/sync-* and auto/track-branches-*) are the exception: they are
-# force-pushed with fresh upstream releases several times a day, which kept
-# cancelling multi-hour aarch64 builds before they could finish. There the
-# newest run waits instead (GitHub keeps at most one pending run per group,
-# replacing older pending ones), and when it starts it reuses every artifact
-# the finished build uploaded, so only packages whose tree changed are built
-# again. The tracker labels the PR it opens, so a new tracker PR starts two
-# runs at once; cancelling the first left a red `result` on the PR (#901).
+# A new push normally cancels the PR's in-flight build. Two exceptions wait
+# instead (GitHub keeps at most one pending run per group, replacing older
+# pending ones): the bots' branches (auto/sync-* and auto/track-branches-*)
+# are force-pushed with fresh upstream releases several times a day, which
+# kept cancelling multi-hour aarch64 builds before they could finish (and a
+# new tracker PR labels itself on open, #901); and unrelated labeled events
+# (anything other than build-approved) queue behind an active build rather
+# than cancelling it, so trusted PRs still report `result` while reusing
+# finished artifacts and unknown PRs do not have an approved build killed.
 concurrency:
   group: build-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ !(github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'auto/sync-') || startsWith(github.head_ref, 'auto/track-branches'))) }}
+  cancel-in-progress: ${{ !(github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'auto/sync-') || startsWith(github.head_ref, 'auto/track-branches'))) && !(github.event.action == 'labeled' && github.event.label.name != 'build-approved') }}
 
 jobs:
   # Builds cost real machines, so they run only for trusted authors:
   # collaborators, anyone in .github/VOUCHED.td (read from the default
-  # branch, so a PR cannot vouch for itself), or a PR a maintainer has
-  # labelled "build-approved" (cleared on synchronize/reopened for unknown
-  # authors). Untrusted PRs stop here while the required `result` stays
-  # pending until a maintainer approves.
+  # branch, so a PR cannot vouch for itself), or an unknown author's PR
+  # triggered by applying the "build-approved" label (cleared on
+  # synchronize/reopened). Untrusted PRs stop here while the required
+  # `result` stays pending until a maintainer approves.
   gate:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
-      issues: read
       pull-requests: read
     outputs:
       trusted: ${{ steps.gate.outputs.trusted }}
@@ -66,17 +65,22 @@ jobs:
           script: |
             const { readFileSync } = require('fs');
             const { authorStatus } = require('./.github/scripts/auto-merge-pr.cjs');
-            const { isBuildApproved } = require('./.github/scripts/approve-pr-workflows.cjs');
             const status = await authorStatus({
               github, context, login: context.payload.pull_request.user.login,
               vouched: readFileSync('.github/VOUCHED.td', 'utf8'),
             });
             core.setOutput('status', status);
-            // Only unknown authors need build-approved; guard keeps trusted PRs
-            // working against an older default branch that lacks isBuildApproved.
-            core.setOutput('approved', status === 'unknown' && typeof isBuildApproved === 'function'
-              ? await isBuildApproved({ github, context, vouchStatus: status })
-              : false);
+            let approved = false;
+            if (status === 'unknown' && context.payload.action === 'labeled' &&
+                context.payload.label?.name === 'build-approved') {
+              const expected = context.payload.pull_request;
+              const { data: pr } = await github.rest.pulls.get({
+                ...context.repo, pull_number: expected.number,
+              });
+              approved = pr.state === 'open' && pr.head.sha === expected.head.sha &&
+                pr.labels.some(label => label.name === 'build-approved');
+            }
+            core.setOutput('approved', approved);
       - id: gate
         env:
           STATUS: ${{ github.event_name == 'workflow_dispatch' && 'dispatch' || steps.vouch.outputs.status }}

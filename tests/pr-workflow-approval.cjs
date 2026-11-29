@@ -59,7 +59,7 @@ function fixture(initial = [run(1, TESTS, { created_at: earlier }), run(2, BUILD
     },
   };
   const invoke = overrides => approve({
-    github, context: { repo, payload: { action: 'labeled', pull_request: clone(pr) } },
+    github, context: { repo, payload: { action: 'labeled', label: { name: 'build-approved' }, pull_request: clone(pr) } },
     core: { info() {} }, vouchStatus: 'unknown', attempts: 6,
     sleep: async () => {
       state.tick++;
@@ -195,6 +195,53 @@ test('a lone build left pending behind an older in-flight build does not hold ba
   assert.deepEqual(state.transitions, []);
 });
 
+test('a preceding build queued as pending behind an active build does not stall newer build approval', async () => {
+  const { state, invoke } = fixture([
+    run(1, BUILD, { created_at: earlier, status: 'in_progress', conclusion: null }),
+    run(2, TESTS, { created_at: earlier, conclusion: 'success' }),
+    run(3, BUILD, { created_at: earlier }),
+    run(4, BUILD),
+  ], {
+    onSleep(state) {
+      const r3 = state.runs.find(r => r.id === 3);
+      if (r3.status === 'queued') r3.status = 'pending';
+    },
+    queueUntil: Infinity,
+  });
+  await invoke({ vouchStatus: 'vouched' });
+  assert.deepEqual(state.approved, [3, 4]);
+});
+
+test("an unknown author's approving build must start before a newer unrelated-label build is released", async () => {
+  const { state, invoke } = fixture([
+    run(1, BUILD, { created_at: earlier }),
+    run(2, TESTS, { created_at: earlier, conclusion: 'success' }),
+    run(3, BUILD),
+    run(4, BUILD),
+  ], {
+    onSleep(state) {
+      const r3 = state.runs.find(r => r.id === 3);
+      if (state.approved.includes(3)) r3.status = state.tick < 4 ? 'pending' : 'in_progress';
+    },
+    onApprove(state, id) {
+      if (id === 4) assert.equal(state.runs.find(r => r.id === 3).status, 'in_progress');
+    },
+  });
+  await invoke();
+  assert.deepEqual(state.approved, [1, 3, 4]);
+});
+
+test('unrelated label skips workflow approval for unknown authors while releasing vouched authors', async () => {
+  const payload = { action: 'labeled', label: { name: 'needs-review' }, pull_request: clone(pr) };
+  const unknown = fixture([run(1, TESTS), run(2, BUILD)]);
+  await unknown.invoke({ vouchStatus: 'unknown', context: { repo: { owner: 'omacom', repo: 'omarchy-pkgs' }, payload } });
+  assert.deepEqual(unknown.state.approved, []);
+
+  const vouched = fixture([run(1, TESTS), run(2, BUILD)]);
+  await vouched.invoke({ vouchStatus: 'vouched', context: { repo: { owner: 'omacom', repo: 'omarchy-pkgs' }, payload } });
+  assert.deepEqual(vouched.state.approved, [1, 2]);
+});
+
 test('reopening a labeled PR waits for its new tests for a vouched author, and skips unknown authors', async () => {
   const { state, invoke } = fixture([
     run(1, TESTS, { created_at: earlier, conclusion: 'success' }), run(2, BUILD),
@@ -262,7 +309,7 @@ function parseWorkflowJobs(text) {
   }));
 }
 
-test('build-pr.yml runs gate before planning and package build jobs', () => {
+test('no workflow or action uses mitchellh/vouch or setup-nu', () => {
   const scanDir = dir => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       const full = join(dir, entry.name);
@@ -275,7 +322,9 @@ test('build-pr.yml runs gate before planning and package build jobs', () => {
   };
   scanDir(join(__dirname, '../.github/workflows'));
   scanDir(join(__dirname, '../.github/actions'));
+});
 
+test('build-pr.yml runs gate before planning and package build jobs', () => {
   const jobs = parseWorkflowJobs(workflow);
   const gate = jobs.get('gate');
   const changes = jobs.get('changes');
@@ -286,15 +335,12 @@ test('build-pr.yml runs gate before planning and package build jobs', () => {
   const prCodeOrPlan = /git\s+(?:fetch|checkout)\b|pkgbuilds\/|bin\/build-matrix|bin\/build\b|head\.sha \}\}|head\.ref \}\}|refs\/pull\//;
   assert.doesNotMatch(gate.body, prCodeOrPlan);
   assert.equal((gate.body.match(/actions\/checkout/g) || []).length, 1, 'gate must have exactly one checkout');
-  assert.match(gate.body, /permissions:\n      contents: read\n      issues: read\n      pull-requests: read\n/);
+  assert.match(gate.body, /permissions:\n      contents: read\n      pull-requests: read\n    outputs:\n/);
   assert.doesNotMatch(gate.body, /: write\b/);
   assert.match(gate.body, /- if: github\.event_name == 'pull_request'\n        uses: actions\/checkout@[0-9a-f]{40} # v[^\n]+\n        with:\n          ref: refs\/heads\/\$\{\{ github\.event\.repository\.default_branch \}\}\n          sparse-checkout: \.github\n          persist-credentials: false\n/);
   assert.match(gate.body, /outputs:\n      trusted: \$\{\{ steps\.gate\.outputs\.trusted \}\}\n      vouch_status: \$\{\{ steps\.vouch\.outputs\.status \}\}\n/);
   assert.match(gate.body, /STATUS: \$\{\{ github\.event_name == 'workflow_dispatch' && 'dispatch' \|\| steps\.vouch\.outputs\.status \}\}/);
   assert.match(gate.body, /APPROVED: \$\{\{ steps\.vouch\.outputs\.approved \|\| 'false' \}\}/);
-  assert.match(gate.body, /require\('\.\/\.github\/scripts\/auto-merge-pr\.cjs'\)/);
-  assert.match(gate.body, /require\('\.\/\.github\/scripts\/approve-pr-workflows\.cjs'\)/);
-  assert.match(gate.body, /readFileSync\('\.github\/VOUCHED\.td', 'utf8'\)/);
   assert.deepEqual(changes.needs, ['gate']);
   assert.equal(changes.condition, "needs.gate.outputs.trusted == 'true'");
   assert.deepEqual(build.needs, ['changes']);
@@ -316,22 +362,19 @@ test('build-pr.yml runs gate before planning and package build jobs', () => {
   }
 });
 
-test('build-pr.yml gate resolves authorStatus from default-branch VOUCHED.td and verifies synchronize/reopened approval', async () => {
+test('build-pr.yml gate resolves authorStatus from default-branch VOUCHED.td and only honors build-approved labeled events', async () => {
   const match = workflow.match(/      - id: vouch\n(?:        [^\n]*\n)*?        with:\n          script: \|\n([\s\S]*?)(?=      - id: gate)/);
   assert.ok(match, 'gate vouch step must run github-script');
   const vouchScript = match[1].split('\n').map(line => line.replace(/^            /, '')).join('\n');
   const execute = new (Object.getPrototypeOf(async function () {}).constructor)('github', 'context', 'core', 'require', vouchScript);
   const autoMerge = require('../.github/scripts/auto-merge-pr.cjs');
-  const approveWorkflows = require('../.github/scripts/approve-pr-workflows.cjs');
   const vouched = 'github:vic\n-github:mallory spam\n';
 
   const runVouch = async ({
-    login = 'stranger', action = 'labeled', current = pr, permission, permError,
-    pullError, eventPages = [[]], failEvents = false, updatedAt = '2026-11-28T10:00:00Z',
-    approveMod = approveWorkflows,
+    login = 'stranger', action = 'labeled', label = { name: 'build-approved' },
+    current = pr, payloadPr = pr, permission, permError, pullError,
   } = {}) => {
     let pullReads = 0;
-    let eventReads = 0;
     const outputs = {};
     const github = {
       rest: {
@@ -345,17 +388,10 @@ test('build-pr.yml gate resolves authorStatus from default-branch VOUCHED.td and
         },
         pulls: {
           get: async ({ pull_number }) => {
-            assert.equal(pull_number, pr.number);
+            assert.equal(pull_number, payloadPr.number);
             pullReads++;
             if (pullError) throw pullError;
-            return { data: typeof current === 'function' ? current(pullReads) : current };
-          },
-        },
-        issues: {
-          listEvents: async ({ page = 1 }) => {
-            eventReads++;
-            if (failEvents) throw Object.assign(new Error('503'), { status: 503 });
-            return { data: eventPages[page - 1] || [] };
+            return { data: current };
           },
         },
       },
@@ -371,19 +407,20 @@ test('build-pr.yml gate resolves authorStatus from default-branch VOUCHED.td and
         };
       }
       if (id === './.github/scripts/auto-merge-pr.cjs') return autoMerge;
-      if (id === './.github/scripts/approve-pr-workflows.cjs') return approveMod;
       throw new Error(`unexpected require: ${id}`);
+    };
+    const payload = {
+      action,
+      ...(label == null ? {} : { label }),
+      pull_request: { ...payloadPr, user: { login }, labels: [] },
     };
     await execute(
       github,
-      {
-        repo: { owner: 'omacom', repo: 'omarchy-pkgs' },
-        payload: { action, pull_request: { ...pr, updated_at: updatedAt, user: { login }, labels: [] } },
-      },
+      { repo: { owner: 'omacom', repo: 'omarchy-pkgs' }, payload },
       { setOutput: (key, value) => { outputs[key] = value; } },
       fakeRequire,
     );
-    return { outputs, pullReads, eventReads };
+    return { outputs, pullReads };
   };
 
   // Trusted, denounced, and error statuses never read build-approved.
@@ -401,80 +438,38 @@ test('build-pr.yml gate resolves authorStatus from default-branch VOUCHED.td and
     assert.equal(res.pullReads, 0, `${desc} should not read PR labels`);
   }
 
-  // Pre-merge default branch compatibility: older approve-pr-workflows.cjs without isBuildApproved
-  // must keep trusted authors passing and fail closed for unknown authors without throwing.
-  const preMergeModule = Object.assign(() => {}, { resetBuildApproval: approveWorkflows.resetBuildApproval });
-  const preTrusted = await runVouch({ login: 'wes', permission: 'write', approveMod: preMergeModule });
-  assert.deepEqual(preTrusted.outputs, { status: 'collaborator', approved: false });
-  const preUnknown = await runVouch({ login: 'stranger', action: 'labeled', approveMod: preMergeModule });
-  assert.deepEqual(preUnknown.outputs, { status: 'unknown', approved: false });
-
-  // Unknown authors read live PR approval on opened and labeled (ignoring stale event payload).
-  for (const action of ['opened', 'labeled']) {
-    for (const [desc, current, approved] of [
-      ['open with matching head and label', pr, true],
-      ['missing label', { ...pr, labels: [] }, false],
-      ['moved head sha', { ...pr, head: { ...pr.head, sha: 'new-sha' } }, false],
-      ['closed PR', { ...pr, state: 'closed' }, false],
-    ]) {
-      const res = await runVouch({ action, current });
-      assert.deepEqual(res.outputs, { status: 'unknown', approved }, `${action}: ${desc}`);
-      assert.equal(res.pullReads, 1, `${action}: ${desc}`);
-      assert.equal(res.eventReads, 0, `${action}: ${desc}`);
-    }
+  // Unknown authors build only on a build-approved labeled event when live PR
+  // state, head SHA, and build-approved label all still match.
+  for (const [desc, current, approved] of [
+    ['open with matching head and label', pr, true],
+    ['missing label', { ...pr, labels: [] }, false],
+    ['moved head sha', { ...pr, head: { ...pr.head, sha: 'new-sha' } }, false],
+    ['closed PR', { ...pr, state: 'closed' }, false],
+  ]) {
+    const res = await runVouch({ action: 'labeled', label: { name: 'build-approved' }, current });
+    assert.deepEqual(res.outputs, { status: 'unknown', approved }, `build-approved labeled: ${desc}`);
+    assert.equal(res.pullReads, 1, `build-approved labeled: ${desc}`);
   }
 
-  // Future unknown action fails closed without reading PR labels.
-  const futureAction = await runVouch({ action: 'edited', current: pr });
-  assert.deepEqual(futureAction.outputs, { status: 'unknown', approved: false });
-  assert.equal(futureAction.pullReads, 0);
-
-  // synchronize/reopened fail closed on stale build-approved, honor fresh reapplication,
-  // and recheck live PR state/head/label after the event scan.
-  const staleLabel = { event: 'labeled', label: { name: 'build-approved' }, created_at: '2026-11-28T09:55:00Z' };
-  const freshLabel = { event: 'labeled', label: { name: 'build-approved' }, created_at: '2026-11-28T10:00:05Z' };
-  const laterReopen = { event: 'reopened', created_at: '2026-11-28T10:00:10Z' };
-  const laterForcePush = { event: 'head_ref_force_pushed', created_at: '2026-11-28T10:00:10Z' };
-  const laterUnlabel = { event: 'unlabeled', label: { name: 'build-approved' }, created_at: '2026-11-28T10:00:10Z' };
-  const sameSecondReopen = { event: 'reopened', created_at: '2026-11-28T10:00:00Z' };
-  const sameSecondForcePush = { event: 'head_ref_force_pushed', created_at: '2026-11-28T10:00:00Z' };
-  const sameSecondLabel = { event: 'labeled', label: { name: 'build-approved' }, created_at: '2026-11-28T10:00:00Z' };
-
-  for (const action of ['synchronize', 'reopened']) {
-    const noLabel = await runVouch({ action, current: { ...pr, labels: [] } });
-    assert.deepEqual(noLabel.outputs, { status: 'unknown', approved: false }, `${action}: no live label`);
-    assert.equal(noLabel.eventReads, 0, `${action}: no live label skips listEvents`);
-
-    const stale = await runVouch({ action, eventPages: [[staleLabel]] });
-    assert.deepEqual(stale.outputs, { status: 'unknown', approved: false }, `${action}: stale label`);
-
-    const fresh = await runVouch({ action, eventPages: [[staleLabel, freshLabel]] });
-    assert.deepEqual(fresh.outputs, { status: 'unknown', approved: true }, `${action}: fresh reapproval`);
-    assert.equal(fresh.pullReads, 2, `${action}: rechecks live PR after history scan`);
-
-    const movedDuringScan = await runVouch({
-      action, eventPages: [[freshLabel]],
-      current: n => n === 1 ? pr : { ...pr, head: { ...pr.head, sha: 'moved-sha' } },
-    });
-    assert.deepEqual(movedDuringScan.outputs, { status: 'unknown', approved: false }, `${action}: head move during scan`);
-
-    for (const [why, inv] of [['reopened', laterReopen], ['force-push', laterForcePush], ['unlabeled', laterUnlabel]]) {
-      const invalidated = await runVouch({ action, eventPages: [[freshLabel, inv]] });
-      assert.deepEqual(invalidated.outputs, { status: 'unknown', approved: false }, `${action}: invalidated by ${why}`);
-    }
+  // Unrelated labeled events (including on a new head while stale build-approved
+  // is still on the PR), synchronize, reopened, opened, and other actions always wait.
+  const newHeadPr = { ...pr, head: { ...pr.head, sha: 'unreviewed-sha' } };
+  for (const [desc, opts] of [
+    ['unrelated label on same head', { action: 'labeled', label: { name: 'needs-review' }, current: pr }],
+    ['unrelated label on new head with stale build-approved', { action: 'labeled', label: { name: 'needs-review' }, payloadPr: newHeadPr, current: newHeadPr }],
+    ['labeled event without label payload', { action: 'labeled', label: null, current: pr }],
+    ['synchronize with stale build-approved', { action: 'synchronize', label: null, current: pr }],
+    ['reopened with stale build-approved', { action: 'reopened', label: null, current: pr }],
+    ['opened with build-approved', { action: 'opened', label: null, current: pr }],
+    ['future unknown action', { action: 'edited', label: null, current: pr }],
+  ]) {
+    const res = await runVouch(opts);
+    assert.deepEqual(res.outputs, { status: 'unknown', approved: false }, desc);
+    assert.equal(res.pullReads, 0, `${desc} should not read PR labels`);
   }
-  assert.deepEqual((await runVouch({ action: 'synchronize', eventPages: [[sameSecondReopen, sameSecondLabel]] })).outputs,
-    { status: 'unknown', approved: false }, 'same-second label on synchronize fails closed');
-  assert.deepEqual((await runVouch({ action: 'reopened', eventPages: [[sameSecondReopen, sameSecondLabel]] })).outputs,
-    { status: 'unknown', approved: true }, 'same-second label after reopened passes');
-  assert.deepEqual((await runVouch({ action: 'reopened', eventPages: [[sameSecondReopen, sameSecondLabel, sameSecondForcePush]] })).outputs,
-    { status: 'unknown', approved: false }, 'same-second force-push after label invalidates approval');
-  assert.deepEqual((await runVouch({ action: 'reopened', eventPages: [[sameSecondReopen, sameSecondForcePush, sameSecondLabel]] })).outputs,
-    { status: 'unknown', approved: true }, 'same-second label ordered after reopened and force-push passes');
 
-  // API errors fail closed by throwing so the gate job fails.
+  // API error fails closed by throwing so the gate job fails.
   await assert.rejects(runVouch({ action: 'labeled', pullError: Object.assign(new Error('503'), { status: 503 }) }), /503/);
-  await assert.rejects(runVouch({ action: 'synchronize', failEvents: true }), /503/);
 });
 
 test('the build gate permits a missing vouch only with approval, never a denouncement or lookup failure', () => {
@@ -600,11 +595,12 @@ for (const [name, overrides] of [
 
 // A push to a sync branch must not cancel that PR's multi-hour build; any
 // other PR still cancels its superseded build.
-test('only same-repository sync branches queue behind an in-flight build', () => {
+test('only same-repository sync branches and unrelated label events queue behind an in-flight build', () => {
   const expression = workflow.match(/^  cancel-in-progress: \$\{\{(.*)\}\}$/m)[1];
-  const cancels = (repo, ref) => new Function('github', 'startsWith', `return (${expression})`)(
+  const cancels = (repo, ref, { action, label } = {}) => new Function('github', 'startsWith', `return (${expression})`)(
     { repository: 'omacom/omarchy-pkgs', head_ref: ref,
-      event: { pull_request: { head: { repo: { full_name: repo } } } } },
+      event: { action, ...(label ? { label: { name: label } } : {}),
+        pull_request: { head: { repo: { full_name: repo } } } } },
     (text, prefix) => text.startsWith(prefix));
   assert.equal(cancels('omacom/omarchy-pkgs', 'auto/sync-upstream'), false);
   assert.equal(cancels('omacom/omarchy-pkgs', 'auto/sync-upstream-ttfx'), false);
@@ -613,6 +609,10 @@ test('only same-repository sync branches queue behind an in-flight build', () =>
   assert.equal(cancels('omacom/omarchy-pkgs', 'auto/sync-five-minute-omarchy-dev-omarchy-settings-dev'), false);
   assert.equal(cancels('omacom/omarchy-pkgs', 'ttfx/fix'), true);
   assert.equal(cancels('someone/omarchy-pkgs', 'auto/sync-upstream'), true);
+  assert.equal(cancels('someone/omarchy-pkgs', 'fork-branch', { action: 'labeled', label: 'needs-review' }), false);
+  assert.equal(cancels('omacom/omarchy-pkgs', 'ttfx/fix', { action: 'labeled', label: 'needs-review' }), false);
+  assert.equal(cancels('someone/omarchy-pkgs', 'fork-branch', { action: 'labeled', label: 'build-approved' }), true);
+  assert.equal(cancels('someone/omarchy-pkgs', 'fork-branch', { action: 'synchronize' }), true);
   assert.equal(cancels(undefined, ''), true); // workflow_dispatch
 });
 
@@ -2040,7 +2040,7 @@ test('approve-pr.yml resets build-approved on synchronize and reopened with isol
   assert.match(approveJob.body, /permissions:\n      contents: read\n      pull-requests: read\n      actions: write\n/);
   assert.doesNotMatch(approveJob.body, /pull-requests: write/);
   assert.match(approveJob.body, /^    if: contains\(github\.event\.pull_request\.labels\.\*\.name, 'build-approved'\)$/m);
-  assert.match(approveJob.body, /cancel-in-progress: true/);
+  assert.match(approveJob.body, /cancel-in-progress: \$\{\{ !\(github\.event\.action == 'labeled' && github\.event\.label\.name != 'build-approved'\) \}\}/);
   assert.match(approveJob.body, /group: approve-pr-\$\{\{ github\.event\.pull_request\.number \}\}\n/);
 });
 
@@ -2051,12 +2051,13 @@ test('resetBuildApproval clears stale build-approved and preserves trusted autho
     eventPages = [[]], failEvents = false, removeStatus,
   } = {}) => {
     const removed = [];
+    let paginateCalls = 0;
+    const repo = { owner: 'omacom', repo: 'omarchy-pkgs' };
     const github = {
       rest: {
         issues: {
-          listEvents: async ({ page = 1 }) => {
-            if (failEvents) throw Object.assign(new Error('503'), { status: 503 });
-            return { data: eventPages[page - 1] || [] };
+          listEvents: async () => {
+            throw new Error('resetBuildApproval must use github.paginate');
           },
           removeLabel: async args => {
             removed.push(args);
@@ -2064,13 +2065,20 @@ test('resetBuildApproval clears stale build-approved and preserves trusted autho
           },
         },
       },
+      paginate: async (method, args) => {
+        paginateCalls++;
+        assert.equal(method, github.rest.issues.listEvents);
+        assert.deepEqual(args, { ...repo, issue_number: 77, per_page: 100 });
+        if (failEvents) throw Object.assign(new Error('503'), { status: 503 });
+        return eventPages.flat();
+      },
     };
     const context = {
-      repo: { owner: 'omacom', repo: 'omarchy-pkgs' },
+      repo,
       payload: { action, pull_request: { number: 77, updated_at: updatedAt, user: { login: 'stranger' } } },
     };
     await resetBuildApproval({ github, context, core: { info() {} }, vouchStatus });
-    return removed;
+    return { removed, paginateCalls };
   };
 
   const cleared = [{ owner: 'omacom', repo: 'omarchy-pkgs', issue_number: 77, name: 'build-approved' }];
@@ -2093,18 +2101,26 @@ test('resetBuildApproval clears stale build-approved and preserves trusted autho
     ['second same-second reopened invalidates earlier label', { action: 'reopened', eventPages: [[sameSecondReopened, sameSecondLabel, sameSecondReopened]] }],
     ['listEvents error fails closed', { failEvents: true }],
     ['denounced even with fresh label', { vouchStatus: 'denounced', eventPages: [[freshLabel]] }],
-    ['lookup error', { vouchStatus: 'error' }],
+    ['lookup error even with fresh label', { vouchStatus: 'error', eventPages: [[freshLabel]] }],
     ['already removed (404)', { vouchStatus: 'unknown', removeStatus: 404 }],
   ]) {
-    assert.deepEqual(await runReset(opts), cleared, label);
+    assert.deepEqual((await runReset(opts)).removed, cleared, label);
   }
 
-  assert.deepEqual(await runReset({ eventPages: [page1, [freshLabel]] }), [], 'preserves build-approved reapplied after event (including past page 1)');
-  assert.deepEqual(await runReset({ action: 'reopened', eventPages: [[sameSecondReopened, sameSecondLabel]] }), [], 'preserves build-approved applied right after reopened in the same second');
-  assert.deepEqual(await runReset({ action: 'reopened', eventPages: [[sameSecondReopened, sameSecondLabel, sameSecondReopened, sameSecondLabel]] }), [], 'preserves build-approved applied after a second same-second reopen');
+  for (const [desc, opts] of [
+    ['preserves build-approved reapplied after event across >100 events', { eventPages: [page1, [freshLabel]] }],
+    ['preserves build-approved applied right after reopened in the same second', { action: 'reopened', eventPages: [[sameSecondReopened, sameSecondLabel]] }],
+    ['preserves build-approved applied after a second same-second reopen', { action: 'reopened', eventPages: [[sameSecondReopened, sameSecondLabel, sameSecondReopened, sameSecondLabel]] }],
+  ]) {
+    const res = await runReset(opts);
+    assert.deepEqual(res.removed, [], desc);
+    assert.equal(res.paginateCalls, 1, `${desc}: paginate called once`);
+  }
   await assert.rejects(runReset({ removeStatus: 500 }), /500/, 'reports a label removal error');
 
   for (const vouchStatus of ['collaborator', 'vouched', 'bot']) {
-    assert.deepEqual(await runReset({ vouchStatus, failEvents: true }), [], vouchStatus);
+    const res = await runReset({ vouchStatus, failEvents: true });
+    assert.deepEqual(res.removed, [], vouchStatus);
+    assert.equal(res.paginateCalls, 0, `${vouchStatus} skips paginate`);
   }
 });
