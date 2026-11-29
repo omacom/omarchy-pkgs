@@ -2,7 +2,8 @@
 
 Copies the vendor-signed Qualcomm firmware a Snapdragon laptop needs, including
 the GPU zap shader and audio/compute DSP images, from the owner's own Windows
-installation on the same machine into `/usr/lib/firmware/updates/`.
+installation on the same machine, or a Googlebook's own firmware partition,
+into `/usr/lib/firmware/updates/`.
 
 The package itself contains no firmware. The files it copies never leave the
 machine and are never downloaded. It is a temporary measure until laptop
@@ -34,6 +35,25 @@ where, and its checksum is recorded in
 
 Nothing is model-specific. A laptop whose firmware linux-firmware already
 ships gets nothing copied; a machine without a device tree exits at once.
+
+## Googlebooks
+
+A Googlebook (a Snapdragon laptop with ChromeOS firmware, such as the Dell
+XPS 13 9345 Googlebook) has no Windows. Its board-signed DSP images sit in
+`image/` on the FAT partition labelled `modem_a`, slot A's firmware partition,
+which Omarchy boots from. The tool mounts it read-only (`ro,nosuid,nodev,noexec`)
+as one more source alongside any Windows partitions. It reads that partition
+only on an internal disk, in every mode: a USB stick written from a Googlebook
+image carries the same label, and slot B's `modem_b` may hold another release.
+
+These images are split: `adsp.mdt` holds the headers and `adsp.b00`,
+`adsp.b01`, ... the segments, which the kernel loads from the directory the
+`.mdt` is in. The device tree names only the `.mdt`, so each `.mdt` takes its
+segments along: they are staged, installed and recorded in the manifest with
+it, under lower-case names whatever case the FAT partition keeps. `--retire`
+removes the segments with their `.mdt`, and a changed segment keeps the whole
+node. Files the device tree does not name, such as the `*.jsn` service tables
+the kernel's own PD mapper makes unnecessary, are not copied.
 
 ## Firmware that does not come from Windows
 
