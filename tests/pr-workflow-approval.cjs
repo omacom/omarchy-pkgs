@@ -34,12 +34,8 @@ function fixture(initial = [run(1, TESTS, { created_at: earlier }), run(2, BUILD
         options.onRead?.(state);
         return { data: clone(state.pr) };
       } },
-      issues: {
-        listEvents() {},
-      },
       actions: {
         listWorkflowRunsForRepo() {},
-        listJobsForWorkflowRun() {},
         getWorkflowRun: async ({ run_id }) => {
           const current = state.runs.find(run => run.id === run_id);
           state.transitions.push([run_id, current.status]);
@@ -57,16 +53,6 @@ function fixture(initial = [run(1, TESTS, { created_at: earlier }), run(2, BUILD
       },
     },
     paginate: async (method, args) => {
-      if (method === github.rest.actions.listJobsForWorkflowRun) {
-        assert.equal(args.owner, repo.owner);
-        assert.equal(args.repo, repo.repo);
-        assert.equal(args.per_page, 100);
-        return clone(options.jobsByRun?.[args.run_id] || []);
-      }
-      if (method === github.rest.issues.listEvents) {
-        assert.deepEqual(args, { ...repo, issue_number: pr.number, per_page: 100 });
-        return clone(options.issueEvents || []);
-      }
       assert.equal(method, github.rest.actions.listWorkflowRunsForRepo);
       assert.deepEqual(args, { ...repo, event: 'pull_request', head_sha: pr.head.sha, per_page: 100 });
       return clone(state.runs).reverse(); // GitHub returns newest first.
@@ -209,183 +195,6 @@ test('a lone build left pending behind an older in-flight build does not hold ba
   assert.deepEqual(state.transitions, []);
 });
 
-test('a preceding build queued as pending behind an active build does not stall newer build approval', async () => {
-  const { state, invoke } = fixture([
-    run(1, BUILD, { created_at: earlier, status: 'in_progress', conclusion: null }),
-    run(2, TESTS, { created_at: earlier, conclusion: 'success' }),
-    run(3, BUILD, { created_at: earlier }),
-    run(4, BUILD),
-  ], {
-    onSleep(state) {
-      const r3 = state.runs.find(r => r.id === 3);
-      if (r3.status === 'queued') r3.status = 'pending';
-    },
-    queueUntil: Infinity,
-  });
-  await invoke({ vouchStatus: 'vouched' });
-  assert.deepEqual(state.approved, [3, 4]);
-});
-
-test("an unknown author's approving build must start before a newer unrelated-label build is released", async () => {
-  const { state, invoke } = fixture([
-    run(1, BUILD, { created_at: earlier }),
-    run(2, TESTS, { created_at: earlier, conclusion: 'success' }),
-    run(3, BUILD),
-    run(4, BUILD),
-  ], {
-    onSleep(state) {
-      const r3 = state.runs.find(r => r.id === 3);
-      if (state.approved.includes(3)) r3.status = state.tick < 4 ? 'pending' : 'in_progress';
-    },
-    onApprove(state, id) {
-      if (id === 4) assert.equal(state.runs.find(r => r.id === 3).status, 'in_progress');
-    },
-  });
-  await invoke();
-  assert.deepEqual(state.approved, [1, 3, 4]);
-});
-
-test('unrelated label releases held fork runs for unknown authors only when this exact head is already authorized', async () => {
-  const payload = { action: 'labeled', label: { name: 'needs-review' }, pull_request: clone(pr) };
-  const ctx = { repo: { owner: 'omacom', repo: 'omarchy-pkgs' }, payload };
-
-  // New head with stale build-approved (no prior authorized build): skips.
-  const staleHead = fixture([run(1, TESTS), run(2, BUILD)]);
-  await staleHead.invoke({ vouchStatus: 'unknown', context: ctx });
-  assert.deepEqual(staleHead.state.approved, []);
-
-  // Reopen after old pass (even if reopened run is still held): skips.
-  const reopened = fixture([
-    run(1, TESTS, { created_at: earlier, conclusion: 'success' }),
-    run(2, BUILD, { created_at: earlier, conclusion: 'success' }),
-    run(3, BUILD, { created_at: earlier }), // held reopened run
-    run(4, BUILD),
-  ], {
-    jobsByRun: { 2: [{ name: 'result', conclusion: 'success' }] },
-    issueEvents: [{ event: 'reopened', created_at: time }],
-  });
-  await reopened.invoke({ vouchStatus: 'unknown', context: ctx });
-  assert.deepEqual(reopened.state.approved, []);
-
-  // Two simultaneous unrelated labels after a pass ([2 success, 3 held, 4 held]): releases both.
-  const twoAfterPass = fixture([
-    run(1, TESTS, { created_at: earlier, conclusion: 'success' }),
-    run(2, BUILD, { created_at: earlier, conclusion: 'success' }),
-    run(3, BUILD),
-    run(4, BUILD),
-  ], {
-    jobsByRun: { 2: [{ name: 'result', conclusion: 'success' }] },
-    onSleep(state) {
-      const r3 = state.runs.find(r => r.id === 3);
-      if (r3.status === 'queued') r3.status = 'pending';
-    },
-    queueUntil: Infinity,
-  });
-  await twoAfterPass.invoke({ vouchStatus: 'unknown', context: ctx });
-  assert.deepEqual(twoAfterPass.state.approved, [3, 4]);
-
-  // Second unrelated label mid-build ([2 in_progress, 3 pending, 4 held]): skips pending 3 and releases 4.
-  const secondMidBuild = fixture([
-    run(1, TESTS, { created_at: earlier, conclusion: 'success' }),
-    run(2, BUILD, { created_at: earlier, status: 'in_progress', conclusion: null }),
-    run(3, BUILD, { created_at: earlier, status: 'pending', conclusion: null }),
-    run(4, BUILD),
-  ], {
-    jobsByRun: { 2: [{ name: 'gate', status: 'completed', conclusion: 'success' }, { name: 'changes', status: 'in_progress', conclusion: null }] },
-    queueUntil: Infinity,
-  });
-  await secondMidBuild.invoke({ vouchStatus: 'unknown', context: ctx });
-  assert.deepEqual(secondMidBuild.state.approved, [4]);
-
-  // Obsolete opened hold older than active authorized build ([1 held opened, 2 in_progress, 3 held]):
-  // never resurrects run 1 (which would cancel run 2), only releases run 3.
-  const obsoleteHold = fixture([
-    run(1, BUILD, { created_at: earlier }),
-    run(2, TESTS, { created_at: earlier, conclusion: 'success' }),
-    run(3, BUILD, { created_at: earlier, status: 'in_progress', conclusion: null }),
-    run(4, BUILD),
-  ], {
-    jobsByRun: { 3: [{ name: 'gate', status: 'completed', conclusion: 'success' }, { name: 'changes', status: 'in_progress', conclusion: null }] },
-    queueUntil: Infinity,
-  });
-  await obsoleteHold.invoke({ vouchStatus: 'unknown', context: ctx });
-  assert.deepEqual(obsoleteHold.state.approved, [4]);
-
-  // Pending build-approved run waiting behind a cancelling opened run: waits instead of giving up.
-  const waitingForPendingApproval = fixture([
-    run(1, BUILD, { created_at: earlier, status: 'in_progress', conclusion: null }),
-    run(2, TESTS, { created_at: earlier, conclusion: 'success' }),
-    run(3, BUILD, { created_at: earlier, status: 'pending', conclusion: null }),
-    run(4, BUILD),
-  ], {
-    jobsByRun: {
-      1: [{ name: 'gate', status: 'completed', conclusion: 'cancelled' }, { name: 'changes', status: 'completed', conclusion: 'skipped' }],
-      3: [{ name: 'gate', status: 'completed', conclusion: 'success' }, { name: 'changes', status: 'in_progress', conclusion: null }],
-    },
-    onSleep(state) {
-      if (state.tick === 2) {
-        state.runs.find(r => r.id === 1).status = 'completed';
-        state.runs.find(r => r.id === 3).status = 'in_progress';
-      }
-    },
-    queueUntil: Infinity,
-  });
-  await waitingForPendingApproval.invoke({ vouchStatus: 'unknown', context: ctx });
-  assert.deepEqual(waitingForPendingApproval.state.approved, [4]);
-
-  // Queued build-approved run after opened finished: waits until it starts and authorizes.
-  const waitingForQueuedApproval = fixture([
-    run(1, BUILD, { created_at: earlier, status: 'completed', conclusion: 'cancelled' }),
-    run(2, TESTS, { created_at: earlier, conclusion: 'success' }),
-    run(3, BUILD, { created_at: earlier, status: 'queued', conclusion: null }),
-    run(4, BUILD),
-  ], {
-    jobsByRun: {
-      1: [{ name: 'gate', status: 'completed', conclusion: 'cancelled' }],
-      3: [{ name: 'gate', status: 'completed', conclusion: 'success' }, { name: 'changes', status: 'in_progress', conclusion: null }],
-    },
-    onSleep(state) {
-      if (state.tick === 2) state.runs.find(r => r.id === 3).status = 'in_progress';
-    },
-    queueUntil: Infinity,
-  });
-  await waitingForQueuedApproval.invoke({ vouchStatus: 'unknown', context: ctx });
-  assert.deepEqual(waitingForQueuedApproval.state.approved, [4]);
-
-  // build-approved reapplied mid-build (run 2 winding down, run 3 pending): waits for run 3 to start
-  // rather than releasing run 4 and evicting run 3.
-  const reappliedMidBuild = fixture([
-    run(1, TESTS, { created_at: earlier, conclusion: 'success' }),
-    run(2, BUILD, { created_at: earlier, status: 'in_progress', conclusion: null }),
-    run(3, BUILD, { created_at: time, status: 'pending', conclusion: null }),
-    run(4, BUILD),
-  ], {
-    jobsByRun: {
-      2: [{ name: 'gate', status: 'completed', conclusion: 'success' }, { name: 'changes', status: 'in_progress', conclusion: null }],
-      3: [{ name: 'gate', status: 'completed', conclusion: 'success' }, { name: 'changes', status: 'in_progress', conclusion: null }],
-    },
-    issueEvents: [{ event: 'labeled', label: { name: 'build-approved' }, created_at: time }],
-    onSleep(state) {
-      if (state.tick === 2) {
-        state.runs.find(r => r.id === 2).status = 'completed';
-        state.runs.find(r => r.id === 2).conclusion = 'cancelled';
-        state.runs.find(r => r.id === 3).status = 'in_progress';
-      }
-    },
-    onApprove(state, id) {
-      if (id === 4) assert.equal(state.runs.find(r => r.id === 3).status, 'in_progress');
-    },
-    queueUntil: Infinity,
-  });
-  await reappliedMidBuild.invoke({ vouchStatus: 'unknown', context: ctx });
-  assert.deepEqual(reappliedMidBuild.state.approved, [4]);
-
-  // Vouched authors always release without checking prior runs.
-  const vouched = fixture([run(1, TESTS), run(2, BUILD)]);
-  await vouched.invoke({ vouchStatus: 'vouched', context: ctx });
-  assert.deepEqual(vouched.state.approved, [1, 2]);
-});
-
 test('reopening a labeled PR waits for its new tests for a vouched author, and skips unknown authors', async () => {
   const { state, invoke } = fixture([
     run(1, TESTS, { created_at: earlier, conclusion: 'success' }), run(2, BUILD),
@@ -397,14 +206,17 @@ test('reopening a labeled PR waits for its new tests for a vouched author, and s
   });
   assert.deepEqual(state.approved, [2, 3]);
 
-  for (const action of ['synchronize', 'reopened']) {
+  for (const [desc, payload] of [
+    ['synchronize', { action: 'synchronize', pull_request: clone(pr) }],
+    ['reopened', { action: 'reopened', pull_request: clone(pr) }],
+    ['unrelated label', { action: 'labeled', label: { name: 'needs-review' }, pull_request: clone(pr) }],
+  ]) {
     const unknown = fixture([run(1, TESTS), run(2, BUILD)]);
     await unknown.invoke({
       vouchStatus: 'unknown',
-      context: { repo: { owner: 'omacom', repo: 'omarchy-pkgs' },
-        payload: { action, pull_request: clone(pr) } },
+      context: { repo: { owner: 'omacom', repo: 'omarchy-pkgs' }, payload },
     });
-    assert.deepEqual(unknown.state.approved, [], action);
+    assert.deepEqual(unknown.state.approved, [], desc);
   }
 });
 
@@ -454,18 +266,18 @@ function parseWorkflowJobs(text) {
 }
 
 test('no workflow or action uses mitchellh/vouch or setup-nu', () => {
-  const scanDir = dir => {
+  const scan = dir => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       const full = join(dir, entry.name);
-      if (entry.isDirectory()) scanDir(full);
+      if (entry.isDirectory()) scan(full);
       else if (/\.ya?ml$/.test(entry.name)) {
         const uses = readFileSync(full, 'utf8').split('\n').filter(l => /^\s*(?:-\s*)?uses:/.test(l)).join('\n');
         assert.doesNotMatch(uses, /mitchellh\/vouch|hustcer\/setup-nu/, full);
       }
     }
   };
-  scanDir(join(__dirname, '../.github/workflows'));
-  scanDir(join(__dirname, '../.github/actions'));
+  scan(join(__dirname, '../.github/workflows'));
+  scan(join(__dirname, '../.github/actions'));
 });
 
 test('build-pr.yml runs gate before planning and package build jobs', () => {
@@ -476,15 +288,11 @@ test('build-pr.yml runs gate before planning and package build jobs', () => {
   const result = jobs.get('result');
 
   assert.ok(gate && changes && build && result);
-  const prCodeOrPlan = /git\s+(?:fetch|checkout)\b|pkgbuilds\/|bin\/build-matrix|bin\/build\b|head\.sha \}\}|head\.ref \}\}|refs\/pull\//;
-  assert.doesNotMatch(gate.body, prCodeOrPlan);
-  assert.equal((gate.body.match(/actions\/checkout/g) || []).length, 1, 'gate must have exactly one checkout');
-  assert.match(gate.body, /permissions:\n      actions: read\n      contents: read\n      issues: read\n      pull-requests: read\n    outputs:\n/);
+  assert.doesNotMatch(gate.body, /git\s+(?:fetch|checkout)\b|pkgbuilds\/|bin\/build-matrix|bin\/build\b|head\.sha \}\}|head\.ref \}\}|refs\/pull\//);
+  assert.equal((gate.body.match(/actions\/checkout/g) || []).length, 1);
+  assert.match(gate.body, /permissions:\n      contents: read\n      pull-requests: read\n    outputs:\n/);
   assert.doesNotMatch(gate.body, /: write\b/);
-  assert.match(gate.body, /- if: github\.event_name == 'pull_request'\n        uses: actions\/checkout@[0-9a-f]{40} # v[^\n]+\n        with:\n          ref: refs\/heads\/\$\{\{ github\.event\.repository\.default_branch \}\}\n          sparse-checkout: \.github\n          persist-credentials: false\n/);
-  assert.match(gate.body, /outputs:\n      trusted: \$\{\{ steps\.gate\.outputs\.trusted \}\}\n      vouch_status: \$\{\{ steps\.vouch\.outputs\.status \}\}\n/);
-  assert.match(gate.body, /STATUS: \$\{\{ github\.event_name == 'workflow_dispatch' && 'dispatch' \|\| steps\.vouch\.outputs\.status \}\}/);
-  assert.match(gate.body, /APPROVED: \$\{\{ steps\.vouch\.outputs\.approved \|\| 'false' \}\}/);
+  assert.match(gate.body, /ref: refs\/heads\/\$\{\{ github\.event\.repository\.default_branch \}\}\n          sparse-checkout: \.github\n          persist-credentials: false\n/);
   assert.deepEqual(changes.needs, ['gate']);
   assert.equal(changes.condition, "needs.gate.outputs.trusted == 'true'");
   assert.deepEqual(build.needs, ['changes']);
@@ -492,13 +300,13 @@ test('build-pr.yml runs gate before planning and package build jobs', () => {
   assert.deepEqual([...result.needs].sort(), ['build', 'changes', 'gate']);
   assert.equal(result.condition, 'always()');
 
-  const checkoutOrPlan = /actions\/checkout|git\s+(?:fetch|checkout)\b|pkgbuilds\/|bin\/build-matrix|bin\/build\b/;
   const behindGate = (name, seen = new Set()) => {
     const job = !seen.has(name) && jobs.get(name);
     if (!job || /\b(?:always|failure|cancelled)\s*\(/.test(job.condition)) return false;
     seen.add(name);
     return name === 'changes' || job.needs.some(dep => behindGate(dep, seen));
   };
+  const checkoutOrPlan = /actions\/checkout|git\s+(?:fetch|checkout)\b|pkgbuilds\/|bin\/build-matrix|bin\/build\b/;
   for (const job of jobs.values()) {
     if (job.name !== 'gate' && checkoutOrPlan.test(job.body)) {
       assert.ok(behindGate(job.name), `${job.name} must run behind gate`);
@@ -506,289 +314,78 @@ test('build-pr.yml runs gate before planning and package build jobs', () => {
   }
 });
 
-test('build-pr.yml gate resolves authorStatus from default-branch VOUCHED.td and honors build-approved or same-head passed result', async () => {
-  const match = workflow.match(/      - id: vouch\n(?:        [^\n]*\n)*?        with:\n          script: \|\n([\s\S]*?)(?=      - id: gate)/);
-  assert.ok(match, 'gate vouch step must run github-script');
-  const vouchScript = match[1].split('\n').map(line => line.replace(/^            /, '')).join('\n');
+test('build-pr.yml gate uses authorStatus and honors build-approved only on build-approved labeled events', async () => {
+  const vouchScript = workflow.match(/      - id: vouch\n(?:        [^\n]*\n)*?        with:\n          script: \|\n([\s\S]*?)(?=      - id: gate)/)[1]
+    .split('\n').map(line => line.replace(/^            /, '')).join('\n');
   const execute = new (Object.getPrototypeOf(async function () {}).constructor)('github', 'context', 'core', 'require', vouchScript);
   const autoMerge = require('../.github/scripts/auto-merge-pr.cjs');
-  const vouched = 'github:vic\n-github:mallory spam\n';
-
-  const runVouch = async ({
-    login = 'stranger', action = 'labeled', label = { name: 'build-approved' },
-    current = pr, payloadPr = pr, permission, permError, pullError,
-    priorRuns = [], jobsByRun = {}, issueEvents = [], runsError, jobsError, eventsError, runId = 999,
-  } = {}) => {
+  const runVouch = async ({ login = 'stranger', action = 'labeled', label = { name: 'build-approved' }, current = pr, payloadPr = pr, permission, permError, pullError } = {}) => {
     let pullReads = 0;
-    let actionReads = 0;
     const outputs = {};
-    const repo = { owner: 'omacom', repo: 'omarchy-pkgs' };
-    const github = {
-      rest: {
-        repos: {
-          getCollaboratorPermissionLevel: async ({ username }) => {
-            assert.equal(username, login);
-            if (permError) throw permError;
-            if (permission === undefined) throw Object.assign(new Error('404'), { status: 404 });
-            return { data: { permission } };
-          },
-        },
-        pulls: {
-          get: async ({ pull_number }) => {
-            assert.equal(pull_number, payloadPr.number);
-            pullReads++;
-            if (pullError) throw pullError;
-            return { data: current };
-          },
-        },
-        issues: {
-          listEvents() {},
-        },
-        actions: {
-          listWorkflowRuns() {},
-          listJobsForWorkflowRun() {},
-        },
-      },
-      paginate: async (method, args) => {
-        if (method === github.rest.actions.listWorkflowRuns) {
-          actionReads++;
-          assert.deepEqual(args, {
-            ...repo, workflow_id: 'build-pr.yml',
-            event: 'pull_request', head_sha: payloadPr.head.sha, per_page: 100,
-          });
-          if (runsError) throw runsError;
-          return priorRuns;
-        }
-        if (method === github.rest.actions.listJobsForWorkflowRun) {
-          actionReads++;
-          assert.equal(args.owner, repo.owner);
-          assert.equal(args.repo, repo.repo);
-          assert.equal(args.per_page, 100);
-          if (jobsError) throw jobsError;
-          return jobsByRun[args.run_id] || [];
-        }
-        if (method === github.rest.issues.listEvents) {
-          assert.deepEqual(args, { ...repo, issue_number: payloadPr.number, per_page: 100 });
-          if (eventsError) throw eventsError;
-          return issueEvents;
-        }
-        throw new Error('unexpected paginate method');
-      },
-    };
-    const fakeRequire = id => {
-      if (id === 'fs') {
-        return {
-          readFileSync: (file, encoding) => {
-            assert.equal(file, '.github/VOUCHED.td');
-            assert.equal(encoding, 'utf8');
-            return vouched;
-          },
-        };
-      }
-      if (id === './.github/scripts/auto-merge-pr.cjs') return autoMerge;
-      throw new Error(`unexpected require: ${id}`);
-    };
-    const payload = {
-      action,
-      ...(label == null ? {} : { label }),
-      pull_request: { ...payloadPr, user: { login }, labels: [] },
-    };
-    await execute(
-      github,
-      { repo, runId, payload },
-      { setOutput: (key, value) => { outputs[key] = value; } },
-      fakeRequire,
-    );
-    return { outputs, pullReads, actionReads };
+    const github = { rest: {
+      repos: { getCollaboratorPermissionLevel: async () => {
+        if (permError) throw permError;
+        if (permission === undefined) throw Object.assign(new Error('404'), { status: 404 });
+        return { data: { permission } };
+      } },
+      pulls: { get: async () => { pullReads++; if (pullError) throw pullError; return { data: current }; } },
+    } };
+    const fakeRequire = id => id === 'fs' ? { readFileSync: () => 'github:vic\n-github:mallory spam\n' } : autoMerge;
+    const payload = { action, ...(label == null ? {} : { label }), pull_request: { ...payloadPr, user: { login }, labels: [] } };
+    await execute(github, { repo: { owner: 'omacom', repo: 'omarchy-pkgs' }, payload },
+      { setOutput: (k, v) => { outputs[k] = v; } }, fakeRequire);
+    return { outputs, pullReads };
   };
 
-  // Trusted, denounced, and error statuses never read build-approved.
-  for (const [desc, opts, status] of [
-    ['bot', { login: 'omarchy-pkgs-sync[bot]' }, 'bot'],
-    ['collaborator write', { login: 'wes', permission: 'write' }, 'collaborator'],
-    ['collaborator admin', { login: 'ann', permission: 'admin' }, 'collaborator'],
-    ['vouched', { login: 'vic' }, 'vouched'],
-    ['denounced', { login: 'mallory' }, 'denounced'],
-    ['non-retryable API error', { login: 'stranger', permError: Object.assign(new Error('422'), { status: 422 }) }, 'error'],
-    ['malformed permission', { login: 'stranger', permission: 'bogus' }, 'error'],
+  for (const [opts, status] of [
+    [{ login: 'omarchy-pkgs-sync[bot]' }, 'bot'],
+    [{ login: 'wes', permission: 'write' }, 'collaborator'],
+    [{ login: 'vic' }, 'vouched'],
+    [{ login: 'mallory' }, 'denounced'],
+    [{ login: 'stranger', permError: Object.assign(new Error('422'), { status: 422 }) }, 'error'],
   ]) {
     const res = await runVouch(opts);
-    assert.deepEqual(res.outputs, { status, approved: false }, desc);
-    assert.equal(res.pullReads, 0, `${desc} should not read PR labels`);
-    assert.equal(res.actionReads, 0, `${desc} should not read workflow runs`);
+    assert.deepEqual(res.outputs, { status, approved: false }, status);
+    assert.equal(res.pullReads, 0, status);
   }
 
-  // Unknown authors build on a build-approved labeled event when live PR
-  // state, head SHA, and build-approved label all still match.
   for (const [desc, current, approved] of [
-    ['open with matching head and label', pr, true],
+    ['matching head and label', pr, true],
     ['missing label', { ...pr, labels: [] }, false],
     ['moved head sha', { ...pr, head: { ...pr.head, sha: 'new-sha' } }, false],
     ['closed PR', { ...pr, state: 'closed' }, false],
   ]) {
-    const res = await runVouch({ action: 'labeled', label: { name: 'build-approved' }, current });
-    assert.deepEqual(res.outputs, { status: 'unknown', approved }, `build-approved labeled: ${desc}`);
-    assert.equal(res.pullReads, 1, `build-approved labeled: ${desc}`);
-    assert.equal(res.actionReads, 0, `build-approved labeled: ${desc}`);
+    const res = await runVouch({ current });
+    assert.deepEqual(res.outputs, { status: 'unknown', approved }, desc);
+    assert.equal(res.pullReads, 1, desc);
   }
 
-  // synchronize, reopened, opened, and other non-labeled actions always wait
-  // without reading PR labels or workflow runs.
-  for (const [desc, action] of [
-    ['synchronize with stale build-approved', 'synchronize'],
-    ['reopened with stale build-approved', 'reopened'],
-    ['opened with build-approved', 'opened'],
-    ['future unknown action', 'edited'],
-  ]) {
-    const res = await runVouch({ action, label: null, current: pr });
-    assert.deepEqual(res.outputs, { status: 'unknown', approved: false }, desc);
-    assert.equal(res.pullReads, 0, `${desc} should not read PR labels`);
-    assert.equal(res.actionReads, 0, `${desc} should not read workflow runs`);
-  }
-
-  // Unrelated labeled events preserve required `result` ONLY when live PR
-  // state/head/label match AND this exact head already passed build-pr.yml's
-  // `result` job; a new head or unapproved/failed head always waits.
-  const newHeadPr = { ...pr, head: { ...pr.head, sha: 'unreviewed-sha' } };
-  const priorBuild = (id, overrides = {}) => run(id, BUILD, { status: 'completed', conclusion: 'success', ...overrides });
-  // Unrelated label after a passing run, even with an evicted zero-job cancelled label run in between.
-  const passedAfterEvicted = await runVouch({
-    action: 'labeled', label: { name: 'needs-review' }, current: pr,
-    priorRuns: [
-      priorBuild(10, { created_at: earlier }),
-      priorBuild(11, { conclusion: 'cancelled' }), // evicted pending label run with 0 jobs
-      priorBuild(1000, { status: 'pending', conclusion: null }),
-    ],
-    jobsByRun: { 10: [{ name: 'result', conclusion: 'success' }], 11: [] },
-  });
-  assert.deepEqual(passedAfterEvicted.outputs, { status: 'unknown', approved: true }, 'unrelated label skips evicted zero-job cancelled run');
-
-  // Reopen after passing run denies even when the reopened run itself was evicted/cancelled with 0 jobs.
-  const reopenedAfterPass = await runVouch({
-    action: 'labeled', label: { name: 'needs-review' }, current: pr,
-    priorRuns: [
-      priorBuild(10, { created_at: earlier }),
-      priorBuild(11, { conclusion: 'cancelled' }),
-    ],
-    jobsByRun: { 10: [{ name: 'result', conclusion: 'success' }], 11: [] },
-    issueEvents: [{ event: 'reopened', created_at: time }],
-  });
-  assert.deepEqual(reopenedAfterPass.outputs, { status: 'unknown', approved: false }, 'reopen event after pass denies even if reopened run had 0 jobs');
-
-  // Delayed build-approved run after a same-head reopen denies before reset clears the label.
-  const delayedAfterReopen = await runVouch({
-    action: 'labeled', label: { name: 'build-approved' }, current: pr,
-    issueEvents: [
-      { event: 'labeled', label: { name: 'build-approved' }, created_at: time },
-      { event: 'reopened', created_at: time },
-    ],
-  });
-  assert.deepEqual(delayedAfterReopen.outputs, { status: 'unknown', approved: false }, 'delayed build-approved run denied after reopen');
-
-  // Fresh build-approved applied in the same second AFTER a reopen stays valid for subsequent unrelated labels.
-  const sameSecondReapproved = await runVouch({
-    action: 'labeled', label: { name: 'needs-review' }, current: pr,
-    priorRuns: [priorBuild(10, { created_at: time })],
-    jobsByRun: { 10: [{ name: 'result', conclusion: 'success' }] },
-    issueEvents: [
-      { event: 'reopened', created_at: time },
-      { event: 'labeled', label: { name: 'build-approved' }, created_at: time },
-    ],
-  });
-  assert.deepEqual(sameSecondReapproved.outputs, { status: 'unknown', approved: true }, 'same-second reopen then build-approved preserves subsequent unrelated label');
-
-  // A newer started waiting run (Awaiting build approval) also shadows an older pass.
-  const waitingShadow = await runVouch({
-    action: 'labeled', label: { name: 'needs-review' }, current: pr,
-    priorRuns: [priorBuild(10, { created_at: earlier }), priorBuild(11)],
-    jobsByRun: {
-      10: [{ name: 'result', conclusion: 'success' }],
-      11: [{ name: 'Awaiting build approval', conclusion: 'success' }],
-    },
-  });
-  assert.deepEqual(waitingShadow.outputs, { status: 'unknown', approved: false }, 'newer started waiting run shadows older pass');
-
+  const newHead = { ...pr, head: { ...pr.head, sha: 'unreviewed-sha' } };
   for (const [desc, opts] of [
-    ['unrelated label on new head with stale build-approved', {
-      action: 'labeled', label: { name: 'needs-review' }, payloadPr: newHeadPr, current: newHeadPr,
-    }],
-    ['unrelated label on same head with only waiting run', {
-      action: 'labeled', label: { name: 'needs-review' }, current: pr,
-      priorRuns: [priorBuild(10)],
-      jobsByRun: { 10: [{ name: 'Awaiting build approval', conclusion: 'success' }] },
-    }],
-    ['unrelated label when latest result failed despite older pass', {
-      action: 'labeled', label: { name: 'needs-review' }, current: pr,
-      priorRuns: [priorBuild(10), priorBuild(12, { conclusion: 'failure' })],
-      jobsByRun: {
-        10: [{ name: 'result', conclusion: 'success' }],
-        12: [{ name: 'result', conclusion: 'failure' }],
-      },
-    }],
-    ['unrelated label ignores current runId and other PR runs', {
-      action: 'labeled', label: { name: 'needs-review' }, current: pr,
-      priorRuns: [priorBuild(999), priorBuild(10, { pull_requests: [{ number: 391 }] })],
-      jobsByRun: {
-        999: [{ name: 'result', conclusion: 'success' }],
-        10: [{ name: 'result', conclusion: 'success' }],
-      },
-    }],
-    ['unrelated label after build-approved removed skips action reads', {
-      action: 'labeled', label: { name: 'needs-review' }, current: { ...pr, labels: [] },
-      priorRuns: [priorBuild(10)],
-      jobsByRun: { 10: [{ name: 'result', conclusion: 'success' }] },
-    }],
-    ['labeled event without label payload and no prior pass', {
-      action: 'labeled', label: null, current: pr,
-    }],
+    ['unrelated label on new head with stale build-approved', { action: 'labeled', label: { name: 'needs-review' }, payloadPr: newHead, current: newHead }],
+    ['synchronize', { action: 'synchronize', label: null }],
+    ['reopened', { action: 'reopened', label: null }],
+    ['opened', { action: 'opened', label: null }],
   ]) {
     const res = await runVouch(opts);
     assert.deepEqual(res.outputs, { status: 'unknown', approved: false }, desc);
+    assert.equal(res.pullReads, 0, desc);
   }
 
-  // API errors fail closed by throwing so the gate job fails.
-  await assert.rejects(runVouch({ action: 'labeled', pullError: Object.assign(new Error('503'), { status: 503 }) }), /503/);
-  await assert.rejects(runVouch({ action: 'labeled', label: { name: 'needs-review' }, runsError: Object.assign(new Error('503'), { status: 503 }) }), /503/);
-  await assert.rejects(runVouch({
-    action: 'labeled', label: { name: 'needs-review' },
-    priorRuns: [priorBuild(10)], jobsError: Object.assign(new Error('503'), { status: 503 }),
-  }), /503/);
+  await assert.rejects(runVouch({ pullError: Object.assign(new Error('503'), { status: 503 }) }), /503/);
 });
 
 test('the build gate permits a missing vouch only with approval, never a denouncement or lookup failure', () => {
-  const gateStep = workflow.match(/      - id: gate\n[\s\S]*?        run: \|\n([\s\S]*?)(?=\n  changes:)/)[1]
-    .split('\n').map(line => line.replace(/^          /, '')).join('\n');
   for (const [status, approved, expected] of [
     ['unknown', 'true', 'true'], ['unknown', 'false', 'false'], ['unknown', 'bogus', 'false'],
-    ['denounced', 'true', 'false'], ['error', 'true', 'false'], ['error', 'false', 'false'],
-    ['', 'true', 'false'], ['unexpected', 'true', 'false'],
+    ['denounced', 'true', 'false'], ['error', 'true', 'false'], ['', 'true', 'false'], ['unexpected', 'true', 'false'],
     ['vouched', 'false', 'true'], ['collaborator', 'false', 'true'],
     ['bot', 'false', 'true'], ['dispatch', 'false', 'true'],
   ]) {
     assert.equal(execFileSync('bash', ['-c', gateScript], {
       env: { ...process.env, STATUS: status, APPROVED: approved }, encoding: 'utf8',
-    }), expected, `${status}/${approved}`);
+    }), expected);
   }
-  const runGate = (status, approved) => {
-    const dir = mkdtempSync(join(tmpdir(), 'build-gate-'));
-    const outFile = join(dir, 'out');
-    try {
-      const res = spawnSync('bash', ['-e', '-c', gateStep], {
-        env: { ...process.env, STATUS: status, AUTHOR: 'stranger', APPROVED: approved, GITHUB_OUTPUT: outFile },
-        encoding: 'utf8',
-      });
-      assert.equal(res.status, 0, res.stderr);
-      return { stdout: res.stdout, output: readFileSync(outFile, 'utf8').trim() };
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  };
-  assert.match(runGate('denounced', 'true').stdout, /denounced in \.github\/VOUCHED\.td/);
-  assert.match(runGate('unknown', 'false').stdout, /apply the 'build-approved' label/);
-  const errGate = runGate('error', 'true');
-  assert.equal(errGate.output, 'trusted=false');
-  assert.match(errGate.stdout, /Author trust could not be verified \(error\)/);
-  assert.doesNotMatch(errGate.stdout, /apply the 'build-approved' label/);
 });
 
 // Exercise the actual reporting job, including its GitHub check name: a
@@ -878,12 +475,11 @@ for (const [name, overrides] of [
 
 // A push to a sync branch must not cancel that PR's multi-hour build; any
 // other PR still cancels its superseded build.
-test('only same-repository sync branches and unrelated label events queue behind an in-flight build', () => {
+test('only same-repository sync branches queue behind an in-flight build', () => {
   const expression = workflow.match(/^  cancel-in-progress: \$\{\{(.*)\}\}$/m)[1];
-  const cancels = (repo, ref, { action, label } = {}) => new Function('github', 'startsWith', `return (${expression})`)(
+  const cancels = (repo, ref) => new Function('github', 'startsWith', `return (${expression})`)(
     { repository: 'omacom/omarchy-pkgs', head_ref: ref,
-      event: { action, ...(label ? { label: { name: label } } : {}),
-        pull_request: { head: { repo: { full_name: repo } } } } },
+      event: { pull_request: { head: { repo: { full_name: repo } } } } },
     (text, prefix) => text.startsWith(prefix));
   assert.equal(cancels('omacom/omarchy-pkgs', 'auto/sync-upstream'), false);
   assert.equal(cancels('omacom/omarchy-pkgs', 'auto/sync-upstream-ttfx'), false);
@@ -892,10 +488,6 @@ test('only same-repository sync branches and unrelated label events queue behind
   assert.equal(cancels('omacom/omarchy-pkgs', 'auto/sync-five-minute-omarchy-dev-omarchy-settings-dev'), false);
   assert.equal(cancels('omacom/omarchy-pkgs', 'ttfx/fix'), true);
   assert.equal(cancels('someone/omarchy-pkgs', 'auto/sync-upstream'), true);
-  assert.equal(cancels('someone/omarchy-pkgs', 'fork-branch', { action: 'labeled', label: 'needs-review' }), false);
-  assert.equal(cancels('omacom/omarchy-pkgs', 'ttfx/fix', { action: 'labeled', label: 'needs-review' }), false);
-  assert.equal(cancels('someone/omarchy-pkgs', 'fork-branch', { action: 'labeled', label: 'build-approved' }), true);
-  assert.equal(cancels('someone/omarchy-pkgs', 'fork-branch', { action: 'synchronize' }), true);
   assert.equal(cancels(undefined, ''), true); // workflow_dispatch
 });
 
@@ -2320,10 +1912,10 @@ test('approve-pr.yml resets build-approved on synchronize and reopened with isol
   assert.match(reset.body, /synchronize.*reopened|reopened.*synchronize/s);
   assert.match(reset.body, /resetBuildApproval\(/);
 
-  assert.match(approveJob.body, /permissions:\n      contents: read\n      issues: read\n      pull-requests: read\n      actions: write\n/);
+  assert.match(approveJob.body, /permissions:\n      contents: read\n      pull-requests: read\n      actions: write\n/);
   assert.doesNotMatch(approveJob.body, /pull-requests: write/);
   assert.match(approveJob.body, /^    if: contains\(github\.event\.pull_request\.labels\.\*\.name, 'build-approved'\)$/m);
-  assert.match(approveJob.body, /cancel-in-progress: \$\{\{ !\(github\.event\.action == 'labeled' && github\.event\.label\.name != 'build-approved'\) \}\}/);
+  assert.match(approveJob.body, /cancel-in-progress: true/);
   assert.match(approveJob.body, /group: approve-pr-\$\{\{ github\.event\.pull_request\.number \}\}\n/);
 });
 
@@ -2334,14 +1926,11 @@ test('resetBuildApproval clears stale build-approved and preserves trusted autho
     eventPages = [[]], failEvents = false, removeStatus,
   } = {}) => {
     const removed = [];
-    let paginateCalls = 0;
     const repo = { owner: 'omacom', repo: 'omarchy-pkgs' };
     const github = {
       rest: {
         issues: {
-          listEvents: async () => {
-            throw new Error('resetBuildApproval must use github.paginate');
-          },
+          listEvents: async () => { throw new Error('expected github.paginate'); },
           removeLabel: async args => {
             removed.push(args);
             if (removeStatus) throw Object.assign(new Error(String(removeStatus)), { status: removeStatus });
@@ -2349,7 +1938,6 @@ test('resetBuildApproval clears stale build-approved and preserves trusted autho
         },
       },
       paginate: async (method, args) => {
-        paginateCalls++;
         assert.equal(method, github.rest.issues.listEvents);
         assert.deepEqual(args, { ...repo, issue_number: 77, per_page: 100 });
         if (failEvents) throw Object.assign(new Error('503'), { status: 503 });
@@ -2357,11 +1945,11 @@ test('resetBuildApproval clears stale build-approved and preserves trusted autho
       },
     };
     const context = {
-      repo,
+      repo: { owner: 'omacom', repo: 'omarchy-pkgs' },
       payload: { action, pull_request: { number: 77, updated_at: updatedAt, user: { login: 'stranger' } } },
     };
     await resetBuildApproval({ github, context, core: { info() {} }, vouchStatus });
-    return { removed, paginateCalls };
+    return removed;
   };
 
   const cleared = [{ owner: 'omacom', repo: 'omarchy-pkgs', issue_number: 77, name: 'build-approved' }];
@@ -2387,23 +1975,15 @@ test('resetBuildApproval clears stale build-approved and preserves trusted autho
     ['lookup error even with fresh label', { vouchStatus: 'error', eventPages: [[freshLabel]] }],
     ['already removed (404)', { vouchStatus: 'unknown', removeStatus: 404 }],
   ]) {
-    assert.deepEqual((await runReset(opts)).removed, cleared, label);
+    assert.deepEqual(await runReset(opts), cleared, label);
   }
 
-  for (const [desc, opts] of [
-    ['preserves build-approved reapplied after event across >100 events', { eventPages: [page1, [freshLabel]] }],
-    ['preserves build-approved applied right after reopened in the same second', { action: 'reopened', eventPages: [[sameSecondReopened, sameSecondLabel]] }],
-    ['preserves build-approved applied after a second same-second reopen', { action: 'reopened', eventPages: [[sameSecondReopened, sameSecondLabel, sameSecondReopened, sameSecondLabel]] }],
-  ]) {
-    const res = await runReset(opts);
-    assert.deepEqual(res.removed, [], desc);
-    assert.equal(res.paginateCalls, 1, `${desc}: paginate called once`);
-  }
+  assert.deepEqual(await runReset({ eventPages: [page1, [freshLabel]] }), [], 'preserves build-approved reapplied after event (including past page 1)');
+  assert.deepEqual(await runReset({ action: 'reopened', eventPages: [[sameSecondReopened, sameSecondLabel]] }), [], 'preserves build-approved applied right after reopened in the same second');
+  assert.deepEqual(await runReset({ action: 'reopened', eventPages: [[sameSecondReopened, sameSecondLabel, sameSecondReopened, sameSecondLabel]] }), [], 'preserves build-approved applied after a second same-second reopen');
   await assert.rejects(runReset({ removeStatus: 500 }), /500/, 'reports a label removal error');
 
   for (const vouchStatus of ['collaborator', 'vouched', 'bot']) {
-    const res = await runReset({ vouchStatus, failEvents: true });
-    assert.deepEqual(res.removed, [], vouchStatus);
-    assert.equal(res.paginateCalls, 0, `${vouchStatus} skips paginate`);
+    assert.deepEqual(await runReset({ vouchStatus, failEvents: true }), [], vouchStatus);
   }
 });

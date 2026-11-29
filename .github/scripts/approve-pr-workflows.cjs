@@ -14,12 +14,11 @@ async function approve({ github, context, core, vouchStatus,
   }
 
   const expected = pullRequest;
-  if (vouchStatus === 'unknown' && ['synchronize', 'reopened'].includes(action)) {
+  if (vouchStatus === 'unknown' && (['synchronize', 'reopened'].includes(action) ||
+      (action === 'labeled' && context.payload.label?.name !== 'build-approved'))) {
     core.info(`Skipping workflow approval on ${action} for PR #${expected.number} (unknown).`);
     return;
   }
-  const unrelatedUnknownLabel = vouchStatus === 'unknown' && action === 'labeled' &&
-    context.payload.label?.name !== 'build-approved';
 
   const eventTime = Date.parse(since ?? expected.updated_at);
   if (!Number.isFinite(eventTime)) throw new Error('Missing PR event timestamp.');
@@ -60,61 +59,6 @@ async function approve({ github, context, core, vouchStatus,
         !runs.some(run => run.path === TESTS &&
           (action === 'labeled' || Date.parse(run.created_at) >= eventTime))) continue;
 
-    let authBuildId = 0;
-    if (unrelatedUnknownLabel) {
-      // Allow an unrelated label on a held fork PR only when the newest
-      // started prior build on this exact head SHA is already authorized
-      // (passed `result` or running non-skipped `changes`) and no reopen
-      // followed it.
-      const prior = runs.filter(run =>
-        run.path === BUILD && run.id < newestBuild.id &&
-        !['queued', 'pending'].includes(run.status) && run.conclusion !== 'action_required'
-      ).reverse();
-      let authRun;
-      let waitingGate = false;
-      for (const prev of prior) {
-        const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
-          ...context.repo, run_id: prev.id, per_page: 100,
-        });
-        if (!jobs.length && prev.conclusion === 'cancelled') continue;
-        if (prev.status !== 'completed') {
-          const gateDone = jobs.some(job => job.name === 'gate' && job.status === 'completed');
-          const hasOutcome = jobs.some(job => ['changes', 'result', 'Awaiting build approval'].includes(job.name));
-          if (!gateDone || !hasOutcome) { waitingGate = true; break; }
-          if (jobs.some(job => job.name === 'changes' && job.conclusion !== 'skipped' && job.conclusion !== 'cancelled')) {
-            authRun = prev;
-          }
-        } else if (prev.conclusion === 'success' && jobs.some(job => job.name === 'result' && job.conclusion === 'success')) {
-          authRun = prev;
-        }
-        break;
-      }
-      if (waitingGate) continue;
-      if (authRun) {
-        const runAt = Date.parse(authRun.created_at);
-        const events = await github.paginate(github.rest.issues.listEvents, {
-          ...context.repo, issue_number: expected.number, per_page: 100,
-        });
-        let invalidated = !Number.isFinite(runAt);
-        for (const e of events) {
-          const at = Date.parse(e.created_at);
-          if (e.event === 'reopened' && at >= runAt) invalidated = true;
-          else if (e.event === 'labeled' && e.label?.name === 'build-approved' && at >= runAt) invalidated = false;
-        }
-        if (invalidated) authRun = undefined;
-        else if (authRun.status !== 'completed' && events.some(e =>
-          e.event === 'labeled' && e.label?.name === 'build-approved' &&
-          Date.parse(e.created_at) > runAt)) continue;
-      }
-      if (!authRun) {
-        if (runs.some(run => run.path === BUILD && run.id < newestBuild.id &&
-            ['queued', 'pending'].includes(run.status))) continue;
-        core.info(`Skipping unrelated-label approval for PR #${expected.number} (unknown): no authorized prior build on ${expected.head.sha}.`);
-        return;
-      }
-      authBuildId = authRun.id;
-    }
-
     if (precedingBuild) {
       const { data: run } = await github.rest.actions.getWorkflowRun({
         ...context.repo, run_id: precedingBuild,
@@ -122,21 +66,14 @@ async function approve({ github, context, core, vouchStatus,
       // Approve older builds first, and let them acquire concurrency before
       // releasing a newer build. Otherwise an older queued run could start
       // last and cancel the label-triggered build that carries approval.
-      const settled = ['in_progress', 'completed'];
-      if (vouchStatus !== 'unknown' || unrelatedUnknownLabel || Date.parse(run.created_at) < eventTime) {
-        settled.push('pending');
-      }
-      if (!settled.includes(run.status) || run.conclusion === 'action_required') continue;
+      if (!['in_progress', 'completed'].includes(run.status) || run.conclusion === 'action_required') continue;
       precedingBuild = undefined;
     }
 
     const pending = runs.filter(run => run.conclusion === 'action_required' && !approved.has(run.id) &&
       // If the newest build already runs (e.g. a maintainer approved it),
       // don't resurrect an obsolete hold that could cancel that newer run.
-      // For an unrelated label on an unknown author's PR, never resurrect
-      // holds older than the authorized build either.
-      (run.path !== BUILD || (run.id >= authBuildId &&
-        (run.id === newestBuild.id || newestBuild.conclusion === 'action_required'))));
+      (run.path !== BUILD || run.id === newestBuild.id || newestBuild.conclusion === 'action_required'));
     if (!pending.length) return;
     const run = pending[0];
     // Recheck after the API reads, immediately before exercising write access.
