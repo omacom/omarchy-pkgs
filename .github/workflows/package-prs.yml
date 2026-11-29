@@ -459,47 +459,37 @@ jobs:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -o pipefail
-          owner=${GITHUB_REPOSITORY%%/*}
-          name=${GITHUB_REPOSITORY#*/}
           master_tree=$(git rev-parse 'HEAD^{tree}')
-          # Paginate through every open PR: gh pr list truncates at 500
-          # once the repository exceeds 500 open PRs.
-          # shellcheck disable=SC2016
-          gh api graphql --paginate -f owner="$owner" -f name="$name" -f query='
-            query($owner: String!, $name: String!, $endCursor: String) {
-              repository(owner: $owner, name: $name) {
-                pullRequests(states: OPEN, first: 100, after: $endCursor) {
-                  nodes { number headRefName baseRefName headRefOid mergeable headRepository { nameWithOwner } }
-                  pageInfo { hasNextPage endCursor }
-                }
-              }
-            }' --jq '.data.repository.pullRequests.nodes[] | select(.baseRefName == env.DEFAULT_BRANCH and .headRepository.nameWithOwner == env.GITHUB_REPOSITORY and (.headRefName == env.PREFIX or (.headRefName | startswith(env.PREFIX + "-")))) | "\(.number) \(.headRefName) \(.headRefOid) \(.mergeable)"' |
-          while read -r number branch head_oid mergeable; do
+          # Judge the branches the checkout fetched and look up only the PRs
+          # of overtaken ones: GitHub fails a listing of every open PR at random.
+          git for-each-ref --format='%(objectname) %(refname:lstrip=3)' refs/remotes/origin |
+          while read -r head_oid branch; do
+            [[ $branch == "$PREFIX" || $branch == "$PREFIX"-* ]] || continue
             jq -e --arg branch "$branch" 'any(.[]; .branch == $branch)' <<<"$GROUPS_JSON" >/dev/null && continue
-            reason=""
+            rc=0
             if [[ $branch == "$PREFIX" ]]; then
               reason="retired batch branch"
-            elif [[ $mergeable == CONFLICTING ]]; then
-              reason="conflicts with $DEFAULT_BRANCH"
-            elif git fetch -q --no-tags origin "$head_oid"; then
-              rc=0
-              tree=$(git merge-tree --write-tree HEAD FETCH_HEAD 2>/dev/null) || rc=$?
+            else
+              tree=$(git merge-tree --write-tree HEAD "$head_oid" 2>/dev/null) || rc=$?
               if (( rc == 0 )); then
-                [[ "${tree%%$'\n'*}" == "$master_tree" ]] || continue
+                [[ $tree == "$master_tree" ]] || continue
                 reason="already landed on $DEFAULT_BRANCH"
               elif (( rc == 1 )); then
                 reason="conflicts with $DEFAULT_BRANCH"
               else
-                echo "::warning::git merge-tree failed for #$number ($branch) with exit $rc; skipping"
+                echo "::warning::git merge-tree failed for $branch with exit $rc; skipping"
                 continue
               fi
-            else
-              continue
             fi
-            # Re-verify PR state, base, and head SHA immediately before closing
-            # so a concurrent push or retarget is never closed or deleted.
-            live=$(gh pr view "$number" -R "$GITHUB_REPOSITORY" --json state,baseRefName,headRefOid               --jq '"\(.state) \(.baseRefName) \(.headRefOid)"' 2>/dev/null) || continue
-            [[ "$live" == "OPEN $DEFAULT_BRANCH $head_oid" ]] || continue
+            # Only this repository's open PR, and only if nothing was pushed to
+            # it since the checkout judged it.
+            number=$(HEAD_OID=$head_oid gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" \
+              -f head="${GITHUB_REPOSITORY%%/*}:$branch" -f base="$DEFAULT_BRANCH" -f state=open \
+              --jq '.[] | select(.head.sha == env.HEAD_OID and .head.repo.full_name == env.GITHUB_REPOSITORY) | .number') || {
+              echo "::warning::could not look up the PR of $branch; the next run tries again"
+              continue
+            }
+            [[ -n $number ]] || continue
             echo "closing #$number ($branch): superseded ($reason)"
             gh pr close "$number" -R "$GITHUB_REPOSITORY" --delete-branch \
               --comment "Superseded: master has moved these packages on, or per-package PRs carry them now."
