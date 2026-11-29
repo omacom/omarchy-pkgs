@@ -78,8 +78,37 @@ if [[ $pagesize =~ ^[0-9]+$ && $pagesize -ne 4096 ]]; then
   client=(/usr/lib/steam/steam-4k-pages "${client[@]}")
 fi
 
+# A game's x86 Linux build runs through Valve's FEX tool, which takes x86
+# graphics drivers for the GPU from a guest graphics provider. Without one
+# (NVIDIA N1x and GB10 have no x86 userspace driver) the game exits as it
+# starts, so run such games through Proton instead. This is a workaround:
+# drop it once those machines have an x86 graphics path.
+x86_graphics() {
+  local provider
+  for provider in "${STEAM_COMPAT_GRAPHICS_PROVIDER:-}" \
+    /usr/share/guestos/fex-mesa/graphics_provider.json \
+    /usr/share/guestos/aurora-fex-mesa/graphics_provider.json; do
+    if [[ -r $provider ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Steam writes config.vdf back when it exits, so only change it beforehand. A
+# second launch (steam://...) hands its arguments to the running client.
+client_running() {
+  local pid
+  pid=$(cat "$HOME/.steam/steam.pid" 2>/dev/null) || return 1
+  [[ $pid =~ ^[0-9]+$ && $(cat "/proc/$pid/comm" 2>/dev/null) == "steam" ]]
+}
+
 cd "$steamroot"
 while :; do
+  if ! x86_graphics && ! client_running; then
+    /usr/lib/steam/steam-proton-native-games "$steamroot" || true
+  fi
+
   status=0
   "${client[@]}" "$@" || status=$?
   ((status == restart_status)) || exit "$status"

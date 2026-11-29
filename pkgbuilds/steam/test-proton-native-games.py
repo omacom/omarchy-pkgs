@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""Offline tests for steam-proton-native-games: a made-up appinfo cache and config.vdf in a temporary Steam root."""
+
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+from pathlib import Path
+import struct
+import tempfile
+import unittest
+
+SCRIPT = Path(__file__).with_name("steam-proton-native-games")
+loader = SourceFileLoader("proton_native_games", str(SCRIPT))
+seed = module_from_spec(spec_from_loader(loader.name, loader))
+loader.exec_module(seed)
+
+CONFIG = """"InstallConfigStore"
+{
+\t"Software"
+\t{
+\t\t"Valve"
+\t\t{
+\t\t\t"Steam"
+\t\t\t{
+\t\t\t\t"CompatToolMapping"
+\t\t\t\t{
+%s\t\t\t\t}
+\t\t\t\t"AutoUpdateWindowEnabled"\t\t"0"
+\t\t\t}
+\t\t}
+\t}
+}
+"""
+DEFAULT = '\t\t\t\t\t"0"\n\t\t\t\t\t{\n\t\t\t\t\t\t"name"\t\t"proton-experimental-arm64"\n\t\t\t\t\t\t"config"\t\t""\n\t\t\t\t\t\t"priority"\t\t"75"\n\t\t\t\t\t}\n'
+FORCED = '\t\t\t\t\t"30"\n\t\t\t\t\t{\n\t\t\t\t\t\t"name"\t\t"proton_9"\n\t\t\t\t\t\t"config"\t\t""\n\t\t\t\t\t\t"priority"\t\t"250"\n\t\t\t\t\t}\n'
+
+
+def appinfo(apps):
+    """Steam's appinfo.vdf, format 29: entries, then the table of key names they index."""
+    names = []
+
+    def key(name):
+        if name not in names:
+            names.append(name)
+        return struct.pack("<i", names.index(name))
+
+    def block(values):
+        out = b""
+        for name, value in values.items():
+            if isinstance(value, dict):
+                out += b"\x00" + key(name) + block(value)
+            else:
+                out += b"\x01" + key(name) + value.encode() + b"\0"
+        return out + b"\x08"
+
+    entries = b""
+    for appid, info in apps.items():
+        body = bytes(seed.ENTRY_PREAMBLE) + block({"appinfo": info})
+        entries += struct.pack("<II", appid, len(body)) + body
+    entries += struct.pack("<I", 0)
+    table = struct.pack("<I", len(names)) + b"".join(name.encode() + b"\0" for name in names)
+    return struct.pack("<IIq", seed.APPINFO_MAGIC, 1, 16 + len(entries)) + entries + table
+
+
+def app(kind, systems, launch=None):
+    info = {"common": {"type": kind, "oslist": systems}}
+    if launch:
+        info["config"] = {"launch": {"0": {"config": launch}}}
+    return info
+
+
+class SeedTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        (self.root / "config").mkdir()
+        (self.root / "appcache").mkdir()
+        self.config = self.root / "config" / "config.vdf"
+        (self.root / "appcache" / "appinfo.vdf").write_bytes(appinfo({
+            10: app("Game", "windows,macos,linux"),
+            20: app("game", "windows"),
+            30: app("Game", "windows,linux"),
+            40: app("Tool", "windows,linux"),
+            50: app("Game", "linux"),
+            60: app("Game", "windows,linux", {"oslist": "linux", "osarch": "arm64"}),
+        }))
+
+    def mapping(self):
+        _end, _indent, apps, _tool = seed.find_mapping(self.config.read_text())
+        return apps
+
+    def test_sets_the_default_tool_on_games_with_both_builds_only(self):
+        self.config.write_text(CONFIG % (DEFAULT + FORCED))
+        seed.main(str(self.root))
+
+        # Only the game with both builds and no tool of its own gains an entry;
+        # the tool chosen in Steam and everything around the block stay as they were.
+        added = '\t\t\t\t\t"10"\n\t\t\t\t\t{\n\t\t\t\t\t\t"name"\t\t"proton-experimental-arm64"\n\t\t\t\t\t\t"config"\t\t""\n\t\t\t\t\t\t"priority"\t\t"250"\n\t\t\t\t\t}\n'
+        self.assertEqual(self.config.read_text(), CONFIG % (DEFAULT + FORCED + added))
+
+    def test_an_override_removed_in_steam_stays_removed(self):
+        self.config.write_text(CONFIG % DEFAULT)
+        seed.main(str(self.root))
+        self.assertEqual(self.mapping(), {"0", "10", "30"})
+
+        self.config.write_text(CONFIG % DEFAULT)
+        seed.main(str(self.root))
+        self.assertEqual(self.mapping(), {"0"})
+
+    def test_leaves_steam_play_off_when_it_has_no_default_tool(self):
+        self.config.write_text(CONFIG % "")
+        seed.main(str(self.root))
+        self.assertEqual(self.config.read_text(), CONFIG % "")
+
+
+if __name__ == "__main__":
+    unittest.main()
