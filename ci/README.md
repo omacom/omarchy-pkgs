@@ -24,9 +24,9 @@ exception: its aarch64 build cross-compiles on a droplet too
   Docker and the GitHub runner (verifying its pinned `linux-x64` tarball
   SHA-256 before extracting; obsolete `RUNNER_VERSION`, `RUNNER_SHA256`, and
   `CLOUD_INIT` env overrides are ignored with a warning in favor of the
-  bundled template), registers it `--ephemeral` with a
-  registration token that expires in an hour, runs the job, and powers off, also when the runner download or
-  registration fails. The controller removes any other failed droplet at
+  bundled template), starts it once with a single-use JIT configuration
+  (`generate-jitconfig`), runs the job, and powers off, also when the runner
+  download or startup fails. The controller removes any other failed droplet at
   `MAX_AGE_MINUTES`.
 - **The controller deletes droplets** that are powered off, older than
   `MAX_AGE_MINUTES`, or still provisioning after `MAX_BOOT_MINUTES`, and
@@ -35,8 +35,7 @@ exception: its aarch64 build cross-compiles on a droplet too
   every region DigitalOcean lists it in stock. `REGIONS` only sets which
   regions go first. A refused create is logged with DigitalOcean's message.
 
-No secret reaches a builder. Signing and upload happen in the `publish` job on
-a GitHub-hosted runner.
+Signing and upload happen in the `publish` job on a GitHub-hosted runner.
 
 ## Operate it
 
@@ -153,7 +152,7 @@ DIGITALOCEAN_TOKEN=<account that pays for builders> GITHUB_TOKEN=<fine-grained P
 
 - The GitHub PAT is fine-grained and scoped to this repository: Actions read
   and write (to dispatch the scheduled workflows), Administration read and
-  write (for runner registration tokens).
+  write (for runner JIT configurations and removing unused runners).
 - The DigitalOcean token is written into the box's env file, so it is the
   account that pays. It needs ssh_key:read to attach `DO_SSH_KEYS`; without
   it every create is refused with 403.
