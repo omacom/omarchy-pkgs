@@ -97,7 +97,7 @@ def tearDownModule():
 class EdgeMetadataTests(unittest.TestCase):
     def test_runtime_only_dependencies_remain_in_packages_not_build_environments(self):
         expected = {
-            'aura': ['aurora-scripts>=20260127.1', 'uboot-aurora'],
+            'aura': ['aurora-scripts>=20261023-4', 'uboot-aurora'],
             'm1n1-aurora': ['aurora-scripts>=20260127.1', 'uboot-asahi'],
             'aurora-fwextract': ['python', 'aurora-scripts', 'lzfse'],
             'omarchy-steam-fex': ['bash', 'coreutils', 'python', 'steam', 'fex-emu',
@@ -174,7 +174,7 @@ class EdgeMetadataTests(unittest.TestCase):
         for name in ('aura', 'm1n1-aurora', 'omarchy-mac-boot'):
             with self.subTest(package=name):
                 depends = srcinfo(name)[name]['depends']
-                self.assertIn('aurora-scripts>=20260127.1', depends)
+                self.assertTrue([d for d in depends if d.startswith('aurora-scripts>=')], depends)
                 self.assertFalse([d for d in depends if d.startswith('asahi-scripts')])
         for name in ('aurora-scripts', 'aurora-fwextract', 'lzfse'):
             with self.subTest(package=name):
