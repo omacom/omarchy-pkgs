@@ -1,10 +1,8 @@
 #!/bin/bash
 set -euo pipefail
 
-# Every x86_64 linux-omarchy recipe ships OpenRazer's modules prebuilt as
-# $kernel-openrazer, and openrazer-driver ships the udev rules that bind them
-# and open their controls to the openrazer group. Keep both on one release so
-# the rules never name a device the modules do not drive.
+# The kernels' OpenRazer modules and openrazer-driver's udev rules stay on one
+# release, so the rules never name a device the modules do not drive.
 
 REPO_ROOT=$(realpath "${BASH_SOURCE[0]%/*}/..")
 PKGBUILDS=${1:-"$REPO_ROOT/pkgbuilds"}
