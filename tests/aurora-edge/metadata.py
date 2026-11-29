@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-NAMES = ['linux-aurora', 'aurora-userpages', 'mesa-aurora', 'aura', 'm1n1-aurora', 'uboot-aurora', 'aurora-bless',
+NAMES = ['linux-aurora', 'aurora-userpages', 'mesa-aurora', 'mesa-aurora-fex-guest', 'aura', 'm1n1-aurora', 'uboot-aurora', 'aurora-bless',
          'speakerguardd', 'aurora-audio', 'alsa-ucm-conf-aurora', 'omarchy-aurora-firmware',
          'speakersafetyd', 'bankstown', 'triforce-lv2', 'lzfse', 'aurora-scripts', 'aurora-fwextract',
          'muvm', 'fex-emu', 'fex-emu-rootfs-arch', 'widevine']
@@ -116,7 +116,7 @@ class EdgeMetadataTests(unittest.TestCase):
                 self.assertEqual(build_dependencies.strip(), '')
 
     def test_local_kernel_and_firmware_inputs_match_recipe_checksums(self):
-        for name in ('linux-aurora', 'mesa-aurora', 'omarchy-aurora-firmware'):
+        for name in ('linux-aurora', 'mesa-aurora', 'mesa-aurora-fex-guest', 'omarchy-aurora-firmware'):
             package = next(iter(srcinfo(name).values()))
             sources, digests = package['source'], package['sha256sums']
             self.assertEqual(len(sources), len(digests))
@@ -410,6 +410,32 @@ class EdgeMetadataTests(unittest.TestCase):
         self.assertEqual(package['replaces'], ['m1n1-aurora', 'm1n1-neo'])
         self.assertIn('linux-aurora<7.3.0', package['conflicts'])
         self.assertNotIn('aura', srcinfo('m1n1-aurora')['m1n1-aurora']['replaces'])
+
+    def test_mesa_aurora_fex_guest_matches_mesa_aurora_lockstep(self):
+        mesa = srcinfo('mesa-aurora')['mesa-aurora']
+        guest = srcinfo('mesa-aurora-fex-guest')['mesa-aurora-fex-guest']
+        self.assertEqual(guest['epoch'], mesa['epoch'])
+        self.assertEqual(guest['pkgver'], mesa['pkgver'])
+        self.assertEqual(guest['pkgrel'], mesa['pkgrel'])
+        self.assertEqual(guest['url'], mesa['url'])
+        self.assertEqual(guest['arch'], ['any'])
+        self.assertEqual(guest['groups'], ['omarchy-platform-apple-silicon'])
+        mesa_recipe = (ROOT / 'pkgbuilds' / 'mesa-aurora' / 'PKGBUILD').read_text()
+        guest_recipe = (ROOT / 'pkgbuilds' / 'mesa-aurora-fex-guest' / 'PKGBUILD').read_text()
+        mesa_commit = next(line.split('=', 1)[1] for line in mesa_recipe.splitlines()
+                           if line.startswith('_commit='))
+        guest_commit = next(line.split('=', 1)[1] for line in guest_recipe.splitlines()
+                            if line.startswith('_commit='))
+        self.assertEqual(guest_commit, mesa_commit)
+        exact = f"{mesa['epoch'][0]}:{mesa['pkgver'][0]}-{mesa['pkgrel'][0]}"
+        self.assertEqual(guest['depends'], [f'mesa-aurora={exact}', f'vulkan-aurora={exact}', 'util-linux'])
+        build_dependencies = subprocess.check_output(
+            ['bash', '-c', 'source "$1"; printf "%s\\n" "${depends[@]}"',
+             'fixture', str(ROOT / 'pkgbuilds' / 'mesa-aurora-fex-guest' / 'PKGBUILD')], text=True)
+        self.assertEqual(build_dependencies.strip(), '')
+        service = (ROOT / 'pkgbuilds' / 'mesa-aurora-fex-guest' / 'aurora-fex-mesa.service').read_text()
+        self.assertIn('ConditionPathIsDirectory=/usr/share/guestos/fex-mesa/usr/lib32', service)
+        self.assertNotIn('ConditionPathExists=/usr/share/guestos/fex-mesa/graphics_provider.json', service)
 
 
 if __name__ == '__main__':
