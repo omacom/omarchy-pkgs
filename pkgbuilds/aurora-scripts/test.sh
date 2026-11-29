@@ -1,0 +1,168 @@
+#!/bin/bash
+# aurora-scripts: update-m1n1-boot-ctxr.patch on the tag's update-m1n1. Where the
+# system ESP has m1n1/boot-ctxr.bin (an M4 or later), update-m1n1 writes it the same
+# image as boot.bin, and refuses both when that image overflows the 16 MiB slot.
+set -euo pipefail
+
+package_dir=$(realpath "${BASH_SOURCE[0]%/*}")
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+
+fail() {
+  echo "not ok - $1" >&2
+  [[ $# -lt 2 ]] || printf '%s\n' "$2" >&2
+  exit 1
+}
+pass() {
+  echo "ok - $1"
+}
+
+# tests/update-m1n1.upstream is asahi-scripts 20261023's update-m1n1, byte for byte.
+upstream=$package_dir/tests/update-m1n1.upstream
+[[ $(sha256sum "$upstream" | cut -d' ' -f1) == "7a91a24aea0abe3e5df0d88b8681ed98ca9c9a9faac96201490e258bff232d53" ]] ||
+  fail "tests/update-m1n1.upstream is not asahi-scripts 20261023's update-m1n1"
+grep -Fqx "        update-m1n1-boot-ctxr.patch)" "$package_dir/PKGBUILD" ||
+  fail "the PKGBUILD does not list update-m1n1-boot-ctxr.patch as a source"
+
+work=$scratch/work
+esp=$scratch/esp
+mkdir -p "$work" "$scratch/bin" "$scratch/inputs"
+cp "$upstream" "$work/update-m1n1"
+(cd "$work" && patch -sNp1 <"$package_dir/update-m1n1-boot-ctxr.patch") || fail "the patch does not apply to the tag's update-m1n1"
+# The script's fixed paths, pointed into the scratch tree.
+sed -i -e "s#/run/.system-efi#$esp#g" -e "s#/run/m1n1.conf#$work/m1n1.conf#g" \
+  -e "s#/etc/default/update-m1n1#$work/default#g" "$work/update-m1n1"
+cat >"$work/functions.sh" <<EOF
+warn() { echo "\$*" >&2; }
+info() { :; }
+mount_sys_esp() { echo "mount \$1" >>"$scratch/calls"; mkdir -p "\$1/m1n1"; }
+EOF
+cat >"$scratch/bin/umount" <<EOF
+#!/bin/bash
+echo "umount \$*" >>"$scratch/calls"
+EOF
+# CP_FAIL names a destination suffix cp refuses, to stand in for a full ESP.
+cat >"$scratch/bin/cp" <<'EOF'
+#!/bin/bash
+if [[ -n ${CP_FAIL:-} && ${!#} == *"$CP_FAIL" ]]; then
+  echo "cp: no space left on device" >&2
+  exit 1
+fi
+exec /usr/bin/cp "$@"
+EOF
+chmod +x "$scratch/bin/umount" "$scratch/bin/cp"
+
+printf 'm1n1 stage 2\n' >"$scratch/inputs/m1n1.bin"
+printf 'u-boot\n' >"$scratch/inputs/u-boot-nodtb.bin"
+printf 'dtb a\n' >"$scratch/inputs/a.dtb"
+printf 'dtb b\n' >"$scratch/inputs/b.dtb"
+
+run_update() {
+  : >"$scratch/calls"
+  PATH=$scratch/bin:$PATH M1N1=$scratch/inputs/m1n1.bin U_BOOT=$scratch/inputs/u-boot-nodtb.bin \
+    DTBS="$scratch/inputs/a.dtb $scratch/inputs/b.dtb" CONFIG=$work/no-m1n1.conf \
+    sh "$work/update-m1n1" "$@"
+}
+expected() {
+  cat "$scratch/inputs/m1n1.bin" "$scratch/inputs/a.dtb" "$scratch/inputs/b.dtb"
+  gzip -c "$scratch/inputs/u-boot-nodtb.bin"
+}
+reset_esp() {
+  rm -rf "$esp"
+  mkdir -p "$esp/m1n1"
+  printf 'old boot.bin\n' >"$esp/m1n1/boot.bin"
+}
+same() { cmp -s "$1" "$2"; }
+
+expected >"$scratch/expected.bin"
+
+# M1 to M3: only boot.bin, and no boot-ctxr.bin appears.
+reset_esp
+out=$(run_update 2>&1) || fail "update-m1n1 failed without boot-ctxr.bin" "$out"
+same "$esp/m1n1/boot.bin" "$scratch/expected.bin" || fail "boot.bin is not the new image"
+[[ ! -e $esp/m1n1/boot-ctxr.bin ]] || fail "update-m1n1 created a boot-ctxr.bin on a Mac without one"
+[[ $out != *boot-ctxr* ]] || fail "update-m1n1 mentioned boot-ctxr.bin on a Mac without one" "$out"
+grep -qx "umount $esp" "$scratch/calls" || fail "update-m1n1 left the ESP mounted"
+pass "without boot-ctxr.bin only boot.bin is written"
+
+# M4 and later: a stale boot-ctxr.bin takes the new image and keeps the old one.
+reset_esp
+printf 'old boot-ctxr.bin\n' >"$esp/m1n1/boot-ctxr.bin"
+out=$(run_update 2>&1) || fail "update-m1n1 failed with boot-ctxr.bin" "$out"
+same "$esp/m1n1/boot-ctxr.bin" "$scratch/expected.bin" || fail "boot-ctxr.bin is not the new image"
+same "$esp/m1n1/boot.bin" "$scratch/expected.bin" || fail "boot.bin is not the new image beside boot-ctxr.bin"
+[[ $(cat "$esp/m1n1/boot-ctxr.bin.old") == "old boot-ctxr.bin" ]] || fail "boot-ctxr.bin.old is not the previous image"
+[[ ! -e $esp/m1n1/boot-ctxr.bin.new ]] || fail "boot-ctxr.bin.new was left behind"
+[[ $out == *"m1n1 updated at $esp/m1n1/boot-ctxr.bin"* ]] || fail "update-m1n1 did not report boot-ctxr.bin" "$out"
+pass "a stale boot-ctxr.bin takes the new image and keeps boot-ctxr.bin.old"
+
+# Again with nothing changed: boot-ctxr.bin.old stays the previous image.
+out=$(run_update 2>&1) || fail "the second update-m1n1 failed" "$out"
+[[ $(cat "$esp/m1n1/boot-ctxr.bin.old") == "old boot-ctxr.bin" ]] || fail "an unchanged rebuild replaced boot-ctxr.bin.old"
+same "$esp/m1n1/boot-ctxr.bin" "$scratch/expected.bin" || fail "an unchanged rebuild changed boot-ctxr.bin"
+pass "an unchanged rebuild keeps boot-ctxr.bin.old"
+
+# A boot-ctxr.bin that already holds the image is not written again.
+reset_esp
+expected >"$esp/m1n1/boot-ctxr.bin"
+inode=$(stat -c %i "$esp/m1n1/boot-ctxr.bin")
+out=$(run_update 2>&1) || fail "update-m1n1 failed beside a current boot-ctxr.bin" "$out"
+[[ $(stat -c %i "$esp/m1n1/boot-ctxr.bin") == "$inode" && ! -e $esp/m1n1/boot-ctxr.bin.old ]] ||
+  fail "update-m1n1 rewrote a boot-ctxr.bin that was already current"
+[[ $out != *boot-ctxr* ]] || fail "update-m1n1 reported a boot-ctxr.bin it did not change" "$out"
+pass "a current boot-ctxr.bin is not rewritten"
+
+# No room to stage boot-ctxr.bin.new: neither image changes and the ESP is unmounted.
+reset_esp
+printf 'old boot-ctxr.bin\n' >"$esp/m1n1/boot-ctxr.bin"
+if out=$(CP_FAIL=boot-ctxr.bin.new run_update 2>&1); then
+  fail "update-m1n1 succeeded without staging boot-ctxr.bin" "$out"
+fi
+[[ $(cat "$esp/m1n1/boot.bin") == "old boot.bin" && $(cat "$esp/m1n1/boot-ctxr.bin") == "old boot-ctxr.bin" ]] ||
+  fail "a failed staging changed an image"
+[[ ! -e $esp/m1n1/boot.bin.new && ! -e $esp/m1n1/boot-ctxr.bin.new ]] || fail "a failed staging left files behind" "$(ls -a "$esp/m1n1")"
+grep -qx "umount $esp" "$scratch/calls" || fail "update-m1n1 left the ESP mounted after a failed staging"
+pass "a failed staging changes neither image"
+
+# No room for boot-ctxr.bin.old: the new image still goes in, with a warning.
+reset_esp
+printf 'old boot-ctxr.bin\n' >"$esp/m1n1/boot-ctxr.bin"
+out=$(CP_FAIL=boot-ctxr.bin.old run_update 2>&1) || fail "update-m1n1 failed when it could not keep boot-ctxr.bin.old" "$out"
+same "$esp/m1n1/boot-ctxr.bin" "$scratch/expected.bin" || fail "boot-ctxr.bin is not the new image without boot-ctxr.bin.old"
+[[ $out == *"could not keep $esp/m1n1/boot-ctxr.bin.old"* ]] || fail "update-m1n1 did not warn about boot-ctxr.bin.old" "$out"
+pass "a missing boot-ctxr.bin.old does not hold back the update"
+
+# A link is never followed or replaced.
+reset_esp
+printf 'elsewhere\n' >"$scratch/elsewhere.bin"
+ln -s "$scratch/elsewhere.bin" "$esp/m1n1/boot-ctxr.bin"
+out=$(run_update 2>&1) || fail "update-m1n1 failed beside a linked boot-ctxr.bin" "$out"
+[[ -L $esp/m1n1/boot-ctxr.bin && $(cat "$scratch/elsewhere.bin") == "elsewhere" ]] || fail "update-m1n1 wrote through a linked boot-ctxr.bin"
+pass "a linked boot-ctxr.bin is left alone"
+
+# A TARGET given, as omarchy-mac-boot's boot-ctxr hook passes, writes only that file.
+reset_esp
+printf 'old boot-ctxr.bin\n' >"$esp/m1n1/boot-ctxr.bin"
+out=$(run_update "$scratch/staged.bin" 2>&1) || fail "update-m1n1 failed with a TARGET" "$out"
+same "$scratch/staged.bin" "$scratch/expected.bin" || fail "the TARGET is not the new image"
+[[ $(cat "$esp/m1n1/boot-ctxr.bin") == "old boot-ctxr.bin" ]] || fail "update-m1n1 with a TARGET changed boot-ctxr.bin"
+[[ ! -s $scratch/calls ]] || fail "update-m1n1 with a TARGET mounted the ESP" "$(cat "$scratch/calls")"
+pass "a TARGET leaves the system ESP alone"
+
+# An image over the 16 MiB slot changes neither file on an M4, and is still written on an M3.
+head -c $((16 << 20)) /dev/zero >"$scratch/inputs/m1n1.bin"
+reset_esp
+printf 'old boot-ctxr.bin\n' >"$esp/m1n1/boot-ctxr.bin"
+if out=$(run_update 2>&1); then
+  fail "update-m1n1 accepted an image over the 16 MiB slot" "$out"
+fi
+[[ $(cat "$esp/m1n1/boot.bin") == "old boot.bin" ]] || fail "an oversized image replaced boot.bin"
+[[ $(cat "$esp/m1n1/boot-ctxr.bin") == "old boot-ctxr.bin" ]] || fail "an oversized image replaced boot-ctxr.bin"
+[[ ! -e $esp/m1n1/boot.bin.new && ! -e $esp/m1n1/boot.bin.old && ! -e $esp/m1n1/boot-ctxr.bin.old ]] ||
+  fail "an oversized image left files behind" "$(ls -a "$esp/m1n1")"
+[[ $out == *"16 MiB slot"* ]] || fail "update-m1n1 did not name the 16 MiB slot" "$out"
+grep -qx "umount $esp" "$scratch/calls" || fail "update-m1n1 left the ESP mounted after refusing"
+reset_esp
+out=$(run_update 2>&1) || fail "update-m1n1 refused a large image on a Mac without boot-ctxr.bin" "$out"
+[[ $(stat -c %s "$esp/m1n1/boot.bin") -gt $((16 << 20)) ]] || fail "the large image did not reach boot.bin"
+pass "an image over 16 MiB is refused only where boot-ctxr.bin exists"
