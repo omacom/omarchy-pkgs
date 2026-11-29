@@ -1712,8 +1712,16 @@ test('should-push-pr.sh skips unchanged PRs and human WIP fixes while refreshing
 
     const ghStub = `#!/bin/bash
 set -euo pipefail
-if [[ "$1" == "api" ]]; then
-  if [[ "$STUB_PR" == "" ]]; then echo ""; else echo "$STUB_PR"; fi
+if [[ "$1" == "api" && "$2" == repos/*/compare/* ]]; then
+  # GitHub's compare status, from the test's own repository.
+  range=\${2##*/}; base=\${range%...*}; head=\${range#*...}
+  [[ -z "\${STUB_COMPARE_FAIL:-}" ]] || exit 1
+  if git merge-base --is-ancestor "$base" "$head"; then echo ahead; else echo behind; fi
+elif [[ "$1" == "api" && "$*" == *state=closed* ]]; then
+  [[ "\${STUB_CLOSED:-}" != fail ]] || exit 1
+  printf '%s' "\${STUB_CLOSED:-[]}" | jq -r "\${*: -1}"
+elif [[ "$1" == "api" ]]; then
+  echo "$STUB_PR"
 elif [[ "$1" == "pr" && "$2" == "view" ]]; then
   printf "%s|%s|%s|%s|%s|%s|%s\n" "$STUB_MERGEABLE" "$STUB_COMMITS" "$STUB_FIRST_OID" "$STUB_TIP_OID" "$STUB_AUTHOR" "$STUB_DATE" "$STUB_CHECKS"
 fi
@@ -1743,6 +1751,39 @@ fi
     // 1. No open PR -> push=true (new)
     assert.deepEqual(run('auto/sync-upstream-demo', { STUB_PR: '', STUB_MERGEABLE: '', STUB_COMMITS: '0', STUB_AUTHOR: '' }),
       { push: 'true', pr: '', reason: 'new' });
+
+    // 1b. The branch's PR merges after this run checked master out: no open PR is left.
+    const none = { STUB_PR: '', STUB_MERGEABLE: '', STUB_COMMITS: '0', STUB_AUTHOR: '' };
+    const closed = (sha, merged_at = recentDate) => ({ ...none, STUB_CLOSED: JSON.stringify([{ merged_at, merge_commit_sha: sha }]) });
+    const runOid = git(work, ['rev-parse', 'HEAD']);
+    git(work, ['checkout', '-q', '-f', '--detach', runOid]);
+    git(work, ['merge', '-q', '--no-ff', '-m', 'merge the bump', botOid]);
+    const mergeOid = git(work, ['rev-parse', 'HEAD']);
+    // Not on master: GitHub may serve a master older than the merge it reports.
+    git(work, ['push', '-q', 'origin', 'HEAD:refs/heads/merged']);
+    const apply = (oid, build) => {
+      git(work, ['checkout', '-q', '-f', '--detach', oid]);
+      writeFileSync(join(work, 'pkgbuilds/demo/PKGBUILD'), `pkgname=demo\npkgver=2.0\npkgrel=1\n_build=${build}\n`);
+    };
+    const push = env => run('auto/sync-upstream-demo', env);
+    apply(runOid, 1);
+    assert.deepEqual(push(closed(mergeOid)), { push: 'false', pr: '', reason: 'landed' });
+    // A newer update than the one that merged still opens, as does one whose PR was closed unmerged.
+    assert.deepEqual(push(closed(mergeOid, null)), { push: 'true', pr: '', reason: 'new' });
+    apply(runOid, 2);
+    assert.deepEqual(push(closed(mergeOid)), { push: 'true', pr: '', reason: 'new' });
+    // The bump merged and master reverted it since: the same files are an update again.
+    apply(mergeOid, 0);
+    git(work, ['commit', '-q', '-a', '-m', 'revert the bump']);
+    apply(git(work, ['rev-parse', 'HEAD']), 1);
+    assert.deepEqual(push(closed(mergeOid)), { push: 'true', pr: '', reason: 'new' });
+    apply(runOid, 1);
+    // A lookup, a merge commit or a comparison GitHub does not serve stops the push.
+    assert.throws(() => push({ ...closed(mergeOid), STUB_COMPARE_FAIL: '1' }));
+    assert.throws(() => push({ ...none, STUB_CLOSED: 'fail' }));
+    assert.throws(() => push(closed('deadbeefdeadbeefdeadbeefdeadbeefdeadbeef')));
+    git(work, ['checkout', '-q', '-f', 'master']);
+    writeFileSync(join(work, 'pkgbuilds/demo/PKGBUILD'), 'pkgname=demo\npkgver=2.0\npkgrel=1\n_build=1\n');
 
     // 2. Open PR with identical package files and settled checks -> push=false (unchanged)
     assert.deepEqual(run('auto/sync-upstream-demo', { STUB_PR: '42', STUB_MERGEABLE: 'MERGEABLE', STUB_COMMITS: '1', STUB_AUTHOR: 'omarchy-pkgs-sync' }),
