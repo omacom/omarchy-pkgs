@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-NAMES = ['linux-aurora', 'mesa-aurora', 'aura', 'm1n1-aurora', 'uboot-aurora', 'aurora-bless',
+NAMES = ['linux-aurora', 'aurora-userpages', 'mesa-aurora', 'aura', 'm1n1-aurora', 'uboot-aurora', 'aurora-bless',
          'speakerguardd', 'aurora-audio', 'alsa-ucm-conf-aurora', 'omarchy-aurora-firmware',
          'speakersafetyd', 'bankstown', 'triforce-lv2', 'lzfse', 'aurora-scripts', 'aurora-fwextract',
          'muvm', 'fex-emu', 'widevine']
@@ -295,6 +295,27 @@ class EdgeMetadataTests(unittest.TestCase):
         self.assertNotIn('/usr/lib/aurora-touchid/', recipe)
         self.assertIn('python -I tools/aurora-sep/tests/test_extract_mesa_calibration.py', recipe)
         self.assertIn('python: extract-mesa-calibration, for Touch ID', recipe)
+
+    def test_aurora_userpages_matches_linux_aurora_pin_and_omits_grub_hook(self):
+        # Standalone aurora-userpages stays pinned to linux-aurora's exact
+        # commit/version while leaving user4k=on bootloader setup to omarchy-mac-boot.
+        kernel = srcinfo('linux-aurora')['linux-aurora']
+        helper = srcinfo('aurora-userpages')['aurora-userpages']
+        self.assertEqual(helper['pkgver'], kernel['pkgver'])
+        self.assertEqual(helper['arch'], ['aarch64'])
+        self.assertEqual(helper['depends'], ['glibc'])
+        self.assertNotIn('replaces', helper)
+        self.assertNotIn('install', helper)
+        k_git = next(s for s in kernel['source'] if '#commit=' in s)
+        u_git = next(s for s in helper['source'] if '#commit=' in s)
+        self.assertEqual(u_git.split('#commit=', 1)[1], k_git.split('#commit=', 1)[1])
+        u_dir = ROOT / 'pkgbuilds/aurora-userpages'
+        u_recipe = (u_dir / 'PKGBUILD').read_text()
+        u_code = '\n'.join(l for l in u_recipe.splitlines() if not l.lstrip().startswith('#'))
+        self.assertNotIn('grub.d', u_code)
+        self.assertNotIn('grub-mkconfig', u_code)
+        self.assertFalse(list(u_dir.glob('*.hook')))
+        self.assertFalse([p for p in u_dir.iterdir() if 'grub' in p.name.lower()])
 
     def test_every_recipe_is_apple_silicon_only(self):
         for name in NAMES:
