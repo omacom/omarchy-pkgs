@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Offline tests for steam-proton-native-games: a made-up appinfo cache and config.vdf in a temporary Steam root."""
 
+import contextlib
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
+import io
 from pathlib import Path
 import struct
 import tempfile
@@ -113,6 +115,32 @@ class SeedTest(unittest.TestCase):
         self.config.write_text(CONFIG % DEFAULT)
         seed.main(str(self.root))
         self.assertEqual(self.mapping(), {"0"})
+
+    def test_keeps_config_as_it_was_before_the_first_change(self):
+        backup = self.root / "config" / "config.vdf.before-proton-native-games"
+        self.config.write_text(CONFIG % DEFAULT)
+        seed.main(str(self.root))
+        self.assertEqual(backup.read_text(), CONFIG % DEFAULT)
+
+        # A later change must not replace it with an already changed file.
+        (self.root / "config" / "proton-native-games").unlink()
+        self.config.write_text(CONFIG % (DEFAULT + FORCED))
+        seed.main(str(self.root))
+        self.assertEqual(backup.read_text(), CONFIG % DEFAULT)
+
+    def test_says_so_and_changes_nothing_when_a_format_is_unknown(self):
+        appinfo_file = self.root / "appcache" / "appinfo.vdf"
+        known = appinfo_file.read_bytes()
+        one_line = (CONFIG % DEFAULT).replace('\t\t\t\t}\n\t\t\t\t"Auto', '\t\t\t\t\t"1" { } }\n\t\t\t\t"Auto')
+        self.assertNotEqual(one_line, CONFIG % DEFAULT)
+        for cache, config in ((b"\x2a" + known[1:], CONFIG % DEFAULT), (known, one_line)):
+            appinfo_file.write_bytes(cache)
+            self.config.write_text(config)
+            output = io.StringIO()
+            with contextlib.redirect_stderr(output):
+                seed.main(str(self.root))
+            self.assertEqual(self.config.read_text(), config)
+            self.assertIn("no game was set", output.getvalue())
 
     def test_leaves_steam_play_off_when_it_has_no_default_tool(self):
         for mapping in ("", DEFAULT.replace("proton-experimental-arm64", "")):
