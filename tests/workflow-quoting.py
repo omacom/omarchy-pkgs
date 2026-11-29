@@ -67,6 +67,31 @@ def check_artifact_curls():
         m = re.search(r"(?:^|\s)--connect-timeout(?:=|\s+)(\d+(?:\.\d+)?)(?=\s|$)", cmd)
         check(m and float(m.group(1)) > 0, f"{name}: artifact curl missing positive --connect-timeout")
 
+def check_publish_proof_scope():
+    path = ROOT / ".github/workflows/publish.yml"
+    text = path.read_text()
+    workflow = yaml.safe_load(text)
+    triggers = workflow.get("on") or workflow.get(True) or {}
+    proof = ((triggers.get("workflow_dispatch") or {}).get("inputs") or {}).get("proof_run") or {}
+    check(proof.get("type") == "boolean" and proof.get("default") is False,
+          "publish.yml: proof_run must be an opt-in boolean dispatch input")
+
+    publish = workflow["jobs"]["publish"]
+    expected = "${{ github.event_name == 'workflow_dispatch' && inputs.proof_run && 'ci-proof' || '' }}"
+    check((publish.get("env") or {}).get("OMARCHY_PUBLISH_PREFIX") == expected,
+          "publish.yml: publish job must derive its prefix only from the manual proof_run input")
+    check("vars.OMARCHY_PUBLISH_PREFIX" not in text,
+          "publish.yml: a persistent repository variable must not override the scoped proof target")
+    overrides = [step.get("name", "<unnamed>") for step in publish.get("steps", [])
+                 if "OMARCHY_PUBLISH_PREFIX" in (step.get("env") or {})]
+    check(not overrides, f"publish.yml: steps override the job-scoped proof target: {overrides}")
+
+    readme = (ROOT / "README.md").read_text()
+    check("`proof_run`" in readme and "`ci-proof/`" in readme,
+          "README.md: manual proof publication instructions are missing")
+    check("`OMARCHY_PUBLISH_PREFIX`" not in readme,
+          "README.md: obsolete persistent proof-prefix instructions remain")
+
 def check_workflow_argv_boundaries():
     with tempfile.TemporaryDirectory() as td:
         root, repo, log, gh_env = Path(td), Path(td) / "repo", Path(td) / "calls.jsonl", Path(td) / "gh-env"
@@ -230,6 +255,7 @@ if __name__ == "__main__":
     check_runner_labels()
     check_basecamp_curls()
     check_artifact_curls()
+    check_publish_proof_scope()
     check_rclone_pins()
     check_workflow_argv_boundaries()
     check_local_action_lockfile()
