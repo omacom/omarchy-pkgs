@@ -97,9 +97,8 @@ printf 'PASS: an unscoped aarch64 plan builds chromium only in the x86_64 builde
 # which must not count as published. stalled's archive exists, but its "any"
 # name never answers: the archive must still count as published, and the plan
 # must not hang on it.
-port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
 cat > "$TEST_ROOT/server.py" <<'PY'
-import functools, http.server, sys, time
+import functools, http.server, os, sys, time
 
 class Handler(http.server.SimpleHTTPRequestHandler):
     def do_HEAD(self):
@@ -115,15 +114,25 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         pass
 
 handler = functools.partial(Handler, directory=sys.argv[2])
-http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), handler).serve_forever()
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+port_tmp = sys.argv[1] + ".tmp"
+with open(port_tmp, "w", encoding="utf-8") as f:
+    f.write(f"{server.server_address[1]}\n")
+os.replace(port_tmp, sys.argv[1])
+server.timeout = 0.2
+while os.path.exists(sys.argv[1]):
+    server.handle_request()
+server.server_close()
 PY
-python3 -I "$TEST_ROOT/server.py" "$port" "$TEST_ROOT/pkgs.omarchy.org" >/dev/null 2>&1 &
+python3 -I "$TEST_ROOT/server.py" "$TEST_ROOT/port" "$TEST_ROOT/pkgs.omarchy.org" </dev/null >/dev/null 2>&1 &
 server=$!
-trap 'kill "$server" 2>/dev/null; rm -rf "$TEST_ROOT"' EXIT
-for _ in {1..50}; do
-  curl -fsS -o /dev/null "http://127.0.0.1:$port/" 2>/dev/null && break
-  sleep 0.1
+trap 'kill "$server" 2>/dev/null || true; rm -rf "$TEST_ROOT"' EXIT
+for _ in {1..100}; do
+  [[ -s "$TEST_ROOT/port" ]] && break
+  sleep 0.05
 done
+[[ -s "$TEST_ROOT/port" ]] || { echo "FAIL: local HTTP test server failed to start" >&2; exit 1; }
+port=$(<"$TEST_ROOT/port")
 http_pids=()
 for arch in x86_64 aarch64; do
   (
