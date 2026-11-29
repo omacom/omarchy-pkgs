@@ -8,17 +8,20 @@
 #   <plan>: the files the promotion moves, one "pkgbase TAB pkgname TAB file"
 #   per line, from promote-channel's plan.
 #
-# The destination, the source and edge are each prepared once from the edge
-# builder image (omarchy-pkg-builder:latest-<arch>-edge) as the promotion
-# would leave them: the planned entries move from the channel's [omarchy]
-# repository to a [promoted] one. Each package is then installed in a fresh
-# container from that image, so packages that conflict with each other are
-# never installed together, and a dependency on another promoted package
-# resolves to the promoted version. A link problem fails the package unless
-# the source and edge, where it was built, show the same one: a problem the
-# source only has because an earlier promotion broke it is not excused. A
-# problem that blocks wherever it happens fails it too: it cannot be
-# installed, or pacman installed something else.
+# The destination is prepared once from the edge builder image
+# (omarchy-pkg-builder:latest-<arch>-edge) as the promotion would leave it:
+# the planned entries move from the channel's [omarchy] repository to a
+# [promoted] one. Each package is then installed in a fresh container from
+# that image, so packages that conflict with each other are never installed
+# together, and a dependency on another promoted package resolves to the
+# promoted version. Only when a package reports a link problem on the
+# destination is the source prepared as a baseline (and, for rc -> stable,
+# edge only when the source shares a destination link problem): a link
+# problem fails the package unless the source and edge, where it was built,
+# show the same one, so a problem the source only has because an earlier
+# promotion broke it is not excused. A problem that blocks wherever it
+# happens fails it too: it cannot be installed, or pacman installed
+# something else.
 set -euo pipefail
 BUILD_ROOT=$(realpath "${BASH_SOURCE[0]%/*}/..")
 source "$BUILD_ROOT/helpers/message-helpers.sh"
@@ -50,10 +53,13 @@ image="omarchy-pkg-builder:latest-$ARCH-edge"
   exit 1
 }
 platform=$(get_platform_arg "$ARCH")
-tag="omarchy-promotion-check:$ARCH-$$"
 results=$(mktemp -d)
+run_id="$ARCH-$$-${results##*.}"
+tag="omarchy-promotion-check:$run_id"
+prepare_cnames=()
 cleanup() {
   rm -rf "$results"
+  (( ${#prepare_cnames[@]} )) && "$CONTAINER_ENGINE" rm -f "${prepare_cnames[@]}" >/dev/null 2>&1 || true
   "$CONTAINER_ENGINE" rmi "$tag-$FROM" "$tag-$TO" "$tag-edge" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
@@ -72,7 +78,8 @@ done < "$PLAN"
 # For an rc -> stable baseline, edge keeps its own packages so RC versions in
 # the plan cannot manufacture a matching failure on edge.
 prepare() {
-  local channel=$1 cid
+  local channel=$1
+  local cname="omarchy-promotion-check-$run_id-$channel"
   local -a cmd=(/helpers/fast-ring-check.sh prepare-view "$channel" "$FROM" "$ARCH" "${names[@]}")
   if [[ $channel == edge && $FROM != edge ]]; then
     print_info "Preparing edge ($ARCH) as the build baseline..."
@@ -80,27 +87,25 @@ prepare() {
   else
     print_info "Preparing $channel ($ARCH) as this promotion would leave it..."
   fi
-  cid=$("$CONTAINER_ENGINE" create --user root "$platform" -v "$BUILD_ROOT/helpers:/helpers:ro" "$image" \
-    "${cmd[@]}")
-  if ! "$CONTAINER_ENGINE" start -a "$cid" > "$results/prepare-$channel.log" 2>&1 ||
-    ! "$CONTAINER_ENGINE" commit "$cid" "$tag-$channel" >/dev/null; then
-    tail -n 30 "$results/prepare-$channel.log" >&2
-    "$CONTAINER_ENGINE" rm "$cid" >/dev/null 2>&1 || true
+  prepare_cnames+=("$cname")
+  if ! "$CONTAINER_ENGINE" create --name "$cname" --user root "$platform" -v "$BUILD_ROOT/helpers:/helpers:ro" "$image" \
+    "${cmd[@]}" >/dev/null ||
+    ! "$CONTAINER_ENGINE" start -a "$cname" > "$results/prepare-$channel.log" 2>&1 ||
+    ! "$CONTAINER_ENGINE" commit "$cname" "$tag-$channel" >/dev/null; then
+    { tail -n 30 "$results/prepare-$channel.log" 2>/dev/null || true; } | sed 's/^/    | /' >&2
+    "$CONTAINER_ENGINE" rm -f "$cname" >/dev/null 2>&1 || true
     print_error "Could not prepare $channel ($ARCH); the check itself failed"
-    exit 1
+    return 1
   fi
-  "$CONTAINER_ENGINE" rm "$cid" >/dev/null
+  "$CONTAINER_ENGINE" rm "$cname" >/dev/null 2>&1 || true
 }
-prepare "$TO"
-prepare "$FROM"
-[[ $FROM == edge ]] || prepare edge
 
 # inspect <package> <channel>: install the package's planned file on the
 # prepared <channel> and record what would break there. The results come
 # back on stdout: the container, which runs the package's pacman hooks as
 # root, gets no writable mount of the host.
 inspect() {
-  local out=$results/$1 channel=$2
+  local out=$results/pkg/$1 channel=$2
   if [[ $channel == edge && $FROM != edge ]]; then
     # shellcheck disable=SC2016 # $1 and $2 expand in the container's shell
     "$CONTAINER_ENGINE" run --rm --user root "$platform" -e PROMOTION=1 \
@@ -116,54 +121,133 @@ inspect() {
     _ "$1=${file_of[$1]}" > "$out/$channel" 2> "$out/$channel.log"
 }
 
-# check_package <package>: the destination first; the source and edge only
-# when there is a link problem for them to excuse. The baseline is what
-# both of them show. "done" marks a check that ran to the end.
-check_package() {
-  local out=$results/$1
-  mkdir -p "$out"
-  inspect "$1" "$TO" || return 0
-  : > "$out/baseline"
-  if grep -q '^link' "$out/$TO"; then
-    inspect "$1" "$FROM" || return 0
-    if [[ $FROM == edge ]]; then
-      cp "$out/$FROM" "$out/baseline"
-    else
-      inspect "$1" edge || return 0
-      grep -Fxf "$out/edge" "$out/$FROM" > "$out/baseline" || true
-    fi
-  fi
-  bash -c 'source "$1"; channel_failures "$2" "$3"' _ \
-    "$BUILD_ROOT/helpers/fast-ring-check.sh" "$out/baseline" "$out/$TO" > "$out/failures" || return 0
-  touch "$out/done"
+# check_on <channel> <package>...: prepare <channel> and inspect each package
+# on it in parallel. "done" is cleared before each pass and rewritten only on
+# success (a baseline that records a rule does not count as success), so a
+# failed prepare or inspect fails closed without discarding diagnostics
+# already collected for other packages.
+check_on() {
+  local channel=$1 name
+  shift
+  for name in "$@"; do
+    mkdir -p "$results/pkg/$name"
+    rm -f "$results/pkg/$name/done"
+  done
+  prepare "$channel" || {
+    # Nothing has been inspected yet on a destination failure, so stop early
+    # instead of blaming every package in the plan.
+    [[ $channel != "$TO" ]] || exit 1
+    return 0
+  }
+  print_info "Checking $# package(s) on $channel ($ARCH)..."
+  for name in "$@"; do
+    while (( $(jobs -rp | wc -l) >= JOBS )); do wait -n || true; done
+    (
+      if inspect "$name" "$channel"; then
+        if [[ $channel == "$TO" ]] || ! grep -q '^rule' "$results/pkg/$name/$channel"; then
+          touch "$results/pkg/$name/$channel.done" "$results/pkg/$name/done"
+        fi
+      fi
+    ) &
+  done
+  wait
 }
 
-print_info "Checking ${#names[@]} package(s) on $TO ($ARCH)..."
+check_on "$TO" "${names[@]}"
+
+need_from=()
 for name in "${names[@]}"; do
-  while (( $(jobs -rp | wc -l) >= JOBS )); do wait -n || true; done
-  check_package "$name" &
+  if [[ -f $results/pkg/$name/done ]] && grep -q '^link' "$results/pkg/$name/$TO"; then
+    need_from+=("$name")
+  fi
 done
-wait
+if (( ${#need_from[@]} )); then
+  check_on "$FROM" "${need_from[@]}"
+  if [[ $FROM != edge ]]; then
+    need_edge=()
+    for name in "${need_from[@]}"; do
+      out=$results/pkg/$name
+      [[ -f $out/done ]] || continue
+      grep '^link' "$out/$TO" | grep -Fxf - "$out/$FROM" > "$out/shared-from" || true
+      [[ -s $out/shared-from ]] && need_edge+=("$name")
+    done
+    if (( ${#need_edge[@]} )); then
+      check_on edge "${need_edge[@]}"
+    fi
+  fi
+fi
 
 failed=0
+has_pkg_failures=0
 for name in "${names[@]}"; do
-  if [[ ! -f $results/$name/done ]]; then
+  out=$results/pkg/$name
+  if [[ ! -f $out/done ]]; then
     print_error "$name: the check itself failed on $ARCH"
-    tail -n 20 "$results/$name"/*.log 2>/dev/null >&2 || true
-    failed=1
-  elif [[ -s $results/$name/failures ]]; then
-    print_error "$name does not run on $TO ($ARCH):"
-    awk -F'\t' '{ printf "  %s: %s\n", $2, $3 }' "$results/$name/failures"
-    # pacman's own words when it would not install the package.
-    if grep -q '^rule' "$results/$name/failures"; then
-      { grep -E '^(error|warning|:: )' "$results/$name/$TO.log" || true; } | tail -n 8 | sed 's/^/    | /'
+    if [[ ! -f $out/$TO.done ]]; then
+      fail_channel=$TO
+    elif [[ ! -f $out/$FROM.done ]]; then
+      fail_channel=$FROM
+    else
+      fail_channel=edge
     fi
+    {
+      # A baseline's rule is why its check failed, and may be in no log.
+      if [[ $fail_channel != "$TO" && -f $out/$fail_channel ]]; then
+        awk -F'\t' '$1 == "rule" { print $3 }' "$out/$fail_channel"
+      fi
+      tail -n 20 "$out/$fail_channel.log" 2>/dev/null || true
+    } | sed 's/^/    | /' >&2
+    failed=1
+    if [[ -f $out/$TO.done ]]; then
+      : > "$out/baseline"
+      if [[ $FROM != edge && -f $out/$FROM.done ]]; then
+        cp "$out/shared-from" "$out/baseline"
+      else
+        grep '^link' "$out/$TO" > "$out/baseline" || true
+      fi
+      if bash -c 'source "$1"; channel_failures "$2" "$3"' _ \
+        "$BUILD_ROOT/helpers/fast-ring-check.sh" "$out/baseline" "$out/$TO" > "$out/failures" &&
+        [[ -s $out/failures ]]; then
+        print_error "$name does not run on $TO ($ARCH):"
+        awk -F'\t' '{ printf "  %s: %s\n", $2, $3 }' "$out/failures"
+        if grep -q '^rule' "$out/failures"; then
+          { grep -E '^(error|warning|:: )' "$out/$TO.log" || true; } | tail -n 8 | sed 's/^/    | /'
+        fi
+        has_pkg_failures=1
+      fi
+    fi
+    continue
+  fi
+  : > "$out/baseline"
+  if [[ -f $out/edge ]]; then
+    if [[ $FROM == edge ]]; then
+      cp "$out/edge" "$out/baseline"
+    else
+      grep -Fxf "$out/edge" "$out/shared-from" > "$out/baseline" || true
+    fi
+  fi
+  if ! bash -c 'source "$1"; channel_failures "$2" "$3"' _ \
+    "$BUILD_ROOT/helpers/fast-ring-check.sh" "$out/baseline" "$out/$TO" > "$out/failures"; then
+    print_error "$name: the check itself failed on $ARCH"
+    failed=1
+    continue
+  fi
+  if [[ -s $out/failures ]]; then
+    print_error "$name does not run on $TO ($ARCH):"
+    awk -F'\t' '{ printf "  %s: %s\n", $2, $3 }' "$out/failures"
+    # pacman's own words when it would not install the package.
+    if grep -q '^rule' "$out/failures"; then
+      { grep -E '^(error|warning|:: )' "$out/$TO.log" || true; } | tail -n 8 | sed 's/^/    | /'
+    fi
+    has_pkg_failures=1
     failed=1
   fi
 done
 if (( failed )); then
   print_error "Refusing to promote $FROM -> $TO ($ARCH)."
-  print_info "Leave these out until $TO's Arch snapshot has what they were built against."
+  if (( has_pkg_failures )); then
+    print_info "Leave these out until $TO's Arch snapshot has what they were built against."
+  fi
   exit 1
 fi
 print_success "Every promoted file runs on $TO ($ARCH)"
