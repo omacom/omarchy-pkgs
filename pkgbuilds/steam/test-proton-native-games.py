@@ -48,21 +48,25 @@ def appinfo(apps):
         for name, value in values.items():
             if isinstance(value, dict):
                 out += b"\x00" + key(name) + block(value)
+            elif isinstance(value, int):
+                out += b"\x02" + key(name) + struct.pack("<i", value)
+            elif isinstance(value, bytes):
+                out += value
             else:
                 out += b"\x01" + key(name) + value.encode() + b"\0"
         return out + b"\x08"
 
     entries = b""
     for appid, info in apps.items():
-        body = bytes(seed.ENTRY_PREAMBLE) + block({"appinfo": info})
+        body = bytes(60) + block({"appinfo": info})
         entries += struct.pack("<II", appid, len(body)) + body
     entries += struct.pack("<I", 0)
     table = struct.pack("<I", len(names)) + b"".join(name.encode() + b"\0" for name in names)
-    return struct.pack("<IIq", seed.APPINFO_MAGIC, 1, 16 + len(entries)) + entries + table
+    return struct.pack("<IIq", 0x07564429, 1, 16 + len(entries)) + entries + table
 
 
 def app(kind, systems, launch=None):
-    info = {"common": {"type": kind, "oslist": systems}}
+    info = {"common": {"type": kind, "oslist": systems, "metacritic_score": 87}}
     if launch:
         info["config"] = {"launch": {"0": {"config": launch}}}
     return info
@@ -82,7 +86,10 @@ class SeedTest(unittest.TestCase):
             30: app("Game", "windows,linux"),
             40: app("Tool", "windows,linux"),
             50: app("Game", "linux"),
-            60: app("Game", "windows,linux", {"oslist": "linux", "osarch": "arm64"}),
+            60: app("Game", "windows,linux", {"oslist": "linux", "osarch": "x86,arm64"}),
+            # A value type this doesn't know: skipped, and the games after it still read.
+            70: {"common": {"type": "Game", "oslist": "windows,linux"}, "broken": b"\x63"},
+            80: app("Game", "windows,linux"),
         }))
 
     def mapping(self):
@@ -96,21 +103,23 @@ class SeedTest(unittest.TestCase):
         # Only the game with both builds and no tool of its own gains an entry;
         # the tool chosen in Steam and everything around the block stay as they were.
         added = '\t\t\t\t\t"10"\n\t\t\t\t\t{\n\t\t\t\t\t\t"name"\t\t"proton-experimental-arm64"\n\t\t\t\t\t\t"config"\t\t""\n\t\t\t\t\t\t"priority"\t\t"250"\n\t\t\t\t\t}\n'
-        self.assertEqual(self.config.read_text(), CONFIG % (DEFAULT + FORCED + added))
+        self.assertEqual(self.config.read_text(), CONFIG % (DEFAULT + FORCED + added + added.replace('"10"', '"80"')))
 
     def test_an_override_removed_in_steam_stays_removed(self):
         self.config.write_text(CONFIG % DEFAULT)
         seed.main(str(self.root))
-        self.assertEqual(self.mapping(), {"0", "10", "30"})
+        self.assertEqual(self.mapping(), {"0", "10", "30", "80"})
 
         self.config.write_text(CONFIG % DEFAULT)
         seed.main(str(self.root))
         self.assertEqual(self.mapping(), {"0"})
 
     def test_leaves_steam_play_off_when_it_has_no_default_tool(self):
-        self.config.write_text(CONFIG % "")
-        seed.main(str(self.root))
-        self.assertEqual(self.config.read_text(), CONFIG % "")
+        for mapping in ("", DEFAULT.replace("proton-experimental-arm64", "")):
+            self.config.write_text(CONFIG % mapping)
+            seed.main(str(self.root))
+            self.assertEqual(self.config.read_text(), CONFIG % mapping)
+            self.assertFalse((self.root / "config" / "proton-native-games").exists())
 
 
 if __name__ == "__main__":

@@ -88,15 +88,18 @@ x86_graphics() {
   for provider in "${STEAM_COMPAT_GRAPHICS_PROVIDER:-}" \
     /usr/share/guestos/fex-mesa/graphics_provider.json \
     /usr/share/guestos/aurora-fex-mesa/graphics_provider.json; do
-    if [[ -r $provider ]]; then
+    if [[ -f $provider && -r $provider ]]; then
       return 0
     fi
   done
   return 1
 }
 
-# Steam writes config.vdf back when it exits, so only change it beforehand. A
-# second launch (steam://...) hands its arguments to the running client.
+# Steam reads config.vdf as it starts and writes it back when it exits, so
+# only change it while no client is alive. The client and all it starts
+# inherit this lock, which covers a client that is still starting; a second
+# launch (steam://...) finds it held and hands its arguments to that client.
+# The pid check covers a client started before this launcher took locks.
 client_running() {
   local pid
   pid=$(cat "$HOME/.steam/steam.pid" 2>/dev/null) || return 1
@@ -104,8 +107,9 @@ client_running() {
 }
 
 cd "$steamroot"
+exec 9>"$steamroot/.launcher.lock"
 while :; do
-  if ! x86_graphics && ! client_running; then
+  if ! x86_graphics && flock -n 9 && ! client_running; then
     /usr/lib/steam/steam-proton-native-games "$steamroot" || true
   fi
 
