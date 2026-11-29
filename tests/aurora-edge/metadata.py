@@ -183,7 +183,7 @@ class EdgeMetadataTests(unittest.TestCase):
     def test_fex_emu_declares_the_libraries_its_tools_link(self):
         packages = srcinfo('fex-emu')
         package = packages['fex-emu']
-        for dep in ('xxhash', 'fmt', 'erofsfuse', 'squashfuse', 'fex-emu-rootfs-arch', 'util-linux'):
+        for dep in ('xxhash', 'fmt', 'erofsfuse', 'squashfuse', 'fex-emu-rootfs-arch>=20261012-1', 'util-linux'):
             self.assertIn(dep, package['depends'])
         self.assertNotIn('muvm', package['depends'])
         self.assertNotIn('qt6-declarative', package['depends'])
