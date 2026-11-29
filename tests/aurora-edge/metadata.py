@@ -379,7 +379,10 @@ class EdgeMetadataTests(unittest.TestCase):
         package = srcinfo('m1n1-aurora')['m1n1-aurora']
         # On edge, aura replaces m1n1-aurora; replacing it back would swap on every update.
         self.assertEqual(package['replaces'], ['m1n1-neo'])
-        self.assertEqual(package['conflicts'], ['m1n1', 'aura', 'm1n1-neo', 'linux-aurora<7.2.11.aurora16'])
+        self.assertEqual(
+            package['conflicts'],
+            ['m1n1', 'aura', 'm1n1-neo', 'linux-aurora<7.2.11.aurora16', 'linux-aurora>=7.3.0'],
+        )
         # The kernel floor is a conflict: linux-aurora depends on m1n1, so a dependency would loop.
         self.assertFalse(any(d.startswith('linux-aurora') for d in package['depends']))
         self.assertNotIn('install', package)
