@@ -1,15 +1,13 @@
 #cloud-config
 # Ephemeral GitHub Actions runner for omarchy-pkgs package builds.
 #
-# Boots an Ubuntu droplet, installs docker and the runner, registers ONCE with
-# --ephemeral, runs exactly one job, then powers off. The controller (or the
-# reaper) deletes the powered-off droplet. Nothing here holds a long-lived
-# credential: the registration token is single-use and expires in an hour.
+# Boots an Ubuntu droplet, installs docker and the runner, starts once with a
+# single-use JIT configuration, runs one job, then powers off. The controller
+# (or the reaper) deletes the powered-off droplet.
 #
-# Substitute before use:
-#   __REPO__            owner/name
-#   __RUNNER_TOKEN__    registration token (gh api -X POST repos/O/R/actions/runners/registration-token)
-#   __RUNNER_LABELS__   e.g. omarchy-builder
+# Placeholders substituted by ci/controller.sh (wrapped in double underscores):
+#   RUNNER_JIT_CONFIG  encoded JIT config (POST repos/O/R/actions/runners/generate-jitconfig)
+#   SSH_KEYS_JSON      JSON array of operator SSH public keys
 
 # Operators can reach a builder by key while it lives; it powers off after
 # one job anyway. Keys are substituted by the controller (__SSH_KEYS_JSON__).
@@ -21,9 +19,9 @@ chpasswd:
   expire: false
 ssh_authorized_keys: __SSH_KEYS_JSON__
 
-# Bound the entire bootstrap (apt, docker, download, registration) so a hang
-# before run.sh cannot leave an unregistered droplet idling active. Cancelled
-# right after config.sh succeeds.
+# Bound the entire bootstrap (apt, docker, download, session setup) so a hang
+# before the runner starts listening cannot leave an idle droplet active.
+# Cancelled once run.sh logs "Listening for Jobs".
 bootcmd:
   - systemd-run --unit=runner-bootstrap-deadline --on-boot=9min --timer-property=DefaultDependencies=no --property=DefaultDependencies=no --timer-property=AccuracySec=1s /usr/bin/systemctl --no-block poweroff
 
@@ -52,6 +50,14 @@ write_files:
       [Unit]
       JobTimeoutSec=60s
 
+  # Single-use JIT configuration in tmpfs, read and removed by runcmd before
+  # starting the runner.
+  - path: /run/runner-jitconfig
+    permissions: "0600"
+    owner: root:root
+    content: |
+      __RUNNER_JIT_CONFIG__
+
   # defer: write after users/groups exist, so /home/runner is created by
   # useradd (owned by runner) rather than by this module as root.
   - path: /home/runner/start.sh
@@ -65,6 +71,10 @@ write_files:
       # after cloud-final, on success or failure: the controller deletes
       # powered-off droplets, but counts a running one as still booting until
       # MAX_AGE_MINUTES.
+      jit_config=""
+      IFS= read -r jit_config || :
+      exec </dev/null
+      [[ -n $jit_config ]] || { echo "missing runner JIT config" >&2; exit 1; }
       cd /home/runner
       mkdir -p actions-runner
       cd actions-runner
@@ -91,15 +101,22 @@ write_files:
         (( i < 15 )) || { echo "docker daemon not ready" >&2; exit 1; }
         sleep 1
       done
-      runner_host=$(hostname)
-      ./config.sh --unattended --ephemeral \
-        --url "https://github.com/__REPO__" \
-        --token "__RUNNER_TOKEN__" \
-        --name "do-${runner_host}" \
-        --labels "__RUNNER_LABELS__" \
-        --replace
-      sudo systemctl stop runner-bootstrap-deadline.timer
-      ./run.sh
+      disarm_on_listen() {
+        local line
+        while IFS= read -r line || [[ -n $line ]]; do
+          printf '%s\n' "$line"
+          if [[ $line == *": Listening for Jobs" ]]; then
+            if ! sudo systemctl stop runner-bootstrap-deadline.timer; then
+              sudo systemctl --no-block poweroff || :
+              exit 1
+            fi
+            exec cat
+          fi
+        done
+        echo "runner exited before listening for jobs" >&2
+        return 1
+      }
+      ACTIONS_RUNNER_INPUT_JITCONFIG="$jit_config" ./run.sh 2>&1 | disarm_on_listen
 
 runcmd:
   # With no account ssh key attached, DO expires root's password, and sshd
@@ -110,8 +127,15 @@ runcmd:
     if ! today=$(date +%F) || ! chage -d "$today" -M -1 root; then
       echo "Could not clear root password expiry" >&2
     fi
+    # Restrict link-local metadata access to root on the host and reject it from
+    # Docker containers before starting the runner.
+    iptables -w -I OUTPUT -d 169.254.169.254/32 -m owner ! --uid-owner 0 -j REJECT
+    iptables -w -N DOCKER-USER 2>/dev/null || :
+    iptables -w -I DOCKER-USER -d 169.254.169.254/32 -j REJECT
     systemctl --no-block enable --now docker
     chown -R runner:runner /home/runner
+    exec </run/runner-jitconfig
+    rm -f /run/runner-jitconfig
     sudo -u runner /home/runner/start.sh > /home/runner/runner.log 2>&1
 
 # Always power off after cloud-final finishes (success or failure) so a broken
