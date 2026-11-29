@@ -369,27 +369,111 @@ void test_device_input_state_guide_and_syn_dropped() {
   ev.value = 0;
   CHECK(!state.on_event(ev, 11100).launch_guide);
 
-  // 2015 Steam Controller: capacitive trackpad touch (BTN_THUMB) resting while
-  // tapping Guide must still launch, whereas a real button chord must not.
+  // 2015 Steam Controller: capacitive trackpad touch (BTN_THUMB/BTN_THUMB2)
+  // plus off-center trackpad coordinates (ABS_HAT0X/Y, ABS_RX/RY) resting or
+  // moving slightly during a Guide tap must still launch, whereas a real button
+  // or stick deflection (ABS_X) still counts as a chord.
   DeviceInputState sc2015;
-  sc2015.set_ignore_thumb_touch_chords(true);
+  sc2015.set_touch_pad_profile(TouchPadProfile::kSteam2015);
+  sc2015.tracker().set_has_rx_ry(true);
+  sc2015.tracker().seed_axis(ABS_X, AxisRange{-32767, 32767, 0}, 0);
+  sc2015.tracker().seed_axis(ABS_HAT0X, AxisRange{-32767, 32767, 0}, 0);
+  sc2015.tracker().seed_axis(ABS_RX, AxisRange{-32767, 32767, 0}, 0);
   ev.type = EV_KEY;
   ev.code = BTN_THUMB;
   ev.value = 1;
   CHECK(!sc2015.on_event(ev, 20000).launch_guide);
+  ev.type = EV_ABS;
+  ev.code = ABS_HAT0X;
+  ev.value = -20000;
+  CHECK(!sc2015.on_event(ev, 20000).launch_guide);
+  ev.type = EV_KEY;
+  ev.code = BTN_THUMB2;
+  ev.value = 1;
+  CHECK(!sc2015.on_event(ev, 20010).launch_guide);
+  ev.type = EV_ABS;
+  ev.code = ABS_RX;
+  ev.value = 20000;
+  CHECK(!sc2015.on_event(ev, 20010).launch_guide);
+  ev.type = EV_SYN;
+  ev.code = SYN_REPORT;
+  ev.value = 0;
+  CHECK(!sc2015.on_event(ev, 20010).launch_guide);
+
+  ev.type = EV_KEY;
   ev.code = BTN_MODE;
   ev.value = 1;
   CHECK(!sc2015.on_event(ev, 20100).launch_guide);
+  // Slight right-pad thumb drift while Guide is held must not cancel launch.
+  ev.type = EV_ABS;
+  ev.code = ABS_RX;
+  ev.value = 26000;
+  CHECK(!sc2015.on_event(ev, 20150).launch_guide);
+  ev.type = EV_KEY;
+  ev.code = BTN_MODE;
   ev.value = 0;
   CHECK(sc2015.on_event(ev, 20250).launch_guide);
-  ev.code = BTN_SOUTH;
-  ev.value = 1;
-  CHECK(!sc2015.on_event(ev, 20300).launch_guide);
+
+  // Pushing the analog stick (ABS_X) before Guide still suppresses launch.
+  ev.type = EV_ABS;
+  ev.code = ABS_X;
+  ev.value = 22000;
+  CHECK(!sc2015.on_event(ev, 20280).launch_guide);
+  ev.type = EV_KEY;
   ev.code = BTN_MODE;
   ev.value = 1;
-  CHECK(!sc2015.on_event(ev, 20350).launch_guide);
+  CHECK(!sc2015.on_event(ev, 20300).launch_guide);
   ev.value = 0;
+  CHECK(!sc2015.on_event(ev, 20350).launch_guide);
+  ev.type = EV_ABS;
+  ev.code = ABS_X;
+  ev.value = 0;
+  CHECK(!sc2015.on_event(ev, 20360).launch_guide);
+
+  // Real button chord on 2015 Steam Controller still suppresses launch.
+  ev.type = EV_KEY;
+  ev.code = BTN_SOUTH;
+  ev.value = 1;
+  CHECK(!sc2015.on_event(ev, 20400).launch_guide);
+  ev.code = BTN_MODE;
+  ev.value = 1;
   CHECK(!sc2015.on_event(ev, 20450).launch_guide);
+  ev.value = 0;
+  CHECK(!sc2015.on_event(ev, 20550).launch_guide);
+
+  // Steam Deck / 2026 Steam Controller (IBEX): resting thumbs on trackpads
+  // (ABS_HAT0X/Y, ABS_HAT1X/Y) must not suppress Guide, while right stick
+  // (ABS_RX) still suppresses it.
+  DeviceInputState ibex;
+  ibex.set_touch_pad_profile(TouchPadProfile::kSteamDeckIbex);
+  ibex.tracker().set_has_rx_ry(true);
+  ibex.tracker().seed_axis(ABS_HAT0X, AxisRange{-32767, 32767, 0}, 0);
+  ibex.tracker().seed_axis(ABS_HAT1Y, AxisRange{-32767, 32767, 0}, 0);
+  ibex.tracker().seed_axis(ABS_RX, AxisRange{-32767, 32767, 0}, 0);
+  ev.type = EV_ABS;
+  ev.code = ABS_HAT0X;
+  ev.value = -20000;
+  CHECK(!ibex.on_event(ev, 30000).launch_guide);
+  ev.code = ABS_HAT1Y;
+  ev.value = 20000;
+  CHECK(!ibex.on_event(ev, 30000).launch_guide);
+  ev.type = EV_KEY;
+  ev.code = BTN_MODE;
+  ev.value = 1;
+  CHECK(!ibex.on_event(ev, 30100).launch_guide);
+  ev.value = 0;
+  CHECK(ibex.on_event(ev, 30200).launch_guide);
+
+  ev.type = EV_ABS;
+  ev.code = ABS_RX;
+  ev.value = 20000;
+  CHECK(!ibex.on_event(ev, 30300).launch_guide);
+  ev.type = EV_KEY;
+  ev.code = BTN_MODE;
+  ev.value = 1;
+  CHECK(!ibex.on_event(ev, 30350).launch_guide);
+  ev.value = 0;
+  CHECK(!ibex.on_event(ev, 30450).launch_guide);
 
   // Evdev timestamps distinguish a queued 2s hold from a short tap even if
   // read in a single stalled batch.

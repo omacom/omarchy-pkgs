@@ -634,9 +634,31 @@ bool AxisTracker::on_abs_event(uint16_t code, int32_t value) {
   return false;
 }
 
+bool is_touch_pad_axis(uint16_t code, TouchPadProfile profile) noexcept {
+  switch (profile) {
+    case TouchPadProfile::kSteam2015:
+      return code == ABS_HAT0X || code == ABS_HAT0Y || code == ABS_RX ||
+             code == ABS_RY;
+    case TouchPadProfile::kSteamDeckIbex:
+      return code == ABS_HAT0X || code == ABS_HAT0Y || code == ABS_HAT1X ||
+             code == ABS_HAT1Y;
+    case TouchPadProfile::kNone:
+      return false;
+  }
+  return false;
+}
+
 bool AxisTracker::has_displaced() const noexcept {
   for (const auto& [_, st] : states_) {
     if (st.displaced) return true;
+  }
+  return false;
+}
+
+bool AxisTracker::has_displaced_chord_axis(
+    TouchPadProfile profile) const noexcept {
+  for (const auto& [code, st] : states_) {
+    if (st.displaced && !is_touch_pad_axis(code, profile)) return true;
   }
   return false;
 }
@@ -651,11 +673,15 @@ bool DeviceInputState::is_chord_key(uint16_t code) const noexcept {
   if (code == BTN_MODE) return false;
   // On 2015 Steam Controllers (28de:1102/1142), hid-steam reports capacitive
   // trackpad touch as BTN_THUMB/BTN_THUMB2; a resting thumb is not a chord.
-  if (ignore_thumb_touch_chords_ &&
+  if (touch_pad_profile_ == TouchPadProfile::kSteam2015 &&
       (code == BTN_THUMB || code == BTN_THUMB2)) {
     return false;
   }
   return true;
+}
+
+bool DeviceInputState::is_chord_axis(uint16_t code) const noexcept {
+  return !is_touch_pad_axis(code, touch_pad_profile_);
 }
 
 EventAction DeviceInputState::on_event(const struct input_event& ev,
@@ -681,9 +707,9 @@ EventAction DeviceInputState::on_event(const struct input_event& ev,
       held_keys_.insert(ev.code);
       if (ev.code == BTN_MODE) {
         guide_press_ms_ = now_ms;
-        // If another button or displaced D-pad/stick is already held when
+        // If another non-touch button or non-trackpad axis is already held when
         // Guide goes down, treat this as a chord rather than a standalone tap.
-        bool pre_held = tracker_.has_displaced();
+        bool pre_held = tracker_.has_displaced_chord_axis(touch_pad_profile_);
         if (!pre_held) {
           for (uint16_t k : held_keys_) {
             if (is_chord_key(k)) {
@@ -717,7 +743,7 @@ EventAction DeviceInputState::on_event(const struct input_event& ev,
 
   if (ev.type == EV_ABS) {
     const bool act = tracker_.on_abs_event(ev.code, ev.value);
-    if (act && guide_press_ms_.has_value()) {
+    if (act && guide_press_ms_.has_value() && is_chord_axis(ev.code)) {
       // D-pad or stick movement while Guide is held is a chord, not a tap.
       guide_chord_used_ = true;
     }
@@ -747,7 +773,7 @@ void DeviceInputState::clear() {
   tracker_.clear();
   held_keys_.clear();
   dropping_sync_ = false;
-  ignore_thumb_touch_chords_ = false;
+  touch_pad_profile_ = TouchPadProfile::kNone;
   guide_press_ms_.reset();
   guide_chord_used_ = false;
 }
@@ -1281,8 +1307,15 @@ ProbeResult probe_gamepad(const std::string& event_name,
   }
 
   out.input.clear();
-  out.input.set_ignore_thumb_touch_chords(
-      id.vendor == 0x28de && (id.product == 0x1102 || id.product == 0x1142));
+  if (id.vendor == 0x28de) {
+    if (id.product == 0x1102 || id.product == 0x1142) {
+      out.input.set_touch_pad_profile(TouchPadProfile::kSteam2015);
+    } else if (id.product == 0x1205 || id.product == 0x1302 ||
+               id.product == 0x1303 || id.product == 0x1304 ||
+               id.product == 0x1305) {
+      out.input.set_touch_pad_profile(TouchPadProfile::kSteamDeckIbex);
+    }
+  }
   out.abs_codes.clear();
   if (test_bit(ev_bits, EV_ABS)) {
     // Inform AxisTracker before seeding ABS_Z/ABS_RZ (codes 2/5) whether

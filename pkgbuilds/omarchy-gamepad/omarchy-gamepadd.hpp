@@ -54,6 +54,12 @@ struct AxisRange {
   int32_t flat = 0;
 };
 
+enum class TouchPadProfile {
+  kNone,
+  kSteam2015,      // 28de:1102/1142: BTN_THUMB/THUMB2 + ABS_HAT0X/Y + ABS_RX/RY
+  kSteamDeckIbex,  // 28de:1205/1302..1305: ABS_HAT0X/Y + ABS_HAT1X/Y
+};
+
 class AxisTracker {
  public:
   void set_has_rx_ry(bool has_rx_ry) noexcept { has_rx_ry_ = has_rx_ry; }
@@ -63,6 +69,8 @@ class AxisTracker {
   // Returns true if this EV_ABS event represents deliberate user activity.
   bool on_abs_event(uint16_t code, int32_t value);
   [[nodiscard]] bool has_displaced() const noexcept;
+  [[nodiscard]] bool has_displaced_chord_axis(
+      TouchPadProfile profile) const noexcept;
   void clear();
 
  private:
@@ -88,8 +96,8 @@ class DeviceInputState {
  public:
   static constexpr int64_t kGuideShortPressMaxMs = 1000;
 
-  void set_ignore_thumb_touch_chords(bool ignore) noexcept {
-    ignore_thumb_touch_chords_ = ignore;
+  void set_touch_pad_profile(TouchPadProfile profile) noexcept {
+    touch_pad_profile_ = profile;
   }
   AxisTracker& tracker() noexcept { return tracker_; }
   const AxisTracker& tracker() const noexcept { return tracker_; }
@@ -101,11 +109,12 @@ class DeviceInputState {
 
  private:
   [[nodiscard]] bool is_chord_key(uint16_t code) const noexcept;
+  [[nodiscard]] bool is_chord_axis(uint16_t code) const noexcept;
 
   AxisTracker tracker_;
   std::unordered_set<uint16_t> held_keys_;
   bool dropping_sync_ = false;
-  bool ignore_thumb_touch_chords_ = false;
+  TouchPadProfile touch_pad_profile_ = TouchPadProfile::kNone;
   std::optional<int64_t> guide_press_ms_;
   bool guide_chord_used_ = false;
 };
