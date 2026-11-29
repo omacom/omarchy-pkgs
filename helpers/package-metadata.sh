@@ -687,7 +687,7 @@ package_build_host() {
   local name="$1" arch="$2"
 
   case "$name:$arch" in
-  chromium:aarch64) echo x86_64 ;;
+  chromium:aarch64 | mesa-aurora-fex-guest:aarch64) echo x86_64 ;;
   *) echo "$arch" ;;
   esac
 }
