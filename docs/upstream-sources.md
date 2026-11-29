@@ -216,7 +216,7 @@ fails. The failing recipe stays unchanged and the run still reports failure.
 
 ## Tracked upstream watches
 
-Across `pkgbuilds/`, **206** active packages track upstream directly (**160** via
+Across `pkgbuilds/`, **207** active packages track upstream directly (**161** via
 `upstream.watch`, **35** via legacy top-level `upstream`, and **11** via
 `.omarchy/upstream.sh`). Each package's `.omarchy/package.json` is the source of
 truth for the full inventory; the tables below record the **50** active `upstream.watch`
@@ -327,7 +327,7 @@ excluded from automatic AUR updates and retain manual maintenance holds.
 - `linuxqq`, `spark-hwmon-dkms`, and `yt6801-dkms`: retain their watch
   declarations while held for manual verification.
 
-**Hardware, boot, firmware, and pinned local holds without upstream watches (23):**
+**Hardware, boot, firmware, and pinned local holds without upstream watches (22):**
 - Apple Silicon / Aurora boot, kernel, audio, and graphics: `alsa-ucm-conf-aurora`,
   `aurora-audio`, `aurora-bless`, `linux-aurora`, `m1n1-aurora`, `mesa-aurora`,
   `omarchy-aurora-firmware`, `uboot-asahi`, `uboot-aurora`. (`m1n1-aurora` and
@@ -340,7 +340,7 @@ excluded from automatic AUR updates and retain manual maintenance holds.
   `linux-firmware-cirrus-dx13260`,
   `raspberry-pi-4-bluetooth-firmware`, `speakerguardd`.
 - Benchmarks, toolkits, and local apps: `aura`, `geekbench`, `geekbench6`,
-  `omarchy-amiga-screensaver`, `omarchy-tiny-background`, `openvino-genai`.
+  `omarchy-amiga-screensaver`, `openvino-genai`.
 
 ## Package-specific boundaries
 
