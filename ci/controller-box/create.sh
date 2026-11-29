@@ -100,16 +100,25 @@ existing=$(do_api "droplets?tag_name=omarchy-controller" | jq '.droplets | lengt
 if (( existing > 0 )); then echo "a controller droplet already exists" >&2; exit 1; fi
 
 known_hosts=$(mktemp)
+creating=0
 droplet_id=""
+ready=0
 installed=0
 cleanup() {
   rm -f "$known_hosts"
   if [[ -n $droplet_id && $installed == 0 ]]; then
-    echo "setup of controller droplet $droplet_id did not complete (it may already hold /etc/omarchy-controller.env and have running timers); delete it (doctl compute droplet delete $droplet_id) and check for omarchy-builder droplets before rerunning create.sh, or on the box install /etc/omarchy-controller.env if missing (root:controller, 0640) and run: cd /etc/systemd/system && systemctl enable --now omarchy-*.timer" >&2
+    if (( ready )); then
+      echo "setup of controller droplet $droplet_id did not complete (it may already hold /etc/omarchy-controller.env and have running timers); delete it (doctl compute droplet delete $droplet_id) and check for omarchy-builder droplets before rerunning create.sh, or on the box install /etc/omarchy-controller.env if missing (root:controller, 0640) and run: cd /etc/systemd/system && systemctl enable --now omarchy-*.timer" >&2
+    else
+      echo "setup of controller droplet $droplet_id did not complete before cloud-init finished; delete it (doctl compute droplet delete $droplet_id) before rerunning create.sh" >&2
+    fi
+  elif (( creating )) && [[ -z $droplet_id ]]; then
+    echo "controller droplet creation did not return an id; check DigitalOcean for any droplet tagged omarchy-controller before rerunning create.sh" >&2
   fi
 }
 trap cleanup EXIT
 
+creating=1
 created=$(do_api droplets -X POST --data-binary @- <<<"$body")
 droplet_id=$(jq -er '.droplet.id | select(type == "number" and . == floor and . > 0)' <<<"$created")
 droplet_name=$(jq -er '.droplet.name | strings' <<<"$created")
@@ -144,7 +153,6 @@ ssh_opts=(
 if ssh -F /dev/null -G -o KnownHostsCommand=none -- localhost >/dev/null 2>&1; then
   ssh_opts+=(-o KnownHostsCommand=none)
 fi
-ready=0
 ssh_err=""
 for (( i = 0; i < 60; i++ )); do
   if ssh_err=$(ssh -n "${ssh_opts[@]}" -o StrictHostKeyChecking=ask -- "root@$ip" 'fin=0; [ ! -f /run/cloud-init/result.json ] || fin=1
