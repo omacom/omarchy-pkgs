@@ -8,8 +8,10 @@
 set -euo pipefail
 ROOT=$(realpath "${BASH_SOURCE[0]%/*}/..")
 
+TEST_DIR=$(mktemp -d)
+trap 'rm -rf "$TEST_DIR"' EXIT
 export REPO=o/r DIGITALOCEAN_TOKEN=x GITHUB_TOKEN=x
-export LOCK=/tmp/controller-test.lock
+export LOCK="$TEST_DIR/controller.lock"
 unset MAX_AGE_MINUTES MAX_BOOT_MINUTES RUNNER_VERSION RUNNER_SHA256 CLOUD_INIT
 CONTROLLER_LIBRARY_ONLY=1 source "$ROOT/ci/controller.sh"
 
@@ -20,7 +22,7 @@ ago() { date -u -d "@$((TEST_NOW - $1))" +%FT%TZ; }
 
 # Calls are recorded to a file: the controller invokes the API functions
 # inside command substitutions, and a subshell cannot append to an array.
-CALLS_FILE=$(mktemp); trap 'rm -f "$CALLS_FILE"' EXIT
+CALLS_FILE="$TEST_DIR/calls"
 # MAX_AGE_MINUTES in both ci/controller.sh and controller.env.example must stay
 # above the longest workflow timeout-minutes on non-hosted (self-hosted builder)
 # jobs, with headroom for each file's MAX_BOOT_MINUTES plus cloud-init,
@@ -342,7 +344,7 @@ LIST_FAILS=1; run 1; check "a failed droplet list fails the tick" 0 0
 grep -q '^gh' "$CALLS_FILE" && { echo "FAIL: a failed droplet list still scanned the queue"; exit 1; }
 
 # The create body must carry the tag (reaper scope) and substituted user-data.
-BODY_FILE=$(mktemp); trap 'rm -f "$CALLS_FILE" "$BODY_FILE"' EXIT
+BODY_FILE="$TEST_DIR/body"
 do_api() {
   case "$1" in
     droplets) printf '%s' "${*: -1}" >"$BODY_FILE"; echo '{"droplet":{"id":1}}' ;;
@@ -368,8 +370,7 @@ jq -e '.ssh_keys == [123]' "$BODY_FILE" >/dev/null \
 
 # Obsolete RUNNER_VERSION, RUNNER_SHA256, and CLOUD_INIT env overrides warn and
 # still provision with the bundled template so rollout never stalls.
-CUSTOM_CLOUD_INIT=$(mktemp)
-trap 'rm -f "$CALLS_FILE" "$BODY_FILE" "$CUSTOM_CLOUD_INIT"' EXIT
+CUSTOM_CLOUD_INIT="$TEST_DIR/cloud-init"
 printf '# CUSTOM_CLOUD_INIT_SENTINEL\n' >"$CUSTOM_CLOUD_INIT"
 for env_case in "RUNNER_VERSION=0.0.0-obsolete" "RUNNER_SHA256=deadbeef" "CLOUD_INIT=$CUSTOM_CLOUD_INIT"; do
   : >"$BODY_FILE"
