@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-NAMES = ['linux-aurora', 'mesa-aurora', 'aura', 'm1n1-aurora', 'uboot-aurora', 'aurora-bless',
+NAMES = ['linux-aurora', 'aurora-userpages', 'mesa-aurora', 'aura', 'm1n1-aurora', 'uboot-aurora', 'aurora-bless',
          'speakerguardd', 'aurora-audio', 'alsa-ucm-conf-aurora', 'omarchy-aurora-firmware',
          'speakersafetyd', 'bankstown', 'triforce-lv2', 'lzfse', 'aurora-scripts', 'aurora-fwextract',
          'muvm', 'fex-emu', 'widevine']
@@ -295,6 +295,26 @@ class EdgeMetadataTests(unittest.TestCase):
         self.assertNotIn('/usr/lib/aurora-touchid/', recipe)
         self.assertIn('python -I tools/aurora-sep/tests/test_extract_mesa_calibration.py', recipe)
         self.assertIn('python: extract-mesa-calibration, for Touch ID', recipe)
+
+    def test_aurora_userpages_matches_linux_aurora_pin_and_omits_grub_hook(self):
+        # Standalone aurora-userpages stays pinned to linux-aurora's exact
+        # commit/version while leaving user4k=on bootloader setup to omarchy-mac-boot.
+        kernel = srcinfo('linux-aurora')['linux-aurora']
+        helper = srcinfo('aurora-userpages')['aurora-userpages']
+        self.assertEqual(helper['pkgver'], kernel['pkgver'])
+        self.assertEqual(helper['arch'], ['aarch64'])
+        self.assertEqual(helper['depends'], ['glibc'])
+        self.assertNotIn('replaces', helper)
+        k_recipe = (ROOT / 'pkgbuilds/linux-aurora/PKGBUILD').read_text()
+        u_recipe = (ROOT / 'pkgbuilds/aurora-userpages/PKGBUILD').read_text()
+        k_commit = next(line.split('=', 1)[1] for line in k_recipe.splitlines()
+                        if line.startswith('_commit='))
+        u_commit = next(line.split('=', 1)[1] for line in u_recipe.splitlines()
+                        if line.startswith('_commit='))
+        self.assertEqual(u_commit, k_commit)
+        u_code = '\n'.join(l for l in u_recipe.splitlines() if not l.lstrip().startswith('#'))
+        self.assertNotIn('grub.d', u_code)
+        self.assertNotIn('grub-mkconfig', u_code)
 
     def test_every_recipe_is_apple_silicon_only(self):
         for name in NAMES:
