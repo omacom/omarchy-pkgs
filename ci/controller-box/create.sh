@@ -105,7 +105,7 @@ installed=0
 cleanup() {
   rm -f "$known_hosts"
   if [[ -n $droplet_id && $installed == 0 ]]; then
-    echo "controller droplet $droplet_id was created without /etc/omarchy-controller.env; delete it (doctl compute droplet delete $droplet_id) before rerunning create.sh, or install /etc/omarchy-controller.env and enable omarchy-*.timer manually" >&2
+    echo "setup of controller droplet $droplet_id did not complete (it may already hold /etc/omarchy-controller.env and have running timers); delete it (doctl compute droplet delete $droplet_id) and check for omarchy-builder droplets before rerunning create.sh, or on the box install /etc/omarchy-controller.env if missing (root:controller, 0640) and run: cd /etc/systemd/system && systemctl enable --now omarchy-*.timer" >&2
   fi
 }
 trap cleanup EXIT
