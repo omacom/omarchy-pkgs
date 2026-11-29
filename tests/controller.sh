@@ -567,3 +567,81 @@ if out=$(CLEANUP_FAIL=1 SIZES="small gone" create_droplet); then echo "FAIL: fai
 [[ $out == *"could not delete unused runner 88"* && $out == *"no size in 'small gone' can be created in any region"* ]] \
   && echo "PASS: a failed unused-runner DELETE logs and still returns failure" \
   || { echo "FAIL: cleanup failure logging"; echo "$out"; cat "$CALLS_FILE"; exit 1; }
+
+# Real do_api, gh_api, and dispatch.sh read headers from curl --config
+# and preserve stdin request bodies.
+(
+  FAKE_BIN="$TEST_DIR/curl-bin"
+  mkdir -p "$FAKE_BIN"
+  cat >"$FAKE_BIN/curl" <<'STUB'
+#!/bin/bash
+set -euo pipefail
+: >"$CURL_ARGV_FILE"
+: >"$CURL_CONFIG_FILE"
+: >"$CURL_STDIN_FILE"
+read_stdin=0
+while (( $# > 0 )); do
+  printf '%s\n' "$1" >>"$CURL_ARGV_FILE"
+  case "$1" in
+    --config|-K)
+      shift
+      printf '%s\n' "$1" >>"$CURL_ARGV_FILE"
+      cat "$1" >"$CURL_CONFIG_FILE"
+      ;;
+    --data|--data-binary|-d)
+      shift
+      printf '%s\n' "$1" >>"$CURL_ARGV_FILE"
+      [[ $1 == @- ]] && read_stdin=1
+      ;;
+  esac
+  shift
+done
+if (( read_stdin )); then
+  cat >"$CURL_STDIN_FILE"
+fi
+STUB
+  chmod +x "$FAKE_BIN/curl"
+  export PATH="$FAKE_BIN:$PATH"
+  export CURL_ARGV_FILE="$TEST_DIR/curl-argv"
+  export CURL_CONFIG_FILE="$TEST_DIR/curl-config"
+  export CURL_STDIN_FILE="$TEST_DIR/curl-stdin"
+  unset REF
+  export REPO=o/r DIGITALOCEAN_TOKEN=do-header-tok GITHUB_TOKEN=gh-header-tok
+  CONTROLLER_LIBRARY_ONLY=1 source "$ROOT/ci/controller.sh"
+
+  do_api droplets -X POST --data-binary @- <<<'{"hello":"world"}'
+  if grep -Fq "$DIGITALOCEAN_TOKEN" "$CURL_ARGV_FILE" ||
+     [[ $(<"$CURL_CONFIG_FILE") != 'header = "Authorization: Bearer do-header-tok"' ]] ||
+     [[ $(<"$CURL_STDIN_FILE") != '{"hello":"world"}' ]]; then
+    echo "FAIL: do_api header config or stdin body"; cat "$CURL_ARGV_FILE" "$CURL_CONFIG_FILE" "$CURL_STDIN_FILE"; exit 1
+  fi
+
+  gh_api "repos/$REPO/actions/runs"
+  if grep -Fq "$GITHUB_TOKEN" "$CURL_ARGV_FILE" ||
+     [[ $(<"$CURL_CONFIG_FILE") != 'header = "Authorization: Bearer gh-header-tok"' ]]; then
+    echo "FAIL: gh_api header config"; cat "$CURL_ARGV_FILE" "$CURL_CONFIG_FILE"; exit 1
+  fi
+
+  "$ROOT/ci/dispatch.sh" sync-rebuilds >/dev/null
+  if grep -Fq "$GITHUB_TOKEN" "$CURL_ARGV_FILE" ||
+     ! grep -Fxq -- '--connect-timeout' "$CURL_ARGV_FILE" ||
+     ! grep -Fxq -- '--max-time' "$CURL_ARGV_FILE" ||
+     [[ $(<"$CURL_CONFIG_FILE") != 'header = "Authorization: Bearer gh-header-tok"' ]] ||
+     [[ $(<"$CURL_STDIN_FILE") != '{"ref":"master","inputs":{}}' ]]; then
+    echo "FAIL: dispatch.sh header config, timeouts, or stdin body"; cat "$CURL_ARGV_FILE" "$CURL_CONFIG_FILE" "$CURL_STDIN_FILE"; exit 1
+  fi
+
+  : >"$CURL_ARGV_FILE"
+  for bad_tok in $'bad\ntok' $'bad\rtok' 'bad"tok' 'bad\tok'; do
+    if DIGITALOCEAN_TOKEN=$bad_tok do_api droplets >/dev/null 2>&1 || [[ -s $CURL_ARGV_FILE ]]; then
+      echo "FAIL: do_api accepted unsupported token characters"; exit 1
+    fi
+    if GITHUB_TOKEN=$bad_tok gh_api "repos/$REPO/actions/runs" >/dev/null 2>&1 || [[ -s $CURL_ARGV_FILE ]]; then
+      echo "FAIL: gh_api accepted unsupported token characters"; exit 1
+    fi
+    if GITHUB_TOKEN=$bad_tok "$ROOT/ci/dispatch.sh" sync-rebuilds >/dev/null 2>&1 || [[ -s $CURL_ARGV_FILE ]]; then
+      echo "FAIL: dispatch.sh accepted unsupported token characters"; exit 1
+    fi
+  done
+)
+echo "PASS: do_api, gh_api, and dispatch.sh pass API headers via curl config and preserve stdin bodies"

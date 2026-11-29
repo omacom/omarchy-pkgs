@@ -170,4 +170,7 @@ DIGITALOCEAN_TOKEN=<account that pays for builders> GITHUB_TOKEN=<fine-grained P
 - `ADMIN_GITHUB_USERS` names whose GitHub SSH keys get root on the box and
   the builders. Set it; the default is a fixed list in `create.sh`. Every
   listed user must have at least one GitHub SSH key.
+- After creating the droplet, `create.sh` waits for root SSH (compare the
+  prompted fingerprint against the DigitalOcean Droplet Console before
+  confirming), installs `/etc/omarchy-controller.env`, and enables the timers.
 - The script refuses to create a second controller.

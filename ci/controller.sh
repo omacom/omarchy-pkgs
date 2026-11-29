@@ -69,15 +69,20 @@ log() { echo "$(date '+%F %T') $*"; }
 # minute later, and a retried create could start a second droplet.
 do_api() { # do_api <path> [curl args...]
   local path=$1; shift
+  [[ $DIGITALOCEAN_TOKEN != *[$'\r\n"\\']* ]] || { log "DIGITALOCEAN_TOKEN contains unsupported characters" >&2; return 1; }
   # --fail-with-body: a refused create still prints why.
   curl -sS --fail-with-body --connect-timeout 10 --max-time 30 \
-    -H "Authorization: Bearer $DIGITALOCEAN_TOKEN" \
-    -H "Content-Type: application/json" "https://api.digitalocean.com/v2/$path" "$@"
+    --config /dev/fd/3 \
+    -H "Content-Type: application/json" "https://api.digitalocean.com/v2/$path" "$@" \
+    3<<<"header = \"Authorization: Bearer $DIGITALOCEAN_TOKEN\""
 }
 gh_api() { # gh_api <path> [curl args...]
   local path=$1; shift
-  curl -fsS --connect-timeout 10 --max-time 30 -H "Authorization: Bearer $GITHUB_TOKEN" \
-    -H "Accept: application/vnd.github+json" "https://api.github.com/$path" "$@"
+  [[ $GITHUB_TOKEN != *[$'\r\n"\\']* ]] || { log "GITHUB_TOKEN contains unsupported characters" >&2; return 1; }
+  curl -fsS --connect-timeout 10 --max-time 30 \
+    --config /dev/fd/3 \
+    -H "Accept: application/vnd.github+json" "https://api.github.com/$path" "$@" \
+    3<<<"header = \"Authorization: Bearer $GITHUB_TOKEN\""
 }
 
 # --- reap ------------------------------------------------------------------
