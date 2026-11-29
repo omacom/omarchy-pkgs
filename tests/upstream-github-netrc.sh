@@ -12,9 +12,8 @@ fail() { echo "FAIL: $1"; exit 1; }
 
 # Logs "<Host> <Authorization or ->" per request. /redirect sends the client
 # to example.com; everything else answers 200.
-port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
 cat > "$T/server.py" <<'PY'
-import http.server, sys
+import http.server, os, sys
 
 log = open(sys.argv[2], "a", buffering=1)
 
@@ -32,15 +31,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+port_tmp = sys.argv[1] + ".tmp"
+with open(port_tmp, "w", encoding="utf-8") as f:
+    f.write(f"{server.server_address[1]}\n")
+os.replace(port_tmp, sys.argv[1])
+server.timeout = 0.2
+while os.path.exists(sys.argv[1]):
+    server.handle_request()
+server.server_close()
 PY
-python3 -I "$T/server.py" "$port" "$T/requests" >/dev/null 2>&1 &
+python3 -I "$T/server.py" "$T/port" "$T/requests" </dev/null >/dev/null 2>&1 &
 server=$!
-trap 'kill "$server" 2>/dev/null; rm -rf "$T"' EXIT
-for _ in {1..50}; do
-  curl --noproxy '*' -fsS -o /dev/null "http://127.0.0.1:$port/" 2>/dev/null && break
-  sleep 0.1
+trap 'kill "$server" 2>/dev/null || true; rm -rf "$T"' EXIT
+for _ in {1..100}; do
+  [[ -s "$T/port" ]] && break
+  sleep 0.05
 done
+[[ -s "$T/port" ]] || fail "local HTTP test server failed to start"
+port=$(<"$T/port")
 
 # Hooks use plain curl; --connect-to sends both host names to the server.
 hook_curl() {
