@@ -305,16 +305,17 @@ class EdgeMetadataTests(unittest.TestCase):
         self.assertEqual(helper['arch'], ['aarch64'])
         self.assertEqual(helper['depends'], ['glibc'])
         self.assertNotIn('replaces', helper)
-        k_recipe = (ROOT / 'pkgbuilds/linux-aurora/PKGBUILD').read_text()
-        u_recipe = (ROOT / 'pkgbuilds/aurora-userpages/PKGBUILD').read_text()
-        k_commit = next(line.split('=', 1)[1] for line in k_recipe.splitlines()
-                        if line.startswith('_commit='))
-        u_commit = next(line.split('=', 1)[1] for line in u_recipe.splitlines()
-                        if line.startswith('_commit='))
-        self.assertEqual(u_commit, k_commit)
+        self.assertNotIn('install', helper)
+        k_git = next(s for s in kernel['source'] if '#commit=' in s)
+        u_git = next(s for s in helper['source'] if '#commit=' in s)
+        self.assertEqual(u_git.split('#commit=', 1)[1], k_git.split('#commit=', 1)[1])
+        u_dir = ROOT / 'pkgbuilds/aurora-userpages'
+        u_recipe = (u_dir / 'PKGBUILD').read_text()
         u_code = '\n'.join(l for l in u_recipe.splitlines() if not l.lstrip().startswith('#'))
         self.assertNotIn('grub.d', u_code)
         self.assertNotIn('grub-mkconfig', u_code)
+        self.assertFalse(list(u_dir.glob('*.hook')))
+        self.assertFalse([p for p in u_dir.iterdir() if 'grub' in p.name.lower()])
 
     def test_every_recipe_is_apple_silicon_only(self):
         for name in NAMES:
