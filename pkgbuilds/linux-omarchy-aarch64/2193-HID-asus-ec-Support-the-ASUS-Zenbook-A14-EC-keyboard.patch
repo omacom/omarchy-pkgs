@@ -1,0 +1,550 @@
+From 9900140fbfefe141a4c4c04fa7c986416f409d49 Mon Sep 17 00:00:00 2001
+From: Romain Bouye <romain@bouye.fr>
+Date: Sun, 29 Nov 2026 18:35:08 +0100
+Subject: [PATCH] HID: asus-ec: Add driver for the ASUS I2C-HID EC keyboard
+
+The embedded controller behind the ASUS I2C-HID keyboard on the Zenbook
+A14 (0b05:0220) drives the keyboard backlight and sends Fn-key
+notifications; without this driver the keyboard backlight stays in the
+EC's own auto mode (it flickers on and off) and the Fn keys stay dead.
+
+Add a driver that:
+
+- exposes the keyboard backlight as asus::kbd_backlight (4 levels),
+  written through the EC mailbox on the geni I2C bus behind the
+  keyboard: unlock writes (0x02/0x83/0x01), keyboard-enable
+  (0x01/0x81/0x04) and the level (0x01/0x87/<pwm>), waiting for the
+  busy register to clear at every step. Each EC access is a select
+  transaction ({0x10, page, register}) followed by a separate access
+  transaction ({0x11, value}, or a one-byte read): the EC answers
+  combined (repeated-start) accesses with timeouts. Backlight writes
+  through the HID feature reports instead race the EC firmware around
+  Fn presses,
+- turns the Fn-key notifications into normal input events: the
+  brightness keys (F5/F6), the backlight key (F4), mic-mute (F9), the
+  Copilot key (F8), the camera and touchpad toggles (F10/F11), the
+  performance key and the F12/Fn-Esc extras.
+
+The keyboard can probe before the geni I2C controller registers the
+EC's adapter, so the probe defers until it appears.
+
+The Fn lock (Fn + F) is not implemented at the EC level on this firmware
+generation.
+
+The aarch64 recipe enables the driver as CONFIG_HID_ASUS_EC=m in
+config.aarch64.
+
+Tested on the UX3407QA: backlight levels cycle and stick, the indicator
+LED follows, and the hotkeys reach the desktop. The same mailbox flow
+was verified with an equivalent i2c user-space script before packaging.
+
+Signed-off-by: Romain Bouye <romain@bouye.fr>
+---
+ commit-msg.txt            |  38 ++++
+ drivers/hid/Kconfig       |  15 ++
+ drivers/hid/Makefile      |   1 +
+ drivers/hid/hid-asus-ec.c | 409 ++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 463 insertions(+)
+ create mode 100644 commit-msg.txt
+ create mode 100644 drivers/hid/hid-asus-ec.c
+
+diff --git a/commit-msg.txt b/commit-msg.txt
+new file mode 100644
+index 0000000..71e5fa7
+--- /dev/null
++++ b/commit-msg.txt
+@@ -0,0 +1,38 @@
++HID: asus-ec: Add driver for the ASUS I2C-HID EC keyboard
++
++The embedded controller behind the ASUS I2C-HID keyboard on the Zenbook
++A14 (0b05:0220) drives the keyboard backlight and sends Fn-key
++notifications; without this driver the keyboard backlight stays in the
++EC's own auto mode (it flickers on and off) and the Fn keys stay dead.
++
++Add a driver that:
++
++- exposes the keyboard backlight as asus::kbd_backlight (4 levels),
++  written through the EC mailbox on the geni I2C bus behind the
++  keyboard: unlock writes (0x02/0x83/0x01), keyboard-enable
++  (0x01/0x81/0x04) and the level (0x01/0x87/<pwm>), waiting for the
++  busy register to clear at every step. Each EC access is a select
++  transaction ({0x10, page, register}) followed by a separate access
++  transaction ({0x11, value}, or a one-byte read): the EC answers
++  combined (repeated-start) accesses with timeouts. Backlight writes
++  through the HID feature reports instead race the EC firmware around
++  Fn presses,
++- turns the Fn-key notifications into normal input events: the
++  brightness keys (F5/F6), the backlight key (F4), mic-mute (F9), the
++  Copilot key (F8), the camera and touchpad toggles (F10/F11), the
++  performance key and the F12/Fn-Esc extras.
++
++The keyboard can probe before the geni I2C controller registers the
++EC's adapter, so the probe defers until it appears.
++
++The Fn lock (Fn + F) is not implemented at the EC level on this firmware
++generation.
++
++The aarch64 recipe enables the driver as CONFIG_HID_ASUS_EC=m in
++config.aarch64.
++
++Tested on the UX3407QA: backlight levels cycle and stick, the indicator
++LED follows, and the hotkeys reach the desktop. The same mailbox flow
++was verified with an equivalent i2c user-space script before packaging.
++
++Signed-off-by: Romain Bouye <romain@bouye.fr>
+diff --git a/drivers/hid/Kconfig b/drivers/hid/Kconfig
+index c43e824..41a19af 100644
+--- a/drivers/hid/Kconfig
++++ b/drivers/hid/Kconfig
+@@ -200,6 +200,21 @@ config HID_ASUS
+ 	- GL553V series
+ 	- GL753V series
+ 
++config HID_ASUS_EC
++	tristate "ASUS I2C-HID EC keyboard (Zenbook A14) backlight and Fn keys"
++	depends on HID && I2C
++	select LEDS_CLASS
++	help
++	  Support for the embedded controller behind the ASUS I2C-HID keyboard
++	  on the Zenbook A14 (0b05:0220). It exposes the keyboard backlight as
++	  asus::kbd_backlight (4 levels, driven through the EC mailbox) and
++	  turns the Fn-key notifications (brightness, mic-mute, the camera and
++	  touchpad toggles, the Copilot key, the performance key) into normal
++	  input events.
++
++	  To compile this driver as a module, choose M here: the module will
++	  be called hid-asus-ec.
++
+ config HID_AUREAL
+ 	tristate "Aureal"
+ 	help
+diff --git a/drivers/hid/Makefile b/drivers/hid/Makefile
+index 48a863b..9ca0666 100644
+--- a/drivers/hid/Makefile
++++ b/drivers/hid/Makefile
+@@ -34,6 +34,7 @@ obj-$(CONFIG_HID_APPLETB_BL)	+= hid-appletb-bl.o
+ obj-$(CONFIG_HID_APPLETB_KBD)	+= hid-appletb-kbd.o
+ obj-$(CONFIG_HID_CREATIVE_SB0540)	+= hid-creative-sb0540.o
+ obj-$(CONFIG_HID_ASUS)		+= hid-asus.o
++obj-$(CONFIG_HID_ASUS_EC)	+= hid-asus-ec.o
+ obj-$(CONFIG_HID_AUREAL)	+= hid-aureal.o
+ obj-$(CONFIG_HID_BELKIN)	+= hid-belkin.o
+ obj-$(CONFIG_HID_BETOP_FF)	+= hid-betopff.o
+diff --git a/drivers/hid/hid-asus-ec.c b/drivers/hid/hid-asus-ec.c
+new file mode 100644
+index 0000000..d42d321
+--- /dev/null
++++ b/drivers/hid/hid-asus-ec.c
+@@ -0,0 +1,409 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * HID driver for the embedded controller behind the ASUS I2C-HID keyboard
++ * on the Zenbook A14 (0b05:0220).
++ *
++ * The EC exposes the keyboard backlight and a set of Fn-key notifications
++ * through feature reports on the keyboard interface. This driver turns the
++ * notifications into normal input events and drives the backlight LEDs
++ * through the EC mailbox, which is how the firmware drives the backlight.
++ *
++ * Backlight writes through the HID feature reports race the EC firmware
++ * around Fn presses (the EC applies its own level change shortly after),
++ * so the level writes go over the EC mailbox on the geni I2C bus behind
++ * the keyboard (b94000.i2c on this machine): unlock writes
++ * (cmd 0x02/0x83/0x01), enable keyboard control (0x01/0x81/0x04) and set
++ * the level (0x01/0x87/<pwm>), waiting for the busy register to clear at
++ * every step. The same mailbox drives the fans and the platform profile.
++ *
++ * The EC's I2C protocol: write {0x10, page, reg} to select an address,
++ * then write {0x11, value} or read one byte to access it. Every access
++ * is a separate transaction with a STOP: the EC answers combined
++ * (repeated-start) accesses with timeouts.
++ *
++ * Copyright (c) 2026 Romain Bouye <romain@bouye.fr>
++ * Keyboard backlight protocol by Alexandru Serdeliuk <serdeliuk@yahoo.com>.
++ */
++
++#include <linux/delay.h>
++#include <linux/hid.h>
++#include <linux/i2c.h>
++#include <linux/input.h>
++#include <linux/leds.h>
++#include <linux/module.h>
++#include <linux/string.h>
++
++#define ASUS_VENDOR_ID		 0x0b05
++#define ASUS_PRODUCT_ID_EC	 0x0220
++
++/* EC HID feature report, on the 0b05:0220 keyboard interface. */
++#define EC_REPORT_ID		 0x5a
++
++/* Fn-key usage codes, carried in byte 1 of the event. */
++#define EC_EVT_KEY_FN_F4	 0xc7
++#define EC_EVT_KEY_FN_F5	 0x10
++#define EC_EVT_KEY_FN_F6	 0x20
++#define EC_EVT_KEY_FN_ESC	 0x4e
++#define EC_EVT_KEY_FN_F8	 0x7e
++#define EC_EVT_KEY_FN_F9	 0x7c
++#define EC_EVT_KEY_FN_F10	 0x85
++#define EC_EVT_KEY_FN_F11	 0x6b
++#define EC_EVT_KEY_FN_F12	 0x86
++#define EC_EVT_KEY_FN_F		 0x9d
++
++/*
++ * The EC mailbox, on the geni I2C bus behind the keyboard. Page 0xc4
++ * carries the busy flag (0x30) and the subcommand tuple (0x31 sub,
++ * 0x32 data, 0x30 command).
++ */
++#define EC_SUBDEV_ADDR		 0x5b
++#define EC_OP_SELECT		 0x10
++#define EC_OP_ACCESS		 0x11
++#define EC_PAGE_MAILBOX		 0xc4
++#define EC_MBOX_BUSY		 0x30
++#define EC_TIMEOUT_TRIES	 8
++#define EC_SETTLE_US		 6000
++
++static int ec_i2c_bus = -1;
++module_param(ec_i2c_bus, int, 0444);
++MODULE_PARM_DESC(ec_i2c_bus,
++		 "I2C bus index of the EC mailbox (default: autodetect b94000)");
++
++/* The adapter's parent, the geni controller, carries the address name. */
++static const char * const ec_bus_names[] = { "b94000.i2c", "b94000" };
++
++static const u8 asus_ec_pwm_levels[] = { 0x00, 0x55, 0xaa, 0xff };
++
++struct asus_ec {
++	struct hid_device *hdev;
++	struct i2c_adapter *adap;
++	struct led_classdev kbd_led;
++	struct input_dev *hotkey_input;
++};
++
++static int ec_wr(struct i2c_adapter *adap, const u8 *buf, int len)
++{
++	struct i2c_msg msg = { EC_SUBDEV_ADDR, 0, len, (u8 *)buf };
++	int ret = i2c_transfer(adap, &msg, 1);
++
++	return ret == 1 ? 0 : (ret < 0 ? ret : -EIO);
++}
++
++/* Select an address in the EC's (page, register) space. */
++static int ec_select(struct i2c_adapter *adap, u8 page, u8 reg)
++{
++	u8 buf[3] = { EC_OP_SELECT, page, reg };
++
++	return ec_wr(adap, buf, sizeof(buf));
++}
++
++/* Write the value at the selected address. */
++static int ec_write_value(struct i2c_adapter *adap, u8 val)
++{
++	u8 buf[2] = { EC_OP_ACCESS, val };
++
++	return ec_wr(adap, buf, sizeof(buf));
++}
++
++/* Read the byte at the selected address. */
++static int ec_read_value(struct i2c_adapter *adap, u8 *val)
++{
++	static const u8 sel[] = { EC_OP_ACCESS };
++	struct i2c_msg msg = { EC_SUBDEV_ADDR, I2C_M_RD, 1, val };
++	int ret;
++
++	ret = ec_wr(adap, sel, sizeof(sel));
++	if (ret < 0)
++		return ret;
++
++	ret = i2c_transfer(adap, &msg, 1);
++
++	return ret == 1 ? 0 : (ret < 0 ? ret : -EIO);
++}
++
++static int ec_read_busy(struct i2c_adapter *adap, u8 *val)
++{
++	int ret = ec_select(adap, EC_PAGE_MAILBOX, EC_MBOX_BUSY);
++
++	if (ret < 0)
++		return ret;
++
++	return ec_read_value(adap, val);
++}
++
++static int ec_mbox_wait_idle(struct i2c_adapter *adap)
++{
++	u8 busy;
++	int ret, i;
++
++	for (i = 0; i < EC_TIMEOUT_TRIES; i++) {
++		ret = ec_read_busy(adap, &busy);
++		if (ret < 0)
++			return ret;
++		if (!busy)
++			return 0;
++		usleep_range(EC_SETTLE_US, 2 * EC_SETTLE_US);
++	}
++
++	return -EBUSY;
++}
++
++static int ec_mbox_cmd(struct i2c_adapter *adap, u8 cmd, u8 sub, u8 data)
++{
++	int ret;
++
++	ret = ec_mbox_wait_idle(adap);
++	if (ret < 0)
++		return ret;
++
++	ret = ec_select(adap, EC_PAGE_MAILBOX, 0x31);
++	if (ret < 0)
++		return ret;
++	ret = ec_write_value(adap, sub);
++	if (ret < 0)
++		return ret;
++
++	ret = ec_select(adap, EC_PAGE_MAILBOX, 0x32);
++	if (ret < 0)
++		return ret;
++	ret = ec_write_value(adap, data);
++	if (ret < 0)
++		return ret;
++
++	ret = ec_select(adap, EC_PAGE_MAILBOX, EC_MBOX_BUSY);
++	if (ret < 0)
++		return ret;
++	ret = ec_write_value(adap, cmd);
++	if (ret < 0)
++		return ret;
++
++	/* The EC raises the busy flag while it executes the command. */
++	return ec_mbox_wait_idle(adap);
++}
++
++static int ec_unlock_writes(struct i2c_adapter *adap)
++{
++	return ec_mbox_cmd(adap, 0x02, 0x83, 0x01);
++}
++
++static int ec_kbd_set_level(struct i2c_adapter *adap, u8 level)
++{
++	int ret;
++
++	ret = ec_mbox_cmd(adap, 0x01, 0x81, 0x04);	/* keyboard: enable */
++	if (ret < 0)
++		return ret;
++
++	return ec_mbox_cmd(adap, 0x01, 0x87, asus_ec_pwm_levels[level]);
++}
++
++static int ec_find_adapter(void)
++{
++	int i, j;
++
++	if (ec_i2c_bus >= 0)
++		return ec_i2c_bus;
++
++	for (i = 0; i < 24; i++) {
++		struct i2c_adapter *adap = i2c_get_adapter(i);
++		bool match = false;
++
++		if (!adap)
++			continue;
++
++		/*
++		 * The adapter device is named i2c-N; its parent is the geni
++		 * controller whose name carries the address (b94000.i2c).
++		 */
++		if (adap->dev.parent) {
++			for (j = 0; j < ARRAY_SIZE(ec_bus_names); j++) {
++				match = strstarts(dev_name(adap->dev.parent),
++						  ec_bus_names[j]);
++				if (match)
++					break;
++			}
++		}
++		if (!match) {
++			i2c_put_adapter(adap);
++			continue;
++		}
++
++		pr_info("asus-ec: EC mailbox on i2c bus %d (%s)\n",
++			i, ec_bus_names[j]);
++		i2c_put_adapter(adap);
++		return i;
++	}
++
++	/*
++	 * The keyboard can probe before the geni I2C controller registers
++	 * the EC's adapter; defer so the probe runs again once it appears.
++	 */
++	pr_info("asus-ec: EC mailbox adapter not up yet; deferring probe\n");
++	return -EPROBE_DEFER;
++}
++
++static int asus_ec_kbd_led_set(struct led_classdev *led,
++			       enum led_brightness brightness)
++{
++	struct asus_ec *data = container_of(led, struct asus_ec, kbd_led);
++	int ret;
++
++	ret = ec_unlock_writes(data->adap);
++	if (ret == 0)
++		ret = ec_kbd_set_level(data->adap, (u8)brightness);
++
++	return ret;
++}
++
++static void asus_ec_hotkey(struct asus_ec *data, unsigned int code)
++{
++	struct input_dev *input = data->hotkey_input;
++
++	input_report_key(input, code, 1);
++	input_sync(input);
++	input_report_key(input, code, 0);
++	input_sync(input);
++}
++
++static int asus_ec_raw_event(struct hid_device *hdev, struct hid_report *report,
++			     u8 *raw_data, int size)
++{
++	struct asus_ec *data = hid_get_drvdata(hdev);
++
++	if (report->id != EC_REPORT_ID || size < 2)
++		return 0;
++
++	switch (raw_data[1]) {
++	case EC_EVT_KEY_FN_F4:
++		asus_ec_hotkey(data, KEY_KBDILLUMTOGGLE);
++		break;
++	case EC_EVT_KEY_FN_F5:
++		asus_ec_hotkey(data, KEY_BRIGHTNESSDOWN);
++		break;
++	case EC_EVT_KEY_FN_F6:
++		asus_ec_hotkey(data, KEY_BRIGHTNESSUP);
++		break;
++	case EC_EVT_KEY_FN_ESC:
++		asus_ec_hotkey(data, KEY_FN_ESC);
++		break;
++	case EC_EVT_KEY_FN_F8:
++		asus_ec_hotkey(data, KEY_EMOJI_PICKER);
++		break;
++	case EC_EVT_KEY_FN_F9:
++		asus_ec_hotkey(data, KEY_MICMUTE);
++		break;
++	case EC_EVT_KEY_FN_F10:
++		asus_ec_hotkey(data, KEY_CAMERA_ACCESS_TOGGLE);
++		break;
++	case EC_EVT_KEY_FN_F11:
++		asus_ec_hotkey(data, KEY_TOUCHPAD_TOGGLE);
++		break;
++	case EC_EVT_KEY_FN_F12:
++		asus_ec_hotkey(data, KEY_PROG1);
++		break;
++	case EC_EVT_KEY_FN_F:
++		asus_ec_hotkey(data, KEY_PERFORMANCE);
++		break;
++	default:
++		return 0;
++	}
++
++	return 1;
++}
++
++static const struct hid_device_id asus_ec_devices[] = {
++	{ HID_DEVICE(BUS_I2C, HID_GROUP_GENERIC,
++		     ASUS_VENDOR_ID, ASUS_PRODUCT_ID_EC) },
++	{ }
++};
++MODULE_DEVICE_TABLE(hid, asus_ec_devices);
++
++static int asus_ec_probe(struct hid_device *hdev, const struct hid_device_id *id)
++{
++	struct asus_ec *data;
++	int bus, ret;
++
++	data = devm_kzalloc(&hdev->dev, sizeof(*data), GFP_KERNEL);
++	if (!data)
++		return -ENOMEM;
++
++	data->hdev = hdev;
++	hid_set_drvdata(hdev, data);
++
++	bus = ec_find_adapter();
++	if (bus < 0)
++		return bus;
++
++	data->adap = i2c_get_adapter(bus);
++	if (!data->adap)
++		return -EPROBE_DEFER;
++
++	data->hotkey_input = devm_input_allocate_device(&hdev->dev);
++	if (!data->hotkey_input) {
++		ret = -ENOMEM;
++		goto err_adapter;
++	}
++	data->hotkey_input->name = "ASUS EC I2C HID hotkeys";
++	data->hotkey_input->phys = hdev->phys;
++	data->hotkey_input->id.bustype = hdev->bus;
++	data->hotkey_input->id.vendor = hdev->vendor;
++	data->hotkey_input->id.product = hdev->product;
++	input_set_capability(data->hotkey_input, EV_KEY, KEY_KBDILLUMTOGGLE);
++	input_set_capability(data->hotkey_input, EV_KEY, KEY_BRIGHTNESSDOWN);
++	input_set_capability(data->hotkey_input, EV_KEY, KEY_BRIGHTNESSUP);
++	input_set_capability(data->hotkey_input, EV_KEY, KEY_FN_ESC);
++	input_set_capability(data->hotkey_input, EV_KEY, KEY_EMOJI_PICKER);
++	input_set_capability(data->hotkey_input, EV_KEY, KEY_MICMUTE);
++	input_set_capability(data->hotkey_input, EV_KEY, KEY_CAMERA_ACCESS_TOGGLE);
++	input_set_capability(data->hotkey_input, EV_KEY, KEY_TOUCHPAD_TOGGLE);
++	input_set_capability(data->hotkey_input, EV_KEY, KEY_PROG1);
++	input_set_capability(data->hotkey_input, EV_KEY, KEY_PERFORMANCE);
++
++	ret = input_register_device(data->hotkey_input);
++	if (ret)
++		goto err_adapter;
++
++	data->kbd_led.name = "asus::kbd_backlight";
++	data->kbd_led.max_brightness = 3;
++	data->kbd_led.brightness_set_blocking = asus_ec_kbd_led_set;
++	ret = devm_led_classdev_register(&hdev->dev, &data->kbd_led);
++	if (ret)
++		goto err_adapter;
++
++	ret = hid_parse(hdev);
++	if (ret)
++		goto err_adapter;
++
++	ret = hid_hw_start(hdev, HID_CONNECT_HIDINPUT | HID_CONNECT_HIDRAW);
++	if (ret)
++		goto err_adapter;
++
++	return 0;
++
++err_adapter:
++	i2c_put_adapter(data->adap);
++	return ret;
++}
++
++static void asus_ec_remove(struct hid_device *hdev)
++{
++	struct asus_ec *data = hid_get_drvdata(hdev);
++
++	hid_hw_stop(hdev);
++	i2c_put_adapter(data->adap);
++}
++
++static struct hid_driver asus_ec_driver = {
++	.name		= "asus-ec",
++	.id_table	= asus_ec_devices,
++	.probe		= asus_ec_probe,
++	.remove		= asus_ec_remove,
++	.raw_event	= asus_ec_raw_event,
++};
++
++module_hid_driver(asus_ec_driver);
++
++MODULE_DESCRIPTION("HID driver for the ASUS I2C-HID EC keyboard (Zenbook A14)");
++MODULE_AUTHOR("Romain Bouye <romain@bouye.fr>");
++MODULE_AUTHOR("Alexandru Serdeliuk <serdeliuk@yahoo.com>");
++MODULE_LICENSE("GPL");
+-- 
+2.56.1
+
