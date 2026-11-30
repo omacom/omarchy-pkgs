@@ -416,7 +416,7 @@ class EdgeMetadataTests(unittest.TestCase):
         self.assertGreaterEqual(int(subprocess.check_output(['vercmp', version, '1.6.1.aurora19'], text=True)), 0)
         self.assertIn('m1n1=' + version, package['provides'])
         self.assertEqual(package['url'], ['https://github.com/omacom/m1n1'])
-        # Upgrading must not force a U-Boot swap: either installed provider satisfies it.
+        # Either U-Boot provider satisfies it; uboot-aurora's replaces= does the swap.
         self.assertIn('uboot-asahi', package['depends'])
         self.assertNotIn('uboot-aurora', package['depends'])
         uboot = srcinfo('uboot-aurora')['uboot-aurora']
