@@ -59,7 +59,7 @@ def check_workflow_argv_boundaries():
         for path, body in (
             (repo / "bin/builder-image", "#!/bin/sh\necho stub\n"),
             (repo / "bin/unpublish-plan", py + rec + "print('RETIRE_STABLE_X86_64=b*  ??\\nRETIRE_STABLE_AARCH64=\\nRETIRE_EDGE_X86_64=foo\\nRETIRE_EDGE_AARCH64=')\n"),
-            (root / "stubs/docker", py + "if sys.argv[1:2] == ['run']:\n    " + rec),
+            (root / "stubs/docker", py + "if sys.argv[1:2] == ['run']:\n    if 'bin/promote-channel' in sys.argv or 'bin/unpublish-packages' in sys.argv:\n        " + rec + "    if 'rclone cat' in ' '.join(sys.argv):\n        print(os.environ.get('STUB_DB_HASH', 'deadbeef'))\n"),
         ):
             path.write_text(body)
             path.chmod(0o755)
@@ -81,6 +81,10 @@ def check_workflow_argv_boundaries():
         ):
             r = run_step(p_run, repo, {**env, "FROM": "edge", "TO": "rc", "DRY_RUN": "false", "PACKAGES": "b*  ??", **extra})
             check(r.returncode != 0 and not calls(), f"promote {label} must not publish: rc={r.returncode} {calls()!r}")
+        (root / "runner-tmp/promote/plan.jsonl").write_text('{"type":"plan","arch":"x86_64","action":"promote"}\n')
+        r = run_step(p_run, repo, {**env, "FROM": "edge", "TO": "rc", "DRY_RUN": "false", "PLAN_RESULT": "success", "CHECK_RESULT": "success", "PROOF_RUN": "false", "STUB_DB_HASH": "changed", "PACKAGES": "b*  ??"})
+        rec_text = (root / "runner-tmp/promote/record.jsonl").read_text()
+        check(r.returncode != 0 and not calls() and '"type":"plan"' in rec_text, f"promote dest db drift must refuse and keep plan: rc={r.returncode} calls={calls()!r} rec={rec_text!r}")
         r = run_step(p_run, repo, {**env, "FROM": "edge", "TO": "rc", "DRY_RUN": "false", "PLAN_RESULT": "success", "CHECK_RESULT": "success", "PROOF_RUN": "false", "PACKAGES": "b*  ??"})
         check(r.returncode == 0 and len(calls()) == 4 and all(c[-2:] == ["b*", "??"] for c in calls()), f"promote publish argv: {r.stderr} {calls()!r}")
 

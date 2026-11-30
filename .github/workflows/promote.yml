@@ -114,6 +114,9 @@ jobs:
           chmod 0666 "$plan"
           builder=ghcr.io/omacom/omarchy-pkg-builder:$(bin/builder-image key --arch x86_64 --mirror edge)
           docker pull --quiet "$builder" || docker buildx build --load -t "$builder" --build-arg MIRROR=edge build
+          prefix=${OMARCHY_PUBLISH_PREFIX:-}
+          prefix=${prefix#/}
+          prefix=${prefix%/}
           IFS=' ' read -r -a packages <<< "$PACKAGES"
           for arch in x86_64 aarch64; do
             docker run --rm \
@@ -123,6 +126,15 @@ jobs:
               -v "$PWD:/w:ro" -v "$RUNNER_TEMP/promote:/out" -w /w "$builder" \
               bin/promote-channel --remote R2:omarchy-pkgs --from "$FROM" --to "$TO" --arch "$arch" \
                 --record /out/plan.jsonl --dry-run "${packages[@]}"
+            # Snapshot the destination database checked against so promote can
+            # refuse if another writer changed any library in $TO during check.
+            db_hash=$(docker run --rm \
+              -e RCLONE_CONFIG_R2_TYPE -e RCLONE_CONFIG_R2_PROVIDER -e RCLONE_CONFIG_R2_ENDPOINT -e RCLONE_CONFIG_R2_NO_CHECK_BUCKET \
+              -e RCLONE_CONFIG_R2_ACCESS_KEY_ID -e RCLONE_CONFIG_R2_SECRET_ACCESS_KEY \
+              "$builder" bash -euo pipefail -c 'rclone cat "$1" --s3-no-head | sha256sum | awk "{print \$1}"' _ \
+              "R2:omarchy-pkgs/${prefix:+$prefix/}$TO/$arch/omarchy.db.tar.zst")
+            [[ -n $db_hash ]] || { echo "::error::Could not hash destination database for $TO/$arch"; exit 1; }
+            printf '%s\n' "$db_hash" > "$RUNNER_TEMP/promote/dest-db-$arch.sha256"
           done
           for arch in x86_64 aarch64; do
             dir=$RUNNER_TEMP/promote/check-$arch
@@ -138,6 +150,7 @@ jobs:
           name: promote-plan-${{ github.run_id }}
           path: ${{ runner.temp }}/promote
           retention-days: 1
+          overwrite: true
           if-no-files-found: ignore
 
   check:
@@ -203,6 +216,7 @@ jobs:
           name: promote-links-${{ github.run_id }}-${{ matrix.arch }}
           path: ${{ runner.temp }}/links/links-${{ matrix.arch }}.json
           retention-days: 1
+          overwrite: true
           if-no-files-found: ignore
 
   promote:
@@ -299,13 +313,31 @@ jobs:
               bin/promote-channel --remote R2:omarchy-pkgs --from "$FROM" --to "$TO" --arch "$arch" \
                 --record "/out/$record" "$@" "${packages[@]}"
           }
-          # Both architectures must still plan exactly the checked files
-          # before either publishes, so a mismatch on aarch64 cannot follow
-          # an x86_64 publish.
+          # Both architectures must still see the exact destination database
+          # and plan that were checked before either publishes, so an
+          # intervening publish into $TO (or a mismatch on aarch64) cannot
+          # invalidate the link check or leave one arch half-promoted.
+          prefix=${OMARCHY_PUBLISH_PREFIX:-}
+          prefix=${prefix#/}
+          prefix=${prefix%/}
+          for arch in x86_64 aarch64; do
+            saved_hash=$(cat "$RUNNER_TEMP/promote/dest-db-$arch.sha256" 2>/dev/null || true)
+            live_hash=$(docker run --rm \
+              -e RCLONE_CONFIG_R2_TYPE -e RCLONE_CONFIG_R2_PROVIDER -e RCLONE_CONFIG_R2_ENDPOINT -e RCLONE_CONFIG_R2_NO_CHECK_BUCKET \
+              -e RCLONE_CONFIG_R2_ACCESS_KEY_ID -e RCLONE_CONFIG_R2_SECRET_ACCESS_KEY \
+              "$builder" bash -euo pipefail -c 'rclone cat "$1" --s3-no-head | sha256sum | awk "{print \$1}"' _ \
+              "R2:omarchy-pkgs/${prefix:+$prefix/}$TO/$arch/omarchy.db.tar.zst")
+            if [[ -z $saved_hash || $live_hash != "$saved_hash" ]]; then
+              grep '"type":"plan"' "$plan" >> "$RUNNER_TEMP/promote/record.jsonl" || true
+              echo "::error::The $TO/$arch database changed after it was checked; nothing published"
+              exit 1
+            fi
+          done
           : > "$RUNNER_TEMP/promote/recheck.jsonl"
           chmod 0666 "$RUNNER_TEMP/promote/recheck.jsonl"
           for arch in x86_64 aarch64; do
             if ! run "$arch" recheck.jsonl --dry-run --expect "/out/expect-$arch.list"; then
+              grep '"type":"plan"' "$plan" >> "$RUNNER_TEMP/promote/record.jsonl" || true
               echo "::error::The $arch plan changed after it was checked; nothing published"
               exit 1
             fi
@@ -392,6 +424,7 @@ jobs:
           name: promote-record-${{ github.run_id }}
           path: promote-record.json
           retention-days: 90
+          overwrite: true
 
       - name: Append to the publish log in the bucket
         # A plan changed nothing, so only the run's summary and artifact keep it.
