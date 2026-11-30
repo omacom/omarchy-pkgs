@@ -220,7 +220,7 @@ class EdgeMetadataTests(unittest.TestCase):
         # A replaces= on a stock name swaps it on every machine using [omarchy],
         # including Qualcomm and generic aarch64 ones, at their next update.
         for new, old in [('mesa-aurora', 'mesa'), ('vulkan-aurora', 'vulkan-asahi'),
-                         ('aurora-bless', 'asahi-bless'), ('uboot-aurora', 'uboot-asahi'),
+                         ('aurora-bless', 'asahi-bless'),
                          ('aurora-audio', 'asahi-audio'),
                          ('alsa-ucm-conf-aurora', 'alsa-ucm-conf-asahi'), ('aura', 'm1n1')]:
             base = 'mesa-aurora' if new.startswith('vulkan-') else new
@@ -229,6 +229,17 @@ class EdgeMetadataTests(unittest.TestCase):
             self.assertNotIn(old, package.get('replaces', []))
             if old != 'm1n1-aurora':
                 self.assertTrue(any(p.startswith(old + '=') for p in package['provides']))
+
+    def test_uboot_aurora_replaces_stock_uboot(self):
+        # aura depends on uboot-aurora by name, so every Mac moving to aura
+        # swaps U-Boot. Without replaces= pacman asks to remove uboot-asahi with
+        # no as the default and --noconfirm stops the update. Only Apple
+        # Silicon machines have uboot-asahi installed.
+        package = srcinfo('uboot-aurora')['uboot-aurora']
+        self.assertIn('uboot-asahi', package['conflicts'])
+        self.assertIn('uboot-asahi', package['replaces'])
+        self.assertTrue(any(p.startswith('uboot-asahi=') for p in package['provides']))
+        self.assertIn('uboot-aurora', srcinfo('aura')['aura']['depends'])
 
     def test_asahi_alarm_imports_upgrade_in_place(self):
         # The [omarchy] build must win by version alone: same name, same pkgver,
@@ -405,7 +416,7 @@ class EdgeMetadataTests(unittest.TestCase):
         self.assertGreaterEqual(int(subprocess.check_output(['vercmp', version, '1.6.1.aurora19'], text=True)), 0)
         self.assertIn('m1n1=' + version, package['provides'])
         self.assertEqual(package['url'], ['https://github.com/omacom/m1n1'])
-        # Upgrading must not force a U-Boot swap: either installed provider satisfies it.
+        # Either U-Boot provider satisfies it; uboot-aurora's replaces= does the swap.
         self.assertIn('uboot-asahi', package['depends'])
         self.assertNotIn('uboot-aurora', package['depends'])
         uboot = srcinfo('uboot-aurora')['uboot-aurora']
