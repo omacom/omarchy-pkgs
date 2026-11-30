@@ -1,4 +1,4 @@
-From 924b1a86c7eccc46cf4394eaafc7aed3be3d31df Mon Sep 17 00:00:00 2001
+From 5fdf9dfbccf1925ec0c4dd9d81bd6db018bafc7f Mon Sep 17 00:00:00 2001
 From: "Caleb E." <158400752+FoxesRCool1@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 19:49:50 +0100
 Subject: [PATCH] drm/msm: switch eDP refresh rates without a modeset
@@ -34,39 +34,44 @@ msm.edp_msa_ignore=0 leaves DPCD 0x107 bit 7 clear.
 
 Co-Authored-By: Birk Skyum <birk@omacom.io>
 ---
- drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c      | 77 ++++++++++++++++
- drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.h      |  3 +
- drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c   | 68 ++++++++++++++
+ drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c      | 85 +++++++++++++++++
+ drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.h      |  9 ++
+ drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c   | 77 +++++++++++++++
  drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.h   |  5 +
  .../gpu/drm/msm/disp/dpu1/dpu_encoder_phys.h  |  4 +
- .../drm/msm/disp/dpu1/dpu_encoder_phys_vid.c  | 92 +++++++++++++++++++
+ .../drm/msm/disp/dpu1/dpu_encoder_phys_vid.c  | 93 +++++++++++++++++++
  drivers/gpu/drm/msm/dp/dp_ctrl.c              | 24 ++++-
  drivers/gpu/drm/msm/dp/dp_ctrl.h              |  2 +
  drivers/gpu/drm/msm/dp/dp_display.c           | 43 +++++++++
  drivers/gpu/drm/msm/msm_drv.h                 | 13 +++
- 10 files changed, 330 insertions(+), 1 deletion(-)
+ 10 files changed, 354 insertions(+), 1 deletion(-)
 
 diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
-index 44e3c7c..60521f5 100644
+index 44e3c7c..8354665 100644
 --- a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
 +++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
-@@ -1007,6 +1007,15 @@ static void dpu_crtc_atomic_flush(struct drm_crtc *crtc,
+@@ -1007,6 +1007,20 @@ static void dpu_crtc_atomic_flush(struct drm_crtc *crtc,
  		dpu_plane_flush(plane);
  	}
  
 +	/* a vertical blanking change: retime the running interface */
-+	if (cstate->vtiming_update) {
++	if (cstate->vtiming_update || READ_ONCE(dpu_crtc->vtiming_update_pending)) {
 +		struct drm_encoder *encoder;
++		bool pending = false;
 +
 +		drm_for_each_encoder_mask(encoder, crtc->dev,
-+					  crtc->state->encoder_mask)
-+			dpu_encoder_update_vtiming(encoder, &crtc->state->adjusted_mode);
++					  crtc->state->encoder_mask) {
++			if (dpu_encoder_update_vtiming(encoder,
++						       &crtc->state->adjusted_mode))
++				pending = true;
++		}
++		WRITE_ONCE(dpu_crtc->vtiming_update_pending, pending);
 +	}
 +
  	/* Kickoff will be scheduled by outer layer */
  }
  
-@@ -1182,6 +1191,8 @@ static struct drm_crtc_state *dpu_crtc_duplicate_state(struct drm_crtc *crtc)
+@@ -1182,6 +1196,8 @@ static struct drm_crtc_state *dpu_crtc_duplicate_state(struct drm_crtc *crtc)
  	/* duplicate base helper */
  	__drm_atomic_helper_crtc_duplicate_state(crtc, &cstate->base);
  
@@ -75,7 +80,23 @@ index 44e3c7c..60521f5 100644
  	return &cstate->base;
  }
  
-@@ -1575,6 +1586,63 @@ int dpu_crtc_check_mode_changed(struct drm_crtc_state *old_crtc_state,
+@@ -1211,6 +1227,7 @@ static void dpu_crtc_disable(struct drm_crtc *crtc,
+ 	bool release_bandwidth = false;
+ 
+ 	DRM_DEBUG_KMS("crtc%d\n", crtc->base.id);
++	WRITE_ONCE(dpu_crtc->vtiming_update_pending, false);
+ 
+ 	/* If disable is triggered while in self refresh mode,
+ 	 * reset the encoder software state so that in enable
+@@ -1292,6 +1309,7 @@ static void dpu_crtc_enable(struct drm_crtc *crtc,
+ 	pm_runtime_get_sync(crtc->dev->dev);
+ 
+ 	DRM_DEBUG_KMS("crtc%d\n", crtc->base.id);
++	WRITE_ONCE(dpu_crtc->vtiming_update_pending, false);
+ 
+ 	drm_for_each_encoder_mask(encoder, crtc->dev, crtc->state->encoder_mask) {
+ 		/* in video mode, we hold an extra bandwidth reference
+@@ -1575,6 +1593,64 @@ int dpu_crtc_check_mode_changed(struct drm_crtc_state *old_crtc_state,
  	return 0;
  }
  
@@ -116,6 +137,7 @@ index 44e3c7c..60521f5 100644
 +	struct drm_encoder *drm_enc;
 +
 +	if (!old_state || !new_state->mode_changed ||
++	    READ_ONCE(to_dpu_crtc(crtc)->vtiming_update_pending) ||
 +	    new_state->active_changed || new_state->connectors_changed ||
 +	    !old_state->enable || !old_state->active ||
 +	    !new_state->enable || !new_state->active ||
@@ -139,7 +161,7 @@ index 44e3c7c..60521f5 100644
  static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
  		struct drm_atomic_commit *state)
  {
-@@ -1590,6 +1658,15 @@ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
+@@ -1590,6 +1666,15 @@ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
  
  	bool needs_dirtyfb = dpu_crtc_needs_dirtyfb(crtc_state);
  
@@ -156,10 +178,23 @@ index 44e3c7c..60521f5 100644
  	if (crtc_state->mode_changed || crtc_state->connectors_changed ||
  	    crtc_state->color_mgmt_changed) {
 diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.h b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.h
-index 20ac17e..af1898b 100644
+index 20ac17e..cdae2a3 100644
 --- a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.h
 +++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.h
-@@ -232,6 +232,9 @@ struct dpu_crtc_state {
+@@ -171,6 +171,12 @@ struct dpu_crtc {
+ 	 * again on the next commit.
+ 	 */
+ 	bool cp_reprogram_pending;
++	/*
++	 * A seamless vertical blanking update timed out waiting for the active
++	 * region; retry on the next commit (or force a full modeset on another
++	 * mode change) and clear on disable.
++	 */
++	bool vtiming_update_pending;
+ 
+ 	struct list_head feature_list;
+ 	struct list_head active_list;
+@@ -232,6 +238,9 @@ struct dpu_crtc_state {
  
  	enum dpu_crtc_crc_source crc_source;
  	int crc_frame_skip_count;
@@ -170,10 +205,10 @@ index 20ac17e..af1898b 100644
  
  #define to_dpu_crtc_state(x) \
 diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
-index 542ef38..b1e0583 100644
+index 542ef38..eb10a7d 100644
 --- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
 +++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
-@@ -773,6 +773,74 @@ bool dpu_encoder_needs_modeset(struct drm_encoder *drm_enc, struct drm_atomic_co
+@@ -773,6 +773,83 @@ bool dpu_encoder_needs_modeset(struct drm_encoder *drm_enc, struct drm_atomic_co
  	return false;
  }
  
@@ -232,24 +267,33 @@ index 542ef38..b1e0583 100644
 + *
 + * The INTF flush that applies the new timing goes out with the next kickoff.
 + */
-+void dpu_encoder_update_vtiming(struct drm_encoder *drm_enc,
-+				const struct drm_display_mode *mode)
++int dpu_encoder_update_vtiming(struct drm_encoder *drm_enc,
++			       const struct drm_display_mode *mode)
 +{
 +	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
-+	struct dpu_encoder_phys *phys = dpu_enc->phys_encs[0];
-+	struct msm_dp *dp = dpu_encoder_get_dp(dpu_enc);
++	struct dpu_encoder_phys *phys;
++	struct msm_dp *dp;
++	int ret;
 +
-+	if (phys->ops.update_vtiming(phys, mode))
-+		return;
++	if (!dpu_encoder_can_update_vtiming(drm_enc))
++		return -EOPNOTSUPP;
++
++	phys = dpu_enc->phys_encs[0];
++	dp = dpu_encoder_get_dp(dpu_enc);
++
++	ret = phys->ops.update_vtiming(phys, mode);
++	if (ret)
++		return ret;
 +	if (dp)
 +		msm_dp_update_vtotal(dp, mode);
++	return 0;
 +}
 +
  static void _dpu_encoder_update_vsync_source(struct dpu_encoder_virt *dpu_enc,
  			struct msm_display_info *disp_info)
  {
 diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.h b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.h
-index 4942097..b68ae72 100644
+index 4942097..a682d56 100644
 --- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.h
 +++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.h
 @@ -89,6 +89,11 @@ void dpu_encoder_update_topology(struct drm_encoder *drm_enc,
@@ -258,8 +302,8 @@ index 4942097..b68ae72 100644
  
 +bool dpu_encoder_can_update_vtiming(struct drm_encoder *drm_enc);
 +
-+void dpu_encoder_update_vtiming(struct drm_encoder *drm_enc,
-+				const struct drm_display_mode *mode);
++int dpu_encoder_update_vtiming(struct drm_encoder *drm_enc,
++			       const struct drm_display_mode *mode);
 +
  void dpu_encoder_prepare_wb_job(struct drm_encoder *drm_enc,
  		struct drm_writeback_job *job);
@@ -287,10 +331,10 @@ index 3740273..167e68b 100644
  			struct drm_writeback_job *job);
  	void (*cleanup_wb_job)(struct dpu_encoder_phys *phys_enc,
 diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
-index fb7ab69..8a5dd61 100644
+index fb7ab69..f0c0164 100644
 --- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
 +++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
-@@ -766,6 +766,97 @@ static int dpu_encoder_phys_vid_get_frame_count(
+@@ -766,6 +766,98 @@ static int dpu_encoder_phys_vid_get_frame_count(
  	return s.frame_count;
  }
  
@@ -306,7 +350,7 @@ index fb7ab69..8a5dd61 100644
 +	const struct drm_display_mode *mode = &phys_enc->cached_mode;
 +	struct dpu_hw_intf *intf = phys_enc->hw_intf;
 +	struct dpu_hw_intf_timing_params t;
-+	u32 v_inactive, v_end, frame_us, poll_us, i, max_polls;
++	u32 v_inactive, v_end, frame_us, poll_us, wait_us, i, max_polls;
 +
 +	*line = -1;
 +	*polls = 0;
@@ -323,7 +367,8 @@ index fb7ab69..8a5dd61 100644
 +
 +	frame_us = div_u64((u64)mode->htotal * mode->vtotal * 1000, mode->clock);
 +	poll_us = clamp_t(u32, frame_us / 64, 100, 1000);
-+	max_polls = 2 * frame_us / poll_us + 1;
++	wait_us = max_t(u32, 4 * frame_us, 100000);
++	max_polls = wait_us / poll_us + 1;
 +
 +	for (i = 0; i < max_polls; i++) {
 +		*line = intf->ops.get_line_count(intf);
@@ -388,7 +433,7 @@ index fb7ab69..8a5dd61 100644
  static void dpu_encoder_phys_vid_init_ops(struct dpu_encoder_phys_ops *ops)
  {
  	ops->is_master = dpu_encoder_phys_vid_is_master;
-@@ -782,6 +873,7 @@ static void dpu_encoder_phys_vid_init_ops(struct dpu_encoder_phys_ops *ops)
+@@ -782,6 +874,7 @@ static void dpu_encoder_phys_vid_init_ops(struct dpu_encoder_phys_ops *ops)
  	ops->needs_single_flush = dpu_encoder_phys_vid_needs_single_flush;
  	ops->get_line_count = dpu_encoder_phys_vid_get_line_count;
  	ops->get_frame_count = dpu_encoder_phys_vid_get_frame_count;
