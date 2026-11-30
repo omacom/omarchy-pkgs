@@ -70,8 +70,19 @@ def check_workflow_argv_boundaries():
         for pkgs, want in (("foo\nbar", "::error::Packages must be a single space-separated line\n"), ("b*  ??", "::error::Not a package name: b*\n")):
             r = run_step(p_in, repo, {**env, "DIRECTION": "edge -> rc", "PACKAGES": pkgs})
             check(r.returncode != 0 and r.stdout == want, f"promote inputs ({pkgs!r}): {r.stdout!r}")
-        r = run_step(step_run("promote.yml", lambda s: s.get("id") == "promote"), repo, {**env, "FROM": "edge", "TO": "rc", "DRY_RUN": "true", "PACKAGES": "b*  ??"})
-        check(r.returncode == 0 and len(calls()) == 2 and all(c[-3:] == ["--dry-run", "b*", "??"] for c in calls()), f"promote argv: {r.stderr} {calls()!r}")
+        r = run_step(step_run("promote.yml", lambda s: s.get("id") == "plan"), repo, {**env, "FROM": "edge", "TO": "rc", "PACKAGES": "b*  ??"})
+        check(r.returncode == 0 and len(calls()) == 2 and all(c[-3:] == ["--dry-run", "b*", "??"] for c in calls()), f"promote plan argv: {r.stderr} {calls()!r}")
+        log.write_text("")
+        p_run = step_run("promote.yml", lambda s: s.get("id") == "promote")
+        for label, extra in (
+            ("failed check", {"PLAN_RESULT": "success", "CHECK_RESULT": "failure", "PROOF_RUN": "false"}),
+            ("skipped check", {"PLAN_RESULT": "success", "CHECK_RESULT": "skipped", "PROOF_RUN": "false"}),
+            ("failed plan", {"PLAN_RESULT": "failure", "CHECK_RESULT": "skipped", "PROOF_RUN": "false"}),
+        ):
+            r = run_step(p_run, repo, {**env, "FROM": "edge", "TO": "rc", "DRY_RUN": "false", "PACKAGES": "b*  ??", **extra})
+            check(r.returncode != 0 and not calls(), f"promote {label} must not publish: rc={r.returncode} {calls()!r}")
+        r = run_step(p_run, repo, {**env, "FROM": "edge", "TO": "rc", "DRY_RUN": "false", "PLAN_RESULT": "success", "CHECK_RESULT": "success", "PROOF_RUN": "false", "PACKAGES": "b*  ??"})
+        check(r.returncode == 0 and len(calls()) == 4 and all(c[-2:] == ["b*", "??"] for c in calls()), f"promote publish argv: {r.stderr} {calls()!r}")
 
         log.write_text("")
         u_plan = step_run("unpublish.yml", lambda s: "bin/unpublish-plan" in s["run"])
