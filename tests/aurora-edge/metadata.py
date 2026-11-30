@@ -220,7 +220,7 @@ class EdgeMetadataTests(unittest.TestCase):
         # A replaces= on a stock name swaps it on every machine using [omarchy],
         # including Qualcomm and generic aarch64 ones, at their next update.
         for new, old in [('mesa-aurora', 'mesa'), ('vulkan-aurora', 'vulkan-asahi'),
-                         ('aurora-bless', 'asahi-bless'), ('uboot-aurora', 'uboot-asahi'),
+                         ('aurora-bless', 'asahi-bless'),
                          ('aurora-audio', 'asahi-audio'),
                          ('alsa-ucm-conf-aurora', 'alsa-ucm-conf-asahi'), ('aura', 'm1n1')]:
             base = 'mesa-aurora' if new.startswith('vulkan-') else new
@@ -229,6 +229,17 @@ class EdgeMetadataTests(unittest.TestCase):
             self.assertNotIn(old, package.get('replaces', []))
             if old != 'm1n1-aurora':
                 self.assertTrue(any(p.startswith(old + '=') for p in package['provides']))
+
+    def test_uboot_aurora_replaces_stock_uboot(self):
+        # aura depends on uboot-aurora by name, so every Mac moving to aura
+        # swaps U-Boot. Without replaces= pacman asks to remove uboot-asahi with
+        # no as the default and --noconfirm stops the update. Only Apple
+        # Silicon machines have uboot-asahi installed.
+        package = srcinfo('uboot-aurora')['uboot-aurora']
+        self.assertIn('uboot-asahi', package['conflicts'])
+        self.assertIn('uboot-asahi', package['replaces'])
+        self.assertTrue(any(p.startswith('uboot-asahi=') for p in package['provides']))
+        self.assertIn('uboot-aurora', srcinfo('aura')['aura']['depends'])
 
     def test_asahi_alarm_imports_upgrade_in_place(self):
         # The [omarchy] build must win by version alone: same name, same pkgver,
