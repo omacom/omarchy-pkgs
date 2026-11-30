@@ -93,13 +93,26 @@ Edit `/etc/omarchy-controller.env` on the box. The next tick reads it.
 ### Change the controller
 
 Merge the change to `master`. The unit pulls `/opt/omarchy-pkgs` before every
-tick, so it is live within a minute. The unit and timer files are copies made
-when the box was created; after changing them, on the box:
+tick, so a script change is live within a minute. The unit and timer files are
+copies made when the box was created, so a changed or new one does nothing
+until it is installed. After merging one, on the box:
 
 ```bash
-cp /opt/omarchy-pkgs/ci/controller-box/omarchy-{controller.service,controller.timer,dispatch@.service,dispatch-*.timer} /etc/systemd/system/
+cd /opt/omarchy-pkgs/ci/controller-box
+cp *.service *.timer /etc/systemd/system/
 systemctl daemon-reload
-systemctl enable --now omarchy-dispatch-{sync-hourly,sync-six-hourly,sync-rebuilds,builder-images}.timer
+systemctl enable *.timer
+systemctl restart *.timer
+```
+
+The globs take every unit, so a new one cannot be left out. They never remove
+one: a unit deleted or renamed in the repository keeps running until it is
+disabled and removed from `/etc/systemd/system` by hand. To see which installed
+copies have drifted from the checkout:
+
+```bash
+cd /opt/omarchy-pkgs/ci/controller-box
+for unit in *.service *.timer; do cmp -s "$unit" "/etc/systemd/system/$unit" || echo "$unit"; done
 ```
 
 `tests/controller.sh` exercises every controller decision against canned API
@@ -115,14 +128,17 @@ on `master`.
 
 | Timer | UTC | Starts |
 |---|---|---|
+| `omarchy-dispatch-sync-five-minute` | every five minutes | `sync-upstream.yml`, `cadence=five-minute` |
 | `omarchy-dispatch-sync-hourly` | every hour at :35 | `sync-upstream.yml`, `cadence=hourly` |
 | `omarchy-dispatch-sync-six-hourly` | 00:20, 06:20, 12:20, 18:20 | `sync-upstream.yml`, `cadence=six-hourly` |
 | `omarchy-dispatch-sync-rebuilds` | every hour at :50 | `sync-rebuilds.yml` |
 | `omarchy-dispatch-builder-images` | 04:23 | `builder-images.yml` |
+| `omarchy-rebuilds-on-mirror-sync` | every five minutes from :02 | `sync-rebuilds.yml`, when the edge mirror's `lastsync` moved (`dispatch-on-mirror-sync.sh`) |
 
 ```bash
-systemctl list-timers 'omarchy-dispatch-*'                  # Next and last run
+systemctl list-timers 'omarchy-*'                           # Next and last run
 journalctl -u 'omarchy-dispatch@*' -n 20 --no-pager         # Recent dispatches
+journalctl -u omarchy-rebuilds-on-mirror-sync -n 20 --no-pager  # Mirror-sync dispatches
 systemctl start omarchy-dispatch@sync-hourly                # Dispatch one now
 ```
 
@@ -131,7 +147,7 @@ GitHub's response in its journal. A 403 means `GITHUB_TOKEN` lost Actions
 write.
 
 To add or move a schedule, add its name to the `case` in `dispatch.sh` and a
-timer to `controller-box/`, then install the timer as below.
+timer to `controller-box/`, then install it as in *Change the controller*.
 
 ### Reach a builder
 
