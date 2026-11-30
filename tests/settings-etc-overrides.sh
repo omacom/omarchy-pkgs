@@ -80,4 +80,26 @@ for recipe in omarchy-settings omarchy-settings-dev; do
       pass "$case_name"
     done
   done
+
+  # The CUPS policy belongs to the group cups makes, which on a first install
+  # does not exist yet, and a policy that does not land fails the scriptlet
+  # without keeping the other overrides from landing.
+  mkdir -p "$root/etc/cups"
+  : >"$root/etc/cups/cups-files.conf"
+  printf 'omarchy cups-files\n' >"$root/ov/cups-cups-files.conf"
+  rm "$root/etc/nsswitch.conf"
+  (
+    # shellcheck disable=SC1091 # Generated above from the real install script.
+    source "$root/apply.sh"
+    _apple_silicon() { false; }
+    systemd-sysusers() { [[ $1 != "cups.conf" ]] || group=made; }
+    install() {
+      [[ " $* " != *" cups "* ]] || { echo "${group:-missing}" >"$root/group"; return 1; }
+      command install "$@"
+    }
+    _etc_overrides_apply >/dev/null
+  ) && fail "$recipe: a CUPS policy that did not land passes"
+  [[ $(<"$root/group") == "made" ]] || fail "$recipe: the CUPS policy is set before its group exists"
+  cmp -s "$root/ov/nsswitch.conf" "$root/etc/nsswitch.conf" || fail "$recipe: a failed CUPS policy stops the other overrides"
+  pass "$recipe, CUPS policy"
 done
