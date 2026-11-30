@@ -36,11 +36,9 @@ ISO_REPO="${OMARCHY_ISO_REPO:-omacom/omarchy-iso}"
 DEV_BRANCH="${OMARCHY_DEV_BRANCH:-quattro}"
 
 PKGS_DB_BASE="${OMARCHY_PKGS_DB_BASE:-https://pkgs.omarchy.org}"
-# The first CI architecture supplies the version-ordering floor when cutting
-# pins. Readiness checks below still verify every architecture CI publishes
-# before an RC or final release can move forward.
+# Default architecture for single-line status display. Pin floors and
+# readiness checks read every architecture CI publishes.
 OBSERVED_ARCH=$(reference_arch)
-RC_DB_URL="$PKGS_DB_BASE/rc/$OBSERVED_ARCH/omarchy.db.tar.zst"
 # The Arch mirrors rc and stable packages are built and run against: Arch's
 # for x86_64, Arch Linux ARM's for aarch64.
 RC_ARCH_MIRROR="${OMARCHY_RC_ARCH_MIRROR:-https://rc-mirror.omarchy.org}"
@@ -293,51 +291,174 @@ mirror_sync_hint() {
 
 # Prints omarchy's published version in a channel; empty when absent, rc 2 when
 # the database cannot be read (callers must not mistake an outage for absence).
-published_version() {
-  local channel="$1" arch="${2:-$OBSERVED_ARCH}" tmp descs
-  tmp=$(mktemp) || return 2
+# Reads one channel/arch DB snapshot and prints omarchy's version (or
+# "name version" lines for both release packages with --pair).
+published_version() { # published_version <channel> [arch] [--pair]
+  local channel="$1" arch="${2:-$OBSERVED_ARCH}" mode="${3:-}" url fetch_url tmp versions
+  url="$PKGS_DB_BASE/$channel/$arch/omarchy.db.tar.zst"
+  fetch_url="$url"
   # A unique query string busts the CDN cache: right after a sync the plain
   # URL can keep serving the previous db for a while, which reads as "not
   # published yet" to status, the wait loop, and ship's pre-checks.
-  if ! curl -sf "$PKGS_DB_BASE/$channel/$arch/omarchy.db.tar.zst?$(date +%s%N)" -o "$tmp"; then
-    rm -f "$tmp"
-    return 2
-  fi
-  if ! descs=$(tar -xO --zstd -f "$tmp" --wildcards '*/desc' 2>/dev/null); then
+  [[ "$url" =~ ^https?:// ]] && fetch_url="$url?$(date +%s%N)"
+  tmp=$(mktemp) || return 2
+  local -a reader_args=("$tmp" omarchy)
+  [[ "$mode" == "--pair" ]] && reader_args=(--with-name "$tmp" omarchy omarchy-settings)
+  if ! curl -sf --globoff "$fetch_url" -o "$tmp" ||
+     ! versions=$(python3 "$BUILD_ROOT/helpers/read-pacman-db.py" "${reader_args[@]}" 2>/dev/null); then
     rm -f "$tmp"
     return 2
   fi
   rm -f "$tmp"
-  awk '
-    function emit() {
-      if (!found && name == "omarchy" && version != "") { print version; found = 1 }
-      name = ""; version = ""
-    }
-    $0 == "%FILENAME%" { emit(); next }
-    $0 == "%NAME%"    { getline; name = $0; next }
-    $0 == "%VERSION%" { getline; version = $0; next }
-    END { emit() }
-  ' <<<"$descs"
+  [[ -n "$versions" ]] && printf '%s\n' "$versions"
+  return 0
 }
 
-all_arches_at_version() { # all_arches_at_version <channel> <pkgver>
-  local channel="$1" want="$2" arch got
-  for arch in $(ci_arches); do
-    got=$(published_version "$channel" "$arch" 2>/dev/null) || return 1
-    [[ "${got%-*}" == "$want" ]] || return 1
+version_matches() { # version_matches <got> <pkgver[-pkgrel]> [exact|at-least]
+  local got="$1" want="$2" mode="${3:-exact}" cmp
+  [[ -n "$got" ]] || return 1
+  if [[ "$want" != *-* ]]; then
+    [[ "${got%-*}" == "$want" ]]
+  elif [[ "$mode" == "at-least" ]]; then
+    cmp=$(vercmp "$got" "$want" 2>/dev/null) || return 1
+    [[ "${got%-*}" == "${want%-*}" && -n "$cmp" && "$cmp" -ge 0 ]]
+  else
+    [[ "$got" == "$want" ]]
+  fi
+}
+
+# Verifies both omarchy and omarchy-settings from one DB snapshot per arch.
+pair_matches() { # pair_matches <pair_lines> <pkgver[-pkgrel]> [exact|at-least]
+  local lines="$1" want="$2" mode="${3:-exact}" name ver v1="" v2=""
+  while IFS=' ' read -r name ver; do
+    case "$name" in
+      omarchy) v1="$ver" ;;
+      omarchy-settings) v2="$ver" ;;
+    esac
+  done <<<"$lines"
+  version_matches "$v1" "$want" "$mode" && version_matches "$v2" "$want" "$mode"
+}
+
+# Returns 0 if every arch matches, 1 if any readable arch mismatches,
+# 2 if CI_ARCHES is invalid or an arch DB is unreadable with no mismatch seen.
+all_arches_at_version() { # all_arches_at_version <channel> <pkgver[-pkgrel]> [exact|at-least]
+  local channel="$1" want="$2" mode="${3:-exact}" arches arch pair unreadable=0
+  arches=$(ci_arches) || return 2
+  [[ -n "$arches" ]] || return 2
+  for arch in $arches; do
+    if ! pair=$(published_version "$channel" "$arch" --pair 2>/dev/null); then
+      unreadable=1
+      continue
+    fi
+    pair_matches "$pair" "$want" "$mode" || return 1
+  done
+  (( unreadable == 0 )) || return 2
+}
+
+# Returns 0 if any architecture/package on <channel> already serves a version
+# strictly greater than <full-ver> (so rebuilding <full-ver> cannot succeed).
+any_arch_ahead_of() { # any_arch_ahead_of <channel> <full-ver>
+  local channel="$1" want="$2" arches arch pair name ver cmp
+  arches=$(ci_arches) || return 1
+  for arch in $arches; do
+    pair=$(published_version "$channel" "$arch" --pair 2>/dev/null) || continue
+    while IFS=' ' read -r name ver; do
+      [[ -n "$ver" ]] || continue
+      cmp=$(vercmp "$ver" "$want" 2>/dev/null) && [[ -n "$cmp" && "$cmp" -gt 0 ]] && return 0
+    done <<<"$pair"
+  done
+  return 1
+}
+
+# Highest published rcN number for <version> across all arches/packages on rc.
+# Fails closed (rc 1) if CI_ARCHES is empty/invalid or any arch DB is unreadable.
+highest_published_rc_number() { # highest_published_rc_number <version>
+  local version="$1" arches arch pair name ver pub_n=0
+  arches=$(ci_arches) || return 1
+  [[ -n "$arches" ]] || return 1
+  for arch in $arches; do
+    pair=$(published_version rc "$arch" --pair 2>/dev/null) || return 1
+    while IFS=' ' read -r name ver; do
+      if [[ "${ver%-*}" =~ ^${version//./\\.}rc([0-9]+)$ ]] && (( 10#${BASH_REMATCH[1]} > pub_n )); then
+        pub_n=$((10#${BASH_REMATCH[1]}))
+      fi
+    done <<<"$pair"
+  done
+  echo "$pub_n"
+}
+
+# Returns 0 if both omarchy and omarchy-settings on origin/master are >= <want>,
+# 1 on confirmed mismatch, 2 if origin/master could not be fetched.
+master_at_version() { # master_at_version <pkgver[-pkgrel]>
+  local want="$1" pkg pkgbuild ver rel cmp
+  git -C "$BUILD_ROOT" fetch --quiet origin +refs/heads/master:refs/remotes/origin/master 2>/dev/null || return 2
+  for pkg in omarchy omarchy-settings; do
+    pkgbuild=$(git -C "$BUILD_ROOT" show "origin/master:pkgbuilds/$pkg/PKGBUILD" 2>/dev/null) || return 1
+    ver=$(grep -E '^pkgver=' <<<"$pkgbuild" | head -1 | cut -d= -f2)
+    rel=$(grep -E '^pkgrel=' <<<"$pkgbuild" | head -1 | cut -d= -f2)
+    [[ -n "$ver" && -n "$rel" ]] || return 1
+    if [[ "$want" == *-* ]]; then
+      cmp=$(vercmp "$ver-$rel" "$want" 2>/dev/null) || return 1
+    else
+      cmp=$(vercmp "$ver" "$want" 2>/dev/null) || return 1
+    fi
+    [[ -n "$cmp" && "$cmp" -ge 0 ]] || return 1
   done
 }
 
-# The rc branch of THIS repo carries the current pins. Read them without
-# touching the working tree.
-rc_branch_pin() { # prints "pkgver commit", empty when no rc branch
-  local ref="origin/rc" pkgbuild
-  git -C "$BUILD_ROOT" fetch --quiet origin rc 2>/dev/null || true
-  pkgbuild=$(git -C "$BUILD_ROOT" show "$ref:pkgbuilds/omarchy/PKGBUILD" 2>/dev/null) || return 0
-  local pkgver commit
+# The rc branch of THIS repo carries the current pins. Read both release
+# packages from one resolved commit without touching the working tree.
+rc_branch_pin() { # prints "pkgver-pkgrel commit rc-sha [split]", empty when no rc branch
+  local sha pkgbuild pkgver pkgrel commit s_pkgbuild s_pkgver s_pkgrel s_commit pin_ver pin_commit state="" cmp
+  if ! git -C "$BUILD_ROOT" fetch --quiet origin +refs/heads/rc:refs/remotes/origin/rc 2>/dev/null; then
+    local heads
+    heads=$(git -C "$BUILD_ROOT" ls-remote origin refs/heads/rc 2>/dev/null) || { print_error "Could not fetch origin/rc" >&2; return 2; }
+    [[ -z "$heads" ]] && return 0
+    print_error "Could not fetch origin/rc" >&2
+    return 2
+  fi
+  sha=$(git -C "$BUILD_ROOT" rev-parse --verify --quiet origin/rc) || { print_error "Could not resolve origin/rc" >&2; return 2; }
+  pkgbuild=$(git -C "$BUILD_ROOT" show "$sha:pkgbuilds/omarchy/PKGBUILD" 2>/dev/null) || {
+    print_error "Could not read pkgbuilds/omarchy/PKGBUILD on origin/rc" >&2
+    return 2
+  }
+  s_pkgbuild=$(git -C "$BUILD_ROOT" show "$sha:pkgbuilds/omarchy-settings/PKGBUILD" 2>/dev/null) || {
+    print_error "Could not read pkgbuilds/omarchy-settings/PKGBUILD on origin/rc" >&2
+    return 2
+  }
   pkgver=$(grep -E '^pkgver=' <<<"$pkgbuild" | head -1 | cut -d= -f2)
+  pkgrel=$(grep -E '^pkgrel=' <<<"$pkgbuild" | head -1 | cut -d= -f2)
   commit=$(grep -E '^_commit=' <<<"$pkgbuild" | head -1 | cut -d= -f2 | tr -d "'\"")
-  [[ -n "$pkgver" ]] && echo "$pkgver $commit"
+  s_pkgver=$(grep -E '^pkgver=' <<<"$s_pkgbuild" | head -1 | cut -d= -f2)
+  s_pkgrel=$(grep -E '^pkgrel=' <<<"$s_pkgbuild" | head -1 | cut -d= -f2)
+  s_commit=$(grep -E '^_commit=' <<<"$s_pkgbuild" | head -1 | cut -d= -f2 | tr -d "'\"")
+  [[ -n "$pkgver" && -n "$pkgrel" && -n "$commit" && -n "$s_pkgver" && -n "$s_pkgrel" && -n "$s_commit" ]] || {
+    print_error "Incomplete pin in release PKGBUILDs on origin/rc" >&2
+    return 2
+  }
+  pin_ver="$pkgver-$pkgrel"
+  pin_commit="$commit"
+  if [[ "$s_pkgver" != "$pkgver" || "$s_pkgrel" != "$pkgrel" || "$s_commit" != "$commit" ]]; then
+    state=" split"
+    cmp=$(vercmp "$s_pkgver-$s_pkgrel" "$pin_ver" 2>/dev/null) && [[ -n "$cmp" && "$cmp" -gt 0 ]] && pin_ver="$s_pkgver-$s_pkgrel" pin_commit="$s_commit"
+  fi
+  echo "$pin_ver $pin_commit $sha$state"
+}
+
+# Full pkgver-pkgrel when origin/rc pins this version in lockstep, else bare
+# pkgver. Returns 1 if origin/rc has a split pin for this version, 2 on error.
+ship_target_version() { # ship_target_version <version>
+  local pin pin_full="" pin_state=""
+  pin=$(rc_branch_pin) || return 2
+  if [[ -n "$pin" ]]; then
+    read -r pin_full _ _ pin_state <<<"$pin"
+  fi
+  if [[ -n "$pin_full" && "${pin_full%-*}" == "$1" ]]; then
+    [[ "$pin_state" == "split" ]] && return 1
+    echo "$pin_full"
+  else
+    echo "$1"
+  fi
 }
 
 # --- package workflows -------------------------------------------------------
@@ -400,13 +521,18 @@ edge_promotion_choice() { # edge_promotion_choice <reply>
 }
 
 wait_for_published() { # wait_for_published <channel> <version> [timeout-seconds]
-  local channel="$1" want="$2" timeout="${3:-3600}" waited=0 arch got pending
-  print_info "Waiting for $want in $channel for: $(ci_arches | tr '\n' ' ')"
+  local channel="$1" want="$2" timeout="${3:-3600}" waited=0 arches arch pair pending
+  arches=$(ci_arches) || { print_error "Could not determine target architectures"; return 1; }
+  [[ -n "$arches" ]] || { print_error "CI_ARCHES is empty"; return 1; }
+  print_info "Waiting for $want in $channel for: $(tr '\n' ' ' <<<"$arches")"
   while ((waited < timeout)); do
     pending=""
-    for arch in $(ci_arches); do
-      got=$(published_version "$channel" "$arch" 2>/dev/null) || got=""
-      [[ "${got%-*}" == "$want" ]] || pending+=" $arch=${got:-unreachable}"
+    for arch in $arches; do
+      pair=$(published_version "$channel" "$arch" --pair 2>/dev/null) || pair=""
+      if ! pair_matches "$pair" "$want"; then
+        pending+=" $arch=${pair//$'\n'/,}"
+        [[ -n "$pair" ]] || pending+="unreachable"
+      fi
     done
     if [[ -z "$pending" ]]; then
       print_success "$channel now serves omarchy $want on every published architecture"
@@ -439,13 +565,53 @@ prepare_rc_worktree() {
 }
 
 cut_pins() { # cut_pins <omarchy-pkgs release args...>
-  prepare_rc_worktree
-  # The pin engine's "edge DB" is the ordering floor and rc auto-numbering
-  # source; in the pipeline model that floor is the rc channel.
+  if [[ "${EXPECTED_PIN_COMMIT+set}" == "set" && -z "$EXPECTED_PIN_COMMIT" ]]; then
+    print_error "Expected pin commit is empty — refusing to cut"
+    return 1
+  fi
+  local lock_dir lock_file prev_rc_sha
+  lock_dir=$(dirname "$RC_WORKTREE")
+  lock_file="$lock_dir/.rc.lock"
+  mkdir -p "$lock_dir"
+  exec 9>"$lock_file"
+  flock -n 9 || { exec 9>&-; print_error "Another cut_pins is already using $RC_WORKTREE"; return 1; }
+  if [[ "${EXPECTED_RC_SHA+set}" == "set" ]]; then
+    prev_rc_sha="$EXPECTED_RC_SHA"
+  else
+    prev_rc_sha=$(git -C "$BUILD_ROOT" ls-remote origin refs/heads/rc 9>&-) || { exec 9>&-; return 1; }
+    prev_rc_sha="${prev_rc_sha%%$'\t'*}"
+  fi
+  prepare_rc_worktree 9>&-
+  # The pin engine reads every CI architecture's rc DB for ordering floors and
+  # rc auto-numbering; clear any inherited single-URL override.
   (cd "$RC_WORKTREE" &&
-    OMARCHY_EDGE_DB_URL="$RC_DB_URL" OMARCHY_RELEASE_CHANNELS="rc + edge via release-rc.yml (stable only by promotion in ship)" \
-      bin/omarchy-pkgs release "$@" --no-push --yes)
-  git -C "$RC_WORKTREE" push --force-with-lease origin rc
+    CI_ARCHES="$CI_ARCHES" OMARCHY_PKGS_DB_BASE="$PKGS_DB_BASE" OMARCHY_DB_CHANNEL="rc" \
+      OMARCHY_EDGE_DB_URL="" OMARCHY_MIN_RC_VER="${EXPECTED_RC_PIN:-}" \
+      OMARCHY_EXPECTED_COMMIT="${EXPECTED_PIN_COMMIT:-}" \
+      OMARCHY_RELEASE_CHANNELS="rc + edge via release-rc.yml (stable only by promotion in ship)" \
+      bin/omarchy-pkgs release "$@" --no-push --yes) 9>&-
+  local pushed_sha pushed_pkgbuild pushed_ver pushed_rel pushed_commit
+  pushed_sha=$(git -C "$RC_WORKTREE" rev-parse HEAD 9>&-) || { exec 9>&-; return 1; }
+  pushed_pkgbuild=$(git -C "$RC_WORKTREE" show "$pushed_sha:pkgbuilds/omarchy/PKGBUILD" 2>/dev/null 9>&-) || {
+    exec 9>&-
+    print_error "Could not read pinned PKGBUILD at $pushed_sha"
+    return 1
+  }
+  pushed_ver=$(grep -E '^pkgver=' <<<"$pushed_pkgbuild" | head -1 | cut -d= -f2)
+  pushed_rel=$(grep -E '^pkgrel=' <<<"$pushed_pkgbuild" | head -1 | cut -d= -f2)
+  [[ -n "$pushed_ver" && -n "$pushed_rel" ]] || { exec 9>&-; print_error "Could not read pinned version at $pushed_sha"; return 1; }
+  if [[ -n "${EXPECTED_PIN_COMMIT:-}" ]]; then
+    pushed_commit=$(grep -E '^_commit=' <<<"$pushed_pkgbuild" | head -1 | cut -d= -f2 | tr -d "'\"")
+    [[ "$pushed_commit" == "$EXPECTED_PIN_COMMIT" ]] || {
+      exec 9>&-
+      print_error "Pinned ${pushed_commit:-nothing}, expected $EXPECTED_PIN_COMMIT — refusing to push"
+      return 1
+    }
+  fi
+  git -C "$RC_WORKTREE" push "--force-with-lease=rc:$prev_rc_sha" origin "$pushed_sha:refs/heads/rc" 9>&-
+  exec 9>&-
+  CUT_PIN_FULL="$pushed_ver-$pushed_rel"
+  CUT_PIN_SHA="$pushed_sha"
 }
 
 # --- ISO ---------------------------------------------------------------------
@@ -841,43 +1007,65 @@ cmd_rc() { # cmd_rc <iso_mode> <wait> [version]  (version: start opening a minor
 
   local head
   head=$(branch_head "$ref")
+  [[ -n "$head" ]] || { print_error "Could not resolve $ref on $UPSTREAM_REPO"; exit 1; }
   print_info "$ref head: ${head:0:12}"
 
   # Idempotence: if the current rc pin already matches the head and is
   # published, there is nothing to cut.
-  local pin
+  local pin pin_full="" pin_commit="" prev_rc_sha="" pin_state=""
+  local -a recut_args=()
   pin=$(rc_branch_pin)
   if [[ -n "$pin" ]]; then
-    local pin_ver="${pin%% *}" pin_commit="${pin##* }"
+    read -r pin_full pin_commit prev_rc_sha pin_state <<<"$pin"
+    local pin_ver="${pin_full%-*}"
     if [[ "$pin_commit" == "$head" && "$pin_ver" =~ ^${version//./\\.}rc[0-9]+$ ]]; then
-      if all_arches_at_version rc "$pin_ver"; then
-        print_success "$pin_ver is already cut from this head and published to rc on every architecture"
+      if [[ "$pin_state" == "split" ]]; then
+        print_warning "$pin_full has mismatched omarchy/omarchy-settings pins on origin/rc — recutting"
+        recut_args=(--rebuild)
+      elif all_arches_at_version rc "$pin_full"; then
+        print_success "$pin_full is already cut from this head and published to rc on every architecture"
+        maybe_iso "$pin_ver" rc "$iso_mode"
+        return 0
+      elif any_arch_ahead_of rc "$pin_full"; then
+        print_warning "$pin_full is behind published rc — recutting"
+        recut_args=(--rebuild)
+      else
+        print_info "$pin_full is pinned from this head but not published yet — re-triggering the build"
+        if [[ "$wait" == true ]]; then
+          trigger_rc_build --wait || return 1
+          wait_for_published rc "$pin_full" || return 1
+        else
+          trigger_rc_build || return 1
+        fi
         maybe_iso "$pin_ver" rc "$iso_mode"
         return 0
       fi
-      print_info "$pin_ver is pinned from this head but not published yet — re-triggering the build"
-      if [[ "$wait" == true ]]; then
-        trigger_rc_build --wait || return 1
-        wait_for_published rc "$pin_ver" || return 1
-      else
-        trigger_rc_build || return 1
-      fi
-      maybe_iso "$pin_ver" rc "$iso_mode"
-      return 0
     fi
   fi
 
+  local min_pin="$pin_full"
+  [[ "${pin_full%-*}" == "$version" ]] && min_pin=""
   if follows_dev_branch "$ref"; then
     # The tag is the candidate: pin from it so the PKGBUILDs record it. A
-    # newest tag already on this head is a cut that stopped before pinning.
-    local tags n tag
+    # newest tag already on this head is a cut that stopped before pinning,
+    # unless rc or the current rc branch pin is already at a higher rcN.
+    local tags n pub_n pin_n=0 floor_n next_n tag
     tags=$(upstream_tags)
     n=$(newest_rc_number "$version" <<<"$tags")
-    if [[ -n "$n" && "$(resolve_tag_commit "$(rc_tag "$version" "$n")")" == "$head" ]]; then
+    pub_n=$(highest_published_rc_number "$version") || {
+      print_error "Could not read every published rc DB — refusing to number the candidate blind"
+      exit 1
+    }
+    if [[ "${pin_full%-*}" =~ ^${version//./\\.}rc([0-9]+)$ ]]; then
+      pin_n=$((10#${BASH_REMATCH[1]}))
+    fi
+    floor_n=$(( 10#$pub_n > pin_n ? 10#$pub_n : pin_n ))
+    if [[ -n "$n" ]] && (( 10#$n >= floor_n )) && [[ "$(resolve_tag_commit "$(rc_tag "$version" "$n")")" == "$head" ]]; then
       tag=$(rc_tag "$version" "$n")
       print_info "$tag already tags this head — pinning it"
     else
-      tag=$(rc_tag "$version" "$((${n:-0} + 1))")
+      next_n=$(( (10#${n:-0} > floor_n ? 10#${n:-0} : floor_n) + 1 ))
+      tag=$(rc_tag "$version" "$next_n")
       confirm "Tag $DEV_BRANCH@${head:0:12} as $tag on $UPSTREAM_REPO, pin omarchy + omarchy-settings to it and publish to rc + edge?" || exit 1
       ensure_mirror_clone
       push_upstream_ref "$head" "refs/tags/$tag"
@@ -887,20 +1075,18 @@ cmd_rc() { # cmd_rc <iso_mode> <wait> [version]  (version: start opening a minor
       fi
       print_success "Tagged $tag at ${head:0:12}"
     fi
-    cut_pins "$tag"
+    EXPECTED_PIN_COMMIT="$head" EXPECTED_RC_SHA="$prev_rc_sha" EXPECTED_RC_PIN="$min_pin" cut_pins "$tag" "${recut_args[@]}"
   else
     confirm "Pin omarchy + omarchy-settings to $ref@${head:0:12} as the next ${version}rcN and publish to rc + edge?" || exit 1
-    cut_pins rc --base "$version" --ref "$ref"
+    EXPECTED_PIN_COMMIT="$head" EXPECTED_RC_SHA="$prev_rc_sha" EXPECTED_RC_PIN="$min_pin" cut_pins rc --base "$version" --ref "$ref"
   fi
 
-  local new_pin new_ver
-  new_pin=$(rc_branch_pin)
-  new_ver="${new_pin%% *}"
-  print_success "Pinned $new_ver (rc branch pushed)"
+  local new_full="$CUT_PIN_FULL" new_ver="${CUT_PIN_FULL%-*}"
+  print_success "Pinned $new_full (rc branch pushed)"
 
   if [[ "$wait" == true ]]; then
     trigger_rc_build --wait || return 1
-    wait_for_published rc "$new_ver" || return 1
+    wait_for_published rc "$new_full" || return 1
   else
     trigger_rc_build || return 1
   fi
@@ -926,7 +1112,10 @@ cmd_ship() {
       exit 1
     fi
     version="${train% *}" branch="${train#* }"
-    if all_arches_at_version stable "$version" &&
+    local stable_want
+    if stable_want=$(ship_target_version "$version") &&
+      all_arches_at_version stable "$stable_want" at-least &&
+      master_at_version "$stable_want" &&
       gh release view "v$version" --repo "$UPSTREAM_REPO" >/dev/null 2>&1; then
       print_success "Nothing to ship — $version is tagged, released, and live on stable"
       exit 0
@@ -937,11 +1126,19 @@ cmd_ship() {
   fi
   print_header "Ship $version"
 
-  local head pin pin_ver pin_commit
+  local head pin pin_full="" pin_ver="" pin_commit="" prev_rc_sha="" pin_state=""
   head=$(branch_head "$branch")
   pin=$(rc_branch_pin)
-  pin_ver="${pin%% *}"
-  pin_commit="${pin##* }"
+  if [[ -n "$pin" ]]; then
+    read -r pin_full pin_commit prev_rc_sha pin_state <<<"$pin"
+    pin_ver="${pin_full%-*}"
+  fi
+  if [[ "$pin_state" == "split" ]] &&
+    { [[ "$pin_ver" != "$version" ]] || ! tag_exists "v$version"; }; then
+    print_error "origin/rc has mismatched omarchy and omarchy-settings pins ($pin_full)"
+    print_info "Run 'omarchy-release rc' to recut them in lockstep first."
+    exit 1
+  fi
 
   # The ship guard: only the exact commit an RC was cut from may ship. There
   # is no override — a moved release branch means an untested tree; cut
@@ -982,8 +1179,8 @@ cmd_ship() {
       echo "  omarchy-release rc"
       exit 1
     fi
-    if ! all_arches_at_version rc "$pin_ver"; then
-      print_error "$pin_ver is pinned but is not published for every architecture"
+    if ! all_arches_at_version rc "$pin_full"; then
+      print_error "$pin_full is pinned but is not published for every architecture"
       echo "Wait for it (or re-run: omarchy-release rc), then ship."
       exit 1
     fi
@@ -1012,6 +1209,15 @@ cmd_ship() {
   local tag_commit
   if tag_exists "v$version"; then
     tag_commit=$(resolve_tag_commit "v$version")
+    if [[ "$tag_commit" != "$pin_commit" && "$pin_state" == "split" ]]; then
+      local s_pkg s_pb s_ver s_sha
+      for s_pkg in omarchy omarchy-settings; do
+        s_pb=$(git -C "$BUILD_ROOT" show "$prev_rc_sha:pkgbuilds/$s_pkg/PKGBUILD" 2>/dev/null || true)
+        s_ver=$(grep -E '^pkgver=' <<<"$s_pb" | head -1 | cut -d= -f2)
+        s_sha=$(grep -E '^_commit=' <<<"$s_pb" | head -1 | cut -d= -f2 | tr -d "'\"")
+        [[ "$s_ver" == "$version" && "$s_sha" == "$tag_commit" ]] && pin_commit="$tag_commit"
+      done
+    fi
     if [[ "$tag_commit" != "$pin_commit" ]]; then
       print_error "Tag v$version points to ${tag_commit:0:12}, not the tested ${pin_commit:0:12}"
       echo "Refusing to publish final package metadata for the wrong source commit."
@@ -1019,6 +1225,10 @@ cmd_ship() {
     fi
     print_success "1/7 Tag v$version already exists at ${pin_commit:0:12}"
   else
+    if [[ "$pin_state" == "split" ]]; then
+      print_error "Tag v$version disappeared while origin/rc has mismatched pins ($pin_full) — refusing to tag"
+      exit 1
+    fi
     ensure_mirror_clone
     push_upstream_ref "$pin_commit" "refs/tags/v$version"
     tag_commit=$(resolve_tag_commit "v$version")
@@ -1032,23 +1242,37 @@ cmd_ship() {
 
   # 2. Final pins into rc. Resolve the tag we just established so the final
   # PKGBUILDs record both its provenance and its exact commit.
-  local stable_pub
-  if all_arches_at_version rc "$version"; then
-    print_success "2/7 Final $version already published to rc on every architecture"
+  local ship_full="$pin_full" ship_sha="$prev_rc_sha" stable_done=false stable_pub
+  local -a ship_recut=()
+  if [[ "$pin_ver" == "$version" && "$pin_state" != "split" ]] && all_arches_at_version stable "$pin_full" at-least; then
+    stable_done=true
+  fi
+  if [[ "$stable_done" == true ]]; then
+    print_success "2/7 Final $ship_full already shipped to stable — skipping rc build"
   else
-    if [[ "$pin_ver" != "$version" ]]; then
-      print_info "2/7 Pinning final $version from tag v$version..."
-      cut_pins "v$version"
-    else
-      print_info "2/7 Final $version pinned — re-triggering build"
+    if [[ "$pin_ver" == "$version" ]] && { [[ "$pin_state" == "split" ]] || any_arch_ahead_of rc "$pin_full"; }; then
+      print_warning "2/7 $pin_full is split or behind published rc — recutting"
+      ship_recut=(--rebuild)
     fi
-    trigger_rc_build --wait || exit 1
-    wait_for_published rc "$version" || exit 1
+    if [[ "$pin_ver" != "$version" || ${#ship_recut[@]} -gt 0 ]]; then
+      print_info "2/7 Pinning final $version from tag v$version..."
+      EXPECTED_PIN_COMMIT="$pin_commit" EXPECTED_RC_SHA="$prev_rc_sha" EXPECTED_RC_PIN="$pin_full" cut_pins "v$version" "${ship_recut[@]}"
+      ship_full="$CUT_PIN_FULL"
+      ship_sha="$CUT_PIN_SHA"
+      [[ "${ship_full%-*}" == "$version" ]] || { print_error "2/7 Pinned $ship_full, expected $version"; exit 1; }
+    fi
+    if all_arches_at_version rc "$ship_full"; then
+      print_success "2/7 Final $ship_full already published to rc on every architecture"
+    else
+      print_info "2/7 Building final $ship_full..."
+      trigger_rc_build --wait || exit 1
+      wait_for_published rc "$ship_full" || exit 1
+    fi
   fi
 
   # 3. Promote rc -> stable
-  if all_arches_at_version stable "$version"; then
-    print_success "3/7 Stable already serves $version on every architecture"
+  if [[ "$stable_done" == true ]] || all_arches_at_version stable "$ship_full" at-least; then
+    print_success "3/7 Stable already serves $ship_full on every architecture"
   else
     local arch rc_sync stable_sync behind=0
     for arch in $(ci_arches); do
@@ -1062,23 +1286,20 @@ cmd_ship() {
     ((behind == 0)) || exit 1
     print_success "3/7 The stable Arch mirrors serve rc's snapshot: $(ci_arches | paste -sd' ')"
     promote_channel rc stable || exit 1
-    if ! all_arches_at_version stable "$version"; then
-      print_error "Promotion ran but stable does not serve $version on every architecture"
+    if ! all_arches_at_version stable "$ship_full" at-least; then
+      print_error "Promotion ran but stable does not serve $ship_full on every architecture"
       exit 1
     fi
-    stable_pub=$(published_version stable 2>/dev/null) || stable_pub="$version"
+    stable_pub=$(published_version stable 2>/dev/null) || stable_pub="$ship_full"
     print_success "3/7 Promoted to stable: omarchy $stable_pub on every architecture"
   fi
 
   # 4. Final pins onto master: the repo record. Edge already serves the final
   # from step 2, so the merge's publish finds nothing to build.
-  local master_ver
-  master_ver=$(git -C "$BUILD_ROOT" show origin/master:pkgbuilds/omarchy/PKGBUILD 2>/dev/null | grep -E '^pkgver=' | head -1 | cut -d= -f2)
-  if [[ "$master_ver" == "$version" ]]; then
-    print_success "4/7 master already carries the $version pins"
+  if master_at_version "$ship_full"; then
+    print_success "4/7 master already carries the $ship_full pins"
   else
-    local pin_sha
-    pin_sha=$(git -C "$BUILD_ROOT" rev-parse origin/rc 2>/dev/null || true)
+    local pin_sha="$ship_sha"
     print_info "4/7 Bringing the final pin commit to master..."
     local sync_wt="$BUILD_ROOT/.worktrees/master-sync"
     git -C "$BUILD_ROOT" fetch --quiet origin
@@ -1160,10 +1381,19 @@ next_step() { # prints "<command>|<description>"
     # A tagged train may still have unfinished ship steps (release/ISO/site).
     local last last_ver
     last=$(newest_train 2>/dev/null) || last=""
-    if [[ -n "$last" && "$STABLE_VER" != "<unreachable>" ]]; then
+    if [[ -n "$last" ]]; then
+      local last_want="" ship_rc=0 stable_rc=0 master_rc=0 gh_err=""
       last_ver="${last% *}"
-      if ! all_arches_at_version stable "$last_ver" ||
-        { command -v gh >/dev/null && ! gh release view "v$last_ver" --repo "$UPSTREAM_REPO" >/dev/null 2>&1; }; then
+      last_want=$(ship_target_version "$last_ver" 2>/dev/null) || ship_rc=$?
+      if (( ship_rc == 1 )); then
+        echo "ship|$last_ver is tagged but not fully shipped — resume ship"
+        return
+      fi
+      [[ -n "$last_want" ]] || last_want="$last_ver"
+      all_arches_at_version stable "$last_want" at-least || stable_rc=$?
+      master_at_version "$last_want" || master_rc=$?
+      if (( stable_rc == 1 || master_rc == 1 )) ||
+        { command -v gh >/dev/null && ! gh_err=$(gh release view "v$last_ver" --repo "$UPSTREAM_REPO" 2>&1) && [[ "$gh_err" == *"release not found"* ]]; }; then
         echo "ship|$last_ver is tagged but not fully shipped — resume ship"
         return
       fi
@@ -1171,20 +1401,26 @@ next_step() { # prints "<command>|<description>"
     echo "start|No open train — start the next release"
     return
   fi
-  local pin_ver="${PIN%% *}" pin_commit="${PIN##* }"
+  local pin_full="" pin_commit="" pin_ver="" pin_state=""
+  if [[ -n "$PIN" ]]; then
+    read -r pin_full pin_commit _ pin_state <<<"$PIN"
+    pin_ver="${pin_full%-*}"
+  fi
   if [[ -z "$PIN" || ! "$pin_ver" =~ ^${TRAIN_VER//./\\.}(rc[0-9]+)?$ ]]; then
     echo "rc|Cut the first candidate for $TRAIN_VER"
+  elif [[ "$pin_state" == "split" ]]; then
+    echo "rc|$pin_full has mismatched omarchy/omarchy-settings pins — run rc to recut"
   elif [[ "$pin_ver" == "$TRAIN_VER" ]]; then
-    echo "ship|Final $TRAIN_VER is pinned — finish shipping (re-runs are safe)"
+    echo "ship|Final $pin_full is pinned — finish shipping (re-runs are safe)"
   elif [[ "$pin_commit" != "$TRAIN_HEAD" ]] && ! follows_dev_branch "$TRAIN"; then
-    echo "rc|$TRAIN has commits newer than $pin_ver — cut the next candidate"
-  elif ! all_arches_at_version rc "$pin_ver"; then
-    echo "rc|$pin_ver is pinned but not published — re-run rc to re-trigger/wait"
+    echo "rc|$TRAIN has commits newer than $pin_full — cut the next candidate"
+  elif ! all_arches_at_version rc "$pin_full"; then
+    echo "rc|$pin_full is pinned but not published — re-run rc to re-trigger/wait"
   elif [[ "$pin_commit" != "$TRAIN_HEAD" ]]; then
     # The dev branch never stops moving; whether to take it is a judgment call.
-    echo "ship|$pin_ver is published to rc — test it, then ship (or rc again to take $TRAIN's newer commits)"
+    echo "ship|$pin_full is published to rc — test it, then ship (or rc again to take $TRAIN's newer commits)"
   else
-    echo "ship|$pin_ver is published to rc — test it, then ship"
+    echo "ship|$pin_full is published to rc — test it, then ship"
   fi
 }
 
@@ -1204,22 +1440,23 @@ print_status() {
       echo "  Open train: $TRAIN_VER (branch $TRAIN @ ${TRAIN_HEAD:0:12})"
     fi
     if [[ -n "$PIN" ]]; then
-      echo "  Current pin: ${PIN%% *} from commit ${PIN##* }"
+      local _pf _pc; read -r _pf _pc _ <<<"$PIN"
+      echo "  Current pin: $_pf from commit $_pc"
     else
       echo "  Current pin: <none>"
     fi
   fi
   echo ""
-  local step
-  step=$(next_step)
+  local step="${1:-}"
+  [[ -n "$step" ]] || step=$(next_step)
   echo "  Next: omarchy-release ${step%%|*}  — ${step#*|}"
 }
 
 cmd_shepherd() {
   gather_status
-  print_status
   local step cmd
   step=$(next_step)
+  print_status "$step"
   cmd="${step%%|*}"
   echo ""
   if confirm "Run 'omarchy-release $cmd' now?"; then
@@ -1256,18 +1493,26 @@ cmd_doctor() {
   check "vercmp available (pacman)" command -v vercmp
   check "makepkg available (checksums)" command -v makepkg
   check "curl available" command -v curl
+  check "python3 available" command -v python3
+  check "zstd available" command -v zstd
+  check "flock available" command -v flock
   check "upstream reachable ($UPSTREAM_URL)" git ls-remote "$UPSTREAM_URL" HEAD
-  local ch arch
-  for ch in edge rc stable; do
-    for arch in $(ci_arches); do
-      if published_version "$ch" "$arch" >/dev/null 2>&1; then
-        print_success "$ch/$arch channel db readable"
-      else
-        print_error "$ch/$arch channel db readable"
-        failures=$((failures + 1))
-      fi
+  local arches ch arch
+  if ! arches=$(ci_arches) || [[ -z "$arches" ]]; then
+    print_error "CI_ARCHES has no valid architectures"
+    failures=$((failures + 1))
+  else
+    for ch in edge rc stable; do
+      for arch in $arches; do
+        if published_version "$ch" "$arch" >/dev/null 2>&1; then
+          print_success "$ch/$arch channel db readable"
+        else
+          print_error "$ch/$arch channel db readable"
+          failures=$((failures + 1))
+        fi
+      done
     done
-  done
+  fi
   if [[ -n "$CONTAINER_ENGINE" ]] && "$CONTAINER_ENGINE" info >/dev/null 2>&1; then
     print_success "$CONTAINER_ENGINE available (ISO builds possible here)"
   else
@@ -1342,14 +1587,39 @@ cmd_self_test() {
   expect "follows_dev_branch $DEV_BRANCH" "$(follows_dev_branch "$DEV_BRANCH" && echo yes || echo no)" "yes"
   expect "follows_dev_branch v4-0-6" "$(follows_dev_branch v4-0-6 && echo yes || echo no)" "no"
 
+  # Real DB reading before stubbing published_version below.
+  local rel_tmp
+  rel_tmp=$(mktemp -d)
+  mkdir -p "$rel_tmp/db/rc/x86_64" "$rel_tmp/db/rc/aarch64" "$rel_tmp/db/bad/x86_64" "$rel_tmp/db/badrec/x86_64" "$rel_tmp/db/emptyz/x86_64" "$rel_tmp/stage/omarchy-4.5.0-2" "$rel_tmp/stage/omarchy-settings-4.5.0-2" "$rel_tmp/badstage/omarchy-4.5.0-2" "$rel_tmp/empty" "$rel_tmp/wt/bin"
+  printf '%%NAME%%\nomarchy\n\n%%VERSION%%\n4.5.0-2\n' > "$rel_tmp/stage/omarchy-4.5.0-2/desc"
+  printf '%%NAME%%\nomarchy-settings\n\n%%VERSION%%\n4.5.0-2\n' > "$rel_tmp/stage/omarchy-settings-4.5.0-2/desc"
+  printf '%%NAME%%\nomarchy\n\n%%VERSION%%\n4.5.0-bogus\n' > "$rel_tmp/badstage/omarchy-4.5.0-2/desc"
+  tar --zstd -cf "$rel_tmp/db/rc/x86_64/omarchy.db.tar.zst" -C "$rel_tmp/stage" .
+  tar --zstd -cf "$rel_tmp/db/rc/aarch64/omarchy.db.tar.zst" -C "$rel_tmp/empty" -T /dev/null
+  printf 'not a tar\n' > "$rel_tmp/db/bad/x86_64/omarchy.db.tar.zst"
+  printf '' | zstd -q > "$rel_tmp/db/emptyz/x86_64/omarchy.db.tar.zst"
+  tar --zstd -cf "$rel_tmp/db/badrec/x86_64/omarchy.db.tar.zst" -C "$rel_tmp/badstage" .
+  expect "published_version reads zstd DB" "$(PKGS_DB_BASE="file://$rel_tmp/db" published_version rc x86_64)" "4.5.0-2"
+  expect "published_version --pair reads both packages in one snapshot" "$(PKGS_DB_BASE="file://$rel_tmp/db" published_version rc x86_64 --pair | sort | tr '\n' ' ')" "omarchy 4.5.0-2 omarchy-settings 4.5.0-2 "
+  expect "published_version treats empty DB as absent" "$(PKGS_DB_BASE="file://$rel_tmp/db" published_version rc aarch64 && echo ABSENT || echo FAIL)" "ABSENT"
+  expect "published_version fails closed on empty zstd stream" "$(PKGS_DB_BASE="file://$rel_tmp/db" published_version emptyz x86_64 >/dev/null 2>&1 && echo OK || echo FAIL)" "FAIL"
+  expect "published_version fails closed on corrupt DB" "$(PKGS_DB_BASE="file://$rel_tmp/db" published_version bad x86_64 >/dev/null 2>&1 && echo OK || echo FAIL)" "FAIL"
+  expect "published_version fails closed on malformed %VERSION%" "$(PKGS_DB_BASE="file://$rel_tmp/db" published_version badrec x86_64 >/dev/null 2>&1 && echo OK || echo FAIL)" "FAIL"
+
   # Keep release readiness fail-closed when only one architecture has reached
   # the requested version. This replaces the network reader for this process;
   # self-test exits immediately afterwards.
   published_version() {
+    local v
     case "$2" in
-      x86_64) echo "${TEST_X86_VERSION:-4.0.2-1}" ;;
-      aarch64) echo "${TEST_ARM_VERSION:-4.0.2-1}" ;;
+      x86_64) v="${TEST_X86_VERSION:-4.0.2-1}" ;;
+      aarch64) v="${TEST_ARM_VERSION:-4.0.2-1}" ;;
     esac
+    if [[ "${3:-}" == "--pair" ]]; then
+      printf 'omarchy %s\nomarchy-settings %s\n' "$v" "$v"
+    else
+      echo "$v"
+    fi
   }
   CI_ARCHES=x86_64
   expect "x86-only readiness" "$(all_arches_at_version rc 4.0.2 && echo ready || echo blocked)" "ready"
@@ -1393,6 +1663,73 @@ cmd_self_test() {
   expect "ARM stable behind rc takes rc's snapshot" "$(mirror_sync_hint 1792494243 1791398870 aarch64 | grep -o 'omarchy-mirror-promote-arm --from [^ ]* --to [^ ,]*')" "omarchy-mirror-promote-arm --from omarchy:omarchy-mirror-arm-rc --to omarchy:omarchy-mirror-arm-stable"
   expect "ARM stable ahead of rc is not rolled back" "$(mirror_sync_hint 1791398870 1792494243 aarch64 | grep -o 'omarchy-mirror-promote-arm --from [^ ]* --to [^ ,]*')" "omarchy-mirror-promote-arm --from omarchy:omarchy-mirror-arm-stable --to omarchy:omarchy-mirror-arm-rc"
   expect "an unreadable ARM mirror names its hosts" "$(mirror_sync_hint 1792494243 unreadable aarch64 | grep -o 'https://arm-[a-z]*-mirror.omarchy.org' | paste -sd' ')" "https://arm-rc-mirror.omarchy.org https://arm-stable-mirror.omarchy.org"
+
+  TEST_X86_VERSION=4.0.2-2 TEST_ARM_VERSION=4.0.2-1
+  expect "stale pkgrel on aarch64 blocks full-version readiness" "$(all_arches_at_version rc 4.0.2-2 && echo ready || echo blocked)" "blocked"
+  TEST_ARM_VERSION=4.0.2-2
+  expect "matching pkgrel on both architectures is ready" "$(all_arches_at_version rc 4.0.2-2 && echo ready || echo blocked)" "ready"
+  TEST_X86_VERSION=4.0.2-3 TEST_ARM_VERSION=4.0.2-3
+  expect "at-least accepts higher pkgrel of same pkgver" "$(all_arches_at_version stable 4.0.2-2 at-least && echo ready || echo blocked)" "ready"
+  expect "any_arch_ahead_of detects stale pin behind published rc" "$(TEST_X86_VERSION=4.0.2rc1-1 TEST_ARM_VERSION=4.0.2rc1-2 any_arch_ahead_of rc 4.0.2rc1-1 && echo ahead || echo ok)" "ahead"
+  expect "highest_published_rc_number sees higher aarch64 rcN" "$(TEST_X86_VERSION=4.5.0rc1-1 TEST_ARM_VERSION=4.5.0rc2-1 highest_published_rc_number 4.5.0)" "2"
+  expect "highest_published_rc_number fails closed on unreadable arch DB" "$( (published_version() { [[ "$2" == aarch64 ]] && return 2; printf 'omarchy 4.5.0rc1-1\nomarchy-settings 4.5.0rc1-1\n'; }; highest_published_rc_number 4.5.0 >/dev/null 2>&1 && echo OK || echo FAIL) )" "FAIL"
+  expect "stale omarchy-settings in pair snapshot blocks readiness" "$( (published_version() { printf 'omarchy 4.0.2-3\nomarchy-settings 4.0.2rc1-1\n'; }; all_arches_at_version stable 4.0.2-2 at-least && echo ready || echo blocked) )" "blocked"
+  expect "failed vercmp fails closed in at-least" "$( (vercmp() { return 1; }; version_matches 4.0.2-1 4.0.2-3 at-least && echo match || echo no) )" "no"
+  expect "master_at_version checks both packages" "$( (git() { case "$*" in (*fetch*) return 0 ;; (*omarchy/PKGBUILD*) printf 'pkgver=4.5.0\npkgrel=3\n' ;; (*omarchy-settings/PKGBUILD*) printf 'pkgver=4.5.0\npkgrel=1\n' ;; esac; }; master_at_version 4.5.0-3 && echo synced || echo behind) )" "behind"
+  expect "next_step does not reopen ship on single-arch stable outage" "$( (TRAIN=""; newest_train() { echo "4.5.0 $DEV_BRANCH"; }; ship_target_version() { echo 4.5.0-3; }; published_version() { [[ "$2" == aarch64 ]] && return 2; printf 'omarchy 4.5.0-3\nomarchy-settings 4.5.0-3\n'; }; gh() { return 0; }; master_at_version() { [[ "$1" == 4.5.0-3 ]]; }; next_step) )" "start|No open train — start the next release"
+  expect "next_step does not reopen ship on origin/master or origin/rc fetch outage" "$( (TRAIN=""; newest_train() { echo "4.5.0 $DEV_BRANCH"; }; ship_target_version() { return 2; }; published_version() { printf 'omarchy 4.5.0-3\nomarchy-settings 4.5.0-3\n'; }; gh() { return 0; }; git() { return 1; }; next_step) )" "start|No open train — start the next release"
+  expect "next_step does not reopen ship on gh network outage" "$( (TRAIN=""; newest_train() { echo "4.5.0 $DEV_BRANCH"; }; ship_target_version() { echo 4.5.0-3; }; published_version() { return 2; }; git() { return 1; }; gh() { echo "error connecting to api.github.com" >&2; return 1; }; next_step) )" "start|No open train — start the next release"
+  expect "next_step reopens ship when gh confirms release is missing" "$( (TRAIN=""; newest_train() { echo "4.5.0 $DEV_BRANCH"; }; ship_target_version() { echo 4.5.0-3; }; published_version() { printf 'omarchy 4.5.0-3\nomarchy-settings 4.5.0-3\n'; }; master_at_version() { return 0; }; gh() { echo "release not found" >&2; return 1; }; next_step) )" "ship|4.5.0 is tagged but not fully shipped — resume ship"
+  expect "next_step catches stale aarch64 even when x86_64 stable is unreachable" "$( (TRAIN=""; newest_train() { echo "4.5.0 $DEV_BRANCH"; }; ship_target_version() { echo 4.5.0-3; }; published_version() { [[ "$2" == x86_64 ]] && return 2; printf 'omarchy 4.5.0-2\nomarchy-settings 4.5.0-2\n'; }; gh() { return 0; }; master_at_version() { [[ "$1" == 4.5.0-3 ]]; }; next_step) )" "ship|4.5.0 is tagged but not fully shipped — resume ship"
+  expect "next_step resumes ship when master is behind even if stable is unreachable" "$( (TRAIN=""; newest_train() { echo "4.5.0 $DEV_BRANCH"; }; ship_target_version() { echo 4.5.0-3; }; published_version() { return 2; }; gh() { return 0; }; master_at_version() { return 1; }; next_step) )" "ship|4.5.0 is tagged but not fully shipped — resume ship"
+  expect "next_step reports split final pin on open train as rc" "$( (TRAIN="v4-5-1"; TRAIN_VER="4.5.1"; TRAIN_HEAD="aaaa"; PIN="4.5.1-1 aaaa bbbb split"; next_step) )" "rc|4.5.1-1 has mismatched omarchy/omarchy-settings pins — run rc to recut"
+  expect "next_step reports unpublished rc pin on open train" "$( (TRAIN="v4-5-0"; TRAIN_VER="4.5.0"; TRAIN_HEAD="aaaa"; PIN="4.5.0rc1-2 aaaa bbbb"; all_arches_at_version() { return 1; }; next_step) )" "rc|4.5.0rc1-2 is pinned but not published — re-run rc to re-trigger/wait"
+  expect "cmd_ship refuses untagged split final pin before tagging" "$( (ASSUME_YES=true; open_train() { echo "4.5.1 v4-5-1"; }; branch_head() { echo aaaa; }; rc_branch_pin() { echo "4.5.1-1 aaaa bbbb split"; }; tag_exists() { return 1; }; ensure_mirror_clone() { :; }; push_upstream_ref() { touch "$rel_tmp/tagged"; }; out=$( (cmd_ship no false) 2>&1 ) && echo OK || { [[ ! -e "$rel_tmp/tagged" && "$out" == *"mismatched omarchy and omarchy-settings pins"* ]] && echo REFUSED || echo "BAD:$out"; }) )" "REFUSED"
+  expect "next_step reopens ship on tagged split final pin even when versions match" "$( (TRAIN=""; newest_train() { echo "4.5.1 v4-5-1"; }; rc_branch_pin() { echo "4.5.1-1 aaaa cafebabe split"; }; published_version() { printf 'omarchy 4.5.1-1\nomarchy-settings 4.5.1-1\n'; }; master_at_version() { return 0; }; gh() { return 0; }; next_step) )" "ship|4.5.1 is tagged but not fully shipped — resume ship"
+  expect "cmd_ship resumes tagged split final when settings has higher pkgrel and tag matches omarchy" "$( (ASSUME_YES=true; open_train() { return 1; }; newest_train() { echo "4.5.1 v4-5-1"; }; branch_head() { echo aaaa; }; tag_exists() { return 0; }; resolve_tag_commit() { echo aaaa; }; published_version() { printf 'omarchy 4.5.1-1\nomarchy-settings 4.5.1-1\n'; }; master_at_version() { return 0; }; gh() { return 0; }; git() { case "$*" in (*fetch*) return 0 ;; (*rev-parse*) echo deadbeef ;; (*omarchy/PKGBUILD*) printf "pkgver=4.5.1\npkgrel=1\n_commit='aaaa'\n" ;; (*omarchy-settings/PKGBUILD*) printf "pkgver=4.5.1\npkgrel=2\n_commit='bbbb'\n" ;; esac; }; cut_pins() { echo "RECUT:$EXPECTED_RC_PIN:$*"; exit 0; }; cmd_ship no false | grep '^RECUT:') )" "RECUT:4.5.1-2:v4.5.1 --rebuild"
+  expect "cmd_ship resumes tagged equal-version split when tag matches settings commit" "$( (ASSUME_YES=true; open_train() { return 1; }; newest_train() { echo "4.5.1 v4-5-1"; }; branch_head() { echo bbbb; }; tag_exists() { return 0; }; resolve_tag_commit() { echo bbbb; }; published_version() { printf 'omarchy 4.5.1-1\nomarchy-settings 4.5.1-1\n'; }; master_at_version() { return 0; }; gh() { return 0; }; git() { case "$*" in (*fetch*) return 0 ;; (*rev-parse*) echo deadbeef ;; (*omarchy/PKGBUILD*) printf "pkgver=4.5.1\npkgrel=1\n_commit='aaaa'\n" ;; (*omarchy-settings/PKGBUILD*) printf "pkgver=4.5.1\npkgrel=1\n_commit='bbbb'\n" ;; esac; }; cut_pins() { echo "RECUT:$EXPECTED_RC_PIN:$*"; exit 0; }; cmd_ship no false | grep '^RECUT:') )" "RECUT:4.5.1-1:v4.5.1 --rebuild"
+  expect "cmd_ship refuses tagged split when tag matches neither package commit" "$( (ASSUME_YES=true; open_train() { return 1; }; newest_train() { echo "4.5.1 v4-5-1"; }; branch_head() { echo cccc; }; tag_exists() { return 0; }; resolve_tag_commit() { echo cccc; }; cut_pins() { :; }; trigger_rc_build() { :; }; git() { case "$*" in (*fetch*) return 0 ;; (*rev-parse*) echo deadbeef ;; (*omarchy/PKGBUILD*) printf "pkgver=4.5.1\npkgrel=1\n_commit='aaaa'\n" ;; (*omarchy-settings/PKGBUILD*) printf "pkgver=4.5.1\npkgrel=2\n_commit='bbbb'\n" ;; esac; }; out=$( (cmd_ship no false) 2>&1 ) && echo OK || { [[ "$out" == *"not the tested"* ]] && echo REFUSED || echo "BAD:$out"; }) )" "REFUSED"
+  expect "cmd_ship refuses to recreate tag deleted mid-prompt on split pin" "$( (open_train() { return 1; }; newest_train() { echo "4.5.1 v4-5-1"; }; branch_head() { echo aaaa; }; tag_present=true; tag_exists() { [[ "$tag_present" == true ]]; }; confirm() { tag_present=false; return 0; }; ensure_mirror_clone() { :; }; push_upstream_ref() { touch "$rel_tmp/retagged"; }; cut_pins() { :; }; trigger_rc_build() { :; }; git() { case "$*" in (*fetch*) return 0 ;; (*rev-parse*) echo deadbeef ;; (*omarchy/PKGBUILD*) printf "pkgver=4.5.1\npkgrel=1\n_commit='aaaa'\n" ;; (*omarchy-settings/PKGBUILD*) printf "pkgver=4.5.1\npkgrel=2\n_commit='bbbb'\n" ;; esac; }; out=$( (cmd_ship no false) 2>&1 ) && echo OK || { [[ ! -e "$rel_tmp/retagged" && "$out" == *"refusing to tag"* ]] && echo REFUSED || echo "BAD:$out"; }) )" "REFUSED"
+  expect "cmd_rc refuses when branch_head lookup returns empty" "$( (ASSUME_YES=true; open_train() { echo "4.5.1 v4-5-1"; }; branch_head() { echo ""; }; rc_branch_pin() { :; }; cut_pins() { touch "$rel_tmp/cut_called"; }; trigger_rc_build() { :; }; maybe_iso() { :; }; (cmd_rc no false >/dev/null 2>&1) && echo OK || { [[ ! -e "$rel_tmp/cut_called" ]] && echo REFUSED || echo CALLED; }) )" "REFUSED"
+  expect "cmd_rc clears min pin when recovering from untagged final pin" "$( (ASSUME_YES=true; open_train() { echo "4.5.1 v4-5-1"; }; branch_head() { echo aaaa; }; rc_branch_pin() { echo "4.5.1-1 aaaa deadbeef split"; }; cut_pins() { echo "sha=$EXPECTED_RC_SHA min=$EXPECTED_RC_PIN args=$*"; CUT_PIN_FULL=4.5.1rc3-1; }; trigger_rc_build() { :; }; maybe_iso() { :; }; cmd_rc no false | grep '^sha=') )" "sha=deadbeef min= args=rc --base 4.5.1 --ref v4-5-1"
+  expect "cmd_rc advances rc number past higher in-flight branch pin" "$( (ASSUME_YES=true; open_train() { echo "4.5.0 $DEV_BRANCH"; }; branch_head() { echo aaaa; }; rc_branch_pin() { echo "4.5.0rc3-1 bbbb deadbeef split"; }; upstream_tags() { echo "v4.5.0-rc2"; }; resolve_tag_commit() { echo aaaa; }; highest_published_rc_number() { echo 2; }; ensure_mirror_clone() { :; }; push_upstream_ref() { :; }; cut_pins() { echo "min=$EXPECTED_RC_PIN args=$*"; CUT_PIN_FULL=4.5.0rc4-1; }; trigger_rc_build() { :; }; maybe_iso() { :; }; cmd_rc no false | grep '^min=') )" "min=4.5.0rc3-1 args=v4.5.0-rc4"
+  expect "rc_branch_pin flags split omarchy/omarchy-settings pins with higher version and its commit" "$( (git() { case "$*" in (*fetch*) return 0 ;; (*rev-parse*) echo cafebabe ;; (*omarchy/PKGBUILD*) printf "pkgver=4.5.1rc2\npkgrel=1\n_commit='aaaa'\n" ;; (*omarchy-settings/PKGBUILD*) printf "pkgver=4.5.1\npkgrel=1\n_commit='bbbb'\n" ;; esac; }; rc_branch_pin) )" "4.5.1-1 bbbb cafebabe split"
+  CI_ARCHES=""
+  expect "empty CI_ARCHES blocks readiness" "$(all_arches_at_version rc 4.0.2-2 && echo ready || echo blocked)" "blocked"
+  CI_ARCHES="x86_64 aarch64"
+
+  cat > "$rel_tmp/wt/bin/omarchy-pkgs" <<'STUB'
+#!/bin/bash
+printf 'base=%s ch=%s url=%s min=%s exp=%s arches=%s args=%s\n' "$OMARCHY_PKGS_DB_BASE" "$OMARCHY_DB_CHANNEL" "$OMARCHY_EDGE_DB_URL" "$OMARCHY_MIN_RC_VER" "$OMARCHY_EXPECTED_COMMIT" "$CI_ARCHES" "$*"
+STUB
+  chmod +x "$rel_tmp/wt/bin/omarchy-pkgs"
+  stub_cut_git() {
+    case "$*" in
+      (*ls-remote*) printf 'deadbeef\trefs/heads/rc\n' ;;
+      (*rev-parse*) echo cafebabe ;;
+      (*show\ cafebabe:pkgbuilds/omarchy/PKGBUILD*) printf "pkgver=4.5.0rc3\npkgrel=2\n_commit='1111aaaa'\n" ;;
+      (*push*) echo "$*" ;;
+    esac
+  }
+  expect "cut_pins passes multi-arch rc DB env and clears OMARCHY_EDGE_DB_URL" \
+    "$( (RC_WORKTREE="$rel_tmp/wt"; PKGS_DB_BASE="https://pkgs.example.test"; CI_ARCHES="x86_64 aarch64"; export OMARCHY_EDGE_DB_URL="https://stale.example"; prepare_rc_worktree() { :; }; git() { stub_cut_git "$@"; }; EXPECTED_PIN_COMMIT="1111aaaa" EXPECTED_RC_PIN="4.5.0rc2-1" cut_pins v4.5.0-rc3 | head -n 1) )" \
+    "base=https://pkgs.example.test ch=rc url= min=4.5.0rc2-1 exp=1111aaaa arches=x86_64 aarch64 args=release v4.5.0-rc3 --no-push --yes"
+  expect "cut_pins refuses to push when pinned commit mismatches EXPECTED_PIN_COMMIT" \
+    "$( (RC_WORKTREE="$rel_tmp/wt"; PKGS_DB_BASE="https://pkgs.example.test"; CI_ARCHES="x86_64 aarch64"; prepare_rc_worktree() { :; }; git() { case "$*" in (*push*) touch "$rel_tmp/pushed" ;; (*) stub_cut_git "$@" ;; esac; }; EXPECTED_PIN_COMMIT="2222bbbb" cut_pins v4.5.0-rc3 >/dev/null 2>&1 && echo OK || { [[ ! -e "$rel_tmp/pushed" ]] && echo REFUSED || echo PUSHED; }) )" \
+    "REFUSED"
+  expect "cut_pins fails closed when EXPECTED_PIN_COMMIT is explicitly empty" \
+    "$( (RC_WORKTREE="$rel_tmp/wt"; prepare_rc_worktree() { touch "$rel_tmp/prepared"; }; EXPECTED_PIN_COMMIT="" cut_pins v4.5.0-rc3 >/dev/null 2>&1 && echo OK || { [[ ! -e "$rel_tmp/prepared" ]] && echo REFUSED || echo PREPARED; }) )" \
+    "REFUSED"
+  expect "cut_pins records CUT_PIN_FULL and CUT_PIN_SHA" \
+    "$( (RC_WORKTREE="$rel_tmp/wt"; PKGS_DB_BASE="https://pkgs.example.test"; CI_ARCHES="x86_64 aarch64"; prepare_rc_worktree() { :; }; git() { stub_cut_git "$@"; }; cut_pins v4.5.0-rc3 >/dev/null; echo "$CUT_PIN_FULL $CUT_PIN_SHA") )" \
+    "4.5.0rc3-2 cafebabe"
+  expect "cut_pins pushes captured SHA with explicit lease" \
+    "$( (RC_WORKTREE="$rel_tmp/wt"; PKGS_DB_BASE="https://pkgs.example.test"; CI_ARCHES="x86_64 aarch64"; prepare_rc_worktree() { :; }; git() { stub_cut_git "$@"; }; EXPECTED_RC_SHA="deadbeef" cut_pins v4.5.0-rc3 | tail -n 1) )" \
+    "-C $rel_tmp/wt push --force-with-lease=rc:deadbeef origin cafebabe:refs/heads/rc"
+  expect "cut_pins pushes with empty lease when origin/rc is absent" \
+    "$( (RC_WORKTREE="$rel_tmp/wt"; PKGS_DB_BASE="https://pkgs.example.test"; CI_ARCHES="x86_64 aarch64"; prepare_rc_worktree() { :; }; git() { stub_cut_git "$@"; }; EXPECTED_RC_SHA="" cut_pins v4.5.0-rc3 | tail -n 1) )" \
+    "-C $rel_tmp/wt push --force-with-lease=rc: origin cafebabe:refs/heads/rc"
+  rm -rf "$rel_tmp"
   echo ""
   if ((failures == 0)); then
     print_success "Self-test passed"

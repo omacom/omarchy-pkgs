@@ -5,7 +5,7 @@
 # pkgver/sha256sums), committing, and pushing.
 #
 # This is the pin ENGINE. The release front door is bin/omarchy-release, which
-# drives it against the rc channel (OMARCHY_EDGE_DB_URL points at the rc db,
+# drives it against the rc channel (OMARCHY_DB_CHANNEL=rc across CI_ARCHES,
 # pins commit to the rc branch) as part of the edge → rc → stable pipeline.
 # Direct invocations work as before and target the current branch + edge.
 #
@@ -17,13 +17,16 @@
 
 set -e
 
-BUILD_ROOT=$(realpath "${BASH_SOURCE[0]%/*}/..")
+SCRIPT_ROOT=$(realpath "${BASH_SOURCE[0]%/*}/..")
+BUILD_ROOT="$SCRIPT_ROOT"
 source "$BUILD_ROOT/helpers/message-helpers.sh"
 source "$BUILD_ROOT/helpers/paths.sh"
 source "$BUILD_ROOT/helpers/package-metadata.sh"
 
 UPSTREAM_URL="${OMARCHY_UPSTREAM_URL:-https://github.com/omacom/omarchy.git}"
-EDGE_DB_URL="${OMARCHY_EDGE_DB_URL:-https://pkgs.omarchy.org/edge/$(reference_arch)/omarchy.db.tar.zst}"
+PKGS_DB_BASE="${OMARCHY_PKGS_DB_BASE:-https://pkgs.omarchy.org}"
+DB_CHANNEL="${OMARCHY_DB_CHANNEL:-edge}"
+EDGE_DB_URL="${OMARCHY_EDGE_DB_URL:-}"
 RELEASE_PACKAGES=(omarchy omarchy-settings)
 DEFAULT_RC_REF="quattro"
 SRCDEST_DIR="$BUILD_ROOT/.srcdest"
@@ -93,36 +96,72 @@ pkgbuild_var() {
   package_pkgbuild_var "$BUILD_ROOT/pkgbuilds/$pkg" "$var"
 }
 
-# Prints the published version of $pkg from the edge DB. Distinguishes
-# "package absent" (empty output, rc 0) from "could not fetch/read the DB"
-# (rc 2) so callers can fail closed instead of mistaking an outage for a
-# first release.
-published_edge_version() {
-  local pkg="$1" tmp descs
-  tmp=$(mktemp) || return 2
-  # Bust the CDN cache — a stale db here mis-numbers the next rcN or lets an
-  # ordering check run against last release's versions.
-  local sep='?'
-  [[ "$EDGE_DB_URL" == *\?* ]] && sep='&'
-  if ! curl -sf "$EDGE_DB_URL$sep$(date +%s%N)" -o "$tmp"; then
-    rm -f "$tmp"
-    return 2
+# Prints published %VERSION% lines for the requested package(s) from one DB URL.
+# Distinguishes absent (empty output, rc 0) from fetch/parse error (rc 2).
+read_db_versions() { # read_db_versions <url> <pkg...>
+  local url="$1" fetch_url="$1" tmp versions sep='?'
+  shift
+  if [[ "$url" =~ ^https?:// ]]; then
+    [[ "$url" == *\?* ]] && sep='&'
+    fetch_url="${url}${sep}$(date +%s%N)"
   fi
-  if ! descs=$(tar -xO --zstd -f "$tmp" --wildcards '*/desc' 2>/dev/null); then
+  tmp=$(mktemp) || return 2
+  if ! curl -sf --globoff "$fetch_url" -o "$tmp" ||
+     ! versions=$(python3 "$SCRIPT_ROOT/helpers/read-pacman-db.py" "$tmp" "$@" 2>/dev/null); then
     rm -f "$tmp"
     return 2
   fi
   rm -f "$tmp"
-  awk -v pkg="$pkg" '
-    function emit() {
-      if (!found && name == pkg && version != "") { print version; found = 1 }
-      name = ""; version = ""
-    }
-    $0 == "%FILENAME%" { emit(); next }
-    $0 == "%NAME%"    { getline; name = $0; next }
-    $0 == "%VERSION%" { getline; version = $0; next }
-    END { emit() }
-  ' <<<"$descs"
+  [[ -n "$versions" ]] && printf '%s\n' "$versions"
+  return 0
+}
+
+# Prints the highest published version of the requested package(s) across all
+# CI architectures (or explicit OMARCHY_EDGE_DB_URL). Distinguishes absent
+# (empty, rc 0) from error (rc 2).
+published_edge_version() {
+  local -a pkgs=("$@") urls=()
+  (( ${#pkgs[@]} > 0 )) || pkgs=("${RELEASE_PACKAGES[@]}")
+  if [[ -n "$EDGE_DB_URL" ]]; then
+    urls=("$EDGE_DB_URL")
+  else
+    local arches arch
+    arches=$(ci_arches) || return 2
+    [[ -n "$arches" ]] || return 2
+    for arch in $arches; do
+      urls+=("$PKGS_DB_BASE/$DB_CHANNEL/$arch/omarchy.db.tar.zst")
+    done
+  fi
+  local url vers ver best="" cmp
+  for url in "${urls[@]}"; do
+    vers=$(read_db_versions "$url" "${pkgs[@]}") || return 2
+    while IFS= read -r ver; do
+      [[ -n "$ver" ]] || continue
+      if [[ -z "$best" ]]; then
+        best="$ver"
+      else
+        cmp=$(vercmp "$ver" "$best") || return 2
+        (( cmp > 0 )) && best="$ver"
+      fi
+    done <<<"$vers"
+  done
+  [[ -n "$best" ]] && echo "$best"
+  return 0
+}
+
+# Next integer pkgrel strictly greater than every given pkgrel (e.g. 2.1 -> 3).
+next_pkgrel() {
+  local max_int=0 rel int_str int
+  for rel in "$@"; do
+    [[ "$rel" =~ ^([0-9]+)(\.[0-9]+)*$ ]] || { print_error "Unsupported pkgrel '$rel'" >&2; return 1; }
+    int_str="${BASH_REMATCH[1]}"
+    int_str="${int_str#"${int_str%%[!0]*}"}"
+    int_str="${int_str:-0}"
+    (( ${#int_str} <= 18 )) || { print_error "Unsupported pkgrel '$rel' (overflow)" >&2; return 1; }
+    int=$((10#$int_str))
+    (( int > max_int )) && max_int=$int
+  done
+  echo $((max_int + 1))
 }
 
 # --- upstream resolution -----------------------------------------------------
@@ -204,67 +243,106 @@ guard_clean_tree() {
 #   same version, same commit          -> no-op, or pkgrel +1 with --rebuild
 guard_version_ordering() {
   local new_pkgver="$1" new_commit="$2" rebuild="$3" force="$4" published
-  if ! published=$(published_edge_version omarchy); then
-    print_error "Could not read the published edge DB ($EDGE_DB_URL) — refusing to release blind"
+  if [[ $# -ge 5 ]]; then
+    published="$5"
+  elif ! published=$(published_edge_version "${RELEASE_PACKAGES[@]}"); then
+    print_error "Could not read the published $DB_CHANNEL DB(s) — refusing to release blind"
     exit 1
   fi
-  local current_pkgver current_commit
+
+  local current_pkgver current_commit current_pkgrel settings_pkgver settings_commit settings_pkgrel
   current_pkgver=$(pkgbuild_var "${RELEASE_PACKAGES[0]}" pkgver)
   current_commit=$(pkgbuild_var "${RELEASE_PACKAGES[0]}" _commit)
-
-  local current_pkgrel
   current_pkgrel=$(pkgbuild_var "${RELEASE_PACKAGES[0]}" pkgrel)
+  settings_pkgver=$(pkgbuild_var "${RELEASE_PACKAGES[1]}" pkgver)
+  settings_commit=$(pkgbuild_var "${RELEASE_PACKAGES[1]}" _commit)
+  settings_pkgrel=$(pkgbuild_var "${RELEASE_PACKAGES[1]}" pkgrel)
+
+  local checked_in_floor="$current_pkgver"
+  [[ $(vercmp "$settings_pkgver" "$checked_in_floor") -gt 0 ]] && checked_in_floor="$settings_pkgver"
+
+  local published_pkgver="" published_pkgrel="" pub_cmp=1
+  if [[ -n "$published" ]]; then
+    published_pkgver="${published%-*}"
+    published_pkgrel="${published##*-}"
+    pub_cmp=$(vercmp "$new_pkgver" "$published_pkgver")
+  fi
+
+  # A published version on any architecture is never forceable or downgradeable.
+  if [[ "$pub_cmp" -lt 0 ]]; then
+    print_error "Refusing: $new_pkgver does not sort after $published_pkgver (published $DB_CHANNEL DB)"
+    print_error "That version is already published — users would never see this release. --force cannot override a published floor."
+    exit 1
+  fi
+
+  # Collect every existing pkgrel for new_pkgver across both PKGBUILDs, all
+  # published architectures, and any in-flight rc pin so cuts never collide.
+  local -a floor_rels=()
+  [[ $(vercmp "$new_pkgver" "$current_pkgver") -eq 0 ]] && floor_rels+=("$current_pkgrel")
+  [[ $(vercmp "$new_pkgver" "$settings_pkgver") -eq 0 ]] && floor_rels+=("$settings_pkgrel")
+  [[ "$pub_cmp" -eq 0 ]] && floor_rels+=("$published_pkgrel")
+  local min_ver="${OMARCHY_MIN_RC_VER:-}" min_cmp=1
+  if [[ "$min_ver" == *-* ]]; then
+    min_cmp=$(vercmp "$new_pkgver" "${min_ver%-*}")
+    if [[ "$min_cmp" -lt 0 ]]; then
+      print_error "Refusing: $new_pkgver does not sort at or after in-flight rc pin ${min_ver%-*}"
+      exit 1
+    fi
+    [[ "$min_cmp" -eq 0 ]] && floor_rels+=("${min_ver##*-}")
+  fi
   RELEASE_PKGREL=1
 
-  if [[ "$new_pkgver" == "$current_pkgver" && "$new_commit" == "$current_commit" ]]; then
+  if [[ "$new_pkgver" == "$current_pkgver" && "$new_commit" == "$current_commit" &&
+        "$new_pkgver" == "$settings_pkgver" && "$new_commit" == "$settings_commit" ]]; then
     if [[ "$rebuild" == true ]]; then
-      RELEASE_PKGREL=$((current_pkgrel + 1))
+      RELEASE_PKGREL=$(next_pkgrel "${floor_rels[@]}") || exit 1
       print_warning "Rebuild: same source ($new_pkgver @ ${new_commit:0:12}), pkgrel $current_pkgrel → $RELEASE_PKGREL"
       return 0
+    fi
+    if [[ "$current_pkgrel" != "$settings_pkgrel" ]]; then
+      print_error "Refusing no-op for $new_pkgver: ${RELEASE_PACKAGES[*]} pkgrels differ ($current_pkgrel vs $settings_pkgrel — use --rebuild to resync)"
+      exit 1
+    fi
+    if [[ "$pub_cmp" -eq 0 ]] && [[ $(vercmp "$new_pkgver-$current_pkgrel" "$published") -lt 0 ]]; then
+      print_error "Refusing no-op for $new_pkgver: published $DB_CHANNEL DB is already at $published (use --rebuild to bump pkgrel)"
+      exit 1
+    fi
+    if [[ "$min_cmp" -eq 0 ]] && [[ $(vercmp "$new_pkgver-$current_pkgrel" "$min_ver") -lt 0 ]]; then
+      print_error "Refusing no-op for $new_pkgver: rc pin is already at $min_ver (use --rebuild to bump pkgrel)"
+      exit 1
     fi
     print_success "Nothing to release — omarchy is already at $new_pkgver from commit ${new_commit:0:12} (use --rebuild to force a repackage)"
     exit 0
   fi
 
-  if [[ "$new_pkgver" == "$current_pkgver" ]]; then
-    # Same version, different commit: the upstream tag was moved/recut.
-    RELEASE_PKGREL=$((current_pkgrel + 1))
-    if [[ -n "$published" ]]; then
-      local published_pkgver="${published%-*}"
-      if [[ $(vercmp "$new_pkgver" "$published_pkgver") -lt 0 ]]; then
-        print_error "Refusing re-release of $new_pkgver: edge has already moved on to $published_pkgver"
-        exit 1
-      fi
-    fi
-    print_warning "Re-release: $new_pkgver was cut from ${current_commit:0:12}, now ${new_commit:0:12} — pkgrel $current_pkgrel → $RELEASE_PKGREL"
+  local checked_cmp
+  checked_cmp=$(vercmp "$new_pkgver" "$checked_in_floor")
+
+  if [[ "$checked_cmp" -eq 0 ]] ||
+     [[ ( "$pub_cmp" -eq 0 || "$min_cmp" -eq 0 ) && ( "$checked_cmp" -gt 0 || "$force" == true ) ]]; then
+    # Same version with a different commit (or recutting a tag already pinned or
+    # published while master is still on an older version): bump pkgrel strictly
+    # past both PKGBUILDs, any in-flight rc pin, and every published arch.
+    RELEASE_PKGREL=$(next_pkgrel "${floor_rels[@]}") || exit 1
+    print_warning "Re-release: $new_pkgver (@ ${new_commit:0:12}) — pkgrel → $RELEASE_PKGREL"
     return 0
   fi
 
-  # The floor is the newest version anyone could already have: the published
-  # edge DB, or the PKGBUILD itself (a cut that hasn't built/synced yet).
-  local floor="$current_pkgver" floor_src="current PKGBUILD"
-  if [[ -n "$published" ]]; then
-    local published_pkgver="${published%-*}"
-    if [[ $(vercmp "$published_pkgver" "$floor") -gt 0 ]]; then
-      floor="$published_pkgver" floor_src="published edge DB"
-    fi
-  else
-    print_warning "omarchy not found in the published edge DB yet — guarding against the current PKGBUILD only"
-  fi
-  if [[ $(vercmp "$new_pkgver" "$floor") -le 0 ]]; then
-    if [[ "$force" == true && "$floor_src" == "current PKGBUILD" ]]; then
-      # Nothing at or above the floor has shipped — rewinding the unshipped
-      # seed is safe. A published floor is never forceable.
-      print_warning "--force: rewinding unshipped $floor (current PKGBUILD) → $new_pkgver"
+  [[ -n "$published" ]] || print_warning "omarchy not found in the published $DB_CHANNEL DB yet — guarding against the current PKGBUILD only"
+  if [[ "$checked_cmp" -le 0 ]]; then
+    if [[ "$force" == true ]]; then
+      (( ${#floor_rels[@]} > 0 )) && { RELEASE_PKGREL=$(next_pkgrel "${floor_rels[@]}") || exit 1; }
+      print_warning "--force: rewinding unshipped $checked_in_floor (current PKGBUILD) → $new_pkgver-$RELEASE_PKGREL"
       return 0
     fi
-    print_error "Refusing: $new_pkgver does not sort after $floor ($floor_src)"
-    if [[ "$floor_src" == "published edge DB" ]]; then
-      print_error "That version is already published — users would never see this release. --force cannot override a published floor."
-    else
-      print_error "Cut a newer version, or use --force to rewind the unshipped PKGBUILD seed."
-    fi
+    print_error "Refusing: $new_pkgver does not sort after $checked_in_floor (current PKGBUILD)"
+    print_error "Cut a newer version, or use --force to rewind the unshipped PKGBUILD seed."
     exit 1
+  fi
+
+  local floor="$checked_in_floor" floor_src="current PKGBUILD"
+  if [[ -n "$published" && $(vercmp "$published_pkgver" "$floor") -gt 0 ]]; then
+    floor="$published_pkgver" floor_src="published $DB_CHANNEL DB"
   fi
   print_info "Ordering OK: $floor ($floor_src) → $new_pkgver"
 }
@@ -380,6 +458,7 @@ cmd_release() {
   fi
 
   local tag="" commit="" pkgver=""
+  local -a guard_published=()
   case "$target" in
   latest)
     local channel_filter=""
@@ -446,17 +525,18 @@ cmd_release() {
         exit 1
       fi
     fi
-    # Next rc number: one past the highest of the published edge DB and the
-    # current PKGBUILD for this base.
+    # Next rc number: one past the highest of the published DBs (all arches),
+    # any in-flight rc pin (OMARCHY_MIN_RC_VER), and both checked-in PKGBUILDs.
     local published_ver
-    if ! published_ver=$(published_edge_version omarchy); then
-      print_error "Could not read the published edge DB ($EDGE_DB_URL) — refusing to auto-number the RC blind"
+    if ! published_ver=$(published_edge_version "${RELEASE_PACKAGES[@]}"); then
+      print_error "Could not read the published $DB_CHANNEL DB(s) — refusing to auto-number the RC blind"
       exit 1
     fi
+    guard_published=("$published_ver")
     local highest=0 candidate
-    for candidate in "${published_ver%-*}" "$(pkgbuild_var "${RELEASE_PACKAGES[0]}" pkgver)"; do
-      if [[ "$candidate" =~ ^${base//./\\.}${channel}([0-9]+)$ ]] && (( BASH_REMATCH[1] > highest )); then
-        highest=${BASH_REMATCH[1]}
+    for candidate in "${published_ver%-*}" "${OMARCHY_MIN_RC_VER%-*}" "$(pkgbuild_var "${RELEASE_PACKAGES[0]}" pkgver)" "$(pkgbuild_var "${RELEASE_PACKAGES[1]}" pkgver)"; do
+      if [[ "$candidate" =~ ^${base//./\\.}${channel}([0-9]+)$ ]] && (( 10#${BASH_REMATCH[1]} > highest )); then
+        highest=$((10#${BASH_REMATCH[1]}))
       fi
     done
     pkgver="${base}${channel}$((highest + 1))"
@@ -483,6 +563,10 @@ cmd_release() {
       print_info "Resolving $tag upstream..."
       commit=$(resolve_tag_commit "$tag")
       if [[ -z "$commit" ]]; then
+        if [[ -n "${OMARCHY_EXPECTED_COMMIT:-}" ]]; then
+          print_error "Tag '$tag' not found upstream — refusing fallback while expecting ${OMARCHY_EXPECTED_COMMIT:0:12}"
+          exit 1
+        fi
         # No such tag: fall back to the branch tip, like the rc flow.
         ref="${ref:-$DEFAULT_RC_REF}"
         commit=$(resolve_ref_commit "$ref")
@@ -492,6 +576,9 @@ cmd_release() {
         fi
         tag=""
         print_warning "Tag '$target' not found upstream — releasing $pkgver from the tip of '$ref' (${commit:0:12})"
+      elif [[ -n "${OMARCHY_EXPECTED_COMMIT:-}" && "$commit" != "$OMARCHY_EXPECTED_COMMIT" ]]; then
+        print_error "Tag '$tag' resolves to ${commit:0:12}, expected ${OMARCHY_EXPECTED_COMMIT:0:12}"
+        exit 1
       fi
     fi
     ;;
@@ -502,7 +589,7 @@ cmd_release() {
   esac
 
   guard_rc_before_final "$pkgver"
-  guard_version_ordering "$pkgver" "$commit" "$rebuild" "$force"
+  guard_version_ordering "$pkgver" "$commit" "$rebuild" "$force" "${guard_published[@]}"
 
   echo ""
   print_info "Packages: ${RELEASE_PACKAGES[*]}"
@@ -555,8 +642,8 @@ cmd_release() {
         if command -v gh >/dev/null; then
           gh pr create --base master --head "$branch" \
             --title "Release omarchy $pkgver" \
-            --body "$(printf 'Cut with bin/omarchy-pkgs release.\n\n- pkgver: %s-1\n- tag: %s\n- commit: %s\n\nMerging publishes the pair to edge through publish.yml.' \
-              "$pkgver" "${tag:-<none — bare commit>}" "$commit")"
+            --body "$(printf 'Cut with bin/omarchy-pkgs release.\n\n- pkgver: %s-%s\n- tag: %s\n- commit: %s\n\nMerging publishes the pair to edge through publish.yml.' \
+              "$pkgver" "${RELEASE_PKGREL:-1}" "${tag:-<none — bare commit>}" "$commit")"
         else
           print_warning "--pr requested but gh is not installed — open the PR manually"
         fi
@@ -636,6 +723,114 @@ cmd_self_test() {
   [[ $(version_base 4.0.0rc7) == 4.0.0 ]] && echo "  ok: version_base 4.0.0rc7 → 4.0.0" || { echo "  FAIL: version_base"; failures=$((failures + 1)); }
   version_is_rc 4.0.0rc1 && echo "  ok: 4.0.0rc1 is rc" || { echo "  FAIL: version_is_rc positive"; failures=$((failures + 1)); }
   version_is_rc 4.0.0 && { echo "  FAIL: version_is_rc negative"; failures=$((failures + 1)); } || echo "  ok: 4.0.0 is not rc"
+
+  echo "Multi-arch published floor and pkgrel bumping:"
+  check_eq() {
+    [[ "$2" == "$3" ]] && echo "  ok: $1" || { echo "  FAIL: $1 — got '$2', expected '$3'"; failures=$((failures + 1)); }
+  }
+  local test_tmp
+  test_tmp=$(mktemp -d)
+  mkdir -p "$test_tmp/repo/pkgbuilds/omarchy" "$test_tmp/repo/pkgbuilds/omarchy-settings"
+  make_db() {
+    local out="$1" stage="$test_tmp/stage"; shift
+    rm -rf "$stage" && mkdir -p "$stage" "$(dirname "$out")"
+    if [[ $# -eq 0 ]]; then tar --zstd -cf "$out" -C "$stage" -T /dev/null; return; fi
+    while [[ $# -ge 2 ]]; do
+      mkdir -p "$stage/$1-$2"
+      printf '%%NAME%%\n%s\n\n%%VERSION%%\n%s\n' "$1" "$2" > "$stage/$1-$2/desc"
+      shift 2
+    done
+    tar --zstd -cf "$out" -C "$stage" .
+  }
+  write_pkgbuilds() {
+    printf "pkgname=omarchy\npkgver=%s\npkgrel=%s\n_commit='%s'\n" "$1" "$2" "$5" > "$test_tmp/repo/pkgbuilds/omarchy/PKGBUILD"
+    printf "pkgname=omarchy-settings\npkgver=%s\npkgrel=%s\n_commit='%s'\n" "$3" "$4" "${6:-$5}" > "$test_tmp/repo/pkgbuilds/omarchy-settings/PKGBUILD"
+  }
+  make_db "$test_tmp/db/edge/x86_64/omarchy.db.tar.zst" omarchy 4.5.0-1 omarchy-settings 4.5.0-1
+  make_db "$test_tmp/db/edge/aarch64/omarchy.db.tar.zst" omarchy 4.5.0-3 omarchy-settings 4.5.0-3
+  check_eq "published floor picks higher aarch64 pkgrel" "$(PKGS_DB_BASE="file://$test_tmp/db" DB_CHANNEL="edge" EDGE_DB_URL="" CI_ARCHES="x86_64 aarch64" published_edge_version)" "4.5.0-3"
+  make_db "$test_tmp/db/rc/x86_64/omarchy.db.tar.zst" omarchy 4.5.0rc1-1 omarchy-settings 4.5.0rc1-1
+  make_db "$test_tmp/db/rc/aarch64/omarchy.db.tar.zst" omarchy 4.5.0rc1-1 omarchy-settings 4.5.0rc2-1
+  check_eq "published floor picks higher aarch64 omarchy-settings rc" "$(PKGS_DB_BASE="file://$test_tmp/db" DB_CHANNEL="rc" EDGE_DB_URL="" CI_ARCHES="x86_64 aarch64" published_edge_version)" "4.5.0rc2-1"
+  check_eq "explicit EDGE_DB_URL override still works" "$(EDGE_DB_URL="file://$test_tmp/db/edge/x86_64/omarchy.db.tar.zst" published_edge_version omarchy)" "4.5.0-1"
+  make_db "$test_tmp/db/empty/x86_64/omarchy.db.tar.zst"
+  check_eq "valid empty DB reads as absent" "$(EDGE_DB_URL="file://$test_tmp/db/empty/x86_64/omarchy.db.tar.zst" published_edge_version && echo ABSENT || echo FAIL)" "ABSENT"
+  printf '' | zstd -q > "$test_tmp/db/empty_zstd.db.tar.zst"
+  check_eq "empty zstd stream fails closed" "$(EDGE_DB_URL="file://$test_tmp/db/empty_zstd.db.tar.zst" published_edge_version >/dev/null 2>&1 && echo OK || echo FAIL)" "FAIL"
+  { head -c 512 /dev/zero; printf 'bad-tail'; head -c 504 /dev/zero; } | zstd -q > "$test_tmp/db/bad_empty.db.tar.zst"
+  check_eq "corrupt empty tar tail fails closed" "$(EDGE_DB_URL="file://$test_tmp/db/bad_empty.db.tar.zst" published_edge_version >/dev/null 2>&1 && echo OK || echo FAIL)" "FAIL"
+  mkdir -p "$test_tmp/mid/aaa-1-1" && printf '%%NAME%%\naaa\n\n%%VERSION%%\n1-1\n' > "$test_tmp/mid/aaa-1-1/desc"
+  tar -cf "$test_tmp/one.tar" -C "$test_tmp/mid" aaa-1-1/desc
+  { head -c 1024 "$test_tmp/one.tar"; printf 'x%.0s' {1..512}; head -c 1024 /dev/zero; } | zstd -q > "$test_tmp/db/midcorrupt.db.tar.zst"
+  check_eq "corrupt later tar header fails closed" "$(EDGE_DB_URL="file://$test_tmp/db/midcorrupt.db.tar.zst" published_edge_version >/dev/null 2>&1 && echo OK || echo FAIL)" "FAIL"
+  head -c 1024 "$test_tmp/one.tar" | zstd -q > "$test_tmp/db/noeof.db.tar.zst"
+  check_eq "missing tar EOF marker fails closed" "$(EDGE_DB_URL="file://$test_tmp/db/noeof.db.tar.zst" published_edge_version >/dev/null 2>&1 && echo OK || echo FAIL)" "FAIL"
+  mkdir -p "$test_tmp/badrec/omarchy-4.5.0-bogus" && printf '%%NAME%%\nomarchy\n\n%%VERSION%%\n4.5.0-bogus\n' > "$test_tmp/badrec/omarchy-4.5.0-bogus/desc"
+  tar --zstd -cf "$test_tmp/db/malformed.db.tar.zst" -C "$test_tmp/badrec" .
+  check_eq "malformed non-numeric pkgrel fails closed" "$(EDGE_DB_URL="file://$test_tmp/db/malformed.db.tar.zst" published_edge_version >/dev/null 2>&1 && echo OK || echo FAIL)" "FAIL"
+  mkdir -p "$test_tmp/badver/omarchy-4.5.0-foo-1" && printf '%%NAME%%\nomarchy\n\n%%VERSION%%\n4.5.0-foo-1\n' > "$test_tmp/badver/omarchy-4.5.0-foo-1/desc"
+  tar --zstd -cf "$test_tmp/db/badver.db.tar.zst" -C "$test_tmp/badver" .
+  check_eq "hyphenated pkgver fails closed" "$(EDGE_DB_URL="file://$test_tmp/db/badver.db.tar.zst" published_edge_version >/dev/null 2>&1 && echo OK || echo FAIL)" "FAIL"
+  mkdir -p "$test_tmp/badname/omarchy -4.5.0-1" && printf '%%NAME%%\nomarchy \n\n%%VERSION%%\n4.5.0-1\n' > "$test_tmp/badname/omarchy -4.5.0-1/desc"
+  tar --zstd -cf "$test_tmp/db/badname.db.tar.zst" -C "$test_tmp/badname" .
+  check_eq "trailing-space %NAME% fails closed" "$(EDGE_DB_URL="file://$test_tmp/db/badname.db.tar.zst" published_edge_version >/dev/null 2>&1 && echo OK || echo FAIL)" "FAIL"
+  mkdir -p "$test_tmp/badslash/omarchy-4.5.0-1" && printf '%%NAME%%\nomarchy\n\n%%VERSION%%\n4.5.0/foo-1\n' > "$test_tmp/badslash/omarchy-4.5.0-1/desc"
+  tar --zstd -cf "$test_tmp/db/badslash.db.tar.zst" -C "$test_tmp/badslash" .
+  check_eq "slash in pkgver fails closed" "$(EDGE_DB_URL="file://$test_tmp/db/badslash.db.tar.zst" published_edge_version >/dev/null 2>&1 && echo OK || echo FAIL)" "FAIL"
+  mkdir -p "$test_tmp/badvt/omarchy-4.5.0-1" && printf '%%NAME%%\nomarchy\n\n%%VERSION%%\n4.5.0-1\vbogus\n' > "$test_tmp/badvt/omarchy-4.5.0-1/desc"
+  tar --zstd -cf "$test_tmp/db/badvt.db.tar.zst" -C "$test_tmp/badvt" .
+  check_eq "vertical tab in %VERSION% fails closed" "$(EDGE_DB_URL="file://$test_tmp/db/badvt.db.tar.zst" published_edge_version >/dev/null 2>&1 && echo OK || echo FAIL)" "FAIL"
+  check_eq "overflowing pkgrel fails closed" "$(next_pkgrel 9223372036854775807 >/dev/null 2>&1 && echo OK || echo FAIL)" "FAIL"
+  mkdir -p "$test_tmp/dirdesc/aaa-1-1" "$test_tmp/dirdesc/omarchy-4.5.0-1/desc" && printf '%%NAME%%\naaa\n\n%%VERSION%%\n1-1\n' > "$test_tmp/dirdesc/aaa-1-1/desc"
+  tar --zstd -cf "$test_tmp/db/dirdesc.db.tar.zst" -C "$test_tmp/dirdesc" .
+  check_eq "non-regular desc directory entry fails closed" "$(EDGE_DB_URL="file://$test_tmp/db/dirdesc.db.tar.zst" published_edge_version >/dev/null 2>&1 && echo OK || echo FAIL)" "FAIL"
+  mkdir -p "$test_tmp/dupver/omarchy-4.5.0-1" && printf '%%NAME%%\nomarchy\n\n%%VERSION%%\n4.5.0-7\n\n%%VERSION%%\n4.5.0-1\n' > "$test_tmp/dupver/omarchy-4.5.0-1/desc"
+  tar --zstd -cf "$test_tmp/db/dupver.db.tar.zst" -C "$test_tmp/dupver" .
+  check_eq "duplicate %VERSION% fails closed" "$(EDGE_DB_URL="file://$test_tmp/db/dupver.db.tar.zst" published_edge_version >/dev/null 2>&1 && echo OK || echo FAIL)" "FAIL"
+  make_db "$test_tmp/db/duppkg.db.tar.zst" omarchy 4.5.0-1 omarchy 4.5.0-2
+  check_eq "duplicate package record fails closed" "$(EDGE_DB_URL="file://$test_tmp/db/duppkg.db.tar.zst" published_edge_version >/dev/null 2>&1 && echo OK || echo FAIL)" "FAIL"
+  mkdir -p "$test_tmp/dirmis/omarchy-4.5.0-1" && printf '%%NAME%%\nomarchy\n\n%%VERSION%%\n4.5.0-2\n' > "$test_tmp/dirmis/omarchy-4.5.0-1/desc"
+  tar --zstd -cf "$test_tmp/db/dirmis.db.tar.zst" -C "$test_tmp/dirmis" .
+  check_eq "mismatched desc directory fails closed" "$(EDGE_DB_URL="file://$test_tmp/db/dirmis.db.tar.zst" published_edge_version >/dev/null 2>&1 && echo OK || echo FAIL)" "FAIL"
+  mkdir -p "$test_tmp/nodesc/omarchy-4.5.0-3" "$test_tmp/nodesc/omarchy-settings-4.5.0-1"
+  printf '%%NAME%%\nomarchy-settings\n\n%%VERSION%%\n4.5.0-1\n' > "$test_tmp/nodesc/omarchy-settings-4.5.0-1/desc"
+  tar --zstd -cf "$test_tmp/db/nodesc.db.tar.zst" -C "$test_tmp/nodesc" .
+  check_eq "package directory without desc fails closed" "$(EDGE_DB_URL="file://$test_tmp/db/nodesc.db.tar.zst" published_edge_version >/dev/null 2>&1 && echo OK || echo FAIL)" "FAIL"
+  mkdir -p "$test_tmp/litdesc/omarchy-4.5.0-1" "$test_tmp/litdesc/other-1.0-1"
+  printf '%%NAME%%\nomarchy\n\n%%VERSION%%\n4.5.0-1\n' > "$test_tmp/litdesc/omarchy-4.5.0-1/desc"
+  printf '%%NAME%%\nother\n\n%%VERSION%%\n1.0-1\n\n%%DESC%%\n%%VERSION%%\n' > "$test_tmp/litdesc/other-1.0-1/desc"
+  tar --zstd -cf "$test_tmp/db/litdesc.db.tar.zst" -C "$test_tmp/litdesc" .
+  check_eq "literal %VERSION% in %DESC% is accepted" "$(EDGE_DB_URL="file://$test_tmp/db/litdesc.db.tar.zst" published_edge_version omarchy)" "4.5.0-1"
+  check_eq "empty CI_ARCHES fails closed" "$(PKGS_DB_BASE="file://$test_tmp/db" DB_CHANNEL="edge" EDGE_DB_URL="" CI_ARCHES="" published_edge_version >/dev/null 2>&1 && echo OK || echo FAIL)" "FAIL"
+  rm -f "$test_tmp/db/edge/aarch64/omarchy.db.tar.zst"
+  check_eq "missing aarch64 DB fails closed" "$(PKGS_DB_BASE="file://$test_tmp/db" DB_CHANNEL="edge" EDGE_DB_URL="" CI_ARCHES="x86_64 aarch64" published_edge_version >/dev/null 2>&1 && echo OK || echo FAIL)" "FAIL"
+
+  run_guard() {
+    local out
+    out=$(BUILD_ROOT="$test_tmp/repo"; guard_version_ordering "$2" "$3" "$4" "$5" "$1" >/dev/null 2>&1; echo "$RELEASE_PKGREL") && echo "$out" || echo "REFUSED"
+  }
+  write_pkgbuilds 4.5.0 1 4.5.0 1 aaaa1111
+  check_eq "--rebuild bumps past higher aarch64 pkgrel" "$(run_guard 4.5.0-3 4.5.0 aaaa1111 true false)" "4"
+  check_eq "--rebuild handles decimal pkgrel (2.1 -> 3)" "$(run_guard 4.5.0-2.1 4.5.0 aaaa1111 true false)" "3"
+  check_eq "re-release bumps past published pkgrel" "$(run_guard 4.5.0-5 4.5.0 bbbb2222 false false)" "6"
+  check_eq "same-source refuses no-op when published pkgrel is ahead" "$(run_guard 4.5.0-3 4.5.0 aaaa1111 false false)" "REFUSED"
+  check_eq "same-source refuses no-op when OMARCHY_MIN_RC_VER is ahead" "$(OMARCHY_MIN_RC_VER=4.5.0-2 run_guard 4.4.0-1 4.5.0 aaaa1111 false false)" "REFUSED"
+  check_eq "--rebuild refused when published pkgver moved ahead" "$(run_guard 4.5.1-1 4.5.0 aaaa1111 true false)" "REFUSED"
+  write_pkgbuilds 4.5.0 2 4.5.0 3 aaaa1111
+  check_eq "same-source refuses no-op when checked-in pkgrels differ" "$(run_guard 4.5.0-2 4.5.0 aaaa1111 false false)" "REFUSED"
+  check_eq "--rebuild respects higher omarchy-settings PKGBUILD pkgrel" "$(run_guard 4.5.0-2 4.5.0 aaaa1111 true false)" "4"
+  write_pkgbuilds 4.5.0rc01 7 4.5.0rc01 7 aaaa1111
+  check_eq "vercmp-equal pkgver preserves checked-in pkgrel floor" "$(run_guard '' 4.5.0rc1 bbbb2222 false false)" "8"
+  write_pkgbuilds 4.4.0 1 4.4.0 1 aaaa1111
+  check_eq "moved tag recut bumps past published rc DB from older master" "$(run_guard 4.5.0rc1-1 4.5.0rc1 bbbb2222 false false)" "2"
+  check_eq "moved tag recut bumps past unpublished OMARCHY_MIN_RC_VER" "$(OMARCHY_MIN_RC_VER=4.5.0rc3-1 run_guard 4.5.0rc2-1 4.5.0rc3 bbbb2222 false false)" "2"
+  check_eq "moved tag recut bumps past higher unpublished OMARCHY_MIN_RC_VER" "$(OMARCHY_MIN_RC_VER=4.5.0rc3-2 run_guard 4.5.0rc3-1 4.5.0rc3 bbbb2222 false false)" "3"
+  check_eq "recut refuses downgrade below higher OMARCHY_MIN_RC_VER" "$(OMARCHY_MIN_RC_VER=4.5.0rc3-1 run_guard 4.5.0rc2-7 4.5.0rc2 bbbb2222 true false)" "REFUSED"
+  write_pkgbuilds 4.5.1 1 4.5.0 9 aaaa1111
+  check_eq "--force rewind preserves matching checked-in pkgrel floor" "$(run_guard 4.4.0-1 4.5.0 bbbb2222 false true)" "10"
+  write_pkgbuilds 4.5.1 1 4.5.1 1 aaaa1111
+  check_eq "rewinding newer PKGBUILD without --force refused" "$(run_guard 4.5.0-1 4.5.0 bbbb2222 false false)" "REFUSED"
+  rm -rf "$test_tmp"
 
   echo ""
   if [[ "$failures" -eq 0 ]]; then
