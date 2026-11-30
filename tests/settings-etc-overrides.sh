@@ -82,24 +82,43 @@ for recipe in omarchy-settings omarchy-settings-dev; do
   done
 
   # The CUPS policy belongs to the group cups makes, which on a first install
-  # does not exist yet, and a policy that does not land fails the scriptlet
-  # without keeping the other overrides from landing.
+  # does not exist yet. One that does not land fails the scriptlet without
+  # keeping the other overrides from landing.
   mkdir -p "$root/etc/cups"
-  : >"$root/etc/cups/cups-files.conf"
   printf 'omarchy cups-files\n' >"$root/ov/cups-cups-files.conf"
-  rm "$root/etc/nsswitch.conf"
-  (
-    # shellcheck disable=SC1091 # Generated above from the real install script.
-    source "$root/apply.sh"
-    _apple_silicon() { false; }
-    systemd-sysusers() { [[ $1 != "cups.conf" ]] || group=made; }
-    install() {
-      [[ " $* " != *" cups "* ]] || { echo "${group:-missing}" >"$root/group"; return 1; }
-      command install "$@"
-    }
-    _etc_overrides_apply >/dev/null
-  ) && fail "$recipe: a CUPS policy that did not land passes"
-  [[ $(<"$root/group") == "made" ]] || fail "$recipe: the CUPS policy is set before its group exists"
-  cmp -s "$root/ov/nsswitch.conf" "$root/etc/nsswitch.conf" || fail "$recipe: a failed CUPS policy stops the other overrides"
-  pass "$recipe, CUPS policy"
+  for lands in true false; do
+    case_name="$recipe, CUPS policy lands $lands"
+    printf 'stock cups-files\n' >"$root/etc/cups/cups-files.conf"
+    chmod 644 "$root/etc/cups/cups-files.conf"
+    rm -f "$root/etc/nsswitch.conf" "$root/policy"
+    status=0
+    (
+      # shellcheck disable=SC1091 # Generated above from the real install script.
+      source "$root/apply.sh"
+      _apple_silicon() { false; }
+      systemd-sysusers() { [[ $1 != "cups.conf" ]] || group=made; }
+      # The real install, without the owner that needs root and the group.
+      install() {
+        [[ " $* " == *" cups "* ]] || { command install "$@"; return; }
+        echo "${group:-missing} $1 $2 $3 $4 $5 $6" >"$root/policy"
+        "$lands" && command install "$1" "$2" "${@:7}"
+      }
+      _etc_overrides_apply >/dev/null
+    ) || status=$?
+    [[ $(<"$root/policy") == "made -m 0640 -o root -g cups" ]] ||
+      fail "$case_name: set as $(<"$root/policy"), not after its group is made, 0640 root:cups"
+    if [[ $lands == true ]]; then
+      (( status == 0 )) || fail "$case_name: the scriptlet fails"
+      cmp -s "$root/ov/cups-cups-files.conf" "$root/etc/cups/cups-files.conf" &&
+        [[ $(stat -c %a "$root/etc/cups/cups-files.conf") == 640 ]] ||
+        fail "$case_name: /etc/cups/cups-files.conf is not Omarchy's, mode 640"
+    else
+      (( status != 0 )) || fail "$case_name: the scriptlet passes"
+      [[ $(<"$root/etc/cups/cups-files.conf") == "stock cups-files" ]] &&
+        [[ $(stat -c %a "$root/etc/cups/cups-files.conf") == 644 ]] ||
+        fail "$case_name: /etc/cups/cups-files.conf changed anyway"
+    fi
+    cmp -s "$root/ov/nsswitch.conf" "$root/etc/nsswitch.conf" || fail "$case_name: the other overrides did not land"
+    pass "$case_name"
+  done
 done
