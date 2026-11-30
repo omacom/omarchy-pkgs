@@ -68,8 +68,51 @@ saved="$scratch/saved"
 mkdir -p "$saved/registry/registry"
 cp -r "$config" "$saved/config"
 printf 'saved\n' >"$saved/registry/registry/record"
+ln -s /etc/passwd "$saved/config/symlink_extra.json"
 run -d "$saved" >/dev/null 2>&1 || fail "the extractor accepts a saved copy"
 [[ $(<"$root/windows-registry/registry/record") == "saved" ]] || fail "a saved registry is used"
+[[ ! -e $root/sensors/config/symlink_extra.json ]] || fail "symlinked extra config files are not copied"
+
+# Reject symlinks for files read directly into sns_reg.conf or socinfo.
+for target_file in sns_reg_config hw_platform platform_subtype platform_subtype_id platform_version json.lst 8380_tcs3530_0.json; do
+  bad_saved="$scratch/bad-$target_file"
+  cp -a "$saved" "$bad_saved"
+  rm "$bad_saved/config/$target_file"
+  ln -s /etc/passwd "$bad_saved/config/$target_file"
+  if run -d "$bad_saved" >/dev/null 2>&1; then
+    fail "symlinked $target_file in saved copy is rejected"
+  fi
+done
+[[ $(<"$root/sensors/sns_reg.conf") == "config line" && $(<"$root/socinfo/hw_platform") == "CRD" ]] ||
+  fail "rejected symlink runs leave the installed configuration untouched"
+
+bad_dir="$scratch/bad-config-dir"
+mkdir -p "$bad_dir"
+ln -s "$saved/config" "$bad_dir/config"
+if run -d "$bad_dir" >/dev/null 2>&1; then
+  fail "symlinked config directory is rejected"
+fi
+
+bad_reg="$scratch/bad-registry-dir"
+mkdir -p "$bad_reg"
+cp -a "$saved/config" "$bad_reg/config"
+ln -s "$saved/registry" "$bad_reg/registry"
+if run -d "$bad_reg" >/dev/null 2>&1; then
+  fail "symlinked registry directory is rejected"
+fi
+
+ln -s "$saved" "$scratch/saved-link"
+if run -d "$scratch/saved-link/" >/dev/null 2>&1; then
+  fail "symlinked -d directory (even with trailing slash) is rejected"
+fi
+
+bad_fifo="$scratch/bad-fifo"
+cp -a "$saved" "$bad_fifo"
+rm "$bad_fifo/config/sns_reg_config"
+mkfifo "$bad_fifo/config/sns_reg_config"
+if run -d "$bad_fifo" >/dev/null 2>&1; then
+  fail "non-regular FIFO sns_reg_config is rejected without blocking"
+fi
 
 rm "$config/8380_tcs3530_0.json"
 if run -d "$windows" >/dev/null 2>&1; then
