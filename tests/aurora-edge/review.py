@@ -26,7 +26,7 @@ class KernelRecipeTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout.splitlines(), [
                 str(root / 'bindgen-kernel.py'),
-                str(root / 'private-bindgen/rust-bindgen-0.73.2/target/release/bindgen'), '1.85.0',
+                str(root / 'private-bindgen/rust-bindgen-0.73.2/target/release/bindgen'), '1.99.0',
                 '/qualified/rustfmt'])
 
     def test_shared_config_keeps_existing_machine_behaviour(self):

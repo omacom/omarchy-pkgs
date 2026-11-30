@@ -354,13 +354,17 @@ class EdgeMetadataTests(unittest.TestCase):
         kernel = srcinfo('linux-aurora')['linux-aurora']
         helper = srcinfo('aurora-userpages')['aurora-userpages']
         self.assertEqual(helper['pkgver'], kernel['pkgver'])
+        self.assertEqual(helper['pkgrel'], kernel['pkgrel'])
         self.assertEqual(helper['arch'], ['aarch64'])
         self.assertEqual(helper['depends'], ['glibc'])
         self.assertNotIn('replaces', helper)
         self.assertNotIn('install', helper)
-        k_git = next(s for s in kernel['source'] if '#commit=' in s)
-        u_git = next(s for s in helper['source'] if '#commit=' in s)
-        self.assertEqual(u_git.split('#commit=', 1)[1], k_git.split('#commit=', 1)[1])
+        archive, = helper['source']
+        self.assertRegex(archive, r'^linux-([0-9a-f]{40})\.tar\.gz::https://codeload\.github\.com/aurora-silicon/linux/tar\.gz/\1$')
+        self.assertIn(archive, kernel['source'])
+        checksum = kernel['sha256sums'][kernel['source'].index(archive)]
+        self.assertRegex(checksum, r'^[0-9a-f]{64}$')
+        self.assertEqual(helper['sha256sums'], [checksum])
         u_dir = ROOT / 'pkgbuilds/aurora-userpages'
         u_recipe = (u_dir / 'PKGBUILD').read_text()
         u_code = '\n'.join(l for l in u_recipe.splitlines() if not l.lstrip().startswith('#'))
