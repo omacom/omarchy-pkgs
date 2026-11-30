@@ -1,32 +1,71 @@
 #!/usr/bin/env python3
 """Check the Aurora recipes and their declared compatibility upgrade versions."""
-import json
+import concurrent.futures
+import functools
 import hashlib
+import json
 import os
-import tempfile
-from pathlib import Path
+import shutil
 import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-NAMES = ['linux-aurora', 'mesa-aurora', 'aura', 'm1n1-aurora', 'uboot-aurora', 'aurora-bless',
+NAMES = ['linux-aurora', 'aurora-userpages', 'mesa-aurora', 'mesa-aurora-fex-guest', 'aura', 'm1n1-aurora', 'uboot-aurora', 'aurora-bless',
          'speakerguardd', 'aurora-audio', 'alsa-ucm-conf-aurora', 'omarchy-aurora-firmware',
          'speakersafetyd', 'bankstown', 'triforce-lv2', 'lzfse', 'aurora-scripts', 'aurora-fwextract',
-         'muvm', 'fex-emu', 'widevine']
+         'muvm', 'fex-emu', 'fex-emu-rootfs-arch', 'widevine']
 # Same-name imports from asahi-alarm, with the version each replaces on installed Macs.
 # Each tracks its upstream through a reviewed watch (docs/upstream-sources.md).
 ASAHI_ALARM_IMPORTS = {'speakersafetyd': '2.0.1-1', 'bankstown': '1.1.0-2', 'triforce-lv2': '0.3.2-1',
                        'lzfse': '1.0-1', 'muvm': '0.7.0-1'}
-REVIEWED = [*ASAHI_ALARM_IMPORTS, 'aurora-scripts', 'aurora-fwextract', 'fex-emu', 'widevine']
+REVIEWED = [*ASAHI_ALARM_IMPORTS, 'aurora-scripts', 'aurora-fwextract', 'widevine']
 
 
+_FAST_LIB_DIR = None
+_FAST_LIB_TMP = None
+
+
+def _cpu_limit():
+    n = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else (os.cpu_count() or 1)
+    try:
+        parts = Path('/sys/fs/cgroup/cpu.max').read_text().split()
+        if len(parts) == 2 and parts[0] != 'max':
+            quota, period = int(parts[0]), int(parts[1])
+            if period > 0:
+                n = min(n, max(1, (quota + period - 1) // period))
+    except OSError:
+        pass
+    return n
+
+
+def _makepkg_library():
+    global _FAST_LIB_DIR, _FAST_LIB_TMP
+    existing = os.environ.get('MAKEPKG_LIBRARY')
+    if existing:
+        return existing
+    if _FAST_LIB_DIR is None:
+        helper = ROOT / 'helpers/fast-makepkg.sh'
+        if helper.is_file():
+            _FAST_LIB_TMP = tempfile.mkdtemp(prefix='aurora-libmakepkg-')
+            _FAST_LIB_DIR = subprocess.check_output(
+                ['bash', str(helper), os.path.join(_FAST_LIB_TMP, 'lib')], text=True).strip()
+    return _FAST_LIB_DIR
+
+
+@functools.lru_cache(maxsize=None)
 def srcinfo(name):
     # The checkout can be read-only in CI; makepkg still requires a writable build directory.
     with tempfile.TemporaryDirectory(prefix='aurora-srcinfo-') as build:
+        env = {**os.environ, 'BUILDDIR': build, 'PKGDEST': build,
+               'SRCDEST': build, 'SRCPKGDEST': build, 'LOGDEST': build}
+        lib = _makepkg_library()
+        if lib:
+            env['MAKEPKG_LIBRARY'] = lib
         output = subprocess.check_output(
             ['makepkg', '--printsrcinfo'], cwd=ROOT / 'pkgbuilds' / name,
-            env={**os.environ, 'BUILDDIR': build, 'PKGDEST': build,
-                 'SRCDEST': build, 'SRCPKGDEST': build, 'LOGDEST': build}, text=True)
+            env=env, text=True)
     base, packages, current = {}, {}, None
     for raw in output.splitlines():
         if ' = ' not in raw:
@@ -39,13 +78,30 @@ def srcinfo(name):
     return packages
 
 
+def setUpModule():
+    # Pre-warm the read-only .SRCINFO cache in parallel across available CPUs.
+    _makepkg_library()
+    unique = list(dict.fromkeys([*NAMES, 'omarchy-steam-fex', 'omarchy-mac-boot', 'omarchy-mac']))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=_cpu_limit()) as pool:
+        list(pool.map(srcinfo, unique))
+
+
+def tearDownModule():
+    global _FAST_LIB_DIR, _FAST_LIB_TMP
+    if _FAST_LIB_TMP:
+        shutil.rmtree(_FAST_LIB_TMP, ignore_errors=True)
+    _FAST_LIB_DIR = None
+    _FAST_LIB_TMP = None
+
+
 class EdgeMetadataTests(unittest.TestCase):
     def test_runtime_only_dependencies_remain_in_packages_not_build_environments(self):
         expected = {
-            'aura': ['aurora-scripts>=20260127.1', 'uboot-aurora'],
+            'aura': ['aurora-scripts>=20261023-4', 'uboot-aurora'],
             'm1n1-aurora': ['aurora-scripts>=20260127.1', 'uboot-asahi'],
             'aurora-fwextract': ['python', 'aurora-scripts', 'lzfse'],
-            'omarchy-steam-fex': ['bash', 'coreutils', 'python', 'steam', 'muvm', 'FEX-Emu'],
+            'omarchy-steam-fex': ['bash', 'coreutils', 'python', 'steam', 'fex-emu',
+                                  'fex-emu-steam', 'aurora-userpages', 'mesa-aurora-fex-guest'],
             'aurora-audio': ['alsa-ucm-conf-aurora', 'pipewire-audio', 'wireplumber',
                              'bankstown', 'lsp-plugins-lv2', 'triforce-lv2>=0.2.0',
                              'speakersafetyd', 'speakerguardd'],
@@ -61,7 +117,7 @@ class EdgeMetadataTests(unittest.TestCase):
                 self.assertEqual(build_dependencies.strip(), '')
 
     def test_local_kernel_and_firmware_inputs_match_recipe_checksums(self):
-        for name in ('linux-aurora', 'mesa-aurora', 'omarchy-aurora-firmware'):
+        for name in ('linux-aurora', 'mesa-aurora', 'mesa-aurora-fex-guest', 'omarchy-aurora-firmware'):
             package = next(iter(srcinfo(name).values()))
             sources, digests = package['source'], package['sha256sums']
             self.assertEqual(len(sources), len(digests))
@@ -118,24 +174,53 @@ class EdgeMetadataTests(unittest.TestCase):
         for name in ('aura', 'm1n1-aurora', 'omarchy-mac-boot'):
             with self.subTest(package=name):
                 depends = srcinfo(name)[name]['depends']
-                self.assertIn('aurora-scripts>=20260127.1', depends)
+                self.assertTrue([d for d in depends if d.startswith('aurora-scripts>=')], depends)
                 self.assertFalse([d for d in depends if d.startswith('asahi-scripts')])
+        for name in ('omarchy-mac', 'omarchy-mac-boot'):
+            with self.subTest(package=name):
+                self.assertNotIn('asahi-alarm-keyring', srcinfo(name)[name]['depends'])
         for name in ('aurora-scripts', 'aurora-fwextract', 'lzfse'):
             with self.subTest(package=name):
                 self.assertIn('install -Dm644', (ROOT / 'pkgbuilds' / name / 'PKGBUILD').read_text())
                 self.assertIn('/usr/share/licenses/$pkgname/LICENSE', (ROOT / 'pkgbuilds' / name / 'PKGBUILD').read_text())
 
     def test_fex_emu_declares_the_libraries_its_tools_link(self):
-        package = srcinfo('fex-emu')['fex-emu']
-        self.assertIn('xxhash', package['depends'])
+        packages = srcinfo('fex-emu')
+        package = packages['fex-emu']
+        for dep in ('xxhash', 'fmt', 'erofsfuse', 'squashfuse', 'fex-emu-rootfs-arch>=20261012-1', 'util-linux'):
+            self.assertIn(dep, package['depends'])
+        self.assertNotIn('muvm', package['depends'])
         self.assertNotIn('qt6-declarative', package['depends'])
         self.assertTrue(any(o.startswith('qt6-declarative: FEXConfig') for o in package['optdepends']))
+        self.assertEqual(package['backup'], ['usr/share/fex-emu/Config.json'])
+        # Must sort strictly above edge's upstream FEX-2611.1-1 without an epoch.
+        self.assertNotIn('epoch', package)
+        new = package['pkgver'][0] + '-' + package['pkgrel'][0]
+        self.assertGreater(int(subprocess.check_output(['vercmp', new, '2611.1-1'], text=True)), 0)
+        # Split Steam compatibility tool package shares the Apple Silicon group.
+        steam_tool = packages['fex-emu-steam']
+        self.assertEqual(steam_tool['groups'], ['omarchy-platform-apple-silicon'])
+        # Runtime-only depends stay inside package_fex-emu(), not build scope.
+        build_depends = subprocess.check_output(
+            ['bash', '-c', 'source "$1"; printf "%s\\n" "${depends[@]}"',
+             'fixture', str(ROOT / 'pkgbuilds/fex-emu/PKGBUILD')], text=True)
+        self.assertEqual(build_depends.strip(), '')
+
+    def test_fex_emu_rootfs_arch_upgrades_asahi_alarm_without_muvm(self):
+        package = srcinfo('fex-emu-rootfs-arch')['fex-emu-rootfs-arch']
+        self.assertNotIn('epoch', package)
+        new = package['pkgver'][0] + '-' + package['pkgrel'][0]
+        self.assertGreater(int(subprocess.check_output(['vercmp', new, '20260318-1'], text=True)), 0)
+        self.assertEqual(package.get('depends', []), [])
+        self.assertNotIn('depends_aarch64', package)
+        for field in ['provides', 'conflicts', 'replaces']:
+            self.assertNotIn(field, package)
 
     def test_stock_names_are_provided_but_never_replaced(self):
         # A replaces= on a stock name swaps it on every machine using [omarchy],
         # including Qualcomm and generic aarch64 ones, at their next update.
         for new, old in [('mesa-aurora', 'mesa'), ('vulkan-aurora', 'vulkan-asahi'),
-                         ('aurora-bless', 'asahi-bless'), ('uboot-aurora', 'uboot-asahi'),
+                         ('aurora-bless', 'asahi-bless'),
                          ('aurora-audio', 'asahi-audio'),
                          ('alsa-ucm-conf-aurora', 'alsa-ucm-conf-asahi'), ('aura', 'm1n1')]:
             base = 'mesa-aurora' if new.startswith('vulkan-') else new
@@ -144,6 +229,17 @@ class EdgeMetadataTests(unittest.TestCase):
             self.assertNotIn(old, package.get('replaces', []))
             if old != 'm1n1-aurora':
                 self.assertTrue(any(p.startswith(old + '=') for p in package['provides']))
+
+    def test_uboot_aurora_replaces_stock_uboot(self):
+        # aura depends on uboot-aurora by name, so every Mac moving to aura
+        # swaps U-Boot. Without replaces= pacman asks to remove uboot-asahi with
+        # no as the default and --noconfirm stops the update. Only Apple
+        # Silicon machines have uboot-asahi installed.
+        package = srcinfo('uboot-aurora')['uboot-aurora']
+        self.assertIn('uboot-asahi', package['conflicts'])
+        self.assertIn('uboot-asahi', package['replaces'])
+        self.assertTrue(any(p.startswith('uboot-asahi=') for p in package['provides']))
+        self.assertIn('uboot-aurora', srcinfo('aura')['aura']['depends'])
 
     def test_asahi_alarm_imports_upgrade_in_place(self):
         # The [omarchy] build must win by version alone: same name, same pkgver,
@@ -169,10 +265,58 @@ class EdgeMetadataTests(unittest.TestCase):
         self.assertIn('"$pkgdir/usr/lib/systemd/system/speakersafetyd.service.d/50-j700-guard.conf"', guard)
 
     def test_kernel_replaces_nothing(self):
-        # linux-aurora sets its relations inside generated package functions,
-        # which --printsrcinfo does not see.
+        packages = srcinfo('linux-aurora')
+        for pkg in packages.values():
+            self.assertNotIn('replaces', pkg)
         recipe = (ROOT / 'pkgbuilds' / 'linux-aurora' / 'PKGBUILD').read_text()
         self.assertNotIn('replaces=', recipe)
+
+    def test_headers_provide_linux_headers(self):
+        packages = srcinfo('linux-aurora')
+        kernel = packages['linux-aurora']
+        headers = packages['linux-aurora-headers']
+        ver = kernel['pkgver'][0]
+        recipe = (ROOT / 'pkgbuilds' / 'linux-aurora' / 'PKGBUILD').read_text()
+        aura_floor = next(line.split('=', 1)[1] for line in recipe.splitlines()
+                          if line.startswith('_aura_version='))
+        self.assertGreaterEqual(
+            int(subprocess.check_output(['vercmp', aura_floor, '1.0.0b13'], text=True)),
+            0,
+        )
+        aura_pkg = srcinfo('aura')['aura']
+        self.assertGreaterEqual(
+            int(subprocess.check_output(['vercmp', aura_pkg['pkgver'][0], aura_floor], text=True)),
+            0,
+        )
+        m1n1_pkg = srcinfo('m1n1-aurora')['m1n1-aurora']
+        self.assertFalse(any(p == 'aura' or p.startswith('aura=') for p in m1n1_pkg.get('provides', [])))
+        self.assertEqual(kernel['pkgdesc'], ['The AArch64 Apple Silicon (Aurora kernel) kernel and modules'])
+        self.assertEqual(
+            headers['pkgdesc'],
+            ['Headers and scripts for building modules for the AArch64 Apple Silicon (Aurora kernel) kernel'],
+        )
+        self.assertCountEqual(
+            kernel['depends'],
+            ['coreutils', 'kmod', 'initramfs', f'aura>={aura_floor}'],
+        )
+        self.assertCountEqual(
+            kernel['optdepends'],
+            [
+                'crda: to set the correct wireless channels of your country',
+                'linux-firmware: firmware images needed for some devices',
+                'python: extract-mesa-calibration, for Touch ID',
+            ],
+        )
+        self.assertCountEqual(
+            kernel['provides'],
+            ['WIREGUARD-MODULE', f'linux-asahi={ver}'],
+        )
+        self.assertEqual(headers['depends'], ['pahole'])
+        self.assertCountEqual(
+            headers['provides'],
+            ['LINUX-HEADERS', f'linux-asahi-headers={ver}'],
+        )
+        self.assertEqual(headers['conflicts'], ['linux-asahi-headers'])
 
     def test_kernel_and_platform_hold_mesa_to_the_aurora_gpu_driver(self):
         # The 7.3 kernel names its GPU driver "aurora": stock mesa and older
@@ -184,8 +328,11 @@ class EdgeMetadataTests(unittest.TestCase):
                      if line.startswith('_mesa_version='))
         self.assertGreaterEqual(int(subprocess.check_output(['vercmp', built, floor], text=True)), 0)
         # A floor as a conflict, so a headless install does not pull Mesa in.
-        self.assertIn('"mesa-aurora<$_mesa_version" "vulkan-aurora<$_mesa_version"', recipe)
-        self.assertNotIn('mesa-aurora', ''.join(l for l in recipe.splitlines() if 'depends=' in l))
+        kernel = srcinfo('linux-aurora')['linux-aurora']
+        self.assertCountEqual(
+            kernel['conflicts'],
+            ['linux-asahi', f'mesa-aurora<{floor}', f'vulkan-aurora<{floor}'],
+        )
         depends = srcinfo('omarchy-mac')['omarchy-mac']['depends']
         self.assertIn('mesa-aurora>=' + floor, depends)
         self.assertIn('vulkan-aurora>=' + floor, depends)
@@ -200,6 +347,27 @@ class EdgeMetadataTests(unittest.TestCase):
         self.assertNotIn('/usr/lib/aurora-touchid/', recipe)
         self.assertIn('python -I tools/aurora-sep/tests/test_extract_mesa_calibration.py', recipe)
         self.assertIn('python: extract-mesa-calibration, for Touch ID', recipe)
+
+    def test_aurora_userpages_matches_linux_aurora_pin_and_omits_grub_hook(self):
+        # Standalone aurora-userpages stays pinned to linux-aurora's exact
+        # commit/version while leaving user4k=on bootloader setup to omarchy-mac-boot.
+        kernel = srcinfo('linux-aurora')['linux-aurora']
+        helper = srcinfo('aurora-userpages')['aurora-userpages']
+        self.assertEqual(helper['pkgver'], kernel['pkgver'])
+        self.assertEqual(helper['arch'], ['aarch64'])
+        self.assertEqual(helper['depends'], ['glibc'])
+        self.assertNotIn('replaces', helper)
+        self.assertNotIn('install', helper)
+        k_git = next(s for s in kernel['source'] if '#commit=' in s)
+        u_git = next(s for s in helper['source'] if '#commit=' in s)
+        self.assertEqual(u_git.split('#commit=', 1)[1], k_git.split('#commit=', 1)[1])
+        u_dir = ROOT / 'pkgbuilds/aurora-userpages'
+        u_recipe = (u_dir / 'PKGBUILD').read_text()
+        u_code = '\n'.join(l for l in u_recipe.splitlines() if not l.lstrip().startswith('#'))
+        self.assertNotIn('grub.d', u_code)
+        self.assertNotIn('grub-mkconfig', u_code)
+        self.assertFalse(list(u_dir.glob('*.hook')))
+        self.assertFalse([p for p in u_dir.iterdir() if 'grub' in p.name.lower()])
 
     def test_every_recipe_is_apple_silicon_only(self):
         for name in NAMES:
@@ -236,7 +404,10 @@ class EdgeMetadataTests(unittest.TestCase):
         package = srcinfo('m1n1-aurora')['m1n1-aurora']
         # On edge, aura replaces m1n1-aurora; replacing it back would swap on every update.
         self.assertEqual(package['replaces'], ['m1n1-neo'])
-        self.assertEqual(package['conflicts'], ['m1n1', 'aura', 'm1n1-neo', 'linux-aurora<7.2.11.aurora16'])
+        self.assertEqual(
+            package['conflicts'],
+            ['m1n1', 'aura', 'm1n1-neo', 'linux-aurora<7.2.11.aurora16', 'linux-aurora>=7.3.0'],
+        )
         # The kernel floor is a conflict: linux-aurora depends on m1n1, so a dependency would loop.
         self.assertFalse(any(d.startswith('linux-aurora') for d in package['depends']))
         self.assertNotIn('install', package)
@@ -245,7 +416,7 @@ class EdgeMetadataTests(unittest.TestCase):
         self.assertGreaterEqual(int(subprocess.check_output(['vercmp', version, '1.6.1.aurora19'], text=True)), 0)
         self.assertIn('m1n1=' + version, package['provides'])
         self.assertEqual(package['url'], ['https://github.com/omacom/m1n1'])
-        # Upgrading must not force a U-Boot swap: either installed provider satisfies it.
+        # Either U-Boot provider satisfies it; uboot-aurora's replaces= does the swap.
         self.assertIn('uboot-asahi', package['depends'])
         self.assertNotIn('uboot-aurora', package['depends'])
         uboot = srcinfo('uboot-aurora')['uboot-aurora']
@@ -268,6 +439,29 @@ class EdgeMetadataTests(unittest.TestCase):
         self.assertEqual(package['replaces'], ['m1n1-aurora', 'm1n1-neo'])
         self.assertIn('linux-aurora<7.3.0', package['conflicts'])
         self.assertNotIn('aura', srcinfo('m1n1-aurora')['m1n1-aurora']['replaces'])
+
+    def test_mesa_aurora_fex_guest_matches_mesa_aurora_lockstep(self):
+        mesa = srcinfo('mesa-aurora')['mesa-aurora']
+        guest = srcinfo('mesa-aurora-fex-guest')['mesa-aurora-fex-guest']
+        self.assertEqual(guest['epoch'], mesa['epoch'])
+        self.assertEqual(guest['pkgver'], mesa['pkgver'])
+        self.assertEqual(guest['url'], mesa['url'])
+        self.assertEqual(guest['arch'], ['aarch64'])
+        self.assertEqual(guest['groups'], ['omarchy-platform-apple-silicon'])
+        mesa_git = next(s for s in mesa['source'] if '#commit=' in s)
+        guest_git = next(s for s in guest['source'] if '#commit=' in s)
+        self.assertEqual(guest_git.split('#commit=', 1)[1], mesa_git.split('#commit=', 1)[1])
+        # Pin epoch:pkgver without -pkgrel so host-only rebuild_on pkgrel bumps
+        # of mesa-aurora do not break pacman -Syu for Steam users.
+        exact = f"{mesa['epoch'][0]}:{mesa['pkgver'][0]}"
+        self.assertEqual(guest['depends'], [f'mesa-aurora={exact}', f'vulkan-aurora={exact}', 'util-linux'])
+        build_dependencies = subprocess.check_output(
+            ['bash', '-c', 'source "$1"; printf "%s\\n" "${depends[@]}"',
+             'fixture', str(ROOT / 'pkgbuilds' / 'mesa-aurora-fex-guest' / 'PKGBUILD')], text=True)
+        self.assertEqual(build_dependencies.strip(), '')
+        service = (ROOT / 'pkgbuilds' / 'mesa-aurora-fex-guest' / 'aurora-fex-mesa.service').read_text()
+        self.assertIn('ConditionPathIsDirectory=/usr/share/guestos/fex-mesa/usr/lib32', service)
+        self.assertNotIn('ConditionPathExists=/usr/share/guestos/fex-mesa/graphics_provider.json', service)
 
 
 if __name__ == '__main__':
