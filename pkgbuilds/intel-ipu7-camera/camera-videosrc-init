@@ -1,12 +1,20 @@
 #!/bin/bash
-# Drop the relay's 180-degree rotation on boards whose sensor is mounted upright.
+# Fit the relay's configured pipeline to this board's camera.
 #
-# The packaged pipeline rotates because the sensor is mounted inverted on the
-# Panther Lake boards this package was first written for. On Lunar Lake it is
-# not: the sensor reports camera_sensor_rotation = 0 and camera_orientation =
-# Front, so the rotation turns an already-correct frame upside down. Keyed on
-# the bridge ACPI id; anything not positively identified as Lunar Lake keeps
-# the configured pipeline untouched:
+# Sony IMX471 on Panther Lake (ThinkPad X1 Carbon Gen 14, X9-15p Gen 1): the
+# packaged HAL cannot stream it. Its IMX471 graph binary selects graph 100005,
+# which has no scheduler profile and whose software NNTM stage the HAL does not
+# implement; Intel replaced that binary upstream in April 2026, after the pinned
+# HAL. Relay the sensor through libcamera's software ISP instead, as the
+# Snapdragon packages do. Only a configured icamerasrc pipeline is replaced, so
+# a hand-edited one stays.
+#
+# Rotation: the packaged pipeline rotates because the sensor is mounted
+# inverted on the Panther Lake boards this package was first written for. On
+# Lunar Lake it is not: the sensor reports camera_sensor_rotation = 0 and
+# camera_orientation = Front, so the rotation turns an already-correct frame
+# upside down. Keyed on the bridge ACPI id; anything not positively identified
+# as Lunar Lake keeps the configured pipeline untouched:
 #
 #   INTC10DE  Lunar Lake     no rotation
 #   INTC10E1  Panther Lake   rotate-180, as packaged
@@ -20,20 +28,52 @@
 
 set -eu
 
-out=/run/v4l2-relayd-ipu7-videosrc.env
+sysfs=${IPU7_SYSFS:-/sys}
+out=${IPU7_VIDEOSRC_ENV:-/run/v4l2-relayd-ipu7-videosrc.env}
 rm -f "${out}"
-
-shopt -s nullglob
-lunar_lake=(/sys/bus/acpi/devices/INTC10DE:*)
-shopt -u nullglob
-((${#lunar_lake[@]} > 0)) || exit 0
 
 src=${VIDEOSRC:-}
 [[ -n ${src} ]] || exit 0
-src=${src/ ! videoflip method=rotate-180/}
+
+shopt -s nullglob
+
 # Quote for systemd's EnvironmentFile parser, which unescapes these in "...".
-src=${src//\\/\\\\}
-src=${src//\"/\\\"}
-src=${src//\$/\\\$}
-src=${src//\`/\\\`}
-printf 'VIDEOSRC="%s"\n' "${src}" >"${out}"
+write_env() {
+  local name=$1 value=$2
+  value=${value//\\/\\\\}
+  value=${value//\"/\\\"}
+  value=${value//\$/\\\$}
+  value=${value//\`/\\\`}
+  printf '%s="%s"\n' "${name}" "${value}" >>"${out}"
+}
+
+panther_lake_ipu() {
+  local device
+  for device in "${sysfs}"/bus/pci/drivers/intel-ipu7/*/device; do
+    [[ $(<"${device}") == "0xb05d" ]] && return 0
+  done
+  return 1
+}
+
+# A bound sensor's V4L2 subdev is named "<chip> <bus>-<addr>".
+sensor_bound() {
+  local name_file chip addr
+  for name_file in "${sysfs}"/class/video4linux/v4l-subdev*/name; do
+    read -r chip addr _ <"${name_file}" || continue
+    [[ ${chip} == "$1" && ${addr} =~ ^[0-9]+-[0-9a-f]{4}$ ]] && return 0
+  done
+  return 1
+}
+
+lunar_lake=("${sysfs}"/bus/acpi/devices/INTC10DE:*)
+
+if [[ ${src} == icamerasrc* ]] && panther_lake_ipu && sensor_bound imx471; then
+  # libcamera delivers the frame upright and at 1080p directly, as a crop of the
+  # sensor's 1928x1088 mode. The pipelines match list keeps it on the IPU7 sensor:
+  # libcamera lists a USB webcam's uvcvideo camera first, and libcamerasrc takes
+  # the first camera.
+  write_env VIDEOSRC "libcamerasrc gamma=2.4 contrast=1.25 saturation=1.45 ! video/x-raw,width=${WIDTH:-1920},height=${HEIGHT:-1080} ! videoconvert ! videorate drop-only=true skip-to-first=true"
+  write_env LIBCAMERA_PIPELINES_MATCH_LIST simple
+elif ((${#lunar_lake[@]} > 0)); then
+  write_env VIDEOSRC "${src/ ! videoflip method=rotate-180/}"
+fi

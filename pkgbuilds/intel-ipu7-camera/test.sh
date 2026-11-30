@@ -506,4 +506,69 @@ assert_eq "live MAINPID runs refresh" $'sleep 2\nsystemctl list-units user@*.ser
 ! grep -Eq '^[[:space:]]*Before=(.*[[:space:]])?graphical\.target([[:space:]]|$)' "$PKG_DIR/camera-init.service" \
   || { printf 'FAIL: camera-init.service must not order Before=graphical.target\n' >&2; exit 1; }
 
-echo "PASS: intel-ipu7-camera sleep hook, browser flag scriptlet, WirePlumber refresh, and unit ordering tests"
+# ==============================================================================
+# 5. camera-videosrc-init: relay pipeline per board
+# ==============================================================================
+VIDEOSRC_INIT="$PKG_DIR/camera-videosrc-init"
+PACKAGED_VIDEOSRC=$(set -a; source "$PKG_DIR/v4l2-relayd-ipu7.conf"; printf '%s' "$VIDEOSRC")
+SYSFS="$TEST_ROOT/sys"
+VIDEOSRC_ENV="$TEST_ROOT/videosrc.env"
+
+# A board: its IPU PCI device id, then ACPI ids (INTC*) and V4L2 subdev names.
+board() {
+  local ipu=$1 name i=0
+  shift
+  rm -rf "$SYSFS"
+  mkdir -p "$SYSFS/bus/pci/drivers/intel-ipu7/0000:00:05.0" "$SYSFS/bus/acpi/devices"
+  printf '%s\n' "$ipu" >"$SYSFS/bus/pci/drivers/intel-ipu7/0000:00:05.0/device"
+  for name in "$@"; do
+    if [[ $name == INTC* ]]; then
+      mkdir -p "$SYSFS/bus/acpi/devices/$name:00"
+    else
+      mkdir -p "$SYSFS/class/video4linux/v4l-subdev$i"
+      printf '%s\n' "$name" >"$SYSFS/class/video4linux/v4l-subdev$i/name"
+      i=$((i + 1))
+    fi
+  done
+}
+
+# Prints the override the relay will read, or nothing when none is written.
+videosrc_override() {
+  echo stale >"$VIDEOSRC_ENV"
+  VIDEOSRC=${1:-$PACKAGED_VIDEOSRC} WIDTH=1920 HEIGHT=1080 IPU7_SYSFS="$SYSFS" IPU7_VIDEOSRC_ENV="$VIDEOSRC_ENV" \
+    bash "$VIDEOSRC_INIT"
+  if [[ -e $VIDEOSRC_ENV ]]; then
+    [[ $(<"$VIDEOSRC_ENV") != "stale" ]] || { printf 'FAIL: stale override survived\n' >&2; exit 1; }
+    (set -a; source "$VIDEOSRC_ENV"; printf 'VIDEOSRC=%s\nMATCH=%s\n' "$VIDEOSRC" "${LIBCAMERA_PIPELINES_MATCH_LIST:-}")
+  fi
+}
+
+LIBCAMERA_OVERRIDE=$'VIDEOSRC=libcamerasrc gamma=2.4 contrast=1.25 saturation=1.45 ! video/x-raw,width=1920,height=1080 ! videoconvert ! videorate drop-only=true skip-to-first=true\nMATCH=simple'
+
+# 5a. ThinkPad X1 Carbon Gen 14: IMX471 on Panther Lake goes through libcamera.
+board 0xb05d "Intel IPU7 CSI2 0" "imx471 0-001a"
+assert_eq "Panther Lake IMX471 uses libcamera" "$LIBCAMERA_OVERRIDE" "$(videosrc_override)"
+
+# 5b. Panther Lake XPS: OV08X40 behind CVS stays on icamerasrc, as packaged.
+board 0xb05d INTC10E1 "Intel IPU7 CSI2 0" "Intel CVS" "ov08x40 0-0036"
+assert_eq "Panther Lake OV08X40 unchanged" "" "$(videosrc_override)"
+
+# 5c. Lunar Lake with the CVS bridge drops the rotation, as before.
+board 0x645d INTC10DE "ov08x40 0-0036"
+assert_eq "Lunar Lake OV08X40 drops rotation" \
+  "VIDEOSRC=${PACKAGED_VIDEOSRC/ ! videoflip method=rotate-180/}"$'\nMATCH=' "$(videosrc_override)"
+
+# 5d. IMX471 on Lunar Lake stays on the HAL, which carries its graph there.
+board 0x645d "imx471 0-0010"
+assert_eq "Lunar Lake IMX471 unchanged" "" "$(videosrc_override)"
+
+# 5e. A hand-edited pipeline is kept.
+board 0xb05d "imx471 0-001a"
+assert_eq "edited pipeline kept" "" "$(videosrc_override 'libcamerasrc ! videoconvert')"
+
+# 5f. No IPU bound: nothing to fit.
+board 0xb05d "imx471 0-001a"
+rm -rf "$SYSFS/bus/pci/drivers/intel-ipu7/0000:00:05.0"
+assert_eq "no IPU bound" "" "$(videosrc_override)"
+
+echo "PASS: intel-ipu7-camera sleep hook, browser flag scriptlet, WirePlumber refresh, unit ordering, and relay pipeline tests"
