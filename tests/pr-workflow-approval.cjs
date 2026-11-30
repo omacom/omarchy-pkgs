@@ -1808,6 +1808,8 @@ elif [[ "$1" == "api" && "$*" == *state=closed* ]]; then
   printf '%s' "\${STUB_CLOSED:-[]}" | jq -r "\${*: -1}"
 elif [[ "$1" == "api" ]]; then
   echo "$STUB_PR"
+elif [[ "$1" == "pr" && "$2" == "view" && -n "\${STUB_VIEW:-}" ]]; then
+  printf '%s' "$STUB_VIEW" | jq -r "\${*: -1}"
 elif [[ "$1" == "pr" && "$2" == "view" ]]; then
   printf "%s|%s|%s|%s|%s|%s|%s\n" "$STUB_MERGEABLE" "$STUB_COMMITS" "$STUB_FIRST_OID" "$STUB_TIP_OID" "$STUB_AUTHOR" "$STUB_DATE" "$STUB_CHECKS"
 fi
@@ -1927,6 +1929,30 @@ fi
     writeFileSync(join(work, 'pkgbuilds/demo/PKGBUILD'), 'pkgname=demo\npkgver=2.0\npkgrel=1\n_build=2\n');
     assert.deepEqual(run('auto/sync-upstream-human', { STUB_PR: '43', STUB_MERGEABLE: 'MERGEABLE', STUB_COMMITS: '2', STUB_AUTHOR: 'emirb' }),
       { push: 'true', pr: '43', reason: 'updated' });
+
+    // 7b. In the five-minute lane, a newer update waits for the open PR's build while it can still turn green.
+    const lane = branch => (...rollup) => run(branch, { STUB_PR: '42', STUB_VIEW: JSON.stringify({
+      mergeable: 'MERGEABLE',
+      commits: [{ oid: botOid, authors: [{ login: 'omarchy-pkgs-sync' }], committedDate: recentDate }],
+      statusCheckRollup: rollup,
+    }) });
+    const checks = lane('auto/sync-five-minute-demo');
+    const check = (status, conclusion = '', workflowName = 'Build changed packages') => ({ status, conclusion, workflowName });
+    const updated = { push: 'true', pr: '42', reason: 'updated' };
+    const building = { push: 'false', pr: '42', reason: 'building' };
+    assert.deepEqual(checks(check('COMPLETED', 'SUCCESS'), check('IN_PROGRESS')), building);
+    assert.deepEqual(checks(check('QUEUED')), building);
+    assert.deepEqual(checks(check('COMPLETED', 'SUCCESS'), check('COMPLETED', 'SKIPPED')), updated);
+    assert.deepEqual(checks(check('IN_PROGRESS'), check('COMPLETED', 'FAILURE')), updated);
+    assert.deepEqual(checks(check('IN_PROGRESS'), check('COMPLETED', 'CANCELLED')), updated);
+    // A review bot is no build, and a PR with no checks has none to wait for.
+    assert.deepEqual(checks(check('COMPLETED', 'SUCCESS'), check('IN_PROGRESS', '', '')), updated);
+    assert.deepEqual(checks(), updated);
+    // Other lanes push over a running build.
+    assert.deepEqual(lane('auto/sync-rebuilds-demo')(check('IN_PROGRESS')), updated);
+    // The same files are still unchanged while they build.
+    writeFileSync(join(work, 'pkgbuilds/demo/PKGBUILD'), 'pkgname=demo\npkgver=2.0\npkgrel=1\n_build=1\n');
+    assert.deepEqual(checks(check('IN_PROGRESS')), { push: 'false', pr: '42', reason: 'unchanged' });
 
     // 8. Master recipe fix changes pkgbuilds/demo/PKGBUILD -> diff vs FETCH_HEAD -> push=true (updated)
     writeFileSync(join(work, 'pkgbuilds/demo/PKGBUILD'), 'pkgname=demo\npkgver=2.0\npkgrel=1\n_build=1\ndepends=(gtk4-layer-shell)\n');
