@@ -539,11 +539,11 @@ videosrc_override() {
     bash "$VIDEOSRC_INIT"
   if [[ -e $VIDEOSRC_ENV ]]; then
     [[ $(<"$VIDEOSRC_ENV") != "stale" ]] || { printf 'FAIL: stale override survived\n' >&2; exit 1; }
-    (set -a; source "$VIDEOSRC_ENV"; printf 'VIDEOSRC=%s\nMATCH=%s\n' "$VIDEOSRC" "${LIBCAMERA_PIPELINES_MATCH_LIST:-}")
+    (set -a; source "$VIDEOSRC_ENV"; printf 'VIDEOSRC=%s\nMATCH=%s\nSINK=%s\n' "$VIDEOSRC" "${LIBCAMERA_PIPELINES_MATCH_LIST:-}" "${V4L2SINK_OPTS:-}")
   fi
 }
 
-LIBCAMERA_OVERRIDE=$'VIDEOSRC=libcamerasrc gamma=2.4 contrast=1.25 saturation=1.45 ! video/x-raw,width=1920,height=1080 ! videoconvert ! videorate drop-only=true skip-to-first=true\nMATCH=simple'
+LIBCAMERA_OVERRIDE=$'VIDEOSRC=libcamerasrc gamma=2.4 contrast=1.25 saturation=1.45 ! video/x-raw,width=1920,height=1080 ! videoconvert ! videorate drop-only=true skip-to-first=true\nMATCH=simple\nSINK=sync=false'
 
 # 5a. ThinkPad X1 Carbon Gen 14: IMX471 on Panther Lake goes through libcamera.
 board 0xb05d "Intel IPU7 CSI2 0" "imx471 0-001a"
@@ -556,7 +556,7 @@ assert_eq "Panther Lake OV08X40 unchanged" "" "$(videosrc_override)"
 # 5c. Lunar Lake with the CVS bridge drops the rotation, as before.
 board 0x645d INTC10DE "ov08x40 0-0036"
 assert_eq "Lunar Lake OV08X40 drops rotation" \
-  "VIDEOSRC=${PACKAGED_VIDEOSRC/ ! videoflip method=rotate-180/}"$'\nMATCH=' "$(videosrc_override)"
+  "VIDEOSRC=${PACKAGED_VIDEOSRC/ ! videoflip method=rotate-180/}"$'\nMATCH=\nSINK=' "$(videosrc_override)"
 
 # 5d. IMX471 on Lunar Lake stays on the HAL, which carries its graph there.
 board 0x645d "imx471 0-0010"
@@ -570,5 +570,11 @@ assert_eq "edited pipeline kept" "" "$(videosrc_override 'libcamerasrc ! videoco
 board 0xb05d "imx471 0-001a"
 rm -rf "$SYSFS/bus/pci/drivers/intel-ipu7/0000:00:05.0"
 assert_eq "no IPU bound" "" "$(videosrc_override)"
+
+# 5g. The drop-in's relay command passes V4L2SINK_OPTS to the sink.
+OVERRIDE_CONF="$PKG_DIR/v4l2-relayd-ipu7-override.conf"
+assert_eq "drop-in resets ExecStart" "1" "$(grep -cx 'ExecStart=' "$OVERRIDE_CONF")"
+assert_eq "relay sink takes V4L2SINK_OPTS" "1" \
+  "$(grep -c '^ExecStart=/bin/sh .*v4l2sink name=v4l2sink \$\${V4L2SINK_OPTS} device=' "$OVERRIDE_CONF")"
 
 echo "PASS: intel-ipu7-camera sleep hook, browser flag scriptlet, WirePlumber refresh, unit ordering, and relay pipeline tests"
