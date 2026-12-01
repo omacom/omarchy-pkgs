@@ -1,6 +1,6 @@
-From d1ab45cb5b29f9ea95e02aaa778368be758d9eba Mon Sep 17 00:00:00 2001
+From 6dbd6235798d2f3ce1a2dfb9721f81a2e9f57d93 Mon Sep 17 00:00:00 2001
 From: Birk Skyum <birk.skyum@pm.me>
-Date: Tue, 1 Dec 2026 16:16:36 +0100
+Date: Tue, 1 Dec 2026 17:04:58 +0100
 Subject: [PATCH] platform: arm64: qcom-hamoa-ec: Add SoC Tj reporting, DT
  cooling bind, and Slim 3x mic-mute
 
@@ -28,8 +28,8 @@ Link: https://gitlab.com/openresearchtools/omarchy-slim3x/-/tree/main/stock-fixe
 Signed-off-by: Birk Skyum <birk.skyum@pm.me>
 ---
  drivers/platform/arm64/Kconfig         |   1 +
- drivers/platform/arm64/qcom-hamoa-ec.c | 858 +++++++++++++++++++------
- 2 files changed, 647 insertions(+), 212 deletions(-)
+ drivers/platform/arm64/qcom-hamoa-ec.c | 850 +++++++++++++++++++------
+ 2 files changed, 642 insertions(+), 209 deletions(-)
 
 diff --git a/drivers/platform/arm64/Kconfig b/drivers/platform/arm64/Kconfig
 index e32e01b..8873a3b 100644
@@ -44,7 +44,7 @@ index e32e01b..8873a3b 100644
  	  Say M or Y here to enable the Embedded Controller driver for Qualcomm
  	  Snapdragon-based Hamoa/Glymur reference devices. The driver handles fan
 diff --git a/drivers/platform/arm64/qcom-hamoa-ec.c b/drivers/platform/arm64/qcom-hamoa-ec.c
-index d34afd9..9715270 100644
+index d34afd9..f3d7f99 100644
 --- a/drivers/platform/arm64/qcom-hamoa-ec.c
 +++ b/drivers/platform/arm64/qcom-hamoa-ec.c
 @@ -1,29 +1,41 @@
@@ -117,7 +117,7 @@ index d34afd9..9715270 100644
  	EC_FAN1_STATUS_CHANGE_EVT = 0x30,
  	EC_FAN2_STATUS_CHANGE_EVT,
  	EC_FAN1_SPEED_CHANGE_EVT,
-@@ -50,186 +69,477 @@ enum qcom_ec_sci_events {
+@@ -50,44 +69,116 @@ enum qcom_ec_sci_events {
  	EC_THERMISTOR_1_THRESHOLD_CROSS_EVT,
  	EC_THERMISTOR_2_THRESHOLD_CROSS_EVT,
  	EC_THERMISTOR_3_THRESHOLD_CROSS_EVT,
@@ -244,19 +244,14 @@ index d34afd9..9715270 100644
  	if (ret < 0)
  		return ret;
  	else if (ret == 0 || ret == 0xff)
--		return -EOPNOTSUPP;
--	else if (ret != resp_len)
+@@ -95,150 +186,399 @@ static int qcom_ec_read(struct qcom_ec *ec, u8 cmd, u8 resp_len, u8 *resp)
+ 	else if (ret != resp_len)
  		return -EIO;
  
 -	if (resp[0] != resp_len - 1)
--		return -EINVAL;
-+	/*
-+	 * First byte of the response carries the payload length; make sure it
-+	 * fits within the buffer before consumers read the trailing bytes.
-+	 */
-+	if (resp[0] > resp_len - 1) {
++	if (resp[0] != resp_len - 1) {
 +		dev_err(&ec->client->dev, "Invalid response length: %u\n", resp[0]);
-+		return -EIO;
+ 		return -EINVAL;
 +	}
  
  	return 0;
@@ -419,11 +414,7 @@ index d34afd9..9715270 100644
 +						     2 * sizeof(u32));
 +	if (nproviders <= 0)
 +		return 0;
- 
--	val = i2c_smbus_read_byte_data(ec->client, EC_SCI_EVT_READ_CMD);
--	if (val < 0) {
--		dev_err_ratelimited(dev, "Failed to read EC SCI Event: %d\n", val);
--		return IRQ_HANDLED;
++
 +	total = 0;
 +	for (i = 0; i < nproviders; i++) {
 +		struct of_phandle_args args;
@@ -433,6 +424,61 @@ index d34afd9..9715270 100644
 +
 +		of_node_put(args.np);
 +		total += args.args[0];
++	}
++
++	if (total <= 0)
++		return 0;
++
++	ec->soc_tj_zones = devm_kcalloc(dev, total, sizeof(*ec->soc_tj_zones),
++					GFP_KERNEL);
++	if (!ec->soc_tj_zones)
++		return -ENOMEM;
++
++	for (i = 0; i < nproviders; i++) {
++		struct of_phandle_args args;
++		struct platform_device *sensor_pdev;
++		unsigned int found = 0;
++		u32 id;
++
++		if (of_parse_phandle_with_fixed_args(np, "qcom,tsens", 1, i, &args))
++			return -EINVAL;
+ 
+-	val = i2c_smbus_read_byte_data(ec->client, EC_SCI_EVT_READ_CMD);
+-	if (val < 0) {
+-		dev_err_ratelimited(dev, "Failed to read EC SCI Event: %d\n", val);
+-		return IRQ_HANDLED;
++		sensor_pdev = of_find_device_by_node(args.np);
++		if (!sensor_pdev) {
++			of_node_put(args.np);
++			return -EPROBE_DEFER;
++		}
++
++		for (id = 0; id < args.args[0]; id++) {
++			struct thermal_zone_device *tz;
++
++			tz = qcom_ec_sensor_to_zone(args.np, id);
++			if (IS_ERR(tz))
++				continue;
++
++			ec->soc_tj_zones[ec->num_soc_tj_zones++] = tz;
++			found++;
++		}
++
++		if (args.args[0] > 0 && !found) {
++			put_device(&sensor_pdev->dev);
++			of_node_put(args.np);
++			return -EPROBE_DEFER;
++		}
++
++		if (!device_link_add(dev, &sensor_pdev->dev, DL_FLAG_AUTOREMOVE_CONSUMER)) {
++			dev_err(dev, "Failed to link to sensor %pOF\n", args.np);
++			put_device(&sensor_pdev->dev);
++			of_node_put(args.np);
++			return -ENODEV;
++		}
++
++		put_device(&sensor_pdev->dev);
++		of_node_put(args.np);
  	}
  
 -	switch (val) {
@@ -469,57 +515,6 @@ index d34afd9..9715270 100644
 -	default:
 -		dev_notice_ratelimited(dev, "Unknown EC event: %d\n", val);
 -		break;
-+	if (total <= 0)
-+		return 0;
-+
-+	ec->soc_tj_zones = devm_kcalloc(dev, total, sizeof(*ec->soc_tj_zones),
-+					GFP_KERNEL);
-+	if (!ec->soc_tj_zones)
-+		return -ENOMEM;
-+
-+	for (i = 0; i < nproviders; i++) {
-+		struct of_phandle_args args;
-+		struct platform_device *sensor_pdev;
-+		unsigned int found = 0;
-+		u32 id;
-+
-+		if (of_parse_phandle_with_fixed_args(np, "qcom,tsens", 1, i, &args))
-+			return -EINVAL;
-+
-+		sensor_pdev = of_find_device_by_node(args.np);
-+		if (!sensor_pdev) {
-+			of_node_put(args.np);
-+			return -EPROBE_DEFER;
-+		}
-+
-+		for (id = 0; id < args.args[0]; id++) {
-+			struct thermal_zone_device *tz;
-+
-+			tz = qcom_ec_sensor_to_zone(args.np, id);
-+			if (IS_ERR(tz))
-+				continue;
-+
-+			ec->soc_tj_zones[ec->num_soc_tj_zones++] = tz;
-+			found++;
-+		}
-+
-+		if (args.args[0] > 0 && !found) {
-+			put_device(&sensor_pdev->dev);
-+			of_node_put(args.np);
-+			return -EPROBE_DEFER;
-+		}
-+
-+		if (!device_link_add(dev, &sensor_pdev->dev, DL_FLAG_AUTOREMOVE_CONSUMER)) {
-+			dev_err(dev, "Failed to link to sensor %pOF\n", args.np);
-+			put_device(&sensor_pdev->dev);
-+			of_node_put(args.np);
-+			return -ENODEV;
-+		}
-+
-+		put_device(&sensor_pdev->dev);
-+		of_node_put(args.np);
-+	}
-+
 +	return 0;
 +}
 +
@@ -539,8 +534,8 @@ index d34afd9..9715270 100644
 +
 +		total += zone_temp;
 +		valid++;
-+	}
-+
+ 	}
+ 
 +	if (!valid)
 +		return 0;
 +
@@ -684,7 +679,7 @@ index d34afd9..9715270 100644
 +			dev_notice_ratelimited(dev, "Unknown EC event: %d\n", val);
 +			break;
 +		}
- 	}
++	}
 +}
 +
 +static irqreturn_t qcom_ec_irq(int irq, void *data)
@@ -692,10 +687,10 @@ index d34afd9..9715270 100644
 +	struct qcom_ec *ec = data;
 +
 +	qcom_ec_drain_sci_events(ec, true);
- 
++
  	return IRQ_HANDLED;
  }
-@@ -237,8 +547,40 @@ static irqreturn_t qcom_ec_irq(int irq, void *data)
+ 
  static int qcom_ec_sci_evt_control(struct device *dev, bool enable)
  {
  	struct i2c_client *client = to_i2c_client(dev);
@@ -705,11 +700,11 @@ index d34afd9..9715270 100644
 +	mutex_lock(&ec->io_lock);
 +	ret = qcom_ec_smbus_write_byte(ec, EC_SCI_EVT_CONTROL_CMD, enable ? 1 : 0);
 +	mutex_unlock(&ec->io_lock);
- 
--	return i2c_smbus_write_byte_data(client, EC_SCI_EVT_CONTROL_CMD, enable ? 1 : 0);
++
 +	return ret;
 +}
-+
+ 
+-	return i2c_smbus_write_byte_data(client, EC_SCI_EVT_CONTROL_CMD, enable ? 1 : 0);
 +static void qcom_ec_sci_evt_disable_action(void *data)
 +{
 +	struct device *dev = data;
@@ -737,7 +732,7 @@ index d34afd9..9715270 100644
  }
  
  static int qcom_ec_fan_get_max_state(struct thermal_cooling_device *cdev, unsigned long *state)
-@@ -251,75 +593,58 @@ static int qcom_ec_fan_get_max_state(struct thermal_cooling_device *cdev, unsign
+@@ -251,75 +591,58 @@ static int qcom_ec_fan_get_max_state(struct thermal_cooling_device *cdev, unsign
  static int qcom_ec_fan_get_cur_state(struct thermal_cooling_device *cdev, unsigned long *state)
  {
  	struct qcom_ec_cooling_dev *ec_cdev = cdev->devdata;
@@ -848,7 +843,7 @@ index d34afd9..9715270 100644
  }
  
  static const struct thermal_cooling_device_ops qcom_ec_thermal_ops = {
-@@ -328,33 +653,120 @@ static const struct thermal_cooling_device_ops qcom_ec_thermal_ops = {
+@@ -328,33 +651,120 @@ static const struct thermal_cooling_device_ops qcom_ec_thermal_ops = {
  	.set_cur_state = qcom_ec_fan_set_cur_state,
  };
  
@@ -974,7 +969,7 @@ index d34afd9..9715270 100644
  static int qcom_ec_probe(struct i2c_client *client)
  {
  	struct device *dev = &client->dev;
-@@ -362,103 +774,125 @@ static int qcom_ec_probe(struct i2c_client *client)
+@@ -362,103 +772,125 @@ static int qcom_ec_probe(struct i2c_client *client)
  	unsigned int i;
  	int ret;
  
