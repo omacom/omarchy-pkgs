@@ -67,8 +67,8 @@ if [[ \${1:-} == hashsum && -n \${STRIP_LSF_HASH:-} ]]; then
   printf '%32s  %s\n' '' "\$(basename "\${3:-}")"
   exit 0
 fi
-if [[ \${1:-} == copy && -n \${INJECT_SRC:-} && " \$* " == *"\${INJECT_MATCH:-}"* ]]; then
-  cp "\$INJECT_SRC" "\$INJECT_DST"
+if [[ \${1:-} == copy && -n \${INJECT_DST:-} && " \$* " == *"\${INJECT_MATCH:-}"* ]]; then
+  python3 -c 'import sys; b=bytearray(open(sys.argv[1],"rb").read()); b[-1]^=1; open(sys.argv[2],"wb").write(b)' "\$2/\$(basename "\$INJECT_DST")" "\$INJECT_DST"
 fi
 if [[ (\${1:-} == copy || \${1:-} == copyto) && -n \${FAIL_COPY_RC:-} && " \$* " == *"\${FAIL_COPY_MATCH:-}"* ]]; then
   echo "simulated rclone \${1} failure (rc=\$FAIL_COPY_RC)" >&2
@@ -295,12 +295,9 @@ grep -q 'does not verify' "$T/out" \
 # A same-size sidecar appearing after the initial listing with different bytes
 # must fail the checksum check before any metadata upload is attempted.
 rm "$a2_sig"
-GNUPGHOME="$T/g" gpg --batch --yes --pinentry-mode loopback --passphrase "" \
-  --detach-sign --no-armor -o "$T/a2.sig.same-size" "$A2"
-python3 -c 'import sys; p=sys.argv[1]; b=bytearray(open(p,"rb").read()); b[-1]^=1; open(p,"wb").write(b)' "$T/a2.sig.same-size"
 db_sum_before=$(sha256sum "$REMOTE/edge/x86_64/omarchy.db.tar.zst")
 : > "$T/rclone.log"
-PATH="$FAKEBIN:$PATH" LOG_RCLONE="$T/rclone.log" INJECT_MATCH="*.pkg.tar.*.sig" INJECT_SRC="$T/a2.sig.same-size" INJECT_DST="$a2_sig" pub "$A2" \
+PATH="$FAKEBIN:$PATH" LOG_RCLONE="$T/rclone.log" INJECT_MATCH="*.pkg.tar.*.sig" INJECT_DST="$a2_sig" pub "$A2" \
   && fail "concurrent sidecar with different bytes should fail closed" || true
 grep -q 'Remote checksum mismatch' "$T/out" \
   && ! grep -q '^copyto ' "$T/rclone.log" \
@@ -333,10 +330,8 @@ A3=$(mkpkg alpha 3 any); D1=$(mkpkg delta 1 any)
 # A same-size different-byte package appearing after initial listing must fail
 # the checksum check before any metadata upload is attempted.
 db_sum_before=$(sha256sum "$REMOTE/edge/x86_64/omarchy.db.tar.zst")
-cp "$D1" "$T/d1.same-size"
-python3 -c 'import sys; p=sys.argv[1]; b=bytearray(open(p,"rb").read()); b[-1]^=1; open(p,"wb").write(b)' "$T/d1.same-size"
 : > "$T/rclone.log"
-PATH="$FAKEBIN:$PATH" LOG_RCLONE="$T/rclone.log" INJECT_MATCH="- *.sig" INJECT_SRC="$T/d1.same-size" INJECT_DST="$REMOTE/edge/x86_64/$(basename "$D1")" pub "$D1" \
+PATH="$FAKEBIN:$PATH" LOG_RCLONE="$T/rclone.log" INJECT_MATCH="- *.sig" INJECT_DST="$REMOTE/edge/x86_64/$(basename "$D1")" pub "$D1" \
   && fail "concurrent package collision should fail closed" || true
 rm -f "$REMOTE/edge/x86_64/$(basename "$D1")" "$REMOTE/edge/x86_64/$(basename "$D1").sig"
 grep -q 'Remote checksum mismatch' "$T/out" \
@@ -346,7 +341,7 @@ grep -q 'Remote checksum mismatch' "$T/out" \
 
 # When remote lsf omits MD5 (e.g. S3 multipart upload), streaming fallback still catches mismatch.
 : > "$T/rclone.log"
-PATH="$FAKEBIN:$PATH" LOG_RCLONE="$T/rclone.log" STRIP_LSF_HASH=1 INJECT_MATCH="- *.sig" INJECT_SRC="$T/d1.same-size" INJECT_DST="$REMOTE/edge/x86_64/$(basename "$D1")" pub "$D1" \
+PATH="$FAKEBIN:$PATH" LOG_RCLONE="$T/rclone.log" STRIP_LSF_HASH=1 INJECT_MATCH="- *.sig" INJECT_DST="$REMOTE/edge/x86_64/$(basename "$D1")" pub "$D1" \
   && fail "empty-hash fallback should still catch package mismatch" || true
 rm -f "$REMOTE/edge/x86_64/$(basename "$D1")" "$REMOTE/edge/x86_64/$(basename "$D1").sig"
 grep -q 'Remote checksum mismatch' "$T/out" && grep -q '^cat ' "$T/rclone.log" \

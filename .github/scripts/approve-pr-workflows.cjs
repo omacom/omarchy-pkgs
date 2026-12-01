@@ -14,7 +14,8 @@ async function approve({ github, context, core, vouchStatus,
   }
 
   const expected = pullRequest;
-  if (vouchStatus === 'unknown' && ['synchronize', 'reopened'].includes(action)) {
+  if (vouchStatus === 'unknown' && (['synchronize', 'reopened'].includes(action) ||
+      (action === 'labeled' && context.payload.label?.name !== 'build-approved'))) {
     core.info(`Skipping workflow approval on ${action} for PR #${expected.number} (unknown).`);
     return;
   }
@@ -101,25 +102,22 @@ async function resetBuildApproval({ github, context, core, vouchStatus }) {
     return;
   }
   const eventTime = Date.parse(pr.updated_at);
-  if (vouchStatus !== 'denounced' && Number.isFinite(eventTime)) {
+  if (vouchStatus === 'unknown' && Number.isFinite(eventTime)) {
     try {
+      const events = await github.paginate(github.rest.issues.listEvents, {
+        ...context.repo, issue_number: pr.number, per_page: 100,
+      });
       let sawReopened = false;
       let fresh = false;
-      for (let page = 1; ; page++) {
-        const { data: events } = await github.rest.issues.listEvents({
-          ...context.repo, issue_number: pr.number, per_page: 100, page,
-        });
-        for (const e of events) {
-          const at = Date.parse(e.created_at);
-          if (context.payload.action === 'reopened' && e.event === 'reopened' && at >= eventTime) {
-            sawReopened = true;
-            fresh = false;
-          } else if (e.event === 'labeled' && e.label?.name === 'build-approved' &&
-            (at > eventTime || (sawReopened && at >= eventTime))) {
-            fresh = true;
-          }
+      for (const e of events) {
+        const at = Date.parse(e.created_at);
+        if (context.payload.action === 'reopened' && e.event === 'reopened' && at >= eventTime) {
+          sawReopened = true;
+          fresh = false;
+        } else if (e.event === 'labeled' && e.label?.name === 'build-approved' &&
+          (at > eventTime || (sawReopened && at >= eventTime))) {
+          fresh = true;
         }
-        if (events.length < 100) break;
       }
       if (fresh) {
         core.info(`build-approved was reapplied after ${context.payload.action} on #${pr.number}; keeping.`);
