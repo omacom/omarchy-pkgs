@@ -24,7 +24,13 @@ import tarfile
 import tempfile
 from pathlib import Path
 
-TARGET_RE = re.compile(r"^usr/lib/modules/[^/]+/vmlinuz$")
+EFI_SIGN_TARGETS: dict[str, re.Pattern[str]] = {
+    "linux-omarchy": re.compile(r"^usr/lib/modules/[^/]+/vmlinuz$"),
+    "systemd-boot-omarchy-signed": re.compile(
+        r"^usr/lib/systemd/boot/efi/systemd-bootx64\.efi\.signed$"
+    ),
+}
+TARGET_RE = re.compile("|".join(f"(?:{pat.pattern})" for pat in EFI_SIGN_TARGETS.values()))
 SIZE_LINE_RE = re.compile(r"^size = ([0-9]+)$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 MD5_RE = re.compile(r"^[0-9a-f]{32}$")
@@ -391,7 +397,7 @@ def cmd_attach(args: argparse.Namespace) -> None:
     sig_dir = Path(args.sig_dir)
     cert = Path(args.cert)
 
-    # Pass 1: extract target vmlinuz, .PKGINFO, .MTREE and validate uniqueness.
+    # Pass 1: extract target EFI binary, .PKGINFO, .MTREE and validate uniqueness.
     target_name: str | None = None
     raw_pe: bytes | None = None
     raw_pkginfo: bytes | None = None
@@ -413,10 +419,11 @@ def cmd_attach(args: argparse.Namespace) -> None:
                 target_name = m.name
                 raw_pe = rtf.extractfile(m).read()
 
-    if target_name is None or raw_pe is None:
-        raise VerifyError("no usr/lib/modules/*/vmlinuz found in package")
     if raw_pkginfo is None or raw_mtree is None:
         raise VerifyError("package is missing .PKGINFO or .MTREE")
+    if target_name is None or raw_pe is None:
+        raise VerifyError("no supported EFI target found in package")
+    validate_target_for_pkginfo(raw_pkginfo, target_name, raw_pkg.name)
 
     _, _, raw_cert_off, raw_cert_size = parse_pe64_layout(raw_pe)
     if raw_cert_off != 0 or raw_cert_size != 0:
@@ -429,7 +436,7 @@ def cmd_attach(args: argparse.Namespace) -> None:
 
     # Attach detached DER PKCS#7 signature using battle-tested sbattach --attach.
     with tempfile.TemporaryDirectory(prefix="efi-attach-") as td:
-        efi_path = Path(td) / "vmlinuz"
+        efi_path = Path(td) / "target.efi"
         efi_path.write_bytes(raw_pe)
         res = subprocess.run(
             ["sbattach", "--attach", str(sig_path), str(efi_path)],
@@ -538,10 +545,11 @@ def cmd_verify(args: argparse.Namespace) -> None:
                     if not rc:
                         break
 
-    if target_name is None or raw_pe is None or signed_pe is None:
-        raise VerifyError("no usr/lib/modules/*/vmlinuz found in package")
     if raw_pkginfo is None or signed_pkginfo is None or raw_mtree is None or signed_mtree is None:
         raise VerifyError("package is missing .PKGINFO or .MTREE")
+    if target_name is None or raw_pe is None or signed_pe is None:
+        raise VerifyError("no supported EFI target found in package")
+    validate_target_for_pkginfo(raw_pkginfo, target_name, raw_pkg.name)
 
     check_pe_signature_only_diff(raw_pe, signed_pe)
     verify_sbverify(signed_pe, cert)
@@ -567,20 +575,11 @@ def cmd_verify(args: argparse.Namespace) -> None:
         raise VerifyError(".MTREE differs from expected hash/size update")
 
 
-def read_pkginfo_fields(path: Path) -> tuple[str, str]:
-    pkginfo_bytes: bytes | None = None
-    with zstd_tar_read(path, verify_complete=True) as (_, rtf):
-        for m in rtf:
-            if m.name == ".PKGINFO" and m.isreg():
-                if pkginfo_bytes is not None:
-                    raise VerifyError(f"duplicate .PKGINFO in {path.name}")
-                pkginfo_bytes = rtf.extractfile(m).read()
-    if pkginfo_bytes is None:
-        raise VerifyError(f"no .PKGINFO found in {path.name}")
+def parse_pkginfo_fields(pkginfo_bytes: bytes, label: str) -> tuple[str, str]:
     try:
         text = pkginfo_bytes.decode("utf-8")
     except UnicodeDecodeError as exc:
-        raise VerifyError(f"invalid UTF-8 in .PKGINFO of {path.name}: {exc}") from exc
+        raise VerifyError(f"invalid UTF-8 in .PKGINFO of {label}: {exc}") from exc
 
     pkgnames: list[str] = []
     arches: list[str] = []
@@ -595,27 +594,63 @@ def read_pkginfo_fields(path: Path) -> tuple[str, str]:
         elif key == "arch":
             arches.append(val)
     if len(pkgnames) != 1 or not pkgnames[0]:
-        raise VerifyError(f"invalid pkgname field in .PKGINFO of {path.name}")
+        raise VerifyError(f"invalid pkgname field in .PKGINFO of {label}")
     if len(arches) != 1 or not arches[0]:
-        raise VerifyError(f"invalid arch field in .PKGINFO of {path.name}")
+        raise VerifyError(f"invalid arch field in .PKGINFO of {label}")
     return pkgnames[0], arches[0]
+
+
+def validate_target_for_pkginfo(pkginfo_bytes: bytes, target_name: str, label: str) -> None:
+    pkgname, arch = parse_pkginfo_fields(pkginfo_bytes, label)
+    if arch != "x86_64":
+        raise VerifyError(f"unsupported package arch {arch!r} in {label} (expected x86_64)")
+    expected_re = EFI_SIGN_TARGETS.get(pkgname)
+    if expected_re is None:
+        raise VerifyError(f"unsupported EFI-signed package {pkgname!r} in {label}")
+    if not expected_re.match(target_name):
+        raise VerifyError(f"unexpected EFI target {target_name!r} for package {pkgname!r}")
+
+
+def read_pkginfo_fields(path: Path) -> tuple[str, str]:
+    pkginfo_bytes: bytes | None = None
+    with zstd_tar_read(path, verify_complete=True) as (_, rtf):
+        for m in rtf:
+            if m.name == ".PKGINFO" and m.isreg():
+                if pkginfo_bytes is not None:
+                    raise VerifyError(f"duplicate .PKGINFO in {path.name}")
+                pkginfo_bytes = rtf.extractfile(m).read()
+    if pkginfo_bytes is None:
+        raise VerifyError(f"no .PKGINFO found in {path.name}")
+    return parse_pkginfo_fields(pkginfo_bytes, path.name)
 
 
 def cmd_find_targets(args: argparse.Namespace) -> None:
     root = Path(args.directory)
     if not root.is_dir():
         raise VerifyError(f"target directory does not exist: {root}")
+    required = set(args.require or ())
+    unknown = required - EFI_SIGN_TARGETS.keys()
+    if unknown:
+        raise VerifyError(f"unsupported EFI-signed package(s): {', '.join(sorted(unknown))}")
+    found_pkgs: set[str] = set()
+    matches: list[tuple[str, Path]] = []
     for path in sorted(root.glob("*.pkg.tar.zst")):
         pkgname, arch = read_pkginfo_fields(path)
-        if pkgname == "linux-omarchy" and arch == "x86_64":
-            print(path)
+        if pkgname in EFI_SIGN_TARGETS and arch == "x86_64":
+            found_pkgs.add(pkgname)
+            matches.append((pkgname, path))
+    missing = sorted(required - found_pkgs)
+    if missing:
+        raise VerifyError(f"missing required EFI-signed package(s): {', '.join(missing)}")
+    for pkgname, path in matches:
+        print(f"{pkgname}\t{path}" if args.with_pkgname else str(path))
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Attach and verify detached EFI signatures in Arch packages.")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_attach = sub.add_parser("attach", help="Attach detached .sig to vmlinuz inside a .pkg.tar.zst")
+    p_attach = sub.add_parser("attach", help="Attach detached .sig to EFI target inside a .pkg.tar.zst")
     p_attach.add_argument("--sig-dir", required=True, help="Directory containing <sha256>.sig files")
     p_attach.add_argument("--cert", required=True, help="Root CA PEM certificate for sbverify")
     p_attach.add_argument("raw_pkg", help="Input unsigned .pkg.tar.zst")
@@ -628,7 +663,18 @@ def main(argv: list[str] | None = None) -> int:
     p_verify.add_argument("signed_pkg", help="Signed .pkg.tar.zst to verify")
     p_verify.set_defaults(func=cmd_verify)
 
-    p_find = sub.add_parser("find-targets", help="Print x86_64 linux-omarchy packages in a directory")
+    p_find = sub.add_parser("find-targets", help="Print x86_64 EFI-signed packages in a directory")
+    p_find.add_argument(
+        "--require",
+        action="append",
+        dest="require",
+        help="Fail unless at least one x86_64 archive for this pkgname is found (repeatable)",
+    )
+    p_find.add_argument(
+        "--with-pkgname",
+        action="store_true",
+        help="Prefix each output line with <pkgname>\\t",
+    )
     p_find.add_argument("directory", help="Directory containing .pkg.tar.zst files")
     p_find.set_defaults(func=cmd_find_targets)
 
