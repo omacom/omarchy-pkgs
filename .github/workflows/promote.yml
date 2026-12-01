@@ -14,6 +14,20 @@ name: Promote channel
 # database, and published with bin/publish-artifact, so a filename keeps one
 # set of bytes in every channel.
 #
+# A promotion copies files built against edge's Arch packages into a channel
+# whose Arch snapshot can be weeks older. Before anything publishes, dry run
+# included, bin/check-promotion installs every package the plan moves on the
+# destination as the promotion would leave it, and refuses the run when a
+# binary needs a library or symbol version that the destination lacks and
+# the source or edge has (`ldd -r`). Each architecture is checked natively in
+# parallel (without secrets). A publishing run holds the publish lock from its
+# plan to its last write, so no other publish moves a channel under the checks.
+# A dry run does not take that lock. The publishing job still verifies that both
+# architectures plan the exact checked files (`--expect`), which covers a rerun
+# of it alone, after the lock was let go. linux-omarchy-headers 7.2.15-4 reached
+# stable on 2026-11-23 with a sign-file that needed OpenSSL 4's libcrypto.so.4,
+# while stable had OpenSSL 3.6.5, so DKMS left every module unsigned.
+#
 # Every run writes its plan to the step summary and keeps the full record as
 # an artifact. A run that publishes appends it to the publish log
 # (https://pkgs.omarchy.org/publish-log.jsonl) with "kind": "promote".
@@ -35,19 +49,27 @@ on:
         type: boolean
         default: false
 
+permissions:
+  contents: read
+
+# The publish job's group: one writer per channel database at a time, held for
+# the whole run. queue: max, as there: a waiting run is queued, not replaced.
+# A dry run writes nothing, so it waits for no publish and holds none up.
+concurrency:
+  group: ${{ github.event.inputs.dry_run == 'true' && format('promote-dry-run-{0}', github.run_id) || 'publish' }}
+  cancel-in-progress: false
+  queue: max
+
 jobs:
-  promote:
+  plan:
     runs-on: ubuntu-latest
     environment: publish
-    # A first promotion into a sparse channel moves gigabytes.
-    timeout-minutes: 180
-    # The publish job's group: one writer per channel database at a time,
-    # and the plan is made inside the lock so nothing moves under it.
-    # queue: max, as there: a waiting job is queued, not replaced.
-    concurrency:
-      group: publish
-      cancel-in-progress: false
-      queue: max
+    timeout-minutes: 30
+    outputs:
+      inputs_ok: ${{ steps.inputs.outcome == 'success' && 'true' || 'false' }}
+      from: ${{ steps.inputs.outputs.from }}
+      to: ${{ steps.inputs.outputs.to }}
+      proof_run: ${{ steps.plan.outputs.proof_run }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -65,17 +87,183 @@ jobs:
           "rc -> stable") echo "from=rc" >> "$GITHUB_OUTPUT"; echo "to=stable" >> "$GITHUB_OUTPUT" ;;
           *) echo "::error::Unknown direction: $DIRECTION"; exit 1 ;;
           esac
-          for p in $PACKAGES; do
-            [[ $p =~ ^[a-z0-9@._+-]+$ ]] || { echo "::error::Not a package name: $p"; exit 1; }
+          [[ "$PACKAGES" != *$'\n'* && "$PACKAGES" != *$'\r'* ]] || { echo "::error::Packages must be a single space-separated line"; exit 1; }
+          # Literal spaces only, matching the workflow input and Write the record's split(" ").
+          IFS=' ' read -r -a packages <<< "$PACKAGES"
+          for p in "${packages[@]}"; do
+            # A leading - would reach promote-channel as an option.
+            [[ $p =~ ^[a-z0-9@._+][a-z0-9@._+-]*$ ]] || { echo "::error::Not a package name: $p"; exit 1; }
           done
 
-      - name: Promote
-        id: promote
+      - name: Plan promotion
+        id: plan
         env:
           FROM: ${{ steps.inputs.outputs.from }}
           TO: ${{ steps.inputs.outputs.to }}
           PACKAGES: ${{ github.event.inputs.packages }}
+          RCLONE_CONFIG_R2_TYPE: s3
+          RCLONE_CONFIG_R2_PROVIDER: Cloudflare
+          RCLONE_CONFIG_R2_NO_CHECK_BUCKET: "true"
+          RCLONE_CONFIG_R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          RCLONE_CONFIG_R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          RCLONE_CONFIG_R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          OMARCHY_PUBLISH_PREFIX: ${{ vars.OMARCHY_PUBLISH_PREFIX }}
+        run: |
+          set -euo pipefail
+          if [[ -n ${OMARCHY_PUBLISH_PREFIX:-} ]]; then
+            echo "proof_run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "proof_run=false" >> "$GITHUB_OUTPUT"
+          fi
+          mkdir -p "$RUNNER_TEMP/promote"
+          plan=$RUNNER_TEMP/promote/plan.jsonl
+          : > "$plan"
+          # The builder image runs as its own unprivileged user, which does
+          # not own the runner's files; let it append to the plan.
+          chmod 0777 "$RUNNER_TEMP/promote"
+          chmod 0666 "$plan"
+          builder=ghcr.io/omacom/omarchy-pkg-builder:$(bin/builder-image key --arch x86_64 --mirror edge)
+          docker pull --quiet "$builder" || docker buildx build --load -t "$builder" --build-arg MIRROR=edge build
+          prefix=${OMARCHY_PUBLISH_PREFIX:-}
+          prefix=${prefix#/}
+          prefix=${prefix%/}
+          IFS=' ' read -r -a packages <<< "$PACKAGES"
+          for arch in x86_64 aarch64; do
+            docker run --rm \
+              -e OMARCHY_PUBLISH_PREFIX \
+              -e RCLONE_CONFIG_R2_TYPE -e RCLONE_CONFIG_R2_PROVIDER -e RCLONE_CONFIG_R2_ENDPOINT -e RCLONE_CONFIG_R2_NO_CHECK_BUCKET \
+              -e RCLONE_CONFIG_R2_ACCESS_KEY_ID -e RCLONE_CONFIG_R2_SECRET_ACCESS_KEY \
+              -v "$PWD:/w:ro" -v "$RUNNER_TEMP/promote:/out" -w /w "$builder" \
+              bin/promote-channel --remote R2:omarchy-pkgs --from "$FROM" --to "$TO" --arch "$arch" \
+                --record /out/plan.jsonl --dry-run "${packages[@]}"
+            # Snapshot the destination database checked against so promote can
+            # refuse if another writer changed any library in $TO during check.
+            db_hash=$(docker run --rm \
+              -e RCLONE_CONFIG_R2_TYPE -e RCLONE_CONFIG_R2_PROVIDER -e RCLONE_CONFIG_R2_ENDPOINT -e RCLONE_CONFIG_R2_NO_CHECK_BUCKET \
+              -e RCLONE_CONFIG_R2_ACCESS_KEY_ID -e RCLONE_CONFIG_R2_SECRET_ACCESS_KEY \
+              "$builder" bash -euo pipefail -c 'rclone cat "$1" --s3-no-head | sha256sum | awk "{print \$1}"' _ \
+              "R2:omarchy-pkgs/${prefix:+$prefix/}$TO/$arch/omarchy.db.tar.zst")
+            [[ -n $db_hash ]] || { echo "::error::Could not hash destination database for $TO/$arch"; exit 1; }
+            printf '%s\n' "$db_hash" > "$RUNNER_TEMP/promote/dest-db-$arch.sha256"
+          done
+          for arch in x86_64 aarch64; do
+            dir=$RUNNER_TEMP/promote/check-$arch
+            jq -r --arg a "$arch" 'select(.type == "plan" and .arch == $a and .action == "promote") | [.base, .name, .file] | @tsv' "$plan" > "$dir.plan"
+            # The publishing job must move exactly these files.
+            cut -f3 "$dir.plan" > "$RUNNER_TEMP/promote/expect-$arch.list"
+          done
+
+      - name: Upload plan
+        if: ${{ always() && !cancelled() && steps.inputs.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: promote-plan-${{ github.run_id }}
+          path: ${{ runner.temp }}/promote
+          retention-days: 1
+          overwrite: true
+          if-no-files-found: ignore
+
+  check:
+    needs: plan
+    if: ${{ needs.plan.result == 'success' && needs.plan.outputs.proof_run != 'true' }}
+    name: Check links (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+            platform: linux/amd64
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            platform: linux/arm64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: promote-plan-${{ github.run_id }}
+          path: ${{ runner.temp }}/promote
+
+      - name: Check promoted packages
+        env:
+          ARCH: ${{ matrix.arch }}
+          PLATFORM: ${{ matrix.platform }}
+          FROM: ${{ needs.plan.outputs.from }}
+          TO: ${{ needs.plan.outputs.to }}
+          CHECK_PROMOTION_JOBS: "4"
+        run: |
+          set -euo pipefail
+          plan=$RUNNER_TEMP/promote/check-$ARCH.plan
+          if [[ ! -s $plan ]]; then
+            echo "==> No $ARCH packages to promote; skipping link check"
+            exit 0
+          fi
+          builder=ghcr.io/omacom/omarchy-pkg-builder:$(bin/builder-image key --arch "$ARCH" --mirror edge)
+          docker pull --quiet --platform "$PLATFORM" "$builder" ||
+            docker buildx build --load --platform "$PLATFORM" -t "$builder" --build-arg MIRROR=edge build
+          docker tag "$builder" "omarchy-pkg-builder:latest-$ARCH-edge"
+          log=$RUNNER_TEMP/promote/check-$ARCH.log
+          mkdir -p "$RUNNER_TEMP/links"
+          status=0
+          CONTAINER_ENGINE=docker bin/check-promotion --arch "$ARCH" --from "$FROM" --to "$TO" "$plan" 2>&1 | tee "$log" || status=1
+          result=pass
+          (( status )) && result=refused
+          # The problems bin/check-promotion names, one "  path: detail" per line.
+          jq -nc --arg arch "$ARCH" --arg result "$result" --rawfile log "$log" \
+            '{type: "links", arch: $arch, result: $result, problems: [$log | split("\n")[] | select(test("^  [^ ]")) | ltrimstr("  ")]}' > "$RUNNER_TEMP/links/links-$ARCH.json"
+          exit "$status"
+
+      - name: Upload link check result
+        if: ${{ always() && !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: promote-links-${{ github.run_id }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/links/links-${{ matrix.arch }}.json
+          retention-days: 1
+          overwrite: true
+          if-no-files-found: ignore
+
+  promote:
+    needs: [plan, check]
+    if: ${{ always() && !cancelled() && needs.plan.outputs.inputs_ok == 'true' }}
+    runs-on: ubuntu-latest
+    environment: publish
+    # A first promotion into a sparse channel moves gigabytes.
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: promote-plan-${{ github.run_id }}
+          path: ${{ runner.temp }}/promote
+
+      - name: Download link check results
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: promote-links-${{ github.run_id }}-*
+          path: ${{ runner.temp }}/promote/links
+          merge-multiple: true
+
+      - name: Promote
+        id: promote
+        env:
+          FROM: ${{ needs.plan.outputs.from }}
+          TO: ${{ needs.plan.outputs.to }}
+          PACKAGES: ${{ github.event.inputs.packages }}
           DRY_RUN: ${{ github.event.inputs.dry_run }}
+          PLAN_RESULT: ${{ needs.plan.result }}
+          CHECK_RESULT: ${{ needs.check.result }}
+          PROOF_RUN: ${{ needs.plan.outputs.proof_run }}
           GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
           RCLONE_CONFIG_R2_TYPE: s3
@@ -87,43 +275,89 @@ jobs:
           OMARCHY_PUBLISH_PREFIX: ${{ vars.OMARCHY_PUBLISH_PREFIX }}
         run: |
           set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/promote"
+          plan=$RUNNER_TEMP/promote/plan.jsonl
+          touch "$plan"
+          : > "$RUNNER_TEMP/promote/record.jsonl"
+          chmod 0777 "$RUNNER_TEMP/promote"
+          chmod 0666 "$RUNNER_TEMP/promote/record.jsonl"
+          for arch in x86_64 aarch64; do
+            links=$RUNNER_TEMP/promote/links/links-$arch.json
+            [[ -f $links ]] || continue
+            cat "$links" >> "$plan"
+          done
+          if [[ $PLAN_RESULT != success ]]; then
+            cat "$plan" >> "$RUNNER_TEMP/promote/record.jsonl"
+            exit 1
+          fi
+          if [[ $PROOF_RUN == true ]]; then
+            echo "::notice::Proof run under ${OMARCHY_PUBLISH_PREFIX:-}: no link check"
+          fi
+          if [[ $CHECK_RESULT != success && ! ( $CHECK_RESULT == skipped && $PROOF_RUN == true ) ]]; then
+            cat "$plan" >> "$RUNNER_TEMP/promote/record.jsonl"
+            exit 1
+          fi
+          if [[ $DRY_RUN == true ]]; then
+            cat "$plan" >> "$RUNNER_TEMP/promote/record.jsonl"
+            exit 0
+          fi
+          grep '"type":"links"' "$plan" >> "$RUNNER_TEMP/promote/record.jsonl" || true
           # repo-add, gpg, bsdtar and vercmp are Arch tools: run in the tested
           # builder image, as the publish job does.
           builder=ghcr.io/omacom/omarchy-pkg-builder:$(bin/builder-image key --arch x86_64 --mirror edge)
-          # A change to build/ runs before builder-images.yml has published an
-          # image under its new key; build that image here instead.
           docker pull --quiet "$builder" || docker buildx build --load -t "$builder" --build-arg MIRROR=edge build
-          mkdir -p "$RUNNER_TEMP/promote"
-          : > "$RUNNER_TEMP/promote/record.jsonl"
-          # The builder image runs as its own unprivileged user, which does
-          # not own the runner's files; let it append to the record.
-          chmod 0777 "$RUNNER_TEMP/promote"
-          chmod 0666 "$RUNNER_TEMP/promote/record.jsonl"
-          flags=()
-          [[ $DRY_RUN == true ]] && flags+=(--dry-run)
+          IFS=' ' read -r -a packages <<< "$PACKAGES"
           run() { # run <arch> <record> [flags...]
             local arch=$1 record=$2; shift 2
-            # shellcheck disable=SC2086 # $PACKAGES is a space-separated list of names
             docker run --rm \
               -e GPG_PRIVATE_KEY -e GPG_PASSPHRASE -e OMARCHY_PUBLISH_PREFIX \
               -e RCLONE_CONFIG_R2_TYPE -e RCLONE_CONFIG_R2_PROVIDER -e RCLONE_CONFIG_R2_ENDPOINT -e RCLONE_CONFIG_R2_NO_CHECK_BUCKET \
               -e RCLONE_CONFIG_R2_ACCESS_KEY_ID -e RCLONE_CONFIG_R2_SECRET_ACCESS_KEY \
               -v "$PWD:/w:ro" -v "$RUNNER_TEMP/promote:/out" -w /w "$builder" \
               bin/promote-channel --remote R2:omarchy-pkgs --from "$FROM" --to "$TO" --arch "$arch" \
-                --record "/out/$record" "$@" $PACKAGES
+                --record "/out/$record" "$@" "${packages[@]}"
           }
+          # Both architectures must still see the exact destination database
+          # and plan that were checked before either publishes. Inside one run
+          # the lock keeps both still. A rerun of this job alone starts after
+          # the lock was let go, and is refused if anything moved since.
+          prefix=${OMARCHY_PUBLISH_PREFIX:-}
+          prefix=${prefix#/}
+          prefix=${prefix%/}
+          for arch in x86_64 aarch64; do
+            saved_hash=$(cat "$RUNNER_TEMP/promote/dest-db-$arch.sha256" 2>/dev/null || true)
+            live_hash=$(docker run --rm \
+              -e RCLONE_CONFIG_R2_TYPE -e RCLONE_CONFIG_R2_PROVIDER -e RCLONE_CONFIG_R2_ENDPOINT -e RCLONE_CONFIG_R2_NO_CHECK_BUCKET \
+              -e RCLONE_CONFIG_R2_ACCESS_KEY_ID -e RCLONE_CONFIG_R2_SECRET_ACCESS_KEY \
+              "$builder" bash -euo pipefail -c 'rclone cat "$1" --s3-no-head | sha256sum | awk "{print \$1}"' _ \
+              "R2:omarchy-pkgs/${prefix:+$prefix/}$TO/$arch/omarchy.db.tar.zst")
+            if [[ -z $saved_hash || $live_hash != "$saved_hash" ]]; then
+              grep '"type":"plan"' "$plan" >> "$RUNNER_TEMP/promote/record.jsonl" || true
+              echo "::error::The $TO/$arch database changed after it was checked; nothing published"
+              exit 1
+            fi
+          done
+          : > "$RUNNER_TEMP/promote/recheck.jsonl"
+          chmod 0666 "$RUNNER_TEMP/promote/recheck.jsonl"
+          for arch in x86_64 aarch64; do
+            if ! run "$arch" recheck.jsonl --dry-run --expect "/out/expect-$arch.list"; then
+              grep '"type":"plan"' "$plan" >> "$RUNNER_TEMP/promote/record.jsonl" || true
+              echo "::error::The $arch plan changed after it was checked; nothing published"
+              exit 1
+            fi
+          done
           # One architecture after the other; a failure stops before the next
           # one, so a channel never moves for one architecture alone without
           # the record saying so.
           for arch in x86_64 aarch64; do
-            run "$arch" record.jsonl "${flags[@]}"
+            run "$arch" record.jsonl --expect "/out/expect-$arch.list"
           done
 
       - name: Write the record
-        if: always() && steps.inputs.outcome == 'success'
+        if: ${{ always() && !cancelled() }}
         env:
-          FROM: ${{ steps.inputs.outputs.from }}
-          TO: ${{ steps.inputs.outputs.to }}
+          FROM: ${{ needs.plan.outputs.from }}
+          TO: ${{ needs.plan.outputs.to }}
           DRY_RUN: ${{ github.event.inputs.dry_run }}
           PACKAGES: ${{ github.event.inputs.packages }}
           OUTCOME: ${{ steps.promote.outcome }}
@@ -145,6 +379,7 @@ jobs:
              result: (if $outcome == "success" then "success" else "failed" end),
              sources: [],
              plan: [.[] | select(.type == "plan") | del(.type)],
+             links: [.[] | select(.type == "links") | del(.type)],
              slots: [.[] | select(.type == "slot") | del(.type)]}' \
             "$RUNNER_TEMP/promote/record.jsonl" > promote-record.json
           jq '{kind, from, to, actor, dry_run, result, slots: (.slots | length)}' promote-record.json
@@ -174,6 +409,11 @@ jobs:
                 (.[] | select(.action == "hold") | "| " + .name + " | " + (.to_version // "—") + " | " + .from_version + " | " + .reason + " |"),
                 "", "</details>", ""
               else empty end)),
+            (.links[] |
+              "#### Link check, " + .arch + ": " + (if .result == "pass" then "every promoted file runs on `" + $ARGS.named.to + "`" else "**refused**: nothing was published" end),
+              "",
+              (.problems[] | "- `" + . + "`"),
+              ""),
             (if (.slots | length) > 0 then
               "#### Publishes", "",
               (.slots[] | "- `" + .mirror + "/" + .arch + "`: " + (if .status == "published" then "" else "**" + .status + "** " end)
@@ -182,17 +422,22 @@ jobs:
           ' --arg from "$FROM" --arg to "$TO" promote-record.json >> "$GITHUB_STEP_SUMMARY"
 
       - name: Keep the record
-        if: always() && steps.inputs.outcome == 'success'
+        if: ${{ always() && !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: promote-record-${{ github.run_id }}
           path: promote-record.json
           retention-days: 90
+          overwrite: true
 
       - name: Append to the publish log in the bucket
         # A plan changed nothing, so only the run's summary and artifact keep it.
-        if: always() && steps.inputs.outcome == 'success' && github.event.inputs.dry_run != 'true'
+        if: ${{ always() && !cancelled() && github.event.inputs.dry_run != 'true' && hashFiles('promote-record.json') != '' }}
         env:
+          # Pinned by version and sha256; prefixed PINNED_ because rclone reads
+          # RCLONE_* env vars as CLI flags (RCLONE_VERSION fails parsing --version).
+          PINNED_RCLONE_VERSION: 1.76.0
+          PINNED_RCLONE_SHA256: b00f00b3266c3764413afe599d3ec316f6f43b3e0ea8a0bc1d186d2133e46df7
           RCLONE_CONFIG_R2_TYPE: s3
           RCLONE_CONFIG_R2_PROVIDER: Cloudflare
           RCLONE_CONFIG_R2_NO_CHECK_BUCKET: "true"
@@ -200,13 +445,29 @@ jobs:
           RCLONE_CONFIG_R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           RCLONE_CONFIG_R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
         run: |
-          curl -fsSL https://downloads.rclone.org/rclone-current-linux-amd64.zip -o rclone.zip && unzip -jq rclone.zip '*/rclone' && chmod +x rclone
-          ./rclone copy R2:omarchy-pkgs/publish-log.jsonl . --s3-no-head 2>/dev/null || : > publish-log.jsonl
+          set -euo pipefail
+          rclone_dir=$(mktemp -d "$RUNNER_TEMP/rclone.XXXXXX")
+          trap 'rm -rf "$rclone_dir"' EXIT
+          curl -fsSL --connect-timeout 10 --max-time 120 --retry 3 --retry-max-time 180 -o "$rclone_dir/rclone.zip" \
+            "https://downloads.rclone.org/v$PINNED_RCLONE_VERSION/rclone-v$PINNED_RCLONE_VERSION-linux-amd64.zip"
+          echo "$PINNED_RCLONE_SHA256  $rclone_dir/rclone.zip" | sha256sum --check --strict
+          unzip -oqj "$rclone_dir/rclone.zip" "rclone-v$PINNED_RCLONE_VERSION-linux-amd64/rclone" -d "$rclone_dir"
+          chmod +x "$rclone_dir/rclone"
           # The log keeps what moved and how much stayed back; the artifact
           # keeps every package the plan looked at.
           jq -c '.plan as $plan | .plan = [$plan[] | select(.action == "promote")]
             | .held = ([$plan[] | select(.action == "hold")] | group_by(.arch)
                 | map({arch: .[0].arch, count: length, reasons: (group_by(.reason | sub(" \\(.*"; "")) | map({(.[0].reason | sub(" \\(.*"; "")): length}) | add)}))' \
-            promote-record.json >> publish-log.jsonl
-          ./rclone copyto publish-log.jsonl R2:omarchy-pkgs/publish-log.jsonl --s3-no-head
-          echo "log now has $(wc -l < publish-log.jsonl) entries"
+            promote-record.json | bin/append-publish-log --rclone "$rclone_dir/rclone" --remote R2:omarchy-pkgs -
+
+      # Tell omarchy-mac-installer when a live rc -> stable promotion publishes
+      # a matching omarchy + omarchy-settings pair into stable/aarch64.
+      # Runs after the publish log append so optional notification retries
+      # cannot delay the audit record.
+      - name: Notify omarchy-mac-installer (release)
+        if: ${{ !cancelled() && github.ref == 'refs/heads/master' && vars.OMARCHY_PUBLISH_PREFIX == '' && github.event.inputs.dry_run != 'true' && hashFiles('promote-record.json') != '' }}
+        continue-on-error: true
+        env:
+          MAC_INSTALLER_DISPATCH_TOKEN: ${{ secrets.MAC_INSTALLER_DISPATCH_TOKEN }}
+          OMARCHY_PUBLISH_PREFIX: ${{ vars.OMARCHY_PUBLISH_PREFIX }}
+        run: bin/mac-installer-release-dispatch promote-record.json
