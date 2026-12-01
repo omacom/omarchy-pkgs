@@ -329,6 +329,13 @@ class EdgeMetadataTests(unittest.TestCase):
         self.assertIn('m1n1', aura['replaces'])
         self.assertIn('m1n1', aura['conflicts'])
         self.assertTrue(any(p.startswith('m1n1=') for p in aura['provides']))
+        # Declining the kernel replace, or IgnorePkg=linux-asahi, must not leave
+        # aura on the stock kernel. The kernel's own provides=linux-asahi=7.3.0.*
+        # is not below 7.3.0, so the normal swap is not a conflict.
+        self.assertIn('linux-asahi<7.3.0', aura['conflicts'])
+        provided = next(p for p in kernel['provides'] if p.startswith('linux-asahi='))
+        self.assertGreaterEqual(
+            int(subprocess.check_output(['vercmp', provided.split('=', 1)[1], '7.3.0'], text=True)), 0)
         self.assertTrue(any(d.startswith('aura>=') for d in kernel['depends']))
         self.assertIn('uboot-aurora', aura['depends'])
         self.assertIn('uboot-asahi', srcinfo('uboot-aurora')['uboot-aurora']['replaces'])
