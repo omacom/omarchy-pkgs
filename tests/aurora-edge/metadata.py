@@ -226,7 +226,7 @@ class EdgeMetadataTests(unittest.TestCase):
         for new, old in [('mesa-aurora', 'mesa'), ('vulkan-aurora', 'vulkan-asahi'),
                          ('aurora-bless', 'asahi-bless'),
                          ('aurora-audio', 'asahi-audio'),
-                         ('alsa-ucm-conf-aurora', 'alsa-ucm-conf-asahi'), ('aura', 'm1n1')]:
+                         ('alsa-ucm-conf-aurora', 'alsa-ucm-conf-asahi')]:
             base = 'mesa-aurora' if new.startswith('vulkan-') else new
             package = srcinfo(base)[new]
             self.assertIn(old, package['conflicts'])
@@ -267,13 +267,6 @@ class EdgeMetadataTests(unittest.TestCase):
         self.assertIn('UNITDIR=/usr/lib/systemd/system', recipe)
         guard = (ROOT / 'pkgbuilds' / 'speakerguardd' / 'PKGBUILD').read_text()
         self.assertIn('"$pkgdir/usr/lib/systemd/system/speakersafetyd.service.d/50-j700-guard.conf"', guard)
-
-    def test_kernel_replaces_nothing(self):
-        packages = srcinfo('linux-aurora')
-        for pkg in packages.values():
-            self.assertNotIn('replaces', pkg)
-        recipe = (ROOT / 'pkgbuilds' / 'linux-aurora' / 'PKGBUILD').read_text()
-        self.assertNotIn('replaces=', recipe)
 
     def test_headers_provide_linux_headers(self):
         packages = srcinfo('linux-aurora')
@@ -321,6 +314,35 @@ class EdgeMetadataTests(unittest.TestCase):
             ['LINUX-HEADERS', f'linux-asahi-headers={ver}'],
         )
         self.assertEqual(headers['conflicts'], ['linux-asahi-headers'])
+
+    def test_kernel_replaces_stock_asahi_kernel_and_loader(self):
+        # omarchy-mac pulls mesa-aurora onto every Mac, and its GPU driver needs
+        # this kernel. A conflict alone asks "Remove linux-asahi? [y/N]" and
+        # --noconfirm stops the update (omarchy-update-system-pkgs); replaces=
+        # defaults to yes, so the update swaps the kernel and its headers.
+        srcinfos = srcinfo('linux-aurora')
+        kernel, headers = srcinfos['linux-aurora'], srcinfos['linux-aurora-headers']
+        self.assertEqual(kernel['replaces'], ['linux-asahi'])
+        self.assertEqual(headers['replaces'], ['linux-asahi-headers'])
+        for package, old in [(kernel, 'linux-asahi'), (headers, 'linux-asahi-headers')]:
+            self.assertIn(old, package['conflicts'])
+            self.assertTrue(any(p.startswith(old + '=') for p in package['provides']))
+        # The kernel depends on aura, which takes over from the stock m1n1 in the
+        # same transaction; uboot-aurora (an aura dependency) replaces uboot-asahi.
+        aura = srcinfo('aura')['aura']
+        self.assertIn('m1n1', aura['replaces'])
+        self.assertIn('m1n1', aura['conflicts'])
+        self.assertTrue(any(p.startswith('m1n1=') for p in aura['provides']))
+        # Declining the kernel replace, or IgnorePkg=linux-asahi, must not leave
+        # aura on the stock kernel. The kernel's own provides=linux-asahi=7.3.0.*
+        # is not below 7.3.0, so the normal swap is not a conflict.
+        self.assertIn('linux-asahi<7.3.0', aura['conflicts'])
+        provided = next(p for p in kernel['provides'] if p.startswith('linux-asahi='))
+        self.assertGreaterEqual(
+            int(subprocess.check_output(['vercmp', provided.split('=', 1)[1], '7.3.0'], text=True)), 0)
+        self.assertTrue(any(d.startswith('aura>=') for d in kernel['depends']))
+        self.assertIn('uboot-aurora', aura['depends'])
+        self.assertIn('uboot-asahi', srcinfo('uboot-aurora')['uboot-aurora']['replaces'])
 
     def test_kernel_and_platform_hold_mesa_to_the_aurora_gpu_driver(self):
         # The 7.3 kernel names its GPU driver "aurora": stock mesa and older
@@ -440,7 +462,7 @@ class EdgeMetadataTests(unittest.TestCase):
             self.assertIn(old, package['conflicts'])
         # The edge boot loader: a system update moves m1n1-aurora Macs to aura, and
         # aura has no monitor without the 7.3 kernel's CONFIG_ARM64_CTXR_EXECMEM.
-        self.assertEqual(package['replaces'], ['m1n1-aurora', 'm1n1-neo'])
+        self.assertEqual(package['replaces'], ['m1n1', 'm1n1-aurora', 'm1n1-neo'])
         self.assertIn('linux-aurora<7.3.0', package['conflicts'])
         self.assertNotIn('aura', srcinfo('m1n1-aurora')['m1n1-aurora']['replaces'])
 
