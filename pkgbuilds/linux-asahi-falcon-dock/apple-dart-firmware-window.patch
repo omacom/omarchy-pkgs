@@ -1,0 +1,185 @@
+diff --git 1/baseline/Documentation/devicetree/bindings/iommu/apple,dart.yaml 2/patched/Documentation/devicetree/bindings/iommu/apple,dart.yaml
+index 47ec7fa..6efbe73 100644
+--- 1/baseline/Documentation/devicetree/bindings/iommu/apple,dart.yaml
++++ 2/patched/Documentation/devicetree/bindings/iommu/apple,dart.yaml
+@@ -44,10 +44,12 @@ properties:
+       Optional since not all IOMMUs are attached to a clock gate.
+ 
+   '#iommu-cells':
+-    const: 1
++    enum: [ 1, 5 ]
+     description:
+-      Has to be one. The single cell describes the stream id emitted by
+-      a master to the IOMMU.
++      Has to be one or five. The first cell describes the stream id emitted by
++      a master to the IOMMU. The optional second and third cell describe the
++      aperture start of a master's DMA window and fourth and fifth cell describe
++      the size of DMA window.
+ 
+   power-domains:
+     maxItems: 1
+@@ -66,11 +68,11 @@ examples:
+       compatible = "apple,t8103-dart";
+       reg = <0x82f80000 0x4000>;
+       interrupts = <1 781 4>;
+-      #iommu-cells = <1>;
++      #iommu-cells = <5>;
+     };
+ 
+     master1 {
+-      iommus = <&dart1 0>;
++      iommus = <&dart1 0 0x100 0x0 0x10 0x0>;
+     };
+ 
+   - |+
+diff --git 1/baseline/drivers/iommu/Kconfig 2/patched/drivers/iommu/Kconfig
+index 70d29b1..1f28565 100644
+--- 1/baseline/drivers/iommu/Kconfig
++++ 2/patched/drivers/iommu/Kconfig
+@@ -302,7 +302,7 @@ config SPAPR_TCE_IOMMU
+ 
+ config APPLE_DART
+ 	tristate "Apple DART IOMMU Support"
+-	depends on ARCH_APPLE || COMPILE_TEST
++	depends on ARCH_APPLE || (COMPILE_TEST && 64BIT)
+ 	depends on !GENERIC_ATOMIC64	# for IOMMU_IO_PGTABLE_DART
+ 	select IOMMU_API
+ 	select IOMMU_IO_PGTABLE_DART
+diff --git 1/baseline/drivers/iommu/apple-dart.c 2/patched/drivers/iommu/apple-dart.c
+index 1663ce5..8e7d92a 100644
+--- 1/baseline/drivers/iommu/apple-dart.c
++++ 2/patched/drivers/iommu/apple-dart.c
+@@ -27,6 +27,7 @@
+ #include <linux/of_address.h>
+ #include <linux/of_iommu.h>
+ #include <linux/of_platform.h>
++#include <linux/overflow.h>
+ #include <linux/pci.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_runtime.h>
+@@ -296,6 +297,10 @@ struct apple_dart_master_cfg {
+ 	u32 supports_bypass : 1;
+ 	u32 locked : 1;
+ 
++	/* Intersection of the DMA windows supplied by the master specifiers. */
++	dma_addr_t dma_min;
++	dma_addr_t dma_max;
++
+ 	struct apple_dart_stream_map stream_maps[MAX_DARTS_PER_DEVICE];
+ };
+ 
+@@ -697,7 +702,8 @@ static int apple_dart_finalize_domain(struct apple_dart_domain *dart_domain,
+ {
+ 	struct apple_dart *dart = cfg->stream_maps[0].dart;
+ 	struct io_pgtable_cfg pgtbl_cfg;
+-	dma_addr_t dma_max = dart->dma_max;
++	dma_addr_t dma_min = cfg->dma_min;
++	dma_addr_t dma_max = cfg->dma_max;
+ 	u32 ias = min_t(u32, dart->ias, fls64(dma_max));
+ 	int ret = 0;
+ 	int i, j;
+@@ -749,9 +755,9 @@ static int apple_dart_finalize_domain(struct apple_dart_domain *dart_domain,
+ 			} else if (ias > 36) {
+ 				dev_info(dart->dev, "Limited to ias=36 due to lock\n");
+ 				pgtbl_cfg.ias = 36;
+-				if (dart->dma_min == 0 && dma_max == DMA_BIT_MASK(dart->ias)) {
++				if (dma_min == 0 && dma_max == DMA_BIT_MASK(dart->ias)) {
+ 					dma_max = DMA_BIT_MASK(pgtbl_cfg.ias);
+-				} else if ((dart->dma_min ^ dma_max) & ~DMA_BIT_MASK(36)) {
++				} else if ((dma_min ^ dma_max) & ~DMA_BIT_MASK(36)) {
+ 					dev_err(dart->dev,
+ 						"Invalid DMA range for locked 3-level PT\n");
+ 					ret = -ENOMEM;
+@@ -776,7 +782,7 @@ static int apple_dart_finalize_domain(struct apple_dart_domain *dart_domain,
+ 		dart_domain->mask = DMA_BIT_MASK(min_t(u32, dart->ias, 47));
+ 
+ 	dart_domain->domain.pgsize_bitmap = pgtbl_cfg.pgsize_bitmap;
+-	dart_domain->domain.geometry.aperture_start = dart->dma_min;
++	dart_domain->domain.geometry.aperture_start = dma_min;
+ 	dart_domain->domain.geometry.aperture_end = dma_max;
+ 	dart_domain->domain.geometry.force_aperture = true;
+ 
+@@ -985,6 +991,43 @@ static void apple_dart_domain_free(struct iommu_domain *domain)
+ 	kfree(dart_domain);
+ }
+ 
++/* Five-cell specifiers add a 64-bit start and length to the stream ID. */
++static int apple_dart_parse_dma_window(struct device *dev,
++				       const struct apple_dart *dart,
++				       const struct of_phandle_args *args,
++				       dma_addr_t *dma_min,
++				       dma_addr_t *dma_max)
++{
++	dma_addr_t length;
++
++	*dma_min = dart->dma_min;
++	*dma_max = dart->dma_max;
++	if (args->args_count == 1)
++		return 0;
++	if (args->args_count != 5)
++		return -EINVAL;
++
++	*dma_min = ((dma_addr_t)args->args[1] << 32) | args->args[2];
++	length = ((dma_addr_t)args->args[3] << 32) | args->args[4];
++	if (!length)
++		return -EINVAL;
++	if (!IS_ALIGNED(*dma_min, dart->pgsize) ||
++	    !IS_ALIGNED(length, dart->pgsize)) {
++		dev_err(dev, "Unaligned DMA window %pad, length %pad\n", dma_min, &length);
++		return -EINVAL;
++	}
++	if (check_add_overflow(*dma_min, length - 1, dma_max)) {
++		dev_err(dev, "DMA window at %pad with length %pad overflows\n", dma_min, &length);
++		return -EINVAL;
++	}
++	if ((*dma_min ^ *dma_max) & ~DMA_BIT_MASK(dart->ias)) {
++		dev_err(dev, "Invalid DMA window for ias=%d\n", dart->ias);
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
+ static int apple_dart_of_xlate(struct device *dev,
+ 			       const struct of_phandle_args *args)
+ {
+@@ -992,13 +1035,19 @@ static int apple_dart_of_xlate(struct device *dev,
+ 	struct platform_device *iommu_pdev = of_find_device_by_node(args->np);
+ 	struct apple_dart *dart = platform_get_drvdata(iommu_pdev);
+ 	struct apple_dart *cfg_dart;
+-	int i, sid;
++	dma_addr_t dma_min, dma_max;
++	u32 sid;
++	int i, ret;
+ 
+ 	put_device(&iommu_pdev->dev);
+ 
+-	if (args->args_count != 1)
+-		return -EINVAL;
++	ret = apple_dart_parse_dma_window(dev, dart, args, &dma_min, &dma_max);
++	if (ret)
++		return ret;
++
+ 	sid = args->args[0];
++	if (sid >= dart->num_streams)
++		return -EINVAL;
+ 
+ 	if (!cfg) {
+ 		cfg = kzalloc(sizeof(*cfg), GFP_KERNEL);
+@@ -1008,6 +1057,16 @@ static int apple_dart_of_xlate(struct device *dev,
+ 		cfg->supports_bypass = true;
+ 		/* Will be ORed with DART capabilities*/
+ 		cfg->locked = false;
++		cfg->dma_min = dma_min;
++		cfg->dma_max = dma_max;
++	} else {
++		if (dma_min >= cfg->dma_max || cfg->dma_min >= dma_max) {
++			dev_err(dev, "Non-overlapping DMA windows %pad..%pad, %pad..%pad\n",
++				&dma_min, &dma_max, &cfg->dma_min, &cfg->dma_max);
++			return -EINVAL;
++		}
++		cfg->dma_min = max(dma_min, cfg->dma_min);
++		cfg->dma_max = min(dma_max, cfg->dma_max);
+ 	}
+ 	dev_iommu_priv_set(dev, cfg);
+ 
