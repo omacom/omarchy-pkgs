@@ -117,7 +117,7 @@ class EdgeMetadataTests(unittest.TestCase):
                 self.assertEqual(build_dependencies.strip(), '')
 
     def test_local_kernel_and_firmware_inputs_match_recipe_checksums(self):
-        for name in ('linux-aurora', 'mesa-aurora', 'mesa-aurora-fex-guest', 'omarchy-aurora-firmware'):
+        for name in ('linux-aurora', 'mesa-aurora', 'mesa-aurora-fex-guest', 'fex-emu', 'omarchy-aurora-firmware'):
             package = next(iter(srcinfo(name).values()))
             sources, digests = package['source'], package['sha256sums']
             self.assertEqual(len(sources), len(digests))
@@ -215,6 +215,10 @@ class EdgeMetadataTests(unittest.TestCase):
         self.assertNotIn('depends_aarch64', package)
         for field in ['provides', 'conflicts', 'replaces']:
             self.assertNotIn(field, package)
+        self.assertEqual(len(package['source']), 1)
+        self.assertTrue(package['source'][0].startswith(f"fex-emu-rootfs-arch-{package['pkgver'][0]}.erofs.xz::"))
+        self.assertEqual(len(package['sha256sums']), 1)
+        self.assertRegex(package['sha256sums'][0], r'^[0-9a-f]{64}$')
 
     def test_stock_names_are_provided_but_never_replaced(self):
         # A replaces= on a stock name swaps it on every machine using [omarchy],
@@ -455,8 +459,9 @@ class EdgeMetadataTests(unittest.TestCase):
         # of mesa-aurora do not break pacman -Syu for Steam users.
         exact = f"{mesa['epoch'][0]}:{mesa['pkgver'][0]}"
         self.assertEqual(guest['depends'], [f'mesa-aurora={exact}', f'vulkan-aurora={exact}', 'util-linux'])
+        self.assertIn('fex-emu<2611.1.r20261128.d0165c3130-3', guest['conflicts'])
         build_dependencies = subprocess.check_output(
-            ['bash', '-c', 'source "$1"; printf "%s\\n" "${depends[@]}"',
+            ['bash', '-c', 'source "$1"; printf "%s\\n" "${depends[@]}" "${conflicts[@]}"',
              'fixture', str(ROOT / 'pkgbuilds' / 'mesa-aurora-fex-guest' / 'PKGBUILD')], text=True)
         self.assertEqual(build_dependencies.strip(), '')
         service = (ROOT / 'pkgbuilds' / 'mesa-aurora-fex-guest' / 'aurora-fex-mesa.service').read_text()
