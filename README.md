@@ -353,8 +353,10 @@ channel, except:
 
 It copies the exact files the source serves, checks each against the source
 database's SHA-256, and publishes them with `bin/publish-artifact` in batches
-of about 2 GiB, inside the same lock as merges. Nothing is removed from the
-destination. A re-run after a failure picks up where it stopped.
+of about 2 GiB. A publishing run holds the publish lock from start to end, so
+a merge's publish job waits for it. A dry run does not take that lock, so a
+channel can move while it runs. Nothing is removed from the destination. A rerun of the whole run after
+a failure picks up where it stopped.
 
 Every file was built against edge's Arch packages, and the destination's Arch
 snapshot can be weeks older. So before anything publishes, dry runs included,
@@ -363,8 +365,8 @@ prepares the destination as the promotion would leave it, installs each
 package in a fresh container from there, and refuses the run when a binary
 needs a library or a symbol version that the destination lacks, unless the
 source channel and edge lack it too (`ldd -r`), when a Python module needs a Python version the
-destination lacks, or when the package cannot be installed. aarch64 is
-checked under qemu-user on the x86_64 runner. Before either architecture
+destination lacks, or when the package cannot be installed. Each architecture
+is checked on a runner of its own, in parallel. Before either architecture
 publishes, both must still plan exactly the files that were checked. A
 refused package waits until the destination's snapshot catches up; leave it
 out with `packages`.
@@ -531,10 +533,12 @@ Afterwards, [check that the version is live](#check-that-a-version-is-live).
 
 **Promote channel and Build release candidate** write the same way: x86_64
 first, then aarch64, and a promotion in batches of about 2 GiB. What was
-written before a failure is complete, and a rerun picks up where it stopped
-(`gh run rerun <run-id> --failed`); the run's summary says what moved. A
-promoted file that does not match its source database (`does not match its
-database entry`) fails its batch before that batch writes anything.
+written before a failure is complete, and a rerun picks up where it stopped;
+the run's summary says what moved. Rerun a release candidate with
+`gh run rerun <run-id> --failed`. Once a promotion has written anything, rerun
+all of it, without `--failed`: its channel changed, so it has to plan and check
+again. A promoted file that does not match its source database (`does not
+match its database entry`) fails its batch before that batch writes anything.
 `bin/omarchy-release` stops when its run fails; run the same command again
 once the rerun has passed.
 
