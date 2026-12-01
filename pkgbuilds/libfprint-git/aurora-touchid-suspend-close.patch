@@ -10,7 +10,8 @@ like libfprint), hardened for the full close lifecycle:
   FP_DEVICE_ERROR_BUSY rather than deadlocking.
 - Reserves and starts the deferred async close inside fpi_device_resume_complete()
   before returning the resume GTask so a resume callback cannot race ahead and
-  steal current_task.
+  steal current_task (invoked through an internal callback pointer on
+  FpDevicePrivate so libfprint-private.a stays free of cross-library symbols).
 - Completes a pending deferred close immediately on GCancellable cancellation
   (G_IO_ERROR_CANCELLED) or device removal (fpi_device_remove(), closing driver
   state and returning FP_DEVICE_ERROR_REMOVED without waiting for a resume).
@@ -18,29 +19,22 @@ like libfprint), hardened for the full close lifecycle:
   cancellation, removal without resume, and the resume-callback race.
 
 diff --git a/libfprint/fp-device-private.h b/libfprint/fp-device-private.h
-index c8253c6..0ce379b 100644
+index c8253c6..04c616c 100644
 --- a/libfprint/fp-device-private.h
 +++ b/libfprint/fp-device-private.h
-@@ -91,6 +91,9 @@ typedef struct
+@@ -91,6 +91,10 @@ typedef struct
    /* Suspend/resume tasks */
    GTask  *suspend_resume_task;
    GError *suspend_error;
 +  /* A close requested while suspended, run once the device resumes */
 +  GTask  *deferred_close_task;
 +  gulong  deferred_close_cancellable_id;
++  void  (*deferred_close_run) (FpDevice *device);
  
    /* Device temperature model information and state */
    GSource      *temp_timeout;
-@@ -130,6 +133,7 @@ typedef struct
- 
- void fpi_device_suspend (FpDevice *device);
- void fpi_device_resume (FpDevice *device);
-+void fpi_device_run_deferred_close (FpDevice *device);
- 
- void fpi_device_configure_wakeup (FpDevice *device,
-                                   gboolean  enabled);
 diff --git a/libfprint/fp-device.c b/libfprint/fp-device.c
-index f488f71..43f2f42 100644
+index f488f71..b7ece70 100644
 --- a/libfprint/fp-device.c
 +++ b/libfprint/fp-device.c
 @@ -220,6 +220,7 @@ fp_device_finalize (GObject *object)
@@ -51,7 +45,7 @@ index f488f71..43f2f42 100644
    if (priv->is_open)
      g_warning ("User destroyed open device! Not cleaning up properly!");
  
-@@ -920,6 +921,100 @@ fp_device_open_finish (FpDevice     *device,
+@@ -920,6 +921,102 @@ fp_device_open_finish (FpDevice     *device,
    return g_task_propagate_boolean (G_TASK (result), error);
  }
  
@@ -87,6 +81,7 @@ index f488f71..43f2f42 100644
 +    return G_SOURCE_REMOVE;
 +
 +  clear_deferred_close_cancellable (device, priv->deferred_close_task);
++  priv->deferred_close_run = NULL;
 +  task = g_steal_pointer (&priv->deferred_close_task);
 +  g_task_return_error_if_cancelled (task);
 +
@@ -112,8 +107,8 @@ index f488f71..43f2f42 100644
 +  g_source_unref (source);
 +}
 +
-+void
-+fpi_device_run_deferred_close (FpDevice *device)
++static void
++run_deferred_close (FpDevice *device)
 +{
 +  g_autoptr(GTask) task = NULL;
 +  FpDevicePrivate *priv = fp_device_get_instance_private (device);
@@ -122,6 +117,7 @@ index f488f71..43f2f42 100644
 +    return;
 +
 +  clear_deferred_close_cancellable (device, priv->deferred_close_task);
++  priv->deferred_close_run = NULL;
 +  task = g_steal_pointer (&priv->deferred_close_task);
 +
 +  if (g_task_return_error_if_cancelled (task))
@@ -152,7 +148,7 @@ index f488f71..43f2f42 100644
  /**
   * fp_device_close:
   * @device: a #FpDevice
-@@ -951,13 +1046,32 @@ fp_device_close (FpDevice           *device,
+@@ -951,13 +1048,33 @@ fp_device_close (FpDevice           *device,
        return;
      }
  
@@ -174,6 +170,7 @@ index f488f71..43f2f42 100644
 +    {
 +      g_debug ("Deferring the close until the device resumes");
 +      priv->deferred_close_task = g_steal_pointer (&task);
++      priv->deferred_close_run = run_deferred_close;
 +      if (cancellable)
 +        priv->deferred_close_cancellable_id =
 +          g_cancellable_connect (cancellable,
@@ -186,7 +183,7 @@ index f488f71..43f2f42 100644
    priv->current_action = FPI_DEVICE_ACTION_CLOSE;
    priv->current_task = g_steal_pointer (&task);
    setup_task_cancellable (device);
-@@ -1005,7 +1119,9 @@ fp_device_close_finish (FpDevice     *device,
+@@ -1005,7 +1122,9 @@ fp_device_close_finish (FpDevice     *device,
   * code of #FP_DEVICE_ERROR_BUSY before the suspend async routine finishes.
   *
   * Any operation started while the device is suspended will fail with
@@ -197,15 +194,15 @@ index f488f71..43f2f42 100644
   */
  void
  fp_device_suspend (FpDevice           *device,
-@@ -1096,6 +1212,7 @@ fp_device_resume (FpDevice           *device,
+@@ -1096,6 +1215,7 @@ fp_device_resume (FpDevice           *device,
         * suspended: its user still has to close it, and a suspended device
         * refuses that as busy, so it would never be released. */
        priv->is_suspended = FALSE;
-+      fpi_device_run_deferred_close (device);
++      run_deferred_close (device);
        g_task_return_error (task,
                             fpi_device_error_new (FP_DEVICE_ERROR_REMOVED));
        return;
-@@ -1973,9 +2090,28 @@ fp_device_close_sync (FpDevice     *device,
+@@ -1973,9 +2093,28 @@ fp_device_close_sync (FpDevice     *device,
                        GError      **error)
  {
    g_autoptr(GAsyncResult) task = NULL;
@@ -235,7 +232,7 @@ index f488f71..43f2f42 100644
    while (!task)
      g_main_context_iteration (NULL, TRUE);
 diff --git a/libfprint/fpi-device.c b/libfprint/fpi-device.c
-index a70db5c..2e25764 100644
+index a70db5c..c611638 100644
 --- a/libfprint/fpi-device.c
 +++ b/libfprint/fpi-device.c
 @@ -780,6 +780,11 @@ fpi_device_remove (FpDevice *device)
@@ -244,19 +241,20 @@ index a70db5c..2e25764 100644
  
 +  /* Complete a close deferred across suspend now rather than leaving it
 +   * waiting for a resume that may never arrive. */
-+  if (priv->deferred_close_task)
-+    fpi_device_run_deferred_close (device);
++  if (priv->deferred_close_run)
++    priv->deferred_close_run (device);
 +
    /* If there is a pending action, we wait for it to fail, otherwise we
     * immediately emit the "removed" signal. */
    if (priv->current_task)
-@@ -2012,6 +2017,10 @@ fpi_device_resume_complete (FpDevice *device,
+@@ -2012,6 +2017,11 @@ fpi_device_resume_complete (FpDevice *device,
  
    task = g_steal_pointer (&priv->suspend_resume_task);
  
 +  /* Reserve and start any close deferred while suspended before returning the
 +   * resume task so a resume callback cannot race ahead of it. */
-+  fpi_device_run_deferred_close (device);
++  if (priv->deferred_close_run)
++    priv->deferred_close_run (device);
 +
    if (error)
      g_task_return_error (task, error);
