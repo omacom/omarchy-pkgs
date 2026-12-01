@@ -86,6 +86,7 @@ def build_test_list():
         ("unpublish-plan", ["./tests/unpublish-plan.sh"], {}),
         ("unpublish-packages", ["./tests/unpublish-packages.sh"], {}),
         ("build-matrix", ["./tests/build-matrix.sh"], {}),
+        ("build-omarchy-src", ["./tests/build-omarchy-src.sh"], {}),
         ("neovim-remote-clipboard", ["./tests/neovim-remote-clipboard.sh"], {}),
         ("passwordless-package-lifecycle", ["python", "tests/passwordless-package-lifecycle.py"], {}),
         ("upstream-github-netrc", ["./tests/upstream-github-netrc.sh"], {}),
