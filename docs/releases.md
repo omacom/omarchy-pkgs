@@ -134,7 +134,7 @@ by modification time, and the workflow's `version` input only labels the
 printed command. Download all 6 artifacts from the intended run (set `TMPDIR`
 on disk when downloading in parallel so unpacking does not fill a RAM-backed
 `/tmp`), confirm each build used the intended package version, and check every
-ISO's SHA-256 against the workflow summary before signing.
+ISO's SHA-256 against the build log and downloaded `.iso.sha256` file before signing.
 
 Sign and upload all 6 locally with 1Password and `rclone`. ISO filenames use
 the hyphenated version (`4.6.0-rc2`, not `4.6.0rc2`), and `bin/` must be on
