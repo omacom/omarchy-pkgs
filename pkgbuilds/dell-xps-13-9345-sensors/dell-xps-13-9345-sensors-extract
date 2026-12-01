@@ -1,0 +1,363 @@
+#!/bin/bash
+# Build the XPS 13 9345 sensor configuration root from the machine's own
+# Windows installation. The files are Dell and Qualcomm configuration: they
+# are copied locally and never downloaded or redistributed.
+
+set -euo pipefail
+
+NAME=dell-xps-13-9345-sensors
+ROOT=${XPS9345_SENSORS_ROOT:-/var/lib/$NAME/root}
+SOC=${XPS9345_SENSORS_SOC:-/sys/devices/soc0}
+COMPATIBLE=${XPS9345_SENSORS_COMPATIBLE:-/proc/device-tree/compatible}
+CONFIG_GLOB="Windows/System32/DriverStore/FileRepository/qcsensorsconfigcrd8380.inf_arm64_*"
+DRIVER_DATA="Windows/System32/drivers/DriverData"
+REGISTRY_PATH="fastRPC/persist/sensors/registry"
+
+log() { printf '%s-extract: %s\n' "$NAME" "$*"; }
+warn() { log "$*" >&2; }
+
+usage() {
+  cat <<EOF
+Usage: $NAME-extract [-d DIR]
+
+Copy the XPS 13 9345 sensor configuration from Windows into $ROOT.
+  -d DIR   use DIR instead of scanning NTFS partitions: either a mounted
+           Windows volume, or a saved copy holding config/ and registry/
+EOF
+}
+
+source_dir=""
+while (($#)); do
+  case $1 in
+    -d) source_dir=${2:?-d requires a directory}; shift 2 ;;
+    -h | --help) usage; exit 0 ;;
+    *) usage >&2; exit 2 ;;
+  esac
+done
+
+if ! { [[ -r $COMPATIBLE ]] && tr '\0' '\n' <"$COMPATIBLE" | grep -qx 'dell,xps13-9345'; }; then
+  log "not an XPS 13 9345; nothing to do"
+  exit 0
+fi
+
+if (( EUID != 0 )) && [[ -z ${XPS9345_SENSORS_ROOT:-} ]]; then
+  warn "must run as root to read Windows partitions and write $ROOT"
+  exit 1
+fi
+
+mounts=()
+stage=""
+cleanup() {
+  local mount
+  for mount in "${mounts[@]}"; do
+    umount "$mount" 2>/dev/null && rmdir "$mount"
+  done
+  if [[ -n $stage ]]; then
+    rm -rf "$stage"
+  fi
+}
+trap cleanup EXIT
+
+source_base=""
+config=""
+config_rel=""
+registry=""
+registry_rel=""
+
+# Set config, and registry where Windows saved one, from a volume or saved copy.
+find_source() {
+  local base=${1%/} candidate vendor
+  local -a found=()
+
+  base=${base:-/}
+  source_base=$base
+  if [[ -f $base/config/json.lst || -L $base/config/json.lst ]]; then
+    config_rel="config"
+    config="${base%/}/$config_rel"
+    if [[ -d $base/registry/registry || -L $base/registry || -L $base/registry/registry ]]; then
+      registry_rel="registry"
+      registry="${base%/}/$registry_rel"
+    fi
+    return 0
+  fi
+
+  for candidate in "${base%/}"/$CONFIG_GLOB; do
+    if [[ -f $candidate/json.lst || -L $candidate/json.lst ]]; then
+      found+=("$candidate")
+    fi
+  done
+  ((${#found[@]})) || return 1
+  # Several driver versions can coexist; the most recently installed wins.
+  config=$(ls -1dt "${found[@]}" | head -n1)
+  if [[ $base == / ]]; then
+    config_rel=${config#/}
+  else
+    config_rel=${config#"$base/"}
+  fi
+
+  # ntfs3 is case-sensitive, and the vendor directory's case varies.
+  for vendor in QUALCOMM Qualcomm; do
+    if [[ -d ${base%/}/$DRIVER_DATA/$vendor/$REGISTRY_PATH/registry ||
+          -L ${base%/}/$DRIVER_DATA/$vendor/$REGISTRY_PATH ||
+          -L ${base%/}/$DRIVER_DATA/$vendor/$REGISTRY_PATH/registry ]]; then
+      registry_rel="$DRIVER_DATA/$vendor/$REGISTRY_PATH"
+      registry="${base%/}/$registry_rel"
+      break
+    fi
+  done
+}
+
+if [[ -n $source_dir ]]; then
+  while [[ $source_dir != / && $source_dir == */ ]]; do
+    source_dir=${source_dir%/}
+  done
+  find_source "$source_dir" || { warn "no sensor configuration under $source_dir"; exit 1; }
+else
+  while read -r device fstype mountpoint; do
+    [[ $fstype == "ntfs" ]] || continue
+    # A partition that is already mounted cannot be mounted again read-only.
+    mountpoint=$(printf '%b' "$mountpoint")
+    if [[ -z $mountpoint ]]; then
+      mountpoint=$(mktemp -d "/run/$NAME.XXXXXX")
+      if mount -o ro,noexec,nosuid,nodev -t ntfs3 "$device" "$mountpoint" 2>/dev/null; then
+        mounts+=("$mountpoint")
+      else
+        rmdir "$mountpoint"
+        continue
+      fi
+    fi
+    if find_source "$mountpoint"; then
+      log "Windows driver store found on $device"
+      break
+    fi
+  done < <(lsblk -rno PATH,FSTYPE,MOUNTPOINT)
+  if [[ -z $config ]]; then
+    warn "no Windows installation with the XPS sensor configuration found"
+    warn "(BitLocker volumes cannot be read; see -d)"
+    exit 1
+  fi
+fi
+
+for file in soc_id revision; do
+  [[ -s $SOC/$file ]] || { warn "missing $SOC/$file"; exit 1; }
+done
+
+mkdir -p "$(dirname "$ROOT")"
+stage=$(mktemp -d "$(dirname "$ROOT")/.root.XXXXXX")
+install -d -m0755 "$stage/sensors/config" "$stage/sensors/persist/registry" "$stage/socinfo"
+
+# Traverse the untrusted source tree using dirfd-pinned O_NOFOLLOW opens and
+# fstat(S_ISREG) checks on the exact file descriptors read, avoiding TOCTOU
+# symlink races when extracting as root from a saved copy or Windows volume.
+python3 - "$source_base" "$config_rel" "$registry_rel" "$stage" <<'PY'
+import errno
+import hashlib
+import os
+import stat
+import sys
+
+base, config_rel, registry_rel, stage = sys.argv[1:5]
+
+NAME = "dell-xps-13-9345-sensors"
+KNOWN = {
+    "json.lst": "1f1023dd66413a06f2901305d3818b4283f4ee03503d06989d273b7ae77e9fec",
+    "8380_tcs3530_0.json": "5a172a5a8d86db0f8b450f873c8ca2a886e3747aa10aaa5a611a700f4814b152",
+}
+PLATFORM_FIELDS = (
+    "hw_platform",
+    "platform_subtype",
+    "platform_subtype_id",
+    "platform_version",
+)
+REQUIRED = ("json.lst", "8380_tcs3530_0.json", "sns_reg_config", *PLATFORM_FIELDS)
+
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+
+
+def warn(msg):
+    print(f"{NAME}-extract: {msg}", file=sys.stderr)
+
+
+def die(msg):
+    warn(msg)
+    sys.exit(1)
+
+
+def open_dir_chain(root_path, rel_path):
+    try:
+        cur = os.open(root_path, DIR_FLAGS)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            die(f"refusing symlinked source directory {root_path}")
+        die(f"cannot open source directory {root_path}: {exc.strerror}")
+    path_so_far = root_path.rstrip("/")
+    try:
+        for comp in rel_path.split("/"):
+            if not comp or comp == ".":
+                continue
+            if comp == "..":
+                die(f"invalid relative source path {rel_path}")
+            path_so_far = f"{path_so_far}/{comp}"
+            nxt = os.open(comp, DIR_FLAGS, dir_fd=cur)
+            os.close(cur)
+            cur = nxt
+        return cur
+    except OSError as exc:
+        os.close(cur)
+        if exc.errno == errno.ELOOP:
+            die(f"refusing symlinked source path {path_so_far}")
+        die(f"cannot open source directory {path_so_far}: {exc.strerror}")
+
+
+def read_regular_file(dir_fd, name, dir_desc, required=True):
+    try:
+        fd = os.open(name, FILE_FLAGS, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            if required:
+                die(f"refusing symlinked source file {dir_desc}/{name}")
+            return None
+        if not required and exc.errno in (errno.ENOENT, errno.EISDIR, errno.ENXIO):
+            return None
+        if required:
+            die(f"missing {name} in {dir_desc}")
+        die(f"cannot open {dir_desc}/{name}: {exc.strerror}")
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            if required:
+                die(f"refusing non-regular source file {dir_desc}/{name}")
+            return None
+        if required and st.st_size == 0:
+            die(f"missing {name} in {dir_desc}")
+        chunks = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def write_file(path, data):
+    fd = os.open(
+        path,
+        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC,
+        0o644,
+    )
+    try:
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+    finally:
+        os.close(fd)
+
+
+def copy_regular_dir(src_fd, src_desc, dst_dir, pred, skip_names=()):
+    for name in sorted(os.listdir(src_fd)):
+        if name in skip_names or not pred(name):
+            continue
+        data = read_regular_file(src_fd, name, src_desc, required=False)
+        if data is None:
+            continue
+        write_file(os.path.join(dst_dir, name), data)
+
+
+config_desc = f"{base.rstrip('/')}/{config_rel}"
+config_fd = open_dir_chain(base, config_rel)
+try:
+    required_data = {}
+    for name in REQUIRED:
+        required_data[name] = read_regular_file(config_fd, name, config_desc, required=True)
+
+    for name, expected in KNOWN.items():
+        if hashlib.sha256(required_data[name]).hexdigest() != expected:
+            warn(f"{name} differs from the qualified version; continuing with the Windows copy")
+
+    for name in ("json.lst", "8380_tcs3530_0.json"):
+        write_file(os.path.join(stage, "sensors", "config", name), required_data[name])
+
+    copy_regular_dir(
+        config_fd,
+        config_desc,
+        os.path.join(stage, "sensors", "config"),
+        lambda n: n.endswith(".json") or n.endswith(".pb"),
+        skip_names=("json.lst", "8380_tcs3530_0.json"),
+    )
+
+    write_file(
+        os.path.join(stage, "sensors", "sns_reg.conf"),
+        required_data["sns_reg_config"].replace(b"\r", b""),
+    )
+
+    # The ADSP accepts the CRD sensor profile only with the running SoC's ID and
+    # revision; the platform fields come from the Windows configuration.
+    for name in PLATFORM_FIELDS:
+        cleaned = required_data[name].replace(b"\r", b"").replace(b"\n", b"") + b"\n"
+        write_file(os.path.join(stage, "socinfo", name), cleaned)
+finally:
+    os.close(config_fd)
+
+if registry_rel:
+    reg_desc = f"{base.rstrip('/')}/{registry_rel}"
+    reg_fd = open_dir_chain(base, registry_rel)
+    try:
+        try:
+            reg_sub_fd = os.open("registry", DIR_FLAGS, dir_fd=reg_fd)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                die(f"refusing symlinked source path {reg_desc}/registry")
+            die(f"cannot open source directory {reg_desc}/registry: {exc.strerror}")
+        try:
+            os.makedirs(os.path.join(stage, "windows-registry", "registry"), mode=0o755, exist_ok=True)
+            copy_regular_dir(
+                reg_fd,
+                reg_desc,
+                os.path.join(stage, "windows-registry"),
+                lambda n: True,
+            )
+            copy_regular_dir(
+                reg_sub_fd,
+                f"{reg_desc}/registry",
+                os.path.join(stage, "windows-registry", "registry"),
+                lambda n: True,
+            )
+        finally:
+            os.close(reg_sub_fd)
+    finally:
+        os.close(reg_fd)
+PY
+
+for file in soc_id revision; do
+  printf '%s\n' "$(tr -d '\n' <"$SOC/$file")" >"$stage/socinfo/$file"
+done
+
+if [[ -d $ROOT/sensors/persist ]]; then
+  cp -a "$ROOT/sensors/persist/." "$stage/sensors/persist/"
+fi
+
+if [[ -z $registry ]]; then
+  if [[ -d $ROOT/windows-registry ]]; then
+    cp -a "$ROOT/windows-registry" "$stage/windows-registry"
+  else
+    warn "Windows saved no parsed sensor registry; the sensor is untested without one"
+  fi
+fi
+
+find "$stage" -type d -exec chmod 0755 {} +
+find "$stage" -type f -exec chmod 0644 {} +
+
+rm -rf "$ROOT.old"
+if [[ -e $ROOT ]]; then
+  mv "$ROOT" "$ROOT.old"
+fi
+mv "$stage" "$ROOT"
+stage=""
+rm -rf "$ROOT.old"
+
+log "installed the sensor configuration from $config into $ROOT"
+log "enable $NAME.service and reboot to use it"

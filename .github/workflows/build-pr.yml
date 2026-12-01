@@ -36,47 +36,79 @@ concurrency:
 jobs:
   # Builds cost real machines, so they run only for trusted authors:
   # collaborators, anyone in .github/VOUCHED.td (read from the default
-  # branch, so a PR cannot vouch for itself), or a PR a maintainer has
-  # labelled "build-approved". Untrusted PRs stop here while the required
+  # branch, so a PR cannot vouch for itself), or an unknown author's PR
+  # triggered by applying the "build-approved" label (cleared on
+  # synchronize/reopened). Untrusted PRs stop here while the required
   # `result` stays pending until a maintainer approves.
   gate:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
     outputs:
       trusted: ${{ steps.gate.outputs.trusted }}
       vouch_status: ${{ steps.vouch.outputs.status }}
     steps:
-      - id: vouch
-        if: github.event_name == 'pull_request'
-        uses: mitchellh/vouch/action/check-user@d66fa29a64600490892131ad87597c30c91fcac4 # v1.5.0
+      # Never check out the PR head or its merge ref: .github/VOUCHED.td and
+      # .github/scripts/* must come from the default branch.
+      - if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          user: ${{ github.event.pull_request.user.login }}
-          allow-fail: true
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      - id: approval
+          ref: refs/heads/${{ github.event.repository.default_branch }}
+          sparse-checkout: .github
+          persist-credentials: false
+      - id: vouch
         if: github.event_name == 'pull_request'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
-            const { data: pr } = await github.rest.pulls.get({
-              ...context.repo, pull_number: context.payload.pull_request.number,
+            const { readFileSync } = require('fs');
+            const { authorStatus } = require('./.github/scripts/auto-merge-pr.cjs');
+            const status = await authorStatus({
+              github, context, login: context.payload.pull_request.user.login,
+              vouched: readFileSync('.github/VOUCHED.td', 'utf8'),
             });
-            // Approving or rerunning a held run keeps its original event,
-            // which may predate the label. Read the current approval instead.
-            core.setOutput('approved', pr.state === 'open' &&
-              pr.head.sha === context.payload.pull_request.head.sha &&
-              pr.labels.some(label => label.name === 'build-approved'));
+            core.setOutput('status', status);
+            let approved = false;
+            if (status === 'unknown' &&
+                context.payload.action === 'labeled' &&
+                context.payload.label?.name === 'build-approved') {
+              const expected = context.payload.pull_request;
+              const { data: pr } = await github.rest.pulls.get({
+                ...context.repo, pull_number: expected.number,
+              });
+              const since = Date.parse(expected.updated_at);
+              if (pr.state === 'open' && pr.head.sha === expected.head.sha &&
+                  pr.labels.some(label => label.name === 'build-approved') &&
+                  Number.isFinite(since)) {
+                const events = await github.paginate(github.rest.issues.listEvents, {
+                  ...context.repo, issue_number: expected.number, per_page: 100,
+                });
+                let reopened = false;
+                for (const e of events) {
+                  const at = Date.parse(e.created_at);
+                  if (e.event === 'reopened' && at >= since) reopened = true;
+                  else if (e.event === 'labeled' && e.label?.name === 'build-approved' && at >= since) reopened = false;
+                }
+                approved = !reopened;
+              }
+            }
+            core.setOutput('approved', approved);
       - id: gate
         env:
           STATUS: ${{ github.event_name == 'workflow_dispatch' && 'dispatch' || steps.vouch.outputs.status }}
           AUTHOR: ${{ github.event.pull_request.user.login }}
-          APPROVED: ${{ steps.approval.outputs.approved || 'false' }}
+          APPROVED: ${{ steps.vouch.outputs.approved || 'false' }}
         run: |
           case "$STATUS" in
             bot|collaborator|vouched|dispatch) trusted=true ;;
             # A denouncement is absolute: the label cannot override it.
             denounced) trusted=false ;;
-            unknown) trusted=$APPROVED ;;
+            unknown)
+              if [[ $APPROVED == true ]]; then trusted=true; else trusted=false; fi
+              ;;
             *) trusted=false ;;
           esac
           echo "trusted=$trusted" >> "$GITHUB_OUTPUT"
@@ -86,8 +118,10 @@ jobs:
             echo "::warning::Author $AUTHOR is not trusted ($STATUS). Skipping build planning and package builds."
             if [[ $STATUS == denounced ]]; then
               echo "::warning::The author is denounced in .github/VOUCHED.td; the build-approved label does not apply."
-            else
+            elif [[ $STATUS == unknown ]]; then
               echo "::warning::A maintainer can add the author to .github/VOUCHED.td, or apply the 'build-approved' label to build this PR."
+            else
+              echo "::warning::Author trust could not be verified ($STATUS); builds are blocked."
             fi
           fi
 
