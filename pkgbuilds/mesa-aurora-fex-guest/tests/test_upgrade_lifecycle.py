@@ -709,6 +709,15 @@ class UpgradeLifecycleTests(unittest.TestCase):
             ('btrfs_subvol_ancestor_bind_overlay', '20 1 0:36 /@ / rw - btrfs /dev/nvme0n1p2 rw,subvol=/@\n',
              '900 1 0:36 /@ /mnt/root ro - btrfs /dev/nvme0n1p2 ro,subvol=/@\n'
              '901 1 0:50 / /mnt/ov ro - overlay overlay ro,lowerdir=/mnt/root/usr/share/guestos/aurora-fex-mesa-layer:/srv/x'),
+            ('btrfs_subvol_escaped_space_bind', '20 1 0:36 /@aurora\\040root / rw - btrfs /dev/nvme0n1p2 rw\n',
+             '900 1 0:36 /@aurora\\040root/usr/share/guestos/aurora-fex-mesa-layer /mnt/mesa ro - btrfs /dev/nvme0n1p2 ro'),
+            ('btrfs_subvol_escaped_space_ancestor_overlay', '20 1 0:36 /@aurora\\040root / rw - btrfs /dev/nvme0n1p2 rw\n',
+             '900 1 0:36 /@aurora\\040root /mnt/my\\040root ro - btrfs /dev/nvme0n1p2 ro\n'
+             '901 1 0:50 / /mnt/ov ro - overlay overlay ro,lowerdir=/mnt/my\\040root/usr/share/guestos/aurora-fex-mesa-layer:/srv/x'),
+            ('relative_lowerdir_fails_closed', '20 1 0:1 / / rw - ext4 /dev/root rw\n',
+             '901 1 0:50 / /mnt/ov ro - overlay overlay ro,lowerdir=usr/lib:/srv/base'),
+            ('dotdot_lowerdir_fails_closed', '20 1 0:1 / / rw - ext4 /dev/root rw\n',
+             '901 1 0:50 / /mnt/ov ro - overlay overlay ro,lowerdir=/usr/share/guestos/../guestos/aurora-fex-mesa-layer:/srv/x'),
         )
         for label, self_mi, proc_mi in cases:
             for mode in ('ctl', 'install'):
@@ -724,12 +733,14 @@ class UpgradeLifecycleTests(unittest.TestCase):
                         self.assertFalse(h.tx_lock.exists())
 
         # Negative control: normal Steam pressure-vessel container bind of /usr at
-        # /run/host/usr with NO overlay referencing $LAYER must NOT block upgrades!
+        # /run/host/usr and standard Docker overlay2 absolute lowerdirs (including
+        # names containing "..") with NO reference to $LAYER must NOT block upgrades!
         with tempfile.TemporaryDirectory(prefix='mesa cleanpv ') as tmp:
             h = UpgradeHarness(Path(tmp))
             h.add_foreign_namespace_mount(
                 5002, '4026539999',
-                '900 1 0:1 /usr /run/host/usr ro - ext4 /dev/root ro',
+                '900 1 0:1 /usr /run/host/usr ro - ext4 /dev/root ro\n'
+                '901 1 0:63 / /var/lib/docker/overlay2/abc/merged rw - overlay overlay rw,lowerdir=/var/lib/docker/overlay2/l/ABCDEF:/srv/foo..bar,upperdir=/var/lib/docker/overlay2/abc/diff,workdir=/var/lib/docker/overlay2/abc/work',
             )
             r = h.run_ctl('pre-upgrade')
             self.assertEqual(r.returncode, 0, r.stderr)
