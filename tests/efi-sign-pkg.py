@@ -8,6 +8,7 @@ import hashlib
 import io
 import os
 import shutil
+import stat
 import struct
 import subprocess
 import tarfile
@@ -296,6 +297,7 @@ class EfiSignPkgTest(unittest.TestCase):
         r2 = self.run_tool("attach", "--sig-dir", str(self.sig_dir), "--cert", str(self.root_crt), str(raw), str(out2))
         self.assertEqual(r2.returncode, 0, r2.stderr)
         self.assertEqual(sha256_hex(out1.read_bytes()), sha256_hex(out2.read_bytes()))
+        self.assertEqual(stat.S_IMODE(out1.stat().st_mode), 0o644)
 
         rv = self.run_tool("verify", "--cert", str(self.root_crt), str(raw), str(out1))
         self.assertEqual(rv.returncode, 0, rv.stderr)
