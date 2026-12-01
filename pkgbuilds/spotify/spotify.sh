@@ -9,5 +9,21 @@ if [[ -f "${XDG_CONFIG_HOME}/spotify-flags.conf" ]]; then
     echo "User flags:" "${SPOTIFY_USER_FLAGS[@]}"
 fi
 
+# Spotify runs on XWayland unless the last --ozone-platform says otherwise. There,
+# decoding video in hardware crashes its GPU process: ANGLE opens the X11 display
+# as a Wayland one. Decode in software until Chromium names the platform.
+# https://issues.chromium.org/issues/567222741
+platform=x11
+for flag in "${SPOTIFY_USER_FLAGS[@]}" "$@"; do
+    if [[ $flag == -?(-)ozone-platform=* ]]; then
+        platform=${flag#*=}
+    fi
+done
+
+XWAYLAND_FLAGS=()
+if [[ $platform == "x11" ]]; then
+    XWAYLAND_FLAGS=(--disable-accelerated-video-decode)
+fi
+
 # Launch Spotify with the given flags
-exec /opt/spotify/spotify "${SPOTIFY_USER_FLAGS[@]}" "$@"
+exec /opt/spotify/spotify "${XWAYLAND_FLAGS[@]}" "${SPOTIFY_USER_FLAGS[@]}" "$@"
