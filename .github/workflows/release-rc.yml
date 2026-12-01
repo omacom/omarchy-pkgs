@@ -25,7 +25,60 @@ on:
   workflow_dispatch:
 
 jobs:
+  # Resolve refs/heads/rc once before the architecture matrix starts, so a push
+  # to rc mid-run cannot split x86_64 and aarch64 across two commits. Archive
+  # the two pinned recipe directories so both legs unpack the exact same
+  # snapshot even if rc is force-pushed afterward.
+  pins:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      rc_commit: ${{ steps.checkout.outputs.commit }}
+      pkgver: ${{ steps.resolve.outputs.pkgver }}
+      packages: ${{ steps.resolve.outputs.packages }}
+    steps:
+      - id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/rc
+          sparse-checkout: |
+            pkgbuilds/omarchy
+            pkgbuilds/omarchy-settings
+            pkgbuilds/omarchy-boot-systemd
+          persist-credentials: false
+      - name: Archive rc pins
+        id: resolve
+        env:
+          RC_COMMIT: ${{ steps.checkout.outputs.commit }}
+        run: |
+          set -euo pipefail
+          [[ "$RC_COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "invalid rc commit: $RC_COMMIT" >&2; exit 1; }
+          [[ -f pkgbuilds/omarchy/PKGBUILD && -f pkgbuilds/omarchy-settings/PKGBUILD ]] || { echo "missing rc pin PKGBUILDs" >&2; exit 1; }
+          pkgver=$(grep -m1 '^pkgver=' pkgbuilds/omarchy/PKGBUILD | cut -d= -f2)
+          [[ -n "$pkgver" ]] || { echo "missing pkgver in pkgbuilds/omarchy/PKGBUILD" >&2; exit 1; }
+          packages="omarchy-settings omarchy"
+          dirs=(pkgbuilds/omarchy pkgbuilds/omarchy-settings)
+          if [[ -f pkgbuilds/omarchy-boot-systemd/PKGBUILD ]]; then
+            packages+=" omarchy-boot-systemd"
+            dirs+=(pkgbuilds/omarchy-boot-systemd)
+          fi
+          git archive --format=tar -o rc-pins.tar HEAD -- "${dirs[@]}"
+          echo "pkgver=$pkgver" >> "$GITHUB_OUTPUT"
+          echo "packages=$packages" >> "$GITHUB_OUTPUT"
+          echo "pins: ${RC_COMMIT:0:7} (rc), omarchy $pkgver ($packages)"
+      - name: Upload pinned recipes
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rc-pins-${{ steps.checkout.outputs.commit }}
+          path: rc-pins.tar
+          if-no-files-found: error
+          overwrite: ${{ github.run_attempt != '1' }}
+          retention-days: 7
+
   build:
+    needs: pins
     # The runners package_runner names for these packages.
     runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || fromJSON('["self-hosted","omarchy-builder"]') }}
     timeout-minutes: 180
@@ -35,37 +88,48 @@ jobs:
       fail-fast: true
       matrix:
         arch: [x86_64, aarch64]
-    outputs:
-      rc_commit: ${{ steps.pins.outputs.rc_commit }}
-      pkgver: ${{ steps.pins.outputs.pkgver }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Take the pins from the rc branch
-        id: pins
+      - name: Download pinned recipes
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rc-pins-${{ needs.pins.outputs.rc_commit }}
+          path: .rc-pins
+      - name: Take the pins from the resolved rc commit
+        env:
+          RC_COMMIT: ${{ needs.pins.outputs.rc_commit }}
+          PKGVER: ${{ needs.pins.outputs.pkgver }}
+          PACKAGES: ${{ needs.pins.outputs.packages }}
         run: |
           set -euo pipefail
-          git fetch --no-tags --depth=1 origin rc
-          git checkout FETCH_HEAD -- pkgbuilds/omarchy pkgbuilds/omarchy-settings
-          pkgver=$(grep -m1 '^pkgver=' pkgbuilds/omarchy/PKGBUILD | cut -d= -f2)
-          echo "rc_commit=$(git rev-parse FETCH_HEAD)" >> "$GITHUB_OUTPUT"
-          echo "pkgver=$pkgver" >> "$GITHUB_OUTPUT"
-          echo "tooling: $(git rev-parse --short HEAD) (master)  pins: $(git rev-parse --short FETCH_HEAD) (rc), omarchy $pkgver"
-      - name: Build omarchy-settings and omarchy (${{ matrix.arch }})
+          for pkg in $PACKAGES; do rm -rf "pkgbuilds/$pkg"; done
+          tar -xf .rc-pins/rc-pins.tar
+          rm -rf .rc-pins
+          echo "tooling: $(git rev-parse --short HEAD) (master)  pins: ${RC_COMMIT:0:7} (rc), omarchy $PKGVER ($PACKAGES)"
+      - name: Build pinned release packages (${{ matrix.arch }})
         id: build
         env:
           CONTAINER_ENGINE: docker
           OMARCHY_RC_PINS: "1"
+          PKGVER: ${{ needs.pins.outputs.pkgver }}
+          PACKAGES: ${{ needs.pins.outputs.packages }}
         run: |
           set -euo pipefail
-          plan=$(bin/build --dry-run --mirror rc --arch "${{ matrix.arch }}" --package omarchy-settings omarchy 2>&1 | grep -E '^==> Plan complete' || true)
+          read -ra pkg_list <<<"$PACKAGES"
+          plan=$(bin/build --dry-run --mirror rc --arch "${{ matrix.arch }}" --package "${pkg_list[@]}" 2>&1 | grep -E '^==> Plan complete' || true)
           if [[ -n "$plan" && -z "$(sed -E 's/.*would build: *//' <<<"$plan" | tr -d '[:space:]')" ]]; then
-            echo "==> rc/${{ matrix.arch }} already serves omarchy ${{ steps.pins.outputs.pkgver }}, nothing to build"
+            echo "==> rc/${{ matrix.arch }} already serves omarchy $PKGVER, nothing to build"
             echo "built=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          bin/build --mirror rc --arch "${{ matrix.arch }}" --package omarchy-settings omarchy
+          # Fetch the pinned commit once (~97 MB shallow) and verify its exact
+          # makepkg git-archive SHA-256 instead of cloning 1+ GB 3x per arch.
+          src_dir=$(mktemp -d "$RUNNER_TEMP/omarchy-src.XXXXXX")
+          trap 'rm -rf "$src_dir"' EXIT
+          helpers/fetch-omarchy-src "$src_dir" "${pkg_list[@]}"
+          bin/build --mirror rc --arch "${{ matrix.arch }}" --omarchy-src "$src_dir" --package "${pkg_list[@]}"
           echo "built=true" >> "$GITHUB_OUTPUT"
       # The upload action rejects ':' in a path; the files ride inside a tar
       # (helpers/artifact-helpers.sh), as in build-pr.yml. Its name carries
@@ -81,13 +145,13 @@ jobs:
         if: steps.build.outputs.built == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-rc-${{ matrix.arch }}-${{ github.run_id }}
+          name: release-rc-${{ matrix.arch }}-${{ needs.pins.outputs.rc_commit }}-${{ github.run_id }}
           path: packages-${{ matrix.arch }}.tar
           if-no-files-found: error
           retention-days: 7
 
   publish:
-    needs: build
+    needs: [pins, build]
     runs-on: ubuntu-latest
     environment: publish
     timeout-minutes: 30
@@ -104,7 +168,7 @@ jobs:
       # An architecture whose pins rc already serves uploaded nothing.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: release-rc-*-${{ github.run_id }}
+          pattern: release-rc-*-${{ needs.pins.outputs.rc_commit }}-${{ github.run_id }}
           path: artifacts
       - name: Collect the builds
         run: |
@@ -173,7 +237,8 @@ jobs:
       - name: Carry the pins into edge
         id: edge
         env:
-          PKGVER: ${{ needs.build.outputs.pkgver }}
+          PKGVER: ${{ needs.pins.outputs.pkgver }}
+          PACKAGES: ${{ needs.pins.outputs.packages }}
           GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
           RCLONE_CONFIG_R2_TYPE: s3
@@ -190,10 +255,10 @@ jobs:
           for arch in x86_64 aarch64; do
             # The builder image runs as its own user, not the runner's.
             mkdir -p "edge-carry/$arch" && chmod 777 "edge-carry/$arch"
-            # The pair's filenames come from rc's database, so edge gets the
+            # The release filenames come from rc's database, so edge gets the
             # very files rc serves, not whatever else shares the version.
             if docker run --rm \
-              -e ARCH="$arch" -e PKGVER \
+              -e ARCH="$arch" -e PKGVER -e PACKAGES \
               -e GPG_PRIVATE_KEY -e GPG_PASSPHRASE -e OMARCHY_PUBLISH_PREFIX \
               -e RCLONE_CONFIG_R2_TYPE -e RCLONE_CONFIG_R2_PROVIDER -e RCLONE_CONFIG_R2_ENDPOINT -e RCLONE_CONFIG_R2_NO_CHECK_BUCKET \
               -e RCLONE_CONFIG_R2_ACCESS_KEY_ID -e RCLONE_CONFIG_R2_SECRET_ACCESS_KEY \
@@ -201,13 +266,14 @@ jobs:
                 set -euo pipefail
                 rc="R2:omarchy-pkgs/${OMARCHY_PUBLISH_PREFIX:+$OMARCHY_PUBLISH_PREFIX/}rc/$ARCH"
                 rclone copy "$rc/omarchy.db.tar.zst" /carry/db --s3-no-head
-                files=$(tar -xO --zstd -f /carry/db/omarchy.db.tar.zst --wildcards "*/desc" | awk -v want="$PKGVER" "
+                expected=$(wc -w <<<"$PACKAGES")
+                files=$(tar -xO --zstd -f /carry/db/omarchy.db.tar.zst --wildcards "*/desc" | awk -v want="$PKGVER" -v pkgs=" $PACKAGES " "
                   \$0 == \"%FILENAME%\" { getline; file = \$0; next }
                   \$0 == \"%NAME%\"     { getline; name = \$0; next }
                   \$0 == \"%VERSION%\"  { getline; v = \$0; sub(/-[^-]*\$/, \"\", v)
-                                           if ((name == \"omarchy\" || name == \"omarchy-settings\") && v == want) print file }")
-                if [[ $(wc -w <<<"$files") -ne 2 ]]; then
-                  echo "rc/$ARCH does not serve the omarchy $PKGVER pair (found: ${files:-nothing})"
+                                           if (index(pkgs, \" \" name \" \") && v == want) print file }")
+                if [[ $(wc -w <<<"$files") -ne $expected ]]; then
+                  echo "rc/$ARCH does not serve the omarchy $PKGVER packages ($PACKAGES; found: ${files:-nothing})"
                   exit 1
                 fi
                 for f in $files; do rclone copy "$rc/$f" /carry --s3-no-head; done
@@ -232,8 +298,8 @@ jobs:
         env:
           OUTCOME: ${{ steps.publish.outcome == 'success' && steps.edge.outcome || steps.publish.outcome }}
           ACTOR: ${{ github.triggering_actor }}
-          PKGVER: ${{ needs.build.outputs.pkgver }}
-          RC_COMMIT: ${{ needs.build.outputs.rc_commit }}
+          PKGVER: ${{ needs.pins.outputs.pkgver }}
+          RC_COMMIT: ${{ needs.pins.outputs.rc_commit }}
           OMARCHY_PUBLISH_PREFIX: ${{ vars.OMARCHY_PUBLISH_PREFIX }}
         run: |
           set -euo pipefail
@@ -283,6 +349,10 @@ jobs:
       - name: Append to the publish log in the bucket
         if: always() && hashFiles('release-record.json') != ''
         env:
+          # Pinned by version and sha256; prefixed PINNED_ because rclone reads
+          # RCLONE_* env vars as CLI flags (RCLONE_VERSION fails parsing --version).
+          PINNED_RCLONE_VERSION: 1.76.0
+          PINNED_RCLONE_SHA256: b00f00b3266c3764413afe599d3ec316f6f43b3e0ea8a0bc1d186d2133e46df7
           RCLONE_CONFIG_R2_TYPE: s3
           RCLONE_CONFIG_R2_PROVIDER: Cloudflare
           RCLONE_CONFIG_R2_NO_CHECK_BUCKET: "true"
@@ -290,10 +360,15 @@ jobs:
           RCLONE_CONFIG_R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           RCLONE_CONFIG_R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
         run: |
+          set -euo pipefail
           # A run that published nothing changed nothing; its summary keeps it.
-          [[ $(jq '.slots | length' release-record.json) -gt 0 ]] || exit 0
-          curl -fsSL https://downloads.rclone.org/rclone-current-linux-amd64.zip -o rclone.zip && unzip -jq rclone.zip '*/rclone' && chmod +x rclone
-          ./rclone copy R2:omarchy-pkgs/publish-log.jsonl . --s3-no-head 2>/dev/null || : > publish-log.jsonl
-          jq -c . release-record.json >> publish-log.jsonl
-          ./rclone copyto publish-log.jsonl R2:omarchy-pkgs/publish-log.jsonl --s3-no-head
-          echo "log now has $(wc -l < publish-log.jsonl) entries"
+          slot_count=$(jq -e '.slots | length' release-record.json)
+          (( slot_count > 0 )) || exit 0
+          rclone_dir=$(mktemp -d "$RUNNER_TEMP/rclone.XXXXXX")
+          trap 'rm -rf "$rclone_dir"' EXIT
+          curl -fsSL --connect-timeout 10 --max-time 120 --retry 3 --retry-max-time 180 -o "$rclone_dir/rclone.zip" \
+            "https://downloads.rclone.org/v$PINNED_RCLONE_VERSION/rclone-v$PINNED_RCLONE_VERSION-linux-amd64.zip"
+          echo "$PINNED_RCLONE_SHA256  $rclone_dir/rclone.zip" | sha256sum --check --strict
+          unzip -oqj "$rclone_dir/rclone.zip" "rclone-v$PINNED_RCLONE_VERSION-linux-amd64/rclone" -d "$rclone_dir"
+          chmod +x "$rclone_dir/rclone"
+          bin/append-publish-log --rclone "$rclone_dir/rclone" --remote R2:omarchy-pkgs release-record.json
