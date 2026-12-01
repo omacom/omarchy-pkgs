@@ -39,6 +39,20 @@ pass "a bad package name is refused"
 plan --channels >/dev/null && fail "a bare --channels was accepted"
 pass "a bare --channels is refused"
 
+refuse() { # refuse <label> <expected-stderr> <plan args...>
+  local label=$1 expected=$2; shift 2
+  plan "$@" >"$T/out" && fail "$label (unexpected success)"
+  [[ ! -s $T/out ]] || fail "$label (unexpected stdout: $(cat -v "$T/out"))"
+  cmp -s "$T/err" <(printf '%s\n' "$expected") && pass "$label" || fail "$label (stderr: $(cat -v "$T/err"))"
+}
+refuse "a leading-dash package name is refused" "::error::Not a package name: --remote" --channels "stable" gone --remote
+refuse "whitespace-only channels are refused" '::error::usage: unpublish-plan --channels "<edge rc stable>" <pkgbase...>' --channels "   " gone
+refuse "multiline channels are refused" "::error::Channels must be a single space-separated line" --channels $'stable\nedge' gone
+refuse "multiline package names emit a single safe annotation" "::error::Package names must be single-line" --channels "stable" $'foo\n::warning::injected'
+refuse "backslashes in channels are not unescaped" '::error::Unknown channel: sta\ble' --channels 'sta\ble' gone
+mkdir -p "$T/glob-cwd" && : > "$T/glob-cwd/stable"
+(cd "$T/glob-cwd" && refuse "a globbing channel name is refused without expansion" "::error::Unknown channel: st*" --channels "st*" gone)
+
 recipe broken "x86_64 aarch64"
 sed -i '1i return 1' "$T/pkgbuilds/broken/PKGBUILD"
 plan --channels "stable" gone >/dev/null && fail "a plan was made although a PKGBUILD could not be read"

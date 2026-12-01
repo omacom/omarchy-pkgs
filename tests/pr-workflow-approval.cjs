@@ -1,5 +1,5 @@
 const assert = require('node:assert/strict');
-const { readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync } = require('node:fs');
+const { readdirSync, readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync } = require('node:fs');
 const { join } = require('node:path');
 const { tmpdir } = require('node:os');
 const { test } = require('node:test');
@@ -59,7 +59,7 @@ function fixture(initial = [run(1, TESTS, { created_at: earlier }), run(2, BUILD
     },
   };
   const invoke = overrides => approve({
-    github, context: { repo, payload: { action: 'labeled', pull_request: clone(pr) } },
+    github, context: { repo, payload: { action: 'labeled', label: { name: 'build-approved' }, pull_request: clone(pr) } },
     core: { info() {} }, vouchStatus: 'unknown', attempts: 6,
     sleep: async () => {
       state.tick++;
@@ -195,13 +195,29 @@ test('a lone build left pending behind an older in-flight build does not hold ba
   assert.deepEqual(state.transitions, []);
 });
 
-test('reopening a labeled PR waits for its new tests, even if old tests passed at the same SHA', async () => {
+test('reopening a labeled PR waits for its new tests for a vouched author, and skips unknown authors', async () => {
   const { state, invoke } = fixture([
     run(1, TESTS, { created_at: earlier, conclusion: 'success' }), run(2, BUILD),
   ], { onSleep(state) { if (state.tick === 2) state.runs.push(run(3, TESTS)); } });
-  await invoke({ context: { repo: { owner: 'omacom', repo: 'omarchy-pkgs' },
-    payload: { action: 'reopened', pull_request: clone(pr) } } });
+  await invoke({
+    vouchStatus: 'vouched',
+    context: { repo: { owner: 'omacom', repo: 'omarchy-pkgs' },
+      payload: { action: 'reopened', pull_request: clone(pr) } },
+  });
   assert.deepEqual(state.approved, [2, 3]);
+
+  for (const [desc, payload] of [
+    ['synchronize', { action: 'synchronize', pull_request: clone(pr) }],
+    ['reopened', { action: 'reopened', pull_request: clone(pr) }],
+    ['unrelated label', { action: 'labeled', label: { name: 'needs-review' }, pull_request: clone(pr) }],
+  ]) {
+    const unknown = fixture([run(1, TESTS), run(2, BUILD)]);
+    await unknown.invoke({
+      vouchStatus: 'unknown',
+      context: { repo: { owner: 'omacom', repo: 'omarchy-pkgs' }, payload },
+    });
+    assert.deepEqual(unknown.state.approved, [], desc);
+  }
 });
 
 test('missing current runs time out without approving stale builds', async () => {
@@ -216,32 +232,173 @@ test('API failure is reported rather than silently treated as approval', async (
   assert.deepEqual(state.approved, []);
 });
 
-// Execute the actual build workflow's approval script and shell gate. This
-// covers the stale event payload that originally accompanied held PR runs.
+// Execute the actual build workflow's vouch/approval script and shell gate.
 const workflow = readFileSync(join(__dirname, '../.github/workflows/build-pr.yml'), 'utf8');
-const approvalScript = workflow.match(/- id: approval[\s\S]*?script: \|\n([\s\S]*?)(?=      # One matrix)/)[1]
-  .split('\n').map(line => line.replace(/^            /, '')).join('\n');
 const gateScript = workflow.match(/          case "\$STATUS" in[\s\S]*?          esac/)[0] + '\nprintf "%s" "$trusted"';
 
-test('the build reads the live label rather than its pre-label event payload', async () => {
-  const execute = new (Object.getPrototypeOf(async function () {}).constructor)('github', 'context', 'core', approvalScript);
-  for (const [current, approved] of [
-    [pr, true], [{ ...pr, labels: [] }, false],
-    [{ ...pr, head: { ...pr.head, sha: 'new-sha' } }, false],
-    [{ ...pr, state: 'closed' }, false],
-  ]) {
-    const outputs = {};
-    await execute({ rest: { pulls: { get: async () => ({ data: current }) } } },
-      { repo: {}, payload: { pull_request: { ...pr, labels: [] } } },
-      { setOutput: (key, value) => { outputs[key] = value; } });
-    assert.equal(outputs.approved, approved);
+function parseWorkflowJobs(text) {
+  const jobs = new Map();
+  let current = null;
+  for (const line of text.slice(text.indexOf("\njobs:\n") + 7).split("\n")) {
+    if (line && !line.startsWith(" ") && !line.startsWith("#")) break;
+    const header = line.match(/^  ([A-Za-z0-9_-]+):\s*$/);
+    if (header) {
+      current = { name: header[1], lines: [] };
+      jobs.set(current.name, current);
+    } else if (current && !/^\s*#/.test(line)) {
+      current.lines.push(line);
+    }
   }
+  return new Map([...jobs].map(([name, { lines }]) => {
+    const body = lines.join("\n");
+    const needs = [];
+    for (let i = 0; i < lines.length; i++) {
+      const m = lines[i].match(/^    needs:\s*(.*)$/);
+      if (!m) continue;
+      const v = m[1].trim();
+      if (v.startsWith("[")) needs.push(...v.slice(1, -1).split(",").map(s => s.trim()).filter(Boolean));
+      else if (v) needs.push(v);
+      else while (lines[i + 1]?.match(/^      -\s*(\S+)/)) needs.push(lines[++i].match(/^      -\s*(\S+)/)[1]);
+    }
+    const condition = body.match(/^    if:\s*(.+)$/m)?.[1].trim() ?? "";
+    return [name, { name, body, needs, condition }];
+  }));
+}
+
+test('no workflow or action uses mitchellh/vouch or setup-nu', () => {
+  const scan = dir => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) scan(full);
+      else if (/\.ya?ml$/.test(entry.name)) {
+        const uses = readFileSync(full, 'utf8').split('\n').filter(l => /^\s*(?:-\s*)?uses:/.test(l)).join('\n');
+        assert.doesNotMatch(uses, /mitchellh\/vouch|hustcer\/setup-nu/, full);
+      }
+    }
+  };
+  scan(join(__dirname, '../.github/workflows'));
+  scan(join(__dirname, '../.github/actions'));
+});
+
+test('build-pr.yml runs gate before planning and package build jobs', () => {
+  const jobs = parseWorkflowJobs(workflow);
+  const gate = jobs.get('gate');
+  const changes = jobs.get('changes');
+  const build = jobs.get('build');
+  const result = jobs.get('result');
+
+  assert.ok(gate && changes && build && result);
+  assert.doesNotMatch(gate.body, /git\s+(?:fetch|checkout)\b|pkgbuilds\/|bin\/build-matrix|bin\/build\b|head\.sha \}\}|head\.ref \}\}|refs\/pull\//);
+  assert.equal((gate.body.match(/actions\/checkout/g) || []).length, 1);
+  assert.match(gate.body, /permissions:\n      contents: read\n      issues: read\n      pull-requests: read\n    outputs:\n/);
+  assert.doesNotMatch(gate.body, /: write\b/);
+  assert.match(gate.body, /ref: refs\/heads\/\$\{\{ github\.event\.repository\.default_branch \}\}\n          sparse-checkout: \.github\n          persist-credentials: false\n/);
+  assert.deepEqual(changes.needs, ['gate']);
+  assert.equal(changes.condition, "needs.gate.outputs.trusted == 'true'");
+  assert.deepEqual(build.needs, ['changes']);
+  assert.equal(build.condition, "needs.changes.outputs.count != '0'");
+  assert.deepEqual([...result.needs].sort(), ['build', 'changes', 'gate']);
+  assert.equal(result.condition, 'always()');
+
+  const behindGate = (name, seen = new Set()) => {
+    const job = !seen.has(name) && jobs.get(name);
+    if (!job || /\b(?:always|failure|cancelled)\s*\(/.test(job.condition)) return false;
+    seen.add(name);
+    return name === 'changes' || job.needs.some(dep => behindGate(dep, seen));
+  };
+  const checkoutOrPlan = /actions\/checkout|git\s+(?:fetch|checkout)\b|pkgbuilds\/|bin\/build-matrix|bin\/build\b/;
+  for (const job of jobs.values()) {
+    if (job.name !== 'gate' && checkoutOrPlan.test(job.body)) {
+      assert.ok(behindGate(job.name), `${job.name} must run behind gate`);
+    }
+  }
+});
+
+test('build-pr.yml gate uses authorStatus and honors build-approved only on build-approved labeled events', async () => {
+  const vouchScript = workflow.match(/      - id: vouch\n(?:        [^\n]*\n)*?        with:\n          script: \|\n([\s\S]*?)(?=      - id: gate)/)[1]
+    .split('\n').map(line => line.replace(/^            /, '')).join('\n');
+  const execute = new (Object.getPrototypeOf(async function () {}).constructor)('github', 'context', 'core', 'require', vouchScript);
+  const autoMerge = require('../.github/scripts/auto-merge-pr.cjs');
+  const runVouch = async ({ login = 'stranger', action = 'labeled', label = { name: 'build-approved' }, current = pr, payloadPr = pr, permission, permError, pullError, events = [], eventsError } = {}) => {
+    let pullReads = 0;
+    const outputs = {};
+    const repo = { owner: 'omacom', repo: 'omarchy-pkgs' };
+    const github = {
+      rest: {
+        repos: { getCollaboratorPermissionLevel: async () => {
+          if (permError) throw permError;
+          if (permission === undefined) throw Object.assign(new Error('404'), { status: 404 });
+          return { data: { permission } };
+        } },
+        pulls: { get: async () => { pullReads++; if (pullError) throw pullError; return { data: current }; } },
+        issues: { listEvents() {} },
+      },
+      paginate: async (method, args) => {
+        assert.equal(method, github.rest.issues.listEvents);
+        assert.deepEqual(args, { ...repo, issue_number: payloadPr.number, per_page: 100 });
+        if (eventsError) throw eventsError;
+        return events;
+      },
+    };
+    const fakeRequire = id => id === 'fs' ? { readFileSync: () => 'github:vic\n-github:mallory spam\n' } : autoMerge;
+    const payload = { action, ...(label == null ? {} : { label }), pull_request: { ...payloadPr, user: { login }, labels: [] } };
+    await execute(github, { repo: { owner: 'omacom', repo: 'omarchy-pkgs' }, payload },
+      { setOutput: (k, v) => { outputs[k] = v; } }, fakeRequire);
+    return { outputs, pullReads };
+  };
+
+  for (const [opts, status] of [
+    [{ login: 'omarchy-pkgs-sync[bot]' }, 'bot'],
+    [{ login: 'wes', permission: 'write' }, 'collaborator'],
+    [{ login: 'vic' }, 'vouched'],
+    [{ login: 'mallory' }, 'denounced'],
+    [{ login: 'stranger', permError: Object.assign(new Error('422'), { status: 422 }) }, 'error'],
+  ]) {
+    const res = await runVouch(opts);
+    assert.deepEqual(res.outputs, { status, approved: false }, status);
+    assert.equal(res.pullReads, 0, status);
+  }
+
+  for (const [desc, current, approved] of [
+    ['matching head and label', pr, true],
+    ['missing label', { ...pr, labels: [] }, false],
+    ['moved head sha', { ...pr, head: { ...pr.head, sha: 'new-sha' } }, false],
+    ['closed PR', { ...pr, state: 'closed' }, false],
+  ]) {
+    const res = await runVouch({ current });
+    assert.deepEqual(res.outputs, { status: 'unknown', approved }, desc);
+    assert.equal(res.pullReads, 1, desc);
+  }
+
+  const newHead = { ...pr, head: { ...pr.head, sha: 'unreviewed-sha' } };
+  for (const [desc, opts] of [
+    ['unrelated label on new head with stale build-approved', { action: 'labeled', label: { name: 'needs-review' }, payloadPr: newHead, current: newHead }],
+    ['synchronize', { action: 'synchronize', label: null }],
+    ['reopened', { action: 'reopened', label: null }],
+    ['opened', { action: 'opened', label: null }],
+  ]) {
+    const res = await runVouch(opts);
+    assert.deepEqual(res.outputs, { status: 'unknown', approved: false }, desc);
+    assert.equal(res.pullReads, 0, desc);
+  }
+
+  assert.deepEqual((await runVouch({ events: [
+    { event: 'labeled', label: { name: 'build-approved' }, created_at: time },
+    { event: 'reopened', created_at: time },
+  ] })).outputs, { status: 'unknown', approved: false }, 'reopen after build-approved denies');
+  assert.deepEqual((await runVouch({ events: [
+    { event: 'reopened', created_at: time },
+    { event: 'labeled', label: { name: 'build-approved' }, created_at: time },
+  ] })).outputs, { status: 'unknown', approved: true }, 'same-second reopen then build-approved allows');
+
+  await assert.rejects(runVouch({ pullError: Object.assign(new Error('503'), { status: 503 }) }), /503/);
+  await assert.rejects(runVouch({ eventsError: Object.assign(new Error('503'), { status: 503 }) }), /503/);
 });
 
 test('the build gate permits a missing vouch only with approval, never a denouncement or lookup failure', () => {
   for (const [status, approved, expected] of [
-    ['unknown', 'true', 'true'], ['unknown', 'false', 'false'],
-    ['denounced', 'true', 'false'], ['', 'true', 'false'], ['unexpected', 'true', 'false'],
+    ['unknown', 'true', 'true'], ['unknown', 'false', 'false'], ['unknown', 'bogus', 'false'],
+    ['denounced', 'true', 'false'], ['error', 'true', 'false'], ['', 'true', 'false'], ['unexpected', 'true', 'false'],
     ['vouched', 'false', 'true'], ['collaborator', 'false', 'true'],
     ['bot', 'false', 'true'], ['dispatch', 'false', 'true'],
   ]) {
@@ -257,9 +414,17 @@ test('the build gate permits a missing vouch only with approval, never a denounc
 const resultJob = workflow.slice(workflow.indexOf('\n  result:\n'));
 const resultName = resultJob.match(/^    name: (.+)$/m)[1];
 const resultScript = resultJob.split('      - run: |\n')[1];
-function report({ trusted = 'false', vouch = 'unknown', empty = 'false', changes = 'success', build = 'skipped' } = {}) {
+function report({
+  trusted = 'false',
+  vouch = 'unknown',
+  empty = 'false',
+  gate = 'success',
+  changes = gate === 'success' && trusted === 'true' ? 'success' : 'skipped',
+  build = 'skipped',
+} = {}) {
   const needs = {
-    changes: { result: changes, outputs: { trusted, vouch_status: vouch, empty } },
+    gate: { result: gate, outputs: { trusted, vouch_status: vouch } },
+    changes: { result: changes, outputs: { empty } },
     build: { result: build },
   };
   // The reporting expressions use &&, || and string equality, with the
@@ -302,16 +467,22 @@ test('trusted tooling-only PRs still satisfy the required result without a packa
   const result = report({ trusted: 'true', vouch: 'vouched' });
   assert.equal(result.name, 'result');
   assert.equal(result.status, 0);
+  const dispatch = report({ trusted: 'true', vouch: '', build: 'success' });
+  assert.equal(dispatch.name, 'result');
+  assert.equal(dispatch.status, 0);
 });
 
 for (const [name, overrides] of [
   ['denounced author', { vouch: 'denounced' }],
-  ['failed trust lookup', { vouch: '', changes: 'failure' }],
+  ['vouch lookup error', { vouch: 'error' }],
+  ['failed trust lookup', { vouch: '', gate: 'failure' }],
+  ['cancelled trust lookup', { vouch: '', gate: 'cancelled' }],
   ['missing trust result', { vouch: '' }],
   ['missing gate output', { trusted: '' }],
-  ['failed planning', { changes: 'failure' }],
-  ['cancelled planning', { changes: 'cancelled' }],
-  ['empty PR', { empty: 'true' }],
+  ['failed planning', { trusted: 'true', changes: 'failure' }],
+  ['cancelled planning', { trusted: 'true', changes: 'cancelled' }],
+  ['unskipped planning on untrusted PR', { changes: 'success' }],
+  ['empty PR', { trusted: 'true', empty: 'true' }],
   ['cancelled build', { trusted: 'true', build: 'cancelled' }],
 ]) {
   test(`${name} fails the required result instead of masquerading as pending approval`, () => {
@@ -334,6 +505,7 @@ test('only same-repository sync branches queue behind an in-flight build', () =>
   assert.equal(cancels('omacom/omarchy-pkgs', 'auto/sync-upstream-ttfx'), false);
   assert.equal(cancels('omacom/omarchy-pkgs', 'auto/sync-rebuilds'), false);
   assert.equal(cancels('omacom/omarchy-pkgs', 'auto/track-branches-omarchy-dev-omarchy-settings-dev'), false);
+  assert.equal(cancels('omacom/omarchy-pkgs', 'auto/sync-five-minute-omarchy-dev-omarchy-settings-dev'), false);
   assert.equal(cancels('omacom/omarchy-pkgs', 'ttfx/fix'), true);
   assert.equal(cancels('someone/omarchy-pkgs', 'auto/sync-upstream'), true);
   assert.equal(cancels(undefined, ''), true); // workflow_dispatch
@@ -416,11 +588,12 @@ test('every bot lane opens its PRs per package through package-prs.yml', () => {
   assert.doesNotMatch(describe, /secrets\.|create-github-app-token|environment:/);
   assert.doesNotMatch(job('pr'), /sync-pr-body\.py/);
   assert.doesNotMatch(job('close-superseded'), /sync-pr-body\.py/);
-  // close-superseded paginates all open PRs (no 500-PR cap) and detects
-  // non-conflicting PRs whose edits already landed on master via merge-tree.
-  assert.doesNotMatch(job('close-superseded'), /--limit 500/);
-  assert.match(job('close-superseded'), /gh api graphql --paginate/);
-  assert.match(job('close-superseded'), /git merge-tree --write-tree HEAD FETCH_HEAD/);
+  // close-superseded judges the lane's own branches, which need every ref,
+  // and never lists every open PR: GitHub fails that query at random.
+  assert.match(job('close-superseded'), /\n          fetch-depth: 0\n/);
+  assert.doesNotMatch(job('close-superseded'), /gh api graphql|gh pr list/);
+  assert.match(prs, /\n      close-superseded:\n        description: .+?\n        type: boolean\n        default: true\n/);
+  assert.match(job('close-superseded'), /^    if: \$\{\{ !cancelled\(\) && inputs\.close-superseded \}\}\n/);
   assert.match(job('pr'), /^    needs: describe\n    if: \$\{\{ !cancelled\(\) && inputs\.groups != '\[\]' \}\}\n/);
   const choose = step("Choose this PR's description");
   assert.match(choose, /printf '%s\\n' "\$FALLBACK" > "\$RUNNER_TEMP\/pr-body\.md"/);
@@ -493,7 +666,7 @@ function runBlock(file, step) {
 // A fake gh for the merge App's steps: each PR's auto-merge state in a JSON
 // file, every call logged, gh pr merge arming the PR unless it is listed as
 // failing, and gh pr view failing for the PRs listed.
-function armFixture(prs, { failMerge = [], failView = [], failDisable = [] } = {}) {
+function armFixture(prs, { failMerge = [], failView = [], failDisable = [], failMergeTransition = {} } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'arm-'));
   const bin = join(dir, 'bin');
   mkdirSync(bin);
@@ -501,21 +674,34 @@ function armFixture(prs, { failMerge = [], failView = [], failDisable = [] } = {
   writeFileSync(state, JSON.stringify(prs));
   writeFileSync(join(bin, 'gh'), `#!/usr/bin/env node
 const fs = require('fs');
+const { execFileSync } = require('node:child_process');
 fs.appendFileSync(${JSON.stringify(join(dir, 'calls'))}, process.argv.slice(2).join(' ') + '\\n');
 const prs = JSON.parse(fs.readFileSync(${JSON.stringify(state)}, 'utf8'));
 const args = process.argv.slice(2);
-const n = args.find(a => /^[0-9]+$/.test(a));
+const n = args.find(a => /^[1-9][0-9]{0,9}$/.test(a));
 if (args[0] === 'pr' && args[1] === 'view') {
-  if (${JSON.stringify(failView)}.includes(n)) process.exit(1);
+  if (${JSON.stringify(failView)}.includes(n) || prs[n]?.failView) process.exit(1);
   const pr = prs[n];
+  const fields = args[args.indexOf('--json') + 1].split(',');
   const jq = args[args.indexOf('--jq') + 1];
-  const facts = jq.includes('headRefOid') ? [pr.state || 'OPEN', pr.isDraft || false, pr.base || 'master', pr.head || ''] : [];
-  if (jq.includes('autoMergeRequest')) facts.push(pr.armed ? 'true' : 'false');
-  console.log(facts.join(' '));
+  const all = {
+    state: pr.state || 'OPEN',
+    isDraft: Boolean(pr.isDraft),
+    baseRefName: pr.base || 'master',
+    headRefOid: pr.head || '',
+    autoMergeRequest: pr.armed ? {} : null,
+  };
+  const picked = Object.fromEntries(fields.map(k => [k, all[k]]));
+  process.stdout.write(execFileSync('jq', ['-r', jq], { input: JSON.stringify(picked), encoding: 'utf8' }));
 } else if (args[0] === 'pr' && args[1] === 'merge') {
   if (args.includes('--disable-auto')) {
     if (${JSON.stringify(failDisable)}.includes(n)) process.exit(1);
     prs[n].armed = false;
+  } else if (Object.prototype.hasOwnProperty.call(${JSON.stringify(failMergeTransition)}, n)) {
+    const { exit = 1, ...patch } = ${JSON.stringify(failMergeTransition)}[n];
+    Object.assign(prs[n], patch);
+    fs.writeFileSync(${JSON.stringify(state)}, JSON.stringify(prs));
+    process.exit(exit);
   } else if (${JSON.stringify(failMerge)}.includes(n)) process.exit(1);
   else prs[n].armed = true;
   fs.writeFileSync(${JSON.stringify(state)}, JSON.stringify(prs));
@@ -603,6 +789,32 @@ test('an empty plan arms nothing and passes', () => {
     assert.equal(result.status, 0, result.stdout + result.stderr);
     assert.deepEqual(f.outcomes(), {});
     assert.deepEqual(f.calls(), []);
+  } finally { f.cleanup(); }
+});
+
+test('the arm job accepts a peer merge or arm at the judged head/base and fails closed otherwise', () => {
+  const cases = [
+    ['101', 'a', { head: sha('a') }, { state: 'MERGED', armed: false }, 'success', ''],
+    ['102', 'b', { head: sha('b') }, { state: 'OPEN', armed: true }, 'success', ''],
+    ['103', 'c', { head: sha('c') }, { state: 'CLOSED', armed: false }, 'failure', 'gh pr merge failed'],
+    ['104', 'd', { head: sha('d') }, null, 'failure', 'gh pr merge failed'],
+    ['105', 'e', { head: sha('e') }, { failView: true }, 'failure', 'gh pr merge failed'],
+    ['106', 'f', { head: sha('f') }, { state: 'MERGED', head: sha('9'), armed: false }, 'failure', 'gh pr merge failed'],
+    ['107', '1', { head: sha('1') }, { state: 'OPEN', base: 'rc', armed: true }, 'failure', 'gh pr merge failed'],
+    ['108', '2', { head: sha('2') }, { exit: 0, state: 'MERGED', base: 'rc', armed: false }, 'failure', 'gh pr merge failed'],
+    ['109', '3', { head: sha('9'), state: 'MERGED' }, undefined, 'failure', `moved since it was judged: MERGED false master ${sha('9')}`],
+    ['110', '4', { head: sha('4') }, { exit: 0, state: 'MERGED', armed: false }, 'success', ''],
+  ];
+  const prs = Object.fromEntries(cases.map(([n, , pr]) => [n, pr]));
+  const failMergeTransition = Object.fromEntries(cases.filter(([, , , t]) => t).map(([n, , , t]) => [n, t]));
+  const f = armFixture(prs, { failMerge: ['104'], failMergeTransition });
+  try {
+    f.plan(cases.map(([n, c]) => enable(`auto/sync-upstream-${c}`, n, c)));
+    const result = f.run(runBlock('package-prs.yml', 'Arm auto-merge on each PR'), { REPORT: 'false' });
+    assert.equal(result.status, 1, result.stdout + result.stderr);
+    const expected = Object.fromEntries(cases.map(([n, c, , , outcome, reason]) =>
+      [`auto/sync-upstream-${c}`, { number: n, outcome, reason }]));
+    assert.deepEqual(f.outcomes(), expected);
   } finally { f.cleanup(); }
 });
 
@@ -791,13 +1003,13 @@ const mergeable = (overrides = {}) => ({
 const packageFiles = [{ filename: 'pkgbuilds/superwhisper-bin/PKGBUILD' },
   { filename: 'pkgbuilds/superwhisper-bin/.omarchy/package.json' }];
 
-test('auto-merge follows the build gate: trusted authors, or build-approved for unknown ones', () => {
+test('auto-merge requires collaborator, vouched, or bot status and ignores build-approved', () => {
   for (const vouchStatus of ['collaborator', 'vouched', 'bot']) {
     assert.equal(decide({ pr: mergeable(), files: packageFiles, vouchStatus, repository }).enable, true, vouchStatus);
   }
   assert.equal(decide({ pr: mergeable(), files: packageFiles, vouchStatus: 'unknown', repository }).enable, false);
   const labelled = mergeable({ labels: [{ name: 'build-approved' }] });
-  assert.equal(decide({ pr: labelled, files: packageFiles, vouchStatus: 'unknown', repository }).enable, true);
+  assert.equal(decide({ pr: labelled, files: packageFiles, vouchStatus: 'unknown', repository }).enable, false);
   // A denouncement is absolute, and a failed lookup is not approval.
   for (const vouchStatus of ['denounced', '', undefined, 'error']) {
     assert.equal(decide({ pr: labelled, files: packageFiles, vouchStatus, repository }).enable, false, String(vouchStatus));
@@ -951,7 +1163,8 @@ test('auto-merge decides without a write credential and arms with the merge App 
   assert.match(apply, /vouched: readFileSync\('\.github\/VOUCHED\.td', 'utf8'\)/);
   assert.match(apply, /NUMBER: \$\{\{ github\.event\.pull_request\.number \|\| github\.event\.inputs\.pr \}\}/);
   assert.ok(apply.indexOf('github-script') < apply.indexOf('create-github-app-token'), 'decides before the token exists');
-  assert.match(text, /types: \[opened, reopened, synchronize, ready_for_review, labeled, unlabeled, edited\]/);
+  assert.match(text, /types: \[opened, reopened, synchronize, ready_for_review, edited\]/);
+  assert.doesNotMatch(text, /types: \[[^\]]*\b(?:labeled|unlabeled)\b/);
   assert.match(apply, /gh pr merge --auto "--\$METHOD" --match-head-commit "\$HEAD_SHA" "\$PR"/);
   assert.match(apply, /PR: \$\{\{ steps\.decide\.outputs\.number \}\}/);
   assert.match(apply, /\[\[ \$METHOD == merge \]\] \|\| METHOD=squash/);
@@ -997,15 +1210,18 @@ test('author trust: bots, then write access, then VOUCHED.td, as vouch decides i
   assert.equal(await status('den', { den: 'write' }), 'collaborator', 'vouch checks access before the file');
 });
 
-test('a transient permission error is retried as vouch retries it, a 404 is not', async () => {
+test('a transient permission error is retried and returns error instead of downgrading to unknown, while 404 falls through', async () => {
   const context = { repo: { owner: 'omacom', repo: 'omarchy-pkgs' } };
-  const flaky = statuses => {
+  const flaky = (statuses, permission = 'write') => {
     const seen = [];
     return { seen, github: { rest: { repos: { getCollaboratorPermissionLevel: async () => {
-      const status = statuses[seen.length];
-      seen.push(status ?? 'ok');
-      if (status) throw Object.assign(new Error(String(status)), { status });
-      return { data: { permission: 'write' } };
+      const idx = seen.length;
+      const status = statuses[idx];
+      seen.push(idx >= statuses.length ? 'ok' : status);
+      if (idx < statuses.length) {
+        throw status === undefined ? new Error('ECONNRESET') : Object.assign(new Error(String(status)), { status });
+      }
+      return { data: { permission } };
     } } } } };
   };
   const waits = [];
@@ -1016,9 +1232,108 @@ test('a transient permission error is retried as vouch retries it, a 404 is not'
   f = flaky([404]);
   assert.equal(await authorStatus({ ...f, context, login: 'wes', vouched: 'github:wes', wait }), 'vouched');
   assert.equal(f.seen.length, 1);
-  f = flaky([500, 500, 500, 500, 500, 500, 500]);
-  assert.equal(await authorStatus({ ...f, context, login: 'wes', vouched: '', wait }), 'unknown');
-  assert.equal(f.seen.length, 6, 'five retries, then the file');
+  f = flaky([404]);
+  assert.equal(await authorStatus({ ...f, context, login: 'stranger', vouched: '', wait }), 'unknown');
+  assert.equal(f.seen.length, 1);
+  for (const status of [500, 502, 429, 401, undefined]) {
+    f = flaky(Array(6).fill(status));
+    assert.equal(await authorStatus({ ...f, context, login: 'wes', vouched: '', wait }), 'error', String(status));
+    assert.equal(f.seen.length, 6, `five retries then error (${status})`);
+  }
+  f = flaky([422]);
+  assert.equal(await authorStatus({ ...f, context, login: 'wes', vouched: '', wait }), 'error');
+  assert.equal(f.seen.length, 1, 'non-retryable 4xx fails immediately without falling through');
+  for (const badPerm of [null, 'bogus']) {
+    f = flaky([], badPerm);
+    assert.equal(await authorStatus({ ...f, context, login: 'wes', vouched: '', wait }), 'error', String(badPerm));
+    assert.equal(f.seen.length, 1, `malformed 200 permission (${badPerm}) returns error without falling through`);
+  }
+  f = flaky(Array(6).fill(503));
+  assert.equal(await authorStatus({ ...f, context, login: 'mallory', vouched: '-github:mallory spam\n', wait }), 'denounced',
+    'denounced users fail closed even on collaborator API failure');
+  f = flaky(Array(6).fill(503));
+  assert.equal(await authorStatus({ ...f, context, login: 'vic', vouched: 'github:vic\n', wait }), 'vouched',
+    'vouched authors stay vouched even on collaborator API failure');
+});
+
+test('a transient permission API failure preserves collaborator auto-merge unless content disqualifies', async () => {
+  const autoMerge = require('../.github/scripts/auto-merge-pr.cjs');
+  const wait = async () => {};
+  const runCase = async ({ status, permission, files, labels = [], failCompare = false, vouched = '' }) => {
+    const outputs = {};
+    const pr = {
+      number: 42, state: 'open', draft: false, labels, user: { login: 'wes' },
+      head: { ref: 'pkg-update', sha: sha('a'), repo: { full_name: 'omacom/omarchy-pkgs' } },
+      base: { ref: 'master', sha: sha('b'), repo: { default_branch: 'master' } },
+      changed_files: files.length,
+    };
+    const github = { rest: {
+      pulls: { get: async () => ({ data: pr }) },
+      repos: {
+        getCollaboratorPermissionLevel: async () => {
+          if (status) throw Object.assign(new Error(String(status)), { status });
+          return { data: { permission } };
+        },
+        compareCommitsWithBasehead: async () => {
+          if (failCompare) throw Object.assign(new Error('503'), { status: 503 });
+          return { data: { files } };
+        },
+      },
+    } };
+    const context = { repo: { owner: 'omacom', repo: 'omarchy-pkgs' }, payload: {} };
+    const core = { info() {}, setOutput: (k, v) => { outputs[k] = v; } };
+    await autoMerge({ github, context, core, number: 42, vouched, wait });
+    return outputs;
+  };
+
+  const pkgOnly = [{ filename: 'pkgbuilds/foo/PKGBUILD', status: 'modified' }];
+  const withWorkflow = [...pkgOnly, { filename: '.github/workflows/publish.yml', status: 'modified' }];
+
+  const kept = await runCase({ status: 503, files: pkgOnly });
+  assert.equal(kept.enable, 'false');
+  assert.equal(kept.withdraw, 'false', 'never withdraws qualifying PR on transient 5xx');
+
+  const stripped = await runCase({ status: 503, files: withWorkflow });
+  assert.equal(stripped.enable, 'false');
+  assert.equal(stripped.withdraw, 'true', 'still withdraws disqualifying PR on transient 5xx');
+
+  const denouncedOnError = await runCase({ status: 503, files: pkgOnly, vouched: '-github:wes\n' });
+  assert.equal(denouncedOnError.enable, 'false');
+  assert.equal(denouncedOnError.withdraw, 'true', 'withdraws denounced author even if collaborator API fails');
+
+  const vouchedOnError = await runCase({ status: 503, files: pkgOnly, vouched: 'github:wes\n' });
+  assert.equal(vouchedOnError.enable, 'true');
+  assert.equal(vouchedOnError.withdraw, 'false', 'vouched author still qualifies when collaborator API fails');
+
+  const realUnknown = await runCase({ status: 404, files: pkgOnly, failCompare: true });
+  assert.equal(realUnknown.enable, 'false');
+  assert.equal(realUnknown.withdraw, 'true', '404 resolves to unknown and withdraws even when diff compare fails');
+
+  const unknownWithLabel = await runCase({ status: 404, files: pkgOnly, labels: [{ name: 'build-approved' }], failCompare: true });
+  assert.equal(unknownWithLabel.enable, 'false');
+  assert.equal(unknownWithLabel.withdraw, 'true', 'build-approved does not arm auto-merge for an unknown author');
+
+  // planArms classifies an exhausted collaborator permission error as failure, not refused.
+  const humanPr = {
+    number: 77, state: 'open', draft: false, merged_at: null, labels: [], user: { login: 'wes' },
+    head: { ref: 'auto/sync-upstream-x', sha: sha('7'), repo: { full_name: 'omacom/omarchy-pkgs', owner: { login: 'omacom' } } },
+    base: { ref: 'master', sha: sha('b'), repo: { default_branch: 'master' } },
+    changed_files: 1, files: pkgOnly,
+  };
+  const { github } = fakeGitHub({ 77: humanPr });
+  github.rest.repos.getCollaboratorPermissionLevel = async () => { throw Object.assign(new Error('503'), { status: 503 }); };
+  const context = { repo: { owner: 'omacom', repo: 'omarchy-pkgs' } };
+  const plan = await planArms({ github, context, core: { info() {} }, groups: [{ branch: 'auto/sync-upstream-x' }], vouched: '', wait });
+  assert.equal(plan.length, 1);
+  assert.equal(plan[0].outcome, 'failure');
+  assert.match(plan[0].reason, /\(error\)/);
+
+  const labelledUnknownPr = { ...humanPr, number: 78, labels: [{ name: 'build-approved' }] };
+  const { github: unknownGh } = fakeGitHub({ 78: labelledUnknownPr });
+  const unknownPlan = await planArms({ github: unknownGh, context, core: { info() {} }, groups: [{ branch: 'auto/sync-upstream-x' }], vouched: '', wait });
+  assert.equal(unknownPlan.length, 1);
+  assert.equal(unknownPlan[0].outcome, 'refused');
+  assert.match(unknownPlan[0].reason, /\(unknown\)/);
 });
 
 test('a PR number is taken only as a person types it', () => {
@@ -1109,6 +1424,29 @@ test('the arm plan judges each group PR by the auto-merge rule and never a fork 
   assert.deepEqual(calls.filter(call => call.head === 'omacom:auto/sync-upstream-c').map(call => call.state), ['open', 'closed']);
 });
 
+// A fake gh for the close-superseded step: GitHub's answer to one branch's PR
+// lookup, filtered as GitHub filters it, and a log of the PRs closed.
+function closeSupersededGh(file, nodesFile, closedLog) {
+  writeFileSync(file, `#!/usr/bin/env node
+const fs = require('fs');
+const { execFileSync } = require('node:child_process');
+const args = process.argv.slice(2);
+if (args[0] === 'pr' && args[1] === 'close') {
+  if (!args[2]) process.exit(2);
+  fs.appendFileSync(${JSON.stringify(closedLog)}, args[2] + '\\n');
+} else {
+  const param = name => args.find(arg => arg.startsWith(name + '=')).slice(name.length + 1);
+  if (args.slice(0, 4).join(' ') !== 'api -X GET repos/omacom/omarchy-pkgs/pulls') process.exit(2);
+  const prs = JSON.parse(fs.readFileSync(${JSON.stringify(nodesFile)}, 'utf8')).filter(pr =>
+    param('state') === 'open' && pr.base === param('base') && param('head') === (pr.owner || 'omacom') + ':' + pr.branch);
+  fs.appendFileSync(${JSON.stringify(nodesFile)} + '.lookups', param('head') + '\\n');
+  if (prs.some(pr => pr.fail)) process.exit(1);
+  process.stdout.write(execFileSync('jq', ['-r', args[args.indexOf('--jq') + 1]], { encoding: 'utf8', input: JSON.stringify(
+    prs.map(pr => ({ number: pr.number, head: { sha: pr.sha, repo: { full_name: pr.repo || 'omacom/omarchy-pkgs' } } }))) }));
+}
+`, { mode: 0o755 });
+}
+
 test('close-superseded closes only superseded PRs and guards against errors and concurrent pushes', () => {
   const { execFileSync } = require('node:child_process');
   const { mkdtempSync, mkdirSync, writeFileSync, chmodSync, readFileSync: read, rmSync } = require('node:fs');
@@ -1161,6 +1499,11 @@ test('close-superseded closes only superseded PRs and guards against errors and 
     const shaConflict = makeBranch('auto/sync-upstream-conflict', 'c.txt', 'branch-v2\n');
     const shaMoved = makeBranch('auto/sync-upstream-moved', 'a.txt', 'v2\n');
     const shaMergeErr = makeBranch('auto/sync-upstream-mergeerr', 'b.txt', 'v3\n');
+    const shaApiErr = makeBranch('auto/sync-upstream-apierr', 'a.txt', 'v3\n');
+    const shaRefreshed = makeBranch('auto/sync-upstream-refreshed', 'a.txt', 'v4\n');
+    const shaRetargeted = makeBranch('auto/sync-upstream-retargeted', 'a.txt', 'v5\n');
+    const shaBatch = makeBranch('auto/sync-upstream', 'b.txt', 'v6\n');
+    const shaNeighbour = makeBranch('auto/sync-upstreams-zed', 'a.txt', 'v6\n');
 
     git(work, ['checkout', 'master']);
     writeFileSync(join(work, 'a.txt'), 'v2\n');
@@ -1169,70 +1512,161 @@ test('close-superseded closes only superseded PRs and guards against errors and 
     git(work, ['commit', '-m', 'master moves on']);
     git(work, ['push', 'origin', 'master']);
 
-    const sameRepo = { nameWithOwner: 'omacom/omarchy-pkgs' };
-    const nodes = [
-      { number: 10, headRefName: 'auto/sync-upstream-landed', baseRefName: 'master', headRefOid: shaLanded, mergeable: 'MERGEABLE', headRepository: sameRepo },
-      { number: 11, headRefName: 'auto/sync-upstream-valid', baseRefName: 'master', headRefOid: shaValid, mergeable: 'MERGEABLE', headRepository: sameRepo },
-      { number: 12, headRefName: 'auto/sync-upstream-conflict', baseRefName: 'master', headRefOid: shaConflict, mergeable: 'UNKNOWN', headRepository: sameRepo },
-      { number: 13, headRefName: 'auto/sync-upstream-moved', baseRefName: 'master', headRefOid: shaMoved, mergeable: 'MERGEABLE', headRepository: sameRepo },
-      { number: 14, headRefName: 'auto/sync-upstream-fetcherr', baseRefName: 'master', headRefOid: 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef', mergeable: 'MERGEABLE', headRepository: sameRepo },
-      { number: 15, headRefName: 'auto/sync-upstream-mergeerr', baseRefName: 'master', headRefOid: shaMergeErr, mergeable: 'MERGEABLE', headRepository: sameRepo },
-      { number: 16, headRefName: 'auto/sync-upstream', baseRefName: 'master', headRefOid: shaLanded, mergeable: 'CONFLICTING', headRepository: { nameWithOwner: 'fork/omarchy-pkgs' } },
-    ];
-    writeFileSync(join(root, 'nodes.json'), JSON.stringify({ data: { repository: { pullRequests: { nodes } } } }));
+    const moved = '1'.repeat(40);
+    writeFileSync(join(root, 'nodes.json'), JSON.stringify([
+      { number: 10, branch: 'auto/sync-upstream-landed', base: 'master', sha: shaLanded },
+      { number: 11, branch: 'auto/sync-upstream-valid', base: 'master', sha: shaValid },
+      { number: 12, branch: 'auto/sync-upstream-conflict', base: 'master', sha: shaConflict },
+      { number: 13, branch: 'auto/sync-upstream-moved', base: 'master', sha: moved },
+      { number: 14, branch: 'auto/sync-upstream-apierr', base: 'master', sha: shaApiErr, fail: true },
+      { number: 15, branch: 'auto/sync-upstream-mergeerr', base: 'master', sha: shaMergeErr },
+      { number: 16, branch: 'auto/sync-upstream-landed', base: 'master', sha: shaLanded, owner: 'fork', repo: 'fork/omarchy-pkgs' },
+      { number: 17, branch: 'auto/sync-upstream-landed', base: 'master', sha: shaLanded, repo: 'omacom/omarchy-pkgs-fork' },
+      { number: 18, branch: 'auto/sync-upstream-refreshed', base: 'master', sha: shaRefreshed },
+      { number: 20, branch: 'auto/sync-upstream-retargeted', base: 'rc', sha: shaRetargeted },
+      { number: 21, branch: 'auto/sync-upstream', base: 'master', sha: shaBatch },
+      { number: 22, branch: 'auto/sync-upstreams-zed', base: 'master', sha: shaNeighbour },
+    ]));
 
     // Wrap git to inject a status-128 merge-tree error for shaMergeErr only.
     const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
     const gitStub = `#!/bin/bash
+[[ "$1" == "for-each-ref" && -n "$FAIL_REFS" ]] && exit 128
 if [[ "$1" == "merge-tree" ]]; then
-  if [[ "$("${realGit}" rev-parse FETCH_HEAD 2>/dev/null || true)" == "${shaMergeErr}" ]]; then
-    exit 128
-  fi
+  [[ "\${*: -1}" == "${shaMergeErr}" ]] && exit 128
 fi
 exec "${realGit}" "$@"
 `;
     writeFileSync(join(bin, 'git'), gitStub);
     chmodSync(join(bin, 'git'), 0o755);
 
-    const ghStub = `#!/bin/bash
-set -euo pipefail
-if [[ "$1" == "api" && "$2" == "graphql" ]]; then
-  jq_expr=""
-  while [[ $# -gt 0 ]]; do
-    if [[ "$1" == "--jq" ]]; then jq_expr="$2"; shift 2; else shift; fi
-  done
-  jq -r "$jq_expr" "${join(root, 'nodes.json')}"
-elif [[ "$1" == "pr" && "$2" == "view" ]]; then
-  num="$3"
-  case "$num" in
-    10) echo "OPEN master ${shaLanded}" ;;
-    11) echo "OPEN master ${shaValid}" ;;
-    12) echo "OPEN master ${shaConflict}" ;;
-    13) echo "OPEN master 1111111111111111111111111111111111111111" ;;
-    14) echo "OPEN master deadbeefdeadbeefdeadbeefdeadbeefdeadbeef" ;;
-    15) echo "OPEN master ${shaMergeErr}" ;;
-  esac
-elif [[ "$1" == "pr" && "$2" == "close" ]]; then
-  echo "$3" >> "${closedLog}"
-fi
-`;
-    writeFileSync(join(bin, 'gh'), ghStub);
-    chmodSync(join(bin, 'gh'), 0o755);
+    closeSupersededGh(join(bin, 'gh'), join(root, 'nodes.json'), closedLog);
 
-    execFileSync('bash', ['-euo', 'pipefail', '-c', script], {
+    // The runner's own shell for a step without shell:, bash -e.
+    const run = env => execFileSync('bash', ['-e', '-c', script], {
       cwd: work,
       env: {
         ...process.env,
         PATH: `${bin}:${process.env.PATH}`,
         GITHUB_REPOSITORY: 'omacom/omarchy-pkgs',
-        GROUPS_JSON: '[]',
+        GROUPS_JSON: JSON.stringify([{ branch: 'auto/sync-upstream-refreshed' }]),
         PREFIX: 'auto/sync-upstream',
         DEFAULT_BRANCH: 'master',
+        ...env,
       },
     });
+    run({});
 
-    const closed = read(closedLog, 'utf8').trim().split('\n').filter(Boolean);
-    assert.deepEqual(closed, ['10', '12']);
+    const closed = read(closedLog, 'utf8').trim().split('\n');
+    assert.deepEqual(closed.sort(), ['10', '12', '21']);
+    // GitHub is asked only about overtaken branches, never a valid one.
+    const lookups = read(join(root, 'nodes.json.lookups'), 'utf8').trim().split('\n');
+    assert.deepEqual(lookups.sort(), ['', '-apierr', '-conflict', '-landed', '-moved', '-retargeted']
+      .map(suffix => `omacom:auto/sync-upstream${suffix}`));
+    assert.throws(() => run({ FAIL_REFS: '1' }), 'an unreadable branch list fails the step');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('close-superseded isolates five-minute and hourly prefixes so neither closes the other\x27s PRs', () => {
+  const { execFileSync } = require('node:child_process');
+  const { mkdtempSync, mkdirSync, writeFileSync, readFileSync: read, existsSync: exists, rmSync } = require('node:fs');
+  const { tmpdir } = require('node:os');
+  const prs = read(join(__dirname, '../.github/workflows/package-prs.yml'), 'utf8');
+  const stepStart = prs.indexOf('- name: Close superseded PRs\n');
+  assert.ok(stepStart > 0);
+  const runMarker = '        run: |\n';
+  const runStart = prs.indexOf(runMarker, stepStart);
+  assert.ok(runStart > 0);
+  const script = prs.slice(runStart + runMarker.length)
+    .split('\n')
+    .map(l => l.startsWith('          ') ? l.slice(10) : l)
+    .join('\n');
+
+  const root = mkdtempSync(join(tmpdir(), 'close-superseded-scope-'));
+  try {
+    const remote = join(root, 'remote.git');
+    const work = join(root, 'work');
+    const bin = join(root, 'bin');
+    mkdirSync(bin);
+    const git = (cwd, args) => execFileSync('git', args, {
+      cwd,
+      encoding: 'utf8',
+      env: { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' },
+    }).trim();
+
+    git(root, ['init', '--bare', '-b', 'master', remote]);
+    git(root, ['clone', remote, work]);
+    writeFileSync(join(work, 'dev.txt'), 'v1\n');
+    writeFileSync(join(work, 'hourly.txt'), 'v1\n');
+    git(work, ['add', '.']);
+    git(work, ['commit', '-m', 'base']);
+    git(work, ['push', 'origin', 'master']);
+
+    const makeBranch = (name, file, content) => {
+      git(work, ['checkout', '-b', name, 'origin/master']);
+      writeFileSync(join(work, file), content);
+      git(work, ['add', file]);
+      git(work, ['commit', '-m', name]);
+      const sha = git(work, ['rev-parse', 'HEAD']);
+      git(work, ['push', 'origin', name]);
+      return sha;
+    };
+
+    const shaFiveMinConflict = makeBranch('auto/sync-five-minute-omarchy-dev-omarchy-settings-dev', 'dev.txt', 'pr-v2\n');
+    const shaLegacyFiveMinLanded = makeBranch('auto/track-branches-omarchy-dev-omarchy-settings-dev', 'dev.txt', 'master-v2\n');
+    const shaLegacyFiveMinPending = makeBranch('auto/track-branches-legacy-pending', 'pending.txt', 'pending-v1\n');
+    const shaHourlyConflict = makeBranch('auto/track-branches-perplexity', 'hourly.txt', 'pr-v2\n');
+    const shaHourlyLanded = makeBranch('auto/track-branches-rawmakase-bin', 'hourly.txt', 'master-v2\n');
+    const shaBatch = makeBranch('auto/track-branches', 'hourly.txt', 'pr-v3\n');
+    const shaSixHourlyConflict = makeBranch('auto/sync-upstream-zed', 'hourly.txt', 'pr-v2\n');
+
+    git(work, ['checkout', 'master']);
+    writeFileSync(join(work, 'dev.txt'), 'master-v2\n');
+    writeFileSync(join(work, 'hourly.txt'), 'master-v2\n');
+    git(work, ['add', '.']);
+    git(work, ['commit', '-m', 'master advances']);
+    git(work, ['push', 'origin', 'master']);
+
+    writeFileSync(join(root, 'nodes.json'), JSON.stringify([
+      { number: 201, branch: 'auto/sync-five-minute-omarchy-dev-omarchy-settings-dev', base: 'master', sha: shaFiveMinConflict },
+      { number: 202, branch: 'auto/track-branches-perplexity', base: 'master', sha: shaHourlyConflict },
+      { number: 203, branch: 'auto/track-branches-rawmakase-bin', base: 'master', sha: shaHourlyLanded },
+      { number: 204, branch: 'auto/track-branches', base: 'master', sha: shaBatch },
+      { number: 205, branch: 'auto/sync-upstream-zed', base: 'master', sha: shaSixHourlyConflict },
+      { number: 206, branch: 'auto/track-branches-omarchy-dev-omarchy-settings-dev', base: 'master', sha: shaLegacyFiveMinLanded },
+      { number: 207, branch: 'auto/track-branches-legacy-pending', base: 'master', sha: shaLegacyFiveMinPending },
+    ]));
+
+    let runIndex = 0;
+    const runWithPrefix = (prefix, groupsJson = '[]') => {
+      const closedLog = join(root, `closed-${++runIndex}.log`);
+      closeSupersededGh(join(bin, 'gh'), join(root, 'nodes.json'), closedLog);
+      execFileSync('bash', ['-euo', 'pipefail', '-c', script], {
+        cwd: work,
+        env: {
+          ...process.env,
+          PATH: `${bin}:${process.env.PATH}`,
+          GITHUB_REPOSITORY: 'omacom/omarchy-pkgs',
+          GROUPS_JSON: groupsJson,
+          PREFIX: prefix,
+          DEFAULT_BRANCH: 'master',
+        },
+      });
+      return exists(closedLog) ? read(closedLog, 'utf8').trim().split('\n').sort() : [];
+    };
+
+    // Five-minute run with no updates closes ONLY five-minute PR #201; never hourly #202/#203/#204 or six-hourly #205.
+    assert.deepEqual(runWithPrefix('auto/sync-five-minute'), ['201']);
+    // Hourly run with no updates closes hourly PRs #202/#203/#204 plus any already-landed legacy
+    // auto/track-branches-omarchy-dev-omarchy-settings-dev PR #206, never five-minute #201 or six-hourly #205.
+    assert.deepEqual(runWithPrefix('auto/track-branches'), ['202', '203', '204', '206']);
+    // A refreshed PR in GROUPS_JSON is never closed even under its own prefix.
+    assert.deepEqual(
+      runWithPrefix('auto/sync-five-minute', JSON.stringify([{ branch: 'auto/sync-five-minute-omarchy-dev-omarchy-settings-dev', packages: 'omarchy-dev omarchy-settings-dev' }])),
+      [],
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -1364,8 +1798,18 @@ test('should-push-pr.sh skips unchanged PRs and human WIP fixes while refreshing
 
     const ghStub = `#!/bin/bash
 set -euo pipefail
-if [[ "$1" == "api" ]]; then
-  if [[ "$STUB_PR" == "" ]]; then echo ""; else echo "$STUB_PR"; fi
+if [[ "$1" == "api" && "$2" == repos/*/compare/* ]]; then
+  # GitHub's compare status, from the test's own repository.
+  range=\${2##*/}; base=\${range%...*}; head=\${range#*...}
+  [[ -z "\${STUB_COMPARE_FAIL:-}" ]] || exit 1
+  if git merge-base --is-ancestor "$base" "$head"; then echo ahead; else echo behind; fi
+elif [[ "$1" == "api" && "$*" == *state=closed* ]]; then
+  [[ "\${STUB_CLOSED:-}" != fail ]] || exit 1
+  printf '%s' "\${STUB_CLOSED:-[]}" | jq -r "\${*: -1}"
+elif [[ "$1" == "api" ]]; then
+  echo "$STUB_PR"
+elif [[ "$1" == "pr" && "$2" == "view" && -n "\${STUB_VIEW:-}" ]]; then
+  printf '%s' "$STUB_VIEW" | jq -r "\${*: -1}"
 elif [[ "$1" == "pr" && "$2" == "view" ]]; then
   printf "%s|%s|%s|%s|%s|%s|%s\n" "$STUB_MERGEABLE" "$STUB_COMMITS" "$STUB_FIRST_OID" "$STUB_TIP_OID" "$STUB_AUTHOR" "$STUB_DATE" "$STUB_CHECKS"
 fi
@@ -1395,6 +1839,39 @@ fi
     // 1. No open PR -> push=true (new)
     assert.deepEqual(run('auto/sync-upstream-demo', { STUB_PR: '', STUB_MERGEABLE: '', STUB_COMMITS: '0', STUB_AUTHOR: '' }),
       { push: 'true', pr: '', reason: 'new' });
+
+    // 1b. The branch's PR merges after this run checked master out: no open PR is left.
+    const none = { STUB_PR: '', STUB_MERGEABLE: '', STUB_COMMITS: '0', STUB_AUTHOR: '' };
+    const closed = (sha, merged_at = recentDate) => ({ ...none, STUB_CLOSED: JSON.stringify([{ merged_at, merge_commit_sha: sha }]) });
+    const runOid = git(work, ['rev-parse', 'HEAD']);
+    git(work, ['checkout', '-q', '-f', '--detach', runOid]);
+    git(work, ['merge', '-q', '--no-ff', '-m', 'merge the bump', botOid]);
+    const mergeOid = git(work, ['rev-parse', 'HEAD']);
+    // Not on master: GitHub may serve a master older than the merge it reports.
+    git(work, ['push', '-q', 'origin', 'HEAD:refs/heads/merged']);
+    const apply = (oid, build) => {
+      git(work, ['checkout', '-q', '-f', '--detach', oid]);
+      writeFileSync(join(work, 'pkgbuilds/demo/PKGBUILD'), `pkgname=demo\npkgver=2.0\npkgrel=1\n_build=${build}\n`);
+    };
+    const push = env => run('auto/sync-upstream-demo', env);
+    apply(runOid, 1);
+    assert.deepEqual(push(closed(mergeOid)), { push: 'false', pr: '', reason: 'landed' });
+    // A newer update than the one that merged still opens, as does one whose PR was closed unmerged.
+    assert.deepEqual(push(closed(mergeOid, null)), { push: 'true', pr: '', reason: 'new' });
+    apply(runOid, 2);
+    assert.deepEqual(push(closed(mergeOid)), { push: 'true', pr: '', reason: 'new' });
+    // The bump merged and master reverted it since: the same files are an update again.
+    apply(mergeOid, 0);
+    git(work, ['commit', '-q', '-a', '-m', 'revert the bump']);
+    apply(git(work, ['rev-parse', 'HEAD']), 1);
+    assert.deepEqual(push(closed(mergeOid)), { push: 'true', pr: '', reason: 'new' });
+    apply(runOid, 1);
+    // A lookup, a merge commit or a comparison GitHub does not serve stops the push.
+    assert.throws(() => push({ ...closed(mergeOid), STUB_COMPARE_FAIL: '1' }));
+    assert.throws(() => push({ ...none, STUB_CLOSED: 'fail' }));
+    assert.throws(() => push(closed('deadbeefdeadbeefdeadbeefdeadbeefdeadbeef')));
+    git(work, ['checkout', '-q', '-f', 'master']);
+    writeFileSync(join(work, 'pkgbuilds/demo/PKGBUILD'), 'pkgname=demo\npkgver=2.0\npkgrel=1\n_build=1\n');
 
     // 2. Open PR with identical package files and settled checks -> push=false (unchanged)
     assert.deepEqual(run('auto/sync-upstream-demo', { STUB_PR: '42', STUB_MERGEABLE: 'MERGEABLE', STUB_COMMITS: '1', STUB_AUTHOR: 'omarchy-pkgs-sync' }),
@@ -1453,6 +1930,30 @@ fi
     assert.deepEqual(run('auto/sync-upstream-human', { STUB_PR: '43', STUB_MERGEABLE: 'MERGEABLE', STUB_COMMITS: '2', STUB_AUTHOR: 'emirb' }),
       { push: 'true', pr: '43', reason: 'updated' });
 
+    // 7b. In the five-minute lane, a newer update waits for the open PR's build while it can still turn green.
+    const lane = branch => (...rollup) => run(branch, { STUB_PR: '42', STUB_VIEW: JSON.stringify({
+      mergeable: 'MERGEABLE',
+      commits: [{ oid: botOid, authors: [{ login: 'omarchy-pkgs-sync' }], committedDate: recentDate }],
+      statusCheckRollup: rollup,
+    }) });
+    const checks = lane('auto/sync-five-minute-demo');
+    const check = (status, conclusion = '', workflowName = 'Build changed packages') => ({ status, conclusion, workflowName });
+    const updated = { push: 'true', pr: '42', reason: 'updated' };
+    const building = { push: 'false', pr: '42', reason: 'building' };
+    assert.deepEqual(checks(check('COMPLETED', 'SUCCESS'), check('IN_PROGRESS')), building);
+    assert.deepEqual(checks(check('QUEUED')), building);
+    assert.deepEqual(checks(check('COMPLETED', 'SUCCESS'), check('COMPLETED', 'SKIPPED')), updated);
+    assert.deepEqual(checks(check('IN_PROGRESS'), check('COMPLETED', 'FAILURE')), updated);
+    assert.deepEqual(checks(check('IN_PROGRESS'), check('COMPLETED', 'CANCELLED')), updated);
+    // A review bot is no build, and a PR with no checks has none to wait for.
+    assert.deepEqual(checks(check('COMPLETED', 'SUCCESS'), check('IN_PROGRESS', '', '')), updated);
+    assert.deepEqual(checks(), updated);
+    // Other lanes push over a running build.
+    assert.deepEqual(lane('auto/sync-rebuilds-demo')(check('IN_PROGRESS')), updated);
+    // The same files are still unchanged while they build.
+    writeFileSync(join(work, 'pkgbuilds/demo/PKGBUILD'), 'pkgname=demo\npkgver=2.0\npkgrel=1\n_build=1\n');
+    assert.deepEqual(checks(check('IN_PROGRESS')), { push: 'false', pr: '42', reason: 'unchanged' });
+
     // 8. Master recipe fix changes pkgbuilds/demo/PKGBUILD -> diff vs FETCH_HEAD -> push=true (updated)
     writeFileSync(join(work, 'pkgbuilds/demo/PKGBUILD'), 'pkgname=demo\npkgver=2.0\npkgrel=1\n_build=1\ndepends=(gtk4-layer-shell)\n');
     assert.deepEqual(run('auto/sync-upstream-demo', { STUB_PR: '42', STUB_MERGEABLE: 'MERGEABLE', STUB_COMMITS: '1', STUB_AUTHOR: 'omarchy-pkgs-sync' }),
@@ -1470,5 +1971,97 @@ test('package-prs.yml and callers grant checks/statuses read permissions for sho
     assert.match(wf, /checks: read/);
     assert.match(wf, /statuses: read/);
     assert.match(wf, /pull-requests: read/);
+  }
+});
+
+test('approve-pr.yml resets build-approved on synchronize and reopened with isolated job permissions', () => {
+  const text = readFileSync(join(__dirname, '../.github/workflows/approve-pr.yml'), 'utf8');
+  assert.match(text, /pull_request_target:\n    types: \[opened, synchronize, reopened, labeled\]/);
+  assert.doesNotMatch(text, /mitchellh|setup-nu|head\.sha \}\}|head\.ref \}\}|refs\/pull\//);
+
+  const jobs = parseWorkflowJobs(text);
+  const reset = jobs.get('reset');
+  const approveJob = jobs.get('approve');
+  assert.ok(reset && approveJob);
+
+  assert.match(reset.body, /permissions:\n      contents: read\n      issues: read\n      pull-requests: write\n/);
+  assert.doesNotMatch(reset.body, /actions: write/);
+  assert.match(reset.body, /cancel-in-progress: false/);
+  assert.match(reset.body, /synchronize.*reopened|reopened.*synchronize/s);
+  assert.match(reset.body, /resetBuildApproval\(/);
+
+  assert.match(approveJob.body, /permissions:\n      contents: read\n      pull-requests: read\n      actions: write\n/);
+  assert.doesNotMatch(approveJob.body, /pull-requests: write/);
+  assert.match(approveJob.body, /^    if: contains\(github\.event\.pull_request\.labels\.\*\.name, 'build-approved'\)$/m);
+  assert.match(approveJob.body, /cancel-in-progress: true/);
+  assert.match(approveJob.body, /group: approve-pr-\$\{\{ github\.event\.pull_request\.number \}\}\n/);
+});
+
+test('resetBuildApproval clears stale build-approved and preserves trusted authors or fresh approvals', async () => {
+  const { resetBuildApproval } = require('../.github/scripts/approve-pr-workflows.cjs');
+  const runReset = async ({
+    vouchStatus = 'unknown', action = 'synchronize', updatedAt = '2026-11-28T10:00:00Z',
+    eventPages = [[]], failEvents = false, removeStatus,
+  } = {}) => {
+    const removed = [];
+    const repo = { owner: 'omacom', repo: 'omarchy-pkgs' };
+    const github = {
+      rest: {
+        issues: {
+          listEvents: async () => { throw new Error('expected github.paginate'); },
+          removeLabel: async args => {
+            removed.push(args);
+            if (removeStatus) throw Object.assign(new Error(String(removeStatus)), { status: removeStatus });
+          },
+        },
+      },
+      paginate: async (method, args) => {
+        assert.equal(method, github.rest.issues.listEvents);
+        assert.deepEqual(args, { ...repo, issue_number: 77, per_page: 100 });
+        if (failEvents) throw Object.assign(new Error('503'), { status: 503 });
+        return eventPages.flat();
+      },
+    };
+    const context = {
+      repo: { owner: 'omacom', repo: 'omarchy-pkgs' },
+      payload: { action, pull_request: { number: 77, updated_at: updatedAt, user: { login: 'stranger' } } },
+    };
+    await resetBuildApproval({ github, context, core: { info() {} }, vouchStatus });
+    return removed;
+  };
+
+  const cleared = [{ owner: 'omacom', repo: 'omarchy-pkgs', issue_number: 77, name: 'build-approved' }];
+  const freshLabel = { event: 'labeled', label: { name: 'build-approved' }, created_at: '2026-11-28T10:00:05Z' };
+  const freshOtherLabel = { event: 'labeled', label: { name: 'needs-review' }, created_at: '2026-11-28T10:00:05Z' };
+  const freshUnlabeled = { event: 'unlabeled', label: { name: 'build-approved' }, created_at: '2026-11-28T10:00:05Z' };
+  const sameSecondReopened = { event: 'reopened', created_at: '2026-11-28T10:00:00Z' };
+  const sameSecondLabel = { event: 'labeled', label: { name: 'build-approved' }, created_at: '2026-11-28T10:00:00Z' };
+  const page1 = Array.from({ length: 100 }, () => ({ event: 'labeled', label: { name: 'other' }, created_at: '2026-11-28T09:59:00Z' }));
+
+  for (const [label, opts] of [
+    ['unknown on synchronize', { vouchStatus: 'unknown', action: 'synchronize' }],
+    ['unknown on reopened', { vouchStatus: 'unknown', action: 'reopened' }],
+    ['fresh unrelated label still clears', { eventPages: [[freshOtherLabel]] }],
+    ['fresh unlabeled event still clears', { eventPages: [[freshUnlabeled]] }],
+    ['missing updated_at fails closed', { updatedAt: '', eventPages: [[freshLabel]] }],
+    ['same-second label on synchronize fails closed', { eventPages: [[sameSecondLabel]] }],
+    ['same-second reopened does not relax synchronize', { action: 'synchronize', eventPages: [[sameSecondReopened, sameSecondLabel]] }],
+    ['same-second label before reopened fails closed', { action: 'reopened', eventPages: [[sameSecondLabel, sameSecondReopened]] }],
+    ['second same-second reopened invalidates earlier label', { action: 'reopened', eventPages: [[sameSecondReopened, sameSecondLabel, sameSecondReopened]] }],
+    ['listEvents error fails closed', { failEvents: true }],
+    ['denounced even with fresh label', { vouchStatus: 'denounced', eventPages: [[freshLabel]] }],
+    ['lookup error even with fresh label', { vouchStatus: 'error', eventPages: [[freshLabel]] }],
+    ['already removed (404)', { vouchStatus: 'unknown', removeStatus: 404 }],
+  ]) {
+    assert.deepEqual(await runReset(opts), cleared, label);
+  }
+
+  assert.deepEqual(await runReset({ eventPages: [page1, [freshLabel]] }), [], 'preserves build-approved reapplied after event (including past page 1)');
+  assert.deepEqual(await runReset({ action: 'reopened', eventPages: [[sameSecondReopened, sameSecondLabel]] }), [], 'preserves build-approved applied right after reopened in the same second');
+  assert.deepEqual(await runReset({ action: 'reopened', eventPages: [[sameSecondReopened, sameSecondLabel, sameSecondReopened, sameSecondLabel]] }), [], 'preserves build-approved applied after a second same-second reopen');
+  await assert.rejects(runReset({ removeStatus: 500 }), /500/, 'reports a label removal error');
+
+  for (const vouchStatus of ['collaborator', 'vouched', 'bot']) {
+    assert.deepEqual(await runReset({ vouchStatus, failEvents: true }), [], vouchStatus);
   }
 });

@@ -88,7 +88,7 @@ packages pinned from it agree. `BYPASS_MIN_RELEASE_AGE=1` bypasses the hold.
 `sync-upstream.yml` runs three cadence lanes:
 
 - `five-minute`: packages marked `"auto_merge": true` and `"sync_cadence": "five-minute"`
-  (`omarchy-dev` and `omarchy-settings-dev`), using `auto/track-branches-<package>`.
+  (`omarchy-dev` and `omarchy-settings-dev`), using `auto/sync-five-minute-<package>`.
 - `hourly`: other packages marked `"auto_merge": true`, using
   `auto/track-branches-<package>`.
 - `six-hourly`: all other tracked packages, using `auto/sync-upstream-<package>`.
@@ -216,7 +216,7 @@ fails. The failing recipe stays unchanged and the run still reports failure.
 
 ## Tracked upstream watches
 
-Across `pkgbuilds/`, **206** active packages track upstream directly (**160** via
+Across `pkgbuilds/`, **207** active packages track upstream directly (**161** via
 `upstream.watch`, **35** via legacy top-level `upstream`, and **11** via
 `.omarchy/upstream.sh`). Each package's `.omarchy/package.json` is the source of
 truth for the full inventory; the tables below record the **50** active `upstream.watch`
@@ -327,7 +327,7 @@ excluded from automatic AUR updates and retain manual maintenance holds.
 - `linuxqq`, `spark-hwmon-dkms`, and `yt6801-dkms`: retain their watch
   declarations while held for manual verification.
 
-**Hardware, boot, firmware, and pinned local holds without upstream watches (23):**
+**Hardware, boot, firmware, and pinned local holds without upstream watches (22):**
 - Apple Silicon / Aurora boot, kernel, audio, and graphics: `alsa-ucm-conf-aurora`,
   `aurora-audio`, `aurora-bless`, `linux-aurora`, `m1n1-aurora`, `mesa-aurora`,
   `omarchy-aurora-firmware`, `uboot-asahi`, `uboot-aurora`. (`m1n1-aurora` and
@@ -337,7 +337,7 @@ excluded from automatic AUR updates and retain manual maintenance holds.
 - Apple T2 Mac support: `apple-bcm-firmware-fetcher`, `apple-t2-audio-config`,
   `linux-t2`, `t2fanrd`.
 - Platform audio, firmware, and hardware daemons: `alsa-ucm-conf`,
-  `linux-firmware-cirrus-dx13260`, `linux-firmware-qcom`,
+  `linux-firmware-cirrus-dx13260`,
   `raspberry-pi-4-bluetooth-firmware`, `speakerguardd`.
 - Benchmarks, toolkits, and local apps: `aura`, `geekbench`, `geekbench6`,
   `omarchy-amiga-screensaver`, `openvino-genai`.
@@ -386,10 +386,11 @@ the facts as JSON. If the script fails, the PR still opens with the plain body.
 
 A red PR stays open for a maintainer and holds back only its own package (or
 branch/lockstep PR group). A later run updates it if upstream moves again, and
-`close-superseded` closes any unrefreshed PR once it conflicts with `master` or
-its edits have already landed on `master`. A
-run started by hand with `packages` updates the same
-per-package PRs a scheduled run would.
+unscoped runs let `close-superseded` close any unrefreshed PR under that run's
+own branch prefix once it conflicts with `master` or its edits have already
+landed on `master`. A run started by hand with `packages` updates the same
+per-package PRs a scheduled run would, while skipping `close-superseded` so it
+never touches unrelated PRs.
 
 ## Declarative providers and hooks
 
