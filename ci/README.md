@@ -14,16 +14,20 @@ exception: its aarch64 build cross-compiles on a droplet too
   `chromium*` asks for `omarchy-builder-large` instead (`package_runner`), and
   gets a droplet of `LARGE_SIZES`: 64 vCPU and 128 GB, because its build was
   killed for memory on a 64 GB builder. Chromium's aarch64 build asks for the
-  same pool and cross-compiles there. Each label is its own pool with its
+  same pool and cross-compiles there. x86_64 kernels (`linux-*`) ask for it
+  too, and build a third faster than on 32 vCPU. Each label is its own pool with its
   own cap: a large droplet never takes an ordinary job, and the reverse.
 - **A controller creates one droplet per queued job.** `controller.sh` runs
   from a systemd timer every minute on a small always-on droplet (tag
   `omarchy-controller`). It polls GitHub for queued jobs with the label and
   creates droplets up to `MAX_DROPLETS`. It has no inbound endpoint.
 - **A droplet runs one job and powers off.** `runner-cloud-init.yaml` installs
-  Docker and the GitHub runner, registers it `--ephemeral` with a
-  registration token that expires in an hour, runs the job, and powers off, also when the runner download or
-  registration fails. The controller removes any other failed droplet at
+  Docker and the GitHub runner (verifying its pinned `linux-x64` tarball
+  SHA-256 before extracting; obsolete `RUNNER_VERSION`, `RUNNER_SHA256`, and
+  `CLOUD_INIT` env overrides are ignored with a warning in favor of the
+  bundled template), starts it once with a single-use JIT configuration
+  (`generate-jitconfig`), runs the job, and powers off, also when the runner
+  download or startup fails. The controller removes any other failed droplet at
   `MAX_AGE_MINUTES`.
 - **The controller deletes droplets** that are powered off, older than
   `MAX_AGE_MINUTES`, or still provisioning after `MAX_BOOT_MINUTES`, and
@@ -32,8 +36,7 @@ exception: its aarch64 build cross-compiles on a droplet too
   every region DigitalOcean lists it in stock. `REGIONS` only sets which
   regions go first. A refused create is logged with DigitalOcean's message.
 
-No secret reaches a builder. Signing and upload happen in the `publish` job on
-a GitHub-hosted runner.
+Signing and upload happen in the `publish` job on a GitHub-hosted runner.
 
 ## Operate it
 
@@ -86,7 +89,7 @@ Edit `/etc/omarchy-controller.env` on the box. The next tick reads it.
 | `REGIONS` | empty | Regions to try first; empty means any |
 | `MAX_AGE_MINUTES` | 265 | Delete a droplet older than this. Must exceed the longest builder job `timeout-minutes` plus `MAX_BOOT_MINUTES` and teardown headroom; on existing controller boxes seeded with `200` in `/etc/omarchy-controller.env`, raise it to `265` first or remove the line after the controller pulls the new default |
 | `MAX_BOOT_MINUTES` | 10 | Delete a droplet still provisioning after this |
-| `DO_SSH_KEYS` | Ryan, DHH and Emir's account key IDs | Attached to every builder. Without one, DigitalOcean emails a root password per builder |
+| `DO_SSH_KEYS` | Ryan, DHH and Emir's account key IDs (overridden when `DO_SSH_KEYS` is passed to `create.sh`) | Attached to every builder. Without one, DigitalOcean emails a root password per builder |
 
 ### Change the controller
 
@@ -145,15 +148,27 @@ The controller reaps on its own. To do it manually, delete droplets tagged
 
 ```bash
 DIGITALOCEAN_TOKEN=<account that pays for builders> GITHUB_TOKEN=<fine-grained PAT> \
-  REPO=omacom/omarchy-pkgs ci/controller-box/create.sh
+  DO_SSH_KEYS='[<account ssh key id>]' REPO=omacom/omarchy-pkgs ci/controller-box/create.sh
 ```
 
 - The GitHub PAT is fine-grained and scoped to this repository: Actions read
   and write (to dispatch the scheduled workflows), Administration read and
-  write (for runner registration tokens).
+  write (for runner JIT configurations and removing unused runners).
 - The DigitalOcean token is written into the box's env file, so it is the
   account that pays. It needs ssh_key:read to attach `DO_SSH_KEYS`; without
   it every create is refused with 403.
+- `DO_SSH_KEYS` is required (unless it is unset and `SSH_KEYS` is set) and
+  must be a non-empty JSON array of positive integer SSH key IDs or literal
+  colon-separated MD5 fingerprints registered with the DigitalOcean account
+  (list them with `doctl compute ssh-key list`). By default it attaches to
+  both the controller droplet (granting root SSH access) and every builder
+  via `/etc/omarchy-controller.env`. To use a separate key list for the
+  controller droplet, pass `SSH_KEYS` alongside `DO_SSH_KEYS`; if
+  `DO_SSH_KEYS` is unset, `SSH_KEYS` sets only the controller droplet keys
+  and keeps the example `DO_SSH_KEYS` defaults in `/etc/omarchy-controller.env`.
+  An exported empty `DO_SSH_KEYS=` or `SSH_KEYS=` still counts as set and
+  fails validation.
 - `ADMIN_GITHUB_USERS` names whose GitHub SSH keys get root on the box and
-  the builders. Set it; the default is a fixed list in `create.sh`.
+  the builders. Set it; the default is a fixed list in `create.sh`. Every
+  listed user must have at least one GitHub SSH key.
 - The script refuses to create a second controller.
