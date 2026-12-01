@@ -312,7 +312,7 @@ Apple Silicon userland and audio packages originally taken from Asahi Linux's Ar
 `libretro-vice-git`, `quickshell-git`, `supergfxctl`. These were already
 excluded from automatic AUR updates and retain manual maintenance holds.
 
-**Held packages carrying a declared upstream watch, provider, or hook (7):**
+**Held packages carrying a declared upstream watch, provider, or hook (8):**
 - `cua-driver-bin`: Omarchy bumps it by hand after verifying Hyprland
   compatibility; keeps its `.omarchy/upstream.sh` hook and `min_release_age`,
   so lifting the hold means removing `"sync": false`. `cua-hyprland-plugin`
@@ -326,6 +326,11 @@ excluded from automatic AUR updates and retain manual maintenance holds.
   ecosystem and rebuild set.
 - `linuxqq`, `spark-hwmon-dkms`, and `yt6801-dkms`: retain their watch
   declarations while held for manual verification.
+- `superwhisper-bin`: held at `1:1.3.1` because 1.4.0's `shortcut-bridge`
+  ignores its pipe closing and blocks SIGTERM, so Hyprland freezes at startup
+  in `pclose()` when it reloads the Lua that started the bridge. Keeps its watch;
+  lifting the hold means removing `"sync": false` once a release fixes the
+  bridge, with `epoch=1` kept so later versions still sort above `1:1.3.1`.
 
 **Hardware, boot, firmware, and pinned local holds without upstream watches (22):**
 - Apple Silicon / Aurora boot, kernel, audio, and graphics: `alsa-ucm-conf-aurora`,
