@@ -7,6 +7,7 @@ test_tmp=$(mktemp -d)
 trap 'rm -rf "$test_tmp"' EXIT
 export HOME="$test_tmp/home" XDG_CONFIG_HOME="$test_tmp/config" XDG_DATA_HOME="$test_tmp/data"
 export SUPERWHISPER_TEST_LOG="$test_tmp/calls"
+unset CLAUDE_CONFIG_DIR CODEX_HOME PI_CODING_AGENT_DIR
 mkdir -p "$test_tmp/bin" "$HOME/.local/bin" "$XDG_CONFIG_HOME/systemd/user" "$XDG_DATA_HOME/superwhisper/app/old"
 export PATH="$test_tmp/bin:$PATH"
 for command in systemctl xdg-mime  superwhisper; do
@@ -80,6 +81,54 @@ assert preferences["cancelRecordingShortcut"] == "Escape"
 assert os.stat(sys.argv[1]).st_mode & 0o777 == 0o600
 PY_TEST
 printf '%s\n' 'PASS: fresh Superwhisper setup uses the package and needs no personal Hyprland config'
+
+# Skills honor existing configured roots, including paths with spaces, while
+# keeping the generic link and leaving inactive default directories alone.
+skill=/opt/superwhisper/assets/agent-skill/superwhisper
+export HOME="$test_tmp/skill home" XDG_CONFIG_HOME="$test_tmp/skill config" XDG_DATA_HOME="$test_tmp/skill data"
+export CLAUDE_CONFIG_DIR="$test_tmp/Claude config" CODEX_HOME="$test_tmp/Codex config" PI_CODING_AGENT_DIR="$test_tmp/Pi config"
+mkdir -p "$CLAUDE_CONFIG_DIR" "$CODEX_HOME" "$PI_CODING_AGENT_DIR" "$HOME"/{.claude,.codex,.pi/agent}
+bash "$ROOT/pkgbuilds/superwhisper-bin/setup-user"
+for root in "$CLAUDE_CONFIG_DIR" "$CODEX_HOME" "$PI_CODING_AGENT_DIR" "$HOME/.agents"; do
+  if [[ $(readlink "$root/skills/superwhisper") != "$skill" ]]; then
+    printf 'FAIL: missing package skill link in %s\n' "${root##*/}" >&2
+    exit 1
+  fi
+done
+for agent in .claude .codex .pi/agent; do
+  [[ ! -e $HOME/$agent/skills && ! -L $HOME/$agent/skills ]]
+done
+link_id=$(stat -c %i "$CLAUDE_CONFIG_DIR/skills/superwhisper")
+bash "$ROOT/pkgbuilds/superwhisper-bin/setup-user"
+[[ $(stat -c %i "$CLAUDE_CONFIG_DIR/skills/superwhisper") == "$link_id" ]]
+printf '%s\n' 'PASS: configured skill roots with spaces, generic link, and repeated setup'
+
+# Files, real directories, and live or dangling foreign symlinks are not
+# package links and must not be replaced or written into.
+export HOME="$test_tmp/personal home" XDG_CONFIG_HOME="$test_tmp/personal config" XDG_DATA_HOME="$test_tmp/personal data"
+unset CLAUDE_CONFIG_DIR PI_CODING_AGENT_DIR
+export CODEX_HOME=
+mkdir -p "$HOME"/{.claude,.codex,.pi/agent}/skills "$HOME/.agents/skills/superwhisper"
+printf '%s\n' 'personal skill' > "$HOME/.claude/skills/superwhisper"
+ln -s "$HOME/.claude/skills/superwhisper" "$HOME/.codex/skills/superwhisper"
+ln -s "$HOME/missing-skill" "$HOME/.pi/agent/skills/superwhisper"
+bash "$ROOT/pkgbuilds/superwhisper-bin/setup-user"
+[[ ! -L $HOME/.claude/skills/superwhisper && $(<"$HOME/.claude/skills/superwhisper") == "personal skill" ]]
+[[ $(readlink "$HOME/.codex/skills/superwhisper") == "$HOME/.claude/skills/superwhisper" ]]
+[[ $(readlink "$HOME/.pi/agent/skills/superwhisper") == "$HOME/missing-skill" ]]
+[[ -d $HOME/.agents/skills/superwhisper && -z $(ls -A "$HOME/.agents/skills/superwhisper") ]]
+
+export CLAUDE_CONFIG_DIR="$test_tmp/absent config"
+mkdir -p "$HOME/.pi/agent2"
+export PI_CODING_AGENT_DIR="$HOME/.pi/agent2"
+printf '%s\n' 'personal file' > "$PI_CODING_AGENT_DIR/skills"
+rm -- "$HOME/.codex/skills/superwhisper"
+bash "$ROOT/pkgbuilds/superwhisper-bin/setup-user"
+[[ ! -e $CLAUDE_CONFIG_DIR ]]
+[[ $(<"$PI_CODING_AGENT_DIR/skills") == "personal file" ]]
+[[ $(readlink "$HOME/.codex/skills/superwhisper") == "$skill" ]]
+printf '%s\n' 'PASS: missing roots are skipped; defaults and non-package entries are preserved'
+unset CLAUDE_CONFIG_DIR CODEX_HOME PI_CODING_AGENT_DIR
 
 # Missing shell cannot fail backend setup; placement retries next time.
 export HOME="$test_tmp/deferred" XDG_CONFIG_HOME="$test_tmp/deferred-config" XDG_DATA_HOME="$test_tmp/deferred-data"
