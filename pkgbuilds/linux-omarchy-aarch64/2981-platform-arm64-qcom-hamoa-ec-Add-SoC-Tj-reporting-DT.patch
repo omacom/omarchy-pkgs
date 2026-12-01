@@ -1,0 +1,1149 @@
+From 6dbd6235798d2f3ce1a2dfb9721f81a2e9f57d93 Mon Sep 17 00:00:00 2001
+From: Birk Skyum <birk.skyum@pm.me>
+Date: Tue, 1 Dec 2026 17:04:58 +0100
+Subject: [PATCH] platform: arm64: qcom-hamoa-ec: Add SoC Tj reporting, DT
+ cooling bind, and Slim 3x mic-mute
+
+Extend the Qualcomm Hamoa EC driver for Lenovo IdeaPad Slim 3 15Q8X10
+(83N3) and other Hamoa/Purwa laptops using the 0x76 I2C EC:
+
+- Serialize EC I2C commands under io_lock and retry address-phase NACKs
+  (-ENXIO / -EREMOTEIO) up to 5 times with a 20 ms delay, matching the
+  upstream NACK-retry series (20260728-ec_add_more_commands-v1).
+- Discover SoC thermal zones from qcom,tsens (deferring probe until each
+  listed tsens provider registers its thermal zones) and periodically
+  send the average junction temperature via EC command 0x20 (0.1 deg C
+  units), paused across suspend and omitted when qcom,tsens is absent.
+- Bind fan 0's thermal cooling device to the EC DT node when
+  #cooling-cells is present so thermal-zones active cooling maps can
+  drive validated PWM states, returning to firmware automatic mode on
+  state 0, suspend, and ordered devm teardown, and refreshing active PWM
+  across resume or EC reset.
+- Register an input device on lenovo,ideapad-slim3-ec and translate SCI
+  event 0x04 from EC command 0x05 into KEY_MICMUTE, draining queued
+  events at probe and resume so stale events do not toggle mute.
+
+Link: https://lore.kernel.org/all/20260728-ec_add_more_commands-v1-0-771abd65ee1a@oss.qualcomm.com/
+Link: https://gitlab.com/openresearchtools/omarchy-slim3x/-/tree/main/stock-fixes
+Signed-off-by: Birk Skyum <birk.skyum@pm.me>
+---
+ drivers/platform/arm64/Kconfig         |   1 +
+ drivers/platform/arm64/qcom-hamoa-ec.c | 850 +++++++++++++++++++------
+ 2 files changed, 642 insertions(+), 209 deletions(-)
+
+diff --git a/drivers/platform/arm64/Kconfig b/drivers/platform/arm64/Kconfig
+index e32e01b..8873a3b 100644
+--- a/drivers/platform/arm64/Kconfig
++++ b/drivers/platform/arm64/Kconfig
+@@ -95,6 +95,7 @@ config EC_QCOM_HAMOA
+ 	depends on ARCH_QCOM || COMPILE_TEST
+ 	depends on I2C
+ 	depends on THERMAL || THERMAL=n
++	depends on INPUT || INPUT=n
+ 	help
+ 	  Say M or Y here to enable the Embedded Controller driver for Qualcomm
+ 	  Snapdragon-based Hamoa/Glymur reference devices. The driver handles fan
+diff --git a/drivers/platform/arm64/qcom-hamoa-ec.c b/drivers/platform/arm64/qcom-hamoa-ec.c
+index d34afd9..f3d7f99 100644
+--- a/drivers/platform/arm64/qcom-hamoa-ec.c
++++ b/drivers/platform/arm64/qcom-hamoa-ec.c
+@@ -1,29 +1,41 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /*
+- * Copyright (c) 2024 Maya Matuszczyk <maccraft123mc@gmail.com>
+  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+  */
+ 
+ #include <linux/bitfield.h>
+ #include <linux/bits.h>
++#include <linux/delay.h>
++#include <linux/devm-helpers.h>
+ #include <linux/device.h>
+ #include <linux/dev_printk.h>
+ #include <linux/err.h>
+ #include <linux/i2c.h>
++#include <linux/input.h>
+ #include <linux/interrupt.h>
+ #include <linux/kernel.h>
++#include <linux/math64.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/of_platform.h>
++#include <linux/platform_device.h>
+ #include <linux/pm.h>
+ #include <linux/slab.h>
+ #include <linux/thermal.h>
++#include <linux/workqueue.h>
+ 
+ #define EC_SCI_EVT_READ_CMD	0x05
+ #define EC_FW_VERSION_CMD	0x0e
++#define EC_SOC_TEMP_CMD		0x20
+ #define EC_MODERN_STANDBY_CMD	0x23
+ #define EC_FAN_DBG_CONTROL_CMD	0x30
+ #define EC_SCI_EVT_CONTROL_CMD	0x35
+ #define EC_THERMAL_CAP_CMD	0x42
+ 
++#define EC_SOC_TEMP_SOURCE_TJ	0x01
++#define EC_SOC_TEMP_DATA_SIZE	2
++
+ #define EC_FW_VERSION_RESP_LEN	4
+ #define EC_THERMAL_CAP_RESP_LEN	3
+ #define EC_FAN_DEBUG_CMD_LEN	6
+@@ -32,15 +44,22 @@
+ #define EC_MODERN_STANDBY_ENTER	0x01
+ #define EC_MODERN_STANDBY_EXIT	0x00
+ 
+-#define EC_FAN_DEBUG_MODE_OFF   0
+-#define EC_FAN_DEBUG_MODE_ON    BIT(0)
+-#define EC_FAN_ON               BIT(1)
+-#define EC_FAN_DEBUG_TYPE_PWM   BIT(2)
++#define EC_FAN_DEBUG_MODE_OFF	0
++#define EC_FAN_DEBUG_MODE_ON	BIT(0)
++#define EC_FAN_ON		BIT(1)
++#define EC_FAN_DEBUG_TYPE_PWM	BIT(2)
+ #define EC_MAX_FAN_CNT		2
+ #define EC_FAN_NAME_SIZE	20
+ #define EC_FAN_MAX_PWM		255
+ 
++#define EC_SOC_TJ_TEMP_POLL_JIFFIES	msecs_to_jiffies(500)
++#define EC_FAN_REFRESH_TICKS		4
++#define EC_I2C_NACK_MAX_ATTEMPTS	5
++#define EC_I2C_NACK_RETRY_DELAY_MS	20
++#define EC_SCI_MAX_DRAIN		16
++
+ enum qcom_ec_sci_events {
++	EC_LENOVO_MICMUTE_EVT = 0x04,
+ 	EC_FAN1_STATUS_CHANGE_EVT = 0x30,
+ 	EC_FAN2_STATUS_CHANGE_EVT,
+ 	EC_FAN1_SPEED_CHANGE_EVT,
+@@ -50,44 +69,116 @@ enum qcom_ec_sci_events {
+ 	EC_THERMISTOR_1_THRESHOLD_CROSS_EVT,
+ 	EC_THERMISTOR_2_THRESHOLD_CROSS_EVT,
+ 	EC_THERMISTOR_3_THRESHOLD_CROSS_EVT,
+-	/* Reserved: 0x39 - 0x3c/0x3f */
+ 	EC_RECOVERED_FROM_RESET_EVT = 0x3d,
+ };
+ 
++struct qcom_ec_match_data {
++	bool has_micmute_key;
++};
++
+ struct qcom_ec_version {
+ 	u8 main_version;
+ 	u8 sub_version;
+-	u8 test_version;
++	u8 ls_version;
+ };
+ 
+ struct qcom_ec_thermal_cap {
+-#define EC_THERMAL_FAN_CNT(x)		(FIELD_GET(GENMASK(1, 0), (x)))
+-#define EC_THERMAL_FAN_TYPE(x)		(FIELD_GET(GENMASK(4, 2), (x)))
+-#define EC_THERMAL_THERMISTOR_MASK(x)	(FIELD_GET(GENMASK(7, 0), (x)))
+ 	u8 fan_cnt;
+-	u8 fan_type;
+-	u8 thermistor_mask;
++	u8 thermistor_cnt;
++	bool fan_rpm_ctrl;
++	bool fan_pwm_ctrl;
++	bool fan_lut_ctrl;
++	bool fan_profile_ctrl;
+ };
+ 
+ struct qcom_ec_cooling_dev {
+ 	struct thermal_cooling_device *cdev;
+ 	struct device *parent_dev;
++	unsigned long state;
+ 	u8 fan_id;
+-	u8 state;
+ };
+ 
+ struct qcom_ec {
++	struct i2c_client *client;
++	const struct qcom_ec_match_data *match_data;
+ 	struct qcom_ec_cooling_dev *ec_cdev;
++	struct input_dev *idev;
++	struct thermal_zone_device **soc_tj_zones;
++	struct delayed_work soc_tj_work;
++	struct mutex io_lock; /* serializes EC I2C commands and fan state */
+ 	struct qcom_ec_thermal_cap thermal_cap;
+ 	struct qcom_ec_version version;
+-	struct i2c_client *client;
++	int num_soc_tj_zones;
++	unsigned int poll_tick;
++	bool suspended;
+ };
+ 
++static bool qcom_ec_is_nack(int ret)
++{
++	return ret == -ENXIO || ret == -EREMOTEIO;
++}
++
++static int qcom_ec_smbus_read_byte(struct qcom_ec *ec, u8 cmd)
++{
++	int ret;
++
++	lockdep_assert_held(&ec->io_lock);
++
++	for (int i = 0; i < EC_I2C_NACK_MAX_ATTEMPTS; i++) {
++		ret = i2c_smbus_read_byte_data(ec->client, cmd);
++		if (!qcom_ec_is_nack(ret) || i == EC_I2C_NACK_MAX_ATTEMPTS - 1)
++			break;
++		msleep(EC_I2C_NACK_RETRY_DELAY_MS);
++	}
++
++	return ret;
++}
++
++static int qcom_ec_smbus_write_byte(struct qcom_ec *ec, u8 cmd, u8 val)
++{
++	int ret;
++
++	lockdep_assert_held(&ec->io_lock);
++
++	for (int i = 0; i < EC_I2C_NACK_MAX_ATTEMPTS; i++) {
++		ret = i2c_smbus_write_byte_data(ec->client, cmd, val);
++		if (!qcom_ec_is_nack(ret) || i == EC_I2C_NACK_MAX_ATTEMPTS - 1)
++			break;
++		msleep(EC_I2C_NACK_RETRY_DELAY_MS);
++	}
++
++	return ret;
++}
++
++static int qcom_ec_smbus_write_block(struct qcom_ec *ec, u8 cmd, u8 len, const u8 *buf)
++{
++	int ret;
++
++	lockdep_assert_held(&ec->io_lock);
++
++	for (int i = 0; i < EC_I2C_NACK_MAX_ATTEMPTS; i++) {
++		ret = i2c_smbus_write_i2c_block_data(ec->client, cmd, len, buf);
++		if (!qcom_ec_is_nack(ret) || i == EC_I2C_NACK_MAX_ATTEMPTS - 1)
++			break;
++		msleep(EC_I2C_NACK_RETRY_DELAY_MS);
++	}
++
++	return ret;
++}
++
+ static int qcom_ec_read(struct qcom_ec *ec, u8 cmd, u8 resp_len, u8 *resp)
+ {
+ 	int ret;
+ 
+-	ret = i2c_smbus_read_i2c_block_data(ec->client, cmd, resp_len, resp);
++	lockdep_assert_held(&ec->io_lock);
++
++	for (int i = 0; i < EC_I2C_NACK_MAX_ATTEMPTS; i++) {
++		ret = i2c_smbus_read_i2c_block_data(ec->client, cmd, resp_len, resp);
++		if (!qcom_ec_is_nack(ret) || i == EC_I2C_NACK_MAX_ATTEMPTS - 1)
++			break;
++		msleep(EC_I2C_NACK_RETRY_DELAY_MS);
++	}
++
+ 	if (ret < 0)
+ 		return ret;
+ 	else if (ret == 0 || ret == 0xff)
+@@ -95,150 +186,399 @@ static int qcom_ec_read(struct qcom_ec *ec, u8 cmd, u8 resp_len, u8 *resp)
+ 	else if (ret != resp_len)
+ 		return -EIO;
+ 
+-	if (resp[0] != resp_len - 1)
++	if (resp[0] != resp_len - 1) {
++		dev_err(&ec->client->dev, "Invalid response length: %u\n", resp[0]);
+ 		return -EINVAL;
++	}
+ 
+ 	return 0;
+ }
+ 
+ /*
+- * EC Device Firmware Version:
+- *
+- * Read Response:
+- * ----------------------------------------------------------------------
+- * | Offset	| Name		| Description				|
+- * ----------------------------------------------------------------------
+- * | 0x00	| Byte count	| Number of bytes in response		|
+- * |		|		| (excluding byte count)		|
+- * ----------------------------------------------------------------------
+- * | 0x01	| Test-version	| Test-version of EC firmware		|
+- * ----------------------------------------------------------------------
+- * | 0x02	| Sub-version	| Sub-version of EC firmware		|
+- * ----------------------------------------------------------------------
+- * | 0x03	| Main-version	| Main-version of EC firmware		|
+- * ----------------------------------------------------------------------
++ * __________________________________________________________________________________
++ * |  Byte  |       3      |       2      |       1      |             0            |
++ * |________|______________|______________|______________|__________________________|
++ * |  Desc  | Main Version | Sub Version  |  LS Version  |  Response Length (3 B)   |
++ * |________|______________|______________|______________|__________________________|
+  *
+  */
+ static int qcom_ec_read_fw_version(struct device *dev)
+ {
+ 	struct i2c_client *client = to_i2c_client(dev);
+ 	struct qcom_ec *ec = i2c_get_clientdata(client);
+-	struct qcom_ec_version *version = &ec->version;
+ 	u8 resp[EC_FW_VERSION_RESP_LEN];
+ 	int ret;
+ 
++	mutex_lock(&ec->io_lock);
+ 	ret = qcom_ec_read(ec, EC_FW_VERSION_CMD, EC_FW_VERSION_RESP_LEN, resp);
++	mutex_unlock(&ec->io_lock);
+ 	if (ret < 0)
+ 		return ret;
+ 
+-	version->main_version = resp[3];
+-	version->sub_version = resp[2];
+-	version->test_version = resp[1];
++	ec->version.ls_version = resp[1];
++	ec->version.sub_version = resp[2];
++	ec->version.main_version = resp[3];
+ 
+-	dev_dbg(dev, "EC Version %d.%d.%d\n",
+-		version->main_version, version->sub_version, version->test_version);
++	dev_info(dev, "EC FW Version: %d.%d.%d\n", ec->version.main_version,
++		 ec->version.sub_version, ec->version.ls_version);
+ 
+ 	return 0;
+ }
+ 
+ /*
+- * EC Device Thermal Capabilities:
+- *
+- * Read Response:
+- * ------------------------------------------------------------------------------
+- * | Offset		| Name		| Description				|
+- * ------------------------------------------------------------------------------
+- * | 0x00		| Byte count	| Number of bytes in response		|
+- * |			|		| (excluding byte count)		|
+- * ------------------------------------------------------------------------------
+- * | 0x02 (LSB)		| EC Thermal	| Bit 0-1: Number of fans		|
+- * | 0x03		| Capabilities	| Bit 2-4: Type of fan			|
+- * |			|		| Bit 5-6: Reserved			|
+- * |			|		| Bit 7: Data Valid/Invalid		|
+- * |			|		|	 (Valid - 1, Invalid - 0)	|
+- * |			|		| Bit 8-15: Thermistor 0 - 7 presence	|
+- * |			|		|	    (1 present, 0 absent)	|
+- * ------------------------------------------------------------------------------
++ * _____________________________________________________________________________________________
++ * |  Byte  |               2               |                1                 |       0       |
++ * |________|_______________________________|__________________________________|_______________|
++ * |        |      [7:4]      |    [3:0]    |   [7:4]    |  [3:2]   |  [1:0]   |               |
++ * |  Desc  |-----------------|-------------|------------|----------|----------|  Resp Length  |
++ * |        |   Ctrl Support  |  Reserved   |  Reserved  |  Therm   |  Fan     |     (2 B)     |
++ * |        |   7: Profile    |             |            |  Count   |  Count   |               |
++ * |        |   6: LUT        |             |            |          |          |               |
++ * |        |   5: PWM        |             |            |          |          |               |
++ * |        |   4: RPM        |             |            |          |          |               |
++ * |________|_________________|_____________|____________|__________|__________|_______________|
+  *
+  */
+ static int qcom_ec_thermal_capabilities(struct device *dev)
+ {
+ 	struct i2c_client *client = to_i2c_client(dev);
+ 	struct qcom_ec *ec = i2c_get_clientdata(client);
+-	struct qcom_ec_thermal_cap *cap = &ec->thermal_cap;
+ 	u8 resp[EC_THERMAL_CAP_RESP_LEN];
+ 	int ret;
+ 
++	mutex_lock(&ec->io_lock);
+ 	ret = qcom_ec_read(ec, EC_THERMAL_CAP_CMD, EC_THERMAL_CAP_RESP_LEN, resp);
++	mutex_unlock(&ec->io_lock);
+ 	if (ret < 0)
+ 		return ret;
+ 
+-	cap->fan_cnt = min(EC_MAX_FAN_CNT, EC_THERMAL_FAN_CNT(resp[1]));
+-	cap->fan_type = EC_THERMAL_FAN_TYPE(resp[1]);
+-	cap->thermistor_mask = EC_THERMAL_THERMISTOR_MASK(resp[2]);
+-
+-	dev_dbg(dev, "Fan count: %d Fan Type: %d Thermistor Mask: %x\n",
+-		cap->fan_cnt, cap->fan_type, cap->thermistor_mask);
++	ec->thermal_cap.fan_cnt = min(FIELD_GET(GENMASK(1, 0), resp[1]), EC_MAX_FAN_CNT);
++	ec->thermal_cap.thermistor_cnt = FIELD_GET(GENMASK(3, 2), resp[1]);
++	ec->thermal_cap.fan_rpm_ctrl = FIELD_GET(BIT(4), resp[2]);
++	ec->thermal_cap.fan_pwm_ctrl = FIELD_GET(BIT(5), resp[2]);
++	ec->thermal_cap.fan_lut_ctrl = FIELD_GET(BIT(6), resp[2]);
++	ec->thermal_cap.fan_profile_ctrl = FIELD_GET(BIT(7), resp[2]);
+ 
+ 	return 0;
+ }
+ 
+-static irqreturn_t qcom_ec_irq(int irq, void *data)
++static struct thermal_zone_device *
++qcom_ec_sensor_to_zone(struct device_node *sensor_np, u32 sensor_id)
++{
++	struct device_node *tz_np __free(device_node) =
++		of_find_node_by_name(NULL, "thermal-zones");
++
++	if (!tz_np)
++		return ERR_PTR(-ENODEV);
++
++	for_each_available_child_of_node_scoped(tz_np, child) {
++		struct of_phandle_args args;
++		bool match;
++
++		if (of_parse_phandle_with_args(child, "thermal-sensors",
++					       "#thermal-sensor-cells", 0, &args))
++			continue;
++
++		match = args.np == sensor_np &&
++			sensor_id == (args.args_count ? args.args[0] : 0);
++		of_node_put(args.np);
++
++		if (match)
++			return thermal_zone_get_zone_by_name(child->name);
++	}
++
++	return ERR_PTR(-ENODEV);
++}
++
++static int qcom_ec_setup_soc_tj_zones(struct qcom_ec *ec)
+ {
+-	struct qcom_ec *ec = data;
+ 	struct device *dev = &ec->client->dev;
+-	int val;
++	struct device_node *np = dev->of_node;
++	int nproviders, total, i;
++
++	if (!IS_REACHABLE(CONFIG_THERMAL))
++		return 0;
++
++	nproviders = of_property_count_elems_of_size(np, "qcom,tsens",
++						     2 * sizeof(u32));
++	if (nproviders <= 0)
++		return 0;
++
++	total = 0;
++	for (i = 0; i < nproviders; i++) {
++		struct of_phandle_args args;
++
++		if (of_parse_phandle_with_fixed_args(np, "qcom,tsens", 1, i, &args))
++			return -EINVAL;
++
++		of_node_put(args.np);
++		total += args.args[0];
++	}
++
++	if (total <= 0)
++		return 0;
++
++	ec->soc_tj_zones = devm_kcalloc(dev, total, sizeof(*ec->soc_tj_zones),
++					GFP_KERNEL);
++	if (!ec->soc_tj_zones)
++		return -ENOMEM;
++
++	for (i = 0; i < nproviders; i++) {
++		struct of_phandle_args args;
++		struct platform_device *sensor_pdev;
++		unsigned int found = 0;
++		u32 id;
++
++		if (of_parse_phandle_with_fixed_args(np, "qcom,tsens", 1, i, &args))
++			return -EINVAL;
+ 
+-	val = i2c_smbus_read_byte_data(ec->client, EC_SCI_EVT_READ_CMD);
+-	if (val < 0) {
+-		dev_err_ratelimited(dev, "Failed to read EC SCI Event: %d\n", val);
+-		return IRQ_HANDLED;
++		sensor_pdev = of_find_device_by_node(args.np);
++		if (!sensor_pdev) {
++			of_node_put(args.np);
++			return -EPROBE_DEFER;
++		}
++
++		for (id = 0; id < args.args[0]; id++) {
++			struct thermal_zone_device *tz;
++
++			tz = qcom_ec_sensor_to_zone(args.np, id);
++			if (IS_ERR(tz))
++				continue;
++
++			ec->soc_tj_zones[ec->num_soc_tj_zones++] = tz;
++			found++;
++		}
++
++		if (args.args[0] > 0 && !found) {
++			put_device(&sensor_pdev->dev);
++			of_node_put(args.np);
++			return -EPROBE_DEFER;
++		}
++
++		if (!device_link_add(dev, &sensor_pdev->dev, DL_FLAG_AUTOREMOVE_CONSUMER)) {
++			dev_err(dev, "Failed to link to sensor %pOF\n", args.np);
++			put_device(&sensor_pdev->dev);
++			of_node_put(args.np);
++			return -ENODEV;
++		}
++
++		put_device(&sensor_pdev->dev);
++		of_node_put(args.np);
+ 	}
+ 
+-	switch (val) {
+-	case EC_FAN1_STATUS_CHANGE_EVT:
+-		dev_dbg_ratelimited(dev, "Fan1 status changed\n");
+-		break;
+-	case EC_FAN2_STATUS_CHANGE_EVT:
+-		dev_dbg_ratelimited(dev, "Fan2 status changed\n");
+-		break;
+-	case EC_FAN1_SPEED_CHANGE_EVT:
+-		dev_dbg_ratelimited(dev, "Fan1 speed crossed low/high trip point\n");
+-		break;
+-	case EC_FAN2_SPEED_CHANGE_EVT:
+-		dev_dbg_ratelimited(dev, "Fan2 speed crossed low/high trip point\n");
+-		break;
+-	case EC_NEW_LUT_SET_EVT:
+-		dev_dbg_ratelimited(dev, "New LUT set\n");
+-		break;
+-	case EC_FAN_PROFILE_SWITCH_EVT:
+-		dev_dbg_ratelimited(dev, "FAN Profile switched\n");
+-		break;
+-	case EC_THERMISTOR_1_THRESHOLD_CROSS_EVT:
+-		dev_dbg_ratelimited(dev, "Thermistor 1 threshold crossed\n");
+-		break;
+-	case EC_THERMISTOR_2_THRESHOLD_CROSS_EVT:
+-		dev_dbg_ratelimited(dev, "Thermistor 2 threshold crossed\n");
+-		break;
+-	case EC_THERMISTOR_3_THRESHOLD_CROSS_EVT:
+-		dev_dbg_ratelimited(dev, "Thermistor 3 threshold crossed\n");
+-		break;
+-	case EC_RECOVERED_FROM_RESET_EVT:
+-		dev_dbg_ratelimited(dev, "EC recovered from reset\n");
+-		break;
+-	default:
+-		dev_notice_ratelimited(dev, "Unknown EC event: %d\n", val);
+-		break;
++	return 0;
++}
++
++static int qcom_ec_send_soc_tj_temp(struct qcom_ec *ec)
++{
++	s64 total = 0;
++	int valid = 0;
++	int ret;
++	u16 temp;
++	u8 request[4];
++
++	for (int i = 0; i < ec->num_soc_tj_zones; i++) {
++		int zone_temp;
++
++		if (thermal_zone_get_temp(ec->soc_tj_zones[i], &zone_temp))
++			continue;
++
++		total += zone_temp;
++		valid++;
+ 	}
+ 
++	if (!valid)
++		return 0;
++
++	/* Convert millidegrees Celsius to 0.1 deg C units as required by EC */
++	temp = clamp_t(s64, div_s64(total, (s64)valid * 100), 0, U16_MAX);
++	request[0] = EC_SOC_TEMP_SOURCE_TJ;
++	request[1] = EC_SOC_TEMP_DATA_SIZE;
++	request[2] = temp & 0xff;
++	request[3] = (temp >> 8) & 0xff;
++
++	mutex_lock(&ec->io_lock);
++	ret = qcom_ec_smbus_write_block(ec, EC_SOC_TEMP_CMD, sizeof(request), request);
++	mutex_unlock(&ec->io_lock);
++	if (ret < 0)
++		dev_err_ratelimited(&ec->client->dev,
++				    "Failed to send SoC Tj temperature: %d\n", ret);
++
++	return ret;
++}
++
++static int qcom_ec_fan_debug_mode_off_locked(struct qcom_ec *ec,
++					     struct qcom_ec_cooling_dev *ec_cdev)
++{
++	struct device *dev = ec_cdev->parent_dev;
++	u8 request[EC_FAN_DEBUG_CMD_LEN] = {
++		ec_cdev->fan_id, EC_FAN_SPEED_DATA_SIZE,
++		EC_FAN_DEBUG_MODE_OFF, 0, 0, 0,
++	};
++	int ret;
++
++	lockdep_assert_held(&ec->io_lock);
++
++	ret = qcom_ec_smbus_write_block(ec, EC_FAN_DBG_CONTROL_CMD,
++					sizeof(request), request);
++	if (ret) {
++		dev_err(dev, "Failed to turn off fan%d debug mode: %d\n",
++			ec_cdev->fan_id, ret);
++	}
++
++	return ret;
++}
++
++static int qcom_ec_fan_set_pwm_locked(struct qcom_ec *ec,
++				      struct qcom_ec_cooling_dev *ec_cdev,
++				      u8 pwm)
++{
++	struct device *dev = ec_cdev->parent_dev;
++	u8 request[EC_FAN_DEBUG_CMD_LEN] = {
++		ec_cdev->fan_id, EC_FAN_SPEED_DATA_SIZE,
++		EC_FAN_DEBUG_MODE_ON | EC_FAN_ON | EC_FAN_DEBUG_TYPE_PWM,
++		0, 0, pwm,
++	};
++	int ret;
++
++	lockdep_assert_held(&ec->io_lock);
++
++	ret = qcom_ec_smbus_write_block(ec, EC_FAN_DBG_CONTROL_CMD,
++					sizeof(request), request);
++	if (ret)
++		dev_err(dev, "Failed to set fan%d pwm: %d\n", ec_cdev->fan_id, ret);
++
++	return ret;
++}
++
++static void qcom_ec_reapply_fan_states_locked(struct qcom_ec *ec)
++{
++	lockdep_assert_held(&ec->io_lock);
++
++	if (!ec->ec_cdev)
++		return;
++
++	for (int i = 0; i < ec->thermal_cap.fan_cnt; i++) {
++		struct qcom_ec_cooling_dev *ec_cdev = &ec->ec_cdev[i];
++
++		if (ec_cdev->state > 0)
++			qcom_ec_fan_set_pwm_locked(ec, ec_cdev, ec_cdev->state);
++	}
++}
++
++static void qcom_ec_drain_sci_events(struct qcom_ec *ec, bool report_keys)
++{
++	struct device *dev = &ec->client->dev;
++
++	for (int i = 0; i < EC_SCI_MAX_DRAIN; i++) {
++		int val;
++
++		mutex_lock(&ec->io_lock);
++		val = qcom_ec_smbus_read_byte(ec, EC_SCI_EVT_READ_CMD);
++		mutex_unlock(&ec->io_lock);
++		if (val < 0) {
++			dev_err_ratelimited(dev, "Failed to read EC SCI Event: %d\n", val);
++			return;
++		}
++		if (val == 0 || val == 0xff)
++			return;
++
++		switch (val) {
++		case EC_LENOVO_MICMUTE_EVT:
++			if (report_keys && ec->idev) {
++				input_report_key(ec->idev, KEY_MICMUTE, 1);
++				input_sync(ec->idev);
++				input_report_key(ec->idev, KEY_MICMUTE, 0);
++				input_sync(ec->idev);
++			}
++			break;
++		case EC_FAN1_STATUS_CHANGE_EVT:
++			dev_dbg_ratelimited(dev, "Fan1 status changed\n");
++			break;
++		case EC_FAN2_STATUS_CHANGE_EVT:
++			dev_dbg_ratelimited(dev, "Fan2 status changed\n");
++			break;
++		case EC_FAN1_SPEED_CHANGE_EVT:
++			dev_dbg_ratelimited(dev, "Fan1 speed crossed low/high trip point\n");
++			break;
++		case EC_FAN2_SPEED_CHANGE_EVT:
++			dev_dbg_ratelimited(dev, "Fan2 speed crossed low/high trip point\n");
++			break;
++		case EC_NEW_LUT_SET_EVT:
++			dev_dbg_ratelimited(dev, "New LUT set\n");
++			break;
++		case EC_FAN_PROFILE_SWITCH_EVT:
++			dev_dbg_ratelimited(dev, "FAN Profile switched\n");
++			break;
++		case EC_THERMISTOR_1_THRESHOLD_CROSS_EVT:
++			dev_dbg_ratelimited(dev, "Thermistor 1 threshold crossed\n");
++			break;
++		case EC_THERMISTOR_2_THRESHOLD_CROSS_EVT:
++			dev_dbg_ratelimited(dev, "Thermistor 2 threshold crossed\n");
++			break;
++		case EC_THERMISTOR_3_THRESHOLD_CROSS_EVT:
++			dev_dbg_ratelimited(dev, "Thermistor 3 threshold crossed\n");
++			break;
++		case EC_RECOVERED_FROM_RESET_EVT:
++			dev_dbg_ratelimited(dev, "EC recovered from reset\n");
++			mutex_lock(&ec->io_lock);
++			if (!ec->suspended)
++				qcom_ec_reapply_fan_states_locked(ec);
++			mutex_unlock(&ec->io_lock);
++			break;
++		default:
++			dev_notice_ratelimited(dev, "Unknown EC event: %d\n", val);
++			break;
++		}
++	}
++}
++
++static irqreturn_t qcom_ec_irq(int irq, void *data)
++{
++	struct qcom_ec *ec = data;
++
++	qcom_ec_drain_sci_events(ec, true);
++
+ 	return IRQ_HANDLED;
+ }
+ 
+ static int qcom_ec_sci_evt_control(struct device *dev, bool enable)
+ {
+ 	struct i2c_client *client = to_i2c_client(dev);
++	struct qcom_ec *ec = i2c_get_clientdata(client);
++	int ret;
++
++	mutex_lock(&ec->io_lock);
++	ret = qcom_ec_smbus_write_byte(ec, EC_SCI_EVT_CONTROL_CMD, enable ? 1 : 0);
++	mutex_unlock(&ec->io_lock);
++
++	return ret;
++}
+ 
+-	return i2c_smbus_write_byte_data(client, EC_SCI_EVT_CONTROL_CMD, enable ? 1 : 0);
++static void qcom_ec_sci_evt_disable_action(void *data)
++{
++	struct device *dev = data;
++	int ret;
++
++	ret = qcom_ec_sci_evt_control(dev, false);
++	if (ret < 0)
++		dev_err(dev, "Failed to disable SCI events: %d\n", ret);
++}
++
++static void qcom_ec_fans_debug_off_action(void *data)
++{
++	struct qcom_ec *ec = data;
++
++	mutex_lock(&ec->io_lock);
++	if (ec->ec_cdev) {
++		for (int i = 0; i < ec->thermal_cap.fan_cnt; i++) {
++			struct qcom_ec_cooling_dev *ec_cdev = &ec->ec_cdev[i];
++
++			if (ec_cdev->fan_id)
++				qcom_ec_fan_debug_mode_off_locked(ec, ec_cdev);
++		}
++	}
++	mutex_unlock(&ec->io_lock);
+ }
+ 
+ static int qcom_ec_fan_get_max_state(struct thermal_cooling_device *cdev, unsigned long *state)
+@@ -251,75 +591,58 @@ static int qcom_ec_fan_get_max_state(struct thermal_cooling_device *cdev, unsign
+ static int qcom_ec_fan_get_cur_state(struct thermal_cooling_device *cdev, unsigned long *state)
+ {
+ 	struct qcom_ec_cooling_dev *ec_cdev = cdev->devdata;
++	struct qcom_ec *ec = i2c_get_clientdata(to_i2c_client(ec_cdev->parent_dev));
+ 
++	mutex_lock(&ec->io_lock);
+ 	*state = ec_cdev->state;
++	mutex_unlock(&ec->io_lock);
+ 
+ 	return 0;
+ }
+ 
+ /*
+- * Fan Debug control command:
+- *
+- * Command Payload:
+- * --------------------------------------------------------------------------------------
+- * | Offset		| Name		| Description					|
+- * --------------------------------------------------------------------------------------
+- * | 0x00		| Command	| Fan control command				|
+- * --------------------------------------------------------------------------------------
+- * | 0x01		| Fan ID	| 0x1 : Fan 1					|
+- * |			|		| 0x2 : Fan 2					|
+- * --------------------------------------------------------------------------------------
+- * | 0x02		| Byte count = 4| Size of data to set fan speed			|
+- * --------------------------------------------------------------------------------------
+- * | 0x03		| Mode		| Bit 0: Debug Mode On/Off (0 - OFF, 1 - ON )	|
+- * |			|		| Bit 1: Fan On/Off (0 - Off, 1 - ON)		|
+- * |			|		| Bit 2: Debug Type (0 - RPM, 1 - PWM)		|
+- * --------------------------------------------------------------------------------------
+- * | 0x04 (LSB)		| Speed in RPM	| RPM value, if mode selected is RPM		|
+- * | 0x05		|		|						|
+- * --------------------------------------------------------------------------------------
+- * | 0x06		| Speed in PWM	| PWM value, if mode selected is PWM (0 - 255)	|
+  * ______________________________________________________________________________________
++ * |  Byte  |    5    |      4     |      3     |       2       |     1     |     0     |
++ * |________|_________|____________|____________|_______________|___________|___________|
++ * |        |         |            |            | [7:3]: Rsvd   |           |           |
++ * |        |         |            |            | 2: Control    |           |           |
++ * |        |         |            |            |    0 - RPM    |           |           |
++ * |  Desc  |  PWM    |  RPM High  |  RPM Low   |    1 - PWM    |   Data    |   Fan ID  |
++ * |        | (0-255) |            |            | 1: Fan state  |   Size    |   (1/2)   |
++ * |        |         |            |            |    0 - Off    |   (4 B)   |           |
++ * |        |         |            |            |    1 - On     |           |           |
++ * |        |         |            |            | 0: Debug Mode |           |           |
++ * |        |         |            |            |    0 - Off    |           |           |
++ * |        |         |            |            |    1 - On     |           |           |
++ * |________|_________|____________|____________|_______________|___________|___________|
+  *
+  */
+-static int qcom_ec_fan_debug_mode_off(struct qcom_ec_cooling_dev *ec_cdev)
+-{
+-	struct device *dev = ec_cdev->parent_dev;
+-	struct i2c_client *client = to_i2c_client(dev);
+-	u8 request[6] = { ec_cdev->fan_id, EC_FAN_SPEED_DATA_SIZE,
+-			  EC_FAN_DEBUG_MODE_OFF, 0, 0, 0 };
+-	int ret;
+-
+-	ret = i2c_smbus_write_i2c_block_data(client, EC_FAN_DBG_CONTROL_CMD,
+-					     sizeof(request), request);
+-	if (ret) {
+-		dev_err(dev, "Failed to turn off fan%d debug mode: %d\n",
+-			ec_cdev->fan_id, ret);
+-	}
+-
+-	return ret;
+-}
+-
+ static int qcom_ec_fan_set_cur_state(struct thermal_cooling_device *cdev, unsigned long state)
+ {
+ 	struct qcom_ec_cooling_dev *ec_cdev = cdev->devdata;
+-	struct device *dev = ec_cdev->parent_dev;
+-	struct i2c_client *client = to_i2c_client(dev);
+-	u8 request[6] = { ec_cdev->fan_id, EC_FAN_SPEED_DATA_SIZE,
+-			  EC_FAN_DEBUG_MODE_ON | EC_FAN_ON | EC_FAN_DEBUG_TYPE_PWM,
+-			  0, 0, state };
+-	int ret;
++	struct qcom_ec *ec = i2c_get_clientdata(to_i2c_client(ec_cdev->parent_dev));
++	int ret = 0;
+ 
+-	ret = i2c_smbus_write_i2c_block_data(client, EC_FAN_DBG_CONTROL_CMD,
+-					     sizeof(request), request);
+-	if (ret) {
+-		dev_err(dev, "Failed to set fan pwm: %d\n", ret);
+-		return ret;
++	if (state > EC_FAN_MAX_PWM)
++		return -EINVAL;
++
++	mutex_lock(&ec->io_lock);
++	if (ec->suspended) {
++		ec_cdev->state = state;
++		mutex_unlock(&ec->io_lock);
++		return 0;
+ 	}
+ 
+-	ec_cdev->state = state;
++	if (state == 0)
++		ret = qcom_ec_fan_debug_mode_off_locked(ec, ec_cdev);
++	else
++		ret = qcom_ec_fan_set_pwm_locked(ec, ec_cdev, state);
+ 
+-	return 0;
++	if (!ret)
++		ec_cdev->state = state;
++	mutex_unlock(&ec->io_lock);
++
++	return ret;
+ }
+ 
+ static const struct thermal_cooling_device_ops qcom_ec_thermal_ops = {
+@@ -328,33 +651,120 @@ static const struct thermal_cooling_device_ops qcom_ec_thermal_ops = {
+ 	.set_cur_state = qcom_ec_fan_set_cur_state,
+ };
+ 
++static void qcom_ec_soc_tj_work_fn(struct work_struct *work)
++{
++	struct qcom_ec *ec = container_of(work, struct qcom_ec, soc_tj_work.work);
++
++	qcom_ec_send_soc_tj_temp(ec);
++
++	if (++ec->poll_tick >= EC_FAN_REFRESH_TICKS) {
++		ec->poll_tick = 0;
++		mutex_lock(&ec->io_lock);
++		if (!ec->suspended)
++			qcom_ec_reapply_fan_states_locked(ec);
++		mutex_unlock(&ec->io_lock);
++	}
++
++	queue_delayed_work(system_percpu_wq, &ec->soc_tj_work, EC_SOC_TJ_TEMP_POLL_JIFFIES);
++}
++
+ static int qcom_ec_resume(struct device *dev)
+ {
+ 	struct i2c_client *client = to_i2c_client(dev);
++	struct qcom_ec *ec = i2c_get_clientdata(client);
+ 	int ret;
+ 
+-	ret = i2c_smbus_write_byte_data(client, EC_MODERN_STANDBY_CMD,
+-				      EC_MODERN_STANDBY_EXIT);
++	mutex_lock(&ec->io_lock);
++	ret = qcom_ec_smbus_write_byte(ec, EC_MODERN_STANDBY_CMD,
++				       EC_MODERN_STANDBY_EXIT);
++	ec->suspended = false;
++	mutex_unlock(&ec->io_lock);
++
++	qcom_ec_drain_sci_events(ec, false);
++
++	mutex_lock(&ec->io_lock);
++	qcom_ec_reapply_fan_states_locked(ec);
++	mutex_unlock(&ec->io_lock);
++
+ 	enable_irq(client->irq);
+ 
++	if (ec->num_soc_tj_zones > 0) {
++		enable_delayed_work(&ec->soc_tj_work);
++		queue_delayed_work(system_percpu_wq, &ec->soc_tj_work, 0);
++	}
++
+ 	return ret;
+ }
+ 
+ static int qcom_ec_suspend(struct device *dev)
+ {
+ 	struct i2c_client *client = to_i2c_client(dev);
++	struct qcom_ec *ec = i2c_get_clientdata(client);
+ 	int ret;
+ 
++	if (ec->num_soc_tj_zones > 0)
++		disable_delayed_work_sync(&ec->soc_tj_work);
++
+ 	/* Keep SCI reads from racing the I2C controller's system sleep. */
+ 	disable_irq(client->irq);
+-	ret = i2c_smbus_write_byte_data(client, EC_MODERN_STANDBY_CMD,
+-				      EC_MODERN_STANDBY_ENTER);
+-	if (ret)
++
++	mutex_lock(&ec->io_lock);
++	ec->suspended = true;
++	if (ec->ec_cdev) {
++		for (int i = 0; i < ec->thermal_cap.fan_cnt; i++) {
++			if (ec->ec_cdev[i].state > 0)
++				qcom_ec_fan_debug_mode_off_locked(ec, &ec->ec_cdev[i]);
++		}
++	}
++	ret = qcom_ec_smbus_write_byte(ec, EC_MODERN_STANDBY_CMD,
++				       EC_MODERN_STANDBY_ENTER);
++	if (ret) {
++		ec->suspended = false;
++		qcom_ec_reapply_fan_states_locked(ec);
++	}
++	mutex_unlock(&ec->io_lock);
++
++	if (ret) {
+ 		enable_irq(client->irq);
++		if (ec->num_soc_tj_zones > 0) {
++			enable_delayed_work(&ec->soc_tj_work);
++			queue_delayed_work(system_percpu_wq, &ec->soc_tj_work,
++					   EC_SOC_TJ_TEMP_POLL_JIFFIES);
++		}
++	}
+ 
+ 	return ret;
+ }
+ 
++static int qcom_ec_register_input(struct qcom_ec *ec)
++{
++	struct device *dev = &ec->client->dev;
++	struct input_dev *idev;
++	int ret;
++
++	if (!IS_REACHABLE(CONFIG_INPUT) ||
++	    !ec->match_data || !ec->match_data->has_micmute_key)
++		return 0;
++
++	idev = devm_input_allocate_device(dev);
++	if (!idev)
++		return -ENOMEM;
++
++	idev->name = "Lenovo IdeaPad Slim 3x EC hotkeys";
++	idev->phys = "qcom-hamoa-ec/input0";
++	idev->id.bustype = BUS_I2C;
++	idev->dev.parent = dev;
++	input_set_capability(idev, EV_KEY, KEY_MICMUTE);
++
++	ret = input_register_device(idev);
++	if (ret)
++		return ret;
++
++	ec->idev = idev;
++
++	return 0;
++}
++
+ static int qcom_ec_probe(struct i2c_client *client)
+ {
+ 	struct device *dev = &client->dev;
+@@ -362,103 +772,125 @@ static int qcom_ec_probe(struct i2c_client *client)
+ 	unsigned int i;
+ 	int ret;
+ 
++	if (!i2c_check_functionality(client->adapter,
++				     I2C_FUNC_SMBUS_BYTE_DATA |
++				     I2C_FUNC_SMBUS_I2C_BLOCK))
++		return -EOPNOTSUPP;
++
+ 	ec = devm_kzalloc(dev, sizeof(*ec), GFP_KERNEL);
+ 	if (!ec)
+ 		return -ENOMEM;
+ 
+ 	ec->client = client;
+-
+-	ret = devm_request_threaded_irq(dev, client->irq, NULL, qcom_ec_irq,
+-					IRQF_ONESHOT, "qcom_ec", ec);
+-	if (ret < 0)
+-		return ret;
+-
++	ec->match_data = device_get_match_data(dev);
++	mutex_init(&ec->io_lock);
+ 	i2c_set_clientdata(client, ec);
+ 
+ 	ret = qcom_ec_read_fw_version(dev);
+ 	if (ret < 0)
+ 		return dev_err_probe(dev, ret, "Failed to read EC firmware version\n");
+ 
+-	ret = qcom_ec_sci_evt_control(dev, true);
+-	if (ret < 0)
+-		return dev_err_probe(dev, ret, "Failed to enable SCI events\n");
+-
+ 	ret = qcom_ec_thermal_capabilities(dev);
+ 	if (ret < 0)
+ 		return dev_err_probe(dev, ret, "Failed to read thermal capabilities\n");
+ 
+-	if (ec->thermal_cap.fan_cnt == 0) {
+-		dev_warn(dev, FW_BUG "Failed to get fan count, firmware update required\n");
+-		return 0;
+-	}
+-
+-	ec->ec_cdev = devm_kcalloc(dev, ec->thermal_cap.fan_cnt, sizeof(*ec->ec_cdev), GFP_KERNEL);
+-	if (!ec->ec_cdev)
+-		return -ENOMEM;
+-
+-	for (i = 0; i < ec->thermal_cap.fan_cnt; i++) {
+-		struct qcom_ec_cooling_dev *ec_cdev = &ec->ec_cdev[i];
+-		char name[EC_FAN_NAME_SIZE];
++	ret = qcom_ec_setup_soc_tj_zones(ec);
++	if (ret < 0)
++		return dev_err_probe(dev, ret, "Failed to setup SoC Tj thermal zones\n");
+ 
+-		scnprintf(name, sizeof(name), "qcom_ec_fan_%u", i);
+-		ec_cdev->fan_id = i + 1;
+-		ec_cdev->parent_dev = dev;
++	ret = qcom_ec_register_input(ec);
++	if (ret < 0)
++		return dev_err_probe(dev, ret, "Failed to register EC input device\n");
+ 
+-		ec_cdev->cdev = devm_thermal_of_child_cooling_device_register(dev, NULL, name, ec_cdev,
+-									&qcom_ec_thermal_ops);
+-		if (IS_ERR(ec_cdev->cdev)) {
+-			return dev_err_probe(dev, PTR_ERR(ec_cdev->cdev),
+-					     "Failed to register fan%d cooling device\n", i);
++	if (ec->thermal_cap.fan_cnt == 0) {
++		dev_warn(dev, FW_BUG "Failed to get fan count, firmware update required\n");
++	} else {
++		bool bind_of_cdev = of_property_present(dev->of_node, "#cooling-cells");
++
++		ec->ec_cdev = devm_kcalloc(dev, ec->thermal_cap.fan_cnt,
++					   sizeof(*ec->ec_cdev), GFP_KERNEL);
++		if (!ec->ec_cdev)
++			return -ENOMEM;
++
++		ret = devm_add_action_or_reset(dev, qcom_ec_fans_debug_off_action, ec);
++		if (ret)
++			return ret;
++
++		for (i = 0; i < ec->thermal_cap.fan_cnt; i++) {
++			struct qcom_ec_cooling_dev *ec_cdev = &ec->ec_cdev[i];
++			struct device_node *np = (i == 0 && bind_of_cdev) ? dev->of_node : NULL;
++			char name[EC_FAN_NAME_SIZE];
++
++			scnprintf(name, sizeof(name), "qcom_ec_fan_%u", i);
++			ec_cdev->fan_id = i + 1;
++			ec_cdev->parent_dev = dev;
++
++			ec_cdev->cdev =
++				devm_thermal_of_child_cooling_device_register(dev, np, name,
++									      ec_cdev,
++									      &qcom_ec_thermal_ops);
++			if (IS_ERR(ec_cdev->cdev))
++				return dev_err_probe(dev, PTR_ERR(ec_cdev->cdev),
++						     "Failed to register fan%u cdev\n", i);
+ 		}
+ 	}
+ 
+-	return 0;
+-}
++	ret = qcom_ec_sci_evt_control(dev, true);
++	if (ret < 0)
++		return dev_err_probe(dev, ret, "Failed to enable SCI events\n");
+ 
+-static void qcom_ec_remove(struct i2c_client *client)
+-{
+-	struct qcom_ec *ec = i2c_get_clientdata(client);
+-	struct device *dev = &client->dev;
+-	int ret;
++	ret = devm_add_action_or_reset(dev, qcom_ec_sci_evt_disable_action, dev);
++	if (ret)
++		return ret;
+ 
+-	ret = qcom_ec_sci_evt_control(dev, false);
++	qcom_ec_drain_sci_events(ec, false);
++
++	ret = devm_request_threaded_irq(dev, client->irq, NULL, qcom_ec_irq,
++					IRQF_ONESHOT, "qcom_ec", ec);
+ 	if (ret < 0)
+-		dev_err(dev, "Failed to disable SCI events: %d\n", ret);
++		return dev_err_probe(dev, ret, "Failed to request EC IRQ\n");
+ 
+-	for (int i = 0; i < ec->thermal_cap.fan_cnt; i++) {
+-		struct qcom_ec_cooling_dev *ec_cdev = &ec->ec_cdev[i];
++	if (ec->num_soc_tj_zones > 0) {
++		ret = devm_delayed_work_autocancel(dev, &ec->soc_tj_work,
++						   qcom_ec_soc_tj_work_fn);
++		if (ret)
++			return ret;
+ 
+-		qcom_ec_fan_debug_mode_off(ec_cdev);
++		queue_delayed_work(system_percpu_wq, &ec->soc_tj_work, 0);
+ 	}
++
++	return 0;
+ }
+ 
++static const struct qcom_ec_match_data lenovo_ideapad_slim3_ec_data = {
++	.has_micmute_key = true,
++};
++
+ static const struct of_device_id qcom_ec_of_match[] = {
++	{ .compatible = "lenovo,ideapad-slim3-ec", .data = &lenovo_ideapad_slim3_ec_data },
+ 	{ .compatible = "qcom,hamoa-crd-ec" },
+ 	{}
+ };
+ MODULE_DEVICE_TABLE(of, qcom_ec_of_match);
+ 
+ static const struct i2c_device_id qcom_ec_i2c_id_table[] = {
+-	{ "qcom-hamoa-ec", },
++	{ "qcom-hamoa-ec" },
+ 	{}
+ };
+ MODULE_DEVICE_TABLE(i2c, qcom_ec_i2c_id_table);
+ 
+-static DEFINE_SIMPLE_DEV_PM_OPS(qcom_ec_pm_ops,
+-		qcom_ec_suspend,
+-		qcom_ec_resume);
++static DEFINE_SIMPLE_DEV_PM_OPS(qcom_ec_pm_ops, qcom_ec_suspend, qcom_ec_resume);
+ 
+ static struct i2c_driver qcom_ec_i2c_driver = {
+ 	.driver = {
+ 		.name = "qcom-hamoa-ec",
+ 		.of_match_table = qcom_ec_of_match,
+-		.pm = &qcom_ec_pm_ops,
++		.pm = pm_sleep_ptr(&qcom_ec_pm_ops),
+ 	},
+ 	.probe = qcom_ec_probe,
+-	.remove = qcom_ec_remove,
+ 	.id_table = qcom_ec_i2c_id_table,
+ };
+ module_i2c_driver(qcom_ec_i2c_driver);
+ 
+-MODULE_DESCRIPTION("QCOM Hamoa Embedded Controller");
++MODULE_DESCRIPTION("Qualcomm Hamoa/Glymur Embedded Controller driver");
+ MODULE_LICENSE("GPL");
+-- 
+2.56.0
+
