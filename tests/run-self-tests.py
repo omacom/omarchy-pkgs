@@ -81,6 +81,7 @@ def build_test_list():
         ("aurora-edge/metadata", ["runuser", "-u", "nobody", "--", "python", "tests/aurora-edge/metadata.py"], {}),
         ("package-owners", ["./tests/package-owners.sh"], {}),
         ("mac-installer-dispatch", ["./tests/mac-installer-dispatch.sh"], {}),
+        ("mac-installer-release-dispatch", ["./tests/mac-installer-release-dispatch.sh"], {}),
         ("ipu7-install", ["bash", "tests/ipu7-install.sh"], {}),
         ("settings-etc-overrides", ["./tests/settings-etc-overrides.sh"], {}),
         ("unpublish-plan", ["./tests/unpublish-plan.sh"], {}),
