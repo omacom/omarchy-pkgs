@@ -552,3 +552,52 @@ printf '[core]\n' > "$T/prep-pacman.conf"
 FAKE_FAIL_RM=1 run_promo_case excused-erc edge rc "$T/plan-one" \
   && grep -q '^rm-f .*-rc .*-edge$' "$T/fake.log" \
   && pass "cleanup force-removes every prepared container after a failed rm" || fail "rm-cleanup: $(cat "$T/fake.log")"
+
+# prewarm_cache deduplicates per-package dependencies, preserves resolver
+# diagnostics on an unresolvable candidate, and wipes /var/cache/pacman/pkg
+# when pacman -Sddw fails.
+(
+  source "$ROOT/helpers/fast-ring-check.sh"
+  pacman() {
+    case "$1" in
+      -Sp)
+        case "${*: -1}" in
+          promoted/a) printf 'promoted/a\nextra/shared\n' ;;
+          promoted/b) printf 'promoted/b\nextra/shared\n' ;;
+          promoted/bad)
+            echo ":: unable to satisfy dependency 'missing'"
+            echo "error: failed to prepare transaction" >&2
+            return 1
+            ;;
+        esac
+        ;;
+      -Sddw)
+        printf '%s\n' "$@" > "$T/prewarm.args"
+        return 0
+        ;;
+    esac
+  }
+  prewarm_cache a b bad 2>"$T/prewarm.err"
+)
+[[ $(tr '\n' ' ' < "$T/prewarm.args") == "-Sddw --noconfirm extra/shared promoted/a promoted/b " ]] \
+  && grep -q "unable to satisfy dependency 'missing'" "$T/prewarm.err" \
+  && grep -q "failed to prepare transaction" "$T/prewarm.err" \
+  && grep -q "skipping unresolved candidate bad" "$T/prewarm.err" \
+  && pass "prewarm_cache resolves per package, preserves diagnostics, and deduplicates into one batch" \
+  || fail "prewarm args/err: $(cat "$T/prewarm.args" "$T/prewarm.err")"
+
+(
+  set -f
+  source "$ROOT/helpers/fast-ring-check.sh"
+  pacman() {
+    case "$1" in
+      -Sp) printf 'promoted/a\n' ;;
+      -Sddw) return 1 ;;
+    esac
+  }
+  rm() { printf '%s\n' "$*" > "$T/prewarm.rm"; }
+  prewarm_cache a b
+)
+[[ $(< "$T/prewarm.rm") == "-rf /var/cache/pacman/pkg/*" ]] \
+  && pass "prewarm_cache wipes /var/cache/pacman/pkg on failed download batch" \
+  || fail "prewarm rm: $(cat "$T/prewarm.rm")"

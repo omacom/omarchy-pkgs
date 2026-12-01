@@ -218,6 +218,33 @@ prepare_view() {
     rm -f "$sync/omarchy.db"
     sed -i "/^\[core\]$/i [promoted]\nSigLevel = Required DatabaseOptional\nServer = $base/$from/$arch\n" "$conf"
   fi
+  # When checking more than one package, prewarm /var/cache/pacman/pkg inside
+  # the prepared image layer so parallel workers read shared dependencies from
+  # the read-only overlay lowerdir with zero host mounts and zero download
+  # races. Only keep the cache when pacman's full batch integrity check passes.
+  if (( $# > 1 )) && [[ -z ${PACMAN_CONF:-} ]]; then
+    prewarm_cache "$@"
+  fi
+}
+
+prewarm_cache() {
+  local name out raw="" sorted
+  local -a pkgs=()
+  for name in "$@"; do
+    if out=$(pacman -Sp --needed --print-format '%r/%n' "promoted/$name"); then
+      [[ -n $out ]] && raw+=$out$'\n'
+    else
+      [[ -n $out ]] && printf '%s\n' "$out" >&2
+      echo "prewarm: skipping unresolved candidate $name" >&2
+    fi
+  done
+  [[ -n $raw ]] || return 0
+  sorted=$(printf '%s' "$raw" | sort -u) || return 1
+  mapfile -t pkgs <<<"$sorted"
+  (( ${#pkgs[@]} )) || return 0
+  if ! pacman -Sddw --noconfirm "${pkgs[@]}"; then
+    rm -rf /var/cache/pacman/pkg/*
+  fi
 }
 
 # check_plan <results> <name>=<file>...: download the files from the
