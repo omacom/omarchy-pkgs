@@ -1,4 +1,4 @@
-From fa30128ad34aa56194c52ca79a79a1aec06f4db3 Mon Sep 17 00:00:00 2001
+From aa701143493f3e89720c6b946db6c1cf7476fe26 Mon Sep 17 00:00:00 2001
 From: Allan Clempe <allan.clempe@gmail.com>
 Date: Thu, 26 Nov 2026 18:00:00 +1000
 Subject: [PATCH] linux-user: pass Linux AIO through to the host
@@ -26,7 +26,9 @@ which accepts the iocb and reports EFAULT in its completion event; for
 a bad iocb it is the same.  Completion events are collected into
 QEMU's memory and reach the guest naming the guest's iocb; io_cancel
 finds the copy by the guest's iocb, and io_destroy ends the context's
-requests.  One call takes or returns at most 65536 requests, the
+requests.  Each request is reference-counted so an in-flight io_submit
+keeps its copies alive even if another thread destroys the context in
+parallel.  One call takes or returns at most 65536 requests, the
 default fs.aio-max-nr.  A guest that reaps its completions from the
 AIO ring itself, rather than with io_getevents, sees QEMU's copies
 named there; libaio collects with io_getevents.
@@ -53,21 +55,22 @@ and event arrays in QEMU's own memory, which fail with EFAULT; a guest
 thread swapping a submitted iocb's buffer for QEMU's own memory, where
 in 200000 submissions the host kernel only ever writes the checked
 buffer (passing the guest's iocb, the kernel wrote QEMU's memory and
-QEMU crashed); and a retried read from a pipe whose descriptor the
-guest closed and reused for another file, which still reads the pipe.
-SQL Server 2022 starts and passes a write workload, a backup and
-restore with checksums, and DBCC CHECKDB.
+QEMU crashed); a retried read from a pipe whose descriptor the guest
+closed and reused for another file, which still reads the pipe; and
+concurrent io_submit and io_destroy on the same context.  SQL Server
+2022 starts and passes a write workload, a backup and restore with
+checksums, and DBCC CHECKDB.
 
 Signed-off-by: Allan Clempe <allan.clempe@gmail.com>
 ---
- linux-user/syscall.c | 394 +++++++++++++++++++++++++++++++++++++++++++
- 1 file changed, 394 insertions(+)
+ linux-user/syscall.c | 407 +++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 407 insertions(+)
 
 diff --git a/linux-user/syscall.c b/linux-user/syscall.c
-index 9f454502c..504e10d9d 100644
+index 9f45450..275008a 100644
 --- a/linux-user/syscall.c
 +++ b/linux-user/syscall.c
-@@ -691,6 +691,224 @@ static type safe_##name(type1 arg1, type2 arg2, type3 arg3, type4 arg4, \
+@@ -691,6 +691,229 @@ static type safe_##name(type1 arg1, type2 arg2, type3 arg3, type4 arg4, \
  }
  
  safe_syscall3(ssize_t, read, int, fd, void *, buff, size_t, count)
@@ -108,13 +111,17 @@ index 9f454502c..504e10d9d 100644
 +    abi_ulong guest_iocb;
 +    struct iovec *iov;      /* QEMU's copy of a vectored request's iovecs */
 +    int fd;                 /* a read's own reference to its file, or -1 */
++    gint ref;               /* atomic: aio_requests and in-flight io_submit */
 +} AioRequest;
 +
 +static GMutex aio_lock;
 +static GHashTable *aio_requests; /* AioRequest *, under aio_lock */
 +
-+static void aio_request_free(AioRequest *req)
++static void aio_request_unref(AioRequest *req)
 +{
++    if (!g_atomic_int_dec_and_test(&req->ref)) {
++        return;
++    }
 +    if (req->fd >= 0) {
 +        close(req->fd);
 +    }
@@ -185,6 +192,7 @@ index 9f454502c..504e10d9d 100644
 +    req->ctx = ctx;
 +    req->guest_iocb = guest_iocb;
 +    req->fd = -1;
++    req->ref = 1;
 +
 +    if (cb->aio_lio_opcode == IOCB_CMD_PREADV ||
 +        cb->aio_lio_opcode == IOCB_CMD_PWRITEV) {
@@ -217,7 +225,7 @@ index 9f454502c..504e10d9d 100644
 +    return req;
 +
 +fail:
-+    aio_request_free(req);
++    aio_request_unref(req);
 +    return NULL;
 +}
 +
@@ -273,7 +281,7 @@ index 9f454502c..504e10d9d 100644
 +    if (ev->res < 0 && ev->res >= -4095) {
 +        ev->res = -host_to_target_errno(-ev->res);
 +    }
-+    aio_request_free(req);
++    aio_request_unref(req);
 +}
 +
 +/* End every request of @ctx, which io_destroy has waited for. */
@@ -285,14 +293,14 @@ index 9f454502c..504e10d9d 100644
 +    if (req->ctx != *(aio_context_t *)ctx) {
 +        return FALSE;
 +    }
-+    aio_request_free(req);
++    aio_request_unref(req);
 +    return TRUE;
 +}
 +#endif
  safe_syscall3(ssize_t, write, int, fd, const void *, buff, size_t, count)
  safe_syscall4(int, openat, int, dirfd, const char *, pathname, \
                int, flags, mode_t, mode)
-@@ -13976,6 +14194,182 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
+@@ -13976,6 +14199,190 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
          return get_errno(epoll_ctl(arg1, arg2, arg3, epp));
      }
  
@@ -360,12 +368,18 @@ index 9f454502c..504e10d9d 100644
 +        if (i == 0) {
 +            ret = -TARGET_EFAULT;
 +        } else {
-+            /* Known before submitting: another thread may reap them first. */
++            /*
++             * Known before submitting: another thread may reap them first.
++             * Hold a ref for io_submit itself so a racing io_destroy cannot
++             * free a request while the kernel is reading list[] or before
++             * cleanup finishes.
++             */
 +            g_mutex_lock(&aio_lock);
 +            if (!aio_requests) {
 +                aio_requests = g_hash_table_new(NULL, NULL);
 +            }
 +            for (j = 0; j < i; j++) {
++                g_atomic_int_inc(&reqs[j]->ref);
 +                g_hash_table_add(aio_requests, reqs[j]);
 +            }
 +            g_mutex_unlock(&aio_lock);
@@ -376,11 +390,13 @@ index 9f454502c..504e10d9d 100644
 +
 +            g_mutex_lock(&aio_lock);
 +            for (j = done; j < i; j++) {
-+                g_hash_table_remove(aio_requests, reqs[j]);
++                if (g_hash_table_remove(aio_requests, reqs[j])) {
++                    aio_request_unref(reqs[j]);
++                }
 +            }
 +            g_mutex_unlock(&aio_lock);
-+            for (j = done; j < i; j++) {
-+                aio_request_free(reqs[j]);
++            for (j = 0; j < i; j++) {
++                aio_request_unref(reqs[j]);
 +            }
 +        }
 +        g_free(list);
