@@ -14,7 +14,8 @@ exception: its aarch64 build cross-compiles on a droplet too
   `chromium*` asks for `omarchy-builder-large` instead (`package_runner`), and
   gets a droplet of `LARGE_SIZES`: 64 vCPU and 128 GB, because its build was
   killed for memory on a 64 GB builder. Chromium's aarch64 build asks for the
-  same pool and cross-compiles there. Each label is its own pool with its
+  same pool and cross-compiles there. x86_64 kernels (`linux-*`) ask for it
+  too, and build a third faster than on 32 vCPU. Each label is its own pool with its
   own cap: a large droplet never takes an ordinary job, and the reverse.
 - **A controller creates one droplet per queued job.** `controller.sh` runs
   from a systemd timer every minute on a small always-on droplet (tag
