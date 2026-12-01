@@ -163,8 +163,8 @@ GitHub draft already exist.
 ## Promoting a channel
 
 Run **Promote channel** (`.github/workflows/promote.yml`) from the Actions
-tab. It works on the bucket directly, both architectures, inside the same
-lock as merges, and records who ran it and what moved; see
+tab. It works on the bucket directly, both architectures, and a publishing run
+holds the publish lock from start to end. It records who ran it and what moved; see
 [Promote a channel](../README.md#promote-a-channel) for what it holds back.
 
 Carry what has landed on edge into rc, so RC testing runs against the
