@@ -444,6 +444,8 @@ run_promo_case() {
 
 run_promo_case clean-erc edge rc "$T/plan-one" \
   && [[ $(grep -v '^rm-f ' "$T/fake.log" | tr '\n' ';') == "prepare-view rc;inspect rc alpha;" ]] \
+  && grep -qF "[1/1] alpha on rc (aarch64): ok (" "$T/promo.out" \
+  && ! grep -qE "^  [^ ]" "$T/promo.out" \
   && pass "clean edge -> rc prepares and inspects rc only" || fail "clean-erc: $(tr '\n' ';' < "$T/fake.log")"
 
 run_promo_case clean-rs rc stable "$T/plan-one" \
