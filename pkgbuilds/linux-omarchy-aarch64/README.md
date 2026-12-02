@@ -659,3 +659,12 @@ The Surface Pro 11 patches (`2100` and up), built in an Arch Linux ARM environme
 The trees of `2510`-`2532` build against this recipe's patches on 7.3 (2026-11-03, their dtbs with `config.aarch64`), without dtc warnings. None of the four laptops has booted this kernel yet.
 
 `1115`, as `7.3-6`, built natively on an ASUS Ascent GX10 (GB10, BIOS GX10DGX.0106.2026.0707.0731) with `nvidia-open-dkms` 615.78.08 (2026-10-29): the driver logs "DVFSRC: not an N1x laptop, leaving firmware policy unchanged" and still writes BestPerf, with all four LPI states enabled. On `7.3-3`, with the write, the machine reset at idle or reported list and page corruption within 13-36 minutes in 7 of 7 boots. With power_wrap kept from probing it ran 12 h 41 min clean, and on 7.3-6 it has since run five days, idle and under GPU load, without a reset or a kernel warning.
+
+### `7.3.6-23` ARM PC rollup
+
+- `1119` (NVIDIA N1x NVMe s2idle, #4271): shut down NVMe drives during s2idle on the Surface Laptop Ultra and ASUS ProArt P16 so the drive does not stay hot and drain the battery in sleep.
+- `2378` (eDP v8 PHY lane resistor offsets, #4309): add `edp_lane1_res_offset` and `edp_lane3_res_offset` module parameters (validated `0x00`–`0x1f`, default `0x06`) for per-unit v8 TX tuning on Surface Laptop 8.
+- `2708` (eDP seamless refresh rate, #4308): allow seamless refresh-rate switches on MSM DP/DPU when only vertical back porch changes.
+- `2983` (Hamoa EC `0x42` probe resilience): keep `qcom-hamoa-ec` probing when EC thermal-capabilities command `0x42` returns zeros or fails (such as on Lenovo IdeaPad Slim 3x), preserving `KEY_MICMUTE` and `0x20` Tj temperature reporting while falling back to fan 0 when the device tree declares `#cooling-cells`.
+- `3003`–`3004` (Qualcomm QCC2072 UART Bluetooth, #4375): add QCC2072 support to `btqca`/`hci_qca` and `pwrseq-pcie-m2` for Glymur laptops whose M.2 card wires Bluetooth over UART (boards without a `bluetooth` UART child node still need their own DT patch).
+- `3010`–`3011` (Glymur PCIe GDSC collapse voting, #4429): enable collapse voting on Glymur PCIe GDSCs (preserving `GENPD_FLAG_ACTIVE_WAKEUP` from `2850`/`2897`) and force mem/periph core retention on pipe clocks for `s2idle`.
