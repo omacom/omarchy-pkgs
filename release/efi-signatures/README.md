@@ -7,7 +7,8 @@ signatures will not attach.
 
 Extract from a signed EFI image:
 
-    sbattach --detach release/efi-signatures/$(sha256sum image.unsigned | awk '{print $1}').sig image.signed
+    sbattach --detach /tmp/raw.sig image.signed
+    openssl pkcs7 -inform DER -in /tmp/raw.sig -outform DER -out release/efi-signatures/$(sha256sum image.unsigned | awk '{print $1}').sig
 
 `publish.yml` attaches and verifies each signature against
 `release/efi-ca/root.pem` with `bin/efi-sign-pkg` before publishing.
