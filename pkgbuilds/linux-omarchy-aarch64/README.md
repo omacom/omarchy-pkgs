@@ -693,3 +693,10 @@ Backports Qualcomm Glymur's WCD9378 SDCA headset codec stack (`7.3.6-25`, #4365)
 - `3037` adds the Qualcomm Tambora WCD9378 SDCA codec driver (`CONFIG_SND_SOC_WCD9378_SDCA=m`) with `FU 6` headphone volume capped at `-84..0 dB`, 8-bit PDE/GE control widths (fixing UBSAN), factory DSDT `GE 35` modes (3/4), MBHC RCO/bias/pull-up/L_DET arming with runtime PM hold in `set_jack`, and `interrupt_callback` clearing W1C `SDW_DP0_SDCA_CASCADE` and toggling single-edge `MECH_DET_TYPE`.
 
 Tested on an ASUS Zenbook A14 UX3407NA (`7.3.6-20-omarchy`) with all eight modules loaded against the test device tree, updated topology, and UCM profile: clean headphone playback with zero UBSAN or `MAX_RETRY` warnings and automatic plug/unplug switching between Speakers and Headphones.
+
+### Surface Laptop 7 camera drivers (`3005`–`3006`)
+
+`3005` and `3006` (#2874) are driver changes the Surface Laptop 7's two cameras need before `linux-omarchy-dtbs` can describe them correctly. They change nothing for the trees this kernel ships today.
+
+- `3005` lets `ov02c10` run from a 12 MHz clock with a 250 MHz link next to the 19.2 MHz and 400 MHz it insisted on (ordered after `2935`). Tested on Surface Laptop 7 15" and 13.8" at 30.00 fps; trees with 19.2 MHz behave as before.
+- `3006` limits `vd55g0` exposure to manual <= 100 lines in >= 1750-line frames while a sensor GPIO named by `st,leds` strobes an IR LED, keeping the limits in force unless the strobe is confirmed off (preserving `flash_en` on retry failure if already armed).
