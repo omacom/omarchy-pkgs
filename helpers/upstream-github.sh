@@ -101,7 +101,9 @@ github_api_netrc() {
 
 github_fetch_checksums() {
   local repo="$1" tag="$2" asset="$3"
-  github_curl "https://github.com/$repo/releases/download/$tag/$asset"
+  # GitHub answers 618 when the signed link behind a release download expired,
+  # which --retry alone does not retry. A retry asks for a new link.
+  github_curl --retry-all-errors "https://github.com/$repo/releases/download/$tag/$asset"
 }
 
 git_tags_fetch_refs() {
