@@ -678,3 +678,18 @@ Backports Qualcomm's upstream Glymur (Snapdragon X2 Elite / VPU3.6) support for 
 - `3019`–`3024`: Mukesh Ojha and Vishnu Reddy's Glymur platform support (`[PATCH v12 2–7/9] media: iris: Add support for glymur platform`, lore `20261125-glymur-v12-0-5c34dfd73fc2@oss.qualcomm.com`): EL2 Secure PAS IOMMU mapping (`video-firmware` child node), per-block clock/power-domain descriptors, VPU3.6 power sequence, `CPU_CS_SCIACMDARG3` bootup register hook, dual-core scheduling, and `glymur_data`.
 
 Tested on the ASUS Zenbook A14 UX3407NA (`7.3.6-20-omarchy`, rebuilt `qcom-iris` module loaded via `hw-test kernel load qcom-iris` with the Glymur Iris device tree and ASUS's signed `qcvss8480.mbn`): H.264 (`hw-test video`, 60 frames 720p in 0.2 s), HEVC, and VP9 hardware decode plus H.264 hardware encode all run with no kernel warnings or SMMU faults. Drop once rebasing onto a kernel that carries these series.
+
+### Qualcomm Glymur WCD9378 ("Tambora") SDCA headset codec (`3030`–`3037`)
+
+Backports Qualcomm Glymur's WCD9378 SDCA headset codec stack (`7.3.6-25`, #4365) from Srinivas Kandagatla's `glymur` tree (https://github.com/Srinivas-Kandagatla/linux/tree/glymur and lore series `20260925161049.758913-1`, `20261123171411.444381-1`, `20261125171831.1458954-1`, `20261127155520.358909-1`) plus jack-detection and volume-cap fixes validated on the ASUS Zenbook A14 UX3407NA:
+
+- `3030` adds `lpasscc-glymur` (`CONFIG_SC_LPASSCC_GLYMUR=m`) for the `swr_audio_cgcr` resets of `swr1` and `swr2`.
+- `3031` adds `LPASS_CODEC_VERSION_2_9` handling to `lpass-rx-macro`.
+- `3032` skips the SoundWire bps mismatch check for PDM capture streams.
+- `3033` adds SoundWire multi-master (`swr2` primary + `swr1` dependent), `SCP_ADDRPAGE1/2` caching, `qcom,ports-ch-mask`, link-stop waiting, and PCM port support (routed through `qcom_swrm_port_reg_write()`) to `soundwire-qcom` while preserving Omarchy's `2290`/`2292`/`2438` fixes.
+- `3034` checks `slave->sdca_data.num_functions` alongside `slave->id.class_id` in `soundwire/bus.c` so DT-seeded SDCA slaves with `class_id == 0` (such as WCD9378) dispatch `SDW_DP0_SDCA_CASCADE` IRQs.
+- `3035` backports non-ACPI/DT SDCA class library support (`CONFIG_SND_SOC_SDCA_CLASS=m`, `CONFIG_SND_SOC_SDCA_CLASS_FUNCTION=m`), `SDCA_FUNCTION_TYPE_SIMPLE_JACK`, PDM terminal marking, `sdca_asoc_narrow_dai_caps()`, non-contiguous channel-list startup constraints (`sdca_asoc_set_constraints()`), and `sdca_class_ops.set_jack`.
+- `3036` handles mechanical-only `SDCA_DETECTED_MODE_JACK_UNKNOWN` in `sdca_jack_process()` by selecting `SDCA_TERM_TYPE_HEADPHONE_JACK` when hardware `Selected Mode` remains `JACK_UNPLUGGED`.
+- `3037` adds the Qualcomm Tambora WCD9378 SDCA codec driver (`CONFIG_SND_SOC_WCD9378_SDCA=m`) with `FU 6` headphone volume capped at `-84..0 dB`, 8-bit PDE/GE control widths (fixing UBSAN), factory DSDT `GE 35` modes (3/4), MBHC RCO/bias/pull-up/L_DET arming with runtime PM hold in `set_jack`, and `interrupt_callback` clearing W1C `SDW_DP0_SDCA_CASCADE` and toggling single-edge `MECH_DET_TYPE`.
+
+Tested on an ASUS Zenbook A14 UX3407NA (`7.3.6-20-omarchy`) with all eight modules loaded against the test device tree, updated topology, and UCM profile: clean headphone playback with zero UBSAN or `MAX_RETRY` warnings and automatic plug/unplug switching between Speakers and Headphones.
