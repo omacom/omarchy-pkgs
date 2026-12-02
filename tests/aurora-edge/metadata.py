@@ -102,7 +102,7 @@ class EdgeMetadataTests(unittest.TestCase):
             'aurora-fwextract': ['python', 'aurora-scripts', 'lzfse'],
             'omarchy-steam-fex': ['bash', 'coreutils', 'python', 'steam', 'fex-emu',
                                   'fex-emu-steam', 'aurora-userpages', 'mesa-aurora-fex-guest'],
-            'aurora-audio': ['alsa-ucm-conf-aurora', 'pipewire-audio', 'wireplumber',
+            'aurora-audio': ['alsa-ucm-conf-aurora>=10.aurora4', 'pipewire-audio', 'wireplumber',
                              'bankstown', 'lsp-plugins-lv2', 'triforce-lv2>=0.2.0',
                              'speakersafetyd', 'speakerguardd'],
             'omarchy-aurora-firmware': ['bash', 'iw', 'kmod', 'omarchy-mac-boot',

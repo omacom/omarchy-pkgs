@@ -291,7 +291,7 @@ jobs:
           fi
 
       - name: Attach and verify EFI signatures
-        if: contains(fromJSON(needs.changes.outputs.matrix).include.*.package, 'linux-omarchy')
+        if: contains(fromJSON(needs.changes.outputs.matrix).include.*.package, 'linux-omarchy') || contains(fromJSON(needs.changes.outputs.matrix).include.*.package, 'systemd-boot-omarchy-signed')
         env:
           OMARCHY_PUBLISH_PREFIX: ${{ vars.OMARCHY_PUBLISH_PREFIX }}
         run: |
@@ -299,33 +299,102 @@ jobs:
           signed_tmp=""
           trap '[[ -n "$signed_tmp" ]] && rm -f -- "$signed_tmp"' EXIT
           record_efi_failure() {
-            echo "::error::$1"
-            jq -nc --arg p "linux-omarchy" --arg a "x86_64" '{package:$p, arch:$a, source:"efi-sign-failed"}' >> sources.jsonl
+            local msg=$1
+            shift
+            echo "::error::$msg"
+            local fail_json plan_json sources_arg p
+            fail_json=$(printf '%s\n' "$@" | jq -Rsc 'split("\n") | map(select(length > 0) | {package:., arch:"x86_64", source:"efi-sign-failed"})')
+            if [[ -f matrix.json ]] && plan_json=$(jq -sce 'if length == 1 and (.[0] | type == "object") and (.[0].include | type == "array") then .[0].include else error("invalid") end' matrix.json 2>/dev/null); then
+              :
+            else
+              plan_json='[]'
+            fi
+            if [[ -f sources.jsonl ]] && jq -se 'all(.[]; type == "object")' sources.jsonl >/dev/null 2>&1; then
+              for p in "$@"; do
+                jq -nc --arg p "$p" --arg a "x86_64" '{package:$p, arch:$a, source:"efi-sign-failed"}' >> sources.jsonl
+              done
+              sources_arg=$(jq -sc '.' sources.jsonl)
+            else
+              sources_arg=$fail_json
+            fi
             jq -n --arg sha "$GITHUB_SHA" --arg run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
               --arg prefix "${OMARCHY_PUBLISH_PREFIX:-}" --arg event "$GITHUB_EVENT_NAME" \
-              --slurpfile sources sources.jsonl --slurpfile matrix matrix.json \
-              '{time: (now|todate), commit:$sha, run:$run, event:$event, target: (if $prefix=="" then "live" else $prefix end), plan:$matrix[0].include, sources:$sources, slots:[]}' \
-              > publish-record.json
+              --argjson sources "$sources_arg" --argjson plan "$plan_json" \
+              '{time: (now|todate), commit:$sha, run:$run, event:$event, target: (if $prefix=="" then "live" else $prefix end), plan:$plan, sources:$sources, slots:[]}' \
+              > publish-record.json.tmp
+            mv -f publish-record.json.tmp publish-record.json
             exit 1
           }
-          if ! has_kernel=$(jq -rs 'any(.[]; .package == "linux-omarchy" and .arch == "x86_64" and (.source == "pr-artifact" or .source == "rebuild"))' sources.jsonl); then
-            record_efi_failure "Failed to parse sources.jsonl; refusing to publish"
+          efi_packages_json='["linux-omarchy","systemd-boot-omarchy-signed"]'
+          if ! planned_pkgs=$(jq -sr --argjson efi "$efi_packages_json" '
+            if length == 1 and (.[0] | type == "object") and (.[0].include | type == "array") then
+              [.[0].include[] | select(.arch == "x86_64" and (.package as $p | $efi | index($p) != null)) | .package]
+              | unique | .[]
+            else
+              error("invalid matrix.json")
+            end
+          ' matrix.json); then
+            record_efi_failure "Failed to parse matrix.json; refusing to publish" "efi-signing"
           fi
-          if [[ "$has_kernel" != "true" ]]; then
-            echo "No x86_64 linux-omarchy build collected; skipping EFI signing"
-            exit 0
+          if ! sources_json=$(jq -se 'if all(.[]; type == "object") then . else error("non-object row") end' sources.jsonl); then
+            record_efi_failure "Failed to parse sources.jsonl; refusing to publish" "efi-signing"
           fi
-          if ! target_list=$(bin/efi-sign-pkg find-targets build-output/edge/x86_64); then
-            record_efi_failure "EFI target discovery failed; refusing to publish"
+          if [[ -n "$planned_pkgs" ]]; then
+            mapfile -t planned <<<"$planned_pkgs"
+            for pkg_name in "${planned[@]}"; do
+              if ! jq -e --arg p "$pkg_name" 'any(.[]; .package == $p and .arch == "x86_64" and (.source == "pr-artifact" or .source == "rebuild" or .source == "already-published"))' <<<"$sources_json" >/dev/null; then
+                record_efi_failure "Missing or invalid collection record for planned x86_64 EFI package $pkg_name; refusing to publish" "$pkg_name"
+              fi
+            done
+          fi
+          if ! expected_pkgs=$(jq -r --argjson efi "$efi_packages_json" '
+            [.[] | select(.arch == "x86_64" and (.source == "pr-artifact" or .source == "rebuild") and (.package as $p | $efi | index($p) != null)) | .package]
+            | unique | .[]
+          ' <<<"$sources_json"); then
+            record_efi_failure "Failed to evaluate sources.jsonl; refusing to publish" "efi-signing"
+          fi
+          require_args=()
+          expected=()
+          if [[ -n "$expected_pkgs" ]]; then
+            mapfile -t expected <<<"$expected_pkgs"
+            for pkg_name in "${expected[@]}"; do
+              require_args+=(--require "$pkg_name")
+            done
+          fi
+          if (( ${#require_args[@]} == 0 )); then
+            has_staged_efi=0
+            for f in build-output/edge/x86_64/*.pkg.tar.zst; do
+              [[ -e "$f" ]] || break
+              base=$(basename "$f")
+              if [[ "$base" =~ ^(linux-omarchy|systemd-boot-omarchy-signed)-[^-]+-[^-]+-[^-]+\.pkg\.tar\.zst$ ]]; then
+                has_staged_efi=1
+                break
+              fi
+            done
+            if (( ! has_staged_efi )); then
+              echo "No x86_64 EFI-signed package build collected; skipping EFI signing"
+              exit 0
+            fi
+          fi
+          if ! target_list=$(bin/efi-sign-pkg find-targets --with-pkgname "${require_args[@]}" build-output/edge/x86_64); then
+            record_efi_failure "EFI target discovery failed; refusing to publish" "${expected[@]:-efi-signing}"
           fi
           if [[ -z "$target_list" ]]; then
-            record_efi_failure "Collected linux-omarchy x86_64 artifact contained no kernel package; refusing to publish"
+            echo "No x86_64 EFI-signed package archive staged; skipping EFI signing"
+            exit 0
           fi
-          mapfile -t targets <<<"$target_list"
+          targets=()
+          target_pkgs=()
+          while IFS=$'\t' read -r pkg_name pkg; do
+            target_pkgs+=("$pkg_name")
+            targets+=("$pkg")
+          done <<<"$target_list"
           if ! sudo apt-get update -qq || ! sudo apt-get install -y -qq sbsigntool; then
-            record_efi_failure "Failed to install sbsigntool; refusing to publish unsigned kernel"
+            record_efi_failure "Failed to install sbsigntool; refusing to publish unsigned EFI binary" "${target_pkgs[@]}"
           fi
-          for pkg in "${targets[@]}"; do
+          for i in "${!targets[@]}"; do
+            pkg="${targets[$i]}"
+            pkg_name="${target_pkgs[$i]}"
             signed_tmp="${pkg}.efi-signed.tmp"
             if ! bin/efi-sign-pkg attach \
               --sig-dir release/efi-signatures \
@@ -335,7 +404,7 @@ jobs:
                 --cert release/efi-ca/root.pem \
                 "$pkg" "$signed_tmp" \
               || ! mv -f -- "$signed_tmp" "$pkg"; then
-              record_efi_failure "EFI signing failed for $pkg; refusing to publish unsigned kernel"
+              record_efi_failure "EFI signing failed for $pkg; refusing to publish unsigned EFI binary" "$pkg_name"
             fi
             signed_tmp=""
             echo "==> Attached and verified EFI signature for $pkg"
