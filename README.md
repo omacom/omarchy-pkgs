@@ -561,7 +561,7 @@ overridden by the label.
 
 A PR from a collaborator, bot or vouched author also merges itself,
 unless the author is listed in `MERGE_BY_HAND` in
-`.github/scripts/auto-merge-pr.cjs` (authors who merge by hand).
+`.github/scripts/auto-merge-pr.cjs`.
 `auto-merge-pr.yml` enables auto-merge when
 the PR targets `master`, is open, is not a draft, and changes only packages:
 files under `pkgbuilds/`, new files under `tests/`, and the lines of
