@@ -1,0 +1,691 @@
+#!/usr/bin/env python3
+"""Attach and verify detached EFI Authenticode signatures in Arch .pkg.tar.zst packages.
+
+Uses battle-tested upstream tools for all crypto and PE signing:
+  - sbattach --attach  (sbsigntools) to embed a detached DER PKCS#7 .sig
+  - sbverify --cert    (sbsigntools) to verify the signature against the Root CA
+  - zstd               to decompress/compress the tar stream deterministically
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import deque
+from contextlib import contextmanager
+import gzip
+import hashlib
+import io
+import os
+import re
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+from pathlib import Path
+
+EFI_SIGN_TARGETS: dict[str, re.Pattern[str]] = {
+    "linux-omarchy": re.compile(r"^usr/lib/modules/[^/]+/vmlinuz$"),
+    "systemd-boot-omarchy-signed": re.compile(
+        r"^usr/lib/systemd/boot/efi/systemd-bootx64\.efi\.signed$"
+    ),
+}
+TARGET_RE = re.compile("|".join(f"(?:{pat.pattern})" for pat in EFI_SIGN_TARGETS.values()))
+SIZE_LINE_RE = re.compile(r"^size = ([0-9]+)$")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+MD5_RE = re.compile(r"^[0-9a-f]{32}$")
+PAX_STANDARD_FIELDS = frozenset({"path", "linkpath", "size", "uid", "gid", "uname", "gname"})
+TAR_EOF_BYTES = 1024
+
+
+class VerifyError(Exception):
+    """Raised when a package, PE image, or signature fails verification."""
+
+
+def sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def md5_hex(data: bytes) -> str:
+    return hashlib.md5(data).hexdigest()
+
+
+def parse_pe64_layout(data: bytes) -> tuple[int, int, int, int]:
+    """Return (checksum_off, cert_dir_off, cert_off, cert_size) for an x86_64 PE32+ image."""
+    n = len(data)
+    if n < 0x40 or data[0:2] != b"MZ":
+        raise VerifyError("not a PE image: missing MZ header")
+    e_lfanew = struct.unpack_from("<I", data, 0x3C)[0]
+    if e_lfanew < 0x40 or e_lfanew + 24 > n or data[e_lfanew : e_lfanew + 4] != b"PE\x00\x00":
+        raise VerifyError("not a PE image: invalid PE header")
+    machine = struct.unpack_from("<H", data, e_lfanew + 4)[0]
+    if machine != 0x8664:
+        raise VerifyError(f"unsupported PE machine {machine:#06x} (expected AMD64 0x8664)")
+    opt_off = e_lfanew + 24
+    opt_size = struct.unpack_from("<H", data, e_lfanew + 20)[0]
+    if opt_size < 152 or opt_off + opt_size > n:
+        raise VerifyError("PE optional header too small")
+    magic = struct.unpack_from("<H", data, opt_off)[0]
+    if magic != 0x020B:
+        raise VerifyError(f"unsupported PE optional header magic {magic:#x} (expected PE32+ 0x20b)")
+    num_rvas = struct.unpack_from("<I", data, opt_off + 108)[0]
+    if num_rvas <= 4:
+        raise VerifyError("PE has no Security DataDirectory slot")
+    ck_off = opt_off + 64
+    dd_off = opt_off + 144  # Security DataDirectory[4] (offset, size)
+    cert_off, cert_size = struct.unpack_from("<II", data, dd_off)
+    return ck_off, dd_off, cert_off, cert_size
+
+
+def check_pe_signature_only_diff(raw: bytes, signed: bytes) -> None:
+    """Prove signed differs from raw ONLY in CheckSum, DataDirectory[4], and EOF WIN_CERTIFICATE."""
+    ck_off, dd_off, raw_off, raw_size = parse_pe64_layout(raw)
+    if raw_off != 0 or raw_size != 0:
+        raise VerifyError("raw PE image already has a certificate table")
+    s_ck, s_dd, cert_off, cert_size = parse_pe64_layout(signed)
+    if (s_ck, s_dd) != (ck_off, dd_off):
+        raise VerifyError("PE header layout changed during signing")
+
+    aligned_raw = ((len(raw) + 7) // 8) * 8
+    if cert_off != aligned_raw:
+        raise VerifyError(f"certificate table offset {cert_off} != aligned raw end {aligned_raw}")
+    if cert_size < 8 or cert_size % 8 != 0:
+        raise VerifyError(f"invalid certificate table size {cert_size}")
+    if cert_off + cert_size != len(signed):
+        raise VerifyError(f"trailing bytes after certificate table: {cert_off + cert_size} != {len(signed)}")
+    if signed[len(raw) : aligned_raw] != b"\x00" * (aligned_raw - len(raw)):
+        raise VerifyError("non-zero alignment padding before certificate table")
+
+    # Every byte in [0, len(raw)) outside the 4-byte CheckSum and 8-byte DataDirectory[4] is identical.
+    if (
+        signed[0:ck_off] != raw[0:ck_off]
+        or signed[ck_off + 4 : dd_off] != raw[ck_off + 4 : dd_off]
+        or signed[dd_off + 8 : len(raw)] != raw[dd_off + 8 : len(raw)]
+    ):
+        raise VerifyError("non-signature bytes of PE image changed")
+
+    # Single WIN_CERTIFICATE (WIN_CERT_REVISION_2_0, WIN_CERT_TYPE_PKCS_SIGNED_DATA).
+    dw_len, w_rev, w_type = struct.unpack_from("<IHH", signed, cert_off)
+    if w_rev != 0x0200 or w_type != 0x0002:
+        raise VerifyError(f"unexpected WIN_CERTIFICATE header rev={w_rev:#x} type={w_type:#x}")
+    if dw_len <= 8 or dw_len > cert_size or ((dw_len + 7) // 8) * 8 != cert_size:
+        raise VerifyError(f"WIN_CERTIFICATE dwLength={dw_len} inconsistent with cert_size={cert_size}")
+    # Minimal ASN.1 DER SEQUENCE TLV length must match dw_len - 8 (zero slack bytes).
+    der = signed[cert_off + 8 : cert_off + dw_len]
+    if len(der) < 2 or der[0] != 0x30:
+        raise VerifyError("WIN_CERTIFICATE payload is not an ASN.1 DER SEQUENCE")
+    first_len = der[1]
+    if first_len < 0x80:
+        tlv_len = 2 + first_len
+    else:
+        nbytes = first_len & 0x7F
+        if nbytes == 0 or nbytes > 4 or len(der) < 2 + nbytes or der[2] == 0:
+            raise VerifyError("invalid ASN.1 DER SEQUENCE length encoding")
+        content_len = int.from_bytes(der[2 : 2 + nbytes], "big")
+        if content_len < 0x80:
+            raise VerifyError("non-minimal ASN.1 DER SEQUENCE length encoding")
+        tlv_len = 2 + nbytes + content_len
+    if tlv_len != len(der):
+        raise VerifyError(f"DER SEQUENCE length {tlv_len} != WIN_CERTIFICATE payload {len(der)}")
+    if signed[cert_off + dw_len :] != b"\x00" * (len(signed) - cert_off - dw_len):
+        raise VerifyError("non-zero padding after WIN_CERTIFICATE")
+
+
+def verify_sbverify(signed_pe: bytes, cert: Path) -> None:
+    with tempfile.NamedTemporaryFile(prefix="efi-verify-", suffix=".efi", delete=False) as tf:
+        tf.write(signed_pe)
+        tmp = Path(tf.name)
+    try:
+        res = subprocess.run(["sbverify", "--cert", str(cert), str(tmp)], capture_output=True, text=True)
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout).strip()
+            raise VerifyError(f"sbverify failed: {detail}")
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def update_pkginfo(raw_pkginfo: bytes, size_delta: int) -> bytes:
+    try:
+        text = raw_pkginfo.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise VerifyError(f"invalid UTF-8 in .PKGINFO: {exc}") from exc
+    lines = text.splitlines(keepends=True)
+    size_lines = [i for i, line in enumerate(lines) if "=" in line and line.split("=", 1)[0].strip() == "size"]
+    if len(size_lines) != 1:
+        raise VerifyError(f"expected exactly 1 size line in .PKGINFO, found {len(size_lines)}")
+    idx = size_lines[0]
+    m = SIZE_LINE_RE.match(lines[idx].rstrip("\n"))
+    if not m:
+        raise VerifyError(f"malformed size line in .PKGINFO: {lines[idx]!r}")
+    new_size = int(m.group(1)) + size_delta
+    if new_size < 0:
+        raise VerifyError("negative size in .PKGINFO")
+    ending = "\n" if lines[idx].endswith("\n") else ""
+    lines[idx] = f"size = {new_size}{ending}"
+    return "".join(lines).encode("utf-8")
+
+
+def update_mtree(
+    raw_mtree_gz: bytes,
+    updates: dict[str, tuple[int, str, str, int, str, str]],
+) -> bytes:
+    """Update exact ./<path> size, sha256digest, and optional md5digest lines in gzipped .MTREE."""
+    try:
+        text = gzip.decompress(raw_mtree_gz).decode("utf-8")
+    except Exception as exc:
+        raise VerifyError(f"cannot decompress/decode .MTREE: {exc}") from exc
+
+    seen: set[str] = set()
+    out_lines: list[str] = []
+    for line in text.splitlines(keepends=True):
+        body = line.rstrip("\r\n")
+        ending = line[len(body) :]
+        parts = re.split(r"([ \t]+)", body) if body else []
+        entry = parts[0] if parts else ""
+        if entry.startswith("./") and entry[2:] in updates:
+            rel = entry[2:]
+            if rel in seen:
+                raise VerifyError(f"duplicate .MTREE entry for {rel}")
+            seen.add(rel)
+            old_sz, old_sha, old_md5, new_sz, new_sha, new_md5 = updates[rel]
+
+            size_idxs: list[int] = []
+            sha_idxs: list[int] = []
+            md5_idxs: list[int] = []
+            for idx in range(2, len(parts), 2):
+                tok = parts[idx]
+                if not tok:
+                    continue
+                key, sep, _ = tok.partition("=")
+                if key in ("size", "sha256digest", "md5digest") and not sep:
+                    raise VerifyError(f"malformed .MTREE attribute {tok!r} for {rel}")
+                if not sep:
+                    continue
+                if key == "size":
+                    size_idxs.append(idx)
+                elif key == "sha256digest":
+                    sha_idxs.append(idx)
+                elif key == "md5digest":
+                    md5_idxs.append(idx)
+
+            if len(size_idxs) != 1 or parts[size_idxs[0]] != f"size={old_sz}":
+                raise VerifyError(f".MTREE size attribute invalid or mismatched for {rel}")
+            if len(sha_idxs) != 1:
+                raise VerifyError(f".MTREE sha256digest attribute missing or duplicated for {rel}")
+            sha_val = parts[sha_idxs[0]].partition("=")[2]
+            if not SHA256_RE.match(sha_val) or sha_val != old_sha:
+                raise VerifyError(f".MTREE sha256digest invalid or mismatched for {rel}")
+            if len(md5_idxs) > 1:
+                raise VerifyError(f".MTREE duplicate md5digest attribute for {rel}")
+            if len(md5_idxs) == 1:
+                md5_val = parts[md5_idxs[0]].partition("=")[2]
+                if not MD5_RE.match(md5_val) or md5_val != old_md5:
+                    raise VerifyError(f".MTREE md5digest invalid or mismatched for {rel}")
+                parts[md5_idxs[0]] = f"md5digest={new_md5}"
+
+            parts[size_idxs[0]] = f"size={new_sz}"
+            parts[sha_idxs[0]] = f"sha256digest={new_sha}"
+            out_lines.append("".join(parts) + ending)
+        else:
+            out_lines.append(line)
+
+    missing = set(updates) - seen
+    if missing:
+        raise VerifyError(f"missing .MTREE entries: {sorted(missing)}")
+    return gzip.compress("".join(out_lines).encode("utf-8"), mtime=0)
+
+
+def tar_meta(m: tarfile.TarInfo) -> tuple:
+    pax = tuple(sorted((k, v) for k, v in m.pax_headers.items() if k not in PAX_STANDARD_FIELDS))
+    return (
+        m.name,
+        m.type,
+        m.mode,
+        m.uid,
+        m.gid,
+        m.uname,
+        m.gname,
+        m.mtime,
+        m.linkname,
+        m.devmajor,
+        m.devminor,
+        pax,
+    )
+
+
+class TailTrackingReader:
+    """Tracks the highest non-zero byte offset in a sequential stream with O(1) memory."""
+
+    def __init__(self, stream: io.BufferedReader) -> None:
+        self._stream = stream
+        self.total_bytes = 0
+        self._tail: deque[bytes] = deque()
+        self._tail_len = 0
+
+    def read(self, n: int = -1) -> bytes:
+        data = self._stream.read(n)
+        if data:
+            self.total_bytes += len(data)
+            self._tail.append(data)
+            self._tail_len += len(data)
+            while self._tail_len - len(self._tail[0]) >= 65536:
+                self._tail_len -= len(self._tail.popleft())
+        return data
+
+    def has_nonzero_after(self, offset: int) -> bool:
+        buf = b"".join(self._tail)
+        buf_start = self.total_bytes - len(buf)
+        if offset < buf_start:
+            raise VerifyError(f"tar EOF buffer underrun: offset={offset} < buf_start={buf_start}")
+        if any(buf[offset - buf_start :]):
+            return True
+        while True:
+            chunk = self._stream.read(65536)
+            if not chunk:
+                return False
+            self.total_bytes += len(chunk)
+            if any(chunk):
+                return True
+
+
+@contextmanager
+def zstd_tar_read(path: Path, *, verify_complete: bool = True):
+    """Stream-read a .pkg.tar.zst through zstd -dc with guaranteed child cleanup."""
+    err_f = tempfile.TemporaryFile()
+    proc: subprocess.Popen[bytes] | None = None
+    tf: tarfile.TarFile | None = None
+    completed = False
+    try:
+        proc = subprocess.Popen(["zstd", "-dc", str(path)], stdout=subprocess.PIPE, stderr=err_f)
+        assert proc.stdout is not None
+        reader = TailTrackingReader(proc.stdout)
+        try:
+            tf = tarfile.open(fileobj=reader, mode="r|")
+        except Exception as exc:
+            raise VerifyError(f"invalid tar stream in {path.name}: {exc}") from exc
+        yield reader, tf
+        completed = True
+        if verify_complete:
+            if reader.has_nonzero_after(tf.offset):
+                raise VerifyError(f"trailing non-zero bytes after tar EOF in {path.name}")
+            if reader.total_bytes - tf.offset < TAR_EOF_BYTES:
+                raise VerifyError(
+                    f"incomplete tar EOF trailer in {path.name}: {reader.total_bytes - tf.offset} < {TAR_EOF_BYTES}"
+                )
+            tf.close()
+            tf = None
+            proc.stdout.close()
+            if proc.wait() != 0:
+                err_f.seek(0)
+                detail = err_f.read().decode("utf-8", errors="replace").strip()
+                raise VerifyError(f"zstd decompression failed for {path.name}: {detail}")
+    finally:
+        if tf is not None:
+            try:
+                tf.close()
+            except Exception:
+                pass
+        if proc is not None:
+            if proc.stdout is not None and not proc.stdout.closed:
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
+            if proc.poll() is None:
+                try:
+                    if not completed or not verify_complete:
+                        proc.terminate()
+                    proc.wait(timeout=5)
+                except Exception:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=5)
+                    except Exception:
+                        pass
+        err_f.close()
+
+
+@contextmanager
+def zstd_tar_write(tmp_path: Path):
+    """Stream-write a deterministic PAX tar through zstd -T1 with guaranteed child cleanup."""
+    err_f = tempfile.TemporaryFile()
+    proc: subprocess.Popen[bytes] | None = None
+    tf: tarfile.TarFile | None = None
+    try:
+        proc = subprocess.Popen(
+            ["zstd", "-c", "-z", "-q", "-T1", "-f", "-o", str(tmp_path)],
+            stdin=subprocess.PIPE,
+            stderr=err_f,
+        )
+        assert proc.stdin is not None
+        tf = tarfile.open(fileobj=proc.stdin, mode="w|", format=tarfile.PAX_FORMAT)
+        yield tf
+        tf.close()
+        tf = None
+        proc.stdin.close()
+        if proc.wait() != 0:
+            err_f.seek(0)
+            detail = err_f.read().decode("utf-8", errors="replace").strip()
+            raise VerifyError(f"zstd compression failed: {detail}")
+    finally:
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=5)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+        if tf is not None:
+            try:
+                tf.close()
+            except Exception:
+                pass
+        if proc is not None and proc.stdin is not None and not proc.stdin.closed:
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
+        err_f.close()
+
+
+def cmd_attach(args: argparse.Namespace) -> None:
+    raw_pkg = Path(args.raw_pkg)
+    out_pkg = Path(args.out_pkg)
+    sig_dir = Path(args.sig_dir)
+    cert = Path(args.cert)
+
+    # Pass 1: extract target EFI binary, .PKGINFO, .MTREE and validate uniqueness.
+    target_name: str | None = None
+    raw_pe: bytes | None = None
+    raw_pkginfo: bytes | None = None
+    raw_mtree: bytes | None = None
+    seen_names: set[str] = set()
+
+    with zstd_tar_read(raw_pkg) as (_, rtf):
+        for m in rtf:
+            if m.name in seen_names:
+                raise VerifyError(f"duplicate tar member {m.name!r}")
+            seen_names.add(m.name)
+            if m.name == ".PKGINFO" and m.isreg():
+                raw_pkginfo = rtf.extractfile(m).read()
+            elif m.name == ".MTREE" and m.isreg():
+                raw_mtree = rtf.extractfile(m).read()
+            elif TARGET_RE.match(m.name) and m.isreg():
+                if target_name is not None:
+                    raise VerifyError(f"multiple EFI targets found: {target_name} and {m.name}")
+                target_name = m.name
+                raw_pe = rtf.extractfile(m).read()
+
+    if raw_pkginfo is None or raw_mtree is None:
+        raise VerifyError("package is missing .PKGINFO or .MTREE")
+    if target_name is None or raw_pe is None:
+        raise VerifyError("no supported EFI target found in package")
+    validate_target_for_pkginfo(raw_pkginfo, target_name, raw_pkg.name)
+
+    _, _, raw_cert_off, raw_cert_size = parse_pe64_layout(raw_pe)
+    if raw_cert_off != 0 or raw_cert_size != 0:
+        raise VerifyError(f"{target_name} is already signed (cert_off={raw_cert_off}, cert_size={raw_cert_size})")
+
+    raw_pe_sha = sha256_hex(raw_pe)
+    sig_path = sig_dir / f"{raw_pe_sha}.sig"
+    if not sig_path.is_file():
+        raise VerifyError(f"missing detached signature: {sig_path}")
+
+    # Attach detached DER PKCS#7 signature using battle-tested sbattach --attach.
+    with tempfile.TemporaryDirectory(prefix="efi-attach-") as td:
+        efi_path = Path(td) / "target.efi"
+        efi_path.write_bytes(raw_pe)
+        res = subprocess.run(
+            ["sbattach", "--attach", str(sig_path), str(efi_path)],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode != 0:
+            raise VerifyError(f"sbattach failed: {(res.stderr or res.stdout).strip()}")
+        signed_pe = efi_path.read_bytes()
+
+    check_pe_signature_only_diff(raw_pe, signed_pe)
+    verify_sbverify(signed_pe, cert)
+
+    new_pkginfo = update_pkginfo(raw_pkginfo, len(signed_pe) - len(raw_pe))
+    new_mtree = update_mtree(
+        raw_mtree,
+        {
+            ".PKGINFO": (
+                len(raw_pkginfo), sha256_hex(raw_pkginfo), md5_hex(raw_pkginfo),
+                len(new_pkginfo), sha256_hex(new_pkginfo), md5_hex(new_pkginfo),
+            ),
+            target_name: (
+                len(raw_pe), raw_pe_sha, md5_hex(raw_pe),
+                len(signed_pe), sha256_hex(signed_pe), md5_hex(signed_pe),
+            ),
+        },
+    )
+    replacements = {".PKGINFO": new_pkginfo, ".MTREE": new_mtree, target_name: signed_pe}
+
+    # Pass 2: stream-repack every member verbatim except the 3 replacements, write atomically.
+    out_pkg.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".efi-sign-", suffix=".pkg.tar.zst", dir=str(out_pkg.parent))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        with zstd_tar_read(raw_pkg) as (_, rtf), zstd_tar_write(tmp_path) as wtf:
+            for m in rtf:
+                if m.name in replacements:
+                    payload = replacements[m.name]
+                    m.size = len(payload)
+                    if "size" in m.pax_headers:
+                        m.pax_headers = {k: v for k, v in m.pax_headers.items() if k != "size"}
+                    wtf.addfile(m, io.BytesIO(payload))
+                elif m.isreg():
+                    wtf.addfile(m, rtf.extractfile(m))
+                else:
+                    wtf.addfile(m)
+        tmp_path.chmod(0o644)
+        os.replace(tmp_path, out_pkg)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def cmd_verify(args: argparse.Namespace) -> None:
+    raw_pkg = Path(args.raw_pkg)
+    signed_pkg = Path(args.signed_pkg)
+    cert = Path(args.cert)
+
+    target_name: str | None = None
+    raw_pe: bytes | None = None
+    signed_pe: bytes | None = None
+    raw_pkginfo: bytes | None = None
+    signed_pkginfo: bytes | None = None
+    raw_mtree: bytes | None = None
+    signed_mtree: bytes | None = None
+    seen_names: set[str] = set()
+
+    with zstd_tar_read(raw_pkg) as (_, rtf), zstd_tar_read(signed_pkg) as (_, stf):
+        rit = iter(rtf)
+        sit = iter(stf)
+        while True:
+            rm = next(rit, None)
+            sm = next(sit, None)
+            if rm is None and sm is None:
+                break
+            if rm is None or sm is None:
+                raise VerifyError("package member count mismatch between raw and signed")
+            if rm.name in seen_names:
+                raise VerifyError(f"duplicate tar member {rm.name!r}")
+            seen_names.add(rm.name)
+            if tar_meta(rm) != tar_meta(sm):
+                raise VerifyError(f"tar metadata changed for {rm.name!r}")
+            if rm.name == ".PKGINFO" and rm.isreg():
+                raw_pkginfo = rtf.extractfile(rm).read()
+                signed_pkginfo = stf.extractfile(sm).read()
+            elif rm.name == ".MTREE" and rm.isreg():
+                raw_mtree = rtf.extractfile(rm).read()
+                signed_mtree = stf.extractfile(sm).read()
+            elif TARGET_RE.match(rm.name) and rm.isreg():
+                if target_name is not None:
+                    raise VerifyError(f"multiple EFI targets found: {target_name} and {rm.name}")
+                target_name = rm.name
+                raw_pe = rtf.extractfile(rm).read()
+                signed_pe = stf.extractfile(sm).read()
+            elif rm.isreg():
+                if rm.size != sm.size:
+                    raise VerifyError(f"size changed for non-target file {rm.name!r}")
+                rf = rtf.extractfile(rm)
+                sf = stf.extractfile(sm)
+                while True:
+                    rc = rf.read(65536)
+                    sc = sf.read(65536)
+                    if rc != sc:
+                        raise VerifyError(f"contents changed for non-target file {rm.name!r}")
+                    if not rc:
+                        break
+
+    if raw_pkginfo is None or signed_pkginfo is None or raw_mtree is None or signed_mtree is None:
+        raise VerifyError("package is missing .PKGINFO or .MTREE")
+    if target_name is None or raw_pe is None or signed_pe is None:
+        raise VerifyError("no supported EFI target found in package")
+    validate_target_for_pkginfo(raw_pkginfo, target_name, raw_pkg.name)
+
+    check_pe_signature_only_diff(raw_pe, signed_pe)
+    verify_sbverify(signed_pe, cert)
+
+    expected_pkginfo = update_pkginfo(raw_pkginfo, len(signed_pe) - len(raw_pe))
+    if signed_pkginfo != expected_pkginfo:
+        raise VerifyError(".PKGINFO differs from expected size-only update")
+
+    expected_mtree = update_mtree(
+        raw_mtree,
+        {
+            ".PKGINFO": (
+                len(raw_pkginfo), sha256_hex(raw_pkginfo), md5_hex(raw_pkginfo),
+                len(signed_pkginfo), sha256_hex(signed_pkginfo), md5_hex(signed_pkginfo),
+            ),
+            target_name: (
+                len(raw_pe), sha256_hex(raw_pe), md5_hex(raw_pe),
+                len(signed_pe), sha256_hex(signed_pe), md5_hex(signed_pe),
+            ),
+        },
+    )
+    if gzip.decompress(signed_mtree) != gzip.decompress(expected_mtree):
+        raise VerifyError(".MTREE differs from expected hash/size update")
+
+
+def parse_pkginfo_fields(pkginfo_bytes: bytes, label: str) -> tuple[str, str]:
+    try:
+        text = pkginfo_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise VerifyError(f"invalid UTF-8 in .PKGINFO of {label}: {exc}") from exc
+
+    pkgnames: list[str] = []
+    arches: list[str] = []
+    for line in text.splitlines():
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if key == "pkgname":
+            pkgnames.append(val)
+        elif key == "arch":
+            arches.append(val)
+    if len(pkgnames) != 1 or not pkgnames[0]:
+        raise VerifyError(f"invalid pkgname field in .PKGINFO of {label}")
+    if len(arches) != 1 or not arches[0]:
+        raise VerifyError(f"invalid arch field in .PKGINFO of {label}")
+    return pkgnames[0], arches[0]
+
+
+def validate_target_for_pkginfo(pkginfo_bytes: bytes, target_name: str, label: str) -> None:
+    pkgname, arch = parse_pkginfo_fields(pkginfo_bytes, label)
+    if arch != "x86_64":
+        raise VerifyError(f"unsupported package arch {arch!r} in {label} (expected x86_64)")
+    expected_re = EFI_SIGN_TARGETS.get(pkgname)
+    if expected_re is None:
+        raise VerifyError(f"unsupported EFI-signed package {pkgname!r} in {label}")
+    if not expected_re.match(target_name):
+        raise VerifyError(f"unexpected EFI target {target_name!r} for package {pkgname!r}")
+
+
+def read_pkginfo_fields(path: Path) -> tuple[str, str]:
+    pkginfo_bytes: bytes | None = None
+    with zstd_tar_read(path, verify_complete=True) as (_, rtf):
+        for m in rtf:
+            if m.name == ".PKGINFO" and m.isreg():
+                if pkginfo_bytes is not None:
+                    raise VerifyError(f"duplicate .PKGINFO in {path.name}")
+                pkginfo_bytes = rtf.extractfile(m).read()
+    if pkginfo_bytes is None:
+        raise VerifyError(f"no .PKGINFO found in {path.name}")
+    return parse_pkginfo_fields(pkginfo_bytes, path.name)
+
+
+def cmd_find_targets(args: argparse.Namespace) -> None:
+    root = Path(args.directory)
+    if not root.is_dir():
+        raise VerifyError(f"target directory does not exist: {root}")
+    required = set(args.require or ())
+    unknown = required - EFI_SIGN_TARGETS.keys()
+    if unknown:
+        raise VerifyError(f"unsupported EFI-signed package(s): {', '.join(sorted(unknown))}")
+    found_pkgs: set[str] = set()
+    matches: list[tuple[str, Path]] = []
+    for path in sorted(root.glob("*.pkg.tar.zst")):
+        pkgname, arch = read_pkginfo_fields(path)
+        if pkgname in EFI_SIGN_TARGETS and arch == "x86_64":
+            found_pkgs.add(pkgname)
+            matches.append((pkgname, path))
+    missing = sorted(required - found_pkgs)
+    if missing:
+        raise VerifyError(f"missing required EFI-signed package(s): {', '.join(missing)}")
+    for pkgname, path in matches:
+        print(f"{pkgname}\t{path}" if args.with_pkgname else str(path))
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Attach and verify detached EFI signatures in Arch packages.")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_attach = sub.add_parser("attach", help="Attach detached .sig to EFI target inside a .pkg.tar.zst")
+    p_attach.add_argument("--sig-dir", required=True, help="Directory containing <sha256>.sig files")
+    p_attach.add_argument("--cert", required=True, help="Root CA PEM certificate for sbverify")
+    p_attach.add_argument("raw_pkg", help="Input unsigned .pkg.tar.zst")
+    p_attach.add_argument("out_pkg", help="Output signed .pkg.tar.zst")
+    p_attach.set_defaults(func=cmd_attach)
+
+    p_verify = sub.add_parser("verify", help="Verify signed .pkg.tar.zst against raw .pkg.tar.zst")
+    p_verify.add_argument("--cert", required=True, help="Root CA PEM certificate for sbverify")
+    p_verify.add_argument("raw_pkg", help="Input unsigned .pkg.tar.zst")
+    p_verify.add_argument("signed_pkg", help="Signed .pkg.tar.zst to verify")
+    p_verify.set_defaults(func=cmd_verify)
+
+    p_find = sub.add_parser("find-targets", help="Print x86_64 EFI-signed packages in a directory")
+    p_find.add_argument(
+        "--require",
+        action="append",
+        dest="require",
+        help="Fail unless at least one x86_64 archive for this pkgname is found (repeatable)",
+    )
+    p_find.add_argument(
+        "--with-pkgname",
+        action="store_true",
+        help="Prefix each output line with <pkgname>\\t",
+    )
+    p_find.add_argument("directory", help="Directory containing .pkg.tar.zst files")
+    p_find.set_defaults(func=cmd_find_targets)
+
+    args = parser.parse_args(argv)
+    try:
+        args.func(args)
+    except VerifyError as exc:
+        print(f"efi-sign-pkg: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
