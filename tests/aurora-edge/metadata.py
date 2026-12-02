@@ -117,7 +117,7 @@ class EdgeMetadataTests(unittest.TestCase):
                 self.assertEqual(build_dependencies.strip(), '')
 
     def test_local_kernel_and_firmware_inputs_match_recipe_checksums(self):
-        for name in ('linux-aurora', 'mesa-aurora', 'mesa-aurora-fex-guest', 'omarchy-aurora-firmware'):
+        for name in ('linux-aurora', 'mesa-aurora', 'mesa-aurora-fex-guest', 'fex-emu', 'omarchy-aurora-firmware'):
             package = next(iter(srcinfo(name).values()))
             sources, digests = package['source'], package['sha256sums']
             self.assertEqual(len(sources), len(digests))
@@ -215,20 +215,44 @@ class EdgeMetadataTests(unittest.TestCase):
         self.assertNotIn('depends_aarch64', package)
         for field in ['provides', 'conflicts', 'replaces']:
             self.assertNotIn(field, package)
+        self.assertEqual(len(package['source']), 1)
+        self.assertTrue(package['source'][0].startswith(f"fex-emu-rootfs-arch-{package['pkgver'][0]}.erofs.xz::"))
+        self.assertEqual(len(package['sha256sums']), 1)
+        self.assertRegex(package['sha256sums'][0], r'^[0-9a-f]{64}$')
 
     def test_stock_names_are_provided_but_never_replaced(self):
         # A replaces= on a stock name swaps it on every machine using [omarchy],
         # including Qualcomm and generic aarch64 ones, at their next update.
-        for new, old in [('mesa-aurora', 'mesa'), ('vulkan-aurora', 'vulkan-asahi'),
-                         ('aurora-bless', 'asahi-bless'), ('uboot-aurora', 'uboot-asahi'),
-                         ('aurora-audio', 'asahi-audio'),
-                         ('alsa-ucm-conf-aurora', 'alsa-ucm-conf-asahi'), ('aura', 'm1n1')]:
+        for new, old in [('mesa-aurora', 'mesa'), ('vulkan-aurora', 'vulkan-asahi')]:
             base = 'mesa-aurora' if new.startswith('vulkan-') else new
             package = srcinfo(base)[new]
             self.assertIn(old, package['conflicts'])
             self.assertNotIn(old, package.get('replaces', []))
             if old != 'm1n1-aurora':
                 self.assertTrue(any(p.startswith(old + '=') for p in package['provides']))
+
+    def test_asahi_alarm_only_names_are_replaced(self):
+        # Only asahi-alarm carried these names, so only Macs that used it have
+        # them. Without replaces= they stay installed as foreign packages that
+        # never update once asahi-alarm is dropped.
+        for new, old in [('aurora-bless', 'asahi-bless'),
+                         ('aurora-audio', 'asahi-audio'),
+                         ('alsa-ucm-conf-aurora', 'alsa-ucm-conf-asahi')]:
+            package = srcinfo(new)[new]
+            self.assertIn(old, package['conflicts'])
+            self.assertIn(old, package['replaces'])
+            self.assertTrue(any(p.startswith(old + '=') for p in package['provides']))
+
+    def test_uboot_aurora_replaces_stock_uboot(self):
+        # aura depends on uboot-aurora by name, so every Mac moving to aura
+        # swaps U-Boot. Without replaces= pacman asks to remove uboot-asahi with
+        # no as the default and --noconfirm stops the update. Only Apple
+        # Silicon machines have uboot-asahi installed.
+        package = srcinfo('uboot-aurora')['uboot-aurora']
+        self.assertIn('uboot-asahi', package['conflicts'])
+        self.assertIn('uboot-asahi', package['replaces'])
+        self.assertTrue(any(p.startswith('uboot-asahi=') for p in package['provides']))
+        self.assertIn('uboot-aurora', srcinfo('aura')['aura']['depends'])
 
     def test_asahi_alarm_imports_upgrade_in_place(self):
         # The [omarchy] build must win by version alone: same name, same pkgver,
@@ -252,13 +276,6 @@ class EdgeMetadataTests(unittest.TestCase):
         self.assertIn('UNITDIR=/usr/lib/systemd/system', recipe)
         guard = (ROOT / 'pkgbuilds' / 'speakerguardd' / 'PKGBUILD').read_text()
         self.assertIn('"$pkgdir/usr/lib/systemd/system/speakersafetyd.service.d/50-j700-guard.conf"', guard)
-
-    def test_kernel_replaces_nothing(self):
-        packages = srcinfo('linux-aurora')
-        for pkg in packages.values():
-            self.assertNotIn('replaces', pkg)
-        recipe = (ROOT / 'pkgbuilds' / 'linux-aurora' / 'PKGBUILD').read_text()
-        self.assertNotIn('replaces=', recipe)
 
     def test_headers_provide_linux_headers(self):
         packages = srcinfo('linux-aurora')
@@ -306,6 +323,35 @@ class EdgeMetadataTests(unittest.TestCase):
             ['LINUX-HEADERS', f'linux-asahi-headers={ver}'],
         )
         self.assertEqual(headers['conflicts'], ['linux-asahi-headers'])
+
+    def test_kernel_replaces_stock_asahi_kernel_and_loader(self):
+        # omarchy-mac pulls mesa-aurora onto every Mac, and its GPU driver needs
+        # this kernel. A conflict alone asks "Remove linux-asahi? [y/N]" and
+        # --noconfirm stops the update (omarchy-update-system-pkgs); replaces=
+        # defaults to yes, so the update swaps the kernel and its headers.
+        srcinfos = srcinfo('linux-aurora')
+        kernel, headers = srcinfos['linux-aurora'], srcinfos['linux-aurora-headers']
+        self.assertEqual(kernel['replaces'], ['linux-asahi'])
+        self.assertEqual(headers['replaces'], ['linux-asahi-headers'])
+        for package, old in [(kernel, 'linux-asahi'), (headers, 'linux-asahi-headers')]:
+            self.assertIn(old, package['conflicts'])
+            self.assertTrue(any(p.startswith(old + '=') for p in package['provides']))
+        # The kernel depends on aura, which takes over from the stock m1n1 in the
+        # same transaction; uboot-aurora (an aura dependency) replaces uboot-asahi.
+        aura = srcinfo('aura')['aura']
+        self.assertIn('m1n1', aura['replaces'])
+        self.assertIn('m1n1', aura['conflicts'])
+        self.assertTrue(any(p.startswith('m1n1=') for p in aura['provides']))
+        # Declining the kernel replace, or IgnorePkg=linux-asahi, must not leave
+        # aura on the stock kernel. The kernel's own provides=linux-asahi=7.3.0.*
+        # is not below 7.3.0, so the normal swap is not a conflict.
+        self.assertIn('linux-asahi<7.3.0', aura['conflicts'])
+        provided = next(p for p in kernel['provides'] if p.startswith('linux-asahi='))
+        self.assertGreaterEqual(
+            int(subprocess.check_output(['vercmp', provided.split('=', 1)[1], '7.3.0'], text=True)), 0)
+        self.assertTrue(any(d.startswith('aura>=') for d in kernel['depends']))
+        self.assertIn('uboot-aurora', aura['depends'])
+        self.assertIn('uboot-asahi', srcinfo('uboot-aurora')['uboot-aurora']['replaces'])
 
     def test_kernel_and_platform_hold_mesa_to_the_aurora_gpu_driver(self):
         # The 7.3 kernel names its GPU driver "aurora": stock mesa and older
@@ -405,7 +451,7 @@ class EdgeMetadataTests(unittest.TestCase):
         self.assertGreaterEqual(int(subprocess.check_output(['vercmp', version, '1.6.1.aurora19'], text=True)), 0)
         self.assertIn('m1n1=' + version, package['provides'])
         self.assertEqual(package['url'], ['https://github.com/omacom/m1n1'])
-        # Upgrading must not force a U-Boot swap: either installed provider satisfies it.
+        # Either U-Boot provider satisfies it; uboot-aurora's replaces= does the swap.
         self.assertIn('uboot-asahi', package['depends'])
         self.assertNotIn('uboot-aurora', package['depends'])
         uboot = srcinfo('uboot-aurora')['uboot-aurora']
@@ -425,7 +471,7 @@ class EdgeMetadataTests(unittest.TestCase):
             self.assertIn(old, package['conflicts'])
         # The edge boot loader: a system update moves m1n1-aurora Macs to aura, and
         # aura has no monitor without the 7.3 kernel's CONFIG_ARM64_CTXR_EXECMEM.
-        self.assertEqual(package['replaces'], ['m1n1-aurora', 'm1n1-neo'])
+        self.assertEqual(package['replaces'], ['m1n1', 'm1n1-aurora', 'm1n1-neo'])
         self.assertIn('linux-aurora<7.3.0', package['conflicts'])
         self.assertNotIn('aura', srcinfo('m1n1-aurora')['m1n1-aurora']['replaces'])
 
@@ -444,8 +490,9 @@ class EdgeMetadataTests(unittest.TestCase):
         # of mesa-aurora do not break pacman -Syu for Steam users.
         exact = f"{mesa['epoch'][0]}:{mesa['pkgver'][0]}"
         self.assertEqual(guest['depends'], [f'mesa-aurora={exact}', f'vulkan-aurora={exact}', 'util-linux'])
+        self.assertIn('fex-emu<2611.1.r20261128.d0165c3130-3', guest['conflicts'])
         build_dependencies = subprocess.check_output(
-            ['bash', '-c', 'source "$1"; printf "%s\\n" "${depends[@]}"',
+            ['bash', '-c', 'source "$1"; printf "%s\\n" "${depends[@]}" "${conflicts[@]}"',
              'fixture', str(ROOT / 'pkgbuilds' / 'mesa-aurora-fex-guest' / 'PKGBUILD')], text=True)
         self.assertEqual(build_dependencies.strip(), '')
         service = (ROOT / 'pkgbuilds' / 'mesa-aurora-fex-guest' / 'aurora-fex-mesa.service').read_text()
