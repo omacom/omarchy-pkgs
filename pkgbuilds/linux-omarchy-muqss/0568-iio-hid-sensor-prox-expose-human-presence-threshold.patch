@@ -8,9 +8,10 @@ HID_USAGE_SENSOR_HUMAN_PRESENCE | HID_USAGE_SENSOR_DATA_MOD_THRESHOLD_LOW
 until userspace programs a distance.
 
 Expose this feature as standard IIO events/in_proximity0_thresh_falling_value,
-restore any user-configured threshold across system and runtime resume, and
-include HID_USAGE_SENSOR_HUMAN_PROXIMITY in prox_sensitivity_addresses so
-in_proximity*_hysteresis also works on sensors advertising 0x14b2.
+restore any user-configured threshold across system and runtime resume under
+a shared mutex, and include HID_USAGE_SENSOR_HUMAN_PROXIMITY in
+prox_sensitivity_addresses so in_proximity*_hysteresis also works on sensors
+advertising 0x14b2.
 
 Signed-off-by: Satya Benson <satya@benson.earth>
 ---
@@ -26,10 +27,11 @@ Signed-off-by: Satya Benson <satya@benson.earth>
  /* Power state enumerations */
 --- a/drivers/iio/light/hid-sensor-prox.c
 +++ b/drivers/iio/light/hid-sensor-prox.c
-@@ -7,8 +7,11 @@
+@@ -7,8 +7,12 @@
  #include <linux/device.h>
  #include <linux/platform_device.h>
  #include <linux/module.h>
++#include <linux/mutex.h>
 +#include <linux/pm.h>
  #include <linux/slab.h>
 +#include <linux/workqueue.h>
@@ -38,11 +40,12 @@ Signed-off-by: Satya Benson <satya@benson.earth>
  #include <linux/iio/iio.h>
  #include <linux/iio/buffer.h>
  #include "../common/hid-sensors/hid-sensor-trigger.h"
-@@ -31,19 +34,31 @@
+@@ -31,19 +35,32 @@
  	struct hid_sensor_hub_callbacks callbacks;
  	struct hid_sensor_common common_attributes;
  	struct hid_sensor_hub_attribute_info prox_attr[MAX_CHANNELS];
 +	struct hid_sensor_hub_attribute_info thresh_low_attr;
++	struct mutex thresh_lock;
 +	struct work_struct thresh_restore_work;
  	struct iio_chan_spec channels[MAX_CHANNELS];
  	u32 channel2usage[MAX_CHANNELS];
@@ -70,7 +73,7 @@ Signed-off-by: Satya Benson <satya@benson.earth>
  };
  
  #define PROX_CHANNEL(_is_proximity, _channel) \
-@@ -66,6 +81,77 @@
+@@ -66,6 +83,82 @@
  	PROX_CHANNEL(true, HID_HUMAN_PROXIMITY),
  	PROX_CHANNEL(false, 0),
  };
@@ -128,27 +131,32 @@ Signed-off-by: Satya Benson <satya@benson.earth>
 +	     value > st->thresh_low_attr.logical_maximum))
 +		return -EINVAL;
 +
++	mutex_lock(&st->thresh_lock);
 +	ret = sensor_hub_set_feature(st->common_attributes.hsdev,
 +				     st->thresh_low_attr.report_id,
 +				     st->thresh_low_attr.index,
 +				     sizeof(value), &value);
 +	if (ret < 0)
-+		return ret;
++		goto unlock;
 +
 +	ret = sensor_hub_get_feature(st->common_attributes.hsdev,
 +				     st->thresh_low_attr.report_id,
 +				     st->thresh_low_attr.index,
 +				     sizeof(value), &value);
 +	if (ret < 0)
-+		return ret;
++		goto unlock;
 +
 +	WRITE_ONCE(st->thresh_low, value);
-+	return 0;
++	ret = 0;
++
++unlock:
++	mutex_unlock(&st->thresh_lock);
++	return ret;
 +}
  
  /* Channel read_raw handler */
  static int prox_read_raw(struct iio_dev *indio_dev,
-@@ -158,6 +244,8 @@
+@@ -158,6 +251,8 @@
  static const struct iio_info prox_info = {
  	.read_raw = &prox_read_raw,
  	.write_raw = &prox_write_raw,
@@ -157,7 +165,7 @@ Signed-off-by: Satya Benson <satya@benson.earth>
  };
  
  /* Callback handler to send event after all samples are received and captured */
-@@ -220,6 +308,14 @@
+@@ -220,6 +315,14 @@
  	int index = 0;
  	int ret;
  	int i;
@@ -172,7 +180,7 @@ Signed-off-by: Satya Benson <satya@benson.earth>
  
  	for (i = 0; i < MAX_CHANNELS; i++) {
  		u32 usage_id = prox_usage_ids[i];
-@@ -235,6 +331,12 @@
+@@ -235,6 +338,12 @@
  		st->scan_mask[0] |= BIT(index);
  		channels[index] = prox_channels[i];
  		channels[index].scan_index = index;
@@ -185,7 +193,7 @@ Signed-off-by: Satya Benson <satya@benson.earth>
  		channels[index].scan_type = (struct iio_scan_type) {
  			.format = 's',
  			.realbits = BYTES_TO_BITS(st->prox_attr[index].size),
-@@ -257,6 +359,61 @@
+@@ -257,6 +366,64 @@
  	return 0;
  }
  
@@ -193,14 +201,17 @@ Signed-off-by: Satya Benson <satya@benson.earth>
 +{
 +	struct prox_state *st = container_of(work, struct prox_state,
 +					     thresh_restore_work);
-+	s32 value = READ_ONCE(st->thresh_low);
++	s32 value;
 +
++	mutex_lock(&st->thresh_lock);
++	value = st->thresh_low;
 +	if (prox_has_thresh_low(st) && value >= 0) {
 +		sensor_hub_set_feature(st->common_attributes.hsdev,
 +				       st->thresh_low_attr.report_id,
 +				       st->thresh_low_attr.index,
 +				       sizeof(value), &value);
 +	}
++	mutex_unlock(&st->thresh_lock);
 +}
 +
 +static int hid_prox_suspend(struct device *dev)
@@ -247,16 +258,19 @@ Signed-off-by: Satya Benson <satya@benson.earth>
  /* Function to initialize the processing for usage id */
  static int hid_prox_probe(struct platform_device *pdev)
  {
-@@ -274,6 +431,8 @@
+@@ -274,6 +441,11 @@
  	prox_state = iio_priv(indio_dev);
  	prox_state->common_attributes.hsdev = hsdev;
  	prox_state->common_attributes.pdev = pdev;
++	ret = devm_mutex_init(&pdev->dev, &prox_state->thresh_lock);
++	if (ret)
++		return ret;
 +	INIT_WORK(&prox_state->thresh_restore_work,
 +		  hid_prox_restore_thresh_work);
  
  	ret = hid_sensor_parse_common_attributes(hsdev, hsdev->usage,
  					&prox_state->common_attributes,
-@@ -340,6 +499,7 @@
+@@ -340,6 +512,7 @@
  
  	iio_device_unregister(indio_dev);
  	sensor_hub_remove_callback(hsdev, hsdev->usage);
@@ -264,7 +278,7 @@ Signed-off-by: Satya Benson <satya@benson.earth>
  	hid_sensor_remove_trigger(indio_dev, &prox_state->common_attributes);
  }
  
-@@ -360,7 +520,7 @@
+@@ -360,7 +533,7 @@
  	.id_table = hid_prox_ids,
  	.driver = {
  		.name	= KBUILD_MODNAME,
