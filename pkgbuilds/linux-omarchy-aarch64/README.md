@@ -426,6 +426,13 @@ dtc builds the tree with only the 30 duplicate unit address warnings the Purwa S
 
 No package carries either laptop's firmware, so Omarchy copies it from the laptop's Windows. The Wi-Fi needs board data linux-firmware doesn't have for HP's WCN6855 (103c:8d9a), and the sound card a topology no package ships.
 
+`2747` and `2863` are for the HP OmniBook 3 Laptop AI 16-ct0xxx (`hp,omnibook-3-16-ct0`), the Snapdragon C C1-10-100, an SC7280, whose tree is `linux-omarchy-dtbs`' `0056`. Tested on a 16-ct0 (board 8FD0).
+
+- `2747` keeps a mode on one layer mixer when the platform has a single DSPP. Since 7.0 SC7280 has 3D merge, so any mode wider than 1080 px takes two mixers, and a CTM or gamma LUT then wants two DSPPs where SC7280 has one: every commit carrying a CTM failed with -ENAVAIL, and Hyprland, which sets one on its first modeset, got no display without `AQ_NO_ATOMIC=1`. Mahadevan P's layer mixer rework (lore 20261008-lm_fixes_final-v4-0, not merged) fixes the same case; drop `2747` once it lands.
+- `2863` adds the ct0 to the QSEECOM allowlist, so it has EFI variables without `qcom_scm.qseecom=force`. SC7280's family isn't listed, as its Chromebooks have no QSEECOM. It follows `2861`, whose context is the list's first lines.
+
+Its QCC2072 Bluetooth on `uart7` works with `3003`.
+
 systemd doesn't list either laptop, so the package installs `x1p42100-hp-omnibook-3-oled.json`, 15 hardware IDs from two 14 owners' HWiNFO logs on jglathe/linux_ms_dev_kit#78, and `x1p42100-hp-omnibook-3-16.json`, 10 from the 16's SMBIOS table. Both leave out the IDs from the maker and family alone and from the family and panel, which the two sizes share, and those with the BIOS version, which systemd-stub doesn't read. The rest include each laptop's product name or board, 8EF1 for the 14 and 8EE6 for the 16. A 14 with an LCD gets the 14's OLED tree and no brightness control, as on jglathe's kernel.
 
 The package also installs `x1e84100-samsung-galaxy-book4-edge-16.json`, the five hardware IDs Antheas Kapenekakis's anatase kernel ships for the Galaxy Book4 Edge 16 with the X1E-84-100, so the image picks the tree `2590`-`2592` carry. None of them is one of the 14-inch model's IDs, including those from the maker, family and product name both sizes share.
