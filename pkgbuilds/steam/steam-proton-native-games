@@ -1,0 +1,231 @@
+#!/usr/bin/python3
+"""Run games that have a native Linux build through Proton instead.
+
+Steam on arm64 runs a game's x86 Linux build through Valve's FEX tool, which
+needs x86 graphics drivers for the GPU. Where there are none the game exits
+as it starts, while its Windows build runs fine under Proton (ARM64).
+
+Steam Play's default tool covers only games without a Linux build, and Steam
+has no setting that extends it to the rest, so give each such game the
+per-game override Properties > Compatibility would write. steam.sh runs this
+before the client starts: Steam reads config.vdf once, at startup, and writes
+it back when it exits.
+
+Every game Steam knows of is covered, installed or not, so a game installed
+later downloads its Windows build straight away. A game is set once: the ones
+handled are remembered, so an override removed in Steam stays removed.
+
+config.vdf as it was before the first change is kept beside it. A Steam update
+can change either file's format; then this changes nothing and says so.
+"""
+
+import os
+import re
+import shutil
+import struct
+import sys
+import tempfile
+
+APPINFO_MAGIC = 0x07564429
+# appid and size, then state, last update, token, hash, change number and
+# hash again, before an entry's own data.
+ENTRY_HEADER = 8
+ENTRY_PREAMBLE = 4 + 4 + 8 + 20 + 4 + 20
+GAME_TYPES = {"game", "application", "demo", "beta"}
+MAPPING_PATH = ["installconfigstore", "software", "valve", "steam", "compattoolmapping"]
+# The priority Steam gives a tool forced in a game's properties.
+FORCED_PRIORITY = "250"
+TOKEN = re.compile(r'"((?:\\.|[^"\\])*)"|([{}])|//[^\n]*')
+
+
+def parse_keyvalues(data, strings, pos):
+    """Read one binary KeyValues block, whose keys index the string table."""
+    block = {}
+    while True:
+        kind = data[pos]
+        pos += 1
+        if kind in (8, 11):
+            return block, pos
+        key = strings[struct.unpack_from("<i", data, pos)[0]]
+        pos += 4
+        if kind == 0:
+            value, pos = parse_keyvalues(data, strings, pos)
+        elif kind == 1:
+            end = data.index(b"\0", pos)
+            value = data[pos:end].decode("utf-8", "replace")
+            pos = end + 1
+        elif kind in (2, 3, 4, 6):
+            value = struct.unpack_from("<i", data, pos)[0]
+            pos += 4
+        elif kind in (7, 10):
+            value = struct.unpack_from("<q", data, pos)[0]
+            pos += 8
+        else:
+            raise ValueError(f"unknown KeyValues type {kind}")
+        block[key] = value
+
+
+def native_linux_games(appinfo, skip):
+    """The apps in Steam's appinfo cache that have both an x86 Linux and a Windows build."""
+    with open(appinfo, "rb") as file:
+        data = file.read()
+    magic, _universe, table = struct.unpack_from("<IIq", data, 0)
+    if magic != APPINFO_MAGIC:
+        skipped(f"appinfo.vdf has an unknown format ({magic:#010x})")
+        return set()
+
+    count = struct.unpack_from("<I", data, table)[0]
+    strings = [name.decode("utf-8", "replace") for name in data[table + 4 :].split(b"\0", count)[:count]]
+
+    games = set()
+    pos = 16
+    while pos + ENTRY_HEADER <= table:
+        appid, size = struct.unpack_from("<II", data, pos)
+        if appid == 0:
+            break
+        start, pos = pos + ENTRY_HEADER + ENTRY_PREAMBLE, pos + ENTRY_HEADER + size
+        # Most of a library is Windows-only: don't parse those.
+        if appid in skip or data.find(b"linux", start, pos) < 0:
+            continue
+        # One entry this can't read must not cost every other game its override.
+        try:
+            if wants_proton(parse_keyvalues(data, strings, start)[0]["appinfo"]):
+                games.add(appid)
+        except (AttributeError, IndexError, KeyError, ValueError, struct.error):
+            continue
+    return games
+
+
+def listed(value):
+    return {item.strip().lower() for item in str(value).split(",")}
+
+
+def wants_proton(info):
+    common = info.get("common", {})
+    systems = listed(common.get("oslist", ""))
+    if str(common.get("type", "")).lower() not in GAME_TYPES:
+        return False
+    if "linux" not in systems or "windows" not in systems:
+        return False
+    # A Linux build for arm64 needs no emulation at all. Launch options and
+    # depots each say which system and architecture they are for.
+    targets = list(info.get("config", {}).get("launch", {}).values())
+    targets += list(info.get("depots", {}).values())
+    for target in targets:
+        config = target.get("config", {}) if isinstance(target, dict) else {}
+        if "linux" in listed(config.get("oslist", "")) and "arm64" in listed(config.get("osarch", "")):
+            return False
+    return True
+
+
+def find_mapping(text):
+    """Where CompatToolMapping ends, how it is indented, the apps in it and the default tool.
+
+    None unless the block is laid out the way Steam writes it, one key or
+    brace to a line, so nothing is ever inserted into a file read wrongly.
+    """
+    path, pending = [], None
+    apps, default, indent = set(), None, None
+    for match in TOKEN.finditer(text):
+        string, brace = match.group(1), match.group(2)
+        if string is None and brace is None:
+            continue
+        lowered = [(name or "").lower() for name in path]
+        if brace == "{":
+            path.append(pending)
+            pending = None
+        elif brace == "}":
+            if lowered == MAPPING_PATH:
+                line = text.rfind("\n", 0, match.start()) + 1
+                # Without a default tool Steam Play is off for other titles.
+                if not default:
+                    return None
+                if indent.strip() or text[line : match.start()].strip():
+                    break
+                return line, indent, apps, default
+            if not path:
+                break
+            path.pop()
+            pending = None
+        elif pending is None:
+            pending = string
+            if lowered == MAPPING_PATH:
+                apps.add(string)
+                line = text.rfind("\n", 0, match.start()) + 1
+                indent = text[line : match.start()]
+        else:
+            if lowered == MAPPING_PATH + ["0"] and pending.lower() == "name":
+                default = string
+            pending = None
+    skipped("config.vdf is not laid out as expected")
+    return None
+
+
+def skipped(reason):
+    print(f"steam-proton-native-games: {reason}, so no game was set to run through Proton", file=sys.stderr)
+
+
+def read(path):
+    # config.vdf holds names and paths in whatever bytes Steam was given.
+    with open(path, encoding="utf-8", errors="surrogateescape") as file:
+        return file.read()
+
+
+def write(path, content):
+    path = os.path.realpath(path)
+    directory = os.path.dirname(path)
+    handle, temporary = tempfile.mkstemp(dir=directory, prefix=".proton-native-")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8", errors="surrogateescape") as file:
+            file.write(content)
+            file.flush()
+            os.fsync(file.fileno())
+        if os.path.exists(path):
+            os.chmod(temporary, os.stat(path).st_mode & 0o777)
+        os.replace(temporary, path)
+    except BaseException:
+        os.unlink(temporary)
+        raise
+
+
+def main(steamroot):
+    config = os.path.join(steamroot, "config", "config.vdf")
+    seen_file = os.path.join(steamroot, "config", "proton-native-games")
+    appinfo = os.path.join(steamroot, "appcache", "appinfo.vdf")
+    if not os.path.exists(config) or not os.path.exists(appinfo):
+        return
+
+    seen = set()
+    if os.path.exists(seen_file):
+        seen = {int(line) for line in read(seen_file).split() if line.isdigit()}
+
+    games = native_linux_games(appinfo, seen)
+    if not games:
+        return
+
+    text = read(config)
+    mapping = find_mapping(text)
+    if mapping is None:
+        return
+    line, indent, mapped, tool = mapping
+
+    step = "\t" if "\t" in indent or not indent else "  "
+    entries = "".join(
+        f'{indent}"{appid}"\n{indent}{{\n'
+        f'{indent}{step}"name"\t\t"{tool}"\n'
+        f'{indent}{step}"config"\t\t""\n'
+        f'{indent}{step}"priority"\t\t"{FORCED_PRIORITY}"\n'
+        f"{indent}}}\n"
+        for appid in sorted(games)
+        if str(appid) not in mapped
+    )
+    if entries:
+        backup = config + ".before-proton-native-games"
+        if not os.path.exists(backup):
+            shutil.copy2(config, backup)
+        write(config, text[:line] + entries + text[line:])
+    write(seen_file, "".join(f"{appid}\n" for appid in sorted(seen | games)))
+
+
+if __name__ == "__main__":
+    main(sys.argv[1])

@@ -78,8 +78,41 @@ if [[ $pagesize =~ ^[0-9]+$ && $pagesize -ne 4096 ]]; then
   client=(/usr/lib/steam/steam-4k-pages "${client[@]}")
 fi
 
+# A game's x86 Linux build runs through Valve's FEX tool, which takes x86
+# graphics drivers for the GPU from a guest graphics provider. Without one
+# (NVIDIA N1x and GB10 have no x86 userspace driver) the game exits as it
+# starts, so run such games through Proton instead. This is a workaround:
+# drop it once those machines have an x86 graphics path.
+x86_graphics() {
+  local provider
+  for provider in "${STEAM_COMPAT_GRAPHICS_PROVIDER:-}" \
+    /usr/share/guestos/fex-mesa/graphics_provider.json \
+    /usr/share/guestos/aurora-fex-mesa/graphics_provider.json; do
+    if [[ -f $provider && -r $provider ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Steam reads config.vdf as it starts and writes it back when it exits, so
+# only change it while no client is alive. The client and all it starts
+# inherit this lock, which covers a client that is still starting; a second
+# launch (steam://...) finds it held and hands its arguments to that client.
+# The pid check covers a client started before this launcher took locks.
+client_running() {
+  local pid
+  pid=$(cat "$HOME/.steam/steam.pid" 2>/dev/null) || return 1
+  [[ $pid =~ ^[0-9]+$ && $(cat "/proc/$pid/comm" 2>/dev/null) == "steam" ]]
+}
+
 cd "$steamroot"
+exec 9>"$steamroot/.launcher.lock"
 while :; do
+  if ! x86_graphics && flock -n 9 && ! client_running; then
+    /usr/lib/steam/steam-proton-native-games "$steamroot" || true
+  fi
+
   status=0
   "${client[@]}" "$@" || status=$?
   ((status == restart_status)) || exit "$status"
