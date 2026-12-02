@@ -199,3 +199,5 @@ The speakers have no driver. The amplifiers are two SoundWire parts (Qualcomm pa
 `0098` adds the Glymur LPASS RX/TX macros, `lpass_aon`/`lpass_audiocc`/`lpass_corecc` clocks and resets, and multi-master SoundWire controllers `swr1` (dependent) and `swr2` (primary) to `glymur.dtsi` (disabled by default).
 
 `0099` enables `&lpass_rxmacro`, `&lpass_txmacro`, `&swr1`, `&swr2`, and the Qualcomm WCD9378 ("Tambora") SDCA headset codec (`sdw:0217:0110`) on the ASUS Zenbook A14 UX3407NA (`glymur-asus-zenbook-a14-ux3407na`), reusing `0091`'s `vreg_bob1_e0` supply and adding the `Headphones`/`Headset` sound routes. Requires `linux-omarchy>=7.3.6-25` (`_kernel_min`) for the WCD9378 SDCA kernel stack (#4365).
+
+`0101` enables `&lpass_rxmacro`, `&lpass_txmacro`, `&swr1`, `&swr2`, and the WCD9378 SDCA headset codec (`sdw:0217:0110`) on the ASUS Zenbook A16 UX3607OA (`glymur-asus-zenbook-a16-ux3607oa`), using the board's own `vreg_l15b_e0`/`vreg_l18b_e0` supplies and `vreg_bob1_e0` mic bias and adding the `Headphones`/`Headset` sound routes. Requires `linux-omarchy>=7.3.6-25` (`_kernel_min`) for the WCD9378 SDCA kernel stack (#4365).
