@@ -1,0 +1,2573 @@
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu.h b/drivers/gpu/drm/amd/amdgpu/amdgpu.h
+index 45624e5f0..c4c980e01 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu.h
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu.h
+@@ -891,6 +891,8 @@ struct amdgpu_device {
+ 	/* enable runtime pm on the device */
+ 	bool                            in_runpm;
+ 	bool                            has_pr3;
++	/* GMUX has cut power, any register access would hang the PEG link */
++	bool                            gmux_off;
+ 
+ 	bool                            ucode_sysfs_en;
+ 
+@@ -1204,6 +1206,8 @@ int amdgpu_device_mode1_reset(struct amdgpu_device *adev);
+ int amdgpu_device_link_reset(struct amdgpu_device *adev);
+ bool amdgpu_device_supports_atpx(struct amdgpu_device *adev);
+ bool amdgpu_device_supports_px(struct amdgpu_device *adev);
++bool amdgpu_device_supports_gmux(struct amdgpu_device *adev);
++bool amdgpu_device_has_gmux_edp(struct amdgpu_device *adev);
+ bool amdgpu_device_supports_boco(struct amdgpu_device *adev);
+ bool amdgpu_device_supports_smart_shift(struct amdgpu_device *adev);
+ int amdgpu_device_supports_baco(struct amdgpu_device *adev);
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_device.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_device.c
+index bbdbc666d..05070641b 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_device.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_device.c
+@@ -35,6 +35,7 @@
+ #include <linux/iommu.h>
+ #include <linux/amd-iommu.h>
+ #include <linux/pci.h>
++#include <linux/dmi.h>
+ #include <linux/pci-p2pdma.h>
+ #include <linux/apple-gmux.h>
+ #include <linux/nospec.h>
+@@ -571,6 +572,45 @@ bool amdgpu_device_supports_px(struct amdgpu_device *adev)
+ 	return false;
+ }
+ 
++static const struct dmi_system_id amdgpu_gmux_runpm_dmi_table[] = {
++	{
++		.matches = {
++			DMI_MATCH(DMI_PRODUCT_NAME, "MacBookPro15,1"),
++		},
++	},
++	{
++		.matches = {
++			DMI_MATCH(DMI_PRODUCT_NAME, "MacBookPro15,3"),
++		},
++	},
++	{
++		.matches = {
++			DMI_MATCH(DMI_PRODUCT_NAME, "MacBookPro16,1"),
++		},
++	},
++	{
++		.matches = {
++			DMI_MATCH(DMI_PRODUCT_NAME, "MacBookPro16,4"),
++		},
++	},
++	{ }
++};
++
++bool amdgpu_device_supports_gmux(struct amdgpu_device *adev)
++{
++	return dmi_check_system(amdgpu_gmux_runpm_dmi_table) &&
++	       !dev_is_removable(&adev->pdev->dev) &&
++	       apple_gmux_detect(NULL, NULL);
++}
++
++bool amdgpu_device_has_gmux_edp(struct amdgpu_device *adev)
++{
++	return amdgpu_device_supports_gmux(adev) &&
++	       (dmi_match(DMI_PRODUCT_NAME, "MacBookPro15,3") ||
++		dmi_match(DMI_PRODUCT_NAME, "MacBookPro16,1") ||
++		dmi_match(DMI_PRODUCT_NAME, "MacBookPro16,4"));
++}
++
+ /**
+  * amdgpu_device_supports_boco - Is the device a dGPU with ACPI power resources
+  *
+@@ -639,6 +679,9 @@ void amdgpu_device_detect_runtime_pm_mode(struct amdgpu_device *adev)
+ 			/* enable PX as runtime mode */
+ 			adev->pm.rpm_mode = AMDGPU_RUNPM_PX;
+ 			dev_info(adev->dev, "Using ATPX for runtime pm\n");
++		} else if (amdgpu_device_supports_gmux(adev)) {
++			adev->pm.rpm_mode = AMDGPU_RUNPM_GMUX;
++			dev_info(adev->dev, "Using Apple GMUX for runtime pm\n");
+ 		} else if (amdgpu_device_supports_boco(adev)) {
+ 			/* enable boco as runtime mode */
+ 			adev->pm.rpm_mode = AMDGPU_RUNPM_BOCO;
+@@ -902,6 +945,16 @@ bool amdgpu_device_skip_hw_access(struct amdgpu_device *adev)
+ 	if (adev->no_hw_access)
+ 		return true;
+ 
++	/*
++	 * Like PANIC_ON_POWEROFF_REGISTER_ACCESS in AMDRadeonX6000, catch
++	 * register accesses while GMUX keeps the GPU powered off.
++	 */
++	if (unlikely(READ_ONCE(adev->gmux_off))) {
++		WARN_RATELIMIT(1, "%s: register access while powered off by GMUX\n",
++			       dev_name(adev->dev));
++		return true;
++	}
++
+ #ifdef CONFIG_LOCKDEP
+ 	/*
+ 	 * This is a bit complicated to understand, so worth a comment. What we assert
+@@ -3794,7 +3847,7 @@ int amdgpu_device_init(struct amdgpu_device *adev,
+ {
+ 	struct pci_dev *pdev = adev->pdev;
+ 	int r, i;
+-	bool px = false;
++	bool gmux, px = false;
+ 	u32 max_MBps;
+ 	int tmp;
+ 
+@@ -4239,12 +4292,13 @@ int amdgpu_device_init(struct amdgpu_device *adev,
+ 		vga_client_register(adev->pdev, amdgpu_device_vga_set_decode);
+ 
+ 	px = amdgpu_device_supports_px(adev);
++	gmux = amdgpu_device_supports_gmux(adev);
+ 
+ 	if (amdgpu_device_should_register_switcheroo(adev, px))
+ 		vga_switcheroo_register_client(adev->pdev,
+-					       &amdgpu_switcheroo_ops, px);
++					       &amdgpu_switcheroo_ops, px || gmux);
+ 
+-	if (px)
++	if (px || gmux)
+ 		vga_switcheroo_init_domain_pm_ops(adev->dev, &adev->vga_pm_domain);
+ 
+ 	adev->pm_nb.notifier_call = amdgpu_device_pm_notifier;
+@@ -4379,7 +4433,7 @@ void amdgpu_device_fini_hw(struct amdgpu_device *adev)
+ void amdgpu_device_fini_sw(struct amdgpu_device *adev)
+ {
+ 	int i;
+-	bool px;
++	bool gmux, px;
+ 
+ 	amdgpu_device_ip_fini(adev);
+ 	amdgpu_fence_driver_sw_fini(adev);
+@@ -4410,11 +4464,12 @@ void amdgpu_device_fini_sw(struct amdgpu_device *adev)
+ 	adev->xcp_mgr = NULL;
+ 
+ 	px = amdgpu_device_supports_px(adev);
++	gmux = amdgpu_device_supports_gmux(adev);
+ 
+ 	if (amdgpu_device_should_register_switcheroo(adev, px))
+ 		vga_switcheroo_unregister_client(adev->pdev);
+ 
+-	if (px)
++	if (px || gmux)
+ 		vga_switcheroo_fini_domain_pm_ops(adev->dev);
+ 
+ 	if ((adev->pdev->class >> 8) == PCI_CLASS_DISPLAY_VGA)
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_discovery.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_discovery.c
+index 6d9a3e3b3..4185bbf50 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_discovery.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_discovery.c
+@@ -21,6 +21,7 @@
+  *
+  */
+ 
++#include <linux/dmi.h>
+ #include <linux/firmware.h>
+ #include <linux/kernfs.h>
+ 
+@@ -3118,8 +3119,34 @@ static int amdgpu_discovery_set_isp_ip_blocks(struct amdgpu_device *adev)
+ 	return 0;
+ }
+ 
++static const struct dmi_system_id imac5k_table[] = {
++	{
++		.matches = {
++			DMI_MATCH(DMI_SYS_VENDOR, "Apple Inc."),
++			DMI_MATCH(DMI_PRODUCT_NAME, "iMac20,1"),
++		},
++	},
++	{
++		.matches = {
++			DMI_MATCH(DMI_SYS_VENDOR, "Apple Inc."),
++			DMI_MATCH(DMI_PRODUCT_NAME, "iMac20,2"),
++		},
++	},
++	{}
++};
++
++static bool amdgpu_discovery_is_imac5k(struct amdgpu_device *adev)
++{
++	if (pci_is_thunderbolt_attached(adev->pdev) ||
++	    dev_is_removable(&adev->pdev->dev))
++		return false;
++
++	return dmi_check_system(imac5k_table);
++}
++
+ int amdgpu_discovery_set_ip_blocks(struct amdgpu_device *adev)
+ {
++	bool imac5k;
+ 	int r;
+ 
+ 	switch (adev->asic_type) {
+@@ -3715,15 +3742,25 @@ int amdgpu_discovery_set_ip_blocks(struct amdgpu_device *adev)
+ 		}
+ 	}
+ 
++	/* TODO: We should enable 5K in EFI and remove this quirk */
++	imac5k = amdgpu_discovery_is_imac5k(adev);
++	if (unlikely(imac5k)) {
++		r = amdgpu_discovery_set_display_ip_blocks(adev);
++		if (r)
++			return r;
++	}
++
+ 	if (likely(adev->firmware.load_type == AMDGPU_FW_LOAD_PSP)) {
+ 		r = amdgpu_discovery_set_smu_ip_blocks(adev);
+ 		if (r)
+ 			return r;
+ 	}
+ 
+-	r = amdgpu_discovery_set_display_ip_blocks(adev);
+-	if (r)
+-		return r;
++	if (likely(!imac5k)) {
++		r = amdgpu_discovery_set_display_ip_blocks(adev);
++		if (r)
++			return r;
++	}
+ 
+ 	r = amdgpu_discovery_set_gc_ip_blocks(adev);
+ 	if (r)
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
+index 94a733f0c..31f442884 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
+@@ -2404,6 +2404,9 @@ static int amdgpu_pci_probe(struct pci_dev *pdev,
+ 	int ret, retry = 0, i;
+ 	bool supports_atomic = false;
+ 
++	if (vga_switcheroo_client_probe_defer(pdev))
++		return -EPROBE_DEFER;
++
+ 	if ((pdev->class >> 8) == PCI_CLASS_DISPLAY_VGA ||
+ 	    (pdev->class >> 8) == PCI_CLASS_DISPLAY_OTHER) {
+ 		if (drm_firmware_drivers_only() && amdgpu_modeset == -1)
+@@ -2506,11 +2509,12 @@ static int amdgpu_pci_probe(struct pci_dev *pdev,
+ 		DRM_ERROR("Creating debugfs files failed (%d).\n", ret);
+ 
+ 	if (adev->pm.rpm_mode != AMDGPU_RUNPM_NONE) {
+-		/* only need to skip on ATPX */
++		/* ATPX requires a full system-sleep transition. */
+ 		if (amdgpu_device_supports_px(adev))
+ 			dev_pm_set_driver_flags(ddev->dev, DPM_FLAG_NO_DIRECT_COMPLETE);
+-		/* we want direct complete for BOCO */
+-		if (amdgpu_device_supports_boco(adev))
++		/* BOCO and GMUX can remain runtime suspended across system sleep. */
++		if (amdgpu_device_supports_boco(adev) ||
++		    adev->pm.rpm_mode == AMDGPU_RUNPM_GMUX)
+ 			dev_pm_set_driver_flags(ddev->dev, DPM_FLAG_SMART_PREPARE |
+ 						DPM_FLAG_SMART_SUSPEND |
+ 						DPM_FLAG_MAY_SKIP_RESUME);
+@@ -2622,7 +2626,9 @@ static int amdgpu_pmops_prepare(struct device *dev)
+ 	/* Return a positive number here so
+ 	 * DPM_FLAG_SMART_SUSPEND works properly
+ 	 */
+-	if (amdgpu_device_supports_boco(adev) && pm_runtime_suspended(dev))
++	if ((amdgpu_device_supports_boco(adev) ||
++	     adev->pm.rpm_mode == AMDGPU_RUNPM_GMUX) &&
++	    pm_runtime_suspended(dev))
+ 		return 1;
+ 
+ 	/* if we will not support s3 or s2i for the device
+@@ -2893,6 +2899,7 @@ static int amdgpu_pmops_runtime_suspend(struct device *dev)
+ 	}
+ 
+ 	adev->in_runpm = true;
++	/* GMUX dGPUs drive displays, so hotplug handlers may reopen them. */
+ 	if (adev->pm.rpm_mode == AMDGPU_RUNPM_PX)
+ 		drm_dev->switch_power_state = DRM_SWITCH_POWER_CHANGING;
+ 
+@@ -2903,7 +2910,8 @@ static int amdgpu_pmops_runtime_suspend(struct device *dev)
+ 	 * platforms.
+ 	 * TODO: this may be also needed for PX capable platform.
+ 	 */
+-	if (adev->pm.rpm_mode == AMDGPU_RUNPM_BOCO)
++	if (adev->pm.rpm_mode == AMDGPU_RUNPM_BOCO ||
++	    adev->pm.rpm_mode == AMDGPU_RUNPM_GMUX)
+ 		adev->mp1_state = PP_MP1_STATE_UNLOAD;
+ 
+ 	ret = amdgpu_device_prepare(drm_dev);
+@@ -2912,16 +2920,19 @@ static int amdgpu_pmops_runtime_suspend(struct device *dev)
+ 	ret = amdgpu_device_suspend(drm_dev, false);
+ 	if (ret) {
+ 		adev->in_runpm = false;
+-		if (adev->pm.rpm_mode == AMDGPU_RUNPM_BOCO)
++		if (adev->pm.rpm_mode == AMDGPU_RUNPM_BOCO ||
++		    adev->pm.rpm_mode == AMDGPU_RUNPM_GMUX)
+ 			adev->mp1_state = PP_MP1_STATE_NONE;
+ 		return ret;
+ 	}
+ 
+-	if (adev->pm.rpm_mode == AMDGPU_RUNPM_BOCO)
++	if (adev->pm.rpm_mode == AMDGPU_RUNPM_BOCO ||
++	    adev->pm.rpm_mode == AMDGPU_RUNPM_GMUX)
+ 		adev->mp1_state = PP_MP1_STATE_NONE;
+ 
+-	if (adev->pm.rpm_mode == AMDGPU_RUNPM_PX) {
+-		/* Only need to handle PCI state in the driver for ATPX
++	if (adev->pm.rpm_mode == AMDGPU_RUNPM_PX ||
++	    adev->pm.rpm_mode == AMDGPU_RUNPM_GMUX) {
++		/* Only need to handle PCI state in the driver for ATPX and GMUX.
+ 		 * PCI core handles it for _PR3.
+ 		 */
+ 		amdgpu_device_cache_pci_state(pdev);
+@@ -2936,6 +2947,9 @@ static int amdgpu_pmops_runtime_suspend(struct device *dev)
+ 		amdgpu_device_baco_enter(adev);
+ 	}
+ 
++	if (adev->pm.rpm_mode == AMDGPU_RUNPM_GMUX)
++		WRITE_ONCE(adev->gmux_off, true);
++
+ 	dev_dbg(&pdev->dev, "asic/device is runtime suspended\n");
+ 
+ 	return 0;
+@@ -2951,14 +2965,18 @@ static int amdgpu_pmops_runtime_resume(struct device *dev)
+ 	if (adev->pm.rpm_mode == AMDGPU_RUNPM_NONE)
+ 		return -EINVAL;
+ 
++	WRITE_ONCE(adev->gmux_off, false);
++
+ 	/* Avoids registers access if device is physically gone */
+ 	if (!pci_device_is_present(adev->pdev))
+ 		adev->no_hw_access = true;
+ 
+-	if (adev->pm.rpm_mode == AMDGPU_RUNPM_PX) {
+-		drm_dev->switch_power_state = DRM_SWITCH_POWER_CHANGING;
++	if (adev->pm.rpm_mode == AMDGPU_RUNPM_PX ||
++	    adev->pm.rpm_mode == AMDGPU_RUNPM_GMUX) {
++		if (adev->pm.rpm_mode == AMDGPU_RUNPM_PX)
++			drm_dev->switch_power_state = DRM_SWITCH_POWER_CHANGING;
+ 
+-		/* Only need to handle PCI state in the driver for ATPX
++		/* Only need to handle PCI state in the driver for ATPX and GMUX.
+ 		 * PCI core handles it for _PR3.
+ 		 */
+ 		pci_set_power_state(pdev, PCI_D0);
+@@ -2978,12 +2996,14 @@ static int amdgpu_pmops_runtime_resume(struct device *dev)
+ 	}
+ 	ret = amdgpu_device_resume(drm_dev, false);
+ 	if (ret) {
+-		if (adev->pm.rpm_mode == AMDGPU_RUNPM_PX)
++		if (adev->pm.rpm_mode == AMDGPU_RUNPM_PX ||
++		    adev->pm.rpm_mode == AMDGPU_RUNPM_GMUX)
+ 			pci_disable_device(pdev);
+ 		return ret;
+ 	}
+ 
+-	if (adev->pm.rpm_mode == AMDGPU_RUNPM_PX)
++	if (adev->pm.rpm_mode == AMDGPU_RUNPM_PX ||
++	    adev->pm.rpm_mode == AMDGPU_RUNPM_GMUX)
+ 		drm_dev->switch_power_state = DRM_SWITCH_POWER_ON;
+ 
+ 	adev->in_runpm = false;
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_reg_access.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_reg_access.c
+index 7468855c1..845c95ee2 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_reg_access.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_reg_access.c
+@@ -594,6 +594,9 @@ u32 amdgpu_device_indirect_rreg(struct amdgpu_device *adev, u32 reg_addr)
+ 	void __iomem *pcie_data_offset;
+ 	u32 r;
+ 
++	if (amdgpu_device_skip_hw_access(adev))
++		return 0;
++
+ 	pcie_index = adev->nbio.funcs->get_pcie_index_offset(adev);
+ 	pcie_data = adev->nbio.funcs->get_pcie_data_offset(adev);
+ 
+@@ -677,6 +680,9 @@ u64 amdgpu_device_indirect_rreg64(struct amdgpu_device *adev, u32 reg_addr)
+ 	void __iomem *pcie_data_offset;
+ 	u64 r;
+ 
++	if (amdgpu_device_skip_hw_access(adev))
++		return 0;
++
+ 	pcie_index = adev->nbio.funcs->get_pcie_index_offset(adev);
+ 	pcie_data = adev->nbio.funcs->get_pcie_data_offset(adev);
+ 
+@@ -706,6 +712,9 @@ u64 amdgpu_device_indirect_rreg64_ext(struct amdgpu_device *adev, u64 reg_addr)
+ 	void __iomem *pcie_data_offset;
+ 	u64 r;
+ 
++	if (amdgpu_device_skip_hw_access(adev))
++		return 0;
++
+ 	pcie_index = adev->nbio.funcs->get_pcie_index_offset(adev);
+ 	pcie_data = adev->nbio.funcs->get_pcie_data_offset(adev);
+ 	if ((reg_addr >> 32) && (adev->nbio.funcs->get_pcie_index_hi_offset))
+@@ -762,6 +771,9 @@ void amdgpu_device_indirect_wreg(struct amdgpu_device *adev, u32 reg_addr,
+ 	void __iomem *pcie_index_offset;
+ 	void __iomem *pcie_data_offset;
+ 
++	if (amdgpu_device_skip_hw_access(adev))
++		return;
++
+ 	pcie_index = adev->nbio.funcs->get_pcie_index_offset(adev);
+ 	pcie_data = adev->nbio.funcs->get_pcie_data_offset(adev);
+ 
+@@ -784,6 +796,9 @@ void amdgpu_device_indirect_wreg_ext(struct amdgpu_device *adev, u64 reg_addr,
+ 	void __iomem *pcie_index_hi_offset;
+ 	void __iomem *pcie_data_offset;
+ 
++	if (amdgpu_device_skip_hw_access(adev))
++		return;
++
+ 	pcie_index = adev->nbio.funcs->get_pcie_index_offset(adev);
+ 	pcie_data = adev->nbio.funcs->get_pcie_data_offset(adev);
+ 	if ((reg_addr >> 32) && (adev->nbio.funcs->get_pcie_index_hi_offset))
+@@ -832,6 +847,9 @@ void amdgpu_device_indirect_wreg64(struct amdgpu_device *adev, u32 reg_addr,
+ 	void __iomem *pcie_index_offset;
+ 	void __iomem *pcie_data_offset;
+ 
++	if (amdgpu_device_skip_hw_access(adev))
++		return;
++
+ 	pcie_index = adev->nbio.funcs->get_pcie_index_offset(adev);
+ 	pcie_data = adev->nbio.funcs->get_pcie_data_offset(adev);
+ 
+@@ -861,6 +879,9 @@ void amdgpu_device_indirect_wreg64_ext(struct amdgpu_device *adev, u64 reg_addr,
+ 	void __iomem *pcie_index_hi_offset;
+ 	void __iomem *pcie_data_offset;
+ 
++	if (amdgpu_device_skip_hw_access(adev))
++		return;
++
+ 	pcie_index = adev->nbio.funcs->get_pcie_index_offset(adev);
+ 	pcie_data = adev->nbio.funcs->get_pcie_data_offset(adev);
+ 	if ((reg_addr >> 32) && (adev->nbio.funcs->get_pcie_index_hi_offset))
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
+index 2f8b0be87..ab40413e3 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
+@@ -77,10 +77,12 @@
+ #include "ivsrcid/ivsrcid_vislands30.h"
+ 
+ #include <linux/backlight.h>
++#include <linux/dmi.h>
+ #include <linux/module.h>
+ #include <linux/moduleparam.h>
+ #include <linux/types.h>
+ #include <linux/pm_runtime.h>
++#include <linux/vgaarb.h>
+ #include <linux/pci.h>
+ #include <linux/power_supply.h>
+ #include <linux/firmware.h>
+@@ -617,12 +619,18 @@ static int amdgpu_dm_init(struct amdgpu_device *adev)
+ 	retrieve_dmi_info(&adev->dm);
+ 	if (adev->dm.edp0_on_dp1_quirk)
+ 		init_data.flags.support_edp0_on_dp1 = true;
++	if (adev->dm.imac5K_support)
++		init_data.flags.imac5K_support = true;
+ 
+ 	if (adev->dm.bb_from_dmub)
+ 		init_data.bb_from_dmub = adev->dm.bb_from_dmub;
+ 	else
+ 		init_data.bb_from_dmub = NULL;
+ 
++	if (amdgpu_device_has_gmux_edp(adev) &&
++	    adev->pdev != vga_default_device())
++		init_data.flags.edp_not_connected = true;
++
+ 	/* Display Core create. */
+ 	adev->dm.dc = dc_create(&init_data);
+ 
+@@ -634,7 +642,16 @@ static int amdgpu_dm_init(struct amdgpu_device *adev)
+ 		goto error;
+ 	}
+ 
+-	if (amdgpu_dc_debug_mask & DC_DISABLE_PIPE_SPLIT) {
++	/*
++	 * On the 3072x1920 panel of the MacBookPro16,1 the MPC split leaves
++	 * too few vblank lines for prefetch, so DML reports no DRAM clock
++	 * change support and UCLK stays at its top level. The macOS driver
++	 * sets DalPipeSplitPolicy to 1 on these GPUs and drives the panel
++	 * from one pipe.
++	 */
++	if ((amdgpu_dc_debug_mask & DC_DISABLE_PIPE_SPLIT) ||
++	    (adev->pdev->subsystem_vendor == PCI_VENDOR_ID_APPLE &&
++	     dmi_match(DMI_PRODUCT_NAME, "MacBookPro16,1"))) {
+ 		adev->dm.dc->debug.force_single_disp_pipe_split = false;
+ 		adev->dm.dc->debug.pipe_split_policy = MPC_SPLIT_AVOID;
+ 	}
+@@ -1925,6 +1942,11 @@ static int dm_resume(struct amdgpu_ip_block *ip_block)
+ 		dc_exit_ips_for_hw_access(dm->dc);
+ 		WARN_ON(!dc_commit_streams(dm->dc, &commit_params));
+ 
++		if (dm->dc->config.imac5K_using_5K) {
++			const u8 value = 1;
++
++			core_link_write_dpcd(dm->dc->links[0], DP_APPLE_5K_TILE_MODE, &value, 1);
++		}
+ 		dm_gpureset_commit_state(dm->cached_dc_state, dm);
+ 
+ 		dm_gpureset_toggle_interrupts(adev, dm->cached_dc_state, true);
+@@ -2545,6 +2567,15 @@ static int amdgpu_dm_initialize_drm_device(struct amdgpu_device *adev)
+ 			dm->hpd_rx_offload_wq[aconnector->base.index].aconnector =
+ 				aconnector;
+ 
++		/* Like the resume path, skip eDP detection without a sink. */
++		if (link->connector_signal == SIGNAL_TYPE_EDP &&
++		    amdgpu_device_has_gmux_edp(adev) &&
++		    !link->edp_sink_present) {
++			drm_info(adev_to_drm(adev), "Skipping detection of inactive GMUX eDP link %d\n",
++				 i);
++			continue;
++		}
++
+ 		if (!dc_link_detect_connection_type(link, &new_connection_type))
+ 			drm_err(adev_to_drm(adev), "KMS: Failed to detect connector\n");
+ 
+@@ -4639,6 +4670,27 @@ static void amdgpu_dm_commit_streams(struct drm_atomic_commit *state,
+ 	dc_exit_ips_for_hw_access(dm->dc);
+ 	WARN_ON(!dc_commit_streams(dm->dc, &params));
+ 
++	if (dm->imac5K_support) {
++		for_each_new_crtc_in_state(state, crtc, new_crtc_state, i) {
++			dm_new_crtc_state = to_dm_crtc_state(new_crtc_state);
++
++			if (!dm_new_crtc_state->stream)
++				continue;
++
++			if (dm_new_crtc_state->stream->signal != SIGNAL_TYPE_EDP)
++				continue;
++
++			if (new_crtc_state->mode.vdisplay == 2880 &&
++			    new_crtc_state->mode.hdisplay == 2560) {
++				u8 value = 1;
++
++				core_link_write_dpcd(dm->dc->links[0],
++						     DP_APPLE_5K_TILE_MODE, &value, 1);
++				dm->dc->config.imac5K_using_5K = true;
++			} else
++				dm->dc->config.imac5K_using_5K = false;
++		}
++	}
+ 	bool frl_stream_found = false;
+ 
+ 	for (i = 0; i < params.stream_count; i++) {
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h
+index edbfde9b4..5f21fbab2 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.h
+@@ -689,6 +689,13 @@ struct amdgpu_display_manager {
+ 	 */
+ 	bool edp0_on_dp1_quirk;
+ 
++	/**
++	 * @imac5K_support:
++	 *
++	 * quirk for iMac that support 5K
++	 */
++	bool imac5K_support;
++
+ 	/**
+ 	 * @dpia_aux_lock:
+ 	 *
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_backlight.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_backlight.c
+index 703d0617d..74aef0512 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_backlight.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_backlight.c
+@@ -761,6 +761,14 @@ amdgpu_dm_should_create_sysfs(struct amdgpu_dm_connector *amdgpu_dm_connector)
+ 	if (amdgpu_dm_connector->base.connector_type != DRM_MODE_CONNECTOR_eDP)
+ 		return false;
+ 
++	/*
++	 * An eDP link without a panel, like the one GMUX routes to the other
++	 * GPU, has no power to save. Writing the attribute would still send a
++	 * hotplug event that runtime resumes the GPU.
++	 */
++	if (!link->edp_sink_present)
++		return false;
++
+ 	if (link->panel_type != PANEL_TYPE_LCD && !link->panel_config.cacp.cacp_supported)
+ 		return false;
+ 
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
+index ae485a824..c59e04780 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_connector.c
+@@ -125,6 +125,14 @@ STATIC_IFN_KUNIT int dm_encoder_helper_atomic_check(struct drm_encoder *encoder,
+ 				       drm_mode_vrefresh(adjusted_mode));
+ 			dm_new_connector_state->scaling = RMX_ASPECT;
+ 		}
++
++		/* The 5K panel reports no scaling info, scale every non 5K mode to full */
++		if (aconnector->dc_link && aconnector->dc_link->dc->config.imac5K_support) {
++			if (crtc_state->mode.vdisplay != 2880)
++				dm_new_connector_state->scaling = RMX_FULL;
++			else
++				dm_new_connector_state->scaling = RMX_OFF;
++		}
+ 		return 0;
+ 	}
+ 
+@@ -3141,9 +3149,19 @@ static int amdgpu_dm_connector_get_modes(struct drm_connector *connector)
+ 	const struct drm_edid *drm_edid = amdgpu_dm_connector->drm_edid;
+ 	struct dc_link_settings *verified_link_cap = &dc_link->verified_link_cap;
+ 	const struct dc *dc = dc_link->dc;
++	struct dc_sink *sink = amdgpu_dm_connector->dc_sink;
+ 
+ 	encoder = amdgpu_dm_connector_to_encoder(connector);
+ 
++	if (dc->config.imac5K_support && sink &&
++	    sink->link->link_index == 1 && !connector->edid_blob_ptr) {
++		const struct drm_edid *kept = drm_edid_alloc(sink->dc_edid.raw_edid,
++							     sink->dc_edid.length);
++
++		drm_edid_connector_update(connector, kept);
++		drm_edid_free(kept);
++	}
++
+ 	if (!drm_edid) {
+ 		amdgpu_dm_connector->num_modes =
+ 				drm_add_modes_noedid(connector, 640, 480);
+@@ -3321,7 +3339,8 @@ void amdgpu_dm_connector_init_helper(struct amdgpu_display_manager *dm,
+ 				adev->mode_info.underscan_vborder_property,
+ 				0);
+ 
+-	if (!aconnector->mst_root)
++	/* Both 5K panel tiles must run at the same bpc, so userspace cannot set it */
++	if (!aconnector->mst_root && !(dm->imac5K_support && link_index <= 1))
+ 		drm_connector_attach_max_bpc_property(&aconnector->base, 8, 16);
+ 
+ 	aconnector->base.state->max_bpc = 16;
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_mst_types.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_mst_types.c
+index 7261317d4..301f14ca0 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_mst_types.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_mst_types.c
+@@ -24,6 +24,7 @@
+  *
+  */
+ 
++#include <linux/pm_runtime.h>
+ #include <linux/vmalloc.h>
+ #include <drm/display/drm_dp_helper.h>
+ #include <drm/display/drm_dp_mst_helper.h>
+@@ -111,6 +112,24 @@ STATIC_IFN_KUNIT ssize_t dm_dp_aux_transfer(struct drm_dp_aux *aux,
+ 	if (WARN_ON(msg->size > 16))
+ 		return -E2BIG;
+ 
++	ddc = TO_DM_AUX(aux)->ddc_service;
++	adev = ddc->ctx->driver_context;
++
++	/*
++	 * User space reaches this through the drm_dp_aux_dev character device
++	 * without a runtime PM reference. Refuse the transfer while GMUX keeps
++	 * the GPU powered off, a register access then hangs the PEG link.
++	 */
++	int pm_active = pm_runtime_get_if_active(adev->dev);
++
++	if (!pm_active)
++		return -EBUSY;
++	if (READ_ONCE(adev->gmux_off)) {
++		if (pm_active > 0)
++			pm_runtime_put_noidle(adev->dev);
++		return -EBUSY;
++	}
++
+ 	payload.address = msg->address;
+ 	payload.data = msg->buffer;
+ 	payload.length = msg->size;
+@@ -126,13 +145,14 @@ STATIC_IFN_KUNIT ssize_t dm_dp_aux_transfer(struct drm_dp_aux *aux,
+ 	result = dc_link_aux_transfer_raw(TO_DM_AUX(aux)->ddc_service, &payload,
+ 				      &operation_result);
+ 
++	if (pm_active > 0)
++		__pm_runtime_put_autosuspend(adev->dev);
++
+ 	/*
+ 	 * w/a on certain intel platform where hpd is unexpected to pull low during
+ 	 * 1st sideband message transaction by return AUX_RET_ERROR_HPD_DISCON
+ 	 * aux transaction is succuess in such case, therefore bypass the error
+ 	 */
+-	ddc = TO_DM_AUX(aux)->ddc_service;
+-	adev = ddc->ctx->driver_context;
+ 	if (adev->dm.aux_hpd_discon_quirk) {
+ 		if (msg->address == DP_SIDEBAND_MSG_DOWN_REQ_BASE &&
+ 			operation_result == AUX_RET_ERROR_HPD_DISCON) {
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_quirks.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_quirks.c
+index 259966703..a84ff90ef 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_quirks.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_quirks.c
+@@ -33,11 +33,13 @@
+ struct amdgpu_dm_quirks {
+ 	bool aux_hpd_discon;
+ 	bool support_edp0_on_dp1;
++	bool imac5K_support;
+ };
+ 
+ static struct amdgpu_dm_quirks quirk_entries = {
+ 	.aux_hpd_discon = false,
+-	.support_edp0_on_dp1 = false
++	.support_edp0_on_dp1 = false,
++	.imac5K_support = false,
+ };
+ 
+ static int edp0_on_dp1_callback(const struct dmi_system_id *id)
+@@ -52,6 +54,12 @@ static int aux_hpd_discon_callback(const struct dmi_system_id *id)
+ 	return 0;
+ }
+ 
++static int imac5K_support_callback(const struct dmi_system_id *id)
++{
++	quirk_entries.imac5K_support = true;
++	return 0;
++}
++
+ static const struct dmi_system_id dmi_quirk_table[] = {
+ 	{
+ 		.callback = aux_hpd_discon_callback,
+@@ -151,6 +159,27 @@ static const struct dmi_system_id dmi_quirk_table[] = {
+ 			DMI_MATCH(DMI_PRODUCT_NAME, "HP ProBook 465 16 inch G11 Notebook PC"),
+ 		},
+ 	},
++	{
++		.callback = imac5K_support_callback,
++		.matches = {
++			DMI_MATCH(DMI_SYS_VENDOR, "Apple Inc."),
++			DMI_MATCH(DMI_PRODUCT_NAME, "iMac20,1"),
++		},
++	},
++	{
++		.callback = imac5K_support_callback,
++		.matches = {
++			DMI_MATCH(DMI_SYS_VENDOR, "Apple Inc."),
++			DMI_MATCH(DMI_PRODUCT_NAME, "iMac20,2"),
++		},
++	},
++	{
++		.callback = imac5K_support_callback,
++		.matches = {
++			DMI_MATCH(DMI_SYS_VENDOR, "Apple Inc."),
++			DMI_MATCH(DMI_PRODUCT_NAME, "iMacPro1,1"),
++		},
++	},
+ 	{}
+ 	/* TODO: refactor this from a fixed table to a dynamic option */
+ };
+@@ -162,6 +191,7 @@ void retrieve_dmi_info(struct amdgpu_display_manager *dm)
+ 
+ 	dm->aux_hpd_discon_quirk = false;
+ 	dm->edp0_on_dp1_quirk = false;
++	dm->imac5K_support = false;
+ 
+ 	dmi_id = dmi_check_system(dmi_quirk_table);
+ 
+@@ -176,6 +206,12 @@ void retrieve_dmi_info(struct amdgpu_display_manager *dm)
+ 		dm->edp0_on_dp1_quirk = true;
+ 		drm_info(dev, "support_edp0_on_dp1 attached\n");
+ 	}
++	if (quirk_entries.imac5K_support &&
++	    !pci_is_thunderbolt_attached(dm->adev->pdev) &&
++	    !dev_is_removable(&dm->adev->pdev->dev)) {
++		dm->imac5K_support = true;
++		drm_info(dev, "imac5K_support attached\n");
++	}
+ }
+ EXPORT_IF_KUNIT(retrieve_dmi_info);
+ 
+diff --git a/drivers/gpu/drm/amd/display/dc/core/dc_resource.c b/drivers/gpu/drm/amd/display/dc/core/dc_resource.c
+index 7fc0facc7..ac104629c 100644
+--- a/drivers/gpu/drm/amd/display/dc/core/dc_resource.c
++++ b/drivers/gpu/drm/amd/display/dc/core/dc_resource.c
+@@ -689,6 +689,16 @@ bool resource_are_streams_timing_synchronizable(
+ 	struct dc_stream_state *stream1,
+ 	struct dc_stream_state *stream2)
+ {
++
++	if (stream1->ctx->dc->config.imac5K_support &&
++		((stream1->signal == SIGNAL_TYPE_EDP &&
++		  stream2->signal == SIGNAL_TYPE_DISPLAY_PORT &&
++		stream2->link->link_index == 1) ||
++		(stream2->signal == SIGNAL_TYPE_EDP &&
++		 stream1->signal == SIGNAL_TYPE_DISPLAY_PORT &&
++		stream1->link->link_index == 1)))
++		return true;
++
+ 	if (stream1->timing.h_total != stream2->timing.h_total)
+ 		return false;
+ 
+diff --git a/drivers/gpu/drm/amd/display/dc/dc.h b/drivers/gpu/drm/amd/display/dc/dc.h
+index 871063f80..022707594 100644
+--- a/drivers/gpu/drm/amd/display/dc/dc.h
++++ b/drivers/gpu/drm/amd/display/dc/dc.h
+@@ -631,6 +631,8 @@ struct dc_config {
+ 	struct spl_sharpness_range dcn_sharpness_range;
+ 	struct spl_sharpness_range dcn_override_sharpness_range;
+ 	bool no_native422_support;
++	bool imac5K_support;
++	bool imac5K_using_5K;
+ };
+ 
+ enum visual_confirm {
+diff --git a/drivers/gpu/drm/amd/display/dc/dc_dp_types.h b/drivers/gpu/drm/amd/display/dc/dc_dp_types.h
+index d0ba9ad67..04185fc85 100644
+--- a/drivers/gpu/drm/amd/display/dc/dc_dp_types.h
++++ b/drivers/gpu/drm/amd/display/dc/dc_dp_types.h
+@@ -1509,6 +1509,8 @@ struct dp_trace {
+ /* TODO - This is a temporary location for any new DPCD definitions.
+  * We should move these to drm_dp header.
+  */
++/* Apple 5K iMac TCON, 1 drives the panel as two tiles */
++#define DP_APPLE_5K_TILE_MODE				0x4F1
+ #ifndef DP_LINK_SQUARE_PATTERN
+ #define DP_LINK_SQUARE_PATTERN				0x10F
+ #endif
+diff --git a/drivers/gpu/drm/amd/display/dc/hwss/dce110/dce110_hwseq.c b/drivers/gpu/drm/amd/display/dc/hwss/dce110/dce110_hwseq.c
+index f593aae34..95fbbbdc6 100644
+--- a/drivers/gpu/drm/amd/display/dc/hwss/dce110/dce110_hwseq.c
++++ b/drivers/gpu/drm/amd/display/dc/hwss/dce110/dce110_hwseq.c
+@@ -2656,7 +2656,8 @@ enum dc_status dce110_apply_ctx_to_hw(
+ 	struct dce_hwseq *hws = dc->hwseq;
+ 	struct dc_bios *dcb = dc->ctx->dc_bios;
+ 	enum dc_status status;
+-	unsigned int i;
++	unsigned int i, n, enable_order[MAX_PIPES];
++	int primary = -1, companion = -1;
+ 	bool was_hpo_acquired = resource_is_hpo_acquired(dc->current_state);
+ 	bool is_hpo_acquired = resource_is_hpo_acquired(context);
+ 
+@@ -2664,6 +2665,32 @@ enum dc_status dce110_apply_ctx_to_hw(
+ 	if (dc->config.use_pipe_ctx_sync_logic)
+ 		reset_syncd_pipes_from_disabled_pipes(dc, context);
+ 
++	for (i = 0; i < dc->res_pool->pipe_count; i++) {
++		struct pipe_ctx *pipe = &context->res_ctx.pipe_ctx[i];
++
++		enable_order[i] = i;
++		if (!dc->config.imac5K_support || !pipe->stream ||
++		    pipe->top_pipe || pipe->prev_odm_pipe)
++			continue;
++		if (pipe->stream->link->link_index == 0)
++			primary = i;
++		else if (pipe->stream->link->link_index == 1)
++			companion = i;
++	}
++	if (companion >= 0 && primary > companion) {
++		enable_order[companion] = primary;
++		enable_order[primary] = companion;
++	}
++
++	if (primary >= 0 && companion >= 0) {
++		struct pipe_ctx *old = &dc->current_state->res_ctx.pipe_ctx[primary];
++		struct dc_link *right = context->res_ctx.pipe_ctx[companion].stream->link;
++
++		if (!old->stream ||
++		    pipe_need_reprogram(old, &context->res_ctx.pipe_ctx[primary]))
++			right->link_state_valid = false;
++	}
++
+ 	/* Reset old context */
+ 	/* look up the targets that have been removed since last commit */
+ 	hws->funcs.reset_hw_ctx_wrap(dc, context);
+@@ -2705,10 +2732,12 @@ enum dc_status dce110_apply_ctx_to_hw(
+ 		dc->hwseq->funcs.setup_hpo_hw_control(dc->hwseq, is_hpo_acquired);
+ 	}
+ 
+-	for (i = 0; i < dc->res_pool->pipe_count; i++) {
++	for (n = 0; n < dc->res_pool->pipe_count; n++) {
+ 		struct pipe_ctx *pipe_ctx_old =
+-					&dc->current_state->res_ctx.pipe_ctx[i];
+-		struct pipe_ctx *pipe_ctx = &context->res_ctx.pipe_ctx[i];
++			&dc->current_state->res_ctx.pipe_ctx[enable_order[n]];
++		struct pipe_ctx *pipe_ctx = &context->res_ctx.pipe_ctx[enable_order[n]];
++
++		i = enable_order[n];
+ 
+ 		if (pipe_ctx->stream == NULL)
+ 			continue;
+diff --git a/drivers/gpu/drm/amd/display/dc/link/link_detection.c b/drivers/gpu/drm/amd/display/dc/link/link_detection.c
+index 138419757..d6b2d9db6 100644
+--- a/drivers/gpu/drm/amd/display/dc/link/link_detection.c
++++ b/drivers/gpu/drm/amd/display/dc/link/link_detection.c
+@@ -1203,7 +1203,11 @@ static bool detect_link_and_local_sink(struct dc_link *link,
+ 				if (!link->dpcd_caps.set_power_state_capable_edp)
+ 					link->wa_flags.dp_keep_receiver_powered = true;
+ 			}
++			if (dc->config.imac5K_support) {
++				const uint8_t val = 1;
+ 
++				core_link_write_dpcd(link, DP_APPLE_5K_TILE_MODE, &val, 1);
++			}
+ 			sink_caps.transaction_type = DDC_TRANSACTION_TYPE_I2C_OVER_AUX;
+ 			sink_caps.signal = SIGNAL_TYPE_EDP;
+ 			break;
+@@ -1630,6 +1634,15 @@ bool link_detect(struct dc_link *link, enum dc_detect_reason reason)
+ 	bool is_delegated_to_mst_top_mgr = false;
+ 	enum dc_connection_type pre_link_type = link->type;
+ 
++	if (link->local_sink &&
++			link->dc->config.imac5K_support &&
++			link->local_sink->link->link_index == 1)
++		return false;
++
++	if (reason == DETECT_REASON_BOOT && link->dc->config.imac5K_support &&
++	    link->link_index == 1)
++		msleep(100);
++
+ 	is_local_sink_detect_success = detect_link_and_local_sink(link, reason);
+ 
+ 	if (is_local_sink_detect_success && link->local_sink) {
+diff --git a/drivers/gpu/drm/amd/display/dc/link/link_dpms.c b/drivers/gpu/drm/amd/display/dc/link/link_dpms.c
+index 25ec3d38a..eb2e3c55b 100644
+--- a/drivers/gpu/drm/amd/display/dc/link/link_dpms.c
++++ b/drivers/gpu/drm/amd/display/dc/link/link_dpms.c
+@@ -2073,6 +2073,9 @@ static enum dc_status enable_link_dp(struct dc_state *state,
+ 			!link->dc->config.enable_dpia_pre_training)
+ 		do_fallback = true;
+ 
++	if (link->dc->config.imac5K_support && link->link_index == 1)
++		msleep(100);
++
+ 	/*
+ 	 * Temporary w/a to get DP2.0 link rates to work with SST.
+ 	 * TODO DP2.0 - Workaround: Remove w/a if and when the issue is resolved.
+diff --git a/drivers/gpu/drm/amd/display/dc/link/protocols/link_dp_phy.c b/drivers/gpu/drm/amd/display/dc/link/protocols/link_dp_phy.c
+index 49521ac4b..e7ce8e903 100644
+--- a/drivers/gpu/drm/amd/display/dc/link/protocols/link_dp_phy.c
++++ b/drivers/gpu/drm/amd/display/dc/link/protocols/link_dp_phy.c
+@@ -53,6 +53,11 @@ void dpcd_write_rx_power_ctrl(struct dc_link *link, bool on)
+ 	core_link_write_dpcd(link, DP_SET_POWER, &state,
+ 						 sizeof(state));
+ 
++	if (on && link->dc->config.imac5K_support &&
++	    link->connector_signal == SIGNAL_TYPE_EDP) {
++		state = 1;
++		core_link_write_dpcd(link, DP_APPLE_5K_TILE_MODE, &state, sizeof(state));
++	}
+ }
+ 
+ void dp_enable_link_phy(
+diff --git a/drivers/gpu/drm/amd/display/dc/link/protocols/link_dp_training.c b/drivers/gpu/drm/amd/display/dc/link/protocols/link_dp_training.c
+index 04eedec8a..e9e836d47 100644
+--- a/drivers/gpu/drm/amd/display/dc/link/protocols/link_dp_training.c
++++ b/drivers/gpu/drm/amd/display/dc/link/protocols/link_dp_training.c
+@@ -1530,8 +1530,16 @@ static enum link_training_result dp_transition_to_video_idle(
+ 		 */
+ 		if (link->connector_signal != SIGNAL_TYPE_EDP && status == LINK_TRAINING_SUCCESS) {
+ 			msleep(5);
+-			if (!link->skip_fallback_on_link_loss)
++			if (link->dc->config.imac5K_support && link->link_index == 1) {
++				/* The 5K tile link only has to answer AUX */
++				uint8_t lanes;
++
++				if (core_link_read_dpcd(link, DP_LANE0_1_STATUS,
++							&lanes, 1) != DC_OK)
++					status = LINK_TRAINING_LINK_LOSS;
++			} else if (!link->skip_fallback_on_link_loss) {
+ 				status = dp_check_link_loss_status(link, lt_settings);
++			}
+ 		}
+ 		return status;
+ 	}
+diff --git a/drivers/gpu/drm/amd/pm/amdgpu_dpm.c b/drivers/gpu/drm/amd/pm/amdgpu_dpm.c
+index 5615af97a..f558e30ae 100644
+--- a/drivers/gpu/drm/amd/pm/amdgpu_dpm.c
++++ b/drivers/gpu/drm/amd/pm/amdgpu_dpm.c
+@@ -31,6 +31,7 @@
+ #include "amdgpu_display.h"
+ #include "hwmgr.h"
+ #include <linux/power_supply.h>
++#include <linux/pm_runtime.h>
+ #include "amdgpu_smu.h"
+ 
+ #define amdgpu_dpm_notify_ac_dc(adev) \
+@@ -498,21 +499,35 @@ int amdgpu_dpm_smu_i2c_bus_access(struct amdgpu_device *adev,
+ 
+ void amdgpu_pm_acpi_event_handler(struct amdgpu_device *adev)
+ {
++	int active;
++
+ 	if (adev->pm.dpm_enabled) {
++		/*
++		 * The ACPI notifier holds no runtime PM reference. Only record
++		 * the power source while the GPU is not active, the resume path
++		 * applies adev->pm.ac_power when it sets the power state again.
++		 */
++		active = pm_runtime_get_if_active(adev->dev);
++
+ 		mutex_lock(&adev->pm.mutex);
+ 		if (power_supply_is_system_supplied() > 0)
+ 			adev->pm.ac_power = true;
+ 		else
+ 			adev->pm.ac_power = false;
+ 
+-		if (adev->powerplay.pp_funcs &&
+-		    adev->powerplay.pp_funcs->notify_ac_dc)
+-			amdgpu_dpm_notify_ac_dc(adev);
++		if (active) {
++			if (adev->powerplay.pp_funcs &&
++			    adev->powerplay.pp_funcs->notify_ac_dc)
++				amdgpu_dpm_notify_ac_dc(adev);
+ 
+-		if (is_support_sw_smu(adev))
+-			smu_set_ac_dc(adev->powerplay.pp_handle, true);
++			if (is_support_sw_smu(adev))
++				smu_set_ac_dc(adev->powerplay.pp_handle, true);
++		}
+ 
+ 		mutex_unlock(&adev->pm.mutex);
++
++		if (active > 0)
++			pm_runtime_put_autosuspend(adev->dev);
+ 	}
+ }
+ 
+diff --git a/drivers/gpu/drm/amd/pm/inc/amdgpu_dpm.h b/drivers/gpu/drm/amd/pm/inc/amdgpu_dpm.h
+index 3016f0d19..2944e59eb 100644
+--- a/drivers/gpu/drm/amd/pm/inc/amdgpu_dpm.h
++++ b/drivers/gpu/drm/amd/pm/inc/amdgpu_dpm.h
+@@ -48,6 +48,7 @@ enum amdgpu_int_thermal_type {
+ enum amdgpu_runpm_mode {
+ 	AMDGPU_RUNPM_NONE,
+ 	AMDGPU_RUNPM_PX,
++	AMDGPU_RUNPM_GMUX,
+ 	AMDGPU_RUNPM_BOCO,
+ 	AMDGPU_RUNPM_BACO,
+ 	AMDGPU_RUNPM_BAMACO,
+diff --git a/drivers/gpu/drm/amd/pm/swsmu/smu11/navi10_ppt.c b/drivers/gpu/drm/amd/pm/swsmu/smu11/navi10_ppt.c
+index f8ca5eb9a..6c9cefc58 100644
+--- a/drivers/gpu/drm/amd/pm/swsmu/smu11/navi10_ppt.c
++++ b/drivers/gpu/drm/amd/pm/swsmu/smu11/navi10_ppt.c
+@@ -470,6 +470,60 @@ static int navi10_store_powerplay_table(struct smu_context *smu)
+ 	return 0;
+ }
+ 
++static bool navi14_needs_trained_uclk(struct amdgpu_device *adev)
++{
++	struct pci_dev *pdev = adev->pdev;
++
++	return pdev->vendor == PCI_VENDOR_ID_ATI &&
++		pdev->device == 0x7340 &&
++		pdev->subsystem_vendor == PCI_VENDOR_ID_APPLE &&
++		(pdev->subsystem_device == 0x020f ||
++		 pdev->subsystem_device == 0x0210);
++}
++
++/*
++ * The pptable of these boards lists other UCLK levels than the VBIOS trained
++ * the UMC p-state sets at, and the SMU hangs switching into such a level.
++ */
++static void navi14_use_trained_uclk_levels(struct smu_context *smu)
++{
++	struct amdgpu_device *adev = smu->adev;
++	PPTable_t *pptable = smu->smu_table.driver_pptable;
++	struct atom_umc_info_v3_3 *umc_info;
++	uint16_t trained[NUM_UCLK_DPM_LEVELS];
++	uint16_t size;
++	uint8_t frev, crev;
++	int index, i;
++
++	if (!navi14_needs_trained_uclk(adev) ||
++	    pptable->DpmDescriptor[PPCLK_UCLK].NumDiscreteLevels != NUM_UCLK_DPM_LEVELS)
++		return;
++
++	index = get_index_into_master_table(atom_master_list_of_data_tables_v2_1,
++					    umc_info);
++	if (amdgpu_atombios_get_data_table(adev, index, &size, &frev, &crev,
++					   (uint8_t **)&umc_info) ||
++	    frev != 3 || crev != 3 || size < sizeof(*umc_info))
++		return;
++
++	for (i = 0; i < NUM_UCLK_DPM_LEVELS; i++) {
++		trained[i] = le32_to_cpu(umc_info->pstate_uclk_10khz[MAX_UCLK_DPM_LEVEL - i]) / 100;
++		if (!trained[i] || (i && trained[i] <= trained[i - 1]))
++			return;
++	}
++
++	for (i = 0; i < NUM_UCLK_DPM_LEVELS; i++) {
++		if (pptable->FreqTableUclk[i] == trained[i])
++			continue;
++		dev_info(adev->dev, "UCLK level %d: %u MHz -> %u MHz, as trained by the VBIOS\n",
++			 i, pptable->FreqTableUclk[i], trained[i]);
++		pptable->FreqTableUclk[i] = trained[i];
++	}
++
++	pptable->DcModeMaxFreq[PPCLK_UCLK] = min(pptable->DcModeMaxFreq[PPCLK_UCLK],
++						 trained[MAX_UCLK_DPM_LEVEL]);
++}
++
+ static int navi10_setup_pptable(struct smu_context *smu)
+ {
+ 	int ret = 0;
+@@ -482,6 +536,8 @@ static int navi10_setup_pptable(struct smu_context *smu)
+ 	if (ret)
+ 		return ret;
+ 
++	navi14_use_trained_uclk_levels(smu);
++
+ 	ret = navi10_append_powerplay_table(smu);
+ 	if (ret)
+ 		return ret;
+@@ -2151,6 +2207,7 @@ static int navi10_init_ppt_limits(struct smu_context *smu)
+ 	struct smu_11_0_powerplay_table *powerplay_table =
+ 		(struct smu_11_0_powerplay_table *)smu->smu_table.power_play_table;
+ 	struct smu_11_0_overdrive_table *od_settings = smu->od_settings;
++	struct pci_dev *pdev = smu->adev->pdev;
+ 	PPTable_t *pptable = smu->smu_table.driver_pptable;
+ 	uint32_t default_limit[SMU_POWER_SOURCE_COUNT];
+ 	uint32_t od_percent_upper = 0, od_percent_lower = 0;
+@@ -2176,6 +2233,16 @@ static int navi10_init_ppt_limits(struct smu_context *smu)
+ 			SMU_11_0_ODSETTING_POWERPERCENTAGE]);
+ 	}
+ 
++	if (!od_percent_lower && pdev->subsystem_vendor == PCI_VENDOR_ID_APPLE) {
++		/* The 60% value is from macOS kexts themselves, but we use 90%
++		 * for non mobile macs like iMacs, so we get the maximum performance
++		 * for both */
++		if (pdev->subsystem_device == 0x218 || pdev->subsystem_device == 0x219)
++			od_percent_lower = 90;
++		else
++			od_percent_lower = 60;
++	}
++
+ 	for (i = SMU_POWER_SOURCE_AC; i < SMU_POWER_SOURCE_COUNT; i++) {
+ 		smu->ppt_limits.range[i][SMU_PPT_LIMIT_PPT0].default_value =
+ 			default_limit[i];
+diff --git a/drivers/gpu/drm/i915/display/intel_backlight.c b/drivers/gpu/drm/i915/display/intel_backlight.c
+index b128896cb..fddd2292e 100644
+--- a/drivers/gpu/drm/i915/display/intel_backlight.c
++++ b/drivers/gpu/drm/i915/display/intel_backlight.c
+@@ -793,6 +793,35 @@ static void __intel_backlight_enable(const struct intel_crtc_state *crtc_state,
+ 		panel->backlight.device->props.power = BACKLIGHT_POWER_ON;
+ }
+ 
++#if IS_ENABLED(CONFIG_BACKLIGHT_CLASS_DEVICE)
++/*
++ * The gmux of dual GPU T2 MacBook Pros falls back to its default brightness
++ * whenever the panel is powered off and raises no interrupt for it. Its
++ * backlight device still holds the level userspace set, so apply that level
++ * again once the panel is back on.
++ */
++static void intel_backlight_restore_gmux(struct intel_display *display)
++{
++	struct backlight_device *bd;
++
++	if (!intel_has_quirk(display, QUIRK_GMUX_RESETS_BRIGHTNESS))
++		return;
++
++	bd = backlight_device_get_by_name("gmux_backlight");
++	if (!bd)
++		return;
++
++	drm_dbg_kms(display->drm, "restoring gmux brightness %d\n",
++		    bd->props.brightness);
++	backlight_update_status(bd);
++	put_device(&bd->dev);
++}
++#else
++static void intel_backlight_restore_gmux(struct intel_display *display)
++{
++}
++#endif
++
+ void intel_backlight_enable(const struct intel_crtc_state *crtc_state,
+ 			    const struct drm_connector_state *conn_state)
+ {
+@@ -811,6 +840,8 @@ void intel_backlight_enable(const struct intel_crtc_state *crtc_state,
+ 	__intel_backlight_enable(crtc_state, conn_state);
+ 
+ 	mutex_unlock(&display->backlight.lock);
++
++	intel_backlight_restore_gmux(display);
+ }
+ 
+ #if IS_ENABLED(CONFIG_BACKLIGHT_CLASS_DEVICE)
+diff --git a/drivers/gpu/drm/i915/display/intel_ddi.c b/drivers/gpu/drm/i915/display/intel_ddi.c
+index 8de6e13cf..e53eee15b 100644
+--- a/drivers/gpu/drm/i915/display/intel_ddi.c
++++ b/drivers/gpu/drm/i915/display/intel_ddi.c
+@@ -4970,6 +4970,9 @@ static bool intel_ddi_a_force_4_lanes(struct intel_digital_port *dig_port)
+ 	if (dig_port->ddi_a_4_lanes)
+ 		return false;
+ 
++	if (intel_has_quirk(display, QUIRK_DDI_A_FORCE_4_LANES))
++		return true;
++
+ 	/* Broxton/Geminilake: Bspec says that DDI_A_4_LANES is the only
+ 	 *                     supported configuration
+ 	 */
+diff --git a/drivers/gpu/drm/i915/display/intel_fbdev.c b/drivers/gpu/drm/i915/display/intel_fbdev.c
+index db0e36dd8..9734e7ae1 100644
+--- a/drivers/gpu/drm/i915/display/intel_fbdev.c
++++ b/drivers/gpu/drm/i915/display/intel_fbdev.c
+@@ -36,6 +36,7 @@
+ #include <linux/sysrq.h>
+ #include <linux/tty.h>
+ #include <linux/vga_switcheroo.h>
++#include <linux/platform_data/x86/apple.h>
+ 
+ #include <drm/clients/drm_client_setup.h>
+ #include <drm/intel/display_parent_interface.h>
+@@ -271,9 +272,9 @@ static bool bios_fb_ok(const struct intel_framebuffer *fb,
+ 	int depth = fb->base.format->depth;
+ 	int bpp = fb->base.format->cpp[0] * 8;
+ 
+-	if (sizes->fb_width > width || sizes->fb_height > height) {
++	if (x86_apple_machine ? (sizes->fb_width != width || sizes->fb_height != height) : (sizes->fb_width > width || sizes->fb_height > height)) {
+ 		drm_dbg_kms(display->drm,
+-			    "BIOS fb too small (%dx%d), we require (%dx%d), releasing it\n",
++			    "BIOS fb dimensions invalid (%dx%d), we require (%dx%d), releasing it\n",
+ 			    width, height, sizes->fb_width, sizes->fb_height);
+ 		return false;
+ 	}
+diff --git a/drivers/gpu/drm/i915/display/intel_quirks.c b/drivers/gpu/drm/i915/display/intel_quirks.c
+index b8468aca5..2b87cb4ec 100644
+--- a/drivers/gpu/drm/i915/display/intel_quirks.c
++++ b/drivers/gpu/drm/i915/display/intel_quirks.c
+@@ -66,6 +66,12 @@ static void quirk_increase_ddi_disabled_time(struct intel_display *display)
+ 	drm_info(display->drm, "Applying Increase DDI Disabled quirk\n");
+ }
+ 
++static void quirk_ddi_a_force_4_lanes(struct intel_display *display)
++{
++	intel_set_quirk(display, QUIRK_DDI_A_FORCE_4_LANES);
++	drm_info(display->drm, "Applying DDI A Forced 4 Lanes quirk\n");
++}
++
+ static void quirk_no_pps_backlight_power_hook(struct intel_display *display)
+ {
+ 	intel_set_quirk(display, QUIRK_NO_PPS_BACKLIGHT_POWER_HOOK);
+@@ -117,6 +123,13 @@ static void quirk_disable_psr2(struct intel_display *display)
+ 	drm_info(display->drm, "PSR2 support not currently available for this setup, applying disable PSR2 quirk\n");
+ }
+ 
++/* The gmux of dual GPU T2 MacBook Pros resets the brightness on panel power off */
++static void quirk_gmux_resets_brightness(struct intel_display *display)
++{
++	intel_set_quirk(display, QUIRK_GMUX_RESETS_BRIGHTNESS);
++	drm_info(display->drm, "Applying gmux brightness restore quirk\n");
++}
++
+ static void quirk_enable_dpcd_backlight(struct intel_dp *intel_dp)
+ {
+ 	struct intel_display *display = to_intel_display(intel_dp);
+@@ -213,6 +226,36 @@ static const struct intel_dmi_quirk intel_dmi_quirks[] = {
+ 		},
+ 		.hook = quirk_no_pps_backlight_power_hook,
+ 	},
++	{
++		.dmi_id_list = &(const struct dmi_system_id[]) {
++			{
++				.ident = "MacBookPro15,1",
++				.matches = {DMI_EXACT_MATCH(DMI_SYS_VENDOR, "Apple Inc."),
++					    DMI_EXACT_MATCH(DMI_PRODUCT_NAME, "MacBookPro15,1"),
++				},
++			},
++			{
++				.ident = "MacBookPro15,3",
++				.matches = {DMI_EXACT_MATCH(DMI_SYS_VENDOR, "Apple Inc."),
++					    DMI_EXACT_MATCH(DMI_PRODUCT_NAME, "MacBookPro15,3"),
++				},
++			},
++			{
++				.ident = "MacBookPro16,1",
++				.matches = {DMI_EXACT_MATCH(DMI_SYS_VENDOR, "Apple Inc."),
++					    DMI_EXACT_MATCH(DMI_PRODUCT_NAME, "MacBookPro16,1"),
++				},
++			},
++			{
++				.ident = "MacBookPro16,4",
++				.matches = {DMI_EXACT_MATCH(DMI_SYS_VENDOR, "Apple Inc."),
++					    DMI_EXACT_MATCH(DMI_PRODUCT_NAME, "MacBookPro16,4"),
++				},
++			},
++			{ }
++		},
++		.hook = quirk_gmux_resets_brightness,
++	},
+ };
+ 
+ static struct intel_quirk intel_quirks[] = {
+@@ -302,6 +345,12 @@ static struct intel_quirk intel_quirks[] = {
+ 
+ 	/* HP OmniBook Ultra 14 */
+ 	{ DEVICE_ID_ANY, 0x103c, 0x8eb4, quirk_disable_psr2 },
++
++	/* Apple MacBookPro15,1 */
++	{ 0x3e9b, 0x106b, 0x0176, quirk_ddi_a_force_4_lanes },
++
++	/* Apple MacBookPro16,1 */
++	{ 0x3e9b, 0x106b, 0x019c, quirk_ddi_a_force_4_lanes },
+ };
+ 
+ static const struct intel_dpcd_quirk intel_dpcd_quirks[] = {
+diff --git a/drivers/gpu/drm/i915/display/intel_quirks.h b/drivers/gpu/drm/i915/display/intel_quirks.h
+index e60316bbc..d28624887 100644
+--- a/drivers/gpu/drm/i915/display/intel_quirks.h
++++ b/drivers/gpu/drm/i915/display/intel_quirks.h
+@@ -26,6 +26,8 @@ enum intel_quirk_id {
+ 	QUIRK_ENABLE_DPCD_BACKLIGHT,
+ 	QUIRK_PANEL_REPLAY_EXIT_ON_FLUSH,
+ 	QUIRK_DISABLE_PSR,
++	QUIRK_DDI_A_FORCE_4_LANES,
++	QUIRK_GMUX_RESETS_BRIGHTNESS,
+ };
+ 
+ void intel_init_quirks(struct intel_display *display);
+diff --git a/drivers/gpu/vga/vga_switcheroo.c b/drivers/gpu/vga/vga_switcheroo.c
+index 22cf52b78..fb0b0deba 100644
+--- a/drivers/gpu/vga/vga_switcheroo.c
++++ b/drivers/gpu/vga/vga_switcheroo.c
+@@ -36,6 +36,7 @@
+ #include <linux/fs.h>
+ #include <linux/module.h>
+ #include <linux/pci.h>
++#include <linux/platform_data/x86/apple.h>
+ #include <linux/pm_domain.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/seq_file.h>
+@@ -436,12 +437,8 @@ find_active_client(struct list_head *head)
+ bool vga_switcheroo_client_probe_defer(struct pci_dev *pdev)
+ {
+ 	if (pci_is_display(pdev)) {
+-		/*
+-		 * apple-gmux is needed on pre-retina MacBook Pro
+-		 * to probe the panel if pdev is the inactive GPU.
+-		 */
+-		if (apple_gmux_present() && pdev != vga_default_device() &&
+-		    !vgasr_priv.handler_flags)
++		if (apple_gmux_present() && !vgasr_priv.handler_flags &&
++		    (pdev != vga_default_device() || has_apple_t2_chip))
+ 			return true;
+ 	}
+ 
+diff --git a/drivers/pci/vgaarb.c b/drivers/pci/vgaarb.c
+index 3de05aee7..c4b0a86df 100644
+--- a/drivers/pci/vgaarb.c
++++ b/drivers/pci/vgaarb.c
+@@ -143,6 +143,7 @@ void vga_set_default_device(struct pci_dev *pdev)
+ 	pci_dev_put(vga_default);
+ 	vga_default = pci_dev_get(pdev);
+ }
++EXPORT_SYMBOL_GPL(vga_set_default_device);
+ 
+ /**
+  * vga_remove_vgacon - deactivate VGA console
+diff --git a/drivers/platform/x86/apple-gmux.c b/drivers/platform/x86/apple-gmux.c
+index 9c728ac4e..ee96a2645 100644
+--- a/drivers/platform/x86/apple-gmux.c
++++ b/drivers/platform/x86/apple-gmux.c
+@@ -6,6 +6,7 @@
+  *  Copyright (C) 2010-2012 Andreas Heider <andreas@meetr.de>
+  *  Copyright (C) 2015 Lukas Wunner <lukas@wunner.de>
+  *  Copyright (C) 2023 Orlando Chamberlain <orlandoch.dev@gmail.com>
++ *  Copyright (C) 2026 André Eikmeyer <andre.eikmeyer@kait2en.org> (KAIT2EN changes)
+  */
+ 
+ #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+@@ -17,11 +18,17 @@
+ #include <linux/acpi.h>
+ #include <linux/pnp.h>
+ #include <linux/apple-gmux.h>
++#include <linux/platform_data/x86/apple.h>
+ #include <linux/slab.h>
+ #include <linux/delay.h>
++#include <linux/ktime.h>
++#include <linux/dmi.h>
+ #include <linux/pci.h>
+ #include <linux/vga_switcheroo.h>
++#include <linux/vgaarb.h>
+ #include <linux/debugfs.h>
++#include <linux/efi.h>
++#include <linux/pm_runtime.h>
+ #include <acpi/video.h>
+ #include <asm/io.h>
+ 
+@@ -68,6 +75,16 @@ struct apple_gmux_data {
+ 	/* switcheroo data */
+ 	acpi_handle dhandle;
+ 	int gpe;
++	bool gpe_enabled;
++	/*
++	 * Serializes complete power transitions including the wait for the gmux
++	 * power interrupt, like the AGC command gate that sleeps on it.
++	 */
++	struct mutex transition_lock;
++	/* Serializes power sequences and interrupt handling like the AGC workloop. */
++	struct mutex power_lock;
++	struct work_struct interrupt_work;
++	bool external_state;
+ 	bool external_switchable;
+ 	enum vga_switcheroo_client_id switch_state_display;
+ 	enum vga_switcheroo_client_id switch_state_ddc;
+@@ -78,10 +95,412 @@ struct apple_gmux_data {
+ 	/* debugfs data */
+ 	u8 selected_port;
+ 	struct dentry *debug_dentry;
++
++	struct pci_dev *discrete_pdev;
++	bool use_pwrd_power_sequence;
++	u32 gpu_bar0;
++	u32 hda_bar0;
++	ktime_t dgpu_off_time;
+ };
+ 
+ static struct apple_gmux_data *apple_gmux_data;
+ 
++/*
++ * MacBookPro15,1, 16,1 and 16,4 use the PWRD path: PWRD(0) on
++ * power-up and PWRD(1) on power-down. The GPU, its HDA function and the
++ * bridges above them lose config space when the rails drop, so their state
++ * is saved before and restored after.
++ *
++ * On power-up it writes no gmux port: PWRD(0) calls PUPD(1), which writes
++ * GMUX_PORT_DISCRETE_POWER 3 through the gmux mailbox itself.
++ *
++ * The bridge array holds 6 entries and ends at the first empty slot, so
++ * walk to the root port.
++ */
++#define GMUX_DGPU_MAX_BRIDGES 6
++
++/* Minimum time the dGPU stays off on these models. */
++#define GMUX_DGPU_MIN_OFF_MS 200
++/* Config space wait after power-up. */
++#define GMUX_DGPU_CFG_WAIT_MS 180
++
++static int gmux_call_pwrd(struct apple_gmux_data *gmux_data, bool power_down)
++{
++	acpi_handle handle = ACPI_HANDLE(&gmux_data->discrete_pdev->dev);
++	union acpi_object arg = {
++		.integer = { .type = ACPI_TYPE_INTEGER, .value = power_down },
++	};
++	struct acpi_object_list args = { 1, &arg };
++	unsigned long long result;
++	acpi_status status;
++
++	if (!handle)
++		return -ENODEV;
++
++	/* PWRD uses the gmux mailbox itself, like every port access here. */
++	mutex_lock(&gmux_data->index_lock);
++	status = acpi_evaluate_integer(handle, "PWRD", &args, &result);
++	mutex_unlock(&gmux_data->index_lock);
++	if (ACPI_FAILURE(status)) {
++		dev_err(&gmux_data->discrete_pdev->dev,
++			"failed to evaluate PWRD(%u): %s\n", power_down,
++			acpi_format_exception(status));
++		return -EIO;
++	}
++
++	/*
++	 * PWRD(0) returns 1 when the PEG link did not finish training within
++	 * 500 ms or did not come up at the expected width. Keep going, the
++	 * config space wait in the restore catches a GPU that is not there.
++	 */
++	if (result)
++		dev_warn(&gmux_data->discrete_pdev->dev,
++			 "PWRD(%u) returned %llu, link did not train\n",
++			 power_down, result);
++
++	return 0;
++}
++
++static int gmux_collect_bridges(struct apple_gmux_data *gmux_data,
++				struct pci_dev *bridges[GMUX_DGPU_MAX_BRIDGES])
++{
++	struct pci_dev *bridge = gmux_data->discrete_pdev;
++	int count = 0;
++
++	while (count < GMUX_DGPU_MAX_BRIDGES) {
++		bridge = pci_upstream_bridge(bridge);
++		if (!bridge)
++			break;
++		bridges[count++] = bridge;
++	}
++
++	return count;
++}
++
++/*
++ * PWRD cuts the rail below the root port, which takes the switch ports above
++ * the GPU with it. Tell the PCI core, so it leaves their config space alone
++ * while they are off, as it does for any bridge in D3cold.
++ */
++static void gmux_set_bridges_state(struct apple_gmux_data *gmux_data,
++				   pci_power_t state)
++{
++	struct pci_dev *bridges[GMUX_DGPU_MAX_BRIDGES];
++	int count = gmux_collect_bridges(gmux_data, bridges);
++	int i;
++
++	for (i = 0; i < count; i++)
++		if (pci_pcie_type(bridges[i]) != PCI_EXP_TYPE_ROOT_PORT)
++			bridges[i]->current_state = state;
++}
++
++/*
++ * A config access to a bridge that PWRD turned off makes the CPU raise
++ * CATERR. Keep the PCIe port driver off every bridge above the Navi 14 and
++ * drop config accesses to those bridges while they are in D3cold. The PCI
++ * core cannot be told either from a module, so take them away from pcieport
++ * with a driver override and wrap the config ops of the buses they sit on.
++ */
++struct gmux_quirk_bus {
++	struct pci_bus *bus;
++	struct pci_ops *ops;
++};
++
++static struct pci_dev *gmux_quirk_bridges[GMUX_DGPU_MAX_BRIDGES];
++static int gmux_quirk_bridge_count;
++static struct gmux_quirk_bus gmux_quirk_buses[GMUX_DGPU_MAX_BRIDGES];
++static int gmux_quirk_bus_count;
++
++static struct pci_ops *gmux_quirk_orig_ops(struct pci_bus *bus)
++{
++	int i;
++
++	for (i = 0; i < gmux_quirk_bus_count; i++)
++		if (gmux_quirk_buses[i].bus == bus)
++			return gmux_quirk_buses[i].ops;
++
++	return NULL;
++}
++
++static bool gmux_quirk_ignore_access(struct pci_bus *bus, unsigned int devfn)
++{
++	int i;
++
++	for (i = 0; i < gmux_quirk_bridge_count; i++) {
++		struct pci_dev *bridge = gmux_quirk_bridges[i];
++
++		if (bridge->bus == bus && bridge->devfn == devfn)
++			return READ_ONCE(bridge->current_state) == PCI_D3cold;
++	}
++
++	return false;
++}
++
++static int gmux_quirk_read(struct pci_bus *bus, unsigned int devfn, int where,
++			   int size, u32 *val)
++{
++	if (gmux_quirk_ignore_access(bus, devfn)) {
++		PCI_SET_ERROR_RESPONSE(val);
++		return PCIBIOS_SUCCESSFUL;
++	}
++
++	return gmux_quirk_orig_ops(bus)->read(bus, devfn, where, size, val);
++}
++
++static int gmux_quirk_write(struct pci_bus *bus, unsigned int devfn, int where,
++			    int size, u32 val)
++{
++	if (gmux_quirk_ignore_access(bus, devfn))
++		return PCIBIOS_SUCCESSFUL;
++
++	return gmux_quirk_orig_ops(bus)->write(bus, devfn, where, size, val);
++}
++
++static struct pci_ops gmux_quirk_ops = {
++	.read = gmux_quirk_read,
++	.write = gmux_quirk_write,
++};
++
++static void gmux_quirk_wrap_bus(struct pci_bus *bus)
++{
++	if (gmux_quirk_orig_ops(bus))
++		return;
++
++	gmux_quirk_buses[gmux_quirk_bus_count].bus = bus;
++	gmux_quirk_buses[gmux_quirk_bus_count].ops = bus->ops;
++	gmux_quirk_bus_count++;
++	pci_bus_set_ops(bus, &gmux_quirk_ops);
++}
++
++static void gmux_quirk_dgpu_bridges(void)
++{
++	struct pci_dev *gpu = NULL, *bridge;
++	int i;
++
++	while ((gpu = pci_get_class(PCI_CLASS_DISPLAY_VGA << 8, gpu))) {
++		if (gpu->vendor == PCI_VENDOR_ID_ATI && !dev_is_removable(&gpu->dev))
++			break;
++	}
++	if (!gpu)
++		return;
++
++	bridge = gpu;
++	while (gmux_quirk_bridge_count < GMUX_DGPU_MAX_BRIDGES &&
++	       (bridge = pci_upstream_bridge(bridge))) {
++		gmux_quirk_bridges[gmux_quirk_bridge_count++] = pci_dev_get(bridge);
++
++		device_set_driver_override(&bridge->dev, "none");
++		if (bridge->dev.driver) {
++			pci_info(bridge, "releasing %s\n", bridge->dev.driver->name);
++			device_release_driver(&bridge->dev);
++		}
++	}
++
++	for (i = 0; i < gmux_quirk_bridge_count; i++) {
++		if (pci_pcie_type(gmux_quirk_bridges[i]) != PCI_EXP_TYPE_ROOT_PORT)
++			gmux_quirk_wrap_bus(gmux_quirk_bridges[i]->bus);
++	}
++
++	pci_dev_put(gpu);
++}
++
++/*
++ * The bridges stay without a driver, binding pcieport again while the dGPU
++ * is off is what the quirk prevents.
++ */
++static void gmux_unquirk_dgpu_bridges(void)
++{
++	int i;
++
++	for (i = 0; i < gmux_quirk_bus_count; i++)
++		pci_bus_set_ops(gmux_quirk_buses[i].bus, gmux_quirk_buses[i].ops);
++	gmux_quirk_bus_count = 0;
++
++	while (gmux_quirk_bridge_count) {
++		struct pci_dev *bridge = gmux_quirk_bridges[--gmux_quirk_bridge_count];
++
++		device_set_driver_override(&bridge->dev, NULL);
++		pci_dev_put(bridge);
++	}
++}
++
++/* The GPU's HDA function, caller must pci_dev_put() it. */
++static struct pci_dev *gmux_get_dgpu_hda(struct apple_gmux_data *gmux_data)
++{
++	struct pci_dev *gpu = gmux_data->discrete_pdev;
++
++	return pci_get_slot(gpu->bus, PCI_DEVFN(PCI_SLOT(gpu->devfn), 1));
++}
++
++/*
++ * The GPU, its HDA function and the bridges up to the root port, whose
++ * config space PWRD takes away and brings back.
++ */
++#define GMUX_DGPU_MAX_CFG_LOCKS (GMUX_DGPU_MAX_BRIDGES + 2)
++
++struct gmux_cfg_locks {
++	struct pci_dev *pdev[GMUX_DGPU_MAX_CFG_LOCKS];
++	int count;
++};
++
++static void gmux_cfg_trylock(struct gmux_cfg_locks *locks,
++			     struct pci_dev *pdev)
++{
++	if (pci_cfg_access_trylock(pdev))
++		locks->pdev[locks->count++] = pci_dev_get(pdev);
++	else
++		pci_dbg(pdev, "config access already blocked\n");
++}
++
++/*
++ * Block user space config accesses to everything behind the root port while
++ * PWRD moves the PEG link between L0 and L2, so nothing hits a link that is
++ * neither up nor down. Only trylock: a reset holding one of them must not
++ * deadlock on the runtime resume it triggers. Accesses by the kernel,
++ * including the save and restore here, are not blocked.
++ */
++static void gmux_lock_dgpu_cfg(struct apple_gmux_data *gmux_data,
++			       struct gmux_cfg_locks *locks)
++{
++	struct pci_dev *bridges[GMUX_DGPU_MAX_BRIDGES];
++	int count = gmux_collect_bridges(gmux_data, bridges);
++	struct pci_dev *hda;
++	int i;
++
++	gmux_cfg_trylock(locks, gmux_data->discrete_pdev);
++	hda = gmux_get_dgpu_hda(gmux_data);
++	if (hda) {
++		gmux_cfg_trylock(locks, hda);
++		pci_dev_put(hda);
++	}
++	for (i = 0; i < count; i++)
++		gmux_cfg_trylock(locks, bridges[i]);
++}
++
++static void gmux_unlock_dgpu_cfg(struct gmux_cfg_locks *locks)
++{
++	while (locks->count) {
++		struct pci_dev *pdev = locks->pdev[--locks->count];
++
++		pci_cfg_access_unlock(pdev);
++		pci_dev_put(pdev);
++	}
++}
++
++static int gmux_save_function(struct pci_dev *pdev, u32 *bar0)
++{
++	int ret = pci_save_state(pdev);
++
++	if (ret) {
++		dev_err(&pdev->dev, "failed to save state: %d\n", ret);
++		return ret;
++	}
++
++	pci_read_config_dword(pdev, PCI_BASE_ADDRESS_0, bar0);
++
++	return 0;
++}
++
++/*
++ * Restore, then read BAR0 back and compare it against what was saved: the
++ * writes are silently dropped if the device is not answering yet, which is
++ * how macOS detects a restore that did not take.
++ */
++static int gmux_restore_function(struct pci_dev *pdev, u32 bar0)
++{
++	u32 now;
++
++	pci_restore_state(pdev);
++	pci_read_config_dword(pdev, PCI_BASE_ADDRESS_0, &now);
++	if (now != bar0) {
++		dev_err(&pdev->dev,
++			"restore did not take, BAR0=%8.8x expected %8.8x\n",
++			now, bar0);
++		return -EIO;
++	}
++
++	return 0;
++}
++
++/* Save the deepest devices first, then the bridges inward to outward. */
++static int gmux_save_dgpu_state(struct apple_gmux_data *gmux_data)
++{
++	struct pci_dev *bridges[GMUX_DGPU_MAX_BRIDGES];
++	int count = gmux_collect_bridges(gmux_data, bridges);
++	struct pci_dev *hda;
++	int i, ret;
++
++	hda = gmux_get_dgpu_hda(gmux_data);
++	if (hda) {
++		ret = gmux_save_function(hda, &gmux_data->hda_bar0);
++		pci_dev_put(hda);
++		if (ret)
++			return ret;
++	}
++
++	ret = gmux_save_function(gmux_data->discrete_pdev, &gmux_data->gpu_bar0);
++	if (ret)
++		return ret;
++
++	for (i = 0; i < count; i++) {
++		ret = pci_save_state(bridges[i]);
++		if (ret) {
++			dev_err(&bridges[i]->dev,
++				"failed to save bridge state: %d\n", ret);
++			return ret;
++		}
++	}
++
++	return 0;
++}
++
++/*
++ * Restore the bridges outward to inward so each one is reachable before it
++ * is touched, then the GPU once its config space answers, then the HDA
++ * function. A failed HDA restore is not fatal, a failed GPU restore is.
++ */
++static int gmux_restore_dgpu_state(struct apple_gmux_data *gmux_data)
++{
++	struct pci_dev *bridges[GMUX_DGPU_MAX_BRIDGES];
++	int count = gmux_collect_bridges(gmux_data, bridges);
++	struct pci_dev *hda;
++	u32 id;
++	int i, ms, ret;
++
++	/* Back in D0 first, config accesses to bridges in D3cold are dropped. */
++	gmux_set_bridges_state(gmux_data, PCI_D0);
++	for (i = count - 1; i >= 0; i--)
++		pci_restore_state(bridges[i]);
++	pr_debug("power up: %d bridges restored\n", count);
++
++	for (ms = 0; ms < GMUX_DGPU_CFG_WAIT_MS; ms++) {
++		pci_read_config_dword(gmux_data->discrete_pdev, PCI_VENDOR_ID,
++				      &id);
++		if (id != 0xffffffff && id != 0)
++			break;
++		msleep(1);
++	}
++	if (id == 0xffffffff || id == 0) {
++		dev_err(&gmux_data->discrete_pdev->dev,
++			"timed out waiting for PCI config space\n");
++		return -ETIMEDOUT;
++	}
++
++	pr_debug("power up: config space after %d ms\n", ms);
++	ret = gmux_restore_function(gmux_data->discrete_pdev,
++				    gmux_data->gpu_bar0);
++	if (ret)
++		return ret;
++
++	hda = gmux_get_dgpu_hda(gmux_data);
++	if (hda) {
++		gmux_restore_function(hda, gmux_data->hda_bar0);
++		pci_dev_put(hda);
++	}
++
++	return 0;
++}
++
+ struct apple_gmux_config {
+ 	u8 (*read8)(struct apple_gmux_data *gmux_data, int port);
+ 	void (*write8)(struct apple_gmux_data *gmux_data, int port, u8 val);
+@@ -94,11 +513,20 @@ struct apple_gmux_config {
+ 	char *name;
+ };
+ 
++/* GPU power state, 3 when the discrete GPU is powered. */
++#define GMUX_PORT_GPU_POWER_STATE	0x3f
++#define GMUX_PORT_FSS			0x12
++
++static bool force_igd;
++module_param(force_igd, bool, 0);
++MODULE_PARM_DESC(force_igd, "Switch gpu to igd on module load on T2 Macs. (default: false) (bool)");
++
+ #define GMUX_INTERRUPT_ENABLE		0xff
+ #define GMUX_INTERRUPT_DISABLE		0x00
+ 
+ #define GMUX_INTERRUPT_STATUS_ACTIVE	0
+ #define GMUX_INTERRUPT_STATUS_DISPLAY	(1 << 0)
++#define GMUX_INTERRUPT_STATUS_FAILED	(1 << 1)
+ #define GMUX_INTERRUPT_STATUS_POWER	(1 << 2)
+ #define GMUX_INTERRUPT_STATUS_HOTPLUG	(1 << 3)
+ 
+@@ -225,77 +653,93 @@ static void gmux_index_write32(struct apple_gmux_data *gmux_data, int port,
+ 	mutex_unlock(&gmux_data->index_lock);
+ }
+ 
+-static int gmux_mmio_wait(struct apple_gmux_data *gmux_data)
++/* Returned when the mailbox stays busy. */
++#define GMUX_MMIO_BUSY_VALUE	0xdeadbeef
++#define GMUX_MMIO_WAIT_TRIES	200
++
++/*
++ * Poll the command register once per millisecond for
++ * up to 200 ms. Returns true while the mailbox is still busy.
++ */
++static bool gmux_mmio_busy(struct apple_gmux_data *gmux_data)
+ {
+-	int i = 200;
+-	u8 gwr = ioread8(gmux_data->iomem_base + GMUX_MMIO_COMMAND_SEND);
++	u8 busy = ioread8(gmux_data->iomem_base + GMUX_MMIO_COMMAND_SEND);
++	int tries = 0;
+ 
+-	while (i && gwr) {
+-		gwr = ioread8(gmux_data->iomem_base + GMUX_MMIO_COMMAND_SEND);
+-		udelay(100);
+-		i--;
++	while (busy && tries < GMUX_MMIO_WAIT_TRIES) {
++		usleep_range(1000, 1100);
++		busy = ioread8(gmux_data->iomem_base + GMUX_MMIO_COMMAND_SEND);
++		tries++;
+ 	}
++	if (tries > 50)
++		pr_warn_ratelimited("mux register access took %d ms\n", tries);
+ 
+-	return !!i;
++	return busy;
+ }
+ 
+-static u8 gmux_mmio_read8(struct apple_gmux_data *gmux_data, int port)
++/* Skip the access while the mailbox is busy. */
++static u32 gmux_mmio_read(struct apple_gmux_data *gmux_data, int port,
++			  int size)
+ {
+-	u8 val;
++	u32 val = GMUX_MMIO_BUSY_VALUE;
+ 
+ 	mutex_lock(&gmux_data->index_lock);
+-	gmux_mmio_wait(gmux_data);
+-	iowrite8((port & 0xff), gmux_data->iomem_base + GMUX_MMIO_PORT_SELECT);
+-	iowrite8(GMUX_MMIO_READ | sizeof(val),
+-		gmux_data->iomem_base + GMUX_MMIO_COMMAND_SEND);
+-	gmux_mmio_wait(gmux_data);
+-	val = ioread8(gmux_data->iomem_base);
++	if (!gmux_mmio_busy(gmux_data)) {
++		iowrite8(port & 0xff, gmux_data->iomem_base + GMUX_MMIO_PORT_SELECT);
++		iowrite8(GMUX_MMIO_READ | size,
++			 gmux_data->iomem_base + GMUX_MMIO_COMMAND_SEND);
++		if (gmux_mmio_busy(gmux_data))
++			pr_warn_ratelimited("read command timeout on port 0x%x\n",
++					    port);
++		if (size == 4)
++			val = ioread32be(gmux_data->iomem_base);
++		else
++			val = ioread8(gmux_data->iomem_base);
++	}
+ 	mutex_unlock(&gmux_data->index_lock);
+ 
+ 	return val;
+ }
+ 
+-static void gmux_mmio_write8(struct apple_gmux_data *gmux_data, int port,
+-			      u8 val)
++static void gmux_mmio_write(struct apple_gmux_data *gmux_data, int port,
++			    u32 val, int size)
+ {
+ 	mutex_lock(&gmux_data->index_lock);
+-	gmux_mmio_wait(gmux_data);
+-	iowrite8(val, gmux_data->iomem_base);
+-
+-	iowrite8(port & 0xff, gmux_data->iomem_base + GMUX_MMIO_PORT_SELECT);
+-	iowrite8(GMUX_MMIO_WRITE | sizeof(val),
+-		gmux_data->iomem_base + GMUX_MMIO_COMMAND_SEND);
+-
+-	gmux_mmio_wait(gmux_data);
++	if (!gmux_mmio_busy(gmux_data)) {
++		if (size == 4)
++			iowrite32be(val, gmux_data->iomem_base);
++		else
++			iowrite8(val, gmux_data->iomem_base);
++		iowrite8(port & 0xff, gmux_data->iomem_base + GMUX_MMIO_PORT_SELECT);
++		iowrite8(GMUX_MMIO_WRITE | size,
++			 gmux_data->iomem_base + GMUX_MMIO_COMMAND_SEND);
++		if (gmux_mmio_busy(gmux_data))
++			pr_warn_ratelimited("write command timeout on port 0x%x\n",
++					    port);
++	}
+ 	mutex_unlock(&gmux_data->index_lock);
+ }
+ 
+-static u32 gmux_mmio_read32(struct apple_gmux_data *gmux_data, int port)
++static u8 gmux_mmio_read8(struct apple_gmux_data *gmux_data, int port)
+ {
+-	u32 val;
++	return gmux_mmio_read(gmux_data, port, 1);
++}
+ 
+-	mutex_lock(&gmux_data->index_lock);
+-	gmux_mmio_wait(gmux_data);
+-	iowrite8((port & 0xff), gmux_data->iomem_base + GMUX_MMIO_PORT_SELECT);
+-	iowrite8(GMUX_MMIO_READ | sizeof(val),
+-		gmux_data->iomem_base + GMUX_MMIO_COMMAND_SEND);
+-	gmux_mmio_wait(gmux_data);
+-	val = ioread32be(gmux_data->iomem_base);
+-	mutex_unlock(&gmux_data->index_lock);
++static void gmux_mmio_write8(struct apple_gmux_data *gmux_data, int port,
++			      u8 val)
++{
++	gmux_mmio_write(gmux_data, port, val, 1);
++}
+ 
+-	return val;
++static u32 gmux_mmio_read32(struct apple_gmux_data *gmux_data, int port)
++{
++	return gmux_mmio_read(gmux_data, port, 4);
+ }
+ 
+ static void gmux_mmio_write32(struct apple_gmux_data *gmux_data, int port,
+ 			       u32 val)
+ {
+-	mutex_lock(&gmux_data->index_lock);
+-	iowrite32be(val, gmux_data->iomem_base);
+-	iowrite8(port & 0xff, gmux_data->iomem_base + GMUX_MMIO_PORT_SELECT);
+-	iowrite8(GMUX_MMIO_WRITE | sizeof(val),
+-		gmux_data->iomem_base + GMUX_MMIO_COMMAND_SEND);
+-	gmux_mmio_wait(gmux_data);
+-	mutex_unlock(&gmux_data->index_lock);
++	gmux_mmio_write(gmux_data, port, val, 4);
+ }
+ 
+ static u8 gmux_read8(struct apple_gmux_data *gmux_data, int port)
+@@ -422,6 +866,11 @@ static const struct backlight_ops gmux_bl_ops = {
+  * switch the panel and the external DP connector and allocates a framebuffer
+  * for the selected GPU.
+  *
++ * There is iGPU present on iMac's aswell, and we can enable it using apple-set-os.
++ * But there arent any display lines going from the iGPU to the display. iGPU is only
++ * used for offloading then, it makes sense as iMac's display are massive (4K or 5K).
++ * A integrated GPU wont be able to handle that.
++ *
+  * .. _US 8,687,007 B2: https://pimg-fpiw.uspto.gov/fdd/07/870/086/0.pdf
+  * .. _NXP CBTL06141:   https://www.nxp.com/documents/data_sheet/CBTL06141.pdf
+  * .. _NXP CBTL06142:   https://www.nxp.com/documents/data_sheet/CBTL06141.pdf
+@@ -468,6 +917,35 @@ static void gmux_write_switch_state(struct apple_gmux_data *gmux_data)
+ 		gmux_write8(gmux_data, GMUX_PORT_SWITCH_EXTERNAL, 3);
+ }
+ 
++#define APPLE_GPU_VARS_GUID EFI_GUID(0xfa4ce28d, 0xb62f, 0x4c99, \
++				     0x9c, 0xc3, 0x68, 0x15, 0x68, 0x6e, 0x30, 0xf9)
++
++static efi_char16_t gmux_gpu_active_name[] = L"gpu-active";
++
++/*
++ * macOS stores the GPU driving the panel in gpu-active before
++ * sleep and power-off: 1 for the integrated GPU, 0 for the discrete one.
++ */
++static void gmux_write_gpu_active(struct apple_gmux_data *gmux_data)
++{
++	efi_guid_t guid = APPLE_GPU_VARS_GUID;
++	u32 active = gmux_data->switch_state_display == VGA_SWITCHEROO_IGD;
++	efi_status_t status;
++
++	if (!gmux_data->iomem_base || !efivar_is_available())
++		return;
++
++	status = efivar_set_variable(gmux_gpu_active_name, &guid,
++				     EFI_VARIABLE_NON_VOLATILE |
++				     EFI_VARIABLE_BOOTSERVICE_ACCESS |
++				     EFI_VARIABLE_RUNTIME_ACCESS,
++				     sizeof(active), &active);
++	if (status != EFI_SUCCESS)
++		pr_warn("writing gpu-active failed: 0x%lx\n", status);
++	else
++		pr_debug("gpu-active: %u\n", active);
++}
++
+ static int gmux_switchto(enum vga_switcheroo_client_id id)
+ {
+ 	apple_gmux_data->switch_state_ddc = id;
+@@ -476,6 +954,9 @@ static int gmux_switchto(enum vga_switcheroo_client_id id)
+ 		apple_gmux_data->switch_state_external = id;
+ 
+ 	gmux_write_switch_state(apple_gmux_data);
++	/* The T2 reads gpu-active, write it on every switch like macOS. */
++	if (apple_gmux_data->iomem_base)
++		gmux_write_gpu_active(apple_gmux_data);
+ 
+ 	return 0;
+ }
+@@ -507,29 +988,121 @@ static int gmux_switch_ddc(enum vga_switcheroo_client_id id)
+  * core voltage, VRAM and PCIe.
+  */
+ 
+-static int gmux_set_discrete_state(struct apple_gmux_data *gmux_data,
+-				   enum vga_switcheroo_state state)
++static void gmux_dump_power(struct apple_gmux_data *gmux_data,
++			    const char *when)
++{
++	u8 power = gmux_read8(gmux_data, GMUX_PORT_DISCRETE_POWER);
++	u8 status = gmux_read8(gmux_data, GMUX_PORT_INTERRUPT_STATUS);
++	u8 enable = gmux_read8(gmux_data, GMUX_PORT_INTERRUPT_ENABLE);
++	u8 gpu = gmux_read8(gmux_data, GMUX_PORT_GPU_POWER_STATE);
++
++	pr_warn("%s: power 0x%02x gpu state 0x%02x irq status 0x%02x enable 0x%02x\n",
++		when, power, gpu, status, enable);
++}
++
++static int __gmux_set_discrete_state(struct apple_gmux_data *gmux_data,
++				     enum vga_switcheroo_state state)
+ {
++	struct gmux_cfg_locks cfg_locks = { .count = 0 };
++	int ret = 0;
++
++	lockdep_assert_held(&gmux_data->transition_lock);
++
++	mutex_lock(&gmux_data->power_lock);
+ 	reinit_completion(&gmux_data->powerchange_done);
+ 
+ 	if (state == VGA_SWITCHEROO_ON) {
+-		gmux_write8(gmux_data, GMUX_PORT_DISCRETE_POWER, 1);
+-		gmux_write8(gmux_data, GMUX_PORT_DISCRETE_POWER, 3);
++		if (gmux_data->use_pwrd_power_sequence &&
++		    gmux_data->discrete_pdev) {
++			s64 off_ms = ktime_ms_delta(ktime_get(),
++						    gmux_data->dgpu_off_time);
++
++			if (off_ms < GMUX_DGPU_MIN_OFF_MS) {
++				pr_debug("power up: off for %lld ms, waiting\n",
++					 off_ms);
++				msleep(GMUX_DGPU_MIN_OFF_MS - off_ms);
++			}
++
++			gmux_lock_dgpu_cfg(gmux_data, &cfg_locks);
++			pr_debug("power up: PWRD(0)\n");
++			ret = gmux_call_pwrd(gmux_data, false);
++			if (ret)
++				goto out_unlock;
++			msleep(20);
++
++			pr_debug("power up: restore state\n");
++			ret = gmux_restore_dgpu_state(gmux_data);
++			gmux_unlock_dgpu_cfg(&cfg_locks);
++			if (ret)
++				goto out_unlock;
++		} else {
++			pr_debug("power up: port 1\n");
++			gmux_write8(gmux_data, GMUX_PORT_DISCRETE_POWER, 1);
++			pr_debug("power up: port 3\n");
++			gmux_write8(gmux_data, GMUX_PORT_DISCRETE_POWER, 3);
++		}
+ 		pr_debug("Discrete card powered up\n");
+ 	} else {
++		if (gmux_data->use_pwrd_power_sequence &&
++		    gmux_data->discrete_pdev) {
++			gmux_lock_dgpu_cfg(gmux_data, &cfg_locks);
++			pr_debug("power down: save state\n");
++			ret = gmux_save_dgpu_state(gmux_data);
++			if (ret)
++				goto out_unlock;
++
++			gmux_set_bridges_state(gmux_data, PCI_D3cold);
++			pr_debug("power down: PWRD(1)\n");
++			ret = gmux_call_pwrd(gmux_data, true);
++			if (ret) {
++				gmux_set_bridges_state(gmux_data, PCI_D0);
++				goto out_unlock;
++			}
++		}
++
++		pr_debug("power down: port 1\n");
+ 		gmux_write8(gmux_data, GMUX_PORT_DISCRETE_POWER, 1);
++		if (gmux_data->use_pwrd_power_sequence)
++			usleep_range(10000, 11000);
++		pr_debug("power down: port 0\n");
+ 		gmux_write8(gmux_data, GMUX_PORT_DISCRETE_POWER, 0);
++		if (gmux_data->use_pwrd_power_sequence) {
++			msleep(20);
++			gmux_data->dgpu_off_time = ktime_get();
++		}
++		gmux_unlock_dgpu_cfg(&cfg_locks);
+ 		pr_debug("Discrete card powered down\n");
+ 	}
+ 
+ 	gmux_data->power_state = state;
++	mutex_unlock(&gmux_data->power_lock);
+ 
++	pr_debug("power: waiting for gmux completion\n");
+ 	if (gmux_data->gpe >= 0 &&
+ 	    !wait_for_completion_interruptible_timeout(&gmux_data->powerchange_done,
+-						       msecs_to_jiffies(200)))
++						       msecs_to_jiffies(200))) {
+ 		pr_warn("Timeout waiting for gmux switch to complete\n");
++		gmux_dump_power(gmux_data, "power: timeout");
++	}
++	pr_debug("power: gmux switch done\n");
+ 
+ 	return 0;
++
++out_unlock:
++	gmux_unlock_dgpu_cfg(&cfg_locks);
++	mutex_unlock(&gmux_data->power_lock);
++	return ret;
++}
++
++static int gmux_set_discrete_state(struct apple_gmux_data *gmux_data,
++				   enum vga_switcheroo_state state)
++{
++	int ret;
++
++	mutex_lock(&gmux_data->transition_lock);
++	ret = __gmux_set_discrete_state(gmux_data, state);
++	mutex_unlock(&gmux_data->transition_lock);
++	return ret;
+ }
+ 
+ static int gmux_set_power_state(enum vga_switcheroo_client_id id,
+@@ -552,8 +1125,22 @@ static enum vga_switcheroo_client_id gmux_get_client_id(struct pci_dev *pdev)
+ 	else if (pdev->vendor == PCI_VENDOR_ID_NVIDIA &&
+ 		 pdev->device == 0x0863)
+ 		return VGA_SWITCHEROO_IGD;
+-	else
+-		return VGA_SWITCHEROO_DIS;
++
++	if (apple_gmux_data->use_pwrd_power_sequence &&
++	    apple_gmux_data->discrete_pdev != pdev) {
++		pci_dev_put(apple_gmux_data->discrete_pdev);
++		apple_gmux_data->discrete_pdev = pci_dev_get(pdev);
++
++		/*
++		 * gmux cuts the rail below the root port, which also takes
++		 * the GPU's own switch ports with it, and restores the
++		 * bridges itself after power-up. Keep the PCI core from
++		 * runtime suspending them..
++		 */
++		pci_d3cold_disable(pdev);
++	}
++
++	return VGA_SWITCHEROO_DIS;
+ }
+ 
+ static const struct vga_switcheroo_handler gmux_handler_no_ddc = {
+@@ -625,10 +1212,8 @@ static const struct apple_gmux_config apple_gmux_mmio = {
+  * Darwin, only a notification is signaled, whereas on other OSes, the GPIO's
+  * value is read and then inverted.
+  *
+- * Because Linux masquerades as Darwin, it ends up in the notification-only code
+- * path. On MMIO gmux's, this seems to lead to us being unable to clear interrupts,
+- * unless we call GMSP(0). Without this, there is a flood of status=0 interrupts
+- * that can't be cleared. This issue seems to be unique to MMIO gmux's.
++ * Like macOS, the driver installs its own handler for the GPE, which
++ * replaces _L15, and calls GMSP(0) on MMIO gmux's before unmasking interrupts.
+  */
+ 
+ static inline void gmux_disable_interrupts(struct apple_gmux_data *gmux_data)
+@@ -648,33 +1233,112 @@ static inline u8 gmux_interrupt_get_status(struct apple_gmux_data *gmux_data)
+ 	return gmux_read8(gmux_data, GMUX_PORT_INTERRUPT_STATUS);
+ }
+ 
+-static void gmux_clear_interrupts(struct apple_gmux_data *gmux_data)
++/* Prevent flood of status=0 interrupts */
++static void gmux_reset_interrupt_polarity(struct apple_gmux_data *gmux_data)
+ {
+-	u8 status;
+-
+-	/* to clear interrupts write back current status */
+-	status = gmux_interrupt_get_status(gmux_data);
+-	gmux_write8(gmux_data, GMUX_PORT_INTERRUPT_STATUS, status);
+-	/* Prevent flood of status=0 interrupts */
+ 	if (gmux_data->config == &apple_gmux_mmio)
+ 		acpi_execute_simple_method(gmux_data->dhandle, "GMSP", 0);
+ }
+ 
+-static void gmux_notify_handler(acpi_handle device, u32 value, void *context)
++/* Enable and disable the GPE interrupt source. */
++static void gmux_start_interrupts(struct apple_gmux_data *gmux_data)
+ {
++	gmux_reset_interrupt_polarity(gmux_data);
++	if (gmux_data->gpe >= 0 && !gmux_data->gpe_enabled &&
++	    ACPI_SUCCESS(acpi_enable_gpe(NULL, gmux_data->gpe)))
++		gmux_data->gpe_enabled = true;
++	gmux_enable_interrupts(gmux_data);
++}
++
++static void gmux_stop_interrupts(struct apple_gmux_data *gmux_data)
++{
++	gmux_disable_interrupts(gmux_data);
++	if (gmux_data->gpe_enabled) {
++		acpi_disable_gpe(NULL, gmux_data->gpe);
++		gmux_data->gpe_enabled = false;
++	}
++}
++
++/*
++ * Like macOS, handle the level-triggered gmux GPE directly instead of through
++ * _L15, and keep it disabled until the interrupt has been handled.
++ */
++static u32 gmux_gpe_handler(acpi_handle gpe_device, u32 gpe_number,
++			    void *context)
++{
++	struct apple_gmux_data *gmux_data = context;
++
++	schedule_work(&gmux_data->interrupt_work);
++	return ACPI_INTERRUPT_HANDLED;
++}
++
++/*
++ * Ignore interrupts without a pending status, mask
++ * interrupts, acknowledge until the status reads 0, then unmask.
++ */
++static void gmux_interrupt_work(struct work_struct *work)
++{
++	struct apple_gmux_data *gmux_data =
++		container_of(work, struct apple_gmux_data, interrupt_work);
++	bool turn_on_gpu = false;
+ 	u8 status;
+-	struct pnp_dev *pnp = (struct pnp_dev *)context;
+-	struct apple_gmux_data *gmux_data = pnp_get_drvdata(pnp);
+ 
++	mutex_lock(&gmux_data->power_lock);
+ 	status = gmux_interrupt_get_status(gmux_data);
++	pr_debug("Interrupt: status %d\n", status);
++	if (!status) {
++		acpi_finish_gpe(NULL, gmux_data->gpe);
++		mutex_unlock(&gmux_data->power_lock);
++		return;
++	}
++
+ 	gmux_disable_interrupts(gmux_data);
+-	pr_debug("Notify handler called: status %d\n", status);
++	if (gmux_data->config == &apple_gmux_mmio) {
++		unsigned long long level;
++
++		acpi_evaluate_integer(gmux_data->dhandle, "GMLV", NULL, &level);
++		gmux_reset_interrupt_polarity(gmux_data);
++	}
++	acpi_finish_gpe(NULL, gmux_data->gpe);
++
++	status = gmux_interrupt_get_status(gmux_data);
++	while (status) {
++		gmux_write8(gmux_data, GMUX_PORT_INTERRUPT_STATUS, status);
++		gmux_interrupt_get_status(gmux_data);
++		if (status & GMUX_INTERRUPT_STATUS_POWER)
++			complete(&gmux_data->powerchange_done);
++		if (status & GMUX_INTERRUPT_STATUS_FAILED)
++			pr_warn("interrupt failed: status 0x%x\n", status);
++		if (status & GMUX_INTERRUPT_STATUS_HOTPLUG) {
++			/*
++			 * There is an interrupt on every connect and disconnect,
++			 * but GET_DISPLAY only tells whether any display is
++			 * connected, so wake the dGPU on every hotplug.
++			 */
++			bool external_state = !!gmux_read8(gmux_data,
++						GMUX_PORT_SWITCH_GET_DISPLAY);
++
++			if (external_state != gmux_data->external_state) {
++				gmux_data->external_state = external_state;
++				pr_debug("hotplug: display %s\n",
++					 external_state ? "connected" :
++							  "disconnected");
++			}
++			if (!gmux_data->external_switchable)
++				turn_on_gpu = true;
++		}
++		status = gmux_interrupt_get_status(gmux_data);
++	}
+ 
+-	gmux_clear_interrupts(gmux_data);
+ 	gmux_enable_interrupts(gmux_data);
++	mutex_unlock(&gmux_data->power_lock);
+ 
+-	if (status & GMUX_INTERRUPT_STATUS_POWER)
+-		complete(&gmux_data->powerchange_done);
++	/*
++	 * Resume asynchronously, the power-up waits for a POWER interrupt
++	 * that only this work can handle.
++	 */
++	if (turn_on_gpu && gmux_data->discrete_pdev)
++		pm_request_resume(&gmux_data->discrete_pdev->dev);
+ }
+ 
+ /**
+@@ -756,19 +1420,57 @@ static int gmux_suspend(struct device *dev)
+ 	struct pnp_dev *pnp = to_pnp_dev(dev);
+ 	struct apple_gmux_data *gmux_data = pnp_get_drvdata(pnp);
+ 
+-	gmux_disable_interrupts(gmux_data);
++	gmux_stop_interrupts(gmux_data);
++	cancel_work_sync(&gmux_data->interrupt_work);
++	gmux_write_gpu_active(gmux_data);
+ 	return 0;
+ }
+ 
++static void gmux_shutdown(struct pnp_dev *pnp)
++{
++	struct apple_gmux_data *gmux_data = pnp_get_drvdata(pnp);
++
++	gmux_stop_interrupts(gmux_data);
++	gmux_write_gpu_active(gmux_data);
++}
++
+ static int gmux_resume(struct device *dev)
+ {
+ 	struct pnp_dev *pnp = to_pnp_dev(dev);
+ 	struct apple_gmux_data *gmux_data = pnp_get_drvdata(pnp);
+ 
+-	gmux_enable_interrupts(gmux_data);
++	gmux_write8(gmux_data, GMUX_PORT_INTERRUPT_STATUS, 0xff);
++	gmux_start_interrupts(gmux_data);
+ 	gmux_write_switch_state(gmux_data);
+-	if (gmux_data->power_state == VGA_SWITCHEROO_OFF)
+-		gmux_set_discrete_state(gmux_data, gmux_data->power_state);
++	/*
++	 * Only power down a dGPU that came back powered; keep the pre-suspend
++	 * saved PCI state intact instead of re-saving unprogrammed/D3cold state.
++	 */
++	mutex_lock(&gmux_data->transition_lock);
++	if (gmux_data->power_state == VGA_SWITCHEROO_OFF &&
++	    (gmux_read8(gmux_data, GMUX_PORT_DISCRETE_POWER) & 3) == 3) {
++		mutex_lock(&gmux_data->power_lock);
++		reinit_completion(&gmux_data->powerchange_done);
++		if (gmux_data->use_pwrd_power_sequence &&
++		    gmux_data->discrete_pdev) {
++			gmux_set_bridges_state(gmux_data, PCI_D3cold);
++			gmux_call_pwrd(gmux_data, true);
++		}
++		gmux_write8(gmux_data, GMUX_PORT_DISCRETE_POWER, 1);
++		if (gmux_data->use_pwrd_power_sequence)
++			usleep_range(10000, 11000);
++		gmux_write8(gmux_data, GMUX_PORT_DISCRETE_POWER, 0);
++		if (gmux_data->use_pwrd_power_sequence) {
++			msleep(20);
++			gmux_data->dgpu_off_time = ktime_get();
++		}
++		mutex_unlock(&gmux_data->power_lock);
++		if (gmux_data->gpe >= 0 &&
++		    !wait_for_completion_interruptible_timeout(
++			    &gmux_data->powerchange_done, msecs_to_jiffies(200)))
++			pr_warn("Timeout waiting for gmux switch to complete\n");
++	}
++	mutex_unlock(&gmux_data->transition_lock);
+ 	return 0;
+ }
+ 
+@@ -803,6 +1505,11 @@ static int gmux_probe(struct pnp_dev *pnp, const struct pnp_device_id *id)
+ 	if (!gmux_data)
+ 		return -ENOMEM;
+ 	pnp_set_drvdata(pnp, gmux_data);
++	gmux_data->use_pwrd_power_sequence = type == APPLE_GMUX_TYPE_MMIO &&
++		(dmi_match(DMI_PRODUCT_NAME, "MacBookPro15,1") ||
++		 dmi_match(DMI_PRODUCT_NAME, "MacBookPro15,3") ||
++		 dmi_match(DMI_PRODUCT_NAME, "MacBookPro16,1") ||
++		 dmi_match(DMI_PRODUCT_NAME, "MacBookPro16,4"));
+ 
+ 	switch (type) {
+ 	case APPLE_GMUX_TYPE_MMIO:
+@@ -906,26 +1613,25 @@ static int gmux_probe(struct pnp_dev *pnp, const struct pnp_device_id *id)
+ 		goto err_notify;
+ 	}
+ 
++	init_completion(&gmux_data->powerchange_done);
++	mutex_init(&gmux_data->transition_lock);
++	mutex_init(&gmux_data->power_lock);
++	INIT_WORK(&gmux_data->interrupt_work, gmux_interrupt_work);
++	gmux_disable_interrupts(gmux_data);
++
+ 	status = acpi_evaluate_integer(gmux_data->dhandle, "GMGP", NULL, &gpe);
+ 	if (ACPI_SUCCESS(status)) {
+ 		gmux_data->gpe = (int)gpe;
+ 
+-		status = acpi_install_notify_handler(gmux_data->dhandle,
+-						     ACPI_DEVICE_NOTIFY,
+-						     &gmux_notify_handler, pnp);
++		status = acpi_install_gpe_handler(NULL, gmux_data->gpe,
++						  ACPI_GPE_LEVEL_TRIGGERED,
++						  gmux_gpe_handler, gmux_data);
+ 		if (ACPI_FAILURE(status)) {
+-			pr_err("Install notify handler failed: %s\n",
++			pr_err("Install GPE handler failed: %s\n",
+ 			       acpi_format_exception(status));
+ 			ret = -ENODEV;
+ 			goto err_notify;
+ 		}
+-
+-		status = acpi_enable_gpe(NULL, gmux_data->gpe);
+-		if (ACPI_FAILURE(status)) {
+-			pr_err("Cannot enable gpe: %s\n",
+-			       acpi_format_exception(status));
+-			goto err_enable_gpe;
+-		}
+ 	} else {
+ 		pr_warn("No GPE found for gmux\n");
+ 		gmux_data->gpe = -1;
+@@ -941,10 +1647,28 @@ static int gmux_probe(struct pnp_dev *pnp, const struct pnp_device_id *id)
+ 		gmux_write8(gmux_data, GMUX_PORT_SWITCH_EXTERNAL, 3);
+ 
+ 	apple_gmux_data = gmux_data;
+-	init_completion(&gmux_data->powerchange_done);
+-	gmux_enable_interrupts(gmux_data);
++	gmux_start_interrupts(gmux_data);
+ 	gmux_read_switch_state(gmux_data);
+ 
++	if (force_igd && has_apple_t2_chip) {
++		struct pci_dev *pdev = pci_get_domain_bus_and_slot(0, 0, PCI_DEVFN(2, 0));
++
++		if (pdev) {
++			pr_info("Switching to IGD\n");
++			gmux_switchto(VGA_SWITCHEROO_IGD);
++			vga_set_default_device(pdev);
++			pci_dev_put(pdev);
++		} else {
++			pr_err("force_igd is true, but could not find iGPU at 00:02.0\n");
++		}
++	}
++
++	if (type == APPLE_GMUX_TYPE_MMIO && gmux_read8(gmux_data, GMUX_PORT_FSS) & 1)
++		pr_warn("FSS Failure, display tearing expected\n");
++
++	if (gmux_data->use_pwrd_power_sequence)
++		gmux_quirk_dgpu_bridges();
++
+ 	/*
+ 	 * Retina MacBook Pros cannot switch the panel's AUX separately
+ 	 * and need eDP pre-calibration. They are distinguishable from
+@@ -963,15 +1687,13 @@ static int gmux_probe(struct pnp_dev *pnp, const struct pnp_device_id *id)
+ 	return 0;
+ 
+ err_register_handler:
+-	gmux_disable_interrupts(gmux_data);
++	gmux_unquirk_dgpu_bridges();
++	gmux_stop_interrupts(gmux_data);
+ 	apple_gmux_data = NULL;
+-	if (gmux_data->gpe >= 0)
+-		acpi_disable_gpe(NULL, gmux_data->gpe);
+-err_enable_gpe:
+-	if (gmux_data->gpe >= 0)
+-		acpi_remove_notify_handler(gmux_data->dhandle,
+-					   ACPI_DEVICE_NOTIFY,
+-					   &gmux_notify_handler);
++	if (gmux_data->gpe >= 0) {
++		acpi_remove_gpe_handler(NULL, gmux_data->gpe, gmux_gpe_handler);
++		cancel_work_sync(&gmux_data->interrupt_work);
++	}
+ err_notify:
+ 	backlight_device_unregister(bdev);
+ err_unmap:
+@@ -993,12 +1715,11 @@ static void gmux_remove(struct pnp_dev *pnp)
+ 
+ 	gmux_fini_debugfs(gmux_data);
+ 	vga_switcheroo_unregister_handler();
+-	gmux_disable_interrupts(gmux_data);
++	gmux_unquirk_dgpu_bridges();
++	gmux_stop_interrupts(gmux_data);
+ 	if (gmux_data->gpe >= 0) {
+-		acpi_disable_gpe(NULL, gmux_data->gpe);
+-		acpi_remove_notify_handler(gmux_data->dhandle,
+-					   ACPI_DEVICE_NOTIFY,
+-					   &gmux_notify_handler);
++		acpi_remove_gpe_handler(NULL, gmux_data->gpe, gmux_gpe_handler);
++		cancel_work_sync(&gmux_data->interrupt_work);
+ 	}
+ 
+ 	backlight_device_unregister(gmux_data->bdev);
+@@ -1009,6 +1730,7 @@ static void gmux_remove(struct pnp_dev *pnp)
+ 	} else
+ 		release_region(gmux_data->iostart, gmux_data->iolen);
+ 	apple_gmux_data = NULL;
++	pci_dev_put(gmux_data->discrete_pdev);
+ 	kfree(gmux_data);
+ }
+ 
+@@ -1026,6 +1748,7 @@ static struct pnp_driver gmux_pnp_driver = {
+ 	.name		= "apple-gmux",
+ 	.probe		= gmux_probe,
+ 	.remove		= gmux_remove,
++	.shutdown	= gmux_shutdown,
+ 	.id_table	= gmux_device_ids,
+ 	.driver		= {
+ 			.pm = &gmux_dev_pm_ops,
+@@ -1034,6 +1757,8 @@ static struct pnp_driver gmux_pnp_driver = {
+ 
+ module_pnp_driver(gmux_pnp_driver);
+ MODULE_AUTHOR("Seth Forshee <seth.forshee@canonical.com>");
++MODULE_AUTHOR("kait2en");
+ MODULE_DESCRIPTION("Apple Gmux Driver");
+ MODULE_LICENSE("GPL");
++MODULE_IMPORT_NS("EFIVAR");
+ MODULE_DEVICE_TABLE(pnp, gmux_device_ids);
+diff --git a/sound/hda/controllers/intel.c b/sound/hda/controllers/intel.c
+index 6b80b59b8..4d6aa7b70 100644
+--- a/sound/hda/controllers/intel.c
++++ b/sound/hda/controllers/intel.c
+@@ -337,9 +337,11 @@ enum {
+ #ifdef SUPPORT_VGA_SWITCHEROO
+ #define use_vga_switcheroo(chip)	((chip)->use_vga_switcheroo)
+ #define needs_eld_notify_link(chip)	((chip)->bus.keep_power)
++static bool azx_vga_is_powered_off(struct azx *chip);
+ #else
+ #define use_vga_switcheroo(chip)	0
+ #define needs_eld_notify_link(chip)	false
++#define azx_vga_is_powered_off(chip)	false
+ #endif
+ 
+ static const char * const driver_short_names[] = {
+@@ -1029,6 +1031,10 @@ static int azx_prepare(struct device *dev)
+ 		return 0;
+ 
+ 	chip = card->private_data;
++	/* A positive return allows the PM core to use direct complete. */
++	if (azx_vga_is_powered_off(chip))
++		return 1;
++
+ 	chip->pm_prepared = 1;
+ 	snd_power_change_state(card, SNDRV_CTL_POWER_D3hot);
+ 
+@@ -1189,6 +1195,24 @@ static int azx_probe_continue(struct azx *chip, bool free_on_error);
+ #ifdef SUPPORT_VGA_SWITCHEROO
+ static struct pci_dev *get_bound_vga(struct pci_dev *pci);
+ 
++static bool azx_vga_is_powered_off(struct azx *chip)
++{
++	struct pci_dev *pci;
++	bool powered_off = false;
++
++	if (!use_vga_switcheroo(container_of(chip, struct hda_intel, chip)))
++		return false;
++
++	pci = get_bound_vga(chip->pci);
++	if (pci) {
++		powered_off = pm_runtime_suspended(&pci->dev) &&
++			vga_switcheroo_get_client_state(pci) == VGA_SWITCHEROO_OFF;
++		pci_dev_put(pci);
++	}
++
++	return powered_off;
++}
++
+ static void azx_vs_set_state(struct pci_dev *pci,
+ 			     enum vga_switcheroo_state state)
+ {
