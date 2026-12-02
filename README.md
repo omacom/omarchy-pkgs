@@ -559,7 +559,9 @@ An unknown author's PR shows **Awaiting build approval** and stays blocked
 until one of those applies. An author denounced in `VOUCHED.td` cannot be
 overridden by the label.
 
-A PR from a collaborator, bot or vouched author also merges itself.
+A PR from a collaborator, bot or vouched author also merges itself,
+unless the author is listed in `MERGE_BY_HAND` in
+`.github/scripts/auto-merge-pr.cjs` (authors who merge by hand).
 `auto-merge-pr.yml` enables auto-merge when
 the PR targets `master`, is open, is not a draft, and changes only packages:
 files under `pkgbuilds/`, new files under `tests/`, and the lines of

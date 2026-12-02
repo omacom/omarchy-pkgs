@@ -34,8 +34,10 @@ omacom/omarchy.
   the PR. A change to `build/`, `bin/` or `helpers/` is proven by running it
   locally (`bin/build --package <name>`), not by the PR's own builds.
 - A recipe change does not rebuild without a `pkgver` or `pkgrel` bump.
-- A non-draft PR that only touches `pkgbuilds/` merges and publishes itself
-  once green. Open it as a draft to keep control.
+- Only non-draft package PRs into `master` from a collaborator, bot or
+  `.github/VOUCHED.td` author (excluding `MERGE_BY_HAND` in
+  `.github/scripts/auto-merge-pr.cjs`) auto-merge once green. Open a normal
+  PR unless you want to hold back an eligible auto-merge.
 - A recipe that adds or changes a `pkgname`, `pkgbase`, `provides`,
   `replaces` or `arch` needs its line in `release/owners.json`. Run
   `bin/release-owners <package>` on Arch and commit the result; never edit
