@@ -700,3 +700,12 @@ Tested on an ASUS Zenbook A14 UX3407NA (`7.3.6-20-omarchy`) with all eight modul
 
 - `3005` lets `ov02c10` run from a 12 MHz clock with a 250 MHz link next to the 19.2 MHz and 400 MHz it insisted on (ordered after `2935`). Tested on Surface Laptop 7 15" and 13.8" at 30.00 fps; trees with 19.2 MHz behave as before.
 - `3006` limits `vd55g0` exposure to manual <= 100 lines in >= 1750-line frames while a sensor GPIO named by `st,leds` strobes an IR LED, keeping the limits in force unless the strobe is confirmed off (preserving `flash_en` on retry failure if already armed).
+
+### Adreno `drm/msm` `VM_BIND` teardown leak and UAF fixes (`3040`–`3041`)
+
+Fixes permanent GEM BO, VM, IOMMU page-table, and submitqueue leaks (plus a scheduler use-after-free) when a multi-threaded `VM_BIND` client such as Chromium's GPU process exits or closes a submitqueue while `VM_BIND` jobs are queued:
+
+- `3040` (`Fixes: 2e6a8a1fe2b2`) clears `job->bos_pinned` in `msm_vma_job_run()`, unpins any still-pinned BOs and drops `op->obj` references for unexecuted `job->vm_ops` entries in `msm_vma_job_free()`, and moves `wake_up(&vm->prealloc_throttle.wait)` before `msm_submitqueue_put(job->queue)`.
+- `3041` (`Fixes: 92395af63a99`) destroys `VM_BIND` scheduler entities directly in `msm_submitqueue_close()` (before `msm_gem_vm_close()` destroys `vm->sched`) and in `msm_submitqueue_remove()` (marking `queue->closed` under `queue->lock`), and checks `queue->closed` in `msm_ioctl_vm_bind()` before creating a job.
+
+Root-caused via `ftrace` and a 2-thread reproducer on HP OmniBook Ultra 14 (`Adreno X2-90`, `7.3.6-20-omarchy`), compile-tested with `W=1`, and validated across 170,000+ WebGPU CTS cases with zero leaked kernel GEM BOs, zero GPU faults, and zero crashes. Drop once upstreamed and backported into the base kernel.
