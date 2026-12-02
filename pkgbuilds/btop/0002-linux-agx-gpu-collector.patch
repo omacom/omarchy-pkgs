@@ -1,0 +1,1053 @@
+From 65683c83bd550a84d2548349556e952b9b274089 Mon Sep 17 00:00:00 2001
+From: Marcelo Alcantara <maralc@gmail.com>
+Date: Sat, 28 Nov 2026 12:06:32 +1000
+Subject: [PATCH] Linux: add Apple AGX GPU collector (drm/asahi agx_stats,
+ gpu_memory, macsmc_hwmon)
+
+---
+ src/btop.cpp               |   3 +
+ src/btop_shared.hpp        |   5 +
+ src/linux/agx_stats.hpp    | 476 +++++++++++++++++++++++++++++++++++++
+ src/linux/btop_collect.cpp | 112 +++++++++
+ tests/CMakeLists.txt       |   2 +-
+ tests/agx_gpu.cpp          | 351 +++++++++++++++++++++++++++
+ 6 files changed, 948 insertions(+), 1 deletion(-)
+ create mode 100644 src/linux/agx_stats.hpp
+ create mode 100644 tests/agx_gpu.cpp
+
+diff --git a/src/btop.cpp b/src/btop.cpp
+index 01e20d9..9b81fb2 100644
+--- a/src/btop.cpp
++++ b/src/btop.cpp
+@@ -229,6 +229,9 @@ void clean_quit(int sig) {
+ 	Gpu::Nvml::shutdown();
+ 	Gpu::Rsmi::shutdown();
+ 	Gpu::Asysfs::shutdown();
++	#ifdef __linux__
++	Gpu::Agx::shutdown();
++	#endif
+ 	#ifdef __APPLE__
+ 	Gpu::AppleSilicon::shutdown();
+ 	#endif
+diff --git a/src/btop_shared.hpp b/src/btop_shared.hpp
+index 0abd18c..f243cef 100644
+--- a/src/btop_shared.hpp
++++ b/src/btop_shared.hpp
+@@ -190,6 +190,11 @@ namespace Gpu {
+ 	namespace Asysfs {
+ 		extern bool shutdown();
+ 	}
++	#ifdef __linux__
++	namespace Agx {
++		extern bool shutdown();
++	}
++	#endif
+ 	#ifdef __APPLE__
+ 	namespace AppleSilicon {
+ 		extern bool shutdown();
+diff --git a/src/linux/agx_stats.hpp b/src/linux/agx_stats.hpp
+new file mode 100644
+index 0000000..829b7da
+--- /dev/null
++++ b/src/linux/agx_stats.hpp
+@@ -0,0 +1,476 @@
++/* Copyright 2021 Aristocratos (jakob@qvantnet.com)
++
++   Licensed under the Apache License, Version 2.0 (the "License");
++   you may not use this file except in compliance with the License.
++   You may obtain a copy of the License at
++
++	   http://www.apache.org/licenses/LICENSE-2.0
++
++   Unless required by applicable law or agreed to in writing, software
++   distributed under the License is distributed on an "AS IS" BASIS,
++   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++   See the License for the specific language governing permissions and
++   limitations under the License.
++
++indent = tab
++tab-size = 4
++*/
++
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <charconv>
++#include <cmath>
++#include <cstdint>
++#include <filesystem>
++#include <fstream>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++#include <fmt/format.h>
++
++#include "../btop_shared.hpp"
++
++namespace Gpu::Agx {
++
++	//? Read a sysfs file preserving newlines. Returns nullopt on open or read error (e.g. ENODATA
++	//? when a GPU thermal diode is power-gated while idle).
++	inline auto slurp_file(const std::filesystem::path& path) -> std::optional<std::string> {
++		std::ifstream file(path, std::ios::in | std::ios::binary);
++		if (not file.is_open()) return std::nullopt;
++		std::string out;
++		char buf[4096];
++		while (file.read(buf, sizeof(buf)) or file.gcount() > 0) {
++			out.append(buf, static_cast<std::size_t>(file.gcount()));
++		}
++		if (file.bad()) return std::nullopt;
++		return out;
++	}
++
++	inline auto trim_ws(std::string_view sv) -> std::string_view {
++		while (not sv.empty() and (sv.front() == ' ' or sv.front() == '\t' or sv.front() == '\r' or sv.front() == '\n')) {
++			sv.remove_prefix(1);
++		}
++		while (not sv.empty() and (sv.back() == ' ' or sv.back() == '\t' or sv.back() == '\r' or sv.back() == '\n')) {
++			sv.remove_suffix(1);
++		}
++		return sv;
++	}
++
++	inline auto parse_u64(std::string_view sv) -> std::optional<std::uint64_t> {
++		sv = trim_ws(sv);
++		if (sv.empty()) return std::nullopt;
++		std::uint64_t value = 0;
++		const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), value);
++		if (ec != std::errc{} or ptr != sv.data() + sv.size()) return std::nullopt;
++		return value;
++	}
++
++	inline auto parse_i64(std::string_view sv) -> std::optional<long long> {
++		sv = trim_ws(sv);
++		if (sv.empty()) return std::nullopt;
++		long long value = 0;
++		const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), value);
++		if (ec != std::errc{} or ptr != sv.data() + sv.size()) return std::nullopt;
++		return value;
++	}
++
++	//? Extract the trimmed value for "<key> <value>" matching at a line boundary.
++	inline auto line_value(std::string_view text, std::string_view key) -> std::optional<std::string_view> {
++		std::size_t start = 0;
++		while (start < text.size()) {
++			const std::size_t end = text.find('\n', start);
++			std::string_view line = (end == std::string_view::npos)
++				? text.substr(start)
++				: text.substr(start, end - start);
++			if (not line.empty() and line.back() == '\r') line.remove_suffix(1);
++			if (line.size() > key.size() and line.starts_with(key) and line[key.size()] == ' ') {
++				return trim_ws(line.substr(key.size() + 1));
++			}
++			if (end == std::string_view::npos) break;
++			start = end + 1;
++		}
++		return std::nullopt;
++	}
++
++	//? Parsed drm/asahi agx_stats snapshot (supports both Legacy G13/G14 and Qualified G17/M3 7.3 schemas).
++	struct StatsSample {
++		bool bare_unsupported = false;
++		std::optional<std::uint64_t> busy_ns;
++		std::optional<std::uint64_t> util_device_percent;
++		std::string utilisation_status;
++		std::optional<std::uint64_t> achieved_frequency_hz;
++		std::optional<std::uint64_t> requested_frequency_hz;
++		std::optional<std::uint64_t> power_mw;
++
++		[[nodiscard]] static auto unsupported() -> StatsSample {
++			StatsSample s{};
++			s.bare_unsupported = true;
++			return s;
++		}
++
++		[[nodiscard]] auto has_utilization() const -> bool {
++			if (bare_unsupported) return false;
++			if (busy_ns.has_value() or util_device_percent.has_value()) return true;
++			return not utilisation_status.empty() and utilisation_status != "unsupported";
++		}
++
++		[[nodiscard]] auto frequency_hz() const -> std::optional<std::uint64_t> {
++			if (achieved_frequency_hz.has_value()) return achieved_frequency_hz;
++			return requested_frequency_hz;
++		}
++	};
++
++	inline auto parse_agx_stats(std::string_view text) -> StatsSample {
++		StatsSample sample{};
++		const auto trimmed = trim_ws(text);
++		if (trimmed.empty() or trimmed == "unsupported") {
++			sample.bare_unsupported = true;
++			return sample;
++		}
++		if (const auto v = line_value(text, "busy_ns")) sample.busy_ns = parse_u64(*v);
++		if (const auto v = line_value(text, "util_device_percent")) sample.util_device_percent = parse_u64(*v);
++		if (const auto v = line_value(text, "utilisation_status")) sample.utilisation_status = std::string(*v);
++		if (const auto v = line_value(text, "achieved_frequency_hz")) sample.achieved_frequency_hz = parse_u64(*v);
++		if (const auto v = line_value(text, "requested_frequency_hz")) sample.requested_frequency_hz = parse_u64(*v);
++		if (const auto v = line_value(text, "power_mw")) sample.power_mw = parse_u64(*v);
++		return sample;
++	}
++
++	//? Parsed drm/asahi gpu_memory ledger snapshot (in bytes).
++	struct MemorySample {
++		bool present = false;
++		std::uint64_t user_resident = 0;
++		std::uint64_t kernel_resident = 0;
++		std::uint64_t limit = 0;
++
++		[[nodiscard]] auto used_bytes() const -> std::uint64_t {
++			return user_resident + kernel_resident;
++		}
++	};
++
++	inline auto parse_gpu_memory(std::string_view text) -> MemorySample {
++		MemorySample sample{};
++		const auto user = line_value(text, "user_resident").and_then(parse_u64);
++		const auto kernel = line_value(text, "kernel_resident").and_then(parse_u64);
++		const auto lim = line_value(text, "limit").and_then(parse_u64);
++		if (user.has_value() or kernel.has_value()) {
++			sample.present = true;
++			sample.user_resident = user.value_or(0);
++			sample.kernel_resident = kernel.value_or(0);
++			sample.limit = lim.value_or(0);
++		}
++		return sample;
++	}
++
++	//? Tracks monotonic busy_ns deltas for interval-accurate utilization, with fallback to util_device_percent.
++	struct BusyTracker {
++		static constexpr std::int64_t max_delta_ns = 300'000'000'000LL; //? 5 min guard against pause/jump
++
++		bool has_prev = false;
++		std::uint64_t prev_busy_ns = 0;
++		std::int64_t prev_mono_ns = 0;
++
++		static auto fallback_util(const StatsSample& sample) -> long long {
++			if (sample.util_device_percent.has_value()
++				and (sample.utilisation_status.empty() or sample.utilisation_status == "valid")) {
++				return std::clamp(static_cast<long long>(*sample.util_device_percent), 0LL, 100LL);
++			}
++			return 0LL;
++		}
++
++		auto update(const StatsSample& sample, std::int64_t mono_ns) -> long long {
++			if (sample.busy_ns.has_value()) {
++				const std::uint64_t cur_busy = *sample.busy_ns;
++				if (not has_prev) {
++					has_prev = true;
++					prev_busy_ns = cur_busy;
++					prev_mono_ns = mono_ns;
++					return fallback_util(sample);
++				}
++				const std::int64_t dt_ns = mono_ns - prev_mono_ns;
++				if (cur_busy < prev_busy_ns or dt_ns <= 0 or dt_ns > max_delta_ns) {
++					prev_busy_ns = cur_busy;
++					prev_mono_ns = mono_ns;
++					return fallback_util(sample);
++				}
++				const std::uint64_t d_busy = cur_busy - prev_busy_ns;
++				prev_busy_ns = cur_busy;
++				prev_mono_ns = mono_ns;
++				const long long pct = static_cast<long long>(
++					std::llround(static_cast<double>(d_busy) * 100.0 / static_cast<double>(dt_ns)));
++				return std::clamp(pct, 0LL, 100LL);
++			}
++			has_prev = false;
++			return fallback_util(sample);
++		}
++	};
++
++	inline auto map_soc_to_gpu_name(std::string_view token) -> std::optional<std::string_view> {
++		token = trim_ws(token);
++		if (token.starts_with("apple,")) token.remove_prefix(6);
++		if (token.starts_with("agx-")) token.remove_prefix(4);
++
++		static constexpr std::array<std::pair<std::string_view, std::string_view>, 17> table{{
++			{"t8103", "Apple M1 GPU"},
++			{"t6000", "Apple M1 Pro GPU"},
++			{"t6001", "Apple M1 Max GPU"},
++			{"t6002", "Apple M1 Ultra GPU"},
++			{"t8112", "Apple M2 GPU"},
++			{"t6020", "Apple M2 Pro GPU"},
++			{"t6021", "Apple M2 Max GPU"},
++			{"t6022", "Apple M2 Ultra GPU"},
++			{"t8122", "Apple M3 GPU"},
++			{"t6030", "Apple M3 Pro GPU"},
++			{"t6031", "Apple M3 Max GPU"},
++			{"t6032", "Apple M3 Max GPU"},
++			{"t6034", "Apple M3 Max GPU"},
++			{"t8140", "Apple A18 Pro GPU"},
++			{"t8132", "Apple M4 GPU"},
++			{"t6040", "Apple M4 Pro GPU"},
++			{"t6041", "Apple M4 Max GPU"},
++		}};
++
++		for (const auto& [soc, name] : table) {
++			if (token == soc) return name;
++		}
++		if (token == "t8142") return "Apple M5 GPU";
++		return std::nullopt;
++	}
++
++	//? Resolve human-friendly Apple GPU name matching macOS btop, with fallback to "Apple GPU (<compat>)".
++	inline auto resolve_gpu_name(std::string_view uevent_text, std::string_view dt_compatible = {}) -> std::string {
++		auto uevent_val = [&](std::string_view key) -> std::optional<std::string_view> {
++			std::size_t start = 0;
++			while (start < uevent_text.size()) {
++				const std::size_t end = uevent_text.find('\n', start);
++				std::string_view line = (end == std::string_view::npos)
++					? uevent_text.substr(start)
++					: uevent_text.substr(start, end - start);
++				if (not line.empty() and line.back() == '\r') line.remove_suffix(1);
++				if (line.size() > key.size() and line.starts_with(key) and line[key.size()] == '=') {
++					return trim_ws(line.substr(key.size() + 1));
++				}
++				if (end == std::string_view::npos) break;
++				start = end + 1;
++			}
++			return std::nullopt;
++		};
++
++		const auto compat0 = uevent_val("OF_COMPATIBLE_0");
++		if (compat0.has_value()) {
++			if (const auto mapped = map_soc_to_gpu_name(*compat0)) return std::string(*mapped);
++		}
++		if (const auto compat1 = uevent_val("OF_COMPATIBLE_1")) {
++			if (const auto mapped = map_soc_to_gpu_name(*compat1)) return std::string(*mapped);
++		}
++
++		//? Inspect null- or newline-delimited /proc/device-tree/compatible tokens when OF_COMPATIBLE_0 is generic.
++		std::size_t pos = 0;
++		while (pos < dt_compatible.size()) {
++			std::size_t end = dt_compatible.find_first_of("\0\n", pos, 2);
++			std::string_view tok = (end == std::string_view::npos)
++				? dt_compatible.substr(pos)
++				: dt_compatible.substr(pos, end - pos);
++			if (const auto mapped = map_soc_to_gpu_name(tok)) return std::string(*mapped);
++			if (end == std::string_view::npos) break;
++			pos = end + 1;
++		}
++
++		if (compat0.has_value() and not compat0->empty()) {
++			std::string_view suffix = *compat0;
++			if (suffix.starts_with("apple,")) suffix.remove_prefix(6);
++			else if (suffix.starts_with("gpu,")) suffix.remove_prefix(4);
++			if (not suffix.empty()) return fmt::format("Apple GPU ({})", suffix);
++		}
++		return "Apple GPU";
++	}
++
++	//? Discovers and reads Apple macsmc_hwmon GPU die temperatures (maximum across GPU sensors,
++	//? falling back to SoC Die Temperature or last valid reading while GPU diodes are power-gated).
++	struct HwmonTempSensors {
++		std::vector<std::filesystem::path> gpu_inputs;
++		std::filesystem::path soc_die_input;
++		std::optional<long long> last_valid_c;
++
++		[[nodiscard]] auto has_sensors() const -> bool {
++			return not gpu_inputs.empty() or not soc_die_input.empty();
++		}
++
++		static auto discover(const std::filesystem::path& hwmon_root = "/sys/class/hwmon") -> HwmonTempSensors {
++			HwmonTempSensors out{};
++			std::error_code ec;
++			if (not std::filesystem::is_directory(hwmon_root, ec)) return out;
++
++			std::filesystem::path soc_zone_input;
++			for (const auto& entry : std::filesystem::directory_iterator(hwmon_root, ec)) {
++				if (ec) break;
++				const auto name_opt = slurp_file(entry.path() / "name");
++				if (not name_opt.has_value()) continue;
++				const auto name = trim_ws(*name_opt);
++
++				if (name == "macsmc_soc_die") {
++					const auto input_path = entry.path() / "temp1_input";
++					if (std::filesystem::exists(input_path, ec)) {
++						soc_zone_input = input_path;
++					}
++					continue;
++				}
++				if (name != "macsmc_hwmon") continue;
++
++				for (const auto& node : std::filesystem::directory_iterator(entry.path(), ec)) {
++					if (ec) break;
++					const std::string fname = node.path().filename().string();
++					if (not fname.starts_with("temp") or not fname.ends_with("_label")) continue;
++
++					const auto label_opt = slurp_file(node.path());
++					if (not label_opt.has_value()) continue;
++					const auto label = trim_ws(*label_opt);
++
++					const std::string input_name = fname.substr(0, fname.size() - 6) + "_input";
++					const auto input_path = entry.path() / input_name;
++					if (not std::filesystem::exists(input_path, ec)) continue;
++
++					if (label.starts_with("GPU ") or label == "GPU" or label.starts_with("SoC die Tg")) {
++						out.gpu_inputs.push_back(input_path);
++					} else if (label == "SoC Die Temperature" and out.soc_die_input.empty()) {
++						out.soc_die_input = input_path;
++					}
++				}
++			}
++			if (out.soc_die_input.empty() and not soc_zone_input.empty()) {
++				out.soc_die_input = std::move(soc_zone_input);
++			}
++			std::sort(out.gpu_inputs.begin(), out.gpu_inputs.end());
++			return out;
++		}
++
++		static auto read_temp_c(const std::filesystem::path& path) -> std::optional<long long> {
++			const auto raw = slurp_file(path);
++			if (not raw.has_value()) return std::nullopt;
++			const auto milli = parse_i64(*raw);
++			//? Reject powered-down GPU diode placeholders (e.g. -2849 mC on M3) and implausible values.
++			if (not milli.has_value() or *milli < 5'000 or *milli >= 200'000) return std::nullopt;
++			return *milli / 1000;
++		}
++
++		auto read_max_celsius() -> long long {
++			std::optional<long long> max_c;
++			for (const auto& input : gpu_inputs) {
++				if (const auto c = read_temp_c(input)) {
++					if (not max_c.has_value() or *c > *max_c) max_c = *c;
++				}
++			}
++			if (max_c.has_value()) {
++				last_valid_c = *max_c;
++				return *max_c;
++			}
++			if (not soc_die_input.empty()) {
++				if (const auto soc = read_temp_c(soc_die_input)) return *soc;
++			}
++			return last_valid_c.value_or(0LL);
++		}
++	};
++
++#if defined(GPU_SUPPORT)
++	struct DeviceState {
++		std::filesystem::path device_dir;
++		BusyTracker busy_tracker;
++		HwmonTempSensors temp_sensors;
++		bool has_util = false;
++		bool has_mem_used = false;
++		bool has_mem_total = false;
++		bool has_clock = false;
++		bool has_power = false;
++		bool has_temp = false;
++
++		void collect_into(Gpu::gpu_info& gpu, long long& pwr_total_max, bool is_init, std::int64_t mono_ns) {
++			const auto stats_raw = slurp_file(device_dir / "agx_stats");
++			const auto stats = stats_raw.has_value() ? parse_agx_stats(*stats_raw) : StatsSample::unsupported();
++
++			const auto mem_raw = slurp_file(device_dir / "gpu_memory");
++			const auto mem = mem_raw.has_value() ? parse_gpu_memory(*mem_raw) : MemorySample{};
++
++			if (is_init) {
++				has_util = stats.has_utilization();
++				has_mem_used = mem.present;
++				has_mem_total = mem.present and mem.limit > 0;
++				has_clock = stats.frequency_hz().has_value();
++				has_power = stats.power_mw.has_value();
++				has_temp = temp_sensors.has_sensors();
++
++				gpu.supported_functions = {
++					.gpu_utilization = has_util,
++					.mem_utilization = false,
++					.gpu_clock = has_clock,
++					.mem_clock = false,
++					.pwr_usage = has_power,
++					.pwr_state = false,
++					.temp_info = has_temp,
++					.mem_total = has_mem_total,
++					.mem_used = has_mem_used,
++					.pcie_txrx = false,
++					.encoder_utilization = false,
++					.decoder_utilization = false,
++				};
++
++				if (has_power) {
++					gpu.pwr_max_usage = 20'000; //? 20W initial floor, auto-expands like macOS AppleSilicon
++					pwr_total_max += gpu.pwr_max_usage;
++				} else {
++					gpu.pwr_max_usage = 0;
++				}
++
++				if (has_temp) {
++					gpu.temp_max = 100;
++					gpu.temp.clear();
++				}
++			}
++
++			if (has_util) {
++				gpu.gpu_percent.at("gpu-totals").push_back(busy_tracker.update(stats, mono_ns));
++			}
++
++			if (has_clock) {
++				if (const auto hz = stats.frequency_hz()) {
++					gpu.gpu_clock_speed = static_cast<unsigned int>((*hz + 500'000ULL) / 1'000'000ULL);
++				}
++			}
++
++			if (has_power) {
++				gpu.pwr_usage = static_cast<long long>(stats.power_mw.value_or(0));
++				if (gpu.pwr_usage > gpu.pwr_max_usage) {
++					pwr_total_max += (gpu.pwr_usage - gpu.pwr_max_usage);
++					gpu.pwr_max_usage = gpu.pwr_usage;
++				}
++				const long long pct = (gpu.pwr_max_usage > 0)
++					? std::clamp(static_cast<long long>(std::llround(
++						static_cast<double>(gpu.pwr_usage) * 100.0 / static_cast<double>(gpu.pwr_max_usage))), 0LL, 100LL)
++					: 0LL;
++				gpu.gpu_percent.at("gpu-pwr-totals").push_back(pct);
++			}
++
++			if (has_temp) {
++				gpu.temp.push_back(temp_sensors.read_max_celsius());
++			}
++
++			if (has_mem_used) {
++				gpu.mem_used = static_cast<long long>(mem.used_bytes());
++				if (has_mem_total) {
++					gpu.mem_total = static_cast<long long>(mem.limit);
++					const long long pct = (gpu.mem_total > 0)
++						? std::clamp(static_cast<long long>(std::llround(
++							static_cast<double>(gpu.mem_used) * 100.0 / static_cast<double>(gpu.mem_total))), 0LL, 100LL)
++						: 0LL;
++					gpu.gpu_percent.at("gpu-vram-totals").push_back(pct);
++				}
++			}
++		}
++	};
++#endif
++
++} // namespace Gpu::Agx
+diff --git a/src/linux/btop_collect.cpp b/src/linux/btop_collect.cpp
+index 74fd380..f5388f1 100644
+--- a/src/linux/btop_collect.cpp
++++ b/src/linux/btop_collect.cpp
+@@ -56,6 +56,10 @@ tab-size = 4
+ #include "../btop_shared.hpp"
+ #include "../btop_tools.hpp"
+ 
++#if defined(GPU_SUPPORT)
++	#include "agx_stats.hpp"
++#endif
++
+ #if defined(GPU_SUPPORT) && defined(INTEL_GPU_SUPPORT)
+ 	// Redefining C++ keywords fortunately has a warning in clang, however it's unavoidable here
+ 	// since the C library uses "class" as a struct member and keywords are not allowed to be used
+@@ -319,6 +323,18 @@ namespace Gpu {
+ 		uint32_t device_count = 0;
+ 		vector<device_paths> devices;
+ 	}
++
++	//? Apple AGX GPU (drm/asahi / aurora kernel) data collection via agx_stats, gpu_memory,
++	//? and macsmc_hwmon thermal sensors.
++	namespace Agx {
++		bool initialized = false;
++		bool init();
++		bool shutdown();
++		template <bool is_init> bool collect(gpu_info* gpus_slice);
++		uint32_t device_count = 0;
++		size_t slice_offset = 0;
++		vector<DeviceState> devices;
++	}
+ }
+ 
+ #endif // GPU_SUPPORT
+@@ -409,6 +425,10 @@ namespace Shared {
+ 		}
+ 	#endif
+ 
++		if (shown_gpus.contains("apple")) {
++			Gpu::Agx::init();
++		}
++
+ 		if (not Gpu::gpu_names.empty()) {
+ 			for (auto const& [key, _] : Gpu::gpus[0].gpu_percent)
+ 				Cpu::available_fields.push_back(key);
+@@ -2217,6 +2237,97 @@ namespace Gpu {
+ 		template bool collect<1>(gpu_info*);
+ 	}
+ 
++	namespace Agx {
++		static auto monotonic_now_ns() -> std::int64_t {
++			struct timespec ts{};
++			clock_gettime(CLOCK_MONOTONIC, &ts);
++			return static_cast<std::int64_t>(ts.tv_sec) * 1'000'000'000LL + static_cast<std::int64_t>(ts.tv_nsec);
++		}
++
++		bool init() {
++			if (initialized) return false;
++			devices.clear();
++
++			const std::filesystem::path drm_root("/sys/class/drm");
++			std::error_code ec;
++			if (not std::filesystem::is_directory(drm_root, ec)) {
++				Logger::debug("apple agx: /sys/class/drm not present");
++				return false;
++			}
++
++			vector<std::filesystem::path> card_devices;
++			for (const auto& entry : std::filesystem::directory_iterator(drm_root, ec)) {
++				if (ec) break;
++				if (not Asysfs::is_card_node(entry.path().filename().string())) continue;
++				const auto dev = entry.path() / "device";
++				if (std::filesystem::exists(dev / "agx_stats", ec)) {
++					card_devices.push_back(dev);
++				}
++			}
++			std::sort(card_devices.begin(), card_devices.end());
++
++			const auto hwmon = HwmonTempSensors::discover();
++			for (const auto& dev : card_devices) {
++				const auto stats_raw = slurp_file(dev / "agx_stats");
++				const auto stats = stats_raw.has_value() ? parse_agx_stats(*stats_raw) : StatsSample::unsupported();
++				const auto mem_raw = slurp_file(dev / "gpu_memory");
++				const auto mem = mem_raw.has_value() ? parse_gpu_memory(*mem_raw) : MemorySample{};
++
++				if (not stats.has_utilization() and not mem.present and not stats.frequency_hz().has_value()
++					and not stats.power_mw.has_value() and not hwmon.has_sensors()) {
++					Logger::debug("apple agx: skipping {} — no readable metrics", dev.string());
++					continue;
++				}
++
++				DeviceState state{};
++				state.device_dir = dev;
++				state.temp_sensors = hwmon;
++				devices.push_back(std::move(state));
++			}
++
++			device_count = static_cast<uint32_t>(devices.size());
++			if (device_count == 0) {
++				Logger::debug("apple agx: no agx_stats found in /sys/class/drm");
++				return false;
++			}
++
++			const auto dt_compat = slurp_file("/proc/device-tree/compatible").value_or("");
++			slice_offset = gpus.size();
++			gpus.resize(slice_offset + device_count);
++			gpu_names.resize(slice_offset + device_count);
++			for (uint32_t i = 0; i < device_count; ++i) {
++				const auto uevent = slurp_file(devices[i].device_dir / "uevent").value_or("");
++				gpu_names[slice_offset + i] = resolve_gpu_name(uevent, dt_compat);
++			}
++
++			initialized = true;
++			Logger::info("Using drm/asahi agx_stats for {} Apple GPU(s)", device_count);
++			Agx::collect<1>(gpus.data() + slice_offset);
++			return true;
++		}
++
++		bool shutdown() {
++			if (not initialized) return false;
++			devices.clear();
++			device_count = 0;
++			slice_offset = 0;
++			initialized = false;
++			return true;
++		}
++
++		template <bool is_init> bool collect(gpu_info* gpus_slice) {
++			if (not initialized) return false;
++			const auto now_ns = monotonic_now_ns();
++			for (uint32_t i = 0; i < device_count; ++i) {
++				devices[i].collect_into(gpus_slice[i], gpu_pwr_total_max, is_init, now_ns);
++			}
++			return true;
++		}
++
++		template bool collect<0>(gpu_info*);
++		template bool collect<1>(gpu_info*);
++	}
++
+ 	//? Collect data from GPU-specific libraries
+ 	auto collect(bool no_update) -> vector<gpu_info>& {
+ 		if (Runner::stopping or (no_update and not gpus.empty())) return gpus;
+@@ -2230,6 +2341,7 @@ namespace Gpu {
+ 	#ifdef INTEL_GPU_SUPPORT
+ 		Intel::collect<0>(gpus.data() + Nvml::device_count + Rsmi::device_count + Asysfs::device_count); // size = Intel::device_count
+ 	#endif
++		Agx::collect<0>(gpus.data() + Agx::slice_offset); // size = Agx::device_count
+ 
+ 		//* Calculate average usage
+ 		long long avg = 0;
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index c52cf79..5a53dfd 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -13,7 +13,7 @@ add_library(libbtop_test)
+ target_include_directories(libbtop_test PUBLIC ${PROJECT_SOURCE_DIR}/src)
+ target_link_libraries(libbtop_test libbtop GTest::gtest_main)
+ 
+-add_executable(btop_test cpu_names.cpp tools.cpp)
++add_executable(btop_test cpu_names.cpp tools.cpp agx_gpu.cpp)
+ target_link_libraries(btop_test libbtop_test)
+ 
+ include(GoogleTest)
+diff --git a/tests/agx_gpu.cpp b/tests/agx_gpu.cpp
+new file mode 100644
+index 0000000..aa6323f
+--- /dev/null
++++ b/tests/agx_gpu.cpp
+@@ -0,0 +1,351 @@
++// SPDX-License-Identifier: Apache-2.0
++
++#include "linux/agx_stats.hpp"
++
++#include <chrono>
++#include <filesystem>
++#include <fstream>
++#include <string>
++
++#include <gtest/gtest.h>
++
++namespace fs = std::filesystem;
++
++namespace {
++
++	struct TempDir {
++		fs::path path;
++
++		TempDir() {
++			const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
++			path = fs::temp_directory_path() / ("btop_agx_test_" + std::to_string(stamp));
++			fs::create_directories(path);
++		}
++
++		~TempDir() {
++			std::error_code ec;
++			fs::remove_all(path, ec);
++		}
++
++		void write(const fs::path& rel, const std::string& content) const {
++			const auto full = path / rel;
++			fs::create_directories(full.parent_path());
++			std::ofstream f(full, std::ios::out | std::ios::binary | std::ios::trunc);
++			f << content;
++		}
++	};
++
++} // namespace
++
++TEST(agx_gpu, parse_legacy_73_stats) {
++	constexpr std::string_view raw =
++		"busy_ns 5999930712\n"
++		"jobs 2132\n"
++		"pstate 6\n"
++		"power_mw 15502\n"
++		"util1 100\n"
++		"util2 100\n"
++		"util3 0\n"
++		"util4 100\n"
++		"temperature_raw 24951\n"
++		"temperature_scale 8\n"
++		"requested_frequency_hz 1296000000\n";
++
++	const auto sample = Gpu::Agx::parse_agx_stats(raw);
++	EXPECT_FALSE(sample.bare_unsupported);
++	EXPECT_TRUE(sample.has_utilization());
++	ASSERT_TRUE(sample.busy_ns.has_value());
++	EXPECT_EQ(*sample.busy_ns, 5999930712ULL);
++	EXPECT_FALSE(sample.util_device_percent.has_value());
++	ASSERT_TRUE(sample.power_mw.has_value());
++	EXPECT_EQ(*sample.power_mw, 15502ULL);
++	ASSERT_TRUE(sample.frequency_hz().has_value());
++	EXPECT_EQ(*sample.frequency_hz(), 1296000000ULL);
++}
++
++TEST(agx_gpu, parse_qualified_g17_neo_stats) {
++	constexpr std::string_view raw =
++		"utilisation_status valid\n"
++		"util_tiler_percent 24\n"
++		"util_renderer_percent 41\n"
++		"util_device_percent 45\n"
++		"pstate_status valid\n"
++		"pstate 5\n"
++		"requested_frequency_hz unsupported\n"
++		"achieved_frequency_hz 918000000\n"
++		"busy_ns 123456789\n"
++		"power_mw unsupported\n"
++		"temperature_raw unsupported\n"
++		"utilisation_source firmware-statistics-tag-0x13\n";
++
++	const auto sample = Gpu::Agx::parse_agx_stats(raw);
++	EXPECT_FALSE(sample.bare_unsupported);
++	EXPECT_TRUE(sample.has_utilization());
++	EXPECT_EQ(sample.utilisation_status, "valid");
++	ASSERT_TRUE(sample.util_device_percent.has_value());
++	EXPECT_EQ(*sample.util_device_percent, 45ULL);
++	ASSERT_TRUE(sample.busy_ns.has_value());
++	EXPECT_EQ(*sample.busy_ns, 123456789ULL);
++	ASSERT_TRUE(sample.achieved_frequency_hz.has_value());
++	EXPECT_EQ(*sample.frequency_hz(), 918000000ULL);
++	EXPECT_FALSE(sample.power_mw.has_value());
++}
++
++TEST(agx_gpu, parse_bare_unsupported_and_stale) {
++	const auto unsup = Gpu::Agx::parse_agx_stats("unsupported\n");
++	EXPECT_TRUE(unsup.bare_unsupported);
++	EXPECT_FALSE(unsup.has_utilization());
++
++	constexpr std::string_view stale_raw =
++		"utilisation_status stale\n"
++		"util_device_percent unsupported\n"
++		"pstate_status valid\n"
++		"pstate 0\n"
++		"achieved_frequency_hz 0\n"
++		"busy_ns unsupported\n"
++		"power_mw unsupported\n";
++
++	const auto stale = Gpu::Agx::parse_agx_stats(stale_raw);
++	EXPECT_FALSE(stale.bare_unsupported);
++	EXPECT_TRUE(stale.has_utilization());
++	ASSERT_TRUE(stale.achieved_frequency_hz.has_value());
++	EXPECT_EQ(*stale.achieved_frequency_hz, 0ULL);
++
++	Gpu::Agx::BusyTracker tracker{};
++	EXPECT_EQ(tracker.update(stale, 1'000'000'000LL), 0LL);
++}
++
++TEST(agx_gpu, busy_ns_delta_and_edge_cases) {
++	Gpu::Agx::BusyTracker tracker{};
++
++	Gpu::Agx::StatsSample s0{};
++	s0.busy_ns = 100'000'000ULL;
++	s0.util_device_percent = 37;
++	s0.utilisation_status = "valid";
++	//? Init tick seeds from util_device_percent when present.
++	EXPECT_EQ(tracker.update(s0, 1'000'000'000LL), 37LL);
++
++	//? 50% busy over 2 seconds (1.0s busy / 2.0s monotonic).
++	Gpu::Agx::StatsSample s1{};
++	s1.busy_ns = 1'100'000'000ULL;
++	s1.util_device_percent = 12; //? busy_ns delta takes precedence over snapshot
++	s1.utilisation_status = "valid";
++	EXPECT_EQ(tracker.update(s1, 3'000'000'000LL), 50LL);
++
++	//? Clamped at 100% when busy_ns slightly exceeds wall clock due to window rounding.
++	Gpu::Agx::StatsSample s2{};
++	s2.busy_ns = 2'700'000'000ULL;
++	EXPECT_EQ(tracker.update(s2, 4'500'000'000LL), 100LL);
++
++	//? Counter regression resets baseline safely without underflow.
++	Gpu::Agx::StatsSample s3{};
++	s3.busy_ns = 50'000'000ULL;
++	EXPECT_EQ(tracker.update(s3, 6'500'000'000LL), 0LL);
++
++	//? Normal delta resumes cleanly after reset (25% over 2s).
++	Gpu::Agx::StatsSample s4{};
++	s4.busy_ns = 550'000'000ULL;
++	EXPECT_EQ(tracker.update(s4, 8'500'000'000LL), 25LL);
++
++	//? Huge pause/suspend jump (>5 min) resets cleanly instead of smearing.
++	Gpu::Agx::StatsSample s5{};
++	s5.busy_ns = 600'000'000ULL;
++	EXPECT_EQ(tracker.update(s5, 400'000'000'000LL), 0LL);
++
++	//? Fallback to util_device_percent when busy_ns disappears.
++	Gpu::Agx::StatsSample s6{};
++	s6.util_device_percent = 64;
++	s6.utilisation_status = "valid";
++	EXPECT_EQ(tracker.update(s6, 402'000'000'000LL), 64LL);
++}
++
++TEST(agx_gpu, parse_gpu_memory_and_limit_zero) {
++	constexpr std::string_view with_limit =
++		"user_committed 604340224\n"
++		"user_resident 604340224\n"
++		"kernel_resident 61603840\n"
++		"limit 10821194055\n"
++		"client_limit 8075517952\n"
++		"refused 0\n"
++		"user_kept 0\n";
++
++	const auto m1 = Gpu::Agx::parse_gpu_memory(with_limit);
++	EXPECT_TRUE(m1.present);
++	EXPECT_EQ(m1.used_bytes(), 665944064ULL);
++	EXPECT_EQ(m1.limit, 10821194055ULL);
++
++	constexpr std::string_view zero_limit =
++		"user_resident 104857600\n"
++		"kernel_resident 16777216\n"
++		"limit 0\n";
++
++	const auto m0 = Gpu::Agx::parse_gpu_memory(zero_limit);
++	EXPECT_TRUE(m0.present);
++	EXPECT_EQ(m0.used_bytes(), 121634816ULL);
++	EXPECT_EQ(m0.limit, 0ULL);
++}
++
++TEST(agx_gpu, resolve_friendly_gpu_names) {
++	EXPECT_EQ(Gpu::Agx::resolve_gpu_name("DRIVER=aurora\nOF_COMPATIBLE_0=apple,agx-t6000\nOF_COMPATIBLE_1=apple,agx-g13x\n"),
++		"Apple M1 Pro GPU");
++	EXPECT_EQ(Gpu::Agx::resolve_gpu_name("OF_COMPATIBLE_0=apple,agx-t8103\n"), "Apple M1 GPU");
++	EXPECT_EQ(Gpu::Agx::resolve_gpu_name("OF_COMPATIBLE_0=apple,agx-t6021\n"), "Apple M2 Max GPU");
++	EXPECT_EQ(Gpu::Agx::resolve_gpu_name("OF_COMPATIBLE_0=apple,agx-t8122\n"), "Apple M3 GPU");
++	EXPECT_EQ(Gpu::Agx::resolve_gpu_name("OF_COMPATIBLE_0=apple,agx-t6030\n"), "Apple M3 Pro GPU");
++	EXPECT_EQ(Gpu::Agx::resolve_gpu_name("OF_COMPATIBLE_0=apple,agx-t8140\n"), "Apple A18 Pro GPU");
++	EXPECT_EQ(Gpu::Agx::resolve_gpu_name("OF_COMPATIBLE_0=apple,agx-g17s\n", std::string("apple,j614s\0apple,t6040\0", 24)),
++		"Apple M4 Pro GPU");
++	EXPECT_EQ(Gpu::Agx::resolve_gpu_name("OF_COMPATIBLE_0=apple,agx-g17s\n"), "Apple GPU (agx-g17s)");
++	EXPECT_EQ(Gpu::Agx::resolve_gpu_name(""), "Apple GPU");
++}
++
++TEST(agx_gpu, hwmon_gpu_temp_max_and_idle_fallback) {
++	TempDir tmp;
++	tmp.write("hwmon0/name", "nvme\n");
++	tmp.write("hwmon0/temp1_label", "Composite\n");
++	tmp.write("hwmon0/temp1_input", "31000\n");
++
++	tmp.write("hwmon2/name", "macsmc_hwmon\n");
++	tmp.write("hwmon2/temp5_label", "GPU Tg04\n");
++	tmp.write("hwmon2/temp5_input", "48289\n");
++	tmp.write("hwmon2/temp6_label", "GPU Tg05\n");
++	tmp.write("hwmon2/temp6_input", "57489\n");
++	tmp.write("hwmon2/temp7_label", "GPU Tg0C\n");
++	tmp.write("hwmon2/temp7_input", ""); //? simulates power-gated/unreadable sensor
++	tmp.write("hwmon2/temp9_label", "SoC Die Temperature\n");
++	tmp.write("hwmon2/temp9_input", "54166\n");
++
++	auto sensors = Gpu::Agx::HwmonTempSensors::discover(tmp.path);
++	ASSERT_TRUE(sensors.has_sensors());
++	EXPECT_EQ(sensors.gpu_inputs.size(), 3U);
++	//? Maximum across readable GPU sensors (57489 mC -> 57 C).
++	EXPECT_EQ(sensors.read_max_celsius(), 57LL);
++
++	//? When all GPU sensors go power-gated (empty/unreadable), falls back to SoC Die Temperature.
++	tmp.write("hwmon2/temp5_input", "");
++	tmp.write("hwmon2/temp6_input", "");
++	EXPECT_EQ(sensors.read_max_celsius(), 54LL);
++
++	//? Without SoC Die sensor, falls back to last valid GPU reading.
++	sensors.soc_die_input.clear();
++	EXPECT_EQ(sensors.read_max_celsius(), 57LL);
++}
++
++TEST(agx_gpu, hwmon_m3_soc_die_tg_sentinel_and_zone_fallback) {
++	TempDir tmp;
++	tmp.write("hwmon0/name", "macsmc_hwmon\n");
++	tmp.write("hwmon0/temp11_label", "SoC die Tg0D\n");
++	tmp.write("hwmon0/temp11_input", "-2849\n"); //? power-gated M3 GPU diode sentinel
++	tmp.write("hwmon0/temp12_label", "SoC die Tg0P\n");
++	tmp.write("hwmon0/temp12_input", "-2849\n");
++	tmp.write("hwmon0/temp17_label", "SoC die Te05\n");
++	tmp.write("hwmon0/temp17_input", "31357\n");
++
++	tmp.write("hwmon3/name", "macsmc_soc_die\n");
++	tmp.write("hwmon3/temp1_input", "35635\n");
++
++	auto sensors = Gpu::Agx::HwmonTempSensors::discover(tmp.path);
++	ASSERT_TRUE(sensors.has_sensors());
++	EXPECT_EQ(sensors.gpu_inputs.size(), 2U);
++	EXPECT_FALSE(sensors.soc_die_input.empty());
++	//? Powered-down -2849 mC readings are ignored; falls back to macsmc_soc_die zone (35 C).
++	EXPECT_EQ(sensors.read_max_celsius(), 35LL);
++
++	//? When GPU wakes up, active SoC die Tg* sensors take precedence over macsmc_soc_die.
++	tmp.write("hwmon0/temp11_input", "49200\n");
++	tmp.write("hwmon0/temp12_input", "52800\n");
++	EXPECT_EQ(sensors.read_max_celsius(), 52LL);
++}
++
++#if defined(GPU_SUPPORT)
++TEST(agx_gpu, device_state_legacy_and_limit_zero_invariants) {
++	TempDir tmp;
++	tmp.write("gpu/agx_stats",
++		"busy_ns 100000000\n"
++		"power_mw 15000\n"
++		"requested_frequency_hz 1296000000\n");
++	tmp.write("gpu/gpu_memory",
++		"user_resident 500000000\n"
++		"kernel_resident 50000000\n"
++		"limit 0\n");
++	tmp.write("hwmon/hwmon2/name", "macsmc_hwmon\n");
++	tmp.write("hwmon/hwmon2/temp5_label", "GPU Tg05\n");
++	tmp.write("hwmon/hwmon2/temp5_input", "56300\n");
++
++	Gpu::Agx::DeviceState state{};
++	state.device_dir = tmp.path / "gpu";
++	state.temp_sensors = Gpu::Agx::HwmonTempSensors::discover(tmp.path / "hwmon");
++
++	Gpu::gpu_info gpu{};
++	long long pwr_total_max = 0;
++
++	//? Init tick with limit == 0: mem_used enabled, mem_total disabled (no empty gpu-vram-totals crash).
++	state.collect_into(gpu, pwr_total_max, true, 1'000'000'000LL);
++	EXPECT_TRUE(gpu.supported_functions.gpu_utilization);
++	EXPECT_TRUE(gpu.supported_functions.gpu_clock);
++	EXPECT_TRUE(gpu.supported_functions.pwr_usage);
++	EXPECT_TRUE(gpu.supported_functions.temp_info);
++	EXPECT_TRUE(gpu.supported_functions.mem_used);
++	EXPECT_FALSE(gpu.supported_functions.mem_total);
++	ASSERT_FALSE(gpu.gpu_percent.at("gpu-totals").empty());
++	ASSERT_FALSE(gpu.gpu_percent.at("gpu-pwr-totals").empty());
++	ASSERT_FALSE(gpu.temp.empty());
++	EXPECT_EQ(gpu.gpu_clock_speed, 1296U);
++	EXPECT_EQ(gpu.pwr_usage, 15000LL);
++	EXPECT_EQ(gpu.pwr_max_usage, 20000LL);
++	EXPECT_EQ(pwr_total_max, 20000LL);
++	EXPECT_EQ(gpu.temp.back(), 56LL);
++	EXPECT_EQ(gpu.mem_used, 550000000LL);
++
++	//? Second tick: power exceeds 20W floor -> pwr_max_usage and pwr_total_max auto-expand.
++	tmp.write("gpu/agx_stats",
++		"busy_ns 1600000000\n"
++		"power_mw 25000\n"
++		"requested_frequency_hz 1296000000\n");
++	state.collect_into(gpu, pwr_total_max, false, 3'000'000'000LL);
++	EXPECT_EQ(gpu.gpu_percent.at("gpu-totals").back(), 75LL);
++	EXPECT_EQ(gpu.pwr_max_usage, 25000LL);
++	EXPECT_EQ(pwr_total_max, 25000LL);
++	EXPECT_EQ(gpu.gpu_percent.at("gpu-pwr-totals").back(), 100LL);
++}
++
++TEST(agx_gpu, device_state_g17_neo_and_runtime_limit_drop) {
++	TempDir tmp;
++	tmp.write("gpu/agx_stats",
++		"utilisation_status valid\n"
++		"util_device_percent 42\n"
++		"achieved_frequency_hz 918000000\n"
++		"busy_ns unsupported\n"
++		"power_mw unsupported\n"
++		"temperature_raw unsupported\n");
++	tmp.write("gpu/gpu_memory",
++		"user_resident 200000000\n"
++		"kernel_resident 50000000\n"
++		"limit 1000000000\n");
++
++	Gpu::Agx::DeviceState state{};
++	state.device_dir = tmp.path / "gpu";
++
++	Gpu::gpu_info gpu{};
++	long long pwr_total_max = 0;
++
++	state.collect_into(gpu, pwr_total_max, true, 1'000'000'000LL);
++	EXPECT_TRUE(gpu.supported_functions.gpu_utilization);
++	EXPECT_TRUE(gpu.supported_functions.gpu_clock);
++	EXPECT_FALSE(gpu.supported_functions.pwr_usage);
++	EXPECT_FALSE(gpu.supported_functions.temp_info);
++	EXPECT_TRUE(gpu.supported_functions.mem_used);
++	EXPECT_TRUE(gpu.supported_functions.mem_total);
++	EXPECT_EQ(gpu.gpu_percent.at("gpu-totals").back(), 42LL);
++	EXPECT_EQ(gpu.gpu_clock_speed, 918U);
++	EXPECT_EQ(gpu.gpu_percent.at("gpu-vram-totals").back(), 25LL);
++
++	//? Runtime transition: user disables GPU memory limit (limit -> 0); deque stays non-empty and safe.
++	tmp.write("gpu/gpu_memory",
++		"user_resident 200000000\n"
++		"kernel_resident 50000000\n"
++		"limit 0\n");
++	state.collect_into(gpu, pwr_total_max, false, 3'000'000'000LL);
++	EXPECT_EQ(gpu.gpu_percent.at("gpu-vram-totals").back(), 0LL);
++}
++#endif
+-- 
+2.50.1 (Apple Git-155)
+

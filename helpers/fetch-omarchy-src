@@ -1,0 +1,47 @@
+#!/bin/bash
+# Fetch the pinned omacom/omarchy commit once (shallow) and verify both
+# lockstep consistency across the given packages and the exact makepkg
+# git-archive SHA-256 recorded in their PKGBUILDs.
+#
+# Usage: helpers/fetch-omarchy-src <dest-dir> <pkg>...
+set -euo pipefail
+
+DEST=${1:?Usage: helpers/fetch-omarchy-src <dest-dir> <pkg>...}
+shift
+(( $# > 0 )) || { echo "Usage: helpers/fetch-omarchy-src <dest-dir> <pkg>..." >&2; exit 2; }
+
+UPSTREAM=${OMARCHY_UPSTREAM_URL:-https://github.com/omacom/omarchy.git}
+commit=""
+expected_sum=""
+
+for pkg in "$@"; do
+  pb="pkgbuilds/$pkg/PKGBUILD"
+  [[ -f "$pb" ]] || { echo "missing PKGBUILD: $pb" >&2; exit 1; }
+  c=$(env -u OMARCHY_SRC bash -c 'source "$1" >/dev/null 2>&1 && printf "%s" "${_commit:-}"' _ "$pb" || true)
+  scount=$(env -u OMARCHY_SRC bash -c 'source "$1" >/dev/null 2>&1 && printf "%d" "${#sha256sums[@]}"' _ "$pb" || true)
+  [[ "$c" =~ ^[0-9a-f]{40}$ ]] || { echo "invalid _commit in $pb: ${c:-unset}" >&2; exit 1; }
+  [[ "$scount" == "1" ]] || { echo "invalid sha256sums in $pb: expected 1 checksum, got ${scount:-0}" >&2; exit 1; }
+  s=$(env -u OMARCHY_SRC bash -c 'source "$1" >/dev/null 2>&1 && printf "%s" "${sha256sums[0]}"' _ "$pb" || true)
+  [[ "$s" =~ ^[0-9a-f]{64}$ ]] || { echo "invalid sha256sums in $pb: ${s:-unset}" >&2; exit 1; }
+  if [[ -n "$commit" && ( "$c" != "$commit" || "$s" != "$expected_sum" ) ]]; then
+    echo "lockstep mismatch in $pb: _commit=$c sha256=$s (expected $commit / $expected_sum)" >&2
+    exit 1
+  fi
+  commit=$c
+  expected_sum=$s
+done
+
+git init -q "$DEST"
+git -C "$DEST" fetch -q --depth=1 --no-tags "$UPSTREAM" "$commit"
+git -C "$DEST" checkout -q --detach FETCH_HEAD
+[[ $(git -C "$DEST" rev-parse HEAD) == "$commit" ]] || { echo "HEAD mismatch after fetch" >&2; exit 1; }
+
+# Match makepkg's libmakepkg/source/git.sh calc_checksum_git() verbatim.
+mkdir -p "$DEST/.git/info"
+printf '* -export-subst -export-ignore\n' > "$DEST/.git/info/attributes"
+actual_sum=$(git -c core.abbrev=no -C "$DEST" archive --format tar "$commit" | sha256sum | cut -d' ' -f1)
+if [[ "$actual_sum" != "$expected_sum" ]]; then
+  echo "omarchy source sha256 mismatch: expected $expected_sum, got $actual_sum" >&2
+  exit 1
+fi
+chmod -R a+rX "$DEST"

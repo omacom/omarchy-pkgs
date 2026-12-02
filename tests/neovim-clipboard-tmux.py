@@ -7,14 +7,50 @@ import os
 from pathlib import Path
 import pty
 import select
+import signal
+import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import termios
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
 PROVIDER = ROOT / "pkgbuilds/omarchy-nvim/remote_clipboard.lua"
+
+
+def stop_proc(proc):
+    try:
+        proc.kill()
+        proc.wait(timeout=2)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    finally:
+        try:
+            if proc.stdout is not None:
+                proc.stdout.close()
+        except OSError:
+            pass
+        finally:
+            if proc.stderr is not None:
+                try:
+                    proc.stderr.close()
+                except OSError:
+                    pass
+
+
+def run_bounded(args, timeout, **kwargs):
+    proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, **kwargs)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+        return proc.returncode, out, err, True
+    except subprocess.TimeoutExpired:
+        stop_proc(proc)
+        return None, "", "", proc.poll() is not None
+    except BaseException:
+        stop_proc(proc)
+        raise
 
 
 def drain(fd, seconds=0.1):
@@ -33,9 +69,17 @@ with tempfile.TemporaryDirectory(prefix="nvim-tmux-test-") as directory:
     root = Path(directory)
     command = ["tmux", "-S", str(root / "socket"), "-f", "/dev/null"]
     clients = []
+    interrupted = []
 
     def tmux(*args):
-        return subprocess.check_output(command + list(args), text=True)
+        if interrupted:
+            raise KeyboardInterrupt
+        rc, out, err, _ = run_bounded(
+            command + list(args), 15, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        assert rc is not None, f"tmux {args} timed out"
+        assert rc == 0, err or f"tmux {args} exited {rc}"
+        return out
 
     driver = root / "driver.lua"
     driver.write_text(r'''
@@ -51,6 +95,8 @@ end
 ''')
 
     def nvim(operation, lines=None, regtype="v"):
+        if interrupted:
+            raise KeyboardInterrupt
         request = root / "request.json"
         request.write_text(json.dumps(dict(operation=operation, lines=lines, regtype=regtype)))
         env = dict(os.environ)
@@ -62,13 +108,18 @@ end
             SSH_CONNECTION="test", TEST_PROVIDER=str(PROVIDER),
             TEST_REQUEST=str(request),
         )
-        result = subprocess.run(
+        rc, out, err, _ = run_bounded(
             ["nvim", "--clean", "-n", "--headless", "-i", "NONE", "-l", str(driver)],
-            env=env, cwd=root, capture_output=True, text=True, timeout=15,
+            15, env=env, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
-        assert result.returncode == 0, result.stderr
+        assert rc is not None, "nvim timed out"
+        assert rc == 0, err or f"nvim exited {rc}"
         if operation == "paste":
-            return json.loads(result.stdout)
+            return json.loads(out)
+
+    prev_sigint = signal.getsignal(signal.SIGINT)
+    if prev_sigint is not signal.SIG_IGN:
+        signal.signal(signal.SIGINT, lambda _s, _f: interrupted.append(True))
 
     try:
         tmux("new-session", "-d", "-s", "A")
@@ -108,6 +159,8 @@ end
 
         # Attach three PTYs, never the developer's terminal or clipboard.
         for session in ("A", "A", "B"):
+            if interrupted:
+                raise KeyboardInterrupt
             master, slave = pty.openpty()
             fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 
@@ -142,7 +195,67 @@ end
             assert nvim("paste") == [payload], "export policy broke internal paste"
         print("ok - real clients: export policy, policy changes, selected-client isolation")
     finally:
-        subprocess.run(command + ["kill-server"], capture_output=True)
-        for fd, process in clients:
-            process.wait(timeout=5)
-            os.close(fd)
+        leaked = []
+        try:
+            # Kill sessions first so tmux exits cleanly via exit-empty even in
+            # containers where kill-server's self-SIGTERM is blocked by LSM policy.
+            # Block SIGINT across shutdown spawns so children inherit a blocked
+            # mask across setsid() and cannot be killed by a process-group SIGINT.
+            prev_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+            try:
+                for shutdown_cmd in (["kill-session", "-t", "A"], ["kill-session", "-t", "B"], ["kill-server"]):
+                    try:
+                        _, _, _, exited = run_bounded(
+                            command + shutdown_cmd,
+                            5,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            start_new_session=True,
+                        )
+                        if not exited:
+                            leaked.append(" ".join(shutdown_cmd))
+                    except OSError:
+                        pass
+            finally:
+                signal.pthread_sigmask(signal.SIG_SETMASK, prev_mask)
+            for fd, process in clients:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    for stop in (process.terminate, process.kill):
+                        try:
+                            stop()
+                            process.wait(timeout=2)
+                            break
+                        except (OSError, subprocess.SubprocessError):
+                            pass
+                    if process.poll() is None:
+                        leaked.append(f"client:{process.pid}")
+
+            def server_alive():
+                try:
+                    with socket.socket(socket.AF_UNIX) as probe:
+                        probe.settimeout(0.2)
+                        probe.connect(str(root / "socket"))
+                except (FileNotFoundError, ConnectionRefusedError):
+                    return False
+                except OSError:
+                    return True
+                return True
+
+            deadline = time.monotonic() + 2
+            while (alive := server_alive()) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            if alive:
+                leaked.append("server")
+        finally:
+            if prev_sigint is not signal.SIG_IGN:
+                signal.signal(signal.SIGINT, prev_sigint)
+        if interrupted:
+            raise KeyboardInterrupt
+        if leaked and sys.exc_info()[0] is None:
+            raise AssertionError(f"tmux processes still alive after cleanup: {leaked}")
