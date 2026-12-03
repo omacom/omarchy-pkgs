@@ -359,8 +359,9 @@ channel can move while it runs. Nothing is removed from the destination. A rerun
 a failure picks up where it stopped.
 
 Every file was built against edge's Arch packages, and the destination's Arch
-snapshot can be weeks older. So before anything publishes, dry runs included,
-the workflow runs `bin/check-promotion` on every package the plan moves. It
+snapshot can be weeks older. So before a publishing run writes to R2, the workflow runs
+`bin/check-promotion` on every package the plan moves (dry runs skip
+this check so planning finishes quickly without checking links twice). It
 prepares the destination as the promotion would leave it, installs each
 package in a fresh container from there, and refuses the run when a binary
 needs a library or a symbol version that the destination lacks, unless the
