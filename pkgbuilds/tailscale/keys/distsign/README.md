@@ -13,7 +13,8 @@ The build of the next release fails with `No key in keys/distsign/distsign.pub s
 cd pkgbuilds/tailscale/keys/distsign
 curl -fsSLO https://pkgs.tailscale.com/distsign.pub
 curl -fsSLO https://pkgs.tailscale.com/distsign.pub.sig
-../../../../tests/tailscale-recipe.sh
+cd ../..
+makepkg --verifysource
 ```
 
-The test and the build accept the new file only if a key in `roots/` signed it. If neither does, compare `roots/` with Tailscale's source at its newest release tag before changing anything.
+Source verification and the package build accept the signing-key bundle only if a key in `roots/` signed it. If verification fails at that step, compare `roots/` with Tailscale's source at its newest release tag before changing anything.
