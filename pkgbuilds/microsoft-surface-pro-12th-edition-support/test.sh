@@ -85,26 +85,90 @@ listed=$(sed 's/#.*//; s/[[:space:]]//g; /^$/d' "$package_dir/qcom-firmware-extr
 [[ $listed == $'qcom/glymur/microsoft/surface-pro-12th-edition/soccp.mbn\nqcom/glymur/microsoft/surface-pro-12th-edition/soccp_dtb.mbn\nqcom/glymur/surface-pro-12th-edition/usb4-router-legacy.bin\nqcom/glymur/surface-pro-12th-edition/usb4-router-v2.bin' ]] ||
   fail "the extractor's board list names the SOCCP pair and the two router images"
 
-# USB4 router images: found by their load records and pinned hashes.
+# mkinitcpio drop-in adds both Pro 12 USB4 router images, preferring updates/.
+fw_root="$scratch/fw"
+mkdir -p "$fw_root/updates/qcom/glymur/surface-pro-12th-edition" \
+         "$fw_root/qcom/glymur/surface-pro-12th-edition"
+printf 'u0' >"$fw_root/updates/qcom/glymur/surface-pro-12th-edition/usb4-router-legacy.bin"
+printf 'p0' >"$fw_root/qcom/glymur/surface-pro-12th-edition/usb4-router-legacy.bin.zst"
+printf 'p1' >"$fw_root/qcom/glymur/surface-pro-12th-edition/usb4-router-v2.bin.zst"
+FILES=()
+OMARCHY_SURFACE_PRO12E_FIRMWARE_ROOT="$fw_root" source "$package_dir/60-surface-pro-12th-edition-usb4.conf"
+[[ ${#FILES[@]} -eq 2 ]] || fail "mkinitcpio drop-in adds both USB4 router images (${#FILES[@]})"
+[[ ${FILES[0]} == "$fw_root/updates/qcom/glymur/surface-pro-12th-edition/usb4-router-legacy.bin" ]] ||
+  fail "mkinitcpio drop-in prefers updates/ for router 0"
+[[ ${FILES[1]} == "$fw_root/qcom/glymur/surface-pro-12th-edition/usb4-router-v2.bin.zst" ]] ||
+  fail "mkinitcpio drop-in falls back to packaged compressed firmware for router 1"
+
+# USB4 router images: extraction, retirement, and safety guards.
 router="$package_dir/surface-pro-12th-edition-usb4-firmware"
-"$python_bin" -I - "$router" <<'PY' || fail "the router image is found only with its pinned hash"
-import hashlib, importlib.machinery, importlib.util, struct, sys
+"$python_bin" -I - "$router" "$scratch" <<'PY' || fail "USB4 router extraction and retirement checks failed"
+import gzip, hashlib, importlib.machinery, importlib.util, os, struct, sys
 loader = importlib.machinery.SourceFileLoader('router', sys.argv[1])
 router = importlib.util.module_from_spec(importlib.util.spec_from_loader('router', loader))
 loader.exec_module(router)
+scratch = sys.argv[2]
 
 def record(address, words):
     return struct.pack('<II', address, len(words)) + b''.join(struct.pack('<I', w) for w in words)
 
-image = record(0, [1, 2, 3]) + record(0x8000, [4, 5])
-wanted = router.Image('test.bin', hashlib.sha256(image).hexdigest(), len(image), 'test port')
-driver = b'MZ' + b'\xff' * 30 + image + b'\xff' * 12
-assert router.find_image(driver, wanted) == image
-assert router.find_image(b'\xff' * 4 + driver, wanted) == image
+image0 = record(0, [1, 2, 3]) + record(0x8000, [4, 5])
+image1 = record(0, [6, 7]) + record(0x4000, [8, 9, 10])
+wanted0 = router.Image('qcom/glymur/surface-pro-12th-edition/usb4-router-legacy.bin',
+                       hashlib.sha256(image0).hexdigest(), len(image0), 'first USB-C port')
+wanted1 = router.Image('qcom/glymur/surface-pro-12th-edition/usb4-router-v2.bin',
+                       hashlib.sha256(image1).hexdigest(), len(image1), 'second USB-C port')
+driver = b'MZ' + b'\xff' * 30 + image0 + b'\xff' * 12 + image1 + b'\xff' * 8
+assert router.find_image(driver, wanted0) == image0
+assert router.find_image(b'\xff' * 4 + driver, wanted0) == image0
 other = record(0, [1, 2, 9]) + record(0x8000, [4, 5])
-assert router.find_image(b'\xff' * 32 + other, wanted) is None
+assert router.find_image(b'\xff' * 32 + other, wanted0) is None
+
+# End-to-end install + retire with two images (verifies no short-circuiting).
+root = os.path.join(scratch, 'root')
+cfg = os.path.join(scratch, 'config.gz')
+with gzip.open(cfg, 'wb') as f:
+    f.write(b'CONFIG_FW_LOADER_COMPRESS_ZSTD=y\nCONFIG_FW_LOADER_COMPRESS_XZ=y\n')
+os.environ['SURFACE_PRO_12TH_EDITION_ROOT'] = root
+os.environ['SURFACE_PRO_12TH_EDITION_KERNEL_CONFIG'] = cfg
+router.IMAGES = (wanted0, wanted1)
+
+drv_path = os.path.join(scratch, 'QcUsb4Filter8480.sys')
+open(drv_path, 'wb').write(driver)
+assert router.main(['--no-rebuild', drv_path]) == 0
+u0 = os.path.join(root, 'usr/lib/firmware/updates', wanted0.firmware)
+u1 = os.path.join(root, 'usr/lib/firmware/updates', wanted1.firmware)
+assert os.path.isfile(u0) and os.path.isfile(u1)
+
+# Package both images under /usr/lib/firmware (one .zst, one plain) -> --retire removes BOTH!
+p0 = os.path.join(root, 'usr/lib/firmware', wanted0.firmware + '.zst')
+p1 = os.path.join(root, 'usr/lib/firmware', wanted1.firmware)
+os.makedirs(os.path.dirname(p0), exist_ok=True)
+open(p0, 'wb').write(b'packaged-zst')
+open(p1, 'wb').write(b'packaged-plain')
+assert router.main(['--retire', '--no-rebuild']) == 0
+assert not os.path.exists(u0), 'router 0 copy was not retired'
+assert not os.path.exists(u1), 'router 1 copy was not retired'
+assert not os.path.exists(os.path.dirname(u0)), 'empty updates subdir was not pruned'
+
+# Re-running normal extraction while packaged does NOT shadow packaged copies!
+assert router.main(['--no-rebuild', drv_path]) == 0
+assert not os.path.exists(u0) and not os.path.exists(u1)
+
+# Modified copy in updates/ is never removed by --retire.
+os.makedirs(os.path.dirname(u0), exist_ok=True)
+open(u0, 'wb').write(b'user-override')
+assert router.main(['--retire', '--no-rebuild']) == 0
+assert os.path.isfile(u0) and open(u0, 'rb').read() == b'user-override'
+
+# Symlink in updates/ is never removed by --retire.
+os.unlink(u0)
+os.symlink(p1, u0)
+assert router.main(['--retire', '--no-rebuild']) == 0
+assert os.path.islink(u0)
 PY
 
 bash -n "$package_dir/surface-pro-12th-edition-iptsd-sleep" || fail "iptsd sleep hook has valid bash syntax"
+bash -n "$package_dir/60-surface-pro-12th-edition-usb4.conf" || fail "mkinitcpio drop-in has valid bash syntax"
 
 echo "ok - microsoft-surface-pro-12th-edition-support"
