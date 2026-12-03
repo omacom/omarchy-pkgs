@@ -1,28 +1,34 @@
 #!/usr/bin/python3 -I
-"""Install the Surface Pro 12th Edition's USB4 router firmware from Windows.
+"""Install or retire the Surface Pro 12th Edition's USB4 router firmware.
 
 The USB4 host routers' firmware is only shipped inside Qualcomm's Windows USB4
-filter driver, QcUsb4Filter8480.sys. Each USB-C port has a router, and the two
-routers take different images. This finds that driver in the machine's Windows
-driver store (internal NTFS partitions, mounted read-only), or in a directory
-or file given on the command line, and copies out the two router images tested
-on this tablet: runs of MCU load records whose SHA-256 are pinned below.
-Nothing else is ever installed, so a port whose exact image is not in the
-driver stays without USB4. The images are the same in Microsoft's, HP's and
-ASUS's driver packages.
+filter driver, QcUsb4Filter8480.sys, until linux-firmware carries it. Each
+USB-C port has a router, and the two routers take different images. This finds
+that driver in the machine's Windows driver store (internal NTFS partitions,
+mounted read-only), or in a directory or file given on the command line, and
+copies out the two router images whose SHA-256 hashes are pinned below into
+/usr/lib/firmware/updates. Nothing else is ever installed, so a port whose
+exact image is not in the driver stays without USB4.
 
-The router driver requests an image once, at probe in the initramfs, so the
-boot images are rebuilt afterwards (unless --no-rebuild); thunderbolt_qcom
-declares the files, so mkinitcpio adds them to the initramfs.
+The router driver requests an image once, at probe in the initramfs, and
+60-surface-pro-12th-edition-usb4.conf includes both Surface Pro 12th Edition
+paths in mkinitcpio's FILES, so the boot images are rebuilt afterwards (unless
+--no-rebuild).
 
-Exit status: 0 with both images installed, 2 with one or both missing, 1 on an
-error.
+Once packaged firmware under /usr/lib/firmware ships an image, --retire (run by
+pacman hooks on firmware and package upgrades, and during normal runs) removes
+the unchanged extracted copy from /usr/lib/firmware/updates so the packaged
+firmware takes over.
 
-Usage: surface-pro-12th-edition-usb4-firmware [--no-rebuild] [-d DIR | FILE]
+Exit status: 0 with both images available (or on --retire), 2 with one or both
+missing, 1 on an error.
+
+Usage: surface-pro-12th-edition-usb4-firmware [--retire] [--no-rebuild] [-d DIR | FILE]
 """
 
 import argparse
 import collections
+import gzip
 import hashlib
 import os
 import struct
@@ -36,16 +42,14 @@ DRIVER_STORE = ('Windows', 'System32', 'DriverStore', 'FileRepository')
 MCU_MEMORY = 0x100000
 
 Image = collections.namedtuple('Image', 'firmware sha256 size port')
-# The images the Windows driver selects on this tablet, each tested with the
-# router driver.
+# The images the Windows driver selects on this tablet, verified against
+# SurfacePro12withSnapdragon_Win11_28000_26.091.14453.0.msi.
 IMAGES = (
-    # Router 0, legacy MCU layout, current silicon (5 October 2026, and on
-    # linux-omarchy 7.3-2 and 7.3-4).
+    # Router 0, legacy MCU layout, current silicon.
     Image('qcom/glymur/surface-pro-12th-edition/usb4-router-legacy.bin',
           '0f2eb991490ce26b7d3932f2af44987f61e033f5b689e5bf7642f457a13cbb1d', 39152,
           'first USB-C port'),
-    # Router 1, v2 MCU layout, current silicon (13 November 2026, with
-    # linux-omarchy's router 1 patches).
+    # Router 1, v2 MCU layout, current silicon.
     Image('qcom/glymur/surface-pro-12th-edition/usb4-router-v2.bin',
           '2fc59d3dba382135defd85dc303052c85aefb22001f675f33ade0b7f6a52963f', 48268,
           'second USB-C port'),
@@ -54,6 +58,95 @@ IMAGES = (
 
 def log(message):
     print(f'surface-pro-12th-edition-usb4-firmware: {message}', file=sys.stderr)
+
+
+def kernel_suffixes():
+    """Firmware filename suffixes the running kernel can decompress."""
+    config_path = os.environ.get('SURFACE_PRO_12TH_EDITION_KERNEL_CONFIG', '/proc/config.gz')
+    text = None
+    try:
+        with open(config_path, 'rb') as f:
+            raw = f.read()
+        if raw[:2] == b'\x1f\x8b':
+            text = gzip.decompress(raw).decode('utf-8', errors='replace')
+        else:
+            text = raw.decode('utf-8', errors='replace')
+    except OSError:
+        return ('',)
+
+    suffixes = ['']
+    lines = set(text.splitlines())
+    if 'CONFIG_FW_LOADER_COMPRESS_ZSTD=y' in lines:
+        suffixes.append('.zst')
+    if 'CONFIG_FW_LOADER_COMPRESS_XZ=y' in lines:
+        suffixes.append('.xz')
+    return tuple(suffixes)
+
+
+def packaged_path(image, root, suffixes):
+    """Path to packaged firmware under /usr/lib/firmware, or None."""
+    fw_root = os.path.join(root, 'usr/lib/firmware')
+    for ext in suffixes:
+        candidate = os.path.join(fw_root, image.firmware + ext)
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+def updates_target_safe(image, root):
+    """Return (updates_root, target_path, has_symlink) for the extracted copy."""
+    updates_root = os.path.join(root, 'usr/lib/firmware/updates')
+    parts = image.firmware.split('/')
+    cur = updates_root
+    if os.path.islink(cur):
+        return updates_root, os.path.join(updates_root, *parts), True
+    for part in parts:
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            return updates_root, os.path.join(updates_root, *parts), True
+    return updates_root, cur, False
+
+
+def prune_empty_dirs(directory, stop_at):
+    cur = directory
+    stop_real = os.path.realpath(stop_at)
+    while os.path.realpath(cur) != stop_real:
+        try:
+            os.rmdir(cur)
+        except OSError:
+            break
+        cur = os.path.dirname(cur)
+
+
+def retire_image(image, root, suffixes):
+    """Remove an unchanged extracted copy once packaged firmware ships it.
+
+    Returns True if a copy was removed.
+    """
+    pkg = packaged_path(image, root, suffixes)
+    if not pkg:
+        return False
+    updates_root, target, has_symlink = updates_target_safe(image, root)
+    if has_symlink:
+        log(f'keeping symlinked {target}')
+        return False
+    if not os.path.exists(target):
+        return False
+    if not os.path.isfile(target):
+        log(f'keeping non-regular {target}')
+        return False
+    try:
+        with open(target, 'rb') as existing:
+            digest = hashlib.sha256(existing.read()).hexdigest()
+    except OSError:
+        return False
+    if digest != image.sha256:
+        log(f'keeping modified {target}')
+        return False
+    os.unlink(target)
+    prune_empty_dirs(os.path.dirname(target), updates_root)
+    log(f'retired {target} (superseded by {pkg})')
+    return True
 
 
 def records_fill(data, start, size):
@@ -148,7 +241,9 @@ def unmount(mounts):
 
 
 def install(image, data, root):
-    target = os.path.join(root, 'usr/lib/firmware/updates', image.firmware)
+    _, target, has_symlink = updates_target_safe(image, root)
+    if has_symlink:
+        raise OSError(f'refusing to write through symlink at {target}')
     os.makedirs(os.path.dirname(target), exist_ok=True)
     temporary = target + '.new'
     with open(temporary, 'wb') as output:
@@ -159,7 +254,9 @@ def install(image, data, root):
 
 
 def installed(image, root):
-    target = os.path.join(root, 'usr/lib/firmware/updates', image.firmware)
+    _, target, has_symlink = updates_target_safe(image, root)
+    if has_symlink:
+        return False
     try:
         with open(target, 'rb') as existing:
             return hashlib.sha256(existing.read()).hexdigest() == image.sha256
@@ -185,20 +282,38 @@ def main(argv):
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     parser.add_argument('-d', dest='directory', help='search this directory tree instead of Windows')
     parser.add_argument('file', nargs='?', help='a QcUsb4Filter8480.sys to read')
+    parser.add_argument('--retire', action='store_true',
+                        help='remove unchanged extracted copies now shipped by packaged firmware')
     parser.add_argument('--no-rebuild', action='store_true', help='do not rebuild the boot images')
     args = parser.parse_args(argv)
-    root = os.environ.get('SURFACE_LAPTOP8_ROOT', '/')
+    root = os.environ.get('SURFACE_PRO_12TH_EDITION_ROOT', '/')
 
     if os.geteuid() != 0 and root == '/':
         log('must run as root')
         return 1
 
+    suffixes = kernel_suffixes()
+
+    if args.retire:
+        retired = any([retire_image(image, root, suffixes) for image in IMAGES])
+        if retired and not args.no_rebuild:
+            if not rebuild():
+                return 1
+        return 0
+
     missing = []
+    retired_any = False
     for image in IMAGES:
-        if installed(image, root):
+        pkg = packaged_path(image, root, suffixes)
+        if pkg:
+            if retire_image(image, root, suffixes):
+                retired_any = True
+            log(f'{image.firmware} is already provided by {pkg}')
+        elif installed(image, root):
             log(f'{image.firmware} is already installed')
         else:
             missing.append(image)
+
     if missing:
         mounts = []
         try:
@@ -225,9 +340,10 @@ def main(argv):
                     break
         finally:
             unmount(mounts)
+
     for image in missing:
         log(f'USB4 stays off on the {image.port}')
-    if len(missing) == len(IMAGES):
+    if len(missing) == len(IMAGES) and not retired_any:
         return 2
 
     # Rebuilt even when the images were already there, so rerunning recovers
