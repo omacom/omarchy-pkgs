@@ -1,4 +1,4 @@
-From aa701143493f3e89720c6b946db6c1cf7476fe26 Mon Sep 17 00:00:00 2001
+From 0262590db9b9ded9d0ba35e1fdbb184e11c882ad Mon Sep 17 00:00:00 2001
 From: Allan Clempe <allan.clempe@gmail.com>
 Date: Thu, 26 Nov 2026 18:00:00 +1000
 Subject: [PATCH] linux-user: pass Linux AIO through to the host
@@ -63,14 +63,14 @@ checksums, and DBCC CHECKDB.
 
 Signed-off-by: Allan Clempe <allan.clempe@gmail.com>
 ---
- linux-user/syscall.c | 407 +++++++++++++++++++++++++++++++++++++++++++
- 1 file changed, 407 insertions(+)
+ linux-user/syscall.c | 487 +++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 487 insertions(+)
 
 diff --git a/linux-user/syscall.c b/linux-user/syscall.c
-index 9f45450..275008a 100644
+index 9f45450..4074a28 100644
 --- a/linux-user/syscall.c
 +++ b/linux-user/syscall.c
-@@ -691,6 +691,229 @@ static type safe_##name(type1 arg1, type2 arg2, type3 arg3, type4 arg4, \
+@@ -691,6 +691,264 @@ static type safe_##name(type1 arg1, type2 arg2, type3 arg3, type4 arg4, \
  }
  
  safe_syscall3(ssize_t, read, int, fd, void *, buff, size_t, count)
@@ -111,11 +111,26 @@ index 9f45450..275008a 100644
 +    abi_ulong guest_iocb;
 +    struct iovec *iov;      /* QEMU's copy of a vectored request's iovecs */
 +    int fd;                 /* a read's own reference to its file, or -1 */
++    uint64_t seq;           /* insertion order, for io_destroy cutoff */
 +    gint ref;               /* atomic: aio_requests and in-flight io_submit */
 +} AioRequest;
 +
++typedef struct AioGetevents {
++    aio_context_t ctx;
++    uint64_t seq;
++    struct AioGetevents *next;
++} AioGetevents;
++
++typedef struct AioDestroyCtx {
++    aio_context_t ctx;
++    uint64_t cutoff;
++} AioDestroyCtx;
++
 +static GMutex aio_lock;
-+static GHashTable *aio_requests; /* AioRequest *, under aio_lock */
++static GCond aio_cond;
++static GHashTable *aio_requests;          /* AioRequest *, under aio_lock */
++static AioGetevents *aio_getevents_active; /* under aio_lock */
++static uint64_t aio_seq;                  /* monotonic, under aio_lock */
 +
 +static void aio_request_unref(AioRequest *req)
 +{
@@ -237,19 +252,10 @@ index 9f45450..275008a 100644
 + * redo the read here, from the file the request was submitted with. Then
 + * name the guest's iocb and give the result's errno the guest's number.
 + */
-+static void aio_event_to_guest(CPUState *cpu, struct io_event *ev)
++static void aio_event_finish(CPUState *cpu, AioRequest *req,
++                             struct io_event *ev)
 +{
-+    AioRequest *req = (AioRequest *)(uintptr_t)ev->obj;
-+    bool ours;
 +    int tries;
-+
-+    g_mutex_lock(&aio_lock);
-+    ours = aio_requests && g_hash_table_remove(aio_requests, req);
-+    g_mutex_unlock(&aio_lock);
-+    if (!ours) {
-+        /* Not a request QEMU submitted; the kernel never returns one. */
-+        return;
-+    }
 +
 +    for (tries = 0; ev->res == -EFAULT && req->fd >= 0 && tries < 3;
 +         tries++) {
@@ -284,13 +290,42 @@ index 9f45450..275008a 100644
 +    aio_request_unref(req);
 +}
 +
-+/* End every request of @ctx, which io_destroy has waited for. */
++static void aio_event_to_guest(CPUState *cpu, struct io_event *ev)
++{
++    AioRequest *req = (AioRequest *)(uintptr_t)ev->obj;
++    bool ours;
++
++    g_mutex_lock(&aio_lock);
++    ours = aio_requests && g_hash_table_remove(aio_requests, req);
++    g_mutex_unlock(&aio_lock);
++    if (!ours) {
++        /* Not a request QEMU submitted; the kernel never returns one. */
++        return;
++    }
++
++    aio_event_finish(cpu, req, ev);
++}
++
++static bool aio_has_active_getevents(aio_context_t ctx, uint64_t cutoff)
++{
++    AioGetevents *p;
++
++    for (p = aio_getevents_active; p; p = p->next) {
++        if (p->ctx == ctx && p->seq <= cutoff) {
++            return true;
++        }
++    }
++    return false;
++}
++
++/* End every request of @ctx submitted before io_destroy's cutoff. */
 +static gboolean aio_request_of_ctx(gpointer key, gpointer value,
-+                                   gpointer ctx)
++                                   gpointer data)
 +{
 +    AioRequest *req = key;
++    const AioDestroyCtx *destroy = data;
 +
-+    if (req->ctx != *(aio_context_t *)ctx) {
++    if (req->ctx != destroy->ctx || req->seq > destroy->cutoff) {
 +        return FALSE;
 +    }
 +    aio_request_unref(req);
@@ -300,7 +335,7 @@ index 9f45450..275008a 100644
  safe_syscall3(ssize_t, write, int, fd, const void *, buff, size_t, count)
  safe_syscall4(int, openat, int, dirfd, const char *, pathname, \
                int, flags, mode_t, mode)
-@@ -13976,6 +14199,190 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
+@@ -13976,6 +14234,235 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
          return get_errno(epoll_ctl(arg1, arg2, arg3, epp));
      }
  
@@ -320,12 +355,21 @@ index 9f45450..275008a 100644
 +        }
 +        ret = get_errno(syscall(__NR_io_destroy, (unsigned long)arg1));
 +        if (ret == 0) {
-+            aio_context_t ctx = arg1;
++            AioDestroyCtx destroy = { .ctx = arg1 };
 +
++            /*
++             * Wait for any io_getevents that started on this context before
++             * io_destroy returned to finish translating its reaped events
++             * before dropping the context's remaining requests.
++             */
 +            g_mutex_lock(&aio_lock);
++            destroy.cutoff = aio_seq;
++            while (aio_has_active_getevents(destroy.ctx, destroy.cutoff)) {
++                g_cond_wait(&aio_cond, &aio_lock);
++            }
 +            if (aio_requests) {
 +                g_hash_table_foreach_remove(aio_requests, aio_request_of_ctx,
-+                                            &ctx);
++                                            &destroy);
 +            }
 +            g_mutex_unlock(&aio_lock);
 +        }
@@ -379,6 +423,7 @@ index 9f45450..275008a 100644
 +                aio_requests = g_hash_table_new(NULL, NULL);
 +            }
 +            for (j = 0; j < i; j++) {
++                reqs[j]->seq = ++aio_seq;
 +                g_atomic_int_inc(&reqs[j]->ref);
 +                g_hash_table_add(aio_requests, reqs[j]);
 +            }
@@ -430,13 +475,24 @@ index 9f45450..275008a 100644
 +                }
 +            }
 +        }
++        bool claimed = false;
++
 +        ret = req ? get_errno(syscall(__NR_io_cancel, (unsigned long)arg1,
 +                                      &req->cb, &ev))
 +                  : -TARGET_EINVAL;
++        if (ret == 0) {
++            /*
++             * Claim the request while still holding aio_lock so a racing
++             * io_destroy cannot drop it before translation runs.
++             */
++            claimed = aio_requests && g_hash_table_remove(aio_requests, req);
++        }
 +        g_mutex_unlock(&aio_lock);
 +        if (ret == 0) {
 +            /* Kernels before 4.19 return the event here. */
-+            aio_event_to_guest(cpu, &ev);
++            if (claimed) {
++                aio_event_finish(cpu, req, &ev);
++            }
 +            if (copy_to_user(arg3, &ev, sizeof(ev))) {
 +                return -TARGET_EFAULT;
 +            }
@@ -475,11 +531,35 @@ index 9f45450..275008a 100644
 +            unlock_user_struct(tts, arg5, 0);
 +            pts = &ts;
 +        }
++        AioGetevents active = { .ctx = (aio_context_t)arg1 };
++        AioGetevents **pp;
++
++        /*
++         * Register before collecting so a racing io_destroy waits until all
++         * reaped events have been translated back to guest iocb pointers.
++         */
++        g_mutex_lock(&aio_lock);
++        active.seq = ++aio_seq;
++        active.next = aio_getevents_active;
++        aio_getevents_active = &active;
++        g_mutex_unlock(&aio_lock);
++
 +        /* Collect into QEMU's memory, so the guest reads only fixed events. */
 +        ret = get_errno(safe_io_getevents(arg1, min_nr, nr, events, pts));
 +        for (i = 0; i < ret; i++) {
 +            aio_event_to_guest(cpu, &events[i]);
 +        }
++
++        g_mutex_lock(&aio_lock);
++        for (pp = &aio_getevents_active; *pp; pp = &(*pp)->next) {
++            if (*pp == &active) {
++                *pp = active.next;
++                break;
++            }
++        }
++        g_cond_broadcast(&aio_cond);
++        g_mutex_unlock(&aio_lock);
++
 +        if (ret > 0 && copy_to_user(arg4, events, ret * sizeof(*events))) {
 +            ret = -TARGET_EFAULT;
 +        }
