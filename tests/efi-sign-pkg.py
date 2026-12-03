@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import stat
 import struct
@@ -990,6 +991,7 @@ class EfiSignPkgTest(unittest.TestCase):
         self.assertEqual(
             step["if"].strip(),
             "contains(fromJSON(needs.changes.outputs.matrix).include.*.package, 'linux-omarchy') "
+            "|| contains(fromJSON(needs.changes.outputs.matrix).include.*.package, 'linux-omarchy-efi-signed') "
             "|| contains(fromJSON(needs.changes.outputs.matrix).include.*.package, 'systemd-boot-omarchy-signed')",
         )
         script = step["run"]
@@ -1279,10 +1281,19 @@ class EfiSignPkgTest(unittest.TestCase):
         self.assertEqual(sha256_hex(out_b1.read_bytes()), sha256_hex(out_b2.read_bytes()))
         self.assertEqual(self.run_tool("verify", "--cert", str(self.root_crt), str(raw_b), str(out_b1)).returncode, 0)
 
-        # Round-trip attach + verify for aarch64 linux-omarchy
-        raw_k = self.tmp / "linux-omarchy-7.3.6-28-aarch64.pkg.tar.zst"
+        # Round-trip attach + verify for aarch64 linux-omarchy-efi-signed
+        raw_k = self.tmp / "linux-omarchy-efi-signed-7.3-1-aarch64.pkg.tar.zst"
         out_k = self.tmp / "aa64_kern_out.pkg.tar.zst"
-        write_pkg(raw_k, pe_aa64_kern, arch="aarch64")
+        write_pkg(
+            raw_k,
+            pe_aa64_kern,
+            pkgname="linux-omarchy-efi-signed",
+            pkgver="7.3-1",
+            kver="7.3.6-28-omarchy",
+            arch="aarch64",
+            target_path="usr/lib/modules/7.3.6-28-omarchy/vmlinuz.efi.signed",
+            include_sibling=False,
+        )
         self.assertEqual(
             self.run_tool("attach", "--sig-dir", str(self.sig_dir), "--cert", str(self.root_crt), str(raw_k), str(out_k)).returncode,
             0,
@@ -1316,19 +1327,50 @@ class EfiSignPkgTest(unittest.TestCase):
         self.assertNotEqual(r_wp.returncode, 0)
         self.assertIn("unexpected EFI target", r_wp.stderr)
 
+        # Wrong kernel path (vmlinuz instead of vmlinuz.efi.signed) in linux-omarchy-efi-signed -> refused
+        raw_wrong_kpath = self.tmp / "aa64_efi_signed_wrong_path.pkg.tar.zst"
+        out_wrong_kpath = self.tmp / "aa64_efi_signed_wrong_path_out.pkg.tar.zst"
+        write_pkg(
+            raw_wrong_kpath,
+            pe_aa64_kern,
+            pkgname="linux-omarchy-efi-signed",
+            pkgver="7.3-1",
+            kver="7.3.6-28-omarchy",
+            arch="aarch64",
+            target_path="usr/lib/modules/7.3.6-28-omarchy/vmlinuz",
+            include_sibling=False,
+        )
+        r_wkp = self.run_tool(
+            "attach", "--sig-dir", str(self.sig_dir), "--cert", str(self.root_crt),
+            str(raw_wrong_kpath), str(out_wrong_kpath),
+        )
+        self.assertNotEqual(r_wkp.returncode, 0)
+        self.assertIn("unexpected EFI target", r_wkp.stderr)
+
         # find-targets --arch aarch64 and --package filter
         d = self.tmp / "pkgs_mixed"
         d.mkdir()
         k_x64 = d / "linux-omarchy-1:7.3.6-6-x86_64.pkg.tar.zst"
-        k_aa64 = d / "linux-omarchy-7.3.6-28-aarch64.pkg.tar.zst"
+        k_aa64_raw = d / "linux-omarchy-7.3.6-28-aarch64.pkg.tar.zst"
+        k_aa64_signed = d / "linux-omarchy-efi-signed-7.3-1-aarch64.pkg.tar.zst"
         b_aa64 = d / "systemd-boot-omarchy-signed-262.2-1-aarch64.pkg.tar.zst"
         write_pkg(k_x64, pe_x64, arch="x86_64")
-        write_pkg(k_aa64, pe_aa64_kern, arch="aarch64")
+        write_pkg(k_aa64_raw, pe_aa64_kern, arch="aarch64")
+        write_pkg(
+            k_aa64_signed,
+            pe_aa64_kern,
+            pkgname="linux-omarchy-efi-signed",
+            pkgver="7.3-1",
+            kver="7.3.6-28-omarchy",
+            arch="aarch64",
+            target_path="usr/lib/modules/7.3.6-28-omarchy/vmlinuz.efi.signed",
+            include_sibling=False,
+        )
         write_systemd_boot_pkg(b_aa64, pe_aa64_boot, arch="aarch64")
 
         r_aa = self.run_tool("find-targets", "--arch", "aarch64", str(d))
         self.assertEqual(r_aa.returncode, 0, r_aa.stderr)
-        self.assertEqual(r_aa.stdout.strip().splitlines(), [str(k_aa64), str(b_aa64)])
+        self.assertEqual(r_aa.stdout.strip().splitlines(), [str(k_aa64_signed), str(b_aa64)])
 
         r_pkg = self.run_tool(
             "find-targets",
@@ -1341,19 +1383,36 @@ class EfiSignPkgTest(unittest.TestCase):
         self.assertEqual(r_pkg.returncode, 0, r_pkg.stderr)
         self.assertEqual(r_pkg.stdout.strip().splitlines(), [f"systemd-boot-omarchy-signed\t{b_aa64}"])
 
-    def test_publish_workflow_efi_sign_step_handles_aarch64_systemd_boot(self) -> None:
+    def test_publish_workflow_efi_sign_step_handles_aarch64_efi_packages(self) -> None:
         wf = yaml.safe_load((ROOT / ".github" / "workflows" / "publish.yml").read_text())
         steps = wf["jobs"]["publish"]["steps"]
         step = next(s for s in steps if s.get("name") == "Attach and verify EFI signatures")
+        step_if = step.get("if", "")
+        if_pkgs = set(
+            re.findall(
+                r"contains\(fromJSON\(needs\.changes\.outputs\.matrix\)\.include\.\*\.package,\s*'([^']+)'\)",
+                step_if,
+            )
+        )
+        self.assertEqual(
+            if_pkgs,
+            {"linux-omarchy", "linux-omarchy-efi-signed", "systemd-boot-omarchy-signed"},
+            f"Attach and verify EFI signatures step `if:` must match all EFI packages, got {step_if!r}",
+        )
+        # Ensure wrapper-only publish matrix triggers the outer step `if:` condition
+        self.assertTrue(any(p in if_pkgs for p in ("linux-omarchy-efi-signed",)))
         script = step["run"]
 
         pe_x64 = build_minimal_pe64(b"\x90" * 768, machine=0x8664)
         pe_aa64 = build_minimal_pe64(b"\x1f\x20\x03\xd5" * 192, machine=0xAA64)
+        pe_aa64_kern = build_minimal_pe64(b"\x1f\x20\x03\xd5" * 256, machine=0xAA64)
         sig_x64 = sign_detached(pe_x64, self.boot_key, self.boot_crt, self.tmp, tag="wf_aa_x64")
         sig_aa64 = sign_detached(pe_aa64, self.boot_key, self.boot_crt, self.tmp, tag="wf_aa_aa64")
+        sig_aa64_kern = sign_detached(pe_aa64_kern, self.boot_key, self.boot_crt, self.tmp, tag="wf_aa_kern")
         b_x64 = "systemd-boot-omarchy-signed-262.2-1-x86_64.pkg.tar.zst"
         b_aa64 = "systemd-boot-omarchy-signed-262.2-1-aarch64.pkg.tar.zst"
-        k_aa64 = "linux-omarchy-7.3.6-28-aarch64.pkg.tar.zst"
+        k_aa64_raw = "linux-omarchy-7.3.6-28-aarch64.pkg.tar.zst"
+        k_aa64_signed = "linux-omarchy-efi-signed-7.3-1-aarch64.pkg.tar.zst"
 
         def run_aa_step(
             case_name: str,
@@ -1362,9 +1421,11 @@ class EfiSignPkgTest(unittest.TestCase):
             *,
             write_x64: bool = False,
             write_aa64: bool = False,
-            write_aa64_kernel: bool = False,
+            write_aa64_raw_kernel: bool = False,
+            write_aa64_signed_kernel: bool = False,
             sig_x: bool = False,
             sig_a: bool = False,
+            sig_ak: bool = False,
         ) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
             wd = self.tmp / f"wfaa_{case_name}"
             (wd / "bin").mkdir(parents=True)
@@ -1380,6 +1441,8 @@ class EfiSignPkgTest(unittest.TestCase):
                 (wd / "release" / "efi-signatures" / f"{sha256_hex(pe_x64)}.sig").write_bytes(sig_x64)
             if sig_a:
                 (wd / "release" / "efi-signatures" / f"{sha256_hex(pe_aa64)}.sig").write_bytes(sig_aa64)
+            if sig_ak:
+                (wd / "release" / "efi-signatures" / f"{sha256_hex(pe_aa64_kern)}.sig").write_bytes(sig_aa64_kern)
 
             raw_dir = wd / "raw"
             raw_dir.mkdir()
@@ -1391,10 +1454,23 @@ class EfiSignPkgTest(unittest.TestCase):
                 dst = wd / "build-output" / "edge" / "aarch64" / b_aa64
                 write_systemd_boot_pkg(dst, pe_aa64, arch="aarch64")
                 shutil.copy2(dst, raw_dir / b_aa64)
-            if write_aa64_kernel:
-                dst = wd / "build-output" / "edge" / "aarch64" / k_aa64
+            if write_aa64_raw_kernel:
+                dst = wd / "build-output" / "edge" / "aarch64" / k_aa64_raw
                 write_pkg(dst, pe_aa64, arch="aarch64")
-                shutil.copy2(dst, raw_dir / k_aa64)
+                shutil.copy2(dst, raw_dir / k_aa64_raw)
+            if write_aa64_signed_kernel:
+                dst = wd / "build-output" / "edge" / "aarch64" / k_aa64_signed
+                write_pkg(
+                    dst,
+                    pe_aa64_kern,
+                    pkgname="linux-omarchy-efi-signed",
+                    pkgver="7.3-1",
+                    kver="7.3.6-28-omarchy",
+                    arch="aarch64",
+                    target_path="usr/lib/modules/7.3.6-28-omarchy/vmlinuz.efi.signed",
+                    include_sibling=False,
+                )
+                shutil.copy2(dst, raw_dir / k_aa64_signed)
 
             (wd / "sources.jsonl").write_text("".join(json.dumps(s) + "\n" for s in sources))
             (wd / "matrix.json").write_text(json.dumps({"include": matrix_include}))
@@ -1416,20 +1492,24 @@ class EfiSignPkgTest(unittest.TestCase):
 
         m_bx = {"package": "systemd-boot-omarchy-signed", "arch": "x86_64", "channels": "edge", "publish_arches": "x86_64"}
         m_ba = {"package": "systemd-boot-omarchy-signed", "arch": "aarch64", "channels": "edge", "publish_arches": "aarch64"}
+        m_ka = {"package": "linux-omarchy-efi-signed", "arch": "aarch64", "channels": "edge", "publish_arches": "aarch64"}
 
-        # 1. Combined x86_64 + aarch64 systemd-boot-omarchy-signed alongside unsigned aarch64 linux-omarchy
+        # 1. Combined x86_64 + aarch64 EFI packages alongside unsigned aarch64 linux-omarchy (Limine raw Image)
         res, wd, raw_dir = run_aa_step(
             "both_arches",
-            [m_bx, m_ba],
+            [m_bx, m_ba, m_ka],
             [
                 {"package": "systemd-boot-omarchy-signed", "arch": "x86_64", "source": "pr-artifact"},
                 {"package": "systemd-boot-omarchy-signed", "arch": "aarch64", "source": "pr-artifact"},
+                {"package": "linux-omarchy-efi-signed", "arch": "aarch64", "source": "pr-artifact"},
             ],
             write_x64=True,
             write_aa64=True,
-            write_aa64_kernel=True,
+            write_aa64_raw_kernel=True,
+            write_aa64_signed_kernel=True,
             sig_x=True,
             sig_a=True,
+            sig_ak=True,
         )
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
         self.assertEqual(
@@ -1440,10 +1520,14 @@ class EfiSignPkgTest(unittest.TestCase):
             self.run_tool("verify", "--cert", str(self.root_crt), str(raw_dir / b_aa64), str(wd / "build-output/edge/aarch64" / b_aa64)).returncode,
             0,
         )
-        # aarch64 linux-omarchy is left untouched until HSM signing is enabled for it
-        self.assertEqual((raw_dir / k_aa64).read_bytes(), (wd / "build-output/edge/aarch64" / k_aa64).read_bytes())
+        self.assertEqual(
+            self.run_tool("verify", "--cert", str(self.root_crt), str(raw_dir / k_aa64_signed), str(wd / "build-output/edge/aarch64" / k_aa64_signed)).returncode,
+            0,
+        )
+        # aarch64 linux-omarchy carries raw ARM64 Image for Limine and stays untouched
+        self.assertEqual((raw_dir / k_aa64_raw).read_bytes(), (wd / "build-output/edge/aarch64" / k_aa64_raw).read_bytes())
 
-        # 2. Missing .sig for aarch64 systemd-boot-omarchy-signed fails closed with arch=aarch64 in publish-record.json
+        # 2. Missing .sig for aarch64 systemd-boot-omarchy-signed fails closed with arch=aarch64
         res, wd, raw_dir = run_aa_step(
             "missing_aa64_sig",
             [m_ba],
@@ -1462,6 +1546,26 @@ class EfiSignPkgTest(unittest.TestCase):
             )
         )
         self.assertEqual((raw_dir / b_aa64).read_bytes(), (wd / "build-output/edge/aarch64" / b_aa64).read_bytes())
+
+        # 3. Missing .sig for aarch64 linux-omarchy-efi-signed fails closed with arch=aarch64
+        res, wd, raw_dir = run_aa_step(
+            "missing_aa64_kernel_sig",
+            [m_ka],
+            [{"package": "linux-omarchy-efi-signed", "arch": "aarch64", "source": "pr-artifact"}],
+            write_aa64_signed_kernel=True,
+            sig_ak=False,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        rec = json.loads((wd / "publish-record.json").read_text())
+        self.assertTrue(
+            any(
+                s["package"] == "linux-omarchy-efi-signed"
+                and s["arch"] == "aarch64"
+                and s["source"] == "efi-sign-failed"
+                for s in rec["sources"]
+            )
+        )
+        self.assertEqual((raw_dir / k_aa64_signed).read_bytes(), (wd / "build-output/edge/aarch64" / k_aa64_signed).read_bytes())
 
 if __name__ == "__main__":
     unittest.main()
