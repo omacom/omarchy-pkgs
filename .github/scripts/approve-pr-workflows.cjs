@@ -1,5 +1,7 @@
 const BUILD = '.github/workflows/build-pr.yml';
 const TESTS = '.github/workflows/test.yml';
+const SHADOWED = '.github/workflows/check-shadowed.yml';
+const WORKFLOWS = [BUILD, TESTS, SHADOWED];
 
 // pullRequest/action/since default to the pull_request_target event. The
 // sync workflows pass them explicitly: GitHub creates no pull_request_target
@@ -49,15 +51,26 @@ async function approve({ github, context, core, vouchStatus,
     const runs = all.filter(run =>
       run.event === 'pull_request' && run.head_sha === expected.head.sha &&
       run.head_repository?.id === expected.head.repo.id && run.head_branch === expected.head.ref &&
-      [BUILD, TESTS].includes(run.path) &&
+      WORKFLOWS.includes(run.path) &&
       // Fork runs awaiting approval often have no pull_requests entries.
       (!run.pull_requests?.length || run.pull_requests.some(pr => pr.number === expected.number))
     ).sort((a, b) => a.id - b.id);
 
     const newestBuild = runs.findLast(run => run.path === BUILD);
-    if (!newestBuild || !(Date.parse(newestBuild.created_at) >= eventTime) ||
-        !runs.some(run => run.path === TESTS &&
-          (action === 'labeled' || Date.parse(run.created_at) >= eventTime))) continue;
+    // First-time fork PRs hold opened/synchronize runs without creating a new
+    // labeled run. Wait briefly for a label-triggered build before releasing
+    // the held build so repeat-contributor runs still settle in order.
+    const buildReady = newestBuild && (
+      Date.parse(newestBuild.created_at) >= eventTime ||
+      (action === 'labeled' && attempt >= 2 &&
+        (newestBuild.conclusion === 'action_required' || approved.has(newestBuild.id)))
+    );
+    const othersReady = [TESTS, SHADOWED].every(path =>
+      runs.some(run => run.path === path &&
+        (action === 'labeled' || Date.parse(run.created_at) >= eventTime)) ||
+      (action === 'labeled' && path === SHADOWED && attempt >= 2)
+    );
+    if (!buildReady || !othersReady) continue;
 
     if (precedingBuild) {
       const { data: run } = await github.rest.actions.getWorkflowRun({
