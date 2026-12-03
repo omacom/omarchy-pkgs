@@ -102,7 +102,7 @@ class EdgeMetadataTests(unittest.TestCase):
             'aurora-fwextract': ['python', 'aurora-scripts', 'lzfse'],
             'omarchy-steam-fex': ['bash', 'coreutils', 'python', 'steam', 'fex-emu',
                                   'fex-emu-steam', 'aurora-userpages', 'mesa-aurora-fex-guest'],
-            'aurora-audio': ['alsa-ucm-conf-aurora', 'pipewire-audio', 'wireplumber',
+            'aurora-audio': ['alsa-ucm-conf-aurora>=10.aurora4', 'pipewire-audio', 'wireplumber',
                              'bankstown', 'lsp-plugins-lv2', 'triforce-lv2>=0.2.0',
                              'speakersafetyd', 'speakerguardd'],
             'omarchy-aurora-firmware': ['bash', 'iw', 'kmod', 'omarchy-mac-boot',
@@ -223,16 +223,25 @@ class EdgeMetadataTests(unittest.TestCase):
     def test_stock_names_are_provided_but_never_replaced(self):
         # A replaces= on a stock name swaps it on every machine using [omarchy],
         # including Qualcomm and generic aarch64 ones, at their next update.
-        for new, old in [('mesa-aurora', 'mesa'), ('vulkan-aurora', 'vulkan-asahi'),
-                         ('aurora-bless', 'asahi-bless'),
-                         ('aurora-audio', 'asahi-audio'),
-                         ('alsa-ucm-conf-aurora', 'alsa-ucm-conf-asahi')]:
+        for new, old in [('mesa-aurora', 'mesa'), ('vulkan-aurora', 'vulkan-asahi')]:
             base = 'mesa-aurora' if new.startswith('vulkan-') else new
             package = srcinfo(base)[new]
             self.assertIn(old, package['conflicts'])
             self.assertNotIn(old, package.get('replaces', []))
             if old != 'm1n1-aurora':
                 self.assertTrue(any(p.startswith(old + '=') for p in package['provides']))
+
+    def test_asahi_alarm_only_names_are_replaced(self):
+        # Only asahi-alarm carried these names, so only Macs that used it have
+        # them. Without replaces= they stay installed as foreign packages that
+        # never update once asahi-alarm is dropped.
+        for new, old in [('aurora-bless', 'asahi-bless'),
+                         ('aurora-audio', 'asahi-audio'),
+                         ('alsa-ucm-conf-aurora', 'alsa-ucm-conf-asahi')]:
+            package = srcinfo(new)[new]
+            self.assertIn(old, package['conflicts'])
+            self.assertIn(old, package['replaces'])
+            self.assertTrue(any(p.startswith(old + '=') for p in package['provides']))
 
     def test_uboot_aurora_replaces_stock_uboot(self):
         # aura depends on uboot-aurora by name, so every Mac moving to aura
