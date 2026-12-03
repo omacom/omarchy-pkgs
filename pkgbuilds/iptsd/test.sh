@@ -26,8 +26,8 @@ for dependency in cli11 cmake eigen microsoft-gsl; do
   [[ " ${makedepends[*]} " == *" $dependency "* ]] || fail "iptsd builds with $dependency"
 done
 
-[[ " ${arch[*]} " == " aarch64 " ]] ||
-  fail "iptsd is aarch64-only, leaving Intel Surfaces to the linux-surface package"
+[[ " ${arch[*]} " == *" x86_64 "* && " ${arch[*]} " == *" aarch64 "* ]] ||
+  fail "iptsd builds for both x86_64 and aarch64"
 
 grep -q "sed -i 's/ACTION==\"add\"/ACTION!=\"remove\"/'" "$package_dir/PKGBUILD" ||
   fail "a udev change event, such as pacman's rule reload, keeps iptsd running"
