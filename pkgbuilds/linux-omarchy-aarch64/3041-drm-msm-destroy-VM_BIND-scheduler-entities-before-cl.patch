@@ -1,0 +1,170 @@
+From 992c30fd0486e611f9b51d064852eb678a7d1f61 Mon Sep 17 00:00:00 2001
+From: Birk Skyum <birk.skyum@pm.me>
+Date: Wed, 2 Dec 2026 16:16:27 +0100
+Subject: [PATCH 2/2] drm/msm: destroy VM_BIND scheduler entities before
+ closing VM
+
+Each VM_BIND submitqueue embeds a drm_sched_entity pointing to its VM's
+per-VM scheduler (&to_msm_vm(vm)->sched), which is torn down by
+drm_sched_fini() in msm_gem_vm_close(). Previously, VM_BIND entity
+teardown had three lifetime bugs:
+
+  1. msm_submitqueue_close() only called drm_sched_entity_flush(), not
+     drm_sched_entity_destroy(), before msm_gem_vm_close(). If the flush
+     woke up early due to a fatal signal (e.g., exit_group()/SIGKILL
+     while a thread is inside close(fd) with !(current->flags & PF_EXITING))
+     or timed out during PF_EXITING, queued VM_BIND jobs were left
+     stranded in entity->job_queue while msm_gem_vm_close() destroyed
+     vm->sched. Those stranded jobs could never run or be freed, holding
+     references on the submitqueue, context, VM, IOMMU page tables, and
+     all referenced GEM BOs permanently until reboot.
+  2. Deferring drm_sched_entity_destroy() to msm_submitqueue_destroy()
+     created a use-after-free when any killed or in-flight VM_BIND job
+     dropped the last submitqueue reference after msm_gem_vm_close() had
+     already called drm_sched_fini(&vm->sched) and freed sched->sched_rq.
+  3. msm_submitqueue_remove() (DRM_MSM_SUBMITQUEUE_CLOSE) unlinked a
+     VM_BIND queue from ctx->submitqueues without destroying its entity,
+     causing msm_submitqueue_close() to miss it entirely if jobs were
+     still pending, hitting both the permanent leak and UAF above.
+
+Destroy VM_BIND scheduler entities directly when the queue is closed in
+msm_submitqueue_close() (before msm_gem_vm_close()) and in
+msm_submitqueue_remove() (after releasing ctxlock and marking
+queue->closed under queue->lock), and guard msm_ioctl_vm_bind() against
+concurrent submitqueue removal by checking queue->closed under
+queue->lock before vm_bind_job_create().
+
+Fixes: 92395af63a99 ("drm/msm: Add VM_BIND submitqueue")
+Cc: stable@vger.kernel.org
+Signed-off-by: Birk Skyum <birk.skyum@pm.me>
+---
+ drivers/gpu/drm/msm/msm_gem_vma.c     | 17 ++++++++-----
+ drivers/gpu/drm/msm/msm_gpu.h         |  3 +++
+ drivers/gpu/drm/msm/msm_submitqueue.c | 35 +++++++++++++++++----------
+ 3 files changed, 36 insertions(+), 19 deletions(-)
+
+diff --git a/drivers/gpu/drm/msm/msm_gem_vma.c b/drivers/gpu/drm/msm/msm_gem_vma.c
+index 2ffe678ca..29cb3e64d 100644
+--- a/drivers/gpu/drm/msm/msm_gem_vma.c
++++ b/drivers/gpu/drm/msm/msm_gem_vma.c
+@@ -1498,16 +1498,21 @@ msm_ioctl_vm_bind(struct drm_device *dev, void *data, struct drm_file *file)
+ 		}
+ 	}
+ 
+-	job = vm_bind_job_create(dev, file, vm, queue, args->nr_ops);
+-	if (IS_ERR(job)) {
+-		ret = PTR_ERR(job);
+-		goto out_post_unlock;
+-	}
+-
+ 	ret = mutex_lock_interruptible(&queue->lock);
+ 	if (ret)
+ 		goto out_post_unlock;
+ 
++	if (queue->closed) {
++		ret = -ENOENT;
++		goto out_unlock;
++	}
++
++	job = vm_bind_job_create(dev, file, vm, queue, args->nr_ops);
++	if (IS_ERR(job)) {
++		ret = PTR_ERR(job);
++		goto out_unlock;
++	}
++
+ 	if (args->flags & MSM_VM_BIND_FENCE_FD_IN) {
+ 		struct dma_fence *in_fence;
+ 
+diff --git a/drivers/gpu/drm/msm/msm_gpu.h b/drivers/gpu/drm/msm/msm_gpu.h
+index d27d54bdb..49361b507 100644
+--- a/drivers/gpu/drm/msm/msm_gpu.h
++++ b/drivers/gpu/drm/msm/msm_gpu.h
+@@ -585,6 +585,8 @@ static inline int msm_gpu_convert_priority(struct msm_gpu *gpu, int prio,
+  * @lock:      submitqueue lock for serializing submits on a queue
+  * @ref:       reference count
+  * @entity:    the submit job-queue
++ * @closed:    true once a VM_BIND queue has been closed and its entity
++ *             destroyed, protected by @lock
+  */
+ struct msm_gpu_submitqueue {
+ 	int id;
+@@ -599,6 +601,7 @@ struct msm_gpu_submitqueue {
+ 	struct mutex lock;
+ 	struct kref ref;
+ 	struct drm_sched_entity *entity;
++	bool closed;
+ 
+ 	/** @_vm_bind_entity: used for @entity pointer for VM_BIND queues */
+ 	struct drm_sched_entity _vm_bind_entity[0];
+diff --git a/drivers/gpu/drm/msm/msm_submitqueue.c b/drivers/gpu/drm/msm/msm_submitqueue.c
+index d307cdd17..a7e2d9e7e 100644
+--- a/drivers/gpu/drm/msm/msm_submitqueue.c
++++ b/drivers/gpu/drm/msm/msm_submitqueue.c
+@@ -79,9 +79,6 @@ void msm_submitqueue_destroy(struct kref *kref)
+ 
+ 	idr_destroy(&queue->fence_idr);
+ 
+-	if (queue->entity == &queue->_vm_bind_entity[0])
+-		drm_sched_entity_destroy(queue->entity);
+-
+ 	msm_context_put(queue->ctx);
+ 
+ 	kfree(queue);
+@@ -120,7 +117,7 @@ void msm_submitqueue_close(struct msm_context *ctx)
+ 	 */
+ 	list_for_each_entry_safe(queue, tmp, &ctx->submitqueues, node) {
+ 		if (queue->entity == &queue->_vm_bind_entity[0])
+-			drm_sched_entity_flush(queue->entity, MAX_WAIT_SCHED_ENTITY_Q_EMPTY);
++			drm_sched_entity_destroy(queue->entity);
+ 		list_del(&queue->node);
+ 		msm_submitqueue_put(queue);
+ 	}
+@@ -326,7 +323,7 @@ int msm_submitqueue_query(struct drm_device *drm, struct msm_context *ctx,
+ 
+ int msm_submitqueue_remove(struct msm_context *ctx, u32 id)
+ {
+-	struct msm_gpu_submitqueue *entry;
++	struct msm_gpu_submitqueue *entry = NULL, *cur;
+ 
+ 	if (!ctx)
+ 		return 0;
+@@ -338,16 +335,28 @@ int msm_submitqueue_remove(struct msm_context *ctx, u32 id)
+ 	if (!id)
+ 		return -ENOENT;
+ 
+-	guard(rwsem_write)(&ctx->ctxlock);
+-
+-	list_for_each_entry(entry, &ctx->submitqueues, node) {
+-		if (entry->id == id) {
+-			list_del(&entry->node);
+-			msm_submitqueue_put(entry);
+-			return 0;
++	scoped_guard(rwsem_write, &ctx->ctxlock) {
++		list_for_each_entry(cur, &ctx->submitqueues, node) {
++			if (cur->id == id) {
++				list_del(&cur->node);
++				entry = cur;
++				break;
++			}
+ 		}
+ 	}
+ 
+-	return -ENOENT;
++	if (!entry)
++		return -ENOENT;
++
++	if (entry->entity == &entry->_vm_bind_entity[0]) {
++		mutex_lock(&entry->lock);
++		entry->closed = true;
++		drm_sched_entity_destroy(entry->entity);
++		mutex_unlock(&entry->lock);
++	}
++
++	msm_submitqueue_put(entry);
++
++	return 0;
+ }
+ 
+-- 
+2.56.1
+
