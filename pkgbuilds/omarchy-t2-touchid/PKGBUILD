@@ -1,0 +1,326 @@
+# Maintainer: The Omarchy Authors
+# Split package for macintog/t2touch (GPL-2.0-only):
+#   - t2-sep-transport-dkms: Apple T2 SEP mailbox transport DKMS kernel module
+#   - omarchy-t2-touchid: Linux-native Touch ID daemon + passive Omarchy helpers
+#
+# Installing omarchy-t2-touchid never overrides fprintd.service, modifies PAM,
+# or interacts with the T2 Secure Enclave until omarchy-t2-touchid-setup runs.
+#
+# Uses Arch's native Python packages (python-dbus-next, python-construct,
+# python-hyperframe) plus only the 5 RemoteXPC modules extracted from the
+# upstream-vendored pymobiledevice3 wheel (GPL-3.0-or-later), avoiding a
+# network-downloaded PyPI virtualenv at build time.
+
+pkgbase=omarchy-t2-touchid
+pkgname=(omarchy-t2-touchid t2-sep-transport-dkms)
+_commit=5934b05a98ad38b6ecead152c1fabfc4df0486b0
+pkgver=0.1.0.r5934b05a
+pkgrel=1
+pkgdesc='Linux-native Apple T2 Touch ID daemon, SEP driver, and Omarchy integration'
+arch=(x86_64)
+url='https://github.com/macintog/t2touch'
+license=(
+  GPL-2.0-only
+  GPL-3.0-or-later
+)
+depends=()
+makedepends=(
+  git
+  pam
+  python
+)
+checkdepends=(
+  python-construct
+  python-dbus-next
+  python-hyperframe
+)
+options=('!debug')
+source=(
+  "t2touch::git+https://github.com/macintog/t2touch.git#commit=$_commit"
+  omarchy-t2-touchid-setup
+  omarchy-t2-touchid-remove
+  omarchy-t2-touchid-status
+  pam-sudo
+  pam-polkit-1
+  pam-omarchy-lock-fingerprint
+)
+sha256sums=(
+  'SKIP'
+  '1e3a734652f98fd2646e1ed482d75a254f6beec4913c6822b1fd6ce5dad981ff'
+  'fd7fc6c4b90739488bdb22b0253add4fa57c439c8b15e0f3f8f8b4209642111b'
+  '795b7c24920a6d804bc84749c04ce1321f833d0c14e7973e4e84b0a7524bb33b'
+  '8d281fdf3a8a5e4d2312e36a30ace3f1147500b9b6200159a1b56d01b1d7da85'
+  'ea9c3afb1485798b51f6160e8040610c27c5f317ae101c0b59de66d8b9b0707f'
+  '14eca794a8c6ae6eb455de74ff6e6579d1c2f864f578e8389c133b41e5e57f68'
+)
+
+prepare() {
+  cd "$srcdir/t2touch"
+
+  # Relocate upstream /usr/local/{s,}bin paths to standard Arch /usr/bin.
+  local file
+  while IFS= read -r -d '' file; do
+    sed -i \
+      -e 's|/usr/local/sbin/|/usr/bin/|g' \
+      -e 's|/usr/local/bin/|/usr/bin/|g' \
+      "$file"
+  done < <(find src systemd polkit pam -type f \( -name '*.py' -o -name '*.sh' -o -name '*.c' -o -name '*.service' -o -name '*.policy' -o -path 'pam/*' \) -print0)
+
+  # Extract only the 5 RemoteXPC modules t2touch imports from the vendored
+  # pymobiledevice3 wheel, deferring the unused interactive shell() imports
+  # (pygments/ipython) inside shell().
+  python - vendor/python/pymobiledevice3-11.1.3-py3-none-any.whl "$srcdir/pymobiledevice3-min" <<'PY'
+import pathlib, sys, zipfile
+
+whl_path, out_root = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+members = (
+    "pymobiledevice3/__init__.py",
+    "pymobiledevice3/exceptions.py",
+    "pymobiledevice3/remote/__init__.py",
+    "pymobiledevice3/remote/remotexpc.py",
+    "pymobiledevice3/remote/xpc_message.py",
+)
+
+with zipfile.ZipFile(whl_path) as zf:
+    for member in members:
+        dest = out_root / member
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        data = zf.read(member).decode("utf-8")
+        if member == "pymobiledevice3/remote/remotexpc.py":
+            old_pyg = "from pygments import formatters, highlight, lexers\n"
+            old_ipy = "from pymobiledevice3.utils import start_ipython_shell\n"
+            old_shell = "    def shell(self) -> None:\n"
+            assert data.count(old_pyg) == 1, "unexpected pygments import in remotexpc.py"
+            assert data.count(old_ipy) == 1, "unexpected ipython import in remotexpc.py"
+            assert data.count(old_shell) == 1, "unexpected shell() signature in remotexpc.py"
+            data = data.replace(old_pyg, "", 1).replace(old_ipy, "", 1).replace(
+                old_shell,
+                old_shell
+                + "        from pygments import formatters, highlight, lexers\n"
+                + "        from pymobiledevice3.utils import start_ipython_shell\n",
+                1,
+            )
+        dest.write_text(data, encoding="utf-8")
+
+    (out_root / "LICENSE.pymobiledevice3").write_bytes(
+        zf.read("pymobiledevice3-11.1.3.dist-info/licenses/LICENSE")
+    )
+PY
+}
+
+build() {
+  cd "$srcdir/t2touch"
+
+  make -C src \
+    t2-aks-tool \
+    t2-pam-fingerprint-prompt \
+    pam_t2touch_action_prompt.so
+}
+
+check() {
+  cd "$srcdir/t2touch"
+
+  if grep -rn '/usr/local/sbin/\|/usr/local/bin/' src systemd polkit; then
+    echo "Unexpected /usr/local binary references remain after relocation" >&2
+    return 1
+  fi
+
+  python -I - "$srcdir/pymobiledevice3-min" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import dbus_next
+from pymobiledevice3.exceptions import ProtocolError
+from pymobiledevice3.remote.remotexpc import RemoteXPCConnection
+from pymobiledevice3.remote.xpc_message import FileTransferType, XpcUInt64Type, XpcWrapper
+PY
+}
+
+package_t2-sep-transport-dkms() {
+  pkgdesc='Apple T2 Secure Enclave Processor (SEP) mailbox transport DKMS module'
+  license=(GPL-2.0-only)
+  depends=(dkms)
+
+  local src="$srcdir/t2touch"
+  local dest="$pkgdir/usr/src/t2-sep-transport-$pkgver"
+
+  install -dm755 "$dest/src"
+  install -Dm644 "$src/dkms.conf" "$dest/dkms.conf"
+  sed -i "s|^PACKAGE_VERSION=.*|PACKAGE_VERSION=\"$pkgver\"|" "$dest/dkms.conf"
+  install -Dm644 "$src/src/Makefile" "$dest/src/Makefile"
+  install -Dm644 "$src/src/t2_sep_transport.c" "$dest/src/t2_sep_transport.c"
+  install -Dm644 "$src/src/t2_sep_transport_uapi.h" "$dest/src/t2_sep_transport_uapi.h"
+  install -Dm644 "$src/src/t2_acm_lifecycle.h" "$dest/src/t2_acm_lifecycle.h"
+  install -Dm644 "$src/src/t2_aks_protocol.h" "$dest/src/t2_aks_protocol.h"
+
+  # Keep PCI modalias autoload from racing BridgeOS before the transport service runs.
+  install -Dm644 "$src/modprobe.d/t2-sep-transport-autoload.conf" \
+    "$pkgdir/usr/lib/modprobe.d/t2-sep-transport-autoload.conf"
+
+  install -Dm644 "$src/LICENSE" \
+    "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
+
+package_omarchy-t2-touchid() {
+  pkgdesc='Linux-native Apple T2 Touch ID daemon and Omarchy integration'
+  license=(
+    GPL-2.0-only
+    GPL-3.0-or-later
+  )
+  depends=(
+    fprintd
+    pam
+    polkit
+    python
+    python-construct
+    python-dbus-next
+    python-hyperframe
+    systemd
+    "t2-sep-transport-dkms=$pkgver-$pkgrel"
+  )
+  optdepends=(
+    'libnotify: desktop notifications for Touch ID feedback'
+    'libcanberra: sound cues for Touch ID feedback'
+  )
+  install=omarchy-t2-touchid.install
+
+  cd "$srcdir/t2touch"
+
+  install -dm755 \
+    "$pkgdir/opt/t2-touchid/.venv/bin" \
+    "$pkgdir/opt/t2-touchid/src" \
+    "$pkgdir/opt/t2-touchid/bin" \
+    "$pkgdir/usr/bin" \
+    "$pkgdir/usr/lib/security" \
+    "$pkgdir/usr/lib/systemd/system" \
+    "$pkgdir/usr/lib/tmpfiles.d" \
+    "$pkgdir/usr/share/polkit-1/actions" \
+    "$pkgdir/usr/share/omarchy-t2-touchid/systemd" \
+    "$pkgdir/usr/share/omarchy-t2-touchid/systemd-user" \
+    "$pkgdir/usr/share/omarchy-t2-touchid/pam"
+
+  # Point the fixed upstream interpreter path at Arch's system Python so the
+  # package uses native Arch Python packages across Python upgrades.
+  ln -s /usr/bin/python "$pkgdir/opt/t2-touchid/.venv/bin/python"
+
+  install -m755 src/*.py "$pkgdir/opt/t2-touchid/src/"
+
+  local mod
+  for mod in \
+    pymobiledevice3/__init__.py \
+    pymobiledevice3/exceptions.py \
+    pymobiledevice3/remote/__init__.py \
+    pymobiledevice3/remote/remotexpc.py \
+    pymobiledevice3/remote/xpc_message.py; do
+    install -Dm644 "$srcdir/pymobiledevice3-min/$mod" \
+      "$pkgdir/opt/t2-touchid/src/$mod"
+  done
+
+  python -m compileall -q -f -d /opt/t2-touchid/src "$pkgdir/opt/t2-touchid/src"
+  install -m644 README.md ROADMAP.md "$pkgdir/opt/t2-touchid/"
+
+  install -m755 src/t2_touchid_cli.py "$pkgdir/usr/bin/t2touch"
+  local cmd
+  for cmd in status list count verify; do
+    install -m755 src/t2-touchid-client.sh "$pkgdir/usr/bin/t2-touchid-$cmd"
+  done
+  install -m755 src/t2-touchid-delete.sh "$pkgdir/usr/bin/t2-touchid-delete"
+  install -m755 src/t2-touchid-purge.sh "$pkgdir/usr/bin/t2-touchid-purge"
+  install -m755 src/t2-touchid-doctor.py "$pkgdir/usr/bin/t2-touchid-doctor"
+  install -m755 src/t2-touchid-inventory.py "$pkgdir/usr/bin/t2-touchid-inventory"
+  install -m755 src/t2-touchid-identities.py "$pkgdir/usr/bin/t2-touchid-identities"
+  install -m755 src/t2-touchid-provision-catacomb.py "$pkgdir/usr/bin/t2-touchid-provision-catacomb"
+  install -m755 src/t2-touchid-identify-finger.py "$pkgdir/usr/bin/t2-touchid-identify-finger"
+  install -m755 src/t2-touchid-manage.py "$pkgdir/usr/bin/t2-touchid-manage"
+  install -m755 src/t2-touchid-baseline.py "$pkgdir/usr/bin/t2-touchid-baseline"
+  install -m755 src/t2-acm-preflight.py "$pkgdir/usr/bin/t2-acm-preflight"
+  install -m755 src/t2-touchid-enroll.py "$pkgdir/usr/bin/t2-touchid-enroll"
+  install -m755 src/t2-touchid-user-map.py "$pkgdir/usr/bin/t2-touchid-user-map"
+  install -m755 src/t2-native-authority-rebind.py "$pkgdir/usr/bin/t2-native-authority-rebind"
+  install -m755 src/t2-touchid-user-broker-gate.py "$pkgdir/usr/bin/t2-touchid-user-broker-gate"
+  install -m755 src/t2-touchid-fprint-status.py "$pkgdir/usr/bin/t2-touchid-fprint-status"
+  install -m755 src/t2-touchid-fprint-enrollment-gate.py "$pkgdir/usr/bin/t2-touchid-fprint-enrollment-gate"
+  install -m755 src/t2-touchid-post-reboot.py "$pkgdir/usr/bin/t2-touchid-post-reboot"
+  install -m700 src/t2-fprint-enrollment-worker.py "$pkgdir/usr/bin/t2-fprint-enrollment-worker"
+  install -m700 src/t2-fprint-delete-worker.py "$pkgdir/usr/bin/t2-fprint-delete-worker"
+
+  install -m755 src/t2-aks-tool "$pkgdir/usr/bin/t2-aks-tool"
+  install -m755 src/t2-pam-fingerprint-prompt "$pkgdir/usr/bin/t2-pam-fingerprint-prompt"
+  install -m755 src/pam_t2touch_action_prompt.so "$pkgdir/usr/lib/security/pam_t2touch_action_prompt.so"
+  install -m755 src/t2-keybag-load.sh "$pkgdir/usr/bin/t2-keybag-load"
+  install -m700 src/t2-keybag-unlock.sh "$pkgdir/usr/bin/t2-keybag-unlock"
+  install -m700 src/t2-pam-unlock.sh "$pkgdir/usr/bin/t2-pam-unlock"
+  install -m700 src/t2-pam-fingerprint-ready.sh "$pkgdir/usr/bin/t2-pam-fingerprint-ready"
+  install -m700 src/t2-credential-unlock.sh "$pkgdir/usr/bin/t2-credential-unlock"
+  install -m700 src/t2-biometric-ready.sh "$pkgdir/usr/bin/t2-biometric-ready"
+  install -m700 src/t2-biometric-port-refresh.sh "$pkgdir/usr/bin/t2-biometric-port-refresh"
+  install -m700 src/t2-bridge-network-prepare.sh "$pkgdir/usr/bin/t2-bridge-network-prepare"
+  install -m700 src/t2-sep-transport-load.sh "$pkgdir/usr/bin/t2-sep-transport-load"
+  install -m700 src/t2-sep-transport-unload.sh "$pkgdir/usr/bin/t2-sep-transport-unload"
+  install -m700 src/t2-sep-prerequisite-ready.sh "$pkgdir/usr/bin/t2-sep-prerequisite-ready"
+  install -m700 src/t2-bridge-network-ready.sh "$pkgdir/usr/bin/t2-bridge-network-ready"
+  install -m755 src/t2-fprintd-enroll-tui-launch.sh "$pkgdir/usr/bin/t2-fprintd-enroll-tui-launch"
+
+  install -m755 src/t2-catacomb-fixture-check.py "$pkgdir/opt/t2-touchid/bin/t2-catacomb-fixture-check"
+  install -m755 src/t2-aks-observe-test.py "$pkgdir/opt/t2-touchid/bin/t2-aks-observe-test"
+  install -m755 src/t2-acm-lifecycle-test.py "$pkgdir/opt/t2-touchid/bin/t2-acm-lifecycle-test"
+  install -m755 src/t2-acm-policy-preflight.py "$pkgdir/opt/t2-touchid/bin/t2-acm-policy-preflight"
+  install -m755 src/t2-acm-authorize-test.py "$pkgdir/opt/t2-touchid/bin/t2-acm-authorize-test"
+  install -m755 src/t2-acm-identity-secret-test.py "$pkgdir/opt/t2-touchid/bin/t2-acm-identity-secret-test"
+  install -m755 src/t2-touchid-enroll-test.py "$pkgdir/opt/t2-touchid/bin/t2-touchid-enroll-test"
+  install -m755 src/t2-native-enroll-tui-launch.sh "$pkgdir/opt/t2-touchid/bin/t2-native-enroll-tui-launch"
+  install -m755 src/t2-fprintd-preview-tui-launch.sh "$pkgdir/opt/t2-touchid/bin/t2-fprintd-preview-tui-launch"
+  install -m755 src/t2-fprintd-verify-tui-launch.sh "$pkgdir/opt/t2-touchid/bin/t2-fprintd-verify-tui-launch"
+  install -m755 src/t2-sudo-pam-test-launch.sh "$pkgdir/opt/t2-touchid/bin/t2-sudo-pam-test-launch"
+  install -m755 src/t2-fprintd-negative-tui-launch.sh "$pkgdir/opt/t2-touchid/bin/t2-fprintd-negative-tui-launch"
+  install -m755 src/t2-fprintd-delete-tui-launch.sh "$pkgdir/opt/t2-touchid/bin/t2-fprintd-delete-tui-launch"
+  install -m755 src/t2-new-finger-tui-launch.sh "$pkgdir/opt/t2-touchid/bin/t2-native-new-finger-tui-launch"
+  install -m755 src/t2-match-tui-launch.sh "$pkgdir/opt/t2-touchid/bin/t2-native-match-tui-launch"
+  install -m755 src/t2-negative-tui-launch.sh "$pkgdir/opt/t2-touchid/bin/t2-native-negative-tui-launch"
+  install -m755 src/t2-second-finger-tui-launch.sh "$pkgdir/opt/t2-touchid/bin/t2-second-finger-tui-launch"
+  for cmd in t2-native-enroll t2-native-enroll-tui t2-native-match t2-native-provision \
+    t2-native-provision-verify t2-native-provisioning-preflight t2-native-replace \
+    t2-native-replace-activate t2-second-finger-ceremony; do
+    install -m755 src/t2-research-command.sh "$pkgdir/opt/t2-touchid/bin/$cmd"
+  done
+
+  # Keep fprintd.service as a template so installing this package never conflicts with stock fprintd.
+  install -m644 \
+    systemd/system/t2-biometric-port-refresh.service \
+    systemd/system/t2-biometric-ready.service \
+    systemd/system/t2-bridge-network-ready@.service \
+    systemd/system/t2-bridge-network.service \
+    systemd/system/t2-credential-unlock.service \
+    systemd/system/t2-interactive-unlock.service \
+    systemd/system/t2-keybag-load.service \
+    systemd/system/t2-native-first-run.service \
+    systemd/system/t2-sep-transport.service \
+    systemd/system/t2-touchid-adaptive-sync.service \
+    systemd/system/t2-touchid-post-reboot.service \
+    "$pkgdir/usr/lib/systemd/system/"
+  install -m644 systemd/system/fprintd.service \
+    "$pkgdir/usr/share/omarchy-t2-touchid/systemd/fprintd.service"
+  install -m644 systemd/user/*.service \
+    "$pkgdir/usr/share/omarchy-t2-touchid/systemd-user/"
+  {
+    printf 'd /var/lib/t2-touchid 0700 root root -\n'
+    printf 'd /run/t2-touchid 0700 root root -\n'
+    cat systemd/tmpfiles.d/t2-touchid.conf
+  } >"$pkgdir/usr/lib/tmpfiles.d/t2-touchid.conf"
+  chmod 0644 "$pkgdir/usr/lib/tmpfiles.d/t2-touchid.conf"
+  install -m644 polkit/org.t2linux.touchid.policy \
+    "$pkgdir/usr/share/polkit-1/actions/org.t2linux.touchid.policy"
+  install -m644 t2-touchid.conf.example \
+    "$pkgdir/usr/share/omarchy-t2-touchid/t2-touchid.conf.example"
+
+  install -m755 "$srcdir/omarchy-t2-touchid-setup" "$pkgdir/usr/bin/omarchy-t2-touchid-setup"
+  install -m755 "$srcdir/omarchy-t2-touchid-remove" "$pkgdir/usr/bin/omarchy-t2-touchid-remove"
+  install -m755 "$srcdir/omarchy-t2-touchid-status" "$pkgdir/usr/bin/omarchy-t2-touchid-status"
+  install -m644 "$srcdir/pam-sudo" "$pkgdir/usr/share/omarchy-t2-touchid/pam/sudo"
+  install -m644 "$srcdir/pam-polkit-1" "$pkgdir/usr/share/omarchy-t2-touchid/pam/polkit-1"
+  install -m644 "$srcdir/pam-omarchy-lock-fingerprint" \
+    "$pkgdir/usr/share/omarchy-t2-touchid/pam/omarchy-lock-fingerprint"
+
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 "$srcdir/pymobiledevice3-min/LICENSE.pymobiledevice3" \
+    "$pkgdir/usr/share/licenses/$pkgname/LICENSE.pymobiledevice3"
+}
