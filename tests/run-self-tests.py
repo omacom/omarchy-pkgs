@@ -90,6 +90,7 @@ def build_test_list():
         ("build-omarchy-src", ["./tests/build-omarchy-src.sh"], {}),
         ("neovim-remote-clipboard", ["./tests/neovim-remote-clipboard.sh"], {}),
         ("passwordless-package-lifecycle", ["python", "tests/passwordless-package-lifecycle.py"], {}),
+        ("package-dir-modes", ["./tests/package-dir-modes.sh"], {}),
         ("upstream-github-netrc", ["./tests/upstream-github-netrc.sh"], {}),
         ("omarchy-release self-test", ["./bin/omarchy-release", "self-test"], {}),
         ("fast-ring-check", ["./tests/fast-ring-check.sh"], {}),
