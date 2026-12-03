@@ -563,7 +563,7 @@ test('every bot lane opens its PRs per package through package-prs.yml', () => {
   for (const job of ['pr', 'close-superseded']) {
     const body = prs.split(new RegExp(`\\n  ${job}:\\n`))[1].split(/\n  [a-z-]+:\n/)[0];
     assert.match(body, /\n    environment:\n      name: bot-sync\n      deployment: false\n/, job);
-    assert.match(body, /uses: actions\/create-github-app-token@[0-9a-f]{40} # v/, job);
+    assert.match(body, /uses: actions\/create-github-app-token@v\d+\.\d+\.\d+/, job);
     assert.match(body, /private-key: \$\{\{ secrets\.PKGS_SYNC_APP_KEY \}\}/, job);
     assert.match(body, /permission-contents: write\n +permission-pull-requests: write\n/, job);
   }
