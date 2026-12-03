@@ -79,6 +79,10 @@ make_sleep_fixture() {
   cat >"$dir/rfkill" <<EOF
 #!/bin/bash
 if [[ \${1:-} == "-n" ]]; then
+  if [[ \${LC_ALL:-} != "C" ]]; then
+    echo "0 bluetooth localized_unblocked"
+    exit 0
+  fi
   echo "0 bluetooth \$(<"$dir/bt_0")"
   [[ -f "$dir/bt_1" ]] && echo "1 bluetooth \$(<"$dir/bt_1")"
   echo "2 wlan unblocked"
