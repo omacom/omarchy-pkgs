@@ -53,7 +53,7 @@ optdepends=(
 )
 
 makedepends=('libarchive')
-makedepends_x86_64=('asar' 'nodejs' 'patch')
+makedepends_x86_64=('asar' 'jq' 'nodejs' 'patch')
 provides=('chatgpt')
 conflicts=('chatgpt')
 options=('!debug' '!strip')
@@ -66,9 +66,9 @@ COMPRESSZST=(zstd -c -z -q --ultra -22 --threads=0 -)
 
 _deb_x86_64="chatgpt_${pkgver}_amd64.deb"
 _deb_aarch64="chatgpt_${pkgver}_arm64.deb"
-# The community patch operates on private, minified app internals. Never
-# carry it forward to an OpenAI build that has not been tested.
-_compact_mini_pkgver=26.1123.92249
+# The version floor is the first build verified on Hyprland. Newer
+# bundles must still pass the pinned patcher's compatibility checks.
+_compact_mini_min_pkgver=26.1123.92249
 _compact_mini_commit=6aaac2a72986bfd591b89929acb0e68e5cfbe6d1
 source=(
   'chatgpt-launcher.sh'
@@ -90,7 +90,7 @@ sha256sums_x86_64=('9fed7f04ee06c1bb96497a2d4fb737b1ec9c117b155e6e7c8365d21396b4
 sha256sums_aarch64=('677eb49a37d15fa8dda89cc579c37b503c43bb6bf5679871ce0b83e2b330f203')
 
 _has_compact_mini() {
-  [[ $CARCH == "x86_64" && $pkgver == "$_compact_mini_pkgver" ]]
+  [[ $CARCH == "x86_64" ]] && (( $(vercmp "$pkgver" "$_compact_mini_min_pkgver") >= 0 ))
 }
 
 prepare() {
@@ -109,28 +109,48 @@ check() {
 _package_compact_mini() (
   local stock_dir="${pkgdir}/usr/lib/chatgpt"
   local compact_dir="${pkgdir}/usr/lib/chatgpt-compact-mini"
-  local SCRIPT_DIR="${srcdir}/codex-desktop-linux-${_compact_mini_commit}"
-  local WORK_DIR
-  WORK_DIR="$(mktemp -d "${srcdir}/compact-mini.XXXXXXXX")"
+  local script_dir="${srcdir}/codex-desktop-linux-${_compact_mini_commit}"
+  local staging_dir
+  staging_dir="$(mktemp -d "${pkgdir}/usr/lib/.compact-mini.XXXXXXXX")"
+  trap 'rm -rf -- "$staging_dir"' EXIT
+  local candidate="${staging_dir}/app"
+  local report="${staging_dir}/patch-report.json"
+  mkdir "${staging_dir}/work"
 
   # Keep identical files hard-linked. The patcher replaces both packed
   # archives; give it private unpacked files because it may set their modes.
-  cp -al "${stock_dir}" "${compact_dir}"
+  cp -al "${stock_dir}" "${candidate}"
   local unpacked
   for unpacked in app.asar.unpacked webview.asar.unpacked; do
     if [[ -d ${stock_dir}/resources/${unpacked} ]]; then
-      rm -r "${compact_dir}/resources/${unpacked}"
-      cp -a "${stock_dir}/resources/${unpacked}" "${compact_dir}/resources/"
+      rm -r "${candidate}/resources/${unpacked}"
+      cp -a "${stock_dir}/resources/${unpacked}" "${candidate}/resources/"
     fi
   done
 
-  export CODEX_ASAR_BIN="$(command -v asar)"
-  export CODEX_LINUX_FEATURES_CONFIG="${srcdir}/compact-mini.json"
-  export CODEX_PATCH_REPORT_JSON="${WORK_DIR}/patch-report.json"
-  source "${SCRIPT_DIR}/scripts/lib/install-helpers.sh"
-  source "${SCRIPT_DIR}/scripts/lib/asar-patch.sh"
-  patch_asar "${compact_dir}"
-  install -Dm644 "${SCRIPT_DIR}/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/compact-mini"
+  # Run the upstream helper in its own shell so its strict error handling
+  # and cleanup still run when checking its result for bundle drift.
+  if SCRIPT_DIR="$script_dir" WORK_DIR="${staging_dir}/work" \
+    CODEX_ASAR_BIN="$(command -v asar)" \
+    CODEX_LINUX_FEATURES_CONFIG="${srcdir}/compact-mini.json" \
+    CODEX_PATCH_REPORT_JSON="$report" \
+    bash -e -o pipefail -c '
+      source "$SCRIPT_DIR/scripts/lib/install-helpers.sh"
+      source "$SCRIPT_DIR/scripts/lib/asar-patch.sh"
+      patch_asar "$1"
+    ' bash "$candidate"; then
+    jq -e '.patches | length == 3 and all(.[]; .featureId == "pet-overlay" and .status == "applied")' "$report" >/dev/null || return 1
+    mv -T -- "$candidate" "$compact_dir"
+    install -Dm644 "${script_dir}/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/compact-mini"
+  elif [[ -s $report ]] && jq -e '
+    any(.patches[]; .featureId == "pet-overlay" and
+      (.status == "skipped-optional" or .status == "failed-required" or
+       .status == "applied-with-warnings" or .status == "failed-integrity"))
+  ' "$report" >/dev/null; then
+    printf 'Warning: Compact Mini does not match ChatGPT %s; packaging only the official payload.\n' "$pkgver" >&2
+  else
+    return 1
+  fi
 )
 
 package() {
