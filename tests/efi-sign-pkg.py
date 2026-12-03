@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import stat
 import struct
@@ -990,6 +991,7 @@ class EfiSignPkgTest(unittest.TestCase):
         self.assertEqual(
             step["if"].strip(),
             "contains(fromJSON(needs.changes.outputs.matrix).include.*.package, 'linux-omarchy') "
+            "|| contains(fromJSON(needs.changes.outputs.matrix).include.*.package, 'linux-omarchy-efi-signed') "
             "|| contains(fromJSON(needs.changes.outputs.matrix).include.*.package, 'systemd-boot-omarchy-signed')",
         )
         script = step["run"]
@@ -1385,6 +1387,20 @@ class EfiSignPkgTest(unittest.TestCase):
         wf = yaml.safe_load((ROOT / ".github" / "workflows" / "publish.yml").read_text())
         steps = wf["jobs"]["publish"]["steps"]
         step = next(s for s in steps if s.get("name") == "Attach and verify EFI signatures")
+        step_if = step.get("if", "")
+        if_pkgs = set(
+            re.findall(
+                r"contains\(fromJSON\(needs\.changes\.outputs\.matrix\)\.include\.\*\.package,\s*'([^']+)'\)",
+                step_if,
+            )
+        )
+        self.assertEqual(
+            if_pkgs,
+            {"linux-omarchy", "linux-omarchy-efi-signed", "systemd-boot-omarchy-signed"},
+            f"Attach and verify EFI signatures step `if:` must match all EFI packages, got {step_if!r}",
+        )
+        # Ensure wrapper-only publish matrix triggers the outer step `if:` condition
+        self.assertTrue(any(p in if_pkgs for p in ("linux-omarchy-efi-signed",)))
         script = step["run"]
 
         pe_x64 = build_minimal_pe64(b"\x90" * 768, machine=0x8664)
