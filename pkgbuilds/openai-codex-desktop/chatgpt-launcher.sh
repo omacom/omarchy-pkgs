@@ -29,4 +29,18 @@ if [[ -n "${WAYLAND_DISPLAY:-}" || "${XDG_SESSION_TYPE:-}" == wayland ]]; then
   done
 fi
 
+# Keep the official payload the default. Compact Mini is a version-specific
+# workaround for native Wayland on Lua-backed Hyprland.
+if [[ ${OMARCHY_CHATGPT_COMPACT_MINI:-} == "1" ]]; then
+  compact=/usr/lib/chatgpt-compact-mini/ChatGPT
+  if [[ -x $compact && ${platform_flags[0]:-} == "--ozone-platform=wayland" &&
+    -n ${HYPRLAND_INSTANCE_SIGNATURE:-} ]] &&
+    status=$(timeout 2s hyprctl status -j 2>/dev/null) &&
+    [[ $status =~ \"configProvider\"[[:space:]]*:[[:space:]]*\"lua\" ]]; then
+    export CODEX_PET_HYPRLAND_LUA_SUPPORTED=1
+    exec "$compact" "${platform_flags[@]}" "${user_flags[@]}" "$@"
+  fi
+  printf '%s\n' 'Compact Mini is unavailable for this ChatGPT build or session; using the official payload.' >&2
+fi
+
 exec /usr/lib/chatgpt/ChatGPT "${platform_flags[@]}" "${user_flags[@]}" "$@"

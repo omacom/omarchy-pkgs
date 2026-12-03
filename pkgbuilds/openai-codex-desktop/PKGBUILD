@@ -6,7 +6,7 @@
 
 pkgname=openai-codex-desktop
 pkgver=26.1123.92249
-pkgrel=1
+pkgrel=2
 pkgdesc="Official ChatGPT desktop app with Codex"
 arch=('x86_64' 'aarch64')
 url="https://chatgpt.com/codex/"
@@ -53,6 +53,7 @@ optdepends=(
 )
 
 makedepends=('libarchive')
+makedepends_x86_64=('asar' 'jq' 'nodejs' 'patch')
 provides=('chatgpt')
 conflicts=('chatgpt')
 options=('!debug' '!strip')
@@ -65,14 +66,92 @@ COMPRESSZST=(zstd -c -z -q --ultra -22 --threads=0 -)
 
 _deb_x86_64="chatgpt_${pkgver}_amd64.deb"
 _deb_aarch64="chatgpt_${pkgver}_arm64.deb"
-source=('chatgpt-launcher.sh')
+# The version floor is the first build verified on Hyprland. Newer
+# bundles must still pass the pinned patcher's compatibility checks.
+_compact_mini_min_pkgver=26.1123.92249
+_compact_mini_commit=6aaac2a72986bfd591b89929acb0e68e5cfbe6d1
+source=(
+  'chatgpt-launcher.sh'
+  'compact-mini.json'
+  'compact-mini.patch'
+  "chatgpt-compact-mini-${_compact_mini_commit}.tar.gz::https://codeload.github.com/ilysenko/codex-desktop-linux/tar.gz/${_compact_mini_commit}"
+)
 _pool="https://persistent.oaistatic.com/codex-app-prod/linux/deb/pool/main/c/chatgpt"
 source_x86_64=("${_deb_x86_64}::${_pool}/${_deb_x86_64}")
 source_aarch64=("${_deb_aarch64}::${_pool}/${_deb_aarch64}")
 noextract=("${_deb_x86_64}" "${_deb_aarch64}")
-sha256sums=('b3a4503b5931f102444bc7015c3cf4e40266cf034e0d682bd2a407dc5b3ee58c')
+sha256sums=(
+  '6fdd5069535c2f31518396dde1ebb729e1c60da2289995ed76a0e7834e0c3586'
+  'a756ce1bc108bfa6ccf04f6cf54ed9bbe25ffefd3b24d31b6dd3e441544e8f26'
+  'acd803931e92c2a90c6b0ea5f82c3289c0951294590060197a035dcd3e241621'
+  'cfba263490f2fbd8b3bddd3574db623b1e4271c225c6a320b79575324fe101f4'
+)
 sha256sums_x86_64=('9fed7f04ee06c1bb96497a2d4fb737b1ec9c117b155e6e7c8365d21396b46711')
 sha256sums_aarch64=('677eb49a37d15fa8dda89cc579c37b503c43bb6bf5679871ce0b83e2b330f203')
+
+_has_compact_mini() {
+  [[ $CARCH == "x86_64" ]] && (( $(vercmp "$pkgver" "$_compact_mini_min_pkgver") >= 0 ))
+}
+
+prepare() {
+  if _has_compact_mini; then
+    patch -Np1 -d "${srcdir}/codex-desktop-linux-${_compact_mini_commit}" < "${srcdir}/compact-mini.patch"
+  fi
+}
+
+check() {
+  if _has_compact_mini; then
+    cd "${srcdir}/codex-desktop-linux-${_compact_mini_commit}"
+    node --test --test-name-pattern='canvas stays compact' linux-features/pet-overlay/test.js
+  fi
+}
+
+_package_compact_mini() (
+  local stock_dir="${pkgdir}/usr/lib/chatgpt"
+  local compact_dir="${pkgdir}/usr/lib/chatgpt-compact-mini"
+  local script_dir="${srcdir}/codex-desktop-linux-${_compact_mini_commit}"
+  local staging_dir
+  staging_dir="$(mktemp -d "${pkgdir}/usr/lib/.compact-mini.XXXXXXXX")"
+  trap 'rm -rf -- "$staging_dir"' EXIT
+  local candidate="${staging_dir}/app"
+  local report="${staging_dir}/patch-report.json"
+  mkdir "${staging_dir}/work"
+
+  # Keep identical files hard-linked. The patcher replaces both packed
+  # archives; give it private unpacked files because it may set their modes.
+  cp -al "${stock_dir}" "${candidate}"
+  local unpacked
+  for unpacked in app.asar.unpacked webview.asar.unpacked; do
+    if [[ -d ${stock_dir}/resources/${unpacked} ]]; then
+      rm -r "${candidate}/resources/${unpacked}"
+      cp -a "${stock_dir}/resources/${unpacked}" "${candidate}/resources/"
+    fi
+  done
+
+  # Run the upstream helper in its own shell so its strict error handling
+  # and cleanup still run when checking its result for bundle drift.
+  if SCRIPT_DIR="$script_dir" WORK_DIR="${staging_dir}/work" \
+    CODEX_ASAR_BIN="$(command -v asar)" \
+    CODEX_LINUX_FEATURES_CONFIG="${srcdir}/compact-mini.json" \
+    CODEX_PATCH_REPORT_JSON="$report" \
+    bash -e -o pipefail -c '
+      source "$SCRIPT_DIR/scripts/lib/install-helpers.sh"
+      source "$SCRIPT_DIR/scripts/lib/asar-patch.sh"
+      patch_asar "$1"
+    ' bash "$candidate"; then
+    jq -e '.patches | length == 3 and all(.[]; .featureId == "pet-overlay" and .status == "applied")' "$report" >/dev/null || return 1
+    mv -T -- "$candidate" "$compact_dir"
+    install -Dm644 "${script_dir}/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/compact-mini"
+  elif [[ -s $report ]] && jq -e '
+    any(.patches[]; .featureId == "pet-overlay" and
+      (.status == "skipped-optional" or .status == "failed-required" or
+       .status == "applied-with-warnings" or .status == "failed-integrity"))
+  ' "$report" >/dev/null; then
+    printf 'Warning: Compact Mini does not match ChatGPT %s; packaging only the official payload.\n' "$pkgver" >&2
+  else
+    return 1
+  fi
+)
 
 package() {
   cd "${srcdir}"
@@ -82,6 +161,10 @@ package() {
 
   bsdtar -xOf "${deb}" data.tar.xz |
     bsdtar --no-same-owner -xf - -C "${pkgdir}"
+
+  if _has_compact_mini; then
+    _package_compact_mini
+  fi
 
   rm "${pkgdir}/usr/bin/chatgpt"
   install -Dm755 chatgpt-launcher.sh "${pkgdir}/usr/bin/chatgpt"
