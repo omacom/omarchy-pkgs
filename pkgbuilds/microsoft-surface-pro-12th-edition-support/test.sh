@@ -85,24 +85,50 @@ listed=$(sed 's/#.*//; s/[[:space:]]//g; /^$/d' "$package_dir/qcom-firmware-extr
 [[ $listed == $'qcom/glymur/microsoft/surface-pro-12th-edition/soccp.mbn\nqcom/glymur/microsoft/surface-pro-12th-edition/soccp_dtb.mbn\nqcom/glymur/surface-pro-12th-edition/usb4-router-legacy.bin\nqcom/glymur/surface-pro-12th-edition/usb4-router-v2.bin' ]] ||
   fail "the extractor's board list names the SOCCP pair and the two router images"
 
-# mkinitcpio drop-in adds both Pro 12 USB4 router images, preferring updates/.
+# mkinitcpio drop-in adds both Pro 12 USB4 router images in kernel loader order
+# (each suffix across updates/ then packaged firmware).
 fw_root="$scratch/fw"
 mkdir -p "$fw_root/updates/qcom/glymur/surface-pro-12th-edition" \
          "$fw_root/qcom/glymur/surface-pro-12th-edition"
 printf 'u0' >"$fw_root/updates/qcom/glymur/surface-pro-12th-edition/usb4-router-legacy.bin"
+printf 'p0-plain' >"$fw_root/qcom/glymur/surface-pro-12th-edition/usb4-router-legacy.bin"
 printf 'p0' >"$fw_root/qcom/glymur/surface-pro-12th-edition/usb4-router-legacy.bin.zst"
 printf 'p1' >"$fw_root/qcom/glymur/surface-pro-12th-edition/usb4-router-v2.bin.zst"
 FILES=()
 OMARCHY_SURFACE_PRO12E_FIRMWARE_ROOT="$fw_root" source "$package_dir/60-surface-pro-12th-edition-usb4.conf"
 [[ ${#FILES[@]} -eq 2 ]] || fail "mkinitcpio drop-in adds both USB4 router images (${#FILES[@]})"
 [[ ${FILES[0]} == "$fw_root/updates/qcom/glymur/surface-pro-12th-edition/usb4-router-legacy.bin" ]] ||
-  fail "mkinitcpio drop-in prefers updates/ for router 0"
+  fail "mkinitcpio drop-in prefers updates/ over same-suffix packaged for router 0"
 [[ ${FILES[1]} == "$fw_root/qcom/glymur/surface-pro-12th-edition/usb4-router-v2.bin.zst" ]] ||
   fail "mkinitcpio drop-in falls back to packaged compressed firmware for router 1"
 
+# Mixed suffixes: kernel checks plain across all dirs, then .zst, then .xz.
+fw_mixed="$scratch/fw-mixed"
+mkdir -p "$fw_mixed/updates/qcom/glymur/surface-pro-12th-edition" \
+         "$fw_mixed/qcom/glymur/surface-pro-12th-edition"
+printf 'u0-xz' >"$fw_mixed/updates/qcom/glymur/surface-pro-12th-edition/usb4-router-legacy.bin.xz"
+printf 'p0-zst' >"$fw_mixed/qcom/glymur/surface-pro-12th-edition/usb4-router-legacy.bin.zst"
+printf 'u1-zst' >"$fw_mixed/updates/qcom/glymur/surface-pro-12th-edition/usb4-router-v2.bin.zst"
+printf 'p1-plain' >"$fw_mixed/qcom/glymur/surface-pro-12th-edition/usb4-router-v2.bin"
+FILES=()
+OMARCHY_SURFACE_PRO12E_FIRMWARE_ROOT="$fw_mixed" source "$package_dir/60-surface-pro-12th-edition-usb4.conf"
+[[ ${#FILES[@]} -eq 2 ]] || fail "mixed-suffix mkinitcpio drop-in adds both images (${#FILES[@]})"
+[[ ${FILES[0]} == "$fw_mixed/qcom/glymur/surface-pro-12th-edition/usb4-router-legacy.bin.zst" ]] ||
+  fail "packaged .zst beats updates/ .xz for router 0 (${FILES[0]})"
+[[ ${FILES[1]} == "$fw_mixed/qcom/glymur/surface-pro-12th-edition/usb4-router-v2.bin" ]] ||
+  fail "packaged plain beats updates/ .zst for router 1 (${FILES[1]})"
+
+# Both pacman hooks delegate boot image rebuilding to 90-mkinitcpio-install.hook.
+grep -qx 'Exec = /usr/bin/surface-pro-12th-edition-usb4-firmware --retire --no-rebuild' \
+  "$package_dir/80-surface-pro-12th-edition-usb4-retire.hook" ||
+  fail "80 retire hook delegates rebuild to 90-mkinitcpio-install.hook"
+grep -qx 'Exec = /usr/bin/surface-pro-12th-edition-usb4-firmware --retire --no-rebuild' \
+  "$package_dir/81-surface-pro-12th-edition-usb4-retire-on-upgrade.hook" ||
+  fail "81 upgrade retire hook delegates rebuild to 90-mkinitcpio-install.hook"
+
 # USB4 router images: extraction, retirement, and safety guards.
 router="$package_dir/surface-pro-12th-edition-usb4-firmware"
-"$python_bin" -I - "$router" "$scratch" <<'PY' || fail "USB4 router extraction and retirement checks failed"
+"$python_bin" -IB - "$router" "$scratch" <<'PY' || fail "USB4 router extraction and retirement checks failed"
 import gzip, hashlib, importlib.machinery, importlib.util, os, struct, sys
 loader = importlib.machinery.SourceFileLoader('router', sys.argv[1])
 router = importlib.util.module_from_spec(importlib.util.spec_from_loader('router', loader))
