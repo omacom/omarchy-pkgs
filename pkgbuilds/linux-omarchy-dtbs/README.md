@@ -12,6 +12,8 @@ Every tree gets the symbols an overlay needs (`-@`). Kbuild adds them only to th
 
 From `7.3-43` the package depends on `systemd-stub-omarchy`. A UKI holds each tree as a PE section of its own, and since `7.3-42` there are more trees than Arch Linux ARM's systemd stub has header room for (about 119), so ukify stops with "Not enough header space". `systemd-stub-omarchy` is the same systemd release's stub with room for 1024, which Omarchy's boot image builds use once it is installed; as a dependency it arrives in the same transaction as the trees, before any boot image is built with them.
 
+From `7.3-105` this recipe also emits a build-time split package, `linux-omarchy-dtbs-build`, which installs the same compiled `.dtb` files world-readable under `/usr/share/linux-omarchy-dtbs/qcom` (pinned to `linux-omarchy-dtbs=$pkgver-$pkgrel`). End-user machines do not install it; non-root `makepkg` recipes such as the signed `stubble`-wrapped `aarch64` kernel image use it as a `makedepends` because `/boot/dtbs` is mode `700` to match the ESP mount.
+
 ## Adding a laptop
 
 - A tree, or a fix to one the kernel ships: a patch in kernel format (`git format-patch` against the kernel's tree), added to `source` and `b2sums`. It can only touch files under `arch/arm64/boot/dts/` or `include/dt-bindings/`, so a posted patch loses its `Makefile` and binding hunks first. Every `qcom/*.dts` is built, so a new tree needs no `Makefile` line. Patches apply in the order of `source`.
