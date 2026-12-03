@@ -24,15 +24,15 @@ ROOT_CA_PEM = ROOT / "release" / "efi-ca" / "root.pem"
 PINNED_ROOT_CA_SHA256 = "b9b3aef73dd1b80336f2ecd768a96d7697decbc1e22e23c6f9311c069c997307"
 
 
-def build_minimal_pe64(payload: bytes = b"\x90" * 512) -> bytes:
-    """Build a minimal valid unsigned PE32+ (x86_64) binary accepted by sbsign/sbattach."""
+def build_minimal_pe64(payload: bytes = b"\x90" * 512, *, machine: int = 0x8664) -> bytes:
+    """Build a minimal valid unsigned PE32+ (AMD64 or ARM64) binary accepted by sbsign/sbattach."""
     # DOS header (64 bytes): MZ + e_lfanew = 0x40
     dos = bytearray(0x40)
     dos[0:2] = b"MZ"
     struct.pack_into("<I", dos, 0x3C, 0x40)
 
-    # PE signature + COFF header (24 bytes): AMD64, 1 section, OptionalHeader=240 bytes
-    coff = struct.pack("<4sHHIIIHH", b"PE\x00\x00", 0x8664, 1, 0, 0, 0, 240, 0x0022)
+    # PE signature + COFF header (24 bytes): machine (0x8664 or 0xAA64), 1 section, OptionalHeader=240 bytes
+    coff = struct.pack("<4sHHIIIHH", b"PE\x00\x00", machine, 1, 0, 0, 0, 240, 0x0022)
 
     # OptionalHeader (PE32+, 112 fixed bytes + 16*8=128 bytes data directories = 240 bytes)
     # FileAlignment=0x200, SectionAlignment=0x1000, SizeOfHeaders=0x200
@@ -250,15 +250,17 @@ def write_systemd_boot_pkg(
     efi_bytes: bytes,
     *,
     arch: str = "x86_64",
+    target_path: str | None = None,
     include_md5: bool = False,
 ) -> None:
+    efi_suffix = "aa64" if arch == "aarch64" else "x64"
     write_pkg(
         dest,
         efi_bytes,
         pkgname="systemd-boot-omarchy-signed",
         pkgver="262.2-1",
         arch=arch,
-        target_path="usr/lib/systemd/boot/efi/systemd-bootx64.efi.signed",
+        target_path=target_path or f"usr/lib/systemd/boot/efi/systemd-boot{efi_suffix}.efi.signed",
         include_sibling=False,
         include_md5=include_md5,
     )
@@ -1251,6 +1253,215 @@ class EfiSignPkgTest(unittest.TestCase):
         res_sib = subprocess.run(["bash", "-c", script], cwd=wd, env=env, text=True, capture_output=True)
         self.assertEqual(res_sib.returncode, 0, res_sib.stderr + res_sib.stdout)
         self.assertFalse((wd / "stub_sudo.log").exists())
+
+    def test_aarch64_attach_verify_find_targets_and_cross_arch_rejection(self) -> None:
+        pe_aa64_boot = build_minimal_pe64(b"\x1f\x20\x03\xd5" * 192, machine=0xAA64)
+        pe_aa64_kern = build_minimal_pe64(b"\x1f\x20\x03\xd5" * 128, machine=0xAA64)
+        pe_x64 = build_minimal_pe64(b"\x90" * 512, machine=0x8664)
+        sig_boot = sign_detached(pe_aa64_boot, self.boot_key, self.boot_crt, self.tmp, tag="aa64_boot")
+        sig_kern = sign_detached(pe_aa64_kern, self.boot_key, self.boot_crt, self.tmp, tag="aa64_kern")
+        (self.sig_dir / f"{sha256_hex(pe_aa64_boot)}.sig").write_bytes(sig_boot)
+        (self.sig_dir / f"{sha256_hex(pe_aa64_kern)}.sig").write_bytes(sig_kern)
+
+        # Round-trip attach + verify + determinism for aarch64 systemd-boot-omarchy-signed
+        raw_b = self.tmp / "systemd-boot-omarchy-signed-262.2-1-aarch64.pkg.tar.zst"
+        out_b1 = self.tmp / "aa64_boot_out1.pkg.tar.zst"
+        out_b2 = self.tmp / "aa64_boot_out2.pkg.tar.zst"
+        write_systemd_boot_pkg(raw_b, pe_aa64_boot, arch="aarch64", include_md5=True)
+        self.assertEqual(
+            self.run_tool("attach", "--sig-dir", str(self.sig_dir), "--cert", str(self.root_crt), str(raw_b), str(out_b1)).returncode,
+            0,
+        )
+        self.assertEqual(
+            self.run_tool("attach", "--sig-dir", str(self.sig_dir), "--cert", str(self.root_crt), str(raw_b), str(out_b2)).returncode,
+            0,
+        )
+        self.assertEqual(sha256_hex(out_b1.read_bytes()), sha256_hex(out_b2.read_bytes()))
+        self.assertEqual(self.run_tool("verify", "--cert", str(self.root_crt), str(raw_b), str(out_b1)).returncode, 0)
+
+        # Round-trip attach + verify for aarch64 linux-omarchy
+        raw_k = self.tmp / "linux-omarchy-7.3.6-28-aarch64.pkg.tar.zst"
+        out_k = self.tmp / "aa64_kern_out.pkg.tar.zst"
+        write_pkg(raw_k, pe_aa64_kern, arch="aarch64")
+        self.assertEqual(
+            self.run_tool("attach", "--sig-dir", str(self.sig_dir), "--cert", str(self.root_crt), str(raw_k), str(out_k)).returncode,
+            0,
+        )
+        self.assertEqual(self.run_tool("verify", "--cert", str(self.root_crt), str(raw_k), str(out_k)).returncode, 0)
+
+        # Cross-arch machine mismatch: AMD64 PE inside aarch64 package -> refused
+        raw_wrong_machine = self.tmp / "aa64_with_x64_pe.pkg.tar.zst"
+        out_wrong_machine = self.tmp / "aa64_with_x64_pe_out.pkg.tar.zst"
+        write_systemd_boot_pkg(raw_wrong_machine, pe_x64, arch="aarch64")
+        r_wm = self.run_tool(
+            "attach", "--sig-dir", str(self.sig_dir), "--cert", str(self.root_crt),
+            str(raw_wrong_machine), str(out_wrong_machine),
+        )
+        self.assertNotEqual(r_wm.returncode, 0)
+        self.assertIn("ARM64", r_wm.stderr)
+
+        # Cross-arch path mismatch: x64 loader inside aarch64 package -> refused
+        raw_wrong_path = self.tmp / "aa64_with_x64_path.pkg.tar.zst"
+        out_wrong_path = self.tmp / "aa64_with_x64_path_out.pkg.tar.zst"
+        write_systemd_boot_pkg(
+            raw_wrong_path,
+            pe_aa64_boot,
+            arch="aarch64",
+            target_path="usr/lib/systemd/boot/efi/systemd-bootx64.efi.signed",
+        )
+        r_wp = self.run_tool(
+            "attach", "--sig-dir", str(self.sig_dir), "--cert", str(self.root_crt),
+            str(raw_wrong_path), str(out_wrong_path),
+        )
+        self.assertNotEqual(r_wp.returncode, 0)
+        self.assertIn("unexpected EFI target", r_wp.stderr)
+
+        # find-targets --arch aarch64 and --package filter
+        d = self.tmp / "pkgs_mixed"
+        d.mkdir()
+        k_x64 = d / "linux-omarchy-1:7.3.6-6-x86_64.pkg.tar.zst"
+        k_aa64 = d / "linux-omarchy-7.3.6-28-aarch64.pkg.tar.zst"
+        b_aa64 = d / "systemd-boot-omarchy-signed-262.2-1-aarch64.pkg.tar.zst"
+        write_pkg(k_x64, pe_x64, arch="x86_64")
+        write_pkg(k_aa64, pe_aa64_kern, arch="aarch64")
+        write_systemd_boot_pkg(b_aa64, pe_aa64_boot, arch="aarch64")
+
+        r_aa = self.run_tool("find-targets", "--arch", "aarch64", str(d))
+        self.assertEqual(r_aa.returncode, 0, r_aa.stderr)
+        self.assertEqual(r_aa.stdout.strip().splitlines(), [str(k_aa64), str(b_aa64)])
+
+        r_pkg = self.run_tool(
+            "find-targets",
+            "--arch", "aarch64",
+            "--package", "systemd-boot-omarchy-signed",
+            "--with-pkgname",
+            "--require", "systemd-boot-omarchy-signed",
+            str(d),
+        )
+        self.assertEqual(r_pkg.returncode, 0, r_pkg.stderr)
+        self.assertEqual(r_pkg.stdout.strip().splitlines(), [f"systemd-boot-omarchy-signed\t{b_aa64}"])
+
+    def test_publish_workflow_efi_sign_step_handles_aarch64_systemd_boot(self) -> None:
+        wf = yaml.safe_load((ROOT / ".github" / "workflows" / "publish.yml").read_text())
+        steps = wf["jobs"]["publish"]["steps"]
+        step = next(s for s in steps if s.get("name") == "Attach and verify EFI signatures")
+        script = step["run"]
+
+        pe_x64 = build_minimal_pe64(b"\x90" * 768, machine=0x8664)
+        pe_aa64 = build_minimal_pe64(b"\x1f\x20\x03\xd5" * 192, machine=0xAA64)
+        sig_x64 = sign_detached(pe_x64, self.boot_key, self.boot_crt, self.tmp, tag="wf_aa_x64")
+        sig_aa64 = sign_detached(pe_aa64, self.boot_key, self.boot_crt, self.tmp, tag="wf_aa_aa64")
+        b_x64 = "systemd-boot-omarchy-signed-262.2-1-x86_64.pkg.tar.zst"
+        b_aa64 = "systemd-boot-omarchy-signed-262.2-1-aarch64.pkg.tar.zst"
+        k_aa64 = "linux-omarchy-7.3.6-28-aarch64.pkg.tar.zst"
+
+        def run_aa_step(
+            case_name: str,
+            matrix_include: list[dict[str, str]],
+            sources: list[dict[str, str]],
+            *,
+            write_x64: bool = False,
+            write_aa64: bool = False,
+            write_aa64_kernel: bool = False,
+            sig_x: bool = False,
+            sig_a: bool = False,
+        ) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
+            wd = self.tmp / f"wfaa_{case_name}"
+            (wd / "bin").mkdir(parents=True)
+            (wd / "release" / "efi-ca").mkdir(parents=True)
+            (wd / "release" / "efi-signatures").mkdir(parents=True)
+            (wd / "build-output" / "edge" / "x86_64").mkdir(parents=True)
+            (wd / "build-output" / "edge" / "aarch64").mkdir(parents=True)
+            (wd / "stubbin").mkdir(parents=True)
+
+            (wd / "bin" / "efi-sign-pkg").symlink_to(TOOL)
+            shutil.copy2(self.root_crt, wd / "release" / "efi-ca" / "root.pem")
+            if sig_x:
+                (wd / "release" / "efi-signatures" / f"{sha256_hex(pe_x64)}.sig").write_bytes(sig_x64)
+            if sig_a:
+                (wd / "release" / "efi-signatures" / f"{sha256_hex(pe_aa64)}.sig").write_bytes(sig_aa64)
+
+            raw_dir = wd / "raw"
+            raw_dir.mkdir()
+            if write_x64:
+                dst = wd / "build-output" / "edge" / "x86_64" / b_x64
+                write_systemd_boot_pkg(dst, pe_x64, arch="x86_64")
+                shutil.copy2(dst, raw_dir / b_x64)
+            if write_aa64:
+                dst = wd / "build-output" / "edge" / "aarch64" / b_aa64
+                write_systemd_boot_pkg(dst, pe_aa64, arch="aarch64")
+                shutil.copy2(dst, raw_dir / b_aa64)
+            if write_aa64_kernel:
+                dst = wd / "build-output" / "edge" / "aarch64" / k_aa64
+                write_pkg(dst, pe_aa64, arch="aarch64")
+                shutil.copy2(dst, raw_dir / k_aa64)
+
+            (wd / "sources.jsonl").write_text("".join(json.dumps(s) + "\n" for s in sources))
+            (wd / "matrix.json").write_text(json.dumps({"include": matrix_include}))
+
+            sudo_stub = wd / "stubbin" / "sudo"
+            sudo_stub.write_text("#!/bin/sh\necho sudo-called >> stub_sudo.log\nexit 0\n")
+            sudo_stub.chmod(0o755)
+
+            env = dict(os.environ)
+            env["PATH"] = f"{wd / 'stubbin'}:{env['PATH']}"
+            env["GITHUB_SHA"] = "deadbeef"
+            env["GITHUB_SERVER_URL"] = "https://github.com"
+            env["GITHUB_REPOSITORY"] = "omacom/omarchy-pkgs"
+            env["GITHUB_RUN_ID"] = "12345"
+            env["GITHUB_EVENT_NAME"] = "push"
+            env["OMARCHY_PUBLISH_PREFIX"] = ""
+            res = subprocess.run(["bash", "-c", script], cwd=wd, env=env, text=True, capture_output=True)
+            return res, wd, raw_dir
+
+        m_bx = {"package": "systemd-boot-omarchy-signed", "arch": "x86_64", "channels": "edge", "publish_arches": "x86_64"}
+        m_ba = {"package": "systemd-boot-omarchy-signed", "arch": "aarch64", "channels": "edge", "publish_arches": "aarch64"}
+
+        # 1. Combined x86_64 + aarch64 systemd-boot-omarchy-signed alongside unsigned aarch64 linux-omarchy
+        res, wd, raw_dir = run_aa_step(
+            "both_arches",
+            [m_bx, m_ba],
+            [
+                {"package": "systemd-boot-omarchy-signed", "arch": "x86_64", "source": "pr-artifact"},
+                {"package": "systemd-boot-omarchy-signed", "arch": "aarch64", "source": "pr-artifact"},
+            ],
+            write_x64=True,
+            write_aa64=True,
+            write_aa64_kernel=True,
+            sig_x=True,
+            sig_a=True,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertEqual(
+            self.run_tool("verify", "--cert", str(self.root_crt), str(raw_dir / b_x64), str(wd / "build-output/edge/x86_64" / b_x64)).returncode,
+            0,
+        )
+        self.assertEqual(
+            self.run_tool("verify", "--cert", str(self.root_crt), str(raw_dir / b_aa64), str(wd / "build-output/edge/aarch64" / b_aa64)).returncode,
+            0,
+        )
+        # aarch64 linux-omarchy is left untouched until HSM signing is enabled for it
+        self.assertEqual((raw_dir / k_aa64).read_bytes(), (wd / "build-output/edge/aarch64" / k_aa64).read_bytes())
+
+        # 2. Missing .sig for aarch64 systemd-boot-omarchy-signed fails closed with arch=aarch64 in publish-record.json
+        res, wd, raw_dir = run_aa_step(
+            "missing_aa64_sig",
+            [m_ba],
+            [{"package": "systemd-boot-omarchy-signed", "arch": "aarch64", "source": "pr-artifact"}],
+            write_aa64=True,
+            sig_a=False,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        rec = json.loads((wd / "publish-record.json").read_text())
+        self.assertTrue(
+            any(
+                s["package"] == "systemd-boot-omarchy-signed"
+                and s["arch"] == "aarch64"
+                and s["source"] == "efi-sign-failed"
+                for s in rec["sources"]
+            )
+        )
+        self.assertEqual((raw_dir / b_aa64).read_bytes(), (wd / "build-output/edge/aarch64" / b_aa64).read_bytes())
 
 if __name__ == "__main__":
     unittest.main()

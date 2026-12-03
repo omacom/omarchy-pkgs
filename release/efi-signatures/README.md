@@ -1,9 +1,9 @@
 # Detached EFI Authenticode signatures
 
-Detached DER-encoded PKCS#7 `SignedData` signatures for x86_64 EFI binaries
-(`linux-omarchy` `vmlinuz` and `systemd-boot-omarchy-signed`
-`systemd-bootx64.efi.signed`), named `<sha256-of-unsigned-efi>.sig`. Raw RSA
-signatures will not attach.
+Detached DER-encoded PKCS#7 `SignedData` signatures for `x86_64` and `aarch64`
+EFI binaries (`linux-omarchy` `vmlinuz` and `systemd-boot-omarchy-signed`
+`systemd-boot{x64,aa64}.efi.signed`), named `<sha256-of-unsigned-efi>.sig`. Raw
+RSA signatures will not attach.
 
 Extract from a signed EFI image:
 
