@@ -13,6 +13,10 @@ set -euo pipefail
 
 REPO=${REPO:?owner/name}
 : "${GITHUB_TOKEN:?}"
+if [[ $GITHUB_TOKEN == *[$'\r\n"\\']* ]]; then
+  echo "GITHUB_TOKEN contains unsupported characters" >&2
+  exit 1
+fi
 REF=${REF:-master}
 
 case "${1:-}" in
@@ -26,6 +30,8 @@ esac
 
 echo "dispatching $workflow on $REF with $inputs"
 jq -nc --arg ref "$REF" --argjson inputs "$inputs" '{ref: $ref, inputs: $inputs}' |
-  curl -sS --fail-with-body -X POST -H "Authorization: Bearer $GITHUB_TOKEN" \
-    -H "Accept: application/vnd.github+json" --data @- \
-    "https://api.github.com/repos/$REPO/actions/workflows/$workflow/dispatches"
+  curl -sS --fail-with-body --connect-timeout 10 --max-time 30 \
+    --config /dev/fd/3 \
+    -X POST -H "Accept: application/vnd.github+json" --data @- \
+    "https://api.github.com/repos/$REPO/actions/workflows/$workflow/dispatches" \
+    3<<<"header = \"Authorization: Bearer $GITHUB_TOKEN\""
