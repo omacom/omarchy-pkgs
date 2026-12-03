@@ -1,21 +1,68 @@
+Subject: [PATCH] drm: fall back to GBM renderer when no EGL DRM device matches
+
+When running with software rendering (LIBGL_ALWAYS_SOFTWARE=1) or on a
+display-only / unbound-GPU DRM device (such as XRING O3 xring_drm with
+Venus/Zink, Qualcomm msm before GPU bringup, simpledrm, or VM KMS
+adapters), CDRMRenderer::attempt(backend, drmFD) fails because
+EGL_PLATFORM_DEVICE_EXT either finds no matching
+EGL_DRM_DEVICE_FILE_EXT device or fails eglInitialize on it.
+
+Because SDRMConnector::connect() calls updateSecondaryRendererState()
+before creating the swapchain and emitting newOutput, every hotplugged
+external monitor (such as USB-C DisplayPort) was silently dropped on
+connect, while already-connected outputs retried initMgpu() on every
+commit and flooded hyprland.log.
+
+Fall back to the existing GBM-platform CDRMRenderer::attempt(backend,
+allocator) overload (reusing the long-lived primaryAllocator in onReady
+when GBM so no temporary gbm_device is destroyed under an active
+EGLDisplay, falling back to the temporary allocator otherwise), and if
+both paths fail on the primary GPU, mark rendererRequired = false and
+continue without an mgpu renderer so primary scanout and hotplug keep
+working without per-commit retries.
+
+Related upstream: hyprwm/aquamarine#406, hyprwm/aquamarine#425
+---
+ src/backend/drm/DRM.cpp | 23 +++++++++++++++++++++++
+ 1 file changed, 23 insertions(+)
+
 diff --git a/src/backend/drm/DRM.cpp b/src/backend/drm/DRM.cpp
 --- a/src/backend/drm/DRM.cpp
 +++ b/src/backend/drm/DRM.cpp
-@@ -878,6 +878,8 @@ bool Aquamarine::CDRMBackend::initMgpu() {
-     }
- 
+@@ -890,6 +890,23 @@ bool Aquamarine::CDRMBackend::initMgpu() {
      rendererState.renderer = CDRMRenderer::attempt(backend.lock(), gpu->renderNodeFd >= 0 ? gpu->renderNodeFd : gpu->fd);
-+    if (!rendererState.renderer)
-+        rendererState.renderer = CDRMRenderer::attempt(backend.lock(), newAllocator);
  
      if (!rendererState.renderer) {
++        // Software rendering (LIBGL_ALWAYS_SOFTWARE=1) and display-only KMS
++        // devices without a working GPU render node expose no matching EGL DRM
++        // device, so EGL_PLATFORM_DEVICE_EXT fails while EGL_PLATFORM_GBM_KHR
++        // works.
++        backend->log(AQ_LOG_DEBUG, "drm: initMgpu: no EGL device matches this DRM node, trying the GBM platform");
++        rendererState.renderer = CDRMRenderer::attempt(backend.lock(), newAllocator);
++    }
++
++    if (!rendererState.renderer) {
++        if (!primary) {
++            // Primary GPU scanout works without an mgpu renderer; avoid
++            // dropping hotplugged outputs in connect() and per-commit retries.
++            backend->log(AQ_LOG_WARNING, "drm: initMgpu: no renderer on primary GPU, continuing without one");
++            rendererRequired = false;
++            rendererState.allocator.reset();
++            return true;
++        }
          backend->log(AQ_LOG_ERROR, "drm: initMgpu: no renderer");
-@@ -1543,6 +1545,8 @@ void Aquamarine::CDRMBackend::onReady() {
+         return false;
+     }
+@@ -1569,6 +1586,12 @@ void Aquamarine::CDRMBackend::onReady() {
              backend->log(AQ_LOG_ERROR, "drm: onReady: no renderer for gl formats");
          else {
              auto r = CDRMRenderer::attempt(backend.lock(), gpu->renderNodeFd >= 0 ? gpu->renderNodeFd : gpu->fd);
-+            if (!r)
-+                r = CDRMRenderer::attempt(backend.lock(), a);
++            if (!r) {
++                SP<CGBMAllocator> gbmAllocator;
++                if (backend->primaryAllocator && backend->primaryAllocator->type() == AQ_ALLOCATOR_TYPE_GBM)
++                    gbmAllocator = ((CGBMAllocator*)backend->primaryAllocator.get())->self.lock();
++                r = CDRMRenderer::attempt(backend.lock(), gbmAllocator ? gbmAllocator : a);
++            }
              if (!r)
                  backend->log(AQ_LOG_ERROR, "drm: onReady: no renderer for gl formats");
              else {
