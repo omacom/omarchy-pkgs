@@ -1,0 +1,289 @@
+From: Satya Benson <satya@benson.earth>
+Subject: [PATCH] iio: hid-sensor-prox: expose human presence detection distance threshold
+
+HID Human Presence sensors (Usage 0x200011, e.g. Realtek 0bda:55bc on the
+Dell XPS 13 DX13260) expose a detection distance threshold feature under
+HID_USAGE_SENSOR_HUMAN_PRESENCE | HID_USAGE_SENSOR_DATA_MOD_THRESHOLD_LOW
+(0x20:0x74b1), and often boot with it set to 0 mm so presence never fires
+until userspace programs a distance.
+
+Expose this feature as standard IIO events/in_proximity0_thresh_falling_value,
+restore any user-configured threshold across system and runtime resume under
+a shared mutex, and include HID_USAGE_SENSOR_HUMAN_PROXIMITY in
+prox_sensitivity_addresses so in_proximity*_hysteresis also works on sensors
+advertising 0x14b2.
+
+Signed-off-by: Satya Benson <satya@benson.earth>
+---
+--- a/include/linux/hid-sensor-ids.h
++++ b/include/linux/hid-sensor-ids.h
+@@ -156,6 +156,7 @@
+ /* Per data field properties */
+ #define HID_USAGE_SENSOR_DATA_MOD_NONE					0x00
+ #define HID_USAGE_SENSOR_DATA_MOD_CHANGE_SENSITIVITY_ABS		0x1000
++#define HID_USAGE_SENSOR_DATA_MOD_THRESHOLD_LOW				0x7000
+ #define HID_USAGE_SENSOR_DATA_MOD_CHANGE_SENSITIVITY_REL_PCT            0xE000
+ 
+ /* Power state enumerations */
+--- a/drivers/iio/light/hid-sensor-prox.c
++++ b/drivers/iio/light/hid-sensor-prox.c
+@@ -7,8 +7,12 @@
+ #include <linux/device.h>
+ #include <linux/platform_device.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/pm.h>
+ #include <linux/slab.h>
++#include <linux/workqueue.h>
+ #include <linux/hid-sensor-hub.h>
++#include <linux/iio/events.h>
+ #include <linux/iio/iio.h>
+ #include <linux/iio/buffer.h>
+ #include "../common/hid-sensors/hid-sensor-trigger.h"
+@@ -31,19 +35,32 @@
+ 	struct hid_sensor_hub_callbacks callbacks;
+ 	struct hid_sensor_common common_attributes;
+ 	struct hid_sensor_hub_attribute_info prox_attr[MAX_CHANNELS];
++	struct hid_sensor_hub_attribute_info thresh_low_attr;
++	struct mutex thresh_lock;
++	struct work_struct thresh_restore_work;
+ 	struct iio_chan_spec channels[MAX_CHANNELS];
+ 	u32 channel2usage[MAX_CHANNELS];
+ 	u32 human_presence[MAX_CHANNELS];
+ 	int scale_pre_decml[MAX_CHANNELS];
+ 	int scale_post_decml[MAX_CHANNELS];
+ 	int scale_precision[MAX_CHANNELS];
++	s32 thresh_low;
+ 	unsigned long scan_mask[2]; /* One entry plus one terminator. */
+ 	int num_channels;
+ };
+ 
+ static const u32 prox_sensitivity_addresses[] = {
+ 	HID_USAGE_SENSOR_HUMAN_PRESENCE,
++	HID_USAGE_SENSOR_HUMAN_PROXIMITY,
+ 	HID_USAGE_SENSOR_DATA_PRESENCE,
++};
++
++static const struct iio_event_spec prox_presence_events[] = {
++	{
++		.type = IIO_EV_TYPE_THRESH,
++		.dir = IIO_EV_DIR_FALLING,
++		.mask_separate = BIT(IIO_EV_INFO_VALUE),
++	},
+ };
+ 
+ #define PROX_CHANNEL(_is_proximity, _channel) \
+@@ -66,6 +83,82 @@
+ 	PROX_CHANNEL(true, HID_HUMAN_PROXIMITY),
+ 	PROX_CHANNEL(false, 0),
+ };
++
++static bool prox_has_thresh_low(const struct prox_state *st)
++{
++	return st->thresh_low_attr.index >= 0 &&
++	       st->thresh_low_attr.report_id > 0;
++}
++
++static int prox_read_event_value(struct iio_dev *indio_dev,
++				 const struct iio_chan_spec *chan,
++				 enum iio_event_type type,
++				 enum iio_event_direction dir,
++				 enum iio_event_info info,
++				 int *val, int *val2)
++{
++	struct prox_state *st = iio_priv(indio_dev);
++	s32 value = 0;
++	int ret;
++
++	if (type != IIO_EV_TYPE_THRESH || dir != IIO_EV_DIR_FALLING ||
++	    info != IIO_EV_INFO_VALUE || !prox_has_thresh_low(st))
++		return -EINVAL;
++
++	ret = sensor_hub_get_feature(st->common_attributes.hsdev,
++				     st->thresh_low_attr.report_id,
++				     st->thresh_low_attr.index,
++				     sizeof(value), &value);
++	if (ret < 0)
++		return ret;
++
++	*val = value;
++	*val2 = 0;
++	return IIO_VAL_INT;
++}
++
++static int prox_write_event_value(struct iio_dev *indio_dev,
++				  const struct iio_chan_spec *chan,
++				  enum iio_event_type type,
++				  enum iio_event_direction dir,
++				  enum iio_event_info info,
++				  int val, int val2)
++{
++	struct prox_state *st = iio_priv(indio_dev);
++	s32 value = val;
++	int ret;
++
++	if (type != IIO_EV_TYPE_THRESH || dir != IIO_EV_DIR_FALLING ||
++	    info != IIO_EV_INFO_VALUE || !prox_has_thresh_low(st))
++		return -EINVAL;
++
++	if (val2 != 0 || value < st->thresh_low_attr.logical_minimum ||
++	    (st->thresh_low_attr.logical_maximum > 0 &&
++	     value > st->thresh_low_attr.logical_maximum))
++		return -EINVAL;
++
++	mutex_lock(&st->thresh_lock);
++	ret = sensor_hub_set_feature(st->common_attributes.hsdev,
++				     st->thresh_low_attr.report_id,
++				     st->thresh_low_attr.index,
++				     sizeof(value), &value);
++	if (ret < 0)
++		goto unlock;
++
++	ret = sensor_hub_get_feature(st->common_attributes.hsdev,
++				     st->thresh_low_attr.report_id,
++				     st->thresh_low_attr.index,
++				     sizeof(value), &value);
++	if (ret < 0)
++		goto unlock;
++
++	WRITE_ONCE(st->thresh_low, value);
++	ret = 0;
++
++unlock:
++	mutex_unlock(&st->thresh_lock);
++	return ret;
++}
+ 
+ /* Channel read_raw handler */
+ static int prox_read_raw(struct iio_dev *indio_dev,
+@@ -158,6 +251,8 @@
+ static const struct iio_info prox_info = {
+ 	.read_raw = &prox_read_raw,
+ 	.write_raw = &prox_write_raw,
++	.read_event_value = &prox_read_event_value,
++	.write_event_value = &prox_write_event_value,
+ };
+ 
+ /* Callback handler to send event after all samples are received and captured */
+@@ -220,6 +315,14 @@
+ 	int index = 0;
+ 	int ret;
+ 	int i;
++
++	st->thresh_low = -1;
++	st->thresh_low_attr.index = -1;
++	sensor_hub_input_get_attribute_info(hsdev, HID_FEATURE_REPORT,
++					    hsdev->usage,
++					    HID_USAGE_SENSOR_HUMAN_PRESENCE |
++					    HID_USAGE_SENSOR_DATA_MOD_THRESHOLD_LOW,
++					    &st->thresh_low_attr);
+ 
+ 	for (i = 0; i < MAX_CHANNELS; i++) {
+ 		u32 usage_id = prox_usage_ids[i];
+@@ -235,6 +338,12 @@
+ 		st->scan_mask[0] |= BIT(index);
+ 		channels[index] = prox_channels[i];
+ 		channels[index].scan_index = index;
++		if (usage_id == HID_USAGE_SENSOR_HUMAN_PRESENCE &&
++		    prox_has_thresh_low(st)) {
++			channels[index].event_spec = prox_presence_events;
++			channels[index].num_event_specs =
++				ARRAY_SIZE(prox_presence_events);
++		}
+ 		channels[index].scan_type = (struct iio_scan_type) {
+ 			.format = 's',
+ 			.realbits = BYTES_TO_BITS(st->prox_attr[index].size),
+@@ -257,6 +366,64 @@
+ 	return 0;
+ }
+ 
++static void hid_prox_restore_thresh_work(struct work_struct *work)
++{
++	struct prox_state *st = container_of(work, struct prox_state,
++					     thresh_restore_work);
++	s32 value;
++
++	mutex_lock(&st->thresh_lock);
++	value = st->thresh_low;
++	if (prox_has_thresh_low(st) && value >= 0) {
++		sensor_hub_set_feature(st->common_attributes.hsdev,
++				       st->thresh_low_attr.report_id,
++				       st->thresh_low_attr.index,
++				       sizeof(value), &value);
++	}
++	mutex_unlock(&st->thresh_lock);
++}
++
++static int hid_prox_suspend(struct device *dev)
++{
++	return hid_sensor_pm_ops.suspend ? hid_sensor_pm_ops.suspend(dev) : 0;
++}
++
++static int hid_prox_resume(struct device *dev)
++{
++	struct iio_dev *indio_dev = dev_get_drvdata(dev);
++	struct prox_state *st = iio_priv(indio_dev);
++
++	if (prox_has_thresh_low(st) && READ_ONCE(st->thresh_low) >= 0)
++		schedule_work(&st->thresh_restore_work);
++
++	return hid_sensor_pm_ops.resume ? hid_sensor_pm_ops.resume(dev) : 0;
++}
++
++static int hid_prox_runtime_suspend(struct device *dev)
++{
++	return hid_sensor_pm_ops.runtime_suspend ?
++		hid_sensor_pm_ops.runtime_suspend(dev) : 0;
++}
++
++static int hid_prox_runtime_resume(struct device *dev)
++{
++	struct iio_dev *indio_dev = dev_get_drvdata(dev);
++	struct prox_state *st = iio_priv(indio_dev);
++	int ret;
++
++	ret = hid_sensor_pm_ops.runtime_resume ?
++		hid_sensor_pm_ops.runtime_resume(dev) : 0;
++	if (!ret && prox_has_thresh_low(st) && READ_ONCE(st->thresh_low) >= 0)
++		schedule_work(&st->thresh_restore_work);
++
++	return ret;
++}
++
++static const struct dev_pm_ops hid_prox_pm_ops = {
++	SYSTEM_SLEEP_PM_OPS(hid_prox_suspend, hid_prox_resume)
++	RUNTIME_PM_OPS(hid_prox_runtime_suspend, hid_prox_runtime_resume, NULL)
++};
++
+ /* Function to initialize the processing for usage id */
+ static int hid_prox_probe(struct platform_device *pdev)
+ {
+@@ -274,6 +441,11 @@
+ 	prox_state = iio_priv(indio_dev);
+ 	prox_state->common_attributes.hsdev = hsdev;
+ 	prox_state->common_attributes.pdev = pdev;
++	ret = devm_mutex_init(&pdev->dev, &prox_state->thresh_lock);
++	if (ret)
++		return ret;
++	INIT_WORK(&prox_state->thresh_restore_work,
++		  hid_prox_restore_thresh_work);
+ 
+ 	ret = hid_sensor_parse_common_attributes(hsdev, hsdev->usage,
+ 					&prox_state->common_attributes,
+@@ -340,6 +512,7 @@
+ 
+ 	iio_device_unregister(indio_dev);
+ 	sensor_hub_remove_callback(hsdev, hsdev->usage);
++	cancel_work_sync(&prox_state->thresh_restore_work);
+ 	hid_sensor_remove_trigger(indio_dev, &prox_state->common_attributes);
+ }
+ 
+@@ -360,7 +533,7 @@
+ 	.id_table = hid_prox_ids,
+ 	.driver = {
+ 		.name	= KBUILD_MODNAME,
+-		.pm	= &hid_sensor_pm_ops,
++		.pm	= pm_ptr(&hid_prox_pm_ops),
+ 	},
+ 	.probe		= hid_prox_probe,
+ 	.remove		= hid_prox_remove,
