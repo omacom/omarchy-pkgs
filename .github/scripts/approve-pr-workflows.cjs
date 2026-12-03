@@ -26,6 +26,8 @@ async function approve({ github, context, core, vouchStatus,
   if (!Number.isFinite(eventTime)) throw new Error('Missing PR event timestamp.');
   const approved = new Set();
   let precedingBuild;
+  let fallbackBuild;
+  let settleUntil;
 
   const stillApproved = async () => {
     const { data: pr } = await github.rest.pulls.get({
@@ -57,13 +59,13 @@ async function approve({ github, context, core, vouchStatus,
     ).sort((a, b) => a.id - b.id);
 
     const newestBuild = runs.findLast(run => run.path === BUILD);
+    const freshBuild = Boolean(newestBuild && Date.parse(newestBuild.created_at) >= eventTime);
     // First-time fork PRs hold opened/synchronize runs without creating a new
     // labeled run. Wait briefly for a label-triggered build before releasing
-    // the held build so repeat-contributor runs still settle in order.
-    const buildReady = newestBuild && (
-      Date.parse(newestBuild.created_at) >= eventTime ||
-      (action === 'labeled' && attempt >= 2 &&
-        (newestBuild.conclusion === 'action_required' || approved.has(newestBuild.id)))
+    // the held build, then keep polling briefly for any late label run.
+    const buildReady = freshBuild || (
+      action === 'labeled' && attempt >= 2 && newestBuild &&
+      (newestBuild.conclusion === 'action_required' || approved.has(newestBuild.id))
     );
     const othersReady = [TESTS, SHADOWED].every(path =>
       runs.some(run => run.path === path &&
@@ -72,6 +74,10 @@ async function approve({ github, context, core, vouchStatus,
     );
     if (!buildReady || !othersReady) continue;
 
+    if (freshBuild && fallbackBuild) {
+      precedingBuild = fallbackBuild;
+      fallbackBuild = undefined;
+    }
     if (precedingBuild) {
       const { data: run } = await github.rest.actions.getWorkflowRun({
         ...context.repo, run_id: precedingBuild,
@@ -87,7 +93,12 @@ async function approve({ github, context, core, vouchStatus,
       // If the newest build already runs (e.g. a maintainer approved it),
       // don't resurrect an obsolete hold that could cancel that newer run.
       (run.path !== BUILD || run.id === newestBuild.id || newestBuild.conclusion === 'action_required'));
-    if (!pending.length) return;
+    if (!pending.length) {
+      if (freshBuild) return;
+      settleUntil ??= Math.min(attempt + 2, attempts - 1);
+      if (attempt >= settleUntil) return;
+      continue;
+    }
     const run = pending[0];
     // Recheck after the API reads, immediately before exercising write access.
     if (!await stillApproved()) return;
@@ -100,8 +111,10 @@ async function approve({ github, context, core, vouchStatus,
     // to start would time out before the tests run was released.
     if (run.path === BUILD && pending.some(other => other.path === BUILD && other.id > run.id)) {
       precedingBuild = run.id;
+    } else if (run.path === BUILD && !freshBuild) {
+      fallbackBuild = run.id;
     }
-    if (pending.length === 1) return;
+    if (pending.length === 1 && (freshBuild || attempt === attempts - 1)) return;
   }
   throw new Error('Timed out waiting for PR workflows. Remove and reapply build-approved to retry.');
 }
@@ -154,5 +167,44 @@ async function resetBuildApproval({ github, context, core, vouchStatus }) {
   }
 }
 
+// Decide whether an unknown author's PR run carries a valid build-approved
+// label. Kept in this default-branch script so held runs pick up gate updates
+// from master instead of relying on inline workflow YAML snapshots.
+async function isBuildApproved({ github, context, vouchStatus }) {
+  const action = context.payload.action;
+  if (vouchStatus !== 'unknown' || !(
+      (action === 'labeled' && context.payload.label?.name === 'build-approved') ||
+      ['opened', 'synchronize', 'reopened'].includes(action))) {
+    return false;
+  }
+  const expected = context.payload.pull_request;
+  const { data: pr } = await github.rest.pulls.get({
+    ...context.repo, pull_number: expected.number,
+  });
+  const since = Date.parse(expected.updated_at);
+  if (pr.state !== 'open' || pr.head.sha !== expected.head.sha ||
+      !pr.labels.some(label => label.name === 'build-approved') ||
+      !Number.isFinite(since)) {
+    return false;
+  }
+  const events = await github.paginate(github.rest.issues.listEvents, {
+    ...context.repo, issue_number: expected.number, per_page: 100,
+  });
+  let sawReopened = false;
+  let approved = action === 'labeled';
+  for (const e of events) {
+    const at = Date.parse(e.created_at);
+    if (e.event === 'reopened' && at >= since) {
+      sawReopened = true;
+      approved = false;
+    } else if (e.event === 'labeled' && e.label?.name === 'build-approved' &&
+        (at > since || ((action === 'labeled' || (action === 'reopened' && sawReopened)) && at >= since))) {
+      approved = true;
+    }
+  }
+  return approved;
+}
+
 module.exports = approve;
 module.exports.resetBuildApproval = resetBuildApproval;
+module.exports.isBuildApproved = isBuildApproved;

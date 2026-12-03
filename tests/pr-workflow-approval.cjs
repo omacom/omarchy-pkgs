@@ -120,6 +120,28 @@ test('waits for the label-triggered build instead of stopping at the old build',
   assert.ok(state.transitions.some(([id, status]) => id === 1 && status === 'queued'));
 });
 
+test('approves a late label-triggered build arriving after fallback approval', async () => {
+  const { state, invoke } = fixture([
+    run(1, BUILD, { created_at: earlier }),
+    run(2, TESTS, { created_at: earlier, conclusion: 'success' }),
+    run(3, SHADOWED, { created_at: earlier, conclusion: 'success' }),
+  ], {
+    onSleep(state) {
+      if (state.tick === 4) {
+        assert.deepEqual(state.approved, [1]);
+        state.runs.push(run(4, BUILD));
+      }
+    },
+    queueUntil: 5,
+    onApprove(state, id) {
+      if (id === 4) assert.equal(state.runs.find(run => run.id === 1).status, 'in_progress');
+    },
+  });
+  await invoke({ attempts: 10 });
+  assert.deepEqual(state.approved, [1, 4]);
+  assert.ok(state.transitions.some(([id, status]) => id === 1 && status === 'queued'));
+});
+
 test('approves only the three known workflows for this fork, branch, PR and SHA', async () => {
   const unrelated = [
     { path: '.github/workflows/publish.yml' }, { event: 'push' },
@@ -398,7 +420,8 @@ test('build-pr.yml gate uses authorStatus and honors build-approved applied for 
         return events;
       },
     };
-    const fakeRequire = id => id === 'fs' ? { readFileSync: () => 'github:vic\n-github:mallory spam\n' } : autoMerge;
+    const fakeRequire = id => id === 'fs' ? { readFileSync: () => 'github:vic\n-github:mallory spam\n' }
+      : id.includes('approve-pr-workflows') ? approve : autoMerge;
     const payload = { action, ...(label == null ? {} : { label }), pull_request: { ...payloadPr, user: { login }, labels: [] } };
     await execute(github, { repo: { owner: 'omacom', repo: 'omarchy-pkgs' }, payload },
       { setOutput: (k, v) => { outputs[k] = v; } }, fakeRequire);
