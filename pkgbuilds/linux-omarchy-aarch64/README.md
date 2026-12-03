@@ -716,3 +716,14 @@ Fixes permanent GEM BO, VM, IOMMU page-table, and submitqueue leaks (plus a sche
 - `3041` (`Fixes: 92395af63a99`) destroys `VM_BIND` scheduler entities directly in `msm_submitqueue_close()` (before `msm_gem_vm_close()` destroys `vm->sched`) and in `msm_submitqueue_remove()` (marking `queue->closed` under `queue->lock`), and checks `queue->closed` in `msm_ioctl_vm_bind()` before creating a job.
 
 Root-caused via `ftrace` and a 2-thread reproducer on HP OmniBook Ultra 14 (`Adreno X2-90`, `7.3.6-20-omarchy`), compile-tested with `W=1`, and validated across 170,000+ WebGPU CTS cases with zero leaked kernel GEM BOs, zero GPU faults, and zero crashes. Drop once upstreamed and backported into the base kernel.
+
+### Qualcomm Mahua / Kalambo Adreno X2-85 / X2-45 GPU support (`3042`–`3045`)
+
+Adds kernel `drm/msm` support for the Mahua (`0x44060000`, 3-slice Adreno X2-85) and Kalambo (`0xc144060020`, 2-slice Adreno X2-45, speed-bin `193`) GPU family alongside two upstream A8xx fixes:
+
+- `3042`: Jie Zhang's upstream "drm/msm/a8xx: Add Mahua GPU support" (`20260925-mahua-gpu-v1-3-0fa0bfd8d315@oss.qualcomm.com`, patchwork `756256`), adding the `0x44060000` catalog entry (`gen80100_{sqe,gmu,aqe}`, `gmu_chipid = 0x80a0000`, `max_slices = 3`, 15.75 MiB base GMEM scaled per active slices) and widening `adreno_is_x285()` to `adreno_is_x285_family()`.
+- `3043`: Rob Clark's upstream "drm/msm/a8xx: Add missing preempt_record_size" (`20261123181306.420017-1-robin.clark@oss.qualcomm.com`, patchwork `772210`, `Fixes: 7fad33097e67`), setting `preempt_record_size` on Glymur (`23088 KiB`) and Mahua (`17712 KiB`) instead of falling back to 4 MiB.
+- `3044`: Connor Abbott's upstream "drm/msm: Fix GMEM_BASE on a8xx" (`20261029-drm-msm-gmem-base-fix-v2-1-26b338471b46@gmail.com`, patchwork `764371`, `Fixes: 288a93200892`), returning `SZ_64M` (`0x4000000`) for `MSM_PARAM_GMEM_BASE` on A8xx.
+- `3045`: Maps Kalambo (`X2P-42-100`) speed-bin `193` (`0xc1`) to bit 4 (`{ 193, 4 }`) on `0x44060000` so `a6xx_set_supported_hw()` pairs with `mahua.dtsi`'s `opp-supported-hw = <0x1f>` on `310..915 MHz` (`RPMH_REGULATOR_LEVEL_NOM`) instead of logging `missing support for speed-bin: 193` and exposing unsupported OPPs up to 1850 MHz.
+
+Boot-tested on HP OmniBook X Laptop 14-kr1xxx (`hp,omnibook-x14-kr1xxx`, `qcom,kalambo`, `X2P-42-100`, `CHIP_ID = 0xc144060020`, `GMEM_SIZE = 10.5 MiB`, `MAX_FREQ = 915 MHz`) with patched Mesa 26.3.1 (upstream MR `!46961`): Turnip Vulkan 1.4, Freedreno OpenGL ES 3.2, WebGL, WebGPU (with flags), Google Chrome, and Ghostty verified with 2,123 devfreq transitions strictly within `310..915 MHz`, 813 runtime PM suspend/resume cycles, and zero GPU faults or kernel errors. Drop `3042`–`3044` once the base kernel includes them and `3045` once upstreamed.
