@@ -135,6 +135,7 @@ EXPLICITLY_INVOKED = {
     "tests/aurora-edge/configure.py": ".github/workflows/aurora-config.yml",
     "tests/build-isolation.sh": ".github/workflows/test.yml",
     "tests/builder-image.cjs": ".github/workflows/test.yml",
+    "tests/framework16-speaker-artifacts.sh": "tests/settings-runtime-profile.sh",
     "tests/neovim-remote-clipboard.lua": "tests/neovim-remote-clipboard.sh",
     "tests/pr-workflow-approval.cjs": ".github/workflows/test.yml",
     "tests/runner-tarball-sha256.py": "tests/controller.sh",
