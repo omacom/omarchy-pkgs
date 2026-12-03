@@ -1,6 +1,6 @@
 # asus-zenbook-a16-audio
 
-Speakers and microphones for the ASUS Zenbook A16 (UX3607OA, Snapdragon X2 Elite / Glymur).
+Audio for the ASUS Zenbook A16 (UX3607OA, Snapdragon X2 Elite / Glymur).
 
 Before linux-firmware carried the board's topology, the `snd-x1e80100` card failed to probe:
 
@@ -11,12 +11,17 @@ snd-x1e80100 sound: ASoC: failed to instantiate card -2
 
 so there is no ALSA card and PipeWire only offers a dummy output.
 
-The board's device tree has the same two audio links as Qualcomm's Glymur CRD: four WSA884x speakers (woofer and tweeter, left and right) on `WSA_CODEC_DMA_RX_0`, and two DMICs on `VA_CODEC_DMA_TX_0`. Those are exactly the backends the CRD topology defines, and the CRD UCM profile drives four WSA884x speakers.
+The board has four WSA884x speakers on `WSA_CODEC_DMA_RX_0`, two DMICs on `VA_CODEC_DMA_TX_0`, a WCD9378 headset codec, and three DisplayPort outputs (`mdss_dp0`/`mdss_dp1` on the USB-C ports, `mdss_dp2` behind the PS185HDM bridge for onboard HDMI).
 
-- The topology, `qcom/glymur/GLYMUR-ASUS-Zenbook-A16-UX3607OA-tplg.bin`, comes from linux-firmware-qcom since `20261019-1.1` (upstream 466e500d). It is the CRD topology byte for byte, which this package linked to before `1-2`.
-- `/usr/share/alsa/ucm2/conf.d/glymur/ASUSTeKCOMPUTERINC.-ZenbookA16UX3607OA-1.0-UX3607OA.conf`: the CRD profile (`Qualcomm/glymur/GLYMUR-CRD.conf`, alsa-ucm-conf) restated, plus a `FixedBootSequence` that sets the four WSA digital volumes to `100%`, the kernel's ceiling, on every boot: 84 (0 dB) with linux-omarchy-aarch64's Zenbook A16 limit, 81 (-3 dB) on a kernel without it. The CRD profile sets them only in a `BootSequence`, which runs when the card has no saved state, so a level saved under the kernel's earlier -3 dB ceiling would otherwise stick, and with software volume nothing else moves them.
+- The topology, `qcom/glymur/GLYMUR-ASUS-Zenbook-A16-UX3607OA-tplg.bin`, is built from `linux-msm/audioreach-topology` `592149f1` (the A16's dedicated front ends, `31eaaac0`) and installed under `/usr/lib/firmware/updates`, so it overrides linux-firmware-qcom's CRD copy without a file conflict. Its PCM layout is `hw:,0` speakers, `hw:,1` DMICs, `hw:,2/3/6` DisplayPort, `hw:,4` headphones, `hw:,5` headset mic.
+- `/usr/share/alsa/ucm2/glymur/GLYMUR-ASUS-Zenbook-A16-UX3607OA-HiFi.conf` defines Speaker, Microphone, Headphones, Headset and HDMI0/1/2. Every optional device is behind a `ControlExists` guard, so a kernel without the DisplayPort links or a topology without the front ends keeps Speaker and Microphone working instead of failing the whole HiFi profile under ACP. The DisplayPort routes are enabled in the verb; the onboard HDMI (DP2) needs a monitor connected, otherwise the ADSP times out (`-110`) and wedges the card.
+- `/usr/share/alsa/ucm2/conf.d/glymur/ASUSTeKCOMPUTERINC.-ZenbookA16UX3607OA-1.0-UX3607OA.conf` points the card at that profile and adds a `FixedBootSequence` that sets the four WSA digital volumes to `100%`, the kernel's ceiling, on every boot: 84 (0 dB) with linux-omarchy-aarch64's Zenbook A16 limit, 81 (-3 dB) on a kernel without it. The CRD profile sets them only in a `BootSequence`, which runs when the card has no saved state, so a level saved under the kernel's earlier -3 dB ceiling would otherwise stick, and with software volume nothing else moves them.
 
 The kernel requests the topology by the device tree's model, while UCM looks the profile up by the card's long name, which the kernel builds from DMI (`board_vendor-product_name-product_version-board_name`, stripped of spaces).
+
+## DisplayPort
+
+DisplayPort playback also needs the DT links from `linux-omarchy-dtbs` 7.3-108 (patch `0106`): `mdss_dp0/1/2` to `DISPLAY_PORT_RX_0/1/2`. Without them the card has no DP PCMs, the `DPn Jack` controls do not exist, and the guarded HDMI devices stay out of the profile.
 
 ## SoundWire clock stop
 
@@ -32,6 +37,7 @@ UCM merges the four amplifiers' `PA Volume` controls into one `Speakers Volume`,
 
 ## Retirement
 
-- UCM profile: drop once alsa-ucm-conf's Zenbook A16 profile sets the WSA digital volumes on every boot.
+- Topology: drop once linux-firmware-qcom ships `31eaaac0` or newer; the packaged file then takes over.
+- UCM profile: drop once alsa-ucm-conf's Zenbook A16 profile matches this one (DP/headphone/headset devices with the guards and the WSA `FixedBootSequence`).
 - udev rule: drop once the Qualcomm SoundWire driver resumes v3.1.0 controllers reliably, for example by resetting and re-enumerating instead of exiting clock stop.
-- WirePlumber rule: drop once `PA Volume` changes the output on this board, or UCM stops using it as the speakers' volume.
+- WirePlumber rules: drop once the shell names come from UCM and `PA Volume` changes the output on this board.
