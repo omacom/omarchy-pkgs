@@ -216,7 +216,7 @@ fails. The failing recipe stays unchanged and the run still reports failure.
 
 ## Tracked upstream watches
 
-Across `pkgbuilds/`, **206** active packages track upstream directly (**160** via
+Across `pkgbuilds/`, **207** active packages track upstream directly (**161** via
 `upstream.watch`, **35** via legacy top-level `upstream`, and **11** via
 `.omarchy/upstream.sh`). Each package's `.omarchy/package.json` is the source of
 truth for the full inventory; the tables below record the **50** active `upstream.watch`
@@ -312,7 +312,7 @@ Apple Silicon userland and audio packages originally taken from Asahi Linux's Ar
 `libretro-vice-git`, `quickshell-git`, `supergfxctl`. These were already
 excluded from automatic AUR updates and retain manual maintenance holds.
 
-**Held packages carrying a declared upstream watch, provider, or hook (7):**
+**Held packages carrying a declared upstream watch, provider, or hook (8):**
 - `cua-driver-bin`: Omarchy bumps it by hand after verifying Hyprland
   compatibility; keeps its `.omarchy/upstream.sh` hook and `min_release_age`,
   so lifting the hold means removing `"sync": false`. `cua-hyprland-plugin`
@@ -326,6 +326,11 @@ excluded from automatic AUR updates and retain manual maintenance holds.
   ecosystem and rebuild set.
 - `linuxqq`, `spark-hwmon-dkms`, and `yt6801-dkms`: retain their watch
   declarations while held for manual verification.
+- `superwhisper-bin`: held at `1:1.3.1` because 1.4.0's `shortcut-bridge`
+  ignores its pipe closing and blocks SIGTERM, so Hyprland freezes at startup
+  in `pclose()` when it reloads the Lua that started the bridge. Keeps its watch;
+  lifting the hold means removing `"sync": false` once a release fixes the
+  bridge, with `epoch=1` kept so later versions still sort above `1:1.3.1`.
 
 **Hardware, boot, firmware, and pinned local holds without upstream watches (22):**
 - Apple Silicon / Aurora boot, kernel, audio, and graphics: `alsa-ucm-conf-aurora`,
@@ -344,7 +349,7 @@ excluded from automatic AUR updates and retain manual maintenance holds.
 
 ## Package-specific boundaries
 
-- `nvidia-580xx-utils` (building `nvidia-580xx-utils`, `nvidia-580xx-dkms`, and `opencl-nvidia-580xx`) and `lib32-nvidia-580xx-utils` serve Maxwell, Pascal, and Volta GPUs on NVIDIA's closed-source R580 branch. Turing and newer GPUs use the mainline branch (`nvidia-utils`, `lib32-nvidia-utils`, `nvidia-open-dkms`, and `linux-omarchy-nvidia-open`). Pacman `provides` and `conflicts` keep the two branches mutually exclusive on one system. GPU family detection lives in `omarchy` (`omarchy-hw-nvidia-gsp` and `omarchy-hw-nvidia-without-gsp`), not in package headers. Both 580xx recipes watch NVIDIA's GeForce Linux x64 lookup feed (GeForce 10 Series, GTX 1080) and filter it to `580.*` `XFree86` runfiles. The `download.nvidia.com/XFree86/Linux-x86_64/` index stopped regenerating on 18 November 2026. Tesla's `releases.json` includes Data Center hotfixes absent from `XFree86` and omits display-only kernel fixes. NVIDIA maintains R580 as a Long Term Support Branch with kernel compatibility and security fixes through June 2028 for Data Center. GeForce and Quadro GPUs receive critical security updates through October 2028 (NVIDIA KB 3142, KB 5676, and KB 5706). Today `nvidia-580xx-dkms` builds modules locally with DKMS. Omarchy carries `nvidia-580xx` itself so planned Secure Boot work can ship prebuilt, signed `580xx` modules with the kernel. After NVIDIA ends R580 support in 2028, forward-porting to newer kernels becomes best-effort. When R580 stops building against the current kernel, Omarchy freezes the last working 580xx package without holding back the kernel. Maxwell, Pascal, and Volta users then fall back to `nouveau` (with its Maxwell+ signed-firmware and re-clocking limits) or upgrade to a Turing+ GPU.
+- `nvidia-580xx-utils` (building `nvidia-580xx-utils`, `nvidia-580xx-dkms`, and `opencl-nvidia-580xx`) and `lib32-nvidia-580xx-utils` serve Maxwell, Pascal, and Volta GPUs on NVIDIA's closed-source R580 branch. Turing and newer GPUs use the mainline branch (`nvidia-utils`, `lib32-nvidia-utils`, `nvidia-open-dkms`, and `linux-omarchy-nvidia-open`). Pacman `provides` and `conflicts` keep the two branches mutually exclusive on one system. GPU family detection lives in `omarchy` (`omarchy-hw-nvidia-gsp` and `omarchy-hw-nvidia-without-gsp`), not in package headers. Both 580xx recipes watch NVIDIA's GeForce Linux x64 lookup feed (GeForce 10 Series, GTX 1080) and filter it to `580.*` `XFree86` runfiles. The `download.nvidia.com/XFree86/Linux-x86_64/` index stopped regenerating on 18 November 2026. Tesla's `releases.json` includes Data Center hotfixes absent from `XFree86` and omits display-only kernel fixes. NVIDIA maintains R580 as a Long Term Support Branch with kernel compatibility and security fixes through June 2028 for Data Center. GeForce and Quadro GPUs receive critical security updates through October 2028 (NVIDIA KB 3142, KB 5676, and KB 5706). `linux-omarchy`, `linux-omarchy-eevdf`, and `linux-omarchy-muqss` build prebuilt, kernel-signed `$pkgbase-nvidia-580xx` modules in lockstep with `nvidia-580xx-utils` (`tests/nvidia-580xx-lockstep.sh`), while `nvidia-580xx-dkms` remains available for non-Omarchy kernels. Both R580 recipes set `"review": true` so upstream sync PRs open as drafts for a maintainer to update `_nvidia580ver`, checksums, patch copies, and `pkgrel` in all three x86_64 kernels in the same PR. After NVIDIA ends R580 support in 2028, forward-porting to newer kernels becomes best-effort. When R580 stops building against the current kernel, Omarchy drops `$pkgbase-nvidia-580xx` and transitions Maxwell, Pascal, and Volta users off the exact-pinned split onto `nouveau` (with its Maxwell+ signed-firmware and re-clocking limits) or a Turing+ GPU so kernel upgrades are not blocked.
 - The current driver follows Arch's `nvidia-utils`. Its `.omarchy/upstream.sh` runs `bin/bump-nvidia` when Arch moves, which sets the release in `nvidia-utils`, `nvidia-open-dkms`, `lib32-nvidia-utils` and every `linux-omarchy` kernel's `_nvidiaver`, bumps the kernels' `pkgrel` so their `-nvidia-open` modules are rebuilt, and swaps the checksums of NVIDIA's three files. Their `"lockstep": "nvidia"` puts all of it in one PR, which `tests/nvidia-open-lockstep.sh` holds together and which builds every kernel before it merges. An ARM patch that no longer applies leaves the PR red for a maintainer. A maintainer can run `bin/bump-nvidia <version>` the same way.
 - Hardware-specific packages keep their declared architectures; this migration does not invent ARM binaries for x86-only upstreams.
 - iA Duospace was deleted upstream. Its four legacy font files retain their original immutable pin while the other families track the current repository.

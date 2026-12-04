@@ -14,7 +14,8 @@ exception: its aarch64 build cross-compiles on a droplet too
   `chromium*` asks for `omarchy-builder-large` instead (`package_runner`), and
   gets a droplet of `LARGE_SIZES`: 64 vCPU and 128 GB, because its build was
   killed for memory on a 64 GB builder. Chromium's aarch64 build asks for the
-  same pool and cross-compiles there. Each label is its own pool with its
+  same pool and cross-compiles there. x86_64 kernels (`linux-*`) ask for it
+  too, and build a third faster than on 32 vCPU. Each label is its own pool with its
   own cap: a large droplet never takes an ordinary job, and the reverse.
 - **A controller creates one droplet per queued job.** `controller.sh` runs
   from a systemd timer every minute on a small always-on droplet (tag
@@ -24,9 +25,9 @@ exception: its aarch64 build cross-compiles on a droplet too
   Docker and the GitHub runner (verifying its pinned `linux-x64` tarball
   SHA-256 before extracting; obsolete `RUNNER_VERSION`, `RUNNER_SHA256`, and
   `CLOUD_INIT` env overrides are ignored with a warning in favor of the
-  bundled template), registers it `--ephemeral` with a
-  registration token that expires in an hour, runs the job, and powers off, also when the runner download or
-  registration fails. The controller removes any other failed droplet at
+  bundled template), starts it once with a single-use JIT configuration
+  (`generate-jitconfig`), runs the job, and powers off, also when the runner
+  download or startup fails. The controller removes any other failed droplet at
   `MAX_AGE_MINUTES`.
 - **The controller deletes droplets** that are powered off, older than
   `MAX_AGE_MINUTES`, or still provisioning after `MAX_BOOT_MINUTES`, and
@@ -35,8 +36,7 @@ exception: its aarch64 build cross-compiles on a droplet too
   every region DigitalOcean lists it in stock. `REGIONS` only sets which
   regions go first. A refused create is logged with DigitalOcean's message.
 
-No secret reaches a builder. Signing and upload happen in the `publish` job on
-a GitHub-hosted runner.
+Signing and upload happen in the `publish` job on a GitHub-hosted runner.
 
 ## Operate it
 
@@ -94,13 +94,26 @@ Edit `/etc/omarchy-controller.env` on the box. The next tick reads it.
 ### Change the controller
 
 Merge the change to `master`. The unit pulls `/opt/omarchy-pkgs` before every
-tick, so it is live within a minute. The unit and timer files are copies made
-when the box was created; after changing them, on the box:
+tick, so a script change is live within a minute. The unit and timer files are
+copies made when the box was created, so a changed or new one does nothing
+until it is installed. After merging one, on the box:
 
 ```bash
-cp /opt/omarchy-pkgs/ci/controller-box/omarchy-{controller.service,controller.timer,dispatch@.service,dispatch-*.timer} /etc/systemd/system/
+cd /opt/omarchy-pkgs/ci/controller-box
+cp *.service *.timer /etc/systemd/system/
 systemctl daemon-reload
-systemctl enable --now omarchy-dispatch-{sync-hourly,sync-six-hourly,sync-rebuilds,builder-images}.timer
+systemctl enable *.timer
+systemctl restart *.timer
+```
+
+The globs take every unit, so a new one cannot be left out. They never remove
+one: a unit deleted or renamed in the repository keeps running until it is
+disabled and removed from `/etc/systemd/system` by hand. To see which installed
+copies have drifted from the checkout:
+
+```bash
+cd /opt/omarchy-pkgs/ci/controller-box
+for unit in *.service *.timer; do cmp -s "$unit" "/etc/systemd/system/$unit" || echo "$unit"; done
 ```
 
 `tests/controller.sh` exercises every controller decision against canned API
@@ -116,14 +129,17 @@ on `master`.
 
 | Timer | UTC | Starts |
 |---|---|---|
+| `omarchy-dispatch-sync-five-minute` | every five minutes | `sync-upstream.yml`, `cadence=five-minute` |
 | `omarchy-dispatch-sync-hourly` | every hour at :35 | `sync-upstream.yml`, `cadence=hourly` |
 | `omarchy-dispatch-sync-six-hourly` | 00:20, 06:20, 12:20, 18:20 | `sync-upstream.yml`, `cadence=six-hourly` |
 | `omarchy-dispatch-sync-rebuilds` | every hour at :50 | `sync-rebuilds.yml` |
 | `omarchy-dispatch-builder-images` | 04:23 | `builder-images.yml` |
+| `omarchy-rebuilds-on-mirror-sync` | every five minutes from :02 | `sync-rebuilds.yml`, when the edge mirror's `lastsync` moved (`dispatch-on-mirror-sync.sh`) |
 
 ```bash
-systemctl list-timers 'omarchy-dispatch-*'                  # Next and last run
+systemctl list-timers 'omarchy-*'                           # Next and last run
 journalctl -u 'omarchy-dispatch@*' -n 20 --no-pager         # Recent dispatches
+journalctl -u omarchy-rebuilds-on-mirror-sync -n 20 --no-pager  # Mirror-sync dispatches
 systemctl start omarchy-dispatch@sync-hourly                # Dispatch one now
 ```
 
@@ -132,7 +148,7 @@ GitHub's response in its journal. A 403 means `GITHUB_TOKEN` lost Actions
 write.
 
 To add or move a schedule, add its name to the `case` in `dispatch.sh` and a
-timer to `controller-box/`, then install the timer as below.
+timer to `controller-box/`, then install it as in *Change the controller*.
 
 ### Reach a builder
 
@@ -153,7 +169,7 @@ DIGITALOCEAN_TOKEN=<account that pays for builders> GITHUB_TOKEN=<fine-grained P
 
 - The GitHub PAT is fine-grained and scoped to this repository: Actions read
   and write (to dispatch the scheduled workflows), Administration read and
-  write (for runner registration tokens).
+  write (for runner JIT configurations and removing unused runners).
 - The DigitalOcean token is written into the box's env file, so it is the
   account that pays. It needs ssh_key:read to attach `DO_SSH_KEYS`; without
   it every create is refused with 403.

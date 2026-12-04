@@ -1,7 +1,8 @@
 #!/bin/bash
 # Self-test for the runner each build gets (package_runner, and the "runner"
 # field bin/build-matrix puts on every entry): aarch64 kernels on the large
-# arm64 machine, chromium* on the large droplet pool for both architectures
+# arm64 machine, x86_64 kernels on the large droplet pool, and chromium* there
+# for both architectures
 # (aarch64 cross-compiles there, package_build_host), everything else where
 # it was.
 set -euo pipefail
@@ -28,14 +29,16 @@ for kernel in linux-omarchy-aarch64 linux-aurora linux-omarchy; do
 done
 pass "an aarch64 kernel builds on the Apple-backed runner at Namespace"
 
-for kernel in linux-omarchy linux-omarchy-bore linux-omarchy-eevdf; do
-  check "$DROPLET" "$kernel" x86_64
+for kernel in linux-omarchy linux-omarchy-eevdf linux-omarchy-muqss linux-t2; do
+  check "$LARGE" "$kernel" x86_64
 done
-pass "an x86_64 kernel stays on the droplet pool"
+pass "an x86_64 kernel builds on the large droplet pool"
 
 check "$GITHUB_ARM" linux-aarch64-pkgbase-shim aarch64
 check "$GITHUB_ARM" linux-firmware-cirrus-dx13260 aarch64
-pass "a linux-* package that is no kernel stays on GitHub's arm64 runner"
+check "$DROPLET" linux-firmware-cirrus-dx13260 x86_64
+check "$DROPLET" linux-omarchy-bore x86_64
+pass "a linux-* package that is no kernel stays on the ordinary runners"
 
 check "$LARGE" chromium x86_64
 check "$LARGE" chromium aarch64
@@ -44,10 +47,12 @@ pass "chromium builds on the large droplet pool for both architectures, and only
 
 [[ $(package_build_host chromium aarch64) == x86_64 ]] || fail "chromium for aarch64 builds on $(package_build_host chromium aarch64)"
 [[ $(package_build_host chromium x86_64) == x86_64 ]] || fail "chromium for x86_64 builds on $(package_build_host chromium x86_64)"
+[[ $(package_build_host mesa-aurora-fex-guest aarch64) == x86_64 ]] || fail "mesa-aurora-fex-guest for aarch64 builds on $(package_build_host mesa-aurora-fex-guest aarch64)"
+check "$DROPLET" mesa-aurora-fex-guest aarch64
 for package in omarchy-settings hyprland linux-aurora chromium-widevine; do
   [[ $(package_build_host "$package" aarch64) == aarch64 ]] || fail "$package for aarch64 builds on $(package_build_host "$package" aarch64)"
 done
-pass "only chromium cross-compiles: its aarch64 build runs on an x86_64 builder"
+pass "only chromium and mesa-aurora-fex-guest cross-compile: their aarch64 builds run on x86_64 builders"
 
 for package in omarchy-settings gliff hyprland nvidia-open-dkms alinux; do
   check "$GITHUB_ARM" "$package" aarch64

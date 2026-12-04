@@ -67,8 +67,8 @@ if [[ \${1:-} == hashsum && -n \${STRIP_LSF_HASH:-} ]]; then
   printf '%32s  %s\n' '' "\$(basename "\${3:-}")"
   exit 0
 fi
-if [[ \${1:-} == copy && -n \${INJECT_SRC:-} && " \$* " == *"\${INJECT_MATCH:-}"* ]]; then
-  cp "\$INJECT_SRC" "\$INJECT_DST"
+if [[ \${1:-} == copy && -n \${INJECT_DST:-} && " \$* " == *"\${INJECT_MATCH:-}"* ]]; then
+  python3 -c 'import sys; b=bytearray(open(sys.argv[1],"rb").read()); b[-1]^=1; open(sys.argv[2],"wb").write(b)' "\$2/\$(basename "\$INJECT_DST")" "\$INJECT_DST"
 fi
 if [[ (\${1:-} == copy || \${1:-} == copyto) && -n \${FAIL_COPY_RC:-} && " \$* " == *"\${FAIL_COPY_MATCH:-}"* ]]; then
   echo "simulated rclone \${1} failure (rc=\$FAIL_COPY_RC)" >&2
@@ -295,12 +295,9 @@ grep -q 'does not verify' "$T/out" \
 # A same-size sidecar appearing after the initial listing with different bytes
 # must fail the checksum check before any metadata upload is attempted.
 rm "$a2_sig"
-GNUPGHOME="$T/g" gpg --batch --yes --pinentry-mode loopback --passphrase "" \
-  --detach-sign --no-armor -o "$T/a2.sig.same-size" "$A2"
-python3 -c 'import sys; p=sys.argv[1]; b=bytearray(open(p,"rb").read()); b[-1]^=1; open(p,"wb").write(b)' "$T/a2.sig.same-size"
 db_sum_before=$(sha256sum "$REMOTE/edge/x86_64/omarchy.db.tar.zst")
 : > "$T/rclone.log"
-PATH="$FAKEBIN:$PATH" LOG_RCLONE="$T/rclone.log" INJECT_MATCH="*.pkg.tar.*.sig" INJECT_SRC="$T/a2.sig.same-size" INJECT_DST="$a2_sig" pub "$A2" \
+PATH="$FAKEBIN:$PATH" LOG_RCLONE="$T/rclone.log" INJECT_MATCH="*.pkg.tar.*.sig" INJECT_DST="$a2_sig" pub "$A2" \
   && fail "concurrent sidecar with different bytes should fail closed" || true
 grep -q 'Remote checksum mismatch' "$T/out" \
   && ! grep -q '^copyto ' "$T/rclone.log" \
@@ -333,10 +330,8 @@ A3=$(mkpkg alpha 3 any); D1=$(mkpkg delta 1 any)
 # A same-size different-byte package appearing after initial listing must fail
 # the checksum check before any metadata upload is attempted.
 db_sum_before=$(sha256sum "$REMOTE/edge/x86_64/omarchy.db.tar.zst")
-cp "$D1" "$T/d1.same-size"
-python3 -c 'import sys; p=sys.argv[1]; b=bytearray(open(p,"rb").read()); b[-1]^=1; open(p,"wb").write(b)' "$T/d1.same-size"
 : > "$T/rclone.log"
-PATH="$FAKEBIN:$PATH" LOG_RCLONE="$T/rclone.log" INJECT_MATCH="- *.sig" INJECT_SRC="$T/d1.same-size" INJECT_DST="$REMOTE/edge/x86_64/$(basename "$D1")" pub "$D1" \
+PATH="$FAKEBIN:$PATH" LOG_RCLONE="$T/rclone.log" INJECT_MATCH="- *.sig" INJECT_DST="$REMOTE/edge/x86_64/$(basename "$D1")" pub "$D1" \
   && fail "concurrent package collision should fail closed" || true
 rm -f "$REMOTE/edge/x86_64/$(basename "$D1")" "$REMOTE/edge/x86_64/$(basename "$D1").sig"
 grep -q 'Remote checksum mismatch' "$T/out" \
@@ -346,7 +341,7 @@ grep -q 'Remote checksum mismatch' "$T/out" \
 
 # When remote lsf omits MD5 (e.g. S3 multipart upload), streaming fallback still catches mismatch.
 : > "$T/rclone.log"
-PATH="$FAKEBIN:$PATH" LOG_RCLONE="$T/rclone.log" STRIP_LSF_HASH=1 INJECT_MATCH="- *.sig" INJECT_SRC="$T/d1.same-size" INJECT_DST="$REMOTE/edge/x86_64/$(basename "$D1")" pub "$D1" \
+PATH="$FAKEBIN:$PATH" LOG_RCLONE="$T/rclone.log" STRIP_LSF_HASH=1 INJECT_MATCH="- *.sig" INJECT_DST="$REMOTE/edge/x86_64/$(basename "$D1")" pub "$D1" \
   && fail "empty-hash fallback should still catch package mismatch" || true
 rm -f "$REMOTE/edge/x86_64/$(basename "$D1")" "$REMOTE/edge/x86_64/$(basename "$D1").sig"
 grep -q 'Remote checksum mismatch' "$T/out" && grep -q '^cat ' "$T/rclone.log" \
@@ -414,6 +409,174 @@ dtz_line=$(grep -Fn -- '/omarchy.db.tar.zst --s3-no-head --checksum' "$T/rclone.
 
 ! compgen -G "$REMOTE/edge/x86_64/*.old" >/dev/null \
   && pass "no .old files left on remote after publish" || fail ".old files present on remote"
+
+# Strict .PKGINFO validation: accept all standard makepkg fields (including
+# multi-valued keys, UTF-8 metadata, and UTF-8 payload paths) and refuse
+# malformed, missing, duplicate, or non-regular .PKGINFO metadata before
+# contacting the remote or repo-add.
+mkfullpkg() {
+  local d="$T/src/epsilon-1"
+  mkdir -p "$d"
+  cat > "$d/PKGBUILD" <<'EOF'
+pkgname=epsilon
+pkgver=1.0
+pkgrel=1
+pkgdesc='Full metadata test — テスト'
+url='https://example.com/?a=1'
+arch=(x86_64)
+license=('MIT' 'Apache-2.0')
+groups=('grp1' 'grp2')
+depends=('bash>=5.0')
+optdepends=('jq: json helper')
+makedepends=('git')
+checkdepends=('shunit2')
+conflicts=('old-epsilon')
+provides=('epsilon-virtual=1.0')
+replaces=('legacy-epsilon')
+backup=('etc/epsilon.conf')
+package() {
+  install -Dm644 /dev/null "$pkgdir/etc/epsilon.conf"
+  install -Dm644 /dev/null "$pkgdir/usr/share/$(printf '%0100d-café' 0)"
+}
+EOF
+  (
+    cd "$d"
+    if (( EUID == 0 )); then
+      chown -R fixture "$d"
+      runuser -u fixture -- env LC_ALL=C.UTF-8 CARCH=x86_64 makepkg -f --nodeps --ignorearch >/dev/null 2>&1
+    else
+      LC_ALL=C.UTF-8 CARCH=x86_64 makepkg -f --nodeps --ignorearch >/dev/null 2>&1
+    fi
+  )
+  printf '%s\n' "$d"/epsilon-1.0-1-x86_64.pkg.tar.zst
+}
+E1=$(mkfullpkg)
+base_pkginfo=$(LC_ALL=C.UTF-8 bsdtar -xOqf "$E1" .PKGINFO)
+
+repack_stage="$T/repack-epsilon"
+mkdir -p "$repack_stage"
+LC_ALL=C.UTF-8 bsdtar -xf "$E1" -C "$repack_stage"
+
+repack_pkginfo() {
+  local out="$1"
+  cat > "$repack_stage/.PKGINFO"
+  ( cd "$repack_stage" && LC_ALL=C.UTF-8 bsdtar --zstd -cf "$out" .BUILDINFO .MTREE .PKGINFO etc usr )
+}
+
+expect_bad_pkginfo() {
+  local label="$1" pkg="$2" reason="$3"
+  : > "$T/rclone.log"
+  if PATH="$FAKEBIN:$PATH" LOG_RCLONE="$T/rclone.log" pub "$pkg"; then
+    fail "$label should be refused"
+  fi
+  if grep -qF 'Malformed .PKGINFO' "$T/out" \
+    && grep -qF "$reason" "$T/out" \
+    && [[ ! -s "$T/rclone.log" ]]; then
+    pass "$label"
+  else
+    fail "$label (expected '$reason', rclone.log=$(cat "$T/rclone.log"))"
+  fi
+}
+
+bad_pkg="$T/epsilon-1.0-1-x86_64.pkg.tar.zst"
+printf '%s\ncustomfield = value\n' "$base_pkginfo" | repack_pkginfo "$bad_pkg"
+expect_bad_pkginfo "unknown .PKGINFO key refused before remote access" "$bad_pkg" "Unknown .PKGINFO key 'customfield'"
+
+printf '%s\nurl=https://example.com\n' "$base_pkginfo" | repack_pkginfo "$bad_pkg"
+expect_bad_pkginfo "malformed .PKGINFO line refused before remote access" "$bad_pkg" "Malformed .PKGINFO line"
+
+sentinel="$T/pkginfo-key-sentinel"
+rm -f "$sentinel"
+printf '%s\n%s\n' "$base_pkginfo" "x[\$(>\"$sentinel\")] = 1" | repack_pkginfo "$bad_pkg"
+expect_bad_pkginfo "bracketed .PKGINFO key name refused before remote access" "$bad_pkg" "Malformed .PKGINFO line"
+if [[ -e "$sentinel" ]]; then
+  fail "bracketed .PKGINFO key check failed"
+fi
+
+printf '%s\n\n' "$base_pkginfo" | repack_pkginfo "$bad_pkg"
+expect_bad_pkginfo "blank line in .PKGINFO refused before remote access" "$bad_pkg" "Malformed .PKGINFO line"
+
+printf '%s\npkgbase = other\n' "$base_pkginfo" | repack_pkginfo "$bad_pkg"
+expect_bad_pkginfo "duplicate single-valued .PKGINFO key refused before remote access" "$bad_pkg" "Duplicate .PKGINFO key 'pkgbase'"
+
+printf '%s\n' "$base_pkginfo" | grep -v '^pkgbase = ' | repack_pkginfo "$bad_pkg"
+expect_bad_pkginfo "missing single-valued .PKGINFO key refused before remote access" "$bad_pkg" "Missing .PKGINFO key 'pkgbase'"
+
+printf '%s\ndepend = \n' "$base_pkginfo" | repack_pkginfo "$bad_pkg"
+expect_bad_pkginfo "empty repeatable .PKGINFO value refused before remote access" "$bad_pkg" "Empty .PKGINFO value for 'depend'"
+
+printf '%s\ndepend = =\n' "$base_pkginfo" | repack_pkginfo "$bad_pkg"
+expect_bad_pkginfo "equals-only repeatable .PKGINFO value refused before remote access" "$bad_pkg" "Empty .PKGINFO value for 'depend'"
+
+printf '%s\nlicense = %%NAME%%\n' "$base_pkginfo" | repack_pkginfo "$bad_pkg"
+expect_bad_pkginfo "database marker in .PKGINFO value refused before remote access" "$bad_pkg" "Reserved database marker in .PKGINFO"
+
+printf '%s\nlicense = %%NAME%%=\n' "$base_pkginfo" | repack_pkginfo "$bad_pkg"
+expect_bad_pkginfo "database marker with trailing equals refused before remote access" "$bad_pkg" "Reserved database marker in .PKGINFO"
+
+{ printf '%s\n' "$base_pkginfo"; printf 'depend = foo\0bar\n'; } | repack_pkginfo "$bad_pkg"
+expect_bad_pkginfo "control character in .PKGINFO refused before remote access" "$bad_pkg" "Invalid control character in .PKGINFO"
+
+printf '%s\n' "$base_pkginfo" | sed 's/^pkgname = .*/pkgname = -bad/' | repack_pkginfo "$bad_pkg"
+expect_bad_pkginfo "invalid .PKGINFO pkgname refused before remote access" "$bad_pkg" "Invalid .PKGINFO pkgname"
+
+printf '%s\n' "$base_pkginfo" | sed 's/^pkgver = .*/pkgver = 1.0-1.2.3/' | repack_pkginfo "$bad_pkg"
+expect_bad_pkginfo "invalid .PKGINFO pkgver refused before remote access" "$bad_pkg" "Invalid .PKGINFO pkgver"
+
+printf '%s\n' "$base_pkginfo" | sed 's/^pkgver = .*/pkgver = 1.0<2-1/' | repack_pkginfo "$bad_pkg"
+expect_bad_pkginfo "comparison operator in .PKGINFO pkgver refused before remote access" "$bad_pkg" "Invalid .PKGINFO pkgver"
+
+printf '%s\n' "$base_pkginfo" | sed 's/^size = .*/size = 9223372036854775808/' | repack_pkginfo "$bad_pkg"
+expect_bad_pkginfo "out-of-range .PKGINFO size refused before remote access" "$bad_pkg" "Invalid .PKGINFO size"
+
+{ printf '%s\n' "$base_pkginfo"; printf 'depend = '; printf '%*s\n' 524288 '' | tr ' ' a; } | repack_pkginfo "$bad_pkg"
+expect_bad_pkginfo "overlong .PKGINFO line refused before remote access" "$bad_pkg" "Overlong .PKGINFO line"
+
+dup_stage="$T/dup-pkginfo"
+rm -rf "$dup_stage"
+mkdir -p "$dup_stage"
+LC_ALL=C.UTF-8 bsdtar -xf "$E1" -C "$dup_stage"
+tar -cf "$T/dup.tar" -C "$dup_stage" .BUILDINFO .MTREE .PKGINFO etc usr
+tar -rf "$T/dup.tar" -C "$dup_stage" .PKGINFO
+zstd -q -f "$T/dup.tar" -o "$bad_pkg"
+expect_bad_pkginfo "duplicate .PKGINFO archive member refused before remote access" "$bad_pkg" "Malformed .PKGINFO"
+
+ln "$dup_stage/.PKGINFO" "$dup_stage/.PKGINFO.copy"
+tar -cf "$T/hl.tar" -C "$dup_stage" .BUILDINFO .MTREE .PKGINFO.copy .PKGINFO etc usr
+zstd -q -f "$T/hl.tar" -o "$bad_pkg"
+expect_bad_pkginfo "hardlink .PKGINFO archive member refused before remote access" "$bad_pkg" "Malformed .PKGINFO"
+
+desc_stage="$T/desc-pkginfo"
+rm -rf "$desc_stage"
+mkdir -p "$desc_stage/.PKGINFO"
+printf '%s\n' "$base_pkginfo" > "$desc_stage/.PKGINFO/ .PKGINFO"
+( cd "$desc_stage" && bsdtar --zstd -cf "$bad_pkg" ".PKGINFO/ .PKGINFO" )
+expect_bad_pkginfo "nested .PKGINFO descendant refused before remote access" "$bad_pkg" "Malformed .PKGINFO"
+
+# Prove a repack without xdata or a trailing newline passes (matching repo-add)
+# and keeps all metadata and UTF-8 paths intact in the database, and real
+# makepkg E1 passes too.
+printf '%s' "$(grep -v '^xdata = ' <<<"$base_pkginfo")" | repack_pkginfo "$bad_pkg"
+if LC_ALL=C.UTF-8 pub "$bad_pkg" && [[ "$(entries)" == "alpha-1.0-3/ beta-1.0-1/ delta-1.0-1/ epsilon-1.0-1/ " ]]; then
+  eps_desc=$(tar -xO --zstd -f "$REMOTE/edge/x86_64/omarchy.db.tar.zst" epsilon-1.0-1/desc)
+  eps_files=$(LC_ALL=C.UTF-8 tar -xO --zstd -f "$REMOTE/edge/x86_64/omarchy.files.tar.zst" epsilon-1.0-1/files)
+  if grep -qF 'Full metadata test — テスト' <<<"$eps_desc" \
+    && grep -qF 'https://example.com/?a=1' <<<"$eps_desc" \
+    && grep -qF 'Apache-2.0' <<<"$eps_desc" \
+    && grep -qF 'grp2' <<<"$eps_desc" \
+    && grep -qF 'bash>=5.0' <<<"$eps_desc" \
+    && grep -qF 'jq: json helper' <<<"$eps_desc" \
+    && grep -qF 'epsilon-virtual=1.0' <<<"$eps_desc" \
+    && grep -qF 'shunit2' <<<"$eps_desc" \
+    && grep -Fxq "usr/share/$(printf '%0100d-café' 0)" <<<"$eps_files" \
+    && LC_ALL=C.UTF-8 pub "$E1" && grep -qF 'nothing published' "$T/out"; then
+    pass "valid .PKGINFO with all makepkg fields and UTF-8 accepted"
+  else
+    fail "epsilon desc metadata check: $eps_desc"
+  fi
+else
+  fail "valid full-metadata package publish"
+fi
 
 # db must verify: each package's signature checks
 ( cd "$REMOTE/edge/x86_64" && for f in *.pkg.tar.zst; do GNUPGHOME="$T/g" gpg --batch --quiet --verify "$f.sig" "$f" 2>/dev/null || { echo "FAIL: signature $f"; exit 1; }; done ) && pass "all signatures verify"

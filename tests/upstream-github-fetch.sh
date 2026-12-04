@@ -70,3 +70,51 @@ out=$(TMPDIR="$T/tmp" CURL_BODY='[{"tag_n' CURL_STATUS=28 github_fetch_releases 
   && pass "a failed fetch prints nothing and keeps curl's exit status" || fail "status $status, output: $out"
 grep -A1 -x -- '-o' "$T/args" | tail -n +2 | grep "^$T/tmp/" >/dev/null && [[ -z $(ls -A "$T/tmp") ]] \
   && pass "the download file is removed" || fail "download file: $(ls -A "$T/tmp") args: $(<"$T/args")"
+
+# The real curl, against a server that plays GitHub's release download: the
+# first link it signs has expired and answers 618, the next one works.
+unset -f curl
+cat > "$T/server.py" <<'PY'
+import http.server
+
+links = 0
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        global links
+        if self.path.startswith("/link/"):
+            expired = self.path == "/link/1"
+            body = b"jwt:expired" if expired else b"sums"
+            self.send_response(618 if expired else 200, "x")
+        else:
+            links += 1
+            body = b""
+            self.send_response(302)
+            self.send_header("Location", f"/link/{links}")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+print(server.server_port, flush=True)
+server.serve_forever()
+PY
+exec {port_fd}< <(exec python3 "$T/server.py")
+server=$!
+trap 'kill "$server" 2>/dev/null || true; rm -rf "$T"' EXIT
+read -r port <&"$port_fd"
+# The function's https URL, sent to the local server instead.
+curl() {
+  local args=("$@")
+  args[-1]="http://127.0.0.1:$port/${args[-1]#https://github.com/}"
+  command curl --noproxy '*' "${args[@]}"
+}
+status=0
+out=$(github_fetch_checksums owner/repo v1.0 SHA256SUMS 2> "$T/stderr") || status=$?
+(( status == 0 )) && [[ $out == sums ]] \
+  && pass "an expired release download link is asked for again" || fail "status $status, output: $out, $(<"$T/stderr")"

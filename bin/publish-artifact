@@ -57,12 +57,51 @@ print_header "Publish to $DEST"
 declare -A PKG_NAME=() PKG_VER=()
 for f in "${FILES[@]}"; do
   [[ -f "$f" && "$f" == *.pkg.tar.* && "$f" != *.sig ]] || { print_error "Not a package file: $f"; exit 1; }
-  pkginfo=$(bsdtar -xOf "$f" .PKGINFO)
-  meta=$(awk -F' = ' '
-    $1=="pkgname"{n++; name=$2}
-    $1=="pkgver"{v++; ver=$2}
-    $1=="arch"{a++; pkgarch=$2}
-    END{if (n!=1 || v!=1 || a!=1) exit 1; printf "%s\t%s\t%s\n", name, ver, pkgarch}' <<<"$pkginfo") || {
+  pkginfo_members=$(LC_ALL=C.UTF-8 bsdtar -tf "$f" .PKGINFO) \
+    && [[ "$pkginfo_members" == ".PKGINFO" ]] \
+    && pkginfo_stat=$(LC_ALL=C.UTF-8 bsdtar --no-recursion -tvqf "$f" .PKGINFO) \
+    && [[ "$pkginfo_stat" != *$'\n'* && "$pkginfo_stat" == -*" .PKGINFO" && "$pkginfo_stat" != *" link to "* && "$pkginfo_stat" != *" -> "* ]] \
+    || { print_error "Malformed .PKGINFO in $(basename "$f")"; exit 1; }
+  meta=$(LC_ALL=C.UTF-8 bsdtar --no-recursion -xOqf "$f" .PKGINFO | LC_ALL=C awk '
+    BEGIN {
+      split("pkgname pkgbase pkgver pkgdesc url builddate packager size arch", s)
+      for (i in s) single[s[i]] = 1
+      split("xdata license replaces group conflict provides backup depend optdepend makedepend checkdepend", m)
+      for (i in m) multi[m[i]] = 1
+    }
+    function reject(msg) { printf "%s\n", msg > "/dev/stderr"; bad = 1; exit 1 }
+    function is_u63(v) {
+      return v ~ /^(0|[1-9][0-9]*)$/ && (length(v) < 19 || (length(v) == 19 && v <= "9223372036854775807"))
+    }
+    length($0) >= 524288 { reject("Overlong .PKGINFO line " NR) }
+    /[\000-\037\177]/ { reject("Invalid control character in .PKGINFO line " NR) }
+    /^#/ { next }
+    !/^[a-z]+ = / { reject("Malformed .PKGINFO line " NR) }
+    {
+      idx = index($0, " = ")
+      key = substr($0, 1, idx - 1)
+      val = substr($0, idx + 3)
+      if (val ~ /^[ =]*%[A-Z0-9]+%[ =]*$/) reject("Reserved database marker in .PKGINFO line " NR)
+      if (key in single) {
+        if (key in vals) reject("Duplicate .PKGINFO key '\''" key "'\'' on line " NR)
+        vals[key] = val
+      } else if (key in multi) {
+        if (val ~ /^[ =]*$/) reject("Empty .PKGINFO value for '\''" key "'\'' on line " NR)
+      } else {
+        reject("Unknown .PKGINFO key '\''" key "'\'' on line " NR)
+      }
+    }
+    END {
+      if (bad) exit 1
+      for (k in single) if (!(k in vals)) reject("Missing .PKGINFO key '\''" k "'\''")
+      if (vals["pkgname"] !~ /^[A-Za-z0-9@_+][A-Za-z0-9@._+-]*$/) reject("Invalid .PKGINFO pkgname")
+      if (vals["pkgbase"] !~ /^[A-Za-z0-9@_+][A-Za-z0-9@._+-]*$/) reject("Invalid .PKGINFO pkgbase")
+      if (vals["pkgver"] !~ /^([0-9]+:)?[^ :\/<=>-]+-[0-9]+(\.[0-9]+)?$/ || vals["pkgver"] !~ /^[[:graph:]]+$/) reject("Invalid .PKGINFO pkgver")
+      if (!is_u63(vals["builddate"])) reject("Invalid .PKGINFO builddate")
+      if (!is_u63(vals["size"])) reject("Invalid .PKGINFO size")
+      if (vals["arch"] !~ /^[A-Za-z0-9_]+$/) reject("Invalid .PKGINFO arch")
+      printf "%s\t%s\t%s\n", vals["pkgname"], vals["pkgver"], vals["arch"]
+    }') || {
       print_error "Malformed .PKGINFO in $(basename "$f")"; exit 1; }
   IFS=$'\t' read -r name ver pkgarch <<<"$meta"
   [[ "$(basename "$f")" == "$name-$ver-$pkgarch.pkg.tar."* ]] || {

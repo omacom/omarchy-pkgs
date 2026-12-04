@@ -30,10 +30,10 @@ TAG=${TAG:-omarchy-builder}
 SIZES=${SIZES:-${SIZE:-g5-32vcpu-64gb-50gb g5-32vcpu-128gb-50gb}}
 # The large pool: jobs that ask for LARGE_LABEL get droplets of LARGE_SIZES,
 # at most MAX_LARGE_DROPLETS at once. package_runner sends chromium* there,
-# because its build was killed for memory on a 64 GB builder. The label is
-# fixed, since package_runner names it too. Large droplets carry it as a
-# second tag. Each pool has its own cap, so idle droplets of one pool never
-# hold back the other's jobs.
+# because its build was killed for memory on a 64 GB builder, and x86_64
+# kernels for time. The label is fixed, since package_runner names it too.
+# Large droplets carry it as a second tag. Each pool has its own cap, so idle
+# droplets of one pool never hold back the other's jobs.
 LARGE_LABEL=omarchy-builder-large
 LARGE_SIZES=${LARGE_SIZES:-g5-64vcpu-128gb-80gb}
 MAX_LARGE_DROPLETS=${MAX_LARGE_DROPLETS:-1}
@@ -189,8 +189,15 @@ candidates() {
 # --- create ----------------------------------------------------------------
 # Built once per tick by the first create; a refused pair is dropped from it.
 CANDIDATES=""
+cleanup_jit_runner() { # cleanup_jit_runner <runner_id>
+  [[ -n $1 ]] || return 0
+  if ! gh_api "repos/$REPO/actions/runners/$1" -X DELETE >/dev/null 2>&1; then
+    log "could not delete unused runner $1"
+  fi
+}
+
 create_droplet() {
-  local ssh_keys token userdata name size region body response
+  local ssh_keys do_ssh_keys name jit_body jit_response jit_config runner_id userdata size region body response rc
   if [[ -n ${RUNNER_VERSION:-} || -n ${RUNNER_SHA256:-} ]]; then
     log "ignoring RUNNER_VERSION/RUNNER_SHA256 from environment; runner pin lives in $BUNDLED_CLOUD_INIT"
   fi
@@ -205,41 +212,74 @@ create_droplet() {
     log "SSH_KEYS_JSON is not one JSON array of strings, so no droplet is created"
     return 1
   fi
-  [[ -n $CANDIDATES ]] || CANDIDATES=$(candidates) || return 1
-  # Checked here, not left to errexit: pool_tick calls this in an || list,
-  # where errexit is off, and a droplet without a token never registers.
-  if ! token=$(gh_api "repos/$REPO/actions/runners/registration-token" -X POST | jq -er '.token | select(length > 0)'); then
-    log "no runner registration token from GitHub, so no droplet is created"
+  if ! do_ssh_keys=$(jq -cen --argjson k "$DO_SSH_KEYS" '$k | select(type == "array")' 2>/dev/null); then
+    log "DO_SSH_KEYS is not one JSON array, so no droplet is created"
     return 1
   fi
-  # Literal replacement: sed would read & and \ in a key as commands.
-  userdata=$(jq -Rrs --arg repo "$REPO" --arg token "$token" --arg labels "$LABEL" --arg keys "$ssh_keys" '
-    split("__REPO__") | join($repo) | split("__RUNNER_TOKEN__") | join($token)
-    | split("__RUNNER_LABELS__") | join($labels) | split("__SSH_KEYS_JSON__") | join($keys)' \
-    "$BUNDLED_CLOUD_INIT") || return 1
+  [[ -n $CANDIDATES ]] || CANDIDATES=$(candidates) || return 1
+  if [[ -z $CANDIDATES ]]; then
+    log "no size in '$SIZES' can be created in any region"
+    return 1
+  fi
   name="$TAG-$(date +%s)-$RANDOM"
+  jit_body=$(jq -nc --arg name "$name" --arg label "$LABEL" \
+    '{name:$name, runner_group_id:1, labels:["self-hosted", "linux", "x64", $label], work_folder:"_work"}') || return 1
+  # Checked here, not left to errexit: pool_tick calls this in an || list,
+  # where errexit is off, and a droplet without a JIT config cannot start.
+  if ! jit_response=$(gh_api "repos/$REPO/actions/runners/generate-jitconfig" -X POST \
+      -H "Content-Type: application/json" -d "$jit_body"); then
+    log "no runner JIT configuration from GitHub, so no droplet is created"
+    return 1
+  fi
+  runner_id=$(jq -r '.runner.id? | select(type == "number" and . == floor and . > 0)' <<< "$jit_response" 2>/dev/null || true)
+  if ! jit_config=$(jq -er '.encoded_jit_config | select(type == "string" and length > 0 and (length % 4 == 0) and test("\\A[A-Za-z0-9+/]+={0,2}\\z"))' <<< "$jit_response" 2>/dev/null); then
+    cleanup_jit_runner "$runner_id"
+    log "no runner JIT configuration from GitHub, so no droplet is created"
+    return 1
+  fi
+  # Literal replacement without placing the JIT config in argv.
+  if ! userdata=$(JIT_CONFIG=$jit_config jq -Rrs --arg keys "$ssh_keys" '
+    split("__RUNNER_JIT_CONFIG__") | join(env.JIT_CONFIG)
+    | split("__SSH_KEYS_JSON__") | join($keys)' \
+    "$BUNDLED_CLOUD_INIT"); then
+    cleanup_jit_runner "$runner_id"
+    return 1
+  fi
   while read -r size region; do
     [[ -n $size ]] || continue
-    body=$(jq -n --arg name "$name" --arg region "$region" --arg size "$size" --arg image "$IMAGE" \
-      --arg tag "$TAG" --arg ud "$userdata" --argjson keys "$DO_SSH_KEYS" \
+    if ! body=$(jq -Rs --arg name "$name" --arg region "$region" --arg size "$size" --arg image "$IMAGE" \
+      --arg tag "$TAG" --argjson keys "$do_ssh_keys" \
       --arg label "$LABEL" \
-      '{name:$name, region:$region, size:$size, image:$image, tags:([$tag, $label] | unique), user_data:$ud, ssh_keys:$keys, monitoring:false}')
+      '{name:$name, region:$region, size:$size, image:$image, tags:([$tag, $label] | unique), user_data:., ssh_keys:$keys, monitoring:false}' \
+      <<< "$userdata"); then
+      cleanup_jit_runner "$runner_id"
+      return 1
+    fi
     log "creating $name ($size in $region)"
-    if response=$(do_api droplets -X POST -d "$body"); then
+    rc=0
+    response=$(do_api droplets -X POST --data-binary @- <<< "$body") || rc=$?
+    if (( rc == 0 )); then
       jq -r '"created droplet \(.droplet.id)"' <<< "$response"
       return 0
     fi
-    # Only DigitalOcean's 422 refusal (out of stock, droplet limit) moves on.
-    # A timeout or a 5xx may have created the droplet, which the next tick
-    # counts.
-    if ! jq -e '.id == "unprocessable_entity"' <<< "$response" >/dev/null 2>&1; then
-      log "creating $name failed: $response"
-      return 1
+    # curl exit 22 (--fail-with-body) means an HTTP 4xx/5xx error response
+    # completed; any other exit (e.g. 28 timeout) may have created the droplet.
+    # Only DigitalOcean's 422 refusal moves on; definite 4xx refusals created no
+    # droplet, so remove the unused JIT runner registration immediately.
+    if (( rc == 22 )) && jq -e '.id | strings | ascii_downcase == "unprocessable_entity"' <<< "$response" >/dev/null 2>&1; then
+      log "$size in $region refused: $(jq -r .message <<< "$response" 2>/dev/null || echo "$response")"
+      CANDIDATES=$(grep -Fvx "$size $region" <<< "$CANDIDATES" || true)
+      continue
     fi
-    log "$size in $region refused: $(jq -r .message <<< "$response" 2>/dev/null || echo "$response")"
-    CANDIDATES=$(grep -Fvx "$size $region" <<< "$CANDIDATES" || true)
+    if (( rc == 22 )) && jq -e '.id | strings | ascii_downcase | IN("bad_request", "unauthorized", "forbidden", "not_found", "too_many_requests")' <<< "$response" >/dev/null 2>&1; then
+      cleanup_jit_runner "$runner_id"
+    fi
+    log "creating $name failed: $response"
+    return 1
   done <<< "$CANDIDATES"
-  # Every size refused everywhere: the rest of this tick's creates would be too.
+  # Every size refused everywhere: no droplet was created, so remove the unused
+  # JIT runner registration best-effort.
+  cleanup_jit_runner "$runner_id"
   log "no size in '$SIZES' can be created in any region"
   return 1
 }
