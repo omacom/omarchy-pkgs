@@ -716,3 +716,17 @@ Fixes permanent GEM BO, VM, IOMMU page-table, and submitqueue leaks (plus a sche
 - `3041` (`Fixes: 92395af63a99`) destroys `VM_BIND` scheduler entities directly in `msm_submitqueue_close()` (before `msm_gem_vm_close()` destroys `vm->sched`) and in `msm_submitqueue_remove()` (marking `queue->closed` under `queue->lock`), and checks `queue->closed` in `msm_ioctl_vm_bind()` before creating a job.
 
 Root-caused via `ftrace` and a 2-thread reproducer on HP OmniBook Ultra 14 (`Adreno X2-90`, `7.3.6-20-omarchy`), compile-tested with `W=1`, and validated across 170,000+ WebGPU CTS cases with zero leaked kernel GEM BOs, zero GPU faults, and zero crashes. Drop once upstreamed and backported into the base kernel.
+
+### Iris decoder controls for VA-API (`2009`–`2013`)
+
+`2009` to `2013` (`7.3.6-30`, #2950) are Radxa's Iris patches from [qcom-va-driver](https://github.com/radxa-pkg/qcom-va-driver/tree/0980a1decf26d34c9aa71cd0a4a0d25703a7a17f/patches) (Xilin Wu): they are what a VA-API driver over this decoder needs, and Chrome and Chromium reach the hardware only through VA-API. The driver itself is proposed in #2951.
+
+- `2009` adds decode-order output on HFI gen2 behind the standard display-delay controls, off by default. A VA-API client waits for each picture before sending the next, and firmware returning pictures in display order withholds it, so without it every decode through the driver fails at the first picture.
+- `2010` allows larger capture buffer pools.
+- `2011` adds the encoder's deblocking filter controls.
+- `2012` keeps the timestamp on a buffer returned with an error.
+- `2013` recycles the decoder's buffers for pictures that are not displayed, which AV1 needs.
+
+None changes what the decoder does until userspace sets the new controls; ffmpeg's `v4l2m2m` path decodes as before. The code is Radxa's unchanged. Two context lines differ from Radxa's files, because `3012`–`3024` changed the lines next to them: in `2010` the capture queue's device is now `iris_get_cb_dev(inst, BUF_OUTPUT)`, and in `2011` the new property follows `HFI_PROP_CORE_ID`. They are not on the mailing lists as far as I could find.
+
+Tested on a Surface Laptop 7 15" (X1E80100) as a rebuilt `qcom-iris` module on `7.3.6-28-omarchy`, whose Iris source is the same as 7.3.6-29's: a day of desktop use with `qcom-va-driver` installed, the decoder active for about an hour, and no Iris or SMMU errors in the kernel log. The patches apply there with `--fuzz=0`. Earlier, on 7.3.0-71: H.264, HEVC and VP9 at 1080p through the VA-API driver decode byte-identical to software. On an HP OmniBook 5 14 (X1P-42-100) on 7.3.6-29, a tester reported H.264, HEVC, VP9 and AV1 through the driver and Chrome 158 playing YouTube on the decoder without kernel or SMMU errors.
