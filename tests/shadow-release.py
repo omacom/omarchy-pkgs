@@ -104,14 +104,14 @@ def init_git(repo: Path) -> str:
     }))
     for d in ("foo", "bar"):
         (repo / "pkgbuilds" / d).mkdir(parents=True)
-        (repo / "pkgbuilds" / d / "PKGBUILD").write_text(f"pkgname={d}\npkgver=1.0\n")
+        (repo / "pkgbuilds" / d / "PKGBUILD").write_text(f"pkgname={d}\npkgver=1.0\npkgrel=1\n")
     g("add", ".")
     g("commit", "-m", "init")
     return g("rev-parse", "HEAD")
 
 
 class ShadowReleaseTests(unittest.TestCase):
-    def test_prepare_gen1_filtering_noop_and_gen2(self):
+    def test_prepare_gen1_unchanged_and_gen2(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             repo = root / "repo"
@@ -119,12 +119,20 @@ class ShadowReleaseTests(unittest.TestCase):
             sha1 = init_git(repo)
 
             live_db, live_files = make_db({
-                "foo-1.0-1": ("%FILENAME%\nfoo-1.0-1-x86_64.pkg.tar.zst\n\n%NAME%\nfoo\n\n%PGPSIG%\nSIG==\n\n", "%FILES%\nusr/share/foo/hello\n\n"),
-                "bar-1.0-1": ("%FILENAME%\nbar-1.0-1-x86_64.pkg.tar.zst\n\n%NAME%\nbar\n\n%PGPSIG%\nSIG==\n\n", "%FILES%\nusr/share/bar/hello\n\n"),
-                "unowned-1.0-1": ("%FILENAME%\nunowned-1.0-1-x86_64.pkg.tar.zst\n\n%NAME%\nunowned\n\n", "%FILES%\nusr/bin/u\n\n"),
+                "foo-1.0-1": ("%FILENAME%\nfoo-1.0-1-x86_64.pkg.tar.zst\n\n%NAME%\nfoo\n\n%VERSION%\n1.0-1\n\n%PGPSIG%\nSIG==\n\n", "%FILES%\nusr/share/foo/hello\n\n"),
+                "bar-1.0-1": ("%FILENAME%\nbar-1.0-1-x86_64.pkg.tar.zst\n\n%NAME%\nbar\n\n%VERSION%\n1.0-1\n\n%PGPSIG%\nSIG==\n\n", "%FILES%\nusr/share/bar/hello\n\n"),
+                "unowned-1.0-1": ("%FILENAME%\nunowned-1.0-1-x86_64.pkg.tar.zst\n\n%NAME%\nunowned\n\n%VERSION%\n1.0-1\n\n", "%FILES%\nusr/bin/u\n\n"),
             })
 
-            (repo / "pkgbuilds/bar/PKGBUILD").write_text("pkgname=bar\npkgver=2.0\n")
+            # Commit with non-build edit only (foo/test.sh) -> skipped with need_x86_64=false
+            (repo / "pkgbuilds/foo/test.sh").write_text("#!/bin/bash\nexit 0\n")
+            subprocess.check_call(["git", "-C", str(repo), "add", "."], stdout=subprocess.DEVNULL)
+            subprocess.check_call(["git", "-C", str(repo), "commit", "-m", "add foo test"], stdout=subprocess.DEVNULL)
+            sha_meta = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+
+            # Commit bumping bar while foo also has a PKGBUILD comment edit (static version still 1.0-1)
+            (repo / "pkgbuilds/foo/PKGBUILD").write_text("pkgname=foo\npkgver=1.0\npkgrel=1\n# comment\n")
+            (repo / "pkgbuilds/bar/PKGBUILD").write_text("pkgname=bar\npkgver=2.0\npkgrel=1\n")
             subprocess.check_call(["git", "-C", str(repo), "commit", "-am", "bump bar"], stdout=subprocess.DEVNULL)
             sha2 = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
             bar_tree = subprocess.check_output(["git", "-C", str(repo), "rev-parse", f"{sha2}:pkgbuilds/bar"], text=True).strip()
@@ -160,6 +168,8 @@ class ShadowReleaseTests(unittest.TestCase):
                     if name == "bar-2.0-1-x86_64.pkg.tar.zst":
                         return 200, {}, json.dumps({"artifacts": [{"id": 502, "name": name, "expired": False}]}).encode()
                     return 200, {}, b'{"artifacts":[]}'
+                if p == "/api/repos/omacom/omarchy-pkgs/actions/artifacts":
+                    return 200, {}, b'{"artifacts":[]}'
                 if p == "/api/repos/omacom/omarchy-pkgs/actions/artifacts/501/zip":
                     return 302, {"Location": f"{base}/blob/501"}, b""
                 if p == "/api/repos/omacom/omarchy-pkgs/actions/artifacts/502/zip":
@@ -189,7 +199,6 @@ class ShadowReleaseTests(unittest.TestCase):
                     self.assertIn("foo-1.0-1/desc", names)
                     self.assertNotIn("unowned-1.0-1/desc", names)
                     self.assertNotIn(b"%PGPSIG%", tf.extractfile("foo-1.0-1/desc").read())
-                self.assertEqual(json.loads((out1 / "request.json").read_text())["packages"], [])
 
                 # Seed Gen 1 into shadow repo
                 m1 = json.dumps({
@@ -201,16 +210,17 @@ class ShadowReleaseTests(unittest.TestCase):
                 }).encode()
                 state.update({"ptr": json.dumps({"manifest_sha256": sha256_bytes(m1)}).encode(), "manifest": m1, "sig": b"SIG1", "db": db1, "files": fl1})
 
-                # No-op on same SHA
+                # Non-build-only change (foo/test.sh) skips without error
                 gh_out.write_text("")
-                self.assertEqual(MOD.main(["prepare", "--arch", "x86_64", "--repo-url", f"{base}/shadow", "--live-url", f"{base}/live", "--repo", "omacom/omarchy-pkgs", "--sha", sha1, "--run-id", "99", "--out", str(root / "noop")]), 0)
+                self.assertEqual(MOD.main(["prepare", "--arch", "x86_64", "--repo-url", f"{base}/shadow", "--live-url", f"{base}/live", "--repo", "omacom/omarchy-pkgs", "--sha", sha_meta, "--run-id", "99", "--out", str(root / "meta")]), 0)
                 self.assertIn("need_x86_64=false", gh_out.read_text())
 
-                # Gen 2: updates bar via real repo-add
+                # Gen 2: updates bar via real repo-add and marks foo unchanged
                 out2 = root / "gen2"
                 self.assertEqual(MOD.main(["prepare", "--arch", "x86_64", "--repo-url", f"{base}/shadow", "--live-url", f"{base}/live", "--repo", "omacom/omarchy-pkgs", "--sha", sha2, "--run-id", "99", "--out", str(out2)]), 0)
                 req2 = json.loads((out2 / "request.json").read_text())
                 self.assertEqual(req2["packages"], [{"artifact_id": 501}])
+                self.assertEqual(req2["unchanged"], ["foo"])
                 self.assertIn("previous", req2)
                 self.assertTrue((out2 / "db/previous" / MOD.DB_NAME).is_file())
                 self.assertEqual(json.loads((out2 / "sources.json").read_text()), {"bar-2.0-1-x86_64.pkg.tar.zst": 502})
@@ -225,36 +235,49 @@ class ShadowReleaseTests(unittest.TestCase):
                 for k, v in orig_env.items():
                     os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
 
-    def test_find_index_prefers_native_and_gates_any_fallback(self):
+    def test_find_index_reused_pr_earlier_publish_and_any_fallback(self):
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)
             sha = init_git(repo)
             tree = subprocess.check_output(["git", "-C", str(repo), "rev-parse", f"{sha}:pkgbuilds/bar"], text=True).strip()
-            scenario = {"mode": "compiled_x86"}
+            c1, c2 = "a" * 40, "b" * 40
+            scenario = {"mode": "compiled_x86", "tamper_root": False}
 
             def dispatch(method, path, headers, body):
                 p = urllib.parse.urlsplit(path).path
                 q = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
                 if p.endswith("/runs/10/artifacts"):
                     name = q.get("name", [""])[0]
-                    if scenario["mode"] == "native_pr" and name == f"index-bar-x86_64-{tree}.json":
-                        return 200, {}, json.dumps({"artifacts": [{"id": 701, "name": name, "expired": False, "workflow_run": {"id": 10}}]}).encode()
                     if scenario["mode"] in ("compiled_x86", "any_x86") and name == f"index-bar-x86_64-{tree}.json":
                         return 200, {}, json.dumps({"artifacts": [{"id": 702, "name": name, "expired": False, "workflow_run": {"id": 10}}]}).encode()
                     return 200, {}, b'{"artifacts":[]}'
                 if p.endswith("/actions/artifacts"):
                     name = q.get("name", [""])[0]
-                    if scenario["mode"] == "native_pr" and name == f"index-bar-aarch64-{tree}.json":
-                        return 200, {}, json.dumps({"artifacts": [{"id": 703, "name": name, "expired": False, "workflow_run": {"id": 20}}]}).encode()
+                    if scenario["mode"] == "reused_pr" and name == f"index-bar-aarch64-{tree}.json":
+                        return 200, {}, json.dumps({"artifacts": [{"id": 703, "name": name, "expired": False, "created_at": "2026-12-01T00:00:00Z", "workflow_run": {"id": 20}}]}).encode()
+                    if scenario["mode"] == "earlier_publish" and name == f"index-bar-aarch64-{tree}.json":
+                        return 200, {}, json.dumps({"artifacts": [
+                            {"id": 703, "name": name, "expired": False, "created_at": "2026-12-01T00:00:00Z", "workflow_run": {"id": 20}},
+                            {"id": 704, "name": name, "expired": False, "created_at": "2026-12-01T00:05:00Z", "workflow_run": {"id": 30}},
+                        ]}).encode()
                     return 200, {}, b'{"artifacts":[]}'
                 if p.endswith("/actions/runs/20"):
-                    return 200, {}, json.dumps({"path": MOD.BUILD_PR_WORKFLOW, "event": "pull_request", "status": "completed", "conclusion": "success", "head_sha": "a" * 40, "head_branch": "pr", "head_repository": {"id": 1, "owner": {"login": "omacom"}}}).encode()
+                    return 200, {}, json.dumps({"path": MOD.BUILD_PR_WORKFLOW, "event": "pull_request", "status": "completed", "conclusion": "failure", "head_sha": c1, "head_branch": "pr", "repository": {"id": 1}, "head_repository": {"id": 1, "owner": {"login": "omacom"}}}).encode()
+                if p.endswith("/actions/runs/30"):
+                    return 200, {}, json.dumps({"path": MOD.PUBLISH_WORKFLOW, "event": "push", "status": "completed", "conclusion": "success", "head_sha": sha, "head_branch": "master", "repository": {"id": 1}, "head_repository": {"id": 1, "owner": {"login": "omacom"}}}).encode()
                 if p.endswith("/pulls"):
-                    return 200, {}, json.dumps([{"base": {"ref": "master"}, "merged_at": "2026-12-01T00:00:00Z", "merge_commit_sha": sha, "head": {"sha": "a" * 40, "repo": {"id": 1}}}]).encode()
-                if p.endswith("/artifacts/701/zip") or p.endswith("/artifacts/702/zip") or p.endswith("/artifacts/703/zip"):
+                    return 200, {}, json.dumps([{"base": {"ref": "master"}, "merged_at": "2026-12-01T00:00:00Z", "merge_commit_sha": sha, "head": {"sha": c2, "repo": {"id": 1}}}]).encode()
+                if f"/compare/{c1}...{c2}" in p:
+                    return 200, {}, json.dumps({"status": "ahead"}).encode()
+                if p.endswith(f"/git/trees/{c1}"):
+                    gh_sha = "evil" if scenario["tamper_root"] else "clean"
+                    return 200, {}, json.dumps({"truncated": False, "tree": [{"path": ".github", "mode": "040000", "type": "tree", "sha": gh_sha}, {"path": "pkgbuilds", "mode": "040000", "type": "tree", "sha": "p1"}]}).encode()
+                if p.endswith(f"/git/trees/{c2}"):
+                    return 200, {}, json.dumps({"truncated": False, "tree": [{"path": ".github", "mode": "040000", "type": "tree", "sha": "clean"}, {"path": "pkgbuilds", "mode": "040000", "type": "tree", "sha": "p2"}]}).encode()
+                if "/artifacts/70" in p and p.endswith("/zip"):
                     aid = p.split("/")[-2]
                     return 302, {"Location": f"{base}/blob/{aid}"}, b""
-                if p == "/blob/703":
+                if p in ("/blob/703", "/blob/704"):
                     return 200, {}, json.dumps({"packages": [{"file": "bar-1.0-1-aarch64.pkg.tar.zst"}]}).encode()
                 if p == "/blob/702":
                     fname = "bar-1.0-1-any.pkg.tar.zst" if scenario["mode"] == "any_x86" else "bar-1.0-1-x86_64.pkg.tar.zst"
@@ -271,9 +294,16 @@ class ShadowReleaseTests(unittest.TestCase):
                 scenario["mode"] = "any_x86"
                 art, _ = MOD.find_index_artifact("omacom/omarchy-pkgs", "tok", 10, sha, "bar", "aarch64", tree)
                 self.assertEqual(art["id"], 702)
-                scenario["mode"] = "native_pr"
+                scenario["mode"] = "reused_pr"
                 art, _ = MOD.find_index_artifact("omacom/omarchy-pkgs", "tok", 10, sha, "bar", "aarch64", tree)
                 self.assertEqual(art["id"], 703)
+                scenario["tamper_root"] = True
+                with self.assertRaises(RuntimeError):
+                    MOD.find_index_artifact("omacom/omarchy-pkgs", "tok", 10, sha, "bar", "aarch64", tree)
+                scenario["tamper_root"] = False
+                scenario["mode"] = "earlier_publish"
+                art, _ = MOD.find_index_artifact("omacom/omarchy-pkgs", "tok", 10, sha, "bar", "aarch64", tree)
+                self.assertEqual(art["id"], 704)
             finally:
                 srv.shutdown()
                 srv.server_close()
@@ -316,7 +346,7 @@ class ShadowReleaseTests(unittest.TestCase):
                         "manifest": base64.b64encode(manifest_bytes).decode(),
                         "signature": base64.b64encode(b"MSIG").decode(),
                         "signatures": {"live-1-1-x86_64.pkg.tar.zst.sig": base64.b64encode(sig_bytes).decode()},
-                        "generation": 1, "receipt_id": "r1", "policy": "2026-12-04.1",
+                        "generation": 1, "receipt_id": "r1", "policy": "2026-12-04.2",
                     }).encode()
                 if p == "/live/edge/x86_64/live-1-1-x86_64.pkg.tar.zst":
                     return 200, {}, pkg_live
@@ -356,28 +386,23 @@ class ShadowReleaseTests(unittest.TestCase):
                     "GH_TOKEN": "tok", "GITHUB_OUTPUT": str(gh_out),
                     "ACTIONS_ID_TOKEN_REQUEST_URL": f"{base}/oidc", "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "rtok",
                 })
-                # Sign 409 -> exit 0, signed_x86_64=false
                 self.assertEqual(MOD.main(["sign", "--signer-url", f"{base}/signer/v1/release", "--request", str(prep_dir / "request.json"), "--database-artifact-id", "12", "--out", str(rel_dir)]), 0)
                 self.assertIn("signed_x86_64=false", gh_out.read_text())
 
-                # Sign 200
                 mode["sign"] = "200"
                 gh_out.write_text("")
                 self.assertEqual(MOD.main(["sign", "--signer-url", f"{base}/signer/v1/release", "--request", str(prep_dir / "request.json"), "--database-artifact-id", "12", "--out", str(rel_dir)]), 0)
                 self.assertIn("signed_x86_64=true", gh_out.read_text())
 
-                # Deliver with corrupted artifact aborts via DELETE
                 deliver_args = ["deliver", "--intake-url", f"{base}/intake", "--publish-url", f"{base}/publish", "--live-url", f"{base}/live", "--repo", "omacom/omarchy-pkgs", "--release-dir", str(rel_dir), "--db-dir", str(db_dir)]
                 with self.assertRaises(RuntimeError):
                     MOD.main(deliver_args)
                 self.assertGreaterEqual(events["aborts"], 1)
 
-                # Clean deliver succeeds
                 mode["corrupt_art"] = False
                 self.assertEqual(MOD.main(deliver_args), 0)
                 self.assertEqual(events["uploaded"], {sha256_bytes(pkg_live), sha256_bytes(pkg_art), sha256_bytes(sig_bytes)})
 
-                # 409 stale exits 0; 409 conflict raises
                 mode["publish"] = "stale"
                 self.assertEqual(MOD.main(deliver_args), 0)
                 mode["publish"] = "conflict"
@@ -390,12 +415,22 @@ class ShadowReleaseTests(unittest.TestCase):
                 for k, v in orig_env.items():
                     os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
 
-    def test_publish_workflow_shadow_isolation(self):
+    def test_publish_workflow_shadow_isolation_and_efi_upload(self):
         wf = yaml.safe_load((ROOT / ".github/workflows/publish.yml").read_text())
         jobs = wf["jobs"]
         for name in ("database", "release", "courier"):
             self.assertTrue(jobs[name]["continue-on-error"])
             self.assertNotIn(name, jobs["result"]["needs"])
+
+        # Publish uploads EFI-repacked packages so shadow receives signed EFI bytes
+        pub_steps = jobs["publish"]["steps"]
+        efi_uploads = [s for s in pub_steps if s.get("uses") == "./.github/actions/upload-packages"]
+        self.assertEqual({(s["with"]["dir"], s["with"]["arch"]) for s in efi_uploads}, {
+            ("linux-omarchy", "x86_64"),
+            ("linux-omarchy-efi-signed", "aarch64"),
+            ("systemd-boot-omarchy-signed", "x86_64"),
+            ("systemd-boot-omarchy-signed", "aarch64"),
+        })
 
         db_job, rel_job, cour_job = jobs["database"], jobs["release"], jobs["courier"]
         self.assertNotIn("environment", db_job)

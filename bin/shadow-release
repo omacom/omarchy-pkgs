@@ -10,6 +10,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -27,6 +28,8 @@ DB_NAME = "omarchy.db.tar.zst"
 FILES_NAME = "omarchy.files.tar.zst"
 DEFAULT_PART_SIZE = 64 * 1024 * 1024
 BUILD_PR_WORKFLOW = ".github/workflows/build-pr.yml"
+PUBLISH_WORKFLOW = ".github/workflows/publish.yml"
+NON_BUILD_ENTRIES = frozenset({".omarchy", "test.sh", "tests"})
 ZERO_SHA = "0" * 40
 UA = "omarchy-shadow-release"
 
@@ -34,6 +37,14 @@ GITHUB_API = "https://api.github.com"
 SIGNER_AUDIENCE = "omarchy-signer"
 INTAKE_AUDIENCE = "pkgs-intake"
 PUBLISH_AUDIENCE = "pkgs-publish"
+
+_STATIC_PKGVER_RE = re.compile(r"^[0-9A-Za-z._+]+$")
+_STATIC_PKGREL_RE = re.compile(r"^[0-9]+(\.[0-9]+)*$")
+_STATIC_EPOCH_RE = re.compile(r"^[0-9]+$")
+_PKGVER_FUNC_RE = re.compile(r"\bfunction\s+pkgver\b|\bpkgver\s*\(")
+_VERSION_MUTATE_RE = re.compile(r"\b(?:epoch|pkgver|pkgrel)\s*(?:\+?=|\+\+|--)")
+_VERSION_DECL_RE = re.compile(r"\b(?:declare|export|local|readonly|typeset)\b[^#]*\b(?:epoch|pkgver|pkgrel)\b")
+_SHELL_DYNAMIC_RE = re.compile(r"(?:^|[;&|]\s*)(?:source|\.|eval)\s")
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -75,6 +86,31 @@ def gh_json(path: str, token: str) -> Any:
     if status != 200:
         raise RuntimeError(f"GitHub API {path}: HTTP {status}: {body.decode('utf-8', 'replace')[:300]}")
     return json.loads(body)
+
+
+def gh_is_ancestor(repo: str, token: str, base: str, head: str) -> bool:
+    if base == head:
+        return True
+    if subprocess.run(["git", "merge-base", "--is-ancestor", base, head], stderr=subprocess.DEVNULL, check=False).returncode == 0:
+        return True
+    url = f"{GITHUB_API.rstrip('/')}/repos/{repo}/compare/{urllib.parse.quote(base)}...{urllib.parse.quote(head)}?per_page=1"
+    status, _, body = http_req(url, headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}, timeout=60.0)
+    if status == 404:
+        return False
+    if status != 200:
+        raise RuntimeError(f"GitHub compare {base}...{head}: HTTP {status}: {body.decode('utf-8', 'replace')[:300]}")
+    return json.loads(body).get("status") in ("ahead", "identical")
+
+
+def gh_non_pkg_tree(repo: str, token: str, ref: str) -> dict[str, str]:
+    data = gh_json(f"/repos/{repo}/git/trees/{urllib.parse.quote(ref)}", token)
+    if data.get("truncated"):
+        raise RuntimeError(f"GitHub root tree at {ref} is truncated")
+    return {
+        e["path"]: f"{e['mode']}:{e['type']}:{e['sha']}"
+        for e in data.get("tree", [])
+        if e.get("path") != "pkgbuilds"
+    }
 
 
 def gh_artifact_url(repo: str, artifact_id: int, token: str) -> str:
@@ -138,6 +174,100 @@ def released_trees(sha: str, arch: str) -> tuple[dict[str, dict[str, Any]], dict
         if len(parts) == 3 and parts[1] == "tree" and d in owners and arch in owners[d].get("arches", []):
             trees[d] = parts[2]
     return owners, trees
+
+
+def dir_build_entries(sha: str, pkg_dir: str) -> dict[str, str]:
+    out = git_out("ls-tree", sha, f"pkgbuilds/{pkg_dir}/").decode("utf-8")
+    entries: dict[str, str] = {}
+    prefix = f"pkgbuilds/{pkg_dir}/"
+    for line in out.splitlines():
+        meta, path = line.split("\t", 1)
+        name = path.removeprefix(prefix)
+        if name not in NON_BUILD_ENTRIES:
+            mode, typ, obj = meta.split()
+            entries[name] = f"{mode}:{typ}:{obj}"
+    return entries
+
+
+def static_pkgbuild_version(text: str) -> str | None:
+    vals: dict[str, str] = {}
+    for raw in text.splitlines():
+        line = raw.rstrip("\r")
+        trimmed = line.lstrip(" \t")
+        if not trimmed or trimmed.startswith("#"):
+            continue
+        if _PKGVER_FUNC_RE.search(trimmed) or _SHELL_DYNAMIC_RE.search(trimmed) or _VERSION_DECL_RE.search(trimmed):
+            return None
+        if "=" in line:
+            k, rest = line.split("=", 1)
+            if k in ("epoch", "pkgver", "pkgrel"):
+                if k in vals:
+                    return None
+                s = rest.strip()
+                if len(s) >= 2 and s[0] in ("'", '"'):
+                    end = s.find(s[0], 1)
+                    if end < 0 or (s[end + 1 :].strip() and not s[end + 1 :].strip().startswith("#")):
+                        return None
+                    v = s[1:end]
+                else:
+                    parts = re.split(r"[ \t#]", s, maxsplit=1)
+                    tail = s[len(parts[0]) :].strip()
+                    if tail and not tail.startswith("#"):
+                        return None
+                    v = parts[0]
+                pat = {"epoch": _STATIC_EPOCH_RE, "pkgver": _STATIC_PKGVER_RE, "pkgrel": _STATIC_PKGREL_RE}[k]
+                if not v or not pat.match(v):
+                    return None
+                vals[k] = v
+                continue
+        if _VERSION_MUTATE_RE.search(trimmed):
+            return None
+    if "pkgver" not in vals or "pkgrel" not in vals:
+        return None
+    epoch = vals.get("epoch", "")
+    return f"{epoch}:{vals['pkgver']}-{vals['pkgrel']}" if epoch and epoch != "0" else f"{vals['pkgver']}-{vals['pkgrel']}"
+
+
+def db_package_versions(db_path: Path) -> dict[str, str]:
+    versions: dict[str, str] = {}
+    raw = subprocess.check_output(["zstd", "-d", "-q", "-c", str(db_path)])
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as tf:
+        for m in tf.getmembers():
+            if not m.isfile() or not m.name.endswith("/desc"):
+                continue
+            fields: dict[str, str] = {}
+            for block in tf.extractfile(m).read().decode("utf-8").strip().split("\n\n"):
+                lines = block.splitlines()
+                if len(lines) >= 2 and lines[0].startswith("%") and lines[0].endswith("%"):
+                    fields[lines[0][1:-1]] = lines[1].strip()
+            if "NAME" in fields and "VERSION" in fields:
+                versions[fields["NAME"]] = fields["VERSION"]
+    return versions
+
+
+def is_verified_unchanged(
+    prev_sha: str,
+    head_sha: str,
+    pkg_dir: str,
+    prev_owners: dict[str, dict[str, Any]],
+    head_owners: dict[str, dict[str, Any]],
+    prev_versions: dict[str, str],
+) -> bool:
+    if pkg_dir not in prev_owners or pkg_dir not in head_owners:
+        return False
+    po, ho = prev_owners[pkg_dir], head_owners[pkg_dir]
+    if any(po.get(k) != ho.get(k) for k in ("pkgbase", "names", "provides", "replaces")):
+        return False
+    prev_entries, head_entries = dir_build_entries(prev_sha, pkg_dir), dir_build_entries(head_sha, pkg_dir)
+    if head_entries and prev_entries == head_entries:
+        return True
+    try:
+        pkgbuild = git_out("show", f"{head_sha}:pkgbuilds/{pkg_dir}/PKGBUILD").decode("utf-8")
+    except RuntimeError:
+        return False
+    ver = static_pkgbuild_version(pkgbuild)
+    names = ho.get("names") or []
+    return bool(ver and names and all(prev_versions.get(n) == ver for n in names))
 
 
 def filter_live_db(
@@ -205,31 +335,56 @@ def _find_named_index(repo: str, token: str, run_id: int, sha: str, name: str) -
         a for a in gh_json(f"/repos/{repo}/actions/artifacts?name={q}&per_page=100", token).get("artifacts", [])
         if a.get("name") == name and not a.get("expired")
     ]
+    pr_fallback: dict[str, Any] | None = None
     for art in sorted(arts, key=lambda a: a.get("created_at", ""), reverse=True):
         wrun = (art.get("workflow_run") or {}).get("id")
         if not wrun:
             continue
         run = gh_json(f"/repos/{repo}/actions/runs/{wrun}", token)
-        if run.get("path") != BUILD_PR_WORKFLOW or run.get("event") != "pull_request":
+        if run.get("status") != "completed":
             continue
-        if run.get("status") != "completed" or run.get("conclusion") != "success":
-            continue
+        rpath, revent = run.get("path", ""), run.get("event", "")
         head_sha, head_branch = run.get("head_sha", ""), run.get("head_branch", "")
         head_repo = run.get("head_repository") or {}
-        owner, repo_id = (head_repo.get("owner") or {}).get("login", ""), head_repo.get("id", 0)
-        if not (head_sha and head_branch and owner and repo_id):
+        repo_id = (run.get("repository") or {}).get("id", 0)
+        head_repo_id = head_repo.get("id", 0)
+        if not (head_sha and head_branch and head_repo_id):
+            continue
+
+        # Prefer verified earlier publish.yml push rebuilds/EFI repacks on master.
+        if rpath == PUBLISH_WORKFLOW and revent == "push" and head_branch == "master" and head_repo_id == repo_id:
+            if gh_is_ancestor(repo, token, head_sha, sha):
+                return art
+            continue
+
+        if pr_fallback is not None or rpath != BUILD_PR_WORKFLOW or revent != "pull_request":
+            continue
+        owner = (head_repo.get("owner") or {}).get("login", "")
+        if not owner:
             continue
         pulls = gh_json(f"/repos/{repo}/pulls?state=all&head={urllib.parse.quote(f'{owner}:{head_branch}')}&per_page=100", token)
         if any((pr.get("base") or {}).get("ref") != "master" for pr in pulls):
             continue
-        matched = next(
-            (pr for pr in pulls if pr.get("merged_at") and (pr.get("head") or {}).get("sha") == head_sha
-             and ((pr.get("head") or {}).get("repo") or {}).get("id") == repo_id and pr.get("merge_commit_sha")),
-            None,
-        )
-        if matched and subprocess.run(["git", "merge-base", "--is-ancestor", matched["merge_commit_sha"], sha], check=False).returncode == 0:
-            return art
-    return None
+        merged_prs = [
+            pr for pr in pulls
+            if pr.get("merged_at") and pr.get("merge_commit_sha")
+            and ((pr.get("head") or {}).get("repo") or {}).get("id") == head_repo_id
+        ]
+        # Exact PR head match first, then reused earlier commit on a multi-commit PR.
+        for pr in merged_prs:
+            pr_head = (pr.get("head") or {}).get("sha", "")
+            if pr_head == head_sha and gh_is_ancestor(repo, token, pr["merge_commit_sha"], sha):
+                pr_fallback = art
+                break
+        if pr_fallback is not None:
+            continue
+        for pr in merged_prs:
+            pr_head = (pr.get("head") or {}).get("sha", "")
+            if pr_head and gh_is_ancestor(repo, token, head_sha, pr_head) and gh_is_ancestor(repo, token, pr["merge_commit_sha"], sha):
+                if gh_non_pkg_tree(repo, token, head_sha) == gh_non_pkg_tree(repo, token, pr_head):
+                    pr_fallback = art
+                    break
+    return pr_fallback
 
 
 def find_index_artifact(
@@ -298,6 +453,7 @@ def cmd_prepare(args: argparse.Namespace) -> int:
 
     head_owners, head_trees = released_trees(args.sha, args.arch)
     builds: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    unchanged: list[str] = []
     adopt_dirs: set[str] = set()
     if prev is None:
         built: set[str] = set()
@@ -314,14 +470,32 @@ def cmd_prepare(args: argparse.Namespace) -> int:
         adopt_dirs = set(head_trees) - built
         print(f"prepare {args.channel}/{args.arch}: generation 1 (built={len(built)}, adopt={len(adopt_dirs)})")
     else:
-        _, prev_trees = released_trees(prev["released_sha"], args.arch)
+        prev_sha = prev["released_sha"]
+        prev_owners, prev_trees = released_trees(prev_sha, args.arch)
         changed = sorted(d for d, t in head_trees.items() if prev_trees.get(d) != t)
         if not changed:
-            print(f"prepare {args.channel}/{args.arch}: no package directories changed since {prev['released_sha'][:12]}")
+            print(f"prepare {args.channel}/{args.arch}: no package directories changed since {prev_sha[:12]}")
             write_output({f"need_{args.arch}": "false"})
             return 0
-        print(f"prepare {args.channel}/{args.arch}: generation {prev['generation'] + 1} (changed={changed})")
-        builds = [find_index_artifact(args.repo, token, args.run_id, args.sha, d, args.arch, head_trees[d]) for d in changed]
+        prev_objs = {o["name"]: o for o in prev["objects"]}
+        (db_dir / "previous").mkdir()
+        for name in (DB_NAME, FILES_NAME):
+            obj = prev_objs[name]
+            download_file(f"{shadow_base}/{name}?{time.time_ns()}", db_dir / "previous" / name, sha=obj["sha256"], size=int(obj["size"]))
+        prev_versions = db_package_versions(db_dir / "previous" / DB_NAME)
+        for d in changed:
+            try:
+                builds.append(find_index_artifact(args.repo, token, args.run_id, args.sha, d, args.arch, head_trees[d]))
+            except RuntimeError:
+                if d in prev_trees and is_verified_unchanged(prev_sha, args.sha, d, prev_owners, head_owners, prev_versions):
+                    unchanged.append(d)
+                else:
+                    raise
+        if not builds:
+            print(f"prepare {args.channel}/{args.arch}: all changed directories are unchanged ({unchanged}); skipping")
+            write_output({f"need_{args.arch}": "false"})
+            return 0
+        print(f"prepare {args.channel}/{args.arch}: generation {prev['generation'] + 1} (built={len(builds)}, unchanged={unchanged})")
 
     pkg_reqs: list[dict[str, int]] = []
     sources: dict[str, int] = {}
@@ -359,11 +533,7 @@ def cmd_prepare(args: argparse.Namespace) -> int:
                 f'if [ -n "$(ls -A {prefix}/files_entries)" ]; then (cd {prefix}/files_entries && bsdtar --zstd -cf {prefix}/out/{FILES_NAME} -- *); fi',
             ]
         else:
-            prev_objs = {o["name"]: o for o in prev["objects"]}
-            (db_dir / "previous").mkdir()
             for name in (DB_NAME, FILES_NAME):
-                obj = prev_objs[name]
-                download_file(f"{shadow_base}/{name}?{time.time_ns()}", db_dir / "previous" / name, sha=obj["sha256"], size=int(obj["size"]))
                 shutil.copy2(db_dir / "previous" / name, work / "out" / name)
 
         if built_files:
@@ -387,6 +557,8 @@ def cmd_prepare(args: argparse.Namespace) -> int:
         "withdraw": [],
         "database": {"artifact_id": 0},
     }
+    if unchanged:
+        req["unchanged"] = unchanged
     if prev_m is not None and prev_s is not None:
         req["previous"] = {"manifest": base64.b64encode(prev_m).decode("ascii"), "signature": base64.b64encode(prev_s).decode("ascii")}
     (out_dir / "request.json").write_text(json.dumps(req, indent=2) + "\n", encoding="utf-8")
