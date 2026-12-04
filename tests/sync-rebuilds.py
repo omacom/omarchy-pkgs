@@ -146,7 +146,7 @@ class SyncRebuildsTest(unittest.TestCase):
             "  'dep-b'\n"
             ")\n"
             "depends_x86_64+=('dep-a=1.0-1') # note; depends=('ignored') \\\n"
-            "depends_aarch64=('dep-a=1.0')\nbuild() {\n  printf '%s' '(('; cat <<$'EOF'; ((\n    (_x = ((1 + 2))) +\n    EOF\n  ))\ndepends_x86_64=('dep-a=1.0')\nEOF\n  printf '%s' \"lit <<FAKE \\\"\nend\"\n}\npackage() {\n  [[ $pkgver =~ ^((0|1)\\.[0-9]+)$ ]]; (( _b = ((1 + 2)) << 1 )); read -r _v <<< \"$pkgver\"\n  depends_x86_64+=('dep-a=1.0')\n}\n"
+            "depends_aarch64=('dep-a=1.0')\nbuild() {\n  printf '%s' '(('; cat <<$'EOF'; ((\n    (_x = ((1 + 2))) +\n    EOF\n  ))\ndepends_x86_64=('dep-a=1.0')\nEOF\n  printf '%s' \"lit <<FAKE \\\"\nend\"\n}\npackage() {\n  [[ $pkgver =~ ^((0|1)\\.[0-9]+)$ ]]; (( _b = ((1 + 2)) << 1 )); read -r _v <<< \"$pkgver\"\n  depends_x86_64+=('dep-a=1.0')\n  depends+=(\"$pkgbase=$pkgver-$pkgrel\" \"${pkgbase}-sub=${pkgver}-${pkgrel}\")\n}\n"
         )
         pkg = self.add_pkg(root, "t-pins", "1", {"source": "local", "rebuild_on": ["dep-a", "libstdc++", "gtkmm-4.0", "ffmpeg", "zero-ep"]}, arches="x86_64 aarch64", extra=extra)
         self.stub_pacman(root, {"dep-a": "2.0-3", "libstdc++": "16.2.1+r23-2", "gtkmm-4.0": "4.18.0-1", "ffmpeg": "2:9.1-2", "zero-ep": "0:1.0~rc2-1"})
@@ -165,6 +165,7 @@ class SyncRebuildsTest(unittest.TestCase):
             "depends_aarch64=('dep-a=1.0')",
             "  ))\ndepends_x86_64=('dep-a=1.0')\nEOF",
             "depends_x86_64+=('dep-a=2.0')",
+            'depends+=("$pkgbase=$pkgver-$pkgrel" "${pkgbase}-sub=${pkgver}-${pkgrel}")',
         ):
             self.assertIn(expected, pb)
 
@@ -209,6 +210,7 @@ class SyncRebuildsTest(unittest.TestCase):
             ("t-pexp", "package() {\n  _v=${_u:-\n#lit}; depends+=('dep-a=1.0')\n}\n"), ("t-paramq", 'package() {\n  _v="${_x:-"issue #1"}"; depends+=("dep-a=1.0")\n}\n'),
             ("t-caseq", 'package() {\n  _v="$(case $x in a) echo "issue #1";; esac)"; depends+=("dep-a=1.0")\n}\n'), ("t-hamb", 'package() {\n  _v="$(printf \'%s\' "issue #1")"; cat <<EOF\ndepends_x86_64=(dep-a=1.0)\nEOF\n}\n'),
             ("t-qcont", "package() {\n  _v=\"path\"\\\n#lit; depends+=('dep-a=1.0')\n}\n"), ("t-casehd", 'package() {\n  _v="$(case $x in a) echo "issue #1";; esac)"; cat <<EOF\ndepends_x86_64=(dep-a=1.0)\nEOF\n}\n'),
+            ("t-selfpin", 'package() {\n  local pkgbase_dep="dep-a"\n  depends+=("$pkgbase_dep=$pkgver-$pkgrel")\n}\n'),
         )]
         p_bad_aur = self.add_pkg(root, "t-bad-aur", "1", {"source": "aur", "pkgrel": 2, "rebuild_on": ["dep-a"]})
         self.stub_pacman(root, {"dep-a": "2.0-1"})
