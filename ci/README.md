@@ -1,83 +1,190 @@
-# CI spike: build PRs on ephemeral DigitalOcean droplets
+# The x86_64 builder pool
 
-Status: spike. Nothing here publishes. The repository host keeps building and
-signing on merge exactly as before.
+x86_64 package builds run on DigitalOcean droplets that exist for one job
+each. aarch64 builds run on GitHub's `ubuntu-24.04-arm` runners, and aarch64
+kernels on Namespace's Apple-backed runners (`package_runner` in
+`helpers/package-metadata.sh`); neither needs anything here. Chromium is the
+exception: its aarch64 build cross-compiles on a droplet too
+(`package_build_host`).
 
-## Pieces
+## How it works
 
-- `.github/workflows/build-pr.yml` — on a PR touching `pkgbuilds/**`, one job
-  per changed package on runners labelled `omarchy-builder`. aarch64 jobs
-  run on GitHub's native `ubuntu-24.04-arm` runners instead. Uploads the unsigned
-  `.pkg.tar.zst` as a workflow artifact (7 days).
-- `runner-cloud-init.yaml` — Ubuntu 24.04 user-data: docker + buildx, the
-  GitHub runner registered `--ephemeral`, runs one job, powers off.
-- `controller.sh` — systemd timer every minute on a small always-on droplet.
-  Polls for queued jobs with our label, creates one g5-32vcpu-64gb-50gb droplet (ric1) per job up
-  to `MAX_DROPLETS`, deletes droplets that are powered off or older than
-  `MAX_AGE_MINUTES`. No inbound endpoint. Plain curl against both APIs, no
-  doctl and no gh: a token in the environment cannot pick the wrong account
-  the way a saved doctl context can. Needs curl and jq.
-  `tests/controller.sh` exercises every decision against canned responses.
-- `controller-box/` — the always-on droplet: unit, timer, env template,
-  cloud-init, and `create.sh` to stand it up with one API call.
+- **Jobs ask for a runner labelled `omarchy-builder`.** `build-pr.yml` builds
+  x86_64 packages there, and so does the `rebuild` job in `publish.yml`.
+  `chromium*` asks for `omarchy-builder-large` instead (`package_runner`), and
+  gets a droplet of `LARGE_SIZES`: 64 vCPU and 128 GB, because its build was
+  killed for memory on a 64 GB builder. Chromium's aarch64 build asks for the
+  same pool and cross-compiles there. x86_64 kernels (`linux-*`) ask for it
+  too, and build a third faster than on 32 vCPU. Each label is its own pool with its
+  own cap: a large droplet never takes an ordinary job, and the reverse.
+- **A controller creates one droplet per queued job.** `controller.sh` runs
+  from a systemd timer every minute on a small always-on droplet (tag
+  `omarchy-controller`). It polls GitHub for queued jobs with the label and
+  creates droplets up to `MAX_DROPLETS`. It has no inbound endpoint.
+- **A droplet runs one job and powers off.** `runner-cloud-init.yaml` installs
+  Docker and the GitHub runner (verifying its pinned `linux-x64` tarball
+  SHA-256 before extracting; obsolete `RUNNER_VERSION`, `RUNNER_SHA256`, and
+  `CLOUD_INIT` env overrides are ignored with a warning in favor of the
+  bundled template), starts it once with a single-use JIT configuration
+  (`generate-jitconfig`), runs the job, and powers off, also when the runner
+  download or startup fails. The controller removes any other failed droplet at
+  `MAX_AGE_MINUTES`.
+- **The controller deletes droplets** that are powered off, older than
+  `MAX_AGE_MINUTES`, or still provisioning after `MAX_BOOT_MINUTES`, and
+  replaces a stuck one in the same tick.
+- **Sizes and regions fall back.** Each tick tries every size in `SIZES`, in
+  every region DigitalOcean lists it in stock. `REGIONS` only sets which
+  regions go first. A refused create is logged with DigitalOcean's message.
 
-## Standing up the controller box
+Signing and upload happen in the `publish` job on a GitHub-hosted runner.
 
-    DIGITALOCEAN_TOKEN=<omarchy account> GITHUB_TOKEN=<fine-grained PAT> \
-      REPO=omacom/omarchy-pkgs ci/controller-box/create.sh <branch>
+## Operate it
 
-The GitHub PAT is fine-grained, scoped to the one repo: Actions read,
-Administration read+write (registration tokens). The DO token is baked into
-the box's env file, so it is the account that pays for builder droplets.
-Watch it with `journalctl -u omarchy-controller -f` on the box.
+SSH to the controller droplet as root. It is the droplet tagged
+`omarchy-controller` in the DigitalOcean account that pays for the builders;
+the operators' keys were installed when it was created.
 
-## What the spike proved (2026-09-17, fork ryanrhughes/omarchy-pkgs)
+```bash
+journalctl -u omarchy-controller -n 50 --no-pager   # What it is doing
+journalctl -u omarchy-controller -f                 # Follow it
+systemctl list-timers omarchy-controller.timer      # Is it ticking
+```
 
-- `bin/build` works from a bare clone: with no local published tree it
-  plans against and resolves from `https://pkgs.omarchy.org/<mirror>/<arch>`.
-- Droplet create → runner registered: ~70 s. omarchy-fish PR job: 2 min
-  including the builder image build. Droplet powers off after the job.
-- linux-omarchy on a c-32 droplet: 30 min wall clock for the build job
-  (23:39 → 00:09), 254 MB artifact. Cold start ~90 s before the job began.
-- A PR whose PKGBUILD fails to build turns the required check red and GitHub
-  refuses the merge (`mergeStateStatus=BLOCKED`, `gh pr merge` refuses
-  without `--admin`).
-- Controller: one queued job + one busy droplet ⇒ creates exactly one more;
-  reaps powered-off droplets on the next tick.
+| Log line | Meaning |
+|---|---|
+| `creating <name> (<size> in <region>)` | A queued job is getting a droplet |
+| `<size> in <region> refused: <message>` | DigitalOcean refused; the next region or size is tried |
+| `no size in '<sizes>' can be created in any region` | Every create was refused. Read the `refused:` lines above it for why: out of stock (add a size to `SIZES`), or the account's droplet limit |
+| `at cap (<live>/<max>, <busy> busy) with <queued> queued` | `MAX_DROPLETS` is reached. Raise it if the queue is long |
+| `deleting droplet <id> (status=<status> age=<n>m)` | Reaping a finished, old or stuck droplet |
 
-## Not done (required before this touches the real repo)
+Check the pool from anywhere:
 
-- Tooling from base: check out master's `bin/ helpers/ build/` and overlay
-  only the PR's `pkgbuilds/<name>`; today a PR can edit the build script
-  and it runs on the droplet. The vouch gate limits who can do that, not
-  what they can do.
-- DigitalOcean cloud firewall on the `omarchy-builder` tag: no inbound, no
-  egress to private ranges or the metadata address.
-- A fine-grained GitHub token for the real repository (the one on the
-  controller box is scoped to the fork), and the publish environment's
-  secrets set there.
-- Disable the host's auto-release timers for any channel CI publishes to,
-  so two writers never touch one database.
+```bash
+gh api repos/omacom/omarchy-pkgs/actions/runners --jq \
+  '"online \([.runners[]|select(.status=="online")]|length), busy \([.runners[]|select(.busy)]|length)"'
+```
 
-## Done since the spike README was first written
+Jobs queued with no runner online for several minutes means the controller is
+not creating droplets: read its journal. See what is waiting:
 
-- Controller as a systemd timer on its own droplet, plain curl, self-test.
-- Build once against edge; one artifact per package per architecture,
-  published into every channel it belongs to (fast ring: all three at
-  once). arch=any builds once for every architecture database.
-- Publish is incremental and immutable: pull the channel db, refuse
-  different bytes under an existing name, accept identical bytes, upload
-  packages then signatures then the db.
-- aarch64 under QEMU with credential-preserving binfmt. PR builds now run
-  aarch64 natively on `ubuntu-24.04-arm` (QEMU was up to ~15x slower). When a
-  merged aarch64 tree has no artifact, publish.yml rebuilds it there too, in its
-  own job, and signs and uploads it on the droplet like a PR artifact.
-- Vouch gate: collaborators, `.github/VOUCHED.td`, or the `build-approved`
-  label; denounced authors cannot be overridden by the label.
-- Tests run on PRs only; `result`, `self-tests`, `build-isolation` are the
-  required checks with strict up-to-date branches.
+```bash
+gh run list -R omacom/omarchy-pkgs --workflow build-pr.yml --status queued
+```
 
-## Cleanup
+Only x86_64 jobs use this pool, plus chromium's aarch64 build, which
+cross-compiles on the large droplets. Any other queued aarch64 job is
+waiting on GitHub's or Namespace's runners.
 
-    doctl compute droplet list --tag-name omarchy-builder
-    doctl compute droplet delete -f <id>
+### Change settings
+
+Edit `/etc/omarchy-controller.env` on the box. The next tick reads it.
+
+| Setting | Default in `controller-box/controller.env.example` | |
+|---|---|---|
+| `MAX_DROPLETS` | 6 | Ordinary builders alive at once. The DigitalOcean account's droplet limit also applies |
+| `SIZES` | `g5-32vcpu-64gb-50gb g5-32vcpu-128gb-50gb` | Tried in order |
+| `LARGE_SIZES` | `g5-64vcpu-128gb-80gb` | Sizes for jobs labelled `omarchy-builder-large`, tried in order |
+| `MAX_LARGE_DROPLETS` | 1 | Large builders alive at once, apart from `MAX_DROPLETS` |
+| `REGIONS` | empty | Regions to try first; empty means any |
+| `MAX_AGE_MINUTES` | 265 | Delete a droplet older than this. Must exceed the longest builder job `timeout-minutes` plus `MAX_BOOT_MINUTES` and teardown headroom; on existing controller boxes seeded with `200` in `/etc/omarchy-controller.env`, raise it to `265` first or remove the line after the controller pulls the new default |
+| `MAX_BOOT_MINUTES` | 10 | Delete a droplet still provisioning after this |
+| `DO_SSH_KEYS` | Ryan, DHH and Emir's account key IDs (overridden when `DO_SSH_KEYS` is passed to `create.sh`) | Attached to every builder. Without one, DigitalOcean emails a root password per builder |
+
+### Change the controller
+
+Merge the change to `master`. The unit pulls `/opt/omarchy-pkgs` before every
+tick, so a script change is live within a minute. The unit and timer files are
+copies made when the box was created, so a changed or new one does nothing
+until it is installed. After merging one, on the box:
+
+```bash
+cd /opt/omarchy-pkgs/ci/controller-box
+cp *.service *.timer /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable *.timer
+systemctl restart *.timer
+```
+
+The globs take every unit, so a new one cannot be left out. They never remove
+one: a unit deleted or renamed in the repository keeps running until it is
+disabled and removed from `/etc/systemd/system` by hand. To see which installed
+copies have drifted from the checkout:
+
+```bash
+cd /opt/omarchy-pkgs/ci/controller-box
+for unit in *.service *.timer; do cmp -s "$unit" "/etc/systemd/system/$unit" || echo "$unit"; done
+```
+
+`tests/controller.sh` exercises every controller decision against canned API
+responses. Run it before merging a change.
+
+### Scheduled workflows
+
+The box also keeps the repo's clock. GitHub's `on: schedule` started these
+workflows 3 to 7 hours late and fired an hourly one about once every four
+hours, so they have no cron. A systemd timer per schedule runs
+`ci/dispatch.sh <name>`, which starts the workflow with `workflow_dispatch`
+on `master`.
+
+| Timer | UTC | Starts |
+|---|---|---|
+| `omarchy-dispatch-sync-five-minute` | every five minutes | `sync-upstream.yml`, `cadence=five-minute` |
+| `omarchy-dispatch-sync-hourly` | every hour at :35 | `sync-upstream.yml`, `cadence=hourly` |
+| `omarchy-dispatch-sync-six-hourly` | 00:20, 06:20, 12:20, 18:20 | `sync-upstream.yml`, `cadence=six-hourly` |
+| `omarchy-dispatch-sync-rebuilds` | every hour at :50 | `sync-rebuilds.yml` |
+| `omarchy-dispatch-builder-images` | 04:23 | `builder-images.yml` |
+| `omarchy-rebuilds-on-mirror-sync` | every five minutes from :02 | `sync-rebuilds.yml`, when the edge mirror's `lastsync` moved (`dispatch-on-mirror-sync.sh`) |
+
+```bash
+systemctl list-timers 'omarchy-*'                           # Next and last run
+journalctl -u 'omarchy-dispatch@*' -n 20 --no-pager         # Recent dispatches
+journalctl -u omarchy-rebuilds-on-mirror-sync -n 20 --no-pager  # Mirror-sync dispatches
+systemctl start omarchy-dispatch@sync-hourly                # Dispatch one now
+```
+
+A failed dispatch leaves the unit failed (`systemctl --failed`) with
+GitHub's response in its journal. A 403 means `GITHUB_TOKEN` lost Actions
+write.
+
+To add or move a schedule, add its name to the `case` in `dispatch.sh` and a
+timer to `controller-box/`, then install it as in *Change the controller*.
+
+### Reach a builder
+
+Operators can SSH to a builder as root while it lives. It powers off after its
+one job.
+
+### Clean up by hand
+
+The controller reaps on its own. To do it manually, delete droplets tagged
+`omarchy-builder` in the DigitalOcean account.
+
+## Stand up a controller
+
+```bash
+DIGITALOCEAN_TOKEN=<account that pays for builders> GITHUB_TOKEN=<fine-grained PAT> \
+  DO_SSH_KEYS='[<account ssh key id>]' REPO=omacom/omarchy-pkgs ci/controller-box/create.sh
+```
+
+- The GitHub PAT is fine-grained and scoped to this repository: Actions read
+  and write (to dispatch the scheduled workflows), Administration read and
+  write (for runner JIT configurations and removing unused runners).
+- The DigitalOcean token is written into the box's env file, so it is the
+  account that pays. It needs ssh_key:read to attach `DO_SSH_KEYS`; without
+  it every create is refused with 403.
+- `DO_SSH_KEYS` is required (unless it is unset and `SSH_KEYS` is set) and
+  must be a non-empty JSON array of positive integer SSH key IDs or literal
+  colon-separated MD5 fingerprints registered with the DigitalOcean account
+  (list them with `doctl compute ssh-key list`). By default it attaches to
+  both the controller droplet (granting root SSH access) and every builder
+  via `/etc/omarchy-controller.env`. To use a separate key list for the
+  controller droplet, pass `SSH_KEYS` alongside `DO_SSH_KEYS`; if
+  `DO_SSH_KEYS` is unset, `SSH_KEYS` sets only the controller droplet keys
+  and keeps the example `DO_SSH_KEYS` defaults in `/etc/omarchy-controller.env`.
+  An exported empty `DO_SSH_KEYS=` or `SSH_KEYS=` still counts as set and
+  fails validation.
+- `ADMIN_GITHUB_USERS` names whose GitHub SSH keys get root on the box and
+  the builders. Set it; the default is a fixed list in `create.sh`. Every
+  listed user must have at least one GitHub SSH key.
+- The script refuses to create a second controller.
