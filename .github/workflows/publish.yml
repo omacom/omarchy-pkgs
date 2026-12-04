@@ -759,3 +759,258 @@ jobs:
           echo "changes result: $CHANGES_RESULT, publish result: $PUBLISH_RESULT"
           [[ "$CHANGES_RESULT" == "success" ]]
           [[ "$PUBLISH_RESULT" == "success" || "$PUBLISH_RESULT" == "skipped" ]]
+
+  # Prepares shadow edge databases without any environment or OIDC token so
+  # package metadata parsing (repo-add) stays outside the release identity.
+  database:
+    needs: [changes, rebuild, publish]
+    if: ${{ github.event_name == 'push' && !cancelled() && needs.changes.result == 'success' && (needs.rebuild.result == 'success' || needs.rebuild.result == 'skipped') && (needs.publish.result == 'success' || needs.publish.result == 'skipped') }}
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      need_x86_64: ${{ steps.prep.outputs.need_x86_64 }}
+      need_aarch64: ${{ steps.prep.outputs.need_aarch64 }}
+      db_id_x86_64: ${{ steps.db_x86_64.outputs.artifact-id }}
+      db_id_aarch64: ${{ steps.db_aarch64.outputs.artifact-id }}
+      uploaded: ${{ steps.upload_prep.outcome == 'success' && 'true' || 'false' }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Prepare shadow edge databases
+        id: prep
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE_SHA: ${{ github.event.before }}
+          SHADOW_REPO_URL: https://pkgs-shadow.prod.omarchy.org
+          LIVE_REPO_URL: https://pkgs.omarchy.org
+          ARCH_IMAGE: ghcr.io/archlinux/archlinux@sha256:57c98d373b13de23757dd5e91e935418232b9c5e8a71617d4a28209827515489
+        run: |
+          set -euo pipefail
+          for arch in x86_64 aarch64; do
+            bin/shadow-release prepare \
+              --channel edge \
+              --arch "$arch" \
+              --repo-url "$SHADOW_REPO_URL" \
+              --live-url "$LIVE_REPO_URL" \
+              --repo "$GITHUB_REPOSITORY" \
+              --sha "$GITHUB_SHA" \
+              --before-sha "$BEFORE_SHA" \
+              --run-id "$GITHUB_RUN_ID" \
+              --arch-image "$ARCH_IMAGE" \
+              --out "$RUNNER_TEMP/shadow-prep/$arch"
+          done
+
+      - name: Upload x86_64 shadow database
+        id: db_x86_64
+        if: ${{ steps.prep.outputs.need_x86_64 == 'true' }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: database-edge-x86_64
+          path: ${{ runner.temp }}/shadow-prep/x86_64/db
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload aarch64 shadow database
+        id: db_aarch64
+        if: ${{ steps.prep.outputs.need_aarch64 == 'true' }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: database-edge-aarch64
+          path: ${{ runner.temp }}/shadow-prep/aarch64/db
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload shadow release requests
+        id: upload_prep
+        if: ${{ steps.prep.outputs.need_x86_64 == 'true' || steps.prep.outputs.need_aarch64 == 'true' }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: shadow-prep
+          path: |
+            ${{ runner.temp }}/shadow-prep/*/request.json
+            ${{ runner.temp }}/shadow-prep/*/sources.json
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 1
+
+  # Requests shadow signatures over the signing tailnet using GitHub OIDC.
+  # Restores no cache, parses no package files, and never fails the workflow.
+  release:
+    needs: [database]
+    if: ${{ github.event_name == 'push' && !cancelled() && needs.database.outputs.uploaded == 'true' }}
+    continue-on-error: true
+    environment: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    outputs:
+      signed_x86_64: ${{ steps.sign_x86_64.outputs.signed_x86_64 }}
+      signed_aarch64: ${{ steps.sign_aarch64.outputs.signed_aarch64 }}
+      uploaded: ${{ steps.upload_release.outcome == 'success' && 'true' || 'false' }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download shadow release requests
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: shadow-prep
+          path: ${{ runner.temp }}/shadow-prep
+
+      - name: Join signing tailnet
+        uses: tailscale/github-action@v4.4.0
+        with:
+          oauth-client-id: TQ9AchfCW911CNTRL-kKfcLHEQ7i11CNTRL
+          audience: api.tailscale.com/TQ9AchfCW911CNTRL-kKfcLHEQ7i11CNTRL
+          tags: tag:omarchy-release
+          use-cache: false
+          version: 1.106.3
+          sha256sum: ac5448a454988d2463aca4676ba90a930d4c810169c1fd691c20c046692435e2
+
+      - name: Request x86_64 shadow signature
+        id: sign_x86_64
+        if: ${{ needs.database.outputs.need_x86_64 == 'true' }}
+        continue-on-error: true
+        env:
+          SIGNER_URL: http://omarchy-signer.tail18baf5.ts.net/v1/release
+          DB_ID: ${{ needs.database.outputs.db_id_x86_64 }}
+        run: |
+          set -euo pipefail
+          bin/shadow-release sign \
+            --signer-url "$SIGNER_URL" \
+            --request "$RUNNER_TEMP/shadow-prep/x86_64/request.json" \
+            --database-artifact-id "$DB_ID" \
+            --out "$RUNNER_TEMP/shadow-release/x86_64"
+
+      - name: Request aarch64 shadow signature
+        id: sign_aarch64
+        if: ${{ needs.database.outputs.need_aarch64 == 'true' }}
+        continue-on-error: true
+        env:
+          SIGNER_URL: http://omarchy-signer.tail18baf5.ts.net/v1/release
+          DB_ID: ${{ needs.database.outputs.db_id_aarch64 }}
+        run: |
+          set -euo pipefail
+          bin/shadow-release sign \
+            --signer-url "$SIGNER_URL" \
+            --request "$RUNNER_TEMP/shadow-prep/aarch64/request.json" \
+            --database-artifact-id "$DB_ID" \
+            --out "$RUNNER_TEMP/shadow-release/aarch64"
+
+      - name: Upload signed shadow release
+        id: upload_release
+        if: ${{ !cancelled() && (steps.sign_x86_64.outputs.signed_x86_64 == 'true' || steps.sign_aarch64.outputs.signed_aarch64 == 'true') }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: shadow-release
+          path: ${{ runner.temp }}/shadow-release
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Check shadow signing outcomes
+        if: ${{ !cancelled() }}
+        env:
+          X86_OUTCOME: ${{ steps.sign_x86_64.outcome }}
+          ARM_OUTCOME: ${{ steps.sign_aarch64.outcome }}
+        run: |
+          set -euo pipefail
+          [[ "$X86_OUTCOME" != "failure" && "$ARM_OUTCOME" != "failure" ]]
+
+  # Delivers signed shadow releases to the shadow repository bucket using
+  # GitHub OIDC alone (no stored credentials, no tailnet access).
+  courier:
+    needs: [release]
+    if: ${{ github.event_name == 'push' && !cancelled() && needs.release.outputs.uploaded == 'true' }}
+    continue-on-error: true
+    environment: deliver
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download signed shadow release
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: shadow-release
+          path: ${{ runner.temp }}/shadow-release
+
+      - name: Download x86_64 shadow database
+        if: ${{ needs.release.outputs.signed_x86_64 == 'true' }}
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: database-edge-x86_64
+          path: ${{ runner.temp }}/shadow-db/x86_64
+
+      - name: Download aarch64 shadow database
+        if: ${{ needs.release.outputs.signed_aarch64 == 'true' }}
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: database-edge-aarch64
+          path: ${{ runner.temp }}/shadow-db/aarch64
+
+      - name: Deliver x86_64 shadow release
+        if: ${{ needs.release.outputs.signed_x86_64 == 'true' }}
+        continue-on-error: true
+        id: deliver_x86_64
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INTAKE_URL: https://pkgs-intake.prod.omarchy.org
+          PUBLISH_URL: https://pkgs-publish.prod.omarchy.org
+          LIVE_REPO_URL: https://pkgs.omarchy.org
+        run: |
+          set -euo pipefail
+          bin/shadow-release deliver \
+            --intake-url "$INTAKE_URL" \
+            --publish-url "$PUBLISH_URL" \
+            --live-url "$LIVE_REPO_URL" \
+            --repo "$GITHUB_REPOSITORY" \
+            --release-dir "$RUNNER_TEMP/shadow-release/x86_64" \
+            --db-dir "$RUNNER_TEMP/shadow-db/x86_64"
+
+      - name: Deliver aarch64 shadow release
+        if: ${{ needs.release.outputs.signed_aarch64 == 'true' }}
+        continue-on-error: true
+        id: deliver_aarch64
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INTAKE_URL: https://pkgs-intake.prod.omarchy.org
+          PUBLISH_URL: https://pkgs-publish.prod.omarchy.org
+          LIVE_REPO_URL: https://pkgs.omarchy.org
+        run: |
+          set -euo pipefail
+          bin/shadow-release deliver \
+            --intake-url "$INTAKE_URL" \
+            --publish-url "$PUBLISH_URL" \
+            --live-url "$LIVE_REPO_URL" \
+            --repo "$GITHUB_REPOSITORY" \
+            --release-dir "$RUNNER_TEMP/shadow-release/aarch64" \
+            --db-dir "$RUNNER_TEMP/shadow-db/aarch64"
+
+      - name: Check shadow delivery outcomes
+        if: ${{ !cancelled() }}
+        env:
+          X86_OUTCOME: ${{ steps.deliver_x86_64.outcome }}
+          ARM_OUTCOME: ${{ steps.deliver_aarch64.outcome }}
+        run: |
+          set -euo pipefail
+          [[ "$X86_OUTCOME" != "failure" && "$ARM_OUTCOME" != "failure" ]]

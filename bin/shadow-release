@@ -1,0 +1,870 @@
+#!/usr/bin/env python3
+"""Prepare, sign, and deliver shadow edge releases."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import concurrent.futures
+import hashlib
+import io
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+EPOCH_COLON = "%3A"
+DB_NAME = "omarchy.db.tar.zst"
+FILES_NAME = "omarchy.files.tar.zst"
+DEFAULT_PART_SIZE = 64 * 1024 * 1024
+BUILD_PR_WORKFLOW = ".github/workflows/build-pr.yml"
+ZERO_SHA = "0" * 40
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(NoRedirect())
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path: Path) -> tuple[str, int]:
+    h = hashlib.sha256()
+    size = 0
+    with path.open("rb") as fh:
+        while chunk := fh.read(1024 * 1024):
+            h.update(chunk)
+            size += len(chunk)
+    return h.hexdigest(), size
+
+
+def http_request(
+    url: str,
+    *,
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+    data: bytes | None = None,
+    timeout: float = 120.0,
+    follow_redirects: bool = True,
+) -> tuple[int, dict[str, str], bytes]:
+    req_headers = dict(headers or {})
+    if data is not None and not any(k.lower() == "content-length" for k in req_headers):
+        req_headers["Content-Length"] = str(len(data))
+    req = urllib.request.Request(url, data=data, method=method, headers=req_headers)
+    opener = urllib.request.urlopen if follow_redirects else _NO_REDIRECT_OPENER.open
+    try:
+        with opener(req, timeout=timeout) as resp:
+            hdrs = {k.lower(): v for k, v in resp.headers.items()}
+            return resp.status, hdrs, resp.read()
+    except urllib.error.HTTPError as exc:
+        try:
+            hdrs = {k.lower(): v for k, v in exc.headers.items()}
+            body = exc.read()
+            return exc.code, hdrs, body
+        finally:
+            exc.close()
+
+
+def github_get_json(api_base: str, path: str, token: str) -> Any:
+    url = f"{api_base.rstrip('/')}/{path.lstrip('/')}"
+    status, _, body = http_request(
+        url,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "omarchy-shadow-release",
+        },
+        timeout=60.0,
+    )
+    if status != 200:
+        raise RuntimeError(f"GitHub API {path} returned HTTP {status}: {body.decode('utf-8', 'replace')[:300]}")
+    return json.loads(body)
+
+
+def github_artifact_download_url(api_base: str, repo: str, artifact_id: int, token: str) -> str:
+    url = f"{api_base.rstrip('/')}/repos/{repo}/actions/artifacts/{artifact_id}/zip"
+    status, hdrs, body = http_request(
+        url,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "omarchy-shadow-release",
+        },
+        timeout=60.0,
+        follow_redirects=False,
+    )
+    if status in (301, 302, 303, 307, 308) and "location" in hdrs:
+        return hdrs["location"]
+    raise RuntimeError(
+        f"GitHub artifact {artifact_id} redirect failed (HTTP {status}): {body.decode('utf-8', 'replace')[:300]}"
+    )
+
+
+def download_url_to_file(
+    url: str,
+    dest: Path,
+    expected_sha256: str | None = None,
+    expected_size: int | None = None,
+) -> tuple[str, int]:
+    req = urllib.request.Request(url, headers={"User-Agent": "omarchy-shadow-release"})
+    h = hashlib.sha256()
+    size = 0
+    tmp = dest.with_suffix(dest.suffix + ".tmp")
+    try:
+        with urllib.request.urlopen(req, timeout=300.0) as resp, tmp.open("wb") as out:
+            while chunk := resp.read(1024 * 1024):
+                h.update(chunk)
+                out.write(chunk)
+                size += len(chunk)
+        digest = h.hexdigest()
+        if expected_size is not None and size != expected_size:
+            raise RuntimeError(f"{dest.name}: read {size} bytes, expected {expected_size}")
+        if expected_sha256 is not None and digest != expected_sha256:
+            raise RuntimeError(f"{dest.name}: sha256 {digest}, expected {expected_sha256}")
+        os.replace(tmp, dest)
+        return digest, size
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def fetch_oidc_token(audience: str) -> str:
+    req_url = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL", "")
+    req_token = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "")
+    if not req_url or not req_token:
+        raise RuntimeError("ACTIONS_ID_TOKEN_REQUEST_URL and ACTIONS_ID_TOKEN_REQUEST_TOKEN are required")
+    sep = "&" if "?" in req_url else "?"
+    url = f"{req_url}{sep}audience={urllib.parse.quote(audience, safe='')}"
+    status, _, body = http_request(
+        url,
+        headers={"Authorization": f"Bearer {req_token}", "Accept": "application/json"},
+        timeout=30.0,
+    )
+    if status != 200:
+        raise RuntimeError(f"OIDC token request for {audience!r} returned HTTP {status}: {body.decode('utf-8', 'replace')[:300]}")
+    tok = json.loads(body).get("value", "")
+    if not tok:
+        raise RuntimeError(f"OIDC token response for {audience!r} has no value")
+    return tok
+
+
+def git_output(repo_dir: Path, *args: str) -> bytes:
+    proc = subprocess.run(["git", "-C", str(repo_dir), *args], capture_output=True, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)} failed: {proc.stderr.decode('utf-8', 'replace').strip()}")
+    return proc.stdout
+
+
+def load_owners_at(repo_dir: Path, sha: str) -> dict[str, dict[str, Any]]:
+    raw = json.loads(git_output(repo_dir, "show", f"{sha}:release/owners.json"))
+    return {entry["dir"]: entry for entry in raw["dirs"]}
+
+
+def pkgbuild_trees_at(repo_dir: Path, sha: str) -> dict[str, str]:
+    out = git_output(repo_dir, "ls-tree", sha, "pkgbuilds/").decode("utf-8")
+    trees: dict[str, str] = {}
+    for line in out.splitlines():
+        if not line:
+            continue
+        meta, path = line.split("\t", 1)
+        parts = meta.split()
+        if len(parts) == 3 and parts[1] == "tree" and path.startswith("pkgbuilds/"):
+            trees[path[len("pkgbuilds/"):]] = parts[2]
+    return trees
+
+
+def released_trees(owners: dict[str, dict[str, Any]], arch: str, trees: dict[str, str]) -> dict[str, str]:
+    return {d: t for d, t in trees.items() if d in owners and arch in owners[d].get("arches", [])}
+
+
+def owner_of_pkgname(owners: dict[str, dict[str, Any]], pkgname: str, arch: str) -> str:
+    for d, info in owners.items():
+        if arch not in info.get("arches", []):
+            continue
+        if pkgname in info.get("names", []) or pkgname == f"{info['pkgbase']}-debug":
+            return d
+    return ""
+
+
+def strip_pgpsig(desc_bytes: bytes) -> bytes:
+    text = desc_bytes.decode("utf-8")
+    if not text.endswith("\n\n"):
+        raise ValueError("desc does not end with blank line")
+    blocks = text[:-2].split("\n\n")
+    kept = [b for b in blocks if not b.startswith("%PGPSIG%\n")]
+    return ("\n\n".join(kept) + "\n\n").encode("utf-8")
+
+
+def parse_desc_name(desc_bytes: bytes) -> str:
+    lines = desc_bytes.decode("utf-8").splitlines()
+    for i, line in enumerate(lines):
+        if line == "%NAME%" and i + 1 < len(lines):
+            return lines[i + 1].strip()
+    raise ValueError("desc has no %NAME%")
+
+
+def filter_live_database(
+    live_db_zst: Path,
+    live_files_zst: Path,
+    owners: dict[str, dict[str, Any]],
+    adopt_dirs: set[str],
+    arch: str,
+    db_extract_dir: Path,
+    files_extract_dir: Path,
+) -> int:
+    """Extract owned adopted entries from live edge databases, stripping %PGPSIG%."""
+    db_raw = subprocess.check_output(["zstd", "-d", "-q", "-c", str(live_db_zst)])
+    files_raw = subprocess.check_output(["zstd", "-d", "-q", "-c", str(live_files_zst)])
+
+    kept_entries: dict[str, bytes] = {}
+    with tarfile.open(fileobj=io.BytesIO(db_raw), mode="r:") as tf:
+        for member in tf.getmembers():
+            if not member.isfile() or not member.name.endswith("/desc"):
+                continue
+            entry_dir = member.name.split("/", 1)[0]
+            data = tf.extractfile(member).read()
+            pkgname = parse_desc_name(data)
+            owner = owner_of_pkgname(owners, pkgname, arch)
+            if owner not in adopt_dirs:
+                continue
+            kept_entries[entry_dir] = strip_pgpsig(data)
+
+    db_extract_dir.mkdir(parents=True, exist_ok=True)
+    files_extract_dir.mkdir(parents=True, exist_ok=True)
+    for entry_dir, desc in sorted(kept_entries.items()):
+        d_dir = db_extract_dir / entry_dir
+        d_dir.mkdir(parents=True, exist_ok=True)
+        (d_dir / "desc").write_bytes(desc)
+
+        f_dir = files_extract_dir / entry_dir
+        f_dir.mkdir(parents=True, exist_ok=True)
+        (f_dir / "desc").write_bytes(desc)
+
+    seen_files: set[str] = set()
+    with tarfile.open(fileobj=io.BytesIO(files_raw), mode="r:") as tf:
+        for member in tf.getmembers():
+            if not member.isfile() or not member.name.endswith("/files"):
+                continue
+            entry_dir = member.name.split("/", 1)[0]
+            if entry_dir not in kept_entries:
+                continue
+            (files_extract_dir / entry_dir / "files").write_bytes(tf.extractfile(member).read())
+            seen_files.add(entry_dir)
+
+    missing_files = sorted(set(kept_entries) - seen_files)
+    if missing_files:
+        raise RuntimeError(f"live files database missing entries: {', '.join(missing_files[:5])}")
+    return len(kept_entries)
+
+
+def run_arch_tool(work_dir: Path, script: str, arch_image: str | None) -> None:
+    if arch_image:
+        cmd = [
+            "docker",
+            "run",
+            "--rm",
+            "--user",
+            f"{os.getuid()}:{os.getgid()}",
+            "-v",
+            f"{work_dir.resolve()}:/work",
+            "-w",
+            "/work",
+            arch_image,
+            "bash",
+            "-euo",
+            "pipefail",
+            "-c",
+            script,
+        ]
+    else:
+        cmd = ["bash", "-euo", "pipefail", "-c", script]
+    proc = subprocess.run(cmd, cwd=work_dir if not arch_image else None, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"arch database tool failed (rc={proc.returncode}):\n{proc.stdout}\n{proc.stderr}")
+
+
+def _find_named_index(
+    api_base: str,
+    repo: str,
+    token: str,
+    run_id: int,
+    sha: str,
+    name: str,
+    repo_dir: Path,
+) -> dict[str, Any] | None:
+    res = github_get_json(api_base, f"/repos/{repo}/actions/runs/{run_id}/artifacts?name={urllib.parse.quote(name)}&per_page=10", token)
+    for art in res.get("artifacts", []):
+        if art.get("name") == name and not art.get("expired"):
+            return art
+
+    res = github_get_json(api_base, f"/repos/{repo}/actions/artifacts?name={urllib.parse.quote(name)}&per_page=100", token)
+    arts = [a for a in res.get("artifacts", []) if a.get("name") == name and not a.get("expired")]
+    arts.sort(key=lambda a: a.get("created_at", ""), reverse=True)
+    for art in arts:
+        wrun_id = (art.get("workflow_run") or {}).get("id")
+        if not wrun_id:
+            continue
+        run_info = github_get_json(api_base, f"/repos/{repo}/actions/runs/{wrun_id}", token)
+        if run_info.get("path") != BUILD_PR_WORKFLOW or run_info.get("event") != "pull_request":
+            continue
+        if run_info.get("status") != "completed" or run_info.get("conclusion") != "success":
+            continue
+        head_sha = run_info.get("head_sha", "")
+        head_branch = run_info.get("head_branch", "")
+        head_repo = run_info.get("head_repository") or {}
+        head_owner = (head_repo.get("owner") or {}).get("login", "")
+        head_repo_id = head_repo.get("id", 0)
+        if not (head_sha and head_branch and head_owner and head_repo_id):
+            continue
+        pulls = github_get_json(
+            api_base,
+            f"/repos/{repo}/pulls?state=all&head={urllib.parse.quote(f'{head_owner}:{head_branch}')}&per_page=100",
+            token,
+        )
+        matched = None
+        all_master = True
+        for pr in pulls:
+            if (pr.get("base") or {}).get("ref") != "master":
+                all_master = False
+                break
+            if (
+                pr.get("merged_at")
+                and (pr.get("head") or {}).get("sha") == head_sha
+                and ((pr.get("head") or {}).get("repo") or {}).get("id") == head_repo_id
+            ):
+                matched = pr
+        if not all_master or not matched:
+            continue
+        merge_sha = matched.get("merge_commit_sha", "")
+        if not merge_sha:
+            continue
+        anc = subprocess.run(["git", "-C", str(repo_dir), "merge-base", "--is-ancestor", merge_sha, sha], check=False)
+        if anc.returncode == 0:
+            return art
+    return None
+
+
+def find_index_artifact(
+    api_base: str,
+    repo: str,
+    token: str,
+    run_id: int,
+    sha: str,
+    pkg_dir: str,
+    arch: str,
+    tree: str,
+    repo_dir: Path,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Return (artifact_meta, parsed_index) for pkg_dir, falling back to x86_64 only for arch=(any)."""
+    native_name = f"index-{pkg_dir}-{arch}-{tree}.json"
+    art = _find_named_index(api_base, repo, token, run_id, sha, native_name, repo_dir)
+    if art is not None:
+        idx_url = github_artifact_download_url(api_base, repo, int(art["id"]), token)
+        status, _, raw = http_request(idx_url, headers={"User-Agent": "omarchy-shadow-release"}, timeout=60.0)
+        if status != 200:
+            raise RuntimeError(f"index artifact {art['id']} download returned HTTP {status}")
+        return art, json.loads(raw)
+
+    if arch != "x86_64":
+        any_name = f"index-{pkg_dir}-x86_64-{tree}.json"
+        art = _find_named_index(api_base, repo, token, run_id, sha, any_name, repo_dir)
+        if art is not None:
+            idx_url = github_artifact_download_url(api_base, repo, int(art["id"]), token)
+            status, _, raw = http_request(idx_url, headers={"User-Agent": "omarchy-shadow-release"}, timeout=60.0)
+            if status != 200:
+                raise RuntimeError(f"index artifact {art['id']} download returned HTTP {status}")
+            idx_data = json.loads(raw)
+            pkgs = idx_data.get("packages") or []
+            if pkgs and all(p.get("file", "").endswith("-any.pkg.tar.zst") for p in pkgs):
+                return art, idx_data
+
+    raise RuntimeError(f"no valid build index artifact found for {pkg_dir} ({arch}, tree {tree})")
+
+
+def write_github_output(path: str | None, values: dict[str, str]) -> None:
+    if not path:
+        return
+    with open(path, "a", encoding="utf-8") as fh:
+        for k, v in values.items():
+            fh.write(f"{k}={v}\n")
+
+
+def cmd_prepare(args: argparse.Namespace) -> int:
+    repo_dir = Path(args.repo_dir).resolve()
+    out_dir = Path(args.out).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    db_dir = out_dir / "db"
+    if db_dir.exists():
+        shutil.rmtree(db_dir)
+    db_dir.mkdir(parents=True)
+
+    token = os.environ.get("GH_TOKEN", "")
+    if not token:
+        raise RuntimeError("GH_TOKEN is required")
+
+    shadow_base = f"{args.repo_url.rstrip('/')}/{args.channel}/{args.arch}"
+    status, _, ptr_body = http_request(f"{shadow_base}/current.json?{time.time_ns()}", timeout=60.0)
+    prev_manifest_bytes: bytes | None = None
+    prev_sig_bytes: bytes | None = None
+    prev_manifest: dict[str, Any] | None = None
+
+    if status == 200:
+        ptr = json.loads(ptr_body)
+        want_msha = ptr["manifest_sha256"]
+        m_status, _, prev_manifest_bytes = http_request(f"{shadow_base}/manifest.json?{time.time_ns()}", timeout=60.0)
+        s_status, _, prev_sig_bytes = http_request(f"{shadow_base}/manifest.sig?{time.time_ns()}", timeout=60.0)
+        if m_status != 200 or s_status != 200:
+            raise RuntimeError(f"failed to fetch previous manifest/sig: HTTP {m_status}/{s_status}")
+        if sha256_bytes(prev_manifest_bytes) != want_msha:
+            raise RuntimeError("previous manifest.json digest does not match current.json")
+        prev_manifest = json.loads(prev_manifest_bytes)
+    elif status != 404:
+        raise RuntimeError(f"GET {shadow_base}/current.json returned HTTP {status}: {ptr_body.decode('utf-8', 'replace')[:300]}")
+
+    head_owners = load_owners_at(repo_dir, args.sha)
+    head_trees = released_trees(head_owners, args.arch, pkgbuild_trees_at(repo_dir, args.sha))
+
+    resolved_builds: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    adopt_dirs: set[str] = set()
+    if prev_manifest is None:
+        built_dir_names: set[str] = set()
+        before_sha = args.before_sha or ""
+        if before_sha and before_sha != ZERO_SHA:
+            diff = git_output(repo_dir, "diff", "--name-only", f"{before_sha}..{args.sha}", "--", "pkgbuilds").decode("utf-8")
+            candidates = sorted({p.split("/")[1] for p in diff.splitlines() if p.startswith("pkgbuilds/") and p.count("/") >= 2})
+            for d in candidates:
+                if d not in head_trees:
+                    continue
+                try:
+                    resolved_builds.append(
+                        find_index_artifact(args.github_api, args.repo, token, args.run_id, args.sha, d, args.arch, head_trees[d], repo_dir)
+                    )
+                    built_dir_names.add(d)
+                except RuntimeError:
+                    pass
+        adopt_dirs = set(head_trees) - built_dir_names
+        print(f"prepare {args.channel}/{args.arch}: generation 1 (built={len(built_dir_names)}, adopt={len(adopt_dirs)})")
+    else:
+        prev_sha = prev_manifest["released_sha"]
+        prev_owners = load_owners_at(repo_dir, prev_sha)
+        prev_trees = released_trees(prev_owners, args.arch, pkgbuild_trees_at(repo_dir, prev_sha))
+        changed_dirs = sorted(d for d, t in head_trees.items() if prev_trees.get(d) != t)
+        if not changed_dirs:
+            print(f"prepare {args.channel}/{args.arch}: no package directories changed since {prev_sha[:12]}")
+            write_github_output(args.github_output, {f"need_{args.arch}": "false"})
+            return 0
+        print(f"prepare {args.channel}/{args.arch}: generation {prev_manifest['generation'] + 1} (changed={changed_dirs})")
+        for d in changed_dirs:
+            resolved_builds.append(
+                find_index_artifact(args.github_api, args.repo, token, args.run_id, args.sha, d, args.arch, head_trees[d], repo_dir)
+            )
+
+    pkg_requests: list[dict[str, int]] = []
+    sources: dict[str, int] = {}
+
+    with tempfile.TemporaryDirectory(prefix="shadow-prep-", dir=out_dir) as tmp_str:
+        work = Path(tmp_str)
+        pkgs_dir = work / "pkgs"
+        pkgs_dir.mkdir()
+        built_pkg_names: list[str] = []
+
+        for idx_art, idx_data in resolved_builds:
+            idx_id = int(idx_art["id"])
+            idx_run_id = int((idx_art.get("workflow_run") or {}).get("id", args.run_id))
+            pkg_requests.append({"artifact_id": idx_id})
+
+            for entry in idx_data["packages"]:
+                fname = entry["file"]
+                art_name = fname.replace(":", EPOCH_COLON)
+                arts = github_get_json(
+                    args.github_api,
+                    f"/repos/{args.repo}/actions/runs/{idx_run_id}/artifacts?name={urllib.parse.quote(art_name)}&per_page=10",
+                    token,
+                )
+                matched = [a for a in arts.get("artifacts", []) if a.get("name") == art_name and not a.get("expired")]
+                if len(matched) != 1:
+                    raise RuntimeError(f"expected 1 artifact {art_name!r} in run {idx_run_id}, got {len(matched)}")
+                pkg_art_id = int(matched[0]["id"])
+                dl_url = github_artifact_download_url(args.github_api, args.repo, pkg_art_id, token)
+                download_url_to_file(dl_url, pkgs_dir / fname, expected_sha256=entry["sha256"], expected_size=int(entry["size"]))
+                built_pkg_names.append(fname)
+                sources[fname] = pkg_art_id
+
+        (work / "out").mkdir(exist_ok=True)
+        pack_lines: list[str] = []
+        if prev_manifest is None:
+            live_base = f"{args.live_url.rstrip('/')}/{args.channel}/{args.arch}"
+            live_db = work / "live.db.tar.zst"
+            live_files = work / "live.files.tar.zst"
+            bust = str(time.time_ns())
+            download_url_to_file(f"{live_base}/{DB_NAME}?{bust}", live_db)
+            download_url_to_file(f"{live_base}/{FILES_NAME}?{bust}", live_files)
+            kept = filter_live_database(
+                live_db,
+                live_files,
+                head_owners,
+                adopt_dirs,
+                args.arch,
+                work / "db_entries",
+                work / "files_entries",
+            )
+            print(f"prepare {args.channel}/{args.arch}: filtered {kept} adopted entries from live database")
+            prefix = "/work" if args.arch_image else str(work.resolve())
+            pack_lines.extend([
+                f'if [ -n "$(ls -A {prefix}/db_entries)" ]; then (cd {prefix}/db_entries && bsdtar --zstd -cf {prefix}/out/{DB_NAME} -- *); fi',
+                f'if [ -n "$(ls -A {prefix}/files_entries)" ]; then (cd {prefix}/files_entries && bsdtar --zstd -cf {prefix}/out/{FILES_NAME} -- *); fi',
+            ])
+        else:
+            prev_objs = {o["name"]: o for o in prev_manifest["objects"]}
+            prev_dir = db_dir / "previous"
+            prev_dir.mkdir(parents=True)
+            for name in (DB_NAME, FILES_NAME):
+                obj = prev_objs[name]
+                download_url_to_file(
+                    f"{shadow_base}/{name}?{time.time_ns()}",
+                    prev_dir / name,
+                    expected_sha256=obj["sha256"],
+                    expected_size=int(obj["size"]),
+                )
+            shutil.copy2(prev_dir / DB_NAME, work / "out" / DB_NAME)
+            shutil.copy2(prev_dir / FILES_NAME, work / "out" / FILES_NAME)
+
+        if built_pkg_names:
+            prefix = "/work" if args.arch_image else str(work.resolve())
+            quoted_pkgs = " ".join(f"{prefix}/pkgs/{shlex.quote(n)}" for n in built_pkg_names)
+            pack_lines.append(f"(cd {prefix}/out && repo-add -q {DB_NAME} {quoted_pkgs})")
+
+        if pack_lines:
+            run_arch_tool(work, "\n".join(pack_lines), args.arch_image)
+
+        for name in (DB_NAME, FILES_NAME):
+            src = work / "out" / name
+            if not src.is_file():
+                raise RuntimeError(f"missing generated {name}")
+            shutil.copy2(src, db_dir / name)
+
+    req: dict[str, Any] = {
+        "channel": args.channel,
+        "arch": args.arch,
+        "operation": "publish",
+        "packages": pkg_requests,
+        "unpublish": [],
+        "withdraw": [],
+        "database": {"artifact_id": 0},
+    }
+    if prev_manifest_bytes is not None and prev_sig_bytes is not None:
+        req["previous"] = {
+            "manifest": base64.b64encode(prev_manifest_bytes).decode("ascii"),
+            "signature": base64.b64encode(prev_sig_bytes).decode("ascii"),
+        }
+
+    (out_dir / "request.json").write_text(json.dumps(req, indent=2) + "\n", encoding="utf-8")
+    (out_dir / "sources.json").write_text(json.dumps(sources, indent=2) + "\n", encoding="utf-8")
+    write_github_output(args.github_output, {f"need_{args.arch}": "true"})
+    return 0
+
+
+def cmd_sign(args: argparse.Namespace) -> int:
+    req_path = Path(args.request)
+    req = json.loads(req_path.read_text(encoding="utf-8"))
+    req["database"]["artifact_id"] = int(args.database_artifact_id)
+    arch = req["arch"]
+
+    token = fetch_oidc_token(args.audience)
+    status, _, body = http_request(
+        args.signer_url,
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "User-Agent": "omarchy-shadow-release",
+        },
+        data=json.dumps(req).encode("utf-8"),
+        timeout=args.timeout,
+    )
+    if status == 409:
+        print(f"::notice::shadow sign {req['channel']}/{arch} superseded: {body.decode('utf-8', 'replace').strip()}")
+        write_github_output(args.github_output, {f"signed_{arch}": "false"})
+        return 0
+    if status != 200:
+        raise RuntimeError(f"signer returned HTTP {status} for {req['channel']}/{arch}: {body.decode('utf-8', 'replace')[:500]}")
+
+    resp = json.loads(body)
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    sigs_dir = out_dir / "sigs"
+    sigs_dir.mkdir(exist_ok=True)
+
+    manifest_bytes = base64.b64decode(resp["manifest"], validate=True)
+    sig_bytes = base64.b64decode(resp["signature"], validate=True)
+    (out_dir / "manifest.json").write_bytes(manifest_bytes)
+    (out_dir / "manifest.sig").write_bytes(sig_bytes)
+    (out_dir / "envelope.json").write_text(
+        json.dumps({"manifest": resp["manifest"], "signature": resp["signature"]}) + "\n",
+        encoding="utf-8",
+    )
+    for name, b64_sig in (resp.get("signatures") or {}).items():
+        if "/" in name or name in ("", ".", ".."):
+            raise RuntimeError(f"refusing signature name {name!r}")
+        (sigs_dir / name).write_bytes(base64.b64decode(b64_sig, validate=True))
+
+    src_sources = req_path.parent / "sources.json"
+    if src_sources.is_file():
+        shutil.copy2(src_sources, out_dir / "sources.json")
+    else:
+        (out_dir / "sources.json").write_text("{}\n", encoding="utf-8")
+
+    print(
+        f"signed {req['channel']}/{arch}: generation={resp['generation']} "
+        f"receipt={resp['receipt_id']} policy={resp['policy']} signatures={len(resp.get('signatures') or {})}"
+    )
+    write_github_output(args.github_output, {f"signed_{arch}": "true"})
+    return 0
+
+
+def open_source_stream(
+    obj: dict[str, Any],
+    manifest: dict[str, Any],
+    release_dir: Path,
+    db_dir: Path,
+    sources: dict[str, int],
+    *,
+    live_url: str,
+    github_api: str,
+    repo: str,
+    gh_token: str,
+):
+    name = obj["name"]
+    kind = obj["kind"]
+    if kind == "database":
+        return (db_dir / name).open("rb")
+    if kind == "signature":
+        return (release_dir / "sigs" / name).open("rb")
+    if kind == "package":
+        if name in sources:
+            dl_url = github_artifact_download_url(github_api, repo, int(sources[name]), gh_token)
+            req = urllib.request.Request(dl_url, headers={"User-Agent": "omarchy-shadow-release"})
+            return urllib.request.urlopen(req, timeout=300.0)
+        escaped = urllib.parse.quote(name, safe="")
+        url = f"{live_url.rstrip('/')}/{manifest['channel']}/{manifest['arch']}/{escaped}"
+        req = urllib.request.Request(url, headers={"User-Agent": "omarchy-shadow-release"})
+        return urllib.request.urlopen(req, timeout=300.0)
+    raise RuntimeError(f"unknown manifest object kind {kind!r} for {name!r}")
+
+
+def upload_object_to_intake(
+    intake_url: str,
+    audience: str,
+    obj: dict[str, Any],
+    stream_factory,
+) -> str:
+    digest = obj["sha256"]
+    size = int(obj["size"])
+    base = f"{intake_url.rstrip('/')}/v1/objects/{digest}/{size}"
+
+    token = fetch_oidc_token(audience)
+    status, _, body = http_request(
+        base,
+        method="POST",
+        headers={"Authorization": f"Bearer {token}", "User-Agent": "omarchy-shadow-release"},
+        timeout=60.0,
+    )
+    if status == 200:
+        return "exists"
+    if status != 201:
+        raise RuntimeError(f"intake begin {obj['name']} returned HTTP {status}: {body.decode('utf-8', 'replace')[:300]}")
+
+    info = json.loads(body)
+    upload = info["upload"]
+    upload_id = info["upload_id"]
+    part_size = int(info.get("part_size", DEFAULT_PART_SIZE))
+    expected_parts = int(info["parts"])
+    upload_url = f"{base}/{upload}"
+
+    parts: list[dict[str, Any]] = []
+    h = hashlib.sha256()
+    total = 0
+    try:
+        with stream_factory() as stream:
+            for part_num in range(1, expected_parts + 1):
+                want = part_size if part_num < expected_parts else size - (expected_parts - 1) * part_size
+                buf = bytearray()
+                while len(buf) < want:
+                    chunk = stream.read(min(1024 * 1024, want - len(buf)))
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                if len(buf) != want:
+                    raise RuntimeError(f"{obj['name']}: part {part_num} short read ({len(buf)} != {want})")
+                data = bytes(buf)
+                h.update(data)
+                total += len(data)
+                p_status, _, p_body = http_request(
+                    f"{upload_url}/{part_num}",
+                    method="PUT",
+                    headers={"upload-id": upload_id, "User-Agent": "omarchy-shadow-release"},
+                    data=data,
+                    timeout=300.0,
+                )
+                if p_status != 200:
+                    raise RuntimeError(
+                        f"intake part {part_num} for {obj['name']} returned HTTP {p_status}: "
+                        f"{p_body.decode('utf-8', 'replace')[:300]}"
+                    )
+                parts.append({"part": part_num, "etag": json.loads(p_body)["etag"]})
+            if stream.read(1):
+                raise RuntimeError(f"{obj['name']}: source stream exceeded declared {size} bytes")
+        if total != size or h.hexdigest() != digest:
+            raise RuntimeError(f"{obj['name']}: digest/size mismatch ({h.hexdigest()}/{total} != {digest}/{size})")
+        c_status, _, c_body = http_request(
+            upload_url,
+            method="POST",
+            headers={
+                "upload-id": upload_id,
+                "Content-Type": "application/json",
+                "User-Agent": "omarchy-shadow-release",
+            },
+            data=json.dumps({"parts": parts}).encode("utf-8"),
+            timeout=120.0,
+        )
+        if c_status not in (200, 201):
+            raise RuntimeError(f"intake complete {obj['name']} returned HTTP {c_status}: {c_body.decode('utf-8', 'replace')[:300]}")
+        return "uploaded"
+    except BaseException:
+        try:
+            http_request(upload_url, method="DELETE", headers={"upload-id": upload_id}, timeout=30.0)
+        except Exception:
+            pass
+        raise
+
+
+def cmd_deliver(args: argparse.Namespace) -> int:
+    release_dir = Path(args.release_dir)
+    db_dir = Path(args.db_dir)
+    manifest = json.loads((release_dir / "manifest.json").read_text(encoding="utf-8"))
+    envelope_bytes = (release_dir / "envelope.json").read_bytes()
+    sources: dict[str, int] = json.loads((release_dir / "sources.json").read_text(encoding="utf-8"))
+    gh_token = os.environ.get("GH_TOKEN", "")
+
+    def _upload_one(obj: dict[str, Any]) -> str:
+        return upload_object_to_intake(
+            args.intake_url,
+            args.intake_audience,
+            obj,
+            lambda: open_source_stream(
+                obj,
+                manifest,
+                release_dir,
+                db_dir,
+                sources,
+                live_url=args.live_url,
+                github_api=args.github_api,
+                repo=args.repo,
+                gh_token=gh_token,
+            ),
+        )
+
+    uploaded = 0
+    existed = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
+        futs = [pool.submit(_upload_one, obj) for obj in manifest["objects"]]
+        for fut in concurrent.futures.as_completed(futs):
+            if fut.result() == "uploaded":
+                uploaded += 1
+            else:
+                existed += 1
+
+    pub_token = fetch_oidc_token(args.publish_audience)
+    status, _, body = http_request(
+        f"{args.publish_url.rstrip('/')}/v1/publish",
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {pub_token}",
+            "Content-Type": "application/json",
+            "User-Agent": "omarchy-shadow-release",
+        },
+        data=envelope_bytes,
+        timeout=300.0,
+    )
+    text = body.decode("utf-8", "replace").strip()
+    if status == 409 and "stale:" in text:
+        print(f"::notice::shadow publish {manifest['channel']}/{manifest['arch']} stale: {text}")
+        return 0
+    if status != 200:
+        raise RuntimeError(f"publish returned HTTP {status}: {text[:500]}")
+    out = json.loads(body)
+    print(
+        f"delivered {manifest['channel']}/{manifest['arch']} generation {out.get('generation')} "
+        f"({out.get('status')}; intake: {uploaded} uploaded, {existed} existed)"
+    )
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Prepare, sign, and deliver shadow edge releases")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    prep = sub.add_parser("prepare")
+    prep.add_argument("--channel", default="edge")
+    prep.add_argument("--arch", required=True, choices=["x86_64", "aarch64"])
+    prep.add_argument("--repo-url", required=True)
+    prep.add_argument("--live-url", default="https://pkgs.omarchy.org")
+    prep.add_argument("--github-api", default="https://api.github.com")
+    prep.add_argument("--repo", required=True)
+    prep.add_argument("--repo-dir", default=".")
+    prep.add_argument("--sha", required=True)
+    prep.add_argument("--before-sha", default="")
+    prep.add_argument("--run-id", type=int, required=True)
+    prep.add_argument("--arch-image", default=None)
+    prep.add_argument("--github-output", default=os.environ.get("GITHUB_OUTPUT"))
+    prep.add_argument("--out", required=True)
+    prep.set_defaults(func=cmd_prepare)
+
+    sign = sub.add_parser("sign")
+    sign.add_argument("--signer-url", required=True)
+    sign.add_argument("--audience", default="omarchy-signer")
+    sign.add_argument("--request", required=True)
+    sign.add_argument("--database-artifact-id", type=int, required=True)
+    sign.add_argument("--timeout", type=float, default=1500.0)
+    sign.add_argument("--github-output", default=os.environ.get("GITHUB_OUTPUT"))
+    sign.add_argument("--out", required=True)
+    sign.set_defaults(func=cmd_sign)
+
+    deliv = sub.add_parser("deliver")
+    deliv.add_argument("--intake-url", required=True)
+    deliv.add_argument("--publish-url", required=True)
+    deliv.add_argument("--intake-audience", default="pkgs-intake")
+    deliv.add_argument("--publish-audience", default="pkgs-publish")
+    deliv.add_argument("--live-url", default="https://pkgs.omarchy.org")
+    deliv.add_argument("--github-api", default="https://api.github.com")
+    deliv.add_argument("--repo", required=True)
+    deliv.add_argument("--release-dir", required=True)
+    deliv.add_argument("--db-dir", required=True)
+    deliv.add_argument("--workers", type=int, default=6)
+    deliv.set_defaults(func=cmd_deliver)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

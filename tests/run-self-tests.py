@@ -97,6 +97,7 @@ def build_test_list():
         ("check-shadowed", ["./tests/check-shadowed.sh"], {}),
         ("workflow-helpers-sourced", ["python", "tests/workflow-helpers-sourced.py"], {}),
         ("workflow-quoting", ["python", "tests/workflow-quoting.py"], {}),
+        ("shadow-release", ["python", "tests/shadow-release.py"], {}),
         ("promote-workflow", ["python", "tests/promote-workflow.py"], {}),
         ("efi-sign-pkg", ["python", "tests/efi-sign-pkg.py"], {}),
         ("owe-package-restart", ["python", "tests/owe-package-restart.py"], {}),
