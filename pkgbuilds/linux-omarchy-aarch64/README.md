@@ -716,3 +716,11 @@ Fixes permanent GEM BO, VM, IOMMU page-table, and submitqueue leaks (plus a sche
 - `3041` (`Fixes: 92395af63a99`) destroys `VM_BIND` scheduler entities directly in `msm_submitqueue_close()` (before `msm_gem_vm_close()` destroys `vm->sched`) and in `msm_submitqueue_remove()` (marking `queue->closed` under `queue->lock`), and checks `queue->closed` in `msm_ioctl_vm_bind()` before creating a job.
 
 Root-caused via `ftrace` and a 2-thread reproducer on HP OmniBook Ultra 14 (`Adreno X2-90`, `7.3.6-20-omarchy`), compile-tested with `W=1`, and validated across 170,000+ WebGPU CTS cases with zero leaked kernel GEM BOs, zero GPU faults, and zero crashes. Drop once upstreamed and backported into the base kernel.
+
+### Adreno GMU forced off after a timestamp query (`3042`)
+
+Mesa reads `MSM_PARAM_TIMESTAMP` when it creates a screen, before its first submit. `adreno_get_param()` resumes the GPU for it without `hw_init`, so if the first submit comes later than the 66 ms autosuspend delay, the GPU suspends half-booted: on a7xx with IFPC the GMU never reaches the IFPC idle level, the idle wait runs for its full second, and every such power-down ends in `a6xx_gmu_force_off()`. About one forced power-off in 1900 was followed by a GMU cold boot that never answered its first `GX_BW_PERF_VOTE`, hanging the GPU and the session.
+
+- `3042` runs `msm_gpu_hw_init()` right after that resume, as a submit would (kgsl always boots GPU and GMU together).
+
+Tested on a Surface Pro 11 (`Adreno X1-85`, GMU firmware 4.3.17, 7.3.7) with a loop of new offscreen GL clients and runtime suspends, counting `a6xx_gmu_resume()` and `a6xx_gmu_force_off()` with the function profiler: forced power-offs after a new client went from 4 of 8 to 0 of 8, and one hour (5768 clients, 11541 GMU boots) gave 1 forced power-off and no GMU errors. Being submitted upstream; drop once merged and backported into the base kernel.

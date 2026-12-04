@@ -1,0 +1,70 @@
+From aee4162f4ca6519b6e7d9106c73cb426e7183bcc Mon Sep 17 00:00:00 2001
+From: ramonjesusmiranda-debug <252361407+ramonjesusmiranda-debug@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 19:35:14 +0000
+Subject: [PATCH] drm/msm/adreno: Initialise the GPU when MSM_PARAM_TIMESTAMP
+ resumes it
+
+Mesa asks for MSM_PARAM_TIMESTAMP when it creates a screen, before its
+first submit. adreno_get_param() resumes the GPU for that, reads the GMU
+always-on counter and lets it autosuspend again, so the GMU is booted but
+hw_init never runs. If the first submit comes more than the 66 ms
+autosuspend delay later, the GPU is suspended from that half-booted state.
+
+On a7xx with IFPC that suspend can never be graceful:
+
+- a6xx_gmu_shutdown() waits for the IFPC idle level, but with the GPU
+  never started the GMU stays in ACTIVE with GX on, so the wait always
+  runs for its full second;
+- sending PREPARE_SLUMBER in that state is rejected by the firmware
+  (error 1002);
+
+and every such power-down ends in a6xx_gmu_force_off(). On an Adreno X1-85
+(X1E80100, Microsoft Surface Pro 11, GMU firmware 4.3.17) this happened
+on almost every new GL client. About one forced power-off in 1900 was
+followed by a GMU cold boot that never answered its first
+GX_BW_PERF_VOTE ("HAL_clk_ValidateRegTimeout" in the GMU debug queue),
+hanging the GPU; the recovery path, which also forces the GMU off,
+re-hung the same way.
+
+Run hw_init right after the resume, as a submit would, so that the GMU is
+never left booted without the GPU started. The downstream kgsl driver
+does the same: it always boots the GPU together with the GMU. The cost is
+one hw_init (~0.2 ms here) when the query finds the GPU suspended.
+
+Tested on the Surface Pro 11 with a loop that starts a new offscreen GL
+client every fourth iteration and lets the GPU runtime suspend between
+iterations, counting a6xx_gmu_resume() and a6xx_gmu_force_off() with the
+function profiler:
+
+- without this patch, 4 of 8 suspends after a new client were forced;
+- with it, 0 of 8; and over one hour (5768 clients, 11541 GMU boots)
+  there was 1 forced power-off, in the first minute, and no GMU errors.
+
+The problem was found and the fix written with an AI coding assistant
+(Claude), working on the reporter's machine.
+---
+ drivers/gpu/drm/msm/adreno/adreno_gpu.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/drivers/gpu/drm/msm/adreno/adreno_gpu.c b/drivers/gpu/drm/msm/adreno/adreno_gpu.c
+index 54f3374..44c354c 100644
+--- a/drivers/gpu/drm/msm/adreno/adreno_gpu.c
++++ b/drivers/gpu/drm/msm/adreno/adreno_gpu.c
+@@ -400,6 +400,14 @@ int adreno_get_param(struct msm_gpu *gpu, struct msm_context *ctx,
+ 	case MSM_PARAM_TIMESTAMP:
+ 		if (adreno_gpu->funcs->get_timestamp) {
+ 			pm_runtime_get_sync(&gpu->pdev->dev);
++			/*
++			 * Don't leave the GPU resumed without hw_init: if it
++			 * autosuspends before the first submit, the GMU can't
++			 * reach the IFPC idle level and is forced off.
++			 */
++			mutex_lock(&gpu->lock);
++			msm_gpu_hw_init(gpu);
++			mutex_unlock(&gpu->lock);
+ 			*value = adreno_gpu->funcs->get_timestamp(gpu);
+ 			pm_runtime_put_autosuspend(&gpu->pdev->dev);
+ 
+-- 
+2.43.0
+
