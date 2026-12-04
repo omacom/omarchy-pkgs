@@ -426,6 +426,13 @@ dtc builds the tree with only the 30 duplicate unit address warnings the Purwa S
 
 No package carries either laptop's firmware, so Omarchy copies it from the laptop's Windows. The Wi-Fi needs board data linux-firmware doesn't have for HP's WCN6855 (103c:8d9a), and the sound card a topology no package ships.
 
+`2747` and `2863` are for the HP OmniBook 3 Laptop AI 16-ct0xxx (`hp,omnibook-3-16-ct0`), the Snapdragon C C1-10-100, an SC7280, whose tree is `linux-omarchy-dtbs`' `0056`. Tested on a 16-ct0 (board 8FD0).
+
+- `2747` keeps a mode on one layer mixer when the platform has a single DSPP. Since 7.0 SC7280 has 3D merge, so any mode wider than 1080 px takes two mixers, and a CTM or gamma LUT then wants two DSPPs where SC7280 has one: every commit carrying a CTM failed with -ENAVAIL, and Hyprland, which sets one on its first modeset, got no display without `AQ_NO_ATOMIC=1`. Mahadevan P's layer mixer rework (lore 20261008-lm_fixes_final-v4-0, not merged) fixes the same case; drop `2747` once it lands.
+- `2863` adds the ct0 to the QSEECOM allowlist, so it has EFI variables without `qcom_scm.qseecom=force`. SC7280's family isn't listed, as its Chromebooks have no QSEECOM. It follows `2861`, whose context is the list's first lines.
+
+Its QCC2072 Bluetooth on `uart7` works with `3003`.
+
 systemd doesn't list either laptop, so the package installs `x1p42100-hp-omnibook-3-oled.json`, 15 hardware IDs from two 14 owners' HWiNFO logs on jglathe/linux_ms_dev_kit#78, and `x1p42100-hp-omnibook-3-16.json`, 10 from the 16's SMBIOS table. Both leave out the IDs from the maker and family alone and from the family and panel, which the two sizes share, and those with the BIOS version, which systemd-stub doesn't read. The rest include each laptop's product name or board, 8EF1 for the 14 and 8EE6 for the 16. A 14 with an LCD gets the 14's OLED tree and no brightness control, as on jglathe's kernel.
 
 The package also installs `x1e84100-samsung-galaxy-book4-edge-16.json`, the five hardware IDs Antheas Kapenekakis's anatase kernel ships for the Galaxy Book4 Edge 16 with the X1E-84-100, so the image picks the tree `2590`-`2592` carry. None of them is one of the 14-inch model's IDs, including those from the maker, family and product name both sizes share.
@@ -700,3 +707,12 @@ Tested on an ASUS Zenbook A14 UX3407NA (`7.3.6-20-omarchy`) with all eight modul
 
 - `3005` lets `ov02c10` run from a 12 MHz clock with a 250 MHz link next to the 19.2 MHz and 400 MHz it insisted on (ordered after `2935`). Tested on Surface Laptop 7 15" and 13.8" at 30.00 fps; trees with 19.2 MHz behave as before.
 - `3006` limits `vd55g0` exposure to manual <= 100 lines in >= 1750-line frames while a sensor GPIO named by `st,leds` strobes an IR LED, keeping the limits in force unless the strobe is confirmed off (preserving `flash_en` on retry failure if already armed).
+
+### Adreno `drm/msm` `VM_BIND` teardown leak and UAF fixes (`3040`–`3041`)
+
+Fixes permanent GEM BO, VM, IOMMU page-table, and submitqueue leaks (plus a scheduler use-after-free) when a multi-threaded `VM_BIND` client such as Chromium's GPU process exits or closes a submitqueue while `VM_BIND` jobs are queued:
+
+- `3040` (`Fixes: 2e6a8a1fe2b2`) clears `job->bos_pinned` in `msm_vma_job_run()`, unpins any still-pinned BOs and drops `op->obj` references for unexecuted `job->vm_ops` entries in `msm_vma_job_free()`, and moves `wake_up(&vm->prealloc_throttle.wait)` before `msm_submitqueue_put(job->queue)`.
+- `3041` (`Fixes: 92395af63a99`) destroys `VM_BIND` scheduler entities directly in `msm_submitqueue_close()` (before `msm_gem_vm_close()` destroys `vm->sched`) and in `msm_submitqueue_remove()` (marking `queue->closed` under `queue->lock`), and checks `queue->closed` in `msm_ioctl_vm_bind()` before creating a job.
+
+Root-caused via `ftrace` and a 2-thread reproducer on HP OmniBook Ultra 14 (`Adreno X2-90`, `7.3.6-20-omarchy`), compile-tested with `W=1`, and validated across 170,000+ WebGPU CTS cases with zero leaked kernel GEM BOs, zero GPU faults, and zero crashes. Drop once upstreamed and backported into the base kernel.
