@@ -212,3 +212,5 @@ The speakers have no driver. The amplifiers are two SoundWire parts (Qualcomm pa
 
 `0105` enables `&iris` on `mahua-microsoft-surface-pro-12th-edition.dts` (inherited by `-lcd.dts`), pointing `firmware-name` at Microsoft's signed `qcom/glymur/microsoft/surface-pro-12th-edition/qcvss8480.mbn` (shipped by `microsoft-surface-pro-12th-edition-firmware`) and adding the EL2 `video-firmware` child node with SMMU stream ID `0x19e2` (matching `0097`, `0100`, and `0102`).
 
+`0106` adds `displayport-0-dai-link` and `displayport-1-dai-link` (`&mdss_dp0` / `&mdss_dp1` → `DISPLAY_PORT_RX_0` / `DISPLAY_PORT_RX_1`) to `x1p42100-hp-omnibook-5.dts` (omacom/omarchy#21405), matching `0082` on the Surface Pro 11 so external monitors and docks over USB-C DP Alt Mode register `DP0 Jack` and `DP1 Jack` and play audio. Verified on an HP OmniBook 5 14-he0xxx (`HP 8E33`) playing audio over USB-C DP Alt Mode (`mdss_dp0`) to an LG UltraGear+ 44.5" OLED; the OmniBook X 14-kr0 and X 16-cp0 inherit the links via `#include "x1p42100-hp-omnibook-5.dts"`.
+
