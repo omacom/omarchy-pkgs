@@ -316,6 +316,8 @@ class ShadowReleaseTests(unittest.TestCase):
                 for bad in (
                     "pkgname=foo\npkgver=1.0\npkgrel=1\nprintf -v pkgrel '%s' 2\n",
                     "pkgname=foo\npkgver=1.0\npkgrel=1\n_x=${pkgrel:=2}\n",
+                    "pkgname=foo\npkgver=1.0\npkgrel=1\n_x=${pkgname:pkgrel++:1}\n",
+                    "pkgname=foo\npkgver=1.0\npkgrel=1\n_x=([pkgrel=2]=1)\n",
                     "pkgname=foo\npkgver=1.0\npkgrel=1\npackage_foo() {\n  pkgrel=2\n}\n",
                 ):
                     self.assertIsNone(MOD.static_pkgbuild_version(bad))
