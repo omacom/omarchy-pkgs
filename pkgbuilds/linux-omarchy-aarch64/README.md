@@ -716,3 +716,14 @@ Fixes permanent GEM BO, VM, IOMMU page-table, and submitqueue leaks (plus a sche
 - `3041` (`Fixes: 92395af63a99`) destroys `VM_BIND` scheduler entities directly in `msm_submitqueue_close()` (before `msm_gem_vm_close()` destroys `vm->sched`) and in `msm_submitqueue_remove()` (marking `queue->closed` under `queue->lock`), and checks `queue->closed` in `msm_ioctl_vm_bind()` before creating a job.
 
 Root-caused via `ftrace` and a 2-thread reproducer on HP OmniBook Ultra 14 (`Adreno X2-90`, `7.3.6-20-omarchy`), compile-tested with `W=1`, and validated across 170,000+ WebGPU CTS cases with zero leaked kernel GEM BOs, zero GPU faults, and zero crashes. Drop once upstreamed and backported into the base kernel.
+
+### `arm64` UEFI Secure Boot lockdown and keyring hardening (`1120`–`1121`)
+
+Brings `linux-omarchy-aarch64` (`7.3.6-30`) to parity with `linux-omarchy`'s Secure Boot kernel hardening (`#4344`) so UEFI Secure Boot enforces kernel integrity lockdown even if `lockdown=integrity` is omitted from an unsigned Type 1 boot entry:
+
+- `1120` (Fedora `kernel-ark` `c0e32bd42dd6`): caches `efi_get_secureboot()` in the EFI stub and passes the result to the kernel proper in `/chosen/secure-boot-mode` (on both DT and ACPI UEFI boots).
+- `1121` (Fedora `kernel-ark` `3af17d25e1a9`, with signed `int chosen` and `!fdt` guard): reads `/chosen/secure-boot-mode` in `setup_arch()` right after `efi_init()` (before `acpi_table_upgrade()` / `acpi_boot_table_init()`), calls `efi_set_secure_boot()`, and locks down the kernel in integrity mode when `CONFIG_LOCK_DOWN_IN_EFI_SECURE_BOOT=y` and `EFI_SECURE_BOOT` is set. Non-Secure-Boot and Limine boots remain unlocked (`CONFIG_LOCK_DOWN_KERNEL_FORCE_NONE=y`).
+- Drops `0297-module-sig-platform-keyring.patch` (matching `#4344` on `x86_64`) so `mod_verify_sig()` does not fall back to UEFI `db` keys in `.platform`, preventing owner-enrolled firmware keys from signing custom modules under lockdown.
+- `config.aarch64`: enables `CONFIG_LOCK_DOWN_IN_EFI_SECURE_BOOT=y`, `CONFIG_SECONDARY_TRUSTED_KEYRING_SIGNED_BY_BUILTIN=y`, and `CONFIG_MODULE_SIG_KEY_TYPE_ECDSA=y` (`CONFIG_CRYPTO_ECDSA=y`), and disables `CONFIG_INTEGRITY_MACHINE_KEYRING`. Keeps `CONFIG_IOMMU_DEFAULT_PASSTHROUGH=y` for non-Secure-Boot compatibility; Type 1 Secure Boot entries enforce translated DMA via `iommu.passthrough=0`.
+
+Validated bare-metal on Lenovo Yoga Slim 7x (`qcom,x1e80100`, INSYDE UEFI v2.9) via `systemd-stub-omarchy 262.2-2` Type 1 boot with all 129 DTBs and no `lockdown=` on `/proc/cmdline`: `SecureBoot=1` logs `secureboot: Secure boot enabled` and `Kernel is locked down from EFI Secure Boot mode`, locks `/sys/kernel/security/lockdown` to `[integrity]`, drops `.machine` from `/proc/keys`, loads 251 ECDSA-signed modules (`tainted=0`), and rejects both unsigned and UEFI-`db`-signed test `.ko` modules; `SecureBoot=0` logs `secureboot: Secure boot disabled`, stays `[none]`, and allows unsigned modules.
