@@ -241,7 +241,7 @@ class ShadowReleaseTests(unittest.TestCase):
             sha = init_git(repo)
             tree = subprocess.check_output(["git", "-C", str(repo), "rev-parse", f"{sha}:pkgbuilds/bar"], text=True).strip()
             c1, c2 = "a" * 40, "b" * 40
-            scenario = {"mode": "compiled_x86", "tamper_root": False}
+            scenario = {"mode": "compiled_x86", "tamper_root": False, "tamper_pkg_tree": False}
 
             def dispatch(method, path, headers, body):
                 p = urllib.parse.urlsplit(path).path
@@ -274,6 +274,9 @@ class ShadowReleaseTests(unittest.TestCase):
                     return 200, {}, json.dumps({"truncated": False, "tree": [{"path": ".github", "mode": "040000", "type": "tree", "sha": gh_sha}, {"path": "pkgbuilds", "mode": "040000", "type": "tree", "sha": "p1"}]}).encode()
                 if p.endswith(f"/git/trees/{c2}"):
                     return 200, {}, json.dumps({"truncated": False, "tree": [{"path": ".github", "mode": "040000", "type": "tree", "sha": "clean"}, {"path": "pkgbuilds", "mode": "040000", "type": "tree", "sha": "p2"}]}).encode()
+                if p.endswith(f"/git/trees/{c2}%3Apkgbuilds"):
+                    bar_sha = "f" * 40 if scenario["tamper_pkg_tree"] else tree
+                    return 200, {}, json.dumps({"truncated": False, "tree": [{"path": "bar", "mode": "040000", "type": "tree", "sha": bar_sha}]}).encode()
                 if "/artifacts/70" in p and p.endswith("/zip"):
                     aid = p.split("/")[-2]
                     return 302, {"Location": f"{base}/blob/{aid}"}, b""
@@ -289,7 +292,7 @@ class ShadowReleaseTests(unittest.TestCase):
             try:
                 os.chdir(repo)
                 MOD.GITHUB_API = f"{base}/api"
-                with self.assertRaises(RuntimeError):
+                with self.assertRaisesRegex(RuntimeError, rf"no valid build index artifact for bar \(aarch64, tree {tree}\)"):
                     MOD.find_index_artifact("omacom/omarchy-pkgs", "tok", 10, sha, "bar", "aarch64", tree)
                 scenario["mode"] = "any_x86"
                 art, _ = MOD.find_index_artifact("omacom/omarchy-pkgs", "tok", 10, sha, "bar", "aarch64", tree)
@@ -298,12 +301,24 @@ class ShadowReleaseTests(unittest.TestCase):
                 art, _ = MOD.find_index_artifact("omacom/omarchy-pkgs", "tok", 10, sha, "bar", "aarch64", tree)
                 self.assertEqual(art["id"], 703)
                 scenario["tamper_root"] = True
-                with self.assertRaises(RuntimeError):
+                with self.assertRaisesRegex(RuntimeError, rf"no valid build index artifact for bar \(aarch64, tree {tree}\)"):
                     MOD.find_index_artifact("omacom/omarchy-pkgs", "tok", 10, sha, "bar", "aarch64", tree)
                 scenario["tamper_root"] = False
+                scenario["tamper_pkg_tree"] = True
+                with self.assertRaisesRegex(RuntimeError, rf"no valid build index artifact for bar \(aarch64, tree {tree}\)"):
+                    MOD.find_index_artifact("omacom/omarchy-pkgs", "tok", 10, sha, "bar", "aarch64", tree)
+                scenario["tamper_pkg_tree"] = False
                 scenario["mode"] = "earlier_publish"
                 art, _ = MOD.find_index_artifact("omacom/omarchy-pkgs", "tok", 10, sha, "bar", "aarch64", tree)
                 self.assertEqual(art["id"], 704)
+                # Static PKGBUILD parser rejects indirect shell mutations and split overrides.
+                self.assertEqual(MOD.static_pkgbuild_version("pkgname=foo\npkgver=1.0\npkgrel=1\npackage() {\n  true\n}\n"), "1.0-1")
+                for bad in (
+                    "pkgname=foo\npkgver=1.0\npkgrel=1\nprintf -v pkgrel '%s' 2\n",
+                    "pkgname=foo\npkgver=1.0\npkgrel=1\n_x=${pkgrel:=2}\n",
+                    "pkgname=foo\npkgver=1.0\npkgrel=1\npackage_foo() {\n  pkgrel=2\n}\n",
+                ):
+                    self.assertIsNone(MOD.static_pkgbuild_version(bad))
             finally:
                 srv.shutdown()
                 srv.server_close()
@@ -395,7 +410,7 @@ class ShadowReleaseTests(unittest.TestCase):
                 self.assertIn("signed_x86_64=true", gh_out.read_text())
 
                 deliver_args = ["deliver", "--intake-url", f"{base}/intake", "--publish-url", f"{base}/publish", "--live-url", f"{base}/live", "--repo", "omacom/omarchy-pkgs", "--release-dir", str(rel_dir), "--db-dir", str(db_dir)]
-                with self.assertRaises(RuntimeError):
+                with self.assertRaisesRegex(RuntimeError, r"art-1-1-x86_64\.pkg\.tar\.zst: source stream exceeded 6 bytes"):
                     MOD.main(deliver_args)
                 self.assertGreaterEqual(events["aborts"], 1)
 
@@ -406,7 +421,7 @@ class ShadowReleaseTests(unittest.TestCase):
                 mode["publish"] = "stale"
                 self.assertEqual(MOD.main(deliver_args), 0)
                 mode["publish"] = "conflict"
-                with self.assertRaises(RuntimeError):
+                with self.assertRaisesRegex(RuntimeError, r'publish HTTP 409: \{"error":"object conflict"\}'):
                     MOD.main(deliver_args)
             finally:
                 srv.shutdown()
@@ -418,19 +433,26 @@ class ShadowReleaseTests(unittest.TestCase):
     def test_publish_workflow_shadow_isolation_and_efi_upload(self):
         wf = yaml.safe_load((ROOT / ".github/workflows/publish.yml").read_text())
         jobs = wf["jobs"]
-        for name in ("database", "release", "courier"):
+        for name in ("shadow-rebuild", "database", "release", "courier"):
             self.assertTrue(jobs[name]["continue-on-error"])
             self.assertNotIn(name, jobs["result"]["needs"])
+            self.assertNotIn(name, jobs["publish"]["needs"])
 
-        # Publish uploads EFI-repacked packages so shadow receives signed EFI bytes
+        # Publish uploads EFI-repacked packages using trusted $/ action refs
         pub_steps = jobs["publish"]["steps"]
-        efi_uploads = [s for s in pub_steps if s.get("uses") == "./.github/actions/upload-packages"]
+        efi_uploads = [s for s in pub_steps if s.get("uses") == "$/.github/actions/upload-packages"]
         self.assertEqual({(s["with"]["dir"], s["with"]["arch"]) for s in efi_uploads}, {
             ("linux-omarchy", "x86_64"),
             ("linux-omarchy-efi-signed", "aarch64"),
             ("systemd-boot-omarchy-signed", "x86_64"),
             ("systemd-boot-omarchy-signed", "aarch64"),
         })
+        self.assertFalse(any(str(s.get("uses", "")).startswith("./") for j in jobs.values() for s in j.get("steps", [])))
+
+        sreb = jobs["shadow-rebuild"]
+        self.assertIn("shadow-rebuild", jobs["database"]["needs"])
+        self.assertTrue(any(s.get("uses") == "$/.github/actions/upload-packages" for s in sreb["steps"]))
+        self.assertNotIn("packages.tar", yaml.safe_dump(sreb))
 
         db_job, rel_job, cour_job = jobs["database"], jobs["release"], jobs["courier"]
         self.assertNotIn("environment", db_job)

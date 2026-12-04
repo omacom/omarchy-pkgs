@@ -40,6 +40,8 @@ jobs:
       count: ${{ steps.list.outputs.count }}
       rebuild: ${{ steps.list.outputs.rebuild }}
       rebuild_count: ${{ steps.list.outputs.rebuild_count }}
+      shadow_rebuild: ${{ steps.list.outputs.shadow_rebuild }}
+      shadow_rebuild_count: ${{ steps.list.outputs.shadow_rebuild_count }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -66,6 +68,8 @@ jobs:
           # any package) goes to the rebuild job, on the runner build-matrix
           # names for it: the one its PR build would have had.
           rebuild=()
+          shadow_rebuild=()
+          declare -A shadow_ready=()
           echo "| package | arch | tree | decision |" >> "$GITHUB_STEP_SUMMARY"
           echo "| --- | --- | --- | --- |" >> "$GITHUB_STEP_SUMMARY"
           while read -r entry; do
@@ -86,6 +90,24 @@ jobs:
               decision="reuse the build artifact ($found)"
             elif [[ -n "$plan" && -z "$(sed -E 's/.*would build: *//' <<<"$plan" | tr -d '[:space:]')" ]]; then
               decision="already published at master's version, nothing to build"
+              # Final pins carried into live edge by release-rc.yml have no
+              # master build artifact yet; check whether shadow edge still
+              # needs them without ever affecting the live build plan.
+              if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+                if [[ -z "${shadow_ready[$arch]:-}" ]]; then
+                  if curl -fsS --connect-timeout 10 --max-time 20 "https://pkgs-shadow.prod.omarchy.org/edge/$arch/current.json" >/dev/null 2>&1; then
+                    shadow_ready[$arch]=1
+                  else
+                    shadow_ready[$arch]=0
+                  fi
+                fi
+                if [[ "${shadow_ready[$arch]}" == "1" ]]; then
+                  splan=$(OMARCHY_PUBLISHED_REPO_URL=https://pkgs-shadow.prod.omarchy.org bin/build --dry-run --mirror edge --arch "$arch" --package "$package" 2>&1 | grep -E '^==> Plan complete' || true)
+                  if [[ -n "$splan" && -n "$(sed -E 's/.*would build: *//' <<<"$splan" | tr -d '[:space:]')" ]]; then
+                    shadow_rebuild+=("$entry")
+                  fi
+                fi
+              fi
             else
               decision="no build artifact: rebuild on $(jq -r '.runner | fromjson | join(", ")' <<<"$entry")"
               rebuild+=("$entry")
@@ -95,6 +117,8 @@ jobs:
           done < <(jq -c '.include[]' <<<"$matrix")
           echo "rebuild=$(printf '%s\n' "${rebuild[@]}" | jq -sc '{include: .}')" >> "$GITHUB_OUTPUT"
           echo "rebuild_count=${#rebuild[@]}" >> "$GITHUB_OUTPUT"
+          echo "shadow_rebuild=$(printf '%s\n' "${shadow_rebuild[@]}" | jq -sc '{include: .}')" >> "$GITHUB_OUTPUT"
+          echo "shadow_rebuild_count=${#shadow_rebuild[@]}" >> "$GITHUB_OUTPUT"
 
   # "Build it now when there is none". Each entry builds exactly as
   # build-pr.yml builds it (same runner kind, same builder image, same
@@ -177,6 +201,70 @@ jobs:
           path: packages.tar
           if-no-files-found: error
           retention-days: 7
+
+  # Catches shadow edge up when live edge already serves a version (such as
+  # final pins carried by release-rc.yml) and no build artifact exists yet.
+  # Uploads only per-package shadow artifacts, never packages.tar, and never
+  # blocks or affects live publishing.
+  shadow-rebuild:
+    needs: changes
+    if: ${{ github.event_name == 'push' && !cancelled() && needs.changes.outputs.shadow_rebuild_count != '0' }}
+    continue-on-error: true
+    runs-on: ${{ fromJSON(matrix.runner) }}
+    timeout-minutes: 240
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.changes.outputs.shadow_rebuild) }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build ${{ matrix.package }} (${{ matrix.arch }}) for shadow
+        id: build
+        env:
+          CONTAINER_ENGINE: docker
+          PACKAGE: ${{ matrix.package }}
+          TARGET_ARCH: ${{ matrix.arch }}
+          SHADOW_REBUILD_JSON: ${{ needs.changes.outputs.shadow_rebuild }}
+          OMARCHY_PUBLISHED_REPO_URL: https://pkgs-shadow.prod.omarchy.org
+        run: |
+          set -euo pipefail
+          pkgs=("$PACKAGE")
+          if [[ "$PACKAGE" == "omarchy" ]] && jq -e --arg a "$TARGET_ARCH" '.include[] | select(.package == "omarchy-settings" and .arch == $a)' <<<"$SHADOW_REBUILD_JSON" >/dev/null; then
+            pkgs=("omarchy-settings" "omarchy")
+          fi
+          bin/build --mirror edge --arch "$TARGET_ARCH" --package "${pkgs[@]}"
+          stage="$RUNNER_TEMP/shadow-rebuild/$PACKAGE/$TARGET_ARCH"
+          rm -rf "$stage"
+          mkdir -p "$stage"
+          mapfile -t owned_names < <(jq -r --arg d "$PACKAGE" '.dirs[] | select(.dir == $d) | (.names[]?, (.pkgbase + "-debug"))' release/owners.json)
+          for pkg_file in "build-output/edge/$TARGET_ARCH"/*.pkg.tar.zst; do
+            [[ -e "$pkg_file" ]] || continue
+            base=${pkg_file##*/}
+            pname=${base%-*-*-*}
+            for owned in "${owned_names[@]}"; do
+              if [[ "$pname" == "$owned" ]]; then
+                cp -- "$pkg_file" "$stage/"
+                break
+              fi
+            done
+          done
+          if compgen -G "$stage/*.pkg.tar.zst" >/dev/null; then
+            echo "built=true" >> "$GITHUB_OUTPUT"
+            echo "tree=$(git rev-parse "HEAD:pkgbuilds/$PACKAGE")" >> "$GITHUB_OUTPUT"
+          else
+            echo "built=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Upload each shadow package
+        if: steps.build.outputs.built == 'true'
+        uses: $/.github/actions/upload-packages
+        with:
+          dir: ${{ matrix.package }}
+          arch: ${{ matrix.arch }}
+          tree: ${{ steps.build.outputs.tree }}
+          path: ${{ runner.temp }}/shadow-rebuild/${{ matrix.package }}/${{ matrix.arch }}
 
   # One job for the whole merge. It collects every artifact for the merged
   # tree (PR builds, or the rebuild job above), then walks each channel and
@@ -291,7 +379,6 @@ jobs:
           fi
 
       - name: Attach and verify EFI signatures
-        id: efi_sign
         if: contains(fromJSON(needs.changes.outputs.matrix).include.*.package, 'linux-omarchy') || contains(fromJSON(needs.changes.outputs.matrix).include.*.package, 'linux-omarchy-efi-signed') || contains(fromJSON(needs.changes.outputs.matrix).include.*.package, 'systemd-boot-omarchy-signed')
         env:
           OMARCHY_PUBLISH_PREFIX: ${{ vars.OMARCHY_PUBLISH_PREFIX }}
@@ -433,13 +520,20 @@ jobs:
             signed_tmp=""
             echo "==> Attached and verified EFI signature for $pkg"
           done
-          declare -A staged_efi_dirs=()
-          for i in "${!target_pkgs[@]}"; do
-            dir="${target_pkgs[$i]}"
-            arch="${target_arches[$i]}"
-            key="${dir}:${arch}"
-            [[ -z "${staged_efi_dirs[$key]:-}" ]] || continue
-            staged_efi_dirs[$key]=1
+
+      - name: Stage EFI-signed packages for shadow
+        id: efi_shadow
+        if: ${{ github.event_name == 'push' && (contains(fromJSON(needs.changes.outputs.matrix).include.*.package, 'linux-omarchy') || contains(fromJSON(needs.changes.outputs.matrix).include.*.package, 'linux-omarchy-efi-signed') || contains(fromJSON(needs.changes.outputs.matrix).include.*.package, 'systemd-boot-omarchy-signed')) }}
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          for spec in \
+            linux-omarchy:x86_64 \
+            linux-omarchy-efi-signed:aarch64 \
+            systemd-boot-omarchy-signed:x86_64 \
+            systemd-boot-omarchy-signed:aarch64; do
+            dir=${spec%%:*}
+            arch=${spec#*:}
             repack_dir="$RUNNER_TEMP/efi-repack/$dir/$arch"
             rm -rf "$repack_dir"
             mkdir -p "$repack_dir"
@@ -462,43 +556,43 @@ jobs:
           done
 
       - name: Upload EFI-signed linux-omarchy (x86_64)
-        if: ${{ steps.efi_sign.outputs.tree_linux_omarchy_x86_64 != '' }}
+        if: ${{ steps.efi_shadow.outputs.tree_linux_omarchy_x86_64 != '' }}
         continue-on-error: true
-        uses: ./.github/actions/upload-packages
+        uses: $/.github/actions/upload-packages
         with:
           dir: linux-omarchy
           arch: x86_64
-          tree: ${{ steps.efi_sign.outputs.tree_linux_omarchy_x86_64 }}
+          tree: ${{ steps.efi_shadow.outputs.tree_linux_omarchy_x86_64 }}
           path: ${{ runner.temp }}/efi-repack/linux-omarchy/x86_64
 
       - name: Upload EFI-signed linux-omarchy-efi-signed (aarch64)
-        if: ${{ steps.efi_sign.outputs.tree_linux_omarchy_efi_signed_aarch64 != '' }}
+        if: ${{ steps.efi_shadow.outputs.tree_linux_omarchy_efi_signed_aarch64 != '' }}
         continue-on-error: true
-        uses: ./.github/actions/upload-packages
+        uses: $/.github/actions/upload-packages
         with:
           dir: linux-omarchy-efi-signed
           arch: aarch64
-          tree: ${{ steps.efi_sign.outputs.tree_linux_omarchy_efi_signed_aarch64 }}
+          tree: ${{ steps.efi_shadow.outputs.tree_linux_omarchy_efi_signed_aarch64 }}
           path: ${{ runner.temp }}/efi-repack/linux-omarchy-efi-signed/aarch64
 
       - name: Upload EFI-signed systemd-boot-omarchy-signed (x86_64)
-        if: ${{ steps.efi_sign.outputs.tree_systemd_boot_omarchy_signed_x86_64 != '' }}
+        if: ${{ steps.efi_shadow.outputs.tree_systemd_boot_omarchy_signed_x86_64 != '' }}
         continue-on-error: true
-        uses: ./.github/actions/upload-packages
+        uses: $/.github/actions/upload-packages
         with:
           dir: systemd-boot-omarchy-signed
           arch: x86_64
-          tree: ${{ steps.efi_sign.outputs.tree_systemd_boot_omarchy_signed_x86_64 }}
+          tree: ${{ steps.efi_shadow.outputs.tree_systemd_boot_omarchy_signed_x86_64 }}
           path: ${{ runner.temp }}/efi-repack/systemd-boot-omarchy-signed/x86_64
 
       - name: Upload EFI-signed systemd-boot-omarchy-signed (aarch64)
-        if: ${{ steps.efi_sign.outputs.tree_systemd_boot_omarchy_signed_aarch64 != '' }}
+        if: ${{ steps.efi_shadow.outputs.tree_systemd_boot_omarchy_signed_aarch64 != '' }}
         continue-on-error: true
-        uses: ./.github/actions/upload-packages
+        uses: $/.github/actions/upload-packages
         with:
           dir: systemd-boot-omarchy-signed
           arch: aarch64
-          tree: ${{ steps.efi_sign.outputs.tree_systemd_boot_omarchy_signed_aarch64 }}
+          tree: ${{ steps.efi_shadow.outputs.tree_systemd_boot_omarchy_signed_aarch64 }}
           path: ${{ runner.temp }}/efi-repack/systemd-boot-omarchy-signed/aarch64
 
       - name: Publish
@@ -831,8 +925,8 @@ jobs:
   # Prepares shadow edge databases without any environment or OIDC token so
   # package metadata parsing (repo-add) stays outside the release identity.
   database:
-    needs: [changes, rebuild, publish]
-    if: ${{ github.event_name == 'push' && !cancelled() && needs.changes.result == 'success' && (needs.rebuild.result == 'success' || needs.rebuild.result == 'skipped') && (needs.publish.result == 'success' || needs.publish.result == 'skipped') }}
+    needs: [changes, rebuild, publish, shadow-rebuild]
+    if: ${{ github.event_name == 'push' && !cancelled() && needs.changes.result == 'success' && (needs.rebuild.result == 'success' || needs.rebuild.result == 'skipped') && (needs.publish.result == 'success' || needs.publish.result == 'skipped') && (needs.shadow-rebuild.result == 'success' || needs.shadow-rebuild.result == 'skipped') }}
     continue-on-error: true
     runs-on: ubuntu-latest
     timeout-minutes: 30

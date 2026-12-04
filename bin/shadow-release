@@ -41,10 +41,13 @@ PUBLISH_AUDIENCE = "pkgs-publish"
 _STATIC_PKGVER_RE = re.compile(r"^[0-9A-Za-z._+]+$")
 _STATIC_PKGREL_RE = re.compile(r"^[0-9]+(\.[0-9]+)*$")
 _STATIC_EPOCH_RE = re.compile(r"^[0-9]+$")
-_PKGVER_FUNC_RE = re.compile(r"\bfunction\s+pkgver\b|\bpkgver\s*\(")
-_VERSION_MUTATE_RE = re.compile(r"\b(?:epoch|pkgver|pkgrel)\s*(?:\+?=|\+\+|--)")
-_VERSION_DECL_RE = re.compile(r"\b(?:declare|export|local|readonly|typeset)\b[^#]*\b(?:epoch|pkgver|pkgrel)\b")
-_SHELL_DYNAMIC_RE = re.compile(r"(?:^|[;&|]\s*)(?:source|\.|eval)\s")
+_FUNC_VER_MUTATE_RE = re.compile(
+    r"\b(?:epoch|pkgver|pkgrel)\s*(?:\+?=|\+\+|--)"
+    r"|\b(?:printf\s+-v|read|declare|local|typeset|export|readonly|unset)\b[^#\n]*\b(?:epoch|pkgver|pkgrel)\b"
+    r"|\bfunction\s+pkgver\b|\bpkgver\s*\("
+)
+_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_FUNC_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.+@-]*")
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -190,38 +193,204 @@ def dir_build_entries(sha: str, pkg_dir: str) -> dict[str, str]:
 
 
 def static_pkgbuild_version(text: str) -> str | None:
+    s = text.replace("\r\n", "\n")
+    n, i = len(s), 0
     vals: dict[str, str] = {}
-    for raw in text.splitlines():
-        line = raw.rstrip("\r")
-        trimmed = line.lstrip(" \t")
-        if not trimmed or trimmed.startswith("#"):
+
+    def skip_hws() -> None:
+        nonlocal i
+        while i < n and s[i] in (" ", "\t"):
+            i += 1
+
+    def skip_ws_comments() -> None:
+        nonlocal i
+        while i < n:
+            if s[i] in (" ", "\t", "\n"):
+                i += 1
+            elif s[i] == "#":
+                nl = s.find("\n", i)
+                i = n if nl < 0 else nl + 1
+            else:
+                break
+
+    def skip_squote() -> bool:
+        nonlocal i
+        end = s.find("'", i + 1)
+        if end < 0:
+            return False
+        i = end + 1
+        return True
+
+    def skip_dollar() -> bool:
+        nonlocal i
+        i += 1
+        if i >= n:
+            return True
+        if s[i] == "(":
+            return False
+        if s[i] == "{":
+            i += 1
+            while i < n and s[i] != "}":
+                if s[i] in ("=", "`") or s.startswith("$(", i):
+                    return False
+                i += 1
+            if i >= n:
+                return False
+            i += 1
+        return True
+
+    def skip_dquote(check_dynamic: bool) -> bool:
+        nonlocal i
+        i += 1
+        while i < n:
+            c = s[i]
+            if c == "\\":
+                i = min(i + 2, n)
+            elif c == '"':
+                i += 1
+                return True
+            elif c == "`" and check_dynamic:
+                return False
+            elif c == "$" and check_dynamic:
+                if not skip_dollar():
+                    return False
+            else:
+                i += 1
+        return False
+
+    def skip_safe_word(in_array: bool) -> bool:
+        nonlocal i
+        while i < n:
+            c = s[i]
+            if c in (" ", "\t", "\n") or (in_array and c == ")"):
+                return True
+            if c in (";", "&", "|", "`", "<", ">"):
+                return False
+            if c == "\\":
+                i = min(i + 2, n)
+            elif c == "'":
+                if not skip_squote():
+                    return False
+            elif c == '"':
+                if not skip_dquote(True):
+                    return False
+            elif c == "$":
+                if not skip_dollar():
+                    return False
+            else:
+                i += 1
+        return True
+
+    def skip_brace_block() -> bool:
+        nonlocal i
+        start, depth = i, 0
+        while i < n:
+            c = s[i]
+            if c == "\\":
+                i = min(i + 2, n)
+            elif c == "'":
+                if not skip_squote():
+                    return False
+            elif c == '"':
+                if not skip_dquote(False):
+                    return False
+            elif c == "#" and (i == 0 or s[i - 1] in (" ", "\t", "\n", ";")):
+                nl = s.find("\n", i)
+                i = n if nl < 0 else nl + 1
+            elif c == "{":
+                depth += 1
+                i += 1
+            elif c == "}":
+                depth -= 1
+                i += 1
+                if depth == 0:
+                    return not _FUNC_VER_MUTATE_RE.search(s[start:i])
+            else:
+                i += 1
+        return False
+
+    while True:
+        skip_ws_comments()
+        if i >= n:
+            break
+        m = _FUNC_NAME_RE.match(s, i)
+        if not m:
+            return None
+        name, i = m.group(0), m.end()
+        if name == "function" and i < n and s[i] in (" ", "\t"):
+            skip_hws()
+            m2 = _FUNC_NAME_RE.match(s, i)
+            if not m2:
+                return None
+            name, i = m2.group(0), m2.end()
+            is_assign = False
+        else:
+            is_assign = i < n and (s[i] == "=" or s.startswith("+=", i))
+        if not is_assign:
+            skip_hws()
+            if i < n and s[i] == "(":
+                i += 1
+                skip_hws()
+                if i >= n or s[i] != ")":
+                    return None
+                i += 1
+            if name == "pkgver":
+                return None
+            skip_ws_comments()
+            if i >= n or s[i] != "{" or not skip_brace_block():
+                return None
             continue
-        if _PKGVER_FUNC_RE.search(trimmed) or _SHELL_DYNAMIC_RE.search(trimmed) or _VERSION_DECL_RE.search(trimmed):
+        if not _IDENT_RE.match(name):
             return None
-        if "=" in line:
-            k, rest = line.split("=", 1)
-            if k in ("epoch", "pkgver", "pkgrel"):
-                if k in vals:
+        append_op = s.startswith("+=", i)
+        i += 2 if append_op else 1
+        if name in ("epoch", "pkgver", "pkgrel"):
+            if append_op or name in vals:
+                return None
+            nl = s.find("\n", i)
+            rest = s[i:] if nl < 0 else s[i:nl]
+            i = n if nl < 0 else nl + 1
+            v_str = rest.strip()
+            if len(v_str) >= 2 and v_str[0] in ("'", '"'):
+                end = v_str.find(v_str[0], 1)
+                if end < 0 or (v_str[end + 1 :].strip() and not v_str[end + 1 :].strip().startswith("#")):
                     return None
-                s = rest.strip()
-                if len(s) >= 2 and s[0] in ("'", '"'):
-                    end = s.find(s[0], 1)
-                    if end < 0 or (s[end + 1 :].strip() and not s[end + 1 :].strip().startswith("#")):
-                        return None
-                    v = s[1:end]
-                else:
-                    parts = re.split(r"[ \t#]", s, maxsplit=1)
-                    tail = s[len(parts[0]) :].strip()
-                    if tail and not tail.startswith("#"):
-                        return None
-                    v = parts[0]
-                pat = {"epoch": _STATIC_EPOCH_RE, "pkgver": _STATIC_PKGVER_RE, "pkgrel": _STATIC_PKGREL_RE}[k]
-                if not v or not pat.match(v):
+                v = v_str[1:end]
+            else:
+                parts = re.split(r"[ \t#]", v_str, maxsplit=1)
+                tail = v_str[len(parts[0]) :].strip()
+                if tail and not tail.startswith("#"):
                     return None
-                vals[k] = v
-                continue
-        if _VERSION_MUTATE_RE.search(trimmed):
-            return None
+                v = parts[0]
+            pat = {"epoch": _STATIC_EPOCH_RE, "pkgver": _STATIC_PKGVER_RE, "pkgrel": _STATIC_PKGREL_RE}[name]
+            if not v or not pat.match(v):
+                return None
+            vals[name] = v
+            continue
+        if i < n and s[i] == "(":
+            i += 1
+            while True:
+                skip_ws_comments()
+                if i >= n:
+                    return None
+                if s[i] == ")":
+                    i += 1
+                    break
+                if not skip_safe_word(True):
+                    return None
+        elif i < n and s[i] != "\n":
+            if not skip_safe_word(False):
+                return None
+        skip_hws()
+        if i < n:
+            if s[i] == "\n":
+                i += 1
+            elif s[i] == "#":
+                nl = s.find("\n", i)
+                i = n if nl < 0 else nl + 1
+            else:
+                return None
+
     if "pkgver" not in vals or "pkgrel" not in vals:
         return None
     epoch = vals.get("epoch", "")
@@ -325,7 +494,21 @@ def filter_live_db(
     return len(kept)
 
 
-def _find_named_index(repo: str, token: str, run_id: int, sha: str, name: str) -> dict[str, Any] | None:
+def gh_pkg_tree(repo: str, token: str, ref: str, pkg_dir: str) -> str:
+    """Return the Git tree SHA of pkgbuilds/<pkg_dir> at ref."""
+    proc = subprocess.run(["git", "rev-parse", f"{ref}:pkgbuilds/{pkg_dir}"], capture_output=True, text=True, check=False)
+    if proc.returncode == 0 and proc.stdout.strip():
+        return proc.stdout.strip()
+    data = gh_json(f"/repos/{repo}/git/trees/{urllib.parse.quote(f'{ref}:pkgbuilds')}", token)
+    if data.get("truncated"):
+        raise RuntimeError(f"git tree {ref}:pkgbuilds truncated")
+    for e in data.get("tree", []):
+        if e.get("path") == pkg_dir and e.get("type") == "tree":
+            return str(e.get("sha", ""))
+    return ""
+
+
+def _find_named_index(repo: str, token: str, run_id: int, sha: str, pkg_dir: str, tree: str, name: str) -> dict[str, Any] | None:
     q = urllib.parse.quote(name)
     for art in gh_json(f"/repos/{repo}/actions/runs/{run_id}/artifacts?name={q}&per_page=10", token).get("artifacts", []):
         if art.get("name") == name and not art.get("expired"):
@@ -381,7 +564,7 @@ def _find_named_index(repo: str, token: str, run_id: int, sha: str, name: str) -
         for pr in merged_prs:
             pr_head = (pr.get("head") or {}).get("sha", "")
             if pr_head and gh_is_ancestor(repo, token, head_sha, pr_head) and gh_is_ancestor(repo, token, pr["merge_commit_sha"], sha):
-                if gh_non_pkg_tree(repo, token, head_sha) == gh_non_pkg_tree(repo, token, pr_head):
+                if gh_pkg_tree(repo, token, pr_head, pkg_dir) == tree and gh_non_pkg_tree(repo, token, head_sha) == gh_non_pkg_tree(repo, token, pr_head):
                     pr_fallback = art
                     break
     return pr_fallback
@@ -395,7 +578,7 @@ def find_index_artifact(
     if arch != "x86_64":
         candidates.append((f"index-{pkg_dir}-x86_64-{tree}.json", True))
     for name, any_only in candidates:
-        art = _find_named_index(repo, token, run_id, sha, name)
+        art = _find_named_index(repo, token, run_id, sha, pkg_dir, tree, name)
         if art is None:
             continue
         status, _, raw = http_req(gh_artifact_url(repo, int(art["id"]), token), timeout=60.0)
