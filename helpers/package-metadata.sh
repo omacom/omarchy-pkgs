@@ -326,6 +326,86 @@ package_dirs() {
   done
 }
 
+_package_probe() { # _package_probe <pkgdir> <arch> -> "<pkgbase>TAB<arches>"
+  CDPATH="" cd -- "$1" && env -u OMARCHY_SRC CARCH="$2" bash -c '
+    unset pkgbase pkgname arch
+    source ./PKGBUILD >/dev/null 2>&1 && _b=${pkgbase:-${pkgname[0]:-}} && [[ -n $_b ]] ||
+      { IFS=" "; printf "arch:%s\n" "${arch[*]-}"; exit 3; }
+    [[ $_b =~ ^[A-Za-z0-9@_+][A-Za-z0-9@._+-]*$ && ${#arch[@]} -gt 0 ]] || exit 1
+    for _a in "${arch[@]}"; do [[ $_a =~ ^[A-Za-z0-9_]+$ ]] || exit 1; done
+    IFS=" "; printf "%s\t%s\n" "$_b" "${arch[*]}"
+  ' </dev/null
+}
+
+_package_probe_arch() { # _package_probe_arch <pkgdir> <arch> -> "<pkgbase>TAB<arches>"
+  local _st=0 _info _peer _arches
+  _info=$(_package_probe "$1" "$2") || _st=$?
+  if (( _st == 0 )) && [[ $_info == ?*$'\t'?* ]]; then
+    printf '%s\n' "$_info"
+    return 0
+  fi
+  if (( _st == 3 )) && [[ $_info =~ ^arch:[A-Za-z0-9_]+(\ [A-Za-z0-9_]+)*$ && " ${_info#arch:} " != *" any "* && " ${_info#arch:} " != *" $2 "* ]]; then
+    _peer=x86_64; [[ $2 == x86_64 ]] && _peer=aarch64
+    if _info=$(_package_probe "$1" "$_peer") && [[ $_info == ?*$'\t'?* ]]; then
+      _arches=${_info#*$'\t'}
+      if [[ " $_arches " == *" $_peer "* && " $_arches " != *" any "* && " $_arches " != *" $2 "* ]]; then
+        printf '%s\n' "$_info"
+        return 0
+      fi
+    fi
+  fi
+  echo "Cannot read pkgbuilds/${1##*/}/PKGBUILD for $2" >&2
+  return 1
+}
+
+# Populate associative array <map_var> keyed by "<arch>/<pkgbase>" for one or
+# more architectures. Recipes that do not build an architecture are stored as
+# "" so callers distinguish unsupported recipes from unknown names while
+# [[ -n ${map[$k]:-} ]] matches supported ones. Resolves arch=(any) via the
+# first CI arch so it matches build-matrix across all architectures; fails
+# closed on unreadable PKGBUILDs or ambiguous recipes.
+package_load_recipe_map() {
+  local -n _map=$1
+  shift
+  (( $# > 0 )) || { echo "No architectures specified" >&2; return 1; }
+  local _list _pkgdir _arch _ref_info _ref_ok _info _base _arches _key
+  local _ref=${CI_ARCHES:-x86_64}
+  _ref=${_ref%% *}
+  local -a _pkgdirs=()
+
+  [[ -d "$PKGBUILDS_DIR" ]] || { echo "Failed to scan $PKGBUILDS_DIR" >&2; return 1; }
+  _list=$(package_dirs) && [[ -n $_list ]] || { echo "No recipes found under $PKGBUILDS_DIR" >&2; return 1; }
+  mapfile -t _pkgdirs <<<"$_list"
+
+  for _pkgdir in "${_pkgdirs[@]}"; do
+    _ref_info="" _ref_ok=0
+    if _ref_info=$(_package_probe_arch "$_pkgdir" "$_ref" 2>/dev/null); then
+      _ref_ok=1
+    fi
+    for _arch in "$@"; do
+      if (( _ref_ok )) && [[ " ${_ref_info#*$'\t'} " == *" any "* || $_arch == "$_ref" ]]; then
+        _info=$_ref_info
+      else
+        _info=$(_package_probe_arch "$_pkgdir" "$_arch") || return 1
+      fi
+      _base=${_info%%$'\t'*}
+      _arches=${_info#*$'\t'}
+      _key="$_arch/$_base"
+      case " $_arches " in
+        *" any "* | *" $_arch "*)
+          if [[ -n ${_map[$_key]:-} ]]; then
+            echo "Ambiguous recipes for $_base on $_arch: pkgbuilds/${_map[$_key]##*/} and pkgbuilds/${_pkgdir##*/}" >&2
+            return 1
+          fi
+          _map[$_key]=$_pkgdir
+          ;;
+        *)
+          if [[ -z ${_map[$_key]+set} ]]; then _map[$_key]=""; fi
+          ;;
+      esac
+    done
+  done
+}
 
 package_has_upstream_hook() {
   local pkgdir="$1"

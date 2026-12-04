@@ -25,26 +25,59 @@
 set -euo pipefail
 BUILD_ROOT=$(realpath "${BASH_SOURCE[0]%/*}/..")
 source "$BUILD_ROOT/helpers/message-helpers.sh"
-source "$BUILD_ROOT/helpers/docker-helpers.sh"
 source "$BUILD_ROOT/helpers/paths.sh"
 
+ARCH="" FROM="" TO=""
 JOBS=${CHECK_PROMOTION_JOBS:-3}
-while [[ $# -gt 0 && $1 == --* ]]; do
+while [[ $# -gt 0 && $1 == -* ]]; do
   case $1 in
-    --arch) ARCH=${2:?Missing architecture}; shift 2 ;;
-    --from) FROM=${2:?Missing channel}; shift 2 ;;
-    --to) TO=${2:?Missing channel}; shift 2 ;;
+    --arch) (( $# >= 2 )) || { print_error "Missing architecture"; exit 2; }; ARCH=$2; shift 2 ;;
+    --from) (( $# >= 2 )) || { print_error "Missing channel"; exit 2; }; FROM=$2; shift 2 ;;
+    --to) (( $# >= 2 )) || { print_error "Missing channel"; exit 2; }; TO=$2; shift 2 ;;
+    -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
+    --) shift; break ;;
     *) print_error "Unknown option: $1"; exit 2 ;;
   esac
 done
-require_valid_arch "$ARCH"
-if ! validate_mirror "${FROM:-}" || ! validate_mirror "${TO:-}" || [[ $FROM == "$TO" ]]; then
-  print_error "--from and --to must name two channels"
+if [[ $ARCH == *[[:space:]]* ]] || ! validate_arch "$ARCH"; then
+  print_error "--arch must be one of: $VALID_ARCHES"
   exit 2
 fi
-[[ $JOBS =~ ^[1-9][0-9]*$ ]] || { print_error "CHECK_PROMOTION_JOBS must be a positive number"; exit 2; }
-PLAN=${1:?Usage: bin/check-promotion --arch <arch> --from <channel> --to <channel> <plan>}
-[[ -s $PLAN ]] || { print_error "The plan $PLAN is empty"; exit 2; }
+case "$FROM->$TO" in
+  edge-\>rc | rc-\>stable | edge-\>stable) ;;
+  *) print_error "--from and --to must be a forward promotion (edge -> rc, rc -> stable, or edge -> stable)"; exit 2 ;;
+esac
+[[ $JOBS =~ ^[1-9][0-9]{0,2}$ ]] || { print_error "CHECK_PROMOTION_JOBS must be between 1 and 999"; exit 2; }
+(( $# == 1 )) || { print_error "Usage: bin/check-promotion --arch <arch> --from <channel> --to <channel> <plan>"; exit 2; }
+PLAN=$1
+[[ $PLAN == -* ]] && PLAN="./$PLAN"
+[[ -f $PLAN && -r $PLAN && -s $PLAN ]] || { print_error "The plan $PLAN is missing, unreadable, or empty"; exit 2; }
+tr -d '\0' < "$PLAN" | cmp -s -- - "$PLAN" || { print_error "The plan $PLAN contains NUL bytes"; exit 2; }
+
+# One package per line: pkgbase TAB pkgname TAB file.
+pkg_re='^[A-Za-z0-9@_+][A-Za-z0-9@._+-]*$'
+suffix_re="^([0-9]+:)?[^[:cntrl:][:space:]:/-]+-[0-9]+(\.[0-9]+)?-(${ARCH}|any)\.pkg\.tar\.[A-Za-z0-9]+$"
+names=()
+declare -A file_of=()
+while IFS= read -r line || [[ -n $line ]]; do
+  base=${line%%$'\t'*}
+  rest=${line#*$'\t'}
+  name=${rest%%$'\t'*}
+  file=${rest#*$'\t'}
+  suffix=${file#"${name}-"}
+  if [[ $rest != *$'\t'* || $file == *$'\t'* ]] ||
+    [[ ! $base =~ $pkg_re || ! $name =~ $pkg_re || -n ${file_of[$name]:-} ]] ||
+    [[ $file != "${name}-"* || $file == *.sig || ! $suffix =~ $suffix_re ]]; then
+    print_error "Bad or repeated plan line for '${name:-$base}'"
+    exit 2
+  fi
+  names+=("$name")
+  file_of[$name]=$file
+done < "$PLAN"
+(( ${#names[@]} > 0 )) || { print_error "The plan $PLAN is empty"; exit 2; }
+
+CONTAINER_ENGINE=${CONTAINER_ENGINE:-}
+source "$BUILD_ROOT/helpers/docker-helpers.sh"
 check_engine
 
 image="omarchy-pkg-builder:latest-$ARCH-edge"
@@ -60,19 +93,11 @@ prepare_cnames=()
 cleanup() {
   rm -rf "$results"
   (( ${#prepare_cnames[@]} )) && "$CONTAINER_ENGINE" rm -f "${prepare_cnames[@]}" >/dev/null 2>&1 || true
-  "$CONTAINER_ENGINE" rmi "$tag-$FROM" "$tag-$TO" "$tag-edge" >/dev/null 2>&1 || true
+  local -a imgs=("$tag-$FROM" "$tag-$TO")
+  [[ $FROM == edge ]] || imgs+=("$tag-edge")
+  "$CONTAINER_ENGINE" rmi "${imgs[@]}" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
-
-# One package per line: its name and file, which every later step reads.
-names=()
-declare -A file_of=()
-while IFS=$'\t' read -r _ name file; do
-  [[ -n $name && -n $file && -z ${file_of[$name]:-} ]] || { print_error "Bad or repeated plan line for '$name'"; exit 2; }
-  names+=("$name")
-  file_of[$name]=$file
-done < "$PLAN"
-(( ${#names[@]} == $(wc -l < "$PLAN") )) || { print_error "Could not read every line of $PLAN"; exit 2; }
 
 # prepare <channel>: the image of <channel> as the promotion would leave it.
 # For an rc -> stable baseline, edge keeps its own packages so RC versions in
@@ -105,13 +130,14 @@ prepare() {
 # back on stdout: the container, which runs the package's pacman hooks as
 # root, gets no writable mount of the host.
 inspect() {
-  local out=$results/pkg/$1 channel=$2
+  local out=$results/pkg/$1 channel=$2 encoded_file
   if [[ $channel == edge && $FROM != edge ]]; then
+    encoded_file=$(jq -rn --arg s "${file_of[$1]}" '$s | @uri' 2>"$out/$channel.log") || return 1
     # shellcheck disable=SC2016 # $1 and $2 expand in the container's shell
     "$CONTAINER_ENGINE" run --rm --user root "$platform" -e PROMOTION=1 \
       -v "$BUILD_ROOT/helpers:/helpers:ro" "$tag-$channel" \
-      bash -c 'curl -fsSL --retry 3 -o "/tmp/$1" "$2" >&2 && /helpers/fast-ring-check.sh check /tmp/results "/tmp/$1" >&2 && cat /tmp/results' \
-      _ "${file_of[$1]}" "https://pkgs.omarchy.org/$FROM/$ARCH/${file_of[$1]}" > "$out/$channel" 2> "$out/$channel.log"
+      bash -c 'curl -fsSL --retry 3 -o "/tmp/$1" "$2" >&2 && curl -fsSL --retry 3 -o "/tmp/$1.sig" "$2.sig" >&2 && pacman-key --verify "/tmp/$1.sig" "/tmp/$1" >&2 && /helpers/fast-ring-check.sh check /tmp/results "/tmp/$1" >&2 && cat /tmp/results' \
+      _ "${file_of[$1]}" "https://pkgs.omarchy.org/$FROM/$ARCH/$encoded_file" > "$out/$channel" 2> "$out/$channel.log"
     return
   fi
   # shellcheck disable=SC2016 # $1 expands in the container's shell
