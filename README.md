@@ -359,8 +359,9 @@ channel can move while it runs. Nothing is removed from the destination. A rerun
 a failure picks up where it stopped.
 
 Every file was built against edge's Arch packages, and the destination's Arch
-snapshot can be weeks older. So before anything publishes, dry runs included,
-the workflow runs `bin/check-promotion` on every package the plan moves. It
+snapshot can be weeks older. So before a publishing run writes to R2, the workflow runs
+`bin/check-promotion` on every package the plan moves (dry runs skip
+this check so planning finishes quickly without checking links twice). It
 prepares the destination as the promotion would leave it, installs each
 package in a fresh container from there, and refuses the run when a binary
 needs a library or a symbol version that the destination lacks, unless the
@@ -559,7 +560,9 @@ An unknown author's PR shows **Awaiting build approval** and stays blocked
 until one of those applies. An author denounced in `VOUCHED.td` cannot be
 overridden by the label.
 
-A PR from a collaborator, bot or vouched author also merges itself.
+A PR from a collaborator, bot or vouched author also merges itself,
+unless the author is listed in `MERGE_BY_HAND` in
+`.github/scripts/auto-merge-pr.cjs`.
 `auto-merge-pr.yml` enables auto-merge when
 the PR targets `master`, is open, is not a draft, and changes only packages:
 files under `pkgbuilds/`, new files under `tests/`, and the lines of

@@ -426,6 +426,13 @@ dtc builds the tree with only the 30 duplicate unit address warnings the Purwa S
 
 No package carries either laptop's firmware, so Omarchy copies it from the laptop's Windows. The Wi-Fi needs board data linux-firmware doesn't have for HP's WCN6855 (103c:8d9a), and the sound card a topology no package ships.
 
+`2747` and `2863` are for the HP OmniBook 3 Laptop AI 16-ct0xxx (`hp,omnibook-3-16-ct0`), the Snapdragon C C1-10-100, an SC7280, whose tree is `linux-omarchy-dtbs`' `0056`. Tested on a 16-ct0 (board 8FD0).
+
+- `2747` keeps a mode on one layer mixer when the platform has a single DSPP. Since 7.0 SC7280 has 3D merge, so any mode wider than 1080 px takes two mixers, and a CTM or gamma LUT then wants two DSPPs where SC7280 has one: every commit carrying a CTM failed with -ENAVAIL, and Hyprland, which sets one on its first modeset, got no display without `AQ_NO_ATOMIC=1`. Mahadevan P's layer mixer rework (lore 20261008-lm_fixes_final-v4-0, not merged) fixes the same case; drop `2747` once it lands.
+- `2863` adds the ct0 to the QSEECOM allowlist, so it has EFI variables without `qcom_scm.qseecom=force`. SC7280's family isn't listed, as its Chromebooks have no QSEECOM. It follows `2861`, whose context is the list's first lines.
+
+Its QCC2072 Bluetooth on `uart7` works with `3003`.
+
 systemd doesn't list either laptop, so the package installs `x1p42100-hp-omnibook-3-oled.json`, 15 hardware IDs from two 14 owners' HWiNFO logs on jglathe/linux_ms_dev_kit#78, and `x1p42100-hp-omnibook-3-16.json`, 10 from the 16's SMBIOS table. Both leave out the IDs from the maker and family alone and from the family and panel, which the two sizes share, and those with the BIOS version, which systemd-stub doesn't read. The rest include each laptop's product name or board, 8EF1 for the 14 and 8EE6 for the 16. A 14 with an LCD gets the 14's OLED tree and no brightness control, as on jglathe's kernel.
 
 The package also installs `x1e84100-samsung-galaxy-book4-edge-16.json`, the five hardware IDs Antheas Kapenekakis's anatase kernel ships for the Galaxy Book4 Edge 16 with the X1E-84-100, so the image picks the tree `2590`-`2592` carry. None of them is one of the 14-inch model's IDs, including those from the maker, family and product name both sizes share.
@@ -659,3 +666,53 @@ The Surface Pro 11 patches (`2100` and up), built in an Arch Linux ARM environme
 The trees of `2510`-`2532` build against this recipe's patches on 7.3 (2026-11-03, their dtbs with `config.aarch64`), without dtc warnings. None of the four laptops has booted this kernel yet.
 
 `1115`, as `7.3-6`, built natively on an ASUS Ascent GX10 (GB10, BIOS GX10DGX.0106.2026.0707.0731) with `nvidia-open-dkms` 615.78.08 (2026-10-29): the driver logs "DVFSRC: not an N1x laptop, leaving firmware policy unchanged" and still writes BestPerf, with all four LPI states enabled. On `7.3-3`, with the write, the machine reset at idle or reported list and page corruption within 13-36 minutes in 7 of 7 boots. With power_wrap kept from probing it ran 12 h 41 min clean, and on 7.3-6 it has since run five days, idle and under GPU load, without a reset or a kernel warning.
+
+### `7.3.6-23` ARM PC rollup
+
+- `1119` (NVIDIA N1x NVMe s2idle, #4271): shut down NVMe drives during s2idle on the Surface Laptop Ultra and ASUS ProArt P16 so the drive does not stay hot and drain the battery in sleep.
+- `2378` (eDP v8 PHY lane resistor offsets, #4309): add `edp_lane1_res_offset` and `edp_lane3_res_offset` module parameters (validated `0x00`–`0x1f`, default `0x06`) for per-unit v8 TX tuning on Surface Laptop 8.
+- `2708` (eDP seamless refresh rate, #4308): allow seamless refresh-rate switches on MSM DP/DPU when only vertical back porch changes.
+- `2983` (Hamoa EC `0x42` probe resilience): keep `qcom-hamoa-ec` probing when EC thermal-capabilities command `0x42` returns zeros or fails (such as on Lenovo IdeaPad Slim 3x), preserving `KEY_MICMUTE` and `0x20` Tj temperature reporting while falling back to fan 0 when the device tree declares `#cooling-cells`.
+- `3003`–`3004` (Qualcomm QCC2072 UART Bluetooth, #4375): add QCC2072 support to `btqca`/`hci_qca` and `pwrseq-pcie-m2` for Glymur laptops whose M.2 card wires Bluetooth over UART (boards without a `bluetooth` UART child node still need their own DT patch).
+- `3010`–`3011` (Glymur PCIe GDSC collapse voting, #4429): enable collapse voting on Glymur PCIe GDSCs (preserving `GENPD_FLAG_ACTIVE_WAKEUP` from `2850`/`2897`) and force mem/periph core retention on pipe clocks for `s2idle`.
+
+### Glymur Iris video decoder/encoder (`3012`–`3024`)
+
+Backports Qualcomm's upstream Glymur (Snapdragon X2 Elite / VPU3.6) support for `qcom-iris` (`7.3.6-24`, #4243):
+
+- `3012`–`3015`: Vishnu Reddy's unbind-path fixes (`[PATCH v3 0/4] media: iris: Fix issues in the driver unbind path`, lore `20261119-iris-handle-unbind-v3-0-52d467a13907@oss.qualcomm.com`).
+- `3016`–`3018`: Vikash Garodia's context-bank subnode support (`[PATCH v7 04–06/12] media: iris: Migrate iommus to iris sub nodes`, lore `20261120-vpu_iommu_iova_handling-v7-0-25a771235a7f@oss.qualcomm.com`), keeping 7.3.6's `iris_reserve_iova_region()` applied to `core->np_dev` when present (falling back to `core->dev` for existing X1E/X1P/SM8x50 device trees) because 7.3.6 does not yet carry `of_iommu` `iommu-ranges` support.
+- `3019`–`3024`: Mukesh Ojha and Vishnu Reddy's Glymur platform support (`[PATCH v12 2–7/9] media: iris: Add support for glymur platform`, lore `20261125-glymur-v12-0-5c34dfd73fc2@oss.qualcomm.com`): EL2 Secure PAS IOMMU mapping (`video-firmware` child node), per-block clock/power-domain descriptors, VPU3.6 power sequence, `CPU_CS_SCIACMDARG3` bootup register hook, dual-core scheduling, and `glymur_data`.
+
+Tested on the ASUS Zenbook A14 UX3407NA (`7.3.6-20-omarchy`, rebuilt `qcom-iris` module loaded via `hw-test kernel load qcom-iris` with the Glymur Iris device tree and ASUS's signed `qcvss8480.mbn`): H.264 (`hw-test video`, 60 frames 720p in 0.2 s), HEVC, and VP9 hardware decode plus H.264 hardware encode all run with no kernel warnings or SMMU faults. Drop once rebasing onto a kernel that carries these series.
+
+### Qualcomm Glymur WCD9378 ("Tambora") SDCA headset codec (`3030`–`3037`)
+
+Backports Qualcomm Glymur's WCD9378 SDCA headset codec stack (`7.3.6-25`, #4365) from Srinivas Kandagatla's `glymur` tree (https://github.com/Srinivas-Kandagatla/linux/tree/glymur and lore series `20260925161049.758913-1`, `20261123171411.444381-1`, `20261125171831.1458954-1`, `20261127155520.358909-1`) plus jack-detection and volume-cap fixes validated on the ASUS Zenbook A14 UX3407NA:
+
+- `3030` adds `lpasscc-glymur` (`CONFIG_SC_LPASSCC_GLYMUR=m`) for the `swr_audio_cgcr` resets of `swr1` and `swr2`.
+- `3031` adds `LPASS_CODEC_VERSION_2_9` handling to `lpass-rx-macro`.
+- `3032` skips the SoundWire bps mismatch check for PDM capture streams.
+- `3033` adds SoundWire multi-master (`swr2` primary + `swr1` dependent), `SCP_ADDRPAGE1/2` caching, `qcom,ports-ch-mask`, link-stop waiting, and PCM port support (routed through `qcom_swrm_port_reg_write()`) to `soundwire-qcom` while preserving Omarchy's `2290`/`2292`/`2438` fixes.
+- `3034` checks `slave->sdca_data.num_functions` alongside `slave->id.class_id` in `soundwire/bus.c` so DT-seeded SDCA slaves with `class_id == 0` (such as WCD9378) dispatch `SDW_DP0_SDCA_CASCADE` IRQs.
+- `3035` backports non-ACPI/DT SDCA class library support (`CONFIG_SND_SOC_SDCA_CLASS=m`, `CONFIG_SND_SOC_SDCA_CLASS_FUNCTION=m`), `SDCA_FUNCTION_TYPE_SIMPLE_JACK`, PDM terminal marking, `sdca_asoc_narrow_dai_caps()`, non-contiguous channel-list startup constraints (`sdca_asoc_set_constraints()`), and `sdca_class_ops.set_jack`.
+- `3036` handles mechanical-only `SDCA_DETECTED_MODE_JACK_UNKNOWN` in `sdca_jack_process()` by selecting `SDCA_TERM_TYPE_HEADPHONE_JACK` when hardware `Selected Mode` remains `JACK_UNPLUGGED`.
+- `3037` adds the Qualcomm Tambora WCD9378 SDCA codec driver (`CONFIG_SND_SOC_WCD9378_SDCA=m`) with `FU 6` headphone volume capped at `-84..0 dB`, 8-bit PDE/GE control widths (fixing UBSAN), factory DSDT `GE 35` modes (3/4), MBHC RCO/bias/pull-up/L_DET arming with runtime PM hold in `set_jack`, and `interrupt_callback` clearing W1C `SDW_DP0_SDCA_CASCADE` and toggling single-edge `MECH_DET_TYPE`.
+
+Tested on an ASUS Zenbook A14 UX3407NA (`7.3.6-20-omarchy`) with all eight modules loaded against the test device tree, updated topology, and UCM profile: clean headphone playback with zero UBSAN or `MAX_RETRY` warnings and automatic plug/unplug switching between Speakers and Headphones.
+
+### Surface Laptop 7 camera drivers (`3005`–`3006`)
+
+`3005` and `3006` (#2874) are driver changes the Surface Laptop 7's two cameras need before `linux-omarchy-dtbs` can describe them correctly. They change nothing for the trees this kernel ships today.
+
+- `3005` lets `ov02c10` run from a 12 MHz clock with a 250 MHz link next to the 19.2 MHz and 400 MHz it insisted on (ordered after `2935`). Tested on Surface Laptop 7 15" and 13.8" at 30.00 fps; trees with 19.2 MHz behave as before.
+- `3006` limits `vd55g0` exposure to manual <= 100 lines in >= 1750-line frames while a sensor GPIO named by `st,leds` strobes an IR LED, keeping the limits in force unless the strobe is confirmed off (preserving `flash_en` on retry failure if already armed).
+
+### Adreno `drm/msm` `VM_BIND` teardown leak and UAF fixes (`3040`–`3041`)
+
+Fixes permanent GEM BO, VM, IOMMU page-table, and submitqueue leaks (plus a scheduler use-after-free) when a multi-threaded `VM_BIND` client such as Chromium's GPU process exits or closes a submitqueue while `VM_BIND` jobs are queued:
+
+- `3040` (`Fixes: 2e6a8a1fe2b2`) clears `job->bos_pinned` in `msm_vma_job_run()`, unpins any still-pinned BOs and drops `op->obj` references for unexecuted `job->vm_ops` entries in `msm_vma_job_free()`, and moves `wake_up(&vm->prealloc_throttle.wait)` before `msm_submitqueue_put(job->queue)`.
+- `3041` (`Fixes: 92395af63a99`) destroys `VM_BIND` scheduler entities directly in `msm_submitqueue_close()` (before `msm_gem_vm_close()` destroys `vm->sched`) and in `msm_submitqueue_remove()` (marking `queue->closed` under `queue->lock`), and checks `queue->closed` in `msm_ioctl_vm_bind()` before creating a job.
+
+Root-caused via `ftrace` and a 2-thread reproducer on HP OmniBook Ultra 14 (`Adreno X2-90`, `7.3.6-20-omarchy`), compile-tested with `W=1`, and validated across 170,000+ WebGPU CTS cases with zero leaked kernel GEM BOs, zero GPU faults, and zero crashes. Drop once upstreamed and backported into the base kernel.
