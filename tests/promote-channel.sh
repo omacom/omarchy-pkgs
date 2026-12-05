@@ -37,7 +37,7 @@ recipe dropped '{"source": "local"}' "" aarch64
 
 # minimal real packages via makepkg; a second name makes a split package
 mkpkg() { # mkpkg <base> <pkgrel> [second pkgname]
-  local d="$T/src/$1-$2"; mkdir -p "$d"; cd "$d"
+  local d="$T/src/$1-${PKGVER:+$PKGVER-}$2"; mkdir -p "$d"; cd "$d"
   {
     if [[ -n ${3:-} ]]; then
       printf 'pkgbase=%s\npkgname=(%s %s)\n' "$1" "$1" "$3"
@@ -46,7 +46,7 @@ mkpkg() { # mkpkg <base> <pkgrel> [second pkgname]
     else
       printf 'pkgname=%s\npackage(){ install -Dm644 /dev/null "$pkgdir/usr/share/%s-%s"; }\n' "$1" "$1" "$2"
     fi
-    printf 'pkgver=1.0\npkgrel=%s\narch=(x86_64)\n' "$2"
+    printf 'pkgver=%s\npkgrel=%s\narch=(x86_64)\n' "${PKGVER:-1.0}" "$2"
   } > PKGBUILD
   if (( EUID == 0 )); then
     id -u fixture >/dev/null 2>&1 || useradd -m fixture
@@ -409,3 +409,28 @@ else
   grep -q 'Destination checksum mismatch' "$T/out" && [[ "$(sha256sum "$REMOTE/rc/x86_64/omarchy.db.tar.zst")" == "$rc_db_pre_race" ]] \
     && pass "post-copy empty-MD5 mismatch refuses and leaves rc db untouched" || fail "post-copy empty-MD5 race"
 fi
+
+# Pinned prereleases (alpha/beta/rc) in rc must be refused before reaching stable.
+for pre_ver in 4.1.0alpha1 4.1.0beta2 4.1.0rc1; do
+  PKGVER="$pre_ver" pub rc $(PKGVER="$pre_ver" mkpkg pinned 1)
+  stable_db_pre=$(sha256sum "$REMOTE/stable/x86_64/omarchy.db.tar.zst")
+  if "$BIN/promote-channel" --remote "$REMOTE" --from rc --to stable --arch x86_64 --record "$T/record" pinned >"$T/out" 2>&1; then
+    fail "pinned prerelease $pre_ver should be refused on stable"
+  else
+    grep -q "Refusing to promote pinned prerelease pinned ${pre_ver}-1 into stable" "$T/out" \
+      && [[ "$(sha256sum "$REMOTE/stable/x86_64/omarchy.db.tar.zst")" == "$stable_db_pre" ]] \
+      && [[ ! -e "$REMOTE/stable/x86_64/pinned-${pre_ver}-1-x86_64.pkg.tar.zst" ]] \
+      && pass "pinned prerelease ${pre_ver}-1 is refused before copying to stable" || fail "pinned prerelease $pre_ver"
+  fi
+done
+if "$BIN/promote-channel" --remote "$REMOTE" --dry-run --from rc --to stable --arch x86_64 pinned >"$T/out" 2>&1; then
+  fail "pinned prerelease dry-run on stable should also refuse"
+else
+  grep -q "Refusing to promote pinned prerelease pinned 4.1.0rc1-1 into stable" "$T/out" \
+    && pass "pinned prerelease dry-run on stable refuses fast" || fail "pinned prerelease dry-run"
+fi
+# Final release version of a pinned package still promotes to stable cleanly.
+PKGVER=4.1.0 pub rc $(PKGVER=4.1.0 mkpkg pinned 1)
+"$BIN/promote-channel" --remote "$REMOTE" --from rc --to stable --arch x86_64 --record "$T/record" pinned >"$T/out" 2>&1 \
+  && [[ "$(entries stable)" == *"pinned-4.1.0-1 "* ]] \
+  && pass "pinned final release 4.1.0-1 promotes cleanly to stable" || fail "pinned final release"
