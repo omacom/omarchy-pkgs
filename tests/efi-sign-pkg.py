@@ -1567,5 +1567,56 @@ class EfiSignPkgTest(unittest.TestCase):
         )
         self.assertEqual((raw_dir / k_aa64_signed).read_bytes(), (wd / "build-output/edge/aarch64" / k_aa64_signed).read_bytes())
 
+    def test_inspect_reports_unsigned_sha256_and_sig_status(self) -> None:
+        pe_aa64 = build_minimal_pe64(b"aarch64-inspect-test", machine=0xAA64)
+        expected_sha = sha256_hex(pe_aa64)
+        target = "usr/lib/modules/7.3.6-32-omarchy/vmlinuz.efi.signed"
+        raw_pkg = self.tmp / "linux-omarchy-efi-signed-7.3-7-aarch64.pkg.tar.zst"
+        write_pkg(
+            raw_pkg,
+            pe_aa64,
+            pkgname="linux-omarchy-efi-signed",
+            pkgver="7.3-7",
+            arch="aarch64",
+            target_path=target,
+            include_sibling=False,
+        )
+
+        # Without --sig-dir
+        res = self.run_tool("inspect", str(raw_pkg))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(
+            res.stdout.strip(),
+            f"linux-omarchy-efi-signed\taarch64\t{target}\t{expected_sha}",
+        )
+
+        # With --sig-dir when signature is missing
+        res = self.run_tool("inspect", "--sig-dir", str(self.sig_dir), str(raw_pkg))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(
+            res.stdout.strip(),
+            f"linux-omarchy-efi-signed\taarch64\t{target}\t{expected_sha}\tmissing",
+        )
+
+        # With --sig-dir when signature is present
+        sig_bytes = sign_detached(pe_aa64, self.boot_key, self.boot_crt, self.tmp)
+        (self.sig_dir / f"{expected_sha}.sig").write_bytes(sig_bytes)
+        res = self.run_tool("inspect", "--sig-dir", str(self.sig_dir), str(raw_pkg))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(
+            res.stdout.strip(),
+            f"linux-omarchy-efi-signed\taarch64\t{target}\t{expected_sha}\tpresent",
+        )
+
+        # Already-signed package is rejected
+        signed_pkg = self.tmp / "signed.pkg.tar.zst"
+        attach_res = self.run_tool(
+            "attach", "--sig-dir", str(self.sig_dir), "--cert", str(self.root_crt), str(raw_pkg), str(signed_pkg)
+        )
+        self.assertEqual(attach_res.returncode, 0, attach_res.stderr)
+        res = self.run_tool("inspect", str(signed_pkg))
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("already signed", res.stderr)
+
 if __name__ == "__main__":
     unittest.main()
