@@ -49,10 +49,23 @@ def check_release_rc_pins(repo_root):
     pins, build, publish = jobs.get('pins') or {}, jobs.get('build') or {}, jobs.get('publish') or {}
     rc_expr, ver_expr = '${{ needs.pins.outputs.rc_commit }}', '${{ needs.pins.outputs.pkgver }}'
 
+    # 0. pins job fails fast before checkout if dispatched from a ref other than master.
+    pin_steps = pins.get('steps') or []
+    guard = pin_steps[0] if pin_steps else None
+    guard_env = (guard or {}).get('env') or {}
+    if not guard or not guard.get('run') or guard_env.get('WORKFLOW_REF') != '${{ github.ref }}':
+        errs.append('release-rc.yml: pins job must start with a ref guard passing WORKFLOW_REF=${{ github.ref }}')
+    else:
+        for ref, want_rc in (('refs/heads/master', 0), ('refs/heads/rc', 1)):
+            res_ref = subprocess.run(['bash', '-c', guard['run']], env={'PATH': '/usr/bin:/bin', 'WORKFLOW_REF': ref}, capture_output=True, text=True)
+            if (res_ref.returncode == 0) != (want_rc == 0):
+                errs.append(f'release-rc.yml: ref guard returned {res_ref.returncode} for {ref}, want {"0" if want_rc == 0 else "non-zero"}')
+            if want_rc != 0 and '::error::' not in res_ref.stdout + res_ref.stderr:
+                errs.append(f'release-rc.yml: ref guard must emit ::error:: for {ref}')
+
     # 1. Non-matrix pins job resolves refs/heads/rc once and exports commit + pkgver.
     if (pins.get('strategy') or {}).get('matrix'):
         errs.append('release-rc.yml: pins job must not use a matrix')
-    pin_steps = pins.get('steps') or []
     co = next((s for s in pin_steps if (s.get('uses') or '').startswith('actions/checkout@') and (s.get('with') or {}).get('ref') == 'refs/heads/rc'), None)
     co_id = (co or {}).get('id')
     resolve = next((s for s in pin_steps if s.get('run') and 'git archive' in code(s['run'])), None)
