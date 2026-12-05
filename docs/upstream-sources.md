@@ -326,11 +326,7 @@ excluded from automatic AUR updates and retain manual maintenance holds.
   ecosystem and rebuild set.
 - `linuxqq`, `spark-hwmon-dkms`, and `yt6801-dkms`: retain their watch
   declarations while held for manual verification.
-- `superwhisper-bin`: held at `1:1.3.1` because 1.4.0's `shortcut-bridge`
-  ignores its pipe closing and blocks SIGTERM, so Hyprland freezes at startup
-  in `pclose()` when it reloads the Lua that started the bridge. Keeps its watch;
-  lifting the hold means removing `"sync": false` once a release fixes the
-  bridge, with `epoch=1` kept so later versions still sort above `1:1.3.1`.
+- `superwhisper-bin`: bumped by hand; 1.4.1 was checked to exit when its pipe closes, with no help from Hyprland, and on a plain SIGTERM. 1.4.0's `shortcut-bridge` froze Hyprland at login in `pclose()`, and Omarchy's guard against a backend's process doing that (omacom/omarchy#21775) only protects machines running an Omarchy release that carries it. Keeps its watch; lifting the hold means removing `"sync": false` once that release is out, after checking that the sync keeps `epoch=1` so later versions still sort above `1:1.3.1`.
 
 **Hardware, boot, firmware, and pinned local holds without upstream watches (22):**
 - Apple Silicon / Aurora boot, kernel, audio, and graphics: `alsa-ucm-conf-aurora`,
