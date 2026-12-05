@@ -1,0 +1,62 @@
+From d63122f0fb1a95290deb4123ba93f34bc944ab5b Mon Sep 17 00:00:00 2001
+From: Birk Skyum <birk.skyum@pm.me>
+Date: Sat, 5 Dec 2026 05:11:06 +0100
+Subject: [PATCH] FEXServer: pass allow_other,default_permissions for root FUSE
+ RootFS mounts
+
+When FEXServer runs as root (for example under sudo, pkexec, or a systemd
+service), erofsfuse and squashfuse mount the RootFS without allow_other by
+default. The kernel FUSE driver then returns EACCES to any non-zero euid,
+including a root x86-64 guest that temporarily drops privileges via
+setresuid/seteuid to access a user file. Those RootFS openat2 lookups fail
+with EACCES and FEX falls through to host ARM64 libraries (such as
+/usr/lib/gconv/UTF-32.so), breaking iconv/nss in the guest.
+
+Pass -o allow_other,default_permissions when geteuid() == 0 so both root
+and dropped-euid accesses traverse the read-only RootFS while the kernel
+continues enforcing POSIX file permissions. Non-root mounts are unchanged.
+---
+ Source/Tools/FEXServer/SquashFS.cpp | 20 +++++++++++++++-----
+ 1 file changed, 15 insertions(+), 5 deletions(-)
+
+diff --git a/Source/Tools/FEXServer/SquashFS.cpp b/Source/Tools/FEXServer/SquashFS.cpp
+index f040ead..de162ac 100644
+--- a/Source/Tools/FEXServer/SquashFS.cpp
++++ b/Source/Tools/FEXServer/SquashFS.cpp
+@@ -16,6 +16,7 @@
+ #include <sys/stat.h>
+ #include <sys/wait.h>
+ #include <thread>
++#include <unistd.h>
+ 
+ namespace SquashFS {
+ 
+@@ -137,11 +138,20 @@ static bool MountRootFSImagePath(const fextl::string& SquashFS, bool EroFS) {
+   if (pid == 0) {
+     // Child
+     close(fds[0]); // Close read side
+-    const char* argv[4];
+-    argv[0] = EroFS ? "erofsfuse" : "squashfuse";
+-    argv[1] = SquashFS.c_str();
+-    argv[2] = MountFolder.c_str();
+-    argv[3] = nullptr;
++    const char* argv[6];
++    int argc = 0;
++    argv[argc++] = EroFS ? "erofsfuse" : "squashfuse";
++    if (geteuid() == 0) {
++      // FUSE restricts root mounts to uid 0 unless allow_other is set, so a
++      // root guest that temporarily drops euid (e.g. via setresuid) gets
++      // EACCES on RootFS lookups and falls through to host ARM64 libraries.
++      // Pair with default_permissions so the kernel still enforces POSIX modes.
++      argv[argc++] = "-o";
++      argv[argc++] = "allow_other,default_permissions";
++    }
++    argv[argc++] = SquashFS.c_str();
++    argv[argc++] = MountFolder.c_str();
++    argv[argc] = nullptr;
+ 
+     // A 4K page process can't read /dev/fuse on Aurora's 16K kernels, so run
+     // the helper and its mount helper with native pages. Other kernels reject
+-- 
+2.56.1
+
