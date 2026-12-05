@@ -330,6 +330,10 @@ case "$cmd" in
         omarchy-promotion-check:*-*) ch=${arg##*-} ;;
       esac
     done
+    if [[ " $* " == *" warm-cache "* ]]; then
+      printf 'warm-cache %s\n' "$ch" >> "$FAKE_LOG"
+      exit 0
+    fi
     last=${!#}
     if [[ $last == https://* ]]; then
       pkg=${*: -2:1}
@@ -469,8 +473,11 @@ run_promo_case excused-erc edge rc "$T/plan-one" \
 
 ! run_promo_case multi-rs rc stable "$T/plan-multi" \
   && grep -q '^prepare-view stable$' "$T/fake.log" \
+  && grep -q '^warm-cache stable$' "$T/fake.log" \
   && grep -q '^prepare-view rc$' "$T/fake.log" \
+  && grep -q '^warm-cache rc$' "$T/fake.log" \
   && grep -q '^prepare edge$' "$T/fake.log" \
+  && ! grep -q '^warm-cache edge$' "$T/fake.log" \
   && [[ $(grep '^inspect rc ' "$T/fake.log" | sort | tr '\n' ';') == "inspect rc brokenrc;inspect rc excused;inspect rc unrelated;" ]] \
   && [[ $(grep '^inspect edge ' "$T/fake.log" | sort | tr '\n' ';') == "inspect edge brokenrc;inspect edge excused;" ]] \
   && grep -q '^  /usr/bin/u: libcrypto.so.4 => not found$' "$T/promo.out" \
@@ -552,3 +559,59 @@ printf '[core]\n' > "$T/prep-pacman.conf"
 FAKE_FAIL_RM=1 run_promo_case excused-erc edge rc "$T/plan-one" \
   && grep -q '^rm-f .*-rc .*-edge$' "$T/fake.log" \
   && pass "cleanup force-removes every prepared container after a failed rm" || fail "rm-cleanup: $(cat "$T/fake.log")"
+
+# warm_cache resolves unique repo/name targets and invokes download-only pacman -Sddw;
+# empty resolution succeeds cleanly under set -euo pipefail.
+: > "$T/warm.log"
+(
+  source "$ROOT/helpers/fast-ring-check.sh"
+  pacman() {
+    if [[ " $* " == *" --print "* ]]; then
+      printf 'promoted/alpha\ncore/dep\ncore/dep\n'
+      return 0
+    fi
+    printf '%s\n' "$*" > "$T/warm.log"
+  }
+  warm_cache "$T/warm-dir" alpha beta
+) && [[ "$(cat "$T/warm.log")" == "-Sddw --noconfirm --ask 4 --cachedir $T/warm-dir core/dep promoted/alpha" ]] \
+  && pass "warm_cache deduplicates repo/name targets and runs pacman -Sddw into cachedir" || fail "warm_cache: $(cat "$T/warm.log")"
+
+: > "$T/warm-empty.log"
+(
+  source "$ROOT/helpers/fast-ring-check.sh"
+  pacman() {
+    if [[ " $* " == *" --print "* ]]; then
+      return 1
+    fi
+    printf 'unexpected:%s\n' "$*" > "$T/warm-empty.log"
+  }
+  warm_cache "$T/warm-dir" alpha
+) && [[ ! -s "$T/warm-empty.log" ]] \
+  && pass "warm_cache succeeds cleanly when no targets resolve" || fail "warm_cache empty: $(cat "$T/warm-empty.log")"
+
+# check_plan checks /var/cache/pacman/pkg before PKG_CACHE_DIR, matching pacman's CacheDir order.
+mkdir -p "$T/plan-cache"
+printf 'cached' > "$T/plan-cache/alpha-1-1-x86_64.pkg.tar.zst"
+(
+  source "$ROOT/helpers/fast-ring-check.sh"
+  pacman() {
+    if [[ $1 == -Sddp ]]; then printf 'alpha-1-1-x86_64.pkg.tar.zst\n'; return 0; fi
+    return 0
+  }
+  check() { printf '%s\n' "$2" > "$1"; }
+  PKG_CACHE_DIR="$T/plan-cache" check_plan "$T/plan-cache.out" "alpha=alpha-1-1-x86_64.pkg.tar.zst"
+) && [[ "$(cat "$T/plan-cache.out")" == "$T/plan-cache/alpha-1-1-x86_64.pkg.tar.zst" ]] \
+  && pass "check_plan uses pre-warmed package from PKG_CACHE_DIR when not in writable cache" || fail "check_plan cache: $(cat "$T/plan-cache.out")"
+
+mkdir -p "$T/plan-rw-cache"
+printf 'fresh' > "$T/plan-rw-cache/alpha-1-1-x86_64.pkg.tar.zst"
+(
+  source "$ROOT/helpers/fast-ring-check.sh"
+  pacman() {
+    if [[ $1 == -Sddp ]]; then printf 'alpha-1-1-x86_64.pkg.tar.zst\n'; return 0; fi
+    return 0
+  }
+  check() { printf '%s\n' "$2" > "$1"; }
+  PACMAN_PKG_DIR="$T/plan-rw-cache" PKG_CACHE_DIR="$T/plan-cache" check_plan "$T/plan-rw.out" "alpha=alpha-1-1-x86_64.pkg.tar.zst"
+) && [[ "$(cat "$T/plan-rw.out")" == "$T/plan-rw-cache/alpha-1-1-x86_64.pkg.tar.zst" ]] \
+  && pass "check_plan prefers writable cache over PKG_CACHE_DIR when both exist" || fail "check_plan rw precedence: $(cat "$T/plan-rw.out")"
