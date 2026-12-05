@@ -139,14 +139,15 @@ jq -e -s '[.[] | select(.type=="slot")] | length == 1 and .[0].status == "publis
 promote && grep -q 'already up to date' "$T/out" && [[ $(plan_action alpha) == current ]] \
   && pass "a second run finds nothing to do" || fail "rerun"
 
-# Batches split between pkgbases, never inside one; each batch is a slot.
+# Server-side promotion accepts --batch-bytes for compatibility and publishes
+# all packages (including split packages) in one atomic slot.
 pub edge $(pkgf alpha 3) $(pkgf split 2) $(pkgf big 2)
 : > "$T/record"
-promote --batch-bytes 1 || fail "batched promotion failed"
-jq -e -s '[.[] | select(.type=="slot")] | length == 3 and all(.status == "published")' "$T/record" >/dev/null \
+promote --batch-bytes 1 || fail "promotion with --batch-bytes failed"
+jq -e -s '[.[] | select(.type=="slot")] | length == 1 and all(.status == "published")' "$T/record" >/dev/null \
   && jq -e -s '[.[] | select(.type=="slot") | .packages | select(index("split-1.0-2-x86_64"))] | length == 1 and (.[0] | index("split-extra-1.0-2-x86_64"))' "$T/record" >/dev/null \
   && [[ "$(entries rc)" == "ahead-1.0-3 alpha-1.0-3 big-1.0-2 fast-1.0-1 pinned-1.0-1 split-1.0-2 split-extra-1.0-2 " ]] \
-  && pass "small batches publish base by base and keep split packages together" || fail "batches: $(cat "$T/record")"
+  && pass "server-side promotion accepts --batch-bytes and publishes in one slot" || fail "batches: $(cat "$T/record")"
 
 # A named pkgbase limits the run to it.
 pub edge $(pkgf alpha 4) $(pkgf big 3)
@@ -298,23 +299,35 @@ else
 fi
 
 # rc -> stable: pinned packages move there (stable gets the release pair by
-# promotion); fast-ring ones are published at merge. Use --batch-bytes 1 and
-# record every publish-artifact invocation to verify only batch 1 gets --init.
+# promotion); fast-ring ones are published at merge. Server-side promotion
+# copies directly from rc to stable without invoking publish-artifact or GPG.
 mv "$BIN/publish-artifact" "$BIN/publish-artifact.real"
 cat <<WRAP_EOF > "$BIN/publish-artifact"
 #!/bin/bash
-printf '%s\n' "\$*" >> "$T/pub-args.log"
-exec "$BIN/publish-artifact.real" "\$@"
+echo "unexpected publish-artifact invocation" >&2
+exit 99
 WRAP_EOF
 chmod +x "$BIN/publish-artifact"
-: > "$T/pub-args.log"
 : > "$T/record"
-"$BIN/promote-channel" --init --batch-bytes 1 --remote "$REMOTE" --from rc --to stable --arch x86_64 --record "$T/record" >"$T/out" 2>&1 || fail "rc -> stable"
+env -u GPG_PRIVATE_KEY -u GPG_PASSPHRASE "$BIN/promote-channel" --init --batch-bytes 1 --remote "$REMOTE" --from rc --to stable --arch x86_64 --record "$T/record" >"$T/out" 2>&1 || fail "rc -> stable"
 mv "$BIN/publish-artifact.real" "$BIN/publish-artifact"
-batch_count=$(wc -l < "$T/pub-args.log")
-(( batch_count >= 2 )) && head -n 1 "$T/pub-args.log" | grep -q -- '--init' \
-  && ! tail -n +2 "$T/pub-args.log" | grep -q -- '--init' \
-  && pass "multi-batch promote --init passes --init only to the first batch ($batch_count batches)" || fail "batch --init args: $(cat "$T/pub-args.log")"
+cmp -s "$REMOTE/rc/x86_64/pinned-1.0-1-x86_64.pkg.tar.zst.sig" "$REMOTE/stable/x86_64/pinned-1.0-1-x86_64.pkg.tar.zst.sig" \
+  && [[ -f "$REMOTE/stable/x86_64/omarchy.files.tar.zst" && -f "$REMOTE/stable/x86_64/omarchy.files" && -f "$REMOTE/stable/x86_64/omarchy.db" ]] \
+  && pass "server-side promote --init runs without GPG or publish-artifact and copies .sig + metadata" || fail "server-side promote artifacts"
+
+# Destination same-name collision with different bytes must refuse and leave destination DB untouched.
+pub edge $(mkpkg alpha 6)
+printf 'corrupt-dest-bytes' > "$REMOTE/rc/x86_64/alpha-1.0-6-x86_64.pkg.tar.zst"
+rc_db_pre_coll=$(sha256sum "$REMOTE/rc/x86_64/omarchy.db.tar.zst")
+if promote alpha; then
+  rm -f "$REMOTE/rc/x86_64/alpha-1.0-6-x86_64.pkg.tar.zst"
+  fail "destination collision with different bytes should refuse"
+else
+  rm -f "$REMOTE/rc/x86_64/alpha-1.0-6-x86_64.pkg.tar.zst"
+  grep -q 'DIFFERENT bytes, refusing to overwrite' "$T/out" \
+    && [[ "$(sha256sum "$REMOTE/rc/x86_64/omarchy.db.tar.zst")" == "$rc_db_pre_coll" ]] \
+    && pass "destination collision with different bytes fails closed" || fail "dest collision"
+fi
 [[ $(plan_action pinned) == promote && $(plan_action fast) == hold ]] && [[ "$(entries stable)" == *"pinned-1.0-1 "* ]] \
   && pass "rc -> stable carries the pinned pair and holds the fast ring" || fail "stable promotion: $(entries stable)"
 
@@ -335,3 +348,40 @@ fastring --to rc && [[ $(plan_action fast) == current ]] && pass "--fast-ring is
 if "$BIN/promote-channel" --remote "$REMOTE" --fast-ring --from rc --to stable --arch x86_64 >"$T/out" 2>&1; then
   fail "--fast-ring from rc should refuse"
 else grep -q 'fast ring follows edge' "$T/out" && pass "--fast-ring only follows edge" || fail "fast-ring direction reason"; fi
+
+# Missing .sig in source refuses and leaves destination DB untouched.
+pub edge $(mkpkg alpha 7)
+mv "$REMOTE/edge/x86_64/alpha-1.0-7-x86_64.pkg.tar.zst.sig" "$T/alpha7.sig.bak"
+rc_db_pre_sig=$(sha256sum "$REMOTE/rc/x86_64/omarchy.db.tar.zst")
+if promote alpha; then
+  mv "$T/alpha7.sig.bak" "$REMOTE/edge/x86_64/alpha-1.0-7-x86_64.pkg.tar.zst.sig"
+  fail "missing source .sig should refuse"
+else
+  mv "$T/alpha7.sig.bak" "$REMOTE/edge/x86_64/alpha-1.0-7-x86_64.pkg.tar.zst.sig"
+  grep -q 'is missing in edge' "$T/out" && [[ "$(sha256sum "$REMOTE/rc/x86_64/omarchy.db.tar.zst")" == "$rc_db_pre_sig" ]] \
+    && pass "missing source .sig refuses and preserves rc db" || fail "missing source .sig"
+fi
+
+# Destination .sig collision with different bytes refuses; identical-byte package + .sig reuse succeeds.
+cp "$REMOTE/edge/x86_64/alpha-1.0-7-x86_64.pkg.tar.zst" "$REMOTE/rc/x86_64/alpha-1.0-7-x86_64.pkg.tar.zst"
+printf 'wrong-sig-bytes' > "$REMOTE/rc/x86_64/alpha-1.0-7-x86_64.pkg.tar.zst.sig"
+if promote alpha; then
+  fail "destination .sig collision should refuse"
+else
+  grep -q 'DIFFERENT bytes, refusing to overwrite' "$T/out" \
+    && pass "destination .sig collision with different bytes refuses" || fail "dest .sig collision"
+fi
+cp "$REMOTE/edge/x86_64/alpha-1.0-7-x86_64.pkg.tar.zst.sig" "$REMOTE/rc/x86_64/alpha-1.0-7-x86_64.pkg.tar.zst.sig"
+promote alpha && grep -q 'Already published with identical bytes, reusing: alpha-1.0-7-x86_64.pkg.tar.zst' "$T/out" \
+  && [[ "$(entries rc)" == *"alpha-1.0-7 "* ]] \
+  && pass "identical destination package and .sig are reused cleanly" || fail "dest reuse"
+
+# Missing omarchy.files.tar.zst on source fails closed and leaves rc db untouched.
+pub edge $(mkpkg alpha 8)
+rc_db_pre_files=$(sha256sum "$REMOTE/rc/x86_64/omarchy.db.tar.zst")
+if PATH="$FAKEBIN:$PATH" FAIL_COPYTO_RC=1 FAIL_COPYTO_MATCH="omarchy.files.tar.zst" promote alpha; then
+  fail "failed omarchy.files.tar.zst pull should refuse"
+else
+  grep -q 'Failed to pull omarchy.files.tar.zst' "$T/out" && [[ "$(sha256sum "$REMOTE/rc/x86_64/omarchy.db.tar.zst")" == "$rc_db_pre_files" ]] \
+    && pass "missing source omarchy.files.tar.zst fails closed" || fail "missing files db"
+fi
