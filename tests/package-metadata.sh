@@ -59,6 +59,8 @@ review() { # review <name> <json>: validate a package declaring it
 }
 review reviewed "{\"source\": \"local\", \"review\": true, $watch}" >/dev/null &&
   pass "review with an upstream watch is fine" || fail "review with a watch refused"
+review reviewed-rebuild '{"source": "local", "review": true, "rebuild_on": ["qt6-base"]}' >/dev/null &&
+  pass "review with rebuild_on is fine" || fail "review with rebuild_on refused"
 out=$(review review-string "{\"source\": \"local\", \"review\": \"yes\", $watch}") && fail "a string review accepted"
 [[ $out == *"review"*"must be boolean"* ]] && pass "review must be boolean" || fail "unexpected message: $out"
 out=$(review review-auto "{\"source\": \"local\", \"review\": true, \"auto_merge\": true, $watch}") && fail "review with auto_merge accepted"
