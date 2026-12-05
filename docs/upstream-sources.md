@@ -121,8 +121,11 @@ newer release turns a ready PR back into a draft and takes auto-merge off
 before it pushes the update (`hold-reviewed-pr.sh`), so the new release gets
 its own review.
 `review` cannot be combined with `auto_merge`, and needs an upstream watch,
-provider or hook. Outside the Asahi-derived table below, `facetimehd-dkms`,
-`intel-media-driver`, `libva-nvidia-driver`, and `superwhisper-bin` also set `"review": true`.
+provider, hook, or `rebuild_on` (for rebuild-only packages that need
+maintainer review or signing before merge; see
+[`docs/rebuild-triggers.md`](rebuild-triggers.md)). Outside the Asahi-derived
+table below, `facetimehd-dkms`, `intel-media-driver`, `libva-nvidia-driver`,
+`linux-omarchy-efi-signed`, and `superwhisper-bin` also set `"review": true`.
 
 ### Enable unattended branch updates
 
