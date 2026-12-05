@@ -24,7 +24,7 @@ def promote_step_script(wf):
 
 def run_promote_guard(script, *, plan_result, check_result, proof_run, dry_run):
     """Execute the real pre-publish guard prefix of the Promote step in bash."""
-    marker = "# repo-add, gpg, bsdtar and vercmp"
+    marker = "# bsdtar, rclone, python3 and vercmp"
     idx = script.find(marker)
     assert idx != -1, f"Expected marker {marker!r} in Promote step"
     guard_script = script[:idx] + "\necho REACHED_PUBLISH\n"

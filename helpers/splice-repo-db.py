@@ -76,8 +76,11 @@ def index_by_pkgname(entries: dict[str, Path], label: str) -> dict[str, str]:
 
 def pack_db(src_dir: Path, out_archive: Path) -> None:
     entries = sorted(p.name for p in src_dir.iterdir() if p.is_dir())
-    cmd = ["bsdtar", "--zstd", "-cf", str(out_archive), "-C", str(src_dir)]
-    cmd.extend(["--", *entries])
+    cmd = ["bsdtar", "--zstd", "-cf", str(out_archive)]
+    if entries:
+        cmd.extend(["-C", str(src_dir), "--", *entries])
+    else:
+        cmd.extend(["-T", "/dev/null"])
     proc = subprocess.run(cmd, capture_output=True, text=True)
     if proc.returncode != 0:
         raise ValueError(f"failed to pack {out_archive}: {proc.stderr.strip()}")
@@ -92,11 +95,17 @@ def splice(
     out_files: Path,
     manifest_path: Path,
     pkgnames: list[str],
+    prune_names: list[str] | None = None,
 ) -> int:
-    if not pkgnames:
-        raise ValueError("at least one package name is required")
+    prune = prune_names or []
+    if not pkgnames and not prune:
+        raise ValueError("at least one package name or --prune is required")
     if len(set(pkgnames)) != len(pkgnames):
         raise ValueError("duplicate package names in splice request")
+    if len(set(prune)) != len(prune):
+        raise ValueError("duplicate package names in prune request")
+    if set(pkgnames) & set(prune):
+        raise ValueError("cannot promote and prune the same package")
     if (dst_db is None) != (dst_files is None):
         raise ValueError("--dst-db and --dst-files must be passed together")
 
@@ -121,21 +130,41 @@ def splice(
 
         # Match publish-artifact: drop stale omarchy.files entries left behind
         # if an earlier run uploaded omarchy.files before failing on omarchy.db.
-        incoming = set(pkgnames)
+        incoming = set(pkgnames) | set(prune)
+        incoming_bases: set[str] = set()
+        for name in pkgnames:
+            if name in src_by_name:
+                fields = parse_desc(src_db_entries[src_by_name[name]] / "desc")
+                base_vals = fields.get("BASE") or []
+                incoming_bases.add(base_vals[0] if len(base_vals) == 1 and base_vals[0] else name)
         for dirname, path in list(dst_files_entries.items()):
             if dirname in dst_db_entries:
                 continue
             desc = path / "desc"
+            orphan_base = None
             if desc.is_file():
                 try:
-                    orphan_name = single(parse_desc(desc), "NAME", dirname)
+                    dfields = parse_desc(desc)
+                    orphan_name = single(dfields, "NAME", dirname)
+                    bvals = dfields.get("BASE") or []
+                    if len(bvals) == 1 and bvals[0]:
+                        orphan_base = bvals[0]
                 except ValueError:
                     orphan_name = dirname.rsplit("-", 2)[0]
             else:
                 orphan_name = dirname.rsplit("-", 2)[0]
-            if orphan_name in incoming:
+            if orphan_name in incoming or (
+                orphan_base in incoming_bases and orphan_name == f"{orphan_base}-debug"
+            ):
                 shutil.rmtree(path)
-                dst_files_entries.pop(dirname, None)
+
+        for name in prune:
+            old_dir = dst_by_name.get(name)
+            if old_dir is not None:
+                for root in (dst_db_dir, dst_files_dir):
+                    target = root / old_dir
+                    if target.exists():
+                        shutil.rmtree(target)
 
         manifest_lines: list[str] = []
         for name in pkgnames:
@@ -193,7 +222,7 @@ def splice(
 
         pack_db(dst_db_dir, out_db)
         pack_db(dst_files_dir, out_files)
-        manifest_path.write_text("\n".join(manifest_lines) + "\n", encoding="utf-8")
+        manifest_path.write_text(("\n".join(manifest_lines) + "\n") if manifest_lines else "", encoding="utf-8")
         return len(out_db_names)
 
 
@@ -206,7 +235,8 @@ def main() -> int:
     ap.add_argument("--out-db", type=Path, required=True)
     ap.add_argument("--out-files", type=Path, required=True)
     ap.add_argument("--manifest", type=Path, required=True)
-    ap.add_argument("pkgnames", nargs="+")
+    ap.add_argument("--prune", action="append", default=[])
+    ap.add_argument("pkgnames", nargs="*")
     args = ap.parse_args()
     try:
         count = splice(
@@ -218,6 +248,7 @@ def main() -> int:
             args.out_files,
             args.manifest,
             args.pkgnames,
+            args.prune,
         )
     except ValueError as exc:
         print(f"splice-repo-db: {exc}", file=sys.stderr)

@@ -434,3 +434,65 @@ PKGVER=4.1.0 pub rc $(PKGVER=4.1.0 mkpkg pinned 1)
 "$BIN/promote-channel" --remote "$REMOTE" --from rc --to stable --arch x86_64 --record "$T/record" pinned >"$T/out" 2>&1 \
   && [[ "$(entries stable)" == *"pinned-4.1.0-1 "* ]] \
   && pass "pinned final release 4.1.0-1 promotes cleanly to stable" || fail "pinned final release"
+
+# --help prints the full header comment and never leaks executable code.
+help_out=$("$BIN/promote-channel" --help)
+if grep -q '^set -euo pipefail' <<<"$help_out" || ! grep -q 'OMARCHY_PUBLISH_PREFIX' <<<"$help_out"; then
+  fail "--help output is truncated or leaked executable code"
+else
+  pass "--help prints the full header comment cleanly"
+fi
+
+# Stale <pkgbase>-debug pruning when a newer pkgbase stops emitting -debug,
+# including recovery after an earlier crashed omarchy.files.tar.zst upload.
+recipe dbgpkg '{"source": "local"}'
+pub edge $(mkpkg dbgpkg 1 dbgpkg-debug)
+promote dbgpkg && [[ "$(entries rc)" == *"dbgpkg-1.0-1 "* && "$(entries rc)" == *"dbgpkg-debug-1.0-1 "* ]] \
+  || fail "seed dbgpkg + dbgpkg-debug in rc"
+# Simulate crashed prior run leaving dbgpkg-1.0-2 + dbgpkg-debug-1.0-2 in rc omarchy.files.tar.zst.
+pub edge $(mkpkg dbgpkg 2 dbgpkg-debug)
+python3 "$ROOT/helpers/splice-repo-db.py" \
+  --src-db "$REMOTE/edge/x86_64/omarchy.db.tar.zst" --src-files "$REMOTE/edge/x86_64/omarchy.files.tar.zst" \
+  --dst-db "$REMOTE/rc/x86_64/omarchy.db.tar.zst" --dst-files "$REMOTE/rc/x86_64/omarchy.files.tar.zst" \
+  --out-db "$T/unused.db.tar.zst" --out-files "$REMOTE/rc/x86_64/omarchy.files.tar.zst" \
+  --manifest "$T/unused.tsv" dbgpkg dbgpkg-debug >/dev/null
+# Now edge upgrades dbgpkg to 1.0-3 WITHOUT dbgpkg-debug (publish-artifact prunes it on edge).
+pub edge $(mkpkg dbgpkg 3)
+[[ "$(entries edge)" != *"dbgpkg-debug-"* ]] || fail "edge should have pruned dbgpkg-debug"
+promote dbgpkg \
+  && [[ "$(entries rc)" == *"dbgpkg-1.0-3 "* && "$(entries rc)" != *"dbgpkg-debug-"* ]] \
+  && [[ -f "$REMOTE/rc/x86_64/dbgpkg-debug-1.0-1-x86_64.pkg.tar.zst" ]] \
+  && pass "stale <pkgbase>-debug is pruned from rc db and files while leaving bucket file intact" || fail "stale debug pruning: $(entries rc)"
+
+# Finding 1: debug entry left ONLY in rc omarchy.files.tar.zst (not rc omarchy.db.tar.zst)
+# is cleaned up when edge advances to a debug-free version.
+recipe orphanbg '{"source": "local"}'
+pub edge $(mkpkg orphanbg 1)
+promote orphanbg && [[ "$(entries rc)" == *"orphanbg-1.0-1 "* ]] || fail "seed orphanbg 1 in rc"
+pub edge $(mkpkg orphanbg 2 orphanbg-debug)
+python3 "$T/root/helpers/splice-repo-db.py" \
+  --src-db "$REMOTE/edge/x86_64/omarchy.db.tar.zst" --src-files "$REMOTE/edge/x86_64/omarchy.files.tar.zst" \
+  --dst-db "$REMOTE/rc/x86_64/omarchy.db.tar.zst" --dst-files "$REMOTE/rc/x86_64/omarchy.files.tar.zst" \
+  --out-db "$T/unused.db.tar.zst" --out-files "$REMOTE/rc/x86_64/omarchy.files.tar.zst" \
+  --manifest "$T/unused.tsv" orphanbg orphanbg-debug >/dev/null
+pub edge $(mkpkg orphanbg 3)
+promote orphanbg \
+  && [[ "$(entries rc)" == *"orphanbg-1.0-3 "* && "$(entries rc)" != *"orphanbg-debug-"* ]] \
+  && pass "files-only orphan debug entry is cleaned up on debug-free upgrade" || fail "files-only orphan debug"
+
+# Finding 2: already-current base in rc still prunes an older stale <base>-debug entry without copying packages.
+recipe curdbg '{"source": "local"}'
+pub edge $(mkpkg curdbg 1 curdbg-debug)
+promote curdbg && [[ "$(entries rc)" == *"curdbg-debug-1.0-1 "* ]] || fail "seed curdbg 1 in rc"
+pub edge $(mkpkg curdbg 2)
+python3 "$T/root/helpers/splice-repo-db.py" \
+  --src-db "$REMOTE/edge/x86_64/omarchy.db.tar.zst" --src-files "$REMOTE/edge/x86_64/omarchy.files.tar.zst" \
+  --dst-db "$REMOTE/rc/x86_64/omarchy.db.tar.zst" --dst-files "$REMOTE/rc/x86_64/omarchy.files.tar.zst" \
+  --out-db "$REMOTE/rc/x86_64/omarchy.db.tar.zst" --out-files "$REMOTE/rc/x86_64/omarchy.files.tar.zst" \
+  --manifest "$T/unused.tsv" curdbg >/dev/null
+cp "$REMOTE/rc/x86_64/omarchy.db.tar.zst" "$REMOTE/rc/x86_64/omarchy.db"
+cp "$REMOTE/rc/x86_64/omarchy.files.tar.zst" "$REMOTE/rc/x86_64/omarchy.files"
+[[ "$(entries rc)" == *"curdbg-1.0-2 "* && "$(entries rc)" == *"curdbg-debug-1.0-1 "* ]] || fail "pre-condition curdbg"
+promote curdbg \
+  && [[ "$(entries rc)" == *"curdbg-1.0-2 "* && "$(entries rc)" != *"curdbg-debug-"* ]] \
+  && pass "already-current base prunes stale debug entry without copying packages" || fail "current-base stale debug"
