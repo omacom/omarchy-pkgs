@@ -728,11 +728,11 @@ Brings `linux-omarchy-aarch64` (`7.3.6-30`) to parity with `linux-omarchy`'s Sec
 
 Validated bare-metal on Lenovo Yoga Slim 7x (`qcom,x1e80100`, INSYDE UEFI v2.9) via `systemd-stub-omarchy 262.2-2` Type 1 boot with all 129 DTBs and no `lockdown=` on `/proc/cmdline`: `SecureBoot=1` logs `secureboot: Secure boot enabled` and `Kernel is locked down from EFI Secure Boot mode`, locks `/sys/kernel/security/lockdown` to `[integrity]`, drops `.machine` from `/proc/keys`, loads 251 ECDSA-signed modules (`tainted=0`), and rejects both unsigned and UEFI-`db`-signed test `.ko` modules; `SecureBoot=0` logs `secureboot: Secure boot disabled`, stays `[none]`, and allows unsigned modules.
 
-### Qualcomm Snapdragon TPM 2.0 drivers: SPSS `sTPM` (`3045`–`3051`) and TrustZone `fTPM` (`3052`–`3053`)
+### Qualcomm Snapdragon TPM 2.0 drivers: SPSS `sTPM` (`3045`–`3052`) and TrustZone `fTPM` (`3053`–`3054`)
 
 Adds built-in (`=y`) TPM 2.0 support for Qualcomm Snapdragon laptops covering both firmware TPM architectures shipped on Snapdragon X1E/X1P (Hamoa) and X2 Elite (Glymur):
 
-- `3045`–`3051`: Antheas Kapenekakis's Qualcomm SPSS TPM 2.0 stack (from `anatase-org/patchwork`, validated on Samsung Galaxy Book4 Edge 14 and Lenovo Yoga Slim 7x):
+- `3045`–`3052`: Antheas Kapenekakis's Qualcomm SPSS TPM 2.0 stack (from `anatase-org/patchwork`, validated on Samsung Galaxy Book4 Edge 14 and Lenovo Yoga Slim 7x):
   - `3045`: preserves 64-bit VMID bitmasks (`u64` / `BIT_ULL`) in `qcom_scm` for SPSS VMIDs > 31.
   - `3046`: adds `QCOM_SCM_SVC_STORAGE` SPI NOR geometry/read/write helpers to `qcom_scm`.
   - `3047`: adds `qcom_glink_spss` (`CONFIG_RPMSG_QCOM_GLINK_SPSS=y`) to attach to the firmware-started SPSS GLINK ring.
@@ -740,9 +740,10 @@ Adds built-in (`=y`) TPM 2.0 support for Qualcomm Snapdragon laptops covering bo
   - `3049`: adds `tpm_qcom_spss` (`CONFIG_TCG_QCOM_SPSS=y`), handing over boot-time `mssecapp` to `stpm_lite_msft` (with the `MAINTAINERS` hunk refreshed against `7.3.6` for `--fuzz=0`).
   - `3050`: adds arm64 DMA barriers and timeout diagnostics around the SPSS CRB shared buffer.
   - `3051`: closes the SPSS TPM session cleanly on system shutdown.
-- `3052`–`3053`: Qualcomm TrustZone `fTPM` (`qcom.tz.tpm`) driver for Snapdragon laptops configured with TrustZone `fTPM` instead of SPSS `sTPM` (such as HP OmniBook Ultra 14 / Glymur):
-  - `3052`: adds `qcom_scm_tpm_type()` (SIP fast SCM `0x20`/`0x01`, returning `"fTPM"`, `"sTPM"`, or `"dTPM"`) and registers `qcom.tz.tpm` as a `qcom_qseecom` auxiliary client when loaded by firmware (skipped cleanly with `-ENOENT` on SPSS `sTPM` laptops).
-  - `3053`: adds `tpm_qcom_ftpm` (`CONFIG_TCG_QCOM_FTPM=y`), gating on `QCOM_SCM_TPM_TYPE_FTPM`, querying the CRB physical address via command `0x4012`, creating the HLOS/TZ SHM bridge over the 12 KiB CRB buffer, signaling listener readiness (`0x4014`), and executing synchronous TPM 2.0 commands via `0x4008`. TrustZone persists NV directly to SPI NOR (`SD_MGR`) with no HLOS storage server or device tree changes.
+  - `3052`: pre-flight checks sector bounds and rejects `sec_nvm_sp_nvm` commits that modify shared middle backup sectors (`0x1000..0x7000`) so the active backup cannot be invalidated mid-commit.
+- `3053`–`3054`: Qualcomm TrustZone `fTPM` (`qcom.tz.tpm`) driver for Snapdragon laptops configured with TrustZone `fTPM` instead of SPSS `sTPM` (such as HP OmniBook Ultra 14 / Glymur):
+  - `3053`: adds `qcom_scm_tpm_type()` (SIP fast SCM `0x20`/`0x01`, returning `"fTPM"`, `"sTPM"`, or `"dTPM"`) and registers `qcom.tz.tpm` as a `qcom_qseecom` auxiliary client when loaded by firmware (skipped cleanly with `-ENOENT` on SPSS `sTPM` laptops).
+  - `3054`: adds `tpm_qcom_ftpm` (`CONFIG_TCG_QCOM_FTPM=y`), gating on `QCOM_SCM_TPM_TYPE_FTPM`, querying the CRB physical address via command `0x4012`, creating the HLOS/TZ SHM bridge over the 12 KiB CRB buffer, signaling listener readiness (`0x4014`), and executing synchronous TPM 2.0 commands via `0x4008`. TrustZone persists NV directly to SPI NOR (`SD_MGR`) with no HLOS storage server or device tree changes.
 - `config.aarch64`: builds `CONFIG_RPMSG_QCOM_GLINK=y` (keeping `RPMSG_QCOM_GLINK_RPM=m` and `RPMSG_QCOM_GLINK_SMEM=m`), `CONFIG_RPMSG_QCOM_GLINK_SPSS=y`, `CONFIG_QCOM_SPSS_NVM=y`, `CONFIG_TCG_QCOM_SPSS=y`, and `CONFIG_TCG_QCOM_FTPM=y` into the kernel image so initramfs and `systemd-tpm2-setup` get `/dev/tpmrm0` automatically without extra `mkinitcpio` modules.
 
 Validated bare-metal with the same built-in kernel binary on both laptops:
