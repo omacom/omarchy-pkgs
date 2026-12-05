@@ -52,8 +52,11 @@ def unpack_db(archive: Path, dest: Path) -> dict[str, Path]:
         raise ValueError(f"failed to unpack {archive}: {proc.stderr.strip()}")
     entries: dict[str, Path] = {}
     for child in sorted(dest.iterdir()):
-        if not child.is_dir():
+        if child.is_symlink() or not child.is_dir():
             raise ValueError(f"{archive}: unexpected non-directory member {child.name}")
+        for member in child.rglob("*"):
+            if member.is_symlink():
+                raise ValueError(f"{archive}: unexpected symlink member {member.relative_to(dest)}")
         entries[child.name] = child
     return entries
 
@@ -173,6 +176,9 @@ def splice(
                     target = root / old_dir
                     if target.exists():
                         shutil.rmtree(target)
+
+            if (dst_db_dir / dirname).exists() or (dst_files_dir / dirname).exists():
+                raise ValueError(f"destination db already has conflicting entry {dirname!r}")
 
             shutil.copytree(src_db_entries[dirname], dst_db_dir / dirname)
             shutil.copytree(src_files_entries[dirname], dst_files_dir / dirname)

@@ -177,8 +177,11 @@ for b in "${BASES[@]}"; do IN_SOURCE[$b]=1; done
 if (( ${#ONLY[@]} )); then
   # A name this architecture lacks is skipped, so one list serves both; a
   # name that is neither published nor a recipe is a typo.
+  declare -A SEEN_ONLY=()
   named=()
   for b in "${ONLY[@]}"; do
+    [[ -z ${SEEN_ONLY[$b]:-} ]] || continue
+    SEEN_ONLY[$b]=1
     if [[ -n ${IN_SOURCE[$b]:-} ]]; then
       named+=("$b")
     elif [[ -n ${RECIPE[$b]:-} ]]; then
@@ -284,10 +287,27 @@ remote_hash() { # remote_hash <md5sum|sha256sum> <remote_path>
   printf '%s\n' "$out"
 }
 
+verify_dest_obj() { # verify_dest_obj <obj> <kind> <want_hash> <src_size> <src_md5> <got_size> <got_md5> <err_prefix>
+  local obj=$1 kind=$2 want_hash=$3 src_size=$4 src_md5=$5 got_size=$6 got_md5=$7 err_prefix=$8 dst_sha
+  if [[ $got_size != "$src_size" ]]; then
+    print_error "$err_prefix: $obj (size want $src_size, got $got_size)"
+    return 1
+  fi
+  if [[ $kind == sig ]]; then
+    [[ -n $got_md5 ]] || got_md5=$(remote_hash md5sum "$DEST/$obj") || { print_error "Failed to verify $DEST/$obj"; return 1; }
+    [[ $got_md5 == "$src_md5" ]] || { print_error "$err_prefix: $obj (want $src_md5, got $got_md5)"; return 1; }
+  elif [[ -n $src_md5 && -n $got_md5 ]]; then
+    [[ $got_md5 == "$src_md5" ]] || { print_error "$err_prefix: $obj (want $src_md5, got $got_md5)"; return 1; }
+  else
+    dst_sha=$(remote_hash sha256sum "$DEST/$obj") || { print_error "Failed to verify $DEST/$obj"; return 1; }
+    [[ $dst_sha == "$want_hash" ]] || { print_error "$err_prefix: $obj (want $want_hash, got $dst_sha)"; return 1; }
+  fi
+}
+
 promote_body() {
   local -a pkgnames=("$@") splice_args=()
   local src_lsf="" dst_lsf="" verify_lsf="" dst_rc=0
-  local obj want_size want_hash kind got_size got_md5 src_size src_md5 dst_sha
+  local obj want_size want_hash kind got_size got_md5
 
   mkdir -p "$WORK/out"
   if ! rclone copyto "$SRC/omarchy.files.tar.zst" "$WORK/src.files.tar.zst" --s3-no-head; then
@@ -364,34 +384,7 @@ promote_body() {
       printf '%s\n' "$obj" >> "$WORK/copy.list"
       continue
     fi
-    src_size=${SRC_SIZE[$obj]}
-    src_md5=${SRC_MD5[$obj]:-}
-    got_size=${DST_SIZE[$obj]}
-    got_md5=${DST_MD5[$obj]:-}
-    if [[ $got_size != "$src_size" ]]; then
-      print_error "Already published with DIFFERENT bytes, refusing to overwrite: $obj"
-      return 1
-    fi
-    if [[ $kind == sig ]]; then
-      if [[ -z $got_md5 ]]; then
-        got_md5=$(remote_hash md5sum "$DEST/$obj") || { print_error "Failed to hash $DEST/$obj"; return 1; }
-      fi
-      if [[ $got_md5 != "$src_md5" ]]; then
-        print_error "Already published with DIFFERENT bytes, refusing to overwrite: $obj"
-        return 1
-      fi
-    elif [[ -n $src_md5 && -n $got_md5 ]]; then
-      if [[ $got_md5 != "$src_md5" ]]; then
-        print_error "Already published with DIFFERENT bytes, refusing to overwrite: $obj"
-        return 1
-      fi
-    else
-      dst_sha=$(remote_hash sha256sum "$DEST/$obj") || { print_error "Failed to verify $DEST/$obj"; return 1; }
-      if [[ $dst_sha != "$want_hash" ]]; then
-        print_error "Already published with DIFFERENT bytes, refusing to overwrite: $obj"
-        return 1
-      fi
-    fi
+    verify_dest_obj "$obj" "$kind" "$want_hash" "${SRC_SIZE[$obj]}" "${SRC_MD5[$obj]:-}"       "${DST_SIZE[$obj]}" "${DST_MD5[$obj]:-}" "Already published with DIFFERENT bytes, refusing to overwrite" || return 1
     print_info "Already published with identical bytes, reusing: $obj"
   done < "$WORK/manifest.tsv"
 
@@ -412,25 +405,12 @@ promote_body() {
   declare -A VER_SIZE=() VER_MD5=()
   parse_lsf_meta "$verify_lsf" VER_SIZE VER_MD5
   while IFS=$'\t' read -r obj want_size want_hash kind; do
-    src_size=${SRC_SIZE[$obj]}
-    src_md5=${SRC_MD5[$obj]:-}
     got_size=${VER_SIZE[$obj]:-}
-    got_md5=${VER_MD5[$obj]:-}
     if [[ -z $got_size ]]; then
       print_error "Promotion copy incomplete: $obj"
       return 1
     fi
-    if [[ $got_size != "$src_size" ]]; then
-      print_error "Destination size mismatch for $obj (want $src_size, got $got_size)"
-      return 1
-    fi
-    if [[ $kind == sig && -z $got_md5 ]]; then
-      got_md5=$(remote_hash md5sum "$DEST/$obj") || { print_error "Failed to verify $DEST/$obj"; return 1; }
-    fi
-    if [[ -n $src_md5 && -n $got_md5 && $got_md5 != "$src_md5" ]]; then
-      print_error "Destination checksum mismatch for $obj (want $src_md5, got $got_md5)"
-      return 1
-    fi
+    verify_dest_obj "$obj" "$kind" "$want_hash" "${SRC_SIZE[$obj]}" "${SRC_MD5[$obj]:-}"       "$got_size" "${VER_MD5[$obj]:-}" "Destination checksum mismatch" || return 1
   done < "$WORK/manifest.tsv"
 
   # Upload metadata keys in order, with omarchy.db.tar.zst strictly last.

@@ -85,6 +85,16 @@ if [[ \${1:-} == copyto && -n \${FAIL_COPYTO_RC:-} ]]; then
     exit "\$FAIL_COPYTO_RC"
   fi
 fi
+if [[ \${1:-} == copy && -n \${RACE_CORRUPT_OBJ:-} && \${3:-} == *rc/x86_64* ]]; then
+  cp "$REMOTE/edge/x86_64/\$RACE_CORRUPT_OBJ" "$REMOTE/rc/x86_64/\$RACE_CORRUPT_OBJ"
+  printf x00x01x02x03 | dd of="$REMOTE/rc/x86_64/\$RACE_CORRUPT_OBJ" bs=1 seek=20 count=4 conv=notrunc status=none
+  exec "$REAL_RCLONE" "\$@"
+fi
+if [[ \${1:-} == lsf && -n \${RACE_CORRUPT_OBJ:-} && \$* == *"--hash md5"* && \$* == *rc/x86_64* ]]; then
+  out=\$("$REAL_RCLONE" "\$@") || exit \$?
+  printf '%s\n' "\$out" | sed -E 's/^([0-9]+);[0-9a-fA-F]+;(.*\.pkg\.tar\.zst)$/\1;;\2/'
+  exit 0
+fi
 exec "$REAL_RCLONE" "\$@"
 RCLONE_EOF
 chmod +x "$FAKEBIN/rclone"
@@ -384,4 +394,18 @@ if PATH="$FAKEBIN:$PATH" FAIL_COPYTO_RC=1 FAIL_COPYTO_MATCH="omarchy.files.tar.z
 else
   grep -q 'Failed to pull omarchy.files.tar.zst' "$T/out" && [[ "$(sha256sum "$REMOTE/rc/x86_64/omarchy.db.tar.zst")" == "$rc_db_pre_files" ]] \
     && pass "missing source omarchy.files.tar.zst fails closed" || fail "missing files db"
+fi
+
+# Duplicate pkgbase on CLI is deduplicated instead of failing splice-repo-db.
+promote alpha alpha && [[ "$(entries rc)" == *"alpha-1.0-8 "* ]] \
+  && pass "duplicate pkgbase on CLI is deduplicated cleanly" || fail "duplicate CLI pkgbase"
+
+# Post-copy verification refuses a raced same-size empty-MD5 package in destination.
+pub edge $(mkpkg alpha 9)
+rc_db_pre_race=$(sha256sum "$REMOTE/rc/x86_64/omarchy.db.tar.zst")
+if PATH="$FAKEBIN:$PATH" RACE_CORRUPT_OBJ="alpha-1.0-9-x86_64.pkg.tar.zst" promote alpha; then
+  fail "raced empty-MD5 package with different bytes should refuse before DB upload"
+else
+  grep -q 'Destination checksum mismatch' "$T/out" && [[ "$(sha256sum "$REMOTE/rc/x86_64/omarchy.db.tar.zst")" == "$rc_db_pre_race" ]] \
+    && pass "post-copy empty-MD5 mismatch refuses and leaves rc db untouched" || fail "post-copy empty-MD5 race"
 fi

@@ -196,5 +196,55 @@ class SpliceRepoDbTests(unittest.TestCase):
             self.assertIn("diverge", res2.stderr)
 
 
+    def test_refuses_dirname_collision_and_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src_db = root / "src.db.tar.zst"
+            src_files = root / "src.files.tar.zst"
+            dst_db = root / "dst.db.tar.zst"
+            dst_files = root / "dst.files.tar.zst"
+            make_db(dst_db, {"a-b-1-1": (desc_for("a", "b-1-1"), None)})
+            make_db(dst_files, {"a-b-1-1": (desc_for("a", "b-1-1"), "%FILES%\n")})
+            make_db(src_db, {"a-b-1-1": (desc_for("a-b", "1-1"), None)})
+            make_db(src_files, {"a-b-1-1": (desc_for("a-b", "1-1"), "%FILES%\n")})
+            res = subprocess.run(
+                [
+                    sys.executable, str(SPLICE),
+                    "--src-db", str(src_db), "--src-files", str(src_files),
+                    "--dst-db", str(dst_db), "--dst-files", str(dst_files),
+                    "--out-db", str(root / "o.db"), "--out-files", str(root / "o.files"),
+                    "--manifest", str(root / "m"),
+                    "a-b",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("conflicting entry", res.stderr)
+            self.assertNotIn("Traceback", res.stderr)
+
+            # Symlink member in archive must be rejected.
+            outside = root / "outside"
+            outside.mkdir()
+            (outside / "desc").write_text(desc_for("sym", "1.0-1"), encoding="utf-8")
+            stage = root / "symstage"
+            stage.mkdir()
+            (stage / "sym-1.0-1").symlink_to(outside)
+            sym_db = root / "sym.db.tar.zst"
+            subprocess.run(["bsdtar", "--zstd", "-cf", str(sym_db), "-C", str(stage), "--", "sym-1.0-1"], check=True)
+            res2 = subprocess.run(
+                [
+                    sys.executable, str(SPLICE),
+                    "--src-db", str(sym_db), "--src-files", str(sym_db),
+                    "--out-db", str(root / "o2.db"), "--out-files", str(root / "o2.files"),
+                    "--manifest", str(root / "m2"),
+                    "sym",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res2.returncode, 0)
+            self.assertIn("splice-repo-db:", res2.stderr)
+
 if __name__ == "__main__":
     unittest.main()
