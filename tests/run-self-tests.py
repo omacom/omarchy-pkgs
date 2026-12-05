@@ -55,6 +55,7 @@ def build_test_list():
     # CPU-bound tests ordered longest-first (LPT) to avoid a late straggler.
     cpu_bound = [
         ("promote-channel", ["./tests/promote-channel.sh"], {}),
+        ("splice-repo-db", ["python", "tests/splice-repo-db.py"], {}),
         ("release-owners --check", owners_check_cmd, {}),
         ("publish-artifact", ["./tests/publish-artifact.sh"], {}),
         ("append-publish-log", ["./tests/append-publish-log.sh"], {}),
@@ -71,7 +72,7 @@ def build_test_list():
         ("dispatch-on-mirror-sync", ["./tests/dispatch-on-mirror-sync.sh"], {}),
         ("pkgname-unique", ["./tests/pkgname-unique.sh"], {}),
         ("limine-mkinitcpio-hook", ["./tests/limine-mkinitcpio-hook.sh"], {}),
-        ("sync-rebuilds --self-test", ["./bin/sync-rebuilds", "--self-test"], {}),
+        ("sync-rebuilds", ["python", "tests/sync-rebuilds.py"], {}),
         ("pgp-keys-vendored", ["./tests/pgp-keys-vendored.sh"], {}),
         ("passwordless-package-files", ["./tests/passwordless-package-files.sh"], {}),
         ("settings-runtime-profile", ["./tests/settings-runtime-profile.sh"], {}),
@@ -97,6 +98,7 @@ def build_test_list():
         ("check-shadowed", ["./tests/check-shadowed.sh"], {}),
         ("workflow-helpers-sourced", ["python", "tests/workflow-helpers-sourced.py"], {}),
         ("workflow-quoting", ["python", "tests/workflow-quoting.py"], {}),
+        ("shadow-release", ["python", "tests/shadow-release.py"], {}),
         ("promote-workflow", ["python", "tests/promote-workflow.py"], {}),
         ("efi-sign-pkg", ["python", "tests/efi-sign-pkg.py"], {}),
         ("owe-package-restart", ["python", "tests/owe-package-restart.py"], {}),
