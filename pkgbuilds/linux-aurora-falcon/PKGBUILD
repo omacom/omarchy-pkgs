@@ -1,0 +1,99 @@
+pkgname=linux-aurora-falcon
+_auroraver=7.2.11
+_aurorarel=14
+pkgver="$_auroraver.aurora$_aurorarel"
+pkgrel=1
+pkgdesc='Optional stable Aurora kernel with CrowdStrike Falcon compatibility'
+arch=('aarch64')
+url='https://github.com/omacom/linux-aurora'
+license=('GPL-2.0-only')
+depends=('coreutils' 'kmod' 'initramfs' 'm1n1>=1.6.1')
+makedepends=(bc bison clang18 cpio flex libelf lld18 llvm18 pahole patch perl python rustup zstd)
+provides=('WIREGUARD-MODULE')
+options=('!strip')
+
+# The Aurora pin and the package revision that shipped it to Omarchy stable.
+_aurora_commit=4fdd0fc5c931ef9f14474942b37c3d451e97fc04
+_stock_recipe_commit=158e9d36f67595e06e455e2aec559915bbac6e8e
+_release="$_auroraver-$_aurorarel-1-falcon$pkgrel-ARCH"
+source=(
+  "aurora-$_aurora_commit.tar.gz::https://codeload.github.com/omacom/linux-aurora/tar.gz/$_aurora_commit"
+  "aurora-stock-$_stock_recipe_commit.config::https://raw.githubusercontent.com/omacom/omarchy-pkgs/$_stock_recipe_commit/pkgbuilds/linux-aurora/config"
+  bindgen-kernel.py
+  falcon-tracepoints.patch
+  bpf-map-stack-liveness.patch
+)
+
+_make() {
+  local rustfmt
+  rustfmt=$(rustup which --toolchain 1.99.0 rustfmt) || return
+  AURORA_BINDGEN_REAL="$srcdir/private-bindgen/rust-bindgen-0.73.2/target/release/bindgen" \
+    LIBCLANG_PATH="${AURORA_LIBCLANG_PATH:-/usr/lib/llvm18/lib}" \
+    RUSTUP_TOOLCHAIN=1.85.0 KBUILD_BUILD_USER=$pkgname KBUILD_BUILD_HOST=archlinux \
+    make -C "$srcdir/linux-aurora-$_aurora_commit" O="$srcdir/build" ARCH=arm64 \
+      LLVM="${AURORA_LLVM:-/usr/lib/llvm18/bin/}" BINDGEN="$srcdir/bindgen-kernel.py" \
+      RUSTFMT="$rustfmt" LOCALVERSION= "$@"
+}
+
+prepare() {
+  cd "$srcdir/linux-aurora-$_aurora_commit"
+  local delta
+  for delta in falcon-tracepoints.patch bpf-map-stack-liveness.patch; do
+    patch --batch --fuzz=0 -Np1 -i "$srcdir/$delta"
+  done
+
+  # Use the same Rust and bindgen toolchain as the pinned stock Aurora recipe.
+  rustup toolchain install 1.85.0 --profile minimal --component rust-src
+  rustup toolchain install 1.99.0 --profile minimal --component rustfmt
+  local rustfmt
+  rustfmt=$(rustup which --toolchain 1.99.0 rustfmt) || return
+  RUSTUP_TOOLCHAIN=1.99.0 RUSTFMT="$rustfmt" \
+    LIBCLANG_PATH="${AURORA_LIBCLANG_PATH:-/usr/lib/llvm18/lib}" \
+    python tools/aurora-bindgen/build.py --output-dir "$srcdir/private-bindgen"
+
+  local config="$srcdir/build/.config"
+  mkdir -p "$srcdir/build"
+  cp "$srcdir/aurora-stock-$_stock_recipe_commit.config" "$config"
+  scripts/kconfig/merge_config.sh -m -O "$srcdir/build" "$config" arch/arm64/configs/asahi.config
+  local lsm
+  lsm=$(scripts/config --file "$config" --state LSM) || return
+  scripts/config --file "$config" \
+    --disable LOCALVERSION_AUTO --set-str LOCALVERSION "${_release#"$_auroraver"}" \
+    --enable FUNCTION_TRACER --enable FTRACE_SYSCALLS --enable COMPAT \
+    --enable BPF_LSM --set-str LSM "$lsm,bpf"
+  _make olddefconfig
+}
+
+build() {
+  _make -j"${OMARCHY_BUILD_JOBS:-10}" Image modules dtbs
+}
+
+check() {
+  local build="$srcdir/build"
+  [[ $(<"$build/include/config/kernel.release") == "$_release" ]]
+  local option
+  for option in RUST COMPAT BPF_LSM DYNAMIC_FTRACE_WITH_DIRECT_CALLS FTRACE_SYSCALLS; do
+    grep -qx "CONFIG_$option=y" "$build/.config"
+  done
+  grep -Eq '^CONFIG_LSM="([^"]*,)?bpf(,[^"]*)?"$' "$build/.config"
+  test -s "$build/drivers/thunderbolt/thunderbolt_apple.ko"
+  test -s "$build/drivers/usb/dwc3/dwc3-apple.ko"
+}
+
+package() {
+  local build="$srcdir/build"
+  local modules="$pkgdir/usr/lib/modules/$_release"
+  install -Dm644 "$build/arch/arm64/boot/Image" "$modules/vmlinuz"
+  printf '%s\n' "$pkgname" | install -Dm644 /dev/stdin "$modules/pkgbase"
+  _make INSTALL_MOD_PATH="$pkgdir/usr" INSTALL_MOD_STRIP=1 DEPMOD=true modules_install
+  install -Dm644 -t "$modules/dtbs" "$build"/arch/arm64/boot/dts/apple/*.dtb
+  rm -f -- "$modules/build" "$modules/source"
+}
+
+sha256sums=(
+  'f2f28959371204553e2e2939ea0508db3eba0be12f0b05b7066d54e0fd1440eb'
+  '98f76a885d81711013aad47e2ee13f000923191e43321738ec8f381690bf5160'
+  '84a03d5fea19cae243c89f50c1736c639622d25d4d1de8d7d53ebd8f603c0f62'
+  '4b835114ebbee5d836dd68379f5d9df1da6e39128716cc8f16317a89a28cb389'
+  'ff7796df1fbd13517fd72bad2184fd106cfe38ce6190b83d2fadd78ef079396e'
+)
