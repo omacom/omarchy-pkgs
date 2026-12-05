@@ -235,6 +235,43 @@ class ShadowReleaseTests(unittest.TestCase):
                 for k, v in orig_env.items():
                     os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
 
+    def test_filter_live_db_skips_stale_debug_orphans(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            live_db, live_files = root / "live.db.tar.zst", root / "live.files.tar.zst"
+            def entry(name, base, ver):
+                return (f"%FILENAME%\n{name}-{ver}-x86_64.pkg.tar.zst\n\n%NAME%\n{name}\n\n%BASE%\n{base}\n\n%VERSION%\n{ver}\n\n", "%FILES%\nusr/bin/x\n\n")
+            db_bytes, fl_bytes = make_db({
+                "foo-2.0-1": entry("foo", "foo", "2.0-1"),
+                "foo-debug-1.0-1": entry("foo-debug", "foo", "1.0-1"),
+                "bar-1.0-1": entry("bar", "bar", "1.0-1"),
+                "bar-debug-1.0-1": entry("bar-debug", "bar", "1.0-1"),
+                "baz-debug-1.0-1": entry("baz-debug", "baz", "1.0-1"),
+                "qux-debug-1.0-1": entry("qux-debug", "qux", "1.0-1"),
+            })
+            live_db.write_bytes(db_bytes)
+            live_files.write_bytes(fl_bytes)
+            owners = {
+                "foo": {"dir": "foo", "pkgbase": "foo", "arches": ["x86_64"], "names": ["foo"]},
+                "bar": {"dir": "bar", "pkgbase": "bar", "arches": ["x86_64"], "names": ["bar"]},
+                "baz": {"dir": "baz", "pkgbase": "baz", "arches": ["x86_64"], "names": ["baz"]},
+                "qux": {"dir": "qux", "pkgbase": "qux", "arches": ["x86_64"], "names": ["qux-debug"]},
+            }
+            db_dir, files_dir = root / "db", root / "files"
+            kept = MOD.filter_live_db(live_db, live_files, owners, set(owners), "x86_64", db_dir, files_dir)
+            self.assertEqual(kept, 4)
+            for present in ("foo-2.0-1", "bar-1.0-1", "bar-debug-1.0-1", "qux-debug-1.0-1"):
+                self.assertTrue((db_dir / present / "desc").is_file(), present)
+            for absent in ("foo-debug-1.0-1", "baz-debug-1.0-1"):
+                self.assertFalse((db_dir / absent).exists(), absent)
+
+            bad_db, bad_fl = root / "bad.db.tar.zst", root / "bad.files.tar.zst"
+            b_db, b_fl = make_db({"foo-1.0-1": ("%NAME%\nfoo\n\n", "%FILES%\n\n")})
+            bad_db.write_bytes(b_db)
+            bad_fl.write_bytes(b_fl)
+            with self.assertRaisesRegex(ValueError, "no %VERSION%"):
+                MOD.filter_live_db(bad_db, bad_fl, owners, {"foo"}, "x86_64", root / "db2", root / "fl2")
+
     def test_find_index_reused_pr_earlier_publish_and_any_fallback(self):
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)
