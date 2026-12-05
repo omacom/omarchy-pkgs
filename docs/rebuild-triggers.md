@@ -24,6 +24,8 @@ each architecture by the PR that carries the bump.
 
 The bump is the point of the command, and it has to land in git rather than in the builder. A rebuild that reuses the published version string produces a package pacman will never offer anyone, so rebuilding without a version change would ship nothing. Bumping pkgrel needs no other change: the PR that carries the bump builds the package, and the merge publishes it.
 
+Exact literal version pins (`depends` and `depends_<arch>`) for moved triggers are updated alongside `pkgrel`, and each package's `PKGBUILD` and `.omarchy/package.json` are staged and replaced together. If a shared `depends` pin disagrees across architectures or a recipe evaluates to a stale effective pin after rewriting, the package bump is refused and its files are left untouched.
+
 The bumped version is checked against the published one as well as the checked-in one, and refused when pacman would not order it higher. The checked-in version is not the floor; what a user already has is, and a checkout that has fallen behind the repository can otherwise be bumped to something that loses to the package it means to replace. That check is skipped with a warning when the published database cannot be read.
 
 x86_64 versions are read from the local pacman database, so the workflow runs

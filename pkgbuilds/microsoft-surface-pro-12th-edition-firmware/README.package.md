@@ -1,8 +1,8 @@
 # microsoft-surface-pro-12th-edition-firmware
 
-Audio DSP and compute DSP firmware for the Microsoft Surface Pro 12th Edition, from Microsoft's own Windows driver download.
+Audio DSP, compute DSP and video firmware for the Microsoft Surface Pro 12th Edition, from Microsoft's own Windows driver download.
 
-The firmware only runs if Microsoft signed it for this board, so linux-firmware cannot carry it until Microsoft submits it. The package holds no firmware itself. Its recipe downloads the driver package below when the package is built, unpacks it without running it, checks every file against the SHA-256 it was matched to and installs it under the name the device tree asks for, compressed with xz.
+The firmware only runs if Microsoft signed it for this board, so linux-firmware cannot carry it until Microsoft submits it. The package holds no firmware itself. Its recipe downloads the driver package below when the package is built, unpacks it without running anything, checks every file against the SHA-256 it was matched to and installs it under the name the device tree asks for, compressed with xz.
 
 ## Source
 
@@ -19,6 +19,7 @@ The firmware only runs if Microsoft signed it for this board, so linux-firmware 
 | `qcom/glymur/microsoft/surface-pro-12th-edition/cdsp_dtbs.elf` | `dfd345ab5ee9dba7fc7d717a35a3b9bb96f195a1d2cde18af41be1945d8599db` | Surface Pro 12th Edition with Snapdragon, `SurfaceUpdate/qcnspmcdm8480/cdsp_dtbs.elf` |
 | `qcom/glymur/microsoft/surface-pro-12th-edition/qcadsp8480.mbn` | `f2d6dcb59218dbc1bf599af157f1de59ae04c8f1b0ac090f1f775c5f5631d351` | Surface Pro 12th Edition with Snapdragon, `SurfaceUpdate/proextadsp8480/qcadsp8480.mbn` |
 | `qcom/glymur/microsoft/surface-pro-12th-edition/qccdsp8480.mbn` | `2798125b8458d47b4e1adbd3ae2451fdb20ee6add9ea4dc6211c96d96210a2b9` | Surface Pro 12th Edition with Snapdragon, `SurfaceUpdate/qcnspmcdm8480/qccdsp8480.mbn` |
+| `qcom/glymur/microsoft/surface-pro-12th-edition/qcvss8480.mbn` | `322617c9a755d0d9a37edc303e9aff66c9e03c3ba80ee58af552ea5010016f20` | Surface Pro 12th Edition with Snapdragon, `SurfaceUpdate/qcdx8480/qcvss8480.mbn` |
 
 ## How Omarchy installs it
 
