@@ -578,5 +578,131 @@ else
   fail "valid full-metadata package publish"
 fi
 
+# Stale <pkgbase>-debug pruning: when a recipe stops producing a -debug split
+# package, publishing a newer version removes the older <pkgbase>-debug entry
+# from both omarchy.db.tar.zst and omarchy.files.tar.zst.
+mksplitpkg() { # mksplitpkg <base> <pkgrel> <with_debug: 0|1>
+  local base=$1 rel=$2 dbg=$3 d="$T/src/$1-$2-dbg$3"
+  mkdir -p "$d"
+  if (( dbg )); then
+    cat > "$d/PKGBUILD" <<EOF
+pkgbase=$base
+pkgname=($base $base-debug)
+pkgver=1.0
+pkgrel=$rel
+arch=(x86_64)
+package_$base() { install -Dm644 /dev/null "\$pkgdir/usr/share/$base-$rel"; }
+package_$base-debug() { install -Dm644 /dev/null "\$pkgdir/usr/lib/debug/$base-$rel"; }
+EOF
+  else
+    cat > "$d/PKGBUILD" <<EOF
+pkgbase=$base
+pkgname=($base)
+pkgver=1.0
+pkgrel=$rel
+arch=(x86_64)
+package() { install -Dm644 /dev/null "\$pkgdir/usr/share/$base-$rel"; }
+EOF
+  fi
+  (
+    cd "$d"
+    if (( EUID == 0 )); then
+      chown -R fixture "$d"
+      runuser -u fixture -- env CARCH=x86_64 makepkg -f --nodeps --ignorearch >/dev/null 2>&1
+    else
+      CARCH=x86_64 makepkg -f --nodeps --ignorearch >/dev/null 2>&1
+    fi
+  )
+  ls "$d"/*.pkg.tar.zst
+}
+mapfile -t Z1 < <(mksplitpkg zeta 1 1)
+Z2=$(mksplitpkg zeta 2 0)
+Z1_DBG=$(printf '%s\n' "${Z1[@]}" | grep '/zeta-debug-')
+pub "${Z1[@]}" && [[ "$(entries)" == *"zeta-1.0-1/ zeta-debug-1.0-1/ "* ]] \
+  || fail "fixture: initial split publish with -debug"
+
+# Retry after omarchy.files.tar.zst lands and omarchy.db.tar.zst fails during
+# an upgrade + stale-debug prune heals cleanly.
+db_sum_before=$(sha256sum "$REMOTE/edge/x86_64/omarchy.db.tar.zst")
+PATH="$FAKEBIN:$PATH" FAIL_COPY_RC=1 FAIL_COPY_MATCH="/omarchy.db.tar.zst --s3-no-head --checksum" pub "$Z2" \
+  && fail "simulated db.tar.zst failure during stale-debug prune should fail" || true
+[[ "$(sha256sum "$REMOTE/edge/x86_64/omarchy.db.tar.zst")" == "$db_sum_before" ]] \
+  || fail "fixture: omarchy.db.tar.zst changed despite simulated failure"
+files_mid=$(tar -tf "$REMOTE/edge/x86_64/omarchy.files.tar.zst" | grep '/$' | sort | tr '\n' ' ')
+[[ "$files_mid" == *"zeta-1.0-2/ "* && "$files_mid" != *"zeta-debug-"* ]] \
+  || fail "fixture: expected omarchy.files.tar.zst to have upgraded zeta and dropped zeta-debug: $files_mid"
+pub "$Z2" \
+  && [[ "$(entries)" == *"zeta-1.0-2/ "* ]] \
+  && [[ "$(entries)" != *"zeta-debug-"* ]] \
+  && [[ "$(tar -tf "$REMOTE/edge/x86_64/omarchy.files.tar.zst" | grep '/$' | sort | tr '\n' ' ')" == "$(entries)" ]] \
+  && pass "upgrade without -debug prunes stale <pkgbase>-debug (including retry)" || fail "upgrade stale-debug prune"
+
+# Replaying an older build that still includes -debug must not resurrect the
+# pruned -debug package behind the newer base.
+pub "${Z1[@]}" && grep -q 'nothing published' "$T/out" \
+  && [[ "$(entries)" == *"zeta-1.0-2/ "* ]] \
+  && [[ "$(entries)" != *"zeta-debug-"* ]] \
+  && pass "replaying older build with -debug does not resurrect pruned -debug" || fail "replay resurrected -debug"
+
+# Partial publish of v2-with-debug (omarchy.files.tar.zst lands, omarchy.db.tar.zst
+# fails) followed by v3-without-debug must strip the orphaned v2-debug entry from
+# omarchy.files.tar.zst and leave db and files aligned without -debug.
+mapfile -t K1 < <(mksplitpkg kappa 1 1)
+mapfile -t K2 < <(mksplitpkg kappa 2 1)
+K3=$(mksplitpkg kappa 3 0)
+pub "${K1[@]}" && [[ "$(entries)" == *"kappa-1.0-1/ kappa-debug-1.0-1/ "* ]] \
+  || fail "fixture: kappa v1 split publish"
+db_sum_before=$(sha256sum "$REMOTE/edge/x86_64/omarchy.db.tar.zst")
+PATH="$FAKEBIN:$PATH" FAIL_COPY_RC=1 FAIL_COPY_MATCH="/omarchy.db.tar.zst --s3-no-head --checksum" pub "${K2[@]}" \
+  && fail "simulated db.tar.zst failure for kappa v2 should fail" || true
+[[ "$(sha256sum "$REMOTE/edge/x86_64/omarchy.db.tar.zst")" == "$db_sum_before" ]] \
+  || fail "fixture: kappa v2 mutated omarchy.db.tar.zst"
+files_mid=$(tar -tf "$REMOTE/edge/x86_64/omarchy.files.tar.zst" | grep '/$' | sort | tr '\n' ' ')
+[[ "$files_mid" == *"kappa-1.0-2/ kappa-debug-1.0-2/ "* ]] \
+  || fail "fixture: expected kappa v2 in omarchy.files.tar.zst: $files_mid"
+pub "$K3" \
+  && [[ "$(entries)" == *"kappa-1.0-3/ "* ]] \
+  && [[ "$(entries)" != *"kappa-debug-"* ]] \
+  && [[ "$(tar -tf "$REMOTE/edge/x86_64/omarchy.files.tar.zst" | grep '/$' | sort | tr '\n' ' ')" == "$(entries)" ]] \
+  && pass "v3 without -debug heals partial v2-with-debug in omarchy.files.tar.zst" || fail "partial v2-debug recovery"
+
+# Existing live orphan: channel already serves zeta 1.0-2, but an older
+# zeta-debug 1.0-1 was left behind by an earlier publish. Re-publishing zeta
+# 1.0-2 prunes zeta-debug 1.0-1 without re-uploading zeta 1.0-2.
+( cd "$REMOTE/edge/x86_64" \
+    && repo-add --quiet --include-sigs omarchy.db.tar.zst "$(basename "$Z1_DBG")" \
+    && cp --remove-destination omarchy.db.tar.zst omarchy.db \
+    && cp --remove-destination omarchy.files.tar.zst omarchy.files \
+    && rm -f ./*.old )
+[[ "$(entries)" == *"zeta-1.0-2/ zeta-debug-1.0-1/ "* ]] || fail "fixture: re-inject stale zeta-debug"
+: > "$T/rclone.log"
+PATH="$FAKEBIN:$PATH" LOG_RCLONE="$T/rclone.log" pub "$Z2" \
+  && [[ "$(entries)" == *"zeta-1.0-2/ "* ]] \
+  && [[ "$(entries)" != *"zeta-debug-"* ]] \
+  && [[ "$(tar -tf "$REMOTE/edge/x86_64/omarchy.files.tar.zst" | grep '/$' | sort | tr '\n' ' ')" == "$(entries)" ]] \
+  && ! grep -qF -- '--filter + *.pkg.tar.*' "$T/rclone.log" \
+  && pass "prune-only pass removes stale -debug when base is already current" || fail "prune-only stale-debug"
+pub "$Z2" && grep -q 'nothing published' "$T/out" \
+  && pass "second pass after prune-only is a no-op" || fail "post-prune no-op"
+
+# Matching-version -debug is never pruned when publishing the base alone.
+mapfile -t T1 < <(mksplitpkg theta 1 1)
+T1_MAIN=$(printf '%s\n' "${T1[@]}" | grep '/theta-1\.0-')
+pub "${T1[@]}" && [[ "$(entries)" == *"theta-1.0-1/ theta-debug-1.0-1/ "* ]] \
+  || fail "fixture: theta split publish"
+pub "$T1_MAIN" && grep -q 'nothing published' "$T/out" \
+  && [[ "$(entries)" == *"theta-1.0-1/ theta-debug-1.0-1/ "* ]] \
+  && pass "matching-version -debug is preserved" || fail "matching-version -debug pruned"
+
+# Standalone package named <other>-debug (its own pkgbase) is never pruned when
+# <other> upgrades.
+I1=$(mkpkg iota 1 x86_64)
+I1_DBG=$(mkpkg iota-debug 1 x86_64)
+I2=$(mkpkg iota 2 x86_64)
+pub "$I1" "$I1_DBG" && [[ "$(entries)" == *"iota-1.0-1/ iota-debug-1.0-1/ "* ]] \
+  || fail "fixture: standalone iota-debug publish"
+pub "$I2" && [[ "$(entries)" == *"iota-1.0-2/ iota-debug-1.0-1/ "* ]] \
+  && pass "standalone <name>-debug with different pkgbase is preserved" || fail "standalone -debug pruned"
+
 # db must verify: each package's signature checks
 ( cd "$REMOTE/edge/x86_64" && for f in *.pkg.tar.zst; do GNUPGHOME="$T/g" gpg --batch --quiet --verify "$f.sig" "$f" 2>/dev/null || { echo "FAIL: signature $f"; exit 1; }; done ) && pass "all signatures verify"

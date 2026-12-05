@@ -355,7 +355,10 @@ It copies the exact files the source serves, checks each against the source
 database's SHA-256, and publishes them with `bin/publish-artifact` in batches
 of about 2 GiB. A publishing run holds the publish lock from start to end, so
 a merge's publish job waits for it. A dry run does not take that lock, so a
-channel can move while it runs. Nothing is removed from the destination. A rerun of the whole run after
+channel can move while it runs. Existing packages are not removed from the
+destination, except that publishing a newer pkgbase without a debug package
+removes its older `<pkgbase>-debug` database entry while leaving package files
+in the bucket. A rerun of the whole run after
 a failure picks up where it stopped.
 
 Every file was built against edge's Arch packages, and the destination's Arch
