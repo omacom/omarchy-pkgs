@@ -29,9 +29,11 @@ a 16 MiB slot, not `m1n1/boot.bin`, so the tag's `update-m1n1` rebuilt a
 Stage 2 those Macs never boot. When `update-m1n1` picks the system ESP itself
 (no `TARGET`) and `m1n1/boot-ctxr.bin` is either an existing regular non-link
 file or absent on an execute-window Mac (detected from
-`/proc/device-tree/compatible`), it writes the same image there too — keeping
-existing Mach-O installs current and proactively seeding `boot-ctxr.bin` on
-raw-Stage-1 installs before they upgrade to Mach-O Stage 1. It stages
+`/proc/device-tree/compatible`) with `aura` (`##aura_ver##` in `$M1N1`) and a
+CTXR-capable U-Boot (`aurora,ctxr-exec-window` in `$U_BOOT`), it writes the
+same image there too — keeping existing Mach-O installs current and proactively
+seeding `boot-ctxr.bin` on raw-Stage-1 installs before they upgrade to Mach-O
+Stage 1. It stages
 `boot-ctxr.bin.new` before `boot.bin` changes, so an image over 16 MiB, or one
 it cannot stage, changes neither file and fails. Any later exit before
 `boot-ctxr.bin` is in place, such as no room for `boot.bin.old`, removes what
