@@ -200,13 +200,38 @@ out=$(run_update 2>&1) || fail "update-m1n1 refused a large image on a Mac witho
 pass "an image over 16 MiB is refused only where boot-ctxr.bin exists"
 
 # Execute-window chips (M4, A18 Pro / j700, M5+) proactively seed boot-ctxr.bin
-# when absent, still enforce the 16 MiB cap, and never follow symlinks; M1-M3 do not seed.
-printf 'm1n1 stage 2\n' >"$scratch/inputs/m1n1.bin"
-expected >"$scratch/expected.bin"
-
+# when absent only once aura (##aura_ver##) and a CTXR-capable U-Boot
+# (aurora,ctxr-exec-window) are installed, still enforce the 16 MiB cap, and
+# never follow symlinks; M1-M3 do not seed.
 write_compat() {
   printf '%s\0%s\0apple,arm-platform\0' "$1" "$2" >"$scratch/compatible"
 }
+
+write_compat "apple,j700" "apple,t8140"
+printf 'm1n1-aurora legacy stage 2\n' >"$scratch/inputs/m1n1.bin"
+printf 'u-boot without ctxr\n' >"$scratch/inputs/u-boot-nodtb.bin"
+reset_esp
+out=$(OMARCHY_DT_COMPATIBLE="$scratch/compatible" run_update 2>&1) ||
+  fail "update-m1n1 failed on j700 with legacy m1n1/u-boot" "$out"
+[[ ! -e $esp/m1n1/boot-ctxr.bin ]] || fail "update-m1n1 seeded boot-ctxr.bin without aura/CTXR U-Boot"
+
+printf 'aura ##aura_ver##1.0.0b18-test\0\n' >"$scratch/inputs/m1n1.bin"
+reset_esp
+out=$(OMARCHY_DT_COMPATIBLE="$scratch/compatible" run_update 2>&1) ||
+  fail "update-m1n1 failed on j700 without CTXR U-Boot" "$out"
+[[ ! -e $esp/m1n1/boot-ctxr.bin ]] || fail "update-m1n1 seeded boot-ctxr.bin without aurora,ctxr-exec-window in U-Boot"
+
+printf 'm1n1-aurora legacy stage 2\n' >"$scratch/inputs/m1n1.bin"
+printf 'u-boot aurora,ctxr-exec-window\n' >"$scratch/inputs/u-boot-nodtb.bin"
+reset_esp
+out=$(OMARCHY_DT_COMPATIBLE="$scratch/compatible" run_update 2>&1) ||
+  fail "update-m1n1 failed on j700 without aura" "$out"
+[[ ! -e $esp/m1n1/boot-ctxr.bin ]] || fail "update-m1n1 seeded boot-ctxr.bin without ##aura_ver## in m1n1"
+pass "proactive seeding waits for both aura and CTXR-capable U-Boot"
+
+printf 'aura ##aura_ver##1.0.0b18-test\0\n' >"$scratch/inputs/m1n1.bin"
+printf 'u-boot aurora,ctxr-exec-window\n' >"$scratch/inputs/u-boot-nodtb.bin"
+expected >"$scratch/expected.bin"
 
 for pair in "apple,j700 apple,t8140" "apple,j604 apple,t8132" "apple,j616s apple,t6040" \
             "apple,j815 apple,t8142" "apple,j716c apple,t6050"; do
@@ -227,13 +252,13 @@ pass "execute-window chips proactively seed boot-ctxr.bin without spurious .old 
 
 # A subsequent change after seeding keeps the seeded copy in boot-ctxr.bin.old.
 write_compat "apple,j700" "apple,t8140"
-printf 'm1n1 stage 2 v2\n' >"$scratch/inputs/m1n1.bin"
+printf 'aura ##aura_ver##1.0.0b18-v2\0\n' >"$scratch/inputs/m1n1.bin"
 expected >"$scratch/expected-v2.bin"
 out=$(OMARCHY_DT_COMPATIBLE="$scratch/compatible" run_update 2>&1) ||
   fail "update-m1n1 failed on second run after seeding" "$out"
 same "$esp/m1n1/boot-ctxr.bin" "$scratch/expected-v2.bin" || fail "second run did not update seeded boot-ctxr.bin"
 same "$esp/m1n1/boot-ctxr.bin.old" "$scratch/expected.bin" || fail "second run did not back up seeded boot-ctxr.bin"
-printf 'm1n1 stage 2\n' >"$scratch/inputs/m1n1.bin"
+printf 'aura ##aura_ver##1.0.0b18-test\0\n' >"$scratch/inputs/m1n1.bin"
 pass "a seeded boot-ctxr.bin keeps boot-ctxr.bin.old on subsequent updates"
 
 # Non-execute-window chips (M1-M3) do not seed boot-ctxr.bin when absent.
@@ -268,7 +293,7 @@ out=$(OMARCHY_DT_COMPATIBLE="$scratch/compatible" run_update "$scratch/staged-j7
 pass "a TARGET leaves the ESP alone on execute-window chips"
 
 # Over-16-MiB image is refused during initial proactive seeding on j700.
-head -c $((16 << 20)) /dev/zero >"$scratch/inputs/m1n1.bin"
+{ printf 'aura ##aura_ver##1.0.0b18-test\0'; head -c $((16 << 20)) /dev/zero; } >"$scratch/inputs/m1n1.bin"
 reset_esp
 if out=$(OMARCHY_DT_COMPATIBLE="$scratch/compatible" run_update 2>&1); then
   fail "update-m1n1 seeded an oversized boot-ctxr.bin on j700" "$out"
