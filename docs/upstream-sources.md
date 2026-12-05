@@ -122,7 +122,7 @@ before it pushes the update (`hold-reviewed-pr.sh`), so the new release gets
 its own review.
 `review` cannot be combined with `auto_merge`, and needs an upstream watch,
 provider or hook. Outside the Asahi-derived table below, `facetimehd-dkms`,
-`intel-media-driver`, and `libva-nvidia-driver` also set `"review": true`.
+`intel-media-driver`, `libva-nvidia-driver`, and `superwhisper-bin` also set `"review": true`.
 
 ### Enable unattended branch updates
 
@@ -312,7 +312,7 @@ Apple Silicon userland and audio packages originally taken from Asahi Linux's Ar
 `libretro-vice-git`, `quickshell-git`, `supergfxctl`. These were already
 excluded from automatic AUR updates and retain manual maintenance holds.
 
-**Held packages carrying a declared upstream watch, provider, or hook (8):**
+**Held packages carrying a declared upstream watch, provider, or hook (7):**
 - `cua-driver-bin`: Omarchy bumps it by hand after verifying Hyprland
   compatibility; keeps its `.omarchy/upstream.sh` hook and `min_release_age`,
   so lifting the hold means removing `"sync": false`. `cua-hyprland-plugin`
@@ -326,7 +326,6 @@ excluded from automatic AUR updates and retain manual maintenance holds.
   ecosystem and rebuild set.
 - `linuxqq`, `spark-hwmon-dkms`, and `yt6801-dkms`: retain their watch
   declarations while held for manual verification.
-- `superwhisper-bin`: bumped by hand; 1.4.1 was checked to exit when its pipe closes, with no help from Hyprland, and on a plain SIGTERM. 1.4.0's `shortcut-bridge` froze Hyprland at login in `pclose()`, and Omarchy's guard against a backend's process doing that (omacom/omarchy#21775) only protects machines running an Omarchy release that carries it. Keeps its watch; lifting the hold means removing `"sync": false` once that release is out, after checking that the sync keeps `epoch=1` so later versions still sort above `1:1.3.1`.
 
 **Hardware, boot, firmware, and pinned local holds without upstream watches (22):**
 - Apple Silicon / Aurora boot, kernel, audio, and graphics: `alsa-ucm-conf-aurora`,
