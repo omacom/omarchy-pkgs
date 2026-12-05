@@ -190,8 +190,12 @@ FAKE_VERCMP=0 run_hook "$stubbin:/usr/bin:/bin" post_upgrade "580.196.11-2" "560
   fail "post_upgrade from == 560.35.03-16 should succeed"
 [[ ! -s "$CALLS" ]] || fail "post_upgrade from == 560.35.03-16 should not touch services"
 
+# Exactly the cutoff: the one-time enable must not repeat, or a later upgrade
+# would re-enable a unit the user disabled after 580.196.11-4.
 setup_units upgrade-new
-FAKE_VERCMP=1 run_hook "$stubbin:/usr/bin:/bin" post_upgrade "580.196.11-5" "580.196.11-4" >/dev/null ||
+touch "$ENABLED/nvidia-suspend"
+FAKE_VERCMP_560_35_03_16=1 FAKE_VERCMP_580_196_11_4=0 \
+  run_hook "$stubbin:/usr/bin:/bin" post_upgrade "580.196.11-5" "580.196.11-4" >/dev/null ||
   fail "post_upgrade from >= 580.196.11-4 should succeed"
 [[ ! -s "$CALLS" ]] || fail "post_upgrade from >= 580.196.11-4 should not touch services"
 
