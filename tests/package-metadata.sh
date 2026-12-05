@@ -123,5 +123,7 @@ echo "{\"source\": \"local\"}" > "$lane_root/plain-pkg/.omarchy/package.json"
 [[ $(PKGBUILDS_DIR="$lane_root" packages_for_upstream_sync all | tr "\n" " ") == "auto-pkg bad-up five-pkg hook-five rev-pkg " ]] &&
   pass "packages_for_upstream_sync all selects every upstream package" ||
   fail "packages_for_upstream_sync all returned: $(PKGBUILDS_DIR="$lane_root" packages_for_upstream_sync all | tr "\n" " ")"
-! PKGBUILDS_DIR="$lane_root" packages_for_upstream_sync bogus >/dev/null 2>&1 &&
-  pass "packages_for_upstream_sync rejects invalid lane" || fail "packages_for_upstream_sync accepted invalid lane"
+rc=0
+out=$(PKGBUILDS_DIR="$lane_root" packages_for_upstream_sync bogus 2>&1) || rc=$?
+[[ $rc -eq 2 && $out == *"invalid lane: bogus"* ]] &&
+  pass "packages_for_upstream_sync rejects invalid lane" || fail "unexpected invalid lane result (rc=$rc): $out"
