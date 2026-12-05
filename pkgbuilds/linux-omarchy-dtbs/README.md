@@ -212,3 +212,8 @@ The speakers have no driver. The amplifiers are two SoundWire parts (Qualcomm pa
 
 `0105` enables `&iris` on `mahua-microsoft-surface-pro-12th-edition.dts` (inherited by `-lcd.dts`), pointing `firmware-name` at Microsoft's signed `qcom/glymur/microsoft/surface-pro-12th-edition/qcvss8480.mbn` (shipped by `microsoft-surface-pro-12th-edition-firmware`) and adding the EL2 `video-firmware` child node with SMMU stream ID `0x19e2` (matching `0097`, `0100`, and `0102`).
 
+`0106` adds the `spss_glink` (`spss-glink@1885008`, `qcom,hamoa-spss-glink`) transport node to `hamoa.dtsi` (disabled by default for boards to opt in), from Antheas Kapenekakis's Qualcomm SPSS TPM series.
+
+`0107` enables `&spss_glink` and its `sec_nvm_sp_nvm`, `sec_nvm_stpm_lite_msft`, and `sec_nvm_ksp_msft` NVM child nodes (backed by `spu_secure_shared_memory_mem`) on `x1-samsung-galaxy-book4-edge.dtsi` (covering the 14-inch and 16-inch X1E and 15-inch X1P Galaxy Book4 Edge models), from Antheas Kapenekakis's Qualcomm SPSS TPM series.
+
+`0108` enables `&spss_glink` and its `sec_nvm_sp_nvm`, `sec_nvm_stpm_lite_msft`, and `sec_nvm_ksp_msft` NVM child nodes on `x1e80100-lenovo-yoga-slim7x.dts`. Validated bare-metal on Lenovo Yoga Slim 7x (INSYDE UEFI v2.90) with built-in `tpm_qcom_spss`: early probe at 1.38s, PCR 0/7 read, SRK `0x81000001` and NV index persistence across full UEFI reboot, 75-minute soak across the `69m 54s` `NV_CLOCK_UPDATE_INTERVAL` rollover with zero errors, and `omarchy-boot-secure status` reporting `PASS TPM 2.0 version=2`. Raises `_kernel_min` to `7.3.6-32` for the Qualcomm SPSS TPM kernel stack.
