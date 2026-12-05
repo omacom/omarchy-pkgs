@@ -1,0 +1,327 @@
+Subject: [PATCH] platform/x86: asus: let Q540VJ enter S0ix with onboard LAN
+
+The ASUS Q540VJ with BIOS K6502VJ.311 does not reach S0ix in s2idle
+when its onboard RTL8168 is enabled. The endpoint and RP07 reach
+D3hot, but the port's dedicated reference clock remains active.
+
+Use an ACPI LPS0 callback to put RP07 into L2/L3 Ready, request
+ModPHY power gating and disable the dedicated reference clock.
+Restore the clock and link before the PCI resume callbacks. Skip
+the transition when the endpoint can wake the system.
+
+Check the exact DMI identity, PCI topology, firmware methods and
+clock mapping before using those firmware controls. Register from
+a late initcall so PCI enumeration and ACPI LPS0 probing have
+completed. Keep the quirk built in because LPS0 unregister can
+skip removal if sleep_no_lps0 was enabled after registration.
+
+On this hardware, the out-of-tree implementation spent 54.18 of
+54.55 seconds in S0ix on linux-omarchy 7.2.15-4 with an active LAN
+link and recovered the 1 Gb/s link on resume. Without the quirk,
+linux-omarchy 7.3.6-11 spent 0 of 61.43 seconds in S0ix with the
+controller enabled and no Ethernet link.
+
+---
+ drivers/platform/x86/Kconfig          |   9 ++
+ drivers/platform/x86/Makefile         |   1 +
+ drivers/platform/x86/asus-q540-s0ix.c | 260 ++++++++++++++++++++++++++++++++++
+ 3 files changed, 270 insertions(+)
+
+diff --git i/drivers/platform/x86/Kconfig w/drivers/platform/x86/Kconfig
+index 957034f..4663d61 100644
+--- i/drivers/platform/x86/Kconfig
++++ w/drivers/platform/x86/Kconfig
+@@ -311,6 +311,15 @@ config ASUS_NB_WMI
+ 	  If you have an ACPI-WMI compatible Asus Notebook, say Y or M
+ 	  here.
+ 
++config ASUS_Q540_S0IX
++	bool "ASUS Q540VJ Ethernet s2idle power quirk"
++	depends on ACPI && SUSPEND && PCI && DMI
++	help
++	  Allows the ASUS Q540VJ with BIOS K6502VJ.311 to reach S0ix
++	  during suspend-to-idle with its onboard Realtek Ethernet
++	  enabled. The quirk only runs on the matching firmware and
++	  PCI topology, and leaves wake-enabled Ethernet alone.
++
+ config ASUS_TF103C_DOCK
+ 	tristate "Asus TF103C 2-in-1 keyboard dock"
+ 	depends on ACPI
+diff --git i/drivers/platform/x86/Makefile w/drivers/platform/x86/Makefile
+index 872ac38..c191c09 100644
+--- i/drivers/platform/x86/Makefile
++++ w/drivers/platform/x86/Makefile
+@@ -36,6 +36,7 @@ obj-$(CONFIG_ASUS_WIRELESS)	+= asus-wireless.o
+ obj-$(CONFIG_ASUS_ARMOURY)	+= asus-armoury.o
+ obj-$(CONFIG_ASUS_WMI)		+= asus-wmi.o
+ obj-$(CONFIG_ASUS_NB_WMI)	+= asus-nb-wmi.o
++obj-$(CONFIG_ASUS_Q540_S0IX)	+= asus-q540-s0ix.o
+ obj-$(CONFIG_ASUS_TF103C_DOCK)	+= asus-tf103c-dock.o
+ obj-$(CONFIG_EEEPC_LAPTOP)	+= eeepc-laptop.o
+ obj-$(CONFIG_EEEPC_WMI)		+= eeepc-wmi.o
+diff --git i/drivers/platform/x86/asus-q540-s0ix.c w/drivers/platform/x86/asus-q540-s0ix.c
+new file mode 100644
+index 0000000..fe63a11
+--- /dev/null
++++ w/drivers/platform/x86/asus-q540-s0ix.c
+@@ -0,0 +1,260 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* s2idle quirk for the onboard Realtek on ASUS Q540VJ, BIOS K6502VJ.311. */
++#define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
++
++#include <linux/acpi.h>
++#include <linux/delay.h>
++#include <linux/dmi.h>
++#include <linux/init.h>
++#include <linux/pci.h>
++#include <linux/pm_wakeup.h>
++#include <linux/suspend.h>
++
++#define RP_NUMBER	7
++#define CLOCK_SOURCE	5
++#define RP_SCRATCH	0xe0
++#define RP_L23		0xe2
++#define L23_ENTER	BIT(2)
++#define L23_EXIT	BIT(3)
++
++static struct pci_dev *nic, *port;
++static acpi_handle rp07;
++static u8 scratch_mask;
++
++/* Set before each firmware call, since AML may fail after a partial change. */
++static bool undo_link, undo_modphy, undo_clock;
++
++static bool read_value(acpi_handle handle, const char *name, u64 *value)
++{
++	return ACPI_SUCCESS(acpi_evaluate_integer(handle, (char *)name, NULL, value));
++}
++
++static bool value_is(acpi_handle handle, const char *name, u64 expected)
++{
++	u64 value;
++
++	return read_value(handle, name, &value) && value == expected;
++}
++
++static bool modphy_is(bool requested)
++{
++	return value_is(NULL, "\\RPB2", requested) && value_is(NULL, "\\APB2", requested);
++}
++
++/* Firmware maps clocks (CRnn) to owners and clock requests (CQnn) to pins. */
++static bool dedicated_clock(void)
++{
++	char name[8];
++	u64 owner, request;
++	int i;
++
++	for (i = 0; i < 18; i++) {
++		snprintf(name, sizeof(name), "\\CR%02d", i);
++		if (!read_value(NULL, name, &owner))
++			return false;
++		snprintf(name, sizeof(name), "\\CQ%02d", i);
++		if (!read_value(NULL, name, &request) ||
++		    (owner == RP_NUMBER - 1) != (i == CLOCK_SOURCE) ||
++		    (request == CLOCK_SOURCE) != (i == CLOCK_SOURCE))
++			return false;
++	}
++	return true;
++}
++
++/* Same IPCS payload as this BIOS's SPCO/MCUI, with its result checked. */
++static bool set_clock(bool enable)
++{
++	const u64 clock = BIT(CLOCK_SOURCE), rp = BIT(RP_NUMBER - 1);
++	const u64 data[] = { 0xac, 0, 16, clock, enable ? clock : 0, rp, enable ? rp : 0 };
++	union acpi_object args[ARRAY_SIZE(data)], *result;
++	struct acpi_object_list input = { ARRAY_SIZE(data), args };
++	struct acpi_buffer output = { ACPI_ALLOCATE_BUFFER, NULL };
++	acpi_status status;
++	bool ok;
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(data); i++) {
++		args[i].type = ACPI_TYPE_INTEGER;
++		args[i].integer.value = data[i];
++	}
++	status = acpi_evaluate_object(NULL, "\\IPCS", &input, &output);
++	result = output.pointer;
++	ok = ACPI_SUCCESS(status) && result && result->type == ACPI_TYPE_PACKAGE &&
++	     result->package.count && result->package.elements[0].type == ACPI_TYPE_INTEGER &&
++	     result->package.elements[0].integer.value == 0;
++	ACPI_FREE(output.pointer);
++	return ok;
++}
++
++static bool set_modphy(bool enable)
++{
++	acpi_status status = acpi_execute_simple_method(NULL,
++			enable ? "\\_SB.PSD3" : "\\_SB.PSD0", RP_NUMBER);
++
++	return ACPI_SUCCESS(status) && modphy_is(enable);
++}
++
++static bool link_is(bool active)
++{
++	u16 link;
++
++	return !pcie_capability_read_word(port, PCI_EXP_LNKSTA, &link) &&
++	       link != 0xffff && !!(link & PCI_EXP_LNKSTA_DLLLA) == active;
++}
++
++static bool port_idle(bool saved)
++{
++	u8 scratch, request;
++
++	return !pci_read_config_byte(port, RP_SCRATCH, &scratch) && scratch != 0xff &&
++	       !!(scratch & scratch_mask) == saved &&
++	       !pci_read_config_byte(port, RP_L23, &request) && request != 0xff &&
++	       !(request & (L23_ENTER | L23_EXIT));
++}
++
++static bool devices_available(void)
++{
++	return device_is_registered(&nic->dev) && device_is_registered(&port->dev) &&
++	       !pci_dev_is_disconnected(port) && !pci_dev_is_disconnected(nic);
++}
++
++static bool endpoint_asleep(void)
++{
++	u16 pmcsr;
++
++	if (nic->current_state != PCI_D3hot || !nic->state_saved ||
++	    port->current_state != PCI_D3hot || !nic->pm_cap)
++		return false;
++	/* A suspended bridge can block config reads of its downstream endpoint. */
++	if (pci_read_config_word(nic, nic->pm_cap + PCI_PM_CTRL, &pmcsr) || pmcsr == 0xffff)
++		return true;
++	return (pmcsr & PCI_PM_CTRL_STATE_MASK) == PCI_D3hot;
++}
++
++static bool wake_link(void)
++{
++	u8 request;
++	int i;
++
++	if (link_is(true) && port_idle(false))
++		return true;
++	acpi_evaluate_object(rp07, "L23D", NULL, NULL);
++	if (link_is(true) && port_idle(false))
++		return true;
++	/* DL23 can fail between the HW request and the AML scratch flag.
++	 * L23D then skips the transition. Request Detect directly in this
++	 * specific state, while preserving all other bits in RPPGEN.
++	 */
++	if (!port_idle(false) || !link_is(false) ||
++	    pci_read_config_byte(port, RP_L23, &request) || request == 0xff ||
++	    pci_write_config_byte(port, RP_L23, request | L23_EXIT))
++		return false;
++	for (i = 0; i < 16; i++) {
++		fsleep(16 * USEC_PER_MSEC);
++		if (link_is(true) && port_idle(false))
++			return true;
++	}
++	return false;
++}
++
++/* Release dependencies in the order verified on this board. Retry failures,
++ * and attempt link recovery even if an earlier firmware command failed.
++ */
++static void q540_restore(void)
++{
++	int i;
++
++	for (i = 0; i < 2 && (undo_link || undo_modphy || undo_clock); i++) {
++		if (undo_modphy && set_modphy(false))
++			undo_modphy = false;
++		if (undo_clock && set_clock(true))
++			undo_clock = false;
++		if (undo_link && devices_available() && wake_link())
++			undo_link = false;
++	}
++	if (undo_link || undo_modphy || undo_clock)
++		pr_err("incomplete restore: link=%d ModPHY=%d clock=%d\n",
++		       undo_link, undo_modphy, undo_clock);
++}
++
++static void q540_prepare(void)
++{
++	if (undo_link || undo_modphy || undo_clock) {
++		q540_restore();
++		return;
++	}
++	if (!devices_available() || device_may_wakeup(&nic->dev) ||
++	    !list_is_singular(&nic->bus->devices) ||
++	    !endpoint_asleep() || !link_is(true) || !port_idle(false) || !modphy_is(false))
++		return;
++
++	undo_link = true;
++	if (ACPI_FAILURE(acpi_evaluate_object(rp07, "DL23", NULL, NULL)) ||
++	    !link_is(false) || !port_idle(true))
++		goto failed;
++	undo_modphy = true;
++	if (!set_modphy(true))
++		goto failed;
++	undo_clock = true;
++	if (set_clock(false))
++		return;
++failed:
++	pr_warn("RP07 sleep preparation failed, restoring the wired link\n");
++	q540_restore();
++}
++
++static struct acpi_s2idle_dev_ops sleep_ops = {
++	.prepare = q540_prepare,
++	.restore = q540_restore,
++};
++
++static bool firmware_matches(void)
++{
++	u64 sipv;
++
++	if (ACPI_FAILURE(acpi_get_handle(NULL, "\\_SB.PC00.RP07", &rp07)) ||
++	    ACPI_HANDLE(&port->dev) != rp07 || !acpi_has_method(rp07, "DL23") ||
++	    !acpi_has_method(rp07, "L23D") || !acpi_has_method(NULL, "\\_SB.PSD3") ||
++	    !acpi_has_method(NULL, "\\_SB.PSD0") || !acpi_has_method(NULL, "\\IPCS") ||
++	    !value_is(rp07, "SLOT", RP_NUMBER) || !value_is(NULL, "\\SIME", 0) ||
++	    !value_is(NULL, "\\IMPS", 1) || !value_is(NULL, "\\IPCC", 1) ||
++	    !read_value(NULL, "\\_SB.PC00.SIPV", &sipv) || !dedicated_clock())
++		return false;
++	scratch_mask = sipv < 0x10 ? BIT(7) : BIT(0);
++	return true;
++}
++
++static int __init q540_init(void)
++{
++	int ret = -ENODEV;
++
++	if (!dmi_match(DMI_SYS_VENDOR, "ASUSTeK COMPUTER INC.") ||
++	    !dmi_match(DMI_PRODUCT_NAME, "ASUSLaptop_Q540VJ") ||
++	    !dmi_match(DMI_BIOS_VERSION, "K6502VJ.311"))
++		return 0;
++	nic = pci_get_domain_bus_and_slot(0, 0x2c, PCI_DEVFN(0, 0));
++	if (!nic)
++		return 0;
++	port = pci_dev_get(pci_upstream_bridge(nic));
++	if (!port || port->bus->number != 0 || port->devfn != PCI_DEVFN(0x1c, 0) ||
++	    port->vendor != PCI_VENDOR_ID_INTEL || port->device != 0x51be ||
++	    nic->vendor != PCI_VENDOR_ID_REALTEK || nic->device != 0x8168 ||
++	    nic->subsystem_vendor != 0x1043 || nic->subsystem_device != 0x209f ||
++	    nic->revision != 0x15 || !list_is_singular(&nic->bus->devices) ||
++	    !firmware_matches() || !modphy_is(false))
++		goto put_devices;
++
++	ret = acpi_register_lps0_dev(&sleep_ops);
++	if (!ret) {
++		/* The built-in hook retains both PCI references for its lifetime. */
++		pr_info("registered s2idle clock control for RP07\n");
++		return 0;
++	}
++put_devices:
++	pci_dev_put(port);
++	pci_dev_put(nic);
++	return ret;
++}
++
++/* The ACPI LPS0 handler and both PCI devices must already be available. */
++late_initcall(q540_init);
