@@ -166,19 +166,70 @@ jobs:
           # and always builds.
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             head="$PR_HEAD_SHA"
-            kept=(); reused=()
+            kept=(); reused=(); reused_efi=()
             while read -r entry; do
               package=$(jq -r .package <<<"$entry"); arch=$(jq -r .arch <<<"$entry")
               label="$package-$arch-$(git rev-parse "$head:pkgbuilds/$package")"
-              found=$(curl -fsS --retry 5 --connect-timeout 30 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+              download_url=$(curl -fsS --retry 5 --connect-timeout 30 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
                 "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts?name=$label&per_page=5" \
-                | jq -r '[.artifacts[] | select(.expired|not)] | length' || echo 0)
-              if (( found > 0 )); then reused+=("$label"); else kept+=("$entry"); fi
+                | jq -r '[.artifacts[] | select(.expired|not)] | sort_by(.created_at) | last | select(. != null) | .archive_download_url // empty' || true)
+              if [[ -n "$download_url" ]]; then
+                reused+=("$label")
+                if [[ ( "$package" == "linux-omarchy" && "$arch" == "x86_64" ) || ( "$package" == "linux-omarchy-efi-signed" && "$arch" == "aarch64" ) || "$package" == "systemd-boot-omarchy-signed" ]]; then
+                  reused_efi+=("$arch"$'\t'"$label"$'\t'"$download_url")
+                fi
+              else
+                kept+=("$entry")
+              fi
             done < <(jq -c '.include[]' <<<"$matrix")
             matrix=$(printf '%s\n' "${kept[@]}" | jq -sc '{include: .}')
             if (( ${#reused[@]} )); then
               printf '==> already built, reusing the artifact: %s\n' "${reused[@]}"
               { echo "Reused existing build artifacts (${#reused[@]}):"; printf -- '- %s\n' "${reused[@]}"; } >> "$GITHUB_STEP_SUMMARY"
+            fi
+            if (( ${#reused_efi[@]} )) && bin/efi-sign-pkg inspect --help >/dev/null 2>&1; then
+              source helpers/artifact-helpers.sh
+              efi_tmp=$(mktemp -d)
+              efi_rows=()
+              for idx in "${!reused_efi[@]}"; do
+                IFS=$'\t' read -r efi_arch efi_label efi_url <<<"${reused_efi[$idx]}"
+                art_raw="$efi_tmp/raw-$idx"
+                art_dir="$efi_tmp/pkgs-$idx"
+                rm -f "$efi_tmp/artifact.zip"
+                mkdir -p "$art_raw" "$art_dir"
+                if ! curl -fsSL --retry 5 --connect-timeout 30 -H "Authorization: Bearer $GH_TOKEN" -o "$efi_tmp/artifact.zip" "$efi_url" \
+                  || ! unzip -oq "$efi_tmp/artifact.zip" -d "$art_raw" \
+                  || ! unpack_packages "$art_raw" "$art_dir"; then
+                  echo "::warning::Could not inspect reused EFI artifact $efi_label"
+                  continue
+                fi
+                targets=$(bin/efi-sign-pkg find-targets --arch "$efi_arch" "$art_dir" || true)
+                while IFS= read -r pkg; do
+                  [[ -n "$pkg" ]] || continue
+                  if ! info=$(bin/efi-sign-pkg inspect --sig-dir release/efi-signatures "$pkg"); then
+                    echo "::warning::Could not inspect reused EFI package $pkg"
+                    continue
+                  fi
+                  IFS=$'\t' read -r pkgname efi_pkg_arch target sha status <<<"$info"
+                  if [[ "$status" == "present" && -n "$PR_HEAD_SHA" ]] && ! git cat-file -e "$PR_HEAD_SHA:release/efi-signatures/$sha.sig" 2>/dev/null; then
+                    status="missing"
+                  elif [[ "$status" == "missing" && -n "$PR_HEAD_SHA" ]] && git cat-file -e "$PR_HEAD_SHA:release/efi-signatures/$sha.sig" 2>/dev/null; then
+                    status="present in PR"
+                  fi
+                  efi_rows+=("| \`$pkgname\` | \`$efi_pkg_arch\` | \`$target\` | \`$sha\` | \`release/efi-signatures/$sha.sig\` ($status) |")
+                done <<< "$targets"
+              done
+              rm -rf "$efi_tmp"
+              if (( ${#efi_rows[@]} )); then
+                {
+                  echo ""
+                  echo "### Detached EFI signature status"
+                  echo ""
+                  echo "| Package | Arch | Target | Unsigned SHA-256 | Signature |"
+                  echo "| --- | --- | --- | --- | --- |"
+                  printf '%s\n' "${efi_rows[@]}"
+                } >> "$GITHUB_STEP_SUMMARY"
+              fi
             fi
           fi
           # A package whose version edge already holds has nothing to build,
@@ -445,8 +496,11 @@ jobs:
             echo "| --- | --- | --- | --- | --- |"
             while IFS= read -r pkg; do
               [[ -n "$pkg" ]] || continue
-              IFS=$'\t' read -r pkgname arch target sha status < <(bin/efi-sign-pkg inspect --sig-dir release/efi-signatures "$pkg")
-              if [[ "$status" == "missing" && -n "$PR_HEAD_SHA" ]] && git cat-file -e "$PR_HEAD_SHA:release/efi-signatures/$sha.sig" 2>/dev/null; then
+              info=$(bin/efi-sign-pkg inspect --sig-dir release/efi-signatures "$pkg")
+              IFS=$'\t' read -r pkgname arch target sha status <<<"$info"
+              if [[ "$status" == "present" && -n "$PR_HEAD_SHA" ]] && ! git cat-file -e "$PR_HEAD_SHA:release/efi-signatures/$sha.sig" 2>/dev/null; then
+                status="missing"
+              elif [[ "$status" == "missing" && -n "$PR_HEAD_SHA" ]] && git cat-file -e "$PR_HEAD_SHA:release/efi-signatures/$sha.sig" 2>/dev/null; then
                 status="present in PR"
               fi
               echo "| \`$pkgname\` | \`$arch\` | \`$target\` | \`$sha\` | \`release/efi-signatures/$sha.sig\` ($status) |"
