@@ -112,9 +112,11 @@ pass "accepts data-only any, usr/lib/firmware ELF, and arch-specific ELF package
 if check_any_package_elfs "$root" "$anyelf" >"$T/out" 2>&1; then
   fail "refused any package was hidden by an accepted one before it"
 fi
+grep -Fq "anyelf-1-1-any.pkg.tar.zst is arch=('any') but contains 2 ELF file(s):" "$T/out" || fail "multi-package refusal missing ELF report"
 pass "refuses when any of several packages ships an ELF in arch=('any')"
 
 if check_any_package_elfs "$T/missing-1-1-any.pkg.tar.zst" >"$T/out" 2>&1; then
   fail "unreadable any package was accepted"
 fi
+grep -Fq 'Cannot extract missing-1-1-any.pkg.tar.zst' "$T/out" || fail "missing-archive refusal missing Cannot extract reason"
 pass "refuses an unreadable arch=('any') package"
