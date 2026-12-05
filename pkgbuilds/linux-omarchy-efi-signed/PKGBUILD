@@ -1,0 +1,127 @@
+# Signed aarch64 EFI kernel image (systemd-stub-wrapped vmlinuz.efi + Qualcomm DTBs
+# and SMBIOS HWIDs) for Omarchy UEFI Secure Boot Type 1 entries.
+#
+# Wraps linux-omarchy's zboot vmlinuz.efi with systemd-stub-omarchy and every
+# Snapdragon .dtb from linux-omarchy-dtbs-build plus SMBIOS .hwids (with zero
+# embedded .cmdline or .initrd), installing /usr/lib/modules/<kver>/vmlinuz.efi.signed
+# beside Limine's raw ARM64 Image (/usr/lib/modules/<kver>/vmlinuz).
+#
+# ACPI-only aarch64 systems (such as NVIDIA N1x) match no HWID and boot via
+# ACPI unchanged. The detached Authenticode signature is attached and verified
+# at publish time by bin/efi-sign-pkg.
+
+pkgname=linux-omarchy-efi-signed
+_kernel=linux-omarchy
+pkgver=7.3
+pkgrel=6
+pkgdesc="Omarchy-signed aarch64 EFI kernel image with embedded Snapdragon device trees"
+arch=('aarch64')
+url='https://omarchy.org'
+license=('GPL-2.0-only' 'LGPL-2.1-or-later')
+makedepends=(
+  "$_kernel"
+  "$_kernel-dtbs"
+  "$_kernel-dtbs-build"
+  'systemd-stub-omarchy'
+  'systemd'
+  'systemd-ukify'
+)
+options=('!strip' '!debug')
+source=()
+sha256sums=()
+
+_find_kver() {
+  local matches=() pb dir
+  for pb in /usr/lib/modules/*/pkgbase; do
+    [[ -f $pb ]] || continue
+    if [[ $(<"$pb") == "$_kernel" ]]; then
+      dir=${pb%/pkgbase}
+      [[ -f $dir/vmlinuz.efi ]] || continue
+      matches+=("${dir##*/}")
+    fi
+  done
+  if (( ${#matches[@]} != 1 )); then
+    echo "Expected exactly one $_kernel kernel with vmlinuz.efi under /usr/lib/modules, found ${#matches[@]}" >&2
+    return 1
+  fi
+  printf '%s\n' "${matches[0]}"
+}
+
+build() {
+  local kver vmlinuz_efi stub dtb_dir hwids_dir dtb
+  kver=$(_find_kver)
+  vmlinuz_efi="/usr/lib/modules/$kver/vmlinuz.efi"
+  stub="/usr/lib/systemd-stub-omarchy/linuxaa64.efi.stub"
+  dtb_dir="/usr/share/$_kernel-dtbs/qcom"
+  hwids_dir="/usr/lib/systemd/boot/hwids/aa64"
+
+  [[ -s $vmlinuz_efi ]] || { echo "Missing $vmlinuz_efi" >&2; return 1; }
+  [[ -s $stub ]] || { echo "Missing $stub" >&2; return 1; }
+  [[ -d $dtb_dir ]] || { echo "Missing $dtb_dir" >&2; return 1; }
+  [[ -d $hwids_dir ]] || { echo "Missing $hwids_dir" >&2; return 1; }
+
+  local -a dtb_args=()
+  while IFS= read -r dtb; do
+    [[ $dtb == *-el2.dtb ]] && continue
+    dtb_args+=(--devicetree-auto="$dtb")
+  done < <(LC_ALL=C find "$dtb_dir" -maxdepth 1 -type f -name '*.dtb' | LC_ALL=C sort)
+
+  if (( ${#dtb_args[@]} == 0 )); then
+    echo "No Snapdragon device trees found under $dtb_dir" >&2
+    return 1
+  fi
+
+  # Pass explicit --os-release so clean rebuilds produce the same unsigned EFI
+  # SHA-256 regardless of builder host (TimeDateStamp comes from the stub).
+  ukify build \
+    --stub="$stub" \
+    --linux="$vmlinuz_efi" \
+    --uname="$kver" \
+    --os-release=$'ID=omarchy\nNAME=Omarchy' \
+    --hwids="$hwids_dir" \
+    "${dtb_args[@]}" \
+    --output="$srcdir/vmlinuz.efi.signed"
+
+  # Fail closed if ukify accidentally baked in a cmdline or initrd, or omitted
+  # the required .linux/.hwids/.dtbauto/.sbat sections.
+  python3 - "$srcdir/vmlinuz.efi.signed" <<'PY'
+import sys, pefile
+
+pe = pefile.PE(sys.argv[1])
+if pe.FILE_HEADER.Machine != 0xAA64:
+    raise SystemExit(f"unexpected PE machine 0x{pe.FILE_HEADER.Machine:04x}")
+if not (pe.OPTIONAL_HEADER.DllCharacteristics & 0x0100):
+    raise SystemExit(
+        f"missing NX_COMPAT (0x0100) in DllCharacteristics: 0x{pe.OPTIONAL_HEADER.DllCharacteristics:04x}"
+    )
+for s in pe.sections:
+    if (s.Characteristics & 0x80000000) and (s.Characteristics & 0x20000000):
+        name = s.Name.rstrip(b"\x00").decode("ascii", "replace")
+        raise SystemExit(f"writable+executable section breaks UEFI NX: {name}")
+names = [s.Name.rstrip(b"\x00").decode("ascii", "replace") for s in pe.sections]
+for forbidden in (".cmdline", ".initrd"):
+    if forbidden in names:
+        raise SystemExit(f"forbidden section present in Type 1 kernel image: {forbidden}")
+for required in (".linux", ".hwids", ".sbat", ".uname"):
+    if required not in names:
+        raise SystemExit(f"required section missing from kernel image: {required}")
+if names.count(".dtbauto") == 0:
+    raise SystemExit("no .dtbauto sections embedded")
+PY
+}
+
+package() {
+  local kver built_from dtbs_from
+  kver=$(_find_kver)
+  built_from=$(pacman -Q "$_kernel") || return
+  dtbs_from=$(pacman -Q "$_kernel-dtbs") || return
+  pkgdesc+=" (built from ${built_from/ / }, ${dtbs_from/ / })"
+
+  # Never install a newer signed kernel image beside an older kernel, while
+  # avoiding hard-blocking pacman -Syu if linux-omarchy moves ahead before the
+  # matching detached HSM signature lands.
+  depends=("$_kernel>=${built_from#* }")
+
+  install -Dm644 "$srcdir/vmlinuz.efi.signed" \
+    "$pkgdir/usr/lib/modules/$kver/vmlinuz.efi.signed"
+}

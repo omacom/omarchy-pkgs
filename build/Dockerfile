@@ -149,6 +149,7 @@ RUN pacman -Syu --noconfirm && \
         curl \
         jq \
         rclone \
+        python \
         gnupg && \
     pacman -Scc --noconfirm && \
     rm -rf /var/cache/pacman/pkg/*
