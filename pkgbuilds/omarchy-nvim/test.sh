@@ -2,7 +2,8 @@
 set -euo pipefail
 
 PKG_DIR=$(realpath "${BASH_SOURCE[0]%/*}")
-work=$(mktemp -d)
+# package() changes directory, so the fixture paths must be absolute.
+work=$(realpath "$(mktemp -d)")
 trap 'rm -rf "$work"' EXIT
 
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
@@ -16,9 +17,10 @@ write_elf() {
 }
 
 run_package() {
-  local case_dir="$1" target_arch="$2" elf_machine="$3" elf_mode="$4"
+  local case_dir="$1" target_arch="$2" elf_machine="$3" elf_mode="$4" xdg_mode="${5:-caller}"
   local src="$case_dir/src" pkg="$case_dir/pkg"
-  local cfg="$src/home/.config" data="$src/home/.local/share"
+  # build() stages its output under $srcdir/build-home.
+  local cfg="$src/build-home/.config" data="$src/build-home/.local/share"
 
   mkdir -p "$src" "$pkg" "$cfg/nvim/lua/plugins" \
     "$data/nvim/site" "$data/nvim/mason/bin" "$data/nvim/mason/packages/shfmt"
@@ -33,12 +35,23 @@ run_package() {
 
   (
     export CARCH="$target_arch" srcdir="$src" pkgdir="$pkg"
-    export XDG_CONFIG_HOME="$cfg" XDG_DATA_HOME="$data"
+    # makepkg --repackage skips build(), so package() sees the caller's XDG
+    # paths, or none, instead of the ones build() exports.
+    export XDG_CONFIG_HOME="$caller/config" XDG_DATA_HOME="$caller/data"
+    if [[ $xdg_mode == unset ]]; then
+      unset XDG_CONFIG_HOME XDG_DATA_HOME
+    fi
     # shellcheck disable=SC1091  # PKGBUILD is sourced dynamically from $PKG_DIR
     source "$PKG_DIR/PKGBUILD"
     package
   )
 }
+
+# A caller's own Neovim trees, which package() must never copy.
+caller="$work/caller"
+mkdir -p "$caller/config/nvim/lua/plugins" "$caller/data/nvim/site"
+printf 'caller config\n' > "$caller/config/nvim/caller-marker"
+printf 'caller data\n' > "$caller/data/nvim/caller-marker"
 
 arch=()
 # shellcheck disable=SC1091  # PKGBUILD is sourced dynamically from $PKG_DIR
@@ -55,6 +68,9 @@ fi
 
 # 1. package() on x86_64 preserves +x on shfmt while keeping config/receipt 644.
 run_package "$work/x86_ok" x86_64 '\x3e' 755
+[[ ! -e "$work/x86_ok/pkg/etc/skel/.config/nvim/caller-marker" ]] || fail "package() copied the caller's XDG config tree"
+[[ ! -e "$work/x86_ok/pkg/etc/skel/.local/share/nvim/caller-marker" ]] || fail "package() copied the caller's XDG data tree"
+[[ -f "$work/x86_ok/pkg/etc/skel/.config/nvim/init.lua" ]] || fail "staged init.lua missing from package"
 [[ -x "$work/x86_ok/pkg/etc/skel/.local/share/nvim/mason/bin/shfmt" ]] || fail "x86_64 shfmt lost execute bit"
 [[ ! -x "$work/x86_ok/pkg/etc/skel/.local/share/nvim/mason/packages/shfmt/mason-receipt.json" ]] || fail "receipt became executable"
 [[ ! -x "$work/x86_ok/pkg/etc/skel/.config/nvim/init.lua" ]] || fail "init.lua became executable"
@@ -73,4 +89,9 @@ if run_package "$work/mode644" x86_64 '\x3e' 644 2>/dev/null; then
   fail "expected package() to reject mode-644 Mason binary"
 fi
 
-echo "PASS: omarchy-nvim package() preserves Mason +x and enforces per-arch ELFs"
+# 5. package() reads the staged build tree when no XDG paths are set.
+run_package "$work/unset_xdg" x86_64 '\x3e' 755 unset
+[[ -f "$work/unset_xdg/pkg/etc/skel/.config/nvim/init.lua" ]] || fail "staged init.lua missing with XDG paths unset"
+[[ -x "$work/unset_xdg/pkg/etc/skel/.local/share/nvim/mason/bin/shfmt" ]] || fail "staged shfmt missing with XDG paths unset"
+
+echo "PASS: omarchy-nvim package() reads the staged build tree, preserves Mason +x and enforces per-arch ELFs"
