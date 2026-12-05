@@ -49,8 +49,16 @@ Packages that also set `"review": true` in `.omarchy/package.json` (such as
 `linux-omarchy-efi-signed`, which requires a detached EFI signature before
 publish) open as drafts without auto-merge. CI still builds the unsigned
 artifact and reports the target hash and detached signature status in the job
-summary; a maintainer reviews the bump, commits any required files (such as
-`release/efi-signatures/<sha256>.sig`), and marks the PR **Ready for review**
-so `auto-merge-pr.yml` arms auto-merge once checks pass. A newer rebuild turns
-a ready PR back into a draft and takes auto-merge off (`hold-reviewed-pr.sh`)
+summary. Once reviewed, a maintainer can either:
+
+- land `release/efi-signatures/<sha256>.sig` on `master` first, then mark the
+  package-only rebuild PR **Ready for review** so `auto-merge-pr.yml` arms
+  auto-merge once checks pass; or
+- commit `release/efi-signatures/<sha256>.sig` directly onto the rebuild PR
+  and merge it manually once checks pass (`auto-merge-pr.yml` only auto-merges
+  package-only diffs and refuses paths under `release/efi-signatures/`).
+
+For reviewed rebuild PRs that do not touch files outside `pkgbuilds/`, marking
+the PR **Ready for review** arms auto-merge as usual. A newer rebuild turns a
+ready PR back into a draft and takes auto-merge off (`hold-reviewed-pr.sh`)
 before pushing the update.
