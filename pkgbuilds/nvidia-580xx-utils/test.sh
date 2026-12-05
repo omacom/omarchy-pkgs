@@ -14,9 +14,12 @@ fail() {
 # Build a minimal PATH directory without systemctl for missing-systemd tests.
 minbin="$scratch/minbin"
 mkdir -p "$minbin"
+# FAKE_VERCMP answers every comparison; FAKE_VERCMP_<threshold> (dots and dashes
+# as underscores) overrides it for one threshold, for hooks with several gates.
 cat > "$minbin/vercmp" <<'SH'
 #!/bin/bash
-printf "%s\n" "${FAKE_VERCMP:-0}"
+var="FAKE_VERCMP_${2//[.-]/_}"
+printf "%s\n" "${!var:-${FAKE_VERCMP:-0}}"
 SH
 chmod 755 "$minbin/vercmp"
 
@@ -114,6 +117,8 @@ run_hook() {
   ' sh "$install_file" "$hook" "$@"
 }
 
+all_units="nvidia-resume nvidia-hibernate nvidia-suspend nvidia-suspend-then-hibernate"
+
 setup_units() {
   UNITS="$scratch/units-$1"
   ENABLED="$scratch/enabled-$1"
@@ -121,7 +126,7 @@ setup_units() {
   mkdir -p "$UNITS" "$ENABLED"
   : > "$CALLS"
   export UNITS ENABLED CALLS
-  for u in nvidia-resume nvidia-hibernate nvidia-suspend; do
+  for u in $all_units; do
     : > "$UNITS/$u.service"
   done
 }
@@ -129,12 +134,12 @@ setup_units() {
 # 1. Normal install -> pre_remove (units present) -> pacman deletes units -> post_remove.
 setup_units lifecycle
 run_hook "$stubbin:/usr/bin:/bin" post_install "580.196.11-2" || fail "post_install should succeed"
-for u in nvidia-resume nvidia-hibernate nvidia-suspend; do
+for u in $all_units; do
   [[ -f "$ENABLED/$u" ]] || fail "post_install should enable $u"
 done
 
 run_hook "$stubbin:/usr/bin:/bin" pre_remove "580.196.11-2" || fail "pre_remove should succeed while units exist"
-for u in nvidia-resume nvidia-hibernate nvidia-suspend; do
+for u in $all_units; do
   [[ ! -e "$ENABLED/$u" ]] || fail "pre_remove should disable $u before unit deletion"
 done
 
@@ -174,7 +179,7 @@ setup_units upgrade-old
 touch "$ENABLED/nvidia-resume"
 FAKE_VERCMP=-1 run_hook "$stubbin:/usr/bin:/bin" post_upgrade "580.196.11-2" "560.35.03-1" >/dev/null ||
   fail "post_upgrade from < 560.35.03-16 should succeed"
-for u in nvidia-resume nvidia-hibernate nvidia-suspend; do
+for u in $all_units; do
   [[ -f "$ENABLED/$u" ]] || fail "post_upgrade from < 560.35.03-16 should enable $u"
 done
 ! grep -qx "enable nvidia-resume" "$CALLS" ||
@@ -186,11 +191,38 @@ FAKE_VERCMP=0 run_hook "$stubbin:/usr/bin:/bin" post_upgrade "580.196.11-2" "560
 [[ ! -s "$CALLS" ]] || fail "post_upgrade from == 560.35.03-16 should not touch services"
 
 setup_units upgrade-new
-FAKE_VERCMP=1 run_hook "$stubbin:/usr/bin:/bin" post_upgrade "580.196.11-2" "580.196.11-1" >/dev/null ||
-  fail "post_upgrade from > 560.35.03-16 should succeed"
-[[ ! -s "$CALLS" ]] || fail "post_upgrade from > 560.35.03-16 should not touch services"
+FAKE_VERCMP=1 run_hook "$stubbin:/usr/bin:/bin" post_upgrade "580.196.11-5" "580.196.11-4" >/dev/null ||
+  fail "post_upgrade from >= 580.196.11-4 should succeed"
+[[ ! -s "$CALLS" ]] || fail "post_upgrade from >= 580.196.11-4 should not touch services"
 
-# 7. Split packages emit versioned nvidia-utils and opencl-nvidia provides.
+# 7. Upgrading from before 580.196.11-4 adds nvidia-suspend-then-hibernate to an
+#    enabled set once, and leaves a set disabled by hand alone.
+setup_units upgrade-stth
+touch "$ENABLED/nvidia-resume" "$ENABLED/nvidia-hibernate" "$ENABLED/nvidia-suspend"
+FAKE_VERCMP_560_35_03_16=1 FAKE_VERCMP_580_196_11_4=-1 \
+  run_hook "$stubbin:/usr/bin:/bin" post_upgrade "580.196.11-4" "580.196.11-3" >/dev/null ||
+  fail "post_upgrade from 580.196.11-3 should succeed"
+[[ -f "$ENABLED/nvidia-suspend-then-hibernate" ]] ||
+  fail "post_upgrade from 580.196.11-3 should enable nvidia-suspend-then-hibernate"
+[[ $(grep -c '^enable' "$CALLS") == 1 ]] ||
+  fail "post_upgrade from 580.196.11-3 should enable only nvidia-suspend-then-hibernate"
+
+setup_units upgrade-stth-disabled
+FAKE_VERCMP_560_35_03_16=1 FAKE_VERCMP_580_196_11_4=-1 \
+  run_hook "$stubbin:/usr/bin:/bin" post_upgrade "580.196.11-4" "580.196.11-3" >/dev/null ||
+  fail "post_upgrade with nvidia-suspend disabled should succeed"
+[[ ! -e "$ENABLED/nvidia-suspend-then-hibernate" ]] ||
+  fail "post_upgrade must not enable nvidia-suspend-then-hibernate when nvidia-suspend is disabled"
+! grep -q '^enable' "$CALLS" || fail "post_upgrade with nvidia-suspend disabled should enable nothing"
+
+setup_units upgrade-stth-already
+touch "$ENABLED/nvidia-suspend" "$ENABLED/nvidia-suspend-then-hibernate"
+FAKE_VERCMP_560_35_03_16=1 FAKE_VERCMP_580_196_11_4=-1 \
+  run_hook "$stubbin:/usr/bin:/bin" post_upgrade "580.196.11-4" "580.196.11-3" >/dev/null ||
+  fail "post_upgrade with nvidia-suspend-then-hibernate already enabled should succeed"
+! grep -q '^enable' "$CALLS" || fail "post_upgrade should skip an already-enabled nvidia-suspend-then-hibernate"
+
+# 8. Split packages emit versioned nvidia-utils and opencl-nvidia provides.
 srcinfo_root=$(mktemp -d /tmp/nvidia-580xx-srcinfo.XXXXXX)
 trap 'rm -rf "$scratch" "$srcinfo_root"' EXIT
 srcinfo_dir="$srcinfo_root/srcinfo"
