@@ -22,12 +22,11 @@
 #      three at once; this brings rc and stable back in line with edge when
 #      that did not happen (a package joining the fast ring after its build,
 #      or one published before CI covered its architecture).
-#   3. copy each planned file from the source channel, check it against the
-#      source database's SHA-256, and publish it with publish-artifact, in
-#      batches of about --batch-bytes so a runner's disk holds one batch at
-#      a time. publish-artifact pulls the destination database again, signs,
-#      repo-adds and uploads it last, so every batch leaves the channel
-#      whole.
+#   3. verify every planned package and its detached .sig in the source channel
+#      against the source database, check destination collisions, copy missing
+#      files server-side inside the remote (zero download or re-signing), splice
+#      the exact source database entries into the destination databases, and
+#      upload the databases last (--batch-bytes is accepted for compatibility).
 #
 # Forward only: a package the destination holds and the source does not is
 # not touched, and retiring packages is unpublish-packages's job (publish-artifact
@@ -180,8 +179,11 @@ for b in "${BASES[@]}"; do IN_SOURCE[$b]=1; done
 if (( ${#ONLY[@]} )); then
   # A name this architecture lacks is skipped, so one list serves both; a
   # name that is neither published nor a recipe is a typo.
+  declare -A SEEN_ONLY=()
   named=()
   for b in "${ONLY[@]}"; do
+    [[ -z ${SEEN_ONLY[$b]:-} ]] || continue
+    SEEN_ONLY[$b]=1
     if [[ -n ${IN_SOURCE[$b]:-} ]]; then
       named+=("$b")
     elif [[ -n ${RECIPE[$b]:-} ]]; then
@@ -240,7 +242,7 @@ for base in "${BASES[@]}"; do
       action=current; why="$TO already has $ver"; current=$((current + 1))
     else
       action=promote; why=""; promoted=$((promoted + 1))
-      printf '%s\t%s\n' "$base" "$file" >> "$WORK/promote.tsv"
+      printf '%s\t%s\t%s\t%s\n' "$base" "$file" "$name" "$ver" >> "$WORK/promote.tsv"
     fi
     [[ $action == current ]] || print_step "$action $name ${have:-(none)} -> $ver${why:+ — $why}"
     record --arg arch "$ARCH" --arg base "$base" --arg name "$name" --arg from "$ver" --arg to "$have" \
@@ -260,52 +262,196 @@ if [[ -n $EXPECT ]] && ! diff <(sort "$EXPECT") <(cut -f2 "$WORK/promote.tsv" | 
   exit 1
 fi
 
+reject_stable_prereleases() {
+  [[ $TO == stable ]] || return 0
+  local _pb _pf _pn _pv
+  while IFS=$'\t' read -r _pb _pf _pn _pv; do
+    if [[ -n ${RECIPE[$_pb]:-} ]] && package_is_pinned "${RECIPE[$_pb]}" \
+      && [[ $_pv =~ ^([0-9]+:)?[0-9]+\.[0-9]+\.[0-9]+[._]?(alpha|beta|rc)[0-9]+(-|$) ]]; then
+      print_error "Refusing to promote pinned prerelease $_pn $_pv into stable"
+      return 1
+    fi
+  done < "$WORK/promote.tsv"
+}
+
 if [[ $DRY_RUN == true ]]; then
+  reject_stable_prereleases || exit 1
   print_success "Dry run: nothing published"
   exit 0
 fi
 (( promoted )) || { print_success "$TO/$ARCH is already up to date with $FROM"; exit 0; }
 
-# --- 3. copy, verify, publish in batches -------------------------------------
-# Batches break between pkgbases, never inside one.
-publish_batch() { # publish_batch <file...>
-  local f expected got files=() status=published
-  mkdir -p "$WORK/files"
-  printf '%s\n' "$@" > "$WORK/files.list"
-  rclone copy "$SRC" "$WORK/files" --s3-no-head --files-from "$WORK/files.list"
-  for f in "$@"; do
-    expected=$(awk -F'\t' -v f="$f" '$4==f {print $5}' "$WORK/src.tsv")
-    got=$(sha256sum "$WORK/files/$f" 2>/dev/null | awk '{print $1}')
-    if [[ -z $got || $got != "$expected" ]]; then
-      print_error "$f in $FROM does not match its database entry (want ${expected:-?}, got ${got:-missing})"
-      status=failed
+# --- 3. verify, server-side copy, splice databases, upload metadata last ----
+parse_lsf_meta() { # parse_lsf_meta <lsf output> <size_assoc_name> <md5_assoc_name>
+  local data=$1
+  local -n _sizes=$2 _md5s=$3
+  local rsize rmd5 rpath
+  while IFS=';' read -r rsize rmd5 rpath; do
+    [[ -n $rpath ]] || continue
+    _sizes["$rpath"]=$rsize
+    _md5s["$rpath"]=${rmd5,,}
+  done <<<"$data"
+}
+
+# Streams a remote object through md5sum or sha256sum, failing on rclone errors
+# even when called inside a conditional where errexit is disabled.
+remote_hash() { # remote_hash <md5sum|sha256sum> <remote_path>
+  local tool=$1 path=$2 out
+  out=$(rclone cat "$path" --s3-no-head | "$tool" | awk '{print $1}') || return 1
+  [[ -n $out ]] || return 1
+  printf '%s\n' "$out"
+}
+
+verify_dest_obj() { # verify_dest_obj <obj> <kind> <want_hash> <src_size> <src_md5> <got_size> <got_md5> <err_prefix>
+  local obj=$1 kind=$2 want_hash=$3 src_size=$4 src_md5=$5 got_size=$6 got_md5=$7 err_prefix=$8 dst_sha
+  if [[ $got_size != "$src_size" ]]; then
+    print_error "$err_prefix: $obj (size want $src_size, got $got_size)"
+    return 1
+  fi
+  if [[ $kind == sig ]]; then
+    [[ -n $got_md5 ]] || got_md5=$(remote_hash md5sum "$DEST/$obj") || { print_error "Failed to verify $DEST/$obj"; return 1; }
+    [[ $got_md5 == "$src_md5" ]] || { print_error "$err_prefix: $obj (want $src_md5, got $got_md5)"; return 1; }
+  elif [[ -n $src_md5 && -n $got_md5 ]]; then
+    [[ $got_md5 == "$src_md5" ]] || { print_error "$err_prefix: $obj (want $src_md5, got $got_md5)"; return 1; }
+  else
+    dst_sha=$(remote_hash sha256sum "$DEST/$obj") || { print_error "Failed to verify $DEST/$obj"; return 1; }
+    [[ $dst_sha == "$want_hash" ]] || { print_error "$err_prefix: $obj (want $want_hash, got $dst_sha)"; return 1; }
+  fi
+}
+
+promote_body() {
+  local -a pkgnames=("$@") splice_args=()
+  local src_lsf="" dst_lsf="" verify_lsf="" dst_rc=0
+  local obj want_size want_hash kind got_size got_md5
+
+  reject_stable_prereleases || return 1
+  mkdir -p "$WORK/out"
+  if ! rclone copyto "$SRC/omarchy.files.tar.zst" "$WORK/src.files.tar.zst" --s3-no-head; then
+    print_error "Failed to pull omarchy.files.tar.zst from $SRC"
+    return 1
+  fi
+  if [[ $DEST_EXISTS == true ]]; then
+    if ! rclone copyto "$DEST/omarchy.files.tar.zst" "$WORK/dest.files.tar.zst" --s3-no-head; then
+      print_error "Failed to pull omarchy.files.tar.zst from $DEST"
+      return 1
     fi
-    files+=("$WORK/files/$f")
-  done
-  local pub_args=(--remote "$REMOTE" --mirror "$TO" --arch "$ARCH")
-  if [[ $INIT == true && $DEST_EXISTS == false ]]; then
-    pub_args+=(--init)
+    splice_args+=(--dst-db "$WORK/dest.db.tar.zst" --dst-files "$WORK/dest.files.tar.zst")
   fi
-  if [[ $status == published ]] && ! "$BUILD_ROOT/bin/publish-artifact" "${pub_args[@]}" "${files[@]}"; then
-    status=failed
+
+  python3 "$BUILD_ROOT/helpers/splice-repo-db.py" \
+    --src-db "$WORK/src.db.tar.zst" --src-files "$WORK/src.files.tar.zst" \
+    "${splice_args[@]}" \
+    --out-db "$WORK/out/omarchy.db.tar.zst" --out-files "$WORK/out/omarchy.files.tar.zst" \
+    --manifest "$WORK/manifest.tsv" "${pkgnames[@]}" || return 1
+
+  cut -f1 "$WORK/manifest.tsv" > "$WORK/expected.list"
+
+  # Verify source object sizes (%CSIZE%) and signature digests (%PGPSIG%).
+  if ! src_lsf=$(rclone lsf --format shp --hash md5 --files-from-raw "$WORK/expected.list" "$SRC/" --s3-no-head 2>"$WORK/lsf.err"); then
+    cat "$WORK/lsf.err" >&2
+    print_error "Failed to verify source objects in $SRC"
+    return 1
   fi
-  if [[ $status == published ]]; then
-    DEST_EXISTS=true
+  declare -A SRC_SIZE=() SRC_MD5=()
+  parse_lsf_meta "$src_lsf" SRC_SIZE SRC_MD5
+  while IFS=$'\t' read -r obj want_size want_hash kind; do
+    got_size=${SRC_SIZE[$obj]:-}
+    got_md5=${SRC_MD5[$obj]:-}
+    if [[ -z $got_size ]]; then
+      print_error "$obj is missing in $FROM"
+      return 1
+    fi
+    if [[ $want_size != "-" && $got_size != "$want_size" ]]; then
+      print_error "$obj in $FROM does not match its database entry (want size $want_size, got $got_size)"
+      return 1
+    fi
+    if [[ $kind == sig ]]; then
+      if (( got_size <= 0 )); then
+        print_error "$obj in $FROM is empty"
+        return 1
+      fi
+      if [[ -z $got_md5 ]]; then
+        got_md5=$(remote_hash md5sum "$SRC/$obj") || { print_error "Failed to hash $SRC/$obj"; return 1; }
+        SRC_MD5["$obj"]=$got_md5
+      fi
+      if [[ $want_hash != "-" && $got_md5 != "$want_hash" ]]; then
+        print_error "$obj in $FROM does not match %PGPSIG% (want $want_hash, got $got_md5)"
+        return 1
+      fi
+    fi
+  done < "$WORK/manifest.tsv"
+
+  # Check destination collisions and build server-side copy list.
+  dst_lsf=$(rclone lsf --format shp --hash md5 --files-from-raw "$WORK/expected.list" "$DEST/" --s3-no-head 2>"$WORK/lsf.err") || dst_rc=$?
+  if (( dst_rc != 0 )); then
+    if [[ $INIT == true && $DEST_EXISTS == false && $dst_rc -eq 3 && $DEST != :* && ! $DEST =~ ^[^/]+: ]]; then
+      dst_lsf=""
+    else
+      cat "$WORK/lsf.err" >&2
+      print_error "Failed to inspect destination objects in $DEST (rclone exited $dst_rc)"
+      return 1
+    fi
   fi
+  declare -A DST_SIZE=() DST_MD5=()
+  parse_lsf_meta "$dst_lsf" DST_SIZE DST_MD5
+  : > "$WORK/copy.list"
+  while IFS=$'\t' read -r obj want_size want_hash kind; do
+    if [[ ! -v DST_SIZE[$obj] ]]; then
+      printf '%s\n' "$obj" >> "$WORK/copy.list"
+      continue
+    fi
+    verify_dest_obj "$obj" "$kind" "$want_hash" "${SRC_SIZE[$obj]}" "${SRC_MD5[$obj]:-}"       "${DST_SIZE[$obj]}" "${DST_MD5[$obj]:-}" "Already published with DIFFERENT bytes, refusing to overwrite" || return 1
+    print_info "Already published with identical bytes, reusing: $obj"
+  done < "$WORK/manifest.tsv"
+
+  # Copy missing files server-side inside the remote (same-bucket S3 CopyObject).
+  if [[ -s "$WORK/copy.list" ]]; then
+    if ! rclone copy "$SRC" "$DEST" --s3-no-head --ignore-existing --transfers=32 --checkers=64 --files-from-raw "$WORK/copy.list"; then
+      print_error "Failed to copy objects from $SRC to $DEST"
+      return 1
+    fi
+  fi
+
+  # Re-verify every promoted package and .sig in destination before metadata goes up.
+  if ! verify_lsf=$(rclone lsf --format shp --hash md5 --files-from-raw "$WORK/expected.list" "$DEST/" --s3-no-head 2>"$WORK/lsf.err"); then
+    cat "$WORK/lsf.err" >&2
+    print_error "Failed to verify destination objects in $DEST"
+    return 1
+  fi
+  declare -A VER_SIZE=() VER_MD5=()
+  parse_lsf_meta "$verify_lsf" VER_SIZE VER_MD5
+  while IFS=$'\t' read -r obj want_size want_hash kind; do
+    got_size=${VER_SIZE[$obj]:-}
+    if [[ -z $got_size ]]; then
+      print_error "Promotion copy incomplete: $obj"
+      return 1
+    fi
+    verify_dest_obj "$obj" "$kind" "$want_hash" "${SRC_SIZE[$obj]}" "${SRC_MD5[$obj]:-}"       "$got_size" "${VER_MD5[$obj]:-}" "Destination checksum mismatch" || return 1
+  done < "$WORK/manifest.tsv"
+
+  # Upload metadata keys in order, with omarchy.db.tar.zst strictly last.
+  if ! rclone copyto "$WORK/out/omarchy.files.tar.zst" "$DEST/omarchy.files.tar.zst" --s3-no-head --checksum \
+    || ! rclone copyto "$WORK/out/omarchy.files.tar.zst" "$DEST/omarchy.files" --s3-no-head --checksum \
+    || ! rclone copyto "$WORK/out/omarchy.db.tar.zst" "$DEST/omarchy.db" --s3-no-head --checksum \
+    || ! rclone copyto "$WORK/out/omarchy.db.tar.zst" "$DEST/omarchy.db.tar.zst" --s3-no-head --checksum; then
+    print_error "Failed to upload destination databases to $DEST"
+    return 1
+  fi
+}
+
+promote_all() {
+  local status=published _b f n _v
+  local -a pkgnames=() pkgfiles=()
+  while IFS=$'\t' read -r _b f n _v; do
+    pkgfiles+=("$f")
+    pkgnames+=("$n")
+  done < "$WORK/promote.tsv"
+
+  promote_body "${pkgnames[@]}" || status=failed
   record --arg mirror "$TO" --arg arch "$ARCH" --arg status "$status" --args \
-    '{type:"slot", mirror:$mirror, arch:$arch, status:$status, packages:[$ARGS.positional[] | sub("\\.pkg\\.tar\\.[^.]+$";"")]}' "$@"
-  rm -rf "$WORK/files"
+    '{type:"slot", mirror:$mirror, arch:$arch, status:$status, packages:[$ARGS.positional[] | sub("\\.pkg\\.tar\\.[^.]+$";"")]}' "${pkgfiles[@]}"
   [[ $status == published ]]
 }
 
-batch=() batch_bytes=0 last_base=""
-while IFS=$'\t' read -r base file; do
-  size=$(awk -F'\t' -v f="$file" '$4==f {print $6}' "$WORK/src.tsv")
-  if (( ${#batch[@]} )) && [[ $base != "$last_base" ]] && (( batch_bytes + ${size:-0} > BATCH_BYTES )); then
-    publish_batch "${batch[@]}" || exit 1
-    batch=() batch_bytes=0
-  fi
-  batch+=("$file"); batch_bytes=$((batch_bytes + ${size:-0})); last_base=$base
-done < "$WORK/promote.tsv"
-publish_batch "${batch[@]}" || exit 1
+promote_all || exit 1
 print_success "Promoted $promoted package(s) from $FROM/$ARCH to $TO/$ARCH"

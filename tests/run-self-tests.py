@@ -55,6 +55,7 @@ def build_test_list():
     # CPU-bound tests ordered longest-first (LPT) to avoid a late straggler.
     cpu_bound = [
         ("promote-channel", ["./tests/promote-channel.sh"], {}),
+        ("splice-repo-db", ["python", "tests/splice-repo-db.py"], {}),
         ("release-owners --check", owners_check_cmd, {}),
         ("publish-artifact", ["./tests/publish-artifact.sh"], {}),
         ("append-publish-log", ["./tests/append-publish-log.sh"], {}),
