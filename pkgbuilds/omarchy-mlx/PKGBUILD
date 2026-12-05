@@ -16,7 +16,8 @@ _mesa_commit=439dc032d70ab9ec7e3b40afd4efd920f75c56f1
 _mesa_sha=${_mesa_commit:0:10}
 makedepends=('clang' 'elfutils' 'expat' 'glslang' 'libclc' 'libdrm' 'llvm' 'meson'
              'patch' 'python' 'python-mako' 'python-packaging' 'python-yaml'
-             'spirv-llvm-translator' 'spirv-tools' 'zstd')
+             'spirv-llvm-translator' 'spirv-tools' 'zstd'
+             'blas' 'gcc-libs' 'lapack' 'llvm-libs' 'openblas' 'vulkan-icd-loader')
 # check() imports the staged venv's mlx.core, which loads these shared
 # libraries at import. Per-package depends are not installed at check() time
 # in a fresh makepkg container, so they must come from pkgbase-level checkdepends.
@@ -42,7 +43,73 @@ prepare() {
   rm -rf vendor
   mkdir vendor
   tar -xf "$_vendor" -C vendor --strip-components=1
+  # The vendor bundle carries its own mlx_omarchy wheel AND the mlx package
+  # files, and install.sh --system installs what the vendor holds - so a
+  # recipe that names a different wheel must clear what the bundle holds,
+  # or the bundle's mlx wins and the package loads the wrong library while
+  # carrying both wheels' metadata. Every mlx artefact goes before the wheel
+  # under test goes in. The wheel files: mlx_omarchy-*.whl and any mlx-*.whl,
+  # which is what a differently-named mlx wheel would be. The unpacked
+  # directories: mlx, mlx-*.dist-info, mlx_lm, mlx_lm-*.dist-info, mlx_omarchy,
+  # mlx_omarchy-*.dist-info. mlx_lm-*.whl is deliberately left alone: it is
+  # the pinned mlx-lm provider and its own lock line resolves to it.
+  rm -f vendor/mlx_omarchy-*.whl vendor/mlx-*.whl
+  WHEEL_NAME="$_wheel" python3 - <<'PY'
+import glob
+import os
+import shutil
+
+vendor = os.environ.get("srcdir", ".") + "/vendor"
+if not os.path.isdir(vendor):
+    vendor = "vendor"
+for pattern in ("mlx", "mlx-*.dist-info", "mlx_lm", "mlx_lm-*.dist-info",
+                 "mlx_omarchy", "mlx_omarchy-*.dist-info"):
+    for path in glob.glob(os.path.join(vendor, pattern)):
+        if os.path.isdir(path):
+            shutil.rmtree(path)
+PY
   [[ -f vendor/$_wheel ]] || cp "$_wheel" vendor/
+  # The lock must pin the wheel that is actually vendored, with its own hash.
+  # verify-vendor.sh resolves every lock line against the bundle and exits 1
+  # ("pinned but no wheel provides it") when the bundle's mlx-omarchy pin does
+  # not match the wheel under test - so repinning it here is what makes the
+  # swap a consistent pair instead of a loud build failure.
+  WHEEL_NAME="$_wheel" python3 - <<'PY'
+import hashlib
+import os
+import re
+import sys
+
+vendor = os.environ.get("srcdir", ".") + "/vendor"
+if not os.path.isdir(vendor):
+    vendor = "vendor"
+wheel = os.environ.get("WHEEL_NAME", "")
+if not wheel:
+    sys.exit(0)
+path = os.path.join(vendor, wheel)
+lock = os.path.join(vendor, "requirements-lock.txt")
+if not os.path.isfile(path) or not os.path.isfile(lock):
+    sys.exit(0)
+h = hashlib.sha256()
+with open(path, "rb") as f:
+    for block in iter(lambda: f.read(1 << 20), b""):
+        h.update(block)
+digest = h.hexdigest()
+match = re.match(r"mlx_omarchy-(.+?)-cp3", wheel)
+if not match:
+    sys.exit(0)
+version = match.group(1)
+with open(lock) as f:
+    lines = f.readlines()
+out = []
+for line in lines:
+    if line.startswith("mlx-omarchy=="):
+        out.append("mlx-omarchy==%s --hash=sha256:%s\n" % (version, digest))
+    else:
+        out.append(line)
+with open(lock, "w") as f:
+    f.writelines(out)
+PY
 }
 
 build() {
@@ -85,6 +152,40 @@ check() {
   grep -aq "(git-$_mesa_sha)" "$srcdir/mesa-stage/usr/lib/libvulkan_asahi.so"
   "$srcdir/stage/usr/lib/omarchy-mlx/venv/bin/python" \
     -c 'import mlx.core, mlx_omarchy_paths, mlx_omarchy_serve'
+  # The staged venv must carry the wheel this recipe names. A bundle that
+  # still holds its own mlx would otherwise pass the import above while
+  # shipping the wrong library, so compare the staged libmlx.so against the
+  # wheel's own libmlx.so, sha for sha.
+  python3 - "$srcdir/vendor/$_wheel" \
+    "$srcdir/stage/usr/lib/omarchy-mlx/venv/lib/python3.14/site-packages/mlx/lib/libmlx.so" <<'PY'
+import hashlib
+import sys
+import zipfile
+
+wheel, lib = sys.argv[1], sys.argv[2]
+
+
+def sha256_bytes(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+with zipfile.ZipFile(wheel) as z:
+    member = sha256_bytes(z.read("mlx/lib/libmlx.so"))
+on_disk = sha256_file(lib)
+if on_disk != member:
+    print("the staged venv carries %s but %s provides %s"
+          % (on_disk, wheel, member))
+    raise SystemExit(1)
+print("the staged venv carries the wheel this recipe names")
+PY
   [[ -z $(LC_ALL=C find "$srcdir/stage" -name '*[! -~]*') ]]
   # Refuse a stage whose ANE bytes disagree with the wheel's runtime pin.
   python3 "$srcdir/omarchy-mlx-$pkgver/scripts/verify_runtime_assets.py" \
