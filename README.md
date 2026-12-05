@@ -351,9 +351,10 @@ channel, except:
 | No recipe on `master` | Retired; [unpublish it](#retire-a-package) instead |
 | Destination ahead on any of its packages | Nothing moves backwards, and a pkgbase moves whole |
 
-It copies the exact files the source serves, checks each against the source
-database's SHA-256, and publishes them with `bin/publish-artifact` in batches
-of about 2 GiB. A publishing run holds the publish lock from start to end, so
+It checks each promoted package's size (`%CSIZE%`) and detached signature
+digest (`%PGPSIG%`) in the source channel, copies missing packages and `.sig`
+files server-side inside R2, splices the verified source metadata entries into
+the destination databases, and publishes each architecture in one slot. A publishing run holds the publish lock from start to end, so
 a merge's publish job waits for it. A dry run does not take that lock, so a
 channel can move while it runs. Nothing is removed from the destination. A rerun of the whole run after
 a failure picks up where it stopped.
@@ -533,13 +534,14 @@ packages with a dispatch.
 Afterwards, [check that the version is live](#check-that-a-version-is-live).
 
 **Promote channel and Build release candidate** write the same way: x86_64
-first, then aarch64, and a promotion in batches of about 2 GiB. What was
-written before a failure is complete, and a rerun picks up where it stopped;
-the run's summary says what moved. Rerun a release candidate with
+first, then aarch64, with each promoted architecture published as one slot.
+What was written before a failure is complete, and a rerun picks up where it
+stopped; the run's summary says what moved. Rerun a release candidate with
 `gh run rerun <run-id> --failed`. Once a promotion has written anything, rerun
 all of it, without `--failed`: its channel changed, so it has to plan and check
 again. A promoted file that does not match its source database (`does not
-match its database entry`) fails its batch before that batch writes anything.
+match its database entry`) fails that architecture's slot before any metadata
+is written.
 `bin/omarchy-release` stops when its run fails; run the same command again
 once the rerun has passed.
 
