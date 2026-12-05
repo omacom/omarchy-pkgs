@@ -383,6 +383,18 @@ class EdgeMetadataTests(unittest.TestCase):
         self.assertIn('python -I tools/aurora-sep/tests/test_extract_mesa_calibration.py', recipe)
         self.assertIn('python: extract-mesa-calibration, for Touch ID', recipe)
 
+    def test_kernel_installs_only_mac_device_trees(self):
+        # Execute-window Macs load Stage 2 (m1n1/boot-ctxr.bin) into a 16 MiB
+        # slot. Shipping only Apple Silicon Mac DTBs (t6* and t81*) drops
+        # iPhone/iPad/T2 trees that update-m1n1 would otherwise concatenate into
+        # every Stage 2 image.
+        recipe = (ROOT / 'pkgbuilds' / 'linux-aurora' / 'PKGBUILD').read_text()
+        self.assertIn(
+            'install -Dt "$modulesdir/dtbs" "$O"/arch/arm64/boot/dts/apple/t6*.dtb "$O"/arch/arm64/boot/dts/apple/t81*.dtb',
+            recipe,
+        )
+        self.assertNotIn('arch/arm64/boot/dts/apple/*.dtb', recipe)
+
     def test_aurora_userpages_matches_linux_aurora_pin_and_omits_grub_hook(self):
         # Standalone aurora-userpages stays pinned to linux-aurora's exact
         # commit/version while leaving user4k=on bootloader setup to omarchy-mac-boot.
