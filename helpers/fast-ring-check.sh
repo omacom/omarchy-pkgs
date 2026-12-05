@@ -246,7 +246,11 @@ warm_cache() {
     done | awk '/^[a-zA-Z0-9._-]+\/[^[:space:]]+$/' | sort -u
   )
   (( ${#pkgs[@]} )) || return 0
-  pacman -Sddw --noconfirm --ask 4 --cachedir "$dir" "${pkgs[@]}" || true
+  if ! pacman -Sddw --noconfirm --ask 4 --cachedir "$dir" "${pkgs[@]}"; then
+    for name in "$@"; do
+      pacman -Sw --noconfirm --ask 4 --cachedir "$dir" "promoted/$name" || true
+    done
+  fi
 }
 
 # check_plan <results> <name>=<file>...: download the files from the

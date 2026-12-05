@@ -615,3 +615,23 @@ printf 'fresh' > "$T/plan-rw-cache/alpha-1-1-x86_64.pkg.tar.zst"
   PACMAN_PKG_DIR="$T/plan-rw-cache" PKG_CACHE_DIR="$T/plan-cache" check_plan "$T/plan-rw.out" "alpha=alpha-1-1-x86_64.pkg.tar.zst"
 ) && [[ "$(cat "$T/plan-rw.out")" == "$T/plan-rw-cache/alpha-1-1-x86_64.pkg.tar.zst" ]] \
   && pass "check_plan prefers writable cache over PKG_CACHE_DIR when both exist" || fail "check_plan rw precedence: $(cat "$T/plan-rw.out")"
+
+# If batched pacman -Sddw hits an inner conflict between two promoted packages,
+# warm_cache falls back to per-package pacman -Sw so shared deps still warm.
+: > "$T/warm-fallback.log"
+(
+  source "$ROOT/helpers/fast-ring-check.sh"
+  pacman() {
+    if [[ " $* " == *" --print "* ]]; then
+      printf 'promoted/alpha\npromoted/beta\n'
+      return 0
+    fi
+    printf '%s\n' "$*" >> "$T/warm-fallback.log"
+    [[ $1 == -Sddw ]] && return 1
+    return 0
+  }
+  warm_cache "$T/warm-dir" alpha beta
+) && grep -q '^-Sddw ' "$T/warm-fallback.log" \
+  && grep -q '^-Sw --noconfirm --ask 4 --cachedir .*/warm-dir promoted/alpha$' "$T/warm-fallback.log" \
+  && grep -q '^-Sw --noconfirm --ask 4 --cachedir .*/warm-dir promoted/beta$' "$T/warm-fallback.log" \
+  && pass "warm_cache falls back to per-package pacman -Sw on batched inner conflicts" || fail "warm_cache fallback: $(cat "$T/warm-fallback.log")"
