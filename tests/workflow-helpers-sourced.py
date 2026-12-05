@@ -183,7 +183,24 @@ for workflow in sorted(workflows_dir.glob('*.yml')):
                 if not any(re.search(rf'(source|\.)\s+(\S*/)?{re.escape(f)}\b', body) for f in files):
                     failures.append(f'{workflow.name}: {job_id}: "{label}" calls {name} without sourcing {" or ".join(sorted(files))}')
 
+
+def check_sync_upstream_timeouts(repo_root):
+    errs = []
+    for rel in ('.github/workflows/sync-upstream.yml', '.github/workflows/package-prs.yml'):
+        wf = yaml.safe_load((repo_root / rel).read_text())
+        if rel.endswith('sync-upstream.yml'):
+            if (wf.get('concurrency') or {}).get('cancel-in-progress') is not False:
+                errs.append(f'{rel}: concurrency.cancel-in-progress must stay false')
+        for job_name, job in (wf.get('jobs') or {}).items():
+            if not isinstance(job, dict) or 'runs-on' not in job:
+                continue
+            timeout = job.get('timeout-minutes')
+            if not isinstance(timeout, int) or timeout <= 0 or timeout > 60:
+                errs.append(f'{rel}: job {job_name!r} must set timeout-minutes between 1 and 60 (got {timeout!r})')
+    return errs
+
 failures.extend(check_release_rc_pins(root))
+failures.extend(check_sync_upstream_timeouts(root))
 
 for failure in failures:
     print(f'FAIL: {failure}')
