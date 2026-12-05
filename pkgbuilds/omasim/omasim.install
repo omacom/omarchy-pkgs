@@ -1,0 +1,58 @@
+# Removing Omasim puts each user's desktop back as it was: the theme's own border and bar
+# colours, and Hyprland's blur if Omasim had paused it. Stopping the user service does
+# that (its ExecStopPost runs `omasim restore-colors` in the user's own session), and a
+# daemon started by hand gets the same restore run in that session.
+# pacman runs this as root, so it asks each user's own service manager to stop the
+# service, as that user. Nothing from the running process is trusted: its owner is the
+# kernel's real UID, not /proc ownership (which a process can make root's), system and
+# root accounts are skipped, and its environment is never read. Each step has a time
+# limit: a user's own unit drop-ins and session environment decide how long their stop
+# takes, and no user may hold up root's pacman transaction.
+#
+# Before that, for each signed-in user, `omasim uninstall --keep-package` undoes what
+# `omasim init` set up (the bar widget, the screensaver, the menu entry, glassy windows,
+# the live lock screen, the service), in that user's own service manager and as that
+# user, so removing the package is all it takes. Settings and themes stay.
+pre_remove() {
+  local pid uid user
+  local -A seen=()
+  while read -r uid user _; do
+    [[ $uid =~ ^[0-9]+$ ]] && (( uid >= 1000 )) || continue
+    user=$(id -nu "$uid" 2>/dev/null) || continue
+    if timeout -k 2 60 systemd-run --user -M "$user@" --wait --quiet --collect /usr/bin/omasim uninstall --keep-package >/dev/null 2>&1; then
+      echo ":: Omasim: undid its setup for $user (settings and themes kept)"
+    fi
+  done < <(loginctl list-users --no-legend 2>/dev/null)
+  for pid in $(pgrep -x omasim); do
+    uid=$(awk '$1 == "Uid:" { print $2 }' "/proc/$pid/status" 2>/dev/null)
+    [[ $uid =~ ^[0-9]+$ ]] && (( uid >= 1000 )) || continue
+    [[ -z ${seen[$uid]:-} ]] || continue
+    seen[$uid]=1
+    user=$(id -nu "$uid" 2>/dev/null) || continue
+    timeout -k 2 20 systemctl --user -M "$user@" stop omasim.service 2>/dev/null || true
+    # The lock guard's script is about to go: a copy left running would watch on with it.
+    timeout -k 2 10 systemctl --user -M "$user@" stop omasim-lock-guard.service 2>/dev/null || true
+    # A daemon started by hand, outside the service, gets no ExecStopPost: restore the
+    # colours as the user, inside their own service manager, whose environment the
+    # graphical session set (not the process's).
+    timeout -k 2 10 systemd-run --user -M "$user@" --wait --quiet --collect /usr/bin/omasim restore-colors 2>/dev/null || true
+  done
+}
+
+post_install() {
+  echo ":: To set Omasim up, run as your user:  omasim init omasim"
+  echo "::   It installs the Omasim theme and makes it live, adds the bar widget and the"
+  echo "::   screensaver, makes windows glassy, and starts the wallpaper."
+}
+
+post_upgrade() {
+  echo ":: After upgrading, as your user:  systemctl --user daemon-reload && systemctl --user restart omasim"
+  echo "::   and omarchy restart shell. Then run  omasim init  once: it renames the bar widget's"
+  echo "::   link to omasim.panel, so omarchy plugin remove omasim.panel takes it out of the bar."
+}
+
+post_remove() {
+  echo ":: Each signed-in user's desktop is back as Omarchy has it. Settings and the themes'"
+  echo "::   live/ folders are kept; remove them with:  rm -rf ~/.config/omasim ~/.config/omarchy/themes/*/live"
+  echo ":: A user who wasn't signed in: see 'Uninstall' at https://github.com/D-Molohon/omasim#uninstall"
+}
