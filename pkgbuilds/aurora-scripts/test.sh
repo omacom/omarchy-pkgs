@@ -68,6 +68,7 @@ run_update() {
   : >"$scratch/calls"
   PATH=$scratch/bin:$PATH M1N1=$scratch/inputs/m1n1.bin U_BOOT=$scratch/inputs/u-boot-nodtb.bin \
     DTBS="$scratch/inputs/a.dtb $scratch/inputs/b.dtb" CONFIG=$work/no-m1n1.conf \
+    OMARCHY_DT_COMPATIBLE="${OMARCHY_DT_COMPATIBLE:-/dev/null}" \
     "$update_shell" "$work/update-m1n1" "$@"
 }
 expected() {
@@ -197,6 +198,86 @@ reset_esp
 out=$(run_update 2>&1) || fail "update-m1n1 refused a large image on a Mac without boot-ctxr.bin" "$out"
 [[ $(stat -c %s "$esp/m1n1/boot.bin") -gt $((16 << 20)) ]] || fail "the large image did not reach boot.bin"
 pass "an image over 16 MiB is refused only where boot-ctxr.bin exists"
+
+# Execute-window chips (M4, A18 Pro / j700, M5+) proactively seed boot-ctxr.bin
+# when absent, still enforce the 16 MiB cap, and never follow symlinks; M1-M3 do not seed.
+printf 'm1n1 stage 2\n' >"$scratch/inputs/m1n1.bin"
+expected >"$scratch/expected.bin"
+
+write_compat() {
+  printf '%s\0%s\0apple,arm-platform\0' "$1" "$2" >"$scratch/compatible"
+}
+
+for pair in "apple,j700 apple,t8140" "apple,j604 apple,t8132" "apple,j616s apple,t6040" \
+            "apple,j815 apple,t8142" "apple,j716c apple,t6050"; do
+  set -- $pair
+  write_compat "$1" "$2"
+  reset_esp
+  out=$(OMARCHY_DT_COMPATIBLE="$scratch/compatible" run_update 2>&1) ||
+    fail "update-m1n1 failed to seed boot-ctxr.bin on $2" "$out"
+  same "$esp/m1n1/boot.bin" "$scratch/expected.bin" || fail "boot.bin mismatch when seeding on $2"
+  same "$esp/m1n1/boot-ctxr.bin" "$scratch/expected.bin" || fail "boot-ctxr.bin was not seeded on $2"
+  [[ ! -e $esp/m1n1/boot-ctxr.bin.old && ! -e $esp/m1n1/boot-ctxr.bin.new ]] ||
+    fail "initial seed left extra files on $2" "$(ls -a "$esp/m1n1")"
+  [[ $out == *"m1n1 updated at $esp/m1n1/boot-ctxr.bin"* && $out != *"boot-ctxr.bin.old"* ]] ||
+    fail "unexpected output on initial seed for $2" "$out"
+  grep -qx "umount $esp" "$scratch/calls" || fail "ESP left mounted after seeding on $2"
+done
+pass "execute-window chips proactively seed boot-ctxr.bin without spurious .old warnings"
+
+# A subsequent change after seeding keeps the seeded copy in boot-ctxr.bin.old.
+write_compat "apple,j700" "apple,t8140"
+printf 'm1n1 stage 2 v2\n' >"$scratch/inputs/m1n1.bin"
+expected >"$scratch/expected-v2.bin"
+out=$(OMARCHY_DT_COMPATIBLE="$scratch/compatible" run_update 2>&1) ||
+  fail "update-m1n1 failed on second run after seeding" "$out"
+same "$esp/m1n1/boot-ctxr.bin" "$scratch/expected-v2.bin" || fail "second run did not update seeded boot-ctxr.bin"
+same "$esp/m1n1/boot-ctxr.bin.old" "$scratch/expected.bin" || fail "second run did not back up seeded boot-ctxr.bin"
+printf 'm1n1 stage 2\n' >"$scratch/inputs/m1n1.bin"
+pass "a seeded boot-ctxr.bin keeps boot-ctxr.bin.old on subsequent updates"
+
+# Non-execute-window chips (M1-M3) do not seed boot-ctxr.bin when absent.
+for pair in "apple,j274 apple,t8103" "apple,j413 apple,t8112" "apple,j613 apple,t8122" \
+            "apple,j314s apple,t6000" "apple,j516m apple,t6034"; do
+  set -- $pair
+  write_compat "$1" "$2"
+  reset_esp
+  out=$(OMARCHY_DT_COMPATIBLE="$scratch/compatible" run_update 2>&1) ||
+    fail "update-m1n1 failed on non-execute-window chip $2" "$out"
+  [[ ! -e $esp/m1n1/boot-ctxr.bin ]] || fail "update-m1n1 seeded boot-ctxr.bin on M1-M3 chip $2"
+  [[ $out != *boot-ctxr* ]] || fail "update-m1n1 mentioned boot-ctxr.bin on $2" "$out"
+done
+pass "M1-M3 chips do not seed boot-ctxr.bin"
+
+# Symlink (valid or dangling) is still untouched on an execute-window chip.
+write_compat "apple,j700" "apple,t8140"
+reset_esp
+ln -s "$scratch/nonexistent-target" "$esp/m1n1/boot-ctxr.bin"
+out=$(OMARCHY_DT_COMPATIBLE="$scratch/compatible" run_update 2>&1) ||
+  fail "update-m1n1 failed beside a dangling boot-ctxr.bin link on j700" "$out"
+[[ -L $esp/m1n1/boot-ctxr.bin && ! -e $scratch/nonexistent-target ]] ||
+  fail "update-m1n1 replaced or followed a dangling boot-ctxr.bin link on j700"
+pass "a dangling boot-ctxr.bin link is left alone on execute-window chips"
+
+# Explicit TARGET leaves the ESP untouched even on an execute-window chip.
+reset_esp
+out=$(OMARCHY_DT_COMPATIBLE="$scratch/compatible" run_update "$scratch/staged-j700.bin" 2>&1) ||
+  fail "update-m1n1 failed with a TARGET on j700" "$out"
+[[ ! -e $esp/m1n1/boot-ctxr.bin && ! -s $scratch/calls ]] ||
+  fail "update-m1n1 with a TARGET touched the ESP on j700"
+pass "a TARGET leaves the ESP alone on execute-window chips"
+
+# Over-16-MiB image is refused during initial proactive seeding on j700.
+head -c $((16 << 20)) /dev/zero >"$scratch/inputs/m1n1.bin"
+reset_esp
+if out=$(OMARCHY_DT_COMPATIBLE="$scratch/compatible" run_update 2>&1); then
+  fail "update-m1n1 seeded an oversized boot-ctxr.bin on j700" "$out"
+fi
+[[ $(cat "$esp/m1n1/boot.bin") == "old boot.bin" && ! -e $esp/m1n1/boot-ctxr.bin ]] ||
+  fail "an oversized initial seed modified the ESP"
+[[ $out == *"16 MiB slot"* ]] || fail "oversized initial seed did not name the 16 MiB slot" "$out"
+grep -qx "umount $esp" "$scratch/calls" || fail "ESP left mounted after oversized initial seed"
+pass "an oversized image is refused on initial proactive seeding"
 
 # 96-aurora-grub-mkconfig.hook: aurora-grub-mkconfig runs grub-mkconfig only where GRUB is the boot loader.
 hook=$package_dir/96-aurora-grub-mkconfig.hook
