@@ -246,5 +246,60 @@ class SpliceRepoDbTests(unittest.TestCase):
             self.assertNotEqual(res2.returncode, 0)
             self.assertIn("splice-repo-db:", res2.stderr)
 
+    def test_prunes_stale_debug_and_recovers_partial_files_upload(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src_db = root / "src.db.tar.zst"
+            src_files = root / "src.files.tar.zst"
+            dst_db = root / "dst.db.tar.zst"
+            dst_files = root / "dst.files.tar.zst"
+            make_db(src_db, {"alpha-1.0-3": (desc_for("alpha", "1.0-3"), None)})
+            make_db(src_files, {"alpha-1.0-3": (desc_for("alpha", "1.0-3"), "%FILES%\nusr/bin/alpha\n")})
+            make_db(dst_db, {
+                "alpha-1.0-1": (desc_for("alpha", "1.0-1"), None),
+                "alpha-debug-1.0-1": (desc_for("alpha-debug", "1.0-1"), None),
+                "keep-1.0-1": (desc_for("keep", "1.0-1"), None),
+            })
+            # Simulate a prior crashed run that left alpha-1.0-2 + alpha-debug-1.0-2 in dst_files
+            make_db(dst_files, {
+                "alpha-1.0-2": (desc_for("alpha", "1.0-2"), "%FILES%\n"),
+                "alpha-debug-1.0-2": (desc_for("alpha-debug", "1.0-2"), "%FILES%\n"),
+                "keep-1.0-1": (desc_for("keep", "1.0-1"), "%FILES%\n"),
+            })
+            out_db = root / "out.db.tar.zst"
+            out_files = root / "out.files.tar.zst"
+            res = subprocess.run(
+                [
+                    sys.executable, str(SPLICE),
+                    "--src-db", str(src_db), "--src-files", str(src_files),
+                    "--dst-db", str(dst_db), "--dst-files", str(dst_files),
+                    "--out-db", str(out_db), "--out-files", str(out_files),
+                    "--manifest", str(root / "m.tsv"),
+                    "--prune", "alpha-debug",
+                    "alpha",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(list_dirs(out_db), ["alpha-1.0-3", "keep-1.0-1"])
+            self.assertEqual(list_dirs(out_files), ["alpha-1.0-3", "keep-1.0-1"])
+
+            # Refuses promoting and pruning the same package name.
+            res_bad = subprocess.run(
+                [
+                    sys.executable, str(SPLICE),
+                    "--src-db", str(src_db), "--src-files", str(src_files),
+                    "--out-db", str(root / "o2.db"), "--out-files", str(root / "o2.files"),
+                    "--manifest", str(root / "m2.tsv"),
+                    "--prune", "alpha",
+                    "alpha",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res_bad.returncode, 0)
+            self.assertIn("same package", res_bad.stderr)
+
 if __name__ == "__main__":
     unittest.main()

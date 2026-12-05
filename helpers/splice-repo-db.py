@@ -92,11 +92,17 @@ def splice(
     out_files: Path,
     manifest_path: Path,
     pkgnames: list[str],
+    prune_names: list[str] | None = None,
 ) -> int:
+    prune = prune_names or []
     if not pkgnames:
         raise ValueError("at least one package name is required")
     if len(set(pkgnames)) != len(pkgnames):
         raise ValueError("duplicate package names in splice request")
+    if len(set(prune)) != len(prune):
+        raise ValueError("duplicate package names in prune request")
+    if set(pkgnames) & set(prune):
+        raise ValueError("cannot promote and prune the same package")
     if (dst_db is None) != (dst_files is None):
         raise ValueError("--dst-db and --dst-files must be passed together")
 
@@ -121,7 +127,7 @@ def splice(
 
         # Match publish-artifact: drop stale omarchy.files entries left behind
         # if an earlier run uploaded omarchy.files before failing on omarchy.db.
-        incoming = set(pkgnames)
+        incoming = set(pkgnames) | set(prune)
         for dirname, path in list(dst_files_entries.items()):
             if dirname in dst_db_entries:
                 continue
@@ -135,7 +141,14 @@ def splice(
                 orphan_name = dirname.rsplit("-", 2)[0]
             if orphan_name in incoming:
                 shutil.rmtree(path)
-                dst_files_entries.pop(dirname, None)
+
+        for name in prune:
+            old_dir = dst_by_name.get(name)
+            if old_dir is not None:
+                for root in (dst_db_dir, dst_files_dir):
+                    target = root / old_dir
+                    if target.exists():
+                        shutil.rmtree(target)
 
         manifest_lines: list[str] = []
         for name in pkgnames:
@@ -206,6 +219,7 @@ def main() -> int:
     ap.add_argument("--out-db", type=Path, required=True)
     ap.add_argument("--out-files", type=Path, required=True)
     ap.add_argument("--manifest", type=Path, required=True)
+    ap.add_argument("--prune", action="append", default=[])
     ap.add_argument("pkgnames", nargs="+")
     args = ap.parse_args()
     try:
@@ -218,6 +232,7 @@ def main() -> int:
             args.out_files,
             args.manifest,
             args.pkgnames,
+            args.prune,
         )
     except ValueError as exc:
         print(f"splice-repo-db: {exc}", file=sys.stderr)
