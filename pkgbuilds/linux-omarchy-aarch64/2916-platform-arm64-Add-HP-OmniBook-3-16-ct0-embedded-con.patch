@@ -1,0 +1,650 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Vineeth Pillai <vineethrp@gmail.com>
+Date: Sat, 28 Nov 2026 09:57:40 -0500
+Subject: [PATCH 2/2] platform: arm64: Add HP OmniBook 3 16-ct0 embedded controller
+ driver
+
+The embedded controller of the HP OmniBook 3 16-ct0 (Snapdragon C1)
+sits on I2C at address 0x76, as HP's ACPI describes it (IC11). Each
+read is a command byte followed by a repeated-start read of a fixed-size
+reply:
+
+- 0x07, 13 bytes: the battery status. A flags byte (bits 0-2 the ACPI
+  battery state, bit 6 battery present, bit 7 AC adapter online), the
+  state of charge in percent, then little-endian words: the remaining
+  capacity (mAh), the voltage (mV), the current (mA, negative while
+  discharging) and the full charge capacity (mAh).
+- 0x08, 7 bytes: the design capacity (mAh) and design voltage (mV).
+- 0x72 <offset>, 1 byte: EC RAM, where offsets 0x22 and 0x23 hold the
+  cycle count.
+
+Its interrupt line signals events, whose code is read from command 0x05;
+reading a code clears it. Codes 0x01 and 0x02 are AC adapter changes,
+0x0a, 0x0b and 0xa1-0xa3 battery changes, as HP's EC query methods
+notify ADP1 and BAT0 on them.
+
+Report the battery and the AC adapter through power_supply, from these
+commands and layouts as HP's _BIX, _BST and _PSR read them. Refresh both
+on the EC's events. The EC sends no event when the state of charge moves
+by itself, so also check the battery every 30 s and notify on a change.
+
+On suspend and resume, write 1 and 0 to command 0x23, as HP's modern
+standby _DSM (PEP0) does on standby entry and exit. The _DSM repeats the
+write five times; write it once and retry only on failure.
+
+Tested on a 16-ct0 (board 8FD0) as an out-of-tree module on 7.3: the
+battery and the AC adapter follow the charger, and the standby writes
+succeed. They made no difference to the power drawn in s2idle that a
+short test could show.
+
+The EC also reports USB-C events (0x20-0x22), which are left to a
+future UCSI driver.
+
+Signed-off-by: Vineeth Pillai <vineethrp@gmail.com>
+---
+ drivers/platform/arm64/Kconfig            |  11 +
+ drivers/platform/arm64/Makefile           |   1 +
+ drivers/platform/arm64/hp-omnibook-3-ec.c | 560 ++++++++++++++++++++++
+ 3 files changed, 572 insertions(+)
+ create mode 100644 drivers/platform/arm64/hp-omnibook-3-ec.c
+
+diff --git a/drivers/platform/arm64/Kconfig b/drivers/platform/arm64/Kconfig
+index 9d25f4d..c652fba 100644
+--- a/drivers/platform/arm64/Kconfig
++++ b/drivers/platform/arm64/Kconfig
+@@ -77,6 +77,17 @@ config EC_ASUS_PROART_PZ13
+ 	  device and exposes the fan speed and the EC temperature sensors via
+ 	  hwmon.
+ 
++config EC_HP_OMNIBOOK3
++	tristate "HP OmniBook 3 16-ct0 Embedded Controller driver"
++	depends on ARCH_QCOM || COMPILE_TEST
++	depends on I2C
++	depends on POWER_SUPPLY
++	help
++	  Driver for the Embedded Controller in the Snapdragon C1-based HP
++	  OmniBook 3 16-ct0, which reports the battery and the AC adapter.
++
++	  Say M or Y here to include this support.
++
+ config EC_HP_OMNIBOOK5
+ 	tristate "HP OmniBook 5 16 Embedded Controller driver"
+ 	depends on ARCH_QCOM || COMPILE_TEST
+diff --git a/drivers/platform/arm64/Makefile b/drivers/platform/arm64/Makefile
+index fe4c493..a5aa081 100644
+--- a/drivers/platform/arm64/Makefile
++++ b/drivers/platform/arm64/Makefile
+@@ -7,6 +7,7 @@
+ 
+ obj-$(CONFIG_DELL_ARM64_HOTKEYS)	+= dell-arm64-hotkeys.o
+ obj-$(CONFIG_EC_ACER_ASPIRE1)	+= acer-aspire1-ec.o
++obj-$(CONFIG_EC_HP_OMNIBOOK3)	+= hp-omnibook-3-ec.o
+ obj-$(CONFIG_EC_HP_OMNIBOOK5)	+= hp-omnibook-5-ec.o
+ obj-$(CONFIG_EC_ASUS_GLYMUR) += asus-glymur-ec.o
+ obj-$(CONFIG_EC_ASUS_PROART_PZ13) += asus-proart-pz13-ec.o
+diff --git a/drivers/platform/arm64/hp-omnibook-3-ec.c b/drivers/platform/arm64/hp-omnibook-3-ec.c
+new file mode 100644
+index 0000000..79d8bba
+--- /dev/null
++++ b/drivers/platform/arm64/hp-omnibook-3-ec.c
+@@ -0,0 +1,560 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * HP OmniBook 3 16-ct0 (Snapdragon C1) embedded controller
++ *
++ * The EC sits on I2C at address 0x76. Each read is a one-byte command
++ * followed by a repeated-start read of a fixed-size reply, as HP's ACPI
++ * GenericSerialBus fields describe it. Its interrupt line signals events,
++ * whose codes are read from command 0x05; reading a code clears it.
++ *
++ * The battery and AC adapter are reported here, with the commands, layouts
++ * and event codes HP's ACPI battery (BAT0) and power source (ADP1) use.
++ * Across system sleep the EC is told of standby entry and exit, as HP's
++ * modern standby _DSM (PEP0) tells it.
++ */
++
++#include <linux/bits.h>
++#include <linux/delay.h>
++#include <linux/devm-helpers.h>
++#include <linux/i2c.h>
++#include <linux/interrupt.h>
++#include <linux/jiffies.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/power_supply.h>
++#include <linux/unaligned.h>
++#include <linux/workqueue.h>
++
++#define HPEC_CMD_EVENT		0x05	/* 1 byte: pending event code, 0 for none */
++#define HPEC_CMD_BAT_STATUS	0x07	/* 13 bytes */
++#define HPEC_CMD_BAT_INFO	0x08	/* 7 bytes */
++#define HPEC_CMD_STANDBY	0x23	/* write 1 byte: 1 standby entry, 0 exit */
++#define HPEC_CMD_RAM_READ	0x72	/* write <0x72, offset>, read 1 byte */
++
++#define HPEC_BAT_STATUS_LEN	13
++#define HPEC_BAT_INFO_LEN	7
++
++/* Battery status reply */
++#define HPEC_ST_FLAGS		1
++#define HPEC_ST_SOC		2
++#define HPEC_ST_REMAINING	3	/* le16, mAh */
++#define HPEC_ST_VOLTAGE		5	/* le16, mV */
++#define HPEC_ST_RATE		7	/* le16, mA, negative while discharging */
++#define HPEC_ST_FULL		9	/* le16, mAh */
++
++#define HPEC_FLAG_DISCHARGING	BIT(0)
++#define HPEC_FLAG_CHARGING	BIT(1)
++#define HPEC_FLAG_BAT_PRESENT	BIT(6)
++#define HPEC_FLAG_AC_ONLINE	BIT(7)
++
++/* Battery information reply */
++#define HPEC_INFO_DESIGN_CAP	1	/* le16, mAh */
++#define HPEC_INFO_DESIGN_VOLT	3	/* le16, mV */
++
++/* EC RAM offsets of the cycle count, as HP's _BIX reads them */
++#define HPEC_RAM_CYCLES_LO	0x22
++#define HPEC_RAM_CYCLES_HI	0x23
++
++/* Event codes, from HP's EC query methods */
++#define HPEC_EV_AC_IN		0x01
++#define HPEC_EV_AC_OUT		0x02
++#define HPEC_EV_BAT_AC		0x0a
++#define HPEC_EV_BAT_AC2		0x0b
++#define HPEC_EV_BAT_A1		0xa1
++#define HPEC_EV_BAT_A2		0xa2
++#define HPEC_EV_BAT_A3		0xa3
++
++#define HPEC_MAX_EVENTS		8
++#define HPEC_STANDBY_TRIES	5
++#define HPEC_CACHE_TIME		msecs_to_jiffies(1000)
++#define HPEC_POLL_TIME		msecs_to_jiffies(30000)
++
++struct hpec {
++	struct i2c_client *client;
++	struct power_supply *battery;
++	struct power_supply *ac;
++	struct delayed_work poll_work;
++
++	struct mutex lock;	/* serialises EC access and the cached state */
++	unsigned long updated;
++	bool valid;
++	bool info_stale;
++
++	u8 flags;
++	u8 soc;
++	/* what the poll last told user space, apart from the read cache */
++	u8 announced_flags;
++	u8 announced_soc;
++	/* an event was announced since the last poll, so announce again */
++	bool force_announce;
++	u16 remaining;
++	u16 voltage;
++	s16 rate;
++	u16 full;
++	u16 design_cap;
++	u16 design_volt;
++	int cycles;
++};
++
++static int hpec_read(struct hpec *ec, u8 cmd, u8 *buf, u16 len)
++{
++	struct i2c_client *client = ec->client;
++	struct i2c_msg msgs[2] = {
++		{ .addr = client->addr, .flags = 0, .len = 1, .buf = &cmd },
++		{ .addr = client->addr, .flags = I2C_M_RD, .len = len, .buf = buf },
++	};
++	int ret;
++
++	ret = i2c_transfer(client->adapter, msgs, ARRAY_SIZE(msgs));
++	if (ret < 0)
++		return ret;
++
++	return ret == ARRAY_SIZE(msgs) ? 0 : -EIO;
++}
++
++static int hpec_ram_read(struct hpec *ec, u8 offset)
++{
++	struct i2c_client *client = ec->client;
++	u8 wbuf[2] = { HPEC_CMD_RAM_READ, offset };
++	u8 val;
++	struct i2c_msg msgs[2] = {
++		{ .addr = client->addr, .flags = 0, .len = 2, .buf = wbuf },
++		{ .addr = client->addr, .flags = I2C_M_RD, .len = 1, .buf = &val },
++	};
++	int ret;
++
++	ret = i2c_transfer(client->adapter, msgs, ARRAY_SIZE(msgs));
++	if (ret < 0)
++		return ret;
++
++	return ret == ARRAY_SIZE(msgs) ? val : -EIO;
++}
++
++static void hpec_update_info(struct hpec *ec)
++{
++	u8 buf[HPEC_BAT_INFO_LEN];
++	bool ok = true;
++	int lo, hi;
++
++	if (hpec_read(ec, HPEC_CMD_BAT_INFO, buf, sizeof(buf))) {
++		ok = false;
++	} else {
++		u16 cap = get_unaligned_le16(&buf[HPEC_INFO_DESIGN_CAP]);
++
++		/* HP's _BIX keeps its previous values when the EC reports 0 */
++		if (cap) {
++			ec->design_cap = cap;
++			ec->design_volt = get_unaligned_le16(&buf[HPEC_INFO_DESIGN_VOLT]);
++		}
++	}
++
++	/* 0xff in either byte means the EC has no cycle count */
++	lo = hpec_ram_read(ec, HPEC_RAM_CYCLES_LO);
++	hi = hpec_ram_read(ec, HPEC_RAM_CYCLES_HI);
++	if (lo < 0 || hi < 0)
++		ok = false;
++	else if (lo != 0xff && hi != 0xff)
++		ec->cycles = lo | (hi << 8);
++
++	/* Retry on the next refresh if a read failed */
++	if (ok)
++		ec->info_stale = false;
++}
++
++static int hpec_update(struct hpec *ec)
++{
++	u8 buf[HPEC_BAT_STATUS_LEN];
++	int ret;
++
++	lockdep_assert_held(&ec->lock);
++
++	if (ec->valid && time_before(jiffies, ec->updated + HPEC_CACHE_TIME))
++		return 0;
++
++	ret = hpec_read(ec, HPEC_CMD_BAT_STATUS, buf, sizeof(buf));
++	if (ret)
++		return ret;
++
++	ec->flags = buf[HPEC_ST_FLAGS];
++	ec->soc = min_t(u8, buf[HPEC_ST_SOC], 100);
++	ec->remaining = get_unaligned_le16(&buf[HPEC_ST_REMAINING]);
++	ec->voltage = get_unaligned_le16(&buf[HPEC_ST_VOLTAGE]);
++	ec->rate = (s16)get_unaligned_le16(&buf[HPEC_ST_RATE]);
++	ec->full = get_unaligned_le16(&buf[HPEC_ST_FULL]);
++
++	if (ec->info_stale)
++		hpec_update_info(ec);
++
++	ec->updated = jiffies;
++	ec->valid = true;
++
++	return 0;
++}
++
++static void hpec_invalidate(struct hpec *ec, bool info)
++{
++	guard(mutex)(&ec->lock);
++	ec->valid = false;
++	ec->force_announce = true;
++	if (info)
++		ec->info_stale = true;
++}
++
++static int hpec_battery_status(struct hpec *ec)
++{
++	if (ec->flags & HPEC_FLAG_CHARGING)
++		return POWER_SUPPLY_STATUS_CHARGING;
++	if (ec->flags & HPEC_FLAG_DISCHARGING)
++		return POWER_SUPPLY_STATUS_DISCHARGING;
++	if (!(ec->flags & HPEC_FLAG_AC_ONLINE))
++		return POWER_SUPPLY_STATUS_DISCHARGING;
++	if (ec->soc >= 100)
++		return POWER_SUPPLY_STATUS_FULL;
++
++	return POWER_SUPPLY_STATUS_NOT_CHARGING;
++}
++
++static const enum power_supply_property hpec_battery_props[] = {
++	POWER_SUPPLY_PROP_STATUS,
++	POWER_SUPPLY_PROP_PRESENT,
++	POWER_SUPPLY_PROP_TECHNOLOGY,
++	POWER_SUPPLY_PROP_CYCLE_COUNT,
++	POWER_SUPPLY_PROP_VOLTAGE_MIN_DESIGN,
++	POWER_SUPPLY_PROP_VOLTAGE_NOW,
++	POWER_SUPPLY_PROP_CURRENT_NOW,
++	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
++	POWER_SUPPLY_PROP_CHARGE_FULL,
++	POWER_SUPPLY_PROP_CHARGE_NOW,
++	POWER_SUPPLY_PROP_CAPACITY,
++};
++
++static int hpec_battery_get_property(struct power_supply *psy,
++				     enum power_supply_property psp,
++				     union power_supply_propval *val)
++{
++	struct hpec *ec = power_supply_get_drvdata(psy);
++	int ret;
++
++	guard(mutex)(&ec->lock);
++
++	ret = hpec_update(ec);
++	if (ret)
++		return ret;
++
++	if (psp != POWER_SUPPLY_PROP_PRESENT &&
++	    !(ec->flags & HPEC_FLAG_BAT_PRESENT))
++		return -ENODEV;
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_STATUS:
++		val->intval = hpec_battery_status(ec);
++		break;
++	case POWER_SUPPLY_PROP_PRESENT:
++		val->intval = !!(ec->flags & HPEC_FLAG_BAT_PRESENT);
++		break;
++	case POWER_SUPPLY_PROP_TECHNOLOGY:
++		val->intval = POWER_SUPPLY_TECHNOLOGY_LION;
++		break;
++	case POWER_SUPPLY_PROP_CYCLE_COUNT:
++		if (ec->cycles < 0)
++			return -ENODATA;
++		val->intval = ec->cycles;
++		break;
++	case POWER_SUPPLY_PROP_VOLTAGE_MIN_DESIGN:
++		if (!ec->design_volt)
++			return -ENODATA;
++		val->intval = ec->design_volt * 1000;
++		break;
++	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
++		val->intval = ec->voltage * 1000;
++		break;
++	case POWER_SUPPLY_PROP_CURRENT_NOW:
++		val->intval = ec->rate * 1000;
++		break;
++	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
++		if (!ec->design_cap)
++			return -ENODATA;
++		val->intval = ec->design_cap * 1000;
++		break;
++	case POWER_SUPPLY_PROP_CHARGE_FULL:
++		val->intval = ec->full * 1000;
++		break;
++	case POWER_SUPPLY_PROP_CHARGE_NOW:
++		val->intval = ec->remaining * 1000;
++		break;
++	case POWER_SUPPLY_PROP_CAPACITY:
++		val->intval = ec->soc;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++static const struct power_supply_desc hpec_battery_desc = {
++	.name = "hp-omnibook-3-battery",
++	.type = POWER_SUPPLY_TYPE_BATTERY,
++	.properties = hpec_battery_props,
++	.num_properties = ARRAY_SIZE(hpec_battery_props),
++	.get_property = hpec_battery_get_property,
++};
++
++static const enum power_supply_property hpec_ac_props[] = {
++	POWER_SUPPLY_PROP_ONLINE,
++};
++
++static int hpec_ac_get_property(struct power_supply *psy,
++				enum power_supply_property psp,
++				union power_supply_propval *val)
++{
++	struct hpec *ec = power_supply_get_drvdata(psy);
++	int ret;
++
++	if (psp != POWER_SUPPLY_PROP_ONLINE)
++		return -EINVAL;
++
++	guard(mutex)(&ec->lock);
++
++	ret = hpec_update(ec);
++	if (ret)
++		return ret;
++
++	val->intval = !!(ec->flags & HPEC_FLAG_AC_ONLINE);
++
++	return 0;
++}
++
++static const struct power_supply_desc hpec_ac_desc = {
++	.name = "hp-omnibook-3-ac",
++	.type = POWER_SUPPLY_TYPE_MAINS,
++	.properties = hpec_ac_props,
++	.num_properties = ARRAY_SIZE(hpec_ac_props),
++	.get_property = hpec_ac_get_property,
++};
++
++static void hpec_notify(struct hpec *ec, bool info)
++{
++	hpec_invalidate(ec, info);
++	power_supply_changed(ec->ac);
++	power_supply_changed(ec->battery);
++}
++
++/*
++ * The EC sends no event when the charge level moves by itself, so check
++ * the battery regularly and tell user space when the level or the
++ * charging state changed.
++ */
++static void hpec_poll_work(struct work_struct *work)
++{
++	struct hpec *ec = container_of(work, struct hpec, poll_work.work);
++	bool changed = false, ac_changed = false;
++
++	scoped_guard(mutex, &ec->lock) {
++		ec->valid = false;
++		if (!hpec_update(ec)) {
++			/*
++			 * Property reads refresh the cache too, so compare with
++			 * what was last announced, not with the last read. An
++			 * event announces without that baseline, and a later
++			 * event may have been lost, so announce after one.
++			 */
++			changed = ec->force_announce ||
++				  ec->flags != ec->announced_flags ||
++				  ec->soc != ec->announced_soc;
++			ac_changed = ec->force_announce ||
++				     ((ec->flags ^ ec->announced_flags) &
++				      HPEC_FLAG_AC_ONLINE);
++			ec->announced_flags = ec->flags;
++			ec->announced_soc = ec->soc;
++			ec->force_announce = false;
++		}
++	}
++
++	if (ac_changed)
++		power_supply_changed(ec->ac);
++	if (changed)
++		power_supply_changed(ec->battery);
++
++	schedule_delayed_work(&ec->poll_work, HPEC_POLL_TIME);
++}
++
++static irqreturn_t hpec_irq(int irq, void *data)
++{
++	struct hpec *ec = data;
++	bool notify = false, info = false;
++	u8 code;
++	int i;
++
++	for (i = 0; i < HPEC_MAX_EVENTS; i++) {
++		scoped_guard(mutex, &ec->lock) {
++			if (hpec_read(ec, HPEC_CMD_EVENT, &code, 1))
++				code = 0;
++		}
++		if (!code)
++			break;
++
++		switch (code) {
++		case HPEC_EV_AC_IN:
++		case HPEC_EV_AC_OUT:
++			notify = true;
++			break;
++		case HPEC_EV_BAT_AC:
++		case HPEC_EV_BAT_AC2:
++		case HPEC_EV_BAT_A1:
++		case HPEC_EV_BAT_A2:
++		case HPEC_EV_BAT_A3:
++			notify = true;
++			info = true;
++			break;
++		default:
++			dev_dbg(&ec->client->dev, "unhandled event 0x%02x\n", code);
++			break;
++		}
++	}
++
++	if (notify)
++		hpec_notify(ec, info);
++
++	return IRQ_HANDLED;
++}
++
++static int hpec_probe(struct i2c_client *client)
++{
++	struct power_supply_config cfg = {};
++	struct device *dev = &client->dev;
++	struct hpec *ec;
++	int ret;
++
++	ec = devm_kzalloc(dev, sizeof(*ec), GFP_KERNEL);
++	if (!ec)
++		return -ENOMEM;
++
++	ec->client = client;
++	ec->cycles = -1;
++	ec->info_stale = true;
++	i2c_set_clientdata(client, ec);
++
++	ret = devm_mutex_init(dev, &ec->lock);
++	if (ret)
++		return ret;
++
++	scoped_guard(mutex, &ec->lock) {
++		ret = hpec_update(ec);
++		ec->announced_flags = ec->flags;
++		ec->announced_soc = ec->soc;
++	}
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to read the battery status\n");
++
++	cfg.drv_data = ec;
++	cfg.fwnode = dev_fwnode(dev);
++
++	ec->ac = devm_power_supply_register(dev, &hpec_ac_desc, &cfg);
++	if (IS_ERR(ec->ac))
++		return dev_err_probe(dev, PTR_ERR(ec->ac),
++				     "failed to register the AC adapter\n");
++
++	ec->battery = devm_power_supply_register(dev, &hpec_battery_desc, &cfg);
++	if (IS_ERR(ec->battery))
++		return dev_err_probe(dev, PTR_ERR(ec->battery),
++				     "failed to register the battery\n");
++
++	ret = devm_delayed_work_autocancel(dev, &ec->poll_work, hpec_poll_work);
++	if (ret)
++		return ret;
++
++	if (client->irq > 0) {
++		ret = devm_request_threaded_irq(dev, client->irq, NULL, hpec_irq,
++						IRQF_ONESHOT, "hp-omnibook-3-ec", ec);
++		if (ret)
++			return dev_err_probe(dev, ret, "failed to request the IRQ\n");
++
++		/* Events raised before the handler was installed are pending */
++		hpec_irq(client->irq, ec);
++	}
++
++	schedule_delayed_work(&ec->poll_work, HPEC_POLL_TIME);
++
++	return 0;
++}
++
++/*
++ * HP's _DSM tries the write up to five times, 50 ms apart. The first
++ * transfer after wake-up can fail on the EC's bus, so retry on failure.
++ */
++static void hpec_standby(struct hpec *ec, bool enter)
++{
++	int ret, i;
++
++	for (i = 0; i < HPEC_STANDBY_TRIES; i++) {
++		scoped_guard(mutex, &ec->lock)
++			ret = i2c_smbus_write_byte_data(ec->client, HPEC_CMD_STANDBY,
++							enter);
++		if (!ret)
++			return;
++		msleep(50);
++	}
++
++	dev_warn(&ec->client->dev, "failed to signal standby %s: %d\n",
++		 enter ? "entry" : "exit", ret);
++}
++
++static int hpec_suspend(struct device *dev)
++{
++	struct hpec *ec = dev_get_drvdata(dev);
++
++	cancel_delayed_work_sync(&ec->poll_work);
++	if (ec->client->irq > 0)
++		disable_irq(ec->client->irq);
++
++	hpec_standby(ec, true);
++
++	return 0;
++}
++
++static int hpec_resume(struct device *dev)
++{
++	struct hpec *ec = dev_get_drvdata(dev);
++
++	hpec_standby(ec, false);
++
++	if (ec->client->irq > 0)
++		enable_irq(ec->client->irq);
++
++	/* The charger may have been plugged in or out while asleep */
++	hpec_notify(ec, true);
++	schedule_delayed_work(&ec->poll_work, HPEC_POLL_TIME);
++
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(hpec_pm_ops, hpec_suspend, hpec_resume);
++
++static const struct of_device_id hpec_of_match[] = {
++	{ .compatible = "hp,omnibook-3-16-ct0-ec" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, hpec_of_match);
++
++static const struct i2c_device_id hpec_i2c_id[] = {
++	{ "hp-omnibook-3-ec" },
++	{ }
++};
++MODULE_DEVICE_TABLE(i2c, hpec_i2c_id);
++
++static struct i2c_driver hpec_driver = {
++	.driver = {
++		.name = "hp-omnibook-3-ec",
++		.of_match_table = hpec_of_match,
++		.pm = pm_sleep_ptr(&hpec_pm_ops),
++	},
++	.probe = hpec_probe,
++	.id_table = hpec_i2c_id,
++};
++module_i2c_driver(hpec_driver);
++
++MODULE_AUTHOR("Vineeth Pillai <vineethrp@gmail.com>");
++MODULE_DESCRIPTION("HP OmniBook 3 16-ct0 embedded controller");
++MODULE_LICENSE("GPL");
