@@ -617,7 +617,7 @@ been retired.
 - **A package with no upstream declaration or hook gets no upstream updates.** That
   includes the kernels (`linux-omarchy*`, `linux-aurora`): bump
   them by PR.
-- `sync-upstream.yml` writes a GitHub Actions summary for every run and posts
+- `sync-upstream.yml` writes a GitHub Actions summary when a run has package updates or failures, and posts
   to Basecamp when `BASECAMP_CHATBOT_URL` is set (identifying the five-minute,
   hourly, or six-hourly group) only when a run needs attention: workflow
   failures, package update failures, or failing/unavailable checks on a
