@@ -1,0 +1,86 @@
+#!/bin/bash
+# Fail when edge serves an older build of a recipe than master holds.
+#
+# A publish builds only what its own merge changed, so a run that fails leaves
+# that merge's packages unpublished and nothing later retries them. Recipes
+# changed on master within the grace period are skipped while their publish
+# runs. It compares the recipe's own pkgver, not what pkgver() would make it.
+#
+#   check-published [--grace-hours <n>]
+#
+# It exits 1 on a finding and 2 when it could not check.
+set -euo pipefail
+
+BUILD_ROOT=$(realpath "${BASH_SOURCE[0]%/*}/..")
+source "$BUILD_ROOT/helpers/message-helpers.sh"
+source "$BUILD_ROOT/helpers/paths.sh"
+source "$BUILD_ROOT/helpers/recipe-versions.sh"
+
+PKGBUILDS_DIR="${OMARCHY_PKGBUILDS:-$PKGBUILDS_DIR}"
+REPO_URL="${OMARCHY_REPO_URL:-https://pkgs.omarchy.org}"
+GRACE_HOURS=6
+
+while [[ $# -gt 0 ]]; do
+  case $1 in
+  --grace-hours) [[ $# -ge 2 ]] || { print_error "--grace-hours takes a number"; exit 2; }; GRACE_HOURS=$2; shift 2 ;;
+  -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
+  *) print_error "Unknown argument: $1"; exit 2 ;;
+  esac
+done
+[[ $GRACE_HOURS =~ ^[0-9]+$ ]] || { print_error "--grace-hours takes a whole number"; exit 2; }
+
+TEMP_DIR=$(mktemp -d)
+trap 'rm -rf "$TEMP_DIR"' EXIT
+now=$(date +%s)
+findings=0
+errors=0
+
+for arch in x86_64 aarch64; do
+  dbpath="$TEMP_DIR/$arch"
+  mkdir -p "$dbpath/sync"
+  url="$REPO_URL/edge/$arch/omarchy.db"
+  if ! curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 120 -o "$dbpath/sync/omarchy.db" "$url"; then
+    print_error "[$arch] could not fetch $url"
+    errors=1
+    continue
+  fi
+  printf '[options]\nArchitecture = %s\nSigLevel = Never\n[omarchy]\nServer = file:///nonexistent\n' "$arch" >"$dbpath/pacman.conf"
+  if ! listing=$(LC_ALL=C pacman --config "$dbpath/pacman.conf" --dbpath "$dbpath" -Sl omarchy 2>"$dbpath/err") || [[ -s $dbpath/err || -z $listing ]]; then
+    print_error "[$arch] could not read $url: $(head -n 1 "$dbpath/err")"
+    errors=1
+    continue
+  fi
+  declare -A served=()
+  while read -r _ name version _; do
+    served[$name]=$version
+  done <<<"$listing"
+
+  for dir in "$PKGBUILDS_DIR"/*/; do
+    recipe=$(basename "$dir")
+    changed=$(git -C "$PKGBUILDS_DIR" log -1 --first-parent --format=%ct -- "$recipe" 2>/dev/null || true)
+    if [[ -n $changed ]] && (( now - changed < GRACE_HOURS * 3600 )); then
+      continue
+    fi
+    if ! versions=$(package_versions "$dir" "$arch") || [[ -z $versions ]]; then
+      print_error "[$arch] could not read pkgbuilds/$recipe/PKGBUILD"
+      errors=1
+      continue
+    fi
+    [[ $versions != "-" ]] || continue
+    while read -r name version; do
+      have=${served[$name]:-}
+      if [[ -z $have ]] || (( $(vercmp "$have" "$version") < 0 )); then
+        print_error "[$arch] edge serves ${name} ${have:-nothing}, but pkgbuilds/$recipe builds $version"
+        findings=1
+      fi
+    done <<<"$versions"
+  done
+  unset served
+done
+
+if (( findings )); then
+  print_error "Republish what never landed: gh workflow run publish.yml -f packages=\"<recipe> ...\" (README: Republish a package)"
+  exit 1
+fi
+(( errors == 0 )) || exit 2
+print_success "edge serves every recipe on master"

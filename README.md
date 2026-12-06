@@ -504,6 +504,11 @@ itself is kept as an artifact of the run for 90 days: `gh run download <run-id> 
 One package without a usable build stops the run before any channel is
 written, for every package in that merge.
 
+Nothing retries a failed merge's packages, so a merge whose publish fails
+posts to Basecamp, and `check-published.yml` reports every two hours any
+recipe whose version on master edge still does not serve six hours after it
+landed. Republish those with a dispatch.
+
 Find the run and read the failure:
 
 ```bash
@@ -708,6 +713,16 @@ Both can also be run from the Actions tab. Read
   merge from publishing.
 - **Don't cancel a publish run.** If one is cancelled, republish its packages
   with a dispatch.
+- **A pin needs its dependency in the channel.** A package that depends on
+  a version of a package the channel serves under that exact name, such as
+  the kernels' `nvidia-utils=$_nvidiaver`, publishes only when the channel
+  serves a matching version after that run, and a promotion holds its base
+  back, with the reason, until what it pins moves too. pacman would
+  otherwise take Arch's build, which may lack what ours carries: on
+  6 December 2026 N1X laptops lost their desktop to Arch Linux ARM's
+  `nvidia-utils`. Ship both in one merge. Only the packages a run adds are
+  checked, so publishing the dependency alone can still leave an older
+  package that pins it unsatisfied.
 - **Check after a manual publish.** Confirm the package and version are in
   the channel database for each architecture it ships to.
 - **No network for keys in a build.** Source signatures verify against the

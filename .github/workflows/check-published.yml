@@ -1,0 +1,66 @@
+name: Check Published Packages
+
+# A publish builds only what its own merge changed, so one that fails leaves
+# those packages unpublished until someone notices. This notices.
+on:
+  schedule:
+    # Every two hours, off the hour to dodge the scheduling backlog at :00
+    - cron: '25 */2 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: check-published
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Exit 1 is a finding; anything else means the check could not run.
+      # It sources every PKGBUILD, so it does not run as root.
+      - name: Check that edge serves every recipe on master
+        id: check
+        run: |
+          status=0
+          docker run --rm \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            -v "$PWD:/workspace:ro" \
+            -w /workspace \
+            ghcr.io/archlinux/archlinux:base-devel bash -lc '
+              set -euo pipefail
+              pacman -Sy --noconfirm --needed git >/dev/null || exit 2
+              groupadd -g "$HOST_GID" runner || exit 2
+              useradd -m -u "$HOST_UID" -g "$HOST_GID" runner || exit 2
+              runuser -u runner -- ./bin/check-published
+            ' || status=$?
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          exit "$status"
+
+      # This check is the one that notices, so it says so when it cannot run too.
+      - name: Notify Basecamp
+        if: failure() && github.event_name == 'schedule' && env.BASECAMP_CHATBOT_URL != ''
+        env:
+          BASECAMP_CHATBOT_URL: ${{ secrets.BASECAMP_CHATBOT_URL }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          STATUS: ${{ steps.check.outputs.status }}
+        run: |
+          if [[ $STATUS == 1 ]]; then
+            message="🔴 <strong>Edge is behind master</strong><br>A recipe on master was never published to edge, most likely because its publish failed. Republish it with publish.yml."
+          else
+            message="🔴 <strong>The published package check could not run</strong><br>Edge's database or a recipe could not be read, so nothing is watching for unpublished recipes until it runs again."
+          fi
+          curl -sS --fail --connect-timeout 10 --max-time 30 -o /dev/null \
+            -H "Content-Type: application/json" \
+            -d "$(jq -n --arg content "$message<br><a href=\"$RUN_URL\">View run</a>" '{content: $content}')" \
+            "$BASECAMP_CHATBOT_URL"

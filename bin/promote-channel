@@ -223,19 +223,45 @@ hold_reason() { # hold_reason <pkgbase>
 : > "$WORK/promote.tsv"
 promoted=0 held=0 current=0
 STALE_DEBUG=()
-for base in "${BASES[@]}"; do
-  rows=$(awk -F'\t' -v b="$base" '$3==b' "$WORK/src.tsv")
-  reason=$(hold_reason "$base")
+# hold_reason, or the destination ahead on any package of the base: leave it whole.
+move_reason() { # move_reason <pkgbase>
+  local reason name ver have
+  reason=$(hold_reason "$1")
   if [[ -z $reason ]]; then
-    # The destination ahead on any package of this base: leave it whole.
     while IFS=$'\t' read -r name ver _; do
       have=${DEST_VER[$name]:-}
       if [[ -n $have ]] && (( $(vercmp "$ver" "$have") < 0 )); then
         reason="$TO is ahead ($name $have, $FROM has $ver)"
         break
       fi
-    done <<<"$rows"
+    done < <(awk -F'\t' -v b="$1" '$3==b' "$WORK/src.tsv")
   fi
+  echo "$reason"
+}
+
+# A base whose package pins a version $TO would not serve after this run waits
+# for what it pins, rather than holding up every other base.
+declare -A MOVE_REASON=()
+moving=()
+for base in "${BASES[@]}"; do
+  MOVE_REASON[$base]=$(move_reason "$base")
+  [[ -n ${MOVE_REASON[$base]} ]] || moving+=("$base")
+done
+declare -A PIN_HOLD=()
+if (( ${#moving[@]} )); then
+  pin_holds=$(python3 "$BUILD_ROOT/helpers/check-repo-deps.py" --plan "$WORK/src.db.tar.zst" "$WORK/dest.db.tar.zst" "$TO/$ARCH" "${moving[@]}") || {
+    print_error "Could not check version pins for $TO/$ARCH: nothing published"
+    exit 1
+  }
+  while IFS=$'\t' read -r base why; do
+    [[ -n $base ]] && PIN_HOLD[$base]=$why
+  done <<<"$pin_holds"
+fi
+
+for base in "${BASES[@]}"; do
+  rows=$(awk -F'\t' -v b="$base" '$3==b' "$WORK/src.tsv")
+  reason=${MOVE_REASON[$base]}
+  [[ -n $reason ]] || reason=${PIN_HOLD[$base]:-}
   base_has_dbg=false
   base_max_ver=""
   while IFS=$'\t' read -r name ver _ file _ size; do
@@ -365,6 +391,14 @@ promote_body() {
     "${splice_args[@]}" "${prune_args[@]}" \
     --out-db "$WORK/out/omarchy.db.tar.zst" --out-files "$WORK/out/omarchy.files.tar.zst" \
     --manifest "$WORK/manifest.tsv" "${pkgnames[@]}" || return 1
+  python3 "$BUILD_ROOT/helpers/check-repo-deps.py" "$WORK/out/omarchy.db.tar.zst" "$TO/$ARCH" "${pkgnames[@]}" || {
+    if (( $? == 1 )); then
+      print_error "Refusing promotion: a package pins a version $TO/$ARCH would not serve"
+    else
+      print_error "Refusing promotion: could not check version pins"
+    fi
+    return 1
+  }
 
   if [[ -s "$WORK/manifest.tsv" ]]; then
     cut -f1 "$WORK/manifest.tsv" > "$WORK/expected.list"

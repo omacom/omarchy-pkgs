@@ -36,7 +36,7 @@ recipe big '{"source": "local"}'
 recipe dropped '{"source": "local"}' "" aarch64
 
 # minimal real packages via makepkg; a second name makes a split package
-mkpkg() { # mkpkg <base> <pkgrel> [second pkgname]
+mkpkg() { # [DEPENDS="dep ..."] mkpkg <base> <pkgrel> [second pkgname]
   local d="$T/src/$1-${PKGVER:+$PKGVER-}$2"; mkdir -p "$d"; cd "$d"
   {
     if [[ -n ${3:-} ]]; then
@@ -46,7 +46,7 @@ mkpkg() { # mkpkg <base> <pkgrel> [second pkgname]
     else
       printf 'pkgname=%s\npackage(){ install -Dm644 /dev/null "$pkgdir/usr/share/%s-%s"; }\n' "$1" "$1" "$2"
     fi
-    printf 'pkgver=%s\npkgrel=%s\narch=(x86_64)\n' "${PKGVER:-1.0}" "$2"
+    printf 'pkgver=%s\npkgrel=%s\narch=(x86_64)\ndepends=(%s)\n' "${PKGVER:-1.0}" "$2" "${DEPENDS:-}"
   } > PKGBUILD
   if (( EUID == 0 )); then
     id -u fixture >/dev/null 2>&1 || useradd -m fixture
@@ -496,3 +496,19 @@ cp "$REMOTE/rc/x86_64/omarchy.files.tar.zst" "$REMOTE/rc/x86_64/omarchy.files"
 promote curdbg \
   && [[ "$(entries rc)" == *"curdbg-1.0-2 "* && "$(entries rc)" != *"curdbg-debug-"* ]] \
   && pass "already-current base prunes stale debug entry without copying packages" || fail "current-base stale debug"
+
+# A package pinning a version rc would not serve stays in edge until what it
+# pins is promoted with it, without holding up anything else.
+recipe nu '{"source": "local"}'
+recipe xi '{"source": "local"}'
+recipe omicron '{"source": "local"}'
+pub edge $(mkpkg nu 1)
+promote nu && [[ "$(entries rc)" == *"nu-1.0-1 "* ]] || fail "seed nu 1 in rc"
+pub edge $(mkpkg nu 2) $(DEPENDS="'nu=1.0-2'" mkpkg xi 1) $(mkpkg omicron 1)
+: > "$T/record"
+promote xi omicron && [[ "$(entries rc)" == *"omicron-1.0-1 "* && "$(entries rc)" != *"xi-"* ]] \
+  && [[ $(plan_action xi) == hold ]] \
+  && jq -e 'select(.name=="xi") | .reason | test("xi pins nu=1.0-2, which rc/x86_64 would serve as 1.0-1")' "$T/record" >/dev/null \
+  && pass "a pin rc would not serve holds its base and nothing else" || fail "unserved pin"
+promote nu xi && [[ "$(entries rc)" == *"nu-1.0-2 "*"xi-1.0-1 "* ]] \
+  && pass "a pin promoted with its dependency is accepted" || fail "pin with its dependency refused"
