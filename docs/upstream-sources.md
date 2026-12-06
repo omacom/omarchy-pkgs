@@ -127,6 +127,8 @@ maintainer review or signing before merge; see
 table below, `facetimehd-dkms`, `intel-media-driver`, `libva-nvidia-driver`,
 `linux-omarchy-efi-signed`, and `superwhisper-bin` also set `"review": true`.
 
+A reviewed package can carry `.omarchy/desktop-test.sh` to prove an update on a desktop rather than only in a build. For each draft update PR, omabot installs the PR's x86_64 build on a fresh Omarchy worker, runs the test with `--setup`, reboots, runs it again with no argument, and comments its `ok -` and `not ok -` lines on the PR; any failure exits non-zero. The test is read from the base branch, never from the PR, so an update cannot change the test that judges it, and omabot never marks the PR ready. `superwhisper-bin`'s test checks that Hyprland survives login and reloads, that the shortcut bridge exits when its pipe closes and on SIGTERM, which 1.4.0's did not, and that Superwhisper's own shortcut still starts a recording.
+
 ### Enable unattended branch updates
 
 The builder controller box dispatches all three cadence groups on systemd timers
