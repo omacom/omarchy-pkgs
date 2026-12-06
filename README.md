@@ -289,6 +289,13 @@ fast-ring packages (`bin/promote-channel --fast-ring`), copying `edge`'s file
 where they are behind. Naming a fast-ring package here repairs a channel that
 never got it, such as one that joined the fast ring after its last build.
 
+EFI-signed packages (`linux-omarchy` on `x86_64`, `linux-omarchy-efi-signed` on
+`aarch64`, and `systemd-boot-omarchy-signed`) refuse `workflow_dispatch`: they
+are signed automatically during a merged `push` run in `sign-efi` rather than
+from checked-in files under `release/efi-signatures/`. To recover a failed EFI
+publish, rerun the merged push (`gh run rerun <run-id> --failed`), or bump
+`pkgrel` in an approved PR if the PR build artifact expired.
+
 For a run that failed, see [When a publish fails](#when-a-publish-fails).
 
 ### Build a package without publishing
@@ -510,6 +517,7 @@ Then act on which job failed:
 
 | Failed job | Log says | Do |
 |---|---|---|
+| `sign-efi` | signer refused the build or transient network error | For a transient signer or network error, rerun `gh run rerun <run-id> --failed`. If the PR lacked a non-author maintainer approval or its `build-pr.yml` artifact expired, bump `pkgrel` in a reviewed PR |
 | `rebuild` | `Makepkg failed for <package>` | The recipe does not build. Fix it in a PR. Meanwhile publish the other packages of that merge: `gh workflow run publish.yml -f packages="<the healthy ones>"` |
 | `rebuild` | an error before the package build starts: the builder image, a mirror, the network | Not the recipe. Rerun: `gh run rerun <run-id> --failed` |
 | `publish`, step "Collect artifacts" | `no artifact from the rebuild job` | Either that package's build failed (see the `rebuild` job), or its artifact expired mid-run. For the second, rerun every job: `gh run rerun <run-id>` |
@@ -573,8 +581,10 @@ unless the author is listed in `MERGE_BY_HAND` in
 the PR targets `master`, is open, is not a draft, and changes only packages:
 files under `pkgbuilds/`, new files under `tests/`, and the lines of
 `release/owners.json` that `bin/release-owners` writes. Anything touching
-workflows, `test.yml` included, scripts, build tooling or an existing test
-needs a maintainer to merge it. The omarchy-pkgs-merge GitHub App arms it, so
+workflows, `test.yml` included, scripts, build tooling, an existing test, or
+an EFI-signed recipe (`linux-omarchy`, `linux-omarchy-efi-signed`,
+`systemd-boot-omarchy-signed`) needs a maintainer to merge it (EFI recipes
+also require a non-author maintainer approval before signing). The omarchy-pkgs-merge GitHub App arms it, so
 the merge starts `publish.yml`. Before it writes, the workflow decides again
 from the PR as it is then. A PR that stops qualifying, or moves off `master`,
 loses auto-merge.

@@ -719,14 +719,6 @@ def cmd_inspect(args: argparse.Namespace) -> None:
 
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
-_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirect())
-
-
 def _http_req(
     url: str,
     *,
@@ -734,27 +726,25 @@ def _http_req(
     headers: dict[str, str] | None = None,
     data: bytes | None = None,
     timeout: float = 60.0,
-    follow: bool = True,
-) -> tuple[int, dict[str, str], bytes]:
+) -> tuple[int, bytes]:
     hdrs = {"User-Agent": UA, **(headers or {})}
     req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
-    opener = _NO_REDIRECT_OPENER.open if not follow else urllib.request.urlopen
     try:
-        with opener(req, timeout=timeout) as resp:
-            return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.read()
     except urllib.error.HTTPError as exc:
         try:
-            return exc.code, {k.lower(): v for k, v in exc.headers.items()}, exc.read()
+            return exc.code, exc.read()
         finally:
             exc.close()
-    except urllib.error.URLError as exc:
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise VerifyError(f"{method} {url}: {exc}") from exc
 
 
 def _gh_json(path: str, token: str) -> Any:
     url = f"{GITHUB_API.rstrip('/')}/{path.lstrip('/')}"
     hdrs = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
-    status, _, body = _http_req(url, headers=hdrs, timeout=60.0)
+    status, body = _http_req(url, headers=hdrs, timeout=60.0)
     if status != 200:
         detail = body.decode("utf-8", "replace")[:300]
         raise VerifyError(f"GitHub API {path}: HTTP {status}: {detail}")
@@ -767,10 +757,10 @@ def _gh_json(path: str, token: str) -> Any:
 def _gh_is_ancestor(repo: str, token: str, base: str, head: str) -> bool:
     if base == head:
         return True
-    if subprocess.run(["git", "merge-base", "--is-ancestor", base, head], stderr=subprocess.DEVNULL, check=False).returncode == 0:
+    if subprocess.run(["git", "merge-base", "--is-ancestor", "--", base, head], stderr=subprocess.DEVNULL, check=False).returncode == 0:
         return True
     url = f"{GITHUB_API.rstrip('/')}/repos/{repo}/compare/{urllib.parse.quote(base)}...{urllib.parse.quote(head)}?per_page=1"
-    status, _, body = _http_req(
+    status, body = _http_req(
         url,
         headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
         timeout=60.0,
@@ -783,37 +773,6 @@ def _gh_is_ancestor(repo: str, token: str, base: str, head: str) -> bool:
     return json.loads(body).get("status") in ("ahead", "identical")
 
 
-def _gh_artifact_url(repo: str, artifact_id: int, token: str) -> str:
-    url = f"{GITHUB_API.rstrip('/')}/repos/{repo}/actions/artifacts/{artifact_id}/zip"
-    hdrs = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
-    status, rhdrs, body = _http_req(url, headers=hdrs, timeout=60.0, follow=False)
-    if status in (301, 302, 303, 307, 308) and "location" in rhdrs:
-        return rhdrs["location"]
-    detail = body.decode("utf-8", "replace")[:300]
-    raise VerifyError(f"artifact {artifact_id} redirect: HTTP {status}: {detail}")
-
-
-def _download_verified(url: str, dest: Path, *, expected_sha: str | None = None, expected_size: int | None = None) -> None:
-    req = urllib.request.Request(url, headers={"User-Agent": UA})
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    h, got = hashlib.sha256(), 0
-    tmp = dest.with_suffix(dest.suffix + ".tmp")
-    try:
-        with urllib.request.urlopen(req, timeout=300.0) as resp, tmp.open("wb") as out:
-            while chunk := resp.read(1024 * 1024):
-                h.update(chunk)
-                out.write(chunk)
-                got += len(chunk)
-        if expected_size is not None and got != expected_size:
-            raise VerifyError(f"{dest.name}: read {got} bytes, expected {expected_size}")
-        if expected_sha is not None and h.hexdigest() != expected_sha:
-            raise VerifyError(f"{dest.name}: sha256 {h.hexdigest()}, expected {expected_sha}")
-        os.replace(tmp, dest)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
-
-
 def _oidc_token(audience: str) -> str:
     req_url = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL", "")
     req_tok = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "")
@@ -821,7 +780,7 @@ def _oidc_token(audience: str) -> str:
         raise VerifyError("ACTIONS_ID_TOKEN_REQUEST_URL and ACTIONS_ID_TOKEN_REQUEST_TOKEN are required")
     sep = "&" if "?" in req_url else "?"
     url = f"{req_url}{sep}audience={urllib.parse.quote(audience, safe='')}"
-    status, _, body = _http_req(
+    status, body = _http_req(
         url,
         headers={"Authorization": f"Bearer {req_tok}", "Accept": "application/json"},
         timeout=30.0,
@@ -853,22 +812,9 @@ def _validate_der_sequence(der: bytes) -> None:
         raise VerifyError(f"detached signature DER length {tlv_len} != payload length {len(der)}")
 
 
-def _pkgname_from_filename(filename: str, arch: str) -> str | None:
-    if not filename or "/" in filename or "\\" in filename or filename in (".", ".."):
-        return None
-    suffix = f"-{arch}.pkg.tar.zst"
-    if not filename.endswith(suffix):
-        return None
-    stem = filename[: -len(suffix)]
-    parts = stem.rsplit("-", 2)
-    if len(parts) != 3 or not parts[0]:
-        return None
-    return parts[0]
-
-
 def _find_pr_index_artifact(
     repo: str, token: str, sha: str, pkg_dir: str, arch: str, tree: str
-) -> tuple[dict[str, Any], int, dict[str, Any]]:
+) -> tuple[int, int]:
     want_name = f"index-{pkg_dir}-{arch}-{tree}.json"
     q = urllib.parse.quote(want_name)
     arts = [
@@ -894,7 +840,6 @@ def _find_pr_index_artifact(
             continue
         head_spec = urllib.parse.quote(f"{owner}:{head_branch}")
         pulls = _gh_json(f"/repos/{repo}/pulls?state=all&head={head_spec}&per_page=100", token)
-        matched_pr = False
         for pr in pulls:
             if (pr.get("base") or {}).get("ref") != "master":
                 continue
@@ -905,32 +850,7 @@ def _find_pr_index_artifact(
             if (pr.get("head") or {}).get("sha") != head_sha:
                 continue
             if _gh_is_ancestor(repo, token, pr["merge_commit_sha"], sha):
-                matched_pr = True
-                break
-        if not matched_pr:
-            continue
-        art_id = int(art["id"])
-        status, _, raw = _http_req(_gh_artifact_url(repo, art_id, token), timeout=60.0)
-        if status != 200:
-            raise VerifyError(f"index artifact {art_id} download: HTTP {status}")
-        try:
-            data = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            raise VerifyError(f"index artifact {art_id}: invalid JSON: {exc}") from exc
-        matches = [
-            e
-            for e in (data.get("packages") or [])
-            if _pkgname_from_filename(str(e.get("file", "")), arch) == pkg_dir
-        ]
-        if len(matches) != 1:
-            raise VerifyError(f"index {want_name} lists {len(matches)} packages for {pkg_dir} ({arch}), expected 1")
-        pkg_entry = matches[0]
-        fname = str(pkg_entry.get("file", ""))
-        fsha = str(pkg_entry.get("sha256", ""))
-        fsize = int(pkg_entry.get("size", 0))
-        if _pkgname_from_filename(fname, arch) != pkg_dir or not SHA256_RE.match(fsha) or fsize <= 0:
-            raise VerifyError(f"index {want_name} has invalid package entry: {pkg_entry!r}")
-        return art, int(wrun), pkg_entry
+                return int(art["id"]), int(wrun)
     raise VerifyError(
         f"no valid merged build-pr.yml index artifact {want_name!r} found for {pkg_dir} ({arch}); "
         "re-run build-pr.yml on the PR before merging"
@@ -952,6 +872,8 @@ def cmd_sign(args: argparse.Namespace) -> None:
     token = os.environ.get("GH_TOKEN", "")
     if not token:
         raise VerifyError("GH_TOKEN is required")
+    if not HEX40_RE.match(args.sha):
+        raise VerifyError(f"invalid --sha {args.sha!r}")
     try:
         raw_targets = json.loads(args.targets_json)
     except json.JSONDecodeError as exc:
@@ -981,15 +903,14 @@ def cmd_sign(args: argparse.Namespace) -> None:
 
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
-    manifest: list[dict[str, Any]] = []
+    run_ids: dict[str, int] = {}
 
     for pkg_dir, arch, tree in targets:
-        art, run_id, pkg_entry = _find_pr_index_artifact(args.repo, token, args.sha, pkg_dir, arch, tree)
-        art_id = int(art["id"])
+        art_id, run_id = _find_pr_index_artifact(args.repo, token, args.sha, pkg_dir, arch, tree)
         # Single-use OIDC token: request a fresh token for every POST /v1/efi call.
         bearer = _oidc_token(SIGNER_AUDIENCE)
         req_body = json.dumps({"arch": arch, "artifact_id": art_id}).encode("utf-8")
-        status, _, body = _http_req(
+        status, body = _http_req(
             args.signer_url,
             method="POST",
             headers={"Authorization": f"Bearer {bearer}", "Content-Type": "application/json"},
@@ -1008,9 +929,8 @@ def cmd_sign(args: argparse.Namespace) -> None:
             raise VerifyError(f"signer returned unexpected signatures list for {pkg_dir} ({arch})")
         sig = sigs[0]
         got_pkg = sig.get("package")
-        want_pkg = pkg_entry["file"]
-        if got_pkg != want_pkg:
-            raise VerifyError(f"signer answered for package {got_pkg!r}, expected {want_pkg!r}")
+        if not isinstance(got_pkg, str) or "/" in got_pkg or not got_pkg.endswith(f"-{arch}.pkg.tar.zst"):
+            raise VerifyError(f"signer returned invalid package name {got_pkg!r} for {pkg_dir} ({arch})")
         target_path = str(sig.get("target_path", ""))
         if not EFI_SIGN_TARGETS[(pkg_dir, arch)].match(target_path):
             raise VerifyError(f"signer returned unexpected target_path {target_path!r} for {pkg_dir} ({arch})")
@@ -1032,108 +952,14 @@ def cmd_sign(args: argparse.Namespace) -> None:
             raise VerifyError(f"conflicting detached signatures for raw SHA-256 {raw_sha}")
         _atomic_write_bytes(sig_path, der)
 
+        run_ids[f"{pkg_dir}:{arch}"] = run_id
         policy = str(resp.get("policy", ""))
-        entry = {
-            "package": pkg_dir,
-            "arch": arch,
-            "tree": tree,
-            "run_id": run_id,
-            "index_artifact_id": art_id,
-            "file": want_pkg,
-            "file_sha256": pkg_entry["sha256"],
-            "file_size": int(pkg_entry["size"]),
-            "target_path": target_path,
-            "raw_sha256": raw_sha,
-            "authenticode_sha256": auth_sha,
-            "policy": policy,
-        }
-        manifest.append(entry)
         print(
             f"signed {pkg_dir} ({arch}): {target_path} raw={raw_sha[:12]} auth={auth_sha[:12]} "
             f"run={run_id} policy={policy}"
         )
 
-    _atomic_write_bytes(out_dir / "manifest.json", (json.dumps(manifest, indent=2) + "\n").encode("utf-8"))
-
-
-def cmd_fetch(args: argparse.Namespace) -> None:
-    token = os.environ.get("GH_TOKEN", "")
-    if not token:
-        raise VerifyError("GH_TOKEN is required")
-    try:
-        manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
-    except Exception as exc:
-        raise VerifyError(f"invalid manifest {args.manifest}: {exc}") from exc
-    if not isinstance(manifest, list) or not manifest:
-        raise VerifyError("manifest must be a non-empty JSON array")
-
-    out_dir = Path(args.out)
-    for entry in manifest:
-        if not isinstance(entry, dict):
-            raise VerifyError(f"invalid manifest entry: {entry!r}")
-        arch = str(entry.get("arch", ""))
-        fname = str(entry.get("file", ""))
-        fsha = str(entry.get("file_sha256", ""))
-        fsize = int(entry.get("file_size", 0))
-        run_id = int(entry.get("run_id", 0))
-        if arch not in ARCH_PE_MACHINE:
-            raise VerifyError(f"unsupported arch {arch!r} in manifest")
-        if _pkgname_from_filename(fname, arch) is None or not SHA256_RE.match(fsha) or fsize <= 0 or run_id <= 0:
-            raise VerifyError(f"invalid manifest entry: {entry!r}")
-        aname = fname.replace(":", "%3A")
-        arts = _gh_json(
-            f"/repos/{args.repo}/actions/runs/{run_id}/artifacts?name={urllib.parse.quote(aname)}&per_page=10",
-            token,
-        ).get("artifacts", [])
-        matched = [a for a in arts if a.get("name") == aname and not a.get("expired")]
-        if len(matched) != 1:
-            raise VerifyError(f"expected 1 artifact {aname!r} in run {run_id}, found {len(matched)}")
-        aid = int(matched[0]["id"])
-        dest = out_dir / arch / fname
-        _download_verified(_gh_artifact_url(args.repo, aid, token), dest, expected_sha=fsha, expected_size=fsize)
-        print(f"fetched {arch}/{fname} (run={run_id}, sha256={fsha[:12]})")
-
-
-def cmd_unpack_attached(args: argparse.Namespace) -> None:
-    out_dir = Path(args.out).resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
-    seen: set[str] = set()
-    extracted = 0
-    with tarfile.open(args.archive, "r:") as tf:
-        for m in tf:
-            norm = m.name.removeprefix("./")
-            if m.isdir():
-                if norm in ("", *ARCH_PE_MACHINE):
-                    continue
-                raise VerifyError(f"unexpected directory in attached archive: {m.name!r}")
-            if not m.isreg():
-                raise VerifyError(f"non-regular entry in attached archive: {m.name!r}")
-            parts = norm.split("/")
-            if len(parts) != 2 or parts[0] not in ARCH_PE_MACHINE or _pkgname_from_filename(parts[1], parts[0]) is None:
-                raise VerifyError(f"unexpected entry path in attached archive: {m.name!r}")
-            if norm in seen:
-                raise VerifyError(f"duplicate entry in attached archive: {norm!r}")
-            seen.add(norm)
-            dest = (out_dir / parts[0] / parts[1]).resolve()
-            if dest.parent.parent != out_dir:
-                raise VerifyError(f"path escape in attached archive: {m.name!r}")
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            src = tf.extractfile(m)
-            if src is None:
-                raise VerifyError(f"cannot read entry in attached archive: {m.name!r}")
-            tmp = dest.with_suffix(dest.suffix + ".tmp")
-            try:
-                with src, tmp.open("wb") as out_f:
-                    while chunk := src.read(1024 * 1024):
-                        out_f.write(chunk)
-                os.replace(tmp, dest)
-            except BaseException:
-                tmp.unlink(missing_ok=True)
-                raise
-            extracted += 1
-    if extracted == 0:
-        raise VerifyError("attached archive contained no packages")
-
+    _atomic_write_bytes(out_dir / "run-ids.json", (json.dumps(run_ids, indent=2) + "\n").encode("utf-8"))
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Attach and verify detached EFI signatures in Arch packages.")
@@ -1190,19 +1016,8 @@ def main(argv: list[str] | None = None) -> int:
     p_sign.add_argument("--sha", required=True, help="Merged commit SHA on master")
     p_sign.add_argument("--targets-json", required=True, help="JSON array of {package, arch, tree} targets")
     p_sign.add_argument("--timeout", type=float, default=300.0, help="HTTP timeout per request in seconds")
-    p_sign.add_argument("--out", required=True, help="Output directory for <sha256>.sig and manifest.json")
+    p_sign.add_argument("--out", required=True, help="Output directory for <sha256>.sig and run-ids.json")
     p_sign.set_defaults(func=cmd_sign)
-
-    p_fetch = sub.add_parser("fetch", help="Download raw unsigned EFI packages listed in a signing manifest")
-    p_fetch.add_argument("--repo", required=True, help="GitHub repository (owner/name)")
-    p_fetch.add_argument("--manifest", required=True, help="Path to manifest.json produced by sign")
-    p_fetch.add_argument("--out", required=True, help="Output directory (<out>/<arch>/<file>)")
-    p_fetch.set_defaults(func=cmd_fetch)
-
-    p_unpack = sub.add_parser("unpack-attached", help="Safely unpack efi-attached.tar (regular package files only)")
-    p_unpack.add_argument("archive", help="Path to efi-attached.tar")
-    p_unpack.add_argument("out", help="Output directory")
-    p_unpack.set_defaults(func=cmd_unpack_attached)
 
     args = parser.parse_args(argv)
     try:

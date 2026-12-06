@@ -3,8 +3,9 @@
 
 from __future__ import annotations
 
-import gzip
 import base64
+import contextlib
+import gzip
 import hashlib
 import http.server
 import importlib.machinery
@@ -994,7 +995,7 @@ class EfiSignPkgTest(unittest.TestCase):
     def test_publish_workflow_efi_sign_step_handles_single_and_combined_runs(self) -> None:
         wf = yaml.safe_load((ROOT / ".github" / "workflows" / "publish.yml").read_text())
         steps = wf["jobs"]["publish"]["steps"]
-        step = next(s for s in steps if s.get("name") == "Install verified EFI packages")
+        step = next(s for s in steps if s.get("name") == "Attach and verify EFI signatures")
         self.assertEqual(
             step["if"].strip(),
             "contains(fromJSON(needs.changes.outputs.matrix).include.*.package, 'linux-omarchy') "
@@ -1020,68 +1021,32 @@ class EfiSignPkgTest(unittest.TestCase):
             sig_kernel: bool = False,
             sig_boot: bool = False,
             event_name: str = "push",
-            tamper_digest: bool = False,
         ) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
             wd = self.tmp / f"wf_{case_name}"
             (wd / "bin").mkdir(parents=True)
             (wd / "release" / "efi-ca").mkdir(parents=True)
+            sig_dir = wd / "efi-signatures"
+            sig_dir.mkdir(parents=True)
             (wd / "build-output" / "edge" / "x86_64").mkdir(parents=True)
             (wd / "stubbin").mkdir(parents=True)
-            sig_dir = wd / "sigs"
-            sig_dir.mkdir()
-            verified_dir = wd / "efi-verified"
-            verified_dir.mkdir()
-            attached_root = wd / "attached-stage"
-            (attached_root / "x86_64").mkdir(parents=True)
 
             (wd / "bin" / "efi-sign-pkg").symlink_to(TOOL)
             shutil.copy2(self.root_crt, wd / "release" / "efi-ca" / "root.pem")
+            if sig_kernel:
+                (sig_dir / f"{sha256_hex(pe_k)}.sig").write_bytes(sig_k)
+            if sig_boot:
+                (sig_dir / f"{sha256_hex(pe_b)}.sig").write_bytes(sig_b)
 
             raw_dir = wd / "raw"
             raw_dir.mkdir()
-            verified_entries = []
             if write_kernel:
                 k_dst = wd / "build-output" / "edge" / "x86_64" / k_name
                 write_pkg(k_dst, pe_k)
                 shutil.copy2(k_dst, raw_dir / k_name)
-                if sig_kernel:
-                    (sig_dir / f"{sha256_hex(pe_k)}.sig").write_bytes(sig_k)
-                    signed_k = attached_root / "x86_64" / k_name
-                    r = self.run_tool("attach", "--sig-dir", str(sig_dir), "--cert", str(self.root_crt), str(k_dst), str(signed_k))
-                    self.assertEqual(r.returncode, 0, r.stderr)
-                    b = signed_k.read_bytes()
-                    verified_entries.append({
-                        "package": "linux-omarchy",
-                        "arch": "x86_64",
-                        "file": k_name,
-                        "raw_sha256": sha256_hex(pe_k),
-                        "signed_sha256": ("0" * 64) if tamper_digest else sha256_hex(b),
-                        "signed_size": len(b),
-                    })
             if write_boot:
                 b_dst = wd / "build-output" / "edge" / "x86_64" / b_name
                 write_systemd_boot_pkg(b_dst, pe_b)
                 shutil.copy2(b_dst, raw_dir / b_name)
-                if sig_boot:
-                    (sig_dir / f"{sha256_hex(pe_b)}.sig").write_bytes(sig_b)
-                    signed_b = attached_root / "x86_64" / b_name
-                    r = self.run_tool("attach", "--sig-dir", str(sig_dir), "--cert", str(self.root_crt), str(b_dst), str(signed_b))
-                    self.assertEqual(r.returncode, 0, r.stderr)
-                    b = signed_b.read_bytes()
-                    verified_entries.append({
-                        "package": "systemd-boot-omarchy-signed",
-                        "arch": "x86_64",
-                        "file": b_name,
-                        "raw_sha256": sha256_hex(pe_b),
-                        "signed_sha256": ("0" * 64) if tamper_digest else sha256_hex(b),
-                        "signed_size": len(b),
-                    })
-            if verified_entries:
-                with tarfile.open(verified_dir / "efi-attached.tar", "w") as tf:
-                    for item in verified_entries:
-                        rel = f"{item['arch']}/{item['file']}"
-                        tf.add(attached_root / rel, arcname=rel)
-                (verified_dir / "efi-verified.json").write_text(json.dumps(verified_entries))
 
             if isinstance(sources, str):
                 (wd / "sources.jsonl").write_text(sources)
@@ -1101,7 +1066,7 @@ class EfiSignPkgTest(unittest.TestCase):
             env["GITHUB_RUN_ID"] = "12345"
             env["GITHUB_EVENT_NAME"] = event_name
             env["OMARCHY_PUBLISH_PREFIX"] = ""
-            env["EFI_VERIFIED_DIR"] = str(verified_dir)
+            env["EFI_SIG_DIR"] = str(sig_dir)
             res = subprocess.run(["bash", "-c", script], cwd=wd, env=env, text=True, capture_output=True)
             return res, wd, raw_dir
 
@@ -1273,7 +1238,6 @@ class EfiSignPkgTest(unittest.TestCase):
         env["GITHUB_RUN_ID"] = "12345"
         env["GITHUB_EVENT_NAME"] = "push"
         env["OMARCHY_PUBLISH_PREFIX"] = ""
-        env["EFI_VERIFIED_DIR"] = str(wd / "efi-verified")
         res_m = subprocess.run(["bash", "-c", script], cwd=wd, env=env, text=True, capture_output=True)
         self.assertNotEqual(res_m.returncode, 0)
         rec = json.loads((wd / "publish-record.json").read_text())
@@ -1303,7 +1267,7 @@ class EfiSignPkgTest(unittest.TestCase):
         self.assertEqual(res_sib.returncode, 0, res_sib.stderr + res_sib.stdout)
         self.assertFalse((wd / "stub_sudo.log").exists())
 
-        # 11. workflow_dispatch with a staged unsigned EFI package fails closed
+        # 11. workflow_dispatch refuses to publish EFI packages
         res_wd, wd_wd, raw_wd = run_step(
             "workflow_dispatch_refused",
             [m_k],
@@ -1315,19 +1279,6 @@ class EfiSignPkgTest(unittest.TestCase):
         self.assertNotEqual(res_wd.returncode, 0)
         self.assertIn("merged PR push", res_wd.stdout + res_wd.stderr)
         self.assertEqual((raw_wd / k_name).read_bytes(), (wd_wd / "build-output/edge/x86_64" / k_name).read_bytes())
-
-        # 12. Digest mismatch between efi-verified.json and efi-attached.tar fails closed
-        res_td, wd_td, raw_td = run_step(
-            "tampered_digest_refused",
-            [m_k],
-            [{"package": "linux-omarchy", "arch": "x86_64", "source": "pr-artifact"}],
-            write_kernel=True,
-            sig_kernel=True,
-            tamper_digest=True,
-        )
-        self.assertNotEqual(res_td.returncode, 0)
-        self.assertIn("digest mismatch", res_td.stdout + res_td.stderr)
-        self.assertEqual((raw_td / k_name).read_bytes(), (wd_td / "build-output/edge/x86_64" / k_name).read_bytes())
 
     def test_aarch64_attach_verify_find_targets_and_cross_arch_rejection(self) -> None:
         pe_aa64_boot = build_minimal_pe64(b"\x1f\x20\x03\xd5" * 192, machine=0xAA64)
@@ -1459,7 +1410,7 @@ class EfiSignPkgTest(unittest.TestCase):
     def test_publish_workflow_efi_sign_step_handles_aarch64_efi_packages(self) -> None:
         wf = yaml.safe_load((ROOT / ".github" / "workflows" / "publish.yml").read_text())
         steps = wf["jobs"]["publish"]["steps"]
-        step = next(s for s in steps if s.get("name") == "Install verified EFI packages")
+        step = next(s for s in steps if s.get("name") == "Attach and verify EFI signatures")
         step_if = step.get("if", "")
         if_pkgs = set(
             re.findall(
@@ -1503,47 +1454,31 @@ class EfiSignPkgTest(unittest.TestCase):
             wd = self.tmp / f"wfaa_{case_name}"
             (wd / "bin").mkdir(parents=True)
             (wd / "release" / "efi-ca").mkdir(parents=True)
+            sig_dir = wd / "efi-signatures"
+            sig_dir.mkdir(parents=True)
             (wd / "build-output" / "edge" / "x86_64").mkdir(parents=True)
             (wd / "build-output" / "edge" / "aarch64").mkdir(parents=True)
             (wd / "stubbin").mkdir(parents=True)
-            sig_dir = wd / "sigs"
-            sig_dir.mkdir()
-            verified_dir = wd / "efi-verified"
-            verified_dir.mkdir()
-            attached_root = wd / "attached-stage"
-            (attached_root / "x86_64").mkdir(parents=True)
-            (attached_root / "aarch64").mkdir(parents=True)
 
             (wd / "bin" / "efi-sign-pkg").symlink_to(TOOL)
             shutil.copy2(self.root_crt, wd / "release" / "efi-ca" / "root.pem")
+            if sig_x:
+                (sig_dir / f"{sha256_hex(pe_x64)}.sig").write_bytes(sig_x64)
+            if sig_a:
+                (sig_dir / f"{sha256_hex(pe_aa64)}.sig").write_bytes(sig_aa64)
+            if sig_ak:
+                (sig_dir / f"{sha256_hex(pe_aa64_kern)}.sig").write_bytes(sig_aa64_kern)
 
             raw_dir = wd / "raw"
             raw_dir.mkdir()
-            verified_entries = []
-            def stage(pkg_name: str, arch: str, fname: str, dst: Path, pe: bytes, sig: bytes, ok: bool) -> None:
-                shutil.copy2(dst, raw_dir / fname)
-                if ok:
-                    (sig_dir / f"{sha256_hex(pe)}.sig").write_bytes(sig)
-                    out_p = attached_root / arch / fname
-                    r = self.run_tool("attach", "--sig-dir", str(sig_dir), "--cert", str(self.root_crt), str(dst), str(out_p))
-                    self.assertEqual(r.returncode, 0, r.stderr)
-                    b = out_p.read_bytes()
-                    verified_entries.append({
-                        "package": pkg_name,
-                        "arch": arch,
-                        "file": fname,
-                        "raw_sha256": sha256_hex(pe),
-                        "signed_sha256": sha256_hex(b),
-                        "signed_size": len(b),
-                    })
             if write_x64:
                 dst = wd / "build-output" / "edge" / "x86_64" / b_x64
                 write_systemd_boot_pkg(dst, pe_x64, arch="x86_64")
-                stage("systemd-boot-omarchy-signed", "x86_64", b_x64, dst, pe_x64, sig_x64, sig_x)
+                shutil.copy2(dst, raw_dir / b_x64)
             if write_aa64:
                 dst = wd / "build-output" / "edge" / "aarch64" / b_aa64
                 write_systemd_boot_pkg(dst, pe_aa64, arch="aarch64")
-                stage("systemd-boot-omarchy-signed", "aarch64", b_aa64, dst, pe_aa64, sig_aa64, sig_a)
+                shutil.copy2(dst, raw_dir / b_aa64)
             if write_aa64_raw_kernel:
                 dst = wd / "build-output" / "edge" / "aarch64" / k_aa64_raw
                 write_pkg(dst, pe_aa64, arch="aarch64")
@@ -1560,13 +1495,7 @@ class EfiSignPkgTest(unittest.TestCase):
                     target_path="usr/lib/modules/7.3.6-28-omarchy/vmlinuz.efi.signed",
                     include_sibling=False,
                 )
-                stage("linux-omarchy-efi-signed", "aarch64", k_aa64_signed, dst, pe_aa64_kern, sig_aa64_kern, sig_ak)
-            if verified_entries:
-                with tarfile.open(verified_dir / "efi-attached.tar", "w") as tf:
-                    for item in verified_entries:
-                        rel = f"{item['arch']}/{item['file']}"
-                        tf.add(attached_root / rel, arcname=rel)
-                (verified_dir / "efi-verified.json").write_text(json.dumps(verified_entries))
+                shutil.copy2(dst, raw_dir / k_aa64_signed)
 
             (wd / "sources.jsonl").write_text("".join(json.dumps(s) + "\n" for s in sources))
             (wd / "matrix.json").write_text(json.dumps({"include": matrix_include}))
@@ -1583,7 +1512,7 @@ class EfiSignPkgTest(unittest.TestCase):
             env["GITHUB_RUN_ID"] = "12345"
             env["GITHUB_EVENT_NAME"] = "push"
             env["OMARCHY_PUBLISH_PREFIX"] = ""
-            env["EFI_VERIFIED_DIR"] = str(verified_dir)
+            env["EFI_SIG_DIR"] = str(sig_dir)
             res = subprocess.run(["bash", "-c", script], cwd=wd, env=env, text=True, capture_output=True)
             return res, wd, raw_dir
 
@@ -1803,14 +1732,27 @@ class EfiSignPkgTest(unittest.TestCase):
         curl_stub = stubs / "curl"
         curl_stub.write_text(
             f"#!/bin/bash\n"
-            f'out=""\n'
+            f'out=""; url="${{@: -1}}"\n'
             f'for ((i=1; i<=$#; i++)); do\n'
             f'  if [[ "${{!i}}" == "-o" ]]; then j=$((i+1)); out="${{!j}}"; fi\n'
             f'done\n'
             f'if [[ -n "$out" ]]; then\n'
             f'  cp {str(art_zip)!r} "$out"\n'
+            f'elif [[ "$url" == *"/actions/runs/7002" ]]; then\n'
+            f'  printf \'{{"status":"completed","conclusion":"cancelled","event":"pull_request"}}\'\n'
+            f'elif [[ "$url" == *"/actions/runs/7001/artifacts"* ]]; then\n'
+            f'  if [[ "${{MISSING_INDEX:-0}}" == "1" ]]; then\n'
+            f'    printf \'{{"artifacts":[]}}\'\n'
+            f'  else\n'
+            f'    idx="${{url#*name=}}"; idx="${{idx%%&*}}"\n'
+            f'    printf \'{{"artifacts":[{{"name":"%s","expired":false}}]}}\' "$idx"\n'
+            f'  fi\n'
+            f'elif [[ "$url" == *"/actions/runs/7001" ]]; then\n'
+            f'  printf \'{{"status":"completed","conclusion":"success","event":"pull_request","path":".github/workflows/build-pr.yml"}}\'\n'
+            f'elif [[ "${{ONLY_CANCELLED:-0}}" == "1" ]]; then\n'
+            f'  printf \'{{"artifacts":[{{"expired":false,"created_at":"2026-12-05T01:00:00Z","archive_download_url":"https://example.invalid/cancelled.zip","workflow_run":{{"id":7002,"head_sha":"%s"}}}}]}}\' "$PR_HEAD_SHA"\n'
             f'else\n'
-            f'  printf \'{{"artifacts":[{{"expired":false,"created_at":"2026-12-05T00:00:00Z","archive_download_url":"https://example.invalid/artifact.zip","workflow_run":{{"head_sha":"%s"}}}}]}}\' "$PR_HEAD_SHA"\n'
+            f'  printf \'{{"artifacts":[{{"expired":false,"created_at":"2026-12-05T00:00:00Z","archive_download_url":"https://example.invalid/artifact.zip","workflow_run":{{"id":7001,"head_sha":"%s"}}}},{{"expired":false,"created_at":"2026-12-05T01:00:00Z","archive_download_url":"https://example.invalid/cancelled.zip","workflow_run":{{"id":7002,"head_sha":"%s"}}}}]}}\' "$PR_HEAD_SHA" "$PR_HEAD_SHA"\n'
             f'fi\n'
         )
         curl_stub.chmod(0o755)
@@ -1857,14 +1799,47 @@ class EfiSignPkgTest(unittest.TestCase):
                 summary,
             )
 
+        # A cancelled run on the same $head must NOT be reused for an EFI target.
+        gh_out_c = self.tmp / "gh-out-cancelled"
+        gh_sum_c = self.tmp / "gh-sum-cancelled"
+        gh_out_c.write_text("")
+        gh_sum_c.write_text("")
+        env_c = {
+            **os.environ,
+            "PATH": f"{stubs}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+            "GITHUB_EVENT_NAME": "pull_request",
+            "GITHUB_REPOSITORY": "omacom/omarchy-pkgs",
+            "GITHUB_RUN_ID": "9999",
+            "GITHUB_OUTPUT": str(gh_out_c),
+            "GITHUB_STEP_SUMMARY": str(gh_sum_c),
+            "GH_TOKEN": "test-token",
+            "INPUT_PACKAGES": "",
+            "PR_NUMBER": "4803",
+            "PR_BASE_SHA": base_sha,
+            "PR_HEAD_SHA": head_signed,
+            "ONLY_CANCELLED": "1",
+        }
+        res_c = subprocess.run(["bash", "-c", list_script], cwd=repo, env=env_c, text=True, capture_output=True)
+        self.assertEqual(res_c.returncode, 0, f"stderr:\n{res_c.stderr}\nstdout:\n{res_c.stdout}")
+        self.assertNotIn("Reused existing build artifacts", gh_sum_c.read_text())
+        self.assertIn("planned=1", gh_out_c.read_text())
+
+        # A succeeded run on $head that lacks its index artifact must NOT be reused.
+        gh_out_mi = self.tmp / "gh-out-missing-index"
+        gh_sum_mi = self.tmp / "gh-sum-missing-index"
+        gh_out_mi.write_text("")
+        gh_sum_mi.write_text("")
+        env_mi = {**env_c, "GITHUB_OUTPUT": str(gh_out_mi), "GITHUB_STEP_SUMMARY": str(gh_sum_mi), "ONLY_CANCELLED": "0", "MISSING_INDEX": "1"}
+        res_mi = subprocess.run(["bash", "-c", list_script], cwd=repo, env=env_mi, text=True, capture_output=True)
+        self.assertEqual(res_mi.returncode, 0, f"stderr:\n{res_mi.stderr}\nstdout:\n{res_mi.stdout}")
+        self.assertNotIn("Reused existing build artifacts", gh_sum_mi.read_text())
+        self.assertIn("planned=1", gh_out_mi.read_text())
 
     def test_publish_workflow_efi_jobs_and_separation_of_duties(self) -> None:
         wf = yaml.safe_load((ROOT / ".github" / "workflows" / "publish.yml").read_text())
         jobs = wf["jobs"]
 
         sign_job = jobs["sign-efi"]
-        attach_job = jobs["attach-efi"]
-        verify_job = jobs["verify-efi"]
         pub_job = jobs["publish"]
         res_job = jobs["result"]
         db_job = jobs["database"]
@@ -1874,6 +1849,7 @@ class EfiSignPkgTest(unittest.TestCase):
         self.assertEqual(sign_job["permissions"]["id-token"], "write")
         self.assertIn("github.event_name == 'push'", sign_job["if"])
         self.assertIn("needs.changes.outputs.efi_count != '0'", sign_job["if"])
+        self.assertNotIn("cancelled()", sign_job["if"])
         sign_yaml = yaml.safe_dump(sign_job)
         self.assertNotIn("secrets.", sign_yaml)
         self.assertNotIn("sbsigntool", sign_yaml)
@@ -1882,182 +1858,160 @@ class EfiSignPkgTest(unittest.TestCase):
         self.assertIs(ts["with"]["use-cache"], False)
         self.assertEqual(len(ts["with"]["sha256sum"]), 64)
 
-        # attach-efi and verify-efi are separate unprivileged jobs with no env/OIDC/secrets
-        for j in (attach_job, verify_job):
-            self.assertNotIn("environment", j)
-            self.assertNotIn("id-token", j.get("permissions", {}))
-            self.assertNotIn("secrets.", yaml.safe_dump(j))
-        self.assertIn("sign-efi", attach_job["needs"])
-        self.assertIn("attach-efi", verify_job["needs"])
-        self.assertIn("bin/efi-sign-pkg attach", yaml.safe_dump(attach_job))
-        self.assertIn("efi-attached.tar", yaml.safe_dump(attach_job))
-        self.assertIn("bin/efi-sign-pkg verify", yaml.safe_dump(verify_job))
+        # publish, database, and result gate on sign-efi
+        self.assertIn("sign-efi", pub_job["needs"])
+        self.assertIn("needs.sign-efi.result == 'success'", pub_job["if"])
+        self.assertIn("needs.sign-efi.result == 'skipped'", pub_job["if"])
+        self.assertIn("sign-efi", db_job["needs"])
+        self.assertIn("needs.sign-efi.result == 'success'", db_job["if"])
+        self.assertIn("sign-efi", res_job["needs"])
+        self.assertIn("SIGN_EFI_RESULT", yaml.safe_dump(res_job))
 
-        # sign-efi, attach-efi, and verify-efi must NOT use !cancelled() (preserves implicit success())
-        for j in (sign_job, attach_job, verify_job):
-            self.assertNotIn("cancelled()", j["if"])
-        self.assertIn("bin/efi-sign-pkg unpack-attached", yaml.safe_dump(verify_job))
-        self.assertIn("bin/efi-sign-pkg unpack-attached", yaml.safe_dump(pub_job))
+        # Collect artifacts pins EFI downloads to run-ids.json from sign-efi
+        collect_step = next(st for st in pub_job["steps"] if st.get("name") == "Collect artifacts")
+        self.assertIn("run-ids.json", collect_step["run"])
 
-        # publish, database, and result gate on all 3 EFI jobs
-        for efi_j in ("sign-efi", "attach-efi", "verify-efi"):
-            self.assertIn(efi_j, pub_job["needs"])
-            self.assertIn(f"needs.{efi_j}.result == 'success'", pub_job["if"])
-            self.assertIn(efi_j, db_job["needs"])
-            self.assertIn(f"needs.{efi_j}.result == 'success'", db_job["if"])
-            self.assertIn(efi_j, res_job["needs"])
-        self.assertIn("publish", res_job["needs"])
-        self.assertNotIn("release/efi-signatures", yaml.safe_dump(pub_job))
-        collect = next(st for st in pub_job["steps"] if st.get("name") == "Collect artifacts")
-        self.assertIn("efi-verified.json", collect["run"])
-        self.assertIn("/actions/runs/$efi_run_id/artifacts", collect["run"])
+        # build-pr.yml Upload each package must not be continue-on-error and EFI reuse pins PR_HEAD_SHA
+        bpr = yaml.safe_load((ROOT / ".github" / "workflows" / "build-pr.yml").read_text())
+        build_steps = bpr["jobs"]["build"]["steps"]
+        upload_each = next(st for st in build_steps if st.get("name") == "Upload each package")
+        self.assertFalse(upload_each.get("continue-on-error", False))
+        changes_runs = "\n".join(st.get("run", "") for st in bpr["jobs"]["changes"]["steps"])
+        self.assertIn('(.workflow_run.head_sha // "") == $head', changes_runs)
 
-    def test_sign_and_fetch_subcommands_roundtrip_and_refusals(self) -> None:
+    def test_sign_subcommand_http_roundtrip_and_refusals(self) -> None:
         loader = importlib.machinery.SourceFileLoader("efi_sign_pkg_mod", str(TOOL))
-        spec = importlib.util.spec_from_loader("efi_sign_pkg_mod", loader)
+        spec = importlib.util.spec_from_loader(loader.name, loader)
         assert spec is not None
         mod = importlib.util.module_from_spec(spec)
         loader.exec_module(mod)
 
         pe_x64 = build_minimal_pe64(b"\x90" * 512, machine=0x8664)
         pe_aa64 = build_minimal_pe64(b"\x1f\x20\x03\xd5" * 192, machine=0xAA64)
-        sig_x64 = sign_detached(pe_x64, self.boot_key, self.boot_crt, self.tmp, tag="srv_x64")
-        sig_aa64 = sign_detached(pe_aa64, self.boot_key, self.boot_crt, self.tmp, tag="srv_aa64")
-
-        k_pkg = self.tmp / "linux-omarchy-1:7.3.6-11-x86_64.pkg.tar.zst"
-        b_pkg = self.tmp / "systemd-boot-omarchy-signed-262.2-1-aarch64.pkg.tar.zst"
-        write_pkg(k_pkg, pe_x64)
-        write_systemd_boot_pkg(b_pkg, pe_aa64, arch="aarch64")
-        k_bytes, b_bytes = k_pkg.read_bytes(), b_pkg.read_bytes()
+        sig_x64 = sign_detached(pe_x64, self.boot_key, self.boot_crt, self.tmp, tag="sign_x64")
+        sig_aa64 = sign_detached(pe_aa64, self.boot_key, self.boot_crt, self.tmp, tag="sign_aa64")
 
         tree_k = "a" * 40
         tree_b = "b" * 40
         merge_sha = "c" * 40
-        pr_head_k = "1" * 40
-        pr_head_b = "2" * 40
+        head_k = "1" * 40
+        head_b = "2" * 40
+        k_name = "linux-omarchy-1:7.3.6-11-x86_64.pkg.tar.zst"
+        b_name = "systemd-boot-omarchy-signed-262.2-2-aarch64.pkg.tar.zst"
 
         oidc_calls: list[str] = []
         signer_calls: list[tuple[str, dict]] = []
-        signer_override: dict[str, tuple[int, bytes]] = {}
-        fetch_tamper = {"enabled": False}
+        signer_override: dict[str, tuple[int, dict[str, str], bytes] | None] = {"resp": None}
 
-        idx_k = json.dumps({
-            "packages": [{"file": k_pkg.name, "sha256": sha256_hex(k_bytes), "size": len(k_bytes)}]
-        }).encode()
-        idx_b = json.dumps({
-            "packages": [{"file": b_pkg.name, "sha256": sha256_hex(b_bytes), "size": len(b_bytes)}]
-        }).encode()
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: object) -> None:
+                pass
 
-        def dispatch(method: str, path: str, headers, body: bytes):
-            parsed = urllib.parse.urlparse(path)
-            qs = urllib.parse.parse_qs(parsed.query)
-            if parsed.path == "/oidc":
-                aud = (qs.get("audience") or [""])[0]
-                oidc_calls.append(aud)
-                return 200, {"Content-Type": "application/json"}, json.dumps({"value": f"tok-{len(oidc_calls)}"}).encode()
-            if parsed.path == "/v1/efi" and method == "POST":
-                req = json.loads(body)
-                auth = headers.get("Authorization", "")
-                signer_calls.append((auth, req))
-                if "resp" in signer_override:
-                    return signer_override["resp"]
-                if req["artifact_id"] == 101:
-                    return 200, {"Content-Type": "application/json"}, json.dumps({
+            def send_bytes(self, code: int, body: bytes, hdrs: dict[str, str] | None = None) -> None:
+                self.send_response(code)
+                for k, v in (hdrs or {}).items():
+                    self.send_header(k, v)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self) -> None:
+                u = urllib.parse.urlsplit(self.path)
+                qs = urllib.parse.parse_qs(u.query)
+                if u.path == "/oidc":
+                    aud = qs.get("audience", [""])[0]
+                    oidc_calls.append(aud)
+                    self.send_bytes(200, json.dumps({"value": f"tok-{len(oidc_calls)}"}).encode())
+                    return
+                if u.path == "/repos/omacom/omarchy-pkgs/actions/artifacts":
+                    name = qs.get("name", [""])[0]
+                    if name == f"index-linux-omarchy-x86_64-{tree_k}.json":
+                        arts = [
+                            {"id": 999, "name": name, "expired": False, "created_at": "2026-12-06T03:00:00Z", "workflow_run": {"id": 5999}},
+                            {"id": 101, "name": name, "expired": False, "created_at": "2026-12-06T02:00:00Z", "workflow_run": {"id": 5001}},
+                        ]
+                    elif name == f"index-systemd-boot-omarchy-signed-aarch64-{tree_b}.json":
+                        arts = [{"id": 202, "name": name, "expired": False, "created_at": "2026-12-06T02:05:00Z", "workflow_run": {"id": 5002}}]
+                    else:
+                        arts = []
+                    self.send_bytes(200, json.dumps({"artifacts": arts}).encode())
+                    return
+                if u.path == "/repos/omacom/omarchy-pkgs/actions/runs/5999":
+                    self.send_bytes(200, json.dumps({
+                        "status": "completed", "conclusion": "failure", "path": ".github/workflows/build-pr.yml", "event": "pull_request",
+                        "head_sha": head_k, "head_branch": "k-pr", "head_repository": {"id": 77, "owner": {"login": "omacom"}},
+                    }).encode())
+                    return
+                if u.path == "/repos/omacom/omarchy-pkgs/actions/runs/5001":
+                    self.send_bytes(200, json.dumps({
+                        "status": "completed", "conclusion": "success", "path": ".github/workflows/build-pr.yml", "event": "pull_request",
+                        "head_sha": head_k, "head_branch": "k-pr", "head_repository": {"id": 77, "owner": {"login": "omacom"}},
+                    }).encode())
+                    return
+                if u.path == "/repos/omacom/omarchy-pkgs/actions/runs/5002":
+                    self.send_bytes(200, json.dumps({
+                        "status": "completed", "conclusion": "success", "path": ".github/workflows/build-pr.yml", "event": "pull_request",
+                        "head_sha": head_b, "head_branch": "b-pr", "head_repository": {"id": 77, "owner": {"login": "omacom"}},
+                    }).encode())
+                    return
+                if u.path == "/repos/omacom/omarchy-pkgs/pulls":
+                    h = qs.get("head", [""])[0]
+                    if h == "omacom:k-pr":
+                        pulls = [{"base": {"ref": "master"}, "merged_at": "2026-12-06T02:10:00Z", "merge_commit_sha": merge_sha, "head": {"sha": head_k, "repo": {"id": 77}}}]
+                    elif h == "omacom:b-pr":
+                        pulls = [{"base": {"ref": "master"}, "merged_at": "2026-12-06T02:11:00Z", "merge_commit_sha": merge_sha, "head": {"sha": head_b, "repo": {"id": 77}}}]
+                    else:
+                        pulls = []
+                    self.send_bytes(200, json.dumps(pulls).encode())
+                    return
+                self.send_bytes(404, b"not found")
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length))
+                signer_calls.append((self.headers.get("Authorization", ""), body))
+                if signer_override["resp"] is not None:
+                    code, hdrs, raw = signer_override["resp"]
+                    self.send_bytes(code, raw, hdrs)
+                    return
+                if body["artifact_id"] == 101:
+                    resp = {
                         "policy": "2026-12-06.2",
                         "signatures": [{
-                            "package": k_pkg.name,
+                            "package": k_name,
                             "target_path": "usr/lib/modules/7.3.6-11-omarchy/vmlinuz",
                             "raw_sha256": sha256_hex(pe_x64),
                             "authenticode_sha256": "e" * 64,
                             "signature": base64.b64encode(sig_x64).decode("ascii"),
                         }],
-                    }).encode()
-                if req["artifact_id"] == 202:
-                    return 200, {"Content-Type": "application/json"}, json.dumps({
+                    }
+                elif body["artifact_id"] == 202:
+                    resp = {
                         "policy": "2026-12-06.2",
                         "signatures": [{
-                            "package": b_pkg.name,
+                            "package": b_name,
                             "target_path": "usr/lib/systemd/boot/efi/systemd-bootaa64.efi.signed",
                             "raw_sha256": sha256_hex(pe_aa64),
                             "authenticode_sha256": "f" * 64,
                             "signature": base64.b64encode(sig_aa64).decode("ascii"),
                         }],
-                    }).encode()
-                return 422, {}, b"unexpected artifact_id"
-            if parsed.path == "/repos/omacom/omarchy-pkgs/actions/artifacts":
-                name = (qs.get("name") or [""])[0]
-                if name == f"index-linux-omarchy-x86_64-{tree_k}.json":
-                    return 200, {}, json.dumps({"artifacts": [
-                        {"id": 999, "name": name, "expired": False, "created_at": "2026-12-06T03:00:00Z", "workflow_run": {"id": 9001}},
-                        {"id": 997, "name": name, "expired": False, "created_at": "2026-12-06T02:45:00Z", "workflow_run": {"id": 9002}},
-                        {"id": 998, "name": name, "expired": True, "created_at": "2026-12-06T02:30:00Z", "workflow_run": {"id": 5001}},
-                        {"id": 101, "name": name, "expired": False, "created_at": "2026-12-06T02:00:00Z", "workflow_run": {"id": 5001}},
-                    ]}).encode()
-                if name == f"index-systemd-boot-omarchy-signed-aarch64-{tree_b}.json":
-                    return 200, {}, json.dumps({"artifacts": [
-                        {"id": 202, "name": name, "expired": False, "created_at": "2026-12-06T02:05:00Z", "workflow_run": {"id": 5002}},
-                    ]}).encode()
-                return 200, {}, json.dumps({"artifacts": []}).encode()
-            if parsed.path == "/repos/omacom/omarchy-pkgs/actions/runs/9001":
-                return 200, {}, json.dumps({"status": "completed", "path": ".github/workflows/publish.yml", "event": "push", "head_sha": merge_sha, "head_branch": "master", "head_repository": {"id": 1043833332, "owner": {"login": "omacom"}}}).encode()
-            if parsed.path == "/repos/omacom/omarchy-pkgs/actions/runs/9002":
-                return 200, {}, json.dumps({"status": "completed", "conclusion": "failure", "path": ".github/workflows/build-pr.yml", "event": "pull_request", "head_sha": pr_head_k, "head_branch": "kernel-bump", "head_repository": {"id": 1043833332, "owner": {"login": "omacom"}}}).encode()
-            if parsed.path == "/repos/omacom/omarchy-pkgs/actions/runs/5001":
-                return 200, {}, json.dumps({"status": "completed", "conclusion": "success", "path": ".github/workflows/build-pr.yml", "event": "pull_request", "head_sha": pr_head_k, "head_branch": "kernel-bump", "head_repository": {"id": 1043833332, "owner": {"login": "omacom"}}}).encode()
-            if parsed.path == "/repos/omacom/omarchy-pkgs/actions/runs/5002":
-                return 200, {}, json.dumps({"status": "completed", "conclusion": "success", "path": ".github/workflows/build-pr.yml", "event": "pull_request", "head_sha": pr_head_b, "head_branch": "boot-bump", "head_repository": {"id": 1043833332, "owner": {"login": "omacom"}}}).encode()
-            if parsed.path == "/repos/omacom/omarchy-pkgs/pulls":
-                head = (qs.get("head") or [""])[0]
-                if head == "omacom:kernel-bump":
-                    return 200, {}, json.dumps([{"base": {"ref": "master"}, "merged_at": "2026-12-06T02:10:00Z", "merge_commit_sha": merge_sha, "head": {"sha": pr_head_k, "repo": {"id": 1043833332}}}]).encode()
-                if head == "omacom:boot-bump":
-                    return 200, {}, json.dumps([{"base": {"ref": "master"}, "merged_at": "2026-12-06T02:11:00Z", "merge_commit_sha": merge_sha, "head": {"sha": pr_head_b, "repo": {"id": 1043833332}}}]).encode()
-                return 200, {}, b"[]"
-            if parsed.path == "/repos/omacom/omarchy-pkgs/actions/runs/5001/artifacts":
-                return 200, {}, json.dumps({"artifacts": [{"id": 301, "name": k_pkg.name.replace(":", "%3A"), "expired": False}]}).encode()
-            if parsed.path == "/repos/omacom/omarchy-pkgs/actions/runs/5002/artifacts":
-                return 200, {}, json.dumps({"artifacts": [{"id": 302, "name": b_pkg.name, "expired": False}]}).encode()
-            if parsed.path.endswith("/zip"):
-                aid = int(parsed.path.split("/")[-2])
-                return 302, {"Location": f"http://127.0.0.1:{srv.server_port}/blob/{aid}"}, b""
-            if parsed.path == "/blob/101":
-                return 200, {}, idx_k
-            if parsed.path == "/blob/202":
-                return 200, {}, idx_b
-            if parsed.path == "/blob/301":
-                return 200, {}, (k_bytes[:-1] + bytes([k_bytes[-1] ^ 1])) if fetch_tamper["enabled"] else k_bytes
-            if parsed.path == "/blob/302":
-                return 200, {}, b_bytes
-            return 404, {}, b"not found"
-
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def _handle(self):
-                n = int(self.headers.get("Content-Length", "0"))
-                body = self.rfile.read(n) if n else b""
-                code, hdrs, out = dispatch(self.command, self.path, self.headers, body)
-                self.send_response(code)
-                for k, v in hdrs.items():
-                    self.send_header(k, v)
-                self.send_header("Content-Length", str(len(out)))
-                self.end_headers()
-                self.wfile.write(out)
-
-            do_GET = _handle
-            do_POST = _handle
-            def log_message(self, *args):
-                pass
+                    }
+                else:
+                    self.send_bytes(404, b"unknown artifact")
+                    return
+                self.send_bytes(200, json.dumps(resp).encode())
 
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         t = threading.Thread(target=srv.serve_forever, daemon=True)
         t.start()
-        base = f"http://127.0.0.1:{srv.server_port}"
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
         orig_api = mod.GITHUB_API
         orig_env = {k: os.environ.get(k) for k in ("GH_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN")}
         try:
             mod.GITHUB_API = base
-            os.environ["GH_TOKEN"] = "ghs_test"
+            os.environ["GH_TOKEN"] = "gh-test-token"
             os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"] = f"{base}/oidc"
-            os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"] = "oidc_req"
+            os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"] = "oidc-req-token"
 
             out_sig = self.tmp / "sign_out"
             targets = json.dumps([
@@ -2081,84 +2035,51 @@ class EfiSignPkgTest(unittest.TestCase):
             ])
             self.assertEqual((out_sig / f"{sha256_hex(pe_x64)}.sig").read_bytes(), sig_x64)
             self.assertEqual((out_sig / f"{sha256_hex(pe_aa64)}.sig").read_bytes(), sig_aa64)
-            manifest = json.loads((out_sig / "manifest.json").read_text())
-            self.assertEqual(len(manifest), 2)
-            self.assertEqual(manifest[0]["run_id"], 5001)
-            self.assertEqual(manifest[1]["run_id"], 5002)
+            self.assertEqual(
+                json.loads((out_sig / "run-ids.json").read_text()),
+                {"linux-omarchy:x86_64": 5001, "systemd-boot-omarchy-signed:aarch64": 5002},
+            )
 
-            out_fetch = self.tmp / "fetch_out"
-            rc = mod.main([
-                "fetch",
-                "--repo", "omacom/omarchy-pkgs",
-                "--manifest", str(out_sig / "manifest.json"),
-                "--out", str(out_fetch),
-            ])
-            self.assertEqual(rc, 0)
-            self.assertEqual((out_fetch / "x86_64" / k_pkg.name).read_bytes(), k_bytes)
-            self.assertEqual((out_fetch / "aarch64" / b_pkg.name).read_bytes(), b_bytes)
-
-            fetch_tamper["enabled"] = True
-            rc = mod.main([
-                "fetch",
-                "--repo", "omacom/omarchy-pkgs",
-                "--manifest", str(out_sig / "manifest.json"),
-                "--out", str(self.tmp / "fetch_bad"),
-            ])
-            self.assertNotEqual(rc, 0)
-            fetch_tamper["enabled"] = False
-
+            out_403 = self.tmp / "sign_403"
             signer_override["resp"] = (403, {}, b"no approval from an EFI reviewer")
-            rc = mod.main([
-                "sign", "--signer-url", f"{base}/v1/efi", "--repo", "omacom/omarchy-pkgs",
-                "--sha", merge_sha, "--targets-json", json.dumps([{"package": "linux-omarchy", "arch": "x86_64", "tree": tree_k}]),
-                "--out", str(self.tmp / "sign_403"),
-            ])
+            err_403 = io.StringIO()
+            with contextlib.redirect_stderr(err_403):
+                rc = mod.main([
+                    "sign", "--signer-url", f"{base}/v1/efi", "--repo", "omacom/omarchy-pkgs",
+                    "--sha", merge_sha, "--targets-json", json.dumps([{"package": "linux-omarchy", "arch": "x86_64", "tree": tree_k}]),
+                    "--out", str(out_403),
+                ])
             self.assertNotEqual(rc, 0)
+            self.assertIn("HTTP 403: no approval from an EFI reviewer", err_403.getvalue())
+            self.assertEqual(list(out_403.iterdir()), [])
 
+            out_badder = self.tmp / "sign_badder"
             signer_override["resp"] = (200, {}, json.dumps({
                 "policy": "2026-12-06.2",
                 "signatures": [{
-                    "package": k_pkg.name,
+                    "package": k_name,
                     "target_path": "usr/lib/modules/7.3.6-11-omarchy/vmlinuz",
                     "raw_sha256": sha256_hex(pe_x64),
                     "authenticode_sha256": "e" * 64,
                     "signature": base64.b64encode(b"not-der").decode("ascii"),
                 }],
             }).encode())
-            rc = mod.main([
-                "sign", "--signer-url", f"{base}/v1/efi", "--repo", "omacom/omarchy-pkgs",
-                "--sha", merge_sha, "--targets-json", json.dumps([{"package": "linux-omarchy", "arch": "x86_64", "tree": tree_k}]),
-                "--out", str(self.tmp / "sign_badder"),
-            ])
+            err_badder = io.StringIO()
+            with contextlib.redirect_stderr(err_badder):
+                rc = mod.main([
+                    "sign", "--signer-url", f"{base}/v1/efi", "--repo", "omacom/omarchy-pkgs",
+                    "--sha", merge_sha, "--targets-json", json.dumps([{"package": "linux-omarchy", "arch": "x86_64", "tree": tree_k}]),
+                    "--out", str(out_badder),
+                ])
             self.assertNotEqual(rc, 0)
-            good_tar = self.tmp / "good_attached.tar"
-            with tarfile.open(good_tar, "w") as tf:
-                tf.add(k_pkg, arcname=f"x86_64/{k_pkg.name}")
-            unpack_ok = self.tmp / "unpack_ok"
-            self.assertEqual(mod.main(["unpack-attached", str(good_tar), str(unpack_ok)]), 0)
-            self.assertEqual((unpack_ok / "x86_64" / k_pkg.name).read_bytes(), k_bytes)
-
-            sym_tar = self.tmp / "sym_attached.tar"
-            with tarfile.open(sym_tar, "w") as tf:
-                ti = tarfile.TarInfo(f"x86_64/{k_pkg.name}")
-                ti.type = tarfile.SYMTYPE
-                ti.linkname = "/etc/passwd"
-                tf.addfile(ti)
-            self.assertNotEqual(mod.main(["unpack-attached", str(sym_tar), str(self.tmp / "unpack_sym")]), 0)
-
-            trav_tar = self.tmp / "trav_attached.tar"
-            with tarfile.open(trav_tar, "w") as tf:
-                ti = tarfile.TarInfo(f"../{k_pkg.name}")
-                ti.size = len(k_bytes)
-                tf.addfile(ti, io.BytesIO(k_bytes))
-            self.assertNotEqual(mod.main(["unpack-attached", str(trav_tar), str(self.tmp / "unpack_trav")]), 0)
+            self.assertIn("not an ASN.1 DER SEQUENCE", err_badder.getvalue())
+            self.assertEqual(list(out_badder.iterdir()), [])
         finally:
             srv.shutdown()
             srv.server_close()
             mod.GITHUB_API = orig_api
             for k, v in orig_env.items():
                 os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
-
 
 if __name__ == "__main__":
     unittest.main()
