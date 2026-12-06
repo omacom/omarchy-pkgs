@@ -35,7 +35,7 @@ const PACKAGES = 'pkgbuilds/';
 // Authors who merge their own package PRs by hand. Their PRs build and
 // test like any trusted author's, but auto-merge is never armed on them,
 // and one armed earlier is taken back. Logins in lower case.
-const MERGE_BY_HAND = new Set(['emirb']);
+const MERGE_BY_HAND = new Set(['adenta', 'emirb']);
 const TESTS = 'tests/';
 const OWNERS = 'release/owners.json';
 // EFI-signed kernel and bootloader recipes require a non-author maintainer
