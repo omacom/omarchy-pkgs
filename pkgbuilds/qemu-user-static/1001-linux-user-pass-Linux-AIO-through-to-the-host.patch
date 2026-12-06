@@ -1,0 +1,576 @@
+From 0262590db9b9ded9d0ba35e1fdbb184e11c882ad Mon Sep 17 00:00:00 2001
+From: Allan Clempe <allan.clempe@gmail.com>
+Date: Thu, 26 Nov 2026 18:00:00 +1000
+Subject: [PATCH] linux-user: pass Linux AIO through to the host
+
+qemu-user implements none of io_setup, io_destroy, io_submit, io_cancel
+or io_getevents, so programs that use the kernel AIO interface fail
+with ENOSYS; SQL Server 2022 stops with "Unable to create a new
+asynchronous I/O context".
+
+A 64-bit guest and host of the same endianness share aio_context_t,
+struct iocb, struct io_event and struct iovec byte for byte, and with
+guest_base 0 a guest pointer inside them is the host pointer, so the
+host kernel can take them unchanged.  Pass the five calls through in
+that case; anything else keeps returning ENOSYS.
+
+QEMU submits its own copies, not the guest's structures: each iocb,
+and a vectored request's iovec array, is copied out of guest memory and
+the copies are checked against the guest's memory, as for every other
+syscall: the buffers writable for reads, readable for writes.  The host
+kernel is never handed memory that is QEMU's own, even when another
+guest thread changes an iocb after QEMU has read it.  io_submit submits
+the iocbs before the first that fails the check and returns EFAULT if
+that is the first.  For a bad buffer this differs from the kernel,
+which accepts the iocb and reports EFAULT in its completion event; for
+a bad iocb it is the same.  Completion events are collected into
+QEMU's memory and reach the guest naming the guest's iocb; io_cancel
+finds the copy by the guest's iocb, and io_destroy ends the context's
+requests.  Each request is reference-counted so an in-flight io_submit
+keeps its copies alive even if another thread destroys the context in
+parallel.  One call takes or returns at most 65536 requests, the
+default fs.aio-max-nr.  A guest that reaps its completions from the
+AIO ring itself, rather than with io_getevents, sees QEMU's copies
+named there; libaio collects with io_getevents.
+
+Checking a read buffer writable also unprotects a page that QEMU
+write-protected because it holds translated code, which the host
+kernel could not otherwise write into.  The page can be protected
+again before the read runs, so a read that completes with EFAULT into
+buffers that are valid guest memory is unprotected and redone with
+preadv2() when its event is collected (at the current position for a
+pipe or socket).  Each read holds its own reference to its file, a
+duplicate descriptor that its copy is submitted with, so the retry
+reads the file that was submitted even if the guest has closed the
+descriptor or opened another file under its number since.
+
+io_event.res carries a host errno; give it the guest's number, for
+targets whose errnos differ from the host's (mips64el, alpha).
+
+Tested on an arm64 host (16 KiB pages, run under 4 KiB and 16 KiB
+user pages) and an x86-64 host with an x86-64 guest: reads, reads and
+vectored reads into a page holding translated code, an error in a
+completion event, iocbs and buffers that are not mapped, and buffers
+and event arrays in QEMU's own memory, which fail with EFAULT; a guest
+thread swapping a submitted iocb's buffer for QEMU's own memory, where
+in 200000 submissions the host kernel only ever writes the checked
+buffer (passing the guest's iocb, the kernel wrote QEMU's memory and
+QEMU crashed); a retried read from a pipe whose descriptor the guest
+closed and reused for another file, which still reads the pipe; and
+concurrent io_submit and io_destroy on the same context.  SQL Server
+2022 starts and passes a write workload, a backup and restore with
+checksums, and DBCC CHECKDB.
+
+Signed-off-by: Allan Clempe <allan.clempe@gmail.com>
+---
+ linux-user/syscall.c | 487 +++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 487 insertions(+)
+
+diff --git a/linux-user/syscall.c b/linux-user/syscall.c
+index 9f45450..4074a28 100644
+--- a/linux-user/syscall.c
++++ b/linux-user/syscall.c
+@@ -691,6 +691,264 @@ static type safe_##name(type1 arg1, type2 arg2, type3 arg3, type4 arg4, \
+ }
+ 
+ safe_syscall3(ssize_t, read, int, fd, void *, buff, size_t, count)
++
++/*
++ * Linux AIO passthrough. Every 64-bit guest and host of the same endianness
++ * (x86-64 on arm64 among them) share aio_context_t, struct iocb, struct
++ * io_event and struct iovec byte for byte, and with guest_base 0 a guest
++ * pointer inside them is the host pointer, so the host kernel can take them
++ * once QEMU has checked them against the guest's memory. Anything else keeps
++ * the old -ENOSYS.
++ */
++#if defined(TARGET_NR_io_setup) && defined(__NR_io_setup) && \
++    TARGET_ABI_BITS == 64 && HOST_LONG_BITS == 64 && \
++    HOST_BIG_ENDIAN == TARGET_BIG_ENDIAN
++#define QEMU_LINUX_AIO_PASSTHROUGH 1
++#include <linux/aio_abi.h>
++
++safe_syscall5(int, io_getevents, unsigned long, ctx_id, long, min_nr,
++              long, nr, void *, events, struct timespec *, timeout)
++
++/*
++ * The most requests one io_submit takes and the most events one io_getevents
++ * returns, as the default fs.aio-max-nr bounds every context: QEMU copies
++ * them, so a guest's count can't size its allocation.
++ */
++#define AIO_BATCH_MAX 65536
++
++/*
++ * A request in flight. The host kernel is given @cb, QEMU's own copy of the
++ * guest's iocb, never the guest's: another guest thread could change the
++ * guest's between QEMU's check and the kernel's read. Its completion event
++ * names @cb, and reaches the guest naming @guest_iocb.
++ */
++typedef struct AioRequest {
++    struct iocb cb;         /* first: the event's obj is this request */
++    aio_context_t ctx;
++    abi_ulong guest_iocb;
++    struct iovec *iov;      /* QEMU's copy of a vectored request's iovecs */
++    int fd;                 /* a read's own reference to its file, or -1 */
++    uint64_t seq;           /* insertion order, for io_destroy cutoff */
++    gint ref;               /* atomic: aio_requests and in-flight io_submit */
++} AioRequest;
++
++typedef struct AioGetevents {
++    aio_context_t ctx;
++    uint64_t seq;
++    struct AioGetevents *next;
++} AioGetevents;
++
++typedef struct AioDestroyCtx {
++    aio_context_t ctx;
++    uint64_t cutoff;
++} AioDestroyCtx;
++
++static GMutex aio_lock;
++static GCond aio_cond;
++static GHashTable *aio_requests;          /* AioRequest *, under aio_lock */
++static AioGetevents *aio_getevents_active; /* under aio_lock */
++static uint64_t aio_seq;                  /* monotonic, under aio_lock */
++
++static void aio_request_unref(AioRequest *req)
++{
++    if (!g_atomic_int_dec_and_test(&req->ref)) {
++        return;
++    }
++    if (req->fd >= 0) {
++        close(req->fd);
++    }
++    g_free(req->iov);
++    g_free(req);
++}
++
++/*
++ * Check a request's buffers against the guest's memory, from QEMU's copies:
++ * writable for a read, readable for a write. Checking a buffer writable also
++ * unprotects a page that QEMU write-protected because it holds translated
++ * code, which the host kernel could not write into. Commands without a
++ * buffer pass.
++ */
++static bool aio_buffers_ok(CPUState *cpu, const AioRequest *req)
++{
++    const struct iocb *cb = &req->cb;
++    int type;
++    uint64_t i;
++
++    switch (cb->aio_lio_opcode) {
++    case IOCB_CMD_PREAD:
++    case IOCB_CMD_PREADV:
++        type = VERIFY_WRITE;
++        break;
++    case IOCB_CMD_PWRITE:
++    case IOCB_CMD_PWRITEV:
++        type = VERIFY_READ;
++        break;
++    default:
++        return true;
++    }
++    if (cb->aio_lio_opcode == IOCB_CMD_PREAD ||
++        cb->aio_lio_opcode == IOCB_CMD_PWRITE) {
++        return !cb->aio_nbytes ||
++               access_ok(cpu, type, cb->aio_buf, cb->aio_nbytes);
++    }
++    for (i = 0; req->iov && i < cb->aio_nbytes; i++) {
++        if (req->iov[i].iov_len &&
++            !access_ok(cpu, type, (abi_ulong)(uintptr_t)req->iov[i].iov_base,
++                       req->iov[i].iov_len)) {
++            return false;
++        }
++    }
++    return true;
++}
++
++/*
++ * Copy the guest's iocb at @guest_iocb, and a vectored request's iovecs, into
++ * a new request and check the copies; QEMU only acts on what it copied.
++ * A read also takes its own reference to its file, for a retry when its
++ * event is collected: by then the guest may have closed the descriptor, or
++ * opened another file under its number. Return NULL if the iocb, its iovecs
++ * or its buffers are not guest memory.
++ */
++static AioRequest *aio_request_new(CPUState *cpu, aio_context_t ctx,
++                                   abi_ulong guest_iocb)
++{
++    AioRequest *req;
++    struct iocb *cb;
++
++    if (!access_ok(cpu, VERIFY_READ, guest_iocb, sizeof(struct iocb))) {
++        return NULL;
++    }
++    req = g_new0(AioRequest, 1);
++    cb = &req->cb;
++    memcpy(cb, g2h_untagged(guest_iocb), sizeof(*cb));
++    req->ctx = ctx;
++    req->guest_iocb = guest_iocb;
++    req->fd = -1;
++    req->ref = 1;
++
++    if (cb->aio_lio_opcode == IOCB_CMD_PREADV ||
++        cb->aio_lio_opcode == IOCB_CMD_PWRITEV) {
++        if (cb->aio_nbytes > IOV_MAX) {
++            /* The host kernel refuses it with EINVAL before reading. */
++            cb->aio_buf = 0;
++            return req;
++        }
++        if (cb->aio_nbytes) {
++            if (!access_ok(cpu, VERIFY_READ, cb->aio_buf,
++                           cb->aio_nbytes * sizeof(struct iovec))) {
++                goto fail;
++            }
++            req->iov = g_memdup2(g2h_untagged(cb->aio_buf),
++                                 cb->aio_nbytes * sizeof(struct iovec));
++        }
++        cb->aio_buf = (uintptr_t)req->iov;
++    }
++    if (!aio_buffers_ok(cpu, req)) {
++        goto fail;
++    }
++    if (cb->aio_lio_opcode == IOCB_CMD_PREAD ||
++        cb->aio_lio_opcode == IOCB_CMD_PREADV) {
++        /* Without a reference (EMFILE), the read runs but is not retried. */
++        req->fd = fcntl(cb->aio_fildes, F_DUPFD_CLOEXEC, 0);
++        if (req->fd >= 0) {
++            cb->aio_fildes = req->fd;
++        }
++    }
++    return req;
++
++fail:
++    aio_request_unref(req);
++    return NULL;
++}
++
++/*
++ * Make a completion event right for the guest, and end its request. A read
++ * the host kernel failed with EFAULT may have hit a page that QEMU
++ * write-protected again, for code translated on it, after io_submit
++ * unprotected it: if the buffers are still guest memory, unprotect them and
++ * redo the read here, from the file the request was submitted with. Then
++ * name the guest's iocb and give the result's errno the guest's number.
++ */
++static void aio_event_finish(CPUState *cpu, AioRequest *req,
++                             struct io_event *ev)
++{
++    int tries;
++
++    for (tries = 0; ev->res == -EFAULT && req->fd >= 0 && tries < 3;
++         tries++) {
++        struct iovec one, *iov;
++        int count;
++        ssize_t r;
++
++        if (!aio_buffers_ok(cpu, req)) {
++            break;
++        }
++        if (req->cb.aio_lio_opcode == IOCB_CMD_PREAD) {
++            one.iov_base = g2h_untagged(req->cb.aio_buf);
++            one.iov_len = req->cb.aio_nbytes;
++            iov = &one;
++            count = 1;
++        } else {
++            iov = req->iov;
++            count = req->cb.aio_nbytes;
++        }
++        r = preadv2(req->fd, iov, count, req->cb.aio_offset,
++                    req->cb.aio_rw_flags);
++        if (r < 0 && errno == ESPIPE) {
++            /* A pipe or socket, which AIO reads at no offset. */
++            r = preadv2(req->fd, iov, count, -1, req->cb.aio_rw_flags);
++        }
++        ev->res = r < 0 ? -errno : r;
++    }
++    ev->obj = req->guest_iocb;
++    if (ev->res < 0 && ev->res >= -4095) {
++        ev->res = -host_to_target_errno(-ev->res);
++    }
++    aio_request_unref(req);
++}
++
++static void aio_event_to_guest(CPUState *cpu, struct io_event *ev)
++{
++    AioRequest *req = (AioRequest *)(uintptr_t)ev->obj;
++    bool ours;
++
++    g_mutex_lock(&aio_lock);
++    ours = aio_requests && g_hash_table_remove(aio_requests, req);
++    g_mutex_unlock(&aio_lock);
++    if (!ours) {
++        /* Not a request QEMU submitted; the kernel never returns one. */
++        return;
++    }
++
++    aio_event_finish(cpu, req, ev);
++}
++
++static bool aio_has_active_getevents(aio_context_t ctx, uint64_t cutoff)
++{
++    AioGetevents *p;
++
++    for (p = aio_getevents_active; p; p = p->next) {
++        if (p->ctx == ctx && p->seq <= cutoff) {
++            return true;
++        }
++    }
++    return false;
++}
++
++/* End every request of @ctx submitted before io_destroy's cutoff. */
++static gboolean aio_request_of_ctx(gpointer key, gpointer value,
++                                   gpointer data)
++{
++    AioRequest *req = key;
++    const AioDestroyCtx *destroy = data;
++
++    if (req->ctx != destroy->ctx || req->seq > destroy->cutoff) {
++        return FALSE;
++    }
++    aio_request_unref(req);
++    return TRUE;
++}
++#endif
+ safe_syscall3(ssize_t, write, int, fd, const void *, buff, size_t, count)
+ safe_syscall4(int, openat, int, dirfd, const char *, pathname, \
+               int, flags, mode_t, mode)
+@@ -13976,6 +14234,235 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
+         return get_errno(epoll_ctl(arg1, arg2, arg3, epp));
+     }
+ 
++#ifdef QEMU_LINUX_AIO_PASSTHROUGH
++    case TARGET_NR_io_setup:
++        if (guest_base) {
++            return -TARGET_ENOSYS;
++        }
++        if (!access_ok(cpu, VERIFY_WRITE, arg2, sizeof(aio_context_t))) {
++            return -TARGET_EFAULT;
++        }
++        return get_errno(syscall(__NR_io_setup, (unsigned int)arg1,
++                                 g2h_untagged(arg2)));
++    case TARGET_NR_io_destroy:
++        if (guest_base) {
++            return -TARGET_ENOSYS;
++        }
++        ret = get_errno(syscall(__NR_io_destroy, (unsigned long)arg1));
++        if (ret == 0) {
++            AioDestroyCtx destroy = { .ctx = arg1 };
++
++            /*
++             * Wait for any io_getevents that started on this context before
++             * io_destroy returned to finish translating its reaped events
++             * before dropping the context's remaining requests.
++             */
++            g_mutex_lock(&aio_lock);
++            destroy.cutoff = aio_seq;
++            while (aio_has_active_getevents(destroy.ctx, destroy.cutoff)) {
++                g_cond_wait(&aio_cond, &aio_lock);
++            }
++            if (aio_requests) {
++                g_hash_table_foreach_remove(aio_requests, aio_request_of_ctx,
++                                            &destroy);
++            }
++            g_mutex_unlock(&aio_lock);
++        }
++        return ret;
++    case TARGET_NR_io_submit:
++    {
++        abi_long nr = arg2, i, j, done;
++        AioRequest **reqs;
++        struct iocb **list;
++
++        if (guest_base) {
++            return -TARGET_ENOSYS;
++        }
++        if (nr < 0) {
++            return -TARGET_EINVAL;
++        }
++        if (nr == 0) {
++            return 0;
++        }
++        nr = MIN(nr, AIO_BATCH_MAX);
++        reqs = g_new(AioRequest *, nr);
++        list = g_new(struct iocb *, nr);
++        /*
++         * Copy the iocbs up to the first that is not valid guest memory, or
++         * whose buffers are not, as the kernel stops at the first it can't
++         * read, and submit the copies.
++         */
++        for (i = 0; i < nr; i++) {
++            abi_ulong guest_iocb;
++
++            if (get_user_ual(guest_iocb, arg3 + i * sizeof(abi_ulong))) {
++                break;
++            }
++            reqs[i] = aio_request_new(cpu, arg1, guest_iocb);
++            if (!reqs[i]) {
++                break;
++            }
++            list[i] = &reqs[i]->cb;
++        }
++        if (i == 0) {
++            ret = -TARGET_EFAULT;
++        } else {
++            /*
++             * Known before submitting: another thread may reap them first.
++             * Hold a ref for io_submit itself so a racing io_destroy cannot
++             * free a request while the kernel is reading list[] or before
++             * cleanup finishes.
++             */
++            g_mutex_lock(&aio_lock);
++            if (!aio_requests) {
++                aio_requests = g_hash_table_new(NULL, NULL);
++            }
++            for (j = 0; j < i; j++) {
++                reqs[j]->seq = ++aio_seq;
++                g_atomic_int_inc(&reqs[j]->ref);
++                g_hash_table_add(aio_requests, reqs[j]);
++            }
++            g_mutex_unlock(&aio_lock);
++
++            ret = get_errno(syscall(__NR_io_submit, (unsigned long)arg1,
++                                    (long)i, list));
++            done = ret < 0 ? 0 : ret;
++
++            g_mutex_lock(&aio_lock);
++            for (j = done; j < i; j++) {
++                if (g_hash_table_remove(aio_requests, reqs[j])) {
++                    aio_request_unref(reqs[j]);
++                }
++            }
++            g_mutex_unlock(&aio_lock);
++            for (j = 0; j < i; j++) {
++                aio_request_unref(reqs[j]);
++            }
++        }
++        g_free(list);
++        g_free(reqs);
++        return ret;
++    }
++    case TARGET_NR_io_cancel:
++    {
++        struct io_event ev;
++        AioRequest *req = NULL;
++        GHashTableIter iter;
++        gpointer key;
++
++        if (guest_base) {
++            return -TARGET_ENOSYS;
++        }
++        if (!access_ok(cpu, VERIFY_READ, arg2, sizeof(struct iocb)) ||
++            !access_ok(cpu, VERIFY_WRITE, arg3, sizeof(ev))) {
++            return -TARGET_EFAULT;
++        }
++        /* The kernel knows the request by QEMU's copy of the iocb. */
++        g_mutex_lock(&aio_lock);
++        if (aio_requests) {
++            g_hash_table_iter_init(&iter, aio_requests);
++            while (g_hash_table_iter_next(&iter, &key, NULL)) {
++                AioRequest *r = key;
++
++                if (r->ctx == (aio_context_t)arg1 && r->guest_iocb == arg2) {
++                    req = r;
++                    break;
++                }
++            }
++        }
++        bool claimed = false;
++
++        ret = req ? get_errno(syscall(__NR_io_cancel, (unsigned long)arg1,
++                                      &req->cb, &ev))
++                  : -TARGET_EINVAL;
++        if (ret == 0) {
++            /*
++             * Claim the request while still holding aio_lock so a racing
++             * io_destroy cannot drop it before translation runs.
++             */
++            claimed = aio_requests && g_hash_table_remove(aio_requests, req);
++        }
++        g_mutex_unlock(&aio_lock);
++        if (ret == 0) {
++            /* Kernels before 4.19 return the event here. */
++            if (claimed) {
++                aio_event_finish(cpu, req, &ev);
++            }
++            if (copy_to_user(arg3, &ev, sizeof(ev))) {
++                return -TARGET_EFAULT;
++            }
++        }
++        return ret;
++    }
++    case TARGET_NR_io_getevents:
++    {
++        struct timespec ts, *pts = NULL;
++        struct io_event *events = NULL;
++        long min_nr = arg2, nr = arg3;
++        abi_long i;
++
++        if (guest_base) {
++            return -TARGET_ENOSYS;
++        }
++        if (nr > AIO_BATCH_MAX) {
++            nr = AIO_BATCH_MAX;
++            min_nr = MIN(min_nr, nr);
++        }
++        if (nr > 0) {
++            if (!access_ok(cpu, VERIFY_WRITE, arg4, nr * sizeof(*events))) {
++                return -TARGET_EFAULT;
++            }
++            events = g_new(struct io_event, nr);
++        }
++        if (arg5) {
++            struct target_timespec *tts;
++
++            if (!lock_user_struct(VERIFY_READ, tts, arg5, 1)) {
++                g_free(events);
++                return -TARGET_EFAULT;
++            }
++            __get_user(ts.tv_sec, &tts->tv_sec);
++            __get_user(ts.tv_nsec, &tts->tv_nsec);
++            unlock_user_struct(tts, arg5, 0);
++            pts = &ts;
++        }
++        AioGetevents active = { .ctx = (aio_context_t)arg1 };
++        AioGetevents **pp;
++
++        /*
++         * Register before collecting so a racing io_destroy waits until all
++         * reaped events have been translated back to guest iocb pointers.
++         */
++        g_mutex_lock(&aio_lock);
++        active.seq = ++aio_seq;
++        active.next = aio_getevents_active;
++        aio_getevents_active = &active;
++        g_mutex_unlock(&aio_lock);
++
++        /* Collect into QEMU's memory, so the guest reads only fixed events. */
++        ret = get_errno(safe_io_getevents(arg1, min_nr, nr, events, pts));
++        for (i = 0; i < ret; i++) {
++            aio_event_to_guest(cpu, &events[i]);
++        }
++
++        g_mutex_lock(&aio_lock);
++        for (pp = &aio_getevents_active; *pp; pp = &(*pp)->next) {
++            if (*pp == &active) {
++                *pp = active.next;
++                break;
++            }
++        }
++        g_cond_broadcast(&aio_cond);
++        g_mutex_unlock(&aio_lock);
++
++        if (ret > 0 && copy_to_user(arg4, events, ret * sizeof(*events))) {
++            ret = -TARGET_EFAULT;
++        }
++        g_free(events);
++        return ret;
++    }
++#endif
++
+ #if defined(TARGET_NR_epoll_wait)
+     case TARGET_NR_epoll_wait:
+ #endif
+-- 
+2.56.0
+
