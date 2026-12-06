@@ -296,6 +296,23 @@ class ProviderTests(unittest.TestCase):
         e2e_root = self.root / "e2e-1p"
         e2e_root.mkdir()
         subprocess.run(["cp", "-a", str(ROOT / "pkgbuilds/1password"), str(e2e_root / "1password")], check=True)
+        (e2e_root / "1password/.omarchy/package.json").write_text(json.dumps({
+            "source": "local",
+            "upstream": {
+                "debian": "https://downloads.1password.com/linux/debian/amd64/dists/stable/main/binary-amd64/Packages",
+                "package": "1password",
+                "sources": {
+                    "x86_64": [
+                        "https://downloads.1password.com/linux/tar/stable/x86_64/1password-{pkgver}.x64.tar.gz",
+                        "https://downloads.1password.com/linux/tar/stable/x86_64/1password-{pkgver}.x64.tar.gz.sig",
+                    ],
+                    "aarch64": [
+                        "https://downloads.1password.com/linux/tar/stable/aarch64/1password-{pkgver}.arm64.tar.gz",
+                        "https://downloads.1password.com/linux/tar/stable/aarch64/1password-{pkgver}.arm64.tar.gz.sig",
+                    ],
+                },
+            },
+        }), encoding="utf-8")
         one_pb = e2e_root / "1password/PKGBUILD"
         text = su.watch.replace_scalar(su.watch.replace_scalar(one_pb.read_text(), "pkgver", "8.12.34"), "pkgrel", "2")
         one_pb.write_text(text, encoding="utf-8")
@@ -431,6 +448,18 @@ class ProviderTests(unittest.TestCase):
         e2e = self.root / "e2e-mise"
         e2e.mkdir()
         subprocess.run(["cp", "-a", str(ROOT / "pkgbuilds/mise-bin"), str(e2e / "mise-bin")], check=True)
+        (e2e / "mise-bin/.omarchy/package.json").write_text(json.dumps({
+            "source": "local",
+            "min_release_age": "24h",
+            "upstream": {
+                "github": "jdx/mise",
+                "checksums": "SHASUMS256.txt",
+                "assets": {
+                    "x86_64": "mise-{tag}-linux-x64.tar.xz",
+                    "aarch64": "mise-{tag}-linux-arm64.tar.xz",
+                },
+            },
+        }), encoding="utf-8")
         mise_pb = e2e / "mise-bin/PKGBUILD"
         cur = su.read_pkgbuild_scalar(mise_pb, "pkgver")
         aged, fresh = f"{cur}.90", f"{cur}.91"
