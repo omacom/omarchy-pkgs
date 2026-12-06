@@ -291,8 +291,7 @@ never got it, such as one that joined the fast ring after its last build.
 
 EFI-signed packages (`linux-omarchy` on `x86_64`, `linux-omarchy-efi-signed` on
 `aarch64`, and `systemd-boot-omarchy-signed`) refuse `workflow_dispatch`: they
-are signed automatically during a merged `push` run in `sign-efi` rather than
-from checked-in files under `release/efi-signatures/`. To recover a failed EFI
+are signed automatically during a merged `push` run in `sign-efi`. To recover a failed EFI
 publish, rerun the merged push (`gh run rerun <run-id> --failed`), or bump
 `pkgrel` in an approved PR if the PR build artifact expired.
 
