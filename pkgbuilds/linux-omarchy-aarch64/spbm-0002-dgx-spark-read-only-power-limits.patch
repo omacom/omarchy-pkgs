@@ -1,0 +1,197 @@
+From 0de67dd5ffbc36dc596a182d84d03557c712a210 Mon Sep 17 00:00:00 2001
+From: The Omarchy Authors <noreply@omarchy.org>
+Date: Sun, 6 Dec 2026 19:22:15 +0100
+Subject: [PATCH] Keep the DGX Spark's power limits read-only unless
+ allow_power_cap=1
+
+The GB10's firmware lets PL1 rise to 250 W, above its 140 W rating, so changing the NVDA8800 limits needs the allow_power_cap module parameter, and a limit is writable only when _DSM gave its floor, its ceiling and the UPDATE_SPBM register, which replaces the hard-coded offset 0. Probe fails unless _DSM gives the whole-system power register. N1X limits can only be lowered below the EC's own default, so they need no opt-in.
+---
+ spbm.c                       | 52 +++++++++++++++++++++++++++++++++---
+ tests/test_driver_helpers.py | 20 ++++++++++----
+ 2 files changed, 63 insertions(+), 9 deletions(-)
+
+diff --git a/spbm.c b/spbm.c
+index 2073ef4..adc1461 100644
+--- a/spbm.c
++++ b/spbm.c
+@@ -17,6 +17,16 @@
+ #include <linux/mutex.h>
+ 
+ #define DRIVER_NAME	"spbm"
++
++/*
++ * The GB10's firmware lets PL1 rise to 250 W, above its 140 W rating, so its
++ * limits stay read-only unless allow_power_cap=1 is set. N1X limits can only
++ * be lowered, so they need no opt-in.
++ */
++static bool allow_power_cap;
++module_param(allow_power_cap, bool, 0444);
++MODULE_PARM_DESC(allow_power_cap,
++		 "Let root change the DGX Spark's PL1, PL2, SYSPL1 and SYSPL2 power limits (default: read-only)");
+ #define SPBM_SIZE	0x1000
+ 
+ /* Sentinel: offset not discovered via _DSM */
+@@ -98,6 +108,12 @@ static const struct spbm_chan pl_os_chans[] = {
+ };
+ #define N_PL_OS ARRAY_SIZE(pl_os_chans)
+ 
++/* Register the firmware rereads the limits on */
++static const struct spbm_chan update_chans[] = {
++	{ "UPDATE_SPBM",			"update" },
++};
++#define N_UPDATE ARRAY_SIZE(update_chans)
++
+ /* Firmware power limit ceiling (read-only, for power_max) */
+ static const struct spbm_chan pwr_high_chans[] = {
+ 	{ "SPBM_PL1_LIMIT_HIGH_OFFSET",		"pl1" },
+@@ -136,6 +152,7 @@ struct spbm_priv {
+ 	u32 temp_off[N_TEMP];
+ 	u32 status_off[N_STATUS];
+ 	u32 pl_os_off[N_PL_OS];
++	u32 update_off[N_UPDATE];
+ 	u32 pwr_high_off[N_PWR_HIGH];	/* resolved high offsets (temp) */
+ 	u32 pwr_low_off[N_PWR_LOW];	/* resolved low offsets (temp) */
+ 	u32 pwr_eff_resolve[N_PWR_EFF];	/* resolved effective offsets (temp) */
+@@ -148,6 +165,18 @@ struct spbm_priv {
+ 
+ /* hwmon callbacks */
+ 
++/*
++ * A limit is changed only if the firmware's map gave its floor, its ceiling
++ * and the update register, so every write is checked and takes effect.
++ */
++static bool spbm_cap_writable(const struct spbm_priv *p, int ch)
++{
++	return p->pwr_cap_off[ch] != OFF_UNKNOWN &&
++	       p->pwr_max_off[ch] != OFF_UNKNOWN &&
++	       p->pwr_min_off[ch] != OFF_UNKNOWN &&
++	       p->update_off[0] != OFF_UNKNOWN;
++}
++
+ static umode_t spbm_visible(const void *data, enum hwmon_sensor_types type,
+ 			     u32 attr, int ch)
+ {
+@@ -159,7 +188,7 @@ static umode_t spbm_visible(const void *data, enum hwmon_sensor_types type,
+ 		return 0444;
+ 	if (type == hwmon_power && attr == hwmon_power_cap && ch < N_PWR &&
+ 	    p->pwr_cap_off[ch] != OFF_UNKNOWN)
+-		return 0644;
++		return allow_power_cap && spbm_cap_writable(p, ch) ? 0644 : 0444;
+ 	if (type == hwmon_power && attr == hwmon_power_max && ch < N_PWR &&
+ 	    p->pwr_max_off[ch] != OFF_UNKNOWN)
+ 		return 0444;
+@@ -255,6 +284,8 @@ static int spbm_write(struct device *dev, enum hwmon_sensor_types type,
+ 	    p->pwr_cap_off[ch] != OFF_UNKNOWN) {
+ 		u32 mw;
+ 
++		if (!allow_power_cap || !spbm_cap_writable(p, ch))
++			return -EPERM;
+ 		/* Do not turn negative, fractional or overflowing requests into reset. */
+ 		if (val < 0 || val % 1000 || val / 1000 > U32_MAX)
+ 			return -EINVAL;
+@@ -268,7 +299,7 @@ static int spbm_write(struct device *dev, enum hwmon_sensor_types type,
+ 		    mw < ioread32(p->base + p->pwr_min_off[ch]))
+ 			return -EINVAL;
+ 		iowrite32(mw, p->base + p->pwr_cap_off[ch]);
+-		iowrite32(1, p->base);	/* poke UPDATE_SPBM */
++		iowrite32(1, p->base + p->update_off[0]);
+ 		return 0;
+ 	}
+ 	return -EOPNOTSUPP;
+@@ -479,7 +510,11 @@ static int spbm_dsm_resolve_offsets(struct device *dev, acpi_handle handle,
+ 			    spbm_try_resolve(elem[ni].string.pointer,
+ 					     elem[oi].integer.value,
+ 					     pwr_eff_chans, p->pwr_eff_resolve,
+-					     N_PWR_EFF))
++					     N_PWR_EFF) ||
++			    spbm_try_resolve(elem[ni].string.pointer,
++					     elem[oi].integer.value,
++					     update_chans, p->update_off,
++					     N_UPDATE))
+ 				resolved++;
+ 		}
+ 	}
+@@ -716,6 +751,7 @@ static int spbm_probe(struct platform_device *pdev)
+ 	memset(p->temp_off, 0xFF, sizeof(p->temp_off));
+ 	memset(p->status_off, 0xFF, sizeof(p->status_off));
+ 	memset(p->pl_os_off, 0xFF, sizeof(p->pl_os_off));
++	memset(p->update_off, 0xFF, sizeof(p->update_off));
+ 
+ 	/* Ask _DSM which _CRS resource is "SPBM" */
+ 	spbm_idx = spbm_dsm_find_resource(adev->handle, "SPBM");
+@@ -743,7 +779,15 @@ static int spbm_probe(struct platform_device *pdev)
+ 	dev_info(dev, "resolved %d/%zu register offsets from _DSM\n",
+ 		 resolved,
+ 		 N_PWR + N_NRG + N_TEMP + N_STATUS + N_PL_OS + N_PWR_HIGH +
+-		 N_PWR_LOW + N_PWR_EFF);
++		 N_PWR_LOW + N_PWR_EFF + N_UPDATE);
++
++	/*
++	 * Whole-system power is what the driver is for, so a map without it
++	 * is not one this driver understands.
++	 */
++	if (p->pwr_off[0] == OFF_UNKNOWN)
++		return dev_err_probe(dev, -ENODEV, "_DSM did not give %s\n",
++				     pwr_chans[0].dsm_key);
+ 
+ 	/*
+ 	 * Map OS power limit offsets to power_cap on matching power channels.
+diff --git a/tests/test_driver_helpers.py b/tests/test_driver_helpers.py
+index f3a63ff..0fa1502 100644
+--- a/tests/test_driver_helpers.py
++++ b/tests/test_driver_helpers.py
+@@ -11,11 +11,15 @@ ROOT = Path(__file__).resolve().parent.parent
+ class DriverHelperTests(unittest.TestCase):
+     def test_dgx_cap_writes_reject_truncation_before_mmio(self):
+         source = (ROOT / 'spbm.c').read_text()
+-        start = source.index('static int spbm_write(')
+-        function = source[start:source.index('\n}\n', start) + 3]
++        functions = []
++        for name in ('static bool spbm_cap_writable(', 'static int spbm_write('):
++            start = source.index(name)
++            functions.append(source[start:source.index('\n}\n', start) + 3])
++        function = '\n'.join(functions)
+         code = r'''
+ #include <assert.h>
+ #include <errno.h>
++#include <stdbool.h>
+ #include <stdint.h>
+ #include <string.h>
+ typedef uint32_t u32;
+@@ -25,9 +29,10 @@ typedef uint32_t u32;
+ #define hwmon_power_cap 1
+ enum hwmon_sensor_types {hwmon_power,hwmon_temp};
+ struct device {int unused;};
+-struct spbm_priv {void *base;u32 pwr_cap_off[1],pwr_max_off[1],pwr_min_off[1];};
++struct spbm_priv {void *base;u32 pwr_cap_off[1],pwr_max_off[1],pwr_min_off[1],update_off[1];};
+ static u32 registers[1024];
+-static struct spbm_priv priv={registers,{0x100},{0x104},{0x108}};
++static struct spbm_priv priv={registers,{0x100},{0x104},{0x108},{0x10c}};
++static bool allow_power_cap;
+ static unsigned reads,writes;
+ static void *dev_get_drvdata(struct device *dev) {(void)dev;return &priv;}
+ static u32 ioread32(const void *address) {u32 value;reads++;memcpy(&value,address,4);return value;}
+@@ -36,6 +41,11 @@ static void iowrite32(u32 value,void *address) {writes++;memcpy(address,&value,4
+ int main(void)
+ {
+  struct device dev;
++ assert(spbm_write(&dev,hwmon_power,hwmon_power_cap,0,35000000)==-EPERM && !reads && !writes);
++ allow_power_cap=true;
++ priv.update_off[0]=OFF_UNKNOWN;
++ assert(spbm_write(&dev,hwmon_power,hwmon_power_cap,0,35000000)==-EPERM && !reads && !writes);
++ priv.update_off[0]=0x10c;
+  long invalid[]={-1,-999,-1000,1,1001,((long)U32_MAX+1)*1000};
+  for(unsigned i=0;i<sizeof(invalid)/sizeof(*invalid);i++) {
+   assert(spbm_write(&dev,hwmon_power,hwmon_power_cap,0,invalid[i])==-EINVAL);
+@@ -43,7 +53,7 @@ int main(void)
+  }
+  registers[0x104/4]=50000;registers[0x108/4]=10000;
+  assert(!spbm_write(&dev,hwmon_power,hwmon_power_cap,0,35000000));
+- assert(writes==2 && registers[0x100/4]==35000 && registers[0]==1);
++ assert(writes==2 && registers[0x100/4]==35000 && registers[0x10c/4]==1 && !registers[0]);
+  writes=0;
+  assert(spbm_write(&dev,hwmon_power,hwmon_power_cap,0,9000000)==-EINVAL && !writes);
+  assert(spbm_write(&dev,hwmon_power,hwmon_power_cap,0,51000000)==-EINVAL && !writes);
+-- 
+2.56.1
+

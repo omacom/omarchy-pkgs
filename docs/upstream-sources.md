@@ -319,7 +319,7 @@ Apple Silicon userland and audio packages originally taken from Asahi Linux's Ar
 `libretro-vice-git`, `quickshell-git`, `supergfxctl`. These were already
 excluded from automatic AUR updates and retain manual maintenance holds.
 
-**Held packages carrying a declared upstream watch or hook (7):**
+**Held packages carrying a declared upstream watch or hook (6):**
 - `cua-driver-bin`: Omarchy bumps it by hand after verifying Hyprland
   compatibility; keeps its `.omarchy/upstream.sh` hook and `min_release_age`,
   so lifting the hold means removing `"sync": false`. `cua-hyprland-plugin`
@@ -331,7 +331,7 @@ excluded from automatic AUR updates and retain manual maintenance holds.
   together. Keeps its watch until wheel names follow the release version.
 - `hyprland` and `wlroots0.20`: compositor/ABI pins bumped manually with their
   ecosystem and rebuild set.
-- `linuxqq`, `spark-hwmon-dkms`, and `yt6801-dkms`: retain their watch
+- `linuxqq` and `yt6801-dkms`: retain their watch
   declarations while held for manual verification.
 
 **Hardware, boot, firmware, and pinned local holds without upstream watches (22):**
