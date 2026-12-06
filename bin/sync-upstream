@@ -15,33 +15,17 @@ import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import quote
 
 BUILD_ROOT = Path(__file__).resolve().parent.parent
 LANES = ("reviewed", "auto-merge", "five-minute", "all")
-PROVIDERS = ("github", "git_tags", "npm", "debian", "watch")
 DURATION_UNITS = {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}
 
 PKGVER_RE = re.compile(r"[A-Za-z0-9._+]+\Z")
-CANDIDATE_VER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+]*\Z")
 PKGREL_RE = re.compile(r"[1-9][0-9]*(?:\.[0-9]+)?\Z")
 ARCH_KEY_RE = re.compile(r"[a-z0-9_]+\Z")
 SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
-DIGEST_RE = re.compile(r"sha256:([0-9a-f]{64})\Z")
-REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
-GIT_URL_RE = re.compile(r"https://\S+\.git\Z")
-HTTPS_URL_RE = re.compile(r"https://[^\s{}]+\Z")
-NPM_PKG_RE = re.compile(r"(?:@[a-z0-9_.-]+/)?[a-z0-9_.-]+\Z")
-NPM_TAG_RE = re.compile(r"[a-z0-9_.-]+\Z")
-DEB_PKG_RE = re.compile(r"[a-z0-9][a-z0-9+.-]*\Z")
-LOCAL_FILE_RE = re.compile(r"[A-Za-z0-9._+-]+\Z")
 DURATION_RE = re.compile(r"([0-9]{1,9})([smhd]?)\Z")
 ISO8601_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})\Z")
-GITHUB_TAG_RE = re.compile(r"v?([A-Za-z0-9._+]+)\Z")
-GITHUB_CURL_OPTS = (
-    "--http1.1", "--retry", "3", "--retry-max-time", "60",
-    "--connect-timeout", "20", "--max-time", "30", "-fsSL",
-)
 
 
 def _load_watch():
@@ -65,16 +49,6 @@ def log_info(msg: str) -> None: print(f"==> {msg}", flush=True)
 def log_ok(msg: str) -> None: print(f"✓ {msg}", flush=True)
 def log_warn(msg: str) -> None: print(f"⚠ {msg}", flush=True)
 def log_err(msg: str) -> None: print(f"✗ {msg}", file=sys.stderr, flush=True)
-
-
-def _escape_curl_quoted(value: str) -> str:
-    return value.replace("\\", "\\\\").replace('"', '\\"')
-
-
-def _check_token(token: str) -> str:
-    if any(c in token for c in ("\r", "\n", "\x00")):
-        raise SyncError("UPSTREAM_GITHUB_TOKEN contains invalid control characters")
-    return token
 
 
 def _write_private(path: Path, content: str) -> None:
@@ -106,10 +80,12 @@ def setup_github_api_netrc(temp_dir: Path, env: dict[str, str]) -> None:
     token = env.get("UPSTREAM_GITHUB_TOKEN", "")
     if not token:
         return
-    _check_token(token)
+    if any(c in token for c in ("\r", "\n", "\x00")):
+        raise SyncError("UPSTREAM_GITHUB_TOKEN contains invalid control characters")
     netrc = temp_dir / "netrc"
+    escaped = str(netrc).replace("\\", "\\\\").replace('"', '\\"')
     _write_private(netrc, f"machine api.github.com\nlogin x-access-token\npassword {token}\n")
-    _write_private(temp_dir / ".curlrc", f'netrc-optional\nnetrc-file = "{_escape_curl_quoted(str(netrc))}"\n')
+    _write_private(temp_dir / ".curlrc", f'netrc-optional\nnetrc-file = "{escaped}"\n')
     env["CURL_HOME"] = str(temp_dir)
 
 
@@ -119,14 +95,6 @@ def read_pkgbuild_scalar(pkgbuild: Path, name: str) -> str:
         if line.startswith(prefix):
             return line[len(prefix):].replace('"', "").replace("'", "")
     return ""
-
-
-def _current_pkgver(package_dir: Path) -> str:
-    pkgbuild = package_dir / "PKGBUILD"
-    value = read_pkgbuild_scalar(pkgbuild, "pkgver")
-    if not value:
-        raise SyncError(f"Could not read pkgver from {pkgbuild}")
-    return value
 
 
 def parse_min_release_age(meta: dict) -> int:
@@ -178,29 +146,16 @@ def branch_watch_key(meta: dict | None) -> str:
     return ""
 
 
-def upstream_provider(meta: dict | None) -> tuple[bool, str]:
+def has_watch(meta: dict | None) -> tuple[bool, bool]:
+    """Return (has_upstream_key, is_valid_watch_object)."""
     if not isinstance(meta, dict) or "upstream" not in meta:
-        return False, ""
+        return False, False
     up = meta["upstream"]
-    if not isinstance(up, dict):
-        return True, ""
-    found = [p for p in PROVIDERS if p in up]
-    return True, found[0] if len(found) == 1 else ""
+    return True, isinstance(up, dict) and set(up) == {"watch"} and isinstance(up["watch"], dict)
 
 
 def version_is_newer(candidate: str, current: str) -> bool:
     return candidate != current and watch.vercmp(candidate, current) > 0
-
-
-def validate_sources_map(sources: object) -> dict[str, list[str]]:
-    if not isinstance(sources, dict) or not sources:
-        raise SyncError("invalid upstream.sources mapping")
-    for arch, urls in sources.items():
-        if not isinstance(arch, str) or not ARCH_KEY_RE.fullmatch(arch):
-            raise SyncError(f"invalid architecture key in upstream.sources: '{arch}'")
-        if not isinstance(urls, list) or not urls or any(not isinstance(u, str) or not u for u in urls):
-            raise SyncError(f"invalid upstream.sources entry for '{arch}'")
-    return sources
 
 
 def validate_release(release: object) -> bool:
@@ -247,309 +202,10 @@ def apply_release(package_dir: Path, release: dict, pkgver: str, target_pkgrel: 
     _atomic_replace(pkgbuild, text.encode("utf-8"), verify=_verify)
 
 
-class NetworkClient:
-    """Thin I/O boundary so offline tests can swap only network fetches."""
-
-    def __init__(self, env: dict[str, str]):
-        self.env = env
-
-    def github_curl(self, url: str, *, extra_args: tuple[str, ...] = (), token: str = "") -> str:
-        tmp_dir = self.env.get("TMPDIR") or tempfile.gettempdir()
-        fd, out_name = tempfile.mkstemp(prefix="upstream-github.", dir=tmp_dir)
-        os.close(fd)
-        out_path = Path(out_name)
-        try:
-            cmd = ["curl", *GITHUB_CURL_OPTS, "-o", str(out_path), *extra_args]
-            if token:
-                cmd.extend(["--config", "-", url])
-                stdin_data = f'header = "Authorization: Bearer {_escape_curl_quoted(_check_token(token))}"\n'
-                subprocess.run(cmd, input=stdin_data, text=True, env=self.env, check=True)
-            else:
-                cmd.append(url)
-                subprocess.run(cmd, stdin=subprocess.DEVNULL, env=self.env, check=True)
-            return out_path.read_text(encoding="utf-8")
-        finally:
-            out_path.unlink(missing_ok=True)
-
-    def _https_get(self, url: str, dest: Path | None = None, *, errors: str = "strict") -> str:
-        cmd = ["curl", "--proto", "=https", "--proto-redir", "=https", "-fsSL"]
-        if dest is not None:
-            cmd.extend(["-o", str(dest)])
-        cmd.append(url)
-        proc = subprocess.run(
-            cmd, check=True, stdin=subprocess.DEVNULL,
-            stdout=(None if dest is not None else subprocess.PIPE), env=self.env,
-        )
-        return "" if dest is not None else proc.stdout.decode("utf-8", errors=errors)
-
-    def github_fetch_releases(self, repo: str) -> str:
-        return self.github_curl(f"https://api.github.com/repos/{repo}/releases?per_page=100", token=self.env.get("UPSTREAM_GITHUB_TOKEN", ""))
-
-    def github_fetch_checksums(self, repo: str, tag: str, asset: str) -> str:
-        return self.github_curl(f"https://github.com/{repo}/releases/download/{tag}/{asset}", extra_args=("--retry-all-errors",))
-
-    def git_tags_fetch_refs(self, repo: str) -> str:
-        proc = subprocess.run(
-            ["git", "ls-remote", "--tags", repo],
-            check=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, env=self.env,
-        )
-        return proc.stdout.decode("utf-8", errors="replace")
-
-    def npm_fetch_metadata(self, package: str) -> str:
-        return self._https_get(f"https://registry.npmjs.org/{quote(package, safe='')}")
-
-    def debian_fetch_packages(self, url: str) -> str:
-        return self._https_get(url, errors="replace")
-
-    def fetch_source(self, url: str, dest: Path) -> None:
-        self._https_get(url, dest=dest)
-
-
-def hash_sources(package_dir: Path, sources: dict[str, list[str]], pkgver: str, client: NetworkClient, *, tag: str = "", npm_tarball: str = "") -> dict:
-    validate_sources_map(sources)
-    result_sums: dict[str, list[str]] = {}
-    with tempfile.TemporaryDirectory(prefix="upstream-sources-") as work:
-        work_dir = Path(work)
-        index = 0
-        for arch, templates in sources.items():
-            sums: list[str] = []
-            for template in templates:
-                if template.startswith("file:"):
-                    name = template[5:]
-                    local_path = package_dir / name
-                    if not LOCAL_FILE_RE.fullmatch(name) or not local_path.is_file():
-                        raise SyncError(f"upstream source names an unsafe or missing local file: '{name}'")
-                    sums.append(watch.hash_file(local_path, "sha256"))
-                    continue
-                url = template.replace("{pkgver}", pkgver).replace("{tag}", tag).replace("{npm_tarball}", npm_tarball)
-                if not HTTPS_URL_RE.fullmatch(url):
-                    raise SyncError(f"upstream source template produced an unsafe URL: '{url}'")
-                index += 1
-                dest = work_dir / f"source-{index}"
-                try:
-                    client.fetch_source(url, dest)
-                except (subprocess.CalledProcessError, OSError) as exc:
-                    raise SyncError(f"could not fetch upstream source: {url}") from exc
-                sums.append(watch.hash_file(dest, "sha256"))
-            result_sums[arch] = sums
-    return {"pkgver": pkgver, "sha256sums": result_sums}
-
-
-def _validate_github_config(up: dict) -> tuple[str, bool, bool, str, dict[str, list[str]], dict[str, list[str]] | None]:
-    repo = up.get("github", "")
-    if not isinstance(repo, str) or not REPO_RE.fullmatch(repo):
-        raise SyncError(f"invalid upstream.github repository: '{repo or '<empty>'}'")
-    has_checksums = "checksums" in up
-    if has_checksums and (not isinstance(up["checksums"], str) or not up["checksums"]):
-        raise SyncError("upstream.checksums must be a non-empty string")
-    if "digests" in up and not isinstance(up["digests"], bool):
-        raise SyncError("upstream.digests must be true or false")
-    if "latest_only" in up and not isinstance(up["latest_only"], bool):
-        raise SyncError("upstream.latest_only must be true or false")
-    use_digests = bool(up.get("digests", False))
-    if has_checksums == use_digests:
-        raise SyncError("upstream must set either checksums or digests: true, not both")
-
-    assets = up.get("assets")
-    if not isinstance(assets, dict) or not assets:
-        raise SyncError("invalid upstream.assets mapping")
-    normalized: dict[str, list[str]] = {}
-    for arch, val in assets.items():
-        if not isinstance(arch, str) or not ARCH_KEY_RE.fullmatch(arch):
-            raise SyncError(f"invalid architecture key in upstream.assets: '{arch}'")
-        if isinstance(val, str) and val:
-            normalized[arch] = [val]
-        elif isinstance(val, list) and val and all(isinstance(x, str) and x for x in val) and len(set(val)) == len(val):
-            normalized[arch] = val
-        else:
-            raise SyncError(f"invalid upstream.assets entry for '{arch}'")
-
-    sources = validate_sources_map(up["sources"]) if "sources" in up else None
-    if sources is not None and (set(normalized) & set(sources)):
-        raise SyncError("upstream.assets and upstream.sources cannot target the same architecture")
-    return repo, use_digests, bool(up.get("latest_only", False)), up.get("checksums", ""), normalized, sources
-
-
-def github_upstream_release(package_dir: Path, meta: dict, min_age: int, client: NetworkClient, *, bypass: bool = False, now: dt.datetime | None = None) -> dict:
-    repo, use_digests, latest_only, checksums_name, assets, sources = _validate_github_config(meta["upstream"])
-    try:
-        releases = json.loads(client.github_fetch_releases(repo))
-    except (subprocess.CalledProcessError, json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
-        raise SyncError(f"could not fetch the release feed for {repo}") from exc
-    if not isinstance(releases, list):
-        raise SyncError(f"release feed for {repo} is not a JSON array")
-
-    stable = [r for r in releases if isinstance(r, dict) and not r.get("draft") and not r.get("prerelease")]
-    if latest_only:
-        stable = stable[:1]
-
-    current_time = now or dt.datetime.now(dt.timezone.utc)
-    candidates = 0
-    best: tuple[str, str, str, dict] | None = None
-    for rel in stable:
-        tag = rel.get("tag_name")
-        match = GITHUB_TAG_RE.fullmatch(tag) if isinstance(tag, str) else None
-        if not match:
-            raise SyncError(f"{repo} release has an unusable tag: {tag or '<empty>'}")
-        pkgver, published_at = match.group(1), rel.get("published_at")
-        published = parse_iso8601(published_at)
-        if published is None:
-            raise SyncError(f"{repo} release {tag} has an invalid published_at: {published_at or '<empty>'}")
-        candidates += 1
-        if min_age > 0 and (current_time - published).total_seconds() < min_age:
-            if bypass:
-                print(f"Bypassing release-age gate for {repo} {tag}", file=sys.stderr)
-            else:
-                continue
-        if best is None or watch.vercmp(pkgver, best[1]) > 0:
-            best = (tag, pkgver, published_at, rel)
-
-    if candidates == 0:
-        raise SyncError(f"no stable releases found in the feed for {repo}")
-    if best is None:
-        print(f"every recent {repo} release is still inside the release-age quarantine; skipping", file=sys.stderr)
-        return {}
-
-    best_tag, best_pkgver, best_published_at, best_rel = best
-    if best_pkgver == _current_pkgver(package_dir):
-        return {}
-
-    manifest_rows: list[tuple[str, str]] = []
-    if not use_digests:
-        try:
-            manifest = client.github_fetch_checksums(repo, best_tag, checksums_name)
-        except (subprocess.CalledProcessError, UnicodeDecodeError, OSError) as exc:
-            raise SyncError(f"could not fetch {checksums_name} for {repo} {best_tag}") from exc
-        manifest_rows = [(parts[0], parts[1]) for line in manifest.splitlines() if len(parts := line.split()) >= 2]
-
-    rel_assets = best_rel.get("assets") if isinstance(best_rel.get("assets"), list) else []
-    sha256sums: dict[str, list[str]] = {}
-    for arch, templates in assets.items():
-        sums: list[str] = []
-        for template in templates:
-            filename = template.replace("{pkgver}", best_pkgver).replace("{tag}", best_tag)
-            if use_digests:
-                digests = [m.group(1) for a in rel_assets if isinstance(a, dict) and a.get("name") == filename and isinstance(a.get("digest"), str) and (m := DIGEST_RE.fullmatch(a["digest"]))]
-                checksum, source_label = (digests[0] if digests else ""), "the release API digest"
-            else:
-                wanted = (filename, f"./{filename}", f"*{filename}")
-                matches = [h for h, name in manifest_rows if name in wanted]
-                checksum, source_label = (matches[0] if matches else ""), checksums_name
-            if not SHA256_RE.fullmatch(checksum):
-                raise SyncError(f"no valid checksum for {filename} in {repo} {best_tag} {source_label}")
-            sums.append(checksum)
-        sha256sums[arch] = sums
-
-    if sources is not None:
-        sha256sums.update(hash_sources(package_dir, sources, best_pkgver, client, tag=best_tag)["sha256sums"])
-    return {"pkgver": best_pkgver, "published_at": best_published_at, "sha256sums": sha256sums}
-
-
-def git_tags_upstream_release(package_dir: Path, meta: dict, client: NetworkClient) -> dict:
-    up = meta["upstream"]
-    repo, pattern = up.get("git_tags", ""), up.get("tag_pattern", "")
-    if not isinstance(repo, str) or not GIT_URL_RE.fullmatch(repo) or not isinstance(pattern, str) or pattern.count("{pkgver}") != 1:
-        raise SyncError("invalid git_tags provider configuration")
-    sources = validate_sources_map(up.get("sources"))
-    prefix, suffix = pattern.split("{pkgver}", 1)
-    try:
-        refs = client.git_tags_fetch_refs(repo)
-    except (subprocess.CalledProcessError, OSError) as exc:
-        raise SyncError(f"could not fetch tags from {repo}") from exc
-
-    best_pkgver = best_tag = ""
-    version_tags: dict[str, str] = {}
-    for line in refs.splitlines():
-        if "refs/tags/" not in line:
-            continue
-        tag = line.split("refs/tags/", 1)[1].removesuffix("^{}")
-        if not (tag.startswith(prefix) and tag.endswith(suffix) and len(tag) >= len(prefix) + len(suffix)):
-            continue
-        candidate = tag[len(prefix): len(tag) - len(suffix) if suffix else len(tag)]
-        if not CANDIDATE_VER_RE.fullmatch(candidate):
-            continue
-        if candidate in version_tags and version_tags[candidate] != tag:
-            raise SyncError(f"multiple tags map to pkgver {candidate}: {version_tags[candidate]} and {tag}")
-        version_tags[candidate] = tag
-        if not best_pkgver or watch.vercmp(candidate, best_pkgver) > 0:
-            best_pkgver, best_tag = candidate, tag
-
-    if not best_pkgver:
-        raise SyncError(f"no usable tags found at {repo}")
-    if watch.vercmp(best_pkgver, _current_pkgver(package_dir)) <= 0:
-        return {}
-    return hash_sources(package_dir, sources, best_pkgver, client, tag=best_tag)
-
-
-def npm_upstream_release(package_dir: Path, meta: dict, client: NetworkClient) -> dict:
-    up = meta["upstream"]
-    package, dist_tag = up.get("npm", ""), up.get("dist_tag", "latest")
-    if not isinstance(package, str) or not NPM_PKG_RE.fullmatch(package) or not isinstance(dist_tag, str) or not NPM_TAG_RE.fullmatch(dist_tag):
-        raise SyncError("invalid npm provider configuration")
-    sources = validate_sources_map(up.get("sources"))
-    try:
-        data = json.loads(client.npm_fetch_metadata(package))
-    except (subprocess.CalledProcessError, json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
-        raise SyncError(f"could not fetch npm metadata for {package}") from exc
-    if not isinstance(data, dict):
-        raise SyncError(f"npm returned an unusable {package} release")
-
-    dist_tags = data.get("dist-tags") if isinstance(data.get("dist-tags"), dict) else {}
-    versions = data.get("versions") if isinstance(data.get("versions"), dict) else {}
-    times = data.get("time") if isinstance(data.get("time"), dict) else {}
-    pkgver = dist_tags.get(dist_tag, "")
-    ver_obj = versions.get(pkgver) if isinstance(pkgver, str) else None
-    dist = ver_obj.get("dist") if isinstance(ver_obj, dict) and isinstance(ver_obj.get("dist"), dict) else {}
-    tarball = dist.get("tarball", "")
-    published_at = times.get(pkgver, "") if isinstance(pkgver, str) else ""
-    if not isinstance(pkgver, str) or not CANDIDATE_VER_RE.fullmatch(pkgver) or not isinstance(tarball, str) or not tarball.startswith("https://registry.npmjs.org/"):
-        raise SyncError(f"npm returned an unusable {package} release")
-    if watch.vercmp(pkgver, _current_pkgver(package_dir)) <= 0:
-        return {}
-    release = hash_sources(package_dir, sources, pkgver, client, tag=pkgver, npm_tarball=tarball)
-    if isinstance(published_at, str) and published_at:
-        release["published_at"] = published_at
-    return release
-
-
-def debian_upstream_release(package_dir: Path, meta: dict, client: NetworkClient) -> dict:
-    up = meta["upstream"]
-    index_url, package = up.get("debian", ""), up.get("package", "")
-    if not isinstance(index_url, str) or not HTTPS_URL_RE.fullmatch(index_url) or not isinstance(package, str) or not DEB_PKG_RE.fullmatch(package):
-        raise SyncError("invalid Debian Packages provider configuration")
-    sources = validate_sources_map(up.get("sources"))
-    try:
-        raw = client.debian_fetch_packages(index_url).replace("\r", "")
-    except (subprocess.CalledProcessError, OSError) as exc:
-        raise SyncError(f"could not fetch Debian Packages index: {index_url}") from exc
-
-    best_pkgver = ""
-    for stanza in re.split(r"\n\s*\n", raw):
-        name = version = ""
-        for line in stanza.splitlines():
-            if line.startswith("Package: "):
-                name = line[9:]
-            elif line.startswith("Version: "):
-                version = line[9:]
-        if name != package:
-            continue
-        if not CANDIDATE_VER_RE.fullmatch(version):
-            raise SyncError(f"{package} has an unusable Debian version: {version or '<empty>'}")
-        if not best_pkgver or watch.vercmp(version, best_pkgver) > 0:
-            best_pkgver = version
-
-    if not best_pkgver:
-        raise SyncError(f"no usable {package} release found in {index_url}")
-    if watch.vercmp(best_pkgver, _current_pkgver(package_dir)) <= 0:
-        return {}
-    return hash_sources(package_dir, sources, best_pkgver, client, tag=best_pkgver)
-
-
 @dataclass
 class SyncRunner:
     pkgbuilds_dir: Path
     lane: str
-    client: NetworkClient
     fetcher: object
     env: dict[str, str]
     specific_mode: bool = False
@@ -608,14 +264,14 @@ class SyncRunner:
         if isinstance(meta, dict) and meta.get("sync") is False:
             return "skip", f"Skipping {package}: upstream updates held by sync=false"
 
-        has_upstream, provider = upstream_provider(meta)
-        if has_upstream and not provider:
-            raise SyncError(f"Package {package} has an unusable or ambiguous upstream declaration")
-        if provider and hook.is_file():
-            raise SyncError(f"Package {package} declares both an upstream provider and an upstream.sh hook; keep exactly one")
-        if not provider and not hook.is_file():
+        has_upstream, valid_watch = has_watch(meta)
+        if has_upstream and not valid_watch:
+            raise SyncError(f"Package {package} has an unusable upstream declaration (expected upstream.watch)")
+        if valid_watch and hook.is_file():
+            raise SyncError(f"Package {package} declares both an upstream watch and an upstream.sh hook; keep exactly one")
+        if not valid_watch and not hook.is_file():
             if self.specific_mode:
-                raise SyncError(f"Package {package} has neither an upstream declaration nor .omarchy/upstream.sh")
+                raise SyncError(f"Package {package} has neither an upstream watch nor .omarchy/upstream.sh")
             return "skip", f"Skipping {package}: no upstream source"
 
         try:
@@ -624,7 +280,7 @@ class SyncRunner:
             raise SyncError(f"Invalid min_release_age in {package_dir / '.omarchy/package.json'}") from exc
 
         log_info(f"Checking {package} for upstream releases...")
-        if provider == "watch":
+        if valid_watch:
             try:
                 res = watch.sync(package_dir, self.fetcher, min_age=min_age)
             except Exception as exc:
@@ -632,31 +288,23 @@ class SyncRunner:
                 raise SyncError(f"Upstream watch failed for {package}") from exc
             return ("updated", f"  {res['before']} -> {res['after']}") if res["status"] == "updated" else ("skip", f"  {res['reason']}")
 
-        bypass = self.env.get("BYPASS_MIN_RELEASE_AGE") == "1"
-        if provider == "github":
-            release = github_upstream_release(package_dir, meta, min_age, self.client, bypass=bypass)
-        elif provider == "git_tags":
-            release = git_tags_upstream_release(package_dir, meta, self.client)
-        elif provider == "npm":
-            release = npm_upstream_release(package_dir, meta, self.client)
-        elif provider == "debian":
-            release = debian_upstream_release(package_dir, meta, self.client)
-        else:
-            release = self._run_hook(package, package_dir, min_age)
-
+        release = self._run_hook(package, package_dir, min_age)
         if "pkgver" not in release:
             return "skip", "  No upstream update reported"
         if not validate_release(release):
             raise SyncError(f"Upstream hook for {package} reported a malformed release")
 
+        bypass = self.env.get("BYPASS_MIN_RELEASE_AGE") == "1"
         age = release_age_status(release, min_age, bypass=bypass)
         if age == 1:
             return "warn_skip", f"  Reported release is inside the {min_age}s minimum release age; leaving it alone"
         if age == 2:
-            raise SyncError(f"min_release_age is set for {package} but its source reported no usable published_at; refusing an unverifiable release")
+            raise SyncError(f"min_release_age is set for {package} but its hook reported no usable published_at; refusing an unverifiable release")
 
         pkgver, pkgrel = release["pkgver"], release.get("pkgrel", "")
-        cur_ver, cur_rel = _current_pkgver(package_dir), read_pkgbuild_scalar(pkgbuild, "pkgrel")
+        cur_ver, cur_rel = read_pkgbuild_scalar(pkgbuild, "pkgver"), read_pkgbuild_scalar(pkgbuild, "pkgrel")
+        if not cur_ver:
+            raise SyncError(f"Could not read pkgver from {pkgbuild}")
 
         target_rel = "1"
         if pkgver == cur_ver:
@@ -816,7 +464,6 @@ def main(argv: list[str] | None = None) -> int:
         runner = SyncRunner(
             pkgbuilds_dir=pkgbuilds_dir,
             lane=args.lane,
-            client=NetworkClient(env),
             fetcher=watch.Fetcher(temp_dir / "watch-cache"),
             env=env,
             specific_mode=bool(args.packages),
