@@ -1,0 +1,450 @@
+drm: support scaled/cropped primary-plane scanout and YUV color encoding
+
+Allow compositors to specify optional source (16.16 fixed-point buffer-pixel)
+and destination (integer CRTC-pixel) geometry plus YUV COLOR_ENCODING
+(BT.601 / BT.709 / BT.2020) on COutputState for primary-plane direct scanout.
+
+Also allow scanning out a buffer whose DRM format differs from the output's
+swapchain format (such as NV12 or P010 video buffers on a primary plane that
+advertises them) without triggering a modeset or failing async commits, and
+clear FB_DAMAGE_CLIPS when scanout geometry is active so DRM drivers do not
+clip against unscaled coordinates.
+
+Not yet upstream.
+
+diff --git a/include/aquamarine/backend/DRM.hpp b/include/aquamarine/backend/DRM.hpp
+index 55a441f..e8479cf 100644
+--- a/include/aquamarine/backend/DRM.hpp
++++ b/include/aquamarine/backend/DRM.hpp
+@@ -150,8 +150,9 @@ namespace Aquamarine {
+                 uint32_t hotspot_y;
+                 uint32_t in_fence_fd;
+                 uint32_t color_range;
++                uint32_t color_encoding;
+             } values;
+-            uint32_t props[18] = {0};
++            uint32_t props[19] = {0};
+         };
+         UDRMPlaneProps props;
+ 
+@@ -164,6 +165,17 @@ namespace Aquamarine {
+             uint32_t props[2] = {0};
+         };
+         UDRMPlaneColorRange colorRange;
++
++        // only valid when color_encoding != 0; 0xFFFFFFFFu means unsupported by plane
++        union UDRMPlaneColorEncoding {
++            struct {
++                uint32_t BT601;
++                uint32_t BT709;
++                uint32_t BT2020;
++            } values;
++            uint32_t props[3] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
++        };
++        UDRMPlaneColorEncoding colorEncoding;
+     };
+ 
+     struct SDRMCRTC {
+@@ -415,7 +427,10 @@ namespace Aquamarine {
+             uint16_t          contentType = 0;
+             uint32_t          crtcID      = 0;
+             bool              propsCached = false;
+-            eOutputColorRange colorRange  = AQ_OUTPUT_COLOR_RANGE_AUTO;
++            eOutputColorRange                    colorRange    = AQ_OUTPUT_COLOR_RANGE_AUTO;
++            eOutputColorEncoding                 colorEncoding = AQ_OUTPUT_COLOR_ENCODING_AUTO;
++            std::optional<Hyprutils::Math::CBox> scanoutSrcBox;
++            std::optional<Hyprutils::Math::CBox> scanoutDstBox;
+         } atomic;
+ 
+         union UDRMConnectorProps {
+diff --git a/include/aquamarine/backend/drm/Atomic.hpp b/include/aquamarine/backend/drm/Atomic.hpp
+index 735f95d..8ff6b62 100644
+--- a/include/aquamarine/backend/drm/Atomic.hpp
++++ b/include/aquamarine/backend/drm/Atomic.hpp
+@@ -44,7 +44,8 @@ namespace Aquamarine {
+         bool         addRaw(uint32_t id, uint32_t prop, uint64_t val) noexcept;
+         SAsyncResult submitAsync(int drmFD, uint32_t flags, uint64_t commitID) noexcept;
+         void         planeProps(Hyprutils::Memory::CSharedPointer<SDRMPlane> plane, Hyprutils::Memory::CSharedPointer<CDRMFB> fb, uint32_t crtc, Hyprutils::Math::Vector2D pos,
+-                                eOutputColorRange colorRange = AQ_OUTPUT_COLOR_RANGE_AUTO);
++                                eOutputColorRange colorRange = AQ_OUTPUT_COLOR_RANGE_AUTO, const std::optional<Hyprutils::Math::CBox>& srcBox = std::nullopt,
++                                const std::optional<Hyprutils::Math::CBox>& dstBox = std::nullopt, eOutputColorEncoding colorEncoding = AQ_OUTPUT_COLOR_ENCODING_AUTO);
+         void         planePropsPos(Hyprutils::Memory::CSharedPointer<SDRMPlane> plane, Hyprutils::Math::Vector2D pos);
+ 
+         void         rollback(SDRMConnectorCommitData& data);
+diff --git a/include/aquamarine/output/Output.hpp b/include/aquamarine/output/Output.hpp
+index fc83283..861497c 100644
+--- a/include/aquamarine/output/Output.hpp
++++ b/include/aquamarine/output/Output.hpp
+@@ -6,6 +6,7 @@
+ #include <optional>
+ #include <hyprutils/signal/Signal.hpp>
+ #include <hyprutils/memory/SharedPtr.hpp>
++#include <hyprutils/math/Box.hpp>
+ #include <hyprutils/math/Region.hpp>
+ #include <hyprutils/math/Mat3x3.hpp>
+ #include <hyprutils/os/FileDescriptor.hpp>
+@@ -46,6 +47,13 @@ namespace Aquamarine {
+         AQ_OUTPUT_COLOR_RANGE_LIMITED,  // force limited (16-235) range
+     };
+ 
++    enum eOutputColorEncoding : uint32_t {
++        AQ_OUTPUT_COLOR_ENCODING_AUTO = 0, // leave the driver default
++        AQ_OUTPUT_COLOR_ENCODING_BT601,
++        AQ_OUTPUT_COLOR_ENCODING_BT709,
++        AQ_OUTPUT_COLOR_ENCODING_BT2020,
++    };
++
+     class IOutput;
+ 
+     class COutputState {
+@@ -90,6 +98,9 @@ namespace Aquamarine {
+             hdr_output_metadata                            hdrMetadata    = {};
+             uint16_t                                       contentType    = DRM_MODE_CONTENT_TYPE_GRAPHICS;
+             eOutputColorRange                              colorRange     = AQ_OUTPUT_COLOR_RANGE_AUTO;
++            eOutputColorEncoding                           colorEncoding  = AQ_OUTPUT_COLOR_ENCODING_AUTO;
++            std::optional<Hyprutils::Math::CBox>           scanoutSrcBox; // buffer-pixel space (may be fractional)
++            std::optional<Hyprutils::Math::CBox>           scanoutDstBox; // CRTC-pixel space (integer)
+             uint8_t                                        maxBpc         = 0; // max link bits per component. 0 = unset (use the highest the connector allows)
+         };
+ 
+@@ -139,6 +150,8 @@ namespace Aquamarine {
+         void                  setHDRMetadata(const hdr_output_metadata& metadata);
+         void                  setContentType(const uint16_t drmContentType);
+         void                  setColorRange(eOutputColorRange range);
++        void                  setColorEncoding(eOutputColorEncoding encoding);
++        void                  setScanoutGeometry(std::optional<Hyprutils::Math::CBox> srcBox, std::optional<Hyprutils::Math::CBox> dstBox);
+         void                  setMaxBpc(uint8_t maxBpc); 
+ 
+       private:
+diff --git a/src/backend/drm/DRM.cpp b/src/backend/drm/DRM.cpp
+index e2bc16b..8d955e0 100644
+--- a/src/backend/drm/DRM.cpp
++++ b/src/backend/drm/DRM.cpp
+@@ -1683,6 +1683,9 @@ bool Aquamarine::SDRMPlane::init(drmModePlane* plane) {
+     if (props.values.color_range)
+         getDRMPlaneColorRange(backend->gpu->fd, props.values.color_range, &colorRange);
+ 
++    if (props.values.color_encoding)
++        getDRMPlaneColorEncoding(backend->gpu->fd, props.values.color_encoding, &colorEncoding);
++
+     if (!getDRMProp(backend->gpu->fd, id, props.values.type, &type))
+         return false;
+ 
+@@ -2840,14 +2843,22 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
+     bool formatMismatch = false;
+     if (data.mainFB) {
+         if (const auto params = data.mainFB->buffer->dmabuf(); params.success && params.format != STATE.drmFormat) {
+-            // formats mismatch. Update the state format and roll with it
+-            backend->backend->log(AQ_LOG_WARNING,
+-                                  std::format("drm: Formats mismatch in commit, buffer is {} but output is set to {}. Modesetting to {}", fourccToName(params.format),
+-                                              fourccToName(STATE.drmFormat), fourccToName(params.format)));
+-            data.outputState.drmFormat = params.format;
+-            formatMismatch             = true;
+-            // TODO: reject if tearing? We will miss a frame event!
+-            flags &= ~DRM_MODE_PAGE_FLIP_ASYNC; // we cannot modeset with async pf
++            const bool planeSupportsFormat =
++                connector->crtc->primary && std::ranges::any_of(connector->crtc->primary->formats, [&](const auto& f) { return f.drmFormat == params.format; });
++            if (planeSupportsFormat && !NEEDS_RECONFIG) {
++                TRACE(backend->backend->log(AQ_LOG_TRACE,
++                                            std::format("drm: Scanning out {} directly without modeset (output format {})", fourccToName(params.format),
++                                                        fourccToName(STATE.drmFormat))));
++            } else {
++                // formats mismatch. Update the state format and roll with it
++                backend->backend->log(AQ_LOG_WARNING,
++                                      std::format("drm: Formats mismatch in commit, buffer is {} but output is set to {}. Modesetting to {}", fourccToName(params.format),
++                                                  fourccToName(STATE.drmFormat), fourccToName(params.format)));
++                data.outputState.drmFormat = params.format;
++                formatMismatch             = true;
++                // TODO: reject if tearing? We will miss a frame event!
++                flags &= ~DRM_MODE_PAGE_FLIP_ASYNC; // we cannot modeset with async pf
++            }
+         }
+     }
+ 
+@@ -2889,7 +2900,8 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
+     // making larger modes unreachable.
+     // If the consumer already reconfigured the swapchain to the new size, attach a fresh buffer from it.
+     bool acquiredModesetBuffer = false;
+-    if (data.modeset && data.mainFB && swapchain && data.mainFB->buffer->size != MODE->pixelSize && swapchain->currentOptions().size == MODE->pixelSize) {
++    if (data.modeset && data.mainFB && swapchain && !STATE.scanoutDstBox.has_value() && data.mainFB->buffer->size != MODE->pixelSize &&
++        swapchain->currentOptions().size == MODE->pixelSize) {
+         if (auto newBuf = swapchain->next(nullptr); newBuf) {
+             if (auto newFB = CDRMFB::create(newBuf, backend, nullptr); newFB && !newFB->dead) {
+                 data.mainFB           = newFB;
+@@ -3255,8 +3267,12 @@ Aquamarine::IOutput::SCommitSubmission Aquamarine::CDRMOutput::commitAsync(const
+ 
+     const auto MAIN_BUFFER = data.mainFB ? data.mainFB->buffer.lock() : nullptr;
+     const auto ATTRS       = MAIN_BUFFER ? MAIN_BUFFER->dmabuf() : SDMABUFAttrs{};
+-    if (ATTRS.success && ATTRS.format != STATE.drmFormat)
+-        return {.error = ENOTSUP};
++    if (ATTRS.success && ATTRS.format != STATE.drmFormat) {
++        const bool planeSupportsFormat =
++            connector->crtc->primary && std::ranges::any_of(connector->crtc->primary->formats, [&](const auto& f) { return f.drmFormat == ATTRS.format; });
++        if (!planeSupportsFormat)
++            return {.error = ENOTSUP};
++    }
+ 
+     if (options.lateCursor && cursorVisible && connector->crtc->cursor)
+         data.committed |= COutputState::AQ_OUTPUT_STATE_CURSOR_POS;
+diff --git a/src/backend/drm/Props.cpp b/src/backend/drm/Props.cpp
+index 4c1e3cf..9aa8ddd 100644
+--- a/src/backend/drm/Props.cpp
++++ b/src/backend/drm/Props.cpp
+@@ -57,6 +57,7 @@ static const struct prop_info crtc_info[] = {
+ 
+ static const struct prop_info plane_info[] = {
+ #define INDEX(name) (offsetof(SDRMPlane::UDRMPlaneProps, values.name) / sizeof(uint32_t))
++    {.name = "COLOR_ENCODING", .index = INDEX(color_encoding)},
+     {.name = "COLOR_RANGE", .index = INDEX(color_range)},
+     {.name = "CRTC_H", .index = INDEX(crtc_h)},
+     {.name = "CRTC_ID", .index = INDEX(crtc_id)},
+@@ -85,6 +86,14 @@ static const struct prop_info colorrange_info[] = {
+ #undef INDEX
+ };
+ 
++static const struct prop_info colorencoding_info[] = {
++#define INDEX(name) (offsetof(SDRMPlane::UDRMPlaneColorEncoding, values.name) / sizeof(uint32_t))
++    {.name = "ITU-R BT.2020 YCbCr", .index = INDEX(BT2020)},
++    {.name = "ITU-R BT.601 YCbCr", .index = INDEX(BT601)},
++    {.name = "ITU-R BT.709 YCbCr", .index = INDEX(BT709)},
++#undef INDEX
++};
++
+ namespace Aquamarine {
+ 
+     static int comparePropInfo(const void* arg1, const void* arg2) {
+@@ -151,6 +160,10 @@ namespace Aquamarine {
+         return scanPropertyEnum(fd, id, out->props, colorrange_info, sizeof(colorrange_info) / sizeof(colorrange_info[0]));
+     }
+ 
++    bool getDRMPlaneColorEncoding(int fd, uint32_t id, SDRMPlane::UDRMPlaneColorEncoding* out) {
++        return scanPropertyEnum(fd, id, out->props, colorencoding_info, sizeof(colorencoding_info) / sizeof(colorencoding_info[0]));
++    }
++
+     bool getDRMProp(int fd, uint32_t obj, uint32_t prop, uint64_t* ret) {
+         drmModeObjectProperties* props = drmModeObjectGetProperties(fd, obj, DRM_MODE_OBJECT_ANY);
+         if (!props)
+diff --git a/src/backend/drm/Props.hpp b/src/backend/drm/Props.hpp
+index 6b5a626..3aabc6d 100644
+--- a/src/backend/drm/Props.hpp
++++ b/src/backend/drm/Props.hpp
+@@ -8,6 +8,7 @@ namespace Aquamarine {
+     bool  getDRMCRTCProps(int fd, uint32_t id, SDRMCRTC::UDRMCRTCProps* out);
+     bool  getDRMPlaneProps(int fd, uint32_t id, SDRMPlane::UDRMPlaneProps* out);
+     bool  getDRMPlaneColorRange(int fd, uint32_t id, SDRMPlane::UDRMPlaneColorRange* out);
++    bool  getDRMPlaneColorEncoding(int fd, uint32_t id, SDRMPlane::UDRMPlaneColorEncoding* out);
+     bool  getDRMProp(int fd, uint32_t obj, uint32_t prop, uint64_t* ret);
+     void* getDRMPropBlob(int fd, uint32_t obj, uint32_t prop, size_t* ret_len);
+     char* getDRMPropEnum(int fd, uint32_t obj, uint32_t prop_id);
+diff --git a/src/backend/drm/impl/Atomic.cpp b/src/backend/drm/impl/Atomic.cpp
+index d7182f0..5fd3798 100644
+--- a/src/backend/drm/impl/Atomic.cpp
++++ b/src/backend/drm/impl/Atomic.cpp
+@@ -1,5 +1,7 @@
+ #include <aquamarine/backend/drm/Atomic.hpp>
++#include <algorithm>
+ #include <cerrno>
++#include <cmath>
+ #include <cstdint>
+ #include <cstring>
+ #include <drm_mode.h>
+@@ -16,6 +18,24 @@ using namespace Hyprutils::Memory;
+ using namespace Hyprutils::Math;
+ #define SP CSharedPointer
+ 
++static std::optional<uint32_t> resolvePlaneColorEncoding(const SP<SDRMPlane>& plane, eOutputColorEncoding colorEncoding) {
++    if (!plane || !plane->props.values.color_encoding)
++        return std::nullopt;
++
++    uint32_t encVal = 0xFFFFFFFFu;
++    switch (colorEncoding) {
++        case AQ_OUTPUT_COLOR_ENCODING_BT601: encVal = plane->colorEncoding.values.BT601; break;
++        case AQ_OUTPUT_COLOR_ENCODING_BT709: encVal = plane->colorEncoding.values.BT709; break;
++        case AQ_OUTPUT_COLOR_ENCODING_BT2020: encVal = plane->colorEncoding.values.BT2020; break;
++        case AQ_OUTPUT_COLOR_ENCODING_AUTO: return std::nullopt;
++    }
++
++    if (encVal == 0xFFFFFFFFu)
++        return std::nullopt;
++
++    return encVal;
++}
++
+ Aquamarine::CDRMAtomicRequest::CDRMAtomicRequest(Hyprutils::Memory::CWeakPointer<CDRMBackend> backend_) : backend(backend_), req(drmModeAtomicAlloc()) {
+     if (!req)
+         failed = true;
+@@ -86,7 +106,8 @@ bool Aquamarine::CDRMAtomicRequest::restateConnectors(SP<SDRMConnector> self) {
+             // head we are restating rather than ours.
+             const auto saved = conn;
+             conn             = c;
+-            planeProps(c->crtc->primary, c->crtc->primary->front, c->crtc->id, {}, c->atomic.colorRange);
++            planeProps(c->crtc->primary, c->crtc->primary->front, c->crtc->id, {}, c->atomic.colorRange, c->atomic.scanoutSrcBox, c->atomic.scanoutDstBox,
++                       c->atomic.colorEncoding);
+             conn = saved;
+         }
+ 
+@@ -132,7 +153,8 @@ CDRMAtomicRequest::SAsyncResult Aquamarine::CDRMAtomicRequest::submitAsync(int d
+ }
+ 
+ void Aquamarine::CDRMAtomicRequest::planeProps(Hyprutils::Memory::CSharedPointer<SDRMPlane> plane, Hyprutils::Memory::CSharedPointer<CDRMFB> fb, uint32_t crtc,
+-                                               Hyprutils::Math::Vector2D pos, eOutputColorRange colorRange) {
++                                               Hyprutils::Math::Vector2D pos, eOutputColorRange colorRange, const std::optional<Hyprutils::Math::CBox>& srcBox,
++                                               const std::optional<Hyprutils::Math::CBox>& dstBox, eOutputColorEncoding colorEncoding) {
+ 
+     if (failed)
+         return;
+@@ -153,12 +175,21 @@ void Aquamarine::CDRMAtomicRequest::planeProps(Hyprutils::Memory::CSharedPointer
+                                    plane->props.values.fb_id, plane->props.values.crtc_id)));
+ 
+     // src_ are 16.16 fixed point (lol)
+-    add(plane->id, plane->props.values.src_x, 0);
+-    add(plane->id, plane->props.values.src_y, 0);
+-    add(plane->id, plane->props.values.src_w, ((uint64_t)fb->buffer->size.x) << 16);
+-    add(plane->id, plane->props.values.src_h, ((uint64_t)fb->buffer->size.y) << 16);
+-    add(plane->id, plane->props.values.crtc_w, (uint32_t)fb->buffer->size.x);
+-    add(plane->id, plane->props.values.crtc_h, (uint32_t)fb->buffer->size.y);
++    const uint64_t sx = srcBox ? (uint64_t)std::max<long long>(0, std::llround(srcBox->x * 65536.0)) : 0;
++    const uint64_t sy = srcBox ? (uint64_t)std::max<long long>(0, std::llround(srcBox->y * 65536.0)) : 0;
++    const uint64_t sw = srcBox ? (uint64_t)std::max<long long>(0, std::llround(srcBox->w * 65536.0)) : (((uint64_t)fb->buffer->size.x) << 16);
++    const uint64_t sh = srcBox ? (uint64_t)std::max<long long>(0, std::llround(srcBox->h * 65536.0)) : (((uint64_t)fb->buffer->size.y) << 16);
++    const int64_t  dx = dstBox ? (int64_t)std::llround(dstBox->x) : (int64_t)pos.x;
++    const int64_t  dy = dstBox ? (int64_t)std::llround(dstBox->y) : (int64_t)pos.y;
++    const uint32_t dw = dstBox ? (uint32_t)std::max<long long>(0, std::llround(dstBox->w)) : (uint32_t)fb->buffer->size.x;
++    const uint32_t dh = dstBox ? (uint32_t)std::max<long long>(0, std::llround(dstBox->h)) : (uint32_t)fb->buffer->size.y;
++
++    add(plane->id, plane->props.values.src_x, sx);
++    add(plane->id, plane->props.values.src_y, sy);
++    add(plane->id, plane->props.values.src_w, sw);
++    add(plane->id, plane->props.values.src_h, sh);
++    add(plane->id, plane->props.values.crtc_w, dw);
++    add(plane->id, plane->props.values.crtc_h, dh);
+     add(plane->id, plane->props.values.fb_id, fb->id);
+     add(plane->id, plane->props.values.crtc_id, crtc);
+ 
+@@ -177,7 +208,17 @@ void Aquamarine::CDRMAtomicRequest::planeProps(Hyprutils::Memory::CSharedPointer
+             add(plane->id, plane->props.values.color_range, *rangeVal);
+     }
+ 
+-    planePropsPos(plane, pos);
++    if (colorEncoding != AQ_OUTPUT_COLOR_ENCODING_AUTO) {
++        const auto encVal = resolvePlaneColorEncoding(plane, colorEncoding);
++        if (!encVal) {
++            backend->log(AQ_LOG_DEBUG, std::format("atomic planeProps: plane {} does not support requested COLOR_ENCODING {}", plane->id, (uint32_t)colorEncoding));
++            failed = true;
++            return;
++        }
++        add(plane->id, plane->props.values.color_encoding, *encVal);
++    }
++
++    planePropsPos(plane, {(double)dx, (double)dy});
+ }
+ 
+ void Aquamarine::CDRMAtomicRequest::planePropsPos(Hyprutils::Memory::CSharedPointer<SDRMPlane> plane, Hyprutils::Math::Vector2D pos) {
+@@ -301,7 +342,7 @@ void Aquamarine::CDRMAtomicRequest::addConnector(Hyprutils::Memory::CSharedPoint
+             add(connector->crtc->id, connector->crtc->props.values.vrr_enabled, (uint64_t)STATE.adaptiveSync);
+ 
+         if (!keepPicture) {
+-            planeProps(connector->crtc->primary, data.mainFB, connector->crtc->id, {}, STATE.colorRange);
++            planeProps(connector->crtc->primary, data.mainFB, connector->crtc->id, {}, STATE.colorRange, STATE.scanoutSrcBox, STATE.scanoutDstBox, STATE.colorEncoding);
+ 
+             if (connector->output->supportsExplicit && (data.committed & COutputState::AQ_OUTPUT_STATE_EXPLICIT_IN_FENCE) && STATE.explicitInFence >= 0)
+                 add(connector->crtc->primary->id, connector->crtc->primary->props.values.in_fence_fd, STATE.explicitInFence);
+@@ -476,8 +517,11 @@ void Aquamarine::CDRMAtomicImpl::finalizeAsync(CDRMAtomicRequest& request, SP<SD
+     connector->atomic.contentType = data.atomic.contentType;
+     connector->atomic.crtcID      = data.atomic.crtcID;
+     connector->atomic.propsCached = true;
+-    connector->atomic.colorRange  = data.outputState.colorRange;
+-    connector->atomic.vrrEnabled  = data.outputState.adaptiveSync;
++    connector->atomic.colorRange    = data.outputState.colorRange;
++    connector->atomic.colorEncoding = data.outputState.colorEncoding;
++    connector->atomic.scanoutSrcBox = data.outputState.scanoutSrcBox;
++    connector->atomic.scanoutDstBox = data.outputState.scanoutDstBox;
++    connector->atomic.vrrEnabled    = data.outputState.adaptiveSync;
+     connector->output->vrrActive  = data.outputState.adaptiveSync;
+     if (data.atomic.ctmd)
+         connector->crtc->atomic.ctmStateKnown = true;
+@@ -488,6 +532,14 @@ bool Aquamarine::CDRMAtomicImpl::prepareConnector(Hyprutils::Memory::CSharedPoin
+     const bool  enable = data.enabled;
+     const auto& MODE   = STATE.mode ? STATE.mode : STATE.customMode;
+ 
++    if (enable && data.mainFB && connector->crtc && connector->crtc->primary && STATE.colorEncoding != AQ_OUTPUT_COLOR_ENCODING_AUTO) {
++        if (!resolvePlaneColorEncoding(connector->crtc->primary, STATE.colorEncoding)) {
++            connector->backend->backend->log(
++                AQ_LOG_DEBUG, std::format("atomic drm: plane {} does not support requested COLOR_ENCODING {}", connector->crtc->primary->id, (uint32_t)STATE.colorEncoding));
++            return false;
++        }
++    }
++
+     if (data.modeset) {
+         if (!enable)
+             data.atomic.modeBlob = 0;
+@@ -590,7 +642,7 @@ bool Aquamarine::CDRMAtomicImpl::prepareConnector(Hyprutils::Memory::CSharedPoin
+     }
+ 
+     if ((data.committed & COutputState::AQ_OUTPUT_STATE_DAMAGE) && connector->crtc->primary->props.values.fb_damage_clips && MODE) {
+-        if (data.damage.empty())
++        if (data.damage.empty() || STATE.scanoutSrcBox.has_value() || STATE.scanoutDstBox.has_value())
+             data.atomic.fbDamage = 0;
+         else {
+             TRACE(connector->backend->backend->log(AQ_LOG_TRACE, std::format("atomic drm: clipping damage to pixel size {}", MODE->pixelSize)));
+@@ -655,8 +707,11 @@ bool Aquamarine::CDRMAtomicImpl::commit(Hyprutils::Memory::CSharedPointer<SDRMCo
+                 connector->atomic.colorspace  = data.atomic.colorspace;
+                 connector->atomic.contentType = data.atomic.contentType;
+                 connector->atomic.crtcID      = data.atomic.crtcID;
+-                connector->atomic.propsCached = true;
+-                connector->atomic.colorRange  = data.outputState.colorRange;
++                connector->atomic.propsCached   = true;
++                connector->atomic.colorRange    = data.outputState.colorRange;
++                connector->atomic.colorEncoding = data.outputState.colorEncoding;
++                connector->atomic.scanoutSrcBox = data.outputState.scanoutSrcBox;
++                connector->atomic.scanoutDstBox = data.outputState.scanoutDstBox;
+                 if (data.atomic.ctmd)
+                     connector->crtc->atomic.ctmStateKnown = true;
+ 
+@@ -704,8 +759,11 @@ bool Aquamarine::CDRMAtomicImpl::commit(Hyprutils::Memory::CSharedPointer<SDRMCo
+             connector->atomic.colorspace  = data.atomic.colorspace;
+             connector->atomic.contentType = data.atomic.contentType;
+             connector->atomic.crtcID      = data.atomic.crtcID;
+-            connector->atomic.propsCached = true;
+-            connector->atomic.colorRange  = data.outputState.colorRange;
++            connector->atomic.propsCached   = true;
++            connector->atomic.colorRange    = data.outputState.colorRange;
++            connector->atomic.colorEncoding = data.outputState.colorEncoding;
++            connector->atomic.scanoutSrcBox = data.outputState.scanoutSrcBox;
++            connector->atomic.scanoutDstBox = data.outputState.scanoutDstBox;
+             if (data.atomic.ctmd)
+                 connector->crtc->atomic.ctmStateKnown = true;
+         }
+diff --git a/src/backend/drm/impl/Legacy.cpp b/src/backend/drm/impl/Legacy.cpp
+index 5c30486..895dce3 100644
+--- a/src/backend/drm/impl/Legacy.cpp
++++ b/src/backend/drm/impl/Legacy.cpp
+@@ -144,6 +144,8 @@ bool Aquamarine::CDRMLegacyImpl::commitInternal(Hyprutils::Memory::CSharedPointe
+ }
+ 
+ bool Aquamarine::CDRMLegacyImpl::testInternal(Hyprutils::Memory::CSharedPointer<SDRMConnector> connector, SDRMConnectorCommitData& data) {
++    if (data.outputState.colorEncoding != AQ_OUTPUT_COLOR_ENCODING_AUTO || data.outputState.scanoutSrcBox.has_value() || data.outputState.scanoutDstBox.has_value())
++        return false;
+     return true; // TODO: lol
+ }
+ 
+diff --git a/src/output/Output.cpp b/src/output/Output.cpp
+index 30056f6..684c85a 100644
+--- a/src/output/Output.cpp
++++ b/src/output/Output.cpp
+@@ -254,6 +254,15 @@ void Aquamarine::COutputState::setColorRange(eOutputColorRange range) {
+     internalState.colorRange = range;
+ }
+ 
++void Aquamarine::COutputState::setColorEncoding(eOutputColorEncoding encoding) {
++    internalState.colorEncoding = encoding;
++}
++
++void Aquamarine::COutputState::setScanoutGeometry(std::optional<Hyprutils::Math::CBox> srcBox, std::optional<Hyprutils::Math::CBox> dstBox) {
++    internalState.scanoutSrcBox = srcBox;
++    internalState.scanoutDstBox = dstBox;
++}
++
+ void Aquamarine::COutputState::setMaxBpc(uint8_t maxBpc) {
+     internalState.maxBpc = maxBpc;
+     markCommitted(AQ_OUTPUT_STATE_MAX_BPC);
