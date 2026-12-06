@@ -95,3 +95,35 @@ echo '{"source":"local"}' > "$T/carch-branch/.omarchy/package.json"
 [[ $(package_pkgbuild_var "$T/carch-branch" pkgrel x86_64) == "3" ]] && pass "package_pkgbuild_var reads pkgrel for x86_64" || fail "pkgrel read for x86_64"
 [[ $(package_pkgbuild_var "$T/carch-branch" _suffix aarch64) == "arm64" ]] && pass "package_pkgbuild_var follows CARCH" || fail "arch-specific value follows CARCH"
 ! package_pkgbuild_var "$T/carch-branch" pkgver armv7h >/dev/null 2>&1 && pass "package_pkgbuild_var reports failure on unsupported arch" || fail "package_pkgbuild_var accepted unsupported arch"
+
+# packages_for_upstream_sync accepts an optional lane filter matching package_in_lane,
+# including hook-only packages and malformed upstream declarations.
+lane_root="$T/lane-filter"
+for d in five-pkg auto-pkg rev-pkg hook-five bad-up plain-pkg; do
+  mkdir -p "$lane_root/$d/.omarchy"
+  printf "pkgname=%s\npkgver=1.0\npkgrel=1\n" "$d" > "$lane_root/$d/PKGBUILD"
+done
+echo "{\"source\": \"local\", \"auto_merge\": true, \"sync_cadence\": \"five-minute\", $watch}" > "$lane_root/five-pkg/.omarchy/package.json"
+echo "{\"source\": \"local\", \"auto_merge\": true, $watch}" > "$lane_root/auto-pkg/.omarchy/package.json"
+echo "{\"source\": \"local\", $watch}" > "$lane_root/rev-pkg/.omarchy/package.json"
+echo "{\"source\": \"local\", \"auto_merge\": true, \"sync_cadence\": \"five-minute\"}" > "$lane_root/hook-five/.omarchy/package.json"
+touch "$lane_root/hook-five/.omarchy/upstream.sh"
+echo "{\"source\": \"local\", \"upstream\": false}" > "$lane_root/bad-up/.omarchy/package.json"
+echo "{\"source\": \"local\"}" > "$lane_root/plain-pkg/.omarchy/package.json"
+
+[[ $(PKGBUILDS_DIR="$lane_root" packages_for_upstream_sync five-minute | tr "\n" " ") == "five-pkg hook-five " ]] &&
+  pass "packages_for_upstream_sync five-minute selects only five-minute packages" ||
+  fail "packages_for_upstream_sync five-minute returned: $(PKGBUILDS_DIR="$lane_root" packages_for_upstream_sync five-minute | tr "\n" " ")"
+[[ $(PKGBUILDS_DIR="$lane_root" packages_for_upstream_sync auto-merge | tr "\n" " ") == "auto-pkg " ]] &&
+  pass "packages_for_upstream_sync auto-merge selects only hourly auto-merge packages" ||
+  fail "packages_for_upstream_sync auto-merge returned: $(PKGBUILDS_DIR="$lane_root" packages_for_upstream_sync auto-merge | tr "\n" " ")"
+[[ $(PKGBUILDS_DIR="$lane_root" packages_for_upstream_sync reviewed | tr "\n" " ") == "bad-up rev-pkg " ]] &&
+  pass "packages_for_upstream_sync reviewed includes malformed upstream and excludes auto-merge" ||
+  fail "packages_for_upstream_sync reviewed returned: $(PKGBUILDS_DIR="$lane_root" packages_for_upstream_sync reviewed | tr "\n" " ")"
+[[ $(PKGBUILDS_DIR="$lane_root" packages_for_upstream_sync all | tr "\n" " ") == "auto-pkg bad-up five-pkg hook-five rev-pkg " ]] &&
+  pass "packages_for_upstream_sync all selects every upstream package" ||
+  fail "packages_for_upstream_sync all returned: $(PKGBUILDS_DIR="$lane_root" packages_for_upstream_sync all | tr "\n" " ")"
+rc=0
+out=$(PKGBUILDS_DIR="$lane_root" packages_for_upstream_sync bogus 2>&1) || rc=$?
+[[ $rc -eq 2 && $out == *"invalid lane: bogus"* ]] &&
+  pass "packages_for_upstream_sync rejects invalid lane" || fail "unexpected invalid lane result (rc=$rc): $out"

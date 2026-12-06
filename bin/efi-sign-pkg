@@ -10,11 +10,13 @@ Uses battle-tested upstream tools for all crypto and PE signing:
 from __future__ import annotations
 
 import argparse
+import base64
 from collections import deque
 from contextlib import contextmanager
 import gzip
 import hashlib
 import io
+import json
 import os
 import re
 import struct
@@ -22,6 +24,10 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from typing import Any
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 ARCH_PE_MACHINE: dict[str, tuple[int, str]] = {
@@ -47,6 +53,11 @@ SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 MD5_RE = re.compile(r"^[0-9a-f]{32}$")
 PAX_STANDARD_FIELDS = frozenset({"path", "linkpath", "size", "uid", "gid", "uname", "gname"})
 TAR_EOF_BYTES = 1024
+GITHUB_API = "https://api.github.com"
+SIGNER_AUDIENCE = "omarchy-signer"
+BUILD_PR_WORKFLOW = ".github/workflows/build-pr.yml"
+UA = "omarchy-pkgs-efi-sign"
+HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
 class VerifyError(Exception):
@@ -137,22 +148,7 @@ def check_pe_signature_only_diff(
     if dw_len <= 8 or dw_len > cert_size or ((dw_len + 7) // 8) * 8 != cert_size:
         raise VerifyError(f"WIN_CERTIFICATE dwLength={dw_len} inconsistent with cert_size={cert_size}")
     # Minimal ASN.1 DER SEQUENCE TLV length must match dw_len - 8 (zero slack bytes).
-    der = signed[cert_off + 8 : cert_off + dw_len]
-    if len(der) < 2 or der[0] != 0x30:
-        raise VerifyError("WIN_CERTIFICATE payload is not an ASN.1 DER SEQUENCE")
-    first_len = der[1]
-    if first_len < 0x80:
-        tlv_len = 2 + first_len
-    else:
-        nbytes = first_len & 0x7F
-        if nbytes == 0 or nbytes > 4 or len(der) < 2 + nbytes or der[2] == 0:
-            raise VerifyError("invalid ASN.1 DER SEQUENCE length encoding")
-        content_len = int.from_bytes(der[2 : 2 + nbytes], "big")
-        if content_len < 0x80:
-            raise VerifyError("non-minimal ASN.1 DER SEQUENCE length encoding")
-        tlv_len = 2 + nbytes + content_len
-    if tlv_len != len(der):
-        raise VerifyError(f"DER SEQUENCE length {tlv_len} != WIN_CERTIFICATE payload {len(der)}")
+    _validate_der_sequence(signed[cert_off + 8 : cert_off + dw_len])
     if signed[cert_off + dw_len :] != b"\x00" * (len(signed) - cert_off - dw_len):
         raise VerifyError("non-zero padding after WIN_CERTIFICATE")
 
@@ -722,6 +718,249 @@ def cmd_inspect(args: argparse.Namespace) -> None:
         print(f"{pkgname}\t{arch}\t{target_name}\t{raw_pe_sha}")
 
 
+
+def _http_req(
+    url: str,
+    *,
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+    data: bytes | None = None,
+    timeout: float = 60.0,
+) -> tuple[int, bytes]:
+    hdrs = {"User-Agent": UA, **(headers or {})}
+    req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.read()
+    except urllib.error.HTTPError as exc:
+        try:
+            return exc.code, exc.read()
+        finally:
+            exc.close()
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise VerifyError(f"{method} {url}: {exc}") from exc
+
+
+def _gh_json(path: str, token: str) -> Any:
+    url = f"{GITHUB_API.rstrip('/')}/{path.lstrip('/')}"
+    hdrs = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
+    status, body = _http_req(url, headers=hdrs, timeout=60.0)
+    if status != 200:
+        detail = body.decode("utf-8", "replace")[:300]
+        raise VerifyError(f"GitHub API {path}: HTTP {status}: {detail}")
+    try:
+        return json.loads(body)
+    except json.JSONDecodeError as exc:
+        raise VerifyError(f"GitHub API {path}: invalid JSON: {exc}") from exc
+
+
+def _gh_is_ancestor(repo: str, token: str, base: str, head: str) -> bool:
+    if base == head:
+        return True
+    if subprocess.run(["git", "merge-base", "--is-ancestor", "--", base, head], stderr=subprocess.DEVNULL, check=False).returncode == 0:
+        return True
+    url = f"{GITHUB_API.rstrip('/')}/repos/{repo}/compare/{urllib.parse.quote(base)}...{urllib.parse.quote(head)}?per_page=1"
+    status, body = _http_req(
+        url,
+        headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
+        timeout=60.0,
+    )
+    if status == 404:
+        return False
+    if status != 200:
+        detail = body.decode("utf-8", "replace")[:300]
+        raise VerifyError(f"GitHub compare {base}...{head}: HTTP {status}: {detail}")
+    return json.loads(body).get("status") in ("ahead", "identical")
+
+
+def _oidc_token(audience: str) -> str:
+    req_url = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL", "")
+    req_tok = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "")
+    if not req_url or not req_tok:
+        raise VerifyError("ACTIONS_ID_TOKEN_REQUEST_URL and ACTIONS_ID_TOKEN_REQUEST_TOKEN are required")
+    sep = "&" if "?" in req_url else "?"
+    url = f"{req_url}{sep}audience={urllib.parse.quote(audience, safe='')}"
+    status, body = _http_req(
+        url,
+        headers={"Authorization": f"Bearer {req_tok}", "Accept": "application/json"},
+        timeout=30.0,
+    )
+    if status != 200:
+        detail = body.decode("utf-8", "replace")[:300]
+        raise VerifyError(f"OIDC token ({audience}): HTTP {status}: {detail}")
+    tok = json.loads(body).get("value", "")
+    if not tok:
+        raise VerifyError(f"OIDC token ({audience}) response missing value")
+    return tok
+
+
+def _validate_der_sequence(der: bytes) -> None:
+    if len(der) < 2 or der[0] != 0x30:
+        raise VerifyError("detached signature is not an ASN.1 DER SEQUENCE")
+    first_len = der[1]
+    if first_len < 0x80:
+        tlv_len = 2 + first_len
+    else:
+        nbytes = first_len & 0x7F
+        if nbytes == 0 or nbytes > 4 or len(der) < 2 + nbytes or der[2] == 0:
+            raise VerifyError("invalid ASN.1 DER SEQUENCE length in detached signature")
+        content_len = int.from_bytes(der[2 : 2 + nbytes], "big")
+        if content_len < 0x80:
+            raise VerifyError("non-minimal ASN.1 DER SEQUENCE length in detached signature")
+        tlv_len = 2 + nbytes + content_len
+    if tlv_len != len(der):
+        raise VerifyError(f"detached signature DER length {tlv_len} != payload length {len(der)}")
+
+
+def _find_pr_index_artifact(
+    repo: str, token: str, sha: str, pkg_dir: str, arch: str, tree: str
+) -> tuple[int, int]:
+    want_name = f"index-{pkg_dir}-{arch}-{tree}.json"
+    q = urllib.parse.quote(want_name)
+    arts = [
+        a
+        for a in _gh_json(f"/repos/{repo}/actions/artifacts?name={q}&per_page=100", token).get("artifacts", [])
+        if a.get("name") == want_name and not a.get("expired")
+    ]
+    for art in sorted(arts, key=lambda a: a.get("created_at", ""), reverse=True):
+        wrun = (art.get("workflow_run") or {}).get("id")
+        if not wrun:
+            continue
+        run = _gh_json(f"/repos/{repo}/actions/runs/{wrun}", token)
+        if run.get("status") != "completed" or run.get("conclusion") != "success":
+            continue
+        if run.get("path") != BUILD_PR_WORKFLOW or run.get("event") != "pull_request":
+            continue
+        head_sha = run.get("head_sha", "")
+        head_branch = run.get("head_branch", "")
+        head_repo = run.get("head_repository") or {}
+        head_repo_id = head_repo.get("id", 0)
+        owner = (head_repo.get("owner") or {}).get("login", "")
+        if not (head_sha and head_branch and head_repo_id and owner):
+            continue
+        head_spec = urllib.parse.quote(f"{owner}:{head_branch}")
+        pulls = _gh_json(f"/repos/{repo}/pulls?state=all&head={head_spec}&per_page=100", token)
+        for pr in pulls:
+            if (pr.get("base") or {}).get("ref") != "master":
+                continue
+            if not pr.get("merged_at") or not pr.get("merge_commit_sha"):
+                continue
+            if ((pr.get("head") or {}).get("repo") or {}).get("id") != head_repo_id:
+                continue
+            if (pr.get("head") or {}).get("sha") != head_sha:
+                continue
+            if _gh_is_ancestor(repo, token, pr["merge_commit_sha"], sha):
+                return int(art["id"]), int(wrun)
+    raise VerifyError(
+        f"no valid merged build-pr.yml index artifact {want_name!r} found for {pkg_dir} ({arch}); "
+        "re-run build-pr.yml on the PR before merging"
+    )
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def cmd_sign(args: argparse.Namespace) -> None:
+    token = os.environ.get("GH_TOKEN", "")
+    if not token:
+        raise VerifyError("GH_TOKEN is required")
+    if not HEX40_RE.match(args.sha):
+        raise VerifyError(f"invalid --sha {args.sha!r}")
+    try:
+        raw_targets = json.loads(args.targets_json)
+    except json.JSONDecodeError as exc:
+        raise VerifyError(f"invalid --targets-json: {exc}") from exc
+    if not isinstance(raw_targets, list) or not raw_targets:
+        raise VerifyError("--targets-json must be a non-empty JSON array")
+
+    targets: list[tuple[str, str, str]] = []
+    seen_targets: dict[tuple[str, str], str] = {}
+    for item in raw_targets:
+        if not isinstance(item, dict):
+            raise VerifyError(f"invalid target entry: {item!r}")
+        pkg_dir = str(item.get("package", ""))
+        arch = str(item.get("arch", ""))
+        tree = str(item.get("tree", ""))
+        if (pkg_dir, arch) not in EFI_SIGN_TARGETS:
+            raise VerifyError(f"unsupported EFI signing target ({pkg_dir!r}, {arch!r})")
+        if not HEX40_RE.match(tree):
+            raise VerifyError(f"invalid tree hash {tree!r} for {pkg_dir} ({arch})")
+        prev = seen_targets.get((pkg_dir, arch))
+        if prev is not None:
+            if prev != tree:
+                raise VerifyError(f"conflicting tree hashes for {pkg_dir} ({arch}): {prev} vs {tree}")
+            continue
+        seen_targets[(pkg_dir, arch)] = tree
+        targets.append((pkg_dir, arch, tree))
+
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    run_ids: dict[str, int] = {}
+
+    for pkg_dir, arch, tree in targets:
+        art_id, run_id = _find_pr_index_artifact(args.repo, token, args.sha, pkg_dir, arch, tree)
+        # Single-use OIDC token: request a fresh token for every POST /v1/efi call.
+        bearer = _oidc_token(SIGNER_AUDIENCE)
+        req_body = json.dumps({"arch": arch, "artifact_id": art_id}).encode("utf-8")
+        status, body = _http_req(
+            args.signer_url,
+            method="POST",
+            headers={"Authorization": f"Bearer {bearer}", "Content-Type": "application/json"},
+            data=req_body,
+            timeout=args.timeout,
+        )
+        if status != 200:
+            detail = body.decode("utf-8", "replace").strip()[:500]
+            raise VerifyError(f"signer refused {pkg_dir} ({arch}, artifact {art_id}): HTTP {status}: {detail}")
+        try:
+            resp = json.loads(body)
+        except json.JSONDecodeError as exc:
+            raise VerifyError(f"signer returned invalid JSON for {pkg_dir} ({arch}): {exc}") from exc
+        sigs = resp.get("signatures")
+        if not isinstance(sigs, list) or len(sigs) != 1 or not isinstance(sigs[0], dict):
+            raise VerifyError(f"signer returned unexpected signatures list for {pkg_dir} ({arch})")
+        sig = sigs[0]
+        got_pkg = sig.get("package")
+        if not isinstance(got_pkg, str) or "/" in got_pkg or not got_pkg.endswith(f"-{arch}.pkg.tar.zst"):
+            raise VerifyError(f"signer returned invalid package name {got_pkg!r} for {pkg_dir} ({arch})")
+        target_path = str(sig.get("target_path", ""))
+        if not EFI_SIGN_TARGETS[(pkg_dir, arch)].match(target_path):
+            raise VerifyError(f"signer returned unexpected target_path {target_path!r} for {pkg_dir} ({arch})")
+        raw_sha = str(sig.get("raw_sha256", ""))
+        auth_sha = str(sig.get("authenticode_sha256", ""))
+        if not SHA256_RE.match(raw_sha) or not SHA256_RE.match(auth_sha):
+            raise VerifyError(f"signer returned invalid SHA-256 digests for {pkg_dir} ({arch})")
+        sig_b64 = sig.get("signature")
+        if not isinstance(sig_b64, str) or not sig_b64:
+            raise VerifyError(f"signer returned empty signature for {pkg_dir} ({arch})")
+        try:
+            der = base64.b64decode(sig_b64, validate=True)
+        except Exception as exc:
+            raise VerifyError(f"signer returned invalid base64 signature for {pkg_dir} ({arch}): {exc}") from exc
+        _validate_der_sequence(der)
+
+        sig_path = out_dir / f"{raw_sha}.sig"
+        if sig_path.is_file() and sig_path.read_bytes() != der:
+            raise VerifyError(f"conflicting detached signatures for raw SHA-256 {raw_sha}")
+        _atomic_write_bytes(sig_path, der)
+
+        run_ids[f"{pkg_dir}:{arch}"] = run_id
+        policy = str(resp.get("policy", ""))
+        print(
+            f"signed {pkg_dir} ({arch}): {target_path} raw={raw_sha[:12]} auth={auth_sha[:12]} "
+            f"run={run_id} policy={policy}"
+        )
+
+    _atomic_write_bytes(out_dir / "run-ids.json", (json.dumps(run_ids, indent=2) + "\n").encode("utf-8"))
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Attach and verify detached EFI signatures in Arch packages.")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -770,6 +1009,15 @@ def main(argv: list[str] | None = None) -> int:
     p_inspect.add_argument("--sig-dir", help="Directory containing <sha256>.sig files")
     p_inspect.add_argument("raw_pkg", help="Input unsigned .pkg.tar.zst")
     p_inspect.set_defaults(func=cmd_inspect)
+
+    p_sign = sub.add_parser("sign", help="Request detached EFI signatures from the signing service")
+    p_sign.add_argument("--signer-url", required=True, help="POST /v1/efi endpoint URL")
+    p_sign.add_argument("--repo", required=True, help="GitHub repository (owner/name)")
+    p_sign.add_argument("--sha", required=True, help="Merged commit SHA on master")
+    p_sign.add_argument("--targets-json", required=True, help="JSON array of {package, arch, tree} targets")
+    p_sign.add_argument("--timeout", type=float, default=300.0, help="HTTP timeout per request in seconds")
+    p_sign.add_argument("--out", required=True, help="Output directory for <sha256>.sig and run-ids.json")
+    p_sign.set_defaults(func=cmd_sign)
 
     args = parser.parse_args(argv)
     try:
