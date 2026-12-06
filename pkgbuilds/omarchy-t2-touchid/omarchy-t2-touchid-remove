@@ -1,0 +1,201 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+
+set -euo pipefail
+
+pam_dir=${OMARCHY_T2_PAM_DIR:-/etc/pam.d}
+state_dir=${OMARCHY_T2_STATE_DIR:-/var/lib/t2-touchid}
+backup_dir=${OMARCHY_T2_BACKUP_DIR:-$state_dir/pam-backups}
+pam_lock=${OMARCHY_T2_PAM_LOCK:-/run/lock/t2-touchid-pam.lock}
+config_file=${OMARCHY_T2_CONFIG_FILE:-/etc/t2-touchid.conf}
+
+usage() {
+  cat <<'EOF'
+Usage: omarchy-t2-touchid-remove [--force-pam] [--package-removal] [--purge-private-data]
+
+Disable Apple T2 Touch ID integration and restore PAM and stock fprintd.service.
+Preserves /var/lib/t2-touchid, /etc/t2-touchid.conf, and encrypted credentials
+unless --purge-private-data is passed.
+EOF
+}
+
+force_pam=0
+package_removal=0
+purge_private=0
+for arg in "$@"; do
+  case $arg in
+    --force-pam) force_pam=1 ;;
+    --package-removal) package_removal=1 ;;
+    --purge-private-data) purge_private=1 ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; exit 2 ;;
+  esac
+done
+
+install_owned() {
+  if (( EUID == 0 )); then
+    install -o root -g root "$@"
+  else
+    install "$@"
+  fi
+}
+
+validate_home_dir() {
+  local home=$1
+  [[ $home =~ ^/[A-Za-z0-9._/-]+$ ]] &&
+    [[ $home != *//* && $home != */../* && $home != */./* && $home != */.. && $home != */. ]] &&
+    [[ -d $home && $(realpath -e -- "$home") == "$home" ]]
+}
+
+restore_pam_file() {
+  local name=$1 mode=$2
+  local target=$pam_dir/$1
+  local backup=$backup_dir/$1.original absent=$backup_dir/$1.absent installed=$backup_dir/$1.installed
+  local tmp=""
+
+  [[ -f $backup || -f $absent ]] || return 0
+  [[ ! -L $target ]] || { echo "Unsafe PAM symlink: $target" >&2; return 1; }
+
+  if [[ -f $backup ]] && cmp -s -- "$target" "$backup"; then
+    :
+  elif [[ -f $absent && ! -e $target ]]; then
+    :
+  elif [[ -e $target ]]; then
+    if (( ! force_pam )) && { [[ ! -f $installed ]] || ! cmp -s -- "$target" "$installed"; }; then
+      if (( package_removal )); then
+        if [[ $mode == "apply" ]]; then
+          echo "Keeping modified PAM file: $target (restore manually if needed)" >&2
+        fi
+        return 0
+      fi
+      echo "Refusing to overwrite modified PAM file: $target (use --force-pam to override)" >&2
+      return 1
+    fi
+  fi
+
+  [[ $mode == "check" ]] && return 0
+
+  if [[ -f $backup ]]; then
+    if ! cmp -s -- "$target" "$backup"; then
+      tmp=$(mktemp "$pam_dir/.$name.t2.XXXXXX")
+      trap '[[ -z ${tmp:-} ]] || rm -f -- "$tmp"; trap - RETURN' RETURN
+      install_owned -m 0644 "$backup" "$tmp"
+      mv -f -- "$tmp" "$target"
+      tmp=""
+    fi
+  else
+    rm -f -- "$target"
+  fi
+  rm -f -- "$backup" "$absent" "$installed"
+}
+
+restore_pam_stack() {
+  local mode=$1 name
+  for name in sudo polkit-1 omarchy-lock-fingerprint; do
+    restore_pam_file "$name" "$mode" || return 1
+  done
+}
+
+rebuild_boot_images() {
+  if command -v omarchy-boot-rebuild >/dev/null 2>&1; then
+    omarchy-boot-rebuild
+  elif command -v limine-mkinitcpio >/dev/null 2>&1; then
+    limine-mkinitcpio
+  else
+    mkinitcpio -P
+  fi
+}
+
+if [[ ${OMARCHY_T2_SOURCE_ONLY:-0} == "1" ]]; then
+  return 0 2>/dev/null || exit 0
+fi
+
+if (( EUID != 0 )); then
+  args=()
+  (( ! force_pam )) || args+=(--force-pam)
+  (( ! package_removal )) || args+=(--package-removal)
+  (( ! purge_private )) || args+=(--purge-private-data)
+  exec sudo "$0" "${args[@]}"
+fi
+
+target_user=""
+target_home=""
+target_uid=""
+if [[ -r $config_file && ! -L $config_file ]]; then
+  target_user=$(sed -n 's/^T2_TOUCHID_USER=//p' "$config_file" | tail -n 1)
+  if [[ $target_user =~ ^[a-z_][a-z0-9_-]*$ ]]; then
+    target_home=$(getent passwd "$target_user" | cut -d: -f6)
+    target_uid=$(id -u -- "$target_user" 2>/dev/null || true)
+  fi
+fi
+
+install -d -o root -g root -m 0755 "$(dirname -- "$pam_lock")"
+exec 9>"$pam_lock"
+flock -x 9
+
+restore_pam_stack check
+restore_pam_stack apply
+
+systemctl disable --now \
+  fprintd.service \
+  t2-touchid-adaptive-sync.service \
+  t2-touchid-post-reboot.service \
+  t2-biometric-ready.service \
+  t2-native-first-run.service \
+  t2-biometric-port-refresh.service \
+  t2-bridge-network.service \
+  t2-credential-unlock.service \
+  t2-interactive-unlock.service \
+  t2-keybag-load.service 2>/dev/null || true
+
+# Leave any SEP-pinned live t2_sep_transport resident until the next reboot.
+systemctl disable t2-sep-transport.service 2>/dev/null || true
+
+modprobe_changed=0
+if [[ -e /etc/modprobe.d/t2-sep-transport.conf || -e /etc/modprobe.d/t2-sep-boot-state.conf ]]; then
+  modprobe_changed=1
+fi
+
+rm -f -- \
+  /etc/systemd/system/fprintd.service \
+  /etc/systemd/system/fprintd.service.d/05-account-home.conf \
+  /etc/systemd/system/fprintd.service.d/10-authority.conf \
+  /etc/systemd/system/t2-native-first-run.service.d/10-authority.conf \
+  /etc/systemd/system/t2-touchid-adaptive-sync.service.d/05-account-home.conf \
+  /etc/dbus-1/system.d/99-t2-touchid-fprint.conf \
+  /etc/modprobe.d/t2-sep-transport.conf \
+  /etc/modprobe.d/t2-sep-boot-state.conf
+
+rmdir \
+  /etc/systemd/system/fprintd.service.d \
+  /etc/systemd/system/t2-native-first-run.service.d \
+  /etc/systemd/system/t2-touchid-adaptive-sync.service.d 2>/dev/null || true
+
+if [[ -n $target_user ]] && validate_home_dir "$target_home"; then
+  runuser -u "$target_user" -- rm -f -- \
+    "$target_home/.config/systemd/user/t2-touchid-alert.service" \
+    "$target_home/.config/systemd/user/t2-touchid-failure.service" \
+    "$target_home/.config/systemd/user/t2-touchid-success.service" 2>/dev/null || true
+  if [[ $target_uid =~ ^[0-9]+$ && -S /run/user/$target_uid/bus ]]; then
+    runuser -u "$target_user" -- env \
+      XDG_RUNTIME_DIR="/run/user/$target_uid" \
+      DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$target_uid/bus" \
+      systemctl --user daemon-reload 2>/dev/null || true
+  fi
+fi
+
+if (( purge_private )); then
+  rm -rf -- "$state_dir" "$config_file" /etc/credstore.encrypted/t2-touchid-password
+fi
+
+systemctl daemon-reload 2>/dev/null || true
+systemctl reload dbus.service 2>/dev/null || true
+if (( modprobe_changed )); then
+  rebuild_boot_images
+fi
+
+if (( purge_private )); then
+  echo "Removed T2 Touch ID integration and purged private state."
+else
+  echo "Removed T2 Touch ID integration. Config, credentials, and biometric state were preserved."
+fi
