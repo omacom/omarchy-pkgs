@@ -1119,7 +1119,7 @@ fi
 # omarchy-settings-dev from different commits, which is exactly the skew the
 # release pair's lockstep guard exists to prevent. Restore the packages that
 # moved and count the group as failed; the next run tries again.
-declare -A BEFORE_SYNC=()
+declare -A BEFORE_SYNC=() WATCH_KEY=() WATCH_GROUP=()
 
 snapshot_package() {
   local package="$1" pkgbuild="$PKGBUILDS_DIR/$1/PKGBUILD"
@@ -1129,19 +1129,55 @@ snapshot_package() {
   BEFORE_SYNC["$package"]=1
 }
 
-branch_watch_key() {
-  local package_dir="$1"
-  jq -r '
+load_branch_watches() {
+  local dir="${PKGBUILDS_DIR%/}" pkgdir metadata files=()
+  for pkgdir in "$dir"/*; do
+    [[ -d "$pkgdir" && -f "$pkgdir/PKGBUILD" ]] || continue
+    metadata="$pkgdir/.omarchy/package.json"
+    [[ -f "$metadata" ]] && files+=("$metadata")
+  done
+  (( ${#files[@]} > 0 )) || return 0
+
+  local pairs pkg key
+  pairs=$(jq -r '
     (.upstream.watch? | objects | select(has("git_branch")))
-    | "\(.git_branch)#\(.branch)"
-  ' "$package_dir/.omarchy/package.json" 2>/dev/null
+    | "\((input_filename | split("/") | .[-3]))\t\(.git_branch)#\(.branch)"
+  ' "${files[@]}")
+  while IFS=$'\t' read -r pkg key; do
+    [[ -n "$pkg" && -n "$key" ]] || continue
+    WATCH_KEY["$pkg"]="$key"
+    WATCH_GROUP["$key"]+="$pkg "
+  done <<<"$pairs"
+}
+
+# Include every sibling watching the same upstream branch as a selected package
+# so enforce_branch_lockstep sees split-lane or single-package runs alike.
+expand_branch_siblings() {
+  local -n list_ref="$1"
+  (( ${#list_ref[@]} > 0 )) || return 0
+  local -A seen=()
+  local package key sibling siblings
+  for package in "${list_ref[@]}"; do
+    seen["$package"]=1
+  done
+  for package in "${list_ref[@]}"; do
+    key="${WATCH_KEY[$package]:-}"
+    [[ -n "$key" ]] || continue
+    read -r -a siblings <<<"${WATCH_GROUP[$key]}"
+    for sibling in "${siblings[@]}"; do
+      if [[ -z "${seen[$sibling]:-}" ]]; then
+        seen["$sibling"]=1
+        list_ref+=("$sibling")
+      fi
+    done
+  done
 }
 
 enforce_branch_lockstep() {
   local package key
   declare -A groups=()
   for package in "${!BEFORE_SYNC[@]}"; do
-    key=$(branch_watch_key "$PKGBUILDS_DIR/$package")
+    key="${WATCH_KEY[$package]:-}"
     [[ -n "$key" ]] || continue
     groups["$key"]+="$package "
   done
@@ -1178,32 +1214,21 @@ sync_in_lane() {
   sync_package "$package"
 }
 
+load_branch_watches
 if [[ ${#SPECIFIC_PACKAGES[@]} -gt 0 ]]; then
   SPECIFIC_MODE=true
-  # A targeted run is still a branch update: include every sibling watching
-  # the same branch, otherwise the lockstep check never sees the omitted one.
-  declare -A selected=() selected_branches=()
-  for package in "${SPECIFIC_PACKAGES[@]}"; do
-    selected["$package"]=1
-    key=$(branch_watch_key "$PKGBUILDS_DIR/$package" || true)
-    [[ -z "$key" ]] || selected_branches["$key"]=1
-  done
-  for package_dir in "$PKGBUILDS_DIR"/*; do
-    [[ -f "$package_dir/PKGBUILD" ]] || continue
-    package=${package_dir##*/}
-    [[ -z "${selected[$package]:-}" ]] || continue
-    key=$(branch_watch_key "$package_dir" || true)
-    if [[ -n "$key" && -n "${selected_branches[$key]:-}" ]]; then
-      SPECIFIC_PACKAGES+=("$package")
-    fi
-  done
+  expand_branch_siblings SPECIFIC_PACKAGES
   for package in "${SPECIFIC_PACKAGES[@]}"; do
     sync_in_lane "$package"
   done
 else
-  while IFS= read -r package; do
+  lane_list=$(packages_for_upstream_sync "$LANE")
+  lane_packages=()
+  [[ -n "$lane_list" ]] && mapfile -t lane_packages <<<"$lane_list"
+  expand_branch_siblings lane_packages
+  for package in "${lane_packages[@]}"; do
     sync_in_lane "$package"
-  done < <(packages_for_upstream_sync)
+  done
 fi
 enforce_branch_lockstep
 

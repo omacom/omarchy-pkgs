@@ -217,6 +217,7 @@ It also decides where each build runs (`package_runner` in
 | aarch64 | GitHub's `ubuntu-24.04-arm` (4 vCPU) |
 | aarch64 kernel (`linux-*`) | `namespace-profile-arm64-linux-apple-12x32` (Linux on Apple Silicon, 12 vCPU) |
 | chromium, both architectures | the large droplet pool (64 vCPU, 128 GB) |
+| `release-rc.yml` (`omarchy`, `omarchy-settings`, `omarchy-boot-systemd`) | GitHub's `ubuntu-latest` (x86_64) and `ubuntu-24.04-arm` (aarch64) |
 
 Chromium's aarch64 build cross-compiles on an x86_64 builder, as Google builds
 Chrome for Linux arm64: its pinned toolchain runs on x64 hosts only
@@ -351,16 +352,21 @@ channel, except:
 | No recipe on `master` | Retired; [unpublish it](#retire-a-package) instead |
 | Destination ahead on any of its packages | Nothing moves backwards, and a pkgbase moves whole |
 
-It copies the exact files the source serves, checks each against the source
-database's SHA-256, and publishes them with `bin/publish-artifact` in batches
-of about 2 GiB. A publishing run holds the publish lock from start to end, so
+It checks each promoted package's size (`%CSIZE%`) and detached signature
+digest (`%PGPSIG%`) in the source channel, copies missing packages and `.sig`
+files server-side inside R2, splices the verified source metadata entries into
+the destination databases, and publishes each architecture in one slot. A publishing run holds the publish lock from start to end, so
 a merge's publish job waits for it. A dry run does not take that lock, so a
-channel can move while it runs. Nothing is removed from the destination. A rerun of the whole run after
+channel can move while it runs. Existing packages are not removed from the
+destination, except that publishing a newer pkgbase without a debug package
+removes its older `<pkgbase>-debug` database entry while leaving package files
+in the bucket. A rerun of the whole run after
 a failure picks up where it stopped.
 
 Every file was built against edge's Arch packages, and the destination's Arch
-snapshot can be weeks older. So before anything publishes, dry runs included,
-the workflow runs `bin/check-promotion` on every package the plan moves. It
+snapshot can be weeks older. So before a publishing run writes to R2, the workflow runs
+`bin/check-promotion` on every package the plan moves (dry runs skip
+this check so planning finishes quickly without checking links twice). It
 prepares the destination as the promotion would leave it, installs each
 package in a fresh container from there, and refuses the run when a binary
 needs a library or a symbol version that the destination lacks, unless the
@@ -532,13 +538,14 @@ packages with a dispatch.
 Afterwards, [check that the version is live](#check-that-a-version-is-live).
 
 **Promote channel and Build release candidate** write the same way: x86_64
-first, then aarch64, and a promotion in batches of about 2 GiB. What was
-written before a failure is complete, and a rerun picks up where it stopped;
-the run's summary says what moved. Rerun a release candidate with
+first, then aarch64, with each promoted architecture published as one slot.
+What was written before a failure is complete, and a rerun picks up where it
+stopped; the run's summary says what moved. Rerun a release candidate with
 `gh run rerun <run-id> --failed`. Once a promotion has written anything, rerun
 all of it, without `--failed`: its channel changed, so it has to plan and check
 again. A promoted file that does not match its source database (`does not
-match its database entry`) fails its batch before that batch writes anything.
+match its database entry`) fails that architecture's slot before any metadata
+is written.
 `bin/omarchy-release` stops when its run fails; run the same command again
 once the rerun has passed.
 
@@ -610,7 +617,7 @@ been retired.
 - **A package with no upstream declaration or hook gets no upstream updates.** That
   includes the kernels (`linux-omarchy*`, `linux-aurora`): bump
   them by PR.
-- `sync-upstream.yml` writes a GitHub Actions summary for every run and posts
+- `sync-upstream.yml` writes a GitHub Actions summary when a run has package updates or failures, and posts
   to Basecamp when `BASECAMP_CHATBOT_URL` is set (identifying the five-minute,
   hourly, or six-hourly group) only when a run needs attention: workflow
   failures, package update failures, or failing/unavailable checks on a
