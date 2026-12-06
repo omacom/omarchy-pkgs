@@ -23,7 +23,6 @@ import subprocess
 import tarfile
 import tempfile
 import unittest
-import zipfile
 from pathlib import Path
 import yaml
 
@@ -1644,8 +1643,13 @@ class EfiSignPkgTest(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("already signed", res.stderr)
 
-    def test_build_pr_reused_artifact_reports_efi_signature_status(self) -> None:
-        wf = yaml.safe_load((ROOT / ".github/workflows/build-pr.yml").read_text())
+    def test_build_pr_efi_reuse_requires_succeeded_run_with_index(self) -> None:
+        bpr_text = (ROOT / ".github" / "workflows" / "build-pr.yml").read_text()
+        wf = yaml.safe_load(bpr_text)
+        # Both obsolete checked-in signature status blocks must be gone.
+        self.assertNotIn("release/efi-signatures", bpr_text)
+        self.assertFalse((ROOT / "release" / "efi-signatures").exists())
+
         list_steps = [
             s["run"]
             for s in wf["jobs"]["changes"]["steps"]
@@ -1654,36 +1658,9 @@ class EfiSignPkgTest(unittest.TestCase):
         self.assertEqual(len(list_steps), 1)
         list_script = list_steps[0]
 
-        pe_aa64 = build_minimal_pe64(b"aarch64-reused-artifact-test", machine=0xAA64)
-        expected_sha = sha256_hex(pe_aa64)
-        target = "usr/lib/modules/7.3.6-32-omarchy/vmlinuz.efi.signed"
-        raw_pkg = self.tmp / "linux-omarchy-efi-signed-7.3-7-aarch64.pkg.tar.zst"
-        write_pkg(
-            raw_pkg,
-            pe_aa64,
-            pkgname="linux-omarchy-efi-signed",
-            pkgver="7.3-7",
-            arch="aarch64",
-            target_path=target,
-            include_sibling=False,
-        )
-
-        # Pack the package inside packages.tar inside artifact.zip (exact upload-artifact format)
-        pkg_tar = self.tmp / "packages.tar"
-        with tarfile.open(pkg_tar, "w") as tf:
-            tf.add(raw_pkg, arcname=raw_pkg.name)
-        art_zip = self.tmp / "reused-artifact.zip"
-        with zipfile.ZipFile(art_zip, "w") as zf:
-            zf.write(pkg_tar, arcname="packages.tar")
-
-        # Create a fixture git repo with base -> PR unsigned commit -> PR signed commit
         repo = self.tmp / "repo"
         (repo / "bin").mkdir(parents=True)
-        (repo / "helpers").mkdir(parents=True)
         (repo / "pkgbuilds" / "linux-omarchy-efi-signed").mkdir(parents=True)
-        (repo / "release" / "efi-signatures").mkdir(parents=True)
-        shutil.copy2(TOOL, repo / "bin" / "efi-sign-pkg")
-        shutil.copy2(ROOT / "helpers" / "artifact-helpers.sh", repo / "helpers" / "artifact-helpers.sh")
         bm = repo / "bin" / "build-matrix"
         bm.write_text(
             '#!/bin/bash\n'
@@ -1692,7 +1669,6 @@ class EfiSignPkgTest(unittest.TestCase):
         )
         bm.chmod(0o755)
         (repo / "pkgbuilds" / "linux-omarchy-efi-signed" / "PKGBUILD").write_text("pkgver=7.3\npkgrel=6\n")
-        (repo / "release" / "efi-signatures" / "README.md").write_text("sigs\n")
 
         git_env = {
             **os.environ,
@@ -1709,131 +1685,77 @@ class EfiSignPkgTest(unittest.TestCase):
         (repo / "pkgbuilds" / "linux-omarchy-efi-signed" / "PKGBUILD").write_text("pkgver=7.3\npkgrel=7\n")
         subprocess.run(["git", "add", "."], cwd=repo, env=git_env, check=True)
         subprocess.run(["git", "commit", "-q", "-m", "bump 7.3-7"], cwd=repo, env=git_env, check=True)
-        head_unsigned = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+        head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
 
-        (repo / "release" / "efi-signatures" / f"{expected_sha}.sig").write_bytes(b"fake-sig")
-        subprocess.run(["git", "add", "."], cwd=repo, env=git_env, check=True)
-        subprocess.run(["git", "commit", "-q", "-m", "add detached sig"], cwd=repo, env=git_env, check=True)
-        head_signed = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
-
-        # Check out base tooling and overlay only pkgbuilds/ (exact build-pr.yml changes job setup)
         subprocess.run(["git", "checkout", "-q", base_sha], cwd=repo, env=git_env, check=True)
-        subprocess.run(["git", "checkout", "-q", head_signed, "--", "pkgbuilds/"], cwd=repo, env=git_env, check=True)
+        subprocess.run(["git", "checkout", "-q", head_sha, "--", "pkgbuilds/"], cwd=repo, env=git_env, check=True)
 
         stubs = self.tmp / "stubs"
         stubs.mkdir()
         gh_stub = stubs / "gh"
-        gh_stub.write_text(
-            "#!/bin/bash\n"
-            "printf 'pkgbuilds/linux-omarchy-efi-signed/PKGBUILD\\nrelease/efi-signatures/%s.sig\\n'\n"
-            % expected_sha
-        )
+        gh_stub.write_text("#!/bin/bash\nprintf 'pkgbuilds/linux-omarchy-efi-signed/PKGBUILD\\n'\n")
         gh_stub.chmod(0o755)
         curl_stub = stubs / "curl"
         curl_stub.write_text(
-            f"#!/bin/bash\n"
-            f'out=""; url="${{@: -1}}"\n'
-            f'for ((i=1; i<=$#; i++)); do\n'
-            f'  if [[ "${{!i}}" == "-o" ]]; then j=$((i+1)); out="${{!j}}"; fi\n'
-            f'done\n'
-            f'if [[ -n "$out" ]]; then\n'
-            f'  cp {str(art_zip)!r} "$out"\n'
-            f'elif [[ "$url" == *"/actions/runs/7002" ]]; then\n'
-            f'  printf \'{{"status":"completed","conclusion":"cancelled","event":"pull_request"}}\'\n'
-            f'elif [[ "$url" == *"/actions/runs/7001/artifacts"* ]]; then\n'
-            f'  if [[ "${{MISSING_INDEX:-0}}" == "1" ]]; then\n'
-            f'    printf \'{{"artifacts":[]}}\'\n'
-            f'  else\n'
-            f'    idx="${{url#*name=}}"; idx="${{idx%%&*}}"\n'
-            f'    printf \'{{"artifacts":[{{"name":"%s","expired":false}}]}}\' "$idx"\n'
-            f'  fi\n'
-            f'elif [[ "$url" == *"/actions/runs/7001" ]]; then\n'
-            f'  printf \'{{"status":"completed","conclusion":"success","event":"pull_request","path":".github/workflows/build-pr.yml"}}\'\n'
-            f'elif [[ "${{ONLY_CANCELLED:-0}}" == "1" ]]; then\n'
-            f'  printf \'{{"artifacts":[{{"expired":false,"created_at":"2026-12-05T01:00:00Z","archive_download_url":"https://example.invalid/cancelled.zip","workflow_run":{{"id":7002,"head_sha":"%s"}}}}]}}\' "$PR_HEAD_SHA"\n'
-            f'else\n'
-            f'  printf \'{{"artifacts":[{{"expired":false,"created_at":"2026-12-05T00:00:00Z","archive_download_url":"https://example.invalid/artifact.zip","workflow_run":{{"id":7001,"head_sha":"%s"}}}},{{"expired":false,"created_at":"2026-12-05T01:00:00Z","archive_download_url":"https://example.invalid/cancelled.zip","workflow_run":{{"id":7002,"head_sha":"%s"}}}}]}}\' "$PR_HEAD_SHA" "$PR_HEAD_SHA"\n'
-            f'fi\n'
+            "#!/bin/bash\n"
+            'url="${@: -1}"\n'
+            'if [[ "$url" == *"/actions/runs/7002" ]]; then\n'
+            '  printf \'{"status":"completed","conclusion":"cancelled","event":"pull_request"}\'\n'
+            'elif [[ "$url" == *"/actions/runs/7001/artifacts"* ]]; then\n'
+            '  if [[ "${MISSING_INDEX:-0}" == "1" ]]; then\n'
+            '    printf \'{"artifacts":[]}\'\n'
+            '  else\n'
+            '    idx="${url#*name=}"; idx="${idx%%&*}"\n'
+            '    printf \'{"artifacts":[{"name":"%s","expired":false}]}\' "$idx"\n'
+            '  fi\n'
+            'elif [[ "$url" == *"/actions/runs/7001" ]]; then\n'
+            '  printf \'{"status":"completed","conclusion":"success","event":"pull_request","path":".github/workflows/build-pr.yml"}\'\n'
+            'elif [[ "${ONLY_CANCELLED:-0}" == "1" ]]; then\n'
+            '  printf \'{"artifacts":[{"expired":false,"created_at":"2026-12-05T01:00:00Z","archive_download_url":"https://example.invalid/cancelled.zip","workflow_run":{"id":7002,"head_sha":"%s"}}]}\' "$PR_HEAD_SHA"\n'
+            'else\n'
+            '  printf \'{"artifacts":[{"expired":false,"created_at":"2026-12-05T00:00:00Z","archive_download_url":"https://example.invalid/artifact.zip","workflow_run":{"id":7001,"head_sha":"%s"}},{"expired":false,"created_at":"2026-12-05T01:00:00Z","archive_download_url":"https://example.invalid/cancelled.zip","workflow_run":{"id":7002,"head_sha":"%s"}}]}\' "$PR_HEAD_SHA" "$PR_HEAD_SHA"\n'
+            'fi\n'
         )
         curl_stub.chmod(0o755)
-        if shutil.which("unzip") is None:
-            unzip_stub = stubs / "unzip"
-            unzip_stub.write_text(
-                "#!/bin/bash\n"
-                'zipfile=""; dest="."\n'
-                'while (($#)); do\n'
-                '  case "$1" in -d) dest="$2"; shift 2 ;; -*) shift ;; *) zipfile="$1"; shift ;; esac\n'
-                'done\n'
-                'python3 -c "import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "$zipfile" "$dest"\n'
-            )
-            unzip_stub.chmod(0o755)
 
-        for pr_head, expected_status in (
-            (head_unsigned, "missing"),
-            (head_signed, "present in PR"),
-        ):
-            gh_out = self.tmp / f"gh-out-{expected_status.replace(' ', '_')}"
-            gh_summary = self.tmp / f"gh-sum-{expected_status.replace(' ', '_')}"
+        def run_case(name: str, extra: dict[str, str]) -> tuple[str, str]:
+            gh_out = self.tmp / f"gh-out-{name}"
+            gh_sum = self.tmp / f"gh-sum-{name}"
             gh_out.write_text("")
-            gh_summary.write_text("")
+            gh_sum.write_text("")
             env = {
                 **os.environ,
                 "PATH": f"{stubs}:{os.environ.get('PATH', '/usr/bin:/bin')}",
                 "GITHUB_EVENT_NAME": "pull_request",
                 "GITHUB_REPOSITORY": "omacom/omarchy-pkgs",
+                "GITHUB_RUN_ID": "9999",
                 "GITHUB_OUTPUT": str(gh_out),
-                "GITHUB_STEP_SUMMARY": str(gh_summary),
+                "GITHUB_STEP_SUMMARY": str(gh_sum),
                 "GH_TOKEN": "test-token",
                 "INPUT_PACKAGES": "",
                 "PR_NUMBER": "4803",
                 "PR_BASE_SHA": base_sha,
-                "PR_HEAD_SHA": pr_head,
+                "PR_HEAD_SHA": head_sha,
+                **extra,
             }
             r = subprocess.run(["bash", "-c", list_script], cwd=repo, env=env, text=True, capture_output=True)
             self.assertEqual(r.returncode, 0, f"stderr:\n{r.stderr}\nstdout:\n{r.stdout}")
-            self.assertIn("planned=0", gh_out.read_text())
-            summary = gh_summary.read_text()
-            self.assertIn("### Detached EFI signature status", summary)
-            self.assertIn(
-                f"| `linux-omarchy-efi-signed` | `aarch64` | `{target}` | `{expected_sha}` | `release/efi-signatures/{expected_sha}.sig` ({expected_status}) |",
-                summary,
-            )
+            return gh_out.read_text(), gh_sum.read_text()
 
-        # A cancelled run on the same $head must NOT be reused for an EFI target.
-        gh_out_c = self.tmp / "gh-out-cancelled"
-        gh_sum_c = self.tmp / "gh-sum-cancelled"
-        gh_out_c.write_text("")
-        gh_sum_c.write_text("")
-        env_c = {
-            **os.environ,
-            "PATH": f"{stubs}:{os.environ.get('PATH', '/usr/bin:/bin')}",
-            "GITHUB_EVENT_NAME": "pull_request",
-            "GITHUB_REPOSITORY": "omacom/omarchy-pkgs",
-            "GITHUB_RUN_ID": "9999",
-            "GITHUB_OUTPUT": str(gh_out_c),
-            "GITHUB_STEP_SUMMARY": str(gh_sum_c),
-            "GH_TOKEN": "test-token",
-            "INPUT_PACKAGES": "",
-            "PR_NUMBER": "4803",
-            "PR_BASE_SHA": base_sha,
-            "PR_HEAD_SHA": head_signed,
-            "ONLY_CANCELLED": "1",
-        }
-        res_c = subprocess.run(["bash", "-c", list_script], cwd=repo, env=env_c, text=True, capture_output=True)
-        self.assertEqual(res_c.returncode, 0, f"stderr:\n{res_c.stderr}\nstdout:\n{res_c.stdout}")
-        self.assertNotIn("Reused existing build artifacts", gh_sum_c.read_text())
-        self.assertIn("planned=1", gh_out_c.read_text())
+        # 1. Skips newer cancelled run (7002) and reuses succeeded run with index (7001)
+        out_ok, sum_ok = run_case("ok", {})
+        self.assertIn("planned=0", out_ok)
+        self.assertIn("Reused existing build artifacts", sum_ok)
 
-        # A succeeded run on $head that lacks its index artifact must NOT be reused.
-        gh_out_mi = self.tmp / "gh-out-missing-index"
-        gh_sum_mi = self.tmp / "gh-sum-missing-index"
-        gh_out_mi.write_text("")
-        gh_sum_mi.write_text("")
-        env_mi = {**env_c, "GITHUB_OUTPUT": str(gh_out_mi), "GITHUB_STEP_SUMMARY": str(gh_sum_mi), "ONLY_CANCELLED": "0", "MISSING_INDEX": "1"}
-        res_mi = subprocess.run(["bash", "-c", list_script], cwd=repo, env=env_mi, text=True, capture_output=True)
-        self.assertEqual(res_mi.returncode, 0, f"stderr:\n{res_mi.stderr}\nstdout:\n{res_mi.stdout}")
-        self.assertNotIn("Reused existing build artifacts", gh_sum_mi.read_text())
-        self.assertIn("planned=1", gh_out_mi.read_text())
+        # 2. Cancelled run alone is NOT reused
+        out_c, sum_c = run_case("cancelled", {"ONLY_CANCELLED": "1"})
+        self.assertIn("planned=1", out_c)
+        self.assertNotIn("Reused existing build artifacts", sum_c)
+
+        # 3. Succeeded run without its index artifact is NOT reused
+        out_mi, sum_mi = run_case("missing_index", {"MISSING_INDEX": "1"})
+        self.assertIn("planned=1", out_mi)
+        self.assertNotIn("Reused existing build artifacts", sum_mi)
 
     def test_publish_workflow_efi_jobs_and_separation_of_duties(self) -> None:
         wf = yaml.safe_load((ROOT / ".github" / "workflows" / "publish.yml").read_text())
