@@ -118,6 +118,11 @@ Questions and problems: open an issue on this repository.
   the `PKGBUILD` itself changed, the PR's build check carries a "Change will
   not ship" warning. (A `-git` package whose version carries the commit hash
   is also rebuilt when its pinned commit changes.)
+- **Installable desktop app:** add `groups=('omarchy-apps')` to its
+  `PKGBUILD`. Omarchy lists this signed repository group dynamically under
+  Install > Apps, so there is no second package list to maintain. Bump
+  `pkgrel` with the group change. Keep configuration packages and
+  integrations that do not provide a user-launchable app out of the group.
 - Never set `epoch` without agreeing it in the PR first; it is permanent.
 
 ### What happens to your PR
