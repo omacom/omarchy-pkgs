@@ -1,0 +1,339 @@
+Fix window and group teardown order and lifetimes during compositor shutdown
+
+During CCompositor::cleanup(), workspace, window, layer, and monitor
+renderer state were cleared before destroying XWayland and Wayland
+clients. Client destruction emits unmap callbacks that still access
+that state, causing crashes on exit (especially with grouped windows or
+active animations).
+
+1. Destroy XWayland and Wayland clients before clearing workspace,
+   window, layer, and monitor resources so unmap callbacks run while
+   compositor state is still alive.
+2. Skip close-animation snapshots in IHyprRenderer::makeSnapshotFB()
+   (windows, layer surfaces, and popups) while m_isShuttingDown is set,
+   since fading-out state is cleared immediately after.
+3. Mark the window unmapped and detach it from its group in
+   CWindow::destroyWindow() before unassigning its surface (covering
+   XWayland windows destroyed without a prior unmap during
+   g_pXWayland.reset()), guard null surface resources in
+   CWindow::updateSurfaceScaleTransformDetails(), bounds-check CGroup
+   accessors and lock member weak pointers in
+   CGroup::updateWindowVisibility() and CGroup::updateWorkspace(), and
+   lock m_group / current() / member weak pointers across
+   CWindowGroupTarget so group teardown cannot dereference expired
+   pointers.
+
+Not yet upstream.
+
+diff --git i/src/Compositor.cpp w/src/Compositor.cpp
+index 63a5d77..c9f0d64 100644
+--- i/src/Compositor.cpp
++++ w/src/Compositor.cpp
+@@ -594,6 +594,11 @@ void CCompositor::cleanup() {
+     // still in a normal working state.
+     g_pPluginSystem->unloadAllPlugins();
+ 
++    // Client destruction emits unmap callbacks. Keep workspace, window, and
++    // renderer state alive until those callbacks have finished.
++    g_pXWayland.reset();
++    wl_display_destroy_clients(m_wlDisplay);
++
+     State::Workspace::state()->clear();
+     Desktop::windowState()->clear();
+     Desktop::layerState()->clear();
+@@ -604,10 +609,6 @@ void CCompositor::cleanup() {
+         g_pHyprOpenGL->destroyMonitorResources(m);
+     }
+ 
+-    g_pXWayland.reset();
+-
+-    wl_display_destroy_clients(g_pCompositor->m_wlDisplay);
+-
+     State::monitorState()->finish();
+     State::fallbackState().reset();
+     State::monitorState().reset();
+diff --git i/src/desktop/view/Group.cpp w/src/desktop/view/Group.cpp
+index 8bf26c8..c267747 100644
+--- i/src/desktop/view/Group.cpp
++++ w/src/desktop/view/Group.cpp
+@@ -359,18 +359,24 @@ size_t CGroup::getCurrentIdx() const {
+ }
+ 
+ PHLWINDOW CGroup::head() const {
+-    return m_windows.front().lock();
++    return m_windows.empty() ? nullptr : m_windows.front().lock();
+ }
+ 
+ PHLWINDOW CGroup::tail() const {
+-    return m_windows.back().lock();
++    return m_windows.empty() ? nullptr : m_windows.back().lock();
+ }
+ 
+ PHLWINDOW CGroup::current() const {
++    if (m_current >= m_windows.size())
++        return nullptr;
++
+     return m_windows.at(m_current).lock();
+ }
+ 
+ PHLWINDOW CGroup::next() const {
++    if (m_windows.empty())
++        return nullptr;
++
+     return (m_current >= m_windows.size() - 1 ? m_windows.front() : m_windows.at(m_current + 1)).lock();
+ }
+ 
+@@ -413,17 +419,19 @@ void CGroup::removeWindowDecos(PHLWINDOW x) {
+ 
+ void CGroup::updateWindowVisibility() {
+     for (size_t i = 0; i < m_windows.size(); ++i) {
++        const auto WINDOW = m_windows.at(i).lock();
++        if (!WINDOW)
++            continue;
++
+         if (i == m_current) {
+-            auto& x = m_windows.at(i);
+-            x->setInputBlocked(FOCUS_BLOCK_GROUP_INACTIVE, false);
+-            *x->presentation().alpha(WINDOW_ALPHA_LAYOUT) = 1.F;
+-            x->m_ruleApplicator->propertiesChanged(Desktop::Rule::RULE_PROP_GROUP | Desktop::Rule::RULE_PROP_ON_WORKSPACE);
+-            x->presentation().updateDecorations();
+-            x->presentation().refreshValues();
++            WINDOW->setInputBlocked(FOCUS_BLOCK_GROUP_INACTIVE, false);
++            *WINDOW->presentation().alpha(WINDOW_ALPHA_LAYOUT) = 1.F;
++            WINDOW->m_ruleApplicator->propertiesChanged(Desktop::Rule::RULE_PROP_GROUP | Desktop::Rule::RULE_PROP_ON_WORKSPACE);
++            WINDOW->presentation().updateDecorations();
++            WINDOW->presentation().refreshValues();
+         } else {
+-            auto& x = m_windows.at(i);
+-            x->setInputBlocked(FOCUS_BLOCK_GROUP_INACTIVE, true);
+-            *x->presentation().alpha(WINDOW_ALPHA_LAYOUT) = 0.F;
++            WINDOW->setInputBlocked(FOCUS_BLOCK_GROUP_INACTIVE, true);
++            *WINDOW->presentation().alpha(WINDOW_ALPHA_LAYOUT) = 0.F;
+         }
+     }
+ 
+@@ -463,11 +471,16 @@ void CGroup::updateWorkspace(PHLWORKSPACE ws) {
+         return;
+ 
+     for (const auto& w : windows()) {
+-        w->m_monitor = ws->m_monitor;
+-        w->moveToWorkspace(ws);
+-        w->updateToplevel();
+-        w->presentation().updateDecorations();
+-        w->windowTarget()->setSpaceGhost(ws->space());
++        const auto WINDOW = w.lock();
++        if (!WINDOW)
++            continue;
++
++        WINDOW->m_monitor = ws->m_monitor;
++        WINDOW->moveToWorkspace(ws);
++        WINDOW->updateToplevel();
++        WINDOW->presentation().updateDecorations();
++        if (const auto TARGET = WINDOW->windowTarget())
++            TARGET->setSpaceGhost(ws->space());
+     }
+ }
+ 
+diff --git i/src/desktop/view/window/Window.cpp w/src/desktop/view/window/Window.cpp
+index 0c96988..cfee434 100644
+--- i/src/desktop/view/window/Window.cpp
++++ w/src/desktop/view/window/Window.cpp
+@@ -389,7 +389,7 @@ void CWindow::updateToplevel() {
+ }
+ 
+ void CWindow::updateSurfaceScaleTransformDetails(bool force) {
+-    if (!m_isMapped || m_hidden)
++    if (!m_isMapped || m_hidden || !m_wlSurface || !m_wlSurface->resource())
+         return;
+ 
+     const auto PLASTMONITOR = State::monitorState()->query().id(m_lastSurfaceMonitorID).run();
+@@ -1833,6 +1833,12 @@ void CWindow::destroyWindow() {
+         Desktop::focusState()->surface().reset();
+     }
+ 
++    m_isMapped = false;
++
++    const auto SELF = m_self.lock();
++    if (SELF && m_grouping->group())
++        m_grouping->group()->remove(SELF, Math::DIRECTION_DEFAULT, CGroup::REMOVE_FROM_GROUP_REASON_UNMAP_WINDOW);
++
+     wlSurface()->unassign();
+ 
+     m_backendListeners = {};
+diff --git i/src/layout/target/WindowGroupTarget.cpp w/src/layout/target/WindowGroupTarget.cpp
+index feb5047..ab0982e 100644
+--- i/src/layout/target/WindowGroupTarget.cpp
++++ w/src/layout/target/WindowGroupTarget.cpp
+@@ -30,57 +30,125 @@ void CWindowGroupTarget::setPositionGlobal(const STargetBox& box, uint8_t flags)
+ }
+ 
+ void CWindowGroupTarget::updatePos(uint8_t flags) {
+-    for (const auto& w : m_group->windows()) {
+-        w->windowTarget()->setPositionGlobal(m_box, flags);
++    const auto GROUP = m_group.lock();
++    if (!GROUP)
++        return;
++
++    for (const auto& w : GROUP->windows()) {
++        const auto WINDOW = w.lock();
++        if (!WINDOW)
++            continue;
++
++        if (const auto TARGET = WINDOW->windowTarget())
++            TARGET->setPositionGlobal(m_box, flags);
+     }
+ }
+ 
+ void CWindowGroupTarget::assignToSpace(const SP<CSpace>& space, std::optional<Vector2D> focalPoint) {
+     ITarget::assignToSpace(space, focalPoint);
+ 
+-    if (space)
+-        m_group->updateWorkspace(space->workspace());
++    if (space) {
++        if (const auto GROUP = m_group.lock())
++            GROUP->updateWorkspace(space->workspace());
++    }
+ }
+ 
+ bool CWindowGroupTarget::floating() {
+-    return m_group->current()->isFloating();
++    const auto GROUP = m_group.lock();
++    if (!GROUP)
++        return false;
++
++    const auto CURRENT = GROUP->current();
++    return CURRENT ? CURRENT->isFloating() : false;
+ }
+ 
+ void CWindowGroupTarget::setFloating(bool x) {
+-    for (const auto& w : m_group->windows()) {
+-        w->windowTarget()->setFloating(x);
++    const auto GROUP = m_group.lock();
++    if (!GROUP)
++        return;
++
++    for (const auto& w : GROUP->windows()) {
++        const auto WINDOW = w.lock();
++        if (!WINDOW)
++            continue;
++
++        if (const auto TARGET = WINDOW->windowTarget())
++            TARGET->setFloating(x);
+     }
+ }
+ 
+ std::expected<SGeometryRequested, eGeometryFailure> CWindowGroupTarget::desiredGeometry() {
+-    return m_group->current()->windowTarget()->desiredGeometry();
++    const auto GROUP = m_group.lock();
++    if (!GROUP)
++        return std::unexpected(GEOMETRY_NO_DESIRED);
++
++    const auto CURRENT = GROUP->current();
++    if (!CURRENT)
++        return std::unexpected(GEOMETRY_NO_DESIRED);
++
++    const auto TARGET = CURRENT->windowTarget();
++    return TARGET ? TARGET->desiredGeometry() : std::unexpected(GEOMETRY_NO_DESIRED);
+ }
+ 
+ PHLWINDOW CWindowGroupTarget::window() const {
+-    return m_group->current();
++    const auto GROUP = m_group.lock();
++    return GROUP ? GROUP->current() : nullptr;
+ }
+ 
+ std::optional<Vector2D> CWindowGroupTarget::minSize() {
+-    return m_group->current()->minSize();
++    const auto GROUP = m_group.lock();
++    if (!GROUP)
++        return std::nullopt;
++
++    const auto CURRENT = GROUP->current();
++    return CURRENT ? CURRENT->minSize() : std::nullopt;
+ }
+ 
+ std::optional<Vector2D> CWindowGroupTarget::maxSize() {
+-    return m_group->current()->maxSize();
++    const auto GROUP = m_group.lock();
++    if (!GROUP)
++        return std::nullopt;
++
++    const auto CURRENT = GROUP->current();
++    return CURRENT ? CURRENT->maxSize() : std::nullopt;
+ }
+ 
+ void CWindowGroupTarget::damageEntire() {
+-    g_pHyprRenderer->damageWindow(m_group->current());
++    const auto GROUP = m_group.lock();
++    if (!GROUP)
++        return;
++
++    if (const auto CURRENT = GROUP->current())
++        g_pHyprRenderer->damageWindow(CURRENT);
+ }
+ 
+ void CWindowGroupTarget::warpPositionSize() {
+-    for (const auto& w : m_group->windows()) {
+-        w->windowTarget()->warpPositionSize();
++    const auto GROUP = m_group.lock();
++    if (!GROUP)
++        return;
++
++    for (const auto& w : GROUP->windows()) {
++        const auto WINDOW = w.lock();
++        if (!WINDOW)
++            continue;
++
++        if (const auto TARGET = WINDOW->windowTarget())
++            TARGET->warpPositionSize();
+     }
+ }
+ 
+ void CWindowGroupTarget::onUpdateSpace() {
+-    for (const auto& w : m_group->windows()) {
+-        w->windowTarget()->onUpdateSpace();
++    const auto GROUP = m_group.lock();
++    if (!GROUP)
++        return;
++
++    for (const auto& w : GROUP->windows()) {
++        const auto WINDOW = w.lock();
++        if (!WINDOW)
++            continue;
++
++        if (const auto TARGET = WINDOW->windowTarget())
++            TARGET->onUpdateSpace();
+     }
+ }
+ 
+diff --git i/src/render/Renderer.cpp w/src/render/Renderer.cpp
+index 7dcf0b2..90a3504 100644
+--- i/src/render/Renderer.cpp
++++ w/src/render/Renderer.cpp
+@@ -3380,7 +3380,7 @@ SP<IFramebuffer> IHyprRenderer::makeSnapshotFB(PHLWINDOW pWindow) {
+ }
+ 
+ SP<IFramebuffer> IHyprRenderer::makeSnapshotFB(PHLWINDOW pWindow, eSceneMode mode) {
+-    if (m_context.active())
++    if (m_context.active() || (g_pCompositor && g_pCompositor->m_isShuttingDown))
+         return nullptr;
+ 
+     const bool WORKSPACE = mode != eSceneMode::MONITOR;
+@@ -3445,7 +3445,7 @@ SP<IFramebuffer> IHyprRenderer::makeSnapshotFB(PHLWINDOW pWindow, eSceneMode mod
+ }
+ 
+ SP<IFramebuffer> IHyprRenderer::makeSnapshotFB(PHLLS pLayer) {
+-    if (m_context.active())
++    if (m_context.active() || (g_pCompositor && g_pCompositor->m_isShuttingDown))
+         return nullptr;
+ 
+     // we trust the window is valid.
+@@ -3499,7 +3499,7 @@ SP<IFramebuffer> IHyprRenderer::makeSnapshotFB(WP<Desktop::View::CPopup> popup)
+ }
+ 
+ SP<IFramebuffer> IHyprRenderer::makeSnapshotFB(WP<Desktop::View::CPopup> popup, eSceneMode mode) {
+-    if (m_context.active())
++    if (m_context.active() || (g_pCompositor && g_pCompositor->m_isShuttingDown))
+         return nullptr;
+ 
+     const bool WORKSPACE = mode != eSceneMode::MONITOR;
