@@ -121,8 +121,11 @@ newer release turns a ready PR back into a draft and takes auto-merge off
 before it pushes the update (`hold-reviewed-pr.sh`), so the new release gets
 its own review.
 `review` cannot be combined with `auto_merge`, and needs an upstream watch,
-provider or hook. Outside the Asahi-derived table below, `facetimehd-dkms`,
-`intel-media-driver`, and `libva-nvidia-driver` also set `"review": true`.
+provider, hook, or `rebuild_on` (for rebuild-only packages that need
+maintainer review or signing before merge; see
+[`docs/rebuild-triggers.md`](rebuild-triggers.md)). Outside the Asahi-derived
+table below, `facetimehd-dkms`, `intel-media-driver`, `libva-nvidia-driver`,
+`linux-omarchy-efi-signed`, and `superwhisper-bin` also set `"review": true`.
 
 ### Enable unattended branch updates
 
@@ -196,7 +199,9 @@ release each Slack `.deb` ships.
 ## Maintenance and validation
 
 Running watches locally requires Python 3.14+ (its `tarfile` reads zstd), Bash,
-curl, git, jq, Arch's `vercmp`, and `bsdtar`. CI installs these in its Arch
+curl, git, jq, Arch's `vercmp`, and `bsdtar`. `sync-upstream.yml` runs directly
+on `ubuntu-latest` after installing Ubuntu's `makepkg` and `libarchive-tools`
+packages, while `test.yml` runs `tests/run-self-tests.py` inside an Arch
 container.
 
 - Edit packaging and architecture changes directly in PKGBUILD. The old AUR
@@ -312,7 +317,7 @@ Apple Silicon userland and audio packages originally taken from Asahi Linux's Ar
 `libretro-vice-git`, `quickshell-git`, `supergfxctl`. These were already
 excluded from automatic AUR updates and retain manual maintenance holds.
 
-**Held packages carrying a declared upstream watch, provider, or hook (8):**
+**Held packages carrying a declared upstream watch, provider, or hook (7):**
 - `cua-driver-bin`: Omarchy bumps it by hand after verifying Hyprland
   compatibility; keeps its `.omarchy/upstream.sh` hook and `min_release_age`,
   so lifting the hold means removing `"sync": false`. `cua-hyprland-plugin`
@@ -326,11 +331,6 @@ excluded from automatic AUR updates and retain manual maintenance holds.
   ecosystem and rebuild set.
 - `linuxqq`, `spark-hwmon-dkms`, and `yt6801-dkms`: retain their watch
   declarations while held for manual verification.
-- `superwhisper-bin`: held at `1:1.3.1` because 1.4.0's `shortcut-bridge`
-  ignores its pipe closing and blocks SIGTERM, so Hyprland freezes at startup
-  in `pclose()` when it reloads the Lua that started the bridge. Keeps its watch;
-  lifting the hold means removing `"sync": false` once a release fixes the
-  bridge, with `epoch=1` kept so later versions still sort above `1:1.3.1`.
 
 **Hardware, boot, firmware, and pinned local holds without upstream watches (22):**
 - Apple Silicon / Aurora boot, kernel, audio, and graphics: `alsa-ucm-conf-aurora`,

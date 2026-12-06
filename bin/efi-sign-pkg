@@ -682,6 +682,46 @@ def cmd_find_targets(args: argparse.Namespace) -> None:
         print(f"{pkgname}\t{path}" if args.with_pkgname else str(path))
 
 
+def cmd_inspect(args: argparse.Namespace) -> None:
+    raw_pkg = Path(args.raw_pkg)
+    target_name: str | None = None
+    raw_pe: bytes | None = None
+    raw_pkginfo: bytes | None = None
+    seen_names: set[str] = set()
+
+    with zstd_tar_read(raw_pkg) as (_, rtf):
+        for m in rtf:
+            if m.name in seen_names:
+                raise VerifyError(f"duplicate tar member {m.name!r}")
+            seen_names.add(m.name)
+            if m.name == ".PKGINFO" and m.isreg():
+                raw_pkginfo = rtf.extractfile(m).read()
+            elif TARGET_RE.match(m.name) and m.isreg():
+                if target_name is not None:
+                    raise VerifyError(f"multiple EFI targets found: {target_name} and {m.name}")
+                target_name = m.name
+                raw_pe = rtf.extractfile(m).read()
+
+    if raw_pkginfo is None:
+        raise VerifyError("package is missing .PKGINFO")
+    if target_name is None or raw_pe is None:
+        raise VerifyError("no supported EFI target found in package")
+    pkgname, _ = parse_pkginfo_fields(raw_pkginfo, raw_pkg.name)
+    arch = validate_target_for_pkginfo(raw_pkginfo, target_name, raw_pkg.name)
+
+    _, _, raw_cert_off, raw_cert_size = parse_pe64_layout(raw_pe, expected_arch=arch)
+    if raw_cert_off != 0 or raw_cert_size != 0:
+        raise VerifyError(f"{target_name} is already signed (cert_off={raw_cert_off}, cert_size={raw_cert_size})")
+
+    raw_pe_sha = sha256_hex(raw_pe)
+    if args.sig_dir:
+        sig_path = Path(args.sig_dir) / f"{raw_pe_sha}.sig"
+        status = "present" if sig_path.is_file() else "missing"
+        print(f"{pkgname}\t{arch}\t{target_name}\t{raw_pe_sha}\t{status}")
+    else:
+        print(f"{pkgname}\t{arch}\t{target_name}\t{raw_pe_sha}")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Attach and verify detached EFI signatures in Arch packages.")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -725,6 +765,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_find.add_argument("directory", help="Directory containing .pkg.tar.zst files")
     p_find.set_defaults(func=cmd_find_targets)
+
+    p_inspect = sub.add_parser("inspect", help="Print unsigned EFI target SHA-256 and optional signature status")
+    p_inspect.add_argument("--sig-dir", help="Directory containing <sha256>.sig files")
+    p_inspect.add_argument("raw_pkg", help="Input unsigned .pkg.tar.zst")
+    p_inspect.set_defaults(func=cmd_inspect)
 
     args = parser.parse_args(argv)
     try:

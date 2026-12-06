@@ -342,11 +342,45 @@ package_has_upstream_provider() {
 }
 
 packages_for_upstream_sync() {
-  package_dirs | while IFS= read -r pkgdir; do
-    if package_has_upstream_hook "$pkgdir" || package_has_upstream_provider "$pkgdir"; then
-      basename "$pkgdir"
-    fi
+  local lane="${1:-all}"
+  case "$lane" in
+    all | auto-merge | five-minute | reviewed) ;;
+    *) echo "invalid lane: $lane (expected reviewed, auto-merge, five-minute, or all)" >&2; return 2 ;;
+  esac
+  [[ -d "$PKGBUILDS_DIR" ]] || return 0
+
+  local dir="${PKGBUILDS_DIR%/}" pkgdir metadata
+  local files=() hook_dirs=()
+  for pkgdir in "$dir"/*; do
+    [[ -d "$pkgdir" && -f "$pkgdir/PKGBUILD" ]] || continue
+    metadata="$pkgdir/.omarchy/package.json"
+    [[ -f "$metadata" ]] || continue
+    files+=("$metadata")
+    [[ -f "$pkgdir/.omarchy/upstream.sh" ]] && hook_dirs+=("${pkgdir##*/}")
   done
+  (( ${#files[@]} > 0 )) || return 0
+
+  local hooks_json='[]'
+  if (( ${#hook_dirs[@]} > 0 )); then
+    hooks_json=$(printf '%s\n' "${hook_dirs[@]}" | jq -Rn '[inputs]') || return 1
+  fi
+
+  local out
+  out=$(jq -r --arg lane "$lane" --argjson hooks "$hooks_json" '
+    (input_filename | split("/") | .[-3]) as $pkg |
+    select(has("upstream") or ($pkg | IN($hooks[]))) |
+    ((.auto_merge // false) == true) as $auto |
+    ((.sync_cadence // "") == "five-minute") as $five |
+    select(
+      $lane == "all"
+      or ($lane == "five-minute" and $five)
+      or ($lane == "auto-merge" and $auto and ($five | not))
+      or ($lane == "reviewed" and ($auto | not))
+    ) |
+    $pkg
+  ' "${files[@]}") || return 1
+  [[ -n "$out" ]] || return 0
+  printf '%s\n' "$out" | LC_ALL=C sort
 }
 
 # Upstream updates travel in two disjoint package groups. "auto_merge": true
@@ -595,6 +629,7 @@ validate_package_metadata() {
     ((.sync_cadence // "") == "five-minute") as $five_min |
     ((.review // false) == true) as $review |
     (has("upstream") or $has_hook == 1) as $has_upstream |
+    ((.rebuild_on // []) | type == "array" and length > 0 and all(type == "string" and length > 0)) as $has_rebuild_on |
 
     if ($source != "aur" and $source != "local") then
       "ERR:invalid source for \($pkg): \($source)"
@@ -626,8 +661,8 @@ validate_package_metadata() {
       "ERR:invalid review for \($pkg): must be boolean"
     elif ($review and $auto_merge) then
       "ERR:invalid review for \($pkg): a reviewed package cannot also set auto_merge"
-    elif ($review and ($has_upstream | not)) then
-      "ERR:invalid review for \($pkg): only an upstream watch, provider, or hook opens update PRs"
+    elif ($review and ($has_upstream | not) and ($has_rebuild_on | not)) then
+      "ERR:invalid review for \($pkg): only an upstream watch, provider, hook, or rebuild_on opens update PRs"
     elif (upstream_ok | not) then
       "ERR:invalid upstream for \($pkg): configure exactly one valid github, git_tags, npm, debian, or watch provider"
     elif (has("pkgrel") and (.pkgrel | type) != "object") then

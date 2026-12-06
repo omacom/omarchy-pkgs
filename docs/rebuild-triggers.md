@@ -40,7 +40,25 @@ A dependency this repository carries for an architecture (a recipe here that bui
 ## The workflow
 
 `sync-rebuilds.yml` runs `bin/sync-rebuilds` within five minutes of each edge mirror sync, and every hour as a backstop, and opens one PR per
-package on `auto/sync-rebuilds-<package>` with auto-merge enabled. Each PR lands
-once `result`, `self-tests` and `build-isolation` pass, and the merge publishes.
-A rebuild that fails stays an open red PR for a maintainer without holding back
-the others.
+package on `auto/sync-rebuilds-<package>` through `package-prs.yml`. By default
+auto-merge is enabled and each PR lands once `result`, `self-tests` and
+`build-isolation` pass, and the merge publishes. A rebuild that fails stays an
+open red PR for a maintainer without holding back the others.
+
+Packages that also set `"review": true` in `.omarchy/package.json` (such as
+`linux-omarchy-efi-signed`, which requires a detached EFI signature before
+publish) open as drafts without auto-merge. CI still builds the unsigned
+artifact and reports the target hash and detached signature status in the job
+summary. Once reviewed, a maintainer can either:
+
+- land `release/efi-signatures/<sha256>.sig` on `master` first, then mark the
+  package-only rebuild PR **Ready for review** so `auto-merge-pr.yml` arms
+  auto-merge once checks pass; or
+- commit `release/efi-signatures/<sha256>.sig` directly onto the rebuild PR
+  and merge it manually once checks pass (`auto-merge-pr.yml` only auto-merges
+  package-only diffs and refuses paths under `release/efi-signatures/`).
+
+For reviewed rebuild PRs that do not touch files outside `pkgbuilds/`, marking
+the PR **Ready for review** arms auto-merge as usual. A newer rebuild turns a
+ready PR back into a draft and takes auto-merge off (`hold-reviewed-pr.sh`)
+before pushing the update.

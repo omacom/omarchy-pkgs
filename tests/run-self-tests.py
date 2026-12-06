@@ -55,6 +55,7 @@ def build_test_list():
     # CPU-bound tests ordered longest-first (LPT) to avoid a late straggler.
     cpu_bound = [
         ("promote-channel", ["./tests/promote-channel.sh"], {}),
+        ("splice-repo-db", ["python", "tests/splice-repo-db.py"], {}),
         ("release-owners --check", owners_check_cmd, {}),
         ("publish-artifact", ["./tests/publish-artifact.sh"], {}),
         ("append-publish-log", ["./tests/append-publish-log.sh"], {}),
@@ -103,6 +104,7 @@ def build_test_list():
         ("owe-package-restart", ["python", "tests/owe-package-restart.py"], {}),
         ("nvidia-open-lockstep", ["./tests/nvidia-open-lockstep.sh"], {}),
         ("nvidia-580xx-lockstep", ["./tests/nvidia-580xx-lockstep.sh"], {}),
+        ("bump-nvidia", ["./tests/bump-nvidia.sh"], {}),
         ("ipu7-headers", ["bash", "tests/ipu7-headers.sh"], {}),
         ("artifact-helpers", ["./tests/artifact-helpers.sh"], {}),
         ("upstream-github-fetch", ["./tests/upstream-github-fetch.sh"], {}),
