@@ -93,7 +93,7 @@ def build_test_list():
         ("passwordless-package-lifecycle", ["python", "tests/passwordless-package-lifecycle.py"], {}),
         ("package-dir-modes", ["./tests/package-dir-modes.sh"], {}),
         ("omarchy-release self-test", ["./bin/omarchy-release", "self-test"], {}),
-        ("fast-ring-check", ["./tests/fast-ring-check.sh"], {}),
+        ("fast-ring-check", ["python", "tests/fast-ring-check.py"], {}),
         ("check-shadowed", ["./tests/check-shadowed.sh"], {}),
         ("workflow-helpers-sourced", ["python", "tests/workflow-helpers-sourced.py"], {}),
         ("workflow-quoting", ["python", "tests/workflow-quoting.py"], {}),
