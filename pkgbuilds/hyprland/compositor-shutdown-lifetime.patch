@@ -1,0 +1,117 @@
+Destroy clients before clearing compositor state on shutdown
+
+CCompositor::cleanup() cleared the workspace, window and layer state, then
+destroyed the XWayland and Wayland clients. With grouped windows, the last
+window to go took its CGroup with it, and ~CGroup() called windowTarget()
+on members that no longer existed, so Hyprland crashed on exit.
+
+1. Destroy XWayland and Wayland clients first, so every window unmaps and
+   leaves its group while the state those callbacks use is still alive.
+2. CXWM::~CXWM() destroys windows without unmapping them. Leave the group
+   in CWindow::destroyWindow() too, then remove the layout target and mark
+   the window unmapped before its surface goes, as unmapWindow() does.
+3. Turning xwayland.enabled off in a reload replaced g_pXWayland before the
+   old xwm destroyed its windows, so resizing the remaining ones used a null
+   m_wm. Reset the old xwm first, as the XWayland hangup handler does.
+4. Skip close-animation snapshots while shutting down: nothing will draw
+   them, and each one allocates a monitor-sized framebuffer.
+
+Not yet upstream.
+
+diff --git i/src/Compositor.cpp w/src/Compositor.cpp
+index 63a5d77..c9f0d64 100644
+--- i/src/Compositor.cpp
++++ w/src/Compositor.cpp
+@@ -594,6 +594,11 @@ void CCompositor::cleanup() {
+     // still in a normal working state.
+     g_pPluginSystem->unloadAllPlugins();
+ 
++    // Client destruction emits unmap callbacks. Keep workspace, window, and
++    // renderer state alive until those callbacks have finished.
++    g_pXWayland.reset();
++    wl_display_destroy_clients(m_wlDisplay);
++
+     State::Workspace::state()->clear();
+     Desktop::windowState()->clear();
+     Desktop::layerState()->clear();
+@@ -604,10 +609,6 @@ void CCompositor::cleanup() {
+         g_pHyprOpenGL->destroyMonitorResources(m);
+     }
+ 
+-    g_pXWayland.reset();
+-
+-    wl_display_destroy_clients(g_pCompositor->m_wlDisplay);
+-
+     State::monitorState()->finish();
+     State::fallbackState().reset();
+     State::monitorState().reset();
+diff --git i/src/config/lua/ConfigManager.cpp w/src/config/lua/ConfigManager.cpp
+index e062db2..22ef2cd 100644
+--- i/src/config/lua/ConfigManager.cpp
++++ w/src/config/lua/ConfigManager.cpp
+@@ -795,8 +795,12 @@ void CConfigManager::postConfigReload() {
+     if (!m_isFirstLaunch &&
+         g_pXWayland /* XWayland has to be initialized by CCompositor::initManagers for this to make sense, and it doesn't have to be (e.g. very early plugin load) */) {
+         bool prevEnabledXwayland = g_pXWayland->enabled();
+-        if (g_pCompositor->m_wantsXwayland != prevEnabledXwayland)
+-            g_pXWayland = makeUnique<CXWayland>(g_pCompositor->m_wantsXwayland);
++        if (g_pCompositor->m_wantsXwayland != prevEnabledXwayland) {
++            auto next = makeUnique<CXWayland>(g_pCompositor->m_wantsXwayland);
++            // destroying the old xwm resizes the windows that are left, which still goes through g_pXWayland->m_wm
++            g_pXWayland->m_wm.reset();
++            g_pXWayland = std::move(next);
++        }
+     } else
+         g_pCompositor->m_wantsXwayland = *PXWAYLAND;
+ #endif
+diff --git i/src/desktop/view/window/Window.cpp w/src/desktop/view/window/Window.cpp
+index 0c96988..fc936ce 100644
+--- i/src/desktop/view/window/Window.cpp
++++ w/src/desktop/view/window/Window.cpp
+@@ -1835,2 +1835,10 @@ void CWindow::destroyWindow() {
+ 
++    // XWayland windows can be destroyed without an unmap. Leave the group while its members are still alive.
++    if (m_grouping->group())
++        m_grouping->group()->remove(m_self.lock(), Math::DIRECTION_DEFAULT, CGroup::REMOVE_FROM_GROUP_REASON_UNMAP_WINDOW);
++
++    // same order as unmapWindow: clearing fullscreen needs the window to still count as mapped
++    g_layoutManager->removeTarget(m_target);
++    m_isMapped = false;
++
+     wlSurface()->unassign();
+@@ -1839,4 +1847,2 @@ void CWindow::destroyWindow() {
+ 
+-    g_layoutManager->removeTarget(m_target);
+-
+     Desktop::windowState()->removeSafe(m_self.lock());
+diff --git i/src/render/Renderer.cpp w/src/render/Renderer.cpp
+index 7dcf0b2..90a3504 100644
+--- i/src/render/Renderer.cpp
++++ w/src/render/Renderer.cpp
+@@ -3380,7 +3380,7 @@ SP<IFramebuffer> IHyprRenderer::makeSnapshotFB(PHLWINDOW pWindow) {
+ }
+ 
+ SP<IFramebuffer> IHyprRenderer::makeSnapshotFB(PHLWINDOW pWindow, eSceneMode mode) {
+-    if (m_context.active())
++    if (m_context.active() || (g_pCompositor && g_pCompositor->m_isShuttingDown))
+         return nullptr;
+ 
+     const bool WORKSPACE = mode != eSceneMode::MONITOR;
+@@ -3445,7 +3445,7 @@ SP<IFramebuffer> IHyprRenderer::makeSnapshotFB(PHLWINDOW pWindow, eSceneMode mod
+ }
+ 
+ SP<IFramebuffer> IHyprRenderer::makeSnapshotFB(PHLLS pLayer) {
+-    if (m_context.active())
++    if (m_context.active() || (g_pCompositor && g_pCompositor->m_isShuttingDown))
+         return nullptr;
+ 
+     // we trust the window is valid.
+@@ -3499,7 +3499,7 @@ SP<IFramebuffer> IHyprRenderer::makeSnapshotFB(WP<Desktop::View::CPopup> popup)
+ }
+ 
+ SP<IFramebuffer> IHyprRenderer::makeSnapshotFB(WP<Desktop::View::CPopup> popup, eSceneMode mode) {
+-    if (m_context.active())
++    if (m_context.active() || (g_pCompositor && g_pCompositor->m_isShuttingDown))
+         return nullptr;
+ 
+     const bool WORKSPACE = mode != eSceneMode::MONITOR;
