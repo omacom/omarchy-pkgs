@@ -68,8 +68,6 @@ jobs:
           # any package) goes to the rebuild job, on the runner build-matrix
           # names for it: the one its PR build would have had.
           rebuild=()
-          shadow_rebuild=()
-          declare -A shadow_ready=()
           echo "| package | arch | tree | decision |" >> "$GITHUB_STEP_SUMMARY"
           echo "| --- | --- | --- | --- |" >> "$GITHUB_STEP_SUMMARY"
           while read -r entry; do
@@ -90,24 +88,6 @@ jobs:
               decision="reuse the build artifact ($found)"
             elif [[ -n "$plan" && -z "$(sed -E 's/.*would build: *//' <<<"$plan" | tr -d '[:space:]')" ]]; then
               decision="already published at master's version, nothing to build"
-              # Final pins carried into live edge by release-rc.yml have no
-              # master build artifact yet; check whether shadow edge still
-              # needs them without ever affecting the live build plan.
-              if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
-                if [[ -z "${shadow_ready[$arch]:-}" ]]; then
-                  if curl -fsS --connect-timeout 10 --max-time 20 "https://pkgs-shadow.prod.omarchy.org/edge/$arch/current.json" >/dev/null 2>&1; then
-                    shadow_ready[$arch]=1
-                  else
-                    shadow_ready[$arch]=0
-                  fi
-                fi
-                if [[ "${shadow_ready[$arch]}" == "1" ]]; then
-                  splan=$(OMARCHY_PUBLISHED_REPO_URL=https://pkgs-shadow.prod.omarchy.org bin/build --dry-run --mirror edge --arch "$arch" --package "$package" 2>&1 | grep -E '^==> Plan complete' || true)
-                  if [[ -n "$splan" && -n "$(sed -E 's/.*would build: *//' <<<"$splan" | tr -d '[:space:]')" ]]; then
-                    shadow_rebuild+=("$entry")
-                  fi
-                fi
-              fi
             else
               decision="no build artifact: rebuild on $(jq -r '.runner | fromjson | join(", ")' <<<"$entry")"
               rebuild+=("$entry")
@@ -115,11 +95,61 @@ jobs:
             echo "==> $label: $decision"
             echo "| $package | $arch | ${hash:0:12} | $decision |" >> "$GITHUB_STEP_SUMMARY"
           done < <(jq -c '.include[]' <<<"$matrix")
+          rebuild_json=$(printf '%s\n' "${rebuild[@]}" | jq -sc '{include: .}')
+          # Find any package changed since shadow's previous generation that
+          # lacks a signer-valid build artifact (rebased PRs, expired artifacts,
+          # or release-rc final pins) without ever blocking live publishing.
+          # EFI-signed packages are staged by publish (efi_shadow), never rebuilt
+          # unsigned here. Per-arch matrices avoid skipping an aarch64-only
+          # arch=(any) package already published on shadow/edge/x86_64.
+          shadow_rebuild_json='{"include":[]}'
+          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+            if shadow_out=$(
+              set -uo pipefail
+              missing=$(bin/shadow-release missing \
+                --channel edge \
+                --repo-url https://pkgs-shadow.prod.omarchy.org \
+                --repo "$GITHUB_REPOSITORY" \
+                --sha "$GITHUB_SHA" \
+                --run-id "$GITHUB_RUN_ID") || exit 1
+              if [[ -z "$missing" ]]; then
+                echo '{"include":[]}'
+                exit 0
+              fi
+              x86_pkgs=$(awk -F'\t' '$2 == "x86_64" {print $1}' <<<"$missing") || exit 1
+              arm_pkgs=$(awk -F'\t' '$2 == "aarch64" {print $1}' <<<"$missing") || exit 1
+              x86_mat='{"include":[]}'
+              arm_mat='{"include":[]}'
+              if [[ -n "$x86_pkgs" ]]; then
+                x86_mat=$(bin/build-matrix <<<"$x86_pkgs" | jq -c '{include: [.include[] | select(.arch == "x86_64")]}') || exit 1
+              fi
+              if [[ -n "$arm_pkgs" ]]; then
+                arm_mat=$(bin/build-matrix --arch aarch64 <<<"$arm_pkgs") || exit 1
+              fi
+              jq -cn \
+                --argjson x86 "$x86_mat" \
+                --argjson arm "$arm_mat" \
+                --argjson rebuilding "$rebuild_json" \
+                'def efi:
+                   (.package == "linux-omarchy" and .arch == "x86_64") or
+                   (.package == "linux-omarchy-efi-signed" and .arch == "aarch64") or
+                   (.package == "systemd-boot-omarchy-signed" and (.arch == "x86_64" or .arch == "aarch64"));
+                 def covers($pkg; $arch):
+                   any(.[]; .package == $pkg and (.arch == $arch or ((.publish_arches | split(" ")) | index($arch) != null)));
+                 ($x86.include | map(. as $e | select((efi | not) and ($rebuilding.include | covers($e.package; $e.arch) | not)))) as $x |
+                 ($arm.include | map(. as $e | select((efi | not) and ($rebuilding.include | covers($e.package; $e.arch) | not) and ($x | covers($e.package; $e.arch) | not)))) as $a |
+                 {include: ($x + $a)}'
+            ); then
+              shadow_rebuild_json=$shadow_out
+            else
+              echo "::warning::shadow-rebuild discovery failed; skipping shadow rebuilds"
+            fi
+          fi
           {
-            echo "rebuild=$(printf '%s\n' "${rebuild[@]}" | jq -sc '{include: .}')"
+            echo "rebuild=$rebuild_json"
             echo "rebuild_count=${#rebuild[@]}"
-            echo "shadow_rebuild=$(printf '%s\n' "${shadow_rebuild[@]}" | jq -sc '{include: .}')"
-            echo "shadow_rebuild_count=${#shadow_rebuild[@]}"
+            echo "shadow_rebuild=$shadow_rebuild_json"
+            echo "shadow_rebuild_count=$(jq '.include | length' <<<"$shadow_rebuild_json")"
           } >> "$GITHUB_OUTPUT"
 
   # "Build it now when there is none". Each entry builds exactly as
