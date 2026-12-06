@@ -24,6 +24,8 @@ each architecture by the PR that carries the bump.
 
 The bump is the point of the command, and it has to land in git rather than in the builder. A rebuild that reuses the published version string produces a package pacman will never offer anyone, so rebuilding without a version change would ship nothing. Bumping pkgrel needs no other change: the PR that carries the bump builds the package, and the merge publishes it.
 
+Exact literal version pins (`depends` and `depends_<arch>`) for moved triggers are updated alongside `pkgrel`, and each package's `PKGBUILD` and `.omarchy/package.json` are staged and replaced together. If a shared `depends` pin disagrees across architectures or a recipe evaluates to a stale effective pin after rewriting, the package bump is refused and its files are left untouched.
+
 The bumped version is checked against the published one as well as the checked-in one, and refused when pacman would not order it higher. The checked-in version is not the floor; what a user already has is, and a checkout that has fallen behind the repository can otherwise be bumped to something that loses to the package it means to replace. That check is skipped with a warning when the published database cannot be read.
 
 x86_64 versions are read from the local pacman database, so the workflow runs
@@ -38,7 +40,21 @@ A dependency this repository carries for an architecture (a recipe here that bui
 ## The workflow
 
 `sync-rebuilds.yml` runs `bin/sync-rebuilds` within five minutes of each edge mirror sync, and every hour as a backstop, and opens one PR per
-package on `auto/sync-rebuilds-<package>` with auto-merge enabled. Each PR lands
-once `result`, `self-tests` and `build-isolation` pass, and the merge publishes.
-A rebuild that fails stays an open red PR for a maintainer without holding back
-the others.
+package on `auto/sync-rebuilds-<package>` through `package-prs.yml`. By default
+auto-merge is enabled and each PR lands once `result`, `self-tests` and
+`build-isolation` pass, and the merge publishes. A rebuild that fails stays an
+open red PR for a maintainer without holding back the others.
+
+Packages that also set `"review": true` in `.omarchy/package.json` (such as
+`linux-omarchy-efi-signed`, which requires a non-author maintainer approval
+before EFI signing) open as drafts without auto-merge. CI still builds the
+unsigned artifact and its build index on the PR. Once reviewed, a maintainer
+marks the PR **Ready for review**, submits an approving review on the PR head
+commit, and merges it once checks pass so `publish.yml` signs and publishes the
+package automatically.
+
+For non-EFI reviewed rebuild PRs that do not touch files outside `pkgbuilds/`,
+marking the PR **Ready for review** arms auto-merge as usual; EFI-signed
+recipes are excluded from `auto-merge-pr.cjs` and always require a manual
+merge. A newer rebuild turns a ready PR back into a draft and takes auto-merge
+off (`hold-reviewed-pr.sh`) before pushing the update.

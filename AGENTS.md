@@ -41,5 +41,5 @@ Read `README.md` first for how packages build, reach users, and promote across c
 
 ## Workflows and automation
 
-- Set explicit least-privilege `permissions:`, use `persist-credentials: false` on `actions/checkout` when not pushing, pin external `uses:` references to full commit SHAs, and pass `${{ }}` values through `env:` instead of interpolating them into `run:` scripts.
-- Validate workflow and script edits with `jactionlint` and `shellcheck` (and `node --test` for `.github/scripts/` tests under `tests/`). Do not check out or run untrusted PR code under `pull_request_target` or `workflow_run` with secrets.
+- Set explicit least-privilege `permissions:`, use `persist-credentials: false` on `actions/checkout` when not pushing, reference external actions by exact version tags pinned in `.github/workflows/actions.lock` (keep `./.github/actions/upload-packages` in `build-pr.yml` so PR builds run the base checkout; pin external reusable workflows to full commit SHAs), and pass `${{ }}` values through `env:` instead of interpolating them into `run:` scripts.
+- After changing workflows or `.github/actions/`, run `gh actions-lock --ignore-local-actions` and commit `.github/workflows/actions.lock` in the same commit. Validate workflow and script edits with `jactionlint`, `shellcheck`, and `tests/workflow-quoting.py` (plus `node --test` for `.github/scripts/` tests under `tests/`). Do not check out or run untrusted PR code under `pull_request_target` or `workflow_run` with secrets.
