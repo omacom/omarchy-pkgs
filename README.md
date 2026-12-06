@@ -504,10 +504,20 @@ itself is kept as an artifact of the run for 90 days: `gh run download <run-id> 
 One package without a usable build stops the run before any channel is
 written, for every package in that merge.
 
-Nothing retries a failed merge's packages, so a merge whose publish fails
-posts to Basecamp, and `check-published.yml` reports every two hours any
-recipe whose version on master edge still does not serve six hours after it
-landed. Republish those with a dispatch.
+`publish-retry.yml` reruns a push's failed publish jobs after five minutes
+and again after an hour, long enough for a dependency's own retry to land
+first, and posts to Basecamp when it stops short. A rerun replays the old
+checkout, so the publish job, under its lock, refuses one whose recipes master
+has changed since, by hand or not: once newer merges changed all of them they
+publish them themselves, and once they changed some, the post names the rest.
+A cancelled run is not retried, nor one whose workflow predates that refusal. After a post, read the failure and republish
+with a dispatch, or for an EFI package rerun the push as above while master
+still holds its recipes, or bump `pkgrel`.
+
+Retrying leaves some gaps. A partial rerun can copy a newer build of the same
+version into a channel edge already took an older one into. A pin check covers
+only the packages a run adds, so publishing a dependency alone can still leave
+an older package that pins it unsatisfied.
 
 Find the run and read the failure:
 
@@ -517,7 +527,10 @@ gh run view <run-id> -R omacom/omarchy-pkgs                # Which job failed
 gh run view <run-id> -R omacom/omarchy-pkgs --log-failed   # Its log
 ```
 
-Then act on which job failed:
+Then act on which job failed. A rerun replays the workflow and checkout of that
+commit: one whose workflow refuses recipes master has changed since is safe, but
+for an older run, rerun only while master still holds every recipe it planned.
+
 
 | Failed job | Log says | Do |
 |---|---|---|

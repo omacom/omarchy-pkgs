@@ -34,12 +34,12 @@ status=0; python3 "$CHECK" "$T/edge.db" edge/x86_64 b c d >"$T/out" 2>&1 || stat
 status=0; python3 "$CHECK" "$T/missing.db" edge/x86_64 a >"$T/out" 2>&1 || status=$?
 (( status == 2 )) && pass "a missing database cannot be checked" || fail "missing database exit $status"
 
-# a pins b 1 and b 2 pins c 2, while c 2 pins a d that does not move: c waits,
-# so b waits, and b staying at 1 lets a move after all.
-make_db "$T/rc.db" "b 1-1" "c 1-1" "d 1-1"
-make_db "$T/src.db" "a 2-1 b=1-1" "b 2-1 c=2-1" "c 2-1 d=2-1"
-python3 "$CHECK" --plan "$T/src.db" "$T/rc.db" rc/x86_64 a b c >"$T/out" 2>&1 || fail "plan mode"
-[[ "$(cut -f1 "$T/out" | tr '\n' ' ')" == "b c " ]] \
+# b pins c 2 and c pins a d that does not move: c waits, so b waits too.
+# a copies nothing new and e pins nothing, so neither is held.
+make_db "$T/rc.db" "a 1-1" "b 1-1" "c 1-1" "d 1-1"
+make_db "$T/src.db" "a 1-1 b=2-1" "b 2-1 c=2-1" "c 2-1 d=2-1" "e 1-1"
+python3 "$CHECK" --plan "$T/src.db" "$T/rc.db" rc/x86_64 a b c e >"$T/out" 2>&1 || fail "plan mode"
+[[ "$(cut -f1 "$T/out" | tr '\n' ' ')" == "c b " ]] \
   && grep -q $'^b\tb pins c=2-1, which rc/x86_64 would serve as 1-1$' "$T/out" \
   && grep -q $'^c\tc pins d=2-1, which rc/x86_64 would serve as 1-1$' "$T/out" \
   && pass "plan holds what must wait, follows the cascade, and lets the rest move" || fail "plan holds"

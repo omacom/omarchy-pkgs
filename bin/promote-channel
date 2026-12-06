@@ -241,18 +241,11 @@ move_reason() { # move_reason <pkgbase>
 
 # A base whose package pins a version $TO would not serve after this run waits
 # for what it pins, rather than holding up every other base.
-# Only bases that copy something: one $TO already serves adds nothing to check.
 declare -A MOVE_REASON=()
 moving=()
 for base in "${BASES[@]}"; do
   MOVE_REASON[$base]=$(move_reason "$base")
-  [[ -z ${MOVE_REASON[$base]} ]] || continue
-  while IFS=$'\t' read -r name ver _; do
-    if [[ ${DEST_VER[$name]:-} != "$ver" ]]; then
-      moving+=("$base")
-      break
-    fi
-  done < <(awk -F'\t' -v b="$base" '$3==b' "$WORK/src.tsv")
+  [[ -n ${MOVE_REASON[$base]} ]] || moving+=("$base")
 done
 declare -A PIN_HOLD=()
 if (( ${#moving[@]} )); then
@@ -263,6 +256,12 @@ if (( ${#moving[@]} )); then
   while IFS=$'\t' read -r base why; do
     [[ -n $base ]] && PIN_HOLD[$base]=$why
   done <<<"$pin_holds"
+fi
+# The fast ring keeps rc and stable equal to edge, so there a pin hold fails
+# the publish, which retries it, where a promotion just waits.
+pin_exit=0
+if [[ $FAST_RING == true ]] && (( ${#PIN_HOLD[@]} )); then
+  pin_exit=1
 fi
 
 for base in "${BASES[@]}"; do
@@ -331,7 +330,12 @@ if [[ $DRY_RUN == true ]]; then
   print_success "Dry run: nothing published"
   exit 0
 fi
-(( promoted || ${#STALE_DEBUG[@]} )) || { print_success "$TO/$ARCH is already up to date with $FROM"; exit 0; }
+fail_pin_holds() {
+  (( pin_exit )) || return 0
+  print_error "Holding ${!PIN_HOLD[*]}: what they pin is not in $TO/$ARCH yet"
+  exit 1
+}
+(( promoted || ${#STALE_DEBUG[@]} )) || { fail_pin_holds; print_success "$TO/$ARCH is already up to date with $FROM"; exit 0; }
 
 # --- 3. verify, server-side copy, splice databases, upload metadata last ----
 parse_lsf_meta() { # parse_lsf_meta <lsf output> <size_assoc_name> <md5_assoc_name>
@@ -398,14 +402,6 @@ promote_body() {
     "${splice_args[@]}" "${prune_args[@]}" \
     --out-db "$WORK/out/omarchy.db.tar.zst" --out-files "$WORK/out/omarchy.files.tar.zst" \
     --manifest "$WORK/manifest.tsv" "${pkgnames[@]}" || return 1
-  python3 "$BUILD_ROOT/helpers/check-repo-deps.py" "$WORK/out/omarchy.db.tar.zst" "$TO/$ARCH" "${pkgnames[@]}" || {
-    if (( $? == 1 )); then
-      print_error "Refusing promotion: a package pins a version $TO/$ARCH would not serve"
-    else
-      print_error "Refusing promotion: could not check version pins"
-    fi
-    return 1
-  }
 
   if [[ -s "$WORK/manifest.tsv" ]]; then
     cut -f1 "$WORK/manifest.tsv" > "$WORK/expected.list"
@@ -523,3 +519,4 @@ promote_all() {
 
 promote_all || exit 1
 print_success "Promoted $promoted package(s) from $FROM/$ARCH to $TO/$ARCH"
+fail_pin_holds

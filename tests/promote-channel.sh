@@ -512,3 +512,20 @@ promote xi omicron && [[ "$(entries rc)" == *"omicron-1.0-1 "* && "$(entries rc)
   && pass "a pin rc would not serve holds its base and nothing else" || fail "unserved pin"
 promote nu xi && [[ "$(entries rc)" == *"nu-1.0-2 "*"xi-1.0-1 "* ]] \
   && pass "a pin promoted with its dependency is accepted" || fail "pin with its dependency refused"
+
+# On the fast ring rc must equal edge, so a pin hold fails the run that a
+# publish then retries, after promoting everything else.
+recipe rho '{"source": "local"}'
+recipe sigma '{"source": "local", "release_ring": "fast"}'
+recipe tau '{"source": "local", "release_ring": "fast"}'
+pub edge $(mkpkg rho 1)
+promote rho && [[ "$(entries rc)" == *"rho-1.0-1 "* ]] || fail "seed rho 1 in rc"
+pub edge $(mkpkg rho 2) $(DEPENDS="'rho=1.0-2'" mkpkg sigma 1) $(mkpkg tau 1)
+: > "$T/record"
+if fastring --to rc; then
+  fail "--fast-ring with a pin hold should fail"
+else
+  [[ "$(entries rc)" == *"tau-1.0-1 "* && "$(entries rc)" != *"sigma-"* ]] && [[ $(plan_action sigma) == hold ]] \
+    && grep -q 'Holding sigma' "$T/out" \
+    && pass "--fast-ring promotes the rest and fails on a pin hold" || fail "fast-ring pin hold"
+fi
