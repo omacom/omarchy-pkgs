@@ -449,7 +449,28 @@ jobs:
           # the record says so instead of the report job finding nothing.
           : > sources.jsonl
           failed=0
-          while read -r package arch channels publish_arches; do
+          # A rerun replays this commit's checkout, so under the publish lock
+          # it refuses any recipe master has changed since: it could bring
+          # back an output, an architecture or a ring master has dropped.
+          if (( ${GITHUB_RUN_ATTEMPT:-1} > 1 )); then
+            if ! planned=$(cut -d' ' -f1 plan.txt | sort -u) || [[ -z $planned ]] || ! git fetch -q --depth=1 origin master; then
+              echo "::error::Could not check this rerun is current"
+              failed=1
+            else
+              while read -r package; do
+                diff_status=0
+                git diff --quiet HEAD FETCH_HEAD -- "pkgbuilds/$package" || diff_status=$?
+                case $diff_status in
+                  0) continue ;;
+                  1) echo "::error::$package: master has changed it since this commit, so this rerun is refused"
+                     jq -nc --arg p "$package" '{package:$p, arch:"any", source:"superseded"}' >> sources.jsonl ;;
+                  *) echo "::error::$package: could not compare it with master" ;;
+                esac
+                failed=1
+              done <<<"$planned"
+            fi
+          fi
+          while (( failed == 0 )) && read -r package arch channels publish_arches; do
             hash=$(git rev-parse "HEAD:pkgbuilds/$package")
             label="$package-$arch-$hash"
             # Pin EFI packages (and their split outputs) to the exact build-pr
@@ -509,7 +530,7 @@ jobs:
             jq -n --arg sha "$GITHUB_SHA" --arg run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
               --arg prefix "${OMARCHY_PUBLISH_PREFIX:-}" --arg event "$GITHUB_EVENT_NAME" \
               --slurpfile sources sources.jsonl --slurpfile matrix matrix.json \
-              '{time: (now|todate), commit:$sha, run:$run, event:$event, target: (if $prefix=="" then "live" else $prefix end), plan:$matrix[0].include, sources:$sources, slots:[]}' \
+              '{time: (now|todate), attempt: ($ENV.GITHUB_RUN_ATTEMPT // "1" | tonumber), commit:$sha, run:$run, event:$event, target: (if $prefix=="" then "live" else $prefix end), plan:$matrix[0].include, sources:$sources, slots:[]}' \
               > publish-record.json
             cat publish-record.json
             exit 1
@@ -549,7 +570,7 @@ jobs:
             jq -n --arg sha "$GITHUB_SHA" --arg run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
               --arg prefix "${OMARCHY_PUBLISH_PREFIX:-}" --arg event "$GITHUB_EVENT_NAME" \
               --argjson sources "$sources_arg" --argjson plan "$plan_json" \
-              '{time: (now|todate), commit:$sha, run:$run, event:$event, target: (if $prefix=="" then "live" else $prefix end), plan:$plan, sources:$sources, slots:[]}' \
+              '{time: (now|todate), attempt: ($ENV.GITHUB_RUN_ATTEMPT // "1" | tonumber), commit:$sha, run:$run, event:$event, target: (if $prefix=="" then "live" else $prefix end), plan:$plan, sources:$sources, slots:[]}' \
               > publish-record.json.tmp
             mv -f publish-record.json.tmp publish-record.json
             exit 1
@@ -762,7 +783,7 @@ jobs:
             jq -n --arg sha "$GITHUB_SHA" --arg run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
               --arg prefix "${OMARCHY_PUBLISH_PREFIX:-}" --arg event "$GITHUB_EVENT_NAME" \
               --slurpfile sources sources.jsonl --slurpfile matrix matrix.json \
-              '{time: (now|todate), commit:$sha, run:$run, event:$event, target: (if $prefix=="" then "live" else $prefix end), plan:$matrix[0].include, sources:$sources, slots:[]}' \
+              '{time: (now|todate), attempt: ($ENV.GITHUB_RUN_ATTEMPT // "1" | tonumber), commit:$sha, run:$run, event:$event, target: (if $prefix=="" then "live" else $prefix end), plan:$matrix[0].include, sources:$sources, slots:[]}' \
               > publish-record.json
             cat publish-record.json
             exit 0
@@ -821,7 +842,7 @@ jobs:
             jq -n --arg sha "$GITHUB_SHA" --arg run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
               --arg prefix "${OMARCHY_PUBLISH_PREFIX:-}" --arg event "$GITHUB_EVENT_NAME" \
               --slurpfile sources sources.jsonl --slurpfile matrix matrix.json \
-              '{time: (now|todate), commit:$sha, run:$run, event:$event, target: (if $prefix=="" then "live" else $prefix end), plan:$matrix[0].include, sources:$sources, slots:[]}' \
+              '{time: (now|todate), attempt: ($ENV.GITHUB_RUN_ATTEMPT // "1" | tonumber), commit:$sha, run:$run, event:$event, target: (if $prefix=="" then "live" else $prefix end), plan:$matrix[0].include, sources:$sources, slots:[]}' \
               > publish-record.json
             exit 1
           fi
@@ -860,7 +881,7 @@ jobs:
           jq -n --arg sha "$GITHUB_SHA" --arg run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
             --arg prefix "${OMARCHY_PUBLISH_PREFIX:-}" --arg event "$GITHUB_EVENT_NAME" \
             --slurpfile slots slots.jsonl --slurpfile sources sources.jsonl --slurpfile matrix matrix.json \
-            '{time: (now|todate), commit:$sha, run:$run, event:$event, target: (if $prefix=="" then "live" else $prefix end), plan:$matrix[0].include, sources:$sources, slots:$slots}' \
+            '{time: (now|todate), attempt: ($ENV.GITHUB_RUN_ATTEMPT // "1" | tonumber), commit:$sha, run:$run, event:$event, target: (if $prefix=="" then "live" else $prefix end), plan:$matrix[0].include, sources:$sources, slots:$slots}' \
             > publish-record.json
           cat publish-record.json
           exit $status
@@ -947,6 +968,8 @@ jobs:
         with:
           name: publish-record-${{ github.run_id }}
           path: publish-record.json
+          # A rerun keeps the run id: its record replaces the failed attempt's.
+          overwrite: true
           retention-days: 90
 
       # Tell omarchy-mac-installer which aarch64 packages just reached edge;
@@ -1011,7 +1034,7 @@ jobs:
           jq -r --arg outcome "${{ needs.publish.result }}" '
             def esc: tostring | gsub("\\|"; "\\|") | gsub("\n"; " ");
             def pkgs: [.packages[] | select(test("-debug-")|not) | "`" + esc + "`"] | join(", ");
-            def src($s): if $s=="pr-artifact" then "PR artifact" elif $s=="rebuild" or $s=="native-rebuild" then "rebuilt at merge" elif $s=="built" then "built here" elif $s=="already-published" then "already published (skipped)" elif $s=="efi-sign-failed" then "**EFI signing failed**" else "**" + ($s | esc) + "**" end;
+            def src($s): if $s=="pr-artifact" then "PR artifact" elif $s=="rebuild" or $s=="native-rebuild" then "rebuilt at merge" elif $s=="built" then "built here" elif $s=="already-published" then "already published (skipped)" elif $s=="efi-sign-failed" then "**EFI signing failed**" elif $s=="superseded" then "**changed on master since; rerun refused**" else "**" + ($s | esc) + "**" end;
             "### Publish " + (if $outcome=="success" then "succeeded" else "FAILED" end) +
             " → **" + (.target | esc) + "**" + (if .target!="live" then " (proof prefix, not live)" else "" end),
             "",
@@ -1027,10 +1050,10 @@ jobs:
               "| Channel | Status | Packages |",
               "|---|---|---|",
               (.slots[] | "| `" + (.mirror | esc) + "/" + (.arch | esc) + "` | " + (if .status=="published" then "published" else "**" + (.status | esc) + "**" end) + " | " + pkgs + " |")
-             elif (.sources | length) > 0 and ([.sources[] | select(.source=="already-published")] | length) == (.sources|length) then "_Nothing to publish: already at master'"'"'s version everywhere._"
+             elif $outcome=="success" and (.sources | length) > 0 and ([.sources[] | select(.source=="already-published")] | length) == (.sources|length) then "_Nothing to publish: already at master'"'"'s version everywhere._"
              else "_Nothing was published._" end),
             "",
-            (if ([.sources[] | select(.source=="efi-sign-failed")] | length) > 0 then "_EFI signing failed, so no channel was touched._\n" elif ([.sources[] | select(.source|test("failed"))] | length) > 0 then "_A build failed, so no channel was touched._\n"
+            (if ([.sources[] | select(.source=="efi-sign-failed")] | length) > 0 then "_EFI signing failed, so no channel was touched._\n" elif ([.sources[] | select(.source=="superseded")] | length) > 0 then "_Master has changed a recipe since this commit, so this rerun touched no channel._\n" elif ([.sources[] | select(.source|test("failed"))] | length) > 0 then "_A build failed, so no channel was touched._\n"
              elif any(.slots[]; .status != "published") then "_A slot did not publish, so any slots after it did not run._\n"
              elif ([.plan[] as $p | select(any(.sources[]; .source=="already-published" and .package==$p.package and .arch==$p.arch) | not) | ($p.channels|split(" ")[]) as $c | ($p.publish_arches|split(" ")[]) | "\($c)/\(.)"] | unique | length) > ([.slots[] | "\(.mirror)/\(.arch)"] | unique | length) then "_Some planned slots did not run because an earlier slot failed._\n" else "" end),
             "Commit " + (.commit[0:7] | esc) + " · [run](" + .run + ")"
