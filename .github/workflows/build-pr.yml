@@ -170,12 +170,40 @@ jobs:
             while read -r entry; do
               package=$(jq -r .package <<<"$entry"); arch=$(jq -r .arch <<<"$entry")
               label="$package-$arch-$(git rev-parse "$head:pkgbuilds/$package")"
-              download_url=$(curl -fsS --retry 5 --connect-timeout 30 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
-                "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts?name=$label&per_page=5" \
-                | jq -r '[.artifacts[] | select(.expired|not)] | sort_by(.created_at) | last | select(. != null) | .archive_download_url // empty' || true)
+              is_efi=0
+              if [[ ( "$package" == "linux-omarchy" && "$arch" == "x86_64" ) || ( "$package" == "linux-omarchy-efi-signed" && "$arch" == "aarch64" ) || "$package" == "systemd-boot-omarchy-signed" ]]; then
+                is_efi=1
+              fi
+              # EFI signing requires a completed successful pull_request build
+              # index from the exact merged PR head commit, so EFI targets only
+              # reuse artifacts from a successful pull_request run (or this run)
+              # built on $head.
+              download_url=""
+              if (( is_efi )); then
+                idx_name="index-$label.json"
+                while IFS=$'\t' read -r cand_run cand_url; do
+                  [[ -n "$cand_run" && -n "$cand_url" ]] || continue
+                  if [[ "$cand_run" == "${GITHUB_RUN_ID:-}" ]] \
+                    || { curl -fsS --retry 5 --connect-timeout 30 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+                        "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/runs/$cand_run" \
+                        | jq -e '.status == "completed" and .conclusion == "success" and .event == "pull_request" and .path == ".github/workflows/build-pr.yml"' >/dev/null 2>&1 \
+                      && curl -fsS --retry 5 --connect-timeout 30 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+                        "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/runs/$cand_run/artifacts?name=$idx_name&per_page=5" \
+                        | jq -e --arg n "$idx_name" '[.artifacts[] | select(.name == $n and (.expired|not))] | length > 0' >/dev/null 2>&1; }; then
+                    download_url="$cand_url"
+                    break
+                  fi
+                done < <(curl -fsS --retry 5 --connect-timeout 30 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+                  "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts?name=$label&per_page=10" \
+                  | jq -r --arg head "$head" '[.artifacts[] | select((.expired|not) and (.workflow_run.head_sha // "") == $head)] | sort_by(.created_at) | reverse[] | "\(.workflow_run.id // "")\t\(.archive_download_url // "")"' || true)
+              else
+                download_url=$(curl -fsS --retry 5 --connect-timeout 30 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+                  "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts?name=$label&per_page=5" \
+                  | jq -r '[.artifacts[] | select(.expired|not)] | sort_by(.created_at) | last | select(. != null) | .archive_download_url // empty' || true)
+              fi
               if [[ -n "$download_url" ]]; then
                 reused+=("$label")
-                if [[ ( "$package" == "linux-omarchy" && "$arch" == "x86_64" ) || ( "$package" == "linux-omarchy-efi-signed" && "$arch" == "aarch64" ) || "$package" == "systemd-boot-omarchy-signed" ]]; then
+                if (( is_efi )); then
                   reused_efi+=("$arch"$'\t'"$label"$'\t'"$download_url")
                 fi
               else
@@ -457,12 +485,10 @@ jobs:
       # Each package as an artifact of its own, with an index beside them
       # (.github/actions/upload-packages). They go before packages.tar: a
       # rerun takes that archive as proof the build is done, so it comes
-      # only once these are all uploaded. Nothing reads them yet, so a
-      # failed upload does not fail the build; the release job that reads
-      # them makes them required.
+      # only once these are all uploaded. EFI signing reads the build index
+      # artifact directly, so a failed upload fails the PR build.
       - name: Upload each package
         if: steps.build.outputs.built == 'true'
-        continue-on-error: true
         # ./ runs the checked-out base branch's copy, never a PR's.
         uses: ./.github/actions/upload-packages
         with:
