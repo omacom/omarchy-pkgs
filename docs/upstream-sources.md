@@ -221,9 +221,9 @@ fails. The failing recipe stays unchanged and the run still reports failure.
 
 ## Tracked upstream watches
 
-Across `pkgbuilds/`, **207** active packages track upstream directly (**161** via
-`upstream.watch`, **35** via legacy top-level `upstream`, and **11** via
-`.omarchy/upstream.sh`). Each package's `.omarchy/package.json` is the source of
+Across `pkgbuilds/`, **225** active packages track upstream directly (**213** via
+`upstream.watch` and **12** via `.omarchy/upstream.sh`; none remain on the
+legacy top-level `upstream` schema). Each package's `.omarchy/package.json` is the source of
 truth for the full inventory; the tables below record the **50** active `upstream.watch`
 recipes carrying historical `origin.aur` provenance (a 51st `origin.aur`
 recipe, `grok-bot`, uses an `.omarchy/upstream.sh` hook), the **9**
@@ -399,7 +399,8 @@ never touches unrelated PRs.
 
 ## Declarative providers and hooks
 
-The older provider form, still in use beside `upstream.watch`. Give a new
+The legacy top-level provider form is no longer used by any checked-in package
+and remains only for tooling compatibility until removed. Give every declarative
 package an `upstream.watch`; `helpers/upstream-watch.py check` validates that
 form only.
 
@@ -416,19 +417,18 @@ in `.omarchy/package.json` with no code at all:
 
 ```json
 "upstream": {
-  "github": "jdx/mise",
+  "github": "owner/project",
   "checksums": "SHASUMS256.txt",
   "assets": {
-    "x86_64": "mise-{tag}-linux-x64.tar.xz",
-    "aarch64": "mise-{tag}-linux-arm64.tar.xz"
+    "x86_64": "tool-{tag}-linux-x64.tar.xz",
+    "aarch64": "tool-{tag}-linux-arm64.tar.xz"
   }
 }
 ```
 
 `checksums` names the manifest asset the vendor publishes. A vendor publishing
 none sets `"digests": true` instead, and the checksums come from the SHA-256
-digest GitHub's release API reports for every asset — see
-`pkgbuilds/schist-bin/.omarchy/package.json`. Either way the artifacts
+digest GitHub's release API reports for every asset. Either way the artifacts
 themselves are never downloaded.
 
 An architecture may map to an ordered array when its PKGBUILD downloads more
