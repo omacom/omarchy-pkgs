@@ -1141,6 +1141,17 @@ test('auto-merge leaves the PRs of an author who merges by hand, and takes back 
   assert.equal(decide({ pr: mergeable({ user: { login: 'ryanrhughes' } }), files: packageFiles, vouchStatus: 'collaborator', repository }).enable, true);
 });
 
+test('auto-merge leaves EFI-signed kernel and bootloader recipes for manual review', () => {
+  for (const dir of ['linux-omarchy', 'linux-omarchy-efi-signed', 'systemd-boot-omarchy-signed']) {
+    const files = [{ filename: `pkgbuilds/${dir}/PKGBUILD` }];
+    for (const vouchStatus of ['collaborator', 'vouched', 'bot']) {
+      const decision = decide({ pr: mergeable({ changed_files: 1 }), files, vouchStatus, repository });
+      assert.equal(decision.enable, false, `${dir} (${vouchStatus})`);
+      assert.match(decision.reason, /EFI/);
+    }
+  }
+});
+
 test('auto-merge only lands PRs that change nothing outside pkgbuilds/', () => {
   const check = files => decide({ pr: mergeable(), files, vouchStatus: 'collaborator', repository }).enable;
   assert.equal(check(packageFiles), true);

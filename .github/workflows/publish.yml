@@ -40,6 +40,8 @@ jobs:
       count: ${{ steps.list.outputs.count }}
       rebuild: ${{ steps.list.outputs.rebuild }}
       rebuild_count: ${{ steps.list.outputs.rebuild_count }}
+      efi_targets: ${{ steps.list.outputs.efi_targets }}
+      efi_count: ${{ steps.list.outputs.efi_count }}
       shadow_rebuild: ${{ steps.list.outputs.shadow_rebuild }}
       shadow_rebuild_count: ${{ steps.list.outputs.shadow_rebuild_count }}
     steps:
@@ -68,12 +70,19 @@ jobs:
           # any package) goes to the rebuild job, on the runner build-matrix
           # names for it: the one its PR build would have had.
           rebuild=()
+          efi_targets=()
           echo "| package | arch | tree | decision |" >> "$GITHUB_STEP_SUMMARY"
           echo "| --- | --- | --- | --- |" >> "$GITHUB_STEP_SUMMARY"
           while read -r entry; do
             package=$(jq -r .package <<<"$entry"); arch=$(jq -r .arch <<<"$entry")
             hash=$(git rev-parse "HEAD:pkgbuilds/$package")
             label="$package-$arch-$hash"
+            is_efi=0
+            if [[ ("$package" == "linux-omarchy" && "$arch" == "x86_64") || \
+                  ("$package" == "linux-omarchy-efi-signed" && "$arch" == "aarch64") || \
+                  ("$package" == "systemd-boot-omarchy-signed" && ("$arch" == "x86_64" || "$arch" == "aarch64")) ]]; then
+              is_efi=1
+            fi
             found=$(curl -fsS --retry 5 --connect-timeout 30 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
               "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts?name=$label&per_page=5" \
               | jq -r '[.artifacts[] | select(.expired|not)] | sort_by(.created_at) | last | select(. != null) | "run \(.workflow_run.id), expires \(.expires_at)"')
@@ -86,8 +95,16 @@ jobs:
             [[ -n "$found" ]] || plan=$(bin/build --dry-run --mirror edge --arch "$arch" --package "$package" 2>&1 | grep -E '^==> Plan complete' || true)
             if [[ -n "$found" ]]; then
               decision="reuse the build artifact ($found)"
+              if (( is_efi )) && [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+                efi_targets+=("$(jq -nc --arg p "$package" --arg a "$arch" --arg t "$hash" '{package:$p, arch:$a, tree:$t}')")
+              fi
             elif [[ -n "$plan" && -z "$(sed -E 's/.*would build: *//' <<<"$plan" | tr -d '[:space:]')" ]]; then
               decision="already published at master's version, nothing to build"
+            elif (( is_efi )); then
+              decision="no PR build artifact: EFI targets must come from build-pr.yml"
+              if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+                efi_targets+=("$(jq -nc --arg p "$package" --arg a "$arch" --arg t "$hash" '{package:$p, arch:$a, tree:$t}')")
+              fi
             else
               decision="no build artifact: rebuild on $(jq -r '.runner | fromjson | join(", ")' <<<"$entry")"
               rebuild+=("$entry")
@@ -96,6 +113,7 @@ jobs:
             echo "| $package | $arch | ${hash:0:12} | $decision |" >> "$GITHUB_STEP_SUMMARY"
           done < <(jq -c '.include[]' <<<"$matrix")
           rebuild_json=$(printf '%s\n' "${rebuild[@]}" | jq -sc '{include: .}')
+          efi_targets_json=$(printf '%s\n' "${efi_targets[@]}" | jq -sc '.')
           # Find any package changed since shadow's previous generation that
           # lacks a signer-valid build artifact (rebased PRs, expired artifacts,
           # or release-rc final pins) without ever blocking live publishing.
@@ -148,6 +166,8 @@ jobs:
           {
             echo "rebuild=$rebuild_json"
             echo "rebuild_count=${#rebuild[@]}"
+            echo "efi_targets=$efi_targets_json"
+            echo "efi_count=${#efi_targets[@]}"
             echo "shadow_rebuild=$shadow_rebuild_json"
             echo "shadow_rebuild_count=$(jq '.include | length' <<<"$shadow_rebuild_json")"
           } >> "$GITHUB_OUTPUT"
@@ -323,9 +343,184 @@ jobs:
   # It waits for the rebuild job and runs whatever that job's result: a
   # failed rebuild leaves its package without an artifact, and the collect
   # step below records that and stops before any publish.
+  # Requests detached Authenticode signatures over the signing tailnet using
+  # single-use GitHub OIDC tokens. Holds no publish secrets, restores no cache,
+  # and parses no package bytes.
+  sign-efi:
+    needs: [changes]
+    if: ${{ github.event_name == 'push' && needs.changes.outputs.efi_count != '0' }}
+    environment: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Join signing tailnet
+        uses: tailscale/github-action@v4.4.0
+        with:
+          oauth-client-id: TQ9AchfCW911CNTRL-kKfcLHEQ7i11CNTRL
+          audience: api.tailscale.com/TQ9AchfCW911CNTRL-kKfcLHEQ7i11CNTRL
+          tags: tag:omarchy-release
+          use-cache: false
+          version: 1.106.3
+          sha256sum: ac5448a454988d2463aca4676ba90a930d4c810169c1fd691c20c046692435e2
+
+      - name: Request EFI Authenticode signatures
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIGNER_URL: http://omarchy-signer.tail18baf5.ts.net/v1/efi
+          EFI_TARGETS: ${{ needs.changes.outputs.efi_targets }}
+        run: |
+          set -euo pipefail
+          bin/efi-sign-pkg sign \
+            --signer-url "$SIGNER_URL" \
+            --repo "$GITHUB_REPOSITORY" \
+            --sha "$GITHUB_SHA" \
+            --targets-json "$EFI_TARGETS" \
+            --out "$RUNNER_TEMP/efi-signatures"
+
+      - name: Upload detached EFI signatures
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: efi-signatures-${{ github.run_id }}
+          path: ${{ runner.temp }}/efi-signatures
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 1
+
+  # Attaches detached EFI signatures to the raw PR build packages in an
+  # unprivileged job with no secrets and no OIDC token.
+  attach-efi:
+    needs: [changes, sign-efi]
+    if: ${{ github.event_name == 'push' && needs.changes.outputs.efi_count != '0' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download detached EFI signatures
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: efi-signatures-${{ github.run_id }}
+          path: ${{ runner.temp }}/efi-signatures
+
+      - name: Attach EFI signatures
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq sbsigntool
+          raw_dir="$RUNNER_TEMP/efi-raw"
+          signed_dir="$RUNNER_TEMP/efi-signed"
+          mkdir -p "$raw_dir" "$signed_dir"
+          bin/efi-sign-pkg fetch \
+            --repo "$GITHUB_REPOSITORY" \
+            --manifest "$RUNNER_TEMP/efi-signatures/manifest.json" \
+            --out "$raw_dir"
+          while IFS=$'\t' read -r arch file; do
+            mkdir -p "$signed_dir/$arch"
+            bin/efi-sign-pkg attach \
+              --sig-dir "$RUNNER_TEMP/efi-signatures" \
+              --cert release/efi-ca/root.pem \
+              "$raw_dir/$arch/$file" \
+              "$signed_dir/$arch/$file"
+            echo "==> Attached EFI signature for $arch/$file"
+          done < <(jq -r '.[] | "\(.arch)\t\(.file)"' "$RUNNER_TEMP/efi-signatures/manifest.json")
+          # Pack into tar so colons in epoch filenames (e.g. 1:7.3.6) ride
+          # safely through actions/upload-artifact.
+          tar -cf "$RUNNER_TEMP/efi-attached.tar" -C "$signed_dir" .
+
+      - name: Upload attached EFI packages
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: efi-attached-${{ github.run_id }}
+          path: ${{ runner.temp }}/efi-attached.tar
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 1
+
+  # Independently fetches the raw PR build packages and checks that each
+  # attached package differs only in the Authenticode signature verified by
+  # release/efi-ca/root.pem. Holds no secrets and no OIDC token.
+  verify-efi:
+    needs: [changes, sign-efi, attach-efi]
+    if: ${{ github.event_name == 'push' && needs.changes.outputs.efi_count != '0' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download EFI signing manifest
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: efi-signatures-${{ github.run_id }}
+          path: ${{ runner.temp }}/efi-signatures
+
+      - name: Download attached EFI packages
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: efi-attached-${{ github.run_id }}
+          path: ${{ runner.temp }}/efi-attached
+
+      - name: Verify attached EFI packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq sbsigntool
+          raw_dir="$RUNNER_TEMP/efi-raw"
+          signed_dir="$RUNNER_TEMP/efi-signed"
+          mkdir -p "$raw_dir" "$signed_dir"
+          bin/efi-sign-pkg fetch \
+            --repo "$GITHUB_REPOSITORY" \
+            --manifest "$RUNNER_TEMP/efi-signatures/manifest.json" \
+            --out "$raw_dir"
+          bin/efi-sign-pkg unpack-attached "$RUNNER_TEMP/efi-attached/efi-attached.tar" "$signed_dir"
+          verified_jsonl="$RUNNER_TEMP/efi-verified.jsonl"
+          : > "$verified_jsonl"
+          while IFS=$'\t' read -r pkg arch file run_id raw_sha; do
+            raw_pkg="$raw_dir/$arch/$file"
+            signed_pkg="$signed_dir/$arch/$file"
+            bin/efi-sign-pkg verify --cert release/efi-ca/root.pem "$raw_pkg" "$signed_pkg"
+            signed_sha=$(sha256sum "$signed_pkg" | awk '{print $1}')
+            jq -nc --arg p "$pkg" --arg a "$arch" --arg f "$file" \
+              --argjson rid "$run_id" --arg r "$raw_sha" --arg s "$signed_sha" \
+              '{package:$p, arch:$a, file:$f, run_id:$rid, raw_sha256:$r, signed_sha256:$s}' >> "$verified_jsonl"
+            echo "==> Verified EFI signature for $arch/$file (run=$run_id sha256=$signed_sha)"
+          done < <(jq -r '.[] | "\(.package)\t\(.arch)\t\(.file)\t\(.run_id)\t\(.raw_sha256)"' "$RUNNER_TEMP/efi-signatures/manifest.json")
+          jq -sc '.' "$verified_jsonl" > "$RUNNER_TEMP/efi-verified.json"
+
+      - name: Upload verified EFI digests
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: efi-verified-${{ github.run_id }}
+          path: ${{ runner.temp }}/efi-verified.json
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 1
+
   publish:
-    needs: [changes, rebuild]
-    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.count != '0' }}
+    needs: [changes, rebuild, sign-efi, attach-efi, verify-efi]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.count != '0' && (needs.sign-efi.result == 'success' || needs.sign-efi.result == 'skipped') && (needs.attach-efi.result == 'success' || needs.attach-efi.result == 'skipped') && (needs.verify-efi.result == 'success' || needs.verify-efi.result == 'skipped') }}
     runs-on: ubuntu-latest
     environment: publish
     timeout-minutes: 30
@@ -357,10 +552,25 @@ jobs:
       # carries its package files inside packages.tar (see build-pr.yml and
       # helpers/artifact-helpers.sh: the upload action rejects the colon in
       # an epoch filename).
+      - name: Download attached EFI packages
+        if: ${{ needs.verify-efi.result == 'success' }}
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: efi-attached-${{ github.run_id }}
+          path: ${{ runner.temp }}/efi-verified
+
+      - name: Download verified EFI digests
+        if: ${{ needs.verify-efi.result == 'success' }}
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: efi-verified-${{ github.run_id }}
+          path: ${{ runner.temp }}/efi-verified
+
       - name: Collect artifacts
         env:
           GH_TOKEN: ${{ github.token }}
           CONTAINER_ENGINE: docker
+          EFI_VERIFIED_DIR: ${{ runner.temp }}/efi-verified
         run: |
           set -uo pipefail
           source helpers/artifact-helpers.sh
@@ -372,8 +582,19 @@ jobs:
           while read -r package arch channels publish_arches; do
             hash=$(git rev-parse "HEAD:pkgbuilds/$package")
             label="$package-$arch-$hash"
+            # Pin EFI packages (and their split outputs) to the exact build-pr
+            # run signed by sign-efi and verified by verify-efi.
+            efi_run_id=""
+            if [[ -f "$EFI_VERIFIED_DIR/efi-verified.json" ]]; then
+              efi_run_id=$(jq -r --arg p "$package" --arg a "$arch" '[.[] | select(.package == $p and .arch == $a)] | if length == 1 then (.[0].run_id // "") else "" end' "$EFI_VERIFIED_DIR/efi-verified.json" 2>/dev/null || true)
+            fi
+            if [[ -n "$efi_run_id" ]]; then
+              art_api="https://api.github.com/repos/$GITHUB_REPOSITORY/actions/runs/$efi_run_id/artifacts?name=$label&per_page=5"
+            else
+              art_api="https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts?name=$label&per_page=5"
+            fi
             found=$(curl -fsS --retry 5 --connect-timeout 30 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
-              "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts?name=$label&per_page=5" \
+              "$art_api" \
               | jq -r '[.artifacts[] | select(.expired|not)] | sort_by(.created_at) | last | select(. != null) | "\(.archive_download_url) \(.workflow_run.id)"')
             read -r found from_run <<<"$found" || true
             mkdir -p "build-output/edge/$arch"
@@ -424,14 +645,15 @@ jobs:
             exit 1
           fi
 
-      - name: Attach and verify EFI signatures
+      - name: Install verified EFI packages
         if: contains(fromJSON(needs.changes.outputs.matrix).include.*.package, 'linux-omarchy') || contains(fromJSON(needs.changes.outputs.matrix).include.*.package, 'linux-omarchy-efi-signed') || contains(fromJSON(needs.changes.outputs.matrix).include.*.package, 'systemd-boot-omarchy-signed')
         env:
           OMARCHY_PUBLISH_PREFIX: ${{ vars.OMARCHY_PUBLISH_PREFIX }}
+          EFI_VERIFIED_DIR: ${{ runner.temp }}/efi-verified
         run: |
           set -euo pipefail
-          signed_tmp=""
-          trap '[[ -n "$signed_tmp" ]] && rm -f -- "$signed_tmp"' EXIT
+          extract_dir=""
+          trap '[[ -n "$extract_dir" ]] && rm -rf -- "$extract_dir"' EXIT
           record_efi_failure() {
             local msg=$1
             shift
@@ -545,6 +767,21 @@ jobs:
             echo "No EFI-signed package archive staged; skipping EFI signing"
             exit 0
           fi
+          if [[ "$GITHUB_EVENT_NAME" != "push" ]]; then
+            record_efi_failure "EFI packages can only be signed on a merged PR push to master; refusing to publish unsigned EFI binary" "${target_pairs[@]}"
+          fi
+          attached_tar="$EFI_VERIFIED_DIR/efi-attached.tar"
+          verified_json_path="$EFI_VERIFIED_DIR/efi-verified.json"
+          if [[ ! -f "$attached_tar" || ! -f "$verified_json_path" ]]; then
+            record_efi_failure "Missing verified EFI signing artifacts; refusing to publish unsigned EFI binary" "${target_pairs[@]}"
+          fi
+          if ! verified_json=$(jq -se 'if length == 1 and (.[0] | type == "array") then .[0] else error("invalid efi-verified.json") end' "$verified_json_path"); then
+            record_efi_failure "Failed to parse efi-verified.json; refusing to publish unsigned EFI binary" "${target_pairs[@]}"
+          fi
+          extract_dir=$(mktemp -d "${RUNNER_TEMP:-/tmp}/efi-install.XXXXXX")
+          if ! bin/efi-sign-pkg unpack-attached "$attached_tar" "$extract_dir"; then
+            record_efi_failure "Failed to unpack efi-attached.tar; refusing to publish unsigned EFI binary" "${target_pairs[@]}"
+          fi
           if ! sudo apt-get update -qq || ! sudo apt-get install -y -qq sbsigntool; then
             record_efi_failure "Failed to install sbsigntool; refusing to publish unsigned EFI binary" "${target_pairs[@]}"
           fi
@@ -552,19 +789,26 @@ jobs:
             pkg="${targets[$i]}"
             pkg_name="${target_pkgs[$i]}"
             pkg_arch="${target_arches[$i]}"
-            signed_tmp="${pkg}.efi-signed.tmp"
-            if ! bin/efi-sign-pkg attach \
-              --sig-dir release/efi-signatures \
-              --cert release/efi-ca/root.pem \
-              "$pkg" "$signed_tmp" \
-              || ! bin/efi-sign-pkg verify \
-                --cert release/efi-ca/root.pem \
-                "$pkg" "$signed_tmp" \
-              || ! mv -f -- "$signed_tmp" "$pkg"; then
-              record_efi_failure "EFI signing failed for $pkg; refusing to publish unsigned EFI binary" "${pkg_name}:${pkg_arch}"
+            base=$(basename "$pkg")
+            signed_pkg="$extract_dir/$pkg_arch/$base"
+            if ! want_sha=$(jq -r --arg p "$pkg_name" --arg a "$pkg_arch" --arg f "$base" '
+              [.[] | select(.package == $p and .arch == $a and .file == $f)]
+              | if length == 1 then .[0].signed_sha256 else error("missing") end
+            ' <<<"$verified_json" 2>/dev/null); then
+              record_efi_failure "Missing verified EFI digest for $pkg_arch/$base; refusing to publish unsigned EFI binary" "${pkg_name}:${pkg_arch}"
             fi
-            signed_tmp=""
-            echo "==> Attached and verified EFI signature for $pkg"
+            if [[ -L "$signed_pkg" || ! -f "$signed_pkg" ]]; then
+              record_efi_failure "Missing attached EFI package $pkg_arch/$base; refusing to publish unsigned EFI binary" "${pkg_name}:${pkg_arch}"
+            fi
+            got_sha=$(sha256sum "$signed_pkg" | awk '{print $1}')
+            if [[ "$got_sha" != "$want_sha" ]]; then
+              record_efi_failure "Attached EFI package digest mismatch for $pkg_arch/$base; refusing to publish" "${pkg_name}:${pkg_arch}"
+            fi
+            if ! bin/efi-sign-pkg verify --cert release/efi-ca/root.pem "$pkg" "$signed_pkg" \
+              || ! mv -f -- "$signed_pkg" "$pkg"; then
+              record_efi_failure "EFI verification failed for $pkg; refusing to publish unsigned EFI binary" "${pkg_name}:${pkg_arch}"
+            fi
+            echo "==> Installed verified EFI-signed package $pkg"
           done
 
       - name: Stage EFI-signed packages for shadow
@@ -954,23 +1198,29 @@ jobs:
             echo "no PR for $GITHUB_SHA (manual dispatch?); skipping PR comment"
           fi
   result:
-    needs: [changes, publish]
+    needs: [changes, sign-efi, attach-efi, verify-efi, publish]
     if: always()
     runs-on: ubuntu-latest
     steps:
       - env:
           CHANGES_RESULT: ${{ needs.changes.result }}
+          SIGN_EFI_RESULT: ${{ needs.sign-efi.result }}
+          ATTACH_EFI_RESULT: ${{ needs.attach-efi.result }}
+          VERIFY_EFI_RESULT: ${{ needs.verify-efi.result }}
           PUBLISH_RESULT: ${{ needs.publish.result }}
         run: |
-          echo "changes result: $CHANGES_RESULT, publish result: $PUBLISH_RESULT"
+          echo "changes=$CHANGES_RESULT sign-efi=$SIGN_EFI_RESULT attach-efi=$ATTACH_EFI_RESULT verify-efi=$VERIFY_EFI_RESULT publish=$PUBLISH_RESULT"
           [[ "$CHANGES_RESULT" == "success" ]]
+          [[ "$SIGN_EFI_RESULT" == "success" || "$SIGN_EFI_RESULT" == "skipped" ]]
+          [[ "$ATTACH_EFI_RESULT" == "success" || "$ATTACH_EFI_RESULT" == "skipped" ]]
+          [[ "$VERIFY_EFI_RESULT" == "success" || "$VERIFY_EFI_RESULT" == "skipped" ]]
           [[ "$PUBLISH_RESULT" == "success" || "$PUBLISH_RESULT" == "skipped" ]]
 
   # Prepares shadow edge databases without any environment or OIDC token so
   # package metadata parsing (repo-add) stays outside the release identity.
   database:
-    needs: [changes, rebuild, publish, shadow-rebuild]
-    if: ${{ github.event_name == 'push' && !cancelled() && needs.changes.result == 'success' && (needs.rebuild.result == 'success' || needs.rebuild.result == 'skipped') && (needs.publish.result == 'success' || needs.publish.result == 'skipped') && (needs.shadow-rebuild.result == 'success' || needs.shadow-rebuild.result == 'skipped') }}
+    needs: [changes, rebuild, sign-efi, attach-efi, verify-efi, publish, shadow-rebuild]
+    if: ${{ github.event_name == 'push' && !cancelled() && needs.changes.result == 'success' && (needs.rebuild.result == 'success' || needs.rebuild.result == 'skipped') && (needs.sign-efi.result == 'success' || needs.sign-efi.result == 'skipped') && (needs.attach-efi.result == 'success' || needs.attach-efi.result == 'skipped') && (needs.verify-efi.result == 'success' || needs.verify-efi.result == 'skipped') && (needs.publish.result == 'success' || needs.publish.result == 'skipped') && (needs.shadow-rebuild.result == 'success' || needs.shadow-rebuild.result == 'skipped') }}
     continue-on-error: true
     runs-on: ubuntu-latest
     timeout-minutes: 30
