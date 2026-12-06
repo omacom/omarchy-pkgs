@@ -129,7 +129,9 @@ Questions and problems: open an issue on this repository.
    Builds cost machines, so they run for trusted authors only.
 2. **CI builds the package** for each architecture and runs the tests. The
    required checks are `result`, `self-tests` and `build-isolation`.
-3. **It merges itself when green**, if it changes only package files.
+3. **It merges itself when green**, if the author is a collaborator, bot, or
+   vouched author and it changes only package files; otherwise a maintainer
+   merges it.
 4. **It is published to `edge`** within minutes of merging, and reaches
    `rc` and `stable` when those channels are next
    [promoted](#promote-a-channel). Say so in the PR if you think the
@@ -139,8 +141,7 @@ Keep a package PR to these files, or it needs a maintainer to merge it by
 hand:
 
 - anything under `pkgbuilds/`
-- a new test under `tests/`, and the one line in `.github/workflows/test.yml`
-  that runs it
+- a new test under `tests/`
 - the directory lines `bin/release-owners` writes in `release/owners.json`.
   An `approved` line always needs a maintainer.
 
@@ -166,7 +167,8 @@ To ship a change: open a PR, wait for green, merge. Nothing else is needed.
 
 1. **Build.** `build-pr.yml` builds every package directory the PR touches,
    once, against `edge`. x86_64 builds on an ephemeral DigitalOcean droplet
-   (runner label `omarchy-builder`), aarch64 on GitHub's `ubuntu-24.04-arm`
+   (runner label `omarchy-builder`, or `omarchy-builder-large` for chromium
+   and the kernels), aarch64 on GitHub's `ubuntu-24.04-arm`
    (aarch64 kernels on Namespace; see [the runner table](#where-a-package-is-published)).
    Each build is kept as a workflow artifact for 7 days, named
    `<package>-<arch>-<git tree hash of the package directory>`.
@@ -211,9 +213,11 @@ It also decides where each build runs (`package_runner` in
 | Build | Runner |
 |---|---|
 | x86_64 | the droplet pool |
+| x86_64 kernel (`linux-*`) | the large droplet pool (64 vCPU, 128 GB) |
 | aarch64 | GitHub's `ubuntu-24.04-arm` (4 vCPU) |
 | aarch64 kernel (`linux-*`) | `namespace-profile-arm64-linux-apple-12x32` (Linux on Apple Silicon, 12 vCPU) |
 | chromium, both architectures | the large droplet pool (64 vCPU, 128 GB) |
+| `release-rc.yml` (`omarchy`, `omarchy-settings`, `omarchy-boot-systemd`) | GitHub's `ubuntu-latest` (x86_64) and `ubuntu-24.04-arm` (aarch64) |
 
 Chromium's aarch64 build cross-compiles on an x86_64 builder, as Google builds
 Chrome for Linux arm64: its pinned toolchain runs on x64 hosts only
@@ -285,6 +289,12 @@ fast-ring packages (`bin/promote-channel --fast-ring`), copying `edge`'s file
 where they are behind. Naming a fast-ring package here repairs a channel that
 never got it, such as one that joined the fast ring after its last build.
 
+EFI-signed packages (`linux-omarchy` on `x86_64`, `linux-omarchy-efi-signed` on
+`aarch64`, and `systemd-boot-omarchy-signed`) refuse `workflow_dispatch`: they
+are signed automatically during a merged `push` run in `sign-efi`. To recover a failed EFI
+publish, rerun the merged push (`gh run rerun <run-id> --failed`), or bump
+`pkgrel` in an approved PR if the PR build artifact expired.
+
 For a run that failed, see [When a publish fails](#when-a-publish-fails).
 
 ### Build a package without publishing
@@ -348,10 +358,35 @@ channel, except:
 | No recipe on `master` | Retired; [unpublish it](#retire-a-package) instead |
 | Destination ahead on any of its packages | Nothing moves backwards, and a pkgbase moves whole |
 
-It copies the exact files the source serves, checks each against the source
-database's SHA-256, and publishes them with `bin/publish-artifact` in batches
-of about 2 GiB, inside the same lock as merges. Nothing is removed from the
-destination. A re-run after a failure picks up where it stopped.
+It checks each promoted package's size (`%CSIZE%`) and detached signature
+digest (`%PGPSIG%`) in the source channel, copies missing packages and `.sig`
+files server-side inside R2, splices the verified source metadata entries into
+the destination databases, and publishes each architecture in one slot. A publishing run holds the publish lock from start to end, so
+a merge's publish job waits for it. A dry run does not take that lock, so a
+channel can move while it runs. Existing packages are not removed from the
+destination, except that publishing a newer pkgbase without a debug package
+removes its older `<pkgbase>-debug` database entry while leaving package files
+in the bucket. A rerun of the whole run after
+a failure picks up where it stopped.
+
+Every file was built against edge's Arch packages, and the destination's Arch
+snapshot can be weeks older. So before a publishing run writes to R2, the workflow runs
+`bin/check-promotion` on every package the plan moves (dry runs skip
+this check so planning finishes quickly without checking links twice). It
+prepares the destination as the promotion would leave it, installs each
+package in a fresh container from there, and refuses the run when a binary
+needs a library or a symbol version that the destination lacks, unless the
+source channel and edge lack it too (`ldd -r`), when a Python module needs a Python version the
+destination lacks, or when the package cannot be installed. Each architecture
+is checked on a runner of its own, in parallel. Before either architecture
+publishes, both must still plan exactly the files that were checked. A
+refused package waits until the destination's snapshot catches up; leave it
+out with `packages`.
+
+On 2026-11-23, without this check, `linux-omarchy-headers` 7.2.15-4 reached
+stable with a `sign-file` linked against OpenSSL 4's `libcrypto.so.4`, while
+stable's snapshot had OpenSSL 3.6.5. DKMS then left every module unsigned
+(omacom/omarchy#19941).
 
 The run's summary lists what moved and what stayed back, with the reason;
 the full plan is kept as the `promote-record-<run-id>` artifact for 90 days,
@@ -481,6 +516,7 @@ Then act on which job failed:
 
 | Failed job | Log says | Do |
 |---|---|---|
+| `sign-efi` | signer refused the build or transient network error | For a transient signer or network error, rerun `gh run rerun <run-id> --failed`. If the PR lacked a non-author maintainer approval or its `build-pr.yml` artifact expired, bump `pkgrel` in a reviewed PR |
 | `rebuild` | `Makepkg failed for <package>` | The recipe does not build. Fix it in a PR. Meanwhile publish the other packages of that merge: `gh workflow run publish.yml -f packages="<the healthy ones>"` |
 | `rebuild` | an error before the package build starts: the builder image, a mirror, the network | Not the recipe. Rerun: `gh run rerun <run-id> --failed` |
 | `publish`, step "Collect artifacts" | `no artifact from the rebuild job` | Either that package's build failed (see the `rebuild` job), or its artifact expired mid-run. For the second, rerun every job: `gh run rerun <run-id>` |
@@ -509,11 +545,14 @@ packages with a dispatch.
 Afterwards, [check that the version is live](#check-that-a-version-is-live).
 
 **Promote channel and Build release candidate** write the same way: x86_64
-first, then aarch64, and a promotion in batches of about 2 GiB. What was
-written before a failure is complete, and a rerun picks up where it stopped
-(`gh run rerun <run-id> --failed`); the run's summary says what moved. A
-promoted file that does not match its source database (`does not match its
-database entry`) fails its batch before that batch writes anything.
+first, then aarch64, with each promoted architecture published as one slot.
+What was written before a failure is complete, and a rerun picks up where it
+stopped; the run's summary says what moved. Rerun a release candidate with
+`gh run rerun <run-id> --failed`. Once a promotion has written anything, rerun
+all of it, without `--failed`: its channel changed, so it has to plan and check
+again. A promoted file that does not match its source database (`does not
+match its database entry`) fails that architecture's slot before any metadata
+is written.
 `bin/omarchy-release` stops when its run fails; run the same command again
 once the rerun has passed.
 
@@ -523,8 +562,9 @@ Builds cost machines, so `build-pr.yml` runs them only for trusted authors:
 
 - repository collaborators and bots
 - authors listed in `.github/VOUCHED.td`
-- any PR a maintainer labels `build-approved` (that PR only, including later
-  commits): `gh pr edit <number> -R omacom/omarchy-pkgs --add-label build-approved`
+- any PR a maintainer labels `build-approved` (that PR only; cleared after new
+  commits or reopen for authors who are not collaborators, bots, or vouched):
+  `gh pr edit <number> -R omacom/omarchy-pkgs --add-label build-approved`
 
 `VOUCHED.td` takes one `github:<username>` per line; `-github:<username>
 <reason>` denounces an author.
@@ -533,14 +573,23 @@ An unknown author's PR shows **Awaiting build approval** and stays blocked
 until one of those applies. An author denounced in `VOUCHED.td` cannot be
 overridden by the label.
 
-A trusted PR also merges itself. `auto-merge-pr.yml` enables auto-merge when
-the PR is open, not a draft, and changes only packages: files under
-`pkgbuilds/`, new files under `tests/`, and `test.yml` lines that only add a
-`./tests/<name>.sh` call. Anything touching workflows, scripts, build tooling
-or an existing test needs a maintainer to merge it.
+A PR from a collaborator, bot or vouched author also merges itself,
+unless the author is listed in `MERGE_BY_HAND` in
+`.github/scripts/auto-merge-pr.cjs`.
+`auto-merge-pr.yml` enables auto-merge when
+the PR targets `master`, is open, is not a draft, and changes only packages:
+files under `pkgbuilds/`, new files under `tests/`, and the lines of
+`release/owners.json` that `bin/release-owners` writes. Anything touching
+workflows, `test.yml` included, scripts, build tooling, an existing test, or
+an EFI-signed recipe (`linux-omarchy`, `linux-omarchy-efi-signed`,
+`systemd-boot-omarchy-signed`) needs a maintainer to merge it (EFI recipes
+also require a non-author maintainer approval before signing). The omarchy-pkgs-merge GitHub App arms it, so
+the merge starts `publish.yml`. Before it writes, the workflow decides again
+from the PR as it is then. A PR that stops qualifying, or moves off `master`,
+loses auto-merge.
 
-- Remove `build-approved` to withdraw the auto-merge it armed for an unknown
-  author. Runs it already released keep going.
+- `build-approved` only gates PR builds; it does not enable auto-merge for
+  unknown authors, and runs it already released keep going if removed.
 - If the builds do not start a few minutes after labelling, remove the label
   and apply it again.
 - Evaluate a PR by hand: `gh workflow run auto-merge-pr.yml -f pr=<number>`.
@@ -557,14 +606,17 @@ on named packages.
 | Workflow | Runs | Opens one PR per package on | For |
 |---|---|---|---|
 | `sync-upstream.yml` | every 6 hours | `auto/sync-upstream-<package>` | upstream updates for packages without `"auto_merge": true` |
-| `sync-upstream.yml` | hourly | `auto/track-branches-<package>` | `"auto_merge": true` packages: the newest upstream release or branch tip |
-| `sync-upstream.yml` | every 5 minutes | `auto/track-branches-<package>` | `"sync_cadence": "five-minute"` packages: `omarchy-dev` and `omarchy-settings-dev` |
+| `sync-upstream.yml` | hourly | `auto/track-branches-<package>` | other `"auto_merge": true` packages: the newest upstream release or branch tip |
+| `sync-upstream.yml` | every 5 minutes | `auto/sync-five-minute-<package>` | `"sync_cadence": "five-minute"` packages: `omarchy-dev` and `omarchy-settings-dev` |
 | `sync-rebuilds.yml` | every hour | `auto/sync-rebuilds-<package>` | a `pkgrel` bump where a `rebuild_on` dependency moved |
 
 For a manual upstream run, choose the `five-minute`, `hourly` or `six-hourly` package group
-with the `cadence` input (default: `six-hourly`). The historical PR branch
-prefixes remain unchanged so existing PRs keep receiving updates. The separate
-`track-branches.yml` workflow has been retired.
+with the `cadence` input (default: `six-hourly`). The `hourly` and `six-hourly`
+lanes keep their historical PR branch prefixes, while `five-minute` uses its own
+`auto/sync-five-minute-*` prefix so concurrent runs never cross-close PRs from
+another cadence. Manual runs scoped with `packages` skip superseded-PR cleanup so
+they never close unrelated PRs. The separate `track-branches.yml` workflow has
+been retired.
 
 - **A red PR holds back only its own package.** Fix it on `master` or on the
   PR. The next run updates the PR if upstream moves again, and closes it once
@@ -574,24 +626,30 @@ prefixes remain unchanged so existing PRs keep receiving updates. The separate
 - **A package with no upstream declaration or hook gets no upstream updates.** That
   includes the kernels (`linux-omarchy*`, `linux-aurora`): bump
   them by PR.
-- `sync-upstream.yml` reports each completed run to Basecamp when
-  `BASECAMP_CHATBOT_URL` is set, identifying the hourly or six-hourly group.
-  Individual package update and PR check
+- `sync-upstream.yml` writes a GitHub Actions summary when a run has package updates or failures, and posts
+  to Basecamp when `BASECAMP_CHATBOT_URL` is set (identifying the five-minute,
+  hourly, or six-hourly group) only when a run needs attention: workflow
+  failures, package update failures, or failing/unavailable checks on a
+  created or updated PR. Fully green runs (no updates needed, clean PR updates
+  with passing or pending checks, or unchanged open PRs) stay quiet in
+  Basecamp. Individual package update and PR check
   failures leave the completed sync green; its notification and Actions
   summary give counts and link to the affected PRs. PR update results and
   current PR check results are counted separately: checks still running (or
   not started yet) are pending, and the sync does not wait for builds.
   Feed-fetch, setup, and missing-result failures still fail the workflow.
+  A sync PR that was not armed, or has no auto-merge result, counts as a
+  failing package update.
   A failed `sync-rebuilds.yml` run also posts to Basecamp.
 - The omarchy-pkgs-sync GitHub App pushes the sync branches and opens,
   updates and closes their PRs, so their builds start without an approval
   hold. It has Contents and Pull requests write access to this repository
   only. The workflows never merge with it.
-- Arming auto-merge (both workflows and `auto-merge-pr.yml`) needs the
-  `PKGS_BOT_TOKEN` secret: a personal access token with Contents and Pull
-  requests write access to this repository. GitHub merges as whoever armed
+- The omarchy-pkgs-merge GitHub App arms auto-merge, in `package-prs.yml`'s
+  `arm` job and in `auto-merge-pr.yml`. GitHub merges as whoever armed
   auto-merge, and a merge made with the built-in `GITHUB_TOKEN` does not
-  start `publish.yml`.
+  start `publish.yml`. It has Contents and Pull requests write access to
+  this repository only, and no Workflows access.
 
 Details: [docs/upstream-sources.md](docs/upstream-sources.md),
 [docs/rebuild-triggers.md](docs/rebuild-triggers.md).
@@ -698,10 +756,10 @@ docs/                          Reference
 | `release-rc.yml` | dispatch | Build release candidate: the `rc` branch's pins into `rc`, then `edge` |
 | `unpublish.yml` | dispatch | Removes retired packages from channel databases |
 | `auto-merge-pr.yml` | PR events, dispatch | Enables auto-merge on trusted package PRs |
-| `approve-pr.yml` | PR events | Releases GitHub's hold on a `build-approved` PR's runs |
+| `approve-pr.yml` | PR events | Releases or reruns a `build-approved` PR's runs and clears the label after new commits or reopen |
 | `sync-upstream.yml` | every 5 minutes, hourly and every 6 hours, dispatch | Upstream release and branch-tip PRs, with a result notification for either package group |
 | `sync-rebuilds.yml` | every hour, dispatch | Dependency rebuild PR |
-| `package-prs.yml` | called by the sync workflows | Opens, updates and closes their PRs |
+| `package-prs.yml` | called by the sync workflows | Opens, updates and closes their PRs, with a description from `helpers/sync-pr-body.py` |
 | `builder-images.yml` | daily, changes to the image's inputs (push and PR), dispatch | Builds and tests the builder image; publishes it from `master` |
 | `refresh-pgp-keys.yml` | daily, dispatch | Merges revocations and new expiry dates into the shipped source-signing keys; fails with a patch when any changed |
 
@@ -711,9 +769,11 @@ signing key and bucket credentials: `GPG_PRIVATE_KEY`, `GPG_PASSPHRASE`,
 `OMARCHY_PUBLISH_PREFIX` redirects every bucket write to a scratch prefix
 in the bucket for a proof run; it must be empty for live publishing.
 The `bot-sync` environment (usable from `master` only) holds
-`PKGS_SYNC_APP_KEY`, the omarchy-pkgs-sync App's private key. The
-repository variable `PKGS_SYNC_APP_CLIENT_ID` is that App's client ID.
-Repository secrets: `PKGS_BOT_TOKEN`, `BASECAMP_CHATBOT_URL`.
+`PKGS_SYNC_APP_KEY`, the omarchy-pkgs-sync App's private key, and
+`bot-merge` holds `PKGS_MERGE_APP_KEY`, the omarchy-pkgs-merge App's. The
+repository variables `PKGS_SYNC_APP_CLIENT_ID` and
+`PKGS_MERGE_APP_CLIENT_ID` are their client IDs.
+Repository secret: `BASECAMP_CHATBOT_URL`.
 
 ## More
 

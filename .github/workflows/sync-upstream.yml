@@ -2,8 +2,10 @@ name: Sync Upstream
 run-name: Sync upstream (${{ inputs.cadence || 'six-hourly' }})
 
 # One updater for releases and branch tips. Packages marked "auto_merge":
-# true are checked hourly; the rest every six hours. Each package keeps its
-# existing auto/track-branches-* or auto/sync-upstream-* PR, opened by
+# true are checked hourly (or every five minutes when "sync_cadence":
+# "five-minute"); the rest every six hours. Each cadence owns its own branch
+# prefix (auto/sync-five-minute-*, auto/track-branches-*, auto/sync-upstream-*),
+# opened by
 # package-prs.yml: the PR builds on the droplets, auto-merge lands it when
 # `result` is green, and the merge publishes. A package that fails to build
 # stays an open red PR for a maintainer without holding back any other; the
@@ -11,7 +13,7 @@ run-name: Sync upstream (${{ inputs.cadence || 'six-hourly' }})
 # quarantines fresh releases before they are proposed.
 #
 # The omarchy-pkgs-sync App pushes and opens the PRs, so they build without
-# an approval hold. Arming auto-merge uses the PAT in PKGS_BOT_TOKEN, so the
+# an approval hold. The omarchy-pkgs-merge App arms auto-merge, so the
 # merges start publish.yml (package-prs.yml).
 
 # The controller box dispatches both cadences on its own timers
@@ -44,25 +46,18 @@ concurrency:
 jobs:
   sync:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     permissions:
       contents: read
     outputs:
       groups: ${{ steps.groups.outputs.groups }}
       prefix: ${{ steps.scope.outputs.prefix }}
       cadence: ${{ steps.scope.outputs.cadence }}
+      close-superseded: ${{ steps.groups.outputs.close-superseded }}
 
     steps:
-      - name: Require the bot token
-        env:
-          PKGS_BOT_TOKEN: ${{ secrets.PKGS_BOT_TOKEN }}
-        run: |
-          if [[ -z "$PKGS_BOT_TOKEN" ]]; then
-            echo "::error::Set PKGS_BOT_TOKEN to a PAT with Contents: write and Pull requests: write on this repository, owned by an account trusted to trigger builds."
-            exit 1
-          fi
-
       - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
@@ -70,69 +65,86 @@ jobs:
         id: scope
         env:
           CADENCE: ${{ inputs.cadence || 'six-hourly' }}
+          PACKAGES: ${{ inputs.packages }}
         run: |
           case "$CADENCE" in
             hourly) lane=auto-merge; prefix=auto/track-branches ;;
-            five-minute) lane=five-minute; prefix=auto/track-branches ;;
+            five-minute) lane=five-minute; prefix=auto/sync-five-minute ;;
             six-hourly) lane=reviewed; prefix=auto/sync-upstream ;;
             *) echo "::error::Unknown update cadence: $CADENCE"; exit 1 ;;
           esac
+          read -r -a package_args <<< "${PACKAGES:-}"
+          if (( ${#package_args[@]} > 0 )); then
+            close_superseded=false
+          else
+            close_superseded=true
+          fi
           {
             echo "lane=$lane"
             echo "prefix=$prefix"
             echo "cadence=$CADENCE"
+            echo "close-superseded=$close_superseded"
           } >> "$GITHUB_OUTPUT"
 
-      # Runs in an Arch container for vercmp: whether a release is an upgrade has
-      # to be decided by the same comparator pacman will use on users' machines.
+      # vercmp is pacman's own version comparator (shipped in Ubuntu's makepkg
+      # package) and bsdtar (libarchive-tools) reads Debian control archives.
+      - name: Install vercmp and bsdtar
+        run: |
+          if [[ -f /etc/apt/sources.list.d/ubuntu.sources ]]; then
+            sudo apt-get -qq update -o Acquire::Retries=3 -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-
+          else
+            sudo apt-get -qq update -o Acquire::Retries=3
+          fi
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -qq install -y -o Acquire::Retries=3 --no-install-recommends makepkg libarchive-tools
+          python3 -c 'import tarfile; assert "zst" in tarfile.TarFile.OPEN_METH, "python3 lacks zstd tarfile support"'
+
       - name: Update packages from upstream releases and branches
         id: sync
-        run: |
-          docker run --rm \
-            -e PACKAGES="$PACKAGES" \
-            -e SYNC_LANE="$SYNC_LANE" \
-            -e UPSTREAM_GITHUB_TOKEN="$UPSTREAM_GITHUB_TOKEN" \
-            -e HOST_UID="$(id -u)" \
-            -e HOST_GID="$(id -g)" \
-            -v "$PWD/bin:/workspace/bin:ro" \
-            -v "$PWD/helpers:/workspace/helpers:ro" \
-            -v "$PWD/pkgbuilds:/workspace/pkgbuilds" \
-            -w /workspace \
-            ghcr.io/archlinux/archlinux:base-devel bash -lc '
-              set -euo pipefail
-
-              pacman -Syu --noconfirm git jq python libarchive
-
-              groupadd -g "$HOST_GID" runner
-              useradd -m -u "$HOST_UID" -g "$HOST_GID" runner
-              chown -R runner:runner /workspace/pkgbuilds
-
-              if [[ -n "${PACKAGES:-}" ]]; then
-                read -r -a package_args <<< "$PACKAGES"
-                runuser -u runner -- ./bin/sync-upstream --lane "$SYNC_LANE" "${package_args[@]}"
-              else
-                runuser -u runner -- ./bin/sync-upstream --lane "$SYNC_LANE"
-              fi
-            '
         env:
-          PACKAGES: ${{ github.event.inputs.packages }}
+          PACKAGES: ${{ inputs.packages }}
           SYNC_LANE: ${{ steps.scope.outputs.lane }}
           UPSTREAM_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          read -r -a package_args <<< "${PACKAGES:-}"
+          ./bin/sync-upstream --lane "$SYNC_LANE" "${package_args[@]}"
 
       # Failed feeds leave their recipes untouched; completed updates still
       # get their PRs. The failed sync step keeps the workflow red and notifies.
+      # Skip close-superseded when origin has no unrefreshed branch under PREFIX,
+      # so no-op runs avoid booting the PR workflow and cloning every branch.
       - name: Group the updates into PRs
         if: ${{ !cancelled() && steps.sync.outcome != 'skipped' }}
         id: groups
         env:
           PREFIX: ${{ steps.scope.outputs.prefix }}
+          CLOSE_SUPERSEDED: ${{ steps.scope.outputs.close-superseded }}
         run: |
           groups=$(.github/scripts/package-pr-groups.sh "$PREFIX" "$RUNNER_TEMP/pins.patch")
-          echo "groups=$groups" >> "$GITHUB_OUTPUT"
+          close_superseded=$CLOSE_SUPERSEDED
+          if [[ $close_superseded == true ]]; then
+            if refs=$(GIT_TERMINAL_PROMPT=0 timeout 30 git ls-remote --heads origin "refs/heads/$PREFIX" "refs/heads/$PREFIX-*"); then
+              close_superseded=false
+              while IFS=$'\t' read -r _ ref; do
+                [[ -n $ref ]] || continue
+                branch=${ref#refs/heads/}
+                [[ $branch == "$PREFIX" || $branch == "$PREFIX"-* ]] || continue
+                if ! jq -e --arg branch "$branch" 'any(.[]; .branch == $branch)' <<<"$groups" >/dev/null; then
+                  close_superseded=true
+                  break
+                fi
+              done <<<"$refs"
+            else
+              echo "::warning::git ls-remote failed for $PREFIX; keeping close-superseded enabled"
+            fi
+          fi
+          {
+            echo "groups=$groups"
+            echo "close-superseded=$close_superseded"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Hand the updates to the PR jobs
         if: ${{ !cancelled() && steps.groups.outputs.groups != '' && steps.groups.outputs.groups != '[]' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: package-pins
           path: ${{ runner.temp }}/pins.patch
@@ -140,14 +152,18 @@ jobs:
 
   prs:
     needs: sync
-    if: ${{ !cancelled() && needs.sync.outputs.groups != '' }}
+    if: ${{ !cancelled() && needs.sync.outputs.groups != '' && (needs.sync.outputs.groups != '[]' || needs.sync.outputs.close-superseded == 'true') }}
     permissions:
       contents: read
+      pull-requests: read
+      checks: read
+      statuses: read
     uses: ./.github/workflows/package-prs.yml
     with:
       groups: ${{ needs.sync.outputs.groups }}
       prefix: ${{ needs.sync.outputs.prefix }}
       title: Sync upstream (${{ needs.sync.outputs.cadence }})
+      close-superseded: ${{ needs.sync.outputs.close-superseded == 'true' }}
       report-package-failures: true
       body: |
         Automated update of a package that tracks an upstream vendor release
@@ -158,13 +174,14 @@ jobs:
         the build checks pass. A failing build leaves it open for a maintainer
         without holding back any other package.
     secrets:
-      PKGS_BOT_TOKEN: ${{ secrets.PKGS_BOT_TOKEN }}
       PKGS_SYNC_APP_KEY: ${{ secrets.PKGS_SYNC_APP_KEY }}
+      PKGS_MERGE_APP_KEY: ${{ secrets.PKGS_MERGE_APP_KEY }}
 
   notify:
     needs: [sync, prs]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (needs.sync.result != 'success' || (needs.prs.result != 'success' && needs.prs.result != 'skipped') || (needs.sync.outputs.groups != '' && needs.sync.outputs.groups != '[]')) }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
       actions: read
@@ -173,7 +190,7 @@ jobs:
       statuses: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
@@ -182,7 +199,7 @@ jobs:
         # Still produce an actionable summary if a runner or artifact failed.
         # The summary checks that every expected package result is present.
         continue-on-error: true
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        uses: actions/download-artifact@v8.0.2
         with:
           pattern: package-pr-result-*
           path: ${{ runner.temp }}/package-pr-results
@@ -190,7 +207,7 @@ jobs:
 
       - name: Summarize the sync and PR results
         id: summary
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        uses: actions/github-script@v9.0.0
         env:
           GROUPS_JSON: ${{ needs.sync.outputs.groups }}
           SYNC_RESULT: ${{ needs.sync.result }}
@@ -213,7 +230,7 @@ jobs:
           BASECAMP_CHATBOT_URL: ${{ secrets.BASECAMP_CHATBOT_URL }}
           CONTENT: ${{ steps.summary.outputs.content }}
         run: |
-          curl --fail-with-body --silent --show-error -o /dev/null \
+          curl --fail-with-body --silent --show-error --connect-timeout 10 --max-time 30 -o /dev/null \
             -H "Content-Type: application/json" \
             -d "$(jq -n --arg content "$CONTENT" '{content: $content}')" \
             "$BASECAMP_CHATBOT_URL"

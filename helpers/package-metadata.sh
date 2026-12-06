@@ -13,11 +13,6 @@
 #   { "source": "local", "min_release_age": "24h" }
 #   { "source": "local", "auto_merge": true, "upstream": { "watch": { "git_branch": "...", "branch": "main" } } }
 #   { "source": "local", "review": true, "upstream": { "watch": { "git_tags": "https://example/repo.git", "pattern": "v(?P<version>[0-9.]+)" } } }
-#   { "source": "local", "upstream": { "github": "owner/repo", "checksums": "SHASUMS256.txt", "assets": { "x86_64": ["name-{tag}-x64.tar.xz"] } } }
-#   { "source": "local", "upstream": { "github": "owner/repo", "digests": true, "assets": { "x86_64": "name-{tag}-x64.tar.xz" } } }
-#   { "source": "local", "upstream": { "git_tags": "https://example/repo.git", "tag_pattern": "v{pkgver}", "sources": { "any": ["https://example/archive/{tag}.tar.gz"] } } }
-#   { "source": "local", "upstream": { "npm": "@scope/package", "sources": { "any": ["{npm_tarball}"] } } }
-#   { "source": "local", "upstream": { "debian": "https://example/debian/dists/stable/main/binary-amd64/Packages", "package": "example", "sources": { "any": ["https://example/releases/{pkgver}.tar.gz"] } } }
 #
 # bin/import-aur records historical origin.aur and origin.commit;
 # bin/sync-rebuilds writes rebuilt_against for packages declaring rebuild_on.
@@ -159,7 +154,7 @@ package_pkgbuild_var() {
   local arch="${3:-${ARCH:-x86_64}}"
 
   (cd "$pkgdir" && env -u OMARCHY_SRC CARCH="$arch" bash -c '
-    source PKGBUILD >/dev/null 2>&1
+    source ./PKGBUILD >/dev/null 2>&1
     rc=$?
     printf "%s\n" "${!1:-}"
     exit "$rc"
@@ -172,7 +167,7 @@ package_pkgbuild_var() {
 package_pkgbase() {
   local pkgdir="$1" arch="${2:-${ARCH:-x86_64}}" base
   base=$(cd "$pkgdir" && env -u OMARCHY_SRC CARCH="$arch" bash -c '
-    source PKGBUILD >/dev/null 2>&1 || true
+    source ./PKGBUILD >/dev/null 2>&1 || true
     printf "%s\n" "${pkgbase:-${pkgname[0]:-}}"
   ' 2>/dev/null || true)
   echo "${base:-${pkgdir##*/}}"
@@ -184,11 +179,55 @@ package_pkgbase() {
 package_arches() {
   local pkgdir="$1"
   local arch="${2:-${ARCH:-x86_64}}"
+  local out rc=0
 
-  (cd "$pkgdir" && env -u OMARCHY_SRC CARCH="$arch" bash -c '
-    source PKGBUILD >/dev/null 2>&1
+  out=$(cd "$pkgdir" && env -u OMARCHY_SRC CARCH="$arch" bash -c '
+    unset arch
+    source ./PKGBUILD >/dev/null 2>&1
+    rc=$?
+    if ! declare -p arch >/dev/null 2>&1; then
+      (( rc != 0 )) && printf "__OMARCHY_ARCH_UNSET__\n"
+      exit 1
+    fi
+    (( ${#arch[@]} )) || exit 1
+    for a in "${arch[@]}"; do
+      [[ -n "$a" ]] || exit 1
+    done
     printf "%s\n" "${arch[*]}"
-  ')
+    if (( rc != 0 )); then
+      case " ${arch[*]} " in
+        *" any "* | *" $CARCH "*) exit 1 ;;
+      esac
+    fi
+  ') || rc=$?
+  if (( rc == 0 )) && [[ -n "$out" ]]; then
+    printf '%s\n' "$out"
+    return 0
+  fi
+  if [[ "$out" != "__OMARCHY_ARCH_UNSET__" ]]; then
+    [[ -n "$out" ]] && printf '%s\n' "$out"
+    return 1
+  fi
+
+  # If a recipe returned early on CARCH before assigning arch=(), check the
+  # peer architecture: a valid recipe whose arch=() excludes $arch is
+  # unsupported, not broken.
+  local peer="x86_64"
+  [[ "$arch" == "x86_64" ]] && peer="aarch64"
+  out=$(cd "$pkgdir" && env -u OMARCHY_SRC CARCH="$peer" bash -c '
+    unset arch
+    source ./PKGBUILD >/dev/null 2>&1 || exit 1
+    (( ${#arch[@]} )) || exit 1
+    for a in "${arch[@]}"; do
+      [[ -n "$a" ]] || exit 1
+    done
+    printf "%s\n" "${arch[*]}"
+  ') || return 1
+  [[ -n "$out" ]] || return 1
+  case " $out " in
+    *" any "* | *" $arch "*) return 1 ;;
+    *) printf '%s\n' "$out"; return 0 ;;
+  esac
 }
 
 package_supports_arch() {
@@ -283,26 +322,46 @@ package_dirs() {
 }
 
 
-package_has_upstream_hook() {
-  local pkgdir="$1"
-  [[ -f "$pkgdir/.omarchy/upstream.sh" ]]
-}
-
-package_has_upstream_provider() {
-  local pkgdir="$1" metadata
-  metadata=$(metadata_file_for_dir "$pkgdir")
-  [[ -f "$metadata" ]] || return 1
-  # Any upstream key counts, valid or not: a malformed declaration must reach
-  # bin/sync-upstream and fail loudly there, not vanish from discovery.
-  jq -e 'has("upstream")' "$metadata" >/dev/null
-}
-
 packages_for_upstream_sync() {
-  package_dirs | while IFS= read -r pkgdir; do
-    if package_has_upstream_hook "$pkgdir" || package_has_upstream_provider "$pkgdir"; then
-      basename "$pkgdir"
-    fi
+  local lane="${1:-all}"
+  case "$lane" in
+    all | auto-merge | five-minute | reviewed) ;;
+    *) echo "invalid lane: $lane (expected reviewed, auto-merge, five-minute, or all)" >&2; return 2 ;;
+  esac
+  [[ -d "$PKGBUILDS_DIR" ]] || return 0
+
+  local dir="${PKGBUILDS_DIR%/}" pkgdir metadata
+  local files=() hook_dirs=()
+  for pkgdir in "$dir"/*; do
+    [[ -d "$pkgdir" && -f "$pkgdir/PKGBUILD" ]] || continue
+    metadata="$pkgdir/.omarchy/package.json"
+    [[ -f "$metadata" ]] || continue
+    files+=("$metadata")
+    [[ -f "$pkgdir/.omarchy/upstream.sh" ]] && hook_dirs+=("${pkgdir##*/}")
   done
+  (( ${#files[@]} > 0 )) || return 0
+
+  local hooks_json='[]'
+  if (( ${#hook_dirs[@]} > 0 )); then
+    hooks_json=$(printf '%s\n' "${hook_dirs[@]}" | jq -Rn '[inputs]') || return 1
+  fi
+
+  local out
+  out=$(jq -r --arg lane "$lane" --argjson hooks "$hooks_json" '
+    (input_filename | split("/") | .[-3]) as $pkg |
+    select(has("upstream") or ($pkg | IN($hooks[]))) |
+    ((.auto_merge // false) == true) as $auto |
+    ((.sync_cadence // "") == "five-minute") as $five |
+    select(
+      $lane == "all"
+      or ($lane == "five-minute" and $five)
+      or ($lane == "auto-merge" and $auto and ($five | not))
+      or ($lane == "reviewed" and ($auto | not))
+    ) |
+    $pkg
+  ' "${files[@]}") || return 1
+  [[ -n "$out" ]] || return 0
+  printf '%s\n' "$out" | LC_ALL=C sort
 }
 
 # Upstream updates travel in two disjoint package groups. "auto_merge": true
@@ -405,16 +464,23 @@ package_extract_vcs_hash_from_version() {
 
 package_first_git_source() {
   local pkgdir="$1"
+  local arch="${2:-${ARCH:-x86_64}}"
 
-  (cd "$pkgdir" && env -u OMARCHY_SRC bash -c '
-    source PKGBUILD 2>/dev/null
-    for s in "${source[@]}"; do
+  (cd "$pkgdir" && env -u OMARCHY_SRC CARCH="$arch" bash -c '
+    source ./PKGBUILD >/dev/null 2>&1
+    arch_source="source_${CARCH}[@]"
+    for s in "${source[@]}" "${!arch_source}"; do
       url="${s#*::}"
       [[ "$url" == git+* ]] && { echo "${url#git+}"; break; }
     done')
 }
 
 package_git_upstream_hash() {
+  local full=0
+  if [[ "${1:-}" == "--full" ]]; then
+    full=1
+    shift
+  fi
   local pkgdir="$1"
   local source_spec source_url fragment ref hash
 
@@ -429,26 +495,26 @@ package_git_upstream_hash() {
 
   case "$fragment" in
     "")
-      hash=$(git ls-remote "$source_url" HEAD 2>/dev/null | awk 'NR == 1 { print substr($1, 1, 7) }')
+      hash=$(git ls-remote "$source_url" HEAD 2>/dev/null | awk 'NR == 1 { print $1 }')
       ;;
     branch=*)
       ref="${fragment#branch=}"
       [[ -n "$ref" ]] || return 1
-      hash=$(git ls-remote "$source_url" "refs/heads/$ref" 2>/dev/null | awk 'NR == 1 { print substr($1, 1, 7) }')
+      hash=$(git ls-remote "$source_url" "refs/heads/$ref" 2>/dev/null | awk 'NR == 1 { print $1 }')
       ;;
     tag=*)
       ref="${fragment#tag=}"
       [[ -n "$ref" ]] || return 1
       hash=$(git ls-remote "$source_url" "refs/tags/$ref^{}" "refs/tags/$ref" 2>/dev/null | awk '
-        $2 ~ /\^\{\}$/ { print substr($1, 1, 7); found=1; exit }
-        NR == 1 { first=substr($1, 1, 7) }
+        $2 ~ /\^\{\}$/ { print $1; found=1; exit }
+        NR == 1 { first=$1 }
         END { if (!found && first != "") print first }
       ')
       ;;
     commit=*)
       ref="${fragment#commit=}"
       [[ "$ref" =~ ^[a-f0-9]{7,40}$ ]] || return 1
-      hash="${ref:0:7}"
+      hash="$ref"
       ;;
     *)
       return 1
@@ -456,7 +522,11 @@ package_git_upstream_hash() {
   esac
 
   [[ -n "$hash" ]] || return 1
-  echo "$hash"
+  if (( full )); then
+    echo "$hash"
+  else
+    echo "${hash:0:7}"
+  fi
 }
 
 validate_package_metadata() {
@@ -468,19 +538,6 @@ validate_package_metadata() {
   [[ -f "$pkgdir/.omarchy/upstream.sh" ]] && has_hook=1
 
   res=$(jq -r --arg pkg "$pkg" --argjson has_hook "$has_hook" '
-    def valid_sources:
-      type == "object" and length > 0 and (to_entries | all(
-        (.key | test("\\A[a-z0-9_]+\\z"))
-        and (.value | type == "array" and length > 0 and all(type == "string" and length > 0))
-      ));
-    def valid_assets:
-      type == "object" and length > 0 and (to_entries | all(
-        (.key | test("\\A[a-z0-9_]+\\z"))
-        and (.value |
-          (type == "string" and length > 0)
-          or (type == "array" and length > 0 and all(type == "string" and length > 0) and (unique | length) == length)
-        )
-      ));
     def version_map:
       type == "object" and (to_entries | all(.value | type == "string" and length > 0));
     def min_age_ok:
@@ -490,34 +547,7 @@ validate_package_metadata() {
       else false end;
     def upstream_ok:
       if has("upstream") | not then true
-      elif (.upstream | type) != "object" then false
-      else .upstream |
-        ([has("github"), has("git_tags"), has("npm"), has("debian"), has("watch")] | map(select(.)) | length) == 1
-        and if has("watch") then (.watch | type == "object")
-        elif has("github") then
-          (.github | type == "string" and test("\\A[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\\z"))
-          and (if has("checksums") then (.checksums | type == "string" and length > 0) else true end)
-          and (if has("digests") then (.digests | type == "boolean") else true end)
-          and (if has("latest_only") then (.latest_only | type == "boolean") else true end)
-          and (has("checksums") != (has("digests") and .digests == true))
-          and (.assets | valid_assets)
-          and (if has("sources") then
-            (.sources | valid_sources)
-            and ((.assets | keys) as $assets | (.sources | keys) as $sources | ($assets - $sources | length) == ($assets | length))
-          else true end)
-        elif has("git_tags") then
-          (.git_tags | type == "string" and test("\\Ahttps://[^[:space:]]+\\.git\\z"))
-          and (.tag_pattern | type == "string" and (split("{pkgver}") | length) == 2)
-          and (.sources | valid_sources)
-        elif has("npm") then
-          (.npm | type == "string" and test("\\A(@[a-z0-9_.-]+/)?[a-z0-9_.-]+\\z"))
-          and ((.dist_tag // "latest") | type == "string" and test("\\A[a-z0-9_.-]+\\z"))
-          and (.sources | valid_sources)
-        else
-          (.debian | type == "string" and test("\\Ahttps://[^[:space:]]+\\z"))
-          and (.package | type == "string" and test("\\A[a-z0-9][a-z0-9+.-]*\\z"))
-          and (.sources | valid_sources)
-        end
+      else (.upstream | type == "object" and keys == ["watch"] and (.watch | type == "object"))
       end;
     def rebuilt_against_shape_ok:
       (.rebuilt_against // {}) as $record |
@@ -540,6 +570,7 @@ validate_package_metadata() {
     ((.sync_cadence // "") == "five-minute") as $five_min |
     ((.review // false) == true) as $review |
     (has("upstream") or $has_hook == 1) as $has_upstream |
+    ((.rebuild_on // []) | type == "array" and length > 0 and all(type == "string" and length > 0)) as $has_rebuild_on |
 
     if ($source != "aur" and $source != "local") then
       "ERR:invalid source for \($pkg): \($source)"
@@ -560,7 +591,7 @@ validate_package_metadata() {
     elif (has("auto_merge") and (.auto_merge | type) != "boolean") then
       "ERR:invalid auto_merge for \($pkg): must be boolean"
     elif ($auto_merge and ($has_upstream | not)) then
-      "ERR:invalid auto_merge for \($pkg): only an upstream watch, provider, or hook can be auto-merged"
+      "ERR:invalid auto_merge for \($pkg): only an upstream watch or hook can be auto-merged"
     elif (has("lockstep") and ((.lockstep | type == "string" and test("\\A[a-z0-9-]+\\z")) | not)) then
       "ERR:invalid lockstep for \($pkg): must name a group in lowercase letters, digits and dashes"
     elif (has("sync_cadence") and .sync_cadence != "five-minute") then
@@ -571,10 +602,12 @@ validate_package_metadata() {
       "ERR:invalid review for \($pkg): must be boolean"
     elif ($review and $auto_merge) then
       "ERR:invalid review for \($pkg): a reviewed package cannot also set auto_merge"
-    elif ($review and ($has_upstream | not)) then
-      "ERR:invalid review for \($pkg): only an upstream watch, provider, or hook opens update PRs"
+    elif ($review and ($has_upstream | not) and ($has_rebuild_on | not)) then
+      "ERR:invalid review for \($pkg): only an upstream watch, hook, or rebuild_on opens update PRs"
+    elif (has("upstream") and $has_hook == 1) then
+      "ERR:invalid upstream for \($pkg): cannot declare both upstream.watch and .omarchy/upstream.sh"
     elif (upstream_ok | not) then
-      "ERR:invalid upstream for \($pkg): configure exactly one valid github, git_tags, npm, debian, or watch provider"
+      "ERR:invalid upstream for \($pkg): expected an upstream.watch object"
     elif (has("pkgrel") and (.pkgrel | type) != "object") then
       "ERR:invalid pkgrel for \($pkg): must be an object with optional suffix/offset"
     elif (((.pkgrel // {}) | type == "object" and ((.suffix // 1) | type == "number" and floor == . and . >= 1) and ((.offset // 0) | type == "number" and floor == . and . >= 0)) | not) then
@@ -622,7 +655,9 @@ validate_package_metadata() {
 # shim packages share the prefix and build in seconds, so they stay put.
 # On x86_64, chromium* goes to the large pool (64 vCPU, 128 GB): on a 64 GB
 # builder its build was killed for memory at step 23,398 of 58,051
-# (omarchy-pkgs #3426).
+# (omarchy-pkgs #3426). An x86_64 kernel goes there for time: linux-omarchy
+# builds in 626 s on it and 932 s on 32 vCPU. linux-omarchy-bore compiles
+# nothing, so it stays put.
 # The architecture a package's build runs on for a target architecture.
 # Usually the target itself, natively or under QEMU. Chromium's DEPS pins its
 # clang, Rust and Node for x64 hosts only, so its aarch64 build cross-compiles
@@ -632,7 +667,7 @@ package_build_host() {
   local name="$1" arch="$2"
 
   case "$name:$arch" in
-  chromium:aarch64) echo x86_64 ;;
+  chromium:aarch64 | mesa-aurora-fex-guest:aarch64) echo x86_64 ;;
   *) echo "$arch" ;;
   esac
 }
@@ -642,7 +677,8 @@ package_runner() {
 
   if [[ $(package_build_host "$name" "$arch") != aarch64 ]]; then
     case "$name" in
-    chromium*) echo '["self-hosted","omarchy-builder-large"]' ;;
+    linux-firmware-* | linux-*-shim | linux-omarchy-bore) echo '["self-hosted","omarchy-builder"]' ;;
+    chromium* | linux-*) echo '["self-hosted","omarchy-builder-large"]' ;;
     *) echo '["self-hosted","omarchy-builder"]' ;;
     esac
     return

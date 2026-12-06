@@ -40,8 +40,15 @@ function fixture(t, count = 1) {
       } } };
     },
   };
-  const invoke = (overrides = {}) => {
+  // The arm job's outcomes, keyed by branch and PR number, as package-prs.yml
+  // writes them; armed: false leaves them out, as when the job never ran.
+  const invoke = ({ armed = true, ...overrides } = {}) => {
     results.forEach((result, i) => writeFileSync(join(resultsPath, `${i}.json`), JSON.stringify(result)));
+    if (armed) {
+      const outcomes = Object.fromEntries(results.filter(r => r && (r.pr === 'success' || r.pr === 'unchanged') && r.number && r.review !== true)
+        .map(r => [r.branch, { number: r.number, outcome: r.merge }]));
+      writeFileSync(join(resultsPath, 'armed.outcomes'), JSON.stringify(outcomes));
+    }
     return summarize({
       github, context: { repo: { owner: 'omacom', repo: 'omarchy-pkgs' }, runId: 123 },
       core: {
@@ -75,7 +82,7 @@ test('a rejected PR push counts as a package failure and finds its existing PR',
   Object.assign(f.results[6], { pr: 'failure', merge: 'skipped', number: '' });
   const result = await f.invoke();
   assert.equal(result.succeeded, true);
-  assert.deepEqual(result.updates, { passing: 6, failing: 1, unknown: 0 });
+  assert.deepEqual(result.updates, { passing: 6, unchanged: 0, failing: 1, unknown: 0 });
   assert.deepEqual(f.failures, []);
   assert.deepEqual(f.lookup, [{ owner: 'omacom', repo: 'omarchy-pkgs',
     head: 'omacom:auto/sync-upstream-package-6', state: 'open', per_page: 100 }]);
@@ -92,7 +99,6 @@ test('the workflow records failed outcomes despite successful conclusions and ke
   const steps = {
     apply: { outcome: 'success', conclusion: 'success' },
     pr: { outcome: 'failure', conclusion: 'success', outputs: {} },
-    merge: { outcome: 'skipped', conclusion: 'skipped' },
   };
   for (const attempt of ['1', '2']) {
     execFileSync('bash', ['-e', '-o', 'pipefail', '-c', script], {
@@ -103,7 +109,7 @@ test('the workflow records failed outcomes despite successful conclusions and ke
   const keys = readFileSync(outputPath, 'utf8').trim().split('\n').map(line => line.slice('key='.length));
   assert.equal(keys[0], keys[1]);
   const record = JSON.parse(readFileSync(join(f.resultsPath, 'package-pr-results', `${keys[0]}.json`), 'utf8'));
-  assert.deepEqual(record, { ...f.groups[0], apply: 'success', token: 'skipped', hold: 'skipped', pr: 'failure', merge: 'skipped', number: '' });
+  assert.deepEqual(record, { ...f.groups[0], apply: 'success', token: 'skipped', should_push: 'skipped', hold: 'skipped', pr: 'failure', pr_operation: '', number: '' });
   const result = await f.invoke({ resultsPath: join(f.resultsPath, 'package-pr-results') });
   assert.equal(result.succeeded, true);
   assert.equal(result.updates.failing, 1);
@@ -127,6 +133,55 @@ test('a failed App token is reported as such, not as a failed push', async t => 
   assert.equal(result.updates.failing, 1);
   assert.match(result.content, /Could not get the sync App token/);
   assert.doesNotMatch(result.content, /Could not push or update the PR/);
+});
+
+test("a PR the arm job did not report on is not called passing", async t => {
+  const f = fixture(t, 2);
+  const result = await f.invoke({ armed: false });
+  assert.equal(result.updates.failing, 2);
+  assert.match(result.content, /Auto-merge result missing/);
+});
+
+test("an outcome for another PR on the same branch does not count", async t => {
+  const f = fixture(t, 1);
+  await f.invoke();
+  writeFileSync(join(f.resultsPath, 'armed.outcomes'), JSON.stringify({ [f.groups[0].branch]: { number: '99', outcome: 'success' } }));
+  const results = f.results.map(r => ({ ...r }));
+  const result = await summarize({
+    github: f.github, context: { repo: { owner: 'omacom', repo: 'omarchy-pkgs' }, runId: 1 },
+    core: { warning() {}, setFailed() {}, setOutput() {}, summary: { addRaw: () => ({ write: async () => {} }) } },
+    groups: f.groups, resultsPath: f.resultsPath, syncResult: 'success', prsResult: 'success',
+  });
+  assert.equal(results.length, 1);
+  assert.equal(result.updates.failing, 1);
+  assert.match(result.content, /Auto-merge result missing/);
+});
+
+test("a PR the rule refused or that closed fails with its reason, and an outcome without one is missing", async t => {
+  const f = fixture(t, 3);
+  await f.invoke();
+  writeFileSync(join(f.resultsPath, 'armed.outcomes'), JSON.stringify({
+    [f.groups[0].branch]: { number: f.results[0].number, outcome: 'refused', reason: 'PR is a draft' },
+    [f.groups[1].branch]: { number: f.results[1].number, outcome: 'closed', reason: 'PR is closed' },
+    [f.groups[2].branch]: { number: f.results[2].number },
+  }));
+  const result = await summarize({
+    github: f.github, context: { repo: { owner: 'omacom', repo: 'omarchy-pkgs' }, runId: 1 },
+    core: { warning() {}, setFailed() {}, setOutput() {}, summary: { addRaw: () => ({ write: async () => {} }) } },
+    groups: f.groups, resultsPath: f.resultsPath, syncResult: 'success', prsResult: 'success',
+  });
+  assert.equal(result.updates.failing, 3);
+  assert.match(result.content, /Auto-merge refused: PR is a draft/);
+  assert.match(result.content, /PR was closed before auto-merge/);
+  assert.match(result.content, /Auto-merge result missing/);
+});
+
+test("a reviewed group needs no auto-merge outcome", async t => {
+  const f = fixture(t, 1);
+  Object.assign(f.groups[0], { review: true });
+  Object.assign(f.results[0], { review: true, merge: 'skipped' });
+  const result = await f.invoke({ armed: false });
+  assert.equal(result.updates.failing, 0);
 });
 
 test('a reviewed PR that could not be held as a draft is a package failure', async t => {
@@ -229,12 +284,70 @@ test('a missing artifact directory is a failure when updates were expected', asy
   assert.equal(result.updates.unknown, 1);
 });
 
-test('a no-update run succeeds without package artifacts or PR jobs', async t => {
-  const f = fixture(t, 0);
-  const result = await f.invoke({ resultsPath: join(f.resultsPath, 'absent'), prsResult: 'skipped' });
+test('a no-update run succeeds quietly without spamming Basecamp while writing the job summary', async t => {
+  for (const cadence of ['five-minute', 'hourly', 'six-hourly']) {
+    const f = fixture(t, 0);
+    const result = await f.invoke({ resultsPath: join(f.resultsPath, 'absent'), prsResult: 'skipped', cadence });
+    assert.equal(result.succeeded, true);
+    assert.equal(f.outputs.content, '');
+    assert.equal(result.content, '');
+    assert.match(f.summary, /No package updates needed/);
+    assert.deepEqual(f.lookup, []);
+  }
+});
+
+test('fully green PR updates (passing or pending checks) succeed quietly without spamming Basecamp', async t => {
+  const f = fixture(t, 3);
+  f.states.set(1, 'SUCCESS');
+  f.states.set(2, 'PENDING');
+  f.states.set(3, null);
+  const result = await f.invoke({ cadence: 'five-minute' });
   assert.equal(result.succeeded, true);
-  assert.match(result.content, /No package updates needed/);
-  assert.deepEqual(f.lookup, []);
+  assert.deepEqual(result.updates, { passing: 3, unchanged: 0, failing: 0, unknown: 0 });
+  assert.deepEqual(result.checks, { passing: 1, failing: 0, pending: 2, unknown: 0 });
+  assert.equal(f.outputs.content, '');
+  assert.equal(result.content, '');
+  assert.match(f.summary, /PR updates: 3 passing, 0 failing\./);
+  assert.match(f.summary, /PR checks at notification time: 1 passing, 0 failing, 2 pending\./);
+});
+
+test('a clean reviewed draft PR succeeds quietly without spamming Basecamp', async t => {
+  const f = fixture(t, 1);
+  Object.assign(f.groups[0], { review: true });
+  Object.assign(f.results[0], { review: true, merge: 'skipped' });
+  f.states.set(1, 'PENDING');
+  const result = await f.invoke({ armed: false, cadence: 'six-hourly' });
+  assert.equal(result.succeeded, true);
+  assert.equal(f.outputs.content, '');
+  assert.equal(result.content, '');
+  assert.match(f.summary, /PR updates: 1 passing, 0 failing\./);
+});
+
+test('an updated PR whose link cannot be resolved still notifies Basecamp', async t => {
+  const f = fixture(t, 1);
+  Object.assign(f.results[0], { pr_operation: 'updated', number: '' });
+  f.github.rest.pulls.list = async () => ({ data: [] });
+  const result = await f.invoke({ cadence: 'hourly' });
+  assert.equal(result.succeeded, true);
+  assert.match(f.outputs.content, /no PR link available.*PR link unavailable/);
+});
+
+test('create-pull-request none and closed operations stay quiet in Basecamp', async t => {
+  const f = fixture(t, 3);
+  Object.assign(f.results[0], { pr: 'success', pr_operation: 'none', number: '' });
+  Object.assign(f.results[1], { pr: 'success', pr_operation: 'none' });
+  Object.assign(f.results[2], { pr: 'success', pr_operation: 'closed', merge: 'closed' });
+  f.github.rest.pulls.list = async () => ({ data: [] });
+  f.states.set(2, 'FAILURE');
+  f.states.set(3, null);
+  const result = await f.invoke({ cadence: 'six-hourly' });
+  assert.equal(result.succeeded, true);
+  assert.equal(result.updates.passing, 0);
+  assert.equal(result.updates.unchanged, 3);
+  assert.equal(result.updates.failing, 0);
+  assert.equal(f.outputs.content, '');
+  assert.equal(result.content, '');
+  assert.match(f.summary, /PR updates: 0 passing, 3 unchanged, 0 failing\./);
 });
 
 test('a failed sync with no groups still produces a failure notification', async t => {
@@ -255,7 +368,7 @@ test('notification and summary escape package names', async t => {
 });
 
 const upstreamWorkflow = readFileSync(join(__dirname, '../.github/workflows/sync-upstream.yml'), 'utf8');
-const scopeStep = upstreamWorkflow.match(/- name: Select the package group[\s\S]*?(?=\n      # Runs in an Arch)/)[0];
+const scopeStep = upstreamWorkflow.match(/- name: Select the package group[\s\S]*?(?=\n      (?:#[^\n]*\n      )*- name: )/)[0];
 const scopeScript = scopeStep.split('        run: |\n')[1].split('\n')
   .map(line => line.replace(/^          /, '')).join('\n');
 const cadenceExpression = scopeStep.match(/CADENCE: \$\{\{ (.+) \}\}/)[1];
@@ -265,30 +378,123 @@ const runNameExpression = upstreamWorkflow.match(/run-name: Sync upstream \(\$\{
 // match between Actions and JavaScript for the event fixtures below.
 const evaluate = (expression, github, inputs) => new Function('github', 'inputs', `return (${expression})`)(github, inputs);
 
+const packagesExpressionMatch = scopeStep.match(/PACKAGES: \$\{\{ (.+) \}\}/);
+
 for (const [name, event, inputs, expected] of [
-  ['manual hourly run', {}, { cadence: 'hourly' },
-    { cadence: 'hourly', lane: 'auto-merge', prefix: 'auto/track-branches', concurrency: 'track-branches' }],
-  ['manual five-minute run', {}, { cadence: 'five-minute' },
-    { cadence: 'five-minute', lane: 'five-minute', prefix: 'auto/track-branches', concurrency: 'track-branches-five-minute' }],
-  ['manual six-hourly run', {}, { cadence: 'six-hourly' },
-    { cadence: 'six-hourly', lane: 'reviewed', prefix: 'auto/sync-upstream', concurrency: 'sync-upstream' }],
+  ['manual hourly run', {}, { cadence: 'hourly', packages: '' },
+    { cadence: 'hourly', lane: 'auto-merge', prefix: 'auto/track-branches', concurrency: 'track-branches', closeSuperseded: 'true' }],
+  ['manual five-minute run', {}, { cadence: 'five-minute', packages: '' },
+    { cadence: 'five-minute', lane: 'five-minute', prefix: 'auto/sync-five-minute', concurrency: 'track-branches-five-minute', closeSuperseded: 'true' }],
+  ['manual six-hourly run', {}, { cadence: 'six-hourly', packages: '' },
+    { cadence: 'six-hourly', lane: 'reviewed', prefix: 'auto/sync-upstream', concurrency: 'sync-upstream', closeSuperseded: 'true' }],
   ['legacy manual run without a cadence', {}, {},
-    { cadence: 'six-hourly', lane: 'reviewed', prefix: 'auto/sync-upstream', concurrency: 'sync-upstream' }],
+    { cadence: 'six-hourly', lane: 'reviewed', prefix: 'auto/sync-upstream', concurrency: 'sync-upstream', closeSuperseded: 'true' }],
+  ['manual scoped hourly run', {}, { cadence: 'hourly', packages: 'perplexity' },
+    { cadence: 'hourly', lane: 'auto-merge', prefix: 'auto/track-branches', concurrency: 'track-branches', closeSuperseded: 'false' }],
+  ['manual scoped five-minute run with surrounding whitespace', {}, { cadence: 'five-minute', packages: '  omarchy-dev  ' },
+    { cadence: 'five-minute', lane: 'five-minute', prefix: 'auto/sync-five-minute', concurrency: 'track-branches-five-minute', closeSuperseded: 'false' }],
+  ['manual hourly run with whitespace-only packages', {}, { cadence: 'hourly', packages: '   ' },
+    { cadence: 'hourly', lane: 'auto-merge', prefix: 'auto/track-branches', concurrency: 'track-branches', closeSuperseded: 'true' }],
+  ['manual hourly run with carriage-return packages', {}, { cadence: 'hourly', packages: '\r' },
+    { cadence: 'hourly', lane: 'auto-merge', prefix: 'auto/track-branches', concurrency: 'track-branches', closeSuperseded: 'false' }],
 ]) {
   test(`${name} keeps its package selection, existing PR branches and concurrency`, t => {
     const f = fixture(t, 0);
     const github = { event };
     const cadence = evaluate(cadenceExpression, github, inputs);
+    assert.ok(packagesExpressionMatch, 'Select the package group must pass PACKAGES env');
+    const packages = evaluate(packagesExpressionMatch[1], github, inputs) || '';
     const outputPath = join(f.resultsPath, 'scope-output');
     execFileSync('bash', ['-e', '-c', scopeScript], {
-      env: { ...process.env, CADENCE: cadence, GITHUB_OUTPUT: outputPath },
+      env: { ...process.env, CADENCE: cadence, PACKAGES: packages, GITHUB_OUTPUT: outputPath },
     });
     const scope = Object.fromEntries(readFileSync(outputPath, 'utf8').trim().split('\n').map(line => line.split('=')));
-    assert.deepEqual(scope, { cadence: expected.cadence, lane: expected.lane, prefix: expected.prefix });
+    assert.deepEqual(scope, {
+      cadence: expected.cadence,
+      lane: expected.lane,
+      prefix: expected.prefix,
+      'close-superseded': expected.closeSuperseded,
+    });
     assert.equal(evaluate(concurrencyExpression, github, inputs), expected.concurrency);
     assert.equal(evaluate(runNameExpression, github, inputs), expected.cadence);
   });
 }
+
+test('every package-prs.yml concurrency group owns a disjoint prefix and gates close-superseded on scoped runs', t => {
+  const rebuildsWorkflow = readFileSync(join(__dirname, '../.github/workflows/sync-rebuilds.yml'), 'utf8');
+  const buildPrWorkflow = readFileSync(join(__dirname, '../.github/workflows/build-pr.yml'), 'utf8');
+  const cancelExpr = buildPrWorkflow.match(/^  cancel-in-progress: \$\{\{(.*)\}\}$/m)[1];
+  const cancels = (repo, ref) => new Function('github', 'startsWith', `return (${cancelExpr})`)(
+    { repository: 'omacom/omarchy-pkgs', head_ref: ref,
+      event: { pull_request: { head: { repo: { full_name: repo } } } } },
+    (text, prefix) => text.startsWith(prefix));
+
+  // Collect every (concurrency, prefix) pair across all package-prs.yml callers.
+  const lanes = [];
+  for (const cadence of ['five-minute', 'hourly', 'six-hourly']) {
+    const f = fixture(t, 0);
+    const outputPath = join(f.resultsPath, `scope-${cadence}`);
+    execFileSync('bash', ['-e', '-c', scopeScript], {
+      env: { ...process.env, CADENCE: cadence, PACKAGES: '', GITHUB_OUTPUT: outputPath },
+    });
+    const scope = Object.fromEntries(readFileSync(outputPath, 'utf8').trim().split('\n').map(line => line.split('=')));
+    lanes.push({
+      name: `sync-upstream (${cadence})`,
+      concurrency: evaluate(concurrencyExpression, { event: {} }, { cadence }),
+      prefix: scope.prefix,
+    });
+  }
+  const rebuildsPrefix = rebuildsWorkflow.match(/\n      prefix: (\S+)\n/)[1];
+  const rebuildsConcurrency = rebuildsWorkflow.match(/\n  group: (\S+)\n/)[1];
+  lanes.push({ name: 'sync-rebuilds', concurrency: rebuildsConcurrency, prefix: rebuildsPrefix });
+
+  // No two concurrency groups may share or overlap a branch prefix under
+  // close-superseded's `headRefName == PREFIX || startswith(PREFIX + "-")` rule.
+  for (let i = 0; i < lanes.length; i++) {
+    assert.equal(cancels('omacom/omarchy-pkgs', `${lanes[i].prefix}-sample`), false,
+      `${lanes[i].name} prefix ${lanes[i].prefix} must be exempt from build-pr cancellation`);
+    for (let j = i + 1; j < lanes.length; j++) {
+      const a = lanes[i];
+      const b = lanes[j];
+      assert.notEqual(a.concurrency, b.concurrency, `${a.name} and ${b.name} concurrency`);
+      assert.equal(a.prefix === b.prefix || a.prefix.startsWith(`${b.prefix}-`) || b.prefix.startsWith(`${a.prefix}-`), false,
+        `${a.name} (${a.prefix}) overlaps ${b.name} (${b.prefix})`);
+    }
+  }
+
+  // Both sync-upstream.yml and sync-rebuilds.yml wire close-superseded to package-prs.yml
+  // and skip package-prs.yml when a scoped run produces no updates.
+  for (const [file, wf] of [['sync-upstream.yml', upstreamWorkflow], ['sync-rebuilds.yml', rebuildsWorkflow]]) {
+    assert.match(wf, /\n      close-superseded: \$\{\{ needs\.sync\.outputs\.close-superseded == 'true' \}\}\n/, file);
+    const prsIf = wf.match(/\n  prs:\n    needs: sync\n    if: \$\{\{ (.+) \}\}\n/);
+    assert.ok(prsIf, `${file} must have prs job if expression`);
+    const jsExpr = prsIf[1].replace(/\.([a-z]+-[a-z-]+)/g, "['$1']");
+    const evalPrsIf = (groups, closeSuperseded) => new Function('cancelled', 'needs', `return (${jsExpr})`)(
+      () => false,
+      { sync: { outputs: { groups, 'close-superseded': closeSuperseded } } },
+    );
+    assert.equal(evalPrsIf('', 'true'), false, `${file}: empty groups must skip prs`);
+    assert.equal(evalPrsIf('[]', 'true'), true, `${file}: unscoped no-op run still runs close-superseded`);
+    assert.equal(evalPrsIf('[]', 'false'), false, `${file}: scoped no-op run skips prs entirely`);
+    assert.equal(evalPrsIf('[{"branch":"x","packages":"a"}]', 'false'), true, `${file}: scoped run with updates runs prs`);
+  }
+
+  // Verify sync-rebuilds.yml Group the bumps into PRs step outputs close-superseded accurately.
+  const rebuildsGroupStep = rebuildsWorkflow.match(/- name: Group the bumps into PRs[\s\S]*?(?=\n      - name: Hand the bumps)/)[0];
+  assert.match(rebuildsGroupStep, /PACKAGES: \$\{\{ inputs\.packages \}\}/);
+  const rebuildsGroupScript = rebuildsGroupStep.split('        run: |\n')[1].split('\n')
+    .map(line => line.replace(/^          /, '')).join('\n')
+    .replace('groups=$(.github/scripts/package-pr-groups.sh auto/sync-rebuilds "$RUNNER_TEMP/pins.patch")', 'groups="[]"');
+  for (const [pkgs, expectedClose] of [['', 'true'], ['   ', 'true'], ['\t', 'true'], ['\r', 'false'], ['walker', 'false'], [' a b ', 'false']]) {
+    const f = fixture(t, 0);
+    const out = join(f.resultsPath, 'rebuilds-out');
+    execFileSync('bash', ['-e', '-c', rebuildsGroupScript], {
+      env: { ...process.env, PACKAGES: pkgs, GITHUB_OUTPUT: out },
+    });
+    const parsed = Object.fromEntries(readFileSync(out, 'utf8').trim().split('\n').map(line => line.split('=')));
+    assert.equal(parsed['close-superseded'], expectedClose, `sync-rebuilds PACKAGES=${JSON.stringify(pkgs)}`);
+  }
+});
 
 test('invalid cadence fails before selecting packages or PR branches', t => {
   const f = fixture(t, 0);
@@ -327,4 +533,157 @@ test('an hourly feed-fetch failure still reports the three successful PR updates
   assert.match(result.content, /PR updates: 3 passing, 0 failing/);
   assert.match(result.content, /Sync job: failure/);
   assert.match(result.content, /actions\/runs\/123/);
+});
+
+test('all-unchanged open PRs succeed quietly without spamming Basecamp while writing the job summary', async t => {
+  const f = fixture(t, 2);
+  f.results[0].pr = 'unchanged';
+  f.results[1].pr = 'unchanged';
+  f.states.set(1, 'FAILURE');
+  f.states.set(2, 'FAILURE');
+  const report = await f.invoke({ armed: true, cadence: 'six-hourly' });
+  assert.equal(report.succeeded, true);
+  assert.equal(report.updates.passing, 0);
+  assert.equal(report.updates.unchanged, 2);
+  assert.equal(report.updates.failing, 0);
+  assert.equal(report.checks.failing, 2);
+  assert.equal(f.outputs.content, '');
+  assert.equal(report.content, '');
+  assert.match(f.summary, /PR updates: 0 passing, 2 unchanged, 0 failing\./);
+  assert.match(f.summary, /<td>Unchanged<\/td><td>failing<\/td>/);
+});
+
+test('mixed clean passing update and unchanged failing PR stays quiet in Basecamp while recording counts in summary', async t => {
+  const f = fixture(t, 2);
+  f.results[1].pr = 'unchanged';
+  f.states.set(1, 'PENDING');
+  f.states.set(2, 'FAILURE');
+  const report = await f.invoke({ cadence: 'six-hourly' });
+  assert.equal(report.succeeded, true);
+  assert.equal(report.updates.passing, 1);
+  assert.equal(report.updates.unchanged, 1);
+  assert.equal(f.outputs.content, '');
+  assert.equal(report.content, '');
+  assert.match(f.summary, /PR updates: 1 passing, 1 unchanged, 0 failing\./);
+});
+
+test('mixed failing new PR check and unchanged PR notifies Basecamp with separate counts', async t => {
+  const { results, states, outputs, invoke } = fixture(t, 2);
+  results[1].pr = 'unchanged';
+  states.set(1, 'FAILURE');
+  states.set(2, 'FAILURE');
+  const report = await invoke({ cadence: 'six-hourly' });
+  assert.equal(report.succeeded, true);
+  assert.equal(report.updates.passing, 1);
+  assert.equal(report.updates.unchanged, 1);
+  assert.match(outputs.content, /PR updates: 1 passing, 1 unchanged, 0 failing\./);
+  assert.match(outputs.content, /pull\/1">package-0 #1<\/a>: PR checks failing/);
+  assert.doesNotMatch(outputs.content, /pull\/2">package-1 #2<\/a>/);
+});
+
+test('unchanged PR with refused auto-merge still reports failure to Basecamp', async t => {
+  const f = fixture(t, 1);
+  f.results[0].pr = 'unchanged';
+  f.results[0].merge = 'refused';
+  const report = await f.invoke({ cadence: 'six-hourly' });
+  assert.equal(report.updates.failing, 1);
+  assert.equal(report.updates.unchanged, 0);
+  assert.match(f.outputs.content, /Auto-merge refused/);
+});
+
+test("sync-upstream.yml skips notify only on clean no-op runs", () => {
+  const notifyIf = upstreamWorkflow.match(/\n  notify:\n    needs: \[sync, prs\]\n    if: \$\{\{ (.+) \}\}\n/);
+  assert.ok(notifyIf, "sync-upstream.yml notify job must have an if expression");
+  const jsExpr = notifyIf[1];
+  const evalNotifyIf = (syncResult, prsResult, groups, isCancelled = false) =>
+    new Function("cancelled", "needs", `return (${jsExpr})`)(
+      () => isCancelled,
+      { sync: { result: syncResult, outputs: { groups } }, prs: { result: prsResult } },
+    );
+
+  assert.equal(evalNotifyIf("success", "skipped", "[]"), false, "green no-op with skipped prs skips notify");
+  assert.equal(evalNotifyIf("success", "success", "[]"), false, "green no-op with green prs skips notify");
+  assert.equal(evalNotifyIf("success", "skipped", ""), false, "green empty groups skips notify");
+  assert.equal(evalNotifyIf("success", "success", "[{\"branch\":\"x\",\"packages\":\"a\"}]"), true, "updates always run notify");
+  assert.equal(evalNotifyIf("success", "skipped", "[{\"branch\":\"x\",\"packages\":\"a\"}]"), true, "skipped prs with groups runs notify");
+  assert.equal(evalNotifyIf("success", "failure", "[]"), true, "failed prs runs notify");
+  assert.equal(evalNotifyIf("failure", "skipped", ""), true, "failed sync with no groups runs notify");
+  assert.equal(evalNotifyIf("failure", "skipped", "[]"), true, "failed sync with empty groups runs notify");
+  assert.equal(evalNotifyIf("failure", "success", "[{\"branch\":\"x\",\"packages\":\"a\"}]"), true, "failed sync with partial groups runs notify");
+  assert.equal(evalNotifyIf("failure", "failure", "[]", true), false, "cancelled run skips notify");
+});
+
+test("sync-upstream.yml exports close-superseded from the groups step", () => {
+  const syncJob = upstreamWorkflow.split("\n  sync:\n")[1].split("\n  prs:\n")[0];
+  assert.match(syncJob, /close-superseded: \$\{\{ steps\.groups\.outputs\.close-superseded \}\}/, "sync job must export close-superseded from groups step");
+});
+
+test("sync-upstream.yml gates close-superseded on remote lane branches via git ls-remote", t => {
+  const groupStep = upstreamWorkflow.match(/- name: Group the updates into PRs[\s\S]*?(?=\n      - name: Hand the updates)/)[0];
+  const groupScript = groupStep.split("        run: |\n")[1].split("\n")
+    .map(line => line.replace(/^          /, "")).join("\n")
+    .replace(".github/scripts/package-pr-groups.sh \"$PREFIX\" \"$RUNNER_TEMP/pins.patch\"", "printf %s \"$TEST_GROUPS\"");
+
+  const runCase = ({ branches, groups = "[]", closeSuperseded = "true", prefix = "auto/sync-five-minute", breakOrigin = false }) => {
+    const f = fixture(t, 0);
+    const bare = join(f.resultsPath, "origin.git");
+    const work = join(f.resultsPath, "work");
+    execFileSync("git", ["init", "-q", "--bare", bare]);
+    execFileSync("git", ["init", "-q", work]);
+    execFileSync("git", ["-C", work, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "--allow-empty", "-q", "-m", "init"]);
+    execFileSync("git", ["-C", work, "remote", "add", "origin", bare]);
+    for (const b of branches) {
+      execFileSync("git", ["-C", work, "push", "-q", "origin", `HEAD:refs/heads/${b}`]);
+    }
+    if (breakOrigin) {
+      execFileSync("git", ["-C", work, "remote", "set-url", "origin", join(f.resultsPath, "does-not-exist.git")]);
+    }
+    const out = join(f.resultsPath, "gh-out");
+    const res = spawnSync("bash", ["-euo", "pipefail", "-c", groupScript], {
+      cwd: work,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        PREFIX: prefix,
+        CLOSE_SUPERSEDED: closeSuperseded,
+        TEST_GROUPS: groups,
+        RUNNER_TEMP: f.resultsPath,
+        GITHUB_OUTPUT: out,
+      },
+    });
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    const parsed = Object.fromEntries(readFileSync(out, "utf8").trim().split("\n").map(line => {
+      const idx = line.indexOf("=");
+      return [line.slice(0, idx), line.slice(idx + 1)];
+    }));
+    return { parsed, stdout: res.stdout, stderr: res.stderr };
+  };
+
+  assert.equal(runCase({ branches: [] }).parsed["close-superseded"], "false", "no lane branches skips close-superseded");
+  assert.equal(
+    runCase({ branches: ["auto/track-branches-foo", "auto/sync-five-minute2", "other/auto/sync-five-minute"] }).parsed["close-superseded"],
+    "false", "unrelated branches skip close-superseded",
+  );
+  assert.equal(
+    runCase({
+      branches: ["auto/sync-five-minute-omarchy-dev-omarchy-settings-dev"],
+      groups: JSON.stringify([{ branch: "auto/sync-five-minute-omarchy-dev-omarchy-settings-dev", packages: "omarchy-dev omarchy-settings-dev" }]),
+    }).parsed["close-superseded"],
+    "false", "only refreshed branch on origin skips close-superseded",
+  );
+  assert.equal(
+    runCase({ branches: ["auto/sync-five-minute-stale"] }).parsed["close-superseded"],
+    "true", "stale lane branch runs close-superseded",
+  );
+  assert.equal(
+    runCase({ branches: ["auto/sync-five-minute"] }).parsed["close-superseded"],
+    "true", "retired bare prefix branch runs close-superseded",
+  );
+  assert.equal(
+    runCase({ branches: ["auto/sync-five-minute-stale"], closeSuperseded: "false" }).parsed["close-superseded"],
+    "false", "package-scoped run never enables close-superseded",
+  );
+  const failed = runCase({ branches: [], breakOrigin: true });
+  assert.equal(failed.parsed["close-superseded"], "true", "ls-remote failure fails safe to close-superseded=true");
+  assert.match(failed.stdout + failed.stderr, /::warning::/, "ls-remote failure logs warning");
 });
