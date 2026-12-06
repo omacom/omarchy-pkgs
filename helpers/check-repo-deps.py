@@ -15,6 +15,7 @@ dependants are left alone, since linux-omarchy-efi-signed is rebuilt from the
 kernel already published and always trails it. Exit 2 means it could not check.
 """
 
+import functools
 import subprocess
 import sys
 import tempfile
@@ -52,6 +53,7 @@ def base(name: str, entry: dict[str, list[str]]) -> str:
     return (entry.get("BASE") or [name])[0]
 
 
+@functools.cache
 def satisfies(served: str, op: str, wanted: str) -> bool:
     # As pacman does, a version without a pkgrel matches every pkgrel.
     if "-" not in wanted:
@@ -86,19 +88,33 @@ def check(db: Path, channel: str, names: list[str]) -> int:
 
 
 def plan(source: Path, destination: Path, channel: str, bases: list[str]) -> int:
+    if not source.exists():
+        raise OSError(f"no database at {source}")
     src, dest = read_db(source), read_db(destination)
-    moving = set(bases)
-    while True:
+
+    def broken(moving: set[str]) -> dict[str, str]:
         names = [n for n, e in src.items() if base(n, e) in moving]
         served = {n: version(e) for n, e in dest.items()} | {n: version(src[n]) for n in names}
-        held = {}
+        found = {}
         for name, dep, _, have in broken_pins(names, src, served):
-            held.setdefault(base(name, src[name]), f"{name} pins {dep}, which {channel} would serve as {have}")
-        if not held:
-            return 0
-        for held_base, reason in held.items():
-            print(f"{held_base}\t{reason}")
-        moving -= held.keys()
+            found.setdefault(base(name, src[name]), f"{name} pins {dep}, which {channel} would serve as {have}")
+        return found
+
+    moving = set(bases)
+    while found := broken(moving):
+        moving -= found.keys()
+    # Holding one base can restore what another pinned, so retry each held base.
+    retried = True
+    while retried:
+        retried = False
+        for held in sorted(set(bases) - moving):
+            if not broken(moving | {held}):
+                moving.add(held)
+                retried = True
+    for held in sorted(set(bases) - moving):
+        found = broken(moving | {held})
+        print(f"{held}\t{found.get(held) or 'moving it would break: ' + next(iter(found.values()))}")
+    return 0
 
 
 def main() -> int:
