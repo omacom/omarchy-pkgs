@@ -1188,7 +1188,7 @@ test('auto-merge requires collaborator, vouched, or bot status and ignores build
 });
 
 test('auto-merge leaves the PRs of an author who merges by hand, and takes back one armed earlier', () => {
-  for (const login of ['emirb', 'EmirB']) {
+  for (const login of ['birkskyum', 'BirkSkyum', 'emirb', 'EmirB']) {
     const decision = decide({ pr: mergeable({ user: { login } }), files: packageFiles, vouchStatus: 'collaborator', repository });
     assert.equal(decision.enable, false, login);
     assert.match(decision.reason, /merges by hand/);
