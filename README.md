@@ -217,6 +217,7 @@ It also decides where each build runs (`package_runner` in
 | aarch64 | GitHub's `ubuntu-24.04-arm` (4 vCPU) |
 | aarch64 kernel (`linux-*`) | `namespace-profile-arm64-linux-apple-12x32` (Linux on Apple Silicon, 12 vCPU) |
 | chromium, both architectures | the large droplet pool (64 vCPU, 128 GB) |
+| `release-rc.yml` (`omarchy`, `omarchy-settings`, `omarchy-boot-systemd`) | GitHub's `ubuntu-latest` (x86_64) and `ubuntu-24.04-arm` (aarch64) |
 
 Chromium's aarch64 build cross-compiles on an x86_64 builder, as Google builds
 Chrome for Linux arm64: its pinned toolchain runs on x64 hosts only
@@ -288,6 +289,12 @@ fast-ring packages (`bin/promote-channel --fast-ring`), copying `edge`'s file
 where they are behind. Naming a fast-ring package here repairs a channel that
 never got it, such as one that joined the fast ring after its last build.
 
+EFI-signed packages (`linux-omarchy` on `x86_64`, `linux-omarchy-efi-signed` on
+`aarch64`, and `systemd-boot-omarchy-signed`) refuse `workflow_dispatch`: they
+are signed automatically during a merged `push` run in `sign-efi`. To recover a failed EFI
+publish, rerun the merged push (`gh run rerun <run-id> --failed`), or bump
+`pkgrel` in an approved PR if the PR build artifact expired.
+
 For a run that failed, see [When a publish fails](#when-a-publish-fails).
 
 ### Build a package without publishing
@@ -351,11 +358,15 @@ channel, except:
 | No recipe on `master` | Retired; [unpublish it](#retire-a-package) instead |
 | Destination ahead on any of its packages | Nothing moves backwards, and a pkgbase moves whole |
 
-It copies the exact files the source serves, checks each against the source
-database's SHA-256, and publishes them with `bin/publish-artifact` in batches
-of about 2 GiB. A publishing run holds the publish lock from start to end, so
+It checks each promoted package's size (`%CSIZE%`) and detached signature
+digest (`%PGPSIG%`) in the source channel, copies missing packages and `.sig`
+files server-side inside R2, splices the verified source metadata entries into
+the destination databases, and publishes each architecture in one slot. A publishing run holds the publish lock from start to end, so
 a merge's publish job waits for it. A dry run does not take that lock, so a
-channel can move while it runs. Nothing is removed from the destination. A rerun of the whole run after
+channel can move while it runs. Existing packages are not removed from the
+destination, except that publishing a newer pkgbase without a debug package
+removes its older `<pkgbase>-debug` database entry while leaving package files
+in the bucket. A rerun of the whole run after
 a failure picks up where it stopped.
 
 Every file was built against edge's Arch packages, and the destination's Arch
@@ -505,6 +516,7 @@ Then act on which job failed:
 
 | Failed job | Log says | Do |
 |---|---|---|
+| `sign-efi` | signer refused the build or transient network error | For a transient signer or network error, rerun `gh run rerun <run-id> --failed`. If the PR lacked a non-author maintainer approval or its `build-pr.yml` artifact expired, bump `pkgrel` in a reviewed PR |
 | `rebuild` | `Makepkg failed for <package>` | The recipe does not build. Fix it in a PR. Meanwhile publish the other packages of that merge: `gh workflow run publish.yml -f packages="<the healthy ones>"` |
 | `rebuild` | an error before the package build starts: the builder image, a mirror, the network | Not the recipe. Rerun: `gh run rerun <run-id> --failed` |
 | `publish`, step "Collect artifacts" | `no artifact from the rebuild job` | Either that package's build failed (see the `rebuild` job), or its artifact expired mid-run. For the second, rerun every job: `gh run rerun <run-id>` |
@@ -533,13 +545,14 @@ packages with a dispatch.
 Afterwards, [check that the version is live](#check-that-a-version-is-live).
 
 **Promote channel and Build release candidate** write the same way: x86_64
-first, then aarch64, and a promotion in batches of about 2 GiB. What was
-written before a failure is complete, and a rerun picks up where it stopped;
-the run's summary says what moved. Rerun a release candidate with
+first, then aarch64, with each promoted architecture published as one slot.
+What was written before a failure is complete, and a rerun picks up where it
+stopped; the run's summary says what moved. Rerun a release candidate with
 `gh run rerun <run-id> --failed`. Once a promotion has written anything, rerun
 all of it, without `--failed`: its channel changed, so it has to plan and check
 again. A promoted file that does not match its source database (`does not
-match its database entry`) fails its batch before that batch writes anything.
+match its database entry`) fails that architecture's slot before any metadata
+is written.
 `bin/omarchy-release` stops when its run fails; run the same command again
 once the rerun has passed.
 
@@ -567,8 +580,10 @@ unless the author is listed in `MERGE_BY_HAND` in
 the PR targets `master`, is open, is not a draft, and changes only packages:
 files under `pkgbuilds/`, new files under `tests/`, and the lines of
 `release/owners.json` that `bin/release-owners` writes. Anything touching
-workflows, `test.yml` included, scripts, build tooling or an existing test
-needs a maintainer to merge it. The omarchy-pkgs-merge GitHub App arms it, so
+workflows, `test.yml` included, scripts, build tooling, an existing test, or
+an EFI-signed recipe (`linux-omarchy`, `linux-omarchy-efi-signed`,
+`systemd-boot-omarchy-signed`) needs a maintainer to merge it (EFI recipes
+also require a non-author maintainer approval before signing). The omarchy-pkgs-merge GitHub App arms it, so
 the merge starts `publish.yml`. Before it writes, the workflow decides again
 from the PR as it is then. A PR that stops qualifying, or moves off `master`,
 loses auto-merge.
@@ -611,7 +626,7 @@ been retired.
 - **A package with no upstream declaration or hook gets no upstream updates.** That
   includes the kernels (`linux-omarchy*`, `linux-aurora`): bump
   them by PR.
-- `sync-upstream.yml` writes a GitHub Actions summary for every run and posts
+- `sync-upstream.yml` writes a GitHub Actions summary when a run has package updates or failures, and posts
   to Basecamp when `BASECAMP_CHATBOT_URL` is set (identifying the five-minute,
   hourly, or six-hourly group) only when a run needs attention: workflow
   failures, package update failures, or failing/unavailable checks on a
@@ -741,7 +756,7 @@ docs/                          Reference
 | `release-rc.yml` | dispatch | Build release candidate: the `rc` branch's pins into `rc`, then `edge` |
 | `unpublish.yml` | dispatch | Removes retired packages from channel databases |
 | `auto-merge-pr.yml` | PR events, dispatch | Enables auto-merge on trusted package PRs |
-| `approve-pr.yml` | PR events | Releases GitHub's hold on a `build-approved` PR's runs and clears the label after new commits or reopen |
+| `approve-pr.yml` | PR events | Releases or reruns a `build-approved` PR's runs and clears the label after new commits or reopen |
 | `sync-upstream.yml` | every 5 minutes, hourly and every 6 hours, dispatch | Upstream release and branch-tip PRs, with a result notification for either package group |
 | `sync-rebuilds.yml` | every hour, dispatch | Dependency rebuild PR |
 | `package-prs.yml` | called by the sync workflows | Opens, updates and closes their PRs, with a description from `helpers/sync-pr-body.py` |
