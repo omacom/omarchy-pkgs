@@ -5,11 +5,17 @@ Subject: [PATCH] HID: asus-ec: Add driver for the ASUS I2C-HID EC keyboard
 
 The embedded controller behind the ASUS I2C-HID keyboard on the Zenbook
 A14 (0b05:0220) drives the keyboard backlight and sends Fn-key
-notifications; without this driver the keyboard backlight stays in the
-EC's own auto mode (it flickers on and off) and the Fn keys stay dead.
+notifications. After power-on the EC keeps the backlight in its own
+animation mode and ignores level writes, so the backlight keeps fading
+in and out; without this driver the Fn keys stay dead either way.
 
 Add a driver that:
 
+- takes the backlight over from the EC at probe and after system sleep
+  by sending the EC's own HID handshake (feature reports
+  5a 05 20 31 00 08 and 5a d0 8f 01) and re-applying the current level.
+  Until that handshake has been sent the EC ignores mailbox level
+  writes, which is why level 0 kept fading back on,
 - exposes the keyboard backlight as asus::kbd_backlight (4 levels),
   written through the EC mailbox on the geni I2C bus behind the
   keyboard: unlock writes (0x02/0x83/0x01), keyboard-enable
@@ -20,6 +26,9 @@ Add a driver that:
   combined (repeated-start) accesses with timeouts. Backlight writes
   through the HID feature reports instead race the EC firmware around
   Fn presses,
+- turns the backlight off on system suspend and restores it when the
+  I2C-HID core resumes the device (its reset_resume callback) so the
+  LEDs do not stay lit while the machine sleeps,
 - turns the Fn-key notifications into normal input events: the
   brightness keys (F5/F6), the backlight key (F4), mic-mute (F9), the
   Copilot key (F8), the camera and touchpad toggles (F10/F11), the
@@ -34,16 +43,17 @@ generation.
 The aarch64 recipe enables the driver as CONFIG_HID_ASUS_EC=m in
 config.aarch64.
 
-Tested on the UX3407QA: backlight levels cycle and stick, the indicator
-LED follows, and the hotkeys reach the desktop. The same mailbox flow
-was verified with an equivalent i2c user-space script before packaging.
+Tested on the UX3407QA: the backlight stays dark at level 0 after a
+cold boot and after resume, levels stick, the indicator LED follows,
+and the hotkeys reach the desktop. The same mailbox flow was verified
+with an equivalent i2c user-space script before packaging.
 
 Signed-off-by: Romain Bouye <romain@bouye.fr>
 ---
  drivers/hid/Kconfig       |  15 ++
  drivers/hid/Makefile      |   1 +
- drivers/hid/hid-asus-ec.c | 414 ++++++++++++++++++++++++++++++++++++++++++++++
- 3 files changed, 430 insertions(+)
+ drivers/hid/hid-asus-ec.c | 502 ++++++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 518 insertions(+)
 
 diff --git a/drivers/hid/Kconfig b/drivers/hid/Kconfig
 index 17a4230..3d0f60d 100644
@@ -83,12 +93,12 @@ index b5a7ef7..48a985d 100644
  obj-$(CONFIG_HID_AUREAL)	+= hid-aureal.o
  obj-$(CONFIG_HID_BELKIN)	+= hid-belkin.o
  obj-$(CONFIG_HID_BETOP_FF)	+= hid-betopff.o
-diff --git a/drivers/hid/hid-asus-ec.c b/drivers/hid/hid-asus-ec.c
+diff --git a/drivers/hid/hid-asus-ec.c
 new file mode 100644
-index 0000000..946adc8
+index 0000000..da1e257
 --- /dev/null
 +++ b/drivers/hid/hid-asus-ec.c
-@@ -0,0 +1,414 @@
+@@ -0,0 +1,502 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +/*
 + * HID driver for the embedded controller behind the ASUS I2C-HID keyboard
@@ -125,6 +135,7 @@ index 0000000..946adc8
 +#include <linux/minmax.h>
 +#include <linux/module.h>
 +#include <linux/mutex.h>
++#include <linux/pm.h>
 +#include <linux/string.h>
 +
 +#define ASUS_VENDOR_ID		 0x0b05
@@ -174,6 +185,7 @@ index 0000000..946adc8
 +	struct mutex lock;
 +	struct led_classdev kbd_led;
 +	struct input_dev *hotkey_input;
++	bool sleep_suspended;
 +};
 +
 +static int ec_wr(struct i2c_adapter *adap, const u8 *buf, int len)
@@ -353,6 +365,32 @@ index 0000000..946adc8
 +	return ret;
 +}
 +
++static int ec_kbd_report(struct hid_device *hdev, const u8 *cmd, int len)
++{
++	u8 buf[64];
++	int ret;
++
++	memset(buf, 0, sizeof(buf));
++	memcpy(buf, cmd, len);
++	ret = hid_hw_raw_request(hdev, EC_REPORT_ID, buf, sizeof(buf),
++				 HID_FEATURE_REPORT, HID_REQ_SET_REPORT);
++
++	return ret < 0 ? ret : 0;
++}
++
++static int ec_kbd_handshake(struct hid_device *hdev)
++{
++	static const u8 init[] = { EC_REPORT_ID, 0x05, 0x20, 0x31, 0x00, 0x08 };
++	static const u8 mode[] = { EC_REPORT_ID, 0xd0, 0x8f, 0x01 };
++	int ret;
++
++	ret = ec_kbd_report(hdev, init, sizeof(init));
++	if (ret)
++		return ret;
++
++	return ec_kbd_report(hdev, mode, sizeof(mode));
++}
++
 +static void asus_ec_hotkey(struct asus_ec *data, unsigned int code)
 +{
 +	struct input_dev *input = data->hotkey_input;
@@ -481,7 +519,65 @@ index 0000000..946adc8
 +	if (ret)
 +		return ret;
 +
-+	return hid_hw_start(hdev, HID_CONNECT_HIDINPUT | HID_CONNECT_HIDRAW);
++	ret = hid_hw_start(hdev, HID_CONNECT_HIDINPUT | HID_CONNECT_HIDRAW);
++	if (ret)
++		return ret;
++
++	ret = ec_kbd_handshake(hdev);
++	if (ret) {
++		hid_warn(hdev, "EC handshake failed: %d\n", ret);
++		return 0;
++	}
++
++	ret = asus_ec_kbd_led_set(&data->kbd_led, data->kbd_led.brightness);
++	if (ret)
++		hid_warn(hdev, "EC backlight init failed: %d\n", ret);
++
++	return 0;
++}
++
++static int asus_ec_suspend(struct hid_device *hdev, pm_message_t message)
++{
++	struct asus_ec *data = hid_get_drvdata(hdev);
++	int ret;
++
++	mutex_lock(&data->lock);
++	ret = ec_unlock_writes(data->adap);
++	if (ret == 0)
++		ret = ec_kbd_set_level(data->adap, 0);
++	mutex_unlock(&data->lock);
++
++	if (ret)
++		hid_warn(hdev, "EC backlight off failed: %d\n", ret);
++
++	data->sleep_suspended = true;
++
++	return 0;
++}
++
++static int asus_ec_reset_resume(struct hid_device *hdev)
++{
++	struct asus_ec *data = hid_get_drvdata(hdev);
++	int ret;
++
++	if (!data->sleep_suspended)
++		return 0;
++
++	data->sleep_suspended = false;
++
++	msleep(40);
++
++	ret = ec_kbd_handshake(hdev);
++	if (ret) {
++		hid_warn(hdev, "EC handshake failed on resume: %d\n", ret);
++		return 0;
++	}
++
++	ret = asus_ec_kbd_led_set(&data->kbd_led, data->kbd_led.brightness);
++	if (ret)
++		hid_warn(hdev, "EC backlight restore failed: %d\n", ret);
++
++	return 0;
 +}
 +
 +static void asus_ec_remove(struct hid_device *hdev)
@@ -494,6 +590,8 @@ index 0000000..946adc8
 +	.id_table	= asus_ec_devices,
 +	.probe		= asus_ec_probe,
 +	.remove		= asus_ec_remove,
++	.suspend	= asus_ec_suspend,
++	.reset_resume	= asus_ec_reset_resume,
 +	.raw_event	= asus_ec_raw_event,
 +};
 +
