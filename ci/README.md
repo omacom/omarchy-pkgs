@@ -1,7 +1,9 @@
 # The x86_64 builder pool
 
 x86_64 package builds run on DigitalOcean droplets that exist for one job
-each. aarch64 builds run on GitHub's `ubuntu-24.04-arm` runners, and aarch64
+each, except `release-rc.yml` (`omarchy`, `omarchy-settings` and
+`omarchy-boot-systemd`), which builds x86_64 on GitHub's `ubuntu-latest`.
+aarch64 builds run on GitHub's `ubuntu-24.04-arm` runners, and aarch64
 kernels on Namespace's Apple-backed runners (`package_runner` in
 `helpers/package-metadata.sh`); neither needs anything here. Chromium is the
 exception: its aarch64 build cross-compiles on a droplet too
