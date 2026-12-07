@@ -1,0 +1,207 @@
+
+--- a/src/gallium/drivers/zink/zink_context.c	2026-12-07 10:22:22.568288422 +0100
++++ b/src/gallium/drivers/zink/zink_context.c	2026-12-07 10:22:22.579291500 +0100
+@@ -4601,24 +4601,26 @@
+ 
+    if (flags & PIPE_FLUSH_FENCE_FD) {
+       assert(!deferred && pfence);
+-      const VkExportSemaphoreCreateInfo esci = {
+-         .sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO,
+-         .handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+-      };
+-      const VkSemaphoreCreateInfo sci = {
+-         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+-         .pNext = &esci,
+-      };
+-      VkResult result = VKSCR(CreateSemaphore)(screen->dev, &sci, NULL, &export_sem);
+-      if (zink_screen_handle_vkresult(screen, result)) {
+-         assert(!ctx->bs->signal_semaphore);
+-         ctx->bs->signal_semaphore = export_sem;
+-         ctx->bs->has_work = true;
+-      } else {
+-         mesa_loge("ZINK: vkCreateSemaphore failed (%s)", vk_Result_to_str(result));
++      if (screen->info.have_KHR_external_semaphore_fd) {
++         const VkExportSemaphoreCreateInfo esci = {
++            .sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO,
++            .handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
++         };
++         const VkSemaphoreCreateInfo sci = {
++            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
++            .pNext = &esci,
++         };
++         VkResult result = VKSCR(CreateSemaphore)(screen->dev, &sci, NULL, &export_sem);
++         if (zink_screen_handle_vkresult(screen, result)) {
++            assert(!ctx->bs->signal_semaphore);
++            ctx->bs->signal_semaphore = export_sem;
++            ctx->bs->has_work = true;
++         } else {
++            mesa_loge("ZINK: vkCreateSemaphore failed (%s)", vk_Result_to_str(result));
+ 
+-         /* let flush proceed and ensure a null sem for fence_get_fd to return -1 */
+-         export_sem = VK_NULL_HANDLE;
++            /* let flush proceed and ensure a null sem for fence_get_fd to return -1 */
++            export_sem = VK_NULL_HANDLE;
++         }
+       }
+    }
+ 
+@@ -4666,7 +4668,7 @@
+       }
+ 
+       assert(!mfence->fence);
+-      mfence->fence = &bs->fence;
++      mfence->fence = bs ? &bs->fence : NULL;
+       mfence->sem = export_sem;
+       if (bs) {
+          /* store the count from before this batch's submit so that
+
+--- a/src/gallium/drivers/zink/zink_fence.c	2026-12-07 10:22:22.564528355 +0100
++++ b/src/gallium/drivers/zink/zink_fence.c	2026-12-07 10:22:44.842637401 +0100
+@@ -36,6 +36,9 @@
+ #ifdef _WIN32
+ #include <windows.h>
+ #include <vulkan/vulkan_win32.h>
++#else
++#include <errno.h>
++#include <poll.h>
+ #endif
+ 
+ static void
+@@ -245,6 +248,12 @@
+ 
+    struct zink_tc_fence *mfence = (struct zink_tc_fence *)pfence;
+    util_queue_fence_wait(&mfence->ready);
++   if (!screen->info.have_KHR_external_semaphore_fd) {
++      if (screen->signaled_sync_fd < 0)
++         return -1;
++      zink_fence_finish(screen, NULL, mfence, OS_TIMEOUT_INFINITE);
++      return os_dupfd_cloexec(screen->signaled_sync_fd);
++   }
+    if (!mfence->sem)
+       return -1;
+ 
+@@ -343,6 +352,20 @@
+    assert(fd >= 0);
+    *pfence = NULL;
+ 
++   if (!screen->info.have_KHR_external_semaphore_fd) {
++#ifndef _WIN32
++      if (type == PIPE_FD_TYPE_NATIVE_SYNC) {
++         struct pollfd pfd = { .fd = fd, .events = POLLIN };
++         int ret;
++         do {
++            ret = poll(&pfd, 1, -1);
++         } while (ret < 0 && errno == EINTR);
++         *pfence = (struct pipe_fence_handle *)zink_create_tc_fence();
++      }
++#endif
++      return;
++   }
++
+    struct zink_tc_fence *mfence = zink_semaphore_fence_create(pctx->screen, semtype[type]);
+    if (!mfence)
+       return;
+
+--- a/src/gallium/drivers/zink/zink_screen.c	2026-12-07 10:22:22.567280902 +0100
++++ b/src/gallium/drivers/zink/zink_screen.c	2026-12-07 10:22:22.578150600 +0100
+@@ -92,6 +92,11 @@
+ #ifdef HAVE_LIBDRM
+ #include "drm-uapi/dma-buf.h"
+ #include <xf86drm.h>
++#if DETECT_OS_LINUX
++#include <fcntl.h>
++#include <linux/dma-heap.h>
++#include <sys/ioctl.h>
++#endif
+ #endif
+ 
+ static const struct debug_named_value
+@@ -723,6 +728,38 @@
+    caps->max_subgroups = screen->info.props13.maxComputeWorkgroupSubgroups;
+ }
+ 
++static int
++zink_create_signaled_sync_fd(void)
++{
++#if defined(HAVE_LIBDRM) && DETECT_OS_LINUX
++   int heap_fd = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
++   if (heap_fd < 0)
++      return -1;
++
++   struct dma_heap_allocation_data alloc = {
++      .len = 4096,
++      .fd_flags = O_RDWR | O_CLOEXEC,
++   };
++   int ret = ioctl(heap_fd, DMA_HEAP_IOCTL_ALLOC, &alloc);
++   close(heap_fd);
++   if (ret < 0)
++      return -1;
++
++   struct dma_buf_export_sync_file exp = {
++      .flags = DMA_BUF_SYNC_RW,
++      .fd = -1,
++   };
++   ret = ioctl(alloc.fd, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &exp);
++   close(alloc.fd);
++   if (ret < 0)
++      return -1;
++
++   return exp.fd;
++#else
++   return -1;
++#endif
++}
++
+ static void
+ zink_init_screen_caps(struct zink_screen *screen)
+ {
+@@ -798,8 +835,9 @@
+       screen->info.have_KHR_external_semaphore_fd ||
+       screen->info.have_KHR_external_semaphore_win32;
+    caps->native_fence_fd =
+-      screen->instance_info->have_KHR_external_semaphore_capabilities &&
+-      screen->info.have_KHR_external_semaphore_fd;
++      (screen->instance_info->have_KHR_external_semaphore_capabilities &&
++       screen->info.have_KHR_external_semaphore_fd) ||
++      screen->signaled_sync_fd >= 0;
+    caps->resource_from_user_memory = screen->info.have_EXT_external_memory_host;
+ 
+    caps->surface_reinterpret_blocks =
+@@ -1760,6 +1798,8 @@
+ 
+    if (screen->drm_fd != -1)
+       close(screen->drm_fd);
++   if (screen->signaled_sync_fd >= 0)
++      close(screen->signaled_sync_fd);
+ 
+    slab_destroy_parent(&screen->transfer_pool);
+    ralloc_free(screen);
+@@ -3505,6 +3545,7 @@
+ 
+    screen->driver_name_is_inferred = config && config->driver_name_is_inferred;
+    screen->drm_fd = -1;
++   screen->signaled_sync_fd = -1;
+    simple_mtx_init(&screen->ralloc_lock, mtx_plain);
+ 
+    glsl_type_singleton_init_or_ref();
+@@ -3948,6 +3989,9 @@
+ 
+    init_optimal_keys(screen);
+ 
++   if (!screen->info.have_KHR_external_semaphore_fd)
++      screen->signaled_sync_fd = zink_create_signaled_sync_fd();
++
+    zink_init_shader_caps(screen);
+    zink_init_compute_caps(screen);
+    zink_init_screen_caps(screen);
+
+--- a/src/gallium/drivers/zink/zink_types.h	2026-12-07 10:22:22.564337996 +0100
++++ b/src/gallium/drivers/zink/zink_types.h	2026-12-07 10:22:22.577607424 +0100
+@@ -1477,6 +1477,7 @@
+ 
+    bool device_lost;
+    int drm_fd;
++   int signaled_sync_fd;
+ #ifdef HAVE_LIBDRM
+    struct renderonly *ro;
+ #endif
