@@ -1,0 +1,250 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Omabot <317366263+omarchybot@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 10:00:00 +0100
+Subject: [PATCH] HID: add the MSI MysticLight MS-1609 keyboard backlight
+
+The keyboard light of the MSI Prestige N16 Flip AI+ (NVIDIA N1x) is
+driven by a USB HID controller, the MysticLight MS-1609 (1462:1609).
+hid-generic binds it, but nothing exposes it as an LED, so Linux has no
+kbd_backlight device and nothing can turn the light off. Its owner
+measured total idle draw at about 15 W with the light at full and about
+8 W with it off.
+
+The controller accepts the protocol of its sibling, the MS-1565, as
+OpenRGB implements it (MSIKeyboard1565Controller): a 64-byte feature
+report with report ID 2 selecting every zone (02 01 0f), then one
+setting the effect (02 02 <mode> ee 02 00 00 0f 01 00 followed by
+keyframes 00 RR GG BB and 64 RR GG BB, mode 0 off and 1 steady). The
+owner found that by sending those reports through hidraw with equal
+red, green and blue; this driver sends the same bytes, holding the
+device awake for them since feature reports do not resume a USB device
+that has autosuspended.
+
+Expose the light as msi::kbd_backlight with four steps, which write
+32, 64, 128 or 255 into red, green and blue. The owner found that the
+keyboard's own backlight key steps down from the last value written,
+and that after the light is switched off this way the key cannot turn
+it on again. The key's presses are not reported to the host, so the
+level shown is the last one written, and probe writes full brightness
+so that it starts out known; if that write fails, the level shown is a
+guess. The LED core is asked to switch the light off for system sleep
+and back on at resume, which has not yet been seen on the laptop.
+Unbinding leaves the light as it is unless an LED trigger is attached.
+Only the interface that declares the lighting report gets the LED;
+hidraw stays, so OpenRGB still reaches it, though a write from OpenRGB
+can land between the driver's two reports.
+
+systemd-backlight saves and restores kbd_backlight levels across boots,
+0 included. With the key unable to undo an off, a light that was off at
+shutdown stays off at the next boot until the brightness is raised from
+the host.
+
+Link: https://github.com/omacom/omarchy/discussions/21676
+Link: https://github.com/omacom/omarchy/discussions/22159
+---
+ drivers/hid/Kconfig               |  12 ++
+ drivers/hid/Makefile              |   1 +
+ drivers/hid/hid-msi-mysticlight.c | 163 ++++++++++++++++++++++++++++++
+ 3 files changed, 176 insertions(+)
+
+diff --git a/drivers/hid/Kconfig b/drivers/hid/Kconfig
+--- a/drivers/hid/Kconfig
++++ b/drivers/hid/Kconfig
+@@ -511,6 +511,18 @@
+ 	of Handheld Console Controllers. Say M here to compile this driver as a
+ 	module. The module will be called hid-msi.
+ 
++config HID_MSI_MYSTICLIGHT
++	tristate "MSI MysticLight keyboard backlight"
++	depends on USB_HID
++	depends on LEDS_CLASS
++	help
++	  Support for the keyboard backlight of MSI laptops whose light is
++	  driven by the MysticLight MS-1609 USB controller, such as the
++	  Prestige N16 Flip AI+.
++
++	  To compile this driver as a module, choose M here: the module will
++	  be called hid-msi-mysticlight.
++
+ config HID_KEYTOUCH
+ 	tristate "Keytouch HID devices"
+ 	help
+diff --git a/drivers/hid/Makefile b/drivers/hid/Makefile
+--- a/drivers/hid/Makefile
++++ b/drivers/hid/Makefile
+@@ -94,6 +94,7 @@
+ obj-$(CONFIG_HID_MICROSOFT)	+= hid-microsoft.o
+ obj-$(CONFIG_HID_MONTEREY)	+= hid-monterey.o
+ obj-$(CONFIG_HID_MSI)		+= hid-msi.o
++obj-$(CONFIG_HID_MSI_MYSTICLIGHT)	+= hid-msi-mysticlight.o
+ obj-$(CONFIG_HID_MULTITOUCH)	+= hid-multitouch.o
+ obj-$(CONFIG_HID_NINTENDO)	+= hid-nintendo.o
+ obj-$(CONFIG_HID_NTI)			+= hid-nti.o
+diff --git a/drivers/hid/hid-msi-mysticlight.c b/drivers/hid/hid-msi-mysticlight.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/hid/hid-msi-mysticlight.c
+@@ -0,0 +1,163 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Keyboard backlight of MSI laptops whose light is driven by the MysticLight
++ * MS-1609 USB controller (1462:1609), such as the Prestige N16 Flip AI+.
++ *
++ * The controller takes the protocol of its sibling, the MS-1565, as OpenRGB
++ * implements it: two 64-byte feature reports with report ID 2, one selecting
++ * every zone and one setting the effect. Nothing can be read back, so the
++ * level reported is the level last written.
++ */
++
++#include <linux/cleanup.h>
++#include <linux/delay.h>
++#include <linux/hid.h>
++#include <linux/leds.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/slab.h>
++
++#define USB_VENDOR_ID_MICRO_STAR		0x1462
++#define USB_DEVICE_ID_MSI_MYSTICLIGHT_MS1609	0x1609
++
++#define MYSTICLIGHT_REPORT_ID		0x02
++#define MYSTICLIGHT_REPORT_SIZE		64
++
++/*
++ * Red, green and blue for each step. The keyboard's own backlight key steps
++ * down from whichever of these was written last, unseen by the driver.
++ */
++static const u8 mysticlight_levels[] = { 0, 32, 64, 128, 255 };
++
++struct mysticlight {
++	struct hid_device *hdev;
++	struct led_classdev led;
++	struct mutex lock;	/* one zone select and mode at a time */
++	u8 *buf;
++};
++
++static int mysticlight_send(struct mysticlight *ml, const u8 *data, size_t len)
++{
++	int ret;
++
++	memset(ml->buf, 0, MYSTICLIGHT_REPORT_SIZE);
++	memcpy(ml->buf, data, len);
++
++	ret = hid_hw_raw_request(ml->hdev, MYSTICLIGHT_REPORT_ID, ml->buf,
++				 MYSTICLIGHT_REPORT_SIZE, HID_FEATURE_REPORT,
++				 HID_REQ_SET_REPORT);
++	return ret < 0 ? ret : 0;
++}
++
++static int mysticlight_brightness_set(struct led_classdev *led,
++				      enum led_brightness value)
++{
++	struct mysticlight *ml = container_of(led, struct mysticlight, led);
++	const u8 level = mysticlight_levels[value];
++	static const u8 zones[] = { MYSTICLIGHT_REPORT_ID, 0x01, 0x0f };
++	/* Steady or off, then keyframes at 0% and 100% of the same colour. */
++	const u8 mode[] = {
++		MYSTICLIGHT_REPORT_ID, 0x02, value ? 0x01 : 0x00, 0xee, 0x02,
++		0x00, 0x00, 0x0f, 0x01, 0x00,
++		0x00, level, level, level,
++		0x64, level, level, level,
++	};
++	int ret;
++
++	guard(mutex)(&ml->lock);
++
++	/* Feature reports do not wake an autosuspended USB device. */
++	ret = hid_hw_power(ml->hdev, PM_HINT_FULLON);
++	if (ret < 0)
++		return ret;
++
++	ret = mysticlight_send(ml, zones, sizeof(zones));
++	if (!ret) {
++		/* The same gap as the userspace tool this protocol was tested with. */
++		msleep(50);
++		ret = mysticlight_send(ml, mode, sizeof(mode));
++	}
++
++	hid_hw_power(ml->hdev, PM_HINT_NORMAL);
++	return ret;
++}
++
++static int mysticlight_probe(struct hid_device *hdev,
++			     const struct hid_device_id *id)
++{
++	struct mysticlight *ml;
++	int ret;
++
++	ret = hid_parse(hdev);
++	if (ret)
++		return ret;
++
++	/* Only the interface that declares the lighting report drives the light. */
++	if (!hdev->report_enum[HID_FEATURE_REPORT].report_id_hash[MYSTICLIGHT_REPORT_ID])
++		return hid_hw_start(hdev, HID_CONNECT_DEFAULT);
++
++	ml = devm_kzalloc(&hdev->dev, sizeof(*ml), GFP_KERNEL);
++	if (!ml)
++		return -ENOMEM;
++
++	ml->buf = devm_kzalloc(&hdev->dev, MYSTICLIGHT_REPORT_SIZE, GFP_KERNEL);
++	if (!ml->buf)
++		return -ENOMEM;
++
++	ret = devm_mutex_init(&hdev->dev, &ml->lock);
++	if (ret)
++		return ret;
++
++	ml->hdev = hdev;
++	ml->led.name = "msi::kbd_backlight";
++	ml->led.max_brightness = ARRAY_SIZE(mysticlight_levels) - 1;
++	ml->led.brightness = ml->led.max_brightness;
++	ml->led.brightness_set_blocking = mysticlight_brightness_set;
++	ml->led.flags = LED_CORE_SUSPENDRESUME | LED_RETAIN_AT_SHUTDOWN;
++
++	ret = hid_hw_start(hdev, HID_CONNECT_DEFAULT);
++	if (ret)
++		return ret;
++
++	/* Nothing can be read back, so set a known level to report. */
++	ret = mysticlight_brightness_set(&ml->led, ml->led.brightness);
++	if (ret)
++		hid_warn(hdev, "failed to set the keyboard light, its level is unknown: %d\n", ret);
++
++	ret = led_classdev_register(&hdev->dev, &ml->led);
++	if (ret) {
++		hid_hw_stop(hdev);
++		return ret;
++	}
++
++	hid_set_drvdata(hdev, ml);
++	return 0;
++}
++
++static void mysticlight_remove(struct hid_device *hdev)
++{
++	struct mysticlight *ml = hid_get_drvdata(hdev);
++
++	if (ml)
++		led_classdev_unregister(&ml->led);
++
++	hid_hw_stop(hdev);
++}
++
++static const struct hid_device_id mysticlight_devices[] = {
++	{ HID_USB_DEVICE(USB_VENDOR_ID_MICRO_STAR,
++			 USB_DEVICE_ID_MSI_MYSTICLIGHT_MS1609) },
++	{ }
++};
++MODULE_DEVICE_TABLE(hid, mysticlight_devices);
++
++static struct hid_driver mysticlight_driver = {
++	.name = "msi-mysticlight",
++	.id_table = mysticlight_devices,
++	.probe = mysticlight_probe,
++	.remove = mysticlight_remove,
++};
++module_hid_driver(mysticlight_driver);
++
++MODULE_DESCRIPTION("MSI MysticLight MS-1609 keyboard backlight");
++MODULE_LICENSE("GPL");
