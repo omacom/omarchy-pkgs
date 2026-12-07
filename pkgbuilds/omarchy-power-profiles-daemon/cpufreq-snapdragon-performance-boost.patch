@@ -1,0 +1,330 @@
+From: fidecastro <18445184+fidecastro@users.noreply.github.com>
+Subject: [PATCH] cpufreq: turn boost on in performance on Snapdragon X
+
+Snapdragon X lists a boost frequency on its performance clusters (4.01
+GHz above 3.42 GHz on an X1E-80-100) and starts with the boost switch
+off. The caps method left the switch alone, so no profile used that
+step. Turn boost on in performance and off in balanced and power-saver,
+for scmi and qcom-cpufreq-hw, when a policy lists boost frequencies and
+the switch can be written. The governor stays schedutil. A failed write
+is reported and does not fail the profile change.
+
+schedutil only asks for the boost frequency on kernels with the
+"sched/cpufreq: fix schedutil's boost frequency handling" series
+(linux-omarchy 7.3.6-40).
+---
+diff --git i/src/ppd-driver-cpufreq.c w/src/ppd-driver-cpufreq.c
+index b465455..00232e4 100644
+--- i/src/ppd-driver-cpufreq.c
++++ w/src/ppd-driver-cpufreq.c
+@@ -22,9 +22,9 @@
+  *   of the policy's highest non-boost frequency, the way Windows' processor
+  *   power management caps maximum performance per power mode. Used where
+  *   boost is off by default or absent, so it can't tell the profiles apart.
+- *   The boost switch is left alone: balanced and performance, which are
+- *   uncapped, allow the boost frequencies, so whether they are used stays up
+- *   to the switch.
++ *   Balanced and performance, which are uncapped, allow the boost
++ *   frequencies. The boost switch is left alone, except on Snapdragon X,
++ *   below.
+  *
+  *   Snapdragon X stays on schedutil in every profile. schedutil raises the
+  *   frequency only as a task's tracked utilisation grows, over tens of
+@@ -38,7 +38,16 @@
+  *   least at the floor only while such a task is runnable: Speedometer 3.1
+  *   scored 42 in balanced with a 75% floor and 45 in performance with a 100%
+  *   floor. A 75% cap in balanced cost 6 of those points, so balanced is
+- *   uncapped too, and only the floor sets it apart from performance.
++ *   uncapped too.
++ *
++ *   Snapdragon X lists a boost frequency on its performance clusters, 4.01
++ *   GHz above 3.42 GHz on an X1E-80-100, and starts with boost off, so that
++ *   step was never used. Performance turns the boost switch on there, and
++ *   balanced and power-saver turn it off: on a Surface Laptop 7 a pinned
++ *   SHA-256 run gained 17% with it. schedutil only asks for the boost
++ *   frequency on kernels with the "sched/cpufreq: fix schedutil's boost
++ *   frequency handling" series (linux-omarchy 7.3.6-40 and later); without
++ *   it the switch is on but an X1E stays at its non-boost maximum.
+  *
+  * An apple-cpufreq machine whose frequency table has no boost frequencies,
+  * such as the M3 Max, has a boost switch the kernel refuses to turn on, or
+@@ -89,12 +98,13 @@ typedef enum {
+ static const struct {
+   const char *scaling_driver;
+   CpufreqMethod method;
++  gboolean performance_boost; /* with the caps method: boost in performance */
+ } scaling_drivers[] = {
+-  { "apple-cpufreq", CPUFREQ_METHOD_BOOST },
++  { "apple-cpufreq", CPUFREQ_METHOD_BOOST, FALSE },
+   /* Arm SCMI and Qualcomm firmware-managed DVFS, as on the Snapdragon X
+    * series */
+-  { "scmi", CPUFREQ_METHOD_CAPS },
+-  { "qcom-cpufreq-hw", CPUFREQ_METHOD_CAPS },
++  { "scmi", CPUFREQ_METHOD_CAPS, TRUE },
++  { "qcom-cpufreq-hw", CPUFREQ_METHOD_CAPS, TRUE },
+ };
+ 
+ typedef struct {
+@@ -112,7 +122,7 @@ struct _PpdDriverCpufreq
+   PpdProfile activated_profile;
+   CpufreqMethod method;
+   gboolean performance_governor; /* in the performance profile */
+-  char *boost_path;
++  char *boost_path; /* with the caps method: set if performance boosts */
+   GPtrArray *policies; /* of Policy, with the caps method */
+ };
+ 
+@@ -157,6 +167,17 @@ scaling_driver_to_method (const char *scaling_driver)
+   return CPUFREQ_METHOD_NONE;
+ }
+ 
++static gboolean
++scaling_driver_boosts_performance (const char *scaling_driver)
++{
++  for (guint i = 0; i < G_N_ELEMENTS (scaling_drivers); i++) {
++    if (g_str_equal (scaling_drivers[i].scaling_driver, scaling_driver))
++      return scaling_drivers[i].performance_boost;
++  }
++
++  return FALSE;
++}
++
+ static char *
+ read_attr (const char *dir,
+            const char *attr)
+@@ -359,15 +380,9 @@ probe_boost (PpdDriverCpufreq *cpufreq)
+   return cpufreq->boost_path != NULL;
+ }
+ 
+-/* Whether the boost switch has anything to turn on: a policy lists boost
+- * frequencies, or boost is already on. Without boost frequencies the kernel
+- * refuses to turn it on ("Cannot enable BOOST"). */
+ static gboolean
+-boost_can_be_enabled (GPtrArray *policy_dirs)
++lists_boost_frequencies (GPtrArray *policy_dirs)
+ {
+-  g_autofree char *boost_path = NULL;
+-  g_autofree char *boost = NULL;
+-
+   for (guint i = 0; i < policy_dirs->len; i++) {
+     g_autofree guint64 *boost_freqs = NULL;
+     guint n_boost_freqs;
+@@ -378,6 +393,21 @@ boost_can_be_enabled (GPtrArray *policy_dirs)
+       return TRUE;
+   }
+ 
++  return FALSE;
++}
++
++/* Whether the boost switch has anything to turn on: a policy lists boost
++ * frequencies, or boost is already on. Without boost frequencies the kernel
++ * refuses to turn it on ("Cannot enable BOOST"). */
++static gboolean
++boost_can_be_enabled (GPtrArray *policy_dirs)
++{
++  g_autofree char *boost_path = NULL;
++  g_autofree char *boost = NULL;
++
++  if (lists_boost_frequencies (policy_dirs))
++    return TRUE;
++
+   boost_path = ppd_utils_get_sysfs_path (CPUFREQ_POLICY_DIR);
+   boost = read_attr (boost_path, "boost");
+   return g_strcmp0 (boost, "1") == 0;
+@@ -420,6 +450,31 @@ probe_caps (PpdDriverCpufreq *cpufreq,
+   return TRUE;
+ }
+ 
++/* With the caps method the boost switch is only used where the scaling
++ * driver is listed for it, a policy lists boost frequencies and the switch
++ * can be written. Anywhere else it is left alone. */
++static void
++probe_performance_boost (PpdDriverCpufreq *cpufreq,
++                         GPtrArray        *policy_dirs)
++{
++  g_autofree char *driver = NULL;
++
++  if (policy_dirs->len == 0)
++    return;
++
++  driver = read_attr (g_ptr_array_index (policy_dirs, 0), "scaling_driver");
++  if (!driver || !scaling_driver_boosts_performance (driver))
++    return;
++  if (!lists_boost_frequencies (policy_dirs)) {
++    g_debug ("No boost frequencies, leaving the boost switch alone");
++    return;
++  }
++
++  cpufreq->boost_path = find_boost_switch ();
++  if (cpufreq->boost_path)
++    g_debug ("Performance turns boost on");
++}
++
+ static PpdProbeResult
+ ppd_driver_cpufreq_probe (PpdDriver *driver)
+ {
+@@ -444,6 +499,8 @@ ppd_driver_cpufreq_probe (PpdDriver *driver)
+     break;
+   case CPUFREQ_METHOD_CAPS:
+     ret = probe_caps (cpufreq, policy_dirs);
++    if (ret)
++      probe_performance_boost (cpufreq, policy_dirs);
+     break;
+   }
+ 
+@@ -618,6 +675,22 @@ pick_up_new_policies (PpdDriverCpufreq *cpufreq)
+   }
+ }
+ 
++/* A failure is reported but doesn't fail the profile change: the caps are
++ * what tells power-saver apart, and boost only adds to performance. */
++static void
++write_performance_boost (PpdDriverCpufreq *cpufreq,
++                         const char       *value)
++{
++  g_autoptr(GError) error = NULL;
++
++  if (!cpufreq->boost_path)
++    return;
++
++  if (!ppd_utils_write (cpufreq->boost_path, value, &error))
++    g_warning ("Could not write %s to %s: %s", value, cpufreq->boost_path,
++               error ? error->message : "unknown error");
++}
++
+ /* A policy whose CPUs are all offline returns EBUSY; cap the others. Other
+  * failures are reported, and the change only fails if nothing was capped. */
+ static gboolean
+@@ -632,6 +705,10 @@ apply_caps (PpdDriverCpufreq  *cpufreq,
+ 
+   pick_up_new_policies (cpufreq);
+ 
++  /* Before the caps, so that performance lifts them with boost already on */
++  write_performance_boost (cpufreq,
++                           profile == PPD_PROFILE_PERFORMANCE ? "1" : "0");
++
+   percent = profile_to_percent (profile);
+   for (guint i = 0; i < policies->len;) {
+     Policy *policy = g_ptr_array_index (policies, i);
+@@ -781,6 +858,8 @@ ppd_driver_cpufreq_dispose (GObject *object)
+       cpufreq->policies &&
+       cpufreq->activated_profile != PPD_PROFILE_UNSET) {
+     g_debug ("Lifting cpufreq caps");
++    /* Off, as these scaling drivers start */
++    write_performance_boost (cpufreq, "0");
+     for (guint i = 0; i < cpufreq->policies->len; i++) {
+       Policy *policy = g_ptr_array_index (cpufreq->policies, i);
+       g_autoptr(GError) error = NULL;
+diff --git i/tests/integration_test.py w/tests/integration_test.py
+index 8b5d223..e6323b7 100644
+--- i/tests/integration_test.py
++++ w/tests/integration_test.py
+@@ -1919,7 +1919,7 @@ class Tests(dbusmock.DBusTestCase):
+         self.assert_file_eventually_contains(max0, "1920000")
+ 
+     def test_cpufreq_caps_leave_boost_alone(self):
+-        """The caps method never changes the boost switch"""
++        """Without boost frequencies the caps method leaves the boost switch alone"""
+         self.create_cpufreq_policy("policy0", "scmi", self.X1E_FREQS)
+         boost = os.path.join(
+             self.testbed.get_root_dir(), "sys/devices/system/cpu/cpufreq/boost"
+@@ -2006,7 +2006,90 @@ class Tests(dbusmock.DBusTestCase):
+         self.assert_file_eventually_contains(max4, "1920000")
+         self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("performance"))
+         self.assert_file_eventually_contains(max4, "4012800")
++
++    def test_cpufreq_caps_performance_boost(self):
++        """Snapdragon X turns boost on in performance and off elsewhere"""
++        cpufreq_dir = os.path.join(
++            self.testbed.get_root_dir(), "sys/devices/system/cpu/cpufreq/"
++        )
++        for driver in ("scmi", "qcom-cpufreq-hw"):
++            with self.subTest(driver=driver):
++                shutil.rmtree(cpufreq_dir, ignore_errors=True)
++                self.create_cpufreq_policy("policy0", driver, self.X1E_FREQS)
++                max4 = self.create_cpufreq_policy(
++                    "policy4", driver, self.X1E_FREQS, boost_freqs="4012800"
++                )
++                boost = os.path.join(cpufreq_dir, "boost")
++                # Something left boost on: balanced turns it off
++                self.write_file_contents(boost, "1\n")
++
++                self.start_daemon()
++                self.assertEqual(self.get_dbus_property("ActiveProfile"), "balanced")
++                self.assert_file_eventually_contains(boost, "0")
++                self.assert_file_eventually_contains(max4, "4012800")
++
++                self.set_dbus_property(
++                    "ActiveProfile", GLib.Variant.new_string("performance")
++                )
++                self.assert_file_eventually_contains(boost, "1")
++                self.assert_file_eventually_contains(max4, "4012800")
++
++                self.set_dbus_property(
++                    "ActiveProfile", GLib.Variant.new_string("power-saver")
++                )
++                self.assert_file_eventually_contains(boost, "0")
++                self.assert_file_eventually_contains(max4, "1920000")
++
++                self.set_dbus_property(
++                    "ActiveProfile", GLib.Variant.new_string("performance")
++                )
++                self.assert_file_eventually_contains(boost, "1")
++
++                # Stopping leaves boost off, as these scaling drivers start
++                self.stop_daemon(delete_profile=True)
++                self.assertEqual(self.read_file_contents(boost), b"0")
++
++    def test_cpufreq_caps_performance_boost_governor(self):
++        """Boost in performance leaves Snapdragon X on schedutil"""
++        max4 = self.create_cpufreq_policy(
++            "policy4",
++            "scmi",
++            self.X1E_FREQS,
++            boost_freqs="4012800",
++            governors="performance schedutil",
++        )
++        boost = os.path.join(
++            self.testbed.get_root_dir(), "sys/devices/system/cpu/cpufreq/boost"
++        )
++        self.write_file_contents(boost, "0\n")
++
++        self.start_daemon()
++        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("performance"))
++        self.assert_file_eventually_contains(boost, "1")
++        self.assert_file_eventually_contains(
++            self.cpufreq_governor_path(max4), "schedutil\n", keep_checking=100
++        )
++
++    def test_cpufreq_caps_performance_boost_read_only(self):
++        """A boost switch that can't be written leaves the caps working"""
++        max4 = self.create_cpufreq_policy(
++            "policy4", "scmi", self.X1E_FREQS, boost_freqs="4012800"
++        )
++        boost = os.path.join(
++            self.testbed.get_root_dir(), "sys/devices/system/cpu/cpufreq/boost"
++        )
++        self.write_file_contents(boost, "0\n")
++        self.change_immutable(boost, True)
++
++        self.start_daemon()
++        self.assertEqual(self.get_dbus_property("Profiles")[0]["CpuDriver"], "cpufreq")
++        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("performance"))
++        self.assert_file_eventually_contains(max4, "4012800")
++        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
++        self.assert_file_eventually_contains(max4, "1920000")
+         self.assertEqual(self.read_file_contents(boost), b"0\n")
++        self.stop_daemon()
++        self.change_immutable(boost, False)
+ 
+     def test_cpufreq_caps_boost_reveals_max(self):
+         """Without boost frequency lists, performance follows cpuinfo_max_freq"""
+@@ -2121,7 +2204,7 @@ class Tests(dbusmock.DBusTestCase):
+         # Stopping from a capped profile lifts the cap to the boost maximum
+         self.stop_daemon()
+         self.assertEqual(self.read_file_contents(max0), b"4012800")
+-        self.assertEqual(self.read_file_contents(boost), b"0\n")
++        self.assertEqual(self.read_file_contents(boost), b"0")
+ 
+     def test_cpufreq_caps_governor(self):
+         """Snapdragon stays on schedutil in every profile, even when something
