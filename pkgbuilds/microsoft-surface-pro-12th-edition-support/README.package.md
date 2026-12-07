@@ -13,6 +13,7 @@ The ADSP, CDSP and Iris video firmware come from the `microsoft-surface-pro-12th
 - **Firmware the boot firmware starts**: a `qcom-firmware-extract` board list for both `microsoft,surface-pro-12th-edition` and `microsoft,surface-pro-12th-edition-lcd` naming the SOCCP pair (which UEFI starts before Linux) and the two USB4 router images.
 - **USB4 router firmware**: `surface-pro-12th-edition-usb4-firmware` extracts the two verified USB4 host router firmware images from Windows' `QcUsb4Filter8480.sys` into `/usr/lib/firmware/updates/qcom/glymur/surface-pro-12th-edition/`. Both hashes match the images shipped in `SurfacePro12withSnapdragon_Win11_28000_26.091.14453.0.msi`. `/etc/mkinitcpio.conf.d/60-surface-pro-12th-edition-usb4.conf` adds both paths to the initramfs `FILES` array because `thunderbolt_qcom` probes early and its `MODULE_FIRMWARE` entries only name the Surface Laptop 8 paths. Pacman hooks (`80-surface-pro-12th-edition-usb4-retire.hook` and `81-surface-pro-12th-edition-usb4-retire-on-upgrade.hook`) run `surface-pro-12th-edition-usb4-firmware --retire` to remove unchanged copies from `/usr/lib/firmware/updates` once packaged firmware under `/usr/lib/firmware` ships those paths.
 - **Sleep and USB runtime PM**: `s2idle` drop-in (`MemorySleepMode=s2idle`), USB controller/PHY runtime-PM udev rules so the SoC reaches CX power collapse in `s2idle`, and a `systemd-sleep` hook that restarts `iptsd` across suspend.
+- **Wi-Fi PCIe ASPM workaround**: udev rule (`60-surface-pro-12th-edition-ath12k-aspm.rules`) disabling PCIe ASPM L1/L1.1/L1.2 on the WCN7850 (`17cb:1107`) on both `add` and `bind` (because `ath12k_wifi7_pci` re-enables L1 during bind) to prevent sustained downloads from stalling.
 - **Wi-Fi and Bluetooth addresses**: come from the `microsoft-surface-snapdragon-addresses` dependency.
 
 ## Retirement
@@ -20,6 +21,7 @@ The ADSP, CDSP and Iris video firmware come from the `microsoft-surface-pro-12th
 - Board data: drop once `linux-firmware` carries a Surface Pro 12th Edition entry.
 - Topology and UCM: drop once `audioreach-topology` and `alsa-ucm-conf` ship Surface Pro 12th Edition profiles.
 - USB4 router firmware tool: drop once Qualcomm publishes the router firmware in `linux-firmware`.
+- Wi-Fi PCIe ASPM rule: drop once `ath12k` or the PCIe host driver handles WCN7850 L1 substates on Mahua without stalling.
 
 ## Licences
 
