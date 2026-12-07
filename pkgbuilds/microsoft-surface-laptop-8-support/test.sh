@@ -303,7 +303,8 @@ pkgdir="$scratch/pkg"
 mkdir -p "$srcdir/audioreach-topology" "$scratch/licenses"
 for f in GLYMUR-Microsoft-Surface-Laptop-8.conf HiFi.conf WSAInit.conf SpeakerSeq.conf \
   glymur-microsoft-surface-laptop8.json qcom-firmware-extract-provided.list surface-laptop8-usb4-firmware \
-  60-surface-laptop8-usb-runtime-pm.rules 60-surface-laptop8-sleep.conf 99-surface-laptop8.quirks \
+  60-surface-laptop8-usb-runtime-pm.rules 60-surface-laptop8-usb-wakeup.rules 60-surface-laptop8-sleep.conf \
+  99-surface-laptop8.quirks \
   README.package.md LICENSE; do
   cp "$package_dir/$f" "$srcdir/"
 done
@@ -324,6 +325,13 @@ install() {
 }
 (cd "$srcdir" && package) || fail "package() installs the package"
 unset -f install
+
+# The USB-A wakeup rule is installed and touches only the multiport controller.
+rule="$pkgdir/usr/lib/udev/rules.d/60-surface-laptop8-usb-wakeup.rules"
+cmp -s "$rule" "$package_dir/60-surface-laptop8-usb-wakeup.rules" || fail "the USB-A wakeup rule is installed"
+wakeup_rules=$(sed '/^[[:space:]]*#/d; /^[[:space:]]*$/d' "$rule")
+[[ $wakeup_rules == 'ACTION=="add|bind", SUBSYSTEM=="platform", DRIVER=="dwc3-qcom", KERNEL=="a400000.usb", TEST=="power/wakeup", ATTR{power/wakeup}="disabled"' ]] ||
+  fail "the USB-A wakeup rule matches only a400000.usb"
 
 ucm="$pkgdir/usr/share/alsa/ucm2"
 profile=$(readlink -f "$ucm/Qualcomm/surface-laptop8/GLYMUR-Microsoft-Surface-Laptop-8.conf")

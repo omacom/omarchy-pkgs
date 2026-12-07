@@ -1,0 +1,28 @@
+# microsoft-surface-pro-12th-edition-support
+
+Hardware support for the Microsoft Surface Pro 12th Edition (13-inch, Snapdragon X2 Plus `X2P-64-100` / X2 Elite `X2E-78-100`, both OLED `microsoft,surface-pro-12th-edition` and LCD `microsoft,surface-pro-12th-edition-lcd`) that no upstream package carries yet.
+
+The ADSP, CDSP and Iris video firmware come from the `microsoft-surface-pro-12th-edition-firmware` dependency, which installs Microsoft's signed images from Microsoft's driver download into `qcom/glymur/microsoft/surface-pro-12th-edition/`.
+
+## Contents
+
+- **Wi-Fi board data** (`ath12k/WCN7850/hw2.0/board.bin`): the tablet's WCN7850 reports generic identifiers (subsystem `17cb:1107`, board-id 255) that match no record in `linux-firmware`'s `board-2.bin`, so Wi-Fi fails to load board data. The build extracts Qualcomm's reference-design record (`subsystem-device=3378`) unmodified from `linux-firmware-atheros` and verifies its size and SHA-256, the same record used by `microsoft-surface-pro-11-support` and `microsoft-surface-laptop-8-support`.
+- **Audio**
+  - The AudioReach topology (`qcom/glymur/GLYMUR-Microsoft-Surface-Laptop-8-tplg.bin`), built from `GLYMUR-Microsoft-Surface-Laptop-8.m4` against pinned `linux-msm/audioreach-topology` source and verified against the pinned SHA-256 for the shared two-WSA8845-speaker, two-DMIC layout.
+  - ALSA UCM routing for the two speakers and two internal microphones, linked from `conf.d/glymur/` by both the card's DMI long name (`MicrosoftCorporation-SurfacePro13in12thEdSnapdragon-124I00138T000M0000000F0`) and the card model name fallback.
+- **Firmware the boot firmware starts**: a `qcom-firmware-extract` board list for both `microsoft,surface-pro-12th-edition` and `microsoft,surface-pro-12th-edition-lcd` naming the SOCCP pair (which UEFI starts before Linux) and the two USB4 router images.
+- **USB4 router firmware**: `surface-pro-12th-edition-usb4-firmware` extracts the two verified USB4 host router firmware images from Windows' `QcUsb4Filter8480.sys` into `/usr/lib/firmware/updates/qcom/glymur/surface-pro-12th-edition/`. Both hashes match the images shipped in `SurfacePro12withSnapdragon_Win11_28000_26.091.14453.0.msi`. `/etc/mkinitcpio.conf.d/60-surface-pro-12th-edition-usb4.conf` adds both paths to the initramfs `FILES` array because `thunderbolt_qcom` probes early and its `MODULE_FIRMWARE` entries only name the Surface Laptop 8 paths. Pacman hooks (`80-surface-pro-12th-edition-usb4-retire.hook` and `81-surface-pro-12th-edition-usb4-retire-on-upgrade.hook`) run `surface-pro-12th-edition-usb4-firmware --retire` to remove unchanged copies from `/usr/lib/firmware/updates` once packaged firmware under `/usr/lib/firmware` ships those paths.
+- **Sleep and USB runtime PM**: `s2idle` drop-in (`MemorySleepMode=s2idle`), USB controller/PHY runtime-PM udev rules so the SoC reaches CX power collapse in `s2idle`, and a `systemd-sleep` hook that restarts `iptsd` across suspend.
+- **Wi-Fi and Bluetooth addresses**: come from the `microsoft-surface-snapdragon-addresses` dependency.
+
+## Retirement
+
+- Board data: drop once `linux-firmware` carries a Surface Pro 12th Edition entry.
+- Topology and UCM: drop once `audioreach-topology` and `alsa-ucm-conf` ship Surface Pro 12th Edition profiles.
+- USB4 router firmware tool: drop once Qualcomm publishes the router firmware in `linux-firmware`.
+
+## Licences
+
+- Packaging and configuration: MIT. `extract-ath12k-board.py` is Brandon Williams' (MIT), from `microsoft-surface-pro-11-support`.
+- Topology source and UCM files: BSD-3-Clause, from `audioreach-topology` and `alsa-ucm-conf`.
+- Board data: Qualcomm Atheros' `linux-firmware` licence.

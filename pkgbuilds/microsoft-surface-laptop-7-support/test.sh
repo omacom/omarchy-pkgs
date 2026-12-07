@@ -114,6 +114,34 @@ relay="$package_dir/v4l2-relayd-surface-laptop-7.conf"
 )
 grep -q 'card_label="Front Camera"' "$package_dir/surface-laptop-7-camera-modprobe.conf" ||
   fail "the loopback device is the one the relay fills"
+# The loopback device, when the module did not create it.
+loopback="$package_dir/surface-laptop-7-camera-loopback"
+sh -n "$loopback" || fail "the loopback helper has valid syntax"
+grep -qx 'ExecStartPre=+/usr/lib/microsoft-surface-laptop-7-support/surface-laptop-7-camera-loopback' "$dropin" ||
+  fail "the relay asks for its loopback device before it starts, outside its sandbox"
+grep -qx 'DeviceAllow=/dev/v4l2loopback rw' "$dropin" || fail "the relay's device list lets the helper reach the module's control device"
+mkdir -p "$scratch/loop/sys/video40" "$scratch/loop/sys/video50" "$scratch/loop/dev"
+cat >"$scratch/loop/ctl" <<'EOF_CTL'
+#!/bin/sh
+printf '%s\n' "$*" >>"$(dirname "$0")/calls"
+EOF_CTL
+chmod +x "$scratch/loop/ctl"
+run_loopback() {
+  SL7_CAMERA_LOOPBACK_SYSFS="$scratch/loop/sys" SL7_CAMERA_LOOPBACK_DEV="$scratch/loop/dev" \
+    SL7_CAMERA_LOOPBACK_CTL="$scratch/loop/ctl" sh "$loopback"
+}
+echo 'Someone Else' >"$scratch/loop/sys/video40/name"
+echo 'Front Camera' >"$scratch/loop/sys/video50/name"
+run_loopback
+[[ ! -e $scratch/loop/calls ]] || fail "the loopback helper leaves an existing Front Camera alone"
+rm "$scratch/loop/sys/video50/name"
+run_loopback
+[[ $(<"$scratch/loop/calls") == 'add -n Front Camera -x 1 -b 4 50' ]] ||
+  fail "the loopback helper adds Front Camera as video50 when another module user left it out"
+: >"$scratch/loop/calls"; : >"$scratch/loop/dev/video50"
+run_loopback
+[[ $(<"$scratch/loop/calls") == 'add -n Front Camera -x 1 -b 4' ]] ||
+  fail "the loopback helper takes a free number when video50 belongs to something else"
 grep -q 'blackLevel: 4096' "$package_dir/ov02c10.yaml" || fail "the tuning gives the sensor's black level"
 
 cameras="$package_dir/50-surface-laptop-7-cameras.conf"

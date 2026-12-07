@@ -612,6 +612,7 @@ build_package() {
       # pacman installs the owners a package records, so a package with a
       # file a local user would own never leaves the build.
       check_package_owners "$pkg_file" || return 1
+      check_any_package_elfs "$pkg_file" || return 1
 
       cp "$pkg_file" "$BUILD_OUTPUT_DIR/" || return 1
       new_pkgs+=("$pkg_file")
