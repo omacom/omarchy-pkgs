@@ -38,6 +38,13 @@ const PACKAGES = 'pkgbuilds/';
 const MERGE_BY_HAND = new Set(['emirb']);
 const TESTS = 'tests/';
 const OWNERS = 'release/owners.json';
+// EFI-signed kernel and bootloader recipes require a non-author maintainer
+// approval on the merged PR head before the EFI signing service will sign them.
+const EFI_PACKAGES = new Set([
+  'linux-omarchy',
+  'linux-omarchy-efi-signed',
+  'systemd-boot-omarchy-signed',
+]);
 
 // Whether two texts of release/owners.json have the same version and the
 // same approvals. Anything that does not parse does not qualify.
@@ -82,6 +89,17 @@ function decide({ pr, files, vouchStatus, repository, owners }) {
   if (!files.length) return { enable: false, reason: 'PR changes no files' };
   if (typeof pr.changed_files === 'number' && pr.changed_files > files.length) {
     return { enable: false, reason: `PR changes ${pr.changed_files} files and the API listed ${files.length}` };
+  }
+  const efi = files.filter(file => {
+    for (const name of [file.filename, file.previous_filename]) {
+      if (name && name.startsWith(PACKAGES) && EFI_PACKAGES.has(name.slice(PACKAGES.length).split('/')[0])) {
+        return true;
+      }
+    }
+    return false;
+  });
+  if (efi.length) {
+    return { enable: false, reason: 'EFI-signed kernel and bootloader recipes require maintainer approval before merge' };
   }
   const outside = files.filter(file => !packageChange(file, owners));
   if (outside.length) {
