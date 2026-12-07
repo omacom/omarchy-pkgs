@@ -1,4 +1,4 @@
-From 0262590db9b9ded9d0ba35e1fdbb184e11c882ad Mon Sep 17 00:00:00 2001
+From 85ada1bd5ffc8353ca0ae5e83636ce2f673d6a87 Mon Sep 17 00:00:00 2001
 From: Allan Clempe <allan.clempe@gmail.com>
 Date: Thu, 26 Nov 2026 18:00:00 +1000
 Subject: [PATCH] linux-user: pass Linux AIO through to the host
@@ -38,8 +38,9 @@ write-protected because it holds translated code, which the host
 kernel could not otherwise write into.  The page can be protected
 again before the read runs, so a read that completes with EFAULT into
 buffers that are valid guest memory is unprotected and redone with
-preadv2() when its event is collected (at the current position for a
-pipe or socket).  Each read holds its own reference to its file, a
+preadv2() when its event is collected (at no offset with RWF_NOWAIT for a
+non-seekable stream, so a drained pipe or socket never blocks
+io_getevents).  Each read holds its own reference to its file, a
 duplicate descriptor that its copy is submitted with, so the retry
 reads the file that was submitted even if the guest has closed the
 descriptor or opened another file under its number since.
@@ -61,16 +62,21 @@ concurrent io_submit and io_destroy on the same context.  SQL Server
 2022 starts and passes a write workload, a backup and restore with
 checksums, and DBCC CHECKDB.
 
+Fork handling locks aio_lock across fork(); the child reinitializes
+aio_lock and aio_cond, closes and frees the parent's request table, and
+clears the active io_getevents list so a forked child never deadlocks or
+inherits stale parent requests.
+
 Signed-off-by: Allan Clempe <allan.clempe@gmail.com>
 ---
- linux-user/syscall.c | 487 +++++++++++++++++++++++++++++++++++++++++++
- 1 file changed, 487 insertions(+)
+ linux-user/syscall.c | 539 +++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 539 insertions(+)
 
 diff --git a/linux-user/syscall.c b/linux-user/syscall.c
-index 9f45450..4074a28 100644
+index 9f45450..efd9adf 100644
 --- a/linux-user/syscall.c
 +++ b/linux-user/syscall.c
-@@ -691,6 +691,264 @@ static type safe_##name(type1 arg1, type2 arg2, type3 arg3, type4 arg4, \
+@@ -691,6 +691,310 @@ static type safe_##name(type1 arg1, type2 arg2, type3 arg3, type4 arg4, \
  }
  
  safe_syscall3(ssize_t, read, int, fd, void *, buff, size_t, count)
@@ -260,6 +266,7 @@ index 9f45450..4074a28 100644
 +    for (tries = 0; ev->res == -EFAULT && req->fd >= 0 && tries < 3;
 +         tries++) {
 +        struct iovec one, *iov;
++        struct stat st;
 +        int count;
 +        ssize_t r;
 +
@@ -275,11 +282,22 @@ index 9f45450..4074a28 100644
 +            iov = req->iov;
 +            count = req->cb.aio_nbytes;
 +        }
-+        r = preadv2(req->fd, iov, count, req->cb.aio_offset,
-+                    req->cb.aio_rw_flags);
-+        if (r < 0 && errno == ESPIPE) {
-+            /* A pipe or socket, which AIO reads at no offset. */
-+            r = preadv2(req->fd, iov, count, -1, req->cb.aio_rw_flags);
++        if (req->cb.aio_offset >= 0 && fstat(req->fd, &st) == 0 &&
++            (S_ISREG(st.st_mode) || S_ISBLK(st.st_mode))) {
++            r = preadv2(req->fd, iov, count, req->cb.aio_offset,
++                        req->cb.aio_rw_flags);
++        } else {
++            /*
++             * Non-seekable fds (pipes, sockets, etc.) ignore aio_offset.
++             * Retry with RWF_NOWAIT so a drained stream never blocks
++             * io_getevents().
++             */
++            r = preadv2(req->fd, iov, count, -1,
++                        req->cb.aio_rw_flags | RWF_NOWAIT);
++            if (r < 0 && errno == EOPNOTSUPP &&
++                !(req->cb.aio_rw_flags & RWF_NOWAIT)) {
++                break;
++            }
 +        }
 +        ev->res = r < 0 ? -errno : r;
 +    }
@@ -331,11 +349,62 @@ index 9f45450..4074a28 100644
 +    aio_request_unref(req);
 +    return TRUE;
 +}
++
++static void aio_fork_start(void)
++{
++    g_mutex_lock(&aio_lock);
++}
++
++static void aio_fork_end(bool child)
++{
++    if (child) {
++        g_mutex_init(&aio_lock);
++        g_cond_init(&aio_cond);
++        if (aio_requests) {
++            GHashTableIter iter;
++            gpointer key;
++
++            g_hash_table_iter_init(&iter, aio_requests);
++            while (g_hash_table_iter_next(&iter, &key, NULL)) {
++                AioRequest *req = key;
++
++                if (req->fd >= 0) {
++                    close(req->fd);
++                }
++                g_free(req->iov);
++                g_free(req);
++            }
++            g_hash_table_destroy(aio_requests);
++            aio_requests = NULL;
++        }
++        aio_getevents_active = NULL;
++        aio_seq = 0;
++    } else {
++        g_mutex_unlock(&aio_lock);
++    }
++}
 +#endif
  safe_syscall3(ssize_t, write, int, fd, const void *, buff, size_t, count)
  safe_syscall4(int, openat, int, dirfd, const char *, pathname, \
                int, flags, mode_t, mode)
-@@ -13976,6 +14234,235 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
+@@ -6965,10 +7269,16 @@ static void *clone_func(void *arg)
+ void clone_fork_start(void)
+ {
+     pthread_mutex_lock(&clone_lock);
++#ifdef QEMU_LINUX_AIO_PASSTHROUGH
++    aio_fork_start();
++#endif
+ }
+ 
+ void clone_fork_end(bool child)
+ {
++#ifdef QEMU_LINUX_AIO_PASSTHROUGH
++    aio_fork_end(child);
++#endif
+     if (child) {
+         pthread_mutex_init(&clone_lock, NULL);
+     } else {
+@@ -13976,6 +14286,235 @@ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
          return get_errno(epoll_ctl(arg1, arg2, arg3, epp));
      }
  
@@ -572,5 +641,5 @@ index 9f45450..4074a28 100644
      case TARGET_NR_epoll_wait:
  #endif
 -- 
-2.56.0
+2.56.1
 
