@@ -504,6 +504,21 @@ itself is kept as an artifact of the run for 90 days: `gh run download <run-id> 
 One package without a usable build stops the run before any channel is
 written, for every package in that merge.
 
+`publish-retry.yml` reruns a push's failed publish jobs after five minutes
+and again after an hour, long enough for a dependency's own retry to land
+first, and posts to Basecamp when it stops short. A rerun replays the old
+checkout, so the publish job, under its lock, refuses one whose recipes master
+has changed since, by hand or not: once newer merges changed all of them they
+publish them themselves, and once they changed some, the post names the rest.
+A cancelled run is not retried, nor one whose workflow predates that refusal. After a post, read the failure and republish
+with a dispatch, or for an EFI package rerun the push as above while master
+still holds its recipes, or bump `pkgrel`.
+
+Retrying leaves some gaps. A partial rerun can copy a newer build of the same
+version into a channel edge already took an older one into. A pin check covers
+only the packages a run adds, so publishing a dependency alone can still leave
+an older package that pins it unsatisfied.
+
 Find the run and read the failure:
 
 ```bash
@@ -512,7 +527,10 @@ gh run view <run-id> -R omacom/omarchy-pkgs                # Which job failed
 gh run view <run-id> -R omacom/omarchy-pkgs --log-failed   # Its log
 ```
 
-Then act on which job failed:
+Then act on which job failed. A rerun replays the workflow and checkout of that
+commit: one whose workflow refuses recipes master has changed since is safe, but
+for an older run, rerun only while master still holds every recipe it planned.
+
 
 | Failed job | Log says | Do |
 |---|---|---|
@@ -708,6 +726,16 @@ Both can also be run from the Actions tab. Read
   merge from publishing.
 - **Don't cancel a publish run.** If one is cancelled, republish its packages
   with a dispatch.
+- **A pin needs its dependency in the channel.** A package that depends on
+  a version of a package the channel serves under that exact name, such as
+  the kernels' `nvidia-utils=$_nvidiaver`, publishes only when the channel
+  serves a matching version after that run, and a promotion holds its base
+  back, with the reason, until what it pins moves too. pacman would
+  otherwise take Arch's build, which may lack what ours carries: on
+  6 December 2026 N1X laptops lost their desktop to Arch Linux ARM's
+  `nvidia-utils`. Ship both in one merge. Only the packages a run adds are
+  checked, so publishing the dependency alone can still leave an older
+  package that pins it unsatisfied.
 - **Check after a manual publish.** Confirm the package and version are in
   the channel database for each architecture it ships to.
 - **No network for keys in a build.** Source signatures verify against the
