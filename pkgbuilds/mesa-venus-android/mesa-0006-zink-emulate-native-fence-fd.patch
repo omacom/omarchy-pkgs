@@ -1,6 +1,6 @@
 
---- a/src/gallium/drivers/zink/zink_context.c	2026-12-07 10:22:22.568288422 +0100
-+++ b/src/gallium/drivers/zink/zink_context.c	2026-12-07 10:22:22.579291500 +0100
+--- a/src/gallium/drivers/zink/zink_context.c	2026-12-07 10:29:22.831896349 +0100
++++ b/src/gallium/drivers/zink/zink_context.c	2026-12-07 10:29:22.842753068 +0100
 @@ -4601,24 +4601,26 @@
  
     if (flags & PIPE_FLUSH_FENCE_FD) {
@@ -55,23 +55,97 @@
        if (bs) {
           /* store the count from before this batch's submit so that
 
---- a/src/gallium/drivers/zink/zink_fence.c	2026-12-07 10:22:22.564528355 +0100
-+++ b/src/gallium/drivers/zink/zink_fence.c	2026-12-07 10:22:44.842637401 +0100
-@@ -36,6 +36,9 @@
+--- a/src/gallium/drivers/zink/zink_fence.c	2026-12-07 10:29:22.458802158 +0100
++++ b/src/gallium/drivers/zink/zink_fence.c	2026-12-07 10:29:22.842874181 +0100
+@@ -36,6 +36,11 @@
  #ifdef _WIN32
  #include <windows.h>
  #include <vulkan/vulkan_win32.h>
 +#else
 +#include <errno.h>
++#include <limits.h>
 +#include <poll.h>
++#include <unistd.h>
  #endif
  
  static void
-@@ -245,6 +248,12 @@
+@@ -51,6 +56,10 @@
+    tc_unflushed_batch_token_reference(&mfence->tc_token, NULL);
+    if (mfence->sem)
+       VKSCR(DestroySemaphore)(screen->dev, mfence->sem, NULL);
++#ifndef _WIN32
++   if (mfence->sync_fd >= 0)
++      close(mfence->sync_fd);
++#endif
+    FREE(mfence);
+ }
+ 
+@@ -62,6 +71,7 @@
+       return NULL;
+    pipe_reference_init(&mfence->reference, 1);
+    util_queue_fence_init(&mfence->ready);
++   mfence->sync_fd = -1;
+    return mfence;
+ }
+ 
+@@ -153,6 +163,40 @@
+ }
+ 
+ static bool
++zink_sync_fd_wait(int fd, uint64_t timeout_ns)
++{
++#ifndef _WIN32
++   struct pollfd pfd = { .fd = fd, .events = POLLIN };
++   int ret;
++   if (timeout_ns == 0)
++      return poll(&pfd, 1, 0) > 0;
++   if (timeout_ns == OS_TIMEOUT_INFINITE) {
++      do {
++         ret = poll(&pfd, 1, -1);
++      } while (ret < 0 && errno == EINTR);
++      return ret > 0;
++   }
++   int64_t deadline = os_time_get_absolute_timeout(timeout_ns);
++   for (;;) {
++      int64_t now = os_time_get_nano();
++      if (deadline <= now)
++         return poll(&pfd, 1, 0) > 0;
++      uint64_t rem_ms = ((uint64_t)(deadline - now) + 999999ULL) / 1000000ULL;
++      int ms = rem_ms > (uint64_t)INT_MAX ? INT_MAX : (int)rem_ms;
++      ret = poll(&pfd, 1, ms);
++      if (ret > 0)
++         return true;
++      if (ret == 0)
++         return false;
++      if (errno != EINTR)
++         return false;
++   }
++#else
++   return true;
++#endif
++}
++
++static bool
+ zink_fence_finish(struct zink_screen *screen, struct pipe_context *pctx, struct zink_tc_fence *mfence,
+                   uint64_t timeout_ns)
+ {
+@@ -162,6 +206,9 @@
+    if (screen->device_lost)
+       return true;
+ 
++   if (mfence->sync_fd >= 0)
++      return zink_sync_fd_wait(mfence->sync_fd, timeout_ns);
++
+    if (pctx && mfence->deferred_ctx == pctx) {
+       if (mfence->fence == ctx->deferred_fence &&
+           zink_batch_state(mfence->fence)->usage.submit_count == mfence->submit_count) {
+@@ -245,6 +292,14 @@
  
     struct zink_tc_fence *mfence = (struct zink_tc_fence *)pfence;
     util_queue_fence_wait(&mfence->ready);
 +   if (!screen->info.have_KHR_external_semaphore_fd) {
++      if (mfence->sync_fd >= 0)
++         return os_dupfd_cloexec(mfence->sync_fd);
 +      if (screen->signaled_sync_fd < 0)
 +         return -1;
 +      zink_fence_finish(screen, NULL, mfence, OS_TIMEOUT_INFINITE);
@@ -80,19 +154,35 @@
     if (!mfence->sem)
        return -1;
  
-@@ -343,6 +352,20 @@
+@@ -287,6 +342,11 @@
+    struct zink_context *ctx = zink_context(pctx);
+    struct zink_tc_fence *mfence = (struct zink_tc_fence *)pfence;
+ 
++   if (mfence->sync_fd >= 0) {
++      zink_sync_fd_wait(mfence->sync_fd, OS_TIMEOUT_INFINITE);
++      return;
++   }
++
+    if (mfence->deferred_ctx == pctx || !mfence->sem)
+       return;
+ 
+@@ -343,6 +403,24 @@
     assert(fd >= 0);
     *pfence = NULL;
  
 +   if (!screen->info.have_KHR_external_semaphore_fd) {
 +#ifndef _WIN32
 +      if (type == PIPE_FD_TYPE_NATIVE_SYNC) {
-+         struct pollfd pfd = { .fd = fd, .events = POLLIN };
-+         int ret;
-+         do {
-+            ret = poll(&pfd, 1, -1);
-+         } while (ret < 0 && errno == EINTR);
-+         *pfence = (struct pipe_fence_handle *)zink_create_tc_fence();
++         int dup_fd = os_dupfd_cloexec(fd);
++         if (dup_fd < 0)
++            return;
++         struct zink_tc_fence *mfence = zink_create_tc_fence();
++         if (!mfence) {
++            close(dup_fd);
++            return;
++         }
++         mfence->sync_fd = dup_fd;
++         *pfence = (struct pipe_fence_handle *)mfence;
 +      }
 +#endif
 +      return;
@@ -102,8 +192,8 @@
     if (!mfence)
        return;
 
---- a/src/gallium/drivers/zink/zink_screen.c	2026-12-07 10:22:22.567280902 +0100
-+++ b/src/gallium/drivers/zink/zink_screen.c	2026-12-07 10:22:22.578150600 +0100
+--- a/src/gallium/drivers/zink/zink_screen.c	2026-12-07 10:29:22.830806401 +0100
++++ b/src/gallium/drivers/zink/zink_screen.c	2026-12-07 10:29:22.841687063 +0100
 @@ -92,6 +92,11 @@
  #ifdef HAVE_LIBDRM
  #include "drm-uapi/dma-buf.h"
@@ -195,9 +285,17 @@
     zink_init_compute_caps(screen);
     zink_init_screen_caps(screen);
 
---- a/src/gallium/drivers/zink/zink_types.h	2026-12-07 10:22:22.564337996 +0100
-+++ b/src/gallium/drivers/zink/zink_types.h	2026-12-07 10:22:22.577607424 +0100
-@@ -1477,6 +1477,7 @@
+--- a/src/gallium/drivers/zink/zink_types.h	2026-12-07 10:29:21.720441656 +0100
++++ b/src/gallium/drivers/zink/zink_types.h	2026-12-07 10:29:22.841248194 +0100
+@@ -296,6 +296,7 @@
+    struct zink_fence *fence;
+    /* for use with semaphore/imported fences */
+    VkSemaphore sem;
++   int sync_fd;
+ };
+ 
+ /* a fence is actually a zink_batch_state, but these are split out for logical consistency */
+@@ -1477,6 +1478,7 @@
  
     bool device_lost;
     int drm_fd;
