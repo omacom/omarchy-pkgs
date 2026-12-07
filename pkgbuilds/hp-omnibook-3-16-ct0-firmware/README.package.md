@@ -1,6 +1,6 @@
 # hp-omnibook-3-16-ct0-firmware
 
-Audio DSP, compute DSP, GPU and video firmware for the HP OmniBook 3 16 (16-ct0), from HP's own Windows driver download.
+Audio DSP, compute DSP, GPU, video and Wi-Fi board firmware for the HP OmniBook 3 16 (16-ct0), from HP's own Windows driver download.
 
 The firmware only runs if HP signed it for this board, so linux-firmware cannot carry it until HP submits it. The package holds no firmware itself. Its recipe downloads the driver package below when the package is built, unpacks it without running anything, checks every file against the SHA-256 it was matched to and installs it under the name the device tree asks for, compressed with xz.
 
@@ -12,6 +12,7 @@ The firmware only runs if HP signed it for this board, so linux-firmware cannot 
 
 | File | SHA-256 | From |
 | --- | --- | --- |
+| `ath12k/QCC2072/hw1.0/board.bin` | `3a16fc804de1e6de65d028d3ad97c5e25157fb478ce1708dd1aceb9dc319f9b0` | Qualcomm Driver Pack r02010.1 for the HP OmniBook 3 16-ct0 (boards 8FD0 and 8FD1), `src/Driver/qcwlancol8270/bdwlan_qcc6705_1p0_ncm620_WoS.elf` |
 | `qcom/sc7280/HP/omnibook-3-16-ct0/adspr.jsn` | `e9ba7199626b0c03f2ec02822d744f678ad567fe0625a28fe5f5908b7281e9db` | Qualcomm Driver Pack r02010.1 for the HP OmniBook 3 16-ct0 (boards 8FD0 and 8FD1), `src/Driver/qcsubsys_ext_adsp8270/adspr.jsn` |
 | `qcom/sc7280/HP/omnibook-3-16-ct0/adsps.jsn` | `19b1396b5e2c0d14fb8a4eb8e47181df7f62989f4af519b439cf0ee45a46f76e` | Qualcomm Driver Pack r02010.1 for the HP OmniBook 3 16-ct0 (boards 8FD0 and 8FD1), `src/Driver/qcsubsys_ext_adsp8270/adsps.jsn` |
 | `qcom/sc7280/HP/omnibook-3-16-ct0/adspua.jsn` | `d65dc1aedce2c1131da8ffaed7dcffc05cc9c58da491e0c39acb2ac5b3f4bc1d` | Qualcomm Driver Pack r02010.1 for the HP OmniBook 3 16-ct0 (boards 8FD0 and 8FD1), `src/Driver/qcsubsys_ext_adsp8270/adspua.jsn` |

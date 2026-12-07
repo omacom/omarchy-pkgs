@@ -1,0 +1,391 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Martin Wozenilek <martin@wozenilek.de>
+Date: Fri, 4 Dec 2026 14:47:31 +0100
+Subject: [PATCH] drm/msm/dp: Compress an eDP stream with DSC when it needs it
+
+The Surface Laptop 8 15-inch has an LG LP150UD2-SPA2 panel (EDID LGD
+0x07cc), 3270x2180 at 120 Hz with a 927.82 MHz pixel clock, on four
+lanes of HBR2. At 8 bpc that is 22.3 Gbit/s on a 17.28 Gbit/s link, so
+the driver falls back to 6 bpc. The link trains and the backlight is
+on, but the panel stays black on that stream. The firmware drives the
+panel with DSC: its DisplayPort registers, read before msm loads, show
+8 bpc compressed to 8 bpp in two slices of 1635x20, without FEC.
+
+The DSC support for external DisplayPort sinks leaves the eDP panel on
+its uncompressed path. Use it for an eDP panel too, when the panel
+decodes DSC and its mode fits the link only below 8 bpc. A panel whose
+mode fits at 8 bpc is driven as before.
+
+- Read the DSC capabilities of an eDP panel. It has to decode DSC, not
+  FEC.
+- Read an eDP panel's capabilities when its modes are first checked.
+  They were read at the first enable, after the atomic check had
+  decided about DSC without them, so the first modeset after boot went
+  uncompressed and only a later one (DPMS off and on) used DSC. The
+  check runs right after panel-edp read the EDID, while the panel is
+  still powered. This read is new for every eDP panel on this driver.
+- Drive a compressed eDP stream without FEC, as the firmware does: no
+  FEC_READY, no FEC start and no FEC overhead in the link rate. The
+  flush mode that the FEC setup selected is set on its own.
+- Take the smallest slice count an eDP panel reports, not the count
+  from the pixel-rate table for external sinks. This panel decodes two
+  slices per line only, and the table asks for four or more at 928 MHz,
+  which 3270 pixels cannot be divided into.
+- Use a slice height of 20 lines when the height divides by it and by
+  none of 108, 16 and 12, as 2180 does. It is the firmware's.
+- Compare the compressed bpp with the link rate when a compressed mode
+  is checked against the trained link.
+
+Tested on a Surface Laptop 8 15-inch (SKU 2037) as a module built for
+7.3.6-29: the panel shows a picture from the first modeset, 3270x2180
+at 120 Hz, with no symbol errors. An external 2560x1440 monitor on
+DisplayPort alt mode still works. Not tested: other laptops, and
+suspend.
+
+Signed-off-by: Martin Wozenilek <martin@wozenilek.de>
+---
+ drivers/gpu/drm/msm/dp/dp_ctrl.c    | 48 ++++++++++++++++++++++++-----
+ drivers/gpu/drm/msm/dp/dp_display.c | 48 +++++++++++++++++++++++++++--
+ drivers/gpu/drm/msm/dp/dp_display.h |  1 +
+ drivers/gpu/drm/msm/dp/dp_drm.c     |  3 ++
+ drivers/gpu/drm/msm/dp/dp_panel.c   | 39 ++++++++++++++++++-----
+ drivers/gpu/drm/msm/dp/dp_panel.h   |  3 +-
+ 6 files changed, 122 insertions(+), 20 deletions(-)
+
+diff --git a/drivers/gpu/drm/msm/dp/dp_ctrl.c b/drivers/gpu/drm/msm/dp/dp_ctrl.c
+index 1284ca1..39ed3ac 100644
+--- a/drivers/gpu/drm/msm/dp/dp_ctrl.c
++++ b/drivers/gpu/drm/msm/dp/dp_ctrl.c
+@@ -632,6 +632,27 @@ static int msm_dp_ctrl_fec_start(struct msm_dp_ctrl_private *ctrl)
+ 	return ret;
+ }
+ 
++/* A compressed stream runs with FEC, except on the internal eDP panel. */
++static bool msm_dp_ctrl_stream_uses_fec(const struct msm_dp_panel *panel)
++{
++	return panel->msm_dp_mode.dsc_en && panel->msm_dp_mode.dsc_params.fec_en;
++}
++
++/*
++ * Without FEC, still select the flush mode msm_dp_ctrl_fec_config() sets
++ * with it: the PPS packet goes out with the DPU's peripheral flush.
++ */
++static void msm_dp_ctrl_dsc_flush_config(struct msm_dp_ctrl_private *ctrl)
++{
++	u32 mainlink_ctrl;
++
++	mainlink_ctrl = msm_dp_read_link(ctrl, REG_DP_MAINLINK_CTRL);
++	mainlink_ctrl |= DP_MAINLINK_FLUSH_MODE_SDE_PERIPH_UPDATE |
++			 DP_MAINLINK_FB_BOUNDARY_SEL;
++	msm_dp_write_link(ctrl, REG_DP_MAINLINK_CTRL, mainlink_ctrl);
++	wmb();
++}
++
+ static int msm_dp_ctrl_sink_dsc_enable(struct msm_dp_ctrl_private *ctrl, bool enable)
+ {
+ 	int rc;
+@@ -1480,7 +1501,7 @@ static void msm_dp_ctrl_calc_tu_parameters(struct msm_dp_ctrl_private *ctrl,
+ 	in.async_en = 0;
+ 	if (panel->msm_dp_mode.dsc_en) {
+ 		in.dsc_en = 1;
+-		in.fec_en = 1;
++		in.fec_en = panel->msm_dp_mode.dsc_params.fec_en;
+ 		in.num_of_dsc_slices = panel->msm_dp_mode.dsc_params.slice_per_pkt;
+ 		in.compress_ratio = panel->msm_dp_mode.dsc_params.compress_ratio;
+ 	} else {
+@@ -1786,8 +1807,13 @@ static bool msm_dp_ctrl_link_fits_mode(struct msm_dp_ctrl_private *ctrl,
+ 				       unsigned long pixel_rate)
+ {
+ 	const struct msm_dp_link_info *params = &ctrl->link->link_params;
++	u32 bpp = panel->msm_dp_mode.bpp;
+ 
+-	return (u64)pixel_rate * panel->msm_dp_mode.bpp <=
++	/* a compressed stream carries the target bpp, not the source's */
++	if (panel->msm_dp_mode.dsc_en)
++		bpp = panel->msm_dp_mode.dsc_params.tgt_bpp;
++
++	return (u64)pixel_rate * bpp <=
+ 	       (u64)params->num_lanes * params->rate * 8;
+ }
+ 
+@@ -2067,12 +2093,14 @@ static int msm_dp_ctrl_link_train(struct msm_dp_ctrl_private *ctrl,
+ 	msm_dp_ctrl_fec_config(ctrl, false);
+ 	/* Leave FEC_CONFIGURATION alone unless DSC uses it or used it last. */
+ 	if (panel->fec_capable &&
+-	    (panel->msm_dp_mode.dsc_en || ctrl->sink_fec_ready)) {
++	    (msm_dp_ctrl_stream_uses_fec(panel) || ctrl->sink_fec_ready)) {
++		bool fec = msm_dp_ctrl_stream_uses_fec(panel);
++
+ 		ret = drm_dp_dpcd_write_byte(ctrl->aux, DP_FEC_CONFIGURATION,
+-					     panel->msm_dp_mode.dsc_en ? DP_FEC_READY : 0);
++					     fec ? DP_FEC_READY : 0);
+ 		if (ret)
+ 			return ret;
+-		ctrl->sink_fec_ready = panel->msm_dp_mode.dsc_en;
++		ctrl->sink_fec_ready = fec;
+ 	}
+ 
+ 	if (drm_dp_max_downspread(dpcd))
+@@ -3303,9 +3331,13 @@ int msm_dp_ctrl_on_stream(struct msm_dp_ctrl *msm_dp_ctrl, struct msm_dp_panel *
+ 
+ 	/* FEC follows link training, then the sink starts decompressing */
+ 	if (panel->msm_dp_mode.dsc_en) {
+-		ret = msm_dp_ctrl_fec_start(ctrl);
+-		if (ret)
+-			return ret;
++		if (msm_dp_ctrl_stream_uses_fec(panel)) {
++			ret = msm_dp_ctrl_fec_start(ctrl);
++			if (ret)
++				return ret;
++		} else {
++			msm_dp_ctrl_dsc_flush_config(ctrl);
++		}
+ 		ret = msm_dp_ctrl_sink_dsc_enable(ctrl, true);
+ 		if (ret) {
+ 			msm_dp_ctrl_fec_config(ctrl, false);
+diff --git a/drivers/gpu/drm/msm/dp/dp_display.c b/drivers/gpu/drm/msm/dp/dp_display.c
+index dd67a2b..b7cf542 100644
+--- a/drivers/gpu/drm/msm/dp/dp_display.c
++++ b/drivers/gpu/drm/msm/dp/dp_display.c
+@@ -1149,7 +1149,7 @@ static bool msm_dp_display_dsc_allowed(const struct msm_dp_display_private *dp,
+ {
+ 	const struct msm_dp *msm_dp_display = &dp->msm_dp_display;
+ 
+-	if (!dp->dsc_supported || msm_dp_display->is_edp || !dp->panel->dsc_capable)
++	if (!dp->dsc_supported || !dp->panel->dsc_capable)
+ 		return false;
+ 
+ 	/* Do not advertise DSC on a tunnel without a verified FEC contract. */
+@@ -1181,7 +1181,7 @@ static enum drm_mode_status msm_dp_display_check_mode(const struct msm_dp_displa
+ 	u32 mode_bpp, link_pclk_khz, intf_pclk_khz = mode->clock;
+ 	u64 link_rate_khz, mode_rate_khz;
+ 	unsigned int min_slices;
+-	bool is_yuv_420, fits;
++	bool is_yuv_420, fits, prefer_dsc;
+ 
+ 	*dsc_en = false;
+ 
+@@ -1218,7 +1218,16 @@ static enum drm_mode_status msm_dp_display_check_mode(const struct msm_dp_displa
+ 	fits = mode_rate_khz <= link_rate_khz &&
+ 	       mode->hdisplay <= DP_MAX_UNCOMPRESSED_WIDTH;
+ 
+-	if (fits)
++	/*
++	 * An eDP mode that only fits the link below 8 bpc is compressed
++	 * instead when the panel decodes DSC: the Surface Laptop 8 15" panel
++	 * stays black on a 6 bpc stream and the firmware drives it with DSC.
++	 */
++	prefer_dsc = fits && msm_dp_display->is_edp &&
++		     mode_bpp < MSM_DP_DSC_SRC_BPP &&
++		     msm_dp_display_dsc_allowed(dp, mode);
++
++	if (fits && !prefer_dsc)
+ 		return MODE_OK;
+ 
+ 	if (!msm_dp_display_dsc_allowed(dp, mode))
+@@ -1246,6 +1255,39 @@ static enum drm_mode_status msm_dp_display_check_mode(const struct msm_dp_displa
+ 	return MODE_OK;
+ }
+ 
++/**
++ * msm_dp_display_edp_read_caps_early - read the eDP sink caps before the first modeset
++ * @msm_dp_display: the DP display
++ *
++ * The eDP sink caps are otherwise read at the first enable, after the first
++ * atomic check has decided about DSC: with no caps that check picks the
++ * uncompressed path, and the modeset after the boot stays on it. Called from
++ * the eDP bridge's mode_valid, which runs right after the panel driver read
++ * the EDID, so the panel is still powered. A failed read is tried again at
++ * the next mode check, and the first enable reads the caps in any case.
++ */
++void msm_dp_display_edp_read_caps_early(struct msm_dp *msm_dp_display)
++{
++	struct msm_dp_display_private *dp;
++
++	if (!msm_dp_display->is_edp)
++		return;
++
++	dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
++
++	guard(mutex)(&dp->plugged_lock);
++
++	/* read already, here or at an enable */
++	if (msm_dp_display->power_on || dp->panel->dpcd[DP_DPCD_REV])
++		return;
++
++	if (msm_dp_panel_read_link_caps(dp->panel, msm_dp_display->connector))
++		memset(dp->panel->dpcd, 0, sizeof(dp->panel->dpcd));
++
++	drm_dbg_dp(dp->drm_dev, "early eDP caps: rev 0x%02x dsc_capable=%d\n",
++		   dp->panel->dpcd[DP_DPCD_REV], dp->panel->dsc_capable);
++}
++
+ /**
+  * msm_dp_display_mode_valid - callback to determine if specified mode is valid
+  * @dp: Pointer to dp display structure
+diff --git a/drivers/gpu/drm/msm/dp/dp_display.h b/drivers/gpu/drm/msm/dp/dp_display.h
+index 83117e7..86176ee 100644
+--- a/drivers/gpu/drm/msm/dp/dp_display.h
++++ b/drivers/gpu/drm/msm/dp/dp_display.h
+@@ -42,5 +42,6 @@ void msm_dp_display_atomic_enable(struct msm_dp *dp_display,
+ enum drm_mode_status msm_dp_display_mode_valid(struct msm_dp *dp,
+ 					       const struct drm_display_info *info,
+ 					       const struct drm_display_mode *mode);
++void msm_dp_display_edp_read_caps_early(struct msm_dp *msm_dp_display);
+ 
+ #endif /* _DP_DISPLAY_H_ */
+diff --git a/drivers/gpu/drm/msm/dp/dp_drm.c b/drivers/gpu/drm/msm/dp/dp_drm.c
+index 4fe3e3a..dbb7288 100644
+--- a/drivers/gpu/drm/msm/dp/dp_drm.c
++++ b/drivers/gpu/drm/msm/dp/dp_drm.c
+@@ -254,6 +254,9 @@ static enum drm_mode_status msm_edp_bridge_mode_valid(struct drm_bridge *bridge,
+ 		return -EINVAL;
+ 	}
+ 
++	/* sink caps for the DSC decision of the first modeset */
++	msm_dp_display_edp_read_caps_early(dp);
++
+ 	if (msm_dp_wide_bus_available(dp))
+ 		mode_pclk_khz /= 2;
+ 
+diff --git a/drivers/gpu/drm/msm/dp/dp_panel.c b/drivers/gpu/drm/msm/dp/dp_panel.c
+index 2bcd395..35d1d63 100644
+--- a/drivers/gpu/drm/msm/dp/dp_panel.c
++++ b/drivers/gpu/drm/msm/dp/dp_panel.c
+@@ -20,6 +20,12 @@
+ 
+ #define DP_INTF_CONFIG_DATABUS_WIDEN     BIT(4)
+ 
++static bool msm_dp_panel_is_edp(const struct msm_dp_panel *msm_dp_panel)
++{
++	return msm_dp_panel->connector &&
++	       msm_dp_panel->connector->connector_type == DRM_MODE_CONNECTOR_eDP;
++}
++
+ struct msm_dp_panel_private {
+ 	struct device *dev;
+ 	struct drm_device *drm_dev;
+@@ -88,9 +94,10 @@ static void msm_dp_panel_read_psr_cap(struct msm_dp_panel_private *panel)
+ }
+ 
+ /*
+- * DSC over DisplayPort needs the sink to decode both DSC and FEC. The
+- * capabilities are only read for external sinks; the internal eDP panel
+- * keeps its existing uncompressed path.
++ * DSC over DisplayPort needs an external sink to decode both DSC and FEC.
++ * An eDP panel is driven without FEC, so it only has to decode DSC; it is
++ * compressed only when its mode does not fit the link at 8 bpc, see
++ * msm_dp_display_check_mode().
+  */
+ static void msm_dp_panel_read_dsc_caps(struct msm_dp_panel_private *panel,
+ 				       bool is_edp)
+@@ -103,7 +110,7 @@ static void msm_dp_panel_read_dsc_caps(struct msm_dp_panel_private *panel,
+ 	msm_dp_panel->fec_dpcd = 0;
+ 	memset(msm_dp_panel->dsc_dpcd, 0, sizeof(msm_dp_panel->dsc_dpcd));
+ 
+-	if (is_edp || msm_dp_panel->dpcd[DP_DPCD_REV] < DP_DPCD_REV_14)
++	if (msm_dp_panel->dpcd[DP_DPCD_REV] < DP_DPCD_REV_14)
+ 		return;
+ 
+ 	rc = drm_dp_dpcd_read_byte(panel->aux, DP_FEC_CAPABILITY,
+@@ -122,7 +129,7 @@ static void msm_dp_panel_read_dsc_caps(struct msm_dp_panel_private *panel,
+ 	}
+ 
+ 	msm_dp_panel->fec_capable = drm_dp_sink_supports_fec(msm_dp_panel->fec_dpcd);
+-	msm_dp_panel->dsc_capable = msm_dp_panel->fec_capable &&
++	msm_dp_panel->dsc_capable = (is_edp || msm_dp_panel->fec_capable) &&
+ 		drm_dp_sink_supports_dsc(msm_dp_panel->dsc_dpcd);
+ 
+ 	drm_dbg_dp(panel->drm_dev, "fec_dpcd=0x%02x dsc_dpcd=%*ph\n",
+@@ -660,7 +667,8 @@ static u32 msm_dp_panel_dsc_extra_pclk(u32 line_width, u32 dto_n, u32 dto_d,
+ }
+ 
+ static void msm_dp_panel_dsc_params_calc(const struct drm_dsc_config *dsc,
+-					 struct msm_dp_dsc_params *params)
++					 struct msm_dp_dsc_params *params,
++					 bool is_edp)
+ {
+ 	u32 total_bytes = dsc->slice_chunk_size * dsc->slice_count;
+ 	u32 pclk_per_line;
+@@ -668,6 +676,8 @@ static void msm_dp_panel_dsc_params_calc(const struct drm_dsc_config *dsc,
+ 	params->slice_per_pkt = dsc->slice_count;
+ 	params->bytes_per_pkt = dsc->slice_chunk_size;
+ 	params->eol_byte_num = (3 - total_bytes % 3) % 3;
++	/* the internal panel is driven without FEC */
++	params->fec_en = !is_edp;
+ 	params->tgt_bpp = MSM_DP_DSC_TGT_BPP;
+ 	params->compress_ratio = MSM_DP_DSC_SRC_BPP * 100 / MSM_DP_DSC_TGT_BPP;
+ 	/* 24 bpp source to 8 bpp compressed: one data clock in three */
+@@ -710,6 +720,7 @@ int msm_dp_panel_dsc_prepare(struct msm_dp_panel *msm_dp_panel,
+ 	u32 slices = 0, slice_width = 0;
+ 	int max_throughput, ret, i;
+ 	u8 version, minor;
++	bool is_edp = msm_dp_panel_is_edp(msm_dp_panel);
+ 
+ 	panel = container_of(msm_dp_panel, struct msm_dp_panel_private, msm_dp_panel);
+ 
+@@ -746,6 +757,15 @@ int msm_dp_panel_dsc_prepare(struct msm_dp_panel *msm_dp_panel,
+ 		    ppr <= msm_dp_dsc_slice_tbl[i].max_ppr)
+ 			break;
+ 
++	/*
++	 * The pixel-rate table is for external sinks. An eDP panel reports
++	 * what it decodes (slice counts, slice width, throughput); take the
++	 * smallest slice count that fits. The Surface Laptop 8 15" panel only
++	 * decodes 2 slices per line, at 928 MHz.
++	 */
++	if (is_edp)
++		i = 0;
++
+ 	for (; i < ARRAY_SIZE(msm_dp_dsc_slice_tbl); i++) {
+ 		slices = msm_dp_dsc_slice_tbl[i].num_slices;
+ 
+@@ -785,6 +805,8 @@ int msm_dp_panel_dsc_prepare(struct msm_dp_panel *msm_dp_panel,
+ 		dsc->slice_height = 16;
+ 	else if (dsc->pic_height % 12 == 0)
+ 		dsc->slice_height = 12;
++	else if (dsc->pic_height % 20 == 0)
++		dsc->slice_height = 20;	/* 2180 lines, as the firmware does */
+ 	else
+ 		dsc->slice_height = 15;
+ 
+@@ -818,7 +840,7 @@ int msm_dp_panel_dsc_prepare(struct msm_dp_panel *msm_dp_panel,
+ 		return ret;
+ 	}
+ 
+-	msm_dp_panel_dsc_params_calc(dsc, params);
++	msm_dp_panel_dsc_params_calc(dsc, params, is_edp);
+ 
+ 	drm_dbg_dp(panel->drm_dev,
+ 		   "DSC %dx%d: %u slices of %ux%u, chunk %u, eol %u, dto %u/%u count %u extra %u\n",
+@@ -849,7 +871,8 @@ u64 msm_dp_panel_dsc_link_rate_khz(const struct msm_dp_panel *msm_dp_panel,
+ 
+ 	rate = (u64)mode->clock * params->tgt_bpp;
+ 	rate = div_u64(rate * dwidth_bytes, hor_bytes);
+-	rate = div_u64(rate * 100000, 97582);
++	if (params->fec_en)
++		rate = div_u64(rate * 100000, 97582);
+ 
+ 	return rate;
+ }
+diff --git a/drivers/gpu/drm/msm/dp/dp_panel.h b/drivers/gpu/drm/msm/dp/dp_panel.h
+index 60fb9ae..4932028 100644
+--- a/drivers/gpu/drm/msm/dp/dp_panel.h
++++ b/drivers/gpu/drm/msm/dp/dp_panel.h
+@@ -30,6 +30,7 @@ struct msm_dp_dsc_params {
+ 	u32 extra_width;	/* extra clocks the interface adds to a line */
+ 	u32 tgt_bpp;		/* compressed bits per pixel (integer) */
+ 	u32 compress_ratio;	/* source bpp / target bpp, in percent */
++	bool fec_en;		/* stream runs with forward error correction */
+ };
+ 
+ struct msm_dp_display_mode {
+@@ -54,7 +55,7 @@ struct msm_dp_panel {
+ 	u8 downstream_ports[DP_MAX_DOWNSTREAM_PORTS];
+ 	u8 dsc_dpcd[DP_DSC_RECEIVER_CAP_SIZE];
+ 	u8 fec_dpcd;
+-	/* external sink decodes DSC and FEC, the DP prerequisite for DSC */
++	/* sink decodes DSC; an external sink also has to decode FEC */
+ 	bool dsc_capable;
+ 	bool fec_capable;
+ 
