@@ -5,6 +5,8 @@ set -euo pipefail
 
 share_dir=${OMARCHY_T2_SHARE_DIR:-/usr/share/omarchy-t2-touchid}
 sys_root=${OMARCHY_T2_SYS_ROOT:-/sys}
+dev_root=${OMARCHY_T2_DEV_ROOT:-/dev}
+modprobe_dir=${OMARCHY_T2_MODPROBE_DIR:-/etc/modprobe.d}
 pam_dir=${OMARCHY_T2_PAM_DIR:-/etc/pam.d}
 state_dir=${OMARCHY_T2_STATE_DIR:-/var/lib/t2-touchid}
 backup_dir=${OMARCHY_T2_BACKUP_DIR:-$state_dir/pam-backups}
@@ -31,7 +33,7 @@ Usage: omarchy-t2-touchid-setup [--check] [--this-mac-does-not-run-macos] [--for
 Provision Linux-native Apple T2 Touch ID on a Linux-only Intel T2 Mac.
 
 Options:
-  --check                        Run hardware, applesmc, and macOS-storage checks without changing anything.
+  --check                        Run hardware, boot-state, and macOS-storage checks without changing anything.
   --this-mac-does-not-run-macos  Override Apple-storage detection after explicit confirmation.
   --force-pam                    Allow overwriting customized sudo, polkit-1, or lock PAM files (still backed up).
 EOF
@@ -151,15 +153,37 @@ EOF
   macos_guard_confirmed=1
 }
 
-applesmc_boot_result() {
+macsmc_active() {
+  [[ -c $dev_root/smc ]] &&
+    compgen -G "$sys_root/bus/platform/drivers/macsmc-acpi/APP0001:*" >/dev/null
+}
+
+detect_smc_driver() {
+  if macsmc_active; then
+    echo "macsmc"
+  elif compgen -G "$sys_root/bus/platform/drivers/macsmc-acpi/APP0001:*" >/dev/null; then
+    echo "macsmc (missing /dev/smc)"
+  elif compgen -G "$sys_root/bus/acpi/devices/APP0001:*/t2_sep_boot_state" >/dev/null ||
+    compgen -G "$sys_root/bus/platform/devices/applesmc*" >/dev/null; then
+    echo "applesmc"
+  else
+    echo "none"
+  fi
+}
+
+sep_boot_state_result() {
   local path value
   local -a results=()
   for path in "$sys_root"/bus/acpi/devices/APP0001:*/t2_sep_boot_state \
-    "$sys_root"/bus/platform/devices/applesmc*/t2_sep_boot_state; do
+    "$sys_root"/bus/platform/devices/applesmc*/t2_sep_boot_state \
+    "$sys_root"/module/t2_sep_boot_state/parameters/result; do
     [[ -e $path ]] || continue
-    [[ -r $path ]] || { echo "unavailable"; return 0; }
-    value=$(<"$path")
-    results+=("$value")
+    if [[ -r $path ]]; then
+      value=$(<"$path")
+      results+=("$value")
+    else
+      results+=("unavailable")
+    fi
   done
   if (( ${#results[@]} == 0 )); then
     echo "absent"
@@ -168,6 +192,100 @@ applesmc_boot_result() {
   else
     echo "ambiguous"
   fi
+}
+
+boot_state_modprobe_conf() {
+  if macsmc_active; then
+    printf '%s\n' \
+      'options t2_sep_boot_state publish=1 epoch_major=1 epoch_minor=0' \
+      'softdep t2_sep_transport pre: t2_sep_boot_state'
+  else
+    printf '%s\n' \
+      'options applesmc t2_sep_boot_state=1 t2_sep_epoch_major=1 t2_sep_epoch_minor=0' \
+      'softdep t2_sep_transport pre: applesmc'
+  fi
+}
+
+write_boot_state_modprobe_conf() {
+  local conf target=$modprobe_dir/t2-sep-boot-state.conf
+  conf=$(boot_state_modprobe_conf)
+  install_owned -d -m 0755 "$modprobe_dir"
+  if [[ ! -f $target ]] || [[ $(<"$target") != "$conf" ]]; then
+    printf '%s\n' "$conf" >"$target"
+    chmod 0644 "$target"
+    modprobe_changed=1
+  fi
+}
+
+ensure_sep_boot_state() {
+  local state=$1 allow_active_upgrade=${2:-0}
+  case $state in
+    response-received:1)
+      return 0
+      ;;
+    response-received:3)
+      if (( ! allow_active_upgrade )); then
+        echo "T2 boot policy requested a reboot (response-received:3). Reboot once and rerun." >&2
+        return 3
+      fi
+      return 0
+      ;;
+    commit-uncertain)
+      echo "T2 SEP boot-state transaction outcome is uncertain; reboot before retrying." >&2
+      return 3
+      ;;
+    absent|disabled|ready)
+      if macsmc_active; then
+        # Unload a read-only copy (e.g. probe=1) with rmmod, not modprobe -r.
+        if [[ -d $sys_root/module/t2_sep_boot_state ]]; then
+          if ! rmmod t2_sep_boot_state; then
+            echo "Could not unload existing t2_sep_boot_state module; check dmesg / journalctl -k." >&2
+            return 2
+          fi
+        fi
+        if ! modprobe t2_sep_boot_state publish=1 epoch_major=1 epoch_minor=0; then
+          echo "Could not load t2_sep_boot_state module; check dmesg / journalctl -k." >&2
+          return 2
+        fi
+        state=$(sep_boot_state_result)
+        case $state in
+          response-received:1)
+            write_boot_state_modprobe_conf
+            return 0
+            ;;
+          response-received:3)
+            write_boot_state_modprobe_conf
+            if (( modprobe_changed )); then
+              rebuild_boot_images
+            fi
+            echo "T2 boot policy requested a reboot (response-received:3). Reboot once and rerun." >&2
+            return 3
+            ;;
+          commit-uncertain)
+            echo "T2 SEP boot-state transaction outcome is uncertain; reboot before retrying." >&2
+            return 3
+            ;;
+          *)
+            echo "Unexpected T2 SEP boot-state result after loading t2_sep_boot_state: $state" >&2
+            return 2
+            ;;
+        esac
+      elif [[ $state != ready ]]; then
+        write_boot_state_modprobe_conf
+        depmod -a "$running_kernel"
+        rebuild_boot_images
+        printf '\nNEXT STEP\nReboot once so patched applesmc publishes T2 SEP boot state, then rerun:\n  omarchy-t2-touchid-setup\n\n'
+        return 3
+      else
+        echo "Unexpected T2 SEP boot-state result: $state" >&2
+        return 2
+      fi
+      ;;
+    *)
+      echo "Unexpected T2 SEP boot-state result: $state" >&2
+      return 2
+      ;;
+  esac
 }
 
 detect_t2_interface() {
@@ -322,7 +440,8 @@ fi
 
 if (( check_only )); then
   echo "T2 hardware:     $(has_t2_hardware && echo 'detected' || echo 'not detected')"
-  echo "applesmc state:  $(applesmc_boot_result)"
+  echo "SMC driver:      $(detect_smc_driver)"
+  echo "SEP boot state:  $(sep_boot_state_result)"
   echo "T2 net iface:    $(detect_t2_interface 2>/dev/null || echo 'not detected')"
   findings=$(find_macos_storage)
   if [[ -z $findings ]]; then
@@ -397,46 +516,34 @@ if (( live_transport_matches )) && [[ -f $config_file && ! -L $config_file ]]; t
   done
 fi
 
-boot_state=$(applesmc_boot_result)
-case $boot_state in
-  response-received:1)
-    ;;
-  response-received:3)
-    if (( ! active_installed_upgrade )); then
-      echo "T2 boot policy requested a reboot (response-received:3). Reboot once and rerun." >&2
-      exit 3
-    fi
-    ;;
-  absent|disabled)
-    if ! modinfo -k "$running_kernel" -p applesmc 2>/dev/null | grep -q '^t2_sep_boot_state:'; then
-      echo "Installed applesmc module for $running_kernel lacks t2_sep_boot_state." >&2
-      echo "Update to a linux-t2 kernel with the applesmc T2 SEP boot-state patch, reboot, and rerun." >&2
-      exit 1
-    fi
-    install -d -o root -g root -m 0755 /etc/modprobe.d
-    cat >/etc/modprobe.d/t2-sep-boot-state.conf <<'EOF'
-options applesmc t2_sep_boot_state=1 t2_sep_epoch_major=1 t2_sep_epoch_minor=0
-softdep t2_sep_transport pre: applesmc
-EOF
-    chmod 0644 /etc/modprobe.d/t2-sep-boot-state.conf
-    depmod -a "$running_kernel"
-    rebuild_boot_images
-    printf '\nNEXT STEP\nReboot once so patched applesmc publishes T2 SEP boot state, then rerun:\n  omarchy-t2-touchid-setup\n\n'
-    exit 3
-    ;;
-  *)
-    echo "Unexpected applesmc boot-state result: $boot_state" >&2
-    exit 2
-    ;;
-esac
-
 if [[ -z $installed_srcversion ]]; then
   echo "t2_sep_transport kernel module is missing for $running_kernel." >&2
   echo "Install t2-sep-transport-dkms (and matching kernel headers), then rerun." >&2
   exit 1
 fi
 
-# Validate PAM compatibility and existing config/state before mutating services.
+smc_driver=$(detect_smc_driver)
+if [[ $smc_driver == "macsmc (missing /dev/smc)" ]]; then
+  echo "macsmc-acpi is bound to APP0001, but $dev_root/smc is missing; check kernel macsmc drivers." >&2
+  exit 1
+fi
+
+boot_state=$(sep_boot_state_result)
+if macsmc_active; then
+  if ! modinfo -k "$running_kernel" -n t2_sep_boot_state >/dev/null 2>&1; then
+    echo "t2_sep_boot_state kernel module is missing for $running_kernel." >&2
+    echo "Install t2-sep-boot-state-dkms (and matching kernel headers), then rerun." >&2
+    exit 1
+  fi
+elif [[ $boot_state == absent || $boot_state == disabled ]]; then
+  if ! grep -q '^t2_sep_boot_state:' <<<"$(modinfo -k "$running_kernel" -p applesmc 2>/dev/null || true)"; then
+    echo "No supported T2 SEP boot-state publisher is available for $running_kernel." >&2
+    echo "Use linux-t2 7.3+ with macsmc and t2-sep-boot-state-dkms (or a patched applesmc kernel), reboot, and rerun." >&2
+    exit 1
+  fi
+fi
+
+# Validate PAM compatibility and existing config/state before mutating SMC or services.
 install -d -o root -g root -m 0755 "$(dirname -- "$pam_lock")"
 exec 9>"$pam_lock"
 flock -x 9
@@ -475,6 +582,11 @@ if [[ -e $native_credential ]]; then
 fi
 
 t2_interface=$(detect_t2_interface)
+
+modprobe_changed=0
+boot_state_rc=0
+ensure_sep_boot_state "$boot_state" "$active_installed_upgrade" || boot_state_rc=$?
+(( boot_state_rc == 0 )) || exit "$boot_state_rc"
 
 if [[ ! -f $config_file ]]; then
   install -o root -g root -m 0600 "$share_dir/t2-touchid.conf.example" "$config_file"
@@ -543,20 +655,14 @@ chmod 0644 \
   /etc/systemd/system/t2-native-first-run.service.d/10-authority.conf \
   /etc/systemd/system/t2-touchid-adaptive-sync.service.d/05-account-home.conf
 
-modprobe_changed=0
-install -d -o root -g root -m 0755 /etc/modprobe.d /etc/dbus-1/system.d
+install -d -o root -g root -m 0755 "$modprobe_dir" /etc/dbus-1/system.d
 transport_conf='# observation-only by default; t2-sep-transport-load passes register_ool=1 explicitly'
-boot_state_conf=$'options applesmc t2_sep_boot_state=1 t2_sep_epoch_major=1 t2_sep_epoch_minor=0\nsoftdep t2_sep_transport pre: applesmc'
-if [[ ! -f /etc/modprobe.d/t2-sep-transport.conf ]] || [[ $(</etc/modprobe.d/t2-sep-transport.conf) != "$transport_conf" ]]; then
-  printf '%s\n' "$transport_conf" >/etc/modprobe.d/t2-sep-transport.conf
-  chmod 0644 /etc/modprobe.d/t2-sep-transport.conf
+if [[ ! -f $modprobe_dir/t2-sep-transport.conf ]] || [[ $(<"$modprobe_dir/t2-sep-transport.conf") != "$transport_conf" ]]; then
+  printf '%s\n' "$transport_conf" >"$modprobe_dir/t2-sep-transport.conf"
+  chmod 0644 "$modprobe_dir/t2-sep-transport.conf"
   modprobe_changed=1
 fi
-if [[ ! -f /etc/modprobe.d/t2-sep-boot-state.conf ]] || [[ $(</etc/modprobe.d/t2-sep-boot-state.conf) != "$boot_state_conf" ]]; then
-  printf '%s\n' "$boot_state_conf" >/etc/modprobe.d/t2-sep-boot-state.conf
-  chmod 0644 /etc/modprobe.d/t2-sep-boot-state.conf
-  modprobe_changed=1
-fi
+write_boot_state_modprobe_conf
 if (( modprobe_changed )); then
   rebuild_boot_images
 fi
