@@ -49,6 +49,24 @@ def check_basecamp_curls():
             m = re.search(rf"(?:^|\s){flag}(?:=|\s+)(\d+(?:\.\d+)?)(?=\s|$)", cmd)
             check(m and float(m.group(1)) > 0, f"{name}: curl missing positive {flag}")
 
+def check_artifact_curls():
+    cmds = []
+    for wf in sorted((ROOT / ".github/workflows").glob("*.yml")):
+        for j in ((yaml.safe_load(wf.read_text()) or {}).get("jobs") or {}).values():
+            for s in j.get("steps") or []:
+                text = "\n".join(re.sub(r"(?:^|\s)#.*$", "", l) for l in (s.get("run") or "").splitlines())
+                for line in re.sub(r"\\\n", " ", text).splitlines():
+                    if re.search(r"(?:^|[\s(`])curl(?=\s)", line) and ("/actions/artifacts" in line or "artifact.zip" in line):
+                        cmds.append((wf.name, line))
+    check(len(cmds) >= 4, f"expected >=4 artifact curl commands, found {len(cmds)}")
+    for name, cmd in cmds:
+        check(len(re.findall(r"(?:^|[\s(`])curl(?=\s)", cmd)) == 1, f"{name}: expected 1 curl per line")
+        check(not re.search(r"(?:^|\s)--retry-all-errors(?=\s|$)", cmd), f"{name}: artifact curl must not use --retry-all-errors")
+        m = re.search(r"(?:^|\s)--retry(?:=|\s+)(\d+)(?=\s|$)", cmd)
+        check(m and int(m.group(1)) > 0, f"{name}: artifact curl missing positive integer --retry")
+        m = re.search(r"(?:^|\s)--connect-timeout(?:=|\s+)(\d+(?:\.\d+)?)(?=\s|$)", cmd)
+        check(m and float(m.group(1)) > 0, f"{name}: artifact curl missing positive --connect-timeout")
+
 def check_workflow_argv_boundaries():
     with tempfile.TemporaryDirectory() as td:
         root, repo, log, gh_env = Path(td), Path(td) / "repo", Path(td) / "calls.jsonl", Path(td) / "gh-env"
@@ -211,6 +229,7 @@ def check_local_action_lockfile():
 if __name__ == "__main__":
     check_runner_labels()
     check_basecamp_curls()
+    check_artifact_curls()
     check_rclone_pins()
     check_workflow_argv_boundaries()
     check_local_action_lockfile()

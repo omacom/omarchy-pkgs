@@ -40,6 +40,10 @@ jobs:
       count: ${{ steps.list.outputs.count }}
       rebuild: ${{ steps.list.outputs.rebuild }}
       rebuild_count: ${{ steps.list.outputs.rebuild_count }}
+      efi_targets: ${{ steps.list.outputs.efi_targets }}
+      efi_count: ${{ steps.list.outputs.efi_count }}
+      shadow_rebuild: ${{ steps.list.outputs.shadow_rebuild }}
+      shadow_rebuild_count: ${{ steps.list.outputs.shadow_rebuild_count }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -66,13 +70,20 @@ jobs:
           # any package) goes to the rebuild job, on the runner build-matrix
           # names for it: the one its PR build would have had.
           rebuild=()
+          efi_targets=()
           echo "| package | arch | tree | decision |" >> "$GITHUB_STEP_SUMMARY"
           echo "| --- | --- | --- | --- |" >> "$GITHUB_STEP_SUMMARY"
           while read -r entry; do
             package=$(jq -r .package <<<"$entry"); arch=$(jq -r .arch <<<"$entry")
             hash=$(git rev-parse "HEAD:pkgbuilds/$package")
             label="$package-$arch-$hash"
-            found=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            is_efi=0
+            if [[ ("$package" == "linux-omarchy" && "$arch" == "x86_64") || \
+                  ("$package" == "linux-omarchy-efi-signed" && "$arch" == "aarch64") || \
+                  ("$package" == "systemd-boot-omarchy-signed" && ("$arch" == "x86_64" || "$arch" == "aarch64")) ]]; then
+              is_efi=1
+            fi
+            found=$(curl -fsS --retry 5 --connect-timeout 30 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
               "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts?name=$label&per_page=5" \
               | jq -r '[.artifacts[] | select(.expired|not)] | sort_by(.created_at) | last | select(. != null) | "run \(.workflow_run.id), expires \(.expires_at)"')
             # The plan the publish job makes, made here before a runner is
@@ -84,8 +95,16 @@ jobs:
             [[ -n "$found" ]] || plan=$(bin/build --dry-run --mirror edge --arch "$arch" --package "$package" 2>&1 | grep -E '^==> Plan complete' || true)
             if [[ -n "$found" ]]; then
               decision="reuse the build artifact ($found)"
+              if (( is_efi )) && [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+                efi_targets+=("$(jq -nc --arg p "$package" --arg a "$arch" --arg t "$hash" '{package:$p, arch:$a, tree:$t}')")
+              fi
             elif [[ -n "$plan" && -z "$(sed -E 's/.*would build: *//' <<<"$plan" | tr -d '[:space:]')" ]]; then
               decision="already published at master's version, nothing to build"
+            elif (( is_efi )); then
+              decision="no PR build artifact: EFI targets must come from build-pr.yml"
+              if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+                efi_targets+=("$(jq -nc --arg p "$package" --arg a "$arch" --arg t "$hash" '{package:$p, arch:$a, tree:$t}')")
+              fi
             else
               decision="no build artifact: rebuild on $(jq -r '.runner | fromjson | join(", ")' <<<"$entry")"
               rebuild+=("$entry")
@@ -93,8 +112,65 @@ jobs:
             echo "==> $label: $decision"
             echo "| $package | $arch | ${hash:0:12} | $decision |" >> "$GITHUB_STEP_SUMMARY"
           done < <(jq -c '.include[]' <<<"$matrix")
-          echo "rebuild=$(printf '%s\n' "${rebuild[@]}" | jq -sc '{include: .}')" >> "$GITHUB_OUTPUT"
-          echo "rebuild_count=${#rebuild[@]}" >> "$GITHUB_OUTPUT"
+          rebuild_json=$(printf '%s\n' "${rebuild[@]}" | jq -sc '{include: .}')
+          efi_targets_json=$(printf '%s\n' "${efi_targets[@]}" | jq -sc '.')
+          # Find any package changed since shadow's previous generation that
+          # lacks a signer-valid build artifact (rebased PRs, expired artifacts,
+          # or release-rc final pins) without ever blocking live publishing.
+          # EFI-signed packages are staged by publish (efi_shadow), never rebuilt
+          # unsigned here. Per-arch matrices avoid skipping an aarch64-only
+          # arch=(any) package already published on shadow/edge/x86_64.
+          shadow_rebuild_json='{"include":[]}'
+          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+            if shadow_out=$(
+              set -uo pipefail
+              missing=$(bin/shadow-release missing \
+                --channel edge \
+                --repo-url https://pkgs-shadow.prod.omarchy.org \
+                --repo "$GITHUB_REPOSITORY" \
+                --sha "$GITHUB_SHA" \
+                --run-id "$GITHUB_RUN_ID") || exit 1
+              if [[ -z "$missing" ]]; then
+                echo '{"include":[]}'
+                exit 0
+              fi
+              x86_pkgs=$(awk -F'\t' '$2 == "x86_64" {print $1}' <<<"$missing") || exit 1
+              arm_pkgs=$(awk -F'\t' '$2 == "aarch64" {print $1}' <<<"$missing") || exit 1
+              x86_mat='{"include":[]}'
+              arm_mat='{"include":[]}'
+              if [[ -n "$x86_pkgs" ]]; then
+                x86_mat=$(bin/build-matrix <<<"$x86_pkgs" | jq -c '{include: [.include[] | select(.arch == "x86_64")]}') || exit 1
+              fi
+              if [[ -n "$arm_pkgs" ]]; then
+                arm_mat=$(bin/build-matrix --arch aarch64 <<<"$arm_pkgs") || exit 1
+              fi
+              jq -cn \
+                --argjson x86 "$x86_mat" \
+                --argjson arm "$arm_mat" \
+                --argjson rebuilding "$rebuild_json" \
+                'def efi:
+                   (.package == "linux-omarchy" and .arch == "x86_64") or
+                   (.package == "linux-omarchy-efi-signed" and .arch == "aarch64") or
+                   (.package == "systemd-boot-omarchy-signed" and (.arch == "x86_64" or .arch == "aarch64"));
+                 def covers($pkg; $arch):
+                   any(.[]; .package == $pkg and (.arch == $arch or ((.publish_arches | split(" ")) | index($arch) != null)));
+                 ($x86.include | map(. as $e | select((efi | not) and ($rebuilding.include | covers($e.package; $e.arch) | not)))) as $x |
+                 ($arm.include | map(. as $e | select((efi | not) and ($rebuilding.include | covers($e.package; $e.arch) | not) and ($x | covers($e.package; $e.arch) | not)))) as $a |
+                 {include: ($x + $a)}'
+            ); then
+              shadow_rebuild_json=$shadow_out
+            else
+              echo "::warning::shadow-rebuild discovery failed; skipping shadow rebuilds"
+            fi
+          fi
+          {
+            echo "rebuild=$rebuild_json"
+            echo "rebuild_count=${#rebuild[@]}"
+            echo "efi_targets=$efi_targets_json"
+            echo "efi_count=${#efi_targets[@]}"
+            echo "shadow_rebuild=$shadow_rebuild_json"
+            echo "shadow_rebuild_count=$(jq '.include | length' <<<"$shadow_rebuild_json")"
+          } >> "$GITHUB_OUTPUT"
 
   # "Build it now when there is none". Each entry builds exactly as
   # build-pr.yml builds it (same runner kind, same builder image, same
@@ -127,6 +203,7 @@ jobs:
           CONTAINER_ENGINE: docker
           PACKAGE: ${{ matrix.package }}
           TARGET_ARCH: ${{ matrix.arch }}
+          MATRIX_BUILDER_ARCH: ${{ matrix.builder_arch || matrix.arch }}
         run: |
           set -euo pipefail
           plan=$(bin/build --dry-run --mirror edge --arch "$TARGET_ARCH" --package "$PACKAGE" 2>&1 | grep -E '^==> Plan complete' || true)
@@ -134,6 +211,19 @@ jobs:
             echo "==> $PACKAGE ($TARGET_ARCH): already published at master's version, nothing to build"
             echo "built=false" >> "$GITHUB_OUTPUT"
             exit 0
+          fi
+          # builder-images.yml publishes the tested image for exactly these
+          # build inputs under their key; building it here instead cost every
+          # package job about 130 s. Build only when no image carries the key:
+          # a change to build/ reaches rebuilds before its refresh finishes.
+          # A cross build runs in its builder's image (builder_arch).
+          published="ghcr.io/omacom/omarchy-pkg-builder:$(bin/builder-image key --arch "$MATRIX_BUILDER_ARCH" --mirror edge)"
+          if docker pull --quiet "$published"; then
+            docker tag "$published" "omarchy-pkg-builder:latest-$MATRIX_BUILDER_ARCH-edge"
+            export OMARCHY_SKIP_BUILDER_IMAGE=1
+            echo "==> Builder image: pulled $published"
+          else
+            echo "==> Builder image: none published for this key, building it"
           fi
           bin/build --mirror edge --arch "$TARGET_ARCH" --package "$PACKAGE"
           echo "built=true" >> "$GITHUB_OUTPUT"
@@ -178,6 +268,122 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # Catches shadow edge up when live edge already serves a version (such as
+  # final pins carried by release-rc.yml) and no build artifact exists yet.
+  # Uploads only per-package shadow artifacts, never packages.tar, and never
+  # blocks or affects live publishing.
+  shadow-rebuild:
+    needs: changes
+    if: ${{ github.event_name == 'push' && !cancelled() && needs.changes.outputs.shadow_rebuild_count != '0' }}
+    continue-on-error: true
+    runs-on: ${{ fromJSON(matrix.runner) }}
+    timeout-minutes: 240
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.changes.outputs.shadow_rebuild) }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build ${{ matrix.package }} (${{ matrix.arch }}) for shadow
+        id: build
+        env:
+          CONTAINER_ENGINE: docker
+          PACKAGE: ${{ matrix.package }}
+          TARGET_ARCH: ${{ matrix.arch }}
+          SHADOW_REBUILD_JSON: ${{ needs.changes.outputs.shadow_rebuild }}
+          OMARCHY_PUBLISHED_REPO_URL: https://pkgs-shadow.prod.omarchy.org
+        run: |
+          set -euo pipefail
+          pkgs=("$PACKAGE")
+          if [[ "$PACKAGE" == "omarchy" ]] && jq -e --arg a "$TARGET_ARCH" '.include[] | select(.package == "omarchy-settings" and .arch == $a)' <<<"$SHADOW_REBUILD_JSON" >/dev/null; then
+            pkgs=("omarchy-settings" "omarchy")
+          fi
+          bin/build --mirror edge --arch "$TARGET_ARCH" --package "${pkgs[@]}"
+          stage="$RUNNER_TEMP/shadow-rebuild/$PACKAGE/$TARGET_ARCH"
+          rm -rf "$stage"
+          mkdir -p "$stage"
+          mapfile -t owned_names < <(jq -r --arg d "$PACKAGE" '.dirs[] | select(.dir == $d) | (.names[]?, (.pkgbase + "-debug"))' release/owners.json)
+          for pkg_file in "build-output/edge/$TARGET_ARCH"/*.pkg.tar.zst; do
+            [[ -e "$pkg_file" ]] || continue
+            base=${pkg_file##*/}
+            pname=${base%-*-*-*}
+            for owned in "${owned_names[@]}"; do
+              if [[ "$pname" == "$owned" ]]; then
+                cp -- "$pkg_file" "$stage/"
+                break
+              fi
+            done
+          done
+          if compgen -G "$stage/*.pkg.tar.zst" >/dev/null; then
+            echo "built=true" >> "$GITHUB_OUTPUT"
+            echo "tree=$(git rev-parse "HEAD:pkgbuilds/$PACKAGE")" >> "$GITHUB_OUTPUT"
+          else
+            echo "built=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Upload each shadow package
+        if: steps.build.outputs.built == 'true'
+        uses: $/.github/actions/upload-packages
+        with:
+          dir: ${{ matrix.package }}
+          arch: ${{ matrix.arch }}
+          tree: ${{ steps.build.outputs.tree }}
+          path: ${{ runner.temp }}/shadow-rebuild/${{ matrix.package }}/${{ matrix.arch }}
+
+  # Requests detached Authenticode signatures over the signing tailnet using
+  # single-use GitHub OIDC tokens. Holds no publish secrets, restores no cache,
+  # and parses no package bytes.
+  sign-efi:
+    needs: [changes]
+    if: ${{ github.event_name == 'push' && needs.changes.outputs.efi_count != '0' }}
+    environment: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Join signing tailnet
+        uses: tailscale/github-action@v4.4.0
+        with:
+          oauth-client-id: TQ9AchfCW911CNTRL-kKfcLHEQ7i11CNTRL
+          audience: api.tailscale.com/TQ9AchfCW911CNTRL-kKfcLHEQ7i11CNTRL
+          tags: tag:omarchy-release
+          use-cache: false
+          version: 1.106.3
+          sha256sum: ac5448a454988d2463aca4676ba90a930d4c810169c1fd691c20c046692435e2
+
+      - name: Request EFI Authenticode signatures
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIGNER_URL: http://omarchy-signer.tail18baf5.ts.net/v1/efi
+          EFI_TARGETS: ${{ needs.changes.outputs.efi_targets }}
+        run: |
+          set -euo pipefail
+          bin/efi-sign-pkg sign \
+            --signer-url "$SIGNER_URL" \
+            --repo "$GITHUB_REPOSITORY" \
+            --sha "$GITHUB_SHA" \
+            --targets-json "$EFI_TARGETS" \
+            --out "$RUNNER_TEMP/efi-signatures"
+
+      - name: Upload detached EFI signatures
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: efi-signatures-${{ github.run_id }}
+          path: ${{ runner.temp }}/efi-signatures
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 1
+
   # One job for the whole merge. It collects every artifact for the merged
   # tree (PR builds, or the rebuild job above), then walks each channel and
   # architecture slot exactly once: pull that database, add every package
@@ -190,8 +396,8 @@ jobs:
   # failed rebuild leaves its package without an artifact, and the collect
   # step below records that and stops before any publish.
   publish:
-    needs: [changes, rebuild]
-    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.count != '0' }}
+    needs: [changes, rebuild, sign-efi]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.count != '0' && (needs.sign-efi.result == 'success' || needs.sign-efi.result == 'skipped') }}
     runs-on: ubuntu-latest
     environment: publish
     timeout-minutes: 30
@@ -223,10 +429,18 @@ jobs:
       # carries its package files inside packages.tar (see build-pr.yml and
       # helpers/artifact-helpers.sh: the upload action rejects the colon in
       # an epoch filename).
+      - name: Download detached EFI signatures
+        if: ${{ needs.sign-efi.result == 'success' }}
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: efi-signatures-${{ github.run_id }}
+          path: ${{ runner.temp }}/efi-signatures
+
       - name: Collect artifacts
         env:
           GH_TOKEN: ${{ github.token }}
           CONTAINER_ENGINE: docker
+          EFI_SIG_DIR: ${{ runner.temp }}/efi-signatures
         run: |
           set -uo pipefail
           source helpers/artifact-helpers.sh
@@ -235,11 +449,43 @@ jobs:
           # the record says so instead of the report job finding nothing.
           : > sources.jsonl
           failed=0
-          while read -r package arch channels publish_arches; do
+          # A rerun replays this commit's checkout, so under the publish lock
+          # it refuses any recipe master has changed since: it could bring
+          # back an output, an architecture or a ring master has dropped.
+          if (( ${GITHUB_RUN_ATTEMPT:-1} > 1 )); then
+            if ! planned=$(cut -d' ' -f1 plan.txt | sort -u) || [[ -z $planned ]] || ! git fetch -q --depth=1 origin master; then
+              echo "::error::Could not check this rerun is current"
+              failed=1
+            else
+              while read -r package; do
+                diff_status=0
+                git diff --quiet HEAD FETCH_HEAD -- "pkgbuilds/$package" || diff_status=$?
+                case $diff_status in
+                  0) continue ;;
+                  1) echo "::error::$package: master has changed it since this commit, so this rerun is refused"
+                     jq -nc --arg p "$package" '{package:$p, arch:"any", source:"superseded"}' >> sources.jsonl ;;
+                  *) echo "::error::$package: could not compare it with master" ;;
+                esac
+                failed=1
+              done <<<"$planned"
+            fi
+          fi
+          while (( failed == 0 )) && read -r package arch channels publish_arches; do
             hash=$(git rev-parse "HEAD:pkgbuilds/$package")
             label="$package-$arch-$hash"
-            found=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
-              "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts?name=$label&per_page=5" \
+            # Pin EFI packages (and their split outputs) to the exact build-pr
+            # run signed by sign-efi.
+            efi_run_id=""
+            if [[ -f "$EFI_SIG_DIR/run-ids.json" ]]; then
+              efi_run_id=$(jq -r --arg k "$package:$arch" '.[$k] | select(type == "number") | tostring' "$EFI_SIG_DIR/run-ids.json" 2>/dev/null || true)
+            fi
+            if [[ "$efi_run_id" =~ ^[0-9]+$ ]]; then
+              art_api="https://api.github.com/repos/$GITHUB_REPOSITORY/actions/runs/$efi_run_id/artifacts?name=$label&per_page=5"
+            else
+              art_api="https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts?name=$label&per_page=5"
+            fi
+            found=$(curl -fsS --retry 5 --connect-timeout 30 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+              "$art_api" \
               | jq -r '[.artifacts[] | select(.expired|not)] | sort_by(.created_at) | last | select(. != null) | "\(.archive_download_url) \(.workflow_run.id)"')
             read -r found from_run <<<"$found" || true
             mkdir -p "build-output/edge/$arch"
@@ -252,7 +498,7 @@ jobs:
                 echo "==> $label: reusing the build artifact from run $from_run"
               fi
               rm -rf /tmp/artifact; mkdir -p /tmp/artifact
-              if curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -o /tmp/artifact.zip "$found" \
+              if curl -fsSL --retry 5 --connect-timeout 30 -H "Authorization: Bearer $GH_TOKEN" -o /tmp/artifact.zip "$found" \
                 && unzip -oq /tmp/artifact.zip -d /tmp/artifact \
                 && unpack_packages /tmp/artifact "build-output/edge/$arch"; then
                 jq -nc --arg p "$package" --arg a "$arch" --arg s "$kind" '{package:$p, arch:$a, source:$s}' >> sources.jsonl
@@ -284,16 +530,17 @@ jobs:
             jq -n --arg sha "$GITHUB_SHA" --arg run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
               --arg prefix "${OMARCHY_PUBLISH_PREFIX:-}" --arg event "$GITHUB_EVENT_NAME" \
               --slurpfile sources sources.jsonl --slurpfile matrix matrix.json \
-              '{time: (now|todate), commit:$sha, run:$run, event:$event, target: (if $prefix=="" then "live" else $prefix end), plan:$matrix[0].include, sources:$sources, slots:[]}' \
+              '{time: (now|todate), attempt: ($ENV.GITHUB_RUN_ATTEMPT // "1" | tonumber), commit:$sha, run:$run, event:$event, target: (if $prefix=="" then "live" else $prefix end), plan:$matrix[0].include, sources:$sources, slots:[]}' \
               > publish-record.json
             cat publish-record.json
             exit 1
           fi
 
       - name: Attach and verify EFI signatures
-        if: contains(fromJSON(needs.changes.outputs.matrix).include.*.package, 'linux-omarchy') || contains(fromJSON(needs.changes.outputs.matrix).include.*.package, 'systemd-boot-omarchy-signed')
+        if: contains(fromJSON(needs.changes.outputs.matrix).include.*.package, 'linux-omarchy') || contains(fromJSON(needs.changes.outputs.matrix).include.*.package, 'linux-omarchy-efi-signed') || contains(fromJSON(needs.changes.outputs.matrix).include.*.package, 'systemd-boot-omarchy-signed')
         env:
           OMARCHY_PUBLISH_PREFIX: ${{ vars.OMARCHY_PUBLISH_PREFIX }}
+          EFI_SIG_DIR: ${{ runner.temp }}/efi-signatures
         run: |
           set -euo pipefail
           signed_tmp=""
@@ -323,7 +570,7 @@ jobs:
             jq -n --arg sha "$GITHUB_SHA" --arg run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
               --arg prefix "${OMARCHY_PUBLISH_PREFIX:-}" --arg event "$GITHUB_EVENT_NAME" \
               --argjson sources "$sources_arg" --argjson plan "$plan_json" \
-              '{time: (now|todate), commit:$sha, run:$run, event:$event, target: (if $prefix=="" then "live" else $prefix end), plan:$plan, sources:$sources, slots:[]}' \
+              '{time: (now|todate), attempt: ($ENV.GITHUB_RUN_ATTEMPT // "1" | tonumber), commit:$sha, run:$run, event:$event, target: (if $prefix=="" then "live" else $prefix end), plan:$plan, sources:$sources, slots:[]}' \
               > publish-record.json.tmp
             mv -f publish-record.json.tmp publish-record.json
             exit 1
@@ -344,10 +591,9 @@ jobs:
               pkg_args=(--package linux-omarchy --package systemd-boot-omarchy-signed)
               staged_re='^(linux-omarchy|systemd-boot-omarchy-signed)-[^-]+-[^-]+-[^-]+\.pkg\.tar\.zst$'
             else
-              # linux-omarchy-aarch64 joins once stubble + HSM .sig signing are enabled.
-              efi_packages_json='["systemd-boot-omarchy-signed"]'
-              pkg_args=(--package systemd-boot-omarchy-signed)
-              staged_re='^(systemd-boot-omarchy-signed)-[^-]+-[^-]+-[^-]+\.pkg\.tar\.zst$'
+              efi_packages_json='["linux-omarchy-efi-signed","systemd-boot-omarchy-signed"]'
+              pkg_args=(--package linux-omarchy-efi-signed --package systemd-boot-omarchy-signed)
+              staged_re='^(linux-omarchy-efi-signed|systemd-boot-omarchy-signed)-[^-]+-[^-]+-[^-]+\.pkg\.tar\.zst$'
             fi
             planned_pkgs=$(jq -r --arg arch "$efi_arch" --argjson efi "$efi_packages_json" '
               [.include[] | select(.arch == $arch and (.package as $p | $efi | index($p) != null)) | .package]
@@ -412,6 +658,12 @@ jobs:
             echo "No EFI-signed package archive staged; skipping EFI signing"
             exit 0
           fi
+          if [[ "${GITHUB_EVENT_NAME:-}" != "push" ]]; then
+            record_efi_failure "EFI packages can only be signed on a merged PR push to master; refusing to publish unsigned EFI binary" "${target_pairs[@]}"
+          fi
+          if [[ -z "${EFI_SIG_DIR:-}" || ! -d "$EFI_SIG_DIR" ]]; then
+            record_efi_failure "Missing EFI signatures directory; refusing to publish unsigned EFI binary" "${target_pairs[@]}"
+          fi
           if ! sudo apt-get update -qq || ! sudo apt-get install -y -qq sbsigntool; then
             record_efi_failure "Failed to install sbsigntool; refusing to publish unsigned EFI binary" "${target_pairs[@]}"
           fi
@@ -421,7 +673,7 @@ jobs:
             pkg_arch="${target_arches[$i]}"
             signed_tmp="${pkg}.efi-signed.tmp"
             if ! bin/efi-sign-pkg attach \
-              --sig-dir release/efi-signatures \
+              --sig-dir "$EFI_SIG_DIR" \
               --cert release/efi-ca/root.pem \
               "$pkg" "$signed_tmp" \
               || ! bin/efi-sign-pkg verify \
@@ -433,6 +685,80 @@ jobs:
             signed_tmp=""
             echo "==> Attached and verified EFI signature for $pkg"
           done
+
+      - name: Stage EFI-signed packages for shadow
+        id: efi_shadow
+        if: ${{ github.event_name == 'push' && (contains(fromJSON(needs.changes.outputs.matrix).include.*.package, 'linux-omarchy') || contains(fromJSON(needs.changes.outputs.matrix).include.*.package, 'linux-omarchy-efi-signed') || contains(fromJSON(needs.changes.outputs.matrix).include.*.package, 'systemd-boot-omarchy-signed')) }}
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          for spec in \
+            linux-omarchy:x86_64 \
+            linux-omarchy-efi-signed:aarch64 \
+            systemd-boot-omarchy-signed:x86_64 \
+            systemd-boot-omarchy-signed:aarch64; do
+            dir=${spec%%:*}
+            arch=${spec#*:}
+            repack_dir="$RUNNER_TEMP/efi-repack/$dir/$arch"
+            rm -rf "$repack_dir"
+            mkdir -p "$repack_dir"
+            mapfile -t owned_names < <(jq -r --arg d "$dir" '.dirs[] | select(.dir == $d) | (.names[]?, (.pkgbase + "-debug"))' release/owners.json)
+            for pkg_file in "build-output/edge/$arch"/*.pkg.tar.zst; do
+              [[ -e "$pkg_file" ]] || continue
+              base=${pkg_file##*/}
+              pname=${base%-*-*-*}
+              for owned in "${owned_names[@]}"; do
+                if [[ "$pname" == "$owned" ]]; then
+                  cp -- "$pkg_file" "$repack_dir/"
+                  break
+                fi
+              done
+            done
+            if compgen -G "$repack_dir/*.pkg.tar.zst" >/dev/null; then
+              out_key="tree_${dir//-/_}_${arch}"
+              echo "$out_key=$(git rev-parse "HEAD:pkgbuilds/$dir")" >> "$GITHUB_OUTPUT"
+            fi
+          done
+
+      - name: Upload EFI-signed linux-omarchy (x86_64)
+        if: ${{ steps.efi_shadow.outputs.tree_linux_omarchy_x86_64 != '' }}
+        continue-on-error: true
+        uses: $/.github/actions/upload-packages
+        with:
+          dir: linux-omarchy
+          arch: x86_64
+          tree: ${{ steps.efi_shadow.outputs.tree_linux_omarchy_x86_64 }}
+          path: ${{ runner.temp }}/efi-repack/linux-omarchy/x86_64
+
+      - name: Upload EFI-signed linux-omarchy-efi-signed (aarch64)
+        if: ${{ steps.efi_shadow.outputs.tree_linux_omarchy_efi_signed_aarch64 != '' }}
+        continue-on-error: true
+        uses: $/.github/actions/upload-packages
+        with:
+          dir: linux-omarchy-efi-signed
+          arch: aarch64
+          tree: ${{ steps.efi_shadow.outputs.tree_linux_omarchy_efi_signed_aarch64 }}
+          path: ${{ runner.temp }}/efi-repack/linux-omarchy-efi-signed/aarch64
+
+      - name: Upload EFI-signed systemd-boot-omarchy-signed (x86_64)
+        if: ${{ steps.efi_shadow.outputs.tree_systemd_boot_omarchy_signed_x86_64 != '' }}
+        continue-on-error: true
+        uses: $/.github/actions/upload-packages
+        with:
+          dir: systemd-boot-omarchy-signed
+          arch: x86_64
+          tree: ${{ steps.efi_shadow.outputs.tree_systemd_boot_omarchy_signed_x86_64 }}
+          path: ${{ runner.temp }}/efi-repack/systemd-boot-omarchy-signed/x86_64
+
+      - name: Upload EFI-signed systemd-boot-omarchy-signed (aarch64)
+        if: ${{ steps.efi_shadow.outputs.tree_systemd_boot_omarchy_signed_aarch64 != '' }}
+        continue-on-error: true
+        uses: $/.github/actions/upload-packages
+        with:
+          dir: systemd-boot-omarchy-signed
+          arch: aarch64
+          tree: ${{ steps.efi_shadow.outputs.tree_systemd_boot_omarchy_signed_aarch64 }}
+          path: ${{ runner.temp }}/efi-repack/systemd-boot-omarchy-signed/aarch64
 
       - name: Publish
         env:
@@ -457,7 +783,7 @@ jobs:
             jq -n --arg sha "$GITHUB_SHA" --arg run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
               --arg prefix "${OMARCHY_PUBLISH_PREFIX:-}" --arg event "$GITHUB_EVENT_NAME" \
               --slurpfile sources sources.jsonl --slurpfile matrix matrix.json \
-              '{time: (now|todate), commit:$sha, run:$run, event:$event, target: (if $prefix=="" then "live" else $prefix end), plan:$matrix[0].include, sources:$sources, slots:[]}' \
+              '{time: (now|todate), attempt: ($ENV.GITHUB_RUN_ATTEMPT // "1" | tonumber), commit:$sha, run:$run, event:$event, target: (if $prefix=="" then "live" else $prefix end), plan:$matrix[0].include, sources:$sources, slots:[]}' \
               > publish-record.json
             cat publish-record.json
             exit 0
@@ -516,7 +842,7 @@ jobs:
             jq -n --arg sha "$GITHUB_SHA" --arg run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
               --arg prefix "${OMARCHY_PUBLISH_PREFIX:-}" --arg event "$GITHUB_EVENT_NAME" \
               --slurpfile sources sources.jsonl --slurpfile matrix matrix.json \
-              '{time: (now|todate), commit:$sha, run:$run, event:$event, target: (if $prefix=="" then "live" else $prefix end), plan:$matrix[0].include, sources:$sources, slots:[]}' \
+              '{time: (now|todate), attempt: ($ENV.GITHUB_RUN_ATTEMPT // "1" | tonumber), commit:$sha, run:$run, event:$event, target: (if $prefix=="" then "live" else $prefix end), plan:$matrix[0].include, sources:$sources, slots:[]}' \
               > publish-record.json
             exit 1
           fi
@@ -555,7 +881,7 @@ jobs:
           jq -n --arg sha "$GITHUB_SHA" --arg run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
             --arg prefix "${OMARCHY_PUBLISH_PREFIX:-}" --arg event "$GITHUB_EVENT_NAME" \
             --slurpfile slots slots.jsonl --slurpfile sources sources.jsonl --slurpfile matrix matrix.json \
-            '{time: (now|todate), commit:$sha, run:$run, event:$event, target: (if $prefix=="" then "live" else $prefix end), plan:$matrix[0].include, sources:$sources, slots:$slots}' \
+            '{time: (now|todate), attempt: ($ENV.GITHUB_RUN_ATTEMPT // "1" | tonumber), commit:$sha, run:$run, event:$event, target: (if $prefix=="" then "live" else $prefix end), plan:$matrix[0].include, sources:$sources, slots:$slots}' \
             > publish-record.json
           cat publish-record.json
           exit $status
@@ -568,8 +894,6 @@ jobs:
       - name: Bring the fast ring in line with edge
         if: success()
         env:
-          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
-          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
           RCLONE_CONFIG_R2_TYPE: s3
           RCLONE_CONFIG_R2_PROVIDER: Cloudflare
           RCLONE_CONFIG_R2_NO_CHECK_BUCKET: "true"
@@ -619,7 +943,7 @@ jobs:
               [[ -n $list ]] || continue
               # shellcheck disable=SC2086 # $list is a space-separated list of pkgbases
               if ! docker run --rm \
-                -e GPG_PRIVATE_KEY -e GPG_PASSPHRASE -e OMARCHY_PUBLISH_PREFIX \
+                -e OMARCHY_PUBLISH_PREFIX \
                 -e RCLONE_CONFIG_R2_TYPE -e RCLONE_CONFIG_R2_PROVIDER -e RCLONE_CONFIG_R2_ENDPOINT -e RCLONE_CONFIG_R2_NO_CHECK_BUCKET \
                 -e RCLONE_CONFIG_R2_ACCESS_KEY_ID -e RCLONE_CONFIG_R2_SECRET_ACCESS_KEY \
                 -v "$PWD:/w:ro" -v "$RUNNER_TEMP/fast-ring:/out" -w /w "$builder" \
@@ -644,6 +968,8 @@ jobs:
         with:
           name: publish-record-${{ github.run_id }}
           path: publish-record.json
+          # A rerun keeps the run id: its record replaces the failed attempt's.
+          overwrite: true
           retention-days: 90
 
       # Tell omarchy-mac-installer which aarch64 packages just reached edge;
@@ -708,7 +1034,7 @@ jobs:
           jq -r --arg outcome "${{ needs.publish.result }}" '
             def esc: tostring | gsub("\\|"; "\\|") | gsub("\n"; " ");
             def pkgs: [.packages[] | select(test("-debug-")|not) | "`" + esc + "`"] | join(", ");
-            def src($s): if $s=="pr-artifact" then "PR artifact" elif $s=="rebuild" or $s=="native-rebuild" then "rebuilt at merge" elif $s=="built" then "built here" elif $s=="already-published" then "already published (skipped)" elif $s=="efi-sign-failed" then "**EFI signing failed**" else "**" + ($s | esc) + "**" end;
+            def src($s): if $s=="pr-artifact" then "PR artifact" elif $s=="rebuild" or $s=="native-rebuild" then "rebuilt at merge" elif $s=="built" then "built here" elif $s=="already-published" then "already published (skipped)" elif $s=="efi-sign-failed" then "**EFI signing failed**" elif $s=="superseded" then "**changed on master since; rerun refused**" else "**" + ($s | esc) + "**" end;
             "### Publish " + (if $outcome=="success" then "succeeded" else "FAILED" end) +
             " → **" + (.target | esc) + "**" + (if .target!="live" then " (proof prefix, not live)" else "" end),
             "",
@@ -724,10 +1050,10 @@ jobs:
               "| Channel | Status | Packages |",
               "|---|---|---|",
               (.slots[] | "| `" + (.mirror | esc) + "/" + (.arch | esc) + "` | " + (if .status=="published" then "published" else "**" + (.status | esc) + "**" end) + " | " + pkgs + " |")
-             elif (.sources | length) > 0 and ([.sources[] | select(.source=="already-published")] | length) == (.sources|length) then "_Nothing to publish: already at master'"'"'s version everywhere._"
+             elif $outcome=="success" and (.sources | length) > 0 and ([.sources[] | select(.source=="already-published")] | length) == (.sources|length) then "_Nothing to publish: already at master'"'"'s version everywhere._"
              else "_Nothing was published._" end),
             "",
-            (if ([.sources[] | select(.source=="efi-sign-failed")] | length) > 0 then "_EFI signing failed, so no channel was touched._\n" elif ([.sources[] | select(.source|test("failed"))] | length) > 0 then "_A build failed, so no channel was touched._\n"
+            (if ([.sources[] | select(.source=="efi-sign-failed")] | length) > 0 then "_EFI signing failed, so no channel was touched._\n" elif ([.sources[] | select(.source=="superseded")] | length) > 0 then "_Master has changed a recipe since this commit, so this rerun touched no channel._\n" elif ([.sources[] | select(.source|test("failed"))] | length) > 0 then "_A build failed, so no channel was touched._\n"
              elif any(.slots[]; .status != "published") then "_A slot did not publish, so any slots after it did not run._\n"
              elif ([.plan[] as $p | select(any(.sources[]; .source=="already-published" and .package==$p.package and .arch==$p.arch) | not) | ($p.channels|split(" ")[]) as $c | ($p.publish_arches|split(" ")[]) | "\($c)/\(.)"] | unique | length) > ([.slots[] | "\(.mirror)/\(.arch)"] | unique | length) then "_Some planned slots did not run because an earlier slot failed._\n" else "" end),
             "Commit " + (.commit[0:7] | esc) + " · [run](" + .run + ")"
@@ -749,14 +1075,271 @@ jobs:
             echo "no PR for $GITHUB_SHA (manual dispatch?); skipping PR comment"
           fi
   result:
-    needs: [changes, publish]
+    needs: [changes, sign-efi, publish]
     if: always()
     runs-on: ubuntu-latest
     steps:
       - env:
           CHANGES_RESULT: ${{ needs.changes.result }}
+          SIGN_EFI_RESULT: ${{ needs.sign-efi.result }}
           PUBLISH_RESULT: ${{ needs.publish.result }}
         run: |
-          echo "changes result: $CHANGES_RESULT, publish result: $PUBLISH_RESULT"
+          echo "changes=$CHANGES_RESULT sign-efi=$SIGN_EFI_RESULT publish=$PUBLISH_RESULT"
           [[ "$CHANGES_RESULT" == "success" ]]
+          [[ "$SIGN_EFI_RESULT" == "success" || "$SIGN_EFI_RESULT" == "skipped" ]]
           [[ "$PUBLISH_RESULT" == "success" || "$PUBLISH_RESULT" == "skipped" ]]
+
+  # Prepares shadow edge databases without any environment or OIDC token so
+  # package metadata parsing (repo-add) stays outside the release identity.
+  database:
+    needs: [changes, rebuild, sign-efi, publish, shadow-rebuild]
+    if: ${{ github.event_name == 'push' && !cancelled() && needs.changes.result == 'success' && (needs.rebuild.result == 'success' || needs.rebuild.result == 'skipped') && (needs.sign-efi.result == 'success' || needs.sign-efi.result == 'skipped') && (needs.publish.result == 'success' || needs.publish.result == 'skipped') && (needs.shadow-rebuild.result == 'success' || needs.shadow-rebuild.result == 'skipped') }}
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      need_x86_64: ${{ steps.prep.outputs.need_x86_64 }}
+      need_aarch64: ${{ steps.prep.outputs.need_aarch64 }}
+      db_id_x86_64: ${{ steps.db_x86_64.outputs.artifact-id }}
+      db_id_aarch64: ${{ steps.db_aarch64.outputs.artifact-id }}
+      uploaded: ${{ steps.upload_prep.outcome == 'success' && 'true' || 'false' }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Prepare shadow edge databases
+        id: prep
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE_SHA: ${{ github.event.before }}
+          SHADOW_REPO_URL: https://pkgs-shadow.prod.omarchy.org
+          LIVE_REPO_URL: https://pkgs.omarchy.org
+          ARCH_IMAGE: ghcr.io/archlinux/archlinux@sha256:57c98d373b13de23757dd5e91e935418232b9c5e8a71617d4a28209827515489
+        run: |
+          set -euo pipefail
+          for arch in x86_64 aarch64; do
+            bin/shadow-release prepare \
+              --channel edge \
+              --arch "$arch" \
+              --repo-url "$SHADOW_REPO_URL" \
+              --live-url "$LIVE_REPO_URL" \
+              --repo "$GITHUB_REPOSITORY" \
+              --sha "$GITHUB_SHA" \
+              --before-sha "$BEFORE_SHA" \
+              --run-id "$GITHUB_RUN_ID" \
+              --arch-image "$ARCH_IMAGE" \
+              --out "$RUNNER_TEMP/shadow-prep/$arch"
+          done
+
+      - name: Upload x86_64 shadow database
+        id: db_x86_64
+        if: ${{ steps.prep.outputs.need_x86_64 == 'true' }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: database-edge-x86_64
+          path: ${{ runner.temp }}/shadow-prep/x86_64/db
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload aarch64 shadow database
+        id: db_aarch64
+        if: ${{ steps.prep.outputs.need_aarch64 == 'true' }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: database-edge-aarch64
+          path: ${{ runner.temp }}/shadow-prep/aarch64/db
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload shadow release requests
+        id: upload_prep
+        if: ${{ steps.prep.outputs.need_x86_64 == 'true' || steps.prep.outputs.need_aarch64 == 'true' }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: shadow-prep
+          path: |
+            ${{ runner.temp }}/shadow-prep/*/request.json
+            ${{ runner.temp }}/shadow-prep/*/sources.json
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 1
+
+  # Requests shadow signatures over the signing tailnet using GitHub OIDC.
+  # Restores no cache, parses no package files, and never fails the workflow.
+  release:
+    needs: [database]
+    if: ${{ github.event_name == 'push' && !cancelled() && needs.database.outputs.uploaded == 'true' }}
+    continue-on-error: true
+    environment: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    outputs:
+      signed_x86_64: ${{ steps.sign_x86_64.outputs.signed_x86_64 }}
+      signed_aarch64: ${{ steps.sign_aarch64.outputs.signed_aarch64 }}
+      uploaded: ${{ steps.upload_release.outcome == 'success' && 'true' || 'false' }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download shadow release requests
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: shadow-prep
+          path: ${{ runner.temp }}/shadow-prep
+
+      - name: Join signing tailnet
+        uses: tailscale/github-action@v4.4.0
+        with:
+          oauth-client-id: TQ9AchfCW911CNTRL-kKfcLHEQ7i11CNTRL
+          audience: api.tailscale.com/TQ9AchfCW911CNTRL-kKfcLHEQ7i11CNTRL
+          tags: tag:omarchy-release
+          use-cache: false
+          version: 1.106.3
+          sha256sum: ac5448a454988d2463aca4676ba90a930d4c810169c1fd691c20c046692435e2
+
+      - name: Request x86_64 shadow signature
+        id: sign_x86_64
+        if: ${{ needs.database.outputs.need_x86_64 == 'true' }}
+        continue-on-error: true
+        env:
+          SIGNER_URL: http://omarchy-signer.tail18baf5.ts.net/v1/release
+          DB_ID: ${{ needs.database.outputs.db_id_x86_64 }}
+        run: |
+          set -euo pipefail
+          bin/shadow-release sign \
+            --signer-url "$SIGNER_URL" \
+            --request "$RUNNER_TEMP/shadow-prep/x86_64/request.json" \
+            --database-artifact-id "$DB_ID" \
+            --out "$RUNNER_TEMP/shadow-release/x86_64"
+
+      - name: Request aarch64 shadow signature
+        id: sign_aarch64
+        if: ${{ needs.database.outputs.need_aarch64 == 'true' }}
+        continue-on-error: true
+        env:
+          SIGNER_URL: http://omarchy-signer.tail18baf5.ts.net/v1/release
+          DB_ID: ${{ needs.database.outputs.db_id_aarch64 }}
+        run: |
+          set -euo pipefail
+          bin/shadow-release sign \
+            --signer-url "$SIGNER_URL" \
+            --request "$RUNNER_TEMP/shadow-prep/aarch64/request.json" \
+            --database-artifact-id "$DB_ID" \
+            --out "$RUNNER_TEMP/shadow-release/aarch64"
+
+      - name: Upload signed shadow release
+        id: upload_release
+        if: ${{ !cancelled() && (steps.sign_x86_64.outputs.signed_x86_64 == 'true' || steps.sign_aarch64.outputs.signed_aarch64 == 'true') }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: shadow-release
+          path: ${{ runner.temp }}/shadow-release
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Check shadow signing outcomes
+        if: ${{ !cancelled() }}
+        env:
+          X86_OUTCOME: ${{ steps.sign_x86_64.outcome }}
+          ARM_OUTCOME: ${{ steps.sign_aarch64.outcome }}
+        run: |
+          set -euo pipefail
+          [[ "$X86_OUTCOME" != "failure" && "$ARM_OUTCOME" != "failure" ]]
+
+  # Delivers signed shadow releases to the shadow repository bucket using
+  # GitHub OIDC alone (no stored credentials, no tailnet access).
+  courier:
+    needs: [release]
+    if: ${{ github.event_name == 'push' && !cancelled() && needs.release.outputs.uploaded == 'true' }}
+    continue-on-error: true
+    environment: deliver
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download signed shadow release
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: shadow-release
+          path: ${{ runner.temp }}/shadow-release
+
+      - name: Download x86_64 shadow database
+        if: ${{ needs.release.outputs.signed_x86_64 == 'true' }}
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: database-edge-x86_64
+          path: ${{ runner.temp }}/shadow-db/x86_64
+
+      - name: Download aarch64 shadow database
+        if: ${{ needs.release.outputs.signed_aarch64 == 'true' }}
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: database-edge-aarch64
+          path: ${{ runner.temp }}/shadow-db/aarch64
+
+      - name: Deliver x86_64 shadow release
+        if: ${{ needs.release.outputs.signed_x86_64 == 'true' }}
+        continue-on-error: true
+        id: deliver_x86_64
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INTAKE_URL: https://pkgs-intake.prod.omarchy.org
+          PUBLISH_URL: https://pkgs-publish.prod.omarchy.org
+          LIVE_REPO_URL: https://pkgs.omarchy.org
+        run: |
+          set -euo pipefail
+          bin/shadow-release deliver \
+            --intake-url "$INTAKE_URL" \
+            --publish-url "$PUBLISH_URL" \
+            --live-url "$LIVE_REPO_URL" \
+            --repo "$GITHUB_REPOSITORY" \
+            --release-dir "$RUNNER_TEMP/shadow-release/x86_64" \
+            --db-dir "$RUNNER_TEMP/shadow-db/x86_64"
+
+      - name: Deliver aarch64 shadow release
+        if: ${{ needs.release.outputs.signed_aarch64 == 'true' }}
+        continue-on-error: true
+        id: deliver_aarch64
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INTAKE_URL: https://pkgs-intake.prod.omarchy.org
+          PUBLISH_URL: https://pkgs-publish.prod.omarchy.org
+          LIVE_REPO_URL: https://pkgs.omarchy.org
+        run: |
+          set -euo pipefail
+          bin/shadow-release deliver \
+            --intake-url "$INTAKE_URL" \
+            --publish-url "$PUBLISH_URL" \
+            --live-url "$LIVE_REPO_URL" \
+            --repo "$GITHUB_REPOSITORY" \
+            --release-dir "$RUNNER_TEMP/shadow-release/aarch64" \
+            --db-dir "$RUNNER_TEMP/shadow-db/aarch64"
+
+      - name: Check shadow delivery outcomes
+        if: ${{ !cancelled() }}
+        env:
+          X86_OUTCOME: ${{ steps.deliver_x86_64.outcome }}
+          ARM_OUTCOME: ${{ steps.deliver_aarch64.outcome }}
+        run: |
+          set -euo pipefail
+          [[ "$X86_OUTCOME" != "failure" && "$ARM_OUTCOME" != "failure" ]]
