@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Omabot <317366263+omarchybot@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 10:00:00 +0100
+Subject: [PATCH] ACPI: TAD: do not register an RTC whose time cannot be read
+
+acpi_tad_evaluate_grt() reads output.pointer->type whenever
+acpi_evaluate_object() succeeds. When _GRT leaves no return object,
+ACPICA warns "Missing expected return value" and still returns AE_OK
+with an empty buffer, so the driver dereferences NULL.
+
+The MSI Prestige N16 Flip AI+ (board MS-2621, BIOS G2621NMS.111) has
+such a _GRT and a TAD that can wake the system. Registering its RTC
+reads the alarm, which reads the time, so the oops happens during probe
+on every boot. The probing task dies holding the device lock, which
+device_shutdown() takes for every device, and shutdown and reboot hang.
+
+Return -ENODEV when _GRT gives no buffer of the expected size, rather
+than -EIO for a wrong type or length and an oops for no object, and read
+the time once in probe: if it gives none, do not register the RTC. An
+RTC that can never be read is worse than none, since the alarm timer
+picks the first RTC that can wake the system, and suspend fails while a
+wake alarm is pending and that RTC cannot be read. The TAD's wake
+timers do not use _GRT and stay available.
+
+Fixes: 3230b2b3c1ab ("ACPI: TAD: Add low-level support for real time capability")
+Link: https://github.com/omacom/omarchy/discussions/22159
+---
+ drivers/acpi/acpi_tad.c | 18 ++++++++++++++----
+ 1 file changed, 14 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/acpi/acpi_tad.c b/drivers/acpi/acpi_tad.c
+--- a/drivers/acpi/acpi_tad.c
++++ b/drivers/acpi/acpi_tad.c
+@@ -139,8 +139,11 @@
+ 		union acpi_object *out_obj;
+ 
+ 		out_obj = output.pointer;
+-		if (out_obj->type == ACPI_TYPE_BUFFER &&
+-		    out_obj->buffer.length == sizeof(*rt)) {
++		/* Some firmware's _GRT returns nothing at all. */
++		if (!out_obj || out_obj->type != ACPI_TYPE_BUFFER ||
++		    out_obj->buffer.length != sizeof(*rt)) {
++			ret = -ENODEV;
++		} else {
+ 			struct acpi_tad_rt *data;
+ 
+ 			data = (struct acpi_tad_rt *)(out_obj->buffer.pointer);
+@@ -888,8 +891,15 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	if (caps & ACPI_TAD_RT)
+-		acpi_tad_register_rtc(dev, caps);
++	if (caps & ACPI_TAD_RT) {
++		struct acpi_tad_rt rt;
++
++		/* An RTC whose time can never be read is worse than none. */
++		if (acpi_tad_get_real_time(dev, &rt) == -ENODEV)
++			dev_info(dev, "_GRT returns no time, not registering the RTC\n");
++		else
++			acpi_tad_register_rtc(dev, caps);
++	}
+ 
+ 	return 0;
+ }
