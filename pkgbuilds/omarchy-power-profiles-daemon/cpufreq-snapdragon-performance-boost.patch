@@ -7,14 +7,15 @@ off. The caps method left the switch alone, so no profile used that
 step. Turn boost on in performance and off in balanced and power-saver,
 for scmi and qcom-cpufreq-hw, when a policy lists boost frequencies and
 the switch can be written. The governor stays schedutil. A failed write
-is reported and does not fail the profile change.
+is reported and does not fail the profile change. A boost cluster that
+was offline at startup is found at the next profile change.
 
 schedutil only asks for the boost frequency on kernels with the
 "sched/cpufreq: fix schedutil's boost frequency handling" series
 (linux-omarchy 7.3.6-40).
 ---
 diff --git i/src/ppd-driver-cpufreq.c w/src/ppd-driver-cpufreq.c
-index b465455..00232e4 100644
+index b465455..6112d41 100644
 --- i/src/ppd-driver-cpufreq.c
 +++ w/src/ppd-driver-cpufreq.c
 @@ -22,9 +22,9 @@
@@ -172,10 +173,26 @@ index b465455..00232e4 100644
      break;
    }
  
-@@ -618,6 +675,22 @@ pick_up_new_policies (PpdDriverCpufreq *cpufreq)
-   }
+@@ -590,7 +647,8 @@ has_policy (PpdDriverCpufreq *cpufreq,
  }
  
+ /* Policies whose CPUs were all offline at probe, or that appeared since, are
+- * picked up once they can be read, the next time a profile is applied. */
++ * picked up once they can be read, the next time a profile is applied. So is
++ * the boost switch, if no policy listed boost frequencies until then. */
+ static void
+ pick_up_new_policies (PpdDriverCpufreq *cpufreq)
+ {
+@@ -616,6 +674,26 @@ pick_up_new_policies (PpdDriverCpufreq *cpufreq)
+       g_ptr_array_add (cpufreq->policies, policy);
+     }
+   }
++
++  /* The cluster that lists boost frequencies may have been offline at probe */
++  if (!cpufreq->boost_path)
++    probe_performance_boost (cpufreq, dirs);
++}
++
 +/* A failure is reported but doesn't fail the profile change: the caps are
 + * what tells power-saver apart, and boost only adds to performance. */
 +static void
@@ -190,12 +207,10 @@ index b465455..00232e4 100644
 +  if (!ppd_utils_write (cpufreq->boost_path, value, &error))
 +    g_warning ("Could not write %s to %s: %s", value, cpufreq->boost_path,
 +               error ? error->message : "unknown error");
-+}
-+
+ }
+ 
  /* A policy whose CPUs are all offline returns EBUSY; cap the others. Other
-  * failures are reported, and the change only fails if nothing was capped. */
- static gboolean
-@@ -632,6 +705,10 @@ apply_caps (PpdDriverCpufreq  *cpufreq,
+@@ -632,6 +710,10 @@ apply_caps (PpdDriverCpufreq  *cpufreq,
  
    pick_up_new_policies (cpufreq);
  
@@ -206,7 +221,7 @@ index b465455..00232e4 100644
    percent = profile_to_percent (profile);
    for (guint i = 0; i < policies->len;) {
      Policy *policy = g_ptr_array_index (policies, i);
-@@ -781,6 +858,8 @@ ppd_driver_cpufreq_dispose (GObject *object)
+@@ -781,6 +863,8 @@ ppd_driver_cpufreq_dispose (GObject *object)
        cpufreq->policies &&
        cpufreq->activated_profile != PPD_PROFILE_UNSET) {
      g_debug ("Lifting cpufreq caps");
@@ -216,7 +231,7 @@ index b465455..00232e4 100644
        Policy *policy = g_ptr_array_index (cpufreq->policies, i);
        g_autoptr(GError) error = NULL;
 diff --git i/tests/integration_test.py w/tests/integration_test.py
-index 8b5d223..e6323b7 100644
+index 8b5d223..9165245 100644
 --- i/tests/integration_test.py
 +++ w/tests/integration_test.py
 @@ -1919,7 +1919,7 @@ class Tests(dbusmock.DBusTestCase):
@@ -228,7 +243,7 @@ index 8b5d223..e6323b7 100644
          self.create_cpufreq_policy("policy0", "scmi", self.X1E_FREQS)
          boost = os.path.join(
              self.testbed.get_root_dir(), "sys/devices/system/cpu/cpufreq/boost"
-@@ -2006,7 +2006,90 @@ class Tests(dbusmock.DBusTestCase):
+@@ -2006,8 +2006,117 @@ class Tests(dbusmock.DBusTestCase):
          self.assert_file_eventually_contains(max4, "1920000")
          self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("performance"))
          self.assert_file_eventually_contains(max4, "4012800")
@@ -275,6 +290,32 @@ index 8b5d223..e6323b7 100644
 +                self.stop_daemon(delete_profile=True)
 +                self.assertEqual(self.read_file_contents(boost), b"0")
 +
++    def test_cpufreq_caps_performance_boost_late_policy(self):
++        """A boost cluster that was offline at startup still gets boost"""
++        self.create_cpufreq_policy("policy0", "scmi", self.X1E_FREQS)
++        boost = os.path.join(
++            self.testbed.get_root_dir(), "sys/devices/system/cpu/cpufreq/boost"
++        )
++        self.write_file_contents(boost, "0\n")
++        self.start_daemon()
++        self.assertEqual(self.get_dbus_property("Profiles")[0]["CpuDriver"], "cpufreq")
++
++        # No policy lists boost frequencies yet: the switch is left alone
++        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("performance"))
++        self.assertEqual(self.get_dbus_property("ActiveProfile"), "performance")
+         self.assertEqual(self.read_file_contents(boost), b"0\n")
+ 
++        max4 = self.create_cpufreq_policy(
++            "policy4", "scmi", self.X1E_FREQS, boost_freqs="4012800"
++        )
++        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("balanced"))
++        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("performance"))
++        self.assert_file_eventually_contains(boost, "1")
++        self.assert_file_eventually_contains(max4, "4012800")
++
++        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("balanced"))
++        self.assert_file_eventually_contains(boost, "0")
++
 +    def test_cpufreq_caps_performance_boost_governor(self):
 +        """Boost in performance leaves Snapdragon X on schedutil"""
 +        max4 = self.create_cpufreq_policy(
@@ -313,13 +354,14 @@ index 8b5d223..e6323b7 100644
 +        self.assert_file_eventually_contains(max4, "4012800")
 +        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
 +        self.assert_file_eventually_contains(max4, "1920000")
-         self.assertEqual(self.read_file_contents(boost), b"0\n")
++        self.assertEqual(self.read_file_contents(boost), b"0\n")
 +        self.stop_daemon()
 +        self.change_immutable(boost, False)
- 
++
      def test_cpufreq_caps_boost_reveals_max(self):
          """Without boost frequency lists, performance follows cpuinfo_max_freq"""
-@@ -2121,7 +2204,7 @@ class Tests(dbusmock.DBusTestCase):
+         max4 = self.create_cpufreq_policy("policy4", "scmi", self.X1E_FREQS)
+@@ -2121,7 +2230,7 @@ class Tests(dbusmock.DBusTestCase):
          # Stopping from a capped profile lifts the cap to the boost maximum
          self.stop_daemon()
          self.assertEqual(self.read_file_contents(max0), b"4012800")
