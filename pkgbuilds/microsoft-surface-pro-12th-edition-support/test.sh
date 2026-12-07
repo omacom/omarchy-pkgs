@@ -196,7 +196,7 @@ PY
 
 bash -n "$package_dir/surface-pro-12th-edition-iptsd-sleep" || fail "iptsd sleep hook has valid bash syntax"
 bash -n "$package_dir/60-surface-pro-12th-edition-usb4.conf" || fail "mkinitcpio drop-in has valid bash syntax"
-grep -q 'ACTION=="add|bind", SUBSYSTEM=="pci", ATTR{vendor}=="0x17cb", ATTR{device}=="0x1107"' \
+grep -q 'ACTION=="add|bind", SUBSYSTEM=="pci", ATTR{vendor}=="0x17cb", ATTR{device}=="0x1107".*ATTR{link/l1_aspm}="0".*ATTR{link/l1_1_aspm}="0".*ATTR{link/l1_2_aspm}="0"' \
   "$package_dir/60-surface-pro-12th-edition-ath12k-aspm.rules" ||
   fail "WCN7850 ASPM rule disables L1 on both add and bind"
 
