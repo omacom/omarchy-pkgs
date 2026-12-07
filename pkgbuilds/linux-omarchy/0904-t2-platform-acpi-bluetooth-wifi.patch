@@ -1,0 +1,1884 @@
+diff --git a/drivers/acpi/acpica/hwpci.c b/drivers/acpi/acpica/hwpci.c
+index 3bd5ebc9c..2e10160ce 100644
+--- a/drivers/acpi/acpica/hwpci.c
++++ b/drivers/acpi/acpica/hwpci.c
+@@ -13,7 +13,6 @@ ACPI_MODULE_NAME("hwpci")
+ 
+ /* PCI configuration space values */
+ #define PCI_CFG_HEADER_TYPE_REG             0x0E
+-#define PCI_CFG_PRIMARY_BUS_NUMBER_REG      0x18
+ #define PCI_CFG_SECONDARY_BUS_NUMBER_REG    0x19
+ /* PCI header values */
+ #define PCI_HEADER_TYPE_MASK                0x7F
+@@ -358,17 +357,13 @@ acpi_hw_get_pci_device_info(struct acpi_pci_id *pci_id,
+ 		return (AE_OK);
+ 	}
+ 
+-	/* Bridge: Get the Primary bus_number */
+-
+-	status = acpi_os_read_pci_configuration(pci_id,
+-						PCI_CFG_PRIMARY_BUS_NUMBER_REG,
+-						&pci_value, 8);
+-	if (ACPI_FAILURE(status)) {
+-		return (status);
+-	}
+-
++	/*
++	 * Keep the bus derived from the parent bridge. The Primary Bus Number
++	 * register may still contain its reset value when a region is first
++	 * accessed during resume, before the PCI core restores bridge state.
++	 * Replacing the derived bus would also misdirect the following read.
++	 */
+ 	*is_bridge = TRUE;
+-	pci_id->bus = (u16)pci_value;
+ 
+ 	/* Bridge: Get the Secondary bus_number */
+ 
+diff --git a/drivers/acpi/x86/utils.c b/drivers/acpi/x86/utils.c
+index 418951639..37f0cc2d0 100644
+--- a/drivers/acpi/x86/utils.c
++++ b/drivers/acpi/x86/utils.c
+@@ -14,6 +14,7 @@
+ #include <linux/dmi.h>
+ #include <linux/pci.h>
+ #include <linux/platform_device.h>
++#include <linux/platform_data/x86/apple.h>
+ #include <asm/cpu_device_id.h>
+ #include <asm/intel-family.h>
+ #include "../internal.h"
+@@ -68,6 +69,15 @@ struct override_status_id {
+ 	ENTRY(0, "", NULL, path, cpu_vfm, dmi)
+ 
+ static const struct override_status_id override_status_ids[] = {
++	/*
++	 * The MacPro7,1 firmware reports the BCM2E7C Bluetooth UART as
++	 * not present when running with the Darwin OSI.
++	 */
++	PRESENT_ENTRY_HID("BCM2E7C", "1", INTEL_SKYLAKE_X, {
++		DMI_MATCH(DMI_SYS_VENDOR, "Apple Inc."),
++		DMI_MATCH(DMI_PRODUCT_NAME, "MacPro7,1"),
++	      }),
++
+ 	/*
+ 	 * Bay / Cherry Trail PWM directly poked by GPU driver in win10,
+ 	 * but Linux uses a separate PWM driver, harmless if not used.
+@@ -608,6 +618,10 @@ bool acpi_quirk_skip_acpi_ac_and_battery(void)
+ 	long quirks = 0;
+ 	int i;
+ 
++	if (IS_ENABLED(CONFIG_MACSMC_ACPI) &&
++			IS_ENABLED(CONFIG_MACSMC_POWER) && has_apple_t2_chip)
++		return true;
++
+ 	dmi_id = dmi_first_match(acpi_quirk_skip_dmi_ids);
+ 	if (dmi_id)
+ 		quirks = (unsigned long)dmi_id->driver_data;
+diff --git a/drivers/bluetooth/btbcm.c b/drivers/bluetooth/btbcm.c
+index 463d59890..5a86141f5 100644
+--- a/drivers/bluetooth/btbcm.c
++++ b/drivers/bluetooth/btbcm.c
+@@ -433,6 +433,12 @@ static const struct dmi_system_id disable_broken_read_transmit_power[] = {
+ 			DMI_MATCH(DMI_PRODUCT_NAME, "iMac20,2"),
+ 		},
+ 	},
++	{
++		 .matches = {
++			DMI_MATCH(DMI_BOARD_VENDOR, "Apple Inc."),
++			DMI_MATCH(DMI_PRODUCT_NAME, "MacPro7,1"),
++		},
++	},
+ 	{ }
+ };
+ 
+diff --git a/drivers/bluetooth/hci_bcm.c b/drivers/bluetooth/hci_bcm.c
+index 9a103db7e..c8a652dfe 100644
+--- a/drivers/bluetooth/hci_bcm.c
++++ b/drivers/bluetooth/hci_bcm.c
+@@ -1014,12 +1014,24 @@ static int bcm_apple_set_shutdown(struct bcm_device *dev, bool powered)
+ static int bcm_apple_get_resources(struct bcm_device *dev)
+ {
+ 	struct acpi_device *adev = ACPI_COMPANION(dev->dev);
++	acpi_handle control;
+ 	const union acpi_object *obj;
+ 
+-	if (!adev ||
+-	    ACPI_FAILURE(acpi_get_handle(adev->handle, "BTLP", &dev->btlp)) ||
+-	    ACPI_FAILURE(acpi_get_handle(adev->handle, "BTPU", &dev->btpu)) ||
+-	    ACPI_FAILURE(acpi_get_handle(adev->handle, "BTPD", &dev->btpd)))
++	if (!adev)
++		return -ENODEV;
++
++	if (dmi_match(DMI_PRODUCT_NAME, "MacPro7,1")) {
++		if (ACPI_FAILURE(acpi_get_handle(NULL,
++						 "\\_SB.PCI0.XHC1.BLTH",
++						 &control)))
++			return -ENODEV;
++	} else {
++		control = adev->handle;
++	}
++
++	if (ACPI_FAILURE(acpi_get_handle(control, "BTLP", &dev->btlp)) ||
++	    ACPI_FAILURE(acpi_get_handle(control, "BTPU", &dev->btpu)) ||
++	    ACPI_FAILURE(acpi_get_handle(control, "BTPD", &dev->btpd)))
+ 		return -ENODEV;
+ 
+ 	if (!acpi_dev_get_property(adev, "baud", ACPI_TYPE_BUFFER, &obj) &&
+diff --git a/drivers/bluetooth/hci_bcm4377.c b/drivers/bluetooth/hci_bcm4377.c
+index 66d49b471..0d2103cfd 100644
+--- a/drivers/bluetooth/hci_bcm4377.c
++++ b/drivers/bluetooth/hci_bcm4377.c
+@@ -16,6 +16,9 @@
+ #include <linux/of.h>
+ #include <linux/pci.h>
+ #include <linux/printk.h>
++#include <linux/slab.h>
++#include <linux/suspend.h>
++#include <linux/workqueue.h>
+ 
+ #include <linux/unaligned.h>
+ 
+@@ -494,7 +497,8 @@ struct bcm4377_data;
+  * clear_pciecfg_subsystem_ctrl_bit19: Set to true if bit 19 in the
+  *                                     vendor-specific subsystem control
+  *                                     register has to be cleared
+- * disable_aspm: Set to true if ASPM must be disabled due to hardware errata
++ * disable_aspm: Set to true if ASPM must be disabled while the firmware is
++ *               loaded and booted due to hardware errata
+  * broken_ext_scan: Set to true if the chip erroneously claims to support
+  *                  extended scanning
+  * broken_mws_transport_config: Set to true if the chip erroneously claims to
+@@ -566,6 +570,12 @@ struct bcm4377_data {
+ 	struct pci_dev *pdev;
+ 	struct hci_dev *hdev;
+ 
++	/* set when the controller lost its firmware during system sleep */
++	bool fw_lost;
++
++	/* Link Control value saved while ASPM is disabled for the boot */
++	u16 link_ctl;
++
+ 	void __iomem *bar0;
+ 	void __iomem *bar2;
+ 
+@@ -1017,6 +1027,11 @@ static int bcm4377_destroy_completion_ring(struct bcm4377_data *bcm4377,
+ 	struct bcm4377_destroy_completion_ring_msg msg;
+ 	int ret;
+ 
++	if (bcm4377->fw_lost) {
++		ring->enabled = false;
++		return 0;
++	}
++
+ 	memset(&msg, 0, sizeof(msg));
+ 	msg.msg_type = BCM4377_CONTROL_MSG_DESTROY_COMPLETION_RING;
+ 	msg.ring_id = cpu_to_le16(ring->ring_id);
+@@ -1107,6 +1122,11 @@ static int bcm4377_destroy_transfer_ring(struct bcm4377_data *bcm4377,
+ 	struct bcm4377_destroy_transfer_ring_msg msg;
+ 	int ret;
+ 
++	if (bcm4377->fw_lost) {
++		ring->enabled = false;
++		return 0;
++	}
++
+ 	memset(&msg, 0, sizeof(msg));
+ 	msg.msg_type = BCM4377_CONTROL_MSG_DESTROY_XFER_RING;
+ 	msg.ring_id = cpu_to_le16(ring->ring_id);
+@@ -2244,20 +2264,27 @@ static int bcm4377_probe_of(struct bcm4377_data *bcm4377)
+ 	return 0;
+ }
+ 
++/*
++ * ASPM is disabled in this function's Link Control register only. A
++ * non-ARI Multi-Function Device enables only the ASPM states enabled in
++ * all of its functions, so the link stays in L0 until it is restored.
++ */
+ static void bcm4377_disable_aspm(struct bcm4377_data *bcm4377)
+ {
+-	pci_disable_link_state(bcm4377->pdev,
+-			       PCIE_LINK_STATE_L0S | PCIE_LINK_STATE_L1);
+-
+-	/*
+-	 * pci_disable_link_state can fail if either CONFIG_PCIEASPM is disabled
+-	 * or if the BIOS hasn't handed over control to us. We must *always*
+-	 * disable ASPM for this device due to hardware errata though.
+-	 */
++	pcie_capability_read_word(bcm4377->pdev, PCI_EXP_LNKCTL,
++				  &bcm4377->link_ctl);
+ 	pcie_capability_clear_word(bcm4377->pdev, PCI_EXP_LNKCTL,
+ 				   PCI_EXP_LNKCTL_ASPMC);
+ }
+ 
++static void bcm4377_restore_aspm(struct bcm4377_data *bcm4377)
++{
++	pcie_capability_clear_and_set_word(bcm4377->pdev, PCI_EXP_LNKCTL,
++					   PCI_EXP_LNKCTL_ASPMC,
++					   bcm4377->link_ctl &
++					   PCI_EXP_LNKCTL_ASPMC);
++}
++
+ static void bcm4377_pci_free_irq_vectors(void *data)
+ {
+ 	pci_free_irq_vectors(data);
+@@ -2409,8 +2436,11 @@ static int bcm4377_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+ 	if (ret)
+ 		return ret;
+ 
++	if (bcm4377->hw->disable_aspm)
++		bcm4377_restore_aspm(bcm4377);
++
+ 	ret = hci_register_dev(hdev);
+-	if (ret)
++	if (ret < 0)
+ 		return ret;
+ 	return devm_add_action_or_reset(&pdev->dev, bcm4377_hci_unregister_dev,
+ 					hdev);
+@@ -2432,11 +2462,54 @@ static int bcm4377_suspend(struct device *dev)
+ 	return 0;
+ }
+ 
++struct bcm4377_reprobe {
++	struct work_struct work;
++	struct pci_dev *pdev;
++};
++
++static void bcm4377_reprobe_work(struct work_struct *work)
++{
++	struct bcm4377_reprobe *reprobe =
++		container_of(work, struct bcm4377_reprobe, work);
++	int ret;
++
++	/*
++	 * Probing stays blocked until the system resume completes, the driver
++	 * core then retries the deferred probe.
++	 */
++	ret = device_reprobe(&reprobe->pdev->dev);
++	if (ret && ret != -EPROBE_DEFER)
++		dev_err(&reprobe->pdev->dev, "re-probe after resume failed (%d)\n",
++			ret);
++
++	pci_dev_put(reprobe->pdev);
++	kfree(reprobe);
++}
++
+ static int bcm4377_resume(struct device *dev)
+ {
+ 	struct pci_dev *pdev = to_pci_dev(dev);
+ 	struct bcm4377_data *bcm4377 = pci_get_drvdata(pdev);
+ 
++	/*
++	 * The controller is powered off when the platform firmware handles
++	 * the system sleep, as with ACPI S3 on x86 Macs, and comes back
++	 * without its firmware. Probe it again.
++	 */
++	if (pm_resume_via_firmware()) {
++		struct bcm4377_reprobe *reprobe;
++
++		reprobe = kzalloc_obj(*reprobe);
++		if (!reprobe)
++			return -ENOMEM;
++
++		bcm4377->fw_lost = true;
++		reprobe->pdev = pci_dev_get(pdev);
++		INIT_WORK(&reprobe->work, bcm4377_reprobe_work);
++		schedule_work(&reprobe->work);
++		return 0;
++	}
++
+ 	iowrite32(BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE,
+ 		  bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
+ 
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bus.h b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bus.h
+index 9371c1489..421039759 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bus.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bus.h
+@@ -86,6 +86,8 @@ struct brcmf_bus_dcmd {
+  * @get_ramsize: obtain size of device memory.
+  * @get_memdump: obtain device memory dump in provided buffer.
+  * @get_blob: obtain a firmware blob.
++ * @d2h_mb_rx: handle device-to-host mailbox data received through a transport
++ *	specific side channel.
+  * @remove: initiate unbind of the device.
+  *
+  * This structure provides an abstract interface towards the
+@@ -108,6 +110,7 @@ struct brcmf_bus_ops {
+ 	void (*debugfs_create)(struct device *dev);
+ 	int (*reset)(struct device *dev);
+ 	void (*remove)(struct device *dev);
++	void (*d2h_mb_rx)(struct device *dev, u32 data);
+ };
+ 
+ 
+@@ -292,6 +295,12 @@ static inline void brcmf_bus_remove(struct brcmf_bus *bus)
+ 	bus->ops->remove(bus->dev);
+ }
+ 
++static inline void brcmf_bus_d2h_mb_rx(struct brcmf_bus *bus, u32 data)
++{
++	if (bus->ops->d2h_mb_rx)
++		bus->ops->d2h_mb_rx(bus->dev, data);
++}
++
+ /*
+  * interface functions from common layer
+  */
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/chip.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/chip.c
+index 4adc0d0e4..253ab45c3 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/chip.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/chip.c
+@@ -162,6 +162,15 @@ struct sbconfig {
+ #define	SRCI_SRBSZ_SHIFT	0
+ #define SR_BSZ_BASE		14
+ 
++#define SYSMEM_SRCI_ROMNB_MASK		0x3e0
++#define SYSMEM_SRCI_ROMNB_SHIFT		5
++#define SYSMEM_SRCI_SRNB_MASK		0x1f
++#define SYSMEM_SRCI_SRNB_SHIFT		0
++#define SYSMEM_SRCI_NEW_ROMNB_MASK	0xff000000
++#define SYSMEM_SRCI_NEW_ROMNB_SHIFT	24
++#define SYSMEM_SRCI_NEW_SRNB_MASK	0x00ff0000
++#define SYSMEM_SRCI_NEW_SRNB_SHIFT	16
++
+ struct sbsocramregs {
+ 	u32 coreinfo;
+ 	u32 bwalloc;
+@@ -659,6 +668,7 @@ static u32 brcmf_chip_sysmem_ramsize(struct brcmf_core_priv *sysmem)
+ 	u32 memsize = 0;
+ 	u32 coreinfo;
+ 	u32 idx;
++	u32 nrb;
+ 	u32 nb;
+ 	u32 banksize;
+ 
+@@ -666,10 +676,20 @@ static u32 brcmf_chip_sysmem_ramsize(struct brcmf_core_priv *sysmem)
+ 		brcmf_chip_resetcore(&sysmem->pub, 0, 0, 0);
+ 
+ 	coreinfo = brcmf_chip_core_read32(sysmem, SYSMEMREGOFFS(coreinfo));
+-	nb = (coreinfo & SRCI_SRNB_MASK) >> SRCI_SRNB_SHIFT;
++	if (sysmem->pub.rev >= 12) {
++		nrb = (coreinfo & SYSMEM_SRCI_NEW_ROMNB_MASK) >>
++		      SYSMEM_SRCI_NEW_ROMNB_SHIFT;
++		nb = (coreinfo & SYSMEM_SRCI_NEW_SRNB_MASK) >>
++		     SYSMEM_SRCI_NEW_SRNB_SHIFT;
++	} else {
++		nrb = (coreinfo & SYSMEM_SRCI_ROMNB_MASK) >>
++		      SYSMEM_SRCI_ROMNB_SHIFT;
++		nb = (coreinfo & SYSMEM_SRCI_SRNB_MASK) >>
++		     SYSMEM_SRCI_SRNB_SHIFT;
++	}
+ 
+ 	for (idx = 0; idx < nb; idx++) {
+-		brcmf_chip_socram_banksize(sysmem, idx, &banksize);
++		brcmf_chip_socram_banksize(sysmem, idx + nrb, &banksize);
+ 		memsize += banksize;
+ 	}
+ 
+@@ -1353,14 +1373,15 @@ static inline void
+ brcmf_chip_ca7_set_passive(struct brcmf_chip_priv *chip)
+ {
+ 	struct brcmf_core *core;
++	int i;
+ 
+ 	brcmf_chip_disable_arm(chip, BCMA_CORE_ARM_CA7);
+ 
+-	core = brcmf_chip_get_core(&chip->pub, BCMA_CORE_80211);
+-	brcmf_chip_resetcore(core, D11_BCMA_IOCTL_PHYRESET |
+-				   D11_BCMA_IOCTL_PHYCLOCKEN,
+-			     D11_BCMA_IOCTL_PHYCLOCKEN,
+-			     D11_BCMA_IOCTL_PHYCLOCKEN);
++	/* Leave all D11 cores disabled for the firmware to enable. */
++	for (i = 0; (core = brcmf_chip_get_d11core(&chip->pub, i)); i++)
++		brcmf_chip_coredisable(core, D11_BCMA_IOCTL_PHYRESET |
++				       D11_BCMA_IOCTL_PHYCLOCKEN,
++				       D11_BCMA_IOCTL_PHYCLOCKEN);
+ }
+ 
+ static bool brcmf_chip_ca7_set_active(struct brcmf_chip_priv *chip, u32 rstvec)
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/commonring.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/commonring.c
+index e44236cb2..881505b99 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/commonring.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/commonring.c
+@@ -28,6 +28,16 @@ void brcmf_commonring_register_cb(struct brcmf_commonring *commonring,
+ }
+ 
+ 
++/* Both run outside the ring lock and may sleep */
++void brcmf_commonring_register_pm_cb(struct brcmf_commonring *commonring,
++				     void (*cr_wake)(void *ctx),
++				     void (*cr_idle)(void *ctx))
++{
++	commonring->cr_wake = cr_wake;
++	commonring->cr_idle = cr_idle;
++}
++
++
+ void brcmf_commonring_config(struct brcmf_commonring *commonring, u16 depth,
+ 			     u16 item_len, void *buf_addr)
+ {
+@@ -53,6 +63,8 @@ void brcmf_commonring_lock(struct brcmf_commonring *commonring)
+ {
+ 	unsigned long flags;
+ 
++	if (commonring->cr_wake)
++		commonring->cr_wake(commonring->cr_ctx);
+ 	spin_lock_irqsave(&commonring->lock, flags);
+ 	commonring->flags = flags;
+ }
+@@ -62,6 +74,8 @@ void brcmf_commonring_unlock(struct brcmf_commonring *commonring)
+ 		__releases(&commonring->lock)
+ {
+ 	spin_unlock_irqrestore(&commonring->lock, commonring->flags);
++	if (commonring->cr_idle)
++		commonring->cr_idle(commonring->cr_ctx);
+ }
+ 
+ 
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/commonring.h b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/commonring.h
+index 7fb11f482..a27be6d7b 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/commonring.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/commonring.h
+@@ -20,6 +20,8 @@ struct brcmf_commonring {
+ 	int (*cr_update_wptr)(void *ctx);
+ 	int (*cr_write_rptr)(void *ctx);
+ 	int (*cr_write_wptr)(void *ctx);
++	void (*cr_wake)(void *ctx);
++	void (*cr_idle)(void *ctx);
+ 
+ 	void *cr_ctx;
+ 
+@@ -38,6 +40,9 @@ void brcmf_commonring_register_cb(struct brcmf_commonring *commonring,
+ 				  int (*cr_update_wptr)(void *ctx),
+ 				  int (*cr_write_rptr)(void *ctx),
+ 				  int (*cr_write_wptr)(void *ctx), void *ctx);
++void brcmf_commonring_register_pm_cb(struct brcmf_commonring *commonring,
++				     void (*cr_wake)(void *ctx),
++				     void (*cr_idle)(void *ctx));
+ void brcmf_commonring_config(struct brcmf_commonring *commonring, u16 depth,
+ 			     u16 item_len, void *buf_addr);
+ void brcmf_commonring_lock(struct brcmf_commonring *commonring);
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c
+index 92ec269f4..d054d33f3 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c
+@@ -13,6 +13,7 @@
+ #include <net/addrconf.h>
+ #include <net/ieee80211_radiotap.h>
+ #include <net/ipv6.h>
++#include <brcm_hw_ids.h>
+ #include <brcmu_utils.h>
+ #include <brcmu_wifi.h>
+ 
+@@ -97,6 +98,7 @@ void brcmf_configure_arp_nd_offload(struct brcmf_if *ifp, bool enable)
+ {
+ 	s32 err;
+ 	u32 mode;
++	bool nd_enable = enable;
+ 
+ 	if (enable && brcmf_is_apmode_operating(ifp->drvr->wiphy)) {
+ 		brcmf_dbg(TRACE, "Skip ARP/ND offload enable when soft AP is running\n");
+@@ -125,7 +127,21 @@ void brcmf_configure_arp_nd_offload(struct brcmf_if *ifp, bool enable)
+ 		}
+ 	}
+ 
+-	err = brcmf_fil_iovar_int_set(ifp, "ndoe", enable);
++	/* With ND offload on while awake, the Apple firmware for the BCM4355
++	 * and BCM4364 makes IPv6 downloads drop to low rates. macOS runs ND
++	 * offload only in sleep, keep it off on this chip.
++	 */
++	if (nd_enable &&
++	    (ifp->drvr->bus_if->chip == BRCM_CC_4355_CHIP_ID ||
++	     ifp->drvr->bus_if->chip == BRCM_CC_4364_CHIP_ID) &&
++	    ifp->drvr->settings->board_type &&
++	    !strncmp(ifp->drvr->settings->board_type, "apple,", 6)) {
++		brcmf_dbg(TRACE, "Skip ND offload enable on BCM%x, board_type=%s\n",
++			  ifp->drvr->bus_if->chip, ifp->drvr->settings->board_type);
++		nd_enable = false;
++	}
++
++	err = brcmf_fil_iovar_int_set(ifp, "ndoe", nd_enable);
+ 	if (err) {
+ 		brcmf_dbg(TRACE, "failed to configure (%d) ND offload err = %d\n",
+ 			  enable, err);
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
+index ff47d4827..005f128d2 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
+@@ -14,6 +14,7 @@
+ 
+ #include <brcmu_utils.h>
+ #include <brcmu_wifi.h>
++#include <brcm_hw_ids.h>
+ 
+ #include "core.h"
+ #include "debug.h"
+@@ -47,6 +48,8 @@
+ #define MSGBUF_TYPE_RX_CMPLT			0x12
+ #define MSGBUF_TYPE_LPBK_DMAXFER		0x13
+ #define MSGBUF_TYPE_LPBK_DMAXFER_CMPLT		0x14
++#define MSGBUF_TYPE_H2D_MAILBOX_DATA		0x23
++#define MSGBUF_TYPE_D2H_MAILBOX_DATA		0x24
+ 
+ #define NR_TX_PKTIDS				2048
+ #define NR_RX_PKTIDS				1024
+@@ -218,6 +221,19 @@ struct msgbuf_flowring_flush_resp {
+ 	__le32				rsvd0[3];
+ };
+ 
++struct msgbuf_h2d_mailbox_data {
++	struct msgbuf_common_hdr	msg;
++	__le32				data;
++	__le32				rsvd0[7];
++};
++
++struct msgbuf_d2h_mailbox_data {
++	struct msgbuf_common_hdr	msg;
++	struct msgbuf_completion_hdr	compl_hdr;
++	__le32				data;
++	__le32				rsvd0[2];
++};
++
+ struct brcmf_msgbuf_work_item {
+ 	struct list_head queue;
+ 	u32 flowid;
+@@ -630,6 +646,7 @@ brcmf_msgbuf_flowring_create_worker(struct brcmf_msgbuf *msgbuf,
+ 	brcmf_commonring_config(msgbuf->flowrings[flowid],
+ 				BRCMF_H2D_TXFLOWRING_MAX_ITEM,
+ 				BRCMF_H2D_TXFLOWRING_ITEMSIZE, dma_buf);
++	atomic_set(&msgbuf->flowrings[flowid]->outstanding_tx, 0);
+ 
+ 	commonring = msgbuf->commonrings[BRCMF_H2D_MSGRING_CONTROL_SUBMIT];
+ 	brcmf_commonring_lock(commonring);
+@@ -1319,6 +1336,15 @@ brcmf_msgbuf_process_flow_ring_delete_response(struct brcmf_msgbuf *msgbuf,
+ 	brcmf_msgbuf_remove_flowring(msgbuf, flowid);
+ }
+ 
++static void brcmf_msgbuf_process_d2h_mailbox_data(struct brcmf_msgbuf *msgbuf,
++						  void *buf)
++{
++	struct msgbuf_d2h_mailbox_data *d2h_mb_data = buf;
++
++	brcmf_bus_d2h_mb_rx(msgbuf->drvr->bus_if,
++			    le32_to_cpu(d2h_mb_data->data));
++}
++
+ 
+ static void brcmf_msgbuf_process_msgtype(struct brcmf_msgbuf *msgbuf, void *buf)
+ {
+@@ -1362,6 +1388,10 @@ static void brcmf_msgbuf_process_msgtype(struct brcmf_msgbuf *msgbuf, void *buf)
+ 		brcmf_dbg(MSGBUF, "MSGBUF_TYPE_RX_CMPLT\n");
+ 		brcmf_msgbuf_process_rx_complete(msgbuf, buf);
+ 		break;
++	case MSGBUF_TYPE_D2H_MAILBOX_DATA:
++		brcmf_dbg(MSGBUF, "MSGBUF_TYPE_D2H_MAILBOX_DATA\n");
++		brcmf_msgbuf_process_d2h_mailbox_data(msgbuf, buf);
++		break;
+ 	default:
+ 		bphy_err(drvr, "Unsupported msgtype %d\n", msg->msgtype);
+ 		break;
+@@ -1450,8 +1480,13 @@ void brcmf_msgbuf_delete_flowring(struct brcmf_pub *drvr, u16 flowid)
+ 	flow->rings[flowid]->status = RING_CLOSING;
+ 	brcmf_commonring_unlock(commonring_del);
+ 
+-	/* wait for commonring txflow finished */
+-	while (retry && atomic_read(&commonring_del->outstanding_tx)) {
++	/*
++	 * Wait for commonring txflow finished. The BCM4377 firmware returns
++	 * the tx status of the posted packets only on the delete request,
++	 * before the delete response.
++	 */
++	while (drvr->bus_if->chip != BRCM_CC_4377_CHIP_ID && retry &&
++	       atomic_read(&commonring_del->outstanding_tx)) {
+ 		usleep_range(5000, 10000);
+ 		retry--;
+ 	}
+@@ -1500,6 +1535,35 @@ void brcmf_msgbuf_delete_flowring(struct brcmf_pub *drvr, u16 flowid)
+ 	}
+ }
+ 
++int brcmf_msgbuf_h2d_mb_write(struct brcmf_pub *drvr, u32 data)
++{
++	struct brcmf_msgbuf *msgbuf = (struct brcmf_msgbuf *)drvr->proto->pd;
++	struct brcmf_commonring *commonring;
++	struct msgbuf_h2d_mailbox_data *request;
++	void *ret_ptr;
++	int err;
++
++	commonring = msgbuf->commonrings[BRCMF_H2D_MSGRING_CONTROL_SUBMIT];
++	brcmf_commonring_lock(commonring);
++	ret_ptr = brcmf_commonring_reserve_for_write(commonring);
++	if (!ret_ptr) {
++		bphy_err(drvr, "Failed to reserve space in commonring\n");
++		brcmf_commonring_unlock(commonring);
++		return -ENOMEM;
++	}
++
++	request = (struct msgbuf_h2d_mailbox_data *)ret_ptr;
++	memset(request, 0, sizeof(*request));
++	request->msg.msgtype = MSGBUF_TYPE_H2D_MAILBOX_DATA;
++	request->msg.ifidx = 0xff;
++	request->data = cpu_to_le32(data);
++
++	err = brcmf_commonring_write_complete(commonring);
++	brcmf_commonring_unlock(commonring);
++
++	return err;
++}
++
+ #ifdef DEBUG
+ static int brcmf_msgbuf_stats_read(struct seq_file *seq, void *data)
+ {
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.h b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.h
+index 6a849f4a9..18b56d078 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.h
+@@ -32,12 +32,17 @@ int brcmf_proto_msgbuf_rx_trigger(struct device *dev);
+ void brcmf_msgbuf_delete_flowring(struct brcmf_pub *drvr, u16 flowid);
+ int brcmf_proto_msgbuf_attach(struct brcmf_pub *drvr);
+ void brcmf_proto_msgbuf_detach(struct brcmf_pub *drvr);
++int brcmf_msgbuf_h2d_mb_write(struct brcmf_pub *drvr, u32 data);
+ #else
+ static inline int brcmf_proto_msgbuf_attach(struct brcmf_pub *drvr)
+ {
+ 	return 0;
+ }
+ static inline void brcmf_proto_msgbuf_detach(struct brcmf_pub *drvr) {}
++static inline int brcmf_msgbuf_h2d_mb_write(struct brcmf_pub *drvr, u32 data)
++{
++	return -EOPNOTSUPP;
++}
+ #endif
+ 
+ #endif /* BRCMFMAC_MSGBUF_H */
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+index 17bae04c1..0553f3970 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+@@ -7,6 +7,7 @@
+ #include <linux/module.h>
+ #include <linux/firmware.h>
+ #include <linux/pci.h>
++#include <linux/suspend.h>
+ #include <linux/vmalloc.h>
+ #include <linux/delay.h>
+ #include <linux/interrupt.h>
+@@ -219,7 +220,15 @@ static const struct brcmf_firmware_mapping brcmf_pcie_fwnames[] = {
+ #define BRCMF_PCIE_SHARED_VERSION_MASK		0x00FF
+ #define BRCMF_PCIE_SHARED_DMA_INDEX		0x10000
+ #define BRCMF_PCIE_SHARED_DMA_2B_IDX		0x100000
++#define BRCMF_PCIE_SHARED_USE_MAILBOX		0x2000000
+ #define BRCMF_PCIE_SHARED_HOSTRDY_DB1		0x10000000
++#define BRCMF_PCIE_SHARED_INBAND_DS		0x40000000
++#define BRCMF_PCIE_SHARED_DAR			0x80000000
++
++#define BRCMF_HOSTCAP_H2D_ENABLE_HOSTRDY	0x400
++#define BRCMF_HOSTCAP_DS_NO_OOB_DW		0x1000
++#define BRCMF_HOSTCAP_DS_INBAND_DW		0x2000
++#define BRCMF_HOSTCAP_H2D_DAR			0x10000
+ 
+ #define BRCMF_PCIE_FLAGS_HTOD_SPLIT		0x4000
+ #define BRCMF_PCIE_FLAGS_DTOH_SPLIT		0x8000
+@@ -235,6 +244,8 @@ static const struct brcmf_firmware_mapping brcmf_pcie_fwnames[] = {
+ #define BRCMF_SHARED_DMA_SCRATCH_ADDR_OFFSET	56
+ #define BRCMF_SHARED_DMA_RINGUPD_LEN_OFFSET	64
+ #define BRCMF_SHARED_DMA_RINGUPD_ADDR_OFFSET	68
++#define BRCMF_SHARED_HOST_CAP_OFFSET		84
++#define BRCMF_SHARED_HOST_CAP2_OFFSET		112
+ 
+ #define BRCMF_RING_H2D_RING_COUNT_OFFSET	0
+ #define BRCMF_RING_D2H_RING_COUNT_OFFSET	1
+@@ -265,6 +276,11 @@ static const struct brcmf_firmware_mapping brcmf_pcie_fwnames[] = {
+ #define BRCMF_H2D_HOST_DS_ACK			0x00000002
+ #define BRCMF_H2D_HOST_D0_INFORM_IN_USE		0x00000008
+ #define BRCMF_H2D_HOST_D0_INFORM		0x00000010
++#define BRCMF_H2D_HOST_DW_DEASSERT		0x00000020
++#define BRCMF_H2D_HOST_DW_ASSERT		0x00000040
++
++#define BRCMF_PCIE_DS_IDLE_MS			200
++#define BRCMF_PCIE_DS_EXIT_TIMEOUT		msecs_to_jiffies(500)
+ 
+ #define BRCMF_PCIE_MBDATA_TIMEOUT		msecs_to_jiffies(2000)
+ 
+@@ -280,6 +296,7 @@ static const struct brcmf_firmware_mapping brcmf_pcie_fwnames[] = {
+ #define BRCMF_PCIE_CFGREG_PML1_SUB_CTRL1	0x248
+ #define BRCMF_PCIE_CFGREG_REG_BAR2_CONFIG	0x4E0
+ #define BRCMF_PCIE_CFGREG_REG_BAR3_CONFIG	0x4F4
++#define BRCMF_PCIE_CFGREG_TLCNTRL_5		0x814
+ #define BRCMF_PCIE_LINK_STATUS_CTRL_ASPM_ENAB	3
+ 
+ /* Magic number at a magic location to find RAM size */
+@@ -315,6 +332,8 @@ struct brcmf_pcie_shared_info {
+ 	void *ringupd;
+ 	dma_addr_t ringupd_dmahandle;
+ 	u8 version;
++	bool mb_via_ctl;
++	bool hostrdy;
+ };
+ 
+ #define BRCMF_OTP_MAX_PARAM_LEN 16
+@@ -326,6 +345,15 @@ struct brcmf_otp_params {
+ 	bool valid;
+ };
+ 
++enum brcmf_pcie_ds_state {
++	BRCMF_PCIE_DS_NONE,
++	BRCMF_PCIE_DS_ALLOWED,
++	BRCMF_PCIE_DS_SLEEP_PEND,
++	BRCMF_PCIE_DS_SLEEP,
++	BRCMF_PCIE_DS_EXIT_WAIT,
++	BRCMF_PCIE_DS_AWAKE,
++};
++
+ struct brcmf_pciedev_info {
+ 	enum brcmf_pcie_state state;
+ 	bool in_irq;
+@@ -342,11 +370,12 @@ struct brcmf_pciedev_info {
+ 	u32 ram_base;
+ 	u32 ram_size;
+ 	struct brcmf_chip *ci;
+-	u32 coreid;
+ 	struct brcmf_pcie_shared_info shared;
+ 	wait_queue_head_t mbdata_resp_wait;
+ 	bool mbdata_completed;
+ 	bool irq_allocated;
++	bool irq_ready;
++	bool have_msi;
+ 	bool wowl_enabled;
+ 	u8 dma_idx_sz;
+ 	void *idxbuf;
+@@ -358,6 +387,18 @@ struct brcmf_pciedev_info {
+ 	struct brcmf_mp_device *settings;
+ 	struct brcmf_otp_params otp;
+ 	bool fwseed;
++	/* protects ds_state, ds_active and ds_suspend */
++	spinlock_t ds_lock;
++	enum brcmf_pcie_ds_state ds_state;
++	int ds_active;
++	bool ds_suspend;
++	/* serializes the deep sleep mailbox messages */
++	struct mutex ds_mutex;
++	struct task_struct *ds_sender;
++	/* the interrupt thread while it runs */
++	struct task_struct *irq_thread;
++	wait_queue_head_t ds_wait;
++	struct delayed_work ds_deassert_work;
+ #ifdef DEBUG
+ 	u32 console_interval;
+ 	bool console_active;
+@@ -433,8 +474,6 @@ struct brcmf_pcie_reginfo {
+ 	u32 intmask;
+ 	u32 mailboxint;
+ 	u32 mailboxmask;
+-	u32 h2d_mailbox_0;
+-	u32 h2d_mailbox_1;
+ 	u32 int_d2h_db;
+ 	u32 int_fn0;
+ };
+@@ -443,8 +482,6 @@ static const struct brcmf_pcie_reginfo brcmf_reginfo_default = {
+ 	.intmask = BRCMF_PCIE_PCIE2REG_INTMASK,
+ 	.mailboxint = BRCMF_PCIE_PCIE2REG_MAILBOXINT,
+ 	.mailboxmask = BRCMF_PCIE_PCIE2REG_MAILBOXMASK,
+-	.h2d_mailbox_0 = BRCMF_PCIE_PCIE2REG_H2D_MAILBOX_0,
+-	.h2d_mailbox_1 = BRCMF_PCIE_PCIE2REG_H2D_MAILBOX_1,
+ 	.int_d2h_db = BRCMF_PCIE_MB_INT_D2H_DB,
+ 	.int_fn0 = BRCMF_PCIE_MB_INT_FN0,
+ };
+@@ -453,8 +490,6 @@ static const struct brcmf_pcie_reginfo brcmf_reginfo_64 = {
+ 	.intmask = BRCMF_PCIE_64_PCIE2REG_INTMASK,
+ 	.mailboxint = BRCMF_PCIE_64_PCIE2REG_MAILBOXINT,
+ 	.mailboxmask = BRCMF_PCIE_64_PCIE2REG_MAILBOXMASK,
+-	.h2d_mailbox_0 = BRCMF_PCIE_64_PCIE2REG_H2D_MAILBOX_0,
+-	.h2d_mailbox_1 = BRCMF_PCIE_64_PCIE2REG_H2D_MAILBOX_1,
+ 	.int_d2h_db = BRCMF_PCIE_64_MB_INT_D2H_DB,
+ 	.int_fn0 = 0,
+ };
+@@ -493,6 +528,46 @@ brcmf_pcie_write_reg32(struct brcmf_pciedev_info *devinfo, u32 reg_offset,
+ 	iowrite32(value, address);
+ }
+ 
++static bool
++brcmf_pcie_use_pcie2_bar0_window(struct brcmf_pciedev_info *devinfo)
++{
++	struct brcmf_core *core;
++
++	if (!devinfo->ci)
++		return false;
++
++	core = brcmf_chip_get_core(devinfo->ci, BCMA_CORE_PCIE2);
++	return core && core->rev >= 64;
++}
++
++static u32
++brcmf_pcie_pcie2_reg_offset(struct brcmf_pciedev_info *devinfo,
++			    u32 reg_offset)
++{
++	if (brcmf_pcie_use_pcie2_bar0_window(devinfo))
++		return BRCMF_PCIE_BARO_PCIE_ENUM_OFFSET + reg_offset;
++
++	return reg_offset;
++}
++
++static u32
++brcmf_pcie_read_pcie32(struct brcmf_pciedev_info *devinfo, u32 reg_offset)
++{
++	return brcmf_pcie_read_reg32(devinfo,
++				     brcmf_pcie_pcie2_reg_offset(devinfo,
++								 reg_offset));
++}
++
++static void
++brcmf_pcie_write_pcie32(struct brcmf_pciedev_info *devinfo, u32 reg_offset,
++			u32 value)
++{
++	brcmf_pcie_write_reg32(devinfo,
++			       brcmf_pcie_pcie2_reg_offset(devinfo,
++							   reg_offset),
++			       value);
++}
++
+ 
+ static u8
+ brcmf_pcie_read_tcm8(struct brcmf_pciedev_info *devinfo, u32 mem_offset)
+@@ -686,8 +761,29 @@ static void brcmf_pcie_reset_device(struct brcmf_pciedev_info *devinfo)
+ 
+ 	/* Watchdog reset */
+ 	brcmf_pcie_select_core(devinfo, BCMA_CORE_CHIPCOMMON);
+-	WRITECC32(devinfo, watchdog, 4);
+-	msleep(100);
++	core = brcmf_chip_get_chipcommon(devinfo->ci);
++	if (core->rev >= 65) {
++		u32 mask = CC_WD_SSRESET_PCIE_F0_EN;
++
++		core = brcmf_chip_get_core(devinfo->ci, BCMA_CORE_PCIE2);
++		if (core->rev < 66)
++			mask |= CC_WD_SSRESET_PCIE_ALL_FN_EN;
++
++		val = READCC32(devinfo, watchdog);
++		val &= ~CC_WD_ENABLE_MASK;
++		val |= mask;
++		WRITECC32(devinfo, watchdog, val);
++		val &= ~CC_WD_COUNTER_MASK;
++		val |= 4;
++		WRITECC32(devinfo, watchdog, val);
++		fsleep(10000);
++		val = READCC32(devinfo, intstatus);
++		val |= mask;
++		WRITECC32(devinfo, intstatus, val);
++	} else {
++		WRITECC32(devinfo, watchdog, 4);
++		msleep(100);
++	}
+ 
+ 	/* Restore ASPM */
+ 	brcmf_pcie_select_core(devinfo, BCMA_CORE_PCIE2);
+@@ -697,16 +793,13 @@ static void brcmf_pcie_reset_device(struct brcmf_pciedev_info *devinfo)
+ 	core = brcmf_chip_get_core(devinfo->ci, BCMA_CORE_PCIE2);
+ 	if (core->rev <= 13) {
+ 		for (i = 0; i < ARRAY_SIZE(cfg_offset); i++) {
+-			brcmf_pcie_write_reg32(devinfo,
+-					       BRCMF_PCIE_PCIE2REG_CONFIGADDR,
+-					       cfg_offset[i]);
+-			val = brcmf_pcie_read_reg32(devinfo,
+-				BRCMF_PCIE_PCIE2REG_CONFIGDATA);
++			brcmf_pcie_write_pcie32(devinfo, BRCMF_PCIE_PCIE2REG_CONFIGADDR,
++						cfg_offset[i]);
++			val = brcmf_pcie_read_pcie32(devinfo, BRCMF_PCIE_PCIE2REG_CONFIGDATA);
+ 			brcmf_dbg(PCIE, "config offset 0x%04x, value 0x%04x\n",
+ 				  cfg_offset[i], val);
+-			brcmf_pcie_write_reg32(devinfo,
+-					       BRCMF_PCIE_PCIE2REG_CONFIGDATA,
+-					       val);
++			brcmf_pcie_write_pcie32(devinfo, BRCMF_PCIE_PCIE2REG_CONFIGDATA,
++						val);
+ 		}
+ 	}
+ }
+@@ -718,9 +811,12 @@ static void brcmf_pcie_attach(struct brcmf_pciedev_info *devinfo)
+ 
+ 	/* BAR1 window may not be sized properly */
+ 	brcmf_pcie_select_core(devinfo, BCMA_CORE_PCIE2);
+-	brcmf_pcie_write_reg32(devinfo, BRCMF_PCIE_PCIE2REG_CONFIGADDR, 0x4e0);
+-	config = brcmf_pcie_read_reg32(devinfo, BRCMF_PCIE_PCIE2REG_CONFIGDATA);
+-	brcmf_pcie_write_reg32(devinfo, BRCMF_PCIE_PCIE2REG_CONFIGDATA, config);
++	brcmf_pcie_write_pcie32(devinfo, BRCMF_PCIE_PCIE2REG_CONFIGADDR,
++				0x4e0);
++	config = brcmf_pcie_read_pcie32(devinfo,
++					BRCMF_PCIE_PCIE2REG_CONFIGDATA);
++	brcmf_pcie_write_pcie32(devinfo, BRCMF_PCIE_PCIE2REG_CONFIGDATA,
++				config);
+ 
+ 	device_wakeup_enable(&devinfo->pdev->dev);
+ }
+@@ -739,6 +835,21 @@ static int brcmf_pcie_enter_download_state(struct brcmf_pciedev_info *devinfo)
+ 		brcmf_pcie_write_reg32(devinfo, BRCMF_PCIE_ARMCR4REG_BANKPDA,
+ 				       0);
+ 	}
++	if (brcmf_pcie_use_pcie2_bar0_window(devinfo)) {
++		brcmf_pcie_write_pcie32(devinfo,
++					devinfo->reginfo->mailboxmask, 0);
++		brcmf_pcie_write_pcie32(devinfo,
++					devinfo->reginfo->mailboxint,
++					0xffffffff);
++		pci_write_config_dword(devinfo->pdev, BRCMF_PCIE_REG_INTMASK,
++				       0);
++		brcmf_pcie_write_pcie32(devinfo,
++					BRCMF_PCIE_PCIE2REG_CONFIGADDR,
++					BRCMF_PCIE_CFGREG_TLCNTRL_5);
++		brcmf_pcie_write_pcie32(devinfo,
++					BRCMF_PCIE_PCIE2REG_CONFIGDATA,
++					0xffffffff);
++	}
+ 	return 0;
+ }
+ 
+@@ -769,6 +880,18 @@ brcmf_pcie_send_mb_data(struct brcmf_pciedev_info *devinfo, u32 htod_mb_data)
+ 	u32 i;
+ 
+ 	shared = &devinfo->shared;
++	if (shared->mb_via_ctl) {
++		struct pci_dev *pdev = devinfo->pdev;
++		struct brcmf_bus *bus = dev_get_drvdata(&pdev->dev);
++		int ret;
++
++		ret = brcmf_msgbuf_h2d_mb_write(bus->drvr, htod_mb_data);
++		if (ret < 0)
++			brcmf_err(bus, "Failed to send H2D mailbox data (%d)\n",
++				  ret);
++		return ret;
++	}
++
+ 	addr = shared->htod_mb_data_addr;
+ 	cur_htod_mb_data = brcmf_pcie_read_tcm32(devinfo, addr);
+ 
+@@ -797,29 +920,219 @@ brcmf_pcie_send_mb_data(struct brcmf_pciedev_info *devinfo, u32 htod_mb_data)
+ }
+ 
+ 
+-static void brcmf_pcie_handle_mb_data(struct brcmf_pciedev_info *devinfo)
++static int brcmf_pcie_ds_send(struct brcmf_pciedev_info *devinfo, u32 data)
+ {
+-	struct brcmf_pcie_shared_info *shared;
+-	u32 addr;
+-	u32 dtoh_mb_data;
++	int err;
+ 
+-	shared = &devinfo->shared;
+-	addr = shared->dtoh_mb_data_addr;
+-	dtoh_mb_data = brcmf_pcie_read_tcm32(devinfo, addr);
++	mutex_lock(&devinfo->ds_mutex);
++	WRITE_ONCE(devinfo->ds_sender, current);
++	err = brcmf_pcie_send_mb_data(devinfo, data);
++	WRITE_ONCE(devinfo->ds_sender, NULL);
++	mutex_unlock(&devinfo->ds_mutex);
+ 
+-	if (!dtoh_mb_data)
++	return err;
++}
++
++/* The handshake messages themselves go through the hooked rings */
++static bool brcmf_pcie_ds_skip(struct brcmf_pciedev_info *devinfo)
++{
++	return READ_ONCE(devinfo->ds_state) == BRCMF_PCIE_DS_NONE ||
++	       READ_ONCE(devinfo->ds_sender) == current;
++}
++
++static bool brcmf_pcie_ds_idle_locked(struct brcmf_pciedev_info *devinfo)
++{
++	lockdep_assert_held(&devinfo->ds_lock);
++
++	if (devinfo->ds_active || devinfo->ds_suspend)
++		return false;
++
++	if (devinfo->ds_state == BRCMF_PCIE_DS_SLEEP_PEND) {
++		devinfo->ds_state = BRCMF_PCIE_DS_SLEEP;
++		return true;
++	}
++	if (devinfo->ds_state == BRCMF_PCIE_DS_AWAKE)
++		mod_delayed_work(system_dfl_wq, &devinfo->ds_deassert_work,
++				 msecs_to_jiffies(BRCMF_PCIE_DS_IDLE_MS));
++	return false;
++}
++
++/* Without the ack the device stays awake */
++static void brcmf_pcie_ds_ack(struct brcmf_pciedev_info *devinfo)
++{
++	if (!brcmf_pcie_ds_send(devinfo, BRCMF_H2D_HOST_DS_ACK))
+ 		return;
+ 
+-	brcmf_pcie_write_tcm32(devinfo, addr, 0);
++	spin_lock(&devinfo->ds_lock);
++	if (devinfo->ds_state == BRCMF_PCIE_DS_SLEEP)
++		devinfo->ds_state = BRCMF_PCIE_DS_ALLOWED;
++	spin_unlock(&devinfo->ds_lock);
++}
++
++static bool brcmf_pcie_ds_exited(struct brcmf_pciedev_info *devinfo)
++{
++	return READ_ONCE(devinfo->ds_state) != BRCMF_PCIE_DS_EXIT_WAIT ||
++	       READ_ONCE(devinfo->state) != BRCMFMAC_PCIE_STATE_UP;
++}
++
++static void brcmf_pcie_ds_wake(struct brcmf_pciedev_info *devinfo)
++{
++	bool up, assert = false, wait;
++
++	if (brcmf_pcie_ds_skip(devinfo))
++		return;
++
++	/* A device that is not up does not answer */
++	up = READ_ONCE(devinfo->state) == BRCMFMAC_PCIE_STATE_UP;
++	spin_lock(&devinfo->ds_lock);
++	devinfo->ds_active++;
++	if (up && devinfo->ds_state == BRCMF_PCIE_DS_SLEEP) {
++		devinfo->ds_state = BRCMF_PCIE_DS_EXIT_WAIT;
++		assert = true;
++	}
++	wait = up && devinfo->ds_state == BRCMF_PCIE_DS_EXIT_WAIT;
++	spin_unlock(&devinfo->ds_lock);
++
++	if (assert) {
++		brcmf_dbg(PCIE, "deep sleep: assert device wake\n");
++		if (brcmf_pcie_ds_send(devinfo, BRCMF_H2D_HOST_DW_ASSERT)) {
++			spin_lock(&devinfo->ds_lock);
++			if (devinfo->ds_state == BRCMF_PCIE_DS_EXIT_WAIT)
++				devinfo->ds_state = BRCMF_PCIE_DS_SLEEP;
++			spin_unlock(&devinfo->ds_lock);
++			wake_up(&devinfo->ds_wait);
++			return;
++		}
++	}
++	if (!wait)
++		return;
++
++	/* The exit note arrives through the interrupt thread itself */
++	if (READ_ONCE(devinfo->irq_thread) == current) {
++		usleep_range(1000, 1100);
++		return;
++	}
++	if (wait_event_timeout(devinfo->ds_wait, brcmf_pcie_ds_exited(devinfo),
++			       BRCMF_PCIE_DS_EXIT_TIMEOUT))
++		return;
++
++	brcmf_err(dev_get_drvdata(&devinfo->pdev->dev),
++		  "no deep sleep exit after device wake\n");
++	spin_lock(&devinfo->ds_lock);
++	if (devinfo->ds_state == BRCMF_PCIE_DS_EXIT_WAIT)
++		devinfo->ds_state = BRCMF_PCIE_DS_AWAKE;
++	spin_unlock(&devinfo->ds_lock);
++}
++
++static void brcmf_pcie_ds_idle(struct brcmf_pciedev_info *devinfo)
++{
++	bool ack;
++
++	if (brcmf_pcie_ds_skip(devinfo))
++		return;
+ 
++	spin_lock(&devinfo->ds_lock);
++	devinfo->ds_active--;
++	ack = brcmf_pcie_ds_idle_locked(devinfo);
++	spin_unlock(&devinfo->ds_lock);
++
++	if (ack) {
++		brcmf_dbg(PCIE, "deep sleep: ack pending request\n");
++		brcmf_pcie_ds_ack(devinfo);
++	}
++}
++
++static void brcmf_pcie_ds_deassert_worker(struct work_struct *work)
++{
++	struct brcmf_pciedev_info *devinfo =
++		container_of(work, struct brcmf_pciedev_info,
++			     ds_deassert_work.work);
++	bool deassert = false;
++
++	spin_lock(&devinfo->ds_lock);
++	if (devinfo->ds_state == BRCMF_PCIE_DS_AWAKE && !devinfo->ds_active &&
++	    !devinfo->ds_suspend) {
++		devinfo->ds_state = BRCMF_PCIE_DS_ALLOWED;
++		deassert = true;
++	}
++	spin_unlock(&devinfo->ds_lock);
++
++	if (!deassert)
++		return;
++
++	brcmf_dbg(PCIE, "deep sleep: deassert device wake\n");
++	if (brcmf_pcie_ds_send(devinfo, BRCMF_H2D_HOST_DW_DEASSERT)) {
++		spin_lock(&devinfo->ds_lock);
++		if (devinfo->ds_state == BRCMF_PCIE_DS_ALLOWED)
++			devinfo->ds_state = BRCMF_PCIE_DS_AWAKE;
++		spin_unlock(&devinfo->ds_lock);
++	}
++}
++
++static void brcmf_pcie_ds_enter_req(struct brcmf_pciedev_info *devinfo)
++{
++	bool ack = false;
++
++	if (devinfo->ds_state == BRCMF_PCIE_DS_NONE) {
++		brcmf_pcie_send_mb_data(devinfo, BRCMF_H2D_HOST_DS_ACK);
++		return;
++	}
++
++	spin_lock(&devinfo->ds_lock);
++	if (devinfo->ds_state == BRCMF_PCIE_DS_ALLOWED) {
++		devinfo->ds_state = BRCMF_PCIE_DS_SLEEP_PEND;
++		ack = brcmf_pcie_ds_idle_locked(devinfo);
++	} else {
++		brcmf_dbg(PCIE, "deep sleep request in state %d\n",
++			  devinfo->ds_state);
++	}
++	spin_unlock(&devinfo->ds_lock);
++
++	if (ack)
++		brcmf_pcie_ds_ack(devinfo);
++}
++
++static void brcmf_pcie_ds_exit_note(struct brcmf_pciedev_info *devinfo)
++{
++	if (devinfo->ds_state == BRCMF_PCIE_DS_NONE)
++		return;
++
++	spin_lock(&devinfo->ds_lock);
++	if (devinfo->ds_state == BRCMF_PCIE_DS_EXIT_WAIT ||
++	    devinfo->ds_state == BRCMF_PCIE_DS_SLEEP) {
++		devinfo->ds_state = BRCMF_PCIE_DS_AWAKE;
++		brcmf_pcie_ds_idle_locked(devinfo);
++	}
++	spin_unlock(&devinfo->ds_lock);
++	wake_up(&devinfo->ds_wait);
++}
++
++static void brcmf_pcie_ring_ds_wake(void *ctx)
++{
++	struct brcmf_pcie_ringbuf *ring = ctx;
++
++	brcmf_pcie_ds_wake(ring->devinfo);
++}
++
++static void brcmf_pcie_ring_ds_idle(void *ctx)
++{
++	struct brcmf_pcie_ringbuf *ring = ctx;
++
++	brcmf_pcie_ds_idle(ring->devinfo);
++}
++
++static void brcmf_pcie_handle_mb_data(struct brcmf_pciedev_info *devinfo,
++				      u32 dtoh_mb_data)
++{
+ 	brcmf_dbg(PCIE, "D2H_MB_DATA: 0x%04x\n", dtoh_mb_data);
+ 	if (dtoh_mb_data & BRCMF_D2H_DEV_DS_ENTER_REQ)  {
+ 		brcmf_dbg(PCIE, "D2H_MB_DATA: DEEP SLEEP REQ\n");
+-		brcmf_pcie_send_mb_data(devinfo, BRCMF_H2D_HOST_DS_ACK);
+-		brcmf_dbg(PCIE, "D2H_MB_DATA: sent DEEP SLEEP ACK\n");
++		brcmf_pcie_ds_enter_req(devinfo);
+ 	}
+-	if (dtoh_mb_data & BRCMF_D2H_DEV_DS_EXIT_NOTE)
++	if (dtoh_mb_data & BRCMF_D2H_DEV_DS_EXIT_NOTE) {
+ 		brcmf_dbg(PCIE, "D2H_MB_DATA: DEEP SLEEP EXIT\n");
++		brcmf_pcie_ds_exit_note(devinfo);
++	}
+ 	if (dtoh_mb_data & BRCMF_D2H_DEV_D3_ACK) {
+ 		brcmf_dbg(PCIE, "D2H_MB_DATA: D3 ACK\n");
+ 		devinfo->mbdata_completed = true;
+@@ -832,6 +1145,32 @@ static void brcmf_pcie_handle_mb_data(struct brcmf_pciedev_info *devinfo)
+ }
+ 
+ 
++static void brcmf_pcie_poll_mb_data(struct brcmf_pciedev_info *devinfo)
++{
++	struct brcmf_pcie_shared_info *shared;
++	u32 addr;
++	u32 dtoh_mb_data;
++
++	shared = &devinfo->shared;
++	addr = shared->dtoh_mb_data_addr;
++	dtoh_mb_data = brcmf_pcie_read_tcm32(devinfo, addr);
++
++	if (!dtoh_mb_data)
++		return;
++
++	brcmf_pcie_write_tcm32(devinfo, addr, 0);
++
++	brcmf_pcie_handle_mb_data(devinfo, dtoh_mb_data);
++}
++
++static void brcmf_pcie_d2h_mb_rx(struct device *dev, u32 data)
++{
++	struct brcmf_bus *bus = dev_get_drvdata(dev);
++	struct brcmf_pciedev *buspub = bus->bus_priv.pcie;
++
++	brcmf_pcie_handle_mb_data(buspub->devinfo, data);
++}
++
+ static void brcmf_pcie_bus_console_init(struct brcmf_pciedev_info *devinfo)
+ {
+ 	struct brcmf_pcie_shared_info *shared;
+@@ -907,33 +1246,48 @@ static void brcmf_pcie_bus_console_read(struct brcmf_pciedev_info *devinfo,
+ 
+ static void brcmf_pcie_intr_disable(struct brcmf_pciedev_info *devinfo)
+ {
+-	brcmf_pcie_write_reg32(devinfo, devinfo->reginfo->mailboxmask, 0);
++	WRITE_ONCE(devinfo->irq_ready, false);
++	brcmf_pcie_write_pcie32(devinfo, devinfo->reginfo->mailboxmask, 0);
+ }
+ 
+ 
+ static void brcmf_pcie_intr_enable(struct brcmf_pciedev_info *devinfo)
+ {
+-	brcmf_pcie_write_reg32(devinfo, devinfo->reginfo->mailboxmask,
+-			       devinfo->reginfo->int_d2h_db |
+-			       devinfo->reginfo->int_fn0);
++	u32 mask = devinfo->reginfo->int_d2h_db | devinfo->reginfo->int_fn0;
++
++	/* Publish initialized rings before accepting firmware MSIs. */
++	smp_store_release(&devinfo->irq_ready, true);
++	brcmf_pcie_write_pcie32(devinfo, devinfo->reginfo->mailboxmask, mask);
+ }
+ 
+ static void brcmf_pcie_hostready(struct brcmf_pciedev_info *devinfo)
+ {
+-	if (devinfo->shared.flags & BRCMF_PCIE_SHARED_HOSTRDY_DB1)
+-		brcmf_pcie_write_reg32(devinfo,
+-				       devinfo->reginfo->h2d_mailbox_1, 1);
++	u32 reg;
++
++	if (!(devinfo->shared.flags & BRCMF_PCIE_SHARED_HOSTRDY_DB1))
++		return;
++
++	reg = devinfo->shared.flags & BRCMF_PCIE_SHARED_DAR ?
++		BRCMF_PCIE_64_PCIE2REG_H2D_MAILBOX_1 :
++		BRCMF_PCIE_PCIE2REG_H2D_MAILBOX_1;
++	brcmf_pcie_write_pcie32(devinfo, reg, 1);
+ }
+ 
+ static irqreturn_t brcmf_pcie_quick_check_isr(int irq, void *arg)
+ {
+ 	struct brcmf_pciedev_info *devinfo = (struct brcmf_pciedev_info *)arg;
+ 
+-	if (brcmf_pcie_read_reg32(devinfo, devinfo->reginfo->mailboxint)) {
+-		brcmf_pcie_intr_disable(devinfo);
++	if (brcmf_pcie_read_pcie32(devinfo, devinfo->reginfo->mailboxint)) {
++		brcmf_pcie_write_pcie32(devinfo,
++					devinfo->reginfo->mailboxmask, 0);
+ 		brcmf_dbg(PCIE, "Enter\n");
+ 		return IRQ_WAKE_THREAD;
+ 	}
++
++	/* mailboxint is cleared by the firmware in MSI mode */
++	if (devinfo->have_msi)
++		return IRQ_WAKE_THREAD;
++
+ 	return IRQ_NONE;
+ }
+ 
+@@ -943,23 +1297,30 @@ static irqreturn_t brcmf_pcie_isr_thread(int irq, void *arg)
+ 	struct brcmf_pciedev_info *devinfo = (struct brcmf_pciedev_info *)arg;
+ 	u32 status;
+ 
++	/* Pair with ring publication in brcmf_pcie_intr_enable(). */
++	if (!smp_load_acquire(&devinfo->irq_ready))
++		return IRQ_HANDLED;
++
+ 	devinfo->in_irq = true;
+-	status = brcmf_pcie_read_reg32(devinfo, devinfo->reginfo->mailboxint);
++	WRITE_ONCE(devinfo->irq_thread, current);
++	status = brcmf_pcie_read_pcie32(devinfo, devinfo->reginfo->mailboxint);
+ 	brcmf_dbg(PCIE, "Enter %x\n", status);
+ 	if (status) {
+-		brcmf_pcie_write_reg32(devinfo, devinfo->reginfo->mailboxint,
+-				       status);
++		brcmf_pcie_write_pcie32(devinfo, devinfo->reginfo->mailboxint, status);
+ 		if (status & devinfo->reginfo->int_fn0)
+-			brcmf_pcie_handle_mb_data(devinfo);
+-		if (status & devinfo->reginfo->int_d2h_db) {
+-			if (devinfo->state == BRCMFMAC_PCIE_STATE_UP)
+-				brcmf_proto_msgbuf_rx_trigger(
+-							&devinfo->pdev->dev);
+-		}
++			brcmf_pcie_poll_mb_data(devinfo);
++	}
++	if (devinfo->have_msi || status & devinfo->reginfo->int_d2h_db) {
++		if (devinfo->state == BRCMFMAC_PCIE_STATE_UP)
++			brcmf_proto_msgbuf_rx_trigger(&devinfo->pdev->dev);
+ 	}
+ 	brcmf_pcie_bus_console_read(devinfo, false);
+-	if (devinfo->state == BRCMFMAC_PCIE_STATE_UP)
+-		brcmf_pcie_intr_enable(devinfo);
++	if (devinfo->state == BRCMFMAC_PCIE_STATE_UP &&
++	    READ_ONCE(devinfo->irq_ready))
++		brcmf_pcie_write_pcie32(devinfo, devinfo->reginfo->mailboxmask,
++					devinfo->reginfo->int_d2h_db |
++					devinfo->reginfo->int_fn0);
++	WRITE_ONCE(devinfo->irq_thread, NULL);
+ 	devinfo->in_irq = false;
+ 	return IRQ_HANDLED;
+ }
+@@ -974,11 +1335,13 @@ static int brcmf_pcie_request_irq(struct brcmf_pciedev_info *devinfo)
+ 
+ 	brcmf_dbg(PCIE, "Enter\n");
+ 
+-	pci_enable_msi(pdev);
++	devinfo->have_msi = pci_enable_msi(pdev) >= 0;
+ 	if (request_threaded_irq(pdev->irq, brcmf_pcie_quick_check_isr,
+ 				 brcmf_pcie_isr_thread, IRQF_SHARED,
+ 				 "brcmf_pcie_intr", devinfo)) {
+-		pci_disable_msi(pdev);
++		if (devinfo->have_msi)
++			pci_disable_msi(pdev);
++		devinfo->have_msi = false;
+ 		brcmf_err(bus, "Failed to request IRQ %d\n", pdev->irq);
+ 		return -EIO;
+ 	}
+@@ -999,7 +1362,9 @@ static void brcmf_pcie_release_irq(struct brcmf_pciedev_info *devinfo)
+ 
+ 	brcmf_pcie_intr_disable(devinfo);
+ 	free_irq(pdev->irq, devinfo);
+-	pci_disable_msi(pdev);
++	if (devinfo->have_msi)
++		pci_disable_msi(pdev);
++	devinfo->have_msi = false;
+ 
+ 	msleep(50);
+ 	count = 0;
+@@ -1010,8 +1375,8 @@ static void brcmf_pcie_release_irq(struct brcmf_pciedev_info *devinfo)
+ 	if (devinfo->in_irq)
+ 		brcmf_err(bus, "Still in IRQ (processing) !!!\n");
+ 
+-	status = brcmf_pcie_read_reg32(devinfo, devinfo->reginfo->mailboxint);
+-	brcmf_pcie_write_reg32(devinfo, devinfo->reginfo->mailboxint, status);
++	status = brcmf_pcie_read_pcie32(devinfo, devinfo->reginfo->mailboxint);
++	brcmf_pcie_write_pcie32(devinfo, devinfo->reginfo->mailboxint, status);
+ 
+ 	devinfo->irq_allocated = false;
+ }
+@@ -1057,13 +1422,17 @@ static int brcmf_pcie_ring_mb_ring_bell(void *ctx)
+ {
+ 	struct brcmf_pcie_ringbuf *ring = (struct brcmf_pcie_ringbuf *)ctx;
+ 	struct brcmf_pciedev_info *devinfo = ring->devinfo;
++	u32 reg;
+ 
+ 	if (devinfo->state != BRCMFMAC_PCIE_STATE_UP)
+ 		return -EIO;
+ 
+ 	brcmf_dbg(PCIE, "RING !\n");
++	reg = devinfo->shared.flags & BRCMF_PCIE_SHARED_DAR ?
++		BRCMF_PCIE_64_PCIE2REG_H2D_MAILBOX_0 :
++		BRCMF_PCIE_PCIE2REG_H2D_MAILBOX_0;
+ 	/* Any arbitrary value will do, lets use 1 */
+-	brcmf_pcie_write_reg32(devinfo, devinfo->reginfo->h2d_mailbox_0, 1);
++	brcmf_pcie_write_pcie32(devinfo, reg, 1);
+ 
+ 	return 0;
+ }
+@@ -1171,6 +1540,10 @@ brcmf_pcie_alloc_dma_and_ring(struct brcmf_pciedev_info *devinfo, u32 ring_id,
+ 				     brcmf_pcie_ring_mb_update_wptr,
+ 				     brcmf_pcie_ring_mb_write_rptr,
+ 				     brcmf_pcie_ring_mb_write_wptr, ring);
++	if (ring_id < BRCMF_NROF_H2D_COMMON_MSGRINGS)
++		brcmf_commonring_register_pm_cb(&ring->commonring,
++						brcmf_pcie_ring_ds_wake,
++						brcmf_pcie_ring_ds_idle);
+ 
+ 	return (ring);
+ }
+@@ -1364,6 +1737,9 @@ static int brcmf_pcie_init_ringbuffers(struct brcmf_pciedev_info *devinfo)
+ 					     brcmf_pcie_ring_mb_write_rptr,
+ 					     brcmf_pcie_ring_mb_write_wptr,
+ 					     ring);
++		brcmf_commonring_register_pm_cb(&ring->commonring,
++						brcmf_pcie_ring_ds_wake,
++						brcmf_pcie_ring_ds_idle);
+ 		ring->w_idx_addr = h2d_w_idx_ptr;
+ 		ring->r_idx_addr = h2d_r_idx_ptr;
+ 		h2d_w_idx_ptr += idx_offset;
+@@ -1464,7 +1840,13 @@ static int brcmf_pcie_preinit(struct device *dev)
+ 	brcmf_dbg(PCIE, "Enter\n");
+ 
+ 	brcmf_pcie_intr_enable(buspub->devinfo);
+-	brcmf_pcie_hostready(buspub->devinfo);
++	/*
++	 * With host ready in the host capabilities, the BCM4355 and BCM4364
++	 * firmware halts on this doorbell. The BCM4377 runs with it.
++	 */
++	if (!buspub->devinfo->shared.hostrdy ||
++	    buspub->devinfo->ci->chip == BRCM_CC_4377_CHIP_ID)
++		brcmf_pcie_hostready(buspub->devinfo);
+ 
+ 	return 0;
+ }
+@@ -1593,6 +1975,7 @@ static const struct brcmf_bus_ops brcmf_pcie_bus_ops = {
+ 	.get_blob = brcmf_pcie_get_blob,
+ 	.reset = brcmf_pcie_reset,
+ 	.debugfs_create = brcmf_pcie_debugfs_create,
++	.d2h_mb_rx = brcmf_pcie_d2h_mb_rx,
+ };
+ 
+ 
+@@ -1624,6 +2007,7 @@ brcmf_pcie_init_share_ram_info(struct brcmf_pciedev_info *devinfo,
+ {
+ 	struct brcmf_bus *bus = dev_get_drvdata(&devinfo->pdev->dev);
+ 	struct brcmf_pcie_shared_info *shared;
++	u32 host_cap;
+ 	u32 addr;
+ 
+ 	shared = &devinfo->shared;
+@@ -1664,6 +2048,39 @@ brcmf_pcie_init_share_ram_info(struct brcmf_pciedev_info *devinfo,
+ 	addr = sharedram_addr + BRCMF_SHARED_RING_INFO_ADDR_OFFSET;
+ 	shared->ring_info_addr = brcmf_pcie_read_tcm32(devinfo, addr);
+ 
++	if (shared->version >= 6) {
++		shared->mb_via_ctl =
++			!(shared->flags & BRCMF_PCIE_SHARED_USE_MAILBOX);
++
++		host_cap = shared->version;
++		if (shared->flags & BRCMF_PCIE_SHARED_HOSTRDY_DB1) {
++			host_cap |= BRCMF_HOSTCAP_H2D_ENABLE_HOSTRDY;
++			shared->hostrdy = true;
++		}
++		if (shared->flags & BRCMF_PCIE_SHARED_DAR)
++			host_cap |= BRCMF_HOSTCAP_H2D_DAR;
++		host_cap |= BRCMF_HOSTCAP_DS_NO_OOB_DW;
++		/*
++		 * Inband device wake comes on top of no out-of-band device
++		 * wake, as Broadcom's DHD driver sets it. The handshake is
++		 * tested with the mailbox on the control ring of the BCM4364
++		 * and BCM4377.
++		 */
++		if ((shared->flags & BRCMF_PCIE_SHARED_INBAND_DS) &&
++		    shared->mb_via_ctl &&
++		    (devinfo->ci->chip == BRCM_CC_4364_CHIP_ID ||
++		     devinfo->ci->chip == BRCM_CC_4377_CHIP_ID)) {
++			host_cap |= BRCMF_HOSTCAP_DS_INBAND_DW;
++			devinfo->ds_state = BRCMF_PCIE_DS_ALLOWED;
++		}
++
++		brcmf_pcie_write_tcm32(devinfo, sharedram_addr +
++				       BRCMF_SHARED_HOST_CAP_OFFSET,
++				       host_cap);
++		brcmf_pcie_write_tcm32(devinfo, sharedram_addr +
++				       BRCMF_SHARED_HOST_CAP2_OFFSET, 0);
++	}
++
+ 	brcmf_dbg(PCIE, "max rx buf post %d, rx dataoffset %d\n",
+ 		  shared->max_rxbufpost, shared->rx_dataoffset);
+ 
+@@ -1893,9 +2310,9 @@ static int brcmf_pcie_buscore_reset(void *ctx, struct brcmf_chip *chip)
+ 	else
+ 		reg = BRCMF_PCIE_PCIE2REG_MAILBOXINT;
+ 
+-	val = brcmf_pcie_read_reg32(devinfo, reg);
++	val = brcmf_pcie_read_pcie32(devinfo, reg);
+ 	if (val != 0xffffffff)
+-		brcmf_pcie_write_reg32(devinfo, reg, val);
++		brcmf_pcie_write_pcie32(devinfo, reg, val);
+ 
+ 	return 0;
+ }
+@@ -2263,39 +2680,54 @@ brcmf_pcie_prepare_fw_request(struct brcmf_pciedev_info *devinfo)
+ 	fwreq->domain_nr = pci_domain_nr(devinfo->pdev->bus) + 1;
+ 	fwreq->bus_nr = devinfo->pdev->bus->number;
+ 
+-	/* Apple platforms with fancy firmware/NVRAM selection */
++	/* Apple platforms with fancy firmware/NVRAM selection.
++	 * Antenna SKU is not advertised by ACPI in iMacPro1,1,
++	 * iMac19,1 and iMac19,2. Since they use BCM4364/3, and
++	 * the firmware for that chip doesn't depend on antenna-sku,
++	 * make its check optional on that chip.
++	 */
+ 	if (devinfo->settings->board_type &&
+-	    devinfo->settings->antenna_sku &&
++	    (devinfo->settings->antenna_sku ||
++	     (devinfo->ci->chip == BRCM_CC_4364_CHIP_ID &&
++	      devinfo->ci->chiprev == 3)) &&
+ 	    devinfo->otp.valid) {
+ 		const struct brcmf_otp_params *otp = &devinfo->otp;
+ 		struct device *dev = &devinfo->pdev->dev;
+ 		const char **bt = fwreq->board_types;
++		int i = 0;
++		int j;
+ 
+ 		brcmf_dbg(PCIE, "Apple board: %s\n",
+ 			  devinfo->settings->board_type);
+ 
+ 		/* Example: apple,shikoku-RASP-m-6.11-X3 */
+-		bt[0] = devm_kasprintf(dev, GFP_KERNEL, "%s-%s-%s-%s-%s",
+-				       devinfo->settings->board_type,
+-				       otp->module, otp->vendor, otp->version,
+-				       devinfo->settings->antenna_sku);
+-		bt[1] = devm_kasprintf(dev, GFP_KERNEL, "%s-%s-%s-%s",
+-				       devinfo->settings->board_type,
+-				       otp->module, otp->vendor, otp->version);
+-		bt[2] = devm_kasprintf(dev, GFP_KERNEL, "%s-%s-%s",
+-				       devinfo->settings->board_type,
+-				       otp->module, otp->vendor);
+-		bt[3] = devm_kasprintf(dev, GFP_KERNEL, "%s-%s",
+-				       devinfo->settings->board_type,
+-				       otp->module);
+-		bt[4] = devm_kasprintf(dev, GFP_KERNEL, "%s-%s",
+-				       devinfo->settings->board_type,
+-				       devinfo->settings->antenna_sku);
+-		bt[5] = devinfo->settings->board_type;
+-
+-		if (!bt[0] || !bt[1] || !bt[2] || !bt[3] || !bt[4]) {
+-			kfree(fwreq);
+-			return NULL;
++		if (devinfo->settings->antenna_sku)
++			bt[i++] = devm_kasprintf(dev, GFP_KERNEL, "%s-%s-%s-%s-%s",
++						 devinfo->settings->board_type,
++						 otp->module, otp->vendor, otp->version,
++						 devinfo->settings->antenna_sku);
++		else
++			brcmf_dbg(PCIE, "Antenna SKU not found\n");
++		bt[i++] = devm_kasprintf(dev, GFP_KERNEL, "%s-%s-%s-%s",
++					 devinfo->settings->board_type,
++					 otp->module, otp->vendor, otp->version);
++		bt[i++] = devm_kasprintf(dev, GFP_KERNEL, "%s-%s-%s",
++					 devinfo->settings->board_type,
++					 otp->module, otp->vendor);
++		bt[i++] = devm_kasprintf(dev, GFP_KERNEL, "%s-%s",
++					 devinfo->settings->board_type,
++					 otp->module);
++		if (devinfo->settings->antenna_sku)
++			bt[i++] = devm_kasprintf(dev, GFP_KERNEL, "%s-%s",
++						 devinfo->settings->board_type,
++						 devinfo->settings->antenna_sku);
++		bt[i++] = devinfo->settings->board_type;
++
++		for (j = 0; j < i - 1; j++) {
++			if (!bt[j]) {
++				kfree(fwreq);
++				return NULL;
++			}
+ 		}
+ 	} else {
+ 		brcmf_dbg(PCIE, "Board: %s\n", devinfo->settings->board_type);
+@@ -2465,6 +2897,11 @@ brcmf_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+ 		return ret;
+ 
+ 	devinfo->pdev = pdev;
++	spin_lock_init(&devinfo->ds_lock);
++	mutex_init(&devinfo->ds_mutex);
++	init_waitqueue_head(&devinfo->ds_wait);
++	INIT_DELAYED_WORK(&devinfo->ds_deassert_work,
++			  brcmf_pcie_ds_deassert_worker);
+ 	pcie_bus_dev = NULL;
+ 	devinfo->ci = brcmf_chip_attach(devinfo, pdev->device,
+ 					&brcmf_pcie_buscore_ops);
+@@ -2518,7 +2955,7 @@ brcmf_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+ 	bus->bus_priv.pcie = pcie_bus_dev;
+ 	bus->ops = &brcmf_pcie_bus_ops;
+ 	bus->proto_type = BRCMF_PROTO_MSGBUF;
+-	bus->chip = devinfo->coreid;
++	bus->chip = devinfo->ci->chip;
+ 	bus->wowl_supported = pci_pme_capable(pdev, PCI_D3hot);
+ 	bus->fwvid = drvdata[id->driver_data].vendor;
+ 	devinfo->fwseed = drvdata[id->driver_data].fw_seed;
+@@ -2592,6 +3029,15 @@ brcmf_pcie_remove(struct pci_dev *pdev)
+ 		return;
+ 
+ 	devinfo = bus->bus_priv.pcie->devinfo;
++	if (devinfo->ds_state != BRCMF_PCIE_DS_NONE) {
++		/* brcmf_detach() still sends ioctls and flowring deletes */
++		brcmf_pcie_ds_wake(devinfo);
++		spin_lock(&devinfo->ds_lock);
++		devinfo->ds_state = BRCMF_PCIE_DS_NONE;
++		spin_unlock(&devinfo->ds_lock);
++		/* nothing queues it once the state is NONE */
++		cancel_delayed_work_sync(&devinfo->ds_deassert_work);
++	}
+ 	brcmf_pcie_bus_console_read(devinfo, false);
+ 	brcmf_pcie_fwcon_timer(devinfo, false);
+ 
+@@ -2633,6 +3079,18 @@ brcmf_pcie_remove(struct pci_dev *pdev)
+ #ifdef CONFIG_PM
+ 
+ 
++/* The device is awake, let it sleep again once idle */
++static void brcmf_pcie_ds_end_suspend(struct brcmf_pciedev_info *devinfo)
++{
++	spin_lock(&devinfo->ds_lock);
++	if (devinfo->ds_state != BRCMF_PCIE_DS_NONE) {
++		devinfo->ds_suspend = false;
++		devinfo->ds_state = BRCMF_PCIE_DS_AWAKE;
++		brcmf_pcie_ds_idle_locked(devinfo);
++	}
++	spin_unlock(&devinfo->ds_lock);
++}
++
+ static int brcmf_pcie_pm_enter_D3(struct device *dev)
+ {
+ 	struct brcmf_pciedev_info *devinfo;
+@@ -2646,6 +3104,15 @@ static int brcmf_pcie_pm_enter_D3(struct device *dev)
+ 	brcmf_pcie_fwcon_timer(devinfo, false);
+ 	brcmf_bus_change_state(bus, BRCMF_BUS_DOWN);
+ 
++	if (devinfo->ds_state != BRCMF_PCIE_DS_NONE) {
++		spin_lock(&devinfo->ds_lock);
++		devinfo->ds_suspend = true;
++		spin_unlock(&devinfo->ds_lock);
++		cancel_delayed_work_sync(&devinfo->ds_deassert_work);
++		brcmf_pcie_ds_wake(devinfo);
++		brcmf_pcie_ds_idle(devinfo);
++	}
++
+ 	devinfo->mbdata_completed = false;
+ 	brcmf_pcie_send_mb_data(devinfo, BRCMF_H2D_HOST_D3_INFORM);
+ 
+@@ -2654,6 +3121,7 @@ static int brcmf_pcie_pm_enter_D3(struct device *dev)
+ 	if (!devinfo->mbdata_completed) {
+ 		if (devinfo->wowl_enabled) {
+ 			brcmf_err(bus, "Timeout on response for entering D3 substate\n");
++			brcmf_pcie_ds_end_suspend(devinfo);
+ 			brcmf_bus_change_state(bus, BRCMF_BUS_UP);
+ 			return -EIO;
+ 		}
+@@ -2680,13 +3148,25 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
+ 	devinfo = bus->bus_priv.pcie->devinfo;
+ 	brcmf_dbg(PCIE, "Enter, dev=%p, bus=%p\n", dev, bus);
+ 
++	/*
++	 * Without WoWL the BCM4364 and BCM4377 of the T2 Macs are powered off
++	 * when the platform firmware handles the system sleep, as with ACPI
++	 * S3, and come back without their firmware. Their registers can still
++	 * read back nonzero, so probe them again.
++	 */
++	if (pm_resume_via_firmware() && !devinfo->wowl_enabled &&
++	    (devinfo->ci->chip == BRCM_CC_4364_CHIP_ID ||
++	     devinfo->ci->chip == BRCM_CC_4377_CHIP_ID))
++		goto cleanup;
++
+ 	/* Check if device is still up and running, if so we are ready */
+-	if (brcmf_pcie_read_reg32(devinfo, devinfo->reginfo->intmask) != 0) {
++	if (brcmf_pcie_read_pcie32(devinfo, devinfo->reginfo->intmask) != 0) {
+ 		brcmf_dbg(PCIE, "Try to wakeup device....\n");
++		devinfo->state = BRCMFMAC_PCIE_STATE_UP;
+ 		if (brcmf_pcie_send_mb_data(devinfo, BRCMF_H2D_HOST_D0_INFORM))
+ 			goto cleanup;
+ 		brcmf_dbg(PCIE, "Hot resume, continue....\n");
+-		devinfo->state = BRCMFMAC_PCIE_STATE_UP;
++		brcmf_pcie_ds_end_suspend(devinfo);
+ 		brcmf_pcie_select_core(devinfo, BCMA_CORE_PCIE2);
+ 		brcmf_bus_change_state(bus, BRCMF_BUS_UP);
+ 		brcmf_pcie_intr_enable(devinfo);
+@@ -2696,6 +3176,7 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
+ 	}
+ 
+ cleanup:
++	devinfo->state = BRCMFMAC_PCIE_STATE_DOWN;
+ 	brcmf_chip_detach(devinfo->ci);
+ 	devinfo->ci = NULL;
+ 	pdev = devinfo->pdev;
+diff --git a/drivers/net/wireless/broadcom/brcm80211/include/chipcommon.h b/drivers/net/wireless/broadcom/brcm80211/include/chipcommon.h
+index 0340bba96..641eff6b1 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/include/chipcommon.h
++++ b/drivers/net/wireless/broadcom/brcm80211/include/chipcommon.h
+@@ -302,6 +302,11 @@ struct chipcregs {
+ #define PMU_RCTL_LOGIC_DISABLE_MASK         (1 << 27)
+ 
+ 
++#define CC_WD_SSRESET_PCIE_F0_EN		0x10000000
++#define CC_WD_SSRESET_PCIE_ALL_FN_EN	0x80000000
++#define CC_WD_COUNTER_MASK		0x0fffffff
++#define CC_WD_ENABLE_MASK		0xf0000000
++
+ /*
+ * Maximum delay for the PMU state transition in us.
+ * This is an upper bound intended for spinwaits etc.
+diff --git a/drivers/usb/class/cdc-acm.c b/drivers/usb/class/cdc-acm.c
+index 489575d40..d054f81d9 100644
+--- a/drivers/usb/class/cdc-acm.c
++++ b/drivers/usb/class/cdc-acm.c
+@@ -34,6 +34,8 @@
+ #include <linux/uaccess.h>
+ #include <linux/usb.h>
+ #include <linux/usb/cdc.h>
++#include <linux/acpi.h>
++#include <linux/auxiliary_bus.h>
+ #include <asm/byteorder.h>
+ #include <linux/unaligned.h>
+ #include <linux/idr.h>
+@@ -48,6 +50,77 @@
+ static struct usb_driver acm_driver;
+ static struct tty_driver *acm_tty_driver;
+ 
++struct acm_apple_bt_host {
++	struct auxiliary_device auxdev;
++};
++
++static void acm_apple_bt_host_release(struct device *dev)
++{
++	struct auxiliary_device *auxdev = to_auxiliary_dev(dev);
++	struct acm_apple_bt_host *host;
++
++	host = container_of(auxdev, struct acm_apple_bt_host, auxdev);
++	kfree(host);
++}
++
++static struct acpi_device *acm_apple_bt_acpi_uart(void)
++{
++	struct acpi_device *bluetooth;
++	struct acpi_device *uart;
++
++	bluetooth = acpi_dev_get_first_match_dev("BCM2E7C", "1", -1);
++	if (!bluetooth)
++		return NULL;
++
++	uart = acpi_dev_parent(bluetooth);
++	acpi_dev_put(bluetooth);
++
++	return uart;
++}
++
++static struct acm_apple_bt_host *
++acm_apple_bt_host_create(struct usb_interface *intf,
++			 struct acpi_device *uart, int id)
++{
++	struct acm_apple_bt_host *host;
++	int ret;
++
++	host = kzalloc_obj(*host);
++	if (!host)
++		return ERR_PTR(-ENOMEM);
++
++	host->auxdev.name = "apple-bt-uart";
++	host->auxdev.id = id;
++	host->auxdev.dev.parent = &intf->dev;
++	host->auxdev.dev.release = acm_apple_bt_host_release;
++
++	ret = auxiliary_device_init(&host->auxdev);
++	if (ret) {
++		kfree(host);
++		return ERR_PTR(ret);
++	}
++
++	ACPI_COMPANION_SET(&host->auxdev.dev, uart);
++
++	ret = auxiliary_device_add(&host->auxdev);
++	if (ret) {
++		auxiliary_device_uninit(&host->auxdev);
++		return ERR_PTR(ret);
++	}
++
++	return host;
++}
++
++static void acm_apple_bt_host_destroy(struct acm *acm)
++{
++	if (!acm->apple_bt_host)
++		return;
++
++	auxiliary_device_delete(&acm->apple_bt_host->auxdev);
++	auxiliary_device_uninit(&acm->apple_bt_host->auxdev);
++	acm->apple_bt_host = NULL;
++}
++
+ static DEFINE_IDR(acm_minors);
+ static DEFINE_MUTEX(acm_minors_lock);
+ 
+@@ -1559,10 +1632,45 @@ static int acm_probe(struct usb_interface *intf,
+ 		usb_clear_halt(usb_dev, acm->out);
+ 	}
+ 
+-	tty_dev = tty_port_register_device(&acm->port, acm_tty_driver, minor,
+-			&control_interface->dev);
++	if (usb_dev->descriptor.idVendor == cpu_to_le16(0x05ac) &&
++	    usb_dev->descriptor.idProduct == cpu_to_le16(0x8297)) {
++		struct acpi_device *uart;
++
++		uart = acm_apple_bt_acpi_uart();
++		if (uart) {
++			struct device *host_dev;
++
++			acm->apple_bt_host =
++				acm_apple_bt_host_create(control_interface, uart,
++							 minor);
++			if (IS_ERR(acm->apple_bt_host)) {
++				rv = PTR_ERR(acm->apple_bt_host);
++				acm->apple_bt_host = NULL;
++				goto err_release_data_interface;
++			}
++
++			host_dev = &acm->apple_bt_host->auxdev.dev;
++
++			tty_dev = tty_port_register_device_attr_serdev(&acm->port,
++								       acm_tty_driver,
++								       minor,
++								       host_dev,
++								       &control_interface->dev,
++								       NULL, NULL);
++		} else {
++			tty_dev = tty_port_register_device(&acm->port,
++							   acm_tty_driver,
++							  minor,
++							  &control_interface->dev);
++		}
++	} else {
++		tty_dev = tty_port_register_device(&acm->port,
++						   acm_tty_driver, minor,
++					  &control_interface->dev);
++	}
+ 	if (IS_ERR(tty_dev)) {
+ 		rv = PTR_ERR(tty_dev);
++		acm_apple_bt_host_destroy(acm);
+ 		goto err_release_data_interface;
+ 	}
+ 
+@@ -1645,7 +1753,13 @@ static void acm_disconnect(struct usb_interface *intf)
+ 
+ 	cancel_delayed_work_sync(&acm->dwork);
+ 
+-	tty_unregister_device(acm_tty_driver, acm->minor);
++	if (acm->apple_bt_host) {
++		tty_port_unregister_device(&acm->port, acm_tty_driver,
++					   acm->minor);
++		acm_apple_bt_host_destroy(acm);
++	} else {
++		tty_unregister_device(acm_tty_driver, acm->minor);
++	}
+ 
+ 	usb_free_urb(acm->ctrlurb);
+ 	for (i = 0; i < ACM_NW; i++)
+diff --git a/drivers/usb/class/cdc-acm.h b/drivers/usb/class/cdc-acm.h
+index d245e60eb..0c91c2358 100644
+--- a/drivers/usb/class/cdc-acm.h
++++ b/drivers/usb/class/cdc-acm.h
+@@ -54,9 +54,12 @@ struct acm_rb {
+ 	struct acm		*instance;
+ };
+ 
++struct acm_apple_bt_host;
++
+ struct acm {
+ 	struct usb_device *dev;				/* the corresponding usb device */
+ 	struct usb_interface *control;			/* control interface */
++	struct acm_apple_bt_host *apple_bt_host;	/* Apple Bluetooth serdev host */
+ 	struct usb_interface *data;			/* data interface */
+ 	unsigned in, out;				/* i/o pipes */
+ 	struct tty_port port;			 	/* our tty port data */
+diff --git a/net/bluetooth/hci_event.c b/net/bluetooth/hci_event.c
+index 3288f92fe..dabcf601d 100644
+--- a/net/bluetooth/hci_event.c
++++ b/net/bluetooth/hci_event.c
+@@ -23,6 +23,7 @@
+ /* Bluetooth HCI event handling. */
+ 
+ #include <linux/unaligned.h>
++#include <linux/platform_data/x86/apple.h>
+ #include <linux/crypto.h>
+ #include <crypto/algapi.h>
+ 
+@@ -6526,6 +6527,13 @@ static void hci_le_adv_report_evt(struct hci_dev *hdev, void *data,
+ 
+ 		hci_store_wake_reason(hdev, &info->bdaddr, info->bdaddr_type);
+ 
++		/* Broadcom ROM firmware (BCM4364B3 on Apple T2 Macs, no
++		 * patchram) sets vendor bits in the legacy Event_Type; the
++		 * valid type is in the low nibble.
++		 */
++		if (x86_apple_machine && hdev->manufacturer == 15 && info->type > LE_ADV_SCAN_RSP)
++			info->type &= 0x0f;
++
+ 		if (info->length <= max_adv_len(hdev)) {
+ 			rssi = info->data[info->length];
+ 			process_adv_report(hdev, info->type, &info->bdaddr,
