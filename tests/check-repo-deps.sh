@@ -133,13 +133,13 @@ python3 "$CHECK" --reverse "$T/rev/nul.conf" "$T/rev/sync" "$T/rev/pkgs/foo.pkg.
 
 head -c 20 "$T/edge.db" >"$T/trunc.db"
 status=0; python3 "$CHECK" "$T/trunc.db" edge/x86_64 a >"$T/out" 2>&1 || status=$?
-(( status == 2 )) \
-  && { mkdir -p "$T/badutf/x-1-1"; printf '%%NAME%%\n\xff\n' >"$T/badutf/x-1-1/desc"; (cd "$T/badutf" && bsdtar -czf "$T/badutf.db" -- *); status=0; python3 "$CHECK" "$T/badutf.db" edge/x86_64 a >"$T/out" 2>&1 || status=$?; (( status == 2 )); } \
+(( status == 2 )) && grep -q '^ERROR: could not check version pins:' "$T/out" \
+  && { mkdir -p "$T/badutf/x-1-1"; printf '%%NAME%%\n\xff\n' >"$T/badutf/x-1-1/desc"; (cd "$T/badutf" && bsdtar -czf "$T/badutf.db" -- *); status=0; python3 "$CHECK" "$T/badutf.db" edge/x86_64 a >"$T/out" 2>&1 || status=$?; (( status == 2 )) && grep -q '^ERROR: could not check version pins: .*utf-8' "$T/out"; } \
   && pass "truncated archives and invalid UTF-8 exit 2 instead of mimicking a pin error" || fail "corrupt db exit $status"
 
 # Fail closed on missing sync db, missing package, or empty pacman.conf.
 status=0; python3 "$CHECK" --reverse "$T/rev/pacman.conf" "$T/missing-sync" "$T/rev/pkgs/foo.pkg.tar.zst" >"$T/out" 2>&1 || status=$?
-(( status == 2 )) \
-  && { status=0; python3 "$CHECK" --reverse "$T/rev/pacman.conf" "$T/rev/sync" "$T/rev/pkgs/missing.pkg.tar.zst" >"$T/out" 2>&1 || status=$?; (( status == 2 )); } \
-  && { printf '[options]\n' >"$T/rev/empty.conf"; status=0; python3 "$CHECK" --reverse "$T/rev/empty.conf" "$T/rev/sync" "$T/rev/pkgs/foo.pkg.tar.zst" >"$T/out" 2>&1 || status=$?; (( status == 2 )); } \
+(( status == 2 )) && grep -q 'no database at .*/missing-sync/promoted.db' "$T/out" \
+  && { status=0; python3 "$CHECK" --reverse "$T/rev/pacman.conf" "$T/rev/sync" "$T/rev/pkgs/missing.pkg.tar.zst" >"$T/out" 2>&1 || status=$?; (( status == 2 )) && grep -q 'no package at .*/missing.pkg.tar.zst' "$T/out"; } \
+  && { printf '[options]\n' >"$T/rev/empty.conf"; status=0; python3 "$CHECK" --reverse "$T/rev/empty.conf" "$T/rev/sync" "$T/rev/pkgs/foo.pkg.tar.zst" >"$T/out" 2>&1 || status=$?; (( status == 2 )) && grep -q 'no repositories in .*/empty.conf' "$T/out"; } \
   && pass "reverse fails closed on missing sync db, missing package, or empty pacman.conf" || fail "reverse fail closed"

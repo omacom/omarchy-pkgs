@@ -677,4 +677,5 @@ grep -qxF $'rule\textra/nvidia-open\t620.73.04-3 depends on nvidia-utils=620.73.
 : > "$T/rev.log"
 FAKE_REV_LOG="$T/rev.log" run_promo_case excused-erc edge rc "$T/plan-one" \
   && [[ $(tr '\n' ';' < "$T/rev.log") == "rev rc 1;rev edge 0;" ]] \
+  && { : > "$T/rev.log"; FAKE_REV_LOG="$T/rev.log" run_promo_case edge-err-rs rc stable "$T/plan-one" || true; [[ $(tr '\n' ';' < "$T/rev.log") == "rev stable 1;rev rc 0;rev edge 0;" ]]; } \
   && pass "check-promotion checks reverse pins on TO and skips them on baselines" || fail "promo rev env: $(cat "$T/rev.log")"
