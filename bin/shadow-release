@@ -51,6 +51,10 @@ _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _FUNC_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.+@-]*")
 
 
+class ArtifactNotFoundError(RuntimeError):
+    pass
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -522,9 +526,10 @@ def gh_pkg_tree(repo: str, token: str, ref: str, pkg_dir: str) -> str:
 
 def _find_named_index(repo: str, token: str, run_id: int, sha: str, pkg_dir: str, tree: str, name: str) -> dict[str, Any] | None:
     q = urllib.parse.quote(name)
-    for art in gh_json(f"/repos/{repo}/actions/runs/{run_id}/artifacts?name={q}&per_page=10", token).get("artifacts", []):
-        if art.get("name") == name and not art.get("expired"):
-            return art
+    if run_id > 0:
+        for art in gh_json(f"/repos/{repo}/actions/runs/{run_id}/artifacts?name={q}&per_page=10", token).get("artifacts", []):
+            if art.get("name") == name and not art.get("expired"):
+                return art
 
     arts = [
         a for a in gh_json(f"/repos/{repo}/actions/artifacts?name={q}&per_page=100", token).get("artifacts", [])
@@ -600,7 +605,7 @@ def find_index_artifact(
         pkgs = data.get("packages") or []
         if not any_only or (pkgs and all(p.get("file", "").endswith("-any.pkg.tar.zst") for p in pkgs)):
             return art, data
-    raise RuntimeError(f"no valid build index artifact for {pkg_dir} ({arch}, tree {tree})")
+    raise ArtifactNotFoundError(f"no valid build index artifact for {pkg_dir} ({arch}, tree {tree})")
 
 
 def run_arch_tool(work: Path, script: str, arch_image: str | None) -> None:
@@ -620,6 +625,58 @@ def write_output(values: dict[str, str]) -> None:
                 fh.write(f"{k}={v}\n")
 
 
+def fetch_prev_manifest(shadow_base: str) -> tuple[bytes, bytes, dict[str, Any]] | None:
+    status, _, ptr_body = http_req(f"{shadow_base}/current.json?{time.time_ns()}", timeout=60.0)
+    if status == 404:
+        return None
+    if status != 200:
+        raise RuntimeError(f"GET {shadow_base}/current.json: HTTP {status}: {ptr_body.decode('utf-8', 'replace')[:300]}")
+    want = json.loads(ptr_body)["manifest_sha256"]
+    ms, _, prev_m = http_req(f"{shadow_base}/manifest.json?{time.time_ns()}", timeout=60.0)
+    ss, _, prev_s = http_req(f"{shadow_base}/manifest.sig?{time.time_ns()}", timeout=60.0)
+    if ms != 200 or ss != 200:
+        raise RuntimeError(f"fetch previous manifest/sig: HTTP {ms}/{ss}")
+    if hashlib.sha256(prev_m).hexdigest() != want:
+        raise RuntimeError("previous manifest.json digest does not match current.json")
+    return prev_m, prev_s, json.loads(prev_m)
+
+
+def cmd_missing(args: argparse.Namespace) -> int:
+    token = os.environ.get("GH_TOKEN", "")
+    if not token:
+        raise RuntimeError("GH_TOKEN is required")
+    for arch in args.arches:
+        shadow_base = f"{args.repo_url.rstrip('/')}/{args.channel}/{arch}"
+        prev_state = fetch_prev_manifest(shadow_base)
+        if prev_state is None:
+            continue
+        _, _, prev = prev_state
+        prev_sha = prev["released_sha"]
+        head_owners, head_trees = released_trees(args.sha, arch)
+        prev_owners, prev_trees = released_trees(prev_sha, arch)
+        changed = sorted(d for d, t in head_trees.items() if prev_trees.get(d) != t)
+        if not changed:
+            continue
+        prev_versions: dict[str, str] | None = None
+        for d in changed:
+            try:
+                find_index_artifact(args.repo, token, args.run_id, args.sha, d, arch, head_trees[d])
+                continue
+            except ArtifactNotFoundError:
+                pass
+            if d in prev_trees:
+                if prev_versions is None:
+                    obj = {o["name"]: o for o in prev["objects"]}[DB_NAME]
+                    with tempfile.TemporaryDirectory(prefix="shadow-missing-") as td:
+                        db_path = Path(td) / DB_NAME
+                        download_file(f"{shadow_base}/{DB_NAME}?{time.time_ns()}", db_path, sha=obj["sha256"], size=int(obj["size"]))
+                        prev_versions = db_package_versions(db_path)
+                if is_verified_unchanged(prev_sha, args.sha, d, prev_owners, head_owners, prev_versions):
+                    continue
+            print(f"{d}\t{arch}")
+    return 0
+
+
 def cmd_prepare(args: argparse.Namespace) -> int:
     token = os.environ.get("GH_TOKEN", "")
     if not token:
@@ -630,21 +687,8 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     db_dir.mkdir(parents=True)
 
     shadow_base = f"{args.repo_url.rstrip('/')}/{args.channel}/{args.arch}"
-    status, _, ptr_body = http_req(f"{shadow_base}/current.json?{time.time_ns()}", timeout=60.0)
-    prev_m: bytes | None = None
-    prev_s: bytes | None = None
-    prev: dict[str, Any] | None = None
-    if status == 200:
-        want = json.loads(ptr_body)["manifest_sha256"]
-        ms, _, prev_m = http_req(f"{shadow_base}/manifest.json?{time.time_ns()}", timeout=60.0)
-        ss, _, prev_s = http_req(f"{shadow_base}/manifest.sig?{time.time_ns()}", timeout=60.0)
-        if ms != 200 or ss != 200:
-            raise RuntimeError(f"fetch previous manifest/sig: HTTP {ms}/{ss}")
-        if hashlib.sha256(prev_m).hexdigest() != want:
-            raise RuntimeError("previous manifest.json digest does not match current.json")
-        prev = json.loads(prev_m)
-    elif status != 404:
-        raise RuntimeError(f"GET {shadow_base}/current.json: HTTP {status}: {ptr_body.decode('utf-8', 'replace')[:300]}")
+    prev_state = fetch_prev_manifest(shadow_base)
+    prev_m, prev_s, prev = prev_state if prev_state is not None else (None, None, None)
 
     head_owners, head_trees = released_trees(args.sha, args.arch)
     builds: list[tuple[dict[str, Any], dict[str, Any]]] = []
@@ -660,7 +704,7 @@ def cmd_prepare(args: argparse.Namespace) -> int:
                 try:
                     builds.append(find_index_artifact(args.repo, token, args.run_id, args.sha, d, args.arch, head_trees[d]))
                     built.add(d)
-                except RuntimeError:
+                except ArtifactNotFoundError:
                     pass
         adopt_dirs = set(head_trees) - built
         print(f"prepare {args.channel}/{args.arch}: generation 1 (built={len(built)}, adopt={len(adopt_dirs)})")
@@ -681,7 +725,7 @@ def cmd_prepare(args: argparse.Namespace) -> int:
         for d in changed:
             try:
                 builds.append(find_index_artifact(args.repo, token, args.run_id, args.sha, d, args.arch, head_trees[d]))
-            except RuntimeError:
+            except ArtifactNotFoundError:
                 if d in prev_trees and is_verified_unchanged(prev_sha, args.sha, d, prev_owners, head_owners, prev_versions):
                     unchanged.append(d)
                 else:
@@ -906,6 +950,15 @@ def cmd_deliver(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Prepare, sign, and deliver shadow edge releases")
     sub = p.add_subparsers(dest="cmd", required=True)
+
+    miss = sub.add_parser("missing")
+    miss.add_argument("--channel", default="edge")
+    miss.add_argument("--arches", nargs="+", default=["x86_64", "aarch64"], choices=["x86_64", "aarch64"])
+    miss.add_argument("--repo-url", required=True)
+    miss.add_argument("--repo", required=True)
+    miss.add_argument("--sha", required=True)
+    miss.add_argument("--run-id", type=int, required=True)
+    miss.set_defaults(func=cmd_missing)
 
     prep = sub.add_parser("prepare")
     prep.add_argument("--channel", default="edge")

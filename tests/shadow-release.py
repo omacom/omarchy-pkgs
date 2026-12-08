@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import http.server
 import importlib.machinery
@@ -168,7 +169,7 @@ class ShadowReleaseTests(unittest.TestCase):
                     if name == "bar-2.0-1-x86_64.pkg.tar.zst":
                         return 200, {}, json.dumps({"artifacts": [{"id": 502, "name": name, "expired": False}]}).encode()
                     return 200, {}, b'{"artifacts":[]}'
-                if p == "/api/repos/omacom/omarchy-pkgs/actions/artifacts":
+                if p in ("/api/repos/omacom/omarchy-pkgs/actions/artifacts", "/api/repos/omacom/omarchy-pkgs/actions/runs/88/artifacts"):
                     return 200, {}, b'{"artifacts":[]}'
                 if p == "/api/repos/omacom/omarchy-pkgs/actions/artifacts/501/zip":
                     return 302, {"Location": f"{base}/blob/501"}, b""
@@ -214,6 +215,17 @@ class ShadowReleaseTests(unittest.TestCase):
                 gh_out.write_text("")
                 self.assertEqual(MOD.main(["prepare", "--arch", "x86_64", "--repo-url", f"{base}/shadow", "--live-url", f"{base}/live", "--repo", "omacom/omarchy-pkgs", "--sha", sha_meta, "--run-id", "99", "--out", str(root / "meta")]), 0)
                 self.assertIn("need_x86_64=false", gh_out.read_text())
+
+                # Missing discovery: bar lacks a valid artifact on run 88 (reported),
+                # foo is unchanged (skipped), aarch64 is 404 (skipped); run 99 has bar (empty).
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    self.assertEqual(MOD.main(["missing", "--repo-url", f"{base}/shadow", "--repo", "omacom/omarchy-pkgs", "--sha", sha2, "--run-id", "88"]), 0)
+                self.assertEqual(buf.getvalue(), "bar\tx86_64\n")
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    self.assertEqual(MOD.main(["missing", "--repo-url", f"{base}/shadow", "--repo", "omacom/omarchy-pkgs", "--sha", sha2, "--run-id", "99"]), 0)
+                self.assertEqual(buf.getvalue(), "")
 
                 # Gen 2: updates bar via real repo-add and marks foo unchanged
                 out2 = root / "gen2"
@@ -499,6 +511,8 @@ class ShadowReleaseTests(unittest.TestCase):
         self.assertIn("shadow-rebuild", jobs["database"]["needs"])
         self.assertTrue(any(s.get("uses") == "$/.github/actions/upload-packages" for s in sreb["steps"]))
         self.assertNotIn("packages.tar", yaml.safe_dump(sreb))
+        list_step = next(s for s in jobs["changes"]["steps"] if s.get("id") == "list")
+        self.assertIn("bin/shadow-release missing", list_step["run"])
 
         db_job, rel_job, cour_job = jobs["database"], jobs["release"], jobs["courier"]
         self.assertNotIn("environment", db_job)
