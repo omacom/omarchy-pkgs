@@ -1,0 +1,98 @@
+diff --git a/drivers/pci/hotplug/pciehp_ctrl.c b/drivers/pci/hotplug/pciehp_ctrl.c
+index 7805f69..b426516 100644
+--- a/drivers/pci/hotplug/pciehp_ctrl.c
++++ b/drivers/pci/hotplug/pciehp_ctrl.c
+@@ -15,6 +15,7 @@
+ 
+ #define dev_fmt(fmt) "pciehp: " fmt
+ 
++#include <linux/interrupt.h>
+ #include <linux/kernel.h>
+ #include <linux/types.h>
+ #include <linux/pm_runtime.h>
+@@ -260,6 +261,9 @@ void pciehp_handle_presence_or_link_change(struct controller *ctrl, u32 events)
+ 					   PCI_HOTPLUG_CARD_NOT_PRESENT);
+ 		}
+ 		pciehp_disable_slot(ctrl, SURPRISE_REMOVAL);
++		if (!pciehp_poll_mode)
++			synchronize_hardirq(ctrl->pcie->irq);
++		pci_dpc_clear_surprise_removal(ctrl->pcie->port);
+ 		break;
+ 	default:
+ 		mutex_unlock(&ctrl->state_lock);
+diff --git a/drivers/pci/pci.h b/drivers/pci/pci.h
+index 0ede460..d5c8bb1 100644
+--- a/drivers/pci/pci.h
++++ b/drivers/pci/pci.h
+@@ -931,12 +931,14 @@ void pci_dpc_init(struct pci_dev *pdev);
+ void dpc_process_error(struct pci_dev *pdev);
+ pci_ers_result_t dpc_reset_link(struct pci_dev *pdev);
+ bool pci_dpc_recovered(struct pci_dev *pdev);
++void pci_dpc_clear_surprise_removal(struct pci_dev *pdev);
+ unsigned int dpc_tlp_log_len(struct pci_dev *dev);
+ #else
+ static inline void pci_save_dpc_state(struct pci_dev *dev) { }
+ static inline void pci_restore_dpc_state(struct pci_dev *dev) { }
+ static inline void pci_dpc_init(struct pci_dev *pdev) { }
+ static inline bool pci_dpc_recovered(struct pci_dev *pdev) { return false; }
++static inline void pci_dpc_clear_surprise_removal(struct pci_dev *pdev) { }
+ #endif
+ 
+ #ifdef CONFIG_PCIEPORTBUS
+diff --git a/drivers/pci/pcie/dpc.c b/drivers/pci/pcie/dpc.c
+index 48b1449..5574de5 100644
+--- a/drivers/pci/pcie/dpc.c
++++ b/drivers/pci/pcie/dpc.c
+@@ -346,6 +346,52 @@ out:
+ 	wake_up_all(&dpc_completed_waitqueue);
+ }
+ 
++#ifdef CONFIG_HOTPLUG_PCI_PCIE
++/**
++ * pci_dpc_clear_surprise_removal - clear unhandled DPC containment after surprise removal
++ * @pdev: PCIe hotplug port
++ *
++ * On hotplug ports where DPC shares an edge-triggered MSI vector with other
++ * port services (pciehp, PME, AER), a surprise removal can latch both DPC
++ * Trigger Status and DPC Interrupt Status without delivering a separate
++ * interrupt to dpc_irq().  If left latched, the Downstream Port remains in
++ * containment and cannot retrain the link when a device or USB4/Thunderbolt
++ * PCIe tunnel is subsequently attached.
++ *
++ * Called by pciehp after completing surprise-removal teardown.  Only acts when
++ * DPC is natively controlled and both Trigger Status and Interrupt Status are
++ * still set (indicating dpc_irq() did not claim the event).
++ */
++void pci_dpc_clear_surprise_removal(struct pci_dev *pdev)
++{
++	u16 status;
++
++	if (!pdev->dpc_cap || !pdev->is_hotplug_bridge)
++		return;
++
++	if (!pcie_aer_is_native(pdev) && !pcie_ports_dpc_native)
++		return;
++
++	if (test_bit(PCI_DPC_RECOVERING, &pdev->priv_flags))
++		return;
++
++	pci_read_config_word(pdev, pdev->dpc_cap + PCI_EXP_DPC_STATUS, &status);
++	if (PCI_POSSIBLE_ERROR(status))
++		return;
++
++	if ((status & (PCI_EXP_DPC_STATUS_TRIGGER |
++		       PCI_EXP_DPC_STATUS_INTERRUPT)) !=
++	    (PCI_EXP_DPC_STATUS_TRIGGER | PCI_EXP_DPC_STATUS_INTERRUPT))
++		return;
++
++	pci_info(pdev, "clearing unhandled DPC containment after surprise removal (status:%#06x)\n",
++		 status);
++	pci_write_config_word(pdev, pdev->dpc_cap + PCI_EXP_DPC_STATUS,
++			      PCI_EXP_DPC_STATUS_INTERRUPT);
++	dpc_handle_surprise_removal(pdev);
++}
++#endif /* CONFIG_HOTPLUG_PCI_PCIE */
++
+ static bool dpc_is_surprise_removal(struct pci_dev *pdev)
+ {
+ 	u16 status;
