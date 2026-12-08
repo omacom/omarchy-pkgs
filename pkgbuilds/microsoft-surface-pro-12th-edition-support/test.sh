@@ -156,6 +156,18 @@ ok = (
 sys.exit(0 if ok else 1)
 CHECK
 
+# Cameras: the infrared sensor is hidden from camera pickers and IMX681 has its measured black level.
+grep -Fq 'api.libcamera.path = "/base/soc@0/cci@ac15000/i2c-bus@0/camera@60"' "$package_dir/50-surface-pro-12th-edition-cameras.conf" &&
+  grep -Fq 'device.disabled = true' "$package_dir/50-surface-pro-12th-edition-cameras.conf" ||
+  fail "the infrared sensor is hidden from camera pickers"
+! grep -q 'monitor.v4l2.rules' "$package_dir/50-surface-pro-12th-edition-cameras.conf" ||
+  fail "V4L2 devices are not disabled; in WirePlumber 0.5 that stalls camera discovery"
+grep -A1 -- '- BlackLevel:' "$package_dir/imx681.yaml" | grep 'blackLevel: 4096$' >/dev/null ||
+  fail "the front camera tuning carries the measured IMX681 black level"
+grep -q 'usr/share/wireplumber/wireplumber.conf.d/50-surface-pro-12th-edition-cameras.conf' "$package_dir/PKGBUILD" &&
+  grep -q 'usr/share/libcamera/ipa/simple/imx681.yaml' "$package_dir/PKGBUILD" ||
+  fail "PKGBUILD installs the camera WirePlumber rule and IMX681 Simple-IPA tuning"
+
 # Board list names the SOCCP pair and both USB4 router images.
 listed=$(sed 's/#.*//; s/[[:space:]]//g; /^$/d' "$package_dir/qcom-firmware-extract-provided.list")
 [[ $listed == $'qcom/glymur/microsoft/surface-pro-12th-edition/soccp.mbn\nqcom/glymur/microsoft/surface-pro-12th-edition/soccp_dtb.mbn\nqcom/glymur/surface-pro-12th-edition/usb4-router-legacy.bin\nqcom/glymur/surface-pro-12th-edition/usb4-router-v2.bin' ]] ||
