@@ -1,0 +1,87 @@
+name: EFI maintainer review
+
+# Posts the `efi-review` commit status on each open PR head using the exact
+# same non-author maintainer approval rule the EFI signing service enforces
+# after merge. Non-EFI PRs pass in seconds; PRs touching an EFI-signed recipe
+# stay red until an allowed non-author maintainer approves exact pr.head.sha.
+#
+# Runs only trusted default-branch code (pull_request_target, workflow_run
+# from efi-review-trigger.yml, and workflow_dispatch) with no secrets and
+# never checks out the PR head. `resolve` derives the target commit SHA(s)
+# first (including the previous SHA when a PR closes or pushes away from a
+# shared commit) so `evaluate` serializes every event path for each SHA under
+# one per-SHA lock and combines all open PRs sharing that SHA before posting.
+# A repository Actions policy allows this workflow's pull_request_target and
+# workflow_dispatch events.
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, edited, closed]
+  workflow_run:
+    workflows: [EFI review trigger]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: 'PR number to evaluate'
+        required: true
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  resolve:
+    if: >-
+      (github.event_name != 'pull_request_target' || github.event.action != 'edited' || github.event.changes.base != null) &&
+      (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      shas: ${{ steps.resolve.outputs.shas }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Resolve target commit SHAs
+        id: resolve
+        uses: actions/github-script@v9.0.0
+        env:
+          NUMBER: ${{ github.event.pull_request.number || github.event.inputs.pr }}
+        with:
+          script: |
+            const { resolveTargetShas } = require('./.github/scripts/efi-review.cjs');
+            const shas = await resolveTargetShas({ github, context, number: process.env.NUMBER });
+            core.setOutput('shas', JSON.stringify(shas));
+
+  evaluate:
+    needs: resolve
+    if: ${{ needs.resolve.outputs.shas != '[]' && needs.resolve.outputs.shas != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
+    strategy:
+      fail-fast: false
+      matrix:
+        sha: ${{ fromJSON(needs.resolve.outputs.shas) }}
+    concurrency:
+      group: efi-review-${{ matrix.sha }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Evaluate EFI review requirement
+        uses: actions/github-script@v9.0.0
+        env:
+          TARGET_SHA: ${{ matrix.sha }}
+        with:
+          script: |
+            const efiReview = require('./.github/scripts/efi-review.cjs');
+            await efiReview({ github, context, core, sha: process.env.TARGET_SHA });
