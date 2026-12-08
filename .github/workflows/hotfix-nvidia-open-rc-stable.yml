@@ -1,0 +1,101 @@
+name: Hotfix nvidia-open on rc and stable
+
+# One-shot workflow to publish Arch Linux's nvidia-open 620.85.02-1 and
+# nvidia-open-lts 1:620.85.02-1 into rc/x86_64 and stable/x86_64 so dual-kernel
+# installs can upgrade alongside nvidia-utils 620.85.02-2 (omacom/omarchy#22401).
+# Revert this workflow right after the dispatch succeeds, and unpublish both
+# packages via unpublish.yml before advancing rc-mirror/stable-mirror past
+# linux 7.3.6.arch1-2 / linux-lts 6.18.66-1.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish-hotfix:
+    runs-on: ubuntu-latest
+    environment: publish
+    timeout-minutes: 15
+    concurrency:
+      group: publish
+      cancel-in-progress: false
+      queue: max
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download and verify Arch packages and mirror kernel ABI
+        id: prepare
+        run: |
+          set -euo pipefail
+          pkgs="$RUNNER_TEMP/hotfix/pkgs"
+          sigs="$RUNNER_TEMP/hotfix/sigs"
+          mkdir -p "$pkgs" "$sigs"
+
+          fetch() {
+            curl -fsSL --connect-timeout 15 --max-time 120 --retry 3 -o "$1" "$2"
+          }
+
+          fetch "$pkgs/nvidia-open-620.85.02-1-x86_64.pkg.tar.zst" \
+            "https://archive.archlinux.org/packages/n/nvidia-open/nvidia-open-620.85.02-1-x86_64.pkg.tar.zst"
+          fetch "$sigs/nvidia-open-620.85.02-1-x86_64.pkg.tar.zst.sig" \
+            "https://archive.archlinux.org/packages/n/nvidia-open/nvidia-open-620.85.02-1-x86_64.pkg.tar.zst.sig"
+          fetch "$pkgs/nvidia-open-lts-1:620.85.02-1-x86_64.pkg.tar.zst" \
+            "https://archive.archlinux.org/packages/n/nvidia-open-lts/nvidia-open-lts-1%3A620.85.02-1-x86_64.pkg.tar.zst"
+          fetch "$sigs/nvidia-open-lts-1:620.85.02-1-x86_64.pkg.tar.zst.sig" \
+            "https://archive.archlinux.org/packages/n/nvidia-open-lts/nvidia-open-lts-1%3A620.85.02-1-x86_64.pkg.tar.zst.sig"
+
+          sha256sum --check --strict <<SUMS
+          fae395f78ca41e6f389189da51312c2f3dfb3772ed3c3b966b3c61799643e3e5  $pkgs/nvidia-open-620.85.02-1-x86_64.pkg.tar.zst
+          86ef7109292a8e4016c78acd6065d4e7cfcb2b0f9ce4c7eb62c15c5fcd0db796  $pkgs/nvidia-open-lts-1:620.85.02-1-x86_64.pkg.tar.zst
+          SUMS
+
+          builder=ghcr.io/omacom/omarchy-pkg-builder:$(bin/builder-image key --arch x86_64 --mirror edge)
+          docker pull --quiet "$builder"
+          echo "builder=$builder" >> "$GITHUB_OUTPUT"
+
+          # Verify Arch packager signatures against the builder's populated
+          # archlinux-keyring (enforcing archlinux-trusted and archlinux-revoked),
+          # and confirm rc/stable mirrors still serve the matching stock kernels.
+          docker run --rm --user root \
+            -v "$RUNNER_TEMP/hotfix:/hotfix:ro" \
+            "$builder" bash -euo pipefail -c '
+              for f in nvidia-open-620.85.02-1-x86_64.pkg.tar.zst nvidia-open-lts-1:620.85.02-1-x86_64.pkg.tar.zst; do
+                status=$(gpg --homedir /etc/pacman.d/gnupg --batch --status-fd 1 --verify "/hotfix/sigs/$f.sig" "/hotfix/pkgs/$f")
+                grep -q "^\[GNUPG:\] VALIDSIG D2E95FEC015CF1F911AAAB0C3D4C5008BB5C8D29 " <<<"$status"
+                grep -q "^\[GNUPG:\] TRUST_FULLY " <<<"$status"
+              done
+              for host in rc-mirror.omarchy.org stable-mirror.omarchy.org; do
+                db=$(curl -fsSL --connect-timeout 15 --max-time 60 --retry 3 "https://$host/core/os/x86_64/core.db" | bsdtar -tf -)
+                grep -qxF "linux-7.3.6.arch1-2/" <<<"$db"
+                grep -qxF "linux-lts-6.18.66-1/" <<<"$db"
+              done
+            '
+
+      - name: Publish to rc and stable
+        env:
+          BUILDER: ${{ steps.prepare.outputs.builder }}
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+          RCLONE_CONFIG_R2_TYPE: s3
+          RCLONE_CONFIG_R2_PROVIDER: Cloudflare
+          RCLONE_CONFIG_R2_NO_CHECK_BUCKET: "true"
+          RCLONE_CONFIG_R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          RCLONE_CONFIG_R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          RCLONE_CONFIG_R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          OMARCHY_PUBLISH_PREFIX: ${{ vars.OMARCHY_PUBLISH_PREFIX }}
+        run: |
+          set -euo pipefail
+          for mirror in rc stable; do
+            docker run --rm \
+              -e GPG_PRIVATE_KEY -e GPG_PASSPHRASE -e OMARCHY_PUBLISH_PREFIX \
+              -e RCLONE_CONFIG_R2_TYPE -e RCLONE_CONFIG_R2_PROVIDER -e RCLONE_CONFIG_R2_ENDPOINT -e RCLONE_CONFIG_R2_NO_CHECK_BUCKET \
+              -e RCLONE_CONFIG_R2_ACCESS_KEY_ID -e RCLONE_CONFIG_R2_SECRET_ACCESS_KEY \
+              -v "$PWD:/w:ro" -v "$RUNNER_TEMP/hotfix:/hotfix:ro" -w /w \
+              "$BUILDER" \
+              bin/publish-artifact --remote R2:omarchy-pkgs --mirror "$mirror" --arch x86_64 \
+                /hotfix/pkgs/nvidia-open-620.85.02-1-x86_64.pkg.tar.zst \
+                /hotfix/pkgs/nvidia-open-lts-1:620.85.02-1-x86_64.pkg.tar.zst
+          done
