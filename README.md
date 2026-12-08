@@ -594,26 +594,22 @@ An unknown author's PR shows **Awaiting build approval** and stays blocked
 until one of those applies. An author denounced in `VOUCHED.td` cannot be
 overridden by the label.
 
-A PR from a collaborator, bot or vouched author also merges itself,
-unless the author is listed in `MERGE_BY_HAND` in
-`.github/scripts/auto-merge-pr.cjs`.
-`auto-merge-pr.yml` enables auto-merge when
-the PR targets `master`, is open, is not a draft, and changes only packages:
-files under `pkgbuilds/`, new files under `tests/`, and the lines of
-`release/owners.json` that `bin/release-owners` writes. Anything touching
-workflows, `test.yml` included, scripts, build tooling, an existing test, or
-an EFI-signed recipe (`linux-omarchy`, `linux-omarchy-efi-signed`,
-`systemd-boot-omarchy-signed`) needs a maintainer to merge it (EFI recipes
-also require a non-author maintainer approval before signing). The omarchy-pkgs-merge GitHub App arms it, so
-the merge starts `publish.yml`. Before it writes, the workflow decides again
-from the PR as it is then. A PR that stops qualifying, or moves off `master`,
-loses auto-merge.
+Human and vouched PRs never auto-merge on their own. A maintainer merges (or
+arms auto-merge on) them by hand once checks pass. EFI-signed recipes
+(`linux-omarchy`, `linux-omarchy-efi-signed`, `systemd-boot-omarchy-signed`)
+also require a non-author maintainer approval before signing.
 
-- `build-approved` only gates PR builds; it does not enable auto-merge for
-  unknown authors, and runs it already released keep going if removed.
+Only automated sync and rebuild PRs opened by `package-prs.yml` auto-merge
+automatically. Its `arm` job uses `.github/scripts/auto-merge-pr.cjs` and the
+omarchy-pkgs-merge GitHub App to arm non-draft bot PRs targeting `master` that
+touch only `pkgbuilds/` (excluding EFI-signed recipes), new files under
+`tests/`, and generated `release/owners.json` directory entries with unchanged
+approvals.
+
+- `build-approved` only gates PR builds; runs it already released keep going if
+  removed.
 - If the builds do not start a few minutes after labelling, remove the label
   and apply it again.
-- Evaluate a PR by hand: `gh workflow run auto-merge-pr.yml -f pr=<number>`.
 
 ## Automatic updates
 
@@ -666,8 +662,8 @@ been retired.
   updates and closes their PRs, so their builds start without an approval
   hold. It has Contents and Pull requests write access to this repository
   only. The workflows never merge with it.
-- The omarchy-pkgs-merge GitHub App arms auto-merge, in `package-prs.yml`'s
-  `arm` job and in `auto-merge-pr.yml`. GitHub merges as whoever armed
+- The omarchy-pkgs-merge GitHub App arms auto-merge in `package-prs.yml`'s
+  `arm` job. GitHub merges as whoever armed
   auto-merge, and a merge made with the built-in `GITHUB_TOKEN` does not
   start `publish.yml`. It has Contents and Pull requests write access to
   this repository only, and no Workflows access.
@@ -786,7 +782,6 @@ docs/                          Reference
 | `promote.yml` | dispatch | Promote channel: `edge` → `rc`, `rc` → `stable` |
 | `release-rc.yml` | dispatch | Build release candidate: the `rc` branch's pins into `rc`, then `edge` |
 | `unpublish.yml` | dispatch | Removes retired packages from channel databases |
-| `auto-merge-pr.yml` | PR events, dispatch | Enables auto-merge on trusted package PRs |
 | `approve-pr.yml` | PR events | Releases or reruns a `build-approved` PR's runs and clears the label after new commits or reopen |
 | `sync-upstream.yml` | every 5 minutes, hourly and every 6 hours, dispatch | Upstream release and branch-tip PRs, with a result notification for either package group |
 | `sync-rebuilds.yml` | every hour, dispatch | Dependency rebuild PR |

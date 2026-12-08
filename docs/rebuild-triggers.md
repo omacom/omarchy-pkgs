@@ -53,8 +53,7 @@ marks the PR **Ready for review**, submits an approving review on the PR head
 commit, and merges it once checks pass so `publish.yml` signs and publishes the
 package automatically.
 
-For non-EFI reviewed rebuild PRs that do not touch files outside `pkgbuilds/`,
-marking the PR **Ready for review** arms auto-merge as usual; EFI-signed
-recipes are excluded from `auto-merge-pr.cjs` and always require a manual
-merge. A newer rebuild turns a ready PR back into a draft and takes auto-merge
-off (`hold-reviewed-pr.sh`) before pushing the update.
+Marking a reviewed rebuild PR **Ready for review** does not arm auto-merge; a
+maintainer merges (or arms auto-merge on) it by hand once checks pass. A newer
+rebuild turns a ready PR back into a draft and takes auto-merge off
+(`hold-reviewed-pr.sh`) before pushing the update.

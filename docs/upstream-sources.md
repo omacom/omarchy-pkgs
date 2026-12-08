@@ -112,13 +112,12 @@ updates `omarchy-settings-dev`.
 ### Reviewed updates
 
 `"review": true` keeps a package's update PRs for a maintainer. The PR opens as
-a draft, `package-prs.yml` does not arm auto-merge, and `auto-merge-pr.yml`
-skips drafts, so nothing lands on its own. CI still builds it. Read the bump,
-fix the recipe on the PR branch if its build fails, and mark it **Ready for
-review**: `auto-merge-pr.yml` then arms auto-merge and the PR lands once
-`result`, `self-tests` and `build-isolation` pass. A later run that finds a
-newer release turns a ready PR back into a draft and takes auto-merge off
-before it pushes the update (`hold-reviewed-pr.sh`), so the new release gets
+a draft and `package-prs.yml` does not arm auto-merge, so nothing lands on its
+own. CI still builds it. Read the bump, fix the recipe on the PR branch if its
+build fails, mark it **Ready for review**, and merge (or arm auto-merge on) it
+by hand once `result`, `self-tests` and `build-isolation` pass. A later run that
+finds a newer release turns a ready PR back into a draft and takes auto-merge
+off before it pushes the update (`hold-reviewed-pr.sh`), so the new release gets
 its own review.
 `review` cannot be combined with `auto_merge`, and needs an upstream watch,
 hook, or `rebuild_on` (for rebuild-only packages that need
@@ -366,8 +365,8 @@ sync once, split the changed recipes into one PR per package with
 pushes each PR as the omarchy-pkgs-sync App, so its builds start without an
 approval hold. Its `arm` job then arms auto-merge as the omarchy-pkgs-merge
 App, in a job of its own, since a job has one environment. It finds each
-group's PR from this repository into `master` and judges it by the same rule
-as `auto-merge-pr.yml`, then arms the head it judged. A push to an `auto/sync-*` or
+group's PR from this repository into `master` and judges it with
+`.github/scripts/auto-merge-pr.cjs`, then arms the head it judged. A push to an `auto/sync-*` or
 `auto/track-branches-*` branch does not cancel the PR's build in flight: the new
 build waits, then reuses every artifact the finished one uploaded.
 
