@@ -1,0 +1,143 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Birk Skyum <birk.skyum@pm.me>
+Date: Tue, 8 Dec 2026 16:55:21 +0100
+Subject: [PATCH] media: i2c: imx681: Make avdd supply optional
+
+On Surface Pro 11 the IMX681 analog rail is controlled separately via
+PM8550 LDO7_B (avdd-supply), whereas on Surface Pro 12th Edition the
+board power sequence only votes PM8010 LDO3 (dovdd-supply, fed from
+vreg_bob1_e0).
+
+Request avdd with devm_regulator_get_optional() while keeping dovdd
+required and preserving the exact enable/disable ordering when avdd is
+present, avoiding a dummy-regulator warning on boards without a
+software-controlled avdd rail.
+
+Signed-off-by: Birk Skyum <birk.skyum@pm.me>
+---
+ drivers/media/i2c/imx681.c | 60 +++++++++++++++++++++++++-------------
+ 1 file changed, 39 insertions(+), 21 deletions(-)
+
+diff --git a/drivers/media/i2c/imx681.c b/drivers/media/i2c/imx681.c
+index 9dc110d..06fce01 100644
+--- a/drivers/media/i2c/imx681.c
++++ b/drivers/media/i2c/imx681.c
+@@ -58,10 +58,11 @@
+ #define IMX681_XCLR_MIN_DELAY_US	6200
+ #define IMX681_XCLR_DELAY_RANGE_US	1000
+ 
+-static const char * const imx681_supply_name[] = {
+-	"dovdd",	/* IO 1.8 V (PM8010 LDO3_M) */
+-	"avdd",		/* analog 2.8 V (PM8550 LDO7_B) */
+-};
++/*
++ * Surface Pro 11 routes the 2.8 V analog rail through PM8550 LDO7_B
++ * (avdd-supply), while Surface Pro 12th Edition only switches the 1.8 V IO
++ * rail (dovdd-supply). Keep avdd optional so both boards probe cleanly.
++ */
+ 
+ static const s64 imx681_link_freq_menu[] = {
+ 	IMX681_LINK_FREQ,
+@@ -72,7 +73,8 @@ struct imx681 {
+ 	struct regmap *regmap;
+ 	struct clk *xclk;
+ 	struct gpio_desc *reset_gpio;
+-	struct regulator_bulk_data supplies[ARRAY_SIZE(imx681_supply_name)];
++	struct regulator *dovdd;
++	struct regulator *avdd;
+ 
+ 	struct v4l2_subdev sd;
+ 	struct media_pad pad;
+@@ -94,17 +96,24 @@ static int imx681_power_on(struct device *dev)
+ 	struct imx681 *sensor = to_imx681(sd);
+ 	int ret;
+ 
+-	ret = regulator_bulk_enable(ARRAY_SIZE(imx681_supply_name),
+-				    sensor->supplies);
++	ret = regulator_enable(sensor->dovdd);
+ 	if (ret) {
+-		dev_err(dev, "failed to enable regulators: %d\n", ret);
++		dev_err(dev, "failed to enable dovdd: %d\n", ret);
+ 		return ret;
+ 	}
+ 
++	if (sensor->avdd) {
++		ret = regulator_enable(sensor->avdd);
++		if (ret) {
++			dev_err(dev, "failed to enable avdd: %d\n", ret);
++			goto disable_dovdd;
++		}
++	}
++
+ 	ret = clk_prepare_enable(sensor->xclk);
+ 	if (ret) {
+ 		dev_err(dev, "failed to enable xclk: %d\n", ret);
+-		goto disable_reg;
++		goto disable_avdd;
+ 	}
+ 
+ 	gpiod_set_value_cansleep(sensor->reset_gpio, 0);
+@@ -112,9 +121,11 @@ static int imx681_power_on(struct device *dev)
+ 		     IMX681_XCLR_MIN_DELAY_US + IMX681_XCLR_DELAY_RANGE_US);
+ 	return 0;
+ 
+-disable_reg:
+-	regulator_bulk_disable(ARRAY_SIZE(imx681_supply_name),
+-			       sensor->supplies);
++disable_avdd:
++	if (sensor->avdd)
++		regulator_disable(sensor->avdd);
++disable_dovdd:
++	regulator_disable(sensor->dovdd);
+ 	return ret;
+ }
+ 
+@@ -125,8 +136,9 @@ static int imx681_power_off(struct device *dev)
+ 
+ 	gpiod_set_value_cansleep(sensor->reset_gpio, 1);
+ 	clk_disable_unprepare(sensor->xclk);
+-	regulator_bulk_disable(ARRAY_SIZE(imx681_supply_name),
+-			       sensor->supplies);
++	if (sensor->avdd)
++		regulator_disable(sensor->avdd);
++	regulator_disable(sensor->dovdd);
+ 	return 0;
+ }
+ 
+@@ -435,7 +447,6 @@ static int imx681_probe(struct i2c_client *client)
+ {
+ 	struct device *dev = &client->dev;
+ 	struct imx681 *sensor;
+-	unsigned int i;
+ 	int ret;
+ 
+ 	sensor = devm_kzalloc(dev, sizeof(*sensor), GFP_KERNEL);
+@@ -446,12 +457,19 @@ static int imx681_probe(struct i2c_client *client)
+ 	v4l2_i2c_subdev_init(&sensor->sd, client, &imx681_subdev_ops);
+ 	sensor->sd.internal_ops = &imx681_internal_ops;
+ 
+-	for (i = 0; i < ARRAY_SIZE(imx681_supply_name); i++)
+-		sensor->supplies[i].supply = imx681_supply_name[i];
+-	ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(imx681_supply_name),
+-				      sensor->supplies);
+-	if (ret)
+-		return dev_err_probe(dev, ret, "failed to get regulators\n");
++	sensor->dovdd = devm_regulator_get(dev, "dovdd");
++	if (IS_ERR(sensor->dovdd))
++		return dev_err_probe(dev, PTR_ERR(sensor->dovdd),
++				     "failed to get dovdd regulator\n");
++
++	sensor->avdd = devm_regulator_get_optional(dev, "avdd");
++	if (IS_ERR(sensor->avdd)) {
++		ret = PTR_ERR(sensor->avdd);
++		if (ret != -ENODEV)
++			return dev_err_probe(dev, ret,
++					     "failed to get avdd regulator\n");
++		sensor->avdd = NULL;
++	}
+ 
+ 	sensor->xclk = devm_clk_get(dev, NULL);
+ 	if (IS_ERR(sensor->xclk))
+-- 
+2.56.0
+
