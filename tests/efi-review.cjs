@@ -7,7 +7,7 @@ const { test } = require('node:test');
 
 const ROOT = join(__dirname, '..');
 const efiReview = require('../.github/scripts/efi-review.cjs');
-const { decide, loadPolicy, resolvePullNumbers, STATUS_CONTEXT } = efiReview;
+const { decide, combineDecisions, loadPolicy, resolveTargetSha, STATUS_CONTEXT } = efiReview;
 const autoMerge = require('../.github/scripts/auto-merge-pr.cjs');
 
 const HEAD = 'a'.repeat(40);
@@ -173,9 +173,19 @@ test('closed or merged PRs are skipped so post-merge reviews do not overwrite st
   assert.equal(res.skip, true);
 });
 
-test('efiReview resolves PRs from workflow_run (including fork PRs) and posts commit status on head SHA', async () => {
+test('shared head SHA fails if any open PR on that SHA is unapproved or has CHANGES_REQUESTED', async () => {
+  const combined = combineDecisions([
+    { number: 101, decision: { state: 'success', description: 'Approved on aaaaaaa by @emirb' } },
+    { number: 102, decision: { state: 'failure', description: 'Needs approving review on aaaaaaa from @emirb' } },
+  ]);
+  assert.equal(combined.state, 'failure');
+  assert.match(combined.description, /^#102: Needs approving review/);
+
   const posted = [];
-  const listCalls = [];
+  const reviewsByPR = {
+    101: [{ user: { id: 3412241, login: 'emirb' }, state: 'APPROVED', commit_id: HEAD }],
+    102: [],
+  };
   const github = {
     rest: {
       pulls: {
@@ -189,40 +199,41 @@ test('efiReview resolves PRs from workflow_run (including fork PRs) and posts co
       },
     },
     paginate: async (fn, params) => {
-      if (fn === 'PULLS_LIST') {
-        listCalls.push(params);
-        return [{ number: 5129 }];
-      }
-      return [{ user: { id: 3412241, login: 'emirb' }, state: 'APPROVED', commit_id: HEAD }];
+      if (fn === 'PULLS_LIST') return [{ number: 101, head: { sha: HEAD } }, { number: 102, head: { sha: HEAD } }, { number: 103, head: { sha: OLD } }];
+      return reviewsByPR[params.pull_number];
     },
   };
   await efiReview({
     github,
-    context: {
-      repo: { owner: 'omacom', repo: 'omarchy-pkgs' },
-      serverUrl: 'https://github.com',
-      runId: 42,
-      payload: {
-        workflow_run: {
-          pull_requests: [],
-          head_repository: { owner: { login: 'contributor' } },
-          head_branch: 'kernel-fix',
-        },
-      },
-    },
+    context: { repo: { owner: 'omacom', repo: 'omarchy-pkgs' }, serverUrl: 'https://github.com', runId: 42 },
     core: { info: () => {} },
-    number: '',
+    sha: HEAD,
     policy: samplePolicy,
   });
-  assert.deepEqual(listCalls[0].head, 'contributor:kernel-fix');
   assert.equal(posted.length, 1);
   assert.equal(posted[0].sha, HEAD);
   assert.equal(posted[0].context, STATUS_CONTEXT);
-  assert.equal(posted[0].state, 'success');
-  assert.equal(posted[0].target_url, 'https://github.com/omacom/omarchy-pkgs/actions/runs/42');
+  assert.equal(posted[0].state, 'failure');
+  assert.match(posted[0].description, /^#102:/);
 
-  const direct = await resolvePullNumbers({ github, context: { repo: { owner: 'omacom', repo: 'omarchy-pkgs' } }, number: '5116' });
-  assert.deepEqual(direct, [5116]);
+  // Once both PRs sharing HEAD are approved, the commit status turns green.
+  reviewsByPR[102] = [{ user: { id: 1630358, login: 'ryanrhughes' }, state: 'APPROVED', commit_id: HEAD }];
+  await efiReview({
+    github,
+    context: { repo: { owner: 'omacom', repo: 'omarchy-pkgs' }, serverUrl: 'https://github.com', runId: 43 },
+    core: { info: () => {} },
+    sha: HEAD,
+    policy: samplePolicy,
+  });
+  assert.equal(posted.length, 2);
+  assert.equal(posted[1].state, 'success');
+  assert.equal(posted[1].target_url, 'https://github.com/omacom/omarchy-pkgs/actions/runs/43');
+
+  // resolveTargetSha resolves both PR number and workflow_run.head_sha.
+  const fromPR = await resolveTargetSha({ github, context: { repo: { owner: 'omacom', repo: 'omarchy-pkgs' } }, number: '101' });
+  assert.equal(fromPR, HEAD);
+  const fromRun = await resolveTargetSha({ github, context: { repo: { owner: 'omacom', repo: 'omarchy-pkgs' }, payload: { workflow_run: { head_sha: HEAD } } }, number: '' });
+  assert.equal(fromRun, HEAD);
 });
 
 test('auto-merge-pr.cjs imports cleanly in a .github-only sparse checkout without release/efi-policy.json', () => {
@@ -291,7 +302,7 @@ test('release/efi-policy.json matches bin/efi-sign-pkg, auto-merge-pr.cjs, and .
   }
 });
 
-test('efi-review.yml runs default-branch code only and efi-review-trigger.yml holds zero permissions', () => {
+test('efi-review.yml resolves SHA first and locks evaluate on one per-SHA concurrency group', () => {
   const wf = readFileSync(join(ROOT, '.github/workflows/efi-review.yml'), 'utf8');
   assert.match(wf, /\bpull_request_target:\n    types: \[opened, reopened, synchronize, edited\]/);
   assert.match(wf, /\bworkflow_run:\n    workflows: \[EFI review trigger\]\n    types: \[completed\]/);
@@ -299,8 +310,7 @@ test('efi-review.yml runs default-branch code only and efi-review-trigger.yml ho
   assert.match(wf, /persist-credentials: false/);
   assert.match(wf, /statuses: write/);
   assert.doesNotMatch(wf, /pull_request_review:|contents: write|pull-requests: write|actions: write|head\.sha \}\}|head\.ref \}\}|refs\/pull\//);
-  assert.match(wf, /\n    concurrency:\n      group: efi-review-/);
-  assert.match(wf, /\n      cancel-in-progress: false/);
+  assert.match(wf, /\n    concurrency:\n      group: efi-review-\$\{\{ needs\.resolve\.outputs\.sha \}\}\n      cancel-in-progress: false/);
 
   const trig = readFileSync(join(ROOT, '.github/workflows/efi-review-trigger.yml'), 'utf8');
   assert.match(trig, /\bpull_request_review:\n    types: \[submitted, dismissed\]/);

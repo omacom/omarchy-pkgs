@@ -4,6 +4,10 @@
 // pr.head.sha from a non-author maintainer in release/efi-policy.json
 // (matched by numeric user ID), with no unresolved CHANGES_REQUESTED from any
 // listed maintainer.
+//
+// Because GitHub stores commit statuses per SHA rather than per PR, every
+// evaluation locks on the target SHA and combines all open PRs at that SHA so
+// an approved PR cannot overwrite a failing PR sharing the same commit.
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 
@@ -29,6 +33,12 @@ function prNumber(value) {
   const s = String(value ?? '');
   if (!/^[1-9][0-9]*$/.test(s)) throw new Error(`Not a PR number: ${value}`);
   return Number(s);
+}
+
+function requireSha(value) {
+  const s = String(value ?? '');
+  if (!HEX40.test(s)) throw new Error(`Not a 40-char commit SHA: ${value}`);
+  return s;
 }
 
 function truncate(text) {
@@ -73,10 +83,7 @@ function decide({ pr, files, reviews, policy }) {
   if (pr.state !== 'open') {
     return { skip: true, reason: 'PR is not open' };
   }
-  const headSha = String(pr.head?.sha || '');
-  if (!HEX40.test(headSha)) {
-    throw new Error(`PR #${pr.number} has invalid head SHA: ${headSha}`);
-  }
+  const headSha = requireSha(pr.head?.sha);
   const authorId = pr.user?.id;
   if (!Number.isSafeInteger(authorId) || authorId <= 0) {
     return { state: 'failure', description: 'PR author ID is missing; cannot verify non-author EFI approval' };
@@ -114,38 +121,35 @@ function decide({ pr, files, reviews, policy }) {
   return { state: 'failure', description: truncate(msg) };
 }
 
-async function resolvePullNumbers({ github, context, number }) {
+function combineDecisions(entries) {
+  const active = entries.filter(e => !e.decision.skip);
+  if (!active.length) return { skip: true, reason: 'No open PRs at this SHA' };
+  const failures = active.filter(e => e.decision.state !== 'success');
+  if (failures.length) {
+    const first = failures[0];
+    const desc = active.length > 1
+      ? truncate(`#${first.number}: ${first.decision.description}`)
+      : first.decision.description;
+    return { state: 'failure', description: desc };
+  }
+  return active[0].decision;
+}
+
+async function resolveTargetSha({ github, context, number }) {
   if (number !== undefined && String(number).trim() !== '') {
-    return [prNumber(number)];
+    const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: prNumber(number) });
+    if (pr.state !== 'open') return '';
+    return requireSha(pr.head?.sha);
   }
   const run = context.payload?.workflow_run;
   if (!run) throw new Error('Missing PR number and workflow_run payload');
-
-  const nums = new Set();
-  for (const pr of run.pull_requests || []) {
-    if (Number.isSafeInteger(pr?.number) && pr.number > 0) nums.add(pr.number);
-  }
-  const headOwner = run.head_repository?.owner?.login;
-  const headBranch = run.head_branch;
-  if (headOwner && headBranch) {
-    const listed = await github.paginate(github.rest.pulls.list, {
-      ...context.repo,
-      state: 'open',
-      head: `${headOwner}:${headBranch}`,
-      per_page: 100,
-    });
-    for (const pr of listed) {
-      if (Number.isSafeInteger(pr?.number) && pr.number > 0) nums.add(pr.number);
-    }
-  }
-  return [...nums];
+  return requireSha(run.head_sha);
 }
 
-async function evaluateOne({ github, context, core, pullNumber, policy }) {
+async function evaluatePull({ github, context, pullNumber, expectedSha, policy }) {
   const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: pullNumber });
-  if (pr.state !== 'open') {
-    core.info(`#${pr.number}: skipped (${pr.state})`);
-    return { skip: true, reason: 'PR is not open' };
+  if (pr.state !== 'open' || pr.head?.sha !== expectedSha) {
+    return { skip: true, reason: 'PR is not open at target SHA' };
   }
   const { data: diff } = await github.rest.repos.compareCommitsWithBasehead({
     ...context.repo,
@@ -157,35 +161,48 @@ async function evaluateOne({ github, context, core, pullNumber, policy }) {
   const reviews = needsReviews
     ? await github.paginate(github.rest.pulls.listReviews, { ...context.repo, pull_number: pr.number, per_page: 100 })
     : [];
-
-  const decision = decide({ pr, files, reviews, policy });
-  core.info(`#${pr.number} (${pr.head.sha.slice(0, 7)}): ${decision.state} — ${decision.description}`);
-  await github.rest.repos.createCommitStatus({
-    ...context.repo,
-    sha: pr.head.sha,
-    state: decision.state,
-    context: STATUS_CONTEXT,
-    description: decision.description,
-    target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
-  });
-  return decision;
+  return decide({ pr, files, reviews, policy });
 }
 
-module.exports = async function efiReview({ github, context, core, number, policy = loadPolicy() }) {
-  const numbers = await resolvePullNumbers({ github, context, number });
-  if (!numbers.length) {
-    core.info('No open pull request matched this workflow_run; nothing to update');
-    return [];
+module.exports = async function efiReview({ github, context, core, sha, policy = loadPolicy() }) {
+  const targetSha = requireSha(sha);
+  const openPulls = await github.paginate(github.rest.pulls.list, {
+    ...context.repo,
+    state: 'open',
+    per_page: 100,
+  });
+  const matching = openPulls.filter(pr => pr.head?.sha === targetSha);
+  if (!matching.length) {
+    core.info(`${targetSha.slice(0, 7)}: skipped (no open PR at this SHA)`);
+    return { skip: true, reason: 'No open PRs at this SHA' };
   }
-  const results = [];
-  for (const pullNumber of numbers) {
-    results.push(await evaluateOne({ github, context, core, pullNumber, policy }));
+
+  const entries = [];
+  for (const pr of matching) {
+    const decision = await evaluatePull({ github, context, pullNumber: pr.number, expectedSha: targetSha, policy });
+    entries.push({ number: pr.number, decision });
   }
-  return results;
+  const combined = combineDecisions(entries);
+  if (combined.skip) {
+    core.info(`${targetSha.slice(0, 7)}: skipped (${combined.reason})`);
+    return combined;
+  }
+
+  core.info(`${targetSha.slice(0, 7)} (${matching.map(p => `#${p.number}`).join(', ')}): ${combined.state} — ${combined.description}`);
+  await github.rest.repos.createCommitStatus({
+    ...context.repo,
+    sha: targetSha,
+    state: combined.state,
+    context: STATUS_CONTEXT,
+    description: combined.description,
+    target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+  });
+  return combined;
 };
 
 module.exports.decide = decide;
+module.exports.combineDecisions = combineDecisions;
 module.exports.loadPolicy = loadPolicy;
 module.exports.touchesEfiPackage = touchesEfiPackage;
-module.exports.resolvePullNumbers = resolvePullNumbers;
+module.exports.resolveTargetSha = resolveTargetSha;
 module.exports.STATUS_CONTEXT = STATUS_CONTEXT;
