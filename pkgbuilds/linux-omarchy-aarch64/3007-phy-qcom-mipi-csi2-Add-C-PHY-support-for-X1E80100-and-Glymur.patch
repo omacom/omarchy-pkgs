@@ -1,0 +1,275 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Birk Skyum <birk.skyum@pm.me>
+Date: Tue, 8 Dec 2026 16:55:21 +0100
+Subject: [PATCH] phy: qcom-mipi-csi2: Add C-PHY support for X1E80100 and
+ Glymur
+
+Glymur and Mahua platforms use the standalone phy-qcom-mipi-csi2 driver
+instead of CAMSS's legacy internal CSIPHY code. Until now that driver only
+accepted MEDIA_BUS_TYPE_CSI2_DPHY, blocking C-PHY camera sensors such as
+the Sony IMX681 front camera (1-trio C-PHY at 2.406 Gsym/s on csiphy4)
+used on the Microsoft Surface Pro 12th Edition.
+
+Accept MEDIA_BUS_TYPE_CSI2_CPHY endpoints (1 to 3 trios without a clock
+lane polarity) and reuse the existing 4 nm 3PH v2.1.2 C-PHY observation
+sequence already carried in drivers/media/platform/qcom/camss/
+x1e80100-cphy-observed.h, programming the active trio mask in
+CSI_COMMON_CTRL5 and keeping PHY interrupts masked since
+phy-qcom-mipi-csi2 does not register an ISR.
+
+Tested on a Microsoft Surface Pro 13-inch 12th Edition (Mahua): front
+IMX681 streams 3840x2640 RAW10, 1280x720 and 1920x1080 RGBA at ~25 fps
+through csiphy4 and qcom-camss while rear OV13858 (csiphy1) and front IR
+VD55G0 (csiphy0) continue working over D-PHY.
+
+Signed-off-by: Birk Skyum <birk.skyum@pm.me>
+---
+ .../media/sp11-camera-provenance.rst          |  3 +
+ .../qcom/camss/x1e80100-cphy-observed.h       |  2 +-
+ .../qualcomm/phy-qcom-mipi-csi2-3ph-dphy.c    | 71 +++++++++++++++++++
+ .../phy/qualcomm/phy-qcom-mipi-csi2-core.c    | 29 +++++---
+ drivers/phy/qualcomm/phy-qcom-mipi-csi2.h     |  2 +
+ 5 files changed, 96 insertions(+), 11 deletions(-)
+
+diff --git a/Documentation/driver-api/media/sp11-camera-provenance.rst b/Documentation/driver-api/media/sp11-camera-provenance.rst
+index b8bc3aa..e612865 100644
+--- a/Documentation/driver-api/media/sp11-camera-provenance.rst
++++ b/Documentation/driver-api/media/sp11-camera-provenance.rst
+@@ -57,6 +57,9 @@ Source classification
+   hardware.  No vendor source, decompiled output, driver binary, symbol file,
+   or raw debug trace is included.  A fresh source build using this bounded
+   observation table restored front-camera frames on the target machine.
++  The standalone ``drivers/phy/qualcomm/phy-qcom-mipi-csi2-3ph-dphy.c`` driver
++  reuses this same ``x1e80100-cphy-observed.h`` observation table for C-PHY
++  links on Glymur/Mahua platforms such as the Surface Pro 12th Edition.
+ 
+ CAMSS and devicetree foundations
+   The implementation builds on the upstream Linux CAMSS, CCI, camera clock,
+diff --git a/drivers/media/platform/qcom/camss/x1e80100-cphy-observed.h b/drivers/media/platform/qcom/camss/x1e80100-cphy-observed.h
+index 7eaeb97..7f21f4d 100644
+--- a/drivers/media/platform/qcom/camss/x1e80100-cphy-observed.h
++++ b/drivers/media/platform/qcom/camss/x1e80100-cphy-observed.h
+@@ -164,7 +164,7 @@ static const struct x1e80100_cphy_reg x1e80100_cphy_config[] = {
+ 	{ 0x1000, 0x0e, 0x00 },
+ };
+ 
+-static const struct x1e80100_cphy_reg x1e80100_cphy_irq_clear[] = {
++static const struct x1e80100_cphy_reg __maybe_unused x1e80100_cphy_irq_clear[] = {
+ 	{ 0x1058, 0xff, 0x00000000 },
+ 	{ 0x105c, 0xff, 0x00000000 },
+ 	{ 0x1060, 0xff, 0x00000000 },
+diff --git a/drivers/phy/qualcomm/phy-qcom-mipi-csi2-3ph-dphy.c b/drivers/phy/qualcomm/phy-qcom-mipi-csi2-3ph-dphy.c
+index 966d79c..865308d 100644
+--- a/drivers/phy/qualcomm/phy-qcom-mipi-csi2-3ph-dphy.c
++++ b/drivers/phy/qualcomm/phy-qcom-mipi-csi2-3ph-dphy.c
+@@ -12,6 +12,7 @@
+ #include <linux/time64.h>
+ 
+ #include "phy-qcom-mipi-csi2.h"
++#include "../../media/platform/qcom/camss/x1e80100-cphy-observed.h"
+ 
+ #define CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(offset, n)	((offset) + 0x4 * (n))
+ #define CSIPHY_3PH_CMN_CSI_COMMON_CTRL0_PHY_SW_RESET	BIT(0)
+@@ -268,6 +269,66 @@ phy_qcom_mipi_csi2_gen2_config_lanes(struct mipi_csi2phy_device *csi2phy,
+ 	}
+ }
+ 
++static void
++phy_qcom_mipi_csi2_write_cphy_table(struct mipi_csi2phy_device *csi2phy,
++				    const struct x1e80100_cphy_reg *table,
++				    unsigned int num_entries,
++				    u8 trio_mask)
++{
++	unsigned int i;
++
++	for (i = 0; i < num_entries; i++) {
++		u32 addr = table[i].reg_addr;
++		u32 data = table[i].reg_data;
++		u32 delay_us;
++
++		/* Program the active C-PHY trio mask in CSI_COMMON_CTRL5. */
++		if (addr == 0x1014 && data != 0)
++			data = trio_mask;
++
++		/* Keep interrupts masked since phy-qcom-mipi-csi2 has no ISR. */
++		if (addr >= 0x102c && addr <= 0x1054)
++			data = 0;
++
++		writel(data, csi2phy->base + addr);
++
++		if (!table[i].delay_ns)
++			continue;
++
++		delay_us = max_t(u32, table[i].delay_ns / NSEC_PER_USEC, 1);
++		if (delay_us <= 50)
++			udelay(delay_us);
++		else
++			usleep_range(delay_us,
++				     delay_us + max(delay_us / 100, 10U));
++	}
++}
++
++static int phy_qcom_mipi_csi2_cphy_enable(struct mipi_csi2phy_device *csi2phy,
++					  struct mipi_csi2phy_stream_cfg *cfg)
++{
++	struct mipi_csi2phy_lanes_cfg *lane_cfg = &cfg->lane_cfg;
++	u8 trio_mask = 0;
++	int i;
++
++	for (i = 0; i < cfg->num_data_lanes; i++)
++		trio_mask |= BIT(lane_cfg->data[i].pos * 2 + 1);
++
++	phy_qcom_mipi_csi2_write_cphy_table(csi2phy, x1e80100_cphy_reset,
++					    ARRAY_SIZE(x1e80100_cphy_reset),
++					    trio_mask);
++	phy_qcom_mipi_csi2_write_cphy_table(csi2phy, x1e80100_cphy_toggle,
++					    ARRAY_SIZE(x1e80100_cphy_toggle),
++					    trio_mask);
++	phy_qcom_mipi_csi2_write_cphy_table(csi2phy, x1e80100_cphy_common,
++					    ARRAY_SIZE(x1e80100_cphy_common),
++					    trio_mask);
++	phy_qcom_mipi_csi2_write_cphy_table(csi2phy, x1e80100_cphy_config,
++					    ARRAY_SIZE(x1e80100_cphy_config),
++					    trio_mask);
++	return 0;
++}
++
+ static int phy_qcom_mipi_csi2_lanes_enable(struct mipi_csi2phy_device *csi2phy,
+ 					   struct mipi_csi2phy_stream_cfg *cfg)
+ {
+@@ -280,6 +341,9 @@ static int phy_qcom_mipi_csi2_lanes_enable(struct mipi_csi2phy_device *csi2phy,
+ 	if (cfg->link_freq <= 0)
+ 		return -EINVAL;
+ 
++	if (cfg->is_cphy)
++		return phy_qcom_mipi_csi2_cphy_enable(csi2phy, cfg);
++
+ 	settle_cnt = phy_qcom_mipi_csi2_settle_cnt_calc(cfg->link_freq, csi2phy->timer_clk_rate);
+ 	if (!settle_cnt)
+ 		return -ENODEV;
+@@ -338,6 +402,13 @@ phy_qcom_mipi_csi2_lanes_disable(struct mipi_csi2phy_device *csi2phy,
+ {
+ 	const struct mipi_csi2phy_device_regs *regs = csi2phy_dev_to_regs(csi2phy);
+ 
++	if (cfg->is_cphy) {
++		phy_qcom_mipi_csi2_write_cphy_table(csi2phy, x1e80100_cphy_shutdown,
++						    ARRAY_SIZE(x1e80100_cphy_shutdown),
++						    0);
++		return;
++	}
++
+ 	writel(0, csi2phy->base +
+ 	       CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(regs->common_regs_offset, 5));
+ 
+diff --git a/drivers/phy/qualcomm/phy-qcom-mipi-csi2-core.c b/drivers/phy/qualcomm/phy-qcom-mipi-csi2-core.c
+index c0a4fa2..f2373ea 100644
+--- a/drivers/phy/qualcomm/phy-qcom-mipi-csi2-core.c
++++ b/drivers/phy/qualcomm/phy-qcom-mipi-csi2-core.c
+@@ -108,7 +108,8 @@ static int phy_qcom_mipi_csi2_configure(struct phy *phy,
+ 	if (ret)
+ 		return ret;
+ 
+-	if (dphy_cfg->lanes < 1 || dphy_cfg->lanes > CSI2_MAX_DATA_LANES)
++	if (dphy_cfg->lanes < 1 ||
++	    dphy_cfg->lanes > (stream_cfg->is_cphy ? CSI2_MAX_CPHY_LANES : CSI2_MAX_DATA_LANES))
+ 		return -EINVAL;
+ 
+ 	if (dphy_cfg->lanes != stream_cfg->num_data_lanes)
+@@ -256,8 +257,10 @@ static int phy_qcom_mipi_csi2_parse_routing(struct mipi_csi2phy_device *csi2phy)
+ 	u32 data_lanes[CSI2_MAX_DATA_LANES];
+ 	struct device *dev = csi2phy->dev;
+ 	struct fwnode_handle *ep;
++	int expected_polarities;
+ 	int num_polarities;
+ 	int num_data_lanes;
++	u8 max_lanes;
+ 	u32 bus_type;
+ 	int i, ret;
+ 
+@@ -278,14 +281,17 @@ static int phy_qcom_mipi_csi2_parse_routing(struct mipi_csi2phy_device *csi2phy)
+ 	bus_type = MEDIA_BUS_TYPE_CSI2_DPHY;
+ 	fwnode_property_read_u32(ep, "bus-type", &bus_type);
+ 
+-	if (bus_type != MEDIA_BUS_TYPE_CSI2_DPHY) {
++	if (bus_type != MEDIA_BUS_TYPE_CSI2_DPHY &&
++	    bus_type != MEDIA_BUS_TYPE_CSI2_CPHY) {
+ 		ret = -EOPNOTSUPP;
+ 		dev_err(dev, "Unsupported bus-type %u\n", bus_type);
+ 		goto out_put;
+ 	}
++	stream_cfg->is_cphy = bus_type == MEDIA_BUS_TYPE_CSI2_CPHY;
++	max_lanes = stream_cfg->is_cphy ? CSI2_MAX_CPHY_LANES : CSI2_MAX_DATA_LANES;
+ 
+ 	num_data_lanes = fwnode_property_count_u32(ep, "data-lanes");
+-	if (num_data_lanes < 1 || num_data_lanes > CSI2_MAX_DATA_LANES) {
++	if (num_data_lanes < 1 || num_data_lanes > max_lanes) {
+ 		ret = -EINVAL;
+ 		dev_err(dev, "Invalid data-lanes count: %d\n", num_data_lanes);
+ 		goto out_put;
+@@ -299,14 +305,16 @@ static int phy_qcom_mipi_csi2_parse_routing(struct mipi_csi2phy_device *csi2phy)
+ 		goto out_put;
+ 	}
+ 
+-	/* lane-polarities: optional, up to num_data_lanes + 1 entries */
++	/* lane-polarities: optional, num_data_lanes (C-PHY) or +1 for D-PHY clock */
+ 	memset(lane_polarities, 0x00, sizeof(lane_polarities));
+ 	num_polarities = fwnode_property_count_u32(ep, "lane-polarities");
+ 	if (num_polarities > 0) {
+-		if (num_polarities != stream_cfg->num_data_lanes + 1) {
++		expected_polarities = stream_cfg->is_cphy ?
++			stream_cfg->num_data_lanes : stream_cfg->num_data_lanes + 1;
++		if (num_polarities != expected_polarities) {
+ 			ret = -EINVAL;
+-			dev_err(dev, "clock+data-lane %d/polarities %d mismatch\n",
+-				stream_cfg->num_data_lanes + 1, num_polarities);
++			dev_err(dev, "lane %d/polarities %d mismatch\n",
++				expected_polarities, num_polarities);
+ 			goto out_put;
+ 		}
+ 
+@@ -319,10 +327,10 @@ static int phy_qcom_mipi_csi2_parse_routing(struct mipi_csi2phy_device *csi2phy)
+ 	}
+ 
+ 	csi2phy->stream_cfg.lane_cfg.clk.pos = CSI2_DEFAULT_CLK_LANE;
+-	csi2phy->stream_cfg.lane_cfg.clk.pol = lane_polarities[0];
++	csi2phy->stream_cfg.lane_cfg.clk.pol = stream_cfg->is_cphy ? 0 : lane_polarities[0];
+ 
+ 	for (i = 0; i < csi2phy->stream_cfg.num_data_lanes; i++) {
+-		if (data_lanes[i] < 1 || data_lanes[i] > CSI2_MAX_DATA_LANES) {
++		if (data_lanes[i] < 1 || data_lanes[i] > max_lanes) {
+ 			dev_err(dev, "Invalid lane %d\n", data_lanes[i]);
+ 			ret = -EINVAL;
+ 			goto out_put;
+@@ -330,7 +338,8 @@ static int phy_qcom_mipi_csi2_parse_routing(struct mipi_csi2phy_device *csi2phy)
+ 
+ 		/* Convert data-lanes = <1 2 3 4> to bit positions */
+ 		csi2phy->stream_cfg.lane_cfg.data[i].pos = data_lanes[i] - 1;
+-		csi2phy->stream_cfg.lane_cfg.data[i].pol = lane_polarities[i + 1];
++		csi2phy->stream_cfg.lane_cfg.data[i].pol =
++			stream_cfg->is_cphy ? lane_polarities[i] : lane_polarities[i + 1];
+ 	}
+ 
+ 	ret = 0;
+diff --git a/drivers/phy/qualcomm/phy-qcom-mipi-csi2.h b/drivers/phy/qualcomm/phy-qcom-mipi-csi2.h
+index 7e55ae0..41af1b6 100644
+--- a/drivers/phy/qualcomm/phy-qcom-mipi-csi2.h
++++ b/drivers/phy/qualcomm/phy-qcom-mipi-csi2.h
+@@ -11,6 +11,7 @@
+ #include <linux/phy/phy.h>
+ 
+ #define CSI2_MAX_DATA_LANES	4
++#define CSI2_MAX_CPHY_LANES	3
+ #define CSI2_DEFAULT_CLK_LANE	7
+ 
+ struct mipi_csi2phy_lane {
+@@ -26,6 +27,7 @@ struct mipi_csi2phy_lanes_cfg {
+ struct mipi_csi2phy_stream_cfg {
+ 	s64 link_freq;
+ 	u8 num_data_lanes;
++	bool is_cphy;
+ 	struct mipi_csi2phy_lanes_cfg lane_cfg;
+ };
+ 
+-- 
+2.56.0
+
