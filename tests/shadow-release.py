@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import http.server
 import importlib.machinery
@@ -168,7 +169,7 @@ class ShadowReleaseTests(unittest.TestCase):
                     if name == "bar-2.0-1-x86_64.pkg.tar.zst":
                         return 200, {}, json.dumps({"artifacts": [{"id": 502, "name": name, "expired": False}]}).encode()
                     return 200, {}, b'{"artifacts":[]}'
-                if p == "/api/repos/omacom/omarchy-pkgs/actions/artifacts":
+                if p in ("/api/repos/omacom/omarchy-pkgs/actions/artifacts", "/api/repos/omacom/omarchy-pkgs/actions/runs/88/artifacts"):
                     return 200, {}, b'{"artifacts":[]}'
                 if p == "/api/repos/omacom/omarchy-pkgs/actions/artifacts/501/zip":
                     return 302, {"Location": f"{base}/blob/501"}, b""
@@ -214,6 +215,17 @@ class ShadowReleaseTests(unittest.TestCase):
                 gh_out.write_text("")
                 self.assertEqual(MOD.main(["prepare", "--arch", "x86_64", "--repo-url", f"{base}/shadow", "--live-url", f"{base}/live", "--repo", "omacom/omarchy-pkgs", "--sha", sha_meta, "--run-id", "99", "--out", str(root / "meta")]), 0)
                 self.assertIn("need_x86_64=false", gh_out.read_text())
+
+                # Missing discovery: bar lacks a valid artifact on run 88 (reported),
+                # foo is unchanged (skipped), aarch64 is 404 (skipped); run 99 has bar (empty).
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    self.assertEqual(MOD.main(["missing", "--repo-url", f"{base}/shadow", "--repo", "omacom/omarchy-pkgs", "--sha", sha2, "--run-id", "88"]), 0)
+                self.assertEqual(buf.getvalue(), "bar\tx86_64\n")
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    self.assertEqual(MOD.main(["missing", "--repo-url", f"{base}/shadow", "--repo", "omacom/omarchy-pkgs", "--sha", sha2, "--run-id", "99"]), 0)
+                self.assertEqual(buf.getvalue(), "")
 
                 # Gen 2: updates bar via real repo-add and marks foo unchanged
                 out2 = root / "gen2"
@@ -370,7 +382,7 @@ class ShadowReleaseTests(unittest.TestCase):
             prep_dir, rel_dir, db_dir = root / "prep", root / "rel", root / "db"
             prep_dir.mkdir()
             db_dir.mkdir()
-            db_bytes, pkg_live, pkg_art, sig_bytes = b"DB", b"LIVEPKG", b"ARTPKG", b"SIG"
+            db_bytes, pkg_live, pkg_art, sig_bytes, epoch_sig_bytes = b"DB", b"LIVEPKG", b"ARTPKG", b"SIG", b"EPOCHSIG"
             (db_dir / MOD.DB_NAME).write_bytes(db_bytes)
             (prep_dir / "request.json").write_text(json.dumps({"channel": "edge", "arch": "x86_64", "operation": "publish", "database": {"artifact_id": 0}}))
             (prep_dir / "sources.json").write_text(json.dumps({"art-1-1-x86_64.pkg.tar.zst": 808}))
@@ -382,6 +394,7 @@ class ShadowReleaseTests(unittest.TestCase):
                     {"name": "live-1-1-x86_64.pkg.tar.zst", "kind": "package", "sha256": sha256_bytes(pkg_live), "size": len(pkg_live)},
                     {"name": "art-1-1-x86_64.pkg.tar.zst", "kind": "package", "sha256": sha256_bytes(pkg_art), "size": len(pkg_art)},
                     {"name": "live-1-1-x86_64.pkg.tar.zst.sig", "kind": "signature", "sha256": sha256_bytes(sig_bytes), "size": len(sig_bytes)},
+                    {"name": "asdcontrol-1:0.6.0-3-x86_64.pkg.tar.zst.sig", "kind": "signature", "sha256": sha256_bytes(epoch_sig_bytes), "size": len(epoch_sig_bytes)},
                 ],
             }).encode()
 
@@ -399,7 +412,10 @@ class ShadowReleaseTests(unittest.TestCase):
                     return 200, {}, json.dumps({
                         "manifest": base64.b64encode(manifest_bytes).decode(),
                         "signature": base64.b64encode(b"MSIG").decode(),
-                        "signatures": {"live-1-1-x86_64.pkg.tar.zst.sig": base64.b64encode(sig_bytes).decode()},
+                        "signatures": {
+                            "live-1-1-x86_64.pkg.tar.zst.sig": base64.b64encode(sig_bytes).decode(),
+                            "asdcontrol-1:0.6.0-3-x86_64.pkg.tar.zst.sig": base64.b64encode(epoch_sig_bytes).decode(),
+                        },
                         "generation": 1, "receipt_id": "r1", "policy": "2026-12-04.2",
                     }).encode()
                 if p == "/live/edge/x86_64/live-1-1-x86_64.pkg.tar.zst":
@@ -447,6 +463,9 @@ class ShadowReleaseTests(unittest.TestCase):
                 gh_out.write_text("")
                 self.assertEqual(MOD.main(["sign", "--signer-url", f"{base}/signer/v1/release", "--request", str(prep_dir / "request.json"), "--database-artifact-id", "12", "--out", str(rel_dir)]), 0)
                 self.assertIn("signed_x86_64=true", gh_out.read_text())
+                # actions/upload-artifact rejects colons; rel_dir must hold only fixed ASCII filenames.
+                rel_files = sorted(str(f.relative_to(rel_dir)) for f in rel_dir.rglob("*") if f.is_file())
+                self.assertEqual(rel_files, ["envelope.json", "manifest.json", "manifest.sig", "signatures.json", "sources.json"])
 
                 deliver_args = ["deliver", "--intake-url", f"{base}/intake", "--publish-url", f"{base}/publish", "--live-url", f"{base}/live", "--repo", "omacom/omarchy-pkgs", "--release-dir", str(rel_dir), "--db-dir", str(db_dir)]
                 with self.assertRaisesRegex(RuntimeError, r"art-1-1-x86_64\.pkg\.tar\.zst: source stream exceeded 6 bytes"):
@@ -455,7 +474,7 @@ class ShadowReleaseTests(unittest.TestCase):
 
                 mode["corrupt_art"] = False
                 self.assertEqual(MOD.main(deliver_args), 0)
-                self.assertEqual(events["uploaded"], {sha256_bytes(pkg_live), sha256_bytes(pkg_art), sha256_bytes(sig_bytes)})
+                self.assertEqual(events["uploaded"], {sha256_bytes(pkg_live), sha256_bytes(pkg_art), sha256_bytes(sig_bytes), sha256_bytes(epoch_sig_bytes)})
 
                 mode["publish"] = "stale"
                 self.assertEqual(MOD.main(deliver_args), 0)
@@ -492,6 +511,8 @@ class ShadowReleaseTests(unittest.TestCase):
         self.assertIn("shadow-rebuild", jobs["database"]["needs"])
         self.assertTrue(any(s.get("uses") == "$/.github/actions/upload-packages" for s in sreb["steps"]))
         self.assertNotIn("packages.tar", yaml.safe_dump(sreb))
+        list_step = next(s for s in jobs["changes"]["steps"] if s.get("id") == "list")
+        self.assertIn("bin/shadow-release missing", list_step["run"])
 
         db_job, rel_job, cour_job = jobs["database"], jobs["release"], jobs["courier"]
         self.assertNotIn("environment", db_job)

@@ -38,6 +38,13 @@ const PACKAGES = 'pkgbuilds/';
 const MERGE_BY_HAND = new Set(['emirb']);
 const TESTS = 'tests/';
 const OWNERS = 'release/owners.json';
+const { loadPolicy, touchesEfiPackage } = require('./efi-review.cjs');
+// EFI-signed kernel and bootloader recipes require a non-author maintainer
+// approval on the merged PR head before the EFI signing service will sign them.
+// Loaded lazily so callers with a .github-only sparse checkout (build-pr.yml
+// gate) can import authorStatus without release/efi-policy.json present.
+let efiPackages;
+const getEfiPackages = () => (efiPackages ??= new Set(loadPolicy().packages));
 
 // Whether two texts of release/owners.json have the same version and the
 // same approvals. Anything that does not parse does not qualify.
@@ -82,6 +89,9 @@ function decide({ pr, files, vouchStatus, repository, owners }) {
   if (!files.length) return { enable: false, reason: 'PR changes no files' };
   if (typeof pr.changed_files === 'number' && pr.changed_files > files.length) {
     return { enable: false, reason: `PR changes ${pr.changed_files} files and the API listed ${files.length}` };
+  }
+  if (touchesEfiPackage(files, getEfiPackages())) {
+    return { enable: false, reason: 'EFI-signed kernel and bootloader recipes require maintainer approval before merge' };
   }
   const outside = files.filter(file => !packageChange(file, owners));
   if (outside.length) {
