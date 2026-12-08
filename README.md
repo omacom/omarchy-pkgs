@@ -599,9 +599,10 @@ the PR targets `master`, is open, is not a draft, and changes only packages:
 files under `pkgbuilds/`, new files under `tests/`, and the lines of
 `release/owners.json` that `bin/release-owners` writes. Anything touching
 workflows, `test.yml` included, scripts, build tooling, an existing test, or
-an EFI-signed recipe (`linux-omarchy`, `linux-omarchy-efi-signed`,
-`systemd-boot-omarchy-signed`) needs a maintainer to merge it (EFI recipes
-also require a non-author maintainer approval before signing). The omarchy-pkgs-merge GitHub App arms it, so
+an EFI-signed recipe listed in `release/efi-policy.json` (`linux-omarchy`,
+`linux-omarchy-efi-signed`, `systemd-boot-omarchy-signed`) needs a maintainer
+to merge it. `.github/CODEOWNERS` requests review from those maintainers and
+`efi-review.yml` enforces the same non-author head approval check in CI. The omarchy-pkgs-merge GitHub App arms it, so
 the merge starts `publish.yml`. Before it writes, the workflow decides again
 from the PR as it is then. A PR that stops qualifying, or moves off `master`,
 loses auto-merge.
@@ -770,6 +771,7 @@ helpers/                       Shell and Python shared by bin/ and the workflows
 ci/                            x86_64 builder pool: controller and runner setup
 tests/                         Tests; test.yml runs them on every PR
 release/owners.json            Which directory makes which package names (bin/release-owners)
+release/efi-policy.json        EFI-signed recipe list and maintainer reviewer IDs
 docs/                          Reference
 .github/workflows/             The pipeline
 .github/VOUCHED.td             Authors trusted to build
@@ -784,6 +786,8 @@ docs/                          Reference
 | `release-rc.yml` | dispatch | Build release candidate: the `rc` branch's pins into `rc`, then `edge` |
 | `unpublish.yml` | dispatch | Removes retired packages from channel databases |
 | `auto-merge-pr.yml` | PR events, dispatch | Enables auto-merge on trusted package PRs |
+| `efi-review-trigger.yml` | PR review events | Zero-permission trigger that wakes `efi-review.yml` on review submit or dismissal |
+| `efi-review.yml` | PR events, `EFI review trigger`, dispatch | Posts the `efi-review` commit status on exact PR head for EFI-signed recipes |
 | `approve-pr.yml` | PR events | Releases or reruns a `build-approved` PR's runs and clears the label after new commits or reopen |
 | `sync-upstream.yml` | every 5 minutes, hourly and every 6 hours, dispatch | Upstream release and branch-tip PRs, with a result notification for either package group |
 | `sync-rebuilds.yml` | every hour, dispatch | Dependency rebuild PR |
