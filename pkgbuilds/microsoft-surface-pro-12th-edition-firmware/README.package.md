@@ -1,12 +1,15 @@
 # microsoft-surface-pro-12th-edition-firmware
 
-Audio DSP, compute DSP and video firmware for the Microsoft Surface Pro 12th Edition, from Microsoft's own Windows driver download.
+Audio DSP, compute DSP and video firmware for the Microsoft Surface Pro 12th Edition, from Microsoft's Windows driver download and Qualcomm's official ARM64 Windows Adreno Graphics Driver.
 
-The firmware only runs if Microsoft signed it for this board, so linux-firmware cannot carry it until Microsoft submits it. The package holds no firmware itself. Its recipe downloads the driver package below when the package is built, unpacks it without running anything, checks every file against the SHA-256 it was matched to and installs it under the name the device tree asks for, compressed with xz.
+The DSP firmware only runs if Microsoft signed it for this board, and the video firmware (`qcvss8480.mbn`) is Qualcomm production-signed (`oem_id=0`) for Glymur and Mahua, so linux-firmware cannot carry them until Microsoft or Qualcomm submits them. The package holds no firmware itself. Its recipe downloads the driver packages below when the package is built, unpacks them without running anything, checks every file against the SHA-256 it was matched to and installs it under the name the device tree asks for, compressed with xz.
+
+`qcvss8480.mbn` comes from Qualcomm's Adreno driver `v2026.10.1` (`vfw-3.6:rel0048`) rather than Microsoft's `26.091.14453.0` MSI because the older Jan 2026 firmware in Microsoft's MSI swaps `EFUSE_MONITOR` bits 27 and 28 during `HFI_CMD_INIT`, causing VCODEC core 0 to be rejected on single-VCODEC Mahua silicon.
 
 ## Source
 
 - [Surface Pro 12th Edition with Snapdragon](https://download.microsoft.com/download/85364b00-7e11-4a77-8115-bfcece673d91/SurfacePro12withSnapdragon_Win11_28000_26.091.14453.0.msi), 690 MB, SHA-256 `a35da2faa0af7c05b701ac9b451b70c335d8795b025427da082739b665d2a51a`, checked 2026-11-14. The link changes with every version, and [the download page](https://www.microsoft.com/en-us/download/details.aspx?id=108706) lists the current one.
+- [Qualcomm Adreno Windows Graphics Driver v2026.10.1](https://softwarecenter.qualcomm.com/api/download/software/tools/Windows_Graphics_Driver/Windows/ARM64/2026.10.1/Qualcomm_Adreno_Driver-v2026.10.1.zip), 502 MB, SHA-256 `da37fef398373ffd797a3c15235324896fdd93224d4252e330cf302fa6399910`, checked 2026-12-08.
 
 ## Files
 
@@ -19,7 +22,7 @@ The firmware only runs if Microsoft signed it for this board, so linux-firmware 
 | `qcom/glymur/microsoft/surface-pro-12th-edition/cdsp_dtbs.elf` | `dfd345ab5ee9dba7fc7d717a35a3b9bb96f195a1d2cde18af41be1945d8599db` | Surface Pro 12th Edition with Snapdragon, `SurfaceUpdate/qcnspmcdm8480/cdsp_dtbs.elf` |
 | `qcom/glymur/microsoft/surface-pro-12th-edition/qcadsp8480.mbn` | `f2d6dcb59218dbc1bf599af157f1de59ae04c8f1b0ac090f1f775c5f5631d351` | Surface Pro 12th Edition with Snapdragon, `SurfaceUpdate/proextadsp8480/qcadsp8480.mbn` |
 | `qcom/glymur/microsoft/surface-pro-12th-edition/qccdsp8480.mbn` | `2798125b8458d47b4e1adbd3ae2451fdb20ee6add9ea4dc6211c96d96210a2b9` | Surface Pro 12th Edition with Snapdragon, `SurfaceUpdate/qcnspmcdm8480/qccdsp8480.mbn` |
-| `qcom/glymur/microsoft/surface-pro-12th-edition/qcvss8480.mbn` | `322617c9a755d0d9a37edc303e9aff66c9e03c3ba80ee58af552ea5010016f20` | Surface Pro 12th Edition with Snapdragon, `SurfaceUpdate/qcdx8480/qcvss8480.mbn` |
+| `qcom/glymur/microsoft/surface-pro-12th-edition/qcvss8480.mbn` | `f6f275d4dcb47a9da73270234bbeb8d289c7d95c3106bc33619d62cc72186b34` | Qualcomm Adreno Windows Graphics Driver v2026.10.1, `Qualcomm_Adreno_Driver-v2026.10.1.exe!/qcdx8480/qcvss8480.mbn` |
 
 ## How Omarchy installs it
 
