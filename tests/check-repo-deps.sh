@@ -47,3 +47,99 @@ python3 "$CHECK" --plan "$T/src.db" "$T/none.db" rc/x86_64 c >"$T/out" 2>&1 && [
   && pass "plan treats a missing destination as empty" || fail "missing destination"
 status=0; python3 "$CHECK" --plan "$T/missing.db" "$T/rc.db" rc/x86_64 a >"$T/out" 2>&1 || status=$?
 (( status == 2 )) && pass "plan cannot run without its source" || fail "missing source exit $status"
+
+make_pkg() { # make_pkg <out.pkg.tar.zst> <pkgname> <pkgver> [extra .PKGINFO lines...]
+  local out=$1 name=$2 ver=$3 stage line
+  shift 3
+  stage=$(mktemp -d "$T/pkg.XXXXXX")
+  {
+    printf 'pkgname = %s\npkgver = %s\n' "$name" "$ver"
+    for line in "$@"; do printf '%s\n' "$line"; done
+  } >"$stage/.PKGINFO"
+  (cd "$stage" && bsdtar --zstd -cf "$out" .PKGINFO)
+}
+
+# --reverse: a candidate that breaks a versioned dependency of a visible
+# package in the channel's pacman.conf repository stack is reported; a lower
+# repository entry shadowed by a higher repository, co-updated candidate, or
+# conflicting package is not.
+mkdir -p "$T/rev/sync" "$T/rev/pkgs"
+cat >"$T/rev/pacman.conf" <<CONF
+[options]
+Architecture = auto
+# [testing]
+[promoted]
+Server = stub
+[omarchy]
+Server = stub
+[extra]
+Server = stub
+CONF
+make_db "$T/rev/sync/promoted.db" "nvidia-utils 620.85.02-2"
+make_db "$T/rev/sync/omarchy.db" "foo-sub 1.0-1 foo=1.0"
+make_db "$T/rev/sync/extra.db" \
+  "nvidia-open 620.73.04-3 linux nvidia-utils=620.73.04" \
+  "nvidia-open-lts 1:620.73.04-4 linux-lts nvidia-utils=620.73.04" \
+  "openai-codex-voice 0.173.0-1 openai-codex=0.173.0-1" \
+  "plugin 1-1 app<2.0"
+
+make_pkg "$T/rev/pkgs/nvidia-utils.pkg.tar.zst" nvidia-utils 620.85.02-2
+make_pkg "$T/rev/pkgs/openai-codex.pkg.tar.zst" openai-codex 0.174.0-1 "conflict = openai-codex-voice"
+make_pkg "$T/rev/pkgs/app-2.pkg.tar.zst" app 2.0-1
+make_pkg "$T/rev/pkgs/app-19.pkg.tar.zst" app 1.9-1
+make_pkg "$T/rev/pkgs/foo.pkg.tar.zst" foo 2.0-1
+make_pkg "$T/rev/pkgs/foo-sub.pkg.tar.zst" foo-sub 2.0-1
+
+python3 "$CHECK" --reverse "$T/rev/pacman.conf" "$T/rev/sync" "$T/rev/pkgs/nvidia-utils.pkg.tar.zst" >"$T/out" 2>&1 \
+  && grep -qxF $'extra/nvidia-open\t620.73.04-3 depends on nvidia-utils=620.73.04, broken by nvidia-utils 620.85.02-2' "$T/out" \
+  && grep -qxF $'extra/nvidia-open-lts\t1:620.73.04-4 depends on nvidia-utils=620.73.04, broken by nvidia-utils 620.85.02-2' "$T/out" \
+  && [[ $(wc -l < "$T/out") -eq 2 ]] \
+  && pass "reverse catches unshadowed Arch packages whose version pin a candidate breaks" || fail "reverse arch pins"
+
+# Shadowing nvidia-open in [promoted] at a matching version clears it while leaving nvidia-open-lts broken.
+make_db "$T/rev/sync/promoted.db" "nvidia-utils 620.85.02-2" "nvidia-open 620.85.02-1 linux nvidia-utils=620.85.02"
+python3 "$CHECK" --reverse "$T/rev/pacman.conf" "$T/rev/sync" "$T/rev/pkgs/nvidia-utils.pkg.tar.zst" >"$T/out" 2>&1 \
+  && ! grep -q $'extra/nvidia-open\t' "$T/out" \
+  && grep -qxF $'extra/nvidia-open-lts\t1:620.73.04-4 depends on nvidia-utils=620.73.04, broken by nvidia-utils 620.85.02-2' "$T/out" \
+  && pass "reverse ignores lower-priority entries shadowed by a higher repository" || fail "reverse shadowing"
+
+# Conflicting packages (e.g. openai-codex conflicting with Arch's openai-codex-voice) cannot coexist.
+python3 "$CHECK" --reverse "$T/rev/pacman.conf" "$T/rev/sync" "$T/rev/pkgs/openai-codex.pkg.tar.zst" >"$T/out" 2>&1 \
+  && [[ ! -s "$T/out" ]] \
+  && pass "reverse ignores dependants that conflict with the candidate" || fail "reverse conflicts"
+
+# Range pins (<) and co-updated split packages in the same candidate set.
+python3 "$CHECK" --reverse "$T/rev/pacman.conf" "$T/rev/sync" "$T/rev/pkgs/app-2.pkg.tar.zst" >"$T/out" 2>&1 \
+  && grep -qxF $'extra/plugin\t1-1 depends on app<2.0, broken by app 2.0-1' "$T/out" \
+  && python3 "$CHECK" --reverse "$T/rev/pacman.conf" "$T/rev/sync" "$T/rev/pkgs/app-19.pkg.tar.zst" >"$T/out" 2>&1 \
+  && [[ ! -s "$T/out" ]] \
+  && pass "reverse enforces version range pins" || fail "reverse range pins"
+
+python3 "$CHECK" --reverse "$T/rev/pacman.conf" "$T/rev/sync" "$T/rev/pkgs/foo.pkg.tar.zst" >"$T/out" 2>&1 \
+  && grep -qxF $'omarchy/foo-sub\t1.0-1 depends on foo=1.0, broken by foo 2.0-1' "$T/out" \
+  && python3 "$CHECK" --reverse "$T/rev/pacman.conf" "$T/rev/sync" "$T/rev/pkgs/foo.pkg.tar.zst" "$T/rev/pkgs/foo-sub.pkg.tar.zst" >"$T/out" 2>&1 \
+  && [[ ! -s "$T/out" ]] \
+  && pass "reverse skips co-updated candidates while catching left-behind dependants" || fail "reverse co-updated"
+
+# All-NUL ALARM desc records are skipped; truncated archives and invalid UTF-8 exit 2.
+mkdir -p "$T/rev/nul/broken-1-1" "$T/rev/nul/ok-1-1"
+dd if=/dev/zero of="$T/rev/nul/broken-1-1/desc" bs=64 count=1 status=none
+printf '%%NAME%%\nok\n\n%%VERSION%%\n1-1\n\n' >"$T/rev/nul/ok-1-1/desc"
+(cd "$T/rev/nul" && bsdtar -czf "$T/rev/sync/nul.db" -- *)
+printf '[nul]\nServer = stub\n' >"$T/rev/nul.conf"
+python3 "$CHECK" --reverse "$T/rev/nul.conf" "$T/rev/sync" "$T/rev/pkgs/foo.pkg.tar.zst" >"$T/out" 2>&1 \
+  && [[ ! -s "$T/out" ]] \
+  && pass "reverse skips all-NUL desc records from Arch Linux ARM" || fail "reverse nul desc"
+
+head -c 20 "$T/edge.db" >"$T/trunc.db"
+status=0; python3 "$CHECK" "$T/trunc.db" edge/x86_64 a >"$T/out" 2>&1 || status=$?
+(( status == 2 )) \
+  && { mkdir -p "$T/badutf/x-1-1"; printf '%%NAME%%\n\xff\n' >"$T/badutf/x-1-1/desc"; (cd "$T/badutf" && bsdtar -czf "$T/badutf.db" -- *); status=0; python3 "$CHECK" "$T/badutf.db" edge/x86_64 a >"$T/out" 2>&1 || status=$?; (( status == 2 )); } \
+  && pass "truncated archives and invalid UTF-8 exit 2 instead of mimicking a pin error" || fail "corrupt db exit $status"
+
+# Fail closed on missing sync db, missing package, or empty pacman.conf.
+status=0; python3 "$CHECK" --reverse "$T/rev/pacman.conf" "$T/missing-sync" "$T/rev/pkgs/foo.pkg.tar.zst" >"$T/out" 2>&1 || status=$?
+(( status == 2 )) \
+  && { status=0; python3 "$CHECK" --reverse "$T/rev/pacman.conf" "$T/rev/sync" "$T/rev/pkgs/missing.pkg.tar.zst" >"$T/out" 2>&1 || status=$?; (( status == 2 )); } \
+  && { printf '[options]\n' >"$T/rev/empty.conf"; status=0; python3 "$CHECK" --reverse "$T/rev/empty.conf" "$T/rev/sync" "$T/rev/pkgs/foo.pkg.tar.zst" >"$T/out" 2>&1 || status=$?; (( status == 2 )); } \
+  && pass "reverse fails closed on missing sync db, missing package, or empty pacman.conf" || fail "reverse fail closed"

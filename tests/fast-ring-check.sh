@@ -325,9 +325,11 @@ case "$cmd" in
     ;;
   run)
     ch="" pkg=""
+    rev=""
     for arg in "$@"; do
       case "$arg" in
         omarchy-promotion-check:*-*) ch=${arg##*-} ;;
+        CHECK_REVERSE_PINS=*) rev=${arg#CHECK_REVERSE_PINS=} ;;
       esac
     done
     if [[ " $* " == *" warm-cache "* ]]; then
@@ -342,6 +344,7 @@ case "$cmd" in
       pkg=${last%%=*}
     fi
     printf 'inspect %s %s\n' "$ch" "$pkg" >> "$FAKE_LOG"
+    printf 'rev %s %s\n' "$ch" "$rev" >> "${FAKE_REV_LOG:-/dev/null}"
     case "${FAKE_CASE:-}:$ch:$pkg" in
       clean-erc:rc:*|clean-rs:stable:*) ;;
       rule-only:rc:alpha)
@@ -635,3 +638,43 @@ printf 'fresh' > "$T/plan-rw-cache/alpha-1-1-x86_64.pkg.tar.zst"
   && grep -q '^-Sw --noconfirm --ask 4 --cachedir .*/warm-dir promoted/alpha$' "$T/warm-fallback.log" \
   && grep -q '^-Sw --noconfirm --ask 4 --cachedir .*/warm-dir promoted/beta$' "$T/warm-fallback.log" \
   && pass "warm_cache falls back to per-package pacman -Sw on batched inner conflicts" || fail "warm_cache fallback: $(cat "$T/warm-fallback.log")"
+
+# check() reports reverse version pin breaks as rule failures, skips them when
+# CHECK_REVERSE_PINS=0 (baseline channels), and fails non-zero when sync DBs
+# cannot be read so callers report a check failure with stderr diagnostics.
+mkdir -p "$T/revcheck/pkg" "$T/revcheck/sync" "$T/revcheck/extra/nvidia-open-620.73.04-3"
+printf "pkgname = nvidia-utils\npkgver = 620.85.02-2\n" > "$T/revcheck/pkg/.PKGINFO"
+(cd "$T/revcheck/pkg" && bsdtar --zstd -cf "$T/revcheck/nvidia-utils-620.85.02-2-x86_64.pkg.tar.zst" .PKGINFO)
+printf "%%NAME%%\nnvidia-open\n\n%%VERSION%%\n620.73.04-3\n\n%%DEPENDS%%\nlinux\nnvidia-utils=620.73.04\n\n" \
+  > "$T/revcheck/extra/nvidia-open-620.73.04-3/desc"
+(cd "$T/revcheck/extra" && bsdtar -czf "$T/revcheck/sync/extra.db" -- *)
+printf "[extra]\nServer = stub\n" > "$T/revcheck/pacman.conf"
+(
+  source "$ROOT/helpers/fast-ring-check.sh"
+  pacman() {
+    case $1 in
+      -U) return 0 ;;
+      -Q) echo "nvidia-utils 620.85.02-2"; return 0 ;;
+      -Qlq) return 0 ;;
+    esac
+  }
+  PACMAN_CONF="$T/revcheck/pacman.conf" PACMAN_SYNC="$T/revcheck/sync" \
+    check "$T/revcheck/res.out" "$T/revcheck/nvidia-utils-620.85.02-2-x86_64.pkg.tar.zst"
+  PACMAN_CONF="$T/revcheck/pacman.conf" PACMAN_SYNC="$T/revcheck/sync" CHECK_REVERSE_PINS=0 \
+    check "$T/revcheck/skip.out" "$T/revcheck/nvidia-utils-620.85.02-2-x86_64.pkg.tar.zst"
+  err_rc=0
+  PACMAN_CONF="$T/revcheck/pacman.conf" PACMAN_SYNC="$T/revcheck/missing-sync" \
+    check "$T/revcheck/err.out" "$T/revcheck/nvidia-utils-620.85.02-2-x86_64.pkg.tar.zst" 2>"$T/revcheck/err.stderr" || err_rc=$?
+  (( err_rc == 1 ))
+)
+grep -qxF $'rule\textra/nvidia-open\t620.73.04-3 depends on nvidia-utils=620.73.04, broken by nvidia-utils 620.85.02-2' "$T/revcheck/res.out" \
+  && [[ ! -s "$T/revcheck/skip.out" ]] \
+  && grep -q "no database at .*/missing-sync/extra.db" "$T/revcheck/err.stderr" \
+  && pass "check reports reverse version pin breaks as rule failures and returns non-zero on sync errors" \
+  || fail "check reverse pins: res=$(cat "$T/revcheck/res.out") skip=$(cat "$T/revcheck/skip.out") err=$(cat "$T/revcheck/err.stderr")"
+
+# bin/check-promotion checks reverse pins on TO only (never on FROM/edge baselines).
+: > "$T/rev.log"
+FAKE_REV_LOG="$T/rev.log" run_promo_case excused-erc edge rc "$T/plan-one" \
+  && [[ $(tr '\n' ';' < "$T/rev.log") == "rev rc 1;rev edge 0;" ]] \
+  && pass "check-promotion checks reverse pins on TO and skips them on baselines" || fail "promo rev env: $(cat "$T/rev.log")"
