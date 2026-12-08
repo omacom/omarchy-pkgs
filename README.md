@@ -248,7 +248,9 @@ combined. And after a fast-ring package builds, `build-pr.yml` runs
 `bin/check-fast-ring`, which installs the package on `edge`, `rc` and `stable`
 from each channel's own repositories and fails the build when:
 
-- a dependency that edge provides cannot be satisfied on `rc` or `stable`;
+- a dependency that edge provides cannot be satisfied on `rc` or `stable`, or
+  a visible package on `rc` or `stable` pins a different version of the
+  package;
 - a binary needs a library or a versioned symbol (`GLIBC_2.43`, say) that
   `rc` or `stable` does not have yet (`ldd -r`). Edge is the baseline: an
   optional plugin whose library is missing on every channel is not the fast
@@ -377,7 +379,8 @@ prepares the destination as the promotion would leave it, installs each
 package in a fresh container from there, and refuses the run when a binary
 needs a library or a symbol version that the destination lacks, unless the
 source channel and edge lack it too (`ldd -r`), when a Python module needs a Python version the
-destination lacks, or when the package cannot be installed. Each architecture
+destination lacks, when a visible package on the destination pins a different
+version of a promoted package, or when the package cannot be installed. Each architecture
 is checked on a runner of its own, in parallel. Before either architecture
 publishes, both must still plan exactly the files that were checked. A
 refused package waits until the destination's snapshot catches up; leave it
