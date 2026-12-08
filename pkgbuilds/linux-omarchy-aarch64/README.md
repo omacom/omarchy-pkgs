@@ -611,7 +611,7 @@ Tested on a Lenovo Yoga Slim 7x (X1E80100, 32 GB, BIOS NHCN62WW) on 7.3-75 with 
 
 ## Googlebook boot prerequisites
 
-`2460`–`2463` carry the remaining EC, display and ADSP fixes from the Googlebook work in #3989. `2460` releases GENI SPI chip select when a message ends without a transfer, as Chrome EC's request terminator does. It leaves an active transfer to the error handler rather than issuing a CS command before that transfer is aborted. `2461` preserves an output enable GPIO when firmware left the panel powered. These are shared driver fixes, not Mica-only quirks.
+`2460`–`2463` carry the remaining EC, display and ADSP fixes from the Googlebook work in #3989. `2460` releases GENI SPI chip select when a message ends without a transfer, as Chrome EC's request terminator does. It checks for an active transfer under `mas->lock`, synchronized with the ISR's completion/clear sequence, and leaves it to the error handler rather than issuing a CS command before that transfer is aborted. `2461` preserves an output enable GPIO when firmware left the panel powered. These are shared driver fixes, not Mica-only quirks.
 
 `2462` gives the X1E80100 ADSP an identity default IOMMU domain. `2463` falls back to that default only for `-EIO` from TrustZone on `google,mica` and `qcom,x1e80100-adsp-pas`; the matching SMMU client forces the identity default for that device. Other boards, remote processors (including CDSP), and errors retain the original failure path without detaching or clearing `has_iommu`. The allowed fallback gives up the ADSP's private IOMMU domain; it is not a global CPU IOMMU passthrough setting. The battery capacity correction, `2464`, already landed in #5095 and is unchanged.
 
