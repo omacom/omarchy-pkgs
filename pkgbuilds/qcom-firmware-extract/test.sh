@@ -736,19 +736,55 @@ printf '%s 0 test\n%s 0 test\n' "$cdsp" "$cdsp_dtb" >"$cdsp_stage/manifest"
   run_retire --retire --no-rebuild >/dev/null
   [[ $(<"$rt/fw/updates/$path/cdsp_dtbs.elf") == windows-dtb ]]
 
-  # Packages catch up; the ADSP copy was changed by hand since.
+  # Packages catch up with the same content (the zap shader compressed); the
+  # ADSP copy was changed by hand since.
   printf 'new-cdsp' >"$rt/fw/$path/qccdsp8380.mbn"
-  printf 'packaged-dtb' >"$rt/fw/$path/cdsp_dtbs.elf"
+  printf 'windows-dtb' >"$rt/fw/$path/cdsp_dtbs.elf"
   printf 'packaged-adsp' >"$rt/fw/$path/qcadsp8380.mbn"
-  printf 'packaged-zap' | xz -c >"$rt/fw/$path/qcdxkmsuc8380.mbn.xz"
+  printf 'windows-zap' | xz -c >"$rt/fw/$path/qcdxkmsuc8380.mbn.xz"
   printf 'edited' >"$rt/fw/updates/$path/qcadsp8380.mbn"
   run_retire --retire --no-rebuild >/dev/null 2>"$rt/err"
   [[ ! -e $rt/fw/updates/$path/cdsp_dtbs.elf && ! -e $rt/fw/updates/$path/qcdxkmsuc8380.mbn ]]
   [[ $(<"$rt/fw/updates/$path/qcadsp8380.mbn") == edited ]]
   grep -Fq "keeping $rt/fw/updates/$path/qcadsp8380.mbn" "$rt/err"
+  grep -Fq "it is not the unchanged file this tool installed" "$rt/err"
   [[ $(cut -d' ' -f1 "$rt/root/var/lib/omarchy/qcom-firmware/manifest") == "$path/qcadsp8380.mbn" ]]
   grep -Fq "$rt/fw/$path/qcdxkmsuc8380.mbn.xz" "$rt/root/etc/mkinitcpio.conf.d/qcom-firmware.conf"
   echo "ok - --retire removes unchanged copies once packages ship their whole node, and the zap shader entry follows"
+)
+
+# Retire keeps a Windows copy that differs from the packaged file, even when
+# it is the unchanged copy this tool installed: the packaged file can be a
+# different vendor release, signed for another board.
+(
+  rd="$scratch/retire-differs"
+  path=qcom/x1p42100/ASUSTeK/vivobook-s15
+  set_kernel_config CONFIG_FW_LOADER_COMPRESS_ZSTD=y CONFIG_FW_LOADER_COMPRESS_XZ=y
+  mkdir -p "$rd/dt/remoteproc@0" "$rd/fw/$path" "$rd/fw/updates/$path" "$rd/root/var/lib/omarchy/qcom-firmware"
+  printf '%s\0%s\0' "$path/qcadsp8380.mbn" "$path/adsp_dtbs.elf" >"$rd/dt/remoteproc@0/firmware-name"
+  for name in qcadsp8380.mbn adsp_dtbs.elf; do
+    printf 'windows-%s' "$name" >"$rd/fw/updates/$path/$name"
+    printf '%s %s /windows/%s 2026-01-01T00:00:00Z\n' "$path/$name" \
+      "$(sha256sum <"$rd/fw/updates/$path/$name" | cut -d' ' -f1)" "$name" >>"$rd/root/var/lib/omarchy/qcom-firmware/manifest"
+  done
+  printf 'windows-qcadsp8380.mbn' | xz -c >"$rd/fw/$path/qcadsp8380.mbn.xz"
+  printf 'packaged-adsp_dtbs.elf' | xz -c >"$rd/fw/$path/adsp_dtbs.elf.xz"
+  QCOM_FW_DT_ROOT="$rd/dt" QCOM_FW_FIRMWARE_ROOT="$rd/fw" QCOM_FW_ROOT="$rd/root" \
+    QCOM_FW_TEST_EUID=0 PATH="$test_bin:$PATH" \
+    bash "$extractor" --retire --no-rebuild >/dev/null 2>"$rd/err"
+  [[ $(<"$rd/fw/updates/$path/qcadsp8380.mbn") == windows-qcadsp8380.mbn ]]
+  [[ $(<"$rd/fw/updates/$path/adsp_dtbs.elf") == windows-adsp_dtbs.elf ]]
+  grep -Fq "the packaged firmware differs from the copy extracted from Windows" "$rd/err"
+  grep -Fq "$path/adsp_dtbs.elf" "$rd/root/var/lib/omarchy/qcom-firmware/manifest"
+
+  # The packaged device-tree image catches up with the Windows content: both go.
+  rm "$rd/fw/$path/adsp_dtbs.elf.xz"
+  printf 'windows-adsp_dtbs.elf' | xz -c >"$rd/fw/$path/adsp_dtbs.elf.xz"
+  QCOM_FW_DT_ROOT="$rd/dt" QCOM_FW_FIRMWARE_ROOT="$rd/fw" QCOM_FW_ROOT="$rd/root" \
+    QCOM_FW_TEST_EUID=0 PATH="$test_bin:$PATH" \
+    bash "$extractor" --retire --no-rebuild >/dev/null 2>&1
+  [[ ! -e $rd/fw/updates/$path/qcadsp8380.mbn && ! -e $rd/fw/updates/$path/adsp_dtbs.elf ]]
+  echo "ok - --retire keeps a node's Windows copies when a packaged file differs, and retires them once the content matches"
 )
 
 # Retire never splits a node: a changed or unrecorded companion, a name an
@@ -774,7 +810,8 @@ printf '%s 0 test\n%s 0 test\n' "$cdsp" "$cdsp_dtb" >"$cdsp_stage/manifest"
     printf '%s %s /windows/%s 2026-01-01T00:00:00Z\n' "$p/$1" \
       "$(sha256sum <"$rs/fw/updates/$p/$1" | cut -d' ' -f1)" "$1" >>"$rs/root/var/lib/omarchy/qcom-firmware/manifest"
   }
-  packaged() { printf 'packaged-%s' "$1" >"$rs/fw/$p/$1"; }
+  # Same content as copied(): retire only removes a copy the packaged file matches.
+  packaged() { printf 'windows-%s' "$1" >"$rs/fw/$p/$1"; }
   retire() {
     QCOM_FW_DT_ROOT="$rs/dt" \
       QCOM_FW_FIRMWARE_ROOT="$rs/fw" \

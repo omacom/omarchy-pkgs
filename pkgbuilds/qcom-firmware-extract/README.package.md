@@ -99,9 +99,13 @@ only once packages ship every file the node names (a name a board lists in
 `provided.d` with no file, such as one the boot firmware loads, does not hold a
 node back). They go only if every copy in the node is one the manifest records,
 unchanged since, a plain file in `/usr/lib/firmware/updates` itself, and not
-listed in `provided.d`; otherwise the node keeps all of its copies, with a
-warning. Nodes that share a name are tied: when one keeps its copies, every
-node linked to it through shared names keeps them too. Without the
+listed in `provided.d`, and every copy has the same content as the packaged
+file it would give way to (compared after decompression when the packaged file
+is compressed); otherwise the node keeps all of its copies, with a warning.
+Packaged firmware can be a different vendor release signed for another board,
+as on the ASUS Vivobook S 15, so a copy that differs keeps loading. Nodes that
+share a name are tied: when one keeps its copies, every node linked to it
+through shared names keeps them too. Without the
 kernel's configuration only an uncompressed packaged file counts. The manifest
 stops recording a copy before it is removed, and the GPU zap shader's initramfs
 entry follows to the packaged file.
