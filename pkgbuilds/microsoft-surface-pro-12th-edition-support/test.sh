@@ -79,6 +79,29 @@ for name in WSAInit.conf SpeakerSeq.conf; do
   grep -rq "/Qualcomm/surface-pro-12th-edition/$name" "$package_dir"/*.conf ||
     fail "the profile includes the shipped $name"
 done
+grep -q "WSA WSA_RX0 Digital Volume' 100%" "$package_dir/GLYMUR-Microsoft-Surface-Pro-12.conf" &&
+  grep -q "WSA WSA_RX1 Digital Volume' 100%" "$package_dir/GLYMUR-Microsoft-Surface-Pro-12.conf" ||
+  fail "the card profile resets WSA digital volumes to 100% on every boot"
+! grep -Eq '^[[:space:]]*PlaybackMixerElem\b' "$package_dir/HiFi.conf" ||
+  fail "HiFi.conf omits PlaybackMixerElem so PipeWire scales volume in software"
+"$python_bin" -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' "$package_dir/dolby2pipewire.py" ||
+  fail "dolby2pipewire.py is valid Python"
+grep -q 'node.name = "surface_pro_12th_edition_speakers"' "$package_dir/50-surface-pro-12th-edition-speakers.conf" &&
+  grep -q 'target.object = "alsa_output.platform-sound.HiFi__Speaker__sink"' "$package_dir/50-surface-pro-12th-edition-speakers.conf" &&
+  grep -q 'MSHW0787&REV_0C' "$package_dir/50-surface-pro-12th-edition-speakers.conf" ||
+  fail "50-surface-pro-12th-edition-speakers.conf defines the Surface Pro 12th Edition Dolby filter chain"
+"$python_bin" - "$package_dir/51-surface-pro-12th-edition-speakers.conf" <<'CHECK' || fail "the speaker card starts at unity gain with software volume and hides the raw sink"
+import re, sys
+conf = open(sys.argv[1]).read()
+card = re.search(r'device\.name = "alsa_card\.platform-sound".*?update-props = \{(.*?)\}', conf, re.S)
+sink = re.search(r'node\.name = "alsa_output\.platform-sound\.HiFi__Speaker__sink".*?update-props = \{(.*?)\}', conf, re.S)
+ok = (
+    card and re.search(r'device\.routes\.default-sink-volume = 1\.0\b', card.group(1))
+    and re.search(r'api\.alsa\.soft-mixer = true\b', card.group(1))
+    and sink and re.search(r'media\.class = "Audio/Sink/Internal"', sink.group(1))
+)
+sys.exit(0 if ok else 1)
+CHECK
 
 # Board list names the SOCCP pair and both USB4 router images.
 listed=$(sed 's/#.*//; s/[[:space:]]//g; /^$/d' "$package_dir/qcom-firmware-extract-provided.list")
