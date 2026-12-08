@@ -7,7 +7,7 @@ const { test } = require('node:test');
 
 const ROOT = join(__dirname, '..');
 const efiReview = require('../.github/scripts/efi-review.cjs');
-const { decide, combineDecisions, loadPolicy, resolveTargetSha, STATUS_CONTEXT } = efiReview;
+const { decide, combineDecisions, loadPolicy, resolveTargetShas, STATUS_CONTEXT } = efiReview;
 const autoMerge = require('../.github/scripts/auto-merge-pr.cjs');
 
 const HEAD = 'a'.repeat(40);
@@ -229,11 +229,18 @@ test('shared head SHA fails if any open PR on that SHA is unapproved or has CHAN
   assert.equal(posted[1].state, 'success');
   assert.equal(posted[1].target_url, 'https://github.com/omacom/omarchy-pkgs/actions/runs/43');
 
-  // resolveTargetSha resolves both PR number and workflow_run.head_sha.
-  const fromPR = await resolveTargetSha({ github, context: { repo: { owner: 'omacom', repo: 'omarchy-pkgs' } }, number: '101' });
-  assert.equal(fromPR, HEAD);
-  const fromRun = await resolveTargetSha({ github, context: { repo: { owner: 'omacom', repo: 'omarchy-pkgs' }, payload: { workflow_run: { head_sha: HEAD } } }, number: '' });
-  assert.equal(fromRun, HEAD);
+  // resolveTargetShas resolves PR events (including closed and old synchronize SHA) and workflow_run.
+  const fromPR = await resolveTargetShas({ github, context: { repo: { owner: 'omacom', repo: 'omarchy-pkgs' }, payload: { action: 'opened' } }, number: '101' });
+  assert.deepEqual(fromPR, [HEAD]);
+  const fromSync = await resolveTargetShas({ github, context: { repo: { owner: 'omacom', repo: 'omarchy-pkgs' }, payload: { action: 'synchronize', before: OLD } }, number: '101' });
+  assert.deepEqual(fromSync, [HEAD, OLD]);
+  const closedGH = { rest: { pulls: { get: async () => ({ data: makePR({ number: 102, state: 'closed' }) }) } } };
+  const fromClosed = await resolveTargetShas({ github: closedGH, context: { repo: { owner: 'omacom', repo: 'omarchy-pkgs' }, payload: { action: 'closed' } }, number: '102' });
+  assert.deepEqual(fromClosed, [HEAD]);
+  const fromClosedDispatch = await resolveTargetShas({ github: closedGH, context: { repo: { owner: 'omacom', repo: 'omarchy-pkgs' }, payload: {} }, number: '102' });
+  assert.deepEqual(fromClosedDispatch, []);
+  const fromRun = await resolveTargetShas({ github, context: { repo: { owner: 'omacom', repo: 'omarchy-pkgs' }, payload: { workflow_run: { head_sha: HEAD } } }, number: '' });
+  assert.deepEqual(fromRun, [HEAD]);
 });
 
 test('auto-merge-pr.cjs imports cleanly in a .github-only sparse checkout without release/efi-policy.json', () => {
@@ -304,13 +311,13 @@ test('release/efi-policy.json matches bin/efi-sign-pkg, auto-merge-pr.cjs, and .
 
 test('efi-review.yml resolves SHA first and locks evaluate on one per-SHA concurrency group', () => {
   const wf = readFileSync(join(ROOT, '.github/workflows/efi-review.yml'), 'utf8');
-  assert.match(wf, /\bpull_request_target:\n    types: \[opened, reopened, synchronize, edited\]/);
+  assert.match(wf, /\bpull_request_target:\n    types: \[opened, reopened, synchronize, edited, closed\]/);
   assert.match(wf, /\bworkflow_run:\n    workflows: \[EFI review trigger\]\n    types: \[completed\]/);
   assert.match(wf, /ref: \$\{\{ github\.event\.repository\.default_branch \}\}/);
   assert.match(wf, /persist-credentials: false/);
   assert.match(wf, /statuses: write/);
   assert.doesNotMatch(wf, /pull_request_review:|contents: write|pull-requests: write|actions: write|head\.sha \}\}|head\.ref \}\}|refs\/pull\//);
-  assert.match(wf, /\n    concurrency:\n      group: efi-review-\$\{\{ needs\.resolve\.outputs\.sha \}\}\n      cancel-in-progress: false/);
+  assert.match(wf, /\n    concurrency:\n      group: efi-review-\$\{\{ matrix\.sha \}\}\n      cancel-in-progress: false/);
 
   const trig = readFileSync(join(ROOT, '.github/workflows/efi-review-trigger.yml'), 'utf8');
   assert.match(trig, /\bpull_request_review:\n    types: \[submitted, dismissed\]/);

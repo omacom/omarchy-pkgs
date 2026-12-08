@@ -135,15 +135,23 @@ function combineDecisions(entries) {
   return active[0].decision;
 }
 
-async function resolveTargetSha({ github, context, number }) {
+async function resolveTargetShas({ github, context, number }) {
+  const shas = new Set();
   if (number !== undefined && String(number).trim() !== '') {
     const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: prNumber(number) });
-    if (pr.state !== 'open') return '';
-    return requireSha(pr.head?.sha);
+    const action = context.payload?.action;
+    if (pr.state === 'open' || action === 'closed') {
+      shas.add(requireSha(pr.head?.sha));
+    }
+    const before = context.payload?.before;
+    if (action === 'synchronize' && HEX40.test(String(before || '')) && !/^0+$/.test(before)) {
+      shas.add(before);
+    }
+    return [...shas];
   }
   const run = context.payload?.workflow_run;
   if (!run) throw new Error('Missing PR number and workflow_run payload');
-  return requireSha(run.head_sha);
+  return [requireSha(run.head_sha)];
 }
 
 async function evaluatePull({ github, context, pullNumber, expectedSha, policy }) {
@@ -204,5 +212,5 @@ module.exports.decide = decide;
 module.exports.combineDecisions = combineDecisions;
 module.exports.loadPolicy = loadPolicy;
 module.exports.touchesEfiPackage = touchesEfiPackage;
-module.exports.resolveTargetSha = resolveTargetSha;
+module.exports.resolveTargetShas = resolveTargetShas;
 module.exports.STATUS_CONTEXT = STATUS_CONTEXT;
