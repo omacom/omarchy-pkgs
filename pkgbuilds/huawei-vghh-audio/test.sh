@@ -88,4 +88,48 @@ grep -qF 'node.description = "Raw speakers (unfiltered - do not use)"' "$wp_dir/
 grep -qF 'api.alsa.soft-mixer = true' "$wp_dir/60-huawei-vghh-soft-volume.conf" || fail "the card uses software volume"
 grep -qF 'session.suspend-timeout-seconds = 0' "$wp_dir/60-huawei-vghh-keepalive.conf" || fail "the speaker output never suspends"
 
+# Session check: stand-in commands log every call, so the test can tell what
+# the script would have done.
+session="$package_dir/speakers-session"
+[[ -f $session ]] || fail "the session check exists"
+stubs="$scratch/stubs"
+calls="$scratch/calls.log"
+mkdir -p "$stubs"
+for cmd in amixer notify-send pw-cli systemctl sleep; do
+  printf '#!/bin/bash\necho "%s $*" >>"%s"\n' "$cmd" "$calls" >"$stubs/$cmd"
+done
+# pactl lists the tuning sink only when FAKE_TUNING_SINK=1.
+printf '#!/bin/bash\necho "pactl $*" >>"%s"\n[[ ${FAKE_TUNING_SINK:-0} == 1 ]] && printf "57\\tomarchy_speaker_tuning\\tPipeWire\\n"\nexit 0\n' "$calls" >"$stubs/pactl"
+chmod +x "$stubs"/*
+
+tuning_case() {
+  local fragment=$1 sink=$2 config="$scratch/config-$RANDOM"
+  mkdir -p "$config/pipewire/omarchy-speaker-tuning.conf.d"
+  [[ $fragment == 1 ]] && : >"$config/pipewire/omarchy-speaker-tuning.conf.d/90-tuning.conf"
+  PATH="$stubs:$PATH" XDG_CONFIG_HOME="$config" FAKE_TUNING_SINK=$sink \
+    bash -c 'source "$1"; tuning_problem' _ "$session"
+}
+out=$(tuning_case 0 0) && fail "a tuning switched off on purpose is not a problem"
+[[ -z $out ]] || fail "a tuning switched off on purpose prints nothing"
+tuning_case 1 1 >/dev/null && fail "a running tuning is not a problem"
+out=$(tuning_case 1 0) || fail "an installed tuning without its sink is a problem"
+[[ $out == "the Omarchy speaker tuning is installed but not running" ]] || fail "the failed-tuning message reads right: $out"
+
+: >"$calls"
+other_sys="$scratch/other-sys"
+mkdir -p "$other_sys/class/dmi/id"
+echo "MateBook D 15" >"$other_sys/class/dmi/id/product_name"
+echo "BOHB-WAX9-PCB" >"$other_sys/class/dmi/id/board_name"
+PATH="$stubs:$PATH" HUAWEI_VGHH_SYSFS="$other_sys" bash "$session" || fail "the session check exits 0 on other hardware"
+! grep -qE '^(amixer|notify-send) ' "$calls" || fail "the session check touches nothing on other hardware"
+
+! grep -q '/usr/local' "$session" || fail "the session check points at no /usr/local scripts"
+! grep -q 'tuning off' "$session" || fail "the session check never recommends switching the tuning off"
+grep -qx 'ExecStart=/usr/lib/huawei-vghh-audio/speakers-session' "$pkgdir/usr/lib/systemd/user/huawei-vghh-speakers.service" ||
+  fail "the user unit runs the installed session check"
+[[ -x $pkgdir/usr/lib/huawei-vghh-audio/speakers-session ]] || fail "the session check is installed executable"
+link="$pkgdir/usr/lib/systemd/user/wireplumber.service.wants/huawei-vghh-speakers.service"
+[[ -L $link && $(readlink "$link") == "../huawei-vghh-speakers.service" ]] ||
+  fail "the session check runs with every user's WirePlumber"
+
 echo "ok - huawei-vghh-audio"
