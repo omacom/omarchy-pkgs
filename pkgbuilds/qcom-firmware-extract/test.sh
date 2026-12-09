@@ -1118,6 +1118,18 @@ make_mdt() {
   [[ ! -e $gb/root/rebuilds ]]
   echo "ok - Mica rebuilds only through its board tool and propagates failures"
 
+  # No packaged header means retirement is not yet possible, not a warning.
+  # Exercise both the recorded-segment and unrecorded-override warning paths.
+  before_manifest=$(cat "$manifest")
+  printf 'unrecorded' >"$gb/fw/updates/$p/adsp.b03"
+  output=$(run_gb --retire --no-rebuild 2>&1)
+  [[ $output != *"keeping split image"* ]]
+  same_set "$gb/fw/updates"
+  [[ $(cat "$manifest") == "$before_manifest" ]]
+  [[ $(<"$gb/fw/updates/$p/adsp.b03") == unrecorded ]]
+  rm "$gb/fw/updates/$p/adsp.b03"
+  echo "ok - split retirement stays quiet and preserves copies before packaged headers exist"
+
   # A hand-edited segment keeps the whole node once packages catch up.
   mkdir -p "$gb/fw/$p"
   for f in "${expected[@]}"; do
