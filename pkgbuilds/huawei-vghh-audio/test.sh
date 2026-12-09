@@ -38,4 +38,33 @@ grep -vE '^[[:space:]]*(#|$)' "$modprobe" | grep -qxF 'options snd_sof tplg_file
   fail "the modprobe option selects the shipped topology"
 (( $(grep -cvE '^[[:space:]]*(#|$)' "$modprobe") == 1 )) || fail "the modprobe file sets nothing else"
 
+# The amplifier script's own unit tests (fail if none ran).
+unit_log="$scratch/unittest.log"
+python3 -m unittest discover -s "$package_dir/tests" -p 'test_*.py' >"$unit_log" 2>&1 ||
+  { cat "$unit_log" >&2; fail "the Python unit tests pass"; }
+grep -qE '^Ran [1-9][0-9]* tests?' "$unit_log" || fail "the Python unit tests ran"
+
+amp_init="$pkgdir/usr/lib/huawei-vghh-audio/amp-init"
+[[ -f $amp_init && -x $amp_init ]] || fail "amp-init is installed executable"
+grep -qx 'ExecStart=/usr/lib/huawei-vghh-audio/amp-init' "$pkgdir/usr/lib/systemd/system/huawei-vghh-amp.service" ||
+  fail "the amplifier unit runs the installed amp-init"
+! grep -q '^ExecStartPre=' "$pkgdir/usr/lib/systemd/system/huawei-vghh-amp.service" ||
+  fail "the amplifier unit does not modprobe in ExecStartPre"
+grep -qx 'i2c-dev' "$pkgdir/usr/lib/modules-load.d/huawei-vghh-audio.conf" || fail "i2c-dev is loaded at boot"
+
+# Enabled statically, so it works in a chroot install with no systemd running,
+# and runs again after every resume.
+for target in multi-user suspend hibernate suspend-then-hibernate; do
+  link="$pkgdir/usr/lib/systemd/system/$target.target.wants/huawei-vghh-amp.service"
+  [[ -L $link && $(readlink "$link") == "../huawei-vghh-amp.service" ]] ||
+    fail "the amplifier unit is wanted by $target.target"
+done
+
+fake_sys="$scratch/sys"
+mkdir -p "$fake_sys/class/dmi/id" "$fake_sys/bus/i2c/devices/i2c-HWSP0001:00" "$fake_sys/bus/i2c/devices/i2c-HWSP0001:01"
+echo VGHH-XX >"$fake_sys/class/dmi/id/product_name"
+echo VGHH-XX-PCB >"$fake_sys/class/dmi/id/board_name"
+(( $(HUAWEI_VGHH_SYSFS="$fake_sys" "$amp_init" --dry-run | grep -c 'would write') == 3 )) ||
+  fail "amp-init --dry-run plans writes to all three amplifiers"
+
 echo "ok - huawei-vghh-audio"

@@ -1,0 +1,144 @@
+#!/usr/bin/python3
+"""Huawei VGHH-XX speaker amplifier setup for Linux.
+
+Brings the three FS2119 amplifier chips (ACPI HWSP0001) to the configuration
+the Windows driver was observed applying: volume, registers 0x15/0x41, and the
+coefficient/routing table loaded at playback start. The firmware has already
+powered the chips and set everything else.
+
+Usage: amp-init [--dry-run] [--status]
+Exit codes: 0 applied (or not this laptop: nothing written), 1 error or
+unexpected chip state (nothing written to that chip).
+
+HUAWEI_VGHH_SYSFS overrides the sysfs root (default /sys), for tests.
+"""
+import ctypes, fcntl, glob, os, sys, time
+
+I2C_RDWR, I2C_M_RD = 0x0707, 0x0001
+CHIP_ID = 0x2019
+RUN_30, RUN_11 = 0x222C, 0x0300  # unmuted, playing: the state firmware leaves
+
+# Written by Windows to every chip at playback start.
+COMMON = [
+    (0x46, 0x4001), (0x43, 0x0040), (0x46, 0x4003), (0x43, 0x0080),
+    (0x46, 0x40CE), (0x43, 0x0040), (0x46, 0x40D9), (0x43, 0x0040),
+    (0x46, 0x40DE), (0x43, 0x0040), (0x46, 0x40F7), (0x43, 0x0040),
+    (0x46, 0x411C), (0x43, 0x0040), (0x43, 0x0040), (0x43, 0x0000), (0x43, 0x0004),
+    (0x46, 0x412B), (0x43, 0x0040), (0x46, 0x4133), (0x42, 0xFFFF), (0x42, 0x03FF),
+]
+ROUTE_A = [(0x46, 0x0001), (0x42, 0x0000), (0x42, 0x0040), (0x42, 0x0000), (0x42, 0x0000),
+           (0x46, 0x0201), (0x42, 0x0000), (0x42, 0x0000), (0x42, 0x0000), (0x42, 0x0040)]
+ROUTE_B = [(0x46, 0x0001), (0x42, 0x0000), (0x42, 0x0000), (0x42, 0x0000), (0x42, 0x0040),
+           (0x46, 0x0201), (0x42, 0x0000), (0x42, 0x0040), (0x42, 0x0000), (0x42, 0x0000)]
+END = [(0x46, 0x0000)]
+
+
+PRODUCT_NAME, BOARD_NAME = "VGHH-XX", "VGHH-XX-PCB"
+AMP_DEVICES = ("HWSP0001:00", "HWSP0001:01")
+
+
+def hardware_matches(sysfs="/sys"):
+    """True only on the board these register values were measured on."""
+    def dmi(name):
+        try:
+            with open(os.path.join(sysfs, "class/dmi/id", name)) as f:
+                return f.read().strip()
+        except OSError:
+            return ""
+    return (dmi("product_name") == PRODUCT_NAME and dmi("board_name") == BOARD_NAME
+            and all(os.path.exists(os.path.join(sysfs, "bus/i2c/devices", f"i2c-{d}")) for d in AMP_DEVICES))
+
+# (ACPI device, address, role, plain registers, table)
+CHIPS = [
+    ("HWSP0001:00", 0x69, "tweeter",
+     [(0x41, 0x053F), (0x15, 0x0004), (0x39, 0xFF00), (0x3A, 0xFF00)], COMMON + END),
+    ("HWSP0001:01", 0x6B, "woofer A",
+     [(0x15, 0x0006), (0x39, 0xFD00), (0x3A, 0xFD00)], COMMON + ROUTE_A + END),
+    ("HWSP0001:01", 0x69, "woofer B",
+     [(0x15, 0x0006), (0x39, 0xFD00), (0x3A, 0xFD00)], COMMON + ROUTE_B + END),
+]
+
+
+class i2c_msg(ctypes.Structure):
+    _fields_ = [("addr", ctypes.c_uint16), ("flags", ctypes.c_uint16),
+                ("len", ctypes.c_uint16), ("buf", ctypes.POINTER(ctypes.c_uint8))]
+
+
+class rdwr(ctypes.Structure):
+    _fields_ = [("msgs", ctypes.POINTER(i2c_msg)), ("nmsgs", ctypes.c_uint32)]
+
+
+def bus_of(acpi_dev):
+    """Find the I2C bus number from the ACPI device, since numbering can change."""
+    path = os.path.realpath(f"/sys/bus/i2c/devices/i2c-{acpi_dev}")
+    parent = os.path.basename(os.path.dirname(path))
+    if not parent.startswith("i2c-") or not parent[4:].isdigit():
+        raise RuntimeError(f"cannot find I2C bus for {acpi_dev}")
+    return int(parent[4:])
+
+
+class Chip:
+    def __init__(self, fd, addr):
+        self.fd, self.addr = fd, addr
+
+    def rd(self, reg):
+        w = (ctypes.c_uint8 * 1)(reg)
+        r = (ctypes.c_uint8 * 2)()
+        m = (i2c_msg * 2)(i2c_msg(self.addr, 0, 1, w), i2c_msg(self.addr, I2C_M_RD, 2, r))
+        fcntl.ioctl(self.fd, I2C_RDWR, rdwr(m, 2))
+        return (r[0] << 8) | r[1]
+
+    def wr(self, reg, val):
+        w = (ctypes.c_uint8 * 3)(reg, val >> 8, val & 0xFF)
+        m = (i2c_msg * 1)(i2c_msg(self.addr, 0, 3, w))
+        fcntl.ioctl(self.fd, I2C_RDWR, rdwr(m, 1))
+
+
+def main():
+    if not hardware_matches(os.environ.get("HUAWEI_VGHH_SYSFS", "/sys")):
+        print("not a Huawei VGHH-XX; nothing written")
+        sys.exit(0)
+    dry, status = "--dry-run" in sys.argv, "--status" in sys.argv
+    fds, failed = {}, False
+    for acpi_dev, addr, role, regs, table in CHIPS:
+        label = f"{role} ({acpi_dev} {addr:#04x})"
+        if dry:
+            print(f"{label}: would write {len(regs)} registers and {len(table)} table entries")
+            continue
+        try:
+            bus = bus_of(acpi_dev)
+            if bus not in fds:
+                fds[bus] = os.open(f"/dev/i2c-{bus}", os.O_RDWR)
+            c = Chip(fds[bus], addr)
+            ident, s30, s11 = c.rd(0x03), c.rd(0x30), c.rd(0x11)
+            if status:
+                print(f"{label}: id={ident:04x} 0x30={s30:04x} 0x11={s11:04x} "
+                      + " ".join(f"{r:#04x}={c.rd(r):04x}" for r in (0x05, 0x15, 0x39, 0x3A, 0x41)))
+                continue
+            if ident != CHIP_ID:
+                raise RuntimeError(f"unexpected chip ID {ident:#06x}")
+            if (s30, s11) != (RUN_30, RUN_11):
+                raise RuntimeError(f"unexpected state 0x30={s30:#06x} 0x11={s11:#06x}")
+            c.wr(0x30, 0x333C); time.sleep(0.03)   # mute with fade
+            c.wr(0x11, 0x0100); time.sleep(0.01)   # outputs high-impedance
+            try:
+                c.wr(0x0B, 0x0091); time.sleep(0.01)  # access key on
+                for reg, val in regs + table:
+                    c.wr(reg, val)
+                bad = [(r, v, c.rd(r)) for r, v in regs if c.rd(r) != v]
+            finally:
+                c.wr(0x0B, 0x0000)
+                c.wr(0x11, 0x0000); time.sleep(0.01)
+                c.wr(0x30, RUN_30)
+                c.wr(0x11, RUN_11); time.sleep(0.02)
+            if bad:
+                raise RuntimeError("readback mismatch " + ", ".join(f"{r:#04x} want {v:#06x} got {g:#06x}" for r, v, g in bad))
+            print(f"{label}: configured")
+        except Exception as e:  # keep going so one chip cannot block the others
+            failed = True
+            print(f"{label}: NOT configured: {e}", file=sys.stderr)
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()
