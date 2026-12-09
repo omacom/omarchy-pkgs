@@ -27,6 +27,13 @@ fi
 for tool in awk bash basename cat chmod cmp cp cut date dd dirname find grep gzip head iconv install ln lsblk mkdir mktemp mount mv od readlink realpath rm rmdir sed sha256sum sort stat tail touch tr truncate umount wc xz zstd; do
   [[ -e $test_bin/$tool ]] || ln -s "$(command -v "$tool")" "$test_bin/$tool"
 done
+# Preserve the optional root capability probe without exposing host boot tools.
+# type -P resolves the external true binary rather than Bash's builtin.
+for tool in setpriv true; do
+  if target=$(type -P "$tool"); then
+    ln -s "$target" "$test_bin/$tool"
+  fi
+done
 export PATH=$test_bin
 
 dt_root="$scratch/device-tree"
