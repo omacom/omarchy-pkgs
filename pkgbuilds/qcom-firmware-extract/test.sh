@@ -22,6 +22,13 @@ if command -v ginstall >/dev/null 2>&1; then
   ln -s "$(command -v ginstall)" "$test_bin/install"
 fi
 
+# Curated executable search path: never discover installed host boot writers.
+# Exported mount/lsblk/rebuild fixtures below are the only privileged interfaces.
+for tool in awk bash basename cat chmod cmp cp cut date dd dirname find grep gzip head iconv install ln lsblk mkdir mktemp mount mv od readlink realpath rm rmdir sed sha256sum sort stat tail touch tr truncate umount wc xz zstd; do
+  [[ -e $test_bin/$tool ]] || ln -s "$(command -v "$tool")" "$test_bin/$tool"
+done
+export PATH=$test_bin
+
 dt_root="$scratch/device-tree"
 firmware_root="$scratch/firmware"
 driver_store="$scratch/DriverStore"
@@ -897,7 +904,7 @@ mdt_u32() {
   printf '%b' "$(printf '\\%03o\\%03o\\%03o\\%03o' "$((n & 255))" "$(((n >> 8) & 255))" "$(((n >> 16) & 255))" "$(((n >> 24) & 255))")"
 }
 make_mdt() {
-  local out=$1 spec count=0 index i bytes
+  local out=$1 spec count=2 index i bytes type offset flags memsz metadata_size
   shift
   local -A sizes=()
   for spec; do
@@ -908,11 +915,18 @@ make_mdt() {
     mdt_u32 $((0x464c457f)); mdt_u32 $((0x00010101)); mdt_u32 0; mdt_u32 0
     mdt_u32 $((0x00a40002)); mdt_u32 1; mdt_u32 0; mdt_u32 52
     mdt_u32 0; mdt_u32 0; mdt_u32 $(((32 << 16) | 52)); mdt_u32 "$count"; mdt_u32 0
+    metadata_size=$((52 + count * 32))
     for ((i = 0; i < count; i++)); do
-      bytes=${sizes[$i]:-0}
-      mdt_u32 1; mdt_u32 "$((65536 + i * 4096))"; mdt_u32 0; mdt_u32 0
-      mdt_u32 "$bytes"; mdt_u32 "$bytes"; mdt_u32 0; mdt_u32 0
+      type=1; offset=$((65536 + i * 4096)); bytes=${sizes[$i]:-0}; memsz=$bytes; flags=0
+      if ((i == 0)); then
+        type=0; offset=0; bytes=$metadata_size; memsz=0
+      elif ((i == 1)); then
+        type=0; bytes=4; memsz=4; flags=$((0x02000000))
+      fi
+      mdt_u32 "$type"; mdt_u32 "$offset"; mdt_u32 0; mdt_u32 0
+      mdt_u32 "$bytes"; mdt_u32 "$memsz"; mdt_u32 "$flags"; mdt_u32 0
     done
+    printf hash
   } >"$out"
 }
 
@@ -925,19 +939,17 @@ make_mdt() {
     "$gb/disks/nvme0n1p21/image"
   printf 'google,mica\0qcom,x1e80100\0' >"$gb/dt/compatible"
   printf '%s\0%s\0' "$p/adsp.mdt" "$p/adsp_dtb.mdt" >"$gb/dt/remoteproc@0/firmware-name"
-  for f in adsp.mdt adsp.b00 adsp.b01 adsp.b12 adsp_dtb.mdt adsp_dtb.b00 adspua.jsn; do
+  for f in adsp.mdt adsp.b00 adsp.b01 adsp.b02 adsp.b12 adsp_dtb.mdt adsp_dtb.b00 adsp_dtb.b02 adspua.jsn; do
     printf 'mica-%s' "$f" >"$gb/disks/nvme0n1p20/image/$f"
     printf 'stick-%s' "$f" >"$gb/disks/sda5/image/$f"
   done
   make_mdt "$gb/disks/nvme0n1p20/image/adsp.mdt" \
-    "0:$(stat -c %s "$gb/disks/nvme0n1p20/image/adsp.b00")" \
-    "1:$(stat -c %s "$gb/disks/nvme0n1p20/image/adsp.b01")" \
+    "2:$(stat -c %s "$gb/disks/nvme0n1p20/image/adsp.b02")" \
     "12:$(stat -c %s "$gb/disks/nvme0n1p20/image/adsp.b12")"
   # FAT keeps the case it was given; the installed names follow the device tree.
   printf 'mica-ADSP_DTB.B01' >"$gb/disks/nvme0n1p20/image/ADSP_DTB.B01"
   make_mdt "$gb/disks/nvme0n1p20/image/adsp_dtb.mdt" \
-    "0:$(stat -c %s "$gb/disks/nvme0n1p20/image/adsp_dtb.b00")" \
-    "1:$(stat -c %s "$gb/disks/nvme0n1p20/image/ADSP_DTB.B01")"
+    "2:$(stat -c %s "$gb/disks/nvme0n1p20/image/adsp_dtb.b02")"
   # A partition with another label is not read, whatever it holds.
   printf 'other' >"$gb/disks/nvme0n1p21/image/adsp.mdt"
   stub_windows_partition "$gb/disks" "$gb/scan.log"
@@ -952,7 +964,7 @@ make_mdt() {
       bash "$extractor" "$@"
   }
   mkdir -p "$gb/root/run"
-  expected=(adsp.mdt adsp.b00 adsp.b01 adsp.b12 adsp_dtb.mdt adsp_dtb.b00 adsp_dtb.b01)
+  expected=(adsp.mdt adsp.b00 adsp.b01 adsp.b02 adsp.b12 adsp_dtb.mdt adsp_dtb.b00 adsp_dtb.b01 adsp_dtb.b02)
   same_set() {
     local dir=$1 f
     for f in "${expected[@]}"; do
@@ -1123,12 +1135,12 @@ make_mdt() {
   printf 'mica-adsp.b01' | xz -c >"$gb/fw/$p/adsp.b01.xz"
   echo "ok - split firmware retirement requires matching loadable packaged segments"
 
-  printf 'unrecorded' >"$gb/fw/updates/$p/adsp.b02"
-  printf 'packaged-extra' >"$gb/fw/$p/adsp.b02"
+  printf 'unrecorded' >"$gb/fw/updates/$p/adsp.b03"
+  printf 'packaged-extra' >"$gb/fw/$p/adsp.b03"
   run_gb --retire --no-rebuild >/dev/null
   same_set "$gb/fw/updates"
-  [[ $(<"$gb/fw/updates/$p/adsp.b02") == unrecorded ]]
-  rm "$gb/fw/updates/$p/adsp.b02"
+  [[ $(<"$gb/fw/updates/$p/adsp.b03") == unrecorded ]]
+  rm "$gb/fw/updates/$p/adsp.b03"
   echo "ok - unrecorded segment overrides hold the whole node without being removed"
 
   # Unchanged, the segments retire with their images and leave the manifest.
@@ -1146,8 +1158,8 @@ make_mdt() {
   mkdir -p "$split/dt/remoteproc@0" "$split/fw" "$split/store/a" "$split/store/b"
   printf 'qcom/test/adsp.mdt\0' >"$split/dt/remoteproc@0/firmware-name"
   for dir in a b; do
-    make_mdt "$split/store/$dir/adsp.mdt" "0:9"
-    printf '%s-segment' "$dir" >"$split/store/$dir/adsp.b00"
+    make_mdt "$split/store/$dir/adsp.mdt" "2:9"
+    printf '%s-segment' "$dir" >"$split/store/$dir/adsp.b02"
   done
   stage_split() {
     QCOM_FW_DT_ROOT="$split/dt" QCOM_FW_FIRMWARE_ROOT="$split/fw" \
@@ -1155,8 +1167,61 @@ make_mdt() {
   }
   stage_split
   [[ ! -e $split/stage/qcom/test/adsp.mdt ]]
-  cp "$split/store/a/adsp.b00" "$split/store/b/adsp.b00"
+  cp "$split/store/a/adsp.b02" "$split/store/b/adsp.b02"
   stage_split
-  [[ $(<"$split/stage/qcom/test/adsp.b00") == a-segment ]]
+  [[ $(<"$split/stage/qcom/test/adsp.b02") == a-segment ]]
   echo "ok - duplicate split headers require identical segment sets"
+)
+
+# Qualcomm metadata uses the first hash descriptor after a non-load header.
+(
+  meta="$scratch/mdt-metadata"
+  mkdir -p "$meta/dt/remoteproc@0" "$meta/fw" "$meta/packed"
+  printf 'qcom/test/adsp.mdt\0' >"$meta/dt/remoteproc@0/firmware-name"
+  make_mdt "$meta/packed/adsp.mdt" '2:9'
+  printf a-segment >"$meta/packed/adsp.b02"
+  metadata_stage() {
+    QCOM_FW_DT_ROOT="$meta/dt" QCOM_FW_FIRMWARE_ROOT="$meta/fw" \
+      bash "$extractor" --stage "$meta/stage-$1" -d "$meta/$1" >/dev/null 2>&1
+  }
+  patch_u32() { mdt_u32 "$3" | dd of="$1" bs=1 seek="$2" conv=notrunc status=none; }
+  metadata_stage packed
+  [[ -f $meta/stage-packed/qcom/test/adsp.mdt ]]
+
+  cp -R "$meta/packed" "$meta/inline"
+  printf padding >>"$meta/inline/adsp.mdt"
+  patch_u32 "$meta/inline/adsp.mdt" 88 148
+  metadata_stage inline
+  [[ -f $meta/stage-inline/qcom/test/adsp.mdt ]]
+  echo 'ok - packed and inline MDT hashes do not require external hash segments'
+
+  cp -R "$meta/packed" "$meta/external"
+  truncate -s -4 "$meta/external/adsp.mdt"
+  if metadata_stage external; then echo 'not ok - missing external hash accepted' >&2; exit 1; fi
+  printf bad >"$meta/external/adsp.b01"
+  if metadata_stage external; then echo 'not ok - truncated external hash accepted' >&2; exit 1; fi
+  printf hash >"$meta/external/adsp.b01"
+  metadata_stage external
+  [[ -f $meta/stage-external/qcom/test/adsp.b01 ]]
+  echo 'ok - external MDT hash segments require exact-size payloads'
+
+  mkdir -p "$meta/multi-hash"
+  make_mdt "$meta/multi-hash/adsp.mdt" '2:9' '3:1'
+  cp "$meta/packed/adsp.b02" "$meta/multi-hash/"
+  patch_u32 "$meta/multi-hash/adsp.mdt" 172 "$((0x02000000))"
+  metadata_stage multi-hash
+  [[ -f $meta/stage-multi-hash/qcom/test/adsp.mdt ]]
+  echo 'ok - only the first MDT hash descriptor is selected, matching the kernel'
+
+  for fault in load-header no-hash one-descriptor; do
+    cp -R "$meta/packed" "$meta/$fault"
+    case $fault in
+      load-header) patch_u32 "$meta/$fault/adsp.mdt" 52 1 ;;
+      no-hash) patch_u32 "$meta/$fault/adsp.mdt" 108 0 ;;
+      one-descriptor) patch_u32 "$meta/$fault/adsp.mdt" 44 1 ;;
+    esac
+    if metadata_stage "$fault"; then echo "not ok - invalid metadata $fault accepted" >&2; exit 1; fi
+    [[ ! -e $meta/stage-$fault/qcom/test/adsp.mdt ]]
+  done
+  echo 'ok - PAS-invalid MDT metadata layouts are refused before publication'
 )
