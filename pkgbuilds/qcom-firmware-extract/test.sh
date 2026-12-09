@@ -1135,7 +1135,8 @@ make_mdt() {
       different) printf 'other-board' >"$gb/fw/$p/adsp.b01" ;;
       corrupt) printf 'invalid-xz' >"$gb/fw/$p/adsp.b01.xz" ;;
     esac
-    run_gb --retire --no-rebuild >/dev/null 2>&1
+    output=$(run_gb --retire --no-rebuild 2>&1)
+    [[ $output == *"recorded segment $p/adsp.b01 has no verified matching packaged replacement"* ]]
     same_set "$gb/fw/updates"
     [[ $(grep -c . "$manifest") == "${#expected[@]}" ]]
   done
@@ -1144,7 +1145,8 @@ make_mdt() {
 
   printf 'unrecorded' >"$gb/fw/updates/$p/adsp.b03"
   printf 'packaged-extra' >"$gb/fw/$p/adsp.b03"
-  run_gb --retire --no-rebuild >/dev/null
+  output=$(run_gb --retire --no-rebuild 2>&1)
+  [[ $output == *"unrecorded segment override $gb/fw/updates/$p/adsp.b03"* ]]
   same_set "$gb/fw/updates"
   [[ $(<"$gb/fw/updates/$p/adsp.b03") == unrecorded ]]
   rm "$gb/fw/updates/$p/adsp.b03"
@@ -1257,4 +1259,39 @@ make_mdt() {
   partial_run --install --no-rebuild -d "$partial/stage"
   [[ -f $partial/fw/updates/qcom/test/adsp.mdt && -f $partial/fw/updates/qcom/test/adsp.b02 ]]
   echo 'ok - partial stage failure retains a manifest for completed images after source loss'
+)
+
+# Installation must finish valid files/config/rebuild before reporting bad MDTs.
+(
+  ic="$scratch/split-partial-install"
+  ic_root="$ic/root"
+  mkdir -p "$ic/dt/remoteproc@0" "$ic/dt/gpu@0/zap-shader" "$ic/store"
+  printf 'qcom/test/a.mbn\0qcom/test/b.mdt\0qcom/test/c.mbn\0' >"$ic/dt/remoteproc@0/firmware-name"
+  printf 'qcom/test/zap.mbn\0' >"$ic/dt/gpu@0/zap-shader/firmware-name"
+  printf first >"$ic/store/a.mbn"
+  printf last >"$ic/store/c.mbn"
+  printf shader >"$ic/store/zap.mbn"
+  make_mdt "$ic/store/b.mdt" '2:9'
+  # shellcheck disable=SC2329 # Exported callback in the extractor child.
+  omarchy-boot-rebuild() { printf rebuilt >"$QCOM_FW_ROOT/rebuild-called"; }
+  export -f omarchy-boot-rebuild
+  partial_install() {
+    QCOM_FW_TEST_EUID=0 QCOM_FW_DT_ROOT="$ic/dt" QCOM_FW_ROOT="$ic_root" \
+      QCOM_FW_FIRMWARE_ROOT="$ic_root/usr/lib/firmware" bash "$extractor" --install -d "$ic/store" >/dev/null 2>&1
+  }
+  if partial_install; then echo 'not ok - incomplete install image accepted' >&2; exit 1; fi
+  for file in a.mbn c.mbn zap.mbn; do
+    [[ -f $ic_root/usr/lib/firmware/updates/qcom/test/$file ]]
+    grep -q "qcom/test/$file" "$ic_root/var/lib/omarchy/qcom-firmware/manifest"
+  done
+  [[ ! -e $ic_root/usr/lib/firmware/updates/qcom/test/b.mdt && -f $ic_root/rebuild-called ]]
+  grep -q 'qcom/test/zap.mbn' "$ic_root/etc/mkinitcpio.conf.d/qcom-firmware.conf"
+  echo 'ok - incomplete install images do not skip valid files, initramfs config or rebuild'
+
+  ic_root="$ic/empty-root"
+  printf 'qcom/test/b.mdt\0' >"$ic/dt/remoteproc@0/firmware-name"
+  rm -rf "$ic/dt/gpu@0"
+  if partial_install; then echo 'not ok - all-invalid install returned success' >&2; exit 1; fi
+  [[ ! -e $ic_root/rebuild-called && ! -e $ic_root/usr/lib/firmware/updates/qcom/test/b.mdt ]]
+  echo 'ok - an all-invalid install fails even when no config or rebuild is needed'
 )
