@@ -1232,3 +1232,29 @@ make_mdt() {
   done
   echo 'ok - PAS-invalid MDT metadata layouts are refused before publication'
 )
+
+# The ISO copies only manifest-backed stages; retain completed work on failure.
+(
+  partial="$scratch/split-partial-stage"
+  mkdir -p "$partial/dt/remoteproc@0" "$partial/fw" "$partial/store"
+  printf 'qcom/test/adsp.mdt\0qcom/test/adsp_dtb.mdt\0' >"$partial/dt/remoteproc@0/firmware-name"
+  make_mdt "$partial/store/adsp.mdt" '2:9'
+  printf a-segment >"$partial/store/adsp.b02"
+  make_mdt "$partial/store/adsp_dtb.mdt" '2:9'
+  partial_run() {
+    QCOM_FW_TEST_EUID=0 QCOM_FW_DT_ROOT="$partial/dt" QCOM_FW_FIRMWARE_ROOT="$partial/fw" QCOM_FW_ROOT="$partial/root" \
+      bash "$extractor" "$@" >/dev/null 2>&1
+  }
+  if partial_run --stage "$partial/stage" -d "$partial/store"; then
+    echo 'not ok - incomplete second image accepted' >&2; exit 1
+  fi
+  [[ -f $partial/stage/manifest && -f $partial/stage/qcom/test/adsp.mdt ]]
+  grep -q 'qcom/test/adsp.mdt' "$partial/stage/manifest"
+  grep -q 'qcom/test/adsp.b02' "$partial/stage/manifest"
+  if grep -q 'qcom/test/adsp_dtb' "$partial/stage/manifest"; then exit 1; fi
+  [[ ! -e $partial/stage/qcom/test/adsp_dtb.mdt ]]
+  rm -rf "$partial/store"
+  partial_run --install --no-rebuild -d "$partial/stage"
+  [[ -f $partial/fw/updates/qcom/test/adsp.mdt && -f $partial/fw/updates/qcom/test/adsp.b02 ]]
+  echo 'ok - partial stage failure retains a manifest for completed images after source loss'
+)
