@@ -48,8 +48,24 @@ class HardwareMatchesTest(unittest.TestCase):
     def test_rejects_other_board(self):
         self.assertFalse(self.amp.hardware_matches(fake_sysfs(self.tmp.name, board="VGHH-XX-PCB2")))
 
-    def test_rejects_missing_amp(self):
-        self.assertFalse(self.amp.hardware_matches(fake_sysfs(self.tmp.name, amps=("00",))))
+    def test_board_matches_without_amps(self):
+        root = fake_sysfs(self.tmp.name, amps=("00",))
+        self.assertTrue(self.amp.hardware_matches(root))
+        self.assertFalse(self.amp.amps_present(root))
+
+    def test_cli_fails_when_amps_have_not_appeared(self):
+        # The right board with its I2C amplifiers not probed yet must fail the
+        # service, not report "nothing to do".
+        root = fake_sysfs(self.tmp.name, amps=())
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"HUAWEI_VGHH_SYSFS": root}), \
+             mock.patch.object(sys, "argv", ["amp-init"]), \
+             mock.patch.object(self.amp.os, "open", side_effect=AssertionError("opened an I2C device")), \
+             redirect_stdout(out):
+            with self.assertRaises(SystemExit) as exit_:
+                self.amp.main()
+        self.assertEqual(exit_.exception.code, 1)
+        self.assertIn("amplifiers not found", out.getvalue())
 
     def test_cli_writes_nothing_on_other_hardware(self):
         root = fake_sysfs(self.tmp.name, product="MateBook D 15")

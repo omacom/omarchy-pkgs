@@ -51,6 +51,11 @@ grep -qx 'ExecStart=/usr/lib/huawei-vghh-audio/amp-init' "$pkgdir/usr/lib/system
   fail "the amplifier unit runs the installed amp-init"
 ! grep -q '^ExecStartPre=' "$pkgdir/usr/lib/systemd/system/huawei-vghh-amp.service" ||
   fail "the amplifier unit does not modprobe in ExecStartPre"
+condition='ConditionFirmware=smbios-field(board_name = "VGHH-XX-PCB")'
+grep -qxF "$condition" "$pkgdir/usr/lib/systemd/system/huawei-vghh-amp.service" ||
+  fail "the amplifier unit, mixer writes included, runs only on this board"
+grep -qxF "$condition" "$pkgdir/usr/lib/systemd/user/huawei-vghh-speakers.service" ||
+  fail "the session unit runs only on this board"
 grep -qx 'i2c-dev' "$pkgdir/usr/lib/modules-load.d/huawei-vghh-audio.conf" || fail "i2c-dev is loaded at boot"
 
 # Enabled statically, so it works in a chroot install with no systemd running,
@@ -70,7 +75,8 @@ echo VGHH-XX-PCB >"$fake_sys/class/dmi/id/board_name"
 
 # WirePlumber rules: every match names this board, so the generic Meteor Lake
 # SOF card on any other laptop is never touched.
-board='api.alsa.card.longname = "HUAWEI-VGHH_XX-M1010-VGHH_XX_PCB"'
+# Any product version of this board (the long name carries it, e.g. M1010).
+board='api.alsa.card.longname = "~^HUAWEI-VGHH_XX-.*-VGHH_XX_PCB$"'
 wp_dir="$pkgdir/usr/share/wireplumber/wireplumber.conf.d"
 for name in soft-volume pro-audio keepalive; do
   [[ -f $wp_dir/60-huawei-vghh-$name.conf ]] || fail "the $name WirePlumber rule is installed"
@@ -114,6 +120,9 @@ tuning_case() {
 out=$(tuning_case 0 0) && fail "a tuning switched off on purpose is not a problem"
 [[ -z $out ]] || fail "a tuning switched off on purpose prints nothing"
 tuning_case 1 1 >/dev/null && fail "a running tuning is not a problem"
+: >"$calls"
+tuning_case 1 0 >/dev/null
+(( $(grep -c '^pactl list sinks' "$calls") >= 5 )) || fail "a tuning sink still starting gets a few seconds before it counts as missing"
 out=$(tuning_case 1 0) || fail "an installed tuning without its sink is a problem"
 [[ $out == "the Omarchy speaker tuning is installed but not running" ]] || fail "the failed-tuning message reads right: $out"
 
@@ -125,8 +134,30 @@ echo "BOHB-WAX9-PCB" >"$other_sys/class/dmi/id/board_name"
 PATH="$stubs:$PATH" HUAWEI_VGHH_SYSFS="$other_sys" bash "$session" || fail "the session check exits 0 on other hardware"
 ! grep -qE '^(amixer|notify-send) ' "$calls" || fail "the session check touches nothing on other hardware"
 
+# Installed but not rebooted: the stock topology is still loaded, so the
+# two-channel output is expected and nothing is reported.
+: >"$calls"
+pending_sys="$scratch/pending-sys"
+mkdir -p "$pending_sys/class/dmi/id" "$pending_sys/module/snd_sof/parameters"
+echo VGHH-XX >"$pending_sys/class/dmi/id/product_name"
+echo VGHH-XX-PCB >"$pending_sys/class/dmi/id/board_name"
+echo "(null)" >"$pending_sys/module/snd_sof/parameters/tplg_filename"
+out=$(PATH="$stubs:$PATH" HUAWEI_VGHH_SYSFS="$pending_sys" bash "$session") || fail "the session check exits 0 before the first reboot"
+! grep -q '^notify-send ' "$calls" || fail "the session check stays quiet before the first reboot"
+[[ $out == *"reboot"* ]] || fail "the session check logs that it waits for a reboot: $out"
+
+# A position that cannot be read is not a wrong speed.
+status_dir="$scratch/pcm"
+mkdir -p "$status_dir"
+printf 'state: RUNNING\n' >"$status_dir/status"
+out=$(PATH="$stubs:$PATH" bash -c 'source "$1"; pcm=$2; problems=(); check_rate; printf "%s" "${problems[*]}"' _ "$session" "$status_dir")
+[[ -z $out ]] || fail "an unreadable playback position is not reported as a wrong speed: $out"
+
 ! grep -q '/usr/local' "$session" || fail "the session check points at no /usr/local scripts"
-! grep -q 'tuning off' "$session" || fail "the session check never recommends switching the tuning off"
+# Removing the package with the tuning still on would leave the tuning waiting
+# for a sink that no longer exists, so removal names both steps.
+grep -qF 'sudo pacman -R huawei-vghh-audio' "$session" || fail "the session check says how to remove the package"
+grep -qF 'omarchy audio tuning off' "$session" || fail "the removal steps switch the tuning off too"
 grep -qx 'ExecStart=/usr/lib/huawei-vghh-audio/speakers-session' "$pkgdir/usr/lib/systemd/user/huawei-vghh-speakers.service" ||
   fail "the user unit runs the installed session check"
 [[ -x $pkgdir/usr/lib/huawei-vghh-audio/speakers-session ]] || fail "the session check is installed executable"
@@ -139,5 +170,11 @@ link="$pkgdir/usr/lib/systemd/user/wireplumber.service.wants/huawei-vghh-speaker
 grep -q '^## Retirement' "$package_dir/README.package.md" || fail "the README says when each part can go"
 grep -q 'HDMI / DisplayPort 1' "$package_dir/README.package.md" ||
   fail "the README says where sound goes when no tuning runs"
+
+for dep in pipewire libpulse; do
+  [[ " ${depends[*]} " == *" $dep "* ]] || fail "the package depends on $dep (the session check uses it)"
+done
+! grep -qE '(system|tools)/huawei' "$package_dir/LICENSE" || fail "the licence names this package's files"
+! grep -qi 'experiment' "$package_dir/huawei-vghh-quad.patch" || fail "the topology patch does not call itself an experiment"
 
 echo "ok - huawei-vghh-audio"
