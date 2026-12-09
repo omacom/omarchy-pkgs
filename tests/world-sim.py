@@ -845,5 +845,101 @@ class WorldSimTests(unittest.TestCase):
             self.assertTrue(upg, f"expected alpm-upgrade conflict finding, got: {res['failures']}")
             self.assertTrue(any("conflicts with" in f["detail"] for f in upg), f"expected _AlpmConflict detail, got: {upg}")
 
+
+    def test_20_conflicting_canonical_profile_fails_audit(self) -> None:
+        """Conflicting packages in a canonical profile (e.g. dual-kernel) fail fresh profile install in --audit mode."""
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            make_repo_db(d / "core.db", self._base_core() + [{"name": "linux", "version": "6.19.1-1"}])
+            make_repo_db(d / "extra.db", [])
+            make_repo_db(d / "multilib.db", [])
+            make_repo_db(d / "omarchy.db", [
+                {"name": "linux-omarchy", "version": "6.19.1-1", "conflicts": ["linux"]},
+            ])
+            rc, res, err = run_sim("--arch", "x86_64", "--after-dir", str(d), "--pkgbuilds-dir", str(self.meta_dir), "--skip-files", "--audit")
+            self.assertEqual(rc, 1, f"expected conflicting canonical profile to fail audit: rc={rc} err={err} res={res}")
+            prof_fails = [f for f in res["failures"] if f["gate"] == "alpm-install" and f["package"] == "profile:dual-kernel-nvidia"]
+            self.assertTrue(prof_fails, f"expected profile:dual-kernel-nvidia failure, got: {res['failures']}")
+
+    def test_21_elf_abi_rejects_lib32_and_shadowed_arch_soname(self) -> None:
+        """A 64-bit ELF needing libfoo.so.1 fails if only usr/lib32 or a shadowed Arch package provides it."""
+        if not shutil.which("gcc"):
+            self.skipTest("gcc not installed")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Build a tiny 64-bit ELF dynamically linked against libphantom.so.1
+            src_lib = root / "libphantom.c"
+            src_app = root / "app.c"
+            src_lib.write_text("int phantom_fn(void) { return 42; }\n")
+            src_app.write_text("int phantom_fn(void); int main(void) { return phantom_fn(); }\n")
+            so_path = root / "libphantom.so.1"
+            app_path = root / "app"
+            subprocess.run(["gcc", "-shared", "-fPIC", "-Wl,-soname,libphantom.so.1", "-o", str(so_path), str(src_lib)], check=True)
+            subprocess.run(["gcc", "-o", str(app_path), str(src_app), str(so_path), "-Wl,-rpath,$ORIGIN"], check=True)
+
+            pkg_path = root / "app-1.0-1-x86_64.pkg.tar.zst"
+            make_pkg_archive(pkg_path, "app", "1.0-1", extra_files={"usr/bin/app": app_path.read_bytes()})
+
+            # Case 1: libphantom.so.1 exists only in usr/lib32/ -> must FAIL for 64-bit ELF
+            d1 = root / "lib32_only"
+            make_repo_db(d1 / "core.db", self._base_core())
+            make_repo_db(d1 / "extra.db", [])
+            make_repo_db(d1 / "multilib.db", [{"name": "lib32-phantom", "version": "1.0-1"}])
+            make_repo_db(d1 / "omarchy.db", [{"name": "app", "version": "1.0-1", "depends": ["glibc"]}])
+            make_files_db(d1 / "core.files", [{"name": "glibc", "version": "2.42-1", "files": ["usr/lib/libc.so.6"]}])
+            make_files_db(d1 / "extra.files", [])
+            make_files_db(d1 / "multilib.files", [{"name": "lib32-phantom", "version": "1.0-1", "files": ["usr/lib32/libphantom.so.1"]}])
+            make_files_db(d1 / "omarchy.files", [{"name": "app", "version": "1.0-1", "files": ["usr/bin/app"]}])
+
+            rc1, res1, err1 = run_sim("--arch", "x86_64", "--after-dir", str(d1), "--pkgbuilds-dir", str(self.meta_dir), "--inspect-pkg", str(pkg_path), "--audit")
+            self.assertEqual(rc1, 1, f"expected 64-bit ELF to reject lib32-only soname: rc={rc1} err={err1} res={res1}")
+            self.assertTrue(
+                any(f["gate"] == "elf-abi" and f["kind"] == "missing-soname" and "libphantom.so.1" in f["detail"] for f in res1["failures"]),
+                f"expected missing-soname for libphantom.so.1, got: {res1['failures']}",
+            )
+
+            # Case 2: libphantom.so.1 exists only in shadowed extra/phantom (omarchy/phantom lacks it) -> must FAIL
+            d2 = root / "shadowed_only"
+            make_repo_db(d2 / "core.db", self._base_core())
+            make_repo_db(d2 / "extra.db", [{"name": "phantom", "version": "1.0-1"}])
+            make_repo_db(d2 / "multilib.db", [])
+            make_repo_db(d2 / "omarchy.db", [
+                {"name": "phantom", "version": "2.0-1"},
+                {"name": "app", "version": "1.0-1", "depends": ["glibc"]},
+            ])
+            make_files_db(d2 / "core.files", [{"name": "glibc", "version": "2.42-1", "files": ["usr/lib/libc.so.6"]}])
+            make_files_db(d2 / "extra.files", [{"name": "phantom", "version": "1.0-1", "files": ["usr/lib/libphantom.so.1"]}])
+            make_files_db(d2 / "multilib.files", [])
+            make_files_db(d2 / "omarchy.files", [
+                {"name": "phantom", "version": "2.0-1", "files": ["usr/lib/libphantom.so.2"]},
+                {"name": "app", "version": "1.0-1", "files": ["usr/bin/app"]},
+            ])
+
+            rc2, res2, err2 = run_sim("--arch", "x86_64", "--after-dir", str(d2), "--pkgbuilds-dir", str(self.meta_dir), "--inspect-pkg", str(pkg_path), "--audit")
+            self.assertEqual(rc2, 1, f"expected 64-bit ELF to reject shadowed Arch soname: rc={rc2} err={err2} res={res2}")
+            self.assertTrue(
+                any(f["gate"] == "elf-abi" and f["kind"] == "missing-soname" and "libphantom.so.1" in f["detail"] for f in res2["failures"]),
+                f"expected missing-soname for libphantom.so.1, got: {res2['failures']}",
+            )
+
+    def test_22_missing_archive_source_fails_closed_for_rebuild_on(self) -> None:
+        """--after-dir with rebuild_on packages fails with rc=2 if no archive source is given unless --skip-rebuild-abi is set."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            meta = root / "pkgbuilds"
+            d = root / "after"
+            make_metadata(meta, "abi-plugin", {"source": "local", "rebuild_on": ["glibc"]})
+            make_repo_db(d / "core.db", self._base_core())
+            make_repo_db(d / "extra.db", [])
+            make_repo_db(d / "multilib.db", [])
+            make_repo_db(d / "omarchy.db", [{"name": "abi-plugin", "version": "1.0-1", "depends": ["glibc"]}])
+
+            rc1, _, err1 = run_sim("--arch", "x86_64", "--after-dir", str(d), "--pkgbuilds-dir", str(meta), "--skip-files", "--audit")
+            self.assertEqual(rc1, 2, f"expected rc=2 when archive source is missing for rebuild_on pkgs: rc={rc1} err={err1}")
+            self.assertIn("--skip-rebuild-abi", err1)
+
+            rc2, res2, err2 = run_sim("--arch", "x86_64", "--after-dir", str(d), "--pkgbuilds-dir", str(meta), "--skip-files", "--skip-rebuild-abi", "--audit")
+            self.assertEqual(rc2, 0, f"expected PASS when --skip-rebuild-abi is explicitly set: rc={rc2} err={err2} res={res2}")
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

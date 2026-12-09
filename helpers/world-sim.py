@@ -766,13 +766,15 @@ def _iter_files_archive(path: Path):
                     yield pkg, f.read()
 
 
-_LIB_PREFIXES = (b"usr/lib/", b"usr/lib32/", b"lib/", b"lib64/")
+_LIB_PREFIXES = (b"usr/lib/", b"usr/lib32/", b"lib/", b"lib64/", b"lib32/")
+_LIB32_PREFIXES = (b"usr/lib32/", b"lib32/")
 
 
-def _collect_sonames(lines: list[bytes], sonames: set[str]) -> None:
+def _collect_sonames(lines: list[bytes], repo: str, pkg: str, sonames: set[tuple[str, str, str, str]]) -> None:
     for ln in lines:
         if b".so" in ln and ln.startswith(_LIB_PREFIXES):
-            sonames.add(ln.rsplit(b"/", 1)[-1].decode("utf-8", "replace"))
+            abi = "32" if ln.startswith(_LIB32_PREFIXES) else "64"
+            sonames.add((repo, pkg, abi, ln.rsplit(b"/", 1)[-1].decode("utf-8", "replace")))
 
 
 def _pub_soname(ln: bytes) -> str | None:
@@ -788,18 +790,18 @@ def _pub_soname(ln: bytes) -> str | None:
     return None
 
 
-def _parse_omarchy_files(path: Path, *, want_sonames: bool) -> tuple[dict[bytes, list[str]], list[str], set[str], set[str], dict[str, list[str]]]:
+def _parse_omarchy_files(path: Path, *, want_sonames: bool) -> tuple[dict[bytes, list[str]], list[str], set[str], set[tuple[str, str, str, str]], dict[str, list[str]]]:
     om_paths: dict[bytes, list[str]] = {}
     colls: list[str] = []
     seen_pairs: set[tuple[str, str]] = set()
     profiles: set[str] = set()
-    sonames: set[str] = set()
+    sonames: set[tuple[str, str, str, str]] = set()
     pub_sonames: dict[str, set[str]] = {}
 
     for pkg, raw in _iter_files_archive(path):
         lines = raw.splitlines()
         if want_sonames:
-            _collect_sonames(lines, sonames)
+            _collect_sonames(lines, "omarchy", pkg, sonames)
         for ln in lines:
             if not ln or ln[-1] == 47 or ln[0] == 37:  # '/' == 47, '%' == 37
                 continue
@@ -828,17 +830,17 @@ def _scan_other_files(
     om_after: dict[bytes, list[str]], om_after_keys: set[bytes],
     om_before: dict[bytes, list[str]] | None, om_before_keys: set[bytes] | None,
     *, want_sonames: bool,
-) -> tuple[list[str], list[str], set[str]]:
+) -> tuple[list[str], list[str], set[tuple[str, str, str, str]]]:
     after_colls: list[str] = []
     before_colls: list[str] = []
     seen_a: set[tuple[str, str]] = set()
     seen_b: set[tuple[str, str]] = set()
-    sonames: set[str] = set()
+    sonames: set[tuple[str, str, str, str]] = set()
 
     for pkg, raw in _iter_files_archive(path):
         lines = raw.splitlines()
         if want_sonames:
-            _collect_sonames(lines, sonames)
+            _collect_sonames(lines, repo, pkg, sonames)
         # C-speed set intersection: zero Python loop iterations on the ~8M non-colliding lines!
         if om_after_keys:
             for ln in om_after_keys.intersection(lines):
@@ -857,7 +859,7 @@ def _scan_other_files(
 
 def scan_all_files(
     repos: tuple[str, ...], after_dir: Path, before_dir: Path | None, *, want_sonames: bool
-) -> tuple[list[str], list[str], set[str], set[str], dict[str, list[str]], dict[str, list[str]]]:
+) -> tuple[list[str], list[str], set[str], set[tuple[str, str, str, str]], dict[str, list[str]], dict[str, list[str]]]:
     om_after, after_colls, profiles, sonames, after_pub_so = _parse_omarchy_files(after_dir / f"{repos[0]}.files", want_sonames=want_sonames)
     om_after_keys = set(om_after)
     has_before = before_dir is not None and all((before_dir / f"{r}.files").is_file() for r in repos)
@@ -993,16 +995,19 @@ def gate_alpm(
             install_jobs.append((n, [f"omarchy/{n}"]))
 
     upgrade_jobs: list[tuple[str, list[str]]] = []
-    def spec_ok(spec: str) -> bool:
+    def spec_ok(w: WorldView, spec: str) -> bool:
         if "/" in spec:
             r, n = spec.split("/", 1)
-            return r in ref.dbs and n in ref.dbs[r]
-        return spec in ref.effective
+            return r in w.dbs and n in w.dbs[r]
+        return spec in w.effective
 
     for pname, specs in CANONICAL_PROFILES.get(after.arch, {}).items():
-        present = [s for s in specs if spec_ok(s)]
-        if len(present) >= 2:
-            upgrade_jobs.append((f"profile:{pname}", present))
+        present_after = [s for s in specs if spec_ok(after, s)]
+        if len(present_after) >= 2:
+            install_jobs.append((f"profile:{pname}", present_after))
+        present_ref = [s for s in specs if spec_ok(ref, s)]
+        if len(present_ref) >= 2:
+            upgrade_jobs.append((f"profile:{pname}", present_ref))
 
     seen: set[str] = set()
     for r in ref.repos:
@@ -1135,8 +1140,9 @@ def _world_base_to_pkgs(world: WorldView) -> dict[str, list[str]]:
 def gate_rebuild_abi(
     world: WorldView, rebuild_on: dict[str, list[str]], profile_pkgs: set[str],
     *, pkg_dir: Path | None, pkg_base_url: str | None, cache_dir: Path | None,
+    skip_rebuild_abi: bool = False,
 ) -> tuple[list[dict[str, Any]], int]:
-    if not rebuild_on or (pkg_dir is None and not pkg_base_url):
+    if not rebuild_on or skip_rebuild_abi:
         return [], 0
     base_to_pkgs = _world_base_to_pkgs(world)
     targets, seen = [], set()
@@ -1149,6 +1155,13 @@ def gate_rebuild_abi(
             targets.append((name, pkg["version"], pkg["filename"], pkg["sha256"], rebuild_on[pkg["base"]], need_prof))
     if not targets:
         return [], 0
+    if pkg_dir is None and not pkg_base_url:
+        sample = ", ".join(t[0] for t in targets[:5])
+        more = f" (+{len(targets) - 5} more)" if len(targets) > 5 else ""
+        raise SimError(
+            f"rebuild_on packages present ({sample}{more}) but neither --pkg-dir nor --pkg-base-url was provided "
+            "(pass --skip-rebuild-abi to skip)"
+        )
 
     with ThreadPoolExecutor(max_workers=16) as ex:
         results = list(ex.map(lambda t: (*t, *_read_abi_meta(t[2], t[3], pkg_dir=pkg_dir, pkg_base_url=pkg_base_url, cache_dir=cache_dir, need_profile=t[5])), targets))
@@ -1323,7 +1336,7 @@ def filter_file_collisions(world: WorldView, raw_lines: list[str]) -> list[dict[
     return findings
 
 
-def gate_elf_abi(world: WorldView, channel_libs: set[str], has_files: bool, inspect_pkgs: list[Path]) -> list[dict[str, Any]]:
+def gate_elf_abi(world: WorldView, channel_libs: dict[str, set[str]], has_files: bool, inspect_pkgs: list[Path]) -> list[dict[str, Any]]:
     if not inspect_pkgs:
         return []
     glibc_v = upstream_pkgver(world.version("glibc") or "")
@@ -1337,11 +1350,15 @@ def gate_elf_abi(world: WorldView, channel_libs: set[str], has_files: bool, insp
     for ppath in inspect_pkgs:
         if not ppath.is_file():
             raise SimError(f"missing --inspect-pkg archive: {ppath}")
-        pkgname, pkgver, own_libs, elfs, bad_pys = ppath.name, "", set(), [], set()
+        pkgname, pkgver = ppath.name, ""
+        own_libs: dict[str, set[str]] = {"32": set(), "64": set()}
+        elfs: list[tuple[str, str, bytes]] = []
+        bad_pys: set[str] = set()
         with _open_tar_ro(ppath) as tf:
             for m in tf:
                 if (m.isfile() or m.issym()) and ".so" in m.name:
-                    own_libs.add(m.name.rsplit("/", 1)[-1])
+                    abi = "32" if m.name.startswith(("usr/lib32/", "lib32/")) else "64"
+                    own_libs[abi].add(m.name.rsplit("/", 1)[-1])
                 if not m.isfile():
                     continue
                 if m.name == ".PKGINFO":
@@ -1355,15 +1372,16 @@ def gate_elf_abi(world: WorldView, channel_libs: set[str], has_files: bool, insp
                     bad_pys.add(pm.group(1))
                 fobj = tf.extractfile(m)
                 if fobj:
-                    hd = fobj.read(4)
-                    if hd == b"\x7fELF":
-                        elfs.append((m.name, hd + fobj.read()))
+                    hd = fobj.read(5)
+                    if len(hd) == 5 and hd[:4] == b"\x7fELF":
+                        elf_class = "32" if hd[4] == 1 else "64"
+                        elfs.append((m.name, elf_class, hd + fobj.read()))
         for bp in sorted(bad_pys):
             findings.append({"gate": "elf-abi", "kind": "python-abi", "package": pkgname, "version": pkgver, "key": f"elf-abi:{pkgname}:python:{bp}", "detail": f"{pkgname} installs files under /usr/lib/python{bp}/, but channel serves python {py_v}"})
         if elfs:
             c_env = {**os.environ, "LC_ALL": "C"}
             with tempfile.TemporaryDirectory(prefix="elf-inspect-") as tmp:
-                for idx, (rel, blob) in enumerate(elfs):
+                for idx, (rel, elf_class, blob) in enumerate(elfs):
                     ef = Path(tmp) / f"e{idx}"
                     ef.write_bytes(blob)
                     proc = subprocess.run(["readelf", "-d", "-V", str(ef)], capture_output=True, text=True, env=c_env)
@@ -1372,8 +1390,8 @@ def gate_elf_abi(world: WorldView, channel_libs: set[str], has_files: bool, insp
                         continue
                     if has_files:
                         for need in NEEDED_RE.findall(proc.stdout):
-                            if need not in own_libs and need not in channel_libs:
-                                findings.append({"gate": "elf-abi", "kind": "missing-soname", "package": pkgname, "version": pkgver, "key": f"elf-abi:{pkgname}:{rel}:needed:{need}", "detail": f"{pkgname} (/{rel}) needs '{need}', which no package in channel provides"})
+                            if need not in own_libs[elf_class] and need not in channel_libs.get(elf_class, ()):
+                                findings.append({"gate": "elf-abi", "kind": "missing-soname", "package": pkgname, "version": pkgver, "key": f"elf-abi:{pkgname}:{rel}:needed:{need}", "detail": f"{pkgname} (/{rel}, ELF{elf_class}) needs '{need}', which no effective {elf_class}-bit package in channel provides"})
                     for sym in sorted(set(VERNEED_RE.findall(proc.stdout))):
                         gm = GLIBC_VER_RE.match(sym)
                         if gm and glibc_v and vercmp(gm.group(1), glibc_v) > 0:
@@ -1507,7 +1525,7 @@ def run_simulation(args: argparse.Namespace) -> int:
                 after_pub_so: dict[str, list[str]] = {}
                 before_pub_so: dict[str, list[str]] = {}
                 profile_pkgs: set[str] = set()
-                channel_libs: set[str] = set()
+                channel_libs: dict[str, set[str]] = {"32": set(), "64": set()}
                 had_files_child = files_pid is not None
                 if files_pid is not None and files_rfd is not None:
                     rfd_local, pid_local = files_rfd, files_pid
@@ -1526,7 +1544,10 @@ def run_simulation(args: argparse.Namespace) -> int:
                     after_pub_so = fdata.get("after_pub_so", {})
                     before_pub_so = fdata.get("before_pub_so", {})
                     profile_pkgs = set(fdata["profiles"])
-                    channel_libs = set(fdata["sonames"])
+                    for repo, pkg, abi, so in fdata["sonames"]:
+                        eff = after.effective.get(pkg)
+                        if eff is not None and eff[0] == repo:
+                            channel_libs[abi].add(so)
                 timings["gate_e_wait_s"] = round(time.monotonic() - t_ew, 3)
                 timings["gate_e_files_s"] = round(time.monotonic() - t_files_start, 3) if had_files_child else 0.0
             finally:
@@ -1548,7 +1569,11 @@ def run_simulation(args: argparse.Namespace) -> int:
             pkg_dir = Path(args.pkg_dir) if args.pkg_dir else None
             cache_dir = Path(args.cache_dir) if args.cache_dir else None
             t = time.monotonic()
-            abi_f, abi_checked = gate_rebuild_abi(after, rebuild_on, profile_pkgs, pkg_dir=pkg_dir, pkg_base_url=pkg_base_url, cache_dir=cache_dir)
+            abi_f, abi_checked = gate_rebuild_abi(
+                after, rebuild_on, profile_pkgs,
+                pkg_dir=pkg_dir, pkg_base_url=pkg_base_url, cache_dir=cache_dir,
+                skip_rebuild_abi=args.skip_rebuild_abi,
+            )
             all_findings.extend(abi_f)
             timings["gate_c_rebuild_abi_s"] = round(time.monotonic() - t, 3)
 
@@ -1577,18 +1602,48 @@ def run_simulation(args: argparse.Namespace) -> int:
                     | {f["key"] for f in gate_lockstep(before, lockstep_groups)}
                     | {f["key"] for f in gate_split_pkg(before)}
                 )
-                b_abi, _ = gate_rebuild_abi(before, rebuild_on, profile_pkgs, pkg_dir=pkg_dir, pkg_base_url=pkg_base_url, cache_dir=cache_dir)
+                b_abi, _ = gate_rebuild_abi(
+                    before, rebuild_on, profile_pkgs,
+                    pkg_dir=pkg_dir, pkg_base_url=pkg_base_url, cache_dir=cache_dir,
+                    skip_rebuild_abi=args.skip_rebuild_abi,
+                )
                 base_keys |= {f["key"] for f in b_abi}
                 if has_files and before_file_lines:
                     base_keys |= {f["key"] for f in filter_file_collisions(before, before_file_lines)}
+
+                # Only check baseline canonical profile installs if a profile install failed on `after`.
+                failing_profiles = {
+                    f["package"].split(":", 1)[1]
+                    for f in all_findings
+                    if f["gate"] == "alpm-install" and f["package"].startswith("profile:")
+                }
+                touched_profiles: set[str] = set()
+                if failing_profiles and before_dir is not None:
+                    base_prof_jobs: list[tuple[str, list[str]]] = []
+                    for pname in sorted(failing_profiles):
+                        specs = CANONICAL_PROFILES.get(args.arch, {}).get(pname, [])
+                        if any(s.split("/", 1)[-1] in changed for s in specs):
+                            touched_profiles.add(pname)
+                            continue
+                        present_b = [
+                            s for s in specs
+                            if ((s.split("/", 1)[0] in before.dbs and s.split("/", 1)[1] in before.dbs[s.split("/", 1)[0]]) if "/" in s else s in before.effective)
+                        ]
+                        if len(present_b) >= 2:
+                            base_prof_jobs.append((f"profile:{pname}", present_b))
+                    if base_prof_jobs:
+                        for op, label, _, detail in run_alpm_jobs(args.arch, repos, before_dir, None, scratch / "alpm_base_prof", base_prof_jobs, [], set()):
+                            if op == "INSTALL":
+                                base_keys.add(f"alpm-install:{label}:{detail}")
 
                 for f in all_findings:
                     pkg_short = f["package"].split("/", 1)[-1]
                     is_touched_lockstep = f["gate"] == "lockstep" and f["package"].split(":", 1)[-1] in changed_lockstep
                     is_touched_split = f["gate"] == "split-pkg" and f["package"].split(":", 1)[-1] in changed_bases
                     is_touched_rebuild = f["gate"] == "rebuild-abi" and pkg_short in changed_rebuild_pkgs
+                    is_touched_profile = f["gate"] == "alpm-install" and f["package"].startswith("profile:") and f["package"].split(":", 1)[1] in touched_profiles
                     never_suppress = f["gate"] in ("alpm-upgrade", "version-downgrade", "soname-drop")
-                    if not never_suppress and not is_touched_lockstep and not is_touched_split and not is_touched_rebuild and f["key"] in base_keys and pkg_short not in changed:
+                    if not never_suppress and not is_touched_lockstep and not is_touched_split and not is_touched_rebuild and not is_touched_profile and f["key"] in base_keys and pkg_short not in changed:
                         preexisting.append(f)
                     else:
                         failures.append(f)
@@ -1635,6 +1690,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--cache-dir")
     p.add_argument("--inspect-pkg", action="append")
     p.add_argument("--skip-files", action="store_true")
+    p.add_argument("--skip-rebuild-abi", action="store_true")
     p.add_argument("--audit", action="store_true")
     p.add_argument("--json", action="store_true")
     args = p.parse_args(argv)
