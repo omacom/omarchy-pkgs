@@ -808,5 +808,27 @@ class WorldSimTests(unittest.TestCase):
             self.assertEqual(rc, 1, f"expected new Arch consumer of unchanged shadowed pkg to fail: rc={rc} err={err} res={res}")
             self.assertTrue(any(f["gate"] == "alpm-install" and f["package"] == "extra/voice" for f in res["failures"]), f"got: {res['failures']}")
 
+
+    def test_23_unchanged_consumer_with_preexisting_missing_dep_ignored(self) -> None:
+        """Advancing foo 1->2 does not fail differential mode on an unchanged app whose unrelated dep was already missing."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            before, after = root / "before", root / "after"
+            for d in (before, after):
+                make_repo_db(d / "core.db", self._base_core())
+                make_repo_db(d / "extra.db", [])
+                make_repo_db(d / "multilib.db", [])
+            make_repo_db(before / "omarchy.db", [
+                {"name": "foo", "version": "1.0-1"},
+                {"name": "app", "version": "1.0-1", "depends": ["foo>=1.0", "ghost-missing"]},
+            ])
+            make_repo_db(after / "omarchy.db", [
+                {"name": "foo", "version": "2.0-1"},
+                {"name": "app", "version": "1.0-1", "depends": ["foo>=1.0", "ghost-missing"]},
+            ])
+            rc, res, err = run_sim("--arch", "x86_64", "--before-dir", str(before), "--after-dir", str(after), "--pkgbuilds-dir", str(self.meta_dir), "--skip-files")
+            self.assertEqual(rc, 0, f"expected safe foo bump to PASS despite pre-existing missing ghost-missing: rc={rc} err={err} res={res}")
+            self.assertTrue(any(f["gate"] == "alpm-install" and f["package"] == "app" for f in res.get("preexisting", [])), f"expected preexisting app finding, got: {res}")
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

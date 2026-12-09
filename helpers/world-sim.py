@@ -462,7 +462,7 @@ def _alpm_finding(op: str, label: str, reason: str, detail: str, world: WorldVie
 def gate_alpm(
     after: WorldView, after_h: int, after_dir: Path,
     before: WorldView | None, before_h: int, *, audit: bool,
-) -> tuple[list[dict[str, Any]], dict[str, int]]:
+) -> tuple[list[dict[str, Any]], set[str], dict[str, int]]:
     alpm = _require_libalpm()
     om_after = after.dbs["omarchy"]
     ref = before if before is not None else after
@@ -539,36 +539,42 @@ def gate_alpm(
             ):
                 upgrade_jobs.append(f"{r}/{n}")
 
-    findings: list[dict[str, Any]] = []
-    for label, specs in install_jobs:
-        if alpm.alpm_trans_init(after_h, ALPM_TRANS_FLAG_NOLOCK) != 0:
+    def check_install(h: int, world: WorldView, label: str, specs: list[str]) -> dict[str, Any] | None:
+        if alpm.alpm_trans_init(h, ALPM_TRANS_FLAG_NOLOCK) != 0:
             raise SimError(f"alpm_trans_init failed for install [{label}]")
-        miss, add_err = False, None
-        for sp in specs:
-            pkg = _find_spec(alpm, after_h, sp)
-            if pkg is None:
-                miss = True
-                break
-            if alpm.alpm_add_pkg(after_h, pkg) != 0:
-                add_err = _alpm_str(alpm.alpm_strerror(alpm.alpm_errno(after_h)))
-                break
-        data = ctypes.POINTER(_AlpmList)()
-        if miss:
-            findings.append(_alpm_finding("INSTALL", label, "not_found", "package not found", after))
-        elif add_err is not None:
-            findings.append(_alpm_finding("INSTALL", label, add_err, add_err, after))
-        elif alpm.alpm_trans_prepare(after_h, ctypes.byref(data)) != 0:
-            findings.append(_alpm_finding("INSTALL", label, _alpm_str(alpm.alpm_strerror(alpm.alpm_errno(after_h))), _fmt_alpm_err(alpm, after_h, data), after))
-        else:
+        try:
+            for sp in specs:
+                pkg = _find_spec(alpm, h, sp)
+                if pkg is None:
+                    return _alpm_finding("INSTALL", label, "not_found", "package not found", world)
+                if alpm.alpm_add_pkg(h, pkg) != 0:
+                    err_s = _alpm_str(alpm.alpm_strerror(alpm.alpm_errno(h)))
+                    return _alpm_finding("INSTALL", label, err_s, err_s, world)
+            data = ctypes.POINTER(_AlpmList)()
+            if alpm.alpm_trans_prepare(h, ctypes.byref(data)) != 0:
+                return _alpm_finding("INSTALL", label, _alpm_str(alpm.alpm_strerror(alpm.alpm_errno(h))), _fmt_alpm_err(alpm, h, data), world)
+            om_w = world.dbs["omarchy"]
             bypassed = [
-                f"{_alpm_str(alpm.alpm_db_get_name(db))}/{nm}={_alpm_str(alpm.alpm_pkg_get_version(ap))} (omarchy serves {om_after[nm]['version']})"
-                for ap in _alpm_iter(alpm.alpm_trans_get_add(after_h))
-                if (nm := _alpm_str(alpm.alpm_pkg_get_name(ap))) in after.shadowed
+                f"{_alpm_str(alpm.alpm_db_get_name(db))}/{nm}={_alpm_str(alpm.alpm_pkg_get_version(ap))} (omarchy serves {om_w[nm]['version']})"
+                for ap in _alpm_iter(alpm.alpm_trans_get_add(h))
+                if (nm := _alpm_str(alpm.alpm_pkg_get_name(ap))) in world.shadowed
                 and (db := alpm.alpm_pkg_get_db(ap)) and _alpm_str(alpm.alpm_db_get_name(db)) != "omarchy"
             ]
             if bypassed:
-                findings.append(_alpm_finding("INSTALL", label, "shadowed_bypass", f"bypassed [omarchy] to pull {', '.join(bypassed)}", after))
-        alpm.alpm_trans_release(after_h)
+                return _alpm_finding("INSTALL", label, "shadowed_bypass", f"bypassed [omarchy] to pull {', '.join(bypassed)}", world)
+            return None
+        finally:
+            alpm.alpm_trans_release(h)
+
+    findings: list[dict[str, Any]] = []
+    base_install_keys: set[str] = set()
+    for label, specs in install_jobs:
+        finding = check_install(after_h, after, label, specs)
+        if finding is not None:
+            findings.append(finding)
+            if diff_mode and before is not None and label.split("/", 1)[-1] not in changed:
+                if (bf := check_install(before_h, before, label, specs)) is not None:
+                    base_install_keys.add(bf["key"])
 
     # Collect baseline closures that actually need -Syu, then test in parallel via ProcessPoolExecutor
     replaces_b = {split_dep(rep)[0].encode() for rpkgs in after.dbs.values() for p in rpkgs.values() for rep in p["replaces"]}
@@ -614,7 +620,7 @@ def gate_alpm(
         for label, reason, detail in raw_fails:
             findings.append(_alpm_finding("UPGRADE", label, reason, detail, after))
 
-    return findings, {"installs_simulated": len(install_jobs), "upgrades_simulated": len(upgrade_jobs)}
+    return findings, base_install_keys, {"installs_simulated": len(install_jobs), "upgrades_simulated": len(upgrade_jobs)}
 
 
 # --- Gate 2: rebuild_on .BUILDINFO + PROFILE.json ABI check -----------------
@@ -914,7 +920,7 @@ def run_simulation(args: argparse.Namespace) -> int:
             try:
                 if before_dir is not None:
                     before, before_h = (after, after_h) if before_dir.resolve() == after_dir.resolve() else open_world(args.arch, before_dir, scratch / "before")
-                all_findings, alpm_stats = gate_alpm(after, after_h, after_dir, before, before_h, audit=args.audit)
+                all_findings, base_install_keys, alpm_stats = gate_alpm(after, after_h, after_dir, before, before_h, audit=args.audit)
             finally:
                 if before_h != after_h:
                     alpm.alpm_release(before_h)
@@ -947,11 +953,11 @@ def run_simulation(args: argparse.Namespace) -> int:
                 changed_lockstep = {g for g, bs in lockstep_groups.items() if set(bs) & changed_bases}
                 changed_rebuild = {n for n, p in after.dbs["omarchy"].items() if p["base"] in rebuild_on and (set(rebuild_on[p["base"]]) & (changed | changed_bases))}
                 b_abi, _ = gate_rebuild_abi(before, rebuild_on, before_profile_pkgs, pkg_dir=pkg_dir, pkg_base_url=pkg_base_url, skip_rebuild_abi=args.skip_rebuild_abi)
-                base_keys = {f["key"] for f in gate_lockstep(before, lockstep_groups) + gate_split_pkg(before) + b_abi + before_file_findings}
+                base_keys = base_install_keys | {f["key"] for f in gate_lockstep(before, lockstep_groups) + gate_split_pkg(before) + b_abi + before_file_findings}
                 for f in all_findings:
                     pkg_short = f["package"].split("/", 1)[-1]
                     touched = (
-                        f["gate"] in ("alpm-install", "alpm-upgrade", "version-downgrade", "soname-drop")
+                        f["gate"] in ("alpm-upgrade", "version-downgrade", "soname-drop")
                         or pkg_short in changed
                         or (f["gate"] == "lockstep" and f["package"].split(":", 1)[-1] in changed_lockstep)
                         or (f["gate"] == "split-pkg" and f["package"].split(":", 1)[-1] in changed_bases)
