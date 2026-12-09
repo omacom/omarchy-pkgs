@@ -756,5 +756,105 @@ class ShadowReleaseTests(unittest.TestCase):
                 os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
 
 
+    def test_artifact_redirect_shares_single_retry_budget(self):
+        counts: dict[str, int] = {}
+
+        def dispatch(method, path, headers, body):
+            p = urllib.parse.urlsplit(path).path
+            counts[p] = counts.get(p, 0) + 1
+            n = counts[p]
+            if p == "/oidc":
+                return 200, {}, b'{"value":"jwt:tok"}'
+            if p.startswith("/intake/v1/objects/"):
+                return 201, {}, b'{"upload":"u1","upload_id":"id1","part_size":16,"parts":1}'
+            if p == "/api/repos/omacom/omarchy-pkgs/actions/runs/10/artifacts":
+                return 200, {}, json.dumps({"artifacts": [{"id": 910, "name": "index-bar-x86_64-t1.json", "expired": False, "workflow_run": {"id": 10}}]}).encode()
+            if p == "/api/repos/omacom/omarchy-pkgs/actions/artifacts/911/zip":
+                return (503, {}, b"api busy") if n <= 2 else (302, {"Location": f"{base}/blob/911"}, b"")
+            if p == "/api/repos/omacom/omarchy-pkgs/actions/artifacts/912/zip":
+                return 503, {}, b"api still busy"
+            if p == "/blob/911":
+                return 200, {}, b"OKBYTES"
+            return 404, {}, b"404"
+
+        srv, base = start_server(dispatch)
+        orig_api = MOD.GITHUB_API
+        orig_env = {k: os.environ.get(k) for k in ("GH_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN")}
+        try:
+            with tempfile.TemporaryDirectory() as td, mock.patch.object(MOD.time, "sleep") as sleep_mock:
+                MOD.GITHUB_API = f"{base}/api"
+                os.environ.update({
+                    "GH_TOKEN": "tok",
+                    "ACTIONS_ID_TOKEN_REQUEST_URL": f"{base}/oidc",
+                    "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "rtok",
+                })
+
+                # Transport timeout during redirect lookup in find_index_artifact uses 5 attempts total (never 25)
+                redir_calls = 0
+
+                def timeout_open(req, timeout=None):
+                    nonlocal redir_calls
+                    redir_calls += 1
+                    raise urllib.error.URLError(TimeoutError("timed out"))
+
+                with mock.patch.object(MOD._NO_REDIRECT, "open", side_effect=timeout_open):
+                    with self.assertRaises(urllib.error.URLError):
+                        MOD.find_index_artifact("omacom/omarchy-pkgs", "tok", 10, "a" * 40, "bar", "x86_64", "t1")
+                self.assertEqual(redir_calls, MOD.HTTP_MAX_ATTEMPTS)
+                self.assertEqual(sleep_mock.call_count, MOD.HTTP_MAX_ATTEMPTS - 1)
+
+                # Transport timeout during redirect lookup in cmd_deliver uses 5 attempts total (never 25)
+                redir_calls = 0
+                sleep_mock.reset_mock()
+                root = Path(td)
+                rel_dir, db_dir = root / "rel", root / "db"
+                rel_dir.mkdir()
+                db_dir.mkdir()
+                (rel_dir / "manifest.json").write_text(json.dumps({
+                    "channel": "edge", "arch": "x86_64", "generation": 1,
+                    "objects": [{"name": "art-1-1-x86_64.pkg.tar.zst", "kind": "package", "sha256": sha256_bytes(b"OKBYTES"), "size": 7}],
+                }))
+                (rel_dir / "sources.json").write_text(json.dumps({"art-1-1-x86_64.pkg.tar.zst": 910}))
+                (rel_dir / "signatures.json").write_text("{}")
+                (rel_dir / "envelope.json").write_text("{}")
+                with mock.patch.object(MOD._NO_REDIRECT, "open", side_effect=timeout_open):
+                    with self.assertRaises(urllib.error.URLError):
+                        MOD.main(["deliver", "--intake-url", f"{base}/intake", "--publish-url", f"{base}/publish", "--live-url", f"{base}/live", "--repo", "omacom/omarchy-pkgs", "--release-dir", str(rel_dir), "--db-dir", str(db_dir)])
+                self.assertEqual(redir_calls, MOD.HTTP_MAX_ATTEMPTS)
+                self.assertEqual(sleep_mock.call_count, MOD.HTTP_MAX_ATTEMPTS - 1)
+
+                # HTTP 503 on redirect lookup retries inside shared budget and recovers on 302 -> 200
+                sleep_mock.reset_mock()
+                dest = root / "pkg-911.tar.zst"
+                MOD.download_file(lambda: MOD.gh_artifact_url("omacom/omarchy-pkgs", 911, "tok", retry=False), dest, sha=sha256_bytes(b"OKBYTES"), size=7)
+                self.assertEqual(dest.read_bytes(), b"OKBYTES")
+                self.assertEqual(counts["/api/repos/omacom/omarchy-pkgs/actions/artifacts/911/zip"], 3)
+                self.assertEqual(sleep_mock.call_count, 2)
+
+                # Persistent HTTP 503 on redirect lookup uses exactly HTTP_MAX_ATTEMPTS (5), not 1 or 25
+                sleep_mock.reset_mock()
+                dest_fail = root / "pkg-912.tar.zst"
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    MOD.download_file(lambda: MOD.gh_artifact_url("omacom/omarchy-pkgs", 912, "tok", retry=False), dest_fail)
+                self.assertEqual(ctx.exception.code, 503)
+                self.assertEqual(counts["/api/repos/omacom/omarchy-pkgs/actions/artifacts/912/zip"], MOD.HTTP_MAX_ATTEMPTS)
+                self.assertEqual(sleep_mock.call_count, MOD.HTTP_MAX_ATTEMPTS - 1)
+                self.assertFalse(dest_fail.exists())
+
+                # Standalone gh_artifact_url (default retry=True) still retries 5 times and raises RuntimeError
+                counts["/api/repos/omacom/omarchy-pkgs/actions/artifacts/912/zip"] = 0
+                sleep_mock.reset_mock()
+                with self.assertRaisesRegex(RuntimeError, r"artifact 912 redirect: HTTP 503: api still busy"):
+                    MOD.gh_artifact_url("omacom/omarchy-pkgs", 912, "tok")
+                self.assertEqual(counts["/api/repos/omacom/omarchy-pkgs/actions/artifacts/912/zip"], MOD.HTTP_MAX_ATTEMPTS)
+                self.assertEqual(sleep_mock.call_count, MOD.HTTP_MAX_ATTEMPTS - 1)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            MOD.GITHUB_API = orig_api
+            for k, v in orig_env.items():
+                os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+
+
 if __name__ == "__main__":
     unittest.main()
