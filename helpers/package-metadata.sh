@@ -10,15 +10,9 @@
 #   { "source": "local", "skip_build": true }
 #   { "source": "local", "rebuild_on": ["qt6-base"] }
 #   { "source": "local", "upstream": { "watch": { "github": "owner/repo", "pattern": "v(?P<version>[0-9.]+)" } } }
-#   { "source": "local", "channels": ["edge"] }
-#   { "source": "local", "channels": ["edge", "rc", "stable"] }
 #   { "source": "local", "min_release_age": "24h" }
 #   { "source": "local", "auto_merge": true, "upstream": { "watch": { "git_branch": "...", "branch": "main" } } }
-#   { "source": "local", "upstream": { "github": "owner/repo", "checksums": "SHASUMS256.txt", "assets": { "x86_64": ["name-{tag}-x64.tar.xz"] } } }
-#   { "source": "local", "upstream": { "github": "owner/repo", "digests": true, "assets": { "x86_64": "name-{tag}-x64.tar.xz" } } }
-#   { "source": "local", "upstream": { "git_tags": "https://example/repo.git", "tag_pattern": "v{pkgver}", "sources": { "any": ["https://example/archive/{tag}.tar.gz"] } } }
-#   { "source": "local", "upstream": { "npm": "@scope/package", "sources": { "any": ["{npm_tarball}"] } } }
-#   { "source": "local", "upstream": { "debian": "https://example/debian/dists/stable/main/binary-amd64/Packages", "package": "example", "sources": { "any": ["https://example/releases/{pkgver}.tar.gz"] } } }
+#   { "source": "local", "review": true, "upstream": { "watch": { "git_tags": "https://example/repo.git", "pattern": "v(?P<version>[0-9.]+)" } } }
 #
 # bin/import-aur records historical origin.aur and origin.commit;
 # bin/sync-rebuilds writes rebuilt_against for packages declaring rebuild_on.
@@ -160,24 +154,80 @@ package_pkgbuild_var() {
   local arch="${3:-${ARCH:-x86_64}}"
 
   (cd "$pkgdir" && env -u OMARCHY_SRC CARCH="$arch" bash -c '
-    source PKGBUILD >/dev/null 2>&1
+    source ./PKGBUILD >/dev/null 2>&1
     rc=$?
     printf "%s\n" "${!1:-}"
     exit "$rc"
   ' _ "$var")
 }
 
+# The pkgbase a recipe builds, as makepkg names it: pkgbase, else the first
+# pkgname. Usually the directory's name, but not always
+# (pkgbuilds/yaru-icon-theme builds pkgbase yaru).
+package_pkgbase() {
+  local pkgdir="$1" arch="${2:-${ARCH:-x86_64}}" base
+  base=$(cd "$pkgdir" && env -u OMARCHY_SRC CARCH="$arch" bash -c '
+    source ./PKGBUILD >/dev/null 2>&1 || true
+    printf "%s\n" "${pkgbase:-${pkgname[0]:-}}"
+  ' 2>/dev/null || true)
+  echo "${base:-${pkgdir##*/}}"
+}
+
 # The architectures declared by a PKGBUILD. Set CARCH while reading it so a
 # conditional arch=() assignment is evaluated for the architecture we are
-# actually checking, even when the repository host is a different one.
+# actually checking, even when the machine running the check is a different one.
 package_arches() {
   local pkgdir="$1"
   local arch="${2:-${ARCH:-x86_64}}"
+  local out rc=0
 
-  (cd "$pkgdir" && env -u OMARCHY_SRC CARCH="$arch" bash -c '
-    source PKGBUILD >/dev/null 2>&1
+  out=$(cd "$pkgdir" && env -u OMARCHY_SRC CARCH="$arch" bash -c '
+    unset arch
+    source ./PKGBUILD >/dev/null 2>&1
+    rc=$?
+    if ! declare -p arch >/dev/null 2>&1; then
+      (( rc != 0 )) && printf "__OMARCHY_ARCH_UNSET__\n"
+      exit 1
+    fi
+    (( ${#arch[@]} )) || exit 1
+    for a in "${arch[@]}"; do
+      [[ -n "$a" ]] || exit 1
+    done
     printf "%s\n" "${arch[*]}"
-  ')
+    if (( rc != 0 )); then
+      case " ${arch[*]} " in
+        *" any "* | *" $CARCH "*) exit 1 ;;
+      esac
+    fi
+  ') || rc=$?
+  if (( rc == 0 )) && [[ -n "$out" ]]; then
+    printf '%s\n' "$out"
+    return 0
+  fi
+  if [[ "$out" != "__OMARCHY_ARCH_UNSET__" ]]; then
+    [[ -n "$out" ]] && printf '%s\n' "$out"
+    return 1
+  fi
+
+  # If a recipe returned early on CARCH before assigning arch=(), check the
+  # peer architecture: a valid recipe whose arch=() excludes $arch is
+  # unsupported, not broken.
+  local peer="x86_64"
+  [[ "$arch" == "x86_64" ]] && peer="aarch64"
+  out=$(cd "$pkgdir" && env -u OMARCHY_SRC CARCH="$peer" bash -c '
+    unset arch
+    source ./PKGBUILD >/dev/null 2>&1 || exit 1
+    (( ${#arch[@]} )) || exit 1
+    for a in "${arch[@]}"; do
+      [[ -n "$a" ]] || exit 1
+    done
+    printf "%s\n" "${arch[*]}"
+  ') || return 1
+  [[ -n "$out" ]] || return 1
+  case " $out " in
+    *" any "* | *" $arch "*) return 1 ;;
+    *) printf '%s\n' "$out"; return 0 ;;
+  esac
 }
 
 package_supports_arch() {
@@ -193,8 +243,8 @@ package_supports_arch() {
 }
 
 # The channel DB indexes only its newest version, but older published archives
-# remain immutable. Both the scheduler and build planner must skip an existing
-# filename even when the checkout differs from the version currently indexed.
+# remain immutable. The build planner must skip an existing filename even when
+# the checkout differs from the version currently indexed.
 package_version_is_published() {
   local repo_dir="$1" package="$2" version="$3" target="$4" path
   for path in "$repo_dir/$package-$version-$target.pkg.tar."* \
@@ -204,33 +254,11 @@ package_version_is_published() {
   return 1
 }
 
-# Channel membership: where a package may be published. Packages without a
-# `channels` key are members of every channel (they flow edge -> rc -> stable).
-package_has_channels() {
-  local pkgdir="$1" metadata
-  metadata=$(metadata_file_for_dir "$pkgdir")
-  [[ -f "$metadata" ]] || return 1
-  jq -e 'has("channels")' "$metadata" >/dev/null
-}
-
-package_channels() {
-  local pkgdir="$1" metadata
-  metadata=$(metadata_file_for_dir "$pkgdir")
-  [[ -f "$metadata" ]] || return 0
-  jq -r '(.channels // [])[]' "$metadata"
-}
-
-package_in_channel() {
-  local pkgdir="$1" channel="$2"
-  package_has_channels "$pkgdir" || return 0
-  package_channels "$pkgdir" | grep -qx "$channel"
-}
-
-# A pinned package's version is set per release by the orchestrator on the rc
-# branch, not by whatever the current checkout happens to say. Only a build
-# running from that branch's worktree (OMARCHY_RC_PINS=1) may build it for rc;
-# otherwise master's shipped pins would try to overwrite an in-flight RC with
-# an older version.
+# A pinned package's version is set per release by bin/omarchy-release on the
+# rc branch, not by whatever the current checkout happens to say. Only the
+# release-candidate build (release-rc.yml, which sets OMARCHY_RC_PINS=1 after
+# taking the rc branch's pins) may build it for rc; otherwise master's shipped
+# pins would try to overwrite an in-flight RC with an older version.
 package_is_pinned() {
   local pkgdir="$1" metadata
   metadata=$(metadata_file_for_dir "$pkgdir")
@@ -245,12 +273,8 @@ package_builds_for_mirror() {
   package_has_pkgbuild "$pkgdir" || return 1
   package_has_metadata "$pkgdir" || return 1
 
-  # An explicit `channels` key is the outer bound on where a package may be
-  # built at all.
-  if package_has_channels "$pkgdir" && ! package_in_channel "$pkgdir" "$mirror"; then
-    return 1
-  fi
-
+  # Every package publishes to edge. The fast ring also publishes to rc and
+  # stable at merge; everything else reaches them through bin/promote-channel.
   case "$mirror" in
     edge)
       return 0
@@ -273,13 +297,12 @@ package_builds_for_mirror() {
   esac
 }
 
-# Whether `bin/repo advance` may carry this package into the given channel:
-# a member of that channel that is not built there natively. Native builds are
-# authoritative — advancing over them could pair a published filename with
-# different bytes, which the R2 cache would never recover from.
+# Whether bin/promote-channel may carry this package into the given channel:
+# any package not built there natively. Native builds are authoritative —
+# advancing over them could pair a published filename with different bytes,
+# which the R2 cache would never recover from.
 package_moves_to_channel() {
   local pkgdir="$1" channel="$2"
-  package_in_channel "$pkgdir" "$channel" || return 1
   # Pinned packages build natively in rc from the release pin. That the
   # advancing environment lacks OMARCHY_RC_PINS (so *it* may not build them)
   # does not make the edge copy movable over the pin's artifact — edge's
@@ -298,44 +321,53 @@ package_dirs() {
   done
 }
 
-packages_for_aur_sync() {
-  package_dirs | while IFS= read -r pkgdir; do
-    if package_sync_enabled "$pkgdir"; then
-      basename "$pkgdir"
-    fi
-  done
-}
-
-package_has_upstream_hook() {
-  local pkgdir="$1"
-  [[ -f "$pkgdir/.omarchy/upstream.sh" ]]
-}
-
-package_has_upstream_provider() {
-  local pkgdir="$1" metadata
-  metadata=$(metadata_file_for_dir "$pkgdir")
-  [[ -f "$metadata" ]] || return 1
-  # Any upstream key counts, valid or not: a malformed declaration must reach
-  # bin/sync-upstream and fail loudly there, not vanish from discovery.
-  jq -e 'has("upstream")' "$metadata" >/dev/null
-}
 
 packages_for_upstream_sync() {
-  package_dirs | while IFS= read -r pkgdir; do
-    if package_has_upstream_hook "$pkgdir" || package_has_upstream_provider "$pkgdir"; then
-      basename "$pkgdir"
-    fi
+  local lane="${1:-all}"
+  case "$lane" in
+    all | auto-merge | five-minute | reviewed) ;;
+    *) echo "invalid lane: $lane (expected reviewed, auto-merge, five-minute, or all)" >&2; return 2 ;;
+  esac
+  [[ -d "$PKGBUILDS_DIR" ]] || return 0
+
+  local dir="${PKGBUILDS_DIR%/}" pkgdir metadata
+  local files=() hook_dirs=()
+  for pkgdir in "$dir"/*; do
+    [[ -d "$pkgdir" && -f "$pkgdir/PKGBUILD" ]] || continue
+    metadata="$pkgdir/.omarchy/package.json"
+    [[ -f "$metadata" ]] || continue
+    files+=("$metadata")
+    [[ -f "$pkgdir/.omarchy/upstream.sh" ]] && hook_dirs+=("${pkgdir##*/}")
   done
+  (( ${#files[@]} > 0 )) || return 0
+
+  local hooks_json='[]'
+  if (( ${#hook_dirs[@]} > 0 )); then
+    hooks_json=$(printf '%s\n' "${hook_dirs[@]}" | jq -Rn '[inputs]') || return 1
+  fi
+
+  local out
+  out=$(jq -r --arg lane "$lane" --argjson hooks "$hooks_json" '
+    (input_filename | split("/") | .[-3]) as $pkg |
+    select(has("upstream") or ($pkg | IN($hooks[]))) |
+    ((.auto_merge // false) == true) as $auto |
+    ((.sync_cadence // "") == "five-minute") as $five |
+    select(
+      $lane == "all"
+      or ($lane == "five-minute" and $five)
+      or ($lane == "auto-merge" and $auto and ($five | not))
+      or ($lane == "reviewed" and ($auto | not))
+    ) |
+    $pkg
+  ' "${files[@]}") || return 1
+  [[ -n "$out" ]] || return 0
+  printf '%s\n' "$out" | LC_ALL=C sort
 }
 
-# Upstream updates travel in one of two lanes. The reviewed lane is the
-# 6-hourly sync PR a maintainer reads before merging. A package that marks
-# "auto_merge": true rides the unattended lane instead: its bump PR is opened
-# and auto-merged by the branch tracker as soon as CI is green, which is how a
-# package that follows a moving branch (omarchy-dev, omasnap-git) gets rebuilt
-# without anyone clicking, and how trusted release feeds (browsers, large
-# vendors, Omacom's own projects) ship without waiting for review. The lanes are disjoint so a branch tip can never
-# hold up a reviewed vendor release, or the other way round.
+# Upstream updates travel in two disjoint package groups. "auto_merge": true
+# selects the hourly group; the rest are checked every six hours. Both open
+# PRs and auto-merge them when CI passes. The historical CLI lane names stay
+# compatible, but "reviewed" no longer implies a manual merge.
 package_auto_merge() {
   local pkgdir="$1" metadata
   metadata=$(metadata_file_for_dir "$pkgdir")
@@ -343,14 +375,35 @@ package_auto_merge() {
   [[ "$(jq -r 'if has("auto_merge") then .auto_merge else false end' "$metadata")" == "true" ]]
 }
 
-# package_in_lane <pkgdir> <reviewed|auto-merge|all>
+# "sync_cadence": "five-minute" moves an auto-merged package out of the hourly
+# group into one checked every five minutes: the dev packages that follow
+# omarchy's quattro branch, so a merge there reaches dev installs in minutes.
+package_five_minute() {
+  local pkgdir="$1" metadata
+  metadata=$(metadata_file_for_dir "$pkgdir")
+  [[ -f "$metadata" ]] || return 1
+  [[ "$(jq -r '.sync_cadence // ""' "$metadata")" == "five-minute" ]]
+}
+
+# "review": true holds a package's update PRs for a maintainer: they open as
+# drafts and nothing arms auto-merge. Marking one ready for review hands it to
+# auto-merge-pr.yml, which lands it once CI passes.
+package_review_bumps() {
+  local pkgdir="$1" metadata
+  metadata=$(metadata_file_for_dir "$pkgdir")
+  [[ -f "$metadata" ]] || return 1
+  [[ "$(jq -r 'if has("review") then .review else false end' "$metadata")" == "true" ]]
+}
+
+# package_in_lane <pkgdir> <reviewed|auto-merge|five-minute|all>
 package_in_lane() {
   local pkgdir="$1" lane="$2"
   case "$lane" in
     all | "") return 0 ;;
-    auto-merge) package_auto_merge "$pkgdir" ;;
+    auto-merge) package_auto_merge "$pkgdir" && ! package_five_minute "$pkgdir" ;;
+    five-minute) package_five_minute "$pkgdir" ;;
     reviewed) ! package_auto_merge "$pkgdir" ;;
-    *) echo "invalid lane: $lane (expected reviewed, auto-merge, or all)" >&2; return 2 ;;
+    *) echo "invalid lane: $lane (expected reviewed, auto-merge, five-minute, or all)" >&2; return 2 ;;
   esac
 }
 
@@ -373,23 +426,7 @@ package_has_rebuild_triggers() {
   [[ -n "$(package_rebuild_triggers "$pkgdir")" ]]
 }
 
-packages_for_rebuild_sync() {
-  package_dirs | while IFS= read -r pkgdir; do
-    if package_has_rebuild_triggers "$pkgdir"; then
-      basename "$pkgdir"
-    fi
-  done
-}
 
-packages_for_mirror() {
-  local mirror="$1"
-
-  package_dirs | while IFS= read -r pkgdir; do
-    if package_builds_for_mirror "$pkgdir" "$mirror"; then
-      basename "$pkgdir"
-    fi
-  done
-}
 
 packages_for_unscoped_build() {
   local mirror="$1"
@@ -427,16 +464,23 @@ package_extract_vcs_hash_from_version() {
 
 package_first_git_source() {
   local pkgdir="$1"
+  local arch="${2:-${ARCH:-x86_64}}"
 
-  (cd "$pkgdir" && env -u OMARCHY_SRC bash -c '
-    source PKGBUILD 2>/dev/null
-    for s in "${source[@]}"; do
+  (cd "$pkgdir" && env -u OMARCHY_SRC CARCH="$arch" bash -c '
+    source ./PKGBUILD >/dev/null 2>&1
+    arch_source="source_${CARCH}[@]"
+    for s in "${source[@]}" "${!arch_source}"; do
       url="${s#*::}"
       [[ "$url" == git+* ]] && { echo "${url#git+}"; break; }
     done')
 }
 
 package_git_upstream_hash() {
+  local full=0
+  if [[ "${1:-}" == "--full" ]]; then
+    full=1
+    shift
+  fi
   local pkgdir="$1"
   local source_spec source_url fragment ref hash
 
@@ -451,26 +495,26 @@ package_git_upstream_hash() {
 
   case "$fragment" in
     "")
-      hash=$(git ls-remote "$source_url" HEAD 2>/dev/null | awk 'NR == 1 { print substr($1, 1, 7) }')
+      hash=$(git ls-remote "$source_url" HEAD 2>/dev/null | awk 'NR == 1 { print $1 }')
       ;;
     branch=*)
       ref="${fragment#branch=}"
       [[ -n "$ref" ]] || return 1
-      hash=$(git ls-remote "$source_url" "refs/heads/$ref" 2>/dev/null | awk 'NR == 1 { print substr($1, 1, 7) }')
+      hash=$(git ls-remote "$source_url" "refs/heads/$ref" 2>/dev/null | awk 'NR == 1 { print $1 }')
       ;;
     tag=*)
       ref="${fragment#tag=}"
       [[ -n "$ref" ]] || return 1
       hash=$(git ls-remote "$source_url" "refs/tags/$ref^{}" "refs/tags/$ref" 2>/dev/null | awk '
-        $2 ~ /\^\{\}$/ { print substr($1, 1, 7); found=1; exit }
-        NR == 1 { first=substr($1, 1, 7) }
+        $2 ~ /\^\{\}$/ { print $1; found=1; exit }
+        NR == 1 { first=$1 }
         END { if (!found && first != "") print first }
       ')
       ;;
     commit=*)
       ref="${fragment#commit=}"
       [[ "$ref" =~ ^[a-f0-9]{7,40}$ ]] || return 1
-      hash="${ref:0:7}"
+      hash="$ref"
       ;;
     *)
       return 1
@@ -478,188 +522,128 @@ package_git_upstream_hash() {
   esac
 
   [[ -n "$hash" ]] || return 1
-  echo "$hash"
+  if (( full )); then
+    echo "$hash"
+  else
+    echo "${hash:0:7}"
+  fi
 }
 
 validate_package_metadata() {
   local pkgdir="$1"
-  local metadata source sync skip_build aur ring pkgrel_type
-
+  local metadata pkg has_hook=0 res
+  pkg=$(basename "$pkgdir")
   metadata=$(metadata_file_for_dir "$pkgdir")
   [[ -f "$metadata" ]] || { echo "missing metadata: $metadata"; return 1; }
+  [[ -f "$pkgdir/.omarchy/upstream.sh" ]] && has_hook=1
 
-  jq empty "$metadata" >/dev/null || return 1
-
-  source=$(jq -r '.source // ""' "$metadata")
-  case "$source" in
-    aur|local) ;;
-    *) echo "invalid source for $(basename "$pkgdir"): $source"; return 1 ;;
-  esac
-
-  sync=$(jq -r 'if has("sync") then .sync | type else "missing" end' "$metadata")
-  case "$sync" in
-    boolean|missing) ;;
-    *) echo "invalid sync for $(basename "$pkgdir"): must be boolean"; return 1 ;;
-  esac
-
-  skip_build=$(jq -r 'if has("skip_build") then .skip_build | type else "missing" end' "$metadata")
-  case "$skip_build" in
-    boolean|missing) ;;
-    *) echo "invalid skip_build for $(basename "$pkgdir"): must be boolean"; return 1 ;;
-  esac
-
-  aur=$(jq -r 'if has("aur") then .aur | type else "missing" end' "$metadata")
-  case "$aur" in
-    string|missing) ;;
-    *) echo "invalid aur for $(basename "$pkgdir"): must be string"; return 1 ;;
-  esac
-
-  ring=$(jq -r '.release_ring // ""' "$metadata")
-  case "$ring" in
-    ""|fast) ;;
-    *) echo "invalid release_ring for $(basename "$pkgdir"): $ring"; return 1 ;;
-  esac
-
-  if ! jq -e 'if has("pinned") | not then true else (.pinned | type) == "boolean" end' "$metadata" >/dev/null; then
-    echo "invalid pinned for $(basename "$pkgdir"): must be boolean"
-    return 1
-  fi
-
-  if ! jq -e '
-    if has("channels") | not then true
-    else .channels | type == "array" and length > 0
-      and all(. == "edge" or . == "rc" or . == "stable")
-      and (unique | length) == length
-    end
-  ' "$metadata" >/dev/null; then
-    echo "invalid channels for $(basename "$pkgdir"): must be a non-empty array of unique edge/rc/stable values"
-    return 1
-  fi
-
-  if ! package_min_release_age_seconds "$pkgdir" >/dev/null; then
-    echo "invalid min_release_age for $(basename "$pkgdir"): must be a number with optional s/m/h/d suffix"
-    return 1
-  fi
-
-  if ! jq -e 'if has("auto_merge") | not then true else (.auto_merge | type) == "boolean" end' "$metadata" >/dev/null; then
-    echo "invalid auto_merge for $(basename "$pkgdir"): must be boolean"
-    return 1
-  fi
-  if package_auto_merge "$pkgdir" && ! package_has_upstream_provider "$pkgdir" && ! package_has_upstream_hook "$pkgdir"; then
-    echo "invalid auto_merge for $(basename "$pkgdir"): only an upstream watch, provider, or hook can be auto-merged"
-    return 1
-  fi
-
-  # `has` rather than `// {}`: jq's // treats false as absent, which would
-  # let "upstream": false slip through as an empty declaration.
-  if ! jq -e '
-    def valid_sources:
-      type == "object" and length > 0 and (to_entries | all(
-        (.key | test("\\A[a-z0-9_]+\\z"))
-        and (.value | type == "array" and length > 0 and all(type == "string" and length > 0))
-      ));
-    def valid_assets:
-      type == "object" and length > 0 and (to_entries | all(
-        (.key | test("\\A[a-z0-9_]+\\z"))
-        and (.value |
-          (type == "string" and length > 0)
-          or (type == "array" and length > 0 and all(type == "string" and length > 0) and (unique | length) == length)
-        )
-      ));
-    if has("upstream") | not then true
-    elif (.upstream | type) != "object" then false
-    else .upstream |
-      ([has("github"), has("git_tags"), has("npm"), has("debian"), has("watch")] | map(select(.)) | length) == 1
-      and if has("watch") then (.watch | type == "object")
-      elif has("github") then
-        (.github | type == "string" and test("\\A[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\\z"))
-        and (if has("checksums") then (.checksums | type == "string" and length > 0) else true end)
-        and (if has("digests") then (.digests | type == "boolean") else true end)
-        and (if has("latest_only") then (.latest_only | type == "boolean") else true end)
-        and (has("checksums") != (has("digests") and .digests == true))
-        and (.assets | valid_assets)
-        and (if has("sources") then
-          (.sources | valid_sources)
-          and ((.assets | keys) as $assets | (.sources | keys) as $sources | ($assets - $sources | length) == ($assets | length))
-        else true end)
-      elif has("git_tags") then
-        (.git_tags | type == "string" and test("\\Ahttps://[^[:space:]]+\\.git\\z"))
-        and (.tag_pattern | type == "string" and (split("{pkgver}") | length) == 2)
-        and (.sources | valid_sources)
-      elif has("npm") then
-        (.npm | type == "string" and test("\\A(@[a-z0-9_.-]+/)?[a-z0-9_.-]+\\z"))
-        and ((.dist_tag // "latest") | type == "string" and test("\\A[a-z0-9_.-]+\\z"))
-        and (.sources | valid_sources)
-      else
-        (.debian | type == "string" and test("\\Ahttps://[^[:space:]]+\\z"))
-        and (.package | type == "string" and test("\\A[a-z0-9][a-z0-9+.-]*\\z"))
-        and (.sources | valid_sources)
-      end
-    end
-  ' "$metadata" >/dev/null; then
-    echo "invalid upstream for $(basename "$pkgdir"): configure exactly one valid github, git_tags, npm, debian, or watch provider"
-    return 1
-  fi
-
-  if jq -e '.upstream? | objects | has("watch")' "$metadata" >/dev/null; then
-    python3 "${BASH_SOURCE[0]%/*}/upstream-watch.py" validate "$pkgdir" || return 1
-  fi
-
-  pkgrel_type=$(jq -r 'if has("pkgrel") then .pkgrel | type else "missing" end' "$metadata")
-  case "$pkgrel_type" in
-    object|missing) ;;
-    *) echo "invalid pkgrel for $(basename "$pkgdir"): must be an object with optional suffix/offset"; return 1 ;;
-  esac
-
-  if ! jq -e '(.pkgrel // {}) | type == "object" and ((.suffix // 1) | type == "number" and floor == . and . >= 1) and ((.offset // 0) | type == "number" and floor == . and . >= 0)' "$metadata" >/dev/null; then
-    echo "invalid pkgrel for $(basename "$pkgdir"): must be an object with optional integer suffix >= 1 and offset >= 0"
-    return 1
-  fi
-
-  if ! jq -e '(.upstream_commit // "") | type == "string"' "$metadata" >/dev/null; then
-    echo "invalid upstream_commit for $(basename "$pkgdir"): must be a string"
-    return 1
-  fi
-
-  if ! jq -e '(.rebuild_on // []) | type == "array" and all(type == "string" and length > 0)' "$metadata" >/dev/null; then
-    echo "invalid rebuild_on for $(basename "$pkgdir"): must be an array of package names"
-    return 1
-  fi
-
-  # The fast ring ships one edge build to every channel at once, so nothing
-  # rebuilds it when a channel moves under it: a package that needs those
-  # rebuilds reaches rc and stable with the release instead. The rest of the
-  # rule is checked on the built package (helpers/fast-ring-check.sh).
-  if package_is_fast_ring "$pkgdir" && jq -e '(.rebuild_on // []) | length > 0' "$metadata" >/dev/null; then
-    echo "invalid release_ring for $(basename "$pkgdir"): a package with rebuild_on cannot be on the fast ring"
-    return 1
-  fi
-
-  if ! jq -e '
+  res=$(jq -r --arg pkg "$pkg" --argjson has_hook "$has_hook" '
     def version_map:
       type == "object" and (to_entries | all(.value | type == "string" and length > 0));
-    (.rebuilt_against // {}) as $record |
-    ($record | version_map) or
-      (($record | type) == "object"
-       and ((($record | keys) - ["x86_64", "aarch64"]) | length == 0)
-       and ($record | to_entries | all(.value | version_map)))
-  ' "$metadata" >/dev/null; then
-    echo "invalid rebuilt_against for $(basename "$pkgdir"): must map architectures to package-version maps"
-    return 1
-  fi
+    def min_age_ok:
+      if has("min_release_age") | not then true
+      elif (.min_release_age | type) == "string" or (.min_release_age | type) == "number" then
+        (.min_release_age | tostring) as $s | ($s != "" and ($s | test("\\A[0-9]{1,9}[smhd]?\\z")))
+      else false end;
+    def upstream_ok:
+      if has("upstream") | not then true
+      else (.upstream | type == "object" and keys == ["watch"] and (.watch | type == "object"))
+      end;
+    def rebuilt_against_shape_ok:
+      (.rebuilt_against // {}) as $record |
+      ($record | version_map) or
+        (($record | type) == "object"
+         and ((($record | keys) - ["x86_64", "aarch64"]) | length == 0)
+         and ($record | to_entries | all(.value | version_map)));
+    def rebuilt_against_keys_ok:
+      (.rebuild_on // []) as $triggers |
+      (.rebuilt_against // {}) as $record |
+      if ($record | to_entries | all(.value | type == "string")) then
+        ((($record | keys) - $triggers) | length == 0)
+      else
+        ($record | to_entries | all((((.value | keys) - $triggers) | length) == 0))
+      end;
 
-  if ! jq -e '
-    (.rebuild_on // []) as $triggers |
-    (.rebuilt_against // {}) as $record |
-    if ($record | to_entries | all(.value | type == "string")) then
-      ((($record | keys) - $triggers) | length == 0)
+    (.source // "") as $source |
+    (.release_ring // "") as $ring |
+    ((.auto_merge // false) == true) as $auto_merge |
+    ((.sync_cadence // "") == "five-minute") as $five_min |
+    ((.review // false) == true) as $review |
+    (has("upstream") or $has_hook == 1) as $has_upstream |
+    ((.rebuild_on // []) | type == "array" and length > 0 and all(type == "string" and length > 0)) as $has_rebuild_on |
+
+    if ($source != "aur" and $source != "local") then
+      "ERR:invalid source for \($pkg): \($source)"
+    elif (has("sync") and (.sync | type) != "boolean") then
+      "ERR:invalid sync for \($pkg): must be boolean"
+    elif (has("skip_build") and (.skip_build | type) != "boolean") then
+      "ERR:invalid skip_build for \($pkg): must be boolean"
+    elif (has("aur") and (.aur | type) != "string") then
+      "ERR:invalid aur for \($pkg): must be string"
+    elif ($ring != "" and $ring != "fast") then
+      "ERR:invalid release_ring for \($pkg): \($ring)"
+    elif (has("pinned") and (.pinned | type) != "boolean") then
+      "ERR:invalid pinned for \($pkg): must be boolean"
+    elif has("channels") then
+      "ERR:invalid channels for \($pkg): channels is gone; every package publishes to edge and moves on by promotion, or set \"release_ring\": \"fast\""
+    elif (min_age_ok | not) then
+      "ERR:invalid min_release_age for \($pkg): must be a number with optional s/m/h/d suffix"
+    elif (has("auto_merge") and (.auto_merge | type) != "boolean") then
+      "ERR:invalid auto_merge for \($pkg): must be boolean"
+    elif ($auto_merge and ($has_upstream | not)) then
+      "ERR:invalid auto_merge for \($pkg): only an upstream watch or hook can be auto-merged"
+    elif (has("lockstep") and ((.lockstep | type == "string" and test("\\A[a-z0-9-]+\\z")) | not)) then
+      "ERR:invalid lockstep for \($pkg): must name a group in lowercase letters, digits and dashes"
+    elif (has("sync_cadence") and .sync_cadence != "five-minute") then
+      "ERR:invalid sync_cadence for \($pkg): the only cadence is \"five-minute\""
+    elif ($five_min and ($auto_merge | not)) then
+      "ERR:invalid sync_cadence for \($pkg): only an auto-merged package syncs every five minutes"
+    elif (has("review") and (.review | type) != "boolean") then
+      "ERR:invalid review for \($pkg): must be boolean"
+    elif ($review and $auto_merge) then
+      "ERR:invalid review for \($pkg): a reviewed package cannot also set auto_merge"
+    elif ($review and ($has_upstream | not) and ($has_rebuild_on | not)) then
+      "ERR:invalid review for \($pkg): only an upstream watch, hook, or rebuild_on opens update PRs"
+    elif (has("upstream") and $has_hook == 1) then
+      "ERR:invalid upstream for \($pkg): cannot declare both upstream.watch and .omarchy/upstream.sh"
+    elif (upstream_ok | not) then
+      "ERR:invalid upstream for \($pkg): expected an upstream.watch object"
+    elif (has("pkgrel") and (.pkgrel | type) != "object") then
+      "ERR:invalid pkgrel for \($pkg): must be an object with optional suffix/offset"
+    elif (((.pkgrel // {}) | type == "object" and ((.suffix // 1) | type == "number" and floor == . and . >= 1) and ((.offset // 0) | type == "number" and floor == . and . >= 0)) | not) then
+      "ERR:invalid pkgrel for \($pkg): must be an object with optional integer suffix >= 1 and offset >= 0"
+    elif (((.upstream_commit // "") | type == "string") | not) then
+      "ERR:invalid upstream_commit for \($pkg): must be a string"
+    elif (((.rebuild_on // []) | type == "array" and all(type == "string" and length > 0)) | not) then
+      "ERR:invalid rebuild_on for \($pkg): must be an array of package names"
+    elif ($ring == "fast" and ((.rebuild_on // []) | length > 0)) then
+      "ERR:invalid release_ring for \($pkg): a package with rebuild_on cannot be on the fast ring"
+    elif (rebuilt_against_shape_ok | not) then
+      "ERR:invalid rebuilt_against for \($pkg): must map architectures to package-version maps"
+    elif (rebuilt_against_keys_ok | not) then
+      "ERR:invalid rebuilt_against for \($pkg): records a package that rebuild_on does not name"
+    elif ((.upstream // null) | type == "object" and has("watch")) then
+      "WATCH"
     else
-      ($record | to_entries | all((((.value | keys) - $triggers) | length) == 0))
+      "OK"
     end
-  ' "$metadata" >/dev/null; then
-    echo "invalid rebuilt_against for $(basename "$pkgdir"): records a package that rebuild_on does not name"
-    return 1
-  fi
+  ' "$metadata") || return 1
+
+  case "$res" in
+    OK) return 0 ;;
+    WATCH)
+      python3 -S "${BASH_SOURCE[0]%/*}/upstream-watch.py" validate "$pkgdir" || return 1
+      return 0
+      ;;
+    ERR:*)
+      echo "${res#ERR:}"
+      return 1
+      ;;
+    *)
+      echo "invalid metadata for $pkg: empty or non-object JSON"
+      return 1
+      ;;
+  esac
 }
 
 # The runner an entry builds on, as the JSON list runs-on takes. x86_64 builds
@@ -669,11 +653,34 @@ validate_package_metadata() {
 # the whole job takes 24. Its cores are the fast ones: the 32-core AmpereOne
 # runner took 66. A kernel is a package named linux-*; the firmware and pkgbase
 # shim packages share the prefix and build in seconds, so they stay put.
+# On x86_64, chromium* goes to the large pool (64 vCPU, 128 GB): on a 64 GB
+# builder its build was killed for memory at step 23,398 of 58,051
+# (omarchy-pkgs #3426). An x86_64 kernel goes there for time: linux-omarchy
+# builds in 626 s on it and 932 s on 32 vCPU. linux-omarchy-bore compiles
+# nothing, so it stays put.
+# The architecture a package's build runs on for a target architecture.
+# Usually the target itself, natively or under QEMU. Chromium's DEPS pins its
+# clang, Rust and Node for x64 hosts only, so its aarch64 build cross-compiles
+# on x86_64, as Google builds Chrome for Linux arm64. bin/build then runs the
+# builder image of this architecture and build/build.sh cross-builds.
+package_build_host() {
+  local name="$1" arch="$2"
+
+  case "$name:$arch" in
+  chromium:aarch64 | mesa-aurora-fex-guest:aarch64) echo x86_64 ;;
+  *) echo "$arch" ;;
+  esac
+}
+
 package_runner() {
   local name="$1" arch="$2"
 
-  if [[ $arch != aarch64 ]]; then
-    echo '["self-hosted","omarchy-builder"]'
+  if [[ $(package_build_host "$name" "$arch") != aarch64 ]]; then
+    case "$name" in
+    linux-firmware-* | linux-*-shim | linux-omarchy-bore) echo '["self-hosted","omarchy-builder"]' ;;
+    chromium* | linux-*) echo '["self-hosted","omarchy-builder-large"]' ;;
+    *) echo '["self-hosted","omarchy-builder"]' ;;
+    esac
     return
   fi
   case "$name" in
