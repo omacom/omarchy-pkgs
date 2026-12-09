@@ -98,6 +98,7 @@ def make_pkg_archive(
     arch: str = "x86_64",
     installed: dict[str, str] | None = None,
     extra_files: dict[str, bytes] | None = None,
+    depends: list[str] | None = None,
     include_buildinfo: bool = True,
 ) -> Path:
     """Write a real .pkg.tar.zst containing .BUILDINFO, .PKGINFO, and payload files."""
@@ -117,7 +118,8 @@ def make_pkg_archive(
             ti.size = len(bi)
             tf.addfile(ti, io.BytesIO(bi))
 
-        pi = f"pkgname = {name}\npkgver = {version}\narch = {arch}\n".encode("utf-8")
+        pi_lines = [f"pkgname = {name}", f"pkgbase = {name}", f"pkgver = {version}", "pkgdesc = test", "url = https://example.com", "builddate = 1", "packager = test", "size = 10", f"arch = {arch}", *(f"depend = {d}" for d in (depends or ()))]
+        pi = ("\n".join(pi_lines) + "\n").encode("utf-8")
         ti_pi = tarfile.TarInfo(name=".PKGINFO")
         ti_pi.size = len(pi)
         tf.addfile(ti_pi, io.BytesIO(pi))
@@ -829,6 +831,272 @@ class WorldSimTests(unittest.TestCase):
             rc, res, err = run_sim("--arch", "x86_64", "--before-dir", str(before), "--after-dir", str(after), "--pkgbuilds-dir", str(self.meta_dir), "--skip-files")
             self.assertEqual(rc, 0, f"expected safe foo bump to PASS despite pre-existing missing ghost-missing: rc={rc} err={err} res={res}")
             self.assertTrue(any(f["gate"] == "alpm-install" and f["package"] == "app" for f in res.get("preexisting", [])), f"expected preexisting app finding, got: {res}")
+
+
+    def test_24_allow_pending_rebuilds_defers_only_declared_downstream(self) -> None:
+        """--allow-pending-rebuilds defers only untouched rebuild_on consumers, never untracked apps or collisions."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            meta = root / "pkgbuilds"
+            before, after = root / "before", root / "after"
+            make_metadata(meta, "plugin", {"source": "local", "rebuild_on": ["comp"]})
+            make_metadata(meta, "comp", {"source": "local"})
+            make_metadata(meta, "untracked", {"source": "local"})
+            for d in (before, after):
+                make_repo_db(d / "core.db", self._base_core())
+                make_repo_db(d / "extra.db", [])
+                make_repo_db(d / "multilib.db", [])
+            make_repo_db(before / "omarchy.db", [
+                {"name": "comp", "version": "1.0-1"},
+                {"name": "plugin", "version": "1.0-1", "depends": ["comp=1.0-1"]},
+            ])
+            make_repo_db(after / "omarchy.db", [
+                {"name": "comp", "version": "2.0-1"},
+                {"name": "plugin", "version": "1.0-1", "depends": ["comp=1.0-1"]},
+            ])
+            rc0, res0, err0 = run_sim("--arch", "x86_64", "--before-dir", str(before), "--after-dir", str(after), "--pkgbuilds-dir", str(meta), "--skip-files", "--skip-rebuild-abi")
+            self.assertEqual(rc0, 1, f"strict differential must fail: rc={rc0} err={err0} res={res0}")
+            self.assertTrue(any("plugin" in f["package"] and "comp=1.0-1" in f["detail"] for f in res0["failures"]), f"expected plugin comp=1.0-1 failure: {res0['failures']}")
+
+            rc1, res1, err1 = run_sim("--arch", "x86_64", "--before-dir", str(before), "--after-dir", str(after), "--pkgbuilds-dir", str(meta), "--skip-files", "--skip-rebuild-abi", "--allow-pending-rebuilds")
+            self.assertEqual(rc1, 0, f"expected PASS with --allow-pending-rebuilds: rc={rc1} err={err1} res={res1}")
+            self.assertTrue(res1.get("pending_rebuilds"), f"expected pending_rebuilds populated: {res1}")
+
+            make_repo_db(before / "omarchy.db", [
+                {"name": "comp", "version": "1.0-1"},
+                {"name": "plugin", "version": "1.0-1", "depends": ["comp=1.0-1"]},
+                {"name": "untracked", "version": "1.0-1", "depends": ["comp=1.0-1"]},
+            ])
+            make_repo_db(after / "omarchy.db", [
+                {"name": "comp", "version": "2.0-1"},
+                {"name": "plugin", "version": "1.0-1", "depends": ["comp=1.0-1"]},
+                {"name": "untracked", "version": "1.0-1", "depends": ["comp=1.0-1"]},
+            ])
+            rc2, res2, err2 = run_sim("--arch", "x86_64", "--before-dir", str(before), "--after-dir", str(after), "--pkgbuilds-dir", str(meta), "--skip-files", "--skip-rebuild-abi", "--allow-pending-rebuilds")
+            self.assertEqual(rc2, 1, f"untracked consumer without rebuild_on must still fail: rc={rc2} err={err2} res={res2}")
+            self.assertTrue(any("untracked" in f["package"] for f in res2["failures"]), f"expected untracked failure: {res2['failures']}")
+
+            # An unrelated missing dep on the rebuild_on consumer itself MUST NOT be deferred.
+            make_repo_db(before / "omarchy.db", [
+                {"name": "comp", "version": "1.0-1"},
+                {"name": "plugin", "version": "1.0-1", "depends": ["comp=1.0-1"]},
+            ])
+            make_repo_db(after / "omarchy.db", [
+                {"name": "comp", "version": "2.0-1"},
+                {"name": "plugin", "version": "1.0-1", "depends": ["comp>=1.0", "unrelated-missing"]},
+            ])
+            rc_unrel, res_unrel, err_unrel = run_sim("--arch", "x86_64", "--before-dir", str(before), "--after-dir", str(after), "--pkgbuilds-dir", str(meta), "--skip-files", "--skip-rebuild-abi", "--allow-pending-rebuilds")
+            self.assertEqual(rc_unrel, 1, f"unrelated failure on rebuild_on consumer must not be deferred: rc={rc_unrel} err={err_unrel} res={res_unrel}")
+            self.assertTrue(any("unrelated-missing" in f["detail"] for f in res_unrel["failures"]), f"expected unrelated-missing failure: {res_unrel['failures']}")
+
+            # Multi-package PR: comp (in plugin rebuild_on) AND other (not in rebuild_on) both move -> breakage on other MUST NOT be deferred.
+            make_metadata(meta, "other", {"source": "local"})
+            make_repo_db(before / "omarchy.db", [
+                {"name": "comp", "version": "1.0-1"},
+                {"name": "other", "version": "1.0-1"},
+                {"name": "plugin", "version": "1.0-1", "depends": ["comp=1.0-1", "other=1.0-1"]},
+            ])
+            make_repo_db(after / "omarchy.db", [
+                {"name": "comp", "version": "2.0-1"},
+                {"name": "other", "version": "2.0-1"},
+                {"name": "plugin", "version": "1.0-1", "depends": ["comp=1.0-1", "other=1.0-1"]},
+            ])
+            rc_multi, res_multi, err_multi = run_sim("--arch", "x86_64", "--before-dir", str(before), "--after-dir", str(after), "--pkgbuilds-dir", str(meta), "--skip-files", "--skip-rebuild-abi", "--allow-pending-rebuilds")
+            self.assertEqual(rc_multi, 1, f"non-trigger dep breakage in multi-pkg PR must not be deferred: rc={rc_multi} err={err_multi} res={res_multi}")
+            self.assertTrue(any("other=1.0-1" in f["detail"] for f in res_multi["failures"]), f"expected other=1.0-1 failure: {res_multi['failures']}")
+
+            # Multi-package PR SONAME drop: comp (in plugin rebuild_on) and other (NOT in rebuild_on) both change;
+            # other dropping libother.so.1 used by plugin MUST NOT be deferred.
+            for d in (before, after):
+                make_files_db(d / "core.files", self._base_core())
+                make_files_db(d / "extra.files", [])
+                make_files_db(d / "multilib.files", [])
+            make_repo_db(before / "omarchy.db", [
+                {"name": "comp", "version": "1.0-1"},
+                {"name": "other", "version": "1.0-1"},
+                {"name": "plugin", "version": "1.0-1", "depends": ["comp", "other"]},
+            ])
+            make_files_db(before / "omarchy.files", [
+                {"name": "comp", "version": "1.0-1", "files": ["usr/lib/libcomp.so.1"]},
+                {"name": "other", "version": "1.0-1", "files": ["usr/lib/libother.so.1"]},
+                {"name": "plugin", "version": "1.0-1", "files": ["usr/lib/plugin.so"]},
+            ])
+            make_repo_db(after / "omarchy.db", [
+                {"name": "comp", "version": "2.0-1"},
+                {"name": "other", "version": "2.0-1"},
+                {"name": "plugin", "version": "1.0-1", "depends": ["comp", "other"]},
+            ])
+            make_files_db(after / "omarchy.files", [
+                {"name": "comp", "version": "2.0-1", "files": ["usr/lib/libcomp.so.2"]},
+                {"name": "other", "version": "2.0-1", "files": ["usr/lib/libother.so.2"]},
+                {"name": "plugin", "version": "1.0-1", "files": ["usr/lib/plugin.so"]},
+            ])
+            rc_so, res_so, err_so = run_sim("--arch", "x86_64", "--before-dir", str(before), "--after-dir", str(after), "--pkgbuilds-dir", str(meta), "--skip-rebuild-abi", "--allow-pending-rebuilds")
+            self.assertEqual(rc_so, 1, f"non-trigger SONAME drop must not be deferred: rc={rc_so} err={err_so} res={res_so}")
+            self.assertTrue(any(f["gate"] == "soname-drop" and "libother.so.1" in f["detail"] for f in res_so["failures"]), f"expected libother.so.1 soname-drop failure: {res_so['failures']}")
+            self.assertTrue(any(f["gate"] == "soname-drop" and "libcomp.so.1" in f["detail"] for f in res_so["pending_rebuilds"]), f"expected libcomp.so.1 soname-drop deferred: {res_so['pending_rebuilds']}")
+
+            rc3, _, err3 = run_sim("--arch", "x86_64", "--after-dir", str(after), "--pkgbuilds-dir", str(meta), "--skip-files", "--skip-rebuild-abi", "--audit", "--allow-pending-rebuilds")
+            self.assertEqual(rc3, 2, f"expected rc=2 when combining --audit and --allow-pending-rebuilds: rc={rc3} err={err3}")
+            self.assertIn("--allow-pending-rebuilds cannot be combined with --audit", err3)
+
+    def test_25_multi_pkg_base_url_fallback(self) -> None:
+        """Repeatable --pkg-base-url falls back on HTTP 404 (e.g. destination -> source channel during promote)."""
+        import http.server
+        import threading
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            meta = root / "pkgbuilds"
+            d = root / "after"
+            to_dir, from_dir = root / "to", root / "from"
+            to_dir.mkdir()
+            from_dir.mkdir()
+            make_metadata(meta, "abi-in-to", {"source": "local", "rebuild_on": ["glibc"]})
+            make_metadata(meta, "abi-in-from", {"source": "local", "rebuild_on": ["glibc"]})
+            make_repo_db(d / "core.db", self._base_core())
+            make_repo_db(d / "extra.db", [])
+            make_repo_db(d / "multilib.db", [])
+            make_repo_db(d / "omarchy.db", [
+                {"name": "abi-in-to", "version": "1.0-1", "depends": ["glibc"]},
+                {"name": "abi-in-from", "version": "1.0-1", "depends": ["glibc"]},
+            ])
+            make_pkg_archive(to_dir / "abi-in-to-1.0-1-x86_64.pkg.tar.zst", "abi-in-to", "1.0-1", installed={"glibc": "2.43-1"})
+            make_pkg_archive(from_dir / "abi-in-from-1.0-1-x86_64.pkg.tar.zst", "abi-in-from", "1.0-1", installed={"glibc": "2.43-1"})
+
+            class QuietHandler(http.server.SimpleHTTPRequestHandler):
+                def __init__(self, *a, **kw):
+                    super().__init__(*a, directory=str(root), **kw)
+                def log_message(self, *a):
+                    pass
+
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), QuietHandler)
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                rc, res, err = run_sim(
+                    "--arch", "x86_64", "--after-dir", str(d), "--pkgbuilds-dir", str(meta),
+                    "--pkg-base-url", f"http://127.0.0.1:{port}/to",
+                    "--pkg-base-url", f"http://127.0.0.1:{port}/from",
+                    "--skip-files", "--audit",
+                )
+                self.assertEqual(rc, 0, f"expected 404 fallback to second --pkg-base-url to PASS: rc={rc} err={err} res={res}")
+                self.assertEqual(res["universe"]["rebuild_abi_checked"], 2)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_26_add_pkg_and_omarchy_overlay_via_channel(self) -> None:
+        """--channel with --add-pkg stages via repo-add (pruning stale -debug) and --before/after-omarchy skips CDN omarchy.db."""
+        import http.server
+        import importlib.machinery
+        import importlib.util
+        import threading
+        from unittest import mock
+
+        spec = importlib.util.spec_from_loader("world_sim_mod", importlib.machinery.SourceFileLoader("world_sim_mod", str(ROOT / "helpers" / "world-sim.py")))
+        assert spec and spec.loader
+        ws = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ws)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            srv_root = root / "srv"
+            meta = root / "pkgbuilds"
+            make_metadata(meta, "foo", {"source": "local", "rebuild_on": ["glibc"]})
+
+            for repo_name, entries in (("core", self._base_core()), ("extra", []), ("multilib", [])):
+                make_repo_db(srv_root / "arch" / f"{repo_name}.db", entries)
+                make_files_db(srv_root / "arch" / f"{repo_name}.files", entries)
+            om_before = srv_root / "omarchy"
+            make_repo_db(om_before / "omarchy.db", [
+                {"name": "foo", "base": "foo", "version": "1.0-1", "depends": ["glibc"]},
+                {"name": "foo-debug", "base": "foo", "version": "1.0-1"},
+            ])
+            make_files_db(om_before / "omarchy.files", [
+                {"name": "foo", "base": "foo", "version": "1.0-1", "files": ["usr/bin/foo"]},
+                {"name": "foo-debug", "base": "foo", "version": "1.0-1", "files": ["usr/lib/debug/foo"]},
+            ])
+            make_pkg_archive(om_before / "foo-1.0-1-x86_64.pkg.tar.zst", "foo", "1.0-1", installed={"glibc": "2.43-1"}, depends=["glibc"])
+
+            cand_ok = root / "foo-2.0-1-x86_64.pkg.tar.zst"
+            make_pkg_archive(cand_ok, "foo", "2.0-1", installed={"glibc": "2.43-1"}, depends=["glibc"], extra_files={"usr/bin/foo": b"ok"})
+            cand_bad = root / "foo-2.0-2-x86_64.pkg.tar.zst"
+            make_pkg_archive(cand_bad, "foo", "2.0-2", installed={"glibc": "2.43-1"}, depends=["missing-dep"], extra_files={"usr/bin/foo": b"bad"})
+
+            class QuietHandler(http.server.SimpleHTTPRequestHandler):
+                def __init__(self, *a, **kw):
+                    super().__init__(*a, directory=str(srv_root), **kw)
+                def log_message(self, *a):
+                    pass
+
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), QuietHandler)
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                base_arch = f"http://127.0.0.1:{port}/arch/{{repo}}.{{ext}}"
+                base_om = f"http://127.0.0.1:{port}/omarchy"
+                with mock.patch.dict(ws.CHANNEL_ARCH_MIRRORS, {("x86_64", "edge"): base_arch}), \
+                     mock.patch.object(ws, "OMARCHY_CHANNEL_URL", f"http://127.0.0.1:{port}/omarchy/omarchy.{{ext}}"):
+                    rc_ok = ws.main(["--channel", "edge", "--arch", "x86_64", "--pkgbuilds-dir", str(meta), "--add-pkg", str(cand_ok), "--pkg-base-url", base_om])
+                    self.assertEqual(rc_ok, 0, "expected valid --add-pkg to PASS")
+                    buf = io.StringIO()
+                    import contextlib
+                    with contextlib.redirect_stdout(buf):
+                        rc_bad = ws.main(["--channel", "edge", "--arch", "x86_64", "--pkgbuilds-dir", str(meta), "--add-pkg", str(cand_bad), "--pkg-base-url", base_om, "--json"])
+                    self.assertEqual(rc_bad, 1, f"expected broken --add-pkg to FAIL: {buf.getvalue()}")
+                    bad_rep = json.loads(buf.getvalue())
+                    self.assertTrue(any(f["gate"] == "alpm-install" and "missing-dep" in f["detail"] for f in bad_rep["failures"]), f"expected missing-dep failure: {bad_rep['failures']}")
+
+                    after_om = root / "after-om"
+                    make_repo_db(after_om / "omarchy.db.tar.zst", [{"name": "foo", "base": "foo", "version": "2.0-1", "depends": ["glibc"]}])
+                    make_files_db(after_om / "omarchy.files.tar.zst", [{"name": "foo", "base": "foo", "version": "2.0-1", "files": ["usr/bin/foo"]}])
+                    with mock.patch.object(ws, "OMARCHY_CHANNEL_URL", "http://127.0.0.1:1/unreachable/omarchy.{ext}"):
+                        rc_ov = ws.main([
+                            "--channel", "edge", "--arch", "x86_64", "--pkgbuilds-dir", str(meta),
+                            "--before-omarchy", str(om_before), "--after-omarchy", str(after_om),
+                            "--pkg-dir", str(root), "--pkg-base-url", base_om,
+                        ])
+                        self.assertEqual(rc_ov, 0, "expected --before-omarchy/--after-omarchy to PASS without touching OMARCHY_CHANNEL_URL")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_27_ci_workflows_enforce_world_sim(self) -> None:
+        """All four mutation workflows and the scheduled audit workflow enforce bin/simulate-world."""
+        import yaml
+
+        bp = yaml.safe_load((ROOT / ".github/workflows/build-pr.yml").read_text(encoding="utf-8"))
+        self.assertIn("simulate", bp["jobs"], "build-pr.yml must define a simulate job")
+        self.assertIn("simulate", bp["jobs"]["result"]["needs"], "build-pr.yml result must depend on simulate")
+        sim_run = "\n".join(s.get("run", "") for s in bp["jobs"]["simulate"]["steps"])
+        self.assertIn("simulate-world", sim_run)
+
+        pub = (ROOT / ".github/workflows/publish.yml").read_text(encoding="utf-8")
+        self.assertIn("bin/publish-artifact --remote R2:omarchy-pkgs --simulate-world", pub)
+        self.assertIn("bin/promote-channel --remote R2:omarchy-pkgs --simulate-world --fast-ring", pub)
+
+        pro = (ROOT / ".github/workflows/promote.yml").read_text(encoding="utf-8")
+        self.assertIn("--dry-run --simulate-world", pro)
+        self.assertNotIn("--allow-pending-rebuilds", pro)
+
+        rc_wf = (ROOT / ".github/workflows/release-rc.yml").read_text(encoding="utf-8")
+        self.assertEqual(rc_wf.count("bin/publish-artifact --remote R2:omarchy-pkgs --simulate-world"), 2)
+
+        unp = (ROOT / ".github/workflows/unpublish.yml").read_text(encoding="utf-8")
+        self.assertIn("bin/unpublish-packages --remote R2:omarchy-pkgs --simulate-world", unp)
+
+        aud_path = ROOT / ".github/workflows/simulate-world.yml"
+        self.assertTrue(aud_path.is_file(), "simulate-world.yml scheduled audit workflow must exist")
+        aud = yaml.safe_load(aud_path.read_text(encoding="utf-8"))
+        aud_on = aud.get("on", aud.get(True, {}))
+        self.assertIn("schedule", aud_on)
+        self.assertIn("workflow_dispatch", aud_on)
+        aud_text = aud_path.read_text(encoding="utf-8")
+        self.assertIn("--audit", aud_text)
+        self.assertIn("BASECAMP_CHATBOT_URL", aud_text)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
