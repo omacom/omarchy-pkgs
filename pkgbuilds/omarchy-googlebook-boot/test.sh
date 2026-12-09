@@ -111,6 +111,38 @@ new_fixture() {
 cat "$OMARCHY_GOOGLEBOOK_BOOT_ROOT/owned-kernels"
 EOF
   chmod 755 "$ROOT/usr/bin/pacman"
+  # The unprivileged fixture builder really creates a new archive from FILES.
+  # Its only inputs/outputs live under the fixture root; no host mkinitcpio.
+  cat >"$ROOT/usr/bin/mkinitcpio" <<'EOF'
+#!/bin/bash
+set -euo pipefail
+root=${OMARCHY_GOOGLEBOOK_BOOT_ROOT:?}
+version= out=
+while (($#)); do
+  case $1 in
+    -k) version=$2; shift 2 ;;
+    -g) out=$2; shift 2 ;;
+    --nopost) shift ;;
+    *) exit 1 ;;
+  esac
+done
+[[ -n $version && $out == "$root/boot/"* ]] || exit 1
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir -p "$work/usr/lib/modules/$version"
+: >"$work/usr/lib/modules/$version/modules.dep"
+FILES=()
+for config in "$root"/etc/mkinitcpio.conf.d/*.conf; do
+  # shellcheck disable=SC1090 # Controlled configuration in the fixture root.
+  if [[ -f $config ]]; then source "$config"; fi
+done
+for file in "${FILES[@]}"; do
+  [[ $file == /* ]] || exit 1
+  install -Dm600 "$root$file" "$work$file"
+done
+(cd "$work" && find . -mindepth 1 | sed 's|^\./||' | sort | bsdcpio -o -H newc 2>/dev/null) | zstd -q -c >"$out"
+EOF
+  chmod 755 "$ROOT/usr/bin/mkinitcpio"
   make_ramdisk "$ROOT/boot/initramfs-linux-omarchy.img"
   printf '/dts-v1/; / { compatible = "google,mica"; model = "fixture"; };\n' |
     "$DTC" -q -I dts -O dtb -o "$ROOT/boot/dtbs/linux-omarchy/qcom/x1e80100-google-mica.dtb" -
@@ -164,6 +196,12 @@ guard_sums() { (cd "$PARTS" && sha256sum vbmeta_a boot_b init_boot_b vendor_boot
 # These safety/control checks need only Bash/coreutils/util-linux. Run them in
 # base upstream CI too; never install tools from a test or fake pack/unpack.
 echo "# always-run safety guards"
+check "Mica initramfs explicitly includes early platform drivers" bash -c '
+  MODULES=(); FILES=(); OMARCHY_GOOGLEBOOK_BOARD=google,mica
+  source "$1"
+  for module in pinctrl-x1e80100? qnoc-x1e80100? spmi-pmic-arb?; do
+    [[ " ${MODULES[*]} " == *" $module "* ]] || exit 1
+  done' _ "$HERE/90-omarchy-googlebook.conf"
 check "ordinary bash with a decoy -p is rejected" fails bash "$HERE/omarchy-googlebook-boot" -p boards
 # Exercise real discovery with command-output fixtures, never block devices.
 # Strip only the CLI invocation, retaining the production safety predicates.
@@ -309,6 +347,18 @@ check "wrong-board DTB leaves every partition unchanged" test "$(cd "$PARTS" && 
 new_fixture twoinitkernels
 make_ramdisk "$ROOT/boot/initramfs-linux-omarchy.img" usr/lib/modules/other/modules.dep
 check "refuses an initramfs with multiple module versions" output_has "cannot tell which kernel" gb build "$SCRATCH/twoinitkernels"
+
+# A reader may emit valid module paths and only then report archive damage.
+new_fixture ramdiskreadfailure
+ramdisk_before=$(cd "$PARTS" && sha256sum ./*)
+cat >"$ROOT/usr/bin/lsinitcpio" <<'EOF'
+#!/bin/bash
+/usr/bin/lsinitcpio "$@" || exit
+exit 1
+EOF
+chmod 755 "$ROOT/usr/bin/lsinitcpio"
+check "partial ramdisk listing with failure is rejected" error_has "cannot tell which kernel" gb update
+check "ramdisk read failure writes no partition" test "$(cd "$PARTS" && sha256sum ./*)" == "$ramdisk_before"
 
 # A retained module tree must neither win a glob nor excuse a stale initramfs.
 new_fixture retained
@@ -473,10 +523,20 @@ echo key >"$ROOT/etc/omarchy/provisioning.key"
 echo key >"$ROOT/var/lib/omarchy/provisioning/luks-key"
 echo 'KERNEL_CMDLINE[default]+=" cryptkey=rootfs:/etc/omarchy/provisioning.key"' >"$ROOT/etc/limine-entry-tool.d/99-omarchy-provisioning-unlock.conf"
 echo 'FILES+=(/etc/omarchy/provisioning.key)' >"$ROOT/etc/mkinitcpio.conf.d/99-omarchy-provisioning-key.conf"
+OMARCHY_GOOGLEBOOK_BOOT_ROOT=$ROOT "$ROOT/usr/bin/mkinitcpio" -k "$KVER" -g "$ROOT/boot/initramfs-linux-omarchy.img" --nopost
 gb update >/dev/null 2>&1
+vendor_key_state() {
+  local work list
+  work=$(mktemp -d "$SCRATCH/key-state.XXXXXX")
+  unpack_bootimg --boot_img "$PARTS/vendor_boot_a" --out "$work" >/dev/null || return 1
+  list=$(lsinitcpio -l "$work/vendor_ramdisk00") || return 1
+  if [[ $list == *etc/omarchy/provisioning.key* ]]; then echo present; else echo absent; fi
+}
+check "provision fixture starts with a real key in vendor_boot_a" output_is present vendor_key_state
 check "commit drops the staged unlock and rewrites the slot" succeeds gb provision-commit
 check "no provisioning file remains" bash -c "! ls '$ROOT/etc/omarchy/provisioning.key' '$ROOT/etc/limine-entry-tool.d/99-omarchy-provisioning-unlock.conf' '$ROOT/etc/mkinitcpio.conf.d/99-omarchy-provisioning-key.conf' 2>/dev/null"
 check "vendor_boot_a no longer carries cryptkey=" bash -c "! head -c 2076 '$PARTS/vendor_boot_a' | tr '\\0' '\\n' | grep -q cryptkey="
+check "commit removes the key from the rebuilt vendor ramdisk" output_is absent vendor_key_state
 check "provision-verify passes after commit" succeeds gb provision-verify
 check "commit is idempotent" succeeds gb provision-commit
 new_fixture provision-fail
