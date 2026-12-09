@@ -386,8 +386,8 @@ package_five_minute() {
 }
 
 # "review": true holds a package's update PRs for a maintainer: they open as
-# drafts and nothing arms auto-merge. A maintainer reviews, marks ready, and
-# merges (or arms auto-merge on) the PR by hand once CI passes.
+# drafts and nothing arms auto-merge. Marking one ready for review hands it to
+# auto-merge-pr.yml, which lands it once CI passes.
 package_review_bumps() {
   local pkgdir="$1" metadata
   metadata=$(metadata_file_for_dir "$pkgdir")

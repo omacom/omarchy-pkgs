@@ -837,7 +837,7 @@ function runBlock(file, step) {
 // A fake gh for the merge App's steps: each PR's auto-merge state in a JSON
 // file, every call logged, gh pr merge arming the PR unless it is listed as
 // failing, and gh pr view failing for the PRs listed.
-function armFixture(prs, { failMerge = [], failView = [], failMergeTransition = {} } = {}) {
+function armFixture(prs, { failMerge = [], failView = [], failDisable = [], failMergeTransition = {} } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'arm-'));
   const bin = join(dir, 'bin');
   mkdirSync(bin);
@@ -865,7 +865,10 @@ if (args[0] === 'pr' && args[1] === 'view') {
   const picked = Object.fromEntries(fields.map(k => [k, all[k]]));
   process.stdout.write(execFileSync('jq', ['-r', jq], { input: JSON.stringify(picked), encoding: 'utf8' }));
 } else if (args[0] === 'pr' && args[1] === 'merge') {
-  if (Object.prototype.hasOwnProperty.call(${JSON.stringify(failMergeTransition)}, n)) {
+  if (args.includes('--disable-auto')) {
+    if (${JSON.stringify(failDisable)}.includes(n)) process.exit(1);
+    prs[n].armed = false;
+  } else if (Object.prototype.hasOwnProperty.call(${JSON.stringify(failMergeTransition)}, n)) {
     const { exit = 1, ...patch } = ${JSON.stringify(failMergeTransition)}[n];
     Object.assign(prs[n], patch);
     fs.writeFileSync(${JSON.stringify(state)}, JSON.stringify(prs));
@@ -984,6 +987,53 @@ test('the arm job accepts a peer merge or arm at the judged head/base and fails 
       [`auto/sync-upstream-${c}`, { number: n, outcome, reason }]));
     assert.deepEqual(f.outcomes(), expected);
   } finally { f.cleanup(); }
+});
+
+test('auto-merge acts only when the live state needs it, and a failed lookup is never "not armed"', () => {
+  const choose = join(__dirname, '../.github/scripts/auto-merge-action.sh');
+  const cases = [[true, 'true', 'false', 'none'], [false, 'true', 'false', 'enable'],
+    [true, 'false', 'true', 'withdraw'], [false, 'false', 'true', 'none'], [false, 'false', 'false', 'none']];
+  for (const [armed, on, off, action] of cases) {
+    const f = armFixture({ 7: { armed } });
+    try {
+      const result = f.run(`${choose} 7 ${on} ${off}`);
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stdout.trim().split('\n').at(-1), `action=${action}`, JSON.stringify([armed, on, off]));
+    } finally { f.cleanup(); }
+  }
+  const apply = runBlock('auto-merge-pr.yml', 'Arm or withdraw auto-merge');
+  const env = { PR: '7', HEAD_SHA: sha('a'), BASE: 'master', METHOD: 'squash' };
+  const scenarios = [
+    // [state, options, action, exit status, what gh pr merge was asked]
+    [false, {}, 'withdraw', 0, []], // already gone: done
+    [true, {}, 'withdraw', 0, ['pr merge --disable-auto 7 -R omacom/omarchy-pkgs']],
+    [true, { failDisable: ['7'] }, 'withdraw', 1, ['pr merge --disable-auto 7 -R omacom/omarchy-pkgs']],
+    [true, { failView: ['7'] }, 'withdraw', 1, []],
+    [false, { failView: ['7'] }, 'enable', 1, []],
+    [false, {}, 'enable', 0, [`pr merge --auto --squash --match-head-commit ${sha('a')} 7 -R omacom/omarchy-pkgs`]],
+    [false, { failMerge: ['7'] }, 'enable', 1, [`pr merge --auto --squash --match-head-commit ${sha('a')} 7 -R omacom/omarchy-pkgs`]],
+    // Moved between the decision and the write: nothing is armed.
+    [false, { pr: { base: 'rc' } }, 'enable', 0, []],
+    [false, { pr: { head: sha('b') } }, 'enable', 0, []],
+    [false, { pr: { isDraft: true } }, 'enable', 0, []],
+  ];
+  for (const [armed, { pr = {}, ...options }, action, status, merges] of scenarios) {
+    const f = armFixture({ 7: { armed, head: sha('a'), ...pr } }, options);
+    try {
+      const result = f.run(apply, { ...env, ACTION: action });
+      const label = JSON.stringify([armed, options, action]);
+      assert.equal(result.status, status, label + result.stdout + result.stderr);
+      assert.deepEqual(f.calls().filter(call => call.startsWith('pr merge')), merges, label);
+    } finally { f.cleanup(); }
+  }
+  for (const bad of ['1e2', '0x10', '07', 'auto/sync-upstream-a', '']) {
+    const f = armFixture({});
+    try {
+      assert.notEqual(f.run(`${choose} '${bad}' true false`).status, 0, bad);
+      assert.notEqual(f.run(apply, { ...env, PR: bad, ACTION: 'enable' }).status, 0, bad);
+      assert.deepEqual(f.calls(), [], bad);
+    } finally { f.cleanup(); }
+  }
 });
 
 // One PR per package, except packages pinned from the same upstream branch,
@@ -1124,7 +1174,7 @@ const mergeable = (overrides = {}) => ({
 const packageFiles = [{ filename: 'pkgbuilds/superwhisper-bin/PKGBUILD' },
   { filename: 'pkgbuilds/superwhisper-bin/.omarchy/package.json' }];
 
-test('auto-merge requires bot status and rejects human, vouched, and build-approved PRs', () => {
+test('auto-merge requires bot status and rejects human, collaborator, vouched, and build-approved PRs', () => {
   assert.equal(decide({ pr: mergeable(), files: packageFiles, vouchStatus: 'bot', repository }).enable, true);
   const labelled = mergeable({ labels: [{ name: 'build-approved' }] });
   for (const vouchStatus of ['collaborator', 'vouched', 'unknown', 'non-bot', 'denounced', '', undefined, 'error']) {
@@ -1172,6 +1222,11 @@ test('auto-merge only lands PRs into the default branch', () => {
   assert.equal(rc.enable, false);
   assert.match(rc.reason, /targets rc/);
   assert.equal(check(undefined).enable, false);
+  const text = readFileSync(join(__dirname, '../.github/workflows/auto-merge-pr.yml'), 'utf8');
+  // Every base triggers the workflow, so a PR moved off master (edited)
+  // loses auto-merge instead of keeping it unseen.
+  assert.match(text, /pull_request_target:\n    types: \[[^\]]*\bedited\b[^\]]*\]\n/);
+  assert.doesNotMatch(text, /pull_request_target:\n    branches:/);
 });
 
 test('auto-merge refuses a PR whose file list the API cut short', () => {
@@ -1212,16 +1267,66 @@ test('auto-merge accepts regenerated owners.json directories, never a change to 
   assert.equal(decide({ pr: mergeable(), files: [...packageFiles, file], vouchStatus: 'bot', repository }).enable, false);
 });
 
+test('auto-merge is withdrawn whenever a PR does not qualify', () => {
+  const { withdraw } = require('../.github/scripts/auto-merge-pr.cjs');
+  assert.equal(withdraw({ enable: false }), true);
+  assert.equal(withdraw({ enable: true }), false);
+  const text = readFileSync(join(__dirname, '../.github/workflows/auto-merge-pr.yml'), 'utf8');
+  assert.match(text, /types: \[opened, reopened, synchronize,/);
+  assert.match(text, /gh pr merge --disable-auto "\$PR" -R "\$GITHUB_REPOSITORY" \|\| \[\[ "\$\(armed\)" == false \]\]/);
+});
+
 test('auto-merge skips drafts and closed PRs, and arms every bot lane', () => {
   const check = pr => decide({ pr, files: packageFiles, vouchStatus: 'bot', repository }).enable;
   assert.equal(check(mergeable({ draft: true })), false);
   assert.equal(check(mergeable({ state: 'closed' })), false);
-  for (const ref of ['auto/sync-upstream-zed', 'auto/sync-rebuilds-walker', 'auto/track-branches-omarchy-dev-omarchy-settings-dev', 'auto/sync-five-minute-omarchy-dev-omarchy-settings-dev']) {
+  // The bot lanes already enable their own auto-merge; agreeing is harmless.
+  for (const ref of ['auto/sync-upstream-zed', 'auto/sync-rebuilds-walker', 'auto/track-branches-omarchy-dev-omarchy-settings-dev']) {
     assert.equal(check(mergeable({ head: { ref, repo: { full_name: repository } } })), true, ref);
   }
 });
 
-const { vouchedStatus, authorStatus, planArms } = require('../.github/scripts/auto-merge-pr.cjs');
+test('auto-merge decides without a write credential and arms with the merge App alone', () => {
+  const text = readFileSync(join(__dirname, '../.github/workflows/auto-merge-pr.yml'), 'utf8');
+  const job = name => text.split(new RegExp(`\\n  ${name}:\\n`))[1].split(/\n  [a-z-]+:\n/)[0];
+  assert.match(text, /pull_request_target:/);
+  assert.doesNotMatch(text, /PKGS_BOT_TOKEN|head\.sha \}\}|head\.ref \}\}|refs\/pull\//);
+  // Edits to a PR's title or body must not keep cancelling a withdraw.
+  assert.match(text, /\nconcurrency:\n  group: auto-merge-pr-[^\n]+\n  cancel-in-progress: false\n/);
+  // Nothing third-party runs here: the vouch action installs an unpinned
+  // Nushell, and author trust is read by auto-merge-pr.cjs instead.
+  assert.doesNotMatch(text, /mitchellh|setup-nu/);
+  // decide holds no environment and no secret, and checks out only the
+  // default branch.
+  const decideJob = job('decide');
+  assert.match(decideJob, /ref: \$\{\{ github\.event\.repository\.default_branch \}\}/);
+  assert.doesNotMatch(decideJob, /environment:|secrets\.(?!GITHUB_TOKEN)|create-github-app-token/);
+  assert.match(decideJob, /\n    outputs:\n      action: \$\{\{ steps\.action\.outputs\.action \}\}\n    steps:/);
+  // apply holds the merge App's key and runs only first-party actions and gh.
+  // It decides again, live, from the event's PR, author trust included:
+  // nothing but the action crosses from decide, so a stale decision arms
+  // nothing the rule would not arm now.
+  const apply = job('apply');
+  assert.match(apply, /^    needs: decide\n    if: \$\{\{ needs\.decide\.outputs\.action == 'enable' \|\| needs\.decide\.outputs\.action == 'withdraw' \}\}\n/);
+  assert.match(apply, /\n    environment:\n      name: bot-merge\n      deployment: false\n/);
+  assert.match(apply, /private-key: \$\{\{ secrets\.PKGS_MERGE_APP_KEY \}\}/);
+  assert.match(apply, /permission-contents: write\n +permission-pull-requests: write\n/);
+  assert.doesNotMatch(apply, /mitchellh/);
+  const uses = [...apply.matchAll(/uses: ([^@\s]+)@/g)].map(match => match[1]);
+  assert.deepEqual(uses, ['actions/checkout', 'actions/github-script', 'actions/create-github-app-token']);
+  assert.doesNotMatch(apply, /needs\.decide\.outputs\.(?!action)/);
+  assert.doesNotMatch(text, /VOUCHED\.td/);
+  assert.match(apply, /NUMBER: \$\{\{ github\.event\.pull_request\.number \|\| github\.event\.inputs\.pr \}\}/);
+  assert.ok(apply.indexOf('github-script') < apply.indexOf('create-github-app-token'), 'decides before the token exists');
+  assert.match(text, /types: \[opened, reopened, synchronize, ready_for_review, edited\]/);
+  assert.doesNotMatch(text, /types: \[[^\]]*\b(?:labeled|unlabeled)\b/);
+  assert.match(apply, /gh pr merge --auto "--\$METHOD" --match-head-commit "\$HEAD_SHA" "\$PR"/);
+  assert.match(apply, /PR: \$\{\{ steps\.decide\.outputs\.number \}\}/);
+  assert.match(apply, /\[\[ \$METHOD == merge \]\] \|\| METHOD=squash/);
+  assert.doesNotMatch(text, /^ +(contents|pull-requests|actions): write$/m);
+});
+
+const { vouchedStatus, authorStatus, prNumber, planArms } = require('../.github/scripts/auto-merge-pr.cjs');
 
 // The vouch action's rule, mitchellh/vouch v1.5.0 (vouch/lib.nu check-user):
 // the first entry for the user decides, ignoring case; a bare name counts for
@@ -1306,23 +1411,90 @@ test('a transient permission error is retried and returns error instead of downg
     'vouched authors stay vouched even on collaborator API failure');
 });
 
-test('planArms refuses non-bot PRs without calling the collaborator API', async () => {
+test('autoMerge arms qualifying bot PRs, disarms bot PRs after disqualifying pushes, and withdraws human PRs', async () => {
+  const autoMerge = require('../.github/scripts/auto-merge-pr.cjs');
+  const runCase = async ({ login = 'omarchy-pkgs-sync[bot]', ref = 'auto/sync-upstream-foo', baseRef = 'master', files, labels = [], failCompare = false }) => {
+    const outputs = {};
+    let permCalls = 0;
+    const pr = {
+      number: 42, state: 'open', draft: false, labels, user: { login },
+      head: { ref, sha: sha('a'), repo: { full_name: 'omacom/omarchy-pkgs' } },
+      base: { ref: baseRef, sha: sha('b'), repo: { default_branch: 'master' } },
+      changed_files: files.length,
+    };
+    const github = { rest: {
+      pulls: { get: async () => ({ data: pr }) },
+      repos: {
+        getCollaboratorPermissionLevel: async () => { permCalls++; return { data: { permission: 'write' } }; },
+        compareCommitsWithBasehead: async () => {
+          if (failCompare) throw Object.assign(new Error('503'), { status: 503 });
+          return { data: { files } };
+        },
+      },
+    } };
+    const context = { repo: { owner: 'omacom', repo: 'omarchy-pkgs' }, payload: {} };
+    const core = { info() {}, setOutput: (k, v) => { outputs[k] = v; } };
+    await autoMerge({ github, context, core, number: 42 });
+    return { outputs, permCalls };
+  };
+
   const pkgOnly = [{ filename: 'pkgbuilds/foo/PKGBUILD', status: 'modified' }];
+  const withBin = [...pkgOnly, { filename: 'bin/publish-artifact', status: 'modified' }];
+  const withWorkflow = [...pkgOnly, { filename: '.github/workflows/publish.yml', status: 'modified' }];
+
+  const botOk = await runCase({ files: pkgOnly });
+  assert.equal(botOk.outputs.enable, 'true');
+  assert.equal(botOk.outputs.withdraw, 'false');
+  assert.equal(botOk.outputs.method, 'merge');
+  assert.equal(botOk.permCalls, 0);
+
+  // A collaborator pushing a tooling or workflow change onto an armed bot PR disarms it.
+  for (const [label, opts] of [
+    ['bin/ push', { files: withBin }],
+    ['workflow push', { files: withWorkflow }],
+    ['base edited to rc', { files: pkgOnly, baseRef: 'rc' }],
+  ]) {
+    const res = await runCase(opts);
+    assert.equal(res.outputs.enable, 'false', label);
+    assert.equal(res.outputs.withdraw, 'true', label);
+    assert.equal(res.permCalls, 0, label);
+  }
+
+  // Human, collaborator, and vouched PRs (even with build-approved) never arm and withdraw any existing auto-merge.
+  for (const [label, opts] of [
+    ['human PR', { login: 'wes', ref: 'pkg-update', files: pkgOnly, failCompare: true }],
+    ['build-approved human PR', { login: 'wes', ref: 'pkg-update', files: pkgOnly, labels: [{ name: 'build-approved' }], failCompare: true }],
+  ]) {
+    const res = await runCase(opts);
+    assert.equal(res.outputs.enable, 'false', label);
+    assert.equal(res.outputs.withdraw, 'true', label);
+    assert.equal(res.permCalls, 0, label);
+  }
+
+  // planArms refuses non-bot PRs without calling the collaborator permission API.
   const humanPr = {
     number: 77, state: 'open', draft: false, merged_at: null, labels: [{ name: 'build-approved' }], user: { login: 'wes' },
     head: { ref: 'auto/sync-upstream-x', sha: sha('7'), repo: { full_name: 'omacom/omarchy-pkgs', owner: { login: 'omacom' } } },
     base: { ref: 'master', sha: sha('b'), repo: { default_branch: 'master' } },
     changed_files: 1, files: pkgOnly,
   };
-  let permCalls = 0;
+  let planPermCalls = 0;
   const { github } = fakeGitHub({ 77: humanPr });
-  github.rest.repos.getCollaboratorPermissionLevel = async () => { permCalls++; return { data: { permission: 'write' } }; };
+  github.rest.repos.getCollaboratorPermissionLevel = async () => { planPermCalls++; return { data: { permission: 'write' } }; };
   const context = { repo: { owner: 'omacom', repo: 'omarchy-pkgs' } };
   const plan = await planArms({ github, context, core: { info() {} }, groups: [{ branch: 'auto/sync-upstream-x' }] });
   assert.equal(plan.length, 1);
   assert.equal(plan[0].outcome, 'refused');
   assert.match(plan[0].reason, /author not eligible for auto-merge \(non-bot\)/);
-  assert.equal(permCalls, 0);
+  assert.equal(planPermCalls, 0);
+});
+
+test('a PR number is taken only as a person types it', () => {
+  assert.equal(prNumber('3562'), 3562);
+  assert.equal(prNumber(3562), 3562);
+  for (const bad of ['1e2', '0x10', '07', ' 7', '7 ', '', undefined, '-1', '1.0', 'auto/sync-upstream-a']) {
+    assert.throws(() => prNumber(bad), /not a PR number/, String(bad));
+  }
 });
 
 // A fake GitHub for planArms: PRs by number, found by owner:branch and base.

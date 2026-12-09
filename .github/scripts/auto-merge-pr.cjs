@@ -1,8 +1,9 @@
 // PR author trust (for build-pr.yml and approve-pr.yml) and auto-merge
-// eligibility for automated bot PRs (for package-prs.yml's arm job).
+// eligibility for automated bot PRs (for auto-merge-pr.yml and
+// package-prs.yml's arm job).
 //
 // Only bot PRs opened into the default branch qualify for auto-merge; human
-// and vouched PRs are always merged (or armed) by a maintainer. Limits on top:
+// and vouched PRs are always merged by a maintainer. Limits on top:
 //
 // - Only PRs into the default branch. Another branch, such as rc, has no
 //   required checks, so an armed PR into it would merge at once, unbuilt.
@@ -28,7 +29,8 @@
 //
 // Author trust for PR builds follows the vouch action's rule (mitchellh/vouch
 // v1.5.0, gh-check-user and check-user), read here from GitHub and the default
-// branch's .github/VOUCHED.td.
+// branch's .github/VOUCHED.td. The vouch action installs an unpinned Nushell,
+// which must not run next to credentialed workflows.
 const PACKAGES = 'pkgbuilds/';
 const TESTS = 'tests/';
 const OWNERS = 'release/owners.json';
@@ -101,6 +103,17 @@ function decide({ pr, files, vouchStatus, repository, owners }) {
     reason: `${vouchStatus} author, package changes only` };
 }
 
+// Whether to take back auto-merge an earlier event turned on. GitHub keeps
+// auto-merge through later pushes by anyone with write access, so a bot PR
+// that qualified and then received a change outside packages, an EFI recipe
+// edit, a change to the approved list of release/owners.json, or a base branch
+// change would still merge by itself unless disarmed. Since only bot PRs
+// qualify (determined directly from pr.user.login without a collaborator API
+// lookup), any PR that does not qualify withdraws auto-merge.
+function withdraw(decision) {
+  return !decision.enable;
+}
+
 // A VOUCHED.td entry for login: 'vouched', 'denounced' or 'unknown'. Lines
 // are "github:user" or "-github:user reason"; a bare "user" counts for every
 // platform. The first entry for the user decides, ignoring case.
@@ -151,20 +164,29 @@ async function authorStatus({ github, context, login, vouched, wait = sleep }) {
   }
 }
 
-// The decision for one automated PR as it is now.
+// A PR number exactly as a person types it: 1e2 or 0x10 would read as one
+// PR here and as a branch name in gh.
+function prNumber(value) {
+  const text = String(value ?? '');
+  if (!/^[1-9][0-9]{0,9}$/.test(text)) throw new Error(`not a PR number: ${JSON.stringify(text)}`);
+  return Number(text);
+}
+
+// The decision for one PR as it is now, and whether to take back auto-merge.
 const COMPARE_LIMIT = 300;
 async function evaluate({ github, context, pr }) {
   const vouchStatus = String(pr.user?.login || '').endsWith('[bot]') ? 'bot' : 'non-bot';
   const repository = `${context.repo.owner}/${context.repo.repo}`;
   if (vouchStatus !== 'bot') {
-    return { decision: decide({ pr, files: [], vouchStatus, repository }), vouchStatus };
+    const decision = decide({ pr, files: [], vouchStatus, repository });
+    return { decision, vouchStatus, withdraw: withdraw(decision) };
   }
   const { data: diff } = await github.rest.repos.compareCommitsWithBasehead({
     ...context.repo, basehead: `${pr.base.ref}...${pr.head.sha}`,
   });
   const files = diff.files || [];
   if (files.length >= COMPARE_LIMIT) {
-    return { vouchStatus,
+    return { vouchStatus, withdraw: true,
       decision: { enable: false, reason: `PR changes ${files.length} or more files, more than can be read` } };
   }
   // release/owners.json at the base and the head, for its approvals.
@@ -175,16 +197,31 @@ async function evaluate({ github, context, pr }) {
     owners = { base: await read(pr.base.sha), head: await read(pr.head.sha) };
   }
   const decision = decide({ pr, files, vouchStatus, repository, owners });
-  return { decision, vouchStatus };
+  return { decision, vouchStatus, withdraw: withdraw(decision) };
 }
 
-// package-prs.yml's arm job: what to do with each sync group's PR. The PR is
-// looked up by this repository's branch into the default branch, newest
-// first, so a fork's branch of the same name is never seen. Returns one entry
-// per group that has a PR: action "enable" with the head that was judged, or
-// an outcome already known. The open PR comes first; only without one does
-// the newest closed PR say whether the branch already merged. A lookup that
-// fails costs only its own group.
+// auto-merge-pr.yml: decide for the event's PR.
+module.exports = async function autoMerge({ github, context, core, number }) {
+  const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: prNumber(number) });
+  const { decision, vouchStatus, withdraw: takeBack } = await evaluate({ github, context, pr });
+  core.info(`#${pr.number}: ${decision.enable ? 'auto-merge' : 'leave for a maintainer'} (${vouchStatus}: ${decision.reason})`);
+  core.setOutput('number', String(pr.number));
+  core.setOutput('enable', String(decision.enable));
+  core.setOutput('withdraw', String(takeBack));
+  core.setOutput('head_sha', pr.head.sha);
+  core.setOutput('base', pr.base.ref);
+  core.setOutput('method', decision.method || 'squash');
+  return decision;
+};
+
+// package-prs.yml's arm job: what to do with each sync group's PR, by the
+// same rule. The PR is looked up by this repository's branch into the
+// default branch, newest first, so a fork's branch of the same name is
+// never seen. Returns one entry per group that has a PR: action "enable"
+// with the head that was judged, or an outcome already known.
+// The open PR comes first; only without one does the newest closed PR say
+// whether the branch already merged. A lookup that fails costs only its
+// own group.
 async function planArms({ github, context, core, groups }) {
   const { data: repo } = await github.rest.repos.get(context.repo);
   const base = repo.default_branch;
@@ -223,4 +260,9 @@ async function planArms({ github, context, core, groups }) {
   return plan;
 }
 
-module.exports = { decide, vouchedStatus, authorStatus, planArms };
+module.exports.decide = decide;
+module.exports.withdraw = withdraw;
+module.exports.vouchedStatus = vouchedStatus;
+module.exports.authorStatus = authorStatus;
+module.exports.prNumber = prNumber;
+module.exports.planArms = planArms;

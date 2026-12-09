@@ -49,7 +49,7 @@ TOKENS = ("UPSTREAM_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN")
 AUTO_MERGE = ("Auto-merges once `result`, `self-tests` and `build-isolation` pass. "
               "A failing build leaves it open for a maintainer without holding back any other package.")
 REVIEW = ("Opened as a draft: a package in it is marked `review`. "
-          "A maintainer reviews it, marks it ready, and merges it once green.")
+          "A maintainer reads it and marks it ready, and it lands once green.")
 DUMP = watch.DUMP
 
 

@@ -3,8 +3,8 @@
 #
 # Run by package-prs.yml for a reviewed group (a package with "review": true)
 # after the group's changes are applied to the working tree, before anything
-# is pushed to BRANCH. An open PR there that a maintainer already marked ready,
-# or armed auto-merge on by hand, must not take a new update unreviewed: turn it
+# is pushed to BRANCH. An open PR there that the owner already marked ready, or
+# that auto-merge-pr.yml armed, must not take a new update unreviewed: turn it
 # back into a draft, disable auto-merge, and read both back. Exits non-zero,
 # so nothing is pushed, if either still holds.
 #
