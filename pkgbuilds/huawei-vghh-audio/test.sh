@@ -137,5 +137,7 @@ link="$pkgdir/usr/lib/systemd/user/wireplumber.service.wants/huawei-vghh-speaker
 [[ -f $pkgdir/usr/share/doc/huawei-vghh-audio/README.md ]] || fail "the package README is installed"
 [[ -f $pkgdir/usr/share/licenses/huawei-vghh-audio/LICENSE ]] || fail "the licence is installed"
 grep -q '^## Retirement' "$package_dir/README.package.md" || fail "the README says when each part can go"
+grep -q 'HDMI / DisplayPort 1' "$package_dir/README.package.md" ||
+  fail "the README says where sound goes when no tuning runs"
 
 echo "ok - huawei-vghh-audio"

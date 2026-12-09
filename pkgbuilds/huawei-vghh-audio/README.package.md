@@ -79,6 +79,13 @@ not use)", whenever the tuning is not running:
 - while EasyEffects is active
 - if the tuning service fails
 
+In those states the default output is **not** the speakers. The raw output
+ranks lowest on purpose, and in Pro Audio mode the three HDMI / DisplayPort
+outputs exist even with nothing plugged in. So sound goes to
+"HDMI / DisplayPort 1" and the laptop is silent. That is the intended, safe failure:
+the speakers never get unfiltered full-range sound unless someone picks "Raw
+speakers" deliberately. To get sound back, run `omarchy audio tuning on`.
+
 ## Safety
 
 Linux has no speaker protection for this laptop like the Windows driver has.
