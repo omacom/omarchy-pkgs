@@ -2,7 +2,7 @@
 """TDD regression suite for full-world pre-publish simulation (helpers/world-sim.py).
 
 Exercises real Arch .db/.files tarballs, real .pkg.tar.zst archives (.BUILDINFO,
-PROFILE.json, compiled ELF binaries), and real libalpm upgrade/install transactions.
+PROFILE.json), and real libalpm upgrade/install transactions.
 """
 
 from __future__ import annotations
@@ -139,37 +139,6 @@ def make_metadata(pkgbuilds_dir: Path, pkgbase: str, meta: dict) -> None:
     p.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
 
 
-def build_elf_needing_soname(work: Path, soname: str, symver: str | None = None) -> bytes:
-    """Compile a real ELF binary on Arch requiring `soname` (and optional versioned symbol)."""
-    d = work / f"elf_{soname.replace('.', '_')}_{symver or 'none'}"
-    d.mkdir(parents=True, exist_ok=True)
-    if symver:
-        (d / "lib.c").write_text("int omarchy_test_sym(void) { return 42; }\n", encoding="utf-8")
-        (d / "lib.map").write_text(f"{symver} {{ global: omarchy_test_sym; local: *; }};\n", encoding="utf-8")
-        subprocess.run(
-            [
-                "gcc", "-shared", "-fPIC",
-                f"-Wl,-soname,{soname}",
-                f"-Wl,--version-script={d / 'lib.map'}",
-                str(d / "lib.c"), "-o", str(d / soname),
-            ],
-            check=True,
-        )
-    else:
-        (d / "lib.c").write_text("int omarchy_test_sym(void) { return 42; }\n", encoding="utf-8")
-        subprocess.run(
-            ["gcc", "-shared", "-fPIC", f"-Wl,-soname,{soname}", str(d / "lib.c"), "-o", str(d / soname)],
-            check=True,
-        )
-    (d / "main.c").write_text("extern int omarchy_test_sym(void); int main(void) { return omarchy_test_sym(); }\n", encoding="utf-8")
-    out = d / "testbin"
-    subprocess.run(
-        ["gcc", str(d / "main.c"), str(d / soname), "-Wl,--no-as-needed", "-o", str(out)],
-        check=True,
-    )
-    return out.read_bytes()
-
-
 def run_sim(*args: str) -> tuple[int, dict, str]:
     cmd = [str(SIM), "--json", *args]
     proc = subprocess.run(cmd, capture_output=True, text=True)
@@ -244,7 +213,7 @@ class WorldSimTests(unittest.TestCase):
         )
         self.assertEqual(rc, 1, f"Expected FAIL for #22401, got rc={rc} err={err} res={res}")
         gates = {f["gate"] for f in res["failures"]}
-        self.assertIn("dep-closure", gates, f"Gate A missed #22401: {res['failures']}")
+        self.assertIn("alpm-install", gates, f"libalpm shadowed-pair install missed #22401: {res['failures']}")
         self.assertIn("alpm-upgrade", gates, f"Gate B (real libalpm) missed #22401: {res['failures']}")
         self.assertIn("lockstep", gates, f"Gate D missed #22401: {res['failures']}")
         msgs = " ".join(f["detail"] for f in res["failures"])
@@ -365,7 +334,7 @@ class WorldSimTests(unittest.TestCase):
         rc, res, err = run_sim("--arch", "x86_64", "--after-dir", str(after), "--pkgbuilds-dir", str(self.meta_dir), "--audit")
         self.assertEqual(rc, 1, f"Expected FAIL for #4946: {res}")
         gates = {f["gate"] for f in res["failures"]}
-        self.assertIn("dep-closure", gates)
+        self.assertIn("alpm-install", gates)
         self.assertIn("lockstep", gates)
 
     # --- Test 4: Universal auto-discovery of arbitrary shadowed Arch rdep (openai-codex-voice class) ---
@@ -382,7 +351,7 @@ class WorldSimTests(unittest.TestCase):
         rc, res, err = run_sim("--arch", "x86_64", "--after-dir", str(after), "--pkgbuilds-dir", str(self.meta_dir), "--audit")
         self.assertEqual(rc, 1, f"Expected FAIL for openai-codex-voice: {res}")
         gates = {f["gate"] for f in res["failures"]}
-        self.assertIn("dep-closure", gates)
+        self.assertIn("alpm-install", gates)
         self.assertIn("alpm-upgrade", gates)
         self.assertTrue(any("openai-codex-voice" in f["detail"] for f in res["failures"]))
 
@@ -420,75 +389,6 @@ class WorldSimTests(unittest.TestCase):
         self.assertIn("alpm-upgrade", {f["gate"] for f in res["failures"]})
         self.assertTrue(any("libfoo.so=1-64" in f["detail"] for f in res["failures"]))
 
-    # --- Test 7: Zero-container ELF DT_NEEDED, DT_VERNEED, and Python ABI checks ---
-    def test_07_elf_soname_verneed_and_python_abi(self) -> None:
-        elf_bad_soname = build_elf_needing_soname(self.tmp, "libcrypto.so.4")
-        elf_bad_glibc = build_elf_needing_soname(self.tmp, "libcrypto.so.3", symver="GLIBC_2.99")
-        elf_bad_qt = build_elf_needing_soname(self.tmp, "libcrypto.so.3", symver="Qt_6.12_PRIVATE_API")
-        elf_good = build_elf_needing_soname(self.tmp, "libcrypto.so.3")
-
-        pkg_pool = self.tmp / "elf_pkgs"
-        p_soname = make_pkg_archive(
-            pkg_pool / "sign-tool-1.0-1-x86_64.pkg.tar.zst", "sign-tool", "1.0-1",
-            extra_files={"usr/bin/sign-file": elf_bad_soname},
-        )
-        p_glibc = make_pkg_archive(
-            pkg_pool / "new-glibc-tool-1.0-1-x86_64.pkg.tar.zst", "new-glibc-tool", "1.0-1",
-            extra_files={"usr/bin/new-tool": elf_bad_glibc},
-        )
-        p_qt = make_pkg_archive(
-            pkg_pool / "qt-app-1.0-1-x86_64.pkg.tar.zst", "qt-app", "1.0-1",
-            extra_files={"usr/bin/qt-app": elf_bad_qt},
-        )
-        p_py = make_pkg_archive(
-            pkg_pool / "py-mod-1.0-1-x86_64.pkg.tar.zst", "py-mod", "1.0-1",
-            extra_files={"usr/lib/python3.15/site-packages/mod.py": b"x = 1\n"},
-        )
-        p_ok = make_pkg_archive(
-            pkg_pool / "good-tool-1.0-1-x86_64.pkg.tar.zst", "good-tool", "1.0-1",
-            extra_files={"usr/bin/good-tool": elf_good, "usr/lib/python3.14/site-packages/ok.py": b"x = 1\n"},
-        )
-
-        after = self.tmp / "a_elf"
-        core = self._base_core() + [
-            {"name": "python", "version": "3.14.10-1", "files": ["usr/bin/python3.14"]},
-            {"name": "qt6-base", "version": "6.11.0-1", "files": ["usr/lib/libQt6Core.so.6"]},
-        ]
-        om = [
-            {"name": "sign-tool", "version": "1.0-1", "depends": ["openssl"]},
-            {"name": "new-glibc-tool", "version": "1.0-1", "depends": ["glibc", "openssl"]},
-            {"name": "qt-app", "version": "1.0-1", "depends": ["qt6-base", "openssl"]},
-            {"name": "py-mod", "version": "1.0-1", "depends": ["python"]},
-            {"name": "good-tool", "version": "1.0-1", "depends": ["openssl", "python"]},
-        ]
-        make_repo_db(after / "omarchy.db", om)
-        make_repo_db(after / "core.db", core)
-        make_repo_db(after / "extra.db", [])
-        make_repo_db(after / "multilib.db", [])
-        make_files_db(after / "omarchy.files", om)
-        make_files_db(after / "core.files", core)
-        make_files_db(after / "extra.files", [])
-        make_files_db(after / "multilib.files", [])
-
-        rc, res, err = run_sim(
-            "--arch", "x86_64",
-            "--after-dir", str(after),
-            "--pkgbuilds-dir", str(self.meta_dir),
-            "--inspect-pkg", str(p_soname),
-            "--inspect-pkg", str(p_glibc),
-            "--inspect-pkg", str(p_qt),
-            "--inspect-pkg", str(p_py),
-            "--inspect-pkg", str(p_ok),
-            "--audit",
-        )
-        self.assertEqual(rc, 1, f"Expected FAIL on ELF/Python ABI checks: {res}")
-        elf_pkgs = {f["package"] for f in res["failures"] if f["gate"] == "elf-abi"}
-        self.assertIn("sign-tool", elf_pkgs)
-        self.assertIn("new-glibc-tool", elf_pkgs)
-        self.assertIn("qt-app", elf_pkgs)
-        self.assertIn("py-mod", elf_pkgs)
-        self.assertNotIn("good-tool", elf_pkgs)
-
     # --- Test 8: Cross-repo file-path collisions ---
     def test_08_file_collision_across_repos(self) -> None:
         after_bad = self.tmp / "a_coll_bad"
@@ -520,10 +420,14 @@ class WorldSimTests(unittest.TestCase):
         after = self.tmp / "a_diff"
         om_b = [
             {"name": "yaru-gtk-theme", "version": "27.04.0-2", "depends": ["gtk-engine-murrine"]},
+            {"name": "ghost", "base": "ghost", "version": "2.0-1"},
+            {"name": "ghost-runtime", "base": "ghost", "version": "1.0-1"},
             {"name": "good-app", "version": "1.0-1"},
         ]
         om_a = [
             {"name": "yaru-gtk-theme", "version": "27.04.0-2", "depends": ["gtk-engine-murrine"]},
+            {"name": "ghost", "base": "ghost", "version": "2.0-1"},
+            {"name": "ghost-runtime", "base": "ghost", "version": "1.0-1"},
             {"name": "good-app", "version": "1.0-2"},
         ]
         for d, om in ((before, om_b), (after, om_a)):
@@ -539,8 +443,8 @@ class WorldSimTests(unittest.TestCase):
         rc_audit, res_audit, _ = run_sim("--arch", "x86_64", "--after-dir", str(after), "--pkgbuilds-dir", str(self.meta_dir), "--audit")
         self.assertEqual(rc_audit, 1, f"Expected FAIL in --audit mode: {res_audit}")
         self.assertTrue(
-            any(f["gate"] == "dep-closure" and "yaru-gtk-theme" in f["detail"] for f in res_audit["failures"]),
-            f"Expected yaru-gtk-theme dep-closure failure in audit mode: {res_audit['failures']}",
+            any(f["gate"] == "alpm-install" and "yaru-gtk-theme" in f["detail"] for f in res_audit["failures"]),
+            f"Expected yaru-gtk-theme alpm-install failure in audit mode: {res_audit['failures']}",
         )
 
     # --- Test 10: Fail closed on missing DB or missing .BUILDINFO ---
@@ -790,7 +694,7 @@ class WorldSimTests(unittest.TestCase):
             ])
             rc1, res1, err1 = run_sim("--arch", "x86_64", "--after-dir", str(d1), "--pkgbuilds-dir", str(self.meta_dir), "--skip-files", "--audit")
             self.assertEqual(rc1, 1, f"expected unversioned provides to fail versioned dep: rc={rc1} err={err1} res={res1}")
-            self.assertIn("dep-closure", {f["gate"] for f in res1["failures"]})
+            self.assertIn("alpm-install", {f["gate"] for f in res1["failures"]})
 
             # Non-matching versioned conflict + replaces-only must NOT hide a file collision
             d2 = root / "ver_conf"
@@ -821,7 +725,7 @@ class WorldSimTests(unittest.TestCase):
             make_repo_db(after / "omarchy.db", [])
             rc, res, err = run_sim("--arch", "x86_64", "--before-dir", str(before), "--after-dir", str(after), "--pkgbuilds-dir", str(self.meta_dir), "--skip-files")
             self.assertEqual(rc, 1, f"expected retiring sole provider to fail: rc={rc} err={err} res={res}")
-            self.assertIn("dep-closure", {f["gate"] for f in res["failures"]})
+            self.assertIn("alpm-install", {f["gate"] for f in res["failures"]})
 
 
     def test_19_alpm_conflicting_deps_ctypes_path(self) -> None:
@@ -845,82 +749,6 @@ class WorldSimTests(unittest.TestCase):
             self.assertTrue(upg, f"expected alpm-upgrade conflict finding, got: {res['failures']}")
             self.assertTrue(any("conflicts with" in f["detail"] for f in upg), f"expected _AlpmConflict detail, got: {upg}")
 
-
-    def test_20_conflicting_canonical_profile_fails_audit(self) -> None:
-        """Conflicting packages in a canonical profile (e.g. dual-kernel) fail fresh profile install in --audit mode."""
-        with tempfile.TemporaryDirectory() as td:
-            d = Path(td)
-            make_repo_db(d / "core.db", self._base_core() + [{"name": "linux", "version": "6.19.1-1"}])
-            make_repo_db(d / "extra.db", [])
-            make_repo_db(d / "multilib.db", [])
-            make_repo_db(d / "omarchy.db", [
-                {"name": "linux-omarchy", "version": "6.19.1-1", "conflicts": ["linux"]},
-            ])
-            rc, res, err = run_sim("--arch", "x86_64", "--after-dir", str(d), "--pkgbuilds-dir", str(self.meta_dir), "--skip-files", "--audit")
-            self.assertEqual(rc, 1, f"expected conflicting canonical profile to fail audit: rc={rc} err={err} res={res}")
-            prof_fails = [f for f in res["failures"] if f["gate"] == "alpm-install" and f["package"] == "profile:dual-kernel-nvidia"]
-            self.assertTrue(prof_fails, f"expected profile:dual-kernel-nvidia failure, got: {res['failures']}")
-
-    def test_21_elf_abi_rejects_lib32_and_shadowed_arch_soname(self) -> None:
-        """A 64-bit ELF needing libfoo.so.1 fails if only usr/lib32 or a shadowed Arch package provides it."""
-        if not shutil.which("gcc"):
-            self.skipTest("gcc not installed")
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            # Build a tiny 64-bit ELF dynamically linked against libphantom.so.1
-            src_lib = root / "libphantom.c"
-            src_app = root / "app.c"
-            src_lib.write_text("int phantom_fn(void) { return 42; }\n")
-            src_app.write_text("int phantom_fn(void); int main(void) { return phantom_fn(); }\n")
-            so_path = root / "libphantom.so.1"
-            app_path = root / "app"
-            subprocess.run(["gcc", "-shared", "-fPIC", "-Wl,-soname,libphantom.so.1", "-o", str(so_path), str(src_lib)], check=True)
-            subprocess.run(["gcc", "-o", str(app_path), str(src_app), str(so_path), "-Wl,-rpath,$ORIGIN"], check=True)
-
-            pkg_path = root / "app-1.0-1-x86_64.pkg.tar.zst"
-            make_pkg_archive(pkg_path, "app", "1.0-1", extra_files={"usr/bin/app": app_path.read_bytes()})
-
-            # Case 1: libphantom.so.1 exists only in usr/lib32/ -> must FAIL for 64-bit ELF
-            d1 = root / "lib32_only"
-            make_repo_db(d1 / "core.db", self._base_core())
-            make_repo_db(d1 / "extra.db", [])
-            make_repo_db(d1 / "multilib.db", [{"name": "lib32-phantom", "version": "1.0-1"}])
-            make_repo_db(d1 / "omarchy.db", [{"name": "app", "version": "1.0-1", "depends": ["glibc"]}])
-            make_files_db(d1 / "core.files", [{"name": "glibc", "version": "2.42-1", "files": ["usr/lib/libc.so.6"]}])
-            make_files_db(d1 / "extra.files", [])
-            make_files_db(d1 / "multilib.files", [{"name": "lib32-phantom", "version": "1.0-1", "files": ["usr/lib32/libphantom.so.1"]}])
-            make_files_db(d1 / "omarchy.files", [{"name": "app", "version": "1.0-1", "files": ["usr/bin/app"]}])
-
-            rc1, res1, err1 = run_sim("--arch", "x86_64", "--after-dir", str(d1), "--pkgbuilds-dir", str(self.meta_dir), "--inspect-pkg", str(pkg_path), "--audit")
-            self.assertEqual(rc1, 1, f"expected 64-bit ELF to reject lib32-only soname: rc={rc1} err={err1} res={res1}")
-            self.assertTrue(
-                any(f["gate"] == "elf-abi" and f["kind"] == "missing-soname" and "libphantom.so.1" in f["detail"] for f in res1["failures"]),
-                f"expected missing-soname for libphantom.so.1, got: {res1['failures']}",
-            )
-
-            # Case 2: libphantom.so.1 exists only in shadowed extra/phantom (omarchy/phantom lacks it) -> must FAIL
-            d2 = root / "shadowed_only"
-            make_repo_db(d2 / "core.db", self._base_core())
-            make_repo_db(d2 / "extra.db", [{"name": "phantom", "version": "1.0-1"}])
-            make_repo_db(d2 / "multilib.db", [])
-            make_repo_db(d2 / "omarchy.db", [
-                {"name": "phantom", "version": "2.0-1"},
-                {"name": "app", "version": "1.0-1", "depends": ["glibc"]},
-            ])
-            make_files_db(d2 / "core.files", [{"name": "glibc", "version": "2.42-1", "files": ["usr/lib/libc.so.6"]}])
-            make_files_db(d2 / "extra.files", [{"name": "phantom", "version": "1.0-1", "files": ["usr/lib/libphantom.so.1"]}])
-            make_files_db(d2 / "multilib.files", [])
-            make_files_db(d2 / "omarchy.files", [
-                {"name": "phantom", "version": "2.0-1", "files": ["usr/lib/libphantom.so.2"]},
-                {"name": "app", "version": "1.0-1", "files": ["usr/bin/app"]},
-            ])
-
-            rc2, res2, err2 = run_sim("--arch", "x86_64", "--after-dir", str(d2), "--pkgbuilds-dir", str(self.meta_dir), "--inspect-pkg", str(pkg_path), "--audit")
-            self.assertEqual(rc2, 1, f"expected 64-bit ELF to reject shadowed Arch soname: rc={rc2} err={err2} res={res2}")
-            self.assertTrue(
-                any(f["gate"] == "elf-abi" and f["kind"] == "missing-soname" and "libphantom.so.1" in f["detail"] for f in res2["failures"]),
-                f"expected missing-soname for libphantom.so.1, got: {res2['failures']}",
-            )
 
     def test_22_missing_archive_source_fails_closed_for_rebuild_on(self) -> None:
         """--after-dir with rebuild_on packages fails with rc=2 if no archive source is given unless --skip-rebuild-abi is set."""

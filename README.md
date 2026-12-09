@@ -396,10 +396,11 @@ with who ran it.
 
 `bin/simulate-world` simulates an entire channel (`[omarchy]` plus Arch
 `core`/`extra`/`multilib` or `alarm`) in Python via `libalpm` before a publish,
-promotion, or retirement. It checks dependency closure, real `libalpm` install
-and `-Syu` upgrade transactions, `rebuild_on` `.BUILDINFO`/`PROFILE.json` ABI
-parity, lockstep groups, split-package version coherence, forward-only `vercmp`
-ordering, cross-repo `*.files` collisions, and dropped public SONAMEs.
+promotion, or retirement. It runs real `libalpm` install and `-Syu` upgrade
+transactions (including shadowed Arch reverse dependents), `rebuild_on`
+`.BUILDINFO`/`PROFILE.json` ABI parity checks, lockstep and split-package
+version coherence, forward-only `vercmp` checks, dropped public SONAMEs, and
+cross-repo `*.files` collisions.
 
 ### Check that a version is live
 
