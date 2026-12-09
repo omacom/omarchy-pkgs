@@ -7,6 +7,13 @@ extractor="$package_dir/qcom-firmware-extract"
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 
+# Never inspect or mount the contributor's real disks. Later fixtures replace
+# these exported stubs with synthetic listings and directory-backed mounts.
+lsblk() { return 0; }
+mount() { echo "unexpected non-fixture mount" >&2; return 1; }
+umount() { echo "unexpected non-fixture unmount" >&2; return 1; }
+export -f lsblk mount umount
+
 # macOS' install(1) gives -D a different meaning. Prefer GNU coreutils when
 # this focused test runs on a contributor's Mac; Arch uses GNU install already.
 test_bin="$scratch/bin"
@@ -27,7 +34,7 @@ export QCOM_FW_KERNEL_CONFIG="$scratch/config.gz"
 set_kernel_config() { printf '%s\n' "$@" | gzip >"$QCOM_FW_KERNEL_CONFIG"; }
 set_kernel_config CONFIG_FW_LOADER_COMPRESS_ZSTD=y CONFIG_FW_LOADER_COMPRESS_XZ=y
 
-mkdir -p "$node" "$firmware_root/$firmware_path" \
+mkdir -p "$scratch/root/run" "$node" "$firmware_root/$firmware_path" \
   "$driver_store/wrong" "$driver_store/matching"
 printf '%s\0%s\0' \
   "$firmware_path/qccdsp8380.mbn" \
@@ -214,13 +221,13 @@ printf 'windows-dtb' >"$windows_store/adsp_dtbs.elf"
 
 # For a subshell: NTFS partitions holding fake Windows trees $1/<device name>,
 # by default one internal partition, or those that $TEST_PARTITIONS lists as
-# "PATH|FSTYPE|TRAN|RM|HOTPLUG" lines, where a field may be empty. lsblk prints
-# the requested columns as raw output does, an empty one as an empty string.
-# The disk listing and each mount are recorded in $2.
+# "PATH|FSTYPE|TRAN|RM|HOTPLUG[|PARTLABEL]" lines, where a field may be empty.
+# lsblk prints the requested columns as raw output does, an empty one as an
+# empty string. The disk listing and each mount are recorded in $2.
 # shellcheck disable=SC2329 # The stubs are exported to the extractor.
 stub_windows_partition() {
   lsblk() {
-    local arg previous="" path fstype tran rm hotplug column row
+    local arg previous="" path fstype tran rm hotplug partlabel column row
     local -a columns=()
     printf 'lsblk\n' >>"$TEST_SCAN_LOG"
     [[ -z ${TEST_NO_WINDOWS-} ]] || return 0
@@ -228,7 +235,8 @@ stub_windows_partition() {
       if [[ $previous == -*o ]]; then IFS=, read -ra columns <<<"$arg"; fi
       previous=$arg
     done
-    while IFS='|' read -r path fstype tran rm hotplug; do
+    while IFS='|' read -r path fstype tran rm hotplug partlabel; do
+      if [[ $* == *-srpno* && ${*: -1} != "$path" ]]; then continue; fi
       row=""
       for column in "${columns[@]}"; do
         case $column in
@@ -237,9 +245,13 @@ stub_windows_partition() {
           TRAN) row+=" $tran" ;;
           RM) row+=" $rm" ;;
           HOTPLUG) row+=" $hotplug" ;;
+          PARTLABEL) row+=" $partlabel" ;;
         esac
       done
       printf '%s\n' "${row# }"
+      if [[ $* == *-srpno* && ${TEST_USB_PARENT:-} == "$path" ]]; then
+        printf '0 0 usb\n'
+      fi
     done <<<"${TEST_PARTITIONS:-/dev/nvme0n1p3|ntfs|nvme|0|0}"
   }
   mount() {
@@ -774,7 +786,7 @@ printf '%s 0 test\n%s 0 test\n' "$cdsp" "$cdsp_dtb" >"$cdsp_stage/manifest"
     bash "$extractor" --retire --no-rebuild >/dev/null 2>"$rd/err"
   [[ $(<"$rd/fw/updates/$path/qcadsp8380.mbn") == windows-qcadsp8380.mbn ]]
   [[ $(<"$rd/fw/updates/$path/adsp_dtbs.elf") == windows-adsp_dtbs.elf ]]
-  grep -Fq "the packaged firmware differs from the copy extracted from Windows" "$rd/err"
+  grep -Fq "the packaged firmware differs from the extracted copy" "$rd/err"
   grep -Fq "$path/adsp_dtbs.elf" "$rd/root/var/lib/omarchy/qcom-firmware/manifest"
 
   # The packaged device-tree image catches up with the Windows content: both go.
@@ -875,4 +887,210 @@ printf '%s 0 test\n%s 0 test\n' "$cdsp" "$cdsp_dtb" >"$cdsp_stage/manifest"
   retire
   grep -Fq "$rs/fw/$p/zap.mbn.xz" "$rs/root/etc/mkinitcpio.conf.d/qcom-firmware.conf"
   echo "ok - --retire keeps a node's copies unless all of them can go, and repairs the zap shader entry without a manifest"
+)
+
+# A Googlebook has no Windows: its DSP images are split (.mdt plus .bNN
+# segments) in image/ on the internal FAT partition labelled modem_a.
+(
+  gb="$scratch/googlebook"
+  p=qcom/x1e80100/google/mica
+  mkdir -p "$gb/dt/remoteproc@0" "$gb/fw" "$gb/disks/nvme0n1p20/image" "$gb/disks/sda5/image" \
+    "$gb/disks/nvme0n1p21/image"
+  printf 'google,mica\0qcom,x1e80100\0' >"$gb/dt/compatible"
+  printf '%s\0%s\0' "$p/adsp.mdt" "$p/adsp_dtb.mdt" >"$gb/dt/remoteproc@0/firmware-name"
+  for f in adsp.mdt adsp.b00 adsp.b01 adsp.b12 adsp_dtb.mdt adsp_dtb.b00 adspua.jsn; do
+    printf 'mica-%s' "$f" >"$gb/disks/nvme0n1p20/image/$f"
+    printf 'stick-%s' "$f" >"$gb/disks/sda5/image/$f"
+  done
+  # FAT keeps the case it was given; the installed names follow the device tree.
+  printf 'mica-ADSP_DTB.B01' >"$gb/disks/nvme0n1p20/image/ADSP_DTB.B01"
+  # A partition with another label is not read, whatever it holds.
+  printf 'other' >"$gb/disks/nvme0n1p21/image/adsp.mdt"
+  stub_windows_partition "$gb/disks" "$gb/scan.log"
+  partitions=$'/dev/sda5|vfat|usb|1|1|modem_a\n/dev/nvme0n1p20|vfat|nvme|0|0|modem_a\n/dev/nvme0n1p21|vfat|nvme|0|0|modem_b'
+  run_gb() {
+    TEST_PARTITIONS="$partitions" \
+      QCOM_FW_DT_ROOT="$gb/dt" \
+      QCOM_FW_FIRMWARE_ROOT="$gb/fw" \
+      QCOM_FW_ROOT="$gb/root" \
+      QCOM_FW_TEST_EUID=0 \
+      PATH="$test_bin:$PATH" \
+      bash "$extractor" "$@"
+  }
+  mkdir -p "$gb/root/run"
+  expected=(adsp.mdt adsp.b00 adsp.b01 adsp.b12 adsp_dtb.mdt adsp_dtb.b00 adsp_dtb.b01)
+  same_set() {
+    local dir=$1 f
+    for f in "${expected[@]}"; do
+      [[ $(<"$dir/$p/$f") == "mica-${f/adsp_dtb.b01/ADSP_DTB.B01}" ]] || {
+        echo "not ok - $dir/$p/$f is not the internal disk's copy" >&2
+        exit 1
+      }
+    done
+    [[ ! -e $dir/$p/adspua.jsn ]]
+  }
+
+  # No qualified compatible: do not read a modem partition just for its label.
+  printf 'qcom,other-board\0' >"$gb/dt/compatible"
+  run_gb --stage "$gb/not-mica" >/dev/null 2>&1
+  ! grep -q '^mount' "$gb/scan.log"
+  printf 'google,mica\0qcom,x1e80100\0' >"$gb/dt/compatible"
+  rm -f "$gb/scan.log"
+  echo "ok - modem partition scanning is gated to Mica"
+
+  # A second internal source is ambiguous, even if one has no useful images.
+  saved_partitions=$partitions
+  partitions+=$'\n/dev/nvme1n1p20|vfat|nvme|0|0|modem_a'
+  run_gb --stage "$gb/ambiguous" >"$gb/ambiguous.log" 2>&1
+  grep -q 'refusing ambiguous firmware sources' "$gb/ambiguous.log"
+  ! grep -q '^mount' "$gb/scan.log"
+  partitions=$saved_partitions
+
+  # A USB-backed partition can have an empty TRAN itself and RM=HOTPLUG=0.
+  partitions=$'/dev/sda5|vfat||0|0|modem_a'
+  TEST_USB_PARENT=/dev/sda5 run_gb --stage "$gb/usb-parent" >/dev/null 2>&1
+  ! grep -q '^mount' "$gb/scan.log"
+  partitions=$saved_partitions
+  rm -f "$gb/scan.log"
+  echo "ok - ambiguous internal sources and USB-backed partitions are never mounted"
+
+  # A Windows USB stick must not bypass the Mica source policy either.
+  partitions=$'/dev/sda5|ntfs|usb|1|1|Windows'
+  run_gb --stage "$gb/ntfs-usb" >/dev/null 2>&1
+  ! grep -q '^mount' "$gb/scan.log"
+  partitions=$saved_partitions
+  rm -f "$gb/scan.log"
+  echo "ok - Mica automatic scans never fall back to Windows partitions"
+
+  # Live session: the stick's modem_a and the other slot are never read.
+  output=$(run_gb --stage "$gb/stage")
+  same_set "$gb/stage"
+  [[ $(grep -c . "$gb/stage/manifest") == "${#expected[@]}" ]]
+  [[ $output == *"not reading the firmware partition on a removable or external disk: /dev/sda5"* ]]
+  if grep -Eqx 'mount /dev/(sda5|nvme0n1p21)' "$gb/scan.log"; then
+    echo "not ok - a stick's or the other slot's firmware partition was mounted" >&2
+    exit 1
+  fi
+  echo "ok - a Googlebook's split DSP images are staged with their segments, from the internal modem_a only"
+
+  # A stale ledger must not hide lost or corrupt staged segments.
+  rm "$gb/stage/$p/adsp.b00"
+  run_gb --stage "$gb/stage" >/dev/null
+  same_set "$gb/stage"
+  printf 'corrupt' >"$gb/stage/$p/adsp.b00"
+  run_gb --stage "$gb/stage" >/dev/null
+  same_set "$gb/stage"
+  echo "ok - staging repairs missing or damaged recorded split segments"
+
+  # The installer's chroot: everything comes from the stage, no disk is read.
+  rm -f "$gb/scan.log"
+  run_gb --install --no-rebuild --stage-dir "$gb/stage" >/dev/null
+  same_set "$gb/fw/updates"
+  [[ ! -e $gb/scan.log ]] || ! grep -q '^mount' "$gb/scan.log"
+  [[ -z $(run_gb --list-missing) ]]
+  manifest="$gb/root/var/lib/omarchy/qcom-firmware/manifest"
+  [[ $(grep -c . "$manifest") == "${#expected[@]}" ]]
+
+  # Neither installing a damaged stage nor rerunning an interrupted install
+  # may report an MDT complete while a recorded segment is absent.
+  rm "$gb/stage/$p/adsp.b00" "$gb/fw/updates/$p/adsp.b00"
+  run_gb --install --no-rebuild --stage-dir "$gb/stage" >/dev/null
+  same_set "$gb/fw/updates"
+  rm "$gb/fw/updates/$p/adsp.b01"
+  [[ $(run_gb --list-missing) == "$p/adsp.mdt" ]]
+  run_gb --install --no-rebuild -d "$gb/disks/nvme0n1p20/image" >/dev/null
+  same_set "$gb/fw/updates"
+  echo "ok - installation repairs recorded split segments and rejects an incomplete stage"
+
+  # An installed system without a stage reads the internal partition itself.
+  rm -rf "$gb/fw/updates" "$gb/root/var"
+  run_gb --install --no-rebuild >/dev/null
+  same_set "$gb/fw/updates"
+  grep -qx 'mount /dev/nvme0n1p20' "$gb/scan.log"
+  echo "ok - --install puts a split image's segments beside it, from the stage or the internal disk"
+
+  # Mica never rebuilds through incidental UEFI tools. A missing or failed
+  # board tool must be visible, and --no-rebuild never invokes it.
+  limine-update() { echo 'unexpected UEFI rebuild' >&2; return 97; }
+  omarchy-boot-rebuild() { echo 'unexpected generic rebuild' >&2; return 98; }
+  export -f limine-update omarchy-boot-rebuild
+  rm "$gb/fw/updates/$p/adsp.mdt"
+  if run_gb --install -d "$gb/disks/nvme0n1p20/image" >"$gb/rebuild.log" 2>&1; then
+    echo 'not ok - missing Mica boot tooling was accepted' >&2; exit 1
+  fi
+  grep -q 'Mica boot tooling is missing' "$gb/rebuild.log"
+  omarchy-googlebook-boot() { printf '%s\n' "$*" >>"$QCOM_FW_ROOT/rebuilds"; return "${TEST_REBUILD_STATUS:-0}"; }
+  export -f omarchy-googlebook-boot
+  rm "$gb/fw/updates/$p/adsp.mdt"
+  run_gb --install -d "$gb/disks/nvme0n1p20/image" >/dev/null
+  [[ $(<"$gb/root/rebuilds") == rebuild ]]
+  rm "$gb/fw/updates/$p/adsp.mdt"
+  if TEST_REBUILD_STATUS=7 run_gb --install -d "$gb/disks/nvme0n1p20/image" >/dev/null 2>&1; then
+    echo 'not ok - failed Mica rebuild was accepted' >&2; exit 1
+  fi
+  rm "$gb/root/rebuilds" "$gb/fw/updates/$p/adsp.mdt"
+  run_gb --install --no-rebuild -d "$gb/disks/nvme0n1p20/image" >/dev/null
+  [[ ! -e $gb/root/rebuilds ]]
+  echo "ok - Mica rebuilds only through its board tool and propagates failures"
+
+  # A hand-edited segment keeps the whole node once packages catch up.
+  mkdir -p "$gb/fw/$p"
+  for f in "${expected[@]}"; do
+    cp "$gb/fw/updates/$p/$f" "$gb/fw/$p/$f"
+  done
+  printf 'edited' >"$gb/fw/updates/$p/adsp.b01"
+  run_gb --retire --no-rebuild >/dev/null 2>&1
+  [[ -f $gb/fw/updates/$p/adsp.mdt && -f $gb/fw/updates/$p/adsp_dtb.b00 ]]
+  # Identical headers alone are insufficient: keep the node if a packaged
+  # segment is missing, different, or cannot be decompressed.
+  printf 'mica-adsp.b01' >"$gb/fw/updates/$p/adsp.b01"
+  for fault in missing different corrupt; do
+    rm -f "$gb/fw/$p/adsp.b01" "$gb/fw/$p/adsp.b01.xz"
+    case $fault in
+      different) printf 'other-board' >"$gb/fw/$p/adsp.b01" ;;
+      corrupt) printf 'invalid-xz' >"$gb/fw/$p/adsp.b01.xz" ;;
+    esac
+    run_gb --retire --no-rebuild >/dev/null 2>&1
+    same_set "$gb/fw/updates"
+    [[ $(grep -c . "$manifest") == "${#expected[@]}" ]]
+  done
+  printf 'mica-adsp.b01' | xz -c >"$gb/fw/$p/adsp.b01.xz"
+  echo "ok - split firmware retirement requires matching loadable packaged segments"
+
+  printf 'unrecorded' >"$gb/fw/updates/$p/adsp.b02"
+  printf 'packaged-extra' >"$gb/fw/$p/adsp.b02"
+  run_gb --retire --no-rebuild >/dev/null
+  same_set "$gb/fw/updates"
+  [[ $(<"$gb/fw/updates/$p/adsp.b02") == unrecorded ]]
+  rm "$gb/fw/updates/$p/adsp.b02"
+  echo "ok - unrecorded segment overrides hold the whole node without being removed"
+
+  # Unchanged, the segments retire with their images and leave the manifest.
+  printf 'mica-adsp.b01' >"$gb/fw/updates/$p/adsp.b01"
+  output=$(run_gb --retire --no-rebuild)
+  [[ ! -e $gb/fw/updates/$p ]]
+  [[ ! -s $manifest ]]
+  [[ $output == *"retired $gb/fw/updates/$p/adsp.b12: a segment of $p/adsp.mdt"* ]]
+  echo "ok - --retire takes a split image's segments with it, and keeps them all if one changed"
+)
+
+# Identical MDT headers do not imply identical DSP segments.
+(
+  split="$scratch/split-duplicates"
+  mkdir -p "$split/dt/remoteproc@0" "$split/fw" "$split/store/a" "$split/store/b"
+  printf 'qcom/test/adsp.mdt\0' >"$split/dt/remoteproc@0/firmware-name"
+  for dir in a b; do
+    printf 'same-header' >"$split/store/$dir/adsp.mdt"
+    printf '%s-segment' "$dir" >"$split/store/$dir/adsp.b00"
+  done
+  stage_split() {
+    QCOM_FW_DT_ROOT="$split/dt" QCOM_FW_FIRMWARE_ROOT="$split/fw" \
+      bash "$extractor" --stage "$split/stage" -d "$split/store" >/dev/null 2>&1
+  }
+  stage_split
+  [[ ! -e $split/stage/qcom/test/adsp.mdt ]]
+  cp "$split/store/a/adsp.b00" "$split/store/b/adsp.b00"
+  stage_split
+  [[ $(<"$split/stage/qcom/test/adsp.b00") == a-segment ]]
+  echo "ok - duplicate split headers require identical segment sets"
 )
