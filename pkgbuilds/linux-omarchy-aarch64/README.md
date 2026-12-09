@@ -809,3 +809,12 @@ Adds speaker amplifier supply configuration and 0 dB digital headroom for the Mi
 
 - `3067`: applies the `wsa884x` 2S / 4-ohm OCP, PBR, UVLO, class-H, and DAC VCM profile (`2154`) when `of_machine_is_compatible("microsoft,surface-pro-12th-edition")` matches. Both WSA8845 amplifiers report `VPHX_SYS_EN_STATUS = 0x2` (2S), and Windows `acsp8480` (`REV_0C` / `MSHW0787`) and `qcaucd8480.sys` confirm the same 2S supply and 4-ohm speaker load as Surface Pro 11. PA fault polling (`pa_watch`) stays restricted to `microsoft,denali`.
 - `3068`: raises the `x1e80100` `WSA WSA_RX0/1 Digital Volume` cap from `81` (`-3 dB`) to `84` (`0 dB`) for `microsoft,surface-pro-12th-edition`, keeping `PA Volume` at the upstream cap (`6`), matching the Zenbook A16 (`2439`) and Zenbook 14 UX3480QA (`2973`). A -40 dBFS calibration sweep confirmed WSA8845 `PA Volume` 1..12 all sit on the hardware's flat -3 dB floor, so userspace scales smoothly in software behind the Dolby filter chain.
+
+### eDP PSR state machine stuck after a disable from self refresh (`3069`-`3070`)
+
+Fixes a hard reset on Qualcomm `drm/msm/dp` eDP panels with `msm.psr_enabled=1` (set by default on the Surface Pro 11) when the internal panel is disabled while it is in self refresh and then enabled again. The Surface Pro 11 OLED hits this on every Type Cover close/open with an external monitor attached, because Omarchy turns `eDP-1` off on lid close.
+
+- `3069`: `msm_edp_bridge_atomic_disable()` exits PSR with no video reaching the controller when the CRTC is disabled straight out of self refresh, so the exit never completes and `REG_PSR_CMD` keeps `PSR_EXIT` pending (`0xf0a12`). Neither the DP software reset nor runtime suspend clears it, and the next eDP link training times out on the training state bit. Writing `PSR_CMD` alone does not clear the state; clearing `PSR1_SUPPORTED` in `PSR_CONFIG` before training does, and `msm_dp_display_post_enable()` sets it again once the link is up.
+- `3070`: safety net for any eDP/DP link training failure. `msm_dp_display_atomic_enable()` returns without an error, and the first video-mode kickoff then enabled the INTF timing engine into a DP controller with its stream clocks off, which silently resets X1E80100. `dpu_encoder_phys_vid_handle_post_kickoff()` now skips `enable_timing` while `msm_dp_is_powered()` is false, so the panel stays dark instead.
+
+Drop both once upstream `drm/msm` handles a disable from self refresh and failed DP enables.
