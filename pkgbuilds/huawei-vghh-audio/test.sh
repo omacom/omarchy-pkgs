@@ -67,4 +67,25 @@ echo VGHH-XX-PCB >"$fake_sys/class/dmi/id/board_name"
 (( $(HUAWEI_VGHH_SYSFS="$fake_sys" "$amp_init" --dry-run | grep -c 'would write') == 3 )) ||
   fail "amp-init --dry-run plans writes to all three amplifiers"
 
+# WirePlumber rules: every match names this board, so the generic Meteor Lake
+# SOF card on any other laptop is never touched.
+board='api.alsa.card.longname = "HUAWEI-VGHH_XX-M1010-VGHH_XX_PCB"'
+wp_dir="$pkgdir/usr/share/wireplumber/wireplumber.conf.d"
+for name in soft-volume pro-audio keepalive; do
+  [[ -f $wp_dir/60-huawei-vghh-$name.conf ]] || fail "the $name WirePlumber rule is installed"
+done
+for conf in "$wp_dir"/60-huawei-vghh-*.conf; do
+  matches=$(grep -c 'matches = \[' "$conf")
+  (( matches > 0 )) || fail "$(basename "$conf") has rules"
+  while IFS= read -r line; do
+    [[ $line == *"$board"* ]] || fail "$(basename "$conf") matches only on this board: $line"
+  done < <(grep -E '^[[:space:]]*\{[[:space:]]*(api|device|node|alsa)\.' "$conf")
+  (( $(grep -cF "$board" "$conf") >= matches )) || fail "$(basename "$conf") names the board in every match"
+done
+grep -qF 'device.profile = "pro-audio"' "$wp_dir/60-huawei-vghh-pro-audio.conf" || fail "the card is pinned to Pro Audio"
+grep -qF 'node.description = "Raw speakers (unfiltered - do not use)"' "$wp_dir/60-huawei-vghh-pro-audio.conf" ||
+  fail "the raw speaker output is labelled do not use"
+grep -qF 'api.alsa.soft-mixer = true' "$wp_dir/60-huawei-vghh-soft-volume.conf" || fail "the card uses software volume"
+grep -qF 'session.suspend-timeout-seconds = 0' "$wp_dir/60-huawei-vghh-keepalive.conf" || fail "the speaker output never suspends"
+
 echo "ok - huawei-vghh-audio"
