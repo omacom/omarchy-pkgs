@@ -176,3 +176,17 @@ unpub beta && [[ "$(tar -tf "$REMOTE/edge/x86_64/omarchy.db.tar.zst" | grep -c '
   && [[ "$(tar -tf "$REMOTE/edge/x86_64/omarchy.files.tar.zst" | grep -c '/$' || true)" == "0" ]] \
   && unpub beta && grep -q 'nothing to remove' "$T/out" \
   && pass "removing last package leaves valid empty db/files and re-run is a no-op" || fail "last package unpublish"
+
+# --simulate-world runs bin/simulate-world before uploading and refuses on failure.
+"$ROOT/bin/publish-artifact" --remote "$REMOTE" --mirror edge --arch x86_64 "$(mkpkg omega)" >/dev/null
+SIMUROOT="$T/sim-unpub-root"; mkdir -p "$SIMUROOT/bin"
+cp -r "$ROOT/helpers" "$SIMUROOT/"
+cp "$ROOT/bin/unpublish-packages" "$SIMUROOT/bin/"
+printf '#!/bin/bash\nprintf "%%s\n" "$*" > "%s/sim-unpub-args"\nexit 1\n' "$T" > "$SIMUROOT/bin/simulate-world"
+chmod +x "$SIMUROOT/bin/simulate-world"
+before_u=$(entries)
+! "$SIMUROOT/bin/unpublish-packages" --remote "$REMOTE" --simulate-world --mirror edge --arch x86_64 omega >"$T/out" 2>&1 \
+  && grep -q 'Refusing upload: world simulation failed' "$T/out" \
+  && ! grep -q -- '--allow-pending-rebuilds' "$T/sim-unpub-args" \
+  && [[ "$(entries)" == "$before_u" ]] \
+  && pass "--simulate-world failure refuses unpublish upload" || fail "unpublish --simulate-world refusal"

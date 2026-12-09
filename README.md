@@ -404,7 +404,10 @@ promotion, or retirement. It runs real `libalpm` install and `-Syu` upgrade
 transactions (including shadowed Arch reverse dependents), `rebuild_on`
 `.BUILDINFO`/`PROFILE.json` ABI parity checks, lockstep and split-package
 version coherence, forward-only `vercmp` checks, dropped public SONAMEs, and
-cross-repo `*.files` collisions.
+cross-repo `*.files` collisions. It is enforced in `build-pr.yml` (`simulate` job, deferring
+declared `rebuild_on` downstream packages only on `edge`), in `publish.yml`,
+`promote.yml`, `release-rc.yml`, and `unpublish.yml` via `--simulate-world`, and across all six
+live channels every six hours in `simulate-world.yml`.
 
 ### Check that a version is live
 

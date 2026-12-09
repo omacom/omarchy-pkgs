@@ -19,6 +19,7 @@ import json
 import lzma
 import os
 import shutil
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -47,6 +48,7 @@ CHANNEL_ARCH_MIRRORS = {
     ("aarch64", "rc"): "https://arm-rc-mirror.omarchy.org/aarch64/{repo}/{repo}.{ext}",
     ("aarch64", "edge"): "https://arm-mirror.omarchy.org/aarch64/{repo}/{repo}.{ext}",
 }
+OMARCHY_CHANNEL_URL = "https://pkgs.omarchy.org/{channel}/{arch}/omarchy.{ext}"
 OPS = (">=", "<=", "=", ">", "<")
 _LIB_PREFIXES = (b"usr/lib/", b"usr/lib32/", b"lib/", b"lib64/", b"lib32/")
 
@@ -655,28 +657,47 @@ def _extract_abi_meta(raw: bytes, *, allow_truncated: bool) -> tuple[dict[str, s
     return installed, profile
 
 
-def _read_abi_meta(fn: str, *, pkg_dir: Path | None, pkg_base_url: str | None, need_profile: bool):
+def _read_abi_meta(fn: str, *, pkg_dir: Path | None, pkg_base_urls: list[str], need_profile: bool, cache: dict[tuple[str, bool], tuple[Any, Any, str]] | None = None):
+    if cache is not None and (fn, need_profile) in cache:
+        return cache[(fn, need_profile)]
     if pkg_dir is not None and (pkg_dir / fn).is_file():
-        return *_extract_abi_meta((pkg_dir / fn).read_bytes(), allow_truncated=False), "local"
-    if pkg_base_url:
-        url = f"{pkg_base_url.rstrip('/')}/{fn}"
+        res = (*_extract_abi_meta((pkg_dir / fn).read_bytes(), allow_truncated=False), "local")
+        if cache is not None:
+            cache[(fn, need_profile)] = res
+        return res
+    for idx, base_url in enumerate(pkg_base_urls):
+        url = f"{base_url.rstrip('/')}/{fn}"
+        missing = False
         for end_b in ((None,) if need_profile else (65535, 524287, None)):
             hdrs = {"User-Agent": "omarchy-world-sim/1.0", **({"Range": f"bytes=0-{end_b}"} if end_b else {})}
             try:
                 with urllib.request.urlopen(urllib.request.Request(url, headers=hdrs), timeout=30) as r:
                     chunk = r.read()
+            except urllib.error.HTTPError as exc:
+                if exc.code == 404 and idx + 1 < len(pkg_base_urls):
+                    missing = True
+                    break
+                raise SimError(f"failed to fetch {url}: {exc}") from exc
             except urllib.error.URLError as exc:
                 raise SimError(f"failed to fetch {url}: {exc}") from exc
             inst, prof = _extract_abi_meta(chunk, allow_truncated=(end_b is not None))
             if inst is not None and (not need_profile or prof is not None or end_b is None):
-                return inst, prof, "http"
-        return None, None, "buildinfo-not-found"
+                res = (inst, prof, "http")
+                if cache is not None:
+                    cache[(fn, need_profile)] = res
+                return res
+        if not missing:
+            res = (None, None, "buildinfo-not-found")
+            if cache is not None:
+                cache[(fn, need_profile)] = res
+            return res
     return None, None, "no-source"
 
 
 def gate_rebuild_abi(
     world: WorldView, rebuild_on: dict[str, list[str]], profile_pkgs: set[str],
-    *, pkg_dir: Path | None, pkg_base_url: str | None, skip_rebuild_abi: bool = False,
+    *, pkg_dir: Path | None, pkg_base_urls: list[str], skip_rebuild_abi: bool = False,
+    abi_cache: dict[tuple[str, bool], tuple[Any, Any, str]] | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     if not rebuild_on or skip_rebuild_abi:
         return [], 0
@@ -694,12 +715,12 @@ def gate_rebuild_abi(
             targets.append((name, pkg["version"], pkg["filename"], rebuild_on[pkg["base"]], need_prof))
     if not targets:
         return [], 0
-    if pkg_dir is None and not pkg_base_url:
+    if pkg_dir is None and not pkg_base_urls:
         sample = ", ".join(t[0] for t in targets[:5]) + (f" (+{len(targets) - 5} more)" if len(targets) > 5 else "")
         raise SimError(f"rebuild_on packages present ({sample}) but neither --pkg-dir nor --pkg-base-url was provided (pass --skip-rebuild-abi to skip)")
 
     with ThreadPoolExecutor(max_workers=16) as ex:
-        results = list(ex.map(lambda t: (*t, *_read_abi_meta(t[2], pkg_dir=pkg_dir, pkg_base_url=pkg_base_url, need_profile=t[4])), targets))
+        results = list(ex.map(lambda t: (*t, *_read_abi_meta(t[2], pkg_dir=pkg_dir, pkg_base_urls=pkg_base_urls, need_profile=t[4], cache=abi_cache)), targets))
 
     findings: list[dict[str, Any]] = []
     for name, ver, _, triggers, need_prof, inst, prof, src in results:
@@ -775,15 +796,19 @@ def gate_forward_only(before: WorldView, after: WorldView) -> list[dict[str, Any
     ]
 
 
-def gate_dropped_sonames(after: WorldView, changed: set[str], before_so: dict[str, list[str]], after_so: dict[str, list[str]]) -> list[dict[str, Any]]:
+def gate_dropped_sonames(
+    after: WorldView, changed: set[str], before_so: dict[str, list[str]], after_so: dict[str, list[str]],
+    *, pending_rebuild_pkgs: set[str] | None = None, rebuild_on: dict[str, list[str]] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     if not before_so:
-        return []
+        return [], []
     surviving = {so for sos in after_so.values() for so in sos}
     def has_prefix(so: str) -> bool:
         base, ver = so.split(".so.", 1)
         parts = ver.split(".")
         return any(f"{base}.so.{'.'.join(parts[:i])}" in surviving for i in range(len(parts) - 1, 0, -1))
     findings: list[dict[str, Any]] = []
+    deferred: list[dict[str, Any]] = []
     for pkg, old_sos in sorted(before_so.items()):
         if pkg not in after.dbs["omarchy"]:
             continue
@@ -795,8 +820,18 @@ def gate_dropped_sonames(after: WorldView, changed: set[str], before_so: dict[st
         untouched = [f"{dr}/{dn}" for dn, (dr, dpkg) in sorted(after.effective.items()) if dn != pkg and dn not in changed and not dn.endswith("-debug") and any(split_dep(d)[0] in syms for d in dpkg["depends"])]
         if untouched:
             sample = ", ".join(untouched[:5]) + (f" (+{len(untouched) - 5} more)" if len(untouched) > 5 else "")
-            findings.append({"gate": "soname-drop", "kind": "dropped_soname", "package": f"omarchy/{pkg}", "version": apkg["version"], "key": f"soname-drop:{pkg}:{','.join(dropped)}", "detail": f"omarchy/{pkg} {apkg['version']} dropped {', '.join(dropped)} without rebuilding dependent(s): {sample}"})
-    return findings
+            item = {"gate": "soname-drop", "kind": "dropped_soname", "package": f"omarchy/{pkg}", "version": apkg["version"], "key": f"soname-drop:{pkg}:{','.join(dropped)}", "detail": f"omarchy/{pkg} {apkg['version']} dropped {', '.join(dropped)} without rebuilding dependent(s): {sample}"}
+            if pending_rebuild_pkgs and rebuild_on is not None and all(
+                u.startswith("omarchy/")
+                and (cn := u[8:]) in pending_rebuild_pkgs
+                and cn in after.dbs["omarchy"]
+                and bool({pkg, apkg["base"]} & set(rebuild_on.get(after.dbs["omarchy"][cn]["base"], ())))
+                for u in untouched
+            ):
+                deferred.append(item)
+            else:
+                findings.append(item)
+    return findings, deferred
 
 
 # --- Gate 4: Cross-repo *.files collisions & public SONAMEs -----------------
@@ -870,21 +905,139 @@ def _scan_files_dir(world: WorldView, d: Path) -> tuple[list[dict[str, Any]], se
 
 # --- Orchestration & CLI ----------------------------------------------------
 
-def fetch_live_channel(channel: str, arch: str, dest: Path, *, with_files: bool) -> None:
+def fetch_live_channel(channel: str, arch: str, dest: Path, *, with_files: bool, include_omarchy: bool = True) -> None:
     dest.mkdir(parents=True, exist_ok=True)
     exts = ("db", "files") if with_files else ("db",)
+    bust = int(time.time())
+    repos = REPO_ORDER[arch] if include_omarchy else REPO_ORDER[arch][1:]
     tasks = [
-        (f"https://pkgs.omarchy.org/{channel}/{arch}/omarchy.{ext}" if r == "omarchy" else CHANNEL_ARCH_MIRRORS[(arch, channel)].format(repo=r, ext=ext), dest / f"{r}.{ext}")
-        for r in REPO_ORDER[arch] for ext in exts
+        (f"{OMARCHY_CHANNEL_URL.format(channel=channel, arch=arch, ext=ext)}?t={bust}" if r == "omarchy" else CHANNEL_ARCH_MIRRORS[(arch, channel)].format(repo=r, ext=ext), dest / f"{r}.{ext}")
+        for r in repos for ext in exts
     ]
     def dl(item: tuple[str, Path]) -> None:
         url, out = item
-        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "omarchy-world-sim/1.0"}), timeout=45) as resp:
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "omarchy-world-sim/1.0", "Cache-Control": "no-cache"}), timeout=45) as resp:
             tmp = out.with_name(f"{out.name}.{os.getpid()}.tmp")
             tmp.write_bytes(resp.read())
             os.replace(tmp, out)
     with ThreadPoolExecutor(max_workers=len(tasks)) as ex:
         list(ex.map(dl, tasks))
+
+
+def _link_omarchy_overlay(arch_dir: Path, omarchy_dir: Path, dest: Path, repos: tuple[str, ...], *, with_files: bool) -> None:
+    dest.mkdir(parents=True, exist_ok=True)
+    exts = ("db", "files") if with_files else ("db",)
+    for r in repos[1:]:
+        for ext in exts:
+            os.symlink((arch_dir / f"{r}.{ext}").resolve(), dest / f"{r}.{ext}")
+    for ext in exts:
+        for cand in (omarchy_dir / f"omarchy.{ext}.tar.zst", omarchy_dir / f"omarchy.{ext}"):
+            if cand.is_file():
+                os.symlink(cand.resolve(), dest / f"omarchy.{ext}")
+                break
+        else:
+            raise SimError(f"missing omarchy.{ext}[.tar.zst] in {omarchy_dir}")
+
+
+def _read_pkginfo_meta(pkg_path: Path) -> tuple[str, str, str]:
+    try:
+        with tarfile.open(pkg_path, "r|*") as tf:
+            for m in tf:
+                if not m.isfile() or m.name != ".PKGINFO":
+                    continue
+                fobj = tf.extractfile(m)
+                if fobj is None:
+                    break
+                name = base = ver = ""
+                for ln in fobj.read().decode("utf-8", "replace").splitlines():
+                    if ln.startswith("pkgname = "):
+                        name = ln[10:]
+                    elif ln.startswith("pkgbase = "):
+                        base = ln[10:]
+                    elif ln.startswith("pkgver = "):
+                        ver = ln[9:]
+                if not name or not ver:
+                    raise SimError(f"missing pkgname/pkgver in {pkg_path}")
+                return name, base or name, ver
+    except (tarfile.TarError, EOFError, OSError) as exc:
+        raise SimError(f"unreadable .PKGINFO in {pkg_path}: {exc}") from exc
+    raise SimError(f"missing .PKGINFO in {pkg_path}")
+
+
+def _served_db_meta(db_path: Path) -> dict[str, tuple[str, str]]:
+    served: dict[str, tuple[str, str]] = {}
+    with tarfile.open(db_path, "r:*") as tf:
+        for m in tf:
+            if not m.isfile() or not m.name.endswith("/desc"):
+                continue
+            fobj = tf.extractfile(m)
+            if fobj is None:
+                continue
+            name = base = ver = ""
+            key = ""
+            for ln in fobj.read().decode("utf-8", "replace").splitlines():
+                if ln in ("%NAME%", "%BASE%", "%VERSION%"):
+                    key = ln
+                elif not ln:
+                    key = ""
+                elif key == "%NAME%":
+                    name = ln
+                elif key == "%BASE%":
+                    base = ln
+                elif key == "%VERSION%":
+                    ver = ln
+            if name and ver:
+                served[name] = (base or name, ver)
+    return served
+
+
+def _stage_added_packages(before_dir: Path, after_dir: Path, pkg_stage: Path, pkg_paths: list[Path], repos: tuple[str, ...], *, with_files: bool) -> None:
+    after_dir.mkdir(parents=True, exist_ok=True)
+    pkg_stage.mkdir(parents=True, exist_ok=True)
+    exts = ("db", "files") if with_files else ("db",)
+    for r in repos[1:]:
+        for ext in exts:
+            os.symlink((before_dir / f"{r}.{ext}").resolve(), after_dir / f"{r}.{ext}")
+    shutil.copyfile(before_dir / "omarchy.db", after_dir / "omarchy.db.tar.zst")
+    if with_files:
+        shutil.copyfile(before_dir / "omarchy.files", after_dir / "omarchy.files.tar.zst")
+
+    staged: list[str] = []
+    added_names: set[str] = set()
+    added_base_ver: dict[str, str] = {}
+    for p in pkg_paths:
+        rp = p.resolve()
+        if not rp.is_file():
+            raise SimError(f"--add-pkg file not found: {p}")
+        nm, bs, vr = _read_pkginfo_meta(rp)
+        added_names.add(nm)
+        if nm != f"{bs}-debug" and (bs not in added_base_ver or vercmp(vr, added_base_ver[bs]) > 0):
+            added_base_ver[bs] = vr
+        dst = pkg_stage / rp.name
+        if not dst.exists():
+            os.symlink(rp, dst)
+        staged.append(str(dst))
+
+    served_before = _served_db_meta(before_dir / "omarchy.db")
+    stale_debug = sorted(
+        f"{b}-debug"
+        for b, new_ver in added_base_ver.items()
+        if f"{b}-debug" not in added_names
+        and f"{b}-debug" in served_before
+        and served_before[f"{b}-debug"][0] == b
+        and vercmp(new_ver, served_before[f"{b}-debug"][1]) > 0
+    )
+    proc = subprocess.run(["repo-add", "--quiet", str(after_dir / "omarchy.db.tar.zst"), *staged], capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise SimError(f"repo-add failed (rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()}")
+    if stale_debug:
+        proc2 = subprocess.run(["repo-remove", "--quiet", str(after_dir / "omarchy.db.tar.zst"), *stale_debug], capture_output=True, text=True)
+        if proc2.returncode != 0:
+            raise SimError(f"repo-remove stale debug failed (rc={proc2.returncode}): {(proc2.stderr or proc2.stdout).strip()}")
+    for ext in exts:
+        link = after_dir / f"omarchy.{ext}"
+        if not link.exists():
+            os.symlink(f"omarchy.{ext}.tar.zst", link)
 
 
 def _check_partial_files(d: Path, repos: tuple[str, ...]) -> bool:
@@ -896,19 +1049,51 @@ def _check_partial_files(d: Path, repos: tuple[str, ...]) -> bool:
 
 def run_simulation(args: argparse.Namespace) -> int:
     t0 = time.monotonic()
+    if args.allow_pending_rebuilds and args.audit:
+        raise SimError("--allow-pending-rebuilds cannot be combined with --audit")
+    if (args.add_pkg or args.before_omarchy or args.after_omarchy) and not args.channel:
+        raise SimError("--add-pkg, --before-omarchy, and --after-omarchy require --channel")
+    if args.add_pkg and (args.before_omarchy or args.after_omarchy or args.before_dir or args.pkg_dir):
+        raise SimError("--add-pkg cannot be combined with --before-omarchy, --after-omarchy, --before-dir, or --pkg-dir")
+    if args.before_omarchy and not args.after_omarchy:
+        raise SimError("--before-omarchy requires --after-omarchy")
+    if args.after_omarchy and args.before_dir:
+        raise SimError("--after-omarchy cannot be combined with --before-dir")
+
     alpm = _require_libalpm()
     rebuild_on, lockstep_groups = load_pkgbuild_metadata(Path(args.pkgbuilds_dir) if args.pkgbuilds_dir else (ROOT / "pkgbuilds"), explicit=bool(args.pkgbuilds_dir))
     repos = REPO_ORDER[args.arch]
     tmp_live: tempfile.TemporaryDirectory | None = None
     try:
+        pkg_dir = Path(args.pkg_dir) if args.pkg_dir else None
+        pkg_base_urls = list(args.pkg_base_url or [])
+        before_dir = Path(args.before_dir) if args.before_dir else None
         if args.channel:
             tmp_live = tempfile.TemporaryDirectory(prefix="world-sim-live-")
-            after_dir = Path(tmp_live.name)
-            fetch_live_channel(args.channel, args.arch, after_dir, with_files=not args.skip_files)
-            pkg_base_url = args.pkg_base_url or f"https://pkgs.omarchy.org/{args.channel}/{args.arch}"
+            live_root = Path(tmp_live.name)
+            if not pkg_base_urls:
+                pkg_base_urls = [f"https://pkgs.omarchy.org/{args.channel}/{args.arch}"]
+            if args.after_omarchy:
+                arch_dir = live_root / "arch"
+                fetch_live_channel(args.channel, args.arch, arch_dir, with_files=not args.skip_files, include_omarchy=False)
+                after_dir = live_root / "after"
+                _link_omarchy_overlay(arch_dir, Path(args.after_omarchy), after_dir, repos, with_files=not args.skip_files)
+                if args.before_omarchy:
+                    before_dir = live_root / "before"
+                    _link_omarchy_overlay(arch_dir, Path(args.before_omarchy), before_dir, repos, with_files=not args.skip_files)
+            elif args.add_pkg:
+                before_dir = live_root / "before"
+                after_dir = live_root / "after"
+                pkg_stage = live_root / "pkgs"
+                fetch_live_channel(args.channel, args.arch, before_dir, with_files=not args.skip_files, include_omarchy=True)
+                _stage_added_packages(before_dir, after_dir, pkg_stage, [Path(x) for x in args.add_pkg], repos, with_files=not args.skip_files)
+                if pkg_dir is None:
+                    pkg_dir = pkg_stage
+            else:
+                after_dir = live_root
+                fetch_live_channel(args.channel, args.arch, after_dir, with_files=not args.skip_files, include_omarchy=True)
         else:
-            after_dir, pkg_base_url = Path(args.after_dir), args.pkg_base_url
-        before_dir = Path(args.before_dir) if args.before_dir else None
+            after_dir = Path(args.after_dir)
 
         has_files = False if args.skip_files else _check_partial_files(after_dir, repos)
         has_before_files = bool(not args.skip_files and before_dir is not None and not args.audit and _check_partial_files(before_dir, repos))
@@ -940,22 +1125,61 @@ def run_simulation(args: argparse.Namespace) -> int:
                 if has_before_files and before is not None and before_dir is not None:
                     before_file_findings, before_profile_pkgs, before_so = _scan_files_dir(before, before_dir)
 
-            pkg_dir = Path(args.pkg_dir) if args.pkg_dir else None
-            abi_f, abi_checked = gate_rebuild_abi(after, rebuild_on, profile_pkgs, pkg_dir=pkg_dir, pkg_base_url=pkg_base_url, skip_rebuild_abi=args.skip_rebuild_abi)
+            abi_cache: dict[tuple[str, bool], tuple[Any, Any, str]] = {}
+            abi_f, abi_checked = gate_rebuild_abi(after, rebuild_on, profile_pkgs, pkg_dir=pkg_dir, pkg_base_urls=pkg_base_urls, skip_rebuild_abi=args.skip_rebuild_abi, abi_cache=abi_cache)
             all_findings.extend(abi_f)
 
-            failures, preexisting = [], []
+            failures, preexisting, pending_rebuilds = [], [], []
             if before is not None and not args.audit:
                 changed = {n for n, (r, p) in after.effective.items() if n not in before.effective or before.effective[n][0] != r or before.effective[n][1]["version"] != p["version"]} | (set(before.effective) - set(after.effective))
-                if has_files:
-                    all_findings.extend(gate_dropped_sonames(after, changed, before_so, after_so))
                 changed_bases = {w.effective[n][1]["base"] for w in (after, before) for n in changed if n in w.effective}
                 changed_lockstep = {g for g, bs in lockstep_groups.items() if set(bs) & changed_bases}
                 changed_rebuild = {n for n, p in after.dbs["omarchy"].items() if p["base"] in rebuild_on and (set(rebuild_on[p["base"]]) & (changed | changed_bases))}
-                b_abi, _ = gate_rebuild_abi(before, rebuild_on, before_profile_pkgs, pkg_dir=pkg_dir, pkg_base_url=pkg_base_url, skip_rebuild_abi=args.skip_rebuild_abi)
+                pending_rebuild_pkgs = {n for n in changed_rebuild if n not in changed} if args.allow_pending_rebuilds else set()
+                if has_files:
+                    so_f, so_def = gate_dropped_sonames(after, changed, before_so, after_so, pending_rebuild_pkgs=pending_rebuild_pkgs, rebuild_on=rebuild_on)
+                    all_findings.extend(so_f)
+                    pending_rebuilds.extend(so_def)
+                b_abi, _ = gate_rebuild_abi(before, rebuild_on, before_profile_pkgs, pkg_dir=pkg_dir, pkg_base_urls=pkg_base_urls, skip_rebuild_abi=args.skip_rebuild_abi, abi_cache=abi_cache)
                 base_keys = base_install_keys | {f["key"] for f in gate_lockstep(before, lockstep_groups) + gate_split_pkg(before) + b_abi + before_file_findings}
+                def _active_triggers_for(om_pkg: str) -> tuple[set[str], set[str]]:
+                    trigs = set(rebuild_on[after.dbs["omarchy"][om_pkg]["base"]]) & (changed | changed_bases)
+                    syms = set(trigs)
+                    for w in (after, before):
+                        for n in changed:
+                            if n in w.effective and (n in trigs or w.effective[n][1]["base"] in trigs):
+                                syms.add(n)
+                                syms.update(split_dep(pr)[0] for pr in w.effective[n][1]["provides"])
+                    return trigs, syms
+                def _is_trigger_caused(f: dict[str, Any]) -> bool:
+                    if not args.allow_pending_rebuilds:
+                        return False
+                    pkg = f["package"]
+                    om_pkg = pkg[8:] if pkg.startswith("omarchy/") else (pkg if "/" not in pkg else "")
+                    if om_pkg not in pending_rebuild_pkgs:
+                        return False
+                    trigs, syms = _active_triggers_for(om_pkg)
+                    if f["gate"] == "rebuild-abi":
+                        if f["kind"] not in ("buildinfo-mismatch", "profile-pin-mismatch"):
+                            return False
+                        parts = f["key"].split(":")
+                        dep_name = parts[3] if f["kind"] == "profile-pin-mismatch" and len(parts) > 3 else (parts[2] if len(parts) > 2 else "")
+                        return dep_name in syms
+                    if f["gate"] in ("alpm-install", "alpm-upgrade"):
+                        detail = f["detail"]
+                        if "could not satisfy dependencies" not in detail or ": " not in detail:
+                            return False
+                        clauses = [c.strip() for c in detail.split(": ", 1)[1].split(";") if c.strip()]
+                        return bool(clauses) and all(
+                            any(f"'{s}'" in cl or f"'{s}=" in cl or f"'{s}>" in cl or f"'{s}<" in cl for s in syms)
+                            for cl in clauses
+                        )
+                    return False
                 for f in all_findings:
                     pkg_short = f["package"].split("/", 1)[-1]
+                    if _is_trigger_caused(f):
+                        pending_rebuilds.append(f)
+                        continue
                     touched = (
                         f["gate"] in ("alpm-upgrade", "version-downgrade", "soname-drop")
                         or pkg_short in changed
@@ -972,7 +1196,7 @@ def run_simulation(args: argparse.Namespace) -> int:
             "ok": len(failures) == 0, "arch": args.arch, "channel": args.channel or "custom",
             "mode": "audit" if (args.audit or not before_dir) else "differential",
             "universe": {"total_packages": len(after.effective), "omarchy_packages": len(after.dbs["omarchy"]), "shadowed_packages": len(after.shadowed), "rebuild_abi_checked": abi_checked, **alpm_stats},
-            "timings": {"total_s": total_s}, "failures": failures, "preexisting": preexisting,
+            "timings": {"total_s": total_s}, "failures": failures, "preexisting": preexisting, "pending_rebuilds": pending_rebuilds,
         }
         if args.json:
             print(json.dumps(report, indent=2))
@@ -981,6 +1205,8 @@ def run_simulation(args: argparse.Namespace) -> int:
             print(f"[{'PASS' if report['ok'] else 'FAIL'}] world-sim ({report['channel']}/{args.arch}, {report['mode']}) in {total_s:.2f}s — {u['total_packages']} pkgs ({u['omarchy_packages']} omarchy, {u['shadowed_packages']} shadowed, {u['installs_simulated']} installs, {u['upgrades_simulated']} -Syu, {u['rebuild_abi_checked']} .BUILDINFO)")
             for f in failures:
                 print(f"  FAIL [{f['gate']}] {f['detail']}")
+            if pending_rebuilds:
+                print(f"  ({len(pending_rebuilds)} downstream rebuild_on finding(s) deferred for sync-rebuilds on edge)")
             if preexisting:
                 print(f"  ({len(preexisting)} pre-existing untouched baseline finding(s) ignored in differential mode)")
         return 0 if report["ok"] else 1
@@ -996,11 +1222,15 @@ def main(argv: list[str] | None = None) -> int:
     src.add_argument("--after-dir")
     src.add_argument("--channel", choices=("edge", "rc", "stable"))
     p.add_argument("--before-dir")
+    p.add_argument("--before-omarchy")
+    p.add_argument("--after-omarchy")
+    p.add_argument("--add-pkg", action="append", default=[])
     p.add_argument("--pkgbuilds-dir")
     p.add_argument("--pkg-dir")
-    p.add_argument("--pkg-base-url")
+    p.add_argument("--pkg-base-url", action="append", default=[])
     p.add_argument("--skip-files", action="store_true")
     p.add_argument("--skip-rebuild-abi", action="store_true")
+    p.add_argument("--allow-pending-rebuilds", action="store_true")
     p.add_argument("--audit", action="store_true")
     p.add_argument("--json", action="store_true")
     args = p.parse_args(argv)
