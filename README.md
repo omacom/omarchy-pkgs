@@ -812,3 +812,4 @@ Repository secret: `BASECAMP_CHATBOT_URL`.
 - [docs/upstream-sources.md](docs/upstream-sources.md): declaring upstream releases
 - [docs/rebuild-triggers.md](docs/rebuild-triggers.md): rebuilding when a dependency moves
 - [docs/releases.md](docs/releases.md): cutting a release, versioning rules
+- [docs/kernel-modules.md](docs/kernel-modules.md): out-of-tree kernel modules and Secure Boot signing policy
