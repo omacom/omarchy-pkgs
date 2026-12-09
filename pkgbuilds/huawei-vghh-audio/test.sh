@@ -12,6 +12,7 @@ fail() {
 }
 
 [[ -f $package_dir/PKGBUILD ]] || fail "the package has a PKGBUILD"
+# shellcheck source=PKGBUILD disable=SC2154  # arch, groups and source come from the PKGBUILD
 source "$package_dir/PKGBUILD"
 [[ " ${arch[*]} " == " x86_64 " ]] || fail "the package is x86_64 only"
 [[ -z ${groups+set} ]] || (( ${#groups[@]} == 0 )) || fail "the package belongs to no platform group"
@@ -99,6 +100,7 @@ for cmd in amixer notify-send pw-cli systemctl sleep; do
   printf '#!/bin/bash\necho "%s $*" >>"%s"\n' "$cmd" "$calls" >"$stubs/$cmd"
 done
 # pactl lists the tuning sink only when FAKE_TUNING_SINK=1.
+# shellcheck disable=SC2016  # the stub's $* and $FAKE_TUNING_SINK expand when it runs
 printf '#!/bin/bash\necho "pactl $*" >>"%s"\n[[ ${FAKE_TUNING_SINK:-0} == 1 ]] && printf "57\\tomarchy_speaker_tuning\\tPipeWire\\n"\nexit 0\n' "$calls" >"$stubs/pactl"
 chmod +x "$stubs"/*
 
