@@ -184,11 +184,74 @@ load_provided_names() {
 }
 load_provided_names
 
+# Validate Qualcomm ELF32 MDT load requirements before accepting a split set.
+# Mirrors mdt_header_valid/mdt_phdr_loadable/qcom_mdt_bins_are_split in the
+# kernel's drivers/soc/qcom/mdt_loader.c. This checks presence and exact sizes,
+# not the vendor signature (the DSP loader remains responsible for that).
+split_image_complete() {
+  local src=$1 size phoff count entry_size shoff shsize shcount i base bytes offset flags memsz type
+  local split=no segment wanted stem hash_size=0 metadata_size=0
+  local -a header=() phdrs=() matches=()
+  [[ ${src,,} == *.mdt ]] || return 0
+  size=$(stat -c %s -- "$src") || return 1
+  ((size >= 52)) || return 1
+  read -ra header <<<"$(od -An -v -tu4 --endian=little -N52 -- "$src" | tr '\n' ' ')"
+  ((${#header[@]} == 13 && header[0] == 0x464c457f && (header[1] & 0x00ffffff) == 0x00010101)) || return 1
+  phoff=${header[7]}
+  entry_size=$((header[10] >> 16))
+  count=$((header[11] & 65535))
+  shoff=${header[8]}
+  shsize=$((header[11] >> 16))
+  shcount=$((header[12] & 65535))
+  # This extractor's segment names are b00..b99. Refuse unsupported layouts.
+  ((entry_size == 32 && count > 0 && count <= 100 && phoff >= 52 && phoff + count * 32 <= size)) || return 1
+  if ((shsize || shcount)); then
+    ((shsize == 40 && shoff + shcount * shsize <= size)) || return 1
+  fi
+  read -ra phdrs <<<"$(od -An -v -tu4 --endian=little -j "$phoff" -N "$((count * 32))" -- "$src" | tr '\n' ' ')"
+  ((${#phdrs[@]} == count * 8)) || return 1
+  metadata_size=${phdrs[4]}
+  for ((i = 0; i < count; i++)); do
+    base=$((i * 8))
+    bytes=${phdrs[base+4]}
+    offset=${phdrs[base+1]}
+    flags=${phdrs[base+6]}
+    if ((bytes > 0 && offset + bytes > size)); then split=yes; fi
+    if (((flags & 0x07000000) == 0x02000000)); then hash_size=$bytes; fi
+  done
+  [[ $split == yes ]] || return 0
+  stem=$(basename -- "${src%.*}")
+  for ((i = 0; i < count; i++)); do
+    base=$((i * 8))
+    type=${phdrs[base]}
+    offset=${phdrs[base+1]}
+    bytes=${phdrs[base+4]}
+    memsz=${phdrs[base+5]}
+    flags=${phdrs[base+6]}
+    ((bytes > 0)) || continue
+    if (((flags & 0x07000000) == 0x02000000)); then
+      # Split metadata is commonly packed directly after the ELF header.
+      ((metadata_size + hash_size != size && offset + bytes > size)) || continue
+    else
+      ((type == 1 && memsz > 0)) || continue
+      ((bytes <= memsz)) || return 1
+    fi
+    printf -v wanted '%s.b%02d' "$stem" "$i"
+    matches=()
+    while IFS= read -r -d '' segment; do matches+=("$segment"); done < <(
+      find "$(dirname -- "$src")" -maxdepth 1 -type f -iname "$wanted" -print0)
+    ((${#matches[@]} == 1)) || return 1
+    [[ $(stat -c %s -- "${matches[0]}") == "$bytes" ]] || return 1
+  done
+}
+
 # A recorded split image is incomplete if a header/segment is missing or
 # damaged. Check the ledger directly so this also works before manifest loading.
 recorded_split_complete() {
   local dir=$1 ledger=$2 name=$3 entry hash rest
-  [[ ${name,,} == *.mdt && -f $ledger ]] || return 0
+  [[ ${name,,} == *.mdt ]] || return 0
+  split_image_complete "$dir/$name" || return 1
+  [[ -f $ledger ]] || return 0
   while read -r entry hash rest; do
     if [[ $entry == "$name" || $entry == "${name%.*}".b[0-9][0-9] ]]; then
       [[ -f $dir/$entry ]] || return 1
@@ -387,6 +450,10 @@ split_segments() {
 install_with_segments() {
   local src=$1 dir=$2 name=$3 segment segment_name
   shift 3
+  if ! split_image_complete "$src"; then
+    warn "refusing incomplete or unsupported split firmware: $src"
+    return 1
+  fi
   # Publish the header last: an interrupted first copy cannot appear complete.
   while IFS= read -r -d '' segment && IFS= read -r -d '' segment_name; do
     install -Dm644 "$segment" "$dir/$segment_name"
@@ -471,7 +538,7 @@ inf_driver_version() {
     feff) text=$(iconv -f UTF-16BE -t UTF-8 -- "${infs[0]}" 2>/dev/null) || return 1 ;;
     *) text=$(<"${infs[0]}") ;;
   esac
-  line=$(tr -d '\r' <<<"$text" | grep -i -m1 '^[[:space:]]*DriverVer[[:space:]]*=') || return 1
+  line=$(grep -i -m1 '^[[:space:]]*DriverVer[[:space:]]*=' <<<"${text//$'\r'/}") || return 1
   [[ $line =~ =[[:space:]]*([0-9]{1,2})/([0-9]{1,2})/([0-9]{4})[[:space:]]*,[[:space:]]*([0-9]+)\.([0-9]+)\.([0-9]+)\.([0-9]+) ]] ||
     return 1
   printf '%04d%02d%02d.%05d.%05d.%05d.%05d\n' "$((10#${BASH_REMATCH[3]}))" \
@@ -530,7 +597,7 @@ same_split_image() {
   while IFS= read -r -d '' segment && IFS= read -r -d '' relative; do
     second_names+=("$relative")
   done < <(split_segments "$second" "$name")
-  [[ ${#first_names[@]} == ${#second_names[@]} ]]
+  ((${#first_names[@]} == ${#second_names[@]}))
 }
 
 # Duplicate copies are safe only when their contents agree.
