@@ -239,6 +239,47 @@ check "refuses multiple ancestor disks" output_has "not on exactly one disk" env
 check "refuses duplicate boot labels on the root disk" output_has "exactly one boot_a" env CASE=duplicate bash -c "$(declare -f discovery); SCRATCH='$SCRATCH'; discovery"
 check "refuses a root outside userdata" output_has "userdata partition" env ROOT_LABEL=root bash -c "$(declare -f discovery); SCRATCH='$SCRATCH'; discovery"
 
+# Exercise the same target/guard writability gate called by real discovery.
+ro_policy() {
+  bash -p -c 'source "$1"; lsblk() { echo "$ro"; }; ro=$3; require_writable_boot_partition "$2" /dev/fixture' _ "$SCRATCH/library" "$1" "$2"
+}
+all_ro_guards() {
+  local part
+  for part in vbmeta_a boot_b init_boot_b vendor_boot_b dtbo_b vbmeta_b; do ro_policy "$part" 1 || return 1; done
+}
+all_rw_targets() {
+  local part
+  for part in boot_a init_boot_a vendor_boot_a dtbo_a; do ro_policy "$part" 0 || return 1; done
+}
+all_ro_targets_refused() {
+  local part
+  for part in boot_a init_boot_a vendor_boot_a dtbo_a; do
+    if ro_policy "$part" 1; then return 1; fi
+  done
+}
+check "read-only B/vbmeta guard partitions are accepted" succeeds all_ro_guards
+check "read-only A-slot targets are refused" succeeds all_ro_targets_refused
+check "writable A-slot targets are accepted" succeeds all_rw_targets
+check "package excludes both conflicting UKI hook providers" bash -c '
+  source "$1"
+  for pkg in limine-mkinitcpio-hook omarchy-boot-systemd; do
+    [[ " ${conflicts[*]} " == *" $pkg "* ]] || exit 1
+  done' _ "${GB_TEST_RECIPE:-$HERE/PKGBUILD}"
+
+config_compat_state() {
+  local compat=$1
+  printf '%b' "$compat" >"$SCRATCH/config-compatible"
+  bash -c '
+    MODULES=(); FILES=(); unset OMARCHY_GOOGLEBOOK_BOARD
+    compat_file=$2
+    grep() { local args=("$@"); args[${#args[@]}-1]=$compat_file; command grep "${args[@]}"; }
+    source "$1"
+    if ((${#MODULES[@]})); then echo enabled; else echo disabled; fi
+  ' _ "$HERE/90-omarchy-googlebook.conf" "$SCRATCH/config-compatible"
+}
+check "drop-in recognizes the exact Mica compatible token" output_is enabled config_compat_state 'google,mica-sku1\0google,mica\0qcom,x1e80100\0'
+check "drop-in refuses Mica substring-only compatible tokens" output_is disabled config_compat_state 'google,mica-sku1\0qcom,x1e80100\0'
+
 # Package database selection is independent of the initramfs/image utilities.
 SELECT_ROOT=$SCRATCH/select-root
 mkdir -p "$SELECT_ROOT/usr/lib/modules/"{0-old,7-current}
