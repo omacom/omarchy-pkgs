@@ -124,7 +124,7 @@ its own review.
 hook, or `rebuild_on` (for rebuild-only packages that need
 maintainer review or signing before merge; see
 [`docs/rebuild-triggers.md`](rebuild-triggers.md)). Outside the Asahi-derived
-table below, `facetimehd-dkms`, `intel-media-driver`, `libva-nvidia-driver`,
+table below, `evdi`, `facetimehd-dkms`, `intel-media-driver`, `libva-nvidia-driver`,
 `linux-omarchy-efi-signed`, and `superwhisper-bin` also set `"review": true`.
 
 A reviewed package can carry `.omarchy/desktop-test.sh` to prove an update on a desktop rather than only in a build. For each draft update PR, omabot installs the PR's x86_64 build on a fresh Omarchy worker, runs the test with `--setup`, reboots, runs it again with no argument, and comments its `ok -` and `not ok -` lines on the PR; any failure exits non-zero. The test is read from the base branch, never from the PR, so an update cannot change the test that judges it, and omabot never marks the PR ready. `superwhisper-bin`'s test checks that Hyprland survives login and reloads, that the shortcut bridge exits when its pipe closes and on SIGTERM, which 1.4.0's did not, and that Superwhisper's own shortcut still starts a recording.
@@ -223,7 +223,7 @@ fails. The failing recipe stays unchanged and the run still reports failure.
 
 ## Tracked upstream watches
 
-Across `pkgbuilds/`, **218** active packages track upstream directly (**207** via
+Across `pkgbuilds/`, **219** active packages track upstream directly (**208** via
 `upstream.watch` and **11** via `.omarchy/upstream.sh`), plus **7** held
 (`"sync": false`) packages below. Each package's `.omarchy/package.json` is the source of
 truth for the full inventory; the tables below record the **50** active `upstream.watch`
@@ -351,6 +351,7 @@ excluded from automatic AUR updates and retain manual maintenance holds.
 
 ## Package-specific boundaries
 
+- `evdi` ships DisplayLink's `libevdi`, while `linux-omarchy`, `linux-omarchy-eevdf`, and `linux-omarchy-muqss` build the matching kernel-signed `$pkgbase-evdi` modules (`tests/evdi-lockstep.sh`). It sets `"review": true` so upstream sync PRs open as drafts for a maintainer to update `_evdiver`, checksums, and `pkgrel` in all three kernels in the same PR, and to check that the AUR `displaylink` accepts the new release (6.4 requires `evdi<1.16`).
 - `nvidia-580xx-utils` (building `nvidia-580xx-utils`, `nvidia-580xx-dkms`, and `opencl-nvidia-580xx`) and `lib32-nvidia-580xx-utils` serve Maxwell, Pascal, and Volta GPUs on NVIDIA's closed-source R580 branch. Turing and newer GPUs use the mainline branch (`nvidia-utils`, `lib32-nvidia-utils`, `nvidia-open-dkms`, and `linux-omarchy-nvidia-open`). Pacman `provides` and `conflicts` keep the two branches mutually exclusive on one system. GPU family detection lives in `omarchy` (`omarchy-hw-nvidia-gsp` and `omarchy-hw-nvidia-without-gsp`), not in package headers. Both 580xx recipes watch NVIDIA's GeForce Linux x64 lookup feed (GeForce 10 Series, GTX 1080) and filter it to `580.*` `XFree86` runfiles. The `download.nvidia.com/XFree86/Linux-x86_64/` index stopped regenerating on 18 November 2026. Tesla's `releases.json` includes Data Center hotfixes absent from `XFree86` and omits display-only kernel fixes. NVIDIA maintains R580 as a Long Term Support Branch with kernel compatibility and security fixes through June 2028 for Data Center. GeForce and Quadro GPUs receive critical security updates through October 2028 (NVIDIA KB 3142, KB 5676, and KB 5706). `linux-omarchy`, `linux-omarchy-eevdf`, and `linux-omarchy-muqss` build prebuilt, kernel-signed `$pkgbase-nvidia-580xx` modules in lockstep with `nvidia-580xx-utils` (`tests/nvidia-580xx-lockstep.sh`), while `nvidia-580xx-dkms` remains available for non-Omarchy kernels. Both R580 recipes set `"review": true` so upstream sync PRs open as drafts for a maintainer to update `_nvidia580ver`, checksums, patch copies, and `pkgrel` in all three x86_64 kernels in the same PR. After NVIDIA ends R580 support in 2028, forward-porting to newer kernels becomes best-effort. When R580 stops building against the current kernel, Omarchy drops `$pkgbase-nvidia-580xx` and transitions Maxwell, Pascal, and Volta users off the exact-pinned split onto `nouveau` (with its Maxwell+ signed-firmware and re-clocking limits) or a Turing+ GPU so kernel upgrades are not blocked.
 - The current driver follows Arch's `nvidia-utils`. Its `.omarchy/upstream.sh` runs `bin/bump-nvidia` when Arch moves, which sets the release in `nvidia-utils`, `nvidia-open-dkms`, `lib32-nvidia-utils` and every `linux-omarchy` kernel's `_nvidiaver`, bumps the kernels' `pkgrel` so their `-nvidia-open` modules are rebuilt, and swaps the checksums of NVIDIA's three files. Their `"lockstep": "nvidia"` puts all of it in one PR, which `tests/nvidia-open-lockstep.sh` holds together and which builds every kernel before it merges. An ARM patch that no longer applies leaves the PR red for a maintainer. A maintainer can run `bin/bump-nvidia <version>` the same way.
 - Hardware-specific packages keep their declared architectures; this migration does not invent ARM binaries for x86-only upstreams.
