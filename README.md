@@ -394,6 +394,13 @@ the full plan is kept as the `promote-record-<run-id>` artifact for 90 days,
 and a run that publishes appends to the [publish log](#read-the-publish-log)
 with who ran it.
 
+`bin/simulate-world` simulates an entire channel (`[omarchy]` plus Arch
+`core`/`extra`/`multilib` or `alarm`) in Python via `libalpm` before a publish,
+promotion, or retirement. It checks dependency closure, real `libalpm` install
+and `-Syu` upgrade transactions, `rebuild_on` `.BUILDINFO`/`PROFILE.json` ABI
+parity, lockstep groups, split-package version coherence, forward-only `vercmp`
+ordering, cross-repo `*.files` collisions, and dropped public SONAMEs.
+
 ### Check that a version is live
 
 What the recipe says, from an up-to-date checkout of `master` (`<recipe>` is
