@@ -129,21 +129,19 @@ Questions and problems: open an issue on this repository.
    Builds cost machines, so they run for trusted authors only.
 2. **CI builds the package** for each architecture and runs the tests. The
    required checks are `result`, `self-tests` and `build-isolation`.
-3. **It merges itself when green**, if the author is a collaborator, bot, or
-   vouched author and it changes only package files; otherwise a maintainer
-   merges it.
+3. **A maintainer merges it once green.** Only automated bot PRs merge
+   themselves; human and vouched PRs always wait for a maintainer.
 4. **It is published to `edge`** within minutes of merging, and reaches
    `rc` and `stable` when those channels are next
    [promoted](#promote-a-channel). Say so in the PR if you think the
    package should reach `stable` immediately (the fast ring).
 
-Keep a package PR to these files, or it needs a maintainer to merge it by
-hand:
+Keep a package PR to these files:
 
 - anything under `pkgbuilds/`
 - a new test under `tests/`
 - the directory lines `bin/release-owners` writes in `release/owners.json`.
-  An `approved` line always needs a maintainer.
+  An `approved` line always needs a maintainer review.
 
 Changes to `bin/`, `helpers/`, `build/` or the workflows go in a separate PR,
 first: a PR's packages are built with `master`'s tooling, not its own.
@@ -594,23 +592,24 @@ An unknown author's PR shows **Awaiting build approval** and stays blocked
 until one of those applies. An author denounced in `VOUCHED.td` cannot be
 overridden by the label.
 
-A PR from a collaborator, bot or vouched author also merges itself,
-unless the author is listed in `MERGE_BY_HAND` in
-`.github/scripts/auto-merge-pr.cjs`.
-`auto-merge-pr.yml` enables auto-merge when
-the PR targets `master`, is open, is not a draft, and changes only packages:
-files under `pkgbuilds/`, new files under `tests/`, and the lines of
-`release/owners.json` that `bin/release-owners` writes. Anything touching
-workflows, `test.yml` included, scripts, build tooling, an existing test, or
-an EFI-signed recipe (`linux-omarchy`, `linux-omarchy-efi-signed`,
-`systemd-boot-omarchy-signed`) needs a maintainer to merge it (EFI recipes
-also require a non-author maintainer approval before signing). The omarchy-pkgs-merge GitHub App arms it, so
-the merge starts `publish.yml`. Before it writes, the workflow decides again
-from the PR as it is then. A PR that stops qualifying, or moves off `master`,
-loses auto-merge.
+Human and vouched PRs never auto-merge on their own; a maintainer merges them
+by hand once checks pass. Only automated bot PRs qualify for auto-merge:
+`package-prs.yml` and `auto-merge-pr.yml` enable auto-merge (through
+`.github/scripts/auto-merge-pr.cjs`) when a bot PR targets `master`, is open,
+is not a draft, and changes only packages: files under `pkgbuilds/`, new files
+under `tests/`, and the lines of `release/owners.json` that
+`bin/release-owners` writes. Anything from a human author, or anything touching
+workflows, `test.yml` included, scripts, build tooling, an existing test, or an
+EFI-signed recipe (`linux-omarchy`, `linux-omarchy-efi-signed`,
+`systemd-boot-omarchy-signed`) needs a maintainer to merge it (EFI recipes also
+require a non-author maintainer approval before signing). The
+omarchy-pkgs-merge GitHub App arms it, so the merge starts `publish.yml`.
+Before it writes, `auto-merge-pr.yml` decides again from the PR as it is then.
+Any PR that does not qualify (including a bot PR that receives a tooling push
+or moves off `master`, or a human PR armed earlier) loses auto-merge.
 
-- `build-approved` only gates PR builds; it does not enable auto-merge for
-  unknown authors, and runs it already released keep going if removed.
+- `build-approved` only gates PR builds; it does not enable auto-merge, and
+  runs it already released keep going if removed.
 - If the builds do not start a few minutes after labelling, remove the label
   and apply it again.
 - Evaluate a PR by hand: `gh workflow run auto-merge-pr.yml -f pr=<number>`.
@@ -786,7 +785,7 @@ docs/                          Reference
 | `promote.yml` | dispatch | Promote channel: `edge` → `rc`, `rc` → `stable` |
 | `release-rc.yml` | dispatch | Build release candidate: the `rc` branch's pins into `rc`, then `edge` |
 | `unpublish.yml` | dispatch | Removes retired packages from channel databases |
-| `auto-merge-pr.yml` | PR events, dispatch | Enables auto-merge on trusted package PRs |
+| `auto-merge-pr.yml` | PR events, dispatch | Enables auto-merge on eligible bot package PRs and withdraws it when a PR stops qualifying |
 | `approve-pr.yml` | PR events | Releases or reruns a `build-approved` PR's runs and clears the label after new commits or reopen |
 | `sync-upstream.yml` | every 5 minutes, hourly and every 6 hours, dispatch | Upstream release and branch-tip PRs, with a result notification for either package group |
 | `sync-rebuilds.yml` | every hour, dispatch | Dependency rebuild PR |
