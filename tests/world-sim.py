@@ -769,5 +769,44 @@ class WorldSimTests(unittest.TestCase):
             rc2, res2, err2 = run_sim("--arch", "x86_64", "--after-dir", str(d), "--pkgbuilds-dir", str(meta), "--skip-files", "--skip-rebuild-abi", "--audit")
             self.assertEqual(rc2, 0, f"expected PASS when --skip-rebuild-abi is explicitly set: rc={rc2} err={err2} res={res2}")
 
+
+    def test_20_retiring_omarchy_dep_breaks_unchanged_omarchy_consumer(self) -> None:
+        """Retiring omarchy/libfoo while leaving unchanged omarchy/app depending on it fails differential mode."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            before, after = root / "before", root / "after"
+            for d in (before, after):
+                make_repo_db(d / "core.db", self._base_core())
+                make_repo_db(d / "extra.db", [])
+                make_repo_db(d / "multilib.db", [])
+            make_repo_db(before / "omarchy.db", [
+                {"name": "libfoo", "version": "1.0-1"},
+                {"name": "app", "version": "1.0-1", "depends": ["libfoo"]},
+            ])
+            make_repo_db(after / "omarchy.db", [
+                {"name": "app", "version": "1.0-1", "depends": ["libfoo"]},
+            ])
+            rc, res, err = run_sim("--arch", "x86_64", "--before-dir", str(before), "--after-dir", str(after), "--pkgbuilds-dir", str(self.meta_dir), "--skip-files")
+            self.assertEqual(rc, 1, f"expected retiring omarchy dep to fail unchanged omarchy consumer: rc={rc} err={err} res={res}")
+            self.assertTrue(any(f["gate"] == "alpm-install" and f["package"] == "app" for f in res["failures"]), f"got: {res['failures']}")
+
+    def test_21_new_arch_consumer_of_unchanged_shadowed_pkg(self) -> None:
+        """A newly added Arch package pinning a newer version of an unchanged shadowed [omarchy] pkg fails differential mode."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            before, after = root / "before", root / "after"
+            for d in (before, after):
+                make_repo_db(d / "core.db", self._base_core())
+                make_repo_db(d / "multilib.db", [])
+                make_repo_db(d / "omarchy.db", [{"name": "tool", "version": "1.0-1"}])
+            make_repo_db(before / "extra.db", [{"name": "tool", "version": "1.0-1"}])
+            make_repo_db(after / "extra.db", [
+                {"name": "tool", "version": "2.0-1"},
+                {"name": "voice", "version": "2.0-1", "depends": ["tool=2.0-1"]},
+            ])
+            rc, res, err = run_sim("--arch", "x86_64", "--before-dir", str(before), "--after-dir", str(after), "--pkgbuilds-dir", str(self.meta_dir), "--skip-files")
+            self.assertEqual(rc, 1, f"expected new Arch consumer of unchanged shadowed pkg to fail: rc={rc} err={err} res={res}")
+            self.assertTrue(any(f["gate"] == "alpm-install" and f["package"] == "extra/voice" for f in res["failures"]), f"got: {res['failures']}")
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -473,24 +473,39 @@ def gate_alpm(
         | (set(before.effective) - set(after.effective))
     ) if before is not None else set(om_after)
 
-    # 1. Installs: [omarchy] pkgs + versioned shadowed Arch rdeps + retired-provider Arch rdeps
-    install_jobs: list[tuple[str, list[str]]] = [
-        (n, [f"omarchy/{n}"]) for n in sorted(om_after) if not n.endswith("-debug") and (not diff_mode or n in changed)
-    ]
-    shadowed_syms: set[str] = set()
-    for n in after.shadowed:
-        if not diff_mode or n in changed:
-            shadowed_syms.add(n)
-            shadowed_syms.update(split_dep(pr)[0] for pr in om_after[n]["provides"])
+    # 1. Installs: [omarchy] pkgs (incl. consumers of retired/changed deps) + shadowed/retired Arch rdeps
     retired_syms = (before.om_provides - after.om_provides) if before is not None else set()
+    changed_syms: set[str] = set(changed)
+    for w in (after, before):
+        if w is not None:
+            for n in changed:
+                if n in w.effective:
+                    changed_syms.update(split_dep(pr)[0] for pr in w.effective[n][1]["provides"])
+    install_jobs: list[tuple[str, list[str]]] = [
+        (n, [f"omarchy/{n}"])
+        for n, pkg in sorted(om_after.items())
+        if not n.endswith("-debug") and (
+            not diff_mode
+            or n in changed
+            or any(split_dep(d)[0] in retired_syms or (split_dep(d)[1] is not None and split_dep(d)[0] in changed_syms) for d in pkg["depends"])
+        )
+    ]
+    all_shadowed_syms: set[str] = set()
+    changed_shadowed_syms: set[str] = set()
+    for n in after.shadowed:
+        syms = {n} | {split_dep(pr)[0] for pr in om_after[n]["provides"]}
+        all_shadowed_syms |= syms
+        if n in changed:
+            changed_shadowed_syms |= syms
     seen_inst = {lbl for lbl, _ in install_jobs}
     for r in after.repos[1:]:
         for n, pkg in sorted(after.dbs[r].items()):
             if n in om_after or n.endswith("-debug") or f"{r}/{n}" in seen_inst:
                 continue
+            watch_shadowed = all_shadowed_syms if (not diff_mode or n in changed) else changed_shadowed_syms
             for dep in pkg["depends"]:
                 dn, op, _ = split_dep(dep)
-                if (dn in shadowed_syms and op is not None and not (dn in om_after and packages_conflict(om_after[dn], pkg, include_replaces=True))) or dn in retired_syms:
+                if (dn in watch_shadowed and op is not None and not (dn in om_after and packages_conflict(om_after[dn], pkg, include_replaces=True))) or dn in retired_syms:
                     seen_inst.add(f"{r}/{n}")
                     install_jobs.append((f"{r}/{n}", [f"{r}/{n}"]))
                     break
