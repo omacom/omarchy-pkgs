@@ -12,13 +12,16 @@ import importlib.util
 import io
 import json
 import os
+import ssl
 import subprocess
 import tarfile
 import tempfile
 import threading
 import unittest
+import urllib.error
 import urllib.parse
 from pathlib import Path
+from unittest import mock
 
 import yaml
 
@@ -74,7 +77,8 @@ def start_server(dispatch):
             self.send_response(code)
             for k, v in hdrs.items():
                 self.send_header(k, v)
-            self.send_header("Content-Length", str(len(out)))
+            if not any(k.lower() == "content-length" for k in hdrs):
+                self.send_header("Content-Length", str(len(out)))
             self.end_headers()
             self.wfile.write(out)
 
@@ -535,6 +539,221 @@ class ShadowReleaseTests(unittest.TestCase):
         self.assertEqual(cour_job["permissions"]["id-token"], "write")
         self.assertIn("needs.release.outputs.uploaded == 'true'", cour_job["if"])
         self.assertNotIn("secrets.", yaml.safe_dump({"d": db_job, "r": rel_job, "c": cour_job}))
+
+
+    def test_download_file_retries_transient_errors_and_fails_closed(self):
+        payload = b"PKGBYTES" * 1024
+        payload_sha = sha256_bytes(payload)
+        counts: dict[str, int] = {}
+
+        def dispatch(method, path, headers, body):
+            p = urllib.parse.urlsplit(path).path
+            counts[p] = counts.get(p, 0) + 1
+            n = counts[p]
+            if p == "/egress-503":
+                if n <= 2:
+                    return 503, {}, b"Egress is over the account limit."
+                return 200, {}, payload
+            if p == "/rate-limit-429":
+                if n == 1:
+                    return 429, {"Retry-After": "7"}, b"slow down"
+                if n == 2:
+                    return 429, {"Retry-After": "9" * 400}, b"still busy"
+                return 200, {}, payload
+            if p == "/redirect-5th":
+                return 302, {"Location": f"{base}/redirect-target"}, b""
+            if p == "/redirect-target":
+                return (503, {}, b"busy") if n <= 4 else (200, {}, payload)
+            if p == "/truncated":
+                if n == 1:
+                    return 200, {"Content-Length": str(len(payload)), "Connection": "close"}, payload[:16]
+                return 200, {}, payload
+            if p == "/always-503":
+                return 503, {}, b"Egress is over the account limit."
+            if p == "/missing-404":
+                return 404, {}, b"not found"
+            if p == "/forbidden-403":
+                return 403, {}, b"forbidden"
+            return 404, {}, b"404"
+
+        srv, base = start_server(dispatch)
+        try:
+            with tempfile.TemporaryDirectory() as td, mock.patch.object(MOD.time, "sleep") as sleep_mock:
+                root = Path(td)
+
+                # 503 -> 503 -> 200 succeeds with intact bytes and no leftover .tmp
+                dest = root / "pkg.tar.zst"
+                MOD.download_file(f"{base}/egress-503", dest, sha=payload_sha, size=len(payload))
+                self.assertEqual(dest.read_bytes(), payload)
+                self.assertFalse(dest.with_suffix(dest.suffix + ".tmp").exists())
+                self.assertEqual(counts["/egress-503"], 3)
+                self.assertEqual(sleep_mock.call_count, 2)
+                for call in sleep_mock.call_args_list:
+                    self.assertGreater(call.args[0], 0.0)
+                    self.assertLessEqual(call.args[0], MOD.HTTP_RETRY_MAX_DELAY)
+
+                # 429 honors integer Retry-After and caps oversized values
+                sleep_mock.reset_mock()
+                dest_429 = root / "pkg-429.tar.zst"
+                MOD.download_file(f"{base}/rate-limit-429", dest_429, sha=payload_sha, size=len(payload))
+                self.assertEqual(dest_429.read_bytes(), payload)
+                self.assertEqual(counts["/rate-limit-429"], 3)
+                self.assertEqual([c.args[0] for c in sleep_mock.call_args_list], [7.0, MOD.HTTP_RETRY_MAX_DELAY])
+
+                # Truncated mid-stream body cleans up partial .tmp and retries cleanly
+                sleep_mock.reset_mock()
+                dest_trunc = root / "pkg-trunc.tar.zst"
+                MOD.download_file(f"{base}/truncated", dest_trunc, sha=payload_sha, size=len(payload))
+                self.assertEqual(dest_trunc.read_bytes(), payload)
+                self.assertFalse(dest_trunc.with_suffix(dest_trunc.suffix + ".tmp").exists())
+                self.assertEqual(counts["/truncated"], 2)
+                self.assertEqual(sleep_mock.call_count, 1)
+
+                # Redirected URL succeeds on attempt 5 without tripping HTTPRedirectHandler max_repeats
+                sleep_mock.reset_mock()
+                dest_redir = root / "pkg-redir.tar.zst"
+                MOD.download_file(f"{base}/redirect-5th", dest_redir, sha=payload_sha, size=len(payload))
+                self.assertEqual(dest_redir.read_bytes(), payload)
+                self.assertEqual(counts["/redirect-target"], 5)
+                self.assertEqual(sleep_mock.call_count, 4)
+
+                # Persistent 503 exhausts retries, closes HTTPError, and leaves no files
+                sleep_mock.reset_mock()
+                dest_503 = root / "pkg-503.tar.zst"
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    MOD.download_file(f"{base}/always-503", dest_503, sha=payload_sha, size=len(payload))
+                self.assertEqual(ctx.exception.code, 503)
+                self.assertEqual(counts["/always-503"], MOD.HTTP_MAX_ATTEMPTS)
+                self.assertEqual(sleep_mock.call_count, MOD.HTTP_MAX_ATTEMPTS - 1)
+                self.assertFalse(dest_503.exists())
+                self.assertFalse(dest_503.with_suffix(dest_503.suffix + ".tmp").exists())
+
+                # Non-retryable 404 and 403 fail immediately on attempt 1 without sleeping
+                for path, code in (("/missing-404", 404), ("/forbidden-403", 403)):
+                    sleep_mock.reset_mock()
+                    dest_err = root / f"pkg-{code}.tar.zst"
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        MOD.download_file(f"{base}{path}", dest_err)
+                    self.assertEqual(ctx.exception.code, code)
+                    self.assertEqual(counts[path], 1)
+                    self.assertEqual(sleep_mock.call_count, 0)
+                    self.assertFalse(dest_err.exists())
+                    self.assertFalse(dest_err.with_suffix(dest_err.suffix + ".tmp").exists())
+
+                # TLS certificate verification failure is non-retryable and fails on attempt 1
+                sleep_mock.reset_mock()
+                tls_calls = 0
+
+                def bad_cert(*args, **kwargs):
+                    nonlocal tls_calls
+                    tls_calls += 1
+                    raise urllib.error.URLError(ssl.SSLCertVerificationError(1, "bad cert"))
+
+                with mock.patch.object(MOD.urllib.request, "urlopen", side_effect=bad_cert):
+                    with self.assertRaises(urllib.error.URLError):
+                        MOD.download_file(f"{base}/tls-fail", root / "pkg-tls.tar.zst")
+                self.assertEqual(tls_calls, 1)
+                self.assertEqual(sleep_mock.call_count, 0)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_http_req_and_deliver_retry_transient_get_only(self):
+        counts: dict[str, int] = {}
+        pkg_art = b"ARTPKG"
+
+        def dispatch(method, path, headers, body):
+            p = urllib.parse.urlsplit(path).path
+            key = f"{method}:{p}"
+            counts[key] = counts.get(key, 0) + 1
+            n = counts[key]
+            if p == "/get-503":
+                return (503, {}, b"Egress is over the account limit.") if n <= 2 else (200, {}, b"ok-body")
+            if p == "/get-always-503":
+                return 503, {}, b"still overloaded"
+            if p == "/get-404":
+                return 404, {}, b"gone"
+            if p == "/post-503":
+                return 503, {}, b"no retry on post"
+            if p == "/oidc":
+                aud = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query).get("audience", [""])[0]
+                return 200, {}, json.dumps({"value": f"jwt:{aud}"}).encode()
+            if p == "/api/repos/omacom/omarchy-pkgs/actions/artifacts/909/zip":
+                return 302, {"Location": f"{base}/blob/909-v{n}"}, b""
+            if p in ("/blob/909-v1", "/blob/909-v2"):
+                return (503, {}, b"Egress is over the account limit.") if n == 1 else (403, {}, b"expired SAS")
+            if p == "/blob/909-v3":
+                return 200, {}, pkg_art
+            if p.startswith("/intake/v1/objects/"):
+                parts = p.removeprefix("/intake/v1/objects/").split("/")
+                if method == "POST" and len(parts) == 2:
+                    return 201, {}, json.dumps({"upload": "u1", "upload_id": "id1", "part_size": 16, "parts": 1}).encode()
+                if method == "PUT" and len(parts) == 4:
+                    return 200, {}, json.dumps({"etag": "e1"}).encode()
+                if method == "POST" and len(parts) == 3:
+                    return 200, {}, b'{"status":"uploaded"}'
+            if p == "/publish/v1/publish":
+                return 200, {}, b'{"status":"published","generation":1}'
+            return 404, {}, b"404"
+
+        srv, base = start_server(dispatch)
+        orig_api = MOD.GITHUB_API
+        orig_env = {k: os.environ.get(k) for k in ("GH_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN")}
+        try:
+            with tempfile.TemporaryDirectory() as td, mock.patch.object(MOD.time, "sleep") as sleep_mock:
+                status, _, body = MOD.http_req(f"{base}/get-503")
+                self.assertEqual((status, body), (200, b"ok-body"))
+                self.assertEqual(counts["GET:/get-503"], 3)
+                self.assertEqual(sleep_mock.call_count, 2)
+
+                sleep_mock.reset_mock()
+                status, _, body = MOD.http_req(f"{base}/get-always-503")
+                self.assertEqual((status, body), (503, b"still overloaded"))
+                self.assertEqual(counts["GET:/get-always-503"], MOD.HTTP_MAX_ATTEMPTS)
+                self.assertEqual(sleep_mock.call_count, MOD.HTTP_MAX_ATTEMPTS - 1)
+
+                sleep_mock.reset_mock()
+                status, _, _ = MOD.http_req(f"{base}/get-404")
+                self.assertEqual(status, 404)
+                self.assertEqual(counts["GET:/get-404"], 1)
+                self.assertEqual(sleep_mock.call_count, 0)
+
+                sleep_mock.reset_mock()
+                status, _, body = MOD.http_req(f"{base}/post-503", method="POST", data=b"{}")
+                self.assertEqual((status, body), (503, b"no retry on post"))
+                self.assertEqual(counts["POST:/post-503"], 1)
+                self.assertEqual(sleep_mock.call_count, 0)
+
+                # cmd_deliver open_source retries transient 503 on artifact stream open
+                sleep_mock.reset_mock()
+                root = Path(td)
+                rel_dir, db_dir = root / "rel", root / "db"
+                rel_dir.mkdir()
+                db_dir.mkdir()
+                (rel_dir / "manifest.json").write_text(json.dumps({
+                    "channel": "edge", "arch": "x86_64", "generation": 1,
+                    "objects": [{"name": "art-1-1-x86_64.pkg.tar.zst", "kind": "package", "sha256": sha256_bytes(pkg_art), "size": len(pkg_art)}],
+                }))
+                (rel_dir / "sources.json").write_text(json.dumps({"art-1-1-x86_64.pkg.tar.zst": 909}))
+                (rel_dir / "signatures.json").write_text("{}")
+                (rel_dir / "envelope.json").write_text("{}")
+                MOD.GITHUB_API = f"{base}/api"
+                os.environ.update({
+                    "GH_TOKEN": "tok",
+                    "ACTIONS_ID_TOKEN_REQUEST_URL": f"{base}/oidc",
+                    "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "rtok",
+                })
+                rc = MOD.main(["deliver", "--intake-url", f"{base}/intake", "--publish-url", f"{base}/publish", "--live-url", f"{base}/live", "--repo", "omacom/omarchy-pkgs", "--release-dir", str(rel_dir), "--db-dir", str(db_dir)])
+                self.assertEqual(rc, 0)
+                self.assertEqual(counts["GET:/api/repos/omacom/omarchy-pkgs/actions/artifacts/909/zip"], 3)
+                self.assertEqual(counts["GET:/blob/909-v3"], 1)
+                self.assertEqual(sleep_mock.call_count, 2)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            MOD.GITHUB_API = orig_api
+            for k, v in orig_env.items():
+                os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
 
 
 if __name__ == "__main__":
