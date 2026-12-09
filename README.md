@@ -322,18 +322,22 @@ a local checkout.
 
 ### Retire a package
 
-1. Delete `pkgbuilds/<package>/` in a PR and merge it.
+1. Delete `pkgbuilds/<package>/` in a PR and merge it, or remove the dropped
+   output from `pkgname=(...)` when retiring one split package from a live
+   recipe.
 2. Remove it from the channel databases:
 
    ```bash
    gh workflow run unpublish.yml -R omacom/omarchy-pkgs \
-     -f packages="<pkgbase> ..." -f channels="edge rc stable"
+     -f packages="<pkgbase-or-split-pkgname> ..." -f channels="edge rc stable"
    ```
 
-   It removes every entry built from those pkgbases, split and `-debug`
-   packages included, from both architectures. It refuses a package that
-   still has a recipe on `master`. Package files stay in the bucket: nothing
-   references them once the entries are gone.
+   Passing a retired `pkgbase` removes every entry built from it, split and
+   `-debug` packages included, from any architecture no recipe publishes it
+   to. Passing a retired split `pkgname` removes only that output while
+   leaving its active sibling untouched. Any `pkgbase` or split `pkgname`
+   still published by a recipe on `master` is refused. Package files stay in
+   the bucket: nothing references them once the entries are gone.
 
 ### Promote a channel
 

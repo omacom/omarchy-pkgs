@@ -40,7 +40,8 @@ fi
 mkpkg alpha >/dev/null & p1=$!
 mkpkg beta >/dev/null & p2=$!
 mkpkg split split-extra >/dev/null & p3=$!
-for p in "$p1" "$p2" "$p3"; do wait "$p"; done
+mkpkg gamma gamma-retired >/dev/null & p4=$!
+for p in "$p1" "$p2" "$p3" "$p4"; do wait "$p"; done
 
 unpub() { "$ROOT/bin/unpublish-packages" --remote "$REMOTE" --mirror edge --arch x86_64 "$@" >"$T/out" 2>&1; }
 entries() { tar -tf "$REMOTE/edge/x86_64/omarchy.db.tar.zst" | grep '/$' | tr -d / | sort | tr '\n' ' '; }
@@ -88,7 +89,7 @@ rm "$REMOTE/edge/x86_64/omarchy.db"
 
 # Bootstrap channel with alpha, beta, and split/split-extra.
 "$ROOT/bin/publish-artifact" --init --remote "$REMOTE" --mirror edge --arch x86_64 \
-  "$T/src/alpha"/*.pkg.tar.zst "$T/src/beta"/*.pkg.tar.zst "$T/src/split"/*.pkg.tar.zst >"$T/out" 2>&1 \
+  "$T/src/alpha"/*.pkg.tar.zst "$T/src/beta"/*.pkg.tar.zst "$T/src/split"/*.pkg.tar.zst "$T/src/gamma"/*.pkg.tar.zst >"$T/out" 2>&1 \
   || fail "bootstrap publish"
 
 # Transient rclone lsf error (rc=1 / rc=5) fails closed and leaves db intact.
@@ -110,8 +111,12 @@ else
     && pass "unpublish fails closed when rclone lsf emits db name before failing" || fail "unpub partial stdout"
 fi
 
+# Unpublishing a single retired split pkgname removes only that entry and keeps its sibling.
+unpub gamma-retired && [[ "$(entries)" == "alpha-1.0-1 beta-1.0-1 gamma-1.0-1 split-1.0-1 split-extra-1.0-1 " ]] \
+  && pass "unpublishing a retired split pkgname removes only that entry" || fail "split pkgname unpublish: $(entries)"
+
 # Unpublishing a split pkgbase removes all split outputs and keeps the rest.
-unpub split && [[ "$(entries)" == "alpha-1.0-1 beta-1.0-1 " ]] \
+unpub split gamma && [[ "$(entries)" == "alpha-1.0-1 beta-1.0-1 " ]] \
   && pass "unpublishing a pkgbase removes its split packages and keeps others" || fail "split unpublish: $(entries)"
 
 # Re-running for an already-absent package is a clean no-op.
