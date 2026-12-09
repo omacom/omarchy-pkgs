@@ -79,12 +79,16 @@ not use)", whenever the tuning is not running:
 - while EasyEffects is active
 - if the tuning service fails
 
-In those states the default output is **not** the speakers. The raw output
-ranks lowest on purpose, and in Pro Audio mode the three HDMI / DisplayPort
-outputs exist even with nothing plugged in. So sound goes to
-"HDMI / DisplayPort 1" and the laptop is silent. That is the intended, safe failure:
-the speakers never get unfiltered full-range sound unless someone picks "Raw
-speakers" deliberately. To get sound back, run `omarchy audio tuning on`.
+`omarchy audio tuning off` makes the raw output the default on purpose: that is
+what switching the tuning off asks for, so the speakers then play unfiltered.
+Keep the volume low in that state.
+
+In the other three states nothing selects the raw output. It ranks lowest on
+purpose, and in Pro Audio mode the three HDMI / DisplayPort outputs exist even
+with nothing plugged in, so sound goes to "HDMI / DisplayPort 1" and the laptop
+is silent. That is the intended, safe failure: the speakers never get
+unfiltered full-range sound unless someone asks for it. To get sound back, run
+`omarchy audio tuning on`.
 
 ## Safety
 
