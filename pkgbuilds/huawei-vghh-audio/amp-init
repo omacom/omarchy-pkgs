@@ -52,6 +52,30 @@ def amps_present(sysfs="/sys"):
     """True once the I2C controller has probed all three amplifiers."""
     return all(os.path.exists(os.path.join(sysfs, "bus/i2c/devices", f"i2c-{d}")) for d in AMP_DEVICES)
 
+
+# The amplifiers are ACPI devices of their own, probed independently of the
+# sound card, and their /dev/i2c-* nodes come from udev after that. At boot this
+# can run first, so wait a bounded time rather than fail at once.
+AMP_WAIT_SECONDS = 10
+
+
+def wait_for_amps(sysfs, dev, timeout=AMP_WAIT_SECONDS, interval=0.25, sleep=time.sleep, clock=time.monotonic):
+    """True once all amplifiers and their I2C device nodes exist, False after the timeout."""
+    def ready():
+        if not amps_present(sysfs):
+            return False
+        try:
+            return all(os.path.exists(os.path.join(dev, f"i2c-{bus_of(d, sysfs)}")) for d in AMP_DEVICES)
+        except RuntimeError:
+            return False
+
+    deadline = clock() + timeout
+    while not ready():
+        if clock() >= deadline:
+            return False
+        sleep(interval)
+    return True
+
 # (ACPI device, address, role, plain registers, table)
 CHIPS = [
     ("HWSP0001:00", 0x69, "tweeter",
@@ -72,9 +96,9 @@ class rdwr(ctypes.Structure):
     _fields_ = [("msgs", ctypes.POINTER(i2c_msg)), ("nmsgs", ctypes.c_uint32)]
 
 
-def bus_of(acpi_dev):
+def bus_of(acpi_dev, sysfs="/sys"):
     """Find the I2C bus number from the ACPI device, since numbering can change."""
-    path = os.path.realpath(f"/sys/bus/i2c/devices/i2c-{acpi_dev}")
+    path = os.path.realpath(os.path.join(sysfs, "bus/i2c/devices", f"i2c-{acpi_dev}"))
     parent = os.path.basename(os.path.dirname(path))
     if not parent.startswith("i2c-") or not parent[4:].isdigit():
         raise RuntimeError(f"cannot find I2C bus for {acpi_dev}")
@@ -98,15 +122,32 @@ class Chip:
         fcntl.ioctl(self.fd, I2C_RDWR, rdwr(m, 1))
 
 
+def restore_running(chip):
+    """Lock the registers, unmute and leave high impedance, each step on its own.
+
+    Runs whatever happened before it, so one failed write cannot leave the chip
+    muted; and a failed step does not skip the steps after it."""
+    errors = []
+    for reg, val, pause in ((0x0B, 0x0000, 0), (0x11, 0x0000, 0.01), (0x30, RUN_30, 0), (0x11, RUN_11, 0.02)):
+        try:
+            chip.wr(reg, val)
+        except Exception as e:
+            errors.append(f"restore {reg:#04x}={val:#06x}: {e}")
+            print(f"  {errors[-1]}", file=sys.stderr)
+        time.sleep(pause)
+    return errors
+
+
 def main():
     sysfs = os.environ.get("HUAWEI_VGHH_SYSFS", "/sys")
+    dev = os.environ.get("HUAWEI_VGHH_DEV", "/dev")
     if not hardware_matches(sysfs):
         print("not a Huawei VGHH-XX; nothing written")
         sys.exit(0)
-    if not amps_present(sysfs):
-        print("Huawei VGHH-XX amplifiers not found on the I2C bus yet; nothing written")
-        sys.exit(1)
     dry, status = "--dry-run" in sys.argv, "--status" in sys.argv
+    if not (amps_present(sysfs) if dry else wait_for_amps(sysfs, dev, timeout=AMP_WAIT_SECONDS)):
+        print(f"Huawei VGHH-XX amplifiers not found on the I2C bus after {AMP_WAIT_SECONDS} s; nothing written")
+        sys.exit(1)
     fds, failed = {}, False
     for acpi_dev, addr, role, regs, table in CHIPS:
         label = f"{role} ({acpi_dev} {addr:#04x})"
@@ -114,9 +155,9 @@ def main():
             print(f"{label}: would write {len(regs)} registers and {len(table)} table entries")
             continue
         try:
-            bus = bus_of(acpi_dev)
+            bus = bus_of(acpi_dev, sysfs)
             if bus not in fds:
-                fds[bus] = os.open(f"/dev/i2c-{bus}", os.O_RDWR)
+                fds[bus] = os.open(os.path.join(dev, f"i2c-{bus}"), os.O_RDWR)
             c = Chip(fds[bus], addr)
             ident, s30, s11 = c.rd(0x03), c.rd(0x30), c.rd(0x11)
             if status:
@@ -127,18 +168,17 @@ def main():
                 raise RuntimeError(f"unexpected chip ID {ident:#06x}")
             if (s30, s11) != (RUN_30, RUN_11):
                 raise RuntimeError(f"unexpected state 0x30={s30:#06x} 0x11={s11:#06x}")
-            c.wr(0x30, 0x333C); time.sleep(0.03)   # mute with fade
-            c.wr(0x11, 0x0100); time.sleep(0.01)   # outputs high-impedance
             try:
-                c.wr(0x0B, 0x0091); time.sleep(0.01)  # access key on
+                c.wr(0x30, 0x333C); time.sleep(0.03)   # mute with fade
+                c.wr(0x11, 0x0100); time.sleep(0.01)   # outputs high-impedance
+                c.wr(0x0B, 0x0091); time.sleep(0.01)   # access key on
                 for reg, val in regs + table:
                     c.wr(reg, val)
                 bad = [(r, v, c.rd(r)) for r, v in regs if c.rd(r) != v]
             finally:
-                c.wr(0x0B, 0x0000)
-                c.wr(0x11, 0x0000); time.sleep(0.01)
-                c.wr(0x30, RUN_30)
-                c.wr(0x11, RUN_11); time.sleep(0.02)
+                restore_errors = restore_running(c)
+            if restore_errors:
+                raise RuntimeError("; ".join(restore_errors))
             if bad:
                 raise RuntimeError("readback mismatch " + ", ".join(f"{r:#04x} want {v:#06x} got {g:#06x}" for r, v, g in bad))
             print(f"{label}: configured")
