@@ -7,10 +7,12 @@
 #   - PCIe4 Wi-Fi root port & endpoint (0004:00:00.0, 0004:01:00.0): keep
 #     power/wakeup disabled so dw_pcie_suspend_noirq() power-cycles WL_EN via
 #     pci_pwrctrl across CX collapse instead of setting skip_pwrctrl_off=true.
-#   - USB DWC3 controllers (a000000/a200000/a600000/a800000.usb): disable
-#     wakeup across s2idle so dwc3_core_exit() powers down all USB PHYs
-#     instead of holding bi_tcxo / xo.lvl active, restoring only those
-#     previously "enabled".
+#   - USB DWC3 controllers (a000000/a200000/a600000/a800000.usb) and any child
+#     xHCI host controllers (xhci-hcd.*): disable wakeup across s2idle so
+#     dwc3_core_exit() powers down all USB PHYs instead of holding bi_tcxo /
+#     xo.lvl active, and xhci-hcd suspends for full controller power-off rather
+#     than faulting the SMMU on resume under iommu.passthrough=0; restore only
+#     those previously "enabled".
 #   - Bluetooth UART14 (a98000.serial): record the rfkill IDs of currently
 #     unblocked Bluetooth adapters and soft-block only those while asleep so
 #     hci_qca releases gcc_qupv3_wrap1_s6_clk -> bi_tcxo, then unblock only
@@ -47,7 +49,8 @@ write_sysfs() {
 }
 
 pre_suspend() {
-  local dev wakeup_file current id
+  local dev child target wakeup_file current id
+  local -a wakeup_targets=()
   mkdir -p "$run_dir"
 
   # Ensure PCIe4 Wi-Fi root port and endpoint wakeup stay disabled before CX collapse.
@@ -55,15 +58,24 @@ pre_suspend() {
     write_sysfs "$sysfs/bus/pci/devices/$dev/power/wakeup" disabled
   done
 
-  # Record and disable wakeup on USB host controllers so their PHYs power off.
+  # Record and disable wakeup on USB DWC3 controllers and any child xhci-hcd
+  # devices so their PHYs power off and xHCI suspends cleanly for controller
+  # power-off across CX collapse.
   rm -f "$state_usb"
   for dev in "${usb_devs[@]}"; do
-    wakeup_file="$sysfs/bus/platform/devices/$dev/power/wakeup"
+    wakeup_targets+=("$dev")
+    for child in "$sysfs/bus/platform/devices/$dev"/xhci-hcd.*; do
+      [[ -d $child ]] || continue
+      wakeup_targets+=("$dev/${child##*/}")
+    done
+  done
+  for target in "${wakeup_targets[@]}"; do
+    wakeup_file="$sysfs/bus/platform/devices/$target/power/wakeup"
     [[ -r $wakeup_file && -w $wakeup_file ]] || continue
     read -r current <"$wakeup_file" || continue
     if [[ $current == "enabled" ]]; then
       write_sysfs "$wakeup_file" disabled
-      printf '%s\n' "$dev" >>"$state_usb"
+      printf '%s\n' "$target" >>"$state_usb"
     fi
   done
 

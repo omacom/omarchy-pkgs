@@ -13,9 +13,9 @@ export GPG_PRIVATE_KEY=$(gpg --batch --armor --export-secret-keys 'Test <t@t>') 
 unset GNUPGHOME
 
 # minimal real packages via makepkg
-mkpkg() { # mkpkg <name> <pkgrel> <arch> [payload]
+mkpkg() { # [DEPENDS="dep ..."] mkpkg <name> <pkgrel> <arch> [payload]
   local d="$T/src/$1-$2${4:+-$4}"; mkdir -p "$d"; cd "$d"
-  printf 'pkgname=%s\npkgver=1.0\npkgrel=%s\narch=(%s)\npackage(){ install -Dm644 /dev/null "$pkgdir/usr/share/%s-%s"; echo "%s" > "$pkgdir/usr/share/%s-%s"; }\n' "$1" "$2" "$3" "$1" "$2" "${4:-payload}" "$1" "$2" > PKGBUILD
+  printf 'pkgname=%s\npkgver=1.0\npkgrel=%s\narch=(%s)\ndepends=(%s)\npackage(){ install -Dm644 /dev/null "$pkgdir/usr/share/%s-%s"; echo "%s" > "$pkgdir/usr/share/%s-%s"; }\n' "$1" "$2" "$3" "${DEPENDS:-}" "$1" "$2" "${4:-payload}" "$1" "$2" > PKGBUILD
   # CARCH so the PKGINFO records the requested arch (--ignorearch would
   # stamp the host's).
   # makepkg refuses to run as root (the CI test container does); build the
@@ -704,5 +704,34 @@ pub "$I1" "$I1_DBG" && [[ "$(entries)" == *"iota-1.0-1/ iota-debug-1.0-1/ "* ]] 
 pub "$I2" && [[ "$(entries)" == *"iota-1.0-2/ iota-debug-1.0-1/ "* ]] \
   && pass "standalone <name>-debug with different pkgbase is preserved" || fail "standalone -debug pruned"
 
+# A package pinning a version of something the channel serves needs that
+# version in the channel, or pacman quietly takes Arch's build instead.
+P1=$(mkpkg pindep 1 x86_64); P2=$(mkpkg pindep 2 x86_64)
+Q1=$(DEPENDS="'pindep=1.0-2'" mkpkg pinner 1 x86_64)
+R1=$(DEPENDS="'pindep=1.0' 'glibc>=2'" mkpkg pinloose 1 x86_64)
+pub "$P1" || fail "fixture: pindep 1"
+before=$(entries)
+! pub "$Q1" && grep -q 'pinner 1.0-1 depends on pindep=1.0-2, but edge/x86_64 serves pindep 1.0-1' "$T/out" \
+  && [[ "$(entries)" == "$before" ]] && ! ls "$REMOTE/edge/x86_64/" | grep -q '^pinner-' \
+  && pass "a pin the channel does not serve is refused before anything uploads" || fail "unserved pin published"
+pub "$P2" "$Q1" && [[ "$(entries)" == *"pindep-1.0-2/ pinner-1.0-1/ "* ]] \
+  && pass "a pin published in the same run is accepted" || fail "pin with its dependency refused"
+pub "$R1" && [[ "$(entries)" == *"pinloose-1.0-1/ "* ]] \
+  && pass "a pin without pkgrel matches any pkgrel; unserved names are Arch's" || fail "pkgrel-less pin refused"
+
 # db must verify: each package's signature checks
 ( cd "$REMOTE/edge/x86_64" && for f in *.pkg.tar.zst; do GNUPGHOME="$T/g" gpg --batch --quiet --verify "$f.sig" "$f" 2>/dev/null || { echo "FAIL: signature $f"; exit 1; }; done ) && pass "all signatures verify"
+
+# --simulate-world runs bin/simulate-world before uploading and refuses on failure.
+SIMROOT="$T/sim-pub-root"; mkdir -p "$SIMROOT/bin"
+cp -r "$ROOT/helpers" "$SIMROOT/"
+cp "$ROOT/bin/publish-artifact" "$SIMROOT/bin/"
+printf '#!/bin/bash\nprintf "%%s\n" "$*" > "%s/sim-args"\nexit 1\n' "$T" > "$SIMROOT/bin/simulate-world"
+chmod +x "$SIMROOT/bin/simulate-world"
+S1=$(mkpkg simfail 1 x86_64)
+before=$(entries)
+! "$SIMROOT/bin/publish-artifact" --remote "$REMOTE" --simulate-world --mirror edge --arch x86_64 "$S1" >"$T/out" 2>&1 \
+  && grep -q 'Refusing upload: world simulation failed' "$T/out" \
+  && grep -q -- '--allow-pending-rebuilds' "$T/sim-args" \
+  && [[ "$(entries)" == "$before" ]] && ! ls "$REMOTE/edge/x86_64/" | grep -q '^simfail-' \
+  && pass "--simulate-world failure refuses upload and leaves channel untouched" || fail "--simulate-world refusal"
