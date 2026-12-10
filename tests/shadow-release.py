@@ -306,7 +306,7 @@ class ShadowReleaseTests(unittest.TestCase):
                     return 200, {}, b'{"artifacts":[]}'
                 if p.endswith("/actions/artifacts"):
                     name = q.get("name", [""])[0]
-                    if scenario["mode"] == "reused_pr" and name == f"index-bar-aarch64-{tree}.json":
+                    if scenario["mode"] == "reused_pr" and name in (f"index-bar-aarch64-{tree}.json", f"index-fwupd-efi-omarchy-signed-x86_64-{tree}.json"):
                         return 200, {}, json.dumps({"artifacts": [{"id": 703, "name": name, "expired": False, "created_at": "2026-12-01T00:00:00Z", "workflow_run": {"id": 20}}]}).encode()
                     if scenario["mode"] == "earlier_publish" and name == f"index-bar-aarch64-{tree}.json":
                         return 200, {}, json.dumps({"artifacts": [
@@ -329,7 +329,7 @@ class ShadowReleaseTests(unittest.TestCase):
                     return 200, {}, json.dumps({"truncated": False, "tree": [{"path": ".github", "mode": "040000", "type": "tree", "sha": "clean"}, {"path": "pkgbuilds", "mode": "040000", "type": "tree", "sha": "p2"}]}).encode()
                 if p.endswith(f"/git/trees/{c2}%3Apkgbuilds"):
                     bar_sha = "f" * 40 if scenario["tamper_pkg_tree"] else tree
-                    return 200, {}, json.dumps({"truncated": False, "tree": [{"path": "bar", "mode": "040000", "type": "tree", "sha": bar_sha}]}).encode()
+                    return 200, {}, json.dumps({"truncated": False, "tree": [{"path": "bar", "mode": "040000", "type": "tree", "sha": bar_sha}, {"path": "fwupd-efi-omarchy-signed", "mode": "040000", "type": "tree", "sha": tree}]}).encode()
                 if "/artifacts/70" in p and p.endswith("/zip"):
                     aid = p.split("/")[-2]
                     return 302, {"Location": f"{base}/blob/{aid}"}, b""
@@ -364,6 +364,11 @@ class ShadowReleaseTests(unittest.TestCase):
                 scenario["mode"] = "earlier_publish"
                 art, _ = MOD.find_index_artifact("omacom/omarchy-pkgs", "tok", 10, sha, "bar", "aarch64", tree)
                 self.assertEqual(art["id"], 704)
+
+                # EFI targets never fall back to unsigned build-pr.yml artifacts.
+                scenario["mode"] = "reused_pr"
+                with self.assertRaisesRegex(RuntimeError, rf"no valid build index artifact for fwupd-efi-omarchy-signed \(x86_64, tree {tree}\)"):
+                    MOD.find_index_artifact("omacom/omarchy-pkgs", "tok", 10, sha, "fwupd-efi-omarchy-signed", "x86_64", tree)
                 # Static PKGBUILD parser rejects indirect shell mutations and split overrides.
                 self.assertEqual(MOD.static_pkgbuild_version("pkgname=foo\npkgver=1.0\npkgrel=1\npackage() {\n  true\n}\n"), "1.0-1")
                 for bad in (
@@ -508,6 +513,8 @@ class ShadowReleaseTests(unittest.TestCase):
             ("linux-omarchy-efi-signed", "aarch64"),
             ("systemd-boot-omarchy-signed", "x86_64"),
             ("systemd-boot-omarchy-signed", "aarch64"),
+            ("fwupd-efi-omarchy-signed", "x86_64"),
+            ("fwupd-efi-omarchy-signed", "aarch64"),
         })
         self.assertFalse(any(str(s.get("uses", "")).startswith("./") for j in jobs.values() for s in j.get("steps", [])))
 
