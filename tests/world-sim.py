@@ -1156,7 +1156,15 @@ class WorldSimTests(unittest.TestCase):
                 "--skip-files", "--allow-pending-rebuilds",
             )
             self.assertEqual(rc_edge, 0, f"diamond rebuild_on on edge must PASS: rc={rc_edge} err={err_edge} res={res_edge}")
-            self.assertEqual(len(res_edge.get("pending_rebuilds", [])), 2, f"expected both efi-signed triggers deferred: {res_edge}")
+            edge_deferred_keys = {f["key"] for f in res_edge.get("pending_rebuilds", [])}
+            self.assertEqual(
+                edge_deferred_keys,
+                {
+                    "rebuild-abi:linux-omarchy-efi-signed:linux-omarchy:7.3.6-52->7.3.8-1",
+                    "rebuild-abi:linux-omarchy-efi-signed:linux-omarchy-dtbs:7.3-149->7.3-150",
+                },
+                f"expected both efi-signed triggers deferred: {res_edge}",
+            )
 
             # Promotion (no --allow-pending-rebuilds): MUST FAIL.
             rc_strict, res_strict, err_strict = run_sim(
@@ -1165,6 +1173,9 @@ class WorldSimTests(unittest.TestCase):
                 "--skip-files",
             )
             self.assertEqual(rc_strict, 1, f"strict differential must FAIL on un-rebuilt efi-signed: rc={rc_strict} err={err_strict} res={res_strict}")
+            strict_keys = {f["key"] for f in res_strict.get("failures", [])}
+            self.assertIn("rebuild-abi:linux-omarchy-efi-signed:linux-omarchy:7.3.6-52->7.3.8-1", strict_keys, f"expected linux-omarchy ABI failure: {res_strict['failures']}")
+            self.assertIn("rebuild-abi:linux-omarchy-efi-signed:linux-omarchy-dtbs:7.3-149->7.3-150", strict_keys, f"expected linux-omarchy-dtbs ABI failure: {res_strict['failures']}")
 
             # If efi-signed itself changes without fixing linux-omarchy ABI, edge MUST STILL FAIL.
             after_rebuilt_bad = root / "after_rebuilt_bad"
@@ -1182,6 +1193,12 @@ class WorldSimTests(unittest.TestCase):
                 "--skip-files", "--allow-pending-rebuilds",
             )
             self.assertEqual(rc_bad, 1, f"rebuilt efi-signed with stale linux-omarchy ABI must FAIL: rc={rc_bad} err={err_bad} res={res_bad}")
+            bad_keys = {f["key"] for f in res_bad.get("failures", [])}
+            self.assertEqual(
+                bad_keys,
+                {"rebuild-abi:linux-omarchy-efi-signed:linux-omarchy:7.3.6-52->7.3.8-1"},
+                f"expected rebuilt efi-signed stale linux-omarchy ABI failure: {res_bad['failures']}",
+            )
 
             # Diamond alpm-install case: C depends on exact A=1.0-1 and B=1.0-1; A already at 2.0-1 in before, PR moves B 1.0-1 -> 2.0-1.
             make_metadata(meta, "dep-a", {"source": "local"})
@@ -1207,6 +1224,10 @@ class WorldSimTests(unittest.TestCase):
                 "--pkgbuilds-dir", str(meta), "--skip-files", "--skip-rebuild-abi", "--allow-pending-rebuilds",
             )
             self.assertEqual(rc_alpm, 0, f"diamond alpm-install with declared triggers must PASS on edge: rc={rc_alpm} err={err_alpm} res={res_alpm}")
+            self.assertTrue(
+                any(f["gate"] == "alpm-install" and f["package"] == "leaf-c" for f in res_alpm.get("pending_rebuilds", [])),
+                f"expected leaf-c alpm-install deferred: {res_alpm}",
+            )
 
             # Adding an undeclared missing dep to leaf-c must NOT be deferred.
             make_repo_db(a_alpm_bad / "omarchy.db", [
@@ -1219,6 +1240,10 @@ class WorldSimTests(unittest.TestCase):
                 "--pkgbuilds-dir", str(meta), "--skip-files", "--skip-rebuild-abi", "--allow-pending-rebuilds",
             )
             self.assertEqual(rc_alpm_bad, 1, f"undeclared missing dep on diamond leaf must FAIL: rc={rc_alpm_bad} err={err_alpm_bad} res={res_alpm_bad}")
+            self.assertTrue(
+                any(f["gate"] == "alpm-install" and f["package"] == "leaf-c" and "undeclared-missing" in f["detail"] for f in res_alpm_bad.get("failures", [])),
+                f"expected leaf-c undeclared-missing failure: {res_alpm_bad['failures']}",
+            )
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
