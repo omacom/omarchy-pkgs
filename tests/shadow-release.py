@@ -976,5 +976,60 @@ class ShadowReleaseTests(unittest.TestCase):
                 self.assertIsNone(parsed[pb.parent.name], f"VCS recipe with pkgver() must be rejected: {pb.parent.name}")
 
 
+    def test_upload_packages_action_covers_largest_split_recipe(self):
+        action = yaml.safe_load((ROOT / ".github/actions/upload-packages/action.yml").read_text())
+        steps = action["runs"]["steps"]
+        prep = next(s for s in steps if s.get("id") == "prep")
+        slot_steps = [s for s in steps if str(s.get("if", "")).startswith("steps.prep.outputs.f")]
+        owners = json.loads((ROOT / "release/owners.json").read_text())["dirs"]
+        max_owned = max(len(d["names"]) + 1 for d in owners)
+        self.assertGreaterEqual(len(slot_steps), max_owned)
+        self.assertEqual(len(slot_steps), 256)
+        index_step = steps[-1]
+        self.assertTrue(str(index_step["uses"]).startswith("actions/upload-artifact@"))
+        for idx, step in enumerate(slot_steps, 1):
+            self.assertEqual(step["if"], f"steps.prep.outputs.f{idx} != ''")
+            self.assertEqual(step["uses"], index_step["uses"])
+            self.assertEqual(step["with"]["path"], f"${{{{ steps.prep.outputs.f{idx} }}}}")
+            self.assertIs(step["with"]["archive"], False)
+        self.assertEqual(MOD.static_pkgbuild_version("pkgname=foo\npkgver=1.0~rc1\npkgrel=1\n"), "1.0~rc1-1")
+        self.assertIsNone(MOD.static_pkgbuild_version("pkgname=foo\npkgver=~root\npkgrel=1\n"))
+
+        # Run prep script at exact 256 cap (including a tilde pkgver), then fail closed at 257.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src_dir, rtmp, gh_out = root / "pkgs", root / "rtmp", root / "out"
+            src_dir.mkdir()
+            rtmp.mkdir()
+            gh_out.write_text("")
+            for i in range(255):
+                (src_dir / f"firefox-i18n-lang{i:03d}-161.0.1-2-any.pkg.tar.zst").write_bytes(b"PKG")
+            tilde_name = "firefox-i18n-beta-161.0~rc1-1-any.pkg.tar.zst"
+            (src_dir / tilde_name).write_bytes(b"PKG")
+            env = {
+                **os.environ,
+                "DIR": "firefox-i18n",
+                "ARCH": "x86_64",
+                "TREE": "a" * 40,
+                "SRC": str(src_dir),
+                "RUNNER_TEMP": str(rtmp),
+                "GITHUB_OUTPUT": str(gh_out),
+            }
+            proc = subprocess.run(["bash", "-c", prep["run"]], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            out_lines = dict(line.split("=", 1) for line in gh_out.read_text().splitlines() if "=" in line)
+            self.assertIn("f256", out_lines)
+            self.assertNotIn("f257", out_lines)
+            idx_data = json.loads(Path(out_lines["index"]).read_text())
+            self.assertEqual(len(idx_data["packages"]), 256)
+            self.assertIn(tilde_name, [e["file"] for e in idx_data["packages"]])
+
+            (src_dir / "firefox-i18n-overflow-161.0.1-2-any.pkg.tar.zst").write_bytes(b"PKG")
+            gh_out.write_text("")
+            bad = subprocess.run(["bash", "-c", prep["run"]], env=env, capture_output=True, text=True, check=False)
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn("more than 256 package files", bad.stdout + bad.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
