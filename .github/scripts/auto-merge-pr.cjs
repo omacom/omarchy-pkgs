@@ -40,6 +40,7 @@ const EFI_PACKAGES = new Set([
   'linux-omarchy',
   'linux-omarchy-efi-signed',
   'systemd-boot-omarchy-signed',
+  'fwupd-efi-omarchy-signed',
 ]);
 
 // Whether two texts of release/owners.json have the same version and the
