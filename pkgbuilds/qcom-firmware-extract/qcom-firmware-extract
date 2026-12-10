@@ -1,21 +1,24 @@
 #!/bin/bash
 #
-# Copy missing vendor-signed Qualcomm firmware from a Windows driver store.
-# Required filenames come from the running device tree.
+# Copy missing vendor-signed Qualcomm firmware from a Windows driver store, or
+# from a Googlebook's own firmware partition. Required filenames come from the
+# running device tree.
 #
 # Modes
 #   --stage DIR       Live ISO, before the disk is touched: scan the Windows
-#                     partitions and save the missing files under DIR (the
-#                     installer copies DIR into the target). Missing firmware
-#                     is reported without aborting staging. A rerun adds the
-#                     files earlier runs did not find.
+#                     partitions (and a Googlebook's firmware partition) and
+#                     save the missing files under DIR (the installer copies
+#                     DIR into the target). Missing firmware is reported
+#                     without aborting staging. A rerun adds the files earlier
+#                     runs did not find.
 #   --install         Installed system or the installer's chroot: take each
 #                     file from the stage (--stage-dir, default
 #                     /var/lib/omarchy/firmware-stage), else from a Windows
-#                     partition still on an internal disk, write them under
-#                     /usr/lib/firmware/updates, record a manifest, add the
-#                     zap shader to the initramfs, and rebuild the boot image
-#                     (unless --no-rebuild). This is the default mode.
+#                     partition or a Googlebook firmware partition on an
+#                     internal disk, write them under /usr/lib/firmware/updates,
+#                     record a manifest, add the zap shader to the initramfs,
+#                     and rebuild the boot image (unless --no-rebuild). This is
+#                     the default mode.
 #   --list-missing    Print the device-tree firmware names not present under
 #                     /usr/lib/firmware and not listed for this board (below),
 #                     one per line. Needs no root.
@@ -33,6 +36,13 @@
 #                     partitions. --install then ignores the stage.
 #
 # Files land in /usr/lib/firmware/updates to avoid package ownership conflicts.
+# A split image (*.mdt) takes its segments (*.b00, *.b01, ...) along: the
+# kernel loads them from the directory the .mdt is in.
+#
+# A Googlebook (ChromeOS firmware on a Snapdragon laptop) has no Windows. Its
+# board-signed DSP images sit in the image/ directory of the FAT partition
+# labelled modem_a on its internal disk, which this tool mounts read-only.
+# Only internal disks are read for it, in every mode.
 #
 # A board package lists named firmware that must not come from Windows on its
 # board, one name per line, in /usr/share/qcom-firmware-extract/provided.d/
@@ -66,6 +76,8 @@ MANIFEST="$STATE_DIR/manifest"
 INITCPIO_CONF="$ROOT/etc/mkinitcpio.conf.d/qcom-firmware.conf"
 DEFAULT_STAGE_DIR="$ROOT/var/lib/omarchy/firmware-stage"
 DRIVERSTORE_PATH="Windows/System32/DriverStore/FileRepository"
+# Slot A's firmware partition, the slot Omarchy boots on a Googlebook.
+GOOGLEBOOK_FIRMWARE_PARTLABEL=modem_a
 
 mode=install
 stage_dir=""
@@ -172,13 +184,104 @@ load_provided_names() {
 }
 load_provided_names
 
+# Validate Qualcomm ELF32 MDT load requirements before accepting a split set.
+# Mirrors mdt_header_valid/mdt_phdr_loadable/qcom_mdt_bins_are_split in the
+# kernel's drivers/soc/qcom/mdt_loader.c. This checks presence and exact sizes,
+# not the vendor signature (the DSP loader remains responsible for that).
+split_image_complete() {
+  local src=$1 size phoff count entry_size shoff shsize shcount i base bytes offset flags memsz type
+  local split=no segment wanted stem hash_size=0 metadata_size=0 hash_index=-1
+  local -a header=() phdrs=() matches=()
+  [[ ${src,,} == *.mdt ]] || return 0
+  size=$(stat -c %s -- "$src") || return 1
+  ((size >= 52)) || return 1
+  read -ra header <<<"$(od -An -v -tu4 --endian=little -N52 -- "$src" | tr '\n' ' ')"
+  ((${#header[@]} == 13 && header[0] == 0x464c457f && (header[1] & 0x00ffffff) == 0x00010101)) || return 1
+  phoff=${header[7]}
+  entry_size=$((header[10] >> 16))
+  count=$((header[11] & 65535))
+  shoff=${header[8]}
+  shsize=$((header[11] >> 16))
+  shcount=$((header[12] & 65535))
+  # This extractor's segment names are b00..b99. Refuse unsupported layouts.
+  ((entry_size == 32 && count >= 2 && count <= 100 && phoff >= 52 && phoff + count * 32 <= size)) || return 1
+  if ((shsize || shcount)); then
+    ((shsize == 40 && shoff + shcount * shsize <= size)) || return 1
+  fi
+  read -ra phdrs <<<"$(od -An -v -tu4 --endian=little -j "$phoff" -N "$((count * 32))" -- "$src" | tr '\n' ' ')"
+  ((${#phdrs[@]} == count * 8)) || return 1
+  ((phdrs[0] != 1)) || return 1
+  metadata_size=${phdrs[4]}
+  ((metadata_size <= size)) || return 1
+  for ((i = 0; i < count; i++)); do
+    base=$((i * 8))
+    bytes=${phdrs[base+4]}
+    offset=${phdrs[base+1]}
+    flags=${phdrs[base+6]}
+    if ((bytes > 0 && offset + bytes > size)); then split=yes; fi
+    if ((i >= 1 && hash_index < 0 && (flags & 0x07000000) == 0x02000000)); then
+      hash_index=$i
+      hash_size=$bytes
+    fi
+  done
+  ((hash_index >= 1)) || return 1
+  [[ $split == yes ]] || return 0
+  stem=$(basename -- "${src%.*}")
+  for ((i = 0; i < count; i++)); do
+    base=$((i * 8))
+    type=${phdrs[base]}
+    offset=${phdrs[base+1]}
+    bytes=${phdrs[base+4]}
+    memsz=${phdrs[base+5]}
+    flags=${phdrs[base+6]}
+    ((bytes > 0)) || continue
+    if (((flags & 0x07000000) == 0x02000000)); then
+      ((i == hash_index)) || continue
+      # Split metadata is commonly packed directly after the ELF header.
+      ((metadata_size + hash_size != size && offset + bytes > size)) || continue
+    else
+      ((type == 1 && memsz > 0)) || continue
+      ((bytes <= memsz)) || return 1
+    fi
+    printf -v wanted '%s.b%02d' "$stem" "$i"
+    matches=()
+    while IFS= read -r -d '' segment; do matches+=("$segment"); done < <(
+      find "$(dirname -- "$src")" -maxdepth 1 -type f -iname "$wanted" -print0)
+    ((${#matches[@]} == 1)) || return 1
+    [[ $(stat -c %s -- "${matches[0]}") == "$bytes" ]] || return 1
+  done
+}
+
+# A recorded split image is incomplete if a header/segment is missing or
+# damaged. Check the ledger directly so this also works before manifest loading.
+recorded_split_complete() {
+  local dir=$1 ledger=$2 name=$3 entry hash rest
+  [[ ${name,,} == *.mdt ]] || return 0
+  split_image_complete "$dir/$name" || return 1
+  [[ -f $ledger ]] || return 0
+  while read -r entry hash rest; do
+    if [[ $entry == "$name" || $entry == "${name%.*}".b[0-9][0-9] ]]; then
+      [[ -f $dir/$entry ]] || return 1
+      [[ $(sha256sum <"$dir/$entry" | cut -d' ' -f1) == "$hash" ]] || return 1
+    fi
+  done <"$ledger"
+}
+
+firmware_installed() {
+  local name=$1 file
+  file=$(firmware_file "$name") || return 1
+  if [[ $file == "$FW_ROOT/updates/$name" ]]; then
+    recorded_split_complete "$FW_ROOT/updates" "$MANIFEST" "$name"
+  fi
+}
+
 declare -a missing_nodes=() missing_names=() provided_names=()
 while read -r node name; do
   if [[ -n ${provided[$name]-} ]]; then
     provided_names+=("$name")
     continue
   fi
-  firmware_file "$name" >/dev/null && continue
+  firmware_installed "$name" && continue
   missing_nodes+=("$node")
   missing_names+=("$name")
 done < <(dt_firmware_names)
@@ -216,6 +319,7 @@ declare -a mounts=()    # temporary mounts to undo
 stage_source=""         # the installer's stage, used before the driver stores
 declare -A manifest=()  # the manifest this run updates, lines by firmware name
 declare -A staged=()    # names the stage manifest lists
+# shellcheck disable=SC2329 # Invoked by the EXIT trap.
 cleanup() {
   local m
   for m in "${mounts[@]-}"; do
@@ -266,6 +370,115 @@ scan_windows_partitions() {
   done
   [[ -n $bitlocker ]] && warn "BitLocker volume(s) skipped:$bitlocker; turn BitLocker off in Windows to let the firmware be read"
   return 0
+}
+
+is_mica() {
+  [[ -r $DT_ROOT/compatible ]] && grep -zqxF 'google,mica' "$DT_ROOT/compatible"
+}
+
+# Mount Mica's firmware partition read-only, on internal disks only:
+# a stick that carries the same label is never a source.
+scan_googlebook_partitions() {
+  local dev removable hotplug partlabel tran mp topology internal skipped=""
+  local -a candidates=()
+  is_mica || return 0
+  if [[ $CHECKED_EUID != 0 ]]; then
+    warn "must run as root to read the firmware partition"
+    exit 1
+  fi
+  # read merges empty columns. PARTLABEL comes before the possibly empty TRAN,
+  # so a partition without a label shifts TRAN into it and never matches.
+  while read -r dev removable hotplug partlabel tran; do
+    [[ $partlabel == "$GOOGLEBOOK_FIRMWARE_PARTLABEL" ]] || continue
+    if [[ $removable != 0 || $hotplug != 0 || $tran == usb ]]; then
+      skipped+=" $dev"
+      continue
+    fi
+    # TRAN is often empty on a partition even when its parent disk is USB.
+    # Check the full backing chain, and refuse unknown topology.
+    topology=$(lsblk -srpno RM,HOTPLUG,TRAN "$dev" 2>/dev/null) || continue
+    [[ -n $topology ]] || continue
+    internal=yes
+    while read -r removable hotplug tran; do
+      if [[ $removable != 0 || $hotplug != 0 || $tran == usb ]]; then
+        internal=no
+      fi
+    done <<<"$topology"
+    if [[ $internal != yes ]]; then
+      skipped+=" $dev"
+      continue
+    fi
+    candidates+=("$dev")
+  done < <(lsblk -rpno PATH,RM,HOTPLUG,PARTLABEL,TRAN 2>/dev/null)
+  [[ -z $skipped ]] || log "not reading the firmware partition on a removable or external disk:$skipped"
+  if ((${#candidates[@]} > 1)); then
+    warn "multiple internal modem_a partitions; refusing ambiguous firmware sources"
+    return 0
+  fi
+  for dev in "${candidates[@]}"; do
+    mp=$(mktemp -d "$ROOT/run/qcom-firmware-extract.XXXXXX")
+    if mount -t vfat -o ro,nosuid,nodev,noexec "$dev" "$mp" 2>/dev/null; then
+      mounts+=("$mp")
+      if [[ -d "$mp/image" ]]; then
+        log "Googlebook firmware partition found on $dev"
+        sources+=("$mp/image")
+      fi
+    else
+      warn "could not mount $dev read-only (vfat); skipping it"
+      rmdir "$mp" 2>/dev/null || true
+    fi
+  done
+  return 0
+}
+
+scan_partitions() {
+  if is_mica; then
+    scan_googlebook_partitions
+  else
+    scan_windows_partitions "$@"
+  fi
+}
+
+# A split image's segments, beside it in its source directory, as
+# NUL-terminated pairs: the segment's path, then the name it is installed
+# under. Nothing for other files.
+split_segments() {
+  local src=$1 name=$2 stem segment extension
+  [[ ${src,,} == *.mdt && ${name,,} == *.mdt ]] || return 0
+  stem=$(basename -- "$src")
+  stem=${stem%.*}
+  while IFS= read -r -d '' segment; do
+    extension=${segment##*.}
+    printf '%s\0%s\0' "$segment" "${name%.*}.${extension,,}"
+  done < <(find "$(dirname -- "$src")" -maxdepth 1 -type f -iname "$stem.b[0-9][0-9]" -print0 2>/dev/null | sort -z)
+}
+
+# Copies SRC to DIR/NAME with a split image's segments, recording each in the
+# manifest with the extra FIELDS.
+install_with_segments() {
+  local src=$1 dir=$2 name=$3 segment segment_name
+  shift 3
+  if ! split_image_complete "$src"; then
+    warn "refusing incomplete or unsupported split firmware: $src"
+    return 1
+  fi
+  # Publish the header last: an interrupted first copy cannot appear complete.
+  while IFS= read -r -d '' segment && IFS= read -r -d '' segment_name; do
+    install -Dm644 "$segment" "$dir/$segment_name"
+    set_manifest_line "$segment_name" "$(sha256sum "$segment" | cut -d' ' -f1)" "$segment" "$@"
+  done < <(split_segments "$src" "$name")
+  install -Dm644 "$src" "$dir/$name"
+  set_manifest_line "$name" "$(sha256sum "$src" | cut -d' ' -f1)" "$src" "$@"
+}
+
+# Names of the segments the manifest records for split image NAME.
+recorded_segments() {
+  local name=$1 recorded
+  [[ ${name,,} == *.mdt ]] || return 0
+  for recorded in "${!manifest[@]}"; do
+    # shellcheck disable=SC2053 # The stem is literal, the suffix a pattern.
+    [[ $recorded == "${name%.*}".b[0-9][0-9] ]] && printf '%s\n' "$recorded"
+  done | sort
 }
 
 firmware_sha256() {
@@ -333,7 +546,7 @@ inf_driver_version() {
     feff) text=$(iconv -f UTF-16BE -t UTF-8 -- "${infs[0]}" 2>/dev/null) || return 1 ;;
     *) text=$(<"${infs[0]}") ;;
   esac
-  line=$(tr -d '\r' <<<"$text" | grep -i -m1 '^[[:space:]]*DriverVer[[:space:]]*=') || return 1
+  line=$(grep -i -m1 '^[[:space:]]*DriverVer[[:space:]]*=' <<<"${text//$'\r'/}") || return 1
   [[ $line =~ =[[:space:]]*([0-9]{1,2})/([0-9]{1,2})/([0-9]{4})[[:space:]]*,[[:space:]]*([0-9]+)\.([0-9]+)\.([0-9]+)\.([0-9]+) ]] ||
     return 1
   printf '%04d%02d%02d.%05d.%05d.%05d.%05d\n' "$((10#${BASH_REMATCH[3]}))" \
@@ -375,13 +588,33 @@ newest_package_candidate() {
   unique_candidate "${matches[@]}"
 }
 
+# Duplicate split headers are safe only when their segment sets agree too.
+same_split_image() {
+  local first=$1 second=$2 name segment relative other other_segment other_name
+  local -a first_names=() second_names=()
+  [[ ${first,,} == *.mdt ]] || return 0
+  name=$(basename -- "$first")
+  while IFS= read -r -d '' segment && IFS= read -r -d '' relative; do
+    first_names+=("$relative")
+    other=""
+    while IFS= read -r -d '' other_segment && IFS= read -r -d '' other_name; do
+      [[ $other_name == "$relative" ]] && other=$other_segment
+    done < <(split_segments "$second" "$name")
+    [[ -n $other ]] && cmp -s "$segment" "$other" || return 1
+  done < <(split_segments "$first" "$name")
+  while IFS= read -r -d '' segment && IFS= read -r -d '' relative; do
+    second_names+=("$relative")
+  done < <(split_segments "$second" "$name")
+  ((${#first_names[@]} == ${#second_names[@]}))
+}
+
 # Duplicate copies are safe only when their contents agree.
 unique_candidate() {
   (($#)) || return 1
   local first=$1 candidate
   shift
   for candidate in "$@"; do
-    cmp -s "$first" "$candidate" || return 1
+    cmp -s "$first" "$candidate" && same_split_image "$first" "$candidate" || return 1
   done
   printf '%s\n' "$first"
 }
@@ -470,7 +703,8 @@ use_stage() {
 }
 
 is_staged() {
-  [[ -n ${staged[$1]-} && -f $stage_source/$1 ]]
+  [[ -n ${staged[$1]-} && -f $stage_source/$1 ]] &&
+    recorded_split_complete "$stage_source" "$stage_source/manifest" "$1"
 }
 
 # True if the stage lacks any of the missing files.
@@ -566,7 +800,17 @@ EOF
 }
 
 rebuild_boot_image() {
-  if command -v limine-update >/dev/null 2>&1; then
+  if is_mica; then
+    # Older Omarchy dispatchers do not know Depthcharge. Never fall through
+    # to incidental UEFI tools (or build an initramfs without updating boot).
+    if ! command -v omarchy-googlebook-boot >/dev/null 2>&1; then
+      warn "Mica boot tooling is missing; use --no-rebuild only when arranging a separate boot rebuild"
+      return 1
+    fi
+    omarchy-googlebook-boot rebuild
+  elif command -v omarchy-boot-rebuild >/dev/null 2>&1; then
+    omarchy-boot-rebuild
+  elif command -v limine-update >/dev/null 2>&1; then
     limine-update
   else
     mkinitcpio -P
@@ -601,23 +845,33 @@ packaged_firmware_file() {
 # it never loads a mix of releases. Nodes that share a name are tied: when one
 # keeps its copies, every node linked to it through shared names keeps them.
 
-# True if the copy of NAME in updates is one this tool installed, unchanged.
-retirable_copy() {
-  local name=$1 copy updates packaged recorded
+# True if the copy is a recorded, unchanged plain file really inside updates.
+copy_is_recorded_unchanged() {
+  local name=$1 copy updates recorded
   copy="$FW_ROOT/updates/$name"
-  [[ -z ${provided[$name]-} && -n ${manifest[$name]-} && -f $copy && ! -L $copy ]] || return 1
-  # The copy must really sit in updates, not behind a symlinked directory, and
-  # the packaged file must not lead back into updates.
+  [[ -n ${manifest[$name]-} && -f $copy && ! -L $copy ]] || return 1
   updates=$(realpath -e -- "$FW_ROOT/updates") || return 1
   [[ $(realpath -e -- "$copy") == "$updates/$name" ]] || return 1
-  packaged=$(packaged_firmware_file "$name") || return 1
-  [[ $(realpath -e -- "$packaged") != "$updates"/* ]] || return 1
   read -r _ recorded _ <<<"${manifest[$name]}"
   [[ $(sha256sum <"$copy" | cut -d' ' -f1) == "$recorded" ]]
 }
 
+# A different vendor release is not a safe replacement just because its name
+# matches. Compare decompressed bytes for headers AND every recorded segment.
+retirable_copy() {
+  local name=$1 copy updates packaged copy_hash packaged_hash
+  [[ -z ${provided[$name]-} ]] && copy_is_recorded_unchanged "$name" || return 1
+  copy="$FW_ROOT/updates/$name"
+  updates=$(realpath -e -- "$FW_ROOT/updates") || return 1
+  packaged=$(packaged_firmware_file "$name") || return 1
+  [[ $(realpath -e -- "$packaged") != "$updates"/* ]] || return 1
+  copy_hash=$(firmware_sha256 "$copy") || return 1
+  packaged_hash=$(firmware_sha256 "$packaged") || return 1
+  [[ $copy_hash == "$packaged_hash" ]]
+}
+
 if [[ $mode == retire ]]; then
-  declare -A node_retirable=() name_nodes=()
+  declare -A node_retirable=() name_nodes=() segment_of=()
   declare -a retiring=()
   manifest=()
   if [[ -f $MANIFEST ]]; then
@@ -634,6 +888,32 @@ if [[ $mode == retire ]]; then
     copy="$FW_ROOT/updates/$name"
     if [[ -e $copy || -L $copy ]] && ! retirable_copy "$name"; then
       node_retirable[$node]=no
+    fi
+    # Split headers are not a whole image. Each recorded segment needs an
+    # identical packaged replacement too; otherwise keep the whole node.
+    while IFS= read -r segment; do
+      [[ -n $segment ]] || continue
+      copy="$FW_ROOT/updates/$segment"
+      if ! retirable_copy "$segment"; then
+        node_retirable[$node]=no
+        if packaged_firmware_file "$name" >/dev/null; then
+          warn "keeping split image $name and the other copies of its node: recorded segment $segment has no verified matching packaged replacement"
+        fi
+      fi
+    done < <(recorded_segments "$name")
+    # Unrecorded siblings could continue overriding packaged segments after
+    # header retirement. Keep the whole node, and never delete those files.
+    if [[ ${name,,} == *.mdt ]]; then
+      while IFS= read -r -d '' copy; do
+        segment=${copy#"$FW_ROOT/updates/"}
+        if ! retirable_copy "$segment"; then
+          node_retirable[$node]=no
+          if [[ -z ${manifest[$segment]-} ]] && packaged_firmware_file "$name" >/dev/null; then
+            warn "keeping split image $name and the other copies of its node: unrecorded segment override $copy"
+          fi
+        fi
+      done < <(find "$FW_ROOT/updates/$(dirname -- "$name")" -maxdepth 1 \
+        \( -type f -o -type l \) -iname "$(basename -- "${name%.*}").b[0-9][0-9]*" -print0 2>/dev/null)
     fi
   done < <(dt_firmware_names)
 
@@ -668,6 +948,15 @@ if [[ $mode == retire ]]; then
     if [[ -e $copy || -L $copy ]]; then
       retiring+=("$name")
     fi
+    while IFS= read -r segment; do
+      [[ -n $segment ]] || continue
+      copy="$FW_ROOT/updates/$segment"
+      if [[ -e $copy || -L $copy ]]; then
+        retiring+=("$segment")
+        segment_of[$segment]=$name
+      fi
+      set_manifest_line "$segment"
+    done < <(recorded_segments "$name")
     if [[ -n ${manifest[$name]-} ]]; then
       set_manifest_line "$name"
     fi
@@ -685,13 +974,21 @@ if [[ $mode == retire ]]; then
     while [[ $dir != "$FW_ROOT/updates" ]] && rmdir -- "$dir" 2>/dev/null; do
       dir=${dir%/*}
     done
-    log "retired $copy: packaged firmware now ships $name"
+    if [[ -n ${segment_of[$name]-} ]]; then
+      log "retired $copy: a segment of ${segment_of[$name]}"
+    else
+      log "retired $copy: packaged firmware now ships $name"
+    fi
   done
   for name in "${!name_nodes[@]}"; do
     copy="$FW_ROOT/updates/$name"
     if [[ -n ${manifest[$name]-} && -z ${provided[$name]-} ]] && [[ -e $copy || -L $copy ]] &&
       packaged_firmware_file "$name" >/dev/null && ! retirable_copy "$name"; then
-      warn "keeping $copy and the other copies of its node: it is not the unchanged file this tool installed"
+      if copy_is_recorded_unchanged "$name"; then
+        warn "keeping $copy and the other copies of its node: the packaged firmware differs from the extracted copy"
+      else
+        warn "keeping $copy and the other copies of its node: it is not the unchanged file this tool installed"
+      fi
     fi
   done
   if ((${#retiring[@]} == 0)); then
@@ -728,11 +1025,12 @@ if [[ $mode == stage ]]; then
     log "already staged in $stage_dir; run as root to read the Windows partitions for the rest"
     exit 0
   else
-    scan_windows_partitions
+    scan_partitions
   fi
   mkdir -p "$stage_dir"
   copied=0
   kept=0
+  stage_status=0
   for i in "${!missing_names[@]}"; do
     node=${missing_nodes[$i]}
     name=${missing_names[$i]}
@@ -748,13 +1046,19 @@ if [[ $mode == stage ]]; then
       warn "not found in the driver store: $name"
       continue
     fi
-    install -Dm644 "$src" "$stage_dir/$name"
-    set_manifest_line "$name" "$(sha256sum "$src" | cut -d' ' -f1)" "$src"
+    # An invalid image must not hide valid copies from the manifest-gated
+    # installer stage copy. Check all names, persist once, then report failure.
+    if ! split_image_complete "$src"; then
+      warn "refusing incomplete or unsupported split firmware: $src"
+      stage_status=1
+      continue
+    fi
+    install_with_segments "$src" "$stage_dir" "$name"
     copied=$((copied + 1))
   done
   write_manifest "$stage_dir/manifest"
   log "staged $copied of ${#missing_names[@]} firmware files in $stage_dir ($kept already staged)"
-  exit 0
+  exit "$stage_status"
 fi
 
 # ---------------------------------------------------------------------------
@@ -772,7 +1076,7 @@ else
   fi
   # After installation, only internal disks are read; -d reads any other.
   if stage_incomplete; then
-    scan_windows_partitions internal-only
+    scan_partitions internal-only
   fi
 fi
 
@@ -796,6 +1100,7 @@ for name in "${provided_names[@]}"; do
 done
 
 installed=0
+install_status=0
 for i in "${!missing_names[@]}"; do
   node=${missing_nodes[$i]}
   name=${missing_names[$i]}
@@ -804,10 +1109,14 @@ for i in "${!missing_names[@]}"; do
     warn "not found: $name"
     continue
   fi
-  install -Dm644 "$src" "$FW_ROOT/updates/$name"
+  # Complete valid images and their rebuild even when another image is bad.
+  if ! split_image_complete "$src"; then
+    warn "refusing incomplete or unsupported split firmware: $src"
+    install_status=1
+    continue
+  fi
   # Record each file as soon as it is in place.
-  set_manifest_line "$name" "$(sha256sum "$src" | cut -d' ' -f1)" "$src" \
-    "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  install_with_segments "$src" "$FW_ROOT/updates" "$name" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   write_manifest "$MANIFEST"
   log "installed $name"
   installed=$((installed + 1))
@@ -818,10 +1127,10 @@ update_initramfs_config
 still_missing=$(( ${#missing_names[@]} - installed ))
 if ((installed == 0)); then
   if ((still_missing > 0 && ${#sources[@]} == 0)); then
-    warn "no Windows installation found to copy from; run again with -d <driver store> when one is available"
+    warn "no Windows installation or Googlebook firmware partition found to copy from; run again with -d <driver store> when one is available"
   fi
   log "nothing installed; $still_missing firmware file(s) still missing"
-  ((initramfs_changed)) || exit 0
+  ((initramfs_changed)) || exit "$install_status"
 else
   log "installed $installed firmware file(s), $still_missing still missing"
 fi
@@ -830,3 +1139,6 @@ if [[ $rebuild == yes ]]; then
   rebuild_boot_image
   log "reboot to load the added firmware"
 fi
+
+# Invalid images still make the invocation fail, after completing valid work.
+exit "$install_status"
