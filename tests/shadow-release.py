@@ -12,6 +12,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import ssl
 import subprocess
 import tarfile
@@ -522,6 +523,9 @@ class ShadowReleaseTests(unittest.TestCase):
         self.assertIn("shadow-rebuild", jobs["database"]["needs"])
         self.assertTrue(any(s.get("uses") == "$/.github/actions/upload-packages" for s in sreb["steps"]))
         self.assertNotIn("packages.tar", yaml.safe_dump(sreb))
+        sreb_build = next(s for s in sreb["steps"] if s.get("id") == "build")
+        self.assertEqual(sreb_build["env"].get("OMARCHY_FORCE_BUILD"), "true")
+        self.assertNotIn("OMARCHY_PUBLISHED_REPO_URL", sreb_build["env"])
         list_step = next(s for s in jobs["changes"]["steps"] if s.get("id") == "list")
         self.assertIn("bin/shadow-release missing", list_step["run"])
 
@@ -529,8 +533,21 @@ class ShadowReleaseTests(unittest.TestCase):
         self.assertNotIn("environment", db_job)
         self.assertNotIn("id-token", db_job["permissions"])
         self.assertIn("uploaded", db_job["outputs"])
-        prep_step = next(s for s in db_job["steps"] if s.get("id") == "prep")
-        self.assertIn("@sha256:", prep_step["env"]["ARCH_IMAGE"])
+        self.assertIn("@sha256:", db_job["env"]["ARCH_IMAGE"])
+        for arch in ("x86_64", "aarch64"):
+            prep_step = next(s for s in db_job["steps"] if s.get("id") == f"prep_{arch}")
+            self.assertTrue(prep_step["continue-on-error"])
+            db_step = next(s for s in db_job["steps"] if s.get("id") == f"db_{arch}")
+            self.assertIn(f"steps.prep_{arch}.outcome == 'success'", db_step["if"])
+            self.assertNotIn("cancelled()", db_step["if"])
+            self.assertIn(f"steps.db_{arch}.outcome == 'success'", db_job["outputs"][f"need_{arch}"])
+        upload_step = next(s for s in db_job["steps"] if s.get("id") == "upload_prep")
+        self.assertNotIn("cancelled()", upload_step["if"])
+        self.assertIn("steps.db_x86_64.outcome == 'success'", upload_step["if"])
+        self.assertIn("steps.db_aarch64.outcome == 'success'", upload_step["if"])
+        check_step = db_job["steps"][-1]
+        self.assertIn('"$X86_OUTCOME" == "success"', check_step["run"])
+        self.assertIn('"$ARM_OUTCOME" == "success"', check_step["run"])
 
         self.assertIn("needs.database.outputs.uploaded == 'true'", rel_job["if"])
         self.assertEqual(rel_job["environment"], "release")
@@ -861,6 +878,98 @@ class ShadowReleaseTests(unittest.TestCase):
             MOD.GITHUB_API = orig_api
             for k, v in orig_env.items():
                 os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+
+
+    def test_keys_refresh_and_static_pkgbuild_corpus(self):
+        # Vendored PGP key refreshes under keys/ must count as non-build changes even
+        # when PKGBUILD uses top-level eval/for loops (like linux-omarchy).
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            g = lambda *a: subprocess.check_output(["git", "-C", str(repo), *a], text=True).strip()
+            g("init", "-b", "master")
+            g("config", "user.email", "t@example.com")
+            g("config", "user.name", "t")
+            (repo / "release").mkdir()
+            owners = {"dirs": [{"dir": "kern", "pkgbase": "kern", "names": ["kern"], "provides": [], "replaces": [], "arches": ["x86_64"]}]}
+            (repo / "release/owners.json").write_text(json.dumps(owners))
+            dyn_pkgbuild = (
+                "pkgbase=kern\n"
+                "pkgname=(kern)\n"
+                "pkgver=7.3.6\n"
+                "pkgrel=17\n"
+                "epoch=1\n"
+                "for _p in \"${pkgname[@]}\"; do\n"
+                "  eval \"package_$_p() { true; }\"\n"
+                "done\n"
+            )
+            (repo / "pkgbuilds/kern/keys/pgp").mkdir(parents=True)
+            (repo / "pkgbuilds/kern/PKGBUILD").write_text(dyn_pkgbuild)
+            (repo / "pkgbuilds/kern/keys/pgp/AAA.asc").write_text("KEY-V1\n")
+            g("add", ".")
+            g("commit", "-m", "init")
+            sha1 = g("rev-parse", "HEAD")
+
+            (repo / "pkgbuilds/kern/keys/pgp/AAA.asc").write_text("KEY-V2\n")
+            g("commit", "-am", "refresh pgp key")
+            sha_key = g("rev-parse", "HEAD")
+
+            (repo / "pkgbuilds/kern/PKGBUILD").write_text(dyn_pkgbuild + "# edit\n")
+            g("commit", "-am", "edit dynamic pkgbuild too")
+            sha_both = g("rev-parse", "HEAD")
+
+            orig_cwd = os.getcwd()
+            try:
+                os.chdir(repo)
+                o1, _ = MOD.released_trees(sha1, "x86_64")
+                ok_key, _ = MOD.released_trees(sha_key, "x86_64")
+                ok_both, _ = MOD.released_trees(sha_both, "x86_64")
+                prev_vers = {"kern": "1:7.3.6-17"}
+                self.assertTrue(MOD.is_verified_unchanged(sha1, sha_key, "kern", o1, ok_key, prev_vers))
+                self.assertFalse(MOD.is_verified_unchanged(sha1, sha_both, "kern", o1, ok_both, prev_vers))
+            finally:
+                os.chdir(orig_cwd)
+
+        # Static PKGBUILD parser accepts += arrays, $pkgver in local vars/comments, and
+        # character-class pattern substitutions while still rejecting version mutations.
+        for ok_src, want in (
+            ("pkgname=a\npkgver=1.0\npkgrel=1\nsource=(foo)\nsource+=(bar)\n", "1.0-1"),
+            ("pkgname=a\npkgver=1.0\npkgrel=1\npackage() {\n  # read from ${pkgver}\n  local f=\"a-${pkgver}.deb\"\n}\n", "1.0-1"),
+            ("pkgname=a\npkgver=26.3.1\npkgrel=1\n_pkgver=${pkgver/[a-z]/-&}\n", "26.3.1-1"),
+        ):
+            self.assertEqual(MOD.static_pkgbuild_version(ok_src), want)
+        for bad_src in (
+            "pkgname=a\npkgver=1.0\npkgver+=.1\npkgrel=1\n",
+            "pkgname=a\npkgver=1.0\npkgrel=1\npackage() {\n  local pkgrel=2\n}\n",
+            "pkgname=a\npkgver=1.0\npkgrel=1\npackage() {\n  local a=1 pkgrel\n}\n",
+            "pkgname=a\npkgver=1.0\npkgrel=1\npackage() {\n  local a=(1 2) pkgrel\n}\n",
+            "pkgname=a\npkgver=1.0\npkgrel=1\npackage() {\n  printf -v pkgrel %s 2\n}\n",
+            "pkgname=a\npkgver=1.0\npkgrel=1\npackage() {\n  declare -g pkgver\n}\n",
+            "pkgname=a\npkgver=1.0\npkgrel=1\npackage() {\n  declare +r pkgrel\n}\n",
+            "pkgname=a\npkgver=1.0\npkgrel=1\npackage() {\n  declare -n ref=pkgver\n}\n",
+            "pkgname=a\npkgver=1.0\npkgrel=1\npackage() {\n  unset pkgrel\n}\n",
+            "pkgname=a\npkgver=1.0\npkgrel=1\npackage() {\n  unset -- pkgrel\n}\n",
+            "pkgname=a\npkgver=1.0\npkgrel=1\npackage() {\n  unset \"a\" pkgrel\n}\n",
+            "pkgname=a\npkgver=1.0\npkgrel=1\npackage() {\n  read -r pkgver\n}\n",
+            "pkgname=a\npkgver=1.0\npkgrel=1\npackage() {\n  read -d '' pkgver\n}\n",
+            "pkgname=a\npkgver=1.0\npkgrel=1\npackage() {\n  read -n 1 pkgver\n}\n",
+            "pkgname=a\npkgver=1.0\npkgrel=1\npackage() {\n  echo \" # \"; pkgrel=2\n}\n",
+            "pkgname=a\npkgver=1.0\npkgrel=1\npackage() {\n  local a=\"foo # bar\" pkgrel=2\n}\n",
+        ):
+            self.assertIsNone(MOD.static_pkgbuild_version(bad_src), f"must reject: {bad_src!r}")
+
+        # Corpus guard over real pkgbuilds/*/PKGBUILD in this repository.
+        repo_root = Path(__file__).resolve().parent.parent
+        parsed = {}
+        for pb in sorted((repo_root / "pkgbuilds").glob("*/PKGBUILD")):
+            parsed[pb.parent.name] = MOD.static_pkgbuild_version(pb.read_text(encoding="utf-8"))
+        for must_pass in ("pods", "mesa", "cursor-bin", "xpadneo-dkms", "acer-aspire-16-ai-firmware", "obsidian", "ollama"):
+            if must_pass in parsed:
+                self.assertIsNotNone(parsed[must_pass], f"static PKGBUILD unexpectedly rejected: {must_pass}")
+        for pb in sorted((repo_root / "pkgbuilds").glob("*/PKGBUILD")):
+            txt = pb.read_text(encoding="utf-8")
+            if re.search(r"(?m)^(?:function\s+)?pkgver\s*\(", txt):
+                self.assertIsNone(parsed[pb.parent.name], f"VCS recipe with pkgver() must be rejected: {pb.parent.name}")
 
 
 if __name__ == "__main__":
