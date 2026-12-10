@@ -2,7 +2,7 @@
 # Publish built packages into one channel of the remote repository,
 # incrementally and immutably.
 #
-#   publish-artifact --mirror <edge|rc|stable> --arch <arch> [--init] <pkg files...>
+#   publish-artifact --mirror <edge|rc|stable> --arch <arch> [--init] [--simulate-world] <pkg files...>
 #
 # What it does, in order:
 #   1. pull the channel's current database from the remote and drop every
@@ -12,7 +12,8 @@
 #      different bytes
 #   3. sign each package (or verify and reuse an existing remote .sig)
 #   4. repo-add the packages into the pulled database (replaces the entry
-#      for that name; nothing else in the channel is touched)
+#      for that name, and removes any older <pkgbase>-debug entry when the
+#      base publishes without one; nothing else in the channel is touched)
 #   5. upload packages, then signatures, then the database last
 #
 # Never overwrites: uploads use --ignore-existing for packages and the
@@ -33,6 +34,7 @@ source "$BUILD_ROOT/helpers/paths.sh"
 REMOTE=${REMOTE:-pkgs.omarchy.org:omarchy-pkgs}
 PREFIX=${OMARCHY_PUBLISH_PREFIX:-}
 INIT=false
+SIMULATE_WORLD=false
 FILES=()
 while [[ $# -gt 0 ]]; do
   case $1 in
@@ -40,6 +42,7 @@ while [[ $# -gt 0 ]]; do
   --arch) ARCH=$2; require_valid_arch "$ARCH"; shift 2 ;;
   --remote) REMOTE=$2; shift 2 ;;
   --init) INIT=true; shift ;;
+  --simulate-world) SIMULATE_WORLD=true; shift ;;
   -h|--help) sed -n '2,27p' "$0"; exit 0 ;;
   -*) print_error "Unknown option: $1"; exit 1 ;;
   *) FILES+=("$1"); shift ;;
@@ -54,7 +57,7 @@ trap 'rm -rf "$WORK"' EXIT
 print_header "Publish to $DEST"
 
 # --- 0. sanity: every file is a package, named as makepkg names it ---------
-declare -A PKG_NAME=() PKG_VER=()
+declare -A PKG_NAME=() PKG_BASE=() PKG_VER=()
 for f in "${FILES[@]}"; do
   [[ -f "$f" && "$f" == *.pkg.tar.* && "$f" != *.sig ]] || { print_error "Not a package file: $f"; exit 1; }
   pkginfo_members=$(LC_ALL=C.UTF-8 bsdtar -tf "$f" .PKGINFO) \
@@ -100,14 +103,15 @@ for f in "${FILES[@]}"; do
       if (!is_u63(vals["builddate"])) reject("Invalid .PKGINFO builddate")
       if (!is_u63(vals["size"])) reject("Invalid .PKGINFO size")
       if (vals["arch"] !~ /^[A-Za-z0-9_]+$/) reject("Invalid .PKGINFO arch")
-      printf "%s\t%s\t%s\n", vals["pkgname"], vals["pkgver"], vals["arch"]
+      printf "%s\t%s\t%s\t%s\n", vals["pkgname"], vals["pkgbase"], vals["pkgver"], vals["arch"]
     }') || {
       print_error "Malformed .PKGINFO in $(basename "$f")"; exit 1; }
-  IFS=$'\t' read -r name ver pkgarch <<<"$meta"
+  IFS=$'\t' read -r name base ver pkgarch <<<"$meta"
   [[ "$(basename "$f")" == "$name-$ver-$pkgarch.pkg.tar."* ]] || {
     print_error "Filename does not match PKGINFO ($name-$ver-$pkgarch): $(basename "$f")"; exit 1; }
   [[ "$pkgarch" == any || "$pkgarch" == "$ARCH" ]] || { print_error "$f is $pkgarch, publishing to $ARCH"; exit 1; }
   PKG_NAME[$f]=$name
+  PKG_BASE[$f]=$base
   PKG_VER[$f]=$ver
 done
 
@@ -134,6 +138,8 @@ if grep -qxF 'omarchy.db.tar.zst' <<<"$listing"; then
   files_list=$(tar -tf "$WORK/repo/omarchy.files.tar.zst")
   db_entries=$(grep -c '/$' <<<"$db_list" || true)
   print_info "Pulled current database ($db_entries entries)"
+  mkdir -p "$WORK/before"
+  cp "$WORK/repo/omarchy.db.tar.zst" "$WORK/repo/omarchy.files.tar.zst" "$WORK/before/"
 elif [[ $INIT == true ]]; then
   if grep -qE '^omarchy\.(db|files)(\.|$)' <<<"$listing"; then
     print_error "Refusing --init at $DEST: partial database artifacts exist without omarchy.db.tar.zst"
@@ -149,22 +155,72 @@ fi
 # newer is left alone: a stale artifact (built before the channel moved on), a
 # re-run of a slot that already landed, an RC carried into an edge that is
 # ahead of it.
+stale_debug=()
 if [[ -f "$WORK/repo/omarchy.db.tar.zst" ]] && (( db_entries > 0 )); then
   served=$(tar -xO --zstd -f "$WORK/repo/omarchy.db.tar.zst" --wildcards '*/desc' 2>/dev/null | awk '
-    $0 == "%NAME%"    { getline; name = $0; next }
-    $0 == "%VERSION%" { getline; print name, $0 }')
-  keep=()
+    function flush() {
+      if (name != "") {
+        if (ver == "") exit 1
+        print name "\t" ver "\t" (base != "" ? base : name)
+      }
+      name = ver = base = ""
+    }
+    $0 == "%FILENAME%" { flush(); next }
+    $0 == "%NAME%"     { if (name != "") flush(); getline; name = $0; next }
+    $0 == "%BASE%"     { getline; base = $0; next }
+    $0 == "%VERSION%"  { getline; ver = $0; next }
+    END { flush() }')
+  declare -A SERVED_VER=() SERVED_BASE=() SERVED_BASE_VER=()
+  while IFS=$'\t' read -r sname sver sbase; do
+    [[ -n "$sname" ]] || continue
+    SERVED_VER[$sname]=$sver
+    SERVED_BASE[$sname]=$sbase
+    if [[ "$sname" != "${sbase}-debug" ]]; then
+      if [[ -z "${SERVED_BASE_VER[$sbase]:-}" ]] || (( $(vercmp "$sver" "${SERVED_BASE_VER[$sbase]}") > 0 )); then
+        SERVED_BASE_VER[$sbase]=$sver
+      fi
+    fi
+  done <<<"$served"
+  declare -A INCOMING_BASE_VER=()
   for f in "${FILES[@]}"; do
     name=${PKG_NAME[$f]}
+    base=${PKG_BASE[$f]}
     ver=${PKG_VER[$f]}
-    have=$(awk -v n="$name" '$1 == n {print $2; exit}' <<<"$served")
-    if [[ -n "$have" ]] && (( $(vercmp "$ver" "$have") <= 0 )); then
-      print_info "$MIRROR already serves $name $have, skipping $(basename "$f")"
-    else
-      keep+=("$f")
+    [[ "$name" != "${base}-debug" ]] || continue
+    if [[ -z "${INCOMING_BASE_VER[$base]:-}" ]] || (( $(vercmp "$ver" "${INCOMING_BASE_VER[$base]}") > 0 )); then
+      INCOMING_BASE_VER[$base]=$ver
     fi
   done
-  if (( ${#keep[@]} == 0 )); then
+  keep=()
+  declare -A KEEP_NAME=()
+  for f in "${FILES[@]}"; do
+    name=${PKG_NAME[$f]}
+    base=${PKG_BASE[$f]}
+    ver=${PKG_VER[$f]}
+    have=${SERVED_VER[$name]:-}
+    if [[ -n "$have" ]] && (( $(vercmp "$ver" "$have") <= 0 )); then
+      print_info "$MIRROR already serves $name $have, skipping $(basename "$f")"
+    elif [[ "$name" == "${base}-debug" ]] && {
+      { [[ -n "${SERVED_BASE_VER[$base]:-}" ]] && (( $(vercmp "$ver" "${SERVED_BASE_VER[$base]}") < 0 )); } ||
+      { [[ -n "${INCOMING_BASE_VER[$base]:-}" ]] && (( $(vercmp "$ver" "${INCOMING_BASE_VER[$base]}") < 0 )); }
+    }; then
+      print_info "$MIRROR already serves or receives newer $base, skipping stale debug $(basename "$f")"
+    else
+      keep+=("$f")
+      KEEP_NAME[$name]=1
+    fi
+  done
+  for base in "${!INCOMING_BASE_VER[@]}"; do
+    dbg="${base}-debug"
+    [[ -z "${KEEP_NAME[$dbg]:-}" ]] || continue
+    [[ "${SERVED_BASE[$dbg]:-}" == "$base" ]] || continue
+    dbg_have=${SERVED_VER[$dbg]:-}
+    if [[ -n "$dbg_have" ]] && (( $(vercmp "${INCOMING_BASE_VER[$base]}" "$dbg_have") > 0 )); then
+      print_info "Pruning stale debug package $dbg $dbg_have ($base ${INCOMING_BASE_VER[$base]})"
+      stale_debug+=("$dbg")
+    fi
+  done
+  if (( ${#keep[@]} == 0 && ${#stale_debug[@]} == 0 )); then
     print_success "Nothing newer than what $DEST serves; nothing published"
     exit 0
   fi
@@ -196,49 +252,69 @@ for f in "${FILES[@]}"; do
 done
 
 # --- 3. sign ---------------------------------------------------------------
-export GNUPGHOME="$WORK/gnupg"; mkdir -m 700 "$GNUPGHOME"
-echo "$GPG_PRIVATE_KEY" | gpg --batch --quiet --import
-KEY_ID=$(gpg --list-secret-keys --with-colons | awk -F: '$1=="sec"{print $5; exit}')
-[[ -n "$KEY_ID" ]] || { print_error "No secret key imported"; exit 1; }
-for f in "${FILES[@]}"; do
-  b=$(basename "$f")
-  cp "$f" "$WORK/repo/$b"
-  if grep -qxF "$b.sig" <<<"$listing"; then
-    rclone copyto "$DEST/$b.sig" "$WORK/repo/$b.sig" --s3-no-head
-    gpg --batch --quiet --verify "$WORK/repo/$b.sig" "$WORK/repo/$b" || {
-      print_error "Existing remote signature $b.sig does not verify against $b"
-      exit 1
-    }
-    print_step "reused existing signature $b.sig"
-  else
-    gpg --batch --yes --pinentry-mode loopback --passphrase "$GPG_PASSPHRASE" \
-      --detach-sign --no-armor --local-user "$KEY_ID" "$WORK/repo/$b"
-    print_step "signed $b"
-  fi
-done
+if (( ${#FILES[@]} )); then
+  export GNUPGHOME="$WORK/gnupg"; mkdir -m 700 "$GNUPGHOME"
+  echo "$GPG_PRIVATE_KEY" | gpg --batch --quiet --import
+  KEY_ID=$(gpg --list-secret-keys --with-colons | awk -F: '$1=="sec"{print $5; exit}')
+  [[ -n "$KEY_ID" ]] || { print_error "No secret key imported"; exit 1; }
+  for f in "${FILES[@]}"; do
+    b=$(basename "$f")
+    cp "$f" "$WORK/repo/$b"
+    if grep -qxF "$b.sig" <<<"$listing"; then
+      rclone copyto "$DEST/$b.sig" "$WORK/repo/$b.sig" --s3-no-head
+      gpg --batch --quiet --verify "$WORK/repo/$b.sig" "$WORK/repo/$b" || {
+        print_error "Existing remote signature $b.sig does not verify against $b"
+        exit 1
+      }
+      print_step "reused existing signature $b.sig"
+    else
+      gpg --batch --yes --pinentry-mode loopback --passphrase "$GPG_PASSPHRASE" \
+        --detach-sign --no-armor --local-user "$KEY_ID" "$WORK/repo/$b"
+      print_step "signed $b"
+    fi
+  done
+fi
 
 # --- 4. repo-add (replaces the entry for each pkgname) ---------------------
 # If an earlier run uploaded omarchy.files before failing to upload omarchy.db.tar.zst,
-# strip any stale omarchy.files entry for an incoming pkgname so repo-add does not nest it.
+# strip any stale omarchy.files entry for an incoming or pruned pkgname so repo-add
+# does not nest it and repo-remove leaves db and files aligned.
 if [[ -f "$WORK/repo/omarchy.files.tar.zst" ]]; then
   stale_excludes=()
   while IFS= read -r dir; do
     [[ -n "$dir" ]] || continue
     grep -qxF "$dir" <<<"$db_list" && continue
     d=${dir%/}
+    matched=false
     for f in "${FILES[@]}"; do
       if [[ "${d%-*-*}" == "${PKG_NAME[$f]}" ]]; then
-        stale_excludes+=(--exclude "$d" --exclude "$d/*")
+        matched=true
         break
       fi
     done
+    if [[ $matched == false ]]; then
+      for dbg in "${stale_debug[@]}"; do
+        if [[ "${d%-*-*}" == "$dbg" ]]; then
+          matched=true
+          break
+        fi
+      done
+    fi
+    if [[ $matched == true ]]; then
+      stale_excludes+=(--exclude "$d" --exclude "$d/*")
+    fi
   done < <(grep '/$' <<<"$files_list" || true)
   if (( ${#stale_excludes[@]} )); then
     bsdtar --zstd -cf "$WORK/repo/omarchy.files.tar.zst.clean" "${stale_excludes[@]}" "@$WORK/repo/omarchy.files.tar.zst"
     mv "$WORK/repo/omarchy.files.tar.zst.clean" "$WORK/repo/omarchy.files.tar.zst"
   fi
 fi
-( cd "$WORK/repo" && repo-add --quiet --include-sigs omarchy.db.tar.zst "${FILES[@]/#*\//}" )
+if (( ${#FILES[@]} )); then
+  ( cd "$WORK/repo" && repo-add --quiet --include-sigs omarchy.db.tar.zst "${FILES[@]/#*\//}" )
+fi
+if (( ${#stale_debug[@]} )); then
+  ( cd "$WORK/repo" && repo-remove --quiet omarchy.db.tar.zst "${stale_debug[@]}" )
+fi
 db_out=$(tar -tf "$WORK/repo/omarchy.db.tar.zst")
 files_out=$(tar -tf "$WORK/repo/omarchy.files.tar.zst")
 cmp -s <( (grep '/$' <<<"$db_out" || true) | sort ) \
@@ -247,37 +323,68 @@ cmp -s <( (grep '/$' <<<"$db_out" || true) | sort ) \
   exit 1
 }
 print_info "Database now has $(grep -c '/$' <<<"$db_out" || true) entries"
+if (( ${#FILES[@]} )); then
+  new_names=()
+  for f in "${FILES[@]}"; do new_names+=("${PKG_NAME[$f]}"); done
+  python3 "$BUILD_ROOT/helpers/check-repo-deps.py" "$WORK/repo/omarchy.db.tar.zst" "$MIRROR/$ARCH" "${new_names[@]}" || {
+    if (( $? == 1 )); then
+      print_error "Refusing upload: a package pins a version $MIRROR/$ARCH does not serve"
+    else
+      print_error "Refusing upload: could not check version pins"
+    fi
+    exit 1
+  }
+fi
+
+if [[ $SIMULATE_WORLD == true ]]; then
+  sim_prefix=${PREFIX#/}; sim_prefix=${sim_prefix%/}
+  sim_args=(--channel "$MIRROR" --arch "$ARCH" --after-omarchy "$WORK/repo" --pkg-dir "$WORK/repo")
+  [[ -n "$sim_prefix" ]] && sim_args+=(--pkg-base-url "https://pkgs.omarchy.org/$sim_prefix/$MIRROR/$ARCH")
+  sim_args+=(--pkg-base-url "https://pkgs.omarchy.org/$MIRROR/$ARCH")
+  [[ -f "$WORK/before/omarchy.db.tar.zst" ]] && sim_args+=(--before-omarchy "$WORK/before")
+  [[ "$MIRROR" == edge ]] && sim_args+=(--allow-pending-rebuilds)
+  "$BUILD_ROOT/bin/simulate-world" "${sim_args[@]}" || {
+    print_error "Refusing upload: world simulation failed for $MIRROR/$ARCH"
+    exit 1
+  }
+fi
 
 # --- 5. upload: packages, signatures, database last -----------------------
-rclone copy "$WORK/repo" "$DEST" --s3-no-head --ignore-existing --filter '- *.sig' --filter '+ *.pkg.tar.*' --filter '- *'
-rclone copy "$WORK/repo" "$DEST" --s3-no-head --ignore-existing --filter '+ *.pkg.tar.*.sig' --filter '- *'
-# Re-verify every referenced file and its signature (size and MD5) before metadata goes up.
-: > "$WORK/expected.list"
-for f in "${FILES[@]}"; do
-  b=$(basename "$f")
-  printf '%s\n%s.sig\n' "$b" "$b" >> "$WORK/expected.list"
-done
-listing=$(rclone lsf --format shp --hash md5 --files-from-raw "$WORK/expected.list" "$DEST/" --s3-no-head)
-declare -A REMOTE_SIZE=() REMOTE_MD5=()
-while IFS=';' read -r remote_size remote_md5 remote_path; do
-  [[ -n "$remote_path" ]] || continue
-  REMOTE_SIZE[$remote_path]=$remote_size
-  REMOTE_MD5[$remote_path]=$remote_md5
-done <<<"$listing"
-while IFS= read -r obj; do
-  [[ -v REMOTE_SIZE[$obj] ]] || { print_error "Upload incomplete: $obj"; exit 1; }
-  [[ "${REMOTE_SIZE[$obj]}" == "$(stat -c%s "$WORK/repo/$obj")" ]] || { print_error "Remote size mismatch for $obj"; exit 1; }
-  remote_md5=${REMOTE_MD5[$obj]}
-  local_md5=$(md5sum "$WORK/repo/$obj" | awk '{print $1}')
-  if [[ -z "$remote_md5" ]]; then
-    remote_md5=$(rclone cat "$DEST/$obj" --s3-no-head | md5sum | awk '{print $1}')
-  fi
-  [[ "$remote_md5" == "$local_md5" ]] || { print_error "Remote checksum mismatch for $obj"; exit 1; }
-done < "$WORK/expected.list"
+if (( ${#FILES[@]} )); then
+  rclone copy "$WORK/repo" "$DEST" --s3-no-head --ignore-existing --filter '- *.sig' --filter '+ *.pkg.tar.*' --filter '- *'
+  rclone copy "$WORK/repo" "$DEST" --s3-no-head --ignore-existing --filter '+ *.pkg.tar.*.sig' --filter '- *'
+  # Re-verify every referenced file and its signature (size and MD5) before metadata goes up.
+  : > "$WORK/expected.list"
+  for f in "${FILES[@]}"; do
+    b=$(basename "$f")
+    printf '%s\n%s.sig\n' "$b" "$b" >> "$WORK/expected.list"
+  done
+  listing=$(rclone lsf --format shp --hash md5 --files-from-raw "$WORK/expected.list" "$DEST/" --s3-no-head)
+  declare -A REMOTE_SIZE=() REMOTE_MD5=()
+  while IFS=';' read -r remote_size remote_md5 remote_path; do
+    [[ -n "$remote_path" ]] || continue
+    REMOTE_SIZE[$remote_path]=$remote_size
+    REMOTE_MD5[$remote_path]=$remote_md5
+  done <<<"$listing"
+  while IFS= read -r obj; do
+    [[ -v REMOTE_SIZE[$obj] ]] || { print_error "Upload incomplete: $obj"; exit 1; }
+    [[ "${REMOTE_SIZE[$obj]}" == "$(stat -c%s "$WORK/repo/$obj")" ]] || { print_error "Remote size mismatch for $obj"; exit 1; }
+    remote_md5=${REMOTE_MD5[$obj]}
+    local_md5=$(md5sum "$WORK/repo/$obj" | awk '{print $1}')
+    if [[ -z "$remote_md5" ]]; then
+      remote_md5=$(rclone cat "$DEST/$obj" --s3-no-head | md5sum | awk '{print $1}')
+    fi
+    [[ "$remote_md5" == "$local_md5" ]] || { print_error "Remote checksum mismatch for $obj"; exit 1; }
+  done < "$WORK/expected.list"
+fi
 # Upload exact metadata keys in order, with omarchy.db.tar.zst last as the retry
 # commit point; never uploads repo-add .old backups.
 rclone copyto "$WORK/repo/omarchy.files.tar.zst" "$DEST/omarchy.files.tar.zst" --s3-no-head --checksum
 rclone copyto "$WORK/repo/omarchy.files.tar.zst" "$DEST/omarchy.files" --s3-no-head --checksum
 rclone copyto "$WORK/repo/omarchy.db.tar.zst" "$DEST/omarchy.db" --s3-no-head --checksum
 rclone copyto "$WORK/repo/omarchy.db.tar.zst" "$DEST/omarchy.db.tar.zst" --s3-no-head --checksum
-print_success "Published ${#FILES[@]} package(s) to $DEST"
+if (( ${#FILES[@]} )); then
+  print_success "Published ${#FILES[@]} package(s) to $DEST"
+else
+  print_success "Pruned ${#stale_debug[@]} stale debug package(s) from $DEST"
+fi

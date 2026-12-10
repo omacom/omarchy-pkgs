@@ -13,7 +13,7 @@ name: Build changed packages
 # result in seconds; unapproved PRs wait for maintainer approval.
 on:
   pull_request:
-    types: [opened, synchronize, reopened, labeled]
+    types: [opened, synchronize, reopened]
   workflow_dispatch:
     inputs:
       packages:
@@ -27,8 +27,7 @@ on:
 # newest run waits instead (GitHub keeps at most one pending run per group,
 # replacing older pending ones), and when it starts it reuses every artifact
 # the finished build uploaded, so only packages whose tree changed are built
-# again. The tracker labels the PR it opens, so a new tracker PR starts two
-# runs at once; cancelling the first left a red `result` on the PR (#901).
+# again.
 concurrency:
   group: build-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ !(github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'auto/sync-') || startsWith(github.head_ref, 'auto/track-branches'))) }}
@@ -37,9 +36,9 @@ jobs:
   # Builds cost real machines, so they run only for trusted authors:
   # collaborators, anyone in .github/VOUCHED.td (read from the default
   # branch, so a PR cannot vouch for itself), or an unknown author's PR
-  # triggered by applying the "build-approved" label (cleared on
-  # synchronize/reopened). Untrusted PRs stop here while the required
-  # `result` stays pending until a maintainer approves.
+  # carrying "build-approved" applied for or after the run's PR event
+  # (cleared on synchronize/reopened). Untrusted PRs stop here while the
+  # required `result` stays pending until a maintainer approves.
   gate:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -54,48 +53,25 @@ jobs:
       # Never check out the PR head or its merge ref: .github/VOUCHED.td and
       # .github/scripts/* must come from the default branch.
       - if: github.event_name == 'pull_request'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           ref: refs/heads/${{ github.event.repository.default_branch }}
           sparse-checkout: .github
           persist-credentials: false
       - id: vouch
         if: github.event_name == 'pull_request'
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        uses: actions/github-script@v9.0.0
         with:
           script: |
             const { readFileSync } = require('fs');
             const { authorStatus } = require('./.github/scripts/auto-merge-pr.cjs');
+            const { isBuildApproved } = require('./.github/scripts/approve-pr-workflows.cjs');
             const status = await authorStatus({
               github, context, login: context.payload.pull_request.user.login,
               vouched: readFileSync('.github/VOUCHED.td', 'utf8'),
             });
             core.setOutput('status', status);
-            let approved = false;
-            if (status === 'unknown' &&
-                context.payload.action === 'labeled' &&
-                context.payload.label?.name === 'build-approved') {
-              const expected = context.payload.pull_request;
-              const { data: pr } = await github.rest.pulls.get({
-                ...context.repo, pull_number: expected.number,
-              });
-              const since = Date.parse(expected.updated_at);
-              if (pr.state === 'open' && pr.head.sha === expected.head.sha &&
-                  pr.labels.some(label => label.name === 'build-approved') &&
-                  Number.isFinite(since)) {
-                const events = await github.paginate(github.rest.issues.listEvents, {
-                  ...context.repo, issue_number: expected.number, per_page: 100,
-                });
-                let reopened = false;
-                for (const e of events) {
-                  const at = Date.parse(e.created_at);
-                  if (e.event === 'reopened' && at >= since) reopened = true;
-                  else if (e.event === 'labeled' && e.label?.name === 'build-approved' && at >= since) reopened = false;
-                }
-                approved = !reopened;
-              }
-            }
-            core.setOutput('approved', approved);
+            core.setOutput('approved', status === 'unknown' && await isBuildApproved({ github, context, vouchStatus: status }));
       - id: gate
         env:
           STATUS: ${{ github.event_name == 'workflow_dispatch' && 'dispatch' || steps.vouch.outputs.status }}
@@ -132,11 +108,13 @@ jobs:
     outputs:
       matrix: ${{ steps.list.outputs.matrix }}
       count: ${{ steps.list.outputs.planned }}
+      sim_matrix: ${{ steps.list.outputs.sim_matrix }}
+      sim_count: ${{ steps.list.outputs.sim_count }}
       empty: ${{ steps.list.outputs.empty }}
     steps:
       # Same rule as the build job: bin/build-matrix comes from the base
       # branch tip, the package directories from the PR head.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.event.pull_request.base.ref || github.sha }}
           fetch-depth: 0
@@ -181,29 +159,6 @@ jobs:
                   if git cat-file -e "$PR_HEAD_SHA:pkgbuilds/$name" 2>/dev/null; then echo "$name"; fi
                 done | bin/build-matrix)
           fi
-          # A package directory whose exact tree already has a build artifact
-          # (label <pkg>-<arch>-<tree hash>, uploaded only after a successful
-          # build) is not built again. Pushing a fix for one package to a PR
-          # that touches fifty rebuilds one, not fifty; publish.yml finds the
-          # same artifacts on merge. workflow_dispatch is an explicit request
-          # and always builds.
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            head="$PR_HEAD_SHA"
-            kept=(); reused=()
-            while read -r entry; do
-              package=$(jq -r .package <<<"$entry"); arch=$(jq -r .arch <<<"$entry")
-              label="$package-$arch-$(git rev-parse "$head:pkgbuilds/$package")"
-              found=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
-                "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts?name=$label&per_page=5" \
-                | jq -r '[.artifacts[] | select(.expired|not)] | length' || echo 0)
-              if (( found > 0 )); then reused+=("$label"); else kept+=("$entry"); fi
-            done < <(jq -c '.include[]' <<<"$matrix")
-            matrix=$(printf '%s\n' "${kept[@]}" | jq -sc '{include: .}')
-            if (( ${#reused[@]} )); then
-              printf '==> already built, reusing the artifact: %s\n' "${reused[@]}"
-              { echo "Reused existing build artifacts (${#reused[@]}):"; printf -- '- %s\n' "${reused[@]}"; } >> "$GITHUB_STEP_SUMMARY"
-            fi
-          fi
           # A package whose version edge already holds has nothing to build,
           # yet 21 of 48 builder jobs on 2026-10-28 started a droplet only to
           # find that out. Plan here, on this hosted runner: the dry run reads
@@ -232,15 +187,16 @@ jobs:
             else
               held+=("$package ($arch)")
               # Arch bumps pkgrel only when the built package changes, which is
-              # the reviewer's call. When the recipe itself changed (comments
-              # and blank lines aside), flag it on the PKGBUILD without failing.
+              # the reviewer's call. When the recipe itself changed (comments and
+              # blank lines aside), flag it on the PKGBUILD without failing.
               recipe="pkgbuilds/$package/PKGBUILD"
-              [[ -z ${flagged[$package]:-} ]] || continue
-              flagged[$package]=1
-              if ! cmp -s <(git show "HEAD:$recipe" 2>/dev/null | recipe_lines) <(recipe_lines < "$recipe"); then
-                note="PKGBUILD changed, but edge already holds this version of $package, so the change will not ship until pkgver or pkgrel changes. Bump pkgrel if it affects the built package."
-                echo "::warning file=$recipe,title=Change will not ship::$note"
-                echo "$note" >> "$GITHUB_STEP_SUMMARY"
+              if [[ -z ${flagged[$package]:-} ]]; then
+                flagged[$package]=1
+                if ! cmp -s <(git show "HEAD:$recipe" 2>/dev/null | recipe_lines) <(recipe_lines < "$recipe"); then
+                  note="PKGBUILD changed, but edge already holds this version of $package, so the change will not ship until pkgver or pkgrel changes. Bump pkgrel if it affects the built package."
+                  echo "::warning file=$recipe,title=Change will not ship::$note"
+                  echo "$note" >> "$GITHUB_STEP_SUMMARY"
+                fi
               fi
             fi
           done < <(jq -c '.include[]' <<<"$matrix")
@@ -249,8 +205,67 @@ jobs:
             printf '==> edge already holds this version, nothing to build: %s\n' "${held[@]}"
             { echo "Already on edge, not built (${#held[@]}):"; printf -- '- %s\n' "${held[@]}"; } >> "$GITHUB_STEP_SUMMARY"
           fi
-          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
-          echo "planned=$(jq '.include | length' <<<"$matrix")" >> "$GITHUB_OUTPUT"
+
+          # A package directory whose exact tree already has a build artifact
+          # (label <pkg>-<arch>-<tree hash>, uploaded only after a successful
+          # build) is not built again. The simulate job still re-simulates every
+          # reused package against the current live channel. workflow_dispatch
+          # is an explicit request and always builds.
+          reused_entries=()
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            head="$PR_HEAD_SHA"
+            kept=(); reused=()
+            while read -r entry; do
+              package=$(jq -r .package <<<"$entry"); arch=$(jq -r .arch <<<"$entry")
+              label="$package-$arch-$(git rev-parse "$head:pkgbuilds/$package")"
+              is_efi=0
+              if [[ ( "$package" == "linux-omarchy" && "$arch" == "x86_64" ) || ( "$package" == "linux-omarchy-efi-signed" && "$arch" == "aarch64" ) || "$package" == "systemd-boot-omarchy-signed" ]]; then
+                is_efi=1
+              fi
+              download_url=""
+              if (( is_efi )); then
+                idx_name="index-$label.json"
+                while IFS=$'\t' read -r cand_run cand_url; do
+                  [[ -n "$cand_run" && -n "$cand_url" ]] || continue
+                  if [[ "$cand_run" == "${GITHUB_RUN_ID:-}" ]] \
+                    || { curl -fsS --retry 5 --connect-timeout 30 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+                        "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/runs/$cand_run" \
+                        | jq -e '.status == "completed" and .conclusion == "success" and .event == "pull_request" and .path == ".github/workflows/build-pr.yml"' >/dev/null 2>&1 \
+                      && curl -fsS --retry 5 --connect-timeout 30 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+                        "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/runs/$cand_run/artifacts?name=$idx_name&per_page=5" \
+                        | jq -e --arg n "$idx_name" '[.artifacts[] | select(.name == $n and (.expired|not))] | length > 0' >/dev/null 2>&1; }; then
+                    download_url="$cand_url"
+                    break
+                  fi
+                done < <(curl -fsS --retry 5 --connect-timeout 30 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+                  "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts?name=$label&per_page=10" \
+                  | jq -r --arg head "$head" '[.artifacts[] | select((.expired|not) and (.workflow_run.head_sha // "") == $head)] | sort_by(.created_at) | reverse[] | "\(.workflow_run.id // "")\t\(.archive_download_url // "")"' || true)
+              else
+                download_url=$(curl -fsS --retry 5 --connect-timeout 30 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+                  "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts?name=$label&per_page=5" \
+                  | jq -r '[.artifacts[] | select(.expired|not)] | sort_by(.created_at) | last | select(. != null) | .archive_download_url // empty' || true)
+              fi
+              if [[ -n "$download_url" ]]; then
+                reused+=("$label")
+                reused_entries+=("$(jq -c --arg u "$download_url" '. + {download_url: $u}' <<<"$entry")")
+              else
+                kept+=("$entry")
+              fi
+            done < <(jq -c '.include[]' <<<"$matrix")
+            matrix=$(printf '%s\n' "${kept[@]}" | jq -sc '{include: .}')
+            if (( ${#reused[@]} )); then
+              printf '==> already built, reusing the artifact: %s\n' "${reused[@]}"
+              { echo "Reused existing build artifacts (${#reused[@]}):"; printf -- '- %s\n' "${reused[@]}"; } >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+          sim_entries=("${reused_entries[@]}" "${kept[@]}")
+          sim_matrix=$(printf '%s\n' "${sim_entries[@]}" | jq -sc '{include: .}')
+          {
+            echo "matrix=$matrix"
+            echo "planned=$(jq '.include | length' <<<"$matrix")"
+            echo "sim_matrix=$sim_matrix"
+            echo "sim_count=$(jq '.include | length' <<<"$sim_matrix")"
+          } >> "$GITHUB_OUTPUT"
           jq -r '.include[] | "\(.package) \(.arch) -> \(.channels)"' <<<"$matrix"
           # A PR whose diff against its base is empty changes nothing: its
           # content already landed some other way (a sync PR beat it, or a
@@ -294,7 +309,7 @@ jobs:
       # taken at the PR's last push, so a tooling fix on master would never
       # reach an open PR until someone pushed to it (seen on the daily sync
       # PR after the artifact packing fix landed).
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.event.pull_request.base.ref || github.sha }}
           persist-credentials: false
@@ -395,7 +410,7 @@ jobs:
       # cannot be diagnosed from CI at all (seen on owe 0.2.7, aarch64).
       - name: Upload test logs
         if: always() && steps.build.outcome == 'failure'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: test-logs-${{ matrix.package }}-${{ matrix.arch }}
           path: src/**/meson-logs/
@@ -429,12 +444,11 @@ jobs:
       # Each package as an artifact of its own, with an index beside them
       # (.github/actions/upload-packages). They go before packages.tar: a
       # rerun takes that archive as proof the build is done, so it comes
-      # only once these are all uploaded. Nothing reads them yet, so a
-      # failed upload does not fail the build; the release job that reads
-      # them makes them required.
+      # only once these are all uploaded. EFI signing reads the build index
+      # artifact directly, so a failed upload fails the PR build.
       - name: Upload each package
         if: steps.build.outputs.built == 'true'
-        continue-on-error: true
+        # ./ runs the checked-out base branch's copy, never a PR's.
         uses: ./.github/actions/upload-packages
         with:
           dir: ${{ matrix.package }}
@@ -443,12 +457,120 @@ jobs:
           path: build-output/edge/${{ matrix.arch }}
       - name: Upload artifact
         if: steps.build.outputs.built == 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: ${{ matrix.package }}-${{ matrix.arch }}-${{ steps.tree.outputs.hash }}
           path: packages.tar
           if-no-files-found: error
           retention-days: 7
+
+  # Simulate the full [omarchy] + Arch universe with every package this PR
+  # built (including artifacts reused from earlier successful runs) before
+  # merge. Runs on a hosted runner in the edge builder image; no QEMU needed.
+  simulate:
+    needs: [gate, changes, build]
+    if: ${{ !cancelled() && needs.gate.outputs.trusted == 'true' && needs.changes.result == 'success' && needs.changes.outputs.sim_count != '0' && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.ref || github.sha }}
+          persist-credentials: false
+      - name: Overlay the PR's package directories onto base tooling
+        if: github.event_name == 'pull_request'
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin "$PR_HEAD_SHA"
+          git checkout "$PR_HEAD_SHA" -- pkgbuilds/
+      - name: Simulate full package world
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SIM_MATRIX: ${{ needs.changes.outputs.sim_matrix }}
+          TREE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          source helpers/artifact-helpers.sh
+          stage="$RUNNER_TEMP/world-sim-slots"
+          rm -rf "$stage"
+          mkdir -p "$stage"
+          has_pkgs=0
+          while read -r entry; do
+            package=$(jq -r .package <<<"$entry")
+            arch=$(jq -r .arch <<<"$entry")
+            channels=$(jq -r .channels <<<"$entry")
+            publish_arches=$(jq -r .publish_arches <<<"$entry")
+            dl_url=$(jq -r '.download_url // empty' <<<"$entry")
+            tree=$(git rev-parse "$TREE_SHA:pkgbuilds/$package")
+            label="$package-$arch-$tree"
+            tmp_unpack="$RUNNER_TEMP/unpack-$label"
+            rm -rf "$tmp_unpack"
+            mkdir -p "$tmp_unpack/zip"
+            if [[ -z "$dl_url" ]]; then
+              dl_url=$(curl -fsS --retry 5 --connect-timeout 30 \
+                -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+                "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?name=$label&per_page=5" \
+                | jq -r '[.artifacts[] | select(.expired|not)] | sort_by(.created_at) | last | select(. != null) | .archive_download_url // empty')
+            fi
+            if [[ -z "$dl_url" ]]; then
+              plan=$(CONTAINER_ENGINE=docker bin/build --dry-run --mirror edge --arch "$arch" --package "$package" 2>&1 | grep -E '^==> Plan complete' || true)
+              if [[ -n "$plan" && -z "$(sed -E 's/.*would build: *//' <<<"$plan" | tr -d '[:space:]')" ]]; then
+                echo "==> $package ($arch): edge already holds this version, skipping simulation"
+                continue
+              fi
+              echo "::error::Missing build artifact $label for world simulation"
+              exit 1
+            fi
+            curl -fsSL --retry 5 --connect-timeout 30 -H "Authorization: Bearer $GH_TOKEN" "$dl_url" -o "$tmp_unpack/art.zip"
+            unzip -oq "$tmp_unpack/art.zip" -d "$tmp_unpack/zip"
+            rm -f "$tmp_unpack/art.zip"
+            unpack_packages "$tmp_unpack/zip" "$tmp_unpack"
+            rm -rf "$tmp_unpack/zip"
+            shopt -s nullglob
+            pkgs=("$tmp_unpack"/*.pkg.tar.zst)
+            shopt -u nullglob
+            if (( ! ${#pkgs[@]} )); then
+              echo "::error::Build artifact $label contained no *.pkg.tar.zst files"
+              exit 1
+            fi
+            has_pkgs=1
+            for ch in $channels; do
+              for parch in $publish_arches; do
+                mkdir -p "$stage/$ch/$parch"
+                ln -f -- "${pkgs[@]}" "$stage/$ch/$parch/"
+              done
+            done
+          done < <(jq -c '.include[]' <<<"$SIM_MATRIX")
+
+          if (( ! has_pkgs )); then
+            echo "All planned packages are already on edge; nothing to simulate."
+            exit 0
+          fi
+
+          builder=ghcr.io/omacom/omarchy-pkg-builder:$(bin/builder-image key --arch x86_64 --mirror edge)
+          docker pull --quiet "$builder" || docker buildx build --load -t "$builder" --build-arg MIRROR=edge build
+          docker run --rm -v "$PWD:/w:ro" -v "$stage:/slots:ro" -w /w "$builder" bash -euo pipefail -c '
+            for ch in edge rc stable; do
+              for parch in x86_64 aarch64; do
+                dir="/slots/$ch/$parch"
+                [[ -d "$dir" ]] || continue
+                shopt -s nullglob
+                pkgs=("$dir"/*.pkg.tar.zst)
+                shopt -u nullglob
+                (( ${#pkgs[@]} )) || continue
+                args=(--channel "$ch" --arch "$parch")
+                [[ "$ch" == edge ]] && args+=(--allow-pending-rebuilds)
+                for f in "${pkgs[@]}"; do args+=(--add-pkg "$f"); done
+                echo "==> Simulating $ch/$parch (${#pkgs[@]} package file(s))"
+                ./bin/simulate-world "${args[@]}"
+              done
+            done
+          '
 
   # `result` is required by branch protection. An unvouched author awaiting
   # approval gets a differently named informational check, leaving `result`
@@ -457,12 +579,15 @@ jobs:
   # Actual planning/build failures and denouncements still report `result`.
   result:
     name: ${{ needs.gate.result == 'success' && needs.gate.outputs.trusted == 'false' && needs.gate.outputs.vouch_status == 'unknown' && needs.changes.result == 'skipped' && 'Awaiting build approval' || 'result' }}
-    needs: [gate, changes, build]
+    needs: [gate, changes, build, simulate]
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - run: |
-          echo "gate=${{ needs.gate.result }} trusted=${{ needs.gate.outputs.trusted }} changes=${{ needs.changes.result }} build=${{ needs.build.result }}"
+      - env:
+          SIM_COUNT: ${{ needs.changes.outputs.sim_count }}
+          SIMULATE_RESULT: ${{ needs.simulate.result }}
+        run: |
+          echo "gate=${{ needs.gate.result }} trusted=${{ needs.gate.outputs.trusted }} changes=${{ needs.changes.result }} build=${{ needs.build.result }} simulate=$SIMULATE_RESULT sim_count=$SIM_COUNT"
           if [[ "${{ needs.gate.result }}" != "success" ]]; then
             echo "::error::The trust check failed. See the gate job."
             exit 1
@@ -487,3 +612,8 @@ jobs:
             exit 1
           fi
           [[ "${{ needs.build.result }}" == "success" || "${{ needs.build.result }}" == "skipped" ]]
+          if [[ "${SIM_COUNT:-0}" != "0" ]]; then
+            [[ "$SIMULATE_RESULT" == "success" ]]
+          else
+            [[ "$SIMULATE_RESULT" == "success" || "$SIMULATE_RESULT" == "skipped" ]]
+          fi

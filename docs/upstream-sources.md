@@ -6,7 +6,7 @@ release variables, and the source checksums already used by the recipe. It never
 imports upstream PKGBUILDs or runs downloaded build scripts. Architecture support,
 root install hooks, dependencies, and build functions remain ours to maintain.
 
-`upstream.watch` complements the existing declarative providers and custom hooks:
+Each tracked package declares either an `upstream.watch` or a custom `.omarchy/upstream.sh` hook:
 
 ```json
 {
@@ -121,8 +121,13 @@ newer release turns a ready PR back into a draft and takes auto-merge off
 before it pushes the update (`hold-reviewed-pr.sh`), so the new release gets
 its own review.
 `review` cannot be combined with `auto_merge`, and needs an upstream watch,
-provider or hook. Outside the Asahi-derived table below, `facetimehd-dkms`,
-`intel-media-driver`, and `libva-nvidia-driver` also set `"review": true`.
+hook, or `rebuild_on` (for rebuild-only packages that need
+maintainer review or signing before merge; see
+[`docs/rebuild-triggers.md`](rebuild-triggers.md)). Outside the Asahi-derived
+table below, `facetimehd-dkms`, `intel-media-driver`, `libva-nvidia-driver`,
+`linux-omarchy-efi-signed`, and `superwhisper-bin` also set `"review": true`.
+
+A reviewed package can carry `.omarchy/desktop-test.sh` to prove an update on a desktop rather than only in a build. For each draft update PR, omabot installs the PR's x86_64 build on a fresh Omarchy worker, runs the test with `--setup`, reboots, runs it again with no argument, and comments its `ok -` and `not ok -` lines on the PR; any failure exits non-zero. The test is read from the base branch, never from the PR, so an update cannot change the test that judges it, and omabot never marks the PR ready. `superwhisper-bin`'s test checks that Hyprland survives login and reloads, that the shortcut bridge exits when its pipe closes and on SIGTERM, which 1.4.0's did not, and that Superwhisper's own shortcut still starts a recording.
 
 ### Enable unattended branch updates
 
@@ -196,7 +201,9 @@ release each Slack `.deb` ships.
 ## Maintenance and validation
 
 Running watches locally requires Python 3.14+ (its `tarfile` reads zstd), Bash,
-curl, git, jq, Arch's `vercmp`, and `bsdtar`. CI installs these in its Arch
+curl, git, jq, Arch's `vercmp`, and `bsdtar`. `sync-upstream.yml` runs directly
+on `ubuntu-latest` after installing Ubuntu's `makepkg` and `libarchive-tools`
+packages, while `test.yml` runs `tests/run-self-tests.py` inside an Arch
 container.
 
 - Edit packaging and architecture changes directly in PKGBUILD. The old AUR
@@ -216,9 +223,9 @@ fails. The failing recipe stays unchanged and the run still reports failure.
 
 ## Tracked upstream watches
 
-Across `pkgbuilds/`, **207** active packages track upstream directly (**161** via
-`upstream.watch`, **35** via legacy top-level `upstream`, and **11** via
-`.omarchy/upstream.sh`). Each package's `.omarchy/package.json` is the source of
+Across `pkgbuilds/`, **218** active packages track upstream directly (**207** via
+`upstream.watch` and **11** via `.omarchy/upstream.sh`), plus **7** held
+(`"sync": false`) packages below. Each package's `.omarchy/package.json` is the source of
 truth for the full inventory; the tables below record the **50** active `upstream.watch`
 recipes carrying historical `origin.aur` provenance (a 51st `origin.aur`
 recipe, `grok-bot`, uses an `.omarchy/upstream.sh` hook), the **9**
@@ -312,7 +319,7 @@ Apple Silicon userland and audio packages originally taken from Asahi Linux's Ar
 `libretro-vice-git`, `quickshell-git`, `supergfxctl`. These were already
 excluded from automatic AUR updates and retain manual maintenance holds.
 
-**Held packages carrying a declared upstream watch, provider, or hook (8):**
+**Held packages carrying a declared upstream watch or hook (7):**
 - `cua-driver-bin`: Omarchy bumps it by hand after verifying Hyprland
   compatibility; keeps its `.omarchy/upstream.sh` hook and `min_release_age`,
   so lifting the hold means removing `"sync": false`. `cua-hyprland-plugin`
@@ -326,11 +333,6 @@ excluded from automatic AUR updates and retain manual maintenance holds.
   ecosystem and rebuild set.
 - `linuxqq`, `spark-hwmon-dkms`, and `yt6801-dkms`: retain their watch
   declarations while held for manual verification.
-- `superwhisper-bin`: held at `1:1.3.1` because 1.4.0's `shortcut-bridge`
-  ignores its pipe closing and blocks SIGTERM, so Hyprland freezes at startup
-  in `pclose()` when it reloads the Lua that started the bridge. Keeps its watch;
-  lifting the hold means removing `"sync": false` once a release fixes the
-  bridge, with `epoch=1` kept so later versions still sort above `1:1.3.1`.
 
 **Hardware, boot, firmware, and pinned local holds without upstream watches (22):**
 - Apple Silicon / Aurora boot, kernel, audio, and graphics: `alsa-ucm-conf-aurora`,
@@ -349,7 +351,7 @@ excluded from automatic AUR updates and retain manual maintenance holds.
 
 ## Package-specific boundaries
 
-- `nvidia-580xx-utils` (building `nvidia-580xx-utils`, `nvidia-580xx-dkms`, and `opencl-nvidia-580xx`) and `lib32-nvidia-580xx-utils` serve Maxwell, Pascal, and Volta GPUs on NVIDIA's closed-source R580 branch. Turing and newer GPUs use the mainline branch (`nvidia-utils`, `lib32-nvidia-utils`, `nvidia-open-dkms`, and `linux-omarchy-nvidia-open`). Pacman `provides` and `conflicts` keep the two branches mutually exclusive on one system. GPU family detection lives in `omarchy` (`omarchy-hw-nvidia-gsp` and `omarchy-hw-nvidia-without-gsp`), not in package headers. Both 580xx recipes watch NVIDIA's GeForce Linux x64 lookup feed (GeForce 10 Series, GTX 1080) and filter it to `580.*` `XFree86` runfiles. The `download.nvidia.com/XFree86/Linux-x86_64/` index stopped regenerating on 18 November 2026. Tesla's `releases.json` includes Data Center hotfixes absent from `XFree86` and omits display-only kernel fixes. NVIDIA maintains R580 as a Long Term Support Branch with kernel compatibility and security fixes through June 2028 for Data Center. GeForce and Quadro GPUs receive critical security updates through October 2028 (NVIDIA KB 3142, KB 5676, and KB 5706). Today `nvidia-580xx-dkms` builds modules locally with DKMS. Omarchy carries `nvidia-580xx` itself so planned Secure Boot work can ship prebuilt, signed `580xx` modules with the kernel. After NVIDIA ends R580 support in 2028, forward-porting to newer kernels becomes best-effort. When R580 stops building against the current kernel, Omarchy freezes the last working 580xx package without holding back the kernel. Maxwell, Pascal, and Volta users then fall back to `nouveau` (with its Maxwell+ signed-firmware and re-clocking limits) or upgrade to a Turing+ GPU.
+- `nvidia-580xx-utils` (building `nvidia-580xx-utils`, `nvidia-580xx-dkms`, and `opencl-nvidia-580xx`) and `lib32-nvidia-580xx-utils` serve Maxwell, Pascal, and Volta GPUs on NVIDIA's closed-source R580 branch. Turing and newer GPUs use the mainline branch (`nvidia-utils`, `lib32-nvidia-utils`, `nvidia-open-dkms`, and `linux-omarchy-nvidia-open`). Pacman `provides` and `conflicts` keep the two branches mutually exclusive on one system. GPU family detection lives in `omarchy` (`omarchy-hw-nvidia-gsp` and `omarchy-hw-nvidia-without-gsp`), not in package headers. Both 580xx recipes watch NVIDIA's GeForce Linux x64 lookup feed (GeForce 10 Series, GTX 1080) and filter it to `580.*` `XFree86` runfiles. The `download.nvidia.com/XFree86/Linux-x86_64/` index stopped regenerating on 18 November 2026. Tesla's `releases.json` includes Data Center hotfixes absent from `XFree86` and omits display-only kernel fixes. NVIDIA maintains R580 as a Long Term Support Branch with kernel compatibility and security fixes through June 2028 for Data Center. GeForce and Quadro GPUs receive critical security updates through October 2028 (NVIDIA KB 3142, KB 5676, and KB 5706). `linux-omarchy`, `linux-omarchy-eevdf`, and `linux-omarchy-muqss` build prebuilt, kernel-signed `$pkgbase-nvidia-580xx` modules in lockstep with `nvidia-580xx-utils` (`tests/nvidia-580xx-lockstep.sh`), while `nvidia-580xx-dkms` remains available for non-Omarchy kernels. Both R580 recipes set `"review": true` so upstream sync PRs open as drafts for a maintainer to update `_nvidia580ver`, checksums, patch copies, and `pkgrel` in all three x86_64 kernels in the same PR. After NVIDIA ends R580 support in 2028, forward-porting to newer kernels becomes best-effort. When R580 stops building against the current kernel, Omarchy drops `$pkgbase-nvidia-580xx` and transitions Maxwell, Pascal, and Volta users off the exact-pinned split onto `nouveau` (with its Maxwell+ signed-firmware and re-clocking limits) or a Turing+ GPU so kernel upgrades are not blocked.
 - The current driver follows Arch's `nvidia-utils`. Its `.omarchy/upstream.sh` runs `bin/bump-nvidia` when Arch moves, which sets the release in `nvidia-utils`, `nvidia-open-dkms`, `lib32-nvidia-utils` and every `linux-omarchy` kernel's `_nvidiaver`, bumps the kernels' `pkgrel` so their `-nvidia-open` modules are rebuilt, and swaps the checksums of NVIDIA's three files. Their `"lockstep": "nvidia"` puts all of it in one PR, which `tests/nvidia-open-lockstep.sh` holds together and which builds every kernel before it merges. An ARM patch that no longer applies leaves the PR red for a maintainer. A maintainer can run `bin/bump-nvidia <version>` the same way.
 - Hardware-specific packages keep their declared architectures; this migration does not invent ARM binaries for x86-only upstreams.
 - iA Duospace was deleted upstream. Its four legacy font files retain their original immutable pin while the other families track the current repository.
@@ -397,135 +399,18 @@ landed on `master`. A run started by hand with `packages` updates the same
 per-package PRs a scheduled run would, while skipping `close-superseded` so it
 never touches unrelated PRs.
 
-## Declarative providers and hooks
-
-The older provider form, still in use beside `upstream.watch`. Give a new
-package an `upstream.watch`; `helpers/upstream-watch.py check` validates that
-form only.
+## Hooks and release age
 
 ```bash
-bin/sync-upstream                       # Update every package with an upstream watch, provider, or hook
+bin/sync-upstream                       # Update every package with an upstream watch or hook
 bin/sync-upstream openai-codex-desktop  # Update specific packages
 ```
 
-A package declares where its releases come from either as data or, for an
-unusual feed, a small hook.
-
-A vendor shipping tagged GitHub releases is pure data, declared as `upstream`
-in `.omarchy/package.json` with no code at all:
-
-```json
-"upstream": {
-  "github": "jdx/mise",
-  "checksums": "SHASUMS256.txt",
-  "assets": {
-    "x86_64": "mise-{tag}-linux-x64.tar.xz",
-    "aarch64": "mise-{tag}-linux-arm64.tar.xz"
-  }
-}
-```
-
-`checksums` names the manifest asset the vendor publishes. A vendor publishing
-none sets `"digests": true` instead, and the checksums come from the SHA-256
-digest GitHub's release API reports for every asset — see
-`pkgbuilds/schist-bin/.omarchy/package.json`. Either way the artifacts
-themselves are never downloaded.
-
-An architecture may map to an ordered array when its PKGBUILD downloads more
-than one release asset. Small versioned files outside the release assets can be
-listed under `sources` and are downloaded and hashed when a new version appears:
-
-```json
-"upstream": {
-  "github": "owner/project",
-  "digests": true,
-  "assets": {
-    "x86_64": ["tool-{pkgver}-x86_64", "tool-{pkgver}-x86_64.asc"],
-    "aarch64": ["tool-{pkgver}-aarch64", "tool-{pkgver}-aarch64.asc"]
-  },
-  "sources": {
-    "any": ["https://raw.githubusercontent.com/owner/project/{tag}/LICENSE"]
-  }
-}
-```
-
-Asset and source keys must be disjoint because each key maps to one PKGBUILD
-checksum array (`any` means the unsuffixed `sha256sums`).
-
-Repositories whose historical releases use incompatible tag schemes may set
-`"latest_only": true`. The provider then considers only the newest stable
-GitHub release, while retaining all validation for that release. A quarantine
-will wait for that release to age instead of falling back to an older one.
-
-`{tag}` and `{pkgver}` interpolate into asset names; a leading `v` on the tag is
-stripped for `pkgver`; drafts and prereleases are ignored. Only the 100 most
-recent releases are considered. The provider fails closed on anything it cannot
-read — an unusable tag, timestamp, or checksum stops the sync rather than being
-skipped.
-
-Projects that publish version tags but no checksum manifest can declare the
-tag repository, the exact tag shape, and every source that should be hashed:
-
-```json
-"upstream": {
-  "git_tags": "https://github.com/owner/project.git",
-  "tag_pattern": "v{pkgver}",
-  "sources": {
-    "any": ["https://github.com/owner/project/archive/refs/tags/{tag}.tar.gz"]
-  }
-}
-```
-
-The newest matching tag is selected with pacman's `vercmp`; unrelated tags are
-ignored. `tag_pattern` must contain exactly one `{pkgver}`. Source templates may
-use `{tag}` and `{pkgver}`. Each expanded URL must be HTTPS and is downloaded
-only when the discovered version is newer. A checked-in patch or other local
-source can be included as `file:patch-name.patch`; it is hashed from the package
-directory. Keys such as `any`, `x86_64`, and `aarch64` select the corresponding
-`sha256sums` array.
-
-npm packages use the same source mapping, with `{npm_tarball}` available for
-the tarball named by the selected dist-tag:
-
-```json
-"upstream": {
-  "npm": "@scope/package",
-  "dist_tag": "latest",
-  "sources": {
-    "any": ["{npm_tarball}", "https://example.com/v{pkgver}/CHANGELOG.md"]
-  }
-}
-```
-
-`dist_tag` defaults to `latest`. The registry's publication timestamp is
-carried into the provider result, so `min_release_age` works for npm packages.
-
-A vendor with a plain-text Debian `Packages` index can use it to discover the
-newest exact package version, then hash immutable source URLs:
-
-```json
-"upstream": {
-  "debian": "https://example.com/debian/dists/stable/main/binary-amd64/Packages",
-  "package": "example-app",
-  "sources": {
-    "x86_64": ["https://example.com/tool-{pkgver}-x64.tar.gz"],
-    "aarch64": ["https://example.com/tool-{pkgver}-arm64.tar.gz"]
-  }
-}
-```
-
-This legacy provider deliberately accepts only Debian versions that are already
-valid Arch `pkgver` values. Feeds needing revision or filename translation
-should use `upstream.watch` (`debian` with `pattern`, `revision`, and
-`revision_variable`, as `google-chrome` and `microsoft-edge-stable-bin` do) or
-a hook. Exactly one of `watch`, `github`, `git_tags`, `npm`, or `debian` may
-appear in a declaration.
-
-A timestamped provider may also declare `"min_release_age": "24h"`
+A timestamped watch or hook may also declare `"min_release_age": "24h"`
 (`s`/`m`/`h`/`d` suffix or bare seconds) to quarantine fresh releases until
 maintainers have had time to pull a bad or compromised one. GitHub Releases and
 npm provide publication times; raw git tags and Debian Packages indexes do not,
-so combining either with this policy fails closed. The newest release that has
+so combining either with this policy fails closed. On multi-release feeds, the newest release that has
 cleared the window ships, so a fast release cadence cannot starve updates. The
 window is enforced
 centrally: whatever reports the release must prove its age via `published_at`,
@@ -573,5 +458,6 @@ not other recipe variables, and the source URL is
 `downloads.cursor.com/grokbot/stable/<commit>/`. An hourly run that is already
 current does not download the debs.
 
-`bin/sync-upstream self-test` runs offline fixture tests over the release
-selection, quarantine backstop, duration parsing, and manifest validation.
+`bin/sync-upstream self-test` runs offline fixture tests over watch and hook
+orchestration, the quarantine backstop, duration parsing, manifest validation,
+`netrc` scoping, and package-local hook tests.
