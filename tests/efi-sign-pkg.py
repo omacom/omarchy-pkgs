@@ -999,7 +999,8 @@ class EfiSignPkgTest(unittest.TestCase):
             step["if"].strip(),
             "contains(fromJSON(needs.changes.outputs.matrix).include.*.package, 'linux-omarchy') "
             "|| contains(fromJSON(needs.changes.outputs.matrix).include.*.package, 'linux-omarchy-efi-signed') "
-            "|| contains(fromJSON(needs.changes.outputs.matrix).include.*.package, 'systemd-boot-omarchy-signed')",
+            "|| contains(fromJSON(needs.changes.outputs.matrix).include.*.package, 'systemd-boot-omarchy-signed') "
+            "|| contains(fromJSON(needs.changes.outputs.matrix).include.*.package, 'fwupd-efi-omarchy-signed')",
         )
         script = step["run"]
 
@@ -1304,6 +1305,35 @@ class EfiSignPkgTest(unittest.TestCase):
         self.assertEqual(sha256_hex(out_b1.read_bytes()), sha256_hex(out_b2.read_bytes()))
         self.assertEqual(self.run_tool("verify", "--cert", str(self.root_crt), str(raw_b), str(out_b1)).returncode, 0)
 
+        # Round-trip attach + verify for x86_64 and aarch64 fwupd-efi-omarchy-signed
+        pe_x64_fw = build_minimal_pe64(b"\x90" * 512 + b"FWUPD64", machine=0x8664)
+        pe_aa64_fw = build_minimal_pe64(b"\x1f\x20\x03\xd5" * 128 + b"FWUPDAA", machine=0xAA64)
+        sig_x64_fw = sign_detached(pe_x64_fw, self.boot_key, self.boot_crt, self.tmp, tag="x64_fwupd")
+        sig_aa64_fw = sign_detached(pe_aa64_fw, self.boot_key, self.boot_crt, self.tmp, tag="aa64_fwupd")
+        (self.sig_dir / f"{sha256_hex(pe_x64_fw)}.sig").write_bytes(sig_x64_fw)
+        (self.sig_dir / f"{sha256_hex(pe_aa64_fw)}.sig").write_bytes(sig_aa64_fw)
+        for fw_arch, fw_pe, fw_path in [
+            ("x86_64", pe_x64_fw, "usr/lib/fwupd/efi/fwupdx64.efi.signed"),
+            ("aarch64", pe_aa64_fw, "usr/lib/fwupd/efi/fwupdaa64.efi.signed"),
+        ]:
+            raw_fw = self.tmp / f"fwupd-efi-omarchy-signed-1.9-1-{fw_arch}.pkg.tar.zst"
+            out_fw = self.tmp / f"{fw_arch}_fwupd_out.pkg.tar.zst"
+            write_pkg(
+                raw_fw,
+                fw_pe,
+                pkgname="fwupd-efi-omarchy-signed",
+                pkgver="1.9-1",
+                kver="unused",
+                arch=fw_arch,
+                target_path=fw_path,
+                include_sibling=False,
+            )
+            self.assertEqual(
+                self.run_tool("attach", "--sig-dir", str(self.sig_dir), "--cert", str(self.root_crt), str(raw_fw), str(out_fw)).returncode,
+                0,
+            )
+            self.assertEqual(self.run_tool("verify", "--cert", str(self.root_crt), str(raw_fw), str(out_fw)).returncode, 0)
+
         # Round-trip attach + verify for aarch64 linux-omarchy-efi-signed
         raw_k = self.tmp / "linux-omarchy-efi-signed-7.3-1-aarch64.pkg.tar.zst"
         out_k = self.tmp / "aa64_kern_out.pkg.tar.zst"
@@ -1419,7 +1449,7 @@ class EfiSignPkgTest(unittest.TestCase):
         )
         self.assertEqual(
             if_pkgs,
-            {"linux-omarchy", "linux-omarchy-efi-signed", "systemd-boot-omarchy-signed"},
+            {"linux-omarchy", "linux-omarchy-efi-signed", "systemd-boot-omarchy-signed", "fwupd-efi-omarchy-signed"},
             f"Attach and verify EFI signatures step `if:` must match all EFI packages, got {step_if!r}",
         )
         # Ensure wrapper-only publish matrix triggers the outer step `if:` condition
@@ -1436,6 +1466,12 @@ class EfiSignPkgTest(unittest.TestCase):
         b_aa64 = "systemd-boot-omarchy-signed-262.2-1-aarch64.pkg.tar.zst"
         k_aa64_raw = "linux-omarchy-7.3.6-28-aarch64.pkg.tar.zst"
         k_aa64_signed = "linux-omarchy-efi-signed-7.3-1-aarch64.pkg.tar.zst"
+        fw_x64 = "fwupd-efi-omarchy-signed-1.9-1-x86_64.pkg.tar.zst"
+        fw_aa64 = "fwupd-efi-omarchy-signed-1.9-1-aarch64.pkg.tar.zst"
+        pe_fw_x64 = build_minimal_pe64(b"\x90" * 512 + b"FWX64", machine=0x8664)
+        pe_fw_aa64 = build_minimal_pe64(b"\x1f\x20\x03\xd5" * 128 + b"FWAA64", machine=0xAA64)
+        sig_fw_x64 = sign_detached(pe_fw_x64, self.boot_key, self.boot_crt, self.tmp, tag="aa_fw_x64")
+        sig_fw_aa64 = sign_detached(pe_fw_aa64, self.boot_key, self.boot_crt, self.tmp, tag="aa_fw_aa64")
 
         def run_aa_step(
             case_name: str,
@@ -1449,6 +1485,10 @@ class EfiSignPkgTest(unittest.TestCase):
             sig_x: bool = False,
             sig_a: bool = False,
             sig_ak: bool = False,
+            write_fw_x64: bool = False,
+            write_fw_aa64: bool = False,
+            sig_fwx: bool = False,
+            sig_fwa: bool = False,
         ) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
             wd = self.tmp / f"wfaa_{case_name}"
             (wd / "bin").mkdir(parents=True)
@@ -1467,6 +1507,10 @@ class EfiSignPkgTest(unittest.TestCase):
                 (sig_dir / f"{sha256_hex(pe_aa64)}.sig").write_bytes(sig_aa64)
             if sig_ak:
                 (sig_dir / f"{sha256_hex(pe_aa64_kern)}.sig").write_bytes(sig_aa64_kern)
+            if sig_fwx:
+                (sig_dir / f"{sha256_hex(pe_fw_x64)}.sig").write_bytes(sig_fw_x64)
+            if sig_fwa:
+                (sig_dir / f"{sha256_hex(pe_fw_aa64)}.sig").write_bytes(sig_fw_aa64)
 
             raw_dir = wd / "raw"
             raw_dir.mkdir()
@@ -1495,6 +1539,14 @@ class EfiSignPkgTest(unittest.TestCase):
                     include_sibling=False,
                 )
                 shutil.copy2(dst, raw_dir / k_aa64_signed)
+            if write_fw_x64:
+                dst = wd / "build-output" / "edge" / "x86_64" / fw_x64
+                write_pkg(dst, pe_fw_x64, pkgname="fwupd-efi-omarchy-signed", pkgver="1.9-1", kver="unused", arch="x86_64", target_path="usr/lib/fwupd/efi/fwupdx64.efi.signed", include_sibling=False)
+                shutil.copy2(dst, raw_dir / fw_x64)
+            if write_fw_aa64:
+                dst = wd / "build-output" / "edge" / "aarch64" / fw_aa64
+                write_pkg(dst, pe_fw_aa64, pkgname="fwupd-efi-omarchy-signed", pkgver="1.9-1", kver="unused", arch="aarch64", target_path="usr/lib/fwupd/efi/fwupdaa64.efi.signed", include_sibling=False)
+                shutil.copy2(dst, raw_dir / fw_aa64)
 
             (wd / "sources.jsonl").write_text("".join(json.dumps(s) + "\n" for s in sources))
             (wd / "matrix.json").write_text(json.dumps({"include": matrix_include}))
@@ -1551,6 +1603,31 @@ class EfiSignPkgTest(unittest.TestCase):
         )
         # aarch64 linux-omarchy carries raw ARM64 Image for Limine and stays untouched
         self.assertEqual((raw_dir / k_aa64_raw).read_bytes(), (wd / "build-output/edge/aarch64" / k_aa64_raw).read_bytes())
+
+        # 1b. fwupd-efi-omarchy-signed (x86_64 + aarch64) succeeds through publish workflow step
+        m_fx = {"package": "fwupd-efi-omarchy-signed", "arch": "x86_64", "channels": "edge", "publish_arches": "x86_64"}
+        m_fa = {"package": "fwupd-efi-omarchy-signed", "arch": "aarch64", "channels": "edge", "publish_arches": "aarch64"}
+        res_fw, wd_fw, raw_fw = run_aa_step(
+            "fwupd_both_arches",
+            [m_fx, m_fa],
+            [
+                {"package": "fwupd-efi-omarchy-signed", "arch": "x86_64", "source": "pr-artifact"},
+                {"package": "fwupd-efi-omarchy-signed", "arch": "aarch64", "source": "pr-artifact"},
+            ],
+            write_fw_x64=True,
+            write_fw_aa64=True,
+            sig_fwx=True,
+            sig_fwa=True,
+        )
+        self.assertEqual(res_fw.returncode, 0, res_fw.stderr + res_fw.stdout)
+        self.assertEqual(
+            self.run_tool("verify", "--cert", str(self.root_crt), str(raw_fw / fw_x64), str(wd_fw / "build-output/edge/x86_64" / fw_x64)).returncode,
+            0,
+        )
+        self.assertEqual(
+            self.run_tool("verify", "--cert", str(self.root_crt), str(raw_fw / fw_aa64), str(wd_fw / "build-output/edge/aarch64" / fw_aa64)).returncode,
+            0,
+        )
 
         # 2. Missing .sig for aarch64 systemd-boot-omarchy-signed fails closed with arch=aarch64
         res, wd, raw_dir = run_aa_step(

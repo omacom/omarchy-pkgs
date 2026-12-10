@@ -1,0 +1,167 @@
+From 12a0cfb6385cb3be434dbb2a366df2a3bd21f37d Mon Sep 17 00:00:00 2001
+From: Marouane MANAA <manaa.marouane.pro@gmail.com>
+Date: Mon, 23 Nov 2026 13:02:12 -0800
+Subject: [PATCH] [Linux] Fall back to YV12 when LINEAR XB30 needs an external sampler
+
+Since bb1213dee, VideoFrameOutputFormat() selects XB30 for 10-bit
+video. XB30 frames are CPU-written LINEAR dma-bufs, and NVIDIA reports
+(ABGR2101010, LINEAR) as external_only. Chromium samples them as
+GL_TEXTURE_2D, so the video renders black.
+
+Query eglQueryDmaBufModifiersEXT on Linux and clear caps.image_ab30 in
+the raster decoder when LINEAR AB30 is external-only, so media falls
+back to YV12. chromium_image_ab30 is left unchanged because it also
+enables the GL_RGB10_A2 validators used by GL-texture shared images.
+
+Tested on Ubuntu, GNOME Wayland, RTX 3070, driver 595.99.02:
+10-bit AV1/VP9 and Netflix render correctly (were black), 8-bit video
+is unchanged.
+
+Bug: 565711355, 551668260
+Change-Id: Icfb71838707d610207fcc9a275e815eaddda073e
+Reviewed-on: https://chromium-review.googlesource.com/c/chromium/src/+/8791401
+Reviewed-by: Vasiliy Telezhnikov <vasilyt@chromium.org>
+Reviewed-by: Saifuddin Hitawala <hitawala@chromium.org>
+Commit-Queue: Saifuddin Hitawala <hitawala@chromium.org>
+Cr-Commit-Position: refs/heads/main@{#1752409}
+---
+
+diff --git a/gpu/command_buffer/service/DEPS b/gpu/command_buffer/service/DEPS
+index 656d32e..2c370c6 100644
+--- a/gpu/command_buffer/service/DEPS
++++ b/gpu/command_buffer/service/DEPS
+@@ -22,4 +22,10 @@
+   "drm_modifiers_filter_dawn\\.cc": [
+     "+third_party/libdrm/src/include/drm/drm_fourcc.h",
+   ],
++  "gl_utils\\.cc": [
++    "+third_party/libdrm/src/include/drm/drm_fourcc.h",
++  ],
++  "raster_decoder\\.cc": [
++    "+third_party/libdrm/src/include/drm/drm_fourcc.h",
++  ],
+ }
+diff --git a/gpu/command_buffer/service/gl_utils.cc b/gpu/command_buffer/service/gl_utils.cc
+index e991300..251e548 100644
+--- a/gpu/command_buffer/service/gl_utils.cc
++++ b/gpu/command_buffer/service/gl_utils.cc
+@@ -31,6 +31,12 @@
+ #include "ui/ozone/public/surface_factory_ozone.h"
+ #endif
+ 
++#if BUILDFLAG(IS_LINUX)
++#include "third_party/libdrm/src/include/drm/drm_fourcc.h"
++#include "ui/gl/gl_display.h"
++#include "ui/gl/gl_surface_egl.h"
++#endif
++
+ namespace gpu {
+ namespace gles2 {
+ 
+@@ -383,6 +389,57 @@
+ }
+ #endif
+ 
++#if BUILDFLAG(IS_LINUX)
++bool LinearDmaBufRequiresExternalSampler(uint32_t drm_format) {
++  gl::GLDisplayEGL* display = gl::GLSurfaceEGL::GetGLDisplayEGL();
++  if (!display || !display->IsInitialized() ||
++      !display->ext->b_EGL_EXT_image_dma_buf_import_modifiers) {
++    return false;
++  }
++
++  EGLDisplay egl_display = display->GetDisplay();
++
++  // Query the supported formats first: ANGLE rejects
++  // eglQueryDmaBufModifiersEXT for any format until this has been called.
++  EGLint num_formats = 0;
++  if (!eglQueryDmaBufFormatsEXT(egl_display, 0, nullptr, &num_formats) ||
++      num_formats <= 0) {
++    return false;
++  }
++  std::vector<EGLint> formats(num_formats);
++  if (!eglQueryDmaBufFormatsEXT(egl_display, num_formats, formats.data(),
++                                &num_formats)) {
++    return false;
++  }
++  formats.resize(num_formats);
++  if (!std::ranges::contains(formats, static_cast<EGLint>(drm_format))) {
++    return true;
++  }
++
++  EGLint num_modifiers = 0;
++  if (!eglQueryDmaBufModifiersEXT(egl_display, drm_format, 0, nullptr, nullptr,
++                                  &num_modifiers) ||
++      num_modifiers <= 0) {
++    return false;
++  }
++
++  std::vector<EGLuint64KHR> modifiers(num_modifiers);
++  std::vector<EGLBoolean> external_only(num_modifiers);
++  if (!eglQueryDmaBufModifiersEXT(egl_display, drm_format, num_modifiers,
++                                  modifiers.data(), external_only.data(),
++                                  &num_modifiers)) {
++    return false;
++  }
++
++  for (EGLint i = 0; i < num_modifiers; ++i) {
++    if (modifiers[i] == DRM_FORMAT_MOD_LINEAR) {
++      return external_only[i] == EGL_TRUE;
++    }
++  }
++  return true;
++}
++#endif  // BUILDFLAG(IS_LINUX)
++
+ bool CheckUniqueAndNonNullIds(GLsizei n, const GLuint* client_ids) {
+   if (n <= 0)
+     return true;
+diff --git a/gpu/command_buffer/service/gl_utils.h b/gpu/command_buffer/service/gl_utils.h
+index 4f0ce3b..a6a9bc3 100644
+--- a/gpu/command_buffer/service/gl_utils.h
++++ b/gpu/command_buffer/service/gl_utils.h
+@@ -97,6 +97,14 @@
+                              const FeatureInfo* feature_info);
+ #endif
+ 
++#if BUILDFLAG(IS_LINUX)
++// Returns true if the driver reports that LINEAR dma-bufs of `drm_format` are
++// external-only, or if `drm_format` or LINEAR can't be imported at all.
++// Returns false if they can be sampled as GL_TEXTURE_2D, or if the driver
++// can't be queried.
++bool LinearDmaBufRequiresExternalSampler(uint32_t drm_format);
++#endif
++
+ bool CheckUniqueAndNonNullIds(GLsizei n, const GLuint* client_ids);
+ 
+ const char* GetServiceVersionString(const FeatureInfo* feature_info);
+diff --git a/gpu/command_buffer/service/raster_decoder.cc b/gpu/command_buffer/service/raster_decoder.cc
+index c40dcfd..b30cc5a 100644
+--- a/gpu/command_buffer/service/raster_decoder.cc
++++ b/gpu/command_buffer/service/raster_decoder.cc
+@@ -122,6 +122,10 @@
+ #include "ui/gfx/linux/drm_util_linux.h"  // nogncheck
+ #endif                                    // BUILDFLAG(IS_CHROMEOS)
+ 
++#if BUILDFLAG(IS_LINUX)
++#include "third_party/libdrm/src/include/drm/drm_fourcc.h"
++#endif
++
+ // Local versions of the SET_GL_ERROR macros
+ #define LOCAL_SET_GL_ERROR(error, function_name, msg) \
+   ERRORSTATE_SET_GL_ERROR(error_state_.get(), error, function_name, msg)
+@@ -1154,6 +1158,14 @@
+       feature_info()->feature_flags().oes_compressed_etc1_rgb8_texture;
+   caps.image_ar30 = feature_info()->feature_flags().chromium_image_ar30;
+   caps.image_ab30 = feature_info()->feature_flags().chromium_image_ab30;
++#if BUILDFLAG(IS_LINUX)
++  // XB30 video frames are CPU-written LINEAR dma-bufs sampled as
++  // GL_TEXTURE_2D. Media falls back to YV12 if the driver can't do that.
++  if (caps.image_ab30 &&
++      gles2::LinearDmaBufRequiresExternalSampler(DRM_FORMAT_ABGR2101010)) {
++    caps.image_ab30 = false;
++  }
++#endif  // BUILDFLAG(IS_LINUX)
+   caps.render_buffer_format_bgra8888 =
+       feature_info()->feature_flags().ext_render_buffer_format_bgra8888;
+ 
