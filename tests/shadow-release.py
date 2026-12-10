@@ -1,0 +1,867 @@
+#!/usr/bin/env python3
+"""Tests for bin/shadow-release and the shadow jobs in publish.yml."""
+
+from __future__ import annotations
+
+import base64
+import contextlib
+import hashlib
+import http.server
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import ssl
+import subprocess
+import tarfile
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.parse
+from pathlib import Path
+from unittest import mock
+
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent
+SCRIPT = ROOT / "bin/shadow-release"
+
+_loader = importlib.machinery.SourceFileLoader("shadow_release", str(SCRIPT))
+_spec = importlib.util.spec_from_loader("shadow_release", _loader)
+MOD = importlib.util.module_from_spec(_spec)
+_loader.exec_module(MOD)
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def make_pkg(dest: Path, name: str, ver: str, arch: str = "x86_64") -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tf:
+        for fname, content in [
+            (".PKGINFO", f"pkgname = {name}\npkgbase = {name}\npkgver = {ver}\npkgdesc = test\nurl = https://omarchy.org\nbuilddate = 1700000000\npackager = Omarchy <pkgs@omarchy.org>\nsize = 12\narch = {arch}\n".encode()),
+            (f"usr/share/{name}/hello", f"{name} {ver}\n".encode()),
+        ]:
+            info = tarfile.TarInfo(fname)
+            info.size = len(content)
+            tf.addfile(info, io.BytesIO(content))
+    zst = subprocess.check_output(["zstd", "-q", "-c"], input=buf.getvalue())
+    dest.write_bytes(zst)
+    return zst
+
+
+def make_db(entries: dict[str, tuple[str, str]]) -> tuple[bytes, bytes]:
+    db_buf, fl_buf = io.BytesIO(), io.BytesIO()
+    with tarfile.open(fileobj=db_buf, mode="w") as dtf, tarfile.open(fileobj=fl_buf, mode="w") as ftf:
+        for edir, (desc, files) in entries.items():
+            for tf, path, body in [(dtf, f"{edir}/desc", desc), (ftf, f"{edir}/desc", desc), (ftf, f"{edir}/files", files)]:
+                b = body.encode()
+                ti = tarfile.TarInfo(path)
+                ti.size = len(b)
+                tf.addfile(ti, io.BytesIO(b))
+    return (
+        subprocess.check_output(["zstd", "-q", "-c"], input=db_buf.getvalue()),
+        subprocess.check_output(["zstd", "-q", "-c"], input=fl_buf.getvalue()),
+    )
+
+
+def start_server(dispatch):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def _handle(self):
+            n = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(n) if n else b""
+            code, hdrs, out = dispatch(self.command, self.path, self.headers, body)
+            self.send_response(code)
+            for k, v in hdrs.items():
+                self.send_header(k, v)
+            if not any(k.lower() == "content-length" for k in hdrs):
+                self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+
+        do_GET = do_POST = do_PUT = do_DELETE = _handle
+
+        def log_message(self, *args):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, f"http://127.0.0.1:{srv.server_address[1]}"
+
+
+def init_git(repo: Path) -> str:
+    def g(*a):
+        return subprocess.check_output(["git", "-C", str(repo), *a], text=True).strip()
+
+    g("init", "-b", "master")
+    g("config", "user.name", "Test")
+    g("config", "user.email", "test@omarchy.org")
+    (repo / "release").mkdir()
+    (repo / "release/owners.json").write_text(json.dumps({
+        "version": 2,
+        "dirs": [
+            {"dir": "foo", "pkgbase": "foo", "arches": ["x86_64"], "names": ["foo"]},
+            {"dir": "bar", "pkgbase": "bar", "arches": ["x86_64", "aarch64"], "names": ["bar"]},
+        ],
+    }))
+    for d in ("foo", "bar"):
+        (repo / "pkgbuilds" / d).mkdir(parents=True)
+        (repo / "pkgbuilds" / d / "PKGBUILD").write_text(f"pkgname={d}\npkgver=1.0\npkgrel=1\n")
+    g("add", ".")
+    g("commit", "-m", "init")
+    return g("rev-parse", "HEAD")
+
+
+class ShadowReleaseTests(unittest.TestCase):
+    def test_prepare_gen1_unchanged_and_gen2(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            sha1 = init_git(repo)
+
+            live_db, live_files = make_db({
+                "foo-1.0-1": ("%FILENAME%\nfoo-1.0-1-x86_64.pkg.tar.zst\n\n%NAME%\nfoo\n\n%VERSION%\n1.0-1\n\n%PGPSIG%\nSIG==\n\n", "%FILES%\nusr/share/foo/hello\n\n"),
+                "bar-1.0-1": ("%FILENAME%\nbar-1.0-1-x86_64.pkg.tar.zst\n\n%NAME%\nbar\n\n%VERSION%\n1.0-1\n\n%PGPSIG%\nSIG==\n\n", "%FILES%\nusr/share/bar/hello\n\n"),
+                "unowned-1.0-1": ("%FILENAME%\nunowned-1.0-1-x86_64.pkg.tar.zst\n\n%NAME%\nunowned\n\n%VERSION%\n1.0-1\n\n", "%FILES%\nusr/bin/u\n\n"),
+            })
+
+            # Commit with non-build edit only (foo/test.sh) -> skipped with need_x86_64=false
+            (repo / "pkgbuilds/foo/test.sh").write_text("#!/bin/bash\nexit 0\n")
+            subprocess.check_call(["git", "-C", str(repo), "add", "."], stdout=subprocess.DEVNULL)
+            subprocess.check_call(["git", "-C", str(repo), "commit", "-m", "add foo test"], stdout=subprocess.DEVNULL)
+            sha_meta = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+
+            # Commit bumping bar while foo also has a PKGBUILD comment edit (static version still 1.0-1)
+            (repo / "pkgbuilds/foo/PKGBUILD").write_text("pkgname=foo\npkgver=1.0\npkgrel=1\n# comment\n")
+            (repo / "pkgbuilds/bar/PKGBUILD").write_text("pkgname=bar\npkgver=2.0\npkgrel=1\n")
+            subprocess.check_call(["git", "-C", str(repo), "commit", "-am", "bump bar"], stdout=subprocess.DEVNULL)
+            sha2 = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+            bar_tree = subprocess.check_output(["git", "-C", str(repo), "rev-parse", f"{sha2}:pkgbuilds/bar"], text=True).strip()
+
+            bar2_bytes = make_pkg(root / "bar-2.0-1-x86_64.pkg.tar.zst", "bar", "2.0-1")
+            bar2_idx = json.dumps({
+                "package": "bar", "arch": "x86_64", "tree": bar_tree,
+                "packages": [{"file": "bar-2.0-1-x86_64.pkg.tar.zst", "sha256": sha256_bytes(bar2_bytes), "size": len(bar2_bytes)}],
+            }).encode()
+
+            state: dict[str, bytes | None] = {"ptr": None, "manifest": None, "sig": None, "db": None, "files": None}
+
+            def dispatch(method, path, headers, body):
+                p = urllib.parse.urlsplit(path).path
+                if p == "/shadow/edge/x86_64/current.json":
+                    return (200, {}, state["ptr"]) if state["ptr"] else (404, {}, b"404")
+                if p == "/shadow/edge/x86_64/manifest.json":
+                    return 200, {}, state["manifest"]
+                if p == "/shadow/edge/x86_64/manifest.sig":
+                    return 200, {}, state["sig"]
+                if p == f"/shadow/edge/x86_64/{MOD.DB_NAME}":
+                    return 200, {}, state["db"]
+                if p == f"/shadow/edge/x86_64/{MOD.FILES_NAME}":
+                    return 200, {}, state["files"]
+                if p == f"/live/edge/x86_64/{MOD.DB_NAME}":
+                    return 200, {}, live_db
+                if p == f"/live/edge/x86_64/{MOD.FILES_NAME}":
+                    return 200, {}, live_files
+                if p == "/api/repos/omacom/omarchy-pkgs/actions/runs/99/artifacts":
+                    name = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query).get("name", [""])[0]
+                    if name == f"index-bar-x86_64-{bar_tree}.json":
+                        return 200, {}, json.dumps({"artifacts": [{"id": 501, "name": name, "expired": False, "workflow_run": {"id": 99}}]}).encode()
+                    if name == "bar-2.0-1-x86_64.pkg.tar.zst":
+                        return 200, {}, json.dumps({"artifacts": [{"id": 502, "name": name, "expired": False}]}).encode()
+                    return 200, {}, b'{"artifacts":[]}'
+                if p in ("/api/repos/omacom/omarchy-pkgs/actions/artifacts", "/api/repos/omacom/omarchy-pkgs/actions/runs/88/artifacts"):
+                    return 200, {}, b'{"artifacts":[]}'
+                if p == "/api/repos/omacom/omarchy-pkgs/actions/artifacts/501/zip":
+                    return 302, {"Location": f"{base}/blob/501"}, b""
+                if p == "/api/repos/omacom/omarchy-pkgs/actions/artifacts/502/zip":
+                    return 302, {"Location": f"{base}/blob/502"}, b""
+                if p == "/blob/501":
+                    return 200, {}, bar2_idx
+                if p == "/blob/502":
+                    return 200, {}, bar2_bytes
+                return 404, {}, b"not found"
+
+            srv, base = start_server(dispatch)
+            orig_cwd, orig_api, orig_env = os.getcwd(), MOD.GITHUB_API, {k: os.environ.get(k) for k in ("GH_TOKEN", "GITHUB_OUTPUT")}
+            try:
+                os.chdir(repo)
+                MOD.GITHUB_API = f"{base}/api"
+                gh_out = root / "gh_out"
+                os.environ.update({"GH_TOKEN": "tok", "GITHUB_OUTPUT": str(gh_out)})
+
+                # Gen 1: filters unowned + strips %PGPSIG%
+                out1 = root / "gen1"
+                self.assertEqual(MOD.main(["prepare", "--arch", "x86_64", "--repo-url", f"{base}/shadow", "--live-url", f"{base}/live", "--repo", "omacom/omarchy-pkgs", "--sha", sha1, "--run-id", "99", "--out", str(out1)]), 0)
+                db1 = (out1 / "db" / MOD.DB_NAME).read_bytes()
+                fl1 = (out1 / "db" / MOD.FILES_NAME).read_bytes()
+                raw_db1 = subprocess.check_output(["zstd", "-d", "-q", "-c"], input=db1)
+                with tarfile.open(fileobj=io.BytesIO(raw_db1), mode="r:") as tf:
+                    names = sorted(tf.getnames())
+                    self.assertIn("foo-1.0-1/desc", names)
+                    self.assertNotIn("unowned-1.0-1/desc", names)
+                    self.assertNotIn(b"%PGPSIG%", tf.extractfile("foo-1.0-1/desc").read())
+
+                # Seed Gen 1 into shadow repo
+                m1 = json.dumps({
+                    "generation": 1, "released_sha": sha1,
+                    "objects": [
+                        {"name": MOD.DB_NAME, "kind": "database", "sha256": sha256_bytes(db1), "size": len(db1)},
+                        {"name": MOD.FILES_NAME, "kind": "database", "sha256": sha256_bytes(fl1), "size": len(fl1)},
+                    ],
+                }).encode()
+                state.update({"ptr": json.dumps({"manifest_sha256": sha256_bytes(m1)}).encode(), "manifest": m1, "sig": b"SIG1", "db": db1, "files": fl1})
+
+                # Non-build-only change (foo/test.sh) skips without error
+                gh_out.write_text("")
+                self.assertEqual(MOD.main(["prepare", "--arch", "x86_64", "--repo-url", f"{base}/shadow", "--live-url", f"{base}/live", "--repo", "omacom/omarchy-pkgs", "--sha", sha_meta, "--run-id", "99", "--out", str(root / "meta")]), 0)
+                self.assertIn("need_x86_64=false", gh_out.read_text())
+
+                # Missing discovery: bar lacks a valid artifact on run 88 (reported),
+                # foo is unchanged (skipped), aarch64 is 404 (skipped); run 99 has bar (empty).
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    self.assertEqual(MOD.main(["missing", "--repo-url", f"{base}/shadow", "--repo", "omacom/omarchy-pkgs", "--sha", sha2, "--run-id", "88"]), 0)
+                self.assertEqual(buf.getvalue(), "bar\tx86_64\n")
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    self.assertEqual(MOD.main(["missing", "--repo-url", f"{base}/shadow", "--repo", "omacom/omarchy-pkgs", "--sha", sha2, "--run-id", "99"]), 0)
+                self.assertEqual(buf.getvalue(), "")
+
+                # Gen 2: updates bar via real repo-add and marks foo unchanged
+                out2 = root / "gen2"
+                self.assertEqual(MOD.main(["prepare", "--arch", "x86_64", "--repo-url", f"{base}/shadow", "--live-url", f"{base}/live", "--repo", "omacom/omarchy-pkgs", "--sha", sha2, "--run-id", "99", "--out", str(out2)]), 0)
+                req2 = json.loads((out2 / "request.json").read_text())
+                self.assertEqual(req2["packages"], [{"artifact_id": 501}])
+                self.assertEqual(req2["unchanged"], ["foo"])
+                self.assertIn("previous", req2)
+                self.assertTrue((out2 / "db/previous" / MOD.DB_NAME).is_file())
+                self.assertEqual(json.loads((out2 / "sources.json").read_text()), {"bar-2.0-1-x86_64.pkg.tar.zst": 502})
+                raw_db2 = subprocess.check_output(["zstd", "-d", "-q", "-c", str(out2 / "db" / MOD.DB_NAME)])
+                with tarfile.open(fileobj=io.BytesIO(raw_db2), mode="r:") as tf:
+                    self.assertIn("bar-2.0-1/desc", tf.getnames())
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                os.chdir(orig_cwd)
+                MOD.GITHUB_API = orig_api
+                for k, v in orig_env.items():
+                    os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+
+    def test_filter_live_db_skips_stale_debug_orphans(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            live_db, live_files = root / "live.db.tar.zst", root / "live.files.tar.zst"
+            def entry(name, base, ver):
+                return (f"%FILENAME%\n{name}-{ver}-x86_64.pkg.tar.zst\n\n%NAME%\n{name}\n\n%BASE%\n{base}\n\n%VERSION%\n{ver}\n\n", "%FILES%\nusr/bin/x\n\n")
+            db_bytes, fl_bytes = make_db({
+                "foo-2.0-1": entry("foo", "foo", "2.0-1"),
+                "foo-debug-1.0-1": entry("foo-debug", "foo", "1.0-1"),
+                "bar-1.0-1": entry("bar", "bar", "1.0-1"),
+                "bar-debug-1.0-1": entry("bar-debug", "bar", "1.0-1"),
+                "baz-debug-1.0-1": entry("baz-debug", "baz", "1.0-1"),
+                "qux-debug-1.0-1": entry("qux-debug", "qux", "1.0-1"),
+            })
+            live_db.write_bytes(db_bytes)
+            live_files.write_bytes(fl_bytes)
+            owners = {
+                "foo": {"dir": "foo", "pkgbase": "foo", "arches": ["x86_64"], "names": ["foo"]},
+                "bar": {"dir": "bar", "pkgbase": "bar", "arches": ["x86_64"], "names": ["bar"]},
+                "baz": {"dir": "baz", "pkgbase": "baz", "arches": ["x86_64"], "names": ["baz"]},
+                "qux": {"dir": "qux", "pkgbase": "qux", "arches": ["x86_64"], "names": ["qux-debug"]},
+            }
+            db_dir, files_dir = root / "db", root / "files"
+            kept = MOD.filter_live_db(live_db, live_files, owners, set(owners), "x86_64", db_dir, files_dir)
+            self.assertEqual(kept, 4)
+            for present in ("foo-2.0-1", "bar-1.0-1", "bar-debug-1.0-1", "qux-debug-1.0-1"):
+                self.assertTrue((db_dir / present / "desc").is_file(), present)
+            for absent in ("foo-debug-1.0-1", "baz-debug-1.0-1"):
+                self.assertFalse((db_dir / absent).exists(), absent)
+
+            bad_db, bad_fl = root / "bad.db.tar.zst", root / "bad.files.tar.zst"
+            b_db, b_fl = make_db({"foo-1.0-1": ("%NAME%\nfoo\n\n", "%FILES%\n\n")})
+            bad_db.write_bytes(b_db)
+            bad_fl.write_bytes(b_fl)
+            with self.assertRaisesRegex(ValueError, "no %VERSION%"):
+                MOD.filter_live_db(bad_db, bad_fl, owners, {"foo"}, "x86_64", root / "db2", root / "fl2")
+
+    def test_find_index_reused_pr_earlier_publish_and_any_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            sha = init_git(repo)
+            tree = subprocess.check_output(["git", "-C", str(repo), "rev-parse", f"{sha}:pkgbuilds/bar"], text=True).strip()
+            c1, c2 = "a" * 40, "b" * 40
+            scenario = {"mode": "compiled_x86", "tamper_root": False, "tamper_pkg_tree": False}
+
+            def dispatch(method, path, headers, body):
+                p = urllib.parse.urlsplit(path).path
+                q = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
+                if p.endswith("/runs/10/artifacts"):
+                    name = q.get("name", [""])[0]
+                    if scenario["mode"] in ("compiled_x86", "any_x86") and name == f"index-bar-x86_64-{tree}.json":
+                        return 200, {}, json.dumps({"artifacts": [{"id": 702, "name": name, "expired": False, "workflow_run": {"id": 10}}]}).encode()
+                    return 200, {}, b'{"artifacts":[]}'
+                if p.endswith("/actions/artifacts"):
+                    name = q.get("name", [""])[0]
+                    if scenario["mode"] == "reused_pr" and name in (f"index-bar-aarch64-{tree}.json", f"index-fwupd-efi-omarchy-signed-x86_64-{tree}.json"):
+                        return 200, {}, json.dumps({"artifacts": [{"id": 703, "name": name, "expired": False, "created_at": "2026-12-01T00:00:00Z", "workflow_run": {"id": 20}}]}).encode()
+                    if scenario["mode"] == "earlier_publish" and name == f"index-bar-aarch64-{tree}.json":
+                        return 200, {}, json.dumps({"artifacts": [
+                            {"id": 703, "name": name, "expired": False, "created_at": "2026-12-01T00:00:00Z", "workflow_run": {"id": 20}},
+                            {"id": 704, "name": name, "expired": False, "created_at": "2026-12-01T00:05:00Z", "workflow_run": {"id": 30}},
+                        ]}).encode()
+                    return 200, {}, b'{"artifacts":[]}'
+                if p.endswith("/actions/runs/20"):
+                    return 200, {}, json.dumps({"path": MOD.BUILD_PR_WORKFLOW, "event": "pull_request", "status": "completed", "conclusion": "failure", "head_sha": c1, "head_branch": "pr", "repository": {"id": 1}, "head_repository": {"id": 1, "owner": {"login": "omacom"}}}).encode()
+                if p.endswith("/actions/runs/30"):
+                    return 200, {}, json.dumps({"path": MOD.PUBLISH_WORKFLOW, "event": "push", "status": "completed", "conclusion": "success", "head_sha": sha, "head_branch": "master", "repository": {"id": 1}, "head_repository": {"id": 1, "owner": {"login": "omacom"}}}).encode()
+                if p.endswith("/pulls"):
+                    return 200, {}, json.dumps([{"base": {"ref": "master"}, "merged_at": "2026-12-01T00:00:00Z", "merge_commit_sha": sha, "head": {"sha": c2, "repo": {"id": 1}}}]).encode()
+                if f"/compare/{c1}...{c2}" in p:
+                    return 200, {}, json.dumps({"status": "ahead"}).encode()
+                if p.endswith(f"/git/trees/{c1}"):
+                    gh_sha = "evil" if scenario["tamper_root"] else "clean"
+                    return 200, {}, json.dumps({"truncated": False, "tree": [{"path": ".github", "mode": "040000", "type": "tree", "sha": gh_sha}, {"path": "pkgbuilds", "mode": "040000", "type": "tree", "sha": "p1"}]}).encode()
+                if p.endswith(f"/git/trees/{c2}"):
+                    return 200, {}, json.dumps({"truncated": False, "tree": [{"path": ".github", "mode": "040000", "type": "tree", "sha": "clean"}, {"path": "pkgbuilds", "mode": "040000", "type": "tree", "sha": "p2"}]}).encode()
+                if p.endswith(f"/git/trees/{c2}%3Apkgbuilds"):
+                    bar_sha = "f" * 40 if scenario["tamper_pkg_tree"] else tree
+                    return 200, {}, json.dumps({"truncated": False, "tree": [{"path": "bar", "mode": "040000", "type": "tree", "sha": bar_sha}, {"path": "fwupd-efi-omarchy-signed", "mode": "040000", "type": "tree", "sha": tree}]}).encode()
+                if "/artifacts/70" in p and p.endswith("/zip"):
+                    aid = p.split("/")[-2]
+                    return 302, {"Location": f"{base}/blob/{aid}"}, b""
+                if p in ("/blob/703", "/blob/704"):
+                    return 200, {}, json.dumps({"packages": [{"file": "bar-1.0-1-aarch64.pkg.tar.zst"}]}).encode()
+                if p == "/blob/702":
+                    fname = "bar-1.0-1-any.pkg.tar.zst" if scenario["mode"] == "any_x86" else "bar-1.0-1-x86_64.pkg.tar.zst"
+                    return 200, {}, json.dumps({"packages": [{"file": fname}]}).encode()
+                return 404, {}, b"404"
+
+            srv, base = start_server(dispatch)
+            orig_cwd, orig_api = os.getcwd(), MOD.GITHUB_API
+            try:
+                os.chdir(repo)
+                MOD.GITHUB_API = f"{base}/api"
+                with self.assertRaisesRegex(RuntimeError, rf"no valid build index artifact for bar \(aarch64, tree {tree}\)"):
+                    MOD.find_index_artifact("omacom/omarchy-pkgs", "tok", 10, sha, "bar", "aarch64", tree)
+                scenario["mode"] = "any_x86"
+                art, _ = MOD.find_index_artifact("omacom/omarchy-pkgs", "tok", 10, sha, "bar", "aarch64", tree)
+                self.assertEqual(art["id"], 702)
+                scenario["mode"] = "reused_pr"
+                art, _ = MOD.find_index_artifact("omacom/omarchy-pkgs", "tok", 10, sha, "bar", "aarch64", tree)
+                self.assertEqual(art["id"], 703)
+                scenario["tamper_root"] = True
+                with self.assertRaisesRegex(RuntimeError, rf"no valid build index artifact for bar \(aarch64, tree {tree}\)"):
+                    MOD.find_index_artifact("omacom/omarchy-pkgs", "tok", 10, sha, "bar", "aarch64", tree)
+                scenario["tamper_root"] = False
+                scenario["tamper_pkg_tree"] = True
+                with self.assertRaisesRegex(RuntimeError, rf"no valid build index artifact for bar \(aarch64, tree {tree}\)"):
+                    MOD.find_index_artifact("omacom/omarchy-pkgs", "tok", 10, sha, "bar", "aarch64", tree)
+                scenario["tamper_pkg_tree"] = False
+                scenario["mode"] = "earlier_publish"
+                art, _ = MOD.find_index_artifact("omacom/omarchy-pkgs", "tok", 10, sha, "bar", "aarch64", tree)
+                self.assertEqual(art["id"], 704)
+
+                # EFI targets never fall back to unsigned build-pr.yml artifacts.
+                scenario["mode"] = "reused_pr"
+                with self.assertRaisesRegex(RuntimeError, rf"no valid build index artifact for fwupd-efi-omarchy-signed \(x86_64, tree {tree}\)"):
+                    MOD.find_index_artifact("omacom/omarchy-pkgs", "tok", 10, sha, "fwupd-efi-omarchy-signed", "x86_64", tree)
+                # Static PKGBUILD parser rejects indirect shell mutations and split overrides.
+                self.assertEqual(MOD.static_pkgbuild_version("pkgname=foo\npkgver=1.0\npkgrel=1\npackage() {\n  true\n}\n"), "1.0-1")
+                for bad in (
+                    "pkgname=foo\npkgver=1.0\npkgrel=1\nprintf -v pkgrel '%s' 2\n",
+                    "pkgname=foo\npkgver=1.0\npkgrel=1\n_x=${pkgrel:=2}\n",
+                    "pkgname=foo\npkgver=1.0\npkgrel=1\n_x=${pkgname:pkgrel++:1}\n",
+                    "pkgname=foo\npkgver=1.0\npkgrel=1\n_x=([pkgrel=2]=1)\n",
+                    "pkgname=foo\npkgver=1.0\npkgrel=1\npackage_foo() {\n  pkgrel=2\n}\n",
+                ):
+                    self.assertIsNone(MOD.static_pkgbuild_version(bad))
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                os.chdir(orig_cwd)
+                MOD.GITHUB_API = orig_api
+
+    def test_sign_deliver_abort_and_409_handling(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            prep_dir, rel_dir, db_dir = root / "prep", root / "rel", root / "db"
+            prep_dir.mkdir()
+            db_dir.mkdir()
+            db_bytes, pkg_live, pkg_art, sig_bytes, epoch_sig_bytes = b"DB", b"LIVEPKG", b"ARTPKG", b"SIG", b"EPOCHSIG"
+            (db_dir / MOD.DB_NAME).write_bytes(db_bytes)
+            (prep_dir / "request.json").write_text(json.dumps({"channel": "edge", "arch": "x86_64", "operation": "publish", "database": {"artifact_id": 0}}))
+            (prep_dir / "sources.json").write_text(json.dumps({"art-1-1-x86_64.pkg.tar.zst": 808}))
+
+            manifest_bytes = json.dumps({
+                "channel": "edge", "arch": "x86_64", "generation": 1,
+                "objects": [
+                    {"name": MOD.DB_NAME, "kind": "database", "sha256": sha256_bytes(db_bytes), "size": len(db_bytes)},
+                    {"name": "live-1-1-x86_64.pkg.tar.zst", "kind": "package", "sha256": sha256_bytes(pkg_live), "size": len(pkg_live)},
+                    {"name": "art-1-1-x86_64.pkg.tar.zst", "kind": "package", "sha256": sha256_bytes(pkg_art), "size": len(pkg_art)},
+                    {"name": "live-1-1-x86_64.pkg.tar.zst.sig", "kind": "signature", "sha256": sha256_bytes(sig_bytes), "size": len(sig_bytes)},
+                    {"name": "asdcontrol-1:0.6.0-3-x86_64.pkg.tar.zst.sig", "kind": "signature", "sha256": sha256_bytes(epoch_sig_bytes), "size": len(epoch_sig_bytes)},
+                ],
+            }).encode()
+
+            mode = {"sign": "409", "publish": "ok", "corrupt_art": True}
+            events = {"aborts": 0, "uploaded": set()}
+
+            def dispatch(method, path, headers, body):
+                p = urllib.parse.urlsplit(path).path
+                if p == "/oidc":
+                    aud = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query).get("audience", [""])[0]
+                    return 200, {}, json.dumps({"value": f"jwt:{aud}"}).encode()
+                if p == "/signer/v1/release":
+                    if mode["sign"] == "409":
+                        return 409, {}, b'{"error":"superseded"}'
+                    return 200, {}, json.dumps({
+                        "manifest": base64.b64encode(manifest_bytes).decode(),
+                        "signature": base64.b64encode(b"MSIG").decode(),
+                        "signatures": {
+                            "live-1-1-x86_64.pkg.tar.zst.sig": base64.b64encode(sig_bytes).decode(),
+                            "asdcontrol-1:0.6.0-3-x86_64.pkg.tar.zst.sig": base64.b64encode(epoch_sig_bytes).decode(),
+                        },
+                        "generation": 1, "receipt_id": "r1", "policy": "2026-12-04.2",
+                    }).encode()
+                if p == "/live/edge/x86_64/live-1-1-x86_64.pkg.tar.zst":
+                    return 200, {}, pkg_live
+                if p == "/api/repos/omacom/omarchy-pkgs/actions/artifacts/808/zip":
+                    return 302, {"Location": f"{base}/blob/808"}, b""
+                if p == "/blob/808":
+                    return 200, {}, b"CORRUPT" if mode["corrupt_art"] else pkg_art
+                if p.startswith("/intake/v1/objects/"):
+                    parts = p.removeprefix("/intake/v1/objects/").split("/")
+                    if method == "POST" and len(parts) == 2:
+                        if parts[0] == sha256_bytes(db_bytes):
+                            return 200, {}, b'{"status":"exists"}'
+                        return 201, {}, json.dumps({"upload": "u1", "upload_id": "id1", "part_size": 4, "parts": (int(parts[1]) + 3) // 4}).encode()
+                    if method == "PUT" and len(parts) == 4:
+                        return 200, {}, json.dumps({"etag": f"e{parts[3]}"}).encode()
+                    if method == "POST" and len(parts) == 3:
+                        events["uploaded"].add(parts[0])
+                        return 200, {}, b'{"status":"uploaded"}'
+                    if method == "DELETE" and len(parts) == 3:
+                        events["aborts"] += 1
+                        return 204, {}, b""
+                if p == "/publish/v1/publish":
+                    if mode["publish"] == "ok":
+                        return 200, {}, b'{"status":"published","generation":1}'
+                    if mode["publish"] == "stale":
+                        return 409, {}, b'{"error":"stale: current generation is 2"}'
+                    return 409, {}, b'{"error":"object conflict"}'
+                return 404, {}, b"404"
+
+            srv, base = start_server(dispatch)
+            orig_api = MOD.GITHUB_API
+            orig_env = {k: os.environ.get(k) for k in ("GH_TOKEN", "GITHUB_OUTPUT", "ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN")}
+            try:
+                MOD.GITHUB_API = f"{base}/api"
+                gh_out = root / "gh_out"
+                os.environ.update({
+                    "GH_TOKEN": "tok", "GITHUB_OUTPUT": str(gh_out),
+                    "ACTIONS_ID_TOKEN_REQUEST_URL": f"{base}/oidc", "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "rtok",
+                })
+                self.assertEqual(MOD.main(["sign", "--signer-url", f"{base}/signer/v1/release", "--request", str(prep_dir / "request.json"), "--database-artifact-id", "12", "--out", str(rel_dir)]), 0)
+                self.assertIn("signed_x86_64=false", gh_out.read_text())
+
+                mode["sign"] = "200"
+                gh_out.write_text("")
+                self.assertEqual(MOD.main(["sign", "--signer-url", f"{base}/signer/v1/release", "--request", str(prep_dir / "request.json"), "--database-artifact-id", "12", "--out", str(rel_dir)]), 0)
+                self.assertIn("signed_x86_64=true", gh_out.read_text())
+                # actions/upload-artifact rejects colons; rel_dir must hold only fixed ASCII filenames.
+                rel_files = sorted(str(f.relative_to(rel_dir)) for f in rel_dir.rglob("*") if f.is_file())
+                self.assertEqual(rel_files, ["envelope.json", "manifest.json", "manifest.sig", "signatures.json", "sources.json"])
+
+                deliver_args = ["deliver", "--intake-url", f"{base}/intake", "--publish-url", f"{base}/publish", "--live-url", f"{base}/live", "--repo", "omacom/omarchy-pkgs", "--release-dir", str(rel_dir), "--db-dir", str(db_dir)]
+                with self.assertRaisesRegex(RuntimeError, r"art-1-1-x86_64\.pkg\.tar\.zst: source stream exceeded 6 bytes"):
+                    MOD.main(deliver_args)
+                self.assertGreaterEqual(events["aborts"], 1)
+
+                mode["corrupt_art"] = False
+                self.assertEqual(MOD.main(deliver_args), 0)
+                self.assertEqual(events["uploaded"], {sha256_bytes(pkg_live), sha256_bytes(pkg_art), sha256_bytes(sig_bytes), sha256_bytes(epoch_sig_bytes)})
+
+                mode["publish"] = "stale"
+                self.assertEqual(MOD.main(deliver_args), 0)
+                mode["publish"] = "conflict"
+                with self.assertRaisesRegex(RuntimeError, r'publish HTTP 409: \{"error":"object conflict"\}'):
+                    MOD.main(deliver_args)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                MOD.GITHUB_API = orig_api
+                for k, v in orig_env.items():
+                    os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+
+    def test_publish_workflow_shadow_isolation_and_efi_upload(self):
+        wf = yaml.safe_load((ROOT / ".github/workflows/publish.yml").read_text())
+        jobs = wf["jobs"]
+        for name in ("shadow-rebuild", "database", "release", "courier"):
+            self.assertTrue(jobs[name]["continue-on-error"])
+            self.assertNotIn(name, jobs["result"]["needs"])
+            self.assertNotIn(name, jobs["publish"]["needs"])
+
+        # Publish uploads EFI-repacked packages using trusted $/ action refs
+        pub_steps = jobs["publish"]["steps"]
+        efi_uploads = [s for s in pub_steps if s.get("uses") == "$/.github/actions/upload-packages"]
+        self.assertEqual({(s["with"]["dir"], s["with"]["arch"]) for s in efi_uploads}, {
+            ("linux-omarchy", "x86_64"),
+            ("linux-omarchy-efi-signed", "aarch64"),
+            ("systemd-boot-omarchy-signed", "x86_64"),
+            ("systemd-boot-omarchy-signed", "aarch64"),
+            ("fwupd-efi-omarchy-signed", "x86_64"),
+            ("fwupd-efi-omarchy-signed", "aarch64"),
+        })
+        self.assertFalse(any(str(s.get("uses", "")).startswith("./") for j in jobs.values() for s in j.get("steps", [])))
+
+        sreb = jobs["shadow-rebuild"]
+        self.assertIn("shadow-rebuild", jobs["database"]["needs"])
+        self.assertTrue(any(s.get("uses") == "$/.github/actions/upload-packages" for s in sreb["steps"]))
+        self.assertNotIn("packages.tar", yaml.safe_dump(sreb))
+        list_step = next(s for s in jobs["changes"]["steps"] if s.get("id") == "list")
+        self.assertIn("bin/shadow-release missing", list_step["run"])
+
+        db_job, rel_job, cour_job = jobs["database"], jobs["release"], jobs["courier"]
+        self.assertNotIn("environment", db_job)
+        self.assertNotIn("id-token", db_job["permissions"])
+        self.assertIn("uploaded", db_job["outputs"])
+        prep_step = next(s for s in db_job["steps"] if s.get("id") == "prep")
+        self.assertIn("@sha256:", prep_step["env"]["ARCH_IMAGE"])
+
+        self.assertIn("needs.database.outputs.uploaded == 'true'", rel_job["if"])
+        self.assertEqual(rel_job["environment"], "release")
+        self.assertEqual(rel_job["permissions"]["id-token"], "write")
+        self.assertNotIn("repo-add", yaml.safe_dump(rel_job))
+        self.assertNotIn("docker", yaml.safe_dump(rel_job))
+        ts = next(s for s in rel_job["steps"] if str(s.get("uses", "")).startswith("tailscale/github-action@"))
+        self.assertIs(ts["with"]["use-cache"], False)
+        self.assertTrue(ts["with"]["version"])
+        self.assertEqual(len(ts["with"]["sha256sum"]), 64)
+
+        self.assertEqual(cour_job["environment"], "deliver")
+        self.assertEqual(cour_job["permissions"]["id-token"], "write")
+        self.assertIn("needs.release.outputs.uploaded == 'true'", cour_job["if"])
+        self.assertNotIn("secrets.", yaml.safe_dump({"d": db_job, "r": rel_job, "c": cour_job}))
+
+
+    def test_download_file_retries_transient_errors_and_fails_closed(self):
+        payload = b"PKGBYTES" * 1024
+        payload_sha = sha256_bytes(payload)
+        counts: dict[str, int] = {}
+
+        def dispatch(method, path, headers, body):
+            p = urllib.parse.urlsplit(path).path
+            counts[p] = counts.get(p, 0) + 1
+            n = counts[p]
+            if p == "/egress-503":
+                if n <= 2:
+                    return 503, {}, b"Egress is over the account limit."
+                return 200, {}, payload
+            if p == "/rate-limit-429":
+                if n == 1:
+                    return 429, {"Retry-After": "7"}, b"slow down"
+                if n == 2:
+                    return 429, {"Retry-After": "9" * 400}, b"still busy"
+                return 200, {}, payload
+            if p == "/redirect-5th":
+                return 302, {"Location": f"{base}/redirect-target"}, b""
+            if p == "/redirect-target":
+                return (503, {}, b"busy") if n <= 4 else (200, {}, payload)
+            if p == "/truncated":
+                if n == 1:
+                    return 200, {"Content-Length": str(len(payload)), "Connection": "close"}, payload[:16]
+                return 200, {}, payload
+            if p == "/always-503":
+                return 503, {}, b"Egress is over the account limit."
+            if p == "/missing-404":
+                return 404, {}, b"not found"
+            if p == "/forbidden-403":
+                return 403, {}, b"forbidden"
+            return 404, {}, b"404"
+
+        srv, base = start_server(dispatch)
+        try:
+            with tempfile.TemporaryDirectory() as td, mock.patch.object(MOD.time, "sleep") as sleep_mock:
+                root = Path(td)
+
+                # 503 -> 503 -> 200 succeeds with intact bytes and no leftover .tmp
+                dest = root / "pkg.tar.zst"
+                MOD.download_file(f"{base}/egress-503", dest, sha=payload_sha, size=len(payload))
+                self.assertEqual(dest.read_bytes(), payload)
+                self.assertFalse(dest.with_suffix(dest.suffix + ".tmp").exists())
+                self.assertEqual(counts["/egress-503"], 3)
+                self.assertEqual(sleep_mock.call_count, 2)
+                for call in sleep_mock.call_args_list:
+                    self.assertGreater(call.args[0], 0.0)
+                    self.assertLessEqual(call.args[0], MOD.HTTP_RETRY_MAX_DELAY)
+
+                # 429 honors integer Retry-After and caps oversized values
+                sleep_mock.reset_mock()
+                dest_429 = root / "pkg-429.tar.zst"
+                MOD.download_file(f"{base}/rate-limit-429", dest_429, sha=payload_sha, size=len(payload))
+                self.assertEqual(dest_429.read_bytes(), payload)
+                self.assertEqual(counts["/rate-limit-429"], 3)
+                self.assertEqual([c.args[0] for c in sleep_mock.call_args_list], [7.0, MOD.HTTP_RETRY_MAX_DELAY])
+
+                # Truncated mid-stream body cleans up partial .tmp and retries cleanly
+                sleep_mock.reset_mock()
+                dest_trunc = root / "pkg-trunc.tar.zst"
+                MOD.download_file(f"{base}/truncated", dest_trunc, sha=payload_sha, size=len(payload))
+                self.assertEqual(dest_trunc.read_bytes(), payload)
+                self.assertFalse(dest_trunc.with_suffix(dest_trunc.suffix + ".tmp").exists())
+                self.assertEqual(counts["/truncated"], 2)
+                self.assertEqual(sleep_mock.call_count, 1)
+
+                # Redirected URL succeeds on attempt 5 without tripping HTTPRedirectHandler max_repeats
+                sleep_mock.reset_mock()
+                dest_redir = root / "pkg-redir.tar.zst"
+                MOD.download_file(f"{base}/redirect-5th", dest_redir, sha=payload_sha, size=len(payload))
+                self.assertEqual(dest_redir.read_bytes(), payload)
+                self.assertEqual(counts["/redirect-target"], 5)
+                self.assertEqual(sleep_mock.call_count, 4)
+
+                # Persistent 503 exhausts retries, closes HTTPError, and leaves no files
+                sleep_mock.reset_mock()
+                dest_503 = root / "pkg-503.tar.zst"
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    MOD.download_file(f"{base}/always-503", dest_503, sha=payload_sha, size=len(payload))
+                self.assertEqual(ctx.exception.code, 503)
+                self.assertEqual(counts["/always-503"], MOD.HTTP_MAX_ATTEMPTS)
+                self.assertEqual(sleep_mock.call_count, MOD.HTTP_MAX_ATTEMPTS - 1)
+                self.assertFalse(dest_503.exists())
+                self.assertFalse(dest_503.with_suffix(dest_503.suffix + ".tmp").exists())
+
+                # Non-retryable 404 and 403 fail immediately on attempt 1 without sleeping
+                for path, code in (("/missing-404", 404), ("/forbidden-403", 403)):
+                    sleep_mock.reset_mock()
+                    dest_err = root / f"pkg-{code}.tar.zst"
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        MOD.download_file(f"{base}{path}", dest_err)
+                    self.assertEqual(ctx.exception.code, code)
+                    self.assertEqual(counts[path], 1)
+                    self.assertEqual(sleep_mock.call_count, 0)
+                    self.assertFalse(dest_err.exists())
+                    self.assertFalse(dest_err.with_suffix(dest_err.suffix + ".tmp").exists())
+
+                # TLS certificate verification failure is non-retryable and fails on attempt 1
+                sleep_mock.reset_mock()
+                tls_calls = 0
+
+                def bad_cert(*args, **kwargs):
+                    nonlocal tls_calls
+                    tls_calls += 1
+                    raise urllib.error.URLError(ssl.SSLCertVerificationError(1, "bad cert"))
+
+                with mock.patch.object(MOD.urllib.request, "urlopen", side_effect=bad_cert):
+                    with self.assertRaises(urllib.error.URLError):
+                        MOD.download_file(f"{base}/tls-fail", root / "pkg-tls.tar.zst")
+                self.assertEqual(tls_calls, 1)
+                self.assertEqual(sleep_mock.call_count, 0)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_http_req_and_deliver_retry_transient_get_only(self):
+        counts: dict[str, int] = {}
+        pkg_art = b"ARTPKG"
+
+        def dispatch(method, path, headers, body):
+            p = urllib.parse.urlsplit(path).path
+            key = f"{method}:{p}"
+            counts[key] = counts.get(key, 0) + 1
+            n = counts[key]
+            if p == "/get-503":
+                return (503, {}, b"Egress is over the account limit.") if n <= 2 else (200, {}, b"ok-body")
+            if p == "/get-always-503":
+                return 503, {}, b"still overloaded"
+            if p == "/get-404":
+                return 404, {}, b"gone"
+            if p == "/post-503":
+                return 503, {}, b"no retry on post"
+            if p == "/oidc":
+                aud = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query).get("audience", [""])[0]
+                return 200, {}, json.dumps({"value": f"jwt:{aud}"}).encode()
+            if p == "/api/repos/omacom/omarchy-pkgs/actions/artifacts/909/zip":
+                return 302, {"Location": f"{base}/blob/909-v{n}"}, b""
+            if p in ("/blob/909-v1", "/blob/909-v2"):
+                return (503, {}, b"Egress is over the account limit.") if n == 1 else (403, {}, b"expired SAS")
+            if p == "/blob/909-v3":
+                return 200, {}, pkg_art
+            if p.startswith("/intake/v1/objects/"):
+                parts = p.removeprefix("/intake/v1/objects/").split("/")
+                if method == "POST" and len(parts) == 2:
+                    return 201, {}, json.dumps({"upload": "u1", "upload_id": "id1", "part_size": 16, "parts": 1}).encode()
+                if method == "PUT" and len(parts) == 4:
+                    return 200, {}, json.dumps({"etag": "e1"}).encode()
+                if method == "POST" and len(parts) == 3:
+                    return 200, {}, b'{"status":"uploaded"}'
+            if p == "/publish/v1/publish":
+                return 200, {}, b'{"status":"published","generation":1}'
+            return 404, {}, b"404"
+
+        srv, base = start_server(dispatch)
+        orig_api = MOD.GITHUB_API
+        orig_env = {k: os.environ.get(k) for k in ("GH_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN")}
+        try:
+            with tempfile.TemporaryDirectory() as td, mock.patch.object(MOD.time, "sleep") as sleep_mock:
+                status, _, body = MOD.http_req(f"{base}/get-503")
+                self.assertEqual((status, body), (200, b"ok-body"))
+                self.assertEqual(counts["GET:/get-503"], 3)
+                self.assertEqual(sleep_mock.call_count, 2)
+
+                sleep_mock.reset_mock()
+                status, _, body = MOD.http_req(f"{base}/get-always-503")
+                self.assertEqual((status, body), (503, b"still overloaded"))
+                self.assertEqual(counts["GET:/get-always-503"], MOD.HTTP_MAX_ATTEMPTS)
+                self.assertEqual(sleep_mock.call_count, MOD.HTTP_MAX_ATTEMPTS - 1)
+
+                sleep_mock.reset_mock()
+                status, _, _ = MOD.http_req(f"{base}/get-404")
+                self.assertEqual(status, 404)
+                self.assertEqual(counts["GET:/get-404"], 1)
+                self.assertEqual(sleep_mock.call_count, 0)
+
+                sleep_mock.reset_mock()
+                status, _, body = MOD.http_req(f"{base}/post-503", method="POST", data=b"{}")
+                self.assertEqual((status, body), (503, b"no retry on post"))
+                self.assertEqual(counts["POST:/post-503"], 1)
+                self.assertEqual(sleep_mock.call_count, 0)
+
+                # cmd_deliver open_source retries transient 503 on artifact stream open
+                sleep_mock.reset_mock()
+                root = Path(td)
+                rel_dir, db_dir = root / "rel", root / "db"
+                rel_dir.mkdir()
+                db_dir.mkdir()
+                (rel_dir / "manifest.json").write_text(json.dumps({
+                    "channel": "edge", "arch": "x86_64", "generation": 1,
+                    "objects": [{"name": "art-1-1-x86_64.pkg.tar.zst", "kind": "package", "sha256": sha256_bytes(pkg_art), "size": len(pkg_art)}],
+                }))
+                (rel_dir / "sources.json").write_text(json.dumps({"art-1-1-x86_64.pkg.tar.zst": 909}))
+                (rel_dir / "signatures.json").write_text("{}")
+                (rel_dir / "envelope.json").write_text("{}")
+                MOD.GITHUB_API = f"{base}/api"
+                os.environ.update({
+                    "GH_TOKEN": "tok",
+                    "ACTIONS_ID_TOKEN_REQUEST_URL": f"{base}/oidc",
+                    "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "rtok",
+                })
+                rc = MOD.main(["deliver", "--intake-url", f"{base}/intake", "--publish-url", f"{base}/publish", "--live-url", f"{base}/live", "--repo", "omacom/omarchy-pkgs", "--release-dir", str(rel_dir), "--db-dir", str(db_dir)])
+                self.assertEqual(rc, 0)
+                self.assertEqual(counts["GET:/api/repos/omacom/omarchy-pkgs/actions/artifacts/909/zip"], 3)
+                self.assertEqual(counts["GET:/blob/909-v3"], 1)
+                self.assertEqual(sleep_mock.call_count, 2)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            MOD.GITHUB_API = orig_api
+            for k, v in orig_env.items():
+                os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+
+
+    def test_artifact_redirect_shares_single_retry_budget(self):
+        counts: dict[str, int] = {}
+
+        def dispatch(method, path, headers, body):
+            p = urllib.parse.urlsplit(path).path
+            counts[p] = counts.get(p, 0) + 1
+            n = counts[p]
+            if p == "/oidc":
+                return 200, {}, b'{"value":"jwt:tok"}'
+            if p.startswith("/intake/v1/objects/"):
+                return 201, {}, b'{"upload":"u1","upload_id":"id1","part_size":16,"parts":1}'
+            if p == "/api/repos/omacom/omarchy-pkgs/actions/runs/10/artifacts":
+                return 200, {}, json.dumps({"artifacts": [{"id": 910, "name": "index-bar-x86_64-t1.json", "expired": False, "workflow_run": {"id": 10}}]}).encode()
+            if p == "/api/repos/omacom/omarchy-pkgs/actions/artifacts/911/zip":
+                return (503, {}, b"api busy") if n <= 2 else (302, {"Location": f"{base}/blob/911"}, b"")
+            if p == "/api/repos/omacom/omarchy-pkgs/actions/artifacts/912/zip":
+                return 503, {}, b"api still busy"
+            if p == "/blob/911":
+                return 200, {}, b"OKBYTES"
+            return 404, {}, b"404"
+
+        srv, base = start_server(dispatch)
+        orig_api = MOD.GITHUB_API
+        orig_env = {k: os.environ.get(k) for k in ("GH_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN")}
+        try:
+            with tempfile.TemporaryDirectory() as td, mock.patch.object(MOD.time, "sleep") as sleep_mock:
+                MOD.GITHUB_API = f"{base}/api"
+                os.environ.update({
+                    "GH_TOKEN": "tok",
+                    "ACTIONS_ID_TOKEN_REQUEST_URL": f"{base}/oidc",
+                    "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "rtok",
+                })
+
+                # Transport timeout during redirect lookup in find_index_artifact uses 5 attempts total (never 25)
+                redir_calls = 0
+
+                def timeout_open(req, timeout=None):
+                    nonlocal redir_calls
+                    redir_calls += 1
+                    raise urllib.error.URLError(TimeoutError("timed out"))
+
+                with mock.patch.object(MOD._NO_REDIRECT, "open", side_effect=timeout_open):
+                    with self.assertRaises(urllib.error.URLError):
+                        MOD.find_index_artifact("omacom/omarchy-pkgs", "tok", 10, "a" * 40, "bar", "x86_64", "t1")
+                self.assertEqual(redir_calls, MOD.HTTP_MAX_ATTEMPTS)
+                self.assertEqual(sleep_mock.call_count, MOD.HTTP_MAX_ATTEMPTS - 1)
+
+                # Transport timeout during redirect lookup in cmd_deliver uses 5 attempts total (never 25)
+                redir_calls = 0
+                sleep_mock.reset_mock()
+                root = Path(td)
+                rel_dir, db_dir = root / "rel", root / "db"
+                rel_dir.mkdir()
+                db_dir.mkdir()
+                (rel_dir / "manifest.json").write_text(json.dumps({
+                    "channel": "edge", "arch": "x86_64", "generation": 1,
+                    "objects": [{"name": "art-1-1-x86_64.pkg.tar.zst", "kind": "package", "sha256": sha256_bytes(b"OKBYTES"), "size": 7}],
+                }))
+                (rel_dir / "sources.json").write_text(json.dumps({"art-1-1-x86_64.pkg.tar.zst": 910}))
+                (rel_dir / "signatures.json").write_text("{}")
+                (rel_dir / "envelope.json").write_text("{}")
+                with mock.patch.object(MOD._NO_REDIRECT, "open", side_effect=timeout_open):
+                    with self.assertRaises(urllib.error.URLError):
+                        MOD.main(["deliver", "--intake-url", f"{base}/intake", "--publish-url", f"{base}/publish", "--live-url", f"{base}/live", "--repo", "omacom/omarchy-pkgs", "--release-dir", str(rel_dir), "--db-dir", str(db_dir)])
+                self.assertEqual(redir_calls, MOD.HTTP_MAX_ATTEMPTS)
+                self.assertEqual(sleep_mock.call_count, MOD.HTTP_MAX_ATTEMPTS - 1)
+
+                # HTTP 503 on redirect lookup retries inside shared budget and recovers on 302 -> 200
+                sleep_mock.reset_mock()
+                dest = root / "pkg-911.tar.zst"
+                MOD.download_file(lambda: MOD.gh_artifact_url("omacom/omarchy-pkgs", 911, "tok", retry=False), dest, sha=sha256_bytes(b"OKBYTES"), size=7)
+                self.assertEqual(dest.read_bytes(), b"OKBYTES")
+                self.assertEqual(counts["/api/repos/omacom/omarchy-pkgs/actions/artifacts/911/zip"], 3)
+                self.assertEqual(sleep_mock.call_count, 2)
+
+                # Persistent HTTP 503 on redirect lookup uses exactly HTTP_MAX_ATTEMPTS (5), not 1 or 25
+                sleep_mock.reset_mock()
+                dest_fail = root / "pkg-912.tar.zst"
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    MOD.download_file(lambda: MOD.gh_artifact_url("omacom/omarchy-pkgs", 912, "tok", retry=False), dest_fail)
+                self.assertEqual(ctx.exception.code, 503)
+                self.assertEqual(counts["/api/repos/omacom/omarchy-pkgs/actions/artifacts/912/zip"], MOD.HTTP_MAX_ATTEMPTS)
+                self.assertEqual(sleep_mock.call_count, MOD.HTTP_MAX_ATTEMPTS - 1)
+                self.assertFalse(dest_fail.exists())
+
+                # Standalone gh_artifact_url (default retry=True) still retries 5 times and raises RuntimeError
+                counts["/api/repos/omacom/omarchy-pkgs/actions/artifacts/912/zip"] = 0
+                sleep_mock.reset_mock()
+                with self.assertRaisesRegex(RuntimeError, r"artifact 912 redirect: HTTP 503: api still busy"):
+                    MOD.gh_artifact_url("omacom/omarchy-pkgs", 912, "tok")
+                self.assertEqual(counts["/api/repos/omacom/omarchy-pkgs/actions/artifacts/912/zip"], MOD.HTTP_MAX_ATTEMPTS)
+                self.assertEqual(sleep_mock.call_count, MOD.HTTP_MAX_ATTEMPTS - 1)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            MOD.GITHUB_API = orig_api
+            for k, v in orig_env.items():
+                os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+
+
+if __name__ == "__main__":
+    unittest.main()

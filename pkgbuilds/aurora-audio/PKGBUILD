@@ -1,22 +1,535 @@
 pkgname=aurora-audio
-pkgver=4.1.aurora3
-pkgrel=3
-pkgdesc='Aurora Apple Silicon PipeWire/WirePlumber DSP profiles including J700'
+pkgver=4.1.aurora4
+pkgrel=1
+pkgdesc='Aurora Apple Silicon PipeWire/WirePlumber DSP profiles including M3/M4/M5 and J700'
 arch=('aarch64')
 groups=('omarchy-platform-apple-silicon')
 url='https://github.com/aurora-silicon/asahi-audio'
-license=('MIT')
-_commit=06aec67a8ac866eb5b40f44634652beff454e297
-makedepends=('git' 'make')
+license=('MIT' 'GPL-2.0-only')
+_commit=ca824f8db4d5a79a8221c054649f52a5b37af94d
+makedepends=('git' 'make' 'python')
 provides=("asahi-audio=$pkgver" "asahi-audio-aurora=$pkgver")
 conflicts=('asahi-audio' 'asahi-audio-aurora')
-replaces=('asahi-audio-aurora')
-source=("asahi-audio::git+$url.git#commit=$_commit")
-sha256sums=('SKIP')
+replaces=('asahi-audio' 'asahi-audio-aurora')
+# - keep-v1-speaker-graphs.patch: reverts aurora-silicon/asahi-audio#22 so
+#   j316, j413, j616 and j700 keep their PipeWire speaker graphs while Omarchy
+#   runs speakersafetyd / speakerguardd 0.1 instead of speakerguardd v2.
+# - gate-unprotected-j713-j714-speakers.patch: keeps J713/J714 microphone DSP
+#   graphs while gating their speaker routes and disabling their raw speaker
+#   PCMs until matched speaker protection profiles ship.
+# - j604-mic-low-shelf.patch: aurora-silicon/asahi-audio#51 (5f3564b74536),
+#   adds the 490 Hz +4.5 dB (Q 0.6) low-shelf before the -1 dBFS limiter in
+#   firs/j604/mic.json.
+# - j604-v1-speakers.patch: adds the J604 legacy speaker DSP graph (measured on
+#   J604 in omacom/omarchy-pkgs#4265) and the hw:AppleJ604,1 48 kHz / 6-channel
+#   WirePlumber pin (from aurora-silicon/asahi-audio#26) while Omarchy runs
+#   speakersafetyd.
+# - speakersafetyd-j616.conf: aurora-silicon/alarm-aurora f757ef3e3a,
+#   packages/speakersafetyd-aurora-profiles/j616.conf (GPL-2.0-only): speakersafetyd
+#   2.0.1's j316.conf model values with the J616 sense layout.
+# - speakersafetyd-j604.conf: aurora-silicon/alarm-aurora#320 (GPL-2.0-only):
+#   J604 AID30 thermal constants (matching speakersafetyd 3.0.0's j504.conf)
+#   with the t8132-j604.dts V/I sense layout (speakersafetyd 3.0.0 ships no
+#   j604.conf).
+source=("asahi-audio::git+$url.git#commit=$_commit"
+        keep-v1-speaker-graphs.patch
+        gate-unprotected-j713-j714-speakers.patch
+        j604-mic-low-shelf.patch
+        j604-v1-speakers.patch
+        speakersafetyd-j616.conf
+        speakersafetyd-j604.conf)
+sha256sums=('SKIP'
+            'aeb1c53c457efcbd5a4c472dddc8dbfea203b29cdc3f1ae25d56b1197a6e0287'
+            '5c6971ba36aaee352e024b6e2011e76081d56230204b293c2159caa696e4d139'
+            '4124c9485966db63b3bd5636d98c53a18da9168c87c64c6477d73afa882f92ea'
+            'e51eb87ca0236a8309e6218ff7a93c525255ab59f97aad63a73045ebb810dd65'
+            'a410bfd1a17cb4ebaed95278152029c6e9dd5862d52a918c12a4b3db01f0ffaf'
+            'efe2c35090952bc981eab7f6afd9e4458538518cec2c71356879697032786e92')
+prepare() {
+  cd asahi-audio
+  patch -p1 -s --fuzz=0 --no-backup-if-mismatch -f < ../keep-v1-speaker-graphs.patch
+  patch -p1 -s --fuzz=0 --no-backup-if-mismatch -f < ../gate-unprotected-j713-j714-speakers.patch
+  patch -p1 -s --fuzz=0 --no-backup-if-mismatch -f < ../j604-mic-low-shelf.patch
+  patch -p1 -s --fuzz=0 --no-backup-if-mismatch -f < ../j604-v1-speakers.patch
+}
 package() {
   # The profile files can be packaged without installing the target audio stack.
-  depends=('alsa-ucm-conf-aurora' 'pipewire-audio' 'wireplumber' 'bankstown'
+  # J604 speakers, HPAI mic and jack require alsa-ucm-conf-aurora>=10.aurora4.
+  depends=('alsa-ucm-conf-aurora>=10.aurora4' 'pipewire-audio' 'wireplumber' 'bankstown'
            'lsp-plugins-lv2' 'triforce-lv2>=0.2.0' 'speakersafetyd' 'speakerguardd')
-  make -C asahi-audio install DESTDIR="$pkgdir" PREFIX=/usr
+  # Upstream's Makefile aliases target races j% board installs under parallel make.
+  make -j1 -C asahi-audio install DESTDIR="$pkgdir" PREFIX=/usr
   install -Dm644 asahi-audio/LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 speakersafetyd-j616.conf "$pkgdir/usr/share/speakersafetyd/apple/j616.conf"
+  install -Dm644 speakersafetyd-j604.conf "$pkgdir/usr/share/speakersafetyd/apple/j604.conf"
+
+  # Verify every canonical speaker graph (including j604) terminates in a brick-wall limiter.
+  python asahi-audio/tests/speaker-graph-clips.py --static
+
+  # Verify every staged WirePlumber rule, filter graph (including aliases),
+  # FIR asset, J604/J713/J714 routing, and speakersafetyd profile. Uses explicit
+  # failure checks rather than assert so PYTHONOPTIMIZE=1 cannot bypass them.
+  python - "$pkgdir" <<'VERIFY'
+from pathlib import Path
+import configparser, json, math, re, struct, sys
+
+def require(cond, msg):
+    if not cond:
+        raise SystemExit(f"aurora-audio staging verify failed: {msg}")
+
+root = Path(sys.argv[1])
+wp_conf = root / "usr/share/wireplumber/wireplumber.conf.d/99-asahi.conf"
+require(wp_conf.is_file(), f"missing {wp_conf}")
+
+# Minimal SPA-JSON parser (handles # comments, escaped strings, = / :, optional commas,
+# and either top-level object {...} or bare key=value documents).
+def parse_spa_json(src):
+    tokens, i, n = [], 0, len(src)
+    while i < n:
+        ch = src[i]
+        if ch in " \t\r\n,":
+            i += 1
+        elif ch == "#":
+            while i < n and src[i] != "\n":
+                i += 1
+        elif ch in "{}[]=:":
+            tokens.append((ch, ch))
+            i += 1
+        elif ch == '"':
+            i += 1
+            buf = []
+            while i < n and src[i] != '"':
+                if src[i] == "\\" and i + 1 < n:
+                    i += 1
+                    buf.append({"n": "\n", "t": "\t", "r": "\r", '"': '"', "\\": "\\"}.get(src[i], src[i]))
+                else:
+                    buf.append(src[i])
+                i += 1
+            require(i < n and src[i] == '"', "unterminated string in SPA-JSON")
+            i += 1
+            tokens.append(("STR", "".join(buf)))
+        else:
+            j = i
+            while j < n and src[j] not in " \t\r\n,{}[]=:":
+                if src[j] == "#":
+                    break
+                j += 1
+            tokens.append(("ATOM", src[i:j]))
+            i = j
+
+    pos = 0
+    def parse_val():
+        nonlocal pos
+        require(pos < len(tokens), "unexpected EOF in SPA-JSON")
+        kind, val = tokens[pos]
+        if kind == "{":
+            pos += 1
+            obj = {}
+            while pos < len(tokens) and tokens[pos][0] != "}":
+                k_kind, k = tokens[pos]
+                require(k_kind in ("STR", "ATOM"), f"bad key {tokens[pos]}")
+                pos += 1
+                require(pos < len(tokens) and tokens[pos][0] in ("=", ":"), f"expected =/: after {k}")
+                pos += 1
+                obj[k] = parse_val()
+            require(pos < len(tokens) and tokens[pos][0] == "}", "unclosed object in SPA-JSON")
+            pos += 1
+            return obj
+        if kind == "[":
+            pos += 1
+            arr = []
+            while pos < len(tokens) and tokens[pos][0] != "]":
+                arr.append(parse_val())
+            require(pos < len(tokens) and tokens[pos][0] == "]", "unclosed array in SPA-JSON")
+            pos += 1
+            return arr
+        pos += 1
+        if kind == "STR":
+            return val
+        if val == "true":
+            return True
+        if val == "false":
+            return False
+        if val == "null":
+            return None
+        if re.fullmatch(r"-?\d+", val):
+            return int(val)
+        if re.fullmatch(r"-?\d+\.\d+(?:[eE][+-]?\d+)?", val):
+            return float(val)
+        return val
+
+    require(tokens, "empty SPA-JSON document")
+    if tokens[0][0] == "{":
+        val = parse_val()
+        require(pos == len(tokens), "trailing tokens after top-level SPA-JSON object")
+        return val
+    doc = {}
+    while pos < len(tokens):
+        k_kind, k = tokens[pos]
+        require(k_kind in ("STR", "ATOM"), f"bad top-level key {tokens[pos]}")
+        pos += 1
+        require(pos < len(tokens) and tokens[pos][0] in ("=", ":"), f"expected =/: after {k}")
+        pos += 1
+        doc[k] = parse_val()
+    return doc
+
+def iter_strings(obj):
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            yield from iter_strings(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from iter_strings(v)
+
+# WirePlumber common-utils.lua parseBool semantics: true / "true" / "1" / 1.
+def is_wp_true(val):
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, int):
+        return val == 1
+    if isinstance(val, str):
+        return val.lower() in ("true", "1")
+    return False
+
+# PipeWire pw_conf_match_rules semantics: '!' negation, 'null' absence, '~' POSIX ERE.
+POSIX_CLASSES = {
+    "[:digit:]": "0-9", "[:alpha:]": "A-Za-z", "[:alnum:]": "A-Za-z0-9",
+    "[:xdigit:]": "0-9A-Fa-f", "[:lower:]": "a-z", "[:upper:]": "A-Z",
+    "[:space:]": r"\s", "[:blank:]": " \t",
+}
+def to_py_regex(pat):
+    for posix, repl in POSIX_CLASSES.items():
+        pat = pat.replace(posix, repl)
+    return pat
+
+def match_clause(clause, props):
+    if not clause:
+        return False
+    for k, pat in clause.items():
+        neg = isinstance(pat, str) and pat.startswith("!")
+        raw_pat = pat[1:] if neg else pat
+        if raw_pat is None or raw_pat == "null":
+            matched = (k not in props) or (props[k] is None)
+        elif k not in props or props[k] is None:
+            matched = False
+        else:
+            actual = props[k]
+            if isinstance(raw_pat, str) and raw_pat.startswith("~"):
+                matched = re.search(to_py_regex(raw_pat[1:]), str(actual)) is not None
+            else:
+                matched = (raw_pat == actual) or (str(raw_pat) == str(actual))
+        if neg:
+            matched = not matched
+        if not matched:
+            return False
+    return True
+
+def rule_matches(rule, props):
+    return any(match_clause(m, props) for m in rule.get("matches", []))
+
+def effective_alsa_props(alsa_rules, node_props):
+    eff = dict(node_props)
+    for rule in alsa_rules:
+        if rule_matches(rule, eff):
+            eff.update(rule.get("actions", {}).get("update-props", {}))
+    return eff
+
+doc = parse_spa_json(wp_conf.read_text())
+alsa_rules = doc.get("monitor.alsa.rules", [])
+dsp_rules = doc.get("node.software-dsp.rules", [])
+require(alsa_rules and dsp_rules, "missing monitor.alsa.rules or node.software-dsp.rules")
+
+# Validate every staged JSON graph file under /usr/share/asahi-audio (including dormant aliases),
+# including node uniqueness, plugin port validity, link endpoints, and FIR assets.
+KNOWN_PORTS = {
+    "builtin:bq_highpass": ({"In"}, {"Out"}),
+    "builtin:bq_lowshelf": ({"In"}, {"Out"}),
+    "builtin:convolver": ({"In"}, {"Out"}),
+    "builtin:copy": ({"In"}, {"Out"}),
+    "builtin:mixer": ({f"In {i}" for i in range(1, 9)}, {"Out"}),
+    "http://lsp-plug.in/plugins/lv2/compressor_stereo": ({"in_l", "in_r"}, {"out_l", "out_r"}),
+    "http://lsp-plug.in/plugins/lv2/limiter_mono": ({"in"}, {"out"}),
+    "http://lsp-plug.in/plugins/lv2/limiter_stereo": ({"in_l", "in_r"}, {"out_l", "out_r"}),
+    "http://lsp-plug.in/plugins/lv2/loud_comp_mono": ({"in"}, {"out"}),
+    "http://lsp-plug.in/plugins/lv2/mb_compressor_stereo": ({"in_l", "in_r"}, {"out_l", "out_r"}),
+    "https://chadmed.au/bankstown": ({"in_l", "in_r"}, {"out_l", "out_r"}),
+    "https://chadmed.au/triforce": ({"in_1", "in_2", "in_3"}, {"out"}),
+}
+def check_port(by_name, ep, is_out, label):
+    require(isinstance(ep, str) and ":" in ep, f"malformed endpoint {ep!r} in {label}")
+    name, port = ep.split(":", 1)
+    require(name in by_name, f"unknown node {name!r} in {ep!r} ({label})")
+    node = by_name[name]
+    kind = node.get("plugin") if node.get("type") == "lv2" else f"builtin:{node.get('label')}"
+    require(kind in KNOWN_PORTS, f"unknown plugin/builtin {kind!r} for node {name!r} in {label}")
+    valid = KNOWN_PORTS[kind][1 if is_out else 0]
+    require(port in valid, f"invalid {'output' if is_out else 'input'} port {ep!r} for {kind} in {label}")
+
+staged_graphs = sorted((root / "usr/share/asahi-audio").glob("*/*.json"))
+require(staged_graphs, "no staged graphs found under usr/share/asahi-audio")
+for gf in staged_graphs:
+    rel_gf = str(gf.relative_to(root))
+    gdoc = parse_spa_json(gf.read_text())
+    fg = gdoc.get("filter.graph", {})
+    nodes, links, inputs, outputs = fg.get("nodes"), fg.get("links"), fg.get("inputs"), fg.get("outputs")
+    require(nodes and links and inputs and outputs, f"incomplete filter.graph in {rel_gf}")
+    by_name = {}
+    for n in nodes:
+        nm = n.get("name")
+        require(isinstance(nm, str) and nm and nm not in by_name, f"bad or duplicate node name {nm!r} in {rel_gf}")
+        by_name[nm] = n
+    require(len(inputs) == len(set(inputs)), f"duplicate external inputs in {rel_gf}: {inputs}")
+    require(len(outputs) == len(set(outputs)), f"duplicate external outputs in {rel_gf}: {outputs}")
+    for ep in inputs:
+        check_port(by_name, ep, False, rel_gf)
+    for ep in outputs:
+        check_port(by_name, ep, True, rel_gf)
+    seen_in = set(inputs)
+    for l in links:
+        check_port(by_name, l.get("output"), True, rel_gf)
+        check_port(by_name, l.get("input"), False, rel_gf)
+        require(l["input"] not in seen_in, f"multiple feeds into {l['input']} in {rel_gf}")
+        seen_in.add(l["input"])
+    for s in iter_strings(gdoc):
+        if s.startswith("/usr/share/asahi-audio/"):
+            target = root / s.lstrip("/")
+            require(target.is_file() and target.stat().st_size > 0,
+                    f"missing or empty asset {s} referenced by {rel_gf}")
+
+# Validate every software-dsp create-filter rule and active speaker limiter invariants.
+LIMITER_STEREO = "http://lsp-plug.in/plugins/lv2/limiter_stereo"
+paths = []
+for idx, rule in enumerate(dsp_rules):
+    cf = rule.get("actions", {}).get("create-filter", {})
+    if not cf:
+        continue
+    require("filter-graph" not in cf, f"dsp rule #{idx} uses inline filter-graph overriding filter-path")
+    fp = cf.get("filter-path")
+    require(isinstance(fp, str) and fp.startswith("/usr/share/asahi-audio/"),
+            f"dsp rule #{idx} missing valid /usr/share/asahi-audio/ filter-path: {fp!r}")
+    paths.append(fp)
+
+require(paths, "no active create-filter paths found in node.software-dsp.rules")
+for rel in sorted(set(paths)):
+    graph_file = root / rel.lstrip("/")
+    require(graph_file.is_file() and graph_file.stat().st_size > 0, f"missing or empty filter graph: {rel}")
+    gdoc = parse_spa_json(graph_file.read_text())
+    fg = gdoc["filter.graph"]
+    nodes, links, outputs = fg["nodes"], fg["links"], fg["outputs"]
+    if gdoc.get("capture.props", {}).get("media.class") == "Audio/Sink":
+        by_name = {n["name"]: n for n in nodes}
+        require(len(outputs) == len(set(outputs)), f"duplicate external outputs in {rel}: {outputs}")
+        feeds = {}
+        for l in links:
+            out_ep, in_ep = l["output"], l["input"]
+            require(":" in out_ep and ":" in in_ep, f"malformed link {l} in {rel}")
+            require(out_ep.split(":", 1)[0] in by_name and in_ep.split(":", 1)[0] in by_name,
+                    f"link references unknown node {l} in {rel}")
+            require(in_ep not in feeds, f"multiple links into {in_ep} in {rel}")
+            feeds[in_ep] = out_ep
+        lim_controls = []
+        for out in outputs:
+            require(":" in out, f"malformed output port {out!r} in {rel}")
+            name, port = out.split(":", 1)
+            require(name in by_name, f"output references unknown node {out!r} in {rel}")
+            seen_hops = set()
+            while by_name[name].get("label") == "copy":
+                require(port == "Out", f"bad copy output port {out!r} in {rel}")
+                require(name not in seen_hops, f"copy loop in {rel}")
+                seen_hops.add(name)
+                src = feeds.get(name + ":In", "")
+                require(":" in src, f"unlinked copy {name} in {rel}")
+                name, port = src.split(":", 1)
+            end = by_name[name]
+            require(end.get("plugin") == LIMITER_STEREO, f"{rel} output {out} does not end on {LIMITER_STEREO}")
+            require(port in ("out_l", "out_r"), f"{rel} invalid limiter_stereo port {name}:{port}")
+            ctrl = end.get("control", {})
+            require(ctrl.get("enabled", 1) == 1, f"{rel} limiter {name} is bypassed (enabled={ctrl.get('enabled')!r})")
+            require(ctrl.get("th", 99) <= 0.9441, f"{rel} limiter {name} threshold too high: {ctrl}")
+            require(ctrl.get("lk", 0) > 0, f"{rel} limiter {name} missing lookahead: {ctrl}")
+            require(ctrl.get("alr") == 0 and ctrl.get("boost") == 0, f"{rel} limiter {name} alr/boost nonzero: {ctrl}")
+            require(ctrl.get("g_out", 1.0) <= 1.0, f"{rel} limiter {name} post-limiter g_out > 1.0: {ctrl}")
+            lim_controls.append(ctrl)
+        require(all(c == lim_controls[0] for c in lim_controls), f"{rel} speaker limiters have mismatched settings")
+
+# Required v1 speaker assets and speakersafetyd profiles.
+for required in (
+    "usr/share/asahi-audio/j316/graph.json",
+    "usr/share/asahi-audio/j413/graph.json",
+    "usr/share/asahi-audio/j604/graph.json",
+    "usr/share/asahi-audio/j604/mic.json",
+    "usr/share/asahi-audio/j616/graph.json",
+    "usr/share/asahi-audio/j700/graph.json",
+    "usr/share/asahi-audio/j700/48.wav",
+    "usr/share/speakersafetyd/apple/j604.conf",
+    "usr/share/speakersafetyd/apple/j616.conf",
+):
+    p = root / required
+    require(p.is_file() and p.stat().st_size > 0, f"missing required asset: {required}")
+
+def require_active_route(base_props, expected_path, label):
+    eff = effective_alsa_props(alsa_rules, base_props)
+    require(not is_wp_true(eff.get("node.disabled")), f"{label} must not be disabled by monitor.alsa.rules: {eff}")
+    matched = [r for r in dsp_rules if rule_matches(r, eff)]
+    require(len(matched) == 1, f"expected 1 DSP rule for {label} ({eff}), found {len(matched)}")
+    cf = matched[0].get("actions", {}).get("create-filter", {})
+    require(cf.get("filter-path") == expected_path,
+            f"unexpected filter-path for {label}: {cf.get('filter-path')!r} != {expected_path!r}")
+    require(is_wp_true(cf.get("hide-parent")), f"hide-parent must be true for {label}")
+    return eff
+
+# Active v1 speaker routes (evaluated after monitor.alsa.rules, must stay enabled with unique DSP rule).
+eff_by_card = {}
+for card, expected in (
+    ("AppleJ316", "/usr/share/asahi-audio/j316/graph.json"),
+    ("AppleJ413", "/usr/share/asahi-audio/j413/graph.json"),
+    ("AppleJ604", "/usr/share/asahi-audio/j604/graph.json"),
+    ("AppleJ616", "/usr/share/asahi-audio/j616/graph.json"),
+    ("AppleJ700", "/usr/share/asahi-audio/j700/graph.json"),
+):
+    eff_by_card[card] = require_active_route(
+        {
+            "api.alsa.path": f"hw:{card},1", "alsa.id": card, "alsa.device": 1,
+            "api.alsa.pcm.stream": "playback", "media.class": "Audio/Sink",
+        },
+        expected,
+        f"{card} speakers",
+    )
+
+# Active J604/J713/J714 mic routes (evaluated after monitor.alsa.rules, including RawMics node.name).
+for alsa_path, card, dev, expected, label in (
+    ("hw:AppleJ604HPAI,0", "AppleJ604HPAI", 0, "/usr/share/asahi-audio/j604/mic.json", "J604 mic"),
+    ("hw:AppleJ713HPAI,0", "AppleJ713HPAI", 0, "/usr/share/asahi-audio/j413/mic-j713.json", "J713 mic"),
+    ("hw:AppleJ714AOP,0", "AppleJ714AOP", 0, "/usr/share/asahi-audio/j714/mic.json", "J714 AOP mic"),
+    ("hw:AppleJ714HPAI,0", "AppleJ714HPAI", 0, "/usr/share/asahi-audio/j714/mic.json", "J714 HPAI mic"),
+):
+    require_active_route(
+        {
+            "api.alsa.path": alsa_path, "alsa.id": card, "alsa.device": dev,
+            "api.alsa.pcm.stream": "capture", "media.class": "Audio/Source",
+        },
+        expected,
+        label,
+    )
+
+# J604 speaker PCM effective monitor.alsa.rules check (48 kHz, 6 AUX channels).
+j604_eff = eff_by_card["AppleJ604"]
+require(j604_eff.get("audio.allowed-rates") == [48000], f"J604 allowed-rates mismatch: {j604_eff}")
+require(j604_eff.get("audio.channels") == 6, f"J604 channels mismatch: {j604_eff}")
+require(j604_eff.get("audio.position") == ["AUX0", "AUX1", "AUX2", "AUX3", "AUX4", "AUX5"],
+        f"J604 channel position mismatch: {j604_eff}")
+
+# J713 and J714 speakers: require a card-index-independent disable rule (matched solely on
+# alsa.id + alsa.device=1, covering any Pro Audio hw:<N>,1), plus 0 matching DSP rules.
+for card in ("AppleJ713", "AppleJ714"):
+    card_dev_disable = any(
+        is_wp_true(r.get("actions", {}).get("update-props", {}).get("node.disabled"))
+        and any(m == {"alsa.id": card, "alsa.device": 1} for m in r.get("matches", []))
+        for r in alsa_rules
+    )
+    require(card_dev_disable, f"{card} PCM 1 missing card-index-independent disable rule (alsa.id + alsa.device=1)")
+    for alsa_path in (f"hw:{card},1", "hw:0,1", "hw:99,1"):
+        base = {
+            "api.alsa.path": alsa_path, "alsa.id": card, "alsa.device": 1,
+            "api.alsa.pcm.stream": "playback", "media.class": "Audio/Sink",
+        }
+        eff = effective_alsa_props(alsa_rules, base)
+        require(is_wp_true(eff.get("node.disabled")),
+                f"{card} PCM 1 ({alsa_path}) must end with node.disabled=true, got {eff.get('node.disabled')!r}")
+        spk_matched = [r for r in dsp_rules if rule_matches(r, eff)]
+        require(not spk_matched, f"{card} speakers ({alsa_path}) must have 0 DSP rules, found {len(spk_matched)}")
+# Also reject any monitor.alsa.rules entry that explicitly re-enables (node.disabled=false) a node.
+for idx, rule in enumerate(alsa_rules):
+    props = rule.get("actions", {}).get("update-props", {})
+    if "node.disabled" in props:
+        require(is_wp_true(props["node.disabled"]),
+                f"monitor.alsa.rules #{idx} sets node.disabled={props['node.disabled']!r} (could re-enable gated PCM)")
+
+# J604 mic graph: 490 Hz +4.5 dB low-shelf strictly ahead of the -1 dBFS LSP mono limiter.
+j604_mic = json.loads((root / "usr/share/asahi-audio/j604/mic.json").read_text())["filter.graph"]
+mic_nodes = {n["name"]: n for n in j604_mic["nodes"]}
+require(mic_nodes.get("tone", {}).get("label") == "bq_lowshelf", "J604 mic missing bq_lowshelf tone node")
+require(mic_nodes["tone"].get("control") == {"Freq": 490, "Gain": 4.5, "Q": 0.6},
+        f"J604 mic tone control mismatch: {mic_nodes['tone']}")
+lim = mic_nodes.get("lim", {})
+require(lim.get("plugin") == "http://lsp-plug.in/plugins/lv2/limiter_mono", f"J604 mic bad limiter: {lim}")
+lim_ctrl = lim.get("control", {})
+require(lim_ctrl.get("enabled", 1) == 1
+        and lim_ctrl.get("th", 99) <= 0.892 and lim_ctrl.get("lk", 0) > 0
+        and lim_ctrl.get("alr") == 0 and lim_ctrl.get("boost") == 0
+        and lim_ctrl.get("g_out", 1.0) <= 1.0,
+        f"J604 mic limiter threshold/settings invalid: {lim_ctrl}")
+lim_inputs = [l["output"] for l in j604_mic["links"] if l["input"] == "lim:in"]
+tone_inputs = [l["output"] for l in j604_mic["links"] if l["input"] == "tone:In"]
+require(tone_inputs == ["hpf:Out"] and lim_inputs == ["tone:Out"],
+        f"J604 mic link chain mismatch: tone_in={tone_inputs}, lim_in={lim_inputs}")
+require(j604_mic["outputs"] == ["lim:out"], "J604 mic must terminate on lim:out")
+
+# Strict case-sensitive validation of packaged speakersafetyd profiles (j604, j616),
+# matching speakersafetyd 3.0.0's parser, control names, and thermal invariants (src/types.rs).
+expected_speakers = [
+    ("Speaker/Left Woofer 1", 0, 1),
+    ("Speaker/Right Woofer 1", 2, 3),
+    ("Speaker/Left Woofer 2", 4, 5),
+    ("Speaker/Right Woofer 2", 6, 7),
+    ("Speaker/Left Tweeter", 8, 9),
+    ("Speaker/Right Tweeter", 10, 11),
+]
+expected_sections = {"Globals", "Controls", *(s for s, _, _ in expected_speakers)}
+global_keys = {"visense_pcm", "t_ambient", "t_hysteresis", "t_window", "channels", "period", "link_gains", "uclamp_max"}
+expected_controls = {
+    "vsense": "VSENSE Switch",
+    "isense": "ISENSE Switch",
+    "amp_gain": "Amp Gain Volume",
+    "volume": "Speaker Volume",
+}
+speaker_float_keys = {
+    "tr_coil", "tr_magnet", "tau_coil", "tau_magnet", "t_limit", "t_headroom",
+    "z_nominal", "z_shunt", "a_t_20c", "a_t_35c", "is_scale", "vs_scale",
+}
+speaker_all_keys = speaker_float_keys | {"group", "is_chan", "vs_chan"}
+
+def is_f32_pos(v):
+    try:
+        f32 = struct.unpack("<f", struct.pack("<f", v))[0]
+    except OverflowError:
+        return False
+    return math.isfinite(f32) and f32 > 0.0
+
+for board in ("j604", "j616"):
+    cfg = configparser.ConfigParser(interpolation=None)
+    cfg.optionxform = str  # speakersafetyd uses case-sensitive INI keys
+    read_files = cfg.read(root / f"usr/share/speakersafetyd/apple/{board}.conf")
+    require(len(read_files) == 1, f"failed to read speakersafetyd {board}.conf")
+    require(set(cfg.sections()) == expected_sections,
+            f"{board}.conf unexpected sections: {cfg.sections()}")
+    require(set(cfg["Globals"].keys()) == global_keys,
+            f"{board}.conf unexpected [Globals] keys: {list(cfg['Globals'].keys())}")
+    require(cfg.getint("Globals", "visense_pcm") == 2, f"{board}: bad visense_pcm")
+    require(cfg.getint("Globals", "channels") == 12, f"{board}: bad channels")
+    require(cfg.getint("Globals", "period") > 0 and cfg.getint("Globals", "uclamp_max") > 0, f"{board}: bad Globals ints")
+    t_ambient = cfg.getfloat("Globals", "t_ambient")
+    t_hysteresis = cfg.getfloat("Globals", "t_hysteresis")
+    t_window = cfg.getfloat("Globals", "t_window")
+    for k, v in (("t_ambient", t_ambient), ("t_hysteresis", t_hysteresis), ("t_window", t_window)):
+        require(is_f32_pos(v), f"{board}: bad f32 Globals {k}={v}")
+    require(cfg["Globals"]["link_gains"] in ("True", "False", "true", "false"), f"{board}: bad link_gains")
+    require(dict(cfg["Controls"].items()) == expected_controls,
+            f"{board}.conf [Controls] mismatch: {dict(cfg['Controls'].items())}")
+    for section, is_ch, vs_ch in expected_speakers:
+        sec = cfg[section]
+        require(set(sec.keys()) == speaker_all_keys,
+                f"{board}.conf {section} unexpected keys: {list(sec.keys())}")
+        require(cfg.getint(section, "group") in (0, 1), f"{board} {section}: bad group")
+        require(cfg.getint(section, "is_chan") == is_ch, f"{board} {section}: bad is_chan")
+        require(cfg.getint(section, "vs_chan") == vs_ch, f"{board} {section}: bad vs_chan")
+        for k in speaker_float_keys:
+            v = cfg.getfloat(section, k)
+            require(is_f32_pos(v), f"{board} {section}: bad f32 {k}={v}")
+        t_limit = cfg.getfloat(section, "t_limit")
+        require(t_limit - t_window > t_ambient,
+                f"{board} {section}: t_limit({t_limit}) - t_window({t_window}) must exceed t_ambient({t_ambient})")
+VERIFY
 }

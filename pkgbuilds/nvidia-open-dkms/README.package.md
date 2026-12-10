@@ -1,6 +1,6 @@
 # NVIDIA open kernel modules (DKMS)
 
-NVIDIA's open kernel modules 615.78.08 as DKMS sources, for aarch64 and x86_64, with N1x display fixes on ARM. Machines on `linux-omarchy` get these modules prebuilt from the kernel recipe as `linux-omarchy-nvidia-open` instead; this package is for any other kernel, `linux-omarchy-eevdf` and `linux-omarchy-muqss` included. Based on
+NVIDIA's open kernel modules as DKMS sources, for aarch64 and x86_64, with N1x display fixes on ARM. Machines on `linux-omarchy`, `linux-omarchy-eevdf` or `linux-omarchy-muqss` get these modules prebuilt from their kernel recipe as `linux-omarchy-nvidia-open`, `linux-omarchy-eevdf-nvidia-open` or `linux-omarchy-muqss-nvidia-open` instead; this package is for any other kernel. Based on
 [Arch's DKMS recipe](https://gitlab.archlinux.org/archlinux/packaging/packages/nvidia-utils/-/commit/f9ae10b379f8b1d0832ec92bca1c12072aa123e9).
 It used to carry Martin Stark's
 [NVIDIA PR #1359](https://github.com/NVIDIA/open-gpu-kernel-modules/pull/1359)
@@ -45,16 +45,21 @@ read as fully trained, while it counted symbol errors on every lane. After
 each modeset on a tunnelled link nvkms now reads the monitor's symbol error
 counters and, if every lane keeps counting errors, trains the link again.
 
-And `0008-free-the-semaphore-surface-callback-when-the-waiter-is-already-signalled.patch`,
-JD Daniels'
-[NVIDIA PR #1368](https://github.com/NVIDIA/open-gpu-kernel-modules/pull/1368):
-when nvidia-drm asked nvkms to wait on a semaphore surface fence that had
-already signalled, nvkms returned without freeing the callback record it had
-allocated. Under explicit sync that is most composited frames, so the kernel
-leaked a small slab object per frame while anything on screen moved, gigabytes
-of unreclaimable memory over a few days of uptime. nvkms now frees the record
-on that path. Keep it until NVIDIA merges the fix.
+It also used to carry JD Daniels'
+[NVIDIA PR #1368](https://github.com/NVIDIA/open-gpu-kernel-modules/pull/1368)
+as `0008-free-the-semaphore-surface-callback-when-the-waiter-is-already-signalled.patch`;
+620.85.02 frees `cb` on `NVOS_STATUS_ERROR_ALREADY_SIGNALLED` upstream, so it is gone.
 
-The patches are carried for ARM only (`source_aarch64`); x86_64 builds NVIDIA's sources as Arch does.
+And `0010-allow-suspend-on-gb20b.patch` ([NVIDIA/open-gpu-kernel-modules#1577](https://github.com/NVIDIA/open-gpu-kernel-modules/issues/1577)):
+620.73.04 added GB20B (the RTX Spark N1X GPU) to `gpuIsPowerManagementUnsupported()`,
+so `RmInitPowerManagement()` sets `nv->is_pm_unsupported` and both the kernel PM
+suspend notifier and `nvidia_suspend()` abort every s2idle suspend with
+`NV_ERR_NOT_SUPPORTED` (`0x56`). Excluding GB20B restores s2idle suspend and
+resume on N1x laptops. Keep it until NVIDIA excludes GB20B upstream.
 
-Requires `[omarchy]` before `[extra]` and matching `nvidia-utils=615.78.08`. Omarchy carries the driver on both architectures; `nvidia-utils`'s README says why and what a driver update changes. Both `linux-omarchy` recipes build the same driver into their prebuilt modules, and `linux-omarchy-aarch64` copies these patches with an `nvidia-` prefix: update them in the same change (`tests/nvidia-open-lockstep.sh` checks them).
+And `0011-publish-display-events-without-waiting-for-drm-locks.patch` ([NVIDIA/open-gpu-kernel-modules#1572](https://github.com/NVIDIA/open-gpu-kernel-modules/pull/1572), fixing [#1361](https://github.com/NVIDIA/open-gpu-kernel-modules/issues/1361)):
+in 620.73.04+ (still present in 620.85.02) a blocking atomic commit (DPMS off/on, suspend resume, hotplug) holds `mode_config.connection_mutex` while waiting up to 3 seconds for `NVKMS_EVENT_TYPE_FLIP_OCCURRED` from the `nvidia-modeset/` event thread, while `nv_drm_handle_content_protection_event_work` takes `mode_config.mutex` and waits on `connection_mutex`, and the event thread itself takes `mode_config.mutex` in its display/CP handlers — deadlocking the event thread until the 3-second flip timeout expires and fires the `nv_flip == NULL` warning. Moving connector content-protection state onto a dedicated `cp_lock` (`connection_mutex -> cp_lock`) keeps the event thread free of DRM locks. Carried on both architectures (`source`); keep it until NVIDIA merges the fix upstream.
+
+Patches `0003`–`0010` are carried for ARM only (`source_aarch64`).
+
+Requires `[omarchy]` before `[extra]` and the matching `nvidia-utils` version. Omarchy carries the driver on both architectures; `nvidia-utils`'s README says why and what a driver update changes. The `linux-omarchy` recipes (x86_64 and aarch64), `linux-omarchy-eevdf` and `linux-omarchy-muqss` build the same driver into their prebuilt modules, copying the shared patches (and, for `linux-omarchy-aarch64`, the ARM patches) with an `nvidia-` prefix: update them in the same change (`tests/nvidia-open-lockstep.sh` checks them).

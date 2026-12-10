@@ -1,0 +1,79 @@
+From: Andre Eikmeyer
+Subject: [PATCH] drm/amdgpu: skip inactive GMUX eDP detection on T2 MacBook Pros
+
+On muxed T2 MacBook Pro models booted with the integrated GPU driving
+the internal panel, the inactive AMD GPU cannot reach the panel AUX
+channel. Without marking eDP disconnected before dc_create() and
+skipping boot-time eDP detection, amdgpu fails EDID reads and retains a
+fail-safe eDP connector that reports connected with no modes.
+
+Backport only the inactive-GMUX eDP handling from "[PATCH v2 08/12]
+drm/amdgpu: Add Apple GMUX runtime PM support" without pulling the
+runtime PM series:
+
+  https://lists.openwall.net/linux-kernel/2026/11/14/1324
+
+Link: https://lists.openwall.net/linux-kernel/2026/11/14/1324
+---
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
+@@ -76,11 +76,14 @@
+ 
+ #include "ivsrcid/ivsrcid_vislands30.h"
+ 
++#include <linux/apple-gmux.h>
+ #include <linux/backlight.h>
++#include <linux/dmi.h>
+ #include <linux/module.h>
+ #include <linux/moduleparam.h>
+ #include <linux/types.h>
+ #include <linux/pm_runtime.h>
++#include <linux/vgaarb.h>
+ #include <linux/pci.h>
+ #include <linux/power_supply.h>
+ #include <linux/firmware.h>
+@@ -460,6 +463,17 @@ static int amdgpu_dm_init_power_module(s
+ 	return 0;
+ }
+ 
++static bool amdgpu_device_has_gmux_edp(struct amdgpu_device *adev)
++{
++	return IS_ENABLED(CONFIG_APPLE_GMUX) &&
++	       (dmi_match(DMI_PRODUCT_NAME, "MacBookPro15,3") ||
++		dmi_match(DMI_PRODUCT_NAME, "MacBookPro16,1") ||
++		dmi_match(DMI_PRODUCT_NAME, "MacBookPro16,4")) &&
++	       !pci_is_thunderbolt_attached(adev->pdev) &&
++	       !dev_is_removable(&adev->pdev->dev) &&
++	       apple_gmux_detect(NULL, NULL);
++}
++
+ static int amdgpu_dm_init(struct amdgpu_device *adev)
+ {
+ 	struct dc_init_data init_data;
+@@ -623,6 +637,10 @@ static int amdgpu_dm_init(struct amdgpu_
+ 	else
+ 		init_data.bb_from_dmub = NULL;
+ 
++	if (amdgpu_device_has_gmux_edp(adev) &&
++	    adev->pdev != vga_default_device())
++		init_data.flags.edp_not_connected = true;
++
+ 	/* Display Core create. */
+ 	adev->dm.dc = dc_create(&init_data);
+ 
+@@ -2545,6 +2563,14 @@ static int amdgpu_dm_initialize_drm_devi
+ 			dm->hpd_rx_offload_wq[aconnector->base.index].aconnector =
+ 				aconnector;
+ 
++		/* Skip boot eDP detection when GMUX routes the panel to the iGPU. */
++		if (link->connector_signal == SIGNAL_TYPE_EDP &&
++		    dm->dc->config.edp_not_connected) {
++			drm_info(adev_to_drm(adev), "Skipping detection of inactive GMUX eDP link %d\n",
++				 i);
++			continue;
++		}
++
+ 		if (!dc_link_detect_connection_type(link, &new_connection_type))
+ 			drm_err(adev_to_drm(adev), "KMS: Failed to detect connector\n");
+ 

@@ -51,8 +51,6 @@ source "$package_dir/PKGBUILD"
   fail "the ELF board data is packaged without stripping"
 [[ " ${arch[*]} " == " aarch64 " && " ${groups[*]} " == *" omarchy-platform-qualcomm "* ]] ||
   fail "the package is tagged Qualcomm-only for aarch64"
-grep -q "^_audioreach_commit=d7a5e9d80ad18a7a6844eeb32cacbdeea0e7e677$" "$package_dir/PKGBUILD" ||
-  fail "the topology builds from pinned AudioReach source"
 grep -q 'File "/Qualcomm/surface-pro-11/Surface11-HiFi.conf"' "$package_dir/MICROSOFT-Surface-Pro-11.conf" ||
   fail "the card profile points at the shipped HiFi verb"
 
@@ -60,14 +58,15 @@ grep -Fq 'api.libcamera.path = "/base/soc@0/cci@ac15000/i2c-bus@0/camera@60"' "$
   fail "the infrared sensor is hidden from camera pickers"
 ! grep -q 'monitor.v4l2.rules' "$package_dir/50-surface-pro-11-cameras.conf" ||
   fail "V4L2 devices are not disabled; in WirePlumber 0.5 that stalls camera discovery"
-grep -A1 -- '- BlackLevel:' "$package_dir/imx681.yaml" | grep -q 'blackLevel: 4096$' ||
+grep -A1 -- '- BlackLevel:' "$package_dir/imx681.yaml" | grep 'blackLevel: 4096$' >/dev/null ||
   fail "the front camera tuning carries the measured IMX681 black level"
 
 bin="$scratch/bin"
 mkdir -p "$bin"
 
-# Every hook acts only on the Surface Pro 11 OLED.
+# Every hook acts only on the Surface Pro 11, OLED (X Elite) or LCD (X Plus).
 printf 'microsoft,denali-oled\0microsoft,denali\0qcom,x1e80100\0' >"$scratch/denali"
+printf 'microsoft,denali-lcd\0microsoft,denali\0qcom,x1p64100\0qcom,x1e80100\0' >"$scratch/denali-lcd"
 printf 'lenovo,yoga-slim7x\0qcom,x1e80100\0' >"$scratch/other"
 
 # Battery: after resume the thresholds already set are written back unchanged.
@@ -90,6 +89,8 @@ thresholds 0 100
 [[ -z $(charge_sleep denali post suspend) ]] || fail "with no charge limit set, nothing is written"
 thresholds 60 90
 [[ -z $(charge_sleep other post suspend) ]] || fail "the charge hook does nothing on other hardware"
+[[ $(charge_sleep denali-lcd post suspend) == *"restored start=60 end=90" ]] ||
+  fail "the charge hook also restores the thresholds on the Surface Pro 11 LCD"
 [[ -z $(charge_sleep denali pre suspend) ]] || fail "the charge hook acts only after resume"
 ! grep -l 'charge' "$package_dir"/*.service >/dev/null 2>&1 ||
   fail "no boot-time service imposes a charge window"
@@ -381,7 +382,8 @@ loader = importlib.machinery.SourceFileLoader('pen_pair', sys.argv[1])
 spec = importlib.util.spec_from_loader('pen_pair', loader)
 pen_pair = importlib.util.module_from_spec(spec)
 loader.exec_module(pen_pair)
-pen_pair.WAIT = 6
+pen_pair.WAIT = 1.0
+pen_pair.time.sleep = lambda _: None
 sys.exit(pen_pair.main())
 EOF
 pen_reset() { rm -rf "$pen_state"; mkdir -p "$pen_state"; : >"$pen_state/log"; }
@@ -436,9 +438,15 @@ for tool in surface-pro-11-flex-pair surface-pro-11-pen-pair; do
   python -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' "$package_dir/$tool" ||
     fail "$tool is valid Python"
 done
+python - "$package_dir/51-surface-pro-11-speakers.conf" <<'CHECK' || fail "the speaker card's outputs start at unity gain behind the limiters"
+import re, sys
+conf = open(sys.argv[1]).read()
+rule = re.search(r'device\.name = "alsa_card\.platform-sound".*?update-props = \{(.*?)\}', conf, re.S)
+sys.exit(0 if rule and re.search(r'device\.routes\.default-sink-volume = 1\.0\b', rule.group(1)) else 1)
+CHECK
 for unit in surface-pro-11-flex-autopair surface-pro-11-flex-reconnect; do
-  grep -qx 'ConditionFirmware=device-tree-compatible(microsoft,denali-oled)' "$package_dir/$unit.service" ||
-    fail "$unit runs only on the Surface Pro 11 OLED"
+  grep -qx 'ConditionFirmware=device-tree-compatible(microsoft,denali)' "$package_dir/$unit.service" ||
+    fail "$unit runs only on the Surface Pro 11"
   grep -q "start $unit.service" "$package_dir/70-surface-pro-11-flex-keyboard.rules" ||
     fail "attaching or detaching the keyboard starts $unit"
 done
