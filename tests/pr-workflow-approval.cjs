@@ -435,12 +435,17 @@ test('build-pr.yml runs gate before planning and package build jobs', () => {
   assert.equal(changes.condition, "needs.gate.outputs.trusted == 'true'");
   assert.deepEqual(build.needs, ['changes']);
   assert.equal(build.condition, "needs.changes.outputs.count != '0'");
-  assert.deepEqual([...result.needs].sort(), ['build', 'changes', 'gate']);
+  assert.deepEqual([...result.needs].sort(), ['build', 'changes', 'gate', 'simulate']);
   assert.equal(result.condition, 'always()');
 
   const behindGate = (name, seen = new Set()) => {
     const job = !seen.has(name) && jobs.get(name);
-    if (!job || /\b(?:always|failure|cancelled)\s*\(/.test(job.condition)) return false;
+    if (!job) return false;
+    if (/\b(?:always|failure)\s*\(/.test(job.condition)) return false;
+    if (/\bcancelled\s*\(/.test(job.condition)) {
+      return job.condition.includes("needs.gate.outputs.trusted == 'true'")
+        && job.condition.includes("needs.changes.result == 'success'");
+    }
     seen.add(name);
     return name === 'changes' || job.needs.some(dep => behindGate(dep, seen));
   };
@@ -584,7 +589,7 @@ test('the build gate permits a missing vouch only with approval, never a denounc
 // a PR whose build never ran. GitHub keeps a missing required check pending.
 const resultJob = workflow.slice(workflow.indexOf('\n  result:\n'));
 const resultName = resultJob.match(/^    name: (.+)$/m)[1];
-const resultScript = resultJob.split('      - run: |\n')[1];
+const resultScript = resultJob.split(/^\s+(?:- )?run: \|\n/m)[1];
 function report({
   trusted = 'false',
   vouch = 'unknown',
@@ -592,11 +597,14 @@ function report({
   gate = 'success',
   changes = gate === 'success' && trusted === 'true' ? 'success' : 'skipped',
   build = 'skipped',
+  simulate = build === 'success' ? 'success' : 'skipped',
+  simCount = build === 'success' ? '1' : '0',
 } = {}) {
   const needs = {
     gate: { result: gate, outputs: { trusted, vouch_status: vouch } },
     changes: { result: changes, outputs: { empty } },
     build: { result: build },
+    simulate: { result: simulate },
   };
   // The reporting expressions use &&, || and string equality, with the
   // same semantics in JavaScript and Actions for these string-only fixtures.
@@ -606,7 +614,7 @@ function report({
   const summaryPath = join(directory, 'summary');
   try {
     const result = spawnSync('bash', ['-e', '-c', render(resultScript)], {
-      env: { ...process.env, GITHUB_STEP_SUMMARY: summaryPath }, encoding: 'utf8',
+      env: { ...process.env, GITHUB_STEP_SUMMARY: summaryPath, SIMULATE_RESULT: simulate, SIM_COUNT: simCount }, encoding: 'utf8',
     });
     return { name: render(resultName), ...result,
       summary: result.stdout.includes('::notice::') ? readFileSync(summaryPath, 'utf8') : '' };
@@ -632,6 +640,12 @@ test('applying build-approved transitions the waiting PR to the required build r
   const failed = report({ trusted: 'true', build: 'failure' });
   assert.equal(failed.name, 'result');
   assert.notEqual(failed.status, 0);
+  const simFailed = report({ trusted: 'true', build: 'success', simulate: 'failure' });
+  assert.equal(simFailed.name, 'result');
+  assert.notEqual(simFailed.status, 0);
+  const simSkipped = report({ trusted: 'true', build: 'skipped', simCount: '1', simulate: 'skipped' });
+  assert.equal(simSkipped.name, 'result');
+  assert.notEqual(simSkipped.status, 0);
 });
 
 test('trusted tooling-only PRs still satisfy the required result without a package build', () => {
@@ -1184,7 +1198,7 @@ test('auto-merge requires bot status and rejects human, collaborator, vouched, a
 });
 
 test('auto-merge leaves EFI-signed kernel and bootloader recipes for manual review', () => {
-  for (const dir of ['linux-omarchy', 'linux-omarchy-efi-signed', 'systemd-boot-omarchy-signed']) {
+  for (const dir of ['linux-omarchy', 'linux-omarchy-efi-signed', 'systemd-boot-omarchy-signed', 'fwupd-efi-omarchy-signed']) {
     const files = [{ filename: `pkgbuilds/${dir}/PKGBUILD` }];
     const decision = decide({ pr: mergeable({ changed_files: 1 }), files, vouchStatus: 'bot', repository });
     assert.equal(decision.enable, false, dir);

@@ -290,7 +290,7 @@ where they are behind. Naming a fast-ring package here repairs a channel that
 never got it, such as one that joined the fast ring after its last build.
 
 EFI-signed packages (`linux-omarchy` on `x86_64`, `linux-omarchy-efi-signed` on
-`aarch64`, and `systemd-boot-omarchy-signed`) refuse `workflow_dispatch`: they
+`aarch64`, `systemd-boot-omarchy-signed`, and `fwupd-efi-omarchy-signed`) refuse `workflow_dispatch`: they
 are signed automatically during a merged `push` run in `sign-efi`. To recover a failed EFI
 publish, rerun the merged push (`gh run rerun <run-id> --failed`), or bump
 `pkgrel` in an approved PR if the PR build artifact expired.
@@ -322,18 +322,22 @@ a local checkout.
 
 ### Retire a package
 
-1. Delete `pkgbuilds/<package>/` in a PR and merge it.
+1. Delete `pkgbuilds/<package>/` in a PR and merge it, or remove the dropped
+   output from `pkgname=(...)` when retiring one split package from a live
+   recipe.
 2. Remove it from the channel databases:
 
    ```bash
    gh workflow run unpublish.yml -R omacom/omarchy-pkgs \
-     -f packages="<pkgbase> ..." -f channels="edge rc stable"
+     -f packages="<pkgbase-or-split-pkgname> ..." -f channels="edge rc stable"
    ```
 
-   It removes every entry built from those pkgbases, split and `-debug`
-   packages included, from both architectures. It refuses a package that
-   still has a recipe on `master`. Package files stay in the bucket: nothing
-   references them once the entries are gone.
+   Passing a retired `pkgbase` removes every entry built from it, split and
+   `-debug` packages included, from any architecture no recipe publishes it
+   to. Passing a retired split `pkgname` removes only that output while
+   leaving its active sibling untouched. Any `pkgbase` or split `pkgname`
+   still published by a recipe on `master` is refused. Package files stay in
+   the bucket: nothing references them once the entries are gone.
 
 ### Promote a channel
 
@@ -393,6 +397,17 @@ The run's summary lists what moved and what stayed back, with the reason;
 the full plan is kept as the `promote-record-<run-id>` artifact for 90 days,
 and a run that publishes appends to the [publish log](#read-the-publish-log)
 with who ran it.
+
+`bin/simulate-world` simulates an entire channel (`[omarchy]` plus Arch
+`core`/`extra`/`multilib` or `alarm`) in Python via `libalpm` before a publish,
+promotion, or retirement. It runs real `libalpm` install and `-Syu` upgrade
+transactions (including shadowed Arch reverse dependents), `rebuild_on`
+`.BUILDINFO`/`PROFILE.json` ABI parity checks, lockstep and split-package
+version coherence, forward-only `vercmp` checks, dropped public SONAMEs, and
+cross-repo `*.files` collisions. It is enforced in `build-pr.yml` (`simulate` job, deferring
+declared `rebuild_on` downstream packages only on `edge`), in `publish.yml`,
+`promote.yml`, `release-rc.yml`, and `unpublish.yml` via `--simulate-world`, and across all six
+live channels every six hours in `simulate-world.yml`.
 
 ### Check that a version is live
 
@@ -601,7 +616,7 @@ under `tests/`, and the lines of `release/owners.json` that
 `bin/release-owners` writes. Anything from a human author, or anything touching
 workflows, `test.yml` included, scripts, build tooling, an existing test, or an
 EFI-signed recipe (`linux-omarchy`, `linux-omarchy-efi-signed`,
-`systemd-boot-omarchy-signed`) needs a maintainer to merge it (EFI recipes also
+`systemd-boot-omarchy-signed`, `fwupd-efi-omarchy-signed`) needs a maintainer to merge it (EFI recipes also
 require a non-author maintainer approval before signing). The
 omarchy-pkgs-merge GitHub App arms it, so the merge starts `publish.yml`.
 Before it writes, `auto-merge-pr.yml` decides again from the PR as it is then.
