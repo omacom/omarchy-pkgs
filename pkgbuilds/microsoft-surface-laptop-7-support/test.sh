@@ -167,4 +167,69 @@ grep -qx 'ExecStart=/usr/lib/microsoft-surface-laptop-7-support/surface-laptop-7
 grep -qx 'ExecCondition=/usr/lib/microsoft-surface-laptop-7-support/surface-laptop-7-camera-guard --needed' "$unit" ||
   fail "the camera guard stands down once libcamera 0.8.0 is installed"
 
-echo "ok - Surface Laptop 7 battery reader, command, front camera relay and its guard"
+# USB and QMP PHY runtime PM udev rule.
+usb_rules="$package_dir/60-surface-laptop-7-usb-runtime-pm.rules"
+grep -q 'ATTR{\[dmi/id\]sys_vendor}!="Microsoft Corporation"' "$usb_rules" ||
+  fail "the USB runtime-PM rule is guarded on Microsoft Corporation"
+grep -q 'ATTR{\[dmi/id\]board_name}!="Microsoft Surface Laptop, 7th Edition"' "$usb_rules" ||
+  fail "the USB runtime-PM rule is guarded on Surface Laptop 7"
+grep -q 'DRIVER=="dwc3-qcom".*ATTR{power/control}="auto"' "$usb_rules" ||
+  fail "the USB runtime-PM rule enables runtime PM on dwc3-qcom"
+grep -q 'DRIVER=="xhci-hcd|qcom-qmp-combo-phy|qcom-qmp-usb-phy".*ATTR{power/control}="auto"' "$usb_rules" ||
+  fail "the USB runtime-PM rule enables runtime PM on xhci-hcd and QMP PHYs"
+
+# Superwhisper sleep helper and service.
+sw_helper="$package_dir/surface-laptop-7-superwhisper-sleep"
+bash -n "$sw_helper" || fail "the Superwhisper sleep helper has valid syntax"
+sw_unit="$package_dir/surface-laptop-7-superwhisper-sleep.service"
+for model in romulus13 romulus15; do
+  grep -qx "ConditionFirmware=|device-tree-compatible(microsoft,$model)" "$sw_unit" ||
+    fail "the Superwhisper sleep unit runs on the Surface Laptop 7 ($model)"
+done
+(( $(grep -c '^ConditionFirmware=' "$sw_unit") == 2 )) ||
+  fail "the Superwhisper sleep unit runs on no other machine"
+grep -qx 'Before=sleep.target' "$sw_unit" ||
+  fail "the Superwhisper sleep unit runs before sleep.target freezes user.slice"
+grep -qx 'StopWhenUnneeded=yes' "$sw_unit" ||
+  fail "the Superwhisper sleep unit stops after resume"
+
+mkdir -p "$scratch/sw/asound/card0/pcm3c/sub0"
+printf 'state: RUNNING\n' >"$scratch/sw/asound/card0/pcm3c/sub0/status"
+cat >"$scratch/sw/loginctl" <<'EOF_LOGIN'
+#!/bin/sh
+printf '1000 alice no active\n1001 bob no active\n'
+EOF_LOGIN
+cat >"$scratch/sw/systemctl" <<EOF_SYS
+#!/bin/bash
+printf '%s\n' "\$*" >>"$scratch/sw/calls"
+case "\$*" in
+  "--machine=alice@.host --user is-active --quiet superwhisper.service") exit 0 ;;
+  "--machine=bob@.host --user is-active --quiet superwhisper.service") exit 3 ;;
+  "--machine=alice@.host --user stop superwhisper.service")
+    printf 'closed\n' >"$scratch/sw/asound/card0/pcm3c/sub0/status"
+    exit 0 ;;
+  *) exit 0 ;;
+esac
+EOF_SYS
+chmod +x "$scratch/sw/loginctl" "$scratch/sw/systemctl"
+
+SL7_SW_STATE="$scratch/sw/users" SL7_SW_LOGINCTL="$scratch/sw/loginctl" \
+  SL7_SW_SYSTEMCTL="$scratch/sw/systemctl" SL7_SW_ASOUND="$scratch/sw/asound" \
+  SL7_SW_TICK=0 SL7_SW_MAX_WAIT=4 bash "$sw_helper" pre ||
+  fail "the Superwhisper sleep helper pre phase succeeds"
+[[ $(<"$scratch/sw/users") == 'alice' ]] ||
+  fail "only users with active superwhisper.service are recorded"
+grep -qx -- '--machine=alice@.host --user stop superwhisper.service' "$scratch/sw/calls" ||
+  fail "active superwhisper.service is stopped before sleep"
+! grep -q -- '--machine=bob@.host --user stop' "$scratch/sw/calls" ||
+  fail "inactive superwhisper.service is left alone"
+
+SL7_SW_STATE="$scratch/sw/users" SL7_SW_LOGINCTL="$scratch/sw/loginctl" \
+  SL7_SW_SYSTEMCTL="$scratch/sw/systemctl" SL7_SW_ASOUND="$scratch/sw/asound" \
+  bash "$sw_helper" post ||
+  fail "the Superwhisper sleep helper post phase succeeds"
+[[ ! -e $scratch/sw/users ]] || fail "the Superwhisper state file is cleared on post"
+grep -qx -- '--machine=alice@.host --user start superwhisper.service' "$scratch/sw/calls" ||
+  fail "stopped superwhisper.service is restarted on resume"
+
+echo "ok - Surface Laptop 7 battery reader, command, front camera relay, guard, USB PM and sleep helper"

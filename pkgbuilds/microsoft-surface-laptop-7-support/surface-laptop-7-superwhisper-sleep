@@ -1,0 +1,62 @@
+#!/bin/bash
+
+# Stop active user superwhisper.service instances before sleep.target (while
+# user.slice is still running) so WirePlumber can suspend the internal
+# microphone capture stream (node.slow-resume + session.keep-inputs-ready) and
+# let the Qualcomm ADSP and DDR enter sleep collapse, then restart them after
+# resume.
+
+set -euo pipefail
+
+state=${SL7_SW_STATE:-/run/microsoft-surface-laptop-7-support/superwhisper-sleep-users}
+loginctl_bin=${SL7_SW_LOGINCTL:-loginctl}
+systemctl_bin=${SL7_SW_SYSTEMCTL:-systemctl}
+asound_root=${SL7_SW_ASOUND:-/proc/asound}
+tick=${SL7_SW_TICK:-0.5}
+max_wait=${SL7_SW_MAX_WAIT:-16}
+
+capture_running() {
+  local status
+  for status in "$asound_root"/card*/pcm*c/sub*/status; do
+    [[ -r $status ]] || continue
+    grep -q "state: RUNNING" "$status" 2>/dev/null && return 0
+  done
+  return 1
+}
+
+case "${1:-}" in
+  pre)
+    rm -f -- "$state"
+    mkdir -p -- "$(dirname -- "$state")"
+    while read -r _ user _; do
+      [[ -n ${user:-} ]] || continue
+      if "$systemctl_bin" --machine="${user}@.host" --user is-active --quiet superwhisper.service 2>/dev/null; then
+        printf '%s\n' "$user" >>"$state"
+        "$systemctl_bin" --machine="${user}@.host" --user stop superwhisper.service || true
+      fi
+    done < <("$loginctl_bin" list-users --no-legend 2>/dev/null || true)
+
+    if [[ -s $state ]]; then
+      for ((i = 0; i < max_wait; i++)); do
+        capture_running || break
+        sleep "$tick"
+      done
+    fi
+    ;;
+  post)
+    if [[ -s $state ]]; then
+      mapfile -t users <"$state"
+      rm -f -- "$state"
+      for user in "${users[@]}"; do
+        [[ -n $user ]] || continue
+        "$systemctl_bin" --machine="${user}@.host" --user start superwhisper.service || true
+      done
+    else
+      rm -f -- "$state"
+    fi
+    ;;
+  *)
+    echo "usage: $0 pre|post" >&2
+    exit 2
+    ;;
+esac
