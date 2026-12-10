@@ -1,0 +1,177 @@
+# Maintainer: Ryan Hughes <ryan@omarchy.org>
+pkgname=omarchy-nvim
+pkgver=2026.9.21
+pkgrel=8
+pkgdesc="Pre-built LazyVim configuration with cached plugins"
+arch=('x86_64' 'aarch64')
+url="https://github.com/LazyVim/LazyVim"
+license=('MIT')
+depends=('neovim>=0.9.0' 'git')
+makedepends=('nodejs' 'npm' 'tree-sitter-cli')
+conflicts=('omarchy-lazyvim')
+options=('!debug' '!strip')
+_starter_commit=803bc181d7c0d6d5eeba9274d9be49b287294d99
+source=(
+  "lazyvim-starter-$_starter_commit.tar.gz::https://github.com/LazyVim/starter/archive/$_starter_commit.tar.gz"
+  'lazyvim.json'
+  'omarchy-nvim-setup'
+  'options.lua'
+  'remote_clipboard.lua'
+  'all-themes.lua'
+  'disable-news-alert.lua'
+  'lualine-transparent.lua'
+  'omarchy-theme-hotreload.lua'
+  'snacks-animated-scrolling-off.lua'
+  'transparency.lua'
+)
+sha256sums=(
+  'b580d0bdb1654342dcf9f24fa1d4584bb91046a06dc1b6c866cbd06719b9dc7a'
+  'e11b5459b4ab8c5dfd9f5fab67a5242ec9c475838fe777a7a9a2199b4b9e56f2'
+  '5f9dd390dc0ad5d42d9f3c857064ffb74f5ef27304e15395d0db09684f24630f'
+  '7c924d2eb9e707fba115ccc660082a8920901b25d28af338df0f9db14934dd25'
+  '749a7106b5a8092e2a29724d8fc6c663ad3510447d0174a16330ac7a9a93c1e7'
+  '5747b94480c3688ac5bdde70b9aa3e3a04491acf1b1f38ea756ee64cb9995ad0'
+  '5e27ebfe77359f9a42a478fb01671962801fbba6846cc72c19c7313ccd8333be'
+  'd59f78b55f99ced1423db44b84b97f855daa49e7ba8b9ce9a432aab73075bcb7'
+  'd4f74ba06eec038006daf7ac509ac4102270c634c6b5a80babce037503a8e2a1'
+  'e3dc59bf119a30f3e4a712c048902350dad188e4ebfd9a718820d3145e43d57a'
+  '2f4ab7aa4ddf3ee57a6ab9fdd4fd467659b0843703989a977f3735dc324418cc'
+)
+
+build() {
+  cd "$srcdir"
+
+  # Create isolated environment for building
+  export HOME="$srcdir/build-home"
+  export XDG_CONFIG_HOME="$HOME/.config"
+  export XDG_DATA_HOME="$HOME/.local/share"
+  export XDG_STATE_HOME="$HOME/.local/state"
+  export XDG_CACHE_HOME="$HOME/.cache"
+
+  mkdir -p "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"
+
+  # Setup LazyVim starter
+  cp -r "$srcdir/starter-$_starter_commit" "$XDG_CONFIG_HOME/nvim"
+  rm -rf "$XDG_CONFIG_HOME/nvim/.git"
+
+  # Copy our custom configs
+  install -Dm644 "$srcdir/options.lua" "$XDG_CONFIG_HOME/nvim/lua/config/options.lua"
+  install -Dm644 "$srcdir/remote_clipboard.lua" "$XDG_CONFIG_HOME/nvim/lua/config/remote_clipboard.lua"
+  install -Dm644 "$srcdir/all-themes.lua" "$XDG_CONFIG_HOME/nvim/lua/plugins/all-themes.lua"
+  install -Dm644 "$srcdir/disable-news-alert.lua" "$XDG_CONFIG_HOME/nvim/lua/plugins/disable-news-alert.lua"
+  install -Dm644 "$srcdir/lualine-transparent.lua" "$XDG_CONFIG_HOME/nvim/lua/plugins/lualine-transparent.lua"
+  install -Dm644 "$srcdir/omarchy-theme-hotreload.lua" "$XDG_CONFIG_HOME/nvim/lua/plugins/omarchy-theme-hotreload.lua"
+  install -Dm644 "$srcdir/snacks-animated-scrolling-off.lua" "$XDG_CONFIG_HOME/nvim/lua/plugins/snacks-animated-scrolling-off.lua"
+  install -Dm644 "$srcdir/transparency.lua" "$XDG_CONFIG_HOME/nvim/plugin/after/transparency.lua"
+  install -Dm644 "$srcdir/lazyvim.json" "$XDG_CONFIG_HOME/nvim/lazyvim.json"
+
+  echo "Installing LazyVim plugins..."
+  nvim --headless \
+    "+Lazy! sync" \
+    "+qa!" || true
+
+  echo "Slimming plugin repos..."
+  slim_lazy_repos "$XDG_DATA_HOME/nvim"
+}
+
+slim_lazy_repos() {
+  local data_dir="$1"
+  local dir
+
+  for dir in "$data_dir"/lazy/*/; do
+    [[ -d "$dir/.git" ]] || continue
+
+    # Exclude test suites via sparse-checkout rather than rm: the worktree
+    # stays clean, so the restore pass in package() does not resurrect them
+    # and future :Lazy checkouts keep honoring the exclusion. snacks.nvim
+    # alone ships 18 MB of tests.
+    git -C "$dir" sparse-checkout set --no-cone '/*' '!/test/' '!/tests/' '!/spec/'
+
+    # Cut history down to the checked-out tips: drop the refs that pin older
+    # objects, mark every remaining tip as a shallow boundary, then gc. This
+    # is half the package -- ~70 MB of .git across the plugins. `git fetch`
+    # into a shallow repo stays shallow and re-fetches tags, so :Lazy update
+    # still works.
+    #
+    # Keep refs/remotes/origin/HEAD. It pins no objects (it is a symref, and
+    # stays readable after its target ref is gone), but lazy.nvim resolves the
+    # default branch through it for plugins parked on a detached HEAD by a
+    # version pin -- lazy.nvim, LazyVim and blink.cmp. Without it, get_branch()
+    # returns nil and every lockfile write asserts, so :Lazy install/update/sync
+    # dies with E5113 on a fresh install.
+    git -C "$dir" for-each-ref --format='%(refname)' refs/remotes refs/tags |
+      while IFS= read -r ref; do
+        [[ $ref == refs/remotes/origin/HEAD ]] && continue
+        git -C "$dir" update-ref -d "$ref"
+      done
+    rm -f "$dir/.git/FETCH_HEAD" "$dir/.git/ORIG_HEAD"
+    {
+      git -C "$dir" rev-parse HEAD
+      git -C "$dir" for-each-ref --format='%(objectname)' refs/heads
+    } | sort -u >"$dir/.git/shallow"
+    git -C "$dir" reflog expire --expire=all --all
+
+    # lazy.nvim clones with --filter=blob:none, which marks the pack as a
+    # promisor pack that gc refuses to repack or prune. The repo is shallow
+    # at its tips now, so everything reachable exists locally: drop the
+    # promisor markers and the stale commit-graph, then gc for real. Future
+    # fetches simply run unfiltered.
+    git -C "$dir" config --unset-all remote.origin.promisor || true
+    git -C "$dir" config --unset-all remote.origin.partialclonefilter || true
+    rm -f "$dir/.git/objects/pack/"*.promisor "$dir/.git/objects/info/commit-graph"
+    rm -rf "$dir/.git/objects/info/commit-graphs"
+    git -C "$dir" -c gc.writeCommitGraph=false gc --prune=now --quiet
+  done
+}
+
+restore_lazy_worktrees() {
+  local data_dir="$1"
+  local dir
+
+  for dir in "$data_dir"/lazy/*/; do
+    [[ -d "$dir/.git" ]] || continue
+    git --git-dir="$dir/.git" --work-tree="$dir" restore .
+  done
+}
+
+package() {
+  cd "$srcdir"
+
+  install -dm755 "$pkgdir/usr/share/$pkgname"
+
+  cp -a "$XDG_CONFIG_HOME/nvim" "$pkgdir/usr/share/$pkgname/config"
+  cp -a "$XDG_DATA_HOME/nvim" "$pkgdir/usr/share/$pkgname/data"
+
+  # Remove everything from site/ directory but keep the directory to prevent error
+  rm -rf "$pkgdir/usr/share/$pkgname/data/site"/*
+  mkdir -p "$pkgdir/usr/share/$pkgname/data/site"
+
+  # Fix permissions to be readable by all users. X keeps the execute bit on
+  # files that already had it, like the Mason-installed shfmt binary.
+  chmod -R u=rwX,go=rX "$pkgdir/usr/share/$pkgname"
+
+  # Restore plugin worktree modes after the package-wide chmod so users seeded
+  # from /etc/skel do not need a first-login omarchy-nvim-setup cleanup pass.
+  restore_lazy_worktrees "$pkgdir/usr/share/$pkgname/data"
+
+  # Seed new users via /etc/skel. The installer installs omarchy-nvim before
+  # creating the first user, so this handles initial ISO installs and future
+  # users without an extra overwrite step.
+  install -dm755 "$pkgdir/etc/skel/.config" "$pkgdir/etc/skel/.local/share"
+  cp -a "$pkgdir/usr/share/$pkgname/config" "$pkgdir/etc/skel/.config/nvim"
+  cp -a "$pkgdir/usr/share/$pkgname/data" "$pkgdir/etc/skel/.local/share/nvim"
+  ln -snf "../../../../.local/state/omarchy/current/theme/neovim.lua" \
+    "$pkgdir/etc/skel/.config/nvim/lua/plugins/theme.lua"
+
+  # Ship the plugin cache once, now that /etc/skel has its copy. Keeping a
+  # second one under /usr/share made omarchy-nvim the largest package in an
+  # Omarchy install after noto-fonts-cjk — ~116 MiB installed, ~88 MB of it read
+  # off the ISO on every install. config/ stays: migrations read it from there.
+  rm -rf "$pkgdir/usr/share/$pkgname/data"
+
+  # Install setup/refresh commands to /usr/bin. setup fills missing pieces;
+  # refresh explicitly backs up and overwrites with the same /etc/skel defaults
+  # used for newly-created users.
+  install -Dm755 "$srcdir/omarchy-nvim-setup" "$pkgdir/usr/bin/omarchy-nvim-setup"
+  ln -s omarchy-nvim-setup "$pkgdir/usr/bin/omarchy-nvim-refresh"
+}

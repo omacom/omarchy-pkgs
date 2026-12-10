@@ -1,0 +1,294 @@
+_service_name="dell-xps-touchpad-haptics.service"
+_default_level="high"
+_env_path="/etc/dell-xps-touchpad-haptics.env"
+_legacy_env_path="/etc/omarchy-dell-haptic-touchpad.env"
+_legacy_override_dir="/etc/systemd/system/dell-xps-haptic-touchpad.service.d"
+_runuser_path="/usr/bin/runuser"
+_service_unit_dir="/usr/lib/systemd/system"
+_systemd_runtime_dir="/run/systemd/system"
+_udev_control_socket="/run/udev/control"
+
+_existing_home() {
+  local line value
+
+  [[ -f $_env_path ]] || return 0
+
+  while IFS= read -r line || [[ -n $line ]]; do
+    line=${line#${line%%[![:space:]]*}}
+    line=${line%${line##*[![:space:]]}}
+    [[ -z $line || ${line:0:1} == "#" || $line != *=* ]] && continue
+
+    if [[ ${line%%=*} == "DELL_XPS_TOUCHPAD_HAPTICS_HOME" ]]; then
+      value=${line#*=}
+      value=${value#${value%%[![:space:]]*}}
+      value=${value%${value##*[![:space:]]}}
+      printf '%s\n' "$value"
+      return 0
+    fi
+  done < "$_env_path"
+}
+
+_user_home() {
+  getent passwd "$1" | cut -d: -f6
+}
+
+_is_usable_user() {
+  local user=$1 home
+  [[ -n $user && $user != "root" ]] || return 1
+  home=$(_user_home "$user")
+  [[ -n $home && -d $home ]]
+}
+
+_home_has_passwd_owner() {
+  local home=$1 owner
+  [[ -n $home && -d $home ]] || return 1
+  owner=$(stat -Lc %U -- "$home" 2>/dev/null) || return 1
+  [[ $owner != "root" && $owner != "nobody" && $owner != "UNKNOWN" && $(_user_home "$owner") == "$home" ]]
+}
+
+_resolve_target_user() {
+  local candidate
+
+  for candidate in "${OMARCHY_HAPTIC_USER:-}" "${OMARCHY_INSTALL_USER:-}" "${SUDO_USER:-}"; do
+    if _is_usable_user "$candidate"; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+
+  if ! _in_chroot; then
+    if command -v logname >/dev/null 2>&1; then
+      candidate=$(logname 2>/dev/null || true)
+      if _is_usable_user "$candidate"; then
+        printf '%s\n' "$candidate"
+        return 0
+      fi
+    fi
+
+    if command -v loginctl >/dev/null 2>&1; then
+      for candidate in $(loginctl list-users --no-legend 2>/dev/null | awk '$2 != "root" && $4 == "active" { print $2 }'); do
+        if _is_usable_user "$candidate"; then
+          printf '%s\n' "$candidate"
+          return 0
+        fi
+      done
+    fi
+  fi
+
+  for candidate in $(getent passwd | awk -F: '$3 >= 1000 && $1 != "nobody" && $7 !~ /(nologin|false)$/ { print $1 }'); do
+    if _is_usable_user "$candidate"; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+}
+
+_debug_value() {
+  local line value
+
+  [[ -f $_env_path ]] || return 0
+
+  while IFS= read -r line || [[ -n $line ]]; do
+    line=${line#${line%%[![:space:]]*}}
+    line=${line%${line##*[![:space:]]}}
+    [[ -z $line || ${line:0:1} == "#" || $line != *=* ]] && continue
+
+    if [[ ${line%%=*} == "DELL_XPS_TOUCHPAD_HAPTICS_DEBUG" ]]; then
+      value=${line#*=}
+      value=${value#${value%%[![:space:]]*}}
+      value=${value%${value##*[![:space:]]}}
+      printf '%s\n' "$value"
+      return 0
+    fi
+  done < "$_env_path"
+}
+
+_write_env_file() {
+  local home=$1
+  local debug_value=$2
+  local tmpfile rc
+
+  tmpfile=$(mktemp "${_env_path}.XXXXXX") || return
+  rc=0
+  {
+    { [[ -z $home ]] || printf 'DELL_XPS_TOUCHPAD_HAPTICS_HOME=%s\n' "$home"; } &&
+      { [[ -z $debug_value ]] || printf 'DELL_XPS_TOUCHPAD_HAPTICS_DEBUG=%s\n' "$debug_value"; }
+  } >"$tmpfile" && chmod 644 "$tmpfile" && mv -fT -- "$tmpfile" "$_env_path" || rc=$?
+  if (( rc != 0 )); then
+    rm -f -- "$tmpfile"
+  fi
+  return "$rc"
+}
+
+_in_chroot() {
+  command -v systemd-detect-virt >/dev/null 2>&1 && systemd-detect-virt -r >/dev/null 2>&1
+}
+
+_systemd_runtime_available() {
+  ! _in_chroot && [[ -d $_systemd_runtime_dir ]]
+}
+
+_udev_runtime_available() {
+  ! _in_chroot && [[ -S $_udev_control_socket ]]
+}
+
+_service_unit_present() {
+  [[ -f $_service_unit_dir/$_service_name ]]
+}
+
+_reload_runtime_state() {
+  if _systemd_runtime_available && ! systemctl daemon-reload; then
+    echo ":: Failed to reload the systemd manager for ${_service_name}." >&2
+    return 1
+  fi
+
+  if _udev_runtime_available && ! udevadm control --reload-rules; then
+    echo ":: Failed to reload udev rules for ${_service_name}." >&2
+    return 1
+  fi
+}
+
+_ensure_user_config() {
+  local user=$1
+  local home=$2
+  local config_dir="$home/.config/omarchy"
+  local config_path="$config_dir/dell-haptic.conf"
+
+  if [[ ! -f $config_path ]] && ! "$_runuser_path" --user "$user" -- \
+    /usr/bin/env HOME="$home" USER="$user" LOGNAME="$user" \
+    /usr/bin/dell-xps-touchpad-haptics set "$_default_level"; then
+    echo ":: Failed to create ${config_path} for user '$user'." >&2
+    return 1
+  fi
+
+  return 0
+}
+
+_reset_trackpad() {
+  if ! _systemd_runtime_available; then
+    return 0
+  fi
+
+  if command -v omarchy-restart-trackpad >/dev/null 2>&1; then
+    omarchy-restart-trackpad 2>/dev/null || true
+  fi
+}
+
+_cleanup_legacy_state() {
+  rm -f "$_legacy_env_path" "$_legacy_override_dir/override.conf"
+  rmdir "$_legacy_override_dir" 2>/dev/null || true
+}
+
+_enable_service() {
+  if ! systemctl enable "$_service_name" >/dev/null; then
+    echo ":: Failed to enable ${_service_name}." >&2
+    return 1
+  fi
+}
+
+_start_service_if_possible() {
+  if ! _systemd_runtime_available; then
+    echo ":: ${_service_name} enabled; it will start on next boot."
+    return 0
+  fi
+
+  if ! systemctl restart "$_service_name" >/dev/null; then
+    echo ":: Failed to start ${_service_name}." >&2
+    return 1
+  fi
+}
+
+_configure_package() {
+  local user=""
+  local home=""
+  local debug_value
+  local config_path=""
+
+  _cleanup_legacy_state
+
+  if ! _service_unit_present; then
+    echo ":: Required unit file for ${_service_name} was not installed." >&2
+    return 1
+  fi
+
+  if ! _reload_runtime_state; then
+    return 1
+  fi
+
+  user=$(_resolve_target_user)
+  if [[ -n $user ]]; then
+    home=$(_user_home "$user")
+  fi
+
+  if [[ -z $home ]]; then
+    home=$(_existing_home)
+    if [[ -n $home ]] && ! _home_has_passwd_owner "$home"; then
+      home=""
+    fi
+  fi
+
+  debug_value=$(_debug_value)
+
+  if [[ -n $home && -d $home ]]; then
+    if ! _write_env_file "$home" "$debug_value"; then
+      echo ":: Failed to write ${_env_path}." >&2
+      return 1
+    fi
+
+    if [[ -n $user ]]; then
+      if ! _ensure_user_config "$user" "$home"; then
+        return 1
+      fi
+    else
+      config_path="$home/.config/omarchy/dell-haptic.conf"
+      if [[ ! -f $config_path ]]; then
+        echo ":: Deferring ${config_path} setup because no desktop user could be identified." >&2
+      fi
+    fi
+  else
+    if [[ -f $_env_path ]]; then
+      if [[ -n $debug_value ]]; then
+        if ! _write_env_file "" "$debug_value"; then
+          echo ":: Failed to write ${_env_path}." >&2
+          return 1
+        fi
+      elif ! rm -f -- "$_env_path"; then
+        echo ":: Failed to remove ${_env_path}." >&2
+        return 1
+      fi
+    fi
+    echo ":: No desktop user found yet; ${_service_name} will use default intensity until a user config is created." >&2
+  fi
+
+  if ! _enable_service; then
+    return 1
+  fi
+
+  _reset_trackpad
+
+  if ! _start_service_if_possible; then
+    return 1
+  fi
+
+  return 0
+}
+
+post_install() {
+  _configure_package
+}
+
+post_upgrade() {
+  _configure_package
+}
+
+pre_remove() {
+  systemctl disable "$_service_name" 2>/dev/null || true
+  if _systemd_runtime_available; then
+    systemctl stop "$_service_name" 2>/dev/null || true
+  fi
+}
+
+post_remove() {
+  rm -f "$_env_path"
+  _reload_runtime_state || true
+}
