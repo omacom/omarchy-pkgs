@@ -526,6 +526,8 @@ class ShadowReleaseTests(unittest.TestCase):
         sreb_build = next(s for s in sreb["steps"] if s.get("id") == "build")
         self.assertEqual(sreb_build["env"].get("OMARCHY_FORCE_BUILD"), "true")
         self.assertNotIn("OMARCHY_PUBLISHED_REPO_URL", sreb_build["env"])
+        self.assertNotIn("SHADOW_REBUILD_JSON", sreb_build["env"])
+        self.assertIn('if [[ "$PACKAGE" == "omarchy" ]]; then', sreb_build["run"])
         list_step = next(s for s in jobs["changes"]["steps"] if s.get("id") == "list")
         self.assertIn("bin/shadow-release missing", list_step["run"])
 
@@ -953,6 +955,8 @@ class ShadowReleaseTests(unittest.TestCase):
             "pkgname=a\npkgver=1.0\npkgrel=1\npackage() {\n  read -r pkgver\n}\n",
             "pkgname=a\npkgver=1.0\npkgrel=1\npackage() {\n  read -d '' pkgver\n}\n",
             "pkgname=a\npkgver=1.0\npkgrel=1\npackage() {\n  read -n 1 pkgver\n}\n",
+            "pkgname=a\npkgver=1.0\npkgrel=1\nprepare() {\n  read -r -d ';' pkgver <<< '2.0;'\n}\n",
+            "pkgname=a\npkgver=1.0\npkgrel=1\nprepare() {\n  read -r -d '|' pkgver <<< '2.0|'\n}\n",
             "pkgname=a\npkgver=1.0\npkgrel=1\npackage() {\n  echo \" # \"; pkgrel=2\n}\n",
             "pkgname=a\npkgver=1.0\npkgrel=1\npackage() {\n  local a=\"foo # bar\" pkgrel=2\n}\n",
         ):
