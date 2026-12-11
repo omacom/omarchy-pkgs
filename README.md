@@ -290,7 +290,7 @@ where they are behind. Naming a fast-ring package here repairs a channel that
 never got it, such as one that joined the fast ring after its last build.
 
 EFI-signed packages (`linux-omarchy` on `x86_64`, `linux-omarchy-efi-signed` on
-`aarch64`, and `systemd-boot-omarchy-signed`) refuse `workflow_dispatch`: they
+`aarch64`, `systemd-boot-omarchy-signed`, and `fwupd-efi-omarchy-signed`) refuse `workflow_dispatch`: they
 are signed automatically during a merged `push` run in `sign-efi`. To recover a failed EFI
 publish, rerun the merged push (`gh run rerun <run-id> --failed`), or bump
 `pkgrel` in an approved PR if the PR build artifact expired.
@@ -616,7 +616,7 @@ under `tests/`, and the lines of `release/owners.json` that
 `bin/release-owners` writes. Anything from a human author, or anything touching
 workflows, `test.yml` included, scripts, build tooling, an existing test, or an
 EFI-signed recipe (`linux-omarchy`, `linux-omarchy-efi-signed`,
-`systemd-boot-omarchy-signed`) needs a maintainer to merge it (EFI recipes also
+`systemd-boot-omarchy-signed`, `fwupd-efi-omarchy-signed`) needs a maintainer to merge it (EFI recipes also
 require a non-author maintainer approval before signing). The
 omarchy-pkgs-merge GitHub App arms it, so the merge starts `publish.yml`.
 Before it writes, `auto-merge-pr.yml` decides again from the PR as it is then.
