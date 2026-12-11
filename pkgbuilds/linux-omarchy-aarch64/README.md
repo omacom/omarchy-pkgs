@@ -8,6 +8,8 @@ The `pkgrel` counts N1x revisions of this package and starts again at 1 when the
 
 [`UPGRADING-7.3.md`](UPGRADING-7.3.md) has notes for the move to 7.3: what each N1x patch needs there, what upstream already has, and how to verify the result.
 
+`7.3.8-8` carries the WCN7850 Wi-Fi 7 multi-link fixes (`3075`–`3087`). The patches are local backports of Linux submission drafts. Check for upstream equivalents when updating the kernel.
+
 ## GB10 desktops
 
 `1099` leaves the firmware DVFSRC flag unchanged on the NVIDIA DGX Spark.
@@ -836,3 +838,16 @@ Brings up 4-ring TRRS wired headset microphone detection and clean capture on Qu
 - `3072`: adds `"qcom,glymur-lpass-tx-macro"` match data (`has_adpt = true`) to `sound/soc/codecs/lpass-tx-macro.c`, extends the TX macro regmap to `0x0B80` for `has_adpt` devices only, and clears `BIT(0)` of `CDC_TXn_TX_ADPT_CTL(decimator)` in `tx_macro_enable_dec()` `PRE_PMU`. On Glymur/Kalambo/Mahua (Bolero v4.0+ TX macro), ADPT defaults to enabled (`0x51`) out of reset and injects a `-49 dBFS` broadband white-noise floor into headset mic capture.
 
 Tested on an HP OmniBook X 14-kr1xxx (`103C_5335M8`, `hp,omnibook-x14-kr1xxx`) with `snd-soc-wcd9378` and `snd-soc-lpass-tx-macro` built as modules on `7.3.6-38-omarchy` (4-ring TRRS headsets assert both `Headphone Jack` and `Mic Jack` and record cleanly at `-34 dB` against a `-12 dB` test tone with `TX_DEC0/1 Volume 102`, while 3-ring TRS headphones assert `Headphone Jack` only with correct stereo playback), and on an ASUS Zenbook A14 UX3407NA (`asus,zenbook-a14-ux3407na`) on `7.3.8-1-omarchy` (both 4-ring TRRS headset and 3-ring TRS headphones pass with stock `TX_DEC0/1 Volume 84`, with no regression on internal speakers or DMICs).
+
+### Wi-Fi 7 multi-link operation on WCN7850 (`3075`–`3087`)
+
+- `3075`–`3078` fix the station statistics cfg80211 reports to userspace. The most recently active link with a TX rate can differ from the one with an RX rate. Preserve 64-bit byte counters, select signals from links with samples, and set the correct inactivity and BSS attribute bits.
+- `3079`–`3082` keep peer deletion waiters registered until all links finish, cache reported TX power per link, and use the relevant link for beacon recovery and transmit rate fallback.
+- `3083`–`3085` avoid waiting twice on a shared radio in one flush, count pending TX before publishing the descriptor to the device, and reject invalid RX MCS values before updating rate fields.
+- `3086`–`3087` use the correct band index for regulatory updates and the link's band for multicast rate selection.
+
+Compared wireless modules on a Surface Pro 12th Edition LCD running a 7.3.8 test kernel with WCN7850 hw2.0, firmware `0x1103006c` and a Zyxel EE5301-00 using WPA3 on 2.4 and 5 GHz. The 7.4-rc5 cfg80211 changes restored a missing RX rate during a four-stream download. The ath-next baseline logged a missing peer on disconnect and reported 5 dBm on both links during upload. The patched run had no peer warning and reported 5 and 17 dBm. These readings come from `iw`. Actual RF output was not measured.
+
+The short comparisons did not reproduce the intermittent TX stall. An earlier combined 7.3.8 test build logged two flush timeouts with one packet pending on disconnect. The full `7.3.8-8` package still needs hardware testing.
+
+The 7.3.8 backports preserve the existing vdev restart guard in `2003` and the Surface device tree rfkill handling in `2126`. They exclude the experimental RX peer lookup, airtime aggregation and power-save changes. No network profile changes are required.
