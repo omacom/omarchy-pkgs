@@ -16,6 +16,7 @@ The DSP firmware comes from the `microsoft-surface-laptop-8-firmware` dependency
 - **Sleep**: s2idle, which reaches the SoC's low-power states, instead of the firmware's PSCI suspend, which returns at once; and a udev rule that lets idle USB controllers and PHYs runtime suspend, without which the SoC never collapses CX in s2idle.
 - **USB-A wakeup**: a udev rule that turns off wakeup on the USB-A port's controller (`a400000.usb`). While the system sleeps, `dwc3-qcom` arms a wake interrupt for any device on a port of a controller that may wake the system, even when that device has wakeup turned off, and a wireless receiver there woke the laptop from s2idle every 5 minutes; on one morning the laptop woke 134 times in 1 h 40 min with it plugged in. With the rule, a device on the USB-A port cannot wake the laptop, and the controller is shut down for sleep, so devices on the port are reset when the laptop wakes. The lid, the power button and the USB-C controllers are not changed. To get USB-A wake back, mask the rule with `ln -s /dev/null /etc/udev/rules.d/60-surface-laptop8-usb-wakeup.rules` and reboot.
 - **Touchpad**: a libinput quirk for the 13.8-inch model's ELAN 3370, which reports force rather than contact size, so light touches register. Windows names the 15-inch model's touchpad only by its ACPI ID and ELAN's vendor ID, so the quirk does not match it until its product ID is known.
+- **Front camera**: the plumbing for Omarchy's userland camera relay, as for the ASUS Zenbook A14 (UX3407NA). A `v4l2loopback` device, "Front Camera" at `/dev/video50`, loaded at boot, which the relay fills from libcamera while an app has it open; a udev rule that gives the desktop user the system DMA heap the software ISP's buffers come from; and a WirePlumber rule that hides the raw OV02C10 and the camera subsystem's nodes, so camera pickers list only the relayed camera. The colour tuning comes from the `microsoft-surface-laptop-8-camera-tuning` dependency, built from Microsoft's Windows tuning for this camera. The 15-inch model's device tree carries the same camera node, and Windows uses the same tuning on it; the relay has been checked on the 13.8-inch model only.
 - **Wi-Fi and Bluetooth addresses**: come from the `microsoft-surface-snapdragon-addresses` dependency.
 
 ## Not covered
@@ -30,6 +31,7 @@ The DSP firmware comes from the `microsoft-surface-laptop-8-firmware` dependency
 - Hardware-ID file: drop once systemd ships one for this model.
 - Touchpad quirk: drop once libinput ships it.
 - USB4 router firmware tool: drop once Qualcomm publishes the router firmware in linux-firmware.
+- Camera plumbing: drop once libcamera-aware apps no longer need a V4L2 webcam, or Omarchy relays cameras another way.
 - USB-A wakeup rule: drop once a device left idle in the USB-A port no longer wakes the laptop on its own with the controller's wakeup on.
 
 ## Licences
