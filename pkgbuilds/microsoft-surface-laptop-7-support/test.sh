@@ -192,9 +192,16 @@ grep -qx 'Before=sleep.target' "$sw_unit" ||
   fail "the Superwhisper sleep unit runs before sleep.target freezes user.slice"
 grep -qx 'StopWhenUnneeded=yes' "$sw_unit" ||
   fail "the Superwhisper sleep unit stops after resume"
+grep -qx 'ExecStopPost=/usr/lib/microsoft-surface-laptop-7-support/surface-laptop-7-superwhisper-sleep post' "$sw_unit" ||
+  fail "the Superwhisper sleep unit uses ExecStopPost so recovery runs even after a timed-out start"
+grep -qx 'TimeoutStartSec=60' "$sw_unit" ||
+  fail "the Superwhisper sleep unit gives enough headroom for stopping Superwhisper and waiting for capture close"
 
-mkdir -p "$scratch/sw/asound/card0/pcm3c/sub0"
+mkdir -p "$scratch/sw/asound/card0/pcm3c/sub0" "$scratch/sw/asound/card1/pcm0c/sub0"
+printf 'X1E80100Romulus\n' >"$scratch/sw/asound/card0/id"
 printf 'state: RUNNING\n' >"$scratch/sw/asound/card0/pcm3c/sub0/status"
+printf 'USBMic\n' >"$scratch/sw/asound/card1/id"
+printf 'state: RUNNING\n' >"$scratch/sw/asound/card1/pcm0c/sub0/status"
 cat >"$scratch/sw/loginctl" <<'EOF_LOGIN'
 #!/bin/sh
 printf '1000 alice no active\n1001 bob no active\n'
@@ -213,12 +220,21 @@ esac
 EOF_SYS
 chmod +x "$scratch/sw/loginctl" "$scratch/sw/systemctl"
 
+# Pre-seed an existing user from an interrupted prior pre run; it must be preserved.
+printf 'carol\n' >"$scratch/sw/users"
+
+# With an unrelated USB mic still RUNNING on card1, a long tick would hang if
+# capture_running didn't scope to the internal X1E80100 card.
 SL7_SW_STATE="$scratch/sw/users" SL7_SW_LOGINCTL="$scratch/sw/loginctl" \
   SL7_SW_SYSTEMCTL="$scratch/sw/systemctl" SL7_SW_ASOUND="$scratch/sw/asound" \
-  SL7_SW_TICK=0 SL7_SW_MAX_WAIT=4 bash "$sw_helper" pre ||
-  fail "the Superwhisper sleep helper pre phase succeeds"
-[[ $(<"$scratch/sw/users") == 'alice' ]] ||
-  fail "only users with active superwhisper.service are recorded"
+  SL7_SW_TICK=5 SL7_SW_MAX_WAIT=2 bash "$sw_helper" pre ||
+  fail "the Superwhisper sleep helper pre phase succeeds without waiting on unrelated USB mics"
+grep -qx 'alice' "$scratch/sw/users" ||
+  fail "active superwhisper.service user is recorded"
+grep -qx 'carol' "$scratch/sw/users" ||
+  fail "previously recorded user from an interrupted pre run is preserved"
+! grep -qx 'bob' "$scratch/sw/users" ||
+  fail "inactive superwhisper.service user is not recorded"
 grep -qx -- '--machine=alice@.host --user stop superwhisper.service' "$scratch/sw/calls" ||
   fail "active superwhisper.service is stopped before sleep"
 ! grep -q -- '--machine=bob@.host --user stop' "$scratch/sw/calls" ||
@@ -231,5 +247,7 @@ SL7_SW_STATE="$scratch/sw/users" SL7_SW_LOGINCTL="$scratch/sw/loginctl" \
 [[ ! -e $scratch/sw/users ]] || fail "the Superwhisper state file is cleared on post"
 grep -qx -- '--machine=alice@.host --user start superwhisper.service' "$scratch/sw/calls" ||
   fail "stopped superwhisper.service is restarted on resume"
+grep -qx -- '--machine=carol@.host --user start superwhisper.service' "$scratch/sw/calls" ||
+  fail "preserved user from prior interrupted pre run is also restarted on resume"
 
 echo "ok - Surface Laptop 7 battery reader, command, front camera relay, guard, USB PM and sleep helper"
