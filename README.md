@@ -810,9 +810,11 @@ docs/                          Reference
 
 Secrets: the `publish` environment (usable from `master` only) holds the
 signing key and bucket credentials: `GPG_PRIVATE_KEY`, `GPG_PASSPHRASE`,
-`R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_ENDPOINT`. Its variable
-`OMARCHY_PUBLISH_PREFIX` redirects every bucket write to a scratch prefix
-in the bucket for a proof run; it must be empty for live publishing.
+`R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_ENDPOINT`. To perform a
+proof publish, manually dispatch `publish.yml` and select its `proof_run`
+checkbox; the run then writes under the `ci-proof/` scratch prefix. An
+ordinary manual dispatch and every push to `master` publish to the live
+channel paths.
 The `bot-sync` environment (usable from `master` only) holds
 `PKGS_SYNC_APP_KEY`, the omarchy-pkgs-sync App's private key, and
 `bot-merge` holds `PKGS_MERGE_APP_KEY`, the omarchy-pkgs-merge App's. The
