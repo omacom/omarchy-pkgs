@@ -537,6 +537,21 @@ package() { :; }
                 url = f'https://files.pythonhosted.org/{path}'
                 self.assertEqual(recipe[f'sha256sums_{arch}'], [w.hash_file(self.fake_file(url), 'sha256')])
 
+        original = self.recipe.read_bytes()
+        missing_arm_wheel = {
+            'info': {'version': '2.1'},
+            'releases': {'2.1': [{
+                'filename': 'mistral_vibe-2.1-cp312-abi3-manylinux_2_28_x86_64.whl',
+                'url': 'https://files.pythonhosted.org/packages/new/x86.whl',
+                'upload_time_iso_8601': '2026-01-02T00:00:00Z',
+            }]},
+        }
+        with patch.object(self.fetch, 'json', return_value=missing_arm_wheel):
+            with self.assertRaisesRegex(ValueError, 'exactly one unyanked .*aarch64'):
+                w.sync(self.package, self.fetch)
+        self.assertEqual(self.recipe.read_bytes(), original)
+        self.assertFalse(self.recipe.with_name('PKGBUILD.sync-upstream').exists())
+
     def build_deb(self, name, files):
         """A real .deb (ar: debian-binary, control.tar.xz, data.tar.zst)."""
         work = self.root / f"deb-{name}"
