@@ -1098,5 +1098,152 @@ class WorldSimTests(unittest.TestCase):
         self.assertIn("--audit", aud_text)
         self.assertIn("BASECAMP_CHATBOT_URL", aud_text)
 
+    def test_28_allow_pending_rebuilds_diamond_chain(self) -> None:
+        """Diamond rebuild_on chain (A -> B -> C where C rebuild_on [A, B]): advancing B after A on edge must not deadlock on C's pre-existing A drift."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            meta = root / "pkgbuilds"
+            pool = root / "pkgs"
+            before, after = root / "before", root / "after"
+            make_metadata(meta, "linux-omarchy-aarch64", {"source": "local"})
+            make_metadata(meta, "linux-omarchy-dtbs", {"source": "local", "rebuild_on": ["linux-omarchy-aarch64"]})
+            make_metadata(meta, "linux-omarchy-efi-signed", {"source": "local", "rebuild_on": ["linux-omarchy-aarch64", "linux-omarchy-dtbs"]})
+
+            # linux-omarchy already advanced 7.3.6-52 -> 7.3.8-1 on edge; now PR advances linux-omarchy-dtbs 7.3-149 -> 7.3-150
+            # while linux-omarchy-efi-signed 7.3-20 waits for dtbs 7.3-150 before sync-rebuilds bumps it.
+            make_pkg_archive(
+                pool / "linux-omarchy-dtbs-7.3-149-aarch64.pkg.tar.zst",
+                "linux-omarchy-dtbs", "7.3-149", arch="aarch64",
+                installed={"linux-omarchy": "7.3.6-52"},
+            )
+            make_pkg_archive(
+                pool / "linux-omarchy-dtbs-7.3-150-aarch64.pkg.tar.zst",
+                "linux-omarchy-dtbs", "7.3-150", arch="aarch64",
+                installed={"linux-omarchy": "7.3.8-1"},
+            )
+            make_pkg_archive(
+                pool / "linux-omarchy-efi-signed-7.3-20-aarch64.pkg.tar.zst",
+                "linux-omarchy-efi-signed", "7.3-20", arch="aarch64",
+                installed={"linux-omarchy": "7.3.6-52", "linux-omarchy-dtbs": "7.3-149"},
+            )
+            make_pkg_archive(
+                pool / "linux-omarchy-efi-signed-7.3-21-aarch64.pkg.tar.zst",
+                "linux-omarchy-efi-signed", "7.3-21", arch="aarch64",
+                installed={"linux-omarchy": "7.3.6-52", "linux-omarchy-dtbs": "7.3-150"},
+            )
+
+            arm_core = [{"name": "glibc", "version": "2.43-1", "arch": "aarch64"}]
+            for d in (before, after):
+                make_repo_db(d / "core.db", arm_core)
+                make_repo_db(d / "extra.db", [])
+                make_repo_db(d / "alarm.db", [])
+
+            make_repo_db(before / "omarchy.db", [
+                {"name": "linux-omarchy", "base": "linux-omarchy-aarch64", "version": "7.3.8-1", "arch": "aarch64"},
+                {"name": "linux-omarchy-dtbs", "base": "linux-omarchy-dtbs", "version": "7.3-149", "arch": "aarch64", "depends": ["linux-omarchy>=7.3.6-52"]},
+                {"name": "linux-omarchy-efi-signed", "base": "linux-omarchy-efi-signed", "version": "7.3-20", "arch": "aarch64", "depends": ["linux-omarchy", "linux-omarchy-dtbs"]},
+            ])
+            make_repo_db(after / "omarchy.db", [
+                {"name": "linux-omarchy", "base": "linux-omarchy-aarch64", "version": "7.3.8-1", "arch": "aarch64"},
+                {"name": "linux-omarchy-dtbs", "base": "linux-omarchy-dtbs", "version": "7.3-150", "arch": "aarch64", "depends": ["linux-omarchy>=7.3.8-1"]},
+                {"name": "linux-omarchy-efi-signed", "base": "linux-omarchy-efi-signed", "version": "7.3-20", "arch": "aarch64", "depends": ["linux-omarchy", "linux-omarchy-dtbs"]},
+            ])
+
+            # Edge (--allow-pending-rebuilds): PASS with both efi-signed mismatches deferred.
+            rc_edge, res_edge, err_edge = run_sim(
+                "--arch", "aarch64", "--before-dir", str(before), "--after-dir", str(after),
+                "--pkgbuilds-dir", str(meta), "--pkg-dir", str(pool),
+                "--skip-files", "--allow-pending-rebuilds",
+            )
+            self.assertEqual(rc_edge, 0, f"diamond rebuild_on on edge must PASS: rc={rc_edge} err={err_edge} res={res_edge}")
+            edge_deferred_keys = {f["key"] for f in res_edge.get("pending_rebuilds", [])}
+            self.assertEqual(
+                edge_deferred_keys,
+                {
+                    "rebuild-abi:linux-omarchy-efi-signed:linux-omarchy:7.3.6-52->7.3.8-1",
+                    "rebuild-abi:linux-omarchy-efi-signed:linux-omarchy-dtbs:7.3-149->7.3-150",
+                },
+                f"expected both efi-signed triggers deferred: {res_edge}",
+            )
+
+            # Promotion (no --allow-pending-rebuilds): MUST FAIL.
+            rc_strict, res_strict, err_strict = run_sim(
+                "--arch", "aarch64", "--before-dir", str(before), "--after-dir", str(after),
+                "--pkgbuilds-dir", str(meta), "--pkg-dir", str(pool),
+                "--skip-files",
+            )
+            self.assertEqual(rc_strict, 1, f"strict differential must FAIL on un-rebuilt efi-signed: rc={rc_strict} err={err_strict} res={res_strict}")
+            strict_keys = {f["key"] for f in res_strict.get("failures", [])}
+            self.assertIn("rebuild-abi:linux-omarchy-efi-signed:linux-omarchy:7.3.6-52->7.3.8-1", strict_keys, f"expected linux-omarchy ABI failure: {res_strict['failures']}")
+            self.assertIn("rebuild-abi:linux-omarchy-efi-signed:linux-omarchy-dtbs:7.3-149->7.3-150", strict_keys, f"expected linux-omarchy-dtbs ABI failure: {res_strict['failures']}")
+
+            # If efi-signed itself changes without fixing linux-omarchy ABI, edge MUST STILL FAIL.
+            after_rebuilt_bad = root / "after_rebuilt_bad"
+            make_repo_db(after_rebuilt_bad / "core.db", arm_core)
+            make_repo_db(after_rebuilt_bad / "extra.db", [])
+            make_repo_db(after_rebuilt_bad / "alarm.db", [])
+            make_repo_db(after_rebuilt_bad / "omarchy.db", [
+                {"name": "linux-omarchy", "base": "linux-omarchy-aarch64", "version": "7.3.8-1", "arch": "aarch64"},
+                {"name": "linux-omarchy-dtbs", "base": "linux-omarchy-dtbs", "version": "7.3-150", "arch": "aarch64", "depends": ["linux-omarchy>=7.3.8-1"]},
+                {"name": "linux-omarchy-efi-signed", "base": "linux-omarchy-efi-signed", "version": "7.3-21", "arch": "aarch64", "depends": ["linux-omarchy", "linux-omarchy-dtbs"]},
+            ])
+            rc_bad, res_bad, err_bad = run_sim(
+                "--arch", "aarch64", "--before-dir", str(before), "--after-dir", str(after_rebuilt_bad),
+                "--pkgbuilds-dir", str(meta), "--pkg-dir", str(pool),
+                "--skip-files", "--allow-pending-rebuilds",
+            )
+            self.assertEqual(rc_bad, 1, f"rebuilt efi-signed with stale linux-omarchy ABI must FAIL: rc={rc_bad} err={err_bad} res={res_bad}")
+            bad_keys = {f["key"] for f in res_bad.get("failures", [])}
+            self.assertEqual(
+                bad_keys,
+                {"rebuild-abi:linux-omarchy-efi-signed:linux-omarchy:7.3.6-52->7.3.8-1"},
+                f"expected rebuilt efi-signed stale linux-omarchy ABI failure: {res_bad['failures']}",
+            )
+
+            # Diamond alpm-install case: C depends on exact A=1.0-1 and B=1.0-1; A already at 2.0-1 in before, PR moves B 1.0-1 -> 2.0-1.
+            make_metadata(meta, "dep-a", {"source": "local"})
+            make_metadata(meta, "dep-b", {"source": "local", "rebuild_on": ["dep-a"]})
+            make_metadata(meta, "leaf-c", {"source": "local", "rebuild_on": ["dep-a", "dep-b"]})
+            b_alpm, a_alpm, a_alpm_bad = root / "b_alpm", root / "a_alpm", root / "a_alpm_bad"
+            for d in (b_alpm, a_alpm, a_alpm_bad):
+                make_repo_db(d / "core.db", self._base_core())
+                make_repo_db(d / "extra.db", [])
+                make_repo_db(d / "multilib.db", [])
+            make_repo_db(b_alpm / "omarchy.db", [
+                {"name": "dep-a", "version": "2.0-1"},
+                {"name": "dep-b", "version": "1.0-1", "depends": ["dep-a"]},
+                {"name": "leaf-c", "version": "1.0-1", "depends": ["dep-a=1.0-1", "dep-b=1.0-1"]},
+            ])
+            make_repo_db(a_alpm / "omarchy.db", [
+                {"name": "dep-a", "version": "2.0-1"},
+                {"name": "dep-b", "version": "2.0-1", "depends": ["dep-a"]},
+                {"name": "leaf-c", "version": "1.0-1", "depends": ["dep-a=1.0-1", "dep-b=1.0-1"]},
+            ])
+            rc_alpm, res_alpm, err_alpm = run_sim(
+                "--arch", "x86_64", "--before-dir", str(b_alpm), "--after-dir", str(a_alpm),
+                "--pkgbuilds-dir", str(meta), "--skip-files", "--skip-rebuild-abi", "--allow-pending-rebuilds",
+            )
+            self.assertEqual(rc_alpm, 0, f"diamond alpm-install with declared triggers must PASS on edge: rc={rc_alpm} err={err_alpm} res={res_alpm}")
+            self.assertTrue(
+                any(f["gate"] == "alpm-install" and f["package"] == "leaf-c" for f in res_alpm.get("pending_rebuilds", [])),
+                f"expected leaf-c alpm-install deferred: {res_alpm}",
+            )
+
+            # Adding an undeclared missing dep to leaf-c must NOT be deferred.
+            make_repo_db(a_alpm_bad / "omarchy.db", [
+                {"name": "dep-a", "version": "2.0-1"},
+                {"name": "dep-b", "version": "2.0-1", "depends": ["dep-a"]},
+                {"name": "leaf-c", "version": "1.0-1", "depends": ["dep-a=1.0-1", "dep-b=1.0-1", "undeclared-missing"]},
+            ])
+            rc_alpm_bad, res_alpm_bad, err_alpm_bad = run_sim(
+                "--arch", "x86_64", "--before-dir", str(b_alpm), "--after-dir", str(a_alpm_bad),
+                "--pkgbuilds-dir", str(meta), "--skip-files", "--skip-rebuild-abi", "--allow-pending-rebuilds",
+            )
+            self.assertEqual(rc_alpm_bad, 1, f"undeclared missing dep on diamond leaf must FAIL: rc={rc_alpm_bad} err={err_alpm_bad} res={res_alpm_bad}")
+            self.assertTrue(
+                any(f["gate"] == "alpm-install" and f["package"] == "leaf-c" and "undeclared-missing" in f["detail"] for f in res_alpm_bad.get("failures", [])),
+                f"expected leaf-c undeclared-missing failure: {res_alpm_bad['failures']}",
+            )
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

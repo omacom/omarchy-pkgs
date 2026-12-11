@@ -8,7 +8,7 @@ TEST_ROOT=$(mktemp -d)
 trap 'rm -rf "$TEST_ROOT"' EXIT
 mkdir -p "$TEST_ROOT/pkgbuilds"
 cp -r "$BUILD_ROOT/helpers" "$BUILD_ROOT/build" "$TEST_ROOT/"
-unset OMARCHY_RC_PINS OMARCHY_DEFER_RUNTIME_DEPS
+unset OMARCHY_RC_PINS OMARCHY_DEFER_RUNTIME_DEPS OMARCHY_FORCE_BUILD
 
 fixture() {
   local name=$1 version=$2 release=$3
@@ -1015,3 +1015,58 @@ diff -u <(printf '%s\n' vcs-inline-g vcs-rel-bump) <(sort "$EDGE_ROOT/plan-p14/p
 grep -q '+ vcs-date-only - already up to date' "$EDGE_ROOT/plan-p14.log"
 grep -q '+ vcs-abbrev-pin - already up to date' "$EDGE_ROOT/plan-p14.log"
 printf 'PASS: build-matrix fails closed on broken-early/exit0; VCS bump, inline g-hash, date-only, and abbrev pin handled\n'
+
+# OMARCHY_FORCE_BUILD=true rebuilds explicitly named --package targets even when
+# the published database or retained archives already hold master's version, and
+# rejects unscoped or malformed invocations.
+rm -rf "$TEST_ROOT/plan-force"
+ARCH=x86_64 MIRROR=edge DRY_RUN=true PACKAGES="current omarchy" OMARCHY_FORCE_BUILD=true \
+  PKGBUILDS_DIR="$TEST_ROOT/pkgbuilds" HELPERS_DIR="$TEST_ROOT/helpers" \
+  FINAL_OUTPUT_DIR="$TEST_ROOT/pkgs.omarchy.org/edge/x86_64" BUILD_PLAN_DIR="$TEST_ROOT/plan-force" \
+  "$TEST_ROOT/build/build.sh" > "$TEST_ROOT/plan-force.log" 2>&1
+diff -u <(printf 'current\nomarchy\n') <(sort "$TEST_ROOT/plan-force/packages")
+
+if err=$(ARCH=x86_64 MIRROR=edge DRY_RUN=true PACKAGES='' OMARCHY_FORCE_BUILD=true \
+  PKGBUILDS_DIR="$TEST_ROOT/pkgbuilds" HELPERS_DIR="$TEST_ROOT/helpers" \
+  FINAL_OUTPUT_DIR="$TEST_ROOT/pkgs.omarchy.org/edge/x86_64" BUILD_PLAN_DIR="$TEST_ROOT/plan-force-empty" \
+  "$TEST_ROOT/build/build.sh" 2>&1); then
+  echo "FAIL: OMARCHY_FORCE_BUILD=true without PACKAGES must fail" >&2
+  exit 1
+fi
+grep -q "OMARCHY_FORCE_BUILD requires PACKAGES" <<<"$err"
+
+if err=$(ARCH=x86_64 MIRROR=edge DRY_RUN=true PACKAGES=current OMARCHY_FORCE_BUILD=bogus \
+  PKGBUILDS_DIR="$TEST_ROOT/pkgbuilds" HELPERS_DIR="$TEST_ROOT/helpers" \
+  FINAL_OUTPUT_DIR="$TEST_ROOT/pkgs.omarchy.org/edge/x86_64" BUILD_PLAN_DIR="$TEST_ROOT/plan-force-bogus" \
+  "$TEST_ROOT/build/build.sh" 2>&1); then
+  echo "FAIL: OMARCHY_FORCE_BUILD=bogus must fail" >&2
+  exit 1
+fi
+grep -q "OMARCHY_FORCE_BUILD must be true or false" <<<"$err"
+if err=$(ARCH=x86_64 MIRROR=edge DRY_RUN=true PACKAGES="   " OMARCHY_FORCE_BUILD=true \
+  PKGBUILDS_DIR="$TEST_ROOT/pkgbuilds" HELPERS_DIR="$TEST_ROOT/helpers" \
+  FINAL_OUTPUT_DIR="$TEST_ROOT/pkgs.omarchy.org/edge/x86_64" BUILD_PLAN_DIR="$TEST_ROOT/plan-force-ws" \
+  "$TEST_ROOT/build/build.sh" 2>&1); then
+  echo "FAIL: OMARCHY_FORCE_BUILD=true with whitespace-only PACKAGES must fail" >&2
+  exit 1
+fi
+grep -q "OMARCHY_FORCE_BUILD requires PACKAGES" <<<"$err"
+
+if err=$(PACKAGES=omarchy OMARCHY_FORCE_BUILD=true "$BUILD_ROOT/bin/build" --dry-run 2>&1); then
+  echo "FAIL: bin/build with OMARCHY_FORCE_BUILD=true and ambient PACKAGES without --package must fail" >&2
+  exit 1
+fi
+grep -q "OMARCHY_FORCE_BUILD requires --package" <<<"$err"
+
+if err=$(OMARCHY_FORCE_BUILD=true "$BUILD_ROOT/bin/build" --dry-run 2>&1); then
+  echo "FAIL: bin/build with OMARCHY_FORCE_BUILD=true and no --package must fail" >&2
+  exit 1
+fi
+grep -q "OMARCHY_FORCE_BUILD requires --package" <<<"$err"
+
+if err=$(OMARCHY_FORCE_BUILD=bogus "$BUILD_ROOT/bin/build" --dry-run --package omarchy 2>&1); then
+  echo "FAIL: bin/build with OMARCHY_FORCE_BUILD=bogus must fail" >&2
+  exit 1
+fi
+grep -q "OMARCHY_FORCE_BUILD must be true or false" <<<"$err"
+printf 'PASS: OMARCHY_FORCE_BUILD forces explicit packages and rejects unscoped or invalid values\n'
