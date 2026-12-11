@@ -29,7 +29,8 @@ containers and runs, where `<arch>` is the builder's architecture. The installed
 container updates its base system before resolving build dependencies, so a
 cached builder image cannot cause a partial system upgrade. The existing
 `OMARCHY_KEEP_BUILD_WORKSPACE`, `OMARCHY_SKIP_BUILDER_IMAGE`, and
-`OMARCHY_DEFER_RUNTIME_DEPS` flags retain their behavior.
+`OMARCHY_DEFER_RUNTIME_DEPS` flags retain their behavior; `OMARCHY_FORCE_BUILD=true`
+rebuilds explicitly named `--package` targets even when already published.
 
 `tests/build-isolation.sh` exercises conflicting package pairs, failed
 prerequisites, resumed builds, cache replacement, and deferred dependencies
@@ -80,9 +81,9 @@ refreshes preserve that package visibility.
 `publish.yml`, `promote.yml`, `release-rc.yml` and `unpublish.yml` pull the
 compatible image to sign and update databases, and build it on the runner when
 no image carries the key yet (a change to `build/` publishes before its image
-refresh has finished). Package build jobs in `build-pr.yml` pull it the same
-way, for their own architecture, and build it only when no image carries the
-key.
+refresh has finished). Package build jobs in `build-pr.yml` and `publish.yml`
+pull it the same way, for their builder architecture, and fall back to building
+it when the pull fails.
 
 ## Cross builds
 

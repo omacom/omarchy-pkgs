@@ -1,8 +1,9 @@
-// Whether a PR rides to master on its own once the required checks pass.
+// PR author trust (for build-pr.yml and approve-pr.yml) and auto-merge
+// eligibility for automated bot PRs (for auto-merge-pr.yml and
+// package-prs.yml's arm job).
 //
-// Collaborators, vouched authors and bots qualify for auto-merge; a
-// denouncement is absolute. The build-approved label is scoped to PR builds
-// and does not qualify unknown authors for auto-merge. Limits on top of it:
+// Only bot PRs opened into the default branch qualify for auto-merge; human
+// and vouched PRs are always merged by a maintainer. Limits on top:
 //
 // - Only PRs into the default branch. Another branch, such as rc, has no
 //   required checks, so an armed PR into it would merge at once, unbuilt.
@@ -26,18 +27,21 @@
 //   change to it, read from the parsed file at the base and the head, always
 //   needs a maintainer.
 //
-// The author's trust is the vouch action's rule (mitchellh/vouch v1.5.0,
-// gh-check-user and check-user), read here from GitHub and the default
+// Author trust for PR builds follows the vouch action's rule (mitchellh/vouch
+// v1.5.0, gh-check-user and check-user), read here from GitHub and the default
 // branch's .github/VOUCHED.td. The vouch action installs an unpinned Nushell,
-// which must not run next to the merge App's key or decide for a job that
-// holds it.
+// which must not run next to credentialed workflows.
 const PACKAGES = 'pkgbuilds/';
-// Authors who merge their own package PRs by hand. Their PRs build and
-// test like any trusted author's, but auto-merge is never armed on them,
-// and one armed earlier is taken back. Logins in lower case.
-const MERGE_BY_HAND = new Set(['emirb']);
 const TESTS = 'tests/';
 const OWNERS = 'release/owners.json';
+// EFI-signed kernel and bootloader recipes require a non-author maintainer
+// approval on the merged PR head before the EFI signing service will sign them.
+const EFI_PACKAGES = new Set([
+  'linux-omarchy',
+  'linux-omarchy-efi-signed',
+  'systemd-boot-omarchy-signed',
+  'fwupd-efi-omarchy-signed',
+]);
 
 // Whether two texts of release/owners.json have the same version and the
 // same approvals. Anything that does not parse does not qualify.
@@ -67,21 +71,29 @@ function mergeMethod(pr, repository) {
 function decide({ pr, files, vouchStatus, repository, owners }) {
   if (pr.state !== 'open') return { enable: false, reason: 'PR is not open' };
   if (pr.draft) return { enable: false, reason: 'PR is a draft' };
-  if (MERGE_BY_HAND.has(String(pr.user?.login || '').toLowerCase())) {
-    return { enable: false, reason: `${pr.user.login} merges by hand` };
-  }
   const defaultBranch = pr.base?.repo?.default_branch;
   if (!defaultBranch || pr.base.ref !== defaultBranch) {
     return { enable: false, reason: `PR targets ${pr.base?.ref || 'an unknown branch'}, not ${defaultBranch || 'the default branch'}` };
   }
 
-  if (!['bot', 'collaborator', 'vouched'].includes(vouchStatus)) {
+  if (vouchStatus !== 'bot') {
     return { enable: false, reason: `author not eligible for auto-merge (${vouchStatus || 'missing'})` };
   }
 
   if (!files.length) return { enable: false, reason: 'PR changes no files' };
   if (typeof pr.changed_files === 'number' && pr.changed_files > files.length) {
     return { enable: false, reason: `PR changes ${pr.changed_files} files and the API listed ${files.length}` };
+  }
+  const efi = files.filter(file => {
+    for (const name of [file.filename, file.previous_filename]) {
+      if (name && name.startsWith(PACKAGES) && EFI_PACKAGES.has(name.slice(PACKAGES.length).split('/')[0])) {
+        return true;
+      }
+    }
+    return false;
+  });
+  if (efi.length) {
+    return { enable: false, reason: 'EFI-signed kernel and bootloader recipes require maintainer approval before merge' };
   }
   const outside = files.filter(file => !packageChange(file, owners));
   if (outside.length) {
@@ -93,16 +105,14 @@ function decide({ pr, files, vouchStatus, repository, owners }) {
 }
 
 // Whether to take back auto-merge an earlier event turned on. GitHub keeps
-// auto-merge through later pushes by anyone with write access, so a PR that
-// qualified and then added a change outside packages, or to the approved
-// list of release/owners.json, would still merge by itself. A failed author
-// lookup is no answer about the author, so on its own it withdraws nothing.
-// But the files can still say no: contentQualifies is the decision for the
-// same PR from a trusted author, and a no there withdraws whatever the
-// lookup said.
-function withdraw(decision, vouchStatus, contentQualifies = true) {
-  const known = ['bot', 'collaborator', 'vouched', 'unknown', 'denounced'];
-  return !decision.enable && (known.includes(vouchStatus) || !contentQualifies);
+// auto-merge through later pushes by anyone with write access, so a bot PR
+// that qualified and then received a change outside packages, an EFI recipe
+// edit, a change to the approved list of release/owners.json, or a base branch
+// change would still merge by itself unless disarmed. Since only bot PRs
+// qualify (determined directly from pr.user.login without a collaborator API
+// lookup), any PR that does not qualify withdraws auto-merge.
+function withdraw(decision) {
+  return !decision.enable;
 }
 
 // A VOUCHED.td entry for login: 'vouched', 'denounced' or 'unknown'. Lines
@@ -125,14 +135,12 @@ function vouchedStatus(text, login) {
   return 'unknown';
 }
 
-// The vouch status of a PR's author: bot, collaborator (admin or write
-// access), or the VOUCHED.td entry. A 401, 403, 429, 5xx or network error is
-// retried five times, 1 s to 16 s apart. Only a 200 with read/none or a 404
-// (user/collaborator not found) falls through to VOUCHED.td; any other
-// failure or malformed response honors an explicit VOUCHED.td entry
-// (vouched or denounced) and otherwise returns 'error' so decide() refuses
-// to arm while withdraw() preserves existing auto-merge unless content
-// disqualifies it.
+// The vouch status of a PR's author for build gating: bot, collaborator
+// (admin or write access), or the VOUCHED.td entry. A 401, 403, 429, 5xx or
+// network error is retried five times, 1 s to 16 s apart. Only a 200 with
+// read/none or a 404 (user/collaborator not found) falls through to
+// VOUCHED.td; any other failure or malformed response honors an explicit
+// VOUCHED.td entry (vouched or denounced) and otherwise returns 'error'.
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 async function authorStatus({ github, context, login, vouched, wait = sleep }) {
   if (login.endsWith('[bot]')) return 'bot';
@@ -167,12 +175,12 @@ function prNumber(value) {
 
 // The decision for one PR as it is now, and whether to take back auto-merge.
 const COMPARE_LIMIT = 300;
-async function evaluate({ github, context, pr, vouched, wait }) {
-  const vouchStatus = await authorStatus({ github, context, login: pr.user.login, vouched, wait });
+async function evaluate({ github, context, pr }) {
+  const vouchStatus = String(pr.user?.login || '').endsWith('[bot]') ? 'bot' : 'non-bot';
   const repository = `${context.repo.owner}/${context.repo.repo}`;
-  if (['unknown', 'denounced'].includes(vouchStatus)) {
+  if (vouchStatus !== 'bot') {
     const decision = decide({ pr, files: [], vouchStatus, repository });
-    return { decision, vouchStatus, withdraw: true };
+    return { decision, vouchStatus, withdraw: withdraw(decision) };
   }
   const { data: diff } = await github.rest.repos.compareCommitsWithBasehead({
     ...context.repo, basehead: `${pr.base.ref}...${pr.head.sha}`,
@@ -190,15 +198,13 @@ async function evaluate({ github, context, pr, vouched, wait }) {
     owners = { base: await read(pr.base.sha), head: await read(pr.head.sha) };
   }
   const decision = decide({ pr, files, vouchStatus, repository, owners });
-  const asTrusted = decide({ pr, files, vouchStatus: 'collaborator', repository, owners });
-  return { decision, vouchStatus, withdraw: withdraw(decision, vouchStatus, asTrusted.enable) };
+  return { decision, vouchStatus, withdraw: withdraw(decision) };
 }
 
-// auto-merge-pr.yml: decide for the event's PR. vouched is the default
-// branch's .github/VOUCHED.td.
-module.exports = async function autoMerge({ github, context, core, number, vouched, wait }) {
+// auto-merge-pr.yml: decide for the event's PR.
+module.exports = async function autoMerge({ github, context, core, number }) {
   const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: prNumber(number) });
-  const { decision, vouchStatus, withdraw: takeBack } = await evaluate({ github, context, pr, vouched, wait });
+  const { decision, vouchStatus, withdraw: takeBack } = await evaluate({ github, context, pr });
   core.info(`#${pr.number}: ${decision.enable ? 'auto-merge' : 'leave for a maintainer'} (${vouchStatus}: ${decision.reason})`);
   core.setOutput('number', String(pr.number));
   core.setOutput('enable', String(decision.enable));
@@ -217,7 +223,7 @@ module.exports = async function autoMerge({ github, context, core, number, vouch
 // The open PR comes first; only without one does the newest closed PR say
 // whether the branch already merged. A lookup that fails costs only its
 // own group.
-async function planArms({ github, context, core, groups, vouched, wait }) {
+async function planArms({ github, context, core, groups }) {
   const { data: repo } = await github.rest.repos.get(context.repo);
   const base = repo.default_branch;
   const find = (branch, state) => github.rest.pulls.list({
@@ -241,10 +247,10 @@ async function planArms({ github, context, core, groups, vouched, wait }) {
       } else if (pr.state !== 'open') {
         entry = { ...entry, outcome: 'closed', reason: 'PR is closed' };
       } else {
-        const { decision, vouchStatus } = await evaluate({ github, context, pr, vouched, wait });
+        const { decision } = await evaluate({ github, context, pr });
         entry = decision.enable
           ? { ...entry, action: 'enable', head_sha: pr.head.sha, base: pr.base.ref, method: decision.method }
-          : { ...entry, outcome: vouchStatus === 'error' ? 'failure' : 'refused', reason: decision.reason };
+          : { ...entry, outcome: 'refused', reason: decision.reason };
       }
     } catch (error) {
       entry = { ...entry, outcome: 'failure', reason: `lookup failed: ${error.message}` };

@@ -218,18 +218,52 @@ prepare_view() {
     rm -f "$sync/omarchy.db"
     sed -i "/^\[core\]$/i [promoted]\nSigLevel = Required DatabaseOptional\nServer = $base/$from/$arch\n" "$conf"
   fi
+  local cache=${PKG_CACHE_DIR:-/pkg-cache}
+  cache=${cache%/}
+  if grep -Fqx '[options]' "$conf"; then
+    if ! grep -q '^ParallelDownloads' "$conf"; then
+      sed -i '/^\[options\]$/a ParallelDownloads = 8' "$conf"
+    fi
+    if ! grep -Fqx "CacheDir = $cache/" "$conf"; then
+      mkdir -p "$cache"
+      sed -i "/^\[options\]$/a CacheDir = /var/cache/pacman/pkg/\nCacheDir = $cache/" "$conf"
+    fi
+  fi
+}
+
+# warm_cache <dir> <name>...: download and verify the unique [promoted] packages
+# and their dependencies once into <dir> using pacman itself (download-only, no
+# package hooks). Best-effort: any failure leaves <dir> clean of partial files
+# and inspect containers fall back to pacman's normal writable CacheDir.
+warm_cache() {
+  local dir=$1 name
+  local -a pkgs=()
+  shift
+  (( $# > 0 )) || return 0
+  mapfile -t pkgs < <(
+    for name in "$@"; do
+      pacman -S --print --print-format '%r/%n' --noconfirm --ask 4 "promoted/$name" 2>/dev/null || true
+    done | awk '/^[a-zA-Z0-9._-]+\/[^[:space:]]+$/' | sort -u
+  )
+  (( ${#pkgs[@]} )) || return 0
+  if ! pacman -Sddw --noconfirm --ask 4 --cachedir "$dir" "${pkgs[@]}"; then
+    for name in "$@"; do
+      pacman -Sw --noconfirm --ask 4 --cachedir "$dir" "promoted/$name" || true
+    done
+  fi
 }
 
 # check_plan <results> <name>=<file>...: download the files from the
 # [promoted] repository prepare_view left and check them.
 check_plan() {
-  local results=$1 arg
+  local results=$1 arg file cache=${PKG_CACHE_DIR:-/pkg-cache} pkgdir=${PACMAN_PKG_DIR:-/var/cache/pacman/pkg}
+  cache=${cache%/}
+  pkgdir=${pkgdir%/}
   local -a names=() files=()
   shift
   local served
   for arg in "$@"; do
     names+=("promoted/${arg%%=*}")
-    files+=("/var/cache/pacman/pkg/${arg#*=}")
     # The source moved since the plan was made: check what was planned or
     # nothing.
     served=$(pacman -Sddp --print-format '%f' "promoted/${arg%%=*}" 2>/dev/null || true)
@@ -242,6 +276,16 @@ check_plan() {
     problem rule - "the packages cannot be downloaded from the promotion's source" > "$results"
     return 0
   fi
+  for arg in "$@"; do
+    file=${arg#*=}
+    if [[ -f "$pkgdir/$file" ]]; then
+      files+=("$pkgdir/$file")
+    elif [[ -f "$cache/$file" ]]; then
+      files+=("$cache/$file")
+    else
+      files+=("$pkgdir/$file")
+    fi
+  done
   check "$results" "${files[@]}"
 }
 
@@ -428,6 +472,16 @@ check() {
     fi
     names+=("$name")
   done
+  if [[ ${CHECK_REVERSE_PINS:-1} == 1 ]]; then
+    local rev_out target detail
+    rev_out=$(python3 "${BASH_SOURCE[0]%/*}/check-repo-deps.py" --reverse \
+      "${PACMAN_CONF:-/etc/pacman.conf}" "${PACMAN_SYNC:-/var/lib/pacman/sync}" "$@") || return 1
+    if [[ -n $rev_out ]]; then
+      while IFS=$'\t' read -r target detail; do
+        problem rule "$target" "$detail" >> "$results"
+      done <<<"$rev_out"
+    fi
+  fi
   local list
   if ! list=$(pacman -Qlq "${names[@]}"); then
     problem rule - "pacman could not list the installed files" >> "$results"
@@ -454,7 +508,8 @@ if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
     prepare) prepare "$@" ;;
     check) check "$@" ;;
     prepare-view) prepare_view "$@" ;;
+    warm-cache) warm_cache "$@" ;;
     check-plan) check_plan "$@" ;;
-    *) echo "usage: $0 prepare <channel> <arch> | check <results> <package file>... | prepare-view <channel> <from> <arch> <name>... | check-plan <results> <name>=<file>..." >&2; exit 2 ;;
+    *) echo "usage: $0 prepare <channel> <arch> | check <results> <package file>... | prepare-view <channel> <from> <arch> <name>... | warm-cache <dir> <name>... | check-plan <results> <name>=<file>..." >&2; exit 2 ;;
   esac
 fi
