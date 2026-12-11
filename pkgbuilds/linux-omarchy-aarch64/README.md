@@ -817,3 +817,7 @@ Adds speaker amplifier supply configuration and 0 dB digital headroom for the Mi
 
 - `3067`: applies the `wsa884x` 2S / 4-ohm OCP, PBR, UVLO, class-H, and DAC VCM profile (`2154`) when `of_machine_is_compatible("microsoft,surface-pro-12th-edition")` matches. Both WSA8845 amplifiers report `VPHX_SYS_EN_STATUS = 0x2` (2S), and Windows `acsp8480` (`REV_0C` / `MSHW0787`) and `qcaucd8480.sys` confirm the same 2S supply and 4-ohm speaker load as Surface Pro 11. PA fault polling (`pa_watch`) stays restricted to `microsoft,denali`.
 - `3068`: raises the `x1e80100` `WSA WSA_RX0/1 Digital Volume` cap from `81` (`-3 dB`) to `84` (`0 dB`) for `microsoft,surface-pro-12th-edition`, keeping `PA Volume` at the upstream cap (`6`), matching the Zenbook A16 (`2439`) and Zenbook 14 UX3480QA (`2973`). A -40 dBFS calibration sweep confirmed WSA8845 `PA Volume` 1..12 all sit on the hardware's flat -3 dB floor, so userspace scales smoothly in software behind the Dolby filter chain.
+
+### Keep CX from collapsing via module parameter (`3070`)
+
+`3070` adds a `qcom_aoss.prevent_cx_collapse` boolean module parameter to `drivers/soc/qcom/qcom_aoss.c` that sends `"{class: cx_mol, res: cx, val: mol}"` from `qmp_probe()`, mirroring `prevent_aoss_sleep` (`2871`) so boards that hard-reset during CX shutdown (such as the ASUS Zenbook 14 UX3480QA/UX3480QAB in omacom/omarchy#21444) can hold CX at minimum operating level from boot — including under Secure Boot lockdown where debugfs writes are unavailable — while still allowing DDR collapse.
