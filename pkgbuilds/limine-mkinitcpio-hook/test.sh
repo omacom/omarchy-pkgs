@@ -9,8 +9,7 @@
 # and pacman transactions replay through the packaged hooks on fixture machines.
 set -euo pipefail
 
-REPO_ROOT=$(realpath "${BASH_SOURCE[0]%/*}/..")
-RECIPE=$REPO_ROOT/pkgbuilds/limine-mkinitcpio-hook
+RECIPE=$(realpath "${BASH_SOURCE[0]%/*}")
 GATE=$RECIPE/limine-apple-gate
 TEST_ROOT=$(mktemp -d)
 trap 'rm -rf "$TEST_ROOT"' EXIT
@@ -62,7 +61,7 @@ if ((EUID == 0)); then
     pass "as root the gate reads the live machine, not fixtures"
   fi
   rm -rf "$TEST_ROOT"
-  exec setpriv --reuid=nobody --regid=nobody --clear-groups -- bash "$REPO_ROOT/tests/limine-mkinitcpio-hook.sh"
+  exec setpriv --reuid=nobody --regid=nobody --clear-groups -- bash "$RECIPE/test.sh"
 fi
 
 # ---------------------------------------------------------------------------

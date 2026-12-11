@@ -507,3 +507,6 @@ assert_eq "live MAINPID runs refresh" $'sleep 2\nsystemctl list-units user@*.ser
   || { printf 'FAIL: camera-init.service must not order Before=graphical.target\n' >&2; exit 1; }
 
 echo "PASS: intel-ipu7-camera sleep hook, browser flag scriptlet, WirePlumber refresh, and unit ordering tests"
+
+bash "$PKG_DIR/tests/headers.sh"
+bash "$PKG_DIR/tests/install.sh"

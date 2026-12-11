@@ -1,9 +1,9 @@
 #!/bin/bash
 set -euo pipefail
 
-REPO_ROOT=$(realpath "${BASH_SOURCE[0]%/*}/..")
-PKGBUILD=${1:-"$REPO_ROOT/pkgbuilds/intel-ipu7-camera/PKGBUILD"}
-(( $# <= 1 )) && [[ -f $PKGBUILD ]] || { echo 'Usage: ipu7-headers.sh [PKGBUILD]' >&2; exit 1; }
+PKG_DIR=$(realpath "${BASH_SOURCE[0]%/*}/..")
+PKGBUILD=${1:-"$PKG_DIR/PKGBUILD"}
+(( $# <= 1 )) && [[ -f $PKGBUILD ]] || { echo 'Usage: tests/headers.sh [PKGBUILD]' >&2; exit 1; }
 
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 has_package() {

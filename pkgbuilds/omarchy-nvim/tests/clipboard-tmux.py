@@ -16,8 +16,7 @@ import tempfile
 import termios
 import time
 
-ROOT = Path(__file__).resolve().parents[1]
-PROVIDER = ROOT / "pkgbuilds/omarchy-nvim/remote_clipboard.lua"
+PROVIDER = Path(__file__).resolve().parents[1] / "remote_clipboard.lua"
 
 
 def stop_proc(proc):

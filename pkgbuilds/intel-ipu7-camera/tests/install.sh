@@ -1,14 +1,14 @@
 #!/bin/bash
 set -euo pipefail
 
-REPO_ROOT=$(realpath "${BASH_SOURCE[0]%/*}/..")
+PKG_DIR=$(realpath "${BASH_SOURCE[0]%/*}/..")
 TEST_ROOT=$(mktemp -d)
 trap 'rm -rf -- "$TEST_ROOT"' EXIT
 CALLS="$TEST_ROOT/calls"
 
 # Exercise the real scriptlet with only system operations and state probes
 # substituted. No host files, services, udev state or modules are changed.
-script=$(<"$REPO_ROOT/pkgbuilds/intel-ipu7-camera/intel-ipu7-camera.install")
+script=$(<"$PKG_DIR/intel-ipu7-camera.install")
 script=${script//\/usr\/bin\/systemd-tmpfiles/fixture_tmpfiles}
 script=${script//\/usr\/bin\/udevadm/fixture_udevadm}
 source /dev/stdin <<<"$script"

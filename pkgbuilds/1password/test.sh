@@ -3,9 +3,8 @@
 # must come from the installing machine, as users: polkit ignores groups here.
 set -euo pipefail
 
-ROOT=$(cd "$(dirname "$0")/.." && pwd)
-PKG="$ROOT/pkgbuilds/1password"
-TPL="$ROOT/tests/fixtures/1password/com.1password.1Password.policy.tpl"
+PKG=$(cd "$(dirname "$0")" && pwd)
+TPL="$PKG/tests/com.1password.1Password.policy.tpl"
 
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 

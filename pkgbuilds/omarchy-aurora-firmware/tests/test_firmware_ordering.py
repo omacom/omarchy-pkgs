@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 import unittest
 
-PACKAGE = Path(__file__).resolve().parents[1] / 'pkgbuilds/omarchy-aurora-firmware'
+PACKAGE = Path(__file__).resolve().parents[1]
 INPUTS = (
     'apple/j700-aop-als-cal.bin',
     'mediatek/mt7932/IZUBA_WIFI_MT7932_patch_mcu_1_2_hdr.bin',

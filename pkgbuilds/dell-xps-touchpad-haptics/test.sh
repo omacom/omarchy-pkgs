@@ -2,8 +2,8 @@
 # shellcheck disable=SC2030,SC2031
 set -Eeuo pipefail
 
-REPO_ROOT=$(realpath "${BASH_SOURCE[0]%/*}/..")
-INSTALL_SCRIPT="$REPO_ROOT/pkgbuilds/dell-xps-touchpad-haptics/dell-xps-touchpad-haptics.install"
+PKG_DIR=$(realpath "${BASH_SOURCE[0]%/*}")
+INSTALL_SCRIPT="$PKG_DIR/dell-xps-touchpad-haptics.install"
 TEST_ROOT=$(mktemp -d)
 current_case="setup"
 trap 'rm -rf "$TEST_ROOT"' EXIT
@@ -251,7 +251,7 @@ run_case "_write_env_file cleans up on write failure and rejects directory desti
 run_case "unenumerated symlinked home is preserved via stat -Lc" case_preserves_unenumerated_symlinked_home
 
 current_case="daemon tests"
-python3 - "$REPO_ROOT/pkgbuilds/dell-xps-touchpad-haptics/dell-xps-touchpad-haptics-daemon" "$TEST_ROOT" <<'PY'
+python3 - "$PKG_DIR/dell-xps-touchpad-haptics-daemon" "$TEST_ROOT" <<'PY'
 import errno
 import importlib.machinery
 import importlib.util

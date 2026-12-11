@@ -4,8 +4,7 @@ import subprocess
 import tempfile
 import unittest
 
-ROOT = Path(__file__).resolve().parents[2]
-SCRIPT = ROOT / "pkgbuilds/omarchy-aurora-firmware/aurora-peripheral-firmware.sh"
+SCRIPT = Path(__file__).resolve().parents[1] / "aurora-peripheral-firmware.sh"
 
 
 class FirmwareOrderingTests(unittest.TestCase):

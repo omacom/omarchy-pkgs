@@ -2,7 +2,7 @@
 
 set -euo pipefail
 
-ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+PKG_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 test_tmp=$(mktemp -d)
 trap 'rm -rf "$test_tmp"' EXIT
 export HOME="$test_tmp/home" XDG_CONFIG_HOME="$test_tmp/config" XDG_DATA_HOME="$test_tmp/data"
@@ -44,7 +44,7 @@ printf '%s\n' 'retained model' > "$XDG_DATA_HOME/superwhisper/app/old/model"
 mkdir -p "$XDG_CONFIG_HOME/superwhisper"
 printf '%s\n' 'retained preferences' > "$XDG_CONFIG_HOME/superwhisper/preferences.json"
 
-bash "$ROOT/pkgbuilds/superwhisper-bin/setup-user"
+bash "$PKG_DIR/setup-user"
 [[ $(readlink "$HOME/.local/bin/superwhisper") == "/usr/bin/superwhisper" ]]
 [[ $(readlink "$XDG_DATA_HOME/superwhisper/app/current") == "/opt/superwhisper" ]]
 [[ ! -e $XDG_CONFIG_HOME/systemd/user/superwhisper.service ]]
@@ -56,7 +56,7 @@ grep -Fxq 'systemctl --user disable --now superwhisper-update.timer' "$SUPERWHIS
 grep -Fxq 'systemctl --user restart superwhisper.service' "$SUPERWHISPER_TEST_LOG"
 [[ $(readlink "$XDG_CONFIG_HOME/omarchy/plugins/superwhisper-panel") == "/opt/superwhisper/assets/omarchy-plugin/superwhisper-panel" ]]
 [[ $(readlink "$HOME/.agents/skills/superwhisper") == "/opt/superwhisper/assets/agent-skill/superwhisper" ]]
-bash "$ROOT/pkgbuilds/superwhisper-bin/setup-user"
+bash "$PKG_DIR/setup-user"
 (( $(grep -c '^omarchy-shell shell putBarWidget ' "$SUPERWHISPER_TEST_LOG") == 3 ))
 [[ ! -e $XDG_CONFIG_HOME/superwhisper/omarchy-panel.pending ]]
 printf '%s\n' 'PASS: Superwhisper setup migrates portable wrappers with backups, preserves data, and keeps the panel placement'
@@ -64,7 +64,7 @@ printf '%s\n' 'PASS: Superwhisper setup migrates portable wrappers with backups,
 # A fresh install supplies the user launcher and current link the vendor panel
 # expects, without installing a private updater or touching Hyprland config.
 export HOME="$test_tmp/fresh" XDG_CONFIG_HOME="$test_tmp/fresh-config" XDG_DATA_HOME="$test_tmp/fresh-data"
-bash "$ROOT/pkgbuilds/superwhisper-bin/setup-user"
+bash "$PKG_DIR/setup-user"
 [[ $(readlink "$HOME/.local/bin/superwhisper") == "/usr/bin/superwhisper" ]]
 [[ $(readlink "$XDG_DATA_HOME/superwhisper/app/current") == "/opt/superwhisper" ]]
 [[ ! -e $XDG_CONFIG_HOME/hypr ]]
@@ -83,9 +83,9 @@ printf '%s\n' 'PASS: fresh Superwhisper setup uses the package and needs no pers
 
 # Missing shell cannot fail backend setup; placement retries next time.
 export HOME="$test_tmp/deferred" XDG_CONFIG_HOME="$test_tmp/deferred-config" XDG_DATA_HOME="$test_tmp/deferred-data"
-SUPERWHISPER_SHELL_ABSENT=1 bash "$ROOT/pkgbuilds/superwhisper-bin/setup-user" 2> "$test_tmp/panel-warning"
+SUPERWHISPER_SHELL_ABSENT=1 bash "$PKG_DIR/setup-user" 2> "$test_tmp/panel-warning"
 [[ -f $XDG_CONFIG_HOME/superwhisper/omarchy-panel.pending ]]
-bash "$ROOT/pkgbuilds/superwhisper-bin/setup-user"
+bash "$PKG_DIR/setup-user"
 [[ ! -e $XDG_CONFIG_HOME/superwhisper/omarchy-panel.pending ]]
 printf '%s\n' 'PASS: asynchronous panel discovery retries and unavailable shell does not abort setup'
 
@@ -98,7 +98,7 @@ printf '%s\n' "$*" >> "$SUPERWHISPER_TEST_LOG"
 printf '%s\n' '-- Generated native include' > "$SUPERWHISPER_HYPR_BINDINGS"
 SH
 chmod +x "$test_tmp/vendor-run"
-sed "s|/opt/superwhisper/run.sh|$test_tmp/vendor-run|" "$ROOT/pkgbuilds/superwhisper-bin/superwhisper" > "$test_tmp/launcher"
+sed "s|/opt/superwhisper/run.sh|$test_tmp/vendor-run|" "$PKG_DIR/superwhisper" > "$test_tmp/launcher"
 mkdir -p "$XDG_CONFIG_HOME/hypr"
 printf '%s\n' 'personal bindings' > "$XDG_CONFIG_HOME/hypr/bindings.lua"
 for action in daemon 'shortcuts apply' 'shortcuts set hold none'; do
@@ -122,7 +122,7 @@ cat > "$test_tmp/bin/sleep" <<'SH'
 exit 0
 SH
 chmod +x "$test_tmp/bin/superwhisper" "$test_tmp/bin/sleep"
-if bash "$ROOT/pkgbuilds/superwhisper-bin/setup-user" 2> "$test_tmp/startup-error"; then
+if bash "$PKG_DIR/setup-user" 2> "$test_tmp/startup-error"; then
   echo 'FAIL: user setup must report a daemon that failed to start' >&2
   exit 1
 fi
@@ -130,7 +130,7 @@ grep -Fq 'Superwhisper did not become ready' "$test_tmp/startup-error"
 printf '%s\n' 'PASS: user setup fails clearly when the daemon never becomes ready'
 
 # Exercise the actual packaging rewrite with vendor import variations.
-python3 - "$ROOT/pkgbuilds/superwhisper-bin/PKGBUILD" "$test_tmp/palette" <<'PY_TEST'
+python3 - "$PKG_DIR/PKGBUILD" "$test_tmp/palette" <<'PY_TEST'
 from pathlib import Path
 import subprocess
 import sys

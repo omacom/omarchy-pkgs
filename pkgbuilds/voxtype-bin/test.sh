@@ -3,8 +3,8 @@
 # install and on an upgrade from a release that had no baseline build.
 set -euo pipefail
 
-REPO_ROOT=$(realpath "${BASH_SOURCE[0]%/*}/..")
-INSTALL_SCRIPT="$REPO_ROOT/pkgbuilds/voxtype-bin/voxtype-bin.install"
+PKG_DIR=$(realpath "${BASH_SOURCE[0]%/*}")
+INSTALL_SCRIPT="$PKG_DIR/voxtype-bin.install"
 TEST_ROOT=$(realpath "$(mktemp -d)")
 SAVED="$TEST_ROOT/backend-upgrade"
 trap 'rm -rf "$TEST_ROOT"' EXIT
