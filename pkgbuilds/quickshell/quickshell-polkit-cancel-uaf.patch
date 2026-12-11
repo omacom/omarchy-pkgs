@@ -1,0 +1,102 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ntwest <7564298+ntwest@users.noreply.github.com>
+Date: Tue, 6 Oct 2026 20:50:16 -0400
+Subject: [PATCH] service/polkit: disconnect request cancellation handlers on
+ destroy
+
+Fixes a UAF when polkit cancels a request after it has been deleted,
+such as one whose flow was replaced by an overlapping request.
+---
+ src/services/polkit/listener.cpp | 26 ++++++++++++++++----------
+ src/services/polkit/listener.hpp | 21 +++++++++++++++++----
+ 2 files changed, 33 insertions(+), 14 deletions(-)
+
+diff --git a/src/services/polkit/listener.cpp b/src/services/polkit/listener.cpp
+index e4bca4c..bcac699 100644
+--- a/src/services/polkit/listener.cpp
++++ b/src/services/polkit/listener.cpp
+@@ -184,19 +184,12 @@ static void initiate_authentication(
+ 	    .identities = std::move(identityVector),
+ 
+ 	    .task = asyncResult,
+-	    .cancellable = cancellable,
+-	    .handlerId = 0,
++	    .cancelConnection = {},
+ 	    .cb = self->cb
+ 	};
+ 
+-	if (cancellable != nullptr) {
+-		request->handlerId = g_cancellable_connect(
+-		    cancellable,
+-		    reinterpret_cast<GCallback>(authentication_cancelled_cb),
+-		    request,
+-		    nullptr
+-		);
+-	}
++	request->cancelConnection
++	    .connect(cancellable, reinterpret_cast<GCallback>(authentication_cancelled_cb), request);
+ 
+ 	self->cb->initiateAuthentication(request);
+ }
+@@ -210,6 +203,19 @@ static gboolean initiate_authentication_finish(
+ }
+ 
+ namespace qs::service::polkit {
++void CancelConnection::connect(GCancellable* cancellable, GCallback callback, gpointer data) {
++	if (cancellable == nullptr) return;
++	// Polkit may drop its reference before the request is deleted.
++	this->cancellable = GObjectRef(cancellable);
++	this->handlerId = g_cancellable_connect(cancellable, callback, data, nullptr);
++}
++
++CancelConnection::~CancelConnection() {
++	// Not g_cancellable_disconnect, which deadlocks when the request is deleted inside its own
++	// handler. Its wait for handlers on other threads is not needed here.
++	if (this->handlerId != 0) g_signal_handler_disconnect(this->cancellable.get(), this->handlerId);
++}
++
+ // While these functions can be const since they do not modify member variables,
+ // they are logically non-const since they modify the state of the
+ // authentication request. Therefore, we do not mark them as const.
+diff --git a/src/services/polkit/listener.hpp b/src/services/polkit/listener.hpp
+index 996fa23..f258c3c 100644
+--- a/src/services/polkit/listener.hpp
++++ b/src/services/polkit/listener.hpp
+@@ -15,6 +15,21 @@
+ 
+ namespace qs::service::polkit {
+ class ListenerCb;
++
++//! A GCancellable cancelled-signal connection, disconnected on destruction.
++class CancelConnection {
++public:
++	CancelConnection() = default;
++	~CancelConnection();
++	Q_DISABLE_COPY_MOVE(CancelConnection);
++
++	void connect(GCancellable* cancellable, GCallback callback, gpointer data);
++
++private:
++	GObjectRef<GCancellable> cancellable;
++	gulong handlerId = 0;
++};
++
+ //! All state that comes in from PolKit about an authentication request.
+ struct AuthRequest {
+ 	//! The action ID that this session is for.
+@@ -30,10 +45,8 @@ struct AuthRequest {
+ 
+ 	//! Implementation detail to mark authentication done.
+ 	GTask* task;
+-	//! Implementation detail for requests cancelled by agent.
+-	GCancellable* cancellable;
+-	//! Callback handler ID for the cancellable.
+-	gulong handlerId;
++	//! Cancellation handler connection, disconnected when the request is destroyed.
++	CancelConnection cancelConnection;
+ 	//! Callbacks for the listener
+ 	ListenerCb* cb;
+ 
+-- 
+2.55.0
+
