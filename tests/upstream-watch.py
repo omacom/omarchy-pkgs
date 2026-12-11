@@ -502,6 +502,41 @@ os.execv(os.environ['REAL_GIT'], ['git', *args])
         with patch.object(self.fetch, 'file', return_value=archive):
             self.assertEqual(w.discover(watch, self.fetch)[0]['pkgver'], '1.0.34')
 
+    def test_pypi_wheel_sync_updates_paths_and_checksums(self):
+        watch = {'pypi': 'mistral-vibe', 'pypi_files': {
+            '_x86_64_path': 'mistral_vibe-{version}-cp312-abi3-manylinux_2_28_x86_64.whl',
+            '_aarch64_path': 'mistral_vibe-{version}-cp312-abi3-manylinux_2_28_aarch64.whl',
+        }}
+        self.write_watch(watch)
+        self.recipe.write_text("""pkgname=mistral-vibe-bin
+pkgver=2.0
+pkgrel=1
+arch=('x86_64' 'aarch64')
+_x86_64_path='packages/old/x86.whl'
+_aarch64_path='packages/old/aarch64.whl'
+source_x86_64=("https://files.pythonhosted.org/${_x86_64_path}")
+source_aarch64=("https://files.pythonhosted.org/${_aarch64_path}")
+sha256sums_x86_64=('old-x86_64')
+sha256sums_aarch64=('old-aarch64')
+package() { :; }
+""")
+        release = self.release('2.1',
+                               _x86_64_path='packages/new/x86.whl',
+                               _aarch64_path='packages/new/aarch64.whl')
+
+        result = self.sync_release(release)
+
+        self.assertEqual(result['after'], '0:2.1-1')
+        recipe = w.read_recipe(self.recipe)
+        for arch, variable, path in [
+            ('x86_64', '_x86_64_path', 'packages/new/x86.whl'),
+            ('aarch64', '_aarch64_path', 'packages/new/aarch64.whl'),
+        ]:
+            with self.subTest(arch=arch):
+                self.assertEqual(w.scalar(recipe, variable), path)
+                url = f'https://files.pythonhosted.org/{path}'
+                self.assertEqual(recipe[f'sha256sums_{arch}'], [w.hash_file(self.fake_file(url), 'sha256')])
+
     def build_deb(self, name, files):
         """A real .deb (ar: debian-binary, control.tar.xz, data.tar.zst)."""
         work = self.root / f"deb-{name}"

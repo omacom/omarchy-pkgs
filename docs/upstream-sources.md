@@ -36,12 +36,7 @@ optionally formats those captures into an Arch pkgver; e.g. Sublime uses
 `4.{version}`. JSON feeds can expose additional capture values through `fields`,
 a name-to-JSON-path map.
 
-A PyPI watch can map recipe variables to exact wheel filename templates with
-`pypi_files`. The watcher resolves each filename from the selected release's
-PyPI metadata, records its `files.pythonhosted.org` path in that recipe
-variable, and refreshes the source checksum. This keeps architecture-specific
-wheel URLs pinned while allowing PyPI's per-file hash paths to change between
-releases.
+A PyPI watch can map recipe variables to exact wheel filename templates with `pypi_files`. The watcher resolves each filename from the selected release's PyPI metadata, records its `files.pythonhosted.org` path in that recipe variable, and refreshes the source checksum. This keeps architecture-specific wheel URLs pinned while allowing PyPI's per-file hash paths to change between releases.
 
 `variables` maps recipe scalars such as `_commit` or `_build` to capture templates.
 Only explicitly declared underscore-prefixed variables can change. GitHub
