@@ -1,0 +1,243 @@
+From 3ffaeb8189b4bac094b9d37cfc0b03ecb7736cb0 Mon Sep 17 00:00:00 2001
+From: Marco Ribeiro <marrbr@gmail.com>
+Date: Thu, 10 Dec 2026 11:06:54 -0300
+Subject: [PATCH] HID: microsoft: Add the Surface Laptop 8 keyboard backlight
+
+The Surface Laptop 8 keyboard is a HID device behind the Surface
+Aggregator Module (BUS_HOST, 045E:0089). Its descriptor has a Consumer
+page Keyboard Backlight collection (0x07) with:
+
+- a Set Level output report (0x7b), 0 to 12,
+- a Set Level feature report that holds the current level,
+- four Level Suggestion feature values (0x0517), 0, 3, 6 and 12 here,
+- a Next Level input button (0x0515), which is F5.
+
+hid-generic exposes no control for it. F5 still works, because the
+keyboard's firmware steps through the suggested levels by itself, but
+userspace cannot read or set the backlight, so nothing turns it off
+with the screen or offers brightness keys for it.
+
+Register a kbd_backlight LED for it. The keyboard accepts any level up
+to 12 but reports it back rounded down (1 reads as 0, 4 as 3, 5 as 4),
+so one step up can read back as the old level. Expose only the suggested
+levels instead, the ones F5 steps through, as brightness 1 to 3. Reads
+ask the keyboard, so they include changes made with F5.
+
+Set HID_QUIRK_INPUT_PER_APP, as hid-generic does, so the keyboard keeps
+the input devices it had.
+
+Tested on a Surface Laptop 8 13.8" (Snapdragon X2 Elite): levels 1 to 3
+set and read back, F5 changes show up in reads, and the keyboard keeps
+working with the same four input devices.
+
+Signed-off-by: Marco Ribeiro <marrbr@gmail.com>
+Assisted-by: Claude:claude-opus-5-5
+---
+ drivers/hid/hid-microsoft.c | 155 +++++++++++++++++++++++++++++++++++-
+ 1 file changed, 154 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/hid/hid-microsoft.c b/drivers/hid/hid-microsoft.c
+index a7d3493..0213836 100644
+--- a/drivers/hid/hid-microsoft.c
++++ b/drivers/hid/hid-microsoft.c
+@@ -15,7 +15,10 @@
+ #include <linux/device.h>
+ #include <linux/input.h>
+ #include <linux/hid.h>
++#include <linux/leds.h>
+ #include <linux/module.h>
++#include <linux/slab.h>
++#include <dt-bindings/leds/common.h>
+ 
+ #include "hid-ids.h"
+ 
+@@ -27,6 +30,21 @@
+ #define MS_DUPLICATE_USAGES	BIT(5)
+ #define MS_SURFACE_DIAL		BIT(6)
+ #define MS_QUIRK_FF		BIT(7)
++#define MS_KBD_BACKLIGHT	BIT(8)
++
++/* Consumer page Keyboard Backlight collection */
++#define MS_KBL_APPLICATION	(HID_UP_CONSUMER | 0x0007)
++#define MS_KBL_SET_LEVEL	(HID_UP_CONSUMER | 0x007b)
++#define MS_KBL_SUGGESTION	(HID_UP_CONSUMER | 0x0517)
++#define MS_KBL_MAX_LEVELS	8
++
++struct ms_kbd_backlight {
++	struct led_classdev cdev;
++	struct hid_device *hdev;
++	struct hid_field *output;	/* Set Level output: the level to apply */
++	struct hid_field *feature;	/* Set Level feature: the current level */
++	u32 levels[MS_KBL_MAX_LEVELS];	/* lit levels for brightness 1..max */
++};
+ 
+ struct ms_data {
+ 	unsigned long quirks;
+@@ -347,6 +365,131 @@ static int ms_input_configured(struct hid_device *hdev, struct hid_input *hidinp
+ 	return input_ff_create_memless(input_dev, NULL, ms_play_effect);
+ }
+ 
++static int ms_kbl_read(struct hid_device *hdev, struct hid_field *field, u32 *values)
++{
++	struct hid_report *report = field->report;
++	u32 len = hid_report_len(report);
++	u8 *buf;
++	int i, ret;
++
++	buf = hid_alloc_report_buf(report, GFP_KERNEL);
++	if (!buf)
++		return -ENOMEM;
++
++	ret = hid_hw_raw_request(hdev, report->id, buf, len,
++				 HID_FEATURE_REPORT, HID_REQ_GET_REPORT);
++	if (ret >= 0 && ret < len)
++		ret = -EIO;
++
++	if (ret >= 0) {
++		for (i = 0; i < field->report_count; i++)
++			values[i] = hid_field_extract(hdev, buf + (report->id ? 1 : 0),
++						      field->report_offset + i * field->report_size,
++						      field->report_size);
++		ret = 0;
++	}
++
++	kfree(buf);
++	return ret;
++}
++
++/*
++ * The keyboard's firmware changes the level itself when the backlight key is
++ * pressed, so ask the keyboard instead of trusting the last write.
++ */
++static enum led_brightness ms_kbl_get(struct led_classdev *cdev)
++{
++	struct ms_kbd_backlight *kbl = container_of(cdev, struct ms_kbd_backlight, cdev);
++	unsigned int i;
++	u32 level;
++
++	if (ms_kbl_read(kbl->hdev, kbl->feature, &level))
++		return cdev->brightness;
++
++	for (i = cdev->max_brightness; i > 0; i--)
++		if (level >= kbl->levels[i - 1])
++			break;
++
++	return i;
++}
++
++static int ms_kbl_set(struct led_classdev *cdev, enum led_brightness value)
++{
++	struct ms_kbd_backlight *kbl = container_of(cdev, struct ms_kbd_backlight, cdev);
++	struct hid_report *report = kbl->output->report;
++	u8 *buf;
++	int ret;
++
++	/* The LED core can pass a value above max_brightness on its delayed path */
++	value = min(value, cdev->max_brightness);
++
++	buf = hid_alloc_report_buf(report, GFP_KERNEL);
++	if (!buf)
++		return -ENOMEM;
++
++	hid_set_field(kbl->output, 0, value ? kbl->levels[value - 1] : 0);
++	hid_output_report(report, buf);
++	ret = hid_hw_raw_request(kbl->hdev, report->id, buf, hid_report_len(report),
++				 HID_OUTPUT_REPORT, HID_REQ_SET_REPORT);
++	kfree(buf);
++
++	return ret < 0 ? ret : 0;
++}
++
++/*
++ * The keyboard accepts any level up to the logical maximum, but reports it
++ * back rounded down, so expose only the levels it suggests, which are the
++ * ones its backlight key steps through.
++ */
++static int ms_kbd_backlight_init(struct hid_device *hdev)
++{
++	u32 values[MS_KBL_MAX_LEVELS];
++	struct ms_kbd_backlight *kbl;
++	struct hid_field *suggestions;
++	unsigned int i, n = 0;
++	int ret;
++
++	kbl = devm_kzalloc(&hdev->dev, sizeof(*kbl), GFP_KERNEL);
++	if (!kbl)
++		return -ENOMEM;
++
++	kbl->hdev = hdev;
++	kbl->output = hid_find_field(hdev, HID_OUTPUT_REPORT, MS_KBL_APPLICATION,
++				     MS_KBL_SET_LEVEL);
++	kbl->feature = hid_find_field(hdev, HID_FEATURE_REPORT, MS_KBL_APPLICATION,
++				      MS_KBL_SET_LEVEL);
++	suggestions = hid_find_field(hdev, HID_FEATURE_REPORT, MS_KBL_APPLICATION,
++				     MS_KBL_SUGGESTION);
++	if (!kbl->output || !kbl->feature || !suggestions ||
++	    kbl->output->report_count != 1 || kbl->feature->report_count != 1 ||
++	    suggestions->report_count > MS_KBL_MAX_LEVELS)
++		return -ENODEV;
++
++	ret = ms_kbl_read(hdev, suggestions, values);
++	if (ret)
++		return ret;
++
++	for (i = 0; i < suggestions->report_count; i++) {
++		if (!values[i])
++			continue;
++		if (values[i] > kbl->output->logical_maximum ||
++		    (n && values[i] <= kbl->levels[n - 1]))
++			return -EINVAL;
++		kbl->levels[n++] = values[i];
++	}
++
++	if (!n)
++		return -EINVAL;
++
++	kbl->cdev.name = "microsoft::" LED_FUNCTION_KBD_BACKLIGHT;
++	kbl->cdev.max_brightness = n;
++	kbl->cdev.flags = LED_RETAIN_AT_SHUTDOWN;
++	kbl->cdev.brightness_get = ms_kbl_get;
++	kbl->cdev.brightness_set_blocking = ms_kbl_set;
++
++	return devm_led_classdev_register(&hdev->dev, &kbl->cdev);
++}
++
+ static int ms_probe(struct hid_device *hdev, const struct hid_device_id *id)
+ {
+ 	unsigned long quirks = id->driver_data;
+@@ -364,7 +507,8 @@ static int ms_probe(struct hid_device *hdev, const struct hid_device_id *id)
+ 	if (quirks & MS_NOGET)
+ 		hdev->quirks |= HID_QUIRK_NOGET;
+ 
+-	if (quirks & MS_SURFACE_DIAL)
++	/* MS_KBD_BACKLIGHT: keep the input devices hid-generic would create */
++	if (quirks & (MS_SURFACE_DIAL | MS_KBD_BACKLIGHT))
+ 		hdev->quirks |= HID_QUIRK_INPUT_PER_APP;
+ 
+ 	ret = hid_parse(hdev);
+@@ -380,6 +524,12 @@ static int ms_probe(struct hid_device *hdev, const struct hid_device_id *id)
+ 		return ret;
+ 	}
+ 
++	if (quirks & MS_KBD_BACKLIGHT) {
++		ret = ms_kbd_backlight_init(hdev);
++		if (ret)
++			hid_warn(hdev, "keyboard backlight not available: %d\n", ret);
++	}
++
+ 	return 0;
+ }
+ static void ms_remove(struct hid_device *hdev)
+@@ -419,6 +569,9 @@ static const struct hid_device_id ms_devices[] = {
+ 	{ HID_USB_DEVICE(USB_VENDOR_ID_MICROSOFT, USB_DEVICE_ID_MS_COMFORT_KEYBOARD),
+ 		.driver_data = MS_ERGONOMY},
+ 
++	{ HID_DEVICE(BUS_HOST, HID_GROUP_ANY, USB_VENDOR_ID_MICROSOFT, 0x0089),
++		.driver_data = MS_KBD_BACKLIGHT },
++
+ 	{ HID_BLUETOOTH_DEVICE(USB_VENDOR_ID_MICROSOFT, USB_DEVICE_ID_MS_PRESENTER_8K_BT),
+ 		.driver_data = MS_PRESENTER },
+ 	{ HID_BLUETOOTH_DEVICE(USB_VENDOR_ID_MICROSOFT, 0x091B),
+-- 
+2.56.1
+
