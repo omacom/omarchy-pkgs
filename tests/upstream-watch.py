@@ -424,6 +424,7 @@ os.execv(os.environ['REAL_GIT'], ['git', *args])
         for extra in [{'variables': []}, {'fields': {'commit': 3}}, {'submodules': {'pkgver': 'libs/common'}},
                       {'allow_prerelease': 'false'}, {'sequence': 1}, {'mutable_sources': ['source:no']},
                       {'revision_variable': '_build'}, {'submodules': {'_commit': '../outside'}},
+                      {'pypi_files': {'_x86_path': 'wheel-{version}.whl'}},
                       {'allow_prerelase': True}]:
             with self.subTest(extra=extra), self.assertRaises(ValueError):
                 w.validate({**valid, **extra})
@@ -472,6 +473,28 @@ os.execv(os.environ['REAL_GIT'], ['git', *args])
         with patch.object(self.fetch, 'json', return_value={'info': {'version': '2.0'}, 'releases': {'2.0': [{'yanked': True}]}}):
             with self.assertRaisesRegex(ValueError, 'unyanked'):
                 w.discover({'pypi': 'tool'}, self.fetch)
+        watch = {'pypi': 'mistral-vibe', 'pypi_files': {
+            '_x86_64_path': 'mistral_vibe-{version}-cp312-abi3-manylinux_2_28_x86_64.whl',
+            '_aarch64_path': 'mistral_vibe-{version}-cp312-abi3-manylinux_2_28_aarch64.whl',
+        }}
+        data = {'info': {'version': '2.1'}, 'releases': {'2.1': [
+            {'filename': 'mistral_vibe-2.1-cp312-abi3-manylinux_2_28_x86_64.whl',
+             'url': 'https://files.pythonhosted.org/packages/aa/bb/x86.whl',
+             'upload_time_iso_8601': '2026-01-02T00:00:00Z'},
+            {'filename': 'mistral_vibe-2.1-cp312-abi3-manylinux_2_28_aarch64.whl',
+             'url': 'https://files.pythonhosted.org/packages/cc/dd/arm.whl',
+             'upload_time_iso_8601': '2026-01-02T00:01:00Z'},
+            {'filename': 'mistral_vibe-2.1-cp312-abi3-manylinux_2_28_x86_64.whl',
+             'url': 'https://files.pythonhosted.org/packages/ignored/yanked.whl',
+             'upload_time_iso_8601': '2026-01-02T00:02:00Z', 'yanked': True},
+        ]}}
+        with patch.object(self.fetch, 'json', return_value=data):
+            release = w.select_release(w.discover(watch, self.fetch))
+        self.assertEqual(release['pkgver'], '2.1')
+        self.assertEqual(w.resolve_release_fields(watch, release, self.fetch)['variables'], {
+            '_x86_64_path': 'packages/aa/bb/x86.whl',
+            '_aarch64_path': 'packages/cc/dd/arm.whl',
+        })
         archive = self.root / 'vendor.zip'
         with zipfile.ZipFile(archive, 'w') as z:
             z.writestr('driver/yt6801-1.0.34.tar.gz', 'not executed or extracted')
