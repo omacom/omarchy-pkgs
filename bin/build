@@ -8,10 +8,13 @@ BUILD_ROOT=$(realpath "${BASH_SOURCE[0]%/*}/..")
 source "$BUILD_ROOT/helpers/message-helpers.sh"
 source "$BUILD_ROOT/helpers/docker-helpers.sh"
 source "$BUILD_ROOT/helpers/paths.sh"
+source "$BUILD_ROOT/helpers/package-metadata.sh"
 
 print_header "Omarchy Package Builder"
 
 DRY_RUN=false
+PACKAGES=""
+OMARCHY_SRC_DIR=""
 
 # Knobs for builds driven from CI or resumed by hand. Each defaults to the
 # historical behaviour, so an unadorned `bin/build` is unchanged.
@@ -30,9 +33,13 @@ DRY_RUN=false
 #                                   with --nodeps (see build/build.sh); only
 #                                   for a pipeline that verifies the install
 #                                   transaction afterwards.
+#   OMARCHY_FORCE_BUILD=true        build explicitly named --package targets
+#                                   even when the published channel already
+#                                   holds master's version.
 KEEP_BUILD_WORKSPACE=${OMARCHY_KEEP_BUILD_WORKSPACE:-0}
 SKIP_BUILDER_IMAGE=${OMARCHY_SKIP_BUILDER_IMAGE:-0}
 DEFER_RUNTIME_DEPS=${OMARCHY_DEFER_RUNTIME_DEPS:-false}
+FORCE_BUILD=${OMARCHY_FORCE_BUILD:-false}
 
 # Parse command line arguments
 while [[ $# -gt 0 ]]; do
@@ -64,6 +71,11 @@ while [[ $# -gt 0 ]]; do
     DRY_RUN=true
     shift
     ;;
+  --omarchy-src)
+    [[ $# -ge 2 && -n "$2" ]] || { print_error "--omarchy-src requires a non-empty directory"; exit 1; }
+    OMARCHY_SRC_DIR="$2"
+    shift 2
+    ;;
   -h | --help)
     echo "Usage: $0 [OPTIONS]"
     echo ""
@@ -72,6 +84,7 @@ while [[ $# -gt 0 ]]; do
     echo "  --mirror <mirror>    Mirror to use (edge, rc, or stable, default: edge)"
     echo "  --package <names>    Build only the specified package(s) (space-separated)"
     echo "  --dry-run           Show what would build without running makepkg"
+    echo "  --omarchy-src <dir> Mount a pre-fetched omarchy checkout read-only into package builds"
     echo "  -h, --help           Show this help message"
     echo ""
     echo "This script builds packages from pkgbuilds/ based on .omarchy/package.json:"
@@ -92,6 +105,7 @@ while [[ $# -gt 0 ]]; do
     echo "  OMARCHY_KEEP_BUILD_WORKSPACE=1   keep build-output and reuse packages already there"
     echo "  OMARCHY_SKIP_BUILDER_IMAGE=1     use the existing builder image instead of building it"
     echo "  OMARCHY_DEFER_RUNTIME_DEPS=true  build the omarchy pair with --nodeps (transaction verified later)"
+    echo "  OMARCHY_FORCE_BUILD=true         build named --package targets even when already published"
     echo "  OMARCHY_PUBLISHED_REPO_URL=<url> channel to plan and resolve against when no local tree exists"
     echo "                                   (default https://pkgs.omarchy.org; empty disables the fallback)"
     echo ""
@@ -109,6 +123,18 @@ require_valid_arch "$ARCH"
 if [[ $DEFER_RUNTIME_DEPS != "false" && $DEFER_RUNTIME_DEPS != "true" ]]; then
   print_error "OMARCHY_DEFER_RUNTIME_DEPS must be true or false"
   exit 1
+fi
+
+if [[ $FORCE_BUILD != "false" && $FORCE_BUILD != "true" ]]; then
+  print_error "OMARCHY_FORCE_BUILD must be true or false"
+  exit 1
+fi
+if [[ $FORCE_BUILD == "true" ]]; then
+  read -ra _force_pkgs <<<"$PACKAGES"
+  if (( ${#_force_pkgs[@]} == 0 )); then
+    print_error "OMARCHY_FORCE_BUILD requires --package"
+    exit 1
+  fi
 fi
 
 # Deferring runtime dependencies is only sound for the omarchy pair, and only
@@ -137,8 +163,27 @@ if [[ $DEFER_RUNTIME_DEPS == "true" ]]; then
   fi
 fi
 
+# The builder image every requested package builds in: the target itself, or
+# x86_64 for a package that cross-compiles there (package_build_host). One
+# image serves the whole run, so the requested packages have to agree. A dry
+# run runs no image: it plans the whole selection, whatever builds it.
+BUILDER_ARCH=$ARCH
+builder_chosen_by=""
+for package in $PACKAGES; do
+  package_builder=$(package_build_host "$package" "$ARCH")
+  if [[ -n $builder_chosen_by && $package_builder != "$BUILDER_ARCH" && $DRY_RUN != true ]]; then
+    print_error "$package builds for $ARCH on $package_builder, $builder_chosen_by on $BUILDER_ARCH: build them separately"
+    exit 1
+  fi
+  BUILDER_ARCH=$package_builder
+  builder_chosen_by=$package
+done
+
 # Show target architecture and mirror after parsing args
 print_info "Target architecture: $ARCH"
+if [[ $BUILDER_ARCH != "$ARCH" ]]; then
+  print_info "Builder architecture: $BUILDER_ARCH (cross build)"
+fi
 print_info "Mirror: $MIRROR"
 print_info "Build workspace: $BUILD_OUTPUT_DIR"
 print_info "Final output: $REPO_DIR"
@@ -149,10 +194,12 @@ fi
 if [[ "$DRY_RUN" == true ]]; then
   print_warning "DRY RUN MODE - build plan only; no container or makepkg will run"
   ARCH="$ARCH" \
+    BUILDER_ARCH=any \
     MIRROR="$MIRROR" \
     PACKAGES="$PACKAGES" \
     DRY_RUN=true \
     DEFER_RUNTIME_DEPS="$DEFER_RUNTIME_DEPS" \
+    OMARCHY_FORCE_BUILD="$FORCE_BUILD" \
     PKGBUILDS_DIR="$PKGBUILDS_DIR" \
     BUILD_OUTPUT_DIR="$BUILD_OUTPUT_DIR" \
     FINAL_OUTPUT_DIR="$REPO_DIR" \
@@ -165,15 +212,22 @@ fi
 # Create directories if they don't exist
 mkdir -p "$BUILD_OUTPUT_DIR" "$REPO_DIR" "$SRC_DIR"
 
+if [[ -n "$OMARCHY_SRC_DIR" ]]; then
+  [[ -d "$OMARCHY_SRC_DIR" ]] || { print_error "--omarchy-src directory not found: $OMARCHY_SRC_DIR"; exit 1; }
+  OMARCHY_SRC_DIR=$(realpath -- "$OMARCHY_SRC_DIR")
+  [[ "$OMARCHY_SRC_DIR" != *:* ]] || { print_error "--omarchy-src path must not contain ':'"; exit 1; }
+fi
+
 # Check the selected container engine is available
 check_engine
 
-# A foreign target architecture runs under QEMU user emulation. Probe by
-# actually running a container for the target platform: that is the only
-# test that covers both "binfmt not registered" and "registered but broken".
+# A foreign builder architecture runs under QEMU user emulation. Probe by
+# actually running a container for that platform: that is the only test that
+# covers both "binfmt not registered" and "registered but broken". A cross
+# build runs its builder natively and needs no emulation.
 HOST_ARCH=$(uname -m)
 [[ "$HOST_ARCH" == "arm64" ]] && HOST_ARCH=aarch64
-if [[ "$HOST_ARCH" != "$ARCH" ]]; then
+if [[ "$HOST_ARCH" != "$BUILDER_ARCH" ]]; then
   PROBE_IMAGE="alpine:3.21"
   [[ "$CONTAINER_ENGINE" == "podman" ]] && PROBE_IMAGE="docker.io/library/alpine:3.21"
 
@@ -181,17 +235,17 @@ if [[ "$HOST_ARCH" != "$ARCH" ]]; then
   # before the basic probe, because an F-only registration can start an ARM
   # container but silently breaks sudo inside it.
   if [[ "$CONTAINER_ENGINE" == "podman" ]]; then
-    setup_qemu "$ARCH"
+    setup_qemu "$BUILDER_ARCH"
   fi
 
-  if ! "$CONTAINER_ENGINE" run "${CONTAINER_RUN_ARGS[@]}" --rm "$(get_platform_arg "$ARCH")" "$PROBE_IMAGE" /bin/true >/dev/null 2>&1; then
+  if ! "$CONTAINER_ENGINE" run "${CONTAINER_RUN_ARGS[@]}" --rm "$(get_platform_arg "$BUILDER_ARCH")" "$PROBE_IMAGE" /bin/true >/dev/null 2>&1; then
     if [[ "$CONTAINER_ENGINE" == "podman" ]]; then
-      print_error "QEMU $ARCH is registered, but the container probe failed"
+      print_error "QEMU $BUILDER_ARCH is registered, but the container probe failed"
       print_info "Refresh the registration with: sudo systemctl restart systemd-binfmt"
       exit 1
     else
-      print_info "Setting up QEMU for $ARCH emulation on this $HOST_ARCH host..."
-      setup_qemu "$ARCH"
+      print_info "Setting up QEMU for $BUILDER_ARCH emulation on this $HOST_ARCH host..."
+      setup_qemu "$BUILDER_ARCH"
     fi
   fi
 fi
@@ -217,7 +271,7 @@ fi
 # already (a workflow building it once with an external BuildKit cache). A
 # missing image is an error rather than a silent rebuild: the point of the
 # flag is that every job runs the same bytes.
-IMAGE_TAG="omarchy-pkg-builder:latest-$ARCH-$MIRROR"
+IMAGE_TAG="omarchy-pkg-builder:latest-$BUILDER_ARCH-$MIRROR"
 if [[ $SKIP_BUILDER_IMAGE == "1" ]]; then
   if ! "$CONTAINER_ENGINE" image inspect "$IMAGE_TAG" >/dev/null 2>&1; then
     print_error "Prepared builder image is unavailable: $IMAGE_TAG"
@@ -225,7 +279,7 @@ if [[ $SKIP_BUILDER_IMAGE == "1" ]]; then
   fi
   print_info "Using prepared builder image: $IMAGE_TAG"
 else
-  build_docker_image "$BUILD_DIR" "$ARCH" "$MIRROR"
+  build_docker_image "$BUILD_DIR" "$BUILDER_ARCH" "$MIRROR"
 fi
 
 print_info "Planning isolated package builds..."
@@ -236,9 +290,9 @@ mkdir -p "$REPO_DIR"
 
 # Share downloaded archives, never /var/lib/pacman or an installed root.
 # Channel/architecture separation preserves each mirror's dependency set.
-PACKAGE_CACHE_DIR="$BUILD_ROOT/cache/pacman/$MIRROR/$ARCH"
+PACKAGE_CACHE_DIR="$BUILD_ROOT/cache/pacman/$MIRROR/$BUILDER_ARCH"
 mkdir -p "$PACKAGE_CACHE_DIR"
-PLAN_DIR=$(mktemp -d "$SRC_DIR/build-plan.XXXXXX")
+PLAN_DIR=$(mktemp -d "$BUILD_ROOT/cache/build-plan.XXXXXX")
 trap 'rm -rf "$PLAN_DIR"' EXIT
 # Keep manifest directories host-owned so cleanup also works when Docker's
 # builder uid differs from the caller (as on GitHub runners).
@@ -251,19 +305,47 @@ if [[ "$CONTAINER_ENGINE" == "docker" ]]; then
   make_dir_writable "$PLAN_DIR"
 fi
 
-# Build Docker arguments
+# The source tree takes the rest of the disk writes: a linux-omarchy tree
+# with debug info peaked at 31.5 GB. Build in memory on hosts with room for
+# that (the 64 GB x86 builders report about 62 GiB); smaller hosts, such as
+# the aarch64 runners, keep it on disk. Podman-created images can leave
+# WORKDIR owned by a remapped uid, so there /src is either the tmpfs or the
+# existing host-user-owned workspace, never the image's own directory.
+SRC_MOUNT_ARGS=()
+EXPORT_MESON_LOGS=1
+mem_kib=$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo 2>/dev/null || echo 0)
+if (( ${mem_kib:-0} >= 56 * 1024 * 1024 )); then
+  SRC_MOUNT_ARGS+=(--tmpfs "/src:rw,exec,nosuid,nodev,mode=1777,size=40g")
+elif [[ "$CONTAINER_ENGINE" == "podman" ]]; then
+  SRC_MOUNT_ARGS+=(-v "$SRC_DIR:/src")
+  EXPORT_MESON_LOGS=0
+fi
+
+# Runs inside the container when /src is ephemeral (Docker overlay or tmpfs)
+# so failed meson test logs reach a staging mount before --rm discards /src.
+MESON_LOG_WRAPPER='/build/build.sh
+rc=$?
+if (( rc != 0 )) && [[ -d "/src/$BUILD_PACKAGE" ]]; then
+  (
+    cd /src &&
+    find "./$BUILD_PACKAGE" -type f -path "*/meson-logs/*"       -exec cp --parents --no-preserve=mode -t /src-export -- {} +
+  ) 2>/dev/null || true
+  chmod -R a+rwX /src-export 2>/dev/null || true
+fi
+exit "$rc"'
+
+# Build Docker arguments shared by planning and package builds.
 DOCKER_ARGS=(
   --rm
   -e ARCH="$ARCH"
+  -e BUILDER_ARCH="$BUILDER_ARCH"
   -e MIRROR="$MIRROR"
   -e PACKAGES="$PACKAGES"
   -e OMARCHY_RC_PINS="${OMARCHY_RC_PINS:-}"
   -e OMARCHY_PUBLISHED_REPO_URL="${OMARCHY_PUBLISHED_REPO_URL-https://pkgs.omarchy.org}"
   -e DEFER_RUNTIME_DEPS="$DEFER_RUNTIME_DEPS"
+  -e OMARCHY_FORCE_BUILD="$FORCE_BUILD"
   -e BUILD_PLAN_DIR=/build-plan
-  -v "$PLAN_DIR:/build-plan"
-  -v "$PACKAGE_CACHE_DIR:/var/cache/pacman/pkg"
-  -v "$BUILD_ROOT/build-output:/build-output"
   -v "$REPO_ROOT:/pkgs.omarchy.org:ro"
   -v "$BUILD_DIR:/build:ro"
   -v "$BUILD_ROOT/helpers:/helpers:ro"
@@ -276,25 +358,15 @@ DOCKER_ARGS=(
   --tmpfs "/tmp:rw,exec,nosuid,nodev,mode=1777,size=16g"
 )
 
-# The source tree takes the rest of the disk writes: a linux-omarchy tree
-# with debug info peaked at 31.5 GB. Build in memory on hosts with room for
-# that (the 64 GB x86 builders report about 62 GiB); smaller hosts, such as
-# the aarch64 runners, keep it on disk. Podman-created images can leave
-# WORKDIR owned by a remapped uid, so there /src is either the tmpfs or the
-# existing host-user-owned workspace, never the image's own directory.
-mem_kib=$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo 2>/dev/null || echo 0)
-if (( ${mem_kib:-0} >= 56 * 1024 * 1024 )); then
-  DOCKER_ARGS+=(--tmpfs "/src:rw,exec,nosuid,nodev,mode=1777,size=40g")
-elif [[ "$CONTAINER_ENGINE" == "podman" ]]; then
-  DOCKER_ARGS+=(-v "$SRC_DIR:/src")
-fi
-
 # Plan once against the published database, then keep that order throughout
 # the run. Each package sees the staged artifacts but starts with a fresh
-# pacman database and root filesystem, even after a failed build.
-PLATFORM_ARG=$(get_platform_arg "$ARCH")
+# pacman database and root filesystem, even after a failed build. Use /tmp as
+# workdir so planning never depends on the image's /src under rootless Podman.
+PLATFORM_ARG=$(get_platform_arg "$BUILDER_ARCH")
 
 "$CONTAINER_ENGINE" run "${CONTAINER_RUN_ARGS[@]}" "$PLATFORM_ARG" "${DOCKER_ARGS[@]}" \
+  -w /tmp \
+  -v "$PLAN_DIR:/build-plan" \
   -e DRY_RUN=true "$IMAGE_TAG" /build/build.sh
 
 mapfile -t ORDERED_PACKAGES < "$PLAN_DIR/packages"
@@ -303,8 +375,11 @@ SUCCESSFUL_PACKAGES=()
 FAILED_PACKAGES=()
 BLOCKED_PACKAGES=()
 declare -A BUILD_STATUS=()
+REPO_INITIALIZED=0
+LOG_DEST="$SRC_DIR/test-logs/$MIRROR/$ARCH"
 
 for package in "${ORDERED_PACKAGES[@]}"; do
+  rm -rf -- "${LOG_DEST:?}/${package:?}"
   blocked_by=""
   while read -r consumer dependency; do
     if [[ "$consumer" == "$package" && "${BUILD_STATUS[$dependency]:-}" != success ]]; then
@@ -320,14 +395,65 @@ for package in "${ORDERED_PACKAGES[@]}"; do
     continue
   fi
 
+  # Isolate each package's /build-plan writes (repository-initialized and its
+  # own artifacts manifest) from the shared plan files, which stay read-only.
+  pkg_plan_dir=$(mktemp -d "$PLAN_DIR/run.XXXXXX")
+  mkdir -p "$pkg_plan_dir/artifacts"
+  # Pre-create host-owned mountpoint stubs so rootful Docker does not leave
+  # root-owned files behind when overlaying the read-only plan files.
+  : > "$pkg_plan_dir/packages"
+  : > "$pkg_plan_dir/dependencies"
+  if (( REPO_INITIALIZED )); then
+    : > "$pkg_plan_dir/repository-initialized"
+  fi
+  if [[ "$CONTAINER_ENGINE" == "docker" ]]; then
+    make_dir_writable "$pkg_plan_dir"
+  fi
+
+  pkg_docker_args=(
+    "${DOCKER_ARGS[@]}"
+    "${SRC_MOUNT_ARGS[@]}"
+    -v "$PACKAGE_CACHE_DIR:/var/cache/pacman/pkg"
+    -v "$pkg_plan_dir:/build-plan"
+    -v "$PLAN_DIR/packages:/build-plan/packages:ro"
+    -v "$PLAN_DIR/dependencies:/build-plan/dependencies:ro"
+    -v "$BUILD_OUTPUT_DIR:/build-output/$MIRROR/$ARCH"
+  )
+  if [[ -n "$OMARCHY_SRC_DIR" ]]; then
+    pkg_docker_args+=(-v "$OMARCHY_SRC_DIR:/omarchy-src:ro" -e OMARCHY_SRC=/omarchy-src)
+  fi
+  pkg_log_dir=""
+  pkg_cmd=(/build/build.sh)
+  if (( EXPORT_MESON_LOGS )); then
+    pkg_log_dir=$(mktemp -d "$PLAN_DIR/logs.XXXXXX")
+    if [[ "$CONTAINER_ENGINE" == "docker" ]]; then
+      make_dir_writable "$pkg_log_dir"
+    fi
+    pkg_docker_args+=(-v "$pkg_log_dir:/src-export")
+    pkg_cmd=(bash -c "$MESON_LOG_WRAPPER")
+  fi
+
   print_info "Building $package in a fresh container..."
-  if "$CONTAINER_ENGINE" run "${CONTAINER_RUN_ARGS[@]}" "$PLATFORM_ARG" "${DOCKER_ARGS[@]}" \
-    -e BUILD_PACKAGE="$package" "$IMAGE_TAG" /build/build.sh; then
+  if "$CONTAINER_ENGINE" run "${CONTAINER_RUN_ARGS[@]}" "$PLATFORM_ARG" "${pkg_docker_args[@]}" \
+    -e BUILD_PACKAGE="$package" "$IMAGE_TAG" "${pkg_cmd[@]}"; then
+    if [[ -f "$pkg_plan_dir/artifacts/$package" ]]; then
+      cp "$pkg_plan_dir/artifacts/$package" "$PLAN_DIR/artifacts/$package"
+    fi
     BUILD_STATUS[$package]=success
     SUCCESSFUL_PACKAGES+=("$package")
   else
     BUILD_STATUS[$package]=failed
     FAILED_PACKAGES+=("$package")
+    # Persist exported meson logs under a mirror/arch-scoped path in $SRC_DIR
+    # owned by the host caller, matching build-pr.yml's src/**/meson-logs/ glob
+    # without touching other source trees or concurrent builds.
+    if [[ -n "$pkg_log_dir" && -d "$pkg_log_dir/$package" ]]; then
+      mkdir -p "$LOG_DEST"
+      cp -R -- "$pkg_log_dir/$package" "$LOG_DEST/"
+    fi
+  fi
+  if [[ -e "$pkg_plan_dir/repository-initialized" ]]; then
+    REPO_INITIALIZED=1
   fi
 done
 

@@ -30,36 +30,48 @@ if [[ ${1:-} == --channels ]]; then
   channels=${2:-}
   shift $(( $# > 1 ? 2 : 1 ))
 fi
-[[ -n $channels && $# -gt 0 ]] || { echo "::error::usage: unpublish-plan --channels \"<edge rc stable>\" <pkgbase...>" >&2; exit 1; }
-for c in $channels; do
+[[ "$channels" != *$'\n'* && "$channels" != *$'\r'* ]] || { echo "::error::Channels must be a single space-separated line" >&2; exit 1; }
+IFS=' ' read -r -a channel_list <<< "$channels"
+(( ${#channel_list[@]} && $# > 0 )) || { echo "::error::usage: unpublish-plan --channels \"<edge rc stable>\" <pkgbase...>" >&2; exit 1; }
+for c in "${channel_list[@]}"; do
   [[ $c == edge || $c == rc || $c == stable ]] || { echo "::error::Unknown channel: $c" >&2; exit 1; }
 done
 
-# The pkgbase a recipe builds for an architecture. Unlike package_pkgbase, a
-# PKGBUILD that fails to source is an error rather than its directory's name:
-# a recipe missing from the lookup would read as gone and be retired.
-recipe_pkgbase() { # recipe_pkgbase <pkgdir> <arch>
+# The pkgbase and every split pkgname a recipe builds for an architecture.
+# Unlike package_pkgbase, a PKGBUILD that fails to source is an error rather
+# than its directory's name: a recipe missing from the lookup would read as
+# gone and be retired.
+recipe_names() { # recipe_names <pkgdir> <arch>
   (cd "$1" && env -u OMARCHY_SRC CARCH="$2" bash -c '
     source PKGBUILD >/dev/null 2>&1 || exit 1
     base=${pkgbase:-${pkgname[0]:-}}
-    [[ -n $base ]] && printf "%s\n" "$base"
+    [[ -n $base ]] || exit 1
+    printf "%s\n" "$base" "${pkgname[@]}"
+    if [[ " ${arch[*]:-} " != " any " && " ${options[*]:-} " != *" !debug "* ]]; then
+      printf "%s-debug\n" "$base"
+    fi
   ')
 }
 
-# Recipes by the pkgbase they build on each architecture.
+# Recipes by every pkgbase and split pkgname they build on each architecture.
 declare -A RECIPE=()
 for arch in "${ARCHES[@]}"; do
   while IFS= read -r pkgdir; do
-    base=$(recipe_pkgbase "$pkgdir" "$arch") || { echo "::error::Cannot read pkgbuilds/${pkgdir##*/}/PKGBUILD for $arch; not planning anything" >&2; exit 1; }
-    RECIPE[$arch/$base]=$pkgdir
+    names=$(recipe_names "$pkgdir" "$arch") || { echo "::error::Cannot read pkgbuilds/${pkgdir##*/}/PKGBUILD for $arch; not planning anything" >&2; exit 1; }
+    package_supports_arch "$pkgdir" "$arch" || continue
+    while IFS= read -r name; do
+      [[ -n $name ]] && RECIPE[$arch/$name]=$pkgdir
+    done <<< "$names"
   done < <(package_dirs)
 done
 
 declare -A retire=()
 for p in "$@"; do
-  [[ $p =~ ^[a-z0-9@._+-]+$ ]] || { echo "::error::Not a package name: $p" >&2; exit 1; }
+  # A leading - would reach unpublish-packages as an option; CR/LF would split GitHub workflow commands.
+  [[ "$p" != *$'\n'* && "$p" != *$'\r'* ]] || { echo "::error::Package names must be single-line" >&2; exit 1; }
+  [[ $p =~ ^[a-z0-9@._+][a-z0-9@._+-]*$ ]] || { echo "::error::Not a package name: $p" >&2; exit 1; }
   kept=0 asked=0
-  for c in $channels; do
+  for c in "${channel_list[@]}"; do
     for arch in "${ARCHES[@]}"; do
       asked=$((asked + 1))
       pkgdir=${RECIPE[$arch/$p]:-}

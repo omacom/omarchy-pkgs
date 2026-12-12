@@ -1,0 +1,219 @@
+From 226b0c74092df406f0e0adfe8b7f5b979f33c659 Mon Sep 17 00:00:00 2001
+From: Birk Skyum <birk.skyum@pm.me>
+Date: Mon, 7 Dec 2026 05:21:00 +0100
+Subject: [PATCH] drm/msm/dp: only enable MSA timing ignore for eDP panels with
+ vblank-only mode pairs
+
+Patch 2708 enabled DP_MSA_TIMING_PAR_IGNORE_EN (DPCD 0x107 bit 7) on
+every eDP sink that advertises DP_MSA_TIMING_PAR_IGNORED. Some
+single-mode eDP panels, including the ThinkPad X13s Gen 1 LG Display
+LGD 0x0727 (1920x1200@60), advertise DP_MSA_TIMING_PAR_IGNORED in DPCD
+0x007 yet go blank as soon as DP_MSA_TIMING_PAR_IGNORE_EN is written
+(omacom/omarchy-pkgs#4947).
+
+Record validated eDP modes in msm_edp_bridge_mode_valid() under
+plugged_lock and only set DP_MSA_TIMING_PAR_IGNORE_EN during link
+training once at least two modes differing solely in vertical blanking
+have been observed and the stream is neither DSC-compressed nor
+YUV 4:2:0. Panels with vblank-only refresh pairs such as the Surface
+Laptop 7 and Surface Laptop 8 keep seamless refresh switching, while
+single-mode panels leave DPCD 0x107 bit 7 clear.
+
+Signed-off-by: Birk Skyum <birk.skyum@pm.me>
+---
+ drivers/gpu/drm/msm/dp/dp_ctrl.c    |  9 ++-
+ drivers/gpu/drm/msm/dp/dp_display.c | 92 +++++++++++++++++++++++++++++
+ drivers/gpu/drm/msm/dp/dp_display.h |  2 +
+ drivers/gpu/drm/msm/dp/dp_drm.c     |  2 +
+ drivers/gpu/drm/msm/dp/dp_panel.h   |  2 +
+ 5 files changed, 106 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/msm/dp/dp_ctrl.c b/drivers/gpu/drm/msm/dp/dp_ctrl.c
+index 39ed3ac..65f3702 100644
+--- a/drivers/gpu/drm/msm/dp/dp_ctrl.c
++++ b/drivers/gpu/drm/msm/dp/dp_ctrl.c
+@@ -139,7 +139,7 @@ struct msm_dp_vc_tu_mapping_table {
+ static bool msm_dp_ctrl_edp_msa_ignore = true;
+ module_param_named(edp_msa_ignore, msm_dp_ctrl_edp_msa_ignore, bool, 0444);
+ MODULE_PARM_DESC(edp_msa_ignore,
+-		 "set MSA_TIMING_PAR_IGNORE_EN on eDP sinks that support it (default true)");
++		 "set MSA_TIMING_PAR_IGNORE_EN on eDP sinks with vblank-only refresh modes (default true)");
+ 
+ struct msm_dp_ctrl_private {
+ 	struct msm_dp_ctrl msm_dp_ctrl;
+@@ -2111,10 +2111,17 @@ static int msm_dp_ctrl_link_train(struct msm_dp_ctrl_private *ctrl,
+ 	 * timing while the source stretches the vertical blanking. Asking for
+ 	 * that lets a mode that differs only in vertical blanking be switched
+ 	 * to without retraining the link (eDP 1.4b, DPCD 0x107 bit 7).
++	 * Only request it when the panel actually exposes a vblank-only mode
++	 * pair and the stream is neither compressed nor YUV 4:2:0, since some
++	 * single-mode eDP panels (such as the ThinkPad X13s LGD 0x0727) set
++	 * DP_MSA_TIMING_PAR_IGNORED yet go blank when bit 7 is enabled.
+ 	 */
+ 	msa_ignore = msm_dp_ctrl_edp_msa_ignore &&
+ 		     panel->connector &&
+ 		     panel->connector->connector_type == DRM_MODE_CONNECTOR_eDP &&
++		     READ_ONCE(panel->has_vblank_modes) &&
++		     !panel->msm_dp_mode.dsc_en &&
++		     !panel->msm_dp_mode.out_fmt_is_yuv_420 &&
+ 		     (dpcd[DP_DOWN_STREAM_PORT_COUNT] & DP_MSA_TIMING_PAR_IGNORED);
+ 	if (msa_ignore)
+ 		encoding[0] |= DP_MSA_TIMING_PAR_IGNORE_EN;
+diff --git a/drivers/gpu/drm/msm/dp/dp_display.c b/drivers/gpu/drm/msm/dp/dp_display.c
+index b7cf542..3f10a64 100644
+--- a/drivers/gpu/drm/msm/dp/dp_display.c
++++ b/drivers/gpu/drm/msm/dp/dp_display.c
+@@ -46,6 +46,22 @@ enum {
+ 	ISR_HPD_REPLUG_COUNT,
+ };
+ 
++#define MSM_DP_MAX_EDP_MODES 16
++
++struct msm_dp_vtiming_mode {
++	int clock;
++	u16 hdisplay;
++	u16 hsync_start;
++	u16 hsync_end;
++	u16 htotal;
++	u16 hskew;
++	u16 vdisplay;
++	int vsync_width;
++	u16 vscan;
++	u16 vtotal;
++	u32 flags;
++};
++
+ struct msm_dp_display_private {
+ 	int irq;
+ 
+@@ -68,6 +84,8 @@ struct msm_dp_display_private {
+ 
+ 	struct mutex plugged_lock;
+ 	bool plugged;
++	struct msm_dp_vtiming_mode edp_modes[MSM_DP_MAX_EDP_MODES];
++	unsigned int num_edp_modes;
+ 
+ 	/*
+ 	 * Latest status from hpd_notify(), handled by hpd_work. A Type-C port
+@@ -1288,6 +1306,80 @@ void msm_dp_display_edp_read_caps_early(struct msm_dp *msm_dp_display)
+ 		   dp->panel->dpcd[DP_DPCD_REV], dp->panel->dsc_capable);
+ }
+ 
++static bool msm_dp_vtiming_same_base(const struct msm_dp_vtiming_mode *a,
++				     const struct drm_display_mode *b)
++{
++	return a->clock == b->clock &&
++	       a->hdisplay == b->hdisplay &&
++	       a->hsync_start == b->hsync_start &&
++	       a->hsync_end == b->hsync_end &&
++	       a->htotal == b->htotal &&
++	       a->hskew == b->hskew &&
++	       a->vdisplay == b->vdisplay &&
++	       a->vsync_width == b->vsync_end - b->vsync_start &&
++	       a->vscan == b->vscan &&
++	       a->flags == b->flags;
++}
++
++/**
++ * msm_dp_display_edp_record_mode - detect eDP modes that differ only in vblank
++ * @msm_dp_display: the DP display
++ * @mode: validated eDP mode from mode_valid
++ *
++ * DP_MSA_TIMING_PAR_IGNORE_EN (DPCD 0x107 bit 7) is only needed for seamless
++ * refresh-rate switches between modes that share pixel clock and horizontal
++ * timing and differ only in vertical blanking. Some single-mode eDP panels
++ * (such as the ThinkPad X13s LGD 0x0727) advertise DP_MSA_TIMING_PAR_IGNORED
++ * yet go blank when bit 7 is set. Record validated modes so link training only
++ * enables MSA timing ignore once a compatible mode pair has been observed.
++ */
++void msm_dp_display_edp_record_mode(struct msm_dp *msm_dp_display,
++				    const struct drm_display_mode *mode)
++{
++	struct msm_dp_display_private *dp;
++	unsigned int i;
++
++	if (!msm_dp_display->is_edp)
++		return;
++
++	dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
++	if (!dp->panel || READ_ONCE(dp->panel->has_vblank_modes))
++		return;
++
++	guard(mutex)(&dp->plugged_lock);
++
++	if (READ_ONCE(dp->panel->has_vblank_modes))
++		return;
++
++	for (i = 0; i < dp->num_edp_modes; i++) {
++		if (!msm_dp_vtiming_same_base(&dp->edp_modes[i], mode))
++			continue;
++		if (dp->edp_modes[i].vtotal != mode->vtotal) {
++			WRITE_ONCE(dp->panel->has_vblank_modes, true);
++			drm_dbg_dp(dp->drm_dev,
++				   "eDP vblank-only mode pair detected (vtotal %u vs %u)\n",
++				   dp->edp_modes[i].vtotal, mode->vtotal);
++		}
++		return;
++	}
++
++	if (dp->num_edp_modes < ARRAY_SIZE(dp->edp_modes)) {
++		dp->edp_modes[dp->num_edp_modes++] = (struct msm_dp_vtiming_mode){
++			.clock = mode->clock,
++			.hdisplay = mode->hdisplay,
++			.hsync_start = mode->hsync_start,
++			.hsync_end = mode->hsync_end,
++			.htotal = mode->htotal,
++			.hskew = mode->hskew,
++			.vdisplay = mode->vdisplay,
++			.vsync_width = mode->vsync_end - mode->vsync_start,
++			.vscan = mode->vscan,
++			.vtotal = mode->vtotal,
++			.flags = mode->flags,
++		};
++	}
++}
++
+ /**
+  * msm_dp_display_mode_valid - callback to determine if specified mode is valid
+  * @dp: Pointer to dp display structure
+diff --git a/drivers/gpu/drm/msm/dp/dp_display.h b/drivers/gpu/drm/msm/dp/dp_display.h
+index 86176ee..4e4a5fa 100644
+--- a/drivers/gpu/drm/msm/dp/dp_display.h
++++ b/drivers/gpu/drm/msm/dp/dp_display.h
+@@ -43,5 +43,7 @@ enum drm_mode_status msm_dp_display_mode_valid(struct msm_dp *dp,
+ 					       const struct drm_display_info *info,
+ 					       const struct drm_display_mode *mode);
+ void msm_dp_display_edp_read_caps_early(struct msm_dp *msm_dp_display);
++void msm_dp_display_edp_record_mode(struct msm_dp *msm_dp_display,
++				    const struct drm_display_mode *mode);
+ 
+ #endif /* _DP_DISPLAY_H_ */
+diff --git a/drivers/gpu/drm/msm/dp/dp_drm.c b/drivers/gpu/drm/msm/dp/dp_drm.c
+index dbb7288..fde9be5 100644
+--- a/drivers/gpu/drm/msm/dp/dp_drm.c
++++ b/drivers/gpu/drm/msm/dp/dp_drm.c
+@@ -263,6 +263,8 @@ static enum drm_mode_status msm_edp_bridge_mode_valid(struct drm_bridge *bridge,
+ 	if (mode_pclk_khz > DP_MAX_PIXEL_CLK_KHZ)
+ 		return MODE_CLOCK_HIGH;
+ 
++	msm_dp_display_edp_record_mode(dp, mode);
++
+ 	/*
+ 	 * The eDP controller currently does not have a reliable way of
+ 	 * enabling panel power to read sink capabilities. So, we rely
+diff --git a/drivers/gpu/drm/msm/dp/dp_panel.h b/drivers/gpu/drm/msm/dp/dp_panel.h
+index 4932028..a639841 100644
+--- a/drivers/gpu/drm/msm/dp/dp_panel.h
++++ b/drivers/gpu/drm/msm/dp/dp_panel.h
+@@ -65,6 +65,8 @@ struct msm_dp_panel {
+ 	struct msm_dp_panel_psr psr_cap;
+ 	bool video_test;
+ 	bool vsc_sdp_supported;
++	/* eDP panel exposes at least two modes differing only in vertical blanking */
++	bool has_vblank_modes;
+ 	u32 hw_revision;
+ 
+ 	u32 max_bw_code;
+-- 
+2.56.0
+

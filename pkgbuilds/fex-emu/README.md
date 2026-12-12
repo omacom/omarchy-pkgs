@@ -1,16 +1,26 @@
 # fex-emu
 
-FEX-Emu/FEX `FEX-2604`, the x86 and x86-64 emulator `omarchy-steam-fex` runs
-Steam with. The recipe is asahi-alarm/PKGBUILDs' `FEX-Emu` 2604-1: Clang and
-lld with LTO, tuned for `apple-m1`, and the same check that `FEXInterpreter`
-has no `cnth`, which traps on Apple Silicon. `cmake.patch` only prints the
-tuning it builds with. FEX-2604 does not compile against Arch Linux ARM's
-fmt 12, so it links the fmt its tag pins in `External/fmt` statically, and does
-not depend on `fmt`.
+Aurora Silicon's fork of FEX-Emu (`https://github.com/aurora-silicon/fex`),
+built for Apple Silicon Macs running `linux-aurora` with `user4k=on`.
 
-Package names here are lower case, so it is `fex-emu`, providing, conflicting
-with and replacing asahi-alarm's `FEX-Emu`. `omarchy-steam-fex` and `steam`
-depend on `FEX-Emu` and resolve to this package; installed Macs swap at the
-next `pacman -Syu`, since `[omarchy]` is listed first. Its other dependencies come from Arch Linux ARM. The x86 root filesystem
-(`fex-emu-rootfs-arch`) and Mesa overlays are separate packages and are not
-built here.
+Compared to stock upstream `FEX-2611.1`, `aurora-silicon/fex` (`f6abfc287b`)
+includes all `FEX-2611.1` fixes plus:
+
+- Elevated-execution configuration/environment/seccomp hardening and binfmt
+  registration without the `C` flag (`aurora-silicon/fex#42`).
+- Apple Silicon hardware TSO (`PR_SET_MEM_MODEL`) and hardware `APFLG` x86
+  parity/adjust flags.
+- Async signal hardening for Wine/Proton threads (`aurora-silicon/fex#34`),
+  ThunksDB `@PREFIX_LIB@` Arch rootfs resolution (`aurora-silicon/fex#81`),
+  root FUSE isolation and `bpf`/`perf_event_open` passthrough (`#76`–`#78`),
+  and Apple Silicon JIT/syscall fast paths and stability fixes (`#30`, `#35`–`#88`).
+- Aurora `user4k` integration: `FEXServer` spawns `erofsfuse`/`squashfuse`
+  with native 16 KiB pages, reads `/run/fex-emu/Config.json` over the global
+  `/usr/share/fex-emu/Config.json` while `aurora-fex-mesa.service` is mounted,
+  and mounts `/usr/share/fex-emu/RootFS/default.erofs` below
+  `mesa-aurora-fex-guest`'s overlay at `/usr/share/guestos/fex-mesa`.
+
+The split package `fex-emu-steam` installs the portable `FEX (Aurora)` Steam
+compatibility tool under `/usr/share/steam/compatibilitytools.d/fex-aurora`.
+Package names stay lower case and `fex-emu` provides/conflicts/replaces
+`asahi-alarm`'s `FEX-Emu`.
