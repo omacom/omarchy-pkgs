@@ -12,4 +12,4 @@ That pin would hold back every `linux-aurora` upgrade, so `.omarchy/package.json
 
 ## Updates
 
-The recipe watches omvm's `main` branch, like `omvm`, so the two always pin the same commit and move in one PR: `_commit` and `pkgver` (`0.1.0.r{count}.g{commit:.7}`) together. `test.sh` checks the pin and the rebuild record.
+The recipe watches omvm's `main` branch, like `omvm`, so the two always pin the same commit and move in one PR: `_commit` and `pkgver` (`0.1.0.r{count}.g{commit:.7}`) together.
