@@ -1,0 +1,95 @@
+name: Retry Failed Publish
+
+# A publish carries only what its own merge changed, so one that fails leaves
+# those packages unpublished and no later merge picks them up. This reruns the
+# failed jobs after five minutes and again after an hour, the second wait long
+# enough for a dependency's own retry to land, and posts to Basecamp when it
+# stops short. The publish job itself refuses a rerun of recipes master has
+# changed since, under its lock.
+on:
+  workflow_run:
+    workflows: ["Publish merged packages"]
+    types: [completed]
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  retry:
+    # The first attempt only: this job watches its own reruns, and a rerun
+    # someone started by hand is theirs to watch.
+    if: github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Rerun the failed jobs
+        id: retry
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -uo pipefail
+          stop() { echo "reason=$1" >> "$GITHUB_OUTPUT"; echo "$1"; exit 1; }
+          # A rerun runs the workflow as it was at that commit, so only one
+          # that refuses a stale replay under its own lock is safe to rerun.
+          workflow=$(gh api -H 'Accept: application/vnd.github.raw' "repos/$GH_REPO/contents/.github/workflows/publish.yml?ref=$SHA") \
+            || stop "Could not read the run's workflow."
+          [[ $workflow == *'source:"superseded"'* ]] || stop "This run's workflow predates the rerun guard, so it is not retried."
+          deadline=$(( SECONDS + 345 * 60 ))
+          for attempt in 2 3; do
+            wait=$(( attempt == 2 ? 300 : 3600 ))
+            # Leave an hour to watch the attempt, and the alert inside the job's limit.
+            (( SECONDS + wait + 3600 < deadline )) || stop "No time left for attempt $attempt."
+            sleep "$wait"
+            current=$(gh run view "$RUN_ID" --json attempt --jq .attempt) || stop "Could not read the run."
+            if (( current != attempt - 1 )); then
+              echo "Someone else reran it (attempt $current); leaving it to them"
+              exit 0
+            fi
+            gh run rerun "$RUN_ID" --failed || stop "Could not start attempt $attempt."
+            state="" misses=0
+            until [[ $state == completed* ]]; do
+              (( SECONDS < deadline )) || stop "Ran out of time watching attempt $attempt."
+              sleep 60
+              if state=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/attempts/$attempt" --jq '"\(.status) \(.conclusion // "")"'); then
+                misses=0
+              else
+                (( ++misses < 10 )) || stop "Could not read attempt $attempt for ten minutes."
+              fi
+            done
+            case $state in
+              "completed success") echo "Attempt $attempt published"; exit 0 ;;
+              "completed cancelled") stop "Attempt $attempt was cancelled." ;;
+            esac
+            # A rerun of recipes master has changed since is refused, and the
+            # attempt's record says which.
+            rm -rf record
+            if gh run download "$RUN_ID" -n "publish-record-$RUN_ID" -D record \
+              && jq -e --argjson a "$attempt" '.attempt == $a' record/publish-record.json >/dev/null; then
+              superseded=$(jq -r '[.sources[] | select(.source == "superseded") | .package] | unique | join(" ")' record/publish-record.json)
+              planned=$(jq -r '[.plan[].package] | unique | join(" ")' record/publish-record.json)
+              if [[ -n $superseded && $superseded == "$planned" ]]; then
+                echo "Newer merges changed every recipe this one did; they publish them"
+                exit 0
+              fi
+              [[ -z $superseded ]] || stop "Newer merges changed $superseded, so the rerun was refused; republish the rest of $planned by hand."
+            fi
+            echo "Attempt $attempt ended: ${state#completed }"
+          done
+          stop "It failed three times."
+
+      - name: Notify Basecamp
+        if: failure() && env.BASECAMP_CHATBOT_URL != ''
+        env:
+          BASECAMP_CHATBOT_URL: ${{ secrets.BASECAMP_CHATBOT_URL }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+          REASON: ${{ steps.retry.outputs.reason }}
+        run: |
+          curl -sS --fail --connect-timeout 10 --max-time 30 -o /dev/null \
+            -H "Content-Type: application/json" \
+            -d "$(jq -n --arg content "🔴 <strong>A failed publish did not heal</strong><br>${REASON:-The retry job itself failed.} That merge's packages may not have reached every channel. See README: When a publish fails.<br><a href=\"$RUN_URL\">View run</a>" '{content: $content}')" \
+            "$BASECAMP_CHATBOT_URL"
