@@ -29,7 +29,8 @@ containers and runs, where `<arch>` is the builder's architecture. The installed
 container updates its base system before resolving build dependencies, so a
 cached builder image cannot cause a partial system upgrade. The existing
 `OMARCHY_KEEP_BUILD_WORKSPACE`, `OMARCHY_SKIP_BUILDER_IMAGE`, and
-`OMARCHY_DEFER_RUNTIME_DEPS` flags retain their behavior.
+`OMARCHY_DEFER_RUNTIME_DEPS` flags retain their behavior; `OMARCHY_FORCE_BUILD=true`
+rebuilds explicitly named `--package` targets even when already published.
 
 `tests/build-isolation.sh` exercises conflicting package pairs, failed
 prerequisites, resumed builds, cache replacement, and deferred dependencies
