@@ -364,12 +364,22 @@ class EdgeMetadataTests(unittest.TestCase):
         floor = next(line.split('=', 1)[1] for line in recipe.splitlines()
                      if line.startswith('_mesa_version='))
         self.assertGreaterEqual(int(subprocess.check_output(['vercmp', built, floor], text=True)), 0)
-        # A floor as a conflict, so a headless install does not pull Mesa or omarchy-mac in.
+        # A floor as a conflict, so a headless install does not pull Mesa, omarchy-mac, or audio in.
         aura_floor = next(line.split('=', 1)[1] for line in recipe.splitlines()
                           if line.startswith('_aura_version='))
         omarchy_mac_floor = next(
             (line.split('=', 1)[1] for line in recipe.splitlines()
              if line.startswith('_omarchy_mac_version=')),
+            None,
+        )
+        alsa_ucm_floor = next(
+            (line.split('=', 1)[1] for line in recipe.splitlines()
+             if line.startswith('_alsa_ucm_version=')),
+            None,
+        )
+        aurora_audio_floor = next(
+            (line.split('=', 1)[1] for line in recipe.splitlines()
+             if line.startswith('_aurora_audio_version=')),
             None,
         )
         expected_conflicts = ['linux-asahi', f'mesa-aurora<{floor}', f'vulkan-aurora<{floor}']
@@ -378,6 +388,8 @@ class EdgeMetadataTests(unittest.TestCase):
         ) >= 0
         if needs_train1_floors:
             self.assertIsNotNone(omarchy_mac_floor)
+            self.assertIsNotNone(alsa_ucm_floor)
+            self.assertIsNotNone(aurora_audio_floor)
             aura_pkg = srcinfo('aura')['aura']
             aura_epoch = f"{aura_pkg['epoch'][0]}:" if 'epoch' in aura_pkg else ''
             aura_ver = f"{aura_epoch}{aura_pkg['pkgver'][0]}-{aura_pkg['pkgrel'][0]}"
@@ -394,6 +406,22 @@ class EdgeMetadataTests(unittest.TestCase):
                 0,
             )
             expected_conflicts.append(f'omarchy-mac<{omarchy_mac_floor}')
+        if alsa_ucm_floor is not None:
+            alsa_ucm = srcinfo('alsa-ucm-conf-aurora')['alsa-ucm-conf-aurora']
+            alsa_ucm_ver = f"{alsa_ucm['pkgver'][0]}-{alsa_ucm['pkgrel'][0]}"
+            self.assertGreaterEqual(
+                int(subprocess.check_output(['vercmp', alsa_ucm_ver, alsa_ucm_floor], text=True)),
+                0,
+            )
+            expected_conflicts.append(f'alsa-ucm-conf-aurora<{alsa_ucm_floor}')
+        if aurora_audio_floor is not None:
+            aurora_audio = srcinfo('aurora-audio')['aurora-audio']
+            aurora_audio_ver = f"{aurora_audio['pkgver'][0]}-{aurora_audio['pkgrel'][0]}"
+            self.assertGreaterEqual(
+                int(subprocess.check_output(['vercmp', aurora_audio_ver, aurora_audio_floor], text=True)),
+                0,
+            )
+            expected_conflicts.append(f'aurora-audio<{aurora_audio_floor}')
         kernel = srcinfo('linux-aurora')['linux-aurora']
         self.assertCountEqual(kernel['conflicts'], expected_conflicts)
         depends = srcinfo('omarchy-mac')['omarchy-mac']['depends']
