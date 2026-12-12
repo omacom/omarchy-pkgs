@@ -169,11 +169,22 @@ grep -qx 'ExecCondition=/usr/lib/microsoft-surface-laptop-7-support/surface-lapt
 
 # USB and QMP PHY runtime PM udev rule.
 usb_rules="$package_dir/60-surface-laptop-7-usb-runtime-pm.rules"
-grep -q 'ATTR{\[dmi/id\]sys_vendor}!="Microsoft Corporation"' "$usb_rules" ||
+if command -v udevadm >/dev/null 2>&1; then
+  udevadm verify --no-style "$usb_rules" >/dev/null || fail "the USB runtime-PM rule parses"
+fi
+grep -Fq 'ATTR{[dmi/id]sys_vendor}=="Microsoft Corporation"' "$usb_rules" ||
   fail "the USB runtime-PM rule is guarded on Microsoft Corporation"
-grep -q 'ATTR{\[dmi/id\]board_name}!="Microsoft Surface Laptop, 7th Edition"' "$usb_rules" ||
+grep -Fq 'ATTR{[dmi/id]board_name}=="Microsoft Surface Laptop, 7th Edition"' "$usb_rules" ||
   fail "the USB runtime-PM rule is guarded on Surface Laptop 7"
-grep -q 'DRIVER=="dwc3-qcom".*ATTR{power/control}="auto"' "$usb_rules" ||
+grep -Fq 'ATTR{[dmi/id]product_sku}=="Surface_Laptop_7th_Edition_2036|Surface_Laptop_7th_Edition_For_Business_2036", GOTO="sl7_usb_pm_apply"' "$usb_rules" ||
+  fail "only the two 13.8-inch Snapdragon SKUs opt in to USB runtime PM"
+awk '
+  /^GOTO="sl7_usb_pm_end"$/ { skip = NR }
+  /^LABEL="sl7_usb_pm_apply"$/ { inside = (skip && skip < NR) }
+  /^LABEL="sl7_usb_pm_end"$/ { inside = 0 }
+  /ATTR[{]power\// && !inside { exit 1 }
+' "$usb_rules" || fail "unmatched systems skip every power setting"
+grep -q 'DRIVER=="dwc3-qcom".*ATTR{power/control}="auto", ATTR{power/autosuspend_delay_ms}="200"' "$usb_rules" ||
   fail "the USB runtime-PM rule enables runtime PM on dwc3-qcom"
 grep -q 'DRIVER=="xhci-hcd|qcom-qmp-combo-phy|qcom-qmp-usb-phy".*ATTR{power/control}="auto"' "$usb_rules" ||
   fail "the USB runtime-PM rule enables runtime PM on xhci-hcd and QMP PHYs"
