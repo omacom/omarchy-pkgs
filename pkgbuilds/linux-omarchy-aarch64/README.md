@@ -852,7 +852,16 @@ The short comparisons did not reproduce the intermittent TX stall. An earlier co
 
 The 7.3.8 backports preserve the existing vdev restart guard in `2003` and the Surface device tree rfkill handling in `2126`. They exclude the experimental RX peer lookup, airtime aggregation and power-save changes. No network profile changes are required.
 
-### Surface Laptop 8 thermal sensors (`3088`)
+### eDP PSR state machine stuck after a disable from self refresh (`3088`-`3089`)
+
+Fixes a hard reset on Qualcomm `drm/msm/dp` eDP panels with `msm.psr_enabled=1` (set by default on the Surface Pro 11) when the internal panel is disabled while it is in self refresh and then enabled again. The Surface Pro 11 OLED hits this on every Type Cover close/open with an external monitor attached, because Omarchy turns `eDP-1` off on lid close.
+
+- `3088`: `msm_edp_bridge_atomic_disable()` exits PSR with no video reaching the controller when the CRTC is disabled straight out of self refresh, so the exit never completes and `REG_PSR_CMD` keeps `PSR_EXIT` pending (`0xf0a12`). Neither the DP software reset nor runtime suspend clears it, and the next eDP link training times out on the training state bit. Writing `PSR_CMD` alone does not clear the state; clearing `PSR1_SUPPORTED` in `PSR_CONFIG` before training does, and `msm_dp_display_post_enable()` sets it again once the link is up.
+- `3089`: safety net for any eDP/DP link training failure. `msm_dp_display_atomic_enable()` returns without an error, and the first video-mode kickoff then enabled the INTF timing engine into a DP controller with its stream clocks off, which silently resets X1E80100. `dpu_encoder_phys_vid_handle_post_kickoff()` now skips `enable_timing` while `msm_dp_is_powered()` is false, so the panel stays dark instead.
+
+Drop both once upstream `drm/msm` handles a disable from self refresh and failed DP enables.
+
+### Surface Laptop 8 thermal sensors (`3090`)
 
 Register the Surface Aggregator TMP client on both sizes of the Surface
 Laptop 8. The existing `surface_temp` driver exposes channels 1–5 and
