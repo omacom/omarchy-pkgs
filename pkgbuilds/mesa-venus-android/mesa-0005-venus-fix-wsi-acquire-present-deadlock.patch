@@ -1,0 +1,158 @@
+diff -u -r a/src/virtio/vulkan/vn_queue.h b/src/virtio/vulkan/vn_queue.h
+--- a/src/virtio/vulkan/vn_queue.h	2026-12-07 07:47:12.015756190 +0100
++++ b/src/virtio/vulkan/vn_queue.h	2026-12-07 07:47:12.025111990 +0100
+@@ -76,6 +76,9 @@
+       VkResult result;
+       /* This is used by vtest to properly wait before present. */
+       VkFence fence;
++      /* Track synchronous WSI present when async_present is disabled. */
++      bool sync_active;
++      pid_t sync_tid;
+    } async_present;
+ };
+ VK_DEFINE_HANDLE_CASTS(vn_queue, base.vk.base, VkQueue, VK_OBJECT_TYPE_QUEUE)
+diff -u -r a/src/virtio/vulkan/vn_wsi.c b/src/virtio/vulkan/vn_wsi.c
+--- a/src/virtio/vulkan/vn_wsi.c	2026-12-07 07:47:12.016810442 +0100
++++ b/src/virtio/vulkan/vn_wsi.c	2026-12-07 07:47:35.504818822 +0100
+@@ -402,47 +402,54 @@
+        dev->renderer->info.has_implicit_fencing)
+       return VK_SUCCESS;
+ 
+-   if (!queue->async_present.initialized ||
+-       queue->async_present.tid != vn_gettid())
++   const pid_t tid = vn_gettid();
++   const bool is_async =
++      queue->async_present.initialized && queue->async_present.tid == tid;
++   const bool is_sync =
++      queue->async_present.sync_active && queue->async_present.sync_tid == tid;
++   if (!is_async && !is_sync)
+       return VK_SUCCESS;
+ 
+    /* lazily create wsi wait fence for present fence waiting */
+    VkDevice dev_handle = vn_device_to_handle(dev);
++   VkFence *fence = is_async ? &queue->async_present.fence : &queue->wait_fence;
+    VkResult result;
+-   if (queue->async_present.fence == VK_NULL_HANDLE) {
++   if (*fence == VK_NULL_HANDLE) {
+       const VkFenceCreateInfo create_info = {
+          .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+       };
+-      result = vn_CreateFence(dev_handle, &create_info, NULL,
+-                              &queue->async_present.fence);
++      result = vn_CreateFence(dev_handle, &create_info, NULL, fence);
+       if (result != VK_SUCCESS)
+          return result;
+    }
+ 
+-   result = vn_QueueSubmit(queue_handle, 0, NULL, queue->async_present.fence);
++   result = vn_QueueSubmit(queue_handle, 0, NULL, *fence);
+    if (result != VK_SUCCESS)
+       return result;
+ 
+-   /* Common wsi does queue submit for each chain, so here we can only safely
+-    * unlock the queue mutex if presenting to a single chain.
+-    */
+-   const bool can_unlock_queue =
+-      queue->async_present.info->swapchainCount == 1;
+-   if (can_unlock_queue)
+-      simple_mtx_unlock(&queue->async_present.queue_mutex);
+-   vn_wsi_chains_unlock(dev, queue->async_present.info, /*all=*/false);
++   if (is_async) {
++      /* Common wsi does queue submit for each chain, so here we can only
++       * safely unlock the queue mutex if presenting to a single chain.
++       */
++      const bool can_unlock_queue =
++         queue->async_present.info->swapchainCount == 1;
++      if (can_unlock_queue)
++         simple_mtx_unlock(&queue->async_present.queue_mutex);
++      vn_wsi_chains_unlock(dev, queue->async_present.info, /*all=*/false);
+ 
+-   result = vn_WaitForFences(dev_handle, 1, &queue->async_present.fence, true,
+-                             UINT64_MAX);
++      result = vn_WaitForFences(dev_handle, 1, fence, true, UINT64_MAX);
+ 
+-   vn_wsi_chains_lock(dev, queue->async_present.info, /*all=*/false);
+-   if (can_unlock_queue)
+-      simple_mtx_lock(&queue->async_present.queue_mutex);
++      vn_wsi_chains_lock(dev, queue->async_present.info, /*all=*/false);
++      if (can_unlock_queue)
++         simple_mtx_lock(&queue->async_present.queue_mutex);
++   } else {
++      result = vn_WaitForFences(dev_handle, 1, fence, true, UINT64_MAX);
++   }
+ 
+    if (result != VK_SUCCESS)
+       return result;
+ 
+-   return vn_ResetFences(dev_handle, 1, &queue->async_present.fence);
++   return vn_ResetFences(dev_handle, 1, fence);
+ }
+ 
+ void
+@@ -897,9 +904,46 @@
+    struct vn_swapchain *chain =
+       vn_wsi_chain_lookup(dev, pAcquireInfo->swapchain);
+ 
++   VkAcquireNextImageInfoKHR slice_info = *pAcquireInfo;
++   slice_info.timeout = 0;
++
+    simple_mtx_lock(&chain->acquire_mutex);
+    result = wsi_common_acquire_next_image2(&dev->physical_device->wsi_device,
+-                                           device, pAcquireInfo, pImageIndex);
++                                           device, &slice_info, pImageIndex);
++   if ((result == VK_NOT_READY || result == VK_TIMEOUT) &&
++       pAcquireInfo->timeout > 0) {
++      const int64_t start = os_time_get_nano();
++      const int64_t deadline =
++         os_time_get_absolute_timeout(pAcquireInfo->timeout);
++      static const uint64_t slice_ns = 2000000ULL;
++
++      do {
++         /* Drop acquire_mutex between bounded waits so vn_wsi_present_thread
++          * can re-acquire it after vn_wsi_fence_wait and present to WSI.
++          */
++         simple_mtx_unlock(&chain->acquire_mutex);
++         thrd_yield();
++
++         uint64_t step = slice_ns;
++         if (deadline != OS_TIMEOUT_INFINITE) {
++            const int64_t now = os_time_get_nano();
++            if (os_time_timeout(start, deadline, now)) {
++               simple_mtx_lock(&chain->acquire_mutex);
++               break;
++            }
++            step = MIN2(step, (uint64_t)(deadline - now));
++         }
++
++         slice_info.timeout = step;
++         simple_mtx_lock(&chain->acquire_mutex);
++         result = wsi_common_acquire_next_image2(
++            &dev->physical_device->wsi_device, device, &slice_info,
++            pImageIndex);
++      } while (result == VK_NOT_READY || result == VK_TIMEOUT);
++
++      if (result == VK_NOT_READY)
++         result = VK_TIMEOUT;
++   }
+    simple_mtx_unlock(&chain->acquire_mutex);
+ 
+    if (VN_DEBUG(WSI) && result != VK_SUCCESS) {
+@@ -1008,6 +1052,17 @@
+       return vn_wsi_present_async(dev, queue, pPresentInfo);
+    }
+ 
+-   return wsi_common_queue_present(
++   struct vn_queue *queue = vn_queue_from_handle(_queue);
++   const bool sync_wait_fence =
++      !dev->renderer->info.has_external_sync &&
++      !dev->renderer->info.has_implicit_fencing;
++   if (sync_wait_fence) {
++      queue->async_present.sync_active = true;
++      queue->async_present.sync_tid = vn_gettid();
++   }
++   VkResult result = wsi_common_queue_present(
+       queue_vk->base.device->physical->wsi_device, queue_vk, pPresentInfo);
++   if (sync_wait_fence)
++      queue->async_present.sync_active = false;
++   return result;
+ }

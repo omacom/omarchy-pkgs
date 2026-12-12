@@ -1,0 +1,71 @@
+name: Audit Package Channels
+
+# Full-world simulation across every live channel and architecture to catch
+# upstream Arch or Arch Linux ARM drift that happens between PRs.
+on:
+  schedule:
+    # Every 6 hours, off the hour to dodge the :00 scheduling backlog
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: simulate-world-${{ github.event_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Audit all six live channels
+        id: audit
+        run: |
+          set -uo pipefail
+          key=$(bin/builder-image key --arch x86_64 --mirror edge) || { echo "status=2" >> "$GITHUB_OUTPUT"; exit 2; }
+          builder="ghcr.io/omacom/omarchy-pkg-builder:$key"
+          if ! docker pull --quiet "$builder"; then
+            docker buildx build --load -t "$builder" --build-arg MIRROR=edge build || { echo "status=2" >> "$GITHUB_OUTPUT"; exit 2; }
+          fi
+          status=0
+          docker run --rm -v "$PWD:/w:ro" -w /w "$builder" bash -uo pipefail -c '
+            had_finding=0
+            had_error=0
+            for ch in edge rc stable; do
+              for arch in x86_64 aarch64; do
+                ./bin/simulate-world --audit --channel "$ch" --arch "$arch"
+                c=$?
+                if (( c == 1 )); then
+                  had_finding=1
+                elif (( c != 0 )); then
+                  had_error=1
+                fi
+              done
+            done
+            (( had_finding )) && exit 1
+            (( had_error )) && exit 2
+            exit 0
+          ' || status=$?
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          exit "$status"
+
+      # Only on a confirmed finding (exit 1), and only on the schedule: a
+      # network or runner error exits 2 so transient glitches do not page.
+      - name: Notify Basecamp
+        if: failure() && steps.audit.outputs.status == '1' && github.event_name == 'schedule' && env.BASECAMP_CHATBOT_URL != ''
+        env:
+          BASECAMP_CHATBOT_URL: ${{ secrets.BASECAMP_CHATBOT_URL }}
+        run: |
+          curl -sS --fail --connect-timeout 10 --max-time 30 -o /dev/null \
+            -H "Content-Type: application/json" \
+            -d "$(jq -n --arg content \
+              "🔴 <strong>Full-world package channel audit failed</strong><br>At least one live Omarchy channel has a broken install, upgrade, ABI mismatch, lockstep split, or file collision.<br><a href=\"${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}\">View run</a>" \
+              '{content: $content}')" \
+            "$BASECAMP_CHATBOT_URL"
