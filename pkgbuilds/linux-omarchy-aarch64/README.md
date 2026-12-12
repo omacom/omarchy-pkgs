@@ -851,3 +851,18 @@ Compared wireless modules on a Surface Pro 12th Edition LCD running a 7.3.8 test
 The short comparisons did not reproduce the intermittent TX stall. An earlier combined 7.3.8 test build logged two flush timeouts with one packet pending on disconnect. The full `7.3.8-8` package still needs hardware testing.
 
 The 7.3.8 backports preserve the existing vdev restart guard in `2003` and the Surface device tree rfkill handling in `2126`. They exclude the experimental RX peer lookup, airtime aggregation and power-save changes. No network profile changes are required.
+
+### Surface Laptop 8 13.8-inch thermal sensors (`3088`)
+
+Register the Surface Aggregator TMP client on the 13.8-inch model. The
+existing `surface_temp` driver exposes channels 1–5 and 9–12 under
+`surface_thermal` in hwmon. Use the channel numbers to distinguish the
+two banks because the firmware repeats labels I_RTS1 through I_RTS4.
+The 15-inch model keeps its original device group.
+
+On `7.3.8-7-omarchy`, a direct SAM query returned mask `0x0f1f`. With
+the stock `surface_temp` module loaded manually, a temporary SSAM client
+at `01:03:01:00:02` exposed all nine channels (29.4–36.4 °C). The patched
+registry module compiled out of tree. A full kernel build and boot,
+automatic driver loading alongside the other clients, and temperature
+readings after s2idle remain untested.
