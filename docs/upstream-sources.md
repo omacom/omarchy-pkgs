@@ -309,7 +309,7 @@ Apple Silicon userland and audio packages originally taken from Asahi Linux's Ar
 | `widevine` | regex (review) | asahi-alarm's [widevine/PKGBUILD](https://raw.githubusercontent.com/asahi-alarm/PKGBUILDs/main/widevine/PKGBUILD) | the same file |
 
 - `widevine` has no upstream of its own that we can follow: Google's CDM comes from a Lacros image that asahi-alarm picks. The watch reads asahi-alarm's `pkgver`, `_lacros_version` and first `sha256sums_aarch64` entry into our `pkgver`, `_lacros_version` and `_lacros_sha256`. `_lacros_revision` is the Lacros version as one number (`120.0.6098.0` is `1200060980000`), declared as the watch's revision. So when asahi-alarm moves to a newer Lacros without a new `pkgver`, the PR bumps `pkgrel`. If they change only the sha256, or go back to an older Lacros, the watch fails, so the change is never skipped quietly. A change to their `widevine_fixup.py` isn't picked up: compare it when reviewing.
-- `speakersafetyd` carries asahi-alarm's J504 patch. A release that already includes it fails to patch: drop the patch on the PR branch.
+- `speakersafetyd` carries `verify-isense-readback.patch`. When upstream reads back ISENSE after enabling it in `Mixer::new`, remove the patch, its source and checksum entries and the patch command from `prepare()`. Update `README.package.md` to match.
 - The Aurora recipes (`linux-aurora`, `m1n1-aurora`, `uboot-aurora` and the rest) stay pinned by hand.
 
 ## Manual holds (`"sync": false`)
