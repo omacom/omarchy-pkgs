@@ -42,6 +42,39 @@ sys.exit(hook.wait())
 '
 socket_feed() { python3 -c "$SOCKET_FEED" "$@"; }
 
+# Hooks without NeedsTargets inherit pacman's own stdin, which under
+# non-interactive SSH is an open pipe or socket that stays open while pacman
+# waits for the hook to finish.
+OPEN_STDIN_FEED='
+import os, socket, subprocess, sys
+kind = sys.argv[1]
+if kind == "pipe":
+    r_fd, w_fd = os.pipe()
+    hook = subprocess.Popen(sys.argv[2:], stdin=r_fd)
+    os.close(r_fd)
+    keep = w_fd
+    close_keep = os.close
+elif kind == "socket":
+    parent, child = socket.socketpair()
+    hook = subprocess.Popen(sys.argv[2:], stdin=child)
+    child.close()
+    keep = parent
+    close_keep = lambda s: s.close()
+else:
+    sys.exit(2)
+try:
+    rc = hook.wait(timeout=2)
+except subprocess.TimeoutExpired:
+    hook.kill()
+    hook.wait()
+    print("hook hung waiting on inherited %s stdin" % kind, file=sys.stderr)
+    sys.exit(124)
+finally:
+    close_keep(keep)
+sys.exit(rc)
+'
+open_stdin_feed() { python3 -c "$OPEN_STDIN_FEED" "$@"; }
+
 apple_tree() { printf 'apple,j316s\0apple,t6000\0apple,arm-platform\0'; }
 live_is_mac() {
   local source
@@ -285,6 +318,15 @@ diff <(grep -v '^Exec = \|^Description = ' "$RECIPE/mkinitcpio-install.hook") \
   fail "the Mac's kernel hook keeps mkinitcpio's triggers"
 [[ $(sed -n 2p "$PKG_ARM/usr/local/bin/mkinitcpio") == "$gate --mac && exec /usr/bin/mkinitcpio \"\$@\"" ]] ||
   fail "the aarch64 wrapper is plain mkinitcpio on a Mac"
+for hook_file in "$PKG_ARM"/etc/pacman.d/hooks/*.hook "$PKG_ARM"/usr/share/libalpm/hooks/*.hook; do
+  exec_line=$(grep '^Exec = ' "$hook_file")
+  [[ $exec_line == *"$gate "* ]] || continue
+  if grep -qx 'NeedsTargets' "$hook_file"; then
+    [[ $exec_line != *" --no-targets "* ]] || fail "$hook_file with NeedsTargets drains targets"
+  else
+    [[ $exec_line == *" --no-targets "* ]] || fail "$hook_file without NeedsTargets passes --no-targets"
+  fi
+done
 pass "aarch64 routes Limine's hooks and the wrapper through the gate and adds the Mac's kernel hook"
 
 # ---------------------------------------------------------------------------
@@ -339,6 +381,18 @@ for m in mac-dormant mac-marker-only; do
     fail "$m passes over Limine's hooks successfully"
   [[ -z $out ]] || fail "$m passes over Limine's hooks quietly" "$out"
   [[ -z $(on "$m" bash "$GATE" echo ran <&- 2>&1) ]] || fail "$m passes over a hook without targets"
+  for kind in pipe socket; do
+    out=$(on "$m" open_stdin_feed "$kind" bash "$GATE" --no-targets echo ran 2>&1) ||
+      fail "$m passes over a --no-targets hook with open $kind stdin without hanging" "$out"
+    [[ -z $out ]] || fail "$m passes over a --no-targets hook quietly" "$out"
+  done
+done
+for m in mac-dormant mac-marker-only mac-active; do
+  for kind in pipe socket; do
+    out=$(on "$m" open_stdin_feed "$kind" bash "$GATE" --not-mac --no-targets echo ran 2>&1) ||
+      fail "$m passes over a --not-mac --no-targets hook with open $kind stdin without hanging" "$out"
+    [[ -z $out ]] || fail "$m passes over a --not-mac --no-targets hook quietly" "$out"
+  done
 done
 # A linux-firmware upgrade streams thousands of targets, more than a socket holds.
 many_targets() { printf 'usr/lib/firmware/fixture/%s.bin\n' $(seq 60000); }
@@ -350,13 +404,15 @@ many_targets | on mac-dormant bash "$GATE" true || fail "a dormant Mac reads eve
   fail "an active Mac runs Limine's hooks with their arguments and targets"
 [[ $(on mac-active status bash "$GATE" bash -c 'exit 7' </dev/null) == 7 ]] || fail "an active Mac keeps the hook's status"
 [[ $(on x86 status bash "$GATE" </dev/null 2>/dev/null) == 2 ]] || fail "the gate needs a command"
+[[ $(on x86 status bash "$GATE" --no-targets </dev/null 2>/dev/null) == 2 ]] || fail "--no-targets needs a command"
+[[ $(on mac-active status bash "$GATE" --mac --no-targets </dev/null 2>/dev/null) == 2 ]] || fail "--mac --no-targets needs a command"
 pass "the gate runs Limine's hooks everywhere but a Mac that has not activated Limine"
 
 # ---------------------------------------------------------------------------
 # pacman: hooks from /usr/share/libalpm/hooks, overridden by name from
 # /etc/pacman.d/hooks, run in name order, each with the targets of the
 # transaction its triggers match (sorted, over a socket for NeedsTargets,
-# else no stdin).
+# else inheriting pacman's stdin such as an open pipe under SSH).
 # Transactions are lines of "<Operation> <Path|Package> <target>".
 fake_root() {
   local pkg=$1 root=$2 name
@@ -365,8 +421,16 @@ fake_root() {
   for name in usr/share/libalpm/scripts/limine-mkinitcpio-install usr/share/libalpm/scripts/limine-mkinitcpio-remove \
     usr/bin/limine-install usr/share/libalpm/scripts/mkinitcpio usr/bin/mkinitcpio usr/bin/limine-mkinitcpio; do
     rm -f "$root/$name"
-    printf '#!/bin/bash\n{ printf %%s %q; if (($#)); then printf " %%s" "$@"; fi; echo; if [[ -S /dev/stdin || -p /dev/stdin ]]; then sed "s/^/  /"; fi; } >>"$SIM_LOG"\n' \
-      "${name##*/}" >"$root/$name"
+    if [[ $name == usr/bin/limine-install ]]; then
+      printf '#!/bin/bash\n{ printf %%s %q; if (($#)); then printf " %%s" "$@"; fi; echo; } >>"$SIM_LOG"\n' \
+        "${name##*/}" >"$root/$name"
+    elif [[ $name == usr/share/libalpm/scripts/limine-mkinitcpio-remove ]]; then
+      printf '#!/bin/bash\n{ printf %%s %q; if (($#)); then printf " %%s" "$@"; fi; echo; if [[ ${1:-} == pre && ( -S /dev/stdin || -p /dev/stdin ) ]]; then sed "s/^/  /"; fi; } >>"$SIM_LOG"\n' \
+        "${name##*/}" >"$root/$name"
+    else
+      printf '#!/bin/bash\n{ printf %%s %q; if (($#)); then printf " %%s" "$@"; fi; echo; if [[ -S /dev/stdin || -p /dev/stdin ]]; then sed "s/^/  /"; fi; } >>"$SIM_LOG"\n' \
+        "${name##*/}" >"$root/$name"
+    fi
     chmod 755 "$root/$name"
   done
 }
@@ -422,7 +486,7 @@ run_hook() {
   if ((needs)); then
     printf '%s\n' "${matched[@]}" | LC_ALL=C sort -u | socket_feed "${command[@]}"
   else
-    "${command[@]}" <&-
+    open_stdin_feed pipe "${command[@]}"
   fi
 }
 
