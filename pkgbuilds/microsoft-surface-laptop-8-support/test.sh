@@ -283,15 +283,37 @@ assert open(os.path.join(root, 'usr/lib/firmware/updates', 'test/router.bin'), '
 assert not os.path.exists(os.path.join(root, 'usr/lib/firmware/updates', 'test/other.bin'))
 PY
 
-# Device tree and touchpad: only this model.
+# Device tree: the hardware-ID file names the 13.8-inch model's tree.
 python - "$package_dir/glymur-microsoft-surface-laptop8.json" <<'PY' || fail "the hardware-ID file maps to the Surface Laptop 8 device tree"
 import json, sys
 data = json.load(open(sys.argv[1]))
 assert data["type"] == "devicetree" and data["compatible"] == "microsoft,surface-laptop-8-13p8", data
 assert data["hwids"], data
 PY
-grep -q '^MatchDMIModalias=dmi:\*svnMicrosoftCorporation:pnSurfaceLaptop13.8in8thEdSnapdragon:\*$' \
-  "$package_dir/99-surface-laptop8.quirks" || fail "the touchpad quirk matches only this model"
+# The touchpad quirk: one section per size, each scoped to the ELAN 3370 on i2c.
+python - "$package_dir/99-surface-laptop8.quirks" <<'PY' || fail "the touchpad quirk covers both sizes and only this laptop"
+import sys
+sections, current = [], None
+for line in open(sys.argv[1]):
+    line = line.strip()
+    if not line or line.startswith('#'):
+        continue
+    if line.startswith('['):
+        current = {}
+        sections.append(current)
+    else:
+        key, value = line.split('=', 1)
+        current[key] = value
+models = []
+for section in sections:
+    assert section['MatchUdevType'] == 'touchpad', section
+    assert section['MatchBus'] == 'i2c', section
+    assert section['MatchVendor'] == '0x04F3' and section['MatchProduct'] == '0x3370', section
+    assert section['AttrInputProp'] == '+INPUT_PROP_PRESSUREPAD', section
+    models.append(section['MatchDMIModalias'])
+assert models == ['dmi:*svnMicrosoftCorporation:pnSurfaceLaptop13.8in8thEdSnapdragon:*',
+                  'dmi:*svnMicrosoftCorporation:pnSurfaceLaptop15in8thEdSnapdragon:*'], models
+PY
 grep -q '^MemorySleepMode=s2idle$' "$package_dir/60-surface-laptop8-sleep.conf" || fail "sleep uses s2idle"
 
 # Front camera plumbing: the loopback webcam the relay fills, the soft ISP's
