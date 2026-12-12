@@ -700,7 +700,7 @@ The trees of `2510`-`2532` build against this recipe's patches on 7.3 (2026-11-0
 ### `7.3.6-23` ARM PC rollup
 
 - `1119` (NVIDIA N1x NVMe s2idle, #4271): shut down NVMe drives during s2idle on the Surface Laptop Ultra and ASUS ProArt P16 so the drive does not stay hot and drain the battery in sleep.
-- `2378` (eDP v8 PHY lane resistor offsets, #4309): add `edp_lane1_res_offset` and `edp_lane3_res_offset` module parameters (validated `0x00`–`0x1f`, default `0x06`) for per-unit v8 TX tuning on Surface Laptop 8.
+- `2378` (eDP v8 PHY lane resistor offsets, #4309): add `edp_lane1_res_offset` and `edp_lane3_res_offset` module parameters (validated `0x00`–`0x1f`, initially defaulting to `0x06`, updated to `0x1f` alongside lanes 0 and 2 in `3088`) for per-unit v8 TX tuning on Surface Laptop 8.
 - `2708` (eDP seamless refresh rate, #4308): allow seamless refresh-rate switches on MSM DP/DPU when only vertical back porch changes.
 - `2983` (Hamoa EC `0x42` probe resilience): keep `qcom-hamoa-ec` probing when EC thermal-capabilities command `0x42` returns zeros or fails (such as on Lenovo IdeaPad Slim 3x), preserving `KEY_MICMUTE` and `0x20` Tj temperature reporting while falling back to fan 0 when the device tree declares `#cooling-cells`.
 - `3003`–`3004` (Qualcomm QCC2072 UART Bluetooth, #4375): add QCC2072 support to `btqca`/`hci_qca` and `pwrseq-pcie-m2` for Glymur laptops whose M.2 card wires Bluetooth over UART (boards without a `bluetooth` UART child node still need their own DT patch).
@@ -851,3 +851,15 @@ Compared wireless modules on a Surface Pro 12th Edition LCD running a 7.3.8 test
 The short comparisons did not reproduce the intermittent TX stall. An earlier combined 7.3.8 test build logged two flush timeouts with one packet pending on disconnect. The full `7.3.8-8` package still needs hardware testing.
 
 The 7.3.8 backports preserve the existing vdev restart guard in `2003` and the Surface device tree rfkill handling in `2126`. They exclude the experimental RX peer lookup, airtime aggregation and power-save changes. No network profile changes are required.
+
+### eDP v8 TX resistor code offsets (`3088`)
+
+`3088` changes the two `TXn_RES_CODE_LANE_OFFSET_TX0/TX1` `writel` calls in `qcom_edp_configure_tx_pre_pll_v8_lane()` (run for both TX blocks, covering all four lanes) and the defaults of `edp_lane1_res_offset` and `edp_lane3_res_offset` (`2378`) from `0x06` to `0x1f` (#2417), and adds `edp_lane0_res_offset` and `edp_lane2_res_offset` (default `0x1f`).
+
+`0x06` came from UEFI `DisplayDxe` (`Surface_UEFI_8.5140.155.bin`); in Qualcomm's Windows display driver (`qcdxkm8480.sys`, DriverVer `06/30/2026,32.0.163.2`), the v8 eDP PHY configuration routine (accepting only device ID 5) writes `0x1f` to all four offset registers with no OEM, panel, or per-unit branch. Because `2344` sets `0x06` globally for `qcom,glymur-dp-phy`, `3088` applies to all Glymur, Mahua, and Kalambo boards using that PHY (29 trees in `linux-omarchy-dtbs`, including Glymur/Mahua CRDs, ASUS ProArt PZ14, Zenbook A14/A16, Vivobook S16, HP EliteBook X/6 G2q, HP OmniBook Ultra/X14/X16/5, Lenovo Yoga Slim 7x, IdeaPad 5x/Slim 5x, ThinkBook 14 Gen 9, ThinkPad T14s Gen 7 LCD, Samsung Galaxy Book6 Edge, Acer Swift, Surface Laptop 8 13.8"/15", Surface Laptop 13" 2nd Ed, Surface Pro 12th Edition (OLED and LCD), and Surface Pro 12in 2nd Edition).
+
+Rollback to `0x06` on all four lanes without rebuilding the kernel:
+- Kernel command line (works immediately from Limine): `phy_qcom_edp.edp_lane0_res_offset=0x06 phy_qcom_edp.edp_lane1_res_offset=0x06 phy_qcom_edp.edp_lane2_res_offset=0x06 phy_qcom_edp.edp_lane3_res_offset=0x06`
+- Persistent override in `/etc/modprobe.d/*.conf`: `options phy_qcom_edp edp_lane0_res_offset=0x06 edp_lane1_res_offset=0x06 edp_lane2_res_offset=0x06 edp_lane3_res_offset=0x06`, followed by `sudo limine-mkinitcpio` (because `phy_qcom_edp` loads from the initramfs).
+
+Existing `/etc/modprobe.d` overrides setting only `edp_lane1_res_offset`/`edp_lane3_res_offset` (e.g. `0x16`) continue to load cleanly on upgrade, with lanes 0 and 2 moving from `0x06` to `0x1f`. Tested on one Surface Laptop 8 13.8" (`7.3.8-7-omarchy`, Sharp `LQ138P1JX61`, 2304×1536 at 120 Hz, DPCD `0x100=0x14` 5.4 Gbps, `0x101=0x84` 4 lanes, `0x202`–`0x204=0x77/0x77/0x01`) with the `3088` module installed in the initramfs (`srcversion 08C81D43B22A82A149EF68A`) and no `/etc/modprobe.d` override: clean boot after a reboot (disk-unlock screen and desktop, `[0, 0, 0, 0]` DPCD symbol errors over two 5 s windows), 10/10 DPMS off/on retrains (`[0, 0, 0, 0]` over 1.5 s each, all four registers reading low byte `0x1f`), and 2 DPMS retrains in the `0x1f`/`0x16`/`0x1f`/`0x16` upgrade mix via sysfs (`[0, 0, 0, 0]` over 1.5 s and 5 s). Suspend/resume was not tested on this boot (`rtc0` wakeup unavailable), and no second unit or other Glymur board was tested.
