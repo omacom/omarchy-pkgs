@@ -18,7 +18,7 @@ The package is aarch64-only and in no group, so no Mac gets it by default. It is
 
 ## Version
 
-`0.1.0-18` sorts above `0.1.0-16`, the last build of the hook from the developer repository that beta Macs used before this recipe.
+`0.1.0-21` sorts above `0.1.0-16`, the last build of the hook from the developer repository that beta Macs used before this recipe.
 
 ## Updates
 
