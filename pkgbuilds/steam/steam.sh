@@ -27,6 +27,41 @@ if [[ -z $steamroot || ! -x $steamroot/steamrtarm64/steam ]]; then
   fi
 fi
 
+# The client sets Steam Play to the x86 Proton Experimental, which runs all of
+# Wine under FEX, though Valve ships Proton Experimental (ARM64) beside it.
+# Make that the default before the client first saves its settings. Steam keeps
+# a config it finds, so a later choice in Settings > Compatibility stays.
+config=$steamroot/config/config.vdf
+if [[ ! -e $config ]]; then
+  (
+    umask 077
+    mkdir -p "${config%/*}"
+    cat >"$config" <<'VDF'
+"InstallConfigStore"
+{
+  "Software"
+  {
+    "Valve"
+    {
+      "Steam"
+      {
+        "CompatToolMapping"
+        {
+          "0"
+          {
+            "name" "proton-experimental-arm64"
+            "config" ""
+            "priority" "75"
+          }
+        }
+      }
+    }
+  }
+}
+VDF
+  )
+fi
+
 mkdir -p "$HOME/.steam"
 ln -sfn "$steamroot" "$HOME/.steam/steam"
 ln -sfn "$steamroot" "$HOME/.steam/root"
@@ -34,9 +69,18 @@ ln -sfn "$steamroot" "$HOME/.steam/root"
 # that load the Steam API from ~/.steam.
 ln -sfn "$steamroot/linuxarm64" "$HOME/.steam/sdkarm64"
 
+# Valve's arm64 client is linked for 4K pages and a 16K-page kernel (Apple
+# Silicon) cannot exec it. There, ask linux-aurora for 4K user pages, which
+# the client's whole process tree inherits.
+client=("$steamroot/steamrtarm64/steam")
+pagesize=$(getconf PAGESIZE 2>/dev/null || true)
+if [[ $pagesize =~ ^[0-9]+$ && $pagesize -ne 4096 ]]; then
+  client=(/usr/lib/steam/steam-4k-pages "${client[@]}")
+fi
+
 cd "$steamroot"
 while :; do
   status=0
-  "$steamroot/steamrtarm64/steam" "$@" || status=$?
+  "${client[@]}" "$@" || status=$?
   ((status == restart_status)) || exit "$status"
 done

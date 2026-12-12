@@ -4,7 +4,7 @@
 # Contributor: David Manouchehri <d@32t.ca>
 
 pkgname=dropbox
-pkgver=276.4.5325
+pkgver=282.4.9012
 pkgrel=1
 pkgdesc="A free service that lets you bring your photos, docs, and videos anywhere and share them easily."
 arch=("x86_64" "aarch64")
@@ -21,6 +21,9 @@ optdepends=(
   'xdg-utils: for "Launch Dropbox Website" and file manager integration'
   'libappindicator-gtk3: make tray icons themed under some desktop environments like KDE plasma'
 )
+optdepends_aarch64=(
+  'aurora-userpages: run Dropbox with 4 KiB userspace pages on 16 KiB Apple Silicon kernels'
+)
 options=('!strip')
 
 # https://www.dropbox.com/scl/fo/0eu2dsn07fy5k0gt5fy74/AABbXqKHbY_mobVJhqgfOXYja/Glyph/Dropbox/SVG/DropboxGlyph_Blue.svg
@@ -30,7 +33,7 @@ source=("DropboxGlyph_Blue.svg"
         "dropbox@.service"
         "https://edge.dropboxstatic.com/dbx-releng/client/dropbox-lnx.x86_64-$pkgver.tar.gz"{,.asc})
 
-sha256sums=('9ba76205ec5838db85d822f23cfd7e2112fd2757e8031d8374709f102143c548' '1610ff57e8b20ee7a37682c3cc505da4ddc9cec2bd7234c90c0f2073657521d2' '6c67a9c8c95c08fafafd2f1d828074b13e3347b05d2e4f4bf4e62746115d7477' '98581e65a91ae1f19ed42edcdaaa52e102298b5da0d71b50089393d364474d3d' '448e1a501746afe94d972827a48de791982fce3cc63b70977d09df76c6fbb7a7' 'SKIP')
+sha256sums=('9ba76205ec5838db85d822f23cfd7e2112fd2757e8031d8374709f102143c548' '1610ff57e8b20ee7a37682c3cc505da4ddc9cec2bd7234c90c0f2073657521d2' '6c67a9c8c95c08fafafd2f1d828074b13e3347b05d2e4f4bf4e62746115d7477' '98581e65a91ae1f19ed42edcdaaa52e102298b5da0d71b50089393d364474d3d' '85caa447ea522d078547600497401d5882143c12659af202a1bd5d0dea6478dd' 'SKIP')
 # The PGP key fingerprint should match the one on https://www.dropbox.com/help/desktop-web/linux-commands
 validpgpkeys=(
   '1C61A2656FB57B7E4DE0F4C1FC918B335044912E'  # Dropbox Automatic Signing Key <linux@dropbox.com>
@@ -49,7 +52,43 @@ package() {
   if [[ $CARCH == aarch64 ]]; then
     # `dropbox-cli start` runs dropboxd, so pointing dropboxd at box64 and
     # /usr/bin/dropbox at dropboxd sends every launch through the emulator.
-    sed -i 's|^exec "$PAR"/dropbox "$@"$|exec /usr/bin/box64 "$PAR"/dropbox "$@"|' "$pkgdir"/opt/dropbox/dropboxd
+    #
+    # box64's default dynarec relaxes x86's memory ordering, and the sync
+    # engine's threads then segfault in libdropbox_core.so about a minute into
+    # a sync. STRONGMEM=2 restores the ordering; an exported value carries over
+    # when the client restarts itself, and one already set by the user wins.
+    #
+    # box64's AVX emulation also corrupts deflate streams in the sync engine's
+    # Rust nucleus protocol during initial indexing; disabling AVX emulation by
+    # default avoids the panic while still letting the user override it.
+    #
+    # On 16 KiB Apple Silicon kernels, Dropbox's bundled x86_64 libffi crashes
+    # with SEGV_ACCERR writing to a /memfd:libffi page that spans both its
+    # expected 4 KiB executable trampoline page and adjacent writable data page.
+    # When aurora-userpages is available and the kernel supports 4 KiB user
+    # pages (user4k=on), launch box64 in a 4 KiB process tree.
+    grep -qxF 'exec "$PAR"/dropbox "$@"' "$pkgdir"/opt/dropbox/dropboxd
+    sed -i '/^exec "\$PAR"\/dropbox "\$@"$/d' "$pkgdir"/opt/dropbox/dropboxd
+    cat <<'EOF' >> "$pkgdir"/opt/dropbox/dropboxd
+export BOX64_DYNAREC_STRONGMEM="${BOX64_DYNAREC_STRONGMEM:-2}"
+export BOX64_AVX="${BOX64_AVX:-0}"
+if [ "$(getconf PAGESIZE 2>/dev/null || true)" != "4096" ]; then
+    if command -v userpages >/dev/null 2>&1; then
+        userpages_bin=userpages
+    elif [ -x /usr/libexec/aurora/userpages ]; then
+        userpages_bin=/usr/libexec/aurora/userpages
+    else
+        userpages_bin=
+    fi
+    if [ -n "$userpages_bin" ] && "$userpages_bin" 4k true >/dev/null 2>&1; then
+        exec "$userpages_bin" 4k /usr/bin/box64 "$PAR"/dropbox "$@"
+    fi
+fi
+exec /usr/bin/box64 "$PAR"/dropbox "$@"
+EOF
+    sh -n "$pkgdir"/opt/dropbox/dropboxd
+    grep -qxF 'export BOX64_DYNAREC_STRONGMEM="${BOX64_DYNAREC_STRONGMEM:-2}"' "$pkgdir"/opt/dropbox/dropboxd
+    grep -qxF 'export BOX64_AVX="${BOX64_AVX:-0}"' "$pkgdir"/opt/dropbox/dropboxd
     grep -qxF 'exec /usr/bin/box64 "$PAR"/dropbox "$@"' "$pkgdir"/opt/dropbox/dropboxd
     ln -s ../../opt/dropbox/dropboxd "$pkgdir"/usr/bin/dropbox
   else

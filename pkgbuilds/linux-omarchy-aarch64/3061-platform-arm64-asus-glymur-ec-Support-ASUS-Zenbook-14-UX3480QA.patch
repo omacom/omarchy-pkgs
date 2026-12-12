@@ -1,0 +1,316 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josh O'Rourke <28533+jpo@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 23:15:40 -0600
+Subject: [PATCH] platform: arm64: asus-glymur-ec: Support ASUS Zenbook 14
+ UX3480QA
+
+The ASUS Zenbook 14 UX3480QA (Purwa / X1P42100) uses the same dual-address
+ASUS embedded controller (0x76 main + 0x5b mailbox) as the Glymur Zenbook
+A14/A16: it answers full-version command 0x0f (EC firmware 3.0.4), unlocks
+direct access via 0x5b mailbox 0x02/0x83/0x01, reports ASUS SCI events via
+0x05 (such as 0xdb fan status and 0xe5 RSOC sync), and exposes its single
+CPU fan tachometer at EC RAM 0x0602 via command 0x52.
+
+Without sleep notifications to the EC, the side power indicator LED stays
+solid white instead of slow-blinking during deep sleep. Per the UX3480QA
+DSDT (BIOS UX3480QA.304, PEP0._DSM Modern Standby entry/exit), Windows
+writes 0x01/0x00 to EC RAM 0x061d via command 0x54 and 0x01/0x00 to Modern
+Standby command 0x23. Live I2C isolation tests on the UX3480QA confirmed
+that writing 0x061d = 0x01 across deep suspend (with CXSD/AOSD collapse)
+puts the side power LED into its slow-blink sleep state and turns off the
+keyboard backlight, while 0x23 = 0x01 alone does not.
+
+Add per-variant chip data to asus-glymur-ec and a new compatible
+"asus,zenbook-14-ux3480qa-ec" (plus binding update, dropping required
+#thermal-sensor-cells for boards without 0xc6 temp sensors):
+
+- On suspend/resume, disable/enable the EC IRQ around the sleep state
+  writes (and drain pending EC events on probe/resume) so queued SCI
+  events cannot race I2C suspend.
+- Write EC RAM 0x061d (0x01 enter, 0x00 exit) via command 0x54 when
+  sleep_ram_addr is configured, alongside 0x23 (0x01/0x00 on UX3480QA;
+  unchanged 0x07/0x08 on Glymur).
+- Expose only fan1_input on UX3480QA (hiding the unpopulated fan2 and
+  0xc6 temperature registers, which read 0 on this firmware).
+- Handle event 0xe5 quietly.
+
+Tested on ASUS Zenbook 14 UX3480QA (BIOS UX3480QA.303, EC 3.0.4,
+7.3.6-29-omarchy) with the patched module built out-of-tree and bound to
+0x76 on i2c-4: probes cleanly, exposes fan1_input via hwmon, transitions
+the side power indicator LED to slow-blink during deep suspend and back to
+solid white on resume, with zero kernel errors.
+
+Signed-off-by: Josh O'Rourke <28533+jpo@users.noreply.github.com>
+---
+ .../asus,zenbook-a16-ux3607oa-ec.yaml         |   2 +-
+ drivers/platform/arm64/asus-glymur-ec.c       | 137 ++++++++++++++++--
+ 2 files changed, 122 insertions(+), 17 deletions(-)
+
+diff --git a/Documentation/devicetree/bindings/embedded-controller/asus,zenbook-a16-ux3607oa-ec.yaml b/Documentation/devicetree/bindings/embedded-controller/asus,zenbook-a16-ux3607oa-ec.yaml
+index c0bfad5..d65629f 100644
+--- a/Documentation/devicetree/bindings/embedded-controller/asus,zenbook-a16-ux3607oa-ec.yaml
++++ b/Documentation/devicetree/bindings/embedded-controller/asus,zenbook-a16-ux3607oa-ec.yaml
+@@ -18,6 +18,7 @@ description:
+ properties:
+   compatible:
+     enum:
++      - asus,zenbook-14-ux3480qa-ec
+       - asus,zenbook-a14-ux3407na-ec
+       - asus,zenbook-a16-ux3607oa-ec
+ 
+@@ -36,7 +37,6 @@ required:
+   - compatible
+   - reg
+   - interrupts
+-  - '#thermal-sensor-cells'
+ 
+ additionalProperties: false
+ 
+diff --git a/drivers/platform/arm64/asus-glymur-ec.c b/drivers/platform/arm64/asus-glymur-ec.c
+index 46e545d..b6fff53 100644
+--- a/drivers/platform/arm64/asus-glymur-ec.c
++++ b/drivers/platform/arm64/asus-glymur-ec.c
+@@ -36,17 +36,24 @@
+ #define ASUS_QCOM_EC_SUBCMD_FULL_VER	0x0f
+ #define ASUS_QCOM_EC_FULL_VER_LEN	7
+ 
+-/* This "read RAM" command isn't actually part of the Qualcomm standard */
++/* These "read/write RAM" commands aren't actually part of the Qualcomm standard */
+ #define ASUS_QCOM_EC_RECM_OFFS		0x52
+ #define ASUS_QCOM_EC_RECM_FRAME_LEN	5
++#define ASUS_QCOM_EC_WECM_OFFS		0x54
++#define ASUS_QCOM_EC_WECM_FRAME_LEN	5
+ 
+ #define ASUS_QCOM_EC_RAM_FAN_CPU	0x0602
+ #define ASUS_QCOM_EC_RAM_AC_STATUS	0x0609
++#define ASUS_QCOM_EC_RAM_SLEEP_STATE	0x061d
++ #define ASUS_QCOM_EC_SLEEP_EXIT	0x00
++ #define ASUS_QCOM_EC_SLEEP_ENTER	0x01
+ #define ASUS_QCOM_EC_RAM_FAN_GPU	0x0624
+ 
+ #define ASUS_QCOM_EC_MODERN_STANDBY_CMD		0x23
+ #define ASUS_QCOM_EC_MODERN_STANDBY_ENTER	0x07
+ #define ASUS_QCOM_EC_MODERN_STANDBY_EXIT	0x08
++#define ASUS_QCOM_EC_PURWA_MS_ENTER		0x01
++#define ASUS_QCOM_EC_PURWA_MS_EXIT		0x00
+ 
+ 
+ /* ASUS-specific registers (secondary device @ 0x5b) */
+@@ -77,11 +84,21 @@ enum asus_ec_event {
+ 	ASUS_EC_EVT_FAN_STATUS = 0xdb,
+ 	ASUS_EC_EVT_THERMAL_TRIP = 0xe0,
+ 	ASUS_EC_EVT_CHARGE_COMMIT = 0xe4,
++	ASUS_EC_EVT_RSOC_SYNC = 0xe5,
++};
++
++struct asus_ec_variant {
++	u8 ms_enter;
++	u8 ms_exit;
++	u16 sleep_ram_addr;
++	u8 num_fans;
++	bool has_c6_temps;
+ };
+ 
+ struct asus_ec {
+ 	struct i2c_client *client;
+ 	struct i2c_client *subdev_client;
++	const struct asus_ec_variant *variant;
+ 	/* Serializes all EC access across both I2C devices */
+ 	struct mutex lock;
+ 	struct device *hwmon_dev;
+@@ -151,6 +168,18 @@ static int asus_qcom_ec_read_ram(struct asus_ec *ec, u16 addr, u8 count, u16 *ou
+ 	return 0;
+ }
+ 
++static int asus_qcom_ec_write_ram_byte(struct asus_ec *ec, u16 addr, u8 val)
++{
++	u8 frame[ASUS_QCOM_EC_WECM_FRAME_LEN] = { 0, 0, 1, val, 0 };
++
++	lockdep_assert_held(&ec->lock);
++
++	put_unaligned_be16(addr, frame);
++
++	return asus_qcom_ec_write(ec, ASUS_QCOM_EC_WECM_OFFS, frame,
++				  ASUS_QCOM_EC_WECM_FRAME_LEN);
++}
++
+ static int asus_ec_readb(struct asus_ec *ec, u8 page, u8 reg, u8 *out)
+ {
+ 	u8 sel[2] = { page, reg };
+@@ -349,6 +378,7 @@ static irqreturn_t asus_ec_irq(int irq, void *data)
+ 	}
+ 	case ASUS_EC_EVT_CHARGE_STATE:
+ 	case ASUS_EC_EVT_CHARGE_COMMIT:
++	case ASUS_EC_EVT_RSOC_SYNC:
+ 		break;
+ 
+ 	default:
+@@ -371,10 +401,13 @@ static umode_t asus_ec_hwmon_is_visible(const void *data,
+ 					enum hwmon_sensor_types type,
+ 					u32 attr, int channel)
+ {
++	const struct asus_ec *ec = data;
++
+ 	switch (type) {
+ 	case hwmon_fan:
++		return channel < ec->variant->num_fans ? 0444 : 0;
+ 	case hwmon_temp:
+-		return 0444;
++		return ec->variant->has_c6_temps ? 0444 : 0;
+ 	default:
+ 		return 0;
+ 	}
+@@ -451,6 +484,20 @@ static const struct hwmon_chip_info asus_ec_hwmon_chip_info = {
+ 	.info	= asus_ec_hwmon_info,
+ };
+ 
++static void asus_ec_drain_events(struct asus_ec *ec)
++{
++	int code, i;
++
++	guard(mutex)(&ec->lock);
++
++	for (i = 0; i < 16; i++) {
++		code = i2c_smbus_read_byte_data(ec->client,
++						ASUS_QCOM_EC_EVENT_CMD);
++		if (code <= 0 || code == ASUS_QCOM_EC_EVENT_INVALID)
++			break;
++	}
++}
++
+ static int asus_glymur_ec_probe(struct i2c_client *client)
+ {
+ 	struct device *dev = &client->dev;
+@@ -463,6 +510,9 @@ static int asus_glymur_ec_probe(struct i2c_client *client)
+ 		return -ENOMEM;
+ 
+ 	ec->client = client;
++	ec->variant = i2c_get_match_data(client);
++	if (!ec->variant)
++		return -EINVAL;
+ 	i2c_set_clientdata(client, ec);
+ 
+ 	ret = devm_mutex_init(dev, &ec->lock);
+@@ -486,10 +536,14 @@ static int asus_glymur_ec_probe(struct i2c_client *client)
+ 
+ 	dev_dbg(dev, "ASUS Zenbook EC version %u.%u.%u\n", major, minor, patch);
+ 
+-	ret = devm_request_threaded_irq(dev, client->irq, NULL, asus_ec_irq,
+-					IRQF_ONESHOT, dev_name(dev), ec);
+-	if (ret)
+-		return dev_err_probe(dev, ret, "Failed to request IRQ\n");
++	if (client->irq > 0) {
++		asus_ec_drain_events(ec);
++
++		ret = devm_request_threaded_irq(dev, client->irq, NULL, asus_ec_irq,
++						IRQF_ONESHOT, dev_name(dev), ec);
++		if (ret)
++			return dev_err_probe(dev, ret, "Failed to request IRQ\n");
++	}
+ 
+ 	ec->hwmon_dev = devm_hwmon_device_register_with_info(dev,
+ 							     "asus_glymur_ec",
+@@ -504,39 +558,90 @@ static int asus_glymur_ec_probe(struct i2c_client *client)
+ 	return 0;
+ }
+ 
+-static int asus_glymur_ec_modern_standby(struct asus_ec *ec, u8 val)
++static int asus_glymur_ec_set_sleep_state(struct asus_ec *ec, bool enter)
+ {
++	u8 ram_val = enter ? ASUS_QCOM_EC_SLEEP_ENTER : ASUS_QCOM_EC_SLEEP_EXIT;
++	u8 ms_val = enter ? ec->variant->ms_enter : ec->variant->ms_exit;
++	int ret;
++
+ 	guard(mutex)(&ec->lock);
+ 
+-	return i2c_smbus_write_byte_data(ec->client,
+-					 ASUS_QCOM_EC_MODERN_STANDBY_CMD, val);
++	if (ec->variant->sleep_ram_addr) {
++		ret = asus_qcom_ec_write_ram_byte(ec, ec->variant->sleep_ram_addr,
++						  ram_val);
++		if (ret < 0)
++			return ret;
++	}
++
++	ret = i2c_smbus_write_byte_data(ec->client,
++					ASUS_QCOM_EC_MODERN_STANDBY_CMD, ms_val);
++	if (ret < 0 && enter && ec->variant->sleep_ram_addr)
++		asus_qcom_ec_write_ram_byte(ec, ec->variant->sleep_ram_addr,
++					    ASUS_QCOM_EC_SLEEP_EXIT);
++
++	return ret;
+ }
+ 
+ static int asus_glymur_ec_suspend(struct device *dev)
+ {
+-	return asus_glymur_ec_modern_standby(dev_get_drvdata(dev),
+-					     ASUS_QCOM_EC_MODERN_STANDBY_ENTER);
++	struct asus_ec *ec = dev_get_drvdata(dev);
++	int ret;
++
++	if (ec->client->irq > 0)
++		disable_irq(ec->client->irq);
++
++	ret = asus_glymur_ec_set_sleep_state(ec, true);
++	if (ret < 0 && ec->client->irq > 0)
++		enable_irq(ec->client->irq);
++
++	return ret;
+ }
+ 
+ static int asus_glymur_ec_resume(struct device *dev)
+ {
+-	return asus_glymur_ec_modern_standby(dev_get_drvdata(dev),
+-					     ASUS_QCOM_EC_MODERN_STANDBY_EXIT);
++	struct asus_ec *ec = dev_get_drvdata(dev);
++	int ret;
++
++	ret = asus_glymur_ec_set_sleep_state(ec, false);
++
++	if (ec->client->irq > 0) {
++		asus_ec_drain_events(ec);
++		enable_irq(ec->client->irq);
++	}
++
++	return ret;
+ }
+ 
+ static DEFINE_SIMPLE_DEV_PM_OPS(asus_glymur_ec_pm_ops,
+ 				asus_glymur_ec_suspend,
+ 				asus_glymur_ec_resume);
+ 
++static const struct asus_ec_variant asus_glymur_ec_data = {
++	.ms_enter = ASUS_QCOM_EC_MODERN_STANDBY_ENTER,
++	.ms_exit = ASUS_QCOM_EC_MODERN_STANDBY_EXIT,
++	.num_fans = 2,
++	.has_c6_temps = true,
++};
++
++static const struct asus_ec_variant asus_ux3480qa_ec_data = {
++	.ms_enter = ASUS_QCOM_EC_PURWA_MS_ENTER,
++	.ms_exit = ASUS_QCOM_EC_PURWA_MS_EXIT,
++	.sleep_ram_addr = ASUS_QCOM_EC_RAM_SLEEP_STATE,
++	.num_fans = 1,
++	.has_c6_temps = false,
++};
++
+ static const struct of_device_id asus_glymur_ec_of_match[] = {
+-	{ .compatible = "asus,zenbook-a14-ux3407na-ec" },
+-	{ .compatible = "asus,zenbook-a16-ux3607oa-ec" },
++	{ .compatible = "asus,zenbook-a14-ux3407na-ec", .data = &asus_glymur_ec_data },
++	{ .compatible = "asus,zenbook-a16-ux3607oa-ec", .data = &asus_glymur_ec_data },
++	{ .compatible = "asus,zenbook-14-ux3480qa-ec", .data = &asus_ux3480qa_ec_data },
+ 	{}
+ };
+ MODULE_DEVICE_TABLE(of, asus_glymur_ec_of_match);
+ 
+ static const struct i2c_device_id asus_glymur_ec_id[] = {
+-	{ "asus-glymur-ec" },
++	{ "asus-glymur-ec", (kernel_ulong_t)&asus_glymur_ec_data },
++	{ "asus-ux3480qa-ec", (kernel_ulong_t)&asus_ux3480qa_ec_data },
+ 	{}
+ };
+ MODULE_DEVICE_TABLE(i2c, asus_glymur_ec_id);
+-- 
+2.56.1
+
