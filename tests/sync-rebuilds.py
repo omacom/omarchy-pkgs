@@ -319,6 +319,38 @@ class SyncRebuildsTest(unittest.TestCase):
         self.assertEqual(MOD.format_carried_version(MOD.RecipeFields("0", "0.15.1", "1.1", ("aarch64",))), "0.15.1-1.1")
         self.assertEqual(MOD.format_carried_version(MOD.RecipeFields("2", "0.15.1", "1.1", ("aarch64",))), "2:0.15.1-1.1")
 
+    def test_aurora_module_rebuild(self) -> None:
+        root = self.make_root("aurora")
+        name = "omvm-uid1-provider"
+        module = root / "pkgbuilds" / name
+        shutil.copytree(ROOT / "pkgbuilds" / name, module)
+        rel = MOD.bump_pkgrel(self.pkgrel_of(module))
+        self.add_pkg(root, "linux-aurora", "3", {"source": "local"}, pkgver="99.0", arches="aarch64")
+        versions = {"linux-aurora": "99.0-3"}
+        self.stub_curl(root, channels={("edge", "aarch64"): versions})
+        result = self.run_sync(root, name, arches="aarch64")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.pkgrel_of(module), rel)
+        self.assertEqual(self.meta_of(module)["rebuilt_against"], {"aarch64": versions})
+        lines = MOD._srcinfo_lines(module, module / "PKGBUILD", "aarch64")
+        self.assertIn("depends = linux-aurora=99.0-3", lines)
+        self.assertIn("makedepends = linux-aurora-headers=99.0-3", lines)
+        self.assertEqual(self.run_sync(root, name, arches="aarch64").returncode, 0)
+        self.assertEqual(self.pkgrel_of(module), rel)
+
+    def test_reject_unpaired_headers_and_other_build_dependencies(self) -> None:
+        current = {"aarch64": {"linux-aurora": "2-1"}}
+        for dep, before, after, runtime in (
+            ("linux-aurora-headers", "1-1", "2-1", "1-1"),
+            ("linux-aurora-headers", "1-1", "3-1", "2-1"),
+            ("linux-aurora-headers", "0-1", "2-1", "2-1"),
+            ("clang", "1-1", "2-1", "2-1"),
+        ):
+            old = ["depends = linux-aurora=1-1", f"makedepends = {dep}={before}"]
+            new = [f"depends = linux-aurora={runtime}", f"makedepends = {dep}={after}"]
+            with self.subTest(dep=dep, before=before, after=after, runtime=runtime), self.assertRaises(MOD.SyncError):
+                MOD._check_srcinfo_diff("aarch64", old, new, current)
+
     def test_real_pkgbuilds_rewrite_and_validate(self) -> None:
         checked = 0
         for name in ("omarchy-hyprland-titlebars", "omarchy-mlx", "linux-omarchy-dtbs", "linux-omarchy-efi-signed", "hyprland", "sunshine"):

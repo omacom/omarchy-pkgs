@@ -8,10 +8,10 @@ It is built from omvm's `contrib/apple-services/patches/standalone-fairplay/uid1
 
 A module loads only into the kernel it was built for, so the package depends on that exact `linux-aurora=<pkgver>-<pkgrel>`. `prepare()` fails unless the installed `linux-aurora-headers` is that version, and `check()` that the module's vermagic is that kernel's release.
 
-That pin would hold back every `linux-aurora` upgrade, so `.omarchy/package.json` names `linux-aurora` in `rebuild_on`: when edge publishes a new `linux-aurora`, `bin/sync-rebuilds` rewrites the `depends` pin, records it in `rebuilt_against` and bumps `pkgrel`, and the rebuild PR publishes a module for the new kernel. Keep the `depends` entry a literal `linux-aurora=<version>` so it can.
+That pin would hold back every `linux-aurora` upgrade, so `.omarchy/package.json` names `linux-aurora` in `rebuild_on`: when edge publishes a new `linux-aurora`, `bin/sync-rebuilds` rewrites the `depends` pin (which also sets the exact `linux-aurora-headers` version in `makedepends`), records it in `rebuilt_against` and bumps `pkgrel`, and the rebuild PR publishes a module for the new kernel. Keep the `depends` entry a literal `linux-aurora=<version>` so it can.
 
 ## Updates
 
-The recipe watches omvm's `main` branch, like `omvm`, so the two always pin the same commit and move in one PR: `_commit` and `pkgver` (`0.1.0.r{count}.g{commit:.7}`) together.
+The recipe watches omvm's `main` branch and updates `_commit` and `pkgver` (`0.1.0.r{count}.g{commit:.7}`) together. If this repository also carries `omvm`, check that both recipes pin the same commit.
 
 Run `bash test.sh` to check the source pin, kernel dependency, rebuild metadata and module path.
