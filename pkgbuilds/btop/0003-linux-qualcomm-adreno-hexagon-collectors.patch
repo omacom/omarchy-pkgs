@@ -1,4 +1,4 @@
-From fb72bb118bf3e404d5dc83f4ff72c4f313359744 Mon Sep 17 00:00:00 2001
+From 95407524ba2ff571a1eec694ea1d150278f63abf Mon Sep 17 00:00:00 2001
 From: CyberZenSec <217651867+CyberZenSec@users.noreply.github.com>
 Date: Wed, 9 Dec 2026 22:35:37 -0600
 Subject: [PATCH] Linux: add Qualcomm Adreno (msm) GPU and Hexagon HTP NPU
@@ -7,15 +7,15 @@ Subject: [PATCH] Linux: add Qualcomm Adreno (msm) GPU and Hexagon HTP NPU
 ---
  src/btop.cpp                 |   2 +
  src/btop_config.cpp          |   4 +-
- src/btop_draw.cpp            |  53 ++-
+ src/btop_draw.cpp            |  53 +++-
  src/btop_menu.cpp            |   2 +-
  src/btop_shared.cpp          |   1 +
  src/btop_shared.hpp          |  11 +
- src/linux/btop_collect.cpp   | 609 +++++++++++++++++++++++++++++++++++
- src/linux/qualcomm_stats.hpp | 423 ++++++++++++++++++++++++
+ src/linux/btop_collect.cpp   | 600 +++++++++++++++++++++++++++++++++++
+ src/linux/qualcomm_stats.hpp | 441 +++++++++++++++++++++++++
  tests/CMakeLists.txt         |   2 +-
- tests/qualcomm_gpu_npu.cpp   | 300 +++++++++++++++++
- 10 files changed, 1394 insertions(+), 13 deletions(-)
+ tests/qualcomm_gpu_npu.cpp   | 330 +++++++++++++++++++
+ 10 files changed, 1433 insertions(+), 13 deletions(-)
  create mode 100644 src/linux/qualcomm_stats.hpp
  create mode 100644 tests/qualcomm_gpu_npu.cpp
 
@@ -209,7 +209,7 @@ index f243cef..259c34f 100644
  	#ifdef __APPLE__
  	namespace AppleSilicon {
 diff --git a/src/linux/btop_collect.cpp b/src/linux/btop_collect.cpp
-index cf16e74..569b6fd 100644
+index cf16e74..f03edff 100644
 --- a/src/linux/btop_collect.cpp
 +++ b/src/linux/btop_collect.cpp
 @@ -57,7 +57,20 @@ tab-size = 4
@@ -306,7 +306,7 @@ index cf16e74..569b6fd 100644
  		if (not Gpu::gpu_names.empty()) {
  			for (auto const& [key, _] : Gpu::gpus[0].gpu_percent)
  				Cpu::available_fields.push_back(key);
-@@ -2330,6 +2402,541 @@ namespace Gpu {
+@@ -2330,6 +2402,532 @@ namespace Gpu {
  		template bool collect<1>(gpu_info*);
  	}
  
@@ -811,9 +811,7 @@ index cf16e74..569b6fd 100644
 +			}
 +
 +			if constexpr (is_init) {
-+				gpu.gpu_percent.at("gpu-totals").push_back(0);
-+				gpu.encoder_utilization = 0;
-+				gpu.decoder_utilization = 0;
++				apply_sysmon_sample(gpu, std::nullopt);
 +			} else if (sysmon_inited and rpc_handle and rpc_invoke) {
 +				std::array<uint32_t, 64> prof{};
 +				uint32_t in_get[2] = { static_cast<uint32_t>(prof.size() * sizeof(uint32_t)), 0u };
@@ -822,20 +820,13 @@ index cf16e74..569b6fd 100644
 +				pra_get[0].buf = { in_get, sizeof(in_get) };
 +				pra_get[1].buf = { &no_metrics, sizeof(no_metrics) };
 +				pra_get[2].buf = { prof.data(), prof.size() * sizeof(uint32_t) };
++				std::optional<SysmonSample> sample;
 +				if (rpc_invoke(rpc_handle, make_scalars(0, 3, 1, 2), pra_get) == 0) {
-+					if (const auto sample = parse_sysmon_profile(prof.data(), prof.size(), no_metrics)) {
-+						gpu.gpu_percent.at("gpu-totals").push_back(sample->npu_percent);
-+						gpu.gpu_clock_speed = sample->clock_mhz;
-+						gpu.encoder_utilization = sample->hvx_percent;
-+						gpu.decoder_utilization = sample->hmx_percent;
-+					} else {
-+						gpu.gpu_percent.at("gpu-totals").push_back(0);
-+					}
-+				} else {
-+					gpu.gpu_percent.at("gpu-totals").push_back(0);
++					sample = parse_sysmon_profile(prof.data(), prof.size(), no_metrics);
 +				}
++				apply_sysmon_sample(gpu, sample);
 +			} else {
-+				gpu.gpu_percent.at("gpu-totals").push_back(0);
++				apply_sysmon_sample(gpu, std::nullopt);
 +			}
 +
 +			return true;
@@ -848,7 +839,7 @@ index cf16e74..569b6fd 100644
  	//? Collect data from GPU-specific libraries
  	auto collect(bool no_update) -> vector<gpu_info>& {
  		if (Runner::stopping or (no_update and not gpus.empty())) return gpus;
-@@ -2344,6 +2951,8 @@ namespace Gpu {
+@@ -2344,6 +2942,8 @@ namespace Gpu {
  		Intel::collect<0>(gpus.data() + Nvml::device_count + Rsmi::device_count + Asysfs::device_count); // size = Intel::device_count
  	#endif
  		Agx::collect<0>(gpus.data() + Agx::slice_offset); // size = Agx::device_count
@@ -859,10 +850,10 @@ index cf16e74..569b6fd 100644
  		long long avg = 0;
 diff --git a/src/linux/qualcomm_stats.hpp b/src/linux/qualcomm_stats.hpp
 new file mode 100644
-index 0000000..cf2fb29
+index 0000000..9367804
 --- /dev/null
 +++ b/src/linux/qualcomm_stats.hpp
-@@ -0,0 +1,423 @@
+@@ -0,0 +1,441 @@
 +/* Copyright 2021 Aristocratos (jakob@qvantnet.com)
 +
 +   Licensed under the Apache License, Version 2.0 (the "License");
@@ -900,6 +891,8 @@ index 0000000..cf2fb29
 +#include <vector>
 +
 +#include <fmt/format.h>
++
++#include "../btop_shared.hpp"
 +
 +namespace Gpu::Qualcomm {
 +
@@ -1208,6 +1201,22 @@ index 0000000..cf2fb29
 +		return s;
 +	}
 +
++	//? Apply a sysmonquery sample to `gpu`, clearing clock and HVX/HMX readings
++	//? when no valid sample is available so stale values never remain beside 0% NPU.
++	inline auto apply_sysmon_sample(Gpu::gpu_info& gpu, const std::optional<SysmonSample>& sample) -> void {
++		if (sample.has_value()) {
++			gpu.gpu_percent.at("gpu-totals").push_back(sample->npu_percent);
++			gpu.gpu_clock_speed = sample->clock_mhz;
++			gpu.encoder_utilization = sample->hvx_percent;
++			gpu.decoder_utilization = sample->hmx_percent;
++		} else {
++			gpu.gpu_percent.at("gpu-totals").push_back(0);
++			gpu.gpu_clock_speed = 0;
++			gpu.encoder_utilization = 0;
++			gpu.decoder_utilization = 0;
++		}
++	}
++
 +	//? Dynamically identify the Hexagon HTP architecture across Qualcomm Snapdragon Linux SoCs
 +	//? using /sys/devices/soc0/soc_id with device-tree compatible fallback.
 +	inline auto resolve_npu_name(long long soc_id, std::string_view dt_compatible = {}) -> std::string {
@@ -1301,10 +1310,10 @@ index 5a53dfd..61daf1a 100644
  include(GoogleTest)
 diff --git a/tests/qualcomm_gpu_npu.cpp b/tests/qualcomm_gpu_npu.cpp
 new file mode 100644
-index 0000000..e07d75a
+index 0000000..3f9f83d
 --- /dev/null
 +++ b/tests/qualcomm_gpu_npu.cpp
-@@ -0,0 +1,300 @@
+@@ -0,0 +1,330 @@
 +// SPDX-License-Identifier: Apache-2.0
 +
 +#include "linux/qualcomm_stats.hpp"
@@ -1544,6 +1553,36 @@ index 0000000..e07d75a
 +	EXPECT_FALSE(Gpu::Hexagon::parse_sysmon_profile(words.data(), words.size(), 4).has_value());
 +	EXPECT_FALSE(Gpu::Hexagon::parse_sysmon_profile(words.data(), 4, 5).has_value());
 +	EXPECT_FALSE(Gpu::Hexagon::parse_sysmon_profile(nullptr, words.size(), 5).has_value());
++}
++
++TEST(qualcomm_gpu_npu, hexagon_apply_sysmon_sample_resets_stale_readings) {
++	Gpu::gpu_info gpu{};
++
++	//? Initial valid reading populates utilization, clock, HVX, and HMX
++	const Gpu::Hexagon::SysmonSample active{67LL, 1350U, 31LL, 89LL};
++	Gpu::Hexagon::apply_sysmon_sample(gpu, active);
++	ASSERT_EQ(gpu.gpu_percent.at("gpu-totals").size(), 1U);
++	EXPECT_EQ(gpu.gpu_percent.at("gpu-totals").back(), 67LL);
++	EXPECT_EQ(gpu.gpu_clock_speed, 1350U);
++	EXPECT_EQ(gpu.encoder_utilization, 31LL);
++	EXPECT_EQ(gpu.decoder_utilization, 89LL);
++
++	//? Failed RPC or rejected frame clears clock and HVX/HMX alongside 0% NPU
++	Gpu::Hexagon::apply_sysmon_sample(gpu, std::nullopt);
++	ASSERT_EQ(gpu.gpu_percent.at("gpu-totals").size(), 2U);
++	EXPECT_EQ(gpu.gpu_percent.at("gpu-totals").back(), 0LL);
++	EXPECT_EQ(gpu.gpu_clock_speed, 0U);
++	EXPECT_EQ(gpu.encoder_utilization, 0LL);
++	EXPECT_EQ(gpu.decoder_utilization, 0LL);
++
++	//? Subsequent valid reading restores live telemetry cleanly
++	const Gpu::Hexagon::SysmonSample recovered{24LL, 900U, 12LL, 45LL};
++	Gpu::Hexagon::apply_sysmon_sample(gpu, recovered);
++	ASSERT_EQ(gpu.gpu_percent.at("gpu-totals").size(), 3U);
++	EXPECT_EQ(gpu.gpu_percent.at("gpu-totals").back(), 24LL);
++	EXPECT_EQ(gpu.gpu_clock_speed, 900U);
++	EXPECT_EQ(gpu.encoder_utilization, 12LL);
++	EXPECT_EQ(gpu.decoder_utilization, 45LL);
 +}
 +
 +TEST(qualcomm_gpu_npu, thermal_zones_cdsp_remoteproc_and_dsp_path) {
