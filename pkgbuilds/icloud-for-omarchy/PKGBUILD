@@ -1,0 +1,244 @@
+# Maintainer: Ferdous Bhai <23114244+ferdousbhai@users.noreply.github.com>
+# One workspace build emits the nine independently installable packages: `icloud` (the one command line and the
+# sign-in) and the apps beside it, each of which depends on it. Upstream's own packaging/PKGBUILD, built from the
+# tagged release archive instead of a local checkout.
+pkgbase=icloud-for-omarchy
+pkgname=(icloud icloud-photos icloud-findmy icloud-notes icloud-drive icloud-reminders icloud-mail icloud-contacts icloud-calendar)
+pkgver=0.20.0
+pkgrel=1
+arch=('x86_64' 'aarch64')
+url='https://github.com/ferdousbhai/icloud-for-omarchy'
+license=('MIT')
+options=('!debug' '!lto')  # makepkg's C LTO leaves aws-lc's objects (rustls's crypto) unlinkable
+# git: cargo fetches omui, a git dependency pinned by commit in Cargo.lock. dbus and gtk4 (gtk4-broadwayd): check().
+makedepends=('rust' 'cargo' 'git' 'dbus' 'gtk4' 'libshumate' 'webkitgtk-6.0' 'sqlite')
+source=("$pkgbase-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('e9cc0609b42cb2e0f5c7da16b081b032f4f6c3713cc421695181da2c6ef9f212')
+
+_srcdir() { echo "$srcdir/$pkgbase-$pkgver"; }
+
+prepare() {
+  cd "$(_srcdir)"
+  cargo fetch --locked --target "$CARCH-unknown-linux-gnu"
+}
+
+_cargo_env() {
+  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$(_srcdir)/target}"  # absolute: the Notes suite names a binary in it
+  # No builder paths in the binaries, so rebuilds match.
+  export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$(_srcdir)=/build --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+}
+
+build() {
+  cd "$(_srcdir)"
+  _cargo_env
+  cargo build --frozen --release --workspace --bins
+}
+
+check() {
+  # Every test runs against local fakes of Apple's servers; none signs in.
+  cd "$(_srcdir)"
+  _cargo_env
+  # Notes' black-box suite (notes/tests/blackbox/) drives `icloud notes` of the icloud binary the workspace's tests
+  # built, its window on a Broadway display of its own (gtk4-broadwayd).
+  # Notes keeps a vault's lock in the session's runtime folder, or beside the vault where there is none. A build
+  # chroot can name a runtime folder that is not in it, and then no lock can be made and the tests of a save
+  # waiting for a sync fail.
+  [[ -d ${XDG_RUNTIME_DIR:-} && -w $XDG_RUNTIME_DIR ]] || unset XDG_RUNTIME_DIR
+  ICLOUD_BIN="$CARGO_TARGET_DIR/debug/icloud" cargo test --frozen --workspace
+}
+
+_release_bin() {
+  install -Dm755 "${CARGO_TARGET_DIR:-$(_srcdir)/target}/release/$1" "$pkgdir/$2"
+}
+
+_install_licenses() {
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 NOTICE "$pkgdir/usr/share/licenses/$pkgname/NOTICE"
+}
+
+# The package's background service and timer from <directory>, as systemd user units. The timer is enabled for
+# every user by the package itself, so an update through pacman turns it on too.
+_install_background_timer() {
+  local unit=$pkgname-background units="$pkgdir/usr/lib/systemd/user"
+  install -Dm644 "$1/$unit.service" "$units/$unit.service"
+  install -Dm644 "$1/$unit.timer" "$units/$unit.timer"
+  install -dm755 "$units/timers.target.wants"
+  ln -s "../$unit.timer" "$units/timers.target.wants/$unit.timer"
+}
+
+# Built once, with the newest libraries, and installed on rings whose libraries are older: a library whose name
+# changes between the two (OpenSSL 3 and 4; Qt, whose private symbols carry its exact version), or a glibc version
+# newer than the ceiling, loads where it was built and nowhere else. So a binary may link only what its package
+# names to _check_links: a library with the same name on every ring, which the package's depends bring.
+_glibc_ceiling=2.39
+_gtk_links=(libgtk-4.so.1 libglib-2.0.so.0 libgobject-2.0.so.0 libgio-2.0.so.0
+            libpango-1.0.so.0 libpangocairo-1.0.so.0 libcairo.so.2 libcairo-gobject.so.2
+            libgdk_pixbuf-2.0.so.0 libgraphene-1.0.so.0)
+
+# _check_links [library...]: fails unless every ELF file in $pkgdir links only glibc, libgcc_s and the libraries
+# named, and needs no glibc above the ceiling. A package with no binary at all (icloud-drive) says so with
+# _no_binary=1 before calling it.
+_check_links() {
+  local allowed=(libc.so.6 libm.so.6 libgcc_s.so.1 "$@") file name dynamic versions library needs checked=0 failed=0
+  while IFS= read -r -d '' file; do
+    # A script, a unit or an icon has no links.
+    [[ $(head -c 4 -- "$file" | od -An -c | tr -d ' ') == 177ELF ]] || continue
+    checked=1
+    name=${file#"$pkgdir"/}
+    dynamic=$(readelf -d -- "$file") || return 1
+    versions=$(readelf -V -- "$file") || return 1
+    while IFS= read -r library; do
+      [[ $library == ld-linux-* || " ${allowed[*]} " == *" $library "* ]] && continue
+      echo "$name links $library, which $pkgname may not link (_check_links in the PKGBUILD)" >&2
+      failed=1
+    done < <(sed -n 's/.*(NEEDED).*\[\(.*\)\]$/\1/p' <<<"$dynamic")
+    needs=$(grep -oE 'Name: GLIBC_[0-9.]+' <<<"$versions" | sed 's/.*GLIBC_//' | sort -Vu | tail -n 1)
+    if [[ -n $needs && $(printf '%s\n' "$needs" "$_glibc_ceiling" | sort -V | tail -n 1) != "$_glibc_ceiling" ]]; then
+      echo "$name needs glibc $needs, above the $_glibc_ceiling a package may need" >&2
+      failed=1
+    fi
+  done < <(find "$pkgdir" -type f -print0)
+  if [[ $checked == 0 && ${_no_binary:-0} != 1 ]]; then
+    echo "$pkgname has no binary in $pkgdir to check the links of" >&2
+    return 1
+  fi
+  return "$failed"
+}
+
+# One name for an app (icloud-photos): its package, its desktop entry, its icon and its windows' Wayland app id.
+# Its commands are `icloud <app>`, in the icloud package. The window's binary lives in /usr/lib/<name>/, and
+# `icloud <app> open` (the desktop entry's Exec) runs it; /usr/bin/<name>-app stays as a link to it, for key
+# bindings and scripts written before.
+_package_gtk_app() {
+  local app=${pkgname#icloud-}
+  cd "$(_srcdir)"
+  _release_bin "$pkgname-app" "usr/lib/$pkgname/$pkgname-app"
+  install -dm755 "$pkgdir/usr/bin"
+  ln -s "../lib/$pkgname/$pkgname-app" "$pkgdir/usr/bin/$pkgname-app"
+  install -Dm644 "$app/data/$pkgname.desktop" "$pkgdir/usr/share/applications/$pkgname.desktop"
+  install -Dm644 "$app/data/$pkgname.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/$pkgname.svg"
+  install -Dm644 "$app/README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
+  _install_licenses
+}
+
+package_icloud() {
+  pkgdesc='iCloud on Omarchy from the command line (icloud <app> <verb>: Mail, Calendar, Contacts, Notes, Reminders, Drive, Photos, Find My), and the one iCloud sign-in every app shares'
+  # The successor of icloud-session, which upstream's own packages shipped before 0.17.0: the same D-Bus service
+  # and sign-in window, whose CLI is now `icloud auth`. Neither old name was ever in this repository, so nothing
+  # here replaces them.
+  provides=("icloud-session=$pkgver")
+  conflicts=('icloud-session')
+  # The sign-in window is a Chromium-family browser the system has, run by icloud-session-signin (a program, not a
+  # library either binary links). None is required: requiring chromium would install it again for an owner who
+  # took Chrome and removed it. With none, the sign-in says which to install. xdg-utils opens a link off Apple's
+  # pages in the default browser. The Apple session lives only in the Secret Service.
+  depends=('sqlite' 'gcc-libs' 'glibc' 'org.freedesktop.secrets' 'xdg-utils')
+  optdepends=('chromium: the sign-in window, in any one of these five'
+              'google-chrome: the sign-in window'
+              'brave-bin: the sign-in window'
+              'brave-origin-bin: the sign-in window'
+              'microsoft-edge-stable-bin: the sign-in window')
+  cd "$(_srcdir)"
+  local bin app
+  for bin in icloud icloud-sessiond icloud-session-signin; do
+    _release_bin "$bin" "usr/bin/$bin"
+  done
+  # D-Bus activation, no systemd unit: the bus starts the daemon on the first call and it exits when idle.
+  install -Dm644 sessiond/data/io.github.ferdousbhai.ICloudSession.service \
+    "$pkgdir/usr/share/dbus-1/services/io.github.ferdousbhai.ICloudSession.service"
+  # The sign-in window's name and icon in bars and docks.
+  install -Dm644 sessiond/data/icloud-session.desktop "$pkgdir/usr/share/applications/icloud-session.desktop"
+  install -Dm644 session/README.md "$pkgdir/usr/share/doc/$pkgname/session.md"
+  install -Dm644 docs/CLI.md "$pkgdir/usr/share/doc/$pkgname/CLI.md"
+  # Mail, Calendar and Contacts have their reference in their README.
+  for app in mail calendar contacts; do
+    install -Dm644 "$app/README.md" "$pkgdir/usr/share/doc/$pkgname/$app.md"
+  done
+  _install_licenses
+  # The daemon keeps its cookies in SQLite, and so do Photos' catalog and Find My's history, which `icloud` reads.
+  _check_links libsqlite3.so.0
+}
+
+package_icloud-photos() {
+  pkgdesc='iCloud Photos on Omarchy: browse, download, upload and delete'
+  license=('MIT' 'ISC')  # ISC: the Lucide icons omui compiles into the window (NOTICE)
+  depends=('gtk4' "icloud>=$pkgver" 'hicolor-icon-theme' 'sqlite')
+  optdepends=('wl-clipboard: icloud photos copy (clipboard)'
+              'xdg-utils: icloud photos open (default app)')
+  _package_gtk_app
+  _check_links libsqlite3.so.0 "${_gtk_links[@]}"
+}
+
+package_icloud-findmy() {
+  pkgdesc='Find My devices on Omarchy: locate, play a sound, Lost Mode, history trail'
+  license=('MIT' 'ISC')  # ISC: the Lucide icons omui compiles into the window (NOTICE)
+  depends=('gtk4' 'libshumate' "icloud>=$pkgver" 'hicolor-icon-theme' 'sqlite')
+  _package_gtk_app
+  _check_links libsqlite3.so.0 "${_gtk_links[@]}" libshumate-1.0.so.1
+}
+
+package_icloud-notes() {
+  pkgdesc='Apple Notes on Omarchy, synced with iCloud'
+  license=('MIT' 'ISC')  # ISC: the Lucide icons omui compiles into the window (NOTICE)
+  depends=('gtk4' "icloud>=$pkgver" 'hicolor-icon-theme')
+  # The sync engine was once a package of its own in upstream's packages.
+  provides=('icloud-notes-sync')
+  conflicts=('icloud-notes-sync')
+  _package_gtk_app
+  # The engine, run by the app and by `icloud notes`; not a command of its own.
+  _release_bin icloud-notes-sync usr/lib/icloud-notes/icloud-notes-sync
+  install -Dm644 notes-sync/README.md "$pkgdir/usr/share/doc/$pkgname/notes-sync.md"
+  # Background sync while the app is closed; it does nothing for a user with no cloned notes.
+  _install_background_timer notes/data
+  _check_links "${_gtk_links[@]}"
+}
+
+package_icloud-drive() {
+  pkgdesc='iCloud Drive on Omarchy: ~/iCloud Drive kept in sync both ways'
+  depends=("icloud>=$pkgver")
+  cd "$(_srcdir)"
+  # The sync is `icloud drive run`, in the icloud package; this one is its service. Off until `icloud drive start`:
+  # a first sync downloads the whole Drive, which a package must not begin by itself.
+  install -Dm644 drive/data/icloud-drive.service "$pkgdir/usr/lib/systemd/user/icloud-drive.service"
+  install -Dm644 drive/README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+  _install_licenses
+  _no_binary=1 _check_links
+}
+
+package_icloud-reminders() {
+  pkgdesc='iCloud Reminders on Omarchy: lists, due dates and desktop notifications'
+  license=('MIT' 'ISC')  # ISC: the Lucide icons omui compiles into the window (NOTICE)
+  depends=('gtk4' "icloud>=$pkgver" 'hicolor-icon-theme')
+  _package_gtk_app
+  # Sync and due-time notifications every minute, window open or not.
+  _install_background_timer reminders/data
+  _check_links "${_gtk_links[@]}"
+}
+
+package_icloud-mail() {
+  pkgdesc='iCloud Mail on Omarchy: read, search, archive, write and send, in a window'
+  license=('MIT' 'ISC')  # ISC: the Lucide icons omui compiles into the window (NOTICE)
+  # WebKitGTK draws a message's own markup, scripts off and pictures from the web blocked until asked for.
+  depends=('gtk4' 'webkitgtk-6.0' "icloud>=$pkgver" 'hicolor-icon-theme')
+  _package_gtk_app
+  _check_links "${_gtk_links[@]}" libwebkitgtk-6.0.so.4
+}
+
+package_icloud-contacts() {
+  pkgdesc='iCloud Contacts on Omarchy: search, add, edit, delete and export your contacts'
+  license=('MIT' 'ISC')  # ISC: the Lucide icons omui compiles into the window (NOTICE)
+  depends=('gtk4' "icloud>=$pkgver" 'hicolor-icon-theme')
+  _package_gtk_app
+  _check_links "${_gtk_links[@]}"
+}
+
+package_icloud-calendar() {
+  pkgdesc='iCloud Calendar on Omarchy: day, week, month and agenda, events added and changed, notifications before they start'
+  license=('MIT' 'ISC')  # ISC: the Lucide icons omui compiles into the window (NOTICE)
+  depends=('gtk4' "icloud>=$pkgver" 'hicolor-icon-theme')
+  # `icloud calendar` is in the icloud package; this one is the window and the timer that runs its notifier.
+  _package_gtk_app
+  # Notifications at each of an event's alerts, checked every minute, window open or not.
+  _install_background_timer calendar/data
+  _check_links "${_gtk_links[@]}"
+}
