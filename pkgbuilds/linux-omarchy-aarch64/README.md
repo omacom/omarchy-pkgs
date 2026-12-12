@@ -851,3 +851,33 @@ Compared wireless modules on a Surface Pro 12th Edition LCD running a 7.3.8 test
 The short comparisons did not reproduce the intermittent TX stall. An earlier combined 7.3.8 test build logged two flush timeouts with one packet pending on disconnect. The full `7.3.8-8` package still needs hardware testing.
 
 The 7.3.8 backports preserve the existing vdev restart guard in `2003` and the Surface device tree rfkill handling in `2126`. They exclude the experimental RX peer lookup, airtime aggregation and power-save changes. No network profile changes are required.
+
+### eDP PSR state machine stuck after a disable from self refresh (`3088`-`3089`)
+
+Fixes a hard reset on Qualcomm `drm/msm/dp` eDP panels with `msm.psr_enabled=1` (set by default on the Surface Pro 11) when the internal panel is disabled while it is in self refresh and then enabled again. The Surface Pro 11 OLED hits this on every Type Cover close/open with an external monitor attached, because Omarchy turns `eDP-1` off on lid close.
+
+- `3088`: `msm_edp_bridge_atomic_disable()` exits PSR with no video reaching the controller when the CRTC is disabled straight out of self refresh, so the exit never completes and `REG_PSR_CMD` keeps `PSR_EXIT` pending (`0xf0a12`). Neither the DP software reset nor runtime suspend clears it, and the next eDP link training times out on the training state bit. Writing `PSR_CMD` alone does not clear the state; clearing `PSR1_SUPPORTED` in `PSR_CONFIG` before training does, and `msm_dp_display_post_enable()` sets it again once the link is up.
+- `3089`: safety net for any eDP/DP link training failure. `msm_dp_display_atomic_enable()` returns without an error, and the first video-mode kickoff then enabled the INTF timing engine into a DP controller with its stream clocks off, which silently resets X1E80100. `dpu_encoder_phys_vid_handle_post_kickoff()` now skips `enable_timing` while `msm_dp_is_powered()` is false, so the panel stays dark instead.
+
+Drop both once upstream `drm/msm` handles a disable from self refresh and failed DP enables.
+
+### Surface Laptop 8 thermal sensors (`3090`)
+
+Register the Surface Aggregator TMP client on both sizes of the Surface
+Laptop 8. The existing `surface_temp` driver exposes channels 1–5 and
+9–12 under `surface_thermal` in hwmon. Use the channel numbers to
+distinguish the two banks because the firmware repeats labels I_RTS1
+through I_RTS4.
+
+Both sizes report mask `0x0f1f`. On each, with the stock `surface_temp`
+module loaded manually, a temporary SSAM client at `01:03:01:00:02`
+exposed all nine channels: on the 13.8-inch with `7.3.8-7-omarchy`
+(29.4–36.4 °C), and on the 15-inch with `7.3.8-8-omarchy`
+(24.6–29.5 °C, reported in pull request 5523).
+
+The patched registry module was then built out of tree and booted on the
+13.8-inch with `7.3.8-8-omarchy`. `surface_temp` loaded by itself, the
+TMP client came up next to the other six SAM clients, and the nine
+channels read 28.3–37.4 °C after boot and 28.7–36.3 °C after one s2idle
+cycle, with no SAM errors in the kernel log. A full kernel package build
+remains untested, and the 15-inch has not booted the change.
