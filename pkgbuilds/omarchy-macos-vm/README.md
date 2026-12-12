@@ -1,6 +1,6 @@
 # omarchy-macos-vm
 
-Sets an Apple Silicon Mac up as a host for macOS guest VMs run by [omvm](https://github.com/sapoepsilon/omvm). The source is `omarchy-macos-vm/` in [omacom/omarchy-mac-pkgs](https://github.com/omacom/omarchy-mac-pkgs), with its own version and tests. The recipe pins an exact `main` commit and packages only that directory; `prepare()` copies it away from the rest of the checkout before `check()` runs its tests.
+Sets an Apple Silicon Mac up as a host for macOS guest VMs run by [omvm](https://github.com/sapoepsilon/omvm). The source is `omarchy-macos-vm/` in [omacom/omarchy-mac-pkgs](https://github.com/omacom/omarchy-mac-pkgs), with its own version. The recipe pins an exact `main` commit and packages only that directory; `prepare()` copies it away from the rest of the checkout.
 
 ## Scope
 
