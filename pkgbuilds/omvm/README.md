@@ -8,4 +8,8 @@ The recipe is omvm's `packaging/aur/PKGBUILD`, pinned to a full commit. `pkgver`
 
 ## Updates
 
-The recipe watches omvm's `main` branch: each new commit there sets `_commit` and `pkgver` (`0.1.0.r{count}.g{commit:.7}`) together. `omvm-uid1-provider` watches the same branch, so the two move in one PR. When omvm's QEMU patches change, bump `qemu-vmapple` too (its `_omvm_commit`); that recipe is not synced.
+The recipe watches omvm's `main` branch: each new commit there sets `_commit` and `pkgver` (`0.1.0.r{count}.g{commit:.7}`) together. If this repository also carries `omvm-uid1-provider`, check that its `_commit` matches when updating both recipes.
+
+When omvm's QEMU patches change, bump `qemu-vmapple` too (its `_omvm_commit`); that recipe is not synced.
+
+`bin/sync-rebuilds` bumps `pkgrel` when Hyprland changes on aarch64.
