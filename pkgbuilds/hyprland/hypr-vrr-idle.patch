@@ -1,0 +1,154 @@
+Avoid empty frame commits for callback-only window updates on VRR panels
+
+When a window (or window-parented subsurface) commits with frame callbacks
+requested but empty surface damage, IHyprRenderer::damageSurface() previously
+called scheduleFrame(AQ_SCHEDULE_NEEDS_FRAME), which forced a full render and
+DRM page flip every refresh and pinned VRR displays at maximum refresh rate.
+
+Instead, deliver workspace frame callbacks from a one-shot per-monitor timer
+at one refresh interval (skipped if a real frame is already pending), letting
+VRR panels drop to 0 Hz / idle refresh when nothing visually changes.
+
+Not yet upstream.
+
+diff --git a/src/desktop/view/Subsurface.hpp b/src/desktop/view/Subsurface.hpp
+index 6940696..65fc017 100644
+--- a/src/desktop/view/Subsurface.hpp
++++ b/src/desktop/view/Subsurface.hpp
+@@ -23,6 +23,11 @@ namespace Desktop::View {
+         static SP<CSubsurface> create(SP<CWLSubsurfaceResource> pSubsurface, WP<Desktop::View::CPopup> pOwner);
+         static SP<CSubsurface> create(SP<CWLSubsurfaceResource> pSubsurface, PHLLS pOwner);
+ 
++        // the window this subsurface belongs to, if it is not under a popup
++        PHLWINDOW windowParent() const {
++            return m_windowParent.lock();
++        }
++
+         static SP<CSubsurface> fromView(SP<IView>);
+ 
+         virtual ~CSubsurface() = default;
+diff --git a/src/output/Monitor.cpp b/src/output/Monitor.cpp
+index d2a63da..6b6d0bd 100644
+--- a/src/output/Monitor.cpp
++++ b/src/output/Monitor.cpp
+@@ -112,6 +112,10 @@ CMonitor::CMonitor(SP<Aquamarine::IOutput> output_) : m_name(output_->name), m_s
+ }
+ 
+ CMonitor::~CMonitor() {
++    if (m_frameCallbackTimer && g_pEventLoopManager) {
++        m_frameCallbackTimer->cancel();
++        g_pEventLoopManager->removeTimer(m_frameCallbackTimer);
++    }
+     m_events.destroy.emit();
+     if (g_pHyprRenderer && g_pHyprRenderer->glBackend())
+         g_pHyprRenderer->glBackend()->destroyMonitorResources(m_self);
+@@ -1091,6 +1095,40 @@ void CMonitor::scheduleFrame(Aquamarine::IOutput::scheduleFrameReason reason) {
+     m_output->scheduleFrame(reason);
+ }
+ 
++// A window asked for a frame callback without new damage. Rendering and presenting an unchanged frame for it would hold
++// a variable-refresh panel at its maximum rate (a browser playing a video asks every refresh), so send the callbacks
++// one refresh interval later instead, unless a real frame (which sends them itself) is pending by then.
++void CMonitor::scheduleFrameCallbacks() {
++    if ((g_pCompositor->m_aqBackend->hasSession() && !g_pCompositor->m_aqBackend->session->active) || !g_pCompositor->m_sessionActive || !m_enabled)
++        return;
++
++    if (!m_frameCallbackTimer) {
++        m_frameCallbackTimer = makeShared<CEventLoopTimer>(
++            std::nullopt,
++            [weak = m_self](SP<CEventLoopTimer> self, void* data) {
++                auto mon = weak.lock();
++                if (!mon || mon->isMirror() || !mon->m_enabled)
++                    return;
++
++                if (g_pHyprRenderer->shouldRenderMonitor(mon))
++                    return; // a real frame is coming and sends the callbacks
++
++                const auto NOW = Time::steadyNow();
++                if (mon->m_activeWorkspace)
++                    g_pHyprRenderer->sendFrameEventsToWorkspace(mon, mon->m_activeWorkspace, NOW);
++                if (mon->m_activeSpecialWorkspace)
++                    g_pHyprRenderer->sendFrameEventsToWorkspace(mon, mon->m_activeSpecialWorkspace, NOW);
++            },
++            nullptr);
++        g_pEventLoopManager->addTimer(m_frameCallbackTimer);
++    }
++
++    if (m_frameCallbackTimer->armed())
++        return;
++
++    m_frameCallbackTimer->updateTimeout(std::chrono::microseconds(sc<int64_t>(1000000.0 / std::max(m_refreshRate, 1.F))));
++}
++
+ void CMonitor::addDamage(const pixman_region32_t* rg) {
+     if (m_cursorZoom->value() != 1.f && State::monitorState()->query().vec(Pointer::mgr()->untransformedPosition()).run() == m_self) {
+         m_damage.damageEntire();
+diff --git a/src/output/Monitor.hpp b/src/output/Monitor.hpp
+index c37e48c..e8dcc06 100644
+--- a/src/output/Monitor.hpp
++++ b/src/output/Monitor.hpp
+@@ -267,6 +267,7 @@ namespace Monitor {
+         void         addDamage(const CRegion& rg);
+         void         addDamage(const CBox& box);
+         void         scheduleFrame(Aquamarine::IOutput::scheduleFrameReason reason = Aquamarine::IOutput::AQ_SCHEDULE_CLIENT_UNKNOWN);
++        void         scheduleFrameCallbacks();
+         bool         shouldSkipScheduleFrameOnMouseEvent();
+         void         setMirror(const std::string&);
+         bool         isMirror();
+@@ -402,6 +403,7 @@ namespace Monitor {
+         bool                m_vcgtRampsSet   = false;
+         int                 m_modeRetryCount = 0;
+         SP<CEventLoopTimer> m_modeRetryTimer;
++        SP<CEventLoopTimer> m_frameCallbackTimer;
+ 
+         // Resources
+         UP<Monitor::CMonitorResources> m_resources;
+diff --git a/src/render/Renderer.cpp b/src/render/Renderer.cpp
+index 7dcf0b2..4155897 100644
+--- a/src/render/Renderer.cpp
++++ b/src/render/Renderer.cpp
+@@ -19,6 +19,7 @@
+ #include "../desktop/view/window/WindowEffectsController.hpp"
+ #include "../desktop/view/window/WindowPresentation.hpp"
+ #include "../desktop/view/LayerSurface.hpp"
++#include "../desktop/view/Subsurface.hpp"
+ #include "../desktop/view/GlobalViewMethods.hpp"
+ #include "../desktop/state/FocusState.hpp"
+ #include "../desktop/state/FadingOutState.hpp"
+@@ -3006,18 +3007,33 @@ void IHyprRenderer::damageSurface(SP<CWLSurfaceResource> pSurface, double x, dou
+ 
+     const auto SURFACE_BOX = WLSURF->getSurfaceBoxGlobal();
+ 
++    CRegion damageBox = WLSURF->computeDamage(SURFACE_BOX);
++
+     // hack: schedule frame events
+     if (!pSurface->m_current.callbacks.empty() && SURFACE_BOX && !SURFACE_BOX->empty()) {
++        // A window (or its subsurface) that only asks for a frame callback gets it from a timer, without a new frame:
++        // its callbacks are sent per workspace, and an unchanged frame would keep VRR at the maximum refresh.
++        const auto VIEW          = WLSURF->view();
++        bool       callbacksOnly = false;
++        if (damageBox.empty() && VIEW) {
++            if (VIEW->type() == Desktop::View::VIEW_TYPE_WINDOW)
++                callbacksOnly = true;
++            else if (VIEW->type() == Desktop::View::VIEW_TYPE_SUBSURFACE)
++                callbacksOnly = !!dynamicPointerCast<Desktop::View::CSubsurface>(VIEW)->windowParent();
++        }
+         for (auto const& m : State::monitorState()->monitors()) {
+             if (!m->m_output)
+                 continue;
+ 
+-            if (SURFACE_BOX->overlaps(m->logicalBox()))
+-                m->scheduleFrame(Aquamarine::IOutput::AQ_SCHEDULE_NEEDS_FRAME);
++            if (SURFACE_BOX->overlaps(m->logicalBox())) {
++                if (callbacksOnly)
++                    m->scheduleFrameCallbacks();
++                else
++                    m->scheduleFrame(Aquamarine::IOutput::AQ_SCHEDULE_NEEDS_FRAME);
++            }
+         }
+     }
+ 
+-    CRegion damageBox = WLSURF->computeDamage(SURFACE_BOX);
+     if (damageBox.empty())
+         return;
+ 

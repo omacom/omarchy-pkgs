@@ -1,0 +1,1075 @@
+Support zero-copy scaled YUV (NV12/P010) direct scanout and GL fallback
+
+Enable NV12 and P010 hardware-decoded video surfaces (including letterboxed
+video subsurfaces over an opaque black single-pixel main surface) to hit
+primary-plane direct scanout directly on KMS without GPU compositing:
+
+- Advertise NV12 and P010 in EGL/DMABUF format tables (with DRM_FORMAT_MOD_LINEAR
+  fallback when the EGL driver reports 0 explicit modifiers for multi-planar YUV)
+  and treat non-alpha YUV buffers as opaque.
+- Support GL_TEXTURE_EXTERNAL_OES rendering in ext.frag with full feature parity
+  (rounding, discard, tint, color management, mirror) and GL_CLAMP_TO_EDGE when
+  compositing fallback is active (windowed playback or OSD overlays).
+- Preserve ITexture::m_isOpaqueBlack across updateSynchronousTexture() and
+  buffer release, require m_current.texture for visible subsurfaces, and compute
+  source/destination scanout geometry (including letterboxed subsurfaces) in
+  CMonitor::computeScanoutGeometry().
+- Pass scanoutSrcBox, scanoutDstBox, COLOR_ENCODING, and COLOR_RANGE to
+  Aquamarine without mutating m_drmFormat or triggering a swapchain modeset.
+
+Needs COutputState::setScanoutGeometry() and setColorEncoding() from
+aquamarine's aq-yuv-scaled-scanout.patch (aquamarine>=0.16.0-1.4).
+
+Not yet upstream.
+
+diff --git a/src/desktop/view/window/Window.cpp b/src/desktop/view/window/Window.cpp
+index 0c96988..3fcf5f4 100644
+--- a/src/desktop/view/window/Window.cpp
++++ b/src/desktop/view/window/Window.cpp
+@@ -1111,25 +1111,46 @@ SP<CWLSurfaceResource> CWindow::getSolitaryResource() const {
+         return res;
+ 
+     if (res->m_subsurfaces.size() >= 1) {
+-        if (!res->hasVisibleSubsurface())
+-            return res;
++        SP<CWLSubsurfaceResource> visibleSubsurf;
++        size_t                    visibleCount = 0;
+ 
+-        if (res->m_subsurfaces.size() == 1) {
+-            if (res->m_subsurfaces[0].expired() || res->m_subsurfaces[0]->m_surface.expired())
+-                return nullptr;
++        for (auto const& s : res->m_subsurfaces) {
++            if (s.expired() || s->m_surface.expired())
++                continue;
+ 
+-            auto subsurf = res->m_subsurfaces[0];
++            auto sSurf = s->m_surface.lock();
++            if (sSurf->m_current.texture && sSurf->m_current.size.x > 0 && sSurf->m_current.size.y > 0) {
++                visibleSubsurf = s.lock();
++                ++visibleCount;
++            }
++        }
+ 
++        if (visibleCount == 0)
++            return res;
++
++        if (visibleCount == 1 && visibleSubsurf) {
+             // A subsurface under the main surface cannot result in a solitary resource
+-            if (subsurf->m_zIndex < 0)
++            if (visibleSubsurf->m_zIndex < 0)
+                 return nullptr;
+ 
+-            auto surf = subsurf->m_surface.lock();
++            auto surf = visibleSubsurf->m_surface.lock();
+ 
+-            // check if the subsurface covers the main surface
+-            if (!surf || surf->m_subsurfaces.size() != 0 || surf->extends() != res->extends() || !surf->m_current.texture || !surf->m_current.texture->m_opaque)
++            if (!surf || surf->hasVisibleSubsurface() || !surf->m_current.texture || !surf->m_current.texture->m_opaque)
+                 return nullptr;
+ 
++            const auto resSize    = res->m_current.size;
++            const auto surfSize   = surf->m_current.size;
++            const bool exactCover = visibleSubsurf->m_position == Vector2D{0, 0} && surfSize == resSize;
++
++            if (!exactCover) {
++                const CBox subBox{visibleSubsurf->m_position, surfSize};
++                const bool fitsInside = subBox.w > 0 && subBox.h > 0 && subBox.x >= 0 && subBox.y >= 0 &&
++                    subBox.x + subBox.w <= resSize.x && subBox.y + subBox.h <= resSize.y;
++                const bool mainIsOpaqueBlack = res->m_current.texture && res->m_current.texture->m_isOpaqueBlack;
++                if (!fitsInside || !mainIsOpaqueBlack)
++                    return nullptr;
++            }
++
+             return surf;
+         }
+     }
+diff --git a/src/helpers/Format.hpp b/src/helpers/Format.hpp
+index 3e2f9d8..c5d62d2 100644
+--- a/src/helpers/Format.hpp
++++ b/src/helpers/Format.hpp
+@@ -13,6 +13,12 @@ using SHMFormat = uint32_t;
+ using SDRMFormat = Aquamarine::SDRMFormat;
+ 
+ namespace NFormatUtils {
++    enum eYUVColorEncoding : uint8_t {
++        YUV_ENCODING_BT709 = 0,
++        YUV_ENCODING_BT601,
++        YUV_ENCODING_BT2020,
++    };
++
+     SHMFormat   drmToShm(DRMFormat drm);
+     DRMFormat   shmToDRM(SHMFormat shm);
+     bool        isFormatYUV(uint32_t drmFormat);
+diff --git a/src/output/Monitor.cpp b/src/output/Monitor.cpp
+index 0a17be3..a520d77 100644
+--- a/src/output/Monitor.cpp
++++ b/src/output/Monitor.cpp
+@@ -47,11 +47,14 @@
+ #include "../workspace/query/Query.hpp"
+ #include "../helpers/time/Time.hpp"
+ #include "../desktop/view/LayerSurface.hpp"
++#include "../desktop/view/WLSurface.hpp"
++#include "../protocols/core/Subcompositor.hpp"
+ #include "../desktop/state/GlobalWindowController.hpp"
+ #include "../desktop/state/FocusState.hpp"
+ #include "../desktop/state/FadingOutState.hpp"
+ #include "../event/EventBus.hpp"
+ #include "../helpers/Drm.hpp"
++#include "../helpers/Format.hpp"
+ #include "MonitorFrameScheduler.hpp"
+ #include "OutputCommitCoordinator.hpp"
+ #include <aquamarine/output/Output.hpp>
+@@ -61,6 +64,7 @@
+ #include <hyprutils/memory/UniquePtr.hpp>
+ #include <hyprutils/string/String.hpp>
+ #include <hyprutils/utils/ScopeGuard.hpp>
++#include <cmath>
+ #include <cstring>
+ #include <climits>
+ #include <optional>
+@@ -1902,6 +1906,75 @@ bool CMonitor::updateTearing() {
+     return m_tearingState.activelyTearing;
+ }
+ 
++static bool computeScanoutGeometry(const CMonitor& mon, const SP<CWLSurfaceResource>& surf, std::optional<CBox>& outSrcBox, std::optional<CBox>& outDstBox) {
++    outSrcBox.reset();
++    outDstBox.reset();
++
++    if (surf->m_current.transform != mon.m_transform)
++        return false;
++
++    const auto& bufSize = surf->m_current.bufferSize;
++    if (bufSize.x <= 0 || bufSize.y <= 0)
++        return false;
++
++    const bool hasViewportSrc = surf->m_current.viewport.hasSource;
++    const auto hlSurf         = CWLSurface::fromResource(surf);
++    const auto globalBox      = hlSurf ? hlSurf->getSurfaceBoxGlobal() : std::nullopt;
++
++    // Fast path: unscaled, uncropped, full-monitor scanout (supports any matching transform)
++    if (!hasViewportSrc && bufSize == mon.m_pixelSize && (!globalBox || (globalBox->pos() == mon.m_position && globalBox->size() == mon.m_size)))
++        return true;
++
++    // Scaled / cropped / letterboxed scanout requires normal transform
++    if (mon.m_transform != WL_OUTPUT_TRANSFORM_NORMAL || surf->m_current.transform != WL_OUTPUT_TRANSFORM_NORMAL)
++        return false;
++
++    CBox srcBox = hasViewportSrc ? surf->m_current.viewport.source.copy().scale(surf->m_current.scale) : CBox{{0, 0}, bufSize};
++    if (srcBox.w <= 0 || srcBox.h <= 0 || srcBox.x < 0 || srcBox.y < 0 || srcBox.x + srcBox.w > bufSize.x + 0.001 || srcBox.y + srcBox.h > bufSize.y + 0.001)
++        return false;
++
++    srcBox.w = std::min(srcBox.w, bufSize.x - srcBox.x);
++    srcBox.h = std::min(srcBox.h, bufSize.y - srcBox.y);
++
++    CBox dstBox = CBox{{0, 0}, mon.m_pixelSize};
++    if (globalBox) {
++        dstBox = globalBox->copy().translate(-mon.m_position).scale(mon.m_scale);
++    } else if (auto sol = mon.m_solitaryClient.lock(); sol && sol->wlSurface() && sol->wlSurface()->resource()) {
++        for (auto const& sub : sol->wlSurface()->resource()->m_subsurfaces) {
++            if (!sub.expired() && sub->m_surface.lock() == surf && surf->m_current.size.x > 0 && surf->m_current.size.y > 0) {
++                dstBox = CBox{sub->m_position, surf->m_current.size}.scale(mon.m_scale);
++                break;
++            }
++        }
++    }
++
++    double dx = std::round(dstBox.x);
++    double dy = std::round(dstBox.y);
++    double dw = std::round(dstBox.w);
++    double dh = std::round(dstBox.h);
++
++    // Allow 1px rounding clamp from fractional monitor scaling
++    if (dx == -1.0) {
++        dx = 0.0;
++        dw -= 1.0;
++    }
++    if (dy == -1.0) {
++        dy = 0.0;
++        dh -= 1.0;
++    }
++    if (dx + dw == mon.m_pixelSize.x + 1.0)
++        dw = mon.m_pixelSize.x - dx;
++    if (dy + dh == mon.m_pixelSize.y + 1.0)
++        dh = mon.m_pixelSize.y - dy;
++
++    if (dw <= 0 || dh <= 0 || dx < 0 || dy < 0 || dx + dw > mon.m_pixelSize.x || dy + dh > mon.m_pixelSize.y)
++        return false;
++
++    outSrcBox = srcBox;
++    outDstBox = CBox{dx, dy, dw, dh};
++    return true;
++}
++
+ uint16_t CMonitor::isDSBlocked(bool full) {
+     uint16_t    reasons        = 0;
+     static auto PDIRECTSCANOUT = CConfigValue<Config::INTEGER>("render:direct_scanout");
+@@ -1972,7 +2045,8 @@ uint16_t CMonitor::isDSBlocked(bool full) {
+         return reasons;
+     }
+ 
+-    if (PSURFACE->m_current.bufferSize != m_pixelSize || PSURFACE->m_current.transform != m_transform) {
++    std::optional<CBox> scanoutSrcBox, scanoutDstBox;
++    if (!computeScanoutGeometry(*this, PSURFACE, scanoutSrcBox, scanoutDstBox)) {
+         reasons |= DS_BLOCK_TRANSFORM;
+         if (!full)
+             return reasons;
+@@ -1988,11 +2062,12 @@ uint16_t CMonitor::isDSBlocked(bool full) {
+ 
+     const bool surfaceIsHDR   = PSURFACE->m_colorManagement.valid() && PSURFACE->m_colorManagement->isHDR();
+     const bool surfaceIsScRGB = surfaceIsHDR && PSURFACE->m_colorManagement->isWindowsScRGB();
++    const bool surfaceIsYUV   = params.success && NFormatUtils::isFormatYUV(params.format);
+ 
+     if (surfaceIsScRGB)
+         reasons |= DS_BLOCK_CM; // block scRGB
+     else if (*PNONSHADER != CM_NS_IGNORE) {
+-        if (!surfaceIsHDR && needsCM() && !canNoShaderCM(true))
++        if (!surfaceIsHDR && !surfaceIsYUV && needsCM() && !canNoShaderCM(true))
+             reasons |= DS_BLOCK_CM; // block SDR that needs CM while non-shader CM isn't available
+         else if (surfaceIsHDR && !inHDR())
+             reasons |= DS_BLOCK_CM; // block HDR while monitor isn't in HDR mode
+@@ -2019,7 +2094,7 @@ bool CMonitor::attemptDirectScanout() {
+         PROTO::presentation->tagQueued(m_self.lock(), 0, m_tearingState.activelyTearing, m_vrrActive);
+ 
+         if (m_scanoutNeedsCursorUpdate) {
+-            if (!m_state.test()) {
++            if (!m_output->test()) {
+                 LOG(Log::TRACE, "attemptDirectScanout: failed basic test on cursor update");
+                 return false;
+             }
+@@ -2042,6 +2117,25 @@ bool CMonitor::attemptDirectScanout() {
+ 
+     const auto params = PSURFACE->m_current.buffer->dmabuf();
+ 
++    std::optional<CBox> scanoutSrcBox, scanoutDstBox;
++    if (!computeScanoutGeometry(*this, PSURFACE, scanoutSrcBox, scanoutDstBox)) {
++        LOG(Log::TRACE, "attemptDirectScanout: invalid scanout geometry");
++        return false;
++    }
++
++    const bool                       isYUV          = NFormatUtils::isFormatYUV(params.format);
++    Aquamarine::eOutputColorEncoding targetEncoding = Aquamarine::AQ_OUTPUT_COLOR_ENCODING_AUTO;
++    Aquamarine::eOutputColorRange    targetRange    = Aquamarine::AQ_OUTPUT_COLOR_RANGE_AUTO;
++    if (isYUV) {
++        targetRange = Aquamarine::AQ_OUTPUT_COLOR_RANGE_LIMITED;
++        switch (PSURFACE->getYUVColorEncoding()) {
++            case NFormatUtils::YUV_ENCODING_BT2020: targetEncoding = Aquamarine::AQ_OUTPUT_COLOR_ENCODING_BT2020; break;
++            case NFormatUtils::YUV_ENCODING_BT601: targetEncoding = Aquamarine::AQ_OUTPUT_COLOR_ENCODING_BT601; break;
++            case NFormatUtils::YUV_ENCODING_BT709:
++            default: targetEncoding = Aquamarine::AQ_OUTPUT_COLOR_ENCODING_BT709; break;
++        }
++    }
++
+     LOG(Log::TRACE, "attemptDirectScanout: surface {:x} passed, will attempt, buffer {} fmt: {} -> {} (mod {})", rc<uintptr_t>(PSURFACE.get()),
+         rc<uintptr_t>(PSURFACE->m_current.buffer.m_buffer.get()), m_drmFormat, params.format, params.modifier);
+ 
+@@ -2052,33 +2146,41 @@ bool CMonitor::attemptDirectScanout() {
+     if (m_lastScanout.expired())
+         m_prevDrmFormat = m_drmFormat;
+ 
+-    const auto  previousFormat           = m_drmFormat;
+     const auto  previousBuffer           = m_output->state->state().buffer;
+     const auto  previousPresentationMode = m_output->state->state().presentationMode;
++    const auto  previousSrcBox           = m_output->state->state().scanoutSrcBox;
++    const auto  previousDstBox           = m_output->state->state().scanoutDstBox;
++    const auto  previousColorEncoding    = m_output->state->state().colorEncoding;
++    const auto  previousColorRange       = m_output->state->state().colorRange;
+     bool        scanoutCommitted         = false;
+-    CScopeGuard rollbackState            = {[this, previousFormat, previousBuffer, previousPresentationMode, &scanoutCommitted]() {
++    CScopeGuard rollbackState            = {[this, previousBuffer, previousPresentationMode, previousSrcBox, previousDstBox, previousColorEncoding, previousColorRange,
++                                             &scanoutCommitted]() {
+         if (scanoutCommitted)
+             return;
+ 
+-        m_drmFormat = previousFormat;
+-        m_output->state->setFormat(previousFormat);
+         m_output->state->setBuffer(previousBuffer);
+         m_output->state->setPresentationMode(previousPresentationMode);
++        m_output->state->setScanoutGeometry(previousSrcBox, previousDstBox);
++        m_output->state->setColorEncoding(previousColorEncoding);
++        m_output->state->setColorRange(previousColorRange);
+         m_output->state->resetExplicitFences();
+     }};
+ 
+-    const bool  NEEDS_TEST = !m_lastScanout || m_drmFormat != params.format; // do not retest while it's active
+-    if (m_drmFormat != params.format) {
+-        m_output->state->setFormat(params.format);
+-        m_drmFormat = params.format;
+-    }
++    const bool  formatChanged = !previousBuffer || !previousBuffer->dmabuf().success || previousBuffer->dmabuf().format != params.format;
++    const bool  NEEDS_TEST    = !m_lastScanout || formatChanged || previousSrcBox != scanoutSrcBox || previousDstBox != scanoutDstBox ||
++        previousColorEncoding != targetEncoding || previousColorRange != targetRange; // do not retest while unchanged
+ 
++    m_output->state->setScanoutGeometry(scanoutSrcBox, scanoutDstBox);
++    m_output->state->setColorEncoding(targetEncoding);
++    m_output->state->setColorRange(targetRange);
+     m_output->state->setBuffer(PBUFFER);
+     LOG(Log::TRACE, "attemptDirectScanout: setting presentation mode");
+     m_output->state->setPresentationMode(m_tearingState.activelyTearing ? Aquamarine::eOutputPresentationMode::AQ_OUTPUT_PRESENTATION_IMMEDIATE :
+                                                                           Aquamarine::eOutputPresentationMode::AQ_OUTPUT_PRESENTATION_VSYNC);
+ 
+-    if (NEEDS_TEST && !m_state.test()) {
++    // Test directly on the output without mutating m_drmFormat or invoking updateSwapchain()
++    // (which would fail GBM allocation for non-renderable YUV formats and force a modeset).
++    if (NEEDS_TEST && !m_output->test()) {
+         LOG(Log::TRACE, "attemptDirectScanout: failed basic test");
+         return false;
+     }
+@@ -2116,7 +2218,7 @@ bool CMonitor::attemptDirectScanout() {
+         .rollbackSwapchain = false,
+         .tearing           = m_tearingState.activelyTearing,
+         .vrr               = m_vrrActive,
+-        .previousFormat    = previousFormat,
++        .previousFormat    = std::nullopt,
+     };
+ 
+     const auto result = m_commitCoordinator->submit(std::move(frame));
+@@ -2150,6 +2252,10 @@ void CMonitor::handleDSleave() {
+     m_previousFSWindow.reset(); // recalc fs settings
+     m_directScanoutIsActive = false;
+ 
++    m_output->state->setScanoutGeometry(std::nullopt, std::nullopt);
++    m_output->state->setColorEncoding(Aquamarine::AQ_OUTPUT_COLOR_ENCODING_AUTO);
++    m_output->state->setColorRange(Aquamarine::AQ_OUTPUT_COLOR_RANGE_AUTO);
++
+     // reset DRM format, but only if needed since it might modeset
+     if (m_output->state->state().drmFormat != m_prevDrmFormat)
+         m_output->state->setFormat(m_prevDrmFormat);
+diff --git a/src/output/OutputCommitCoordinator.cpp b/src/output/OutputCommitCoordinator.cpp
+index 1338270..d3e93bd 100644
+--- a/src/output/OutputCommitCoordinator.cpp
++++ b/src/output/OutputCommitCoordinator.cpp
+@@ -232,6 +232,9 @@ void COutputCommitCoordinator::failed(SFrame&& frame, bool rollbackSwapchain) {
+             m_monitor->m_drmFormat = *frame.previousFormat;
+             m_monitor->m_output->state->setFormat(*frame.previousFormat);
+         }
++        m_monitor->m_output->state->setScanoutGeometry(std::nullopt, std::nullopt);
++        m_monitor->m_output->state->setColorEncoding(Aquamarine::AQ_OUTPUT_COLOR_ENCODING_AUTO);
++        m_monitor->m_output->state->setColorRange(Aquamarine::AQ_OUTPUT_COLOR_RANGE_AUTO);
+         m_monitor->m_output->state->setBuffer(nullptr);
+         m_monitor->m_lastScanout.reset();
+         m_monitor->m_previousFSWindow.reset();
+diff --git a/src/protocols/ColorManagement.cpp b/src/protocols/ColorManagement.cpp
+index 3d11d2b..fbeb4ea 100644
+--- a/src/protocols/ColorManagement.cpp
++++ b/src/protocols/ColorManagement.cpp
+@@ -322,11 +322,15 @@ CColorManagementSurface::CColorManagementSurface(SP<CWpColorManagementSurfaceV1>
+ 
+         setHasImageDescription(true);
+         m_imageDescription = imageDescription->get()->m_settings;
++        if (!m_surface.expired())
++            m_surface->updateYUVTextureEncoding();
+     });
+     m_resource->setUnsetImageDescription([this](CWpColorManagementSurfaceV1* r) {
+         LOG(Log::TRACE, "Unset image description for surface={}", (uintptr_t)r);
+         m_imageDescription = getDefaultImageDescription();
+         setHasImageDescription(false);
++        if (!m_surface.expired())
++            m_surface->updateYUVTextureEncoding();
+     });
+ }
+ 
+diff --git a/src/protocols/LinuxDMABUF.cpp b/src/protocols/LinuxDMABUF.cpp
+index 35bbb4a..a3e9d85 100644
+--- a/src/protocols/LinuxDMABUF.cpp
++++ b/src/protocols/LinuxDMABUF.cpp
+@@ -5,6 +5,7 @@
+ #include "../helpers/MiscFunctions.hpp"
+ #include "../helpers/Format.hpp"
+ #include <sys/mman.h>
++#include <drm_fourcc.h>
+ #include <xf86drm.h>
+ #include <fcntl.h>
+ #include <sys/stat.h>
+@@ -71,16 +72,17 @@ CDMABUFFormatTable::CDMABUFFormatTable(SDMABUFTranche _rendererTranche, std::vec
+     for (auto& [monitor, tranche] : m_monitorTranches) {
+         tranche.indices.clear();
+         for (auto const& fmt : tranche.formats) {
+-            // Scanout feedback must not re-advertise unsupported YUV formats.
+-            if (NFormatUtils::isFormatYUV(fmt.drmFormat))
++            const bool isYUV = NFormatUtils::isFormatYUV(fmt.drmFormat);
++            // Scanout feedback only advertises supported YUV formats (NV12/P010).
++            if (isYUV && fmt.drmFormat != DRM_FORMAT_NV12 && fmt.drmFormat != DRM_FORMAT_P010)
+                 continue;
+ 
+             for (auto const& mod : fmt.modifiers) {
+                 LOG(Log::TRACE, "[DMA] Monitor format 0x{:x} ({}) with mod 0x{:x} ({})", fmt.drmFormat, NFormatUtils::drmFormatName(fmt.drmFormat), mod,
+                     NFormatUtils::drmModifierName(mod));
+                 // FIXME: recheck this. DRM_FORMAT_MOD_INVALID is allowed by the proto "For legacy support". DRM_FORMAT_MOD_LINEAR should be the most compatible mod
+-                // apparently these can implode on planes, so don't use them
+-                if (mod == DRM_FORMAT_MOD_INVALID || mod == DRM_FORMAT_MOD_LINEAR)
++                // apparently these can implode on planes, so don't use them (except LINEAR for YUV video scanout, which hardware decoders produce)
++                if (mod == DRM_FORMAT_MOD_INVALID || (!isYUV && mod == DRM_FORMAT_MOD_LINEAR))
+                     continue;
+                 auto [_, inserted] = formats.emplace(fmt.drmFormat, mod);
+                 if (inserted) {
+diff --git a/src/protocols/SinglePixel.cpp b/src/protocols/SinglePixel.cpp
+index a9cb3cc..03fb830 100644
+--- a/src/protocols/SinglePixel.cpp
++++ b/src/protocols/SinglePixel.cpp
+@@ -11,6 +11,8 @@ CSinglePixelBuffer::CSinglePixelBuffer(uint32_t id, wl_client* client, CHyprColo
+     m_opaque = col_.a >= 1.F;
+ 
+     m_texture = g_pHyprRenderer->createTexture(DRM_FORMAT_ARGB8888, rc<uint8_t*>(&m_color), 4, Vector2D{1, 1});
++    if (m_texture)
++        m_texture->m_isOpaqueBlack = m_opaque && (m_color & 0x00FFFFFF) == 0;
+ 
+     m_resource = CWLBufferResource::create(makeShared<CWlBuffer>(client, 1, id));
+ 
+diff --git a/src/protocols/core/Compositor.cpp b/src/protocols/core/Compositor.cpp
+index f3fa66e..951a396 100644
+--- a/src/protocols/core/Compositor.cpp
++++ b/src/protocols/core/Compositor.cpp
+@@ -10,6 +10,7 @@
+ #include "../Viewporter.hpp"
+ #include "../../output/Monitor.hpp"
+ #include "../PresentationTime.hpp"
++#include "../ColorManagement.hpp"
+ #include "../DRMSyncobj.hpp"
+ #include "../types/DMABuffer.hpp"
+ #include "../../render/Renderer.hpp"
+@@ -195,6 +196,15 @@ CWLSurfaceResource::CWLSurfaceResource(SP<CWlSurface> resource_) : m_resource(re
+             return;
+         }
+ 
++        // Ensure YUV DMA-BUF textures match this surface's color encoding while the
++        // buffer's FDs are still guaranteed open (before any subsequent wl_buffer.destroy).
++        if (m_pending.buffer && m_pending.buffer->type() == Aquamarine::BUFFER_TYPE_DMABUF) {
++            if (auto* dmaBuf = dc<CDMABuffer*>(m_pending.buffer.m_buffer.get()); dmaBuf && NFormatUtils::isFormatYUV(dmaBuf->dmabuf().format)) {
++                if (dmaBuf->ensureYUVEncoding(getYUVColorEncoding()) && dmaBuf->m_texture)
++                    m_pending.texture = dmaBuf->m_texture;
++            }
++        }
++
+         // save state while we wait for buffer to become ready
+         auto state = m_stateQueue.enqueue(makeUnique<SSurfaceState>(m_pending));
+         m_pending.reset();
+@@ -671,6 +681,8 @@ void CWLSurfaceResource::commitState(SSurfaceState& state) {
+     if (m_current.buffer) {
+         if (m_current.buffer->isSynchronous())
+             m_current.updateSynchronousTexture(lastTexture);
++        else
++            updateYUVTextureEncoding();
+ 
+         // if the surface is a cursor, update the shm buffer
+         // TODO: don't update the entire texture
+@@ -678,8 +690,11 @@ void CWLSurfaceResource::commitState(SSurfaceState& state) {
+             updateCursorShm(m_current.accumulateBufferDamage());
+     }
+ 
+-    if (m_current.texture)
++    if (m_current.texture) {
+         m_current.texture->m_transform = Math::wlTransformToHyprutils(m_current.transform);
++        if (m_current.buffer)
++            m_current.texture->m_isOpaqueBlack = m_current.buffer->m_texture && m_current.buffer->m_texture->m_isOpaqueBlack;
++    }
+ 
+     if (m_role->role() == SURFACE_ROLE_SUBSURFACE) {
+         auto subsurface = sc<CSubsurfaceRole*>(m_role.get())->m_subsurface.lock();
+@@ -707,6 +722,40 @@ void CWLSurfaceResource::commitState(SSurfaceState& state) {
+         dropCurrentBuffer();
+ }
+ 
++NFormatUtils::eYUVColorEncoding CWLSurfaceResource::getYUVColorEncoding() {
++    if (m_colorManagement.valid()) {
++        const auto& imgDesc = m_colorManagement->imageDescription();
++        if (imgDesc.primariesNameSet) {
++            switch (imgDesc.primariesNamed) {
++                case CM_PRIMARIES_BT2020: return NFormatUtils::YUV_ENCODING_BT2020;
++                case CM_PRIMARIES_PAL_M:
++                case CM_PRIMARIES_PAL:
++                case CM_PRIMARIES_NTSC: return NFormatUtils::YUV_ENCODING_BT601;
++                default: break;
++            }
++        }
++    }
++    return NFormatUtils::YUV_ENCODING_BT709;
++}
++
++void CWLSurfaceResource::updateYUVTextureEncoding() {
++    if (!m_current.buffer || m_current.buffer->type() != Aquamarine::BUFFER_TYPE_DMABUF)
++        return;
++
++    auto* dmaBuf = dc<CDMABuffer*>(m_current.buffer.m_buffer.get());
++    if (!dmaBuf || !NFormatUtils::isFormatYUV(dmaBuf->dmabuf().format))
++        return;
++
++    const auto desired = getYUVColorEncoding();
++    if (m_current.texture && m_current.texture->m_yuvColorEncoding == desired)
++        return;
++
++    if (dmaBuf->ensureYUVEncoding(desired) && dmaBuf->m_texture) {
++        m_current.texture              = dmaBuf->m_texture;
++        m_current.texture->m_transform = Math::wlTransformToHyprutils(m_current.transform);
++    }
++}
++
+ PImageDescription CWLSurfaceResource::getPreferredImageDescription() {
+     static const auto PFORCE_HDR = CConfigValue<Config::INTEGER>("quirks:prefer_hdr");
+     const auto        WINDOW     = m_hlSurface ? Desktop::View::CWindow::fromView(m_hlSurface->view()) : nullptr;
+@@ -763,7 +812,7 @@ bool CWLSurfaceResource::hasVisibleSubsurface() {
+             continue;
+ 
+         const auto& surf = subsurface->m_surface;
+-        if (surf->m_current.size.x > 0 && surf->m_current.size.y > 0)
++        if (surf->m_current.texture && surf->m_current.size.x > 0 && surf->m_current.size.y > 0)
+             return true;
+     }
+ 
+diff --git a/src/protocols/core/Compositor.hpp b/src/protocols/core/Compositor.hpp
+index 2f71d25..80466c3 100644
+--- a/src/protocols/core/Compositor.hpp
++++ b/src/protocols/core/Compositor.hpp
+@@ -127,6 +127,8 @@ class CWLSurfaceResource {
+     void                                   drainSyncFds(WP<SSurfaceState> state, eLockReason reason);
+     void                                   commitState(SSurfaceState& state);
+     NColorManagement::PImageDescription    getPreferredImageDescription();
++    NFormatUtils::eYUVColorEncoding        getYUVColorEncoding();
++    void                                   updateYUVTextureEncoding();
+     void                                   sortSubsurfaces();
+     bool                                   hasVisibleSubsurface();
+     bool                                   isTearing();
+diff --git a/src/protocols/types/DMABuffer.cpp b/src/protocols/types/DMABuffer.cpp
+index 76aa172..21aa9d7 100644
+--- a/src/protocols/types/DMABuffer.cpp
++++ b/src/protocols/types/DMABuffer.cpp
+@@ -4,6 +4,7 @@
+ #include "../../render/Renderer.hpp"
+ #include "../../helpers/Format.hpp"
+ #include "helpers/Drm.hpp"
++#include <drm_fourcc.h>
+ #include <hyprgraphics/egl/Egl.hpp>
+ 
+ using namespace Hyprutils::OS;
+@@ -23,8 +24,9 @@ CDMABuffer::CDMABuffer(uint32_t id, wl_client* client, const Aquamarine::SDMABUF
+     if UNLIKELY (!m_resource->good())
+         return;
+ 
+-    m_opaque  = isDrmFormatOpaque(m_attrs.format);
+-    m_texture = g_pHyprRenderer->createTexture(m_attrs, m_opaque); // texture takes ownership of the eglImage
++    const bool isYUV = NFormatUtils::isFormatYUV(m_attrs.format);
++    m_opaque         = isDrmFormatOpaque(m_attrs.format) || (isYUV && m_attrs.format != DRM_FORMAT_AYUV && m_attrs.format != DRM_FORMAT_AVUY8888);
++    m_texture        = g_pHyprRenderer->createTexture(m_attrs, m_opaque); // texture takes ownership of the eglImage
+ 
+     if UNLIKELY (!m_texture) {
+         LOG(Log::ERR, "CDMABuffer: failed to import EGLImage, retrying as implicit");
+@@ -91,6 +93,37 @@ void CDMABuffer::closeFDs() {
+     m_attrs.planes = 0;
+ }
+ 
++bool CDMABuffer::ensureYUVEncoding(NFormatUtils::eYUVColorEncoding encoding) {
++    if (!NFormatUtils::isFormatYUV(m_attrs.format))
++        return true;
++
++    if (m_texture && m_texture->ok() && m_texture->m_yuvColorEncoding == encoding)
++        return true;
++
++    if (!m_attrs.success || m_attrs.planes <= 0 || m_attrs.planes > sc<int>(m_attrs.fds.size()))
++        return false;
++
++    for (int i = 0; i < m_attrs.planes; ++i) {
++        if (m_attrs.fds[i] < 0)
++            return false;
++    }
++
++    auto newTex = g_pHyprRenderer->createTexture(m_attrs, m_opaque, encoding);
++    if UNLIKELY (!newTex && m_attrs.modifier != DRM_FORMAT_MOD_INVALID) {
++        auto implicitAttrs     = m_attrs;
++        implicitAttrs.modifier = DRM_FORMAT_MOD_INVALID;
++        newTex                 = g_pHyprRenderer->createTexture(implicitAttrs, m_opaque, encoding);
++    }
++
++    if UNLIKELY (!newTex || !newTex->ok()) {
++        LOG(Log::WARN, "CDMABuffer: failed to re-import YUV EGLImage with encoding {}, keeping existing texture", sc<uint8_t>(encoding));
++        return false;
++    }
++
++    m_texture = newTex;
++    return true;
++}
++
+ std::vector<CFileDescriptor> CDMABuffer::exportSyncFiles() {
+     if (!good())
+         return {};
+diff --git a/src/protocols/types/DMABuffer.hpp b/src/protocols/types/DMABuffer.hpp
+index b1d63ec..ee93a0d 100644
+--- a/src/protocols/types/DMABuffer.hpp
++++ b/src/protocols/types/DMABuffer.hpp
+@@ -18,6 +18,7 @@ class CDMABuffer : public IHLBuffer {
+     virtual void                                   endDataPtr();
+     bool                                           good();
+     void                                           closeFDs();
++    bool                                           ensureYUVEncoding(NFormatUtils::eYUVColorEncoding encoding);
+     std::vector<Hyprutils::OS::CFileDescriptor>    exportSyncFiles();
+     bool                                           m_success = false;
+ 
+diff --git a/src/render/GLRenderer.cpp b/src/render/GLRenderer.cpp
+index 17d8c38..19e070a 100644
+--- a/src/render/GLRenderer.cpp
++++ b/src/render/GLRenderer.cpp
+@@ -246,12 +246,14 @@ SP<ITexture> CHyprGLRenderer::createTexture(uint32_t drmFormat, uint8_t* pixels,
+     return makeShared<CGLTexture>(drmFormat, pixels, stride, size, keepDataCopy, opaque);
+ }
+ 
+-SP<ITexture> CHyprGLRenderer::createTexture(const Aquamarine::SDMABUFAttrs& attrs, bool opaque) {
++SP<ITexture> CHyprGLRenderer::createTexture(const Aquamarine::SDMABUFAttrs& attrs, bool opaque, NFormatUtils::eYUVColorEncoding yuvEncoding) {
+     g_pHyprOpenGL->makeEGLCurrent();
+-    const auto image = g_pHyprOpenGL->createEGLImage(attrs);
++    const auto image = g_pHyprOpenGL->createEGLImage(attrs, yuvEncoding);
+     if (!image)
+         return nullptr;
+-    return makeShared<CGLTexture>(attrs, image, opaque);
++    auto tex                = makeShared<CGLTexture>(attrs, image, opaque);
++    tex->m_yuvColorEncoding = yuvEncoding;
++    return tex;
+ }
+ 
+ SP<ITexture> CHyprGLRenderer::createTexture(const int width, const int height, unsigned char* const data) {
+diff --git a/src/render/GLRenderer.hpp b/src/render/GLRenderer.hpp
+index ac00f5b..284c323 100644
+--- a/src/render/GLRenderer.hpp
++++ b/src/render/GLRenderer.hpp
+@@ -22,7 +22,8 @@ namespace Render::GL {
+         SP<ITexture>            createStencilTexture(const int width, const int height) override;
+         SP<ITexture>            createTexture(bool opaque = false) override;
+         SP<ITexture>            createTexture(uint32_t drmFormat, uint8_t* pixels, uint32_t stride, const Vector2D& size, bool keepDataCopy = false, bool opaque = false) override;
+-        SP<ITexture>            createTexture(const Aquamarine::SDMABUFAttrs&, bool opaque = false) override;
++        SP<ITexture>            createTexture(const Aquamarine::SDMABUFAttrs&, bool opaque = false,
++                                              NFormatUtils::eYUVColorEncoding yuvEncoding = NFormatUtils::YUV_ENCODING_BT709) override;
+         SP<ITexture>            createTexture(const int width, const int height, unsigned char* const data) override;
+         SP<ITexture>            createTexture(cairo_surface_t* cairo) override;
+         SP<ITexture>            createTexture(std::span<const float> lut3D, size_t N) override;
+diff --git a/src/render/OpenGL.cpp b/src/render/OpenGL.cpp
+index 5d23d8e..6ef4bc6 100644
+--- a/src/render/OpenGL.cpp
++++ b/src/render/OpenGL.cpp
+@@ -478,7 +478,7 @@ CHyprOpenGLImpl::~CHyprOpenGLImpl() {
+         gbm_device_destroy(m_gbmDevice);
+ }
+ 
+-std::optional<std::vector<uint64_t>> CHyprOpenGLImpl::getModsForFormat(EGLint format) {
++std::optional<std::vector<uint64_t>> CHyprOpenGLImpl::getModsForFormat(EGLint format, bool allowExternal) {
+     // TODO: return std::expected when clang supports it
+ 
+     if (!m_exts.EXT_image_dma_buf_import_modifiers)
+@@ -490,8 +490,11 @@ std::optional<std::vector<uint64_t>> CHyprOpenGLImpl::getModsForFormat(EGLint fo
+         return std::nullopt;
+     }
+ 
++    // Drivers such as Mesa/Asahi report 0 explicit modifiers for multi-planar YUV
++    // formats (NV12/P010), meaning implicit/linear buffers are supported. Advertise
++    // DRM_FORMAT_MOD_LINEAR so clients like mpv vo=dmabuf-wayland can negotiate YUV.
+     if (len <= 0)
+-        return std::vector<uint64_t>{};
++        return allowExternal ? std::vector<uint64_t>{DRM_FORMAT_MOD_LINEAR} : std::vector<uint64_t>{};
+ 
+     std::vector<uint64_t>   mods;
+     std::vector<EGLBoolean> external;
+@@ -511,7 +514,7 @@ std::optional<std::vector<uint64_t>> CHyprOpenGLImpl::getModsForFormat(EGLint fo
+ 
+     bool linearIsExternal = false;
+     for (size_t i = 0; i < std::min(mods.size(), external.size()); ++i) {
+-        if (external[i]) {
++        if (external[i] && !allowExternal) {
+             if (mods[i] == DRM_FORMAT_MOD_LINEAR)
+                 linearIsExternal = true;
+             continue;
+@@ -570,13 +573,14 @@ void CHyprOpenGLImpl::initDRMFormats() {
+     dmaFormats.reserve(formats.size());
+ 
+     for (auto const& fmt : formats) {
+-        // Do not advertise YUV until the renderer supports it.
+-        if (NFormatUtils::isFormatYUV(fmt))
++        const bool isYUV = NFormatUtils::isFormatYUV(fmt);
++        // Only advertise NV12 and P010 among YUV formats (hardware video decode + scanout).
++        if (isYUV && fmt != DRM_FORMAT_NV12 && fmt != DRM_FORMAT_P010)
+             continue;
+ 
+         std::vector<uint64_t> mods;
+         if (!DISABLE_MODS) {
+-            auto ret = getModsForFormat(fmt);
++            auto ret = getModsForFormat(fmt, isYUV);
+             if (!ret.has_value())
+                 continue;
+ 
+@@ -636,8 +640,8 @@ void CHyprOpenGLImpl::initDRMFormats() {
+         LOG(Log::WARN, "Your GPU does not support rendering to FP16 buffers, some effects and CM settings might be unavailable.");
+ }
+ 
+-EGLImageKHR CHyprOpenGLImpl::createEGLImage(const Aquamarine::SDMABUFAttrs& attrs) {
+-    std::array<EGLint, 50> attribs;
++EGLImageKHR CHyprOpenGLImpl::createEGLImage(const Aquamarine::SDMABUFAttrs& attrs, NFormatUtils::eYUVColorEncoding yuvEncoding) {
++    std::array<EGLint, 56> attribs;
+     size_t                 idx = 0;
+ 
+     attribs[idx++] = EGL_WIDTH;
+@@ -675,6 +679,21 @@ EGLImageKHR CHyprOpenGLImpl::createEGLImage(const Aquamarine::SDMABUFAttrs& attr
+         }
+     }
+ 
++#ifdef EGL_YUV_COLOR_SPACE_HINT_EXT
++    if (NFormatUtils::isFormatYUV(attrs.format)) {
++        EGLint eglColorSpace = EGL_ITU_REC709_EXT;
++        switch (yuvEncoding) {
++            case NFormatUtils::YUV_ENCODING_BT601: eglColorSpace = EGL_ITU_REC601_EXT; break;
++            case NFormatUtils::YUV_ENCODING_BT709: eglColorSpace = EGL_ITU_REC709_EXT; break;
++            case NFormatUtils::YUV_ENCODING_BT2020: eglColorSpace = EGL_ITU_REC2020_EXT; break;
++        }
++        attribs[idx++] = EGL_YUV_COLOR_SPACE_HINT_EXT;
++        attribs[idx++] = eglColorSpace;
++        attribs[idx++] = EGL_SAMPLE_RANGE_HINT_EXT;
++        attribs[idx++] = EGL_YUV_NARROW_RANGE_EXT;
++    }
++#endif
++
+     attribs[idx++] = EGL_IMAGE_PRESERVED_KHR;
+     attribs[idx++] = EGL_TRUE;
+     attribs[idx++] = EGL_NONE;
+@@ -1441,9 +1460,12 @@ WP<CShader> CHyprOpenGLImpl::renderToFBInternal(CRenderContext& ctx, SP<ITexture
+     switch (texType) {
+         case TEXTURE_RGBA: shaderFeatures |= SH_FEAT_RGBA; break;
+         case TEXTURE_RGBX: shaderFeatures &= ~SH_FEAT_RGBA; break;
+-
+-        // TODO set correct features
+-        case TEXTURE_EXTERNAL: shader = getShaderVariant(SH_FRAG_EXT, SH_FEAT_ROUNDING | SH_FEAT_DISCARD | SH_FEAT_TINT | globalFeatures(ctx)); break; // might be unused
++        case TEXTURE_EXTERNAL:
++            if (!tex->m_opaque)
++                shaderFeatures |= SH_FEAT_RGBA;
++            else
++                shaderFeatures &= ~SH_FEAT_RGBA;
++            break;
+         default: RASSERT(false, "tex->m_iTarget unsupported!");
+     }
+ 
+@@ -1491,20 +1513,22 @@ WP<CShader> CHyprOpenGLImpl::renderToFBInternal(CRenderContext& ctx, SP<ITexture
+         return WORK_BUFFER_IMAGE_DESCRIPTION;
+     }();
+ 
+-    if (data.blur && data.blurredBG && (*PBLEND || data.forceBlurBlend))
+-        shaderFeatures |= SH_FEAT_BLUR;
++    if (texType != TEXTURE_EXTERNAL) {
++        if (data.blur && data.blurredBG && (*PBLEND || data.forceBlurBlend))
++            shaderFeatures |= SH_FEAT_BLUR;
+ 
+-    if (data.blur && data.blurredBG && data.blurAlphaMatte && (*PBLEND || data.forceBlurBlend))
+-        shaderFeatures |= SH_FEAT_BLUR_MATTE;
++        if (data.blur && data.blurredBG && data.blurAlphaMatte && (*PBLEND || data.forceBlurBlend))
++            shaderFeatures |= SH_FEAT_BLUR_MATTE;
+ 
+-    if (data.blurProportional)
+-        shaderFeatures |= SH_FEAT_BLUR_PROPORTIONAL;
++        if (data.blurProportional)
++            shaderFeatures |= SH_FEAT_BLUR_PROPORTIONAL;
+ 
+-    if (data.forceBlurBlend)
+-        shaderFeatures |= SH_FEAT_BLUR_ALPHA_MASK;
++        if (data.forceBlurBlend)
++            shaderFeatures |= SH_FEAT_BLUR_ALPHA_MASK;
+ 
+-    if (data.motionBlur.enabled)
+-        shaderFeatures |= SH_FEAT_MOTION_BLUR;
++        if (data.motionBlur.enabled)
++            shaderFeatures |= SH_FEAT_MOTION_BLUR;
++    }
+ 
+     if (data.discardActive)
+         shaderFeatures |= SH_FEAT_DISCARD;
+@@ -1525,6 +1549,8 @@ WP<CShader> CHyprOpenGLImpl::renderToFBInternal(CRenderContext& ctx, SP<ITexture
+     if (data.round > 0)
+         shaderFeatures |= SH_FEAT_ROUNDING;
+ 
++    const auto fragShader = texType == TEXTURE_EXTERNAL ? SH_FRAG_EXT : SH_FRAG_SURFACE;
++
+     if (!skipCM) {
+         const auto settings = g_pHyprRenderer->getCMSettings(ctx, SOURCE_IMAGE_DESCRIPTION, TARGET_IMAGE_DESCRIPTION, surface.valid() ? surface.lock() : nullptr, true,
+                                                              ctx.m_data.pMonitor->m_sdrMinLuminance, ctx.m_data.pMonitor->m_sdrMaxLuminance, true);
+@@ -1545,13 +1571,13 @@ WP<CShader> CHyprOpenGLImpl::renderToFBInternal(CRenderContext& ctx, SP<ITexture
+         }
+ 
+         if (!shader)
+-            shader = getShaderVariant(SH_FRAG_SURFACE, shaderFeatures | globalFeatures(ctx), settings.sourceTF, settings.targetTF);
++            shader = getShaderVariant(fragShader, shaderFeatures | globalFeatures(ctx), settings.sourceTF, settings.targetTF);
+         shader = useShader(shader);
+ 
+         passCMUniforms(shader, SOURCE_IMAGE_DESCRIPTION, TARGET_IMAGE_DESCRIPTION, true, ctx.m_data.pMonitor->m_sdrMinLuminance, ctx.m_data.pMonitor->m_sdrMaxLuminance, settings);
+     } else {
+         if (!shader)
+-            shader = getShaderVariant(SH_FRAG_SURFACE, shaderFeatures | globalFeatures(ctx));
++            shader = getShaderVariant(fragShader, shaderFeatures | globalFeatures(ctx));
+         shader = useShader(shader);
+     }
+ 
+@@ -1593,7 +1619,7 @@ WP<CShader> CHyprOpenGLImpl::renderToFBInternal(CRenderContext& ctx, SP<ITexture
+     shader->setUniformFloat(SHADER_RADIUS, data.round);
+     shader->setUniformFloat(SHADER_ROUNDING_POWER, data.roundingPower);
+ 
+-    if (data.motionBlur.enabled) {
++    if (shaderFeatures & SH_FEAT_MOTION_BLUR) {
+         CBox motionPrev   = data.motionBlur.previous;
+         CBox motionCurr   = data.motionBlur.current;
+         CBox motionSource = data.motionBlur.source;
+@@ -1660,8 +1686,8 @@ void CHyprOpenGLImpl::renderTextureInternal(CRenderContext& ctx, SP<ITexture> te
+     setActiveTexture(GL_TEXTURE0);
+     tex->bind();
+ 
+-    tex->setTexParameter(GL_TEXTURE_WRAP_S, wrapModeToGl(data.wrapX));
+-    tex->setTexParameter(GL_TEXTURE_WRAP_T, wrapModeToGl(data.wrapY));
++    tex->setTexParameter(GL_TEXTURE_WRAP_S, tex->m_type == TEXTURE_EXTERNAL ? GL_CLAMP_TO_EDGE : wrapModeToGl(data.wrapX));
++    tex->setTexParameter(GL_TEXTURE_WRAP_T, tex->m_type == TEXTURE_EXTERNAL ? GL_CLAMP_TO_EDGE : wrapModeToGl(data.wrapY));
+ 
+     if (ctx.m_data.useNearestNeighbor) {
+         tex->setTexParameter(GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+@@ -1753,8 +1779,8 @@ void CHyprOpenGLImpl::renderTextureMesh(CRenderContext& ctx, SP<ITexture> tex, c
+     setActiveTexture(GL_TEXTURE0);
+     tex->bind();
+ 
+-    tex->setTexParameter(GL_TEXTURE_WRAP_S, wrapModeToGl(data.wrapX));
+-    tex->setTexParameter(GL_TEXTURE_WRAP_T, wrapModeToGl(data.wrapY));
++    tex->setTexParameter(GL_TEXTURE_WRAP_S, tex->m_type == TEXTURE_EXTERNAL ? GL_CLAMP_TO_EDGE : wrapModeToGl(data.wrapX));
++    tex->setTexParameter(GL_TEXTURE_WRAP_T, tex->m_type == TEXTURE_EXTERNAL ? GL_CLAMP_TO_EDGE : wrapModeToGl(data.wrapY));
+ 
+     if (ctx.m_data.useNearestNeighbor) {
+         tex->setTexParameter(GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+diff --git a/src/render/OpenGL.hpp b/src/render/OpenGL.hpp
+index ffaa353..f297343 100644
+--- a/src/render/OpenGL.hpp
++++ b/src/render/OpenGL.hpp
+@@ -234,7 +234,8 @@ namespace Render::GL {
+ 
+         std::vector<SDRMFormat>                   getDRMFormats();
+         std::vector<uint64_t>                     getDRMFormatModifiers(DRMFormat format);
+-        EGLImageKHR                               createEGLImage(const Aquamarine::SDMABUFAttrs& attrs);
++        EGLImageKHR                               createEGLImage(const Aquamarine::SDMABUFAttrs& attrs,
++                                                                 NFormatUtils::eYUVColorEncoding yuvEncoding = NFormatUtils::YUV_ENCODING_BT709);
+ 
+         bool                                      initShaders(const std::string& path = "");
+ 
+@@ -347,7 +348,7 @@ namespace Render::GL {
+         GLint                                                m_pressedHistoryTouched   = 0;
+ 
+         //
+-        std::optional<std::vector<uint64_t>> getModsForFormat(EGLint format);
++        std::optional<std::vector<uint64_t>> getModsForFormat(EGLint format, bool allowExternal = false);
+ 
+         void passCMUniforms(WP<CShader>, const NColorManagement::PImageDescription imageDescription, const NColorManagement::PImageDescription targetImageDescription,
+                             bool modifySDR, float sdrMinLuminance, int sdrMaxLuminance, const SCMSettings& settings);
+diff --git a/src/render/Renderer.hpp b/src/render/Renderer.hpp
+index a5307fa..f5a507f 100644
+--- a/src/render/Renderer.hpp
++++ b/src/render/Renderer.hpp
+@@ -190,7 +190,8 @@ namespace Render {
+         virtual SP<ITexture>                createStencilTexture(const int width, const int height)                                                                    = 0;
+         virtual SP<ITexture>                createTexture(bool opaque = false)                                                                                         = 0;
+         virtual SP<ITexture> createTexture(uint32_t drmFormat, uint8_t* pixels, uint32_t stride, const Vector2D& size, bool keepDataCopy = false, bool opaque = false) = 0;
+-        virtual SP<ITexture> createTexture(const Aquamarine::SDMABUFAttrs&, bool opaque = false)                                                                       = 0;
++        virtual SP<ITexture> createTexture(const Aquamarine::SDMABUFAttrs&, bool opaque = false,
++                                           NFormatUtils::eYUVColorEncoding yuvEncoding = NFormatUtils::YUV_ENCODING_BT709)                                              = 0;
+         virtual SP<ITexture> createTexture(const int width, const int height, unsigned char* const)                                                                    = 0;
+         virtual SP<ITexture> createTexture(cairo_surface_t* cairo)                                                                                                     = 0;
+         virtual SP<ITexture> createTexture(std::span<const float> lut3D, size_t N)                                                                                     = 0;
+diff --git a/src/render/Texture.hpp b/src/render/Texture.hpp
+index 473e5ad..ae986d8 100644
+--- a/src/render/Texture.hpp
++++ b/src/render/Texture.hpp
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "../defines.hpp"
++#include "../helpers/Format.hpp"
+ #include "../helpers/cm/ColorManagement.hpp"
+ #include <aquamarine/buffer/Buffer.hpp>
+ #include <hyprutils/math/Misc.hpp>
+@@ -40,7 +41,9 @@ namespace Render {
+         eTextureType                m_type      = TEXTURE_RGBA;
+         Vector2D                    m_size      = {};
+         eTransform                  m_transform = HYPRUTILS_TRANSFORM_NORMAL;
+-        bool                        m_opaque    = false;
++        bool                            m_opaque           = false;
++        bool                            m_isOpaqueBlack    = false;
++        NFormatUtils::eYUVColorEncoding m_yuvColorEncoding = NFormatUtils::YUV_ENCODING_BT709;
+ 
+         uint32_t                    m_drmFormat     = 0; // for shm
+         bool                        m_isSynchronous = false;
+diff --git a/src/render/gl/GLTexture.cpp b/src/render/gl/GLTexture.cpp
+index 41a95f9..fbaa32a 100644
+--- a/src/render/gl/GLTexture.cpp
++++ b/src/render/gl/GLTexture.cpp
+@@ -4,6 +4,7 @@
+ #include "../../helpers/Format.hpp"
+ #include "../Texture.hpp"
+ #include <cstring>
++#include <drm_fourcc.h>
+ #include <hyprgraphics/egl/Egl.hpp>
+ 
+ using namespace Hyprgraphics::Egl;
+@@ -72,17 +73,16 @@ CGLTexture::CGLTexture(const Aquamarine::SDMABUFAttrs& attrs, void* image, bool
+         return;
+     }
+ 
+-    m_opaque = isDrmFormatOpaque(attrs.format);
++    const bool isYUV = NFormatUtils::isFormatYUV(attrs.format);
++    m_opaque         = isDrmFormatOpaque(attrs.format) || (isYUV && attrs.format != DRM_FORMAT_AYUV && attrs.format != DRM_FORMAT_AVUY8888);
+ 
+-    // #TODO external only formats should be external as well.
+-    // also needs a separate color shader.
+-    /*if (NFormatUtils::isFormatYUV(attrs.format)) {
++    if (isYUV) {
+         m_target = GL_TEXTURE_EXTERNAL_OES;
+         m_type   = TEXTURE_EXTERNAL;
+-    } else {*/
+-    m_target = GL_TEXTURE_2D;
+-    m_type   = isDrmFormatOpaque(attrs.format) ? TEXTURE_RGBX : TEXTURE_RGBA;
+-    //}
++    } else {
++        m_target = GL_TEXTURE_2D;
++        m_type   = m_opaque ? TEXTURE_RGBX : TEXTURE_RGBA;
++    }
+ 
+     allocate(attrs.size, attrs.format);
+     m_eglImage = image;
+diff --git a/src/render/shaders/glsl/ext.frag b/src/render/shaders/glsl/ext.frag
+index 1c614bd..5c5a55a 100644
+--- a/src/render/shaders/glsl/ext.frag
++++ b/src/render/shaders/glsl/ext.frag
+@@ -4,40 +4,124 @@
+ #extension GL_ARB_shading_language_include : enable
+ #extension GL_OES_EGL_image_external_essl3 : require
+ 
++#include "defines.h"
++
+ precision                  highp float;
+ in vec2                    v_texcoord;
+ uniform samplerExternalOES tex;
+ uniform float              alpha;
+ 
+-uniform float              radius;
+-uniform float              roundingPower;
+-uniform vec2               topLeft;
+-uniform vec2               fullSize;
++#if USE_DISCARD
++uniform bool  discardOpaque;
++uniform bool  discardAlpha;
++uniform float discardAlphaValue;
++#endif
++
++#if USE_TINT
++uniform vec3 tint;
++#endif
++
++#if USE_ROUNDING
++uniform float radius;
++uniform float roundingPower;
++uniform vec2  topLeft;
++uniform vec2  fullSize;
+ #include "rounding.glsl"
++#else
++const float radius        = 0.0;
++const float roundingPower = 2.0;
++#endif
+ 
+-uniform int  discardOpaque;
+-uniform int  discardAlpha;
+-uniform int  discardAlphaValue;
++#if USE_CM
++const int sourceTF = SOURCE_TF;
++const int targetTF = TARGET_TF;
+ 
+-uniform int  applyTint;
+-uniform vec3 tint;
++#if USE_TONEMAP || USE_SDR_MOD
++uniform mat3 targetPrimariesXYZ;
++#else
++const mat3 targetPrimariesXYZ = mat3(0.0);
++#endif
++
++#include "CM.glsl"
++#endif
+ 
+ layout(location = 0) out vec4 fragColor;
++#if USE_MIRROR
++layout(location = 1) out vec4 mirrorColor;
++#endif
+ void main() {
+ 
++#if USE_RGBA
+     vec4 pixColor = texture(tex, v_texcoord);
++#else
++    vec4 pixColor = vec4(texture(tex, v_texcoord).rgb, 1.0);
++#endif
++
++#if USE_DISCARD
++    if (discardOpaque && pixColor.a * alpha == 1.0)
++        discard;
+ 
+-    if (discardOpaque == 1 && pixColor[3] * alpha == 1.0)
++    if (discardAlpha && pixColor.a <= discardAlphaValue)
+         discard;
++#endif
++
++#if USE_CM
++#if USE_MIRROR
++    vec4[2] pixColors =
++#else
++    pixColor =
++#endif
++        doColorManagement(pixColor, alpha, sourceTF, targetTF, convertMatrix, srcTFRange, dstTFRange, 0.0
++#if USE_ICC
++                          ,
++                          iccLut3D, iccLutSize
++#else
++#if USE_TONEMAP || USE_SDR_MOD
++                          ,
++                          targetPrimariesXYZ
++#endif
++#if USE_TONEMAP
++                          ,
++                          maxLuminance, dstMaxLuminance, dstRefLuminance, srcRefLuminance, tonemapMode
++#endif
++#if USE_SDR_MOD
++                          ,
++                          sdrSaturation, sdrBrightnessMultiplier
++#endif
++#endif
++        );
++#endif
++#if USE_MIRROR
++#if USE_CM
++    pixColor    = pixColors[0];
++    mirrorColor = pixColors[1];
++#else
++    mirrorColor = pixColor;
++#endif
++#endif
++
++#if USE_TINT
++    pixColor.rgb = pixColor.rgb * tint;
++#endif
+ 
+-    if (applyTint == 1) {
+-        pixColor[0] = pixColor[0] * tint[0];
+-        pixColor[1] = pixColor[1] * tint[1];
+-        pixColor[2] = pixColor[2] * tint[2];
+-    }
++#if USE_ROUNDING
++    pixColor = rounding(pixColor, radius, roundingPower, topLeft, fullSize);
++#endif
++#if !USE_CM
++    pixColor *= alpha;
++#endif
+ 
+-    if (radius > 0.0)
+-        pixColor = rounding(pixColor, radius, roundingPower, topLeft, fullSize);
++    fragColor = pixColor;
++#if USE_MIRROR
++#if USE_TINT
++    mirrorColor.rgb = mirrorColor.rgb * tint;
++#endif
+ 
+-    fragColor = pixColor * alpha;
++#if USE_ROUNDING
++    mirrorColor = rounding(mirrorColor, radius, roundingPower, topLeft, fullSize);
++#endif
++#if !USE_CM
++    mirrorColor *= alpha;
++#endif
++#endif
+ }
