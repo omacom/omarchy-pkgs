@@ -48,9 +48,9 @@ sudo pacman -Rns microsoft-surface-laptop-8-sensors
 sudo rm -rf /var/lib/surface-laptop-8-sensors
 ```
 
-### Known daemon exit note
+### Listener lifetime
 
-On cold boot, after serving the configuration and registry, the ADSP invokes method `36` (scalar `1f050100`, consistent with `apps_std_fopen_with_env_fd` in Qualcomm's `qualcomm/fastrpc` `idl/apps_std.idl`, though the daemon log does not record the interface handle or prove every sensor probe completed beforehand). Because the pinned `hexagonrpcd` (`apps_std.def` ends at method `33`, `frename`) does not implement method `36`, `hexagonrpcd/listener.c` logs `Unsupported method: 36 (1f050100)` and returns `1`, breaking out of the listener loop without sending a reply to the DSP, and `rpcd.c` discards that error and exits `0` (`Deactivated successfully`, roughly `1.1 s` after service start). Because the process exits `0`, `Restart=on-failure` does not engage (systemd's `StartLimit*` still counts starts regardless of exit status) and the daemon is no longer running after that point, so any later DSP registry writes would not be persisted. The ADSP does not crash or restart, and the probed sensors remain available over QRTR/QMI across runtime and `s2idle` suspend/resume.
+The sensor DSP can request extended apps_std method 36 after initialization. The private listener returns AEE_EUNSUPPORTED with no output payload for the observed request and stays available for registry access. It does not serve dynamic libraries. Transport failures now exit nonzero so the unit's bounded retry policy applies.
 
 ## Not included
 
