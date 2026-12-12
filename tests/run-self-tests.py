@@ -78,6 +78,7 @@ def build_test_list():
         ("settings-runtime-profile", ["./tests/settings-runtime-profile.sh"], {}),
         ("refresh-pgp-keys", ["./tests/refresh-pgp-keys.sh"], {}),
         ("oma-service-removal", ["python", "tests/oma-service-removal.py"], {}),
+        ("aurora-battery-charge-limit", ["python", "tests/aurora-battery-charge-limit.py"], {}),
         ("superwhisper-bin-install", ["./tests/superwhisper-bin-install.sh"], {}),
         ("aurora-edge/metadata", ["runuser", "-u", "nobody", "--", "python", "tests/aurora-edge/metadata.py"], {}),
         ("package-owners", ["./tests/package-owners.sh"], {}),
