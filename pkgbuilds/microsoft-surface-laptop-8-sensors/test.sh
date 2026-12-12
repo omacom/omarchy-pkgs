@@ -95,6 +95,12 @@ printf 'config line\n' >"$share/sns_reg.conf"
 
 printf 'microsoft,surface-laptop-8-15\0qcom,mahua\0' >"$scratch/compatible"
 rm -rf "$scratch/state"
+run >/dev/null 2>&1 || fail "the 15-inch model builds the root"
+[[ -f $root/sensors/sns_reg.conf ]] || fail "the 15-inch model gets a sensor root"
+
+# The Surface Pro shares the SoC but requires different sensor support.
+printf 'microsoft,surface-pro-12th-edition\0qcom,mahua\0' >"$scratch/compatible"
+rm -rf "$scratch/state"
 run >/dev/null 2>&1 || fail "other machines exit cleanly"
 [[ ! -e $scratch/state ]] || fail "other machines get no sensor root"
 
@@ -126,27 +132,39 @@ run_sleep() {
 MOCK_ENABLED=1 MOCK_ACTIVE=1 run_sleep pre
 [[ ! -s $scratch/systemctl.log && ! -e $scratch/sleep.flag ]] || fail "sleep hook is a no-op on other machines"
 
-# 2. Compatible machine, sensor service disabled: no-op.
-printf 'microsoft,surface-laptop-8-13p8\0qcom,mahua\0' >"$scratch/compatible"
-: >"$scratch/systemctl.log"
-MOCK_ENABLED=0 MOCK_ACTIVE=1 run_sleep pre
-! grep -qE '^(stop|start) ' "$scratch/systemctl.log" && [[ ! -e $scratch/sleep.flag ]] ||
-  fail "sleep hook does not touch proxy when sensor service is disabled"
-
-# 3. Compatible machine, sensor service enabled, proxy inactive: no stop/start.
-: >"$scratch/systemctl.log"
-MOCK_ENABLED=1 MOCK_ACTIVE=0 run_sleep pre
-MOCK_ENABLED=1 MOCK_ACTIVE=0 run_sleep post
-! grep -qE '^(stop|start) ' "$scratch/systemctl.log" && [[ ! -e $scratch/sleep.flag ]] ||
-  fail "sleep hook does not stop/start an inactive proxy"
-
-# 4. Compatible machine, sensor service enabled, proxy active: stops on pre, starts on post.
-: >"$scratch/systemctl.log"
+rm "$scratch/compatible"
+run >/dev/null 2>&1 || fail "missing device tree exits cleanly"
 MOCK_ENABLED=1 MOCK_ACTIVE=1 run_sleep pre
-[[ -e $scratch/sleep.flag ]] && grep -qx 'stop iio-sensor-proxy.service' "$scratch/systemctl.log" ||
-  fail "sleep hook stops active proxy on pre"
-MOCK_ENABLED=1 MOCK_ACTIVE=0 run_sleep post
-[[ ! -e $scratch/sleep.flag ]] && grep -qx 'start iio-sensor-proxy.service' "$scratch/systemctl.log" ||
-  fail "sleep hook restarts proxy on post and clears flag"
+[[ ! -e $scratch/state && ! -s $scratch/systemctl.log ]] || fail "missing device tree leaves sensors alone"
+
+for model in 13p8 15; do
+  printf 'microsoft,surface-laptop-8-%s\0qcom,mahua\0' "$model" >"$scratch/compatible"
+  for unit in surface-laptop-8-sensors{,-setup}.service; do
+    grep -Fxq "ConditionFirmware=|device-tree-compatible(microsoft,surface-laptop-8-$model)" "$package_dir/$unit" ||
+      fail "$unit must allow the $model model"
+  done
+
+  # 2. Compatible machine, sensor service disabled: no-op.
+  : >"$scratch/systemctl.log"
+  MOCK_ENABLED=0 MOCK_ACTIVE=1 run_sleep pre
+  ! grep -qE '^(stop|start) ' "$scratch/systemctl.log" && [[ ! -e $scratch/sleep.flag ]] ||
+    fail "sleep hook does not touch proxy when sensor service is disabled"
+
+  # 3. Compatible machine, sensor service enabled, proxy inactive: no stop/start.
+  : >"$scratch/systemctl.log"
+  MOCK_ENABLED=1 MOCK_ACTIVE=0 run_sleep pre
+  MOCK_ENABLED=1 MOCK_ACTIVE=0 run_sleep post
+  ! grep -qE '^(stop|start) ' "$scratch/systemctl.log" && [[ ! -e $scratch/sleep.flag ]] ||
+    fail "sleep hook does not stop/start an inactive proxy"
+
+  # 4. Compatible machine, sensor service enabled, proxy active: stops on pre, starts on post.
+  : >"$scratch/systemctl.log"
+  MOCK_ENABLED=1 MOCK_ACTIVE=1 run_sleep pre
+  [[ -e $scratch/sleep.flag ]] && grep -qx 'stop iio-sensor-proxy.service' "$scratch/systemctl.log" ||
+    fail "sleep hook stops active proxy on pre"
+  MOCK_ENABLED=1 MOCK_ACTIVE=0 run_sleep post
+  [[ ! -e $scratch/sleep.flag ]] && grep -qx 'start iio-sensor-proxy.service' "$scratch/systemctl.log" ||
+    fail "sleep hook restarts proxy on post and clears flag"
+done
 
 echo "ok - surface-laptop-8-sensors setup and sleep hook tests passed"
