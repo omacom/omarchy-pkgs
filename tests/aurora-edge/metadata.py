@@ -290,8 +290,10 @@ class EdgeMetadataTests(unittest.TestCase):
             0,
         )
         aura_pkg = srcinfo('aura')['aura']
+        aura_epoch = f"{aura_pkg['epoch'][0]}:" if 'epoch' in aura_pkg else ''
+        aura_ver = f"{aura_epoch}{aura_pkg['pkgver'][0]}-{aura_pkg['pkgrel'][0]}"
         self.assertGreaterEqual(
-            int(subprocess.check_output(['vercmp', aura_pkg['pkgver'][0], aura_floor], text=True)),
+            int(subprocess.check_output(['vercmp', aura_ver, aura_floor], text=True)),
             0,
         )
         m1n1_pkg = srcinfo('m1n1-aurora')['m1n1-aurora']
@@ -362,12 +364,38 @@ class EdgeMetadataTests(unittest.TestCase):
         floor = next(line.split('=', 1)[1] for line in recipe.splitlines()
                      if line.startswith('_mesa_version='))
         self.assertGreaterEqual(int(subprocess.check_output(['vercmp', built, floor], text=True)), 0)
-        # A floor as a conflict, so a headless install does not pull Mesa in.
-        kernel = srcinfo('linux-aurora')['linux-aurora']
-        self.assertCountEqual(
-            kernel['conflicts'],
-            ['linux-asahi', f'mesa-aurora<{floor}', f'vulkan-aurora<{floor}'],
+        # A floor as a conflict, so a headless install does not pull Mesa or omarchy-mac in.
+        aura_floor = next(line.split('=', 1)[1] for line in recipe.splitlines()
+                          if line.startswith('_aura_version='))
+        omarchy_mac_floor = next(
+            (line.split('=', 1)[1] for line in recipe.splitlines()
+             if line.startswith('_omarchy_mac_version=')),
+            None,
         )
+        expected_conflicts = ['linux-asahi', f'mesa-aurora<{floor}', f'vulkan-aurora<{floor}']
+        needs_train1_floors = int(
+            subprocess.check_output(['vercmp', aura_floor, '1.0.0b20'], text=True)
+        ) >= 0
+        if needs_train1_floors:
+            self.assertIsNotNone(omarchy_mac_floor)
+            aura_pkg = srcinfo('aura')['aura']
+            aura_epoch = f"{aura_pkg['epoch'][0]}:" if 'epoch' in aura_pkg else ''
+            aura_ver = f"{aura_epoch}{aura_pkg['pkgver'][0]}-{aura_pkg['pkgrel'][0]}"
+            self.assertGreaterEqual(
+                int(subprocess.check_output(['vercmp', aura_ver, f'{aura_floor}-1'], text=True)),
+                0,
+            )
+            expected_conflicts.append(f'aura<{aura_floor}-1')
+        if omarchy_mac_floor is not None:
+            omarchy_mac = srcinfo('omarchy-mac')['omarchy-mac']
+            omarchy_mac_ver = f"{omarchy_mac['pkgver'][0]}-{omarchy_mac['pkgrel'][0]}"
+            self.assertGreaterEqual(
+                int(subprocess.check_output(['vercmp', omarchy_mac_ver, omarchy_mac_floor], text=True)),
+                0,
+            )
+            expected_conflicts.append(f'omarchy-mac<{omarchy_mac_floor}')
+        kernel = srcinfo('linux-aurora')['linux-aurora']
+        self.assertCountEqual(kernel['conflicts'], expected_conflicts)
         depends = srcinfo('omarchy-mac')['omarchy-mac']['depends']
         self.assertIn('mesa-aurora>=' + floor, depends)
         self.assertIn('vulkan-aurora>=' + floor, depends)
