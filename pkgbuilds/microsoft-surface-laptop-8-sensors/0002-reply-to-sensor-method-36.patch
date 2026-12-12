@@ -1,0 +1,162 @@
+--- a/hexagonrpcd/listener.c
++++ b/hexagonrpcd/listener.c
+@@ -25,6 +25,7 @@
+ #include <libhexagonrpc/interfaces/remotectl.def>
+ #include <stddef.h>
+ #include <stdio.h>
++#include <string.h>
+ 
+ #include "aee_error.h"
+ #include "interfaces/adsp_listener.def"
+@@ -149,7 +150,7 @@
+ 	uint32_t outbufs_len;
+ 	int ret;
+ 
+-	outbufs_len = outbufs_calculate_size(REMOTE_SCALARS_OUTBUFS(*sc), returned);
++	outbufs_len = result ? 0 : outbufs_calculate_size(REMOTE_SCALARS_OUTBUFS(*sc), returned);
+ 
+ 	if (outbufs_len) {
+ 		outbufs = malloc(outbufs_len);
+@@ -239,12 +240,32 @@
+ 	 * QAIC encodes method IDs above 31 as method 31 plus the full method
+ 	 * ID in the first primitive input word.
+ 	 */
+-	if (method == 31 && decoded != NULL && decoded[0].s >= sizeof(uint32_t)) {
++	if (method == 31 && REMOTE_SCALARS_INBUFS(sc) && decoded != NULL && decoded[0].s >= sizeof(uint32_t)) {
+ 		uint32_t extended_method =
+ 			le32toh(*(const uint32_t *)decoded[0].p);
+ 
+ 		if (extended_method >= 31)
+ 			method = extended_method;
++	}
++
++	/* The sensor DSP asks for an optional file via extended method 36.
++	 * Reply without inventing a file descriptor or terminating the listener. */
++	if (method == 36 && sc == 0x1f050100 &&
++	    !strcmp(ifaces[handle]->name, "apps_std")) {
++		char name[129];
++		size_t i;
++
++		for (i = 0; i < decoded[3].s && i < sizeof(name) - 1; i++) {
++			unsigned char c = ((const unsigned char *)decoded[3].p)[i];
++
++			if (!c)
++				break;
++			name[i] = c >= 32 && c <= 126 ? c : '?';
++		}
++		name[i] = 0;
++		fprintf(stderr, "apps_std method 36 unsupported (name field: %s)\n", name);
++		*result = AEE_EUNSUPPORTED;
++		return 0;
+ 	}
+ 
+ 	if (method >= ifaces[handle]->n_procs) {
+@@ -317,21 +338,23 @@
+ 		ret = return_for_next_invoke(fd,
+ 					     result, &rctx, &handle, &sc,
+ 					     returned, &decoded);
++		if (returned != NULL) {
++			iobuf_free(n_outbufs, returned);
++			returned = NULL;
++		}
+ 		if (ret)
+ 			break;
+-
+-		if (returned != NULL)
+-			iobuf_free(n_outbufs, returned);
+ 
+ 		ret = invoke_requested_procedure(n_ifaces, ifaces,
+ 						 handle, sc, &result,
+ 						 decoded, &returned);
++		if (decoded != NULL) {
++			iobuf_free(REMOTE_SCALARS_INBUFS(sc), decoded);
++			decoded = NULL;
++		}
+ 		if (ret)
+ 			break;
+ 
+-		if (decoded != NULL)
+-			iobuf_free(REMOTE_SCALARS_INBUFS(sc), decoded);
+-
+ 		n_outbufs = REMOTE_SCALARS_OUTBUFS(sc);
+ 	}
+ 
+--- a/hexagonrpcd/rpcd.c
++++ b/hexagonrpcd/rpcd.c
+@@ -250,7 +250,7 @@
+ 	return 0;
+ }
+ 
+-static void *start_reverse_tunnel(int fd, const char *device_dir, const char *dsp)
++static int start_reverse_tunnel(int fd, const char *device_dir, const char *dsp)
+ {
+ 	struct fastrpc_interface **ifaces;
+ 	struct hexagonfs_dirent *root_dir;
+@@ -259,7 +259,7 @@
+ 
+ 	ifaces = malloc(sizeof(struct fastrpc_interface) * n_ifaces);
+ 	if (ifaces == NULL)
+-		return NULL;
++		return 1;
+ 
+ 	root_dir = construct_root_dir(device_dir, dsp);
+ 
+@@ -278,18 +278,14 @@
+ 	if (ret)
+ 		goto err;
+ 
+-	run_fastrpc_listener(fd, n_ifaces, ifaces);
++	ret = run_fastrpc_listener(fd, n_ifaces, ifaces);
+ 
+ 	fastrpc_localctl_deinit(ifaces[REMOTECTL_HANDLE]);
+-
+-	free(ifaces);
+-
+-	return NULL;
+ 
+ err:
+ 	free(ifaces);
+ 
+-	return NULL;
++	return ret;
+ }
+ 
+ static char *read_sysfs_file(const char *path, struct stat *file_stat)
+@@ -419,6 +415,7 @@
+ 	int fd, ret, opt;
+ 	bool attach_sns = false;
+ 
++	setvbuf(stdout, NULL, _IOLBF, 0);
+ 	progs = malloc(sizeof(const char *) * argc);
+ 	if (progs == NULL) {
+ 		perror("Could not list client programs");
+@@ -496,7 +493,7 @@
+ 	if (ret)
+ 		goto err_close_dev;
+ 
+-	start_reverse_tunnel(fd, device_dir, dsp);
++	ret = start_reverse_tunnel(fd, device_dir, dsp);
+ 
+ 	terminate_clients(n_progs, pids);
+ 
+@@ -504,7 +501,7 @@
+ 	free(pids);
+ 	free(progs);
+ 
+-	return 0;
++	return ret ? 4 : 0;
+ 
+ err_close_dev:
+ 	close(fd);
+--- a/hexagonrpcd/iobuffer.c
++++ b/hexagonrpcd/iobuffer.c
+@@ -216,7 +216,8 @@
+ 	size_t i;
+ 
+ 	for (i = 0; i < n_outbufs; i++) {
+-		*(uint32_t *) ptr = htole32(outbufs[i].s);
++		uint32_t size = htole32(outbufs[i].s);
++		memcpy(ptr, &size, sizeof(size));
+ 		ptr = &ptr[4];
+ 		align = (align + 4) & 0x7;
+ 

@@ -1,0 +1,95 @@
+#!/bin/bash
+# Build the directory hexagonrpcd serves to the Surface Laptop 8's sensor
+# core: the configuration this package installs, the platform identifiers
+# the ADSP reads as /sys/devices/soc0, and a writable place for the registry
+# the DSP generates. Runs before the daemon on every start; it talks to
+# nothing and only writes below the state directory.
+
+set -euo pipefail
+
+SHARE=${SL8_SENSORS_SHARE:-/usr/share/microsoft-surface-laptop-8-sensors}
+ROOT=${SL8_SENSORS_ROOT:-/var/lib/surface-laptop-8-sensors/root}
+SOC=${SL8_SENSORS_SOC:-/sys/devices/soc0}
+COMPATIBLE=${SL8_SENSORS_COMPATIBLE:-/proc/device-tree/compatible}
+PLATFORM_FILES=(hw_platform platform_subtype platform_subtype_id platform_version)
+
+log() { printf 'surface-laptop-8-sensors-setup: %s\n' "$*"; }
+warn() { printf 'surface-laptop-8-sensors-setup: %s\n' "$*" >&2; }
+
+if ! { [[ -r $COMPATIBLE ]] && tr '\0' '\n' <"$COMPATIBLE" | grep -qx 'microsoft,surface-laptop-8-13p8'; }; then
+  log "not a Surface Laptop 8 (13.8-inch); nothing to do"
+  exit 0
+fi
+
+# Recover from an interrupted swap before touching or deleting anything so a
+# previously generated DSP registry is never lost.
+if [[ ! -e $ROOT && -d $ROOT.old ]]; then
+  mv "$ROOT.old" "$ROOT"
+  log "recovered previous sensor root from $ROOT.old"
+fi
+
+for file in config/json.lst sns_reg.conf manifest "${PLATFORM_FILES[@]/#/socinfo/}"; do
+  [[ -s $SHARE/$file ]] || { warn "missing $SHARE/$file"; exit 1; }
+done
+for file in soc_id revision; do
+  [[ -s $SOC/$file ]] || { warn "missing $SOC/$file"; exit 1; }
+done
+
+# The ADSP accepts a sensor profile only with the running SoC's ID and
+# revision, so those come from this boot and not from the Windows package.
+soc_id=$(tr -d '\n' <"$SOC/soc_id")
+revision=$(tr -d '\n' <"$SOC/revision")
+stamp="$(sha256sum <"$SHARE/manifest" | cut -d' ' -f1) $soc_id $revision"
+
+clean_persist() {
+  # An empty calibration record crashes the sensor process.
+  find "$1" -name 'color_calibration.bin' -size 0 -delete
+}
+
+root_complete() {
+  local file
+  [[ -d $ROOT/sensors/persist/registry ]] || return 1
+  for file in sensors/config/json.lst sensors/sns_reg.conf \
+              "${PLATFORM_FILES[@]/#/socinfo/}" socinfo/soc_id socinfo/revision; do
+    [[ -s $ROOT/$file ]] || return 1
+  done
+  while IFS= read -r file; do
+    [[ -s $ROOT/sensors/config/$file ]] || return 1
+  done < <(find "$SHARE/config" -maxdepth 1 -type f -printf '%f\n')
+}
+
+if [[ -f $ROOT/stamp && $(<"$ROOT/stamp") == "$stamp" ]] && root_complete; then
+  clean_persist "$ROOT/sensors/persist"
+  exit 0
+fi
+
+mkdir -p "$(dirname "$ROOT")"
+stage=$(mktemp -d "$(dirname "$ROOT")/.root.XXXXXX")
+trap 'rm -rf "$stage"' EXIT
+
+install -d -m0755 "$stage/sensors/config" "$stage/sensors/persist/registry" "$stage/socinfo"
+find "$SHARE/config" -maxdepth 1 -type f -exec install -m0644 -t "$stage/sensors/config" {} +
+install -m0644 "$SHARE/sns_reg.conf" "$stage/sensors/sns_reg.conf"
+for file in "${PLATFORM_FILES[@]}"; do
+  install -m0644 "$SHARE/socinfo/$file" "$stage/socinfo/$file"
+done
+printf '%s\n' "$soc_id" >"$stage/socinfo/soc_id"
+printf '%s\n' "$revision" >"$stage/socinfo/revision"
+
+# Keep the registry the DSP generated on earlier boots.
+if [[ -d $ROOT/sensors/persist ]]; then
+  cp -a "$ROOT/sensors/persist/." "$stage/sensors/persist/"
+fi
+clean_persist "$stage/sensors/persist"
+printf '%s\n' "$stamp" >"$stage/stamp"
+find "$stage" -type d -exec chmod 0755 {} +
+
+rm -rf "$ROOT.old"
+if [[ -e $ROOT ]]; then
+  mv "$ROOT" "$ROOT.old"
+fi
+mv "$stage" "$ROOT"
+trap - EXIT
+rm -rf "$ROOT.old"
+
+log "sensor configuration ready in $ROOT (SoC $soc_id revision $revision)"
