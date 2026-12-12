@@ -864,7 +864,11 @@ Both sizes report mask `0x0f1f`. On each, with the stock `surface_temp`
 module loaded manually, a temporary SSAM client at `01:03:01:00:02`
 exposed all nine channels: on the 13.8-inch with `7.3.8-7-omarchy`
 (29.4–36.4 °C), and on the 15-inch with `7.3.8-8-omarchy`
-(24.6–29.5 °C, reported in pull request 5523). The patched registry
-module compiled out of tree. A full kernel build and boot, automatic
-driver loading alongside the other clients, and temperature readings
-after s2idle remain untested.
+(24.6–29.5 °C, reported in pull request 5523).
+
+The patched registry module was then built out of tree and booted on the
+13.8-inch with `7.3.8-8-omarchy`. `surface_temp` loaded by itself, the
+TMP client came up next to the other six SAM clients, and the nine
+channels read 28.3–37.4 °C after boot and 28.7–36.3 °C after one s2idle
+cycle, with no SAM errors in the kernel log. A full kernel package build
+remains untested, and the 15-inch has not booted the change.
