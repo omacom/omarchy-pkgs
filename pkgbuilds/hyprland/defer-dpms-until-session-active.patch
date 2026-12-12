@@ -1,0 +1,143 @@
+diff --git a/src/Compositor.cpp b/src/Compositor.cpp
+index 63a5d77..7529a29 100644
+--- a/src/Compositor.cpp
++++ b/src/Compositor.cpp
+@@ -516,6 +516,13 @@ void CCompositor::initAllSignals() {
+                     m->m_activeMonitorRule = {}; // rules were lost
+                 }
+ 
++                // Let Aquamarine finish restoring the seat before replaying output commits.
++                g_pEventLoopManager->doLater([] {
++                    const auto monitors = State::monitorState()->allMonitors();
++                    for (const auto& monitor : monitors)
++                        monitor->retryDPMSOnSessionActive();
++                });
++
+                 Config::monitorRuleMgr()->scheduleReload();
+                 Pointer::Cursor::mgr()->syncGsettings();
+             } else {
+diff --git a/src/output/Monitor.cpp b/src/output/Monitor.cpp
+index 0a17be3..34625d3 100644
+--- a/src/output/Monitor.cpp
++++ b/src/output/Monitor.cpp
+@@ -399,6 +399,8 @@ void CMonitor::onDisconnect(bool destroy) {
+     m_frameScheduler.reset();
+     m_commitCoordinator->cancelPending();
+     clearModeRetry();
++    m_dpmsRetryTimer.reset();
++    m_dpmsCommitPending = false;
+ 
+     if (!m_enabled || g_pCompositor->m_isShuttingDown)
+         return;
+@@ -2226,6 +2228,8 @@ void CMonitor::setDPMS(bool on) {
+         return;
+ 
+     m_dpmsStatus = on;
++    m_dpmsRetryTimer.reset();
++    m_dpmsCommitPending = false;
+     m_events.dpmsChanged.emit();
+ 
+     if (on) {
+@@ -2252,40 +2256,47 @@ void CMonitor::setDPMS(bool on) {
+     }
+ }
+ 
+-void CMonitor::commitDPMSState(bool state) {
++void CMonitor::retryDPMSOnSessionActive() {
++    if (m_dpmsCommitPending)
++        commitDPMSState(m_dpmsStatus);
++}
++
++void CMonitor::commitDPMSState(bool state, bool retry) {
++    if (!m_output || !m_enabled || state != m_dpmsStatus)
++        return;
++
++    m_dpmsRetryTimer.reset();
++    // Leave the backend's output state alone until it has control of the seat.
++    if (!g_pCompositor->m_sessionActive || (g_pCompositor->m_aqBackend->hasSession() && !g_pCompositor->m_aqBackend->session->active)) {
++        m_dpmsCommitPending = true;
++        return;
++    }
++    m_dpmsCommitPending = false;
++
+     m_output->state->resetExplicitFences();
+     m_output->state->setEnabled(state);
+ 
+-    if (!m_state.commit()) {
+-        LOG(Log::ERR, "Couldn't commit output {} for DPMS = {}, will retry.", m_name, state);
+-
+-        // retry in 2 frames. This could happen when the DRM backend rejects our commit
+-        // because disable + enable were sent almost instantly
+-
+-        m_dpmsRetryTimer = makeShared<CEventLoopTimer>(
+-            std::chrono::milliseconds(2000 / sc<int>(m_refreshRate)),
+-            [this, self = m_self](SP<CEventLoopTimer> s, void* d) {
+-                if (!self)
+-                    return;
+-
+-                m_output->state->resetExplicitFences();
+-                m_output->state->setEnabled(m_dpmsStatus);
+-
+-                if (!m_state.commit()) {
+-                    LOG(Log::ERR, "Couldn't retry committing output {} for DPMS = {}", m_name, m_dpmsStatus);
+-                    return;
+-                }
+-
+-                m_dpmsRetryTimer.reset();
+-            },
+-            nullptr);
+-        g_pEventLoopManager->addTimer(m_dpmsRetryTimer);
+-
++    if (m_state.commit()) {
++        if (state)
++            g_pHyprRenderer->damageMonitor(m_self.lock());
+         return;
+     }
+ 
+-    if (state)
+-        g_pHyprRenderer->damageMonitor(m_self.lock());
++    if (!retry) {
++        LOG(Log::ERR, "Couldn't retry committing output {} for DPMS = {}", m_name, state);
++        return;
++    }
++
++    // A rapid disable/enable pair can need another attempt after two refresh intervals.
++    LOG(Log::ERR, "Couldn't commit output {} for DPMS = {}, will retry.", m_name, state);
++    m_dpmsRetryTimer = makeShared<CEventLoopTimer>(
++        std::chrono::milliseconds(2000 / std::max(1, sc<int>(m_refreshRate))),
++        [state, self = m_self](SP<CEventLoopTimer>, void*) {
++            if (const auto monitor = self.lock())
++                monitor->commitDPMSState(state, false);
++        },
++        nullptr);
++    g_pEventLoopManager->addTimer(m_dpmsRetryTimer);
+ }
+ 
+ void CMonitor::debugLastPresentation(const std::string& message) {
+diff --git a/src/output/Monitor.hpp b/src/output/Monitor.hpp
+index c37e48c..1a91877 100644
+--- a/src/output/Monitor.hpp
++++ b/src/output/Monitor.hpp
+@@ -288,6 +288,7 @@ namespace Monitor {
+         void         setCTM(const Mat3x3& ctm);
+         void         onCursorMovedOnMonitor();
+         void         setDPMS(bool on);
++        void         retryDPMSOnSessionActive();
+         bool         shouldUseSoftwareCursors();
+ 
+         // IMonitorQueryable / IMonitorArrangeable
+@@ -392,12 +393,13 @@ namespace Monitor {
+         Mat3x3              m_projOutputMatrix;
+ 
+         void                setSpecialWorkspaceVisualState(bool active);
+-        void                commitDPMSState(bool state);
++        void                commitDPMSState(bool state, bool retry = true);
+         void                scheduleModeRetry();
+         void                clearModeRetry();
+         void                updateVCGTRamps();
+         bool                trySetFormat(std::span<const uint32_t> formats);
+ 
++        bool                m_dpmsCommitPending = false;
+         bool                m_doneScheduled  = false;
+         bool                m_vcgtRampsSet   = false;
+         int                 m_modeRetryCount = 0;
