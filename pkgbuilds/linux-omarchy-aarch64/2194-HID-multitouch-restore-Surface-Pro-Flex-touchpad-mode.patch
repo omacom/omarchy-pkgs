@@ -1,0 +1,170 @@
+From 39e6e873be6687fb53a6578c20b1bae6c6d6c818 Mon Sep 17 00:00:00 2001
+From: Brandon Williams <turbine.bmw@gmail.com>
+Date: Sat, 12 Dec 2026 06:00:50 -0500
+Subject: [PATCH] HID: multitouch: Restore touchpad mode on the Surface Pro
+ Flex Keyboard
+
+The attached Surface Pro Flex Keyboard can start reporting relative
+motion through its mouse collection while the touchpad is open.
+Two-finger scrolling and palm rejection then stop working. Setting
+Input Mode (feature report 0x84) to 0 via hidraw on a Surface Pro 11
+reproduces the symptoms. The trigger for spontaneous fallback is
+unknown.
+
+In mode 3 this touchpad sends precision touchpad reports instead of
+mouse reports. Use a mouse report to schedule a worker to reapply
+the normal modes, since feature requests can sleep. Restrict this to
+the attached Microsoft 045e:0c8d Win 8 touchpad on BUS_HOST. Other
+devices may legitimately send mouse reports for a pointing stick.
+
+Rate-limit scheduling to once per second and serialize the worker
+with the last close. Drain the work before suspend and removal and
+enable it again after restoring the modes on resume.
+
+On the attached keyboard, forcing mode 0 and touching the pad
+produced mouse reports followed by precision touchpad reports.
+Input Mode read back as 3 without manual intervention.
+
+Claude and Codex helped develop and review the code, write this
+message and prepare tests. The requests covered diagnosing the
+fallback, limiting recovery to the attached device and reviewing
+the workqueue lifetime. A mock harness exercised close, suspend,
+resume and removal. Hardware tests used hidraw and manual input.
+
+Signed-off-by: Brandon Williams <turbine.bmw@gmail.com>
+---
+ drivers/hid/hid-ids.h        |  1 +
+ drivers/hid/hid-multitouch.c | 56 ++++++++++++++++++++++++++++++++++--
+ 2 files changed, 55 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/hid/hid-ids.h b/drivers/hid/hid-ids.h
+index f84166707..b1468b9ae 100644
+--- a/drivers/hid/hid-ids.h
++++ b/drivers/hid/hid-ids.h
+@@ -1081,6 +1081,7 @@
+ #define USB_DEVICE_ID_MS_TYPE_COVER_2    0x07a9
+ #define USB_DEVICE_ID_MS_POWER_COVER     0x07da
+ #define USB_DEVICE_ID_MS_SURFACE3_COVER		0x07de
++#define USB_DEVICE_ID_MS_SURFACE_FLEX_TOUCHPAD	0x0c8d
+ /*
+  * For a description of the Xbox controller models, refer to:
+  * https://en.wikipedia.org/wiki/Xbox_Wireless_Controller#Summary
+diff --git a/drivers/hid/hid-multitouch.c b/drivers/hid/hid-multitouch.c
+index f63d6f655..aaa84ae33 100644
+--- a/drivers/hid/hid-multitouch.c
++++ b/drivers/hid/hid-multitouch.c
+@@ -188,6 +188,10 @@ struct mt_device {
+ 
+ 	struct list_head applications;
+ 	struct list_head reports;
++
++	bool restore_input_mode;
++	struct work_struct mode_work;
++	unsigned long mode_restore_after;
+ };
+ 
+ static void mt_post_parse_default_settings(struct mt_device *td,
+@@ -1775,6 +1779,17 @@ static void mt_report(struct hid_device *hid, struct hid_report *report)
+ 	if (!(hid->claimed & HID_CLAIMED_INPUT))
+ 		return;
+ 
++	/*
++	 * The attached Surface Pro Flex touchpad stops sending mouse
++	 * reports in touchpad mode. Other devices may legitimately send
++	 * them for a pointing stick.
++	 */
++	if (td->restore_input_mode && report->application == HID_GD_MOUSE &&
++	    td->inputmode_value == MT_INPUTMODE_TOUCHPAD &&
++	    time_after_eq(jiffies, td->mode_restore_after) &&
++	    schedule_work(&td->mode_work))
++		td->mode_restore_after = jiffies + HZ;
++
+ 	rdata = mt_find_report_data(td, report);
+ 	if (rdata && rdata->is_mt_collection)
+ 		return mt_touch_report(hid, rdata);
+@@ -1922,6 +1937,20 @@ static void mt_set_modes(struct hid_device *hdev, enum latency_mode latency,
+ 	}
+ }
+ 
++static void mt_restore_input_mode(struct work_struct *work)
++{
++	struct mt_device *td = container_of(work, struct mt_device, mode_work);
++	struct hid_device *hdev = td->hdev;
++
++	/* Serialize with the last close. The next open restores the modes. */
++	mutex_lock(&hdev->ll_open_lock);
++	if (hdev->ll_open_count) {
++		hid_dbg(hdev, "restoring touchpad mode after mouse report\n");
++		mt_set_modes(hdev, HID_LATENCY_NORMAL, TOUCHPAD_REPORT_ALL);
++	}
++	mutex_unlock(&hdev->ll_open_lock);
++}
++
+ static void mt_post_parse_default_settings(struct mt_device *td,
+ 					   struct mt_application *app)
+ {
+@@ -2176,6 +2205,14 @@ static int mt_probe(struct hid_device *hdev, const struct hid_device_id *id)
+ 		hdev->quirks |= HID_QUIRK_MULTI_INPUT;
+ 	}
+ 
++	if (mtclass->name == MT_CLS_WIN_8 && hdev->bus == BUS_HOST &&
++	    hdev->vendor == USB_VENDOR_ID_MICROSOFT &&
++	    hdev->product == USB_DEVICE_ID_MS_SURFACE_FLEX_TOUCHPAD) {
++		td->restore_input_mode = true;
++		td->mode_restore_after = jiffies;
++		INIT_WORK(&td->mode_work, mt_restore_input_mode);
++	}
++
+ 	timer_setup(&td->release_timer, mt_expired_timeout, 0);
+ 
+ 	ret = hid_parse(hdev);
+@@ -2214,6 +2251,10 @@ static int mt_suspend(struct hid_device *hdev, pm_message_t state)
+ {
+ 	struct mt_device *td = hid_get_drvdata(hdev);
+ 
++	/* Drain pending retries before setting the suspend modes. */
++	if (td->restore_input_mode)
++		disable_work_sync(&td->mode_work);
++
+ 	/* High latency is desirable for power savings during S3/S0ix */
+ 	if ((td->mtclass.quirks & MT_QUIRK_DISABLE_WAKEUP) ||
+ 	    !hid_hw_may_wakeup(hdev))
+@@ -2224,10 +2265,19 @@ static int mt_suspend(struct hid_device *hdev, pm_message_t state)
+ 	return 0;
+ }
+ 
++static void mt_resume_modes(struct hid_device *hdev)
++{
++	struct mt_device *td = hid_get_drvdata(hdev);
++
++	mt_set_modes(hdev, HID_LATENCY_NORMAL, TOUCHPAD_REPORT_ALL);
++	if (td->restore_input_mode)
++		enable_work(&td->mode_work);
++}
++
+ static int mt_reset_resume(struct hid_device *hdev)
+ {
+ 	mt_release_contacts(hdev);
+-	mt_set_modes(hdev, HID_LATENCY_NORMAL, TOUCHPAD_REPORT_ALL);
++	mt_resume_modes(hdev);
+ 	return 0;
+ }
+ 
+@@ -2239,7 +2289,7 @@ static int mt_resume(struct hid_device *hdev)
+ 
+ 	hid_hw_idle(hdev, 0, 0, HID_REQ_SET_IDLE);
+ 
+-	mt_set_modes(hdev, HID_LATENCY_NORMAL, TOUCHPAD_REPORT_ALL);
++	mt_resume_modes(hdev);
+ 
+ 	return 0;
+ }
+@@ -2248,6 +2298,8 @@ static void mt_remove(struct hid_device *hdev)
+ {
+ 	struct mt_device *td = hid_get_drvdata(hdev);
+ 
++	if (td->restore_input_mode)
++		disable_work_sync(&td->mode_work);
+ 	timer_shutdown_sync(&td->release_timer);
+ 
+ 	sysfs_remove_group(&hdev->dev.kobj, &mt_attribute_group);

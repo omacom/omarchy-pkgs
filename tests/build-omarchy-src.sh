@@ -180,6 +180,18 @@ fi
 grep -q -- 'lockstep mismatch' "$T/err" || fail "unexpected error: $(cat "$T/err")"
 pass "fetch-omarchy-src refuses mismatched lockstep pins"
 
+# 4e. Under umask 0002 with a 0775 destination, strip group/world write bits.
+cat > "$T/fetch-ws/pkgbuilds/pkg-a/PKGBUILD" <<PB
+_commit='$c2'
+sha256sums=('$sum2')
+PB
+(umask 0002 && mkdir -p "$T/out-umask002" && chmod 775 "$T/out-umask002" &&
+  cd "$T/fetch-ws" && OMARCHY_UPSTREAM_URL="file://$T/upstream" "$ROOT/helpers/fetch-omarchy-src" "$T/out-umask002" pkg-a) \
+  || fail "fetch-omarchy-src failed under umask 0002"
+bad_modes=$(find "$T/out-umask002" ! -type l -perm /022 -printf '%m %p\n')
+[[ -z "$bad_modes" ]] || fail "fetch-omarchy-src left writable paths under umask 0002: $bad_modes"
+pass "fetch-omarchy-src strips group/world write bits under umask 0002"
+
 grep -q -- 'helpers/fetch-omarchy-src "$src_dir" "${pkg_list\[@\]}"' "$ROOT/.github/workflows/release-rc.yml" \
   || fail "release-rc.yml does not invoke helpers/fetch-omarchy-src"
 grep -q -- '--omarchy-src "$src_dir"' "$ROOT/.github/workflows/release-rc.yml" \
