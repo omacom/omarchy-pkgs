@@ -19,3 +19,7 @@ Touch Bar `brightness` attributes under `ProtectKernelTunables=true`.
 
 Packaged for `aarch64` only; x86_64 T2 Macs use the kernel's built-in Touch Bar
 driver (`migrations/1785944594.sh` in `omacom/omarchy` removes `tiny-dfr` on T2).
+
+On a running Touch Bar Mac, reboot after a fresh install so
+`99-touchbar-seat.rules` isolates the Touch Bar DRM device before the
+compositor opens it and udev starts `tiny-dfr.service`.
