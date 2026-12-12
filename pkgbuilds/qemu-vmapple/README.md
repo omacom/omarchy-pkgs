@@ -8,4 +8,4 @@ Every source is pinned to a commit, including the three meson wraps configure re
 
 The recipe is not synced (`"sync": false`). It builds four repositories that move together, steelbrain's QEMU fork, reims-vgpu and metal2vulkan, and omvm's patches for all three, so no single upstream watch can move it: a new QEMU, reims-vgpu or metal2vulkan commit is only usable once omvm's patches are rebased onto it. Each update is a reviewed pin.
 
-`_omvm_pins` records the `pkgver-pkgrel` each `_omvm_commit` was built at. When `_omvm_commit` moves, bump `pkgrel` and add the pair; `test.sh` checks it.
+`_omvm_pins` records the `pkgver-pkgrel` each `_omvm_commit` was built at. When `_omvm_commit` moves, bump `pkgrel` and add the pair.
