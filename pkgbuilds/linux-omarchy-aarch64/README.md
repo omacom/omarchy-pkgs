@@ -884,3 +884,14 @@ TMP client came up next to the other six SAM clients, and the nine
 channels read 28.3–37.4 °C after boot and 28.7–36.3 °C after one s2idle
 cycle, with no SAM errors in the kernel log. A full kernel package build
 remains untested, and the 15-inch has not booted the change.
+
+### Repeated USB4 connects on Snapdragon X2 (`3093`)
+
+On the Surface Pro 12th Edition LCD, GLINK reported the same USB4
+connection twice about 905 ms apart. Sending both commands to the
+router restarted training while Linux was discovering the Satechi
+Thunderbolt 4 Slim Hub. The Qualcomm host driver now skips the repeat
+only if the previous command succeeded and lane 0 is still active.
+A different command, an inactive lane or a failed status read still
+allows a new attempt. On a test kernel with this and other USB4 changes,
+both ports reached 40 Gb/s with one acknowledgement per insertion.
