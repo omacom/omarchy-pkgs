@@ -10,6 +10,8 @@ The `pkgrel` counts N1x revisions of this package and starts again at 1 when the
 
 `7.3.8-8` carries the WCN7850 Wi-Fi 7 multi-link fixes (`3075`–`3087`). The patches are local backports of Linux submission drafts. Check for upstream equivalents when updating the kernel.
 
+`7.3.8-13` builds in the Android binder driver (`CONFIG_ANDROID_BINDER_IPC`), which Waydroid needs to run Android apps. `linux-omarchy` has binder on x86_64 through the Rust driver; this configuration has Rust off, so it takes the C driver, which needs nothing else turned on.
+
 ## GB10 desktops
 
 `1099` leaves the firmware DVFSRC flag unchanged on the NVIDIA DGX Spark.
