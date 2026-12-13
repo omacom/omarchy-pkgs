@@ -1,7 +1,8 @@
 # HP EliteBook X G2i audio
 
-Speakers and microphone for the HP EliteBook X G2i (Panther Lake): RT712 SDCA
-codec plus four TAS2783 smart amps over SoundWire.
+Speakers and microphone for the HP EliteBook X G2i and X Flip G2i (Panther
+Lake, board 8E86): RT712 SDCA codec plus four TAS2783 smart amps over
+SoundWire.
 
 **Without this package and the kernel it depends on, the machine has no Speaker
 device at all** — not quiet, absent. `pactl list cards` shows the card stuck on
@@ -15,19 +16,21 @@ Omarchy default kernel:
 
 | Patch | What it does |
 |---|---|
-| `0520-asoc-ptl-match-hp-elitebook-x-g2i` | Adds the match-table entry for the board's RT712 (link 3) + quad TAS2783A (link 2). Without it SOF falls back to a barebones machine driver and never instantiates the amps. The array lists the amps L,R,L,R by physical side, which is load-bearing for stereo. |
-| `0523-soundwire-stream-second-dai-ports` | Stops a second DAI joining a stream from overwriting the first DAI's port config. Not board-specific. |
-| `0524-sof-sdw-four-amp-two-pdis` | Gives the amp dai_link two CPU pins, which selects the `sdca-2amp` topology. |
-| `0525-tas2783-one-channel-per-amp` | `.set_tdm_slot` on tas2783, driven from the `tas2783-N` prefix by `asoc_sdw_ti_spk_rtd_init()`. |
+| `0532-asoc-ptl-match-hp-elitebook-x-g2i` | Adds the match-table entry for the board's RT712 (link 3) + quad TAS2783A (link 2). Without it SOF falls back to a barebones machine driver and never instantiates the amps. The array lists the amps L,R,L,R by physical side, which is load-bearing for stereo. |
+| `0533-soundwire-stream-second-dai-ports` | Stops a second DAI joining a stream from overwriting the first DAI's port config. Not board-specific. |
+| `0536-sof-sdw-four-amp-two-pdis` | Gives the amp dai_link two CPU pins, which selects the `sdca-2amp` topology. |
+| `0540-tas2783-firmware-described-whole-port` | Keeps the whole two-channel port on an amp the BIOS describes (BIOS 01.02.02). Each amp then takes its own side, as its firmware image selects. |
 
-The card reports `spk:tas2783` (the TAS2783A component name) from 7.2 on; no
-patch is needed for that any more. The remaining tas2783 patches in
-`linux-omarchy` (`0521`, `0522`, `0526`-`0528`) cover resume and the factory
-calibration and are described in their own headers.
+On a BIOS that does not describe the amps (01.01.18), the driver gives each amp
+one channel itself; that is upstream since 7.3 (`173cb3147ba2`). The card
+reports `spk:tas2783` (the TAS2783A component name) from 7.2 on. The remaining
+tas2783 patches in `linux-omarchy` (`0534`, `0535`, `0537`-`0539`, `0541`)
+cover resume, the factory calibration and the volume controls, and are
+described in their own headers.
 
-The last three are what make the machine stereo. Without them all four
-amplifiers receive the same channel and the speakers play mono-left — a state
-in which every check short of listening reports a healthy stereo card.
+The patches in the table are what make the machine stereo. Without them all
+four amplifiers receive the same channel and the speakers play mono-left — a
+state in which every check short of listening reports a healthy stereo card.
 
 Neither belongs in DKMS. A DKMS module that rebuilds `snd-soc-acpi-intel-match`
 has to carry a frozen copy of every Intel platform's match table, which silently
@@ -40,8 +43,21 @@ ASoC changes a struct — with no speakers and no warning as the failure mode.
 
 `sof-soundwire/HiFi.conf` includes `/sof-soundwire/${SpeakerCodecFile}.conf`
 with no whitelist. With the kernel reporting `spk:tas2783`, stock
-`alsa-ucm-conf` resolves that to `tas2783` and picks up the file this package
-ships. Nothing `alsa-ucm-conf` owns is modified or overwritten.
+`alsa-ucm-conf` resolves that to `tas2783.conf`. Release 1.2.16.1 does not have
+that file, and the whole card then fails to load: no speakers, no headphones,
+no microphone. Later releases will have it, so this package cannot own that
+path.
+
+The package ships the Speaker device as
+`sof-soundwire/tas2783-hp-elitebook-x-g2i.conf` and a card override that points
+`SpeakerCodecFile` at it. UCM reads `conf.d/sof-soundwire/<card long name>.conf`
+before the driver-wide file, so the override is installed under both card names
+of board 8E86:
+
+- `HP-HPEliteBookXG2i14inchNotebookNextGenAIPC-SBKPFV3-8E86` (X G2i)
+- `HP-HPEliteBookXFlipG2i14inchNotebookNextGenAIPC-SBKPFV3-8E86` (X Flip G2i)
+
+Nothing `alsa-ucm-conf` owns is modified or overwritten.
 
 The device also pins the four per-amp digital trims to −12 dB. They default to
 hardware maximum and are not reachable from PipeWire's volume control, which
@@ -97,19 +113,20 @@ retires a layer when it lands:
 
 | Piece | Real home | Status |
 |---|---|---|
-| Match-table entry | Linux, `soc-acpi-intel-ptl-match.c` | not submitted |
+| Match-table entry | Linux, `soc-acpi-intel-ptl-match.c` | ported to the sound tree, not posted |
 | TAS2783A component name | Linux, `sound/soc/sdw_utils/soc_sdw_utils.c` | merged, `79bec4638` |
-| Second-DAI port overwrite | Linux, `drivers/soundwire/stream.c` | not submitted; a general bug |
-| Two-PDI amp split | Linux, `sof_sdw.c` + `soc_sdw_ti_amp.c` | not submitted |
-| Firmware naming | `linux-firmware` / `tas2783-sdw.c` | partly merged, `e26bb459d` |
-| Speaker device definition | `alsa-ucm-conf` | not submitted |
+| Second-DAI port overwrite | Linux, `drivers/soundwire/stream.c` | ported, not posted; a general bug |
+| Two-PDI amp split | Linux, `sof_sdw.c` | ported, not posted |
+| Whole port for a described amp | Linux, `tas2783-sdw.c` | upstream in another form for 7.4 (`5310547c148b`, `29993a4d8c8d`) |
+| Firmware naming | `linux-firmware` / `tas2783-sdw.c` | reworked in the sound tree for 7.5 (`9d28c97118`) |
+| Speaker device definition | `alsa-ucm-conf` | generic `tas2783.conf` merged (`182d0122`), not in a release |
 
 ## Scope
 
 This package carries **enablement only** — it makes the hardware work, and
 contains no vendor-derived tuning data. The perceptual voicing (HP's factory
 DTS:X Ultra curve) ships separately as an Omarchy audio tuning, matched on the
-DMI SKU, and is an independent decision.
+board, and is an independent decision.
 
 ## Verifying
 
