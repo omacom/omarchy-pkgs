@@ -114,6 +114,7 @@ def build_test_list():
         ("openrazer-lockstep", ["./tests/openrazer-lockstep.sh"], {}),
         ("xpadneo-lockstep", ["./tests/xpadneo-lockstep.sh"], {}),
         ("v4l2loopback-lockstep", ["./tests/v4l2loopback-lockstep.sh"], {}),
+        ("evdi-lockstep", ["./tests/evdi-lockstep.sh"], {}),
         ("release-owners --self-test", ["bin/release-owners", "--self-test"], {}),
         ("1password-polkit-owners", ["./tests/1password-polkit-owners.sh"], {}),
         ("omarchy-pkgs self-test", ["./bin/omarchy-pkgs", "self-test"], {}),
