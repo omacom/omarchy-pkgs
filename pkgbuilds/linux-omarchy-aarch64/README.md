@@ -10,7 +10,7 @@ The `pkgrel` counts N1x revisions of this package and starts again at 1 when the
 
 `7.3.8-8` carries the WCN7850 Wi-Fi 7 multi-link fixes (`3075`–`3087`). The patches are local backports of Linux submission drafts. Check for upstream equivalents when updating the kernel.
 
-`7.3.8-13` builds in the Android binder driver (`CONFIG_ANDROID_BINDER_IPC`), which Waydroid needs to run Android apps. `linux-omarchy` has binder on x86_64 through the Rust driver; this configuration has Rust off, so it takes the C driver, which needs nothing else turned on.
+`7.3.8-13` builds in the Android binder driver and binderfs (`CONFIG_ANDROID_BINDER_IPC`, `CONFIG_ANDROID_BINDERFS`), which Waydroid needs to run Android apps. `linux-omarchy` has binder on x86_64 through the Rust driver, which brings its own binderfs; this configuration has Rust off, so it takes the C driver, and binderfs is turned on beside it because `ANDROID_BINDER_DEVICES` stays empty and Waydroid allocates its devices from binderfs.
 
 ## GB10 desktops
 
@@ -648,7 +648,7 @@ They're built from the driver and patches `nvidia-open-dkms` ships: `_nvidiaver`
 
 ## Config
 
-`config.aarch64` started from NVIDIA's `arm64-nvidia` annotations for the 1021.21 tree, went through `olddefconfig` on 7.2.5, and then had `linux-omarchy`'s behavioral choices applied (preemption, LSM list, zswap and zram defaults, THP, built-in Btrfs, schedutil, I/O schedulers, binder off, no Canonical trusted keys). It sets `linux-omarchy`'s BORE scheduler options too: `SCHED_BORE=y`, `MIN_BASE_SLICE_NS=2000000` and `MQ_IOSCHED_ADIOS=m`.
+`config.aarch64` started from NVIDIA's `arm64-nvidia` annotations for the 1021.21 tree, went through `olddefconfig` on 7.2.5, and then had `linux-omarchy`'s behavioral choices applied (preemption, LSM list, zswap and zram defaults, THP, built-in Btrfs, schedutil, I/O schedulers, no Canonical trusted keys). It sets `linux-omarchy`'s BORE scheduler options too: `SCHED_BORE=y`, `MIN_BASE_SLICE_NS=2000000` and `MQ_IOSCHED_ADIOS=m`.
 
 On 7.2.8 it went through `olddefconfig` again and took the architecture-independent changes `linux-omarchy` made since 7.2.5-6: `RESET_ATTACK_MITIGATION` and `SWIOTLB_DYNAMIC` off, `IMA_WRITE_POLICY` and `IMA_READ_POLICY` on. New symbols kept their defaults (`ACPI_BATTERY_HOOKS=y`; the new hwmon, haptics and camera drivers stay off). `ARCH_MMAP_RND_BITS` stays at the arm64 maximum of 33: `linux-omarchy` moved x86's value to that architecture's default, which says nothing about arm64.
 
