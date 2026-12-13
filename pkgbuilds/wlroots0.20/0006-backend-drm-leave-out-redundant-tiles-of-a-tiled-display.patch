@@ -1,0 +1,316 @@
+backend/drm: leave out redundant tiles of a tiled display
+
+Read the connectors' TILE property and leave out a connector whose tile
+group has another connector offering the whole display. While the session
+is active, also turn off the CRTC the kernel has such a connector on, which
+the console or another DRM master may have lit, as a tile left lit next to
+the whole display can make the display drop its link.
+
+A tile's redundancy depends on the rest of its group, so connections are
+applied once every connector is read, after turning off redundant tiles,
+and a hotplug event for one connector rescans them all when a connector is
+tiled. Turning off a CRTC for a connector that never had an output no
+longer derives a CVT mode from its zero size, whose refresh rate was NaN.
+
+diff --git a/backend/drm/drm.c b/backend/drm/drm.c
+index ff23e90e..41965c2a 100644
+--- a/backend/drm/drm.c
++++ b/backend/drm/drm.c
+@@ -693,7 +693,8 @@ static void drm_connector_state_init(struct wlr_drm_connector_state *state,
+ 	if (mode) {
+ 		struct wlr_drm_mode *drm_mode = wl_container_of(mode, drm_mode, wlr_mode);
+ 		state->mode = drm_mode->drm_mode;
+-	} else {
++	} else if (width > 0 && height > 0) {
++		// Not for an output never set up, such as a redundant tile turned off
+ 		generate_cvt_mode(&state->mode, width, height, (float)refresh / 1000);
+ 		state->mode.type = DRM_MODE_TYPE_USERDEF;
+ 	}
+@@ -1853,11 +1854,116 @@ static bool connect_drm_connector(struct wlr_drm_connector *wlr_conn,
+ 
+ static void disconnect_drm_connector(struct wlr_drm_connector *conn);
+ 
++/*
++ * A tiled display has a connector per tile. When one of them also offers a
++ * mode for the whole display, the display is shown whole through that one and
++ * the others are redundant: they get no output, and their CRTCs are turned
++ * off, as a tile driven next to the whole display can make the display drop
++ * its link.
++ */
++static void update_connector_tile(struct wlr_drm_connector *conn,
++		const drmModeConnector *drm_conn) {
++	conn->tile_group = 0;
++	conn->tile_full_mode = false;
++	if (drm_conn->connection != DRM_MODE_CONNECTED || conn->props.tile == 0) {
++		return;
++	}
++
++	// Without a tile, the property holds no blob
++	size_t len = 0;
++	char *blob = get_drm_prop_blob(conn->backend->fd, conn->id, conn->props.tile, &len);
++	if (blob == NULL) {
++		return;
++	}
++	char tile[64];
++	snprintf(tile, sizeof(tile), "%.*s", (int)len, blob);
++	free(blob);
++
++	uint32_t group;
++	int single_monitor, h_tiles, v_tiles, h_loc, v_loc, h_size, v_size;
++	if (sscanf(tile, "%"SCNu32":%d:%d:%d:%d:%d:%d:%d", &group, &single_monitor,
++			&h_tiles, &v_tiles, &h_loc, &v_loc, &h_size, &v_size) != 8) {
++		wlr_drm_conn_log(conn, WLR_ERROR, "Invalid TILE property: %s", tile);
++		return;
++	}
++
++	conn->tile_group = group;
++	for (int i = 0; i < drm_conn->count_modes; i++) {
++		// Left out of the output's modes
++		if (drm_conn->modes[i].flags & DRM_MODE_FLAG_INTERLACE) {
++			continue;
++		}
++		if (drm_conn->modes[i].hdisplay >= h_tiles * h_size &&
++				drm_conn->modes[i].vdisplay >= v_tiles * v_size) {
++			conn->tile_full_mode = true;
++			break;
++		}
++	}
++}
++
++static struct wlr_drm_connector *tile_group_full_connector(
++		struct wlr_drm_backend *drm, uint32_t group) {
++	struct wlr_drm_connector *conn;
++	wl_list_for_each(conn, &drm->connectors, link) {
++		if (conn->connection == DRM_MODE_CONNECTED &&
++				conn->tile_group == group && conn->tile_full_mode) {
++			return conn;
++		}
++	}
++	return NULL;
++}
++
++/*
++ * The console or another DRM master may have lit a redundant tile, also
++ * while the session was inactive, which conn->crtc doesn't follow: turn off
++ * the CRTC the kernel has it on.
++ */
++static void turn_off_redundant_tile(struct wlr_drm_connector *conn,
++		const drmModeConnector *drm_conn) {
++	struct wlr_drm_crtc *crtc = connector_get_current_crtc(conn, drm_conn);
++	if (crtc == NULL) {
++		conn->crtc = NULL;
++		return;
++	}
++
++	// A connector without an output may still name the CRTC from before, and
++	// one with an output keeps it
++	struct wlr_drm_connector *other;
++	wl_list_for_each(other, &conn->backend->connectors, link) {
++		if (other == conn || other->crtc != crtc) {
++			continue;
++		}
++		if (other->status == DRM_MODE_CONNECTED) {
++			return;
++		}
++		other->crtc = NULL;
++	}
++
++	conn->crtc = crtc;
++	dealloc_crtc(conn);
++}
++
++static bool has_tiled_connector(struct wlr_drm_backend *drm) {
++	struct wlr_drm_connector *conn;
++	wl_list_for_each(conn, &drm->connectors, link) {
++		if (conn->tile_group != 0) {
++			return true;
++		}
++	}
++	return false;
++}
++
+ void scan_drm_connectors(struct wlr_drm_backend *drm,
+ 		struct wlr_device_hotplug_event *event) {
+-	if (event != NULL && event->connector_id != 0) {
++	// The connectors of a tiled display depend on each other: rescan them all
++	uint32_t only_conn_id = 0;
++	if (event != NULL && event->connector_id != 0 && !has_tiled_connector(drm)) {
++		only_conn_id = event->connector_id;
++	}
++
++	if (only_conn_id != 0) {
+ 		wlr_log(WLR_INFO, "Scanning DRM connector %"PRIu32" on %s",
+-			event->connector_id, drm->name);
++			only_conn_id, drm->name);
+ 	} else {
+ 		wlr_log(WLR_INFO, "Scanning DRM connectors on %s", drm->name);
+ 	}
+@@ -1875,6 +1981,11 @@ void scan_drm_connectors(struct wlr_drm_backend *drm,
+ 	memset(seen, false, sizeof(seen));
+ 	size_t new_outputs_len = 0;
+ 	struct wlr_drm_connector *new_outputs[res->count_connectors + 1];
++	size_t scanned_len = 0;
++	struct {
++		struct wlr_drm_connector *conn;
++		drmModeConnector *drm_conn;
++	} scanned[res->count_connectors + 1];
+ 
+ 	for (int i = 0; i < res->count_connectors; ++i) {
+ 		uint32_t conn_id = res->connectors[i];
+@@ -1895,8 +2006,7 @@ void scan_drm_connectors(struct wlr_drm_backend *drm,
+ 
+ 		// If the hotplug event contains a connector ID, ignore any other
+ 		// connector.
+-		if (event != NULL && event->connector_id != 0 &&
+-				event->connector_id != conn_id) {
++		if (only_conn_id != 0 && only_conn_id != conn_id) {
+ 			if (wlr_conn != NULL) {
+ 				seen[index] = true;
+ 			}
+@@ -1919,6 +2029,16 @@ void scan_drm_connectors(struct wlr_drm_backend *drm,
+ 			seen[index] = true;
+ 		}
+ 
++		wlr_conn->connection = drm_conn->connection;
++		update_connector_tile(wlr_conn, drm_conn);
++		// A tile the decision above didn't know of
++		if (only_conn_id != 0 && wlr_conn->tile_group != 0) {
++			drmModeFreeConnector(drm_conn);
++			drmModeFreeResources(res);
++			scan_drm_connectors(drm, NULL);
++			return;
++		}
++
+ 		// This can only happen *after* hotplug, since we haven't read the
+ 		// connector properties yet
+ 		if (wlr_conn->props.link_status != 0) {
+@@ -1937,21 +2057,8 @@ void scan_drm_connectors(struct wlr_drm_backend *drm,
+ 			}
+ 		}
+ 
+-		if (wlr_conn->status == DRM_MODE_DISCONNECTED &&
+-				drm_conn->connection == DRM_MODE_CONNECTED) {
+-			wlr_log(WLR_INFO, "'%s' connected", wlr_conn->name);
+-			if (!connect_drm_connector(wlr_conn, drm_conn)) {
+-				wlr_drm_conn_log(wlr_conn, WLR_ERROR, "Failed to connect DRM connector");
+-				continue;
+-			}
+-			new_outputs[new_outputs_len++] = wlr_conn;
+-		} else if (wlr_conn->status == DRM_MODE_CONNECTED &&
+-				drm_conn->connection != DRM_MODE_CONNECTED) {
+-			wlr_log(WLR_INFO, "'%s' disconnected", wlr_conn->name);
+-			disconnect_drm_connector(wlr_conn);
+-		}
+-
+-		drmModeFreeConnector(drm_conn);
++		scanned[scanned_len].conn = wlr_conn;
++		scanned[scanned_len++].drm_conn = drm_conn;
+ 	}
+ 
+ 	drmModeFreeResources(res);
+@@ -1970,6 +2077,53 @@ void scan_drm_connectors(struct wlr_drm_backend *drm,
+ 		destroy_drm_connector(conn);
+ 	}
+ 
++	// Only once every connector is known: a tile's redundancy depends on the
++	// others of its group
++	for (size_t i = 0; i < scanned_len; ++i) {
++		struct wlr_drm_connector *wlr_conn = scanned[i].conn;
++		drmModeConnector *drm_conn = scanned[i].drm_conn;
++
++		struct wlr_drm_connector *full = NULL;
++		if (wlr_conn->connection == DRM_MODE_CONNECTED && wlr_conn->tile_group != 0) {
++			full = tile_group_full_connector(drm, wlr_conn->tile_group);
++		}
++		bool redundant = full != NULL && full != wlr_conn;
++		if (redundant && !wlr_conn->tile_redundant) {
++			wlr_log(WLR_INFO, "'%s' is a tile of the display '%s' shows whole",
++				wlr_conn->name, full->name);
++		}
++		wlr_conn->tile_redundant = redundant;
++
++		if (wlr_conn->status == DRM_MODE_CONNECTED &&
++				(wlr_conn->connection != DRM_MODE_CONNECTED || redundant)) {
++			wlr_log(WLR_INFO, "'%s' disconnected", wlr_conn->name);
++			disconnect_drm_connector(wlr_conn);
++		}
++
++		if (redundant && drm->session->active) {
++			turn_off_redundant_tile(wlr_conn, drm_conn);
++		}
++	}
++
++	// Connecting reads the CRTC a connector has, so only after the above
++	for (size_t i = 0; i < scanned_len; ++i) {
++		struct wlr_drm_connector *wlr_conn = scanned[i].conn;
++		drmModeConnector *drm_conn = scanned[i].drm_conn;
++
++		if (wlr_conn->status == DRM_MODE_DISCONNECTED &&
++				wlr_conn->connection == DRM_MODE_CONNECTED &&
++				!wlr_conn->tile_redundant) {
++			wlr_log(WLR_INFO, "'%s' connected", wlr_conn->name);
++			if (connect_drm_connector(wlr_conn, drm_conn)) {
++				new_outputs[new_outputs_len++] = wlr_conn;
++			} else {
++				wlr_drm_conn_log(wlr_conn, WLR_ERROR, "Failed to connect DRM connector");
++			}
++		}
++
++		drmModeFreeConnector(drm_conn);
++	}
++
+ 	for (size_t i = 0; i < new_outputs_len; ++i) {
+ 		struct wlr_drm_connector *conn = new_outputs[i];
+ 
+diff --git a/backend/drm/properties.c b/backend/drm/properties.c
+index 31402395..875f9fb4 100644
+--- a/backend/drm/properties.c
++++ b/backend/drm/properties.c
+@@ -27,6 +27,7 @@ static const struct prop_info connector_info[] = {
+ 	{ "EDID", INDEX(edid) },
+ 	{ "HDR_OUTPUT_METADATA", INDEX(hdr_output_metadata) },
+ 	{ "PATH", INDEX(path) },
++	{ "TILE", INDEX(tile) },
+ 	{ "content type", INDEX(content_type) },
+ 	{ "link-status", INDEX(link_status) },
+ 	{ "max bpc", INDEX(max_bpc) },
+diff --git a/include/backend/drm/drm.h b/include/backend/drm/drm.h
+index 602f4c9b..806744b9 100644
+--- a/include/backend/drm/drm.h
++++ b/include/backend/drm/drm.h
+@@ -200,6 +200,9 @@ struct wlr_drm_connector {
+ 	struct wlr_drm_backend *backend;
+ 	char name[24];
+ 	drmModeConnection status;
++	// As the kernel reported it in the last scan; status stays disconnected
++	// for a redundant tile
++	drmModeConnection connection;
+ 	uint32_t id;
+ 	uint64_t max_bpc_bounds[2];
+ 	struct wlr_drm_lease *lease;
+@@ -209,6 +212,13 @@ struct wlr_drm_connector {
+ 
+ 	struct wlr_drm_connector_props props;
+ 
++	// The tile group of a tiled display's connector, 0 for any other, and
++	// whether one of its modes covers the whole display
++	uint32_t tile_group;
++	bool tile_full_mode;
++	// Another connector of the tile group shows the whole display
++	bool tile_redundant;
++
+ 	bool cursor_enabled;
+ 	int cursor_x, cursor_y;
+ 	int cursor_width, cursor_height;
+diff --git a/include/backend/drm/properties.h b/include/backend/drm/properties.h
+index c02d655b..c07d3268 100644
+--- a/include/backend/drm/properties.h
++++ b/include/backend/drm/properties.h
+@@ -22,6 +22,7 @@ struct wlr_drm_connector_props {
+ 	uint32_t panel_orientation; // not guaranteed to exist
+ 	uint32_t content_type; // not guaranteed to exist
+ 	uint32_t max_bpc; // not guaranteed to exist
++	uint32_t tile; // not guaranteed to exist
+ 
+ 	// atomic-modesetting only
+ 

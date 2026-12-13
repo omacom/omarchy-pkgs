@@ -22,20 +22,29 @@ touched and the script fails.
 `/run/.system-efi` on every exit. Without it the mount stays when there is no
 firmware tarball or the extraction fails.
 
-`update-m1n1-boot-ctxr.patch` changes `update-m1n1` for M4 and later Macs. Their
-aura Mach-O Stage 1 loads `m1n1/boot-ctxr.bin` into a 16 MiB slot, not
-`m1n1/boot.bin`, so the tag's `update-m1n1` rebuilt a Stage 2 those Macs never
-boot. When `update-m1n1` picks the system ESP itself (no `TARGET`) and that ESP
-has a regular, non-link `m1n1/boot-ctxr.bin`, it writes the same image there
-too. It stages `boot-ctxr.bin.new` before `boot.bin` changes, so an image over
-16 MiB, or one it cannot stage, changes neither file and fails. Any later exit
-before `boot-ctxr.bin` is in place, such as no room for `boot.bin.old`, removes
-what it staged and unmounts the ESP. A current
-`boot-ctxr.bin` is not rewritten, and a changed one keeps the previous image as
-`boot-ctxr.bin.old`, or goes in with a warning when there is no room for that.
-A Mac without `boot-ctxr.bin`, and a run given a `TARGET`, behave as the tag does. omarchy-mac-boot's boot-ctxr hook
-runs `update-m1n1` with a staging `TARGET`, so it is unaffected and finds the
-image already in place. `test.sh` runs the patched script on a scratch ESP.
+`update-m1n1-boot-ctxr.patch` changes `update-m1n1` for execute-window Macs
+(M4, A18 Pro / MacBook Neo, M5 and later; chip IDs `0x8130..0x8fff` and
+`0x6040..0x6fff`). Their aura Mach-O Stage 1 loads `m1n1/boot-ctxr.bin` into
+a 16 MiB slot, not `m1n1/boot.bin`, so the tag's `update-m1n1` rebuilt a
+Stage 2 those Macs never boot. When `update-m1n1` picks the system ESP itself
+(no `TARGET`) and `m1n1/boot-ctxr.bin` is either an existing regular non-link
+file or absent on an execute-window Mac (detected from
+`/proc/device-tree/compatible`) with `aura` (`##aura_ver##` in `$M1N1`) and a
+CTXR-capable U-Boot (`aurora,ctxr-exec-window` in `$U_BOOT`), it writes the
+same image there too — keeping existing Mach-O installs current and proactively
+seeding `boot-ctxr.bin` on raw-Stage-1 installs before they upgrade to Mach-O
+Stage 1. It stages
+`boot-ctxr.bin.new` before `boot.bin` changes, so an image over 16 MiB, or one
+it cannot stage, changes neither file and fails. Any later exit before
+`boot-ctxr.bin` is in place, such as no room for `boot.bin.old`, removes what
+it staged and unmounts the ESP. A current `boot-ctxr.bin` is not rewritten, an
+initial seed does not try to back up a missing file, and a changed existing
+one keeps the previous image as `boot-ctxr.bin.old` (or goes in with a warning
+when there is no room for that). A link is never followed or replaced. An
+earlier Mac without `boot-ctxr.bin`, and a run given a `TARGET`, behave as the
+tag does. omarchy-mac-boot's boot-ctxr hook runs `update-m1n1` with a staging
+`TARGET`, so it is unaffected and finds the image already in place. `test.sh`
+runs the patched script on a scratch ESP.
 
 `96-aurora-grub-mkconfig.hook` regenerates `/boot/grub/grub.cfg` after a kernel
 is installed, upgraded or removed (`usr/lib/modules/*/vmlinuz` or
