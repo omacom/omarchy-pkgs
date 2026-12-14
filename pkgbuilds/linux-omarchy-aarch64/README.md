@@ -884,3 +884,26 @@ TMP client came up next to the other six SAM clients, and the nine
 channels read 28.3–37.4 °C after boot and 28.7–36.3 °C after one s2idle
 cycle, with no SAM errors in the kernel log. A full kernel package build
 remains untested, and the 15-inch has not booted the change.
+
+### Repeated USB4 connects on Snapdragon X2 (`3093`)
+
+On the Surface Pro 12th Edition LCD, GLINK reported the same USB4
+connection twice about 905 ms apart. Sending both commands to the
+router restarted training while Linux was discovering the Satechi
+Thunderbolt 4 Slim Hub. The Qualcomm host driver now skips the repeat
+only if the previous command succeeded and lane 0 is still active.
+A different command, an inactive lane or a failed status read still
+allows a new attempt. On a test kernel with this and other USB4 changes,
+both ports reached 40 Gb/s with one acknowledgement per insertion.
+
+### PCIe discovery behind a Surface Pro USB4 dock (`3094`)
+
+With an OWC Thunderbolt 10G adapter already plugged into a Satechi
+Thunderbolt 4 Slim Hub, the Surface Pro 12th Edition LCD found the
+adapter's Intel switch but missed its AQC113 Ethernet controller on the
+first scan. The Qualcomm USB4 root complex driver now waits for the
+internal link before scanning the child bus. The wait is limited to
+the non-hotplug port at device 0, function 0 on the observed JHL9480
+switch behind a Goshen Ridge dock on this Surface family. Enumeration
+continues on timeout. The match uses the bridge topology, so other
+adapters with the same switches can also incur the wait.
