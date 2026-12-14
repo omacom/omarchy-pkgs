@@ -192,6 +192,7 @@ Two differences from Arch Linux ARM's kernel matter on these laptops. Omarchy's 
 - `2121`-`2156` are the Surface Pro 11's own patches: the platform support and Denali device tree, the Surface Aggregator keyboard cover (tablet-mode resync, LE out-of-band pairing), CAMSS C-PHY, the OV13858 and VD55G0 sensors, and the fixes listed below. `2155` and `2156` are follow-ups to other authors' patches, `2148` and `2145`, kept separate so those stay as their authors wrote them. `2140` registers the keyboard cover's Bluetooth out-of-band pairing channel (KIP HID instance 9, `045E:0C8F`), which `surface-pro-11-flex-autopair` uses to pair the Flex Keyboard over the wire. `prepare()` checks that it lands in `ssam_node_group_sp11`: on 7.3.6 the earlier version applied at an offset into the Surface Pro 9 5G's group, after stable's Surface Pro 11 fixes (e21ef74d28e2, f599eae255a2) removed its context.
 - `2161`-`2166` add the camera nodes, the IMX681 driver and the IR illuminator. `2166` exposes the IMX681 analogue gain as a linear value, so stock libcamera drives the front camera without a sensor helper. `2167`-`2169` light the camera privacy LED (TLMM gpio225) while the front, rear or IR camera streams: the device tree describes the LED and points the three sensors at it, and the VD55G0 driver registers as a sensor subdevice so the V4L2 core finds it, powering the sensor off only once if its probe is deferred until the LED driver loads.
 - `2170`-`2179` let the X1 reach its deepest system sleep. They come from `sp11/n1x-7.2.8-sleep` in the same repository, on top of `2169`. `2170`-`2174` are Akhil P Oommen's "drm/msm: Attach a driver to the GMU" series (RFT, `2174` ported to 7.2.8) and `2178` fixes for it: without a GMU driver gcc never gets its `sync_state()`, so genpd keeps every power domain that was on at boot powered and CX never collapses. `2176` sends the ADSP the Modern Standby message Windows sends, which stops it waking about 45 times a second while suspended, and `2179` drops an unused include and says why that send has to block. The series' backports of mainline 7.3 commits, the geni UART force suspend (`2175`) and root-port D3 on Qualcomm PCIe controllers (`2177`), are in 7.3 itself.
+- `2194` restores scrolling and palm rejection when the attached Surface Pro Flex Keyboard falls back to mouse mode during use. Only the Microsoft `045e:0c8d` Win 8 touchpad on `BUS_HOST` triggers recovery. Bluetooth and the separate resume hook are unchanged. Drop this patch once the kernel includes the [linux-input submission](https://lore.kernel.org/linux-input/20261212170009.60716-1-turbine.bmw@gmail.com/) or an equivalent fix.
 
 Most of them touch only Surface or Denali code. These also run on other machines:
 
@@ -462,6 +463,8 @@ Both OmniBook 3 trees build with `W=1` and no warnings, and `CHECK_DTBS=y` gives
 `3061` extends `asus-glymur-ec` (and its binding) with `"asus,zenbook-14-ux3480qa-ec"`. The UX3480QA's embedded controller sits at `0x76` / `0x5b` on `i2c5` (paired with `linux-omarchy-dtbs`'s `0130`) and speaks the same full-version (`0x0f`, EC 3.0.4), `0x5b` unlock, SCI event (`0x05`), and RAM read (`0x52`, CPU fan at `0x0602`) protocol as Glymur, but its DSDT (`BIOS UX3480QA.304`, `PEP0._DSM`) enters/exits Modern Standby by writing `0x01`/`0x00` to EC RAM `0x061d` via command `0x54` alongside `0x01`/`0x00` to command `0x23`. Live I2C isolation tests on the UX3480QA confirmed that `0x061d = 0x01` is what switches the side power indicator LED into slow-blink during deep sleep (and turns off the keyboard backlight). The patch also disables/enables the EC IRQ across suspend/resume, drains queued SCI events on probe/resume, handles `0xe5` quietly, and limits hwmon to `fan1_input` since `fan2` and `0xc6` temp registers read 0 on this firmware. Tested bare-metal on UX3480QA (`7.3.6-29-omarchy`, EC 3.0.4) with the patched module built out-of-tree and bound to `0x76` on `i2c-4`.
 
 `3069` adds optional `SECC` (`0x50`) active fan cooling device support (`asus-ec-fan`, states `0..100`%) to `asus-glymur-ec` (and `#cooling-cells = <2>` to its binding) for `asus,zenbook-14-ux3480qa-ec`, paired with `linux-omarchy-dtbs`'s `0137`. On UX3480QA EC firmware 3.0.4 (BIOS 303 and 304), the fan stays at 0 RPM under Linux load and sustained all-core workloads hit the hardware thermal power-off cutoff in 62–85 s; `SECC(0x1b, duty)` + `SECC(0x16, 0x01)` drives the fan linearly (`16%` = 1140 RPM through `100%` = 5520 RPM) and `SECC(0x16, 0x00)` restores EC automatic mode (`0 RPM`) on state 0, suspend, shutdown, and module unload. Live-tested on UX3480QA (`BIOS 304`, `7.3.6-43-omarchy`): 90 s 8-core 2.96 GHz load ramped `0% → 20% → 32% → 45%` (3060 RPM, 68–69 °C CPU, zero throttling) and returned to `0 RPM` within 12 s on idle; `gpuss-0-thermal` verified via `emul_temp`; module unload and deep suspend/resume while spinning cleanly stopped the fan.
+
+`3091` adds battery RSOC synchronization and DSDT `I2C6.EAPQ` SCI event classification to `asus-glymur-ec`. On `asus,zenbook-14-ux3480qa` (`rsoc_ram_addr = 0x064e`, gated on both the EC variant and `of_machine_is_compatible("asus,zenbook-14-ux3480qa")` so Glymur and Vivobook S5x08 boards receive no RSOC writes), a single work item reads the system battery percentage via `power_supply_for_each_psy()` (filtering out `POWER_SUPPLY_SCOPE_DEVICE` peripherals and absent batteries) and writes it to EC RAM `0x064e` via `WECM` (`0x54`) on probe, `PSY_EVENT_PROP_CHANGED` capacity updates, SCI `0xe5`, EC reset (`0x3d`), and successful resume, with clean IRQ/notifier/work quiescing on remove, suspend, and shutdown. It also drains up to 16 queued events per IRQ in `asus_ec_irq()` (warning if the limit is hit) and classifies the remaining DSDT SCI events (`0x18`, `0x1a`, `0x1f`, `0x30`–`0x34`, and `0x36`–`0x3c`). Live-tested on UX3480QA (`BIOS UX3480QA.304`, EC `3.0.4`, `7.3.8-8-omarchy`, `W=1` clean): after poisoning `0x064e` to `0x00`, probe synced `0x064e` to `qcom-battmgr-bat/capacity` and charging across a `+1%` step automatically updated `0x064e` via the `power_supply` notifier with zero redundant writes or kernel errors.
 
 ### Surface Laptop 8 15-inch
 
@@ -851,3 +854,56 @@ Compared wireless modules on a Surface Pro 12th Edition LCD running a 7.3.8 test
 The short comparisons did not reproduce the intermittent TX stall. An earlier combined 7.3.8 test build logged two flush timeouts with one packet pending on disconnect. The full `7.3.8-8` package still needs hardware testing.
 
 The 7.3.8 backports preserve the existing vdev restart guard in `2003` and the Surface device tree rfkill handling in `2126`. They exclude the experimental RX peer lookup, airtime aggregation and power-save changes. No network profile changes are required.
+
+### eDP PSR state machine stuck after a disable from self refresh (`3088`-`3089`)
+
+Fixes a hard reset on Qualcomm `drm/msm/dp` eDP panels with `msm.psr_enabled=1` (set by default on the Surface Pro 11) when the internal panel is disabled while it is in self refresh and then enabled again. The Surface Pro 11 OLED hits this on every Type Cover close/open with an external monitor attached, because Omarchy turns `eDP-1` off on lid close.
+
+- `3088`: `msm_edp_bridge_atomic_disable()` exits PSR with no video reaching the controller when the CRTC is disabled straight out of self refresh, so the exit never completes and `REG_PSR_CMD` keeps `PSR_EXIT` pending (`0xf0a12`). Neither the DP software reset nor runtime suspend clears it, and the next eDP link training times out on the training state bit. Writing `PSR_CMD` alone does not clear the state; clearing `PSR1_SUPPORTED` in `PSR_CONFIG` before training does, and `msm_dp_display_post_enable()` sets it again once the link is up.
+- `3089`: safety net for any eDP/DP link training failure. `msm_dp_display_atomic_enable()` returns without an error, and the first video-mode kickoff then enabled the INTF timing engine into a DP controller with its stream clocks off, which silently resets X1E80100. `dpu_encoder_phys_vid_handle_post_kickoff()` now skips `enable_timing` while `msm_dp_is_powered()` is false, so the panel stays dark instead.
+
+Drop both once upstream `drm/msm` handles a disable from self refresh and failed DP enables.
+
+### Surface Laptop 8 thermal sensors (`3090`)
+
+Register the Surface Aggregator TMP client on both sizes of the Surface
+Laptop 8. The existing `surface_temp` driver exposes channels 1–5 and
+9–12 under `surface_thermal` in hwmon. Use the channel numbers to
+distinguish the two banks because the firmware repeats labels I_RTS1
+through I_RTS4.
+
+Both sizes report mask `0x0f1f`. On each, with the stock `surface_temp`
+module loaded manually, a temporary SSAM client at `01:03:01:00:02`
+exposed all nine channels: on the 13.8-inch with `7.3.8-7-omarchy`
+(29.4–36.4 °C), and on the 15-inch with `7.3.8-8-omarchy`
+(24.6–29.5 °C, reported in pull request 5523).
+
+The patched registry module was then built out of tree and booted on the
+13.8-inch with `7.3.8-8-omarchy`. `surface_temp` loaded by itself, the
+TMP client came up next to the other six SAM clients, and the nine
+channels read 28.3–37.4 °C after boot and 28.7–36.3 °C after one s2idle
+cycle, with no SAM errors in the kernel log. A full kernel package build
+remains untested, and the 15-inch has not booted the change.
+
+### Repeated USB4 connects on Snapdragon X2 (`3093`)
+
+On the Surface Pro 12th Edition LCD, GLINK reported the same USB4
+connection twice about 905 ms apart. Sending both commands to the
+router restarted training while Linux was discovering the Satechi
+Thunderbolt 4 Slim Hub. The Qualcomm host driver now skips the repeat
+only if the previous command succeeded and lane 0 is still active.
+A different command, an inactive lane or a failed status read still
+allows a new attempt. On a test kernel with this and other USB4 changes,
+both ports reached 40 Gb/s with one acknowledgement per insertion.
+
+### PCIe discovery behind a Surface Pro USB4 dock (`3094`)
+
+With an OWC Thunderbolt 10G adapter already plugged into a Satechi
+Thunderbolt 4 Slim Hub, the Surface Pro 12th Edition LCD found the
+adapter's Intel switch but missed its AQC113 Ethernet controller on the
+first scan. The Qualcomm USB4 root complex driver now waits for the
+internal link before scanning the child bus. The wait is limited to
+the non-hotplug port at device 0, function 0 on the observed JHL9480
+switch behind a Goshen Ridge dock on this Surface family. Enumeration
+continues on timeout. The match uses the bridge topology, so other
+adapters with the same switches can also incur the wait.
