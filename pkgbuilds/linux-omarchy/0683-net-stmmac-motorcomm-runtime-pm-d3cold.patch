@@ -1,0 +1,1042 @@
+From: David Heinemeier Hansson <david@hey.com>
+Subject: [PATCH] net: stmmac: dwmac-motorcomm: add runtime PM D3cold support on link down
+
+Motorcomm YT6801 (1f0a:6801) rev 01 keeps its upstream PCIe root port active
+in D0 and D3hot, blocking Intel Arrow Lake / Meteor Lake Package C10 and
+adding ~2 W of idle power draw whenever the Ethernet interface is left UP
+with NO-CARRIER (the default NetworkManager state when unplugged).
+
+Add opt-in no-carrier runtime PM to stmmac (STMMAC_FLAG_RUNTIME_PM_NO_CARRIER)
+using a deadlock-free delayed workqueue design that drains TX/XDP queues,
+stops NAPI/DMA/phylink while the device is still RPM_ACTIVE before dropping
+stmmac_open()'s runtime PM reference, and wakes the interface synchronously
+from RTNL/ethtool/XDP/TC/hwtstamp paths (preserving hardware timestamp
+configuration) or asynchronously from runtime resume. Also fix
+stmmac_dvr_probe()/stmmac_dvr_remove() pm_runtime_enable/disable symmetry and
+probe error-path refcount leak for PCI devices where PCI core already enables
+runtime PM.
+
+In dwmac-motorcomm, implement runtime PM ops that keep YT6801's internal PHY
+alive on 3.3V_AUX across D3cold (preserving EPHY_CTRL live link status) and
+poll EPHY_CTRL[1] (EPHY_LINK_UP) every 5 seconds while runtime-suspended so
+cable plug-in automatically wakes the NIC even on laptops whose firmware does
+not route PCIe WAKE# to the host. On boards that drop 3.3V_AUX in D3cold
+(resetting EPHY_CTRL[0] to 0), the poll falls through to full resume so
+phylink can renegotiate.
+
+Verified on Slimbook Executive 14 (Core Ultra 7 255H, YT6801 rev 01):
+- Unplugged dimmed idle drops from ~5.0 W / 0% Pkg C10 to ~3.1 W (2.6 W min)
+  with 00:1c.0 + 2c:00.0 in D3cold (~99.8% residency)
+- Plugging Ethernet in while in D3cold automatically wakes within <=5 s and
+  brings up 1Gbps/Full with default power/wakeup=disabled
+- Passed ethtool, MTU, down/up, power/control=on/auto, and connected +
+  unplugged s2idle tests
+
+Signed-off-by: David Heinemeier Hansson <david@hey.com>
+---
+diff --git a/drivers/net/ethernet/stmicro/stmmac/dwmac-motorcomm.c b/drivers/net/ethernet/stmicro/stmmac/dwmac-motorcomm.c
+index 124fcd5..ad72815 100644
+--- a/drivers/net/ethernet/stmicro/stmmac/dwmac-motorcomm.c
++++ b/drivers/net/ethernet/stmicro/stmmac/dwmac-motorcomm.c
+@@ -12,8 +12,10 @@
+ #include <linux/iopoll.h>
+ #include <linux/module.h>
+ #include <linux/pci.h>
++#include <linux/pm_runtime.h>
+ #include <linux/slab.h>
+ #include <linux/stmmac.h>
++#include <linux/workqueue.h>
+ 
+ #include "dwmac4.h"
+ #include "stmmac.h"
+@@ -27,6 +29,9 @@
+ #define EPHY_CTRL				0x1004
+ /* Clearing this bit asserts resets for internal MDIO bus and PHY */
+ #define  EPHY_MDIO_PHY_RESET			BIT(0)
++#define  EPHY_LINK_UP				BIT(1)
++#define WOL_CTL					0x100c
++#define  WOL_LINKCHG_EN				BIT(0)
+ #define OOB_WOL_CTRL				0x1010
+ #define  OOB_WOL_CTRL_DIS			BIT(0)
+ #define MGMT_INT_CTRL0				0x1100
+@@ -41,9 +46,13 @@
+ #define EFUSE_OP_CTRL_1				0x1504
+ #define  EFUSE_OP_DONE				BIT(1)
+ #define  EFUSE_OP_RD_DATA			GENMASK(31, 24)
++#define LPW_CTRL				0x1188
++#define  LPW_CTRL_ASPM_LPW_EN			BIT(9)
+ #define SYS_RESET				0x152c
++#define  SYS_RESET_PRESET_EN			BIT(0)
+ #define  SYS_RESET_RESET			BIT(31)
+ #define GMAC_OFFSET				0x2000
++#define  GMAC_PMT_PWRDWN			BIT(0)
+ 
+ /* Constants */
+ #define EFUSE_READ_TIMEOUT_US			20000
+@@ -51,6 +60,8 @@
+ #define EFUSE_PATCH_MAX_NUM			39
+ #define EFUSE_ADDR_MACA0LR			0x1520
+ #define EFUSE_ADDR_MACA0HR			0x1524
++#define MOTORCOMM_WOL_POLL_INTERVAL		(5 * HZ)
++#define MOTORCOMM_WOL_POLL_MAX_ERRORS		5
+ 
+ struct motorcomm_efuse_patch {
+ 	__le16 addr;
+@@ -59,8 +70,15 @@ struct motorcomm_efuse_patch {
+ 
+ struct dwmac_motorcomm_priv {
+ 	void __iomem *base;
++	struct pci_dev *pdev;
++	struct delayed_work wol_poll_work;
++	bool wol_probing;
++	bool wol_poll_stop;
++	unsigned int wol_poll_errors;
+ };
+ 
++static void motorcomm_wol_poll_work(struct work_struct *work);
++
+ static int motorcomm_efuse_read_byte(struct dwmac_motorcomm_priv *priv,
+ 				     u8 offset, u8 *byte)
+ {
+@@ -301,6 +319,9 @@ static int motorcomm_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+ 	if (!priv)
+ 		return -ENOMEM;
+ 
++	priv->pdev = pdev;
++	INIT_DELAYED_WORK(&priv->wol_poll_work, motorcomm_wol_poll_work);
++
+ 	plat = motorcomm_default_plat_data(pdev);
+ 	if (!plat)
+ 		return -ENOMEM;
+@@ -356,11 +377,210 @@ static int motorcomm_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+ 
+ 	res.addr = priv->base + GMAC_OFFSET;
+ 
+-	return stmmac_dvr_probe(&pdev->dev, plat, &res);
++	if (pci_dev_run_wake(pdev))
++		plat->flags |= STMMAC_FLAG_RUNTIME_PM_NO_CARRIER;
++
++	ret = stmmac_dvr_probe(&pdev->dev, plat, &res);
++	if (ret)
++		return ret;
++
++	if (pci_dev_run_wake(pdev))
++		pm_runtime_put(&pdev->dev);
++
++	return 0;
+ }
+ 
++static void motorcomm_wol_poll_work(struct work_struct *work)
++{
++	struct dwmac_motorcomm_priv *priv =
++		container_of(work, struct dwmac_motorcomm_priv, wol_poll_work.work);
++	struct device *dev = &priv->pdev->dev;
++	struct net_device *ndev = dev_get_drvdata(dev);
++	struct stmmac_priv *sp = ndev ? netdev_priv(ndev) : NULL;
++	int ret;
++
++	if (!sp || !READ_ONCE(sp->rpm_suspended_running) ||
++	    READ_ONCE(priv->wol_poll_stop))
++		return;
++
++	WRITE_ONCE(priv->wol_probing, true);
++	ret = pm_runtime_resume_and_get(dev);
++	WRITE_ONCE(priv->wol_probing, false);
++	if (ret < 0) {
++		if (++priv->wol_poll_errors < MOTORCOMM_WOL_POLL_MAX_ERRORS &&
++		    READ_ONCE(sp->rpm_suspended_running) &&
++		    !READ_ONCE(priv->wol_poll_stop))
++			mod_delayed_work(system_dfl_wq, &priv->wol_poll_work,
++					 MOTORCOMM_WOL_POLL_INTERVAL);
++		else
++			dev_warn_once(dev, "runtime PM link poll stopped after error %d\n",
++				      ret);
++		return;
++	}
++	priv->wol_poll_errors = 0;
++
++	pm_runtime_put_sync(dev);
++
++	/* If another caller (e.g. power/control=on) kept the device active
++	 * during the probe, wake stmmac so the interface does not stay
++	 * suspended in D0.
++	 */
++	if (READ_ONCE(sp->rpm_suspended_running) &&
++	    !pm_runtime_suspended(dev) &&
++	    !READ_ONCE(priv->wol_poll_stop))
++		stmmac_runtime_resume_schedule(dev);
++}
++
++static int motorcomm_runtime_suspend(struct device *dev)
++{
++	struct net_device *ndev = dev_get_drvdata(dev);
++	struct dwmac_motorcomm_priv *priv;
++	struct stmmac_priv *sp;
++	u32 reg;
++
++	if (!ndev)
++		return 0;
++
++	sp = netdev_priv(ndev);
++	priv = sp->plat->bsp_priv;
++
++	if (READ_ONCE(sp->rpm_suspended_running)) {
++		struct pci_dev *pdev = to_pci_dev(dev);
++		u16 pmcsr = 0;
++
++		/* Set PME_ENABLE before powerdown/bypass-reset */
++		pci_read_config_word(pdev, pdev->pm_cap + PCI_PM_CTRL, &pmcsr);
++		pmcsr |= PCI_PM_CTRL_PME_ENABLE | PCI_PM_CTRL_PME_STATUS;
++		pci_write_config_word(pdev, pdev->pm_cap + PCI_PM_CTRL, pmcsr);
++
++		writel(0, priv->base + OOB_WOL_CTRL);
++		usleep_range(2000, 2500);
++
++		reg = readl(priv->base + WOL_CTL);
++		reg |= WOL_LINKCHG_EN;
++		writel(reg, priv->base + WOL_CTL);
++
++		writel(0xe7ff0000, priv->base + MGMT_INT_CTRL0);
++
++		reg = readl(priv->base + LPW_CTRL);
++		reg |= LPW_CTRL_ASPM_LPW_EN;
++		writel(reg, priv->base + LPW_CTRL);
++
++		reg = readl(priv->base + GMAC_OFFSET + GMAC_PMT);
++		reg |= GMAC_PMT_PWRDWN;
++		writel(reg, priv->base + GMAC_OFFSET + GMAC_PMT);
++
++		reg = readl(priv->base + SYS_RESET);
++		reg &= ~(SYS_RESET_RESET | SYS_RESET_PRESET_EN);
++		writel(reg, priv->base + SYS_RESET);
++
++		if (!READ_ONCE(priv->wol_poll_stop))
++			mod_delayed_work(system_dfl_wq, &priv->wol_poll_work,
++					 MOTORCOMM_WOL_POLL_INTERVAL);
++	}
++
++	return 0;
++}
++
++static int motorcomm_runtime_resume(struct device *dev)
++{
++	struct net_device *ndev = dev_get_drvdata(dev);
++	struct dwmac_motorcomm_priv *priv;
++	struct stmmac_priv *sp;
++	u32 reg, ephy;
++
++	if (!ndev)
++		return 0;
++
++	sp = netdev_priv(ndev);
++	priv = sp->plat->bsp_priv;
++
++	ephy = readl(priv->base + EPHY_CTRL);
++
++	reg = readl(priv->base + SYS_RESET);
++	reg |= SYS_RESET_RESET;
++	writel(reg, priv->base + SYS_RESET);
++
++	motorcomm_deassert_mdio_phy_reset(priv);
++	motorcomm_init(priv);
++
++	reg = readl(priv->base + WOL_CTL);
++	reg &= ~WOL_LINKCHG_EN;
++	writel(reg, priv->base + WOL_CTL);
++
++	reg = readl(priv->base + GMAC_OFFSET + GMAC_PMT);
++	reg &= ~GMAC_PMT_PWRDWN;
++	writel(reg, priv->base + GMAC_OFFSET + GMAC_PMT);
++
++	dev_dbg(dev, "runtime_resume: EPHY_CTRL=0x%08x probing=%d suspended_running=%d\n",
++		ephy, READ_ONCE(priv->wol_probing),
++		READ_ONCE(sp->rpm_suspended_running));
++
++	/* Only stay suspended if the PHY remained powered across D3cold
++	 * (EPHY_MDIO_PHY_RESET still set) and reports no link. Boards that
++	 * drop 3.3V_AUX in D3cold reset EPHY_CTRL[0] to 0 and fall through to
++	 * full resume so phylink can renegotiate.
++	 */
++	if (READ_ONCE(priv->wol_probing) &&
++	    (ephy & EPHY_MDIO_PHY_RESET) && !(ephy & EPHY_LINK_UP))
++		return 0;
++
++	cancel_delayed_work(&priv->wol_poll_work);
++	stmmac_runtime_resume_schedule(dev);
++
++	return 0;
++}
++
++static int motorcomm_system_suspend(struct device *dev)
++{
++	struct net_device *ndev = dev_get_drvdata(dev);
++	struct stmmac_priv *sp = ndev ? netdev_priv(ndev) : NULL;
++	struct dwmac_motorcomm_priv *priv = sp ? sp->plat->bsp_priv : NULL;
++	int ret;
++
++	if (priv) {
++		WRITE_ONCE(priv->wol_poll_stop, true);
++		cancel_delayed_work_sync(&priv->wol_poll_work);
++	}
++
++	ret = stmmac_suspend(dev);
++	if (ret && priv)
++		WRITE_ONCE(priv->wol_poll_stop, false);
++
++	return ret;
++}
++
++static int motorcomm_system_resume(struct device *dev)
++{
++	struct net_device *ndev = dev_get_drvdata(dev);
++	struct stmmac_priv *sp = ndev ? netdev_priv(ndev) : NULL;
++	struct dwmac_motorcomm_priv *priv = sp ? sp->plat->bsp_priv : NULL;
++
++	if (priv)
++		WRITE_ONCE(priv->wol_poll_stop, false);
++
++	return stmmac_resume(dev);
++}
++
++static const struct dev_pm_ops motorcomm_pm_ops = {
++	SYSTEM_SLEEP_PM_OPS(motorcomm_system_suspend, motorcomm_system_resume)
++	RUNTIME_PM_OPS(motorcomm_runtime_suspend, motorcomm_runtime_resume, NULL)
++};
++
+ static void motorcomm_remove(struct pci_dev *pdev)
+ {
++	struct net_device *ndev = dev_get_drvdata(&pdev->dev);
++	struct stmmac_priv *sp = ndev ? netdev_priv(ndev) : NULL;
++	struct dwmac_motorcomm_priv *priv = sp ? sp->plat->bsp_priv : NULL;
++
++	if (priv) {
++		WRITE_ONCE(priv->wol_poll_stop, true);
++		cancel_delayed_work_sync(&priv->wol_poll_work);
++	}
++
++	if (pci_dev_run_wake(pdev))
++		pm_runtime_get_noresume(&pdev->dev);
++
+ 	stmmac_dvr_remove(&pdev->dev);
+ }
+ 
+@@ -376,7 +596,7 @@ static struct pci_driver dwmac_motorcomm_pci_driver = {
+ 	.probe = motorcomm_probe,
+ 	.remove = motorcomm_remove,
+ 	.driver = {
+-		.pm = &stmmac_simple_pm_ops,
++		.pm = pm_ptr(&motorcomm_pm_ops),
+ 	},
+ };
+ 
+diff --git a/drivers/net/ethernet/stmicro/stmmac/stmmac.h b/drivers/net/ethernet/stmicro/stmmac/stmmac.h
+index 9cdad84..91db774 100644
+--- a/drivers/net/ethernet/stmicro/stmmac/stmmac.h
++++ b/drivers/net/ethernet/stmicro/stmmac/stmmac.h
+@@ -362,6 +362,12 @@ struct stmmac_priv {
+ 	unsigned long state;
+ 	struct workqueue_struct *wq;
+ 	struct work_struct service_task;
++	struct delayed_work rpm_suspend_work;
++	struct work_struct rpm_resume_work;
++	bool rpm_suspended_running;
++	bool rpm_tx_paused;
++	bool rpm_enabled;
++	bool rpm_system_suspended;
+ 
+ 	/* Frame Preemption feature (FPE) */
+ 	struct stmmac_fpe_cfg fpe_cfg;
+@@ -415,6 +421,8 @@ void stmmac_xdp_release(struct net_device *dev);
+ int stmmac_get_phy_intf_sel(phy_interface_t interface);
+ int stmmac_resume(struct device *dev);
+ int stmmac_suspend(struct device *dev);
++int stmmac_rpm_wakeup_rtnl(struct stmmac_priv *priv, bool rearm);
++void stmmac_runtime_resume_schedule(struct device *dev);
+ void stmmac_dvr_remove(struct device *dev);
+ int stmmac_dvr_probe(struct device *device,
+ 		     struct plat_stmmacenet_data *plat_dat,
+diff --git a/drivers/net/ethernet/stmicro/stmmac/stmmac_ethtool.c b/drivers/net/ethernet/stmicro/stmmac/stmmac_ethtool.c
+index e2c5b69..814c89d 100644
+--- a/drivers/net/ethernet/stmicro/stmmac/stmmac_ethtool.c
++++ b/drivers/net/ethernet/stmicro/stmmac/stmmac_ethtool.c
+@@ -14,6 +14,7 @@
+ #include <linux/io.h>
+ #include <linux/mii.h>
+ #include <linux/phylink.h>
++#include <linux/pm_runtime.h>
+ #include <linux/net_tstamp.h>
+ 
+ #include "stmmac.h"
+@@ -1091,7 +1092,31 @@ static void stmmac_get_mm_stats(struct net_device *ndev,
+ 	s->MACMergeHoldCount = mmc->mmc_tx_hold_req_cntr;
+ }
+ 
++static int stmmac_ethtool_begin(struct net_device *dev)
++{
++	struct stmmac_priv *priv = netdev_priv(dev);
++	int ret;
++
++	if (netif_running(dev)) {
++		ret = stmmac_rpm_wakeup_rtnl(priv, true);
++		if (ret)
++			return ret;
++	}
++
++	ret = pm_runtime_resume_and_get(priv->device);
++	return ret < 0 ? ret : 0;
++}
++
++static void stmmac_ethtool_complete(struct net_device *dev)
++{
++	struct stmmac_priv *priv = netdev_priv(dev);
++
++	pm_runtime_put(priv->device);
++}
++
+ static const struct ethtool_ops stmmac_ethtool_ops = {
++	.begin = stmmac_ethtool_begin,
++	.complete = stmmac_ethtool_complete,
+ 	.supported_coalesce_params = ETHTOOL_COALESCE_USECS |
+ 				     ETHTOOL_COALESCE_MAX_FRAMES,
+ 	.get_drvinfo = stmmac_ethtool_getdrvinfo,
+diff --git a/drivers/net/ethernet/stmicro/stmmac/stmmac_main.c b/drivers/net/ethernet/stmicro/stmmac/stmmac_main.c
+index 8a8e9f7..44178ac 100644
+--- a/drivers/net/ethernet/stmicro/stmmac/stmmac_main.c
++++ b/drivers/net/ethernet/stmicro/stmmac/stmmac_main.c
+@@ -159,6 +159,11 @@ static void stmmac_set_dma_operation_mode(struct stmmac_priv *priv, u32 txmode,
+ 					  u32 rxmode, u32 chan);
+ static void stmmac_vlan_restore(struct stmmac_priv *priv);
+ 
++#define STMMAC_RPM_NO_CARRIER_DELAY	(10 * HZ)
++static int stmmac_resume_running_rtnl(struct net_device *ndev, bool runtime_resume);
++static void stmmac_rpm_suspend_work(struct work_struct *work);
++static void stmmac_rpm_resume_work(struct work_struct *work);
++
+ #ifdef CONFIG_DEBUG_FS
+ static const struct net_device_ops stmmac_netdev_ops;
+ static void stmmac_init_fs(struct net_device *dev);
+@@ -661,6 +666,13 @@ static int stmmac_hwtstamp_set(struct net_device *dev,
+ 		return -EOPNOTSUPP;
+ 	}
+ 
++	if (netif_running(dev)) {
++		int ret = stmmac_rpm_wakeup_rtnl(priv, true);
++
++		if (ret)
++			return ret;
++	}
++
+ 	if (!netif_running(dev)) {
+ 		NL_SET_ERR_MSG_MOD(extack,
+ 				   "Cannot change timestamping configuration while down");
+@@ -1054,6 +1066,75 @@ static int stmmac_mac_finish(struct phylink_config *config, unsigned int mode,
+ 	return 0;
+ }
+ 
++static bool stmmac_rpm_no_carrier(struct stmmac_priv *priv)
++{
++	return !!(priv->plat->flags & STMMAC_FLAG_RUNTIME_PM_NO_CARRIER);
++}
++
++int stmmac_rpm_wakeup_rtnl(struct stmmac_priv *priv, bool rearm)
++{
++	int ret;
++
++	ASSERT_RTNL();
++
++	if (!priv->rpm_suspended_running)
++		return 0;
++
++	WRITE_ONCE(priv->rpm_suspended_running, false);
++
++	ret = pm_runtime_resume_and_get(priv->device);
++	if (ret < 0) {
++		WRITE_ONCE(priv->rpm_suspended_running, true);
++		return ret;
++	}
++
++	ret = stmmac_resume_running_rtnl(priv->dev, true);
++	if (ret) {
++		WRITE_ONCE(priv->rpm_suspended_running, true);
++		pm_runtime_put(priv->device);
++		return ret;
++	}
++
++	if (rearm && stmmac_rpm_no_carrier(priv) && !netif_carrier_ok(priv->dev))
++		mod_delayed_work(system_dfl_wq, &priv->rpm_suspend_work,
++				 STMMAC_RPM_NO_CARRIER_DELAY);
++
++	return 0;
++}
++
++static void stmmac_rpm_resume_work(struct work_struct *work)
++{
++	struct stmmac_priv *priv = container_of(work, struct stmmac_priv,
++						rpm_resume_work);
++
++	rtnl_lock();
++	if (netif_running(priv->dev))
++		stmmac_rpm_wakeup_rtnl(priv, true);
++	rtnl_unlock();
++
++	pm_runtime_put(priv->device);
++}
++
++void stmmac_runtime_resume_schedule(struct device *dev)
++{
++	struct net_device *ndev = dev_get_drvdata(dev);
++	struct stmmac_priv *priv;
++
++	if (!ndev)
++		return;
++
++	priv = netdev_priv(ndev);
++	if (READ_ONCE(priv->rpm_suspended_running)) {
++		/* Hold a runtime PM ref until rpm_resume_work finishes so PCI
++		 * runtime PM does not immediately re-suspend on PME# wake.
++		 */
++		pm_runtime_get_noresume(dev);
++		if (!queue_work(system_dfl_wq, &priv->rpm_resume_work))
++			pm_runtime_put_noidle(dev);
++	}
++}
++EXPORT_SYMBOL_GPL(stmmac_runtime_resume_schedule);
++
+ static void stmmac_mac_link_down(struct phylink_config *config,
+ 				 unsigned int mode, phy_interface_t interface)
+ {
+@@ -1065,6 +1146,12 @@ static void stmmac_mac_link_down(struct phylink_config *config,
+ 
+ 	if (stmmac_fpe_supported(priv))
+ 		ethtool_mmsv_link_state_handle(&priv->fpe_cfg.mmsv, false);
++
++	if (stmmac_rpm_no_carrier(priv) && netif_running(priv->dev) &&
++	    !READ_ONCE(priv->rpm_suspended_running) &&
++	    !READ_ONCE(priv->rpm_system_suspended))
++		mod_delayed_work(system_dfl_wq, &priv->rpm_suspend_work,
++				 STMMAC_RPM_NO_CARRIER_DELAY);
+ }
+ 
+ static void stmmac_mac_link_up(struct phylink_config *config,
+@@ -1078,6 +1165,9 @@ static void stmmac_mac_link_up(struct phylink_config *config,
+ 	u32 old_ctrl, ctrl;
+ 	int ret;
+ 
++	if (stmmac_rpm_no_carrier(priv))
++		cancel_delayed_work(&priv->rpm_suspend_work);
++
+ 	if (priv->plat->flags & STMMAC_FLAG_SERDES_UP_AFTER_PHY_LINKUP)
+ 		stmmac_legacy_serdes_power_up(priv);
+ 
+@@ -4241,6 +4331,10 @@ static int stmmac_open(struct net_device *dev)
+ 	/* We may have called phylink_speed_down before */
+ 	phylink_speed_up(priv->phylink);
+ 
++	if (stmmac_rpm_no_carrier(priv) && !netif_carrier_ok(dev))
++		mod_delayed_work(system_dfl_wq, &priv->rpm_suspend_work,
++				 STMMAC_RPM_NO_CARRIER_DELAY);
++
+ 	return ret;
+ 
+ err_serdes:
+@@ -4295,6 +4389,24 @@ static int stmmac_release(struct net_device *dev)
+ {
+ 	struct stmmac_priv *priv = netdev_priv(dev);
+ 
++	if (stmmac_rpm_no_carrier(priv)) {
++		cancel_delayed_work(&priv->rpm_suspend_work);
++		if (stmmac_rpm_wakeup_rtnl(priv, false)) {
++			/* Runtime wake failed; queues, DMA, and phylink are
++			 * already stopped and open() dropped its PM ref.
++			 * Tear down only software state without MMIO access.
++			 */
++			WRITE_ONCE(priv->rpm_suspended_running, false);
++			WRITE_ONCE(priv->rpm_tx_paused, false);
++			netif_tx_disable(dev);
++			stmmac_free_irq(dev, REQ_IRQ_ERR_ALL, 0);
++			free_dma_desc_resources(priv, &priv->dma_conf);
++			stmmac_release_ptp(priv);
++			phylink_disconnect_phy(priv->phylink);
++			return 0;
++		}
++	}
++
+ 	/* If the PHY or MAC has WoL enabled, then the PHY will not be
+ 	 * suspended when phylink_stop() is called below. Set the PHY
+ 	 * to its slowest speed to save power.
+@@ -6150,6 +6262,10 @@ static void stmmac_set_rx_mode(struct net_device *dev)
+ {
+ 	struct stmmac_priv *priv = netdev_priv(dev);
+ 
++	if (READ_ONCE(priv->rpm_suspended_running) ||
++	    !pm_runtime_active(priv->device))
++		return;
++
+ 	stmmac_set_filter(priv, priv->hw, dev);
+ }
+ 
+@@ -6189,6 +6305,9 @@ static int stmmac_change_mtu(struct net_device *dev, int new_mtu)
+ 		return -EINVAL;
+ 
+ 	if (netif_running(dev)) {
++		ret = stmmac_rpm_wakeup_rtnl(priv, true);
++		if (ret)
++			return ret;
+ 		netdev_dbg(priv->dev, "restarting interface to change its MTU\n");
+ 		/* Try to allocate the new DMA conf with the new mtu */
+ 		dma_conf = stmmac_setup_dma_desc(priv, mtu);
+@@ -6252,6 +6371,13 @@ static int stmmac_set_features(struct net_device *netdev,
+ 			       netdev_features_t features)
+ {
+ 	struct stmmac_priv *priv = netdev_priv(netdev);
++	int ret;
++
++	if (netif_running(netdev)) {
++		ret = stmmac_rpm_wakeup_rtnl(priv, true);
++		if (ret)
++			return ret;
++	}
+ 
+ 	/* Keep the COE Type in case of csum is supporting */
+ 	if (features & NETIF_F_RXCSUM)
+@@ -6448,6 +6574,12 @@ static int stmmac_ioctl(struct net_device *dev, struct ifreq *rq, int cmd)
+ 	if (!netif_running(dev))
+ 		return -EINVAL;
+ 
++	if (stmmac_rpm_no_carrier(priv)) {
++		int ret = stmmac_rpm_wakeup_rtnl(priv, true);
++		if (ret)
++			return ret;
++	}
++
+ 	return phylink_mii_ioctl(priv->phylink, rq, cmd);
+ }
+ 
+@@ -6460,6 +6592,13 @@ static int stmmac_setup_tc_block_cb(enum tc_setup_type type, void *type_data,
+ 	if (!tc_cls_can_offload_and_chain0(priv->dev, type_data))
+ 		return ret;
+ 
++	if (netif_running(priv->dev)) {
++		ret = stmmac_rpm_wakeup_rtnl(priv, true);
++		if (ret)
++			return ret;
++		ret = -EOPNOTSUPP;
++	}
++
+ 	__stmmac_disable_all_queues(priv);
+ 
+ 	switch (type) {
+@@ -6484,6 +6623,13 @@ static int stmmac_setup_tc(struct net_device *ndev, enum tc_setup_type type,
+ {
+ 	struct stmmac_priv *priv = netdev_priv(ndev);
+ 
++	if (type != TC_QUERY_CAPS && netif_running(ndev)) {
++		int ret = stmmac_rpm_wakeup_rtnl(priv, true);
++
++		if (ret)
++			return ret;
++	}
++
+ 	switch (type) {
+ 	case TC_QUERY_CAPS:
+ 		return stmmac_tc_query_caps(priv, priv, type_data);
+@@ -6528,6 +6674,12 @@ static int stmmac_set_mac_address(struct net_device *ndev, void *addr)
+ 	struct stmmac_priv *priv = netdev_priv(ndev);
+ 	int ret = 0;
+ 
++	if (netif_running(ndev)) {
++		ret = stmmac_rpm_wakeup_rtnl(priv, true);
++		if (ret)
++			return ret;
++	}
++
+ 	ret = pm_runtime_resume_and_get(priv->device);
+ 	if (ret < 0)
+ 		return ret;
+@@ -6896,6 +7048,12 @@ static int stmmac_vlan_rx_add_vid(struct net_device *ndev, __be16 proto, u16 vid
+ 	bool is_svlan = false;
+ 	int ret;
+ 
++	if (netif_running(ndev)) {
++		ret = stmmac_rpm_wakeup_rtnl(priv, true);
++		if (ret)
++			return ret;
++	}
++
+ 	ret = pm_runtime_resume_and_get(priv->device);
+ 	if (ret < 0)
+ 		return ret;
+@@ -6938,6 +7096,12 @@ static int stmmac_vlan_rx_kill_vid(struct net_device *ndev, __be16 proto, u16 vi
+ 	bool is_svlan = false;
+ 	int ret;
+ 
++	if (netif_running(ndev)) {
++		ret = stmmac_rpm_wakeup_rtnl(priv, true);
++		if (ret)
++			return ret;
++	}
++
+ 	ret = pm_runtime_resume_and_get(priv->device);
+ 	if (ret < 0)
+ 		return ret;
+@@ -6985,6 +7149,13 @@ static int stmmac_bpf(struct net_device *dev, struct netdev_bpf *bpf)
+ {
+ 	struct stmmac_priv *priv = netdev_priv(dev);
+ 
++	if (netif_running(dev)) {
++		int ret = stmmac_rpm_wakeup_rtnl(priv, true);
++
++		if (ret)
++			return ret;
++	}
++
+ 	switch (bpf->command) {
+ 	case XDP_SETUP_PROG:
+ 		return stmmac_xdp_set_prog(priv, bpf->prog, bpf->extack);
+@@ -7005,7 +7176,8 @@ static int stmmac_xdp_xmit(struct net_device *dev, int num_frames,
+ 	int i, nxmit = 0;
+ 	int queue;
+ 
+-	if (unlikely(test_bit(STMMAC_DOWN, &priv->state)))
++	if (unlikely(test_bit(STMMAC_DOWN, &priv->state) ||
++		     READ_ONCE(priv->rpm_tx_paused)))
+ 		return -ENETDOWN;
+ 
+ 	if (unlikely(flags & ~XDP_XMIT_FLAGS_MASK))
+@@ -7015,6 +7187,10 @@ static int stmmac_xdp_xmit(struct net_device *dev, int num_frames,
+ 	nq = netdev_get_tx_queue(priv->dev, queue);
+ 
+ 	__netif_tx_lock(nq, cpu);
++	if (unlikely(READ_ONCE(priv->rpm_tx_paused))) {
++		__netif_tx_unlock(nq);
++		return -ENETDOWN;
++	}
+ 	/* Avoids TX time-out as we are sharing with slow path */
+ 	txq_trans_cond_update(nq);
+ 
+@@ -7272,7 +7448,8 @@ int stmmac_xsk_wakeup(struct net_device *dev, u32 queue, u32 flags)
+ 	struct stmmac_channel *ch;
+ 
+ 	if (test_bit(STMMAC_DOWN, &priv->state) ||
+-	    !netif_carrier_ok(priv->dev))
++	    !netif_carrier_ok(priv->dev) ||
++	    READ_ONCE(priv->rpm_tx_paused))
+ 		return -ENETDOWN;
+ 
+ 	if (!stmmac_xdp_is_enabled(priv))
+@@ -7922,6 +8099,8 @@ static int __stmmac_dvr_probe(struct device *device,
+ 	}
+ 
+ 	INIT_WORK(&priv->service_task, stmmac_service_task);
++	INIT_DELAYED_WORK(&priv->rpm_suspend_work, stmmac_rpm_suspend_work);
++	INIT_WORK(&priv->rpm_resume_work, stmmac_rpm_resume_work);
+ 
+ 	timer_setup(&priv->eee_ctrl_timer, stmmac_eee_ctrl_timer, 0);
+ 
+@@ -8095,8 +8274,10 @@ static int __stmmac_dvr_probe(struct device *device,
+ 
+ 	pm_runtime_get_noresume(device);
+ 	pm_runtime_set_active(device);
+-	if (!pm_runtime_enabled(device))
++	if (!pm_runtime_enabled(device)) {
+ 		pm_runtime_enable(device);
++		priv->rpm_enabled = true;
++	}
+ 
+ 	ret = stmmac_mdio_register(ndev);
+ 	if (ret < 0) {
+@@ -8150,6 +8331,9 @@ static int __stmmac_dvr_probe(struct device *device,
+ error_pcs_setup:
+ 	stmmac_mdio_unregister(ndev);
+ error_mdio_register:
++	if (priv->rpm_enabled)
++		pm_runtime_disable(device);
++	pm_runtime_put_noidle(device);
+ 	stmmac_napi_del(ndev);
+ error_hw_init:
+ 	destroy_workqueue(priv->wq);
+@@ -8204,6 +8388,9 @@ void stmmac_dvr_remove(struct device *dev)
+ 	pm_runtime_get_sync(dev);
+ 
+ 	unregister_netdev(ndev);
++	cancel_delayed_work_sync(&priv->rpm_suspend_work);
++	if (cancel_work_sync(&priv->rpm_resume_work))
++		pm_runtime_put_noidle(dev);
+ 
+ #ifdef CONFIG_DEBUG_FS
+ 	stmmac_exit_fs(ndev);
+@@ -8222,7 +8409,8 @@ void stmmac_dvr_remove(struct device *dev)
+ 	mutex_destroy(&priv->lock);
+ 	bitmap_free(priv->af_xdp_zc_qps);
+ 
+-	pm_runtime_disable(dev);
++	if (priv->rpm_enabled)
++		pm_runtime_disable(dev);
+ 	pm_runtime_put_noidle(dev);
+ 
+ 	if (priv->plat->exit)
+@@ -8237,12 +8425,102 @@ EXPORT_SYMBOL_GPL(stmmac_dvr_remove);
+  * by the platform driver to stop the network queue, release the resources,
+  * program the PMT register (for WoL), clean and release driver resources.
+  */
++static void stmmac_rpm_suspend_work(struct work_struct *work)
++{
++	struct stmmac_priv *priv = container_of(work, struct stmmac_priv,
++						rpm_suspend_work.work);
++	struct net_device *ndev = priv->dev;
++	bool saved_wol;
++	u8 chan;
++
++	rtnl_lock();
++
++	if (!netif_running(ndev) || netif_carrier_ok(ndev) ||
++	    priv->rpm_suspended_running ||
++	    READ_ONCE(priv->rpm_system_suspended)) {
++		rtnl_unlock();
++		return;
++	}
++
++#ifdef CONFIG_PM
++	if (!priv->device->power.runtime_auto) {
++		mod_delayed_work(system_dfl_wq, &priv->rpm_suspend_work,
++				 STMMAC_RPM_NO_CARRIER_DELAY);
++		rtnl_unlock();
++		return;
++	}
++#endif
++
++	WRITE_ONCE(priv->rpm_suspended_running, true);
++	WRITE_ONCE(priv->rpm_tx_paused, true);
++	/* Stop and drain TX queues (including XDP redirect) before stopping DMA */
++	netif_tx_disable(ndev);
++
++	mutex_lock(&priv->lock);
++
++	stmmac_disable_all_queues(priv);
++
++	for (chan = 0; chan < priv->plat->tx_queues_to_use; chan++)
++		hrtimer_cancel(&priv->dma_conf.tx_queue[chan].txtimer);
++
++	if (priv->eee_sw_timer_en) {
++		priv->tx_path_in_lpi_mode = false;
++		timer_delete_sync(&priv->eee_ctrl_timer);
++	}
++
++	stmmac_stop_all_dma(priv);
++	stmmac_legacy_serdes_power_down(priv);
++	stmmac_mac_set(priv, priv->ioaddr, false);
++
++	mutex_unlock(&priv->lock);
++
++	/* Stop phylink/phy polling while the device is still RPM_ACTIVE so any
++	 * in-flight MDIO read completes without waiting on runtime PM, and keep
++	 * the PHY out of BMCR_PDOWN so hardware link-change wake can fire PME#.
++	 */
++	saved_wol = ndev->ethtool->wol_enabled;
++	ndev->ethtool->wol_enabled = true;
++	phylink_suspend(priv->phylink, true);
++	ndev->ethtool->wol_enabled = saved_wol;
++
++	if (stmmac_fpe_supported(priv))
++		ethtool_mmsv_stop(&priv->fpe_cfg.mmsv);
++
++	/* Drop stmmac_open()'s runtime PM ref synchronously; if runtime
++	 * suspend was blocked (e.g. power/control=on or another PM holder),
++	 * restore the running interface immediately so link detection keeps
++	 * working.
++	 */
++	pm_runtime_put_sync(priv->device);
++	if (!pm_runtime_suspended(priv->device))
++		stmmac_rpm_wakeup_rtnl(priv, true);
++
++	rtnl_unlock();
++}
++
+ int stmmac_suspend(struct device *dev)
+ {
+ 	struct net_device *ndev = dev_get_drvdata(dev);
+ 	struct stmmac_priv *priv = netdev_priv(ndev);
+ 	u8 chan;
+ 
++	if (ndev && stmmac_rpm_no_carrier(priv)) {
++		int ret = 0;
++
++		WRITE_ONCE(priv->rpm_system_suspended, true);
++		cancel_delayed_work_sync(&priv->rpm_suspend_work);
++		flush_work(&priv->rpm_resume_work);
++		rtnl_lock();
++		if (netif_running(ndev))
++			ret = stmmac_rpm_wakeup_rtnl(priv, false);
++		rtnl_unlock();
++		cancel_delayed_work_sync(&priv->rpm_suspend_work);
++		if (ret) {
++			WRITE_ONCE(priv->rpm_system_suspended, false);
++			return ret;
++		}
++	}
++
+ 	if (!ndev || !netif_running(ndev))
+ 		goto suspend_bsp;
+ 
+@@ -8284,8 +8562,13 @@ int stmmac_suspend(struct device *dev)
+ 		ethtool_mmsv_stop(&priv->fpe_cfg.mmsv);
+ 
+ suspend_bsp:
+-	if (priv->plat->suspend)
+-		return priv->plat->suspend(dev, priv->plat->bsp_priv);
++	if (priv->plat->suspend) {
++		int ret = priv->plat->suspend(dev, priv->plat->bsp_priv);
++
++		if (ret && ndev && stmmac_rpm_no_carrier(priv))
++			WRITE_ONCE(priv->rpm_system_suspended, false);
++		return ret;
++	}
+ 
+ 	return 0;
+ }
+@@ -8333,38 +8616,16 @@ static void stmmac_reset_queues_param(struct stmmac_priv *priv)
+  * Description: when resume this function is invoked to setup the DMA and CORE
+  * in a usable state.
+  */
+-int stmmac_resume(struct device *dev)
++static int stmmac_resume_running_rtnl(struct net_device *ndev,
++				      bool runtime_resume)
+ {
+-	struct net_device *ndev = dev_get_drvdata(dev);
+ 	struct stmmac_priv *priv = netdev_priv(ndev);
++	bool restore_tstamp = runtime_resume &&
++			      (priv->hwts_tx_en || priv->hwts_rx_en);
++	struct kernel_hwtstamp_config saved_tstamp = priv->tstamp_config;
+ 	int ret;
+ 
+-	if (priv->plat->resume) {
+-		ret = priv->plat->resume(dev, priv->plat->bsp_priv);
+-		if (ret)
+-			return ret;
+-	}
+-
+-	if (!netif_running(ndev))
+-		return 0;
+-
+-	/* Power Down bit, into the PM register, is cleared
+-	 * automatically as soon as a magic packet or a Wake-up frame
+-	 * is received. Anyway, it's better to manually clear
+-	 * this bit because it can generate problems while resuming
+-	 * from another devices (e.g. serial console).
+-	 */
+-	if (priv->wolopts) {
+-		mutex_lock(&priv->lock);
+-		stmmac_pmt(priv, priv->hw, 0);
+-		mutex_unlock(&priv->lock);
+-		priv->irq_wake = 0;
+-	} else {
+-		pinctrl_pm_select_default_state(priv->device);
+-		/* reset the phy so that it's ready */
+-		if (priv->mii)
+-			stmmac_mdio_reset(priv->mii);
+-	}
++	ASSERT_RTNL();
+ 
+ 	if (!(priv->plat->flags & STMMAC_FLAG_SERDES_UP_AFTER_PHY_LINKUP)) {
+ 		ret = stmmac_legacy_serdes_power_up(priv);
+@@ -8372,8 +8633,6 @@ int stmmac_resume(struct device *dev)
+ 			return ret;
+ 	}
+ 
+-	rtnl_lock();
+-
+ 	/* Prepare the PHY to resume, ensuring that its clocks which are
+ 	 * necessary for the MAC DMA reset to complete are running
+ 	 */
+@@ -8391,7 +8650,6 @@ int stmmac_resume(struct device *dev)
+ 		netdev_err(priv->dev, "%s: Hw setup failed\n", __func__);
+ 		stmmac_legacy_serdes_power_down(priv);
+ 		mutex_unlock(&priv->lock);
+-		rtnl_unlock();
+ 		return ret;
+ 	}
+ 
+@@ -8413,13 +8671,70 @@ int stmmac_resume(struct device *dev)
+ 	 * initialised because it may bring the link up immediately in a
+ 	 * workqueue thread, which will race with initialisation.
+ 	 */
++	if (restore_tstamp)
++		stmmac_hwtstamp_set(ndev, &saved_tstamp, NULL);
++
+ 	phylink_resume(priv->phylink);
+-	rtnl_unlock();
++
++	if (runtime_resume) {
++		WRITE_ONCE(priv->rpm_tx_paused, false);
++		netif_tx_wake_all_queues(ndev);
++	}
+ 
+ 	netif_device_attach(ndev);
+ 
+ 	return 0;
+ }
++
++int stmmac_resume(struct device *dev)
++{
++	struct net_device *ndev = dev_get_drvdata(dev);
++	struct stmmac_priv *priv = netdev_priv(ndev);
++	int ret;
++
++	if (priv->plat->resume) {
++		ret = priv->plat->resume(dev, priv->plat->bsp_priv);
++		if (ret)
++			return ret;
++	}
++
++	if (!netif_running(ndev)) {
++		if (stmmac_rpm_no_carrier(priv))
++			WRITE_ONCE(priv->rpm_system_suspended, false);
++		return 0;
++	}
++
++	/* Power Down bit, into the PM register, is cleared
++	 * automatically as soon as a magic packet or a Wake-up frame
++	 * is received. Anyway, it's better to manually clear
++	 * this bit because it can generate problems while resuming
++	 * from another devices (e.g. serial console).
++	 */
++	if (priv->wolopts) {
++		mutex_lock(&priv->lock);
++		stmmac_pmt(priv, priv->hw, 0);
++		mutex_unlock(&priv->lock);
++		priv->irq_wake = 0;
++	} else {
++		pinctrl_pm_select_default_state(priv->device);
++		/* reset the phy so that it's ready */
++		if (priv->mii)
++			stmmac_mdio_reset(priv->mii);
++	}
++
++	rtnl_lock();
++	ret = stmmac_resume_running_rtnl(ndev, false);
++	rtnl_unlock();
++
++	if (stmmac_rpm_no_carrier(priv)) {
++		WRITE_ONCE(priv->rpm_system_suspended, false);
++		if (!ret && !netif_carrier_ok(ndev))
++			mod_delayed_work(system_dfl_wq, &priv->rpm_suspend_work,
++					 STMMAC_RPM_NO_CARRIER_DELAY);
++	}
++
++	return ret;
++}
+ EXPORT_SYMBOL_GPL(stmmac_resume);
+ 
+ /* This is not the same as EXPORT_GPL_SIMPLE_DEV_PM_OPS() when CONFIG_PM=n */
+diff --git a/include/linux/stmmac.h b/include/linux/stmmac.h
+index 4430b96..a43d730 100644
+--- a/include/linux/stmmac.h
++++ b/include/linux/stmmac.h
+@@ -211,6 +211,7 @@ enum dwmac_core_type {
+ #define STMMAC_FLAG_HWTSTAMP_CORRECT_LATENCY	BIT(14)
+ #define STMMAC_FLAG_KEEP_PREAMBLE_BEFORE_SFD	BIT(15)
+ #define STMMAC_FLAG_SERDES_SUPPORTS_2500M	BIT(16)
++#define STMMAC_FLAG_RUNTIME_PM_NO_CARRIER	BIT(17)
+ 
+ struct mac_device_info;
+ 
