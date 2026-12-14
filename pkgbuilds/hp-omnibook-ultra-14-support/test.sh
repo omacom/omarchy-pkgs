@@ -62,8 +62,11 @@ make_sleep_fixture() {
     "$dir/sys/bus/pci/devices/0004:01:00.0/power" \
     "$dir/sys/bus/platform/devices/a000000.usb/power" \
     "$dir/sys/bus/platform/devices/a200000.usb/power" \
+    "$dir/sys/bus/platform/devices/a200000.usb/xhci-hcd.5.auto/power" \
     "$dir/sys/bus/platform/devices/a600000.usb/power" \
+    "$dir/sys/bus/platform/devices/a600000.usb/xhci-hcd.7.auto/power" \
     "$dir/sys/bus/platform/devices/a800000.usb/power" \
+    "$dir/sys/bus/platform/devices/a800000.usb/xhci-hcd.9.auto/power" \
     "$dir/run"
   if [[ -n $compat ]]; then
     printf '%s\0qcom,glymur\0' "$compat" >"$dir/sys/firmware/devicetree/base/compatible"
@@ -72,8 +75,11 @@ make_sleep_fixture() {
   printf 'enabled\n' >"$dir/sys/bus/pci/devices/0004:01:00.0/power/wakeup"
   printf 'enabled\n' >"$dir/sys/bus/platform/devices/a000000.usb/power/wakeup"
   printf 'enabled\n' >"$dir/sys/bus/platform/devices/a200000.usb/power/wakeup"
+  printf 'enabled\n' >"$dir/sys/bus/platform/devices/a200000.usb/xhci-hcd.5.auto/power/wakeup"
   printf 'disabled\n' >"$dir/sys/bus/platform/devices/a600000.usb/power/wakeup"
+  printf 'enabled\n' >"$dir/sys/bus/platform/devices/a600000.usb/xhci-hcd.7.auto/power/wakeup"
   printf 'enabled\n' >"$dir/sys/bus/platform/devices/a800000.usb/power/wakeup"
+  printf 'disabled\n' >"$dir/sys/bus/platform/devices/a800000.usb/xhci-hcd.9.auto/power/wakeup"
   printf '%s\n' "$bt0" >"$dir/bt_0"
   [[ -n $bt1 ]] && printf '%s\n' "$bt1" >"$dir/bt_1"
   cat >"$dir/rfkill" <<EOF
@@ -116,9 +122,12 @@ run_sleep_hook "$f_hp" pre suspend
   fail "pre suspend disables PCIe4 Wi-Fi root port and endpoint wakeup"
 [[ $(<"$f_hp/sys/bus/platform/devices/a000000.usb/power/wakeup") == "disabled" &&
    $(<"$f_hp/sys/bus/platform/devices/a200000.usb/power/wakeup") == "disabled" &&
+   $(<"$f_hp/sys/bus/platform/devices/a200000.usb/xhci-hcd.5.auto/power/wakeup") == "disabled" &&
    $(<"$f_hp/sys/bus/platform/devices/a600000.usb/power/wakeup") == "disabled" &&
-   $(<"$f_hp/sys/bus/platform/devices/a800000.usb/power/wakeup") == "disabled" ]] ||
-  fail "pre suspend disables USB wakeup across all four controllers"
+   $(<"$f_hp/sys/bus/platform/devices/a600000.usb/xhci-hcd.7.auto/power/wakeup") == "disabled" &&
+   $(<"$f_hp/sys/bus/platform/devices/a800000.usb/power/wakeup") == "disabled" &&
+   $(<"$f_hp/sys/bus/platform/devices/a800000.usb/xhci-hcd.9.auto/power/wakeup") == "disabled" ]] ||
+  fail "pre suspend disables USB wakeup across all four controllers and child xhci-hcd devices"
 [[ $(<"$f_hp/bt_0") == "blocked" && $(<"$f_hp/bt_1") == "blocked" ]] ||
   fail "pre suspend soft-blocks unblocked BT adapter 0 while leaving adapter 1 blocked"
 [[ $(<"$f_hp/rfkill.log") == "block 0" ]] ||
@@ -130,13 +139,26 @@ run_sleep_hook "$f_hp" post suspend
   fail "post resume keeps PCIe4 Wi-Fi wakeup disabled"
 [[ $(<"$f_hp/sys/bus/platform/devices/a000000.usb/power/wakeup") == "enabled" &&
    $(<"$f_hp/sys/bus/platform/devices/a200000.usb/power/wakeup") == "enabled" &&
+   $(<"$f_hp/sys/bus/platform/devices/a200000.usb/xhci-hcd.5.auto/power/wakeup") == "enabled" &&
    $(<"$f_hp/sys/bus/platform/devices/a600000.usb/power/wakeup") == "disabled" &&
-   $(<"$f_hp/sys/bus/platform/devices/a800000.usb/power/wakeup") == "enabled" ]] ||
-  fail "post resume restores only previously enabled USB wakeups"
+   $(<"$f_hp/sys/bus/platform/devices/a600000.usb/xhci-hcd.7.auto/power/wakeup") == "enabled" &&
+   $(<"$f_hp/sys/bus/platform/devices/a800000.usb/power/wakeup") == "enabled" &&
+   $(<"$f_hp/sys/bus/platform/devices/a800000.usb/xhci-hcd.9.auto/power/wakeup") == "disabled" ]] ||
+  fail "post resume restores only previously enabled USB and child xhci-hcd wakeups"
 [[ $(<"$f_hp/bt_0") == "unblocked" && $(<"$f_hp/bt_1") == "blocked" ]] ||
   fail "post resume restores only previously unblocked BT adapter 0"
 [[ -z $(ls -A "$f_hp/run") ]] ||
   fail "post resume cleans up runtime state files"
+
+# Unplugged child xhci-hcd device during sleep does not fail post_resume
+f_unplug="$scratch/sleep-unplug"
+make_sleep_fixture "$f_unplug" hp,omnibook-ultra-kg0xxx blocked
+run_sleep_hook "$f_unplug" pre suspend
+rm -rf "$f_unplug/sys/bus/platform/devices/a600000.usb/xhci-hcd.7.auto"
+run_sleep_hook "$f_unplug" post suspend
+[[ $(<"$f_unplug/sys/bus/platform/devices/a200000.usb/xhci-hcd.5.auto/power/wakeup") == "enabled" &&
+   -z $(ls -A "$f_unplug/run") ]] ||
+  fail "post resume tolerates a child xhci-hcd device removed while suspended"
 
 # Respect already-blocked Bluetooth
 f_bt_off="$scratch/sleep-bt-off"
@@ -173,6 +195,7 @@ run_sleep_hook "$f_other" pre suspend
 [[ $(<"$f_other/sys/bus/pci/devices/0004:00:00.0/power/wakeup") == "enabled" &&
    $(<"$f_other/sys/bus/pci/devices/0004:01:00.0/power/wakeup") == "enabled" &&
    $(<"$f_other/sys/bus/platform/devices/a000000.usb/power/wakeup") == "enabled" &&
+   $(<"$f_other/sys/bus/platform/devices/a200000.usb/xhci-hcd.5.auto/power/wakeup") == "enabled" &&
    $(<"$f_other/bt_0") == "unblocked" && ! -e $f_other/rfkill.log &&
    -z $(ls -A "$f_other/run") ]] ||
   fail "non-HP OmniBook Ultra 14 boards are left untouched"
@@ -191,6 +214,7 @@ make_sleep_fixture "$f_hib" hp,omnibook-ultra-kg0xxx unblocked
 run_sleep_hook "$f_hib" pre hibernate
 [[ $(<"$f_hib/sys/bus/pci/devices/0004:00:00.0/power/wakeup") == "enabled" &&
    $(<"$f_hib/sys/bus/platform/devices/a000000.usb/power/wakeup") == "enabled" &&
+   $(<"$f_hib/sys/bus/platform/devices/a200000.usb/xhci-hcd.5.auto/power/wakeup") == "enabled" &&
    $(<"$f_hib/bt_0") == "unblocked" && -z $(ls -A "$f_hib/run") ]] ||
   fail "hibernate skips s2idle sleep hook"
 

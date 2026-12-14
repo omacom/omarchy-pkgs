@@ -5,7 +5,7 @@
 # the version and checksums below from that repository's package index.
 
 pkgname=openai-codex-desktop
-pkgver=26.1123.101703
+pkgver=26.1209.41427
 pkgrel=1
 pkgdesc="Official ChatGPT desktop app with Codex"
 arch=('x86_64' 'aarch64')
@@ -71,8 +71,8 @@ source_x86_64=("${_deb_x86_64}::${_pool}/${_deb_x86_64}")
 source_aarch64=("${_deb_aarch64}::${_pool}/${_deb_aarch64}")
 noextract=("${_deb_x86_64}" "${_deb_aarch64}")
 sha256sums=('b3a4503b5931f102444bc7015c3cf4e40266cf034e0d682bd2a407dc5b3ee58c')
-sha256sums_x86_64=('96e9fe1a07d7d818fba7fd01645a5ff8ec4a9bc717cb72028cdf586d98ffa731')
-sha256sums_aarch64=('96eadb1c3b3eb2265849c71dd1b95eaa482103b3940ff8a1250fa8eac8986391')
+sha256sums_x86_64=('f5b16493f6d9e5c5553ef8896b33df0e26f8101162660b7598280be5c9f82950')
+sha256sums_aarch64=('5ec94c33be766d11005ff7b7928a9a947c08acc72c47bb7fff08c73b79c39b9b')
 
 package() {
   cd "${srcdir}"
