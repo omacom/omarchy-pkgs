@@ -1,0 +1,269 @@
+From: Akshat Singh Kushwaha <98264660+a3ro-dev@users.noreply.github.com>
+Subject: [PATCH] platform/x86: acer-wmi: support WMID_GUID5 battery charge limit
+
+Add charge_control_end_threshold (80% / 100%) support for Acer laptops
+exposing WMID_GUID5 (79772EC5-04B1-4BFD-843C-61E7F77B6CC9) battery
+health control WMI methods (get method 20, set method 21). Gated on both
+wmi_has_guid(WMID_GUID5) and a successful initial status query so
+machines without WMID_GUID5 battery control are unaffected.
+
+diff --git a/drivers/platform/x86/acer-wmi.c b/drivers/platform/x86/acer-wmi.c
+--- a/drivers/platform/x86/acer-wmi.c
++++ b/drivers/platform/x86/acer-wmi.c
+@@ -36,6 +36,10 @@
+ #include <linux/unaligned.h>
+ #include <linux/bitfield.h>
+ #include <linux/bitmap.h>
++#include <linux/cleanup.h>
++#include <linux/mutex.h>
++#include <linux/power_supply.h>
++#include <acpi/battery.h>
+ 
+ MODULE_AUTHOR("Carlos Corbacho");
+ MODULE_DESCRIPTION("Acer Laptop WMI Extras Driver");
+@@ -74,6 +78,8 @@
+ #define ACER_WMID_GET_GAMING_FAN_BEHAVIOR_METHODID 15
+ #define ACER_WMID_SET_GAMING_FAN_SPEED_METHODID 16
+ #define ACER_WMID_GET_GAMING_FAN_SPEED_METHODID 17
++#define ACER_WMID_GET_BATTERY_HEALTH_CONTROL_STATUS_METHODID 20
++#define ACER_WMID_SET_BATTERY_HEALTH_CONTROL_METHODID 21
+ #define ACER_WMID_SET_GAMING_MISC_SETTING_METHODID 22
+ #define ACER_WMID_GET_GAMING_MISC_SETTING_METHODID 23
+ 
+@@ -109,6 +115,7 @@
+ #define WMID_GUID2		"95764E09-FB56-4E83-B31A-37761F60994A"
+ #define WMID_GUID3		"61EF69EA-865C-4BC3-A502-A0DEBA0CB531"
+ #define WMID_GUID4		"7A4DDFE7-5B5D-40B4-8595-4408E0CC7F56"
++#define WMID_GUID5		"79772EC5-04B1-4BFD-843C-61E7F77B6CC9"
+ 
+ /*
+  * Acer ACPI event GUIDs
+@@ -2764,6 +2771,208 @@
+ 
+ static int acer_wmi_hwmon_init(void);
+ 
++#define ACER_BATTERY_HEALTH_MODE	0x01
++#define ACER_BATTERY_CHARGE_LIMIT_PCT	80
++
++struct acer_wmi_battery_health_status_in {
++	u8 battery_no;
++	u8 function_query;
++	u8 reserved[2];
++} __packed;
++
++struct acer_wmi_battery_health_status_out {
++	u8 function_list;
++	u8 ret[2];
++	u8 function_status[5];
++} __packed;
++
++struct acer_wmi_set_battery_health_in {
++	u8 battery_no;
++	u8 function_mask;
++	u8 function_status;
++	u8 reserved[5];
++} __packed;
++
++struct acer_wmi_set_battery_health_out {
++	u8 ret;
++	u8 reserved;
++} __packed;
++
++static DEFINE_MUTEX(acer_battery_lock);
++static struct device *acer_battery_dev;
++
++static int acer_wmi_battery_health_get(bool *enabled)
++{
++	struct acer_wmi_battery_health_status_in params = {
++		.battery_no = 0x1,
++		.function_query = 0x1,
++	};
++	struct acpi_buffer input = { sizeof(params), &params };
++	struct acpi_buffer output = { ACPI_ALLOCATE_BUFFER, NULL };
++	struct acer_wmi_battery_health_status_out *out;
++	union acpi_object *obj;
++	acpi_status status;
++
++	status = wmi_evaluate_method(WMID_GUID5, 0,
++				     ACER_WMID_GET_BATTERY_HEALTH_CONTROL_STATUS_METHODID,
++				     &input, &output);
++	if (ACPI_FAILURE(status))
++		return -EIO;
++
++	obj = output.pointer;
++	if (!obj || obj->type != ACPI_TYPE_BUFFER ||
++	    obj->buffer.length < sizeof(*out)) {
++		kfree(obj);
++		return -EIO;
++	}
++
++	out = (struct acer_wmi_battery_health_status_out *)obj->buffer.pointer;
++	*enabled = out->function_status[0] != 0;
++	kfree(obj);
++	return 0;
++}
++
++static int acer_wmi_battery_health_set(bool enable)
++{
++	struct acer_wmi_set_battery_health_in params = {
++		.battery_no = 0x1,
++		.function_mask = ACER_BATTERY_HEALTH_MODE,
++		.function_status = enable ? 1 : 0,
++	};
++	struct acpi_buffer input = { sizeof(params), &params };
++	struct acpi_buffer output = { ACPI_ALLOCATE_BUFFER, NULL };
++	union acpi_object *obj;
++	acpi_status status;
++
++	status = wmi_evaluate_method(WMID_GUID5, 0,
++				     ACER_WMID_SET_BATTERY_HEALTH_CONTROL_METHODID,
++				     &input, &output);
++	if (ACPI_FAILURE(status))
++		return -EIO;
++
++	obj = output.pointer;
++	if (!obj || obj->type != ACPI_TYPE_BUFFER ||
++	    obj->buffer.length < sizeof(struct acer_wmi_set_battery_health_out)) {
++		kfree(obj);
++		return -EIO;
++	}
++
++	kfree(obj);
++	return 0;
++}
++
++static int acer_bat_get_property(struct power_supply *psy,
++				 const struct power_supply_ext *ext,
++				 void *data,
++				 enum power_supply_property psp,
++				 union power_supply_propval *val)
++{
++	bool enabled = false;
++	int ret;
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
++		scoped_guard(mutex, &acer_battery_lock)
++			ret = acer_wmi_battery_health_get(&enabled);
++		if (ret)
++			return ret;
++		val->intval = enabled ? ACER_BATTERY_CHARGE_LIMIT_PCT : 100;
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++static int acer_bat_set_property(struct power_supply *psy,
++				 const struct power_supply_ext *ext,
++				 void *data,
++				 enum power_supply_property psp,
++				 const union power_supply_propval *val)
++{
++	bool want;
++	int ret;
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
++		if (val->intval == ACER_BATTERY_CHARGE_LIMIT_PCT)
++			want = true;
++		else if (val->intval == 100)
++			want = false;
++		else
++			return -EINVAL;
++
++		scoped_guard(mutex, &acer_battery_lock)
++			ret = acer_wmi_battery_health_set(want);
++		if (ret)
++			return ret;
++
++		power_supply_changed(psy);
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++static int acer_bat_property_is_writeable(struct power_supply *psy,
++					  const struct power_supply_ext *ext,
++					  void *data,
++					  enum power_supply_property psp)
++{
++	return psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD;
++}
++
++static const enum power_supply_property acer_bat_props[] = {
++	POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
++};
++
++static const struct power_supply_ext acer_bat_ext = {
++	.name			= "acer-wmi-charge-control",
++	.properties		= acer_bat_props,
++	.num_properties		= ARRAY_SIZE(acer_bat_props),
++	.get_property		= acer_bat_get_property,
++	.set_property		= acer_bat_set_property,
++	.property_is_writeable	= acer_bat_property_is_writeable,
++};
++
++static int acer_bat_add(struct power_supply *battery, struct acpi_battery_hook *hook)
++{
++	return power_supply_register_extension(battery, &acer_bat_ext,
++					       acer_battery_dev, NULL);
++}
++
++static int acer_bat_remove(struct power_supply *battery, struct acpi_battery_hook *hook)
++{
++	power_supply_unregister_extension(battery, &acer_bat_ext);
++	return 0;
++}
++
++static struct acpi_battery_hook acer_bat_hook = {
++	.name		= "Acer WMI Battery Charge Control",
++	.add_battery	= acer_bat_add,
++	.remove_battery	= acer_bat_remove,
++};
++
++static void acer_battery_health_init(struct platform_device *device)
++{
++	bool enabled = false;
++	int err;
++
++	if (!IS_REACHABLE(CONFIG_ACPI_BATTERY_HOOKS) || !wmi_has_guid(WMID_GUID5))
++		return;
++
++	scoped_guard(mutex, &acer_battery_lock) {
++		if (acer_wmi_battery_health_get(&enabled))
++			return;
++	}
++
++	acer_battery_dev = &device->dev;
++	err = devm_acpi_battery_hook_register(&device->dev, &acer_bat_hook);
++	if (err) {
++		acer_battery_dev = NULL;
++		pr_warn("Failed to register battery charge control hook: %d\n", err);
++	}
++}
++
+ /*
+  * Platform device
+  */
+@@ -2799,6 +3008,8 @@
+ 			goto error_hwmon;
+ 	}
+ 
++	acer_battery_health_init(device);
++
+ 	return 0;
+ 
+ error_hwmon:
+diff --git a/drivers/platform/x86/Kconfig b/drivers/platform/x86/Kconfig
+--- a/drivers/platform/x86/Kconfig
++++ b/drivers/platform/x86/Kconfig
+@@ -177,6 +177,7 @@
+ 	depends on ACPI_WMI
+ 	depends on ACPI_VIDEO || ACPI_VIDEO = n
+ 	depends on HWMON
++	depends on POWER_SUPPLY || POWER_SUPPLY = n
+ 	select INPUT_SPARSEKMAP
+ 	select LEDS_CLASS
+ 	select NEW_LEDS
