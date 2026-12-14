@@ -895,3 +895,15 @@ only if the previous command succeeded and lane 0 is still active.
 A different command, an inactive lane or a failed status read still
 allows a new attempt. On a test kernel with this and other USB4 changes,
 both ports reached 40 Gb/s with one acknowledgement per insertion.
+
+### PCIe discovery behind a Surface Pro USB4 dock (`3094`)
+
+With an OWC Thunderbolt 10G adapter already plugged into a Satechi
+Thunderbolt 4 Slim Hub, the Surface Pro 12th Edition LCD found the
+adapter's Intel switch but missed its AQC113 Ethernet controller on the
+first scan. The Qualcomm USB4 root complex driver now waits for the
+internal link before scanning the child bus. The wait is limited to
+the non-hotplug port at device 0, function 0 on the observed JHL9480
+switch behind a Goshen Ridge dock on this Surface family. Enumeration
+continues on timeout. The match uses the bridge topology, so other
+adapters with the same switches can also incur the wait.
