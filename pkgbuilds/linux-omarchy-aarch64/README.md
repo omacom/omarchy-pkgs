@@ -907,3 +907,17 @@ the non-hotplug port at device 0, function 0 on the observed JHL9480
 switch behind a Goshen Ridge dock on this Surface family. Enumeration
 continues on timeout. The match uses the bridge topology, so other
 adapters with the same switches can also incur the wait.
+
+### FastRPC context and DMA map leak fixes (`3095`–`3101`)
+
+The seven `misc: fastrpc` fixes Greg Kroah-Hartman sent to Linus in `char-misc-7.4-rc7` (merged into mainline as `c283b6cbdd9c` on 2026-12-11, after `v7.4-rc6`), all `Cc: stable`, taken unchanged in mainline order. With the stock 7.3 driver, a process killed while it runs code on the compute DSP (for example llama.cpp's Hexagon backend killed with SIGKILL mid-generation) leaves its pinned DMA memory and its DSP mappings behind until reboot, about 700 MiB per kill on a Surface Pro 11. With these patches all of it comes back. `drivers/misc/fastrpc.c` is the same in 7.3.6 and 7.3.8 and no other patch here touches it.
+
+- `3095` (`85f055e32e9f`) unregisters the misc devices before clearing `cctx->rpdev` in `fastrpc_rpmsg_remove()`, so an `open()` racing a channel teardown can't dereference a NULL `rpdev`.
+- `3096` (`367972113065`) initialises the channel context and populates the compute-cb sessions before `misc_register()` makes the device node visible, fixing a refcount-on-zero warning and a use-after-free in `fastrpc_rpmsg_callback()`.
+- `3097` (`e8ac43ce9e5e`) removes an unreachable drain of `fl->pending` from `fastrpc_user_free()`.
+- `3098` (`5cb8f2410bee`) drops the reference held for the DSP's response when the channel goes away, so contexts in flight at a subsystem restart, with their DMA maps, are freed.
+- `3099` (`28b1f55cba43`) keeps a signal-interrupted invoke's context on a new `fl->interrupted` list and resumes it on retry, instead of leaking it on `fl->pending` and sending the DSP a duplicate call, which could hang a DSP thread waiting for a reverse-RPC response.
+- `3100` (`f116b7202308`) stops taking an extra reference for DMA handle arguments that share a buffer argument's dma-buf, which left a duplicate mapping and an unbalanced reference count.
+- `3101` (`d2aa638ce218`) makes `3099`'s once-only `put_work` scheduling lock-free (`atomic_xchg()`), because it runs from the GLINK receive interrupt and could spin forever on an `fl->lock` its own CPU held.
+
+Tested as an out-of-tree `fastrpc.ko` built from the same `fastrpc.c` (byte for byte what these patches make of 7.3.8's) against `7.3.6-47-omarchy` on a Microsoft Surface Pro 11 with the LCD (X1P-64-100): in 3 of 3 runs of SIGKILL during llama.cpp generation on the NPU, all pinned memory came back, and generation speed was unchanged. The patched 7.3.8 package itself has not been built or booted. Drop all seven once the base kernel carries them: 7.4, or a 7.3.y stable release that picks them up (7.3.9, released on 2026-12-14, has none).
