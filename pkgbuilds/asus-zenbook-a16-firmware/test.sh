@@ -19,14 +19,17 @@ source "$package_dir/PKGBUILD"
 # Stand in for the unpacked board support package.
 srcdir="$scratch/src"
 bsp="$srcdir/bsp/QualcommBSP"
-mkdir -p "$bsp/Subsystem/qcsubsys_ext_adsp8480" "$bsp/NPU/qcnspmcdm8480" "$bsp/WIFI_BT/qcwlancol8480" "$bsp/GFX/qcdx8480"
+mkdir -p "$bsp/Subsystem/qcsubsys_ext_adsp8480" "$bsp/NPU/qcnspmcdm8480" "$bsp/NPU/qcnspmcdm8480/CDSP" "$bsp/WIFI_BT/qcwlancol8480" "$bsp/GFX/qcdx8480"
 for f in Subsystem/qcsubsys_ext_adsp8480/qcadsp8480.mbn Subsystem/qcsubsys_ext_adsp8480/adsp_dtbs.elf \
   NPU/qcnspmcdm8480/qccdsp8480.mbn NPU/qcnspmcdm8480/cdsp_dtbs.elf \
+  NPU/qcnspmcdm8480/CDSP/fastrpc_shell_unsigned_3 NPU/qcnspmcdm8480/CDSP/fastrpc_shell_3 \
+  NPU/qcnspmcdm8480/CDSP/libc++.so.1 NPU/qcnspmcdm8480/CDSP/libc++abi.so.1 \
   GFX/qcdx8480/qcvss8480.mbn \
   WIFI_BT/qcwlancol8480/bdwlan_qcc2072_1p0_ncm820A.elf; do
   echo "$f" > "$bsp/$f"
 done
-cp "$package_dir/asus,zenbook-a16-ux3607oa.list" "$srcdir/"
+cp "$package_dir/asus,zenbook-a16-ux3607oa.list" "$package_dir/asus-zenbook-a16-npu-hexagon-dsp.yaml" \
+  "$package_dir/asus-zenbook-a16-npu-environment.conf" "$srcdir/"
 
 pkgdir="$scratch/pkg"
 (cd "$srcdir" && package)
@@ -40,6 +43,18 @@ done
 [[ $(xz -dc "$fw/ath12k/QCC2072/hw1.0/board.bin.xz") == WIFI_BT/qcwlancol8480/bdwlan_qcc2072_1p0_ncm820A.elf ]] ||
   fail "installs the NCM820A board data as ath12k's board.bin"
 [[ -z $(find "$fw" -type f ! -name '*.xz') ]] || fail "installs no firmware path linux-firmware could also ship"
+
+cdsp="$pkgdir/usr/share/qcom/glymur/ASUSTeK/UX3607OA/dsp/cdsp"
+for f in fastrpc_shell_unsigned_3 fastrpc_shell_3 'libc++.so.1' 'libc++abi.so.1'; do
+  [[ $(cat "$cdsp/$f") == *"NPU/qcnspmcdm8480/CDSP/$f"* ]] || fail "installs $f where libcdsprpc looks for the CDSP shell"
+done
+yaml="$pkgdir/usr/share/qcom/conf.d/hexagon-dsp-binaries-ux3607oa.yaml"
+[[ -f $yaml ]] || fail "installs the conf.d YAML that maps the model to the shell"
+grep -qx '  "ASUS Zenbook A16 (UX3607OA)":' "$yaml" || fail "maps the UX3607OA model name to a DSP library path"
+grep -qx '    CDSP_ARCH: v81' "$yaml" || fail "declares Hexagon v81 for the CDSP"
+envconf="$pkgdir/usr/lib/environment.d/60-hexagon-npu-zenbook-a16.conf"
+[[ -f $envconf ]] || fail "installs the environment.d entry the CDSP firmware needs to drain dspqueues"
+grep -qx 'DSPQUEUE_QUEUE_MONITOR=2' "$envconf" || fail "sets DSPQUEUE_QUEUE_MONITOR=2 for dspqueue clients"
 
 list="$pkgdir/usr/share/qcom-firmware-extract/provided.d/asus,zenbook-a16-ux3607oa.list"
 [[ -f $list ]] || fail "tells qcom-firmware-extract which firmware the board does not need from Windows"

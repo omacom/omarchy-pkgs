@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -31,9 +32,18 @@ from typing import Any
 DB_NAME = "omarchy.db.tar.zst"
 FILES_NAME = "omarchy.files.tar.zst"
 DEFAULT_PART_SIZE = 64 * 1024 * 1024
+PREPARE_WORKERS = 6
 BUILD_PR_WORKFLOW = ".github/workflows/build-pr.yml"
 PUBLISH_WORKFLOW = ".github/workflows/publish.yml"
-NON_BUILD_ENTRIES = frozenset({".omarchy", "test.sh", "tests"})
+EFI_TARGETS: frozenset[tuple[str, str]] = frozenset({
+    ("linux-omarchy", "x86_64"),
+    ("linux-omarchy-efi-signed", "aarch64"),
+    ("systemd-boot-omarchy-signed", "x86_64"),
+    ("systemd-boot-omarchy-signed", "aarch64"),
+    ("fwupd-efi-omarchy-signed", "x86_64"),
+    ("fwupd-efi-omarchy-signed", "aarch64"),
+})
+NON_BUILD_ENTRIES = frozenset({".omarchy", "keys", "test.sh", "tests"})
 ZERO_SHA = "0" * 40
 UA = "omarchy-shadow-release"
 RETRYABLE_HTTP_STATUS = frozenset({429, 500, 502, 503, 504})
@@ -47,14 +57,16 @@ SIGNER_AUDIENCE = "omarchy-signer"
 INTAKE_AUDIENCE = "pkgs-intake"
 PUBLISH_AUDIENCE = "pkgs-publish"
 
-_STATIC_PKGVER_RE = re.compile(r"^[0-9A-Za-z._+]+$")
+_STATIC_PKGVER_RE = re.compile(r"^[0-9A-Za-z._+][0-9A-Za-z._+~]*$")
 _STATIC_PKGREL_RE = re.compile(r"^[0-9]+(\.[0-9]+)*$")
 _STATIC_EPOCH_RE = re.compile(r"^[0-9]+$")
-_SAFE_PARAM_EXP_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[0-9]+|[@*])\]|:[0-9]*(?::[0-9]*)?|(?:##?|%%?|//?|[,\^]{1,2})[^$`=:\[\]()]*)?$")
+_SAFE_PARAM_EXP_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[0-9]+|[@*])\]|:[0-9]*(?::[0-9]*)?|(?:##?|%%?|//?|[,\^]{1,2})[^$`=:()]*)?$")
 _FUNC_VER_MUTATE_RE = re.compile(
     r"\b(?:epoch|pkgver|pkgrel)\s*(?:\+?=|\+\+|--)"
-    r"|\b(?:printf\s+-v|read|declare|local|typeset|export|readonly|unset)\b[^#\n]*\b(?:epoch|pkgver|pkgrel)\b"
-    r"|\bfunction\s+pkgver\b|\bpkgver\s*\("
+    r"|(?:^|[ \t;&|()])(?:printf[ \t]+-v|read|declare|local|typeset|export|readonly|unset)\b[^\n]*?[ \t]+['\"]?(?:epoch|pkgver|pkgrel)(?=$|[ \t=;'\"\[)\n])"
+    r"|(?:^|[ \t;&|()])(?:declare|local|typeset)\b[^\n]*?[ \t]+-[A-Za-z]*n\b"
+    r"|\bfunction\s+pkgver\b|\bpkgver\s*\(",
+    re.MULTILINE,
 )
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _FUNC_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.+@-]*")
@@ -145,6 +157,77 @@ def gh_json(path: str, token: str) -> Any:
     return json.loads(body)
 
 
+class _GhCache:
+    """Thread-safe single-flight cache of read-only GitHub REST lookups per invocation."""
+
+    def __init__(self, token: str) -> None:
+        self.token = token
+        self._lock = threading.Lock()
+        self._inflight: dict[str, threading.Lock] = {}
+        self._values: dict[str, tuple[bool, Any]] = {}
+
+    def get(self, key: str, loader: Callable[[], Any]) -> Any:
+        with self._lock:
+            if key in self._values:
+                ok, res = self._values[key]
+                if ok:
+                    return res
+                raise res
+            key_lock = self._inflight.setdefault(key, threading.Lock())
+        with key_lock:
+            with self._lock:
+                if key in self._values:
+                    ok, res = self._values[key]
+                    if ok:
+                        return res
+                    raise res
+            try:
+                val = loader()
+            except Exception as exc:
+                with self._lock:
+                    self._values[key] = (False, exc)
+                raise
+            with self._lock:
+                self._values[key] = (True, val)
+            return val
+
+    def json(self, path: str) -> Any:
+        return self.get(f"json:{path}", lambda: gh_json(path, self.token))
+
+    def run_artifacts(self, repo: str, run_id: int) -> dict[str, list[dict[str, Any]]]:
+        def load() -> dict[str, list[dict[str, Any]]]:
+            by_name: dict[str, list[dict[str, Any]]] = {}
+            page = 1
+            while True:
+                data = gh_json(f"/repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100&page={page}", self.token)
+                batch = data.get("artifacts", [])
+                for art in batch:
+                    if not art.get("expired"):
+                        by_name.setdefault(str(art.get("name", "")), []).append(art)
+                total = data.get("total_count")
+                if len(batch) < 100 or (total is not None and page * 100 >= int(total)):
+                    break
+                page += 1
+            return by_name
+
+        return self.get(f"run_arts:{repo}:{run_id}", load)
+
+    def is_ancestor(self, repo: str, base: str, head: str) -> bool:
+        return bool(self.get(f"anc:{repo}:{base}:{head}", lambda: gh_is_ancestor(repo, self.token, base, head)))
+
+    def index_bytes(self, repo: str, artifact_id: int) -> bytes:
+        def load() -> bytes:
+            status, _, raw = http_req(
+                lambda: gh_artifact_url(repo, artifact_id, self.token, retry=False),
+                timeout=60.0,
+            )
+            if status != 200:
+                raise RuntimeError(f"index artifact {artifact_id} download: HTTP {status}")
+            return raw
+
+        return self.get(f"idx:{repo}:{artifact_id}", load)
+
+
 def gh_is_ancestor(repo: str, token: str, base: str, head: str) -> bool:
     if base == head:
         return True
@@ -159,8 +242,9 @@ def gh_is_ancestor(repo: str, token: str, base: str, head: str) -> bool:
     return json.loads(body).get("status") in ("ahead", "identical")
 
 
-def gh_non_pkg_tree(repo: str, token: str, ref: str) -> dict[str, str]:
-    data = gh_json(f"/repos/{repo}/git/trees/{urllib.parse.quote(ref)}", token)
+def gh_non_pkg_tree(repo: str, token: str, ref: str, *, cache: _GhCache | None = None) -> dict[str, str]:
+    path = f"/repos/{repo}/git/trees/{urllib.parse.quote(ref)}"
+    data = cache.json(path) if cache is not None else gh_json(path, token)
     if data.get("truncated"):
         raise RuntimeError(f"GitHub root tree at {ref} is truncated")
     return {
@@ -373,7 +457,8 @@ def static_pkgbuild_version(text: str) -> str | None:
 
     def skip_brace_block() -> bool:
         nonlocal i
-        start, depth = i, 0
+        parts: list[str] = []
+        seg, depth = i, 0
         while i < n:
             c = s[i]
             if c == "\\":
@@ -385,8 +470,10 @@ def static_pkgbuild_version(text: str) -> str | None:
                 if not skip_dquote(False):
                     return False
             elif c == "#" and (i == 0 or s[i - 1] in (" ", "\t", "\n", ";")):
+                parts.append(s[seg:i])
                 nl = s.find("\n", i)
-                i = n if nl < 0 else nl + 1
+                i = n if nl < 0 else nl
+                seg = i
             elif c == "{":
                 depth += 1
                 i += 1
@@ -394,7 +481,8 @@ def static_pkgbuild_version(text: str) -> str | None:
                 depth -= 1
                 i += 1
                 if depth == 0:
-                    return not _FUNC_VER_MUTATE_RE.search(s[start:i])
+                    parts.append(s[seg:i])
+                    return not _FUNC_VER_MUTATE_RE.search("".join(parts))
             else:
                 i += 1
         return False
@@ -415,6 +503,9 @@ def static_pkgbuild_version(text: str) -> str | None:
             name, i = m2.group(0), m2.end()
             is_assign = False
         else:
+            if name.endswith("+") and i < n and s[i] == "=":
+                name = name[:-1]
+                i -= 1
             is_assign = i < n and (s[i] == "=" or s.startswith("+=", i))
         if not is_assign:
             skip_hws()
@@ -598,12 +689,13 @@ def filter_live_db(
     return len(kept)
 
 
-def gh_pkg_tree(repo: str, token: str, ref: str, pkg_dir: str) -> str:
+def gh_pkg_tree(repo: str, token: str, ref: str, pkg_dir: str, *, cache: _GhCache | None = None) -> str:
     """Return the Git tree SHA of pkgbuilds/<pkg_dir> at ref."""
     proc = subprocess.run(["git", "rev-parse", f"{ref}:pkgbuilds/{pkg_dir}"], capture_output=True, text=True, check=False)
     if proc.returncode == 0 and proc.stdout.strip():
         return proc.stdout.strip()
-    data = gh_json(f"/repos/{repo}/git/trees/{urllib.parse.quote(f'{ref}:pkgbuilds')}", token)
+    path = f"/repos/{repo}/git/trees/{urllib.parse.quote(f'{ref}:pkgbuilds')}"
+    data = cache.json(path) if cache is not None else gh_json(path, token)
     if data.get("truncated"):
         raise RuntimeError(f"git tree {ref}:pkgbuilds truncated")
     for e in data.get("tree", []):
@@ -612,15 +704,27 @@ def gh_pkg_tree(repo: str, token: str, ref: str, pkg_dir: str) -> str:
     return ""
 
 
-def _find_named_index(repo: str, token: str, run_id: int, sha: str, pkg_dir: str, tree: str, name: str) -> dict[str, Any] | None:
-    q = urllib.parse.quote(name)
+def _find_named_index(
+    repo: str,
+    token: str,
+    run_id: int,
+    sha: str,
+    pkg_dir: str,
+    tree: str,
+    name: str,
+    *,
+    allow_pr_fallback: bool = True,
+    cache: _GhCache | None = None,
+) -> dict[str, Any] | None:
+    gh = cache if cache is not None else _GhCache(token)
     if run_id > 0:
-        for art in gh_json(f"/repos/{repo}/actions/runs/{run_id}/artifacts?name={q}&per_page=10", token).get("artifacts", []):
-            if art.get("name") == name and not art.get("expired"):
-                return art
+        run_arts = gh.run_artifacts(repo, run_id).get(name, [])
+        if run_arts:
+            return run_arts[0]
 
+    q = urllib.parse.quote(name)
     arts = [
-        a for a in gh_json(f"/repos/{repo}/actions/artifacts?name={q}&per_page=100", token).get("artifacts", [])
+        a for a in gh.json(f"/repos/{repo}/actions/artifacts?name={q}&per_page=100").get("artifacts", [])
         if a.get("name") == name and not a.get("expired")
     ]
     pr_fallback: dict[str, Any] | None = None
@@ -628,7 +732,7 @@ def _find_named_index(repo: str, token: str, run_id: int, sha: str, pkg_dir: str
         wrun = (art.get("workflow_run") or {}).get("id")
         if not wrun:
             continue
-        run = gh_json(f"/repos/{repo}/actions/runs/{wrun}", token)
+        run = gh.json(f"/repos/{repo}/actions/runs/{wrun}")
         if run.get("status") != "completed":
             continue
         rpath, revent = run.get("path", ""), run.get("event", "")
@@ -641,16 +745,16 @@ def _find_named_index(repo: str, token: str, run_id: int, sha: str, pkg_dir: str
 
         # Prefer verified earlier publish.yml push rebuilds/EFI repacks on master.
         if rpath == PUBLISH_WORKFLOW and revent == "push" and head_branch == "master" and head_repo_id == repo_id:
-            if gh_is_ancestor(repo, token, head_sha, sha):
+            if gh.is_ancestor(repo, head_sha, sha):
                 return art
             continue
 
-        if pr_fallback is not None or rpath != BUILD_PR_WORKFLOW or revent != "pull_request":
+        if not allow_pr_fallback or pr_fallback is not None or rpath != BUILD_PR_WORKFLOW or revent != "pull_request":
             continue
         owner = (head_repo.get("owner") or {}).get("login", "")
         if not owner:
             continue
-        pulls = gh_json(f"/repos/{repo}/pulls?state=all&head={urllib.parse.quote(f'{owner}:{head_branch}')}&per_page=100", token)
+        pulls = gh.json(f"/repos/{repo}/pulls?state=all&head={urllib.parse.quote(f'{owner}:{head_branch}')}&per_page=100")
         if any((pr.get("base") or {}).get("ref") != "master" for pr in pulls):
             continue
         merged_prs = [
@@ -661,35 +765,48 @@ def _find_named_index(repo: str, token: str, run_id: int, sha: str, pkg_dir: str
         # Exact PR head match first, then reused earlier commit on a multi-commit PR.
         for pr in merged_prs:
             pr_head = (pr.get("head") or {}).get("sha", "")
-            if pr_head == head_sha and gh_is_ancestor(repo, token, pr["merge_commit_sha"], sha):
+            if pr_head == head_sha and gh.is_ancestor(repo, pr["merge_commit_sha"], sha):
                 pr_fallback = art
                 break
         if pr_fallback is not None:
             continue
         for pr in merged_prs:
             pr_head = (pr.get("head") or {}).get("sha", "")
-            if pr_head and gh_is_ancestor(repo, token, head_sha, pr_head) and gh_is_ancestor(repo, token, pr["merge_commit_sha"], sha):
-                if gh_pkg_tree(repo, token, pr_head, pkg_dir) == tree and gh_non_pkg_tree(repo, token, head_sha) == gh_non_pkg_tree(repo, token, pr_head):
+            if pr_head and gh.is_ancestor(repo, head_sha, pr_head) and gh.is_ancestor(repo, pr["merge_commit_sha"], sha):
+                if gh_pkg_tree(repo, token, pr_head, pkg_dir, cache=gh) == tree and gh_non_pkg_tree(repo, token, head_sha, cache=gh) == gh_non_pkg_tree(repo, token, pr_head, cache=gh):
                     pr_fallback = art
                     break
     return pr_fallback
 
 
 def find_index_artifact(
-    repo: str, token: str, run_id: int, sha: str, pkg_dir: str, arch: str, tree: str
+    repo: str,
+    token: str,
+    run_id: int,
+    sha: str,
+    pkg_dir: str,
+    arch: str,
+    tree: str,
+    *,
+    cache: _GhCache | None = None,
+    load_data: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Find pkg_dir's index artifact, falling back to x86_64 only for arch=(any)."""
+    gh = cache if cache is not None else _GhCache(token)
     candidates = [(f"index-{pkg_dir}-{arch}-{tree}.json", False)]
     if arch != "x86_64":
         candidates.append((f"index-{pkg_dir}-x86_64-{tree}.json", True))
     for name, any_only in candidates:
-        art = _find_named_index(repo, token, run_id, sha, pkg_dir, tree, name)
+        art = _find_named_index(
+            repo, token, run_id, sha, pkg_dir, tree, name,
+            allow_pr_fallback=(pkg_dir, arch) not in EFI_TARGETS,
+            cache=gh,
+        )
         if art is None:
             continue
-        status, _, raw = http_req(lambda aid=int(art["id"]): gh_artifact_url(repo, aid, token, retry=False), timeout=60.0)
-        if status != 200:
-            raise RuntimeError(f"index artifact {art['id']} download: HTTP {status}")
-        data = json.loads(raw)
+        if not load_data and not any_only:
+            return art, {}
+        data = json.loads(gh.index_bytes(repo, int(art["id"])))
         pkgs = data.get("packages") or []
         if not any_only or (pkgs and all(p.get("file", "").endswith("-any.pkg.tar.zst") for p in pkgs)):
             return art, data
@@ -733,6 +850,7 @@ def cmd_missing(args: argparse.Namespace) -> int:
     token = os.environ.get("GH_TOKEN", "")
     if not token:
         raise RuntimeError("GH_TOKEN is required")
+    cache = _GhCache(token)
     for arch in args.arches:
         shadow_base = f"{args.repo_url.rstrip('/')}/{args.channel}/{arch}"
         prev_state = fetch_prev_manifest(shadow_base)
@@ -745,23 +863,31 @@ def cmd_missing(args: argparse.Namespace) -> int:
         changed = sorted(d for d, t in head_trees.items() if prev_trees.get(d) != t)
         if not changed:
             continue
-        prev_versions: dict[str, str] | None = None
-        for d in changed:
+
+        def load_prev_versions() -> dict[str, str]:
+            obj = {o["name"]: o for o in prev["objects"]}[DB_NAME]
+            with tempfile.TemporaryDirectory(prefix="shadow-missing-") as td:
+                db_path = Path(td) / DB_NAME
+                download_file(f"{shadow_base}/{DB_NAME}?{time.time_ns()}", db_path, sha=obj["sha256"], size=int(obj["size"]))
+                return db_package_versions(db_path)
+
+        def is_missing(d: str) -> bool:
             try:
-                find_index_artifact(args.repo, token, args.run_id, args.sha, d, arch, head_trees[d])
-                continue
+                find_index_artifact(args.repo, token, args.run_id, args.sha, d, arch, head_trees[d], cache=cache, load_data=False)
+                return False
             except ArtifactNotFoundError:
                 pass
             if d in prev_trees:
-                if prev_versions is None:
-                    obj = {o["name"]: o for o in prev["objects"]}[DB_NAME]
-                    with tempfile.TemporaryDirectory(prefix="shadow-missing-") as td:
-                        db_path = Path(td) / DB_NAME
-                        download_file(f"{shadow_base}/{DB_NAME}?{time.time_ns()}", db_path, sha=obj["sha256"], size=int(obj["size"]))
-                        prev_versions = db_package_versions(db_path)
+                prev_versions = cache.get(f"prev_versions:{arch}", load_prev_versions)
                 if is_verified_unchanged(prev_sha, args.sha, d, prev_owners, head_owners, prev_versions):
-                    continue
-            print(f"{d}\t{arch}")
+                    return False
+            return True
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=PREPARE_WORKERS) as pool:
+            missing_flags = list(pool.map(is_missing, changed))
+        for d, missing in zip(changed, missing_flags):
+            if missing:
+                print(f"{d}\t{arch}")
     return 0
 
 
@@ -769,6 +895,7 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     token = os.environ.get("GH_TOKEN", "")
     if not token:
         raise RuntimeError("GH_TOKEN is required")
+    cache = _GhCache(token)
     out_dir = Path(args.out).resolve()
     db_dir = out_dir / "db"
     shutil.rmtree(db_dir, ignore_errors=True)
@@ -786,14 +913,19 @@ def cmd_prepare(args: argparse.Namespace) -> int:
         built: set[str] = set()
         if args.before_sha and args.before_sha != ZERO_SHA:
             diff = git_out("diff", "--name-only", f"{args.before_sha}..{args.sha}", "--", "pkgbuilds").decode("utf-8")
-            for d in sorted({p.split("/")[1] for p in diff.splitlines() if p.startswith("pkgbuilds/") and p.count("/") >= 2}):
-                if d not in head_trees:
-                    continue
+            candidates = sorted({p.split("/")[1] for p in diff.splitlines() if p.startswith("pkgbuilds/") and p.count("/") >= 2 and p.split("/")[1] in head_trees})
+
+            def resolve_gen1(d: str) -> tuple[str, tuple[dict[str, Any], dict[str, Any]] | None]:
                 try:
-                    builds.append(find_index_artifact(args.repo, token, args.run_id, args.sha, d, args.arch, head_trees[d]))
-                    built.add(d)
+                    return d, find_index_artifact(args.repo, token, args.run_id, args.sha, d, args.arch, head_trees[d], cache=cache)
                 except ArtifactNotFoundError:
-                    pass
+                    return d, None
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=PREPARE_WORKERS) as pool:
+                for d, found in pool.map(resolve_gen1, candidates):
+                    if found is not None:
+                        builds.append(found)
+                        built.add(d)
         adopt_dirs = set(head_trees) - built
         print(f"prepare {args.channel}/{args.arch}: generation 1 (built={len(built)}, adopt={len(adopt_dirs)})")
     else:
@@ -810,14 +942,21 @@ def cmd_prepare(args: argparse.Namespace) -> int:
             obj = prev_objs[name]
             download_file(f"{shadow_base}/{name}?{time.time_ns()}", db_dir / "previous" / name, sha=obj["sha256"], size=int(obj["size"]))
         prev_versions = db_package_versions(db_dir / "previous" / DB_NAME)
-        for d in changed:
+
+        def resolve_changed(d: str) -> tuple[str, tuple[dict[str, Any], dict[str, Any]] | None]:
             try:
-                builds.append(find_index_artifact(args.repo, token, args.run_id, args.sha, d, args.arch, head_trees[d]))
+                return d, find_index_artifact(args.repo, token, args.run_id, args.sha, d, args.arch, head_trees[d], cache=cache)
             except ArtifactNotFoundError:
                 if d in prev_trees and is_verified_unchanged(prev_sha, args.sha, d, prev_owners, head_owners, prev_versions):
+                    return d, None
+                raise
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=PREPARE_WORKERS) as pool:
+            for d, found in pool.map(resolve_changed, changed):
+                if found is None:
                     unchanged.append(d)
                 else:
-                    raise
+                    builds.append(found)
         if not builds:
             print(f"prepare {args.channel}/{args.arch}: all changed directories are unchanged ({unchanged}); skipping")
             write_output({f"need_{args.arch}": "false"})
@@ -831,20 +970,32 @@ def cmd_prepare(args: argparse.Namespace) -> int:
         (work / "pkgs").mkdir()
         (work / "out").mkdir()
         built_files: list[str] = []
-        for idx_art, idx_data in builds:
-            idx_run = int((idx_art.get("workflow_run") or {}).get("id", args.run_id))
-            pkg_reqs.append({"artifact_id": int(idx_art["id"])})
-            for entry in idx_data["packages"]:
-                fname = entry["file"]
-                aname = fname.replace(":", "%3A")
-                arts = gh_json(f"/repos/{args.repo}/actions/runs/{idx_run}/artifacts?name={urllib.parse.quote(aname)}&per_page=10", token)
-                matched = [a for a in arts.get("artifacts", []) if a.get("name") == aname and not a.get("expired")]
-                if len(matched) != 1:
-                    raise RuntimeError(f"expected 1 artifact {aname!r} in run {idx_run}, got {len(matched)}")
-                aid = int(matched[0]["id"])
-                download_file(lambda a=aid: gh_artifact_url(args.repo, a, token, retry=False), work / "pkgs" / fname, sha=entry["sha256"], size=int(entry["size"]))
-                built_files.append(fname)
-                sources[fname] = aid
+        idx_runs = list(dict.fromkeys(int((idx_art.get("workflow_run") or {}).get("id", args.run_id)) for idx_art, _ in builds))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=PREPARE_WORKERS) as pool:
+            list(pool.map(lambda r: cache.run_artifacts(args.repo, r), idx_runs))
+            downloads: list[tuple[int, str, str, int]] = []
+            for idx_art, idx_data in builds:
+                idx_run = int((idx_art.get("workflow_run") or {}).get("id", args.run_id))
+                pkg_reqs.append({"artifact_id": int(idx_art["id"])})
+                run_arts = cache.run_artifacts(args.repo, idx_run)
+                for entry in idx_data["packages"]:
+                    fname = entry["file"]
+                    if fname in sources:
+                        raise RuntimeError(f"duplicate package file {fname!r} in prepared builds")
+                    aname = fname.replace(":", "%3A")
+                    matched = run_arts.get(aname, [])
+                    if len(matched) != 1:
+                        raise RuntimeError(f"expected 1 artifact {aname!r} in run {idx_run}, got {len(matched)}")
+                    aid = int(matched[0]["id"])
+                    built_files.append(fname)
+                    sources[fname] = aid
+                    downloads.append((aid, fname, entry["sha256"], int(entry["size"])))
+
+            def fetch_pkg(item: tuple[int, str, str, int]) -> None:
+                aid, fname, sha, size = item
+                download_file(lambda a=aid: gh_artifact_url(args.repo, a, token, retry=False), work / "pkgs" / fname, sha=sha, size=size)
+
+            list(pool.map(fetch_pkg, downloads))
 
         prefix = "/work" if args.arch_image else str(work.resolve())
         pack_lines: list[str] = []
