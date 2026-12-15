@@ -43,4 +43,5 @@ Standalone `aarch64` kernel package for CIX Sky1 (CD8180) systems under EDK2 UEF
 ## Hardware notes
 
 - Tested on Radxa Orion O6 (EDK2 BIOS 1.3.3 / 2.0.2 in ACPI mode) and Radxa Orion O6N (EDK2 BIOS 1.3.1 in ACPI mode): NVMe root over Cadence PCIe, `linlon_dp` + `trilin_dpsub` DisplayPort/HDMI KMS, Mali-G720 (`panthor` with `arm/mali/arch12.8/mali_csffw.bin` and `vulkan-panfrost`), DisplayPort audio (`snd_soc_sky1_sound_card`) plus Orion O6 ALC256 analog jack (`snd_hda_cix_ipbloq`), SBSA watchdog (`sbsa_gwdt`), dual-role USB-C/PD (`cdnsp-sky1` + `rts5453`), and RTL8126 / RTL8125B Ethernet.
-- Requires `clk_ignore_unused cma=512M` on the kernel command line and `pwm_bl`, `linlon_dp`, `trilin_dpsub` in the initramfs for early DisplayPort/HDMI handoff (configured by `install/hardware/radxa/orion.sh` in Omarchy).
+- Reserves a 512 MiB CMA area by default (`CONFIG_CMA_SIZE_MBYTES=512`) for `linlondp` scanout buffers; without it no CMA is reserved, fbdev setup fails with `-ENOMEM` and compositors fall back to modes as small as 1280x800 on 4K displays. A `cma=` kernel parameter still overrides the default.
+- Requires `clk_ignore_unused` on the kernel command line and `pwm_bl`, `linlon_dp`, `trilin_dpsub` in the initramfs for early DisplayPort/HDMI handoff (configured by `install/hardware/radxa/orion.sh` in Omarchy, which also passes `cma=512M`).
