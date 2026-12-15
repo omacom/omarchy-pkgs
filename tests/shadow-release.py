@@ -512,16 +512,20 @@ class ShadowReleaseTests(unittest.TestCase):
             self.assertNotIn(name, jobs["result"]["needs"])
             self.assertNotIn(name, jobs["publish"]["needs"])
 
-        # Publish uploads EFI-repacked packages using trusted $/ action refs
+        # Publish uploads EFI-repacked and module-signed packages using trusted $/ action refs
         pub_steps = jobs["publish"]["steps"]
-        efi_uploads = [s for s in pub_steps if s.get("uses") == "$/.github/actions/upload-packages"]
-        self.assertEqual({(s["with"]["dir"], s["with"]["arch"]) for s in efi_uploads}, {
+        repack_uploads = [s for s in pub_steps if s.get("uses") == "$/.github/actions/upload-packages"]
+        self.assertEqual({(s["with"]["dir"], s["with"]["arch"]) for s in repack_uploads}, {
             ("linux-omarchy", "x86_64"),
             ("linux-omarchy-efi-signed", "aarch64"),
             ("systemd-boot-omarchy-signed", "x86_64"),
             ("systemd-boot-omarchy-signed", "aarch64"),
             ("fwupd-efi-omarchy-signed", "x86_64"),
             ("fwupd-efi-omarchy-signed", "aarch64"),
+            ("linux-omarchy-modules", "x86_64"),
+            ("linux-omarchy-aarch64-modules", "aarch64"),
+            ("linux-omarchy-eevdf-modules", "x86_64"),
+            ("linux-omarchy-muqss-modules", "x86_64"),
         })
         self.assertFalse(any(str(s.get("uses", "")).startswith("./") for j in jobs.values() for s in j.get("steps", [])))
 

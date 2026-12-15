@@ -435,7 +435,7 @@ test('build-pr.yml runs gate before planning and package build jobs', () => {
   assert.equal(changes.condition, "needs.gate.outputs.trusted == 'true'");
   assert.deepEqual(build.needs, ['changes']);
   assert.equal(build.condition, "needs.changes.outputs.count != '0'");
-  assert.deepEqual([...result.needs].sort(), ['build', 'changes', 'gate', 'simulate']);
+  assert.deepEqual([...result.needs].sort(), ['build', 'build-modules', 'changes', 'gate', 'simulate']);
   assert.equal(result.condition, 'always()');
 
   const behindGate = (name, seen = new Set()) => {
@@ -597,13 +597,15 @@ function report({
   gate = 'success',
   changes = gate === 'success' && trusted === 'true' ? 'success' : 'skipped',
   build = 'skipped',
-  simulate = build === 'success' ? 'success' : 'skipped',
+  buildModules = 'skipped',
+  simulate = build === 'success' || buildModules === 'success' ? 'success' : 'skipped',
   simCount = build === 'success' ? '1' : '0',
 } = {}) {
   const needs = {
     gate: { result: gate, outputs: { trusted, vouch_status: vouch } },
     changes: { result: changes, outputs: { empty } },
     build: { result: build },
+    'build-modules': { result: buildModules },
     simulate: { result: simulate },
   };
   // The reporting expressions use &&, || and string equality, with the
@@ -614,7 +616,7 @@ function report({
   const summaryPath = join(directory, 'summary');
   try {
     const result = spawnSync('bash', ['-e', '-c', render(resultScript)], {
-      env: { ...process.env, GITHUB_STEP_SUMMARY: summaryPath, SIMULATE_RESULT: simulate, SIM_COUNT: simCount }, encoding: 'utf8',
+      env: { ...process.env, GITHUB_STEP_SUMMARY: summaryPath, SIMULATE_RESULT: simulate, SIM_COUNT: simCount, BUILD_MODULES_RESULT: buildModules }, encoding: 'utf8',
     });
     return { name: render(resultName), ...result,
       summary: result.stdout.includes('::notice::') ? readFileSync(summaryPath, 'utf8') : '' };
@@ -669,6 +671,7 @@ for (const [name, overrides] of [
   ['unskipped planning on untrusted PR', { changes: 'success' }],
   ['empty PR', { trusted: 'true', empty: 'true' }],
   ['cancelled build', { trusted: 'true', build: 'cancelled' }],
+  ['failed build-modules', { trusted: 'true', buildModules: 'failure' }],
 ]) {
   test(`${name} fails the required result instead of masquerading as pending approval`, () => {
     const result = report(overrides);
@@ -1198,7 +1201,7 @@ test('auto-merge requires bot status and rejects human, collaborator, vouched, a
 });
 
 test('auto-merge leaves EFI-signed kernel and bootloader recipes for manual review', () => {
-  for (const dir of ['linux-omarchy', 'linux-omarchy-efi-signed', 'systemd-boot-omarchy-signed', 'fwupd-efi-omarchy-signed']) {
+  for (const dir of ['linux-omarchy', 'linux-omarchy-efi-signed', 'systemd-boot-omarchy-signed', 'fwupd-efi-omarchy-signed', 'linux-omarchy-modules', 'linux-omarchy-aarch64-modules', 'linux-omarchy-eevdf-modules', 'linux-omarchy-muqss-modules']) {
     const files = [{ filename: `pkgbuilds/${dir}/PKGBUILD` }];
     const decision = decide({ pr: mergeable({ changed_files: 1 }), files, vouchStatus: 'bot', repository });
     assert.equal(decision.enable, false, dir);

@@ -8,6 +8,12 @@ all call it.
 Within one `bin/build` run, the build system handles dependencies between the
 packages it was asked to build. CI builds each package in its own job, so a
 PR's packages do not see each other's fresh builds; they resolve from `edge`.
+The one exception is out-of-tree kernel modules (`linux-omarchy*-modules`),
+which run in `build-modules` after `build`: when a PR updates both a kernel
+and its modules, `build-modules` downloads the same-run kernel headers
+artifact into `build-output/edge/<arch>` with `OMARCHY_KEEP_BUILD_WORKSPACE=1`
+(otherwise staging live `edge` headers) and records the exact headers digest
+in `index-*.json`.
 
 1. Plans dependency order once, including `depends`, `makedepends`,
    `checkdepends`, and their architecture-specific arrays.

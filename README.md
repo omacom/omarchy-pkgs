@@ -290,10 +290,14 @@ where they are behind. Naming a fast-ring package here repairs a channel that
 never got it, such as one that joined the fast ring after its last build.
 
 EFI-signed packages (`linux-omarchy` on `x86_64`, `linux-omarchy-efi-signed` on
-`aarch64`, `systemd-boot-omarchy-signed`, and `fwupd-efi-omarchy-signed`) refuse `workflow_dispatch`: they
-are signed automatically during a merged `push` run in `sign-efi`. To recover a failed EFI
-publish, rerun the merged push (`gh run rerun <run-id> --failed`), or bump
-`pkgrel` in an approved PR if the PR build artifact expired.
+`aarch64`, `systemd-boot-omarchy-signed`, and `fwupd-efi-omarchy-signed`) and
+out-of-tree kernel module packages (`linux-omarchy-modules`,
+`linux-omarchy-eevdf-modules`, `linux-omarchy-muqss-modules` on `x86_64`, and
+`linux-omarchy-aarch64-modules` on `aarch64`) refuse `workflow_dispatch`: they
+are signed automatically during a merged `push` run in `sign-efi` or
+`sign-modules`. To recover a failed EFI or module publish, rerun the merged
+push (`gh run rerun <run-id> --failed`), or bump `pkgrel` in an approved PR if
+the PR build artifact expired.
 
 For a run that failed, see [When a publish fails](#when-a-publish-fails).
 
@@ -527,8 +531,8 @@ checkout, so the publish job, under its lock, refuses one whose recipes master
 has changed since, by hand or not: once newer merges changed all of them they
 publish them themselves, and once they changed some, the post names the rest.
 A cancelled run is not retried, nor one whose workflow predates that refusal. After a post, read the failure and republish
-with a dispatch, or for an EFI package rerun the push as above while master
-still holds its recipes, or bump `pkgrel`.
+with a dispatch, or for an EFI or module-signed package rerun the push as above
+while master still holds its recipes, or bump `pkgrel`.
 
 Retrying leaves some gaps. A partial rerun can copy a newer build of the same
 version into a channel edge already took an older one into. A pin check covers
@@ -615,9 +619,12 @@ is not a draft, and changes only packages: files under `pkgbuilds/`, new files
 under `tests/`, and the lines of `release/owners.json` that
 `bin/release-owners` writes. Anything from a human author, or anything touching
 workflows, `test.yml` included, scripts, build tooling, an existing test, or an
-EFI-signed recipe (`linux-omarchy`, `linux-omarchy-efi-signed`,
-`systemd-boot-omarchy-signed`, `fwupd-efi-omarchy-signed`) needs a maintainer to merge it (EFI recipes also
-require a non-author maintainer approval before signing). The
+EFI- or module-signed recipe (`linux-omarchy`, `linux-omarchy-efi-signed`,
+`systemd-boot-omarchy-signed`, `fwupd-efi-omarchy-signed`,
+`linux-omarchy-modules`, `linux-omarchy-aarch64-modules`,
+`linux-omarchy-eevdf-modules`, `linux-omarchy-muqss-modules`) needs a
+maintainer to merge it (both also require a non-author maintainer approval
+before signing). The
 omarchy-pkgs-merge GitHub App arms it, so the merge starts `publish.yml`.
 Before it writes, `auto-merge-pr.yml` decides again from the PR as it is then.
 Any PR that does not qualify (including a bot PR that receives a tooling push

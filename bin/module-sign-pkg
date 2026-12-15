@@ -1,0 +1,867 @@
+#!/usr/bin/env python3
+"""Sign, attach, and verify detached PKCS#7 kernel module signatures in Arch .pkg.tar.zst packages.
+
+Matches the Omarchy signer POST /v1/modules and Linux scripts/sign-file:
+  - sign:    requests detached DER PKCS#7 SHA-512 signatures from POST /v1/modules
+             using a single-use GitHub OIDC token on the signing tailnet
+  - attach:  appends each detached PKCS#7 signature with Linux's module_signature
+             trailer (via scripts/sign-file -s when provided, or byte-identical
+             trailer construction), recompresses .ko.zst with explicit content
+             size for libkmod, verifies with openssl cms, updates .PKGINFO size
+             and .MTREE, and repacks deterministically
+  - verify:  zero-identity verification proving signed_pkg differs from raw_pkg
+             only by valid PKCS#7 signatures on usr/lib/modules/<rel>/extramodules/*.ko.zst
+             plus the recomputed .PKGINFO size and .MTREE
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import gzip
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any
+import urllib.parse
+
+_HELPERS_DIR = str(Path(__file__).resolve().parent.parent / "helpers")
+if _HELPERS_DIR not in sys.path:
+    sys.path.insert(0, _HELPERS_DIR)
+
+from pkg_sign_common import (  # noqa: E402
+    HEX40_RE,
+    SHA256_RE,
+    SHA512_RE,
+    SIGNER_AUDIENCE,
+    VerifyError,
+    atomic_write_bytes,
+    find_pr_index_artifact,
+    gh_json,
+    http_req,
+    md5_hex,
+    oidc_token,
+    parse_pkginfo_with_pkgbase,
+    sha256_hex,
+    sha512_hex,
+    tar_meta,
+    update_mtree,
+    update_pkginfo,
+    validate_der_sequence,
+    zstd_tar_read,
+    zstd_tar_write,
+)
+
+MODULE_SIGN_TARGETS: dict[tuple[str, str], dict[str, str]] = {
+    ("linux-omarchy-modules", "x86_64"): {
+        "kernel_dir": "linux-omarchy",
+        "kernel_pkg": "linux-omarchy",
+        "headers_pkg": "linux-omarchy-headers",
+    },
+    ("linux-omarchy-aarch64-modules", "aarch64"): {
+        "kernel_dir": "linux-omarchy-aarch64",
+        "kernel_pkg": "linux-omarchy",
+        "headers_pkg": "linux-omarchy-headers",
+    },
+    ("linux-omarchy-eevdf-modules", "x86_64"): {
+        "kernel_dir": "linux-omarchy-eevdf",
+        "kernel_pkg": "linux-omarchy-eevdf",
+        "headers_pkg": "linux-omarchy-eevdf-headers",
+    },
+    ("linux-omarchy-muqss-modules", "x86_64"): {
+        "kernel_dir": "linux-omarchy-muqss",
+        "kernel_pkg": "linux-omarchy-muqss",
+        "headers_pkg": "linux-omarchy-muqss-headers",
+    },
+}
+
+MODULE_PATH_RE = re.compile(r"^usr/lib/modules/([^/]+)/extramodules/([^/]+)\.ko\.zst$")
+MODULE_EXTS = (".ko", ".ko.zst", ".ko.xz", ".ko.gz")
+MODULE_SIG_TRAILER = b"~Module signature appended~\n"
+MODULE_SIG_STRUCT = struct.Struct(">BBBBB3xI")  # algo, hash, id_type, signer_len, key_id_len, sig_len
+PKEY_ID_PKCS7 = 2
+ZSTD_MAGIC = 0xFD2FB528
+MAX_MODULE_UNPACKED = 64 << 20
+GITHUB_API = "https://api.github.com"
+UA = "omarchy-pkgs-module-sign"
+
+
+def is_module_name(entry_path: str) -> bool:
+    base = entry_path.rstrip("/").rsplit("/", 1)[-1]
+    return base.endswith(MODULE_EXTS)
+
+
+def classify_module_entry(entry_path: str, is_reg: bool) -> str | None:
+    """Return kernel release if entry_path is a valid .ko.zst module, None if non-module, else raise."""
+    if not is_module_name(entry_path):
+        return None
+    m = MODULE_PATH_RE.match(entry_path)
+    if not m or m.group(1) in (".", ".."):
+        raise VerifyError(f"kernel module {entry_path!r} outside usr/lib/modules/<release>/extramodules/")
+    if not is_reg:
+        raise VerifyError(f"kernel module {entry_path!r} is not a regular file")
+    return m.group(1)
+
+
+def check_zstd_single_frame_with_size(data: bytes, max_unpacked: int = MAX_MODULE_UNPACKED) -> int:
+    """Validate RFC 8878 single zstd frame with explicit content size (required by libkmod)."""
+    n = len(data)
+    if n < 5:
+        raise VerifyError("truncated zstd frame")
+    if struct.unpack_from("<I", data, 0)[0] != ZSTD_MAGIC:
+        raise VerifyError("not a zstd frame")
+    fhd = data[4]
+    if fhd & 0x08:
+        raise VerifyError("zstd reserved header bit set")
+    if fhd & 0x03:
+        raise VerifyError("zstd frame requires dictionary")
+    single = bool(fhd & 0x20)
+    fcs_flag = fhd >> 6
+    if not single and fcs_flag == 0:
+        raise VerifyError("zstd frame does not state its content size")
+    pos = 5 if single else 6
+    if fcs_flag == 0:
+        if n - pos < 1:
+            raise VerifyError("truncated zstd frame content size")
+        stated = data[pos]
+        pos += 1
+    elif fcs_flag == 1:
+        if n - pos < 2:
+            raise VerifyError("truncated zstd frame content size")
+        stated = struct.unpack_from("<H", data, pos)[0] + 256
+        pos += 2
+    elif fcs_flag == 2:
+        if n - pos < 4:
+            raise VerifyError("truncated zstd frame content size")
+        stated = struct.unpack_from("<I", data, pos)[0]
+        pos += 4
+    else:
+        if n - pos < 8:
+            raise VerifyError("truncated zstd frame content size")
+        stated = struct.unpack_from("<Q", data, pos)[0]
+        pos += 8
+    if stated <= 0 or stated > max_unpacked:
+        raise VerifyError(f"zstd content size {stated} outside 1..{max_unpacked}")
+    while True:
+        if n - pos < 3:
+            raise VerifyError("truncated zstd block header")
+        h = data[pos] | (data[pos + 1] << 8) | (data[pos + 2] << 16)
+        pos += 3
+        last = bool(h & 1)
+        btype = (h >> 1) & 3
+        size = h >> 3
+        if size > (128 << 10):
+            raise VerifyError(f"zstd block of {size} bytes")
+        if btype == 1:
+            size = 1
+        elif btype not in (0, 2):
+            raise VerifyError("zstd reserved block type")
+        if n - pos < size:
+            raise VerifyError("truncated zstd block body")
+        pos += size
+        if last:
+            break
+    if fhd & 0x04:
+        if n - pos < 4:
+            raise VerifyError("truncated zstd checksum")
+        pos += 4
+    if pos != n:
+        raise VerifyError(f"{n - pos} trailing bytes after zstd frame")
+    return stated
+
+
+def decompress_ko_zst(data: bytes) -> bytes:
+    stated = check_zstd_single_frame_with_size(data)
+    res = subprocess.run(["zstd", "-dcq"], input=data, capture_output=True)
+    if res.returncode != 0:
+        raise VerifyError(f"zstd decompress failed: {res.stderr.decode('utf-8', 'replace').strip()}")
+    if len(res.stdout) != stated:
+        raise VerifyError(f"unpacked module length {len(res.stdout)} != zstd content size {stated}")
+    return res.stdout
+
+
+def compress_ko_zst(ko_bytes: bytes) -> bytes:
+    """Compress a .ko file with zstd -19 using a real file so Frame_Content_Size is always written."""
+    with tempfile.TemporaryDirectory(prefix="mod-zstd-") as td:
+        src = Path(td) / "mod.ko"
+        dst = Path(td) / "mod.ko.zst"
+        src.write_bytes(ko_bytes)
+        res = subprocess.run(["zstd", "-19", "-q", "-f", "-o", str(dst), str(src)], capture_output=True, text=True)
+        if res.returncode != 0:
+            raise VerifyError(f"zstd compress failed: {(res.stderr or res.stdout).strip()}")
+        out = dst.read_bytes()
+    stated = check_zstd_single_frame_with_size(out)
+    if stated != len(ko_bytes):
+        raise VerifyError(f"compressed zstd content size {stated} != input size {len(ko_bytes)}")
+    return out
+
+
+def strip_module_signature(signed_ko: bytes) -> tuple[bytes, bytes]:
+    """Strip Linux's appended PKCS#7 module signature and return (raw_ko, pkcs7_der)."""
+    if not signed_ko.endswith(MODULE_SIG_TRAILER):
+        raise VerifyError("signed module is missing Linux module signature trailer")
+    body_end = len(signed_ko) - len(MODULE_SIG_TRAILER)
+    if body_end < MODULE_SIG_STRUCT.size:
+        raise VerifyError("signed module is truncated before module_signature header")
+    hdr_off = body_end - MODULE_SIG_STRUCT.size
+    algo, hash_id, id_type, signer_len, key_id_len, sig_len = MODULE_SIG_STRUCT.unpack_from(signed_ko, hdr_off)
+    if id_type != PKEY_ID_PKCS7:
+        raise VerifyError(f"module signature id_type={id_type}, want PKCS#7 ({PKEY_ID_PKCS7})")
+    if algo != 0 or hash_id != 0 or signer_len != 0 or key_id_len != 0:
+        raise VerifyError(
+            f"unexpected PKCS#7 module_signature header fields "
+            f"(algo={algo}, hash={hash_id}, signer_len={signer_len}, key_id_len={key_id_len})"
+        )
+    if sig_len <= 0 or sig_len > hdr_off:
+        raise VerifyError(f"invalid module signature length {sig_len}")
+    sig_off = hdr_off - sig_len
+    return signed_ko[:sig_off], signed_ko[sig_off:hdr_off]
+
+
+def attach_module_signature(
+    raw_ko: bytes, p7s_der: bytes, cert: Path, sign_file: Path | None = None
+) -> bytes:
+    """Append PKCS#7 DER signature to raw_ko, matching Linux scripts/sign-file -s byte-for-byte."""
+    if raw_ko.endswith(MODULE_SIG_TRAILER):
+        raise VerifyError("module is already signed")
+    validate_der_sequence(p7s_der)
+    if sign_file is not None:
+        with tempfile.TemporaryDirectory(prefix="mod-signfile-") as td:
+            ko_path = Path(td) / "mod.ko"
+            sig_path = Path(td) / "mod.p7s"
+            ko_path.write_bytes(raw_ko)
+            sig_path.write_bytes(p7s_der)
+            res = subprocess.run(
+                [str(sign_file), "-s", str(sig_path), "sha512", str(cert), str(ko_path)],
+                capture_output=True,
+                text=True,
+            )
+            if res.returncode != 0:
+                raise VerifyError(f"sign-file -s failed: {(res.stderr or res.stdout).strip()}")
+            return ko_path.read_bytes()
+    hdr = MODULE_SIG_STRUCT.pack(0, 0, PKEY_ID_PKCS7, 0, 0, len(p7s_der))
+    return raw_ko + p7s_der + hdr + MODULE_SIG_TRAILER
+
+
+def verify_module_pkcs7(raw_ko: bytes, p7s_der: bytes, cert: Path) -> None:
+    """Verify detached DER PKCS#7 signature over raw_ko against cert using openssl cms."""
+    if not cert.is_file():
+        raise VerifyError(f"missing certificate: {cert}")
+    validate_der_sequence(p7s_der)
+    with tempfile.TemporaryDirectory(prefix="mod-verify-") as td:
+        ko_path = Path(td) / "mod.ko"
+        sig_path = Path(td) / "mod.p7s"
+        ko_path.write_bytes(raw_ko)
+        sig_path.write_bytes(p7s_der)
+        # Linux scripts/sign-file omits certificates and signed attributes;
+        # -noverify + -certfile verifies the cryptographic signature directly
+        # against our pinned self-signed CA:FALSE module cert.
+        res = subprocess.run(
+            [
+                "openssl", "cms", "-verify", "-binary",
+                "-inform", "DER",
+                "-in", str(sig_path),
+                "-content", str(ko_path),
+                "-certfile", str(cert),
+                "-nointern", "-noattr", "-noverify",
+                "-out", os.devnull,
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode != 0:
+            raise VerifyError(f"openssl cms verify failed: {(res.stderr or res.stdout).strip()}")
+
+
+def _find_run_artifact(repo: str, token: str, run_id: int, name: str) -> int | None:
+    q = urllib.parse.quote(name)
+    arts = gh_json(f"/repos/{repo}/actions/runs/{run_id}/artifacts?name={q}&per_page=20", token, github_api=GITHUB_API, ua=UA).get("artifacts", [])
+    for art in arts:
+        if art.get("name") == name and not art.get("expired"):
+            return int(art["id"])
+    return None
+
+
+def cmd_sign(args: argparse.Namespace) -> None:
+    token = os.environ.get("GH_TOKEN", "")
+    if not token:
+        raise VerifyError("GH_TOKEN is required")
+    if not HEX40_RE.match(args.sha):
+        raise VerifyError(f"invalid --sha {args.sha!r}")
+    try:
+        raw_targets = json.loads(args.targets_json)
+    except json.JSONDecodeError as exc:
+        raise VerifyError(f"invalid --targets-json: {exc}") from exc
+    if not isinstance(raw_targets, list) or not raw_targets:
+        raise VerifyError("--targets-json must be a non-empty JSON array")
+
+    by_arch: dict[str, list[tuple[str, str, str]]] = {}
+    seen: dict[tuple[str, str], str] = {}
+    for item in raw_targets:
+        if not isinstance(item, dict):
+            raise VerifyError(f"invalid target entry: {item!r}")
+        pkg_dir = str(item.get("package", ""))
+        arch = str(item.get("arch", ""))
+        tree = str(item.get("tree", ""))
+        kernel_tree = str(item.get("kernel_tree", ""))
+        if (pkg_dir, arch) not in MODULE_SIGN_TARGETS:
+            raise VerifyError(f"unsupported module signing target ({pkg_dir!r}, {arch!r})")
+        if not HEX40_RE.match(tree):
+            raise VerifyError(f"invalid tree hash {tree!r} for {pkg_dir} ({arch})")
+        if kernel_tree and not HEX40_RE.match(kernel_tree):
+            raise VerifyError(f"invalid kernel_tree hash {kernel_tree!r} for {pkg_dir} ({arch})")
+        prev = seen.get((pkg_dir, arch))
+        if prev is not None:
+            if prev != tree:
+                raise VerifyError(f"conflicting tree hashes for {pkg_dir} ({arch}): {prev} vs {tree}")
+            continue
+        seen[(pkg_dir, arch)] = tree
+        by_arch.setdefault(arch, []).append((pkg_dir, tree, kernel_tree))
+
+    out_dir = Path(args.out)
+    sigs_dir = out_dir / "sigs"
+    sigs_dir.mkdir(parents=True, exist_ok=True)
+    run_ids: dict[str, int] = {}
+    manifest: dict[str, dict[str, dict[str, str]]] = {}
+
+    for arch, entries in sorted(by_arch.items()):
+        art_ids: list[int] = []
+        kernel_ids: list[int] = []
+        for pkg_dir, tree, kernel_tree in entries:
+            art_id, run_id = find_pr_index_artifact(args.repo, token, args.sha, pkg_dir, arch, tree, github_api=GITHUB_API, ua=UA)
+            art_ids.append(art_id)
+            run_ids[f"{pkg_dir}:{arch}"] = run_id
+            if kernel_tree:
+                kdir = MODULE_SIGN_TARGETS[(pkg_dir, arch)]["kernel_dir"]
+                kname = f"index-{kdir}-{arch}-{kernel_tree}.json"
+                kid = _find_run_artifact(args.repo, token, run_id, kname)
+                if kid is None:
+                    raise VerifyError(
+                        f"coupled kernel index artifact {kname!r} missing from build-pr.yml run {run_id}"
+                    )
+                if kid not in kernel_ids:
+                    kernel_ids.append(kid)
+                run_ids[f"{kdir}:{arch}"] = run_id
+
+        payload: dict[str, Any] = {"arch": arch, "artifact_ids": art_ids}
+        if kernel_ids:
+            payload["kernel_ids"] = kernel_ids
+        bearer = oidc_token(SIGNER_AUDIENCE, ua=UA)
+        status, body = http_req(
+            args.signer_url,
+            method="POST",
+            headers={"Authorization": f"Bearer {bearer}", "Content-Type": "application/json"},
+            data=json.dumps(payload).encode("utf-8"),
+            timeout=args.timeout,
+            ua=UA,
+        )
+        if status != 200:
+            detail = body.decode("utf-8", "replace").strip()[:500]
+            raise VerifyError(f"POST /v1/modules refused ({arch}): HTTP {status}: {detail}")
+        resp = json.loads(body.decode("utf-8"))
+        sigs = resp.get("signatures")
+        if not isinstance(sigs, list) or not sigs:
+            raise VerifyError(f"signer returned empty signatures list for {arch}")
+        for entry in sigs:
+            pkg_file = str(entry.get("package", ""))
+            mod_path = str(entry.get("path", ""))
+            sha512 = str(entry.get("sha512", ""))
+            release = str(entry.get("release", ""))
+            sig_b64 = str(entry.get("signature", ""))
+            if not pkg_file or not MODULE_PATH_RE.match(mod_path) or not SHA512_RE.match(sha512) or not release or not sig_b64:
+                raise VerifyError(f"malformed signature record from signer: {entry!r}")
+            der = base64.b64decode(sig_b64, validate=True)
+            validate_der_sequence(der)
+            sig_path = sigs_dir / f"{sha512}.p7s"
+            if sig_path.is_file() and sig_path.read_bytes() != der:
+                raise VerifyError(f"conflicting detached signatures for SHA-512 {sha512}")
+            atomic_write_bytes(sig_path, der)
+            manifest.setdefault(pkg_file, {})[mod_path] = {
+                "sha512": sha512,
+                "release": release,
+                "sig_file": f"sigs/{sha512}.p7s",
+            }
+        print(f"signed {len(sigs)} kernel module(s) for {arch} (policy={resp.get('policy', '')})")
+
+    atomic_write_bytes(out_dir / "manifest.json", (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+    atomic_write_bytes(out_dir / "run-ids.json", (json.dumps(run_ids, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+
+
+def cmd_attach(args: argparse.Namespace) -> None:
+    raw_pkg = Path(args.raw_pkg)
+    out_pkg = Path(args.out_pkg)
+    sig_dir = Path(args.sig_dir)
+    cert = Path(args.cert)
+    sign_file = Path(args.sign_file) if args.sign_file else None
+    if sign_file is not None and not sign_file.is_file():
+        raise VerifyError(f"missing sign-file binary: {sign_file}")
+
+    raw_pkginfo: bytes | None = None
+    raw_mtree: bytes | None = None
+    raw_modules: dict[str, bytes] = {}
+    raw_rels: set[str] = set()
+    seen_names: set[str] = set()
+
+    with zstd_tar_read(raw_pkg) as rtf:
+        for m in rtf:
+            if m.name in seen_names:
+                raise VerifyError(f"duplicate tar member {m.name!r}")
+            seen_names.add(m.name)
+            if m.name == ".PKGINFO" and m.isreg():
+                raw_pkginfo = rtf.extractfile(m).read()
+            elif m.name == ".MTREE" and m.isreg():
+                raw_mtree = rtf.extractfile(m).read()
+            else:
+                rel = classify_module_entry(m.name, m.isreg())
+                if rel is not None:
+                    raw_rels.add(rel)
+                    raw_modules[m.name] = rtf.extractfile(m).read()
+
+    if raw_pkginfo is None or raw_mtree is None:
+        raise VerifyError("package is missing .PKGINFO or .MTREE")
+    if not raw_modules:
+        raise VerifyError(f"{raw_pkg.name}: no kernel modules found")
+    if len(raw_rels) != 1:
+        raise VerifyError(f"{raw_pkg.name}: modules span multiple kernel releases: {sorted(raw_rels)}")
+    parse_pkginfo_with_pkgbase(raw_pkginfo, raw_pkg.name)
+
+    replacements: dict[str, bytes] = {}
+    mtree_updates: dict[str, tuple[int, str, str, int, str, str]] = {}
+    size_delta = 0
+
+    for mod_path, raw_zst in sorted(raw_modules.items()):
+        raw_ko = decompress_ko_zst(raw_zst)
+        raw_sha512 = sha512_hex(raw_ko)
+        sig_path = sig_dir / "sigs" / f"{raw_sha512}.p7s"
+        if not sig_path.is_file():
+            sig_path = sig_dir / f"{raw_sha512}.p7s"
+        if not sig_path.is_file():
+            raise VerifyError(f"missing detached signature for {mod_path} ({raw_sha512})")
+        p7s_der = sig_path.read_bytes()
+        verify_module_pkcs7(raw_ko, p7s_der, cert)
+        signed_ko = attach_module_signature(raw_ko, p7s_der, cert, sign_file=sign_file)
+        signed_zst = compress_ko_zst(signed_ko)
+        replacements[mod_path] = signed_zst
+        size_delta += len(signed_zst) - len(raw_zst)
+        mtree_updates[mod_path] = (
+            len(raw_zst), sha256_hex(raw_zst), md5_hex(raw_zst),
+            len(signed_zst), sha256_hex(signed_zst), md5_hex(signed_zst),
+        )
+
+    new_pkginfo = update_pkginfo(raw_pkginfo, size_delta)
+    mtree_updates[".PKGINFO"] = (
+        len(raw_pkginfo), sha256_hex(raw_pkginfo), md5_hex(raw_pkginfo),
+        len(new_pkginfo), sha256_hex(new_pkginfo), md5_hex(new_pkginfo),
+    )
+    new_mtree = update_mtree(raw_mtree, mtree_updates)
+    replacements[".PKGINFO"] = new_pkginfo
+    replacements[".MTREE"] = new_mtree
+
+    out_pkg.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".mod-sign-", suffix=".pkg.tar.zst", dir=str(out_pkg.parent))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        with zstd_tar_read(raw_pkg) as rtf, zstd_tar_write(tmp_path, level=19) as wtf:
+            for m in rtf:
+                if m.name in replacements:
+                    payload = replacements[m.name]
+                    m.size = len(payload)
+                    if "size" in m.pax_headers:
+                        m.pax_headers = {k: v for k, v in m.pax_headers.items() if k != "size"}
+                    wtf.addfile(m, io.BytesIO(payload))
+                elif m.isreg():
+                    wtf.addfile(m, rtf.extractfile(m))
+                else:
+                    wtf.addfile(m)
+        tmp_path.chmod(0o644)
+        os.replace(tmp_path, out_pkg)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def cmd_verify(args: argparse.Namespace) -> None:
+    raw_pkg = Path(args.raw_pkg)
+    signed_pkg = Path(args.signed_pkg)
+    cert = Path(args.cert)
+
+    if args.raw_sha256:
+        want = args.raw_sha256.lower()
+        if not SHA256_RE.match(want):
+            raise VerifyError(f"invalid --raw-sha256 {args.raw_sha256!r}")
+        got = sha256_hex(raw_pkg.read_bytes())
+        if got != want:
+            raise VerifyError(f"raw package SHA-256 {got} != expected {want}")
+
+    raw_pkginfo: bytes | None = None
+    signed_pkginfo: bytes | None = None
+    raw_mtree: bytes | None = None
+    signed_mtree: bytes | None = None
+    modules_checked: dict[str, tuple[bytes, bytes]] = {}
+    seen_rels: set[str] = set()
+    seen_names: set[str] = set()
+
+    with zstd_tar_read(raw_pkg) as rtf, zstd_tar_read(signed_pkg) as stf:
+        rit, sit = iter(rtf), iter(stf)
+        while True:
+            rm = next(rit, None)
+            sm = next(sit, None)
+            if rm is None and sm is None:
+                break
+            if rm is None or sm is None:
+                raise VerifyError("package member count mismatch between raw and signed")
+            if rm.name in seen_names:
+                raise VerifyError(f"duplicate tar member {rm.name!r}")
+            seen_names.add(rm.name)
+            if tar_meta(rm) != tar_meta(sm):
+                raise VerifyError(f"tar metadata changed for {rm.name!r}")
+            if rm.name == ".PKGINFO" and rm.isreg():
+                raw_pkginfo = rtf.extractfile(rm).read()
+                signed_pkginfo = stf.extractfile(sm).read()
+            elif rm.name == ".MTREE" and rm.isreg():
+                raw_mtree = rtf.extractfile(rm).read()
+                signed_mtree = stf.extractfile(sm).read()
+            else:
+                rel = classify_module_entry(rm.name, rm.isreg())
+                if rel is not None:
+                    seen_rels.add(rel)
+                    modules_checked[rm.name] = (rtf.extractfile(rm).read(), stf.extractfile(sm).read())
+                elif rm.isreg():
+                    if rm.size != sm.size:
+                        raise VerifyError(f"size changed for non-module file {rm.name!r}")
+                    rf, sf = rtf.extractfile(rm), stf.extractfile(sm)
+                    while True:
+                        rc, sc = rf.read(65536), sf.read(65536)
+                        if rc != sc:
+                            raise VerifyError(f"contents changed for non-module file {rm.name!r}")
+                        if not rc:
+                            break
+
+    if raw_pkginfo is None or signed_pkginfo is None or raw_mtree is None or signed_mtree is None:
+        raise VerifyError("package is missing .PKGINFO or .MTREE")
+    if not modules_checked:
+        raise VerifyError(f"{raw_pkg.name}: no kernel modules found")
+    if len(seen_rels) != 1:
+        raise VerifyError(f"{raw_pkg.name}: modules span multiple kernel releases: {sorted(seen_rels)}")
+    parse_pkginfo_with_pkgbase(raw_pkginfo, raw_pkg.name)
+
+    mtree_updates: dict[str, tuple[int, str, str, int, str, str]] = {}
+    size_delta = 0
+    for mod_path, (raw_zst, signed_zst) in sorted(modules_checked.items()):
+        raw_ko = decompress_ko_zst(raw_zst)
+        if raw_ko.endswith(MODULE_SIG_TRAILER):
+            raise VerifyError(f"raw module {mod_path!r} is already signed")
+        signed_ko = decompress_ko_zst(signed_zst)
+        stripped_ko, p7s_der = strip_module_signature(signed_ko)
+        if stripped_ko != raw_ko:
+            raise VerifyError(f"signed module {mod_path!r} bytes differ from raw module")
+        verify_module_pkcs7(raw_ko, p7s_der, cert)
+        size_delta += len(signed_zst) - len(raw_zst)
+        mtree_updates[mod_path] = (
+            len(raw_zst), sha256_hex(raw_zst), md5_hex(raw_zst),
+            len(signed_zst), sha256_hex(signed_zst), md5_hex(signed_zst),
+        )
+
+    expected_pkginfo = update_pkginfo(raw_pkginfo, size_delta)
+    if signed_pkginfo != expected_pkginfo:
+        raise VerifyError(".PKGINFO differs from expected size-only update")
+
+    mtree_updates[".PKGINFO"] = (
+        len(raw_pkginfo), sha256_hex(raw_pkginfo), md5_hex(raw_pkginfo),
+        len(signed_pkginfo), sha256_hex(signed_pkginfo), md5_hex(signed_pkginfo),
+    )
+    expected_mtree = update_mtree(raw_mtree, mtree_updates)
+    if gzip.decompress(signed_mtree) != gzip.decompress(expected_mtree):
+        raise VerifyError(".MTREE differs from expected hash/size update")
+
+
+def cmd_find_targets(args: argparse.Namespace) -> None:
+    arch = args.arch
+    allowed_bases = {pkg_dir for pkg_dir, a in MODULE_SIGN_TARGETS if a == arch}
+    if args.pkgbase:
+        requested = set(args.pkgbase)
+        unknown = requested - allowed_bases
+        if unknown:
+            raise VerifyError(f"unsupported module pkgbase(s) for {arch}: {sorted(unknown)}")
+        allowed_bases = requested
+    src_dir = Path(args.dir)
+    if not src_dir.is_dir():
+        raise VerifyError(f"not a directory: {src_dir}")
+
+    found_bases: set[str] = set()
+    for path in sorted(src_dir.glob("*.pkg.tar.zst")):
+        raw_pkginfo: bytes | None = None
+        with zstd_tar_read(path, verify_complete=False) as rtf:
+            for m in rtf:
+                if m.name == ".PKGINFO" and m.isreg():
+                    raw_pkginfo = rtf.extractfile(m).read()
+                    break
+        if raw_pkginfo is None:
+            raise VerifyError(f"{path.name}: missing .PKGINFO")
+        pkgname, pkgbase, pkgarch = parse_pkginfo_with_pkgbase(raw_pkginfo, path.name)
+        if pkgbase in allowed_bases:
+            if pkgarch != arch:
+                raise VerifyError(f"{path.name}: arch={pkgarch}, want {arch}")
+            found_bases.add(pkgbase)
+            print(f"{pkgbase}\t{pkgname}\t{path}")
+
+    for req in args.require or []:
+        if req not in found_bases:
+            raise VerifyError(f"required module pkgbase {req!r} not found in {src_dir}")
+
+
+HEADERS_NAME_RE = re.compile(r"^[A-Za-z0-9@_+][A-Za-z0-9@._+~:-]*\.pkg\.tar\.zst$")
+
+
+def _pkginfo_from_pkg(pkg_path: Path) -> tuple[str, str, str]:
+    raw_pkginfo: bytes | None = None
+    with zstd_tar_read(pkg_path, verify_complete=False) as rtf:
+        for m in rtf:
+            if m.name == ".PKGINFO" and m.isreg():
+                raw_pkginfo = rtf.extractfile(m).read()
+                break
+    if raw_pkginfo is None:
+        raise VerifyError(f"{pkg_path.name}: missing .PKGINFO")
+    return parse_pkginfo_with_pkgbase(raw_pkginfo, pkg_path.name)
+
+
+def _find_db_pkg_meta(db_bytes: bytes, want_pkgname: str) -> tuple[str, str]:
+    """Read (%FILENAME%, %SHA256SUM%) for want_pkgname from an Arch .db.tar.zst archive."""
+    with tempfile.TemporaryDirectory(prefix="mod-db-") as td:
+        db_path = Path(td) / "omarchy.db.tar.zst"
+        db_path.write_bytes(db_bytes)
+        with zstd_tar_read(db_path, verify_complete=False) as rtf:
+            for m in rtf:
+                if not m.isreg() or not m.name.endswith("/desc"):
+                    continue
+                raw = rtf.extractfile(m).read().decode("utf-8", "strict")
+                fields: dict[str, list[str]] = {}
+                key: str | None = None
+                for line in raw.splitlines():
+                    if len(line) > 2 and line.startswith("%") and line.endswith("%"):
+                        key = line[1:-1]
+                        fields[key] = []
+                    elif not line:
+                        key = None
+                    elif key is not None:
+                        fields[key].append(line)
+                if (fields.get("NAME") or [""])[0] == want_pkgname:
+                    fname = (fields.get("FILENAME") or [""])[0]
+                    sha = (fields.get("SHA256SUM") or [""])[0].lower()
+                    if not fname or not HEADERS_NAME_RE.match(fname):
+                        raise VerifyError(f"invalid headers filename {fname!r} in repo db")
+                    if not SHA256_RE.match(sha):
+                        raise VerifyError(f"invalid headers sha256 {sha!r} in repo db for {fname}")
+                    return fname, sha
+    raise VerifyError(f"headers package {want_pkgname!r} not found in repo db")
+
+
+def cmd_stage_headers(args: argparse.Namespace) -> None:
+    target = MODULE_SIGN_TARGETS.get((args.package, args.arch))
+    if target is None:
+        raise VerifyError(f"unsupported module package ({args.package!r}, {args.arch!r})")
+    want_headers = target["headers_pkg"]
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    staged: Path
+    digest: str
+    if args.kernel_artifact_dir:
+        kdir = Path(args.kernel_artifact_dir)
+        if not kdir.is_dir():
+            raise VerifyError(f"kernel artifact dir not found: {kdir}")
+        matches: list[Path] = []
+        for cand in sorted(kdir.glob("*.pkg.tar.zst")):
+            pkgname, _, pkgarch = _pkginfo_from_pkg(cand)
+            if pkgname == want_headers and pkgarch == args.arch:
+                matches.append(cand)
+        if len(matches) != 1:
+            raise VerifyError(f"expected 1 {want_headers} ({args.arch}) in {kdir}, found {len(matches)}")
+        src_hdr = matches[0]
+        if not HEADERS_NAME_RE.match(src_hdr.name):
+            raise VerifyError(f"invalid headers filename {src_hdr.name!r}")
+        data = src_hdr.read_bytes()
+        digest = sha256_hex(data)
+        staged = out_dir / src_hdr.name
+        atomic_write_bytes(staged, data)
+    else:
+        base_url = args.repo_url.rstrip("/")
+        db_url = f"{base_url}/{args.arch}/omarchy.db.tar.zst?{int(time.time())}"
+        st, db_bytes = http_req(db_url, timeout=120.0, ua=UA)
+        if st != 200:
+            raise VerifyError(f"fetch {db_url}: HTTP {st}")
+        fname, expected_sha = _find_db_pkg_meta(db_bytes, want_headers)
+        pkg_url = f"{base_url}/{args.arch}/{urllib.parse.quote(fname)}"
+        st, pkg_bytes = http_req(pkg_url, timeout=300.0, ua=UA)
+        if st != 200:
+            raise VerifyError(f"fetch {pkg_url}: HTTP {st}")
+        digest = sha256_hex(pkg_bytes)
+        if digest != expected_sha:
+            raise VerifyError(f"downloaded {fname} sha256 {digest} != repo db {expected_sha}")
+        staged = out_dir / fname
+        atomic_write_bytes(staged, pkg_bytes)
+        pkgname, _, pkgarch = _pkginfo_from_pkg(staged)
+        if pkgname != want_headers or pkgarch != args.arch:
+            staged.unlink(missing_ok=True)
+            raise VerifyError(f"{fname}: got {pkgname} ({pkgarch}), want {want_headers} ({args.arch})")
+
+    meta = {"file": staged.name, "sha256": digest}
+    atomic_write_bytes(Path(args.headers_json), (json.dumps(meta, sort_keys=True) + "\n").encode("utf-8"))
+    print(str(staged))
+
+
+def cmd_apply(args: argparse.Namespace) -> None:
+    sig_dir = Path(args.sig_dir)
+    cert = Path(args.cert)
+    build_dir = Path(args.build_dir)
+    sign_file = Path(args.sign_file) if args.sign_file else None
+
+    matrix = json.loads(Path(args.matrix_json).read_text(encoding="utf-8"))
+    if not isinstance(matrix, dict) or not isinstance(matrix.get("include"), list):
+        raise VerifyError("invalid matrix.json")
+    sources = [
+        json.loads(line)
+        for line in Path(args.sources_jsonl).read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    if any(not isinstance(row, dict) for row in sources):
+        raise VerifyError("invalid sources.jsonl")
+
+    planned: list[tuple[str, str]] = []
+    for entry in matrix["include"]:
+        pair = (str(entry.get("package", "")), str(entry.get("arch", "")))
+        if pair in MODULE_SIGN_TARGETS and pair not in planned:
+            planned.append(pair)
+
+    expected: list[tuple[str, str]] = []
+    for pkg_dir, arch in planned:
+        matching = [
+            row for row in sources
+            if row.get("package") == pkg_dir and row.get("arch") == arch
+        ]
+        valid = [r for r in matching if r.get("source") in ("pr-artifact", "rebuild", "already-published")]
+        if not valid:
+            raise VerifyError(f"missing collection record for planned module target {pkg_dir} ({arch})")
+        if any(r.get("source") in ("pr-artifact", "rebuild") for r in valid):
+            expected.append((pkg_dir, arch))
+
+    if not expected:
+        print("No collected module packages to sign.")
+        return
+
+    if not build_dir.is_dir():
+        raise VerifyError(f"staged build dir not found: {build_dir}")
+    # Stage all signed outputs in a temp dir first; only replace raw files after every package verifies.
+    replacements: list[tuple[Path, Path]] = []
+    with tempfile.TemporaryDirectory(prefix="mod-apply-", dir=str(build_dir)) as td:
+        stage_root = Path(td)
+        for pkg_dir, arch in expected:
+            arch_dir = build_dir / arch
+            if not arch_dir.is_dir():
+                raise VerifyError(f"missing staged arch directory {arch_dir} for {pkg_dir}")
+            matched_pkgs: list[Path] = []
+            for cand in sorted(arch_dir.glob("*.pkg.tar.zst")):
+                _, pkgbase, pkgarch = _pkginfo_from_pkg(cand)
+                if pkgbase == pkg_dir:
+                    if pkgarch != arch:
+                        raise VerifyError(f"{cand.name}: arch={pkgarch}, want {arch}")
+                    matched_pkgs.append(cand)
+            if not matched_pkgs:
+                raise VerifyError(f"no staged .pkg.tar.zst files found for {pkg_dir} ({arch}) in {arch_dir}")
+            for raw_pkg in matched_pkgs:
+                raw_sha = sha256_hex(raw_pkg.read_bytes())
+                out_pkg = stage_root / arch / raw_pkg.name
+                out_pkg.parent.mkdir(parents=True, exist_ok=True)
+                cmd_attach(argparse.Namespace(
+                    sig_dir=str(sig_dir),
+                    cert=str(cert),
+                    sign_file=str(sign_file) if sign_file else "",
+                    raw_pkg=str(raw_pkg),
+                    out_pkg=str(out_pkg),
+                ))
+                cmd_verify(argparse.Namespace(
+                    cert=str(cert),
+                    raw_sha256=raw_sha,
+                    raw_pkg=str(raw_pkg),
+                    signed_pkg=str(out_pkg),
+                ))
+                replacements.append((out_pkg, raw_pkg))
+                print(f"signed and verified {pkg_dir}/{raw_pkg.name} ({arch})")
+
+        for out_pkg, raw_pkg in replacements:
+            os.replace(out_pkg, raw_pkg)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Sign, attach, and verify Linux kernel module signatures.")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_sign = sub.add_parser("sign", help="Request detached module signatures from the Omarchy signer POST /v1/modules")
+    p_sign.add_argument("--signer-url", required=True)
+    p_sign.add_argument("--repo", required=True)
+    p_sign.add_argument("--sha", required=True)
+    p_sign.add_argument("--targets-json", required=True)
+    p_sign.add_argument("--out", required=True)
+    p_sign.add_argument("--timeout", type=int, default=600)
+    p_sign.set_defaults(func=cmd_sign)
+
+    p_attach = sub.add_parser("attach", help="Attach detached PKCS#7 module signatures to a .pkg.tar.zst")
+    p_attach.add_argument("--sig-dir", required=True)
+    p_attach.add_argument("--cert", required=True)
+    p_attach.add_argument("--sign-file", default="")
+    p_attach.add_argument("raw_pkg")
+    p_attach.add_argument("out_pkg")
+    p_attach.set_defaults(func=cmd_attach)
+
+    p_verify = sub.add_parser("verify", help="Verify an attached module package against raw_pkg and cert")
+    p_verify.add_argument("--cert", required=True)
+    p_verify.add_argument("--raw-sha256", default="")
+    p_verify.add_argument("raw_pkg")
+    p_verify.add_argument("signed_pkg")
+    p_verify.set_defaults(func=cmd_verify)
+
+    p_find = sub.add_parser("find-targets", help="List staged module .pkg.tar.zst files for allowlisted pkgbases")
+    p_find.add_argument("--arch", required=True)
+    p_find.add_argument("--pkgbase", action="append", default=[])
+    p_find.add_argument("--require", action="append", default=[])
+    p_find.add_argument("dir")
+    p_find.set_defaults(func=cmd_find_targets)
+
+    p_hdr = sub.add_parser("stage-headers", help="Stage exact kernel headers .pkg.tar.zst and write headers.json")
+    p_hdr.add_argument("--package", required=True)
+    p_hdr.add_argument("--arch", required=True)
+    p_hdr.add_argument("--out-dir", required=True)
+    p_hdr.add_argument("--headers-json", required=True)
+    p_hdr.add_argument("--kernel-artifact-dir", default="")
+    p_hdr.add_argument("--repo-url", default="https://pkgs.omarchy.org/edge")
+    p_hdr.set_defaults(func=cmd_stage_headers)
+
+    p_apply = sub.add_parser("apply", help="Attach and verify detached module signatures for all staged module packages")
+    p_apply.add_argument("--sig-dir", required=True)
+    p_apply.add_argument("--cert", required=True)
+    p_apply.add_argument("--matrix-json", required=True)
+    p_apply.add_argument("--sources-jsonl", required=True)
+    p_apply.add_argument("--build-dir", required=True)
+    p_apply.add_argument("--sign-file", default="")
+    p_apply.set_defaults(func=cmd_apply)
+
+    args = parser.parse_args(argv)
+    try:
+        args.func(args)
+    except VerifyError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

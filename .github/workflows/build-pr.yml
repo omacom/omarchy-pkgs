@@ -108,6 +108,8 @@ jobs:
     outputs:
       matrix: ${{ steps.list.outputs.matrix }}
       count: ${{ steps.list.outputs.planned }}
+      modules_matrix: ${{ steps.list.outputs.modules_matrix }}
+      modules_count: ${{ steps.list.outputs.modules_planned }}
       sim_matrix: ${{ steps.list.outputs.sim_matrix }}
       sim_count: ${{ steps.list.outputs.sim_count }}
       empty: ${{ steps.list.outputs.empty }}
@@ -218,12 +220,13 @@ jobs:
             while read -r entry; do
               package=$(jq -r .package <<<"$entry"); arch=$(jq -r .arch <<<"$entry")
               label="$package-$arch-$(git rev-parse "$head:pkgbuilds/$package")"
-              is_efi=0
-              if [[ ( "$package" == "linux-omarchy" && "$arch" == "x86_64" ) || ( "$package" == "linux-omarchy-efi-signed" && "$arch" == "aarch64" ) || "$package" == "systemd-boot-omarchy-signed" || "$package" == "fwupd-efi-omarchy-signed" ]]; then
-                is_efi=1
+              is_strict=0
+              if [[ ( "$package" == "linux-omarchy" && "$arch" == "x86_64" ) || ( "$package" == "linux-omarchy-efi-signed" && "$arch" == "aarch64" ) || "$package" == "systemd-boot-omarchy-signed" || "$package" == "fwupd-efi-omarchy-signed" || ( "$package" == "linux-omarchy-modules" && "$arch" == "x86_64" ) || ( "$package" == "linux-omarchy-aarch64-modules" && "$arch" == "aarch64" ) || ( "$package" == "linux-omarchy-eevdf-modules" && "$arch" == "x86_64" ) || ( "$package" == "linux-omarchy-muqss-modules" && "$arch" == "x86_64" ) ]]; then
+                is_strict=1
               fi
               download_url=""
-              if (( is_efi )); then
+              reused_run=""
+              if (( is_strict )); then
                 idx_name="index-$label.json"
                 while IFS=$'\t' read -r cand_run cand_url; do
                   [[ -n "$cand_run" && -n "$cand_url" ]] || continue
@@ -235,38 +238,88 @@ jobs:
                         "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/runs/$cand_run/artifacts?name=$idx_name&per_page=5" \
                         | jq -e --arg n "$idx_name" '[.artifacts[] | select(.name == $n and (.expired|not))] | length > 0' >/dev/null 2>&1; }; then
                     download_url="$cand_url"
+                    reused_run="$cand_run"
                     break
                   fi
                 done < <(curl -fsS --retry 5 --connect-timeout 30 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
                   "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts?name=$label&per_page=10" \
                   | jq -r --arg head "$head" '[.artifacts[] | select((.expired|not) and (.workflow_run.head_sha // "") == $head)] | sort_by(.created_at) | reverse[] | "\(.workflow_run.id // "")\t\(.archive_download_url // "")"' || true)
               else
-                download_url=$(curl -fsS --retry 5 --connect-timeout 30 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+                IFS=$'\t' read -r reused_run download_url < <(curl -fsS --retry 5 --connect-timeout 30 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
                   "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts?name=$label&per_page=5" \
-                  | jq -r '[.artifacts[] | select(.expired|not)] | sort_by(.created_at) | last | select(. != null) | .archive_download_url // empty' || true)
+                  | jq -r '[.artifacts[] | select(.expired|not)] | sort_by(.created_at) | last | select(. != null) | "\(.workflow_run.id // "")\t\(.archive_download_url // "")"' || true) || true
               fi
               if [[ -n "$download_url" ]]; then
                 reused+=("$label")
-                reused_entries+=("$(jq -c --arg u "$download_url" '. + {download_url: $u}' <<<"$entry")")
+                reused_entries+=("$(jq -c --arg u "$download_url" --arg r "$reused_run" '. + {download_url: $u, reused_run: $r}' <<<"$entry")")
               else
                 kept+=("$entry")
               fi
             done < <(jq -c '.include[]' <<<"$matrix")
-            matrix=$(printf '%s\n' "${kept[@]}" | jq -sc '{include: .}')
-            if (( ${#reused[@]} )); then
-              printf '==> already built, reusing the artifact: %s\n' "${reused[@]}"
-              { echo "Reused existing build artifacts (${#reused[@]}):"; printf -- '- %s\n' "${reused[@]}"; } >> "$GITHUB_STEP_SUMMARY"
+            # Coupled kernel + out-of-tree modules in the same PR must share one
+            # build-pr.yml run_id so the signer can verify headers against the
+            # same run's kernel index. If either side is being built now (or
+            # reused from a different run), build both in this run.
+            all_planned=$(printf '%s\n' "${reused_entries[@]}" "${kept[@]}" | jq -sc '.')
+            for pair in \
+              "linux-omarchy:linux-omarchy-modules:x86_64" \
+              "linux-omarchy-aarch64:linux-omarchy-aarch64-modules:aarch64" \
+              "linux-omarchy-eevdf:linux-omarchy-eevdf-modules:x86_64" \
+              "linux-omarchy-muqss:linux-omarchy-muqss-modules:x86_64"; do
+              IFS=: read -r kpkg mpkg parch <<<"$pair"
+              has_k=$(jq -r --arg p "$kpkg" --arg a "$parch" 'any(.[]; .package == $p and .arch == $a)' <<<"$all_planned")
+              has_m=$(jq -r --arg p "$mpkg" --arg a "$parch" 'any(.[]; .package == $p and .arch == $a)' <<<"$all_planned")
+              if [[ "$has_k" == "true" && "$has_m" == "true" ]]; then
+                krun=$(jq -r --arg p "$kpkg" --arg a "$parch" 'map(select(.package == $p and .arch == $a)) | .[0].reused_run // empty' <<<"$all_planned")
+                mrun=$(jq -r --arg p "$mpkg" --arg a "$parch" 'map(select(.package == $p and .arch == $a)) | .[0].reused_run // empty' <<<"$all_planned")
+                if [[ -z "$krun" || -z "$mrun" || "$krun" != "$mrun" ]]; then
+                  new_reused=()
+                  for e in "${reused_entries[@]}"; do
+                    ep=$(jq -r .package <<<"$e"); ea=$(jq -r .arch <<<"$e")
+                    if [[ "$ea" == "$parch" && ("$ep" == "$kpkg" || "$ep" == "$mpkg") ]]; then
+                      kept+=("$(jq -c 'del(.download_url, .reused_run)' <<<"$e")")
+                    else
+                      new_reused+=("$e")
+                    fi
+                  done
+                  reused_entries=("${new_reused[@]}")
+                fi
+              fi
+            done
+            if (( ${#reused_entries[@]} )); then
+              mapfile -t reused_labels < <(printf '%s\n' "${reused_entries[@]}" | jq -r '"\(.package)-\(.arch)"')
+              printf '==> already built, reusing the artifact: %s\n' "${reused_labels[@]}"
+              { echo "Reused existing build artifacts (${#reused_labels[@]}):"; printf -- '- %s\n' "${reused_labels[@]}"; } >> "$GITHUB_STEP_SUMMARY"
             fi
           fi
           sim_entries=("${reused_entries[@]}" "${kept[@]}")
           sim_matrix=$(printf '%s\n' "${sim_entries[@]}" | jq -sc '{include: .}')
+          # Split out-of-tree module recipes into build-modules so they run after
+          # build and can stage same-PR kernel headers when both change together.
+          normal_kept=()
+          module_kept=()
+          for e in "${kept[@]}"; do
+            ep=$(jq -r .package <<<"$e"); ea=$(jq -r .arch <<<"$e")
+            if [[ ("$ep" == "linux-omarchy-modules" && "$ea" == "x86_64") || ("$ep" == "linux-omarchy-aarch64-modules" && "$ea" == "aarch64") || ("$ep" == "linux-omarchy-eevdf-modules" && "$ea" == "x86_64") || ("$ep" == "linux-omarchy-muqss-modules" && "$ea" == "x86_64") ]]; then
+              kpkg="${ep%-modules}"
+              k_in_run=$(printf '%s\n' "${kept[@]}" | jq -sr --arg p "$kpkg" --arg a "$ea" 'any(.[]; .package == $p and .arch == $a)')
+              module_kept+=("$(jq -c --arg k "$kpkg" --arg kr "$k_in_run" '. + {kernel_dir: $k, kernel_in_run: ($kr == "true")}' <<<"$e")")
+            else
+              normal_kept+=("$e")
+            fi
+          done
+          matrix=$(printf '%s\n' "${normal_kept[@]}" | jq -sc '{include: .}')
+          modules_matrix=$(printf '%s\n' "${module_kept[@]}" | jq -sc '{include: .}')
           {
             echo "matrix=$matrix"
             echo "planned=$(jq '.include | length' <<<"$matrix")"
+            echo "modules_matrix=$modules_matrix"
+            echo "modules_planned=$(jq '.include | length' <<<"$modules_matrix")"
             echo "sim_matrix=$sim_matrix"
             echo "sim_count=$(jq '.include | length' <<<"$sim_matrix")"
           } >> "$GITHUB_OUTPUT"
           jq -r '.include[] | "\(.package) \(.arch) -> \(.channels)"' <<<"$matrix"
+          jq -r '.include[] | "\(.package) \(.arch) -> \(.channels) (modules, same-run kernel=\(.kernel_in_run))"' <<<"$modules_matrix"
           # A PR whose diff against its base is empty changes nothing: its
           # content already landed some other way (a sync PR beat it, or a
           # merge from master swallowed it). Merging it would record a change
@@ -464,12 +517,162 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # Out-of-tree kernel module builds run after `build` so a PR that updates a
+  # kernel and its modules together builds modules against the exact same-run
+  # headers package, and records the headers digest in index-*.json.
+  build-modules:
+    needs: [gate, changes, build]
+    if: ${{ !cancelled() && needs.gate.outputs.trusted == 'true' && needs.changes.result == 'success' && needs.changes.outputs.modules_count != '0' && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
+    runs-on: ${{ fromJSON(matrix.runner) }}
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.changes.outputs.modules_matrix) }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.ref || github.sha }}
+          persist-credentials: false
+      - name: Overlay the PR's package directories onto base tooling
+        if: github.event_name == 'pull_request'
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin "$PR_HEAD_SHA"
+          git checkout "$PR_HEAD_SHA" -- pkgbuilds/
+      - name: Stage kernel headers for ${{ matrix.package }} (${{ matrix.arch }})
+        id: headers
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PACKAGE: ${{ matrix.package }}
+          TARGET_ARCH: ${{ matrix.arch }}
+          KERNEL_DIR: ${{ matrix.kernel_dir }}
+          KERNEL_IN_RUN: ${{ matrix.kernel_in_run }}
+          TREE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          source helpers/artifact-helpers.sh
+          out_dir="build-output/edge/$TARGET_ARCH"
+          rm -rf "$out_dir"
+          mkdir -p "$out_dir"
+          kdir_arg=()
+          if [[ "$KERNEL_IN_RUN" == "true" ]]; then
+            ktree=$(git rev-parse "$TREE_SHA:pkgbuilds/$KERNEL_DIR")
+            klabel="$KERNEL_DIR-$TARGET_ARCH-$ktree"
+            dl_url=$(curl -fsS --retry 5 --connect-timeout 30 \
+              -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?name=$klabel&per_page=5" \
+              | jq -r '[.artifacts[] | select(.expired|not)] | sort_by(.created_at) | last | select(. != null) | .archive_download_url // empty')
+            [[ -n "$dl_url" ]] || { echo "::error::Missing same-run kernel artifact $klabel"; exit 1; }
+            ktmp="$RUNNER_TEMP/kernel-headers-unpack"
+            rm -rf "$ktmp"
+            mkdir -p "$ktmp/zip"
+            curl -fsSL --retry 5 --connect-timeout 30 -H "Authorization: Bearer $GH_TOKEN" "$dl_url" -o "$ktmp/art.zip"
+            unzip -oq "$ktmp/art.zip" -d "$ktmp/zip"
+            rm -f "$ktmp/art.zip"
+            unpack_packages "$ktmp/zip" "$ktmp"
+            rm -rf "$ktmp/zip"
+            kdir_arg=(--kernel-artifact-dir "$ktmp")
+          fi
+          staged=$(bin/module-sign-pkg stage-headers \
+            --package "$PACKAGE" \
+            --arch "$TARGET_ARCH" \
+            --out-dir "$out_dir" \
+            --headers-json "$RUNNER_TEMP/headers.json" \
+            "${kdir_arg[@]}")
+          echo "staged=$staged" >> "$GITHUB_OUTPUT"
+          cat "$RUNNER_TEMP/headers.json"
+      - name: Build ${{ matrix.package }} (${{ matrix.arch }}, ships to ${{ matrix.channels }})
+        id: build
+        env:
+          CONTAINER_ENGINE: docker
+          OMARCHY_KEEP_BUILD_WORKSPACE: "1"
+          PACKAGE: ${{ matrix.package }}
+          TARGET_ARCH: ${{ matrix.arch }}
+          MATRIX_BUILDER_ARCH: ${{ matrix.builder_arch || matrix.arch }}
+          STAGED_HEADERS: ${{ steps.headers.outputs.staged }}
+        run: |
+          set -euo pipefail
+          plan=$(bin/build --dry-run --mirror edge --arch "$TARGET_ARCH" --package "$PACKAGE" 2>&1 | grep -E '^==> Plan complete' || true)
+          if [[ -n "$plan" && -z "$(sed -E 's/.*would build: *//' <<<"$plan" | tr -d '[:space:]')" ]]; then
+            echo "==> $PACKAGE ($TARGET_ARCH): edge already holds this version, nothing to build"
+            rm -f -- "$STAGED_HEADERS"
+            echo "built=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          published="ghcr.io/omacom/omarchy-pkg-builder:$(bin/builder-image key --arch "$MATRIX_BUILDER_ARCH" --mirror edge)"
+          if docker pull --quiet "$published"; then
+            docker tag "$published" "omarchy-pkg-builder:latest-$MATRIX_BUILDER_ARCH-edge"
+            export OMARCHY_SKIP_BUILDER_IMAGE=1
+            echo "==> Builder image: pulled $published"
+          else
+            echo "==> Builder image: none published for this key, building it"
+          fi
+          bin/build --mirror edge --arch "$TARGET_ARCH" --package "$PACKAGE"
+          rm -f -- "$STAGED_HEADERS" "build-output/edge/$TARGET_ARCH"/omarchy-build.db* "build-output/edge/$TARGET_ARCH"/omarchy-build.files*
+          echo "built=true" >> "$GITHUB_OUTPUT"
+      - name: Check ${{ matrix.package }} runs on ${{ matrix.channels }}
+        if: steps.build.outputs.built == 'true' && matrix.channels != 'edge'
+        env:
+          CONTAINER_ENGINE: docker
+          PACKAGE: ${{ matrix.package }}
+          TARGET_ARCH: ${{ matrix.arch }}
+          MATRIX_BUILDER_ARCH: ${{ matrix.builder_arch || matrix.arch }}
+          CHANNELS: ${{ matrix.channels }}
+        run: |
+          set -euo pipefail
+          source helpers/artifact-helpers.sh
+          if [[ "$MATRIX_BUILDER_ARCH" != "$TARGET_ARCH" ]]; then
+            published="ghcr.io/omacom/omarchy-pkg-builder:$(bin/builder-image key --arch "$TARGET_ARCH" --mirror edge)"
+            if docker pull --quiet --platform linux/arm64 "$published"; then
+              docker tag "$published" "omarchy-pkg-builder:latest-$TARGET_ARCH-edge"
+            fi
+          fi
+          mapfile -t files < <(package_files "build-output/edge/$TARGET_ARCH")
+          bin/check-fast-ring --arch "$TARGET_ARCH" --channels "$CHANNELS" --compiled "${files[@]}"
+      - name: Tree hash
+        id: tree
+        env:
+          TREE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          PACKAGE: ${{ matrix.package }}
+        run: echo "hash=$(git rev-parse "$TREE_SHA:pkgbuilds/$PACKAGE")" >> "$GITHUB_OUTPUT"
+      - name: Pack artifact
+        if: steps.build.outputs.built == 'true'
+        id: pack
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          source helpers/artifact-helpers.sh
+          pack_packages "build-output/edge/$TARGET_ARCH" packages.tar
+          tar -tvf packages.tar
+      - name: Upload each package
+        if: steps.build.outputs.built == 'true'
+        uses: ./.github/actions/upload-packages
+        with:
+          dir: ${{ matrix.package }}
+          arch: ${{ matrix.arch }}
+          tree: ${{ steps.tree.outputs.hash }}
+          path: build-output/edge/${{ matrix.arch }}
+          headers-json: ${{ runner.temp }}/headers.json
+      - name: Upload artifact
+        if: steps.build.outputs.built == 'true'
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ${{ matrix.package }}-${{ matrix.arch }}-${{ steps.tree.outputs.hash }}
+          path: packages.tar
+          if-no-files-found: error
+          retention-days: 7
+
   # Simulate the full [omarchy] + Arch universe with every package this PR
   # built (including artifacts reused from earlier successful runs) before
   # merge. Runs on a hosted runner in the edge builder image; no QEMU needed.
   simulate:
-    needs: [gate, changes, build]
-    if: ${{ !cancelled() && needs.gate.outputs.trusted == 'true' && needs.changes.result == 'success' && needs.changes.outputs.sim_count != '0' && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
+    needs: [gate, changes, build, build-modules]
+    if: ${{ !cancelled() && needs.gate.outputs.trusted == 'true' && needs.changes.result == 'success' && needs.changes.outputs.sim_count != '0' && (needs.build.result == 'success' || needs.build.result == 'skipped') && (needs.build-modules.result == 'success' || needs.build-modules.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -579,15 +782,16 @@ jobs:
   # Actual planning/build failures and denouncements still report `result`.
   result:
     name: ${{ needs.gate.result == 'success' && needs.gate.outputs.trusted == 'false' && needs.gate.outputs.vouch_status == 'unknown' && needs.changes.result == 'skipped' && 'Awaiting build approval' || 'result' }}
-    needs: [gate, changes, build, simulate]
+    needs: [gate, changes, build, build-modules, simulate]
     if: always()
     runs-on: ubuntu-latest
     steps:
       - env:
           SIM_COUNT: ${{ needs.changes.outputs.sim_count }}
           SIMULATE_RESULT: ${{ needs.simulate.result }}
+          BUILD_MODULES_RESULT: ${{ needs.build-modules.result }}
         run: |
-          echo "gate=${{ needs.gate.result }} trusted=${{ needs.gate.outputs.trusted }} changes=${{ needs.changes.result }} build=${{ needs.build.result }} simulate=$SIMULATE_RESULT sim_count=$SIM_COUNT"
+          echo "gate=${{ needs.gate.result }} trusted=${{ needs.gate.outputs.trusted }} changes=${{ needs.changes.result }} build=${{ needs.build.result }} build-modules=$BUILD_MODULES_RESULT simulate=$SIMULATE_RESULT sim_count=$SIM_COUNT"
           if [[ "${{ needs.gate.result }}" != "success" ]]; then
             echo "::error::The trust check failed. See the gate job."
             exit 1
@@ -612,6 +816,7 @@ jobs:
             exit 1
           fi
           [[ "${{ needs.build.result }}" == "success" || "${{ needs.build.result }}" == "skipped" ]]
+          [[ "$BUILD_MODULES_RESULT" == "success" || "$BUILD_MODULES_RESULT" == "skipped" ]]
           if [[ "${SIM_COUNT:-0}" != "0" ]]; then
             [[ "$SIMULATE_RESULT" == "success" ]]
           else

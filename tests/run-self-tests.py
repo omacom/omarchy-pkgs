@@ -102,6 +102,7 @@ def build_test_list():
         ("shadow-release", ["python", "tests/shadow-release.py"], {}),
         ("promote-workflow", ["python", "tests/promote-workflow.py"], {}),
         ("efi-sign-pkg", ["python", "tests/efi-sign-pkg.py"], {}),
+        ("module-sign-pkg", ["python", "tests/module-sign-pkg.py"], {}),
         ("owe-package-restart", ["python", "tests/owe-package-restart.py"], {}),
         ("nvidia-open-lockstep", ["./tests/nvidia-open-lockstep.sh"], {}),
         ("nvidia-580xx-lockstep", ["./tests/nvidia-580xx-lockstep.sh"], {}),
