@@ -1,8 +1,10 @@
 # asus-vivobook-s16-s3607na-firmware
 
-Audio DSP and compute DSP firmware for the ASUS Vivobook S16 S3607NA, from ASUS's own Windows driver download.
+Audio DSP, compute DSP and USB4 router firmware for the ASUS Vivobook S16 S3607NA, from ASUS's own Windows driver download.
 
-The firmware only runs if ASUS signed it for this board, so linux-firmware cannot carry it until ASUS submits it. The package holds no firmware itself. Its recipe downloads the driver package below when the package is built, unpacks it without running it, checks every file against the SHA-256 it was matched to and installs it under the name the device tree asks for, compressed with xz.
+The audio DSP firmware only runs if ASUS signed it for this board, so linux-firmware cannot carry it until ASUS submits it. The package holds no firmware itself. Its recipe downloads the driver package below when the package is built, unpacks it without running anything, checks every file against the SHA-256 it was matched to and installs it under the name the device tree asks for, compressed with xz.
+
+A source ending in `!bytes@N+L` means L bytes starting at byte offset N in the unpacked file.
 
 ## Source
 
@@ -19,6 +21,8 @@ The firmware only runs if ASUS signed it for this board, so linux-firmware canno
 | `qcom/glymur/ASUSTeK/S3607NA/cdsp_dtbs.elf` | `9bee104a48d4aac647287d6c1454df170c1cff7158a2352711fd1e2163ea6d1d` | S3607NA V1.309.4500.0, `QualcommBSP/NPU/qcnspmcdm8480/cdsp_dtbs.elf` |
 | `qcom/glymur/ASUSTeK/S3607NA/qcadsp8480.mbn` | `6e98746ddb4a4c1b8c11f13f99319a1bf2e13ea6e9911865e120dfb27972b34d` | S3607NA V1.309.4500.0, `QualcommBSP/Subsystem/qcsubsys_ext_adsp8480/qcadsp8480.mbn` |
 | `qcom/glymur/ASUSTeK/S3607NA/qccdsp8480.mbn` | `acf13d29288d283793f418a36650e8a261eed927d30de109a59cb2210f458794` | S3607NA V1.309.4500.0, `QualcommBSP/NPU/qcnspmcdm8480/qccdsp8480.mbn` |
+| `qcom/glymur/ASUSTeK/S3607NA/usb4-router-legacy.bin` | `0f2eb991490ce26b7d3932f2af44987f61e033f5b689e5bf7642f457a13cbb1d` | S3607NA V1.309.4500.0, `QualcommBSP/USB/QcUsb4Filter8480/QcUsb4Filter8480.sys!bytes@478672+39152` |
+| `qcom/glymur/ASUSTeK/S3607NA/usb4-router-v2.bin` | `2fc59d3dba382135defd85dc303052c85aefb22001f675f33ade0b7f6a52963f` | S3607NA V1.309.4500.0, `QualcommBSP/USB/QcUsb4Filter8480/QcUsb4Filter8480.sys!bytes@382192+48268` |
 
 ## How Omarchy installs it
 
