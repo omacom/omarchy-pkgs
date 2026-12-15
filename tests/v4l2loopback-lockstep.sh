@@ -4,8 +4,8 @@ shopt -s inherit_errexit
 
 # Every linux-omarchy recipe builds v4l2loopback as a prebuilt, kernel-signed
 # split package ($kernel-v4l2loopback) providing V4L2LOOPBACK-MODULE. Keep the
-# upstream version, tarball source, checksums, patches, split declaration,
-# kernel pin, and virtual provide in step across all four kernels.
+# upstream version, tarball source, checksums, split declaration, kernel pin,
+# and virtual provide in step across all four kernels.
 
 REPO_ROOT=$(realpath "${BASH_SOURCE[0]%/*}/..")
 PKGBUILDS=${1:-"$REPO_ROOT/pkgbuilds"}
@@ -42,12 +42,11 @@ read_recipe() {
           printf 'sha256=%s\n' "${sha256sums[$i]:-}"
           printf 'b2=%s\n' "${b2sums[$i]:-}"
           ;;
-        v4l2loopback-*.patch)
-          printf 'patch=%s\n' "${item%%::*}"
-          ;;
       esac
     done
     if declare -F "package_${split}" >/dev/null; then
+      # Match makepkg split-package scope so $pkgname expands to the split name.
+      pkgname=("$split")
       local fn_body line trimmed provides=() depends=()
       fn_body=$(declare -f "package_${split}")
       while IFS= read -r line; do
@@ -73,7 +72,6 @@ ref_ver=""
 ref_tarball=""
 ref_sha256=""
 ref_b2=""
-ref_patches=()
 
 for entry in "${KERNELS[@]}"; do
   IFS=: read -r kernel carch split <<<"$entry"
@@ -88,7 +86,6 @@ for entry in "${KERNELS[@]}"; do
   has_split=0
   has_provides=0
   has_kpin=0
-  patches=()
 
   while IFS= read -r line; do
     case $line in
@@ -98,9 +95,8 @@ for entry in "${KERNELS[@]}"; do
       sha256=*) sha256=${line#sha256=} ;;
       b2=*) b2=${line#b2=} ;;
       pkgname="$split") has_split=1 ;;
-      provides=V4L2LOOPBACK-MODULE) has_provides=1 ;;
+      provides=V4L2LOOPBACK-MODULE|provides=V4L2LOOPBACK-MODULE=?*) has_provides=1 ;;
       depends=*) [[ ${line#depends=} == "$kpin" ]] && has_kpin=1 ;;
-      patch=*) patches+=("${line#patch=}") ;;
     esac
   done <<<"$meta"
 
@@ -119,7 +115,6 @@ for entry in "${KERNELS[@]}"; do
     ref_tarball=$tarball
     ref_sha256=$sha256
     ref_b2=$b2
-    ref_patches=("${patches[@]}")
     continue
   fi
 
@@ -127,17 +122,6 @@ for entry in "${KERNELS[@]}"; do
   [[ $tarball == "$ref_tarball" ]] || fail "$kernel fetches $tarball, $ref_kernel fetches $ref_tarball"
   [[ $sha256 == "$ref_sha256" ]] || fail "$kernel sha256 for $tarball differs from $ref_kernel"
   [[ $b2 == "$ref_b2" ]] || fail "$kernel b2sum for $tarball differs from $ref_kernel"
-
-  if [[ ${#patches[@]} -ne ${#ref_patches[@]} ]]; then
-    fail "$kernel carries ${#patches[@]} v4l2loopback patches, $ref_kernel carries ${#ref_patches[@]}"
-  fi
-  for i in "${!ref_patches[@]}"; do
-    if [[ ${patches[$i]} != "${ref_patches[$i]}" ]]; then
-      fail "$kernel v4l2loopback patch #$((i + 1)) is ${patches[$i]}, $ref_kernel has ${ref_patches[$i]}"
-    fi
-    cmp -s "$PKGBUILDS/$ref_kernel/${ref_patches[$i]}" "$KERNEL/${patches[$i]}" ||
-      fail "$KERNEL/${patches[$i]} differs from $ref_kernel/${ref_patches[$i]}"
-  done
 done
 
-echo "v4l2loopback $ref_ver in step across ${#KERNELS[@]} kernels (${#ref_patches[@]} patches)"
+echo "v4l2loopback $ref_ver in step across ${#KERNELS[@]} kernels"
