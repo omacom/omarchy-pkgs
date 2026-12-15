@@ -169,7 +169,7 @@ class MesaRecipeTests(unittest.TestCase):
                 gallium_file = stage / 'libgallium-26.3.0-devel.so'
                 gallium_file.write_bytes(b'fixture')
                 gallium_file.chmod(0o755 if executable else 0o644)
-                other_file = stage / 'libvulkan_asahi.so'
+                other_file = stage / 'libvulkan_aurora.so'
                 other_file.write_bytes(b'fixture')
                 other_file.chmod(0o755)
                 result = shell('source "$1"\nsrcdir="$2"\nmeson() { printf \'%s\\n\' "$*"; return "$TEST_STATUS"; }\n'
