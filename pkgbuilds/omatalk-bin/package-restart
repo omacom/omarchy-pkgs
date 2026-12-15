@@ -1,14 +1,72 @@
 #!/bin/bash
 set -u
 
-if [ "$#" -ne 1 ]; then
+# The shell keeps the bar plugin's old QML through an upgrade: its watcher does
+# not follow the plugin link into /usr/share/omatalk/, and reloadPlugins reuses
+# the QML it has loaded. Only a restart reads the new files.
+restart_shell() {
+  local account=$1 config="$HOME/.config" shell_path=/usr/share/omarchy
+  local config_known=true line link
+  if ! command -v omarchy-restart-shell >/dev/null; then
+    return 0
+  fi
+  # systemd quotes a value with special characters ($'...'); only a plain
+  # absolute path is taken, and a quoted XDG_CONFIG_HOME is not guessed at.
+  while IFS= read -r line; do
+    case $line in
+      XDG_CONFIG_HOME=\$*) config_known=false ;;
+      XDG_CONFIG_HOME=/*) config=${line#XDG_CONFIG_HOME=} ;;
+      OMARCHY_PATH=/*) shell_path=${line#OMARCHY_PATH=} ;;
+    esac
+  done < <(systemctl --user show-environment 2>/dev/null)
+  if ! $config_known; then
+    echo ":: Could not tell where $account's config is; run: omarchy restart shell" >&2
+    return 0
+  fi
+  link="$config/omarchy/plugins/zerobearing.omatalk"
+  if [[ ! -L $link ]]; then
+    return 0
+  fi
+  case $(readlink -- "$link") in
+    /usr/share/omatalk/*) ;;
+    *) return 0 ;;
+  esac
+  # omarchy-restart-shell would start a shell for a user who has none.
+  if ! OMARCHY_PATH=$shell_path omarchy-shell shell ping >/dev/null 2>&1; then
+    return 0
+  fi
+  echo ":: Restarting the Omarchy shell for $account"
+  if ! OMARCHY_PATH=$shell_path omarchy-restart-shell >/dev/null; then
+    echo ":: Could not restart the Omarchy shell for $account; run: omarchy restart shell" >&2
+  fi
+}
+
+# Runs as the account, so each step's warning is its own and the exit is 0.
+restart_for_user() {
+  local app=$1 account=$2 unit="$1.service"
+  if ! systemctl --user try-restart "$unit"; then
+    echo ":: Could not restart $unit for $account; restart it with: systemctl --user restart $unit" >&2
+  fi
+  restart_shell "$account"
+}
+
+if [[ ${1-} == --user ]]; then
+  shift
+  case ${1-} in omatalk) ;; *) exit 2 ;; esac
+  if [[ $# != 2 ]]; then
+    exit 2
+  fi
+  restart_for_user "$@"
+  exit 0
+fi
+
+if [[ $# != 1 ]]; then
   exit 2
 fi
 case $1 in
   omatalk) ;;
   *) exit 2 ;;
 esac
-unit="$1.service"
 
 if ! accounts=$(getent passwd); then
   echo ":: Could not list accounts; running omatalk daemons were not restarted" >&2
@@ -22,10 +80,10 @@ while IFS=: read -r account _ user_id _ _ user_home _; do
   if [[ ! -S $runtime/bus && ! -S $runtime/systemd/private ]]; then
     continue
   fi
-  if ! runuser -u "$account" -- env \
-      XDG_RUNTIME_DIR="$runtime" DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime/bus" \
-      systemctl --user try-restart "$unit"; then
-    echo ":: Could not restart $unit for $account; restart it with: systemctl --user restart $unit" >&2
-  fi
+  # The unsets keep a sudo -E caller's session from leaking into the user's.
+  runuser -u "$account" -- env -u HYPRLAND_INSTANCE_SIGNATURE -u WAYLAND_DISPLAY \
+    -u XDG_CONFIG_HOME \
+    XDG_RUNTIME_DIR="$runtime" DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime/bus" \
+    "$0" --user "$1" "$account"
 done <<< "$accounts"
 exit 0
