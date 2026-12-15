@@ -116,6 +116,7 @@ def build_test_list():
         ("xpadneo-lockstep", ["./tests/xpadneo-lockstep.sh"], {}),
         ("v4l2loopback-lockstep", ["./tests/v4l2loopback-lockstep.sh"], {}),
         ("module-cert-lockstep", ["./tests/module-cert-lockstep.sh"], {}),
+        ("kernel-modules-lockstep", ["./tests/kernel-modules-lockstep.sh"], {}),
         ("release-owners --self-test", ["bin/release-owners", "--self-test"], {}),
         ("1password-polkit-owners", ["./tests/1password-polkit-owners.sh"], {}),
         ("omarchy-pkgs self-test", ["./bin/omarchy-pkgs", "self-test"], {}),
