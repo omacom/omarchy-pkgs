@@ -1,0 +1,261 @@
+From: Shawn Nematbakhsh <shawnn@waymo.com>
+Date: Sun, 6 Dec 2026 20:06:02 +0000
+Subject: [RFC PATCH 1/2] powercap: intel_rapl: Drain the PL1 average after s2idle on Lunar Lake
+
+Lunar Lake laptops come back from a long s2idle with all CPUs held at
+the lowest frequency (400 MHz) for tens of seconds [1][2][3].  During
+that time the power limits read back unchanged, the package draws 3-5 W
+and is cool, but the PL1 status bits are set.
+
+The package energy counter is not updated continuously across S0ix.  It
+is credited afterwards with about 45 mW times the S0ix residency: after
+8 minutes of s2idle it has advanced by 15-22 mJ when
+acpi_s2idle_restore_early() runs, and by 21.6 J a second later.  That
+credit goes into the PL1 running average as if the energy had just been
+used, so the average jumps by about energy / time window and then needs
+a multiple of the time window to fall below PL1 again.
+
+On a ThinkPad X1 Carbon Gen 13 (Core Ultra 7 258V, MMIO PL1 17 W), with
+the MMIO PL1 time window set to 0.25 s so that minutes of sleep are
+enough to show it, PL1_LIMITED_RESIDENCY from the PMT telemetry grows
+across the resume by:
+
+  s2idle   energy credit   PL1 limited
+    60 s        2.1 J            0 ms
+   240 s       10.4 J      224, 226 ms
+   480 s       21.6 J      504..519 ms  (5 runs)
+
+The limit trips within tens of milliseconds of S0ix exit, more than a
+second before rapl_pm_callback() writes anything, and is not caused by
+real power draw.  With the default
+28 s window the same credit needs hours to exceed PL1 * window, which is
+why only long sleeps are affected, and it then takes tens of seconds to
+decay: 9.2 hours of s2idle were credited as 1495 J, 53 W over the 28 s
+window against a 17 W limit, and a busy CPU then ran at 400 MHz for
+35.6 s.
+
+Nothing in the kernel can keep the credit out of the average, but the
+average can be made to forget it.  Add rapl_s2idle_drain_pl1(), which
+sets the PL1 time window to its minimum on resume from s2idle, and
+rapl_s2idle_restore_pl1(), which puts the original window back when the
+devices have been resumed.  The power limit itself is not changed.  Call
+them from the ->resume_noirq() and ->complete() callbacks of the MSR
+interface driver on Lunar Lake.
+
+This patch is compile-tested only.  The approach was tested on a 7.0
+kernel with an out-of-tree module that does the equivalent register
+writes from an LPS0 hook and a worker: with the time window set to its
+minimum 42 ms after S0ix exit and held for 250 ms, the 480 s case above
+went from 504..519 ms of PL1 limiting to 46 ms and the resume completed
+0.3 s sooner, and 11.7 hours of s2idle (1899 J credited) left 77 ms of
+PL1 limiting with the default window.
+
+Link: https://lore.kernel.org/all/c0d6207b-f7aa-4bd2-af07-8bc77e4d1412@icloud.com/ [1]
+Link: https://github.com/intel/thermal_daemon/issues/642 [2]
+Link: https://github.com/intel/linux-intel-lts/issues/84 [3]
+
+Link: https://github.com/snematbakhsh/lunar-lake-s2idle-pl1/tree/02a7ec83103bb32bb895ed62166b749c310627c8/patches
+[Omarchy changes on top of the original RFC:
+ - adapted to v7.3.6 (context of the rapl_ids[] hunk)
+ - restore the window from the ->complete() callback of the interface
+   driver instead of PM_POST_SUSPEND, which is not sent after hybrid
+   sleep and comes after tasks have been thawed
+ - derive the shortest window from the time unit of the domain
+ - set only the ->resume_noirq() and ->complete() callbacks]
+---
+ drivers/powercap/intel_rapl_common.c | 91 ++++++++++++++++++++++++++++++++++++
+ drivers/powercap/intel_rapl_msr.c    | 28 ++++++++++-
+ include/linux/intel_rapl.h           |  4 ++
+ 3 files changed, 122 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/powercap/intel_rapl_common.c b/drivers/powercap/intel_rapl_common.c
+index f58649ff4..f2e399f49 100644
+--- a/drivers/powercap/intel_rapl_common.c
++++ b/drivers/powercap/intel_rapl_common.c
+@@ -1873,6 +1873,97 @@ static void power_limit_state_restore(void)
+ 	cpus_read_unlock();
+ }
+ 
++/**
++ * rapl_s2idle_drain_pl1 - Let the PL1 running average forget the time in S0ix
++ * @priv: RAPL interface whose packages are to be handled
++ *
++ * Some processors do not count package energy while in S0ix.  Shortly after
++ * leaving it, they add an estimate for the whole time spent there to the
++ * package energy counter in one step, and that step goes into the PL1 running
++ * average as if the energy had been used at once.  After a few hours of
++ * s2idle, the average ends up several times above PL1 and, with the usual
++ * time window of tens of seconds, the package is held at its lowest frequency
++ * for about as long after resume.
++ *
++ * Shrink the PL1 time window to its minimum so that the average follows the
++ * real power draw again within milliseconds.  The power limit itself is not
++ * changed.  Interface drivers have to put the original window back by calling
++ * rapl_s2idle_restore_pl1() from their ->complete() callback, which runs on
++ * every way out of s2idle, hybrid sleep included, before tasks are thawed.
++ *
++ * To be called by the interface drivers on resume, as early as their registers
++ * can be reached, since device resume is slowed down by the limit, too.
++ * Calling it again before the window has been restored does nothing.
++ */
++void rapl_s2idle_drain_pl1(struct rapl_if_priv *priv)
++{
++	struct rapl_power_limit *rpl;
++	struct rapl_package *rp;
++	struct rapl_domain *rd;
++	u64 enabled, window;
++
++	if (!priv->defaults->s2idle_pl1_drain ||
++	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
++		return;
++
++	guard(cpus_read_lock)();
++	list_for_each_entry(rp, &rapl_packages, plist) {
++		if (rp->priv != priv || !rp->power_zone)
++			continue;
++
++		rd = power_zone_to_rapl_domain(rp->power_zone);
++		rpl = &rd->rpl[POWER_LIMIT1];
++		if (rpl->drain_saved_window)
++			continue;
++
++		if (rapl_read_pl_data(rd, POWER_LIMIT1, PL_ENABLE, false, &enabled) || !enabled)
++			continue;
++
++		/*
++		 * A window of a few time units drains by itself, and the
++		 * conversion to the register format is not exact down there.
++		 */
++		if (rapl_read_pl_data(rd, POWER_LIMIT1, PL_TIME_WINDOW, true, &window) ||
++		    window <= 4 * rd->time_unit)
++			continue;
++
++		/* Anything below one time unit selects the shortest window. */
++		if (!rapl_write_pl_data(rd, POWER_LIMIT1, PL_TIME_WINDOW, 0))
++			rpl->drain_saved_window = window;
++	}
++}
++EXPORT_SYMBOL_NS_GPL(rapl_s2idle_drain_pl1, "INTEL_RAPL");
++
++/**
++ * rapl_s2idle_restore_pl1 - Undo rapl_s2idle_drain_pl1()
++ * @priv: RAPL interface whose packages are to be handled
++ */
++void rapl_s2idle_restore_pl1(struct rapl_if_priv *priv)
++{
++	struct rapl_power_limit *rpl;
++	struct rapl_package *rp;
++	struct rapl_domain *rd;
++
++	if (!priv->defaults->s2idle_pl1_drain)
++		return;
++
++	guard(cpus_read_lock)();
++	list_for_each_entry(rp, &rapl_packages, plist) {
++		if (rp->priv != priv || !rp->power_zone)
++			continue;
++
++		rd = power_zone_to_rapl_domain(rp->power_zone);
++		rpl = &rd->rpl[POWER_LIMIT1];
++		if (!rpl->drain_saved_window)
++			continue;
++
++		if (rapl_write_pl_data(rd, POWER_LIMIT1, PL_TIME_WINDOW, rpl->drain_saved_window))
++			pr_warn("%s: failed to restore the PL1 time window\n", rp->name);
++		rpl->drain_saved_window = 0;
++	}
++}
++EXPORT_SYMBOL_NS_GPL(rapl_s2idle_restore_pl1, "INTEL_RAPL");
++
+ static int rapl_pm_callback(struct notifier_block *nb,
+ 			    unsigned long mode, void *_unused)
+ {
+diff --git a/drivers/powercap/intel_rapl_msr.c b/drivers/powercap/intel_rapl_msr.c
+index a34543e66..c60251a92 100644
+--- a/drivers/powercap/intel_rapl_msr.c
++++ b/drivers/powercap/intel_rapl_msr.c
+@@ -393,6 +393,14 @@ static const struct rapl_defaults rapl_defaults_amd = {
+ 	.check_unit = rapl_default_check_unit,
+ };
+ 
++static const struct rapl_defaults rapl_defaults_core_lnl = {
++	.floor_freq_reg_addr = 0,
++	.check_unit = rapl_default_check_unit,
++	.set_floor_freq = rapl_default_set_floor_freq,
++	.compute_time_window = rapl_default_compute_time_window,
++	.s2idle_pl1_drain = true,
++};
++
+ static const struct rapl_defaults rapl_defaults_core_pl4 = {
+ 	.floor_freq_reg_addr = 0,
+ 	.check_unit = rapl_default_check_unit,
+@@ -454,7 +462,7 @@ static const struct x86_cpu_id rapl_ids[]  = {
+ 	X86_MATCH_VFM(INTEL_METEORLAKE_L,		&rapl_defaults_core_pl4),
+ 	X86_MATCH_VFM(INTEL_SAPPHIRERAPIDS_X,		&rapl_defaults_spr_server),
+ 	X86_MATCH_VFM(INTEL_EMERALDRAPIDS_X,		&rapl_defaults_spr_server),
+-	X86_MATCH_VFM(INTEL_LUNARLAKE_M,		&rapl_defaults_core),
++	X86_MATCH_VFM(INTEL_LUNARLAKE_M,		&rapl_defaults_core_lnl),
+ 	X86_MATCH_VFM(INTEL_PANTHERLAKE_L,		&rapl_defaults_core_pl4_pmu),
+ 	X86_MATCH_VFM(INTEL_WILDCATLAKE_L,		&rapl_defaults_core_pl4_pmu),
+ 	X86_MATCH_VFM(INTEL_NOVALAKE,			&rapl_defaults_core_pl4),
+@@ -545,6 +553,23 @@ static void rapl_msr_remove(struct platform_device *pdev)
+ 	powercap_unregister_control_type(rapl_msr_priv->control_type);
+ }
+ 
++static int rapl_msr_resume_noirq(struct device *dev)
++{
++	rapl_s2idle_drain_pl1(rapl_msr_priv);
++
++	return 0;
++}
++
++static void rapl_msr_complete(struct device *dev)
++{
++	rapl_s2idle_restore_pl1(rapl_msr_priv);
++}
++
++static const struct dev_pm_ops rapl_msr_pm_ops = {
++	.resume_noirq = rapl_msr_resume_noirq,
++	.complete = rapl_msr_complete,
++};
++
+ static const struct platform_device_id rapl_msr_ids[] = {
+ 	{ .name = "intel_rapl_msr", },
+ 	{}
+@@ -557,6 +582,7 @@ static struct platform_driver intel_rapl_msr_driver = {
+ 	.id_table = rapl_msr_ids,
+ 	.driver = {
+ 		.name = "intel_rapl_msr",
++		.pm = pm_sleep_ptr(&rapl_msr_pm_ops),
+ 	},
+ };
+ 
+diff --git a/include/linux/intel_rapl.h b/include/linux/intel_rapl.h
+index 328004f60..7b0a4cb9d 100644
+--- a/include/linux/intel_rapl.h
++++ b/include/linux/intel_rapl.h
+@@ -93,6 +93,7 @@ struct rapl_power_limit {
+ 	const char *name;
+ 	bool locked;
+ 	u64 last_power_limit;
++	u64 drain_saved_window;
+ };
+ 
+ struct rapl_package;
+@@ -137,6 +138,7 @@ struct rapl_defaults {
+ 	bool spr_psys_bits;
+ 	bool msr_pl4_support;
+ 	bool msr_pmu_support;
++	bool s2idle_pl1_drain;
+ };
+ 
+ #define PRIMITIVE_INFO_INIT(p, m, s, i, u, f) {	\
+@@ -253,6 +255,8 @@ void rapl_remove_package(struct rapl_package *rp);
+ int rapl_default_check_unit(struct rapl_domain *rd);
+ void rapl_default_set_floor_freq(struct rapl_domain *rd, bool mode);
+ u64 rapl_default_compute_time_window(struct rapl_domain *rd, u64 value, bool to_raw);
++void rapl_s2idle_drain_pl1(struct rapl_if_priv *priv);
++void rapl_s2idle_restore_pl1(struct rapl_if_priv *priv);
+ 
+ #ifdef CONFIG_PERF_EVENTS
+ int rapl_package_add_pmu(struct rapl_package *rp);
