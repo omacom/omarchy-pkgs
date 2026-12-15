@@ -30,6 +30,32 @@ plan --channels "edge rc stable" everywhere >/dev/null && fail "a package publis
 grep -q "still published to every channel" "$T/err" && pass "a package still published everywhere asked for is refused" || fail "message: $(cat "$T/err")"
 plan --channels "edge rc stable" icons >/dev/null && fail "a pkgbase built under another directory name was retired: $(cat "$T/err")"
 pass "a pkgbase is matched to the recipe that builds it, whatever its directory is called"
+plan --channels "edge rc stable" icons-light >"$T/out" && fail "a live split pkgname was retired: $(cat "$T/err")"
+[[ ! -s $T/out ]] && grep -q "still published to every channel" "$T/err" &&
+  pass "a live split pkgname is refused with reason and no plan" || fail "live split refusal: out=$(cat "$T/out") err=$(cat "$T/err")"
+out=$(plan --channels "stable" icons-retired) || fail "a retired split pkgname was refused: $(cat "$T/err")"
+[[ $(line RETIRE_STABLE_X86_64) == icons-retired && $(line RETIRE_STABLE_AARCH64) == icons-retired ]] &&
+  pass "a retired split pkgname is planned for retirement" || fail "retired split plan: $out"
+plan --channels "edge rc stable" everywhere-debug >"$T/out" && fail "a live automatic -debug package was retired: $(cat "$T/out")"
+[[ ! -s $T/out ]] && grep -q "still published to every channel" "$T/err" &&
+  pass "a live automatic -debug output is refused" || fail "live debug refusal: out=$(cat "$T/out") err=$(cat "$T/err")"
+recipe nodebug "x86_64 aarch64"
+printf 'options=(!debug)\n' >> "$T/pkgbuilds/nodebug/PKGBUILD"
+out=$(plan --channels "stable" nodebug-debug) || fail "a stale -debug package under !debug was refused: $(cat "$T/err")"
+[[ $(line RETIRE_STABLE_X86_64) == nodebug-debug && $(line RETIRE_STABLE_AARCH64) == nodebug-debug ]] &&
+  pass "a stale -debug output under !debug is planned for retirement" || fail "stale debug plan: $out"
+
+# Two arch-specific recipes sharing output names (like linux-omarchy and
+# linux-omarchy-aarch64) must keep both architectures protected.
+recipe kernel "x86_64"
+sed -i 's/^pkgname=kernel$/pkgbase=kernel\npkgname=(kernel kernel-headers)/' "$T/pkgbuilds/kernel/PKGBUILD"
+recipe kernel-aarch64 "aarch64"
+sed -i 's/^pkgname=kernel-aarch64$/pkgbase=kernel\npkgname=(kernel kernel-headers)/' "$T/pkgbuilds/kernel-aarch64/PKGBUILD"
+for k in kernel kernel-headers; do
+  plan --channels "edge rc stable" "$k" >"$T/out" && fail "shared arch-specific output $k was retired: $(cat "$T/out")"
+  [[ ! -s $T/out ]] && grep -q "still published to every channel" "$T/err" &&
+    pass "arch-specific recipes sharing $k protect both architectures" || fail "$k refusal: out=$(cat "$T/out") err=$(cat "$T/err")"
+done
 plan --channels "rc" everywhere >/dev/null && fail "a package was retired from rc although its recipe publishes it there by promotion"
 pass "a package with a recipe is refused for rc too, which promotion fills from edge"
 plan --channels "stable beta" gone >/dev/null && fail "an unknown channel was accepted"
