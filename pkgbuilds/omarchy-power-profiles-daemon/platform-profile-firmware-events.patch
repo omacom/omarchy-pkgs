@@ -1,0 +1,95 @@
+From 5e18fc9a199ff15b003a546bd0ca339ba24b4364 Mon Sep 17 00:00:00 2001
+From: Fuwei Xie <12313607@mail.sustech.edu.cn>
+Date: Tue, 24 Nov 2026 18:54:12 +0800
+Subject: [PATCH] platform-profile: handle modify events from firmware
+
+A firmware hotkey generates a modification without a close-write event.
+Waiting for GIO's completion hint adds about two seconds. Read on the
+change itself and retain the completion read for incomplete writes.
+Let consecutive changes through without an additional rate limit.
+
+Watch the attribute inode directly. TuneD keeps the attribute open for
+the same kernfs lifetime issue (redhat-performance/tuned@3ed2de5).
+Cache the value written to firmware so our own notification preserves
+power-saver on systems that emulate it with balanced.
+
+The test modifies the inode twice without closing the file, through a
+link outside the watched directory.
+
+Upstream: https://gitlab.freedesktop.org/upower/power-profiles-daemon/-/commit/5e18fc9a199ff15b003a546bd0ca339ba24b4364
+Backported to 0.30 using the path selected by platform-profile-class.patch.
+platform-profile-emulated-power-saver.patch already covers the cache fix.
+---
+diff --git a/src/ppd-driver-platform-profile.c b/src/ppd-driver-platform-profile.c
+--- a/src/ppd-driver-platform-profile.c
++++ b/src/ppd-driver-platform-profile.c
+@@ -103,7 +103,7 @@
+     return PPD_PROFILE_PERFORMANCE;
+ 
+   g_debug ("Unhandled ACPI platform profile '%s'", str);
+-  g_return_val_if_reached (PPD_PROFILE_UNSET);
++  return PPD_PROFILE_UNSET;
+ }
+ 
+ static PpdProfile
+@@ -230,7 +230,9 @@
+ 
+   g_return_if_fail (event_type != G_FILE_MONITOR_EVENT_DELETED);
+ 
+-  if (event_type == G_FILE_MONITOR_EVENT_CHANGES_DONE_HINT)
++  /* sysfs_notify() reports a modification without a close-write event. */
++  if (event_type == G_FILE_MONITOR_EVENT_CHANGED ||
++      event_type == G_FILE_MONITOR_EVENT_CHANGES_DONE_HINT)
+     update_acpi_platform_profile_state (self);
+ }
+ 
+@@ -360,9 +362,12 @@
+ 
+   acpi_platform_profile = g_file_new_for_path (self->profile_path);
+   self->acpi_platform_profile_mon = g_file_monitor (acpi_platform_profile,
+-                                                    G_FILE_MONITOR_NONE,
++                                                    G_FILE_MONITOR_WATCH_HARD_LINKS,
+                                                     NULL,
+                                                     NULL);
++  if (!self->acpi_platform_profile_mon)
++    return PPD_PROBE_RESULT_FAIL;
++  g_file_monitor_set_rate_limit (self->acpi_platform_profile_mon, 0);
+   self->acpi_platform_profile_changed_id =
+     g_signal_connect (G_OBJECT (self->acpi_platform_profile_mon), "changed",
+                       G_CALLBACK (acpi_platform_profile_changed), self);
+diff --git a/tests/integration_test.py b/tests/integration_test.py
+--- a/tests/integration_test.py
++++ b/tests/integration_test.py
+@@ -2881,6 +2881,32 @@
+         # self.set_dbus_property('ActiveProfile', GLib.Variant.new_string('performance'))
+         # self.assert_sysfs_attr_eventually_is(fastcharge, "charge_type", "Fast")
+ 
++    def test_platform_profile_hotkey(self):
++        self.create_platform_profile()
++        self.write_sysfs_file(
++            "sys/firmware/acpi/platform_profile_choices", "balanced performance\n"
++        )
++        path = os.path.join(
++            self.testbed.get_root_dir(), "sys/firmware/acpi/platform_profile"
++        )
++        alias = os.path.join(self.testbed.get_root_dir(), "firmware-profile")
++        os.link(path, alias)
++        self.start_daemon()
++        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("performance"))
++        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
++        self.assert_eventually(
++            lambda: self.changed_properties.get("ActiveProfile") == "power-saver",
++            keep_checking=200,
++        )
++
++        # Modify the watched inode without closing a writer in the watched directory.
++        with open(alias, "r+b", buffering=0) as firmware:
++            for profile in ("performance", "balanced"):
++                os.pwrite(firmware.fileno(), profile.ljust(11).encode() + b"\n", 0)
++                self.assert_dbus_property_eventually_is(
++                    "ActiveProfile", profile, timeout=700
++                )
++
+     def test_platform_driver_late_load(self):
+         """Test that we can handle the platform_profile driver getting loaded late"""
+         self.create_empty_platform_profile()
