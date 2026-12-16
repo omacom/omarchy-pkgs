@@ -98,10 +98,10 @@ if grep -qE "cset \"name='(RX_CODEC_DMA_RX_0 Audio Mixer|MultiMedia6 Mixer)" <<<
 fi
 
 # A14 parity: the headphone amp is at full scale and both decimators feed the
-# two-channel headset capture. The headset mic sits at 30, not 0 dB.
+# two-channel headset capture. The headset mic is at 84 (0 dB), like the A14.
 grep -qF "name='FU 6 Channel Volume' 100%" "$hifi" || fail "the headphone amp is not muted"
-grep -qF "name='TX_DEC0 Volume' 30" "$hifi" || fail "headset mic left is at 30"
-grep -qF "name='TX_DEC1 Volume' 30" "$hifi" || fail "headset mic right is at 30"
+grep -qF "name='TX_DEC0 Volume' 84" "$hifi" || fail "headset mic left is at 84"
+grep -qF "name='TX_DEC1 Volume' 84" "$hifi" || fail "headset mic right is at 84"
 grep -qF "name='RX_RX0 Digital Volume' 84" "$hifi" || fail "headphone left volume is 0 dB"
 grep -qF "name='RX_RX1 Digital Volume' 84" "$hifi" || fail "headphone right volume is 0 dB"
 grep -qF "name='TX DEC1 MUX' SWR_MIC" "$hifi" || fail "headset right channel is fed"
