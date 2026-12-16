@@ -42,6 +42,7 @@ files=(
   default/sddm/hyprland.lua
   default/sddm/omarchy/Main.qml
   default/snapper/root
+  default/systemd/system-sleep/omarchy-sleep-stats
   default/systemd/system-sleep/unmount-fuse
   default/systemd/system/plocate-updatedb.service.d/10-omarchy.conf
   default/systemd/user/app.slice.d/10-oomd.conf

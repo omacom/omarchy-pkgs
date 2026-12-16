@@ -28,11 +28,11 @@ It provides `m1n1` at its own `pkgver` for the kernel dependency. An installed
 replacement transaction. `aura` is removed in the same transaction, leaving
 exactly one provider for the boot checker merged in omarchy-mac-pkgs #52.
 
-The runtime U-Boot dependency is the virtual `uboot-asahi`. A legacy install
-keeps the stock `uboot-asahi`; an `aura` install keeps `uboot-aurora`, which
-provides it. Depending on `uboot-aurora` by name would make every legacy
-upgrade hit its conflict with `uboot-asahi`, which `--noconfirm` refuses, and
-then ask the user to swap U-Boot. Images select `uboot-aurora` explicitly.
+The runtime U-Boot dependency is the virtual `uboot-asahi`, which the stock
+`uboot-asahi` and `uboot-aurora` both satisfy. `uboot-aurora` replaces the
+stock package, so a Mac that pulls it in (through `aura`) swaps U-Boot in the
+same transaction, and `--noconfirm` accepts the swap. Images select
+`uboot-aurora` explicitly.
 
 Stage 2 remains `/usr/lib/asahi-boot/m1n1.bin`. The aurora-scripts hook (which
 provides `asahi-scripts`) rebuilds `m1n1/boot.bin` on the selected system ESP from the loader, kernel DTBs

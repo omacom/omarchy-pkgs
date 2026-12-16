@@ -1,0 +1,87 @@
+From 2d89ca89b01f6cc7c073ab0295bf557d48aef962 Mon Sep 17 00:00:00 2001
+From: Francisco Beltrán Millalén <fbeltranmillalen@gmail.com>
+Date: Thu, 24 Sep 2026 10:28:59 -0300
+Subject: ACPI: PCI: take native PME control on Apple machines
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Since commit 7bc5a2bad0b8 ("ACPI: Support _OSI("Darwin") correctly")
+negotiate_os_control() skips the _OSC handshake on Apple machines and
+hardcodes the set of features the OS takes over, because those firmwares
+return failure once _OSI("Darwin") has been acknowledged.  The hardcoded
+set is ~OSC_PCI_EXPRESS_PME_CONTROL, i.e. everything except PME.  No
+reason was given for leaving PME out.
+
+The result is that host_bridge->native_pme stays 0, so portdrv never
+registers the PME service for any root port.  A PCIe device that
+runtime suspends still arms PME# (the PCI core enables it because
+pci_dev_run_wake() only looks at capability), asserts it when it needs
+attention, and is never resumed: no service handles the root port
+interrupt, and the polling fallback in pci_pme_list_scan() skips the
+device whenever the bridge above it is runtime suspended, which is
+exactly when the device itself is suspended.
+
+On a MacBookPro14,3 this silently breaks USB-C hotplug.  Both xHCI
+controllers sit inside the Thunderbolt (Alpine Ridge) switches and
+runtime suspend to D3hot when idle, together with their parent
+bridges.  Plugging a SuperSpeed device in is then never noticed:
+
+  0000:7d:00.0 suspended, PMCSR 0x8103 (D3hot, PME_En=1, PME_Status=1)
+  ... no kernel message at all, for minutes ...
+
+The device only appears once something else resumes the controller,
+which makes it look intermittent.  The firmware on this machine does not
+handle PME on behalf of the OS either: XHC2/XHC3 declare _PRW returning
+GPE 0x6D, that GPE is enabled and has never fired, and its _L6D handler
+notifies PWRB, XHC1 and HDEF only - never XHC2 or XHC3.
+
+With PME control taken, the root port PME interrupt is serviced and the
+controller is resumed as soon as something is plugged in.
+
+Use calculate_control() for the assumed set rather than open coding it:
+that is by definition the set that would have been requested, it drops a
+magic constant, and on a kernel built without some of those features it
+no longer claims control of services the OS cannot provide.
+
+Note this also makes pme_is_native() true for pciehp (drivers/pci/
+hotplug/pciehp_core.c), so hotplug ports now disable their interrupt
+across suspend and clear spurious events on resume, as they do on every
+non-Apple machine.  x86_apple_machine covers Macs back to 2006, so this
+reaches models that were never tested with native PME.
+
+Tested on a MacBookPro14,3, 6.18.49, with a USB 3.1 SATA enclosure.
+
+Fixes: 7bc5a2bad0b8 ("ACPI: Support _OSI("Darwin") correctly")
+Signed-off-by: Francisco Beltrán Millalén <fbeltranmillalen@gmail.com>
+Tested-by: Darrell Gum <d@rrell.co>
+[ rjw: Trimmed the changelog ]
+Link: https://patch.msgid.link/20260924132859.24751-1-fbeltranmillalen@gmail.com
+Signed-off-by: Rafael J. Wysocki <rafael.j.wysocki@intel.com>
+---
+ drivers/acpi/pci_root.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/acpi/pci_root.c b/drivers/acpi/pci_root.c
+index a1a9c06012f8773..89c389a8b7a3323 100644
+--- a/drivers/acpi/pci_root.c
++++ b/drivers/acpi/pci_root.c
+@@ -563,9 +563,14 @@ static void negotiate_os_control(struct acpi_pci_root *root, int *no_aspm)
+ 	 * Apple always return failure on _OSC calls when _OSI("Darwin") has
+ 	 * been called successfully. We know the feature set supported by the
+ 	 * platform, so avoid calling _OSC at all
++	 *
++	 * Assume control of the same features that would have been requested,
++	 * PCIe PME included.  Leaving PME out disables the PME service for
++	 * every root port, and nothing takes over: a device that runtime
++	 * suspends asserts PME# and is never resumed.
+ 	 */
+ 	if (x86_apple_machine) {
+-		root->osc_control_set = ~OSC_PCI_EXPRESS_PME_CONTROL;
++		root->osc_control_set = calculate_control();
+ 		decode_osc_control(root, "OS assumes control of",
+ 				   root->osc_control_set);
+ 		return;
+-- 
+cgit 1.3.1-korg
+

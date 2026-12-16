@@ -1,0 +1,86 @@
+From 8a420d9064390cacb0e70ea6afcf675d5a2fa616 Mon Sep 17 00:00:00 2001
+From: Antheas Kapenekakis <lkml@antheas.dev>
+Date: Tue, 17 Nov 2026 11:50:41 +0100
+Subject: [PATCH] tpm: qcom-spss: Order shared buffer ownership handoffs
+
+Order command-buffer writes before publishing the start flag, and finish
+reading a response before posting a ready or idle request. A barrier after
+publishing the flag only orders the later doorbell; it does not enforce
+these shared-buffer ownership transitions on arm64.
+
+Add control-state diagnostics for RPC and shared-memory timeouts, and
+trace response status and size when dynamic debug is enabled.
+
+Validated five consecutive reboots on a Galaxy Book4 Edge, checking TPM
+self-test, command capabilities, sealed-secret recovery, newly written NV
+data and preservation of existing handles after every reboot. Use the
+saved GPU/UFS modules for these checks to avoid the independent graphics
+lockup.
+
+Signed-off-by: Antheas Kapenekakis <lkml@antheas.dev>
+---
+ drivers/char/tpm/tpm_qcom_spss.c | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/drivers/char/tpm/tpm_qcom_spss.c b/drivers/char/tpm/tpm_qcom_spss.c
+index 1ac553a9cc62de..f2e39d1c7c73f6 100644
+--- a/drivers/char/tpm/tpm_qcom_spss.c
++++ b/drivers/char/tpm/tpm_qcom_spss.c
+@@ -124,6 +124,12 @@ static int spss_tpm_exchange(struct spss_tpm *spss, u16 command,
+ 	spss->pending = false;
+ 	spin_unlock_irqrestore(&spss->response_lock, flags);
+ 
++	if (ret == -ETIMEDOUT)
++		dev_err(spss->dev, "SPSS command %#x timed out: request=%#x status=%#x start=%#x\n",
++			command, get_unaligned_le32(spss->buffer),
++			get_unaligned_le32(spss->buffer + 4),
++			get_unaligned_le32(spss->buffer + 12));
++
+ 	return ret;
+ }
+ 
+@@ -191,6 +197,8 @@ static int spss_tpm_send(struct tpm_chip *chip, u8 *buffer, size_t capacity,
+ 	memcpy(spss->buffer + SZ_4K, buffer, command_size);
+ 	memset(response, 0, TPM_HEADER_SIZE);
+ 	put_unaligned_le32(0, control + 8);
++	/* Complete the command writes before giving firmware ownership. */
++	dma_wmb();
+ 	put_unaligned_le32(1, control + 12);
+ 	/* Publish the TPM command and start flag before ringing the SPSS doorbell. */
+ 	dma_wmb();
+@@ -206,6 +214,8 @@ static int spss_tpm_send(struct tpm_chip *chip, u8 *buffer, size_t capacity,
+ 				false, control + 12);
+ 	if (ret) {
+ 		spss->broken = true;
++		dev_err(&chip->dev, "TPM command completion timed out: status=%#x\n",
++			get_unaligned_le32(control + 4));
+ 		return ret;
+ 	}
+ 
+@@ -223,6 +233,8 @@ static int spss_tpm_send(struct tpm_chip *chip, u8 *buffer, size_t capacity,
+ 	    (tag != TPM2_ST_NO_SESSIONS && tag != TPM2_ST_SESSIONS))
+ 		return -EPROTO;
+ 
++	dev_dbg(&chip->dev, "TPM response: status=%#x size=%u\n",
++		get_unaligned_be32(response + 6), response_size);
+ 	memcpy(buffer, response, response_size);
+ 	ret = spss_tpm_request(spss, 2);
+ 	if (ret)
+@@ -244,6 +256,8 @@ static int spss_tpm_request(struct spss_tpm *spss, u32 request)
+ 	if (get_unaligned_le32(spss->buffer) || get_unaligned_le32(spss->buffer + 12))
+ 		return -EBUSY;
+ 
++	/* Finish reading the response before firmware can reuse its buffer. */
++	dma_mb();
+ 	put_unaligned_le32(request, spss->buffer);
+ 	/* Publish the ready/idle request before notifying the SPSS application. */
+ 	dma_wmb();
+@@ -256,6 +270,8 @@ static int spss_tpm_request(struct spss_tpm *spss, u32 request)
+ 				false, spss->buffer);
+ 	if (ret) {
+ 		spss->broken = true;
++		dev_err(spss->dev, "SPSS request %#x timed out: status=%#x\n",
++			request, get_unaligned_le32(spss->buffer + 4));
+ 		return ret;
+ 	}
+ 

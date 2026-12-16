@@ -1,0 +1,268 @@
+#!/bin/sh
+# Point FEX's global RootFS at Aurora's FEX guest graphics provider while the
+# provider is mounted, and back at the installed default when it isn't.
+# aurora-fex-mesa.service (mesa-aurora-fex-guest) runs this after it mounts and
+# after it unmounts the provider; aurora-fex-provider-up and the package
+# scripts run it too. See README.aurora.
+#
+# FEX reads /run/fex-emu/Config.json over the installed global config, and a
+# user's own Config.json and FEX_ROOTFS override both. Without that file FEX
+# uses the stock image, through FEXServer's erofsfuse mount.
+#
+# FEX gets a bind mount of the provider, /run/fex-emu/rootfs, rather than the
+# provider's own mount point. Running x86 programs keep their RootFS busy, so
+# a bind still in use stays mounted for those programs while nothing new is
+# pointed at it, and mesa-aurora-fex-guest refuses to replace or remove its
+# lower layer while any mount still references it.
+set -uf
+# Never mutate the host's /run/fex-emu when invoked inside an arch-chroot.
+if command -v systemd-detect-virt >/dev/null 2>&1 && systemd-detect-virt --chroot --quiet; then
+	exit 0
+fi
+provider=/usr/share/guestos/aurora-fex-mesa
+layer=/usr/share/guestos/aurora-fex-mesa-layer
+lower=/usr/share/guestos/fex-mesa
+dir=/run/fex-emu
+rootfs=$dir/rootfs
+config=$dir/Config.json
+managed_marker=$dir/.aurora-managed-config
+lock_file=/run/aurora-fex-mesa.lock
+tx_lock=/run/aurora-fex-mesa.tx-lock
+proc_root=/proc
+tmp=
+lock_held=0
+
+cleanup() {
+	[ -z "$tmp" ] || rm -f "$tmp"
+	if [ "$lock_held" -eq 1 ]; then
+		exec 9>&-
+		lock_held=0
+	fi
+}
+trap cleanup EXIT
+
+# Serialize with aurora-fex-mesa-ctl (start/stop/pre-upgrade/pre-remove) so
+# the provider cannot be unmounted between usable() and mount --bind, leaving
+# $rootfs bound to an empty directory.
+mkdir -p "$(dirname "$lock_file")" 2>/dev/null || :
+exec 9>"$lock_file" || {
+	echo "aurora-fex-rootfs: cannot open $lock_file" >&2
+	exit 1
+}
+if ! flock -x 9; then
+	echo "aurora-fex-rootfs: cannot lock $lock_file" >&2
+	exit 1
+fi
+lock_held=1
+
+tx_lock_is_live() {
+	[ -f "$tx_lock" ] || return 1
+	read -r tx_pid tx_st <"$tx_lock" 2>/dev/null || return 1
+	case $tx_pid in
+	''|*[!0-9]*) return 1 ;;
+	esac
+	kill -0 "$tx_pid" 2>/dev/null || return 1
+	if [ -n "${tx_st:-}" ] && [ "$tx_st" != 0 ]; then
+		[ -r "$proc_root/$tx_pid/stat" ] || return 1
+		stat_line=$(cat "$proc_root/$tx_pid/stat" 2>/dev/null) || return 1
+		case $stat_line in
+		*') '*) ;;
+		*) return 1 ;;
+		esac
+		rest=${stat_line##*) }
+		set -- $rest
+		[ "${20:-}" = "$tx_st" ] || return 1
+	fi
+	return 0
+}
+
+# Resolve the unique topmost mount row at $1 via the mountinfo parent->id chain,
+# independent of row order (e.g. a moved mount with an older ID on top).
+top_mount_row() {
+	rows=$(findmnt -n -r -o ID,PARENT,FSTYPE,FSROOT,OPTIONS -M "$1" 2>/dev/null) || return 1
+	[ -n "$rows" ] || return 1
+	printf '%s\n' "$rows" | awk '
+		NF >= 5 { ids[NR]=$1; parents[$2]=1; lines[NR]=$0 }
+		END {
+			found = 0
+			for (i = 1; i <= NR; i++) {
+				if (!(ids[i] in parents)) {
+					if (found) exit 2
+					out = lines[i]
+					found = 1
+				}
+			}
+			if (!found) exit 1
+			print out
+		}
+	'
+}
+
+# Check whether the resolved topmost mount at $1 is Aurora's full read-only
+# overlay provider (FSROOT=/ and exact lowerdir, with no upperdir/workdir).
+is_our_mount() {
+	row=$(top_mount_row "$1") || return 1
+	set -- $row
+	[ "$#" -ge 5 ] || return 1
+	fstype=$3
+	fsroot=$4
+	opts=$5
+	[ "$fstype" = overlay ] && [ "$fsroot" = / ] || return 1
+	case ",$opts," in
+	*",lowerdir=$layer:$lower,"*) ;;
+	*) return 1 ;;
+	esac
+	case ",$opts," in
+	*",upperdir="*|*",workdir="*|*",lowerdir+="* ) return 1 ;;
+	esac
+	return 0
+}
+
+expected_config=$(printf '{\n  "Config": {\n    "RootFS": "%s"\n  }\n}\nx' "$rootfs")
+expected_config=${expected_config%x}
+
+# True only when $config is a regular file with our exact generated JSON.
+is_our_config() {
+	[ -f "$config" ] && [ ! -L "$config" ] || return 1
+	actual=$(cat "$config" 2>/dev/null; printf x) || return 1
+	[ "${actual%x}" = "$expected_config" ]
+}
+
+# True only when $managed_marker records the exact dev:ino of the current $config.
+config_matches_marker() {
+	[ -f "$managed_marker" ] && [ -f "$config" ] && [ ! -L "$config" ] || return 1
+	recorded=$(cat "$managed_marker" 2>/dev/null) || return 1
+	actual_id=$(stat -c '%d:%i' "$config" 2>/dev/null) || return 1
+	[ -n "$recorded" ] && [ "$recorded" = "$actual_id" ]
+}
+
+# Remove the runtime config only when it is our generated config. If a foreign
+# mount currently sits on $rootfs, require matching dev:ino identity in
+# $managed_marker too so a replacement config written by an admin is preserved.
+clean_config() {
+	if is_our_config; then
+		if ! mountpoint -q "$rootfs" || is_our_mount "$rootfs" || config_matches_marker; then
+			rm -f "$config" "$managed_marker"
+			return 0
+		fi
+	fi
+	if [ -f "$managed_marker" ] && ! config_matches_marker; then
+		rm -f "$managed_marker"
+	fi
+}
+
+# Leave FEX on the stock image, and say why (the journal, from the service).
+fail() {
+	echo "aurora-fex-rootfs: $*; FEX keeps the stock RootFS" >&2
+	[ -z "$tmp" ] || rm -f "$tmp"
+	clean_config
+	exit 1
+}
+
+# An x86-64 ELF file: 64-bit, little-endian, e_machine 62 (EM_X86_64).
+x86_64() {
+	case $(od -An -N20 -tx1 "$1" 2>/dev/null | tr -d ' \n') in
+	7f454c460201????????????????????????3e00) return 0 ;;
+	esac
+	return 1
+}
+
+# The provider, mounted as Aurora's read-only overlay over the stock guest root
+# filesystem: the x86-64 dynamic loader (where Fedora or Arch keep it) and, in
+# the same directory, the layer's x86-64 Vulkan driver. Without a lower layer
+# the overlay holds only Mesa, and a layer laid out for another distribution's
+# directories puts its i686 driver there.
+usable() {
+	! tx_lock_is_live || return 1
+	is_our_mount "$provider" && [ -e "$provider/.aurora-mesa-commit" ] || return 1
+	for lib in usr/lib64 usr/lib; do
+		[ -e "$provider/$lib/ld-linux-x86-64.so.2" ] || continue
+		x86_64 "$provider/$lib/libvulkan_asahi.so"
+		return
+	done
+	return 1
+}
+
+# Unmount our overlay binds nothing uses, newest first; one in use is busy and
+# stays, with any below it. Never unmount a non-Aurora mount on $rootfs.
+release() {
+	while is_our_mount "$rootfs"; do
+		umount "$rootfs" 2>/dev/null || break
+	done
+}
+
+if ! usable; then
+	clean_config
+	if mountpoint -q "$rootfs" && ! is_our_mount "$rootfs"; then
+		echo "aurora-fex-rootfs: $rootfs has a non-Aurora mount; leaving it untouched" >&2
+		exit 0
+	fi
+	release
+	exit 0
+fi
+
+mkdir -p "$rootfs"
+chmod 755 "$dir"
+if mountpoint -q "$rootfs" && ! is_our_mount "$rootfs"; then
+	echo "aurora-fex-rootfs: $rootfs has a non-Aurora mount; leaving it untouched" >&2
+	exit 1
+fi
+# The same file system on both paths (and already verified FSROOT=/): the bind
+# already shows this mount.
+did_bind=0
+before_top_id=
+if ! mountpoint -q "$rootfs" || [ "$(stat -c %d "$rootfs")" != "$(stat -c %d "$provider")" ]; then
+	release
+	if mountpoint -q "$rootfs" && ! is_our_mount "$rootfs"; then
+		echo "aurora-fex-rootfs: $rootfs has a non-Aurora mount; leaving it untouched" >&2
+		exit 1
+	fi
+	if row=$(top_mount_row "$rootfs" 2>/dev/null); then
+		set -- $row
+		before_top_id=$1
+	fi
+	mount --bind -o ro,nosuid,nodev "$provider" "$rootfs" || fail "can't bind-mount $provider at $rootfs"
+	did_bind=1
+fi
+# Defense in depth: if an external uncoordinated umount removed $provider just
+# before mount --bind, undo ONLY a brand-new bind whose backing inode matches
+# the now-unmounted $provider directory itself (never an unrelated foreign
+# mount that raced onto $rootfs), and never publish Config.json for it.
+if ! is_our_mount "$rootfs"; then
+	if [ "$did_bind" -eq 1 ]; then
+		after_top_id=
+		if row=$(top_mount_row "$rootfs" 2>/dev/null); then
+			set -- $row
+			after_top_id=$1
+		fi
+		prov_id=$(stat -c '%d:%i' "$provider" 2>/dev/null || :)
+		root_id=$(stat -c '%d:%i' "$rootfs" 2>/dev/null || :)
+		if [ -n "$after_top_id" ] && [ "$after_top_id" != "$before_top_id" ] &&
+			! mountpoint -q "$provider" &&
+			[ -n "$prov_id" ] && [ "$prov_id" = "$root_id" ]; then
+			umount "$rootfs" 2>/dev/null || :
+		fi
+	fi
+	fail "$provider was unmounted before $rootfs could be verified"
+fi
+# Read-only, nosuid and nodev, as the provider is. Set them on the bind in
+# place too: a bind kept from an earlier start may have been made without them.
+mount -o remount,bind,ro,nosuid,nodev "$rootfs" ||
+	fail "can't make $rootfs read-only, nosuid and nodev"
+# Never clobber an admin-customized /run/fex-emu/Config.json.
+if { [ -e "$config" ] || [ -L "$config" ]; } && ! is_our_config; then
+	echo "aurora-fex-rootfs: $config is customized; leaving it untouched" >&2
+	exit 0
+fi
+# FEX refuses to start on an empty or partly written config: write it in full
+# beside the old one, check it, then rename it into place. A full /run leaves
+# no config at all, and FEX on the stock image.
+tmp=$(mktemp "$dir/.Config.json.XXXXXX") || { tmp=; fail "can't create a file in $dir"; }
+printf '%s' "$expected_config" >"$tmp" || fail "can't write $tmp"
+actual=$(cat "$tmp" 2>/dev/null; printf x)
+[ "${actual%x}" = "$expected_config" ] || fail "$tmp doesn't hold the whole config"
+chmod 644 "$tmp" || fail "can't set the mode of $tmp"
+mv -f "$tmp" "$config" || fail "can't rename $tmp to $config"
+if cfg_id=$(stat -c '%d:%i' "$config" 2>/dev/null); then
+	printf '%s\n' "$cfg_id" >"$managed_marker" 2>/dev/null || :
+fi
