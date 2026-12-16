@@ -8,6 +8,9 @@ group and `arch` change (the scripts are Apple Silicon only).
 It ships `update-m1n1`, `asahi-fwupdate`, `asahi-diagnose`, the `asahi`
 mkinitcpio hook that loads the vendor firmware in the initramfs, the m1n1
 pacman hook and the first-boot unit, at the same paths as `asahi-scripts`.
+`package()` also fixes the mode of `macsmc-battery-charge-control-end-threshold.path`
+and `macsmc-battery-charge-control-end-threshold.service` from upstream's `0755`
+to `0644` so systemd does not warn about executable unit files on boot or reload.
 
 `asahi-fwupdate-esp-room.patch` changes one thing in `asahi-fwupdate`. It writes
 the new firmware as `vendorfw.new` beside the live `vendorfw` on the EFI system
