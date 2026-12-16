@@ -1,0 +1,1399 @@
+diff --git a/Documentation/virt/kvm/api.rst b/Documentation/virt/kvm/api.rst
+index e0430cc75..0dd437973 100644
+--- a/Documentation/virt/kvm/api.rst
++++ b/Documentation/virt/kvm/api.rst
+@@ -2640,6 +2640,13 @@ arm64 system registers have the following id bit patterns::
+      derived from the register encoding for CNTV_CVAL_EL0.  As this is
+      API, it must remain this way.
+ 
++On a VM that has enabled KVM_CAP_ARM_APPLE_PAUTH, three Apple IMPDEF
++registers of the guest are listed and accessible through their EL12
++encodings: KERNKEYLO_EL12 (3, 6, 15, 2, 3), KERNKEYHI_EL12 (3, 6, 15, 2, 4)
++and APCTL_EL12 (3, 6, 15, 15, 0). They reset to 0 and are not accessible to
++the guest itself. On any other VM they are not listed and accessing them
++fails with ENOENT.
++
+ arm64 firmware pseudo-registers have the following bit pattern::
+ 
+   0x6030 0000 0014 <regno:16>
+@@ -7229,6 +7236,9 @@ Note that KVM does not skip the faulting instruction as it does for
+ KVM_EXIT_MMIO, but userspace has to emulate any change to the processing state
+ if it decides to decode and emulate the instruction.
+ 
++A VM that enables KVM_CAP_ARM_NISV_LDST has one class of these accesses
++emulated by KVM instead; see that capability.
++
+ This feature isn't available to protected VMs, as userspace does not
+ have access to the state that is required to perform the emulation.
+ Instead, a data abort exception is directly injected in the guest.
+@@ -9056,6 +9066,74 @@ enabled, cmma can't be enabled anymore and pfmfi and the storage key
+ interpretation are disabled. If cmma has already been enabled or the
+ hpage_2g module parameter is not set to 1, -EINVAL is returned.
+ 
++7.48 KVM_CAP_ARM_NISV_LDST
++--------------------------
++
++:Architectures: arm64
++:Target: VM
++:Parameters: none
++:Returns: 0 on success, -EINVAL if the capability is not supported (for
++          example on a protected VM)
++
++Some guests access device memory with instructions for which the CPU
++reports a data abort without a valid instruction syndrome (ISV is 0),
++such as the pre- and post-indexed forms macOS uses. Without this
++capability such an access ends KVM_RUN with KVM_EXIT_ARM_NISV (with
++KVM_CAP_ARM_NISV_TO_USER) or -ENOSYS.
++
++With it, KVM decodes one class of these instructions for the VM: an
++AArch64 single-register load or store (immediate: unsigned offset,
++pre-index or post-index, not LDTR/STTR) whose base register is not SP,
++whose writeback base is not also the transfer register, whose direction
++matches ESR_EL2.WnR and whose address matches the fault. Such an access
++is handled as an ordinary MMIO access: an in-kernel device completes it,
++otherwise userspace gets KVM_EXIT_MMIO. KVM applies the base register
++writeback when the access completes, and not at all if userspace injects
++an external abort or resets the vCPU instead.
++
++KVM reads the instruction from guest memory at the faulting PC, so the
++word it decodes need not be the one the vCPU executed if the guest
++modifies its own code concurrently; the effects stay within the guest.
++Every other access without a syndrome behaves as before. AArch32 guests,
++vCPUs with nested virtualization and protected VMs are never decoded.
++
++The capability is VM-wide and can be enabled at any time.
++
++7.49 KVM_CAP_ARM_APPLE_PAUTH
++----------------------------
++
++:Architectures: arm64
++:Target: VM
++:Parameters: none
++:Returns: 0 on success, -EINVAL if the host does not support it or vCPUs
++          have already been created
++
++Apple CPUs extend pointer authentication with a control register
++(APCTL), a kernel key (KERNKEYLO/HI) and a per-VM key (APVMKEYLO/HI_EL2)
++that the guest's effective keys depend on. macOS guests, such as those of
++QEMU's vmapple machine, use them; their VMM serves the guest's key
++hypercalls by writing the registers with KVM_SET_ONE_REG (see
++KVM_SET_ONE_REG for the encodings).
++
++The capability is available when the host CPUs expose Apple's PAuth
++registers: every CPU is one whose firmware leaves them accessible at EL2
++(M1, M2 and M3 parts), KVM runs in VHE mode, and no hypervisor is below
++the host (the device tree describes an Apple machine and there is no
++SMCCC conduit). KVM_CHECK_EXTENSION then returns 1. It returns 0
++elsewhere, including on later Apple CPUs, whose firmware locks these
++registers, and in nVHE, hVHE and protected mode.
++
++Enabling the capability, before any vCPU is created, makes the three
++registers part of the VM's vCPU state and gives the VM a random 128-bit
++VM key that every vCPU runs under for the VM's life. The key is not
++exposed to userspace and is cleared when the VM is destroyed and from the
++CPU when a vCPU is put. Pointers a guest signs in Apple mode therefore
++cannot be verified in another VM, so such a guest cannot be migrated or
++restored into a new VM. When a vCPU is put, the CPU's copies of APCTL,
++KERNKEYLO/HI and the VM key selection return to 0, so VMs that do not
++enable the capability never run with another VM's Apple PAuth state and
++are otherwise not affected.
++
+ 8. Other capabilities.
+ ======================
+ 
+diff --git a/arch/arm64/include/asm/apple_cpufeature.h b/arch/arm64/include/asm/apple_cpufeature.h
+index 6e91000fc..1d88c1509 100644
+--- a/arch/arm64/include/asm/apple_cpufeature.h
++++ b/arch/arm64/include/asm/apple_cpufeature.h
+@@ -63,4 +63,17 @@
+ #define ACTLR_APPLE_PRSV_SHIFT	6
+ #define ACTLR_APPLE_PRSV	BIT(6)
+ 
++#define SYS_IMP_APL_APCTL_EL1		sys_reg(3, 4, 15, 0, 4)
++#define SYS_IMP_APL_KERNKEYLO_EL1	sys_reg(3, 4, 15, 1, 0)
++#define SYS_IMP_APL_KERNKEYHI_EL1	sys_reg(3, 4, 15, 1, 1)
++#define SYS_IMP_APL_APSTS_EL1		sys_reg(3, 6, 15, 12, 4)
++#define SYS_IMP_APL_APCTL_EL12		sys_reg(3, 6, 15, 15, 0)
++#define SYS_IMP_APL_KERNKEYLO_EL12	sys_reg(3, 6, 15, 2, 3)
++#define SYS_IMP_APL_KERNKEYHI_EL12	sys_reg(3, 6, 15, 2, 4)
++#define SYS_IMP_APL_APSTS_EL12		sys_reg(3, 6, 15, 14, 7)
++#define SYS_IMP_APL_APVMKEYLO_EL2	sys_reg(3, 6, 15, 14, 4)
++#define SYS_IMP_APL_APVMKEYHI_EL2	sys_reg(3, 6, 15, 14, 5)
++
++#define APSTS_APPLE_VM_KEY		BIT(0)
++
+ #endif
+diff --git a/arch/arm64/include/asm/kvm_host.h b/arch/arm64/include/asm/kvm_host.h
+index a4435f314..2ee0f19d3 100644
+--- a/arch/arm64/include/asm/kvm_host.h
++++ b/arch/arm64/include/asm/kvm_host.h
+@@ -367,6 +367,8 @@ struct kvm_arch {
+ #define KVM_ARCH_FLAG_WRITABLE_IMP_ID_REGS		10
+ 	/* Unhandled SEAs are taken to userspace */
+ #define KVM_ARCH_FLAG_EXIT_SEA				11
++#define KVM_ARCH_FLAG_NISV_LDST				12
++#define KVM_ARCH_FLAG_APPLE_PAUTH			13
+ 	unsigned long flags;
+ 
+ 	/* VM-wide vCPU feature set */
+@@ -414,6 +416,8 @@ struct kvm_arch {
+ 	/* Masks for VNCR-backed and general EL2 sysregs */
+ 	struct kvm_sysreg_masks	*sysreg_masks;
+ 
++	u64 apple_vmkey[2];
++
+ 	/* Count the number of VNCR_EL2 TLBs */
+ 	atomic_t vncr_tlb_count;
+ 
+@@ -436,6 +440,12 @@ struct kvm_vcpu_fault_info {
+ 	u64 disr_el1;		/* Deferred [SError] Status Register */
+ };
+ 
++struct kvm_mmio_wb {
++	u64 val;
++	u8 rn;
++	bool pending;
++};
++
+ /*
+  * VNCR() just places the VNCR_capable registers in the enum after
+  * __VNCR_START__, and the value (after correction) to be an 8-byte offset
+@@ -493,6 +503,10 @@ enum vcpu_sysreg {
+ 	APGAKEYLO_EL1,
+ 	APGAKEYHI_EL1,
+ 
++	APPLE_APCTL_EL1,
++	APPLE_KERNKEYLO_EL1,
++	APPLE_KERNKEYHI_EL1,
++
+ 	/* Memory Tagging Extension registers */
+ 	RGSR_EL1,	/* Random Allocation Tag Seed Register */
+ 	GCR_EL1,	/* Tag Control Register */
+@@ -886,6 +900,8 @@ struct kvm_vcpu_arch {
+ 	/* Exception Information */
+ 	struct kvm_vcpu_fault_info fault;
+ 
++	struct kvm_mmio_wb mmio_wb;
++
+ 	/* Configuration flags, set once and for all before the vcpu can run */
+ 	u8 cflags;
+ 
+@@ -1438,6 +1454,17 @@ static inline bool kvm_system_needs_idmapped_vectors(void)
+ 	return cpus_have_final_cap(ARM64_SPECTRE_V3A);
+ }
+ 
++DECLARE_STATIC_KEY_FALSE(kvm_apple_pauth);
++
++static inline bool kvm_supports_apple_pauth(void)
++{
++	return static_branch_unlikely(&kvm_apple_pauth);
++}
++
++#define kvm_has_apple_pauth(kvm)					\
++	(kvm_supports_apple_pauth() &&					\
++	 test_bit(KVM_ARCH_FLAG_APPLE_PAUTH, &(kvm)->arch.flags))
++
+ void kvm_init_host_debug_data(void);
+ void kvm_debug_init_vhe(void);
+ void kvm_vcpu_load_debug(struct kvm_vcpu *vcpu);
+diff --git a/arch/arm64/kernel/cpufeature_impdef.c b/arch/arm64/kernel/cpufeature_impdef.c
+index e687d17d6..de1257a61 100644
+--- a/arch/arm64/kernel/cpufeature_impdef.c
++++ b/arch/arm64/kernel/cpufeature_impdef.c
+@@ -273,6 +273,34 @@ static bool has_apple_actlr_virt(const struct arm64_cpu_capabilities *entry, int
+ 	return midr >= MIDR_APPLE_M2_BLIZZARD && midr <= MIDR_CPU_MODEL(ARM_CPU_IMP_APPLE, 0xfff);
+ }
+ 
++static const struct midr_range apple_pauth_virt_cpus[] = {
++	MIDR_ALL_VERSIONS(MIDR_APPLE_M1_ICESTORM),
++	MIDR_ALL_VERSIONS(MIDR_APPLE_M1_FIRESTORM),
++	MIDR_ALL_VERSIONS(MIDR_APPLE_M1_ICESTORM_PRO),
++	MIDR_ALL_VERSIONS(MIDR_APPLE_M1_FIRESTORM_PRO),
++	MIDR_ALL_VERSIONS(MIDR_APPLE_M1_ICESTORM_MAX),
++	MIDR_ALL_VERSIONS(MIDR_APPLE_M1_FIRESTORM_MAX),
++	MIDR_ALL_VERSIONS(MIDR_APPLE_M2_BLIZZARD),
++	MIDR_ALL_VERSIONS(MIDR_APPLE_M2_AVALANCHE),
++	MIDR_ALL_VERSIONS(MIDR_APPLE_M2_BLIZZARD_PRO),
++	MIDR_ALL_VERSIONS(MIDR_APPLE_M2_AVALANCHE_PRO),
++	MIDR_ALL_VERSIONS(MIDR_APPLE_M2_BLIZZARD_MAX),
++	MIDR_ALL_VERSIONS(MIDR_APPLE_M2_AVALANCHE_MAX),
++	MIDR_ALL_VERSIONS(MIDR_APPLE_T8122_E),
++	MIDR_ALL_VERSIONS(MIDR_APPLE_T8122_P),
++	MIDR_ALL_VERSIONS(MIDR_APPLE_T6030_E),
++	MIDR_ALL_VERSIONS(MIDR_APPLE_T6030_P),
++	MIDR_ALL_VERSIONS(MIDR_APPLE_T6031_E),
++	MIDR_ALL_VERSIONS(MIDR_APPLE_T6031_P),
++	{},
++};
++
++static bool has_apple_pauth_virt(const struct arm64_cpu_capabilities *entry, int scope)
++{
++	return is_kernel_in_hyp_mode() &&
++	       is_midr_in_range_list(apple_pauth_virt_cpus);
++}
++
+ static const struct arm64_cpu_capabilities arm64_impdef_features[] = {
+ #ifdef CONFIG_ARM64_MEMORY_MODEL_CONTROL
+ 	{
+@@ -361,6 +389,12 @@ static const struct arm64_cpu_capabilities arm64_impdef_features[] = {
+ 		.type = ARM64_CPUCAP_EARLY_LOCAL_CPU_FEATURE,
+ 		.matches = has_apple_actlr_virt,
+ 	},
++	{
++		.desc = "PAuth virtualization (IMPDEF, Apple)",
++		.capability = ARM64_HAS_PAUTH_VIRT_APPLE,
++		.type = ARM64_CPUCAP_EARLY_LOCAL_CPU_FEATURE,
++		.matches = has_apple_pauth_virt,
++	},
+ 	{},
+ };
+ 
+diff --git a/arch/arm64/kvm/arm.c b/arch/arm64/kvm/arm.c
+index d29a20067..144cc0c84 100644
+--- a/arch/arm64/kvm/arm.c
++++ b/arch/arm64/kvm/arm.c
+@@ -12,6 +12,7 @@
+ #include <linux/kvm_host.h>
+ #include <linux/list.h>
+ #include <linux/module.h>
++#include <linux/of.h>
+ #include <linux/vmalloc.h>
+ #include <linux/fs.h>
+ #include <linux/mman.h>
+@@ -21,6 +22,8 @@
+ #include <linux/irqbypass.h>
+ #include <linux/sched/stat.h>
+ #include <linux/psci.h>
++#include <linux/random.h>
++#include <linux/string.h>
+ #include <trace/events/kvm.h>
+ 
+ #define CREATE_TRACE_POINTS
+@@ -150,6 +153,21 @@ int kvm_vm_ioctl_enable_cap(struct kvm *kvm,
+ 		set_bit(KVM_ARCH_FLAG_RETURN_NISV_IO_ABORT_TO_USER,
+ 			&kvm->arch.flags);
+ 		break;
++	case KVM_CAP_ARM_NISV_LDST:
++		r = 0;
++		set_bit(KVM_ARCH_FLAG_NISV_LDST, &kvm->arch.flags);
++		break;
++	case KVM_CAP_ARM_APPLE_PAUTH: {
++		guard(mutex)(&kvm->lock);
++		if (!kvm_supports_apple_pauth() || kvm->created_vcpus)
++			break;
++
++		get_random_bytes(kvm->arch.apple_vmkey,
++				 sizeof(kvm->arch.apple_vmkey));
++		set_bit(KVM_ARCH_FLAG_APPLE_PAUTH, &kvm->arch.flags);
++		r = 0;
++		break;
++	}
+ 	case KVM_CAP_ARM_MTE: {
+ 		struct kvm_memory_slot *memslot;
+ 		int bkt;
+@@ -343,6 +361,8 @@ void kvm_arch_destroy_vm(struct kvm *kvm)
+ 
+ 	kvm_destroy_nested(kvm);
+ 	kvm_arm_teardown_hypercalls(kvm);
++
++	memzero_explicit(kvm->arch.apple_vmkey, sizeof(kvm->arch.apple_vmkey));
+ }
+ 
+ static bool kvm_has_full_ptr_auth(void)
+@@ -402,6 +422,7 @@ int kvm_vm_ioctl_check_extension(struct kvm *kvm, long ext)
+ 	case KVM_CAP_VCPU_EVENTS:
+ 	case KVM_CAP_ARM_IRQ_LINE_LAYOUT_2:
+ 	case KVM_CAP_ARM_NISV_TO_USER:
++	case KVM_CAP_ARM_NISV_LDST:
+ 	case KVM_CAP_ARM_INJECT_EXT_DABT:
+ 	case KVM_CAP_SET_GUEST_DEBUG:
+ 	case KVM_CAP_VCPU_ATTRIBUTES:
+@@ -413,6 +434,9 @@ int kvm_vm_ioctl_check_extension(struct kvm *kvm, long ext)
+ 	case KVM_CAP_ARM_SEA_TO_USER:
+ 		r = 1;
+ 		break;
++	case KVM_CAP_ARM_APPLE_PAUTH:
++		r = kvm_supports_apple_pauth();
++		break;
+ 	case KVM_CAP_SET_GUEST_DEBUG2:
+ 		return KVM_GUESTDBG_VALID_MASK;
+ 	case KVM_CAP_ARM_SET_DEVICE_ADDR:
+@@ -1294,6 +1318,8 @@ int kvm_arch_vcpu_ioctl_run(struct kvm_vcpu *vcpu)
+ 		ret = kvm_handle_mmio_return(vcpu);
+ 		if (ret <= 0)
+ 			return ret;
++	} else {
++		vcpu->arch.mmio_wb.pending = false;
+ 	}
+ 
+ 	vcpu_load(vcpu);
+@@ -3050,6 +3076,19 @@ void kvm_arch_irq_bypass_start(struct irq_bypass_consumer *cons)
+ 	kvm_arm_resume_guest(irqfd->kvm);
+ }
+ 
++DEFINE_STATIC_KEY_FALSE_RO(kvm_apple_pauth);
++
++static void __init kvm_apple_pauth_init(void)
++{
++	if (!has_vhe() || !cpus_have_final_cap(ARM64_HAS_PAUTH_VIRT_APPLE) ||
++	    !of_machine_is_compatible("apple,arm-platform") ||
++	    arm_smccc_1_1_get_conduit() != SMCCC_CONDUIT_NONE)
++		return;
++
++	static_branch_enable(&kvm_apple_pauth);
++	kvm_info("Apple PAuth virtualization state enabled\n");
++}
++
+ /* Initialize Hyp-mode and memory mappings on all CPUs */
+ static __init int kvm_arm_init(void)
+ {
+@@ -3109,6 +3148,8 @@ static __init int kvm_arm_init(void)
+ 	if (err)
+ 		goto out_hyp;
+ 
++	kvm_apple_pauth_init();
++
+ 	kvm_info("%s%sVHE%s mode initialized successfully\n",
+ 		 in_hyp_mode ? "" : (is_protected_kvm_enabled() ?
+ 				     "Protected " : "Hyp "),
+diff --git a/arch/arm64/kvm/guest.c b/arch/arm64/kvm/guest.c
+index b01d6622b..66022932d 100644
+--- a/arch/arm64/kvm/guest.c
++++ b/arch/arm64/kvm/guest.c
+@@ -774,6 +774,7 @@ static void commit_pending_events(struct kvm_vcpu *vcpu)
+ 	 * the exception entry.
+ 	 */
+ 	vcpu->mmio_needed = false;
++	vcpu->arch.mmio_wb.pending = false;
+ 	kvm_call_hyp(__kvm_adjust_pc, vcpu);
+ }
+ 
+diff --git a/arch/arm64/kvm/hyp/vhe/sysreg-sr.c b/arch/arm64/kvm/hyp/vhe/sysreg-sr.c
+index 0c4ef1ce3..476bde5a6 100644
+--- a/arch/arm64/kvm/hyp/vhe/sysreg-sr.c
++++ b/arch/arm64/kvm/hyp/vhe/sysreg-sr.c
+@@ -9,6 +9,7 @@
+ #include <linux/compiler.h>
+ #include <linux/kvm_host.h>
+ 
++#include <asm/apple_cpufeature.h>
+ #include <asm/kprobes.h>
+ #include <asm/kvm_asm.h>
+ #include <asm/kvm_emulate.h>
+@@ -207,6 +208,44 @@ static inline void __mpam_guest_load(void)
+ 	}
+ }
+ 
++static void __apple_pauth_load(struct kvm_vcpu *vcpu)
++{
++	struct kvm_cpu_context *ctxt = &vcpu->arch.ctxt;
++	const u64 *vmkey = vcpu->kvm->arch.apple_vmkey;
++
++	if (!kvm_has_apple_pauth(vcpu->kvm))
++		return;
++
++	write_sysreg_s(vmkey[0], SYS_IMP_APL_APVMKEYLO_EL2);
++	write_sysreg_s(vmkey[1], SYS_IMP_APL_APVMKEYHI_EL2);
++	write_sysreg_s(APSTS_APPLE_VM_KEY, SYS_IMP_APL_APSTS_EL12);
++	isb();
++
++	write_sysreg_s(ctxt_sys_reg(ctxt, APPLE_APCTL_EL1), SYS_IMP_APL_APCTL_EL12);
++	write_sysreg_s(ctxt_sys_reg(ctxt, APPLE_KERNKEYLO_EL1), SYS_IMP_APL_KERNKEYLO_EL12);
++	write_sysreg_s(ctxt_sys_reg(ctxt, APPLE_KERNKEYHI_EL1), SYS_IMP_APL_KERNKEYHI_EL12);
++}
++
++static void __apple_pauth_save(struct kvm_vcpu *vcpu)
++{
++	struct kvm_cpu_context *ctxt = &vcpu->arch.ctxt;
++
++	if (!kvm_has_apple_pauth(vcpu->kvm))
++		return;
++
++	ctxt_sys_reg(ctxt, APPLE_APCTL_EL1) = read_sysreg_s(SYS_IMP_APL_APCTL_EL12);
++	ctxt_sys_reg(ctxt, APPLE_KERNKEYLO_EL1) = read_sysreg_s(SYS_IMP_APL_KERNKEYLO_EL12);
++	ctxt_sys_reg(ctxt, APPLE_KERNKEYHI_EL1) = read_sysreg_s(SYS_IMP_APL_KERNKEYHI_EL12);
++
++	isb();
++	write_sysreg_s(0, SYS_IMP_APL_APCTL_EL12);
++	write_sysreg_s(0, SYS_IMP_APL_KERNKEYLO_EL12);
++	write_sysreg_s(0, SYS_IMP_APL_KERNKEYHI_EL12);
++	write_sysreg_s(0, SYS_IMP_APL_APSTS_EL12);
++	write_sysreg_s(0, SYS_IMP_APL_APVMKEYLO_EL2);
++	write_sysreg_s(0, SYS_IMP_APL_APVMKEYHI_EL2);
++}
++
+ /**
+  * __vcpu_load_switch_sysregs - Load guest system registers to the physical CPU
+  *
+@@ -266,6 +305,8 @@ void __vcpu_load_switch_sysregs(struct kvm_vcpu *vcpu)
+ 		__sysreg_restore_el1_state(guest_ctxt, midr, mpidr);
+ 	}
+ 
++	__apple_pauth_load(vcpu);
++
+ 	vcpu_set_flag(vcpu, SYSREGS_ON_CPU);
+ }
+ 
+@@ -292,6 +333,8 @@ void __vcpu_put_switch_sysregs(struct kvm_vcpu *vcpu)
+ 	else
+ 		__sysreg_save_el1_state(guest_ctxt);
+ 
++	__apple_pauth_save(vcpu);
++
+ 	__sysreg_save_user_state(guest_ctxt);
+ 	__sysreg32_save_state(vcpu);
+ 
+diff --git a/arch/arm64/kvm/mmio.c b/arch/arm64/kvm/mmio.c
+index d1c3a352d..297374d3b 100644
+--- a/arch/arm64/kvm/mmio.c
++++ b/arch/arm64/kvm/mmio.c
+@@ -6,6 +6,7 @@
+ 
+ #include <linux/kvm_host.h>
+ #include <asm/kvm_emulate.h>
++#include <asm/kvm_nested.h>
+ #include <trace/events/kvm.h>
+ 
+ #include "trace.h"
+@@ -115,8 +116,10 @@ int kvm_handle_mmio_return(struct kvm_vcpu *vcpu)
+ 	 * Detect if the MMIO return was already handled or if userspace aborted
+ 	 * the MMIO access.
+ 	 */
+-	if (unlikely(!vcpu->mmio_needed || kvm_pending_external_abort(vcpu)))
++	if (unlikely(!vcpu->mmio_needed || kvm_pending_external_abort(vcpu))) {
++		vcpu->arch.mmio_wb.pending = false;
+ 		return 1;
++	}
+ 
+ 	vcpu->mmio_needed = 0;
+ 
+@@ -142,6 +145,11 @@ int kvm_handle_mmio_return(struct kvm_vcpu *vcpu)
+ 		vcpu_set_reg(vcpu, kvm_vcpu_dabt_get_rd(vcpu), data);
+ 	}
+ 
++	if (vcpu->arch.mmio_wb.pending) {
++		vcpu->arch.mmio_wb.pending = false;
++		vcpu_set_reg(vcpu, vcpu->arch.mmio_wb.rn, vcpu->arch.mmio_wb.val);
++	}
++
+ 	/*
+ 	 * The MMIO instruction is emulated and should not be re-executed
+ 	 * in the guest.
+@@ -151,6 +159,94 @@ int kvm_handle_mmio_return(struct kvm_vcpu *vcpu)
+ 	return 1;
+ }
+ 
++static bool kvm_nisv_insn_ipa(struct kvm_vcpu *vcpu, u64 *ipa)
++{
++	struct s1_walk_info wi = {
++		.regime	= TR_EL10,
++		.as_el0	= (*vcpu_cpsr(vcpu) & PSR_MODE_MASK) == PSR_MODE_EL0t,
++		.pan	= false,
++	};
++	struct s1_walk_result wr = {};
++
++	if (__kvm_translate_va(vcpu, &wi, &wr, *vcpu_pc(vcpu)) || wr.failed)
++		return false;
++
++	*ipa = wr.pa;
++	return true;
++}
++
++static bool kvm_emulate_nisv_ldst(struct kvm_vcpu *vcpu)
++{
++	struct kvm_vcpu_fault_info *fault = &vcpu->arch.fault;
++	u64 ipa, base, addr, iss;
++	unsigned int size, opc, rt, rn, idx = 0;
++	bool store, sign, sf, wb = false, post_idx = false;
++	s64 off;
++	__le32 raw;
++	u32 insn;
++
++	if (!test_bit(KVM_ARCH_FLAG_NISV_LDST, &vcpu->kvm->arch.flags) ||
++	    vcpu_has_nv(vcpu) ||
++	    vcpu_mode_is_32bit(vcpu) ||
++	    (fault->esr_el2 & (ESR_ELx_CM | ESR_ELx_FnV | ESR_ELx_S1PTW)))
++		return false;
++
++	if (!kvm_nisv_insn_ipa(vcpu, &ipa) ||
++	    kvm_read_guest(vcpu->kvm, ipa, &raw, sizeof(raw)))
++		return false;
++	insn = le32_to_cpu(raw);
++
++	size = insn >> 30;
++	opc = (insn >> 22) & 3;
++	rn = (insn >> 5) & 31;
++	rt = insn & 31;
++	if ((insn & 0x3f000000) == 0x39000000) {
++		off = (s64)(((insn >> 10) & 0xfff) << size);
++	} else if ((insn & 0x3f200000) == 0x38000000) {
++		idx = (insn >> 10) & 3;
++		if (idx == 2)
++			return false;
++		off = sign_extend64((insn >> 12) & 0x1ff, 8);
++		wb = idx != 0;
++		post_idx = idx == 1;
++	} else {
++		return false;
++	}
++
++	store = opc == 0;
++	sign = opc >= 2;
++	if (sign && (size == 3 || (size == 2 && opc == 3)))
++		return false;
++	if (store != !!kvm_vcpu_dabt_iswrite(vcpu))
++		return false;
++
++	if (rn == 31 || (wb && rt == rn))
++		return false;
++
++	base = vcpu_get_reg(vcpu, rn);
++	addr = post_idx ? base : base + off;
++	if (addr != kvm_vcpu_get_hfar(vcpu))
++		return false;
++
++	sf = size == 3 || (sign && opc == 2);
++	iss = ESR_ELx_ISV | ((u64)size << ESR_ELx_SAS_SHIFT) |
++	      ((u64)rt << ESR_ELx_SRT_SHIFT);
++	if (sign)
++		iss |= ESR_ELx_SSE;
++	if (sf)
++		iss |= ESR_ELx_SF;
++	if (store)
++		iss |= ESR_ELx_WNR;
++	fault->esr_el2 = (fault->esr_el2 & ~(ESR_ELx_ISS_MASK & ~ESR_ELx_FSC)) | iss;
++
++	if (wb) {
++		vcpu->arch.mmio_wb.rn = rn;
++		vcpu->arch.mmio_wb.val = base + off;
++		vcpu->arch.mmio_wb.pending = true;
++	}
++	return true;
++}
++
+ int io_mem_abort(struct kvm_vcpu *vcpu, phys_addr_t fault_ipa)
+ {
+ 	struct kvm_run *run = vcpu->run;
+@@ -162,6 +258,11 @@ int io_mem_abort(struct kvm_vcpu *vcpu, phys_addr_t fault_ipa)
+ 	u8 data_buf[8];
+ 	u64 esr;
+ 
++	vcpu->arch.mmio_wb.pending = false;
++
++	if (!kvm_vcpu_dabt_isvalid(vcpu) && !vcpu_is_protected(vcpu))
++		kvm_emulate_nisv_ldst(vcpu);
++
+ 	esr = kvm_vcpu_get_esr(vcpu);
+ 
+ 	/*
+diff --git a/arch/arm64/kvm/reset.c b/arch/arm64/kvm/reset.c
+index 10eb7249a..f60fbf55a 100644
+--- a/arch/arm64/kvm/reset.c
++++ b/arch/arm64/kvm/reset.c
+@@ -199,6 +199,8 @@ void kvm_reset_vcpu(struct kvm_vcpu *vcpu)
+ 
+ 	/* Reset core registers */
+ 	kvm_reset_vcpu_core(vcpu);
++	vcpu->mmio_needed = 0;
++	vcpu->arch.mmio_wb.pending = false;
+ 
+ 	/* Reset system registers */
+ 	kvm_reset_sys_regs(vcpu);
+diff --git a/arch/arm64/kvm/sys_regs.c b/arch/arm64/kvm/sys_regs.c
+index df4d4a3b4..723b85017 100644
+--- a/arch/arm64/kvm/sys_regs.c
++++ b/arch/arm64/kvm/sys_regs.c
+@@ -1762,6 +1762,16 @@ static unsigned int ptrauth_visibility(const struct kvm_vcpu *vcpu,
+ 	__PTRAUTH_KEY(k ## KEYLO_EL1),					\
+ 	__PTRAUTH_KEY(k ## KEYHI_EL1)
+ 
++static unsigned int apple_pauth_visibility(const struct kvm_vcpu *vcpu,
++					   const struct sys_reg_desc *rd)
++{
++	return kvm_has_apple_pauth(vcpu->kvm) ? 0 : REG_HIDDEN;
++}
++
++#define APPLE_PAUTH_REG(enc, r)						\
++	{ SYS_DESC(SYS_IMP_APL_ ## enc), undef_access, reset_val, r, 0,	\
++	  .visibility = apple_pauth_visibility }
++
+ static bool access_arch_timer(struct kvm_vcpu *vcpu,
+ 			      struct sys_reg_params *p,
+ 			      const struct sys_reg_desc *r)
+@@ -4136,11 +4146,16 @@ static const struct sys_reg_desc sys_reg_descs[] = {
+ 
+ 	EL2_REG(SP_EL2, NULL, reset_unknown, 0),
+ 
++	APPLE_PAUTH_REG(KERNKEYLO_EL12, APPLE_KERNKEYLO_EL1),
++	APPLE_PAUTH_REG(KERNKEYHI_EL12, APPLE_KERNKEYHI_EL1),
++
+ 	{ SYS_DESC(SYS_IMP_APL_AFPCR_EL0), access_apple_afpcr, reset_val,
+ 	  APPLE_AFPCR_EL0, 0, .visibility = apple_afpcr_visibility },
+ 
+ 	{ SYS_DESC(SYS_IMP_APL_ASPSR_EL1), access_apple_aspsr, reset_val,
+ 	  APPLE_ASPSR_EL1, 0, .visibility = apple_aspsr_visibility },
++
++	APPLE_PAUTH_REG(APCTL_EL12, APPLE_APCTL_EL1),
+ };
+ 
+ static bool handle_at_s1e01(struct kvm_vcpu *vcpu, struct sys_reg_params *p,
+diff --git a/arch/arm64/tools/cpucaps b/arch/arm64/tools/cpucaps
+index c297119c8..73307d61d 100644
+--- a/arch/arm64/tools/cpucaps
++++ b/arch/arm64/tools/cpucaps
+@@ -60,6 +60,7 @@ HAS_NESTED_VIRT
+ HAS_NV2P1
+ HAS_NV3
+ HAS_PAN
++HAS_PAUTH_VIRT_APPLE
+ HAS_PMUV3
+ HAS_PRSV_APPLE
+ HAS_S1PIE
+diff --git a/drivers/soc/apple/bio.rs b/drivers/soc/apple/bio.rs
+index 4f45c1714..a0a3182e1 100644
+--- a/drivers/soc/apple/bio.rs
++++ b/drivers/soc/apple/bio.rs
+@@ -4,6 +4,7 @@
+ use crate::store::{Key, Store};
+ use kernel::ioctl::{_IO, _IOR, _IOW, _IOWR};
+ use kernel::prelude::*;
++use kernel::transmute::AsBytes;
+ use kernel::uaccess::{UserPtr, UserSlice};
+ 
+ pub(crate) const IFACE_VERSION: u32 = 5;
+@@ -205,6 +206,36 @@ pub(crate) struct Attest {
+     pub(crate) reserved: [u8; 3],
+ }
+ 
++pub(crate) const EXPORT_ATTESTATION_MAX: usize = 4096;
++
++#[repr(C)]
++pub(crate) struct ExportAttestationHeader {
++    pub(crate) version: u32,
++    pub(crate) der_len: u32,
++    pub(crate) public_key: [u8; ATTEST_PUB_LEN],
++    pub(crate) reserved: [u8; 7],
++}
++
++#[repr(C)]
++pub(crate) struct ExportAttestation {
++    pub(crate) header: ExportAttestationHeader,
++    pub(crate) der: [u8; EXPORT_ATTESTATION_MAX],
++}
++
++#[repr(C)]
++pub(crate) struct SystemPublicKeyHeader {
++    pub(crate) version: u32,
++    pub(crate) system_key_type: u32,
++    pub(crate) generation: u32,
++    pub(crate) key_len: u32,
++}
++
++#[repr(C)]
++pub(crate) struct SystemPublicKey {
++    pub(crate) header: SystemPublicKeyHeader,
++    pub(crate) data: [u8; EXPORT_ATTESTATION_MAX],
++}
++
+ /// The Touch ID lockout, as `/dev/sep-bio-rearm` reports it.
+ #[repr(C)]
+ #[derive(Default)]
+@@ -311,6 +342,10 @@ static_assert!(core::mem::size_of::<Delete>() == 16);
+ static_assert!(core::mem::size_of::<Attest>() == 176);
+ static_assert!(core::mem::size_of::<Lockout>() == 16);
+ static_assert!(core::mem::size_of::<Rearm>() == 1032);
++static_assert!(core::mem::size_of::<ExportAttestationHeader>() == 80);
++static_assert!(core::mem::size_of::<ExportAttestation>() == 4176);
++static_assert!(core::mem::size_of::<SystemPublicKeyHeader>() == 16);
++static_assert!(core::mem::size_of::<SystemPublicKey>() == 4112);
+ 
+ macro_rules! ioctl_pod {
+     (to_user: $($t:ty),*; from_user: $($u:ty),*) => {
+@@ -325,8 +360,9 @@ macro_rules! ioctl_pod {
+     };
+ }
+ ioctl_pod! {
+-    to_user: Info, List, EnclaveList, EnrolPoll, VerifyPoll, Attest, Lockout;
+-    from_user: EnrolStart, VerifyStart, Delete, Attest, Rearm
++    to_user: Info, List, EnclaveList, EnrolPoll, VerifyPoll, Attest, Lockout,
++        ExportAttestationHeader, SystemPublicKeyHeader;
++    from_user: EnrolStart, VerifyStart, Delete, Attest, Rearm, SystemPublicKeyHeader
+ }
+ 
+ const MAGIC: u32 = 0xB1;
+@@ -348,6 +384,73 @@ pub(crate) const IOC_PREPARE_ENROL: u32 = _IOW::<EnrolStart>(MAGIC, 0x0d);
+ pub(crate) const IOC_LOCKOUT_STATE: u32 = _IOR::<Lockout>(MAGIC, 0x0e);
+ pub(crate) const IOC_REARM: u32 = _IOW::<Rearm>(MAGIC, 0x0f);
+ pub(crate) const IOC_REQUIRE_PASSWORD: u32 = _IO(MAGIC, 0x10);
++pub(crate) const IOC_EXPORT_ATTESTATION: u32 = _IOR::<ExportAttestation>(MAGIC, 0x11);
++pub(crate) const IOC_SYSTEM_PUBLIC_KEY: u32 = _IOWR::<SystemPublicKey>(MAGIC, 0x12);
++
++static_assert!(IOC_EXPORT_ATTESTATION == 0x9050_b111);
++static_assert!(IOC_SYSTEM_PUBLIC_KEY == 0xd010_b112);
++
++fn reply(header: &[u8], payload: &[u8], size: usize) -> Result<KVec<u8>> {
++    if header.len() + payload.len() > size {
++        return Err(EOVERFLOW);
++    }
++    let mut out = KVec::with_capacity(size, GFP_KERNEL)?;
++    out.extend_from_slice(header, GFP_KERNEL)?;
++    out.extend_from_slice(payload, GFP_KERNEL)?;
++    out.resize(size, 0u8, GFP_KERNEL)?;
++    Ok(out)
++}
++
++pub(crate) fn export_attestation_reply(der: &[u8], public_key: &[u8]) -> Result<KVec<u8>> {
++    if der.len() > EXPORT_ATTESTATION_MAX {
++        return Err(EOVERFLOW);
++    }
++    if public_key.len() != ATTEST_PUB_LEN {
++        return Err(EIO);
++    }
++    let mut header = ExportAttestationHeader {
++        version: 1,
++        der_len: der.len() as u32,
++        public_key: [0u8; ATTEST_PUB_LEN],
++        reserved: [0u8; 7],
++    };
++    header.public_key.copy_from_slice(public_key);
++    reply(
++        header.as_bytes(),
++        der,
++        core::mem::size_of::<ExportAttestation>(),
++    )
++}
++
++pub(crate) fn system_public_key_request(header: &SystemPublicKeyHeader, data: &[u8]) -> Result {
++    if header.version != 1 || header.key_len != 0 {
++        return Err(EINVAL);
++    }
++    if data.len() != EXPORT_ATTESTATION_MAX || data.iter().any(|byte| *byte != 0) {
++        return Err(EINVAL);
++    }
++    Ok(())
++}
++
++pub(crate) fn system_public_key_reply(
++    header: &SystemPublicKeyHeader,
++    data: &[u8],
++) -> Result<KVec<u8>> {
++    if data.len() > EXPORT_ATTESTATION_MAX {
++        return Err(EOVERFLOW);
++    }
++    let out = SystemPublicKeyHeader {
++        version: header.version,
++        system_key_type: header.system_key_type,
++        generation: header.generation,
++        key_len: data.len() as u32,
++    };
++    reply(
++        out.as_bytes(),
++        data,
++        core::mem::size_of::<SystemPublicKey>(),
++    )
++}
+ 
+ #[derive(Clone)]
+ pub(crate) struct MatchEvidence {
+diff --git a/drivers/soc/apple/refkey.rs b/drivers/soc/apple/refkey.rs
+index 364c355c7..c3512c6c5 100644
+--- a/drivers/soc/apple/refkey.rs
++++ b/drivers/soc/apple/refkey.rs
+@@ -13,6 +13,34 @@ use kernel::sync::atomic::Relaxed;
+ 
+ pub(crate) const REFKEY_ENVELOPE_VERSION: u32 = 2;
+ 
++fn system_key_selector_ok(system_key_type: u32, generation: u32) -> bool {
++    matches!((system_key_type, generation), (1, 1) | (2, 2))
++}
++
++fn complete_attestation_der(der: &[u8]) -> bool {
++    if der.len() < 2 || der[0] != 0x30 {
++        return false;
++    }
++    let first = der[1];
++    let (header, len) = if first < 0x80 {
++        (2, usize::from(first))
++    } else {
++        let n = usize::from(first & 0x7f);
++        if n == 0 || n > 2 || der.len() < 2 + n || der[2] == 0 {
++            return false;
++        }
++        let mut len = 0usize;
++        for byte in &der[2..2 + n] {
++            len = (len << 8) | usize::from(*byte);
++        }
++        if len < 128 {
++            return false;
++        }
++        (2 + n, len)
++    };
++    len != 0 && header + len == der.len()
++}
++
+ fn refkey_target(key_store: profile::KeyStore, keybag: i32) -> Result<(i32, u32)> {
+     match key_store {
+         // Explicit user designations retain their own bag on the 13.5 protocol.
+@@ -505,6 +533,125 @@ impl SepData {
+         Ok((sig?, pubk))
+     }
+ 
++    fn sks_req_system_public_key(&self, der_set: &[u8]) -> Result<SksRequest> {
++        let envelope = match self.profile.key_store {
++            profile::KeyStore::Sepos13 { .. } => 3,
++            profile::KeyStore::Variant5 => REFKEY_ENVELOPE_VERSION,
++        };
++        let mut body = image::Body::new();
++        body.put_u32(0)?;
++        body.put_u64(crate::sks::SKS_CLIENT_ID)?;
++        body.put_i32(-1)?;
++        body.put_u32(envelope)?;
++        body.put_blob(der_set)?;
++        let img = image::build_request(image::Version::V1, self.sks_timestamp_us(), &body)?;
++        let len = self.sks_image_len(&img)?;
++        let msg =
++            crate::sks::encode_sks_perform_operation(self.sks_next_seq(), len).ok_or(EINVAL)?;
++        Ok(SksRequest {
++            name: crate::sks::SKS_PERFORM_OP_NAME,
++            msg,
++            img,
++        })
++    }
++
++    pub(crate) fn refkey_export_attestation(&self) -> Result<(KVec<u8>, KVec<u8>)> {
++        use crate::der::RefKeyValue as RV;
++        self.wait_for_trusted_ready()?;
++        let (blob, public_key) = {
++            let guard = self.machine_refkey.lock();
++            let mk = guard.as_ref().ok_or(ENOKEY)?;
++            if mk.pub_raw.first() != Some(&4) {
++                return Err(EIO);
++            }
++            let mut blob = KVec::new();
++            blob.extend_from_slice(&mk.blob, GFP_KERNEL)?;
++            let mut public_key = KVec::new();
++            public_key.extend_from_slice(&mk.pub_raw, GFP_KERNEL)?;
++            (blob, public_key)
++        };
++        let der = self.with_identity_bag(|handle, _secret| {
++            let mut items: KVec<(&[u8], RV<'_>)> = KVec::new();
++            items.push((b"o", RV::Utf8(b"oska")), GFP_KERNEL)?;
++            items.push((b"rk", RV::Der(&blob)), GFP_KERNEL)?;
++            items.push((b"skt", RV::Integer(2)), GFP_KERNEL)?;
++            items.push((b"skg", RV::Integer(2)), GFP_KERNEL)?;
++            let request = crate::der::encode_refkey_set(&items)?;
++            let out = self
++                .sks_send(self.sks_req_refkey(handle.value(), &request))
++                .ok_or(EIO)?;
++            if out.reply.status != 0 {
++                dev_info_refusal!(
++                    self.dev,
++                    "sks: ref-key attestation refused by the enclave (status {})\n",
++                    out.reply.status
++                );
++                return Err(EIO);
++            }
++            let body = self
++                .sks_report_response(crate::sks::SKS_PERFORM_OP_NAME, &out)
++                .ok_or(EIO)?;
++            let mut fields = proto::FieldCursor::new(body);
++            let (Some(0), Some(der)) = (fields.i32(), fields.blob()) else {
++                return Err(EIO);
++            };
++            if der.len() > crate::bio::EXPORT_ATTESTATION_MAX {
++                return Err(EOVERFLOW);
++            }
++            if !complete_attestation_der(der) {
++                return Err(EIO);
++            }
++            let mut exported = KVec::new();
++            exported.extend_from_slice(der, GFP_KERNEL)?;
++            Ok(exported)
++        })?;
++        Ok((der, public_key))
++    }
++
++    pub(crate) fn refkey_system_public_key(
++        &self,
++        system_key_type: u32,
++        generation: u32,
++    ) -> Result<KVec<u8>> {
++        use crate::der::RefKeyValue as RV;
++        if !system_key_selector_ok(system_key_type, generation) {
++            return Err(EINVAL);
++        }
++        self.wait_for_trusted_ready()?;
++        let mut items: KVec<(&[u8], RV<'_>)> = KVec::new();
++        items.push((b"o", RV::Utf8(b"oskgp")), GFP_KERNEL)?;
++        items.push((b"skt", RV::Integer(system_key_type)), GFP_KERNEL)?;
++        items.push((b"skg", RV::Integer(generation)), GFP_KERNEL)?;
++        let request = crate::der::encode_refkey_set(&items)?;
++        let out = self
++            .sks_send(self.sks_req_system_public_key(&request))
++            .ok_or(EIO)?;
++        if out.reply.status != 0 {
++            dev_info_refusal!(
++                self.dev,
++                "sks: system public key refused by the enclave (status {})\n",
++                out.reply.status
++            );
++            return Err(EIO);
++        }
++        let body = self
++            .sks_report_response(crate::sks::SKS_PERFORM_OP_NAME, &out)
++            .ok_or(EIO)?;
++        let mut fields = proto::FieldCursor::new(body);
++        let (Some(0), Some(data)) = (fields.i32(), fields.blob()) else {
++            return Err(EIO);
++        };
++        if data.is_empty() {
++            return Err(EIO);
++        }
++        if data.len() > crate::bio::EXPORT_ATTESTATION_MAX {
++            return Err(EOVERFLOW);
++        }
++        let mut exported = KVec::new();
++        exported.extend_from_slice(data, GFP_KERNEL)?;
++        Ok(exported)
++    }
++
+     /// Runs `op` with the identity key bag loaded and unlocked, as a trusted
+     /// key unseal does, and unloads the bag afterwards whatever `op` returns.
+     /// Called only from `/dev/sep-key` ioctls (outside `key_construction_mutex`),
+diff --git a/drivers/soc/apple/sbio.rs b/drivers/soc/apple/sbio.rs
+index 2bc493685..c19bcca6d 100644
+--- a/drivers/soc/apple/sbio.rs
++++ b/drivers/soc/apple/sbio.rs
+@@ -6513,6 +6513,12 @@ impl SepData {
+         if cmd == bio::IOC_ATTEST {
+             return self.bio_attest(arg);
+         }
++        if cmd == bio::IOC_EXPORT_ATTESTATION {
++            return self.bio_export_attestation(arg);
++        }
++        if cmd == bio::IOC_SYSTEM_PUBLIC_KEY {
++            return self.bio_system_public_key(arg);
++        }
+         if cmd == bio::IOC_LIST_ENCLAVE {
+             return self.bio_list_enclave(arg);
+         }
+@@ -6750,6 +6756,55 @@ impl SepData {
+         })
+     }
+ 
++    fn while_awake<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
++        loop {
++            self.wait_until_awake()?;
++            if self.capture_begin() {
++                break;
++            }
++        }
++        let result = f();
++        self.capture_end();
++        result
++    }
++
++    fn bio_export_attestation(&self, arg: usize) -> Result<bio::Handled> {
++        bio::require_admin()?;
++        let (der, public_key) = {
++            let Some(_writer) = self.catacomb_writer.try_lock() else {
++                return Err(EBUSY);
++            };
++            self.while_awake(|| self.refkey_export_attestation())?
++        };
++        let reply = bio::export_attestation_reply(&der, &public_key)?;
++        let user = kernel::uaccess::UserPtr::from_addr(arg);
++        kernel::uaccess::UserSlice::new(user, reply.len())
++            .writer()
++            .write_slice(&reply)?;
++        bio::ok()
++    }
++
++    fn bio_system_public_key(&self, arg: usize) -> Result<bio::Handled> {
++        bio::require_admin()?;
++        let user = kernel::uaccess::UserPtr::from_addr(arg);
++        let mut reader =
++            kernel::uaccess::UserSlice::new(user, core::mem::size_of::<bio::SystemPublicKey>())
++                .reader();
++        let header: bio::SystemPublicKeyHeader = reader.read()?;
++        let mut input = KVec::new();
++        input.resize(bio::EXPORT_ATTESTATION_MAX, 0u8, GFP_KERNEL)?;
++        reader.read_slice(&mut input)?;
++        bio::system_public_key_request(&header, &input)?;
++        let data = self.while_awake(|| {
++            self.refkey_system_public_key(header.system_key_type, header.generation)
++        })?;
++        let reply = bio::system_public_key_reply(&header, &data)?;
++        kernel::uaccess::UserSlice::new(user, reply.len())
++            .writer()
++            .write_slice(&reply)?;
++        bio::ok()
++    }
++
+     /// Unlocks the designated user's key bag with the stored secret, as
+     /// macOS unlocks the user's bag with the passcode. The enclave ends a
+     /// biometric lockout when the bag is unlocked with its secret, not
+diff --git a/include/uapi/linux/apple-sep.h b/include/uapi/linux/apple-sep.h
+index afc59c730..202f76507 100644
+--- a/include/uapi/linux/apple-sep.h
++++ b/include/uapi/linux/apple-sep.h
+@@ -170,6 +170,23 @@ struct sep_bio_attest {
+ 	__u8  reserved[3];
+ };
+ 
++#define SEP_BIO_EXPORT_ATTESTATION_MAX 4096
++struct sep_bio_export_attestation {
++	__u32 version;
++	__u32 der_len;
++	__u8  public_key[SEP_BIO_ATTEST_PUB_LEN];
++	__u8  reserved[7];
++	__u8  der[SEP_BIO_EXPORT_ATTESTATION_MAX];
++};
++
++struct sep_bio_system_public_key {
++	__u32 version;
++	__u32 system_key_type;
++	__u32 generation;
++	__u32 key_len;
++	__u8  data[SEP_BIO_EXPORT_ATTESTATION_MAX];
++};
++
+ #define SEP_BIO_IOC_MAGIC 0xB1
+ 
+ #define SEP_BIO_GET_INFO     _IOR(SEP_BIO_IOC_MAGIC, 0x01, struct sep_bio_info)
+@@ -269,6 +286,9 @@ struct sep_bio_rearm {
+  */
+ #define SEP_BIO_REQUIRE_PASSWORD _IO(SEP_BIO_IOC_MAGIC, 0x10)
+ 
++#define SEP_BIO_EXPORT_ATTESTATION _IOR(SEP_BIO_IOC_MAGIC, 0x11, struct sep_bio_export_attestation)
++#define SEP_BIO_SYSTEM_PUBLIC_KEY _IOWR(SEP_BIO_IOC_MAGIC, 0x12, struct sep_bio_system_public_key)
++
+ /*
+  * /dev/sep-key: P-256 keys created inside the SEP.
+  *
+diff --git a/include/uapi/linux/kvm.h b/include/uapi/linux/kvm.h
+index ac2d77d14..151d21f35 100644
+--- a/include/uapi/linux/kvm.h
++++ b/include/uapi/linux/kvm.h
+@@ -999,6 +999,8 @@ struct kvm_enable_cap {
+ #define KVM_CAP_S390_HPAGE_2G 249
+ #define KVM_CAP_PPC_COMPAT_CAPS 250
+ #define KVM_CAP_ARM_PMU_V3_STRICT 251
++#define KVM_CAP_ARM_NISV_LDST 0x1000
++#define KVM_CAP_ARM_APPLE_PAUTH 0x1001
+ 
+ struct kvm_irq_routing_irqchip {
+ 	__u32 irqchip;
+diff --git a/tools/aurora-sep/README.md b/tools/aurora-sep/README.md
+index be93e09c4..9625846d5 100644
+--- a/tools/aurora-sep/README.md
++++ b/tools/aurora-sep/README.md
+@@ -3,6 +3,56 @@
+ These files connect the Apple SEP kernel driver to the shared APFS xART
+ gigalocker and the desktop fingerprint stack.
+ 
++`aurora-sep-export-attestation --output-dir /tmp/sep-attestation` exports
++committed-UIK attestation of the driver's machine ref-key and the
++corresponding public point. It needs the matching
++`SEP_BIO_EXPORT_ATTESTATION` ioctl, CAP_SYS_ADMIN, and permission to open
++`/dev/sep-bio`.
++The output directory must be new; it is created with mode 0700 and its files
++with mode 0600. The command never exports a private key, requests certificate
++issuance, or replaces an existing output. The DER may be an encrypted
++envelope: it is preserved verbatim after removing SEP transport framing.
++
++The first open of `/dev/sep-bio` in a boot activates Touch ID, and that
++activation loads the machine ref-key, or creates it if its file is missing.
++A failed activation keeps the device failing with `EIO` until the next boot.
++So the tool refuses to be the first opener: it opens the device only when
++the driver's `diag/touchid` attribute reads `ready` or `not-ready`, which
++means an open of the currently bound driver (normally
++`aurora-sep-ready.service` at boot) has already activated Touch ID. Any other
++state, including one the tool does not recognise, is refused. The export
++ioctl only uses the ref-key the driver has already loaded and never creates
++one. The tool does not check for the ref-key file itself: the driver reads
++`/var/lib/aurora-sep-refkey.bin`, or `/var/lib/aurora-sep-refkey-v2.bin` when
++loaded with `refkey_v2=1`, and that parameter is not visible in sysfs.
++`/dev/sep-bio` also takes one opener at a time: stop `fprintd` first, or the
++export fails with `EBUSY`.
++
++Errors from the ioctls:
++
++- `EPERM`: the caller lacks CAP_SYS_ADMIN.
++- `ENOTTY`: the device is not `sep-bio`, or the running module predates this
++  interface (building a new module does not activate the ioctl; do not reload
++  an attached SEP to try it).
++- `ENOKEY`: the driver has no machine ref-key loaded; the kernel log says why
++  the ref-key file could not be read or created.
++- `ENODEV` or `ETIMEDOUT`: the identity key bag is missing, or the enclave
++  key store did not come up.
++- `EOVERFLOW`: the enclave returned more than 4096 bytes.
++- `EBUSY` (export only): an enrol, a verify or a fingerprint deletion is
++  running on the device; retry once it has finished.
++- `EIO`: any other enclave failure, such as a key store that failed to
++  initialise, a refused attestation or a malformed reply. The enclave decides which keys it attests, and the kernel
++  log records the status it refused with.
++
++If writing the bundle fails at any point, including the final directory
++`fsync`, the partial bundle is removed so the command can simply be run again.
++Add `--include-system-public-keys` to also retrieve SIK `(1,1)` and committed
++UIK `(2,2)` via `SEP_BIO_SYSTEM_PUBLIC_KEY`, saving `SIKPub.bin` and `UIKPub.bin`.
++These outputs are opaque `oskgp` public data; the exporter makes no assumption
++about their encoding and preserves their bytes. The getter requires the standard
++SKS success-status/blob framing and fails on an unexpected response.
++
+ The current release installer and matched packages are published in
+ [omacom/linux-aurora](https://github.com/omacom/linux-aurora/releases/latest):
+ 
+diff --git a/tools/aurora-sep/aurora-sep-export-attestation b/tools/aurora-sep/aurora-sep-export-attestation
+new file mode 100755
+index 000000000..5dc3f5064
+--- /dev/null
++++ b/tools/aurora-sep/aurora-sep-export-attestation
+@@ -0,0 +1,246 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: GPL-2.0-only OR MIT
++"""Export committed-UIK attestation and its existing target key's public point.
++
++Requires the matching SEP_BIO_EXPORT_ATTESTATION kernel ioctl. This does not
++request certificate issuance or export private key material. The first open of
++/dev/sep-bio in a boot activates Touch ID, which creates the machine ref-key if
++none exists, so the tool refuses to be that first opener: the driver must show
++that Touch ID was already activated. The export itself never creates a key; a
++driver without a loaded one fails with ENOKEY.
++"""
++
++import argparse
++import contextlib
++import errno
++import fcntl
++import glob
++import json
++import os
++import struct
++import sys
++from pathlib import Path
++
++DER_MAX = 4096
++HEADER = struct.Struct("=II65s7s")
++RESPONSE_SIZE = HEADER.size + DER_MAX
++EXPORT_ATTESTATION = (2 << 30) | (RESPONSE_SIZE << 16) | (0xB1 << 8) | 0x11
++SYSTEM_HEADER = struct.Struct("=IIII")
++SYSTEM_RESPONSE_SIZE = SYSTEM_HEADER.size + DER_MAX
++SYSTEM_PUBLIC_KEY = (3 << 30) | (SYSTEM_RESPONSE_SIZE << 16) | (0xB1 << 8) | 0x12
++SYSTEM_KEYS = (("SIKPub", 1, 1), ("UIKPub", 2, 2))
++TOUCHID_DIAG_GLOB = "/sys/bus/platform/devices/*.sep/diag/touchid"
++ACTIVATED = ("ready", "not-ready")
++REFKEY_HINT = ("/var/lib/aurora-sep-refkey.bin, or /var/lib/aurora-sep-refkey-v2.bin "
++               "when apple_sep has refkey_v2=1")
++
++
++class NotActivated(Exception):
++    """Opening the device now could create a ref-key or latch a failure."""
++
++
++def _read_text(path):
++    try:
++        with open(path, encoding="ascii") as handle:
++            return handle.read().strip()
++    except OSError:
++        return None
++
++
++def check_activated(diag_glob=None):
++    """Refuse unless opening sep-bio cannot activate Touch ID or create a key.
++
++    The driver activates Touch ID, and creates the machine ref-key when its
++    file is missing, on the first open after it binds (aurora-sep-ready.service
++    does that open at boot). Its diag/touchid attribute reads "unknown" until
++    then. Fail closed: only a state in ACTIVATED lets the tool open the device.
++    """
++    diag_glob = TOUCHID_DIAG_GLOB if diag_glob is None else diag_glob
++    states = [_read_text(path) for path in sorted(glob.glob(diag_glob))]
++    if not states or None in states:
++        raise NotActivated("the SEP driver reports no readable diag/touchid "
++                           "attribute; is apple_sep loaded?")
++    if "unknown" in states:
++        raise NotActivated("Touch ID has not been activated this boot; run this "
++                           "after aurora-sep-ready.service, not as the first opener")
++    if "failed" in states:
++        raise NotActivated("Touch ID activation failed this boot; the device "
++                           "fails with EIO until the next boot")
++    unknown = sorted(set(states) - set(ACTIVATED))
++    if unknown:
++        raise NotActivated(f"unrecognised diag/touchid state {unknown[0]!r}; "
++                           "refusing to open the device")
++
++
++class MissingIoctl(OSError):
++    """The device rejected one of this tool's ioctls with ENOTTY."""
++
++    def __init__(self, name):
++        super().__init__(errno.ENOTTY, f"the device does not implement {name}")
++        self.ioctl_name = name
++
++
++def _ioctl(fd, request, buffer, name):
++    try:
++        fcntl.ioctl(fd, request, buffer, True)
++    except OSError as error:
++        if error.errno == errno.ENOTTY:
++            raise MissingIoctl(name) from error
++        raise
++
++
++def complete_der(data):
++    """Check complete canonical SEQUENCE framing without interpreting its body."""
++    if len(data) < 2 or data[0] != 0x30:
++        return False
++    first = data[1]
++    if first < 0x80:
++        header, length = 2, first
++    else:
++        count = first & 0x7F
++        if not 1 <= count <= 2 or len(data) < 2 + count or data[2] == 0:
++            return False
++        header = 2 + count
++        length = int.from_bytes(data[2:header], "big")
++        if length < 128:
++            return False
++    return length > 0 and header + length == len(data)
++
++
++def decode_response(response):
++    if len(response) != RESPONSE_SIZE:
++        raise ValueError("incorrect ioctl response size")
++    version, length, point, reserved = HEADER.unpack_from(response)
++    if version != 1 or reserved != bytes(7):
++        raise ValueError("unsupported response version or nonzero reserved bytes")
++    if not 0 < length <= DER_MAX:
++        raise ValueError("invalid attestation length")
++    if point[0] != 4:
++        raise ValueError("target public key is not an uncompressed P-256 point")
++    der = bytes(response[HEADER.size:HEADER.size + length])
++    if not complete_der(der):
++        raise ValueError("attestation is not a complete DER SEQUENCE")
++    if any(response[HEADER.size + length:]):
++        raise ValueError("nonzero unused response bytes")
++    return der, point
++
++
++def decode_system_key_response(response, system_key_type, generation):
++    if len(response) != SYSTEM_RESPONSE_SIZE:
++        raise ValueError("incorrect system public-key response size")
++    version, actual_type, actual_generation, length = SYSTEM_HEADER.unpack_from(response)
++    if (version, actual_type, actual_generation) != (1, system_key_type, generation):
++        raise ValueError("incorrect system public-key selector or response version")
++    if not 0 < length <= DER_MAX:
++        raise ValueError("invalid system public-key length")
++    if any(response[SYSTEM_HEADER.size + length:]):
++        raise ValueError("nonzero unused system public-key bytes")
++    return bytes(response[SYSTEM_HEADER.size:SYSTEM_HEADER.size + length])
++
++
++def export(device, include_system_public_keys=False):
++    fd = os.open(device, os.O_RDONLY | os.O_CLOEXEC)
++    try:
++        response = bytearray(RESPONSE_SIZE)
++        _ioctl(fd, EXPORT_ATTESTATION, response, "SEP_BIO_EXPORT_ATTESTATION")
++        der, point = decode_response(response)
++        system_keys = {}
++        if include_system_public_keys:
++            for name, system_key_type, generation in SYSTEM_KEYS:
++                public_response = bytearray(SYSTEM_RESPONSE_SIZE)
++                SYSTEM_HEADER.pack_into(public_response, 0, 1, system_key_type, generation, 0)
++                _ioctl(fd, SYSTEM_PUBLIC_KEY, public_response, "SEP_BIO_SYSTEM_PUBLIC_KEY")
++                system_keys[name] = decode_system_key_response(
++                    public_response, system_key_type, generation)
++    finally:
++        os.close(fd)
++    return der, point, system_keys
++
++
++def save_bundle(directory, der, point, system_keys=None):
++    directory.mkdir(mode=0o700, parents=False, exist_ok=False)
++    created = []
++    try:
++        metadata = {
++            "format_version": 1,
++            "system_key_type": 2,
++            "system_key_generation": 2,
++            "attestation_bytes": len(der),
++            "public_key_format": "uncompressed-P256-X9.63",
++            "public_key_bytes": len(point),
++            "private_key_exported": False,
++        }
++        contents = {
++            "attestation.der": der,
++            "public-key.x963": point,
++        }
++        if system_keys:
++            if set(system_keys) != {"SIKPub", "UIKPub"}:
++                raise ValueError("both SIKPub and UIKPub are required")
++            for name, data in system_keys.items():
++                contents[f"{name}.bin"] = data
++            metadata["system_public_keys"] = {
++                name: {"bytes": len(data), "format": "opaque-oskgp-public-data"}
++                for name, data in system_keys.items()
++            }
++        contents["metadata.json"] = (json.dumps(metadata, indent=2) + "\n").encode()
++        for name, data in contents.items():
++            path = directory / name
++            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
++            created.append(path)
++            with os.fdopen(fd, "wb") as output:
++                output.write(data)
++                output.flush()
++                os.fsync(output.fileno())
++        for path in (directory, directory.absolute().parent):
++            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
++            try:
++                os.fsync(fd)
++            finally:
++                os.close(fd)
++    except BaseException:
++        for path in reversed(created):
++            with contextlib.suppress(OSError):
++                path.unlink()
++        with contextlib.suppress(OSError):
++            directory.rmdir()
++        raise
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--device", default="/dev/sep-bio")
++    parser.add_argument("--include-system-public-keys", action="store_true",
++                        help="also export opaque SIKPub (1,1) and committed UIKPub (2,2)")
++    parser.add_argument("--output-dir", required=True, type=Path,
++                        help="new private directory; an existing path is never overwritten")
++    args = parser.parse_args()
++    try:
++        if args.output_dir.exists() or args.output_dir.is_symlink():
++            raise FileExistsError(errno.EEXIST, "output path already exists", str(args.output_dir))
++        parent = args.output_dir.absolute().parent
++        if not parent.is_dir():
++            raise FileNotFoundError(errno.ENOENT, "output parent directory does not exist", str(parent))
++        check_activated()
++        der, point, system_keys = export(args.device, args.include_system_public_keys)
++        save_bundle(args.output_dir, der, point, system_keys)
++    except MissingIoctl as error:
++        print(f"export failed: {args.device} does not implement {error.ioctl_name} "
++              "(not sep-bio, or a SEP driver that predates it)", file=sys.stderr)
++        return 1
++    except OSError as error:
++        if error.errno != errno.ENOKEY:
++            print(f"export failed: {error}", file=sys.stderr)
++            return 1
++        print(f"export failed: {error.strerror}: the SEP driver has no machine "
++              f"ref-key loaded ({REFKEY_HINT})", file=sys.stderr)
++        return 1
++    except (ValueError, NotActivated) as error:
++        print(f"export failed: {error}", file=sys.stderr)
++        return 1
++    print(f"Exported {len(der)} attestation bytes and {len(point)} public-key bytes to {args.output_dir}")
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
