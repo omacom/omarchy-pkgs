@@ -546,7 +546,7 @@ class EdgeMetadataTests(unittest.TestCase):
         # of mesa-aurora do not break pacman -Syu for Steam users.
         exact = f"{mesa['epoch'][0]}:{mesa['pkgver'][0]}"
         self.assertEqual(guest['depends'], [f'mesa-aurora={exact}', f'vulkan-aurora={exact}', 'util-linux'])
-        self.assertIn('fex-emu<2611.1.r20261128.d0165c3130-3', guest['conflicts'])
+        self.assertIn('fex-emu<2611.1.r20261207.f6abfc287b-2', guest['conflicts'])
         build_dependencies = subprocess.check_output(
             ['bash', '-c', 'source "$1"; printf "%s\\n" "${depends[@]}" "${conflicts[@]}"',
              'fixture', str(ROOT / 'pkgbuilds' / 'mesa-aurora-fex-guest' / 'PKGBUILD')], text=True)
