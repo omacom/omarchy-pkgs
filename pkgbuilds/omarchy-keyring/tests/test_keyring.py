@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Validate omarchy-keyring files against pacman-key --populate contracts."""
 
+import os
 import re
 import shutil
 import subprocess
@@ -116,6 +117,27 @@ def validate_keyring_dir(pkg_dir: Path) -> tuple[list[str], list[str]]:
     return trusted, revoked
 
 
+def run_pkgbuild_package(pkg_dir: Path, pkgdir: Path) -> None:
+    """Stage only PKGBUILD source=() entries into srcdir and run package()."""
+    with tempfile.TemporaryDirectory() as srcdir:
+        script = (
+            "set -euo pipefail; "
+            "pkgdir=$1; srcdir=$2; pkg_dir=$3; "
+            'source "$pkg_dir/PKGBUILD"; '
+            'for s in "${source[@]}"; do cp -a "$pkg_dir/$s" "$srcdir/"; done; '
+            'cd "$srcdir"; '
+            "package"
+        )
+        res = subprocess.run(
+            ["bash", "-c", script, "_", str(pkgdir), srcdir, str(pkg_dir)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    if res.returncode != 0:
+        raise AssertionError(f"PKGBUILD package() failed: {res.stderr.strip()}")
+
+
 class KeyringTest(unittest.TestCase):
     def test_package_keyring_is_valid(self) -> None:
         trusted, _ = validate_keyring_dir(PKG_DIR)
@@ -156,6 +178,71 @@ class KeyringTest(unittest.TestCase):
             gpg.write_bytes(gpg.read_bytes() + b"\n-----BEGIN PGP PRIVATE KEY BLOCK-----\n")
             with self.assertRaisesRegex(AssertionError, "private key material"):
                 validate_keyring_dir(dst)
+
+    def test_pkgbuild_installs_tmpfiles_in_usr_lib(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pkgdir = Path(tmp) / "pkgdir"
+            run_pkgbuild_package(PKG_DIR, pkgdir)
+            installed = pkgdir / "usr/lib/tmpfiles.d/omarchy-keyring.conf"
+            self.assertTrue(
+                installed.is_file(),
+                "omarchy-keyring must install usr/lib/tmpfiles.d/omarchy-keyring.conf "
+                "so 21-systemd-tmpfiles.hook runs it on upgrade",
+            )
+            self.assertEqual(installed.stat().st_mode & 0o777, 0o644)
+            self.assertEqual(installed.read_bytes(), b"z /etc/pacman.d/gnupg 0755 root root -\n")
+
+    def test_systemd_tmpfiles_repairs_0700_gnupg_without_exposing_private_keys(self) -> None:
+        if os.geteuid() != 0:
+            self.skipTest("requires EUID 0 to test root:root ownership via systemd-tmpfiles")
+        tmpfiles_bin = shutil.which("systemd-tmpfiles")
+        self.assertIsNotNone(tmpfiles_bin, "systemd-tmpfiles must be present when running as root")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "root"
+            run_pkgbuild_package(PKG_DIR, root)
+            conf = root / "usr/lib/tmpfiles.d/omarchy-keyring.conf"
+            self.assertTrue(conf.is_file(), "tmpfiles config missing from packaged output")
+
+            # Must not create an empty /etc/pacman.d/gnupg when absent.
+            res = subprocess.run(
+                [tmpfiles_bin, f"--root={root}", "--create", str(conf)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            gnupg = root / "etc/pacman.d/gnupg"
+            self.assertFalse(gnupg.exists(), "z rule must not create missing gnupg directory")
+
+            # Must widen 0700 -> 0755 without touching private files or subdirectories.
+            private_dir = gnupg / "private-keys-v1.d"
+            revocs_dir = gnupg / "openpgp-revocs.d"
+            private_dir.mkdir(parents=True)
+            revocs_dir.mkdir(parents=True)
+            secring = gnupg / "secring.gpg"
+            pubring = gnupg / "pubring.gpg"
+            secring.write_bytes(b"")
+            pubring.write_bytes(b"")
+            gnupg.chmod(0o700)
+            private_dir.chmod(0o700)
+            revocs_dir.chmod(0o700)
+            secring.chmod(0o600)
+            pubring.chmod(0o644)
+
+            res = subprocess.run(
+                [tmpfiles_bin, f"--root={root}", "--create", str(conf)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            st = gnupg.stat()
+            self.assertEqual((st.st_mode & 0o777, st.st_uid, st.st_gid), (0o755, 0, 0))
+            self.assertEqual(private_dir.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(revocs_dir.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(secring.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(pubring.stat().st_mode & 0o777, 0o644)
 
 
 if __name__ == "__main__":
