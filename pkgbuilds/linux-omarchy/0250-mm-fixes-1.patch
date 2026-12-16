@@ -1,0 +1,1180 @@
+diff --git a/include/linux/cgroup.h b/include/linux/cgroup.h
+--- a/include/linux/cgroup.h
++++ b/include/linux/cgroup.h
+@@ -446,6 +446,11 @@ static inline bool css_is_online(struct cgroup_subsys_state *css)
+ 	return css->flags & CSS_ONLINE;
+ }
+ 
++static inline bool css_is_released(struct cgroup_subsys_state *css)
++{
++	return css->flags & CSS_RELEASED;
++}
++
+ static inline bool css_is_self(struct cgroup_subsys_state *css)
+ {
+ 	if (css == &css->cgroup->self) {
+diff --git a/include/linux/list_lru.h b/include/linux/list_lru.h
+--- a/include/linux/list_lru.h
++++ b/include/linux/list_lru.h
+@@ -38,6 +38,8 @@ struct list_lru_one {
+ 
+ struct list_lru_memcg {
+ 	struct rcu_head		rcu;
++	/* owning memcg, only compared and never dereferenced */
++	const void		*memcg;
+ 	/* array of per cgroup per node lists, indexed by node id */
+ 	struct list_lru_one	node[];
+ };
+diff --git a/include/linux/mm_inline.h b/include/linux/mm_inline.h
+--- a/include/linux/mm_inline.h
++++ b/include/linux/mm_inline.h
+@@ -30,6 +30,17 @@ static inline int folio_is_file_lru(const struct folio *folio)
+ 	return !folio_test_swapbacked(folio);
+ }
+ 
++/**
++ * folio_flags_is_file_lru - Should the folio be on a file LRU or anon LRU?
++ * @flags: The folio's flags.
++ *
++ * Just like folio_is_file_lru but take the folio flags directly instead.
++ */
++static inline int folio_flags_is_file_lru(const unsigned long *flags)
++{
++	return !test_bit(PG_swapbacked, flags);
++}
++
+ static __always_inline void __update_lru_size(struct lruvec *lruvec,
+ 				enum lru_list lru, enum zone_type zid,
+ 				long nr_pages)
+@@ -462,9 +473,13 @@ static inline bool anon_vma_name_eq(struct anon_vma_name *anon_name1,
+ 
+ void pfnmap_track_ctx_release(struct kref *ref);
+ 
+-static inline void init_tlb_flush_pending(struct mm_struct *mm)
++static inline void mm_init_tlb_flush(struct mm_struct *mm)
+ {
+ 	atomic_set(&mm->tlb_flush_pending, 0);
++#ifdef CONFIG_ARCH_WANT_BATCHED_UNMAP_TLB_FLUSH
++	atomic_set(&mm->tlb_flush_batch_pending, 0);
++	atomic_set(&mm->tlb_flush_batch_flushed, 0);
++#endif
+ }
+ 
+ static inline void inc_tlb_flush_pending(struct mm_struct *mm)
+diff --git a/include/linux/mm_types.h b/include/linux/mm_types.h
+--- a/include/linux/mm_types.h
++++ b/include/linux/mm_types.h
+@@ -1373,7 +1373,8 @@ struct mm_struct {
+ 		atomic_t tlb_flush_pending;
+ #ifdef CONFIG_ARCH_WANT_BATCHED_UNMAP_TLB_FLUSH
+ 		/* See flush_tlb_batched_pending() */
+-		atomic_t tlb_flush_batched;
++		atomic_t tlb_flush_batch_pending;
++		atomic_t tlb_flush_batch_flushed;
+ #endif
+ 		struct uprobes_state uprobes_state;
+ #ifdef CONFIG_PREEMPT_RT
+diff --git a/include/linux/swap.h b/include/linux/swap.h
+--- a/include/linux/swap.h
++++ b/include/linux/swap.h
+@@ -135,7 +135,7 @@ union swap_header {
+ 		unsigned char	sws_uuid[16];
+ 		unsigned char	sws_volume[16];
+ 		__u32		padding[117];
+-		__u32		badpages[1];
++		__u32		badpages[];
+ 	} info;
+ };
+ 
+diff --git a/kernel/fork.c b/kernel/fork.c
+--- a/kernel/fork.c
++++ b/kernel/fork.c
+@@ -1121,7 +1121,7 @@ static struct mm_struct *mm_init(struct mm_struct *mm, struct task_struct *p)
+ 	mm_pasid_init(mm);
+ 	RCU_INIT_POINTER(mm->exe_file, NULL);
+ 	mmu_notifier_subscriptions_init(mm);
+-	init_tlb_flush_pending(mm);
++	mm_init_tlb_flush(mm);
+ #if defined(CONFIG_TRANSPARENT_HUGEPAGE) && !defined(CONFIG_SPLIT_PMD_PTLOCKS)
+ 	mm->pmd_huge_pte = NULL;
+ #endif
+diff --git a/lib/xarray.c b/lib/xarray.c
+--- a/lib/xarray.c
++++ b/lib/xarray.c
+@@ -471,11 +471,12 @@ static void xas_shrink(struct xa_state *xas)
+ 		if (!xa_is_node(entry))
+ 			RCU_INIT_POINTER(node->slots[0], XA_RETRY_ENTRY);
+ 		xas_update(xas, node);
++		if (xa_is_node(entry))
++			xa_to_node(entry)->parent = NULL;
+ 		xa_node_free(node);
+ 		if (!xa_is_node(entry))
+ 			break;
+ 		node = xa_to_node(entry);
+-		node->parent = NULL;
+ 	}
+ }
+ 
+diff --git a/mm/damon/core.c b/mm/damon/core.c
+--- a/mm/damon/core.c
++++ b/mm/damon/core.c
+@@ -7,6 +7,7 @@
+ 
+ #include <linux/damon.h>
+ #include <linux/delay.h>
++#include <linux/freezer.h>
+ #include <linux/kthread.h>
+ #include <linux/memcontrol.h>
+ #include <linux/mm.h>
+@@ -1460,6 +1461,7 @@ static struct damos *damon_nth_scheme(int n, struct damon_ctx *ctx)
+ 
+ static int damos_commit(struct damos *dst, struct damos *src)
+ {
++	bool activated = dst->wmarks.activated;
+ 	int err;
+ 
+ 	dst->pattern = src->pattern;
+@@ -1471,6 +1473,8 @@ static int damos_commit(struct damos *dst, struct damos *src)
+ 		return err;
+ 
+ 	dst->wmarks = src->wmarks;
++	if (dst->wmarks.metric != DAMOS_WMARK_NONE)
++		dst->wmarks.activated = activated;
+ 	dst->target_nid = src->target_nid;
+ 
+ 	err = damos_commit_dests(&dst->migrate_dests, &src->migrate_dests);
+@@ -2552,6 +2556,7 @@ static void damos_walk_complete(struct damon_ctx *ctx, struct damos *s)
+ static void damos_walk_cancel(struct damon_ctx *ctx)
+ {
+ 	struct damos_walk_control *control;
++	struct damos *s;
+ 
+ 	mutex_lock(&ctx->walk_control_lock);
+ 	control = ctx->walk_control;
+@@ -2559,6 +2564,9 @@ static void damos_walk_cancel(struct damon_ctx *ctx)
+ 
+ 	if (!control)
+ 		return;
++
++	damon_for_each_scheme(s, ctx)
++		s->walk_completed = false;
+ 	control->canceled = true;
+ 	complete(&control->completion);
+ 	mutex_lock(&ctx->walk_control_lock);
+@@ -2635,6 +2643,9 @@ static void damos_apply_scheme(struct damon_ctx *c, struct damon_target *t,
+ 	}
+ 
+ 	if (c->ops.apply_scheme) {
++		if (damos_core_filter_out(c, t, r, s))
++			return;
++		sz = damon_sz_region(r);
+ 		if (damos_quota_is_set(quota) &&
+ 				quota->charged_sz + sz > quota->esz) {
+ 			sz = ALIGN_DOWN(quota->esz - quota->charged_sz,
+@@ -2644,8 +2655,6 @@ static void damos_apply_scheme(struct damon_ctx *c, struct damon_target *t,
+ 			if (damon_split_region_at(t, r, sz))
+ 				goto update_stat;
+ 		}
+-		if (damos_core_filter_out(c, t, r, s))
+-			return;
+ 		sz = damon_sz_region(r);
+ 		ktime_get_coarse_ts64(&begin);
+ 		trace_damos_before_apply(cidx, sidx, tidx, r, nr_accesses,
+@@ -3650,7 +3659,7 @@ static bool kdamond_need_stop(struct damon_ctx *ctx)
+ {
+ 	struct damon_target *t;
+ 
+-	if (kthread_should_stop())
++	if (kthread_freezable_should_stop(NULL))
+ 		return true;
+ 
+ 	if (!ctx->ops.target_valid)
+@@ -3869,6 +3878,7 @@ static int kdamond_fn(void *data)
+ 
+ 	sz_limit = damon_apply_min_nr_regions(ctx);
+ 
++	set_freezable();
+ 	while (!kdamond_need_stop(ctx)) {
+ 		/*
+ 		 * ctx->attrs and ctx->next_{aggregation,ops_update}_sis could
+diff --git a/mm/damon/stat.c b/mm/damon/stat.c
+--- a/mm/damon/stat.c
++++ b/mm/damon/stat.c
+@@ -32,8 +32,8 @@ static bool enabled __read_mostly = IS_ENABLED(
+ module_param_cb(enabled, &enabled_param_ops, NULL, 0600);
+ MODULE_PARM_DESC(enabled, "Enable of disable DAMON_STAT");
+ 
+-static unsigned long estimated_memory_bandwidth __read_mostly;
+-module_param(estimated_memory_bandwidth, ulong, 0400);
++static u64 estimated_memory_bandwidth __read_mostly;
++module_param(estimated_memory_bandwidth, ullong, 0400);
+ MODULE_PARM_DESC(estimated_memory_bandwidth,
+ 		"Estimated memory bandwidth usage in bytes per second");
+ 
+@@ -55,15 +55,18 @@ static void damon_stat_set_estimated_memory_bandwidth(struct damon_ctx *c)
+ {
+ 	struct damon_target *t;
+ 	struct damon_region *r;
+-	unsigned long access_bytes = 0;
++	u64 access_bytes = 0;
++	u64 remainder, bytes_per_us;
+ 
+ 	damon_for_each_target(t, c) {
+ 		damon_for_each_region(r, t)
+-			access_bytes += (r->ar.end - r->ar.start) *
++			access_bytes += (u64)(r->ar.end - r->ar.start) *
+ 				r->nr_accesses;
+ 	}
+-	estimated_memory_bandwidth = access_bytes * USEC_PER_MSEC *
+-		MSEC_PER_SEC / c->attrs.aggr_interval;
++	bytes_per_us = div64_u64_rem(access_bytes,
++			c->attrs.aggr_interval, &remainder);
++	estimated_memory_bandwidth = bytes_per_us * USEC_PER_SEC +
++		div64_u64(remainder * USEC_PER_SEC, c->attrs.aggr_interval);
+ }
+ 
+ static int damon_stat_idletime(const struct damon_region *r)
+@@ -126,8 +129,8 @@ static void damon_stat_set_idletime_percentiles(struct damon_ctx *c)
+ 		accounted_bytes += region->ar.end - region->ar.start;
+ 		while (next_percentile <= accounted_bytes * 100 / total_sz)
+ 			memory_idle_ms_percentiles[next_percentile++] =
+-				damon_stat_idletime(region) *
+-				(long)c->attrs.aggr_interval / USEC_PER_MSEC;
++				div_s64((s64)damon_stat_idletime(region) *
++				c->attrs.aggr_interval, USEC_PER_MSEC);
+ 	}
+ 	kfree(sorted_regions);
+ }
+diff --git a/mm/hmm.c b/mm/hmm.c
+--- a/mm/hmm.c
++++ b/mm/hmm.c
+@@ -355,7 +355,8 @@ static int hmm_vma_handle_absent_pmd(struct mm_walk *walk, unsigned long start,
+ 	    range->dev_private_owner) {
+ 		unsigned long cpu_flags = HMM_PFN_VALID |
+ 			hmm_pfn_flags_order(PMD_SHIFT - PAGE_SHIFT);
+-		unsigned long pfn = softleaf_to_pfn(entry);
++		unsigned long pfn = softleaf_to_pfn(entry) +
++			((start & ~PMD_MASK) >> PAGE_SHIFT);
+ 		unsigned long i;
+ 
+ 		if (softleaf_is_device_private_write(entry))
+diff --git a/mm/list_lru.c b/mm/list_lru.c
+--- a/mm/list_lru.c
++++ b/mm/list_lru.c
+@@ -72,12 +72,15 @@ static int lru_shrinker_id(struct list_lru *lru)
+ }
+ 
+ static inline struct list_lru_one *
+-list_lru_from_memcg_idx(struct list_lru *lru, int nid, int idx)
++list_lru_from_memcg(struct list_lru *lru, int nid, struct mem_cgroup *memcg)
+ {
++	int idx = memcg_kmem_id(memcg);
++
+ 	if (list_lru_memcg_aware(lru) && idx >= 0) {
+ 		struct list_lru_memcg *mlru = xa_load(&lru->xa, idx);
+ 
+-		return mlru ? &mlru->node[nid] : NULL;
++		/* Lists at a reused index belong to another memcg. */
++		return mlru && mlru->memcg == memcg ? &mlru->node[nid] : NULL;
+ 	}
+ 	return &lru->node[nid].lru;
+ }
+@@ -91,7 +94,7 @@ lock_list_lru_of_memcg(struct list_lru *lru, int nid,
+ 
+ 	rcu_read_lock();
+ again:
+-	l = list_lru_from_memcg_idx(lru, nid, memcg_kmem_id(*memcg));
++	l = list_lru_from_memcg(lru, nid, *memcg);
+ 	if (likely(l)) {
+ 		lock_list_lru(l, irq, irq_flags);
+ 		if (likely(READ_ONCE(l->nr_items) != LONG_MIN)) {
+@@ -132,7 +135,7 @@ static inline bool list_lru_memcg_aware(struct list_lru *lru)
+ }
+ 
+ static inline struct list_lru_one *
+-list_lru_from_memcg_idx(struct list_lru *lru, int nid, int idx)
++list_lru_from_memcg(struct list_lru *lru, int nid, struct mem_cgroup *memcg)
+ {
+ 	return &lru->node[nid].lru;
+ }
+@@ -313,7 +316,7 @@ unsigned long list_lru_count_one(struct list_lru *lru,
+ 	long count;
+ 
+ 	rcu_read_lock();
+-	l = list_lru_from_memcg_idx(lru, nid, memcg_kmem_id(memcg));
++	l = list_lru_from_memcg(lru, nid, memcg);
+ 	count = l ? READ_ONCE(l->nr_items) : 0;
+ 	rcu_read_unlock();
+ 
+@@ -502,11 +505,10 @@ static void memcg_reparent_list_lru_one(struct list_lru *lru, int nid,
+ 					struct list_lru_one *src,
+ 					struct mem_cgroup *dst_memcg)
+ {
+-	int dst_idx = dst_memcg->kmemcg_id;
+ 	struct list_lru_one *dst;
+ 
+ 	spin_lock_irq(&src->lock);
+-	dst = list_lru_from_memcg_idx(lru, nid, dst_idx);
++	dst = list_lru_from_memcg(lru, nid, dst_memcg);
+ 	spin_lock_nested(&dst->lock, SINGLE_DEPTH_NESTING);
+ 
+ 	list_splice_init(&src->list, &dst->list);
+@@ -566,9 +568,19 @@ void memcg_reparent_list_lrus(struct mem_cgroup *memcg, struct mem_cgroup *paren
+ static inline bool memcg_list_lru_allocated(struct mem_cgroup *memcg,
+ 					    struct list_lru *lru)
+ {
++	struct list_lru_memcg *mlru;
++	bool allocated;
+ 	int idx = memcg->kmemcg_id;
+ 
+-	return idx < 0 || xa_load(&lru->xa, idx);
++	if (idx < 0)
++		return true;
++
++	rcu_read_lock();
++	mlru = xa_load(&lru->xa, idx);
++	allocated = mlru && mlru->memcg == memcg;
++	rcu_read_unlock();
++
++	return allocated;
+ }
+ 
+ static int __memcg_list_lru_alloc(struct mem_cgroup *memcg,
+@@ -602,6 +614,8 @@ static int __memcg_list_lru_alloc(struct mem_cgroup *memcg,
+ 			if (!mlru)
+ 				return -ENOMEM;
+ 		}
++		/* Set before the lists are published, and never changed after. */
++		mlru->memcg = pos;
+ 		xas_set(&xas, pos->kmemcg_id);
+ 		do {
+ 			xas_lock_irqsave(&xas, flags);
+diff --git a/mm/memcontrol.c b/mm/memcontrol.c
+--- a/mm/memcontrol.c
++++ b/mm/memcontrol.c
+@@ -1423,7 +1423,13 @@ void mem_cgroup_scan_tasks(struct mem_cgroup *memcg,
+ 		struct css_task_iter it;
+ 		struct task_struct *task;
+ 
+-		css_task_iter_start(&iter->css, CSS_TASK_ITER_PROCS, &it);
++		/*
++		 * An OOM victim can start exiting well before its mm is
++		 * torn down. Keep it visible so oom_evaluate_task() can
++		 * back off while there's still memory to free.
++		 */
++		css_task_iter_start(&iter->css, CSS_TASK_ITER_PROCS |
++				    CSS_TASK_ITER_WITH_DEAD, &it);
+ 		while (!ret && (task = css_task_iter_next(&it))) {
+ 			ret = fn(task, arg);
+ 			/* Avoid potential softlockup warning */
+@@ -2380,9 +2386,21 @@ void drain_all_stock(struct mem_cgroup *root_memcg)
+ 
+ static int memcg_hotplug_cpu_dead(unsigned int cpu)
+ {
++	struct memcg_stock_pcp *memcg_st = &per_cpu(memcg_stock, cpu);
++	struct obj_stock_pcp *obj_st = &per_cpu(obj_stock, cpu);
++
+ 	/* no need for the local lock */
+-	drain_obj_stock(&per_cpu(obj_stock, cpu));
+-	drain_stock_fully(&per_cpu(memcg_stock, cpu));
++	drain_obj_stock(obj_st);
++	drain_stock_fully(memcg_st);
++
++	/*
++	 * A drain work queued before the CPU went away is executed by an
++	 * unbound worker on some other CPU and clears that CPU's flag, so
++	 * clear the flags here to make these stocks drainable again once
++	 * the CPU comes back online.
++	 */
++	clear_bit(FLUSHING_CACHED_CHARGE, &memcg_st->flags);
++	clear_bit(FLUSHING_CACHED_CHARGE, &obj_st->flags);
+ 
+ 	return 0;
+ }
+@@ -4423,6 +4441,13 @@ static void mem_cgroup_css_free(struct cgroup_subsys_state *css)
+ 	cancel_work_sync(&memcg->high_work);
+ 	memcg1_remove_from_trees(memcg);
+ 	free_shrinker_info(memcg);
++
++	/*
++	 * The css_create() error path bypasses normal CSS release, leaving
++	 * CSS_RELEASED clear. Drop any private ID that is still reserved.
++	 */
++	if (!css_is_released(css))
++		mem_cgroup_private_id_remove(memcg);
+ 	mem_cgroup_free(memcg);
+ }
+ 
+@@ -4740,6 +4765,7 @@ static int memory_peak_show(struct seq_file *sf, void *v)
+ {
+ 	struct mem_cgroup *memcg = mem_cgroup_from_css(seq_css(sf));
+ 
++	guard(spinlock)(&memcg->peaks_lock);
+ 	return peak_show(sf, v, &memcg->memory);
+ }
+ 
+@@ -4769,7 +4795,7 @@ static ssize_t peak_write(struct kernfs_open_file *of, char *buf, size_t nbytes,
+ 			  loff_t off, struct page_counter *pc,
+ 			  struct list_head *watchers)
+ {
+-	unsigned long usage;
++	unsigned long usage, old_watermark;
+ 	struct cgroup_of_peak *peer_ctx;
+ 	struct mem_cgroup *memcg = mem_cgroup_from_css(of_css(of));
+ 	struct cgroup_of_peak *ofp = of_peak(of);
+@@ -4777,11 +4803,12 @@ static ssize_t peak_write(struct kernfs_open_file *of, char *buf, size_t nbytes,
+ 	spin_lock(&memcg->peaks_lock);
+ 
+ 	usage = page_counter_read(pc);
++	old_watermark = READ_ONCE(pc->local_watermark);
+ 	WRITE_ONCE(pc->local_watermark, usage);
+ 
+ 	list_for_each_entry(peer_ctx, watchers, list)
+-		if (usage > peer_ctx->value)
+-			WRITE_ONCE(peer_ctx->value, usage);
++		if (peer_ctx != ofp && old_watermark > peer_ctx->value)
++			WRITE_ONCE(peer_ctx->value, old_watermark);
+ 
+ 	/* initial write, register watcher */
+ 	if (ofp->value == OFP_PEAK_UNSET)
+@@ -5932,6 +5959,7 @@ static int swap_peak_show(struct seq_file *sf, void *v)
+ {
+ 	struct mem_cgroup *memcg = mem_cgroup_from_css(seq_css(sf));
+ 
++	guard(spinlock)(&memcg->peaks_lock);
+ 	return peak_show(sf, v, &memcg->swap);
+ }
+ 
+diff --git a/mm/memory.c b/mm/memory.c
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -5010,10 +5010,13 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
+ 		goto out;
+ 	}
+ 
+-	/* Prevent swapoff from happening to us. */
++	/* Prevent swapoff from happening to us, and reject a bad entry. */
+ 	si = get_swap_device(entry);
+-	if (unlikely(!si))
++	if (IS_ERR_OR_NULL(si)) {
++		if (IS_ERR(si))
++			ret = VM_FAULT_SIGBUS;
+ 		goto out;
++	}
+ 
+ 	folio = swap_cache_get_folio(entry);
+ 	if (folio)
+@@ -5322,7 +5325,7 @@ unlock:
+ 	if (vmf->pte)
+ 		pte_unmap_unlock(vmf->pte, vmf->ptl);
+ out:
+-	if (si)
++	if (!IS_ERR_OR_NULL(si))
+ 		put_swap_device(si);
+ 	return ret;
+ out_nomap:
+diff --git a/mm/mincore.c b/mm/mincore.c
+--- a/mm/mincore.c
++++ b/mm/mincore.c
+@@ -71,7 +71,7 @@ static unsigned char mincore_swap(swp_entry_t entry, bool shmem)
+ 	 */
+ 	if (shmem) {
+ 		si = get_swap_device(entry);
+-		if (!si)
++		if (IS_ERR_OR_NULL(si))
+ 			return 0;
+ 	}
+ 	folio = swap_cache_get_folio(entry);
+diff --git a/mm/msync.c b/mm/msync.c
+--- a/mm/msync.c
++++ b/mm/msync.c
+@@ -46,14 +46,12 @@ SYSCALL_DEFINE3(msync, unsigned long, start, size_t, len, int, flags)
+ 		goto out;
+ 	if ((flags & MS_ASYNC) && (flags & MS_SYNC))
+ 		goto out;
+-	error = -ENOMEM;
++	if (!len)
++		return 0;
+ 	len = (len + ~PAGE_MASK) & PAGE_MASK;
+ 	end = start + len;
+-	if (end < start)
+-		goto out;
+-	error = 0;
+-	if (end == start)
+-		goto out;
++	if (end <= start)
++		return -ENOMEM;
+ 	/*
+ 	 * If the interval [start,end) covers some unmapped address ranges,
+ 	 * just ignore them, but return -ENOMEM at the end. Besides, if the
+diff --git a/mm/rmap.c b/mm/rmap.c
+--- a/mm/rmap.c
++++ b/mm/rmap.c
+@@ -733,22 +733,12 @@ void try_to_unmap_flush_dirty(void)
+ 		try_to_unmap_flush();
+ }
+ 
+-/*
+- * Bits 0-14 of mm->tlb_flush_batched record pending generations.
+- * Bits 16-30 of mm->tlb_flush_batched bit record flushed generations.
+- */
+-#define TLB_FLUSH_BATCH_FLUSHED_SHIFT	16
+-#define TLB_FLUSH_BATCH_PENDING_MASK			\
+-	((1 << (TLB_FLUSH_BATCH_FLUSHED_SHIFT - 1)) - 1)
+-#define TLB_FLUSH_BATCH_PENDING_LARGE			\
+-	(TLB_FLUSH_BATCH_PENDING_MASK / 2)
+-
+ static void set_tlb_ubc_flush_pending(struct mm_struct *mm, pte_t pteval,
+ 		unsigned long start, unsigned long end)
+ {
+ 	struct tlbflush_unmap_batch *tlb_ubc = &current->tlb_ubc;
+-	int batch;
+ 	bool writable = pte_dirty(pteval);
++	unsigned int pending, flushed;
+ 
+ 	if (!pte_accessible(mm, pteval))
+ 		return;
+@@ -757,23 +747,21 @@ static void set_tlb_ubc_flush_pending(struct mm_struct *mm, pte_t pteval,
+ 	tlb_ubc->flush_required = true;
+ 
+ 	/*
+-	 * Ensure compiler does not re-order the setting of tlb_flush_batched
++	 * Ensure compiler does not re-order the pending count update
+ 	 * before the PTE is cleared.
+ 	 */
+ 	barrier();
+-	batch = atomic_read(&mm->tlb_flush_batched);
+-retry:
+-	if ((batch & TLB_FLUSH_BATCH_PENDING_MASK) > TLB_FLUSH_BATCH_PENDING_LARGE) {
+-		/*
+-		 * Prevent `pending' from catching up with `flushed' because of
+-		 * overflow.  Reset `pending' and `flushed' to be 1 and 0 if
+-		 * `pending' becomes large.
+-		 */
+-		if (!atomic_try_cmpxchg(&mm->tlb_flush_batched, &batch, 1))
+-			goto retry;
+-	} else {
+-		atomic_inc(&mm->tlb_flush_batched);
+-	}
++	atomic_inc(&mm->tlb_flush_batch_pending);
++
++	/*
++	 * If no flusher ran for a long time, "pending" could wrap around and
++	 * catch up with "flushed". Move "flushed" forward to prevent that.
++	 */
++	pending = atomic_read(&mm->tlb_flush_batch_pending);
++	flushed = atomic_read(&mm->tlb_flush_batch_flushed);
++	if (unlikely(pending - flushed > INT_MAX))
++		/* Pairs with atomic_read_acquire() in flush_tlb_batched_pending() */
++		atomic_set_release(&mm->tlb_flush_batch_flushed, pending - 1);
+ 
+ 	/*
+ 	 * If the PTE was dirty then it's best to assume it's writable. The
+@@ -807,25 +795,29 @@ static bool should_defer_flush(struct mm_struct *mm, enum ttu_flags flags)
+  * if required. This will cost one additional flush per reclaim cycle paid
+  * by the first operation at risk such as mprotect and mumap.
+  *
+- * This must be called under the PTL so that an access to tlb_flush_batched
+- * that is potentially a "reclaim vs mprotect/munmap/etc" race will synchronise
++ * This must be called under the PTL so that an access to the batch counters
++ * that is potentially a "reclaim vs mprotect/munmap/etc" race will synchronize
+  * via the PTL.
+  */
+ void flush_tlb_batched_pending(struct mm_struct *mm)
+ {
+-	int batch = atomic_read(&mm->tlb_flush_batched);
+-	int pending = batch & TLB_FLUSH_BATCH_PENDING_MASK;
+-	int flushed = batch >> TLB_FLUSH_BATCH_FLUSHED_SHIFT;
++	/*
++	 * Read flushed before pending. Pairs with atomic_set_release() in
++	 * set_tlb_ubc_flush_pending(), which updates flushed without a flush.
++	 */
++	const int flushed = atomic_read_acquire(&mm->tlb_flush_batch_flushed);
++	const int pending = atomic_read(&mm->tlb_flush_batch_pending);
+ 
+-	if (pending != flushed) {
+-		flush_tlb_mm(mm);
+-		/*
+-		 * If the new TLB flushing is pending during flushing, leave
+-		 * mm->tlb_flush_batched as is, to avoid losing flushing.
+-		 */
+-		atomic_cmpxchg(&mm->tlb_flush_batched, batch,
+-			       pending | (pending << TLB_FLUSH_BATCH_FLUSHED_SHIFT));
+-	}
++	if (pending == flushed)
++		return;
++
++	flush_tlb_mm(mm);
++	/*
++	 * Only set "flushed" equal to "pending" after flushing the TLB.
++	 * Racing flushers that store an older value can only cause an extra
++	 * flush.
++	 */
++	atomic_set(&mm->tlb_flush_batch_flushed, pending);
+ }
+ #else
+ static void set_tlb_ubc_flush_pending(struct mm_struct *mm, pte_t pteval,
+diff --git a/mm/shmem.c b/mm/shmem.c
+--- a/mm/shmem.c
++++ b/mm/shmem.c
+@@ -2320,7 +2320,7 @@ static int shmem_swapin_folio(struct inode *inode, pgoff_t index,
+ 
+ 	si = get_swap_device(index_entry);
+ 	order = shmem_confirm_swap(mapping, index, index_entry);
+-	if (unlikely(!si)) {
++	if (IS_ERR_OR_NULL(si)) {
+ 		if (order < 0)
+ 			return -EEXIST;
+ 		else
+diff --git a/mm/slab_common.c b/mm/slab_common.c
+--- a/mm/slab_common.c
++++ b/mm/slab_common.c
+@@ -1367,6 +1367,10 @@ void __init kvfree_rcu_init(void)
+ 
+ #else /* CONFIG_KVFREE_RCU_BATCHED */
+ 
++/* Keep the prefix inherited from RCU */
++#undef MODULE_PARAM_PREFIX
++#define MODULE_PARAM_PREFIX "rcutree."
++
+ /*
+  * This rcu parameter is runtime-read-only. It reflects
+  * a minimum allowed number of objects which can be cached
+@@ -2258,12 +2262,12 @@ void __init kvfree_rcu_init(void)
+ 			WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
+ 	WARN_ON(!rcu_reclaim_wq);
+ 
+-	/* Clamp it to [0:100] seconds interval. */
+-	if (rcu_delay_page_cache_fill_msec < 0 ||
++	/* Clamp it to [1:100000] milliseconds interval. */
++	if (rcu_delay_page_cache_fill_msec < 1 ||
+ 		rcu_delay_page_cache_fill_msec > 100 * MSEC_PER_SEC) {
+ 
+ 		rcu_delay_page_cache_fill_msec =
+-			clamp(rcu_delay_page_cache_fill_msec, 0,
++			clamp(rcu_delay_page_cache_fill_msec, 1,
+ 				(int) (100 * MSEC_PER_SEC));
+ 
+ 		pr_info("Adjusting rcutree.rcu_delay_page_cache_fill_msec to %d ms.\n",
+diff --git a/mm/swap_state.c b/mm/swap_state.c
+--- a/mm/swap_state.c
++++ b/mm/swap_state.c
+@@ -733,7 +733,7 @@ struct folio *read_swap_cache_async(struct swap_io_ctx *ctx, swp_entry_t entry,
+ 	struct folio *folio;
+ 
+ 	si = get_swap_device(entry);
+-	if (!si)
++	if (IS_ERR_OR_NULL(si))
+ 		return NULL;
+ 
+ 	mpol = get_vma_policy(vma, addr, 0, &ilx);
+@@ -869,8 +869,8 @@ struct folio *swap_cluster_readahead(swp_entry_t entry, gfp_t gfp_mask,
+ 			continue;
+ 		folio_put(folio);
+ 	}
+-	blk_finish_plug(&plug);
+ 	swap_read_submit(&ctx);
++	blk_finish_plug(&plug);
+ skip:
+ 	return swap_cache_read_folio_sync(entry, gfp_mask, mpol, ilx);
+ }
+@@ -969,7 +969,7 @@ static struct folio *swap_vma_readahead(swp_entry_t targ_entry, gfp_t gfp_mask,
+ 		 */
+ 		if (swp_type(entry) != swp_type(targ_entry)) {
+ 			si = get_swap_device(entry);
+-			if (!si)
++			if (IS_ERR_OR_NULL(si))
+ 				continue;
+ 		}
+ 		folio = swap_cache_read_folio(&ctx, entry, gfp_mask, mpol, ilx,
+@@ -982,8 +982,8 @@ static struct folio *swap_vma_readahead(swp_entry_t targ_entry, gfp_t gfp_mask,
+ 	}
+ 	if (pte)
+ 		pte_unmap(pte);
+-	blk_finish_plug(&plug);
+ 	swap_read_submit(&ctx);
++	blk_finish_plug(&plug);
+ skip:
+ 	/* The folio was likely read above, so no need for plugging here */
+ 	return swap_cache_read_folio_sync(targ_entry, gfp_mask, mpol, targ_ilx);
+diff --git a/mm/swapfile.c b/mm/swapfile.c
+--- a/mm/swapfile.c
++++ b/mm/swapfile.c
+@@ -965,6 +965,17 @@ static bool __swap_cluster_alloc_entries(struct swap_info_struct *si,
+ 	return true;
+ }
+ 
++/*
++ * Prefer a new cluster over a nonfull one if the device needs discard, to
++ * spread out the writes, or if it is not synchronous, to keep the slots
++ * of a swapout batch contiguous so that its writes can be merged.
++ */
++static bool swap_prefer_free_cluster(struct swap_info_struct *si)
++{
++	return (si->flags & SWP_PAGE_DISCARD) ||
++	       !(si->flags & SWP_SYNCHRONOUS_IO);
++}
++
+ /* Try use a new cluster for current CPU and allocate from it. */
+ static unsigned int alloc_swap_scan_cluster(struct swap_info_struct *si,
+ 					    struct swap_cluster_info *ci,
+@@ -1135,11 +1146,7 @@ static unsigned long cluster_alloc_swap_entry(struct swap_info_struct *si,
+ 	}
+ 
+ new_cluster:
+-	/*
+-	 * If the device need discard, prefer new cluster over nonfull
+-	 * to spread out the writes.
+-	 */
+-	if (si->flags & SWP_PAGE_DISCARD) {
++	if (swap_prefer_free_cluster(si)) {
+ 		found = alloc_swap_scan_list(si, &si->free_clusters, folio, false);
+ 		if (found)
+ 			goto done;
+@@ -1151,7 +1158,7 @@ new_cluster:
+ 			goto done;
+ 	}
+ 
+-	if (!(si->flags & SWP_PAGE_DISCARD)) {
++	if (!swap_prefer_free_cluster(si)) {
+ 		found = alloc_swap_scan_list(si, &si->free_clusters, folio, false);
+ 		if (found)
+ 			goto done;
+@@ -1509,7 +1516,7 @@ int swap_retry_table_alloc(swp_entry_t entry, gfp_t gfp)
+ 	unsigned long offset = swp_offset(entry);
+ 
+ 	si = get_swap_device(entry);
+-	if (!si)
++	if (IS_ERR_OR_NULL(si))
+ 		return 0;
+ 
+ 	ci = __swap_offset_to_cluster(si, offset);
+@@ -1864,7 +1871,10 @@ void folio_put_swap(struct folio *folio, struct page *page)
+  * Check whether swap entry is valid in the swap device.  If so,
+  * return pointer to swap_info_struct, and keep the swap entry valid
+  * via preventing the swap device from being swapoff, until
+- * put_swap_device() is called.  Otherwise return NULL.
++ * put_swap_device() is called.  Return NULL for an empty entry or a
++ * device that is going away, and ERR_PTR(-EIO) if the entry's type
++ * names no swap device or its offset is past the end of one. These EIOs
++ * are preceded by pr_err().
+  *
+  * Notice that swapoff or swapoff+swapon can still happen before the
+  * percpu_ref_tryget_live() in get_swap_device() or after the
+@@ -1905,12 +1915,14 @@ struct swap_info_struct *get_swap_device(swp_entry_t entry)
+ 	return si;
+ bad_nofile:
+ 	pr_err_ratelimited("%s: %s%08lx\n", __func__, Bad_file, entry.val);
++	return ERR_PTR(-EIO);
++
+ out:
+ 	return NULL;
+ put_out:
+ 	pr_err_ratelimited("%s: %s%08lx\n", __func__, Bad_offset, entry.val);
+ 	percpu_ref_put(&si->users);
+-	return NULL;
++	return ERR_PTR(-EIO);
+ }
+ 
+ /*
+@@ -2006,7 +2018,7 @@ int swp_swapcount(swp_entry_t entry)
+ 	int count;
+ 
+ 	si = get_swap_device(entry);
+-	if (!si)
++	if (IS_ERR_OR_NULL(si))
+ 		return 0;
+ 
+ 	ci = swap_cluster_lock(si, swp_offset(entry));
+@@ -2132,7 +2144,7 @@ void swap_put_entries_direct(swp_entry_t entry, int nr)
+ 	struct swap_info_struct *si;
+ 
+ 	si = get_swap_device(entry);
+-	if (WARN_ON_ONCE(!si))
++	if (WARN_ON_ONCE(IS_ERR_OR_NULL(si)))
+ 		return;
+ 	if (WARN_ON_ONCE(end_offset > si->max))
+ 		goto out;
+@@ -3297,7 +3309,7 @@ static int swap_show(struct seq_file *swap, void *v)
+ 		return 0;
+ 	}
+ 
+-	bytes = K(si->pages);
++	bytes = K((unsigned long)si->pages);
+ 	inuse = K(swap_usage_in_pages(si));
+ 
+ 	file = si->swap_file;
+@@ -3729,11 +3741,6 @@ SYSCALL_DEFINE2(swapon, const char __user *, specialfile, int, swap_flags)
+ 
+ 	maxpages = si->max;
+ 
+-	/* Set up the swap cluster info */
+-	error = setup_swap_clusters_info(si, swap_header, maxpages);
+-	if (error)
+-		goto bad_swap_unlock_inode;
+-
+ 	if (si->bdev && bdev_stable_writes(si->bdev))
+ 		si->flags |= SWP_STABLE_WRITES;
+ 
+@@ -3747,6 +3754,14 @@ SYSCALL_DEFINE2(swapon, const char __user *, specialfile, int, swap_flags)
+ 		inced_nr_rotate_swap = true;
+ 	}
+ 
++	/*
++	 * Set up the swap cluster info after SWP_ flags handling as
++	 * setup_swap_clusters_info() checks SWP_SOLIDSTATE.
++	 */
++	error = setup_swap_clusters_info(si, swap_header, maxpages);
++	if (error)
++		goto bad_swap_unlock_inode;
++
+ 	if ((swap_flags & SWAP_FLAG_DISCARD) &&
+ 	    si->bdev && bdev_max_discard_sectors(si->bdev)) {
+ 		/*
+@@ -3810,8 +3825,8 @@ SYSCALL_DEFINE2(swapon, const char __user *, specialfile, int, swap_flags)
+ 	/* Sets SWP_WRITEOK, resurrect the percpu ref, expose the swap device */
+ 	enable_swap_info(si);
+ 
+-	pr_info("Adding %uk swap on %s.  Priority:%d extents:%d across:%lluk %s%s%s%s\n",
+-		K(si->pages), name->name, si->prio, nr_extents,
++	pr_info("Adding %luk swap on %s.  Priority:%d extents:%d across:%lluk %s%s%s%s\n",
++		K((unsigned long)si->pages), name->name, si->prio, nr_extents,
+ 		K((unsigned long long)span),
+ 		(si->flags & SWP_SOLIDSTATE) ? "SS" : "",
+ 		(si->flags & SWP_DISCARDABLE) ? "D" : "",
+diff --git a/mm/userfaultfd.c b/mm/userfaultfd.c
+--- a/mm/userfaultfd.c
++++ b/mm/userfaultfd.c
+@@ -1686,7 +1686,7 @@ retry:
+ 		}
+ 
+ 		si = get_swap_device(entry);
+-		if (unlikely(!si)) {
++		if (IS_ERR_OR_NULL(si)) {
+ 			ret = -EAGAIN;
+ 			goto out;
+ 		}
+@@ -1743,7 +1743,7 @@ out:
+ 	if (dst_pte)
+ 		pte_unmap(dst_pte);
+ 	mmu_notifier_invalidate_range_end(&range);
+-	if (si)
++	if (!IS_ERR_OR_NULL(si))
+ 		put_swap_device(si);
+ 
+ 	return ret;
+diff --git a/mm/vmalloc.c b/mm/vmalloc.c
+--- a/mm/vmalloc.c
++++ b/mm/vmalloc.c
+@@ -972,6 +972,7 @@ static struct vmap_node {
+ 	struct list_head purge_list;
+ 	struct work_struct purge_work;
+ 	unsigned long nr_purged;
++	bool work_queued;
+ } single;
+ 
+ /*
+@@ -1090,6 +1091,8 @@ static void reclaim_and_purge_vmap_areas(void);
+ static BLOCKING_NOTIFIER_HEAD(vmap_notify_list);
+ static void drain_vmap_area_work(struct work_struct *work);
+ static DECLARE_WORK(drain_vmap_work, drain_vmap_area_work);
++static struct workqueue_struct *drain_vmap_helpers_wq;
++static struct workqueue_struct *drain_vmap_wq;
+ 
+ static __cacheline_aligned_in_smp atomic_long_t vmap_lazy_nr;
+ 
+@@ -2351,6 +2354,16 @@ static void purge_vmap_node(struct work_struct *work)
+ 	reclaim_list_global(&local_list);
+ }
+ 
++static bool
++schedule_drain_vmap_work(struct workqueue_struct *wq,
++		struct work_struct *work)
++{
++	if (wq)
++		return queue_work(wq, work);
++
++	return false;
++}
++
+ /*
+  * Purges all lazily-freed vmap areas.
+  */
+@@ -2358,19 +2371,12 @@ static bool __purge_vmap_area_lazy(unsigned long start, unsigned long end,
+ 		bool full_pool_decay)
+ {
+ 	unsigned long nr_purged_areas = 0;
++	unsigned int nr_purge_nodes = 0;
+ 	unsigned int nr_purge_helpers;
+-	static cpumask_t purge_nodes;
+-	unsigned int nr_purge_nodes;
+ 	struct vmap_node *vn;
+-	int i;
+ 
+ 	lockdep_assert_held(&vmap_purge_lock);
+ 
+-	/*
+-	 * Use cpumask to mark which node has to be processed.
+-	 */
+-	purge_nodes = CPU_MASK_NONE;
+-
+ 	for_each_vmap_node(vn) {
+ 		INIT_LIST_HEAD(&vn->purge_list);
+ 		vn->skip_populate = full_pool_decay;
+@@ -2390,10 +2396,9 @@ static bool __purge_vmap_area_lazy(unsigned long start, unsigned long end,
+ 		end = max(end, list_last_entry(&vn->purge_list,
+ 			struct vmap_area, list)->va_end);
+ 
+-		cpumask_set_cpu(node_to_id(vn), &purge_nodes);
++		nr_purge_nodes++;
+ 	}
+ 
+-	nr_purge_nodes = cpumask_weight(&purge_nodes);
+ 	if (nr_purge_nodes > 0) {
+ 		flush_tlb_kernel_range(start, end);
+ 
+@@ -2401,29 +2406,31 @@ static bool __purge_vmap_area_lazy(unsigned long start, unsigned long end,
+ 		nr_purge_helpers = atomic_long_read(&vmap_lazy_nr) / lazy_max_pages();
+ 		nr_purge_helpers = clamp(nr_purge_helpers, 1U, nr_purge_nodes) - 1;
+ 
+-		for_each_cpu(i, &purge_nodes) {
+-			vn = &vmap_nodes[i];
++		for_each_vmap_node(vn) {
++			vn->work_queued = false;
++
++			if (list_empty(&vn->purge_list))
++				continue;
+ 
+ 			if (nr_purge_helpers > 0) {
+ 				INIT_WORK(&vn->purge_work, purge_vmap_node);
++				vn->work_queued = schedule_drain_vmap_work(
++					READ_ONCE(drain_vmap_helpers_wq), &vn->purge_work);
+ 
+-				if (cpumask_test_cpu(i, cpu_online_mask))
+-					schedule_work_on(i, &vn->purge_work);
+-				else
+-					schedule_work(&vn->purge_work);
+-
+-				nr_purge_helpers--;
+-			} else {
+-				vn->purge_work.func = NULL;
+-				purge_vmap_node(&vn->purge_work);
+-				nr_purged_areas += vn->nr_purged;
++				if (vn->work_queued) {
++					nr_purge_helpers--;
++					continue;
++				}
+ 			}
+-		}
+ 
+-		for_each_cpu(i, &purge_nodes) {
+-			vn = &vmap_nodes[i];
++			/* Sync path. Process locally. */
++			purge_vmap_node(&vn->purge_work);
++			nr_purged_areas += vn->nr_purged;
++		}
+ 
+-			if (vn->purge_work.func) {
++		/* Wait for completion if queued any. */
++		for_each_vmap_node(vn) {
++			if (vn->work_queued) {
+ 				flush_work(&vn->purge_work);
+ 				nr_purged_areas += vn->nr_purged;
+ 			}
+@@ -2487,7 +2494,8 @@ static void free_vmap_area_noflush(struct vmap_area *va)
+ 
+ 	/* After this point, we may free va at any time */
+ 	if (unlikely(nr_lazy > nr_lazy_max))
+-		schedule_work(&drain_vmap_work);
++		schedule_drain_vmap_work(READ_ONCE(drain_vmap_wq),
++			&drain_vmap_work);
+ }
+ 
+ /*
+@@ -5587,3 +5595,20 @@ void __init vmalloc_init(void)
+ 	vmap_node_shrinker->scan_objects = vmap_node_shrink_scan;
+ 	shrinker_register(vmap_node_shrinker);
+ }
++
++static int __init vmalloc_init_workqueue(void)
++{
++	struct workqueue_struct *drain_wq, *helpers_wq;
++	unsigned int flags = WQ_UNBOUND | WQ_MEM_RECLAIM;
++
++	drain_wq = alloc_workqueue("vmap_drain", flags, 0);
++	WARN_ON_ONCE(drain_wq == NULL);
++	WRITE_ONCE(drain_vmap_wq, drain_wq);
++
++	helpers_wq = alloc_workqueue("vmap_drain_helpers", flags, 0);
++	WARN_ON_ONCE(helpers_wq == NULL);
++	WRITE_ONCE(drain_vmap_helpers_wq, helpers_wq);
++
++	return 0;
++}
++early_initcall(vmalloc_init_workqueue);
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -3268,7 +3268,8 @@ static bool positive_ctrl_err(struct ctrl_pos *sp, struct ctrl_pos *pv)
+  ******************************************************************************/
+ 
+ /* promote pages accessed through page tables */
+-static int folio_update_gen(struct folio *folio, int gen, const vma_flags_t *vma_flags)
++static int folio_update_gen(struct folio *folio, int gen, int *type,
++			    const vma_flags_t *vma_flags)
+ {
+ 	unsigned long new_flags, old_flags = READ_ONCE(folio->flags.f);
+ 
+@@ -3294,6 +3295,7 @@ static int folio_update_gen(struct folio *folio, int gen, const vma_flags_t *vma
+ 		new_flags |= ((gen + 1UL) << LRU_GEN_PGOFF) | BIT(PG_workingset);
+ 	} while (!try_cmpxchg(&folio->flags.f, &old_flags, new_flags));
+ 
++	*type = folio_flags_is_file_lru(&old_flags);
+ 	return ((old_flags & LRU_GEN_MASK) >> LRU_GEN_PGOFF) - 1;
+ }
+ 
+@@ -3325,9 +3327,8 @@ static int folio_inc_gen(struct lruvec *lruvec, struct folio *folio)
+ }
+ 
+ static void update_batch_size(struct lru_gen_mm_walk *walk, struct folio *folio,
+-			      int old_gen, int new_gen)
++			      int old_gen, int new_gen, int type)
+ {
+-	int type = folio_is_file_lru(folio);
+ 	int zone = folio_zonenum(folio);
+ 	int delta = folio_nr_pages(folio);
+ 
+@@ -3516,7 +3517,7 @@ static bool suitable_to_scan(int total, int young)
+ static void walk_update_folio(struct lru_gen_mm_walk *walk, struct vm_area_struct *vma,
+ 		struct folio *folio, int new_gen, bool dirty)
+ {
+-	int old_gen;
++	int old_gen, type;
+ 
+ 	if (!folio)
+ 		return;
+@@ -3527,9 +3528,9 @@ static void walk_update_folio(struct lru_gen_mm_walk *walk, struct vm_area_struc
+ 		folio_mark_dirty(folio);
+ 
+ 	if (walk) {
+-		old_gen = folio_update_gen(folio, new_gen, &vma->flags);
++		old_gen = folio_update_gen(folio, new_gen, &type, &vma->flags);
+ 		if (old_gen >= 0 && old_gen != new_gen)
+-			update_batch_size(walk, folio, old_gen, new_gen);
++			update_batch_size(walk, folio, old_gen, new_gen, type);
+ 	} else if (lru_gen_set_refs(folio, &vma->flags)) {
+ 		old_gen = folio_lru_gen(folio);
+ 		if (old_gen >= 0 && old_gen != new_gen)
+@@ -4901,6 +4902,9 @@ static int evict_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
+ 	scanned = isolate_folios(nr_to_scan, lruvec, sc, swappiness,
+ 				 &list, &isolated, &type, &type_scanned);
+ 	nr_isolated = isolated;
++	if (nr_isolated)
++		__mod_node_page_state(pgdat, NR_ISOLATED_ANON + type,
++				      nr_isolated);
+ 
+ 	/* Scanning may have emptied the oldest gen, flush it */
+ 	if (scanned)
+@@ -4963,6 +4967,8 @@ retry:
+ 		goto retry;
+ 	}
+ 
++	mod_node_page_state(pgdat, NR_ISOLATED_ANON + type, -nr_isolated);
++
+ 	if (nr_isolated > total_reclaimed)
+ 		mod_lruvec_state(lruvec, PGROTATE_ANON + type,
+ 				 nr_isolated - total_reclaimed);
+diff --git a/mm/zswap.c b/mm/zswap.c
+--- a/mm/zswap.c
++++ b/mm/zswap.c
+@@ -999,8 +999,8 @@ static int zswap_writeback_entry(struct zswap_entry *entry,
+ 
+ 	/* try to allocate swap cache folio */
+ 	si = get_swap_device(swpentry);
+-	if (!si)
+-		return -EEXIST;
++	if (IS_ERR_OR_NULL(si))
++		return -ENOENT;
+ 
+ 	mpol = get_task_policy(current);
+ 	folio = swap_cache_alloc_folio(swpentry, GFP_KERNEL, BIT(0), NULL, mpol,
+@@ -1573,6 +1573,32 @@ check_old:
+ 	return ret;
+ }
+ 
++/**
++ * zswap_is_present() - is any slot in [entry, entry + nr) in zswap?
++ * @entry: base swap entry of the range
++ * @nr: number of contiguous slots to check
++ *
++ * Context: The caller must keep the range pinned, otherwise the answer can
++ * change under it.
++ * Return: true if at least one slot in the range is in zswap.
++ */
++static bool zswap_is_present(swp_entry_t entry, unsigned int nr)
++{
++	pgoff_t offset = swp_offset(entry);
++	struct xarray *tree = swap_zswap_tree(entry);
++	unsigned long index = offset;
++
++	/*
++	 * A pinned range is at most SWAPFILE_CLUSTER slots and is aligned to
++	 * its own size, so one tree covers all of it and a single lookup is
++	 * enough. Scanning only part of the range would report a false
++	 * "absent" and let the caller read a stale copy from the device.
++	 */
++	BUILD_BUG_ON(SWAPFILE_CLUSTER > ZSWAP_ADDRESS_SPACE_PAGES);
++
++	return xa_find(tree, &index, offset + nr - 1, XA_PRESENT);
++}
++
+ /**
+  * zswap_load() - load a folio from zswap
+  * @folio: folio to load
+@@ -1580,15 +1606,12 @@ check_old:
+  * Return: 0 on success, with the folio unlocked and marked up-to-date, or one
+  * of the following error codes:
+  *
+- *  -EIO: if the swapped out content was in zswap, but could not be loaded
+- *  into the page due to a decompression failure. The folio is unlocked, but
+- *  NOT marked up-to-date, so that an IO error is emitted (e.g. do_swap_page()
+- *  will SIGBUS).
+- *
+- *  -EINVAL: if the swapped out content was in zswap, but the page belongs
+- *  to a large folio, which is not supported by zswap. The folio is unlocked,
+- *  but NOT marked up-to-date, so that an IO error is emitted (e.g.
+- *  do_swap_page() will SIGBUS).
++ *  -EIO: if the swapped out content was in zswap but could not be handed
++ *  back, either because decompression failed or because a slot in a
++ *  large-folio range is still in zswap and zswap cannot reconstruct a large
++ *  folio from per-page entries. The folio is unlocked, but NOT marked
++ *  up-to-date, so that an IO error is emitted (e.g. do_swap_page() will
++ *  SIGBUS).
+  *
+  *  -ENOENT: if the swapped out content was not in zswap. The folio remains
+  *  locked on return.
+@@ -1607,13 +1630,18 @@ int zswap_load(struct folio *folio)
+ 		return -ENOENT;
+ 
+ 	/*
+-	 * Large folios should not be swapped in while zswap is being used, as
+-	 * they are not properly handled. Zswap does not properly load large
+-	 * folios, and a large folio may only be partially in zswap.
++	 * A large folio can legitimately reach zswap_load() with its whole
++	 * range on the backing device, so scan the range rather than rejecting
++	 * it outright. The caller has pinned every slot, so zswap cannot start
++	 * a store or a writeback into the range while we look.
+ 	 */
+-	if (WARN_ON_ONCE(folio_test_large(folio))) {
+-		folio_unlock(folio);
+-		return -EINVAL;
++	if (folio_test_large(folio)) {
++		if (WARN_ON_ONCE(zswap_is_present(swp,
++						  folio_nr_pages(folio)))) {
++			folio_unlock(folio);
++			return -EIO;
++		}
++		return -ENOENT;
+ 	}
+ 
+ 	entry = xa_load(tree, offset);

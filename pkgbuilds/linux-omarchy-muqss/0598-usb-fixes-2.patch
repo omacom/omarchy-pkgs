@@ -1,0 +1,2329 @@
+diff --git a/drivers/usb/class/cdc-acm.c b/drivers/usb/class/cdc-acm.c
+--- a/drivers/usb/class/cdc-acm.c
++++ b/drivers/usb/class/cdc-acm.c
+@@ -2049,6 +2049,18 @@ static const struct usb_device_id acm_ids[] = {
+ 	{ USB_DEVICE(0x1bc7, 0x0023), /* Telit 3G ACM + ECM composition */
+ 	.driver_info = SEND_ZERO_PACKET,
+ 	},
++	{ USB_DEVICE_INTERFACE_NUMBER(0x1bc7, 0x7020, 4), /* Telit LE910Q1 (RNDIS) diag port */
++	.driver_info = QUIRK_CONTROL_LINE_STATE,
++	},
++	{ USB_DEVICE_INTERFACE_NUMBER(0x1bc7, 0x7021, 4), /* Telit LE910Q1 (ECM) diag port */
++	.driver_info = QUIRK_CONTROL_LINE_STATE,
++	},
++	{ USB_DEVICE_INTERFACE_NUMBER(0x1bc7, 0x7028, 4), /* Telit LE310Q1 (RNDIS) diag port */
++	.driver_info = QUIRK_CONTROL_LINE_STATE,
++	},
++	{ USB_DEVICE_INTERFACE_NUMBER(0x1bc7, 0x7029, 4), /* Telit LE310Q1 (ECM) diag port */
++	.driver_info = QUIRK_CONTROL_LINE_STATE,
++	},
+ 
+ 	/* Exclude Goodix Fingerprint Reader */
+ 	{ USB_DEVICE(0x27c6, 0x5395),
+diff --git a/drivers/usb/core/quirks.c b/drivers/usb/core/quirks.c
+--- a/drivers/usb/core/quirks.c
++++ b/drivers/usb/core/quirks.c
+@@ -423,7 +423,8 @@ static const struct usb_device_id usb_quirk_list[] = {
+ 			USB_QUIRK_CONFIG_INTF_STRINGS },
+ 
+ 	/* Kingston DataTraveler 3.0 */
+-	{ USB_DEVICE(0x0951, 0x1666), .driver_info = USB_QUIRK_NO_LPM },
++	{ USB_DEVICE(0x0951, 0x1666), .driver_info = USB_QUIRK_NO_LPM |
++			USB_QUIRK_DELAY_INIT },
+ 
+ 	/* TOSHIBA TransMemory-Mx */
+ 	{ USB_DEVICE(0x0930, 0x1408), .driver_info = USB_QUIRK_NO_LPM },
+diff --git a/drivers/usb/dwc2/core.h b/drivers/usb/dwc2/core.h
+--- a/drivers/usb/dwc2/core.h
++++ b/drivers/usb/dwc2/core.h
+@@ -1108,6 +1108,7 @@ struct dwc2_hsotg {
+ 
+ 	/* DWC OTG HW Release versions */
+ #define DWC2_CORE_REV_4_30a	0x4f54430a
++#define DWC2_CORE_REV_2_70a	0x4f54270a
+ #define DWC2_CORE_REV_2_71a	0x4f54271a
+ #define DWC2_CORE_REV_2_72a     0x4f54272a
+ #define DWC2_CORE_REV_2_80a	0x4f54280a
+diff --git a/drivers/usb/dwc2/gadget.c b/drivers/usb/dwc2/gadget.c
+--- a/drivers/usb/dwc2/gadget.c
++++ b/drivers/usb/dwc2/gadget.c
+@@ -1582,7 +1582,7 @@ static struct dwc2_hsotg_ep *ep_from_windex(struct dwc2_hsotg *hsotg,
+ 	if (windex >= 0x100)
+ 		return NULL;
+ 
+-	if (idx > hsotg->num_of_eps)
++	if (idx >= hsotg->num_of_eps)
+ 		return NULL;
+ 
+ 	return index_to_ep(hsotg, idx, dir);
+@@ -3486,8 +3486,6 @@ void dwc2_hsotg_core_init_disconnected(struct dwc2_hsotg *hsotg,
+ 
+ 	dwc2_phy_init(hsotg, true);
+ 
+-	dwc2_hsotg_init_fifo(hsotg);
+-
+ 	if (!is_usb_reset) {
+ 		dwc2_set_bit(hsotg, DCTL, DCTL_SFTDISCON);
+ 		if (hsotg->params.eusb2_disc)
+@@ -3513,8 +3511,25 @@ void dwc2_hsotg_core_init_disconnected(struct dwc2_hsotg *hsotg,
+ 	if (hsotg->params.ipg_isoc_en)
+ 		dcfg |= DCFG_IPG_ISOC_SUPPORDED;
+ 
++	/*
++	 * WA for Device Flushes Ongoing ISOC IN Packet at End-of-Periodic-Frame Boundary.
++	 * Once passed the end of periodic frame, and the controller is transmitting an
++	 * ISOC IN packet, the device flushes the transmit FIFO. Tune periodic frame
++	 * interval to 95% instead of 80% to avoid it.
++	 */
++	if (using_desc_dma(hsotg) &&
++	    ((hsotg->hw_params.snpsid >= DWC2_CORE_REV_2_70a &&
++	      hsotg->hw_params.snpsid <= DWC2_CORE_REV_4_00a) ||
++	     hsotg->hw_params.snpsid == DWC2_FS_IOT_REV_1_00a ||
++	     hsotg->hw_params.snpsid == DWC2_HS_IOT_REV_1_00a)) {
++		dcfg &= ~DCFG_PERFRINT_MASK;
++		dcfg |= DCFG_PERFRINT(DCFG_PERFRINT_LIMIT);
++	}
++
+ 	dwc2_writel(hsotg, dcfg,  DCFG);
+ 
++	dwc2_hsotg_init_fifo(hsotg);
++
+ 	/* Clear any pending OTG interrupts */
+ 	dwc2_writel(hsotg, 0xffffffff, GOTGINT);
+ 
+diff --git a/drivers/usb/dwc2/hcd.c b/drivers/usb/dwc2/hcd.c
+--- a/drivers/usb/dwc2/hcd.c
++++ b/drivers/usb/dwc2/hcd.c
+@@ -1993,6 +1993,21 @@ static int dwc2_hcd_endpoint_disable(struct dwc2_hsotg *hsotg,
+ 		}
+ 	}
+ 
++	/*
++	 * The hub driver still has a pointer to the endpoint. Wait until it
++	 * has called _dwc2_hcd_clear_tt_buffer_complete().
++	 */
++	while (qh->tt_buffer_dirty) {
++		spin_unlock_irqrestore(&hsotg->lock, flags);
++		msleep(20);
++		spin_lock_irqsave(&hsotg->lock, flags);
++		qh = ep->hcpriv;
++		if (!qh) {
++			rc = -EINVAL;
++			goto err;
++		}
++	}
++
+ 	dwc2_hcd_qh_unlink(hsotg, qh);
+ 
+ 	/* Free each QTD in the QH's QTD list */
+diff --git a/drivers/usb/dwc3/core.c b/drivers/usb/dwc3/core.c
+--- a/drivers/usb/dwc3/core.c
++++ b/drivers/usb/dwc3/core.c
+@@ -2373,6 +2373,7 @@ int dwc3_core_probe(const struct dwc3_probe_data *data)
+ 	}
+ 
+ 	mutex_init(&dwc->mutex);
++	mutex_init(&dwc->connect_mutex);
+ 
+ 	pm_runtime_get_noresume(dev);
+ 	pm_runtime_set_active(dev);
+diff --git a/drivers/usb/dwc3/gadget.c b/drivers/usb/dwc3/gadget.c
+--- a/drivers/usb/dwc3/gadget.c
++++ b/drivers/usb/dwc3/gadget.c
+@@ -4929,7 +4929,6 @@ int dwc3_gadget_init(struct dwc3 *dwc)
+ 
+ 	init_completion(&dwc->ep0_in_setup);
+ 	INIT_WORK(&dwc->err_recovery_work, dwc3_err_recovery_work);
+-	mutex_init(&dwc->connect_mutex);
+ 	dwc->gadget = kzalloc_obj(struct usb_gadget);
+ 	if (!dwc->gadget) {
+ 		ret = -ENOMEM;
+@@ -5027,7 +5026,6 @@ void dwc3_gadget_exit(struct dwc3 *dwc)
+ 		return;
+ 
+ 	cancel_work_sync(&dwc->err_recovery_work);
+-	mutex_destroy(&dwc->connect_mutex);
+ 	dwc3_enable_susphy(dwc, true);
+ 	usb_del_gadget(dwc->gadget);
+ 	dwc3_gadget_free_endpoints(dwc);
+diff --git a/drivers/usb/dwc3/host.c b/drivers/usb/dwc3/host.c
+--- a/drivers/usb/dwc3/host.c
++++ b/drivers/usb/dwc3/host.c
+@@ -130,7 +130,7 @@ out:
+ 
+ int dwc3_host_init(struct dwc3 *dwc)
+ {
+-	struct property_entry	props[6];
++	struct property_entry	props[7];
+ 	struct platform_device	*xhci;
+ 	int			ret, irq;
+ 	int			prop_idx = 0;
+@@ -219,12 +219,16 @@ int dwc3_host_init(struct dwc3 *dwc)
+ 	return 0;
+ err:
+ 	platform_device_put(xhci);
++	dwc->xhci = NULL;
+ 	return ret;
+ }
+ EXPORT_SYMBOL_GPL(dwc3_host_init);
+ 
+ void dwc3_host_exit(struct dwc3 *dwc)
+ {
++	if (!dwc->xhci)
++		return;
++
+ 	if (dwc->sys_wakeup)
+ 		device_init_wakeup(&dwc->xhci->dev, false);
+ 
+diff --git a/drivers/usb/gadget/composite.c b/drivers/usb/gadget/composite.c
+--- a/drivers/usb/gadget/composite.c
++++ b/drivers/usb/gadget/composite.c
+@@ -1930,7 +1930,7 @@ composite_setup(struct usb_gadget *gadget, const struct usb_ctrlrequest *ctrl)
+ 			break;
+ 
+ 		spin_lock(&cdev->lock);
+-		value = f->set_alt(f, w_index, w_value);
++		value = f->set_alt(f, intf, w_value);
+ 		if (value == USB_GADGET_DELAYED_STATUS) {
+ 			DBG(cdev,
+ 			 "%s: interface %d (%s) requested delayed status\n",
+@@ -1950,7 +1950,7 @@ composite_setup(struct usb_gadget *gadget, const struct usb_ctrlrequest *ctrl)
+ 		if (!f)
+ 			break;
+ 		/* lots of interfaces only need altsetting zero... */
+-		value = f->get_alt ? f->get_alt(f, w_index) : 0;
++		value = f->get_alt ? f->get_alt(f, intf) : 0;
+ 		if (value < 0)
+ 			break;
+ 		*((u8 *)req->buf) = value;
+diff --git a/drivers/usb/gadget/configfs.c b/drivers/usb/gadget/configfs.c
+--- a/drivers/usb/gadget/configfs.c
++++ b/drivers/usb/gadget/configfs.c
+@@ -1351,9 +1351,10 @@ static ssize_t ext_prop_data_store(struct config_item *item,
+ 
+ 	if (page[len - 1] == '\n' || page[len - 1] == '\0')
+ 		--len;
+-	new_data = kmemdup(page, len, GFP_KERNEL);
++	new_data = kzalloc(len + 1, GFP_KERNEL);
+ 	if (!new_data)
+ 		return -ENOMEM;
++	memcpy(new_data, page, len);
+ 
+ 	if (desc->opts_mutex)
+ 		mutex_lock(desc->opts_mutex);
+diff --git a/drivers/usb/gadget/function/f_ecm.c b/drivers/usb/gadget/function/f_ecm.c
+--- a/drivers/usb/gadget/function/f_ecm.c
++++ b/drivers/usb/gadget/function/f_ecm.c
+@@ -581,14 +581,6 @@ static int ecm_set_alt(struct usb_function *f, unsigned intf, unsigned alt)
+ 			if (IS_ERR(net))
+ 				return PTR_ERR(net);
+ 		}
+-
+-		/* NOTE this can be a minor disagreement with the ECM spec,
+-		 * which says speed notifications will "always" follow
+-		 * connection notifications.  But we allow one connect to
+-		 * follow another (if the first is in flight), and instead
+-		 * just guarantee that a speed notification is always sent.
+-		 */
+-		ecm_notify(ecm);
+ 	} else
+ 		goto fail;
+ 
+diff --git a/drivers/usb/gadget/function/f_fs.c b/drivers/usb/gadget/function/f_fs.c
+--- a/drivers/usb/gadget/function/f_fs.c
++++ b/drivers/usb/gadget/function/f_fs.c
+@@ -246,6 +246,7 @@ struct ffs_buffer {
+ struct ffs_io_data {
+ 	bool aio;
+ 	bool read;
++	bool aio_active;
+ 
+ 	struct kiocb *kiocb;
+ 	struct iov_iter data;
+@@ -884,9 +885,11 @@ static void ffs_user_copy_worker(struct work_struct *work)
+ 		} else {
+ 			ret = -EFAULT;
+ 		}
+-		mmdrop(io_data->mm);
+ 	}
++	mmdrop(io_data->mm);
+ 
++	/* Make sure kiocb_set_cancel_fn() was already called. */
++	smp_cond_load_acquire(&io_data->aio_active, VAL == true);
+ 	io_data->kiocb->ki_complete(io_data->kiocb, ret);
+ 
+ 	if (io_data->ffs->ffs_eventfd && !kiocb_has_eventfd)
+@@ -1014,8 +1017,12 @@ static struct ffs_ep *ffs_epfile_wait_ep(struct ffs_epfile *epfile, struct file
+ 	return ep;
+ }
+ 
+-static ssize_t ffs_epfile_io(struct file *file, struct ffs_io_data *io_data)
++static int ffs_aio_cancel(struct kiocb *kiocb);
++
++static ssize_t ffs_epfile_io(struct ffs_io_data *io_data)
+ {
++	struct kiocb *kiocb = io_data->kiocb;
++	struct file *file = kiocb->ki_filp;
+ 	struct ffs_epfile *epfile = file->private_data;
+ 	struct usb_request *req;
+ 	struct ffs_ep *ep;
+@@ -1104,11 +1111,17 @@ static ssize_t ffs_epfile_io(struct file *file, struct ffs_io_data *io_data)
+ 	if (epfile->ep != ep) {
+ 		/* In the meantime, endpoint got disabled or changed. */
+ 		ret = -ESHUTDOWN;
+-	} else if (halt) {
++		goto error_lock;
++	}
++
++	if (halt) {
+ 		ret = usb_ep_set_halt(ep->ep);
+ 		if (!ret)
+ 			ret = -EBADMSG;
+-	} else if (data_len == -EINVAL) {
++		goto error_lock;
++	}
++
++	if (data_len == -EINVAL) {
+ 		/*
+ 		 * Sanity Check: even though data_len can't be used
+ 		 * uninitialized at the time I write this comment, some
+@@ -1122,7 +1135,10 @@ static ssize_t ffs_epfile_io(struct file *file, struct ffs_io_data *io_data)
+ 		 */
+ 		WARN(1, "%s: data_len == -EINVAL\n", __func__);
+ 		ret = -EINVAL;
+-	} else if (!io_data->aio) {
++		goto error_lock;
++	}
++
++	if (!io_data->aio) {
+ 		bool interrupted = false;
+ 
+ 		req = ep->req;
+@@ -1176,43 +1192,51 @@ static ssize_t ffs_epfile_io(struct file *file, struct ffs_io_data *io_data)
+ 		else
+ 			ret = io_data->status;
+ 		goto error_mutex;
+-	} else if (!(req = usb_ep_alloc_request(ep->ep, GFP_ATOMIC))) {
++	}
++
++	/* It's an AIO request */
++	req = usb_ep_alloc_request(ep->ep, GFP_ATOMIC);
++	if (!req) {
+ 		ret = -ENOMEM;
+-	} else {
+-		if (io_data->use_sg) {
+-			req->buf = NULL;
+-			req->sg	= io_data->sgt.sgl;
+-			req->num_sgs = io_data->sgt.nents;
+-		} else {
+-			req->buf = data;
+-			req->num_sgs = 0;
+-		}
++		goto error_lock;
++	}
+ 
+-		req->zero = !io_data->read ? epfile->zlp_enabled : 0;
+-		req->length = data_len;
++	if (io_data->use_sg) {
++		req->buf = NULL;
++		req->sg	= io_data->sgt.sgl;
++		req->num_sgs = io_data->sgt.nents;
++	} else {
++		req->buf = data;
++		req->num_sgs = 0;
++	}
+ 
+-		io_data->buf = data;
+-		io_data->ep = ep->ep;
+-		io_data->req = req;
+-		io_data->ffs = epfile->ffs;
++	req->zero = !io_data->read ? epfile->zlp_enabled : 0;
++	req->length = data_len;
+ 
+-		req->context  = io_data;
+-		req->complete = ffs_epfile_async_io_complete;
++	io_data->buf = data;
++	io_data->ep = ep->ep;
++	io_data->req = req;
++	io_data->ffs = epfile->ffs;
+ 
+-		ret = usb_ep_queue(ep->ep, req, GFP_ATOMIC);
+-		if (ret) {
+-			io_data->req = NULL;
+-			usb_ep_free_request(ep->ep, req);
+-			goto error_lock;
+-		}
++	req->context = io_data;
++	req->complete = ffs_epfile_async_io_complete;
+ 
+-		ret = -EIOCBQUEUED;
+-		/*
+-		 * Do not kfree the buffer in this function.  It will be freed
+-		 * by ffs_user_copy_worker.
+-		 */
+-		data = NULL;
++	ret = usb_ep_queue(ep->ep, req, GFP_ATOMIC);
++	if (ret) {
++		io_data->req = NULL;
++		usb_ep_free_request(ep->ep, req);
++		goto error_lock;
+ 	}
++	kiocb->private = io_data;
++	kiocb_set_cancel_fn(kiocb, ffs_aio_cancel);
++	/*
++	 * prevent ffs_user_copy_worker() from calling
++	 *    io_data->kiocb->ki_complete()
++	 * before kiocb_set_cancel_fn() was called.
++	 */
++	smp_store_release(&io_data->aio_active, true);
++
++	ret = -EIOCBQUEUED;
+ 
+ error_lock:
+ 	spin_unlock_irq(&epfile->ffs->eps_lock);
+@@ -1285,21 +1309,15 @@ static ssize_t ffs_epfile_write_iter(struct kiocb *kiocb, struct iov_iter *from)
+ 	p->data = *from;
+ 	p->mm = current->mm;
+ 
+-	kiocb->private = p;
+-
+-	if (p->aio) {
++	if (p->aio)
+ 		mmgrab(p->mm);
+-		kiocb_set_cancel_fn(kiocb, ffs_aio_cancel);
+-	}
+ 
+-	res = ffs_epfile_io(kiocb->ki_filp, p);
++	res = ffs_epfile_io(p);
+ 	if (res == -EIOCBQUEUED)
+ 		return res;
+ 	if (p->aio) {
+-		kiocb->ki_complete(kiocb, res);
+ 		mmdrop(p->mm);
+ 		kfree(p);
+-		return -EIOCBQUEUED;
+ 	} else {
+ 		*from = p->data;
+ 	}
+@@ -1335,23 +1353,17 @@ static ssize_t ffs_epfile_read_iter(struct kiocb *kiocb, struct iov_iter *to)
+ 	}
+ 	p->mm = current->mm;
+ 
+-	kiocb->private = p;
+-
+-	if (p->aio) {
++	if (p->aio)
+ 		mmgrab(p->mm);
+-		kiocb_set_cancel_fn(kiocb, ffs_aio_cancel);
+-	}
+ 
+-	res = ffs_epfile_io(kiocb->ki_filp, p);
++	res = ffs_epfile_io(p);
+ 	if (res == -EIOCBQUEUED)
+ 		return res;
+ 
+ 	if (p->aio) {
+-		kiocb->ki_complete(kiocb, res);
+ 		mmdrop(p->mm);
+ 		kfree(p->to_free);
+ 		kfree(p);
+-		return -EIOCBQUEUED;
+ 	} else {
+ 		*to = p->data;
+ 	}
+@@ -1447,13 +1459,12 @@ static void ffs_dmabuf_signal_done(struct ffs_dma_fence *dma_fence, int ret)
+ 	struct dma_fence *fence = &dma_fence->base;
+ 	bool cookie = dma_fence_begin_signalling();
+ 
+-	dma_fence_get(fence);
+ 	fence->error = ret;
+ 	dma_fence_signal(fence);
+ 	dma_fence_end_signalling(cookie);
+ 
+ 	/*
+-	 * The fence will be unref'd in ffs_dmabuf_cleanup.
++	 * The reference of the request will be dropped in ffs_dmabuf_cleanup.
+ 	 * It can't be done here, as the unref functions might try to lock
+ 	 * the resv object, which would deadlock.
+ 	 */
+@@ -1737,8 +1748,13 @@ static int ffs_dmabuf_transfer(struct file *file,
+ 
+ 	resv_dir = epfile->in ? DMA_RESV_USAGE_READ : DMA_RESV_USAGE_WRITE;
+ 
++	/*
++	 * The reservation object takes a reference of its own, and drops it as
++	 * soon as a later fence of this attachment takes the place of this
++	 * one. The initial reference stays with the request, which points to
++	 * the fence until ffs_dmabuf_cleanup() has run.
++	 */
+ 	dma_resv_add_fence(dmabuf->resv, &fence->base, resv_dir);
+-	dma_fence_put(&fence->base);
+ 	dma_resv_unlock(dmabuf->resv);
+ 
+ 	/* Now that the dma_fence is in place, queue the transfer. */
+@@ -2462,7 +2478,7 @@ static int ffs_epfiles_create(struct ffs_data *ffs)
+ 			mutex_init(&comp->mutex);
+ 			mutex_init(&comp->dmabufs_mutex);
+ 			INIT_LIST_HEAD(&comp->dmabufs);
+-			snprintf(comp->name, sizeof(comp->name), "%s_rw",
++			snprintf(comp->name, sizeof(comp->name), "%.4s_rw",
+ 				 epfiles[i].name);
+ 			err = ffs_sb_create_file(ffs->sb, comp->name,
+ 						 comp, &ffs_epfile_operations);
+diff --git a/drivers/usb/gadget/function/f_hid.c b/drivers/usb/gadget/function/f_hid.c
+--- a/drivers/usb/gadget/function/f_hid.c
++++ b/drivers/usb/gadget/function/f_hid.c
+@@ -96,6 +96,9 @@ struct f_hidg {
+ 	struct usb_request		*get_req;
+ 	void				*get_req_buf;
+ 	bool				get_report_returned;
++	/* Cancel pending work and distinguish requests across reconfiguration. */
++	bool				get_report_cancelled;
++	unsigned int			get_report_req_tag;
+ 	int				get_report_req_report_id;
+ 	int				get_report_req_report_length;
+ 	spinlock_t			get_report_spinlock;
+@@ -569,10 +572,16 @@ static void get_report_workqueue_handler(struct work_struct *work)
+ 	struct usb_request		*req;
+ 	struct report_entry *ptr;
+ 	unsigned long	flags;
++	unsigned int	req_tag;
+ 
+ 	int status = 0;
+ 
+ 	spin_lock_irqsave(&hidg->get_report_spinlock, flags);
++	if (hidg->get_report_cancelled) {
++		spin_unlock_irqrestore(&hidg->get_report_spinlock, flags);
++		return;
++	}
++	req_tag = hidg->get_report_req_tag;
+ 	req = hidg->get_req;
+ 	if (!req) {
+ 		spin_unlock_irqrestore(&hidg->get_report_spinlock, flags);
+@@ -605,6 +614,11 @@ static void get_report_workqueue_handler(struct work_struct *work)
+ 		status = wait_event_interruptible_timeout(hidg->get_queue, !GET_REPORT_COND,
+ 					msecs_to_jiffies(GET_REPORT_TIMEOUT_MS));
+ 		spin_lock_irqsave(&hidg->get_report_spinlock, flags);
++		if (hidg->get_report_cancelled ||
++		    req_tag != hidg->get_report_req_tag) {
++			spin_unlock_irqrestore(&hidg->get_report_spinlock, flags);
++			return;
++		}
+ 		req = hidg->get_req;
+ 		if (!req) {
+ 			spin_unlock_irqrestore(&hidg->get_report_spinlock, flags);
+@@ -674,13 +688,7 @@ static int f_hidg_get_report(struct file *file, struct usb_hidg_report __user *b
+ 
+ 	if (ptr) {
+ 		/* Report already exists in list - update it */
+-		if (copy_from_user(&ptr->report_data, buffer,
+-				sizeof(struct usb_hidg_report))) {
+-			spin_unlock_irqrestore(&hidg->get_report_spinlock, flags);
+-			ERROR(cdev, "copy_from_user error\n");
+-			kfree(entry);
+-			return -EINVAL;
+-		}
++		ptr->report_data = entry->report_data;
+ 		kfree(entry);
+ 	} else {
+ 		/* Report does not exist in list - add it */
+@@ -870,6 +878,8 @@ static int hidg_setup(struct usb_function *f,
+ 		 * GET_REPORT the request was actually for.
+ 		 */
+ 		spin_lock_irqsave(&hidg->get_report_spinlock, flags);
++		hidg->get_report_cancelled = false;
++		hidg->get_report_req_tag++;
+ 		hidg->get_report_req_report_id = value & 0xff;
+ 		hidg->get_report_req_report_length = length;
+ 		spin_unlock_irqrestore(&hidg->get_report_spinlock, flags);
+@@ -1003,12 +1013,11 @@ static void hidg_disable(struct usb_function *f)
+ 	}
+ 
+ 	spin_lock_irqsave(&hidg->get_report_spinlock, flags);
+-	if (!hidg->get_report_returned) {
+-		usb_ep_free_request(f->config->cdev->gadget->ep0, hidg->get_req);
+-		hidg->get_req = NULL;
+-		hidg->get_report_returned = true;
+-	}
++	hidg->get_report_cancelled = true;
++	hidg->get_report_req_tag++;
++	hidg->get_report_returned = true;
+ 	spin_unlock_irqrestore(&hidg->get_report_spinlock, flags);
++	wake_up(&hidg->get_queue);
+ 
+ 	spin_lock_irqsave(&hidg->read_spinlock, flags);
+ 	hidg->disabled = true;
+@@ -1605,6 +1614,7 @@ static void hidg_unbind(struct usb_configuration *c, struct usb_function *f)
+ 
+ 	cdev_device_del(hidg->cdev, &hidg->dev);
+ 	destroy_workqueue(hidg->workqueue);
++	usb_ep_free_request(c->cdev->gadget->ep0, hidg->get_req);
+ 	usb_free_all_descriptors(f);
+ }
+ 
+diff --git a/drivers/usb/gadget/function/f_midi2.c b/drivers/usb/gadget/function/f_midi2.c
+--- a/drivers/usb/gadget/function/f_midi2.c
++++ b/drivers/usb/gadget/function/f_midi2.c
+@@ -171,6 +171,31 @@ static const char *ump_fb_name(const struct f_midi2_block_info *info)
+ 	return info->name ? info->name : "MIDI 2.0 Gadget I/O";
+ }
+ 
++static int f_midi2_copy_string(const char **dst, const char *src)
++{
++	*dst = NULL;
++	if (!src)
++		return 0;
++
++	*dst = kstrdup(src, GFP_KERNEL);
++	return *dst ? 0 : -ENOMEM;
++}
++
++static void f_midi2_free_strings(struct f_midi2 *midi2)
++{
++	int i, blk;
++
++	kfree(midi2->info.iface_name);
++	for (i = 0; i < midi2->num_eps; i++) {
++		struct f_midi2_ep *ep = &midi2->midi2_eps[i];
++
++		kfree(ep->info.ep_name);
++		kfree(ep->info.product_id);
++		for (blk = 0; blk < ep->num_blks; blk++)
++			kfree(ep->blks[blk].info.name);
++	}
++}
++
+ /*
+  * USB Descriptor Definitions
+  */
+@@ -2701,6 +2726,7 @@ static void do_f_midi2_free(struct f_midi2 *midi2, struct f_midi2_opts *opts)
+ 	--opts->refcnt;
+ 	mutex_unlock(&opts->lock);
+ 	kfree(midi2->string_defs);
++	f_midi2_free_strings(midi2);
+ 	kfree(midi2);
+ }
+ 
+@@ -2811,7 +2837,7 @@ static struct usb_function *f_midi2_alloc(struct usb_function_instance *fi)
+ 	struct f_midi2_opts *opts;
+ 	struct f_midi2_ep *ep;
+ 	struct f_midi2_block *bp;
+-	int i, num_eps, blk;
++	int i, num_eps, blk, ret;
+ 
+ 	midi2 = kzalloc_obj(*midi2);
+ 	if (!midi2)
+@@ -2826,7 +2852,6 @@ static struct usb_function *f_midi2_alloc(struct usb_function_instance *fi)
+ 		return ERR_PTR(num_eps);
+ 	}
+ 	++opts->refcnt;
+-	mutex_unlock(&opts->lock);
+ 
+ 	spin_lock_init(&midi2->queue_lock);
+ 
+@@ -2841,19 +2866,38 @@ static struct usb_function *f_midi2_alloc(struct usb_function_instance *fi)
+ 
+ 	midi2->info = opts->info;
+ 	midi2->num_eps = num_eps;
++	ret = f_midi2_copy_string(&midi2->info.iface_name,
++				  opts->info.iface_name);
++	if (ret)
++		goto err_unlock;
+ 
+ 	for (i = 0; i < num_eps; i++) {
+ 		ep = &midi2->midi2_eps[i];
+ 		ep->info = opts->eps[i]->info;
++		ep->info.ep_name = NULL;
++		ep->info.product_id = NULL;
++		ret = f_midi2_copy_string(&ep->info.ep_name,
++					  opts->eps[i]->info.ep_name);
++		if (ret)
++			goto err_unlock;
++		ret = f_midi2_copy_string(&ep->info.product_id,
++					  opts->eps[i]->info.product_id);
++		if (ret)
++			goto err_unlock;
+ 		ep->card = midi2;
+ 		for (blk = 0; blk < SNDRV_UMP_MAX_BLOCKS &&
+ 			     opts->eps[i]->blks[blk]; blk++) {
+ 			bp = &ep->blks[blk];
+ 			ep->num_blks++;
+ 			bp->info = opts->eps[i]->blks[blk]->info;
++			ret = f_midi2_copy_string(&bp->info.name,
++						  opts->eps[i]->blks[blk]->info.name);
++			if (ret)
++				goto err_unlock;
+ 			bp->gtb_id = ++midi2->total_blocks;
+ 		}
+ 	}
++	mutex_unlock(&opts->lock);
+ 
+ 	midi2->string_defs = kzalloc_objs(*midi2->string_defs,
+ 					  midi2->total_blocks + 1);
+@@ -2862,8 +2906,8 @@ static struct usb_function *f_midi2_alloc(struct usb_function_instance *fi)
+ 		return ERR_PTR(-ENOMEM);
+ 	}
+ 
+-	if (opts->info.iface_name && *opts->info.iface_name)
+-		midi2->string_defs[STR_IFACE].s = opts->info.iface_name;
++	if (midi2->info.iface_name && *midi2->info.iface_name)
++		midi2->string_defs[STR_IFACE].s = midi2->info.iface_name;
+ 	else
+ 		midi2->string_defs[STR_IFACE].s = ump_ep_name(&midi2->midi2_eps[0]);
+ 
+@@ -2885,6 +2929,11 @@ static struct usb_function *f_midi2_alloc(struct usb_function_instance *fi)
+ 	}
+ 
+ 	return &midi2->func;
++
++err_unlock:
++	mutex_unlock(&opts->lock);
++	do_f_midi2_free(midi2, opts);
++	return ERR_PTR(ret);
+ }
+ 
+ DECLARE_USB_FUNCTION_INIT(midi2, f_midi2_alloc_inst, f_midi2_alloc);
+diff --git a/drivers/usb/gadget/function/f_ncm.c b/drivers/usb/gadget/function/f_ncm.c
+--- a/drivers/usb/gadget/function/f_ncm.c
++++ b/drivers/usb/gadget/function/f_ncm.c
+@@ -921,10 +921,6 @@ static int ncm_set_alt(struct usb_function *f, unsigned intf, unsigned alt)
+ 				return PTR_ERR(net);
+ 			ncm->netdev = net;
+ 		}
+-
+-		spin_lock(&ncm->lock);
+-		ncm_notify(ncm);
+-		spin_unlock(&ncm->lock);
+ 	} else
+ 		goto fail;
+ 
+@@ -1132,10 +1128,14 @@ err:
+ 
+ 	if (skb)
+ 		dev_kfree_skb_any(skb);
+-	if (ncm->skb_tx_data)
++	if (ncm->skb_tx_data) {
+ 		dev_kfree_skb_any(ncm->skb_tx_data);
+-	if (ncm->skb_tx_ndp)
++		ncm->skb_tx_data = NULL;
++	}
++	if (ncm->skb_tx_ndp) {
+ 		dev_kfree_skb_any(ncm->skb_tx_ndp);
++		ncm->skb_tx_ndp = NULL;
++	}
+ 
+ 	return NULL;
+ }
+@@ -1180,6 +1180,7 @@ static int ncm_unwrap_ntb(struct gether *port,
+ 	unsigned	dg_len, dg_len2;
+ 	unsigned	ndp_len;
+ 	unsigned	block_len;
++	unsigned int	ndp_count, next_ndp_index;
+ 	struct sk_buff	*skb2;
+ 	int		ret = -EINVAL;
+ 	unsigned	ntb_max = le32_to_cpu(ntb_parameters.dwNtbOutMaxSize);
+@@ -1229,6 +1230,30 @@ parse_ntb:
+ 	}
+ 
+ 	ndp_index = get_ncm(&tmp, opts->ndp_index);
++	next_ndp_index = ndp_index;
++	ndp_count = 0;
++
++	/* Validate the NDP chain before allocating datagram skbs. */
++	while (next_ndp_index) {
++		if (next_ndp_index % 4 ||
++		    next_ndp_index < opts->nth_size ||
++		    next_ndp_index > block_len - opts->ndp_size) {
++			INFO(port->func.config->cdev, "Bad index: %#X\n",
++			     next_ndp_index);
++			goto err;
++		}
++
++		/* More aligned offsets than fit in the NTB imply a cycle. */
++		if (++ndp_count > block_len / 4) {
++			INFO(port->func.config->cdev, "NDP chain cycle\n");
++			goto err;
++		}
++
++		tmp = (__le16 *)(ntb_ptr + next_ndp_index);
++		tmp += 3; /* skip the signature and length */
++		tmp += opts->reserved1;
++		next_ndp_index = get_ncm(&tmp, opts->next_ndp_index);
++	}
+ 
+ 	/* Run through all the NDP's in the NTB */
+ 	do {
+@@ -1746,6 +1771,7 @@ static void ncm_unbind(struct usb_configuration *c, struct usb_function *f)
+ 	hrtimer_cancel(&ncm->task_timer);
+ 
+ 	kfree(f->os_desc_table);
++	f->os_desc_table = NULL;
+ 	f->os_desc_n = 0;
+ 
+ 	ncm_string_defs[0].id = 0;
+diff --git a/drivers/usb/gadget/function/f_phonet.c b/drivers/usb/gadget/function/f_phonet.c
+--- a/drivers/usb/gadget/function/f_phonet.c
++++ b/drivers/usb/gadget/function/f_phonet.c
+@@ -23,7 +23,6 @@
+ #include <linux/usb/composite.h>
+ 
+ #include "u_phonet.h"
+-#include "u_ether.h"
+ 
+ #define PN_MEDIA_USB	0x1B
+ #define MAXPACKET	512
+@@ -600,7 +599,9 @@ static const struct configfs_item_operations phonet_item_ops = {
+ 
+ static ssize_t f_phonet_ifname_show(struct config_item *item, char *page)
+ {
+-	return gether_get_ifname(to_f_phonet_opts(item)->net, page, PAGE_SIZE);
++	struct net_device *net = to_f_phonet_opts(item)->net;
++
++	return sysfs_emit(page, "%s\n", netdev_name(net));
+ }
+ 
+ CONFIGFS_ATTR_RO(f_phonet_, ifname);
+diff --git a/drivers/usb/gadget/function/f_printer.c b/drivers/usb/gadget/function/f_printer.c
+--- a/drivers/usb/gadget/function/f_printer.c
++++ b/drivers/usb/gadget/function/f_printer.c
+@@ -736,7 +736,7 @@ printer_fsync(struct file *fd, loff_t start, loff_t end, int datasync)
+ 		return -ENODEV;
+ 	}
+ 
+-	tx_list_empty = (likely(list_empty(&dev->tx_reqs)));
++	tx_list_empty = (likely(list_empty(&dev->tx_reqs_active)));
+ 	spin_unlock_irqrestore(&dev->lock, flags);
+ 
+ 	if (!tx_list_empty) {
+@@ -940,8 +940,8 @@ static void printer_soft_reset(struct printer_dev *dev)
+ 	}
+ 
+ 	while (likely(!(list_empty(&dev->rx_reqs_active)))) {
+-		req = container_of(dev->rx_buffers.next, struct usb_request,
+-				list);
++		req = list_first_entry(&dev->rx_reqs_active,
++				       struct usb_request, list);
+ 		list_del_init(&req->list);
+ 		list_add(&req->list, &dev->rx_reqs);
+ 	}
+@@ -1034,7 +1034,8 @@ static int printer_func_setup(struct usb_function *f,
+ 				value = 0;
+ 				break;
+ 			}
+-			value = strlen(*dev->pnp_string);
++			value = min_t(int, strlen(*dev->pnp_string),
++				      USB_COMP_EP0_BUFSIZ - 2);
+ 			buf[0] = (value >> 8) & 0xFF;
+ 			buf[1] = value & 0xFF;
+ 			memcpy(buf + 2, *dev->pnp_string, value);
+@@ -1269,6 +1270,11 @@ static ssize_t f_printer_opts_pnp_string_store(struct config_item *item,
+ 
+ 	mutex_lock(&opts->lock);
+ 
++	if (opts->refcnt) {
++		result = -EBUSY;
++		goto unlock;
++	}
++
+ 	new_pnp = kstrndup(page, len, GFP_KERNEL);
+ 	if (!new_pnp) {
+ 		result = -ENOMEM;
+diff --git a/drivers/usb/gadget/function/f_tcm.c b/drivers/usb/gadget/function/f_tcm.c
+--- a/drivers/usb/gadget/function/f_tcm.c
++++ b/drivers/usb/gadget/function/f_tcm.c
+@@ -139,7 +139,7 @@ static void bot_send_bad_status(struct usbg_cmd *cmd)
+ 		req->complete = bot_err_compl;
+ 		req->context = cmd;
+ 		req->buf = fu->cmd[0].buf;
+-		usb_ep_queue(ep, req, GFP_KERNEL);
++		usb_ep_queue(ep, req, GFP_ATOMIC);
+ 	} else {
+ 		bot_enqueue_sense_code(fu, cmd);
+ 	}
+@@ -167,7 +167,7 @@ static int bot_send_status(struct usbg_cmd *cmd, bool moved_data)
+ 		csw->Status = US_BULK_STAT_OK;
+ 		fu->bot_status.req->context = cmd;
+ 
+-		ret = usb_ep_queue(fu->ep_in, fu->bot_status.req, GFP_KERNEL);
++		ret = usb_ep_queue(fu->ep_in, fu->bot_status.req, GFP_ATOMIC);
+ 		if (ret)
+ 			pr_err("%s(%d) ERR: %d\n", __func__, __LINE__, ret);
+ 	} else {
+@@ -1275,6 +1275,7 @@ skip:
+ 		struct uas_stream *stream = NULL;
+ 		struct hlist_node *tmp;
+ 		struct usbg_cmd *active_cmd = NULL;
++		struct usb_request *req;
+ 
+ 		se_sess = cmd->fu->tpg->tpg_nexus->tvn_se_sess;
+ 
+@@ -1318,6 +1319,12 @@ skip:
+ 			return;
+ 		}
+ 
++		/*
++		 * Take the request before the slot goes back to the pool; it
++		 * is queued on ep_cmd below.
++		 */
++		req = cmd->req;
++
+ 		/*
+ 		 * The command isn't submitted to the target core, so we're safe
+ 		 * to remove the bitmap index from the session tag pool.
+@@ -1333,6 +1340,8 @@ skip:
+ 		active_cmd->tmr_rsp = RC_OVERLAPPED_TAG;
+ 		usbg_aborted_task(&active_cmd->se_cmd);
+ 
++		usb_ep_queue(fu->ep_cmd, req, GFP_ATOMIC);
++
+ 		/* Send the response after the transfer is aborted. */
+ 		return;
+ 	}
+diff --git a/drivers/usb/gadget/function/f_uac2.c b/drivers/usb/gadget/function/f_uac2.c
+--- a/drivers/usb/gadget/function/f_uac2.c
++++ b/drivers/usb/gadget/function/f_uac2.c
+@@ -728,11 +728,11 @@ static int set_ep_max_packet_size_bint(struct device *dev, const struct f_uac2_o
+ 			bint = opts_bint;
+ 			max_size_bw = get_max_bw_for_bint(uac2_opts, bint, 8000, is_playback);
+ 		} else {
+-			/* checking bInterval from 4 to 1 whether the required bandwidth fits */
+-			for (bint = 4; bint > 0; --bint) {
++			/* select the largest bInterval that fits, or 1 if none fit */
++			for (bint = 4; ; --bint) {
+ 				max_size_bw = get_max_bw_for_bint(
+ 					uac2_opts, bint, 8000, is_playback);
+-				if (max_size_bw <= max_size_ep)
++				if (max_size_bw <= max_size_ep || bint == 1)
+ 					break;
+ 			}
+ 		}
+diff --git a/drivers/usb/gadget/function/u_audio.c b/drivers/usb/gadget/function/u_audio.c
+--- a/drivers/usb/gadget/function/u_audio.c
++++ b/drivers/usb/gadget/function/u_audio.c
+@@ -156,6 +156,7 @@ static void u_audio_iso_complete(struct usb_ep *ep, struct usb_request *req)
+ 	struct uac_rtd_params *prm = req->context;
+ 	struct snd_uac_chip *uac = prm->uac;
+ 	unsigned int frames, p_pktsize;
++	unsigned int period_bytes;
+ 	unsigned long long pitched_rate_mil, p_pktsize_residue_mil,
+ 			residue_frames_mil, div_result;
+ 
+@@ -230,9 +231,13 @@ static void u_audio_iso_complete(struct usb_ep *ep, struct usb_request *req)
+ 		do_div(div_result, uac->p_interval);
+ 		do_div(div_result, 1000000);
+ 		if ((unsigned int) div_result >= uac->p_framesize) {
+-			req->length += uac->p_framesize;
++			/* req->length is bounded by ep->maxpacket above. */
++			if (uac->p_framesize <= ep->maxpacket - req->length) {
++				req->length += uac->p_framesize;
++				pr_debug("increased req length to %d\n", req->length);
++			}
++
+ 			uac->p_residue_mil -= uac->p_framesize * p_interval_mil;
+-			pr_debug("increased req length to %d\n", req->length);
+ 		}
+ 		pr_debug("remains uac->p_residue_mil %llu\n", uac->p_residue_mil);
+ 
+@@ -267,10 +272,12 @@ static void u_audio_iso_complete(struct usb_ep *ep, struct usb_request *req)
+ 	/* update hw_ptr after data is copied to memory */
+ 	prm->hw_ptr = (hw_ptr + req->actual) % runtime->dma_bytes;
+ 	hw_ptr = prm->hw_ptr;
+-	snd_pcm_stream_unlock(substream);
++	period_bytes = snd_pcm_lib_period_bytes(substream);
+ 
+-	if ((hw_ptr % snd_pcm_lib_period_bytes(substream)) < req->actual)
+-		snd_pcm_period_elapsed(substream);
++	if ((hw_ptr % period_bytes) < req->actual)
++		snd_pcm_period_elapsed_under_stream_lock(substream);
++
++	snd_pcm_stream_unlock(substream);
+ 
+ exit:
+ 	if (usb_ep_queue(ep, req, GFP_ATOMIC))
+diff --git a/drivers/usb/gadget/function/u_ether.c b/drivers/usb/gadget/function/u_ether.c
+--- a/drivers/usb/gadget/function/u_ether.c
++++ b/drivers/usb/gadget/function/u_ether.c
+@@ -13,6 +13,7 @@
+ #include <linux/module.h>
+ #include <linux/gfp.h>
+ #include <linux/device.h>
++#include <linux/cleanup.h>
+ #include <linux/ctype.h>
+ #include <linux/etherdevice.h>
+ #include <linux/ethtool.h>
+@@ -54,8 +55,7 @@
+ #define GETHER_MAX_ETH_FRAME_LEN (GETHER_MAX_MTU_SIZE + ETH_HLEN)
+ 
+ struct eth_dev {
+-	/* lock is held while accessing port_usb
+-	 */
++	/* lock is held while accessing port_usb and gadget */
+ 	spinlock_t		lock;
+ 	struct gether		*port_usb;
+ 
+@@ -113,6 +113,8 @@ static void eth_get_drvinfo(struct net_device *net, struct ethtool_drvinfo *p)
+ 
+ 	strscpy(p->driver, "g_ether", sizeof(p->driver));
+ 	strscpy(p->version, UETH__VERSION, sizeof(p->version));
++
++	guard(spinlock_irqsave)(&dev->lock);
+ 	if (dev->gadget) {
+ 		strscpy(p->fw_version, dev->gadget->name, sizeof(p->fw_version));
+ 		strscpy(p->bus_info, dev_name(&dev->gadget->dev), sizeof(p->bus_info));
+@@ -135,9 +137,9 @@ static void defer_kevent(struct eth_dev *dev, int flag)
+ 	if (test_and_set_bit(flag, &dev->todo))
+ 		return;
+ 	if (!schedule_work(&dev->work))
+-		ERROR(dev, "kevent %d may have been dropped\n", flag);
++		netdev_err(dev->net, "kevent %d may have been dropped\n", flag);
+ 	else
+-		DBG(dev, "kevent %d scheduled\n", flag);
++		netdev_dbg(dev->net, "kevent %d scheduled\n", flag);
+ }
+ 
+ static void rx_complete(struct usb_ep *ep, struct usb_request *req);
+@@ -145,7 +147,7 @@ static void rx_complete(struct usb_ep *ep, struct usb_request *req);
+ static int
+ rx_submit(struct eth_dev *dev, struct usb_request *req, gfp_t gfp_flags)
+ {
+-	struct usb_gadget *g = dev->gadget;
++	struct usb_gadget *g;
+ 	struct sk_buff	*skb;
+ 	int		retval = -ENOMEM;
+ 	size_t		size = 0;
+@@ -153,6 +155,7 @@ rx_submit(struct eth_dev *dev, struct usb_request *req, gfp_t gfp_flags)
+ 	unsigned long	flags;
+ 
+ 	spin_lock_irqsave(&dev->lock, flags);
++	g = dev->gadget;
+ 	if (dev->port_usb)
+ 		out = dev->port_usb->out_ep;
+ 	else
+@@ -190,7 +193,7 @@ rx_submit(struct eth_dev *dev, struct usb_request *req, gfp_t gfp_flags)
+ 
+ 	skb = __netdev_alloc_skb(dev->net, size + NET_IP_ALIGN, gfp_flags);
+ 	if (skb == NULL) {
+-		DBG(dev, "no rx skb\n");
++		netdev_dbg(dev->net, "no rx skb\n");
+ 		goto enomem;
+ 	}
+ 
+@@ -211,7 +214,7 @@ rx_submit(struct eth_dev *dev, struct usb_request *req, gfp_t gfp_flags)
+ enomem:
+ 		defer_kevent(dev, WORK_RX_MEMORY);
+ 	if (retval) {
+-		DBG(dev, "rx submit --> %d\n", retval);
++		netdev_dbg(dev->net, "rx submit --> %d\n", retval);
+ 		if (skb)
+ 			dev_kfree_skb_any(skb);
+ 		spin_lock_irqsave(&dev->req_lock, flags);
+@@ -258,7 +261,7 @@ static void rx_complete(struct usb_ep *ep, struct usb_request *req)
+ 					|| skb2->len > GETHER_MAX_ETH_FRAME_LEN) {
+ 				dev->net->stats.rx_errors++;
+ 				dev->net->stats.rx_length_errors++;
+-				DBG(dev, "rx length %d\n", skb2->len);
++				netdev_dbg(dev->net, "rx length %d\n", skb2->len);
+ 				dev_kfree_skb_any(skb2);
+ 				goto next_frame;
+ 			}
+@@ -278,12 +281,12 @@ next_frame:
+ 	/* software-driven interface shutdown */
+ 	case -ECONNRESET:		/* unlink */
+ 	case -ESHUTDOWN:		/* disconnect etc */
+-		VDBG(dev, "rx shutdown, code %d\n", status);
++		netdev_vdbg(dev->net, "rx shutdown, code %d\n", status);
+ 		goto quiesce;
+ 
+ 	/* for hardware automagic (such as pxa) */
+ 	case -ECONNABORTED:		/* endpoint reset */
+-		DBG(dev, "rx %s reset\n", ep->name);
++		netdev_dbg(dev->net, "rx %s reset\n", ep->name);
+ 		defer_kevent(dev, WORK_RX_MEMORY);
+ quiesce:
+ 		dev_kfree_skb_any(skb);
+@@ -296,7 +299,7 @@ quiesce:
+ 
+ 	default:
+ 		dev->net->stats.rx_errors++;
+-		DBG(dev, "rx status %d\n", status);
++		netdev_dbg(dev->net, "rx status %d\n", status);
+ 		break;
+ 	}
+ 
+@@ -365,7 +368,7 @@ static int alloc_requests(struct eth_dev *dev, struct gether *link, unsigned n)
+ 		goto fail;
+ 	goto done;
+ fail:
+-	DBG(dev, "can't alloc requests\n");
++	netdev_dbg(dev->net, "can't alloc requests\n");
+ done:
+ 	spin_unlock(&dev->req_lock);
+ 	return status;
+@@ -403,7 +406,7 @@ static void eth_work(struct work_struct *work)
+ 	}
+ 
+ 	if (dev->todo)
+-		DBG(dev, "work done, flags = 0x%lx\n", dev->todo);
++		netdev_dbg(dev->net, "work done, flags = 0x%lx\n", dev->todo);
+ }
+ 
+ static void tx_complete(struct usb_ep *ep, struct usb_request *req)
+@@ -414,7 +417,7 @@ static void tx_complete(struct usb_ep *ep, struct usb_request *req)
+ 	switch (req->status) {
+ 	default:
+ 		dev->net->stats.tx_errors++;
+-		VDBG(dev, "tx err %d\n", req->status);
++		netdev_vdbg(dev->net, "tx err %d\n", req->status);
+ 		fallthrough;
+ 	case -ECONNRESET:		/* unlink */
+ 	case -ESHUTDOWN:		/* disconnect etc */
+@@ -475,7 +478,7 @@ static netdev_tx_t eth_start_xmit(struct sk_buff *skb,
+ 	}
+ 
+ 	if (dev->port_usb && dev->port_usb->is_suspend) {
+-		DBG(dev, "Port suspended. Triggering wakeup\n");
++		netdev_dbg(dev->net, "Port suspended. Triggering wakeup\n");
+ 		netif_stop_queue(net);
+ 		spin_unlock_irqrestore(&dev->lock, flags);
+ 		ether_wakeup_host(dev->port_usb);
+@@ -579,7 +582,7 @@ static netdev_tx_t eth_start_xmit(struct sk_buff *skb,
+ 	retval = usb_ep_queue(in, req, GFP_ATOMIC);
+ 	switch (retval) {
+ 	default:
+-		DBG(dev, "tx queue err %d\n", retval);
++		netdev_dbg(dev->net, "tx queue err %d\n", retval);
+ 		break;
+ 	case 0:
+ 		netif_trans_update(net);
+@@ -604,7 +607,7 @@ multiframe:
+ 
+ static void eth_start(struct eth_dev *dev, gfp_t gfp_flags)
+ {
+-	DBG(dev, "%s\n", __func__);
++	netdev_dbg(dev->net, "%s\n", __func__);
+ 
+ 	/* fill the rx queue */
+ 	rx_fill(dev, gfp_flags);
+@@ -619,7 +622,7 @@ static int eth_open(struct net_device *net)
+ 	struct eth_dev	*dev = netdev_priv(net);
+ 	struct gether	*link;
+ 
+-	DBG(dev, "%s\n", __func__);
++	netdev_dbg(dev->net, "%s\n", __func__);
+ 	if (netif_carrier_ok(dev->net))
+ 		eth_start(dev, GFP_KERNEL);
+ 
+@@ -637,13 +640,12 @@ static int eth_stop(struct net_device *net)
+ 	struct eth_dev	*dev = netdev_priv(net);
+ 	unsigned long	flags;
+ 
+-	VDBG(dev, "%s\n", __func__);
++	netdev_vdbg(dev->net, "%s\n", __func__);
+ 	netif_stop_queue(net);
+ 
+-	DBG(dev, "stop stats: rx/tx %ld/%ld, errs %ld/%ld\n",
+-		dev->net->stats.rx_packets, dev->net->stats.tx_packets,
+-		dev->net->stats.rx_errors, dev->net->stats.tx_errors
+-		);
++	netdev_dbg(dev->net, "stop stats: rx/tx %ld/%ld, errs %ld/%ld\n",
++		   dev->net->stats.rx_packets, dev->net->stats.tx_packets,
++		   dev->net->stats.rx_errors, dev->net->stats.tx_errors);
+ 
+ 	/* ensure there are no more active requests */
+ 	spin_lock_irqsave(&dev->lock, flags);
+@@ -669,7 +671,7 @@ static int eth_stop(struct net_device *net)
+ 		usb_ep_disable(link->in_ep);
+ 		usb_ep_disable(link->out_ep);
+ 		if (netif_carrier_ok(net)) {
+-			DBG(dev, "host still using in/out endpoints\n");
++			netdev_dbg(dev->net, "host still using in/out endpoints\n");
+ 			link->in_ep->desc = in;
+ 			link->out_ep->desc = out;
+ 			usb_ep_enable(link->in_ep);
+@@ -789,8 +791,7 @@ struct eth_dev *gether_setup_name(struct usb_gadget *g,
+ 	net->min_mtu = ETH_HLEN;
+ 	net->max_mtu = GETHER_MAX_MTU_SIZE;
+ 
+-	dev->gadget = g;
+-	SET_NETDEV_DEV(net, &g->dev);
++	gether_set_gadget(net, g);
+ 	SET_NETDEV_DEVTYPE(net, &gadget_type);
+ 
+ 	status = register_netdev(net);
+@@ -799,8 +800,8 @@ struct eth_dev *gether_setup_name(struct usb_gadget *g,
+ 		free_netdev(net);
+ 		dev = ERR_PTR(status);
+ 	} else {
+-		INFO(dev, "MAC %pM\n", net->dev_addr);
+-		INFO(dev, "HOST MAC %pM\n", dev->host_mac);
++		netdev_info(net, "MAC %pM\n", net->dev_addr);
++		netdev_info(net, "HOST MAC %pM\n", dev->host_mac);
+ 
+ 		/*
+ 		 * two kinds of host-initiated state changes:
+@@ -875,8 +876,8 @@ int gether_register_netdev(struct net_device *net)
+ 		dev_dbg(&g->dev, "register_netdev failed, %d\n", status);
+ 		return status;
+ 	} else {
+-		INFO(dev, "HOST MAC %pM\n", dev->host_mac);
+-		INFO(dev, "MAC %pM\n", dev->dev_mac);
++		netdev_info(net, "HOST MAC %pM\n", dev->host_mac);
++		netdev_info(net, "MAC %pM\n", dev->dev_mac);
+ 
+ 		/* two kinds of host-initiated state changes:
+ 		 *  - iff DATA transfer is active, carrier is "on"
+@@ -891,10 +892,11 @@ EXPORT_SYMBOL_GPL(gether_register_netdev);
+ 
+ void gether_set_gadget(struct net_device *net, struct usb_gadget *g)
+ {
+-	struct eth_dev *dev;
++	struct eth_dev *dev = netdev_priv(net);
++
++	scoped_guard(spinlock_irqsave, &dev->lock)
++		dev->gadget = g;
+ 
+-	dev = netdev_priv(net);
+-	dev->gadget = g;
+ 	SET_NETDEV_DEV(net, &g->dev);
+ }
+ EXPORT_SYMBOL_GPL(gether_set_gadget);
+@@ -916,8 +918,10 @@ void gether_detach_gadget(struct net_device *net)
+ {
+ 	struct eth_dev *dev = netdev_priv(net);
+ 
++	scoped_guard(spinlock_irqsave, &dev->lock)
++		dev->gadget = NULL;
++
+ 	device_move(&net->dev, NULL, DPM_ORDER_NONE);
+-	dev->gadget = NULL;
+ }
+ EXPORT_SYMBOL_GPL(gether_detach_gadget);
+ 
+@@ -1147,16 +1151,16 @@ struct net_device *gether_connect(struct gether *link)
+ 	link->in_ep->driver_data = dev;
+ 	result = usb_ep_enable(link->in_ep);
+ 	if (result != 0) {
+-		DBG(dev, "enable %s --> %d\n",
+-			link->in_ep->name, result);
++		netdev_dbg(dev->net, "enable %s --> %d\n",
++			   link->in_ep->name, result);
+ 		goto fail0;
+ 	}
+ 
+ 	link->out_ep->driver_data = dev;
+ 	result = usb_ep_enable(link->out_ep);
+ 	if (result != 0) {
+-		DBG(dev, "enable %s --> %d\n",
+-			link->out_ep->name, result);
++		netdev_dbg(dev->net, "enable %s --> %d\n",
++			   link->out_ep->name, result);
+ 		goto fail1;
+ 	}
+ 
+@@ -1167,7 +1171,7 @@ struct net_device *gether_connect(struct gether *link)
+ 	if (result == 0) {
+ 		dev->zlp = link->is_zlp_ok;
+ 		dev->no_skb_reserve = gadget_avoids_skb_reserve(dev->gadget);
+-		DBG(dev, "qlen %d\n", qlen(dev->gadget, dev->qmult));
++		netdev_dbg(dev->net, "qlen %d\n", qlen(dev->gadget, dev->qmult));
+ 
+ 		dev->header_len = link->header_len;
+ 		dev->unwrap = link->unwrap;
+@@ -1223,7 +1227,7 @@ void gether_disconnect(struct gether *link)
+ 	if (!dev)
+ 		return;
+ 
+-	DBG(dev, "%s\n", __func__);
++	netdev_dbg(dev->net, "%s\n", __func__);
+ 
+ 	spin_lock(&dev->lock);
+ 	dev->port_usb = NULL;
+diff --git a/drivers/usb/gadget/function/uvc_configfs.c b/drivers/usb/gadget/function/uvc_configfs.c
+--- a/drivers/usb/gadget/function/uvc_configfs.c
++++ b/drivers/usb/gadget/function/uvc_configfs.c
+@@ -1256,11 +1256,12 @@ static void uvcg_extension_drop(struct config_group *group, struct config_item *
+ 
+ 	mutex_lock(&opts->lock);
+ 
+-	config_item_put(item);
+ 	list_del(&xu->list);
+ 	kfree(xu->desc.baSourceID);
+ 	kfree(xu->desc.bmControls);
+ 
++	config_item_put(item);
++
+ 	mutex_unlock(&opts->lock);
+ }
+ 
+@@ -2142,14 +2143,26 @@ static struct configfs_attribute *uvcg_frame_attrs2[] = {
+ 	NULL,
+ };
+ 
++static void uvcg_frame_release(struct config_item *item)
++{
++	struct uvcg_frame *frm = to_uvcg_frame(item);
++
++	kfree(frm->dw_frame_interval);
++	kfree(frm);
++}
++
++static const struct configfs_item_operations uvcg_frame_item_ops = {
++	.release	= uvcg_frame_release,
++};
++
+ static const struct config_item_type uvcg_frame_type1 = {
+-	.ct_item_ops	= &uvcg_config_item_ops,
++	.ct_item_ops	= &uvcg_frame_item_ops,
+ 	.ct_attrs	= uvcg_frame_attrs1,
+ 	.ct_owner	= THIS_MODULE,
+ };
+ 
+ static const struct config_item_type uvcg_frame_type2 = {
+-	.ct_item_ops    = &uvcg_config_item_ops,
++	.ct_item_ops    = &uvcg_frame_item_ops,
+ 	.ct_attrs       = uvcg_frame_attrs2,
+ 	.ct_owner       = THIS_MODULE,
+ };
+diff --git a/drivers/usb/gadget/function/uvc_v4l2.c b/drivers/usb/gadget/function/uvc_v4l2.c
+--- a/drivers/usb/gadget/function/uvc_v4l2.c
++++ b/drivers/usb/gadget/function/uvc_v4l2.c
+@@ -368,6 +368,11 @@ static int uvc_v4l2_s_parm(struct file *file, void *fh,
+ 	video->interval = v4l2_fraction_to_interval(timeperframe.numerator,
+ 						    timeperframe.denominator);
+ 
++	if (!video->interval) {
++		uvcg_dbg(&uvc->func, "Invalid zero interval, rejecting\n");
++		return -EINVAL;
++	}
++
+ 	uvcg_dbg(&uvc->func, "Setting frame interval to %u/%u (%u)\n",
+ 		 timeperframe.numerator, timeperframe.denominator,
+ 		 video->interval);
+diff --git a/drivers/usb/gadget/legacy/inode.c b/drivers/usb/gadget/legacy/inode.c
+--- a/drivers/usb/gadget/legacy/inode.c
++++ b/drivers/usb/gadget/legacy/inode.c
+@@ -2191,6 +2191,7 @@ gadgetfs_fill_super (struct super_block *sb, struct fs_context *fc)
+ 	rc = gadgetfs_create_file(sb, CHIP, dev, &ep0_operations);
+ 	if (rc) {
+ 		put_dev(dev);
++		the_device = NULL;
+ 		goto Enomem;
+ 	}
+ 
+diff --git a/drivers/usb/gadget/udc/bdc/bdc_udc.c b/drivers/usb/gadget/udc/bdc/bdc_udc.c
+--- a/drivers/usb/gadget/udc/bdc/bdc_udc.c
++++ b/drivers/usb/gadget/udc/bdc/bdc_udc.c
+@@ -218,7 +218,8 @@ static void handle_link_state_change(struct bdc *bdc, u32 uspc)
+ 	case BDC_LINK_STATE_RESUME:
+ 		dev_dbg(bdc->dev, "Resumed from Suspend\n");
+ 		if (bdc->devstatus & DEVICE_SUSPENDED) {
+-			bdc->gadget_driver->resume(&bdc->gadget);
++			if (bdc->gadget_driver->resume)
++				bdc->gadget_driver->resume(&bdc->gadget);
+ 			bdc->devstatus &= ~DEVICE_SUSPENDED;
+ 		}
+ 		break;
+diff --git a/drivers/usb/gadget/udc/core.c b/drivers/usb/gadget/udc/core.c
+--- a/drivers/usb/gadget/udc/core.c
++++ b/drivers/usb/gadget/udc/core.c
+@@ -1236,8 +1236,16 @@ static inline int usb_gadget_udc_start_locked(struct usb_udc *udc)
+ 	}
+ 
+ 	ret = udc->gadget->ops->udc_start(udc->gadget, udc->driver);
+-	if (!ret)
++	if (!ret) {
+ 		udc->started = true;
++		/*
++		 * The pullup is never enabled while the UDC is stopped, so any
++		 * connection recorded meanwhile was only a request. Forget it,
++		 * so that the next usb_gadget_connect_locked() enables the
++		 * pullup rather than returning early.
++		 */
++		udc->gadget->connected = false;
++	}
+ 
+ 	return ret;
+ }
+diff --git a/drivers/usb/gadget/udc/m66592-udc.c b/drivers/usb/gadget/udc/m66592-udc.c
+--- a/drivers/usb/gadget/udc/m66592-udc.c
++++ b/drivers/usb/gadget/udc/m66592-udc.c
+@@ -1515,12 +1515,16 @@ static const struct usb_gadget_ops m66592_gadget_ops = {
+ static void m66592_remove(struct platform_device *pdev)
+ {
+ 	struct m66592		*m66592 = platform_get_drvdata(pdev);
+-
+-	usb_del_gadget_udc(&m66592->gadget);
++	unsigned long flags;
+ 
+ 	timer_shutdown_sync(&m66592->timer);
+-	iounmap(m66592->reg);
++	spin_lock_irqsave(&m66592->lock, flags);
++	m66592_write(m66592, 0, M66592_INTENB0);
++	spin_unlock_irqrestore(&m66592->lock, flags);
++
++	usb_del_gadget_udc(&m66592->gadget);
+ 	free_irq(platform_get_irq(pdev, 0), m66592);
++	iounmap(m66592->reg);
+ 	m66592_free_request(&m66592->ep[0].ep, m66592->ep0_req);
+ 	if (m66592->pdata->on_chip) {
+ 		clk_disable(m66592->clk);
+diff --git a/drivers/usb/gadget/udc/pch_udc.c b/drivers/usb/gadget/udc/pch_udc.c
+--- a/drivers/usb/gadget/udc/pch_udc.c
++++ b/drivers/usb/gadget/udc/pch_udc.c
+@@ -1372,6 +1372,8 @@ static int pch_vbus_gpio_init(struct pch_udc_dev *dev)
+ 
+ 	dev->vbus_gpio.port = NULL;
+ 	dev->vbus_gpio.intr = 0;
++	INIT_WORK(&dev->vbus_gpio.irq_work_fall, pch_vbus_gpio_work_fall);
++	INIT_WORK(&dev->vbus_gpio.irq_work_rise, pch_vbus_gpio_work_rise);
+ 
+ 	/* Retrieve the GPIO line from the USB gadget device */
+ 	gpiod = devm_gpiod_get_optional(d, NULL, GPIOD_IN);
+@@ -1380,7 +1382,6 @@ static int pch_vbus_gpio_init(struct pch_udc_dev *dev)
+ 	gpiod_set_consumer_name(gpiod, "pch_vbus");
+ 
+ 	dev->vbus_gpio.port = gpiod;
+-	INIT_WORK(&dev->vbus_gpio.irq_work_fall, pch_vbus_gpio_work_fall);
+ 
+ 	irq_num = gpiod_to_irq(gpiod);
+ 	if (irq_num > 0) {
+@@ -1389,8 +1390,6 @@ static int pch_vbus_gpio_init(struct pch_udc_dev *dev)
+ 			"vbus_detect", dev);
+ 		if (!err) {
+ 			dev->vbus_gpio.intr = irq_num;
+-			INIT_WORK(&dev->vbus_gpio.irq_work_rise,
+-				pch_vbus_gpio_work_rise);
+ 		} else {
+ 			pr_err("%s: can't request irq %d, err: %d\n",
+ 				__func__, irq_num, err);
+@@ -2978,16 +2977,8 @@ static void pch_udc_shutdown(struct pci_dev *pdev)
+ 	pch_udc_set_disconnect(dev);
+ }
+ 
+-static void pch_udc_remove(struct pci_dev *pdev)
++static void pch_udc_cleanup(struct pch_udc_dev *dev)
+ {
+-	struct pch_udc_dev	*dev = pci_get_drvdata(pdev);
+-
+-	usb_del_gadget_udc(&dev->gadget);
+-
+-	/* gadget driver must not be registered */
+-	if (dev->driver)
+-		dev_err(&pdev->dev,
+-			"%s: gadget driver still bound!!!\n", __func__);
+ 	/* dma pool cleanup */
+ 	dma_pool_destroy(dev->data_requests);
+ 
+@@ -3015,6 +3006,23 @@ static void pch_udc_remove(struct pci_dev *pdev)
+ 	pch_udc_exit(dev);
+ }
+ 
++static void pch_udc_remove(struct pci_dev *pdev)
++{
++	struct pch_udc_dev	*dev = pci_get_drvdata(pdev);
++
++	disable_work_sync(&dev->vbus_gpio.irq_work_fall);
++	disable_work_sync(&dev->vbus_gpio.irq_work_rise);
++
++	usb_del_gadget_udc(&dev->gadget);
++
++	/* gadget driver must not be registered */
++	if (dev->driver)
++		dev_err(&pdev->dev,
++			"%s: gadget driver still bound!!!\n", __func__);
++
++	pch_udc_cleanup(dev);
++}
++
+ static int __maybe_unused pch_udc_suspend(struct device *d)
+ {
+ 	struct pch_udc_dev *dev = dev_get_drvdata(d);
+@@ -3105,7 +3113,7 @@ static int pch_udc_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+ 	return 0;
+ 
+ finished:
+-	pch_udc_remove(pdev);
++	pch_udc_cleanup(dev);
+ 	return retval;
+ }
+ 
+diff --git a/drivers/usb/gadget/udc/r8a66597-udc.c b/drivers/usb/gadget/udc/r8a66597-udc.c
+--- a/drivers/usb/gadget/udc/r8a66597-udc.c
++++ b/drivers/usb/gadget/udc/r8a66597-udc.c
+@@ -1174,6 +1174,10 @@ __acquires(r8a66597->lock)
+ 		break;
+ 	case USB_RECIP_ENDPOINT:
+ 		ep = r8a66597->epaddr2ep[w_index & USB_ENDPOINT_NUMBER_MASK];
++		if (!ep) {
++			pipe_stall(r8a66597, 0);
++			return;		/* exit */
++		}
+ 		pid = control_reg_get_pid(r8a66597, ep->pipenum);
+ 		if (pid == PID_STALL)
+ 			status = 1 << USB_ENDPOINT_HALT;
+@@ -1210,6 +1214,10 @@ static void clear_feature(struct r8a66597 *r8a66597,
+ 		u16 w_index = le16_to_cpu(ctrl->wIndex);
+ 
+ 		ep = r8a66597->epaddr2ep[w_index & USB_ENDPOINT_NUMBER_MASK];
++		if (!ep) {
++			pipe_stall(r8a66597, 0);
++			break;
++		}
+ 		if (!ep->wedge) {
+ 			pipe_stop(r8a66597, ep->pipenum);
+ 			control_reg_sqclr(r8a66597, ep->pipenum);
+@@ -1270,6 +1278,10 @@ static void set_feature(struct r8a66597 *r8a66597, struct usb_ctrlrequest *ctrl)
+ 		u16 w_index = le16_to_cpu(ctrl->wIndex);
+ 
+ 		ep = r8a66597->epaddr2ep[w_index & USB_ENDPOINT_NUMBER_MASK];
++		if (!ep) {
++			pipe_stall(r8a66597, 0);
++			break;
++		}
+ 		pipe_stall(r8a66597, ep->pipenum);
+ 
+ 		control_end(r8a66597, 1);
+@@ -1810,6 +1822,13 @@ static void r8a66597_remove(struct platform_device *pdev)
+ 	struct r8a66597		*r8a66597 = platform_get_drvdata(pdev);
+ 
+ 	usb_del_gadget_udc(&r8a66597->gadget);
++
++	/*
++	 * The interrupt handler re-arms the timer on VBUS changes; the
++	 * IRQ is devm-managed and freed only at detach, so free it
++	 * before deleting the timer.
++	 */
++	devm_free_irq(&pdev->dev, r8a66597->irq, r8a66597);
+ 	timer_delete_sync(&r8a66597->timer);
+ 	r8a66597_free_request(&r8a66597->ep[0].ep, r8a66597->ep0_req);
+ 
+@@ -1896,6 +1915,7 @@ static int r8a66597_probe(struct platform_device *pdev)
+ 			       udc_name, r8a66597);
+ 	if (ret < 0)
+ 		goto clean_up2;
++	r8a66597->irq = irq;
+ 
+ 	INIT_LIST_HEAD(&r8a66597->gadget.ep_list);
+ 	r8a66597->gadget.ep0 = &r8a66597->ep[0].ep;
+diff --git a/drivers/usb/gadget/udc/r8a66597-udc.h b/drivers/usb/gadget/udc/r8a66597-udc.h
+--- a/drivers/usb/gadget/udc/r8a66597-udc.h
++++ b/drivers/usb/gadget/udc/r8a66597-udc.h
+@@ -110,6 +110,7 @@ struct r8a66597 {
+ 	unsigned char interrupt;
+ 	unsigned char isochronous;
+ 	unsigned char num_dma;
++	int irq;
+ 
+ 	unsigned irq_sense_low:1;
+ };
+diff --git a/drivers/usb/host/oxu210hp-hcd.c b/drivers/usb/host/oxu210hp-hcd.c
+--- a/drivers/usb/host/oxu210hp-hcd.c
++++ b/drivers/usb/host/oxu210hp-hcd.c
+@@ -1034,6 +1034,14 @@ static struct ehci_qh *oxu_qh_alloc(struct oxu_hcd *oxu)
+ {
+ 	int i;
+ 	struct ehci_qh *qh = NULL;
++	struct ehci_qtd *dummy;
++
++	/* dummy td enables safe urb queuing; this takes mem_lock */
++	dummy = ehci_qtd_alloc(oxu);
++	if (!dummy) {
++		oxu_dbg(oxu, "no dummy td\n");
++		return NULL;
++	}
+ 
+ 	spin_lock(&oxu->mem_lock);
+ 
+@@ -1049,21 +1057,16 @@ static struct ehci_qh *oxu_qh_alloc(struct oxu_hcd *oxu)
+ 		qh->oxu = oxu;
+ 		qh->qh_dma = virt_to_phys(qh);
+ 		INIT_LIST_HEAD(&qh->qtd_list);
+-
+-		/* dummy td enables safe urb queuing */
+-		qh->dummy = ehci_qtd_alloc(oxu);
+-		if (qh->dummy == NULL) {
+-			oxu_dbg(oxu, "no dummy td\n");
+-			oxu->qh_used[i] = 0;
+-			qh = NULL;
+-			goto unlock;
+-		}
++		qh->dummy = dummy;
+ 
+ 		oxu->qh_used[i] = 1;
+ 	}
+-unlock:
++
+ 	spin_unlock(&oxu->mem_lock);
+ 
++	if (!qh)
++		oxu_qtd_free(oxu, dummy);
++
+ 	return qh;
+ }
+ 
+diff --git a/drivers/usb/host/pci-quirks.c b/drivers/usb/host/pci-quirks.c
+--- a/drivers/usb/host/pci-quirks.c
++++ b/drivers/usb/host/pci-quirks.c
+@@ -1026,15 +1026,22 @@ static void quirk_usb_disable_ehci(struct pci_dev *pdev)
+  * Returns 0 when the mask bits have the value done.
+  * Returns -ETIMEDOUT if this condition is not true after
+  * wait_usec microseconds have passed.
++ * Returns -ENODEV if the register reads as all-ones (hardware removed).
+  */
+ static int handshake(void __iomem *ptr, u32 mask, u32 done,
+ 		int wait_usec, int delay_usec)
+ {
+ 	u32	result;
++	int	ret;
+ 
+-	return readl_poll_timeout_atomic(ptr, result,
+-					 ((result & mask) == done),
+-					 delay_usec, wait_usec);
++	ret = readl_poll_timeout_atomic(ptr, result,
++					(result & mask) == done ||
++					PCI_POSSIBLE_ERROR(result),
++					delay_usec, wait_usec);
++	if (PCI_POSSIBLE_ERROR(result))
++		return -ENODEV;
++
++	return ret;
+ }
+ 
+ /*
+@@ -1206,6 +1213,9 @@ static void quirk_usb_handoff_xhci(struct pci_dev *pdev)
+ 		timeout = handshake(base + ext_cap_offset, XHCI_HC_BIOS_OWNED,
+ 				0, 1000000, 10);
+ 
++		if (timeout == -ENODEV)
++			goto iounmap;
++
+ 		/* Assume a buggy BIOS and take HC ownership anyway */
+ 		if (timeout) {
+ 			dev_warn(&pdev->dev,
+@@ -1236,6 +1246,9 @@ hc_init:
+ 	 */
+ 	timeout = handshake(op_reg_base + XHCI_STS_OFFSET, XHCI_STS_CNR, 0,
+ 			5000000, 10);
++	if (timeout == -ENODEV)
++		goto iounmap;
++
+ 	/* Assume a buggy HC and start HC initialization anyway */
+ 	if (timeout) {
+ 		val = readl(op_reg_base + XHCI_STS_OFFSET);
+@@ -1252,6 +1265,9 @@ hc_init:
+ 	/* Wait for the HC to halt - poll every 125 usec (one microframe). */
+ 	timeout = handshake(op_reg_base + XHCI_STS_OFFSET, XHCI_STS_HALT, 1,
+ 			XHCI_MAX_HALT_USEC, 125);
++	if (timeout == -ENODEV)
++		goto iounmap;
++
+ 	if (timeout) {
+ 		val = readl(op_reg_base + XHCI_STS_OFFSET);
+ 		dev_warn(&pdev->dev,
+diff --git a/drivers/usb/isp1760/isp1760-hcd.c b/drivers/usb/isp1760/isp1760-hcd.c
+--- a/drivers/usb/isp1760/isp1760-hcd.c
++++ b/drivers/usb/isp1760/isp1760-hcd.c
+@@ -2071,12 +2071,23 @@ static void isp1760_endpoint_disable(struct usb_hcd *hcd,
+ 	struct isp1760_qh *qh, *qh_iter;
+ 	int i;
+ 
++rescan:
+ 	spin_lock_irqsave(&priv->lock, spinflags);
+ 
+ 	qh = ep->hcpriv;
+ 	if (!qh)
+ 		goto out;
+ 
++	/*
++	 * The hub driver still has a pointer to the endpoint. Wait until it
++	 * has called isp1760_clear_tt_buffer_complete().
++	 */
++	if (qh->tt_buffer_dirty) {
++		spin_unlock_irqrestore(&priv->lock, spinflags);
++		schedule_timeout_uninterruptible(1);
++		goto rescan;
++	}
++
+ 	WARN_ON(!list_empty(&qh->qtd_list));
+ 
+ 	for (i = 0; i < QH_END; i++)
+diff --git a/drivers/usb/misc/onboard_usb_dev.h b/drivers/usb/misc/onboard_usb_dev.h
+--- a/drivers/usb/misc/onboard_usb_dev.h
++++ b/drivers/usb/misc/onboard_usb_dev.h
+@@ -137,6 +137,7 @@ static const struct onboard_dev_pdata xmos_xvf3500_data = {
+ static const struct of_device_id onboard_dev_match[] = {
+ 	{ .compatible = "usb-a-connector", .data = &usb_a_conn_data, },
+ 	{ .compatible = "usb424,2412", .data = &microchip_usb424_data, },
++	{ .compatible = "usb424,2422", .data = &microchip_usb424_data, },
+ 	{ .compatible = "usb424,2514", .data = &microchip_usb2514_data, },
+ 	{ .compatible = "usb424,2517", .data = &microchip_usb424_data, },
+ 	{ .compatible = "usb424,2744", .data = &microchip_usb5744_data, },
+diff --git a/drivers/usb/musb/musb_core.c b/drivers/usb/musb/musb_core.c
+--- a/drivers/usb/musb/musb_core.c
++++ b/drivers/usb/musb/musb_core.c
+@@ -2630,9 +2630,6 @@ static void musb_remove(struct platform_device *pdev)
+ 	 */
+ 	musb_exit_debugfs(musb);
+ 
+-	cancel_delayed_work_sync(&musb->irq_work);
+-	cancel_delayed_work_sync(&musb->finish_resume_work);
+-	cancel_delayed_work_sync(&musb->deassert_reset_work);
+ 	pm_runtime_get_sync(musb->controller);
+ 	musb_host_cleanup(musb);
+ 	musb_gadget_cleanup(musb);
+@@ -2642,6 +2639,18 @@ static void musb_remove(struct platform_device *pdev)
+ 	musb_disable_interrupts(musb);
+ 	musb_writeb(musb->mregs, MUSB_DEVCTL, 0);
+ 	spin_unlock_irqrestore(&musb->lock, flags);
++
++	/*
++	 * musb_stage0_irq() arms irq_work (and finish_resume_work on
++	 * remote wakeup) from interrupt context, so the works can only be
++	 * cancelled for good once interrupts are masked and any in-flight
++	 * handler has completed.
++	 */
++	synchronize_irq(musb->nIrq);
++	cancel_delayed_work_sync(&musb->irq_work);
++	cancel_delayed_work_sync(&musb->finish_resume_work);
++	cancel_delayed_work_sync(&musb->deassert_reset_work);
++
+ 	musb_platform_exit(musb);
+ 
+ 	pm_runtime_dont_use_autosuspend(musb->controller);
+@@ -2825,18 +2834,26 @@ static int musb_suspend(struct device *dev)
+ 
+ 	spin_lock_irqsave(&musb->lock, flags);
+ 
++	musb_save_context(musb);
++
+ 	if (is_peripheral_active(musb)) {
+-		/* FIXME force disconnect unless we know USB will wake
+-		 * the system up quickly enough to respond ...
++		/*
++		 * We can't answer a host with the interrupts off, so disable
++		 * the D+ pullup. musb_restore_context() puts back the state
++		 * saved above. Where the PHY is powered off during suspend
++		 * (AM335x, for one), D+ drops anyway; where it stays powered,
++		 * as on sunxi, the host would see a device that can't answer.
+ 		 */
++		u8 power = musb_readb(musb->mregs, MUSB_POWER);
++
++		musb_writeb(musb->mregs, MUSB_POWER,
++			    power & ~MUSB_POWER_SOFTCONN);
+ 	} else if (is_host_active(musb)) {
+ 		/* we know all the children are suspended; sometimes
+ 		 * they will even be wakeup-enabled.
+ 		 */
+ 	}
+ 
+-	musb_save_context(musb);
+-
+ 	spin_unlock_irqrestore(&musb->lock, flags);
+ 	return 0;
+ }
+diff --git a/drivers/usb/phy/phy-gpio-vbus-usb.c b/drivers/usb/phy/phy-gpio-vbus-usb.c
+--- a/drivers/usb/phy/phy-gpio-vbus-usb.c
++++ b/drivers/usb/phy/phy-gpio-vbus-usb.c
+@@ -327,6 +327,14 @@ static void gpio_vbus_remove(struct platform_device *pdev)
+ 	struct gpio_vbus_data *gpio_vbus = platform_get_drvdata(pdev);
+ 
+ 	device_init_wakeup(&pdev->dev, 0);
++
++	/*
++	 * The VBUS sensing GPIO interrupt is devm-managed and freed only
++	 * at detach, and its handler schedules the work with a 100ms
++	 * delay; free the interrupt before cancelling the work so a
++	 * late plug event cannot re-arm it past the cancel.
++	 */
++	devm_free_irq(&pdev->dev, gpio_vbus->irq, pdev);
+ 	cancel_delayed_work_sync(&gpio_vbus->work);
+ 
+ 	usb_remove_phy(&gpio_vbus->phy);
+diff --git a/drivers/usb/storage/ene_ub6250.c b/drivers/usb/storage/ene_ub6250.c
+--- a/drivers/usb/storage/ene_ub6250.c
++++ b/drivers/usb/storage/ene_ub6250.c
+@@ -24,6 +24,9 @@
+ 
+ #define DRV_NAME "ums_eneub6250"
+ 
++/* Timeout for each transfer of the probe-time card-type query, in jiffies. */
++#define ENE_PROBE_TIMEOUT (10 * HZ)
++
+ MODULE_DESCRIPTION("Driver for ENE UB6250 reader");
+ MODULE_LICENSE("GPL");
+ MODULE_IMPORT_NS("USB_STORAGE");
+@@ -34,6 +37,8 @@ MODULE_FIRMWARE(MS_INIT_FIRMWARE);
+ MODULE_FIRMWARE(MSP_RW_FIRMWARE);
+ MODULE_FIRMWARE(MS_RW_FIRMWARE);
+ 
++static int ene_ub6250_init(struct us_data *us);
++
+ /*
+  * The table of devices
+  */
+@@ -487,7 +492,12 @@ static void ene_ub6250_info_destructor(void *extra)
+ 	kfree(info->bbuf);
+ }
+ 
+-static int ene_send_scsi_cmd(struct us_data *us, u8 fDir, void *buf, int use_sg)
++/*
++ * Send an ENE SCSI command.  @timeout bounds the wait for each transfer of
++ * the transaction, in jiffies; zero means no limit.
++ */
++static int ene_send_scsi_cmd_timeout(struct us_data *us, u8 fdir, void *buf,
++				     int use_sg, unsigned int timeout)
+ {
+ 	struct bulk_cb_wrap *bcb = (struct bulk_cb_wrap *) us->iobuf;
+ 	struct bulk_cs_wrap *bcs = (struct bulk_cs_wrap *) us->iobuf;
+@@ -499,27 +509,33 @@ static int ene_send_scsi_cmd(struct us_data *us, u8 fDir, void *buf, int use_sg)
+ 
+ 	/* usb_stor_dbg(us, "transport --- ene_send_scsi_cmd\n"); */
+ 	/* send cmd to out endpoint */
+-	result = usb_stor_bulk_transfer_buf(us, us->send_bulk_pipe,
+-					    bcb, US_BULK_CB_WRAP_LEN, NULL);
++	result = usb_stor_bulk_transfer_buf_timeout(us, us->send_bulk_pipe,
++						    bcb, US_BULK_CB_WRAP_LEN,
++						    NULL, timeout);
+ 	if (result != USB_STOR_XFER_GOOD) {
+ 		usb_stor_dbg(us, "send cmd to out endpoint fail ---\n");
+ 		return USB_STOR_TRANSPORT_ERROR;
+ 	}
+ 
+ 	if (buf) {
+-		unsigned int pipe = fDir;
++		unsigned int pipe;
+ 
+-		if (fDir  == FDIR_READ)
++		if (fdir == FDIR_READ)
+ 			pipe = us->recv_bulk_pipe;
+ 		else
+ 			pipe = us->send_bulk_pipe;
+ 
+ 		/* Bulk */
+ 		if (use_sg) {
++			/*
++			 * Scatter-gather transfers belong to SCSI commands,
++			 * whose timeout and abort machinery bound the wait.
++			 */
+ 			result = usb_stor_bulk_srb(us, pipe, us->srb);
+ 		} else {
+-			result = usb_stor_bulk_transfer_sg(us, pipe, buf,
+-						transfer_length, 0, &partial);
++			result = usb_stor_bulk_transfer_buf_timeout(us, pipe,
++								    buf, transfer_length,
++								    &partial, timeout);
+ 		}
+ 		if (result != USB_STOR_XFER_GOOD) {
+ 			usb_stor_dbg(us, "data transfer fail ---\n");
+@@ -528,20 +544,25 @@ static int ene_send_scsi_cmd(struct us_data *us, u8 fDir, void *buf, int use_sg)
+ 	}
+ 
+ 	/* Get CSW for device status */
+-	result = usb_stor_bulk_transfer_buf(us, us->recv_bulk_pipe, bcs,
+-					    US_BULK_CS_WRAP_LEN, &cswlen);
++	result = usb_stor_bulk_transfer_buf_timeout(us, us->recv_bulk_pipe,
++						    bcs, US_BULK_CS_WRAP_LEN,
++						    &cswlen, timeout);
+ 
+ 	if (result == USB_STOR_XFER_SHORT && cswlen == 0) {
+ 		usb_stor_dbg(us, "Received 0-length CSW; retrying...\n");
+-		result = usb_stor_bulk_transfer_buf(us, us->recv_bulk_pipe,
+-					    bcs, US_BULK_CS_WRAP_LEN, &cswlen);
++		result = usb_stor_bulk_transfer_buf_timeout(us,
++							    us->recv_bulk_pipe, bcs,
++							    US_BULK_CS_WRAP_LEN,
++							    &cswlen, timeout);
+ 	}
+ 
+ 	if (result == USB_STOR_XFER_STALLED) {
+ 		/* get the status again */
+ 		usb_stor_dbg(us, "Attempting to get CSW (2nd try)...\n");
+-		result = usb_stor_bulk_transfer_buf(us, us->recv_bulk_pipe,
+-						bcs, US_BULK_CS_WRAP_LEN, NULL);
++		result = usb_stor_bulk_transfer_buf_timeout(us,
++							    us->recv_bulk_pipe, bcs,
++							    US_BULK_CS_WRAP_LEN, NULL,
++							    timeout);
+ 	}
+ 
+ 	if (result != USB_STOR_XFER_GOOD)
+@@ -567,6 +588,15 @@ static int ene_send_scsi_cmd(struct us_data *us, u8 fDir, void *buf, int use_sg)
+ 	return USB_STOR_TRANSPORT_GOOD;
+ }
+ 
++/*
++ * Unbounded variant for the command path: a SCSI command's timeout and
++ * abort machinery terminate the transfer if the device stops responding.
++ */
++static int ene_send_scsi_cmd(struct us_data *us, u8 fdir, void *buf, int use_sg)
++{
++	return ene_send_scsi_cmd_timeout(us, fdir, buf, use_sg, 0);
++}
++
+ static int do_scsi_request_sense(struct us_data *us, struct scsi_cmnd *srb)
+ {
+ 	struct ene_ub6250_info *info = (struct ene_ub6250_info *) us->extra;
+@@ -1826,7 +1856,8 @@ exit:
+  * ENE MS Card
+  */
+ 
+-static int ene_get_card_type(struct us_data *us, u16 index, void *buf)
++static int ene_get_card_type(struct us_data *us, u16 index, void *buf,
++			     unsigned int timeout)
+ {
+ 	struct bulk_cb_wrap *bcb = (struct bulk_cb_wrap *) us->iobuf;
+ 	int result;
+@@ -1839,7 +1870,7 @@ static int ene_get_card_type(struct us_data *us, u16 index, void *buf)
+ 	bcb->CDB[2]			= (unsigned char)(index>>8);
+ 	bcb->CDB[3]			= (unsigned char)index;
+ 
+-	result = ene_send_scsi_cmd(us, FDIR_READ, buf, 0);
++	result = ene_send_scsi_cmd_timeout(us, FDIR_READ, buf, 0, timeout);
+ 	return result;
+ }
+ 
+@@ -2193,7 +2224,7 @@ static int ene_init(struct us_data *us)
+ 	struct ene_ub6250_info *info = (struct ene_ub6250_info *)(us->extra);
+ 	u8 *bbuf = info->bbuf;
+ 
+-	result = ene_get_card_type(us, REG_CARD_STATUS, bbuf);
++	result = ene_get_card_type(us, REG_CARD_STATUS, bbuf, 0);
+ 	if (result != USB_STOR_XFER_GOOD)
+ 		return USB_STOR_TRANSPORT_ERROR;
+ 
+@@ -2321,13 +2352,35 @@ static int ene_transport(struct scsi_cmnd *srb, struct us_data *us)
+ 
+ static struct scsi_host_template ene_ub6250_host_template;
+ 
++/*
++ * Probe-time card-type query.  It runs from usb_stor_acquire_resources(),
++ * before the usb-storage control thread and the SCSI scan work exist, so
++ * nothing else can be using us->current_urb.  Give every transfer a
++ * timeout: there is no SCSI command whose timeout or abort handling could
++ * end the wait, and a timeout at any stage fails the whole query.
++ */
++static int ene_ub6250_init(struct us_data *us)
++{
++	struct ene_ub6250_info *info = (struct ene_ub6250_info *)us->extra;
++	int result;
++
++	result = ene_get_card_type(us, REG_CARD_STATUS, info->bbuf,
++				   ENE_PROBE_TIMEOUT);
++	if (result != USB_STOR_XFER_GOOD)
++		return -EIO;
++
++	if (!(info->bbuf[0] & 0x01))
++		pr_info("ums_eneub6250: SM cards are not supported\n");
++
++	return 0;
++}
++
+ static int ene_ub6250_probe(struct usb_interface *intf,
+ 			 const struct usb_device_id *id)
+ {
+-	int result;
+-	u8  misc_reg03;
+ 	struct us_data *us;
+ 	struct ene_ub6250_info *info;
++	int result;
+ 
+ 	result = usb_stor_probe1(&us, intf, id,
+ 		   (id - ene_ub6250_usb_ids) + ene_ub6250_unusual_dev_list,
+@@ -2354,26 +2407,7 @@ static int ene_ub6250_probe(struct usb_interface *intf,
+ 	us->transport_reset = usb_stor_Bulk_reset;
+ 	us->max_lun = 0;
+ 
+-	result = usb_stor_probe2(us);
+-	if (result)
+-		return result;
+-
+-	/* probe card type */
+-	mutex_lock(&us->dev_mutex);
+-	result = ene_get_card_type(us, REG_CARD_STATUS, info->bbuf);
+-	mutex_unlock(&us->dev_mutex);
+-	if (result != USB_STOR_XFER_GOOD) {
+-		usb_stor_disconnect(intf);
+-		return USB_STOR_TRANSPORT_ERROR;
+-	}
+-
+-	misc_reg03 = info->bbuf[0];
+-	if (!(misc_reg03 & 0x01)) {
+-		pr_info("ums_eneub6250: This driver only supports SD/MS cards. "
+-			"It does not support SM cards.\n");
+-	}
+-
+-	return result;
++	return usb_stor_probe2(us);
+ }
+ 
+ 
+diff --git a/drivers/usb/storage/onetouch.c b/drivers/usb/storage/onetouch.c
+--- a/drivers/usb/storage/onetouch.c
++++ b/drivers/usb/storage/onetouch.c
+@@ -237,16 +237,16 @@ static int onetouch_connect_input(struct us_data *ss)
+ 	onetouch->irq->transfer_dma = onetouch->data_dma;
+ 	onetouch->irq->transfer_flags |= URB_NO_TRANSFER_DMA_MAP;
+ 
++	error = input_register_device(onetouch->dev);
++	if (error)
++		goto fail3;
++
+ 	ss->extra_destructor = onetouch_release_input;
+ 	ss->extra = onetouch;
+ #ifdef CONFIG_PM
+ 	ss->suspend_resume_hook = usb_onetouch_pm_hook;
+ #endif
+ 
+-	error = input_register_device(onetouch->dev);
+-	if (error)
+-		goto fail3;
+-
+ 	return 0;
+ 
+  fail3:	usb_free_urb(onetouch->irq);
+diff --git a/drivers/usb/storage/scsiglue.c b/drivers/usb/storage/scsiglue.c
+--- a/drivers/usb/storage/scsiglue.c
++++ b/drivers/usb/storage/scsiglue.c
+@@ -593,6 +593,10 @@ static ssize_t max_sectors_store(struct device *dev, struct device_attribute *at
+ 		return -EINVAL;
+ 
+ 	lim = queue_limits_start_update(sdev->request_queue);
++	if (ms < PAGE_SECTORS || ms < lim.logical_block_size >> SECTOR_SHIFT) {
++		queue_limits_cancel_update(sdev->request_queue);
++		return -EINVAL;
++	}
+ 	lim.max_hw_sectors = ms;
+ 	ret = queue_limits_commit_update_frozen(sdev->request_queue, &lim);
+ 	if (ret)
+diff --git a/drivers/usb/storage/shuttle_usbat.c b/drivers/usb/storage/shuttle_usbat.c
+--- a/drivers/usb/storage/shuttle_usbat.c
++++ b/drivers/usb/storage/shuttle_usbat.c
+@@ -1038,6 +1038,8 @@ static int usbat_set_transport(struct us_data *us,
+ 		break;
+ 
+ 	case USBAT_DEV_FLASH:
++		/* The ATA sector size of these readers is fixed at 512 bytes */
++		info->ssize = 0x200;
+ 		us->transport = usbat_flash_transport;
+ 		break;
+ 	}
+@@ -1703,8 +1705,6 @@ static int usbat_flash_transport(struct scsi_cmnd * srb, struct us_data *us)
+ 		if (rc != USB_STOR_TRANSPORT_GOOD)
+ 			return rc;
+ 
+-		/* hard coded 512 byte sectors as per ATA spec */
+-		info->ssize = 0x200;
+ 		usb_stor_dbg(us, "READ_CAPACITY: %ld sectors, %ld bytes per sector\n",
+ 			     info->sectors, info->ssize);
+ 
+diff --git a/drivers/usb/storage/transport.c b/drivers/usb/storage/transport.c
+--- a/drivers/usb/storage/transport.c
++++ b/drivers/usb/storage/transport.c
+@@ -378,12 +378,17 @@ static int usb_stor_intr_transfer(struct us_data *us, void *buf,
+ }
+ 
+ /*
+- * Transfer one buffer via bulk pipe, without timeouts, but allowing early
+- * termination.  Return codes are USB_STOR_XFER_xxx.  If the bulk pipe
+- * stalls during the transfer, the halt is automatically cleared.
++ * Transfer one buffer via bulk pipe, allowing early termination.  Return
++ * codes are USB_STOR_XFER_xxx.  If the bulk pipe stalls during the
++ * transfer, the halt is automatically cleared.
++ *
++ * A nonzero @timeout bounds the wait for URB completion, in jiffies.  It
++ * must only be used for transfers which are not part of a SCSI command:
++ * those rely on the command's timeout and abort handling.
+  */
+-int usb_stor_bulk_transfer_buf(struct us_data *us, unsigned int pipe,
+-	void *buf, unsigned int length, unsigned int *act_len)
++int usb_stor_bulk_transfer_buf_timeout(struct us_data *us, unsigned int pipe,
++				       void *buf, unsigned int length,
++				       unsigned int *act_len, int timeout)
+ {
+ 	int result;
+ 
+@@ -392,14 +397,26 @@ int usb_stor_bulk_transfer_buf(struct us_data *us, unsigned int pipe,
+ 	/* fill and submit the URB */
+ 	usb_fill_bulk_urb(us->current_urb, us->pusb_dev, pipe, buf, length,
+ 		      usb_stor_blocking_completion, NULL);
+-	result = usb_stor_msg_common(us, 0);
++	result = usb_stor_msg_common(us, timeout);
+ 
+ 	/* store the actual length of the data transferred */
+ 	if (act_len)
+ 		*act_len = us->current_urb->actual_length;
+-	return interpret_urb_result(us, pipe, length, result, 
++	return interpret_urb_result(us, pipe, length, result,
+ 			us->current_urb->actual_length);
+ }
++EXPORT_SYMBOL_GPL(usb_stor_bulk_transfer_buf_timeout);
++
++/*
++ * Same as usb_stor_bulk_transfer_buf_timeout() with an unbounded wait.
++ */
++int usb_stor_bulk_transfer_buf(struct us_data *us, unsigned int pipe,
++			       void *buf, unsigned int length,
++			       unsigned int *act_len)
++{
++	return usb_stor_bulk_transfer_buf_timeout(us, pipe, buf, length,
++			act_len, 0);
++}
+ EXPORT_SYMBOL_GPL(usb_stor_bulk_transfer_buf);
+ 
+ /*
+diff --git a/drivers/usb/storage/transport.h b/drivers/usb/storage/transport.h
+--- a/drivers/usb/storage/transport.h
++++ b/drivers/usb/storage/transport.h
+@@ -77,6 +77,11 @@ extern int usb_stor_clear_halt(struct us_data *us, unsigned int pipe);
+ extern int usb_stor_ctrl_transfer(struct us_data *us, unsigned int pipe,
+ 		u8 request, u8 requesttype, u16 value, u16 index,
+ 		void *data, u16 size);
++extern int usb_stor_bulk_transfer_buf_timeout(struct us_data *us,
++					      unsigned int pipe, void *buf,
++					      unsigned int length,
++					      unsigned int *act_len,
++					      int timeout);
+ extern int usb_stor_bulk_transfer_buf(struct us_data *us, unsigned int pipe,
+ 		void *buf, unsigned int length, unsigned int *act_len);
+ extern int usb_stor_bulk_transfer_sg(struct us_data *us, unsigned int pipe,
+diff --git a/drivers/usb/storage/unusual_devs.h b/drivers/usb/storage/unusual_devs.h
+--- a/drivers/usb/storage/unusual_devs.h
++++ b/drivers/usb/storage/unusual_devs.h
+@@ -1168,6 +1168,25 @@ UNUSUAL_DEV( 0x07cf, 0x1167, 0x0100, 0x0100,
+ 		"EX-N1 DigitalCamera",
+ 		USB_SC_8070, USB_PR_DEVICE, NULL, 0),
+ 
++/*
++ * CASIO calculators using UMS for "USB Key" mode always
++ * reports non-zero residue when the transfer length is larger
++ * than 4096 bytes.
++ *
++ * Reported by Thomas Touhey <thomas@touhey.fr>
++ * and augmented by 0v0katai <0v0katai@gmail.com>
++ */
++UNUSUAL_DEV( 0x07cf, 0x6102, 0x0100, 0x0100,
++	     "Casio",
++	     "fx-CP400",
++	     USB_SC_DEVICE, USB_PR_DEVICE, NULL,
++	     US_FL_IGNORE_RESIDUE ),
++UNUSUAL_DEV( 0x07cf, 0x6103, 0x0100, 0x0100,
++	     "Casio",
++	     "fx-CG50",
++	     USB_SC_DEVICE, USB_PR_DEVICE, NULL,
++	     US_FL_IGNORE_RESIDUE ),
++
+ /* Submitted by Hartmut Wahl <hwahl@hwahl.de>*/
+ UNUSUAL_DEV( 0x0839, 0x000a, 0x0001, 0x0001,
+ 		"Samsung",
+diff --git a/drivers/usb/storage/unusual_ene_ub6250.h b/drivers/usb/storage/unusual_ene_ub6250.h
+--- a/drivers/usb/storage/unusual_ene_ub6250.h
++++ b/drivers/usb/storage/unusual_ene_ub6250.h
+@@ -5,6 +5,6 @@
+ UNUSUAL_DEV(0x0cf2, 0x6250, 0x0000, 0x9999,
+ 		"ENE",
+ 		"ENE UB6250 reader",
+-		USB_SC_DEVICE, USB_PR_DEVICE, NULL, 0),
++		USB_SC_DEVICE, USB_PR_DEVICE, ene_ub6250_init, 0),
+ 
+ #endif /* defined(CONFIG_USB_STORAGE_ENE_UB6250) || ... */
+diff --git a/drivers/usb/typec/anx7411.c b/drivers/usb/typec/anx7411.c
+--- a/drivers/usb/typec/anx7411.c
++++ b/drivers/usb/typec/anx7411.c
+@@ -552,7 +552,7 @@ static int anx7411_typec_register_altmode(struct anx7411_data *ctx,
+ 					  int svid, int vdo)
+ {
+ 	struct device *dev = &ctx->spi_client->dev;
+-	struct typec_altmode_desc desc;
++	struct typec_altmode_desc desc = {};
+ 	int err;
+ 	int i;
+ 
+diff --git a/drivers/usb/typec/class.c b/drivers/usb/typec/class.c
+--- a/drivers/usb/typec/class.c
++++ b/drivers/usb/typec/class.c
+@@ -2684,7 +2684,7 @@ void typec_port_register_altmodes(struct typec_port *port,
+ 	struct typec_altmode **altmodes, size_t n)
+ {
+ 	struct fwnode_handle *child;
+-	struct typec_altmode_desc desc;
++	struct typec_altmode_desc desc = {};
+ 	struct typec_altmode *alt;
+ 	size_t index = 0;
+ 	u16 svid;
+diff --git a/drivers/usb/typec/mux.c b/drivers/usb/typec/mux.c
+--- a/drivers/usb/typec/mux.c
++++ b/drivers/usb/typec/mux.c
+@@ -81,7 +81,7 @@ static void *typec_switch_match(const struct fwnode_handle *fwnode,
+  */
+ struct typec_switch *fwnode_typec_switch_get(struct fwnode_handle *fwnode)
+ {
+-	struct typec_switch_dev *sw_devs[TYPEC_MUX_MAX_DEVS];
++	struct typec_switch_dev *sw_devs[TYPEC_MUX_MAX_DEVS] = { };
+ 	struct typec_switch *sw;
+ 	int count;
+ 	int err;
+diff --git a/drivers/usb/typec/mux/tusb1046.c b/drivers/usb/typec/mux/tusb1046.c
+--- a/drivers/usb/typec/mux/tusb1046.c
++++ b/drivers/usb/typec/mux/tusb1046.c
+@@ -43,11 +43,17 @@ static int tusb1046_mux_set(struct typec_mux_dev *mux,
+ 	struct tusb1046_priv *priv = typec_mux_get_drvdata(mux);
+ 	struct i2c_client *client = priv->client;
+ 	struct device *dev = &client->dev;
++	unsigned long req = state->mode;
+ 	int mode, val, ret = 0;
+ 
+-	if (state->mode >= TYPEC_STATE_MODAL &&
+-	    state->alt->svid != USB_TYPEC_DP_SID)
+-		return -EINVAL;
++	if (req >= TYPEC_STATE_MODAL) {
++		/* USB and accessory modes: not the DP pin assignments */
++		if (!state->alt)
++			req = req == TYPEC_MODE_USB3 ? TYPEC_STATE_USB :
++						       TYPEC_STATE_SAFE;
++		else if (state->alt->svid != USB_TYPEC_DP_SID)
++			return -EINVAL;
++	}
+ 
+ 	dev_dbg(dev, "mux mode requested: %lu\n", state->mode);
+ 
+@@ -60,7 +66,7 @@ static int tusb1046_mux_set(struct typec_mux_dev *mux,
+ 		goto out_unlock;
+ 	}
+ 
+-	switch (state->mode) {
++	switch (req) {
+ 	case TYPEC_STATE_USB:
+ 		mode = TUSB1046_CTLSEL_USB3;
+ 		break;
+diff --git a/drivers/usb/typec/tcpm/tcpm.c b/drivers/usb/typec/tcpm/tcpm.c
+--- a/drivers/usb/typec/tcpm/tcpm.c
++++ b/drivers/usb/typec/tcpm/tcpm.c
+@@ -542,6 +542,7 @@ struct tcpm_port {
+ 	struct kthread_work enable_frs;
+ 	struct hrtimer vdm_discovery_timer;
+ 	struct kthread_work vdm_discovery_work;
++	bool vdm_discovery_armed;
+ 	bool state_machine_running;
+ 	/* Set to true when VDM State Machine has following actions. */
+ 	bool vdm_sm_running;
+@@ -1768,15 +1769,20 @@ static void mod_enable_frs_delayed_work(struct tcpm_port *port, unsigned int del
+ 	}
+ }
+ 
++/*
++ * Called with port->lock held, which the work takes, and not only from the
++ * worker: the work cannot be waited for.  It does nothing unless it is armed.
++ */
+ static void mod_vdm_discovery_cancel_delayed_work(struct tcpm_port *port)
+ {
+ 	hrtimer_cancel(&port->vdm_discovery_timer);
+-	if (port->wq)
+-		kthread_cancel_work_sync(&port->vdm_discovery_work);
++	port->vdm_discovery_armed = false;
+ }
+ 
+ static void mod_vdm_discovery_delayed_work(struct tcpm_port *port, unsigned int delay_ms)
+ {
++	port->vdm_discovery_armed = true;
++
+ 	if (delay_ms) {
+ 		hrtimer_start(&port->vdm_discovery_timer, ms_to_ktime(delay_ms), HRTIMER_MODE_REL);
+ 	} else {
+@@ -7295,6 +7301,10 @@ static void tcpm_vdm_discovery_work(struct kthread_work *work)
+ 
+ 	mutex_lock(&port->lock);
+ 
++	if (!port->vdm_discovery_armed)
++		goto unlock;
++	port->vdm_discovery_armed = false;
++
+ 	tcpm_log_force(port, "%s state [%s]", __func__,
+ 		       vdm_discovery_state_strings[port->vdm_discovery_state]);
+ 
+diff --git a/drivers/usb/typec/ucsi/ucsi_acpi.c b/drivers/usb/typec/ucsi/ucsi_acpi.c
+--- a/drivers/usb/typec/ucsi/ucsi_acpi.c
++++ b/drivers/usb/typec/ucsi/ucsi_acpi.c
+@@ -216,6 +216,39 @@ static const struct ucsi_operations ucsi_gram_ops = {
+ 	.async_control = ucsi_acpi_async_control
+ };
+ 
++static int ucsi_dell_sync_control(struct ucsi *ucsi, u64 command, u32 *cci,
++				  void *val, size_t len, void *msg_out,
++				  size_t msg_out_size)
++{
++	int ret;
++
++	ret = ucsi_sync_control_common(ucsi, command, cci, val, len,
++				       msg_out, msg_out_size);
++	if (ret < 0)
++		return ret;
++
++	if (UCSI_COMMAND(command) == UCSI_GET_CAPABILITY && val) {
++		struct ucsi_capability *cap = val;
++
++		if (cap->features & UCSI_CAP_ALT_MODE_DETAILS) {
++			dev_warn(ucsi->dev,
++				 "Firmware bug: broken altmode details reporting, disabling\n");
++			cap->features &= ~UCSI_CAP_ALT_MODE_DETAILS;
++		}
++	}
++
++	return ret;
++}
++
++static const struct ucsi_operations ucsi_dell_ops = {
++	.read_version = ucsi_acpi_read_version,
++	.read_cci = ucsi_acpi_read_cci,
++	.poll_cci = ucsi_acpi_poll_cci,
++	.read_message_in = ucsi_acpi_read_message_in,
++	.sync_control = ucsi_dell_sync_control,
++	.async_control = ucsi_acpi_async_control
++};
++
+ static const struct dmi_system_id ucsi_acpi_quirks[] = {
+ 	{
+ 		.matches = {
+@@ -239,6 +272,14 @@ static const struct dmi_system_id ucsi_acpi_quirks[] = {
+ 		},
+ 		.driver_data = (void *)&ucsi_gram_ops,
+ 	},
++	{
++		.ident = "Dell XPS",
++		.matches = {
++			DMI_MATCH(DMI_SYS_VENDOR, "Dell Inc."),
++			DMI_MATCH(DMI_PRODUCT_NAME, "XPS"),
++		},
++		.driver_data = (void *)&ucsi_dell_ops,
++	},
+ 	{ }
+ };
+ 
+diff --git a/drivers/usb/usbip/vhci_rx.c b/drivers/usb/usbip/vhci_rx.c
+--- a/drivers/usb/usbip/vhci_rx.c
++++ b/drivers/usb/usbip/vhci_rx.c
+@@ -79,6 +79,7 @@ static void vhci_recv_ret_submit(struct vhci_device *vdev,
+ 	/* recv transfer buffer */
+ 	if (usbip_recv_xbuff(ud, urb) < 0) {
+ 		urb->status = -EPROTO;
++		urb->actual_length = 0;
+ 		goto error;
+ 	}
+ 
+diff --git a/drivers/usb/usbip/vudc_tx.c b/drivers/usb/usbip/vudc_tx.c
+--- a/drivers/usb/usbip/vudc_tx.c
++++ b/drivers/usb/usbip/vudc_tx.c
+@@ -59,13 +59,13 @@ static int v_send_ret_unlink(struct vudc *udc, struct v_unlink *unlink)
+ 
+ 	ret = kernel_sendmsg(udc->ud.tcp_socket, &msg, iov,
+ 			     1, txsize);
++	kfree(unlink);
+ 	if (ret != txsize) {
+ 		usbip_event_add(&udc->ud, VUDC_EVENT_ERROR_TCP);
+ 		if (ret >= 0)
+ 			return -EPIPE;
+ 		return ret;
+ 	}
+-	kfree(unlink);
+ 
+ 	return txsize;
+ }
