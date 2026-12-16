@@ -1,0 +1,319 @@
+#!/bin/bash
+# aurora-flatpak-gl enable [--if-enabled]|disable [--remove]|status
+#
+# enable:  install org.freedesktop.Platform.GL.aurora for every aarch64 branch in
+#          the packaged OSTree repository (system installation, pinned so
+#          "flatpak uninstall --unused" keeps it), unpin any retired GL.aurora
+#          branches no longer in the repository without uninstalling them, and
+#          set the system-wide Flatpak overrides that point glvnd and the DRI
+#          loader at Aurora Mesa ahead of app-bundled drivers. Vulkan uses the
+#          merged GL extension directory directly via aurora_icd.aarch64.json
+#          and the priority-10 asahi_icd.aarch64.json shadow mask so runtime
+#          branches without GL.aurora keep their own Vulkan ICDs. Restart
+#          unmasked active user session units after successful setup so both
+#          upgrades and re-enables refresh user overrides immediately.
+#          With --if-enabled (used by post_upgrade), do nothing when an
+#          administrator has persisted a disable marker.
+# disable: stop active user session units, undo overrides and installed GL.aurora
+#          branches/remote, and persist a disable marker so upgrades keep it off.
+#          With --remove (used by pre_remove), remove the disable marker too.
+#          Override keys an administrator has changed or symlinked are left alone.
+set -u
+repo=${AURORA_FLATPAK_GL_REPO:-/usr/share/aurora-flatpak-gl/repo}
+remote=aurora-gl
+id=org.freedesktop.Platform.GL.aurora
+a64=/usr/lib/aarch64-linux-gnu/GL
+overrides=${AURORA_FLATPAK_GL_OVERRIDES:-/var/lib/flatpak/overrides/global}
+state_dir=${AURORA_FLATPAK_GL_STATE_DIR:-/var/lib/aurora-flatpak-gl}
+disabled_marker=$state_dir/disabled
+systemd_run_dir=${AURORA_FLATPAK_GL_SYSTEMD_RUN_DIR:-/run/systemd/system}
+
+egl_native="__EGL_VENDOR_LIBRARY_FILENAMES=$a64/glvnd/egl_vendor.d/50_mesa.json"
+dri_old_native="LIBGL_DRIVERS_PATH=$a64/lib/dri"
+dri_native="LIBGL_DRIVERS_PATH=$a64/aurora/lib/dri:$a64/lib/dri"
+# Legacy VK_DRIVER_FILES values from pre-release builds; cleaned up on upgrade
+# and disable, never written by enable.
+legacy_vk=(
+  "VK_DRIVER_FILES=$a64/vulkan/icd.d/aurora_icd.aarch64.json:$a64/vulkan/icd.d/lvp_icd.aarch64.json"
+  "VK_DRIVER_FILES=$a64/vulkan/icd.d/asahi_icd.aarch64.json:$a64/vulkan/icd.d/lvp_icd.aarch64.json"
+)
+
+repo_refs() {
+  local d=$repo/refs/heads/runtime/$id/aarch64
+  [ -d "$d" ] && ls -1 "$d" | sort | sed "s|^|runtime/$id/aarch64/|"
+}
+
+installed_refs() {
+  local refs
+  refs=$(flatpak list --system --runtime --columns=ref) || {
+    echo "aurora-flatpak-gl: failed to query installed runtimes" >&2
+    return 1
+  }
+  printf '%s\n' "$refs" | grep "^$id/aarch64/" | sed 's|^|runtime/|'
+}
+
+remote_names() {
+  flatpak remotes --system --show-disabled --columns=name || {
+    echo "aurora-flatpak-gl: failed to query remotes" >&2
+    return 1
+  }
+}
+
+# Add the remote, or point it at the repository if it exists. The caller
+# passes the names it has already listed, so a failed query is not "absent".
+add_remote() {
+  local name=$1 url=$2 title=$3 remotes=$4
+  if grep -qxF "$name" <<< "$remotes"; then
+    flatpak remote-modify --system --enable --url="$url" "$name"
+  else
+    flatpak remote-add --system --no-gpg-verify --no-enumerate --no-use-for-deps \
+      --title="$title" "$name" "$url"
+  fi
+}
+
+active_user_uids() {
+  local unit uid
+  command -v systemctl >/dev/null 2>&1 || return 0
+  [ -d "$systemd_run_dir" ] || return 0
+  if command -v systemd-detect-virt >/dev/null 2>&1 &&
+     systemd-detect-virt -q --chroot 2>/dev/null; then
+    return 0
+  fi
+  for unit in $(systemctl --system list-units --type=service --state=active \
+      --no-legend --plain 'user@*.service' 2>/dev/null | awk '{print $1}'); do
+    uid=${unit#user@}
+    uid=${uid%.service}
+    case $uid in
+      ''|*[!0-9]*) continue ;;
+    esac
+    printf '%s\n' "$uid"
+  done
+}
+
+start_user_units() {
+  local uid state
+  for uid in $(active_user_uids); do
+    state=$(systemctl --user -M "${uid}@.host" is-enabled aurora-flatpak-gl-user.service 2>/dev/null || true)
+    case $state in
+      masked|masked-runtime|disabled|not-found) continue ;;
+    esac
+    systemctl --user -M "${uid}@.host" restart aurora-flatpak-gl-user.service 2>/dev/null || true
+  done
+}
+
+stop_user_units() {
+  local uid
+  for uid in $(active_user_uids); do
+    systemctl --user -M "${uid}@.host" stop aurora-flatpak-gl-user.service 2>/dev/null || true
+  done
+}
+
+is_unset_in_overrides() {
+  local key=$1 section='' line v item
+  local -a items=()
+  [ ! -L "$overrides" ] && [ -f "$overrides" ] || return 1
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%$'\r'}
+    line=${line#"${line%%[![:space:]]*}"}
+    line=${line%"${line##*[![:space:]]}"}
+    case $line in
+      \[*\]) section=$line; continue ;;
+    esac
+    [ "$section" = '[Context]' ] || continue
+    case $line in
+      unset-environment=*)
+        v=${line#unset-environment=}
+        IFS=';' read -ra items <<< "$v"
+        for item in "${items[@]}"; do
+          [ "$item" = "$key" ] && return 0
+        done
+        ;;
+    esac
+  done < "$overrides"
+  return 1
+}
+
+install_ref() {
+  flatpak install --system --noninteractive -y --or-update "$1" "$2" || return 1
+  # Unpinned, "flatpak uninstall --unused" would remove it.
+  flatpak pin --system "$2" >/dev/null || return 1
+}
+
+# Remove exactly the given lines from the overrides file.
+remove_overrides() {
+  # Never replace or delete an administrator's symlink (or /dev/null mask).
+  [ ! -L "$overrides" ] && [ -f "$overrides" ] || return 0
+  local tmp output_fd filter_rc=0 content_rc pat pats=()
+  for pat in "$@"; do pats+=(-e "$pat"); done
+  # Work beside the target so replacement is a rename, never a partial copy.
+  # mktemp owns a unique file; an unrelated overrides.tmp must stay untouched.
+  tmp=$(mktemp -- "$overrides.XXXXXX") || {
+    echo "aurora-flatpak-gl: cannot create override cleanup file for $overrides" >&2
+    return 1
+  }
+  # Check the redirection separately: a shell open failure can also return 1,
+  # whereas grep returning 1 means the filter validly selected no lines.
+  if exec {output_fd}>"$tmp"; then
+    grep -vxF "${pats[@]}" "$overrides" >&"$output_fd" || filter_rc=$?
+    exec {output_fd}>&- || filter_rc=2
+  else
+    filter_rc=2
+  fi
+  if [ "$filter_rc" -gt 1 ]; then
+    echo "aurora-flatpak-gl: cannot filter overrides in $overrides" >&2
+  else
+    # grep's no-selected-lines status is valid, including an empty result.
+    grep -qvE '^(\[.*\]|[[:space:]]*)$' "$tmp"
+    content_rc=$?
+    case $content_rc in
+      0)
+        # Apply metadata only after writing, keeping restrictive modes and ACLs.
+        if ! cp --attributes-only --preserve=mode,ownership,timestamps -- "$overrides" "$tmp"; then
+          echo "aurora-flatpak-gl: cannot preserve override metadata for $overrides" >&2
+        elif ! mv -fT -- "$tmp" "$overrides"; then
+          echo "aurora-flatpak-gl: cannot replace overrides in $overrides" >&2
+        else
+          return 0
+        fi
+        ;;
+      1)
+        # Remove only after inspection succeeds, without first rewriting the
+        # original: a failed final removal leaves all its content retryable.
+        if ! rm -f -- "$tmp"; then
+          echo "aurora-flatpak-gl: cannot remove override cleanup file $tmp" >&2
+          return 1
+        fi
+        rm -f -- "$overrides" || {
+          echo "aurora-flatpak-gl: cannot remove empty overrides in $overrides" >&2
+          return 1
+        }
+        return 0
+        ;;
+      *) echo "aurora-flatpak-gl: cannot inspect override cleanup file $tmp" >&2 ;;
+    esac
+  fi
+  # Every failed preparation leaves the original intact. Clean only our temp.
+  rm -f -- "$tmp" || echo "aurora-flatpak-gl: cannot remove override cleanup file $tmp" >&2
+  return 1
+}
+
+enable() {
+  local if_enabled=0
+  case ${1-} in
+    '') ;;
+    --if-enabled) if_enabled=1 ;;
+    *) echo "usage: $0 enable [--if-enabled]" >&2; return 2 ;;
+  esac
+  if [ "$if_enabled" -eq 1 ] && [ -e "$disabled_marker" ]; then
+    return 0
+  fi
+  rm -f -- "$disabled_marker"
+  rmdir -- "$state_dir" 2>/dev/null || true
+
+  [ -d "$repo/objects" ] || { echo "aurora-flatpak-gl: no repository at $repo" >&2; return 1; }
+  local active_refs existing_refs remotes ref rc=0
+  active_refs=$(repo_refs)
+  [ -n "$active_refs" ] || { echo "aurora-flatpak-gl: no aarch64 GL.aurora branches in $repo" >&2; return 1; }
+  remotes=$(remote_names) || return 1
+  add_remote "$remote" "file://$repo" "Aurora Mesa (local)" "$remotes" || return 1
+  for ref in $active_refs; do
+    install_ref "$remote" "$ref" || rc=1
+  done
+  # Retire older installed GL.aurora branches no longer shipped in the packaged
+  # repository by unpinning them (never uninstalling them), so existing apps on
+  # older runtimes keep working until "flatpak uninstall --unused" reclaims them.
+  if existing_refs=$(installed_refs); then
+    for ref in $existing_refs; do
+      if ! grep -qxF "$ref" <<< "$active_refs"; then
+        flatpak pin --system --remove "$ref" >/dev/null 2>&1 || true
+      fi
+    done
+  else
+    rc=1
+  fi
+  if [ ! -L "$overrides" ]; then
+    remove_overrides "${legacy_vk[@]}" || rc=1
+    local line key
+    for line in "$egl_native" "$dri_native"; do
+      key=${line%%=*}
+      # Only replace exact values written by this package. An administrator's
+      # setting for the same key wins even if a packaged line is also present.
+      local managed=() value
+      for value in "$egl_native" "$dri_old_native" "$dri_native"; do
+        [ "${value%%=*}" != "$key" ] || managed+=(-e "$value")
+      done
+      if is_unset_in_overrides "$key"; then
+        continue
+      fi
+      if [ -f "$overrides" ] && grep -q "^$key=" "$overrides" &&
+         grep "^$key=" "$overrides" | grep -qvxF "${managed[@]}"; then
+        continue
+      fi
+      # Flatpak replaces the existing value for each environment key.
+      flatpak override --system --env="$line" || rc=1
+    done
+  fi
+  if [ "$rc" -eq 0 ]; then
+    start_user_units
+  fi
+  return $rc
+}
+
+disable() {
+  local removing=0
+  case ${1-} in
+    '') ;;
+    --remove) removing=1 ;;
+    *) echo "usage: $0 disable [--remove]" >&2; return 2 ;;
+  esac
+  if [ "$removing" -eq 0 ]; then
+    mkdir -p -- "$state_dir" || {
+      echo "aurora-flatpak-gl: cannot create state directory $state_dir" >&2
+      return 1
+    }
+    : > "$disabled_marker" || {
+      echo "aurora-flatpak-gl: cannot write disable marker $disabled_marker" >&2
+      return 1
+    }
+  fi
+  stop_user_units
+  local refs remotes ref rc=0
+  # Query both before changing anything: failure is not an empty installation.
+  refs=$(installed_refs) || return 1
+  remotes=$(remote_names) || return 1
+  remove_overrides "${legacy_vk[@]}" "$egl_native" "$dri_old_native" "$dri_native" || return 1
+  for ref in $refs; do
+    # A ref that was never pinned has no pattern to remove; that is fine.
+    flatpak pin --system --remove "$ref" >/dev/null 2>&1 || true
+    flatpak uninstall --system --noninteractive -y "$ref" || rc=1
+  done
+  if grep -qxF "$remote" <<< "$remotes"; then
+    flatpak remote-delete --system --force "$remote" || rc=1
+  fi
+  if [ "$removing" -eq 1 ]; then
+    rm -f -- "$disabled_marker"
+    rmdir -- "$state_dir" 2>/dev/null || true
+  fi
+  return $rc
+}
+
+status() {
+  local refs
+  refs=$(installed_refs) || return 1
+  if [ -e "$disabled_marker" ]; then
+    echo "state: disabled ($disabled_marker)"
+  else
+    echo "state: enabled"
+  fi
+  echo "repository branches:"; repo_refs | sed 's/^/  /'
+  echo "installed:"; printf '%s\n' "$refs" | sed 's/^/  /'
+  echo "system override ($overrides):"; [ -f "$overrides" ] && sed 's/^/  /' "$overrides"
+  echo "FLATPAK_GL_DRIVERS=${FLATPAK_GL_DRIVERS-}"
+}
+
+case ${1-} in
+  enable) enable "${2-}" ;;
+  disable) disable "${2-}" ;;
+  status) status ;;
+  *) echo "usage: $0 enable [--if-enabled]|disable [--remove]|status" >&2; exit 2 ;;
+esac
