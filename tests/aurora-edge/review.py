@@ -165,19 +165,19 @@ class MesaRecipeTests(unittest.TestCase):
             (0, f'{llvm23} {llvm24}', '', 0, True, 1),
             (0, llvm23, llvm23, 0, True, 1),
             (0, llvm23, 'libSPIRV-Tools.so', 0, True, 1)]
-        # (libRusticlOpenCL's NEEDED, it is executable, the ICD file exists, expected)
+        # (libRusticlOpenCL's NEEDED, it is executable, the ICD file exists, expected, expected_err)
         rusticl_cases = [
-            (f'{llvm23} {spirv}', True, True, 0),
-            (f'{llvm24} {spirv}', True, True, 1),
-            (spirv, True, True, 1),
-            (f'{llvm23} {spirv} libgallium-26.3.0-devel.so', True, True, 1),
-            (f'{llvm23} {spirv}', False, True, 1),
-            (f'{llvm23} {spirv}', True, False, 1)]
-        matrix = [case + (f'{case[1].split(" ")[0]} {spirv}', True, True) for case in cases]
-        matrix += [(0, llvm23, '', 0, True, expected, needed, executable, icd)
-                   for needed, executable, icd, expected in rusticl_cases]
+            (f'{llvm23} {spirv}', True, True, 0, ''),
+            (f'{llvm24} {spirv}', True, True, 1, f'libRusticlOpenCL links {llvm24}, libgallium {llvm23}'),
+            (spirv, True, True, 1, f'libRusticlOpenCL links no LLVM, libgallium {llvm23}'),
+            (f'{llvm23} {spirv} libgallium-26.3.0-devel.so', True, True, 1, 'libRusticlOpenCL must not link this build\'s libgallium'),
+            (f'{llvm23} {spirv}', False, True, 1, 'makepkg would not version the libLLVM.so depend from'),
+            (f'{llvm23} {spirv}', True, False, 1, 'Missing Rusticl ICD file')]
+        matrix = [case + (f'{case[1].split(" ")[0]} {spirv}', True, True, '') for case in cases]
+        matrix += [(0, llvm23, '', 0, True, expected, needed, executable, icd, expected_err)
+                   for needed, executable, icd, expected, expected_err in rusticl_cases]
         for index, (test_status, gallium, other, reader_status, executable, expected,
-                    rusticl, rusticl_executable, icd) in enumerate(matrix):
+                    rusticl, rusticl_executable, icd, expected_err) in enumerate(matrix):
             with self.subTest(tests=test_status, gallium=gallium, other=other, reader=reader_status,
                               executable=executable, rusticl=rusticl,
                               rusticl_executable=rusticl_executable, icd=icd), \
@@ -188,7 +188,7 @@ class MesaRecipeTests(unittest.TestCase):
                 gallium_file = stage / 'libgallium-26.3.0-devel.so'
                 gallium_file.write_bytes(b'fixture')
                 gallium_file.chmod(0o755 if executable else 0o644)
-                other_file = stage / 'libvulkan_asahi.so'
+                other_file = stage / 'libvulkan_aurora.so'
                 other_file.write_bytes(b'fixture')
                 other_file.chmod(0o755)
                 rusticl_file = root / 'rusticl-stage/usr/lib/libRusticlOpenCL.so.1.0.0'
@@ -210,6 +210,8 @@ class MesaRecipeTests(unittest.TestCase):
                 if index < len(cases):
                     # A libgallium case must fail on libgallium, not on the later Rusticl guard.
                     self.assertNotIn('libRusticlOpenCL', result.stderr)
+                elif expected_err:
+                    self.assertIn(expected_err, result.stderr)
                 self.assertIn('test -C build --print-errorlogs', result.stdout)
 
 
