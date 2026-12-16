@@ -907,3 +907,21 @@ the non-hotplug port at device 0, function 0 on the observed JHL9480
 switch behind a Goshen Ridge dock on this Surface family. Enumeration
 continues on timeout. The match uses the bridge topology, so other
 adapters with the same switches can also incur the wait.
+
+### X1E GPIO wakeups bypass the PDC again (`3095`)
+
+`3095` sets `nwakeirq_map` back to 0 in the X1E80100 TLMM driver, as
+before 77fbc756d9cb (7.3), so wake-capable GPIO interrupts are handled
+by the TLMM and not handed to the PDC. On the Lenovo ThinkPad T14s Gen 6
+(X1E78100), whose firmware leaves the PDC in secondary-controller mode
+(`2137` reports SCM refusing pass-through with -22), the PDC route broke
+the lid switch (TLMM 92) even with `2180`: awake it missed about one
+change in five (4 of 5 closes seen), and with the lid armed as a wake
+source every lid-closed suspend hung (5 of 5, s2idle and deep). With
+`3095` on a 7.3.6-47 test kernel, 5 of 5 closes and opens were seen
+(10 interrupts for 10 changes) and 3 of 3 lid-closed s2idle suspends,
+63 s to 9 min, resumed when the lid was opened. It changes every X1E and
+X1P laptop, as 77fbc756d9cb did, and has only been measured on the
+T14s Gen 6. With no PDC parent, `2180`'s dual-edge errata no longer
+applies. It does not fix "deep" waking itself after about 3 s on the
+T14s, which happens either way.
