@@ -319,7 +319,7 @@ class EdgeMetadataTests(unittest.TestCase):
             kernel['provides'],
             ['WIREGUARD-MODULE', f'linux-asahi={ver}'],
         )
-        self.assertEqual(headers['depends'], ['pahole'])
+        self.assertEqual(headers['depends'], ['pahole', 'clang', 'lld', 'llvm'])
         self.assertCountEqual(
             headers['provides'],
             ['LINUX-HEADERS', f'linux-asahi-headers={ver}'],
