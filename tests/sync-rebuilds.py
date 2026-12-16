@@ -321,7 +321,7 @@ class SyncRebuildsTest(unittest.TestCase):
 
     def test_real_pkgbuilds_rewrite_and_validate(self) -> None:
         checked = 0
-        for name in ("omarchy-hyprland-titlebars", "omarchy-mlx", "linux-omarchy-dtbs", "hyprland", "sunshine"):
+        for name in ("omarchy-hyprland-titlebars", "omarchy-mlx", "linux-omarchy-dtbs", "linux-omarchy-efi-signed", "hyprland", "sunshine"):
             src = ROOT / "pkgbuilds" / name
             if not (src / "PKGBUILD").is_file():
                 continue

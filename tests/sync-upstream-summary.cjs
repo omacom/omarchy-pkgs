@@ -368,7 +368,7 @@ test('notification and summary escape package names', async t => {
 });
 
 const upstreamWorkflow = readFileSync(join(__dirname, '../.github/workflows/sync-upstream.yml'), 'utf8');
-const scopeStep = upstreamWorkflow.match(/- name: Select the package group[\s\S]*?(?=\n      # Runs in an Arch)/)[0];
+const scopeStep = upstreamWorkflow.match(/- name: Select the package group[\s\S]*?(?=\n      (?:#[^\n]*\n      )*- name: )/)[0];
 const scopeScript = scopeStep.split('        run: |\n')[1].split('\n')
   .map(line => line.replace(/^          /, '')).join('\n');
 const cadenceExpression = scopeStep.match(/CADENCE: \$\{\{ (.+) \}\}/)[1];
@@ -589,4 +589,101 @@ test('unchanged PR with refused auto-merge still reports failure to Basecamp', a
   assert.equal(report.updates.failing, 1);
   assert.equal(report.updates.unchanged, 0);
   assert.match(f.outputs.content, /Auto-merge refused/);
+});
+
+test("sync-upstream.yml skips notify only on clean no-op runs", () => {
+  const notifyIf = upstreamWorkflow.match(/\n  notify:\n    needs: \[sync, prs\]\n    if: \$\{\{ (.+) \}\}\n/);
+  assert.ok(notifyIf, "sync-upstream.yml notify job must have an if expression");
+  const jsExpr = notifyIf[1];
+  const evalNotifyIf = (syncResult, prsResult, groups, isCancelled = false) =>
+    new Function("cancelled", "needs", `return (${jsExpr})`)(
+      () => isCancelled,
+      { sync: { result: syncResult, outputs: { groups } }, prs: { result: prsResult } },
+    );
+
+  assert.equal(evalNotifyIf("success", "skipped", "[]"), false, "green no-op with skipped prs skips notify");
+  assert.equal(evalNotifyIf("success", "success", "[]"), false, "green no-op with green prs skips notify");
+  assert.equal(evalNotifyIf("success", "skipped", ""), false, "green empty groups skips notify");
+  assert.equal(evalNotifyIf("success", "success", "[{\"branch\":\"x\",\"packages\":\"a\"}]"), true, "updates always run notify");
+  assert.equal(evalNotifyIf("success", "skipped", "[{\"branch\":\"x\",\"packages\":\"a\"}]"), true, "skipped prs with groups runs notify");
+  assert.equal(evalNotifyIf("success", "failure", "[]"), true, "failed prs runs notify");
+  assert.equal(evalNotifyIf("failure", "skipped", ""), true, "failed sync with no groups runs notify");
+  assert.equal(evalNotifyIf("failure", "skipped", "[]"), true, "failed sync with empty groups runs notify");
+  assert.equal(evalNotifyIf("failure", "success", "[{\"branch\":\"x\",\"packages\":\"a\"}]"), true, "failed sync with partial groups runs notify");
+  assert.equal(evalNotifyIf("failure", "failure", "[]", true), false, "cancelled run skips notify");
+});
+
+test("sync-upstream.yml exports close-superseded from the groups step", () => {
+  const syncJob = upstreamWorkflow.split("\n  sync:\n")[1].split("\n  prs:\n")[0];
+  assert.match(syncJob, /close-superseded: \$\{\{ steps\.groups\.outputs\.close-superseded \}\}/, "sync job must export close-superseded from groups step");
+});
+
+test("sync-upstream.yml gates close-superseded on remote lane branches via git ls-remote", t => {
+  const groupStep = upstreamWorkflow.match(/- name: Group the updates into PRs[\s\S]*?(?=\n      - name: Hand the updates)/)[0];
+  const groupScript = groupStep.split("        run: |\n")[1].split("\n")
+    .map(line => line.replace(/^          /, "")).join("\n")
+    .replace(".github/scripts/package-pr-groups.sh \"$PREFIX\" \"$RUNNER_TEMP/pins.patch\"", "printf %s \"$TEST_GROUPS\"");
+
+  const runCase = ({ branches, groups = "[]", closeSuperseded = "true", prefix = "auto/sync-five-minute", breakOrigin = false }) => {
+    const f = fixture(t, 0);
+    const bare = join(f.resultsPath, "origin.git");
+    const work = join(f.resultsPath, "work");
+    execFileSync("git", ["init", "-q", "--bare", bare]);
+    execFileSync("git", ["init", "-q", work]);
+    execFileSync("git", ["-C", work, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "--allow-empty", "-q", "-m", "init"]);
+    execFileSync("git", ["-C", work, "remote", "add", "origin", bare]);
+    for (const b of branches) {
+      execFileSync("git", ["-C", work, "push", "-q", "origin", `HEAD:refs/heads/${b}`]);
+    }
+    if (breakOrigin) {
+      execFileSync("git", ["-C", work, "remote", "set-url", "origin", join(f.resultsPath, "does-not-exist.git")]);
+    }
+    const out = join(f.resultsPath, "gh-out");
+    const res = spawnSync("bash", ["-euo", "pipefail", "-c", groupScript], {
+      cwd: work,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        PREFIX: prefix,
+        CLOSE_SUPERSEDED: closeSuperseded,
+        TEST_GROUPS: groups,
+        RUNNER_TEMP: f.resultsPath,
+        GITHUB_OUTPUT: out,
+      },
+    });
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    const parsed = Object.fromEntries(readFileSync(out, "utf8").trim().split("\n").map(line => {
+      const idx = line.indexOf("=");
+      return [line.slice(0, idx), line.slice(idx + 1)];
+    }));
+    return { parsed, stdout: res.stdout, stderr: res.stderr };
+  };
+
+  assert.equal(runCase({ branches: [] }).parsed["close-superseded"], "false", "no lane branches skips close-superseded");
+  assert.equal(
+    runCase({ branches: ["auto/track-branches-foo", "auto/sync-five-minute2", "other/auto/sync-five-minute"] }).parsed["close-superseded"],
+    "false", "unrelated branches skip close-superseded",
+  );
+  assert.equal(
+    runCase({
+      branches: ["auto/sync-five-minute-omarchy-dev-omarchy-settings-dev"],
+      groups: JSON.stringify([{ branch: "auto/sync-five-minute-omarchy-dev-omarchy-settings-dev", packages: "omarchy-dev omarchy-settings-dev" }]),
+    }).parsed["close-superseded"],
+    "false", "only refreshed branch on origin skips close-superseded",
+  );
+  assert.equal(
+    runCase({ branches: ["auto/sync-five-minute-stale"] }).parsed["close-superseded"],
+    "true", "stale lane branch runs close-superseded",
+  );
+  assert.equal(
+    runCase({ branches: ["auto/sync-five-minute"] }).parsed["close-superseded"],
+    "true", "retired bare prefix branch runs close-superseded",
+  );
+  assert.equal(
+    runCase({ branches: ["auto/sync-five-minute-stale"], closeSuperseded: "false" }).parsed["close-superseded"],
+    "false", "package-scoped run never enables close-superseded",
+  );
+  const failed = runCase({ branches: [], breakOrigin: true });
+  assert.equal(failed.parsed["close-superseded"], "true", "ls-remote failure fails safe to close-superseded=true");
+  assert.match(failed.stdout + failed.stderr, /::warning::/, "ls-remote failure logs warning");
 });

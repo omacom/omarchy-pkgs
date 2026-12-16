@@ -4,6 +4,7 @@
 # redirect without following it and hashes a new release's debs itself.
 set -euo pipefail
 
+hook_dir="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 declare -A DEB_ARCHES=([x86_64]=amd64 [aarch64]=arm64)
 RELEASES="https://dtapp-pub.dingtalk.com/dingtalk-desktop/xc_dingtalk_update/linux_deb/Release"
 VERSION='[0-9]{1,4}(\.[0-9]{1,12}){2,4}'
@@ -43,11 +44,21 @@ trap 'rm -rf "$scratch"' EXIT
 declare -A checksums=()
 for arch in "${!urls[@]}"; do
   deb="$scratch/$arch.deb"
-  md5=$(curl --proto =https --proto-redir =https -fsSL --max-time 1800 --retry 2 --max-filesize 1073741824 \
-    -o "$deb" -w '%header{content-md5}' "${urls[$arch]}")
-  # The bucket's Content-MD5 only proves the download is the object it stores.
-  if [[ -z $md5 || $md5 != "$(openssl md5 -binary "$deb" | base64)" ]]; then
+  headers=$(curl --proto =https --proto-redir =https -fsSL --max-time 1800 --retry 2 --max-filesize 1073741824 \
+    -o "$deb" -w '%header{content-md5}|%header{x-oss-hash-crc64ecma}' "${urls[$arch]}")
+  IFS='|' read -r md5 crc64 <<<"$headers"
+  # OSS sends Content-MD5 for single-part objects and x-oss-hash-crc64ecma for
+  # both single-part and multipart objects.
+  if [[ -z $md5 && -z $crc64 ]]; then
+    echo "DingTalk $arch deb response lacks Content-MD5 and x-oss-hash-crc64ecma" >&2
+    exit 1
+  fi
+  if [[ -n $md5 && $md5 != "$(openssl md5 -binary "$deb" | base64)" ]]; then
     echo "DingTalk $arch deb does not match the bucket's Content-MD5" >&2
+    exit 1
+  fi
+  if [[ -n $crc64 && $crc64 != "$(python3 "$hook_dir/crc64.py" "$deb")" ]]; then
+    echo "DingTalk $arch deb does not match the bucket's x-oss-hash-crc64ecma" >&2
     exit 1
   fi
   # The filename is the vendor's claim; the control file is what the deb is.

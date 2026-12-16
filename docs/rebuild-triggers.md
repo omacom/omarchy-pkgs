@@ -40,7 +40,21 @@ A dependency this repository carries for an architecture (a recipe here that bui
 ## The workflow
 
 `sync-rebuilds.yml` runs `bin/sync-rebuilds` within five minutes of each edge mirror sync, and every hour as a backstop, and opens one PR per
-package on `auto/sync-rebuilds-<package>` with auto-merge enabled. Each PR lands
-once `result`, `self-tests` and `build-isolation` pass, and the merge publishes.
-A rebuild that fails stays an open red PR for a maintainer without holding back
-the others.
+package on `auto/sync-rebuilds-<package>` through `package-prs.yml`. By default
+auto-merge is enabled and each PR lands once `result`, `self-tests` and
+`build-isolation` pass, and the merge publishes. A rebuild that fails stays an
+open red PR for a maintainer without holding back the others.
+
+Packages that also set `"review": true` in `.omarchy/package.json` (such as
+`linux-omarchy-efi-signed`, which requires a non-author maintainer approval
+before EFI signing) open as drafts without auto-merge. CI still builds the
+unsigned artifact and its build index on the PR. Once reviewed, a maintainer
+marks the PR **Ready for review**, submits an approving review on the PR head
+commit, and merges it once checks pass so `publish.yml` signs and publishes the
+package automatically.
+
+For non-EFI reviewed rebuild PRs that do not touch files outside `pkgbuilds/`,
+marking the PR **Ready for review** arms auto-merge as usual; EFI-signed
+recipes are excluded from `auto-merge-pr.cjs` and always require a manual
+merge. A newer rebuild turns a ready PR back into a draft and takes auto-merge
+off (`hold-reviewed-pr.sh`) before pushing the update.
