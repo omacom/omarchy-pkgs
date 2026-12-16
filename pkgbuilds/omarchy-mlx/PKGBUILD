@@ -7,7 +7,9 @@ pkgrel=5
 arch=('aarch64')
 url='https://github.com/joshuaswarren/omarchy-mlx'
 # The two packages publish together, so the tested wheel and the Vulkan driver
-# it was qualified on can never skew.
+# it was qualified on can never skew - except under the #460 fallback below: on
+# a chip the packaged driver cannot serve, the wheel runs on the system ICD,
+# a driver it was not qualified on.
 # v0.7.40 plus #460 (joshuaswarren/omarchy-mlx 62bdb47c): when the packaged ICD finds no supported
 # device (a chip the packaged Mesa does not know, such as the M5 Max), retry once on the system ICD.
 _wheel=mlx_omarchy-0.32.4.dev202612081328+62bdb47c-cp314-cp314-linux_aarch64.whl
@@ -19,7 +21,7 @@ _mesa_sha=${_mesa_commit:0:10}
 makedepends=('clang' 'elfutils' 'expat' 'glslang' 'libclc' 'libdrm' 'llvm' 'meson'
              'patch' 'python' 'python-mako' 'python-packaging' 'python-yaml'
              'spirv-llvm-translator' 'spirv-tools' 'zstd'
-             'blas' 'gcc-libs' 'lapack' 'llvm-libs' 'openblas' 'vulkan-icd-loader')
+             'gcc-libs' 'llvm-libs')
 # check() imports the staged venv's mlx.core, which loads these shared
 # libraries at import. Per-package depends are not installed at check() time
 # in a fresh makepkg container, so they must come from pkgbase-level checkdepends.
@@ -55,14 +57,12 @@ prepare() {
   # deliberately left: it is the pinned mlx-lm provider and its own lock line
   # resolves to it.
   rm -f vendor/mlx_omarchy-*.whl vendor/mlx-*.whl
-  WHEEL_NAME="$_wheel" python3 - <<'PY'
+  python3 - <<'PY'
 import glob
 import os
 import shutil
 
-vendor = os.environ.get("srcdir", ".") + "/vendor"
-if not os.path.isdir(vendor):
-    vendor = "vendor"
+vendor = "vendor"
 for pattern in ("mlx", "mlx-*.dist-info", "mlx_lm", "mlx_lm-*.dist-info",
                  "mlx_omarchy", "mlx_omarchy-*.dist-info"):
     for path in glob.glob(os.path.join(vendor, pattern)):
@@ -74,23 +74,25 @@ PY
   # verify-vendor.sh resolves every lock line against the bundle and exits 1
   # ("pinned but no wheel provides it") when the bundle's mlx-omarchy pin does
   # not match the wheel under test - so repinning it here is what makes the
-  # swap a consistent pair instead of a loud build failure.
+  # swap a consistent pair instead of a loud build failure. Every failure path
+  # below exits non-zero: a silent exit would leave the stale pin for the next
+  # swap.
   WHEEL_NAME="$_wheel" python3 - <<'PY'
 import hashlib
 import os
 import re
 import sys
 
-vendor = os.environ.get("srcdir", ".") + "/vendor"
-if not os.path.isdir(vendor):
-    vendor = "vendor"
+vendor = "vendor"
 wheel = os.environ.get("WHEEL_NAME", "")
 if not wheel:
-    sys.exit(0)
+    sys.exit("lock repin: WHEEL_NAME is not set")
 path = os.path.join(vendor, wheel)
 lock = os.path.join(vendor, "requirements-lock.txt")
-if not os.path.isfile(path) or not os.path.isfile(lock):
-    sys.exit(0)
+if not os.path.isfile(path):
+    sys.exit("lock repin: vendor bundle does not carry %s" % wheel)
+if not os.path.isfile(lock):
+    sys.exit("lock repin: vendor bundle has no requirements-lock.txt")
 h = hashlib.sha256()
 with open(path, "rb") as f:
     for block in iter(lambda: f.read(1 << 20), b""):
@@ -98,16 +100,21 @@ with open(path, "rb") as f:
 digest = h.hexdigest()
 match = re.match(r"mlx_omarchy-(.+?)-cp3", wheel)
 if not match:
-    sys.exit(0)
+    sys.exit("lock repin: cannot parse a version from wheel name %s" % wheel)
 version = match.group(1)
 with open(lock) as f:
     lines = f.readlines()
 out = []
+rewritten = 0
 for line in lines:
     if line.startswith("mlx-omarchy=="):
         out.append("mlx-omarchy==%s --hash=sha256:%s\n" % (version, digest))
+        rewritten += 1
     else:
         out.append(line)
+if rewritten != 1:
+    sys.exit("lock repin: expected exactly one mlx-omarchy== line, found %d"
+             % rewritten)
 with open(lock, "w") as f:
     f.writelines(out)
 PY
