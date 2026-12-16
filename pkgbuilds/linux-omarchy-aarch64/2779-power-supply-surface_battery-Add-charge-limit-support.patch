@@ -1,0 +1,401 @@
+From 46753441dc8ee5d2681693ad52727adf6761ea29 Mon Sep 17 00:00:00 2001
+From: Cloveian <146399971+Cloveian@users.noreply.github.com>
+Date: Tue, 10 Nov 2026 16:24:15 -0700
+Subject: [PATCH] power: supply: surface_battery: Add charge limit support
+
+Newer Surface devices let the host choose how the EC limits charging
+("user charge mode"): adaptive charging, which is the default, or a
+user-set limit in percent. With a limit set, the EC holds the battery
+at that level, discharging down to it even while on AC power. Expose
+this through the standard charge_types (Adaptive/Custom) and
+charge_control_end_threshold properties, so that upower and desktop
+environments can use it without Surface-specific code.
+
+The commands are BAT target category requests, taken from the Windows
+Surface battery driver (SurfaceBatteryClient.sys) and the Surface app
+(BatteryDm.dll):
+
+  0x09  get user charge mode: __le32 supported modes, u8 mode,
+        u8 previous mode, u8 settings[] (4 bytes on the tested firmware)
+  0x0a  set user charge mode: u8 mode, u8 settings[4]; returns u8
+        status (0 ok, 1 error, 2 unsupported, 3 invalid settings)
+  0x23  extended custom battery info, of which only cmd_revision is used
+
+Modes are 0 (adaptive), 1 (user limit, settings[0] = percent) and 2
+(no limit until a timeout in seconds expires). Mode 2 is reported as
+Standard but cannot be selected. The supported-modes word is not used:
+it reads 0x3 on a Surface Pro 11, which also accepts mode 2.
+
+Like Windows, only offer charge control if command 0x23 reports a
+non-zero command revision and getting the mode succeeds. On models
+without these commands they can time out rather than fail (reported on
+a Surface Pro 9 and Surface Pro X), so 0x23 is sent once at probe
+instead of through ssam_retry(). If either check fails, the battery
+registers as before.
+
+The EC validates the limit itself and rejects values outside its range
+(50-80% on the tested device) with status 3, which is returned as
+-EINVAL. Writing 100 to charge_control_end_threshold selects adaptive
+charging, which is how upower turns the limit off. With a limit set,
+the EC restarts charging roughly 3-5% below it.
+
+Tested on a Surface Pro for Business 11th Edition with Intel (SAM
+firmware 10.3.139): setting limits of 50-80%, rejection of 49% and 85%,
+switching between Adaptive and Custom, and upower reporting
+charge-threshold-supported.
+
+Assisted-by: Claude:claude-opus-5-5
+Signed-off-by: Cloveian <146399971+Cloveian@users.noreply.github.com>
+Link: https://github.com/Cloveian/kernel/commit/46753441dc8ee5d2681693ad52727adf6761ea29
+Tested-by: Marco Ribeiro <marrbr@gmail.com> # Surface Laptop 8 13.8-inch
+Signed-off-by: Marco Ribeiro <marrbr@gmail.com>
+---
+ drivers/power/supply/surface_battery.c | 314 +++++++++++++++++++++++++
+ 1 file changed, 314 insertions(+)
+
+diff --git a/drivers/power/supply/surface_battery.c b/drivers/power/supply/surface_battery.c
+index 1273b6082311d..22a8643d518ec 100644
+--- a/drivers/power/supply/surface_battery.c
++++ b/drivers/power/supply/surface_battery.c
+@@ -108,6 +108,80 @@ SSAM_DEFINE_SYNC_REQUEST_CL_W(ssam_bat_set_btp, __le32, {
+ 	.command_id      = 0x04,
+ });
+ 
++/*
++ * User charge mode: how the EC limits charging. Adaptive is the default; with a
++ * user-set limit, the EC holds the battery at that percentage, discharging down
++ * to it even while on AC. A third mode lifts the limit until a timeout expires.
++ */
++enum sam_battery_ucm {
++	SAM_BATTERY_UCM_ADAPTIVE		= 0,
++	SAM_BATTERY_UCM_USER_LIMIT		= 1,
++	SAM_BATTERY_UCM_NO_LIMIT_TIMEOUT	= 2,
++};
++
++/* Result of a user charge mode change. */
++enum sam_battery_ucm_status {
++	SAM_BATTERY_UCM_STATUS_OK		= 0,
++	SAM_BATTERY_UCM_STATUS_ERROR		= 1,
++	SAM_BATTERY_UCM_STATUS_UNSUPPORTED	= 2,
++	SAM_BATTERY_UCM_STATUS_INVALID		= 3,
++};
++
++/* User charge mode and its settings. For USER_LIMIT, settings[0] is the limit in percent. */
++struct spwr_ucm {
++	u8 mode;
++	u8 settings[4];
++} __packed;
++
++static_assert(sizeof(struct spwr_ucm) == 5);
++
++/*
++ * Get user charge mode: response. Firmware may append more settings bytes. The
++ * first word is a supported-modes word whose meaning is unclear (0x3 on a
++ * Surface Pro 11, which accepts all three modes), so it is not used.
++ */
++struct spwr_ucm_info {
++	__le32 modes;
++	u8 mode;
++	u8 prev_mode;
++	u8 settings[4];
++} __packed;
++
++static_assert(sizeof(struct spwr_ucm_info) == 10);
++
++/*
++ * Extended custom battery info (command 0x23), leading part. Firmware appends
++ * reserved bytes. A non-zero cmd_revision means the user charge mode commands
++ * are available.
++ */
++struct spwr_ext_info_custom {
++	u8 charge_mode;
++	u8 bcl_enable;
++	u8 battery_disable;
++	u8 auth_status;
++	__le32 protection_status;
++	u8 serial[19];
++	__le16 charge_voltage;
++	__le16 charge_current;
++	u8 discharge_ewma_level;
++	__le16 temp_max;
++	__le16 temp_avg;
++	u8 user_charge_mode;
++	u8 cmd_revision;
++	u8 ucm_no_limit_restriction;
++} __packed;
++
++static_assert(sizeof(struct spwr_ext_info_custom) == 39);
++
++#define SAM_BATTERY_CID_GET_UCM			0x09
++#define SAM_BATTERY_CID_GET_EXT_INFO_CUSTOM	0x23
++
++/* Set user charge mode. */
++SSAM_DEFINE_SYNC_REQUEST_CL_WR(ssam_bat_set_ucm, struct spwr_ucm, u8, {
++	.target_category = SSAM_SSH_TC_BAT,
++	.command_id      = 0x0a,
++});
++
+ 
+ /* -- Device structures. ---------------------------------------------------- */
+ 
+@@ -134,6 +208,7 @@ struct spwr_battery_device {
+ 	struct spwr_bix bix;
+ 	struct spwr_bst bst;
+ 	u32 alarm;
++	u8 ucm_limit;		/* Last user charge limit, restored when switching to custom. */
+ };
+ 
+ 
+@@ -716,6 +791,241 @@ static struct attribute *spwr_battery_attrs[] = {
+ ATTRIBUTE_GROUPS(spwr_battery);
+ 
+ 
++/* -- Charge control. ------------------------------------------------------- */
++
++/* Limit used when switching to custom charging before any limit has been set. */
++#define SPWR_UCM_DEFAULT_LIMIT	80
++
++/*
++ * Execute a battery request whose response length differs between firmware
++ * versions. Responses of at least @min_len bytes are accepted.
++ */
++static int spwr_battery_request_var(struct spwr_battery_device *bat, u8 cid, void *buf,
++				    size_t cap, size_t min_len)
++{
++	struct ssam_request rqst;
++	struct ssam_response rsp;
++	int status;
++
++	rqst.target_category = SSAM_SSH_TC_BAT;
++	rqst.target_id = bat->sdev->uid.target;
++	rqst.command_id = cid;
++	rqst.instance_id = bat->sdev->uid.instance;
++	rqst.flags = SSAM_REQUEST_HAS_RESPONSE;
++	rqst.length = 0;
++	rqst.payload = NULL;
++
++	rsp.capacity = cap;
++	rsp.length = 0;
++	rsp.pointer = buf;
++
++	status = ssam_request_do_sync_onstack(bat->sdev->ctrl, &rqst, &rsp, 0);
++	if (status)
++		return status;
++
++	if (rsp.length < min_len) {
++		dev_err(&bat->sdev->dev, "battery command %#04x: response too short (%zu bytes)\n",
++			cid, rsp.length);
++		return -EPROTO;
++	}
++
++	return 0;
++}
++
++static int spwr_battery_get_ucm(struct spwr_battery_device *bat, struct spwr_ucm_info *info)
++{
++	u8 buf[64];
++	int status;
++
++	status = ssam_retry(spwr_battery_request_var, bat, SAM_BATTERY_CID_GET_UCM, buf,
++			    sizeof(buf), sizeof(*info));
++	if (status)
++		return status;
++
++	memcpy(info, buf, sizeof(*info));
++	return 0;
++}
++
++static int spwr_battery_set_ucm(struct spwr_battery_device *bat, u8 mode, u8 limit)
++{
++	struct spwr_ucm ucm = { .mode = mode, .settings = { limit } };
++	u8 result;
++	int status;
++
++	status = ssam_retry(ssam_bat_set_ucm, bat->sdev, &ucm, &result);
++	if (status)
++		return status;
++
++	switch (result) {
++	case SAM_BATTERY_UCM_STATUS_OK:
++		return 0;
++	case SAM_BATTERY_UCM_STATUS_INVALID:
++		return -EINVAL;
++	case SAM_BATTERY_UCM_STATUS_UNSUPPORTED:
++		return -EOPNOTSUPP;
++	default:
++		return -EIO;
++	}
++}
++
++static int spwr_battery_ext_get_prop(struct power_supply *psy, const struct power_supply_ext *ext,
++				     void *data, enum power_supply_property psp,
++				     union power_supply_propval *val)
++{
++	struct spwr_battery_device *bat = data;
++	struct spwr_ucm_info info;
++	int status;
++
++	mutex_lock(&bat->lock);
++	status = spwr_battery_get_ucm(bat, &info);
++	if (!status && info.mode == SAM_BATTERY_UCM_USER_LIMIT)
++		bat->ucm_limit = info.settings[0];
++	mutex_unlock(&bat->lock);
++
++	if (status)
++		return status;
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_CHARGE_TYPES:
++		switch (info.mode) {
++		case SAM_BATTERY_UCM_ADAPTIVE:
++			val->intval = POWER_SUPPLY_CHARGE_TYPE_ADAPTIVE;
++			break;
++		case SAM_BATTERY_UCM_USER_LIMIT:
++			val->intval = POWER_SUPPLY_CHARGE_TYPE_CUSTOM;
++			break;
++		default:
++			/* No limit until a timeout, set by other software. */
++			val->intval = POWER_SUPPLY_CHARGE_TYPE_STANDARD;
++			break;
++		}
++		return 0;
++
++	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
++		val->intval = info.mode == SAM_BATTERY_UCM_USER_LIMIT ? info.settings[0] : 100;
++		return 0;
++
++	default:
++		return -EINVAL;
++	}
++}
++
++static int spwr_battery_ext_set_prop(struct power_supply *psy, const struct power_supply_ext *ext,
++				     void *data, enum power_supply_property psp,
++				     const union power_supply_propval *val)
++{
++	struct spwr_battery_device *bat = data;
++	int status;
++
++	mutex_lock(&bat->lock);
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_CHARGE_TYPES:
++		if (val->intval == POWER_SUPPLY_CHARGE_TYPE_ADAPTIVE)
++			status = spwr_battery_set_ucm(bat, SAM_BATTERY_UCM_ADAPTIVE, 0);
++		else if (val->intval == POWER_SUPPLY_CHARGE_TYPE_CUSTOM)
++			status = spwr_battery_set_ucm(bat, SAM_BATTERY_UCM_USER_LIMIT,
++						      bat->ucm_limit);
++		else
++			status = -EINVAL;
++		break;
++
++	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
++		/* 100% means no limit: go back to the default, adaptive charging. */
++		if (val->intval == 100) {
++			status = spwr_battery_set_ucm(bat, SAM_BATTERY_UCM_ADAPTIVE, 0);
++		} else if (val->intval < 1 || val->intval > 100) {
++			status = -EINVAL;
++		} else {
++			/* The EC rejects limits outside the range it supports. */
++			status = spwr_battery_set_ucm(bat, SAM_BATTERY_UCM_USER_LIMIT, val->intval);
++			if (!status)
++				bat->ucm_limit = val->intval;
++		}
++		break;
++
++	default:
++		status = -EINVAL;
++		break;
++	}
++
++	mutex_unlock(&bat->lock);
++
++	if (!status)
++		power_supply_changed(psy);
++
++	return status;
++}
++
++static int spwr_battery_ext_prop_is_writeable(struct power_supply *psy,
++					      const struct power_supply_ext *ext, void *data,
++					      enum power_supply_property psp)
++{
++	return true;
++}
++
++static const enum power_supply_property spwr_battery_ucm_props[] = {
++	POWER_SUPPLY_PROP_CHARGE_TYPES,
++	POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
++};
++
++static const struct power_supply_ext spwr_battery_ucm_ext = {
++	.name			= "surface_battery_ucm",
++	.properties		= spwr_battery_ucm_props,
++	.num_properties		= ARRAY_SIZE(spwr_battery_ucm_props),
++	.charge_types		= BIT(POWER_SUPPLY_CHARGE_TYPE_ADAPTIVE) |
++				  BIT(POWER_SUPPLY_CHARGE_TYPE_CUSTOM),
++	.get_property		= spwr_battery_ext_get_prop,
++	.set_property		= spwr_battery_ext_set_prop,
++	.property_is_writeable	= spwr_battery_ext_prop_is_writeable,
++};
++
++static void spwr_battery_ucm_remove(void *data)
++{
++	struct spwr_battery_device *bat = data;
++
++	power_supply_unregister_extension(bat->psy, &spwr_battery_ucm_ext);
++}
++
++static int spwr_battery_ucm_setup(struct spwr_battery_device *bat)
++{
++	struct spwr_ext_info_custom *info;
++	struct spwr_ucm_info ucm;
++	u8 buf[128];
++	int status;
++
++	/*
++	 * Windows offers user charge modes only if the extended custom info
++	 * reports a non-zero command revision and getting the mode succeeds.
++	 * Models without these commands may time out instead of failing, so
++	 * send the first one once rather than through ssam_retry(), which
++	 * retries on timeouts.
++	 */
++	status = spwr_battery_request_var(bat, SAM_BATTERY_CID_GET_EXT_INFO_CUSTOM, buf,
++					  sizeof(buf), sizeof(*info));
++	if (status)
++		return 0;
++
++	info = (struct spwr_ext_info_custom *)buf;
++	if (!info->cmd_revision)
++		return 0;
++
++	status = spwr_battery_get_ucm(bat, &ucm);
++	if (status)
++		return 0;
++
++	bat->ucm_limit = ucm.mode == SAM_BATTERY_UCM_USER_LIMIT ? ucm.settings[0]
++								 : SPWR_UCM_DEFAULT_LIMIT;
++
++	status = power_supply_register_extension(bat->psy, &spwr_battery_ucm_ext,
++						 &bat->sdev->dev, bat);
++	if (status)
++		return status;
++
++	return devm_add_action_or_reset(&bat->sdev->dev, spwr_battery_ucm_remove, bat);
++}
++
++
+ /* -- Device setup. --------------------------------------------------------- */
+ 
+ static void spwr_battery_init(struct spwr_battery_device *bat, struct ssam_device *sdev,
+@@ -802,6 +1112,10 @@ static int spwr_battery_register(struct spwr_battery_device *bat)
+ 	if (IS_ERR(bat->psy))
+ 		return PTR_ERR(bat->psy);
+ 
++	status = spwr_battery_ucm_setup(bat);
++	if (status)
++		return status;
++
+ 	return ssam_device_notifier_register(bat->sdev, &bat->notif);
+ }
+ 

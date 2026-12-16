@@ -117,7 +117,7 @@ def check_lib64(payload):
 
 
 def check_icd(payload, arch, libdir, elf_class, machine):
-    name = f'usr/share/vulkan/icd.d/asahi_icd.{arch}.json'
+    name = f'usr/share/vulkan/icd.d/aurora_icd.{arch}.json'
     data = payload.json(name)
     if not isinstance(data, dict):
         raise ValueError(f'{name}: root JSON value must be an object')
@@ -125,7 +125,7 @@ def check_icd(payload, arch, libdir, elf_class, machine):
     if not isinstance(ffv, str) or not re.fullmatch(r'\d+\.\d+\.\d+', ffv):
         raise ValueError(f'{name}: file_format_version must be an X.Y.Z version string')
     icd = data.get('ICD')
-    expected = f'/usr/{libdir}/libvulkan_asahi.so'
+    expected = f'/usr/{libdir}/libvulkan_aurora.so'
     if not isinstance(icd, dict) or icd.get('library_path') != expected:
         raise ValueError(f'{name}: ICD.library_path must be {expected!r}')
     api = icd.get('api_version')
@@ -150,8 +150,8 @@ def validate_payload(root):
     for _, arch, libdir, elf_class, machine in ARCHITECTURES:
         check(check_icd, arch, libdir, elf_class, machine)
         for library in ('libdisplay-info.so.3', 'libEGL_mesa.so.0', 'libGLX_mesa.so.0',
-                        'libgbm.so.1', 'gbm/dri_gbm.so', 'dri/asahi_dri.so',
-                        'dri/zink_dri.so', 'dri/swrast_dri.so'):
+                        'libgbm.so.1', 'gbm/dri_gbm.so', 'dri/aurora_dri.so',
+                        'dri/asahi_dri.so', 'dri/zink_dri.so', 'dri/swrast_dri.so'):
             check(Payload.elf, f'usr/{libdir}/{library}', elf_class, machine)
 
         def gallium(payload):

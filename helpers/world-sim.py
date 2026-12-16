@@ -1142,15 +1142,22 @@ def run_simulation(args: argparse.Namespace) -> int:
                     pending_rebuilds.extend(so_def)
                 b_abi, _ = gate_rebuild_abi(before, rebuild_on, before_profile_pkgs, pkg_dir=pkg_dir, pkg_base_urls=pkg_base_urls, skip_rebuild_abi=args.skip_rebuild_abi, abi_cache=abi_cache)
                 base_keys = base_install_keys | {f["key"] for f in gate_lockstep(before, lockstep_groups) + gate_split_pkg(before) + b_abi + before_file_findings}
-                def _active_triggers_for(om_pkg: str) -> tuple[set[str], set[str]]:
-                    trigs = set(rebuild_on[after.dbs["omarchy"][om_pkg]["base"]]) & (changed | changed_bases)
-                    syms = set(trigs)
+                trig_syms_map: dict[str, set[str]] = {}
+                if args.allow_pending_rebuilds and pending_rebuild_pkgs:
+                    all_trigs = {t for n in pending_rebuild_pkgs for t in rebuild_on[after.dbs["omarchy"][n]["base"]]}
                     for w in (after, before):
-                        for n in changed:
-                            if n in w.effective and (n in trigs or w.effective[n][1]["base"] in trigs):
-                                syms.add(n)
-                                syms.update(split_dep(pr)[0] for pr in w.effective[n][1]["provides"])
-                    return trigs, syms
+                        for n, (_, p) in w.effective.items():
+                            for key in (n, p["base"]):
+                                if key in all_trigs:
+                                    s = trig_syms_map.setdefault(key, {key})
+                                    s.add(n)
+                                    s.update(split_dep(pr)[0] for pr in p["provides"])
+                def _declared_trigger_syms_for(om_pkg: str) -> set[str]:
+                    trigs = set(rebuild_on[after.dbs["omarchy"][om_pkg]["base"]])
+                    syms = set(trigs)
+                    for t in trigs:
+                        syms.update(trig_syms_map.get(t, ()))
+                    return syms
                 def _is_trigger_caused(f: dict[str, Any]) -> bool:
                     if not args.allow_pending_rebuilds:
                         return False
@@ -1158,7 +1165,7 @@ def run_simulation(args: argparse.Namespace) -> int:
                     om_pkg = pkg[8:] if pkg.startswith("omarchy/") else (pkg if "/" not in pkg else "")
                     if om_pkg not in pending_rebuild_pkgs:
                         return False
-                    trigs, syms = _active_triggers_for(om_pkg)
+                    syms = _declared_trigger_syms_for(om_pkg)
                     if f["gate"] == "rebuild-abi":
                         if f["kind"] not in ("buildinfo-mismatch", "profile-pin-mismatch"):
                             return False
