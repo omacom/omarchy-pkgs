@@ -1,0 +1,72 @@
+# aurora-flatpak-gl
+
+Builds and installs the `aarch64` Flatpak GL extension
+`org.freedesktop.Platform.GL.aurora//26.08` from the exact `omacom/mesa` commit
+shipped by `pkgbuilds/mesa-aurora` (enforced by
+`tests/aurora-edge/metadata.py`), giving Flatpak apps hardware OpenGL/EGL and
+Vulkan (Borealis/Honeykrisp) acceleration on Apple Silicon running
+`linux-aurora` 7.3.
+
+## How activation works
+
+- `aurora-flatpak-gl.install` runs `/usr/lib/aurora-flatpak-gl/aurora-flatpak-gl enable`
+  on install and `enable --if-enabled` on upgrade. It registers a local
+  read-only OSTree remote (`aurora-gl` at
+  `file:///usr/share/aurora-flatpak-gl/repo`), installs and pins every active
+  `aarch64` branch in that repository into the system Flatpak installation so
+  `flatpak uninstall --unused` keeps it, and writes two system-wide driver
+  environment overrides (`__EGL_VENDOR_LIBRARY_FILENAMES` and
+  `LIBGL_DRIVERS_PATH`) while preserving any administrator-customized or
+  symlinked override file, then restarts unmasked active users'
+  `aurora-flatpak-gl-user.service` units so installs, upgrades, and re-enables
+  take effect immediately in existing login sessions.
+- `VK_DRIVER_FILES` is intentionally not set globally so runtime branches
+  without `GL.aurora` (such as `25.08`) keep their own Vulkan ICDs. On `26.08`,
+  `GL.aurora`'s priority-10 `aurora_icd.aarch64.json` and non-ICD
+  `asahi_icd.aarch64.json` shadow mask win the merged directory directly.
+- `LD_LIBRARY_PATH` is intentionally not set globally so apps' own
+  `finish-args` `LD_LIBRARY_PATH` entries are preserved (`GL.aurora`'s
+  `priority=10` places its Mesa libraries ahead of `GL.default` in
+  `ld.so.cache` via `add-ld-path`; a Mesa-only symlink directory at
+  `/usr/lib/aarch64-linux-gnu/GL/aurora/lib/mesa` remains available for per-app
+  overrides if an app bundles its own Mesa in `/app/lib`).
+- `/usr/lib/environment.d/60-aurora-flatpak-gl.conf` and
+  `/etc/profile.d/aurora-flatpak-gl.sh` default `FLATPAK_GL_DRIVERS` to
+  `aurora:default:host` so Flatpak mounts `GL.aurora` (priority 10) ahead of
+  Flathub's `GL.default`.
+- `aurora-flatpak-gl-user.service` is vendor-enabled via
+  `/usr/lib/systemd/user/default.target.wants/` and runs `user-gl.py` in user
+  sessions to mirror those two driver defaults into per-user Flatpak overrides
+  (leaving explicit user choices untouched) and remove them cleanly on stop.
+
+## Administration, retirement, and manual cleanup
+
+- **System-wide opt-out:** run `sudo /usr/lib/aurora-flatpak-gl/aurora-flatpak-gl disable`.
+  This stops active users' `aurora-flatpak-gl-user.service` units, removes the
+  managed overrides, uninstalls `GL.aurora` and the `aurora-gl` remote, and
+  writes `/var/lib/aurora-flatpak-gl/disabled` so subsequent package upgrades
+  stay disabled until `aurora-flatpak-gl enable` is run explicitly.
+- **Per-user opt-out:** because `aurora-flatpak-gl-user.service` is
+  vendor-enabled, disabling it for a single user account requires masking it:
+  `systemctl --user mask --now aurora-flatpak-gl-user.service`.
+- **Branch retirement:** when a future package drops an older runtime branch
+  (for example moving from `26.08` to `27.08`), `enable` unpins the retired
+  installed branch without uninstalling it so apps still using the old runtime
+  keep working until `flatpak uninstall --unused` reclaims it.
+- **Manual cleanup after an unclean logout and package removal:** if a user
+  session ended uncleanly and `aurora-flatpak-gl` was removed before that user
+  logged back in, clear their mirrored user overrides with:
+  ```bash
+  flatpak override --user --unset-env=LIBGL_DRIVERS_PATH --unset-env=__EGL_VENDOR_LIBRARY_FILENAMES
+  rm -f "${FLATPAK_USER_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/flatpak}/.aurora-gl-defaults"
+  ```
+
+## Build-environment note
+
+`build()` runs `flatpak-builder`, which invokes `bwrap` (bubblewrap) to create
+unprivileged user/mount namespaces. A default unprivileged Docker container
+(`bin/build`'s standard `docker run --rm`) blocks `unshare(CLONE_NEWUSER)`
+(`bwrap: Creating new namespace failed: Operation not permitted`), so building
+this recipe requires either a native `aarch64` host or a builder container with
+user-namespace creation permitted (`--security-opt seccomp=unconfined
+--security-opt apparmor=unconfined` or `--privileged`).
