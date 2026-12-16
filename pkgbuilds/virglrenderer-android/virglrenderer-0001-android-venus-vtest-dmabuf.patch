@@ -1,0 +1,1254 @@
+diff --git i/meson.build w/meson.build
+index 79aa049..dbff1af 100644
+--- i/meson.build
++++ w/meson.build
+@@ -489,7 +489,7 @@ if with_unstable_apis
+ endif
+ 
+ subdir('src')
+-if with_vrend and not with_host_windows
++if (with_vrend or with_venus) and not with_host_windows
+    subdir('vtest')
+ endif
+ 
+diff --git i/src/venus/vkr_buffer.c w/src/venus/vkr_buffer.c
+index bba1f6a..5e4431e 100644
+--- i/src/venus/vkr_buffer.c
++++ w/src/venus/vkr_buffer.c
+@@ -7,6 +7,9 @@
+ 
+ #include "vkr_buffer_gen.h"
+ #include "vkr_physical_device.h"
++#ifdef __ANDROID__
++#include "venus_gralloc_policy.h"
++#endif
+ 
+ static void
+ vkr_dispatch_vkCreateBuffer(struct vn_dispatch_context *dispatch,
+@@ -37,7 +40,30 @@ vkr_dispatch_vkCreateBuffer(struct vn_dispatch_context *dispatch,
+     * vkr_physical_device_init_memory_properties as well.
+     */
+ 
++#ifdef __ANDROID__
++   struct vkr_device *dev = vkr_device_from_handle(args->device);
++   struct vkr_physical_device *physical = dev->physical_device;
++   const VkBufferCreateInfo *original = args->pCreateInfo;
++   VkBufferCreateInfo local = *original;
++   VkExternalMemoryBufferCreateInfo external = {.sType=VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
++      .pNext=local.pNext, .handleTypes=VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
++   VkPhysicalDeviceExternalBufferInfo query = {.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO,
++      .flags=local.flags, .usage=local.usage, .handleType=VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
++   VkExternalBufferProperties properties = {.sType=VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES};
++   if (physical->EXT_external_memory_dma_buf)
++      physical->proc_table.GetPhysicalDeviceExternalBufferProperties(physical->base.handle.physical_device, &query, &properties);
++   if (venus_gralloc_buffer_external(physical->properties.vendorID, local.size, local.flags, local.usage,
++       vkr_find_struct(local.pNext, VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO) != NULL,
++       properties.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT)) {
++      local.pNext = &external;
++      args->pCreateInfo = &local;
++      vkr_log("VIRUAISOR_BUFFER_EXTERNAL_DMA_BUF size=%llu usage=%x", (unsigned long long)local.size, local.usage);
++   }
+    vkr_buffer_create_and_add(dispatch->data, args);
++   args->pCreateInfo = original;
++#else
++   vkr_buffer_create_and_add(dispatch->data, args);
++#endif
+ }
+ 
+ static void
+@@ -57,6 +83,12 @@ vkr_dispatch_vkGetBufferMemoryRequirements(
+ 
+    vn_replace_vkGetBufferMemoryRequirements_args_handle(args);
+    vk->GetBufferMemoryRequirements(args->device, args->buffer, args->pMemoryRequirements);
++#ifdef __ANDROID__
++   if (dev->physical_device->properties.vendorID == 0x13b5) {
++      vkr_log("VIRUAISOR_BUFFER_IMPORT_TYPES native=%x import=%x", args->pMemoryRequirements->memoryTypeBits, dev->physical_device->android_import_type_bits);
++      args->pMemoryRequirements->memoryTypeBits &= dev->physical_device->android_import_type_bits;
++   }
++#endif
+    vkr_physical_device_mem_type_spoof(dev->physical_device,
+                                       &args->pMemoryRequirements->memoryTypeBits);
+ }
+@@ -71,6 +103,12 @@ vkr_dispatch_vkGetBufferMemoryRequirements2(
+ 
+    vn_replace_vkGetBufferMemoryRequirements2_args_handle(args);
+    vk->GetBufferMemoryRequirements2(args->device, args->pInfo, args->pMemoryRequirements);
++#ifdef __ANDROID__
++   if (dev->physical_device->properties.vendorID == 0x13b5) {
++      vkr_log("VIRUAISOR_BUFFER_IMPORT_TYPES native=%x import=%x", args->pMemoryRequirements->memoryRequirements.memoryTypeBits, dev->physical_device->android_import_type_bits);
++      args->pMemoryRequirements->memoryRequirements.memoryTypeBits &= dev->physical_device->android_import_type_bits;
++   }
++#endif
+    vkr_physical_device_mem_type_spoof(
+       dev->physical_device,
+       &args->pMemoryRequirements->memoryRequirements.memoryTypeBits);
+@@ -147,6 +185,12 @@ vkr_dispatch_vkGetDeviceBufferMemoryRequirements(
+    vn_replace_vkGetDeviceBufferMemoryRequirements_args_handle(args);
+    vk->GetDeviceBufferMemoryRequirements(args->device, args->pInfo,
+                                          args->pMemoryRequirements);
++#ifdef __ANDROID__
++   if (dev->physical_device->properties.vendorID == 0x13b5) {
++      vkr_log("VIRUAISOR_BUFFER_IMPORT_TYPES native=%x import=%x", args->pMemoryRequirements->memoryRequirements.memoryTypeBits, dev->physical_device->android_import_type_bits);
++      args->pMemoryRequirements->memoryRequirements.memoryTypeBits &= dev->physical_device->android_import_type_bits;
++   }
++#endif
+    vkr_physical_device_mem_type_spoof(
+       dev->physical_device,
+       &args->pMemoryRequirements->memoryRequirements.memoryTypeBits);
+diff --git i/src/venus/vkr_device.c w/src/venus/vkr_device.c
+index 603f45b..5906f97 100644
+--- i/src/venus/vkr_device.c
++++ w/src/venus/vkr_device.c
+@@ -339,13 +339,13 @@ vkr_device_destroy(struct vkr_context *ctx, struct vkr_device *dev, bool destroy
+          vkr_log("vkDeviceWaitIdle(%p) failed(%d)", dev, (int32_t)result);
+    }
+ 
+-   mtx_destroy(&dev->object_mutex);
+-
+    if (!list_is_empty(&dev->objects)) {
+       list_for_each_entry_safe (struct vkr_object, obj, &dev->objects, track_head)
+          vkr_device_object_destroy(ctx, dev, obj);
+    }
+ 
++   mtx_destroy(&dev->object_mutex);
++
+    list_for_each_entry_safe (struct vkr_queue, queue, &dev->queues, base.track_head)
+       vkr_queue_destroy(ctx, queue);
+ 
+diff --git i/src/venus/vkr_device_memory.c w/src/venus/vkr_device_memory.c
+index 7d57c7c..835d844 100644
+--- i/src/venus/vkr_device_memory.c
++++ w/src/venus/vkr_device_memory.c
+@@ -10,9 +10,127 @@
+ #include "vn_protocol_renderer_transport.h"
+ 
+ #include "vkr_device_memory_gen.h"
++#include "vkr_buffer.h"
++#include "vkr_image.h"
+ #include "vkr_metal_helpers.h"
+ #include "vkr_physical_device.h"
+ 
++#ifdef __ANDROID__
++#include "venus_dmaheap.h"
++#include "venus_gralloc.h"
++#include "venus_cache_sync.h"
++#include "venus_dma_buf_size_policy.h"
++#include "venus_import_type_policy.h"
++#include <inttypes.h>
++#include <fcntl.h>
++#include <linux/dma-heap.h>
++#include <sys/ioctl.h>
++
++/* Fixed Android allocator: no root, device selection, or guest-provided path. */
++static VkResult
++vkr_android_import(struct vkr_device *dev, VkMemoryAllocateInfo *info, uint32_t property_flags,
++                   int *retained_fd, AHardwareBuffer **out_buffer, VkImportMemoryFdInfoKHR *import)
++{
++   const uint64_t bytes = venus_heap_allocation_size(info->allocationSize, getpagesize());
++   if (!bytes)
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   AHardwareBuffer *buffer = NULL;
++   int fd = venus_gralloc_allocate(bytes, property_flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT, &buffer);
++   if (fd < 0) {
++      vkr_log("VIRUAISOR_GRALLOC_ALLOC_FAILED result=%d", fd);
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   }
++   VkMemoryFdPropertiesKHR properties = {.sType=VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR};
++   if (!dev->proc_table.GetMemoryFdPropertiesKHR) { close(fd); venus_ahb_release(buffer); return VK_ERROR_FEATURE_NOT_PRESENT; }
++   VkResult ret = dev->proc_table.GetMemoryFdPropertiesKHR(dev->base.handle.device,
++      VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, fd, &properties);
++   vkr_log("VIRUAISOR_GRALLOC_IMPORT bytes=%" PRIu64 " type=%u fd_types=%x vk=%d", bytes, info->memoryTypeIndex, properties.memoryTypeBits, ret);
++   if (ret != VK_SUCCESS) {
++      close(fd);
++      venus_ahb_release(buffer);
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++   }
++   if (!venus_heap_memory_type_valid(info->memoryTypeIndex, properties.memoryTypeBits)) {
++      /* If the caller requested a DEVICE_LOCAL-only type for an exportable image/buffer,
++       * select a compatible dma_heap-importable type matching the dedicated resource. */
++      uint32_t compat_bits = properties.memoryTypeBits;
++      const VkMemoryDedicatedAllocateInfo *dedicated = vkr_find_struct(
++         info->pNext, VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO);
++      if (dedicated && dedicated->image) {
++         struct vkr_image *image = vkr_image_from_handle(dedicated->image);
++         VkMemoryRequirements req = {0};
++         dev->proc_table.GetImageMemoryRequirements(dev->base.handle.device, image->base.handle.image, &req);
++         compat_bits &= req.memoryTypeBits;
++      } else if (dedicated && dedicated->buffer) {
++         struct vkr_buffer *buf = vkr_buffer_from_handle(dedicated->buffer);
++         VkMemoryRequirements req = {0};
++         dev->proc_table.GetBufferMemoryRequirements(dev->base.handle.device, buf->base.handle.buffer, &req);
++         compat_bits &= req.memoryTypeBits;
++      }
++      if (!compat_bits) {
++         close(fd);
++         venus_ahb_release(buffer);
++         return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++      }
++      info->memoryTypeIndex = (uint32_t)__builtin_ctz(compat_bits);
++   }
++   int duplicate = os_dupfd_cloexec(fd);
++   if (duplicate < 0) { close(fd); venus_ahb_release(buffer); return VK_ERROR_OUT_OF_HOST_MEMORY; }
++   *retained_fd = fd;
++   *out_buffer = buffer;
++   *import = (VkImportMemoryFdInfoKHR){.sType=VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
++      .pNext=info->pNext, .handleType=VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, .fd=duplicate};
++   info->allocationSize = bytes;
++   return VK_SUCCESS;
++}
++#endif
++
++static int
++vkr_dma_sync(int fd, uint64_t flags, UNUSED void *cookie)
++{
++#ifdef __ANDROID__
++   struct dma_buf_sync request = {.flags=flags};
++   return ioctl(fd, DMA_BUF_IOCTL_SYNC, &request);
++#else
++   (void)fd; (void)flags; errno=ENOTSUP; return -1;
++#endif
++}
++
++static VkResult
++vkr_cache_ranges(uint32_t count, const VkMappedMemoryRange *ranges, bool invalidate)
++{
++#ifdef __ANDROID__
++   for (uint32_t i=0; i<count; ++i) {
++      struct vkr_device_memory *mem = vkr_device_memory_from_handle(ranges[i].memory);
++      if (!mem || !mem->exported || mem->udmabuf_fd < 0 ||
++          !venus_cache_range_valid(mem->allocation_size, ranges[i].offset, ranges[i].size))
++         return VK_ERROR_MEMORY_MAP_FAILED;
++      if (venus_cache_sync(mem->udmabuf_fd, invalidate, vkr_dma_sync, NULL)) {
++         vkr_log("VIRUAISOR_CACHE_SYNC_FAILED invalidate=%d errno=%d", invalidate, errno);
++         return VK_ERROR_MEMORY_MAP_FAILED;
++      }
++   }
++   vkr_log("VIRUAISOR_CACHE_%s ranges=%u", invalidate ? "INVALIDATE" : "FLUSH", count);
++   return VK_SUCCESS;
++#else
++   (void)count; (void)ranges; (void)invalidate; return VK_ERROR_FEATURE_NOT_PRESENT;
++#endif
++}
++
++static void
++vkr_dispatch_vkFlushMappedMemoryRanges(UNUSED struct vn_dispatch_context *dispatch,
++                                       struct vn_command_vkFlushMappedMemoryRanges *args)
++{
++   args->ret = vkr_cache_ranges(args->memoryRangeCount, args->pMemoryRanges, false);
++}
++
++static void
++vkr_dispatch_vkInvalidateMappedMemoryRanges(UNUSED struct vn_dispatch_context *dispatch,
++                                            struct vn_command_vkInvalidateMappedMemoryRanges *args)
++{
++   args->ret = vkr_cache_ranges(args->memoryRangeCount, args->pMemoryRanges, true);
++}
++
+ static bool
+ vkr_get_fd_info_from_resource_info(struct vkr_context *ctx,
+                                    const VkImportMemoryResourceInfoMESA *res_info,
+@@ -253,12 +371,21 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vkr_physical_device *physical_dev = dev->physical_device;
+ 
++#ifdef __ANDROID__
++   const vkr_object_id viruaisor_memory_id = vkr_cs_handle_load_id(
++      (const void **)args->pMemory, VK_OBJECT_TYPE_DEVICE_MEMORY);
++#endif
+    VkMemoryAllocateInfo *alloc_info = (VkMemoryAllocateInfo *)args->pAllocateInfo;
+    const uint32_t mem_type_index = alloc_info->memoryTypeIndex;
+    if (unlikely(mem_type_index >= physical_dev->memory_properties.memoryTypeCount)) {
+       args->ret = VK_ERROR_UNKNOWN;
+       return;
+    }
++   const uint32_t property_flags =
++      physical_dev->memory_properties.memoryTypes[mem_type_index].propertyFlags;
++   uint32_t driver_mem_type_index = mem_type_index;
++   if (physical_dev->mem_type_spoof && driver_mem_type_index > 0)
++      driver_mem_type_index--;
+ 
+    /* translate VkImportMemoryResourceInfoMESA into VkImportMemoryFdInfoKHR in place */
+    VkImportMemoryFdInfoKHR local_import_info = { .fd = -1 };
+@@ -267,11 +394,110 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+       alloc_info, VK_STRUCTURE_TYPE_IMPORT_MEMORY_RESOURCE_INFO_MESA);
+    if (prev_of_res_info) {
+       res_info = (VkImportMemoryResourceInfoMESA *)vkr_pnext_get_next(prev_of_res_info);
++#ifdef __ANDROID__
++      vkr_log("VIRUAISOR_MEMORY_IMPORT_BEGIN object=%" PRIu64
++              " res=%u allocation=%" PRIu64 " type=%u",
++              viruaisor_memory_id, res_info->resourceId,
++              alloc_info->allocationSize, mem_type_index);
++#endif
+       if (!vkr_get_fd_info_from_resource_info(ctx, res_info, &local_import_info)) {
+          args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+          return;
+       }
+ 
++#ifdef __ANDROID__
++      if (local_import_info.handleType ==
++             VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT &&
++          dev->proc_table.GetMemoryFdPropertiesKHR) {
++         VkMemoryFdPropertiesKHR fd_props = {
++            .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR,
++         };
++         const VkResult fd_result = dev->proc_table.GetMemoryFdPropertiesKHR(
++            dev->base.handle.device, local_import_info.handleType,
++            local_import_info.fd, &fd_props);
++         vkr_log("VIRUAISOR_MEMORY_IMPORT_FD_TYPES object=%" PRIu64
++                 " res=%u selected=%u native=%u types=%x vk=%d",
++                 viruaisor_memory_id, res_info->resourceId, mem_type_index,
++                 driver_mem_type_index, fd_props.memoryTypeBits, fd_result);
++
++         if (fd_result == VK_SUCCESS &&
++             physical_dev->properties.vendorID == 0x13b5 &&
++             driver_mem_type_index < 32 &&
++             !(fd_props.memoryTypeBits &
++               (UINT32_C(1) << driver_mem_type_index))) {
++            VkMemoryDedicatedAllocateInfo *dedicated = vkr_find_struct(
++               alloc_info->pNext,
++               VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO);
++            VkMemoryRequirements requirements = {0};
++            const char *resource_kind = "none";
++            if (dedicated && dedicated->image) {
++               struct vkr_image *image = vkr_image_from_handle(dedicated->image);
++               dev->proc_table.GetImageMemoryRequirements(
++                  dev->base.handle.device, image->base.handle.image,
++                  &requirements);
++               resource_kind = "image";
++            } else if (dedicated && dedicated->buffer) {
++               struct vkr_buffer *buffer = vkr_buffer_from_handle(dedicated->buffer);
++               dev->proc_table.GetBufferMemoryRequirements(
++                  dev->base.handle.device, buffer->base.handle.buffer,
++                  &requirements);
++               resource_kind = "buffer";
++            }
++
++            const uint32_t compatible_type_bits =
++               fd_props.memoryTypeBits & requirements.memoryTypeBits;
++            vkr_log("VIRUAISOR_MEMORY_IMPORT_RESOURCE_TYPES object=%" PRIu64
++                    " res=%u kind=%s types=%x compatible=%x required=%x",
++                    viruaisor_memory_id, res_info->resourceId, resource_kind,
++                    requirements.memoryTypeBits, compatible_type_bits,
++                    property_flags);
++
++            VkPhysicalDeviceMemoryProperties native_properties;
++            physical_dev->proc_table.GetPhysicalDeviceMemoryProperties(
++               physical_dev->base.handle.physical_device,
++               &native_properties);
++            struct venus_import_memory_type native_types[VK_MAX_MEMORY_TYPES];
++            for (uint32_t i = 0; i < native_properties.memoryTypeCount; ++i) {
++               native_types[i].property_flags =
++                  native_properties.memoryTypes[i].propertyFlags;
++               native_types[i].heap_index =
++                  native_properties.memoryTypes[i].heapIndex;
++            }
++            const uint32_t remapped_type = venus_import_select_native_type(
++               driver_mem_type_index, compatible_type_bits, property_flags,
++               native_types, native_properties.memoryTypeCount);
++            if (remapped_type == VENUS_IMPORT_TYPE_INVALID) {
++               vkr_log("VIRUAISOR_MEMORY_IMPORT_TYPE_REJECT object=%" PRIu64
++                       " res=%u guest=%u native=%u compatible=%x",
++                       viruaisor_memory_id, res_info->resourceId,
++                       mem_type_index, driver_mem_type_index,
++                       compatible_type_bits);
++               close(local_import_info.fd);
++               args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++               return;
++            }
++            vkr_log("VIRUAISOR_MEMORY_IMPORT_TYPE_REMAP object=%" PRIu64
++                    " res=%u guest=%u native=%u target=%u compatible=%x",
++                    viruaisor_memory_id, res_info->resourceId, mem_type_index,
++                    driver_mem_type_index, remapped_type,
++                    compatible_type_bits);
++            driver_mem_type_index = remapped_type;
++            const uint64_t requested = alloc_info->allocationSize;
++            const uint64_t padded = venus_dma_buf_export_allocation_size(
++               requested, UINT64_C(64) * 1024);
++            if (!padded) {
++               close(local_import_info.fd);
++               args->ret = VK_ERROR_OUT_OF_DEVICE_MEMORY;
++               return;
++            }
++            if (padded != requested)
++               vkr_log("VIRUAISOR_DMA_BUF_IMPORT_ALLOCATION requested=%" PRIu64
++                       " padded=%" PRIu64, requested, padded);
++            alloc_info->allocationSize = padded;
++         }
++      }
++#endif
++
+       vkr_pnext_set_next(prev_of_res_info, &local_import_info);
+    }
+ 
+@@ -281,6 +507,24 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+    /* track if driver has requested export allocation */
+    const bool might_export = export_info && export_info->handleTypes;
+ 
++#ifdef __ANDROID__
++   if (!res_info && might_export &&
++       physical_dev->properties.vendorID == 0x13b5 &&
++       (export_info->handleTypes & VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)) {
++      const uint64_t requested = alloc_info->allocationSize;
++      const uint64_t padded =
++         venus_dma_buf_export_allocation_size(requested, UINT64_C(64) * 1024);
++      if (!padded) {
++         args->ret = VK_ERROR_OUT_OF_DEVICE_MEMORY;
++         return;
++      }
++      if (padded != requested)
++         vkr_log("VIRUAISOR_DMA_BUF_EXPORT_ALLOCATION requested=%" PRIu64
++                 " padded=%" PRIu64, requested, padded);
++      alloc_info->allocationSize = padded;
++   }
++#endif
++
+    /* XXX Force dma_buf/opaque fd export or gbm bo import until a new extension that
+     * supports direct export from host visible memory
+     *
+@@ -292,19 +536,31 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+     * Skip forcing external if a valid VkImportMemoryResourceInfoMESA is provided, since
+     * the mapping will be directly set up from the existing virgl resource.
+     */
+-   const uint32_t property_flags =
+-      physical_dev->memory_properties.memoryTypes[mem_type_index].propertyFlags;
+-   if (physical_dev->mem_type_spoof && mem_type_index > 0)
+-      alloc_info->memoryTypeIndex = mem_type_index - 1;
++   alloc_info->memoryTypeIndex = driver_mem_type_index;
+ 
+    uint32_t valid_fd_types = 0;
+    int udmabuf_fd = -1;
+    void *gbm_bo = NULL;
++#ifdef __ANDROID__
++   AHardwareBuffer *android_buffer = NULL;
++#else
++   void *android_buffer = NULL;
++#endif
+    struct vkr_mtl_shm *mtl_shm = NULL;
+    VkExportMemoryAllocateInfo local_export_info;
+    VkImportMemoryMetalHandleInfoEXT local_metal_import;
+ 
+-   if ((property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !res_info) {
++   const bool android_export_dmabuf =
++#ifdef __ANDROID__
++      physical_dev->properties.vendorID == 0x13b5 && !physical_dev->gbm_device &&
++      physical_dev->EXT_external_memory_dma_buf && !res_info && export_info &&
++      (export_info->handleTypes & VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT);
++#else
++      false;
++#endif
++
++   if (((property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !res_info) ||
++       android_export_dmabuf) {
+       /* An implementation can support dma_buf import along with opaque fd export/import.
+        * If the client driver is using external memory and requesting dma_buf, without
+        * dma_buf fd export support, we must use gbm bo import path instead of forcing
+@@ -387,7 +643,13 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+              */
+             args->ret = vkr_udmabuf_get_fd_info_from_allocation_info(
+                physical_dev, alloc_info, &udmabuf_fd, &local_import_info);
+-         } else {
++         }
++#ifdef __ANDROID__
++         else if (!physical_dev->gbm_device) {
++            args->ret = vkr_android_import(dev, alloc_info, property_flags, &udmabuf_fd, &android_buffer, &local_import_info);
++         }
++#endif
++         else {
+             args->ret = vkr_gbm_get_fd_info_from_allocation_info(
+                physical_dev, alloc_info, &gbm_bo, &local_import_info);
+          }
+@@ -408,8 +670,20 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+ 
+    struct vkr_device_memory *mem = vkr_device_memory_create_and_add(ctx, args);
+    if (!mem) {
++#ifdef __ANDROID__
++      if (res_info)
++         vkr_log("VIRUAISOR_MEMORY_IMPORT_RESULT object=%" PRIu64
++                 " res=%u allocation=%" PRIu64 " type=%u vk=%d",
++                 viruaisor_memory_id, res_info->resourceId,
++                 alloc_info->allocationSize, alloc_info->memoryTypeIndex, args->ret);
++#endif
+       if (local_import_info.fd >= 0)
+          close(local_import_info.fd);
++      if (udmabuf_fd >= 0)
++         close(udmabuf_fd);
++#ifdef __ANDROID__
++      if (android_buffer) venus_ahb_release(android_buffer);
++#endif
+       if (gbm_bo)
+          vkr_gbm_bo_destroy(gbm_bo);
+       vkr_mtl_shm_free(mtl_shm);
+@@ -421,10 +695,18 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+    mem->property_flags = property_flags;
+    mem->valid_fd_types = valid_fd_types;
+    mem->udmabuf_fd = udmabuf_fd;
++   mem->android_buffer = android_buffer;
+    mem->gbm_bo = gbm_bo;
+    mem->mtl_shm = mtl_shm;
+    mem->allocation_size = alloc_info->allocationSize;
+    mem->memory_type_index = alloc_info->memoryTypeIndex;
++#ifdef __ANDROID__
++   if (res_info)
++      vkr_log("VIRUAISOR_MEMORY_IMPORT_RESULT object=%" PRIu64
++              " res=%u allocation=%" PRIu64 " type=%u vk=%d",
++              viruaisor_memory_id, res_info->resourceId,
++              alloc_info->allocationSize, alloc_info->memoryTypeIndex, args->ret);
++#endif
+ }
+ 
+ static void
+@@ -518,8 +800,13 @@ vkr_context_init_device_memory_dispatch(struct vkr_context *ctx)
+    dispatch->dispatch_vkFreeMemory = vkr_dispatch_vkFreeMemory;
+    dispatch->dispatch_vkMapMemory = NULL;
+    dispatch->dispatch_vkUnmapMemory = NULL;
++#ifdef __ANDROID__
++   dispatch->dispatch_vkFlushMappedMemoryRanges = vkr_dispatch_vkFlushMappedMemoryRanges;
++   dispatch->dispatch_vkInvalidateMappedMemoryRanges = vkr_dispatch_vkInvalidateMappedMemoryRanges;
++#else
+    dispatch->dispatch_vkFlushMappedMemoryRanges = NULL;
+    dispatch->dispatch_vkInvalidateMappedMemoryRanges = NULL;
++#endif
+    dispatch->dispatch_vkGetDeviceMemoryCommitment =
+       vkr_dispatch_vkGetDeviceMemoryCommitment;
+    dispatch->dispatch_vkGetDeviceMemoryOpaqueCaptureAddress =
+@@ -532,6 +819,9 @@ vkr_context_init_device_memory_dispatch(struct vkr_context *ctx)
+ void
+ vkr_device_memory_release(struct vkr_device_memory *mem)
+ {
++#ifdef __ANDROID__
++   if (mem->android_buffer) venus_ahb_release(mem->android_buffer);
++#endif
+    vkr_mtl_shm_free(mem->mtl_shm);
+    if (mem->gbm_bo)
+       vkr_gbm_bo_destroy(mem->gbm_bo);
+@@ -558,15 +848,14 @@ vkr_device_memory_export_blob(struct vkr_device_memory *mem,
+    uint32_t map_info = VIRGL_RENDERER_MAP_CACHE_NONE;
+    if (blob_flags & VIRGL_RENDERER_BLOB_FLAG_USE_MAPPABLE) {
+       const bool visible = mem->property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+-      const bool coherent = mem->property_flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+       const bool cached = mem->property_flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+       if (!visible) {
+          vkr_log("mem cannot support mappable blob");
+          return false;
+       }
+ 
+-      /* XXX guessed */
+-      map_info = (coherent && cached) ? VIRGL_RENDERER_MAP_CACHE_CACHED
++      /* Paired guest ICD uses explicit noncoherent cache commands for cached mappings. */
++      map_info = cached ? VIRGL_RENDERER_MAP_CACHE_CACHED
+                                       : VIRGL_RENDERER_MAP_CACHE_WC;
+    }
+ 
+@@ -648,7 +937,18 @@ vkr_device_memory_export_blob(struct vkr_device_memory *mem,
+ 
+    if (fd_type == VIRGL_RESOURCE_FD_DMABUF) {
+       const off_t dma_buf_size = lseek(fd, 0, SEEK_END);
+-      if (dma_buf_size < 0 || (uint64_t)dma_buf_size < blob_size) {
++#ifdef __ANDROID__
++      const bool size_valid = venus_dma_buf_blob_size_valid(
++         dma_buf_size, mem->allocation_size, blob_size, getpagesize(), false);
++      if (size_valid && dma_buf_size <= 0)
++         vkr_log("VIRUAISOR_DMA_BUF_SIZE_FALLBACK probed=%lld allocation=%" PRIu64
++                 " blob=%" PRIu64 " page=%d", (long long)dma_buf_size,
++                 mem->allocation_size, blob_size, getpagesize());
++#else
++      const bool size_valid =
++         dma_buf_size >= 0 && (uint64_t)dma_buf_size >= blob_size;
++#endif
++      if (!size_valid) {
+          vkr_log("mem dma_buf_size %lld < blob_size %" PRIu64, (long long)dma_buf_size,
+                  blob_size);
+          close(fd);
+diff --git i/src/venus/vkr_device_memory.h w/src/venus/vkr_device_memory.h
+index 3259966..9c832fb 100644
+--- i/src/venus/vkr_device_memory.h
++++ w/src/venus/vkr_device_memory.h
+@@ -26,6 +26,8 @@ struct vkr_device_memory {
+ 
+    /* udmabuf backing non-external mappable memory */
+    int udmabuf_fd;
++   /* Android graphics allocator ownership for a retained DMA-BUF. */
++   void *android_buffer;
+ 
+    /* Metal buffer backed by POSIX shared memory */
+    struct vkr_mtl_shm *mtl_shm;
+diff --git i/src/venus/vkr_image.c w/src/venus/vkr_image.c
+index e1dee8e..9bc6e71 100644
+--- i/src/venus/vkr_image.c
++++ w/src/venus/vkr_image.c
+@@ -8,29 +8,259 @@
+ #include "vkr_image_gen.h"
+ #include "vkr_physical_device.h"
+ 
++static void
++vkr_format_plane_layout_info(VkFormat format,
++                             uint32_t plane,
++                             uint32_t *bpp_out,
++                             uint32_t *w_div_out,
++                             uint32_t *h_div_out)
++{
++   uint32_t bpp = 4;
++   uint32_t w_div = 1;
++   uint32_t h_div = 1;
++
++   switch (format) {
++   case VK_FORMAT_R4G4_UNORM_PACK8:
++   case VK_FORMAT_R8_UNORM:
++   case VK_FORMAT_R8_SNORM:
++   case VK_FORMAT_R8_USCALED:
++   case VK_FORMAT_R8_SSCALED:
++   case VK_FORMAT_R8_UINT:
++   case VK_FORMAT_R8_SINT:
++   case VK_FORMAT_R8_SRGB:
++   case VK_FORMAT_S8_UINT:
++      bpp = 1;
++      break;
++   case VK_FORMAT_R4G4B4A4_UNORM_PACK16:
++   case VK_FORMAT_B4G4R4A4_UNORM_PACK16:
++   case VK_FORMAT_R5G6B5_UNORM_PACK16:
++   case VK_FORMAT_B5G6R5_UNORM_PACK16:
++   case VK_FORMAT_R5G5B5A1_UNORM_PACK16:
++   case VK_FORMAT_B5G5R5A1_UNORM_PACK16:
++   case VK_FORMAT_A1R5G5B5_UNORM_PACK16:
++   case VK_FORMAT_R8G8_UNORM:
++   case VK_FORMAT_R8G8_SNORM:
++   case VK_FORMAT_R8G8_USCALED:
++   case VK_FORMAT_R8G8_SSCALED:
++   case VK_FORMAT_R8G8_UINT:
++   case VK_FORMAT_R8G8_SINT:
++   case VK_FORMAT_R8G8_SRGB:
++   case VK_FORMAT_R16_UNORM:
++   case VK_FORMAT_R16_SNORM:
++   case VK_FORMAT_R16_USCALED:
++   case VK_FORMAT_R16_SSCALED:
++   case VK_FORMAT_R16_UINT:
++   case VK_FORMAT_R16_SINT:
++   case VK_FORMAT_R16_SFLOAT:
++   case VK_FORMAT_D16_UNORM:
++   case VK_FORMAT_A4R4G4B4_UNORM_PACK16:
++   case VK_FORMAT_A4B4G4R4_UNORM_PACK16:
++   case VK_FORMAT_A1B5G5R5_UNORM_PACK16:
++   case VK_FORMAT_A8_UNORM:
++      bpp = 2;
++      break;
++   case VK_FORMAT_R8G8B8_UNORM:
++   case VK_FORMAT_R8G8B8_SNORM:
++   case VK_FORMAT_R8G8B8_USCALED:
++   case VK_FORMAT_R8G8B8_SSCALED:
++   case VK_FORMAT_R8G8B8_UINT:
++   case VK_FORMAT_R8G8B8_SINT:
++   case VK_FORMAT_R8G8B8_SRGB:
++   case VK_FORMAT_B8G8R8_UNORM:
++   case VK_FORMAT_B8G8R8_SNORM:
++   case VK_FORMAT_B8G8R8_USCALED:
++   case VK_FORMAT_B8G8R8_SSCALED:
++   case VK_FORMAT_B8G8R8_UINT:
++   case VK_FORMAT_B8G8R8_SINT:
++   case VK_FORMAT_B8G8R8_SRGB:
++   case VK_FORMAT_D16_UNORM_S8_UINT:
++      bpp = 3;
++      break;
++   case VK_FORMAT_R16G16B16_UNORM:
++   case VK_FORMAT_R16G16B16_SNORM:
++   case VK_FORMAT_R16G16B16_USCALED:
++   case VK_FORMAT_R16G16B16_SSCALED:
++   case VK_FORMAT_R16G16B16_UINT:
++   case VK_FORMAT_R16G16B16_SINT:
++   case VK_FORMAT_R16G16B16_SFLOAT:
++      bpp = 6;
++      break;
++   case VK_FORMAT_R16G16B16A16_UNORM:
++   case VK_FORMAT_R16G16B16A16_SNORM:
++   case VK_FORMAT_R16G16B16A16_USCALED:
++   case VK_FORMAT_R16G16B16A16_SSCALED:
++   case VK_FORMAT_R16G16B16A16_UINT:
++   case VK_FORMAT_R16G16B16A16_SINT:
++   case VK_FORMAT_R16G16B16A16_SFLOAT:
++   case VK_FORMAT_R32G32_UINT:
++   case VK_FORMAT_R32G32_SINT:
++   case VK_FORMAT_R32G32_SFLOAT:
++   case VK_FORMAT_R64_UINT:
++   case VK_FORMAT_R64_SINT:
++   case VK_FORMAT_R64_SFLOAT:
++   case VK_FORMAT_D32_SFLOAT_S8_UINT:
++      bpp = 8;
++      break;
++   case VK_FORMAT_R32G32B32_UINT:
++   case VK_FORMAT_R32G32B32_SINT:
++   case VK_FORMAT_R32G32B32_SFLOAT:
++      bpp = 12;
++      break;
++   case VK_FORMAT_R32G32B32A32_UINT:
++   case VK_FORMAT_R32G32B32A32_SINT:
++   case VK_FORMAT_R32G32B32A32_SFLOAT:
++   case VK_FORMAT_R64G64_UINT:
++   case VK_FORMAT_R64G64_SINT:
++   case VK_FORMAT_R64G64_SFLOAT:
++      bpp = 16;
++      break;
++   case VK_FORMAT_R64G64B64_UINT:
++   case VK_FORMAT_R64G64B64_SINT:
++   case VK_FORMAT_R64G64B64_SFLOAT:
++      bpp = 24;
++      break;
++   case VK_FORMAT_R64G64B64A64_UINT:
++   case VK_FORMAT_R64G64B64A64_SINT:
++   case VK_FORMAT_R64G64B64A64_SFLOAT:
++      bpp = 32;
++      break;
++   case VK_FORMAT_G8_B8R8_2PLANE_420_UNORM:
++      bpp = (plane == 0) ? 1 : 2;
++      w_div = (plane == 0) ? 1 : 2;
++      h_div = (plane == 0) ? 1 : 2;
++      break;
++   case VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM:
++      bpp = 1;
++      w_div = (plane == 0) ? 1 : 2;
++      h_div = (plane == 0) ? 1 : 2;
++      break;
++   case VK_FORMAT_G8_B8R8_2PLANE_422_UNORM:
++      bpp = (plane == 0) ? 1 : 2;
++      w_div = (plane == 0) ? 1 : 2;
++      break;
++   case VK_FORMAT_G8_B8_R8_3PLANE_422_UNORM:
++      bpp = 1;
++      w_div = (plane == 0) ? 1 : 2;
++      break;
++   case VK_FORMAT_G8_B8R8_2PLANE_444_UNORM:
++      bpp = (plane == 0) ? 1 : 2;
++      break;
++   case VK_FORMAT_G8_B8_R8_3PLANE_444_UNORM:
++      bpp = 1;
++      break;
++   case VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16:
++   case VK_FORMAT_G12X4_B12X4R12X4_2PLANE_420_UNORM_3PACK16:
++   case VK_FORMAT_G16_B16R16_2PLANE_420_UNORM:
++      bpp = (plane == 0) ? 2 : 4;
++      w_div = (plane == 0) ? 1 : 2;
++      h_div = (plane == 0) ? 1 : 2;
++      break;
++   case VK_FORMAT_G10X6_B10X6_R10X6_3PLANE_420_UNORM_3PACK16:
++   case VK_FORMAT_G12X4_B12X4_R12X4_3PLANE_420_UNORM_3PACK16:
++   case VK_FORMAT_G16_B16_R16_3PLANE_420_UNORM:
++      bpp = 2;
++      w_div = (plane == 0) ? 1 : 2;
++      h_div = (plane == 0) ? 1 : 2;
++      break;
++   case VK_FORMAT_G10X6_B10X6R10X6_2PLANE_422_UNORM_3PACK16:
++   case VK_FORMAT_G12X4_B12X4R12X4_2PLANE_422_UNORM_3PACK16:
++   case VK_FORMAT_G16_B16R16_2PLANE_422_UNORM:
++      bpp = (plane == 0) ? 2 : 4;
++      w_div = (plane == 0) ? 1 : 2;
++      break;
++   case VK_FORMAT_G10X6_B10X6_R10X6_3PLANE_422_UNORM_3PACK16:
++   case VK_FORMAT_G12X4_B12X4_R12X4_3PLANE_422_UNORM_3PACK16:
++   case VK_FORMAT_G16_B16_R16_3PLANE_422_UNORM:
++      bpp = 2;
++      w_div = (plane == 0) ? 1 : 2;
++      break;
++   default:
++      bpp = 4;
++      break;
++   }
++
++   *bpp_out = bpp;
++   *w_div_out = w_div;
++   *h_div_out = h_div;
++}
++
+ static void
+ vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
+                            struct vn_command_vkCreateImage *args)
+ {
+-   /* XXX If VkExternalMemoryImageCreateInfo is chained by the app, all is
+-    * good.  If it is not chained, we might still bind an external memory to
+-    * the image, because vkr_dispatch_vkAllocateMemory makes any HOST_VISIBLE
+-    * memory external.  That is a spec violation.
+-    *
+-    * The discussions in vkr_dispatch_vkCreateBuffer are applicable to both
+-    * buffers and images.  Additionally, drivers usually use
+-    * VkExternalMemoryImageCreateInfo to pick a well-defined image layout for
+-    * interoperability with foreign queues.  However, a well-defined layout
+-    * might not exist for some images.  When it does, it might still require a
+-    * dedicated allocation or might have a degraded performance.
+-    *
+-    * On the other hand, binding an external memory to an image created
+-    * without VkExternalMemoryImageCreateInfo usually works.  Yes, it will
+-    * explode if the external memory is accessed by foreign queues due to the
+-    * lack of a well-defined image layout.  But we never end up in that
+-    * situation because the app does not consider the memory external.
+-    */
++#ifdef __ANDROID__
++   struct vkr_device *dev = vkr_device_from_handle(args->device);
++   if (dev && dev->physical_device->properties.vendorID == 0x13b5 && args->pCreateInfo) {
++      /* Mali strictly enforces Vulkan VUID-VkImageDrmFormatModifierExplicitCreateInfoEXT-size-02267
++       * (pPlaneLayouts[i].size must be 0), rejects rowPitch == 0 on DRM_FORMAT_MOD_LINEAR
++       * explicit-modifier capability probes (requiring >= plane_width * bpp per VUID-02268 and
++       * non-overlapping plane offsets per VUID-02269), and rejects non-zero
++       * VkExternalMemoryImageCreateInfo.handleTypes (DMA_BUF_BIT_EXT injected by Venus)
++       * on vkCreateImage regardless of whether explicit modifiers are present. */
++      VkImageDrmFormatModifierExplicitCreateInfoEXT *exp_mod = vkr_find_struct(
++         args->pCreateInfo->pNext,
++         VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT);
++      VkExternalMemoryImageCreateInfo *ext_info = vkr_find_struct(
++         args->pCreateInfo->pNext,
++         VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO);
+ 
++      VkSubresourceLayout saved_layouts[4];
++      bool restored_layouts = false;
++      uint32_t plane_cnt = 0;
++      if (exp_mod && exp_mod->pPlaneLayouts && exp_mod->drmFormatModifierPlaneCount > 0 &&
++          exp_mod->drmFormatModifierPlaneCount <= 4) {
++         plane_cnt = exp_mod->drmFormatModifierPlaneCount;
++         VkSubresourceLayout *layouts = (VkSubresourceLayout *)exp_mod->pPlaneLayouts;
++         uint64_t running_offset = 0;
++         for (uint32_t i = 0; i < plane_cnt; i++) {
++            saved_layouts[i] = layouts[i];
++            if (layouts[i].size != 0) {
++               layouts[i].size = 0;
++               restored_layouts = true;
++            }
++            if (exp_mod->drmFormatModifier == 0) {
++               uint32_t bpp = 4, w_div = 1, h_div = 1;
++               vkr_format_plane_layout_info(args->pCreateInfo->format, i, &bpp, &w_div, &h_div);
++               uint32_t plane_w = (args->pCreateInfo->extent.width + w_div - 1) / w_div;
++               uint32_t plane_h = (args->pCreateInfo->extent.height + h_div - 1) / h_div;
++               if (plane_w == 0)
++                  plane_w = 1;
++               if (plane_h == 0)
++                  plane_h = 1;
++               if (layouts[i].rowPitch == 0) {
++                  uint64_t pitch = ((uint64_t)plane_w * bpp + 63) & ~UINT64_C(63);
++                  layouts[i].rowPitch = pitch ? pitch : 64;
++                  restored_layouts = true;
++               }
++               if (plane_cnt > 1) {
++                  if (i > 0 && layouts[i].offset < running_offset) {
++                     layouts[i].offset = (running_offset + 63) & ~UINT64_C(63);
++                     restored_layouts = true;
++                  }
++                  running_offset = layouts[i].offset + layouts[i].rowPitch * (uint64_t)plane_h;
++               }
++            }
++         }
++      }
++
++      VkExternalMemoryHandleTypeFlags saved_ht = 0;
++      if (ext_info && ext_info->handleTypes != 0) {
++         saved_ht = ext_info->handleTypes;
++         ext_info->handleTypes = 0;
++      }
++
++      vkr_image_create_and_add(dispatch->data, args);
++
++      if (ext_info && saved_ht != 0)
++         ext_info->handleTypes = saved_ht;
++      if (restored_layouts) {
++         VkSubresourceLayout *layouts = (VkSubresourceLayout *)exp_mod->pPlaneLayouts;
++         for (uint32_t i = 0; i < plane_cnt; i++)
++            layouts[i] = saved_layouts[i];
++      }
++      return;
++   }
++#endif
+    vkr_image_create_and_add(dispatch->data, args);
+ }
+ 
+@@ -51,6 +281,12 @@ vkr_dispatch_vkGetImageMemoryRequirements(
+ 
+    vn_replace_vkGetImageMemoryRequirements_args_handle(args);
+    vk->GetImageMemoryRequirements(args->device, args->image, args->pMemoryRequirements);
++#ifdef __ANDROID__
++   if (dev->physical_device->properties.vendorID == 0x13b5 &&
++       (args->pMemoryRequirements->memoryTypeBits & dev->physical_device->android_import_type_bits)) {
++      args->pMemoryRequirements->memoryTypeBits &= dev->physical_device->android_import_type_bits;
++   }
++#endif
+    vkr_physical_device_mem_type_spoof(dev->physical_device,
+                                       &args->pMemoryRequirements->memoryTypeBits);
+ }
+@@ -65,6 +301,14 @@ vkr_dispatch_vkGetImageMemoryRequirements2(
+ 
+    vn_replace_vkGetImageMemoryRequirements2_args_handle(args);
+    vk->GetImageMemoryRequirements2(args->device, args->pInfo, args->pMemoryRequirements);
++#ifdef __ANDROID__
++   if (dev->physical_device->properties.vendorID == 0x13b5 &&
++       (args->pMemoryRequirements->memoryRequirements.memoryTypeBits &
++        dev->physical_device->android_import_type_bits)) {
++      args->pMemoryRequirements->memoryRequirements.memoryTypeBits &=
++         dev->physical_device->android_import_type_bits;
++   }
++#endif
+    vkr_physical_device_mem_type_spoof(
+       dev->physical_device,
+       &args->pMemoryRequirements->memoryRequirements.memoryTypeBits);
+@@ -227,6 +471,14 @@ vkr_dispatch_vkGetDeviceImageMemoryRequirements(
+    vn_replace_vkGetDeviceImageMemoryRequirements_args_handle(args);
+    vk->GetDeviceImageMemoryRequirements(args->device, args->pInfo,
+                                         args->pMemoryRequirements);
++#ifdef __ANDROID__
++   if (dev->physical_device->properties.vendorID == 0x13b5 &&
++       (args->pMemoryRequirements->memoryRequirements.memoryTypeBits &
++        dev->physical_device->android_import_type_bits)) {
++      args->pMemoryRequirements->memoryRequirements.memoryTypeBits &=
++         dev->physical_device->android_import_type_bits;
++   }
++#endif
+    vkr_physical_device_mem_type_spoof(
+       dev->physical_device,
+       &args->pMemoryRequirements->memoryRequirements.memoryTypeBits);
+diff --git i/src/venus/vkr_library.c w/src/venus/vkr_library.c
+index dc1f42c..710ca87 100644
+--- i/src/venus/vkr_library.c
++++ w/src/venus/vkr_library.c
+@@ -36,12 +36,94 @@ vkr_library_preload_icd(void)
+ 
+ #if defined(ENABLE_VULKAN_DLOAD)
+ 
++#ifdef __ANDROID__
++struct loa_hw_module_t;
++struct loa_hw_device_t {
++   uint32_t tag;
++   uint32_t version;
++   struct loa_hw_module_t *module;
++   uint64_t reserved[12];
++   int (*close)(struct loa_hw_device_t *device);
++};
++struct loa_hw_module_methods_t {
++   int (*open)(const struct loa_hw_module_t *module, const char *id,
++               struct loa_hw_device_t **device);
++};
++struct loa_hw_module_t {
++   uint32_t tag;
++   uint16_t module_api_version;
++   uint16_t hal_api_version;
++   const char *id;
++   const char *name;
++   const char *author;
++   struct loa_hw_module_methods_t *methods;
++   void *dso;
++   uint64_t reserved[32 - 7];
++};
++struct loa_hwvulkan_device_t {
++   struct loa_hw_device_t common;
++   PFN_vkEnumerateInstanceExtensionProperties EnumerateInstanceExtensionProperties;
++   PFN_vkCreateInstance CreateInstance;
++   PFN_vkGetInstanceProcAddr GetInstanceProcAddr;
++};
++
++static struct loa_hwvulkan_device_t *g_loa_hwvk = NULL;
++
++static PFN_vkVoidFunction VKAPI_CALL
++loa_mali_get_instance_proc_addr(VkInstance instance, const char *pName)
++{
++   if (!g_loa_hwvk || !pName)
++      return NULL;
++   if (!instance) {
++      if (!strcmp(pName, "vkCreateInstance"))
++         return (PFN_vkVoidFunction)g_loa_hwvk->CreateInstance;
++      if (!strcmp(pName, "vkEnumerateInstanceExtensionProperties"))
++         return (PFN_vkVoidFunction)g_loa_hwvk->EnumerateInstanceExtensionProperties;
++      if (!strcmp(pName, "vkGetInstanceProcAddr"))
++         return (PFN_vkVoidFunction)loa_mali_get_instance_proc_addr;
++   }
++   PFN_vkVoidFunction fn = g_loa_hwvk->GetInstanceProcAddr(instance, pName);
++   if (fn)
++      return fn;
++   if (!strcmp(pName, "vkCreateInstance"))
++      return (PFN_vkVoidFunction)g_loa_hwvk->CreateInstance;
++   if (!strcmp(pName, "vkEnumerateInstanceExtensionProperties"))
++      return (PFN_vkVoidFunction)g_loa_hwvk->EnumerateInstanceExtensionProperties;
++   return NULL;
++}
++#endif
++
+ bool
+ vkr_library_load(struct vulkan_library *lib)
+ {
+    if (lib->handle)
+       return true;
+ 
++#ifdef __ANDROID__
++   /* Direct bare-metal Mali Vulkan HAL load (no Android property/libvulkan loader needed) */
++   void *mali = dlopen("/vendor/lib64/egl/libGLES_mali.so", RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
++   if (mali) {
++      struct loa_hw_module_t *hmi = (struct loa_hw_module_t *)dlsym(mali, "HMI");
++      if (hmi && hmi->methods && hmi->methods->open) {
++         if (!g_loa_hwvk) {
++            struct loa_hw_device_t *dev = NULL;
++            int rc = hmi->methods->open(hmi, "vk0", &dev);
++            if (rc == 0 && dev) {
++               g_loa_hwvk = (struct loa_hwvulkan_device_t *)dev;
++               vkr_log("LOA_MALI_HAL_OPENED name=%s", hmi->name ? hmi->name : "?");
++            } else {
++               vkr_log("LOA_MALI_HAL_OPEN_FAILED rc=%d", rc);
++            }
++         }
++         if (g_loa_hwvk) {
++            lib->handle = mali;
++            lib->GetInstanceProcAddr = loa_mali_get_instance_proc_addr;
++            return true;
++         }
++      }
++   }
++#endif
++
+ #ifdef __APPLE__
+    lib->handle = dlopen("libvulkan.dylib", RTLD_NOW | RTLD_LOCAL);
+    if (lib->handle == NULL)
+diff --git i/src/venus/vkr_physical_device.c w/src/venus/vkr_physical_device.c
+index 7a1c221..924fa1d 100644
+--- i/src/venus/vkr_physical_device.c
++++ w/src/venus/vkr_physical_device.c
+@@ -10,6 +10,9 @@
+ #include "vkr_context.h"
+ #include "vkr_device.h"
+ #include "vkr_instance.h"
++#ifdef __ANDROID__
++#include "venus_android_memory_properties.h"
++#endif
+ 
+ #ifdef HAVE_LINUX_UDMABUF_H
+ #include <fcntl.h>
+@@ -172,6 +175,9 @@ vkr_physical_device_init_memory_properties(struct vkr_physical_device *physical_
+ 
+    VkPhysicalDevice handle = physical_dev->base.handle.physical_device;
+    vk->GetPhysicalDeviceMemoryProperties(handle, &physical_dev->memory_properties);
++#ifdef __ANDROID__
++   vkr_android_limit_memory_properties(physical_dev);
++#endif
+ 
+    if (!VKR_DEBUG(NO_MEM_TYPE_SPOOF)) {
+       VkPhysicalDeviceMemoryProperties *p = &physical_dev->memory_properties;
+@@ -769,6 +775,28 @@ vkr_dispatch_vkGetPhysicalDeviceImageFormatProperties2(
+    vn_replace_vkGetPhysicalDeviceImageFormatProperties2_args_handle(args);
+    args->ret = vk->GetPhysicalDeviceImageFormatProperties2(
+       args->physicalDevice, args->pImageFormatInfo, args->pImageFormatProperties);
++#ifdef __ANDROID__
++   if (args->ret == VK_SUCCESS && physical_dev->properties.vendorID == 0x13b5 &&
++       args->pImageFormatInfo && args->pImageFormatProperties) {
++      const VkPhysicalDeviceExternalImageFormatInfo *ext_info = vkr_find_struct(
++         args->pImageFormatInfo->pNext,
++         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO);
++      VkExternalImageFormatProperties *ext_props = vkr_find_struct(
++         args->pImageFormatProperties->pNext,
++         VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES);
++      if (ext_info && ext_props &&
++          ext_info->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT &&
++          (ext_props->externalMemoryProperties.externalMemoryFeatures &
++           VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT)) {
++         ext_props->externalMemoryProperties.externalMemoryFeatures |=
++            VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT;
++         ext_props->externalMemoryProperties.exportFromImportedHandleTypes |=
++            VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++         ext_props->externalMemoryProperties.compatibleHandleTypes |=
++            VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++      }
++   }
++#endif
+ }
+ 
+ static void
+@@ -797,6 +825,21 @@ vkr_dispatch_vkGetPhysicalDeviceExternalBufferProperties(
+    vn_replace_vkGetPhysicalDeviceExternalBufferProperties_args_handle(args);
+    vk->GetPhysicalDeviceExternalBufferProperties(
+       args->physicalDevice, args->pExternalBufferInfo, args->pExternalBufferProperties);
++#ifdef __ANDROID__
++   if (physical_dev->properties.vendorID == 0x13b5 && args->pExternalBufferInfo &&
++       args->pExternalBufferProperties &&
++       args->pExternalBufferInfo->handleType ==
++          VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT &&
++       (args->pExternalBufferProperties->externalMemoryProperties.externalMemoryFeatures &
++        VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT)) {
++      args->pExternalBufferProperties->externalMemoryProperties.externalMemoryFeatures |=
++         VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT;
++      args->pExternalBufferProperties->externalMemoryProperties.exportFromImportedHandleTypes |=
++         VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++      args->pExternalBufferProperties->externalMemoryProperties.compatibleHandleTypes |=
++         VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++   }
++#endif
+ }
+ 
+ static void
+diff --git i/src/venus/vkr_physical_device.h w/src/venus/vkr_physical_device.h
+index 8ec55a6..e94ff58 100644
+--- i/src/venus/vkr_physical_device.h
++++ w/src/venus/vkr_physical_device.h
+@@ -32,6 +32,7 @@ struct vkr_physical_device {
+    bool EXT_metal_objects;
+ 
+    VkPhysicalDeviceMemoryProperties memory_properties;
++   uint32_t android_import_type_bits;
+    bool mem_type_spoof;
+    VkPhysicalDeviceIDProperties id_properties;
+    bool is_dma_buf_fd_export_supported;
+diff --git i/vtest/meson.build w/vtest/meson.build
+index c2bd278..1b9f7b2 100644
+--- i/vtest/meson.build
++++ w/vtest/meson.build
+@@ -42,6 +42,10 @@ vtest_depends = [
+    mesa_dep,
+ ]
+ 
++if host_machine.system() == 'android'
++   vtest_depends += [cc.find_library('log'), cc.find_library('dl')]
++endif
++
+ if with_tracing == 'percetto'
+    vtest_depends += [percetto_dep]
+ endif
+diff --git i/vtest/vtest.h w/vtest/vtest.h
+index b2708a2..00d80a5 100644
+--- i/vtest/vtest.h
++++ w/vtest/vtest.h
+@@ -112,6 +112,7 @@ int vtest_drm_sync_timeline_wait(uint32_t length_dw);
+ int vtest_drm_sync_query(uint32_t length_dw);
+ int vtest_drm_sync_transfer(uint32_t length_dw);
+ int vtest_resource_export_fd(uint32_t length_dw);
++int vtest_resource_import_blob(uint32_t length_dw);
+ 
+ void vtest_set_max_length(uint32_t length);
+ 
+diff --git i/vtest/vtest_main.c w/vtest/vtest_main.c
+index ba53f45..33d86f1 100644
+--- i/vtest/vtest_main.c
++++ w/vtest/vtest_main.c
+@@ -23,8 +23,16 @@
+  **************************************************************************/
+ 
+ #include "vtest_server.h"
++#ifdef __ANDROID__
++#include <dlfcn.h>
++#endif
+ 
+ int main(int argc, char** argv) {
++#ifdef __ANDROID__
++    /* Match the qualified standalone app worker's TLS code lifetime. */
++    void *crypto = dlopen("/system/lib64/libcrypto.so", RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
++    if (!crypto) return 1;
++#endif
+     return vtest_main(argc, argv);
+ }
+ 
+diff --git i/vtest/vtest_protocol.h w/vtest/vtest_protocol.h
+index 1bd515c..05083b6 100644
+--- i/vtest/vtest_protocol.h
++++ w/vtest/vtest_protocol.h
+@@ -93,6 +93,7 @@
+ #define VCMD_DRM_SYNC_QUERY 36
+ #define VCMD_DRM_SYNC_TRANSFER 37
+ #define VCMD_RESOURCE_EXPORT_FD 38
++#define VCMD_RESOURCE_IMPORT_BLOB 39
+ 
+ #define VCMD_RES_CREATE_SIZE 10
+ #define VCMD_RES_CREATE_RES_HANDLE 0 /* must be 0 since protocol version 3 */
+@@ -349,4 +350,10 @@ struct vcmd_submit_cmd2_batch {
+ #define VCMD_RESOURCE_EXPORT_FD_RES_HANDLE 0
+ /* rsp fd */
+ 
++#define VCMD_RES_IMPORT_BLOB_SIZE 3
++#define VCMD_RES_IMPORT_BLOB_SIZE_LO 0
++#define VCMD_RES_IMPORT_BLOB_SIZE_HI 1
++#define VCMD_RES_IMPORT_BLOB_FD_TYPE 2
++/* req fd, rsp res_id */
++
+ #endif /* VTEST_PROTOCOL */
+diff --git i/vtest/vtest_renderer.c w/vtest/vtest_renderer.c
+index ba4feb1..38aafb0 100644
+--- i/vtest/vtest_renderer.c
++++ w/vtest/vtest_renderer.c
+@@ -3053,6 +3053,81 @@ out:
+    return ret;
+ }
+ 
++int vtest_resource_import_blob(UNUSED uint32_t length_dw)
++{
++   struct vtest_context *ctx = vtest_get_current_context();
++   uint32_t req[VCMD_RES_IMPORT_BLOB_SIZE];
++   uint32_t resp_buf[VTEST_HDR_SIZE + 1];
++   struct virgl_renderer_resource_import_blob_args args;
++   struct vtest_resource *res;
++   uint64_t size;
++   int fd, ret;
++
++   ret = ctx->input->read(ctx->input, req, sizeof(req));
++   if (ret != sizeof(req))
++      return -1;
++
++   fd = vtest_receive_fd(ctx->input->data.fd);
++   if (fd < 0)
++      return fd;
++
++   size = (uint64_t)req[VCMD_RES_IMPORT_BLOB_SIZE_LO] |
++          ((uint64_t)req[VCMD_RES_IMPORT_BLOB_SIZE_HI] << 32);
++   if (!size) {
++      off_t probed = lseek(fd, 0, SEEK_END);
++      if (probed > 0) {
++         size = (uint64_t)probed;
++         lseek(fd, 0, SEEK_SET);
++      } else {
++         size = 4096;
++      }
++   }
++
++   res = vtest_new_resource(0);
++   if (!res) {
++      close(fd);
++      resp_buf[VTEST_CMD_LEN] = 1;
++      resp_buf[VTEST_CMD_ID] = VCMD_RESOURCE_IMPORT_BLOB;
++      resp_buf[VTEST_CMD_DATA_START] = 0;
++      ret = vtest_block_write(ctx->out_fd, resp_buf, sizeof(resp_buf));
++      return ret < 0 ? ret : 0;
++   }
++
++   memset(&args, 0, sizeof(args));
++   args.res_handle = res->res_id;
++   args.blob_mem = VIRGL_RENDERER_BLOB_MEM_HOST3D;
++   args.fd_type = req[VCMD_RES_IMPORT_BLOB_FD_TYPE];
++   args.fd = fd;
++   args.size = size;
++
++   ret = virgl_renderer_resource_import_blob(&args);
++   if (ret) {
++      close(fd);
++      vtest_unref_resource(res);
++      report_failed_call("virgl_renderer_resource_import_blob", ret);
++      resp_buf[VTEST_CMD_LEN] = 1;
++      resp_buf[VTEST_CMD_ID] = VCMD_RESOURCE_IMPORT_BLOB;
++      resp_buf[VTEST_CMD_DATA_START] = 0;
++      ret = vtest_block_write(ctx->out_fd, resp_buf, sizeof(resp_buf));
++      return ret < 0 ? ret : 0;
++   }
++
++   virgl_renderer_ctx_attach_resource(ctx->ctx_id, res->res_id);
++
++   resp_buf[VTEST_CMD_LEN] = 1;
++   resp_buf[VTEST_CMD_ID] = VCMD_RESOURCE_IMPORT_BLOB;
++   resp_buf[VTEST_CMD_DATA_START] = res->res_id;
++   ret = vtest_block_write(ctx->out_fd, resp_buf, sizeof(resp_buf));
++   if (ret < 0) {
++      vtest_unref_resource(res);
++      return ret;
++   }
++
++   util_hash_table_set(ctx->resource_table, intptr_to_pointer(res->res_id), res);
++
++   return 0;
++}
++
+ void vtest_set_max_length(uint32_t length)
+ {
+    renderer.max_length = length;
+diff --git i/vtest/vtest_server.c w/vtest/vtest_server.c
+index 64a29e1..9966991 100644
+--- i/vtest/vtest_server.c
++++ w/vtest/vtest_server.c
+@@ -730,6 +730,7 @@ static const struct vtest_command {
+    HANDLER(DRM_SYNC_TRANSFER,           drm_sync_transfer,         true   ),
+ #endif /* ENABLE_DRM */
+    HANDLER(RESOURCE_EXPORT_FD,          resource_export_fd,        true   ),
++   HANDLER(RESOURCE_IMPORT_BLOB,        resource_import_blob,      true   ),
+ };
+ 
+ static int vtest_client_dispatch_commands(struct vtest_client *client)
