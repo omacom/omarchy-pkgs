@@ -131,6 +131,7 @@ package_as() {
     export CARCH=$carch srcdir=$scratch/$name-src pkgdir=$scratch/$name
     mkdir -p "$srcdir" "$pkgdir"
     ln -sfn "$tree" "$srcdir/omarchy"
+    cp "$BUILD_ROOT/pkgbuilds/$recipe/10-omarchy-build-load.conf" "$srcdir/"
     backup=()
     # shellcheck disable=SC1090 # Exercise the recipe's own package function.
     source "$BUILD_ROOT/pkgbuilds/$recipe/PKGBUILD"
@@ -150,7 +151,7 @@ in_list() {
 fixtures=$BUILD_ROOT/tests/fixtures/settings-boot
 make_source "$scratch/legacy"
 cp "$fixtures/omarchy_hooks-v4.0.4.conf" "$scratch/legacy/etc/mkinitcpio.conf.d/omarchy_hooks.conf"
-make_source "$scratch/profile" default/settings-runtime-profile "$keyboard_unit" "${nvpcr_dropins[@]}" "$camera_dropin" "$soundwire_dropin"
+make_source "$scratch/profile" default/settings-runtime-profile "$keyboard_unit" "${nvpcr_dropins[@]}" "$camera_dropin" "$soundwire_dropin" etc/makepkg.conf.d/10-omarchy-build-load.conf
 cp "$fixtures"/omarchy-13362/*.conf "$scratch/profile/etc/mkinitcpio.conf.d/"
 
 for recipe in omarchy-settings omarchy-settings-dev; do
@@ -158,6 +159,12 @@ for recipe in omarchy-settings omarchy-settings-dev; do
   # An older source keeps the per-architecture package it has always had.
   package_as "$recipe" "$scratch/legacy" x86_64 legacy-x86_64 pinned
   package_as "$recipe" "$scratch/legacy" aarch64 legacy-aarch64 pinned
+  in_list etc/makepkg.conf.d/10-omarchy-build-load.conf "$scratch/legacy-x86_64.files" ||
+    fail "$recipe ships the recipe-owned makepkg build-load config with an older source"
+  cmp -s "$BUILD_ROOT/pkgbuilds/$recipe/10-omarchy-build-load.conf" "$scratch/legacy-x86_64/etc/makepkg.conf.d/10-omarchy-build-load.conf" ||
+    fail "$recipe falls back to its recipe-owned makepkg build-load config"
+  in_list etc/makepkg.conf.d/10-omarchy-build-load.conf "$scratch/legacy-x86_64.backup" ||
+    fail "$recipe protects the makepkg build-load config on upgrade"
   for path in "${legacy_aarch64_absent[@]}"; do
     in_list "$path" "$scratch/legacy-x86_64.files" || fail "older source ships $path on x86_64"
     ! in_list "$path" "$scratch/legacy-aarch64.files" || fail "older source leaves $path out on aarch64"
@@ -195,6 +202,8 @@ for recipe in omarchy-settings omarchy-settings-dev; do
   # A runtime-profile source ships the same tree and metadata on both.
   package_as "$recipe" "$scratch/profile" x86_64 profile-x86_64 checkout
   package_as "$recipe" "$scratch/profile" aarch64 profile-aarch64 pinned
+  cmp -s "$scratch/profile/etc/makepkg.conf.d/10-omarchy-build-load.conf" "$scratch/profile-aarch64/etc/makepkg.conf.d/10-omarchy-build-load.conf" ||
+    fail "$recipe prefers the selected source's makepkg build-load config"
   # The pacman platform guard is the profile's one exception: aarch64 only.
   for path in "${platform_guard[@]}"; do
     in_list "$path" "$scratch/profile-aarch64.files" || fail "aarch64 ships the platform guard's $path"
