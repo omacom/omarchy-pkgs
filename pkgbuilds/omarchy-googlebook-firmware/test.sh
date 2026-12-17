@@ -117,5 +117,33 @@ with tempfile.TemporaryDirectory() as td:
     except ValueError as e:
         assert 'already running' in str(e)
 
+    # vboot decrements the counter before Linux runs, including on the last try.
+    for slot in ('A', 'B'):
+        (dev/'active_slot').write_text(slot + '\n')
+        trial = make_nv(slot, result=1, tries=0, used=1)
+        (dev/'nvram').write_bytes(trial)
+        bank = (dev/'inactive_bank').read_bytes()
+        reject(lambda: upd.cmd_stage(dev, dt, img1, force=True, lock_path=lock), 'not settled')
+        assert (dev/'inactive_bank').read_bytes() == bank
+        assert (dev/'nvram').read_bytes() == trial
+
+        assert upd.cmd_confirm(dev, lock_path=lock)['status'] == 'confirmed'
+        confirmed = (dev/'nvram').read_bytes()
+        used, latest = upd.parse_nvram(confirmed)
+        assert used == 2 and confirmed[:16] == trial[:16]
+        assert latest == make_nv(slot, result=2, tries=0)[:16]
+        assert upd.cmd_confirm(dev, lock_path=lock)['status'] == 'already_confirmed'
+        assert (dev/'nvram').read_bytes() == confirmed
+
+        for result in (0, 3):
+            reject(lambda: upd.confirm_record(make_nv(slot, result)[:16], slot), 'unexpected trial')
+        reject(lambda: upd.arm_record(make_nv(slot, result=3)[:16], slot,
+                                      'B' if slot == 'A' else 'A'), 'not settled')
+        for bit in (2, 3):
+            mismatch = trial[:16]
+            mismatch[7] ^= 1 << bit
+            mismatch[15] = upd.crc8(mismatch[:15])
+            reject(lambda: upd.confirm_record(mismatch, slot), 'slot mismatch')
+
 print('PASS: omarchy-googlebook-firmware offline tests (including exclusive lock guard)')
 PY

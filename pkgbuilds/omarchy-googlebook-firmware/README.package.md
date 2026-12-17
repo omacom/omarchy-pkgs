@@ -31,6 +31,11 @@ and still requires matching Mica model IDs.
 Requires the bounded `mica-fw-flash` kernel driver (`linux-omarchy>=7.3.8-19` and
 `linux-omarchy-dtbs>=7.3-178`). The kernel driver locks out `WP_RO` (`[0, 0x800000)`)
 and whichever RW bank booted the kernel, exposing only `inactive_bank` and
-append-only `nvram`. Body (`FW_MAIN` + `RW_FWID`) is staged and SHA-256 verified
-before `VBLOCK` is written; if the new bank fails to boot or confirm within 6
-tries, Depthcharge automatically falls back to the previous bank.
+append-only `nvram`. The updater verifies the SHA-256 of the staged body
+(`FW_MAIN` + `RW_FWID`) before writing `VBLOCK`.
+
+The sixth trial boot shows `TRYING` with zero retries left. You can still
+confirm that boot when both recorded slots match the running bank. Staging
+another image remains blocked during the trial, even with `--force`, to
+preserve the fallback bank. Without confirmation, the next boot after the
+sixth attempt falls back to the previous bank.
