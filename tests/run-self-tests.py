@@ -14,6 +14,7 @@ Preserves every check that .github/workflows/test.yml runs sequentially:
 import concurrent.futures
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -238,7 +239,7 @@ def first_failure_line(output):
 
 
 def format_result(name, rc, dt, output, *, color, gha):
-    skips = count_skips(output) if rc == 0 else 0
+    skips = count_skips(output)
     timing = _c("2", f"{dt:.2f}s", color)
     body = output if (not output or output.endswith("\n")) else f"{output}\n"
     if rc == 0:
@@ -253,27 +254,35 @@ def format_result(name, rc, dt, output, *, color, gha):
         return f"{header}\n{body}"
 
     mark = _c("1;31", "✗", color)
-    status = _c("1;31", f"FAIL (rc={rc})", color)
-    header = f"{mark} {name} [{status}, {timing}]"
+    parts = [_c("1;31", f"FAIL (rc={rc})", color)]
+    if skips:
+        parts.append(_c("33", f"{skips} skipped", color))
+    parts.append(timing)
+    header = f"{mark} {name} [{', '.join(parts)}]"
     out = f"{header}\n{body}"
     if gha and not any(GHA_ERROR_RE.match(line) for line in output.splitlines()):
         out += f"::error title={_gha_escape_prop(name)}::{_gha_escape_data(first_failure_line(output))}\n"
     return out
 
 
-def format_summary(results, total_wall, workers, *, color):
+def format_summary(results, total_wall, workers, *, color, gha=False):
     failures = [r for r in results if r[1] != 0]
-    total_skips = sum(r[4] for r in results if r[1] == 0)
+    total_skips = sum(r[4] for r in results)
     passed = len(results) - len(failures)
     lines = []
 
     if failures:
         lines.append("")
         lines.append(_c("1;31", f"Failed tests ({len(failures)}):", color))
+        stop_token = f"stop-recap-{secrets.token_hex(8)}" if gha else None
+        if stop_token:
+            lines.append(f"::stop-commands::{stop_token}")
         for name, rc, dt, output, _ in failures:
             lines.append(f"  {_c('1;31', '✗', color)} {_c('1', name, color)} (rc={rc}, {dt:.2f}s)")
             for line in output.splitlines():
                 lines.append(f"  | {line}")
+        if stop_token:
+            lines.append(f"::{stop_token}::")
 
     counts = [
         _c("32" if not failures else "1", f"{passed}/{len(results)} passed", color),
@@ -354,7 +363,7 @@ def main():
             proc = subprocess.run(cmd, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             dt = time.monotonic() - t0
             output = proc.stdout or ""
-            skips = count_skips(output) if proc.returncode == 0 else 0
+            skips = count_skips(output)
             rendered = format_result(name, proc.returncode, dt, output, color=color, gha=gha)
             with print_lock:
                 sys.stdout.write(rendered)
@@ -370,7 +379,7 @@ def main():
                 results.append(fut.result())
 
     total_wall = time.monotonic() - t_start
-    sys.stdout.write(format_summary(results, total_wall, workers, color=color))
+    sys.stdout.write(format_summary(results, total_wall, workers, color=color, gha=gha))
     sys.stdout.flush()
     return 1 if any(r[1] != 0 for r in results) else 0
 

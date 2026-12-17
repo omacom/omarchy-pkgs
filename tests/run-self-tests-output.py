@@ -48,27 +48,37 @@ class RunSelfTestsOutputTests(unittest.TestCase):
         self.assertIn("\033[1;31mFAIL (rc=1)\033[0m", rendered)
         self.assertIn("::error title=nvidia-open-lockstep::✗ 100%25 broken\n", rendered)
 
-    def test_failing_test_handles_empty_output_and_avoids_duplicate_gha_error(self):
+    def test_failing_test_reports_skips_handles_empty_output_and_avoids_duplicate_gha_error(self):
         empty = MOD.format_result("silent-crash", 2, 0.01, "", color=False, gha=True)
         self.assertIn("::error title=silent-crash::exited non-zero\n", empty)
+
+        partial = MOD.format_result(
+            "googlebook-boot", 1, 0.25, "FAIL: bad dtb\n# SKIP missing mkimage\n", color=False, gha=False
+        )
+        self.assertIn("✗ googlebook-boot [FAIL (rc=1), 1 skipped, 0.25s]", partial)
 
         annotated = MOD.format_result(
             "release-owners", 1, 0.10, "::error file=a::bad owner\n", color=False, gha=True
         )
         self.assertEqual(annotated.count("::error"), 1)
 
-    def test_summary_recaps_failures_at_bottom_with_gutter_and_reports_skips(self):
+    def test_summary_recaps_failures_with_stop_commands_and_counts_all_skips(self):
         results = [
             ("slow-pass", 0, 12.5, "PASS: slow\n", 0),
             ("skip-pass", 0, 0.2, "# SKIP missing dtc\n", 1),
-            ("broken-check", 2, 0.04, "::error::bad patch\n", 0),
+            ("broken-check", 2, 0.04, "::error::bad patch\n# SKIP missing tool\n", 1),
         ]
-        summary = MOD.format_summary(results, total_wall=15.0, workers=4, color=False)
+        summary = MOD.format_summary(results, total_wall=15.0, workers=4, color=False, gha=True)
         self.assertIn("Failed tests (1):", summary)
         self.assertIn("broken-check (rc=2, 0.04s)", summary)
         self.assertIn("  | ::error::bad patch", summary)
-        self.assertIn("2/3 passed, 1 failed, 1 skipped in 15.00s (workers=4)", summary)
+        self.assertIn("2/3 passed, 1 failed, 2 skipped in 15.00s (workers=4)", summary)
         self.assertLess(summary.index("  | ::error::bad patch"), summary.index("Slowest 10:"))
+        stop_lines = [l for l in summary.splitlines() if l.startswith("::stop-commands::")]
+        self.assertEqual(len(stop_lines), 1)
+        token = stop_lines[0].removeprefix("::stop-commands::")
+        self.assertLess(summary.index(stop_lines[0]), summary.index("  | ::error::bad patch"))
+        self.assertLess(summary.index("  | ::error::bad patch"), summary.index(f"::{token}::"))
 
 
 if __name__ == "__main__":
