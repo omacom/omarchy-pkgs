@@ -43,11 +43,11 @@ index bb3b888..f5dbf33 100644
  
  #include "iris_core.h"
  #include "iris_firmware.h"
-@@ -19,6 +27,227 @@
+@@ -19,6 +27,244 @@
  
  #define MAX_FIRMWARE_NAME_SIZE	128
  
-+#if IS_ENABLED(CONFIG_ARM_FFA_TRANSPORT)
++#if IS_REACHABLE(CONFIG_ARM_FFA_TRANSPORT)
 +union mica_qtee_arg {
 +	struct {
 +		u32 offset;
@@ -64,18 +64,15 @@ index bb3b888..f5dbf33 100644
 +};
 +
 +static DEFINE_MUTEX(mica_ffa_lock);
-+static struct ffa_device *mica_ffa_dev;
++/* Keep a failed reclaim out of the allocator. Only one transaction can
++ * be outstanding, and a retry must reclaim it before sharing more pages.
++ */
++static struct page *mica_pending_pages;
++static u64 mica_pending_handle;
 +
 +static int mica_ffa_probe(struct ffa_device *ffa_dev)
 +{
-+	mica_ffa_dev = ffa_dev;
 +	return 0;
-+}
-+
-+static void mica_ffa_remove(struct ffa_device *ffa_dev)
-+{
-+	if (mica_ffa_dev == ffa_dev)
-+		mica_ffa_dev = NULL;
 +}
 +
 +static const struct ffa_device_id mica_ffa_ids[] = {
@@ -86,7 +83,7 @@ index bb3b888..f5dbf33 100644
 +static struct ffa_driver mica_ffa_driver = {
 +	.name = "iris_mica_ffa",
 +	.probe = mica_ffa_probe,
-+	.remove = mica_ffa_remove,
++	.driver.suppress_bind_attrs = true,
 +	.id_table = mica_ffa_ids,
 +};
 +
@@ -130,7 +127,9 @@ index bb3b888..f5dbf33 100644
 +		.tag = 0,
 +		.attrs = &mem_attr,
 +	};
-+	struct page *pages = NULL;
++	struct device *partition;
++	const struct ffa_mem_ops *ops;
++	struct page *pages;
 +	struct sg_table sgt;
 +	void *buf;
 +	struct mica_qtee_msg *msg;
@@ -140,21 +139,29 @@ index bb3b888..f5dbf33 100644
 +	int ret;
 +
 +	mutex_lock(&mica_ffa_lock);
-+	mica_ffa_dev = NULL;
 +	ret = ffa_register(&mica_ffa_driver);
 +	if (ret)
 +		goto out_unlock;
-+	if (!mica_ffa_dev) {
++	partition = driver_find_next_device(&mica_ffa_driver.driver, NULL);
++	if (!partition) {
 +		ret = -ENODEV;
 +		goto out_unreg;
 +	}
 +
-+	mem_attr.receiver = mica_ffa_dev->vm_id;
++	ops = to_ffa_dev(partition)->ops->mem_ops;
++	if (mica_pending_pages) {
++		ret = ops->memory_reclaim(mica_pending_handle, 0);
++		if (ret)
++			goto out_put;
++		__free_pages(mica_pending_pages, 1);
++		mica_pending_pages = NULL;
++	}
++	mem_attr.receiver = to_ffa_dev(partition)->vm_id;
 +
 +	pages = alloc_pages(GFP_KERNEL | __GFP_ZERO, 1);
 +	if (!pages) {
 +		ret = -ENOMEM;
-+		goto out_unreg;
++		goto out_put;
 +	}
 +
 +	buf = page_address(pages);
@@ -164,7 +171,7 @@ index bb3b888..f5dbf33 100644
 +	sg_set_page(sgt.sgl, pages, 2 * PAGE_SIZE, 0);
 +	mem_args.sg = sgt.sgl;
 +
-+	ret = mica_ffa_dev->ops->mem_ops->memory_share(&mem_args);
++	ret = ops->memory_share(&mem_args);
 +	sg_free_table(&sgt);
 +	if (ret) {
 +		dev_err(dev, "mica-smci: memory_share failed: %d\n", ret);
@@ -250,9 +257,19 @@ index bb3b888..f5dbf33 100644
 +	mica_smc_invoke_ffa(handle, 0, PAGE_SIZE, PAGE_SIZE, &res, &resp_type);
 +
 +out_reclaim:
-+	mica_ffa_dev->ops->mem_ops->memory_reclaim(handle, 0);
++	if (ops->memory_reclaim(handle, 0)) {
++		/* Secure world may still have access. Never free a shared page. */
++		mica_pending_pages = pages;
++		mica_pending_handle = handle;
++		dev_err(dev, "mica-smci: failed to reclaim shared memory\n");
++		if (!ret)
++			ret = -EIO;
++		goto out_put;
++	}
 +out_pages:
 +	__free_pages(pages, 1);
++out_put:
++	put_device(partition);
 +out_unreg:
 +	ffa_unregister(&mica_ffa_driver);
 +out_unlock:
@@ -271,7 +288,7 @@ index bb3b888..f5dbf33 100644
  static int iris_load_fw_to_memory(struct iris_core *core, const char *fw_name)
  {
  	struct device *fw_dev = core->fw_dev ? core->fw_dev : core->dev;
-@@ -125,6 +354,17 @@ int iris_fw_load(struct iris_core *core)
+@@ -125,6 +371,17 @@ int iris_fw_load(struct iris_core *core)
  		goto err_unmap;
  	}
  
