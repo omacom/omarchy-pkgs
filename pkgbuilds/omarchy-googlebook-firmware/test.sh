@@ -44,6 +44,29 @@ with tempfile.TemporaryDirectory() as td:
     (dt/'firmware-version').write_bytes(b'Google_Mica.16702.59.0\x00')
     (dev/'inactive_bank').write_bytes(b'\xff' * upd.BANK_LEN)
     (dev/'nvram').write_bytes(make_nv('A', 0, 0, 4))
+    driver = root/'mica-fw-flash'
+    driver.mkdir()
+    def reject(fn, msg):
+        try:
+            fn()
+        except ValueError as exc:
+            assert msg in str(exc), exc
+        else:
+            raise AssertionError(msg)
+    reject(lambda: upd.flash_device(driver), 'found 0')
+    (driver/'spi7.0').symlink_to(dev)
+    assert upd.flash_device(driver).samefile(dev)
+    (driver/'spi2.0').symlink_to(dev)
+    reject(lambda: upd.flash_device(driver), 'found 2')
+    (driver/'spi2.0').unlink()
+    wrong = root/'wrong.bin'
+    wrong.write_bytes(make_img('Google_Mica.16702.164.0', 'Google_Other.16702.164.0'))
+    reject(lambda: upd.cmd_stage(dev, dt, wrong, force=True, lock_path=lock), 'Google_Mica')
+    (dt/'firmware-version').unlink()
+    reject(lambda: upd.cmd_stage(dev, dt, img1, force=True, lock_path=lock), 'Google_Mica')
+    (dt/'firmware-version').write_bytes(b'Google_Mica.16702.59.0\x00')
+    assert (dev/'inactive_bank').read_bytes() == b'\xff' * upd.BANK_LEN
+    assert (dev/'nvram').read_bytes() == make_nv('A', 0, 0, 4)
     st = upd.cmd_status(dev, dt, ec)
     assert st['active_slot'] == 'A' and st['nvram_used'] == 4
 

@@ -3,11 +3,16 @@
 Native AP + EC firmware updater CLI and post-boot confirmation service for
 Snapdragon Googlebooks (`google,mica`) running Omarchy.
 
+The kernel leaves flash access disabled on ordinary boots. This package does
+not enable it. The CLI requires one device bound to the dedicated Mica flash
+driver. The service runs only when its NVRAM interface is present at startup.
+A trial needs the same driver and write opt-in after reboot for confirmation.
+
 ## Usage
 
 ```sh
 # Check running AP/EC firmware versions, active slot (A/B), and NVRAM state
-omarchy-googlebook-fw-update status
+sudo omarchy-googlebook-fw-update status
 
 # Stage an official 32 MiB AP image into the inactive bank and arm a 6-try trial boot
 sudo omarchy-googlebook-fw-update stage /path/to/ap.bin
@@ -18,8 +23,13 @@ sudo omarchy-googlebook-fw-update confirm
 
 ## Safety model
 
+Only use a trusted, independently verified image for this model. The tool
+checks the layout and both firmware IDs. Readback hashes verify the write,
+not the origin or signature of the input. `--force` permits the same version
+and still requires matching Mica model IDs.
+
 Requires the bounded `mica-fw-flash` kernel driver (`linux-omarchy>=7.3.8-19` and
-`linux-omarchy-dtbs>=7.3-177`). The kernel driver locks out `WP_RO` (`[0, 0x800000)`)
+`linux-omarchy-dtbs>=7.3-178`). The kernel driver locks out `WP_RO` (`[0, 0x800000)`)
 and whichever RW bank booted the kernel, exposing only `inactive_bank` and
 append-only `nvram`. Body (`FW_MAIN` + `RW_FWID`) is staged and SHA-256 verified
 before `VBLOCK` is written; if the new bank fails to boot or confirm within 6

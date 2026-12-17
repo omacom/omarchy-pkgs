@@ -12,6 +12,7 @@ from contextlib import contextmanager
 import fcntl
 import json
 import os
+import re
 import sys
 import time
 from hashlib import sha256
@@ -177,7 +178,10 @@ def cmd_stage(dev_dir, dt_root, image_path, force=False, lock_path=DEFAULT_LOCK)
     need(target_bank[:8] == b'CHROMEOS', f'missing CHROMEOS keyblock in slot {target_slot}')
     target_fwid = target_bank[FWID_OFF:FWID_OFF + 0x100].split(b'\x00', 1)[0].decode('ascii')
     running_fwid = read_dt_str(dt_root, 'firmware-version')
-    if running_fwid and not force:
+    for fwid in (running_fwid, target_fwid):
+        need(fwid and re.fullmatch(r'Google_Mica\.[0-9]+\.[0-9]+\.[0-9]+', fwid),
+             'expected a Google_Mica version on both the machine and the target bank')
+    if not force:
         need(target_fwid != running_fwid, f'already running {running_fwid} (pass --force to re-stage)')
 
     body_sha = sha256(target_bank[VBLOCK_LEN:]).hexdigest()
@@ -185,7 +189,11 @@ def cmd_stage(dev_dir, dt_root, image_path, force=False, lock_path=DEFAULT_LOCK)
 
     with exclusive_lock(lock_path):
         nv_fd = os.open(dev / 'nvram', os.O_RDWR)
-        bank_fd = os.open(dev / 'inactive_bank', os.O_RDWR)
+        try:
+            bank_fd = os.open(dev / 'inactive_bank', os.O_RDWR)
+        except OSError:
+            os.close(nv_fd)
+            raise
         try:
             nv_before = read_all(nv_fd, NVRAM_LEN)
             used, latest = parse_nvram(nv_before)
@@ -259,9 +267,18 @@ def cmd_confirm(dev_dir, lock_path=DEFAULT_LOCK):
             os.close(nv_fd)
 
 
+def flash_device(driver_dir=Path('/sys/bus/spi/drivers/mica-fw-flash')):
+    # Linux assigns the controller number at probe time. Follow only devices
+    # bound to the Mica driver, which validates the board, controller and CS.
+    devices = [dev for dev in driver_dir.glob('spi*.0')
+               if all((dev / attr).is_file() for attr in ('active_slot', 'inactive_bank', 'nvram'))]
+    need(len(devices) == 1, f'expected one bound Mica flash device, found {len(devices)}')
+    return devices[0]
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog='omarchy-googlebook-fw-update')
-    p.add_argument('--dev', default='/sys/bus/spi/devices/spi1.0')
+    p.add_argument('--dev', type=Path, help='require this path to match the bound Mica flash device')
     p.add_argument('--dt', default='/sys/firmware/devicetree/base/firmware/chromeos')
     p.add_argument('--ec', default='/sys/class/chromeos/cros_ec')
     p.add_argument('--lock', default=DEFAULT_LOCK)
@@ -272,12 +289,15 @@ def main(argv=None):
     st.add_argument('--force', action='store_true')
     sub.add_parser('confirm')
     args = p.parse_args(argv)
+    dev = flash_device()
+    if args.dev is not None:
+        need(args.dev.samefile(dev), '--dev does not match the bound Mica flash device')
     if args.cmd == 'status':
-        res = cmd_status(args.dev, args.dt, args.ec)
+        res = cmd_status(dev, args.dt, args.ec)
     elif args.cmd == 'stage':
-        res = cmd_stage(args.dev, args.dt, args.image, force=args.force, lock_path=args.lock)
+        res = cmd_stage(dev, args.dt, args.image, force=args.force, lock_path=args.lock)
     else:
-        res = cmd_confirm(args.dev, lock_path=args.lock)
+        res = cmd_confirm(dev, lock_path=args.lock)
     print(json.dumps(res, indent=2))
     return 0
 
