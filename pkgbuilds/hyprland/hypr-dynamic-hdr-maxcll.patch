@@ -1,0 +1,385 @@
+Compute dynamic HDR max_cll/max_fall from visible surfaces
+
+On EDR panels that expose PQ_REFERENCE_LUMINANCE (such as Apple DCP
+always-on XDR panels), scan visible windows and layer surfaces on the
+monitor (including full subsurface trees of any size, so windowed and
+letterboxed video subsurfaces are detected) in front-to-back Z-order to
+determine the active HDR peak luminance each frame.
+
+Track accumulated opaque coverage across layers, windows, and subsurfaces
+in monitor-local logical coordinates (only adding regions when effective
+surface alpha is opaque and backed by either an opaque buffer/texture
+format or client-declared wl_surface opaque region, conservatively inset
+by window rounding) so fully covered HDR surfaces behind opaque SDR
+windows do not keep HDR headroom elevated.
+
+When no visible HDR surface exceeds PQ_REFERENCE_LUMINANCE, advertise
+max_cll = max_fall = pqReferenceLuminance so the display stays at 1.0x
+SDR headroom. When visible HDR content is present, clamp max_cll and
+max_fall to [pqReferenceLuminance, monitor->maxCLL()] so the panel ramps
+EDR headroom only while HDR content is actually on screen.
+
+Also preserve configuredHDR when cm_auto_hdr is enabled and a fullscreen
+SDR surface advertises an image description, preventing a mismatch where
+PQ scanout buffers would be paired with SDR metadata.
+
+Depends on hypr-pq-reference-luminance.patch.
+
+Not yet upstream.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+
+diff --git a/src/render/Renderer.cpp b/src/render/Renderer.cpp
+index 7dcf0b2..29adf82 100644
+--- a/src/render/Renderer.cpp
++++ b/src/render/Renderer.cpp
+@@ -2586,6 +2586,309 @@ static bool hdrMetadataEqual(const hdr_output_metadata& a, const hdr_output_meta
+     return std::memcmp(&a.hdmi_metadata_type1, &b.hdmi_metadata_type1, sizeof(a.hdmi_metadata_type1)) == 0;
+ }
+ 
++static void computeVisibleHDRMetadata(PHLMONITOR pMonitor, uint32_t pqRef, uint32_t& outMaxCLL, uint32_t& outMaxFALL) {
++    const CBox monBox = CBox{0, 0, pMonitor->m_size.x, pMonitor->m_size.y}.round();
++    if (monBox.w <= 0 || monBox.h <= 0) {
++        outMaxCLL  = pqRef;
++        outMaxFALL = pqRef;
++        return;
++    }
++
++    const uint32_t monMaxCLL = std::max<uint32_t>(pqRef, sc<uint32_t>(std::round(std::max(0.0f, pMonitor->maxCLL()))));
++    uint32_t       maxPeak   = 0;
++    uint32_t       maxFall   = 0;
++    CRegion        occluded;
++
++    auto           isMonitorOccluded = [&]() {
++        if (occluded.empty())
++            return false;
++        CRegion remaining{monBox};
++        remaining.subtract(occluded);
++        return remaining.empty();
++    };
++
++    auto scanSurfaceTree = [&](const SP<CWLSurfaceResource>& root, const PHLWINDOW& pWindow, const Vector2D& basePos, const Vector2D& boxSize, bool canOcclude,
++                               float effectiveAlpha, float rounding) {
++        if (!root || isMonitorOccluded())
++            return;
++
++        struct SSurfaceEntry {
++            SP<CWLSurfaceResource> surf;
++            Vector2D               offset;
++        };
++        std::vector<SSurfaceEntry> entries;
++        root->breadthfirst([&](SP<CWLSurfaceResource> surf, const Vector2D& offset, void*) { entries.push_back({std::move(surf), offset}); }, nullptr);
++
++        // breadthfirst visits in back-to-front paint order; walk in reverse (front-to-back)
++        // so opaque surfaces occlude surfaces behind them.
++        for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
++            const auto& surf   = it->surf;
++            const auto& offset = it->offset;
++
++            if (!surf || (!surf->m_current.texture && !surf->m_current.buffer) || surf->m_current.size.x <= 0 || surf->m_current.size.y <= 0)
++                continue;
++
++            const bool isMain    = surf == root;
++            bool       smallMain = false;
++            CBox       surfBox;
++            if (isMain) {
++                surfBox = {basePos.x + offset.x, basePos.y + offset.y, boxSize.x, boxSize.y};
++                if (pWindow && pWindow->wlSurface()->small() && !pWindow->wlSurface()->m_fillIgnoreSmall) {
++                    smallMain           = true;
++                    const auto reported = pWindow->backend().reportedSize();
++                    const auto realSize = pWindow->size(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
++                    if (reported.x > 0 && reported.y > 0) {
++                        surfBox.translate(pWindow->wlSurface()->correctSmallVec());
++                        surfBox.w = surf->m_current.size.x * (realSize.x / reported.x);
++                        surfBox.h = surf->m_current.size.y * (realSize.y / reported.y);
++                    } else {
++                        surfBox.w = surf->m_current.size.x;
++                        surfBox.h = surf->m_current.size.y;
++                    }
++                }
++            } else {
++                surfBox = {basePos.x + offset.x, basePos.y + offset.y, surf->m_current.size.x, surf->m_current.size.y};
++                if (pWindow && pWindow->sizeAnimation()->isBeingAnimated()) {
++                    const auto reported = pWindow->backend().reportedSize();
++                    const auto realSize = pWindow->size(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
++                    if (reported.x > 0 && reported.y > 0) {
++                        surfBox.w = (surfBox.w / reported.x) * realSize.x;
++                        surfBox.h = (surfBox.h / reported.y) * realSize.y;
++                    }
++                }
++                if (offset.x + surfBox.w > boxSize.x)
++                    surfBox.w = boxSize.x - offset.x;
++                if (offset.y + surfBox.h > boxSize.y)
++                    surfBox.h = boxSize.y - offset.y;
++            }
++
++            if (surfBox.w <= 0 || surfBox.h <= 0)
++                continue;
++
++            const CBox clippedBox = surfBox.intersection(monBox).round();
++            if (clippedBox.w <= 0 || clippedBox.h <= 0)
++                continue;
++
++            CRegion visible{clippedBox};
++            visible.subtract(occluded);
++            if (!visible.empty() && surf->m_colorManagement.valid() && surf->m_colorManagement->hasImageDescription() && surf->m_colorManagement->isHDR()) {
++                const auto& desc = surf->m_colorManagement->imageDescription();
++                uint32_t    peak = 0;
++                if (desc.maxCLL > 0)
++                    peak = desc.maxCLL;
++                else if (desc.masteringLuminances.max > 0)
++                    peak = desc.masteringLuminances.max;
++                else if (!desc.isWindows && desc.luminances.max > 0)
++                    peak = desc.luminances.max;
++                else
++                    peak = monMaxCLL;
++
++                const uint32_t fall = desc.maxFALL > 0 ? desc.maxFALL : peak;
++                maxPeak             = std::max(maxPeak, peak);
++                maxFall             = std::max(maxFall, fall);
++            }
++
++            if (!canOcclude || smallMain)
++                continue;
++
++            const auto  hlSurf    = Desktop::View::CWLSurface::fromResource(surf);
++            const float surfAlpha = effectiveAlpha * (hlSurf ? hlSurf->m_alphaModifier * hlSurf->m_overallOpacity : 1.f);
++            if (surfAlpha < 0.999f || (hlSurf && !hlSurf->m_visibleRegion.empty()))
++                continue;
++
++            const bool formatOpaque = (surf->m_current.texture && surf->m_current.texture->m_opaque) || (surf->m_current.buffer && surf->m_current.buffer->m_opaque);
++
++            CRegion    surfOpaque;
++            if (formatOpaque) {
++                surfOpaque = CRegion{clippedBox};
++            } else if (!surf->m_current.opaque.empty()) {
++                surfOpaque = surf->m_current.opaque.copy().intersect(CBox{{}, surf->m_current.size});
++                if (!surfOpaque.empty()) {
++                    if (surfBox.size() != surf->m_current.size)
++                        surfOpaque.scale(surfBox.size() / surf->m_current.size);
++                    surfOpaque.translate(surfBox.pos().round());
++                    surfOpaque.intersect(clippedBox);
++                }
++            }
++
++            if (!surfOpaque.empty() && rounding > 0.f) {
++                const double inset = std::ceil(rounding);
++                const CBox   safeWinBox{basePos.x + inset, basePos.y + inset, boxSize.x - 2.0 * inset, boxSize.y - 2.0 * inset};
++                if (safeWinBox.w <= 0 || safeWinBox.h <= 0)
++                    surfOpaque.clear();
++                else
++                    surfOpaque.intersect(safeWinBox.copy().round());
++            }
++
++            if (!surfOpaque.empty()) {
++                occluded.add(surfOpaque);
++                if (isMonitorOccluded())
++                    return;
++            }
++        }
++    };
++
++    auto scanWindow = [&](const PHLWINDOW& w) {
++        if (!w || !w->mapped() || w->isHidden() || !w->alphaNonZero() || !w->wlSurface() || isMonitorOccluded())
++            return;
++
++        const auto pres = w->presentation().renderPresentation();
++        if (!pres.alphaVisible)
++            return;
++
++        float winAlpha = pres.alpha;
++        if (w->m_ruleApplicator->opaque().valueOrDefault())
++            winAlpha = 1.f;
++        const float effectiveAlpha = winAlpha * pres.fadeAlpha;
++        if (effectiveAlpha <= 0.f)
++            return;
++
++        const Vector2D basePos  = w->position(Desktop::View::IGeometric::GEOMETRIC_CURRENT) + pres.workspaceOffset + pres.floatingOffset - pMonitor->m_position;
++        const Vector2D realSize = w->size(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
++        const Vector2D boxSize{std::max(realSize.x, 5.0), std::max(realSize.y, 5.0)};
++
++        const bool     dontRound  = Fullscreen::controller()->getFullscreenModes(w).internal == Fullscreen::FSMODE_FULLSCREEN;
++        const float    rounding   = dontRound ? 0.f : std::max(0.f, w->presentation().rounding());
++        const bool     canOcclude = effectiveAlpha >= 0.999f && !w->effects().hasActiveTransformers();
++
++        scanSurfaceTree(w->wlSurface()->resource(), w, basePos, boxSize, canOcclude, effectiveAlpha, rounding);
++    };
++
++    auto scanLayer = [&](const PHLLS& ls, bool onlyAboveLock) {
++        if (!ls || !ls->mapped() || !ls->acceptsInput() || !ls->alphaNonZero() || !ls->wlSurface() || isMonitorOccluded())
++            return;
++        if (onlyAboveLock && !ls->m_ruleApplicator->aboveLock().valueOrDefault())
++            return;
++
++        const float effectiveAlpha = ls->alpha()[LS_ALPHA_FADE]->value();
++        if (effectiveAlpha <= 0.f)
++            return;
++
++        const Vector2D basePos = ls->position(Desktop::View::IGeometric::GEOMETRIC_CURRENT) - pMonitor->m_position;
++        const Vector2D boxSize = ls->size(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
++        scanSurfaceTree(ls->wlSurface()->resource(), nullptr, basePos, boxSize, effectiveAlpha >= 0.999f, effectiveAlpha, 0.f);
++    };
++
++    auto scanLayerList = [&](uint32_t layerIdx, bool onlyAboveLock) {
++        const auto& layerList = pMonitor->m_layerSurfaceLayers[layerIdx];
++        for (auto it = layerList.rbegin(); it != layerList.rend(); ++it) {
++            scanLayer(it->lock(), onlyAboveLock);
++            if (isMonitorOccluded())
++                return;
++        }
++    };
++
++    const bool locked = g_pSessionLockManager && g_pSessionLockManager->isSessionLocked();
++    if (locked) {
++        for (const uint32_t layerIdx : {ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, ZWLR_LAYER_SHELL_V1_LAYER_TOP, ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM, ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND}) {
++            scanLayerList(layerIdx, true);
++        }
++    } else if (const auto COVERING_FS = Fullscreen::controller()->getFullscreenWindow(pMonitor, true); COVERING_FS) {
++        scanLayerList(ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, false);
++        scanLayerList(ZWLR_LAYER_SHELL_V1_LAYER_TOP, false);
++
++        const auto& windows = Desktop::windowState()->windows();
++        for (auto it = windows.rbegin(); it != windows.rend(); ++it) {
++            const auto& w = *it;
++            if (!w || w == COVERING_FS || !sc<bool>(w->m_state & WINDOW_STATE_PINNED))
++                continue;
++            if (w->m_monitor != pMonitor && !w->presentation().visibleOnMonitor(pMonitor))
++                continue;
++            scanWindow(w);
++        }
++
++        for (auto it = windows.rbegin(); it != windows.rend(); ++it) {
++            const auto& w = *it;
++            if (!w || w == COVERING_FS || sc<bool>(w->m_state & WINDOW_STATE_PINNED) || !w->isAllowedOverFullscreen())
++                continue;
++            if (w->m_monitor != pMonitor && !w->presentation().visibleOnMonitor(pMonitor))
++                continue;
++            if (w->m_workspace != COVERING_FS->m_workspace && (!pMonitor->m_activeSpecialWorkspace || w->m_workspace != pMonitor->m_activeSpecialWorkspace))
++                continue;
++            scanWindow(w);
++        }
++
++        scanWindow(COVERING_FS);
++    } else {
++        scanLayerList(ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, false);
++        scanLayerList(ZWLR_LAYER_SHELL_V1_LAYER_TOP, false);
++
++        const auto& windows = Desktop::windowState()->windows();
++        for (auto it = windows.rbegin(); it != windows.rend(); ++it) {
++            const auto& w = *it;
++            if (!w || !sc<bool>(w->m_state & WINDOW_STATE_PINNED))
++                continue;
++            if (w->m_monitor != pMonitor && !w->presentation().visibleOnMonitor(pMonitor))
++                continue;
++            scanWindow(w);
++        }
++
++        auto scanWorkspace = [&](const PHLWORKSPACE& ws) {
++            if (!ws || isMonitorOccluded())
++                return;
++
++            std::vector<PHLWINDOW> wsWindows;
++            for (auto it = windows.rbegin(); it != windows.rend(); ++it) {
++                const auto& w = *it;
++                if (!w || sc<bool>(w->m_state & WINDOW_STATE_PINNED) || w->m_workspace != ws)
++                    continue;
++                if (w->m_monitor != pMonitor && !w->presentation().visibleOnMonitor(pMonitor))
++                    continue;
++                wsWindows.emplace_back(w);
++            }
++
++            if (Fullscreen::controller()->hasFullscreen(ws)) {
++                for (const auto& w : wsWindows) {
++                    if (w->isFloating() && !Fullscreen::controller()->isFullscreen(w) && w->isAllowedOverFullscreen())
++                        scanWindow(w);
++                }
++                for (const auto& w : wsWindows) {
++                    if (Fullscreen::controller()->isFullscreen(w))
++                        scanWindow(w);
++                }
++                for (const auto& w : wsWindows) {
++                    if (w->isFloating() && !Fullscreen::controller()->isFullscreen(w) && !w->isAllowedOverFullscreen())
++                        scanWindow(w);
++                }
++                for (const auto& w : wsWindows) {
++                    if (!w->isFloating() && !Fullscreen::controller()->isFullscreen(w))
++                        scanWindow(w);
++                }
++            } else {
++                for (const auto& w : wsWindows) {
++                    if (w->isFloating())
++                        scanWindow(w);
++                }
++                const auto focused = Desktop::focusState()->window();
++                for (const auto& w : wsWindows) {
++                    if (!w->isFloating() && w == focused)
++                        scanWindow(w);
++                }
++                for (const auto& w : wsWindows) {
++                    if (!w->isFloating() && w != focused)
++                        scanWindow(w);
++                }
++            }
++        };
++
++        if (pMonitor->m_activeSpecialWorkspace)
++            scanWorkspace(pMonitor->m_activeSpecialWorkspace);
++        if (pMonitor->m_activeWorkspace && pMonitor->m_activeWorkspace != pMonitor->m_activeSpecialWorkspace)
++            scanWorkspace(pMonitor->m_activeWorkspace);
++
++        scanLayerList(ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM, false);
++        scanLayerList(ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND, false);
++    }
++
++    if (maxPeak > pqRef) {
++        outMaxCLL  = std::clamp(maxPeak, pqRef, monMaxCLL);
++        outMaxFALL = std::clamp(maxFall, pqRef, outMaxCLL);
++    } else {
++        outMaxCLL  = pqRef;
++        outMaxFALL = pqRef;
++    }
++}
++
+ void IHyprRenderer::handleFullscreenSettings(PHLMONITOR pMonitor) {
+     static auto PCT        = CConfigValue<Config::INTEGER>("render:send_content_type");
+     static auto PAUTOHDR   = CConfigValue<Config::INTEGER>("render:cm_auto_hdr");
+@@ -2610,7 +2913,7 @@ void IHyprRenderer::handleFullscreenSettings(PHLMONITOR pMonitor) {
+             // we have a surface with image description
+             if (SURF && SURF->m_colorManagement.valid() && SURF->m_colorManagement->hasImageDescription()) {
+                 const bool surfaceIsHDR = SURF->m_colorManagement->isHDR();
+-                wantHDR                 = *PAUTOHDR && surfaceIsHDR;
++                wantHDR                 = configuredHDR || (*PAUTOHDR && surfaceIsHDR);
+                 if (FULLSCREEN_WINDOW && FULLSCREEN_WINDOW->m_ruleApplicator->noAutoHDR().valueOrDefault())
+                     wantHDR = configuredHDR;
+                 if (surfaceIsHDR && !SURF->m_colorManagement->isWindowsScRGB() && !pMonitor->m_lastScanout.expired()) {
+@@ -2647,7 +2950,17 @@ void IHyprRenderer::handleFullscreenSettings(PHLMONITOR pMonitor) {
+                 pMonitor->m_previousFSWindow.reset(); // trigger CTM update
+             }
+ 
+-            const auto WANTED  = wantHDR ? createHDRMetadata(pMonitor->m_imageDescription->value(), pMonitor) : NO_HDR_METADATA;
++            auto           WANTED     = wantHDR ? createHDRMetadata(pMonitor->m_imageDescription->value(), pMonitor) : NO_HDR_METADATA;
++            const uint32_t pqRef      = pMonitor->pqReferenceLuminance();
++            bool           dynamicHDR = false;
++            if (wantHDR && pqRef > 0) {
++                uint32_t dynMaxCLL  = pqRef;
++                uint32_t dynMaxFALL = pqRef;
++                computeVisibleHDRMetadata(pMonitor, pqRef, dynMaxCLL, dynMaxFALL);
++                WANTED.hdmi_metadata_type1.max_cll  = sc<uint16_t>(std::min<uint32_t>(dynMaxCLL, UINT16_MAX));
++                WANTED.hdmi_metadata_type1.max_fall = sc<uint16_t>(std::min<uint32_t>(dynMaxFALL, UINT16_MAX));
++                dynamicHDR                          = true;
++            }
+             const auto CURRENT = pMonitor->m_output->state->state().hdrMetadata;
+ 
+             // Required in order to clear stale HDR metadata
+@@ -2655,7 +2968,10 @@ void IHyprRenderer::handleFullscreenSettings(PHLMONITOR pMonitor) {
+             const bool HDR_METADATA_CHANGED = wantHDR && !hdrMetadataEqual(WANTED, CURRENT);
+ 
+             if (HDR_CHANGED || INITIAL_SDR || pMonitor->m_hdrMetadataFromSurface || HDR_METADATA_CHANGED) {
+-                LOG(Log::INFO, wantHDR ? "[CM] Updating HDR metadata from monitor" : "[CM] Restoring SDR mode");
++                if (wantHDR && dynamicHDR)
++                    LOG(Log::INFO, "[CM] Dynamic HDR metadata: max_cll={} max_fall={}", WANTED.hdmi_metadata_type1.max_cll, WANTED.hdmi_metadata_type1.max_fall);
++                else
++                    LOG(Log::INFO, wantHDR ? "[CM] Updating HDR metadata from monitor" : "[CM] Restoring SDR mode");
+                 pMonitor->m_output->state->setHDRMetadata(WANTED);
+                 pMonitor->m_hdrMetadataFromSurface = false;
+             }
