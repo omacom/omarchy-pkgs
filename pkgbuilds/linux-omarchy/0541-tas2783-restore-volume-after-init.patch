@@ -1,0 +1,173 @@
+From 7157b47f9ebb55ba2798a02f8c3e517580b9d268 Mon Sep 17 00:00:00 2001
+From: Meir Dick <mdick85@gmail.com>
+Date: Fri, 11 Dec 2026 02:03:11 -0500
+Subject: [PATCH] ASoC: tas2783: restore the volume controls after
+ re-initialisation
+
+tas_io_init() resets the part and loads its firmware again. That happens
+on the first attach, after a system resume, and in the .startup re-init.
+Each time, the two volume controls return to their reset state: the
+digital volume to 0 dB and the amplifier level to its default.
+
+A value that userspace set before the re-initialisation is then lost in
+the part. The control still reports it, and a second write of the same
+value through the control is dropped, because the register cache already
+holds that value. Userspace can only recover with a write of a different
+value.
+
+On the HP EliteBook X G2i, UCM sets "Speaker Volume" to -12 dB on each of
+the four amplifiers at boot. Measured with the built-in microphone, one
+amplifier at a time: after boot the two woofer amplifiers played 12 dB
+above the level they have after a new write of the control. On another
+boot only one of them did, so the two sides differed by 12 dB.
+
+Keep the last value userspace set for "Speaker Volume" and "Amp Volume",
+and write both to the part at the end of tas_io_init(). A control that
+userspace did not set stays at the value the firmware gives it.
+
+Signed-off-by: Meir Dick <mdick85@gmail.com>
+---
+ sound/soc/codecs/tas2783-sdw.c | 69 +++++++++++++++++++++++++++++++---
+ sound/soc/codecs/tas2783.h     |  2 +
+ 2 files changed, 65 insertions(+), 6 deletions(-)
+
+diff --git a/sound/soc/codecs/tas2783-sdw.c b/sound/soc/codecs/tas2783-sdw.c
+index dc5ab0800..dd3a4f0bd 100644
+--- a/sound/soc/codecs/tas2783-sdw.c
++++ b/sound/soc/codecs/tas2783-sdw.c
+@@ -12,6 +12,7 @@
+ // Author: Baojun Xu <baojun.xu@ti.com>
+ // Author: Kevin Lu <kevin-lu@ti.com>
+ 
++#include <linux/bitfield.h>
+ #include <linux/cleanup.h>
+ #include <linux/unaligned.h>
+ #include <linux/crc32.h>
+@@ -134,6 +135,16 @@ struct tas2783_prv {
+ 	 */
+ 	u8 *fw_cache;
+ 	size_t fw_cache_size;
++	/*
++	 * The last values userspace set for the two volume controls, as
++	 * register values. tas_io_init() resets the part and reloads its
++	 * firmware, which returns both to their reset state, so they are
++	 * written again once it is done.
++	 */
++	bool dvc_set;
++	bool amp_set;
++	u8 dvc_reg;
++	u8 amp_reg;
+ 	struct notifier_block pm_nb;
+ };
+ 
+@@ -623,7 +634,19 @@ static s32 tas2783_digital_getvol(struct snd_kcontrol *kcontrol,
+ static s32 tas2783_digital_putvol(struct snd_kcontrol *kcontrol,
+ 				  struct snd_ctl_elem_value *ucontrol)
+ {
+-	return snd_soc_put_volsw(kcontrol, ucontrol);
++	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
++	struct tas2783_prv *tas_dev = snd_soc_component_get_drvdata(component);
++	s32 ret;
++
++	ret = snd_soc_put_volsw(kcontrol, ucontrol);
++	if (ret >= 0) {
++		/* The control is inverted: 0 in the register is 0 dB. */
++		tas_dev->dvc_reg = TAS2783_DVC_MAX -
++				   ucontrol->value.integer.value[0];
++		tas_dev->dvc_set = true;
++	}
++
++	return ret;
+ }
+ 
+ static s32 tas2783_amp_getvol(struct snd_kcontrol *kcontrol,
+@@ -635,15 +658,26 @@ static s32 tas2783_amp_getvol(struct snd_kcontrol *kcontrol,
+ static s32 tas2783_amp_putvol(struct snd_kcontrol *kcontrol,
+ 			      struct snd_ctl_elem_value *ucontrol)
+ {
+-	return snd_soc_put_volsw(kcontrol, ucontrol);
++	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
++	struct tas2783_prv *tas_dev = snd_soc_component_get_drvdata(component);
++	s32 ret;
++
++	ret = snd_soc_put_volsw(kcontrol, ucontrol);
++	if (ret >= 0) {
++		tas_dev->amp_reg = FIELD_PREP(TAS2783_AMP_LEVEL_MASK,
++					      ucontrol->value.integer.value[0]);
++		tas_dev->amp_set = true;
++	}
++
++	return ret;
+ }
+ 
+ static const struct snd_kcontrol_new tas2783_snd_controls[] = {
+ 	SOC_SINGLE_RANGE_EXT_TLV("Amp Volume", TAS2783_AMP_LEVEL,
+-				 1, 0, 20, 0, tas2783_amp_getvol,
++				 1, 0, TAS2783_AMP_MAX, 0, tas2783_amp_getvol,
+ 				 tas2783_amp_putvol, tas2781_amp_tlv),
+ 	SOC_SINGLE_RANGE_EXT_TLV("Speaker Volume", TAS2783_DVC_LVL,
+-				 0, 0, 200, 1, tas2783_digital_getvol,
++				 0, 0, TAS2783_DVC_MAX, 1, tas2783_digital_getvol,
+ 				 tas2783_digital_putvol, tas2781_dvc_tlv),
+ };
+ 
+@@ -1452,6 +1486,27 @@ static s32 tas_fw_load(struct tas2783_prv *tas_dev, struct sdw_slave *slave)
+ 	return 0;
+ }
+ 
++/*
++ * The reset and firmware load in tas_io_init() return both volume controls
++ * to their reset state. A value userspace set earlier is then no longer in
++ * the part, and writing the same value again through the control changes
++ * nothing, because the cache already holds it. Write the values directly.
++ */
++static void tas2783_restore_volume(struct tas2783_prv *tas_dev)
++{
++	s32 ret = 0;
++
++	if (tas_dev->dvc_set)
++		ret = regmap_write(tas_dev->regmap, TAS2783_DVC_LVL,
++				   tas_dev->dvc_reg);
++	if (!ret && tas_dev->amp_set)
++		ret = regmap_write_bits(tas_dev->regmap, TAS2783_AMP_LEVEL,
++					TAS2783_AMP_LEVEL_MASK,
++					tas_dev->amp_reg);
++	if (ret)
++		dev_warn(tas_dev->dev, "volume restore failed, err=%d\n", ret);
++}
++
+ static s32 tas_io_init(struct device *dev, struct sdw_slave *slave)
+ {
+ 	struct tas2783_prv *tas_dev = dev_get_drvdata(dev);
+@@ -1482,11 +1537,13 @@ static s32 tas_io_init(struct device *dev, struct sdw_slave *slave)
+ 			ret = regmap_multi_reg_write(tas_dev->regmap, tas2783_init_seq,
+ 						     ARRAY_SIZE(tas2783_init_seq));
+ 
+-		if (ret)
++		if (ret) {
+ 			dev_err(tas_dev->dev,
+ 				"init writes failed, err=%d", ret);
+-		else
++		} else {
++			tas2783_restore_volume(tas_dev);
+ 			tas_dev->hw_init = true;
++		}
+ 	}
+ 
+ 	return ret;
+diff --git a/sound/soc/codecs/tas2783.h b/sound/soc/codecs/tas2783.h
+index d5996c735..602f59d86 100644
+--- a/sound/soc/codecs/tas2783.h
++++ b/sound/soc/codecs/tas2783.h
+@@ -33,6 +33,8 @@
+ #define TAS2783_DVC_LVL		TASDEV_REG_SDW(0x0, 0x00, 0x1A)
+ #define TAS2783_AMP_LEVEL	TASDEV_REG_SDW(0x0, 0x00, 0x03)
+ #define TAS2783_AMP_LEVEL_MASK	GENMASK(5, 1)
++#define TAS2783_AMP_MAX		20
++#define TAS2783_DVC_MAX		200
+ 
+ #define PRAM_ADDR_START		TASDEV_REG_SDW(0x8c, 0x01, 0x8)
+ #define PRAM_ADDR_END		TASDEV_REG_SDW(0x8c, 0xff, 0x7f)
+-- 
+2.56.1
+
