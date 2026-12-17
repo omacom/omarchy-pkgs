@@ -28,6 +28,7 @@ FWID_OFF   = 0x87ff00  # offset of RW_FWID within a bank (0x880000 - 0x100)
 NVRAM_LEN  = 0x4000
 CHUNK      = 4096
 TRIES      = 6
+CHROMEOS_DT = '/sys/firmware/devicetree/base/firmware/chromeos'
 DEFAULT_LOCK = '/run/lock/omarchy-googlebook-firmware.lock'
 
 RESULTS = {0: 'UNKNOWN', 1: 'TRYING', 2: 'SUCCESS', 3: 'FAILURE'}
@@ -118,11 +119,14 @@ def arm_record(latest, active_slot, target_slot):
     return bytes(rec)
 
 
-def confirm_record(latest, active_slot):
+def confirm_record(latest, active_slot, *, if_pending=False):
     st = decode_nv(latest)
     need(st['tried'] == active_slot and st['next'] == active_slot,
          f'NV slot mismatch: active={active_slot} nv={st}')
-    if st['result'] == 'SUCCESS' and st['tries'] == 0:
+    # vboot clears the result on each normal boot. Only the automatic
+    # service skips a settled non-trial after validating both slots.
+    if st['tries'] == 0 and (st['result'] == 'SUCCESS' or
+                             (if_pending and st['result'] == 'UNKNOWN')):
         return None
     # vboot counts remaining retries before handing control to Linux.
     need(st['result'] == 'TRYING', f'unexpected trial state: {st}')
@@ -247,7 +251,7 @@ def cmd_stage(dev_dir, dt_root, image_path, force=False, lock_path=DEFAULT_LOCK)
             os.close(nv_fd)
 
 
-def cmd_confirm(dev_dir, lock_path=DEFAULT_LOCK):
+def cmd_confirm(dev_dir, lock_path=DEFAULT_LOCK, *, if_pending=False):
     dev = Path(dev_dir)
     with exclusive_lock(lock_path):
         slot = (dev / 'active_slot').read_text().strip()
@@ -256,9 +260,10 @@ def cmd_confirm(dev_dir, lock_path=DEFAULT_LOCK):
         try:
             before = read_all(nv_fd, NVRAM_LEN)
             used, latest = parse_nvram(before)
-            conf = confirm_record(latest, slot)
+            conf = confirm_record(latest, slot, if_pending=if_pending)
             if conf is None:
-                return {'slot': slot, 'status': 'already_confirmed', 'nvram_slot': used - 1}
+                status = 'no_trial' if decode_nv(latest)['result'] == 'UNKNOWN' else 'already_confirmed'
+                return {'slot': slot, 'status': status, 'nvram_slot': used - 1}
             slot_off = used * 16
             need(os.pwrite(nv_fd, conf, slot_off) == 16, 'short nvram write')
             after = read_all(nv_fd, NVRAM_LEN)
@@ -282,25 +287,28 @@ def flash_device(driver_dir=Path('/sys/bus/spi/drivers/mica-fw-flash')):
 def main(argv=None):
     p = argparse.ArgumentParser(prog='omarchy-googlebook-fw-update')
     p.add_argument('--dev', type=Path, help='require this path to match the bound Mica flash device')
-    p.add_argument('--dt', default='/sys/firmware/devicetree/base/firmware/chromeos')
+    p.add_argument('--dt', default=CHROMEOS_DT, help='override the device tree for status only')
     p.add_argument('--ec', default='/sys/class/chromeos/cros_ec')
-    p.add_argument('--lock', default=DEFAULT_LOCK)
     sub = p.add_subparsers(dest='cmd', required=True)
     sub.add_parser('status')
     st = sub.add_parser('stage')
     st.add_argument('image')
     st.add_argument('--force', action='store_true')
-    sub.add_parser('confirm')
+    confirm = sub.add_parser('confirm')
+    confirm.add_argument('--if-pending', action='store_true',
+                         help='skip an ordinary boot with no trial pending')
     args = p.parse_args(argv)
+    if args.cmd != 'status' and args.dt != CHROMEOS_DT:
+        p.error('--dt is only available for status')
     dev = flash_device()
     if args.dev is not None:
         need(args.dev.samefile(dev), '--dev does not match the bound Mica flash device')
     if args.cmd == 'status':
         res = cmd_status(dev, args.dt, args.ec)
     elif args.cmd == 'stage':
-        res = cmd_stage(dev, args.dt, args.image, force=args.force, lock_path=args.lock)
+        res = cmd_stage(dev, CHROMEOS_DT, args.image, force=args.force, lock_path=DEFAULT_LOCK)
     else:
-        res = cmd_confirm(dev, lock_path=args.lock)
+        res = cmd_confirm(dev, lock_path=DEFAULT_LOCK, if_pending=args.if_pending)
     print(json.dumps(res, indent=2))
     return 0
 

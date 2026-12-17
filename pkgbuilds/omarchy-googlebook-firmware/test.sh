@@ -4,6 +4,9 @@ dir=$(cd "$(dirname "$0")" && pwd)
 python3 -IB - "$dir/omarchy-googlebook-fw-update" <<'PY'
 import fcntl, importlib.machinery, importlib.util, os, sys, tempfile
 from pathlib import Path
+from unittest.mock import patch
+from contextlib import redirect_stdout, redirect_stderr
+import io, json, shlex
 
 spec = importlib.util.spec_from_loader('upd', importlib.machinery.SourceFileLoader('upd', sys.argv[1]))
 upd = importlib.util.module_from_spec(spec)
@@ -117,9 +120,46 @@ with tempfile.TemporaryDirectory() as td:
     except ValueError as e:
         assert 'already running' in str(e)
 
-    # vboot decrements the counter before Linux runs, including on the last try.
+    # Never accept a different lock or running firmware ID for a write.
+    for override in (['--lock', str(root/'other.lock')], ['--dt', str(dt)]):
+        with redirect_stderr(io.StringIO()), patch.object(upd, 'flash_device') as discover:
+            try:
+                upd.main([*override, 'stage', str(img2)])
+            except SystemExit as exc:
+                assert exc.code == 2
+            else:
+                raise AssertionError('accepted a staging override')
+            discover.assert_not_called()
+
+    # Run the service's actual arguments against fake sysfs files and a private lock.
+    unit = Path(sys.argv[1]).with_name('omarchy-googlebook-fw-confirm.service')
+    command, = [ln.split('=', 1)[1] for ln in unit.read_text().splitlines() if ln.startswith('ExecStart=')]
+    def service():
+        out = io.StringIO()
+        with patch.object(upd, 'flash_device', return_value=dev), patch.object(upd, 'DEFAULT_LOCK', lock), redirect_stdout(out):
+            assert upd.main(shlex.split(command)[1:]) == 0
+        return json.loads(out.getvalue())
+
     for slot in ('A', 'B'):
         (dev/'active_slot').write_text(slot + '\n')
+        normal = make_nv(slot, result=0, tries=0, used=1)
+        (dev/'nvram').write_bytes(normal)
+        assert service()['status'] == 'no_trial'
+        reject(lambda: upd.cmd_confirm(dev, lock_path=lock), 'unexpected trial')
+        assert (dev/'nvram').read_bytes() == normal
+        for state in (make_nv(slot, result=3), make_nv(slot, result=0, tries=1)):
+            (dev/'nvram').write_bytes(state)
+            reject(service, 'unexpected trial')
+            assert (dev/'nvram').read_bytes() == state
+        for bit in (2, 3):
+            state = normal.copy()
+            state[7] ^= 1 << bit
+            state[15] = upd.crc8(state[:15])
+            (dev/'nvram').write_bytes(state)
+            reject(service, 'slot mismatch')
+            assert (dev/'nvram').read_bytes() == state
+
+        # vboot decrements the counter before Linux runs, including on the last try.
         trial = make_nv(slot, result=1, tries=0, used=1)
         (dev/'nvram').write_bytes(trial)
         bank = (dev/'inactive_bank').read_bytes()
@@ -127,12 +167,12 @@ with tempfile.TemporaryDirectory() as td:
         assert (dev/'inactive_bank').read_bytes() == bank
         assert (dev/'nvram').read_bytes() == trial
 
-        assert upd.cmd_confirm(dev, lock_path=lock)['status'] == 'confirmed'
+        assert service()['status'] == 'confirmed'
         confirmed = (dev/'nvram').read_bytes()
         used, latest = upd.parse_nvram(confirmed)
         assert used == 2 and confirmed[:16] == trial[:16]
         assert latest == make_nv(slot, result=2, tries=0)[:16]
-        assert upd.cmd_confirm(dev, lock_path=lock)['status'] == 'already_confirmed'
+        assert service()['status'] == 'already_confirmed'
         assert (dev/'nvram').read_bytes() == confirmed
 
         for result in (0, 3):

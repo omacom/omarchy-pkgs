@@ -7,6 +7,9 @@ The kernel leaves flash access disabled on ordinary boots. This package does
 not enable it. The CLI requires one device bound to the dedicated Mica flash
 driver. The service runs only when its NVRAM interface is present at startup.
 A trial needs the same driver and write opt-in after reboot for confirmation.
+On a normal boot with both recorded slots matching the running bank, an
+UNKNOWN result and zero retries, the service reports `no_trial` and leaves
+NVRAM unchanged. Manual `confirm` still requires a trial or a confirmed bank.
 
 ## Usage
 
@@ -22,6 +25,9 @@ sudo omarchy-googlebook-fw-update confirm
 ```
 
 ## Safety model
+
+Staging and confirmation share a fixed system lock. Staging always reads the
+running version from the live device tree.
 
 Only use a trusted, independently verified image for this model. The tool
 checks the layout and both firmware IDs. Readback hashes verify the write,
