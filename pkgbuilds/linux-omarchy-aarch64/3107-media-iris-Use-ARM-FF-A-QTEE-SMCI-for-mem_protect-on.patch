@@ -1,0 +1,308 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrew Denta <9259638+adenta@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 17:15:00 +0000
+Subject: [PATCH] media: iris: Use ARM FF-A QTEE SMCI for mem_protect on
+ Google Mica
+
+Google Mica (Dell XPS 13 9345 Googlebook, google,mica) runs a QTEE
+SMCInvoke TrustZone that returns -EOPNOTSUPP (-2) for the legacy
+qcom_scm_mem_protect_video_var() SCM call. Without TrustZone video
+memory protection configured, VPU30 firmware fails CTRL_INIT with
+CTRL_STATUS=0x4 ("invalid setting for uc_region").
+
+On google,mica, invoke QTEE service UID 474 (0x1da) via ARM FF-A
+memory sharing (arm-ffa-2, UUID f2266662-48cb-5335-b3f2-a1942a5677aa)
+and SMC 0x72000608 (qcom_scm_invoke_smc_ffa) with the V1 tz_cp_config
+entries, matching Mica firmware and Android msm_video behavior.
+
+Signed-off-by: Andrew Denta <9259638+adenta@users.noreply.github.com>
+---
+diff --git a/drivers/media/platform/qcom/iris/iris_firmware.c b/drivers/media/platform/qcom/iris/iris_firmware.c
+index bb3b888..f5dbf33 100644
+--- a/drivers/media/platform/qcom/iris/iris_firmware.c
++++ b/drivers/media/platform/qcom/iris/iris_firmware.c
+@@ -3,13 +3,21 @@
+  * Copyright (c) 2022-2024 Qualcomm Innovation Center, Inc. All rights reserved.
+  */
+ 
++#include <linux/arm-smccc.h>
++#include <linux/arm_ffa.h>
+ #include <linux/firmware.h>
+ #include <linux/firmware/qcom/qcom_pas.h>
+ #include <linux/firmware/qcom/qcom_scm.h>
++#include <linux/gfp.h>
+ #include <linux/iommu.h>
++#include <linux/mm.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
+ #include <linux/of_address.h>
+ #include <linux/of_reserved_mem.h>
++#include <linux/scatterlist.h>
+ #include <linux/soc/qcom/mdt_loader.h>
++#include <linux/uuid.h>
+ 
+ #include "iris_core.h"
+ #include "iris_firmware.h"
+@@ -19,6 +27,244 @@
+ 
+ #define MAX_FIRMWARE_NAME_SIZE	128
+ 
++#if IS_REACHABLE(CONFIG_ARM_FFA_TRANSPORT)
++union mica_qtee_arg {
++	struct {
++		u32 offset;
++		u32 size;
++	} b;
++	u32 o;
++};
++
++struct mica_qtee_msg {
++	u32 cxt;
++	u32 op;
++	u32 counts;
++	union mica_qtee_arg args[];
++};
++
++static DEFINE_MUTEX(mica_ffa_lock);
++/* Keep a failed reclaim out of the allocator. Only one transaction can
++ * be outstanding, and a retry must reclaim it before sharing more pages.
++ */
++static struct page *mica_pending_pages;
++static u64 mica_pending_handle;
++
++static int mica_ffa_probe(struct ffa_device *ffa_dev)
++{
++	return 0;
++}
++
++static const struct ffa_device_id mica_ffa_ids[] = {
++	{ UUID_INIT(0xf2266662, 0x48cb, 0x5335, 0xb3, 0xf2, 0xa1, 0x94, 0x2a, 0x56, 0x77, 0xaa) },
++	{}
++};
++
++static struct ffa_driver mica_ffa_driver = {
++	.name = "iris_mica_ffa",
++	.probe = mica_ffa_probe,
++	.driver.suppress_bind_attrs = true,
++	.id_table = mica_ffa_ids,
++};
++
++static int mica_smc_invoke_ffa(u64 handle, u64 in_off, u64 in_sz, u64 out_sz,
++			       u64 *result, u64 *resp_type)
++{
++	const unsigned long fn = ARM_SMCCC_CALL_VAL(ARM_SMCCC_STD_CALL,
++						    ARM_SMCCC_SMC_64,
++						    ARM_SMCCC_OWNER_TRUSTED_OS,
++						    (0x06 << 8) | 0x08);
++	struct arm_smccc_res res;
++	struct arm_smccc_quirk quirk = { .id = ARM_SMCCC_QUIRK_QCOM_A6 };
++	unsigned long a6 = 0;
++	int tries = 0;
++
++	do {
++		arm_smccc_smc_quirk(fn, 0x4, handle, in_off, in_sz, out_sz,
++				    a6, 0, &res, &quirk);
++		a6 = quirk.state.a6;
++	} while (res.a0 == 1 && ++tries < 20);
++
++	if (resp_type)
++		*resp_type = res.a1;
++	if (result)
++		*result = res.a2;
++
++	return (int)(long)res.a0;
++}
++
++static int mica_smci_mem_protect_video_var(struct device *dev,
++					   const struct tz_cp_config *cfgs,
++					   size_t ncfgs)
++{
++	struct ffa_mem_region_attributes mem_attr = {
++		.attrs = FFA_MEM_RW,
++	};
++	struct ffa_mem_ops_args mem_args = {
++		.use_txbuf = true,
++		.nattrs = 1,
++		.flags = 0,
++		.tag = 0,
++		.attrs = &mem_attr,
++	};
++	struct device *partition;
++	const struct ffa_mem_ops *ops;
++	struct page *pages;
++	struct sg_table sgt;
++	void *buf;
++	struct mica_qtee_msg *msg;
++	u64 handle = 0, res = 0, resp_type = 0;
++	u32 client_env = 0, svc = 0;
++	size_t i;
++	int ret;
++
++	mutex_lock(&mica_ffa_lock);
++	ret = ffa_register(&mica_ffa_driver);
++	if (ret)
++		goto out_unlock;
++	partition = driver_find_next_device(&mica_ffa_driver.driver, NULL);
++	if (!partition) {
++		ret = -ENODEV;
++		goto out_unreg;
++	}
++
++	ops = to_ffa_dev(partition)->ops->mem_ops;
++	if (mica_pending_pages) {
++		ret = ops->memory_reclaim(mica_pending_handle, 0);
++		if (ret)
++			goto out_put;
++		__free_pages(mica_pending_pages, 1);
++		mica_pending_pages = NULL;
++	}
++	mem_attr.receiver = to_ffa_dev(partition)->vm_id;
++
++	pages = alloc_pages(GFP_KERNEL | __GFP_ZERO, 1);
++	if (!pages) {
++		ret = -ENOMEM;
++		goto out_put;
++	}
++
++	buf = page_address(pages);
++	ret = sg_alloc_table(&sgt, 1, GFP_KERNEL);
++	if (ret)
++		goto out_pages;
++	sg_set_page(sgt.sgl, pages, 2 * PAGE_SIZE, 0);
++	mem_args.sg = sgt.sgl;
++
++	ret = ops->memory_share(&mem_args);
++	sg_free_table(&sgt);
++	if (ret) {
++		dev_err(dev, "mica-smci: memory_share failed: %d\n", ret);
++		goto out_pages;
++	}
++	handle = mem_args.g_handle;
++
++	/* 1. Get privileged client_env */
++	memset(buf, 0, 2 * PAGE_SIZE);
++	msg = buf;
++	msg->cxt = 1;
++	msg->op = 5;
++	msg->counts = (1U << 8) | (1U << 12);
++	msg->args[0].o = 0;
++	msg->args[1].o = 0;
++	ret = mica_smc_invoke_ffa(handle, 0, PAGE_SIZE, PAGE_SIZE, &res, &resp_type);
++	if (ret || res) {
++		dev_err(dev, "mica-smci: get_client_env failed ret=%d res=%llu resp=%llu\n",
++			ret, res, resp_type);
++		ret = ret ? ret : -EIO;
++		goto out_reclaim;
++	}
++	client_env = msg->args[1].o;
++
++	/* 2. Open service UID 474 (0x1da) */
++	memset(buf, 0, 2 * PAGE_SIZE);
++	msg = buf;
++	msg->cxt = client_env;
++	msg->op = 0;
++	msg->counts = 1U | (1U << 12);
++	msg->args[0].b.offset = 32;
++	msg->args[0].b.size = 4;
++	*(u32 *)((u8 *)buf + 32) = 474;
++	msg->args[1].o = 0;
++	ret = mica_smc_invoke_ffa(handle, 0, PAGE_SIZE, PAGE_SIZE, &res, &resp_type);
++	if (ret || res) {
++		dev_err(dev, "mica-smci: open_svc(474) failed ret=%d res=%llu resp=%llu\n",
++			ret, res, resp_type);
++		ret = ret ? ret : -EIO;
++		goto out_rel_env;
++	}
++	svc = msg->args[1].o;
++
++	/* 3. Call op=0 with 16-byte {cp_start, cp_size, np_start, np_size} for each region */
++	for (i = 0; i < ncfgs; i++) {
++		u32 *payload;
++
++		memset(buf, 0, 2 * PAGE_SIZE);
++		msg = buf;
++		msg->cxt = svc;
++		msg->op = 0;
++		msg->counts = 1U;
++		msg->args[0].b.offset = 24;
++		msg->args[0].b.size = 16;
++		payload = (u32 *)((u8 *)buf + 24);
++		payload[0] = cfgs[i].cp_start;
++		payload[1] = cfgs[i].cp_size;
++		payload[2] = cfgs[i].cp_nonpixel_start;
++		payload[3] = cfgs[i].cp_nonpixel_size;
++		ret = mica_smc_invoke_ffa(handle, 0, PAGE_SIZE, PAGE_SIZE, &res, &resp_type);
++		dev_dbg(dev, "mica-smci: mem_protect[%zu] (%u,%u,%#x,%#x) ret=%d res=%llu resp=%llu\n",
++			 i, payload[0], payload[1], payload[2], payload[3], ret, res, resp_type);
++		if (ret || res) {
++			ret = ret ? ret : -EIO;
++			break;
++		}
++	}
++
++	/* 4. Release svc */
++	memset(buf, 0, 2 * PAGE_SIZE);
++	msg = buf;
++	msg->cxt = svc;
++	msg->op = 0xffff;
++	msg->counts = 0;
++	mica_smc_invoke_ffa(handle, 0, PAGE_SIZE, PAGE_SIZE, &res, &resp_type);
++
++out_rel_env:
++	memset(buf, 0, 2 * PAGE_SIZE);
++	msg = buf;
++	msg->cxt = client_env;
++	msg->op = 0xffff;
++	msg->counts = 0;
++	mica_smc_invoke_ffa(handle, 0, PAGE_SIZE, PAGE_SIZE, &res, &resp_type);
++
++out_reclaim:
++	if (ops->memory_reclaim(handle, 0)) {
++		/* Secure world may still have access. Never free a shared page. */
++		mica_pending_pages = pages;
++		mica_pending_handle = handle;
++		dev_err(dev, "mica-smci: failed to reclaim shared memory\n");
++		if (!ret)
++			ret = -EIO;
++		goto out_put;
++	}
++out_pages:
++	__free_pages(pages, 1);
++out_put:
++	put_device(partition);
++out_unreg:
++	ffa_unregister(&mica_ffa_driver);
++out_unlock:
++	mutex_unlock(&mica_ffa_lock);
++	return ret;
++}
++#else
++static int mica_smci_mem_protect_video_var(struct device *dev,
++					   const struct tz_cp_config *cfgs,
++					   size_t ncfgs)
++{
++	return -EOPNOTSUPP;
++}
++#endif
++
+ static int iris_load_fw_to_memory(struct iris_core *core, const char *fw_name)
+ {
+ 	struct device *fw_dev = core->fw_dev ? core->fw_dev : core->dev;
+@@ -125,6 +371,17 @@ int iris_fw_load(struct iris_core *core)
+ 		goto err_unmap;
+ 	}
+ 
++	if (of_machine_is_compatible("google,mica")) {
++		ret = mica_smci_mem_protect_video_var(core->dev,
++						      core->iris_platform_data->tz_cp_config_data,
++						      core->iris_platform_data->tz_cp_config_data_size);
++		if (ret) {
++			dev_err(core->dev, "mica_smci_mem_protect_video_var failed: %d\n", ret);
++			goto err_pas_shutdown;
++		}
++		return 0;
++	}
++
+ 	for (i = 0; i < core->iris_platform_data->tz_cp_config_data_size; i++) {
+ 		cp_config = &core->iris_platform_data->tz_cp_config_data[i];
+ 		ret = qcom_scm_mem_protect_video_var(cp_config->cp_start,
