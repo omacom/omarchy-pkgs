@@ -73,6 +73,8 @@ def build_test_list():
         ("pkgname-unique", ["./tests/pkgname-unique.sh"], {}),
         ("limine-mkinitcpio-hook", ["./tests/limine-mkinitcpio-hook.sh"], {}),
         ("sync-rebuilds", ["python", "tests/sync-rebuilds.py"], {}),
+        ("in-pr-rebuilds", ["python", "tests/in-pr-rebuilds.py"], {}),
+        ("pr-build-groups", ["python", "tests/pr-build-groups.py"], {}),
         ("pgp-keys-vendored", ["./tests/pgp-keys-vendored.sh"], {}),
         ("passwordless-package-files", ["./tests/passwordless-package-files.sh"], {}),
         ("settings-runtime-profile", ["./tests/settings-runtime-profile.sh"], {}),

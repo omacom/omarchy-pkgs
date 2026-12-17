@@ -615,8 +615,10 @@ is not a draft, and changes only packages: files under `pkgbuilds/`, new files
 under `tests/`, and the lines of `release/owners.json` that
 `bin/release-owners` writes. Anything from a human author, or anything touching
 workflows, `test.yml` included, scripts, build tooling, an existing test, or an
-EFI-signed recipe (`linux-omarchy`, `linux-omarchy-efi-signed`,
-`systemd-boot-omarchy-signed`, `fwupd-efi-omarchy-signed`) needs a maintainer to merge it (EFI recipes also
+EFI-signed recipe or aarch64 EFI chain input (`linux-omarchy`,
+`linux-omarchy-aarch64`, `linux-omarchy-dtbs`, `systemd-stub-omarchy`,
+`linux-omarchy-efi-signed`, `systemd-boot-omarchy-signed`,
+`fwupd-efi-omarchy-signed`) needs a maintainer to merge it (EFI recipes also
 require a non-author maintainer approval before signing). The
 omarchy-pkgs-merge GitHub App arms it, so the merge starts `publish.yml`.
 Before it writes, `auto-merge-pr.yml` decides again from the PR as it is then.
@@ -710,6 +712,7 @@ Details: [docs/upstream-sources.md](docs/upstream-sources.md),
 | `release_ring` | `fast`: publish to `rc` and `stable` on merge, not only `edge`. Only for packages that run on any channel's libraries: see [What can be on the fast ring](#what-can-be-on-the-fast-ring). Takes effect with the package's next version: bump `pkgrel` in the same PR. |
 | `pinned` | Version is set per release on the `rc` branch. Used by `omarchy` and `omarchy-settings`. |
 | `rebuild_on` | Packages whose version change forces a rebuild of this one. |
+| `rebuild_in_pr` | `true` builds and publishes this recipe in the same PR as its local `rebuild_on` triggers instead of waiting for scheduled `sync-rebuilds`. Mutually exclusive with `review`. |
 | `rebuilt_against` | Written by `bin/sync-rebuilds`. Don't edit. |
 | `skip_build` | Leaves the package out of an unscoped local `bin/build`. CI ignores it: a PR that touches the package builds and publishes it. |
 | `sync` | `false` holds the package out of upstream updates, with or without an `upstream` declaration. |
