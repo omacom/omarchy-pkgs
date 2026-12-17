@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+set -euo pipefail
+dir=$(cd "$(dirname "$0")" && pwd)
+python3 -IB - "$dir/omarchy-googlebook-fw-update" <<'PY'
+import importlib.machinery, importlib.util, os, sys, tempfile
+from pathlib import Path
+
+spec = importlib.util.spec_from_loader('upd', importlib.machinery.SourceFileLoader('upd', sys.argv[1]))
+upd = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(upd)
+
+def make_img(fwid_a, fwid_b):
+    img = bytearray(b'\xff' * upd.AP_BYTES)
+    img[upd.FMAP_OFF:upd.FMAP_OFF + 8] = b'__FMAP__'
+    for off, fwid in ((upd.BANK_A_OFF, fwid_a), (upd.BANK_B_OFF, fwid_b)):
+        img[off:off + 8] = b'CHROMEOS'
+        img[off + upd.VBLOCK_LEN:off + upd.VBLOCK_LEN + 16] = fwid.encode()[:16]
+        img[off + upd.FWID_OFF:off + upd.FWID_OFF + len(fwid) + 1] = fwid.encode() + b'\x00'
+    return bytes(img)
+
+def make_nv(slot='A', result=0, tries=0, used=4):
+    nv = bytearray(b'\xff' * upd.NVRAM_LEN)
+    rec = bytearray(16)
+    rec[0] = 0x40; rec[1] = tries & 0x0f; rec[4] = 0x01
+    s = 1 if slot == 'B' else 0
+    rec[7] = (s << 3) | (s << 2) | (result & 3)
+    rec[15] = upd.crc8(rec[:15])
+    for i in range(used):
+        nv[i*16:(i+1)*16] = rec
+    return nv
+
+with tempfile.TemporaryDirectory() as td:
+    root = Path(td)
+    dev, dt, ec = root/'dev', root/'dt', root/'ec'
+    for d in (dev, dt, ec): d.mkdir()
+    img1 = root/'ap1.bin'; img1.write_bytes(make_img('Google_Mica.16702.164.0', 'Google_Mica.16702.164.0'))
+    img2 = root/'ap2.bin'; img2.write_bytes(make_img('Google_Mica.16702.200.0', 'Google_Mica.16702.200.0'))
+    (dt/'readonly-firmware-version').write_bytes(b'Google_Mica.16702.59.0\x00')
+    (ec/'version').write_text('RW version: mica-16700.2.129\n')
+
+    # A -> B
+    (dev/'active_slot').write_text('A\n')
+    (dt/'firmware-version').write_bytes(b'Google_Mica.16702.59.0\x00')
+    (dev/'inactive_bank').write_bytes(b'\xff' * upd.BANK_LEN)
+    (dev/'nvram').write_bytes(make_nv('A', 0, 0, 4))
+    st = upd.cmd_status(dev, dt, ec)
+    assert st['active_slot'] == 'A' and st['nvram_used'] == 4
+    r1 = upd.cmd_stage(dev, dt, img1)
+    assert r1['staged_slot'] == 'B' and r1['target_fwid'] == 'Google_Mica.16702.164.0'
+
+    # Simulate boot into B (result=TRYING=1, tries=5) and confirm
+    nv = bytearray((dev/'nvram').read_bytes())
+    rec = bytearray(nv[4*16:5*16])
+    rec[1] = (rec[1] & 0xf0) | 5
+    rec[7] = (1 << 3) | (1 << 2) | 1
+    rec[15] = upd.crc8(rec[:15])
+    nv[5*16:6*16] = rec
+    (dev/'nvram').write_bytes(nv)
+    (dev/'active_slot').write_text('B\n')
+    (dt/'firmware-version').write_bytes(b'Google_Mica.16702.164.0\x00')
+    assert upd.cmd_confirm(dev)['status'] == 'confirmed'
+    assert upd.cmd_confirm(dev)['status'] == 'already_confirmed'
+
+    # B -> A
+    (dev/'inactive_bank').write_bytes(b'\xff' * upd.BANK_LEN)
+    r2 = upd.cmd_stage(dev, dt, img2)
+    assert r2['staged_slot'] == 'A' and r2['target_fwid'] == 'Google_Mica.16702.200.0'
+
+    # Duplicate FWID rejected without --force
+    try:
+        upd.cmd_stage(dev, dt, img1)
+        raise SystemExit('expected duplicate FWID error')
+    except ValueError as e:
+        assert 'already running' in str(e)
+
+print('PASS: omarchy-googlebook-firmware offline tests')
+PY
