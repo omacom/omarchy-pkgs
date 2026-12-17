@@ -8,6 +8,8 @@ flash driver (`omarchy,mica-nor-fw`), which exposes:
   - nvram         (16 KiB; 4 KiB read, 16-byte append-only CRC8-verified write)
 """
 import argparse
+from contextlib import contextmanager
+import fcntl
 import json
 import os
 import sys
@@ -25,8 +27,27 @@ FWID_OFF   = 0x87ff00  # offset of RW_FWID within a bank (0x880000 - 0x100)
 NVRAM_LEN  = 0x4000
 CHUNK      = 4096
 TRIES      = 6
+DEFAULT_LOCK = '/run/lock/omarchy-googlebook-firmware.lock'
 
 RESULTS = {0: 'UNKNOWN', 1: 'TRYING', 2: 'SUCCESS', 3: 'FAILURE'}
+
+
+@contextmanager
+def exclusive_lock(lock_path):
+    lp = Path(lock_path)
+    lp.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(lp, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError(f'another firmware update or confirm is already running ({lock_path})')
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 
 def need(cond, msg):
@@ -141,7 +162,7 @@ def cmd_status(dev_dir, dt_root, ec_root):
     return info
 
 
-def cmd_stage(dev_dir, dt_root, image_path, force=False):
+def cmd_stage(dev_dir, dt_root, image_path, force=False, lock_path=DEFAULT_LOCK):
     dev = Path(dev_dir)
     slot = (dev / 'active_slot').read_text().strip()
     need(slot in ('A', 'B'), f'invalid active_slot: {slot}')
@@ -162,78 +183,80 @@ def cmd_stage(dev_dir, dt_root, image_path, force=False):
     body_sha = sha256(target_bank[VBLOCK_LEN:]).hexdigest()
     full_sha = sha256(target_bank).hexdigest()
 
-    nv_fd = os.open(dev / 'nvram', os.O_RDWR)
-    bank_fd = os.open(dev / 'inactive_bank', os.O_RDWR)
-    try:
-        nv_before = read_all(nv_fd, NVRAM_LEN)
-        used, latest = parse_nvram(nv_before)
-        need((NVRAM_LEN // 16) - used >= 64, 'insufficient free NVRAM slots')
-        armed = arm_record(latest, slot, target_slot)
+    with exclusive_lock(lock_path):
+        nv_fd = os.open(dev / 'nvram', os.O_RDWR)
+        bank_fd = os.open(dev / 'inactive_bank', os.O_RDWR)
+        try:
+            nv_before = read_all(nv_fd, NVRAM_LEN)
+            used, latest = parse_nvram(nv_before)
+            need((NVRAM_LEN // 16) - used >= 64, 'insufficient free NVRAM slots')
+            armed = arm_record(latest, slot, target_slot)
 
-        # Stage 1: body (FW_MAIN + RW_FWID) first
-        written = 0
-        skipped = 0
-        for off in range(VBLOCK_LEN, BANK_LEN, CHUNK):
-            want = target_bank[off:off + CHUNK]
-            if os.pread(bank_fd, CHUNK, off) == want:
-                skipped += 1
-                continue
-            need(os.pwrite(bank_fd, want, off) == CHUNK, f'short write at {off:#x}')
-            written += 1
+            # Stage 1: body (FW_MAIN + RW_FWID) first
+            written = 0
+            skipped = 0
+            for off in range(VBLOCK_LEN, BANK_LEN, CHUNK):
+                want = target_bank[off:off + CHUNK]
+                if os.pread(bank_fd, CHUNK, off) == want:
+                    skipped += 1
+                    continue
+                need(os.pwrite(bank_fd, want, off) == CHUNK, f'short write at {off:#x}')
+                written += 1
 
-        body_rb = bytearray(BANK_LEN - VBLOCK_LEN)
-        for off in range(VBLOCK_LEN, BANK_LEN, CHUNK):
-            body_rb[off - VBLOCK_LEN:off - VBLOCK_LEN + CHUNK] = os.pread(bank_fd, CHUNK, off)
-        need(sha256(body_rb).hexdigest() == body_sha, 'body readback SHA256 mismatch')
+            body_rb = bytearray(BANK_LEN - VBLOCK_LEN)
+            for off in range(VBLOCK_LEN, BANK_LEN, CHUNK):
+                body_rb[off - VBLOCK_LEN:off - VBLOCK_LEN + CHUNK] = os.pread(bank_fd, CHUNK, off)
+            need(sha256(body_rb).hexdigest() == body_sha, 'body readback SHA256 mismatch')
 
-        # Stage 2: VBLOCK last
-        for off in range(0, VBLOCK_LEN, CHUNK):
-            want = target_bank[off:off + CHUNK]
-            need(os.pwrite(bank_fd, want, off) == CHUNK, f'short VBLOCK write at {off:#x}')
-        vblock_rb = os.pread(bank_fd, CHUNK, 0) + os.pread(bank_fd, CHUNK, CHUNK)
-        need(sha256(vblock_rb + bytes(body_rb)).hexdigest() == full_sha, 'full bank SHA256 mismatch')
+            # Stage 2: VBLOCK last
+            for off in range(0, VBLOCK_LEN, CHUNK):
+                want = target_bank[off:off + CHUNK]
+                need(os.pwrite(bank_fd, want, off) == CHUNK, f'short VBLOCK write at {off:#x}')
+            full_rb = read_all(bank_fd, BANK_LEN)
+            need(sha256(full_rb).hexdigest() == full_sha, 'full bank SHA256 mismatch')
 
-        # Stage 3: append 16-byte NVRAM trial record
-        slot_off = used * 16
-        need(os.pwrite(nv_fd, armed, slot_off) == 16, 'short nvram write')
-        nv_after = read_all(nv_fd, NVRAM_LEN)
-        used2, latest2 = parse_nvram(nv_after)
-        need(used2 == used + 1 and latest2 == armed and nv_after[:slot_off] == nv_before[:slot_off],
-             'nvram readback verification failed')
-        return {
-            'staged_slot': target_slot,
-            'target_fwid': target_fwid,
-            'written_sectors': written,
-            'skipped_sectors': skipped,
-            'bank_sha256': full_sha,
-            'nvram_slot': used,
-            'tries': TRIES,
-        }
-    finally:
-        os.close(bank_fd)
-        os.close(nv_fd)
+            # Stage 3: append 16-byte NVRAM trial record
+            slot_off = used * 16
+            need(os.pwrite(nv_fd, armed, slot_off) == 16, 'short nvram write')
+            nv_after = read_all(nv_fd, NVRAM_LEN)
+            used2, latest2 = parse_nvram(nv_after)
+            need(used2 == used + 1 and latest2 == armed and nv_after[:slot_off] == nv_before[:slot_off],
+                 'nvram readback verification failed')
+            return {
+                'staged_slot': target_slot,
+                'target_fwid': target_fwid,
+                'written_sectors': written,
+                'skipped_sectors': skipped,
+                'bank_sha256': full_sha,
+                'nvram_slot': used,
+                'tries': TRIES,
+            }
+        finally:
+            os.close(bank_fd)
+            os.close(nv_fd)
 
 
-def cmd_confirm(dev_dir):
+def cmd_confirm(dev_dir, lock_path=DEFAULT_LOCK):
     dev = Path(dev_dir)
-    slot = (dev / 'active_slot').read_text().strip()
-    need(slot in ('A', 'B'), f'invalid active_slot: {slot}')
-    nv_fd = os.open(dev / 'nvram', os.O_RDWR)
-    try:
-        before = read_all(nv_fd, NVRAM_LEN)
-        used, latest = parse_nvram(before)
-        conf = confirm_record(latest, slot)
-        if conf is None:
-            return {'slot': slot, 'status': 'already_confirmed', 'nvram_slot': used - 1}
-        slot_off = used * 16
-        need(os.pwrite(nv_fd, conf, slot_off) == 16, 'short nvram write')
-        after = read_all(nv_fd, NVRAM_LEN)
-        used2, latest2 = parse_nvram(after)
-        need(used2 == used + 1 and latest2 == conf and after[:slot_off] == before[:slot_off],
-             'nvram readback verification failed')
-        return {'slot': slot, 'status': 'confirmed', 'nvram_slot': used}
-    finally:
-        os.close(nv_fd)
+    with exclusive_lock(lock_path):
+        slot = (dev / 'active_slot').read_text().strip()
+        need(slot in ('A', 'B'), f'invalid active_slot: {slot}')
+        nv_fd = os.open(dev / 'nvram', os.O_RDWR)
+        try:
+            before = read_all(nv_fd, NVRAM_LEN)
+            used, latest = parse_nvram(before)
+            conf = confirm_record(latest, slot)
+            if conf is None:
+                return {'slot': slot, 'status': 'already_confirmed', 'nvram_slot': used - 1}
+            slot_off = used * 16
+            need(os.pwrite(nv_fd, conf, slot_off) == 16, 'short nvram write')
+            after = read_all(nv_fd, NVRAM_LEN)
+            used2, latest2 = parse_nvram(after)
+            need(used2 == used + 1 and latest2 == conf and after[:slot_off] == before[:slot_off],
+                 'nvram readback verification failed')
+            return {'slot': slot, 'status': 'confirmed', 'nvram_slot': used}
+        finally:
+            os.close(nv_fd)
 
 
 def main(argv=None):
@@ -241,6 +264,7 @@ def main(argv=None):
     p.add_argument('--dev', default='/sys/bus/spi/devices/spi1.0')
     p.add_argument('--dt', default='/sys/firmware/devicetree/base/firmware/chromeos')
     p.add_argument('--ec', default='/sys/class/chromeos/cros_ec')
+    p.add_argument('--lock', default=DEFAULT_LOCK)
     sub = p.add_subparsers(dest='cmd', required=True)
     sub.add_parser('status')
     st = sub.add_parser('stage')
@@ -251,9 +275,9 @@ def main(argv=None):
     if args.cmd == 'status':
         res = cmd_status(args.dev, args.dt, args.ec)
     elif args.cmd == 'stage':
-        res = cmd_stage(args.dev, args.dt, args.image, force=args.force)
+        res = cmd_stage(args.dev, args.dt, args.image, force=args.force, lock_path=args.lock)
     else:
-        res = cmd_confirm(args.dev)
+        res = cmd_confirm(args.dev, lock_path=args.lock)
     print(json.dumps(res, indent=2))
     return 0
 

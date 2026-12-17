@@ -1,8 +1,8 @@
-#!/usr/bin/env bash
+#!/bin/bash
 set -euo pipefail
 dir=$(cd "$(dirname "$0")" && pwd)
 python3 -IB - "$dir/omarchy-googlebook-fw-update" <<'PY'
-import importlib.machinery, importlib.util, os, sys, tempfile
+import fcntl, importlib.machinery, importlib.util, os, sys, tempfile
 from pathlib import Path
 
 spec = importlib.util.spec_from_loader('upd', importlib.machinery.SourceFileLoader('upd', sys.argv[1]))
@@ -32,6 +32,7 @@ def make_nv(slot='A', result=0, tries=0, used=4):
 with tempfile.TemporaryDirectory() as td:
     root = Path(td)
     dev, dt, ec = root/'dev', root/'dt', root/'ec'
+    lock = root/'fw.lock'
     for d in (dev, dt, ec): d.mkdir()
     img1 = root/'ap1.bin'; img1.write_bytes(make_img('Google_Mica.16702.164.0', 'Google_Mica.16702.164.0'))
     img2 = root/'ap2.bin'; img2.write_bytes(make_img('Google_Mica.16702.200.0', 'Google_Mica.16702.200.0'))
@@ -45,7 +46,27 @@ with tempfile.TemporaryDirectory() as td:
     (dev/'nvram').write_bytes(make_nv('A', 0, 0, 4))
     st = upd.cmd_status(dev, dt, ec)
     assert st['active_slot'] == 'A' and st['nvram_used'] == 4
-    r1 = upd.cmd_stage(dev, dt, img1)
+
+    # Concurrency guard: held lock blocks both stage and confirm before mutating flash/nvram
+    nv_before = (dev/'nvram').read_bytes()
+    bank_before = (dev/'inactive_bank').read_bytes()
+    lfd = os.open(lock, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for fn in (lambda: upd.cmd_stage(dev, dt, img1, lock_path=lock),
+                   lambda: upd.cmd_confirm(dev, lock_path=lock)):
+            try:
+                fn()
+                raise SystemExit('expected lock contention error')
+            except RuntimeError as e:
+                assert 'already running' in str(e)
+        assert (dev/'nvram').read_bytes() == nv_before
+        assert (dev/'inactive_bank').read_bytes() == bank_before
+    finally:
+        fcntl.flock(lfd, fcntl.LOCK_UN)
+        os.close(lfd)
+
+    r1 = upd.cmd_stage(dev, dt, img1, lock_path=lock)
     assert r1['staged_slot'] == 'B' and r1['target_fwid'] == 'Google_Mica.16702.164.0'
 
     # Simulate boot into B (result=TRYING=1, tries=5) and confirm
@@ -58,20 +79,20 @@ with tempfile.TemporaryDirectory() as td:
     (dev/'nvram').write_bytes(nv)
     (dev/'active_slot').write_text('B\n')
     (dt/'firmware-version').write_bytes(b'Google_Mica.16702.164.0\x00')
-    assert upd.cmd_confirm(dev)['status'] == 'confirmed'
-    assert upd.cmd_confirm(dev)['status'] == 'already_confirmed'
+    assert upd.cmd_confirm(dev, lock_path=lock)['status'] == 'confirmed'
+    assert upd.cmd_confirm(dev, lock_path=lock)['status'] == 'already_confirmed'
 
     # B -> A
     (dev/'inactive_bank').write_bytes(b'\xff' * upd.BANK_LEN)
-    r2 = upd.cmd_stage(dev, dt, img2)
+    r2 = upd.cmd_stage(dev, dt, img2, lock_path=lock)
     assert r2['staged_slot'] == 'A' and r2['target_fwid'] == 'Google_Mica.16702.200.0'
 
     # Duplicate FWID rejected without --force
     try:
-        upd.cmd_stage(dev, dt, img1)
+        upd.cmd_stage(dev, dt, img1, lock_path=lock)
         raise SystemExit('expected duplicate FWID error')
     except ValueError as e:
         assert 'already running' in str(e)
 
-print('PASS: omarchy-googlebook-firmware offline tests')
+print('PASS: omarchy-googlebook-firmware offline tests (including exclusive lock guard)')
 PY
