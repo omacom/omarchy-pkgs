@@ -2,10 +2,10 @@
 set -euo pipefail
 shopt -s inherit_errexit
 
-# Every linux-omarchy recipe builds v4l2loopback as a prebuilt, kernel-signed
-# split package ($kernel-v4l2loopback) providing V4L2LOOPBACK-MODULE. Keep the
-# upstream version, tarball source, checksums, split declaration, kernel pin,
-# and virtual provide in step across all four kernels.
+# Every Omarchy kernel recipe listed below builds v4l2loopback as a prebuilt,
+# kernel-signed split package ($kernel-v4l2loopback) providing
+# V4L2LOOPBACK-MODULE. Keep the upstream version, tarball source, checksums,
+# split declaration, kernel pin, and virtual provide in step across them.
 
 REPO_ROOT=$(realpath "${BASH_SOURCE[0]%/*}/..")
 PKGBUILDS=${1:-"$REPO_ROOT/pkgbuilds"}
@@ -14,6 +14,7 @@ KERNELS=(
   linux-omarchy-eevdf:x86_64:linux-omarchy-eevdf-v4l2loopback
   linux-omarchy-muqss:x86_64:linux-omarchy-muqss-v4l2loopback
   linux-omarchy-aarch64:aarch64:linux-omarchy-v4l2loopback
+  linux-t2:x86_64:linux-t2-v4l2loopback
 )
 
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
