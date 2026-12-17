@@ -24,7 +24,7 @@ cp PKGBUILD PKGBUILD.before
 
 failures=0
 check() {
-  if [[ "$2" == "$3" ]]; then
+  if [[ $2 == "$3" ]]; then
     echo "  ok: $1"
   else
     echo "  FAIL: $1 (expected '$2', got '$3')"
@@ -44,19 +44,19 @@ curl() {
       *) url="$1"; shift ;;
     esac
   done
-  printf '%s %s\n' "$([[ "$is_head" == 1 ]] && echo HEAD || echo GET)" "$url" >> "$REQUESTS"
+  printf '%s %s\n' "$( (( is_head == 1 )) && echo HEAD || echo GET )" "$url" >> "$REQUESTS"
   case "$url" in
     https://dl.google.com/linux/chrome/deb/dists/stable/main/binary-amd64/Packages)
       printf '%s\n' "$PACKAGES_BODY"
       ;;
     https://commondatastorage.googleapis.com/chromium-browser-official/chromium-159.0.8154.112-lite.tar.xz.hashes)
-      [[ "$FAIL_HASHES_CURL" != 1 ]] || return 28
-      [[ -n "$out" ]] && printf '%s\n' "$HASHES_BODY" > "$out"
-      [[ -n "$write_out" ]] && printf '%s' "$HASHES_CODE"
+      (( FAIL_HASHES_CURL != 1 )) || return 28
+      [[ -n $out ]] && printf '%s\n' "$HASHES_BODY" > "$out"
+      [[ -n $write_out ]] && printf '%s' "$HASHES_CODE"
       ;;
     https://commondatastorage.googleapis.com/chromium-browser-official/chromium-159.0.8154.112-lite.tar.xz)
-      [[ "$is_head" == 1 ]] || { echo "must not GET full tarball" >&2; return 99; }
-      [[ -n "$write_out" ]] && printf '%s' "$TARBALL_CODE"
+      (( is_head == 1 )) || { echo "must not GET full tarball" >&2; return 99; }
+      [[ -n $write_out ]] && printf '%s' "$TARBALL_CODE"
       ;;
     *) echo "unexpected fixture URL: $url" >&2; return 22 ;;
   esac
@@ -114,26 +114,26 @@ check 'checksum array length is preserved' 3 "$(jq -r '.sha256sums.any | length'
 # Non-404 errors (500 on .hashes, 503 on tarball, malformed .hashes, duplicate sha256, transport error) fail closed.
 HASHES_CODE=500 TARBALL_CODE=200
 run_hook
-check '500 on .hashes fails closed' yes "$([[ "$status" != 0 ]] && echo yes || echo no)"
+check '500 on .hashes fails closed' yes "$( (( status != 0 )) && echo yes || echo no )"
 check '500 on .hashes emits no update' '' "$out"
 check '500 on .hashes reports status' yes "$(grep -q 'Unexpected HTTP 500' stderr && echo yes || echo no)"
 
 HASHES_CODE=200 TARBALL_CODE=503
 run_hook
-check '503 on tarball HEAD fails closed' yes "$([[ "$status" != 0 ]] && echo yes || echo no)"
+check '503 on tarball HEAD fails closed' yes "$( (( status != 0 )) && echo yes || echo no )"
 check '503 on tarball HEAD emits no update' '' "$out"
 check '503 on tarball HEAD reports status' yes "$(grep -q 'Unexpected HTTP 503' stderr && echo yes || echo no)"
 
 TARBALL_CODE=200
 HASHES_BODY="sha256  not-a-hash  chromium-159.0.8154.112-lite.tar.xz"
 run_hook
-check 'invalid sha256 in .hashes fails closed' yes "$([[ "$status" != 0 ]] && echo yes || echo no)"
+check 'invalid sha256 in .hashes fails closed' yes "$( (( status != 0 )) && echo yes || echo no )"
 check 'invalid sha256 emits no update' '' "$out"
 check 'invalid sha256 explains failure' yes "$(grep -q 'no unique SHA-256 checksum' stderr && echo yes || echo no)"
 
 HASHES_BODY=$(printf 'sha256  %s  chromium-159.0.8154.112-lite.tar.xz\nsha256  %s  chromium-159.0.8154.112-lite.tar.xz\n' "$sum_new" "$sum_new")
 run_hook
-check 'duplicate sha256 in .hashes fails closed' yes "$([[ "$status" != 0 ]] && echo yes || echo no)"
+check 'duplicate sha256 in .hashes fails closed' yes "$( (( status != 0 )) && echo yes || echo no )"
 check 'duplicate sha256 emits no update' '' "$out"
 check 'duplicate sha256 explains failure' yes "$(grep -q 'no unique SHA-256 checksum' stderr && echo yes || echo no)"
 
@@ -144,4 +144,4 @@ check 'curl transport failure fails closed' 28 "$status"
 check 'curl transport failure emits no update' '' "$out"
 FAIL_HASHES_CURL=0
 
-[[ "$failures" == 0 ]]
+(( failures == 0 ))

@@ -223,8 +223,8 @@ fails. The failing recipe stays unchanged and the run still reports failure.
 
 ## Tracked upstream watches
 
-Across `pkgbuilds/`, **218** active packages track upstream directly (**207** via
-`upstream.watch` and **11** via `.omarchy/upstream.sh`), plus **7** held
+Across `pkgbuilds/`, **219** active packages track upstream directly (**207** via
+`upstream.watch` and **12** via `.omarchy/upstream.sh`), plus **7** held
 (`"sync": false`) packages below. Each package's `.omarchy/package.json` is the source of
 truth for the full inventory; the tables below record the **50** active `upstream.watch`
 recipes carrying historical `origin.aur` provenance (a 51st `origin.aur`

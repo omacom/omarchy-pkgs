@@ -29,12 +29,12 @@ source0=$(jq -r '.source0' <<<"$recipe_json")
 source_count=$(jq -r '.source_count' <<<"$recipe_json")
 mapfile -t existing_sums < <(jq -r '.sha256sums[]' <<<"$recipe_json")
 
-if [[ -z "$current" ]] || (( ${#existing_sums[@]} != source_count )) || (( ${#existing_sums[@]} < 1 )); then
+if [[ -z $current ]] || (( ${#existing_sums[@]} != source_count )) || (( ${#existing_sums[@]} < 1 )); then
   echo "Could not read pkgver and matching sha256sums from PKGBUILD" >&2
   exit 1
 fi
 expected_source0="$TARBALL_BASE/chromium-${current}-lite.tar.xz"
-if [[ "$source0" != "$expected_source0" ]]; then
+if [[ $source0 != "$expected_source0" ]]; then
   printf 'Unexpected source[0] in PKGBUILD: %s (expected %s)\n' "$source0" "$expected_source0" >&2
   exit 1
 fi
@@ -48,15 +48,15 @@ mapfile -t raw_versions < <(awk '
 
 best_version=""
 for raw in "${raw_versions[@]}"; do
-  if [[ "$raw" =~ ^([0-9]+(\.[0-9]+)*)-[0-9]+$ ]]; then
+  if [[ $raw =~ ^([0-9]+(\.[0-9]+)*)-[0-9]+$ ]]; then
     cand="${BASH_REMATCH[1]}"
-    if [[ -z "$best_version" ]] || (( $(vercmp "$cand" "$best_version") > 0 )); then
+    if [[ -z $best_version ]] || (( $(vercmp "$cand" "$best_version") > 0 )); then
       best_version="$cand"
     fi
   fi
 done
 
-if [[ -z "$best_version" ]]; then
+if [[ -z $best_version ]]; then
   echo "No google-chrome-stable version found in $PACKAGES_URL" >&2
   exit 1
 fi
@@ -73,29 +73,29 @@ hashes_file=$(mktemp)
 trap 'rm -f "$hashes_file"' EXIT
 
 hashes_code=$(curl "${CURL_OPTS[@]}" -sSL -o "$hashes_file" -w '%{http_code}' "$hashes_url")
-if [[ "$hashes_code" == "404" ]]; then
+if [[ $hashes_code == "404" ]]; then
   printf '%s.hashes not published yet (HTTP 404); waiting for upstream tarball\n' "$asset" >&2
   echo '{}'
   exit 0
 fi
-if [[ "$hashes_code" != "200" ]]; then
+if [[ $hashes_code != "200" ]]; then
   printf 'Unexpected HTTP %s fetching %s\n' "$hashes_code" "$hashes_url" >&2
   exit 1
 fi
 
 tarball_code=$(curl "${CURL_OPTS[@]}" -sSLI -o /dev/null -w '%{http_code}' "$tarball_url")
-if [[ "$tarball_code" == "404" ]]; then
+if [[ $tarball_code == "404" ]]; then
   printf '%s not published yet (HTTP 404); waiting for upstream tarball\n' "$asset" >&2
   echo '{}'
   exit 0
 fi
-if [[ "$tarball_code" != "200" ]]; then
+if [[ $tarball_code != "200" ]]; then
   printf 'Unexpected HTTP %s checking %s\n' "$tarball_code" "$tarball_url" >&2
   exit 1
 fi
 
 mapfile -t matched_sums < <(awk -v asset="$asset" '$1 == "sha256" && $3 == asset && NF == 3 { print $2 }' "$hashes_file")
-if (( ${#matched_sums[@]} != 1 )) || [[ ! "${matched_sums[0]}" =~ ^[0-9a-f]{64}$ ]]; then
+if (( ${#matched_sums[@]} != 1 )) || [[ ! ${matched_sums[0]} =~ ^[0-9a-f]{64}$ ]]; then
   printf 'Release %s has no unique SHA-256 checksum for %s\n' "$best_version" "$asset" >&2
   exit 1
 fi
