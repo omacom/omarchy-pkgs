@@ -5,11 +5,14 @@ immediately queues start() on the Wayland idle loop, keeping an idle Xwayland
 process (~40 MiB private RAM and a DRM context) running for the entire session
 even when no X11 client ever launches.
 
-xwayland:lazy (false by default): watch the listening X11 sockets with
-wl_event_loop_add_fd instead of starting eagerly, fork Xwayland on the first
-incoming connection, sync the unified X11 workarea once XWM comes up, and emit
-the xwayland.ready event (with the display name) so input methods like fcitx5
-can attach on demand without waking XWayland at login.
+xwayland:lazy (false by default, startup-only): watch the listening X11 sockets
+with wl_event_loop_add_fd instead of starting eagerly, fork Xwayland on the
+first incoming connection, sync the unified X11 workarea once XWM comes up, and
+emit the xwayland.ready event (with the display name) so input methods like
+fcitx5 can attach on demand without waking XWayland at login. Also closes
+child-side socketpair descriptors in the parent after fork() (and transfers
+m_xwmFDs[0] ownership cleanly to XCB) so Xwayland crash recovery triggers
+WL_EVENT_HANGUP cleanly, and tears down listening sockets if startup fails.
 
 Not yet upstream.
 
@@ -35,14 +38,14 @@ index 86f9e65..8b57773 100644
      };
      for (auto& kv : Event::bus()->m_events.plugin)
 diff --git a/src/config/values/ConfigValues.cpp b/src/config/values/ConfigValues.cpp
-index 0d40015..6a726a8 100644
+index 0d40015..6b8f92a 100644
 --- a/src/config/values/ConfigValues.cpp
 +++ b/src/config/values/ConfigValues.cpp
 @@ -654,6 +654,7 @@ std::vector<SP<IValue>> Values::getConfigValues() {
           */
  
          MS<Bool>("xwayland:enabled", "allow running applications using X11", true),
-+        MS<Bool>("xwayland:lazy", "start XWayland on demand when the first X11 client connects", false),
++        MS<Bool>("xwayland:lazy", "start XWayland on demand when the first X11 client connects (startup-only)", false),
          MS<Bool>("xwayland:use_nearest_neighbor", "uses the nearest neighbor filtering for xwayland apps, making them pixelated rather than blurry", true),
          MS<Bool>("xwayland:force_zero_scaling", "forces a scale of 1 on xwayland windows on scaled displays.", false),
          MS<Bool>("xwayland:create_abstract_socket", "Create the abstract Unix domain socket for XWayland", false),
@@ -75,10 +78,10 @@ index 499cf8f..6ceff97 100644
  #endif
  
 diff --git a/src/xwayland/Server.cpp b/src/xwayland/Server.cpp
-index 263cff1..4c10efc 100644
+index 263cff1..14a4093 100644
 --- a/src/xwayland/Server.cpp
 +++ b/src/xwayland/Server.cpp
-@@ -24,12 +24,14 @@
+@@ -24,12 +24,15 @@
  #include "debug/log/Logger.hpp"
  #include "../defines.hpp"
  #include "../Compositor.hpp"
@@ -90,36 +93,35 @@ index 263cff1..4c10efc 100644
  // Constants
  constexpr int          SOCKET_DIR_PERMISSIONS = 0755;
 -constexpr int          SOCKET_BACKLOG         = 1;
++// Queue concurrent X11 connections while XWayland cold-starts in lazy mode
 +constexpr int          SOCKET_BACKLOG         = 128;
  constexpr int          MAX_SOCKET_RETRIES     = 32;
  constexpr int          LOCK_FILE_MODE         = 0444;
  
-@@ -177,10 +179,25 @@ static bool openSockets(std::array<CFileDescriptor, 2>& sockets, int display) {
+@@ -177,8 +180,22 @@ static bool openSockets(std::array<CFileDescriptor, 2>& sockets, int display) {
  }
  
  static void startServer(void* data) {
+-    if (!g_pXWayland->m_server->start())
 +    if (!g_pXWayland || !g_pXWayland->m_server)
 +        return;
 +
-     if (!g_pXWayland->m_server->start())
++    if (!g_pXWayland->m_server->start()) {
          LOG(Log::ERR, "The XWayland server could not start! XWayland will not work...");
- }
- 
++        g_pXWayland->m_server.reset();
++    }
++}
++
 +static int lazyStartServer(int fd, uint32_t mask, void* data) {
 +    if (!g_pXWayland || !g_pXWayland->m_server)
 +        return 0;
 +
 +    g_pXWayland->m_server->removeLazyEventSources();
-+
-+    if (!g_pXWayland->m_server->start())
-+        LOG(Log::ERR, "The XWayland server could not start! XWayland will not work...");
-+
++    startServer(nullptr);
 +    return 0;
-+}
-+
- static int xwaylandReady(int fd, uint32_t mask, void* data) {
-     return g_pXWayland->m_server->ready(fd, mask);
  }
+ 
+ static int xwaylandReady(int fd, uint32_t mask, void* data) {
 @@ -267,18 +284,34 @@ CXWaylandServer::~CXWaylandServer() {
      }
  }
@@ -181,10 +183,43 @@ index 263cff1..4c10efc 100644
  
      m_idleSource = wl_event_loop_add_idle(g_pCompositor->m_wlEventLoop, ::startServer, nullptr);
  
-@@ -423,8 +468,13 @@ int CXWaylandServer::ready(int fd, uint32_t mask) {
+@@ -379,7 +424,12 @@ bool CXWaylandServer::start() {
+     }
+ 
+     m_pipeSource = wl_event_loop_add_fd(g_pCompositor->m_wlEventLoop, notifyFds[0].get(), WL_EVENT_READABLE, ::xwaylandReady, nullptr);
+-    m_pipeFd     = std::move(notifyFds[0]);
++    if (!m_pipeSource) {
++        LOG(Log::ERR, "wl_event_loop_add_fd failed for pipe");
++        die();
++        return false;
++    }
++    m_pipeFd = std::move(notifyFds[0]);
+ 
+     auto serverPID = fork();
+     if (serverPID < 0) {
+@@ -391,6 +441,11 @@ bool CXWaylandServer::start() {
+         _exit(0);
+     }
+ 
++    // Close child-side socketpair ends in the parent so Xwayland exit triggers
++    // WL_EVENT_HANGUP on the XWM connection and allows clean recovery.
++    m_waylandFDs[1].reset();
++    m_xwmFDs[1].reset();
++
+     return true;
+ }
+ 
+@@ -423,8 +478,20 @@ int CXWaylandServer::ready(int fd, uint32_t mask) {
      if (!g_pXWayland->m_wm)
          g_pXWayland->m_wm = makeUnique<CXWM>();
  
++    if (!g_pXWayland->m_wm->isReady()) {
++        LOG(Log::ERR, "XWayland: XWM failed to initialize");
++        g_pXWayland->m_wm.reset();
++        g_pXWayland->m_server.reset();
++        return 0;
++    }
++
 +    if (const auto box = State::monitorLayoutController()->calculateUnifiedX11WorkArea(); box)
 +        g_pXWayland->m_wm->updateWorkArea(box->x, box->y, box->w, box->h);
 +
@@ -216,6 +251,51 @@ index 7266a9b..2648adc 100644
      void       die();
  
      wl_client* m_xwaylandClient = nullptr;
+diff --git a/src/xwayland/XWM.cpp b/src/xwayland/XWM.cpp
+index 9f081e5..4323229 100644
+--- a/src/xwayland/XWM.cpp
++++ b/src/xwayland/XWM.cpp
+@@ -1020,7 +1020,7 @@ void CXWM::getRenderFormat() {
+     m_renderFormatID = format->id;
+ }
+ 
+-CXWM::CXWM() : m_connection(makeUnique<CXCBConnection>(g_pXWayland->m_server->m_xwmFDs[0].get())) {
++CXWM::CXWM() : m_connection(makeUnique<CXCBConnection>(g_pXWayland->m_server->m_xwmFDs[0].take())) {
+ 
+     if (m_connection->hasError()) {
+         LOG(Log::ERR, "[xwm] Couldn't start, error {}", m_connection->hasError());
+@@ -1038,7 +1038,7 @@ CXWM::CXWM() : m_connection(makeUnique<CXCBConnection>(g_pXWayland->m_server->m_
+     xcb_screen_iterator_t screen_iterator = xcb_setup_roots_iterator(xcb_get_setup(getConnection()));
+     m_screen                              = screen_iterator.data;
+ 
+-    m_eventSource = wl_event_loop_add_fd(g_pCompositor->m_wlEventLoop, g_pXWayland->m_server->m_xwmFDs[0].get(), WL_EVENT_READABLE, ::onX11Event, nullptr);
++    m_eventSource = wl_event_loop_add_fd(g_pCompositor->m_wlEventLoop, xcb_get_file_descriptor(getConnection()), WL_EVENT_READABLE, ::onX11Event, nullptr);
+ 
+     gatherResources();
+     getVisual();
+diff --git a/src/xwayland/XWM.hpp b/src/xwayland/XWM.hpp
+index 83c9185..8c5837e 100644
+--- a/src/xwayland/XWM.hpp
++++ b/src/xwayland/XWM.hpp
+@@ -119,6 +119,9 @@ class CXWM {
+     SP<CX11DataDevice> getDataDevice();
+     SP<IDataOffer>     createX11DataOffer(SP<CWLSurfaceResource> surf, SP<IDataSource> source);
+     void               updateWorkArea(int x, int y, int w, int h);
++    bool               isReady() const {
++        return m_screen != nullptr;
++    }
+ 
+   private:
+     void                 setCursor(unsigned char* pixData, uint32_t stride, const Vector2D& size, const Vector2D& hotspot);
+@@ -199,7 +202,7 @@ class CXWM {
+     xcb_colormap_t                            m_colormap;
+     uint32_t                                  m_cursorXID = 0;
+ 
+-    xcb_render_pictformat_t                   m_renderFormatID;
++    xcb_render_pictformat_t                   m_renderFormatID = 0;
+ 
+     std::vector<WP<CXWaylandSurfaceResource>> m_shellResources;
+     std::vector<SP<CXWaylandSurface>>         m_surfaces;
 diff --git a/src/xwayland/XWayland.cpp b/src/xwayland/XWayland.cpp
 index b62ae7f..5fa3a88 100644
 --- a/src/xwayland/XWayland.cpp

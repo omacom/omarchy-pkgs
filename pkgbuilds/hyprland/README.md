@@ -20,7 +20,7 @@ Automatic upstream version bumps are held (`sync: false`) because `omarchy-hyprl
 
 ## Lazy XWayland
 
-`hypr-xwayland-lazy.patch` adds `xwayland:lazy` (false by default): Hyprland still opens the X11 listening sockets and exports `DISPLAY`, but watches those sockets with `wl_event_loop_add_fd` instead of starting `Xwayland` eagerly on the idle loop. On the first incoming X11 connection, Hyprland removes the watchers, starts `Xwayland`, syncs the unified X11 workarea once XWM comes up, and emits `xwayland.ready` (with the display name) so input methods like `fcitx5` can attach on demand without waking XWayland at login. Not yet upstream.
+`hypr-xwayland-lazy.patch` adds `xwayland:lazy` (false by default, startup-only): Hyprland still opens the X11 listening sockets and exports `DISPLAY`, but watches those sockets with `wl_event_loop_add_fd` instead of starting `Xwayland` eagerly on the idle loop. On the first incoming X11 connection, Hyprland removes the watchers, starts `Xwayland` (closing the child-side socketpair fds in the parent so crash recovery sees `WL_EVENT_HANGUP` and tearing down the listening sockets if startup fails), syncs the unified X11 workarea once XWM comes up, and emits `xwayland.ready` (with the display name) so input methods like `fcitx5` can attach on demand without waking XWayland at login. Not yet upstream.
 
 ## x86_64
 
