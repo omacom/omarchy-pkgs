@@ -347,5 +347,41 @@ class SyncRebuildsTest(unittest.TestCase):
         self.assertEqual(subprocess.run([str(SCRIPT), "--bogus"], capture_output=True, text=True, timeout=30, check=False).returncode, 1)
 
 
+
+    def test_rebuild_in_pr_skipped_by_default_and_bumped_with_in_pr(self) -> None:
+        root = self.make_root("in-pr-mode")
+        self.add_pkg(root, "linux-omarchy-aarch64", "19", {"source": "local"}, pkgver="7.3.8", arches="aarch64",
+                     extra="pkgbase=linux-omarchy-aarch64\npkgname=(linux-omarchy linux-omarchy-headers)\n")
+        self.add_pkg(root, "linux-omarchy-dtbs", "176",
+                     {"source": "local", "rebuild_on": ["linux-omarchy-aarch64"], "rebuild_in_pr": True, "rebuilt_against": {"aarch64": {"linux-omarchy-aarch64": "7.3.8-18"}}},
+                     pkgver="7.3", arches="aarch64")
+        self.add_pkg(root, "linux-omarchy-efi-signed", "24",
+                     {"source": "local", "rebuild_on": ["linux-omarchy-aarch64", "linux-omarchy-dtbs"], "rebuild_in_pr": True,
+                      "rebuilt_against": {"aarch64": {"linux-omarchy-aarch64": "7.3.8-18", "linux-omarchy-dtbs": "7.3-176"}}},
+                     pkgver="7.3", arches="aarch64")
+        self.stub_pacman(root, {})
+        self.stub_curl(root, channels={
+            ("edge", "aarch64"): {"linux-omarchy-aarch64": "7.3.8-19", "linux-omarchy-dtbs": "7.3-176", "linux-omarchy-efi-signed": "7.3-24"},
+            ("stable", "aarch64"): {"linux-omarchy-aarch64": "7.3.8-18", "linux-omarchy-dtbs": "7.3-175", "linux-omarchy-efi-signed": "7.3-23"},
+        })
+        self.assertEqual(self.run_sync(root, arches="aarch64").returncode, 0)
+        self.assertEqual((self.pkgrel_of(root / "pkgbuilds/linux-omarchy-dtbs"), self.pkgrel_of(root / "pkgbuilds/linux-omarchy-efi-signed")), ("176", "24"))
+        r_exp = self.run_sync(root, "linux-omarchy-efi-signed", arches="aarch64")
+        self.assertNotEqual(r_exp.returncode, 0)
+        self.assertIn("--in-pr", r_exp.stdout + r_exp.stderr)
+
+        curl_stub = root / "bin/curl"
+        curl_stub.write_text("#!/bin/sh\nexit 99\n", encoding="utf-8")
+        curl_stub.chmod(0o755)
+        r_inpr = self.run_sync(root, "--in-pr", arches="aarch64")
+        self.assertEqual(r_inpr.returncode, 0, r_inpr.stdout + r_inpr.stderr)
+        self.assertEqual((self.pkgrel_of(root / "pkgbuilds/linux-omarchy-dtbs"), self.pkgrel_of(root / "pkgbuilds/linux-omarchy-efi-signed")), ("177", "25"))
+        self.assertEqual(self.meta_of(root / "pkgbuilds/linux-omarchy-efi-signed")["rebuilt_against"],
+                         {"aarch64": {"linux-omarchy-aarch64": "7.3.8-19", "linux-omarchy-dtbs": "7.3-177"}})
+        r_noop = self.run_sync(root, "--in-pr", "linux-omarchy-dtbs", "linux-omarchy-dtbs", arches="aarch64")
+        self.assertEqual(r_noop.returncode, 0, r_noop.stdout + r_noop.stderr)
+        self.assertEqual((self.pkgrel_of(root / "pkgbuilds/linux-omarchy-dtbs"), self.pkgrel_of(root / "pkgbuilds/linux-omarchy-efi-signed")), ("177", "25"))
+
+
 if __name__ == "__main__":
     unittest.main()

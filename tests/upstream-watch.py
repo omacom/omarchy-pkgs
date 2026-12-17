@@ -225,6 +225,7 @@ b2sums=('old' 'local-b2')
         git = ['git', '-C', str(repo), '-c', 'user.name=Test', '-c', 'user.email=test@example.test']
         old = {**os.environ, 'GIT_COMMITTER_DATE': '2020-01-01T00:00:00+00:00', 'GIT_AUTHOR_DATE': '2020-01-01T00:00:00+00:00'}
         subprocess.run(['git', 'init', '-q', '-b', 'main', str(repo)], check=True)
+        subprocess.run(['git', '-C', str(repo), 'config', 'uploadpack.allowFilter', 'true'], check=True)
         shas = []
         def commit(index, env):
             (repo / 'source').write_text(f'revision {index}')

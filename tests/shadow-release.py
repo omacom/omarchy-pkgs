@@ -472,7 +472,10 @@ class ShadowReleaseTests(unittest.TestCase):
                     "GH_TOKEN": "tok", "GITHUB_OUTPUT": str(gh_out),
                     "ACTIONS_ID_TOKEN_REQUEST_URL": f"{base}/oidc", "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "rtok",
                 })
-                self.assertEqual(MOD.main(["sign", "--signer-url", f"{base}/signer/v1/release", "--request", str(prep_dir / "request.json"), "--database-artifact-id", "12", "--out", str(rel_dir)]), 0)
+                sign_out = io.StringIO()
+                with contextlib.redirect_stdout(sign_out):
+                    self.assertEqual(MOD.main(["sign", "--signer-url", f"{base}/signer/v1/release", "--request", str(prep_dir / "request.json"), "--database-artifact-id", "12", "--out", str(rel_dir)]), 0)
+                self.assertIn("::notice::shadow sign edge/x86_64 superseded", sign_out.getvalue())
                 self.assertIn("signed_x86_64=false", gh_out.read_text())
 
                 mode["sign"] = "200"
@@ -493,7 +496,10 @@ class ShadowReleaseTests(unittest.TestCase):
                 self.assertEqual(events["uploaded"], {sha256_bytes(pkg_live), sha256_bytes(pkg_art), sha256_bytes(sig_bytes), sha256_bytes(epoch_sig_bytes)})
 
                 mode["publish"] = "stale"
-                self.assertEqual(MOD.main(deliver_args), 0)
+                stale_out = io.StringIO()
+                with contextlib.redirect_stdout(stale_out):
+                    self.assertEqual(MOD.main(deliver_args), 0)
+                self.assertIn("::notice::shadow publish edge/x86_64 stale", stale_out.getvalue())
                 mode["publish"] = "conflict"
                 with self.assertRaisesRegex(RuntimeError, r'publish HTTP 409: \{"error":"object conflict"\}'):
                     MOD.main(deliver_args)
@@ -829,9 +835,11 @@ class ShadowReleaseTests(unittest.TestCase):
                     redir_calls += 1
                     raise urllib.error.URLError(TimeoutError("timed out"))
 
-                with mock.patch.object(MOD._NO_REDIRECT, "open", side_effect=timeout_open):
+                retry_err = io.StringIO()
+                with mock.patch.object(MOD._NO_REDIRECT, "open", side_effect=timeout_open), contextlib.redirect_stderr(retry_err):
                     with self.assertRaises(urllib.error.URLError):
                         MOD.find_index_artifact("omacom/omarchy-pkgs", "tok", 10, "a" * 40, "bar", "x86_64", "t1")
+                self.assertIn("retrying URLError:", retry_err.getvalue())
                 self.assertEqual(redir_calls, MOD.HTTP_MAX_ATTEMPTS)
                 self.assertEqual(sleep_mock.call_count, MOD.HTTP_MAX_ATTEMPTS - 1)
 
@@ -849,9 +857,11 @@ class ShadowReleaseTests(unittest.TestCase):
                 (rel_dir / "sources.json").write_text(json.dumps({"art-1-1-x86_64.pkg.tar.zst": 910}))
                 (rel_dir / "signatures.json").write_text("{}")
                 (rel_dir / "envelope.json").write_text("{}")
-                with mock.patch.object(MOD._NO_REDIRECT, "open", side_effect=timeout_open):
+                retry_err = io.StringIO()
+                with mock.patch.object(MOD._NO_REDIRECT, "open", side_effect=timeout_open), contextlib.redirect_stderr(retry_err):
                     with self.assertRaises(urllib.error.URLError):
                         MOD.main(["deliver", "--intake-url", f"{base}/intake", "--publish-url", f"{base}/publish", "--live-url", f"{base}/live", "--repo", "omacom/omarchy-pkgs", "--release-dir", str(rel_dir), "--db-dir", str(db_dir)])
+                self.assertIn("retrying URLError:", retry_err.getvalue())
                 self.assertEqual(redir_calls, MOD.HTTP_MAX_ATTEMPTS)
                 self.assertEqual(sleep_mock.call_count, MOD.HTTP_MAX_ATTEMPTS - 1)
 
@@ -1200,4 +1210,4 @@ class ShadowReleaseTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    unittest.main(buffer=True)
