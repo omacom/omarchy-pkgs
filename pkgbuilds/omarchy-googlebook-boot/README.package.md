@@ -52,7 +52,7 @@ omarchy-googlebook-boot boards
 
 `build OUTDIR` uses the installed system; `pack` accepts explicit files on any architecture. Output directories must be new so stale images and pre-existing output symlinks cannot be reused. Use ordinary unprivileged commands for offline packing. Installed files are interpreted as root-trusted inputs, never sourced as shell command-line configuration.
 
-The command line reads `KERNEL_CMDLINE[default]` assignments from `/usr/share/limine-entry-tool.d/*.conf`, `/etc/limine-entry-tool.conf`, `/etc/limine-entry-tool.d/*.conf`, then `/etc/default/limine`. It adds `clk_ignore_unused`, `pd_ignore_unused`, `mem_sleep_default=s2idle` and `console=tty0` unless already configured. It must fit in 2047 bytes. Installed-system builds require `root=`; explicit packing permits installer command lines without it.
+The command line reads `KERNEL_CMDLINE[default]` assignments from `/usr/share/limine-entry-tool.d/*.conf`, `/etc/limine-entry-tool.conf`, `/etc/limine-entry-tool.d/*.conf`, then `/etc/default/limine`. It adds `clk_ignore_unused`, `pd_ignore_unused`, `mem_sleep_default=s2idle`, `iommu.passthrough=0` and `console=tty0` unless already configured. It must fit in 2047 bytes. Installed-system builds require `root=`; explicit packing permits installer command lines without it.
 
 ## Lifecycle and reset
 
