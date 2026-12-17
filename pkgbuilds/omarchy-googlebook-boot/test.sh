@@ -267,7 +267,7 @@ check "package excludes both conflicting UKI hook providers" bash -c '
   done' _ "${GB_TEST_RECIPE:-$HERE/PKGBUILD}"
 
 config_compat_state() {
-  local compat=$1
+  local conf=$1 compat=$2
   printf '%b' "$compat" >"$SCRATCH/config-compatible"
   bash -c '
     MODULES=(); FILES=(); unset OMARCHY_GOOGLEBOOK_BOARD
@@ -275,10 +275,12 @@ config_compat_state() {
     grep() { local args=("$@"); args[${#args[@]}-1]=$compat_file; command grep "${args[@]}"; }
     source "$1"
     if ((${#MODULES[@]})); then echo enabled; else echo disabled; fi
-  ' _ "$HERE/90-omarchy-googlebook.conf" "$SCRATCH/config-compatible"
+  ' _ "$conf" "$SCRATCH/config-compatible"
 }
-check "drop-in recognizes the exact Mica compatible token" output_is enabled config_compat_state 'google,mica-sku1\0google,mica\0qcom,x1e80100\0'
-check "drop-in refuses Mica substring-only compatible tokens" output_is disabled config_compat_state 'google,mica-sku1\0qcom,x1e80100\0'
+check "drop-in recognizes the exact Mica compatible token" output_is enabled config_compat_state "$HERE/90-omarchy-googlebook.conf" 'google,mica-sku1\0google,mica\0qcom,x1e80100\0'
+check "drop-in refuses Mica substring-only compatible tokens" output_is disabled config_compat_state "$HERE/90-omarchy-googlebook.conf" 'google,mica-sku1\0qcom,x1e80100\0'
+check "mandatory display drop-in recognizes the exact Mica compatible token" output_is enabled config_compat_state "$HERE/91-omarchy-googlebook-mica-display.conf" 'google,mica-sku1\0google,mica\0qcom,x1e80100\0'
+check "mandatory display drop-in refuses Mica substring-only compatible tokens" output_is disabled config_compat_state "$HERE/91-omarchy-googlebook-mica-display.conf" 'google,mica-sku1\0qcom,x1e80100\0'
 
 # Package database selection is independent of the initramfs/image utilities.
 SELECT_ROOT=$SCRATCH/select-root
@@ -308,12 +310,42 @@ mkdir -p "$HOOK_SRC"
 # booted or written; the integration section below tests the real build products.
 touch "$HOOK_SRC/empty-overlay.dtbo" "$HOOK_SRC/empty-ramdisk.cpio.gz"
 cp "$HERE/bootconfig" "$HOOK_SRC/"
-(cd "$HOOK_SRC"; cp "$HERE/"{omarchy-googlebook-boot,omarchy-googlebook-boot.initcpio-post,95-omarchy-googlebook-boot.hook,90-omarchy-googlebook.conf,README.package.md} .
+(cd "$HOOK_SRC"; cp "$HERE/"{omarchy-googlebook-boot,omarchy-googlebook-boot.initcpio-post,95-omarchy-googlebook-boot.hook,90-omarchy-googlebook.conf,91-omarchy-googlebook-mica-display.conf,README.package.md} .
   # shellcheck disable=SC2034 # package() reads pkgdir from PKGBUILD
   pkgdir=$PKGDIR
   # shellcheck disable=SC1090,SC1091 # package recipe is exercised, not sourced by lint
   source "${GB_TEST_RECIPE:-$HERE/PKGBUILD}"
   package)
+check "mandatory Mica display drop-in is packaged outside backup=()" bash -c '
+  source "$1"
+  [[ -f "$2/etc/mkinitcpio.conf.d/91-omarchy-googlebook-mica-display.conf" ]] || exit 1
+  [[ " ${backup[*]} " == *" etc/mkinitcpio.conf.d/90-omarchy-googlebook.conf "* ]] || exit 1
+  [[ " ${backup[*]} " != *" etc/mkinitcpio.conf.d/91-omarchy-googlebook-mica-display.conf "* ]] || exit 1
+' _ "${GB_TEST_RECIPE:-$HERE/PKGBUILD}" "$PKGDIR"
+check "normal Mica config includes base and mandatory DP/QRTR modules" bash -c '
+  MODULES=(); FILES=(); OMARCHY_GOOGLEBOOK_BOARD=google,mica
+  for conf in "$1"/etc/mkinitcpio.conf.d/*.conf; do source "$conf"; done
+  for mod in pinctrl-x1e80100? msm? qrtr? phy-qcom-qmp-combo? aux-bridge? aux-hpd-bridge? ps883x? typec? typec_ucsi? pmic_glink? pmic_glink_altmode? ucsi_glink?; do
+    [[ " ${MODULES[*]} " == *" $mod "* ]] || exit 1
+  done
+' _ "$PKGDIR"
+check "edited 1-4 backup config still receives mandatory DP/QRTR modules" bash -c '
+  sim=$2/edited-upgrade
+  mkdir -p "$sim/etc/mkinitcpio.conf.d"
+  cp "$1"/etc/mkinitcpio.conf.d/*.conf "$sim/etc/mkinitcpio.conf.d/"
+  # Simulate a locally edited 1-4 90-omarchy-googlebook.conf kept by pacman.
+  cat >"$sim/etc/mkinitcpio.conf.d/90-omarchy-googlebook.conf" <<"EOF"
+# local user edit on 1-4
+if [[ ${OMARCHY_GOOGLEBOOK_BOARD:-} == google,mica ]] || grep -zqxF "google,mica" /proc/device-tree/compatible; then
+  MODULES+=(pinctrl-x1e80100? qnoc-x1e80100? spmi-pmic-arb? msm? local_custom)
+fi
+EOF
+  MODULES=(); FILES=(); OMARCHY_GOOGLEBOOK_BOARD=google,mica
+  for conf in "$sim"/etc/mkinitcpio.conf.d/*.conf; do source "$conf"; done
+  for mod in local_custom msm? qrtr? phy-qcom-qmp-combo? aux-bridge? aux-hpd-bridge? ps883x? typec? typec_ucsi? pmic_glink? pmic_glink_altmode? ucsi_glink?; do
+    [[ " ${MODULES[*]} " == *" $mod "* ]] || exit 1
+  done
+' _ "$PKGDIR" "$SCRATCH"
 check "mkinitcpio post hook ignores non-default images" succeeds bash "$PKGDIR/usr/lib/initcpio/post/omarchy-googlebook-boot" kernel /boot/other.img
 # Replace the absolute command ONLY in the staged hook to record dispatch.
 sed "s|/usr/bin/omarchy-googlebook-boot|$SCRATCH/hook-target|" "$PKGDIR/usr/lib/initcpio/post/omarchy-googlebook-boot" >"$SCRATCH/post"
