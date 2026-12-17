@@ -270,3 +270,4 @@ module.exports.vouchedStatus = vouchedStatus;
 module.exports.authorStatus = authorStatus;
 module.exports.prNumber = prNumber;
 module.exports.planArms = planArms;
+module.exports.EFI_PACKAGES = EFI_PACKAGES;

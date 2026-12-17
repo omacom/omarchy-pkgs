@@ -1,5 +1,5 @@
 const assert = require('node:assert/strict');
-const { readdirSync, readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync } = require('node:fs');
+const { readdirSync, readFileSync, symlinkSync, writeFileSync, mkdirSync, mkdtempSync, rmSync } = require('node:fs');
 const { join } = require('node:path');
 const { tmpdir } = require('node:os');
 const { test } = require('node:test');
@@ -1083,7 +1083,7 @@ test('package PRs split per package and keep branch siblings and lockstep groups
     const patch = join(dir, 'pins.patch');
     const groups = JSON.parse(execFileSync(groupsScript, ['auto/track-branches', patch], { cwd: dir, encoding: 'utf8' }));
     assert.deepEqual(groups, [
-      { branch: 'auto/track-branches-linux-omarchy-linux-omarchy-dtbs-linux-omarchy-e-a2da5f5d9a', packages: 'linux-omarchy linux-omarchy-dtbs linux-omarchy-efi-signed nvidia-utils' },
+      { branch: 'auto/track-branches-linux-omarchy-linux-omarchy-dtbs-linux-omarchy-e-a2da5f5d9a', packages: 'linux-omarchy linux-omarchy-dtbs linux-omarchy-efi-signed nvidia-utils', review: true },
       { branch: 'auto/track-branches-omarchy-dev-omarchy-settings-dev', packages: 'omarchy-dev omarchy-settings-dev' },
       { branch: 'auto/track-branches-omasnap-git', packages: 'omasnap-git' },
       { branch: 'auto/track-branches-speakersafetyd', packages: 'speakersafetyd', review: true },
@@ -1112,12 +1112,48 @@ test('package PRs split per package and keep branch siblings and lockstep groups
       const g2 = JSON.parse(execFileSync(groupsScript, ['auto/track-branches', join(dir2, 'p2.patch')], { cwd: dir2, encoding: 'utf8' }));
       assert.equal(g2.length, 1);
       assert.equal(g2[0].packages, 'linux-omarchy-dtbs linux-omarchy-efi-signed systemd-stub-omarchy');
+      assert.equal(g2[0].review, true);
     } finally {
       rmSync(dir2, { recursive: true, force: true });
     }
     assert.match(readFileSync(patch, 'utf8'), /pkgbuilds\/zed\/PKGBUILD/);
     git('checkout', '-q', '--', 'pkgbuilds');
     assert.deepEqual(JSON.parse(execFileSync(groupsScript, ['auto/sync-upstream', patch], { cwd: dir, encoding: 'utf8' })), []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('every EFI_PACKAGES recipe is grouped with review: true so planArms skips it', async () => {
+  const { EFI_PACKAGES } = require('../.github/scripts/auto-merge-pr.cjs');
+  assert.ok(EFI_PACKAGES instanceof Set && EFI_PACKAGES.size > 0);
+  const dir = mkdtempSync(join(tmpdir(), 'package-pr-groups-efi-'));
+  try {
+    const git = (...args) => execFileSync('git', ['-C', dir, '-c', 'user.name=T', '-c', 'user.email=t@t', ...args]);
+    git('init', '-q');
+    for (const name of EFI_PACKAGES) {
+      const pkg = join(dir, 'pkgbuilds', name);
+      mkdirSync(join(pkg, '.omarchy'), { recursive: true });
+      writeFileSync(join(pkg, 'PKGBUILD'), `pkgname=${name}\npkgver=1\npkgrel=1\n`);
+      writeFileSync(join(pkg, '.omarchy/package.json'), JSON.stringify({ source: 'local' }));
+    }
+    git('add', '.');
+    git('commit', '-qm', 'base');
+    for (const name of EFI_PACKAGES) {
+      writeFileSync(join(dir, 'pkgbuilds', name, 'PKGBUILD'), `pkgname=${name}\npkgver=1\npkgrel=2\n`);
+    }
+    // Invoke via bare relative path (.github/scripts/package-pr-groups.sh),
+    // matching sync-upstream.yml and sync-rebuilds.yml.
+    mkdirSync(join(dir, '.github'), { recursive: true });
+    symlinkSync(join(__dirname, '../.github/scripts'), join(dir, '.github/scripts'));
+    const groups = JSON.parse(execFileSync('.github/scripts/package-pr-groups.sh', ['auto/sync-rebuilds', join(dir, 'pins.patch')], { cwd: dir, encoding: 'utf8' }));
+    assert.equal(groups.length, EFI_PACKAGES.size);
+    for (const group of groups) {
+      assert.equal(group.review, true, `${group.packages} must carry review: true`);
+    }
+    const github = { rest: { repos: { get: async () => ({ data: { default_branch: 'master' } }) } } };
+    const plan = await planArms({ github, context: { repo: { owner: 'omacom', repo: 'omarchy-pkgs' } }, core: { info() {} }, groups });
+    assert.deepEqual(plan, []);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
