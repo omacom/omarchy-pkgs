@@ -117,6 +117,11 @@ def _write_pkg(repo: Path, name: str, pkgbuild: str, meta: dict) -> None:
 
 class InPrRebuildsTests(unittest.TestCase):
     def test_real_repo_in_pr_rebuilds(self) -> None:
+        dtbs_meta = json.loads((ROOT / "pkgbuilds/linux-omarchy-dtbs/.omarchy/package.json").read_text(encoding="utf-8"))
+        efi_meta = json.loads((ROOT / "pkgbuilds/linux-omarchy-efi-signed/.omarchy/package.json").read_text(encoding="utf-8"))
+        self.assertIs(dtbs_meta.get("rebuild_in_pr"), True)
+        self.assertIs(efi_meta.get("rebuild_in_pr"), True)
+        self.assertNotIn("review", efi_meta)
         errors = check_in_pr_rebuilds(ROOT, base_rev=os.environ.get("BASE", ""))
         self.assertEqual(errors, [], "\n".join(errors))
 

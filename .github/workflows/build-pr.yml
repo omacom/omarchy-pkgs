@@ -211,19 +211,30 @@ jobs:
           # build) is not built again. The simulate job still re-simulates every
           # reused package against the current live channel. workflow_dispatch
           # is an explicit request and always builds.
-          reused_entries=()
+          reused_json='{}'
+          declare -A label_by_key=()
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             head="$PR_HEAD_SHA"
-            kept=(); reused=()
+            meta_files=()
+            shopt -s nullglob
+            meta_files=(pkgbuilds/*/.omarchy/package.json)
+            shopt -u nullglob
+            strict_in_pr=" "
+            if (( ${#meta_files[@]} )); then
+              strict_in_pr=" $(jq -rs '[.[] | select(.rebuild_in_pr == true) | (.rebuild_on // [])[]] | unique | join(" ")' "${meta_files[@]}") "
+            fi
             while read -r entry; do
               package=$(jq -r .package <<<"$entry"); arch=$(jq -r .arch <<<"$entry")
               label="$package-$arch-$(git rev-parse "$head:pkgbuilds/$package")"
-              is_efi=0
-              if [[ ( "$package" == "linux-omarchy" && "$arch" == "x86_64" ) || ( "$package" == "linux-omarchy-efi-signed" && "$arch" == "aarch64" ) || "$package" == "systemd-boot-omarchy-signed" || "$package" == "fwupd-efi-omarchy-signed" ]]; then
-                is_efi=1
+              label_by_key["$package:$arch"]="$label"
+              strict_reuse=0
+              if [[ ( "$package" == "linux-omarchy" && "$arch" == "x86_64" ) || ( "$package" == "linux-omarchy-efi-signed" && "$arch" == "aarch64" ) || "$package" == "systemd-boot-omarchy-signed" || "$package" == "fwupd-efi-omarchy-signed" ]] \
+                || jq -e '.rebuild_in_pr == true' "pkgbuilds/$package/.omarchy/package.json" >/dev/null 2>&1 \
+                || [[ "$strict_in_pr" == *" $package "* ]]; then
+                strict_reuse=1
               fi
               download_url=""
-              if (( is_efi )); then
+              if (( strict_reuse )); then
                 idx_name="index-$label.json"
                 while IFS=$'\t' read -r cand_run cand_url; do
                   [[ -n "$cand_run" && -n "$cand_url" ]] || continue
@@ -246,20 +257,20 @@ jobs:
                   | jq -r '[.artifacts[] | select(.expired|not)] | sort_by(.created_at) | last | select(. != null) | .archive_download_url // empty' || true)
               fi
               if [[ -n "$download_url" ]]; then
-                reused+=("$label")
-                reused_entries+=("$(jq -c --arg u "$download_url" '. + {download_url: $u}' <<<"$entry")")
-              else
-                kept+=("$entry")
+                reused_json=$(jq -cn --argjson m "$reused_json" --arg k "$package:$arch" --arg u "$download_url" '$m + {($k): $u}')
               fi
             done < <(jq -c '.include[]' <<<"$matrix")
-            matrix=$(printf '%s\n' "${kept[@]}" | jq -sc '{include: .}')
-            if (( ${#reused[@]} )); then
-              printf '==> already built, reusing the artifact: %s\n' "${reused[@]}"
-              { echo "Reused existing build artifacts (${#reused[@]}):"; printf -- '- %s\n' "${reused[@]}"; } >> "$GITHUB_STEP_SUMMARY"
-            fi
           fi
-          sim_entries=("${reused_entries[@]}" "${kept[@]}")
-          sim_matrix=$(printf '%s\n' "${sim_entries[@]}" | jq -sc '{include: .}')
+          grouped=$(python3 helpers/pr-build-groups.py plan --pkgbuilds pkgbuilds --matrix-json "$matrix" --reused-json "$reused_json")
+          matrix=$(jq -c '.build_matrix' <<<"$grouped")
+          sim_matrix=$(jq -c '.sim_matrix' <<<"$grouped")
+          mapfile -t reused_keys < <(jq -r '.reused[]' <<<"$grouped")
+          if (( ${#reused_keys[@]} )); then
+            reused=()
+            for k in "${reused_keys[@]}"; do reused+=("${label_by_key[$k]:-$k}"); done
+            printf '==> already built, reusing the artifact: %s\n' "${reused[@]}"
+            { echo "Reused existing build artifacts (${#reused[@]}):"; printf -- '- %s\n' "${reused[@]}"; } >> "$GITHUB_STEP_SUMMARY"
+          fi
           {
             echo "matrix=$matrix"
             echo "planned=$(jq '.include | length' <<<"$matrix")"
@@ -338,26 +349,32 @@ jobs:
         env:
           CONTAINER_ENGINE: docker
           PACKAGE: ${{ matrix.package }}
+          MATRIX_PACKAGES: ${{ matrix.packages || '' }}
           TARGET_ARCH: ${{ matrix.arch }}
           MATRIX_BUILDER_ARCH: ${{ matrix.builder_arch || matrix.arch }}
+          OMARCHY_BUILD_RESULT_DIR: ${{ runner.temp }}/build-result
         run: |
           set -euo pipefail
-          plan=$(bin/build --dry-run --mirror edge --arch "$TARGET_ARCH" --package "$PACKAGE" 2>&1 | grep -E '^==> Plan complete' || true)
+          rm -rf "$OMARCHY_BUILD_RESULT_DIR"
+          read -ra pkgs <<<"${MATRIX_PACKAGES:-$PACKAGE}"
+          plan=$(bin/build --dry-run --mirror edge --arch "$TARGET_ARCH" --package "${pkgs[@]}" 2>&1 | grep -E '^==> Plan complete' || true)
           if [[ -n "$plan" && -z "$(sed -E 's/.*would build: *//' <<<"$plan" | tr -d '[:space:]')" ]]; then
-            echo "==> $PACKAGE ($TARGET_ARCH): edge already holds this version, nothing to build"
+            echo "==> ${pkgs[*]} ($TARGET_ARCH): edge already holds this version, nothing to build"
             echo "built=false" >> "$GITHUB_OUTPUT"
             # Arch bumps pkgrel only when the built package changes, which is
             # the reviewer's call. When the recipe itself changed (comments and
             # blank lines aside), flag it on the PKGBUILD without failing: the
             # change ships only once pkgver or pkgrel moves. HEAD is the base
             # branch; the PR's package directories are overlaid on it.
-            recipe="pkgbuilds/$PACKAGE/PKGBUILD"
             recipe_lines() { grep -vE '^[[:space:]]*(#|$)' || true; }
-            if ! cmp -s <(git show "HEAD:$recipe" 2>/dev/null | recipe_lines) <(recipe_lines < "$recipe"); then
-              note="PKGBUILD changed, but edge already holds this version of $PACKAGE, so the change will not ship until pkgver or pkgrel changes. Bump pkgrel if it affects the built package."
-              echo "::warning file=$recipe,title=Change will not ship::$note"
-              echo "$note" >> "$GITHUB_STEP_SUMMARY"
-            fi
+            for pkg in "${pkgs[@]}"; do
+              recipe="pkgbuilds/$pkg/PKGBUILD"
+              if ! cmp -s <(git show "HEAD:$recipe" 2>/dev/null | recipe_lines) <(recipe_lines < "$recipe"); then
+                note="PKGBUILD changed, but edge already holds this version of $pkg, so the change will not ship until pkgver or pkgrel changes. Bump pkgrel if it affects the built package."
+                echo "::warning file=$recipe,title=Change will not ship::$note"
+                echo "$note" >> "$GITHUB_STEP_SUMMARY"
+              fi
+            done
             exit 0
           fi
           # builder-images.yml publishes the tested image for exactly these
@@ -373,7 +390,7 @@ jobs:
           else
             echo "==> Builder image: none published for this key, building it"
           fi
-          bin/build --mirror edge --arch "$TARGET_ARCH" --package "$PACKAGE"
+          bin/build --mirror edge --arch "$TARGET_ARCH" --package "${pkgs[@]}"
           echo "built=true" >> "$GITHUB_OUTPUT"
       # The fast ring publishes this edge build to rc and stable on merge,
       # ahead of the Arch snapshot it was built against. Install it on each of
@@ -384,6 +401,7 @@ jobs:
         env:
           CONTAINER_ENGINE: docker
           PACKAGE: ${{ matrix.package }}
+          MATRIX_PACKAGES: ${{ matrix.packages || '' }}
           TARGET_ARCH: ${{ matrix.arch }}
           MATRIX_BUILDER_ARCH: ${{ matrix.builder_arch || matrix.arch }}
           CHANNELS: ${{ matrix.channels }}
@@ -401,7 +419,13 @@ jobs:
           fi
           mapfile -t files < <(package_files "build-output/edge/$TARGET_ARCH")
           compiled=()
-          grep -qE '^[[:space:]]*(function[[:space:]]+)?build[[:space:]]*(\([[:space:]]*\))?[[:space:]]*(\{|$)' "pkgbuilds/$PACKAGE/PKGBUILD" && compiled=(--compiled)
+          read -ra pkgs <<<"${MATRIX_PACKAGES:-$PACKAGE}"
+          for pkg in "${pkgs[@]}"; do
+            if grep -qE '^[[:space:]]*(function[[:space:]]+)?build[[:space:]]*(\([[:space:]]*\))?[[:space:]]*(\{|$)' "pkgbuilds/$pkg/PKGBUILD"; then
+              compiled=(--compiled)
+              break
+            fi
+          done
           bin/check-fast-ring --arch "$TARGET_ARCH" --channels "$CHANNELS" "${compiled[@]}" "${files[@]}"
       # makepkg's check() leaves meson's per-test output in the build tree,
       # never on stdout, so a failing test shows only a summary line in this
@@ -421,48 +445,103 @@ jobs:
       # The package file inside keeps makepkg's standard name untouched.
       # The artifact label uses the PR head's tree for this package: that is
       # the tree that merges, and what publish looks up.
-      - name: Tree hash
-        id: tree
+      # Split build-output into one directory and packages.tar per built
+      # recipe (from bin/build's per-package manifests) so single-package and
+      # coupled rebuild_in_pr chain builds emit identical per-package artifacts
+      # and build indexes. Each package's unzipped files and index upload before
+      # its packages.tar: a rerun takes packages.tar as proof the build is
+      # done, and EFI signing reads the build index directly.
+      - name: Stage per-package artifacts
+        if: steps.build.outputs.built == 'true'
+        id: stage
         env:
           TREE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           PACKAGE: ${{ matrix.package }}
-        run: echo "hash=$(git rev-parse "$TREE_SHA:pkgbuilds/$PACKAGE")" >> "$GITHUB_OUTPUT"
-      # The upload action rejects a path containing ':', which is how makepkg
-      # names a package with an epoch. The files ride inside packages.tar
-      # (helpers/artifact-helpers.sh); publish.yml unpacks it. Only a
-      # successful build uploads: the artifact's existence is what lets the
-      # planner above and publish.yml skip rebuilding this exact tree.
-      - name: Pack artifact
-        if: steps.build.outputs.built == 'true'
-        id: pack
-        env:
+          MATRIX_PACKAGES: ${{ matrix.packages || '' }}
           TARGET_ARCH: ${{ matrix.arch }}
         run: |
-          source helpers/artifact-helpers.sh
-          pack_packages "build-output/edge/$TARGET_ARCH" packages.tar
-          tar -tvf packages.tar
-      # Each package as an artifact of its own, with an index beside them
-      # (.github/actions/upload-packages). They go before packages.tar: a
-      # rerun takes that archive as proof the build is done, so it comes
-      # only once these are all uploaded. EFI signing reads the build index
-      # artifact directly, so a failed upload fails the PR build.
-      - name: Upload each package
-        if: steps.build.outputs.built == 'true'
+          set -euo pipefail
+          python3 helpers/pr-build-groups.py stage \
+            --repo "$PWD" \
+            --packages "${MATRIX_PACKAGES:-$PACKAGE}" \
+            --arch "$TARGET_ARCH" \
+            --tree-sha "$TREE_SHA" \
+            --output-dir "build-output/edge/$TARGET_ARCH" \
+            --result-dir "$RUNNER_TEMP/build-result" \
+            --stage-dir "$RUNNER_TEMP/pr-stage" \
+            --github-output "$GITHUB_OUTPUT"
+      - name: Upload each package (slot 1)
+        if: steps.build.outputs.built == 'true' && steps.stage.outputs.p1_dir != ''
         # ./ runs the checked-out base branch's copy, never a PR's.
         uses: ./.github/actions/upload-packages
         with:
-          dir: ${{ matrix.package }}
+          dir: ${{ steps.stage.outputs.p1_dir }}
           arch: ${{ matrix.arch }}
-          tree: ${{ steps.tree.outputs.hash }}
-          path: build-output/edge/${{ matrix.arch }}
-      - name: Upload artifact
-        if: steps.build.outputs.built == 'true'
+          tree: ${{ steps.stage.outputs.p1_tree }}
+          path: ${{ steps.stage.outputs.p1_path }}
+      - name: Upload artifact (slot 1)
+        if: steps.build.outputs.built == 'true' && steps.stage.outputs.p1_dir != ''
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: ${{ matrix.package }}-${{ matrix.arch }}-${{ steps.tree.outputs.hash }}
-          path: packages.tar
+          name: ${{ steps.stage.outputs.p1_label }}
+          path: ${{ steps.stage.outputs.p1_tar }}
           if-no-files-found: error
           retention-days: 7
+          overwrite: true
+      - name: Upload each package (slot 2)
+        if: steps.build.outputs.built == 'true' && steps.stage.outputs.p2_dir != ''
+        # ./ runs the checked-out base branch's copy, never a PR's.
+        uses: ./.github/actions/upload-packages
+        with:
+          dir: ${{ steps.stage.outputs.p2_dir }}
+          arch: ${{ matrix.arch }}
+          tree: ${{ steps.stage.outputs.p2_tree }}
+          path: ${{ steps.stage.outputs.p2_path }}
+      - name: Upload artifact (slot 2)
+        if: steps.build.outputs.built == 'true' && steps.stage.outputs.p2_dir != ''
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ${{ steps.stage.outputs.p2_label }}
+          path: ${{ steps.stage.outputs.p2_tar }}
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+      - name: Upload each package (slot 3)
+        if: steps.build.outputs.built == 'true' && steps.stage.outputs.p3_dir != ''
+        # ./ runs the checked-out base branch's copy, never a PR's.
+        uses: ./.github/actions/upload-packages
+        with:
+          dir: ${{ steps.stage.outputs.p3_dir }}
+          arch: ${{ matrix.arch }}
+          tree: ${{ steps.stage.outputs.p3_tree }}
+          path: ${{ steps.stage.outputs.p3_path }}
+      - name: Upload artifact (slot 3)
+        if: steps.build.outputs.built == 'true' && steps.stage.outputs.p3_dir != ''
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ${{ steps.stage.outputs.p3_label }}
+          path: ${{ steps.stage.outputs.p3_tar }}
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+      - name: Upload each package (slot 4)
+        if: steps.build.outputs.built == 'true' && steps.stage.outputs.p4_dir != ''
+        # ./ runs the checked-out base branch's copy, never a PR's.
+        uses: ./.github/actions/upload-packages
+        with:
+          dir: ${{ steps.stage.outputs.p4_dir }}
+          arch: ${{ matrix.arch }}
+          tree: ${{ steps.stage.outputs.p4_tree }}
+          path: ${{ steps.stage.outputs.p4_path }}
+      - name: Upload artifact (slot 4)
+        if: steps.build.outputs.built == 'true' && steps.stage.outputs.p4_dir != ''
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ${{ steps.stage.outputs.p4_label }}
+          path: ${{ steps.stage.outputs.p4_tar }}
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
 
   # Simulate the full [omarchy] + Arch universe with every package this PR
   # built (including artifacts reused from earlier successful runs) before
