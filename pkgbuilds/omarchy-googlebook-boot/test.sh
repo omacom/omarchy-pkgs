@@ -380,16 +380,20 @@ echo "# command line"
 new_fixture cmdline
 LUKS="cryptdevice=UUID=1111-2222:omarchy_root:allow-discards root=/dev/mapper/omarchy_root rw rd.luks.name=1111-2222=omarchy_root"
 check "composes Limine's default lines and adds the Googlebook's own" output_is \
-  "$LUKS quiet splash clk_ignore_unused pd_ignore_unused mem_sleep_default=s2idle console=tty0" gb cmdline
+  "$LUKS quiet splash clk_ignore_unused pd_ignore_unused mem_sleep_default=s2idle iommu.passthrough=0 console=tty0" gb cmdline
 mkdir -p "$ROOT/etc/limine-entry-tool.d" "$ROOT/usr/share/limine-entry-tool.d"
+echo 'KERNEL_CMDLINE[default]+="iommu.passthrough=1"' >"$ROOT/etc/limine-entry-tool.d/49-iommu.conf"
+check "respects an explicit IOMMU setting without adding another" output_is \
+  "iommu.passthrough=1 $LUKS quiet splash clk_ignore_unused pd_ignore_unused mem_sleep_default=s2idle console=tty0" gb cmdline
+rm "$ROOT/etc/limine-entry-tool.d/49-iommu.conf"
 echo 'KERNEL_CMDLINE[default]+="loglevel=3"' >"$ROOT/usr/share/limine-entry-tool.d/10-vendor.conf"
 echo 'KERNEL_CMDLINE[default]+=" console=ttyMSM0"' >"$ROOT/etc/limine-entry-tool.d/50-console.conf"
 echo 'KERNEL_CMDLINE[fallback]+=" single"' >"$ROOT/etc/limine-entry-tool.d/60-other.conf"
 check "reads the drop-ins in Limine's order and keeps a console they set" output_is \
-  "loglevel=3 console=ttyMSM0 $LUKS quiet splash clk_ignore_unused pd_ignore_unused mem_sleep_default=s2idle" gb cmdline
+  "loglevel=3 console=ttyMSM0 $LUKS quiet splash clk_ignore_unused pd_ignore_unused mem_sleep_default=s2idle iommu.passthrough=0" gb cmdline
 echo 'KERNEL_CMDLINE[default]="reset=1"' >"$ROOT/etc/limine-entry-tool.d/56-reset.conf"
 check "= replaces what came before it" output_is \
-  "reset=1 $LUKS quiet splash clk_ignore_unused pd_ignore_unused mem_sleep_default=s2idle console=tty0" gb cmdline
+  "reset=1 $LUKS quiet splash clk_ignore_unused pd_ignore_unused mem_sleep_default=s2idle iommu.passthrough=0 console=tty0" gb cmdline
 sed -i 's|root=/dev/mapper/omarchy_root ||' "$ROOT/etc/default/limine"
 check "build refuses a command line without root=" output_has "has no root=" gb build "$SCRATCH/noroot"
 check "the hook writes nothing before root= exists" succeeds gb update --hook
