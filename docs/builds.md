@@ -6,8 +6,11 @@ all call it.
 ## Dependency resolution
 
 Within one `bin/build` run, the build system handles dependencies between the
-packages it was asked to build. CI builds each package in its own job, so a
-PR's packages do not see each other's fresh builds; they resolve from `edge`.
+packages it was asked to build. CI normally builds each package in its own job
+against `edge`, except packages coupled via `"rebuild_in_pr": true`
+(`helpers/pr-build-groups.py`), which run together in one ordered `bin/build`
+job so downstream packages build against the PR's freshly built prerequisites
+and publish together atomically.
 
 1. Plans dependency order once, including `depends`, `makedepends`,
    `checkdepends`, and their architecture-specific arrays.
