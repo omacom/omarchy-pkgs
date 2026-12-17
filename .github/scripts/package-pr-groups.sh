@@ -6,8 +6,9 @@
 # line, the PRs they split into: [{"branch": ..., "packages": "a b"}, ...].
 #
 # One PR per package, so a package whose build fails holds back only itself.
-# A group holding a package marked "review": true carries "review": true, and
-# package-prs.yml opens it as a draft without arming auto-merge.
+# A group holding a package marked "review": true or listed in EFI_PACKAGES
+# (auto-merge-pr.cjs) carries "review": true, and package-prs.yml opens it as
+# a draft without arming auto-merge.
 # Packages pinned from the same upstream branch (omarchy-dev and
 # omarchy-settings-dev) share a PR: sync-upstream moves them in lockstep, and
 # merging one without the other would ship the pair from different commits.
@@ -19,7 +20,7 @@ set -euo pipefail
 
 prefix=${1:?branch prefix required}
 patch=${2:?patch path required}
-scripts=$(dirname "$0")
+scripts=$(cd "$(dirname "$0")" && pwd)
 
 git diff --binary -- pkgbuilds > "$patch"
 
@@ -60,10 +61,17 @@ for (( pass = 0; pass < ${#changed_pkgs[@]}; pass++ )); do
   done
   (( changed_pass )) || break
 done
+efi_list=$(node -e 'const { EFI_PACKAGES } = require(process.argv[1]); if (!(EFI_PACKAGES instanceof Set) || !EFI_PACKAGES.size) process.exit(1); for (const p of EFI_PACKAGES) console.log(p);' "$scripts/auto-merge-pr.cjs")
+declare -A efi_pkgs=()
+while IFS= read -r pkg; do
+  [[ -n "$pkg" ]] || continue
+  efi_pkgs["$pkg"]=1
+done <<<"$efi_list"
+
 for package in "${changed_pkgs[@]}"; do
   key="${pkg_key[$package]:-$package}"
   members["$key"]+="$package "
-  if [[ $(jq -r '.review == true' "pkgbuilds/$package/.omarchy/package.json" 2>/dev/null) == true ]]; then
+  if [[ -n "${efi_pkgs[$package]:-}" ]] || [[ $(jq -r '.review == true' "pkgbuilds/$package/.omarchy/package.json" 2>/dev/null) == true ]]; then
     review["$key"]=1
   fi
 done
