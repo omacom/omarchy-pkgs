@@ -66,15 +66,21 @@ def srcinfo(name):
         output = subprocess.check_output(
             ['makepkg', '--printsrcinfo'], cwd=ROOT / 'pkgbuilds' / name,
             env=env, text=True)
-    base, packages, current = {}, {}, None
+    base, packages, current, overridden = {}, {}, None, set()
     for raw in output.splitlines():
         if ' = ' not in raw:
             continue
         key, value = raw.strip().split(' = ', 1)
         if key == 'pkgname':
             current = packages.setdefault(value, {k: list(v) for k, v in base.items()})
+            overridden = set()
+        elif current is None:
+            base.setdefault(key, []).append(value)
         else:
-            (base if current is None else current).setdefault(key, []).append(value)
+            if key not in overridden:
+                current[key] = []
+                overridden.add(key)
+            current[key].append(value)
     return packages
 
 
@@ -325,6 +331,15 @@ class EdgeMetadataTests(unittest.TestCase):
             ['LINUX-HEADERS', f'linux-asahi-headers={ver}'],
         )
         self.assertEqual(headers['conflicts'], ['linux-asahi-headers'])
+        v4l2 = packages['linux-aurora-v4l2loopback']
+        self.assertEqual(
+            v4l2['pkgdesc'],
+            ['v4l2loopback kernel module for the AArch64 Apple Silicon (Aurora kernel) kernel'],
+        )
+        self.assertEqual(v4l2['license'], ['GPL-2.0-or-later'])
+        self.assertEqual(v4l2['depends'], [f"linux-aurora={ver}-{kernel['pkgrel'][0]}"])
+        self.assertEqual(v4l2['provides'], ['V4L2LOOPBACK-MODULE'])
+        self.assertNotIn('conflicts', v4l2)
 
     def test_kernel_replaces_stock_asahi_kernel_and_loader(self):
         # omarchy-mac pulls mesa-aurora onto every Mac, and its GPU driver needs
