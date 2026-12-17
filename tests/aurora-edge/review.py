@@ -142,6 +142,61 @@ _package-headers
 ''', recipe, root)
                 self.assertEqual(result.returncode, expected, result.stderr)
 
+    def test_v4l2loopback_builds_with_kobj_and_packages_stripped_extramodule(self):
+        recipe = ROOT / 'pkgbuilds/linux-aurora/PKGBUILD'
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / 'linux/build/base').mkdir(parents=True)
+            (root / 'linux/build/base/version').write_text('7.3.0-18-2-ARCH\n')
+            (root / 'linux/build/base/.config').write_text(
+                '# CONFIG_MODULE_SIG is not set\n# CONFIG_MODULE_COMPRESS is not set\n'
+            )
+            fake_llvm = root / 'llvm20/bin'
+            fake_llvm.mkdir(parents=True)
+            fake_strip = fake_llvm / 'llvm-strip'
+            fake_strip.write_text('#!/bin/bash\nprintf \'%s\\n\' "$*" >> "$STRIP_LOG"\n')
+            fake_strip.chmod(0o755)
+            result = shell(r'''set -euo pipefail
+source "$1"
+srcdir="$2"
+pkgdir="$2/pkg"
+cd "$srcdir"
+export CFLAGS='-O2 -fstack-protector' CXXFLAGS='-O2' LDFLAGS='-Wl,--as-needed'
+_make() {
+  printf '%s|%s|%s|%s\n' "${CFLAGS-UNSET}" "${CXXFLAGS-UNSET}" "${LDFLAGS-UNSET}" "$*" >> "$srcdir/make-calls"
+  if [[ " $* " == *" M=$srcdir/$_v4l2loopback modules"* ]]; then
+    mkdir -p "$srcdir/$_v4l2loopback"
+    printf 'fixture-ko' > "$srcdir/$_v4l2loopback/v4l2loopback.ko"
+  fi
+}
+build
+_package-v4l2loopback
+''', recipe, root, env=dict(os.environ, AURORA_LLVM=str(fake_llvm) + '/', STRIP_LOG=str(root / 'strip-calls')))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            calls = (root / 'make-calls').read_text().splitlines()
+            self.assertEqual(len(calls), 2, calls)
+            self.assertIn(f'O={root}/linux/build/base', calls[1])
+            self.assertTrue(calls[1].startswith('UNSET|UNSET|UNSET|'), calls[1])
+            self.assertIn(f'M={root}/v4l2loopback-', calls[1])
+            self.assertTrue(calls[1].endswith(' modules'), calls[1])
+            installed = root / 'pkg/usr/lib/modules/7.3.0-18-2-ARCH/extramodules/v4l2loopback.ko'
+            self.assertEqual(installed.read_text(), 'fixture-ko')
+            self.assertEqual(
+                (root / 'strip-calls').read_text().splitlines(),
+                [f'--strip-debug {installed}'],
+            )
+            for setting in ('CONFIG_MODULE_SIG=y\n', 'CONFIG_MODULE_COMPRESS=y\n'):
+                with self.subTest(setting=setting.strip()):
+                    (root / 'linux/build/base/.config').write_text(setting)
+                    guarded = shell(r'''set -euo pipefail
+source "$1"
+srcdir="$2"
+pkgdir="$2/pkg-guarded"
+_package-v4l2loopback
+''', recipe, root, env=dict(os.environ, AURORA_LLVM=str(fake_llvm) + '/', STRIP_LOG=str(root / 'strip-calls')))
+                    self.assertNotEqual(guarded.returncode, 0)
+                    self.assertIn('CONFIG_MODULE_SIG/CONFIG_MODULE_COMPRESS', guarded.stderr)
+
 
 class MesaRecipeTests(unittest.TestCase):
     def test_cpu_tests_fail_the_package_and_runtime_abi_is_checked(self):
