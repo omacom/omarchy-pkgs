@@ -370,6 +370,7 @@ class PackageHookTests(unittest.TestCase):
     def test_package_local_upstream_hook_tests(self):
         for rel in (
             "pkgbuilds/cua-driver-bin/.omarchy/upstream-test.sh",
+            "pkgbuilds/flea/.omarchy/upstream-test.sh",
             "pkgbuilds/tmog-bin/.omarchy/upstream-test.sh",
             "pkgbuilds/notion-desktop/.omarchy/upstream-test.sh",
         ):
