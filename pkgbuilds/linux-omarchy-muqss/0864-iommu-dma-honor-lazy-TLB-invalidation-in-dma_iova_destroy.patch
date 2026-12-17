@@ -1,0 +1,104 @@
+--- a/drivers/iommu/dma-iommu.c
++++ b/drivers/iommu/dma-iommu.c
+@@ -1869,7 +1869,8 @@
+  * which unlinks all ranges and frees the IOVA space in a single efficient
+  * operation.
+  */
+-void dma_iova_free(struct device *dev, struct dma_iova_state *state)
++static void __dma_iova_free(struct device *dev, struct dma_iova_state *state,
++		struct iommu_iotlb_gather *gather)
+ {
+ 	struct iommu_domain *domain = iommu_get_dma_domain(dev);
+ 	struct iommu_dma_cookie *cookie = domain->iova_cookie;
+@@ -1878,7 +1879,12 @@
+ 	size_t size = dma_iova_size(state);
+ 
+ 	iommu_dma_free_iova(domain, state->addr - iova_start_pad,
+-			iova_align(iovad, size + iova_start_pad), NULL);
++			iova_align(iovad, size + iova_start_pad), gather);
++}
++
++void dma_iova_free(struct device *dev, struct dma_iova_state *state)
++{
++	__dma_iova_free(dev, state, NULL);
+ }
+ EXPORT_SYMBOL_GPL(dma_iova_free);
+ 
+@@ -2108,16 +2114,16 @@
+  *
+  * Unlink a range of IOVA space for the given IOVA state.
+  */
+-void dma_iova_unlink(struct device *dev, struct dma_iova_state *state,
++static void __dma_iova_unlink(struct device *dev, struct dma_iova_state *state,
+ 		size_t offset, size_t size, enum dma_data_direction dir,
+-		unsigned long attrs)
++		unsigned long attrs, bool defer,
++		struct iommu_iotlb_gather *iotlb_gather)
+ {
+ 	struct iommu_domain *domain = iommu_get_dma_domain(dev);
+ 	struct iommu_dma_cookie *cookie = domain->iova_cookie;
+ 	struct iova_domain *iovad = &cookie->iovad;
+ 	dma_addr_t addr = state->addr + offset;
+ 	size_t iova_start_pad = iova_offset(iovad, addr);
+-	struct iommu_iotlb_gather iotlb_gather;
+ 	size_t unmapped;
+ 
+ 	if ((state->__size & DMA_IOVA_USE_SWIOTLB) ||
+@@ -2125,14 +2131,27 @@
+ 	     !(attrs & (DMA_ATTR_SKIP_CPU_SYNC | DMA_ATTR_MMIO))))
+ 		iommu_dma_iova_unlink_range_slow(dev, addr, size, dir, attrs);
+ 
+-	iommu_iotlb_gather_init(&iotlb_gather);
++	iommu_iotlb_gather_init(iotlb_gather);
++	if (defer)
++		iotlb_gather->queued = READ_ONCE(cookie->fq_domain);
+ 
+ 	size = iova_align(iovad, size + iova_start_pad);
+ 	addr -= iova_start_pad;
+-	unmapped = iommu_unmap_fast(domain, addr, size, &iotlb_gather);
++	unmapped = iommu_unmap_fast(domain, addr, size, iotlb_gather);
+ 	WARN_ON(unmapped != size);
+ 
+-	iommu_iotlb_sync(domain, &iotlb_gather);
++	if (!iotlb_gather->queued)
++		iommu_iotlb_sync(domain, iotlb_gather);
++}
++
++void dma_iova_unlink(struct device *dev, struct dma_iova_state *state,
++		size_t offset, size_t size, enum dma_data_direction dir,
++		unsigned long attrs)
++{
++	struct iommu_iotlb_gather iotlb_gather;
++
++	__dma_iova_unlink(dev, state, offset, size, dir, attrs, false,
++			  &iotlb_gather);
+ }
+ EXPORT_SYMBOL_GPL(dma_iova_unlink);
+ 
+@@ -2152,14 +2171,22 @@
+ 		size_t mapped_len, enum dma_data_direction dir,
+ 		unsigned long attrs)
+ {
++	struct iommu_iotlb_gather iotlb_gather;
++
+ 	if (mapped_len)
+-		dma_iova_unlink(dev, state, 0, mapped_len, dir, attrs);
++		__dma_iova_unlink(dev, state, 0, mapped_len, dir, attrs, true,
++				  &iotlb_gather);
++	else
++		iommu_iotlb_gather_init(&iotlb_gather);
+ 
+ 	/*
+-	 * We can be here if the first call to dma_iova_link() failed and
+-	 * there is nothing to unlink, so let's be more clear.
++	 * With DMA-FQ (lazy) invalidation the unmapped range, the freed page
++	 * table pages in @iotlb_gather.freelist and the IOVA range itself are
++	 * handed to the flush queue, so none of them can be reused before the
++	 * deferred invalidation is flushed.  In strict mode @queued is false
++	 * and the IOVA is freed immediately.
+ 	 */
+-	dma_iova_free(dev, state);
++	__dma_iova_free(dev, state, &iotlb_gather);
+ }
+ EXPORT_SYMBOL_GPL(dma_iova_destroy);
+ 
