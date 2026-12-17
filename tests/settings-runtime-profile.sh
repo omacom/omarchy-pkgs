@@ -53,6 +53,7 @@ files=(
   default/systemd/user/omarchy-recover-internal-monitor.service
   default/systemd/user/omarchy-sleep-lock.service
   default/systemd/user/omarchy-tailscale-bridge@.service
+  default/systemd/user/omarchy-tailscale-bridge-receive@.service
   default/systemd/user/omarchy-tailscale-receive.service
   default/systemd/zram-generator.conf.d/90-omarchy.conf
   default/tensaku/state.toml
