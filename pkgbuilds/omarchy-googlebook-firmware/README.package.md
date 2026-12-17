@@ -29,7 +29,7 @@ not the origin or signature of the input. `--force` permits the same version
 and still requires matching Mica model IDs.
 
 Requires the bounded `mica-fw-flash` kernel driver (`linux-omarchy>=7.3.8-19` and
-`linux-omarchy-dtbs>=7.3-178`). The kernel driver locks out `WP_RO` (`[0, 0x800000)`)
+`linux-omarchy-dtbs>=7.3-179`). The kernel driver locks out `WP_RO` (`[0, 0x800000)`)
 and whichever RW bank booted the kernel, exposing only `inactive_bank` and
 append-only `nvram`. The updater verifies the SHA-256 of the staged body
 (`FW_MAIN` + `RW_FWID`) before writing `VBLOCK`.
