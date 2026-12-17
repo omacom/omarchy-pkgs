@@ -369,6 +369,7 @@ class NetrcTests(unittest.TestCase):
 class PackageHookTests(unittest.TestCase):
     def test_package_local_upstream_hook_tests(self):
         for rel in (
+            "pkgbuilds/chromium/.omarchy/upstream-test.sh",
             "pkgbuilds/cua-driver-bin/.omarchy/upstream-test.sh",
             "pkgbuilds/tmog-bin/.omarchy/upstream-test.sh",
             "pkgbuilds/notion-desktop/.omarchy/upstream-test.sh",
