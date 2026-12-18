@@ -416,6 +416,39 @@ class WorldSimTests(unittest.TestCase):
         rc2, res2, _ = run_sim("--arch", "x86_64", "--after-dir", str(after_ok), "--pkgbuilds-dir", str(self.meta_dir), "--audit")
         self.assertEqual(rc2, 0, f"Expected PASS when packages conflict: {res2}")
 
+    def test_incomplete_migration_package_version(self) -> None:
+        make_metadata(self.meta_dir, "omarchy", {"migration_packages": {"1788996284": ["editor>="]}})
+        rc, report, err = run_sim("--arch", "x86_64", "--after-dir", str(self.tmp), "--pkgbuilds-dir", str(self.meta_dir))
+        self.assertEqual(rc, 2, (report, err))
+        self.assertIn("invalid migration_packages entry 1788996284", f"{report} {err}")
+
+    def test_migration_package_in_candidate_channel(self) -> None:
+        migration = "1788996284"
+        make_metadata(self.meta_dir, "omarchy", {"migration_packages": {migration: ["editor>=2-1"]}})
+        before = self.tmp / "old-release"
+        for label, files, editor, expected in (
+            ("old-release", [], None, 0),
+            ("missing", [migration], None, 1),
+            ("outdated", [migration], "1-2", 1),
+            ("co-promoted", [migration], "2-1", 0),
+        ):
+            directory = self.tmp / label
+            packages = [{"name": "omarchy", "version": "1-1" if not files else "2-1",
+                         "files": [f"usr/share/omarchy/migrations/{m}.sh" for m in files]}]
+            if editor:
+                packages.append({"name": "editor", "version": editor})
+            for repo, rows in (("omarchy", packages), ("core", self._base_core()), ("extra", []), ("multilib", [])):
+                make_repo_db(directory / f"{repo}.db", rows)
+                make_files_db(directory / f"{repo}.files", rows)
+            args = ["--arch", "x86_64", "--after-dir", str(directory), "--pkgbuilds-dir", str(self.meta_dir)]
+            if directory != before:
+                args.extend(["--before-dir", str(before)])
+            rc, report, err = run_sim(*args)
+            self.assertEqual(rc, expected, (label, report, err))
+            if expected:
+                self.assertEqual([f["gate"] for f in report["failures"]], ["migration-package"])
+                self.assertIn("editor>=2-1", report["failures"][0]["detail"])
+
     # --- Test 9: Differential baseline ignores pre-existing untouched debt ---
     def test_09_differential_mode_ignores_untouched_baseline_debt(self) -> None:
         before = self.tmp / "b_diff"
