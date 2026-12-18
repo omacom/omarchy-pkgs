@@ -1,0 +1,394 @@
+diff --git a/fs/btrfs/defrag.c b/fs/btrfs/defrag.c
+--- a/fs/btrfs/defrag.c
++++ b/fs/btrfs/defrag.c
+@@ -657,9 +657,15 @@ static struct extent_map *defrag_get_extent(struct btrfs_inode *inode,
+ 	    key.offset == start)
+ 		goto iterate;
+ 
+-	/* We didn't find a perfect match, needs to go one slot back */
++	/*
++	 * We didn't find a perfect match, go one slot back if the previous item
++	 * is an EXTENT_DATA of our inode, as it may cover @start.
++	 *
++	 * Note the item at the current slot can belong to the next inode, in
++	 * which case we still need to check the previous one.
++	 */
+ 	if (path.slots[0] > 0) {
+-		btrfs_item_key_to_cpu(path.nodes[0], &key, path.slots[0]);
++		btrfs_item_key_to_cpu(path.nodes[0], &key, path.slots[0] - 1);
+ 		if (key.objectid == ino && key.type == BTRFS_EXTENT_DATA_KEY)
+ 			path.slots[0]--;
+ 	}
+diff --git a/fs/btrfs/direct-io.c b/fs/btrfs/direct-io.c
+--- a/fs/btrfs/direct-io.c
++++ b/fs/btrfs/direct-io.c
+@@ -12,11 +12,13 @@
+ #include "volumes.h"
+ #include "bio.h"
+ #include "ordered-data.h"
++#include "qgroup.h"
+ 
+ struct btrfs_dio_data {
+ 	loff_t old_isize;
+ 	struct extent_changeset *data_reserved;
+ 	struct btrfs_ordered_extent *ordered;
++	u64 data_space_consumed;
+ 	bool data_space_reserved;
+ 	bool nocow_done;
+ 	bool updated_isize;
+@@ -195,6 +197,7 @@ again:
+ 	}
+ 	if (ret)
+ 		return ERR_PTR(ret);
++	dio_data->data_space_consumed = ins.offset;
+ 
+ 	file_extent.disk_bytenr = ins.objectid;
+ 	file_extent.disk_num_bytes = ins.offset;
+@@ -610,9 +613,13 @@ unlock_err:
+ 			       EXTENT_LOCKED | EXTENT_DIO_LOCKED, &cached_state);
+ err:
+ 	if (dio_data->data_space_reserved) {
+-		btrfs_free_reserved_data_space(BTRFS_I(inode),
+-					       dio_data->data_reserved,
+-					       start, data_alloc_len);
++		const u64 consumed = dio_data->data_space_consumed;
++
++		if (consumed < data_alloc_len)
++			btrfs_free_reserved_data_space_noquota(BTRFS_I(inode),
++						data_alloc_len - consumed);
++		btrfs_qgroup_free_data(BTRFS_I(inode), dio_data->data_reserved,
++				       start, data_alloc_len, NULL);
+ 		extent_changeset_free(dio_data->data_reserved);
+ 	}
+ 
+@@ -1059,20 +1066,36 @@ buffered:
+ 	/*
+ 	 * Ensure all data is persisted. We want the next direct IO read to be
+ 	 * able to read what was just written.
++	 * On success btrfs_buffered_write() incremented iocb->ki_pos already.
+ 	 */
+ 	endbyte = pos + written_buffered - 1;
+ 	ret = btrfs_fdatawrite_range(BTRFS_I(inode), pos, endbyte);
+-	if (ret)
++	if (ret) {
++		iocb->ki_pos = pos;
+ 		goto out;
++	}
+ 	ret = filemap_fdatawait_range(inode->i_mapping, pos, endbyte);
+-	if (ret)
++	if (ret) {
++		iocb->ki_pos = pos;
+ 		goto out;
++	}
+ 	written += written_buffered;
+-	iocb->ki_pos = pos + written_buffered;
+ 	invalidate_mapping_pages(file->f_mapping, pos >> PAGE_SHIFT,
+ 				 endbyte >> PAGE_SHIFT);
+ out:
+-	return ret < 0 ? ret : written;
++	if (ret == -EIOCBQUEUED)
++		return ret;
++	/*
++	 * Always report partial writes if we wrote something, otherwise it
++	 * could lead to silent corruption for some applications: for example
++	 * if an application does writes to a file opened with append only mode,
++	 * in case we succeed doing a part of the write and then fallback to
++	 * buffered IO and that fails (or return -EAGAIN because we are in a
++	 * NOWAIT context), we mislead the application into trying to write the
++	 * whole buffer again, resulting in duplicating part of the data and
++	 * therefore a corruption at the application level.
++	 */
++	return written > 0 ? written : ret;
+ }
+ 
+ static int check_direct_read(struct btrfs_fs_info *fs_info,
+diff --git a/fs/btrfs/disk-io.c b/fs/btrfs/disk-io.c
+--- a/fs/btrfs/disk-io.c
++++ b/fs/btrfs/disk-io.c
+@@ -1297,6 +1297,8 @@ void btrfs_free_fs_info(struct btrfs_fs_info *fs_info)
+  * @objectid:	root id
+  * @anon_dev:	preallocated anonymous block device number for new roots,
+  *		pass NULL for a new allocation.
++ *		If the ID is consumed, *@anon_dev is set to 0.
++ *		Otherwise the caller needs to release the ID.
+  * @check_ref:	whether to check root item references, If true, return -ENOENT
+  *		for orphan roots
+  */
+@@ -1385,11 +1387,20 @@ again:
+ 	ret = btrfs_insert_fs_root(fs_info, root);
+ 	if (ret) {
+ 		if (ret == -EEXIST) {
++			/*
++			 * The preallocated anon_dev is still owned by the
++			 * caller, don't let btrfs_put_root() free it.
++			 */
++			if (anon_dev && *anon_dev)
++				root->anon_dev = 0;
+ 			btrfs_put_root(root);
+ 			goto again;
+ 		}
+ 		goto fail;
+ 	}
++	/* The new root owns the preallocated anon_dev now. */
++	if (anon_dev)
++		*anon_dev = 0;
+ 	return root;
+ fail:
+ 	/*
+@@ -1424,6 +1435,8 @@ struct btrfs_root *btrfs_get_fs_root(struct btrfs_fs_info *fs_info,
+  * @objectid:	tree objectid
+  * @anon_dev:	if NULL, allocate a new anonymous block device or use the
+  *		parameter value if not NULL
++ *		Check the comment of btrfs_get_root_ref() on the lifespan
++ *		of @anon_dev if not NULL.
+  */
+ struct btrfs_root *btrfs_get_new_fs_root(struct btrfs_fs_info *fs_info,
+ 					 u64 objectid, dev_t *anon_dev)
+diff --git a/fs/btrfs/ioctl.c b/fs/btrfs/ioctl.c
+--- a/fs/btrfs/ioctl.c
++++ b/fs/btrfs/ioctl.c
+@@ -712,10 +712,8 @@ static noinline int create_subvol(struct mnt_idmap *idmap,
+ 		btrfs_abort_transaction(trans, ret);
+ 		goto out;
+ 	}
+-	/* anon_dev is owned by new_root now. */
+-	anon_dev = 0;
+ 	BTRFS_I(new_inode_args.inode)->root = new_root;
+-	/* ... and new_root is owned by new_inode_args.inode now. */
++	/* new_root is owned by new_inode_args.inode now. */
+ 
+ 	ret = btrfs_record_root_in_trans(trans, new_root);
+ 	if (unlikely(ret)) {
+@@ -868,11 +866,7 @@ static int create_snapshot(struct btrfs_root *root, struct inode *dir,
+ 
+ 	d_instantiate(dentry, inode);
+ 	ret = 0;
+-	pending_snapshot->anon_dev = 0;
+ fail:
+-	/* Prevent double freeing of anon_dev */
+-	if (ret && pending_snapshot->snap)
+-		pending_snapshot->snap->anon_dev = 0;
+ 	btrfs_put_root(pending_snapshot->snap);
+ 	btrfs_block_rsv_release(fs_info, block_rsv, (u64)-1, NULL);
+ 	if (qgroup_reserved)
+diff --git a/fs/btrfs/props.c b/fs/btrfs/props.c
+--- a/fs/btrfs/props.c
++++ b/fs/btrfs/props.c
+@@ -273,6 +273,21 @@ static void inode_prop_iterator(void *ctx,
+ 	struct btrfs_root *root = BTRFS_I(inode)->root;
+ 	int ret;
+ 
++	/*
++	 * The value comes from disk and is not trustworthy, nor NUL terminated.
++	 * An empty value is valid and just resets the property to defaults.
++	 */
++	if (len > 0) {
++		ret = handler->validate(BTRFS_I(inode), value, len);
++		if (unlikely(ret)) {
++			btrfs_warn(root->fs_info,
++				   "invalid prop %s for ino %llu (root %llu): %d",
++				   handler->xattr_name, btrfs_ino(BTRFS_I(inode)),
++				   btrfs_root_id(root), ret);
++			return;
++		}
++	}
++
+ 	ret = handler->apply(BTRFS_I(inode), value, len);
+ 	if (unlikely(ret))
+ 		btrfs_warn(root->fs_info,
+diff --git a/fs/btrfs/relocation.c b/fs/btrfs/relocation.c
+--- a/fs/btrfs/relocation.c
++++ b/fs/btrfs/relocation.c
+@@ -4345,8 +4345,10 @@ static int move_existing_remap(struct btrfs_fs_info *fs_info,
+ 	}
+ 
+ 	ret = copy_remapped_data(fs_info, new_addr, dest_addr, dest_length);
+-	if (unlikely(ret))
++	if (unlikely(ret)) {
++		btrfs_release_path(path);
+ 		goto end;
++	}
+ 
+ 	/* Change data of old remap entry. */
+ 	leaf = path->nodes[0];
+diff --git a/fs/btrfs/transaction.c b/fs/btrfs/transaction.c
+--- a/fs/btrfs/transaction.c
++++ b/fs/btrfs/transaction.c
+@@ -736,6 +736,8 @@ start_transaction(struct btrfs_root *root, unsigned int num_items,
+ 			if (ret)
+ 				goto reserve_fail;
+ 			ret = btrfs_delayed_refs_rsv_refill(fs_info, flush);
++			if (ret == -EAGAIN)
++				ret = 0;
+ 		}
+ 
+ 		if (ret)
+diff --git a/fs/btrfs/volumes.c b/fs/btrfs/volumes.c
+--- a/fs/btrfs/volumes.c
++++ b/fs/btrfs/volumes.c
+@@ -2440,6 +2440,8 @@ int btrfs_rm_device(struct btrfs_fs_info *fs_info,
+ 	if (unlikely(ret)) {
+ 		btrfs_abort_transaction(trans, ret);
+ 		btrfs_end_transaction(trans);
++		if (device->bdev)
++			bdev_allow_freeze(device->bdev);
+ 		return ret;
+ 	}
+ 	clear_bit(BTRFS_DEV_STATE_IN_FS_METADATA, &device->dev_state);
+@@ -3709,6 +3711,7 @@ static int btrfs_relocate_chunk_finish(struct btrfs_fs_info *fs_info,
+ 
+ 	btrfs_discard_cancel_work(&fs_info->discard_ctl, bg);
+ 	length = bg->length;
++	btrfs_zone_finish_relocated(bg);
+ 	btrfs_put_block_group(bg);
+ 
+ 	/*
+diff --git a/fs/btrfs/zoned.c b/fs/btrfs/zoned.c
+--- a/fs/btrfs/zoned.c
++++ b/fs/btrfs/zoned.c
+@@ -2466,12 +2466,13 @@ bool btrfs_zone_activate(struct btrfs_block_group *block_group)
+ 		if (zinfo->max_active_zones == 0)
+ 			continue;
+ 
+-		if (is_data)
+-			reserved = zinfo->reserved_active_zones;
+ 		/*
+-		 * For the data block group, leave active zones for one
+-		 * metadata block group and one system block group.
++		 * For the data block group, leave the active zones reserved
++		 * for metadata, tree-log and system block groups. A negative
++		 * reservation holds nothing back, see btrfs_can_activate_zone().
+ 		 */
++		if (is_data)
++			reserved = max(zinfo->reserved_active_zones, 0);
+ 		if (atomic_read(&zinfo->active_zones_left) <= reserved) {
+ 			ret = false;
+ 			goto out_unlock;
+@@ -2681,6 +2682,43 @@ int btrfs_zone_finish(struct btrfs_block_group *block_group)
+ 	return do_zone_finish(block_group, false);
+ }
+ 
++/*
++ * Finish the zones of a block group emptied by relocation, before removing it.
++ *
++ * btrfs_relocate_block_group() tries this before relocating, but gets -EAGAIN
++ * while tree blocks allocated in the block group are not written yet, and for
++ * the data relocation block group. If the block group is then removed with its
++ * zones still active, it stays on fs_info->zone_active_bgs and, for metadata
++ * and system, its share of reserved_active_zones is never given back. After a
++ * few balances the reservation is negative and data writeback fails with
++ * -ENOSPC.
++ *
++ * Here nothing is left to write: the block group is read-only and empty,
++ * relocation waited for its reservations and ordered extents, and
++ * relocate_block_group() committed the transaction. So only wait for extent
++ * buffer writeback and finish it as fully written. do_zone_finish(bg, false)
++ * would take it read-only again, which for a system block group can allocate
++ * a system chunk under ro_block_group_mutex and finish another block group to
++ * activate it, taking the mutex again.
++ */
++void btrfs_zone_finish_relocated(struct btrfs_block_group *block_group)
++{
++	struct btrfs_fs_info *fs_info = block_group->fs_info;
++	int ret;
++
++	if (!btrfs_is_zoned(fs_info))
++		return;
++
++	if (block_group->flags & (BTRFS_BLOCK_GROUP_METADATA | BTRFS_BLOCK_GROUP_SYSTEM))
++		wait_eb_writebacks(block_group);
++
++	ret = do_zone_finish(block_group, true);
++	if (ret)
++		btrfs_warn(fs_info,
++			   "failed to finish zones of relocated block group %llu: %d",
++			   block_group->start, ret);
++}
++
+ bool btrfs_can_activate_zone(struct btrfs_fs_devices *fs_devices, u64 flags)
+ {
+ 	struct btrfs_fs_info *fs_info = fs_devices->fs_info;
+@@ -2708,8 +2746,14 @@ bool btrfs_can_activate_zone(struct btrfs_fs_devices *fs_devices, u64 flags)
+ 			break;
+ 		}
+ 
++		/*
++		 * A negative reservation holds nothing back. Do not count it
++		 * as free zones: the check below would pass with no active
++		 * zone left, and the caller would allocate a chunk it cannot
++		 * activate instead of finishing a zone, then fail with -ENOSPC.
++		 */
+ 		if (flags & BTRFS_BLOCK_GROUP_DATA)
+-			reserved = zinfo->reserved_active_zones;
++			reserved = max(zinfo->reserved_active_zones, 0);
+ 
+ 		switch (flags & BTRFS_BLOCK_GROUP_PROFILE_MASK) {
+ 		case 0: /* single */
+@@ -3116,8 +3160,20 @@ void btrfs_check_active_zone_reservation(struct btrfs_fs_info *fs_info)
+ 		      (BTRFS_BLOCK_GROUP_METADATA | BTRFS_BLOCK_GROUP_SYSTEM)))
+ 			continue;
+ 
+-		for (int i = 0; i < map->num_stripes; i++)
+-			map->stripes[i].dev->zone_info->reserved_active_zones--;
++		for (int i = 0; i < map->num_stripes; i++) {
++			struct btrfs_device *device = map->stripes[i].dev;
++			struct btrfs_zoned_device_info *zinfo = device->zone_info;
++			u64 physical = map->stripes[i].physical;
++
++			/* A missing device has no zone_info. */
++			if (!device->bdev)
++				continue;
++
++			if (!test_bit(physical >> zinfo->zone_size_shift, zinfo->active_zones))
++				continue;
++
++			zinfo->reserved_active_zones--;
++		}
+ 	}
+ 	spin_unlock(&fs_info->zone_active_bgs_lock);
+ }
+diff --git a/fs/btrfs/zoned.h b/fs/btrfs/zoned.h
+--- a/fs/btrfs/zoned.h
++++ b/fs/btrfs/zoned.h
+@@ -38,7 +38,11 @@ struct btrfs_zoned_device_info {
+ 	u32 nr_zones;
+ 	unsigned int max_active_zones;
+ 	/*
+-	 * Reserved active zones for one metadata and one system block group.
++	 * Reserved active zones for one metadata, one tree-log and one system
++	 * block group: the reservation made at mount minus the zones of such
++	 * block groups active on this device now. It is negative when more of
++	 * them are active than were reserved, which does not mean that there
++	 * are extra active zones.
+ 	 * It can vary per-device depending on the allocation status.
+ 	 */
+ 	int reserved_active_zones;
+@@ -82,6 +86,7 @@ int btrfs_sync_zone_write_pointer(struct btrfs_device *tgt_dev, u64 logical,
+ 				  u64 physical_start, u64 physical_pos);
+ bool btrfs_zone_activate(struct btrfs_block_group *block_group);
+ int btrfs_zone_finish(struct btrfs_block_group *block_group);
++void btrfs_zone_finish_relocated(struct btrfs_block_group *block_group);
+ bool btrfs_can_activate_zone(struct btrfs_fs_devices *fs_devices, u64 flags);
+ int btrfs_zone_finish_endio(struct btrfs_fs_info *fs_info, u64 logical,
+ 			     u64 length);
+@@ -238,6 +243,8 @@ static inline int btrfs_zone_finish(struct btrfs_block_group *block_group)
+ 	return 0;
+ }
+ 
++static inline void btrfs_zone_finish_relocated(struct btrfs_block_group *block_group) { }
++
+ static inline bool btrfs_can_activate_zone(struct btrfs_fs_devices *fs_devices,
+ 					   u64 flags)
+ {
+diff --git a/include/trace/events/btrfs.h b/include/trace/events/btrfs.h
+--- a/include/trace/events/btrfs.h
++++ b/include/trace/events/btrfs.h
+@@ -336,7 +336,7 @@ DEFINE_EVENT(btrfs__inode, btrfs_inode_evict,
+ 		{ EXTENT_MAP_INLINE,	"INLINE"	})
+ 
+ #define show_map_type(type)			\
+-	type, (type >= EXTENT_MAP_LAST_BYTE) ? "-" :  __show_map_type(type)
++	type, (type >= EXTENT_MAP_LAST_BYTE) ? __show_map_type(type) : "-"
+ 
+ #define show_map_flags(flag)						\
+ 	__print_flags(flag, "|",					\

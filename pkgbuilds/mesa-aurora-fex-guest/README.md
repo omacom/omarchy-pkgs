@@ -3,8 +3,8 @@
 Aurora Mesa (`x86_64` and `i686`) packaged as a read-only overlay graphics
 provider for FEX on Apple Silicon Macs running `linux-aurora`.
 
-- Built from the exact `omacom/mesa` commit (`2ca4e495d9e7`) and `epoch:pkgver`
-  (`1:26.3.0_devel.20261205.235444.2ca4e495d9e`) as host `mesa-aurora` and
+- Built from the exact `omacom/mesa` commit (`bd50f4012328`) and `epoch:pkgver`
+  (`1:27.0.0_devel.20261216.243640.bd50f401232`) as host `mesa-aurora` and
   `vulkan-aurora` (allowing independent `pkgrel` rebuilds), with exact runtime
   `epoch:pkgver` pinning.
 - Uses the Arch guest root layout (`x86_64` in `/usr/lib`, `i686` in
