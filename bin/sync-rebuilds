@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import graphlib
+
 import argparse, dataclasses, fcntl, json, os, re, shutil, signal, subprocess, sys, tempfile
 from pathlib import Path
 
@@ -541,8 +543,23 @@ def _read_triggers(metadata: dict | None) -> list[str]:
 @dataclasses.dataclass
 class SyncStats:
     updated: int = 0; skipped: int = 0; failed: int = 0
+def _is_in_pr(metadata: dict | None) -> bool:
+    return bool(metadata and metadata.get("rebuild_in_pr") is True)
+
+
+def _topo_sort_targets(targets: list[str], pkgbuilds_dir: Path) -> list[str]:
+    target_set = set(targets)
+    ts: graphlib.TopologicalSorter[str] = graphlib.TopologicalSorter()
+    for pkg in sorted(target_set):
+        ts.add(pkg, *(t for t in _read_triggers(load_metadata(pkgbuilds_dir / pkg)) if t in target_set and t != pkg))
+    try:
+        return list(ts.static_order())
+    except graphlib.CycleError as exc:
+        raise SyncError(f"Circular rebuild_on dependency among: {' '.join(sorted(target_set))}") from exc
+
+
 def _sync_package(
-    package: str, pkgbuilds_dir: Path, ci_arches: list[str], repo: RepoCache, stats: SyncStats, specific: bool
+    package: str, pkgbuilds_dir: Path, ci_arches: list[str], repo: RepoCache, stats: SyncStats, specific: bool, *, in_pr: bool = False
 ) -> None:
     if not package or "/" in package or package in (".", ".."):
         raise SyncError(f"Invalid package name: {package}")
@@ -561,6 +578,17 @@ def _sync_package(
             print_info(f"Skipping {package}: no rebuild triggers")
             stats.skipped += 1
             return
+        if not in_pr and _is_in_pr(metadata):
+            if specific:
+                raise SyncError(f"Package {package} declares rebuild_in_pr: true; run bin/sync-rebuilds --in-pr in the originating PR")
+            print_info(f"Skipping {package}: rebuilt in originating PR (rebuild_in_pr)")
+            stats.skipped += 1
+            return
+        if in_pr and not _is_in_pr(metadata):
+            if specific:
+                raise SyncError(f"Package {package} does not declare rebuild_in_pr: true")
+            stats.skipped += 1
+            return
 
         print_info(f"Checking {package} against {' '.join(triggers)}...")
         supported_arches = [a for a in VALID_ARCHES if package_supports_arch(package_dir, a)]
@@ -574,14 +602,17 @@ def _sync_package(
                 if is_carried:
                     if not carried_ver:
                         raise SyncError(f"  Could not read the {arch} version of {trigger} from its recipe; leaving {package} alone")
-                    repo.load_published()
-                    if arch not in repo.edge_read:
-                        raise SyncError(f"  Could not read the published edge/{arch} database for {trigger}; leaving {package} alone")
-                    if repo.edge_versions.get((arch, trigger)) != carried_ver:
-                        print_warning(f"  {trigger} {carried_ver} is not published on edge/{arch} yet; leaving {package} alone until it is")
-                        stats.skipped += 1
-                        return
+                    if not in_pr:
+                        repo.load_published()
+                        if arch not in repo.edge_read:
+                            raise SyncError(f"  Could not read the published edge/{arch} database for {trigger}; leaving {package} alone")
+                        if repo.edge_versions.get((arch, trigger)) != carried_ver:
+                            print_warning(f"  {trigger} {carried_ver} is not published on edge/{arch} yet; leaving {package} alone until it is")
+                            stats.skipped += 1
+                            return
                     version = carried_ver
+                elif in_pr:
+                    raise SyncError(f"  {trigger} is not a local recipe under {pkgbuilds_dir}; rebuild_in_pr requires local triggers")
                 else:
                     version = repo.repo_version(arch, trigger)
                 if not version:
@@ -618,7 +649,8 @@ def _sync_package(
         if not next_pkgrel:
             raise SyncError(f"  Cannot bump pkgrel={fields.pkgrel} for {package}; bump it by hand")
 
-        repo.load_published()
+        if not in_pr:
+            repo.load_published()
         expected_versions: dict[str, tuple[str, str]] = {}
         for arch in current:
             af = read_pkgbuild_fields(package_dir, arch)
@@ -629,9 +661,10 @@ def _sync_package(
             assert old_v and new_v
             if vercmp(new_v, old_v) <= 0:
                 raise SyncError(f"  pkgrel {af.pkgrel} -> {next_pkgrel} would not be an upgrade for {package} ({arch})")
-            floor = repo.published_versions.get((arch, package), "")
-            if floor and vercmp(new_v, floor) <= 0:
-                raise SyncError(f"  {new_v} would not be an upgrade over the published {arch} {floor}; leaving {package} alone")
+            if not in_pr:
+                floor = repo.published_versions.get((arch, package), "")
+                if floor and vercmp(new_v, floor) <= 0:
+                    raise SyncError(f"  {new_v} would not be an upgrade over the published {arch} {floor}; leaving {package} alone")
             expected_versions[arch] = (af.epoch, af.pkgver)
 
         apply_package_update(package_dir, next_pkgrel, current, supported_arches, metadata or {}, suffix, expected_versions)
@@ -642,8 +675,9 @@ def _sync_package(
             os.close(lock_fd)
         except OSError:
             pass
-def run_sync(packages: list[str]) -> int:
-    for tool in ("pacman", "vercmp", "curl", "tar"):
+def run_sync(packages: list[str], *, in_pr: bool = False) -> int:
+    req_tools = ("vercmp",) if in_pr else ("pacman", "vercmp", "curl", "tar")
+    for tool in req_tools:
         if shutil.which(tool) is None:
             print_error(f"{tool} not found: rebuild trigger sync cannot run")
             return 1
@@ -661,17 +695,21 @@ def run_sync(packages: list[str]) -> int:
             if not (entry.is_dir() and (entry / "PKGBUILD").is_file() and (entry / ".omarchy" / "package.json").is_file()):
                 continue
             try:
-                if _read_triggers(load_metadata(entry)):
+                meta = load_metadata(entry)
+                if _read_triggers(meta) and (_is_in_pr(meta) if in_pr else not _is_in_pr(meta)):
                     targets.append(entry.name)
             except SyncError as exc:
                 print_error(str(exc))
                 stats.failed += 1
 
+    if in_pr and targets:
+        targets = _topo_sort_targets(targets, pkgbuilds_dir)
+
     with tempfile.TemporaryDirectory(prefix="sync-rebuilds-") as tmp:
         repo = RepoCache(Path(tmp), ci_arches)
         for pkg in targets:
             try:
-                _sync_package(pkg, pkgbuilds_dir, ci_arches, repo, stats, bool(packages))
+                _sync_package(pkg, pkgbuilds_dir, ci_arches, repo, stats, bool(packages), in_pr=in_pr)
             except (SyncError, OSError, ValueError) as exc:
                 print_error(str(exc))
                 stats.failed += 1
@@ -685,6 +723,7 @@ def run_sync(packages: list[str]) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="sync-rebuilds", description="Bump pkgrel and exact dependency pins for packages whose rebuild_on dependencies moved.")
     parser.add_argument("--self-test", action="store_true", help="Run the regression tests and exit")
+    parser.add_argument("--in-pr", action="store_true", help="Bump rebuild_in_pr packages against local pkgbuilds/ in topological order")
     parser.add_argument("packages", nargs="*", metavar="PACKAGE", help="Specific package names to update")
     try:
         args = parser.parse_args(argv)
@@ -695,7 +734,7 @@ def main(argv: list[str] | None = None) -> int:
         return subprocess.run([sys.executable, str(ROOT / "tests" / "sync-rebuilds.py")], timeout=SELFTEST_TIMEOUT, check=False).returncode
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     try:
-        return run_sync(args.packages)
+        return run_sync(args.packages, in_pr=args.in_pr)
     except SyncError as exc:
         print_error(str(exc))
         return 1

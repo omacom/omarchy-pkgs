@@ -1,0 +1,144 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pawosc <pawoscil@gmail.com>
+Date: Wed, 9 Dec 2026 09:22:38 +0100
+Subject: [PATCH] drm/msm/dpu: don't start the INTF timing engine while the DP
+ stream is off
+
+msm_dp_display_atomic_enable() returns without reporting an error when
+the eDP/DP link cannot be trained, so the modeset carries on and the
+first kickoff of the video encoder enables the INTF timing engine. That
+feeds pixels to a DP controller whose stream clocks are off. On X1E80100
+the SoC then resets with nothing in the logs, about 0.2 s after
+"DP display prepare failed".
+
+Add msm_dp_is_powered() and check it in
+dpu_encoder_phys_vid_handle_post_kickoff() before enabling timing. If
+the DP stream never came up, leave the encoder in the enabling state:
+the panel stays dark instead of the machine going down, and the output
+can be disabled and enabled again.
+
+This is a safety net. With the PSR state machine fix applied, the
+Surface Pro 11 reproducer no longer fails link training, so this path
+was not exercised there.
+
+Assisted-by: Claude Opus 5.5
+Signed-off-by: pawosc <pawoscil@gmail.com>
+---
+ drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c    | 18 ++++++++++++++++++
+ drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.h    |  2 ++
+ .../drm/msm/disp/dpu1/dpu_encoder_phys_vid.c   |  8 ++++++++
+ drivers/gpu/drm/msm/dp/dp_display.c            | 12 ++++++++++++
+ drivers/gpu/drm/msm/msm_drv.h                  |  6 ++++++
+ 5 files changed, 46 insertions(+)
+
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+index eb10a7d47..b5078662b 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+@@ -788,6 +788,24 @@ static struct msm_dp *dpu_encoder_get_dp(struct dpu_encoder_virt *dpu_enc)
+ 	return priv->kms->dp[dpu_enc->disp_info.h_tile_instance[0]];
+ }
+ 
++/**
++ * dpu_encoder_dp_stream_off - check that a DP/eDP encoder's stream never came up
++ * @drm_enc: encoder
++ *
++ * The DP bridge's .atomic_enable() returns without an error code when the
++ * link cannot be trained, and the modeset carries on. Starting the INTF
++ * timing engine then feeds pixels to a DP controller whose stream clocks
++ * are off, and the SoC resets without a trace.
++ *
++ * Return: true if @drm_enc drives a DP controller that is not powered on.
++ */
++bool dpu_encoder_dp_stream_off(struct drm_encoder *drm_enc)
++{
++	struct msm_dp *dp = dpu_encoder_get_dp(to_dpu_encoder_virt(drm_enc));
++
++	return dp && !msm_dp_is_powered(dp);
++}
++
+ /**
+  * dpu_encoder_can_update_vtiming - check if the running encoder can take a
+  *	mode that differs only in vertical blanking without a modeset
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.h b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.h
+index a682d5656..8fb578e81 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.h
+@@ -91,6 +91,8 @@ bool dpu_encoder_needs_modeset(struct drm_encoder *drm_enc, struct drm_atomic_co
+ 
+ bool dpu_encoder_can_update_vtiming(struct drm_encoder *drm_enc);
+ 
++bool dpu_encoder_dp_stream_off(struct drm_encoder *drm_enc);
++
+ int dpu_encoder_update_vtiming(struct drm_encoder *drm_enc,
+ 			       const struct drm_display_mode *mode);
+ 
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
+index f0c01644c..517cb5b95 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
+@@ -689,6 +689,14 @@ static void dpu_encoder_phys_vid_handle_post_kickoff(
+ 	 * Video encoders need to turn on their interfaces now
+ 	 */
+ 	if (phys_enc->enable_state == DPU_ENC_ENABLING) {
++		/* Never start the timing engine into an unclocked DP controller. */
++		if (dpu_encoder_dp_stream_off(phys_enc->parent)) {
++			DRM_ERROR_RATELIMITED("enc%d intf%d: DP stream off, not enabling timing\n",
++					      DRMID(phys_enc->parent),
++					      phys_enc->hw_intf->idx - INTF_0);
++			return;
++		}
++
+ 		trace_dpu_enc_phys_vid_post_kickoff(DRMID(phys_enc->parent),
+ 				    phys_enc->hw_intf->idx - INTF_0);
+ 		spin_lock_irqsave(phys_enc->enc_spinlock, lock_flags);
+diff --git a/drivers/gpu/drm/msm/dp/dp_display.c b/drivers/gpu/drm/msm/dp/dp_display.c
+index 3f10a641e..5b97359ab 100644
+--- a/drivers/gpu/drm/msm/dp/dp_display.c
++++ b/drivers/gpu/drm/msm/dp/dp_display.c
+@@ -2158,6 +2158,18 @@ void msm_dp_update_vtotal(struct msm_dp *msm_dp_display,
+ 	msm_dp_panel_timing_cfg(dp->panel, dp->ctrl->wide_bus_en);
+ }
+ 
++/**
++ * msm_dp_is_powered() - whether the DP display's link and stream are up
++ * @msm_dp_display: the DP display
++ *
++ * Return: false while .atomic_enable() has not brought the display up,
++ * including after a link training failure.
++ */
++bool msm_dp_is_powered(const struct msm_dp *msm_dp_display)
++{
++	return READ_ONCE(msm_dp_display->power_on);
++}
++
+ bool msm_dp_wide_bus_available(const struct msm_dp *msm_dp_display)
+ {
+ 	struct msm_dp_display_private *dp;
+diff --git a/drivers/gpu/drm/msm/msm_drv.h b/drivers/gpu/drm/msm/msm_drv.h
+index bf813c9e6..4e3ab66a3 100644
+--- a/drivers/gpu/drm/msm/msm_drv.h
++++ b/drivers/gpu/drm/msm/msm_drv.h
+@@ -357,6 +357,7 @@ void msm_dp_snapshot(struct msm_disp_state *disp_state, struct msm_dp *dp_displa
+ bool msm_dp_needs_periph_flush(const struct msm_dp *dp_display,
+ 			       const struct drm_display_mode *mode);
+ bool msm_dp_wide_bus_available(const struct msm_dp *dp_display);
++bool msm_dp_is_powered(const struct msm_dp *dp_display);
+ bool msm_dp_vtotal_update_supported(const struct msm_dp *dp_display);
+ void msm_dp_update_vtotal(struct msm_dp *dp_display,
+ 			  const struct drm_display_mode *mode);
+@@ -405,6 +406,11 @@ static inline bool msm_dp_wide_bus_available(const struct msm_dp *dp_display)
+ 	return false;
+ }
+ 
++static inline bool msm_dp_is_powered(const struct msm_dp *dp_display)
++{
++	return false;
++}
++
+ static inline bool msm_dp_vtotal_update_supported(const struct msm_dp *dp_display)
+ {
+ 	return false;
+-- 
+2.56.1
+

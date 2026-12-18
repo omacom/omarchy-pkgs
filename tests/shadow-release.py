@@ -18,6 +18,7 @@ import subprocess
 import tarfile
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.parse
@@ -168,12 +169,13 @@ class ShadowReleaseTests(unittest.TestCase):
                 if p == f"/live/edge/x86_64/{MOD.FILES_NAME}":
                     return 200, {}, live_files
                 if p == "/api/repos/omacom/omarchy-pkgs/actions/runs/99/artifacts":
+                    all_arts = [
+                        {"id": 501, "name": f"index-bar-x86_64-{bar_tree}.json", "expired": False, "workflow_run": {"id": 99}},
+                        {"id": 502, "name": "bar-2.0-1-x86_64.pkg.tar.zst", "expired": False},
+                    ]
                     name = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query).get("name", [""])[0]
-                    if name == f"index-bar-x86_64-{bar_tree}.json":
-                        return 200, {}, json.dumps({"artifacts": [{"id": 501, "name": name, "expired": False, "workflow_run": {"id": 99}}]}).encode()
-                    if name == "bar-2.0-1-x86_64.pkg.tar.zst":
-                        return 200, {}, json.dumps({"artifacts": [{"id": 502, "name": name, "expired": False}]}).encode()
-                    return 200, {}, b'{"artifacts":[]}'
+                    matched = [a for a in all_arts if not name or a["name"] == name]
+                    return 200, {}, json.dumps({"total_count": len(matched), "artifacts": matched}).encode()
                 if p in ("/api/repos/omacom/omarchy-pkgs/actions/artifacts", "/api/repos/omacom/omarchy-pkgs/actions/runs/88/artifacts"):
                     return 200, {}, b'{"artifacts":[]}'
                 if p == "/api/repos/omacom/omarchy-pkgs/actions/artifacts/501/zip":
@@ -301,10 +303,14 @@ class ShadowReleaseTests(unittest.TestCase):
                 p = urllib.parse.urlsplit(path).path
                 q = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
                 if p.endswith("/runs/10/artifacts"):
+                    all_arts = (
+                        [{"id": 702, "name": f"index-bar-x86_64-{tree}.json", "expired": False, "workflow_run": {"id": 10}}]
+                        if scenario["mode"] in ("compiled_x86", "any_x86")
+                        else []
+                    )
                     name = q.get("name", [""])[0]
-                    if scenario["mode"] in ("compiled_x86", "any_x86") and name == f"index-bar-x86_64-{tree}.json":
-                        return 200, {}, json.dumps({"artifacts": [{"id": 702, "name": name, "expired": False, "workflow_run": {"id": 10}}]}).encode()
-                    return 200, {}, b'{"artifacts":[]}'
+                    matched = [a for a in all_arts if not name or a["name"] == name]
+                    return 200, {}, json.dumps({"total_count": len(matched), "artifacts": matched}).encode()
                 if p.endswith("/actions/artifacts"):
                     name = q.get("name", [""])[0]
                     if scenario["mode"] == "reused_pr" and name in (f"index-bar-aarch64-{tree}.json", f"index-fwupd-efi-omarchy-signed-x86_64-{tree}.json"):
@@ -466,7 +472,10 @@ class ShadowReleaseTests(unittest.TestCase):
                     "GH_TOKEN": "tok", "GITHUB_OUTPUT": str(gh_out),
                     "ACTIONS_ID_TOKEN_REQUEST_URL": f"{base}/oidc", "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "rtok",
                 })
-                self.assertEqual(MOD.main(["sign", "--signer-url", f"{base}/signer/v1/release", "--request", str(prep_dir / "request.json"), "--database-artifact-id", "12", "--out", str(rel_dir)]), 0)
+                sign_out = io.StringIO()
+                with contextlib.redirect_stdout(sign_out):
+                    self.assertEqual(MOD.main(["sign", "--signer-url", f"{base}/signer/v1/release", "--request", str(prep_dir / "request.json"), "--database-artifact-id", "12", "--out", str(rel_dir)]), 0)
+                self.assertIn("::notice::shadow sign edge/x86_64 superseded", sign_out.getvalue())
                 self.assertIn("signed_x86_64=false", gh_out.read_text())
 
                 mode["sign"] = "200"
@@ -487,7 +496,10 @@ class ShadowReleaseTests(unittest.TestCase):
                 self.assertEqual(events["uploaded"], {sha256_bytes(pkg_live), sha256_bytes(pkg_art), sha256_bytes(sig_bytes), sha256_bytes(epoch_sig_bytes)})
 
                 mode["publish"] = "stale"
-                self.assertEqual(MOD.main(deliver_args), 0)
+                stale_out = io.StringIO()
+                with contextlib.redirect_stdout(stale_out):
+                    self.assertEqual(MOD.main(deliver_args), 0)
+                self.assertIn("::notice::shadow publish edge/x86_64 stale", stale_out.getvalue())
                 mode["publish"] = "conflict"
                 with self.assertRaisesRegex(RuntimeError, r'publish HTTP 409: \{"error":"object conflict"\}'):
                     MOD.main(deliver_args)
@@ -506,16 +518,20 @@ class ShadowReleaseTests(unittest.TestCase):
             self.assertNotIn(name, jobs["result"]["needs"])
             self.assertNotIn(name, jobs["publish"]["needs"])
 
-        # Publish uploads EFI-repacked packages using trusted $/ action refs
+        # Publish uploads EFI-repacked and module-signed packages using trusted $/ action refs
         pub_steps = jobs["publish"]["steps"]
-        efi_uploads = [s for s in pub_steps if s.get("uses") == "$/.github/actions/upload-packages"]
-        self.assertEqual({(s["with"]["dir"], s["with"]["arch"]) for s in efi_uploads}, {
+        repack_uploads = [s for s in pub_steps if s.get("uses") == "$/.github/actions/upload-packages"]
+        self.assertEqual({(s["with"]["dir"], s["with"]["arch"]) for s in repack_uploads}, {
             ("linux-omarchy", "x86_64"),
             ("linux-omarchy-efi-signed", "aarch64"),
             ("systemd-boot-omarchy-signed", "x86_64"),
             ("systemd-boot-omarchy-signed", "aarch64"),
             ("fwupd-efi-omarchy-signed", "x86_64"),
             ("fwupd-efi-omarchy-signed", "aarch64"),
+            ("linux-omarchy-modules", "x86_64"),
+            ("linux-omarchy-aarch64-modules", "aarch64"),
+            ("linux-omarchy-eevdf-modules", "x86_64"),
+            ("linux-omarchy-muqss-modules", "x86_64"),
         })
         self.assertFalse(any(str(s.get("uses", "")).startswith("./") for j in jobs.values() for s in j.get("steps", [])))
 
@@ -823,9 +839,11 @@ class ShadowReleaseTests(unittest.TestCase):
                     redir_calls += 1
                     raise urllib.error.URLError(TimeoutError("timed out"))
 
-                with mock.patch.object(MOD._NO_REDIRECT, "open", side_effect=timeout_open):
+                retry_err = io.StringIO()
+                with mock.patch.object(MOD._NO_REDIRECT, "open", side_effect=timeout_open), contextlib.redirect_stderr(retry_err):
                     with self.assertRaises(urllib.error.URLError):
                         MOD.find_index_artifact("omacom/omarchy-pkgs", "tok", 10, "a" * 40, "bar", "x86_64", "t1")
+                self.assertIn("retrying URLError:", retry_err.getvalue())
                 self.assertEqual(redir_calls, MOD.HTTP_MAX_ATTEMPTS)
                 self.assertEqual(sleep_mock.call_count, MOD.HTTP_MAX_ATTEMPTS - 1)
 
@@ -843,9 +861,11 @@ class ShadowReleaseTests(unittest.TestCase):
                 (rel_dir / "sources.json").write_text(json.dumps({"art-1-1-x86_64.pkg.tar.zst": 910}))
                 (rel_dir / "signatures.json").write_text("{}")
                 (rel_dir / "envelope.json").write_text("{}")
-                with mock.patch.object(MOD._NO_REDIRECT, "open", side_effect=timeout_open):
+                retry_err = io.StringIO()
+                with mock.patch.object(MOD._NO_REDIRECT, "open", side_effect=timeout_open), contextlib.redirect_stderr(retry_err):
                     with self.assertRaises(urllib.error.URLError):
                         MOD.main(["deliver", "--intake-url", f"{base}/intake", "--publish-url", f"{base}/publish", "--live-url", f"{base}/live", "--repo", "omacom/omarchy-pkgs", "--release-dir", str(rel_dir), "--db-dir", str(db_dir)])
+                self.assertIn("retrying URLError:", retry_err.getvalue())
                 self.assertEqual(redir_calls, MOD.HTTP_MAX_ATTEMPTS)
                 self.assertEqual(sleep_mock.call_count, MOD.HTTP_MAX_ATTEMPTS - 1)
 
@@ -976,5 +996,222 @@ class ShadowReleaseTests(unittest.TestCase):
                 self.assertIsNone(parsed[pb.parent.name], f"VCS recipe with pkgver() must be rejected: {pb.parent.name}")
 
 
+    def test_upload_packages_action_covers_largest_split_recipe(self):
+        action = yaml.safe_load((ROOT / ".github/actions/upload-packages/action.yml").read_text())
+        steps = action["runs"]["steps"]
+        prep = next(s for s in steps if s.get("id") == "prep")
+        slot_steps = [s for s in steps if str(s.get("if", "")).startswith("steps.prep.outputs.f")]
+        owners = json.loads((ROOT / "release/owners.json").read_text())["dirs"]
+        max_owned = max(len(d["names"]) + 1 for d in owners)
+        self.assertGreaterEqual(len(slot_steps), max_owned)
+        self.assertEqual(len(slot_steps), 256)
+        index_step = steps[-1]
+        self.assertTrue(str(index_step["uses"]).startswith("actions/upload-artifact@"))
+        for idx, step in enumerate(slot_steps, 1):
+            self.assertEqual(step["if"], f"steps.prep.outputs.f{idx} != ''")
+            self.assertEqual(step["uses"], index_step["uses"])
+            self.assertEqual(step["with"]["path"], f"${{{{ steps.prep.outputs.f{idx} }}}}")
+            self.assertIs(step["with"]["archive"], False)
+        self.assertEqual(MOD.static_pkgbuild_version("pkgname=foo\npkgver=1.0~rc1\npkgrel=1\n"), "1.0~rc1-1")
+        self.assertIsNone(MOD.static_pkgbuild_version("pkgname=foo\npkgver=~root\npkgrel=1\n"))
+
+        # Run prep script at exact 256 cap (including a tilde pkgver), then fail closed at 257.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src_dir, rtmp, gh_out = root / "pkgs", root / "rtmp", root / "out"
+            src_dir.mkdir()
+            rtmp.mkdir()
+            gh_out.write_text("")
+            for i in range(255):
+                (src_dir / f"firefox-i18n-lang{i:03d}-161.0.1-2-any.pkg.tar.zst").write_bytes(b"PKG")
+            tilde_name = "firefox-i18n-beta-161.0~rc1-1-any.pkg.tar.zst"
+            (src_dir / tilde_name).write_bytes(b"PKG")
+            env = {
+                **os.environ,
+                "DIR": "firefox-i18n",
+                "ARCH": "x86_64",
+                "TREE": "a" * 40,
+                "SRC": str(src_dir),
+                "RUNNER_TEMP": str(rtmp),
+                "GITHUB_OUTPUT": str(gh_out),
+            }
+            proc = subprocess.run(["bash", "-c", prep["run"]], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            out_lines = dict(line.split("=", 1) for line in gh_out.read_text().splitlines() if "=" in line)
+            self.assertIn("f256", out_lines)
+            self.assertNotIn("f257", out_lines)
+            idx_data = json.loads(Path(out_lines["index"]).read_text())
+            self.assertEqual(len(idx_data["packages"]), 256)
+            self.assertIn(tilde_name, [e["file"] for e in idx_data["packages"]])
+
+            (src_dir / "firefox-i18n-overflow-161.0.1-2-any.pkg.tar.zst").write_bytes(b"PKG")
+            gh_out.write_text("")
+            bad = subprocess.run(["bash", "-c", prep["run"]], env=env, capture_output=True, text=True, check=False)
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn("more than 256 package files", bad.stdout + bad.stderr)
+
+
+    def test_prepare_and_missing_cache_github_api_and_paginate_run_artifacts(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            sha1 = init_git(repo)
+
+            # Bump both foo (x86_64) and bar (x86_64 + aarch64, arch=any with 105 split files).
+            (repo / "pkgbuilds/foo/PKGBUILD").write_text("pkgname=foo\npkgver=2.0\npkgrel=1\n")
+            (repo / "pkgbuilds/bar/PKGBUILD").write_text("pkgname=bar\npkgver=2.0\npkgrel=1\n")
+            subprocess.check_call(["git", "-C", str(repo), "commit", "-am", "bump foo and bar"], stdout=subprocess.DEVNULL)
+            sha2 = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+            foo_tree = subprocess.check_output(["git", "-C", str(repo), "rev-parse", f"{sha2}:pkgbuilds/foo"], text=True).strip()
+            bar_tree = subprocess.check_output(["git", "-C", str(repo), "rev-parse", f"{sha2}:pkgbuilds/bar"], text=True).strip()
+
+            foo_bytes = make_pkg(root / "foo-2.0-1-x86_64.pkg.tar.zst", "foo", "2.0-1")
+            split_blobs: dict[int, bytes] = {}
+            bar_entries = []
+            run20_arts = [
+                {"id": 9001, "name": f"index-foo-x86_64-{foo_tree}.json", "expired": False, "created_at": "2026-12-01T00:00:00Z", "workflow_run": {"id": 20}},
+                {"id": 9002, "name": f"index-bar-x86_64-{bar_tree}.json", "expired": False, "created_at": "2026-12-01T00:00:00Z", "workflow_run": {"id": 20}},
+                {"id": 9003, "name": "foo-2.0-1-x86_64.pkg.tar.zst", "expired": False},
+            ]
+            split_blobs[9003] = foo_bytes
+            for i in range(105):
+                fname = f"bar-part{i:03d}-2.0-1-any.pkg.tar.zst"
+                raw = make_pkg(root / fname, f"bar-part{i:03d}", "2.0-1")
+                aid = 10000 + i
+                split_blobs[aid] = raw
+                run20_arts.append({"id": aid, "name": fname, "expired": False})
+                bar_entries.append({"file": fname, "sha256": sha256_bytes(raw), "size": len(raw)})
+
+            foo_idx = json.dumps({"package": "foo", "arch": "x86_64", "tree": foo_tree, "packages": [{"file": "foo-2.0-1-x86_64.pkg.tar.zst", "sha256": sha256_bytes(foo_bytes), "size": len(foo_bytes)}]}).encode()
+            bar_idx = json.dumps({"package": "bar", "arch": "x86_64", "tree": bar_tree, "packages": bar_entries}).encode()
+            split_blobs[9001] = foo_idx
+            split_blobs[9002] = bar_idx
+
+            db1, fl1 = make_db({
+                "foo-1.0-1": ("%FILENAME%\nfoo-1.0-1-x86_64.pkg.tar.zst\n\n%NAME%\nfoo\n\n%VERSION%\n1.0-1\n\n", "%FILES%\nusr/share/foo\n\n"),
+                "bar-1.0-1": ("%FILENAME%\nbar-1.0-1-any.pkg.tar.zst\n\n%NAME%\nbar\n\n%VERSION%\n1.0-1\n\n", "%FILES%\nusr/share/bar\n\n"),
+            })
+            m1 = json.dumps({
+                "generation": 1, "released_sha": sha1,
+                "objects": [
+                    {"name": MOD.DB_NAME, "kind": "database", "sha256": sha256_bytes(db1), "size": len(db1)},
+                    {"name": MOD.FILES_NAME, "kind": "database", "sha256": sha256_bytes(fl1), "size": len(fl1)},
+                ],
+            }).encode()
+            ptr1 = json.dumps({"manifest_sha256": sha256_bytes(m1)}).encode()
+
+            counts_lock = threading.Lock()
+            counts: dict[str, int] = {}
+
+            def bump(key: str) -> None:
+                with counts_lock:
+                    counts[key] = counts.get(key, 0) + 1
+
+            def dispatch(method, path, headers, body):
+                sp = urllib.parse.urlsplit(path)
+                p = sp.path
+                q = urllib.parse.parse_qs(sp.query)
+                if p.endswith("/current.json"):
+                    return 200, {}, ptr1
+                if p.endswith("/manifest.json"):
+                    return 200, {}, m1
+                if p.endswith("/manifest.sig"):
+                    return 200, {}, b"SIG1"
+                if p.endswith(f"/{MOD.DB_NAME}"):
+                    return 200, {}, db1
+                if p.endswith(f"/{MOD.FILES_NAME}"):
+                    return 200, {}, fl1
+                if p == "/api/repos/omacom/omarchy-pkgs/actions/runs/99/artifacts":
+                    bump("run99_arts")
+                    return 200, {}, json.dumps({"total_count": 0, "artifacts": []}).encode()
+                if p == "/api/repos/omacom/omarchy-pkgs/actions/runs/20/artifacts":
+                    bump("run20_arts")
+                    name = q.get("name", [""])[0]
+                    if name:
+                        matched = [a for a in run20_arts if a["name"] == name]
+                        return 200, {}, json.dumps({"total_count": len(matched), "artifacts": matched}).encode()
+                    per_page = int(q.get("per_page", ["100"])[0])
+                    page = int(q.get("page", ["1"])[0])
+                    start = (page - 1) * per_page
+                    return 200, {}, json.dumps({"total_count": len(run20_arts), "artifacts": run20_arts[start:start + per_page]}).encode()
+                if p == "/api/repos/omacom/omarchy-pkgs/actions/artifacts":
+                    name = q.get("name", [""])[0]
+                    bump(f"repo_art:{name}")
+                    matched = [a for a in run20_arts[:2] if a["name"] == name]
+                    return 200, {}, json.dumps({"total_count": len(matched), "artifacts": matched}).encode()
+                if p == "/api/repos/omacom/omarchy-pkgs/actions/runs/20":
+                    bump("run20_meta")
+                    return 200, {}, json.dumps({
+                        "status": "completed", "path": MOD.BUILD_PR_WORKFLOW, "event": "pull_request",
+                        "head_sha": sha2, "head_branch": "pr-bump",
+                        "repository": {"id": 1}, "head_repository": {"id": 1, "owner": {"login": "omacom"}},
+                    }).encode()
+                if p == "/api/repos/omacom/omarchy-pkgs/pulls":
+                    bump("pulls")
+                    return 200, {}, json.dumps([{
+                        "base": {"ref": "master"}, "merged_at": "2026-12-01T00:00:00Z",
+                        "merge_commit_sha": sha2, "head": {"sha": sha2, "repo": {"id": 1}},
+                    }]).encode()
+                if p.startswith("/api/repos/omacom/omarchy-pkgs/actions/artifacts/") and p.endswith("/zip"):
+                    aid = int(p.split("/")[-2])
+                    bump(f"zip:{aid}")
+                    return 302, {"Location": f"{base}/blob/{aid}"}, b""
+                if p.startswith("/blob/"):
+                    aid = int(p.split("/")[-1])
+                    if aid >= 10000:
+                        with counts_lock:
+                            counts["inflight"] = counts.get("inflight", 0) + 1
+                            counts["max_inflight"] = max(counts.get("max_inflight", 0), counts["inflight"])
+                        time.sleep(0.01)
+                        with counts_lock:
+                            counts["inflight"] -= 1
+                    return 200, {}, split_blobs[aid]
+                return 404, {}, b"404"
+
+            srv, base = start_server(dispatch)
+            orig_cwd, orig_api = os.getcwd(), MOD.GITHUB_API
+            orig_env = {k: os.environ.get(k) for k in ("GH_TOKEN", "GITHUB_OUTPUT")}
+            try:
+                os.chdir(repo)
+                MOD.GITHUB_API = f"{base}/api"
+                gh_out = root / "gh_out"
+                os.environ.update({"GH_TOKEN": "tok", "GITHUB_OUTPUT": str(gh_out)})
+
+                # 1. cmd_missing shares cache across x86_64 and aarch64 and skips primary index downloads.
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    self.assertEqual(MOD.main(["missing", "--repo-url", f"{base}/shadow", "--repo", "omacom/omarchy-pkgs", "--sha", sha2, "--run-id", "99"]), 0)
+                self.assertEqual(buf.getvalue(), "")
+                self.assertEqual(counts.get("run99_arts"), 1)
+                self.assertEqual(counts.get("run20_meta"), 1)
+                self.assertEqual(counts.get("pulls"), 1)
+                self.assertEqual(counts.get(f"repo_art:index-bar-x86_64-{bar_tree}.json"), 1)
+                self.assertEqual(counts.get("zip:9001", 0), 0)
+                self.assertEqual(counts.get("zip:9002", 0), 1)
+
+                # 2. cmd_prepare paginates /runs/20/artifacts (2 pages for 108 artifacts, not 106 queries)
+                # and downloads all 105 split packages + foo concurrently in deterministic order.
+                counts.clear()
+                out = root / "prep_x86"
+                self.assertEqual(MOD.main(["prepare", "--arch", "x86_64", "--repo-url", f"{base}/shadow", "--live-url", f"{base}/live", "--repo", "omacom/omarchy-pkgs", "--sha", sha2, "--run-id", "99", "--out", str(out)]), 0)
+                self.assertEqual(counts.get("run99_arts"), 1)
+                self.assertEqual(counts.get("run20_meta"), 1)
+                self.assertEqual(counts.get("pulls"), 1)
+                self.assertEqual(counts.get("run20_arts"), 2)
+                sources = json.loads((out / "sources.json").read_text())
+                expected_order = [e["file"] for e in bar_entries] + ["foo-2.0-1-x86_64.pkg.tar.zst"]
+                self.assertEqual(list(sources.keys()), expected_order)
+                self.assertEqual(len(sources), 106)
+                self.assertGreaterEqual(counts.get("max_inflight", 0), 2)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                os.chdir(orig_cwd)
+                MOD.GITHUB_API = orig_api
+                for k, v in orig_env.items():
+                    os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+
+
 if __name__ == "__main__":
-    unittest.main()
+    unittest.main(buffer=True)
