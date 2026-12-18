@@ -1,0 +1,184 @@
+Honor Aquamarine PQ_REFERENCE_LUMINANCE for HDR defaults
+
+When Aquamarine exposes a non-zero PQ_REFERENCE_LUMINANCE on an output
+(such as Apple DCP EDR panels with 100-nit PQ reference white), use it
+as the HDR image description's reference luminance instead of hardcoded
+203 nits.
+
+In applyMonitorRuleSoft(), default sdr_max_luminance to that reference
+luminance and sdr_min_luminance to HDR_MIN_LUMINANCE (0.005 nits,
+matching ST2084_PQ's transfer floor so pure black maps to exact PQ code
+0 without black lift or crush), unless the monitor rule explicitly
+overrides sdr_min_luminance or sdr_max_luminance.
+
+Needs IOutput::pqReferenceLuminance from aquamarine 0.16.0-1.8.
+
+Not yet upstream.
+
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+
+diff --git a/src/Compositor.cpp b/src/Compositor.cpp
+index 63a5d77..521310b 100644
+--- a/src/Compositor.cpp
++++ b/src/Compositor.cpp
+@@ -992,20 +992,24 @@ PImageDescription CCompositor::getHDRImageDescription() {
+         return getDefaultImageDescription();
+     }
+ 
+-    return State::monitorState()->monitors().size() == 1 && State::monitorState()->monitors()[0]->m_output &&
+-            State::monitorState()->monitors()[0]->m_output->parsedEDID.hdrMetadata.has_value() ?
+-        CImageDescription::from(SImageDescription{.transferFunction    = NColorManagement::CM_TRANSFER_FUNCTION_ST2084_PQ,
+-                                                  .primariesNameSet    = true,
+-                                                  .primariesNamed      = NColorManagement::CM_PRIMARIES_BT2020,
+-                                                  .primaries           = NColorManagement::getPrimaries(NColorManagement::CM_PRIMARIES_BT2020),
+-                                                  .masteringPrimaries  = State::monitorState()->monitors()[0]->getMasteringPrimaries(),
+-                                                  .luminances          = {.min       = State::monitorState()->monitors()[0]->minLuminance(HDR_MIN_LUMINANCE),
+-                                                                          .max       = State::monitorState()->monitors()[0]->maxLuminance(HDR_MAX_LUMINANCE),
+-                                                                          .reference = HDR_REF_LUMINANCE},
+-                                                  .masteringLuminances = State::monitorState()->monitors()[0]->getMasteringLuminances(),
+-                                                  .maxCLL              = State::monitorState()->monitors()[0]->maxCLL(),
+-                                                  .maxFALL             = State::monitorState()->monitors()[0]->maxFALL()}) :
+-        DEFAULT_HDR_IMAGE_DESCRIPTION;
++    const auto& monitors = State::monitorState()->monitors();
++    if (monitors.size() == 1 && monitors[0]->m_output && monitors[0]->m_output->parsedEDID.hdrMetadata.has_value()) {
++        const auto&    mon   = monitors[0];
++        const uint32_t pqRef = mon->pqReferenceLuminance();
++        return CImageDescription::from(SImageDescription{.transferFunction    = NColorManagement::CM_TRANSFER_FUNCTION_ST2084_PQ,
++                                                         .primariesNameSet    = true,
++                                                         .primariesNamed      = NColorManagement::CM_PRIMARIES_BT2020,
++                                                         .primaries           = NColorManagement::getPrimaries(NColorManagement::CM_PRIMARIES_BT2020),
++                                                         .masteringPrimaries  = mon->getMasteringPrimaries(),
++                                                         .luminances          = {.min       = mon->minLuminance(HDR_MIN_LUMINANCE),
++                                                                                 .max       = sc<uint32_t>(mon->maxLuminance(HDR_MAX_LUMINANCE)),
++                                                                                 .reference = pqRef > 0 ? pqRef : sc<uint32_t>(HDR_REF_LUMINANCE)},
++                                                         .masteringLuminances = mon->getMasteringLuminances(),
++                                                         .maxCLL              = sc<uint32_t>(mon->maxCLL()),
++                                                         .maxFALL             = sc<uint32_t>(mon->maxFALL())});
++    }
++
++    return DEFAULT_HDR_IMAGE_DESCRIPTION;
+ }
+ 
+ bool CCompositor::shouldChangePreferredImageDescription() {
+diff --git a/src/config/lua/bindings/LuaBindingsConfigRules.cpp b/src/config/lua/bindings/LuaBindingsConfigRules.cpp
+index 25b1c04..0bc668a 100644
+--- a/src/config/lua/bindings/LuaBindingsConfigRules.cpp
++++ b/src/config/lua/bindings/LuaBindingsConfigRules.cpp
+@@ -152,12 +152,14 @@ namespace {
+          }},
+         {"sdr_min_luminance", []() -> ILuaConfigValue* { return new CLuaConfigFloat(0.2F); },
+          [](ILuaConfigValue* v, CMonitorRuleParser& p) {
+-             p.rule().m_sdrMinLuminance = *sc<const Config::FLOAT*>(v->data());
++             p.rule().m_sdrMinLuminance    = *sc<const Config::FLOAT*>(v->data());
++             p.rule().m_sdrMinLuminanceSet = true;
+              return true;
+          }},
+         {"sdr_max_luminance", []() -> ILuaConfigValue* { return new CLuaConfigInt(80); },
+          [](ILuaConfigValue* v, CMonitorRuleParser& p) {
+-             p.rule().m_sdrMaxLuminance = sc<int>(*sc<const Config::INTEGER*>(v->data()));
++             p.rule().m_sdrMaxLuminance    = sc<int>(*sc<const Config::INTEGER*>(v->data()));
++             p.rule().m_sdrMaxLuminanceSet = true;
+              return true;
+          }},
+         {"min_luminance", []() -> ILuaConfigValue* { return new CLuaConfigFloat(-1.F); },
+diff --git a/src/config/shared/monitor/MonitorRule.cpp b/src/config/shared/monitor/MonitorRule.cpp
+index 9defa8b..f41eb13 100644
+--- a/src/config/shared/monitor/MonitorRule.cpp
++++ b/src/config/shared/monitor/MonitorRule.cpp
+@@ -18,7 +18,8 @@ eMonitorRuleComparisonResult CMonitorRule::compare(const CMonitorRule& other) co
+ 
+     // Soft props
+     const auto SAME_CM = other.m_cmType == m_cmType && other.m_sdrSaturation == m_sdrSaturation && other.m_sdrBrightness == m_sdrBrightness &&
+-        other.m_sdrMinLuminance == m_sdrMinLuminance && other.m_sdrMaxLuminance == m_sdrMaxLuminance && other.m_supportsWideColor == m_supportsWideColor &&
++        other.m_sdrMinLuminance == m_sdrMinLuminance && other.m_sdrMaxLuminance == m_sdrMaxLuminance && other.m_sdrMinLuminanceSet == m_sdrMinLuminanceSet &&
++        other.m_sdrMaxLuminanceSet == m_sdrMaxLuminanceSet && other.m_supportsWideColor == m_supportsWideColor &&
+         other.m_supportsHDR == m_supportsHDR && other.m_minLuminance == m_minLuminance && other.m_maxLuminance == m_maxLuminance && other.m_maxAvgLuminance == m_maxAvgLuminance &&
+         other.m_iccFile == m_iccFile;
+     const auto SAME_POS       = m_offset == other.m_offset;
+diff --git a/src/config/shared/monitor/MonitorRule.hpp b/src/config/shared/monitor/MonitorRule.hpp
+index b5ebb48..4135ab0 100644
+--- a/src/config/shared/monitor/MonitorRule.hpp
++++ b/src/config/shared/monitor/MonitorRule.hpp
+@@ -55,10 +55,12 @@ namespace Config {
+         Desktop::CReservedArea       m_reservedArea;
+         std::string                  m_iccFile;
+ 
+-        int                          m_supportsWideColor = 0;    // 0 - auto, 1 - force enable, -1 - force disable
+-        int                          m_supportsHDR       = 0;    // 0 - auto, 1 - force enable, -1 - force disable
+-        float                        m_sdrMinLuminance   = 0.2F; // SDR -> HDR
+-        int                          m_sdrMaxLuminance   = 80;   // SDR -> HDR
++        int                          m_supportsWideColor  = 0;     // 0 - auto, 1 - force enable, -1 - force disable
++        int                          m_supportsHDR        = 0;     // 0 - auto, 1 - force enable, -1 - force disable
++        float                        m_sdrMinLuminance    = 0.2F;  // SDR -> HDR
++        int                          m_sdrMaxLuminance    = 80;    // SDR -> HDR
++        bool                         m_sdrMinLuminanceSet = false;
++        bool                         m_sdrMaxLuminanceSet = false;
+ 
+         // Incorrect values will result in reduced luminance range or incorrect tonemapping. Shouldn't damage the HW. Use with care in case of a faulty monitor firmware.
+         float              m_minLuminance    = -1.F; // >= 0 overrides EDID
+diff --git a/src/output/Monitor.cpp b/src/output/Monitor.cpp
+index 0a17be3..24be701 100644
+--- a/src/output/Monitor.cpp
++++ b/src/output/Monitor.cpp
+@@ -618,8 +618,11 @@ bool CMonitor::applyMonitorRuleSoft(Config::CMonitorRule&& pMonitorRule) {
+ 
+         m_sdrEotf = m_activeMonitorRule.m_sdrEotf;
+ 
+-        m_sdrMinLuminance = m_activeMonitorRule.m_sdrMinLuminance;
+-        m_sdrMaxLuminance = m_activeMonitorRule.m_sdrMaxLuminance;
++        const uint32_t pqRef = pqReferenceLuminance();
++        m_sdrMinLuminance    = m_activeMonitorRule.m_sdrMinLuminanceSet ? m_activeMonitorRule.m_sdrMinLuminance :
++                                                                          (pqRef > 0 ? HDR_MIN_LUMINANCE : m_activeMonitorRule.m_sdrMinLuminance);
++        m_sdrMaxLuminance    = m_activeMonitorRule.m_sdrMaxLuminanceSet ? m_activeMonitorRule.m_sdrMaxLuminance :
++                                                                          (pqRef > 0 ? sc<int>(pqRef) : m_activeMonitorRule.m_sdrMaxLuminance);
+ 
+         m_minLuminance    = m_activeMonitorRule.m_minLuminance;
+         m_maxLuminance    = m_activeMonitorRule.m_maxLuminance;
+@@ -2351,6 +2354,10 @@ float CMonitor::maxCLL() {
+     return m_maxLuminance >= 0 ? m_maxLuminance : (m_output->parsedEDID.hdrMetadata.has_value() ? m_output->parsedEDID.hdrMetadata->desiredContentMaxLuminance : 0);
+ }
+ 
++uint32_t CMonitor::pqReferenceLuminance() const {
++    return m_output && m_output->pqReferenceLuminance > 0 ? m_output->pqReferenceLuminance : 0;
++}
++
+ bool CMonitor::wantsWideColor() {
+     return supportsWideColor() && (wantsHDR() || m_imageDescription->value().primariesNamed == CM_PRIMARIES_BT2020);
+ }
+@@ -2408,10 +2415,11 @@ NColorManagement::SImageDescription::SPCMasteringLuminances CMonitor::getMasteri
+ }
+ 
+ NColorManagement::PImageDescription CMonitor::getHDRImageDescription(NCMType::eCMType cmType) {
+-    const auto  masteringPrimaries = getMasteringPrimaries();
+-    const auto& defaultHDR         = DEFAULT_HDR_IMAGE_DESCRIPTION->value();
+-    const bool  edidPrimaries      = cmType == NCMType::CM_HDR_EDID;
+-    const auto  primaries =
++    const auto     masteringPrimaries = getMasteringPrimaries();
++    const auto&    defaultHDR         = DEFAULT_HDR_IMAGE_DESCRIPTION->value();
++    const bool     edidPrimaries      = cmType == NCMType::CM_HDR_EDID;
++    const uint32_t pqRef              = pqReferenceLuminance();
++    const auto     primaries =
+         edidPrimaries && m_output->parsedEDID.chromaticityCoords.has_value() ? masteringPrimaries : NColorManagement::getPrimaries(NColorManagement::CM_PRIMARIES_BT2020);
+ 
+     return CImageDescription::from({
+@@ -2422,7 +2430,7 @@ NColorManagement::PImageDescription CMonitor::getHDRImageDescription(NCMType::eC
+         .masteringPrimaries  = masteringPrimaries,
+         .luminances          = {.min       = minLuminance() >= 0 ? minLuminance() : defaultHDR.getTFMinLuminance(),
+                                 .max       = maxLuminance() > 0 ? sc<uint32_t>(maxLuminance()) : sc<uint32_t>(defaultHDR.getTFMaxLuminance()),
+-                                .reference = sc<uint32_t>(defaultHDR.getTFRefLuminance())},
++                                .reference = pqRef > 0 ? pqRef : sc<uint32_t>(defaultHDR.getTFRefLuminance())},
+         .masteringLuminances = getMasteringLuminances(),
+         .maxCLL              = maxCLL(),
+         .maxFALL             = maxFALL(),
+diff --git a/src/output/Monitor.hpp b/src/output/Monitor.hpp
+index c37e48c..1d0489c 100644
+--- a/src/output/Monitor.hpp
++++ b/src/output/Monitor.hpp
+@@ -333,6 +333,7 @@ namespace Monitor {
+         int                                                         maxAvgLuminance(int defaultValue = 80);
+         float                                                       maxFALL();
+         float                                                       maxCLL();
++        uint32_t                                                    pqReferenceLuminance() const;
+ 
+         bool                                                        wantsWideColor();
+         bool                                                        wantsHDR();
