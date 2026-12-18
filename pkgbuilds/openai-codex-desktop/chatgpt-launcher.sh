@@ -29,4 +29,10 @@ if [[ -n "${WAYLAND_DISPLAY:-}" || "${XDG_SESSION_TYPE:-}" == wayland ]]; then
   done
 fi
 
+# Opt in to compositor controls. ChatGPT sees fullscreen even while tiled.
+if [[ "${CHATGPT_HYPRLAND_CONTROLS:-}" == 1 && -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" && -n "${XDG_RUNTIME_DIR:-}" ]] &&
+  command -v hyprctl >/dev/null && [[ -x /usr/bin/python3 ]]; then
+  /usr/bin/python3 -I /usr/lib/chatgpt/chatgpt-controls.py "$$" </dev/null >/dev/null &
+fi
+
 exec /usr/lib/chatgpt/ChatGPT "${platform_flags[@]}" "${user_flags[@]}" "$@"
