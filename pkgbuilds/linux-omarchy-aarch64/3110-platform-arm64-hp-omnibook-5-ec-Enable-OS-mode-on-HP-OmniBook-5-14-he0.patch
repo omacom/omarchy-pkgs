@@ -1,0 +1,113 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CyberZenSec <217651867+CyberZenSec@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 20:03:34 -0600
+Subject: [PATCH] platform: arm64: hp-omnibook-5-ec: Enable OS mode on HP
+ OmniBook 5 14-he0
+
+On the HP OmniBook 5 Laptop 14-he0xxx (board 8E33, BIOS F.07), HP's Insyde UEFI only sets bit 0 of EC register 0x01 (I2C6.CM01, 2 bytes, helpers RD01/WC01/RW03 in SSDT2) when launching a boot entry labeled "Windows Boot Manager". Booting any other entry (such as "Omarchy Boot" or a live USB ISO) leaves CM01 at 0x00 0x00 and keeps the Nuvoton EC in pre-OS mode, leaving top-row brightness/volume/mute hotkeys (HID Report ID 0x09), Fn+Left Shift, and keyboard backlighting dead.
+
+Add hpec_enable_os_mode() to read-modify-write bit 0 of register 0x01 (no-op if already set, followed by SSDT2's 5 ms settle delay) during probe and resume for hp,omnibook-5-14-he0-ec, keeping hp,omnibook-5-16-bf1xxx-ec unchanged.
+---
+ drivers/platform/arm64/hp-omnibook-5-ec.c | 47 +++++++++++++++++++++++
+ 1 file changed, 47 insertions(+)
+
+diff --git a/drivers/platform/arm64/hp-omnibook-5-ec.c b/drivers/platform/arm64/hp-omnibook-5-ec.c
+index a4d0be0..78501c0 100644
+--- a/drivers/platform/arm64/hp-omnibook-5-ec.c
++++ b/drivers/platform/arm64/hp-omnibook-5-ec.c
+@@ -26,6 +26,14 @@
+ 
+ /* The pending event, cleared by writing 0 (HP's IC10.INTR, field CMD5) */
+ #define HPEC_EVENT		0x00
++/*
++ * OS mode state register (HP's I2C6.CM01, 2 bytes, helpers RD01/WC01/RW03).
++ * HP's Insyde UEFI sets bit 0 only when launching an entry labeled "Windows
++ * Boot Manager"; without it the EC stays in pre-OS mode and leaves top-row
++ * media/brightness keys and keyboard backlighting disabled.
++ */
++#define HPEC_OS_MODE		0x01
++#define HPEC_OS_MODE_READY	BIT(0)
+ /* Modern standby state, as on Qualcomm's reference EC (HP's IC10.FC23) */
+ #define HPEC_STANDBY		0x23
+ #define HPEC_STANDBY_EXIT	0x00
+@@ -68,17 +76,20 @@
+ struct hpec_config {
+ 	u8 thermistors[HPEC_THERMISTOR_COUNT];
+ 	bool has_fn_lock;
++	bool set_os_mode;
+ };
+ 
+ /* The four thermistors HP's thermal zones enable, in their order */
+ static const struct hpec_config hpec_bf1xxx_cfg = {
+ 	.thermistors = { 0x00, 0x07, 0x04, 0x0a },
+ 	.has_fn_lock = true,
++	.set_os_mode = false,
+ };
+ 
+ static const struct hpec_config hpec_14_he0_cfg = {
+ 	.thermistors = { 0x00, 0x01, 0x05, 0x06 },
+ 	.has_fn_lock = false,
++	.set_os_mode = true,
+ };
+ 
+ static const char * const hpec_thermistor_labels[HPEC_THERMISTOR_COUNT] = {
+@@ -410,6 +421,32 @@ static const struct attribute_group hpec_group = {
+ };
+ __ATTRIBUTE_GROUPS(hpec);
+ 
++static int hpec_enable_os_mode(struct hpec *ec)
++{
++	u8 state[2];
++	int ret;
++
++	guard(mutex)(&ec->lock);
++
++	ret = i2c_smbus_read_i2c_block_data(ec->client, HPEC_OS_MODE,
++					    sizeof(state), state);
++	if (ret < 0)
++		return ret;
++	if (ret != sizeof(state))
++		return -EIO;
++
++	if (state[0] & HPEC_OS_MODE_READY)
++		return 0;
++
++	state[0] |= HPEC_OS_MODE_READY;
++	ret = i2c_smbus_write_i2c_block_data(ec->client, HPEC_OS_MODE,
++					     sizeof(state), state);
++	if (!ret)
++		fsleep(5000);
++
++	return ret;
++}
++
+ static int hpec_probe(struct i2c_client *client)
+ {
+ 	struct device *dev = &client->dev;
+@@ -437,6 +474,12 @@ static int hpec_probe(struct i2c_client *client)
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "EC does not answer\n");
+ 
++	if (ec->cfg->set_os_mode) {
++		ret = hpec_enable_os_mode(ec);
++		if (ret)
++			dev_warn(dev, "cannot enable EC OS mode: %d\n", ret);
++	}
++
+ 	ec->input = devm_input_allocate_device(dev);
+ 	if (!ec->input)
+ 		return -ENOMEM;
+@@ -518,6 +561,10 @@ static int hpec_resume(struct device *dev)
+ 	ret = ret ?: err;
+ 	err = hpec_command(ec, HPEC_OS_FLAG, HPEC_OS_FLAG_DISPLAY_OFF, NULL);
+ 	ret = ret ?: err;
++	if (ec->cfg->set_os_mode) {
++		err = hpec_enable_os_mode(ec);
++		ret = ret ?: err;
++	}
+ 
+ 	if (ec->client->irq > 0)
+ 		enable_irq(ec->client->irq);
+-- 
+2.56.1
+
