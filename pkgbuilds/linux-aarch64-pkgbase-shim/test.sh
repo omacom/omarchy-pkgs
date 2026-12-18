@@ -117,10 +117,11 @@ echo 'ok - a pkgbase naming another package is reported and preserved'
   # shellcheck disable=SC2329 # Invoked by the shim in a child shell.
   cp() { return 1; }
   export -f cp
-  if run_shim usr/lib/modules/test/; then
+  if run_shim usr/lib/modules/test/ 2>"$scratch/copy-err"; then
     echo 'not ok - a failed image copy was accepted' >&2
     exit 1
   fi
+  grep -Fq 'failed to copy' "$scratch/copy-err" || { cat "$scratch/copy-err" >&2; exit 1; }
   [[ $(<"$modules/vmlinuz") == package-owned ]]
 )
 echo 'ok - failed copies preserve the previous kernel image'

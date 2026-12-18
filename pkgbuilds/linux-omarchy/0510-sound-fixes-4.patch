@@ -1,0 +1,375 @@
+diff --git a/sound/core/compress_offload.c b/sound/core/compress_offload.c
+--- a/sound/core/compress_offload.c
++++ b/sound/core/compress_offload.c
+@@ -796,8 +796,8 @@ snd_compr_set_metadata(struct snd_compr_stream *stream, unsigned long arg)
+ 		return -EFAULT;
+ 
+ 	retval = stream->ops->set_metadata(stream, &metadata);
+-	stream->metadata_set = true;
+-
++	if (!retval)
++		stream->metadata_set = true;
+ 	return retval;
+ }
+ 
+diff --git a/sound/core/memalloc.c b/sound/core/memalloc.c
+--- a/sound/core/memalloc.c
++++ b/sound/core/memalloc.c
+@@ -294,17 +294,21 @@ static void *do_alloc_pages(struct device *dev, size_t size, dma_addr_t *addr,
+ 	if (!p)
+ 		return NULL;
+ 	*addr = page_to_phys(virt_to_page(p));
+-	if (!dev)
++	if (!dev || !dev->coherent_dma_mask)
+ 		return p;
+ 	if ((*addr + size - 1) & ~dev->coherent_dma_mask) {
+-		if (IS_ENABLED(CONFIG_ZONE_DMA32) && !(gfp & GFP_DMA32)) {
++		if (IS_ENABLED(CONFIG_ZONE_DMA32) && !(gfp & (GFP_DMA32 | GFP_DMA))) {
++			free_pages_exact(p, size);
+ 			gfp |= GFP_DMA32;
+ 			goto again;
+ 		}
+ 		if (IS_ENABLED(CONFIG_ZONE_DMA) && !(gfp & GFP_DMA)) {
++			free_pages_exact(p, size);
+ 			gfp = (gfp & ~GFP_DMA32) | GFP_DMA;
+ 			goto again;
+ 		}
++		free_pages_exact(p, size);
++		return NULL;
+ 	}
+ #ifdef CONFIG_X86
+ 	if (wc)
+diff --git a/sound/core/oss/pcm_oss.c b/sound/core/oss/pcm_oss.c
+--- a/sound/core/oss/pcm_oss.c
++++ b/sound/core/oss/pcm_oss.c
+@@ -1074,12 +1074,12 @@ static int snd_pcm_oss_change_params_locked(struct snd_pcm_substream *substream)
+ 		goto failure;
+ 	}
+ 
+-	runtime->oss.params = 0;
+ 	runtime->oss.prepare = 1;
+ 	runtime->oss.buffer_used = 0;
+ 	err = snd_pcm_runtime_buffer_set_silence(runtime);
+ 	if (err < 0)
+ 		goto failure;
++	runtime->oss.params = 0;
+ 
+ 	runtime->oss.period_frames = snd_pcm_alsa_frames(substream, oss_period_size);
+ 
+diff --git a/sound/hda/codecs/ca0132.c b/sound/hda/codecs/ca0132.c
+--- a/sound/hda/codecs/ca0132.c
++++ b/sound/hda/codecs/ca0132.c
+@@ -8421,8 +8421,6 @@ static int ae5_strip_send_frame(struct hda_codec *codec, const u32 *grb_colors,
+ 		u32 ser_base[4], ser_clk[4], ser_out[4];
+ 	} saved;
+ 	__le32 *dst;
+-	int word_idx = 0;
+-	int frame_words;
+ 	int led, w, i;
+ 	int retries = 20; /* ~100ms max */
+ 
+@@ -8470,38 +8468,25 @@ static int ae5_strip_send_frame(struct hda_codec *codec, const u32 *grb_colors,
+ 		usleep_range(5000, 10000);
+ 	}
+ 
+-	/* 1. Populate the 32KB DMA buffer with repeating WS2812 frames + reset gaps */
++	/* 1. Populate the 32KB DMA buffer: 1 WS2812 frame + reset gap, rest zero */
+ 	memset(dmab.area, 0, AE5_STRIP_DMA_SIZE);
+ 	dst = (__le32 *)dmab.area;
+ 
+-	/* Words per frame: preamble + (num_leds * words_per_led) + reset gap */
+-	frame_words = AE5_STRIP_PREAMBLE_WORDS + (num_leds * AE5_STRIP_WORDS_PER_LED) +
+-		      AE5_STRIP_RESET_GAP_WORDS;
++	/* Preamble per Windows CtxHda FUN_00042944 */
++	for (w = 0; w < AE5_STRIP_PREAMBLE_WORDS; w++)
++		*dst++ = 0;
+ 
+-	while (word_idx + frame_words <= AE5_STRIP_TOTAL_WORDS) {
+-		/* Preamble per Windows CtxHda FUN_00042944 */
+-		for (w = 0; w < AE5_STRIP_PREAMBLE_WORDS; w++) {
+-			*dst++ = 0;
+-			word_idx++;
+-		}
+-		/* LEDs */
+-		for (led = 0; led < num_leds; led++) {
+-			ae5_strip_encode_24(grb_colors[led], enc_words);
+-			for (w = 0; w < AE5_STRIP_WORDS_PER_LED; w++) {
+-				*dst++ = cpu_to_le32(enc_words[w]);
+-				word_idx++;
+-			}
+-		}
+-		/* Zero reset gap (> 1.8 ms; WS2812 requires > 50 us low) */
+-		for (w = 0; w < AE5_STRIP_RESET_GAP_WORDS; w++) {
+-			*dst++ = 0;
+-			word_idx++;
+-		}
++	/* LEDs */
++	for (led = 0; led < num_leds; led++) {
++		ae5_strip_encode_24(grb_colors[led], enc_words);
++		for (w = 0; w < AE5_STRIP_WORDS_PER_LED; w++)
++			*dst++ = cpu_to_le32(enc_words[w]);
+ 	}
+-	while (word_idx < AE5_STRIP_TOTAL_WORDS) {
++
++	/* Zero reset gap (> 1.8 ms; WS2812 requires > 50 us low) */
++	for (w = 0; w < AE5_STRIP_RESET_GAP_WORDS; w++)
+ 		*dst++ = 0;
+-		word_idx++;
+-	}
++
+ 	/* Ensure DMA buffer writes are committed before triggering the HDA stream */
+ 	wmb();
+ 
+@@ -8572,12 +8557,13 @@ static int ae5_strip_send_frame(struct hda_codec *codec, const u32 *grb_colors,
+ 	/* 3. Trigger stream transmission on HDA link */
+ 	snd_hdac_dsp_trigger(hstr, true);
+ 	/*
+-	 * WS2812 latches on the >50us reset gap after one frame. The 32KB buffer holds ~64
+-	 * repeating frame+reset cycles; at ~1.4ms/frame a 15ms run transmits ~10 complete
+-	 * cycles - more than enough to latch reliably. Keep it short so rapid sysfs writes
+-	 * (OpenRGB effects/theme changes) are not serialized behind a 1s blocking sleep.
++	 * WS2812 latches on the >50us reset gap after the frame. At 44.1kHz stereo
++	 * (88.2k words/s), a 100-LED frame + reset gap is 488 words (~5.5ms); a 10-LED
++	 * strip is 128 words (~1.5ms). Sleeping 8-10ms guarantees the entire frame and
++	 * latch reset have completed. The remainder of the 32KB buffer is zero-filled,
++	 * so stopping the stream during the trailing zeros never truncates an active LED.
+ 	 */
+-	usleep_range(15000, 20000);
++	usleep_range(8000, 10000);
+ 	snd_hdac_dsp_trigger(hstr, false);
+ 	codec_dbg(codec, "AE5 strip: trigger complete\n");
+ 
+diff --git a/sound/hda/codecs/realtek/alc269.c b/sound/hda/codecs/realtek/alc269.c
+--- a/sound/hda/codecs/realtek/alc269.c
++++ b/sound/hda/codecs/realtek/alc269.c
+@@ -2688,6 +2688,23 @@ static void asus_tx300_automute(struct hda_codec *codec)
+ 		spec->gen.mute_bits |= (1ULL << 0x14);
+ }
+ 
++static void alc282_fixup_hp_250g6(struct hda_codec *codec,
++				  const struct hda_fixup *fix, int action)
++{
++	if (action != HDA_FIXUP_ACT_INIT)
++		return;
++
++	alc_write_coef_idx(codec, 0x6d, 0x0900);
++
++	/* filter block: disable, load coefficients, re-enable */
++	alc_write_coef_idx(codec, 0x22, 0x400a);
++	alc_write_coef_idx(codec, 0x24, 0x1ec4);
++	alc_write_coef_idx(codec, 0x39, 0x1ea9);
++	alc_write_coef_idx(codec, 0x44, 0x1f61);
++	alc_write_coef_idx(codec, 0x4f, 0x1fb0);
++	alc_write_coef_idx(codec, 0x22, 0xe04a);
++}
++
+ static void alc282_fixup_asus_tx300(struct hda_codec *codec,
+ 				    const struct hda_fixup *fix, int action)
+ {
+@@ -4232,6 +4249,7 @@ enum {
+ 	ALC269VB_FIXUP_ORDISSIMO_EVE2,
+ 	ALC283_FIXUP_CHROME_BOOK,
+ 	ALC283_FIXUP_SENSE_COMBO_JACK,
++	ALC282_FIXUP_HP_250G6_EQ,
+ 	ALC282_FIXUP_ASUS_TX300,
+ 	ALC283_FIXUP_INT_MIC,
+ 	ALC290_FIXUP_MONO_SPEAKERS,
+@@ -4334,6 +4352,7 @@ enum {
+ 	ALC298_FIXUP_HUAWEI_MBX_STEREO,
+ 	ALC295_FIXUP_HP_X360,
+ 	ALC295_FIXUP_HP_PAVILION_X360,
++	ALC295_FIXUP_HP_CW1XXX,
+ 	ALC221_FIXUP_HP_HEADSET_MIC,
+ 	ALC285_FIXUP_LENOVO_HEADPHONE_NOISE,
+ 	ALC295_FIXUP_HP_AUTO_MUTE,
+@@ -5199,6 +5218,10 @@ static const struct hda_fixup alc269_fixups[] = {
+ 		.chained = true,
+ 		.chain_id = ALC283_FIXUP_CHROME_BOOK,
+ 	},
++	[ALC282_FIXUP_HP_250G6_EQ] = {
++		.type = HDA_FIXUP_FUNC,
++		.v.func = alc282_fixup_hp_250g6,
++	},
+ 	[ALC282_FIXUP_ASUS_TX300] = {
+ 		.type = HDA_FIXUP_FUNC,
+ 		.v.func = alc282_fixup_asus_tx300,
+@@ -5834,6 +5857,16 @@ static const struct hda_fixup alc269_fixups[] = {
+ 		.chained = true,
+ 		.chain_id = ALC295_FIXUP_HP_X360
+ 	},
++	[ALC295_FIXUP_HP_CW1XXX] = {
++		.type = HDA_FIXUP_VERBS,
++		.v.verbs = (const struct hda_verb[]) {
++			{ 0x20, AC_VERB_SET_COEF_INDEX, 0x0d },
++			{ 0x20, AC_VERB_SET_PROC_COEF, 0xa023 },
++			{}
++		},
++		.chained = true,
++		.chain_id = ALC295_FIXUP_HP_X360
++	},
+ 	[ALC221_FIXUP_HP_HEADSET_MIC] = {
+ 		.type = HDA_FIXUP_PINS,
+ 		.v.pins = (const struct hda_pintbl[]) {
+@@ -7723,6 +7756,7 @@ static const struct hda_quirk alc269_fixup_tbl[] = {
+ 	SND_PCI_QUIRK(0x103c, 0x827f, "HP x360", ALC269_FIXUP_HP_MUTE_LED_MIC3),
+ 	SND_PCI_QUIRK(0x103c, 0x82bf, "HP G3 mini", ALC221_FIXUP_HP_MIC_NO_PRESENCE),
+ 	SND_PCI_QUIRK(0x103c, 0x82c0, "HP G3 mini premium", ALC221_FIXUP_HP_MIC_NO_PRESENCE),
++	SND_PCI_QUIRK(0x103c, 0x832e, "HP 250 G6", ALC282_FIXUP_HP_250G6_EQ),
+ 	SND_PCI_QUIRK(0x103c, 0x83b9, "HP Spectre x360", ALC269_FIXUP_HP_MUTE_LED_MIC3),
+ 	SND_PCI_QUIRK(0x103c, 0x841c, "HP Pavilion 15-CK0xx", ALC269_FIXUP_HP_MUTE_LED_MIC3),
+ 	HDA_CODEC_QUIRK(0x103c, 0x8486, "HP Pavilion x360", ALC295_FIXUP_HP_PAVILION_X360),
+@@ -7747,6 +7781,7 @@ static const struct hda_quirk alc269_fixup_tbl[] = {
+ 	SND_PCI_QUIRK(0x103c, 0x8603, "HP Omen 17-cb0xxx", ALC285_FIXUP_HP_MUTE_LED),
+ 	SND_PCI_QUIRK(0x103c, 0x860c, "HP ZBook 17 G6", ALC285_FIXUP_HP_GPIO_AMP_INIT),
+ 	SND_PCI_QUIRK(0x103c, 0x860f, "HP ZBook 15 G6", ALC285_FIXUP_HP_GPIO_AMP_INIT),
++	SND_PCI_QUIRK(0x103c, 0x8615, "HP Pavilion 15-cw1xxx", ALC295_FIXUP_HP_CW1XXX),
+ 	SND_PCI_QUIRK(0x103c, 0x861f, "HP Elite Dragonfly G1", ALC285_FIXUP_HP_GPIO_AMP_INIT),
+ 	SND_PCI_QUIRK(0x103c, 0x864f, "HP Laptop 15-dy0xxx", ALC236_FIXUP_HP_MUTE_LED_COEFBIT2),
+ 	SND_PCI_QUIRK(0x103c, 0x869d, "HP", ALC236_FIXUP_HP_MUTE_LED),
+@@ -7779,6 +7814,7 @@ static const struct hda_quirk alc269_fixup_tbl[] = {
+ 	SND_PCI_QUIRK(0x103c, 0x8786, "HP OMEN 15", ALC285_FIXUP_HP_MUTE_LED),
+ 	SND_PCI_QUIRK(0x103c, 0x8787, "HP OMEN 15", ALC285_FIXUP_HP_MUTE_LED),
+ 	SND_PCI_QUIRK(0x103c, 0x8788, "HP OMEN 15", ALC285_FIXUP_HP_MUTE_LED),
++	SND_PCI_QUIRK(0x103c, 0x878a, "HP OMEN 15t-ek000", ALC245_FIXUP_HP_MUTE_LED_COEFBIT),
+ 	SND_PCI_QUIRK(0x103c, 0x87b2, "HP Pavilion Gaming Laptop 15-ec1xxx", ALC285_FIXUP_HP_MUTE_LED),
+ 	SND_PCI_QUIRK(0x103c, 0x87b7, "HP Laptop 14-fq0xxx", ALC236_FIXUP_HP_MUTE_LED_COEFBIT2),
+ 	SND_PCI_QUIRK(0x103c, 0x87c8, "HP", ALC287_FIXUP_HP_GPIO_LED),
+@@ -7865,6 +7901,7 @@ static const struct hda_quirk alc269_fixup_tbl[] = {
+ 	SND_PCI_QUIRK(0x103c, 0x89da, "HP Spectre x360 14t-ea100", ALC245_FIXUP_HP_SPECTRE_X360_EU0XXX),
+ 	SND_PCI_QUIRK(0x103c, 0x89e7, "HP Elite x2 G9", ALC245_FIXUP_CS35L41_SPI_2_HP_GPIO_LED),
+ 	SND_PCI_QUIRK(0x103c, 0x89f6, "HP Pavilion 15-eg2xxx", ALC287_FIXUP_HP_GPIO_LED),
++	SND_PCI_QUIRK(0x103c, 0x89fa, "HP Pavilion Aero Laptop 13-be1xxx", ALC287_FIXUP_HP_GPIO_LED),
+ 	SND_PCI_QUIRK(0x103c, 0x8a05, "HP Dragonfly Folio G3 2-in-1", ALC245_FIXUP_CS35L41_SPI_4_HP_GPIO_LED),
+ 	SND_PCI_QUIRK(0x103c, 0x8a06, "HP Dragonfly Folio G3 2-in-1", ALC245_FIXUP_CS35L41_SPI_4_HP_GPIO_LED),
+ 	SND_PCI_QUIRK(0x103c, 0x8a0e, "HP Pavilion Laptop 15-eh2xxx", ALC287_FIXUP_HP_GPIO_LED),
+@@ -8016,6 +8053,7 @@ static const struct hda_quirk alc269_fixup_tbl[] = {
+ 	SND_PCI_QUIRK(0x103c, 0x8ca2, "HP ZBook Power", ALC236_FIXUP_HP_GPIO_LED),
+ 	SND_PCI_QUIRK(0x103c, 0x8ca4, "HP ZBook Fury", ALC245_FIXUP_CS35L41_SPI_2_HP_GPIO_LED),
+ 	SND_PCI_QUIRK(0x103c, 0x8ca7, "HP ZBook Fury", ALC245_FIXUP_CS35L41_SPI_2_HP_GPIO_LED),
++	SND_PCI_QUIRK(0x103c, 0x8cac, "HP Laptop 15-fd1xxx", ALC236_FIXUP_HP_MUTE_LED_MICMUTE_GPIO),
+ 	SND_PCI_QUIRK(0x103c, 0x8caf, "HP Elite mt645 G8 Mobile Thin Client", ALC236_FIXUP_HP_MUTE_LED_MICMUTE_VREF),
+ 	SND_PCI_QUIRK(0x103c, 0x8cbc, "HP Pavilion Laptop 16-ag0xxx", ALC245_FIXUP_HP_X360_MUTE_LEDS),
+ 	SND_PCI_QUIRK(0x103c, 0x8cbd, "HP Pavilion Aero Laptop 13-bg0xxx", ALC245_FIXUP_HP_X360_MUTE_LEDS),
+@@ -8131,6 +8169,7 @@ static const struct hda_quirk alc269_fixup_tbl[] = {
+ 	SND_PCI_QUIRK(0x1043, 0x1024, "ASUS Zephyrus G14 2025", ALC285_FIXUP_ASUS_GA403U_HEADSET_MIC),
+ 	SND_PCI_QUIRK(0x1043, 0x1032, "ASUS VivoBook X513EA", ALC256_FIXUP_ASUS_MIC_NO_PRESENCE),
+ 	SND_PCI_QUIRK(0x1043, 0x1034, "ASUS GU605C", ALC285_FIXUP_ASUS_GU605_SPI_SPEAKER2_TO_DAC1),
++	SND_PCI_QUIRK(0x103c, 0x900c, "HP ZBook Ultra G1a 14", ALC285_FIXUP_HP_GPIO_LED),
+ 	SND_PCI_QUIRK(0x1043, 0x103e, "ASUS X540SA", ALC256_FIXUP_ASUS_MIC),
+ 	SND_PCI_QUIRK(0x1043, 0x103f, "ASUS TX300", ALC282_FIXUP_ASUS_TX300),
+ 	SND_PCI_QUIRK(0x1043, 0x1044, "ASUS GA403UM", ALC285_FIXUP_ASUS_GA403U_HEADSET_MIC),
+@@ -8361,6 +8400,7 @@ static const struct hda_quirk alc269_fixup_tbl[] = {
+ 	SND_PCI_QUIRK(0x1462, 0xb171, "Cubi N 8GL (MS-B171)", ALC283_FIXUP_HEADSET_MIC),
+ 	SND_PCI_QUIRK(0x152d, 0x1082, "Quanta NL3", ALC269_FIXUP_LIFEBOOK),
+ 	SND_PCI_QUIRK(0x152d, 0x1262, "Huawei NBLB-WAX9N", ALC2XX_FIXUP_HEADSET_MIC),
++	SND_PCI_QUIRK(0x152d, 0x1577, "THUNDEROBOT Gravity16G2Pro", ALC256_FIXUP_XIAOMI_PRO15_RESUME),
+ 	SND_PCI_QUIRK(0x1558, 0x0353, "Clevo V35[05]SN[CDE]Q", ALC256_FIXUP_SYSTEM76_MIC_NO_PRESENCE),
+ 	SND_PCI_QUIRK(0x1558, 0x1323, "Clevo N130ZU", ALC293_FIXUP_SYSTEM76_MIC_NO_PRESENCE),
+ 	SND_PCI_QUIRK(0x1558, 0x1325, "Clevo N15[01][CW]U", ALC293_FIXUP_SYSTEM76_MIC_NO_PRESENCE),
+@@ -8595,6 +8635,8 @@ static const struct hda_quirk alc269_fixup_tbl[] = {
+ 	SND_PCI_QUIRK(0x17aa, 0x3886, "Y780 VECO DUAL", ALC287_FIXUP_TAS2781_I2C),
+ 	SND_PCI_QUIRK(0x17aa, 0x3891, "Lenovo Yoga Pro 7 14AHP9", ALC287_FIXUP_YOGA9_14IAP7_BASS_SPK_PIN),
+ 	SND_PCI_QUIRK(0x17aa, 0x38a5, "Y580P AMD dual", ALC287_FIXUP_TAS2781_I2C),
++	/* Yoga Pro 7 14ASP9 shares PCI SSID 17aa:38a7 with Y780P; match on codec SSID */
++	HDA_CODEC_QUIRK(0x17aa, 0x3903, "Lenovo Yoga Pro 7 14ASP9", ALC287_FIXUP_YOGA9_14IAP7_BASS_SPK_PIN),
+ 	SND_PCI_QUIRK(0x17aa, 0x38a7, "Y780P AMD YG dual", ALC287_FIXUP_TAS2781_I2C),
+ 	SND_PCI_QUIRK(0x17aa, 0x38a8, "Y780P AMD VECO dual", ALC287_FIXUP_TAS2781_I2C),
+ 	SND_PCI_QUIRK(0x17aa, 0x38a9, "Thinkbook 16P", ALC287_FIXUP_MG_RTKC_CSAMP_CS35L41_I2C_THINKPAD),
+@@ -8609,6 +8651,10 @@ static const struct hda_quirk alc269_fixup_tbl[] = {
+ 	SND_PCI_QUIRK(0x17aa, 0x38b5, "Legion Slim 7 16IRH8", ALC287_FIXUP_CS35L41_I2C_2),
+ 	SND_PCI_QUIRK(0x17aa, 0x38b6, "Legion Slim 7 16APH8", ALC287_FIXUP_CS35L41_I2C_2),
+ 	SND_PCI_QUIRK(0x17aa, 0x38b7, "Legion Slim 7 16APH8", ALC287_FIXUP_CS35L41_I2C_2),
++	/* Lenovo V14 G2 ITL has PCI SSID 17aa:380e and codec SSID 17aa:38b7, which
++	 * falls back to the Legion Slim 7 16APH8 entry above; this must come after it
++	 */
++	HDA_CODEC_QUIRK(0x17aa, 0x38b7, "Lenovo V14 G2 ITL", ALC269_FIXUP_LENOVO_XPAD_ACPI),
+ 	SND_PCI_QUIRK(0x17aa, 0x38b8, "Yoga S780-14.5 proX AMD YC Dual", ALC287_FIXUP_TAS2781_I2C),
+ 	SND_PCI_QUIRK(0x17aa, 0x38b9, "Yoga S780-14.5 proX AMD LX Dual", ALC287_FIXUP_TAS2781_I2C),
+ 	SND_PCI_QUIRK(0x17aa, 0x38ba, "Yoga S780-14.5 Air AMD quad YC", ALC287_FIXUP_TAS2781_I2C),
+diff --git a/sound/hda/codecs/side-codecs/cs35l41_hda_property.c b/sound/hda/codecs/side-codecs/cs35l41_hda_property.c
+--- a/sound/hda/codecs/side-codecs/cs35l41_hda_property.c
++++ b/sound/hda/codecs/side-codecs/cs35l41_hda_property.c
+@@ -83,18 +83,18 @@ static const struct cs35l41_config cs35l41_config_table[] = {
+ 	{ "103C8C4F", 2, INTERNAL, { CS35L41_LEFT, CS35L41_RIGHT, 0, 0 }, 0, 1, -1, 1000, 4100, 24 },
+ 	{ "103C8C50", 2, INTERNAL, { CS35L41_LEFT, CS35L41_RIGHT, 0, 0 }, 0, 1, -1, 1000, 4100, 24 },
+ 	{ "103C8C51", 2, INTERNAL, { CS35L41_LEFT, CS35L41_RIGHT, 0, 0 }, 0, 1, -1, 1000, 4100, 24 },
+-	{ "103C8CDD", 2, INTERNAL, { CS35L41_LEFT, CS35L41_RIGHT, 0, 0 }, 0, 1, -1, 1000, 4100, 24 },
+-	{ "103C8CDE", 2, INTERNAL, { CS35L41_LEFT, CS35L41_RIGHT, 0, 0 }, 0, 1, -1, 1000, 3900, 24 },
++	{ "103C8CDD", 2, INTERNAL, { CS35L41_LEFT, CS35L41_RIGHT, 0, 0 }, 0, 1, -1, 1000, 4000, 24 },
++	{ "103C8CDE", 2, INTERNAL, { CS35L41_LEFT, CS35L41_RIGHT, 0, 0 }, 0, 1, -1, 1000, 4000, 24 },
+ 	{ "103C8E11", 2, INTERNAL, { CS35L41_LEFT, CS35L41_RIGHT, 0, 0 }, 0, 1, -1, 1000, 4000, 24 },
+ 	{ "103C8E12", 2, INTERNAL, { CS35L41_LEFT, CS35L41_RIGHT, 0, 0 }, 0, 1, -1, 1000, 4000, 24 },
+ 	{ "103C8E13", 2, INTERNAL, { CS35L41_LEFT, CS35L41_RIGHT, 0, 0 }, 0, 1, -1, 1000, 4000, 24 },
+ 	{ "103C8E3A", 2, INTERNAL, { CS35L41_LEFT, CS35L41_RIGHT, 0, 0 }, 0, 1, -1, 1000, 4000, 24 },
+ 	{ "103C8E3B", 2, INTERNAL, { CS35L41_LEFT, CS35L41_RIGHT, 0, 0 }, 0, 1, -1, 1000, 4000, 24 },
+-	{ "103C8E60", 2, INTERNAL, { CS35L41_LEFT, CS35L41_RIGHT, 0, 0 }, 0, 1, -1, 1000, 4000, 24 },
++	{ "103C8E60", 2, INTERNAL, { CS35L41_LEFT, CS35L41_RIGHT, 0, 0 }, 0, 1, -1, 1000, 3500, 24 },
+ 	{ "103C8E61", 2, INTERNAL, { CS35L41_LEFT, CS35L41_RIGHT, 0, 0 }, 0, 1, -1, 1000, 4000, 24 },
+ 	{ "103C8E62", 2, INTERNAL, { CS35L41_LEFT, CS35L41_RIGHT, 0, 0 }, 0, 1, -1, 1000, 4000, 24 },
+ 	{ "103C8E75", 2, INTERNAL, { CS35L41_LEFT, CS35L41_RIGHT, 0, 0 }, 0, 1, -1, 1000, 4000, 24 },
+- 	{ "103C8F07", 2, INTERNAL, { CS35L41_LEFT, CS35L41_RIGHT, 0, 0 }, 0, 1, -1, 1000, 3900, 24 },
++	{ "103C8F07", 2, INTERNAL, { CS35L41_LEFT, CS35L41_RIGHT, 0, 0 }, 0, 1, -1, 1000, 4000, 24 },
+ 	{ "103C8F57", 2, INTERNAL, { CS35L41_LEFT, CS35L41_RIGHT, 0, 0 }, 0, 1, -1, 1000, 4000, 24 },
+ 	{ "104312AF", 2, INTERNAL, { CS35L41_LEFT, CS35L41_RIGHT, 0, 0 }, 1, 2, 0, 1000, 4500, 24 },
+ 	{ "10431433", 2, INTERNAL, { CS35L41_LEFT, CS35L41_RIGHT, 0, 0 }, 0, 1, -1, 1000, 4500, 24 },
+diff --git a/sound/usb/usx2y/usbusx2y.h b/sound/usb/usx2y/usbusx2y.h
+--- a/sound/usb/usx2y/usbusx2y.h
++++ b/sound/usb/usx2y/usbusx2y.h
+@@ -46,6 +46,7 @@ struct snd_usx2y_async_seq {
+ struct snd_usx2y_urb_seq {
+ 	int	submitted;
+ 	int	len;
++	int	pending;	/* completions still to come */
+ 	struct urb	*urb[] __counted_by(len);
+ };
+ 
+diff --git a/sound/usb/usx2y/usbusx2yaudio.c b/sound/usb/usx2y/usbusx2yaudio.c
+--- a/sound/usb/usx2y/usbusx2yaudio.c
++++ b/sound/usb/usx2y/usbusx2yaudio.c
+@@ -84,7 +84,7 @@ static int usx2y_urb_capt_retire(struct snd_usx2y_substream *subs)
+ 	subs->transfer_done += lens;
+ 	/* update the pointer, call callback if necessary */
+ 	if (subs->transfer_done >= runtime->period_size) {
+-		subs->transfer_done -= runtime->period_size;
++		subs->transfer_done %= runtime->period_size;
+ 		snd_pcm_period_elapsed(subs->pcm_substream);
+ 	}
+ 	return 0;
+@@ -184,7 +184,7 @@ static void usx2y_urb_play_retire(struct snd_usx2y_substream *subs, struct urb *
+ 	if (subs->hwptr_done >= runtime->buffer_size)
+ 		subs->hwptr_done -= runtime->buffer_size;
+ 	if (subs->transfer_done >= runtime->period_size) {
+-		subs->transfer_done -= runtime->period_size;
++		subs->transfer_done %= runtime->period_size;
+ 		snd_pcm_period_elapsed(subs->pcm_substream);
+ 	}
+ }
+@@ -672,7 +672,7 @@ static void i_usx2y_04int(struct urb *urb)
+ 	if (urb->status)
+ 		dev_err(&urb->dev->dev, "%s() urb->status=%i\n",
+ 			__func__, urb->status);
+-	if (!--usx2y->us04->len)
++	if (!--usx2y->us04->pending)
+ 		wake_up(&usx2y->in04_wait_queue);
+ }
+ 
+@@ -691,6 +691,7 @@ static int usx2y_rate_set(struct usx2ydev *usx2y, int rate)
+ 			goto cleanup;
+ 		}
+ 		us->len = NOOF_SETRATE_URBS;
++		us->pending = NOOF_SETRATE_URBS;
+ 		usbdata = kmalloc_objs(int, NOOF_SETRATE_URBS);
+ 		if (!usbdata) {
+ 			err = -ENOMEM;
+@@ -712,9 +713,9 @@ static int usx2y_rate_set(struct usx2ydev *usx2y, int rate)
+ 			goto cleanup;
+ 		us->submitted =	0;
+ 		usx2y->us04 =	us;
+-		wait_event_timeout(usx2y->in04_wait_queue, !us->len, HZ);
++		wait_event_timeout(usx2y->in04_wait_queue, !us->pending, HZ);
+ 		usx2y->us04 =	NULL;
+-		if (us->len)
++		if (us->pending)
+ 			err = -ENODEV;
+ 	cleanup:
+ 		if (us) {
