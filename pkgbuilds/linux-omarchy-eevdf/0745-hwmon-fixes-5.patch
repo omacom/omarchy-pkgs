@@ -1,0 +1,234 @@
+diff --git a/drivers/hwmon/Kconfig b/drivers/hwmon/Kconfig
+--- a/drivers/hwmon/Kconfig
++++ b/drivers/hwmon/Kconfig
+@@ -1020,7 +1020,7 @@ config SENSORS_PROM21_XHCI
+ config SENSORS_LAN966X
+ 	tristate "Microchip LAN966x Hardware Monitoring"
+ 	depends on SOC_LAN966 || COMPILE_TEST
+-	select REGMAP
++	select REGMAP_MMIO
+ 	select POLYNOMIAL
+ 	help
+ 	  If you say yes here you get support for temperature monitoring
+@@ -1238,7 +1238,7 @@ config SENSORS_LTC4283
+ 
+ config SENSORS_LTQ_CPUTEMP
+ 	bool "Lantiq cpu temperature sensor driver"
+-	depends on SOC_XWAY
++	depends on SOC_XWAY && HWMON=y
+ 	help
+ 	  If you say yes here you get support for the temperature
+ 	  sensor inside your CPU.
+diff --git a/drivers/hwmon/coretemp.c b/drivers/hwmon/coretemp.c
+--- a/drivers/hwmon/coretemp.c
++++ b/drivers/hwmon/coretemp.c
+@@ -491,9 +491,10 @@ init_temp_data(struct platform_data *pdata, unsigned int cpu, int pkg_flag)
+ 	struct temp_data *tdata;
+ 
+ 	if (!pdata->core_data) {
+-		int nr_cores = topology_num_cores_per_package();
++		/* Packages can have different numbers of cores */
++		int nr_cores = num_possible_cpus();
+ 
+-		pdata->core_data = kzalloc_objs(struct temp_data *, nr_cores);
++		pdata->core_data = kvzalloc_objs(struct temp_data *, nr_cores);
+ 		if (!pdata->core_data)
+ 			return NULL;
+ 		pdata->nr_cores = nr_cores;
+@@ -531,7 +532,7 @@ static void destroy_temp_data(struct platform_data *pdata, struct temp_data *tda
+ {
+ 	if (is_pkg_temp_data(tdata)) {
+ 		pdata->pkg_data = NULL;
+-		kfree(pdata->core_data);
++		kvfree(pdata->core_data);
+ 		pdata->core_data = NULL;
+ 		pdata->nr_cores = 0;
+ 	} else {
+@@ -659,7 +660,7 @@ static void coretemp_device_remove(int zoneid)
+ 	struct platform_data *pdata = platform_get_drvdata(pdev);
+ 
+ 	ida_destroy(&pdata->ida);
+-	kfree(pdata->core_data);
++	kvfree(pdata->core_data);
+ 	kfree(pdata);
+ 	platform_device_unregister(pdev);
+ }
+diff --git a/drivers/hwmon/da9052-hwmon.c b/drivers/hwmon/da9052-hwmon.c
+--- a/drivers/hwmon/da9052-hwmon.c
++++ b/drivers/hwmon/da9052-hwmon.c
+@@ -391,6 +391,47 @@ static irqreturn_t da9052_tsi_datardy_irq(int irq, void *data)
+ 	return IRQ_HANDLED;
+ }
+ 
++static void da9052_tsiref_disable(void *data)
++{
++	struct regulator *tsiref = data;
++
++	regulator_disable(tsiref);
++	regulator_put(tsiref);
++}
++
++/*
++ * The tsiref supply is a property of the parent node, so look it up there,
++ * but let this device own the reference and the enable.
++ */
++static int da9052_tsiref_get_enable_read_voltage(struct device *dev)
++{
++	struct regulator *tsiref;
++	int ret;
++
++	/*
++	 * The supply is not optional. As in
++	 * devm_regulator_get_enable_read_voltage(), use
++	 * regulator_get_optional() to fail with -ENODEV here instead of
++	 * getting a dummy regulator and failing later with -EINVAL in
++	 * regulator_get_voltage().
++	 */
++	tsiref = regulator_get_optional(dev->parent, "tsiref");
++	if (IS_ERR(tsiref))
++		return PTR_ERR(tsiref);
++
++	ret = regulator_enable(tsiref);
++	if (ret) {
++		regulator_put(tsiref);
++		return ret;
++	}
++
++	ret = devm_add_action_or_reset(dev, da9052_tsiref_disable, tsiref);
++	if (ret)
++		return ret;
++
++	return regulator_get_voltage(tsiref);
++}
++
+ static int da9052_hwmon_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -413,8 +454,7 @@ static int da9052_hwmon_probe(struct platform_device *pdev)
+ 		device_property_read_bool(pdev->dev.parent, "dlg,tsi-as-adc");
+ 
+ 	if (hwmon->tsi_as_adc) {
+-		tsiref_uv = devm_regulator_get_enable_read_voltage(dev->parent,
+-								   "tsiref");
++		tsiref_uv = da9052_tsiref_get_enable_read_voltage(dev);
+ 		if (tsiref_uv < 0)
+ 			return dev_err_probe(dev, tsiref_uv,
+ 					     "failed to get tsiref voltage\n");
+diff --git a/drivers/hwmon/emc2305.c b/drivers/hwmon/emc2305.c
+--- a/drivers/hwmon/emc2305.c
++++ b/drivers/hwmon/emc2305.c
+@@ -270,6 +270,8 @@ static int emc2305_show_fan(struct device *dev, int channel)
+ 		return ret;
+ 
+ 	ret = ret >> EMC2305_TACH_REGS_UNUSE_BITS;
++	if (ret == 0)
++		return 0;
+ 	ret = EMC2305_RPM_FACTOR / ret;
+ 	if (ret <= EMC2305_TACH_RANGE_MIN)
+ 		return 0;
+diff --git a/drivers/hwmon/it87.c b/drivers/hwmon/it87.c
+--- a/drivers/hwmon/it87.c
++++ b/drivers/hwmon/it87.c
+@@ -1385,12 +1385,16 @@ static ssize_t show_temp_type(struct device *dev, struct device_attribute *attr,
+ 			      char *buf)
+ {
+ 	struct sensor_device_attribute *sensor_attr = to_sensor_dev_attr(attr);
+-	struct it87_data *data = it87_update_device(dev);
++	struct it87_data *data = dev_get_drvdata(dev);
++	int type, err;
+ 
+-	if (IS_ERR(data))
+-		return PTR_ERR(data);
++	err = it87_lock(data);
++	if (err)
++		return err;
++	type = get_temp_type(data, sensor_attr->index);
++	it87_unlock(data);
+ 
+-	return sprintf(buf, "%d\n", get_temp_type(data, sensor_attr->index));
++	return sprintf(buf, "%d\n", type);
+ }
+ 
+ static ssize_t set_temp_type(struct device *dev, struct device_attribute *attr,
+diff --git a/drivers/hwmon/pmbus/Kconfig b/drivers/hwmon/pmbus/Kconfig
+--- a/drivers/hwmon/pmbus/Kconfig
++++ b/drivers/hwmon/pmbus/Kconfig
+@@ -320,7 +320,7 @@ config SENSORS_LTC3815
+ 	  be called ltc3815.
+ 
+ config SENSORS_LTC4286
+-	bool "Analog Devices LTC4286"
++	tristate "Analog Devices LTC4286"
+ 	help
+ 	  LTC4286 is an integrated solution for hot swap applications that
+ 	  allows a board to be safely inserted and removed from a live
+@@ -329,6 +329,9 @@ config SENSORS_LTC4286
+ 	  If you say yes here you get hardware monitoring support for Analog
+ 	  Devices LTC4286.
+ 
++	  This driver can also be built as a module. If so, the module will
++	  be called ltc4286.
++
+ config SENSORS_LX1308
+ 	tristate "Luxshare LX1308 DC/DC Power Module"
+ 	help
+diff --git a/drivers/hwmon/pmbus/ltc4286.c b/drivers/hwmon/pmbus/ltc4286.c
+--- a/drivers/hwmon/pmbus/ltc4286.c
++++ b/drivers/hwmon/pmbus/ltc4286.c
+@@ -246,6 +246,7 @@ static const struct of_device_id ltc4286_of_match[] = {
+ 	{ .compatible = "lltc,ltc4287" },
+ 	{}
+ };
++MODULE_DEVICE_TABLE(of, ltc4286_of_match);
+ 
+ static struct i2c_driver ltc4286_driver = {
+ 	.driver = {
+diff --git a/drivers/hwmon/pmbus/max34440.c b/drivers/hwmon/pmbus/max34440.c
+--- a/drivers/hwmon/pmbus/max34440.c
++++ b/drivers/hwmon/pmbus/max34440.c
+@@ -352,7 +352,14 @@ static int max34451_set_supported_funcs(struct i2c_client *client,
+ 	if (rv < 0)
+ 		return rv;
+ 
+-	if (data->id == max34451 && rv >= MAX34451ETNA6_MFR_REV) {
++	/*
++	 * Legacy MAX34451 parts report MFR_REVISION (0x9b) as two ISO/IEC
++	 * 8859-1 characters (e.g. 0x3236), whereas MAX34451ETNA6+ / ETNA8+
++	 * use single-byte binary revisions 0x0012 / 0x0014. Require a zero
++	 * upper byte so legacy parts keep 1 mV/LSB scaling and do not
++	 * expose unsupported VIN/IIN channels.
++	 */
++	if (data->id == max34451 && rv >= MAX34451ETNA6_MFR_REV && rv < 0x0100) {
+ 		max34451_na6 = true;
+ 		data->info.format[PSC_VOLTAGE_IN] = direct;
+ 		data->info.format[PSC_CURRENT_IN] = direct;
+diff --git a/drivers/hwmon/pmbus/xdp710.c b/drivers/hwmon/pmbus/xdp710.c
+--- a/drivers/hwmon/pmbus/xdp710.c
++++ b/drivers/hwmon/pmbus/xdp710.c
+@@ -108,6 +108,7 @@ static const struct of_device_id xdp710_of_match[] = {
+ 	{ .compatible = "infineon,xdp710" },
+ 	{}
+ };
++MODULE_DEVICE_TABLE(of, xdp710_of_match);
+ 
+ static const struct i2c_device_id xdp710_id[] = {
+ 	{ .name = "xdp710" },
+diff --git a/drivers/hwmon/tmp513.c b/drivers/hwmon/tmp513.c
+--- a/drivers/hwmon/tmp513.c
++++ b/drivers/hwmon/tmp513.c
+@@ -560,7 +560,14 @@ static int tmp51x_calibrate(struct tmp51x_data *data)
+ 	 * Calculate the minimal bit resolution for the current and the power.
+ 	 * Those values will be used during register interpretation.
+ 	 */
+-	data->curr_lsb_ua = DIV_ROUND_CLOSEST_ULL(max_curr_ma * MILLI, 32767);
++	/*
++	 * Round up so curr_lsb_ua (and thus pwr_lsb_uw and div) never become 0
++	 * for any valid shunt.  Rounding to nearest can round this down to 0
++	 * for large shunt resistors (large max_curr_ma denominator), which would
++	 * make the calibration division below and the pwr_lsb_uw division in
++	 * tmp51x_set_value() divide by zero.
++	 */
++	data->curr_lsb_ua = DIV_ROUND_UP_ULL(max_curr_ma * MILLI, 32767);
+ 	data->pwr_lsb_uw = 20 * data->curr_lsb_ua;
+ 
+ 	div = DIV_ROUND_CLOSEST_ULL(data->curr_lsb_ua * data->shunt_uohms, MICRO);

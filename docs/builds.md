@@ -7,10 +7,14 @@ all call it.
 
 Within one `bin/build` run, the build system handles dependencies between the
 packages it was asked to build. CI normally builds each package in its own job
-against `edge`, except packages coupled via `"rebuild_in_pr": true`
-(`helpers/pr-build-groups.py`), which run together in one ordered `bin/build`
-job so downstream packages build against the PR's freshly built prerequisites
-and publish together atomically.
+against `edge`, with two exceptions: packages coupled via `"rebuild_in_pr": true`
+(`helpers/pr-build-groups.py`) run together in one ordered `bin/build` job so
+downstream packages build against the PR's freshly built prerequisites and
+publish together atomically, and out-of-tree kernel modules
+(`linux-omarchy*-modules`) run in `build-modules` after `build`, downloading
+the same-run kernel headers artifact into `build-output/edge/<arch>` with
+`OMARCHY_KEEP_BUILD_WORKSPACE=1` when both change together (otherwise staging
+live `edge` headers) and recording the exact headers digest in `index-*.json`.
 
 1. Plans dependency order once, including `depends`, `makedepends`,
    `checkdepends`, and their architecture-specific arrays.
