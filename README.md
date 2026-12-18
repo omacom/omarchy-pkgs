@@ -413,6 +413,8 @@ declared `rebuild_on` downstream packages only on `edge`), in `publish.yml`,
 `promote.yml`, `release-rc.yml`, and `unpublish.yml` via `--simulate-world`, and across all six
 live channels every six hours in `simulate-world.yml`.
 
+When a migration requires a package to be available, list its timestamp and package requirements in `pkgbuilds/omarchy/.omarchy/package.json` under `migration_packages`. The simulation checks requirements for migrations in the candidate package against the destination channel, including packages promoted alongside it. This check does not install optional packages on users' machines.
+
 ### Check that a version is live
 
 What the recipe says, from an up-to-date checkout of `master` (`<recipe>` is
