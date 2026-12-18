@@ -103,7 +103,7 @@ class MockMountHarness:
         lib = self.provider / 'usr' / 'lib'
         lib.mkdir(parents=True, exist_ok=True)
         (lib / 'ld-linux-x86-64.so.2').write_bytes(X86_64_ELF)
-        (lib / 'libvulkan_asahi.so').write_bytes(X86_64_ELF)
+        (lib / 'libvulkan_aurora.so').write_bytes(X86_64_ELF)
         self.state['mounts'][str(self.provider)] = [mnt(100, 10)]
         self._save()
 
@@ -629,6 +629,18 @@ class AuroraFexRootfsTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertNotIn(str(self.h.rootfs), self.h.load()['mounts'])
         self.assertFalse(self.h.config.exists())
+
+    def test_legacy_libvulkan_asahi_provider_remains_usable(self):
+        self.h.populate_usable_provider()
+        lib = self.h.provider / 'usr' / 'lib'
+        (lib / 'libvulkan_aurora.so').unlink()
+        (lib / 'libvulkan_asahi.so').write_bytes(X86_64_ELF)
+
+        res = self.h.run_helper()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        state = self.h.load()
+        self.assertIn(str(self.h.rootfs), state['mounts'])
+        self.assertTrue(self.h.config.exists())
 
 
 if __name__ == '__main__':

@@ -1,0 +1,245 @@
+diff --git a/drivers/thunderbolt/tb.c b/drivers/thunderbolt/tb.c
+--- a/drivers/thunderbolt/tb.c
++++ b/drivers/thunderbolt/tb.c
+@@ -58,6 +58,7 @@ MODULE_PARM_DESC(asym_threshold,
+  *		    after cfg has been paused.
+  * @remove_work: Work used to remove any unplugged routers after
+  *		 runtime resume
++ * @tunnel_dp_work: Work used to delay DP tunnel creation
+  * @groups: Bandwidth groups used in this domain.
+  */
+ struct tb_cm {
+@@ -65,6 +66,7 @@ struct tb_cm {
+ 	struct list_head dp_resources;
+ 	bool hotplug_active;
+ 	struct delayed_work remove_work;
++	struct delayed_work tunnel_dp_work;
+ 	struct tb_bandwidth_group groups[MAX_GROUPS];
+ };
+ 
+@@ -88,7 +90,7 @@ static void tb_dp_resource_unavailable(struct tb *tb, struct tb_port *port,
+ 				       const char *reason);
+ static void tb_queue_dp_bandwidth_request(struct tb *tb, u64 route, u8 port,
+ 					  int retry, unsigned long delay);
+-static void tb_dp_tunnel_active(struct tb_tunnel *tunnel, void *data);
++static void tb_dp_tunnel_active(struct tb_tunnel *tunnel);
+ 
+ static void tb_queue_hotplug(struct tb *tb, u64 route, u8 port, bool unplug)
+ {
+@@ -386,7 +388,7 @@ static void tb_switch_discover_tunnels(struct tb_switch *sw,
+ 		switch (port->config.type) {
+ 		case TB_TYPE_DP_HDMI_IN:
+ 			tunnel = tb_tunnel_discover_dp(tb, port, alloc_hopids,
+-						       tb_dp_tunnel_active, tb);
++						       tb_dp_tunnel_active);
+ 			tb_increase_tmu_accuracy(tunnel);
+ 			break;
+ 
+@@ -1904,13 +1906,11 @@ static struct tb_port *tb_find_dp_out(struct tb *tb, struct tb_port *in)
+ 	return NULL;
+ }
+ 
+-static void tb_dp_tunnel_active(struct tb_tunnel *tunnel, void *data)
++static void tb_dp_tunnel_active(struct tb_tunnel *tunnel)
+ {
+ 	struct tb_port *in = tunnel->src_port;
+ 	struct tb_port *out = tunnel->dst_port;
+-	struct tb *tb = data;
+-
+-	mutex_lock(&tb->lock);
++	struct tb *tb = tunnel->tb;
+ 
+ 	/*
+ 	 * If the DPRX read was canceled the tunnel is already being torn
+@@ -1919,7 +1919,6 @@ static void tb_dp_tunnel_active(struct tb_tunnel *tunnel, void *data)
+ 	 */
+ 	if (tunnel->dprx_canceled) {
+ 		tb_tunnel_dbg(tunnel, "DPRX read canceled, not activating\n");
+-		mutex_unlock(&tb->lock);
+ 		return;
+ 	}
+ 
+@@ -1976,7 +1975,6 @@ static void tb_dp_tunnel_active(struct tb_tunnel *tunnel, void *data)
+ 		tb_tunnel_warn(tunnel, "not active, tearing down\n");
+ 		tb_dp_resource_unavailable(tb, in, "DPRX negotiation failed");
+ 	}
+-	mutex_unlock(&tb->lock);
+ }
+ 
+ static void tb_tunnel_one_dp(struct tb *tb, struct tb_port *in,
+@@ -2037,7 +2035,7 @@ static void tb_tunnel_one_dp(struct tb *tb, struct tb_port *in,
+ 	       available_up, available_down);
+ 
+ 	tunnel = tb_tunnel_alloc_dp(tb, in, out, link_nr, available_up,
+-				    available_down, tb_dp_tunnel_active, tb);
++				    available_down, tb_dp_tunnel_active);
+ 	if (!tunnel) {
+ 		tb_port_dbg(out, "could not allocate DP tunnel\n");
+ 		goto err_reclaim_usb;
+@@ -2110,6 +2108,23 @@ static void tb_tunnel_dp(struct tb *tb)
+ 		tb_dbg(tb, "no suitable DP IN adapter available, not tunneling\n");
+ }
+ 
++static void tb_tunnel_dp_work(struct work_struct *work)
++{
++	struct tb_cm *tcm = container_of(work, struct tb_cm,
++					 tunnel_dp_work.work);
++	struct tb *tb = tcm_to_tb(tcm);
++
++	pm_runtime_get_sync(&tb->dev);
++
++	scoped_guard(mutex, &tb->lock) {
++		if (tcm->hotplug_active)
++			tb_tunnel_dp(tb);
++	}
++
++	pm_runtime_mark_last_busy(&tb->dev);
++	pm_runtime_put_autosuspend(&tb->dev);
++}
++
+ static void tb_enter_redrive(struct tb_port *port)
+ {
+ 	struct tb_switch *sw = port->sw;
+@@ -2187,6 +2202,7 @@ static void tb_switch_exit_redrive(struct tb_switch *sw)
+ static void tb_dp_resource_unavailable(struct tb *tb, struct tb_port *port,
+ 				       const char *reason)
+ {
++	struct tb_cm *tcm = tb_priv(tb);
+ 	struct tb_port *in, *out;
+ 	struct tb_tunnel *tunnel;
+ 
+@@ -2212,7 +2228,7 @@ static void tb_dp_resource_unavailable(struct tb *tb, struct tb_port *port,
+ 	 * to create another tunnel.
+ 	 */
+ 	tb_recalc_estimated_bandwidth(tb);
+-	tb_tunnel_dp(tb);
++	queue_delayed_work(tb->wq, &tcm->tunnel_dp_work, 0);
+ }
+ 
+ static void tb_dp_resource_available(struct tb *tb, struct tb_port *port)
+@@ -2956,6 +2972,7 @@ static void tb_stop(struct tb *tb)
+ 	struct tb_tunnel *n;
+ 
+ 	cancel_delayed_work(&tcm->remove_work);
++	cancel_delayed_work(&tcm->tunnel_dp_work);
+ 	/* tunnels are only present after everything has been initialized */
+ 	list_for_each_entry_safe(tunnel, n, &tcm->tunnel_list, list) {
+ 		/*
+@@ -3353,6 +3370,7 @@ struct tb *tb_probe(struct tb_nhi *nhi)
+ 	INIT_LIST_HEAD(&tcm->tunnel_list);
+ 	INIT_LIST_HEAD(&tcm->dp_resources);
+ 	INIT_DELAYED_WORK(&tcm->remove_work, tb_remove_work);
++	INIT_DELAYED_WORK(&tcm->tunnel_dp_work, tb_tunnel_dp_work);
+ 	tb_init_bandwidth_groups(tcm);
+ 
+ 	tb_dbg(tb, "using software connection manager\n");
+diff --git a/drivers/thunderbolt/tunnel.c b/drivers/thunderbolt/tunnel.c
+--- a/drivers/thunderbolt/tunnel.c
++++ b/drivers/thunderbolt/tunnel.c
+@@ -1114,9 +1114,9 @@ static void tb_dp_dprx_work(struct work_struct *work)
+ 			tb_tunnel_set_active(tunnel, true);
+ 		}
+ 	}
++	tunnel->callback(tunnel);
+ 	mutex_unlock(&tb->lock);
+ 
+-	tunnel->callback(tunnel, tunnel->callback_data);
+ 	tb_tunnel_put(tunnel);
+ 	tb_domain_put(tb);
+ }
+@@ -1592,7 +1592,6 @@ static void tb_dp_dump(struct tb_tunnel *tunnel)
+  * @alloc_hopid: Allocate HopIDs from visited ports
+  * @callback: Callback that is called when the DP tunnel is fully
+  *	      activated (or there is an error)
+- * @callback_data: Data for @callback
+  *
+  * If @in adapter is active, follows the tunnel to the DP out adapter
+  * and back. Returns the discovered tunnel or %NULL if there was no
+@@ -1602,8 +1601,7 @@ static void tb_dp_dump(struct tb_tunnel *tunnel)
+  */
+ struct tb_tunnel *tb_tunnel_discover_dp(struct tb *tb, struct tb_port *in,
+ 					bool alloc_hopid,
+-					void (*callback)(struct tb_tunnel *, void *),
+-					void *callback_data)
++					void (*callback)(struct tb_tunnel *))
+ {
+ 	struct tb_tunnel *tunnel;
+ 	struct tb_port *port;
+@@ -1628,7 +1626,6 @@ struct tb_tunnel *tb_tunnel_discover_dp(struct tb *tb, struct tb_port *in,
+ 	tunnel->consumed_bandwidth = tb_dp_consumed_bandwidth;
+ 	tunnel->src_port = in;
+ 	tunnel->callback = callback;
+-	tunnel->callback_data = callback_data;
+ 	INIT_DELAYED_WORK(&tunnel->dprx_work, tb_dp_dprx_work);
+ 
+ 	path = tb_path_discover(in, TB_DP_VIDEO_HOPID, NULL, -1,
+@@ -1699,22 +1696,20 @@ err_free:
+  *	      %0 if no available bandwidth.
+  * @callback: Callback that is called when the DP tunnel is fully
+  *	      activated (or there is an error)
+- * @callback_data: Data for @callback
+  *
+  * Allocates a tunnel between @in and @out that is capable of tunneling
+  * Display Port traffic. The @callback is called after tb_tunnel_activate()
+  * once the tunnel has been fully activated. It can call
+  * tb_tunnel_is_active() to check if activation was successful (or if it
+  * returns %false there was some sort of issue). The @callback is called
+- * without @tb->lock held.
++ * with @tb->lock held.
+  *
+  * Return: Pointer to @struct tb_tunnel or %NULL in case of failure.
+  */
+ struct tb_tunnel *tb_tunnel_alloc_dp(struct tb *tb, struct tb_port *in,
+ 				     struct tb_port *out, int link_nr,
+ 				     int max_up, int max_down,
+-				     void (*callback)(struct tb_tunnel *, void *),
+-				     void *callback_data)
++				     void (*callback)(struct tb_tunnel *))
+ {
+ 	struct tb_tunnel *tunnel;
+ 	struct tb_path **paths;
+@@ -1740,7 +1735,6 @@ struct tb_tunnel *tb_tunnel_alloc_dp(struct tb *tb, struct tb_port *in,
+ 	tunnel->max_up = max_up;
+ 	tunnel->max_down = max_down;
+ 	tunnel->callback = callback;
+-	tunnel->callback_data = callback_data;
+ 	INIT_DELAYED_WORK(&tunnel->dprx_work, tb_dp_dprx_work);
+ 
+ 	paths = tunnel->paths;
+diff --git a/drivers/thunderbolt/tunnel.h b/drivers/thunderbolt/tunnel.h
+--- a/drivers/thunderbolt/tunnel.h
++++ b/drivers/thunderbolt/tunnel.h
+@@ -67,7 +67,6 @@ enum tb_tunnel_state {
+  * @dprx_timeout: If set DPRX capabilities read poll work will timeout after this passes
+  * @dprx_work: Worker that is scheduled to poll completion of DPRX capabilities read
+  * @callback: Callback called when DP tunnel is fully activated
+- * @callback_data: Data for @callback
+  * @paths: All paths required by the tunnel
+  */
+ struct tb_tunnel {
+@@ -104,8 +103,7 @@ struct tb_tunnel {
+ 	bool dprx_canceled;
+ 	ktime_t dprx_timeout;
+ 	struct delayed_work dprx_work;
+-	void (*callback)(struct tb_tunnel *tunnel, void *data);
+-	void *callback_data;
++	void (*callback)(struct tb_tunnel *tunnel);
+ 
+ 	struct tb_path *paths[] __counted_by(npaths);
+ };
+@@ -118,13 +116,11 @@ bool tb_tunnel_reserved_pci(struct tb_port *port, int *reserved_up,
+ 			    int *reserved_down);
+ struct tb_tunnel *tb_tunnel_discover_dp(struct tb *tb, struct tb_port *in,
+ 					bool alloc_hopid,
+-					void (*callback)(struct tb_tunnel *, void *),
+-					void *callback_data);
++					void (*callback)(struct tb_tunnel *));
+ struct tb_tunnel *tb_tunnel_alloc_dp(struct tb *tb, struct tb_port *in,
+ 				     struct tb_port *out, int link_nr,
+ 				     int max_up, int max_down,
+-				     void (*callback)(struct tb_tunnel *, void *),
+-				     void *callback_data);
++				     void (*callback)(struct tb_tunnel *));
+ struct tb_tunnel *tb_tunnel_alloc_dma(struct tb *tb, struct tb_port *nhi,
+ 				      struct tb_port *dst, int transmit_path,
+ 				      int transmit_ring, int receive_path,
