@@ -1,0 +1,132 @@
+diff --git a/fs/btrfs/block-group.c b/fs/btrfs/block-group.c
+--- a/fs/btrfs/block-group.c
++++ b/fs/btrfs/block-group.c
+@@ -4116,7 +4116,7 @@ void btrfs_free_reserved_bytes(struct btrfs_block_group *cache, u64 num_bytes,
+ 	if (bg_ro)
+ 		space_info->bytes_readonly += num_bytes;
+ 	else if (btrfs_is_zoned(cache->fs_info))
+-		space_info->bytes_zone_unusable += num_bytes;
++		btrfs_space_info_update_bytes_zone_unusable(space_info, num_bytes);
+ 
+ 	space_info->bytes_reserved -= num_bytes;
+ 	space_info->max_extent_size = 0;
+diff --git a/fs/btrfs/disk-io.c b/fs/btrfs/disk-io.c
+--- a/fs/btrfs/disk-io.c
++++ b/fs/btrfs/disk-io.c
+@@ -1169,6 +1169,8 @@ static struct btrfs_root *btrfs_get_global_root(struct btrfs_fs_info *fs_info,
+ 		return btrfs_grab_root(fs_info->stripe_root);
+ 	case BTRFS_REMAP_TREE_OBJECTID:
+ 		return btrfs_grab_root(fs_info->remap_root);
++	case BTRFS_DATA_RELOC_TREE_OBJECTID:
++		return btrfs_grab_root(fs_info->data_reloc_root);
+ 	default:
+ 		return NULL;
+ 	}
+@@ -1304,8 +1306,15 @@ static struct btrfs_root *btrfs_get_root_ref(struct btrfs_fs_info *fs_info,
+ 	 *
+ 	 * This is namely for free-space-tree and quota tree, which can change
+ 	 * at runtime and should only be grabbed from fs_info.
++	 *
++	 * The data reloc tree is also such a tree.  It is loaded at mount time
++	 * by read_data_reloc_root() and never inserted into the radix tree, as
++	 * radix tree keys are of type `unsigned long`, which is 32 bits wide
++	 * on 32-bit platforms.
++	 * Casting the objectid to `unsigned long` can therefore result in a
++	 * conflict with a subvolume.
+ 	 */
+-	if (!btrfs_is_fstree(objectid) && objectid != BTRFS_DATA_RELOC_TREE_OBJECTID)
++	if (!btrfs_is_fstree(objectid))
+ 		return ERR_PTR(-ENOENT);
+ again:
+ 	root = btrfs_lookup_fs_root(fs_info, objectid);
+@@ -1409,6 +1418,39 @@ struct btrfs_root *btrfs_get_new_fs_root(struct btrfs_fs_info *fs_info,
+ 	return btrfs_get_root_ref(fs_info, objectid, anon_dev, true);
+ }
+ 
++/* Read and initialize the data reloc tree. */
++static struct btrfs_root *read_data_reloc_root(struct btrfs_fs_info *fs_info)
++{
++	struct btrfs_key key = {
++		.objectid = BTRFS_DATA_RELOC_TREE_OBJECTID,
++		.type = BTRFS_ROOT_ITEM_KEY,
++		.offset = (u64)-1,
++	};
++	struct btrfs_root *root;
++	int ret;
++
++	root = btrfs_read_tree_root(fs_info->tree_root, &key);
++	if (IS_ERR(root))
++		return root;
++
++	if (btrfs_root_refs(&root->root_item) == 0) {
++		ret = -ENOENT;
++		goto fail;
++	}
++
++	/*
++	 * This tree can share blocks with some other fs tree during
++	 * relocation and we need a proper setup by btrfs_init_fs_root().
++	 */
++	ret = btrfs_init_fs_root(root, 0);
++	if (ret)
++		goto fail;
++	return root;
++fail:
++	btrfs_put_root(root);
++	return ERR_PTR(ret);
++}
++
+ /*
+  * Return a root for the given objectid.
+  *
+@@ -2280,12 +2322,7 @@ static int btrfs_read_roots(struct btrfs_fs_info *fs_info)
+ 				   PTR_ERR(root));
+ 		}
+ 	} else {
+-		/*
+-		 * This tree can share blocks with some other fs tree during
+-		 * relocation and we need a proper setup by btrfs_get_fs_root().
+-		 */
+-		root = btrfs_get_fs_root(tree_root->fs_info,
+-					 BTRFS_DATA_RELOC_TREE_OBJECTID, true);
++		root = read_data_reloc_root(fs_info);
+ 		if (IS_ERR(root)) {
+ 			if (!btrfs_test_opt(fs_info, IGNOREBADROOTS)) {
+ 				location.objectid = BTRFS_DATA_RELOC_TREE_OBJECTID;
+@@ -3835,8 +3872,6 @@ fail_block_groups:
+ 	btrfs_put_block_group_cache(fs_info);
+ 
+ fail_tree_roots:
+-	if (fs_info->data_reloc_root)
+-		btrfs_drop_and_free_fs_root(fs_info, fs_info->data_reloc_root);
+ 	free_root_pointers(fs_info, true);
+ 	invalidate_and_check_btree_folios(fs_info);
+ 
+diff --git a/fs/btrfs/tree-checker.c b/fs/btrfs/tree-checker.c
+--- a/fs/btrfs/tree-checker.c
++++ b/fs/btrfs/tree-checker.c
+@@ -1766,7 +1766,11 @@ static int check_extent_item(struct extent_buffer *leaf,
+ 			inline_refs += btrfs_shared_data_ref_count(leaf, sref);
+ 			break;
+ 		case BTRFS_EXTENT_OWNER_REF_KEY:
+-			WARN_ON(!btrfs_fs_incompat(fs_info, SIMPLE_QUOTA));
++			if (unlikely(!btrfs_fs_incompat(fs_info, SIMPLE_QUOTA))) {
++				extent_err(leaf, slot,
++					   "extent owner ref without simple quota");
++				return -EUCLEAN;
++			}
+ 			break;
+ 		default:
+ 			extent_err(leaf, slot, "unknown inline ref type: %u",
+diff --git a/fs/btrfs/zoned.c b/fs/btrfs/zoned.c
+--- a/fs/btrfs/zoned.c
++++ b/fs/btrfs/zoned.c
+@@ -3245,7 +3245,7 @@ int btrfs_reset_unused_block_groups(struct btrfs_space_info *space_info, u64 num
+ 		ASSERT(reclaimed == bg->zone_capacity,
+ 		       "reclaimed=%llu bg->zone_capacity=%llu", reclaimed, bg->zone_capacity);
+ 		bg->free_space_ctl->free_space += reclaimed;
+-		space_info->bytes_zone_unusable -= reclaimed;
++		btrfs_space_info_update_bytes_zone_unusable(space_info, -reclaimed);
+ 		spin_unlock(&bg->lock);
+ 		btrfs_return_free_space(space_info, reclaimed);
+ 		spin_unlock(&space_info->lock);

@@ -119,4 +119,32 @@ if PKGBUILDS="$f3" NVIDIA_DOWNLOADS="file://$mirror" "$BUMP" "$new" >/dev/null 2
 fi
 grep -qxF "pkgver=$old" "$f3/nvidia-utils/PKGBUILD" || fail "failed URL-fragment bump modified tree"
 
+# 4. rebuild_in_pr dependents of linux-omarchy-aarch64 (dtbs + efi-signed) bump in lockstep.
+f4="$work/case4"
+make_fixture "$f4"
+mkdir -p "$f4/linux-omarchy-aarch64/.omarchy" "$f4/linux-omarchy-dtbs/.omarchy" "$f4/linux-omarchy-efi-signed/.omarchy"
+printf '{"source":"local"}\n' > "$f4/linux-omarchy-aarch64/.omarchy/package.json"
+printf 'pkgbase=linux-omarchy-aarch64\npkgname=(linux-omarchy)\npkgver=7.3.8\narch=(aarch64)\n' >> "$f4/linux-omarchy-aarch64/PKGBUILD"
+printf 'pkgname=linux-omarchy-dtbs\npkgver=7.3\npkgrel=176\narch=(aarch64)\n' > "$f4/linux-omarchy-dtbs/PKGBUILD"
+printf '{"source":"local","rebuild_on":["linux-omarchy-aarch64"],"rebuild_in_pr":true,"rebuilt_against":{"aarch64":{"linux-omarchy-aarch64":"7.3.8-22"}}}\n' > "$f4/linux-omarchy-dtbs/.omarchy/package.json"
+printf 'pkgname=linux-omarchy-efi-signed\npkgver=7.3\npkgrel=24\narch=(aarch64)\n' > "$f4/linux-omarchy-efi-signed/PKGBUILD"
+printf '{"source":"local","rebuild_on":["linux-omarchy-aarch64","linux-omarchy-dtbs"],"rebuild_in_pr":true,"rebuilt_against":{"aarch64":{"linux-omarchy-aarch64":"7.3.8-22","linux-omarchy-dtbs":"7.3-176"}}}\n' > "$f4/linux-omarchy-efi-signed/.omarchy/package.json"
+PKGBUILDS="$f4" NVIDIA_DOWNLOADS="file://$mirror" CI_ARCHES=aarch64 "$BUMP" "$new" >/dev/null
+grep -qxF "pkgrel=177" "$f4/linux-omarchy-dtbs/PKGBUILD" || fail "linux-omarchy-dtbs pkgrel not bumped"
+grep -qxF "pkgrel=25" "$f4/linux-omarchy-efi-signed/PKGBUILD" || fail "linux-omarchy-efi-signed pkgrel not bumped"
+jq -e '.rebuilt_against.aarch64["linux-omarchy-aarch64"] == "7.3.8-23" and .rebuilt_against.aarch64["linux-omarchy-dtbs"] == "7.3-177"' "$f4/linux-omarchy-efi-signed/.omarchy/package.json" >/dev/null || fail "efi-signed rebuilt_against not updated"
+
+# 5. Failed rebuild_in_pr sync must leave driver, kernel, and downstream recipes untouched.
+f5="$work/case5"
+make_fixture "$f5"
+mkdir -p "$f5/linux-omarchy-dtbs/.omarchy"
+printf 'pkgname=linux-omarchy-dtbs\npkgver=7.3\npkgrel=176\narch=(aarch64)\n' > "$f5/linux-omarchy-dtbs/PKGBUILD"
+printf '{"source":"local","rebuild_on":["missing-trigger"],"rebuild_in_pr":true}\n' > "$f5/linux-omarchy-dtbs/.omarchy/package.json"
+if PKGBUILDS="$f5" NVIDIA_DOWNLOADS="file://$mirror" CI_ARCHES=aarch64 "$BUMP" "$new" >/dev/null 2>&1; then
+  fail "failed rebuild_in_pr sync should abort bin/bump-nvidia"
+fi
+grep -qxF "pkgver=$old" "$f5/nvidia-utils/PKGBUILD" || fail "failed rebuild_in_pr sync mutated nvidia-utils"
+grep -qxF "pkgrel=22" "$f5/linux-omarchy-aarch64/PKGBUILD" || fail "failed rebuild_in_pr sync mutated kernel"
+grep -qxF "pkgrel=176" "$f5/linux-omarchy-dtbs/PKGBUILD" || fail "failed rebuild_in_pr sync mutated dtbs"
+
 echo "PASS: bin/bump-nvidia handles comments and catches stale non-comment versions"
