@@ -9,28 +9,33 @@ Signed-off-by: Maximilian Stoll <luzmaximilian@gmail.com>
 
 [omarchy: retarget the Kconfig and Makefile hunks onto v7.3.6, which
 has no drivers/hid/ipts. Both now follow drivers/hid/intel-thc-hid.
-The driver sources are unchanged from linux-surface 7.3 0006-ithc.]
+Four fixes on top of linux-surface 7.3 0006-ithc:
+- disconnect the HID device in ithc_stop(), before DMA buffers are freed
+- reject an RX PRD whose length exceeds its mapped segment
+- return the byte count from output and feature SET, and add output_report
+- reject debug register offsets outside the register block]
 Patchset: ithc
 ---
- drivers/hid/Kconfig              |   2 +
- drivers/hid/Makefile             |   2 +
- drivers/hid/ithc/Kbuild          |   6 +
- drivers/hid/ithc/Kconfig         |  12 +
- drivers/hid/ithc/ithc-debug.c    | 149 ++++++++
- drivers/hid/ithc/ithc-debug.h    |   7 +
- drivers/hid/ithc/ithc-dma.c      | 312 ++++++++++++++++
- drivers/hid/ithc/ithc-dma.h      |  47 +++
- drivers/hid/ithc/ithc-hid.c      | 207 +++++++++++
- drivers/hid/ithc/ithc-hid.h      |  32 ++
- drivers/hid/ithc/ithc-legacy.c   | 254 +++++++++++++
- drivers/hid/ithc/ithc-legacy.h   |   8 +
- drivers/hid/ithc/ithc-main.c     | 438 ++++++++++++++++++++++
- drivers/hid/ithc/ithc-quickspi.c | 607 +++++++++++++++++++++++++++++++
- drivers/hid/ithc/ithc-quickspi.h |  39 ++
- drivers/hid/ithc/ithc-regs.c     | 154 ++++++++
- drivers/hid/ithc/ithc-regs.h     | 211 +++++++++++
- drivers/hid/ithc/ithc.h          |  89 +++++
- 18 files changed, 2576 insertions(+)
+ drivers/hid/Kconfig              |    2 +
+ drivers/hid/Makefile             |    2 +
+ drivers/hid/ithc/Kbuild          |    6 +
+ drivers/hid/ithc/Kconfig         |   12 +
+ drivers/hid/ithc/ithc-debug.c    |  154 +
+ drivers/hid/ithc/ithc-debug.h    |    7 +
+ drivers/hid/ithc/ithc-dma.c      |  323 +
+ drivers/hid/ithc/ithc-dma.h      |   47 +
+ drivers/hid/ithc/ithc-hid.c      |  242 +
+ drivers/hid/ithc/ithc-hid.h      |   34 +
+ drivers/hid/ithc/ithc-legacy.c   |  254 +
+ drivers/hid/ithc/ithc-legacy.h   |    8 +
+ drivers/hid/ithc/ithc-main.c     |  443 +
+ drivers/hid/ithc/ithc-quickspi.c |  607 +
+ drivers/hid/ithc/ithc-quickspi.h |   39 +
+ drivers/hid/ithc/ithc-regs.c     |  154 +
+ drivers/hid/ithc/ithc-regs.h     |  211 +
+ drivers/hid/ithc/ithc.h          |   88 +
+ 18 files changed, 2633 insertions(+)
+
  create mode 100644 drivers/hid/ithc/Kbuild
  create mode 100644 drivers/hid/ithc/Kconfig
  create mode 100644 drivers/hid/ithc/ithc-debug.c
@@ -102,13 +107,18 @@ index 000000000..ede713023
 +	  module will be called ithc.
 diff --git a/drivers/hid/ithc/ithc-debug.c b/drivers/hid/ithc/ithc-debug.c
 new file mode 100644
-index 000000000..2d8c6afe9
+index 000000000..c3894a972
 --- /dev/null
 +++ b/drivers/hid/ithc/ithc-debug.c
-@@ -0,0 +1,149 @@
+@@ -0,0 +1,154 @@
 +// SPDX-License-Identifier: GPL-2.0 OR BSD-2-Clause
 +
 +#include "ithc.h"
++
++static bool ithc_debug_reg_in_range(struct ithc *ithc, u32 offset)
++{
++	return !(offset & 3) && offset <= sizeof(*ithc->regs) - sizeof(u32);
++}
 +
 +void ithc_log_regs(struct ithc *ithc)
 +{
@@ -168,14 +178,14 @@ index 000000000..2d8c6afe9
 +		ithc_reset(ithc);
 +		break;
 +	case 'w': // write register: offset mask value
-+		if (n != 3 || (a[0] & 3))
++		if (n != 3 || !ithc_debug_reg_in_range(ithc, a[0]))
 +			return -EINVAL;
 +		pci_info(ithc->pci, "debug write 0x%04x = 0x%08x (mask 0x%08x)\n",
 +			a[0], a[2], a[1]);
 +		bitsl(((__iomem u32 *)ithc->regs) + a[0] / 4, a[1], a[2]);
 +		break;
 +	case 'r': // read register: offset
-+		if (n != 1 || (a[0] & 3))
++		if (n != 1 || !ithc_debug_reg_in_range(ithc, a[0]))
 +			return -EINVAL;
 +		pci_info(ithc->pci, "debug read 0x%04x = 0x%08x\n", a[0],
 +			readl(((__iomem u32 *)ithc->regs) + a[0] / 4));
@@ -270,10 +280,10 @@ index 000000000..38c53d916
 +
 diff --git a/drivers/hid/ithc/ithc-dma.c b/drivers/hid/ithc/ithc-dma.c
 new file mode 100644
-index 000000000..bf4eab330
+index 000000000..c70e429c8
 --- /dev/null
 +++ b/drivers/hid/ithc/ithc-dma.c
-@@ -0,0 +1,312 @@
+@@ -0,0 +1,323 @@
 +// SPDX-License-Identifier: GPL-2.0 OR BSD-2-Clause
 +
 +#include "ithc.h"
@@ -426,12 +436,23 @@ index 000000000..bf4eab330
 +		b->data_size = 0;
 +		struct scatterlist *sg;
 +		int i;
++		size_t capacity = (size_t)prds->num_pages * PAGE_SIZE;
 +		for_each_sgtable_dma_sg(b->sgt, sg, i) {
-+			unsigned int size = prd->size;
-+			b->data_size += size & PRD_SIZE_MASK;
-+			if (size & PRD_FLAG_END)
++			unsigned int seg = sg_dma_len(sg);
++			unsigned int nbytes = prd->size & PRD_SIZE_MASK;
++			// PRD_FLAG_END is a short final segment, not a reason to
++			// trust a length past the page the PRD maps.
++			if (nbytes > seg || nbytes > capacity ||
++					b->data_size > capacity - nbytes) {
++				pci_err(ithc->pci, "rx prd size %u exceeds mapped segment %u\n",
++					nbytes, seg);
++				b->data_size = 0;
 +				break;
-+			if ((size & PRD_SIZE_MASK) != sg_dma_len(sg)) {
++			}
++			b->data_size += nbytes;
++			if (prd->size & PRD_FLAG_END)
++				break;
++			if (nbytes != seg) {
 +				pci_err(ithc->pci, "truncated prd\n");
 +				break;
 +			}
@@ -641,10 +662,10 @@ index 000000000..1749a5819
 +
 diff --git a/drivers/hid/ithc/ithc-hid.c b/drivers/hid/ithc/ithc-hid.c
 new file mode 100644
-index 000000000..065646ab4
+index 000000000..3546b0efe
 --- /dev/null
 +++ b/drivers/hid/ithc/ithc-hid.c
-@@ -0,0 +1,207 @@
+@@ -0,0 +1,242 @@
 +// SPDX-License-Identifier: GPL-2.0 OR BSD-2-Clause
 +
 +#include "ithc.h"
@@ -653,6 +674,27 @@ index 000000000..065646ab4
 +static void ithc_hid_stop(struct hid_device *hdev) { }
 +static int ithc_hid_open(struct hid_device *hdev) { return 0; }
 +static void ithc_hid_close(struct hid_device *hdev) { }
++
++static int ithc_hid_tx(struct ithc *ithc, enum ithc_data_type type, const void *buf, size_t len)
++{
++	struct ithc_data d = { .type = type, .size = len, .data = buf };
++	int r;
++
++	if (len > INT_MAX)
++		return -E2BIG;
++	r = CHECK(ithc_dma_tx, ithc, &d);
++	if (r < 0)
++		return r;
++	return (int)len;
++}
++
++static int ithc_hid_output_report(struct hid_device *hdev, __u8 *buf, size_t len)
++{
++	struct ithc *ithc = hdev->driver_data;
++	if (!buf || !len)
++		return -EINVAL;
++	return ithc_hid_tx(ithc, ITHC_DATA_OUTPUT_REPORT, buf, len);
++}
 +
 +static int ithc_hid_parse(struct hid_device *hdev)
 +{
@@ -686,17 +728,13 @@ index 000000000..065646ab4
 +	struct ithc_data d = { .size = len, .data = buf };
 +	buf[0] = reportnum;
 +
-+	if (rtype == HID_OUTPUT_REPORT && reqtype == HID_REQ_SET_REPORT) {
-+		d.type = ITHC_DATA_OUTPUT_REPORT;
-+		CHECK_RET(ithc_dma_tx, ithc, &d);
-+		return 0;
-+	}
++	// hidraw forwards this return value as the write length. 0 means a
++	// zero-byte write, so a transmitted report has to return len.
++	if (rtype == HID_OUTPUT_REPORT && reqtype == HID_REQ_SET_REPORT)
++		return ithc_hid_tx(ithc, ITHC_DATA_OUTPUT_REPORT, buf, len);
 +
-+	if (rtype == HID_FEATURE_REPORT && reqtype == HID_REQ_SET_REPORT) {
-+		d.type = ITHC_DATA_SET_FEATURE;
-+		CHECK_RET(ithc_dma_tx, ithc, &d);
-+		return 0;
-+	}
++	if (rtype == HID_FEATURE_REPORT && reqtype == HID_REQ_SET_REPORT)
++		return ithc_hid_tx(ithc, ITHC_DATA_SET_FEATURE, buf, len);
 +
 +	if (rtype == HID_FEATURE_REPORT && reqtype == HID_REQ_GET_REPORT) {
 +		d.type = ITHC_DATA_GET_FEATURE;
@@ -813,6 +851,7 @@ index 000000000..065646ab4
 +	.close = ithc_hid_close,
 +	.parse = ithc_hid_parse,
 +	.raw_request = ithc_hid_raw_request,
++	.output_report = ithc_hid_output_report,
 +};
 +
 +static void ithc_hid_devres_release(struct device *dev, void *res)
@@ -822,16 +861,33 @@ index 000000000..065646ab4
 +		hid_destroy_device(*hidm);
 +}
 +
++void ithc_hid_disconnect(struct ithc *ithc)
++{
++	struct hid_device *hid = ithc->hid.dev;
++
++	// Drop the pointer before destroy so an in-flight completion cannot
++	// submit another report, and so this devres release does not free twice.
++	ithc->hid.dev = NULL;
++	if (ithc->hid.slot) {
++		*ithc->hid.slot = NULL;
++		ithc->hid.slot = NULL;
++	}
++	if (hid)
++		hid_destroy_device(hid);
++}
++
 +int ithc_hid_init(struct ithc *ithc)
 +{
 +	struct hid_device **hidm = devres_alloc(ithc_hid_devres_release, sizeof(*hidm), GFP_KERNEL);
 +	if (!hidm)
 +		return -ENOMEM;
++	*hidm = NULL;
 +	devres_add(&ithc->pci->dev, hidm);
 +	struct hid_device *hid = hid_allocate_device();
 +	if (IS_ERR(hid))
 +		return PTR_ERR(hid);
 +	*hidm = hid;
++	ithc->hid.slot = hidm;
 +
 +	strscpy(hid->name, DEVFULLNAME, sizeof(hid->name));
 +	strscpy(hid->phys, ithc->phys, sizeof(hid->phys));
@@ -854,10 +910,10 @@ index 000000000..065646ab4
 +
 diff --git a/drivers/hid/ithc/ithc-hid.h b/drivers/hid/ithc/ithc-hid.h
 new file mode 100644
-index 000000000..599eb912c
+index 000000000..49b5eee61
 --- /dev/null
 +++ b/drivers/hid/ithc/ithc-hid.h
-@@ -0,0 +1,32 @@
+@@ -0,0 +1,34 @@
 +/* SPDX-License-Identifier: GPL-2.0 OR BSD-2-Clause */
 +
 +enum ithc_data_type {
@@ -879,6 +935,7 @@ index 000000000..599eb912c
 +
 +struct ithc_hid {
 +	struct hid_device *dev;
++	struct hid_device **slot;
 +	bool parse_done;
 +	wait_queue_head_t wait_parse;
 +	wait_queue_head_t wait_get_feature;
@@ -888,6 +945,7 @@ index 000000000..599eb912c
 +};
 +
 +int ithc_hid_init(struct ithc *ithc);
++void ithc_hid_disconnect(struct ithc *ithc);
 +void ithc_hid_process_data(struct ithc *ithc, struct ithc_data *d);
 +
 diff --git a/drivers/hid/ithc/ithc-legacy.c b/drivers/hid/ithc/ithc-legacy.c
@@ -1166,10 +1224,10 @@ index 000000000..28d692462
 +
 diff --git a/drivers/hid/ithc/ithc-main.c b/drivers/hid/ithc/ithc-main.c
 new file mode 100644
-index 000000000..094d878d6
+index 000000000..6974eb24d
 --- /dev/null
 +++ b/drivers/hid/ithc/ithc-main.c
-@@ -0,0 +1,438 @@
+@@ -0,0 +1,443 @@
 +// SPDX-License-Identifier: GPL-2.0 OR BSD-2-Clause
 +
 +#include "ithc.h"
@@ -1411,6 +1469,11 @@ index 000000000..094d878d6
 +		CHECK(kthread_stop, ithc->poll_thread);
 +	if (ithc->irq >= 0)
 +		disable_irq(ithc->irq);
++	// hidraw holds minors_rwsem across raw_request. Disconnecting here waits
++	// for that to finish, then refuses new requests, while the DMA buffers
++	// are still allocated. Those buffers are freed by a devres registered
++	// before this callback, so it runs only after ithc_stop() returns.
++	ithc_hid_disconnect(ithc);
 +	if (ithc->use_quickspi)
 +		ithc_quickspi_exit(ithc);
 +	else
@@ -2645,10 +2708,10 @@ index 000000000..4f541fe53
 +
 diff --git a/drivers/hid/ithc/ithc.h b/drivers/hid/ithc/ithc.h
 new file mode 100644
-index 000000000..aec320d4e
+index 000000000..9aa6d8994
 --- /dev/null
 +++ b/drivers/hid/ithc/ithc.h
-@@ -0,0 +1,89 @@
+@@ -0,0 +1,88 @@
 +/* SPDX-License-Identifier: GPL-2.0 OR BSD-2-Clause */
 +
 +#include <linux/acpi.h>
@@ -2737,6 +2800,3 @@ index 000000000..aec320d4e
 +};
 +
 +int ithc_reset(struct ithc *ithc);
-+
--- 
-2.56.1
