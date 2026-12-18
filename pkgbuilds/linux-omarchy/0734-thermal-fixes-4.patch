@@ -1,0 +1,99 @@
+diff --git a/drivers/thermal/intel/int340x_thermal/int3400_thermal.c b/drivers/thermal/intel/int340x_thermal/int3400_thermal.c
+--- a/drivers/thermal/intel/int340x_thermal/int3400_thermal.c
++++ b/drivers/thermal/intel/int340x_thermal/int3400_thermal.c
+@@ -668,8 +668,6 @@ static void int3400_thermal_remove(struct platform_device *pdev)
+ 			priv->adev->handle, ACPI_DEVICE_NOTIFY,
+ 			int3400_notify);
+ 
+-	cleanup_odvp(priv);
+-
+ 	if (!priv->rel_misc_dev_res)
+ 		acpi_thermal_rel_misc_device_remove(priv->adev->handle);
+ 
+@@ -678,6 +676,7 @@ static void int3400_thermal_remove(struct platform_device *pdev)
+ 	sysfs_remove_group(&pdev->dev.kobj, &uuid_attribute_group);
+ 	sysfs_remove_group(&pdev->dev.kobj, &imok_attribute_group);
+ 	thermal_zone_device_unregister(priv->thermal);
++	cleanup_odvp(priv);
+ 	kfree(priv->data_vault);
+ 	kfree(priv->trts);
+ 	kfree(priv->arts);
+diff --git a/drivers/thermal/intel/intel_hfi.c b/drivers/thermal/intel/intel_hfi.c
+--- a/drivers/thermal/intel/intel_hfi.c
++++ b/drivers/thermal/intel/intel_hfi.c
+@@ -271,8 +271,9 @@ void intel_hfi_process_event(__u64 pkg_therm_status_msr_val)
+ 	 * when receiving an HFI event.
+ 	 */
+ 	hfi_instance = info->hfi_instance;
+-	if (unlikely(!hfi_instance)) {
+-		pr_debug("Received event on CPU %d but instance was null", cpu);
++	/* Pairs with smp_store_release() in init_hfi_instance(). */
++	if (unlikely(!hfi_instance || !smp_load_acquire(&hfi_instance->hdr))) {
++		pr_debug("Received event on CPU %d but instance was not ready", cpu);
+ 		return;
+ 	}
+ 
+@@ -344,12 +345,16 @@ static void init_hfi_cpu_index(struct hfi_cpu_info *info)
+  */
+ static void init_hfi_instance(struct hfi_instance *hfi_instance)
+ {
++	void *hdr;
++
+ 	/* The HFI header is below the time-stamp. */
+-	hfi_instance->hdr = hfi_instance->local_table +
+-			    sizeof(*hfi_instance->timestamp);
++	hdr = hfi_instance->local_table + sizeof(*hfi_instance->timestamp);
+ 
+ 	/* The HFI data starts below the header. */
+-	hfi_instance->data = hfi_instance->hdr + hfi_features.hdr_size;
++	hfi_instance->data = hdr + hfi_features.hdr_size;
++
++	/* Publish hdr last; pairs with smp_load_acquire() in intel_hfi_process_event(). */
++	smp_store_release(&hfi_instance->hdr, hdr);
+ }
+ 
+ /* Caller must hold hfi_instance_lock. */
+@@ -456,7 +461,7 @@ void intel_hfi_online(unsigned int cpu)
+ 	 * even after having been reprogrammed. Keep using the same pages. Do
+ 	 * not free them.
+ 	 */
+-	hfi_instance->hw_table = alloc_pages_exact(hfi_features.nr_table_pages,
++	hfi_instance->hw_table = alloc_pages_exact(hfi_features.nr_table_pages << PAGE_SHIFT,
+ 						   GFP_KERNEL | __GFP_ZERO);
+ 	if (!hfi_instance->hw_table)
+ 		goto unlock;
+@@ -470,12 +475,12 @@ void intel_hfi_online(unsigned int cpu)
+ 	if (!hfi_instance->local_table)
+ 		goto free_hw_table;
+ 
+-	init_hfi_instance(hfi_instance);
+-
+ 	INIT_DELAYED_WORK(&hfi_instance->update_work, hfi_update_work_fn);
+ 	raw_spin_lock_init(&hfi_instance->table_lock);
+ 	raw_spin_lock_init(&hfi_instance->event_lock);
+ 
++	init_hfi_instance(hfi_instance);
++
+ enable:
+ 	cpumask_set_cpu(cpu, hfi_instance->cpus);
+ 
+@@ -493,7 +498,9 @@ unlock:
+ 	return;
+ 
+ free_hw_table:
+-	free_pages_exact(hfi_instance->hw_table, hfi_features.nr_table_pages);
++	free_pages_exact(hfi_instance->hw_table,
++			 hfi_features.nr_table_pages << PAGE_SHIFT);
++	hfi_instance->hw_table = NULL;
+ 	goto unlock;
+ }
+ 
+@@ -600,7 +607,7 @@ static void hfi_syscore_resume(void *data)
+ 	struct hfi_instance *hfi_instance = info->hfi_instance;
+ 
+ 	/* No locking needed. There is no concurrency with CPU online. */
+-	if (hfi_clients_nr > 0)
++	if (hfi_clients_nr > 0 && hfi_instance && hfi_instance->hdr)
+ 		hfi_enable_instance(hfi_instance);
+ }
+ 
