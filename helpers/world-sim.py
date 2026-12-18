@@ -433,6 +433,7 @@ def open_world(arch: str, src_dir: Path, dbdir: Path) -> tuple[WorldView, int]:
 def load_pkgbuild_metadata(pkgbuilds_dir: Path | None, *, explicit: bool = False) -> tuple[dict[str, list[str]], dict[str, list[str]], set[str]]:
     rebuild_on: dict[str, list[str]] = {}
     lockstep: dict[str, list[str]] = {}
+    independent: dict[str, set[str]] = {}
     rebuild_in_pr: set[str] = set()
     if not pkgbuilds_dir:
         return rebuild_on, lockstep, rebuild_in_pr
@@ -454,6 +455,13 @@ def load_pkgbuild_metadata(pkgbuilds_dir: Path | None, *, explicit: bool = False
                 rebuild_in_pr.add(base)
         if isinstance(data.get("lockstep"), str) and data["lockstep"]:
             lockstep.setdefault(data["lockstep"], []).append(base)
+            if data.get("lockstep_versions") == "independent":
+                independent.setdefault(data["lockstep"], set()).add(base)
+    # A group whose every member follows its own version stream (an app and
+    # its CLI) shares PRs but has no common version for the gate to compare.
+    for group, bases in independent.items():
+        if bases == set(lockstep[group]):
+            del lockstep[group]
     return rebuild_on, lockstep, rebuild_in_pr
 
 

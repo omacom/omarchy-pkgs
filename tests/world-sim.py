@@ -339,6 +339,24 @@ class WorldSimTests(unittest.TestCase):
         self.assertIn("alpm-install", gates)
         self.assertIn("lockstep", gates)
 
+    # --- Lockstep group whose members follow their own version streams ---
+    def test_independent_lockstep_versions_skip_the_version_gate(self) -> None:
+        after = self.tmp / "a_1password"
+        make_repo_db(after / "omarchy.db", [
+            {"name": "1password-beta", "version": "8.12.50_23.BETA-1"},
+            {"name": "1password-cli-beta", "version": "2.45.0_beta.02-1"},
+        ])
+        make_repo_db(after / "core.db", self._base_core())
+        make_repo_db(after / "extra.db", [])
+        make_repo_db(after / "multilib.db", [])
+
+        for extra, expect_split in (({}, True), ({"lockstep_versions": "independent"}, False)):
+            for base in ("1password-beta", "1password-cli-beta"):
+                make_metadata(self.meta_dir, base, {"source": "local", "lockstep": "1password-beta", **extra})
+            rc, res, err = run_sim("--arch", "x86_64", "--after-dir", str(after), "--pkgbuilds-dir", str(self.meta_dir), "--audit")
+            gates = {f["gate"] for f in res["failures"]}
+            self.assertEqual("lockstep" in gates, expect_split, f"{extra}: rc={rc} err={err} res={res}")
+
     # --- Test 4: Universal auto-discovery of arbitrary shadowed Arch rdep (openai-codex-voice class) ---
     def test_04_shadowed_arch_rdep_auto_discovery(self) -> None:
         after = self.tmp / "a_codex"

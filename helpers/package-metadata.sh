@@ -595,6 +595,8 @@ validate_package_metadata() {
       "ERR:invalid auto_merge for \($pkg): only an upstream watch or hook can be auto-merged"
     elif (has("lockstep") and ((.lockstep | type == "string" and test("\\A[a-z0-9-]+\\z")) | not)) then
       "ERR:invalid lockstep for \($pkg): must name a group in lowercase letters, digits and dashes"
+    elif (has("lockstep_versions") and (.lockstep_versions != "independent" or (has("lockstep") | not))) then
+      "ERR:invalid lockstep_versions for \($pkg): the only value is \"independent\", alongside lockstep"
     elif (has("sync_cadence") and .sync_cadence != "five-minute") then
       "ERR:invalid sync_cadence for \($pkg): the only cadence is \"five-minute\""
     elif ($five_min and ($auto_merge | not)) then
