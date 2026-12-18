@@ -1,14 +1,14 @@
 #!/bin/bash
 set -euo pipefail
 
-# Every x86_64 linux-omarchy recipe ships Intel IPU7 modules prebuilt as $kernel-ipu7 from the
+# Every x86_64 linux-omarchy-modules recipe ships Intel IPU7 modules prebuilt as $kernel-ipu7 from the
 # same commit and patches that intel-ipu7-camera ships in intel-ipu7-drivers-dkms.
 # Keep both in step so a security or hardware patch cannot land in only one.
 
 REPO_ROOT=$(realpath "${BASH_SOURCE[0]%/*}/..")
 PKGBUILDS=${1:-"$REPO_ROOT/pkgbuilds"}
 CAMERA="$PKGBUILDS/intel-ipu7-camera"
-KERNELS=(linux-omarchy linux-omarchy-eevdf linux-omarchy-muqss)
+KERNELS=(linux-omarchy-modules linux-omarchy-eevdf-modules linux-omarchy-muqss-modules)
 
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 

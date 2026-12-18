@@ -1,0 +1,779 @@
+diff --git a/drivers/net/wireless/ath/ath10k/wmi.c b/drivers/net/wireless/ath/ath10k/wmi.c
+--- a/drivers/net/wireless/ath/ath10k/wmi.c
++++ b/drivers/net/wireless/ath/ath10k/wmi.c
+@@ -2512,7 +2512,7 @@ int ath10k_wmi_event_mgmt_tx_bundle_compl(struct ath10k *ar, struct sk_buff *skb
+ 	for (i = 0; i < num_reports; i++) {
+ 		memset(&param, 0, sizeof(struct mgmt_tx_compl_params));
+ 		param.desc_id = __le32_to_cpu(arg.desc_ids[i]);
+-		param.status = __le32_to_cpu(arg.desc_ids[i]);
++		param.status = __le32_to_cpu(arg.status[i]);
+ 
+ 		if (test_bit(WMI_SERVICE_TX_DATA_ACK_RSSI, ar->wmi.svc_map))
+ 			param.ack_rssi = __le32_to_cpu(arg.ack_rssi[i]);
+diff --git a/drivers/net/wireless/ath/ath12k/hw.h b/drivers/net/wireless/ath/ath12k/hw.h
+--- a/drivers/net/wireless/ath/ath12k/hw.h
++++ b/drivers/net/wireless/ath/ath12k/hw.h
+@@ -166,6 +166,7 @@ struct ath12k_hw_params {
+ 	u8 max_radios;
+ 	bool single_pdev_only:1;
+ 	u32 qmi_service_ins_id;
++	u32 qmi_max_chunk_size;
+ 	bool internal_sleep_clock:1;
+ 
+ 	const struct ath12k_hw_ops *hw_ops;
+diff --git a/drivers/net/wireless/ath/ath12k/qmi.c b/drivers/net/wireless/ath/ath12k/qmi.c
+--- a/drivers/net/wireless/ath/ath12k/qmi.c
++++ b/drivers/net/wireless/ath/ath12k/qmi.c
+@@ -14,11 +14,11 @@
+ #include <linux/of_address.h>
+ #include <linux/ioport.h>
+ #include <linux/of_reserved_mem.h>
++#include <linux/sizes.h>
+ 
+ #define SLEEP_CLOCK_SELECT_INTERNAL_BIT	0x02
+ #define HOST_CSTATE_BIT			0x04
+ #define PLATFORM_CAP_PCIE_GLOBAL_RESET	0x08
+-#define ATH12K_QMI_MAX_CHUNK_SIZE	2097152
+ 
+ static const struct qmi_elem_info wlfw_host_mlo_chip_info_s_v01_ei[] = {
+ 	{
+@@ -2584,46 +2584,63 @@ static void ath12k_qmi_free_mlo_mem_chunk(struct ath12k_base *ab,
+ 		mlo_chunk->v.ioaddr = NULL;
+ 	} else if (mlo_chunk->v.addr) {
+ 		dma_free_coherent(ab->dev,
+-				  mlo_chunk->size,
+-				  mlo_chunk->v.addr,
+-				  mlo_chunk->paddr);
++				  mlo_chunk->total_size,
++				  mlo_chunk->vaddr_unaligned,
++				  mlo_chunk->paddr_unaligned);
++		mlo_chunk->vaddr_unaligned = NULL;
+ 		mlo_chunk->v.addr = NULL;
+ 	}
+ 
+ 	mlo_chunk->paddr = 0;
++	mlo_chunk->paddr_unaligned = 0;
+ 	mlo_chunk->size = 0;
+-	if (fixed_mem)
++	mlo_chunk->total_size = 0;
++
++	if (fixed_mem) {
+ 		chunk->v.ioaddr = NULL;
+-	else
++	} else {
+ 		chunk->v.addr = NULL;
++		chunk->vaddr_unaligned = NULL;
++	}
+ 	chunk->paddr = 0;
++	chunk->paddr_unaligned = 0;
+ 	chunk->size = 0;
++	chunk->total_size = 0;
+ }
+ 
+ static void ath12k_qmi_free_target_mem_chunk(struct ath12k_base *ab)
+ {
+ 	struct ath12k_hw_group *ag = ab->ag;
++	struct target_mem_chunk *chunk;
+ 	int i, mlo_idx;
+ 
+ 	for (i = 0, mlo_idx = 0; i < ab->qmi.mem_seg_count; i++) {
+-		if (ab->qmi.target_mem[i].type == MLO_GLOBAL_MEM_REGION_TYPE) {
++		chunk = &ab->qmi.target_mem[i];
++
++		if (chunk->type == MLO_GLOBAL_MEM_REGION_TYPE) {
+ 			ath12k_qmi_free_mlo_mem_chunk(ab,
+-						      &ab->qmi.target_mem[i],
++						      chunk,
+ 						      mlo_idx++);
+ 		} else {
+ 			if (test_bit(ATH12K_FLAG_FIXED_MEM_REGION, &ab->dev_flags) &&
+-			    ab->qmi.target_mem[i].v.ioaddr) {
+-				iounmap(ab->qmi.target_mem[i].v.ioaddr);
+-				ab->qmi.target_mem[i].v.ioaddr = NULL;
++			    chunk->v.ioaddr) {
++				iounmap(chunk->v.ioaddr);
++				chunk->v.ioaddr = NULL;
+ 			} else {
+-				if (!ab->qmi.target_mem[i].v.addr)
++				if (!chunk->v.addr)
+ 					continue;
+ 				dma_free_coherent(ab->dev,
+-						  ab->qmi.target_mem[i].prev_size,
+-						  ab->qmi.target_mem[i].v.addr,
+-						  ab->qmi.target_mem[i].paddr);
+-				ab->qmi.target_mem[i].v.addr = NULL;
++						  chunk->total_size,
++						  chunk->vaddr_unaligned,
++						  chunk->paddr_unaligned);
++				chunk->vaddr_unaligned = NULL;
++				chunk->v.addr = NULL;
+ 			}
++
++			chunk->paddr = 0;
++			chunk->paddr_unaligned = 0;
++			chunk->size = 0;
++			chunk->total_size = 0;
+ 		}
+ 	}
+ 
+@@ -2636,6 +2653,10 @@ static void ath12k_qmi_free_target_mem_chunk(struct ath12k_base *ab)
+ static int ath12k_qmi_alloc_chunk(struct ath12k_base *ab,
+ 				  struct target_mem_chunk *chunk)
+ {
++	dma_addr_t paddr;
++	size_t size;
++	void *vaddr;
++
+ 	/* Firmware reloads in recovery/resume.
+ 	 * In such cases, no need to allocate memory for FW again.
+ 	 */
+@@ -2645,29 +2666,56 @@ static int ath12k_qmi_alloc_chunk(struct ath12k_base *ab,
+ 			goto this_chunk_done;
+ 
+ 		/* cannot reuse the existing chunk */
+-		dma_free_coherent(ab->dev, chunk->prev_size,
+-				  chunk->v.addr, chunk->paddr);
++		dma_free_coherent(ab->dev, chunk->total_size,
++				  chunk->vaddr_unaligned, chunk->paddr_unaligned);
+ 		chunk->v.addr = NULL;
++		chunk->vaddr_unaligned = NULL;
++		chunk->paddr_unaligned = 0;
++		chunk->total_size = 0;
+ 	}
+ 
+-	chunk->v.addr = dma_alloc_coherent(ab->dev,
+-					   chunk->size,
+-					   &chunk->paddr,
++	/*
++	 * Each unaligned chunk costs the firmware extra TLB entries when
++	 * mapping it, and too many unaligned chunks exhaust the TLB and
++	 * crash the firmware, so align the base to 64 KB. The DMA
++	 * allocator only guarantees page alignment, but a natural
++	 * allocation is often already 64 KB aligned. Try the exact size
++	 * first and keep it when it happens to be aligned; only fall back
++	 * to over-allocating and rounding up when it is not.
++	 */
++	size = chunk->size;
++	vaddr = dma_alloc_coherent(ab->dev, size, &paddr,
++				   GFP_KERNEL | __GFP_NOWARN);
++	if (vaddr && !IS_ALIGNED(paddr, SZ_64K)) {
++		dma_free_coherent(ab->dev, size, vaddr, paddr);
++
++		size = chunk->size + SZ_64K - PAGE_SIZE;
++		vaddr = dma_alloc_coherent(ab->dev, size, &paddr,
+ 					   GFP_KERNEL | __GFP_NOWARN);
+-	if (!chunk->v.addr) {
+-		if (chunk->size > ATH12K_QMI_MAX_CHUNK_SIZE) {
++	}
++
++	if (!vaddr) {
++		if (chunk->size > ab->hw_params->qmi_max_chunk_size) {
+ 			ab->qmi.target_mem_delayed = true;
+ 			ath12k_warn(ab,
+-				    "qmi dma allocation failed (%u B type %u), will try later with small size\n",
+-				    chunk->size,
++				    "qmi dma allocation failed (%zu B type %u), will try later with small size\n",
++				    size,
+ 				    chunk->type);
+ 			ath12k_qmi_free_target_mem_chunk(ab);
+ 			return -EAGAIN;
+ 		}
+-		ath12k_warn(ab, "memory allocation failure for %u size: %u\n",
+-			    chunk->type, chunk->size);
++		ath12k_warn(ab, "memory allocation failure for %u size: %zu\n",
++			    chunk->type, size);
+ 		return -ENOMEM;
+ 	}
++
++	chunk->vaddr_unaligned = vaddr;
++	chunk->paddr_unaligned = paddr;
++	chunk->total_size = size;
++
++	chunk->paddr = ALIGN(paddr, SZ_64K);
++	chunk->v.addr = (u8 *)vaddr + (chunk->paddr - paddr);
++
+ 	chunk->prev_type = chunk->type;
+ 	chunk->prev_size = chunk->size;
+ this_chunk_done:
+diff --git a/drivers/net/wireless/ath/ath12k/qmi.h b/drivers/net/wireless/ath/ath12k/qmi.h
+--- a/drivers/net/wireless/ath/ath12k/qmi.h
++++ b/drivers/net/wireless/ath/ath12k/qmi.h
+@@ -100,6 +100,10 @@ struct target_mem_chunk {
+ 		void __iomem *ioaddr;
+ 		void *addr;
+ 	} v;
++
++	dma_addr_t paddr_unaligned;
++	void *vaddr_unaligned;
++	u32 total_size;
+ };
+ 
+ struct target_info {
+diff --git a/drivers/net/wireless/ath/ath12k/wifi7/hw.c b/drivers/net/wireless/ath/ath12k/wifi7/hw.c
+--- a/drivers/net/wireless/ath/ath12k/wifi7/hw.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/hw.c
+@@ -7,6 +7,7 @@
+ #include <linux/types.h>
+ #include <linux/bitops.h>
+ #include <linux/bitfield.h>
++#include <linux/sizes.h>
+ 
+ #include "../debug.h"
+ #include "../core.h"
+@@ -369,6 +370,7 @@ static const struct ath12k_hw_params ath12k_wifi7_hw_params[] = {
+ 		.max_radios = 1,
+ 		.single_pdev_only = false,
+ 		.qmi_service_ins_id = ATH12K_QMI_WLFW_SERVICE_INS_ID_V01_QCN9274,
++		.qmi_max_chunk_size = SZ_2M,
+ 		.internal_sleep_clock = false,
+ 
+ 		.hw_ops = &qcn9274_ops,
+@@ -461,6 +463,7 @@ static const struct ath12k_hw_params ath12k_wifi7_hw_params[] = {
+ 		.max_radios = 1,
+ 		.single_pdev_only = true,
+ 		.qmi_service_ins_id = ATH12K_QMI_WLFW_SERVICE_INS_ID_V01_WCN7850,
++		.qmi_max_chunk_size = SZ_512K,
+ 		.internal_sleep_clock = true,
+ 
+ 		.hw_ops = &wcn7850_ops,
+@@ -553,6 +556,7 @@ static const struct ath12k_hw_params ath12k_wifi7_hw_params[] = {
+ 		.max_radios = 2,
+ 		.single_pdev_only = false,
+ 		.qmi_service_ins_id = ATH12K_QMI_WLFW_SERVICE_INS_ID_V01_QCN9274,
++		.qmi_max_chunk_size = SZ_2M,
+ 		.internal_sleep_clock = false,
+ 
+ 		.hw_ops = &qcn9274_ops,
+@@ -643,6 +647,7 @@ static const struct ath12k_hw_params ath12k_wifi7_hw_params[] = {
+ 		.max_radios = 1,
+ 		.single_pdev_only = false,
+ 		.qmi_service_ins_id = ATH12K_QMI_WLFW_SERVICE_INS_ID_V01_IPQ5332,
++		.qmi_max_chunk_size = SZ_2M,
+ 		.internal_sleep_clock = false,
+ 
+ 		.hw_ops = &qcn9274_ops,
+@@ -728,6 +733,7 @@ static const struct ath12k_hw_params ath12k_wifi7_hw_params[] = {
+ 		.max_radios = 1,
+ 		.single_pdev_only = true,
+ 		.qmi_service_ins_id = ATH12K_QMI_WLFW_SERVICE_INS_ID_V01_WCN7850,
++		.qmi_max_chunk_size = SZ_512K,
+ 		.internal_sleep_clock = true,
+ 
+ 		.hw_ops = &qcc2072_ops,
+@@ -821,6 +827,7 @@ static const struct ath12k_hw_params ath12k_wifi7_hw_params[] = {
+ 		.max_radios = 1,
+ 		.single_pdev_only = false,
+ 		.qmi_service_ins_id = ATH12K_QMI_WLFW_SERVICE_INS_ID_V01_IPQ5332,
++		.qmi_max_chunk_size = SZ_2M,
+ 		.internal_sleep_clock = false,
+ 
+ 		.hw_ops = &qcn9274_ops,
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bcmsdh.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bcmsdh.c
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bcmsdh.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bcmsdh.c
+@@ -323,6 +323,9 @@ static int brcmf_sdiod_skbuff_write(struct brcmf_sdio_dev *sdiodev,
+ 	req_sz = skb->len + 3;
+ 	req_sz &= (uint)~3;
+ 
++	if (req_sz > skb->len)
++		memset(skb->data + skb->len, 0, req_sz - skb->len);
++
+ 	err = sdio_memcpy_toio(func, addr, ((u8 *)(skb->data)), req_sz);
+ 
+ 	if (err == -ENOMEDIUM)
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c
+@@ -1186,7 +1186,7 @@ void brcmf_bus_cancel_reset_work(struct brcmf_bus *bus_if)
+ {
+ 	mutex_lock(&bus_if->bus_reset_lock);
+ 	bus_if->removing = true;
+-	if (bus_if->drvr)
++	if (bus_if->drvr && bus_if->drvr->bus_reset.func)
+ 		cancel_work_sync(&bus_if->drvr->bus_reset);
+ 	mutex_unlock(&bus_if->bus_reset_lock);
+ }
+diff --git a/drivers/net/wireless/intel/iwlwifi/fw/regulatory.c b/drivers/net/wireless/intel/iwlwifi/fw/regulatory.c
+--- a/drivers/net/wireless/intel/iwlwifi/fw/regulatory.c
++++ b/drivers/net/wireless/intel/iwlwifi/fw/regulatory.c
+@@ -167,6 +167,12 @@ static const struct dmi_system_id dmi_tas_approved_list[] = {
+ 			DMI_MATCH(DMI_BOARD_VENDOR, "HP"),
+ 		},
+ 	},
++	{ .ident = "GOOGLE-ASUS",
++	  .matches = {
++			DMI_MATCH(DMI_SYS_VENDOR, "Google"),
++			DMI_MATCH(DMI_BOARD_VENDOR, "ASUS"),
++		},
++	},
+ 	{ .ident = "MSI",
+ 	  .matches = {
+ 			DMI_MATCH(DMI_SYS_VENDOR, "Micro-Star International Co., Ltd."),
+diff --git a/drivers/net/wireless/intel/iwlwifi/iwl-nvm-parse.c b/drivers/net/wireless/intel/iwlwifi/iwl-nvm-parse.c
+--- a/drivers/net/wireless/intel/iwlwifi/iwl-nvm-parse.c
++++ b/drivers/net/wireless/intel/iwlwifi/iwl-nvm-parse.c
+@@ -106,8 +106,6 @@ static const u16 iwl_unii9_nvm_channels[] = {
+ #define IWL_NVM_NUM_CHANNELS_EXT	51
+ #define IWL_NVM_NUM_CHANNELS_UHB	110
+ #define IWL_NVM_NUM_CHANNELS_UNII9	ARRAY_SIZE(iwl_unii9_nvm_channels)
+-#define NUM_2GHZ_CHANNELS		14
+-#define NUM_5GHZ_CHANNELS		37
+ #define FIRST_2GHZ_HT_MINUS		5
+ #define LAST_2GHZ_HT_PLUS		9
+ #define N_HW_ADDR_MASK			0xF
+@@ -280,7 +278,7 @@ static inline void iwl_nvm_print_channel_flags(struct device *dev, u32 level,
+ 		      CHECK_AND_PRINT_I(40MHZ),
+ 		      CHECK_AND_PRINT_I(80MHZ),
+ 		      CHECK_AND_PRINT_I(160MHZ),
+-		      CHECK_AND_PRINT_I(DC_HIGH),
++		      CHECK_AND_PRINT_I(320MHZ),
+ 		      CHECK_AND_PRINT_I(VLP),
+ 		      CHECK_AND_PRINT_I(AFC));
+ #undef CHECK_AND_PRINT_I
+@@ -1631,6 +1629,8 @@ u32 iwl_nvm_get_regdom_bw_flags(const u16 *nvm_chan,
+ 		flags |= NL80211_RRF_NO_80MHZ;
+ 	if (!(nvm_flags & NVM_CHANNEL_160MHZ))
+ 		flags |= NL80211_RRF_NO_160MHZ;
++	if (!(nvm_flags & NVM_CHANNEL_320MHZ))
++		flags |= NL80211_RRF_NO_320MHZ;
+ 
+ 	if (!(nvm_flags & NVM_CHANNEL_ACTIVE))
+ 		flags |= NL80211_RRF_NO_IR;
+diff --git a/drivers/net/wireless/intel/iwlwifi/iwl-nvm-parse.h b/drivers/net/wireless/intel/iwlwifi/iwl-nvm-parse.h
+--- a/drivers/net/wireless/intel/iwlwifi/iwl-nvm-parse.h
++++ b/drivers/net/wireless/intel/iwlwifi/iwl-nvm-parse.h
+@@ -10,6 +10,9 @@
+ #include "iwl-nvm-utils.h"
+ #include "mei/iwl-mei.h"
+ 
++#define NUM_2GHZ_CHANNELS		14
++#define NUM_5GHZ_CHANNELS		37
++
+ /**
+  * enum iwl_nvm_sbands_flags - modification flags for the channel profiles
+  *
+@@ -82,7 +85,7 @@ struct iwl_reg_capa {
+  * @NVM_CHANNEL_40MHZ: 40 MHz channel okay
+  * @NVM_CHANNEL_80MHZ: 80 MHz channel okay
+  * @NVM_CHANNEL_160MHZ: 160 MHz channel okay
+- * @NVM_CHANNEL_DC_HIGH: DC HIGH required/allowed (?)
++ * @NVM_CHANNEL_320MHZ: 320 MHz channel okay
+  * @NVM_CHANNEL_VLP: client support connection to UHB VLP AP
+  * @NVM_CHANNEL_AFC: client support connection to UHB AFC AP
+  * @NVM_CHANNEL_VLP_AP_NOT_ALLOWED: UHB VLP AP not allowed,
+@@ -101,7 +104,7 @@ enum iwl_nvm_channel_flags {
+ 	NVM_CHANNEL_40MHZ			= BIT(9),
+ 	NVM_CHANNEL_80MHZ			= BIT(10),
+ 	NVM_CHANNEL_160MHZ			= BIT(11),
+-	NVM_CHANNEL_DC_HIGH			= BIT(12),
++	NVM_CHANNEL_320MHZ			= BIT(12),
+ 	NVM_CHANNEL_VLP				= BIT(13),
+ 	NVM_CHANNEL_AFC				= BIT(14),
+ 	NVM_CHANNEL_VLP_AP_NOT_ALLOWED		= BIT(15),
+diff --git a/drivers/net/wireless/intel/iwlwifi/iwl-trans.c b/drivers/net/wireless/intel/iwlwifi/iwl-trans.c
+--- a/drivers/net/wireless/intel/iwlwifi/iwl-trans.c
++++ b/drivers/net/wireless/intel/iwlwifi/iwl-trans.c
+@@ -421,7 +421,6 @@ void iwl_trans_op_mode_leave(struct iwl_trans *trans)
+ 	cancel_delayed_work_sync(&trans->restart.wk);
+ 
+ 	trans->op_mode = NULL;
+-	memset(&trans->conf, 0, sizeof(trans->conf));
+ 
+ 	trans->state = IWL_TRANS_NO_FW;
+ }
+diff --git a/drivers/net/wireless/intel/iwlwifi/mvm/fw.c b/drivers/net/wireless/intel/iwlwifi/mvm/fw.c
+--- a/drivers/net/wireless/intel/iwlwifi/mvm/fw.c
++++ b/drivers/net/wireless/intel/iwlwifi/mvm/fw.c
+@@ -1553,6 +1553,9 @@ static void iwl_mvm_lari_cfg(struct iwl_mvm *mvm)
+ 	size_t cmd_size;
+ 	int ret;
+ 
++	if (mvm->fw->ucode_ver < 26)
++		return;
++
+ 	/*
+ 	 * LARI_CONFIG_CHANGE triggers a profile update, so send
+ 	 * LARI_CONFIG_EXTENSION first to make sure its data is applied
+diff --git a/drivers/net/wireless/intel/iwlwifi/mvm/rx.c b/drivers/net/wireless/intel/iwlwifi/mvm/rx.c
+--- a/drivers/net/wireless/intel/iwlwifi/mvm/rx.c
++++ b/drivers/net/wireless/intel/iwlwifi/mvm/rx.c
+@@ -257,7 +257,7 @@ static void iwl_mvm_rx_handle_tcm(struct iwl_mvm *mvm,
+ 				ARRAY_SIZE(thresh_tpt)))
+ 			return;
+ 		thr = thresh_tpt[rate_n_flags & RATE_VHT_MCS_RATE_CODE_MSK];
+-		thr *= 1 + FIELD_GET(RATE_MCS_NSS_MSK, rate_n_flags);
++		thr *= 1 + FIELD_GET(RATE_VHT_MCS_NSS_MSK, rate_n_flags);
+ 	}
+ 
+ 	thr <<= ((rate_n_flags & RATE_MCS_CHAN_WIDTH_MSK_V1) >>
+@@ -502,7 +502,7 @@ void iwl_mvm_rx_rx_mpdu(struct iwl_mvm *mvm, struct napi_struct *napi,
+ 		u8 stbc = (rate_n_flags & RATE_MCS_STBC_MSK) >>
+ 				RATE_MCS_STBC_POS;
+ 		rx_status->nss =
+-			FIELD_GET(RATE_MCS_NSS_MSK, rate_n_flags) + 1;
++			FIELD_GET(RATE_VHT_MCS_NSS_MSK, rate_n_flags) + 1;
+ 		rx_status->rate_idx = rate_n_flags & RATE_VHT_MCS_RATE_CODE_MSK;
+ 		rx_status->encoding = RX_ENC_VHT;
+ 		rx_status->enc_flags |= stbc << RX_ENC_FLAG_STBC_SHIFT;
+diff --git a/drivers/net/wireless/intel/iwlwifi/pcie/drv.c b/drivers/net/wireless/intel/iwlwifi/pcie/drv.c
+--- a/drivers/net/wireless/intel/iwlwifi/pcie/drv.c
++++ b/drivers/net/wireless/intel/iwlwifi/pcie/drv.c
+@@ -1018,6 +1018,7 @@ VISIBLE_IF_IWLWIFI_KUNIT const struct iwl_dev_info iwl_dev_info_table[] = {
+ /* GF RF */
+ 	IWL_DEV_INFO(iwl_rf_gf, iwl_ax211_name, RF_TYPE(GF)),
+ 	IWL_DEV_INFO(iwl_rf_ot, iwl_ax231_name, RF_TYPE(GF), SUBDEV(0x0294)),
++	IWL_DEV_INFO(iwl_rf_ot, iwl_ax231_name, RF_TYPE(GF), SUBDEV(0x4294)),
+ 	IWL_DEV_INFO(iwl_rf_gf, iwl_ax411_name, RF_TYPE(GF), CDB),
+ 	IWL_DEV_INFO(iwl_rf_gf, iwl_ax210_name, DEVICE(0x2725)),
+ 
+diff --git a/drivers/net/wireless/intel/iwlwifi/pcie/gen1_2/tx.c b/drivers/net/wireless/intel/iwlwifi/pcie/gen1_2/tx.c
+--- a/drivers/net/wireless/intel/iwlwifi/pcie/gen1_2/tx.c
++++ b/drivers/net/wireless/intel/iwlwifi/pcie/gen1_2/tx.c
+@@ -2552,6 +2552,7 @@ next_queue:
+ 	}
+ }
+ 
++#define HOST_COMPLETE_QUICK_TIMEOUT	msecs_to_jiffies(200)
+ #define HOST_COMPLETE_TIMEOUT	(2 * HZ)
+ 
+ static int iwl_trans_pcie_send_hcmd_sync(struct iwl_trans *trans,
+@@ -2585,10 +2586,32 @@ static int iwl_trans_pcie_send_hcmd_sync(struct iwl_trans *trans,
+ 		return ret;
+ 	}
+ 
+-	ret = wait_event_timeout(trans_pcie->wait_command_queue,
+-				 !test_bit(STATUS_SYNC_HCMD_ACTIVE,
+-					   &trans->status),
+-				 HOST_COMPLETE_TIMEOUT);
++	/*
++	 * There is a race between the PCI link power save flows and the
++	 * notification / MSI-X interrupt in the firmware.
++	 * If we didn't get a response after 200ms, poke the config space
++	 * to force a wake-up of the PCI link.
++	 */
++	for (int i = 0; i < 2; i++) {
++		ret = wait_event_timeout(trans_pcie->wait_command_queue,
++					 !test_bit(STATUS_SYNC_HCMD_ACTIVE,
++						   &trans->status),
++					 i == 0 ? HOST_COMPLETE_QUICK_TIMEOUT :
++						  HOST_COMPLETE_TIMEOUT);
++		if (ret)
++			break;
++
++		if (i == 0) {
++			u32 val;
++
++			pci_read_config_dword(trans_pcie->pci_dev,
++					      PCI_VENDOR_ID, &val);
++			IWL_DEBUG_HC(trans,
++				     "write_ptr: %d: no response after %ums poking config space\n",
++				     txq->write_ptr,
++				     jiffies_to_msecs(HOST_COMPLETE_QUICK_TIMEOUT));
++		}
++	}
+ 	if (!ret) {
+ 		IWL_ERR(trans, "Error sending %s: time out after %dms.\n",
+ 			cmd_str, jiffies_to_msecs(HOST_COMPLETE_TIMEOUT));
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7615/debugfs.c b/drivers/net/wireless/mediatek/mt76/mt7615/debugfs.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7615/debugfs.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7615/debugfs.c
+@@ -54,7 +54,7 @@ static int mt7615_config(void *data, u64 val)
+ 	int ret;
+ 
+ 	mt7615_mutex_acquire(dev);
+-	ret = mt76_connac_mcu_chip_config(&dev->mt76);
++	ret = mt76_connac_mcu_chip_config(&dev->mt76, "assert");
+ 	mt7615_mutex_release(dev);
+ 
+ 	return ret;
+diff --git a/drivers/net/wireless/mediatek/mt76/mt76_connac_mcu.c b/drivers/net/wireless/mediatek/mt76/mt76_connac_mcu.c
+--- a/drivers/net/wireless/mediatek/mt76/mt76_connac_mcu.c
++++ b/drivers/net/wireless/mediatek/mt76/mt76_connac_mcu.c
+@@ -2044,13 +2044,13 @@ int mt76_connac_mcu_sched_scan_enable(struct mt76_phy *phy,
+ }
+ EXPORT_SYMBOL_GPL(mt76_connac_mcu_sched_scan_enable);
+ 
+-int mt76_connac_mcu_chip_config(struct mt76_dev *dev)
++int mt76_connac_mcu_chip_config(struct mt76_dev *dev, const char *cmd)
+ {
+ 	struct mt76_connac_config req = {
+ 		.resp_type = 0,
+ 	};
+ 
+-	strscpy(req.data, "assert");
++	strscpy(req.data, cmd);
+ 
+ 	return mt76_mcu_send_msg(dev, MCU_CE_CMD(CHIP_CONFIG),
+ 				 &req, sizeof(req), false);
+@@ -2059,14 +2059,11 @@ EXPORT_SYMBOL_GPL(mt76_connac_mcu_chip_config);
+ 
+ int mt76_connac_mcu_set_deep_sleep(struct mt76_dev *dev, bool enable)
+ {
+-	struct mt76_connac_config req = {
+-		.resp_type = 0,
+-	};
++	char cmd[16];
+ 
+-	snprintf(req.data, sizeof(req.data), "KeepFullPwr %d", !enable);
++	snprintf(cmd, sizeof(cmd), "KeepFullPwr %d", !enable);
+ 
+-	return mt76_mcu_send_msg(dev, MCU_CE_CMD(CHIP_CONFIG),
+-				 &req, sizeof(req), false);
++	return mt76_connac_mcu_chip_config(dev, cmd);
+ }
+ EXPORT_SYMBOL_GPL(mt76_connac_mcu_set_deep_sleep);
+ 
+diff --git a/drivers/net/wireless/mediatek/mt76/mt76_connac_mcu.h b/drivers/net/wireless/mediatek/mt76/mt76_connac_mcu.h
+--- a/drivers/net/wireless/mediatek/mt76/mt76_connac_mcu.h
++++ b/drivers/net/wireless/mediatek/mt76/mt76_connac_mcu.h
+@@ -2098,7 +2098,7 @@ void mt76_connac_mcu_set_suspend_iter(void *priv, u8 *mac,
+ int mt76_connac_sta_state_dp(struct mt76_dev *dev,
+ 			     enum ieee80211_sta_state old_state,
+ 			     enum ieee80211_sta_state new_state);
+-int mt76_connac_mcu_chip_config(struct mt76_dev *dev);
++int mt76_connac_mcu_chip_config(struct mt76_dev *dev, const char *cmd);
+ int mt76_connac_mcu_set_deep_sleep(struct mt76_dev *dev, bool enable);
+ void mt76_connac_mcu_coredump_event(struct mt76_dev *dev, struct sk_buff *skb,
+ 				    struct mt76_connac_coredump *coredump);
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7921/debugfs.c b/drivers/net/wireless/mediatek/mt76/mt7921/debugfs.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7921/debugfs.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7921/debugfs.c
+@@ -237,7 +237,7 @@ static int mt7921_chip_reset(void *data, u64 val)
+ 	default:
+ 		/* Collect the core dump before reset wifisys. */
+ 		mt792x_mutex_acquire(dev);
+-		ret = mt76_connac_mcu_chip_config(&dev->mt76);
++		ret = mt76_connac_mcu_chip_config(&dev->mt76, "assert");
+ 		mt792x_mutex_release(dev);
+ 		break;
+ 	}
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7921/mcu.c b/drivers/net/wireless/mediatek/mt76/mt7921/mcu.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7921/mcu.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7921/mcu.c
+@@ -677,6 +677,10 @@ int mt7921_run_firmware(struct mt792x_dev *dev)
+ 		return err;
+ 	set_bit(MT76_STATE_MCU_RUNNING, &dev->mphy.state);
+ 
++	err = mt7921_mcu_set_thermal_protect(dev);
++	if (err)
++		return err;
++
+ 	return mt7921_mcu_fw_log_2_host(dev, 1);
+ }
+ EXPORT_SYMBOL_GPL(mt7921_run_firmware);
+@@ -1484,6 +1488,19 @@ int mt7921_mcu_wf_rf_pin_ctrl(struct mt792x_phy *phy, u8 action)
+ 				 sizeof(req), action ? true : false);
+ }
+ 
++#define MT7921_THERMAL_PROT_LOW_TEMP	105
++#define MT7921_THERMAL_PROT_HIGH_TEMP	115
++
++int mt7921_mcu_set_thermal_protect(struct mt792x_dev *dev)
++{
++	char cmd[64];
++
++	snprintf(cmd, sizeof(cmd), "DowngradeTxStreamTemp %d %d",
++		 MT7921_THERMAL_PROT_LOW_TEMP, MT7921_THERMAL_PROT_HIGH_TEMP);
++
++	return mt76_connac_mcu_chip_config(&dev->mt76, cmd);
++}
++
+ int mt7921_mcu_set_rxfilter(struct mt792x_dev *dev, u32 fif,
+ 			    u8 bit_op, u32 bit_map)
+ {
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7921/mt7921.h b/drivers/net/wireless/mediatek/mt76/mt7921/mt7921.h
+--- a/drivers/net/wireless/mediatek/mt76/mt7921/mt7921.h
++++ b/drivers/net/wireless/mediatek/mt76/mt7921/mt7921.h
+@@ -329,6 +329,7 @@ int mt7921_mcu_set_sniffer(struct mt792x_dev *dev, struct ieee80211_vif *vif,
+ int mt7921_mcu_config_sniffer(struct mt792x_vif *vif,
+ 			      struct ieee80211_chanctx_conf *ctx);
+ int mt7921_mcu_get_temperature(struct mt792x_phy *phy);
++int mt7921_mcu_set_thermal_protect(struct mt792x_dev *dev);
+ 
+ int mt7921_usb_sdio_tx_prepare_skb(struct mt76_dev *mdev, void *txwi_ptr,
+ 				   enum mt76_txq_id qid, struct mt76_wcid *wcid,
+diff --git a/drivers/net/wireless/mediatek/mt76/mt7925/mcu.c b/drivers/net/wireless/mediatek/mt76/mt7925/mcu.c
+--- a/drivers/net/wireless/mediatek/mt76/mt7925/mcu.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7925/mcu.c
+@@ -2427,10 +2427,13 @@ mt7925_mcu_uni_add_beacon_offload(struct mt792x_dev *dev,
+ 			u8 pad[3];
+ 		} __packed hdr;
+ 		struct bcn_content_tlv {
++			/* DW 0 */
+ 			__le16 tag;
+ 			__le16 len;
++			/* DW 1 */
+ 			__le16 tim_ie_pos;
+ 			__le16 csa_ie_pos;
++			/* DW 2 */
+ 			__le16 bcc_ie_pos;
+ 			/* 0: disable beacon offload
+ 			 * 1: enable beacon offload
+@@ -2441,8 +2444,9 @@ mt7925_mcu_uni_add_beacon_offload(struct mt792x_dev *dev,
+ 			 * 1: only cap field IE
+ 			 */
+ 			u8 type;
++			/* DW 3~130 */
+ 			__le16 pkt_len;
+-			u8 pkt[512];
++			u8 pkt[510];
+ 		} __packed beacon_tlv;
+ 	} req = {
+ 		.hdr = {
+diff --git a/drivers/net/wireless/realtek/rtw88/pci.c b/drivers/net/wireless/realtek/rtw88/pci.c
+--- a/drivers/net/wireless/realtek/rtw88/pci.c
++++ b/drivers/net/wireless/realtek/rtw88/pci.c
+@@ -1789,6 +1789,35 @@ static const struct dmi_system_id rtw_pci_quirks[] = {
+ 		.driver_data = (void *)(BIT(QUIRK_DIS_CAP_PCI_ASPM) |
+ 					BIT(QUIRK_DIS_CAP_LPS_DEEP)),
+ 	},
++	{
++		.callback = rtw_pci_disable_caps,
++		.ident = "ASUS TUF Gaming A15 FA506IH",
++		.matches = {
++			DMI_MATCH(DMI_SYS_VENDOR, "ASUSTeK COMPUTER INC."),
++			DMI_MATCH(DMI_BOARD_NAME, "FA506IH"),
++		},
++		.driver_data = (void *)(BIT(QUIRK_DIS_CAP_PCI_ASPM) |
++					BIT(QUIRK_DIS_CAP_LPS_DEEP)),
++	},
++	{
++		.callback = rtw_pci_disable_caps,
++		.ident = "Dell Vostro 15 3530",
++		.matches = {
++			DMI_MATCH(DMI_SYS_VENDOR, "Dell Inc."),
++			DMI_MATCH(DMI_PRODUCT_NAME, "Vostro 15 3530"),
++		},
++		.driver_data = (void *)(BIT(QUIRK_DIS_CAP_PCI_ASPM) |
++					BIT(QUIRK_DIS_CAP_LPS_DEEP)),
++	},
++	{
++		.callback = rtw_pci_disable_caps,
++		.ident = "Lenovo IdeaPad S340-14IWL",
++		.matches = {
++			DMI_MATCH(DMI_SYS_VENDOR, "LENOVO"),
++			DMI_MATCH(DMI_PRODUCT_NAME, "81N4"),
++		},
++		.driver_data = (void *)BIT(QUIRK_DIS_CAP_PCI_ASPM),
++	},
+ 	{}
+ };
+ 
+diff --git a/drivers/net/wireless/realtek/rtw89/core.h b/drivers/net/wireless/realtek/rtw89/core.h
+--- a/drivers/net/wireless/realtek/rtw89/core.h
++++ b/drivers/net/wireless/realtek/rtw89/core.h
+@@ -788,6 +788,9 @@ enum rtw89_regulation_type {
+ 	RTW89_QATAR	= 13,
+ 	RTW89_UK	= 14,
+ 	RTW89_THAILAND	= 15,
++	RTW89_NZ	= 16,
++	RTW89_BR	= 17,
++	RTW89_AR	= 18,
+ 	RTW89_REGD_NUM,
+ };
+ 
+diff --git a/drivers/net/wireless/realtek/rtw89/pci.c b/drivers/net/wireless/realtek/rtw89/pci.c
+--- a/drivers/net/wireless/realtek/rtw89/pci.c
++++ b/drivers/net/wireless/realtek/rtw89/pci.c
+@@ -4766,6 +4766,49 @@ static const struct rtw89_hci_ops rtw89_pci_ops = {
+ 	.rst_bdram	= rtw89_pci_reset_bdram,
+ };
+ 
++static void rtw89_pci_d3cold_quirks(struct rtw89_dev *rtwdev, struct pci_dev *pdev)
++{
++	static const struct dmi_system_id d3cold_quirks[] = {
++		{
++			.ident = "ASUS EXPERTBOOK B3406CMA",
++			.matches = {
++				DMI_MATCH(DMI_BOARD_VENDOR, "ASUS"),
++				DMI_MATCH(DMI_BOARD_NAME, "B3406CMA"),
++			},
++		},
++		{
++			.ident = "ASUS EXPERTBOOK B3606CMA",
++			.matches = {
++				DMI_MATCH(DMI_BOARD_VENDOR, "ASUS"),
++				DMI_MATCH(DMI_BOARD_NAME, "B3606CMA"),
++			},
++		},
++		{
++			.ident = "ASUS EXPERTBOOK P3406CMA",
++			.matches = {
++				DMI_MATCH(DMI_BOARD_VENDOR, "ASUS"),
++				DMI_MATCH(DMI_BOARD_NAME, "P3406CMA"),
++			},
++		},
++		{
++			.ident = "ASUS EXPERTBOOK P3606CMA",
++			.matches = {
++				DMI_MATCH(DMI_BOARD_VENDOR, "ASUS"),
++				DMI_MATCH(DMI_BOARD_NAME, "P3606CMA"),
++			},
++		},
++		{},
++	};
++	const struct dmi_system_id *match;
++
++	match = dmi_first_match(d3cold_quirks);
++	if (!match)
++		return;
++
++	rtw89_debug(rtwdev, RTW89_DBG_STATE, "Disable D3Cold on %s\n", match->ident);
++	pci_d3cold_disable(pdev);
++}
++
+ int rtw89_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+ {
+ 	struct rtw89_dev *rtwdev;
+@@ -4791,6 +4834,7 @@ int rtw89_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+ 	rtwdev->hci.rpwm_addr = pci_info->rpwm_addr;
+ 	rtwdev->hci.cpwm_addr = pci_info->cpwm_addr;
+ 
++	rtw89_pci_d3cold_quirks(rtwdev, pdev);
+ 	rtw89_check_quirks(rtwdev, info->quirks);
+ 	rtw89_check_pci_ssid_quirks(rtwdev, pdev, pci_info->ssid_quirks);
+ 
+diff --git a/drivers/net/wireless/realtek/rtw89/regd.c b/drivers/net/wireless/realtek/rtw89/regd.c
+--- a/drivers/net/wireless/realtek/rtw89/regd.c
++++ b/drivers/net/wireless/realtek/rtw89/regd.c
+@@ -666,6 +666,9 @@ static const char * const rtw89_regd_string[] = {
+ 	RTW89_DEF_REGD_STR(QATAR),
+ 	RTW89_DEF_REGD_STR(UK),
+ 	RTW89_DEF_REGD_STR(THAILAND),
++	RTW89_DEF_REGD_STR(NZ),
++	RTW89_DEF_REGD_STR(BR),
++	RTW89_DEF_REGD_STR(AR),
+ };
+ 
+ static_assert(ARRAY_SIZE(rtw89_regd_string) == RTW89_REGD_NUM);
+diff --git a/net/wireless/sme.c b/net/wireless/sme.c
+--- a/net/wireless/sme.c
++++ b/net/wireless/sme.c
+@@ -1445,6 +1445,13 @@ int cfg80211_connect(struct cfg80211_registered_device *rdev,
+ 
+ 	lockdep_assert_wiphy(wdev->wiphy);
+ 
++	/*
++	 * Pending events may still change the state we're about to reason
++	 * about (e.g. a deferred disconnect clearing ssid_len), so process
++	 * them before looking at it.
++	 */
++	cfg80211_process_rdev_events(rdev);
++
+ 	/*
+ 	 * If we have an ssid_len, we're trying to connect or are
+ 	 * already connected, so reject a new SSID unless it's the
+@@ -1551,6 +1558,13 @@ int cfg80211_disconnect(struct cfg80211_registered_device *rdev,
+ 
+ 	lockdep_assert_wiphy(wdev->wiphy);
+ 
++	/*
++	 * Pending events may still change the state we're about to reason
++	 * about (e.g. a deferred disconnect clearing ssid_len), so process
++	 * them before looking at it.
++	 */
++	cfg80211_process_rdev_events(rdev);
++
+ 	kfree_sensitive(wdev->connect_keys);
+ 	wdev->connect_keys = NULL;
+ 
