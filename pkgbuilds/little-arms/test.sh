@@ -30,6 +30,16 @@ case ${0##*/} in
   systemd-run)
     [[ " $* " == *" --no-block "* && " $* " == *" --unit=little-arms-install-rex "* ]]
     [[ ${@: -2:1} == /usr/lib/little-arms/install-rex && ! -e $fixture/queue-failed ]]
+    # The system-wide tmpfiles hook needs private, writable versions of all three.
+    [[ " $* " != *" --property=ProtectHome="* ]]
+    for arg in "$@"; do
+      if [[ $arg == --property=TemporaryFileSystem=* ]]; then
+        mounts=" ${arg#*=TemporaryFileSystem=} "
+      fi
+    done
+    for path in /home /root /run/user; do
+      [[ ${mounts:-} == *" $path:"* ]]
+    done
     echo "queued ${!#}" >> "$fixture/log" ;;
   pacman-conf)
     # Parse the actual repo and signature policy without reading the host config.
