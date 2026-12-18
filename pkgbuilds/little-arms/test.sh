@@ -18,6 +18,12 @@ cat > "$fixture/bin/stub" <<'EOF'
 #!/bin/bash
 set -eu
 case ${0##*/} in
+  systemd-detect-virt) [[ -e $fixture/chroot ]] ;;
+  setpriv) [[ -e $fixture/user-rex ]] ;;
+  systemd-run)
+    [[ " $* " == *" --no-block "* && " $* " == *" --unit=little-arms-install-rex "* ]]
+    [[ ${!#} == /usr/lib/little-arms/install-rex && ! -e $fixture/queue-failed ]]
+    echo queued >> "$fixture/log" ;;
   pacman-conf)
     case ${1:-} in
       DBPath) echo "$fixture/db/" ;;
@@ -61,7 +67,7 @@ case ${0##*/} in
 esac
 EOF
 chmod +x "$fixture/bin/stub"
-for cmd in pacman-conf pacman sleep curl pacman-key; do
+for cmd in systemd-detect-virt setpriv systemd-run pacman-conf pacman sleep curl pacman-key; do
   ln -s stub "$fixture/bin/$cmd"
 done
 sed -e 's/EUID != 0/0 != 0/' -e "s|/usr/bin/omarchy-update-pacman-guard|$fixture/guard|g" \
@@ -99,3 +105,51 @@ echo custom > "$fixture/etc/pacman.d/rex.conf"
 if run_helper 2>"$fixture/error"; then exit 1; fi
 [[ ! -s $fixture/log && $(<"$fixture/etc/pacman.d/rex.conf") == custom ]]
 echo "PASS: existing installs, lock handling, signing key, Rex-only sync, failed installs and repository preservation"
+
+# Give a stand-in pacman a real terminal. Its scriptlet gets separate stdin,
+# just as it does under libalpm. Only the mock systemd-run is on PATH.
+sed -e "s|/usr/bin/omarchy-update-pacman-guard|$fixture/guard|g" \
+    -e "s|/usr/local/bin/rex|$fixture/local-rex|g" \
+    -e "s|/run/systemd/system|$fixture/systemd|g" little-arms.install > "$fixture/hook"
+ln -s /bin/bash "$fixture/pacman"
+cat > "$fixture/transaction" <<'EOF'
+export PATH="$fixture/bin" SUDO_UID=1000 SUDO_GID=1000
+/bin/bash -ec '. "$fixture/hook"; "$@"' hook "${@:2}" </dev/null
+exit $?
+EOF
+
+hook() {
+  local answer=$1 action=${2:-post_install} flags=${3:--S}
+  : > "$fixture/log"
+  printf '%s' "$answer" | SHELL=/bin/bash timeout 5 script -qec \
+    "\"$fixture/pacman\" \"$fixture/transaction\" $flags $action" /dev/null > "$fixture/output"
+}
+skip() {
+  hook $'yes\n' "$@"
+  [[ ! -s $fixture/log && $(<"$fixture/output") != *'[y/N]'* ]]
+}
+
+skip
+mkdir "$fixture/systemd"
+for marker in chroot user-rex bin/rex local-rex; do
+  ln -s "$fixture/bin/stub" "$fixture/$marker"
+  skip
+  rm "$fixture/$marker"
+done
+skip post_install --noconfirm
+skip post_install --ask=0
+skip 'post_upgrade 0.2.0-4 0.2.0-3'
+"$fixture/pacman" "$fixture/transaction" -S post_install </dev/null > "$fixture/output"
+[[ ! -s $fixture/log && $(<"$fixture/output") != *'[y/N]'* ]]
+for answer in $'\n' $'n\n' $'yesterday\n' ''; do
+  hook "$answer"
+  [[ ! -s $fixture/log && $(<"$fixture/output") == *'[y/N]'* ]]
+done
+hook $'y\n'
+[[ $(<"$fixture/log") == queued ]]
+hook $'Yes\n' 'post_upgrade 0.2.0-3 0.2.0-2'
+[[ $(<"$fixture/log") == queued ]]
+touch "$fixture/queue-failed"
+hook $'Y\n'
+[[ $(<"$fixture/output") == *'Could not queue'* ]]
+echo "PASS: terminal consent, default No, unattended installs, existing Rex and upgrade from 0.2.0-2"
