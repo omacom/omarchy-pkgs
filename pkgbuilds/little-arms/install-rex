@@ -1,13 +1,14 @@
 #!/bin/bash
-set -eu
+set -euo pipefail
 
 if (( EUID != 0 )); then
   echo "Run with sudo /usr/lib/little-arms/install-rex" >&2
   exit 1
 fi
 
-# The vendor script invokes pacman twice. Wait for the installing transaction
-# to finish, then check what actually got installed before touching the network.
+# Two Little Arms windows can ask for setup at the same time.
+exec 9<"$0"
+flock 9
 db=$(pacman-conf DBPath)
 while [[ -e ${db%/}/db.lck ]]; do
   if (( SECONDS >= 300 )); then
@@ -22,38 +23,48 @@ if command -v rex >/dev/null || pacman -Qq rex >/dev/null 2>&1; then
   exit 0
 fi
 
-# Superlogical updates this script independently of Rex releases. Like their
-# documented install command, this trusts the installer served over HTTPS.
-# Finish downloading it before running any part of it.
-installer=$(mktemp)
-trap 'rm -f "$installer"' EXIT
-curl -qfsSL --proto '=https' --tlsv1.2 --connect-timeout 10 --max-time 60 --retry 2 \
-  -o "$installer" https://pkgs.superlogical.com/rex/install.sh
-if [[ ! -s $installer ]] || ! /bin/bash -n "$installer"; then
-  echo "Superlogical's Rex installer is empty or invalid." >&2
-  exit 1
+# Follow Superlogical's Omarchy instructions locally. Only the signing key,
+# signed database and packages come from the vendor.
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+repo=/etc/pacman.d/rex.conf
+cat > "$work/rex.conf" <<'REPO'
+[rex]
+SigLevel = Required DatabaseRequired
+Server = https://pkgs.superlogical.com/rex/arch/stable/$arch
+REPO
+
+# Leave a custom repository or a different release channel alone.
+repos=$(pacman-conf --repo-list)
+if [[ -e $repo || -L $repo ]] || grep -Fxq rex <<< "$repos"; then
+  if ! cmp -s "$repo" "$work/rex.conf"; then
+    echo "A different Rex repository is configured. Check /etc/pacman.conf and $repo." >&2
+    exit 1
+  fi
 fi
 
-# The installer locally signs every key in rex.asc. Catch unexpected key
-# changes before import. This check doesn't authenticate the script itself.
-pacman-key() {
-  if [[ $1 == "--add" ]]; then
-    # Superlogical Package Signing, E28636AC71905C6DDE40C1EDFAA6B80F641307A7
-    if ! echo "5997346176b2d32286286e79e3a86923c598b3a7d5a2831a132e49a08ee03e84  $2" | sha256sum --check --status; then
-      echo "Superlogical's Rex signing key changed. Refusing to import it." >&2
-      return 1
-    fi
-  fi
-  command pacman-key "$@"
-}
-
-# Keep the key check in scope and isolate the installer's traps and exit.
-(
-  unset REX_PACKAGE_HOST
-  set --
-  source "$installer"
-)
-if ! command -v rex >/dev/null; then
-  echo "Superlogical's installer finished without installing Rex." >&2
+curl -qfsSL --proto '=https' --tlsv1.2 --connect-timeout 10 --max-time 60 --retry 2 \
+  -o "$work/rex.asc" https://pkgs.superlogical.com/rex/keys/rex.asc
+if ! echo "5997346176b2d32286286e79e3a86923c598b3a7d5a2831a132e49a08ee03e84  $work/rex.asc" | sha256sum --check --status; then
+  echo "Superlogical's Rex signing key changed. Refusing to import it." >&2
   exit 1
+fi
+pacman-key --init
+pacman-key --add "$work/rex.asc"
+pacman-key --lsign-key E28636AC71905C6DDE40C1EDFAA6B80F641307A7
+
+# Retain the system DBPath, keyring and download settings. Syncing every
+# repository without a full upgrade would leave Omarchy with newer indexes.
+pacman-conf | awk '/^\[/ { keep = ($0 == "[options]") } keep' > "$work/pacman.conf"
+grep -Fxq '[options]' "$work/pacman.conf"
+cat "$work/rex.conf" >> "$work/pacman.conf"
+pacman --config "$work/pacman.conf" -Syy
+pacman --config "$work/pacman.conf" -S --needed --noconfirm rex/rex
+
+# Enable updates only after a successful install.
+if [[ ! -e $repo ]]; then
+  install -m644 "$work/rex.conf" "$repo"
+fi
+if ! grep -Fxq rex <<< "$repos"; then
+  printf '\nInclude = %s\n' "$repo" >> /etc/pacman.conf
 fi
