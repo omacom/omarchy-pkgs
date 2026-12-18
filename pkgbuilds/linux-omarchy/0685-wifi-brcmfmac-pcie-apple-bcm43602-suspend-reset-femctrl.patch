@@ -1,0 +1,106 @@
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+@@ -348,6 +348,7 @@ struct brcmf_pciedev_info {
+ 	bool mbdata_completed;
+ 	bool irq_allocated;
+ 	bool wowl_enabled;
++	bool reset_on_suspend;
+ 	u8 dma_idx_sz;
+ 	void *idxbuf;
+ 	u32 idxbuf_sz;
+@@ -726,9 +727,57 @@ static void brcmf_pcie_attach(struct brcmf_pciedev_info *devinfo)
+ }
+ 
+ 
++#define BRCMF_CC_CHIPCTL_4360_DISCRETE_FEMCTRL_MODE	BIT(4)
++
++static bool brcmf_pcie_is_apple_43602_femctrl(const struct brcmf_pciedev_info *devinfo)
++{
++	const struct pci_dev *pdev = devinfo->pdev;
++
++	if (!devinfo->ci || devinfo->ci->chip != BRCM_CC_43602_CHIP_ID ||
++	    pdev->subsystem_vendor != PCI_VENDOR_ID_APPLE)
++		return false;
++
++	switch (pdev->subsystem_device) {
++	case 0x0157:	/* MacBookPro14,2 */
++	case 0x015a:	/* MacBookPro13,3 */
++	case 0x0173:	/* MacBookPro14,3 */
++		return true;
++	default:
++		return false;
++	}
++}
++
++/*
++ * On these Apple BCM43602 boards, 5 GHz only works with discrete FEM control
++ * pin mode selected in the ChipCommon chipcontrol register. A chip reset
++ * clears BIT(4) and the firmware does not set it again, so restore it before
++ * starting the firmware. Other Apple boards (e.g. MacBookPro11,5 106b:0152)
++ * boot with BIT(4) clear and are left alone.
++ */
++static void brcmf_pcie_43602_apple_femctrl(struct brcmf_pciedev_info *devinfo)
++{
++	u32 val;
++
++	if (!brcmf_pcie_is_apple_43602_femctrl(devinfo))
++		return;
++
++	brcmf_pcie_select_core(devinfo, BCMA_CORE_CHIPCOMMON);
++	val = READCC32(devinfo, chipcontrol);
++	if (val & BRCMF_CC_CHIPCTL_4360_DISCRETE_FEMCTRL_MODE)
++		return;
++
++	brcmf_dbg(PCIE, "chipcontrol 0x%08x, setting discrete FEM control mode\n",
++		  val);
++	WRITECC32(devinfo, chipcontrol,
++		  val | BRCMF_CC_CHIPCTL_4360_DISCRETE_FEMCTRL_MODE);
++}
++
++
+ static int brcmf_pcie_enter_download_state(struct brcmf_pciedev_info *devinfo)
+ {
+ 	if (devinfo->ci->chip == BRCM_CC_43602_CHIP_ID) {
++		brcmf_pcie_43602_apple_femctrl(devinfo);
++
+ 		brcmf_pcie_select_core(devinfo, BCMA_CORE_ARM_CR4);
+ 		brcmf_pcie_write_reg32(devinfo, BRCMF_PCIE_ARMCR4REG_BANKIDX,
+ 				       5);
+@@ -2645,6 +2694,26 @@ static int brcmf_pcie_pm_enter_D3(struct device *dev)
+ 
+ 	brcmf_pcie_fwcon_timer(devinfo, false);
+ 	brcmf_bus_change_state(bus, BRCMF_BUS_DOWN);
++	devinfo->reset_on_suspend = false;
++
++	/*
++	 * On Apple BCM43602 boards (MacBookPro13,3/14,2/14,3) the hot-resume
++	 * path fails when WoWL is off: ACPI S3 leaves the radio powered so
++	 * running firmware asserts physical PCIe WAKE# a few seconds into S3
++	 * or resumes wedged, while s2idle toggles PERST# via RP12._PS3/_PS0
++	 * and wipes firmware while registers still read nonzero. Reset the
++	 * chip into its idle state on suspend and re-probe on resume.
++	 */
++	if (!devinfo->wowl_enabled && brcmf_pcie_is_apple_43602_femctrl(devinfo)) {
++		brcmf_bus_cancel_reset_work(bus);
++		devinfo->state = BRCMFMAC_PCIE_STATE_DOWN;
++		brcmf_pcie_intr_disable(devinfo);
++		if (devinfo->irq_allocated)
++			synchronize_irq(devinfo->pdev->irq);
++		brcmf_pcie_reset_device(devinfo);
++		devinfo->reset_on_suspend = true;
++		return 0;
++	}
+ 
+ 	devinfo->mbdata_completed = false;
+ 	brcmf_pcie_send_mb_data(devinfo, BRCMF_H2D_HOST_D3_INFORM);
+@@ -2680,6 +2749,9 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
+ 	devinfo = bus->bus_priv.pcie->devinfo;
+ 	brcmf_dbg(PCIE, "Enter, dev=%p, bus=%p\n", dev, bus);
+ 
++	if (devinfo->reset_on_suspend)
++		goto cleanup;
++
+ 	/* Check if device is still up and running, if so we are ready */
+ 	if (brcmf_pcie_read_reg32(devinfo, devinfo->reginfo->intmask) != 0) {
+ 		brcmf_dbg(PCIE, "Try to wakeup device....\n");
