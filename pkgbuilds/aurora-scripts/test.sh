@@ -369,6 +369,34 @@ out=$(run_grub "$scratch/bin:$PATH" 2>&1) || fail "aurora-grub-mkconfig failed b
 rm -f "$mac_boot_hook"
 pass "omarchy-mac-boot's GRUB hook is left to refresh grub.cfg"
 
+# package() fixes the mode of upstream's 0755 macsmc battery systemd unit files to 0644.
+pkg_test=$scratch/pkg-test
+mkdir -p "$pkg_test/src" "$pkg_test/pkg"
+(
+  set -euo pipefail
+  srcdir=$pkg_test/src
+  pkgdir=$pkg_test/pkg
+  # shellcheck source=/dev/null
+  source "$package_dir/PKGBUILD"
+  mkdir -p "$srcdir/asahi-scripts-$pkgver"
+  : >"$srcdir/asahi-scripts-$pkgver/LICENSE"
+  : >"$srcdir/96-aurora-grub-mkconfig.hook"
+  : >"$srcdir/aurora-grub-mkconfig"
+  make() {
+    install -d "$pkgdir/usr/bin" "$pkgdir/usr/lib/systemd/system"
+    printf '#!/bin/sh\n${CONFIG}\n' >"$pkgdir/usr/bin/update-m1n1"
+    install -m0755 /dev/null "$pkgdir/usr/lib/systemd/system/macsmc-battery-charge-control-end-threshold.path"
+    install -m0755 /dev/null "$pkgdir/usr/lib/systemd/system/macsmc-battery-charge-control-end-threshold.service"
+  }
+  cd "$srcdir"
+  package
+) || fail "PKGBUILD package() failed in mode test"
+for unit in macsmc-battery-charge-control-end-threshold.path macsmc-battery-charge-control-end-threshold.service; do
+  mode=$(stat -c '%a' "$pkg_test/pkg/usr/lib/systemd/system/$unit")
+  [[ $mode == "644" ]] || fail "$unit has mode $mode, expected 644"
+done
+pass "package() sets macsmc battery systemd unit files to 0644"
+
 if [[ -z ${UPDATE_M1N1_SHELL:-} ]] && command -v dash >/dev/null; then
   UPDATE_M1N1_SHELL=dash bash "${BASH_SOURCE[0]}" | sed 's/$/ (dash)/'
 fi
