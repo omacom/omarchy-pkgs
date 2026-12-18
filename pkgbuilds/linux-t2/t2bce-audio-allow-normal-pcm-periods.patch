@@ -1,0 +1,99 @@
+From: The Omarchy Authors <pkgs@omarchy.org>
+Subject: [PATCH] staging: t2bce: allow normal ALSA period sizes to avoid blocking CPU C-states
+
+t2audio_create_hw_info() pins both period_bytes_min and period_bytes_max to a
+single audio frame (desc->bytes_per_packet) as a way to fix the DMA buffer size
+to buf_size. When any ALSA client (PipeWire, calls, or dictation daemons) opens
+a T2 playback or capture stream at 48 kHz, ALSA's snd_pcm_do_prepare() computes
+a ~20 us period latency and registers a cpu_latency_qos request that blocks
+Intel deep C-states (C3-C10, exit latency >= 70 us) on every CPU core for the
+entire lifetime of the stream.
+
+Enforce the exact hardware ring buffer size with
+snd_pcm_hw_constraint_single(..., SNDRV_PCM_HW_PARAM_BUFFER_BYTES, buf->size)
+in t2audio_pcm_open(), and allow normal period sizes with a 128-frame floor
+(~2.67 ms at 48 kHz, well above C10's 890 us exit latency) up to half the ring
+size.
+
+Tested on MacBookPro15,2 (i5-8259U, linux-t2 7.3.6): PipeWire negotiates
+period_size=1024 (buffer_size=16640 unchanged) on both playback and T2 Digital
+Mic capture across S3 suspend/resume, lifting all-CPU C10 residency from 0.0%
+(locked in C1E) to ~94% and saving ~2.1 W with Superwhisper active.
+
+---
+--- a/drivers/staging/t2bce/t2bce_audio/pcm.c
++++ b/drivers/staging/t2bce/t2bce_audio/pcm.c
+@@ -75,6 +75,8 @@
+         size_t buf_size)
+ {
+     uint rate;
++    size_t min_period_bytes, max_period_bytes;
++
+     alsa_hw->info = (SNDRV_PCM_INFO_MMAP |
+                      SNDRV_PCM_INFO_BLOCK_TRANSFER |
+                      SNDRV_PCM_INFO_MMAP_VALID |
+@@ -94,13 +96,32 @@
+     alsa_hw->channels_min = desc->channels_per_frame;
+     alsa_hw->channels_max = desc->channels_per_frame;
+     alsa_hw->buffer_bytes_max = buf_size;
+-    alsa_hw->period_bytes_min = desc->bytes_per_packet;
+-    alsa_hw->period_bytes_max = desc->bytes_per_packet;
+-    alsa_hw->periods_min = (uint) (buf_size / desc->bytes_per_packet);
+-    alsa_hw->periods_max = (uint) (buf_size / desc->bytes_per_packet);
+-    pr_debug("t2audio_create_hw_info: format = %llu, rate = %u/%u. channels = %u, periods = %u, period size = %lu\n",
+-            alsa_hw->formats, alsa_hw->rate_min, alsa_hw->rates, alsa_hw->channels_min, alsa_hw->periods_min,
+-            alsa_hw->period_bytes_min);
++
++    /*
++     * ALSA derives a cpu_latency_qos request from period_size / rate when
++     * preparing a PCM stream. Pinning period_bytes_max to a single frame
++     * (~20 us at 48 kHz) blocks Intel deep C-states (C3-C10) for the entire
++     * lifetime of any open playback or capture stream. Allow normal period
++     * sizes with a >= 128-frame floor (~2.67 ms at 48 kHz, above C10 exit
++     * latency) while pinning the exact hardware ring size via
++     * SNDRV_PCM_HW_PARAM_BUFFER_BYTES in t2audio_pcm_open().
++     */
++    min_period_bytes = desc->bytes_per_packet;
++    if (buf_size >= desc->bytes_per_packet * 256)
++        min_period_bytes = desc->bytes_per_packet * 128;
++    max_period_bytes = rounddown(buf_size / 2, desc->bytes_per_packet);
++    if (max_period_bytes < min_period_bytes)
++        max_period_bytes = min_period_bytes;
++
++    alsa_hw->period_bytes_min = min_period_bytes;
++    alsa_hw->period_bytes_max = max_period_bytes;
++    alsa_hw->periods_min = max_t(uint, 1, (uint) (buf_size / max_period_bytes));
++    alsa_hw->periods_max = max_t(uint, alsa_hw->periods_min,
++                                 (uint) DIV_ROUND_UP(buf_size, min_period_bytes));
++    pr_debug("t2audio_create_hw_info: format = %llu, rate = %u/%u. channels = %u, periods = %u..%u, period size = %lu..%lu\n",
++            alsa_hw->formats, alsa_hw->rate_min, alsa_hw->rates, alsa_hw->channels_min,
++            alsa_hw->periods_min, alsa_hw->periods_max,
++            alsa_hw->period_bytes_min, alsa_hw->period_bytes_max);
+     return 0;
+ }
+ 
+@@ -167,13 +188,22 @@
+ static int t2audio_pcm_open(struct snd_pcm_substream *substream)
+ {
+     struct t2audio_subdevice *sdev = snd_pcm_substream_chip(substream);
++    struct t2audio_stream *stream = t2audio_pcm_stream(substream);
++    struct t2audio_dma_buf *buf = t2audio_pcm_dma_buf(stream);
++    int err;
++
+     pr_debug("t2bce_audio: pcm open dev=%s direction=%s substream=%u\n",
+             sdev->uid,
+             substream->stream == SNDRV_PCM_STREAM_PLAYBACK ? "playback" : "capture",
+             substream->number);
+-    if (!t2audio_pcm_stream(substream)->alsa_hw_desc)
++    if (!stream->alsa_hw_desc || !buf || !buf->size)
+         return -ENODEV;
+-    substream->runtime->hw = *t2audio_pcm_stream(substream)->alsa_hw_desc;
++    substream->runtime->hw = *stream->alsa_hw_desc;
++    err = snd_pcm_hw_constraint_single(substream->runtime,
++                                       SNDRV_PCM_HW_PARAM_BUFFER_BYTES,
++                                       buf->size);
++    if (err < 0)
++        return err;
+ 
+     return 0;
+ }
