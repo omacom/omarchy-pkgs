@@ -1,4 +1,4 @@
-From ef609120ab79329c34f8ff36de00d9faeb7dda06 Mon Sep 17 00:00:00 2001
+From 642105735c8bd524a0dcc690e2b75f9d4ec67f81 Mon Sep 17 00:00:00 2001
 From: Marcelo Alcantara <maralc@gmail.com>
 Date: Sat, 28 Nov 2026 12:06:32 +1000
 Subject: [PATCH] Linux: add Apple AGX GPU collector (drm/asahi agx_stats,
@@ -7,11 +7,11 @@ Subject: [PATCH] Linux: add Apple AGX GPU collector (drm/asahi agx_stats,
 ---
  src/btop.cpp               |   3 +
  src/btop_shared.hpp        |   5 +
- src/linux/agx_stats.hpp    | 559 +++++++++++++++++++++++++++++++
+ src/linux/agx_stats.hpp    | 562 +++++++++++++++++++++++++++++++
  src/linux/btop_collect.cpp | 114 +++++++
  tests/CMakeLists.txt       |   2 +-
- tests/agx_gpu.cpp          | 666 +++++++++++++++++++++++++++++++++++++
- 6 files changed, 1348 insertions(+), 1 deletion(-)
+ tests/agx_gpu.cpp          | 670 +++++++++++++++++++++++++++++++++++++
+ 6 files changed, 1355 insertions(+), 1 deletion(-)
  create mode 100644 src/linux/agx_stats.hpp
  create mode 100644 tests/agx_gpu.cpp
 
@@ -47,10 +47,10 @@ index 0abd18c..f243cef 100644
  		extern bool shutdown();
 diff --git a/src/linux/agx_stats.hpp b/src/linux/agx_stats.hpp
 new file mode 100644
-index 0000000..b343bff
+index 0000000..16ef4e2
 --- /dev/null
 +++ b/src/linux/agx_stats.hpp
-@@ -0,0 +1,559 @@
+@@ -0,0 +1,562 @@
 +/* Copyright 2021 Aristocratos (jakob@qvantnet.com)
 +
 +   Licensed under the Apache License, Version 2.0 (the "License");
@@ -363,8 +363,9 @@ index 0000000..b343bff
 +	}
 +
 +	//? Discovers and reads Apple macsmc_hwmon GPU die temperatures (maximum across GPU sensors,
-+	//? falling back to a curated SoC die proxy such as apple_pmp / macsmc_soc_die, per-sensor
-+	//? SoC die Te*/Tp* diodes, or last valid reading while GPU diodes are power-gated).
++	//? falling back to SMC-filtered SoC die proxies such as macsmc_soc_die / SMC TCMb,
++	//? raw apple_pmp hotspot as last-resort aggregate, per-sensor SoC die Te*/Tp* diodes,
++	//? or last valid reading while GPU diodes are power-gated).
 +	struct HwmonTempSensors {
 +		std::vector<std::filesystem::path> gpu_inputs;
 +		std::vector<std::filesystem::path> soc_die_inputs;
@@ -382,6 +383,8 @@ index 0000000..b343bff
 +
 +			//? Curated SoC die fallback priority (exact label match only; never match bare keys or
 +			//? substrings like "TCMz" since e.g. T8140 maps TCMz to "Charger").
++			//? SMC-filtered die sensors take priority over raw apple_pmp ("PMP aggregate die hotspot"),
++			//? which reports unsmoothed peak junction spikes and intermittently returns -ENODATA on M4.
 +			std::array<std::filesystem::path, 8> fallbacks{};
 +			for (const auto& entry : std::filesystem::directory_iterator(hwmon_root, ec)) {
 +				if (ec) break;
@@ -392,8 +395,8 @@ index 0000000..b343bff
 +				if (name == "macsmc_soc_die") {
 +					std::error_code inner_ec;
 +					const auto input_path = entry.path() / "temp1_input";
-+					if (fallbacks[4].empty() and std::filesystem::exists(input_path, inner_ec)) {
-+						fallbacks[4] = input_path;
++					if (fallbacks[3].empty() and std::filesystem::exists(input_path, inner_ec)) {
++						fallbacks[3] = input_path;
 +					}
 +					continue;
 +				}
@@ -411,8 +414,8 @@ index 0000000..b343bff
 +						const std::string input_name = fname.substr(0, fname.size() - 6) + "_input";
 +						const auto input_path = entry.path() / input_name;
 +						std::error_code exists_ec;
-+						if (fallbacks[1].empty() and std::filesystem::exists(input_path, exists_ec)) {
-+							fallbacks[1] = input_path;
++						if (fallbacks[7].empty() and std::filesystem::exists(input_path, exists_ec)) {
++							fallbacks[7] = input_path;
 +						}
 +					}
 +					continue;
@@ -438,16 +441,16 @@ index 0000000..b343bff
 +						out.gpu_inputs.push_back(input_path);
 +					} else if (label == "SoC Die Temperature" and fallbacks[0].empty()) {
 +						fallbacks[0] = input_path;
-+					} else if (label == "CPU Die Max" and fallbacks[2].empty()) {
++					} else if (label == "CPU Die Max" and fallbacks[1].empty()) {
++						fallbacks[1] = input_path;
++					} else if (label == "CPU Die Hottest" and fallbacks[2].empty()) {
 +						fallbacks[2] = input_path;
-+					} else if (label == "CPU Die Hottest" and fallbacks[3].empty()) {
-+						fallbacks[3] = input_path;
-+					} else if (label == "SoC Die TCMb" and fallbacks[5].empty()) {
++					} else if (label == "SoC Die TCMb" and fallbacks[4].empty()) {
++						fallbacks[4] = input_path;
++					} else if (label == "SMC TCMb" and fallbacks[5].empty()) {
 +						fallbacks[5] = input_path;
-+					} else if (label == "SMC TCMb" and fallbacks[6].empty()) {
++					} else if (label == "CPU TCMb" and fallbacks[6].empty()) {
 +						fallbacks[6] = input_path;
-+					} else if (label == "CPU TCMb" and fallbacks[7].empty()) {
-+						fallbacks[7] = input_path;
 +					} else if (label.starts_with("SoC die Te") or label.starts_with("SoC die Tp")) {
 +						out.soc_die_sensor_inputs.push_back(input_path);
 +					}
@@ -778,10 +781,10 @@ index c52cf79..5a53dfd 100644
  include(GoogleTest)
 diff --git a/tests/agx_gpu.cpp b/tests/agx_gpu.cpp
 new file mode 100644
-index 0000000..20634d2
+index 0000000..f3f4502
 --- /dev/null
 +++ b/tests/agx_gpu.cpp
-@@ -0,0 +1,666 @@
+@@ -0,0 +1,670 @@
 +// SPDX-License-Identifier: Apache-2.0
 +
 +#include "linux/agx_stats.hpp"
@@ -1117,20 +1120,23 @@ index 0000000..20634d2
 +	EXPECT_EQ(sensors.gpu_inputs.size(), 2U);
 +	EXPECT_EQ(sensors.soc_die_inputs.size(), 3U);
 +
-+	//? With all GPU Tg0* unreadable/placeholder, apple_pmp hotspot wins over CPU Die Hottest.
++	//? With all GPU Tg0* unreadable/placeholder, SMC-filtered CPU Die Hottest wins over raw apple_pmp hotspot.
++	EXPECT_EQ(sensors.read_max_celsius(), std::optional<long long>(61LL));
++
++	//? Transient CPU Die Hottest ENODATA/invalid falls through cleanly to SMC TCMb, then apple_pmp.
++	tmp.write("hwmon2/temp3_input", "");
++	EXPECT_EQ(sensors.read_max_celsius(), std::optional<long long>(43LL));
++	tmp.write("hwmon2/temp4_input", "");
 +	EXPECT_EQ(sensors.read_max_celsius(), std::optional<long long>(54LL));
-+
-+	//? Transient apple_pmp ENODATA/invalid falls through cleanly to CPU Die Hottest.
-+	tmp.write("hwmon1/temp2_input", "");
-+	EXPECT_EQ(sensors.read_max_celsius(), std::optional<long long>(61LL));
 +	tmp.write("hwmon1/temp2_input", "-1000\n");
-+	EXPECT_EQ(sensors.read_max_celsius(), std::optional<long long>(61LL));
++	EXPECT_EQ(sensors.read_max_celsius(), std::optional<long long>(54LL)); //? holds last valid
 +
-+	//? When apple_pmp recovers, it takes precedence again.
++	//? When SMC CPU Die Hottest recovers, it takes precedence over raw apple_pmp again.
 +	tmp.write("hwmon1/temp2_input", "58900\n");
-+	EXPECT_EQ(sensors.read_max_celsius(), std::optional<long long>(58LL));
++	tmp.write("hwmon2/temp3_input", "60400\n");
++	EXPECT_EQ(sensors.read_max_celsius(), std::optional<long long>(60LL));
 +
-+	//? Readable GPU sensors still take priority over apple_pmp and CPU Die Hottest.
++	//? Readable GPU sensors still take priority over all SoC die fallbacks.
 +	tmp.write("hwmon2/temp1_input", "66400\n");
 +	EXPECT_EQ(sensors.read_max_celsius(), std::optional<long long>(66LL));
 +}
@@ -1167,18 +1173,18 @@ index 0000000..20634d2
 +		EXPECT_EQ(sensors.soc_die_inputs.size(), 2U);
 +		EXPECT_EQ(sensors.soc_die_sensor_inputs.size(), 4U);
 +
-+		//? Primary path: apple_pmp hotspot (49750 mC -> 49 C).
-+		EXPECT_EQ(sensors.read_max_celsius(), std::optional<long long>(49LL));
-+
-+		//? Transient apple_pmp ENODATA falls through live to macsmc_soc_die/temp1_input.
-+		tmp.write("hwmon0/temp1_input", "");
++		//? Primary path: SMC-filtered macsmc_soc_die (37995 mC -> 37 C) wins over raw apple_pmp hotspot (49 C).
 +		EXPECT_EQ(sensors.read_max_celsius(), std::optional<long long>(37LL));
-+		tmp.write("hwmon2/temp1_input", "41200\n");
-+		EXPECT_EQ(sensors.read_max_celsius(), std::optional<long long>(41LL));
 +
-+		//? If both apple_pmp and macsmc_soc_die are unreadable, falls through to max(SoC die Te*/Tp*)
-+		//? while ignoring unrelated Battery / NAND sensors.
++		//? Transient macsmc_soc_die ENODATA falls through live to apple_pmp hotspot.
 +		tmp.write("hwmon2/temp1_input", "");
++		EXPECT_EQ(sensors.read_max_celsius(), std::optional<long long>(49LL));
++		tmp.write("hwmon0/temp1_input", "51300\n");
++		EXPECT_EQ(sensors.read_max_celsius(), std::optional<long long>(51LL));
++
++		//? If both macsmc_soc_die and apple_pmp are unreadable, falls through to max(SoC die Te*/Tp*)
++		//? while ignoring unrelated Battery / NAND sensors.
++		tmp.write("hwmon0/temp1_input", "");
 +		EXPECT_EQ(sensors.read_max_celsius(), std::optional<long long>(37LL));
 +
 +		//? Sentinel/ENODATA on individual Te*/Tp* channels are skipped in favor of hotter readable channels.
@@ -1186,9 +1192,10 @@ index 0000000..20634d2
 +		tmp.write("hwmon1/temp3_input", "44800\n");
 +		EXPECT_EQ(sensors.read_max_celsius(), std::optional<long long>(44LL));
 +
-+		//? When apple_pmp recovers, it takes precedence again.
-+		tmp.write("hwmon0/temp1_input", "51300\n");
-+		EXPECT_EQ(sensors.read_max_celsius(), std::optional<long long>(51LL));
++		//? When macsmc_soc_die recovers, it takes precedence over raw apple_pmp again.
++		tmp.write("hwmon0/temp1_input", "53100\n");
++		tmp.write("hwmon2/temp1_input", "41200\n");
++		EXPECT_EQ(sensors.read_max_celsius(), std::optional<long long>(41LL));
 +	}
 +
 +	//? Per-sensor SoC die Te*/Tp* alone (no apple_pmp or macsmc_soc_die) still enables discovery.
@@ -1384,7 +1391,7 @@ index 0000000..20634d2
 +	Gpu::gpu_info gpu{};
 +	long long pwr_total_max = 0;
 +
-+	//? M4 G16: agx_stats is unsupported, but temp_info is enabled via apple_pmp hotspot.
++	//? M4 G16: agx_stats is unsupported, and SMC-filtered CPU Die Hottest takes priority over apple_pmp.
 +	state.collect_into(gpu, pwr_total_max, true, 1'000'000'000LL);
 +	EXPECT_FALSE(gpu.supported_functions.gpu_utilization);
 +	EXPECT_FALSE(gpu.supported_functions.gpu_clock);
@@ -1394,16 +1401,16 @@ index 0000000..20634d2
 +	EXPECT_TRUE(gpu.supported_functions.mem_total);
 +	EXPECT_EQ(gpu.temp_max, 100LL);
 +	ASSERT_EQ(gpu.temp.size(), 1U);
-+	EXPECT_EQ(gpu.temp.back(), 53LL);
++	EXPECT_EQ(gpu.temp.back(), 62LL);
 +
-+	//? Transient apple_pmp ENODATA falls back to macsmc_hwmon CPU Die Hottest.
-+	tmp.write("hwmon/hwmon1/temp1_input", "");
++	//? Transient CPU Die Hottest ENODATA falls back to apple_pmp hotspot.
++	tmp.write("hwmon/hwmon2/temp2_input", "");
 +	state.collect_into(gpu, pwr_total_max, false, 2'000'000'000LL);
 +	ASSERT_EQ(gpu.temp.size(), 2U);
-+	EXPECT_EQ(gpu.temp.back(), 62LL);
++	EXPECT_EQ(gpu.temp.back(), 53LL);
 +}
 +
-+TEST(agx_gpu, device_state_m4_j713_init_with_pmp_enodata_and_recovery) {
++TEST(agx_gpu, device_state_m4_j713_init_with_soc_die_enodata_and_recovery) {
 +	TempDir tmp;
 +	tmp.write("gpu/agx_stats", "unsupported\n");
 +	tmp.write("gpu/gpu_memory",
@@ -1412,14 +1419,14 @@ index 0000000..20634d2
 +		"limit 2000000000\n");
 +	tmp.write("hwmon/hwmon0/name", "apple_pmp\n");
 +	tmp.write("hwmon/hwmon0/temp1_label", "PMP aggregate die hotspot\n");
-+	tmp.write("hwmon/hwmon0/temp1_input", ""); //? transient ENODATA right at init
++	tmp.write("hwmon/hwmon0/temp1_input", "49750\n");
 +	tmp.write("hwmon/hwmon1/name", "macsmc_hwmon\n");
 +	tmp.write("hwmon/hwmon1/temp1_label", "SoC die Te05\n");
 +	tmp.write("hwmon/hwmon1/temp1_input", "35629\n");
 +	tmp.write("hwmon/hwmon1/temp2_label", "SoC die Tp1R\n");
 +	tmp.write("hwmon/hwmon1/temp2_input", "38900\n");
 +	tmp.write("hwmon/hwmon2/name", "macsmc_soc_die\n");
-+	tmp.write("hwmon/hwmon2/temp1_input", "37995\n");
++	tmp.write("hwmon/hwmon2/temp1_input", ""); //? transient ENODATA right at init
 +
 +	Gpu::Agx::DeviceState state{};
 +	state.device_dir = tmp.path / "gpu";
@@ -1428,19 +1435,19 @@ index 0000000..20634d2
 +	Gpu::gpu_info gpu{};
 +	long long pwr_total_max = 0;
 +
-+	//? Init tick with apple_pmp ENODATA still enables temp_info via macsmc_soc_die.
++	//? Init tick with macsmc_soc_die ENODATA still enables temp_info via apple_pmp.
 +	state.collect_into(gpu, pwr_total_max, true, 1'000'000'000LL);
 +	EXPECT_TRUE(gpu.supported_functions.temp_info);
 +	ASSERT_EQ(gpu.temp.size(), 1U);
-+	EXPECT_EQ(gpu.temp.back(), 37LL);
-+
-+	//? Once apple_pmp recovers, polling seamlessly returns to PMP aggregate die hotspot.
-+	tmp.write("hwmon/hwmon0/temp1_input", "49750\n");
-+	state.collect_into(gpu, pwr_total_max, false, 2'000'000'000LL);
-+	ASSERT_EQ(gpu.temp.size(), 2U);
 +	EXPECT_EQ(gpu.temp.back(), 49LL);
 +
-+	//? If both apple_pmp and macsmc_soc_die drop out, polling falls back to max(SoC die Te*/Tp*).
++	//? Once macsmc_soc_die recovers, polling returns to smooth SMC-filtered die temperature.
++	tmp.write("hwmon/hwmon2/temp1_input", "37995\n");
++	state.collect_into(gpu, pwr_total_max, false, 2'000'000'000LL);
++	ASSERT_EQ(gpu.temp.size(), 2U);
++	EXPECT_EQ(gpu.temp.back(), 37LL);
++
++	//? If both macsmc_soc_die and apple_pmp drop out, polling falls back to max(SoC die Te*/Tp*).
 +	tmp.write("hwmon/hwmon0/temp1_input", "");
 +	tmp.write("hwmon/hwmon2/temp1_input", "");
 +	state.collect_into(gpu, pwr_total_max, false, 3'000'000'000LL);
@@ -1449,5 +1456,5 @@ index 0000000..20634d2
 +}
 +#endif
 -- 
-2.55.0
+2.56.1
 
