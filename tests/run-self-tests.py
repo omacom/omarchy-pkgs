@@ -107,6 +107,7 @@ def build_test_list():
         ("efi-sign-pkg", ["python", "tests/efi-sign-pkg.py"], {}),
         ("module-sign-pkg", ["python", "tests/module-sign-pkg.py"], {}),
         ("owe-package-restart", ["python", "tests/owe-package-restart.py"], {}),
+        ("omatalk-package-hooks", ["python", "tests/omatalk-package-hooks.py"], {}),
         ("nvidia-open-lockstep", ["./tests/nvidia-open-lockstep.sh"], {}),
         ("nvidia-580xx-lockstep", ["./tests/nvidia-580xx-lockstep.sh"], {}),
         ("bump-nvidia", ["./tests/bump-nvidia.sh"], {}),
