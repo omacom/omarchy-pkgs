@@ -1,0 +1,194 @@
+# Maintainer: Felix Yan <felixonmars@archlinux.org>
+# Contributor: morwel
+# Contributor: Angel Velasquez <angvp@archlinux.org>
+# Contributor: Stéphane Gaudreault <stephane@archlinux.org>
+# Contributor: Allan McRae <allan@archlinux.org>
+# Contributor: Jason Chu <jason@archlinux.org>
+#
+# Based on Arch Linux's python 3.14.10-1 recipe. Built for both x86_64 and
+# aarch64 with PGO + LTO and a Debian/Ubuntu-style dual build: /usr/bin/python3.14
+# links libpython statically to avoid PIC/GOT overhead in the interpreter loop,
+# while libpython3.14.so.1.0, sysconfig, pkg-config, and lib-dynload come from
+# the --enable-shared build so embedders and libpython-linked C extensions keep
+# Arch's exact ABI contract.
+
+shopt -s extglob
+
+pkgbase=python
+pkgname=(python python-tests)
+pkgver=3.14.10
+# Arch's pkgrel plus .1 so Arch's next rebuild (pkgrel=2) trips check-shadowed.
+pkgrel=1.1
+_pybasever=${pkgver%.*}
+pkgdesc="The Python programming language"
+arch=('x86_64' 'aarch64')
+license=('PSF-2.0')
+url="https://www.python.org/"
+depends=('bzip2' 'expat' 'gdbm' 'libffi' 'libnsl' 'libxcrypt' 'openssl-3' 'zlib' 'tzdata' 'mpdecimal' 'zstd')
+makedepends=('tk' 'sqlite' 'bluez-libs' 'gdb' 'xorg-server-xvfb' 'ttf-font')
+source=("https://www.python.org/ftp/python/${pkgver%rc*}/Python-${pkgver}.tar.xz"
+        'EXTERNALLY-MANAGED'
+        'python-posix-2024.patch')
+sha512sums=('730ea64f7e8815a5e1a4280b1205d77719875de630e6807b3140987b44e7b91215918cf75ed77250cf6feb5de98ff4175555cbba96eaf32564d2f421e723994a'
+            '62a6fbfbaeaa3ba7c54e109d9c3b7f67e73bb21986da4c1fcc5d28cca83d71e0fcae28e1fc70ee8ddce7dea8cd0b64e18d1031dae3a2eae5eaa379c53efd53a0'
+            '4068d770c906757e7db1f16672f19d31bc75c73eec542c9eb9a7181ff486b898a97874f798bc655b0390cf4880096da1659b0012fad7bea587a1713c9ab8efc7')
+
+prepare() {
+  cd "Python-${pkgver}"
+
+  # Ensure that we are using the system copy of various libraries (expat, libffi, and libmpdec),
+  # rather than copies shipped in the tarball
+  rm -r Modules/expat
+  rm -r Modules/_decimal/libmpdec
+
+  # Build Python with POSIX 2024 https://github.com/python/cpython/commit/927eb448aad6436d794ec9f55780013e25609600
+  patch -Np1 --fuzz=0 -i "${srcdir}/python-posix-2024.patch"
+}
+
+build() {
+  # PGO should be done with -O3
+  CFLAGS="${CFLAGS/-O2/-O3} -ffat-lto-objects"
+
+  local _configure_args=(
+    --prefix=/usr
+    --with-computed-gotos
+    --enable-optimizations
+    --with-lto
+    --enable-ipv6
+    --with-system-expat
+    --with-dbmliborder=gdbm:ndbm
+    --with-system-libmpdec
+    --enable-loadable-sqlite-extensions
+    --without-ensurepip
+    --with-tzpath=/usr/share/zoneinfo
+  )
+
+  # Obtain next free server number for xvfb-run; this even works in a chroot environment.
+  export servernum=99
+  while ! xvfb-run -a -n "$servernum" /bin/true 2>/dev/null; do servernum=$((servernum+1)); done
+
+  # Pass 1: shared build for libpython3.14.so, sysconfig, pkg-config, and stdlib/lib-dynload
+  mkdir -p "${srcdir}/build-shared"
+  cd "${srcdir}/build-shared"
+  PKG_CONFIG_PATH=/usr/lib/openssl-3/pkgconfig \
+  "${srcdir}/Python-${pkgver}/configure" --enable-shared "${_configure_args[@]}"
+  LC_CTYPE=en_US.UTF-8 xvfb-run -s "-screen 0 1920x1080x16 -ac +extension GLX" -a -n "$servernum" \
+    make
+
+  # Pass 2: static-libpython interpreter binary (Debian/Ubuntu layout)
+  mkdir -p "${srcdir}/build-static"
+  cd "${srcdir}/build-static"
+  PKG_CONFIG_PATH=/usr/lib/openssl-3/pkgconfig \
+  "${srcdir}/Python-${pkgver}/configure" --disable-shared "${_configure_args[@]}"
+  LC_CTYPE=en_US.UTF-8 xvfb-run -s "-screen 0 1920x1080x16 -ac +extension GLX" -a -n "$servernum" \
+    make
+}
+
+check() {
+  # test_tk: test_askcolor tkinter.test.test_tkinter.test_colorchooser.DefaultRootTest hangs
+  # test_pyexpat: our `debug` implementation rewrites source location, which breaks the build-time
+  #               only test test.test_pyexpat.HandlerExceptionTest as it cannot find source file in
+  #               the to-be-installed debug package
+  # test_socket: https://github.com/python/cpython/issues/79428
+  # test_unittest: https://github.com/python/cpython/issues/108927
+  # test_ttk: AssertionError: Tuples differ: (0,) != ('0',)
+  # test_ssl: flaky tests issues
+
+  cd "${srcdir}/build-static"
+
+  # Obtain next free server number for xvfb-run; this even works in a chroot environment.
+  export servernum=99
+  while ! xvfb-run -a -n "$servernum" /bin/true 2>/dev/null; do servernum=$((servernum+1)); done
+
+  # Don't parallelize too hard, our build server for example has 96 cores and we
+  # don't want to debug racy parallel tests
+  local _jobs=$(nproc)
+  (( _jobs > 16 )) && _jobs=16
+
+  LC_CTYPE=en_US.UTF-8 xvfb-run -s "-screen 0 1920x1080x16 -ac +extension GLX" -a -n "$servernum" \
+    "${srcdir}/build-static/python" -m test.regrtest -j "$_jobs" -v -uall -x test_tk -x test_ttk -x test_ttk.test_widgets \
+      -x test_tkinter -x test_pyexpat -x test_socket -x test_unittest -x test_ssl
+
+  # Verify the shipped hybrid seam:
+  # 1. Static interpreter has no DT_NEEDED on libpython.
+  if readelf -d "${srcdir}/build-static/python" | grep -q 'libpython'; then
+    echo "FAIL: build-static/python links libpython dynamically" >&2
+    return 1
+  fi
+
+  # 2. Static interpreter exports every public Py* symbol that libpython3.14.so exports.
+  local _missing_syms
+  _missing_syms=$(comm -23 \
+    <(nm -D --defined-only "${srcdir}/build-shared/libpython${_pybasever}.so.1.0" | awk '{print $3}' | grep -E '^_?Py' | sort -u) \
+    <(nm -D --defined-only "${srcdir}/build-static/python" | awk '{print $3}' | grep -E '^_?Py' | sort -u))
+  if [[ -n "$_missing_syms" ]]; then
+    echo "FAIL: build-static/python is missing exported symbols from libpython:" >&2
+    printf '%s\n' "$_missing_syms" | head -n 40 >&2
+    return 1
+  fi
+
+  # 3. Shared libpython embedding works (gdb, obs-studio, etc.).
+  LD_LIBRARY_PATH="${srcdir}/build-shared" \
+    "${srcdir}/build-shared/python" -m test.regrtest -v test_embed
+
+  # 4. Static interpreter loads lib-dynload extensions and sysconfig built by build-shared.
+  local _shared_build
+  _shared_build="${srcdir}/build-shared/$(cat "${srcdir}/build-shared/pybuilddir.txt")"
+  PYTHONPATH="${_shared_build}:${srcdir}/Python-${pkgver}/Lib" \
+    "${srcdir}/build-static/python" -c '
+import sys, _json, _ssl, _decimal, _ctypes, _sqlite3, pyexpat, _zstd, _gdbm, sysconfig
+expected = sys.argv[1]
+assert _json.__file__.startswith(expected), f"loaded {_json.__file__}, expected under {expected}"
+assert sysconfig.get_config_var("Py_ENABLE_SHARED") == 1, sysconfig.get_config_var("Py_ENABLE_SHARED")
+' "${_shared_build}"
+}
+
+package_python() {
+  optdepends=('python-setuptools: for building Python packages using tooling that is usually bundled with Python'
+              'python-pip: for installing Python packages using tooling that is usually bundled with Python'
+              'python-pipx: for installing Python software not packaged on Arch Linux'
+              'sqlite: for a default database integration'
+              'xz: for lzma'
+              'tk: for tkinter')
+  provides=('python3' 'python-externally-managed')
+
+  cd "${srcdir}/build-shared"
+
+  # Hack to avoid building again
+  sed -i 's/^all:.*$/all: build_all/' Makefile
+
+  make -j1 DESTDIR="${pkgdir}" install
+
+  # Replace only the interpreter binary with the static-libpython PGO+LTO build
+  install -Dm755 "${srcdir}/build-static/python" "${pkgdir}/usr/bin/python${_pybasever}"
+
+  # Why are these not done by default...
+  ln -s python3               "${pkgdir}"/usr/bin/python
+  ln -s python3-config        "${pkgdir}"/usr/bin/python-config
+  ln -s idle3                 "${pkgdir}"/usr/bin/idle
+  ln -s pydoc3                "${pkgdir}"/usr/bin/pydoc
+  ln -s python${_pybasever}.1 "${pkgdir}"/usr/share/man/man1/python.1
+
+  # some useful "stuff" FS#46146
+  install -dm755 "${pkgdir}"/usr/lib/python${_pybasever}/Tools/{i18n,scripts}
+  install -m755 "${srcdir}/Python-${pkgver}"/Tools/i18n/{msgfmt,pygettext}.py "${pkgdir}/usr/lib/python${_pybasever}/Tools/i18n/"
+  install -m755 "${srcdir}/Python-${pkgver}"/Tools/scripts/{README,*py} "${pkgdir}/usr/lib/python${_pybasever}/Tools/scripts/"
+
+  # PEP668
+  install -Dm644 "${srcdir}"/EXTERNALLY-MANAGED -t "${pkgdir}/usr/lib/python${_pybasever}/"
+
+  # Split tests
+  cd "${pkgdir}"/usr/lib/python*/
+  rm -r {test,idlelib/idle_test}
+}
+
+package_python-tests() {
+  pkgdesc="Regression tests packages for Python"
+  depends=('python')
+
+  cd "${srcdir}/build-shared"
+
+  make -j1 DESTDIR="${pkgdir}" libinstall
+  cd "${pkgdir}"/usr/lib/python*/
+  rm -r !(test)
+}
