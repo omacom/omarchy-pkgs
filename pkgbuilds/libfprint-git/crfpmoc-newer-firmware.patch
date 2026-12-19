@@ -1,0 +1,1081 @@
+From: ericman2001 <ericman2001@hotmail.com>
+Subject: crfpmoc: Fixes for newer FPMCU firmware, enrolling and persistent keys
+
+Based on ericman2001's crfpmoc-newer-firmware patch (tested on HP Googlebook
+and Dell XPS 13 DX13267 / google,mica "niedzica" FPMCU firmware over USB),
+with hardened fail-closed OS entropy and key persistence:
+
+* Retry EC_CMD_FP_INFO v1 rejected with EC_RES_INVALID_VERSION as v3 and
+  convert the response to the v1 layout.
+* Size every EC_CMD_FP_MODE response buffer to sizeof(struct
+  crfpmoc_ec_response_fp_mode) so the kernel never rejects responses with
+  EMSGSIZE.
+* Fix crfpmoc_read_bytes()'s GPollableSourceFunc signature (stream first).
+* Wait for finger lift (ENROLL_FINGER_UP) before setting the context during
+  enrollment so recalibration does not wedge the sensor after fprintd's
+  duplicate check.
+* Persist the 64-byte (seed || context) key material in
+  /var/lib/fprint/crfpmoc-keys (preserving the existing raw format) via
+  libfprint/drivers/crfpmoc/crfpmoc-keys.{c,h}:
+  - Uses OS getrandom(2) only (retrying EINTR/short reads); no GRand fallback.
+  - Fails closed on any non-ENOENT error (permission, ownership, symlink,
+    wrong size, I/O) without overwriting existing keys or enrolled templates.
+  - Enforces root ownership (uid 0), private 0600 file mode, non-group/world-
+    writable directory, and O_NOFOLLOW.
+  - Race-safe atomic initial creation via O_CREAT|O_EXCL temp file + fsync +
+    linkat() (reloading the winning creator's file on EEXIST) + dir fsync.
+  - Fixed test keys remain strictly gated to explicit emulation mode.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/libfprint/drivers/crfpmoc/crfpmoc-ec-transfer.c b/libfprint/drivers/crfpmoc/crfpmoc-ec-transfer.c
+index 4b9584f..a09ef9d 100644
+--- a/libfprint/drivers/crfpmoc/crfpmoc-ec-transfer.c
++++ b/libfprint/drivers/crfpmoc/crfpmoc-ec-transfer.c
+@@ -118,6 +118,74 @@ do_ioctl_xcmd (CrfpMocEcTransfer                 *transfer,
+   return r;
+ }
+ 
++/*
++ * Newer FPMCU firmware only implements EC_CMD_FP_INFO v3. Retry a v1 request
++ * that it rejects as v3 and hand back the v1 layout, so that the rest of the
++ * driver doesn't need to know.
++ */
++static int
++do_fp_info_v3_fallback (CrfpMocEcTransfer                  *transfer,
++                        struct crfpmoc_cros_ec_command_v2 **s_cmd,
++                        GError                            **error)
++{
++  struct crfpmoc_ec_response_fp_info_v3 *v3;
++  struct crfpmoc_ec_response_fp_info v1 = { 0 };
++  struct crfpmoc_cros_ec_command_v2 *cmd;
++  CrfpMocEcTransfer v3_transfer;
++  int r;
++
++  if (transfer->insize < sizeof (v1) || !transfer->indata)
++    return -1;
++
++  fp_dbg ("FP_INFO v1 not supported, trying v3");
++
++  v3_transfer = *transfer;
++  v3_transfer.version = 3;
++  v3_transfer.insize = sizeof (*v3);
++  v3_transfer.indata = NULL;
++
++  cmd = build_raw_cmd (&v3_transfer);
++  g_free (*s_cmd);
++  *s_cmd = cmd;
++
++  g_clear_error (error);
++  r = do_ioctl_xcmd (&v3_transfer, cmd, error);
++  if (r < 0)
++    return r;
++  if (r < G_STRUCT_OFFSET (struct crfpmoc_ec_response_fp_info_v3,
++                           image_frame_params))
++    {
++      g_set_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO,
++                   "FP_INFO v3 response too short (%d bytes)", r);
++      return -1;
++    }
++
++  v3 = (struct crfpmoc_ec_response_fp_info_v3 *) cmd->data;
++  v1.vendor_id = v3->vendor_id;
++  v1.product_id = v3->product_id;
++  v1.model_id = v3->model_id;
++  v1.version = v3->version;
++  v1.errors = v3->errors;
++  v1.template_size = v3->template_size;
++  v1.template_max = v3->template_max;
++  v1.template_valid = v3->template_valid;
++  v1.template_dirty = v3->template_dirty;
++  v1.template_version = v3->template_version;
++  if (v3->num_capture_types > 0 &&
++      r >= G_STRUCT_OFFSET (struct crfpmoc_ec_response_fp_info_v3,
++                            image_frame_params[1]))
++    {
++      v1.frame_size = v3->image_frame_params[0].frame_size;
++      v1.pixel_format = v3->image_frame_params[0].pixel_format;
++      v1.width = v3->image_frame_params[0].width;
++      v1.height = v3->image_frame_params[0].height;
++      v1.bpp = v3->image_frame_params[0].bpp;
++    }
++
++  memcpy (transfer->indata, &v1, sizeof (v1));
++  return sizeof (v1);
++}
++
+ static void
+ command_thread_func (GTask        *task,
+                      gpointer      source_object,
+@@ -136,6 +204,9 @@ command_thread_func (GTask        *task,
+   s_cmd = build_raw_cmd (transfer);
+ 
+   r = do_ioctl_xcmd (transfer, s_cmd, &error);
++  if (r < 0 && s_cmd->result == EC_RES_INVALID_VERSION &&
++      transfer->command == CRFPMOC_EC_CMD_FP_INFO && transfer->version == 1)
++    r = do_fp_info_v3_fallback (transfer, &s_cmd, &error);
+ 
+   if (crfpmoc_umockdev_recording_enabled (FPI_DEVICE_CRFPMOC (transfer->device)))
+     {
+@@ -355,6 +426,9 @@ crfpmoc_ec_transfer_submit_sync (CrfpMocEcTransfer *transfer,
+ 
+   s_cmd = build_raw_cmd (transfer);
+   r = do_ioctl_xcmd (transfer, s_cmd, error);
++  if (r < 0 && s_cmd->result == EC_RES_INVALID_VERSION &&
++      transfer->command == CRFPMOC_EC_CMD_FP_INFO && transfer->version == 1)
++    r = do_fp_info_v3_fallback (transfer, &s_cmd, error);
+ 
+   if (crfpmoc_umockdev_recording_enabled (FPI_DEVICE_CRFPMOC (transfer->device)))
+     crfpmoc_umockdev_record (FPI_DEVICE_CRFPMOC (transfer->device), r,
+diff --git a/libfprint/drivers/crfpmoc/crfpmoc-keys.c b/libfprint/drivers/crfpmoc/crfpmoc-keys.c
+new file mode 100644
+index 0000000..b516a4e
+--- /dev/null
++++ b/libfprint/drivers/crfpmoc/crfpmoc-keys.c
+@@ -0,0 +1,610 @@
++/*
++ * Persistent key material handling for the ChromeOS Fingerprint driver
++ *
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++
++#define _GNU_SOURCE
++
++#include "crfpmoc-keys.h"
++
++#include <errno.h>
++#include <fcntl.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/random.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++enum {
++  CRFPMOC_KEYS_ERROR = -1,
++  CRFPMOC_KEYS_MISSING = 0,
++  CRFPMOC_KEYS_LOADED = 1,
++};
++
++static void
++set_err (char       *err_buf,
++         size_t      err_buf_len,
++         const char *fmt,
++         ...)
++{
++  va_list ap;
++
++  if (!err_buf || err_buf_len == 0)
++    return;
++
++  va_start (ap, fmt);
++  vsnprintf (err_buf, err_buf_len, fmt, ap);
++  va_end (ap);
++}
++
++bool
++crfpmoc_os_getrandom (uint8_t *buf,
++                      size_t   len,
++                      int     *err_out)
++{
++  size_t off = 0;
++
++  if (!buf && len > 0)
++    {
++      if (err_out)
++        *err_out = EINVAL;
++      return false;
++    }
++
++  while (off < len)
++    {
++      ssize_t n = getrandom (buf + off, len - off, 0);
++
++      if (n < 0)
++        {
++          if (errno == EINTR)
++            continue;
++          if (err_out)
++            *err_out = errno;
++          explicit_bzero (buf, len);
++          return false;
++        }
++      if (n == 0)
++        {
++          if (err_out)
++            *err_out = EIO;
++          explicit_bzero (buf, len);
++          return false;
++        }
++
++      off += (size_t) n;
++    }
++
++  return true;
++}
++
++static bool
++validate_filename (const char *filename)
++{
++  if (!filename || filename[0] == '\0')
++    return false;
++  if (strcmp (filename, ".") == 0 || strcmp (filename, "..") == 0)
++    return false;
++  if (strchr (filename, '/') != NULL)
++    return false;
++  return true;
++}
++
++static int
++open_keys_dir (const char *dir_path,
++               uid_t       expected_uid,
++               char       *err_buf,
++               size_t      err_buf_len)
++{
++  struct stat st;
++  int dirfd;
++
++  if (!dir_path || dir_path[0] != '/')
++    {
++      set_err (err_buf, err_buf_len, "Invalid keys directory path");
++      return -1;
++    }
++
++  dirfd = open (dir_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
++  if (dirfd < 0 && errno == ENOENT)
++    {
++      if (mkdir (dir_path, 0700) < 0 && errno != EEXIST)
++        {
++          set_err (err_buf, err_buf_len, "Failed to create %s: %s",
++                   dir_path, strerror (errno));
++          return -1;
++        }
++
++      dirfd = open (dir_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
++    }
++
++  if (dirfd < 0)
++    {
++      set_err (err_buf, err_buf_len, "Failed to open keys directory %s: %s",
++               dir_path, strerror (errno));
++      return -1;
++    }
++
++  if (fstat (dirfd, &st) < 0)
++    {
++      set_err (err_buf, err_buf_len, "Failed to stat keys directory %s: %s",
++               dir_path, strerror (errno));
++      close (dirfd);
++      return -1;
++    }
++
++  if (!S_ISDIR (st.st_mode))
++    {
++      set_err (err_buf, err_buf_len, "Keys path %s is not a directory", dir_path);
++      close (dirfd);
++      return -1;
++    }
++
++  if (st.st_uid != expected_uid)
++    {
++      set_err (err_buf, err_buf_len,
++               "Keys directory %s owned by uid %u (expected %u)",
++               dir_path, (unsigned int) st.st_uid, (unsigned int) expected_uid);
++      close (dirfd);
++      return -1;
++    }
++
++  if ((st.st_mode & 0022) != 0)
++    {
++      set_err (err_buf, err_buf_len,
++               "Keys directory %s has unsafe mode %04o (group/world writable)",
++               dir_path, (unsigned int) (st.st_mode & 07777));
++      close (dirfd);
++      return -1;
++    }
++
++  return dirfd;
++}
++
++static int
++load_keys_from_dirfd (int         dirfd,
++                      const char *dir_path,
++                      const char *filename,
++                      uid_t       expected_uid,
++                      uint8_t    *out_buf,
++                      size_t      total_len,
++                      char       *err_buf,
++                      size_t      err_buf_len)
++{
++  struct stat st;
++  uint8_t *tmp = NULL;
++  uint8_t extra = 0;
++  size_t off = 0;
++  ssize_t n;
++  int fd;
++
++  /* O_NONBLOCK ensures a FIFO at the path never blocks before fstat(). */
++  fd = openat (dirfd, filename, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
++  if (fd < 0)
++    {
++      if (errno == ENOENT)
++        return CRFPMOC_KEYS_MISSING;
++
++      set_err (err_buf, err_buf_len, "Refusing to open %s/%s: %s",
++               dir_path, filename, strerror (errno));
++      return CRFPMOC_KEYS_ERROR;
++    }
++
++  if (fstat (fd, &st) < 0)
++    {
++      set_err (err_buf, err_buf_len, "Failed to stat %s/%s: %s",
++               dir_path, filename, strerror (errno));
++      close (fd);
++      return CRFPMOC_KEYS_ERROR;
++    }
++
++  if (!S_ISREG (st.st_mode))
++    {
++      set_err (err_buf, err_buf_len, "%s/%s is not a regular file",
++               dir_path, filename);
++      close (fd);
++      return CRFPMOC_KEYS_ERROR;
++    }
++
++  if (st.st_uid != expected_uid)
++    {
++      set_err (err_buf, err_buf_len,
++               "%s/%s owned by uid %u (expected %u)",
++               dir_path, filename,
++               (unsigned int) st.st_uid, (unsigned int) expected_uid);
++      close (fd);
++      return CRFPMOC_KEYS_ERROR;
++    }
++
++  if ((st.st_mode & 0077) != 0)
++    {
++      set_err (err_buf, err_buf_len,
++               "%s/%s has unsafe mode %04o (must be private 0600)",
++               dir_path, filename, (unsigned int) (st.st_mode & 07777));
++      close (fd);
++      return CRFPMOC_KEYS_ERROR;
++    }
++
++  if (st.st_size != (off_t) total_len)
++    {
++      set_err (err_buf, err_buf_len,
++               "%s/%s has invalid size %lld bytes (expected %zu); preserving existing file",
++               dir_path, filename, (long long) st.st_size, total_len);
++      close (fd);
++      return CRFPMOC_KEYS_ERROR;
++    }
++
++  tmp = malloc (total_len);
++  if (!tmp)
++    {
++      set_err (err_buf, err_buf_len, "Out of memory reading %s/%s",
++               dir_path, filename);
++      close (fd);
++      return CRFPMOC_KEYS_ERROR;
++    }
++
++  while (off < total_len)
++    {
++      n = read (fd, tmp + off, total_len - off);
++      if (n < 0)
++        {
++          if (errno == EINTR)
++            continue;
++          set_err (err_buf, err_buf_len, "Failed to read %s/%s: %s",
++                   dir_path, filename, strerror (errno));
++          explicit_bzero (tmp, total_len);
++          free (tmp);
++          close (fd);
++          return CRFPMOC_KEYS_ERROR;
++        }
++      if (n == 0)
++        {
++          set_err (err_buf, err_buf_len,
++                   "Unexpected EOF reading %s/%s (%zu of %zu bytes)",
++                   dir_path, filename, off, total_len);
++          explicit_bzero (tmp, total_len);
++          free (tmp);
++          close (fd);
++          return CRFPMOC_KEYS_ERROR;
++        }
++
++      off += (size_t) n;
++    }
++
++  do
++    {
++      n = read (fd, &extra, 1);
++    }
++  while (n < 0 && errno == EINTR);
++
++  close (fd);
++
++  if (n != 0)
++    {
++      set_err (err_buf, err_buf_len,
++               "%s/%s grew or failed EOF verification while reading",
++               dir_path, filename);
++      explicit_bzero (tmp, total_len);
++      free (tmp);
++      return CRFPMOC_KEYS_ERROR;
++    }
++
++  memcpy (out_buf, tmp, total_len);
++  explicit_bzero (tmp, total_len);
++  free (tmp);
++  return CRFPMOC_KEYS_LOADED;
++}
++
++static int
++fsync_retry (int fd)
++{
++  while (fsync (fd) < 0)
++    {
++      if (errno == EINTR)
++        continue;
++      return -1;
++    }
++  return 0;
++}
++
++static bool
++write_all (int            fd,
++           const uint8_t *buf,
++           size_t         len,
++           int           *err_out)
++{
++  size_t off = 0;
++
++  while (off < len)
++    {
++      ssize_t n = write (fd, buf + off, len - off);
++
++      if (n < 0)
++        {
++          if (errno == EINTR)
++            continue;
++          if (err_out)
++            *err_out = errno;
++          return false;
++        }
++      if (n == 0)
++        {
++          if (err_out)
++            *err_out = EIO;
++          return false;
++        }
++
++      off += (size_t) n;
++    }
++
++  return true;
++}
++
++static bool
++create_keys_in_dirfd (int                   dirfd,
++                      const char           *dir_path,
++                      const char           *filename,
++                      uid_t                 expected_uid,
++                      uint8_t              *out_buf,
++                      size_t                total_len,
++                      CrfpMocFillRandomFunc fill_random,
++                      char                 *err_buf,
++                      size_t                err_buf_len)
++{
++  uint8_t *tmp = NULL;
++  uint8_t suffix[8];
++  char tmpname[64];
++  int rng_err = 0;
++  int tmpfd = -1;
++  int attempt;
++  int link_errno;
++
++  tmp = malloc (total_len);
++  if (!tmp)
++    {
++      set_err (err_buf, err_buf_len, "Out of memory generating keys");
++      return false;
++    }
++
++  if (!fill_random (tmp, total_len, &rng_err))
++    {
++      set_err (err_buf, err_buf_len,
++               "OS secure entropy unavailable for key generation: %s",
++               strerror (rng_err ? rng_err : EIO));
++      explicit_bzero (tmp, total_len);
++      free (tmp);
++      return false;
++    }
++
++  for (attempt = 0; attempt < 8; attempt++)
++    {
++      if (!fill_random (suffix, sizeof (suffix), &rng_err))
++        {
++          set_err (err_buf, err_buf_len,
++                   "OS secure entropy unavailable for temporary file name: %s",
++                   strerror (rng_err ? rng_err : EIO));
++          explicit_bzero (tmp, total_len);
++          free (tmp);
++          return false;
++        }
++
++      snprintf (tmpname, sizeof (tmpname),
++                ".crfpmoc-keys.tmp.%02x%02x%02x%02x%02x%02x%02x%02x",
++                suffix[0], suffix[1], suffix[2], suffix[3],
++                suffix[4], suffix[5], suffix[6], suffix[7]);
++      explicit_bzero (suffix, sizeof (suffix));
++
++      tmpfd = openat (dirfd, tmpname,
++                      O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
++                      0600);
++      if (tmpfd >= 0)
++        break;
++      if (errno != EEXIST)
++        {
++          set_err (err_buf, err_buf_len,
++                   "Failed to create temporary key file in %s: %s",
++                   dir_path, strerror (errno));
++          explicit_bzero (tmp, total_len);
++          free (tmp);
++          return false;
++        }
++    }
++
++  if (tmpfd < 0)
++    {
++      set_err (err_buf, err_buf_len,
++               "Failed to allocate unique temporary key file in %s",
++               dir_path);
++      explicit_bzero (tmp, total_len);
++      free (tmp);
++      return false;
++    }
++
++  if (fchmod (tmpfd, 0600) < 0)
++    {
++      set_err (err_buf, err_buf_len, "Failed to set mode 0600 on %s/%s: %s",
++               dir_path, tmpname, strerror (errno));
++      close (tmpfd);
++      unlinkat (dirfd, tmpname, 0);
++      explicit_bzero (tmp, total_len);
++      free (tmp);
++      return false;
++    }
++
++  {
++    int write_err = 0;
++
++    if (!write_all (tmpfd, tmp, total_len, &write_err))
++      {
++        set_err (err_buf, err_buf_len, "Failed to write %s/%s: %s",
++                 dir_path, tmpname, strerror (write_err));
++        close (tmpfd);
++        unlinkat (dirfd, tmpname, 0);
++        explicit_bzero (tmp, total_len);
++        free (tmp);
++        return false;
++      }
++  }
++
++  if (fsync_retry (tmpfd) < 0)
++    {
++      set_err (err_buf, err_buf_len, "Failed to fsync %s/%s: %s",
++               dir_path, tmpname, strerror (errno));
++      close (tmpfd);
++      unlinkat (dirfd, tmpname, 0);
++      explicit_bzero (tmp, total_len);
++      free (tmp);
++      return false;
++    }
++
++  if (close (tmpfd) < 0)
++    {
++      set_err (err_buf, err_buf_len, "Failed to close %s/%s: %s",
++               dir_path, tmpname, strerror (errno));
++      unlinkat (dirfd, tmpname, 0);
++      explicit_bzero (tmp, total_len);
++      free (tmp);
++      return false;
++    }
++
++  /*
++   * Publish with linkat() rather than rename() so a concurrent creator can
++   * never be overwritten.
++   */
++  if (linkat (dirfd, tmpname, dirfd, filename, 0) < 0)
++    {
++      link_errno = errno;
++      unlinkat (dirfd, tmpname, 0);
++      explicit_bzero (tmp, total_len);
++      free (tmp);
++
++      if (link_errno == EEXIST)
++        {
++          if (load_keys_from_dirfd (dirfd, dir_path, filename, expected_uid,
++                                    out_buf, total_len, err_buf,
++                                    err_buf_len) != CRFPMOC_KEYS_LOADED)
++            return false;
++          if (fsync_retry (dirfd) < 0)
++            {
++              set_err (err_buf, err_buf_len,
++                       "Failed to fsync keys directory %s: %s",
++                       dir_path, strerror (errno));
++              explicit_bzero (out_buf, total_len);
++              return false;
++            }
++          return true;
++        }
++
++      set_err (err_buf, err_buf_len, "Failed to publish %s/%s: %s",
++               dir_path, filename, strerror (link_errno));
++      return false;
++    }
++
++  unlinkat (dirfd, tmpname, 0);
++
++  if (fsync_retry (dirfd) < 0)
++    {
++      set_err (err_buf, err_buf_len, "Failed to fsync keys directory %s: %s",
++               dir_path, strerror (errno));
++      explicit_bzero (tmp, total_len);
++      free (tmp);
++      return false;
++    }
++
++  memcpy (out_buf, tmp, total_len);
++  explicit_bzero (tmp, total_len);
++  free (tmp);
++  return true;
++}
++
++bool
++crfpmoc_keys_load_or_create_full (const char            *dir_path,
++                                  const char            *filename,
++                                  uid_t                  expected_uid,
++                                  uint8_t               *seed,
++                                  size_t                 seed_len,
++                                  uint8_t               *context,
++                                  size_t                 context_len,
++                                  CrfpMocFillRandomFunc  fill_random,
++                                  char                  *err_buf,
++                                  size_t                 err_buf_len)
++{
++  uint8_t *combined = NULL;
++  size_t total_len;
++  int dirfd;
++  int load_rc;
++  bool ok = false;
++
++  if (!seed || !context || seed_len == 0 || context_len == 0 ||
++      seed_len > SIZE_MAX - context_len)
++    {
++      set_err (err_buf, err_buf_len, "Invalid key buffer arguments");
++      return false;
++    }
++
++  if (!validate_filename (filename))
++    {
++      set_err (err_buf, err_buf_len, "Invalid keys filename");
++      return false;
++    }
++
++  if (!fill_random)
++    fill_random = crfpmoc_os_getrandom;
++
++  total_len = seed_len + context_len;
++  dirfd = open_keys_dir (dir_path, expected_uid, err_buf, err_buf_len);
++  if (dirfd < 0)
++    return false;
++
++  combined = malloc (total_len);
++  if (!combined)
++    {
++      set_err (err_buf, err_buf_len, "Out of memory");
++      close (dirfd);
++      return false;
++    }
++
++  load_rc = load_keys_from_dirfd (dirfd, dir_path, filename, expected_uid,
++                                  combined, total_len, err_buf, err_buf_len);
++  if (load_rc == CRFPMOC_KEYS_LOADED)
++    ok = true;
++  else if (load_rc == CRFPMOC_KEYS_MISSING)
++    ok = create_keys_in_dirfd (dirfd, dir_path, filename, expected_uid,
++                               combined, total_len, fill_random,
++                               err_buf, err_buf_len);
++
++  close (dirfd);
++
++  if (ok)
++    {
++      memcpy (seed, combined, seed_len);
++      memcpy (context, combined + seed_len, context_len);
++    }
++
++  explicit_bzero (combined, total_len);
++  free (combined);
++  return ok;
++}
++
++bool
++crfpmoc_keys_load_or_create (uint8_t *seed,
++                             size_t   seed_len,
++                             uint8_t *context,
++                             size_t   context_len,
++                             char    *err_buf,
++                             size_t   err_buf_len)
++{
++  return crfpmoc_keys_load_or_create_full (CRFPMOC_KEYS_DIR,
++                                           CRFPMOC_KEYS_FILE_NAME,
++                                           0,
++                                           seed,
++                                           seed_len,
++                                           context,
++                                           context_len,
++                                           crfpmoc_os_getrandom,
++                                           err_buf,
++                                           err_buf_len);
++}
+diff --git a/libfprint/drivers/crfpmoc/crfpmoc-keys.h b/libfprint/drivers/crfpmoc/crfpmoc-keys.h
+new file mode 100644
+index 0000000..c7379cc
+--- /dev/null
++++ b/libfprint/drivers/crfpmoc/crfpmoc-keys.h
+@@ -0,0 +1,66 @@
++/*
++ * Persistent key material handling for the ChromeOS Fingerprint driver
++ *
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++
++#pragma once
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <sys/types.h>
++
++#define CRFPMOC_KEYS_DIR       "/var/lib/fprint"
++#define CRFPMOC_KEYS_FILE_NAME "crfpmoc-keys"
++
++/*
++ * Callback that fills @buf with @len bytes of cryptographically secure
++ * random data. On failure, sets *@err_out to a positive errno value and
++ * returns false.
++ */
++typedef bool (*CrfpMocFillRandomFunc) (uint8_t *buf,
++                                       size_t   len,
++                                       int     *err_out);
++
++/*
++ * Fill @buf with @len bytes from the OS getrandom(2) CSPRNG, retrying EINTR
++ * and short reads. Fails closed (returns false and zeroes @buf) if OS
++ * secure entropy is unavailable.
++ */
++bool crfpmoc_os_getrandom (uint8_t *buf,
++                           size_t   len,
++                           int     *err_out);
++
++/*
++ * Load the legacy-compatible raw (seed || context) key file from
++ * @dir_path/@filename, or atomically create it on genuine ENOENT using
++ * @fill_random (or crfpmoc_os_getrandom when NULL).
++ *
++ * Enforces:
++ * - absolute @dir_path and bare @filename (no '/' or '..')
++ * - no symlinks on directory or file (O_NOFOLLOW)
++ * - directory owned by @expected_uid and not group/world-writable
++ * - regular file owned by @expected_uid, private mode (0600 or tighter),
++ *   exact size @seed_len + @context_len
++ * - fail-closed on any non-ENOENT error (existing file preserved untouched)
++ * - race-safe initial creation via O_CREAT|O_EXCL temp file + fsync + linkat
++ *   (on EEXIST, reloads the winning creator's file instead of overwriting)
++ */
++bool crfpmoc_keys_load_or_create_full (const char            *dir_path,
++                                       const char            *filename,
++                                       uid_t                  expected_uid,
++                                       uint8_t               *seed,
++                                       size_t                 seed_len,
++                                       uint8_t               *context,
++                                       size_t                 context_len,
++                                       CrfpMocFillRandomFunc  fill_random,
++                                       char                  *err_buf,
++                                       size_t                 err_buf_len);
++
++bool crfpmoc_keys_load_or_create (uint8_t *seed,
++                                  size_t   seed_len,
++                                  uint8_t *context,
++                                  size_t   context_len,
++                                  char    *err_buf,
++                                  size_t   err_buf_len);
+diff --git a/libfprint/drivers/crfpmoc/crfpmoc.c b/libfprint/drivers/crfpmoc/crfpmoc.c
+index eed034f..d7a93e1 100644
+--- a/libfprint/drivers/crfpmoc/crfpmoc.c
++++ b/libfprint/drivers/crfpmoc/crfpmoc.c
+@@ -23,11 +23,13 @@
+ 
+ #define FP_COMPONENT "crfpmoc"
+ 
++#include <string.h>
+ #include <glib-unix.h>
+ #include <gio/gunixinputstream.h>
+ 
+ #include "crfpmoc.h"
+ #include "crfpmoc-ec-transfer.h"
++#include "crfpmoc-keys.h"
+ 
+ struct _FpiDeviceCrfpMoc
+ {
+@@ -403,7 +405,7 @@ crfpmoc_umockdev_record (FpiDeviceCrfpMoc *self, int res,
+  * to see if a timeout is active.
+  */
+ static gboolean
+-crfpmoc_read_bytes (gpointer user_data)
++crfpmoc_read_bytes (GObject *pollable_stream, gpointer user_data)
+ {
+   g_autoptr(GError) error = NULL;
+   FpiSsm *ssm = user_data;
+@@ -593,7 +595,8 @@ crfpmoc_eventmask_cb (CrfpMocEcTransfer *transfer, GAsyncResult *res, gpointer u
+   GSource *poll_source = g_pollable_input_stream_create_source (
+     G_POLLABLE_INPUT_STREAM (data->poll_input_stream),
+     fpi_device_get_cancellable (device));
+-  g_source_set_callback (poll_source, crfpmoc_read_bytes, ssm, NULL);
++  /* A pollable source calls a GPollableSourceFunc, with the stream first */
++  g_source_set_callback (poll_source, G_SOURCE_FUNC (crfpmoc_read_bytes), ssm, NULL);
+   data->poll_source = g_source_attach (poll_source, NULL);
+ }
+ 
+@@ -723,7 +726,7 @@ crfpmoc_clear_storage_cb (CrfpMocEcTransfer *transfer, GAsyncResult *res, gpoint
+       data->clear_step = 1;
+       p.mode = CRFPMOC_FP_MODE_RESET_SENSOR;
+       new_transfer = crfpmoc_ec_transfer_new_cmd (device, CRFPMOC_EC_CMD_FP_MODE, 0,
+-                                                  &p, sizeof (p), 0);
++                                                  &p, sizeof (p), sizeof (struct crfpmoc_ec_response_fp_mode));
+       crfpmoc_ec_transfer_submit_cmd (new_transfer, fpi_device_get_cancellable (device),
+                                       crfpmoc_clear_storage_cb, ssm);
+     }
+@@ -1025,13 +1028,25 @@ crfpmoc_open_ssm_done (FpiSsm *ssm, FpDevice *device, GError *error)
+   fpi_device_open_complete (device, error);
+ }
+ 
+-/* Initialise the per-session encryption seed and user context. In emulation
+- * mode fixed test values are used so the recorded ioctl replay stays
+- * deterministic; on real hardware random values are generated.
++/*
++ * The MCU derives the template encryption key from the seed, and forgets
++ * the seed when it resets (on every reboot). Templates are stored on the
++ * host, so the seed has to be the same every time, or every print stops
++ * matching after a reboot ("Failed to decipher template"). ChromeOS gets it
++ * from the TPM; keep it in a root-only file instead, next to fprintd's
++ * prints, with the user context.
++ *
++ * Fixed test keys are used only in explicit emulation mode, never on real
++ * hardware. On real hardware, loading or initial generation fails closed on
++ * any OS entropy, permission, ownership, symlink, or format error so existing
++ * keys and enrolled templates are never silently overwritten.
+  */
+-static void
+-crfpmoc_init_keys (FpiDeviceCrfpMoc *self)
++static gboolean
++crfpmoc_init_keys (FpiDeviceCrfpMoc *self,
++                   GError          **error)
+ {
++  char err_buf[256] = { 0 };
++
+   G_STATIC_ASSERT (sizeof (self->seed) == CRFPMOC_FP_CONTEXT_TPM_BYTES);
+   G_STATIC_ASSERT (sizeof (self->context) == CRFPMOC_FP_CONTEXT_USERID_BYTES);
+   G_STATIC_ASSERT (sizeof (CRFPMOC_DEFAULT_SEED) - 1 == CRFPMOC_FP_CONTEXT_TPM_BYTES);
+@@ -1041,15 +1056,20 @@ crfpmoc_init_keys (FpiDeviceCrfpMoc *self)
+     {
+       memcpy (self->seed, CRFPMOC_DEFAULT_SEED, sizeof (self->seed));
+       memcpy (self->context, CRFPMOC_DEFAULT_CONTEXT, sizeof (self->context));
++      return TRUE;
+     }
+-  else
+-    {
+-      for (size_t i = 0; i < sizeof (self->seed); i++)
+-        self->seed[i] = (guint8) g_random_int_range (0, 256);
+ 
+-      for (size_t i = 0; i < sizeof (self->context); i++)
+-        self->context[i] = (guint8) g_random_int_range (0, 256);
++  if (!crfpmoc_keys_load_or_create (self->seed, sizeof (self->seed),
++                                    self->context, sizeof (self->context),
++                                    err_buf, sizeof (err_buf)))
++    {
++      g_set_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_GENERAL,
++                   "Failed to initialize crfpmoc keys: %s",
++                   err_buf[0] ? err_buf : "unknown error");
++      return FALSE;
+     }
++
++  return TRUE;
+ }
+ 
+ static void
+@@ -1080,7 +1100,11 @@ crfpmoc_open (FpDevice *device)
+       fp_dbg ("Created temporary ioctl file for recording: %s", ioctl_file);
+     }
+ 
+-  crfpmoc_init_keys (self);
++  if (!crfpmoc_init_keys (self, &error))
++    {
++      fpi_device_open_complete (device, g_steal_pointer (&error));
++      return;
++    }
+ 
+   g_assert (self->task_ssm == NULL);
+   self->task_ssm = fpi_ssm_new (device, crfpmoc_open_run_state, OPEN_STATES);
+@@ -1339,7 +1363,7 @@ handle_enroll_reset (FpiSsm *ssm)
+   CrfpMocEcTransfer *transfer;
+ 
+   transfer = crfpmoc_ec_transfer_new_cmd (device, CRFPMOC_EC_CMD_FP_MODE, 0,
+-                                          &p, sizeof (p), 0);
++                                          &p, sizeof (p), sizeof (struct crfpmoc_ec_response_fp_mode));
+   crfpmoc_ec_transfer_submit_cmd (transfer, NULL, crfpmoc_ssm_ec_transfer_cb, ssm);
+ }
+ 
+@@ -1482,6 +1506,8 @@ handle_ensure_keys (FpiSsm *ssm)
+   crfpmoc_ssm_start_subsm_full (self, sub, g_new0 (KeysData, 1), g_free);
+ }
+ 
++static void handle_verify_finger_up (FpiSsm *ssm);
++
+ static void
+ crfpmoc_enroll_run_state (FpiSsm *ssm, FpDevice *device)
+ {
+@@ -1491,6 +1517,15 @@ crfpmoc_enroll_run_state (FpiSsm *ssm, FpDevice *device)
+       handle_enroll_check_capacity (ssm);
+       break;
+ 
++    /*
++     * Setting the context makes the sensor recalibrate. With the finger
++     * still on it from the duplicate check fprintd does first, nothing is
++     * detected afterwards (seen with an ELAN sensor), so wait for it to go.
++     */
++    case ENROLL_FINGER_UP:
++      handle_verify_finger_up (ssm);
++      break;
++
+     case ENROLL_ENSURE_KEYS:
+       handle_ensure_keys (ssm);
+       break;
+@@ -1611,7 +1646,7 @@ handle_verify_reset (FpiSsm *ssm)
+   CrfpMocEcTransfer *transfer;
+ 
+   transfer = crfpmoc_ec_transfer_new_cmd (device, CRFPMOC_EC_CMD_FP_MODE, 0,
+-                                          &p, sizeof (p), 0);
++                                          &p, sizeof (p), sizeof (struct crfpmoc_ec_response_fp_mode));
+   crfpmoc_ec_transfer_submit_cmd (transfer, NULL, crfpmoc_ssm_ec_transfer_cb, ssm);
+ }
+ 
+@@ -1841,7 +1876,7 @@ crfpmoc_clear_storage_run_state (FpiSsm *ssm, FpDevice *device)
+       data->clear_step = 0;
+ 
+       transfer = crfpmoc_ec_transfer_new_cmd (device, CRFPMOC_EC_CMD_FP_MODE, 0,
+-                                              &p, sizeof (p), 0);
++                                              &p, sizeof (p), sizeof (struct crfpmoc_ec_response_fp_mode));
+       crfpmoc_ec_transfer_submit_cmd (transfer, fpi_device_get_cancellable (device),
+                                       crfpmoc_clear_storage_cb, ssm);
+       break;
+diff --git a/libfprint/drivers/crfpmoc/crfpmoc.h b/libfprint/drivers/crfpmoc/crfpmoc.h
+index 2bc3183..478ec95 100644
+--- a/libfprint/drivers/crfpmoc/crfpmoc.h
++++ b/libfprint/drivers/crfpmoc/crfpmoc.h
+@@ -242,6 +242,42 @@ struct crfpmoc_ec_response_fp_info
+   guint32 template_version; /* version of the template format */
+ } __attribute__((packed));
+ 
++/*
++ * EC_CMD_FP_INFO v3, the only version newer FPMCU firmware (for example the
++ * HP Googlebook's) implements: the v1 fields, regrouped, and one set of frame
++ * parameters per capture type.
++ */
++#define CRFPMOC_FP_MAX_CAPTURE_TYPES 10
++
++struct crfpmoc_ec_response_fp_info_v3
++{
++  /* struct fp_sensor_info */
++  guint32 vendor_id;
++  guint32 product_id;
++  guint32 model_id;
++  guint32 version;
++  guint16 num_capture_types;
++  guint16 errors;
++  /* struct fp_template_info */
++  guint32 template_size;
++  guint16 template_max;
++  guint16 template_valid;
++  guint32 template_dirty;
++  guint32 template_version;
++  /* struct fp_image_frame_params_v2[] */
++  struct
++  {
++    guint32 frame_size;
++    guint32 image_data_offset_bytes;
++    guint32 pixel_format;
++    guint16 width;
++    guint16 height;
++    guint16 bpp;
++    guint8  fp_capture_type;
++    guint8  reserved;
++  } __attribute__((packed)) image_frame_params[CRFPMOC_FP_MAX_CAPTURE_TYPES];
++} __attribute__((packed));
++
+ /* Note: used in crfpmoc_ec_response_get_next_data_v1 */
+ struct crfpmoc_ec_response_motion_sense_fifo_info
+ {
+@@ -455,6 +491,7 @@ enum {
+  */
+ enum {
+   ENROLL_CHECK_CAPACITY,       /* Reject if on-device storage is full */
++  ENROLL_FINGER_UP,            /* Make sure the finger is not on the sensor */
+   ENROLL_ENSURE_KEYS,          /* Setup the seed and context */
+   ENROLL_SENSOR_ENROLL_SUBMIT, /* Enter enroll mode (async submit) */
+   ENROLL_SENSOR_ENROLL_DONE,   /* Enroll mode set */
+diff --git a/libfprint/meson.build b/libfprint/meson.build
+index 15ea0bf..71be019 100644
+--- a/libfprint/meson.build
++++ b/libfprint/meson.build
+@@ -111,6 +111,7 @@ driver_sources = {
+     'crfpmoc' : files(
+         'drivers/crfpmoc/crfpmoc.c',
+         'drivers/crfpmoc/crfpmoc-ec-transfer.c',
++        'drivers/crfpmoc/crfpmoc-keys.c',
+     ),
+     'vcom5s' : files('drivers/vcom5s.c'),
+     'vfs101' : files('drivers/vfs101.c'),
+diff --git a/libfprint/fpi-device.c b/libfprint/fpi-device.c
+--- a/libfprint/fpi-device.c
++++ b/libfprint/fpi-device.c
+@@ -1325,10 +1325,21 @@
+   fpi_device_report_finger_status (device, FP_FINGER_STATUS_NONE);
+ 
+   if (!error)
+-    fpi_device_return_task_in_idle (device, FP_DEVICE_TASK_RETURN_BOOL,
+-                                    GUINT_TO_POINTER (TRUE));
++    {
++      fpi_device_return_task_in_idle (device, FP_DEVICE_TASK_RETURN_BOOL,
++                                      GUINT_TO_POINTER (TRUE));
++    }
+   else
+-    fpi_device_return_task_in_idle (device, FP_DEVICE_TASK_RETURN_ERROR, error);
++    {
++      if (priv->type == FP_DEVICE_TYPE_UDEV)
++        {
++          g_clear_fd (&priv->udev_data.spidev_fd, NULL);
++          g_clear_fd (&priv->udev_data.hidraw_fd, NULL);
++          g_clear_fd (&priv->udev_data.misc_fd, NULL);
++        }
++
++      fpi_device_return_task_in_idle (device, FP_DEVICE_TASK_RETURN_ERROR, error);
++    }
+ }
+ 
+ static void
