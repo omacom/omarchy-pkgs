@@ -1,0 +1,153 @@
+diff --git a/fs/btrfs/defrag.c b/fs/btrfs/defrag.c
+--- a/fs/btrfs/defrag.c
++++ b/fs/btrfs/defrag.c
+@@ -242,13 +242,22 @@ again:
+ 		goto cleanup;
+ 	}
+ 
++	/*
++	 * Clear the flag right away. On the first iteration (cur == 0) if the
++	 * inode happened to have been truncated to 0 after it was added to
++	 * autodefrag and before we were called, then we need to clear the flag,
++	 * otherwise if writes are done to the inode we won't be able to add it
++	 * to autodefrag again (unless the inode is evicted, loaded again, and
++	 * small writes to it happen again).
++	 */
++	clear_bit(BTRFS_INODE_IN_DEFRAG, &inode->runtime_flags);
++
+ 	if (cur >= i_size_read(&inode->vfs_inode)) {
+ 		iput(&inode->vfs_inode);
+ 		goto cleanup;
+ 	}
+ 
+ 	/* Do a chunk of defrag */
+-	clear_bit(BTRFS_INODE_IN_DEFRAG, &inode->runtime_flags);
+ 	memset(&range, 0, sizeof(range));
+ 	range.len = (u64)-1;
+ 	range.start = cur;
+diff --git a/fs/btrfs/disk-io.c b/fs/btrfs/disk-io.c
+--- a/fs/btrfs/disk-io.c
++++ b/fs/btrfs/disk-io.c
+@@ -1848,6 +1848,7 @@ void btrfs_put_root(struct btrfs_root *root)
+ 		if (root->anon_dev)
+ 			free_anon_bdev(root->anon_dev);
+ 		free_root_extent_buffers(root);
++		btrfs_qgroup_clean_swapped_blocks(root);
+ #ifdef CONFIG_BTRFS_DEBUG
+ 		spin_lock(&root->fs_info->fs_roots_radix_lock);
+ 		list_del_init(&root->leak_list);
+@@ -1863,6 +1864,25 @@ void btrfs_free_fs_roots(struct btrfs_fs_info *fs_info)
+ 	struct btrfs_root *gang[8];
+ 	int i;
+ 
++	/*
++	 * Some dirty roots may still be linked to dirty_cowonly_roots after
++	 * the transaction is aborted. Cleanup them here.
++	 */
++	while (!list_empty(&fs_info->dirty_cowonly_roots)) {
++		struct btrfs_root *root;
++
++		root = list_first_entry(&fs_info->dirty_cowonly_roots,
++					struct btrfs_root, dirty_list);
++		list_del_init(&root->dirty_list);
++		/*
++		 * The dirty_log_pages should never be populated for
++		 * cowonly trees.
++		 */
++		spin_lock(&root->dirty_log_pages.lock);
++		ASSERT(RB_EMPTY_ROOT(&root->dirty_log_pages.state));
++		spin_unlock(&root->dirty_log_pages.lock);
++	}
++
+ 	while (!list_empty(&fs_info->dead_roots)) {
+ 		gang[0] = list_first_entry(&fs_info->dead_roots,
+ 					   struct btrfs_root, root_list);
+diff --git a/fs/btrfs/qgroup.c b/fs/btrfs/qgroup.c
+--- a/fs/btrfs/qgroup.c
++++ b/fs/btrfs/qgroup.c
+@@ -1440,10 +1440,6 @@ int btrfs_quota_disable(struct btrfs_fs_info *fs_info)
+ 		goto out;
+ 	}
+ 
+-	spin_lock(&fs_info->trans_lock);
+-	list_del(&quota_root->dirty_list);
+-	spin_unlock(&fs_info->trans_lock);
+-
+ 	btrfs_tree_lock(quota_root->node);
+ 	btrfs_clear_buffer_dirty(trans, quota_root->node);
+ 	btrfs_tree_unlock(quota_root->node);
+@@ -1454,7 +1450,13 @@ int btrfs_quota_disable(struct btrfs_fs_info *fs_info)
+ 		btrfs_abort_transaction(trans, ret);
+ 
+ out:
+-	btrfs_put_root(quota_root);
++	if (quota_root) {
++		spin_lock(&fs_info->trans_lock);
++		list_del(&quota_root->dirty_list);
++		spin_unlock(&fs_info->trans_lock);
++		btrfs_put_root(quota_root);
++	}
++
+ 	mutex_unlock(&fs_info->qgroup_ioctl_lock);
+ 	if (ret && trans)
+ 		btrfs_end_transaction(trans);
+diff --git a/fs/btrfs/scrub.c b/fs/btrfs/scrub.c
+--- a/fs/btrfs/scrub.c
++++ b/fs/btrfs/scrub.c
+@@ -3295,10 +3295,16 @@ int btrfs_scrub_progress(struct btrfs_fs_info *fs_info, u64 devid,
+ 
+ 	mutex_lock(&fs_info->fs_devices->device_list_mutex);
+ 	dev = btrfs_find_device(fs_info->fs_devices, &args);
+-	if (dev)
++	if (dev) {
++		mutex_lock(&fs_info->scrub_lock);
+ 		sctx = dev->scrub_ctx;
+-	if (sctx)
+-		memcpy(progress, &sctx->stat, sizeof(*progress));
++		if (sctx) {
++			spin_lock(&sctx->stat_lock);
++			memcpy(progress, &sctx->stat, sizeof(*progress));
++			spin_unlock(&sctx->stat_lock);
++		}
++		mutex_unlock(&fs_info->scrub_lock);
++	}
+ 	mutex_unlock(&fs_info->fs_devices->device_list_mutex);
+ 
+ 	return dev ? (sctx ? 0 : -ENOTCONN) : -ENODEV;
+diff --git a/fs/btrfs/sysfs.c b/fs/btrfs/sysfs.c
+--- a/fs/btrfs/sysfs.c
++++ b/fs/btrfs/sysfs.c
+@@ -2050,6 +2050,9 @@ int btrfs_sysfs_add_device(struct btrfs_device *device)
+ 	ret = kobject_init_and_add(&device->devid_kobj, &devid_ktype,
+ 				   devinfo_kobj, "%llu", device->devid);
+ 	if (ret) {
++		if (device->bdev)
++			sysfs_remove_link(devices_kobj,
++					  bdev_kobj(device->bdev)->name);
+ 		kobject_put(&device->devid_kobj);
+ 		btrfs_warn(device->fs_info,
+ 			   "devinfo init for devid %llu failed: %d",
+diff --git a/fs/btrfs/volumes.c b/fs/btrfs/volumes.c
+--- a/fs/btrfs/volumes.c
++++ b/fs/btrfs/volumes.c
+@@ -3097,7 +3097,11 @@ int btrfs_init_new_device(struct btrfs_fs_info *fs_info, const char *device_path
+ 	mutex_unlock(&fs_info->chunk_mutex);
+ 
+ 	/* Add sysfs device entry */
+-	btrfs_sysfs_add_device(device);
++	ret = btrfs_sysfs_add_device(device);
++	if (ret) {
++		mutex_unlock(&fs_devices->device_list_mutex);
++		goto error_unwind_device;
++	}
+ 
+ 	mutex_unlock(&fs_devices->device_list_mutex);
+ 
+@@ -3178,6 +3182,7 @@ int btrfs_init_new_device(struct btrfs_fs_info *fs_info, const char *device_path
+ 
+ error_sysfs:
+ 	btrfs_sysfs_remove_device(device);
++error_unwind_device:
+ 	mutex_lock(&fs_info->fs_devices->device_list_mutex);
+ 	if (seeding_dev)
+ 		btrfs_assign_next_active_device(device, seed_devices->latest_dev);

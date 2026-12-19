@@ -14,6 +14,7 @@ Preserves every check that .github/workflows/test.yml runs sequentially:
 import concurrent.futures
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -73,6 +74,8 @@ def build_test_list():
         ("pkgname-unique", ["./tests/pkgname-unique.sh"], {}),
         ("limine-mkinitcpio-hook", ["./tests/limine-mkinitcpio-hook.sh"], {}),
         ("sync-rebuilds", ["python", "tests/sync-rebuilds.py"], {}),
+        ("in-pr-rebuilds", ["python", "tests/in-pr-rebuilds.py"], {}),
+        ("pr-build-groups", ["python", "tests/pr-build-groups.py"], {}),
         ("pgp-keys-vendored", ["./tests/pgp-keys-vendored.sh"], {}),
         ("passwordless-package-files", ["./tests/passwordless-package-files.sh"], {}),
         ("settings-runtime-profile", ["./tests/settings-runtime-profile.sh"], {}),
@@ -102,6 +105,7 @@ def build_test_list():
         ("shadow-release", ["python", "tests/shadow-release.py"], {}),
         ("promote-workflow", ["python", "tests/promote-workflow.py"], {}),
         ("efi-sign-pkg", ["python", "tests/efi-sign-pkg.py"], {}),
+        ("module-sign-pkg", ["python", "tests/module-sign-pkg.py"], {}),
         ("owe-package-restart", ["python", "tests/owe-package-restart.py"], {}),
         ("nvidia-open-lockstep", ["./tests/nvidia-open-lockstep.sh"], {}),
         ("nvidia-580xx-lockstep", ["./tests/nvidia-580xx-lockstep.sh"], {}),
@@ -115,10 +119,12 @@ def build_test_list():
         ("xpadneo-lockstep", ["./tests/xpadneo-lockstep.sh"], {}),
         ("v4l2loopback-lockstep", ["./tests/v4l2loopback-lockstep.sh"], {}),
         ("module-cert-lockstep", ["./tests/module-cert-lockstep.sh"], {}),
+        ("kernel-modules-lockstep", ["./tests/kernel-modules-lockstep.sh"], {}),
         ("release-owners --self-test", ["bin/release-owners", "--self-test"], {}),
         ("1password-polkit-owners", ["./tests/1password-polkit-owners.sh"], {}),
         ("omarchy-pkgs self-test", ["./bin/omarchy-pkgs", "self-test"], {}),
         ("dell-xps-touchpad-haptics-install", ["bash", "tests/dell-xps-touchpad-haptics-install.sh"], {}),
+        ("run-self-tests-output", ["python", "tests/run-self-tests-output.py"], {}),
     ]
 
     # Package-local tests (pkgbuilds/*/test.sh); schedule known slower ones early.
@@ -195,20 +201,133 @@ def check_registered_tests(off_cpu, cpu_bound):
     return errors
 
 
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+SKIP_RE = re.compile(r"(?:^|\s)#\s*SKIP\b|^\s*SKIP:")
+GHA_ERROR_RE = re.compile(r"^\s*::error(?:\s+[^:]*)?::")
+FAIL_LINE_RE = re.compile(r"^\s*(?:FAIL\b|ERROR\b|AssertionError\b|[✖✗])")
+
+
+def use_color(env, isatty):
+    if env.get("NO_COLOR"):
+        return False
+    return bool(env.get("FORCE_COLOR") or env.get("GITHUB_ACTIONS") == "true" or isatty)
+
+
+def _c(code, text, color):
+    return f"\033[{code}m{text}\033[0m" if color else text
+
+
+def count_skips(output):
+    return sum(1 for line in output.splitlines() if SKIP_RE.search(line))
+
+
+def _gha_escape_data(text):
+    return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def _gha_escape_prop(text):
+    return _gha_escape_data(text).replace(":", "%3A").replace(",", "%2C")
+
+
+def first_failure_line(output):
+    lines = [ANSI_RE.sub("", line).strip() for line in output.splitlines()]
+    lines = [line for line in lines if line]
+    for line in lines:
+        if GHA_ERROR_RE.match(line):
+            return GHA_ERROR_RE.sub("", line, count=1).strip() or line
+        if FAIL_LINE_RE.match(line):
+            return line
+    return lines[0] if lines else "exited non-zero"
+
+
+def format_result(name, rc, dt, output, *, color, gha):
+    skips = count_skips(output)
+    timing = _c("2", f"{dt:.2f}s", color)
+    body = output if (not output or output.endswith("\n")) else f"{output}\n"
+    if rc == 0:
+        parts = [_c("32", "PASS", color)]
+        if skips:
+            parts.append(_c("33", f"{skips} skipped", color))
+        parts.append(timing)
+        mark = _c("32", "✓", color)
+        header = f"{mark} {name} [{', '.join(parts)}]"
+        if gha and body:
+            return f"::group::{_gha_escape_data(header)}\n{body}::endgroup::\n"
+        return f"{header}\n{body}"
+
+    mark = _c("1;31", "✗", color)
+    parts = [_c("1;31", f"FAIL (rc={rc})", color)]
+    if skips:
+        parts.append(_c("33", f"{skips} skipped", color))
+    parts.append(timing)
+    header = f"{mark} {name} [{', '.join(parts)}]"
+    out = f"{header}\n{body}"
+    if gha and not any(GHA_ERROR_RE.match(line) for line in output.splitlines()):
+        out += f"::error title={_gha_escape_prop(name)}::{_gha_escape_data(first_failure_line(output))}\n"
+    return out
+
+
+def format_summary(results, total_wall, workers, *, color, gha=False):
+    failures = [r for r in results if r[1] != 0]
+    total_skips = sum(r[4] for r in results)
+    passed = len(results) - len(failures)
+    lines = []
+
+    if failures:
+        lines.append("")
+        lines.append(_c("1;31", f"Failed tests ({len(failures)}):", color))
+        stop_token = f"stop-recap-{secrets.token_hex(8)}" if gha else None
+        if stop_token:
+            lines.append(f"::stop-commands::{stop_token}")
+        for name, rc, dt, output, _ in failures:
+            lines.append(f"  {_c('1;31', '✗', color)} {_c('1', name, color)} (rc={rc}, {dt:.2f}s)")
+            for line in output.splitlines():
+                lines.append(f"  | {line}")
+        if stop_token:
+            lines.append(f"::{stop_token}::")
+
+    counts = [
+        _c("32" if not failures else "1", f"{passed}/{len(results)} passed", color),
+    ]
+    if failures:
+        counts.append(_c("1;31", f"{len(failures)} failed", color))
+    if total_skips:
+        counts.append(_c("33", f"{total_skips} skipped", color))
+    lines.append("")
+    lines.append(
+        f"{_c('1', 'Self-test summary:', color)} {', '.join(counts)} "
+        f"in {total_wall:.2f}s (workers={workers})"
+    )
+    lines.append(_c("2", "Slowest 10:", color))
+    for name, rc, dt, _, skips in sorted(results, key=lambda r: -r[2])[:10]:
+        if rc != 0:
+            mark = _c("1;31", f"FAIL({rc})".ljust(8), color)
+        elif skips:
+            mark = _c("33", f"SKIP({skips})".ljust(8), color)
+        else:
+            mark = _c("32", "OK".ljust(8), color)
+        lines.append(f"  {_c('2', f'{dt:6.2f}s', color)}  {mark}  {name}")
+    return "\n".join(lines) + "\n"
+
+
 def main():
     t_start = time.monotonic()
     workers = cpu_limit()
+    color = use_color(os.environ, sys.stdout.isatty())
+    gha = os.environ.get("GITHUB_ACTIONS") == "true"
     off_cpu, cpu_bound = build_test_list()
 
     t_check = time.monotonic()
     orphan_errors = check_registered_tests(off_cpu, cpu_bound)
     dt_check = time.monotonic() - t_check
     if orphan_errors:
-        print(f"=== registered-tests [FAIL, {dt_check:.2f}s] ===", flush=True)
-        for err in orphan_errors:
-            print(err, flush=True)
+        sys.stdout.write(
+            format_result("registered-tests", 1, dt_check, "\n".join(orphan_errors) + "\n", color=color, gha=gha)
+        )
+        sys.stdout.flush()
         return 1
-    print(f"=== registered-tests [PASS, {dt_check:.2f}s] ===", flush=True)
+    sys.stdout.write(format_result("registered-tests", 0, dt_check, "", color=color, gha=gha))
+    sys.stdout.flush()
 
     # Pre-create `fixture` user once when running as root so concurrent makepkg
     # tests never race on useradd / /etc/passwd.
@@ -245,15 +364,13 @@ def main():
             t0 = time.monotonic()
             proc = subprocess.run(cmd, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             dt = time.monotonic() - t0
+            output = proc.stdout or ""
+            skips = count_skips(output)
+            rendered = format_result(name, proc.returncode, dt, output, color=color, gha=gha)
             with print_lock:
-                status = "PASS" if proc.returncode == 0 else f"FAIL (rc={proc.returncode})"
-                print(f"=== {name} [{status}, {dt:.2f}s] ===", flush=True)
-                if proc.stdout:
-                    sys.stdout.write(proc.stdout)
-                    if not proc.stdout.endswith("\n"):
-                        sys.stdout.write("\n")
-                    sys.stdout.flush()
-            return (name, proc.returncode, dt)
+                sys.stdout.write(rendered)
+                sys.stdout.flush()
+            return (name, proc.returncode, dt, output, skips)
 
         # Launch off-CPU tests in their own pool alongside the CPU-bound worker pool.
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(off_cpu) or 1) as io_pool, \
@@ -264,13 +381,9 @@ def main():
                 results.append(fut.result())
 
     total_wall = time.monotonic() - t_start
-    failures = [r for r in results if r[1] != 0]
-    results.sort(key=lambda r: -r[2])
-    print(f"\n=== Self-test summary: {len(results) - len(failures)}/{len(results)} passed in {total_wall:.2f}s (workers={workers}) ===", flush=True)
-    for name, rc, dt in results[:10]:
-        mark = "OK" if rc == 0 else f"FAIL({rc})"
-        print(f"  {dt:6.2f}s  {mark:8s}  {name}", flush=True)
-    return 1 if failures else 0
+    sys.stdout.write(format_summary(results, total_wall, workers, color=color, gha=gha))
+    sys.stdout.flush()
+    return 1 if any(r[1] != 0 for r in results) else 0
 
 
 if __name__ == "__main__":

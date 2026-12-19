@@ -1,5 +1,5 @@
 const assert = require('node:assert/strict');
-const { readdirSync, readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync } = require('node:fs');
+const { readdirSync, readFileSync, symlinkSync, writeFileSync, mkdirSync, mkdtempSync, rmSync } = require('node:fs');
 const { join } = require('node:path');
 const { tmpdir } = require('node:os');
 const { test } = require('node:test');
@@ -435,7 +435,7 @@ test('build-pr.yml runs gate before planning and package build jobs', () => {
   assert.equal(changes.condition, "needs.gate.outputs.trusted == 'true'");
   assert.deepEqual(build.needs, ['changes']);
   assert.equal(build.condition, "needs.changes.outputs.count != '0'");
-  assert.deepEqual([...result.needs].sort(), ['build', 'changes', 'gate', 'simulate']);
+  assert.deepEqual([...result.needs].sort(), ['build', 'build-modules', 'changes', 'gate', 'simulate']);
   assert.equal(result.condition, 'always()');
 
   const behindGate = (name, seen = new Set()) => {
@@ -597,13 +597,15 @@ function report({
   gate = 'success',
   changes = gate === 'success' && trusted === 'true' ? 'success' : 'skipped',
   build = 'skipped',
-  simulate = build === 'success' ? 'success' : 'skipped',
+  buildModules = 'skipped',
+  simulate = build === 'success' || buildModules === 'success' ? 'success' : 'skipped',
   simCount = build === 'success' ? '1' : '0',
 } = {}) {
   const needs = {
     gate: { result: gate, outputs: { trusted, vouch_status: vouch } },
     changes: { result: changes, outputs: { empty } },
     build: { result: build },
+    'build-modules': { result: buildModules },
     simulate: { result: simulate },
   };
   // The reporting expressions use &&, || and string equality, with the
@@ -614,7 +616,7 @@ function report({
   const summaryPath = join(directory, 'summary');
   try {
     const result = spawnSync('bash', ['-e', '-c', render(resultScript)], {
-      env: { ...process.env, GITHUB_STEP_SUMMARY: summaryPath, SIMULATE_RESULT: simulate, SIM_COUNT: simCount }, encoding: 'utf8',
+      env: { ...process.env, GITHUB_STEP_SUMMARY: summaryPath, SIMULATE_RESULT: simulate, SIM_COUNT: simCount, BUILD_MODULES_RESULT: buildModules }, encoding: 'utf8',
     });
     return { name: render(resultName), ...result,
       summary: result.stdout.includes('::notice::') ? readFileSync(summaryPath, 'utf8') : '' };
@@ -669,6 +671,7 @@ for (const [name, overrides] of [
   ['unskipped planning on untrusted PR', { changes: 'success' }],
   ['empty PR', { trusted: 'true', empty: 'true' }],
   ['cancelled build', { trusted: 'true', build: 'cancelled' }],
+  ['failed build-modules', { trusted: 'true', buildModules: 'failure' }],
 ]) {
   test(`${name} fails the required result instead of masquerading as pending approval`, () => {
     const result = report(overrides);
@@ -1073,23 +1076,87 @@ test('package PRs split per package and keep branch siblings and lockstep groups
     write('untouched', { github: 'x/y' });
     write('nvidia-utils', undefined, { lockstep: 'nvidia' });
     write('linux-omarchy', undefined, { lockstep: 'nvidia' });
+    write('linux-omarchy-dtbs', undefined, { rebuild_on: ['linux-omarchy'], rebuild_in_pr: true });
+    write('linux-omarchy-efi-signed', undefined, { rebuild_on: ['linux-omarchy', 'linux-omarchy-dtbs'], rebuild_in_pr: true });
     git('add', '.');
     git('commit', '-qm', 'base');
-    for (const name of ['omarchy-dev', 'omarchy-settings-dev', 'omasnap-git', 'zed', 'speakersafetyd', 'nvidia-utils', 'linux-omarchy']) {
+    for (const name of ['omarchy-dev', 'omarchy-settings-dev', 'omasnap-git', 'zed', 'speakersafetyd', 'nvidia-utils', 'linux-omarchy', 'linux-omarchy-dtbs', 'linux-omarchy-efi-signed']) {
       writeFileSync(join(dir, 'pkgbuilds', name, 'PKGBUILD'), `pkgname=${name}\npkgver=2\npkgrel=1\n`);
     }
     const patch = join(dir, 'pins.patch');
     const groups = JSON.parse(execFileSync(groupsScript, ['auto/track-branches', patch], { cwd: dir, encoding: 'utf8' }));
     assert.deepEqual(groups, [
-      { branch: 'auto/track-branches-linux-omarchy-nvidia-utils', packages: 'linux-omarchy nvidia-utils' },
+      { branch: 'auto/track-branches-linux-omarchy-linux-omarchy-dtbs-linux-omarchy-e-a2da5f5d9a', packages: 'linux-omarchy linux-omarchy-dtbs linux-omarchy-efi-signed nvidia-utils', review: true },
       { branch: 'auto/track-branches-omarchy-dev-omarchy-settings-dev', packages: 'omarchy-dev omarchy-settings-dev' },
       { branch: 'auto/track-branches-omasnap-git', packages: 'omasnap-git' },
       { branch: 'auto/track-branches-speakersafetyd', packages: 'speakersafetyd', review: true },
       { branch: 'auto/track-branches-zed', packages: 'zed' },
     ]);
+
+    // Multi-trigger rebuild_in_pr package must unify distinct changed triggers into one PR.
+    const dir2 = mkdtempSync(join(tmpdir(), 'pr-groups-multi-'));
+    try {
+      const git2 = (...args) => execFileSync('git', args, { cwd: dir2, encoding: 'utf8', env: { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' } });
+      git2('init', '-q');
+      for (const [pkg, meta] of [
+        ['linux-omarchy-dtbs', { source: 'local' }],
+        ['systemd-stub-omarchy', { source: 'local' }],
+        ['linux-omarchy-efi-signed', { source: 'local', rebuild_on: ['linux-omarchy-dtbs', 'systemd-stub-omarchy'], rebuild_in_pr: true }],
+      ]) {
+        mkdirSync(join(dir2, 'pkgbuilds', pkg, '.omarchy'), { recursive: true });
+        writeFileSync(join(dir2, 'pkgbuilds', pkg, 'PKGBUILD'), `pkgname=${pkg}\npkgver=1\npkgrel=1\n`);
+        writeFileSync(join(dir2, 'pkgbuilds', pkg, '.omarchy', 'package.json'), JSON.stringify(meta));
+      }
+      git2('add', '.');
+      git2('commit', '-qm', 'base');
+      for (const pkg of ['linux-omarchy-dtbs', 'systemd-stub-omarchy', 'linux-omarchy-efi-signed']) {
+        writeFileSync(join(dir2, 'pkgbuilds', pkg, 'PKGBUILD'), `pkgname=${pkg}\npkgver=1\npkgrel=2\n`);
+      }
+      const g2 = JSON.parse(execFileSync(groupsScript, ['auto/track-branches', join(dir2, 'p2.patch')], { cwd: dir2, encoding: 'utf8' }));
+      assert.equal(g2.length, 1);
+      assert.equal(g2[0].packages, 'linux-omarchy-dtbs linux-omarchy-efi-signed systemd-stub-omarchy');
+      assert.equal(g2[0].review, true);
+    } finally {
+      rmSync(dir2, { recursive: true, force: true });
+    }
     assert.match(readFileSync(patch, 'utf8'), /pkgbuilds\/zed\/PKGBUILD/);
     git('checkout', '-q', '--', 'pkgbuilds');
     assert.deepEqual(JSON.parse(execFileSync(groupsScript, ['auto/sync-upstream', patch], { cwd: dir, encoding: 'utf8' })), []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('every EFI_PACKAGES recipe is grouped with review: true so planArms skips it', async () => {
+  const { EFI_PACKAGES } = require('../.github/scripts/auto-merge-pr.cjs');
+  assert.ok(EFI_PACKAGES instanceof Set && EFI_PACKAGES.size > 0);
+  const dir = mkdtempSync(join(tmpdir(), 'package-pr-groups-efi-'));
+  try {
+    const git = (...args) => execFileSync('git', ['-C', dir, '-c', 'user.name=T', '-c', 'user.email=t@t', ...args]);
+    git('init', '-q');
+    for (const name of EFI_PACKAGES) {
+      const pkg = join(dir, 'pkgbuilds', name);
+      mkdirSync(join(pkg, '.omarchy'), { recursive: true });
+      writeFileSync(join(pkg, 'PKGBUILD'), `pkgname=${name}\npkgver=1\npkgrel=1\n`);
+      writeFileSync(join(pkg, '.omarchy/package.json'), JSON.stringify({ source: 'local' }));
+    }
+    git('add', '.');
+    git('commit', '-qm', 'base');
+    for (const name of EFI_PACKAGES) {
+      writeFileSync(join(dir, 'pkgbuilds', name, 'PKGBUILD'), `pkgname=${name}\npkgver=1\npkgrel=2\n`);
+    }
+    // Invoke via bare relative path (.github/scripts/package-pr-groups.sh),
+    // matching sync-upstream.yml and sync-rebuilds.yml.
+    mkdirSync(join(dir, '.github'), { recursive: true });
+    symlinkSync(join(__dirname, '../.github/scripts'), join(dir, '.github/scripts'));
+    const groups = JSON.parse(execFileSync('.github/scripts/package-pr-groups.sh', ['auto/sync-rebuilds', join(dir, 'pins.patch')], { cwd: dir, encoding: 'utf8' }));
+    assert.equal(groups.length, EFI_PACKAGES.size);
+    for (const group of groups) {
+      assert.equal(group.review, true, `${group.packages} must carry review: true`);
+    }
+    const github = { rest: { repos: { get: async () => ({ data: { default_branch: 'master' } }) } } };
+    const plan = await planArms({ github, context: { repo: { owner: 'omacom', repo: 'omarchy-pkgs' } }, core: { info() {} }, groups });
+    assert.deepEqual(plan, []);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -1198,7 +1265,7 @@ test('auto-merge requires bot status and rejects human, collaborator, vouched, a
 });
 
 test('auto-merge leaves EFI-signed kernel and bootloader recipes for manual review', () => {
-  for (const dir of ['linux-omarchy', 'linux-omarchy-efi-signed', 'systemd-boot-omarchy-signed', 'fwupd-efi-omarchy-signed']) {
+  for (const dir of ['linux-omarchy', 'linux-omarchy-aarch64', 'linux-omarchy-dtbs', 'systemd-stub-omarchy', 'linux-omarchy-efi-signed', 'systemd-boot-omarchy-signed', 'fwupd-efi-omarchy-signed', 'linux-omarchy-modules', 'linux-omarchy-aarch64-modules', 'linux-omarchy-eevdf-modules', 'linux-omarchy-muqss-modules']) {
     const files = [{ filename: `pkgbuilds/${dir}/PKGBUILD` }];
     const decision = decide({ pr: mergeable({ changed_files: 1 }), files, vouchStatus: 'bot', repository });
     assert.equal(decision.enable, false, dir);

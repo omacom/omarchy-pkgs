@@ -13,7 +13,7 @@
 pkgname=linux-omarchy-efi-signed
 _kernel=linux-omarchy
 pkgver=7.3
-pkgrel=23
+pkgrel=28
 pkgdesc="Omarchy-signed aarch64 EFI kernel image with embedded Snapdragon device trees"
 arch=('aarch64')
 url='https://omarchy.org'
@@ -71,6 +71,14 @@ build() {
     return 1
   fi
 
+  # Include both the global uki,1 entry and our vendor uki.omarchy entry
+  # (passing --sbat replaces ukify's default STUB_SBAT).
+  local sbat
+  sbat=$(printf '%s\n' \
+    'sbat,1,SBAT Version,sbat,1,https://github.com/rhboot/shim/blob/main/SBAT.md' \
+    'uki,1,UKI,uki,1,https://uapi-group.org/specifications/specs/unified_kernel_image/' \
+    "uki.omarchy,1,Omarchy,$pkgname,$pkgver-$pkgrel,https://omarchy.org")
+
   # Pass explicit --os-release so clean rebuilds produce the same unsigned EFI
   # SHA-256 regardless of builder host (TimeDateStamp comes from the stub).
   ukify build \
@@ -78,16 +86,18 @@ build() {
     --linux="$vmlinuz_efi" \
     --uname="$kver" \
     --os-release=$'ID=omarchy\nNAME=Omarchy' \
+    --sbat="$sbat" \
     --hwids="$hwids_dir" \
     "${dtb_args[@]}" \
     --output="$srcdir/vmlinuz.efi.signed"
 
-  # Fail closed if ukify accidentally baked in a cmdline or initrd, or omitted
-  # the required .linux/.hwids/.dtbauto/.sbat sections.
-  python3 - "$srcdir/vmlinuz.efi.signed" <<'PY'
+  # Fail closed if ukify accidentally baked in a cmdline or initrd, omitted
+  # required sections, or dropped the vendor uki.omarchy SBAT entry.
+  python3 - "$srcdir/vmlinuz.efi.signed" "$pkgname" "$pkgver-$pkgrel" <<'PY'
 import sys, pefile
 
 pe = pefile.PE(sys.argv[1])
+pkgname, fullver = sys.argv[2], sys.argv[3]
 if pe.FILE_HEADER.Machine != 0xAA64:
     raise SystemExit(f"unexpected PE machine 0x{pe.FILE_HEADER.Machine:04x}")
 if not (pe.OPTIONAL_HEADER.DllCharacteristics & 0x0100):
@@ -107,6 +117,16 @@ for required in (".linux", ".hwids", ".sbat", ".uname"):
         raise SystemExit(f"required section missing from kernel image: {required}")
 if names.count(".dtbauto") == 0:
     raise SystemExit("no .dtbauto sections embedded")
+sbat_sec = next(s for s in pe.sections if s.Name.rstrip(b"\x00") == b".sbat")
+sbat_lines = sbat_sec.get_data().rstrip(b"\x00").decode("utf-8").splitlines()
+expected_uki = f"uki.omarchy,1,Omarchy,{pkgname},{fullver},https://omarchy.org"
+if not sbat_lines or not sbat_lines[0].startswith("sbat,1,"):
+    raise SystemExit(f"missing sbat,1 header on line 0: {sbat_lines}")
+for prefix in ("systemd-stub,", "systemd-stub.omarchy,", "uki,1,"):
+    if not any(line.startswith(prefix) for line in sbat_lines):
+        raise SystemExit(f"missing SBAT entry starting with {prefix!r}: {sbat_lines}")
+if expected_uki not in sbat_lines:
+    raise SystemExit(f"missing vendor UKI SBAT entry {expected_uki!r}: {sbat_lines}")
 PY
 }
 
