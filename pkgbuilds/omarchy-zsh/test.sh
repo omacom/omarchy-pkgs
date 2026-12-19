@@ -50,8 +50,8 @@ fi
 EOF
 chmod 0755 "$scratch/bin/try"
 
-bash_bin=$(command -v bash)
-zsh_bin=$(command -v zsh || true)
+bash_bin=$(type -P bash) || fail "bash not found in PATH"
+zsh_bin=$(type -P zsh) || fail "zsh not found in PATH"
 expected_log=$(printf 'init %s/Work/tries\ninit %s/Work/tries' "$scratch/home" "$scratch/home")
 
 check_reload() {
@@ -60,7 +60,7 @@ check_reload() {
   local log_file="$scratch/try-${shell_name}.log"
   : >"$log_file"
 
-  if [[ "$shell_name" == "zsh" ]]; then
+  if [[ $shell_name == "zsh" ]]; then
     env -i HOME="$scratch/home" ZDOTDIR="$scratch/home" PATH="$scratch/bin:/usr/bin:/bin" \
       TRY_LOG="$log_file" MOCK_TRY_BIN="$scratch/bin/try" \
       "$shell_bin" -f -c 'source "$1" && source "$1"' _ "$packaged_inits"
@@ -70,12 +70,10 @@ check_reload() {
       "$shell_bin" --noprofile --norc -c 'source "$1" && source "$1"' _ "$packaged_inits"
   fi
 
-  [[ "$(<"$log_file")" == "$expected_log" ]] || fail "$shell_name expected two init calls"
+  cmp -s "$log_file" <(printf '%s\n' "$expected_log") || fail "$shell_name expected two init calls"
 }
 
 check_reload bash "$bash_bin"
-if [[ -n "$zsh_bin" ]]; then
-  check_reload zsh "$zsh_bin"
-fi
+check_reload zsh "$zsh_bin"
 
 echo "ok - omarchy-zsh"
