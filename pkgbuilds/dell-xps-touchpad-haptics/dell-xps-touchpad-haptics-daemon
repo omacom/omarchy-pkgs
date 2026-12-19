@@ -31,8 +31,9 @@ HIDRAW_SYSFS_DIR = Path("/sys/class/hidraw")
 I2C_HID_DRIVER_NAME = "i2c_hid_acpi"
 I2C_HID_DRIVER_DIR = Path("/sys/bus/i2c/drivers/i2c_hid_acpi")
 KMSG_PATH = Path("/dev/kmsg")
+BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
 DEFAULT_RUN_DIR = Path("/run/dell-xps-touchpad-haptics")
-BOOT_RESET_MARKER_NAME = "boot-reset-attempted"
+BOOT_CHECK_MARKER_NAME = "boot-init-check"
 RESET_REBIND_DELAY = 1.0
 I2C_HID_INIT_ERRORS = (
     "failed to get a report from device",
@@ -106,7 +107,7 @@ READBACK_UNSUPPORTED = object()
 
 STATE = {
     "apply_requested": None,
-    "boot_reset_attempted": False,
+    "boot_check_done": False,
     "startup_probe_done": False,
     "intensity": DEFAULT_INTENSITY,
     "config_path": None,
@@ -347,10 +348,19 @@ def find_touchpad_event():
     return None
 
 
-def boot_reset_marker_path():
+def boot_check_marker_path():
     run_dir = os.environ.get("DELL_XPS_TOUCHPAD_HAPTICS_RUN_DIR")
     base = Path(run_dir) if run_dir else DEFAULT_RUN_DIR
-    return base / BOOT_RESET_MARKER_NAME
+    return base / BOOT_CHECK_MARKER_NAME
+
+
+def current_boot_id(path=None):
+    target = Path(path) if path is not None else BOOT_ID_PATH
+    try:
+        boot_id = target.read_text(encoding="utf-8").strip()
+        return boot_id or None
+    except OSError:
+        return None
 
 
 def i2c_hid_driver_dir():
@@ -454,22 +464,46 @@ def find_i2c_hid_init_error(i2c_dev, messages=None):
     return None
 
 
-def boot_reset_already_attempted(marker_path=None):
-    if STATE["boot_reset_attempted"]:
+def boot_check_already_done(marker_path=None):
+    if STATE["boot_check_done"]:
         return True
-    path = Path(marker_path) if marker_path is not None else boot_reset_marker_path()
-    return path.exists()
+    path = Path(marker_path) if marker_path is not None else boot_check_marker_path()
+    if not path.exists():
+        return False
+    try:
+        content = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return True
+
+    marker_boot_id = None
+    for line in content.splitlines():
+        if line.startswith("boot_id="):
+            marker_boot_id = line.partition("=")[2].strip() or None
+            break
+
+    boot_id = current_boot_id()
+    if marker_boot_id is not None and boot_id is not None:
+        return marker_boot_id == boot_id
+    return True
 
 
-def record_boot_reset_attempt(i2c_dev, error_line, marker_path=None):
-    STATE["boot_reset_attempted"] = True
-    path = Path(marker_path) if marker_path is not None else boot_reset_marker_path()
+def record_boot_check(i2c_dev, status, error_line=None, marker_path=None):
+    STATE["boot_check_done"] = True
+    path = Path(marker_path) if marker_path is not None else boot_check_marker_path()
+    lines = []
+    boot_id = current_boot_id()
+    if boot_id:
+        lines.append(f"boot_id={boot_id}")
+    lines.append(f"status={status}")
+    lines.append(f"device={i2c_dev}")
+    if error_line:
+        lines.append(f"error={error_line}")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(f"{i2c_dev}: {error_line}\n", encoding="utf-8")
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     except OSError as error:
         print(
-            f"Failed to record boot reset marker {path}: {error}",
+            f"Failed to record boot check marker {path}: {error}",
             file=sys.stderr,
             flush=True,
         )
@@ -524,7 +558,7 @@ def recover_if_boot_init_failed(
     marker_path=None,
     delay=None,
 ):
-    if STATE["startup_probe_done"] or boot_reset_already_attempted(marker_path):
+    if STATE["startup_probe_done"] or boot_check_already_done(marker_path):
         return False
 
     i2c_dev = resolve_i2c_hid_device(hidraw, hidraw_sysfs_dir=hidraw_sysfs_dir)
@@ -533,6 +567,7 @@ def recover_if_boot_init_failed(
 
     error_line = find_i2c_hid_init_error(i2c_dev, messages=messages)
     if not error_line:
+        record_boot_check(i2c_dev, "clean", marker_path=marker_path)
         return False
 
     if close_fds is not None:
@@ -542,7 +577,7 @@ def recover_if_boot_init_failed(
         f"Warning: detected pre-probe i2c_hid_acpi initialization error for {i2c_dev} ({error_line}); "
         "attempting one-shot unbind/rebind recovery"
     )
-    record_boot_reset_attempt(i2c_dev, error_line, marker_path=marker_path)
+    record_boot_check(i2c_dev, "reset-attempted", error_line=error_line, marker_path=marker_path)
 
     if rebind_i2c_hid_device(i2c_dev, driver_dir=driver_dir, delay=delay):
         log(f"Rebound {i2c_dev}; waiting for Synaptics haptic touchpad devices to return")
