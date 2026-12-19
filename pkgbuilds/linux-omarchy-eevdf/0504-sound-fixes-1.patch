@@ -1,0 +1,544 @@
+diff --git a/include/sound/info.h b/include/sound/info.h
+--- a/include/sound/info.h
++++ b/include/sound/info.h
+@@ -117,6 +117,7 @@ struct snd_info_entry *snd_info_create_module_entry(struct module *module,
+ struct snd_info_entry *snd_info_create_card_entry(struct snd_card *card,
+ 					     const char *name,
+ 					     struct snd_info_entry *parent);
++void snd_info_disconnect_entry(struct snd_info_entry *entry);
+ void snd_info_free_entry(struct snd_info_entry *entry);
+ 
+ int snd_info_card_create(struct snd_card *card);
+@@ -164,6 +165,7 @@ static inline int snd_info_get_line(struct snd_info_buffer *buffer, char *line,
+ static inline char *snd_info_get_str(char *dest, char *src, int len) { return NULL; }
+ static inline struct snd_info_entry *snd_info_create_module_entry(struct module *module, const char *name, struct snd_info_entry *parent) { return NULL; }
+ static inline struct snd_info_entry *snd_info_create_card_entry(struct snd_card *card, const char *name, struct snd_info_entry *parent) { return NULL; }
++static inline void snd_info_disconnect_entry(struct snd_info_entry *entry) { }
+ static inline void snd_info_free_entry(struct snd_info_entry *entry) { ; }
+ 
+ static inline int snd_info_card_create(struct snd_card *card) { return 0; }
+diff --git a/sound/core/info.c b/sound/core/info.c
+--- a/sound/core/info.c
++++ b/sound/core/info.c
+@@ -737,6 +737,23 @@ static void snd_info_clear_entries(struct snd_info_entry *entry)
+ 	entry->p = NULL;
+ }
+ 
++/**
++ * snd_info_disconnect_entry - remove proc nodes and drain their callbacks
++ * @entry: root of the info entry subtree
++ *
++ * Retains the info entries for snd_info_free_entry().  Callers must serialize
++ * registration and destruction, and must not hold locks needed by callbacks.
++ */
++void snd_info_disconnect_entry(struct snd_info_entry *entry)
++{
++	if (entry && entry->p) {
++		proc_remove(entry->p);
++		guard(mutex)(&info_mutex);
++		snd_info_clear_entries(entry);
++	}
++}
++EXPORT_SYMBOL(snd_info_disconnect_entry);
++
+ /**
+  * snd_info_free_entry - release the info entry
+  * @entry: the info entry
+@@ -749,11 +766,7 @@ void snd_info_free_entry(struct snd_info_entry * entry)
+ 
+ 	if (!entry)
+ 		return;
+-	if (entry->p) {
+-		proc_remove(entry->p);
+-		guard(mutex)(&info_mutex);
+-		snd_info_clear_entries(entry);
+-	}
++	snd_info_disconnect_entry(entry);
+ 
+ 	/* free all children at first */
+ 	list_for_each_entry_safe(p, n, &entry->children, list)
+diff --git a/sound/core/pcm.c b/sound/core/pcm.c
+--- a/sound/core/pcm.c
++++ b/sound/core/pcm.c
+@@ -520,6 +520,11 @@ static int snd_pcm_stream_proc_init(struct snd_pcm_str *pstr)
+ 	return 0;
+ }
+ 
++static void snd_pcm_stream_proc_disconnect(struct snd_pcm_str *pstr)
++{
++	snd_info_disconnect_entry(pstr->proc_root);
++}
++
+ static int snd_pcm_stream_proc_done(struct snd_pcm_str *pstr)
+ {
+ 	snd_info_free_entry(pstr->proc_root);
+@@ -580,6 +585,7 @@ static int snd_pcm_substream_proc_init(struct snd_pcm_substream *substream)
+ 
+ #else /* !CONFIG_SND_VERBOSE_PROCFS */
+ static inline int snd_pcm_stream_proc_init(struct snd_pcm_str *pstr) { return 0; }
++static inline void snd_pcm_stream_proc_disconnect(struct snd_pcm_str *pstr) { }
+ static inline int snd_pcm_stream_proc_done(struct snd_pcm_str *pstr) { return 0; }
+ static inline int snd_pcm_substream_proc_init(struct snd_pcm_substream *substream) { return 0; }
+ #endif /* CONFIG_SND_VERBOSE_PROCFS */
+@@ -1096,33 +1102,37 @@ static int snd_pcm_dev_disconnect(struct snd_device *device)
+ 	int cidx;
+ 
+ 	guard(mutex)(&register_mutex);
+-	guard(mutex)(&pcm->open_mutex);
+-	wake_up(&pcm->open_wait);
+-	list_del_init(&pcm->list);
+-
+-	for_each_pcm_substream(pcm, cidx, substream) {
+-		snd_pcm_stream_lock_irq(substream);
+-		if (substream->runtime) {
+-			if (snd_pcm_running(substream))
+-				snd_pcm_stop(substream, SNDRV_PCM_STATE_DISCONNECTED);
+-			/* to be sure, set the state unconditionally */
+-			__snd_pcm_set_state(substream->runtime,
+-					    SNDRV_PCM_STATE_DISCONNECTED);
+-			wake_up(&substream->runtime->sleep);
+-			wake_up(&substream->runtime->tsleep);
++	scoped_guard(mutex, &pcm->open_mutex) {
++		wake_up(&pcm->open_wait);
++		list_del_init(&pcm->list);
++
++		for_each_pcm_substream(pcm, cidx, substream) {
++			snd_pcm_stream_lock_irq(substream);
++			if (substream->runtime) {
++				if (snd_pcm_running(substream))
++					snd_pcm_stop(substream, SNDRV_PCM_STATE_DISCONNECTED);
++				/* to be sure, set the state unconditionally */
++				__snd_pcm_set_state(substream->runtime,
++						    SNDRV_PCM_STATE_DISCONNECTED);
++				wake_up(&substream->runtime->sleep);
++				wake_up(&substream->runtime->tsleep);
++			}
++			snd_pcm_stream_unlock_irq(substream);
+ 		}
+-		snd_pcm_stream_unlock_irq(substream);
+-	}
+ 
+-	for_each_pcm_substream(pcm, cidx, substream)
+-		snd_pcm_sync_stop(substream, false);
++		for_each_pcm_substream(pcm, cidx, substream)
++			snd_pcm_sync_stop(substream, false);
+ 
+-	pcm_call_notify(pcm, n_disconnect);
+-	for (cidx = 0; cidx < 2; cidx++) {
+-		if (pcm->streams[cidx].dev)
+-			snd_unregister_device(pcm->streams[cidx].dev);
+-		free_chmap(&pcm->streams[cidx]);
++		pcm_call_notify(pcm, n_disconnect);
++		for (cidx = 0; cidx < 2; cidx++) {
++			if (pcm->streams[cidx].dev)
++				snd_unregister_device(pcm->streams[cidx].dev);
++			free_chmap(&pcm->streams[cidx]);
++		}
+ 	}
++	/* Proc rundown can run release callbacks which take open_mutex. */
++	for (cidx = 0; cidx < 2; cidx++)
++		snd_pcm_stream_proc_disconnect(&pcm->streams[cidx]);
+ 	return 0;
+ }
+ 
+diff --git a/sound/core/ump.c b/sound/core/ump.c
+--- a/sound/core/ump.c
++++ b/sound/core/ump.c
+@@ -590,6 +590,7 @@ static void snd_ump_proc_read(struct snd_info_entry *entry,
+ /* update dir_bits and active flag for all groups in the client */
+ void snd_ump_update_group_attrs(struct snd_ump_endpoint *ump)
+ {
++	static const char separator[] = ", ";
+ 	struct snd_ump_block *fb;
+ 	struct snd_ump_group *group;
+ 	int i;
+@@ -629,7 +630,8 @@ void snd_ump_update_group_attrs(struct snd_ump_endpoint *ump)
+ 			if (!*fb->info.name)
+ 				continue;
+ 			if (*group->name)
+-				strlcat(group->name, ", ", sizeof(group->name));
++				safe_append_string(group->name, sizeof(group->name),
++						   separator, sizeof(separator));
+ 			safe_append_string(group->name, sizeof(group->name),
+ 					   fb->info.name, sizeof(fb->info.name));
+ 		}
+diff --git a/sound/drivers/opl3/opl3_midi.c b/sound/drivers/opl3/opl3_midi.c
+--- a/sound/drivers/opl3/opl3_midi.c
++++ b/sound/drivers/opl3/opl3_midi.c
+@@ -632,6 +632,21 @@ static void snd_opl3_kill_voice(struct snd_opl3 *opl3, int voice)
+ 
+ }
+ 
++void snd_opl3_clear_voices(struct snd_opl3 *opl3)
++{
++	int i;
++
++	guard(spinlock_irqsave)(&opl3->voice_lock);
++	/* A 4-op primary clears its higher-numbered partner's state. */
++	for (i = MAX_OPL3_VOICES - 1; i >= 0; i--) {
++		if (opl3->voices[i].state > 0)
++			snd_opl3_kill_voice(opl3, i);
++		opl3->voices[i].chan = NULL;
++		opl3->voices[i].note_off_check = 0;
++		opl3->voices[i].state = SNDRV_OPL3_ST_OFF;
++	}
++}
++
+ /*
+  * Release a note in response to a midi note off.
+  */
+diff --git a/sound/drivers/opl3/opl3_oss.c b/sound/drivers/opl3/opl3_oss.c
+--- a/sound/drivers/opl3/opl3_oss.c
++++ b/sound/drivers/opl3/opl3_oss.c
+@@ -41,6 +41,7 @@ static void snd_opl3_oss_free_port(void *private_data)
+ {
+ 	struct snd_opl3 *opl3 = private_data;
+ 
++	snd_opl3_clear_voices(opl3);
+ 	snd_midi_channel_free_set(opl3->oss_chset);
+ }
+ 
+diff --git a/sound/drivers/opl3/opl3_seq.c b/sound/drivers/opl3/opl3_seq.c
+--- a/sound/drivers/opl3/opl3_seq.c
++++ b/sound/drivers/opl3/opl3_seq.c
+@@ -152,6 +152,7 @@ static void snd_opl3_synth_free_port(void *private_data)
+ {
+ 	struct snd_opl3 *opl3 = private_data;
+ 
++	snd_opl3_clear_voices(opl3);
+ 	snd_midi_channel_free_set(opl3->chset);
+ }
+ 
+@@ -214,6 +215,11 @@ static int snd_opl3_seq_probe(struct snd_seq_device *dev)
+ 
+ 	spin_lock_init(&opl3->voice_lock);
+ 
++	/* Initialize the timer before an attached port can receive events. */
++	timer_setup(&opl3->tlist, snd_opl3_timer_func, 0);
++	spin_lock_init(&opl3->sys_timer_lock);
++	opl3->sys_timer_status = 0;
++
+ 	opl3->seq_client = -1;
+ 
+ 	/* allocate new client */
+@@ -232,11 +238,6 @@ static int snd_opl3_seq_probe(struct snd_seq_device *dev)
+ 		return err;
+ 	}
+ 
+-	/* setup system timer */
+-	timer_setup(&opl3->tlist, snd_opl3_timer_func, 0);
+-	spin_lock_init(&opl3->sys_timer_lock);
+-	opl3->sys_timer_status = 0;
+-
+ #if IS_ENABLED(CONFIG_SND_SEQUENCER_OSS)
+ 	snd_opl3_init_seq_oss(opl3, name);
+ #endif
+@@ -258,6 +259,8 @@ static void snd_opl3_seq_remove(struct snd_seq_device *dev)
+ 		snd_seq_delete_kernel_client(opl3->seq_client);
+ 		opl3->seq_client = -1;
+ 	}
++	/* Stop the shared timer after all event callbacks have been drained. */
++	timer_shutdown_sync(&opl3->tlist);
+ }
+ 
+ static struct snd_seq_driver opl3_seq_driver = {
+diff --git a/sound/drivers/opl3/opl3_voice.h b/sound/drivers/opl3/opl3_voice.h
+--- a/sound/drivers/opl3/opl3_voice.h
++++ b/sound/drivers/opl3/opl3_voice.h
+@@ -13,6 +13,7 @@ int snd_opl3_synth_use_inc(struct snd_opl3 * opl3);
+ void snd_opl3_synth_use_dec(struct snd_opl3 * opl3);
+ int snd_opl3_synth_setup(struct snd_opl3 * opl3);
+ void snd_opl3_synth_cleanup(struct snd_opl3 * opl3);
++void snd_opl3_clear_voices(struct snd_opl3 *opl3);
+ 
+ /* Prototypes for opl3_midi.c */
+ void snd_opl3_note_on(void *p, int note, int vel, struct snd_midi_channel *chan);
+diff --git a/sound/hda/codecs/realtek/alc269.c b/sound/hda/codecs/realtek/alc269.c
+--- a/sound/hda/codecs/realtek/alc269.c
++++ b/sound/hda/codecs/realtek/alc269.c
+@@ -4492,6 +4492,7 @@ enum {
+ 	ALC245_FIXUP_HP_MUTE_LED_V1_COEFBIT,
+ 	ALC245_FIXUP_HP_MUTE_LED_V2_COEFBIT,
+ 	ALC245_FIXUP_HP_X360_MUTE_LEDS,
++	ALC245_FIXUP_HP_PAVILION_14_EW1XXX_LEDS,
+ 	ALC287_FIXUP_THINKPAD_I2S_SPK,
+ 	ALC287_FIXUP_MG_RTKC_CSAMP_CS35L41_I2C_THINKPAD,
+ 	ALC287_FIXUP_CS35L41_I2C_4_THINKPAD_ACPI,
+@@ -7112,6 +7113,12 @@ static const struct hda_fixup alc269_fixups[] = {
+ 		.chained = true,
+ 		.chain_id = ALC245_FIXUP_HP_GPIO_LED
+ 	},
++	[ALC245_FIXUP_HP_PAVILION_14_EW1XXX_LEDS] = {
++		.type = HDA_FIXUP_FUNC,
++		.v.func = alc245_fixup_hp_mute_led_v2_coefbit,
++		.chained = true,
++		.chain_id = ALC245_FIXUP_HP_GPIO_LED
++	},
+ 	[ALC287_FIXUP_THINKPAD_I2S_SPK] = {
+ 		.type = HDA_FIXUP_FUNC,
+ 		.v.func = alc287_fixup_bind_dacs,
+@@ -7865,6 +7872,7 @@ static const struct hda_quirk alc269_fixup_tbl[] = {
+ 	SND_PCI_QUIRK(0x103c, 0x8a4f, "HP Victus 15-fa0xxx (MB 8A4F)", ALC245_FIXUP_HP_MUTE_LED_COEFBIT),
+ 	SND_PCI_QUIRK(0x103c, 0x8a50, "HP Victus 15-fa0xxx (MB 8A50)", ALC245_FIXUP_HP_MUTE_LED_COEFBIT),
+ 	SND_PCI_QUIRK(0x103c, 0x8a6b, "HP Pavilion All-in-One Desktop 27-ca1xxx", ALC274_FIXUP_HP_VERBS),
++	SND_PCI_QUIRK(0x103c, 0x89e9, "HP Pavilion All-in-One Desktop 27-ca1xxx", ALC274_FIXUP_HP_VERBS),
+ 	SND_PCI_QUIRK(0x103c, 0x8a6e, "HP EDNA 360", ALC287_FIXUP_CS35L41_I2C_4),
+ 	SND_PCI_QUIRK(0x103c, 0x8a74, "HP ProBook 440 G8 Notebook PC", ALC236_FIXUP_HP_GPIO_LED),
+ 	SND_PCI_QUIRK(0x103c, 0x8a75, "HP ProBook 450 G8 Notebook PC", ALC236_FIXUP_HP_GPIO_LED),
+@@ -7947,6 +7955,7 @@ static const struct hda_quirk alc269_fixup_tbl[] = {
+ 	SND_PCI_QUIRK(0x103c, 0x8c2d, "HP Victus 15-fa1xxx (MB 8C2D)", ALC245_FIXUP_HP_MUTE_LED_COEFBIT),
+ 	SND_PCI_QUIRK(0x103c, 0x8c2f, "HP Victus 15-fb2xxx", ALC245_FIXUP_HP_MUTE_LED_COEFBIT),
+ 	SND_PCI_QUIRK(0x103c, 0x8c30, "HP Victus 15-fb1xxx", ALC245_FIXUP_HP_MUTE_LED_COEFBIT),
++	SND_PCI_QUIRK(0x103c, 0x8c31, "HP Pavilion Plus Laptop 14-ew1xxx", ALC245_FIXUP_HP_PAVILION_14_EW1XXX_LEDS),
+ 	SND_PCI_QUIRK(0x103c, 0x8c3f, "HP Victus 15-fa1xxx (MB 8C3F)", ALC245_FIXUP_HP_MUTE_LED_COEFBIT),
+ 	SND_PCI_QUIRK(0x103c, 0x8c46, "HP EliteBook 830 G11", ALC245_FIXUP_CS35L41_SPI_2_HP_GPIO_LED),
+ 	SND_PCI_QUIRK(0x103c, 0x8c47, "HP EliteBook 840 G11", ALC245_FIXUP_CS35L41_SPI_2_HP_GPIO_LED),
+@@ -8056,6 +8065,7 @@ static const struct hda_quirk alc269_fixup_tbl[] = {
+ 	SND_PCI_QUIRK(0x103c, 0x8e3a, "HP Agusta", ALC287_FIXUP_CS35L41_I2C_2),
+ 	SND_PCI_QUIRK(0x103c, 0x8e3b, "HP OmniBook 7", ALC245_FIXUP_CS35L41_I2C_2_MUTE_MICMUTE_LED),
+ 	SND_PCI_QUIRK(0x103c, 0x8e43, "HP Laptop 15-fd2xxx", ALC236_FIXUP_HP_MUTE_LED_MICMUTE_GPIO),
++	HDA_CODEC_QUIRK(0x103c, 0x84ee, "HP Pavilion AiO 24", ALC225_FIXUP_HP_AIO_SPK),
+ 	SND_PCI_QUIRK(0x103c, 0x8e60, "HP OmniBook 7 Laptop 16-bh0xxx", ALC245_FIXUP_CS35L41_I2C_2_MUTE_LED),
+ 	SND_PCI_QUIRK(0x103c, 0x8e61, "HP Trekker ", ALC287_FIXUP_CS35L41_I2C_2),
+ 	SND_PCI_QUIRK(0x103c, 0x8e62, "HP Trekker ", ALC287_FIXUP_CS35L41_I2C_2),
+@@ -8210,6 +8220,7 @@ static const struct hda_quirk alc269_fixup_tbl[] = {
+ 	SND_PCI_QUIRK(0x1043, 0x1df3, "ASUS UM5606WA", ALC294_FIXUP_BASS_SPEAKER_15),
+ 	SND_PCI_QUIRK(0x1043, 0x1264, "ASUS UM5606KA", ALC294_FIXUP_BASS_SPEAKER_15),
+ 	SND_PCI_QUIRK(0x1043, 0x1e02, "ASUS UX3402ZA", ALC245_FIXUP_CS35L41_SPI_2),
++	SND_PCI_QUIRK(0x1043, 0x1e03, "ASUS ExpertBook B3402FVA", ALC256_FIXUP_ASUS_HPE),
+ 	SND_PCI_QUIRK(0x1043, 0x1e10, "ASUS VivoBook X507UAR", ALC256_FIXUP_ASUS_MIC_NO_PRESENCE),
+ 	SND_PCI_QUIRK(0x1043, 0x1e3e, "ASUS VivoBook M515DA/X515DAP", ALC256_FIXUP_ASUS_MIC_NO_PRESENCE),
+ 	SND_PCI_QUIRK(0x1043, 0x1e11, "ASUS Zephyrus G15", ALC289_FIXUP_ASUS_GA502),
+@@ -8222,6 +8233,7 @@ static const struct hda_quirk alc269_fixup_tbl[] = {
+ 	SND_PCI_QUIRK(0x1043, 0x1e8e, "ASUS Zephyrus G15", ALC289_FIXUP_ASUS_GA401),
+ 	SND_PCI_QUIRK(0x1043, 0x1e93, "ASUS ExpertBook B9403CVAR", ALC294_FIXUP_ASUS_HPE),
+ 	SND_PCI_QUIRK(0x1043, 0x1eb3, "ASUS Ally RC72LA", ALC287_FIXUP_ASUS_ALLY_X),
++	SND_PCI_QUIRK(0x1043, 0x1ec1, "ASUS X509JB", ALC2XX_FIXUP_HEADSET_MIC),
+ 	SND_PCI_QUIRK(0x1043, 0x1ed3, "ASUS HN7306W", ALC287_FIXUP_CS35L41_I2C_2),
+ 	SND_PCI_QUIRK(0x1043, 0x1ee2, "ASUS UM6702RA/RC", ALC285_FIXUP_ASUS_I2C_SPEAKER2_TO_DAC1),
+ 	SND_PCI_QUIRK(0x1043, 0x1c52, "ASUS Zephyrus G15 2022", ALC289_FIXUP_ASUS_GA401),
+diff --git a/sound/hda/controllers/intel.c b/sound/hda/controllers/intel.c
+--- a/sound/hda/controllers/intel.c
++++ b/sound/hda/controllers/intel.c
+@@ -1668,6 +1668,7 @@ static const struct snd_pci_quirk msi_deny_list[] = {
+ 	SND_PCI_QUIRK(0x1179, 0xfb44, "Toshiba Satellite C870", 0), /* AMD Hudson */
+ 	SND_PCI_QUIRK(0x1849, 0x0888, "ASRock", 0), /* Athlon64 X2 + nvidia */
+ 	SND_PCI_QUIRK(0xa0a0, 0x0575, "Aopen MZ915-M", 0), /* ICH6 */
++	SND_PCI_QUIRK(0x1d94, 0xc950, "Hygon H34M51A", 1), /* INTx broken */
+ 	{}
+ };
+ 
+@@ -2329,6 +2330,7 @@ static const struct snd_pci_quirk power_save_denylist[] = {
+ 	SND_PCI_QUIRK(0x17aa, 0x5079, "Lenovo Thinkpad E15", 0),
+ 	/* https://bugzilla.kernel.org/show_bug.cgi?id=220694 */
+ 	SND_PCI_QUIRK(0x103c, 0x8a6b, "HP 89E9", 0),
++	SND_PCI_QUIRK(0x103c, 0x89e9, "HP 89E9", 0),
+ 	{}
+ };
+ 
+diff --git a/sound/pci/ac97/ac97_codec.c b/sound/pci/ac97/ac97_codec.c
+--- a/sound/pci/ac97/ac97_codec.c
++++ b/sound/pci/ac97/ac97_codec.c
+@@ -1832,36 +1832,39 @@ void snd_ac97_get_name(struct snd_ac97 *ac97, unsigned int id, char *name,
+ 		       size_t maxlen, int modem)
+ {
+ 	const struct ac97_codec_id *pid;
++	size_t len;
+ 
+-	sprintf(name, "0x%x %c%c%c", id,
+-		printable(id >> 24),
+-		printable(id >> 16),
+-		printable(id >> 8));
+ 	pid = look_for_codec_id(snd_ac97_codec_id_vendors, id);
+-	if (! pid)
++	if (!pid) {
++		snprintf(name, maxlen, "0x%x %c%c%c", id,
++			 printable(id >> 24),
++			 printable(id >> 16),
++			 printable(id >> 8));
+ 		return;
++	}
+ 
+ 	strscpy(name, pid->name, maxlen);
+ 	if (ac97 && pid->patch) {
+ 		if ((modem && (pid->flags & AC97_MODEM_PATCH)) ||
+-		    (! modem && ! (pid->flags & AC97_MODEM_PATCH)))
++		    (!modem && !(pid->flags & AC97_MODEM_PATCH)))
+ 			pid->patch(ac97);
+-	} 
++	}
+ 
++	len = strnlen(name, maxlen);
+ 	pid = look_for_codec_id(snd_ac97_codec_ids, id);
+ 	if (pid) {
+-		strlcat(name, " ", maxlen);
+-		strlcat(name, pid->name, maxlen);
+ 		if (pid->mask != 0xffffffff)
+-			sprintf(name + strlen(name), " rev %u", id & ~pid->mask);
++			snprintf(name + len, maxlen - len, " %s rev %u",
++				 pid->name, id & ~pid->mask);
++		else
++			snprintf(name + len, maxlen - len, " %s", pid->name);
+ 		if (ac97 && pid->patch) {
+ 			if ((modem && (pid->flags & AC97_MODEM_PATCH)) ||
+-			    (! modem && ! (pid->flags & AC97_MODEM_PATCH)))
++			    (!modem && !(pid->flags & AC97_MODEM_PATCH)))
+ 				pid->patch(ac97);
+ 		}
+ 	} else {
+-		int l = strlen(name);
+-		snprintf(name + l, maxlen - l, " id %x", id & 0xff);
++		snprintf(name + len, maxlen - len, " id %x", id & 0xff);
+ 	}
+ }
+ 
+diff --git a/sound/pci/emu10k1/emufx.c b/sound/pci/emu10k1/emufx.c
+--- a/sound/pci/emu10k1/emufx.c
++++ b/sound/pci/emu10k1/emufx.c
+@@ -2423,12 +2423,12 @@ static int snd_emu10k1_fx8010_open(struct snd_hwdep * hw, struct file *file)
+ 	return 0;
+ }
+ 
+-static void copy_string(char *dst, const char *src, const char *null, int idx)
++static void copy_string(char *dst, size_t size, const char *src, const char *null, int idx)
+ {
+ 	if (src == NULL)
+-		sprintf(dst, "%s %02X", null, idx);
++		snprintf(dst, size, "%s %02X", null, idx);
+ 	else
+-		strcpy(dst, src);
++		strscpy(dst, src, size);
+ }
+ 
+ static void snd_emu10k1_fx8010_info(struct snd_emu10k1 *emu,
+@@ -2446,12 +2446,16 @@ static void snd_emu10k1_fx8010_info(struct snd_emu10k1 *emu,
+ 	extin_mask = emu->audigy ? ~0 : emu->fx8010.extin_mask;
+ 	extout_mask = emu->audigy ? ~0 : emu->fx8010.extout_mask;
+ 	for (res = 0; res < 16; res++, fxbus++, extin++, extout++) {
+-		copy_string(info->fxbus_names[res], *fxbus, "FXBUS", res);
+-		copy_string(info->extin_names[res], extin_mask & (1 << res) ? *extin : NULL, "Unused", res);
+-		copy_string(info->extout_names[res], extout_mask & (1 << res) ? *extout : NULL, "Unused", res);
++		copy_string(info->fxbus_names[res], sizeof(info->fxbus_names[res]),
++			    *fxbus, "FXBUS", res);
++		copy_string(info->extin_names[res], sizeof(info->extin_names[res]),
++			    extin_mask & (1 << res) ? *extin : NULL, "Unused", res);
++		copy_string(info->extout_names[res], sizeof(info->extout_names[res]),
++			    extout_mask & (1 << res) ? *extout : NULL, "Unused", res);
+ 	}
+ 	for (res = 16; res < 32; res++, extout++)
+-		copy_string(info->extout_names[res], extout_mask & (1 << res) ? *extout : NULL, "Unused", res);
++		copy_string(info->extout_names[res], sizeof(info->extout_names[res]),
++			    extout_mask & (1 << res) ? *extout : NULL, "Unused", res);
+ 	info->gpr_controls = emu->fx8010.gpr_count;
+ }
+ 
+diff --git a/sound/usb/endpoint.c b/sound/usb/endpoint.c
+--- a/sound/usb/endpoint.c
++++ b/sound/usb/endpoint.c
+@@ -1645,9 +1645,9 @@ int snd_usb_endpoint_start(struct snd_usb_endpoint *ep)
+ 			err = -ENODEV;
+ 		if (err < 0) {
+ 			if (!atomic_read(&ep->chip->shutdown))
+-				usb_audio_err(ep->chip,
+-					      "cannot submit urb %d, error %d: %s\n",
+-					      i, err, usb_error_string(err));
++				usb_audio_err_ratelimited(ep->chip,
++							  "cannot submit urb %d, error %d: %s\n",
++							  i, err, usb_error_string(err));
+ 			goto __error;
+ 		}
+ 		set_bit(i, &ep->active_mask);
+diff --git a/sound/usb/quirks-table.h b/sound/usb/quirks-table.h
+--- a/sound/usb/quirks-table.h
++++ b/sound/usb/quirks-table.h
+@@ -2359,6 +2359,69 @@ YAMAHA_DEVICE(0x7010, "UB99"),
+ 		}
+ 	}
+ },
++{
++	/*
++	 * Novation UltraNova: vendor-specific class descriptors, fixed
++	 * audio and MIDI layouts.  Only the audio and MIDI interfaces
++	 * (0 and 1) are grabbed; the vendor control interfaces (2/3)
++	 * are left unbound for userspace access.
++	 */
++	USB_DEVICE_INTERFACE_NUMBER(0x1235, 0x0011, 0),
++	QUIRK_DRIVER_INFO {
++		.vendor_name = "Novation",
++		.product_name = "UltraNova",
++		QUIRK_DATA_COMPOSITE {
++			{
++				QUIRK_DATA_AUDIOFORMAT(0) {
++					/* playback */
++					.formats = SNDRV_PCM_FMTBIT_S16_LE,
++					.channels = 4,
++					.iface = 0,
++					.altsetting = 1,
++					.altset_idx = 1,
++					.attributes = UAC_EP_CS_ATTR_SAMPLE_RATE,
++					.endpoint = 0x01,
++					.ep_attr = USB_ENDPOINT_XFER_ISOC |
++						   USB_ENDPOINT_SYNC_SYNC,
++					.maxpacksize = 392,
++					.rates = SNDRV_PCM_RATE_44100 |
++						 SNDRV_PCM_RATE_48000,
++					.rate_min = 44100,
++					.rate_max = 48000,
++					.nr_rates = 2,
++					.rate_table = (unsigned int[]) {
++						44100, 48000
++					}
++				}
++			},
++			{
++				QUIRK_DATA_AUDIOFORMAT(0) {
++					/* capture */
++					.formats = SNDRV_PCM_FMTBIT_S24_3LE,
++					.channels = 2,
++					.iface = 0,
++					.altsetting = 1,
++					.altset_idx = 1,
++					.attributes = UAC_EP_CS_ATTR_SAMPLE_RATE,
++					.endpoint = 0x82,
++					.ep_idx = 1,
++					.ep_attr = USB_ENDPOINT_XFER_ISOC,
++					.maxpacksize = 294,
++					.rates = SNDRV_PCM_RATE_44100 |
++						 SNDRV_PCM_RATE_48000,
++					.rate_min = 44100,
++					.rate_max = 48000,
++					.nr_rates = 2,
++					.rate_table = (unsigned int[]) {
++						44100, 48000
++					}
++				}
++			},
++			{ QUIRK_DATA_RAW_BYTES(1) },
++			QUIRK_COMPOSITE_END
++		}
++	}
++},
+ {
+ 	USB_DEVICE(0x1235, 0x001e),
+ 	QUIRK_DRIVER_INFO {
+diff --git a/sound/usb/quirks.c b/sound/usb/quirks.c
+--- a/sound/usb/quirks.c
++++ b/sound/usb/quirks.c
+@@ -2496,6 +2496,8 @@ static const struct usb_audio_quirk_flags_table quirk_flags_table[] = {
+ 		   QUIRK_FLAG_FORCE_IFACE_RESET | QUIRK_FLAG_IFACE_DELAY),
+ 	DEVICE_FLG(0x0124, 0x0c21, /* Generic USB Headphone */
+ 		   QUIRK_FLAG_FORCE_IFACE_RESET | QUIRK_FLAG_IFACE_DELAY),
++	DEVICE_FLG(0x0124, 0x0c36, /* RYDZ Technology USB Headphone */
++		   QUIRK_FLAG_FORCE_IFACE_RESET | QUIRK_FLAG_IFACE_DELAY),
+ 	DEVICE_FLG(0x03f0, 0x0c56, /* HP Elite x3 Lap Dock */
+ 		   QUIRK_FLAG_FIXED_RATE),
+ 	DEVICE_FLG(0x03f0, 0x654a, /* HP 320 FHD Webcam */
+@@ -2663,6 +2665,8 @@ static const struct usb_audio_quirk_flags_table quirk_flags_table[] = {
+ 		   QUIRK_FLAG_CTL_MSG_DELAY_1M | QUIRK_FLAG_MIXER_PLAYBACK_MIN_MUTE),
+ 	DEVICE_FLG(0x0d8c, 0x0102, /* C-Media CM6206 */
+ 		   QUIRK_FLAG_GET_SAMPLE_RATE),
++	DEVICE_FLG(0x0db0, 0xa073, /* MSI MAG X570S Tomahawk/Torpedo Max (ALC4080) */
++		   QUIRK_FLAG_SKIP_IFACE_SETUP),
+ 	DEVICE_FLG(0x0e0b, 0xfa01, /* Feaulle Rainbow */
+ 		   QUIRK_FLAG_GET_SAMPLE_RATE | QUIRK_FLAG_MIXER_PLAYBACK_MIN_MUTE),
+ 	DEVICE_FLG(0x0ecb, 0x205c, /* JBL Quantum610 Wireless */

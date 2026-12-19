@@ -1,0 +1,540 @@
+diff --git a/sound/core/oss/pcm_oss.c b/sound/core/oss/pcm_oss.c
+--- a/sound/core/oss/pcm_oss.c
++++ b/sound/core/oss/pcm_oss.c
+@@ -1146,6 +1146,10 @@ static int snd_pcm_oss_prepare(struct snd_pcm_substream *substream)
+ 	int err;
+ 	struct snd_pcm_runtime *runtime = substream->runtime;
+ 
++	/* previous hw_params failed? */
++	if (runtime->oss.params)
++		return -EBADFD;
++
+ 	err = snd_pcm_kernel_ioctl(substream, SNDRV_PCM_IOCTL_PREPARE, NULL);
+ 	if (err < 0) {
+ 		pcm_dbg(substream->pcm,
+diff --git a/sound/core/pcm_lib.c b/sound/core/pcm_lib.c
+--- a/sound/core/pcm_lib.c
++++ b/sound/core/pcm_lib.c
+@@ -245,6 +245,8 @@ static void update_audio_tstamp(struct snd_pcm_substream *substream,
+ 		return;
+ 
+ 	if (!(substream->ops->get_time_info) ||
++		(runtime->audio_tstamp_config.type_requested ==
++			SNDRV_PCM_AUDIO_TSTAMP_TYPE_DEFAULT) ||
+ 		(runtime->audio_tstamp_report.actual_type ==
+ 			SNDRV_PCM_AUDIO_TSTAMP_TYPE_DEFAULT)) {
+ 
+diff --git a/sound/core/pcm_memory.c b/sound/core/pcm_memory.c
+--- a/sound/core/pcm_memory.c
++++ b/sound/core/pcm_memory.c
+@@ -431,6 +431,9 @@ int snd_pcm_lib_malloc_pages(struct snd_pcm_substream *substream, size_t size)
+ 	runtime = substream->runtime;
+ 	card = substream->pcm->card;
+ 
++	if (atomic_read(&substream->mmap_count))
++		return -EBADFD;
++
+ 	if (runtime->dma_buffer_p) {
+ 		/* perphaps, we might free the large DMA memory region
+ 		   to save some space here, but the actual solution
+@@ -488,6 +491,8 @@ int snd_pcm_lib_free_pages(struct snd_pcm_substream *substream)
+ 	runtime = substream->runtime;
+ 	if (runtime->dma_area == NULL)
+ 		return 0;
++	if (atomic_read(&substream->mmap_count))
++		return -EBADFD;
+ 	if (runtime->dma_buffer_p != &substream->dma_buffer) {
+ 		struct snd_card *card = substream->pcm->card;
+ 
+diff --git a/sound/core/pcm_native.c b/sound/core/pcm_native.c
+--- a/sound/core/pcm_native.c
++++ b/sound/core/pcm_native.c
+@@ -826,7 +826,19 @@ static int snd_pcm_hw_params(struct snd_pcm_substream *substream,
+ 	if (err < 0)
+ 		goto _error;
+ 
+-	if (substream->managed_buffer_alloc) {
++	/* OSS still allows hw_params change during mmap -- except for the case
++	 * where the buffer needs reallocation (that can go wrong with mmap)
++	 */
++	if (atomic_read(&substream->mmap_count)) {
++		if (params_format(params) != runtime->format ||
++		    params_channels(params) != runtime->channels ||
++		    params_period_size(params) != runtime->period_size ||
++		    params_buffer_size(params) != runtime->buffer_size) {
++			err = -EBADFD;
++			goto _error;
++		}
++		runtime->buffer_changed = 0;
++	} else if (substream->managed_buffer_alloc) {
+ 		err = snd_pcm_lib_malloc_pages(substream,
+ 					       params_buffer_bytes(params));
+ 		if (err < 0)
+@@ -893,7 +905,7 @@ static int snd_pcm_hw_params(struct snd_pcm_substream *substream,
+ 
+ 	err = 0;
+  _error:
+-	if (err) {
++	if (err && !atomic_read(&substream->mmap_count)) {
+ 		/* hardware might be unusable from this time,
+ 		 * so we force application to retry to set
+ 		 * the correct hardware parameter settings
+@@ -2423,6 +2435,8 @@ static int snd_pcm_link(struct snd_pcm_substream *substream, int fd)
+ 	    substream->runtime->state != substream1->runtime->state ||
+ 	    substream->pcm->nonatomic != substream1->pcm->nonatomic)
+ 		return -EBADFD;
++	if (is_oss_stream(substream) || is_oss_stream(substream1))
++		return -EBADFD;
+ 	if (snd_pcm_stream_linked(substream1))
+ 		return -EALREADY;
+ 
+diff --git a/sound/hda/codecs/cirrus/cs420x.c b/sound/hda/codecs/cirrus/cs420x.c
+--- a/sound/hda/codecs/cirrus/cs420x.c
++++ b/sound/hda/codecs/cirrus/cs420x.c
+@@ -576,6 +576,7 @@ static const struct hda_quirk cs4208_fixup_tbl[] = {
+ 
+ /* codec SSID matching */
+ static const struct hda_quirk cs4208_mac_fixup_tbl[] = {
++	SND_PCI_QUIRK(0x106b, 0x5d00, "MacBookPro 11,1", CS4208_MBP11),
+ 	SND_PCI_QUIRK(0x106b, 0x5e00, "MacBookPro 11,2", CS4208_MBP11),
+ 	SND_PCI_QUIRK(0x106b, 0x6c00, "MacMini 7,1", CS4208_MACMINI),
+ 	SND_PCI_QUIRK(0x106b, 0x7100, "MacBookAir 6,1", CS4208_MBA6),
+diff --git a/sound/hda/codecs/realtek/alc269.c b/sound/hda/codecs/realtek/alc269.c
+--- a/sound/hda/codecs/realtek/alc269.c
++++ b/sound/hda/codecs/realtek/alc269.c
+@@ -1462,17 +1462,6 @@ static void alc245_fixup_minisforum_jack_detect(struct hda_codec *codec,
+ 		alc_update_coef_idx(codec, 0x4a, BIT(15), 0);
+ }
+ 
+-static void alc245_fixup_acer_hp_jd_reset(struct hda_codec *codec,
+-					  const struct hda_fixup *fix,
+-					  int action)
+-{
+-	if (action == HDA_FIXUP_ACT_INIT) {
+-		/* Pulse Reset HP JD */
+-		alc_update_coef_idx(codec, 0x4a, BIT(15), BIT(15));
+-		alc_update_coef_idx(codec, 0x4a, BIT(15), 0);
+-	}
+-}
+-
+ /* turn on/off mic-mute LED per capture hook via VREF change */
+ static int vref_micmute_led_set(struct led_classdev *led_cdev,
+ 				enum led_brightness brightness)
+@@ -2982,6 +2971,7 @@ static void alc285_fixup_invalidate_dacs(struct hda_codec *codec,
+ static void alc_combo_jack_hp_jd_restart(struct hda_codec *codec)
+ {
+ 	switch (codec->core.vendor_id) {
++	case 0x10ec0245:
+ 	case 0x10ec0274:
+ 	case 0x10ec0294:
+ 	case 0x10ec0225:
+@@ -3912,6 +3902,10 @@ static void alc2xx_fixup_headset_mic(struct hda_codec *codec,
+ 		alc_update_coef_idx(codec, 0x45, 0xf<<12 | 1<<10, 5<<12);
+ 		spec->parse_flags |= HDA_PINCFG_HEADSET_MIC;
+ 		break;
++	case HDA_FIXUP_ACT_INIT:
++		alc_update_coef_idx(codec, 0x45, 0xf<<12 | 1<<10, 5<<12);
++		alc_combo_jack_hp_jd_restart(codec);
++		break;
+ 	}
+ }
+ 
+@@ -4565,7 +4559,6 @@ enum {
+ 	ALC233_FIXUP_LENOVO_GPIO2_MIC_HOTKEY,
+ 	ALC245_FIXUP_BASS_HP_DAC,
+ 	ALC245_FIXUP_ACER_MICMUTE_LED,
+-	ALC245_FIXUP_ACER_HP_JD_RESET,
+ 	ALC245_FIXUP_CS35L41_I2C_2_MUTE_LED,
+ 	ALC245_FIXUP_CS35L41_I2C_2_MUTE_MICMUTE_LED,
+ 	ALC256_FIXUP_HONOR_MRB_XXX_M1020_AUDIO,
+@@ -5246,7 +5239,7 @@ static const struct hda_fixup alc269_fixups[] = {
+ 			{ }
+ 		},
+ 		.chained = true,
+-		.chain_id = ALC269_FIXUP_LIMIT_INT_MIC_BOOST
++		.chain_id = ALC269_FIXUP_THINKPAD_LIMIT_INT_MIC_BOOST
+ 	},
+ 	[ALC290_FIXUP_SUBWOOFER_HSJACK] = {
+ 		.type = HDA_FIXUP_PINS,
+@@ -5361,7 +5354,7 @@ static const struct hda_fixup alc269_fixups[] = {
+ 		.type = HDA_FIXUP_FUNC,
+ 		.v.func = alc_fixup_tpt440_dock,
+ 		.chained = true,
+-		.chain_id = ALC269_FIXUP_LIMIT_INT_MIC_BOOST
++		.chain_id = ALC269_FIXUP_THINKPAD_LIMIT_INT_MIC_BOOST
+ 	},
+ 	[ALC292_FIXUP_TPT440] = {
+ 		.type = HDA_FIXUP_FUNC,
+@@ -7404,12 +7397,6 @@ static const struct hda_fixup alc269_fixups[] = {
+ 		.chained = true,
+ 		.chain_id = ALC2XX_FIXUP_HEADSET_MIC,
+ 	},
+-	[ALC245_FIXUP_ACER_HP_JD_RESET] = {
+-		.type = HDA_FIXUP_FUNC,
+-		.v.func = alc245_fixup_acer_hp_jd_reset,
+-		.chained = true,
+-		.chain_id = ALC245_FIXUP_ACER_MICMUTE_LED,
+-	},
+ 	[ALC245_FIXUP_CS35L41_I2C_2_MUTE_LED] = {
+ 		.type = HDA_FIXUP_FUNC,
+ 		.v.func = alc245_fixup_hp_mute_led_coefbit,
+@@ -7499,6 +7486,8 @@ static const struct hda_fixup alc269_fixups[] = {
+ 	[ALC285_LENOVO_DAC_RENAME] = {
+ 		.type = HDA_FIXUP_FUNC,
+ 		.v.func = alc285_lenovo_dac_rename,
++		.chained = true,
++		.chain_id = ALC269_FIXUP_THINKPAD_ACPI,
+ 	},
+ 	[ALC287_FIXUP_YOGA9_SPEAKER2_TO_DAC1] = {
+ 		.type = HDA_FIXUP_FUNC,
+@@ -7594,7 +7583,7 @@ static const struct hda_quirk alc269_fixup_tbl[] = {
+ 	SND_PCI_QUIRK(0x1025, 0x166c, "Acer Predator PH16-71", ALC2XX_FIXUP_HEADSET_MIC),
+ 	SND_PCI_QUIRK(0x1025, 0x1679, "Acer Nitro 16 AN16-41", ALC2XX_FIXUP_HEADSET_MIC),
+ 	SND_PCI_QUIRK(0x1025, 0x169a, "Acer Swift SFG16", ALC256_FIXUP_ACER_SFG16_MICMUTE_LED),
+-	SND_PCI_QUIRK(0x1025, 0x170f, "Acer Predator PHN16-71", ALC245_FIXUP_ACER_HP_JD_RESET),
++	SND_PCI_QUIRK(0x1025, 0x170f, "Acer Predator PHN16-71", ALC245_FIXUP_ACER_MICMUTE_LED),
+ 	SND_PCI_QUIRK(0x1025, 0x171e, "Acer Nitro ANV15-51", ALC245_FIXUP_ACER_MICMUTE_LED),
+ 	SND_PCI_QUIRK(0x1025, 0x172c, "Acer Nitro ANV16-41", ALC2XX_FIXUP_HEADSET_MIC),
+ 	SND_PCI_QUIRK(0x1025, 0x1731, "Acer Predator PHN16-72", ALC245_FIXUP_ACER_MICMUTE_LED),
+@@ -7837,6 +7826,7 @@ static const struct hda_quirk alc269_fixup_tbl[] = {
+ 	SND_PCI_QUIRK(0x103c, 0x87b2, "HP Pavilion Gaming Laptop 15-ec1xxx", ALC285_FIXUP_HP_MUTE_LED),
+ 	SND_PCI_QUIRK(0x103c, 0x87b7, "HP Laptop 14-fq0xxx", ALC236_FIXUP_HP_MUTE_LED_COEFBIT2),
+ 	SND_PCI_QUIRK(0x103c, 0x87c8, "HP", ALC287_FIXUP_HP_GPIO_LED),
++	SND_PCI_QUIRK(0x103c, 0x87c9, "HP Pavilion 14-dv0xxx", ALC287_FIXUP_HP_GPIO_LED),
+ 	SND_PCI_QUIRK(0x103c, 0x87cb, "HP Pavilion 15-eg0xxx", ALC287_FIXUP_HP_GPIO_LED),
+ 	SND_PCI_QUIRK(0x103c, 0x87cc, "HP Pavilion 15-eg0xxx", ALC287_FIXUP_HP_GPIO_LED),
+ 	SND_PCI_QUIRK(0x103c, 0x87d3, "HP Laptop 15-gw0xxx", ALC236_FIXUP_HP_MUTE_LED_COEFBIT2),
+@@ -8115,6 +8105,7 @@ static const struct hda_quirk alc269_fixup_tbl[] = {
+ 	SND_PCI_QUIRK(0x103c, 0x8def, "HP EliteBook 660 G12", ALC236_FIXUP_HP_GPIO_LED),
+ 	SND_PCI_QUIRK(0x103c, 0x8df0, "HP EliteBook 630 G12", ALC236_FIXUP_HP_GPIO_LED),
+ 	SND_PCI_QUIRK(0x103c, 0x8df1, "HP EliteBook 630 G12", ALC236_FIXUP_HP_GPIO_LED),
++	SND_PCI_QUIRK(0x103c, 0x8df4, "HP OmniBook 5 Laptop 16-ag1xxx", ALC245_FIXUP_HP_X360_MUTE_LEDS),
+ 	SND_PCI_QUIRK(0x103c, 0x8df7, "HP Z66 G6", ALC236_FIXUP_HP_GPIO_LED),
+ 	SND_PCI_QUIRK(0x103c, 0x8dfb, "HP EliteBook 6 G1a 14", ALC236_FIXUP_HP_MUTE_LED_MICMUTE_VREF),
+ 	SND_PCI_QUIRK(0x103c, 0x8dfc, "HP EliteBook 645 G12", ALC236_FIXUP_HP_GPIO_LED),
+diff --git a/sound/pci/ctxfi/cttimer.c b/sound/pci/ctxfi/cttimer.c
+--- a/sound/pci/ctxfi/cttimer.c
++++ b/sound/pci/ctxfi/cttimer.c
+@@ -111,11 +111,17 @@ static void ct_systimer_stop(struct ct_timer_instance *ti)
+ 
+ static void ct_systimer_prepare(struct ct_timer_instance *ti)
+ {
++	/* non-sleeping: also runs under the PCM stream lock */
+ 	ct_systimer_stop(ti);
+ 	timer_delete_sync_try(&ti->timer);
+ }
+ 
+-#define ct_systimer_free	ct_systimer_prepare
++static void ct_systimer_free(struct ct_timer_instance *ti)
++{
++	/* may sleep: wait for a callback running on another CPU */
++	ct_systimer_stop(ti);
++	timer_shutdown_sync(&ti->timer);
++}
+ 
+ static const struct ct_timer_ops ct_systimer_ops = {
+ 	.init = ct_systimer_init,
+diff --git a/sound/usb/fcp.c b/sound/usb/fcp.c
+--- a/sound/usb/fcp.c
++++ b/sound/usb/fcp.c
+@@ -248,8 +248,11 @@ retry:
+ 		 * reboot request
+ 		 */
+ 		if (opcode == FCP_USB_REBOOT &&
+-		    (err == -ESHUTDOWN || err == -EPROTO))
++		    (err == -ESHUTDOWN || err == -EPROTO)) {
++			if (resp_data && resp_size > 0)
++				memset(resp_data, 0, resp_size);
+ 			return 0;
++		}
+ 
+ 		usb_audio_err(mixer->chip,
+ 			      "FCP read response %08x failed: %d\n",
+@@ -585,7 +588,7 @@ static int fcp_ioctl_cmd(struct usb_mixer_interface *mixer,
+ 	buf_size = max(cmd.req_size, cmd.resp_size);
+ 
+ 	if (buf_size > 0) {
+-		data = kmalloc(buf_size, GFP_KERNEL);
++		data = kzalloc(buf_size, GFP_KERNEL);
+ 		if (!data)
+ 			return -ENOMEM;
+ 	}
+diff --git a/sound/usb/misc/ua101.c b/sound/usb/misc/ua101.c
+--- a/sound/usb/misc/ua101.c
++++ b/sound/usb/misc/ua101.c
+@@ -371,7 +371,7 @@ static void capture_urb_complete(struct urb *urb)
+ 	struct ua101_urb *ua_urb = urb->context;
+ 	struct ua101 *ua = ua_urb->ua;
+ 	struct ua101_stream *stream = &ua->capture;
+-	unsigned int frames, write_ptr;
++	unsigned int frames, max_frames, write_ptr;
+ 	bool do_period_elapsed;
+ 	int err;
+ 
+@@ -402,6 +402,21 @@ static void capture_urb_complete(struct urb *urb)
+ 				goto stream_stopped;
+ 			}
+ 
++			/*
++			 * The playback stream reuses this packet size, but its
++			 * URB buffers hold only playback.max_packet_bytes.  The
++			 * capture packet size comes from the device, so clamp it
++			 * to what fits into one playback packet.
++			 */
++			max_frames = ua->playback.max_packet_bytes /
++				     ua->playback.frame_bytes;
++			if (unlikely(frames > max_frames)) {
++				dev_warn_ratelimited(&ua->dev->dev,
++						     "capture packet of %u frames clamped\n",
++						     frames);
++				frames = max_frames;
++			}
++
+ 			/* append packet size to FIFO */
+ 			write_ptr = ua->rate_feedback_start;
+ 			add_with_wraparound(ua, &write_ptr, ua->rate_feedback_count);
+@@ -1031,12 +1046,17 @@ static int detect_usb_format(struct ua101 *ua)
+ 	ua->playback.usb_pipe = usb_sndisocpipe(ua->dev, usb_endpoint_num(epd));
+ 	ua->playback.max_packet_bytes = usb_endpoint_maxp(epd);
+ 
+-	if (ua->capture.max_packet_bytes / ua->capture.frame_bytes *
++	/*
++	 * capture_urb_complete() clamps the packet sizes passed to the playback
++	 * stream to playback.max_packet_bytes, so only the nominal rate must
++	 * fit here.  wMaxPacketSize of the capture endpoint may legitimately
++	 * be larger (e.g. UA-1000).
++	 */
++	if (DIV_ROUND_UP(ua->rate, ua->packets_per_second) *
+ 	    ua->playback.frame_bytes > ua->playback.max_packet_bytes) {
+ 		dev_err(&ua->dev->dev,
+-			"playback packet size %u too small for %u capture frames\n",
+-			ua->playback.max_packet_bytes,
+-			ua->capture.max_packet_bytes / ua->capture.frame_bytes);
++			"playback packet size %u too small for %u Hz\n",
++			ua->playback.max_packet_bytes, ua->rate);
+ 		return -ENXIO;
+ 	}
+ 	return 0;
+diff --git a/sound/usb/mixer.c b/sound/usb/mixer.c
+--- a/sound/usb/mixer.c
++++ b/sound/usb/mixer.c
+@@ -588,9 +588,9 @@ int snd_usb_set_cur_mix_value(struct usb_mixer_elem_info *cval, int channel,
+ 			     int index, int value)
+ {
+ 	int err;
+-	unsigned int read_only = (channel == 0) ?
++	bool read_only = (channel == 0) ?
+ 		cval->master_readonly :
+-		cval->ch_readonly & BIT(channel - 1);
++		!!(cval->ch_readonly & BIT_U64(channel - 1));
+ 
+ 	if (read_only) {
+ 		usb_audio_dbg(cval->head.mixer->chip,
+@@ -1416,7 +1416,7 @@ static int get_min_max_with_quirks(struct usb_mixer_elem_info *cval,
+ 		int minchn = 0;
+ 		if (cval->cmask) {
+ 			for (i = 0; i < MAX_CHANNELS; i++)
+-				if (cval->cmask & BIT(i)) {
++				if (cval->cmask & BIT_U64(i)) {
+ 					minchn = i + 1;
+ 					break;
+ 				}
+@@ -1496,7 +1496,7 @@ no_checks:
+ 	} else {
+ 		idx = 0;
+ 		for (i = 0; i < MAX_CHANNELS; i++) {
+-			if (cval->cmask & BIT(i)) {
++			if (cval->cmask & BIT_U64(i)) {
+ 				init_cur_mix_raw(cval, i + 1, idx);
+ 				idx++;
+ 			}
+@@ -1576,7 +1576,7 @@ static int mixer_ctl_feature_get(struct snd_kcontrol *kcontrol,
+ 	if (cval->cmask) {
+ 		cnt = 0;
+ 		for (c = 0; c < MAX_CHANNELS; c++) {
+-			if (!(cval->cmask & BIT(c)))
++			if (!(cval->cmask & BIT_U64(c)))
+ 				continue;
+ 			err = snd_usb_get_cur_mix_value(cval, c + 1, cnt, &val);
+ 			if (err < 0)
+@@ -1611,7 +1611,7 @@ static int mixer_ctl_feature_put(struct snd_kcontrol *kcontrol,
+ 	if (cval->cmask) {
+ 		cnt = 0;
+ 		for (c = 0; c < MAX_CHANNELS; c++) {
+-			if (!(cval->cmask & BIT(c)))
++			if (!(cval->cmask & BIT_U64(c)))
+ 				continue;
+ 			err = snd_usb_get_cur_mix_value(cval, c + 1, cnt, &oval);
+ 			if (err < 0)
+@@ -1895,7 +1895,7 @@ static void __build_feature_ctl(struct usb_mixer_interface *mixer,
+ 				u64 ctl_mask, int control,
+ 				struct usb_audio_term *iterm,
+ 				struct usb_audio_term *oterm,
+-				int unitid, int nameid, int readonly_mask)
++				int unitid, int nameid, u64 readonly_mask)
+ {
+ 	const struct usb_feature_control_info *ctl_info;
+ 	unsigned int len = 0;
+@@ -1934,11 +1934,11 @@ static void __build_feature_ctl(struct usb_mixer_interface *mixer,
+ 
+ 	if (ctl_mask == 0) {
+ 		cval->channels = 1;	/* master channel */
+-		cval->master_readonly = readonly_mask;
++		cval->master_readonly = !!readonly_mask;
+ 	} else {
+ 		int i, c = 0;
+ 		for (i = 0; i < MAX_CHANNELS; i++)
+-			if (ctl_mask & BIT(i))
++			if (ctl_mask & BIT_U64(i))
+ 				c++;
+ 		cval->channels = c;
+ 		cval->ch_readonly = readonly_mask;
+@@ -2057,7 +2057,7 @@ static void __build_feature_ctl(struct usb_mixer_interface *mixer,
+ static void build_feature_ctl(struct mixer_build *state, void *raw_desc,
+ 			      u64 ctl_mask, int control,
+ 			      struct usb_audio_term *iterm, int unitid,
+-			      int readonly_mask)
++			      u64 readonly_mask)
+ {
+ 	struct uac_feature_unit_descriptor *desc = raw_desc;
+ 	int nameid = uac_feature_unit_iFeature(desc);
+@@ -2292,7 +2292,7 @@ static int parse_audio_feature_unit(struct mixer_build *state, int unitid,
+ 				mask = snd_usb_combine_bytes(bmaControls +
+ 							     csize * (j+1), csize);
+ 				if (mask & BIT(i))
+-					ch_bits |= BIT(j);
++					ch_bits |= BIT_U64(j);
+ 			}
+ 			/* audio class v1 controls are never read-only */
+ 
+@@ -2310,7 +2310,7 @@ static int parse_audio_feature_unit(struct mixer_build *state, int unitid,
+ 	} else { /* UAC_VERSION_2/3 */
+ 		for (i = 0; i < ARRAY_SIZE(audio_feature_info); i++) {
+ 			u64 ch_bits = 0;
+-			unsigned int ch_read_only = 0;
++			u64 ch_read_only = 0;
+ 			int control = audio_feature_info[i].control;
+ 
+ 			for (j = 0; j < channels; j++) {
+@@ -2319,9 +2319,9 @@ static int parse_audio_feature_unit(struct mixer_build *state, int unitid,
+ 				mask = snd_usb_combine_bytes(bmaControls +
+ 							     csize * (j+1), csize);
+ 				if (uac_v2v3_control_is_readable(mask, control)) {
+-					ch_bits |= BIT(j);
++					ch_bits |= BIT_U64(j);
+ 					if (!uac_v2v3_control_is_writeable(mask, control))
+-						ch_read_only |= BIT(j);
++						ch_read_only |= BIT_U64(j);
+ 				}
+ 			}
+ 
+@@ -2417,7 +2417,7 @@ static void build_mixer_unit_ctl(struct mixer_build *state,
+ 		__u8 *c = uac_mixer_unit_bmControls(desc, state->mixer->protocol);
+ 
+ 		if (check_matrix_bitmap(c, in_ch, i, num_outs)) {
+-			cval->cmask |= BIT(i);
++			cval->cmask |= BIT_U64(i);
+ 			cval->channels++;
+ 		}
+ 	}
+@@ -4013,7 +4013,7 @@ static int restore_mixer_value(struct usb_mixer_elem_list *list)
+ 	if (cval->cmask) {
+ 		idx = 0;
+ 		for (c = 0; c < MAX_CHANNELS; c++) {
+-			if (!(cval->cmask & BIT(c)))
++			if (!(cval->cmask & BIT_U64(c)))
+ 				continue;
+ 			if (test_bit(c + 1, cval->cached)) {
+ 				err = snd_usb_set_cur_mix_value(cval, c + 1, idx,
+diff --git a/sound/usb/mixer.h b/sound/usb/mixer.h
+--- a/sound/usb/mixer.h
++++ b/sound/usb/mixer.h
+@@ -86,8 +86,8 @@ struct usb_mixer_elem_info {
+ 	unsigned int control;	/* CS or ICN (high byte) */
+ 	u64 cmask; /* channel mask bitmap: 0 = master */
+ 	unsigned int idx_off; /* Control index offset */
+-	unsigned int ch_readonly;
+-	unsigned int master_readonly;
++	u64 ch_readonly;
++	bool master_readonly;
+ 	int channels;
+ 	int val_type;
+ 	int min, max, res;
+diff --git a/sound/usb/mixer_scarlett.c b/sound/usb/mixer_scarlett.c
+--- a/sound/usb/mixer_scarlett.c
++++ b/sound/usb/mixer_scarlett.c
+@@ -999,7 +999,11 @@ static const struct scarlett_device_info s6i6_info = {
+ 	}
+ };
+ 
+-/*  untested...  */
++/*
++ * Router source numbering, measured on hardware: PCM 1-12 = 0-11,
++ * Analog 1-4 = 12-15, 16-17 carry no signal (shown as "Analog 5/6"),
++ * S/PDIF 1-2 = 18-19, Mix A-F = 20-25.
++ */
+ static const struct scarlett_device_info s8i6_info = {
+ 	.matrix_in = 18,
+ 	.matrix_out = 6,
+@@ -1009,15 +1013,15 @@ static const struct scarlett_device_info s8i6_info = {
+ 
+ 	.opt_master = {
+ 		.start = -1,
+-		.len = 25,
+-		.offsets = {0, 12, 16, 18, 18},
++		.len = 27,
++		.offsets = {0, 12, 18, 20, 20},
+ 		.names = NULL
+ 	},
+ 
+ 	.opt_matrix = {
+ 		.start = -1,
+-		.len = 19,
+-		.offsets = {0, 12, 16, 18, 18},
++		.len = 21,
++		.offsets = {0, 12, 18, 20, 20},
+ 		.names = NULL
+ 	},
+ 
+@@ -1034,7 +1038,7 @@ static const struct scarlett_device_info s8i6_info = {
+ 
+ 	.matrix_mux_init = {
+ 		12, 13, 14, 15,                 /* Analog -> 1..4 */
+-		16, 17,                          /* SPDIF -> 5,6 */
++		18, 19,                          /* SPDIF -> 5,6 */
+ 		0, 1, 2, 3, 4, 5, 6, 7,     /* PCM[1..12] -> 7..18 */
+ 		8, 9, 10, 11
+ 	}
+diff --git a/sound/usb/quirks.c b/sound/usb/quirks.c
+--- a/sound/usb/quirks.c
++++ b/sound/usb/quirks.c
+@@ -2848,6 +2848,8 @@ static const struct usb_audio_quirk_flags_table quirk_flags_table[] = {
+ 		   QUIRK_FLAG_ITF_USB_DSD_DAC | QUIRK_FLAG_CTL_MSG_DELAY),
+ 	DEVICE_FLG(0x32bb, 0x0004, /* HiBy FC4 */
+ 		   QUIRK_FLAG_DSD_RAW),
++	DEVICE_FLG(0x32e6, 0x9221, /* WebCamera */
++		   QUIRK_FLAG_MIC_RES_384),
+ 	DEVICE_FLG(0x3302, 0x17c2, /* TTGK Technology USB-C Audio */
+ 		   QUIRK_FLAG_FORCE_IFACE_RESET | QUIRK_FLAG_IFACE_DELAY),
+ 	DEVICE_FLG(0x3302, 0x39c3, /* NiceHCK Octave */
+@@ -2856,6 +2858,8 @@ static const struct usb_audio_quirk_flags_table quirk_flags_table[] = {
+ 		   QUIRK_FLAG_MIXER_PLAYBACK_MIN_MUTE),
+ 	DEVICE_FLG(0x3443, 0x930d, /* NexiGo N930W 60fps Webcam */
+ 		   QUIRK_FLAG_GET_SAMPLE_RATE | QUIRK_FLAG_MIC_RES_16),
++	DEVICE_FLG(0x3443, 0xe972, /* NexiGo HelloCam Lite */
++		   QUIRK_FLAG_GET_SAMPLE_RATE | QUIRK_FLAG_MIC_RES_16),
+ 	DEVICE_FLG(0x35d8, 0x011d, /* MOONDROP DAWN PRO2 */
+ 		   QUIRK_FLAG_DSD_RAW),
+ 	DEVICE_FLG(0x36f9, 0xc009, /* XIBERIA K03S */
+diff --git a/sound/usb/usx2y/us144mkii_midi.c b/sound/usb/usx2y/us144mkii_midi.c
+--- a/sound/usb/usx2y/us144mkii_midi.c
++++ b/sound/usb/usx2y/us144mkii_midi.c
+@@ -252,7 +252,7 @@ static void tascam_midi_out_work_handler(struct work_struct *work)
+ 			bytes_to_send = snd_rawmidi_transmit(substream, buf, 8);
+ 
+ 			if (bytes_to_send <= 0)
+-				break; /* No more data */
++				return; /* No more data */
+ 
+ 			if (bytes_to_send < 9)
+ 				memset(buf + bytes_to_send, 0xfd,

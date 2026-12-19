@@ -1,0 +1,1562 @@
+diff --git a/drivers/char/mem.c b/drivers/char/mem.c
+--- a/drivers/char/mem.c
++++ b/drivers/char/mem.c
+@@ -270,7 +270,7 @@ static pgprot_t phys_mem_access_prot(struct file *file, unsigned long pfn,
+ 				     unsigned long size, pgprot_t vma_prot)
+ {
+ #ifdef pgprot_noncached
+-	phys_addr_t offset = pfn << PAGE_SHIFT;
++	phys_addr_t offset = PFN_PHYS(pfn);
+ 
+ 	if (uncached_access(file, offset))
+ 		return pgprot_noncached(vma_prot);
+diff --git a/fs/hugetlbfs/inode.c b/fs/hugetlbfs/inode.c
+--- a/fs/hugetlbfs/inode.c
++++ b/fs/hugetlbfs/inode.c
+@@ -401,6 +401,16 @@ retry:
+ 		if (!hugetlb_vma_maps_pfn(vma, v_start, pfn))
+ 			continue;
+ 
++		/*
++		 * We only need additional VMA locking here for PMD table
++		 * sharing, which synchronizes on the shareable lock.
++		 */
++		if (!__vma_shareable_lock(vma)) {
++			unmap_hugepage_range(vma, v_start, v_end, NULL,
++					     ZAP_FLAG_DROP_MARKER);
++			continue;
++		}
++
+ 		if (!hugetlb_vma_trylock_write(vma)) {
+ 			vma_lock = vma->vm_private_data;
+ 			/*
+@@ -722,11 +732,13 @@ static long hugetlbfs_fallocate(struct file *file, int mode, loff_t offset,
+ 
+ 	/*
+ 	 * Default preallocate case.
+-	 * For this range, start is rounded down and end is rounded up
+-	 * as well as being converted to page offsets.
++	 * vfs_fallocate() guarantees that offset + len is positive and does
++	 * not overflow. Avoid overflows when calculating the end huge page
++	 * index: set it to one past the index of the huge page containing the
++	 * last byte.
+ 	 */
+ 	start = offset >> hpage_shift;
+-	end = (offset + len + hpage_size - 1) >> hpage_shift;
++	end = ((offset + len - 1) >> hpage_shift) + 1;
+ 
+ 	inode_lock(inode);
+ 
+diff --git a/include/asm-generic/tlb.h b/include/asm-generic/tlb.h
+--- a/include/asm-generic/tlb.h
++++ b/include/asm-generic/tlb.h
+@@ -295,26 +295,18 @@ extern bool __tlb_remove_page_size(struct mmu_gather *tlb, struct page *page, in
+ bool __tlb_remove_folio_pages(struct mmu_gather *tlb, struct page *page,
+ 		unsigned int nr_pages, bool delay_rmap);
+ 
+-#ifdef CONFIG_SMP
+-/*
+- * This both sets 'delayed_rmap', and returns true. It would be an inline
+- * function, except we define it before the 'struct mmu_gather'.
+- */
+-#define tlb_delay_rmap(tlb) (((tlb)->delayed_rmap = 1), true)
++#define tlb_can_delay_rmap() (true)
+ extern void tlb_flush_rmaps(struct mmu_gather *tlb, struct vm_area_struct *vma);
+-#endif
+ 
+ #endif
+ 
+ /*
+  * We have a no-op version of the rmap removal that doesn't
+  * delay anything. That is used on S390, which flushes remote
+- * TLBs synchronously, and on UP, which doesn't have any
+- * remote TLBs to flush and is not preemptible due to this
+- * all happening under the page table lock.
++ * TLBs synchronously.
+  */
+-#ifndef tlb_delay_rmap
+-#define tlb_delay_rmap(tlb) (false)
++#ifndef tlb_can_delay_rmap
++#define tlb_can_delay_rmap() (false)
+ static inline void tlb_flush_rmaps(struct mmu_gather *tlb, struct vm_area_struct *vma) { }
+ #endif
+ 
+diff --git a/include/linux/migrate.h b/include/linux/migrate.h
+--- a/include/linux/migrate.h
++++ b/include/linux/migrate.h
+@@ -136,6 +136,7 @@ static inline int migrate_misplaced_folio(struct folio *folio, int node)
+ #define MIGRATE_PFN_MIGRATE	(1UL << 1)
+ #define MIGRATE_PFN_WRITE	(1UL << 3)
+ #define MIGRATE_PFN_COMPOUND	(1UL << 4)
++#define MIGRATE_PFN_ANON_RMAP	(1UL << 5)	/* mm internal */
+ #define MIGRATE_PFN_SHIFT	6
+ 
+ static inline struct page *migrate_pfn_to_page(unsigned long mpfn)
+diff --git a/kernel/fork.c b/kernel/fork.c
+--- a/kernel/fork.c
++++ b/kernel/fork.c
+@@ -750,22 +750,6 @@ void __mmdrop(struct mm_struct *mm)
+ }
+ EXPORT_SYMBOL_GPL(__mmdrop);
+ 
+-static void mmdrop_async_fn(struct work_struct *work)
+-{
+-	struct mm_struct *mm;
+-
+-	mm = container_of(work, struct mm_struct, async_put_work);
+-	__mmdrop(mm);
+-}
+-
+-static void mmdrop_async(struct mm_struct *mm)
+-{
+-	if (unlikely(atomic_dec_and_test(&mm->mm_count))) {
+-		INIT_WORK(&mm->async_put_work, mmdrop_async_fn);
+-		schedule_work(&mm->async_put_work);
+-	}
+-}
+-
+ static inline void free_signal_struct(struct signal_struct *sig)
+ {
+ 	taskstats_tgid_free(sig);
+@@ -2644,8 +2628,14 @@ bad_fork_cleanup_namespaces:
+ bad_fork_cleanup_mm:
+ 	sched_cache_fork_cleanup(p);
+ 	if (p->mm) {
+-		mm_clear_owner(p->mm, p);
+-		mmput(p->mm);
++		struct mm_struct *mm = p->mm;
++
++		/* Perf events and BPF programs can still reach p. */
++		task_lock(p);
++		p->mm = NULL;
++		task_unlock(p);
++		mm_clear_owner(mm, p);
++		mmput(mm);
+ 	}
+ bad_fork_cleanup_signal:
+ 	if (!(clone_flags & CLONE_THREAD))
+@@ -2679,6 +2669,11 @@ bad_fork_cleanup_count:
+ 	exit_cred_namespaces(p);
+ 	exit_creds(p);
+ bad_fork_free:
++	/*
++	 * If set, p->mm points at the parent's mm without a reference. Nobody
++	 * can access it concurrently anymore, but prevent later access.
++	 */
++	p->mm = NULL;
+ 	WRITE_ONCE(p->__state, TASK_DEAD);
+ 	exit_task_stack_account(p);
+ 	put_task_stack(p);
+diff --git a/mm/damon/core.c b/mm/damon/core.c
+--- a/mm/damon/core.c
++++ b/mm/damon/core.c
+@@ -3317,9 +3317,13 @@ static void kdamond_apply_schemes(struct damon_ctx *c)
+ 	struct damon_target *t;
+ 	struct damos *s;
+ 	bool has_schemes_to_apply = false;
++	bool has_activated_schemes = false;
+ 	unsigned long max_region_sz;
+ 
+ 	damon_for_each_scheme(s, c) {
++		if (s->wmarks.activated)
++			has_activated_schemes = true;
++
+ 		if (time_before(c->passed_sample_intervals, s->next_apply_sis))
+ 			continue;
+ 
+@@ -3331,8 +3335,12 @@ static void kdamond_apply_schemes(struct damon_ctx *c)
+ 		damos_adjust_quota(c, s);
+ 	}
+ 
+-	if (!has_schemes_to_apply)
++	if (!has_schemes_to_apply) {
++		/* The walk cannot be completed while no scheme is activated */
++		if (!has_activated_schemes)
++			damos_walk_cancel(c);
+ 		return;
++	}
+ 
+ 	max_region_sz = damon_region_sz_limit(c);
+ 	mutex_lock(&c->walk_control_lock);
+diff --git a/mm/filemap.c b/mm/filemap.c
+--- a/mm/filemap.c
++++ b/mm/filemap.c
+@@ -4386,6 +4386,16 @@ retry:
+ 			break;
+ 		}
+ 
++		/*
++		 * Some filesystems can extend i_size even when nothing was copied.
++		 * Prefault writes beyond EOF to catch unreadable source buffers.
++		 */
++		if (unlikely(pos > i_size_read(mapping->host)) &&
++		    fault_in_iov_iter_readable(i, bytes) == bytes) {
++			status = -EFAULT;
++			break;
++		}
++
+ 		status = a_ops->write_begin(iocb, mapping, pos, bytes,
+ 						&folio, &fsdata);
+ 		if (unlikely(status < 0))
+@@ -4761,7 +4771,8 @@ static inline bool can_do_cachestat(struct file *f)
+  * The `flags` argument is unused for now, but is included for future
+  * extensibility. User should pass 0 (i.e no flag specified).
+  *
+- * Currently, hugetlbfs is not supported.
++ * Currently, hugetlbfs is not supported.  DAX mappings have no page
++ * cache, so cachestat() always reports all zeros for them.
+  *
+  * Because the status of a page can change after cachestat() checks it
+  * but before it returns to the application, the returned values may
+@@ -4806,7 +4817,10 @@ SYSCALL_DEFINE4(cachestat, unsigned int, fd,
+ 		csr.len == 0 ? ULONG_MAX : (csr.off + csr.len - 1) >> PAGE_SHIFT;
+ 	memset(&cs, 0, sizeof(struct cachestat));
+ 	mapping = fd_file(f)->f_mapping;
+-	filemap_cachestat(mapping, first_index, last_index, &cs);
++
++	/* DAX mappings have no page cache; report all zeros. */
++	if (!dax_mapping(mapping))
++		filemap_cachestat(mapping, first_index, last_index, &cs);
+ 
+ 	if (copy_to_user(cstat, &cs, sizeof(struct cachestat)))
+ 		return -EFAULT;
+diff --git a/mm/folio.c b/mm/folio.c
+--- a/mm/folio.c
++++ b/mm/folio.c
+@@ -620,12 +620,10 @@ static void lru_lazyfree(struct lruvec *lruvec, struct folio *folio)
+ 	    folio_test_swapcache(folio) || folio_test_unevictable(folio))
+ 		return;
+ 
++	lru_gen_clear_refs(folio);
+ 	lruvec_del_folio(lruvec, folio);
+ 	folio_clear_active(folio);
+-	if (lru_gen_enabled())
+-		lru_gen_clear_refs(folio);
+-	else
+-		folio_clear_referenced(folio);
++	folio_clear_referenced(folio);
+ 	/*
+ 	 * Lazyfree folios are clean anonymous folios.  They have
+ 	 * the swapbacked flag cleared, to distinguish them from normal
+diff --git a/mm/huge_memory.c b/mm/huge_memory.c
+--- a/mm/huge_memory.c
++++ b/mm/huge_memory.c
+@@ -2422,6 +2422,7 @@ out_map:
+ 	return 0;
+ }
+ 
++#ifdef CONFIG_ADVISE_SYSCALLS
+ /*
+  * Return true if we do MADV_FREE successfully on entire pmd page.
+  * Otherwise, return false.
+@@ -2456,21 +2457,13 @@ bool madvise_free_huge_pmd(struct mmu_gather *tlb, struct vm_area_struct *vma,
+ 	if (folio_is_zone_device(folio))
+ 		goto out;
+ 
+-	/*
+-	 * If other processes are mapping this folio, we couldn't discard
+-	 * the folio unless they all do MADV_FREE so let's skip the folio.
+-	 */
+-	if (folio_maybe_mapped_shared(folio))
+-		goto out;
+-
+-	if (!folio_trylock(folio))
+-		goto out;
+-
+ 	/*
+ 	 * If user want to discard part-pages of THP, split it so MADV_FREE
+ 	 * will deactivate only them.
+ 	 */
+ 	if (next - addr != HPAGE_PMD_SIZE) {
++		if (folio_maybe_mapped_shared(folio) || !folio_trylock(folio))
++			goto out;
+ 		folio_get(folio);
+ 		spin_unlock(ptl);
+ 		split_folio(folio);
+@@ -2479,9 +2472,8 @@ bool madvise_free_huge_pmd(struct mmu_gather *tlb, struct vm_area_struct *vma,
+ 		goto out_unlocked;
+ 	}
+ 
+-	if (folio_test_dirty(folio))
+-		folio_clear_dirty(folio);
+-	folio_unlock(folio);
++	if (!madvise_free_try_prepare_folio(folio, 1))
++		goto out;
+ 
+ 	if (pmd_young(orig_pmd) || pmd_dirty(orig_pmd)) {
+ 		pmdp_invalidate(vma, addr, pmd);
+@@ -2499,6 +2491,7 @@ out:
+ out_unlocked:
+ 	return ret;
+ }
++#endif /* CONFIG_ADVISE_SYSCALLS */
+ 
+ static inline void zap_deposited_table(struct mm_struct *mm, pmd_t *pmd)
+ {
+@@ -2509,10 +2502,12 @@ static inline void zap_deposited_table(struct mm_struct *mm, pmd_t *pmd)
+ 	mm_dec_nr_ptes(mm);
+ }
+ 
+-static void zap_huge_pmd_folio(struct mm_struct *mm, struct vm_area_struct *vma,
+-		pmd_t pmdval, struct folio *folio, bool is_present)
++static void zap_huge_pmd_folio(struct mmu_gather *tlb, struct vm_area_struct *vma,
++		pmd_t pmdval, struct folio *folio, bool is_present, bool *force_flush)
+ {
+ 	const bool is_device_private = pmd_is_device_private_entry(pmdval);
++	struct mm_struct *mm = tlb->mm;
++	bool delay_rmap = false;
+ 
+ 	if (folio_test_anon(folio)) {
+ 		add_mm_counter(mm, MM_ANONPAGES, -HPAGE_PMD_NR);
+@@ -2520,23 +2515,42 @@ static void zap_huge_pmd_folio(struct mm_struct *mm, struct vm_area_struct *vma,
+ 		add_mm_counter(mm, mm_counter_file(folio),
+ 			       -HPAGE_PMD_NR);
+ 
+-		if (is_present && pmd_dirty(pmdval))
++		if (is_present && pmd_dirty(pmdval)) {
+ 			folio_mark_dirty(folio);
++			/*
++			 * Remove rmap after the TLB flush if stale TLB entries
++			 * could still be used to write to a mapping that
++			 * supports writeback.
++			 */
++			if (!tlb->fullmm && vma->vm_file &&
++			    mapping_can_writeback(vma->vm_file->f_mapping))
++				delay_rmap = tlb_can_delay_rmap();
++		}
+ 		if (is_present && pmd_young(pmdval) &&
+ 		    likely(vma_has_recency(vma)))
+ 			folio_mark_accessed(folio);
+ 	}
+ 
++	if (!is_present && !is_device_private)
++		return;
++
+ 	/*
+ 	 * Present and device private folios are rmappable. Remove the
+ 	 * rmap after transferring young+dirty to the folio.
+ 	 */
+-	if (is_present || is_device_private)
++	if (!delay_rmap)
+ 		folio_remove_rmap_pmd(folio, &folio->page, vma);
+ 
+-	/* Device private folios are pinned. */
++	/* Device private folios are pinned and don't need a TLB flush. */
+ 	if (is_device_private)
+ 		folio_put(folio);
++	else if (__tlb_remove_page_size(tlb, &folio->page, HPAGE_PMD_SIZE))
++		*force_flush = true;
++
++	if (delay_rmap) {
++		tlb_flush_mmu_tlbonly(tlb);
++		folio_remove_rmap_pmd(folio, &folio->page, vma);
++	}
+ }
+ 
+ static struct folio *normal_or_softleaf_folio_pmd(struct vm_area_struct *vma,
+@@ -2586,6 +2600,7 @@ bool zap_huge_pmd(struct mmu_gather *tlb, struct vm_area_struct *vma,
+ 	struct mm_struct *mm = tlb->mm;
+ 	struct folio *folio = NULL;
+ 	bool is_present = false;
++	bool force_flush = false;
+ 	bool has_deposit;
+ 	spinlock_t *ptl;
+ 	pmd_t orig_pmd;
+@@ -2610,13 +2625,14 @@ bool zap_huge_pmd(struct mmu_gather *tlb, struct vm_area_struct *vma,
+ 	folio = normal_or_softleaf_folio_pmd(vma, addr, orig_pmd, is_present);
+ 	has_deposit = has_deposited_pgtable(vma, orig_pmd, folio);
+ 	if (folio)
+-		zap_huge_pmd_folio(mm, vma, orig_pmd, folio, is_present);
++		zap_huge_pmd_folio(tlb, vma, orig_pmd, folio, is_present,
++				   &force_flush);
+ 	if (has_deposit)
+ 		zap_deposited_table(mm, pmd);
+ 
+ 	spin_unlock(ptl);
+-	if (is_present && folio)
+-		tlb_remove_page_size(tlb, &folio->page, HPAGE_PMD_SIZE);
++	if (force_flush)
++		tlb_flush_mmu(tlb);
+ 	return true;
+ }
+ 
+@@ -4264,11 +4280,20 @@ static int __folio_split(struct folio *folio, unsigned int new_order,
+ 	int nr_shmem_dropped = 0;
+ 	enum ttu_flags ttu_flags = 0;
+ 	pgoff_t end = 0;
++	unsigned int nofs_flags;
+ 	int ret;
+ 
+ 	VM_WARN_ON_ONCE_FOLIO(!folio_test_locked(folio), folio);
+ 	VM_WARN_ON_ONCE_FOLIO(!folio_test_large(folio), folio);
+ 
++	/*
++	 * We might allocate memory while holding the folio lock. Direct
++	 * reclaim or compaction could try evicting the inode, isolating and
++	 * locking our folio, or wait for writeback on cgroup v1, to then
++	 * deadlock on folio locks.
++	 */
++	nofs_flags = memalloc_nofs_save();
++
+ 	if (folio != page_folio(split_at) || folio != page_folio(lock_at)) {
+ 		ret = -EINVAL;
+ 		goto out_no_memcg;
+@@ -4442,6 +4467,7 @@ out_no_memcg:
+ 	if (is_pmd_order(old_order))
+ 		count_vm_event(!ret ? THP_SPLIT_PAGE : THP_SPLIT_PAGE_FAILED);
+ 	count_mthp_stat(old_order, !ret ? MTHP_STAT_SPLIT : MTHP_STAT_SPLIT_FAILED);
++	memalloc_nofs_restore(nofs_flags);
+ 	return ret;
+ }
+ 
+diff --git a/mm/hugetlb.c b/mm/hugetlb.c
+--- a/mm/hugetlb.c
++++ b/mm/hugetlb.c
+@@ -2976,8 +2976,9 @@ typedef enum {
+  * allocation).  New call sites should (probably) never set it to true!!
+  * When it's set, the allocation will bypass all vma level reservations.
+  */
+-struct folio *alloc_hugetlb_folio(struct vm_area_struct *vma,
+-				    unsigned long addr, bool cow_from_owner)
++static struct folio *__alloc_hugetlb_folio(struct vm_area_struct *vma,
++		unsigned long addr, bool cow_from_owner,
++		struct mm_struct *memcg_mm)
+ {
+ 	struct hugepage_subpool *spool = subpool_vma(vma);
+ 	struct hstate *h = hstate_vma(vma);
+@@ -3060,7 +3061,7 @@ struct folio *alloc_hugetlb_folio(struct vm_area_struct *vma,
+ 		.nodemask = nodemask,
+ 	};
+ 
+-	folio = hugetlb_alloc_folio(h, &mpoli, vma->vm_mm, alloc_flags);
++	folio = hugetlb_alloc_folio(h, &mpoli, memcg_mm, alloc_flags);
+ 
+ 	mpol_cond_put(mpol);
+ 
+@@ -3114,6 +3115,23 @@ out_end_reservation:
+ 	return ERR_PTR(ret);
+ }
+ 
++struct folio *alloc_hugetlb_folio(struct vm_area_struct *vma,
++		unsigned long addr, bool cow_from_owner)
++{
++	return __alloc_hugetlb_folio(vma, addr, cow_from_owner, vma->vm_mm);
++}
++
++/*
++ * Allocate a folio for a copy in the child VMA during fork(), charged to the
++ * parent's mm: the child is not in its memory cgroup yet.
++ */
++static struct folio *alloc_hugetlb_folio_for_fork(struct vm_area_struct *dst_vma,
++		unsigned long addr, struct mm_struct *src_mm)
++{
++	return __alloc_hugetlb_folio(dst_vma, addr, /* cow_from_owner = */ false,
++				     src_mm);
++}
++
+ static __init void *alloc_bootmem(struct hstate *h, int nid, bool node_exact)
+ {
+ 	if (hugetlb_early_cma(h))
+@@ -5043,7 +5061,7 @@ again:
+ 				spin_unlock(src_ptl);
+ 				spin_unlock(dst_ptl);
+ 				/* Do not use reserve as it's private owned */
+-				new_folio = alloc_hugetlb_folio(dst_vma, addr, false);
++				new_folio = alloc_hugetlb_folio_for_fork(dst_vma, addr, src);
+ 				if (IS_ERR(new_folio)) {
+ 					folio_put(pte_folio);
+ 					ret = PTR_ERR(new_folio);
+@@ -5166,6 +5184,7 @@ unsigned long move_hugetlb_page_tables(struct vm_area_struct *vma,
+ {
+ 	struct hstate *h = hstate_vma(vma);
+ 	struct address_space *mapping = vma->vm_file->f_mapping;
++	struct anon_vma *anon_vma = vma->anon_vma;
+ 	unsigned long sz = huge_page_size(h);
+ 	struct mm_struct *mm = vma->vm_mm;
+ 	unsigned long old_end = old_addr + len;
+@@ -5189,6 +5208,8 @@ unsigned long move_hugetlb_page_tables(struct vm_area_struct *vma,
+ 	/* Prevent race with file truncation */
+ 	hugetlb_vma_lock_write(vma);
+ 	i_mmap_lock_write(mapping);
++	if (anon_vma)
++		anon_vma_lock_write(anon_vma);
+ 	for (; old_addr < old_end; old_addr += sz, new_addr += sz) {
+ 		const unsigned long offset_to_last_entry =
+ 			(old_addr | last_addr_mask) - old_addr;
+@@ -5228,7 +5249,20 @@ unsigned long move_hugetlb_page_tables(struct vm_area_struct *vma,
+ 			continue;
+ 		}
+ 
+-		dst_pte = huge_pte_alloc(mm, new_vma, new_addr, sz);
++		dst_pte = hugetlb_walk(new_vma, new_addr, sz);
++		if (!dst_pte) {
++			/*
++			 * We can allocate memory under anon_vma lock with hugetlb,
++			 * but lockdep does not know about that. So for now we simply
++			 * flush the TLB and temporarily drop the lock.
++			 */
++			tlb_flush_mmu_tlbonly(&tlb);
++			if (anon_vma)
++				anon_vma_unlock_write(anon_vma);
++			dst_pte = huge_pte_alloc(mm, new_vma, new_addr, sz);
++			if (anon_vma)
++				anon_vma_lock_write(anon_vma);
++		}
+ 		if (!dst_pte)
+ 			break;
+ 
+@@ -5236,7 +5270,10 @@ unsigned long move_hugetlb_page_tables(struct vm_area_struct *vma,
+ 		tlb_remove_huge_tlb_entry(h, &tlb, src_pte, old_addr);
+ 	}
+ 
++	/* Flush pending moves before allowing migration to walk the entries. */
+ 	tlb_flush_mmu_tlbonly(&tlb);
++	if (anon_vma)
++		anon_vma_unlock_write(anon_vma);
+ 	huge_pmd_unshare_flush(&tlb, vma);
+ 
+ 	mmu_notifier_invalidate_range_end(&range);
+diff --git a/mm/internal.h b/mm/internal.h
+--- a/mm/internal.h
++++ b/mm/internal.h
+@@ -64,6 +64,7 @@ void lru_add_drain_cpu(int cpu);
+ void lru_add_drain_cpu_zone(struct zone *zone);
+ void folio_deactivate(struct folio *folio);
+ void folio_mark_lazyfree(struct folio *folio);
++bool madvise_free_try_prepare_folio(struct folio *folio, int nr_mappings);
+ 
+ /* mm/vmscan.c */
+ unsigned long zone_reclaimable_pages(struct zone *zone);
+@@ -1686,4 +1687,7 @@ static inline bool can_spin_trylock(void)
+ 	return true;
+ }
+ 
++/* mmap_lock.c */
++void mmdrop_async(struct mm_struct *mm);
++
+ #endif	/* __MM_INTERNAL_H */
+diff --git a/mm/list_lru.c b/mm/list_lru.c
+--- a/mm/list_lru.c
++++ b/mm/list_lru.c
+@@ -659,9 +659,16 @@ int folio_memcg_list_lru_alloc(struct folio *folio, struct list_lru *lru,
+ 	if (likely(res))
+ 		return 0;
+ 
+-	/* Allocation may block, pin the memcg */
++	/*
++	 * Allocation may block, so pin the memcg. If the folio's cgroup
++	 * was removed after the check above, the folio has moved up to a
++	 * parent memcg. That memcg may already have its lists, or may be
++	 * the root, which uses the global lists and has no parent. So
++	 * check again before allocating.
++	 */
+ 	memcg = get_mem_cgroup_from_folio(folio);
+-	res = __memcg_list_lru_alloc(memcg, lru, gfp);
++	if (!memcg_list_lru_allocated(memcg, lru))
++		res = __memcg_list_lru_alloc(memcg, lru, gfp);
+ 	mem_cgroup_put(memcg);
+ 	return res;
+ }
+diff --git a/mm/madvise.c b/mm/madvise.c
+--- a/mm/madvise.c
++++ b/mm/madvise.c
+@@ -660,6 +660,38 @@ static long madvise_pageout(struct madvise_behavior *madv_behavior)
+ 	return 0;
+ }
+ 
++bool madvise_free_try_prepare_folio(struct folio *folio, int nr_mappings)
++{
++	if (!folio_test_swapcache(folio) && !folio_test_dirty(folio))
++		return true;
++
++	if (folio_mapcount(folio) != nr_mappings || !folio_trylock(folio))
++		return false;
++
++	/*
++	 * KSM folios can gain new mappings at any time, so we must
++	 * not clear their dirty flag.
++	 */
++	if (folio_test_ksm(folio))
++		goto unlock;
++
++	/*
++	 * Check under the folio lock that the folio is exclusive: we own all
++	 * mappings, and there are no references from swap entries.
++	 */
++	if (folio_mapcount(folio) != nr_mappings)
++		goto unlock;
++	if (folio_test_swapcache(folio) && !folio_free_swap(folio))
++		goto unlock;
++
++	folio_clear_dirty(folio);
++	folio_unlock(folio);
++	return true;
++unlock:
++	folio_unlock(folio);
++	return false;
++}
++
+ static int madvise_free_pte_range(pmd_t *pmd, unsigned long addr,
+ 				unsigned long end, struct mm_walk *walk)
+ 
+@@ -752,37 +784,8 @@ static int madvise_free_pte_range(pmd_t *pmd, unsigned long addr,
+ 			}
+ 		}
+ 
+-		if (folio_test_swapcache(folio) || folio_test_dirty(folio)) {
+-			if (!folio_trylock(folio))
+-				continue;
+-			/*
+-			 * KSM folios can gain new mappings at any time, so we must
+-			 * not clear their dirty flag.
+-			 */
+-			if (folio_test_ksm(folio)) {
+-				folio_unlock(folio);
+-				continue;
+-			}
+-
+-			/*
+-			 * If we have a large folio at this point, we know it is
+-			 * fully mapped so if its mapcount is the same as its
+-			 * number of pages, it must be exclusive.
+-			 */
+-			if (folio_mapcount(folio) != folio_nr_pages(folio)) {
+-				folio_unlock(folio);
+-				continue;
+-			}
+-
+-			if (folio_test_swapcache(folio) &&
+-			    !folio_free_swap(folio)) {
+-				folio_unlock(folio);
+-				continue;
+-			}
+-
+-			folio_clear_dirty(folio);
+-			folio_unlock(folio);
+-		}
++		if (!madvise_free_try_prepare_folio(folio, folio_nr_pages(folio)))
++			continue;
+ 
+ 		if (pte_young(ptent) || pte_dirty(ptent)) {
+ 			clear_young_dirty_ptes(vma, addr, pte, nr, cydp_flags);
+diff --git a/mm/memcontrol.c b/mm/memcontrol.c
+--- a/mm/memcontrol.c
++++ b/mm/memcontrol.c
+@@ -3499,6 +3499,8 @@ static void __refill_obj_stock(struct obj_cgroup *objcg,
+ 	int i, slot = -1, empty_slot = -1;
+ 
+ 	if (!stock) {
++		nr_bytes += atomic_read(&objcg->nr_charged_bytes)
++			? atomic_xchg(&objcg->nr_charged_bytes, 0) : 0;
+ 		nr_pages = nr_bytes >> PAGE_SHIFT;
+ 		nr_bytes = nr_bytes & (PAGE_SIZE - 1);
+ 		atomic_add(nr_bytes, &objcg->nr_charged_bytes);
+diff --git a/mm/memory.c b/mm/memory.c
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -1794,7 +1794,7 @@ static __always_inline void zap_present_folio_ptes(struct mmu_gather *tlb,
+ 		ptent = get_and_clear_full_ptes(mm, addr, pte, nr, tlb->fullmm);
+ 		if (pte_dirty(ptent)) {
+ 			folio_mark_dirty(folio);
+-			if (tlb_delay_rmap(tlb)) {
++			if (tlb_can_delay_rmap()) {
+ 				delay_rmap = true;
+ 				*force_flush = true;
+ 			}
+@@ -4086,8 +4086,11 @@ static vm_fault_t wp_page_copy(struct vm_fault *vmf)
+ 		entry = folio_mk_pte(new_folio, vma->vm_page_prot);
+ 		entry = pte_sw_mkyoung(entry);
+ 		if (unlikely(unshare)) {
++			entry = pte_mkdirty(entry);
+ 			if (pte_soft_dirty(vmf->orig_pte))
+ 				entry = pte_mksoft_dirty(entry);
++			else
++				entry = pte_clear_soft_dirty(entry);
+ 			if (pte_uffd(vmf->orig_pte)) {
+ 				entry = pte_mkuffd(entry);
+ 				if (userfaultfd_rwp(vma))
+@@ -5153,18 +5156,13 @@ check_folio:
+ 	 * If a large folio already belongs to anon mapping, then we
+ 	 * can just go on and map it partially.
+ 	 * If not, with the large swapin check above failing, the page table
+-	 * have changed, so sub pages might got charged to the wrong cgroup,
+-	 * or even should be shmem. So we have to free it and fallback.
++	 * have changed, so some folio pages might be charged to the wrong
++	 * cgroup, or even should be shmem. So we have to free it and fallback.
+ 	 * Nothing should have touched it, both anon and shmem checks if a
+ 	 * large folio is fully appliable before use.
+-	 *
+-	 * This will be removed once we unify folio allocation in the swap cache
+-	 * layer, where allocation of a folio stabilizes the swap entries.
+ 	 */
+-	if (!folio_test_anon(folio) && folio_test_large(folio) &&
+-	    nr_pages != folio_nr_pages(folio)) {
+-		if (!WARN_ON_ONCE(folio_test_dirty(folio)))
+-			swap_cache_del_folio(folio);
++	if (!swap_cache_folio_mappable(folio, nr_pages)) {
++		swap_cache_del_folio(folio);
+ 		goto out_nomap;
+ 	}
+ 
+@@ -5456,8 +5454,7 @@ void map_anon_folio_pte_nopf(struct folio *folio, pte_t *pte,
+ 
+ 	entry = pte_sw_mkyoung(entry);
+ 
+-	if (vma->vm_flags & VM_WRITE)
+-		entry = pte_mkwrite(pte_mkdirty(entry), vma);
++	entry = maybe_mkwrite(pte_mkdirty(entry), vma);
+ 	if (uffd_wp)
+ 		entry = pte_mkuffd(entry);
+ 
+@@ -5786,6 +5783,12 @@ void set_pte_range(struct vm_fault *vmf, struct folio *folio,
+ 	/* copy-on-write page */
+ 	if (write && !(vma->vm_flags & VM_SHARED)) {
+ 		VM_BUG_ON_FOLIO(nr != 1, folio);
++		/*
++		 * Concurrent zapping might have dropped the PTL but not flushed
++		 * the TLB yet. Flush before installing a new folio.
++		 */
++		if (mm_tlb_flush_pending(vma->vm_mm))
++			flush_tlb_page(vma, addr);
+ 		folio_add_new_anon_rmap(folio, vma, addr, RMAP_EXCLUSIVE);
+ 		folio_add_lru_vma(folio, vma);
+ 	} else {
+diff --git a/mm/migrate.c b/mm/migrate.c
+--- a/mm/migrate.c
++++ b/mm/migrate.c
+@@ -1231,25 +1231,15 @@ static void migrate_folio_done(struct folio *src,
+ }
+ 
+ /* Obtain the lock on page, remove all ptes. */
+-static int migrate_folio_unmap(new_folio_t get_new_folio,
+-		free_folio_t put_new_folio, unsigned long private,
+-		struct folio *src, struct folio **dstp, enum migrate_mode mode,
+-		struct list_head *ret)
++static int migrate_folio_unmap(struct folio *src, struct folio *dst,
++		enum migrate_mode mode, struct list_head *ret)
+ {
+-	struct folio *dst;
+ 	int rc = -EAGAIN;
+ 	int old_folio_state = 0;
+ 	struct anon_vma *anon_vma = NULL;
+ 	bool locked = false;
+ 	bool dst_locked = false;
+ 
+-	dst = get_new_folio(src, private);
+-	if (!dst)
+-		return -ENOMEM;
+-	*dstp = dst;
+-
+-	dst->migrate_info = 0;
+-
+ 	if (!folio_trylock(src)) {
+ 		if (mode == MIGRATE_ASYNC)
+ 			goto out;
+@@ -1375,7 +1365,8 @@ out:
+ 
+ 	migrate_folio_undo_src(src, old_folio_state & FOLIO_WAS_MAPPED,
+ 			       anon_vma, locked, ret);
+-	migrate_folio_undo_dst(dst, dst_locked, put_new_folio, private);
++	if (dst_locked)
++		folio_unlock(dst);
+ 
+ 	return rc;
+ }
+@@ -1820,6 +1811,25 @@ static void migrate_folios_undo(struct list_head *src_folios,
+ 	}
+ }
+ 
++static void migrate_folio_free_dst(struct folio *dst,
++		free_folio_t put_new_folio, unsigned long private)
++{
++	list_del(&dst->lru);
++	dst->private = NULL;
++	migrate_folio_undo_dst(dst, false, put_new_folio, private);
++}
++
++static void migrate_folios_undo_unused(struct list_head *pending_folios,
++		struct list_head *new_folios, free_folio_t put_new_folio,
++		unsigned long private, struct list_head *from)
++{
++	struct folio *dst, *tmp;
++
++	list_for_each_entry_safe(dst, tmp, new_folios, lru)
++		migrate_folio_free_dst(dst, put_new_folio, private);
++	list_splice(pending_folios, from);
++}
++
+ /*
+  * migrate_pages_batch() first unmaps folios in the from list as many as
+  * possible, then move the unmapped folios.
+@@ -1842,8 +1852,10 @@ static int migrate_pages_batch(struct list_head *from,
+ 	int pass = 0;
+ 	bool is_thp = false;
+ 	bool is_large = false;
+-	struct folio *folio, *folio2, *dst = NULL;
++	struct folio *folio, *dst, *tmp;
+ 	int rc, rc_saved = 0, nr_pages;
++	LIST_HEAD(pending_folios);
++	LIST_HEAD(new_folios);
+ 	LIST_HEAD(unmap_folios);
+ 	LIST_HEAD(dst_folios);
+ 	bool nosplit = (reason == MR_NUMA_MISPLACED);
+@@ -1856,7 +1868,13 @@ static int migrate_pages_batch(struct list_head *from,
+ 		thp_retry = 0;
+ 		nr_retry_pages = 0;
+ 
+-		list_for_each_entry_safe(folio, folio2, from, lru) {
++		/*
++		 * Prepare the source folios, and allocate the destination
++		 * folios before locking any source folio. We must be careful
++		 * when allocating memory while holding folio locks, so just
++		 * avoid it.
++		 */
++		list_for_each_entry_safe(folio, tmp, from, lru) {
+ 			is_large = folio_test_large(folio);
+ 			is_thp = folio_test_pmd_mappable(folio);
+ 			nr_pages = folio_nr_pages(folio);
+@@ -1936,21 +1954,24 @@ static int migrate_pages_batch(struct list_head *from,
+ 				continue;
+ 			}
+ 
+-			rc = migrate_folio_unmap(get_new_folio, put_new_folio,
+-					private, folio, &dst, mode, ret_folios);
+ 			/*
+-			 * The rules are:
+-			 *	0: folio will be put on unmap_folios list,
+-			 *	   dst folio put on dst_folios list
+-			 *	-EAGAIN: stay on the from list
+-			 *	-ENOMEM: stay on the from list
+-			 *	Other errno: put on ret_folios list
++			 * Don't allocate while holding folio locks, but leave
++			 * the folio to the one-by-one fallback in
++			 * migrate_pages_sync().
+ 			 */
+-			switch(rc) {
+-			case -ENOMEM:
++			if (!list_empty(&unmap_folios)) {
++				retry++;
++				thp_retry += is_thp;
++				nr_retry_pages += nr_pages;
++				continue;
++			}
++
++			dst = get_new_folio(folio, private);
++			if (!dst) {
+ 				/*
+ 				 * When memory is low, don't bother to try to migrate
+-				 * other folios, move unmapped folios, then exit.
++				 * other folios, migrate the folios that we have
++				 * destination folios for, then exit.
+ 				 */
+ 				nr_failed++;
+ 				stats->nr_thp_failed += is_thp;
+@@ -1961,7 +1982,7 @@ static int migrate_pages_batch(struct list_head *from,
+ 					if (!ret) {
+ 						stats->nr_thp_split += is_thp;
+ 						stats->nr_split++;
+-						break;
++						continue;
+ 					} else if (reason == MR_LONGTERM_PIN &&
+ 						   ret == -EAGAIN) {
+ 						/*
+@@ -1974,18 +1995,42 @@ static int migrate_pages_batch(struct list_head *from,
+ 						/* Undo duplicated failure counting. */
+ 						nr_failed--;
+ 						stats->nr_thp_failed -= is_thp;
+-						break;
++						continue;
+ 					}
+ 				}
+ 
+-				stats->nr_failed_pages += nr_pages + nr_retry_pages;
+-				/* nr_failed isn't updated for not used */
+-				stats->nr_thp_failed += thp_retry;
+-				rc_saved = rc;
+-				if (list_empty(&unmap_folios))
+-					goto out;
+-				else
+-					goto move;
++				stats->nr_failed_pages += nr_pages;
++				rc_saved = -ENOMEM;
++				break;
++			}
++			/* Remember the source folio until we unmap it. */
++			dst->private = folio;
++			list_move_tail(&folio->lru, &pending_folios);
++			list_add_tail(&dst->lru, &new_folios);
++		}
++
++		/*
++		 * Lock and unmap the source folios. Each destination folio
++		 * remembers its source folio in ->private, so walk the
++		 * destination folios.
++		 */
++		list_for_each_entry_safe(dst, tmp, &new_folios, lru) {
++			folio = dst->private;
++			is_thp = folio_test_pmd_mappable(folio);
++			nr_pages = folio_nr_pages(folio);
++
++			cond_resched_tasks_rcu_qs();
++
++			rc = migrate_folio_unmap(folio, dst, mode, ret_folios);
++			/*
++			 * The rules are:
++			 *	0: folio will be put on unmap_folios list,
++			 *	   dst folio put on dst_folios list
++			 *	-EAGAIN: stay on the pending_folios list,
++			 *		 keep dst
++			 *	Other errno: put on ret_folios list, free dst
++			 */
++			switch (rc) {
+ 			case -EAGAIN:
+ 				retry++;
+ 				thp_retry += is_thp;
+@@ -1993,7 +2038,7 @@ static int migrate_pages_batch(struct list_head *from,
+ 				break;
+ 			case 0:
+ 				list_move_tail(&folio->lru, &unmap_folios);
+-				list_add_tail(&dst->lru, &dst_folios);
++				list_move_tail(&dst->lru, &dst_folios);
+ 				break;
+ 			default:
+ 				/*
+@@ -2002,12 +2047,24 @@ static int migrate_pages_batch(struct list_head *from,
+ 				 * removed from migration folio list and not
+ 				 * retried in the next outer loop.
+ 				 */
++				migrate_folio_free_dst(dst, put_new_folio,
++						       private);
+ 				nr_failed++;
+ 				stats->nr_thp_failed += is_thp;
+ 				stats->nr_failed_pages += nr_pages;
+ 				break;
+ 			}
+ 		}
++
++		if (rc_saved) {
++			stats->nr_failed_pages += nr_retry_pages;
++			/* We return rc_saved, so don't update nr_failed. */
++			stats->nr_thp_failed += thp_retry;
++			rc = rc_saved;
++			if (list_empty(&unmap_folios))
++				goto out;
++			goto move;
++		}
+ 	}
+ 	nr_failed += retry;
+ 	stats->nr_thp_failed += thp_retry;
+@@ -2037,6 +2094,8 @@ out:
+ 	/* Cleanup remaining folios */
+ 	migrate_folios_undo(&unmap_folios, &dst_folios,
+ 			put_new_folio, private, ret_folios);
++	migrate_folios_undo_unused(&pending_folios, &new_folios, put_new_folio,
++				   private, from);
+ 
+ 	return rc;
+ }
+diff --git a/mm/migrate_device.c b/mm/migrate_device.c
+--- a/mm/migrate_device.c
++++ b/mm/migrate_device.c
+@@ -87,39 +87,20 @@ static int migrate_vma_split_folio(struct folio *folio,
+ {
+ 	int ret;
+ 	struct folio *fault_folio = fault_page ? page_folio(fault_page) : NULL;
+-	struct folio *new_fault_folio = NULL;
+-
+-	if (folio != fault_folio)
+-		folio_lock(folio);
+-
+-	ret = split_folio(folio);
+-	if (ret) {
+-		if (folio != fault_folio) {
+-			folio_unlock(folio);
+-			folio_put(folio);
+-		}
+-		return ret;
+-	}
+-
+-	new_fault_folio = fault_page ? page_folio(fault_page) : NULL;
+ 
+ 	/*
+-	 * Ensure the lock is held on the correct
+-	 * folio after the split
++	 * The lock and the reference of the fault handler stay with the
++	 * folio which holds the fault page after the split.
+ 	 */
+-	if (!new_fault_folio) {
+-		folio_unlock(folio);
+-		folio_put(folio);
+-	} else if (folio != new_fault_folio) {
+-		if (new_fault_folio != fault_folio) {
+-			folio_get(new_fault_folio);
+-			folio_lock(new_fault_folio);
+-		}
+-		folio_unlock(folio);
+-		folio_put(folio);
+-	}
++	if (folio == fault_folio)
++		return split_huge_page(fault_page);
+ 
+-	return 0;
++	folio_lock(folio);
++	ret = split_folio(folio);
++	folio_unlock(folio);
++	folio_put(folio);
++
++	return ret;
+ }
+ 
+ /** migrate_vma_collect_huge_pmd - collect THP pages without splitting the
+@@ -252,18 +233,25 @@ static int migrate_vma_collect_pmd(pmd_t *pmdp,
+ 	struct mm_struct *mm = vma->vm_mm;
+ 	unsigned long addr = start, unmapped = 0;
+ 	spinlock_t *ptl;
+-	struct folio *fault_folio = migrate->fault_page ?
+-		page_folio(migrate->fault_page) : NULL;
++	struct folio *fault_folio;
+ 	pte_t *ptep;
+ 
+ again:
++	/* The fault page is in another folio once its folio has been split */
++	fault_folio = migrate->fault_page ?
++		page_folio(migrate->fault_page) : NULL;
++
++	/* [start, addr) is collected if we get here after splitting a folio */
+ 	if (pmd_trans_huge(*pmdp) || !pmd_present(*pmdp)) {
+-		int ret = migrate_vma_collect_huge_pmd(pmdp, start, end, walk, fault_folio);
++		int ret = migrate_vma_collect_huge_pmd(pmdp, addr, end, walk, fault_folio);
+ 
+ 		if (ret == -EAGAIN)
+ 			goto again;
+-		if (ret == 0)
++		if (ret == 0) {
++			if (unmapped)
++				flush_tlb_range(walk->vma, start, end);
+ 			return 0;
++		}
+ 	}
+ 
+ 	ptep = pte_offset_map_lock(mm, pmdp, start, &ptl);
+@@ -564,6 +552,27 @@ static bool migrate_vma_check_page(struct page *page, struct page *fault_page)
+ 	return true;
+ }
+ 
++/*
++ * Pin the anonymous rmap if present to allow migration entries to be safely
++ * removed. Returns true if the pin succeeded or no pin is required, and false
++ * if the folio is no longer mapped.
++ */
++static bool pin_anon_rmap(struct folio *folio, unsigned long *src_pfn)
++{
++	if (!folio_test_anon(folio) || folio_test_ksm(folio))
++		return true;
++	if (!folio_get_anon_vma(folio)) /* Pin the anon rmap. */
++		return false;
++	*src_pfn |= MIGRATE_PFN_ANON_RMAP;
++	return true;
++}
++
++static void unpin_anon_rmap(struct folio *folio, unsigned long src_pfn)
++{
++	if (src_pfn & MIGRATE_PFN_ANON_RMAP)
++		put_anon_vma(folio_anon_vma(folio)); /* Unpin the anon rmap. */
++}
++
+ /*
+  * Unmaps pages for migration. Returns number of source pfns marked as
+  * migrating.
+@@ -645,6 +654,7 @@ next:
+ 
+ 		folio = page_folio(page);
+ 		remove_migration_ptes(folio, folio, 0);
++		unpin_anon_rmap(folio, src_pfns[i]);
+ 
+ 		src_pfns[i] = 0;
+ 		if (fault_folio != folio)
+@@ -831,6 +841,13 @@ static int migrate_vma_insert_huge_pmd_page(struct migrate_vma *migrate,
+ 		goto abort;
+ 	}
+ 
++	if (folio_memcg_alloc_deferred(folio)) {
++		count_vm_event(THP_FAULT_FALLBACK);
++		count_mthp_stat(HPAGE_PMD_ORDER, MTHP_STAT_ANON_FAULT_FALLBACK);
++		ret = -ENOMEM;
++		goto abort;
++	}
++
+ 	__folio_mark_uptodate(folio);
+ 
+ 	pgtable = pte_alloc_one(vma->vm_mm);
+@@ -1210,6 +1227,11 @@ static void __migrate_device_pages(unsigned long *src_pfns,
+ 
+ 		if (folio_is_device_private(newfolio) ||
+ 		    folio_is_device_coherent(newfolio)) {
++			/* KSM does not scan or track device pages. */
++			if (folio_test_ksm(folio)) {
++				src_pfns[i] &= ~MIGRATE_PFN_MIGRATE;
++				goto next;
++			}
+ 			if (mapping) {
+ 				/*
+ 				 * For now only support anonymous memory migrating to
+@@ -1329,6 +1351,7 @@ static void __migrate_device_finalize(unsigned long *src_pfns,
+ 		if (!folio_is_zone_device(dst))
+ 			folio_add_lru(dst);
+ 		remove_migration_ptes(src, dst, 0);
++		unpin_anon_rmap(src, src_pfns[i]);
+ 		if (fault_folio != src)
+ 			folio_unlock(src);
+ 		folio_put(src);
+@@ -1378,6 +1401,7 @@ EXPORT_SYMBOL(migrate_vma_finalize);
+ 
+ static unsigned long migrate_device_pfn_lock(unsigned long pfn)
+ {
++	unsigned long src_pfn = migrate_pfn(pfn) | MIGRATE_PFN_MIGRATE;
+ 	struct folio *folio;
+ 
+ 	folio = folio_get_nontail_page(pfn_to_page(pfn));
+@@ -1389,7 +1413,13 @@ static unsigned long migrate_device_pfn_lock(unsigned long pfn)
+ 		return 0;
+ 	}
+ 
+-	return migrate_pfn(pfn) | MIGRATE_PFN_MIGRATE;
++	if (!pin_anon_rmap(folio, &src_pfn)) {
++		folio_unlock(folio);
++		folio_put(folio);
++		return 0;
++	}
++
++	return src_pfn;
+ }
+ 
+ /**
+@@ -1425,6 +1455,7 @@ int migrate_device_range(unsigned long *src_pfns, unsigned long start,
+ 		nr = folio_nr_pages(folio);
+ 		if (nr > npages - i) {
+ 			if (src_pfns[i] & MIGRATE_PFN_MIGRATE) {
++				unpin_anon_rmap(folio, src_pfns[i]);
+ 				folio_unlock(folio);
+ 				folio_put(folio);
+ 			}
+@@ -1468,6 +1499,7 @@ int migrate_device_pfns(unsigned long *src_pfns, unsigned long npages)
+ 		nr = folio_nr_pages(folio);
+ 		if (nr > npages - i) {
+ 			if (src_pfns[i] & MIGRATE_PFN_MIGRATE) {
++				unpin_anon_rmap(folio, src_pfns[i]);
+ 				folio_unlock(folio);
+ 				folio_put(folio);
+ 			}
+@@ -1503,6 +1535,11 @@ int migrate_device_coherent_folio(struct folio *folio)
+ 
+ 	folio_lock(folio);
+ 	src_pfn = migrate_pfn(folio_pfn(folio)) | MIGRATE_PFN_MIGRATE;
++	if (!pin_anon_rmap(folio, &src_pfn)) {
++		folio_unlock(folio);
++		folio_put(folio);
++		return -EBUSY;
++	}
+ 
+ 	/*
+ 	 * We don't have a VMA and don't need to walk the page tables to find
+diff --git a/mm/mmap_lock.c b/mm/mmap_lock.c
+--- a/mm/mmap_lock.c
++++ b/mm/mmap_lock.c
+@@ -303,17 +303,16 @@ err:
+ err_unstable:
+ 	/*
+ 	 * If vma got attached to another mm from under us, that mm is not
+-	 * stable and can be freed in the narrow window after vma->vm_refcnt
++	 * stable and can be reused in the narrow window after vma->vm_refcnt
+ 	 * is dropped and before rcuwait_wake_up(mm) is called. Grab it before
+ 	 * releasing vma->vm_refcnt.
+ 	 */
+-	other_mm = vma->vm_mm; /* use a copy as vma can be freed after we drop vm_refcnt */
++	other_mm = vma->vm_mm; /* use a copy as vma can be reused after we drop vm_refcnt */
+ 
+-	/* __mmdrop() is a heavy operation, do it after dropping RCU lock. */
+-	rcu_read_unlock();
+ 	mmgrab(other_mm);
+ 	vma_refcount_put(vma);
+-	mmdrop(other_mm);
++	mmdrop_async(other_mm);
++	rcu_read_unlock();
+ 
+ 	return NULL;
+ }
+@@ -527,6 +526,22 @@ void __mm_reset_vma_seqcounts(struct mm_struct *mm)
+ EXPORT_SYMBOL(__mm_reset_vma_seqcounts);
+ #endif /* CONFIG_PER_VMA_LOCK */
+ 
++static void mmdrop_async_fn(struct work_struct *work)
++{
++	struct mm_struct *mm;
++
++	mm = container_of(work, struct mm_struct, async_put_work);
++	__mmdrop(mm);
++}
++
++void mmdrop_async(struct mm_struct *mm)
++{
++	if (unlikely(atomic_dec_and_test(&mm->mm_count))) {
++		INIT_WORK(&mm->async_put_work, mmdrop_async_fn);
++		schedule_work(&mm->async_put_work);
++	}
++}
++
+ #ifdef CONFIG_LOCK_MM_AND_FIND_VMA
+ #include <linux/extable.h>
+ 
+diff --git a/mm/mmu_gather.c b/mm/mmu_gather.c
+--- a/mm/mmu_gather.c
++++ b/mm/mmu_gather.c
+@@ -49,7 +49,6 @@ static bool tlb_next_batch(struct mmu_gather *tlb)
+ 	return true;
+ }
+ 
+-#ifdef CONFIG_SMP
+ static void tlb_flush_rmap_batch(struct mmu_gather_batch *batch, struct vm_area_struct *vma)
+ {
+ 	struct encoded_page **pages = batch->encoded_pages;
+@@ -91,7 +90,6 @@ void tlb_flush_rmaps(struct mmu_gather *tlb, struct vm_area_struct *vma)
+ 		tlb_flush_rmap_batch(tlb->active, vma);
+ 	tlb->delayed_rmap = 0;
+ }
+-#endif
+ 
+ /*
+  * We might end up freeing a lot of pages. Reschedule on a regular
+@@ -171,6 +169,8 @@ static bool __tlb_remove_folio_pages_size(struct mmu_gather *tlb,
+ 	struct mmu_gather_batch *batch;
+ 
+ 	VM_BUG_ON(!tlb->end);
++	if (delay_rmap)
++		tlb->delayed_rmap = 1;
+ 
+ #ifdef CONFIG_MMU_GATHER_PAGE_SIZE
+ 	VM_WARN_ON(tlb->page_size != page_size);
+diff --git a/mm/swap.h b/mm/swap.h
+--- a/mm/swap.h
++++ b/mm/swap.h
+@@ -465,6 +465,16 @@ static inline void __swap_cache_replace_folio(struct swap_cluster_info *ci,
+ }
+ #endif /* CONFIG_SWAP */
+ 
++static inline bool swap_cache_folio_mappable(struct folio *folio,
++		unsigned int nr_pages)
++{
++	if (folio_test_anon(folio) || !folio_test_large(folio) ||
++	    nr_pages == folio_nr_pages(folio))
++		return true;
++	VM_WARN_ON_ONCE_FOLIO(folio_test_dirty(folio), folio);
++	return false;
++}
++
+ extern const struct swap_ops swap_bdev_ops;
+ 
+ int shmem_writeout(struct swap_io_ctx *ctx, struct folio *folio,
+diff --git a/mm/swapfile.c b/mm/swapfile.c
+--- a/mm/swapfile.c
++++ b/mm/swapfile.c
+@@ -418,6 +418,17 @@ static void swap_cluster_free_table_folio_rcu_cb(struct rcu_head *head)
+ 	folio_put(folio);
+ }
+ 
++static void swap_cluster_free_count_table(struct swap_table *table)
++{
++	if (!SWP_TABLE_USE_PAGE) {
++		kmem_cache_free(swap_table_cachep, table);
++		return;
++	}
++
++	call_rcu(&(folio_page(virt_to_folio(table), 0)->rcu_head),
++		 swap_cluster_free_table_folio_rcu_cb);
++}
++
+ static void swap_cluster_free_table(struct swap_cluster_info *ci)
+ {
+ 	struct swap_table *table;
+@@ -437,24 +448,26 @@ static void swap_cluster_free_table(struct swap_cluster_info *ci)
+ 		return;
+ 
+ 	rcu_assign_pointer(ci->table, NULL);
+-	if (!SWP_TABLE_USE_PAGE) {
+-		kmem_cache_free(swap_table_cachep, table);
+-		return;
+-	}
+-
+-	call_rcu(&(folio_page(virt_to_folio(table), 0)->rcu_head),
+-		 swap_cluster_free_table_folio_rcu_cb);
++	swap_cluster_free_count_table(table);
+ }
+ 
+-static int swap_cluster_alloc_table(struct swap_cluster_info *ci, gfp_t gfp)
++/*
++ * Return with ci locked. An unlocked allocator also needs si's outer locks;
++ * initial bad-slot setup passes NULL because the device is not published.
++ */
++static int swap_cluster_alloc_table(struct swap_info_struct *si,
++				    struct swap_cluster_info *ci,
++				    gfp_t gfp, bool locked)
+ {
+ 	struct swap_table *table = NULL;
++#ifdef CONFIG_MEMCG
++	struct swap_memcg_table *memcg_table = NULL;
++#endif
++#if !SWAP_TABLE_HAS_ZEROFLAG
++	unsigned long *zero_bitmap = NULL;
++#endif
+ 	struct folio *folio;
+-
+-	/* The cluster must be empty and not on any list during allocation. */
+-	VM_WARN_ON_ONCE(ci->flags || !cluster_is_empty(ci));
+-	if (rcu_access_pointer(ci->table))
+-		return 0;
++	int ret = -ENOMEM;
+ 
+ 	if (SWP_TABLE_USE_PAGE) {
+ 		folio = folio_alloc(gfp | __GFP_ZERO, 0);
+@@ -464,30 +477,68 @@ static int swap_cluster_alloc_table(struct swap_cluster_info *ci, gfp_t gfp)
+ 		table = kmem_cache_zalloc(swap_table_cachep, gfp);
+ 	}
+ 	if (!table)
+-		return -ENOMEM;
+-
+-	rcu_assign_pointer(ci->table, table);
++		goto lock;
+ 
+ #ifdef CONFIG_MEMCG
+ 	if (!mem_cgroup_disabled()) {
+-		VM_WARN_ON_ONCE(ci->memcg_table);
+-		ci->memcg_table = kzalloc_obj(*ci->memcg_table, gfp);
+-		if (!ci->memcg_table) {
+-			swap_cluster_free_table(ci);
+-			return -ENOMEM;
+-		}
++		memcg_table = kzalloc_obj(*ci->memcg_table, gfp);
++		if (!memcg_table)
++			goto lock;
+ 	}
+ #endif
+ 
+ #if !SWAP_TABLE_HAS_ZEROFLAG
+-	VM_WARN_ON_ONCE(ci->zero_bitmap);
+-	ci->zero_bitmap = bitmap_zalloc(SWAPFILE_CLUSTER, gfp);
+-	if (!ci->zero_bitmap) {
+-		swap_cluster_free_table(ci);
+-		return -ENOMEM;
++	zero_bitmap = bitmap_zalloc(SWAPFILE_CLUSTER, gfp);
++	if (!zero_bitmap)
++		goto lock;
++#endif
++	ret = 0;
++
++lock:
++	if (!locked) {
++		if (si) {
++			local_lock(&percpu_swap_cluster.lock);
++			if (!(si->flags & SWP_SOLIDSTATE))
++				spin_lock(&si->global_cluster_lock);
++		}
++		spin_lock(&ci->lock);
+ 	}
++	lockdep_assert_held(&ci->lock);
++
++	/* A stale reclaimer may have returned the cluster to the free list. */
++	if (ci->flags != CLUSTER_FLAG_NONE || cluster_table_is_alloced(ci))
++		ret = -EAGAIN;
++	if (ret)
++		goto free;
++
++	/* The cluster must be empty and not on any list during allocation. */
++	VM_WARN_ON_ONCE(!cluster_is_empty(ci));
++#ifdef CONFIG_MEMCG
++	VM_WARN_ON_ONCE(ci->memcg_table);
++	ci->memcg_table = memcg_table;
++#endif
++#if !SWAP_TABLE_HAS_ZEROFLAG
++	VM_WARN_ON_ONCE(ci->zero_bitmap);
++	ci->zero_bitmap = zero_bitmap;
+ #endif
++
++	/*
++	 * Make tables visible to cluster_is_usable() after everything is
++	 * ready.
++	 */
++	rcu_assign_pointer(ci->table, table);
+ 	return 0;
++
++free:
++#ifdef CONFIG_MEMCG
++	kfree(memcg_table);
++#endif
++#if !SWAP_TABLE_HAS_ZEROFLAG
++	bitmap_free(zero_bitmap);
++#endif
++	if (table)
++		swap_cluster_free_count_table(table);
++	return ret;
+ }
+ 
+ /*
+@@ -538,8 +589,8 @@ swap_cluster_populate(struct swap_info_struct *si,
+ 		lockdep_assert_held(&si->global_cluster_lock);
+ 	lockdep_assert_held(&ci->lock);
+ 
+-	if (!swap_cluster_alloc_table(ci, __GFP_HIGH | __GFP_NOMEMALLOC |
+-					  __GFP_NOWARN))
++	if (!swap_cluster_alloc_table(si, ci, __GFP_HIGH | __GFP_NOMEMALLOC |
++					      __GFP_NOWARN, true))
+ 		return ci;
+ 
+ 	/*
+@@ -552,8 +603,8 @@ swap_cluster_populate(struct swap_info_struct *si,
+ 		spin_unlock(&si->global_cluster_lock);
+ 	local_unlock(&percpu_swap_cluster.lock);
+ 
+-	ret = swap_cluster_alloc_table(ci, __GFP_HIGH | __GFP_NOMEMALLOC |
+-					   GFP_KERNEL);
++	ret = swap_cluster_alloc_table(si, ci, __GFP_HIGH | __GFP_NOMEMALLOC |
++					     GFP_KERNEL, false);
+ 
+ 	/*
+ 	 * Back to atomic context. We might have migrated to a new CPU with a
+@@ -563,13 +614,9 @@ swap_cluster_populate(struct swap_info_struct *si,
+ 	 * could happen with ignoring the percpu cluster is fragmentation,
+ 	 * which is acceptable since this fallback and race is rare.
+ 	 */
+-	local_lock(&percpu_swap_cluster.lock);
+-	if (!(si->flags & SWP_SOLIDSTATE))
+-		spin_lock(&si->global_cluster_lock);
+-	spin_lock(&ci->lock);
+-
+ 	if (ret) {
+-		move_cluster(si, ci, &si->free_clusters, CLUSTER_FLAG_FREE);
++		if (ret != -EAGAIN)
++			move_cluster(si, ci, &si->free_clusters, CLUSTER_FLAG_FREE);
+ 		spin_unlock(&ci->lock);
+ 		return NULL;
+ 	}
+@@ -770,6 +817,13 @@ static void relocate_cluster(struct swap_info_struct *si,
+ 	if (cluster_is_discard(ci))
+ 		return;
+ 
++	/*
++	 * An allocator may still be preparing the table.
++	 * Leave the cluster to it.
++	 */
++	if (!cluster_table_is_alloced(ci))
++		return;
++
+ 	if (!ci->count) {
+ 		if (ci->flags != CLUSTER_FLAG_FREE)
+ 			free_cluster(si, ci);
+@@ -817,9 +871,13 @@ static int swap_cluster_setup_bad_slot(struct swap_info_struct *si,
+ 
+ 	ci = cluster_info + idx;
+ 	/* Need to allocate swap table first for initial bad slot marking. */
+-	if (!ci->count && swap_cluster_alloc_table(ci, GFP_KERNEL))
+-		return -ENOMEM;
+-	spin_lock(&ci->lock);
++	if (!ci->count) {
++		ret = swap_cluster_alloc_table(NULL, ci, GFP_KERNEL, false);
++		if (ret)
++			goto out;
++	} else {
++		spin_lock(&ci->lock);
++	}
+ 	/* Check for duplicated bad swap slots. */
+ 	if (__swap_table_xchg(ci, ci_off, SWP_TB_BAD) != SWP_TB_NULL) {
+ 		pr_warn("Duplicated bad slot offset %d\n", offset);
+@@ -827,6 +885,7 @@ static int swap_cluster_setup_bad_slot(struct swap_info_struct *si,
+ 	} else {
+ 		ci->count++;
+ 	}
++out:
+ 	spin_unlock(&ci->lock);
+ 
+ 	WARN_ON(ci->count > SWAPFILE_CLUSTER);
+@@ -2450,6 +2509,15 @@ static int unuse_pte(struct vm_area_struct *vma, pmd_t *pmd,
+ 	if (!folio_matches_swap_entry(folio, entry))
+ 		return 0;
+ 
++	/*
++	 * A large folio that a fault didn't map can't be mapped one PTE at a
++	 * time here, so drop it and swap in small folios instead.
++	 */
++	if (unlikely(!swap_cache_folio_mappable(folio, 1))) {
++		swap_cache_del_folio(folio);
++		return 0;
++	}
++
+ 	swapcache = folio;
+ 	folio = ksm_might_need_to_copy(folio,
+ 				       folio_file_page(folio, swp_offset(entry)), vma, addr);
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -642,7 +642,8 @@ static pageout_t pageout(struct swap_io_ctx *ctx, struct address_space *mapping,
+ 	 */
+ 	if (folio_ref_count(folio) != 1 + folio_nr_pages(folio) || !mapping)
+ 		return PAGE_KEEP;
+-	if (!shmem_mapping(mapping) && !folio_test_anon(folio))
++	/* Anonymous folios outside swapcache returned PAGE_KEEP above. */
++	if (!shmem_mapping(mapping) && !folio_test_swapcache(folio))
+ 		return PAGE_ACTIVATE;
+ 	if (!folio_clear_dirty_for_io(folio))
+ 		return PAGE_CLEAN;
+@@ -1346,6 +1347,12 @@ retry:
+ 				flags |= TTU_SYNC;
+ 
+ 			try_to_unmap(folio, flags);
++			/*
++			 * Flush deferred writable TLB entries before we could
++			 * drop the folio lock and others could start writeback.
++			 */
++			if (folio_test_dirty(folio))
++				try_to_unmap_flush_dirty();
+ 			if (folio_mapped(folio)) {
+ 				stat->nr_unmap_fail += nr_pages;
+ 				if (!was_swapbacked &&
+@@ -1387,12 +1394,6 @@ retry:
+ 			if (!sc->may_writepage)
+ 				goto keep_locked;
+ 
+-			/*
+-			 * Folio is dirty. Flush the TLB if a writable entry
+-			 * potentially exists to avoid CPU writes after I/O
+-			 * starts and then write it out here.
+-			 */
+-			try_to_unmap_flush_dirty();
+ 			switch (pageout(&ctx, mapping, folio, folio_list)) {
+ 			case PAGE_KEEP:
+ 				goto keep_locked;
+@@ -4588,19 +4589,25 @@ void max_lru_gen_memcg(struct mem_cgroup *memcg, int nid)
+  * The same generation has different meanings in the parent and child memcg,
+  * so this compromise method will cause the LRU inversion problem. But as the
+  * system runs, this problem will be fixed automatically.
++ *
++ * Move all MAX_NR_GENS lists, not only the gens from min_seq to max_seq.
++ * An earlier reparenting can leave a folio whose gen is older than the list
++ * it is on. Once min_seq passes that gen, sort_folio() puts the folio on the
++ * list for max_seq + 1, where it stays until the next aging. If that list
++ * were skipped, the folio would stay behind on a memcg that is about to be
++ * freed. The parent has MAX_NR_GENS gens here, so every index is valid in it.
+  */
+ static void __lru_gen_reparent_memcg(struct lruvec *child_lruvec, struct lruvec *parent_lruvec,
+ 				     int zone, int type)
+ {
+ 	struct lru_gen_folio *child_lrugen, *parent_lrugen;
+ 	enum lru_list lru = type * LRU_INACTIVE_FILE;
+-	int i;
++	int gen;
+ 
+ 	child_lrugen = &child_lruvec->lrugen;
+ 	parent_lrugen = &parent_lruvec->lrugen;
+ 
+-	for (i = 0; i < get_nr_gens(child_lruvec, type); i++) {
+-		int gen = lru_gen_from_seq(child_lrugen->max_seq - i);
++	for (gen = 0; gen < MAX_NR_GENS; gen++) {
+ 		long nr_pages = child_lrugen->nr_pages[gen][type][zone];
+ 		int child_lru_active = lru_gen_is_active(child_lruvec, gen) ? LRU_ACTIVE : 0;
+ 		int parent_lru_active = lru_gen_is_active(parent_lruvec, gen) ? LRU_ACTIVE : 0;

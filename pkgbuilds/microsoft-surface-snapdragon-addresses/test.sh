@@ -23,9 +23,14 @@ cat >"$bin/btmgmt" <<'STUB'
 #!/bin/bash
 state="$BTMGMT_STATE"
 case "$*" in
-  info) [[ -f $state ]] && printf 'hci0:\tPrimary controller\n\taddr %s version 13\n' "$(<"$state")" ;;
+  info)
+    if [[ -f $state ]]; then
+      printf 'hci0:\tPrimary controller\n\taddr %s version 13\n' "$(<"$state")"
+    fi
+    printf 'hci1:\tPrimary controller\n\taddr 02:00:00:00:00:01 version 13\n'
+    ;;
   config) printf 'hci0:\tUnconfigured controller\n' ;;
-  "--index hci0 public-addr "*) printf '%s\n' "${*: -1}" >"$state" ;;
+  "--index hci0 public-addr "*) printf '%s\n' "${RESET_ADDRESS:-${*: -1}}" >"$state" ;;
 esac
 STUB
 chmod +x "$bin/btmgmt"
@@ -33,13 +38,26 @@ bluetooth_address() {
   printf '\x07\x00\x00\x00'"$1" >"$efivars/MacAddressEmulationAddress-test"
   rm -f "$scratch/btmgmt.state"
   PATH="$bin:$PATH" BTMGMT_STATE="$scratch/btmgmt.state" SURFACE_BLUETOOTH_EFIVARS="$efivars" \
-    bash "$package_dir/surface-bluetooth-address" hci0 >/dev/null
+    bash "$package_dir/surface-bluetooth-address" hci0 >/dev/null || return 1
   cat "$scratch/btmgmt.state"
 }
 [[ $(bluetooth_address '\xc4\xcb\x76\xa1\xab\x85') == "C4:CB:76:A1:AB:84" ]] ||
   fail "the Bluetooth address is the firmware address variable minus one"
 [[ $(bluetooth_address '\xc4\xcb\x76\xa1\xac\x00') == "C4:CB:76:A1:AB:FF" ]] ||
   fail "the Bluetooth address borrows across octets"
+
+check_controller() {
+  PATH="$bin:$PATH" BTMGMT_STATE="$scratch/btmgmt.state" SURFACE_BLUETOOTH_PUBLIC_ADDRESS=02:00:00:00:00:01 \
+    bash "$package_dir/surface-bluetooth-address" "$1"
+}
+check_controller hci1 >/dev/null || fail "recognize the matching second controller"
+if check_controller hci0 >/dev/null 2>&1; then
+  fail "another controller's address must not qualify hci0"
+fi
+rm "$scratch/btmgmt.state"
+if RESET_ADDRESS=02:00:00:00:00:02 check_controller hci0 >/dev/null 2>&1; then
+  fail "hci0 must report the requested address after reset"
+fi
 
 service="$package_dir/surface-bluetooth-address@.service"
 grep -qx 'ConditionFirmware=smbios-field(sys_vendor = "Microsoft Corporation")' "$service" ||

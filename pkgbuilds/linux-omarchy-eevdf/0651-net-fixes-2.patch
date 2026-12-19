@@ -1,0 +1,205 @@
+diff --git a/drivers/net/ethernet/realtek/r8169_main.c b/drivers/net/ethernet/realtek/r8169_main.c
+--- a/drivers/net/ethernet/realtek/r8169_main.c
++++ b/drivers/net/ethernet/realtek/r8169_main.c
+@@ -4942,8 +4942,17 @@ static int rtl8169_poll(struct napi_struct *napi, int budget)
+ 
+ 	work_done = rtl_rx(dev, tp, budget);
+ 
+-	if (work_done < budget && napi_complete_done(napi, work_done))
+-		rtl_irq_enable(tp);
++	if (work_done < budget) {
++		/* At least the RTL8125B stops receiving after running out of
++		 * RX descriptors until RxOverflow is cleared. All descriptors
++		 * are back with the chip now, so clear it, also when busy
++		 * polling keeps NAPI from completing.
++		 */
++		rtl_ack_events(tp, RxOverflow);
++
++		if (napi_complete_done(napi, work_done))
++			rtl_irq_enable(tp);
++	}
+ 
+ 	return work_done;
+ }
+diff --git a/include/net/ip6_fib.h b/include/net/ip6_fib.h
+--- a/include/net/ip6_fib.h
++++ b/include/net/ip6_fib.h
+@@ -539,6 +539,7 @@ void inet6_rt_del_notify(struct fib6_info *rt, struct nl_info *info,
+ void fib6_age_exceptions(struct fib6_info *rt, struct fib6_gc_args *gc_args,
+ 			 unsigned long now);
+ void fib6_run_gc(unsigned long expires, struct net *net, bool force);
++bool fib6_try_run_gc(struct net *net, int min_interval);
+ void fib6_gc_cleanup(void);
+ 
+ int fib6_init(void);
+diff --git a/net/core/dev.c b/net/core/dev.c
+--- a/net/core/dev.c
++++ b/net/core/dev.c
+@@ -6911,6 +6911,19 @@ void __napi_schedule_irqoff(struct napi_struct *n)
+ }
+ EXPORT_SYMBOL(__napi_schedule_irqoff);
+ 
++/* Callers do not own @n, which can be deleted concurrently. */
++static void napi_timer_start(struct napi_struct *n, unsigned long timeout)
++{
++	hrtimer_start(&n->timer, ns_to_ktime(timeout),
++		      HRTIMER_MODE_REL_PINNED);
++	/* Pairs with test_and_clear_bit(NAPI_STATE_LISTED)
++	 * in __netif_napi_del_locked().
++	 */
++	smp_mb();
++	if (unlikely(!test_bit(NAPI_STATE_LISTED, &n->state)))
++		hrtimer_cancel(&n->timer);
++}
++
+ bool napi_complete_done(struct napi_struct *n, int work_done)
+ {
+ 	unsigned long flags, val, new, timeout = 0;
+@@ -6975,8 +6988,7 @@ bool napi_complete_done(struct napi_struct *n, int work_done)
+ 	}
+ 
+ 	if (timeout)
+-		hrtimer_start(&n->timer, ns_to_ktime(timeout),
+-			      HRTIMER_MODE_REL_PINNED);
++		napi_timer_start(n, timeout);
+ 	return ret;
+ }
+ EXPORT_SYMBOL(napi_complete_done);
+@@ -7063,8 +7075,7 @@ static void busy_poll_stop(struct napi_struct *napi, void *have_poll_lock,
+ 		gro_flush_normal(&napi->gro, HZ >= 1000);
+ 
+ 		clear_bit(NAPI_STATE_SCHED, &napi->state);
+-		hrtimer_start(&napi->timer, ns_to_ktime(timeout),
+-			      HRTIMER_MODE_REL_PINNED);
++		napi_timer_start(napi, timeout);
+ 	} else {
+ 		/* Use driver poll to re-enable device interrupts. */
+ 		rc = napi->poll(napi, budget);
+@@ -7201,8 +7212,7 @@ void napi_suspend_irqs(unsigned int napi_id)
+ 		unsigned long timeout = napi_get_irq_suspend_timeout(napi);
+ 
+ 		if (timeout)
+-			hrtimer_start(&napi->timer, ns_to_ktime(timeout),
+-				      HRTIMER_MODE_REL_PINNED);
++			napi_timer_start(napi, timeout);
+ 	}
+ 	rcu_read_unlock();
+ }
+@@ -7855,6 +7865,11 @@ void __netif_napi_del_locked(struct napi_struct *napi)
+ 	if (!test_and_clear_bit(NAPI_STATE_LISTED, &napi->state))
+ 		return;
+ 
++	/* Full barrier implied by test_and_clear_bit()
++	 * pairs with napi_timer_start().
++	 */
++	hrtimer_cancel(&napi->timer);
++
+ 	/* Make sure NAPI is disabled (or was never enabled). */
+ 	WARN_ON(!test_bit(NAPI_STATE_SCHED, &napi->state));
+ 
+diff --git a/net/ipv4/tcp_metrics.c b/net/ipv4/tcp_metrics.c
+--- a/net/ipv4/tcp_metrics.c
++++ b/net/ipv4/tcp_metrics.c
+@@ -494,9 +494,11 @@ void tcp_init_metrics(struct sock *sk)
+ 		goto reset;
+ 	}
+ 
+-	if (tcp_metric_locked(tm, TCP_METRIC_CWND))
+-		tp->snd_cwnd_clamp = min(tcp_metric_get(tm, TCP_METRIC_CWND),
+-					 TCP_MAX_SND_CWND);
++	if (tcp_metric_locked(tm, TCP_METRIC_CWND)) {
++		val = tcp_metric_get(tm, TCP_METRIC_CWND);
++		if (val)
++			tp->snd_cwnd_clamp = min(val, TCP_MAX_SND_CWND);
++	}
+ 
+ 	val = READ_ONCE(net->ipv4.sysctl_tcp_no_ssthresh_metrics_save) ?
+ 	      0 : tcp_metric_get(tm, TCP_METRIC_SSTHRESH);
+diff --git a/net/ipv6/ip6_fib.c b/net/ipv6/ip6_fib.c
+--- a/net/ipv6/ip6_fib.c
++++ b/net/ipv6/ip6_fib.c
+@@ -2446,34 +2446,62 @@ static void fib6_gc_all(struct net *net, struct fib6_gc_args *gc_args)
+ 	rcu_read_unlock();
+ }
+ 
+-void fib6_run_gc(unsigned long expires, struct net *net, bool force)
++static void __fib6_run_gc(unsigned long expires, struct net *net)
+ {
+ 	struct fib6_gc_args gc_args;
+ 	int ip6_rt_gc_interval;
+ 	unsigned long now;
+ 
+-	if (force) {
+-		spin_lock_bh(&net->ipv6.fib6_gc_lock);
+-	} else if (!spin_trylock_bh(&net->ipv6.fib6_gc_lock)) {
+-		mod_timer(&net->ipv6.ip6_fib_timer, jiffies + HZ);
+-		return;
+-	}
++	lockdep_assert_held(&net->ipv6.fib6_gc_lock);
++
+ 	ip6_rt_gc_interval = READ_ONCE(net->ipv6.sysctl.ip6_rt_gc_interval);
+ 	gc_args.timeout = expires ? (int)expires : ip6_rt_gc_interval;
+ 	gc_args.more = 0;
+ 
+ 	fib6_gc_all(net, &gc_args);
+ 	now = jiffies;
+-	net->ipv6.ip6_rt_last_gc = now;
++	WRITE_ONCE(net->ipv6.ip6_rt_last_gc, now);
+ 
+ 	if (gc_args.more)
+ 		mod_timer(&net->ipv6.ip6_fib_timer,
+ 			  round_jiffies(now + ip6_rt_gc_interval));
+ 	else
+ 		timer_delete(&net->ipv6.ip6_fib_timer);
++}
++
++void fib6_run_gc(unsigned long expires, struct net *net, bool force)
++{
++	if (force) {
++		spin_lock_bh(&net->ipv6.fib6_gc_lock);
++	} else if (!spin_trylock_bh(&net->ipv6.fib6_gc_lock)) {
++		mod_timer(&net->ipv6.ip6_fib_timer, jiffies + HZ);
++		return;
++	}
++
++	__fib6_run_gc(expires, net);
+ 	spin_unlock_bh(&net->ipv6.fib6_gc_lock);
+ }
+ 
++/* For ip6_dst_gc(): neither wait for a run on another CPU, nor make a run
++ * before min_interval has passed since the last one. Only a run raises
++ * ip6_rt_gc_expire. Returns true after a run.
++ */
++bool fib6_try_run_gc(struct net *net, int min_interval)
++{
++	bool run;
++
++	if (!spin_trylock_bh(&net->ipv6.fib6_gc_lock))
++		return false;
++
++	run = !time_after(net->ipv6.ip6_rt_last_gc + min_interval, jiffies);
++	if (run)
++		__fib6_run_gc(atomic_inc_return(&net->ipv6.ip6_rt_gc_expire),
++			      net);
++	spin_unlock_bh(&net->ipv6.fib6_gc_lock);
++
++	return run;
++}
++
+ static void fib6_gc_timer_cb(struct timer_list *t)
+ {
+ 	struct net *arg = timer_container_of(arg, t, ipv6.ip6_fib_timer);
+diff --git a/net/ipv6/route.c b/net/ipv6/route.c
+--- a/net/ipv6/route.c
++++ b/net/ipv6/route.c
+@@ -3380,7 +3380,9 @@ static void ip6_dst_gc(struct dst_ops *ops)
+ 	if (time_after(rt_last_gc + rt_min_interval, jiffies))
+ 		goto out;
+ 
+-	fib6_run_gc(atomic_inc_return(&net->ipv6.ip6_rt_gc_expire), net, true);
++	if (!fib6_try_run_gc(net, rt_min_interval))
++		goto out;
++
+ 	entries = dst_entries_get_slow(ops);
+ 	if (entries < ops->gc_thresh)
+ 		atomic_set(&net->ipv6.ip6_rt_gc_expire, rt_gc_timeout >> 1);
