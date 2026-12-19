@@ -27,6 +27,20 @@ CONFIG_SUFFIX = ".config/omarchy/dell-haptic.conf"
 FALLBACK_CONFIG_PATH = Path.home() / CONFIG_SUFFIX
 PASSWD_PATH = Path("/etc/passwd")
 DISCOVERY_INTERVAL = 2.0
+HIDRAW_SYSFS_DIR = Path("/sys/class/hidraw")
+I2C_HID_DRIVER_NAME = "i2c_hid_acpi"
+I2C_HID_DRIVER_DIR = Path("/sys/bus/i2c/drivers/i2c_hid_acpi")
+KMSG_PATH = Path("/dev/kmsg")
+BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
+DEFAULT_RUN_DIR = Path("/run/dell-xps-touchpad-haptics")
+BOOT_CHECK_MARKER_NAME = "boot-init-check"
+RESET_REBIND_DELAY = 1.0
+I2C_HID_INIT_ERRORS = (
+    "failed to get a report from device",
+    "failed to reset device",
+    "failed to change power setting",
+    "failed to retrieve report from device",
+)
 
 
 def _discover_user_config():
@@ -93,6 +107,8 @@ READBACK_UNSUPPORTED = object()
 
 STATE = {
     "apply_requested": None,
+    "boot_check_done": False,
+    "startup_probe_done": False,
     "intensity": DEFAULT_INTENSITY,
     "config_path": None,
     "config_mtime_ns": None,
@@ -255,7 +271,9 @@ def read_haptic_report(hidraw_fd, ioctl_req):
         if error.errno in UNSUPPORTED_READBACK_ERRNOS:
             if STATE["readback_supported"] is not False:
                 log(
-                    f"Haptic gain readback is unsupported on this device ({error}); continuing in write-only mode"
+                    f"Haptic gain readback is unsupported on this device ({error}); "
+                    "continuing in write-only mode (if haptics feel unresponsive, run "
+                    "'dell-xps-touchpad-haptics reset' or 'omarchy-restart-trackpad')"
                 )
             STATE["readback_supported"] = False
             return READBACK_UNSUPPORTED
@@ -280,7 +298,8 @@ def apply_current_report(hidraw_fd, ioctl_set_req, ioctl_get_req, reason):
     readback = read_haptic_report(hidraw_fd, ioctl_get_req)
     if readback is READBACK_UNSUPPORTED:
         log(
-            f"Applied haptic level={level_for_intensity(intensity)} intensity={intensity} reason={reason} readback=unsupported"
+            f"Applied haptic level={level_for_intensity(intensity)} intensity={intensity} reason={reason} readback=unsupported "
+            "(if haptics feel unresponsive, run 'dell-xps-touchpad-haptics reset' or 'omarchy-restart-trackpad')"
         )
         return True
 
@@ -327,6 +346,248 @@ def find_touchpad_event():
         except OSError:
             continue
     return None
+
+
+def boot_check_marker_path():
+    run_dir = os.environ.get("DELL_XPS_TOUCHPAD_HAPTICS_RUN_DIR")
+    base = Path(run_dir) if run_dir else DEFAULT_RUN_DIR
+    return base / BOOT_CHECK_MARKER_NAME
+
+
+def current_boot_id(path=None):
+    target = Path(path) if path is not None else BOOT_ID_PATH
+    try:
+        boot_id = target.read_text(encoding="utf-8").strip()
+        return boot_id or None
+    except OSError:
+        return None
+
+
+def i2c_hid_driver_dir():
+    override = os.environ.get("DELL_XPS_I2C_HID_DRIVER_PATH")
+    return Path(override) if override else I2C_HID_DRIVER_DIR
+
+
+def kmsg_path():
+    override = os.environ.get("DELL_XPS_TOUCHPAD_HAPTICS_KMSG")
+    return Path(override) if override else KMSG_PATH
+
+
+def resolve_i2c_hid_device(hidraw, hidraw_sysfs_dir=None):
+    if not hidraw:
+        return None
+    base_dir = Path(hidraw_sysfs_dir) if hidraw_sysfs_dir is not None else HIDRAW_SYSFS_DIR
+    device_path = base_dir / os.path.basename(str(hidraw)) / "device"
+    try:
+        current = device_path.resolve(strict=True)
+    except OSError:
+        return None
+
+    while True:
+        driver_link = current / "driver"
+        if driver_link.is_symlink():
+            try:
+                driver_name = driver_link.resolve(strict=False).name
+            except OSError:
+                driver_name = None
+            if driver_name == I2C_HID_DRIVER_NAME:
+                return current.name
+        if current.parent == current:
+            break
+        current = current.parent
+    return None
+
+
+def read_kernel_messages(path=None):
+    target = Path(path) if path is not None else kmsg_path()
+    try:
+        fd = os.open(target, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError:
+        return []
+
+    chunks = []
+    total_bytes = 0
+    max_bytes = 4 * 1024 * 1024
+    max_reads = 16384
+    epipe_retries = 0
+
+    try:
+        for _ in range(max_reads):
+            try:
+                data = os.read(fd, 8192)
+            except OSError as error:
+                if error.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    break
+                if error.errno == errno.EPIPE and epipe_retries < 8:
+                    epipe_retries += 1
+                    continue
+                break
+            if not data:
+                break
+            chunks.append(data)
+            total_bytes += len(data)
+            if total_bytes >= max_bytes:
+                break
+    finally:
+        os.close(fd)
+
+    text = b"".join(chunks).decode("utf-8", errors="replace")
+    return text.splitlines()
+
+
+def _strip_kmsg_header(line):
+    prefix, sep, rest = line.partition(";")
+    if sep:
+        fields = prefix.split(",")
+        if len(fields) >= 3 and all(field.isdigit() for field in fields[:3]):
+            return rest.strip()
+    return line.strip()
+
+
+def find_i2c_hid_init_error(i2c_dev, messages=None):
+    if not i2c_dev:
+        return None
+    if messages is None:
+        messages = read_kernel_messages()
+
+    marker = f"{I2C_HID_DRIVER_NAME} {i2c_dev}:"
+    for raw_line in messages:
+        if raw_line.startswith(" "):
+            continue
+        line = _strip_kmsg_header(raw_line)
+        marker_idx = line.find(marker)
+        if marker_idx == -1:
+            continue
+        detail = line[marker_idx + len(marker):].lower()
+        if any(pattern in detail for pattern in I2C_HID_INIT_ERRORS):
+            return line[marker_idx:]
+    return None
+
+
+def boot_check_already_done(marker_path=None):
+    if STATE["boot_check_done"]:
+        return True
+    path = Path(marker_path) if marker_path is not None else boot_check_marker_path()
+    if not path.exists():
+        return False
+    try:
+        content = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return True
+
+    marker_boot_id = None
+    for line in content.splitlines():
+        if line.startswith("boot_id="):
+            marker_boot_id = line.partition("=")[2].strip() or None
+            break
+
+    boot_id = current_boot_id()
+    if marker_boot_id is not None and boot_id is not None:
+        return marker_boot_id == boot_id
+    return True
+
+
+def record_boot_check(i2c_dev, status, error_line=None, marker_path=None):
+    STATE["boot_check_done"] = True
+    path = Path(marker_path) if marker_path is not None else boot_check_marker_path()
+    lines = []
+    boot_id = current_boot_id()
+    if boot_id:
+        lines.append(f"boot_id={boot_id}")
+    lines.append(f"status={status}")
+    lines.append(f"device={i2c_dev}")
+    if error_line:
+        lines.append(f"error={error_line}")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    except OSError as error:
+        print(
+            f"Failed to record boot check marker {path}: {error}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+
+def rebind_i2c_hid_device(i2c_dev, driver_dir=None, delay=None):
+    driver = Path(driver_dir) if driver_dir is not None else i2c_hid_driver_dir()
+    unbind_path = driver / "unbind"
+    bind_path = driver / "bind"
+    rebind_delay = RESET_REBIND_DELAY if delay is None else delay
+
+    if not unbind_path.exists() or not bind_path.exists():
+        print(
+            f"Cannot rebind {i2c_dev}: missing bind/unbind controls under {driver}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return False
+
+    try:
+        unbind_path.write_text(f"{i2c_dev}\n", encoding="utf-8")
+    except OSError as error:
+        print(
+            f"Failed to unbind {i2c_dev} via {unbind_path}: {error}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return False
+
+    if rebind_delay > 0:
+        time.sleep(rebind_delay)
+
+    try:
+        bind_path.write_text(f"{i2c_dev}\n", encoding="utf-8")
+    except OSError as error:
+        print(
+            f"Failed to rebind {i2c_dev} via {bind_path}: {error}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return False
+
+    return True
+
+
+def recover_if_boot_init_failed(
+    hidraw,
+    close_fds=None,
+    hidraw_sysfs_dir=None,
+    messages=None,
+    driver_dir=None,
+    marker_path=None,
+    delay=None,
+):
+    if STATE["startup_probe_done"] or boot_check_already_done(marker_path):
+        return False
+
+    i2c_dev = resolve_i2c_hid_device(hidraw, hidraw_sysfs_dir=hidraw_sysfs_dir)
+    if not i2c_dev:
+        return False
+
+    error_line = find_i2c_hid_init_error(i2c_dev, messages=messages)
+    if not error_line:
+        record_boot_check(i2c_dev, "clean", marker_path=marker_path)
+        return False
+
+    if close_fds is not None:
+        close_fds()
+
+    log(
+        f"Warning: detected pre-probe i2c_hid_acpi initialization error for {i2c_dev} ({error_line}); "
+        "attempting one-shot unbind/rebind recovery"
+    )
+    record_boot_check(i2c_dev, "reset-attempted", error_line=error_line, marker_path=marker_path)
+
+    if rebind_i2c_hid_device(i2c_dev, driver_dir=driver_dir, delay=delay):
+        log(f"Rebound {i2c_dev}; waiting for Synaptics haptic touchpad devices to return")
+        return True
+
+    log(
+        f"Automatic recovery rebind failed for {i2c_dev}; run 'dell-xps-touchpad-haptics reset' "
+        "or 'omarchy-restart-trackpad' if haptics are unresponsive"
+    )
+    return True
 
 
 def open_device_pair():
@@ -376,9 +637,25 @@ def main():
         hidraw_fd = None
         event_fd = None
 
+        def close_open_fds():
+            nonlocal hidraw_fd, event_fd
+            if event_fd is not None:
+                os.close(event_fd)
+                event_fd = None
+            if hidraw_fd is not None:
+                os.close(hidraw_fd)
+                hidraw_fd = None
+
         try:
             hidraw, event, hidraw_fd, event_fd = open_device_pair()
 
+            # Inspect kernel boot messages before HIDIOCGFEATURE, since probing
+            # write-only firmware itself emits an i2c_hid_acpi -121 log line.
+            if recover_if_boot_init_failed(hidraw, close_fds=close_open_fds):
+                time.sleep(RESET_REBIND_DELAY)
+                continue
+
+            STATE["startup_probe_done"] = True
             log(
                 f"Haptic touchpad ready hidraw={hidraw} input={event} level={level_for_intensity(STATE['intensity'])} intensity={STATE['intensity']} debug={int(DEBUG)} config={STATE['config_path']}"
             )
@@ -435,10 +712,7 @@ def main():
         except KeyboardInterrupt:
             return
         finally:
-            if event_fd is not None:
-                os.close(event_fd)
-            if hidraw_fd is not None:
-                os.close(hidraw_fd)
+            close_open_fds()
 
 
 if __name__ == "__main__":
