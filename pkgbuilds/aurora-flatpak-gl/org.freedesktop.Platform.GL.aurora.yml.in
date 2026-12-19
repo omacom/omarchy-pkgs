@@ -1,0 +1,202 @@
+# Aurora Mesa as a Flatpak GL driver extension.
+#
+# Built from the same omacom/mesa commit as pkgbuilds/mesa-aurora against the
+# Freedesktop runtime @BRANCH@, providing Aurora Gallium, Zink, llvmpipe,
+# Borealis (Aurora Vulkan), lavapipe (swrast), and the Vulkan device-select
+# layer (without softpipe or video codecs). build-extension.sh fills in the
+# branch and commit, builds with flatpak-builder and exports to a local OSTree
+# repository.
+#
+# The CL compilers need LLVMSPIRVLib, libclc and SPIRV-Tools, which the SDK
+# does not ship. They are built here for the build only and cleaned out; the
+# extension itself carries Mesa and the libLLVM it links (for llvmpipe and
+# lavapipe), as Flathub's GL.default does.
+id: org.freedesktop.Platform.GL.aurora
+branch: '@BRANCH@'
+runtime: org.freedesktop.Platform
+runtime-version: '@BRANCH@'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.llvm22
+build-extension: true
+separate-locales: false
+appstream-compose: false
+build-options:
+  prefix: /usr/lib/aarch64-linux-gnu/GL/aurora
+  libdir: /usr/lib/aarch64-linux-gnu/GL/aurora/lib
+  prepend-path: /usr/lib/aarch64-linux-gnu/GL/aurora/bin:/usr/lib/sdk/llvm22/bin
+  prepend-ld-library-path: /usr/lib/aarch64-linux-gnu/GL/aurora/lib:/usr/lib/sdk/llvm22/lib
+  prepend-pkg-config-path: /usr/lib/aarch64-linux-gnu/GL/aurora/lib/pkgconfig:/usr/lib/aarch64-linux-gnu/GL/aurora/share/pkgconfig
+  # flatpak-builder strips with the host's tools, which cannot read aarch64
+  # objects on an x86_64 builder. Build without -g and strip Mesa in the
+  # sandbox instead (post-install below).
+  cflags: -O2 -pipe
+  cflags-override: true
+  cxxflags: -O2 -pipe
+  cxxflags-override: true
+  no-debuginfo: true
+  strip: false
+cleanup:
+  - /bin
+  - /include
+  - /lib/cmake
+  - /lib/pkgconfig
+  - /share/pkgconfig
+  - /share/wayland-protocols
+  - /share/clc
+  - /share/build-python
+  - /share/doc
+  - /share/man
+  - '*.a'
+  - '*.la'
+  - /lib/libSPIRV-Tools-shared.so
+modules:
+  - name: spirv-headers
+    buildsystem: cmake-ninja
+    builddir: true
+    sources:
+      - type: git
+        url: https://github.com/KhronosGroup/SPIRV-Headers.git
+        tag: vulkan-sdk-1.4.341.0
+        commit: 04f10f650d514df88b76d25e83db360142c7b174
+
+  - name: spirv-tools
+    buildsystem: cmake-ninja
+    builddir: true
+    config-opts:
+      - -DCMAKE_BUILD_TYPE=Release
+      - -DSPIRV-Headers_SOURCE_DIR=/usr/lib/aarch64-linux-gnu/GL/aurora
+      - -DSPIRV_SKIP_TESTS=ON
+      - -DSPIRV_SKIP_EXECUTABLES=ON
+      - -DSPIRV_WERROR=OFF
+      - -DBUILD_SHARED_LIBS=OFF
+      - -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+    sources:
+      - type: git
+        url: https://github.com/KhronosGroup/SPIRV-Tools.git
+        tag: vulkan-sdk-1.4.341.0
+        commit: fbe4f3ad913c44fe8700545f8ffe35d1382b7093
+
+  - name: spirv-llvm-translator
+    buildsystem: cmake-ninja
+    builddir: true
+    config-opts:
+      - -DCMAKE_BUILD_TYPE=Release
+      - -DLLVM_DIR=/usr/lib/sdk/llvm22/lib/cmake/llvm
+      # The translator needs the newer headers named in its
+      # spirv-headers-tag.conf.
+      - -DLLVM_EXTERNAL_SPIRV_HEADERS_SOURCE_DIR=/run/build/spirv-llvm-translator/spirv-headers
+      - -DLLVM_SPIRV_INCLUDE_TESTS=OFF
+      - -DBUILD_SHARED_LIBS=OFF
+      - -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+    sources:
+      - type: git
+        url: https://github.com/KhronosGroup/SPIRV-LLVM-Translator.git
+        tag: v22.1.7
+        commit: b4c9189bcba7ed9a1189d6a2c27edc3d9a3d5277
+      - type: git
+        url: https://github.com/KhronosGroup/SPIRV-Headers.git
+        commit: 575b6512579ebde466ed3dfc04e413439d14d95d
+        dest: spirv-headers
+
+  - name: libclc
+    buildsystem: cmake-ninja
+    builddir: true
+    subdir: libclc
+    config-opts:
+      - -DCMAKE_BUILD_TYPE=Release
+      - -DLLVM_DIR=/usr/lib/sdk/llvm22/lib/cmake/llvm
+      - -DLIBCLC_TARGETS_TO_BUILD=spirv-mesa3d-;spirv64-mesa3d-
+      - -DLLVM_SPIRV=/usr/lib/aarch64-linux-gnu/GL/aurora/bin/llvm-spirv
+    sources:
+      - type: archive
+        url: https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.8/llvm-project-22.1.8.src.tar.xz
+        sha256: 922f1817a0df7b1489272d18134ee0087a8b068828f87ac63b9861b1a9965888
+
+  # Mesa's code generators need PyYAML, which the SDK does not ship. The pure
+  # Python package is enough; it is on PYTHONPATH for the Mesa build only.
+  - name: pyyaml
+    buildsystem: simple
+    build-commands:
+      - mkdir -p ${FLATPAK_DEST}/share/build-python
+      - cp -r lib/yaml ${FLATPAK_DEST}/share/build-python/
+    sources:
+      - type: archive
+        url: https://files.pythonhosted.org/packages/05/8e/961c0007c59b8dd7729d542c61a4d537767a59645b82a0b521206e1e25c2/pyyaml-6.0.3.tar.gz
+        sha256: d76623373421df22fb4cf8817020cbb7ef15c725b9d5e45f17e189bfc384190f
+
+  # Mesa needs wayland-protocols >= 1.50; build-only, cleaned out after Mesa.
+  - name: wayland-protocols
+    buildsystem: meson
+    builddir: true
+    config-opts:
+      - -Dtests=false
+    sources:
+      - type: git
+        url: https://gitlab.freedesktop.org/wayland/wayland-protocols.git
+        tag: '1.50'
+        commit: 3eab2dccf4bfdd85c16d312a6c8c8fbc2a6e73a8
+
+  - name: mesa
+    buildsystem: meson
+    builddir: true
+    build-options:
+      env:
+        MESA_GIT_SHA1_OVERRIDE: '@COMMIT@'
+        PYTHONPATH: /usr/lib/aarch64-linux-gnu/GL/aurora/share/build-python
+    config-opts:
+      - --buildtype=release
+      - -Db_ndebug=true
+      - -Dplatforms=x11,wayland
+      - -Dgallium-drivers=aurora,llvmpipe,zink
+      - -Dvulkan-drivers=aurora,swrast
+      - -Dvulkan-layers=device-select
+      - -Dgallium-va=disabled
+      - -Dgallium-rusticl=false
+      - -Dteflon=false
+      - -Dgles1=enabled
+      - -Dgles2=enabled
+      - -Dopengl=true
+      - -Dgbm=enabled
+      - -Dglx=dri
+      - -Degl=enabled
+      - -Dglvnd=enabled
+      - -Dllvm=enabled
+      - -Dshared-llvm=enabled
+      - -Dspirv-tools=enabled
+      - -Dmicrosoft-clc=disabled
+      - -Dintel-rt=disabled
+      - -Dvalgrind=disabled
+      - -Dlibunwind=disabled
+      - -Dlmsensors=disabled
+      - -Dandroid-libbacktrace=disabled
+      - -Dbuild-tests=false
+      # SPIRV-Tools writes libdir into its .pc files as ${prefix}/<absolute
+      # libdir>, so name the directory for the linker here.
+      - -Dc_link_args=-L/usr/lib/aarch64-linux-gnu/GL/aurora/lib
+      - -Dcpp_link_args=-L/usr/lib/aarch64-linux-gnu/GL/aurora/lib
+    sources:
+      - type: git
+        url: https://github.com/omacom/mesa.git
+        commit: '@COMMIT@'
+    post-install:
+      # The GL extension point merges vulkan/icd.d, glvnd/egl_vendor.d and
+      # lib/dri from every enabled driver, highest priority first. Ship
+      # aurora_icd.aarch64.json for Borealis and shadow GL.default's
+      # asahi_icd.aarch64.json with a non-ICD mask so the merged directory
+      # exposes Borealis without needing a global VK_DRIVER_FILES override.
+      - mkdir -p ${FLATPAK_DEST}/vulkan ${FLATPAK_DEST}/glvnd
+      - mv ${FLATPAK_DEST}/share/vulkan/icd.d ${FLATPAK_DEST}/vulkan/icd.d
+      - test -f "${FLATPAK_DEST}/vulkan/icd.d/aurora_icd.aarch64.json"
+      - test ! -e "${FLATPAK_DEST}/vulkan/icd.d/asahi_icd.aarch64.json"
+      - printf '{"comment":"Masked by org.freedesktop.Platform.GL.aurora; Borealis is loaded via aurora_icd.aarch64.json."}\n' > "${FLATPAK_DEST}/vulkan/icd.d/asahi_icd.aarch64.json"
+      - mv ${FLATPAK_DEST}/share/vulkan/implicit_layer.d ${FLATPAK_DEST}/vulkan/implicit_layer.d
+      - mv ${FLATPAK_DEST}/share/glvnd/egl_vendor.d ${FLATPAK_DEST}/glvnd/egl_vendor.d
+      - sed -i "s|\"libEGL_mesa.so.0\"|\"${FLATPAK_DEST}/lib/libEGL_mesa.so.0\"|" ${FLATPAK_DEST}/glvnd/egl_vendor.d/50_mesa.json
+      - install -m644 /usr/lib/sdk/llvm22/lib/libLLVM.so.22.1 ${FLATPAK_DEST}/lib/
+      # Give the loader a Mesa-only search directory. Never put the SDK's
+      # LLVM or the entire extension ahead of application libraries.
+      - (cd "${FLATPAK_DEST}/lib" && mkdir -p mesa && for so in libEGL_mesa.so.0 libGLX_mesa.so.0 libgbm.so.1 libgallium*.so*; do test -f "$so" && ln -s "../$so" "mesa/$so" || exit 1; done)
+      - find ${FLATPAK_DEST}/lib -name '*.so*' -type f -exec strip --strip-unneeded {} +
+      - install -Dm644 /usr/lib/sdk/llvm22/share/licenses/org.freedesktop.Sdk.Extension.llvm22/llvm/LICENSE.TXT ${FLATPAK_DEST}/share/licenses/llvm/LICENSE.TXT
+      - install -Dm644 ../docs/license.rst ${FLATPAK_DEST}/share/licenses/mesa/license.rst

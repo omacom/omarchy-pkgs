@@ -12,7 +12,8 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-NAMES = ['linux-aurora', 'aurora-userpages', 'mesa-aurora', 'mesa-aurora-fex-guest', 'aura', 'm1n1-aurora', 'uboot-aurora', 'aurora-bless',
+NAMES = ['linux-aurora', 'aurora-userpages', 'mesa-aurora', 'mesa-aurora-fex-guest', 'aurora-flatpak-gl',
+         'aura', 'm1n1-aurora', 'uboot-aurora', 'aurora-bless',
          'speakerguardd', 'aurora-audio', 'alsa-ucm-conf-aurora', 'omarchy-aurora-firmware',
          'speakersafetyd', 'bankstown', 'triforce-lv2', 'lzfse', 'aurora-scripts', 'aurora-fwextract',
          'muvm', 'fex-emu', 'fex-emu-rootfs-arch', 'widevine']
@@ -117,7 +118,7 @@ class EdgeMetadataTests(unittest.TestCase):
                 self.assertEqual(build_dependencies.strip(), '')
 
     def test_local_kernel_and_firmware_inputs_match_recipe_checksums(self):
-        for name in ('linux-aurora', 'mesa-aurora', 'mesa-aurora-fex-guest', 'fex-emu', 'omarchy-aurora-firmware'):
+        for name in ('linux-aurora', 'mesa-aurora', 'mesa-aurora-fex-guest', 'aurora-flatpak-gl', 'fex-emu', 'omarchy-aurora-firmware'):
             package = next(iter(srcinfo(name).values()))
             sources, digests = package['source'], package['sha256sums']
             self.assertEqual(len(sources), len(digests))
@@ -566,6 +567,38 @@ class EdgeMetadataTests(unittest.TestCase):
         service = (ROOT / 'pkgbuilds' / 'mesa-aurora-fex-guest' / 'aurora-fex-mesa.service').read_text()
         self.assertIn('ConditionPathIsDirectory=/usr/share/guestos/fex-mesa/usr/lib32', service)
         self.assertNotIn('ConditionPathExists=/usr/share/guestos/fex-mesa/graphics_provider.json', service)
+
+    def test_aurora_flatpak_gl_matches_mesa_aurora_lockstep(self):
+        mesa = srcinfo('mesa-aurora')['mesa-aurora']
+        gl = srcinfo('aurora-flatpak-gl')['aurora-flatpak-gl']
+        self.assertEqual(gl['epoch'], mesa['epoch'])
+        self.assertEqual(gl['pkgver'], mesa['pkgver'])
+        self.assertEqual(gl['url'], mesa['url'])
+        self.assertEqual(gl['arch'], ['aarch64'])
+        self.assertEqual(gl['groups'], ['omarchy-platform-apple-silicon'])
+        self.assertEqual(
+            gl['depends'],
+            ['flatpak', 'python', 'linux-aurora>=7.3.0', 'mesa-aurora', 'vulkan-aurora'],
+        )
+        build_dependencies = subprocess.check_output(
+            ['bash', '-c', 'source "$1"; printf "%s\\n" "${depends[@]}"',
+             'fixture', str(ROOT / 'pkgbuilds' / 'aurora-flatpak-gl' / 'PKGBUILD')], text=True)
+        self.assertEqual(build_dependencies.strip(), '')
+        mesa_commit = next(s for s in mesa['source'] if '#commit=' in s).split('#commit=', 1)[1]
+        recipe = (ROOT / 'pkgbuilds' / 'aurora-flatpak-gl' / 'PKGBUILD').read_text()
+        gl_commit = next(line.split('=', 1)[1] for line in recipe.splitlines()
+                         if line.startswith('_commit='))
+        self.assertEqual(gl_commit, mesa_commit)
+        for var in ('_flathub_platform_2608_commit', '_flathub_sdk_2608_commit', '_flathub_llvm22_2608_commit'):
+            pin = next(line.split('=', 1)[1] for line in recipe.splitlines()
+                       if line.startswith(f'{var}='))
+            self.assertRegex(pin, r'^[0-9a-f]{64}$')
+        manifest = (ROOT / 'pkgbuilds' / 'aurora-flatpak-gl' / 'org.freedesktop.Platform.GL.aurora.yml.in').read_text()
+        self.assertIn('- -Dgallium-drivers=aurora,llvmpipe,zink', manifest)
+        self.assertIn('- -Dvulkan-drivers=aurora,swrast', manifest)
+        self.assertIn('url: https://github.com/omacom/mesa.git', manifest)
+        self.assertIn("commit: '@COMMIT@'", manifest)
+        self.assertNotIn('|| true', manifest)
 
 
 if __name__ == '__main__':
