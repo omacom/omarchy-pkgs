@@ -15,6 +15,9 @@ with tempfile.TemporaryDirectory(prefix="hermes-runtime-check-") as temporary:
     destination = root / "scripts/desktop-update/posix.sh"
     destination.parent.mkdir(parents=True)
     shutil.copyfile(source / "scripts/desktop-update/posix.sh", destination)
+    marker = source / "scripts/desktop-update/marker.sh"
+    if marker.is_file():
+        shutil.copyfile(marker, destination.with_name("marker.sh"))
     # Omarchy's installer requires the patch and accepts an upstreamed fix
     # through its reverse check. Verify that path without changing the release.
     subprocess.run(["git", "apply", "--reverse", "--check", str(patch_file.resolve())], cwd=root, check=True)
@@ -54,7 +57,7 @@ Path(os.environ["TEST_OUTPUT"]).write_text(json.dumps({
                         if isinstance(node, ast.FunctionDef) and node.name == "_desktop_launch_options")
     constants = [node for node in upstream.body if isinstance(node, ast.Assign)
                  and any(isinstance(target, ast.Name)
-                         and target.id in ("_LINUX_PASSWORD_STORES", "_GPU_FLAG_WORDS")
+                         and target.id in ("_LINUX_PASSWORD_STORES", "_GPU_FLAG_WORDS", "_A11Y_OFF_WORDS")
                          for target in node.targets)]
     helper = "import os, shlex\n" + "\n".join(map(ast.unparse, constants)) + "\n" + ast.unparse(option_parser) + "\n"
     (module / "main.py").write_text(helper)
@@ -130,22 +133,23 @@ def with_hermes_node_path(env=None):
                  expected_args=config_flags, store="basic", gpu="0", ozone="wayland")
     config.write_text(json.dumps({"desktop": {"electron_flags": ["--ozone-platform=x11"], "disable_gpu": False}}))
     check_launch(overrides=wayland, expected_args=["--ozone-platform=x11"], gpu="0")
-    # New upstream revisions expose the same helper from main_desktop instead.
+    # New upstream revisions expose the same helper from main_desktop instead,
+    # returning a fifth option (renderer accessibility) where older ones returned four.
     (module / "main_desktop.py").write_text(helper)
     (module / "main.py").write_text('raise AssertionError("old helper import after update")\n')
     check_launch([url], wayland, ["--ozone-platform=x11", url], gpu="0")
-    # Later runtimes return a fifth option, the renderer accessibility switch.
-    (module / "main_desktop.py").write_text(helper + '''
-_first_four = _desktop_launch_options
-def _desktop_launch_options():
-    from hermes_cli.config import load_config
-    return (*_first_four(), load_config()["desktop"].get("renderer_accessibility", True))
-''')
-    check_launch([url], wayland, ["--ozone-platform=x11", url], gpu="0")
     config.write_text(json.dumps({"desktop": {"renderer_accessibility": False}}))
+    check_launch(overrides=wayland, expected_args=["--ozone-platform=wayland"], a11y="0")
+    config.write_text(json.dumps({"desktop": {"renderer_accessibility": "off"}}))
     check_launch(overrides=wayland, expected_args=["--ozone-platform=wayland"], a11y="0")
     check_launch(overrides={**wayland, "HERMES_DESKTOP_RENDERER_ACCESSIBILITY": "1"},
                  expected_args=["--ozone-platform=wayland"], a11y="1")
+    (module / "main_desktop.py").write_text(helper + '''
+_current = _desktop_launch_options
+def _desktop_launch_options():
+    return _current()[:4]
+''')
+    check_launch(overrides=wayland, expected_args=["--ozone-platform=wayland"])
     (module / "main_desktop.py").write_text(helper)
     config.unlink()
     (module / "main_desktop.py").write_text(helper + '\nimport os\nos.environ.update(' + repr({
@@ -252,15 +256,68 @@ def load_config():
     fallback_launcher.write_text(launcher.read_text().replace("/opt/hermes-desktop/Hermes", str(fallback)))
     launch = ["bash", str(fallback_launcher)]
     executable.unlink()
-    # Only the packaged app is told to skip an existing Hermes, unless the environment already says.
-    check_launch([url], wayland, ["--ozone-platform=wayland", url], ignore="1")
-    check_launch([url], {**wayland, "HERMES_DESKTOP_IGNORE_EXISTING": "0"}, ["--ozone-platform=wayland", url],
-                 ignore="0")
+    # With a runtime under HERMES_HOME, the packaged fallback opens it rather than
+    # re-entering first-run setup; an explicit override still passes through.
+    check_launch([url], wayland, ["--ozone-platform=wayland", url])
+    check_launch([url], {**wayland, "HERMES_DESKTOP_IGNORE_EXISTING": "1"}, ["--ozone-platform=wayland", url],
+                 ignore="1")
     (module / "main_desktop.py").write_text('raise ImportError("incomplete Python dependencies")\n')
+    check_launch([url], wayland, ["--ozone-platform=wayland", url])
+    shutil.rmtree(runtime / "venv")
+    # Current standalone installs publish .hermes/bin/hermes + a committed venv with no seeded app,
+    # and the packaged fallback must load saved desktop settings through that committed environment.
+    (module / "main_desktop.py").write_text(helper)
+    config.write_text(json.dumps({"desktop": {"disable_gpu": True}}))
+    standalone_cli = runtime / ".hermes/bin/hermes"
+    standalone_cli.parent.mkdir(parents=True)
+    pm.mkdir()
+    (pm / "__init__.py").touch()
+    (pm / "environments.py").write_text(
+        "from pathlib import Path\n"
+        f"def committed_venv(project_root): return Path({str(environment)!r})\n")
+    standalone_cli.write_text(f'#!/bin/sh\nexec {shlex.join([str(store_python), "-I", "-c", bootstrap])} "$@"\n')
+    standalone_cli.chmod(0o755)
+    check_launch([url], wayland, ["--ozone-platform=wayland", url], gpu="1")
+    config.unlink()
+    # A broken local CLI shim (missing managed Python or committed venv) must still isolate
+    # the packaged app so Electron cannot fall through to another checkout via ~/.local/bin/hermes.
+    broken_command = [str(root / "missing-store-python"), "-I", "-c", "import sys"]
+    broken_bootstrap = ("import json, sys\n"
+                        "if sys.argv[1:] == ['--print-runtime-command']:\n"
+                        f"    print(json.dumps({broken_command!r}))\n")
+    standalone_cli.write_text(f'#!/bin/sh\nexec {shlex.join([str(store_python), "-I", "-c", broken_bootstrap])} "$@"\n')
+    standalone_cli.chmod(0o755)
+    check_launch([url], wayland, ["--ozone-platform=wayland", url], ignore="1")
+    # Even with leftover legacy venv/bin/hermes + venv/bin/python beside a broken current shim,
+    # Electron probes the broken current shim first, so the launcher must stay isolated.
+    stale_py = runtime / "venv/bin/python"
+    stale_py.parent.mkdir(parents=True)
+    stale_py.symlink_to(sys.executable)
+    stale_cli = runtime / "venv/bin/hermes"
+    stale_cli.write_text("#!/bin/sh\nexit 0\n")
+    stale_cli.chmod(0o755)
+    check_launch([url], wayland, ["--ozone-platform=wayland", url], ignore="1")
+    # A non-executable regular file at .hermes/bin/hermes also masks legacy venv/bin/hermes
+    # in Electron, so the launcher must stay isolated there too.
+    standalone_cli.chmod(0o644)
+    check_launch([url], wayland, ["--ozone-platform=wayland", url], ignore="1")
+    # A PM checkout (pm/ present) with missing .hermes/bin/hermes must never fall back
+    # to a leftover legacy venv/bin/hermes, matching Electron's legacyInstallationLauncher().
+    standalone_cli.unlink()
     check_launch([url], wayland, ["--ozone-platform=wayland", url], ignore="1")
     shutil.rmtree(runtime / "venv")
+    shutil.rmtree(pm)
+    # A directory at the CLI path is not an executable CLI and must still trigger first-run setup.
+    standalone_cli.mkdir()
     check_launch(overrides={"ELECTRON_RUN_AS_NODE": "1", "PYTHONPATH": "/invalid", "PYTHONHOME": "/invalid"},
                  ignore="1")
+    shutil.rmtree(runtime / ".hermes")
+    # Without a runtime under HERMES_HOME, the packaged fallback skips any unrelated
+    # hermes on PATH unless the environment already says otherwise.
+    check_launch(overrides={"ELECTRON_RUN_AS_NODE": "1", "PYTHONPATH": "/invalid", "PYTHONHOME": "/invalid"},
+                 ignore="1")
+    check_launch([url], {**wayland, "HERMES_DESKTOP_IGNORE_EXISTING": "0"}, ["--ozone-platform=wayland", url],
+                 ignore="0")
     check_namespace_failure()
 
     gate = ["bash", str(destination), "--self-test-gate", "--install-root", str(runtime),

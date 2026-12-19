@@ -17,34 +17,27 @@ runtime="$hermes_home/hermes-agent"
 # Hermes itself, open the newest.
 native=""
 for candidate in "$runtime"/apps/desktop/release/{linux-unpacked,linux-arm64-unpacked}/Hermes; do
-  if [[ -x $candidate && ( -z $native || $candidate -nt $native ) ]]; then
+  if [[ -f $candidate && -x $candidate && ( -z $native || $candidate -nt $native ) ]]; then
     native=$candidate
   fi
 done
-# Current runtimes publish their CLI as .hermes/bin/hermes and keep their
-# environments under installs/; older ones had a venv inside the checkout.
-cli="$runtime/.hermes/bin/hermes"
-[[ -x $cli ]] || cli="$runtime/venv/bin/hermes"
-if [[ -z $native || ! -x $cli ]]; then
-  native=/opt/hermes-desktop/Hermes
-  # Only the packaged app, built from the release commit rather than the runtime's
-  # checkout, is told to skip an existing Hermes.
-  export HERMES_DESKTOP_IGNORE_EXISTING=${HERMES_DESKTOP_IGNORE_EXISTING:-1}
-fi
-
 # Both app locations use namespaces, never a user-writable setuid helper.
 if ! timeout 5 unshare --user --map-root-user true 2>/dev/null; then
   echo "Hermes Desktop requires working unprivileged user namespaces for its sandbox." >&2
   exit 1
 fi
 
+# Current runtimes publish their CLI as .hermes/bin/hermes and keep their
+# environments under installs/; older ones had a venv inside the checkout.
 # Current launchers expose their store interpreter through a read-only machine
-# boundary. Use that interpreter to ask PM for the committed dependency venv;
-# a venv/ still in the checkout predates it and is only the fallback.
+# boundary, which asks PM for the committed dependency venv.
+cli=""
 runtime_python=""
-if [[ -x $runtime/.hermes/bin/hermes ]]; then
-  runtime_command=$("$runtime/.hermes/bin/hermes" --print-runtime-command 2>/dev/null || true)
-  store_python=$(/usr/bin/python - "$runtime_command" <<'PY' 2>/dev/null || true
+if [[ -f $runtime/.hermes/bin/hermes ]]; then
+  if [[ -x $runtime/.hermes/bin/hermes ]]; then
+    cli="$runtime/.hermes/bin/hermes"
+    runtime_command=$("$cli" --print-runtime-command 2>/dev/null || true)
+    store_python=$(/usr/bin/python - "$runtime_command" <<'PY' 2>/dev/null || true
 import json
 import sys
 
@@ -52,9 +45,9 @@ command = json.loads(sys.argv[1])
 if isinstance(command, list) and command and isinstance(command[0], str):
     print(command[0])
 PY
-  )
-  if [[ -x $store_python ]]; then
-    runtime_python=$("$store_python" -I - "$runtime" <<'PY' 2>/dev/null || true
+    )
+    if [[ -f $store_python && -x $store_python ]]; then
+      runtime_python=$("$store_python" -I - "$runtime" <<'PY' 2>/dev/null || true
 from pathlib import Path
 import sys
 
@@ -66,16 +59,28 @@ environment = committed_venv(runtime)
 if environment is not None:
     print(environment / "bin/python")
 PY
-    )
+      )
+    fi
   fi
+elif [[ ! -e $runtime/pm && -f $runtime/venv/bin/hermes && -x $runtime/venv/bin/hermes ]]; then
+  cli="$runtime/venv/bin/hermes"
+  runtime_python="$runtime/venv/bin/python"
 fi
-[[ -x $runtime_python ]] || runtime_python="$runtime/venv/bin/python"
 
 python=/usr/bin/python
-if [[ -n $runtime_python && -x $runtime_python && -f $runtime/hermes_cli/main.py ]]; then
+if [[ -n $cli && -f $runtime_python && -x $runtime_python && -f $runtime/hermes_cli/main.py ]]; then
   python="$runtime_python"
 else
   runtime=""
+fi
+if [[ -z $native || -z $runtime ]]; then
+  native=/opt/hermes-desktop/Hermes
+fi
+if [[ -z $runtime ]]; then
+  # Without a working runtime under HERMES_HOME, keep the packaged app off an
+  # unrelated hermes on PATH so first-run setup runs instead of falling through
+  # to another checkout; once a runtime works there, let the packaged app open it.
+  export HERMES_DESKTOP_IGNORE_EXISTING=${HERMES_DESKTOP_IGNORE_EXISTING:-1}
 fi
 exec "$python" - "$native" "$runtime" "$@" <<'PY'
 import os
