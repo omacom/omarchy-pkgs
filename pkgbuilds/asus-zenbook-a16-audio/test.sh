@@ -37,6 +37,8 @@ topology="$pkgdir/usr/lib/firmware/updates/qcom/glymur/GLYMUR-ASUS-Zenbook-A16-U
 built_depends=$(cd "$package_dir" && package_asus-zenbook-a16-audio >/dev/null 2>&1; printf '%s\n' "${depends[@]}")
 grep -qxF 'linux-firmware-qcom>=20261019-1.1' <<<"$built_depends" ||
   fail "the built package needs the linux-firmware-qcom that ships the base topology"
+grep -qxF 'linux-omarchy>=7.3.8-5' <<<"$built_depends" ||
+  fail "the built package needs the linux-omarchy with WCD9378 headset detection"
 
 ucm="$pkgdir/usr/share/alsa/ucm2/conf.d/glymur/ASUSTeKCOMPUTERINC.-ZenbookA16UX3607OA-1.0-UX3607OA.conf"
 [[ -f $ucm && ! -L $ucm ]] || fail "the UCM profile is a file"
@@ -60,10 +62,8 @@ grep -qF 'JackControl "DP0 Jack"' "$hifi" || fail "HDMI0 uses the DP0 jack"
 grep -qF 'JackControl "DP1 Jack"' "$hifi" || fail "HDMI1 uses the DP1 jack"
 grep -qF 'JackControl "DP2 Jack"' "$hifi" || fail "HDMI2 uses the DP2 jack"
 grep -qF 'JackControl "Headphone Jack"' "$hifi" || fail "Headphones uses the headphone jack"
-grep -qF 'JackControl "Headphone Jack"' "$hifi" || fail "Headset uses the headphone jack"
-if grep -q 'JackHWMute "Mic"' "$hifi"; then
-  fail "the Headset device mutes the built-in microphone"
-fi
+grep -qF 'JackControl "Mic Jack"' "$hifi" || fail "Headset uses the mic jack"
+grep -qF 'JackHWMute "Mic"' "$hifi" || fail "the Headset device mutes the built-in microphone"
 
 # Stock A16 safety: optional devices and their verb routes must be behind a
 # ControlExists guard, or ACP's probe of an unopenable PCM rejects the whole

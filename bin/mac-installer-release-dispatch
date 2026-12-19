@@ -46,6 +46,13 @@ done
 notice() { echo "::notice title=Mac installer release dispatch::$1"; }
 warning() { echo "::warning title=Mac installer release dispatch::$1"; }
 
+VERSION_RE='^([0-9]+:)?[A-Za-z0-9._+]+-[0-9]+(\.[0-9]+)?$'
+package_version() {
+  local v=$1
+  [[ $v =~ $VERSION_RE ]] || return 1
+  printf '%s\n' "${v%-*}"
+}
+
 if ! jq -e '
   type == "object"
   and (.slots | type == "array")
@@ -91,24 +98,56 @@ case $kind in
 esac
 
 # File names, without .pkg.tar.zst, are <name>-<pkgver>-<pkgrel>-<arch>; a
-# pkgver may carry an epoch (1:2.0) but never a dash.
-touched=$(jq -c --arg ch "$channel" '
+# pkgver may carry an epoch (1:2.0) but never a dash. Fail closed if any
+# published entry in this slot is malformed so a broken sibling name is never
+# silently dropped into a partial promotion.
+parsed=$(jq -c --arg ch "$channel" '
   [.slots[]
    | select(.mirror == $ch and .arch == "aarch64" and .status == "published")
    | (.packages // [])[]
-   | strings
-   | capture("^(?<name>.+)-(?<version>[^-]+-[^-]+)-(?<arch>[^-]+)$")
-   | select(.name == "omarchy" or .name == "omarchy-settings")
-   | {key: .name, value: .version}]
-  | from_entries' "$RECORD")
+   | if type != "string" then
+       {invalid: tojson}
+     else
+       ([capture("\\A(?<name>[A-Za-z0-9@._+-]+)-(?<version>([0-9]+:)?[A-Za-z0-9._+]+-[0-9]+(\\.[0-9]+)?)-(?<arch>aarch64|any)\\z")] | .[0]) as $m
+       | if $m == null then
+           {invalid: .}
+         elif $m.name == "omarchy" or $m.name == "omarchy-settings" then
+           {name: $m.name, version: $m.version}
+         else
+           empty
+         end
+     end]' "$RECORD")
 
-rec_omarchy=$(jq -r '.omarchy // ""' <<<"$touched")
-rec_settings=$(jq -r '."omarchy-settings" // ""' <<<"$touched")
+if jq -e 'any(.[]; has("invalid"))' <<<"$parsed" >/dev/null; then
+  invalid_entry=$(jq -r 'first(.[] | select(has("invalid")) | .invalid)' <<<"$parsed")
+  warning "invalid package entry in $channel/aarch64 record (${invalid_entry:-<empty>}); nothing sent"
+  exit 0
+fi
+
+omarchy_count=$(jq -r '[.[] | select(.name == "omarchy")] | length' <<<"$parsed")
+settings_count=$(jq -r '[.[] | select(.name == "omarchy-settings")] | length' <<<"$parsed")
+if (( omarchy_count > 1 || settings_count > 1 )); then
+  warning "duplicate omarchy release entry in $channel/aarch64 record; nothing sent"
+  exit 0
+fi
+
+rec_omarchy=$(jq -r '[.[] | select(.name == "omarchy") | .version][0] // ""' <<<"$parsed")
+rec_settings=$(jq -r '[.[] | select(.name == "omarchy-settings") | .version][0] // ""' <<<"$parsed")
 if [[ -z $rec_omarchy && -z $rec_settings ]]; then
   notice "no omarchy release package was published into $channel/aarch64; nothing sent"
   exit 0
 fi
-if [[ -n $rec_omarchy && -n $rec_settings && $rec_omarchy != "$rec_settings" ]]; then
+rec_omarchy_pkgver=""
+rec_settings_pkgver=""
+if [[ -n $rec_omarchy ]] && ! rec_omarchy_pkgver=$(package_version "$rec_omarchy"); then
+  warning "invalid omarchy version in $channel/aarch64 record ($rec_omarchy); nothing sent"
+  exit 0
+fi
+if [[ -n $rec_settings ]] && ! rec_settings_pkgver=$(package_version "$rec_settings"); then
+  warning "invalid omarchy-settings version in $channel/aarch64 record ($rec_settings); nothing sent"
+  exit 0
+fi
+if [[ -n $rec_omarchy && -n $rec_settings && $rec_omarchy_pkgver != "$rec_settings_pkgver" ]]; then
   warning "mismatched release pair in $channel/aarch64 record (omarchy=$rec_omarchy, omarchy-settings=$rec_settings); nothing sent"
   exit 0
 fi
@@ -175,7 +214,12 @@ done < <(awk '
   END { if (name != "" && version != "") print name "\t" version }
 ' <<<"$descs")
 
-if [[ -z $db_omarchy || -z $db_settings || $db_omarchy != "$db_settings" ]]; then
+db_omarchy_pkgver=""
+db_settings_pkgver=""
+if [[ -z $db_omarchy || -z $db_settings ]] ||
+  ! db_omarchy_pkgver=$(package_version "$db_omarchy") ||
+  ! db_settings_pkgver=$(package_version "$db_settings") ||
+  [[ $db_omarchy_pkgver != "$db_settings_pkgver" ]]; then
   notice "live $channel/aarch64 database does not serve a matching pair (omarchy=${db_omarchy:-none}, omarchy-settings=${db_settings:-none}); nothing sent"
   exit 0
 fi
@@ -239,7 +283,9 @@ status=$(printf 'header = "Authorization: Bearer %s"\n' "$MAC_INSTALLER_DISPATCH
     -X POST -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" \
     --data "$body" "https://api.github.com/repos/$REPOSITORY/dispatches") || status=000
 if [[ $status == 204 ]]; then
-  echo "==> Notified $REPOSITORY ($EVENT_TYPE): $channel $release_tag (final_tag_on_rc=$final_tag_on_rc, omarchy $omarchy_ver)"
+  ver_summary="omarchy $omarchy_ver"
+  [[ $omarchy_ver == "$settings_ver" ]] || ver_summary+=", omarchy-settings $settings_ver"
+  echo "==> Notified $REPOSITORY ($EVENT_TYPE): $channel $release_tag (final_tag_on_rc=$final_tag_on_rc, $ver_summary)"
 else
   manual="gh workflow run mac-release-pipeline.yml -R $REPOSITORY -f dry-run=false -f release-tag=$release_tag"
   [[ $final_tag_on_rc != true ]] || manual+=" -f final-tag-on-rc=true"
