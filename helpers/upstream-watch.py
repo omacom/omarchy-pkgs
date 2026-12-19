@@ -30,7 +30,7 @@ if not _FAST_VALIDATE:
 
 PROVIDERS = {"github", "git_tags", "git_branch", "npm", "pypi", "debian", "json", "regex", "archive", "redirect"}
 VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+]*\Z")
-SCALAR = re.compile(r"[A-Za-z0-9._+/-]+\Z")
+SCALAR = re.compile(r"[A-Za-z0-9._+/_-]+\Z")
 SUM = re.compile(r"(md5|sha1|sha224|sha256|sha384|sha512|b2)sums(_[a-z0-9_]+)?\Z")
 HASHES = {"b2": "blake2b"}
 # How many times a redirect watch probes before it calls the feed unmatched.
@@ -132,7 +132,8 @@ def validate(watch):
     allowed = PROVIDERS | {"pattern", "path", "package", "branch", "variables", "fields",
                            "submodules", "allow_prerelease", "unescape_json", "filenames",
                            "sequence", "version", "revision", "revision_variable",
-                           "mutable_sources", "member", "dist_tag", "tag_pattern", "source_variables"}
+                           "mutable_sources", "member", "dist_tag", "tag_pattern", "source_variables",
+                           "pypi_files"}
     if watch.keys() - allowed:
         raise ValueError(f"unknown watch fields: {sorted(watch.keys() - allowed)}")
     value = watch[provider]
@@ -183,6 +184,20 @@ def validate(watch):
             pattern = r"[a-z][a-z0-9_]*" if field == "fields" else r"_[a-z][a-z0-9_]*"
             if not re.fullmatch(pattern, name) or not isinstance(value, str) or not value:
                 raise ValueError(f"invalid watch.{field} mapping")
+    pypi_files = watch.get("pypi_files", {})
+    if not isinstance(pypi_files, dict):
+        raise ValueError("watch.pypi_files must map recipe variables to wheel filename templates")
+    if pypi_files and provider != "pypi":
+        raise ValueError("watch.pypi_files requires a PyPI watch")
+    for name, template in pypi_files.items():
+        if not re.fullmatch(r"_[a-z][a-z0-9_]*", name) or not isinstance(template, str) or not template:
+            raise ValueError("invalid watch.pypi_files mapping")
+        try:
+            filename = template.format_map({"version": "0"})
+        except (KeyError, ValueError) as error:
+            raise ValueError(f"invalid watch.pypi_files.{name} template") from error
+        if not re.fullmatch(r"[A-Za-z0-9._+-]+", filename):
+            raise ValueError(f"invalid watch.pypi_files.{name} filename")
     if "submodules" in watch and provider != "github":
         raise ValueError("submodules require a GitHub watch")
     if watch.get("variables", {}).keys() & watch.get("submodules", {}).keys():
@@ -213,8 +228,10 @@ def validate(watch):
             raise ValueError(f"invalid watch.source_variables.{name}")
         if "value" not in re.compile(spec["pattern"]).groupindex:
             raise ValueError(f"watch.source_variables.{name} pattern needs a named value group")
-    if sourced.keys() & (watch.get("variables", {}).keys() | watch.get("submodules", {}).keys()):
+    if sourced.keys() & (watch.get("variables", {}).keys() | watch.get("submodules", {}).keys() | pypi_files.keys()):
         raise ValueError("a source variable cannot also be a release variable or submodule")
+    if pypi_files.keys() & (watch.get("variables", {}).keys() | watch.get("submodules", {}).keys()):
+        raise ValueError("a PyPI wheel path cannot also be a release variable or submodule")
     for field in ("mutable_sources",):
         entries = watch.get(field, [])
         if not isinstance(entries, list) or any(not isinstance(v, str) or not re.fullmatch(r"source(?:_[a-z0-9_]+)?:[0-9]+", v) for v in entries):
@@ -407,10 +424,22 @@ def discover(watch, fetch, min_age=0):
     elif provider == "pypi":
         data = fetch.json(f"https://pypi.org/pypi/{feed}/json")
         version = data["info"]["version"]
-        dates = [r["upload_time_iso_8601"] for r in data["releases"].get(version, []) if not r.get("yanked")]
+        release_files = [r for r in data["releases"].get(version, []) if not r.get("yanked")]
+        dates = [r["upload_time_iso_8601"] for r in release_files]
         if not dates:
             raise ValueError("PyPI release has no unyanked files")
-        results.append(candidate(watch, {"version": version, "published_at": max(dates)}))
+        values = {"version": version, "published_at": max(dates)}
+        for name, template in watch.get("pypi_files", {}).items():
+            filename = template.format_map(values)
+            matching_files = [item for item in release_files if item.get("filename") == filename]
+            if len(matching_files) != 1:
+                raise ValueError(f"PyPI release needs exactly one unyanked {filename}")
+            parsed = urlsplit(matching_files[0].get("url", ""))
+            if (parsed.scheme != "https" or parsed.hostname != "files.pythonhosted.org"
+                    or parsed.query or parsed.fragment or not parsed.path.startswith("/packages/")):
+                raise ValueError(f"PyPI returned an unsafe wheel URL for {filename}")
+            values[name] = parsed.path.lstrip("/")
+        results.append(candidate(watch, values))
     elif provider == "debian":
         for stanza in re.split(r"\n\s*\n", fetch.text(feed).replace("\r", "")):
             fields = dict(re.findall(r"^([A-Za-z0-9-]+): (.*)$", stanza, re.M))
@@ -667,6 +696,7 @@ def resolve_release_fields(watch, release, fetch):
             raise ValueError("release tag does not resolve to a commit")
         values['commit'] = ref['sha']
     variables = {k: template.format_map(values) for k, template in watch.get('variables', {}).items()}
+    variables.update({name: values[name] for name in watch.get('pypi_files', {})})
     for name, path in watch.get('submodules', {}).items():
         entry = fetch.json(f"https://api.github.com/repos/{watch['github']}/contents/{quote(path, safe='/')}?ref={quote(values['tag'], safe='')}")
         if not entry.get('submodule_git_url') or not re.fullmatch(r"[0-9a-f]{40}", entry.get('sha', '')):
