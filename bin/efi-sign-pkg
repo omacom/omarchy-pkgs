@@ -11,24 +11,40 @@ from __future__ import annotations
 
 import argparse
 import base64
-from collections import deque
-from contextlib import contextmanager
 import gzip
-import hashlib
 import io
 import json
 import os
+from pathlib import Path
 import re
 import struct
 import subprocess
 import sys
-import tarfile
 import tempfile
-from typing import Any
-import urllib.error
-import urllib.parse
-import urllib.request
-from pathlib import Path
+
+_HELPERS_DIR = str(Path(__file__).resolve().parent.parent / "helpers")
+if _HELPERS_DIR not in sys.path:
+    sys.path.insert(0, _HELPERS_DIR)
+
+from pkg_sign_common import (  # noqa: E402
+    HEX40_RE,
+    SHA256_RE,
+    SIGNER_AUDIENCE,
+    VerifyError,
+    atomic_write_bytes,
+    find_pr_index_artifact,
+    http_req,
+    md5_hex,
+    oidc_token,
+    parse_pkginfo_fields,
+    sha256_hex,
+    tar_meta,
+    update_mtree,
+    update_pkginfo,
+    validate_der_sequence,
+    zstd_tar_read,
+    zstd_tar_write,
+)
 
 ARCH_PE_MACHINE: dict[str, tuple[int, str]] = {
     "x86_64": (0x8664, "AMD64"),
@@ -54,28 +70,8 @@ EFI_SIGN_TARGETS: dict[tuple[str, str], re.Pattern[str]] = {
 }
 SUPPORTED_PACKAGES = frozenset(pkg for pkg, _ in EFI_SIGN_TARGETS)
 TARGET_RE = re.compile("|".join(f"(?:{pat.pattern})" for pat in EFI_SIGN_TARGETS.values()))
-SIZE_LINE_RE = re.compile(r"^size = ([0-9]+)$")
-SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-MD5_RE = re.compile(r"^[0-9a-f]{32}$")
-PAX_STANDARD_FIELDS = frozenset({"path", "linkpath", "size", "uid", "gid", "uname", "gname"})
-TAR_EOF_BYTES = 1024
 GITHUB_API = "https://api.github.com"
-SIGNER_AUDIENCE = "omarchy-signer"
-BUILD_PR_WORKFLOW = ".github/workflows/build-pr.yml"
 UA = "omarchy-pkgs-efi-sign"
-HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
-
-
-class VerifyError(Exception):
-    """Raised when a package, PE image, or signature fails verification."""
-
-
-def sha256_hex(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
-def md5_hex(data: bytes) -> str:
-    return hashlib.md5(data).hexdigest()
 
 
 def parse_pe64_layout(
@@ -154,7 +150,7 @@ def check_pe_signature_only_diff(
     if dw_len <= 8 or dw_len > cert_size or ((dw_len + 7) // 8) * 8 != cert_size:
         raise VerifyError(f"WIN_CERTIFICATE dwLength={dw_len} inconsistent with cert_size={cert_size}")
     # Minimal ASN.1 DER SEQUENCE TLV length must match dw_len - 8 (zero slack bytes).
-    _validate_der_sequence(signed[cert_off + 8 : cert_off + dw_len])
+    validate_der_sequence(signed[cert_off + 8 : cert_off + dw_len])
     if signed[cert_off + dw_len :] != b"\x00" * (len(signed) - cert_off - dw_len):
         raise VerifyError("non-zero padding after WIN_CERTIFICATE")
 
@@ -172,253 +168,6 @@ def verify_sbverify(signed_pe: bytes, cert: Path) -> None:
         tmp.unlink(missing_ok=True)
 
 
-def update_pkginfo(raw_pkginfo: bytes, size_delta: int) -> bytes:
-    try:
-        text = raw_pkginfo.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise VerifyError(f"invalid UTF-8 in .PKGINFO: {exc}") from exc
-    lines = text.splitlines(keepends=True)
-    size_lines = [i for i, line in enumerate(lines) if "=" in line and line.split("=", 1)[0].strip() == "size"]
-    if len(size_lines) != 1:
-        raise VerifyError(f"expected exactly 1 size line in .PKGINFO, found {len(size_lines)}")
-    idx = size_lines[0]
-    m = SIZE_LINE_RE.match(lines[idx].rstrip("\n"))
-    if not m:
-        raise VerifyError(f"malformed size line in .PKGINFO: {lines[idx]!r}")
-    new_size = int(m.group(1)) + size_delta
-    if new_size < 0:
-        raise VerifyError("negative size in .PKGINFO")
-    ending = "\n" if lines[idx].endswith("\n") else ""
-    lines[idx] = f"size = {new_size}{ending}"
-    return "".join(lines).encode("utf-8")
-
-
-def update_mtree(
-    raw_mtree_gz: bytes,
-    updates: dict[str, tuple[int, str, str, int, str, str]],
-) -> bytes:
-    """Update exact ./<path> size, sha256digest, and optional md5digest lines in gzipped .MTREE."""
-    try:
-        text = gzip.decompress(raw_mtree_gz).decode("utf-8")
-    except Exception as exc:
-        raise VerifyError(f"cannot decompress/decode .MTREE: {exc}") from exc
-
-    seen: set[str] = set()
-    out_lines: list[str] = []
-    for line in text.splitlines(keepends=True):
-        body = line.rstrip("\r\n")
-        ending = line[len(body) :]
-        parts = re.split(r"([ \t]+)", body) if body else []
-        entry = parts[0] if parts else ""
-        if entry.startswith("./") and entry[2:] in updates:
-            rel = entry[2:]
-            if rel in seen:
-                raise VerifyError(f"duplicate .MTREE entry for {rel}")
-            seen.add(rel)
-            old_sz, old_sha, old_md5, new_sz, new_sha, new_md5 = updates[rel]
-
-            size_idxs: list[int] = []
-            sha_idxs: list[int] = []
-            md5_idxs: list[int] = []
-            for idx in range(2, len(parts), 2):
-                tok = parts[idx]
-                if not tok:
-                    continue
-                key, sep, _ = tok.partition("=")
-                if key in ("size", "sha256digest", "md5digest") and not sep:
-                    raise VerifyError(f"malformed .MTREE attribute {tok!r} for {rel}")
-                if not sep:
-                    continue
-                if key == "size":
-                    size_idxs.append(idx)
-                elif key == "sha256digest":
-                    sha_idxs.append(idx)
-                elif key == "md5digest":
-                    md5_idxs.append(idx)
-
-            if len(size_idxs) != 1 or parts[size_idxs[0]] != f"size={old_sz}":
-                raise VerifyError(f".MTREE size attribute invalid or mismatched for {rel}")
-            if len(sha_idxs) != 1:
-                raise VerifyError(f".MTREE sha256digest attribute missing or duplicated for {rel}")
-            sha_val = parts[sha_idxs[0]].partition("=")[2]
-            if not SHA256_RE.match(sha_val) or sha_val != old_sha:
-                raise VerifyError(f".MTREE sha256digest invalid or mismatched for {rel}")
-            if len(md5_idxs) > 1:
-                raise VerifyError(f".MTREE duplicate md5digest attribute for {rel}")
-            if len(md5_idxs) == 1:
-                md5_val = parts[md5_idxs[0]].partition("=")[2]
-                if not MD5_RE.match(md5_val) or md5_val != old_md5:
-                    raise VerifyError(f".MTREE md5digest invalid or mismatched for {rel}")
-                parts[md5_idxs[0]] = f"md5digest={new_md5}"
-
-            parts[size_idxs[0]] = f"size={new_sz}"
-            parts[sha_idxs[0]] = f"sha256digest={new_sha}"
-            out_lines.append("".join(parts) + ending)
-        else:
-            out_lines.append(line)
-
-    missing = set(updates) - seen
-    if missing:
-        raise VerifyError(f"missing .MTREE entries: {sorted(missing)}")
-    return gzip.compress("".join(out_lines).encode("utf-8"), mtime=0)
-
-
-def tar_meta(m: tarfile.TarInfo) -> tuple:
-    pax = tuple(sorted((k, v) for k, v in m.pax_headers.items() if k not in PAX_STANDARD_FIELDS))
-    return (
-        m.name,
-        m.type,
-        m.mode,
-        m.uid,
-        m.gid,
-        m.uname,
-        m.gname,
-        m.mtime,
-        m.linkname,
-        m.devmajor,
-        m.devminor,
-        pax,
-    )
-
-
-class TailTrackingReader:
-    """Tracks the highest non-zero byte offset in a sequential stream with O(1) memory."""
-
-    def __init__(self, stream: io.BufferedReader) -> None:
-        self._stream = stream
-        self.total_bytes = 0
-        self._tail: deque[bytes] = deque()
-        self._tail_len = 0
-
-    def read(self, n: int = -1) -> bytes:
-        data = self._stream.read(n)
-        if data:
-            self.total_bytes += len(data)
-            self._tail.append(data)
-            self._tail_len += len(data)
-            while self._tail_len - len(self._tail[0]) >= 65536:
-                self._tail_len -= len(self._tail.popleft())
-        return data
-
-    def has_nonzero_after(self, offset: int) -> bool:
-        buf = b"".join(self._tail)
-        buf_start = self.total_bytes - len(buf)
-        if offset < buf_start:
-            raise VerifyError(f"tar EOF buffer underrun: offset={offset} < buf_start={buf_start}")
-        if any(buf[offset - buf_start :]):
-            return True
-        while True:
-            chunk = self._stream.read(65536)
-            if not chunk:
-                return False
-            self.total_bytes += len(chunk)
-            if any(chunk):
-                return True
-
-
-@contextmanager
-def zstd_tar_read(path: Path, *, verify_complete: bool = True):
-    """Stream-read a .pkg.tar.zst through zstd -dc with guaranteed child cleanup."""
-    err_f = tempfile.TemporaryFile()
-    proc: subprocess.Popen[bytes] | None = None
-    tf: tarfile.TarFile | None = None
-    completed = False
-    try:
-        proc = subprocess.Popen(["zstd", "-dc", str(path)], stdout=subprocess.PIPE, stderr=err_f)
-        assert proc.stdout is not None
-        reader = TailTrackingReader(proc.stdout)
-        try:
-            tf = tarfile.open(fileobj=reader, mode="r|")
-        except Exception as exc:
-            raise VerifyError(f"invalid tar stream in {path.name}: {exc}") from exc
-        yield reader, tf
-        completed = True
-        if verify_complete:
-            if reader.has_nonzero_after(tf.offset):
-                raise VerifyError(f"trailing non-zero bytes after tar EOF in {path.name}")
-            if reader.total_bytes - tf.offset < TAR_EOF_BYTES:
-                raise VerifyError(
-                    f"incomplete tar EOF trailer in {path.name}: {reader.total_bytes - tf.offset} < {TAR_EOF_BYTES}"
-                )
-            tf.close()
-            tf = None
-            proc.stdout.close()
-            if proc.wait() != 0:
-                err_f.seek(0)
-                detail = err_f.read().decode("utf-8", errors="replace").strip()
-                raise VerifyError(f"zstd decompression failed for {path.name}: {detail}")
-    finally:
-        if tf is not None:
-            try:
-                tf.close()
-            except Exception:
-                pass
-        if proc is not None:
-            if proc.stdout is not None and not proc.stdout.closed:
-                try:
-                    proc.stdout.close()
-                except Exception:
-                    pass
-            if proc.poll() is None:
-                try:
-                    if not completed or not verify_complete:
-                        proc.terminate()
-                    proc.wait(timeout=5)
-                except Exception:
-                    try:
-                        proc.kill()
-                        proc.wait(timeout=5)
-                    except Exception:
-                        pass
-        err_f.close()
-
-
-@contextmanager
-def zstd_tar_write(tmp_path: Path):
-    """Stream-write a deterministic PAX tar through zstd -T1 with guaranteed child cleanup."""
-    err_f = tempfile.TemporaryFile()
-    proc: subprocess.Popen[bytes] | None = None
-    tf: tarfile.TarFile | None = None
-    try:
-        proc = subprocess.Popen(
-            ["zstd", "-c", "-z", "-q", "-T1", "-f", "-o", str(tmp_path)],
-            stdin=subprocess.PIPE,
-            stderr=err_f,
-        )
-        assert proc.stdin is not None
-        tf = tarfile.open(fileobj=proc.stdin, mode="w|", format=tarfile.PAX_FORMAT)
-        yield tf
-        tf.close()
-        tf = None
-        proc.stdin.close()
-        if proc.wait() != 0:
-            err_f.seek(0)
-            detail = err_f.read().decode("utf-8", errors="replace").strip()
-            raise VerifyError(f"zstd compression failed: {detail}")
-    finally:
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=5)
-            except Exception:
-                try:
-                    proc.kill()
-                    proc.wait(timeout=5)
-                except Exception:
-                    pass
-        if tf is not None:
-            try:
-                tf.close()
-            except Exception:
-                pass
-        if proc is not None and proc.stdin is not None and not proc.stdin.closed:
-            try:
-                proc.stdin.close()
-            except Exception:
-                pass
-        err_f.close()
-
-
 def cmd_attach(args: argparse.Namespace) -> None:
     raw_pkg = Path(args.raw_pkg)
     out_pkg = Path(args.out_pkg)
@@ -432,7 +181,7 @@ def cmd_attach(args: argparse.Namespace) -> None:
     raw_mtree: bytes | None = None
     seen_names: set[str] = set()
 
-    with zstd_tar_read(raw_pkg) as (_, rtf):
+    with zstd_tar_read(raw_pkg) as rtf:
         for m in rtf:
             if m.name in seen_names:
                 raise VerifyError(f"duplicate tar member {m.name!r}")
@@ -500,7 +249,7 @@ def cmd_attach(args: argparse.Namespace) -> None:
     os.close(fd)
     tmp_path = Path(tmp_name)
     try:
-        with zstd_tar_read(raw_pkg) as (_, rtf), zstd_tar_write(tmp_path) as wtf:
+        with zstd_tar_read(raw_pkg) as rtf, zstd_tar_write(tmp_path) as wtf:
             for m in rtf:
                 if m.name in replacements:
                     payload = replacements[m.name]
@@ -533,7 +282,7 @@ def cmd_verify(args: argparse.Namespace) -> None:
     signed_mtree: bytes | None = None
     seen_names: set[str] = set()
 
-    with zstd_tar_read(raw_pkg) as (_, rtf), zstd_tar_read(signed_pkg) as (_, stf):
+    with zstd_tar_read(raw_pkg) as rtf, zstd_tar_read(signed_pkg) as stf:
         rit = iter(rtf)
         sit = iter(stf)
         while True:
@@ -603,31 +352,6 @@ def cmd_verify(args: argparse.Namespace) -> None:
         raise VerifyError(".MTREE differs from expected hash/size update")
 
 
-def parse_pkginfo_fields(pkginfo_bytes: bytes, label: str) -> tuple[str, str]:
-    try:
-        text = pkginfo_bytes.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise VerifyError(f"invalid UTF-8 in .PKGINFO of {label}: {exc}") from exc
-
-    pkgnames: list[str] = []
-    arches: list[str] = []
-    for line in text.splitlines():
-        if "=" not in line:
-            continue
-        key, val = line.split("=", 1)
-        key = key.strip()
-        val = val.strip()
-        if key == "pkgname":
-            pkgnames.append(val)
-        elif key == "arch":
-            arches.append(val)
-    if len(pkgnames) != 1 or not pkgnames[0]:
-        raise VerifyError(f"invalid pkgname field in .PKGINFO of {label}")
-    if len(arches) != 1 or not arches[0]:
-        raise VerifyError(f"invalid arch field in .PKGINFO of {label}")
-    return pkgnames[0], arches[0]
-
-
 def validate_target_for_pkginfo(pkginfo_bytes: bytes, target_name: str, label: str) -> str:
     pkgname, arch = parse_pkginfo_fields(pkginfo_bytes, label)
     if arch not in ARCH_PE_MACHINE:
@@ -645,7 +369,7 @@ def validate_target_for_pkginfo(pkginfo_bytes: bytes, target_name: str, label: s
 
 def read_pkginfo_fields(path: Path) -> tuple[str, str]:
     pkginfo_bytes: bytes | None = None
-    with zstd_tar_read(path, verify_complete=True) as (_, rtf):
+    with zstd_tar_read(path, verify_complete=True) as rtf:
         for m in rtf:
             if m.name == ".PKGINFO" and m.isreg():
                 if pkginfo_bytes is not None:
@@ -691,7 +415,7 @@ def cmd_inspect(args: argparse.Namespace) -> None:
     raw_pkginfo: bytes | None = None
     seen_names: set[str] = set()
 
-    with zstd_tar_read(raw_pkg) as (_, rtf):
+    with zstd_tar_read(raw_pkg) as rtf:
         for m in rtf:
             if m.name in seen_names:
                 raise VerifyError(f"duplicate tar member {m.name!r}")
@@ -722,156 +446,6 @@ def cmd_inspect(args: argparse.Namespace) -> None:
         print(f"{pkgname}\t{arch}\t{target_name}\t{raw_pe_sha}\t{status}")
     else:
         print(f"{pkgname}\t{arch}\t{target_name}\t{raw_pe_sha}")
-
-
-
-def _http_req(
-    url: str,
-    *,
-    method: str = "GET",
-    headers: dict[str, str] | None = None,
-    data: bytes | None = None,
-    timeout: float = 60.0,
-) -> tuple[int, bytes]:
-    hdrs = {"User-Agent": UA, **(headers or {})}
-    req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.status, resp.read()
-    except urllib.error.HTTPError as exc:
-        try:
-            return exc.code, exc.read()
-        finally:
-            exc.close()
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise VerifyError(f"{method} {url}: {exc}") from exc
-
-
-def _gh_json(path: str, token: str) -> Any:
-    url = f"{GITHUB_API.rstrip('/')}/{path.lstrip('/')}"
-    hdrs = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
-    status, body = _http_req(url, headers=hdrs, timeout=60.0)
-    if status != 200:
-        detail = body.decode("utf-8", "replace")[:300]
-        raise VerifyError(f"GitHub API {path}: HTTP {status}: {detail}")
-    try:
-        return json.loads(body)
-    except json.JSONDecodeError as exc:
-        raise VerifyError(f"GitHub API {path}: invalid JSON: {exc}") from exc
-
-
-def _gh_is_ancestor(repo: str, token: str, base: str, head: str) -> bool:
-    if base == head:
-        return True
-    if subprocess.run(["git", "merge-base", "--is-ancestor", "--", base, head], stderr=subprocess.DEVNULL, check=False).returncode == 0:
-        return True
-    url = f"{GITHUB_API.rstrip('/')}/repos/{repo}/compare/{urllib.parse.quote(base)}...{urllib.parse.quote(head)}?per_page=1"
-    status, body = _http_req(
-        url,
-        headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
-        timeout=60.0,
-    )
-    if status == 404:
-        return False
-    if status != 200:
-        detail = body.decode("utf-8", "replace")[:300]
-        raise VerifyError(f"GitHub compare {base}...{head}: HTTP {status}: {detail}")
-    return json.loads(body).get("status") in ("ahead", "identical")
-
-
-def _oidc_token(audience: str) -> str:
-    req_url = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL", "")
-    req_tok = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "")
-    if not req_url or not req_tok:
-        raise VerifyError("ACTIONS_ID_TOKEN_REQUEST_URL and ACTIONS_ID_TOKEN_REQUEST_TOKEN are required")
-    sep = "&" if "?" in req_url else "?"
-    url = f"{req_url}{sep}audience={urllib.parse.quote(audience, safe='')}"
-    status, body = _http_req(
-        url,
-        headers={"Authorization": f"Bearer {req_tok}", "Accept": "application/json"},
-        timeout=30.0,
-    )
-    if status != 200:
-        detail = body.decode("utf-8", "replace")[:300]
-        raise VerifyError(f"OIDC token ({audience}): HTTP {status}: {detail}")
-    tok = json.loads(body).get("value", "")
-    if not tok:
-        raise VerifyError(f"OIDC token ({audience}) response missing value")
-    return tok
-
-
-def _validate_der_sequence(der: bytes) -> None:
-    if len(der) < 2 or der[0] != 0x30:
-        raise VerifyError("detached signature is not an ASN.1 DER SEQUENCE")
-    first_len = der[1]
-    if first_len < 0x80:
-        tlv_len = 2 + first_len
-    else:
-        nbytes = first_len & 0x7F
-        if nbytes == 0 or nbytes > 4 or len(der) < 2 + nbytes or der[2] == 0:
-            raise VerifyError("invalid ASN.1 DER SEQUENCE length in detached signature")
-        content_len = int.from_bytes(der[2 : 2 + nbytes], "big")
-        if content_len < 0x80:
-            raise VerifyError("non-minimal ASN.1 DER SEQUENCE length in detached signature")
-        tlv_len = 2 + nbytes + content_len
-    if tlv_len != len(der):
-        raise VerifyError(f"detached signature DER length {tlv_len} != payload length {len(der)}")
-
-
-def _find_pr_index_artifact(
-    repo: str, token: str, sha: str, pkg_dir: str, arch: str, tree: str
-) -> tuple[int, int]:
-    want_name = f"index-{pkg_dir}-{arch}-{tree}.json"
-    q = urllib.parse.quote(want_name)
-    arts = [
-        a
-        for a in _gh_json(f"/repos/{repo}/actions/artifacts?name={q}&per_page=100", token).get("artifacts", [])
-        if a.get("name") == want_name and not a.get("expired")
-    ]
-    for art in sorted(arts, key=lambda a: a.get("created_at", ""), reverse=True):
-        wrun = (art.get("workflow_run") or {}).get("id")
-        if not wrun:
-            continue
-        run = _gh_json(f"/repos/{repo}/actions/runs/{wrun}", token)
-        if run.get("status") != "completed" or run.get("conclusion") != "success":
-            continue
-        if run.get("path") != BUILD_PR_WORKFLOW or run.get("event") != "pull_request":
-            continue
-        head_sha = run.get("head_sha", "")
-        head_branch = run.get("head_branch", "")
-        head_repo = run.get("head_repository") or {}
-        head_repo_id = head_repo.get("id", 0)
-        owner = (head_repo.get("owner") or {}).get("login", "")
-        if not (head_sha and head_branch and head_repo_id and owner):
-            continue
-        head_spec = urllib.parse.quote(f"{owner}:{head_branch}")
-        pulls = _gh_json(f"/repos/{repo}/pulls?state=all&head={head_spec}&per_page=100", token)
-        for pr in pulls:
-            if (pr.get("base") or {}).get("ref") != "master":
-                continue
-            if not pr.get("merged_at") or not pr.get("merge_commit_sha"):
-                continue
-            if ((pr.get("head") or {}).get("repo") or {}).get("id") != head_repo_id:
-                continue
-            if (pr.get("head") or {}).get("sha") != head_sha:
-                continue
-            if _gh_is_ancestor(repo, token, pr["merge_commit_sha"], sha):
-                return int(art["id"]), int(wrun)
-    raise VerifyError(
-        f"no valid merged build-pr.yml index artifact {want_name!r} found for {pkg_dir} ({arch}); "
-        "re-run build-pr.yml on the PR before merging"
-    )
-
-
-def _atomic_write_bytes(path: Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    try:
-        tmp.write_bytes(data)
-        os.replace(tmp, path)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
 
 
 def cmd_sign(args: argparse.Namespace) -> None:
@@ -912,16 +486,17 @@ def cmd_sign(args: argparse.Namespace) -> None:
     run_ids: dict[str, int] = {}
 
     for pkg_dir, arch, tree in targets:
-        art_id, run_id = _find_pr_index_artifact(args.repo, token, args.sha, pkg_dir, arch, tree)
+        art_id, run_id = find_pr_index_artifact(args.repo, token, args.sha, pkg_dir, arch, tree, github_api=GITHUB_API, ua=UA)
         # Single-use OIDC token: request a fresh token for every POST /v1/efi call.
-        bearer = _oidc_token(SIGNER_AUDIENCE)
+        bearer = oidc_token(SIGNER_AUDIENCE, ua=UA)
         req_body = json.dumps({"arch": arch, "artifact_id": art_id}).encode("utf-8")
-        status, body = _http_req(
+        status, body = http_req(
             args.signer_url,
             method="POST",
             headers={"Authorization": f"Bearer {bearer}", "Content-Type": "application/json"},
             data=req_body,
             timeout=args.timeout,
+            ua=UA,
         )
         if status != 200:
             detail = body.decode("utf-8", "replace").strip()[:500]
@@ -951,12 +526,12 @@ def cmd_sign(args: argparse.Namespace) -> None:
             der = base64.b64decode(sig_b64, validate=True)
         except Exception as exc:
             raise VerifyError(f"signer returned invalid base64 signature for {pkg_dir} ({arch}): {exc}") from exc
-        _validate_der_sequence(der)
+        validate_der_sequence(der)
 
         sig_path = out_dir / f"{raw_sha}.sig"
         if sig_path.is_file() and sig_path.read_bytes() != der:
             raise VerifyError(f"conflicting detached signatures for raw SHA-256 {raw_sha}")
-        _atomic_write_bytes(sig_path, der)
+        atomic_write_bytes(sig_path, der)
 
         run_ids[f"{pkg_dir}:{arch}"] = run_id
         policy = str(resp.get("policy", ""))
@@ -965,7 +540,7 @@ def cmd_sign(args: argparse.Namespace) -> None:
             f"run={run_id} policy={policy}"
         )
 
-    _atomic_write_bytes(out_dir / "run-ids.json", (json.dumps(run_ids, indent=2) + "\n").encode("utf-8"))
+    atomic_write_bytes(out_dir / "run-ids.json", (json.dumps(run_ids, indent=2) + "\n").encode("utf-8"))
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Attach and verify detached EFI signatures in Arch packages.")

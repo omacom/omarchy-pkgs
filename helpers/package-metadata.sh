@@ -569,6 +569,7 @@ validate_package_metadata() {
     ((.auto_merge // false) == true) as $auto_merge |
     ((.sync_cadence // "") == "five-minute") as $five_min |
     ((.review // false) == true) as $review |
+    ((.rebuild_in_pr // false) == true) as $rebuild_in_pr |
     (has("upstream") or $has_hook == 1) as $has_upstream |
     ((.rebuild_on // []) | type == "array" and length > 0 and all(type == "string" and length > 0)) as $has_rebuild_on |
 
@@ -604,6 +605,12 @@ validate_package_metadata() {
       "ERR:invalid review for \($pkg): a reviewed package cannot also set auto_merge"
     elif ($review and ($has_upstream | not) and ($has_rebuild_on | not)) then
       "ERR:invalid review for \($pkg): only an upstream watch, hook, or rebuild_on opens update PRs"
+    elif (has("rebuild_in_pr") and (.rebuild_in_pr | type) != "boolean") then
+      "ERR:invalid rebuild_in_pr for \($pkg): must be boolean"
+    elif ($rebuild_in_pr and ($has_rebuild_on | not)) then
+      "ERR:invalid rebuild_in_pr for \($pkg): requires rebuild_on"
+    elif ($rebuild_in_pr and $review) then
+      "ERR:invalid rebuild_in_pr for \($pkg): cannot also set review"
     elif (has("upstream") and $has_hook == 1) then
       "ERR:invalid upstream for \($pkg): cannot declare both upstream.watch and .omarchy/upstream.sh"
     elif (upstream_ok | not) then

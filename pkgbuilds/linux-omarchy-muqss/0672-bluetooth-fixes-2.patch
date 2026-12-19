@@ -1,0 +1,616 @@
+diff --git a/include/net/bluetooth/hci.h b/include/net/bluetooth/hci.h
+--- a/include/net/bluetooth/hci.h
++++ b/include/net/bluetooth/hci.h
+@@ -3176,6 +3176,8 @@ struct hci_evt_le_create_big_complete {
+ 	__le16  bis_handle[];
+ } __packed;
+ 
++#define HCI_EVT_LE_TERM_BIG_COMPLETE	0x1c
++
+ #define HCI_EVT_LE_BIG_SYNC_ESTABLISHED 0x1d
+ struct hci_evt_le_big_sync_established {
+ 	__u8    status;
+diff --git a/include/net/bluetooth/hci_sync.h b/include/net/bluetooth/hci_sync.h
+--- a/include/net/bluetooth/hci_sync.h
++++ b/include/net/bluetooth/hci_sync.h
+@@ -132,6 +132,7 @@ int hci_read_tx_power_sync(struct hci_dev *hdev, __le16 handle, u8 type);
+ int hci_write_sc_support_sync(struct hci_dev *hdev, u8 val);
+ int hci_read_clock_sync(struct hci_dev *hdev, struct hci_cp_read_clock *cp);
+ 
++int hci_write_page_timeout_sync(struct hci_dev *hdev);
+ int hci_write_fast_connectable_sync(struct hci_dev *hdev, bool enable);
+ int hci_update_scan_sync(struct hci_dev *hdev);
+ int hci_update_scan(struct hci_dev *hdev);
+diff --git a/include/net/bluetooth/rfcomm.h b/include/net/bluetooth/rfcomm.h
+--- a/include/net/bluetooth/rfcomm.h
++++ b/include/net/bluetooth/rfcomm.h
+@@ -290,6 +290,8 @@ struct rfcomm_conninfo {
+ 	__u8  dev_class[3];
+ };
+ 
++int rfcomm_dlc_get_conninfo(struct rfcomm_dlc *d, struct rfcomm_conninfo *ci);
++
+ #define RFCOMM_LM	0x03
+ #define RFCOMM_LM_MASTER	0x0001
+ #define RFCOMM_LM_AUTH		0x0002
+diff --git a/net/bluetooth/hci_conn.c b/net/bluetooth/hci_conn.c
+--- a/net/bluetooth/hci_conn.c
++++ b/net/bluetooth/hci_conn.c
+@@ -787,18 +787,23 @@ static void bis_list(struct hci_conn *conn, void *data)
+ static int terminate_big_sync(struct hci_dev *hdev, void *data)
+ {
+ 	struct iso_list_data *d = data;
++	int err = 0;
+ 
+ 	bt_dev_dbg(hdev, "big 0x%2.2x bis 0x%2.2x", d->big, d->bis);
+ 
++	/* Only terminate BIG if it has been created. Terminate it before the
++	 * periodic advertising that carries its BIGInfo, in the reverse order
++	 * of creating them: some controllers fail to terminate a BIG whose
++	 * advertising set has already been removed.
++	 */
++	if (d->big_term)
++		err = hci_le_terminate_big_sync(hdev, d->big,
++						HCI_ERROR_LOCAL_HOST_TERM);
++
+ 	hci_disable_per_advertising_sync(hdev, d->bis);
+ 	hci_remove_ext_adv_instance_sync(hdev, d->bis, NULL);
+ 
+-	/* Only terminate BIG if it has been created */
+-	if (!d->big_term)
+-		return 0;
+-
+-	return hci_le_terminate_big_sync(hdev, d->big,
+-					 HCI_ERROR_LOCAL_HOST_TERM);
++	return err;
+ }
+ 
+ static void terminate_big_destroy(struct hci_dev *hdev, void *data, int err)
+@@ -857,6 +862,18 @@ static void find_bis(struct hci_conn *conn, void *data)
+ 	d->count++;
+ }
+ 
++static void find_pa_sync(struct hci_conn *conn, void *data)
++{
++	struct iso_list_data *d = data;
++
++	/* Ignore if BIG or PA sync doesn't match */
++	if (d->big != conn->iso_qos.bcast.big ||
++	    d->sync_handle != conn->sync_handle)
++		return;
++
++	d->count++;
++}
++
+ static int hci_le_big_terminate(struct hci_dev *hdev, struct hci_conn *conn)
+ {
+ 	struct iso_list_data *d;
+@@ -874,7 +891,7 @@ static int hci_le_big_terminate(struct hci_dev *hdev, struct hci_conn *conn)
+ 
+ 	if (conn->type == PA_LINK &&
+ 	    test_and_clear_bit(HCI_CONN_PA_SYNC, conn->flags)) {
+-		hci_conn_hash_list_flag(hdev, find_bis, PA_LINK,
++		hci_conn_hash_list_flag(hdev, find_pa_sync, PA_LINK,
+ 					HCI_CONN_PA_SYNC, d);
+ 
+ 		if (!d->count)
+@@ -945,6 +962,13 @@ static void bis_cleanup(struct hci_conn *conn)
+ 		if (bis)
+ 			return;
+ 
++		bis = hci_conn_hash_lookup_big_state(hdev,
++						     conn->iso_qos.bcast.big,
++						     BT_BOUND,
++						     HCI_ROLE_MASTER);
++		if (bis)
++			return;
++
+ 		hci_le_terminate_big(hdev, conn);
+ 	} else {
+ 		hci_le_big_terminate(hdev, conn);
+diff --git a/net/bluetooth/hci_event.c b/net/bluetooth/hci_event.c
+--- a/net/bluetooth/hci_event.c
++++ b/net/bluetooth/hci_event.c
+@@ -6276,6 +6276,12 @@ static void hci_le_past_received_evt(struct hci_dev *hdev, void *data,
+ 		bt_dev_err(hdev,
+ 			   "Unable to find connection for dst %pMR sid 0x%2.2x",
+ 			   &ev->bdaddr, ev->sid);
++		/* No PA sync is pending, the PAST parameters are just left
++		 * set from a previous one, so terminate the sync instead of
++		 * leaving it behind in the controller.
++		 */
++		if (!ev->status)
++			hci_le_pa_term_sync(hdev, ev->sync_handle);
+ 		goto unlock;
+ 	}
+ 
+@@ -6805,12 +6811,19 @@ static void hci_le_pa_sync_established_evt(struct hci_dev *hdev, void *data,
+ 					   struct sk_buff *skb)
+ {
+ 	struct hci_ev_le_pa_sync_established *ev = data;
+-	int mask = hdev->link_mode;
++	int mask = 0;
+ 	__u8 flags = 0;
+ 	struct hci_conn *pa_sync, *conn;
+ 
+ 	bt_dev_dbg(hdev, "status 0x%2.2x", ev->status);
+ 
++	/* HCI_LE_Periodic_Advertising_Create_Sync_Cancel is only sent when
++	 * hci_le_pa_create_sync() times out, which create_pa_complete()
++	 * already reports.
++	 */
++	if (ev->status == HCI_ERROR_CANCELLED_BY_HOST)
++		return;
++
+ 	hci_dev_lock(hdev);
+ 	hci_store_wake_reason(hdev, &ev->bdaddr, ev->bdaddr_type);
+ 
+@@ -6826,13 +6839,18 @@ static void hci_le_pa_sync_established_evt(struct hci_dev *hdev, void *data,
+ 
+ 	clear_bit(HCI_CONN_CREATE_PA_SYNC, conn->flags);
+ 
+-	conn->sync_handle = le16_to_cpu(ev->handle);
++	if (!ev->status)
++		conn->sync_handle = le16_to_cpu(ev->handle);
+ 	conn->sid = HCI_SID_INVALID;
+ 
+ 	mask |= hci_proto_connect_ind(hdev, &ev->bdaddr, PA_LINK,
+ 				      &flags);
+ 	if (!(mask & HCI_LM_ACCEPT)) {
+-		hci_le_pa_term_sync(hdev, ev->handle);
++		/* A failed sync has no handle, the one in the event may be
++		 * another sync's.
++		 */
++		if (!ev->status)
++			hci_le_pa_term_sync(hdev, ev->handle);
+ 		goto unlock;
+ 	}
+ 
+@@ -6846,7 +6864,8 @@ static void hci_le_pa_sync_established_evt(struct hci_dev *hdev, void *data,
+ 	if (IS_ERR(pa_sync))
+ 		goto unlock;
+ 
+-	pa_sync->sync_handle = le16_to_cpu(ev->handle);
++	if (!ev->status)
++		pa_sync->sync_handle = le16_to_cpu(ev->handle);
+ 
+ 	if (ev->status) {
+ 		set_bit(HCI_CONN_PA_SYNC_FAILED, pa_sync->flags);
+diff --git a/net/bluetooth/hci_h4.c b/net/bluetooth/hci_h4.c
+--- a/net/bluetooth/hci_h4.c
++++ b/net/bluetooth/hci_h4.c
+@@ -120,6 +120,11 @@ struct sk_buff *h4_recv_skb(struct hci_dev *hdev, u8 *alignment, u8 *padding,
+ 				/* Double octet variable length */
+ 				dlen = get_unaligned_le16(skb->data +
+ 							  pkts[i].loff);
++
++				/* The top two bits of the ISO length are RFU */
++				if (hci_skb_pkt_type(skb) == HCI_ISODATA_PKT)
++					dlen &= 0x3fff;
++
+ 				hci_skb_expect(skb) += dlen;
+ 
+ 				if (skb_tailroom(skb) < dlen) {
+diff --git a/net/bluetooth/hci_sync.c b/net/bluetooth/hci_sync.c
+--- a/net/bluetooth/hci_sync.c
++++ b/net/bluetooth/hci_sync.c
+@@ -683,6 +683,7 @@ static void _hci_cmd_sync_cancel_entry(struct hci_dev *hdev,
+ 
+ void hci_cmd_sync_clear(struct hci_dev *hdev)
+ {
++	LIST_HEAD(cancel_list);
+ 	struct hci_cmd_sync_work_entry *entry, *tmp;
+ 
+ 	/* cmd_work is disabled, the pending request can only time out */
+@@ -690,10 +691,13 @@ void hci_cmd_sync_clear(struct hci_dev *hdev)
+ 	cancel_work_sync(&hdev->cmd_sync_work);
+ 	cancel_work_sync(&hdev->reenable_adv_work);
+ 
++	/* Run destroy callbacks without holding cmd_sync_work_lock. */
+ 	mutex_lock(&hdev->cmd_sync_work_lock);
+-	list_for_each_entry_safe(entry, tmp, &hdev->cmd_sync_work_list, list)
+-		_hci_cmd_sync_cancel_entry(hdev, entry, -ECANCELED);
++	list_splice_init(&hdev->cmd_sync_work_list, &cancel_list);
+ 	mutex_unlock(&hdev->cmd_sync_work_lock);
++
++	list_for_each_entry_safe(entry, tmp, &cancel_list, list)
++		_hci_cmd_sync_cancel_entry(hdev, entry, -ECANCELED);
+ }
+ 
+ void hci_cmd_sync_cancel(struct hci_dev *hdev, int err)
+@@ -1519,10 +1523,12 @@ int hci_setup_ext_adv_instance_sync(struct hci_dev *hdev, u8 instance)
+ 	flags = hci_adv_instance_flags(hdev, instance);
+ 
+ 	/* If the "connectable" instance flag was not set, then choose between
+-	 * ADV_IND and ADV_NONCONN_IND based on the global connectable setting.
++	 * ADV_IND and ADV_NONCONN_IND based on the global connectable setting,
++	 * unless the instance carries periodic advertising, which can only be
++	 * enabled on a non-connectable advertising set.
+ 	 */
+ 	connectable = (flags & MGMT_ADV_FLAG_CONNECTABLE) ||
+-		      mgmt_get_connectable(hdev);
++		      (mgmt_get_connectable(hdev) && !(adv && adv->periodic));
+ 
+ 	if (!is_advertising_allowed(hdev, connectable)) {
+ 		if (instance)
+@@ -2314,8 +2320,13 @@ int hci_le_terminate_big_sync(struct hci_dev *hdev, u8 handle, u8 reason)
+ 	cp.handle = handle;
+ 	cp.reason = reason;
+ 
+-	return __hci_cmd_sync_status(hdev, HCI_OP_LE_TERM_BIG,
+-				     sizeof(cp), &cp, HCI_CMD_TIMEOUT);
++	/* Wait for HCI_LE_Terminate_BIG_Complete, so the periodic advertising
++	 * of the BIG is not disabled while the BIG is still being terminated.
++	 */
++	return __hci_cmd_sync_status_sk(hdev, HCI_OP_LE_TERM_BIG,
++					sizeof(cp), &cp,
++					HCI_EVT_LE_TERM_BIG_COMPLETE,
++					HCI_CMD_TIMEOUT, NULL);
+ }
+ 
+ int hci_schedule_adv_instance_sync(struct hci_dev *hdev, u8 instance,
+@@ -3216,6 +3227,7 @@ static u8 hci_update_accept_list_sync(struct hci_dev *hdev)
+ 	struct conn_params *params;
+ 	u8 num_entries = 0;
+ 	bool pend_conn, pend_report;
++	bool resolve = true;
+ 	u8 filter_policy;
+ 	size_t i, n;
+ 	int err;
+@@ -3258,6 +3270,16 @@ static u8 hci_update_accept_list_sync(struct hci_dev *hdev)
+ 
+ 			rcu_read_unlock();
+ 
++			/* With address resolution enabled, a controller may
++			 * drop the advertising reports of an RPA it has no IRK
++			 * for instead of matching the address as it is against
++			 * the accept list. The SID the PA sync waits for then
++			 * never arrives. Match a broadcaster without an IRK by
++			 * the address it advertises from.
++			 */
++			resolve = !hci_bdaddr_is_rpa(&pa.addr, pa.addr_type) ||
++				  hci_find_irk_by_rpa(hdev, &pa.addr);
++
+ 			/* Clear first since there could be addresses left
+ 			 * behind.
+ 			 */
+@@ -3383,9 +3405,12 @@ done:
+ 	filter_policy = err ? 0x00 : 0x01;
+ 
+ 	/* Enable address resolution when LL Privacy is enabled. */
+-	err = hci_le_set_addr_resolution_enable_sync(hdev, 0x01);
+-	if (err)
+-		bt_dev_err(hdev, "Unable to enable LL privacy: %d", err);
++	if (resolve) {
++		err = hci_le_set_addr_resolution_enable_sync(hdev, 0x01);
++		if (err)
++			bt_dev_err(hdev, "Unable to enable LL privacy: %d",
++				   err);
++	}
+ 
+ 	/* Resume advertising if it was paused */
+ 	if (ll_privacy_capable(hdev))
+@@ -3915,6 +3940,20 @@ static int hci_write_auth_enable_sync(struct hci_dev *hdev)
+ 				     HCI_CMD_TIMEOUT);
+ }
+ 
++int hci_write_page_timeout_sync(struct hci_dev *hdev)
++{
++	__le16 timeout;
++
++	if (!hdev->def_page_timeout || !lmp_bredr_capable(hdev))
++		return 0;
++
++	timeout = cpu_to_le16(hdev->def_page_timeout);
++
++	return __hci_cmd_sync_status(hdev, HCI_OP_WRITE_PG_TIMEOUT,
++				     sizeof(timeout), &timeout,
++				     HCI_CMD_TIMEOUT);
++}
++
+ int hci_write_fast_connectable_sync(struct hci_dev *hdev, bool enable)
+ {
+ 	struct hci_cp_write_page_scan_activity cp;
+@@ -4522,6 +4561,8 @@ static const struct hci_init_stage hci_init2[] = {
+ 	HCI_INIT(hci_read_local_ext_features_1_sync),
+ 	/* HCI_OP_WRITE_AUTH_ENABLE */
+ 	HCI_INIT(hci_write_auth_enable_sync),
++	/* HCI_OP_WRITE_PG_TIMEOUT */
++	HCI_INIT(hci_write_page_timeout_sync),
+ 	{}
+ };
+ 
+diff --git a/net/bluetooth/mgmt_config.c b/net/bluetooth/mgmt_config.c
+--- a/net/bluetooth/mgmt_config.c
++++ b/net/bluetooth/mgmt_config.c
+@@ -135,6 +135,11 @@ int read_def_system_config(struct sock *sk, struct hci_dev *hdev, void *data,
+ 	return ret;
+ }
+ 
++static int page_timeout_sync(struct hci_dev *hdev, void *data)
++{
++	return hci_write_page_timeout_sync(hdev);
++}
++
+ #define TO_TLV(x)		((struct mgmt_tlv *)(x))
+ #define TLV_GET_LE32(tlv)	le32_to_cpu(*((__le32 *)(TO_TLV(tlv)->value)))
+ #define TLV_GET_LE16(tlv)	le16_to_cpu(*((__le16 *)(TO_TLV(tlv)->value)))
+@@ -268,6 +273,9 @@ int set_def_system_config(struct sock *sk, struct hci_dev *hdev, void *data,
+ 			break;
+ 		case 0x0007:
+ 			hdev->def_page_timeout = TLV_GET_LE16(buffer);
++			if (test_bit(HCI_UP, &hdev->flags))
++				hci_cmd_sync_queue(hdev, page_timeout_sync,
++						   NULL, NULL);
+ 			break;
+ 		case 0x0008:
+ 			hdev->sniff_min_interval = TLV_GET_LE16(buffer);
+diff --git a/net/bluetooth/rfcomm/core.c b/net/bluetooth/rfcomm/core.c
+--- a/net/bluetooth/rfcomm/core.c
++++ b/net/bluetooth/rfcomm/core.c
+@@ -1427,6 +1427,29 @@ void rfcomm_dlc_accept(struct rfcomm_dlc *d)
+ 	rfcomm_unlock();
+ }
+ 
++int rfcomm_dlc_get_conninfo(struct rfcomm_dlc *d, struct rfcomm_conninfo *ci)
++{
++	struct l2cap_conn *conn;
++	struct sock *l2cap_sk;
++	int err = 0;
++
++	rfcomm_lock();
++
++	if (!d->session) {
++		err = -ENOTCONN;
++	} else {
++		l2cap_sk = d->session->sock->sk;
++		conn = l2cap_pi(l2cap_sk)->chan->conn;
++
++		memset(ci, 0, sizeof(*ci));
++		ci->hci_handle = conn->hcon->handle;
++		memcpy(ci->dev_class, conn->hcon->dev_class, 3);
++	}
++
++	rfcomm_unlock();
++	return err;
++}
++
+ static void rfcomm_check_accept(struct rfcomm_dlc *d)
+ {
+ 	if (rfcomm_check_security(d)) {
+diff --git a/net/bluetooth/rfcomm/sock.c b/net/bluetooth/rfcomm/sock.c
+--- a/net/bluetooth/rfcomm/sock.c
++++ b/net/bluetooth/rfcomm/sock.c
+@@ -65,7 +65,8 @@ static void rfcomm_sk_data_ready(struct rfcomm_dlc *d, struct sk_buff *skb)
+ static void rfcomm_sk_state_change(struct rfcomm_dlc *d, int err)
+ 	__must_hold(&d->lock)
+ {
+-	struct sock *sk = d->owner, *parent;
++	struct sock *sk = d->owner, *parent, *parent_ref = NULL;
++	bool kill;
+ 
+ 	if (!sk)
+ 		return;
+@@ -82,6 +83,9 @@ static void rfcomm_sk_state_change(struct rfcomm_dlc *d, int err)
+ 	parent = bt_sk(sk)->parent;
+ 	if (parent) {
+ 		if (d->state == BT_CLOSED) {
++			/* Keep the listener alive across unlink. */
++			sock_hold(parent);
++			parent_ref = parent;
+ 			sock_set_flag(sk, SOCK_ZAPPED);
+ 			bt_accept_unlink(sk);
+ 		}
+@@ -95,11 +99,14 @@ static void rfcomm_sk_state_change(struct rfcomm_dlc *d, int err)
+ 
+ 	release_sock(sk);
+ 
+-	if (parent && sock_flag(sk, SOCK_ZAPPED)) {
+-		/* We have to drop DLC lock here, otherwise
+-		 * rfcomm_sock_destruct() will dead lock. */
++	kill = parent && sock_flag(sk, SOCK_ZAPPED);
++	if (kill || parent_ref) {
++		/* Socket destruction takes a DLC lock. */
+ 		rfcomm_dlc_unlock(d);
+-		rfcomm_sock_kill(sk);
++		if (kill)
++			rfcomm_sock_kill(sk);
++		if (parent_ref)
++			sock_put(parent_ref);
+ 		rfcomm_dlc_lock(d);
+ 	}
+ }
+@@ -741,9 +748,8 @@ static int rfcomm_sock_getsockopt_old(struct socket *sock, int optname,
+ 				      sockopt_t *sopt)
+ {
+ 	struct sock *sk = sock->sk;
+-	struct sock *l2cap_sk;
+-	struct l2cap_conn *conn;
+ 	struct rfcomm_conninfo cinfo;
++	struct rfcomm_dlc *d;
+ 	int err = 0;
+ 	size_t len;
+ 	u32 opt;
+@@ -786,20 +792,21 @@ static int rfcomm_sock_getsockopt_old(struct socket *sock, int optname,
+ 		break;
+ 
+ 	case RFCOMM_CONNINFO:
+-		if ((sk->sk_state != BT_CONNECTED &&
+-		     !(sk->sk_state == BT_CONNECT2 &&
+-		       rfcomm_pi(sk)->dlc->defer_setup)) ||
+-		    !rfcomm_pi(sk)->dlc->session) {
++		if (sk->sk_state != BT_CONNECTED &&
++		    !(sk->sk_state == BT_CONNECT2 &&
++		      rfcomm_pi(sk)->dlc->defer_setup)) {
+ 			err = -ENOTCONN;
+ 			break;
+ 		}
+ 
+-		l2cap_sk = rfcomm_pi(sk)->dlc->session->sock->sk;
+-		conn = l2cap_pi(l2cap_sk)->chan->conn;
+-
+-		memset(&cinfo, 0, sizeof(cinfo));
+-		cinfo.hci_handle = conn->hcon->handle;
+-		memcpy(cinfo.dev_class, conn->hcon->dev_class, 3);
++		d = rfcomm_pi(sk)->dlc;
++		rfcomm_dlc_hold(d);
++		release_sock(sk);
++		err = rfcomm_dlc_get_conninfo(d, &cinfo);
++		rfcomm_dlc_put(d);
++		lock_sock(sk);
++		if (err)
++			break;
+ 
+ 		len = min(len, sizeof(cinfo));
+ 		if (copy_to_iter(&cinfo, len, &sopt->iter_out) != len)
+diff --git a/net/bluetooth/rfcomm/tty.c b/net/bluetooth/rfcomm/tty.c
+--- a/net/bluetooth/rfcomm/tty.c
++++ b/net/bluetooth/rfcomm/tty.c
+@@ -96,6 +96,7 @@ static void rfcomm_dev_destruct(struct tty_port *port)
+ 	list_del(&dev->list);
+ 	mutex_unlock(&rfcomm_dev_lock);
+ 
++	skb_queue_purge(&dev->pending);
+ 	kfree(dev);
+ 
+ 	/* It's safe to call module_put() here because socket still
+@@ -127,9 +128,10 @@ static bool rfcomm_dev_carrier_raised(struct tty_port *port)
+ static void rfcomm_dev_shutdown(struct tty_port *port)
+ {
+ 	struct rfcomm_dev *dev = container_of(port, struct rfcomm_dev, port);
++	struct device *tty_dev = READ_ONCE(dev->tty_dev);
+ 
+-	if (dev->tty_dev && dev->tty_dev->parent)
+-		device_move(dev->tty_dev, NULL, DPM_ORDER_DEV_LAST);
++	if (tty_dev && tty_dev->parent)
++		device_move(tty_dev, NULL, DPM_ORDER_DEV_LAST);
+ 
+ 	/* close the dlc */
+ 	rfcomm_dlc_close(dev->dlc, 0);
+@@ -173,6 +175,11 @@ static void rfcomm_reparent_device(struct rfcomm_dev *dev)
+ {
+ 	struct hci_dev *hdev;
+ 	struct hci_conn *conn;
++	struct device *tty_dev = READ_ONCE(dev->tty_dev);
++
++	/* The connection can become active before TTY registration completes. */
++	if (!tty_dev)
++		return;
+ 
+ 	hdev = hci_get_route(&dev->dst, &dev->src, BDADDR_BREDR);
+ 	if (!hdev)
+@@ -188,7 +195,7 @@ static void rfcomm_reparent_device(struct rfcomm_dev *dev)
+ 	 * guarantee the sysfs device has been added ...
+ 	 */
+ 	if (conn && device_is_registered(&conn->dev))
+-		device_move(dev->tty_dev, &conn->dev, DPM_ORDER_DEV_AFTER_PARENT);
++		device_move(tty_dev, &conn->dev, DPM_ORDER_DEV_AFTER_PARENT);
+ 
+ 	hci_dev_unlock(hdev);
+ 	hci_dev_put(hdev);
+@@ -286,6 +293,9 @@ static struct rfcomm_dev *__rfcomm_dev_add(struct rfcomm_dev_req *req,
+ 			skb_queue_tail(&dev->pending, skb);
+ 			atomic_sub(skb->len, &sk->sk_rmem_alloc);
+ 		}
++
++		/* Serialize with the DLC state callback. */
++		WRITE_ONCE(sk->sk_state, BT_CLOSED);
+ 	}
+ 
+ 	dlc->data_ready   = rfcomm_dev_data_ready;
+@@ -303,6 +313,9 @@ static struct rfcomm_dev *__rfcomm_dev_add(struct rfcomm_dev_req *req,
+ 	   holds reference to this module. */
+ 	__module_get(THIS_MODULE);
+ 
++	/* Hold an extra reference for rfcomm_dev_add() until setup completes */
++	tty_port_get(&dev->port);
++
+ 	mutex_unlock(&rfcomm_dev_lock);
+ 	return dev;
+ 
+@@ -316,6 +329,7 @@ static int rfcomm_dev_add(struct rfcomm_dev_req *req, struct rfcomm_dlc *dlc)
+ {
+ 	struct rfcomm_dev *dev;
+ 	struct device *tty;
++	int err, id;
+ 
+ 	BT_DBG("id %d channel %d", req->dev_id, req->channel);
+ 
+@@ -325,24 +339,31 @@ static int rfcomm_dev_add(struct rfcomm_dev_req *req, struct rfcomm_dlc *dlc)
+ 		return PTR_ERR(dev);
+ 	}
+ 
++	id = dev->id;
+ 	tty = tty_port_register_device(&dev->port, rfcomm_tty_driver,
+ 			dev->id, NULL);
+ 	if (IS_ERR(tty)) {
+-		tty_port_put(&dev->port);
+-		return PTR_ERR(tty);
++		err = PTR_ERR(tty);
++		/* Close the DLC while the port still pins it. */
++		rfcomm_dlc_close(dlc, 0);
++		if (!test_and_set_bit(RFCOMM_TTY_OWNED, &dev->status))
++			tty_port_put(&dev->port); /* Drop the initial reference. */
++		tty_port_put(&dev->port); /* Drop the registration reference. */
++		return err;
+ 	}
+ 
+-	dev->tty_dev = tty;
++	WRITE_ONCE(dev->tty_dev, tty);
+ 	rfcomm_reparent_device(dev);
+-	dev_set_drvdata(dev->tty_dev, dev);
++	dev_set_drvdata(tty, dev);
+ 
+-	if (device_create_file(dev->tty_dev, &dev_attr_address) < 0)
++	if (device_create_file(tty, &dev_attr_address) < 0)
+ 		BT_ERR("Failed to create address attribute");
+ 
+-	if (device_create_file(dev->tty_dev, &dev_attr_channel) < 0)
++	if (device_create_file(tty, &dev_attr_channel) < 0)
+ 		BT_ERR("Failed to create channel attribute");
+ 
+-	return dev->id;
++	tty_port_put(&dev->port); /* Drop the registration reference. */
++	return id;
+ }
+ 
+ /* ---- Send buffer ---- */
+@@ -389,7 +410,6 @@ static int __rfcomm_create_dev(struct sock *sk, void __user *arg)
+ {
+ 	struct rfcomm_dev_req req;
+ 	struct rfcomm_dlc *dlc;
+-	int id;
+ 
+ 	if (copy_from_user(&req, arg, sizeof(req)))
+ 		return -EFAULT;
+@@ -418,17 +438,7 @@ static int __rfcomm_create_dev(struct sock *sk, void __user *arg)
+ 			return -ENOMEM;
+ 	}
+ 
+-	id = rfcomm_dev_add(&req, dlc);
+-	if (id < 0)
+-		return id;
+-
+-	if (req.flags & (1 << RFCOMM_REUSE_DLC)) {
+-		/* DLC is now used by device.
+-		 * Socket must be disconnected */
+-		sk->sk_state = BT_CLOSED;
+-	}
+-
+-	return id;
++	return rfcomm_dev_add(&req, dlc);
+ }
+ 
+ static int __rfcomm_release_dev(void __user *arg)
+diff --git a/net/bluetooth/smp.c b/net/bluetooth/smp.c
+--- a/net/bluetooth/smp.c
++++ b/net/bluetooth/smp.c
+@@ -714,7 +714,7 @@ static u8 check_enc_key_size(struct l2cap_conn *conn, __u8 max_key_size)
+ 		return SMP_ENC_KEY_SIZE;
+ 
+ 	if (max_key_size > hdev->le_max_key_size ||
+-	    max_key_size < SMP_MIN_ENC_KEY_SIZE)
++	    max_key_size < hdev->le_min_key_size)
+ 		return SMP_ENC_KEY_SIZE;
+ 
+ 	smp->enc_key_size = max_key_size;
