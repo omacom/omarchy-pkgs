@@ -136,7 +136,9 @@ on `master`.
 | `omarchy-dispatch-sync-six-hourly` | 00:20, 06:20, 12:20, 18:20 | `sync-upstream.yml`, `cadence=six-hourly` |
 | `omarchy-dispatch-sync-rebuilds` | every hour at :50 | `sync-rebuilds.yml` |
 | `omarchy-dispatch-builder-images` | 04:23 | `builder-images.yml` |
-| `omarchy-rebuilds-on-mirror-sync` | every five minutes from :02 | `sync-rebuilds.yml`, when the edge mirror's `lastsync` moved (`dispatch-on-mirror-sync.sh`) |
+| `omarchy-dispatch-check-shadowed` | every two hours at :15 | `check-shadowed.yml`, `scheduled=true` |
+| `omarchy-dispatch-simulate-world` | every four hours at :17 | `simulate-world.yml`, `scheduled=true` |
+| `omarchy-rebuilds-on-mirror-sync` | every five minutes from :02 | `sync-rebuilds.yml`, when `mirror.omarchy.org` or `arm-mirror.omarchy.org`'s `lastsync` moved (`dispatch-on-mirror-sync.sh`) |
 
 ```bash
 systemctl list-timers 'omarchy-*'                           # Next and last run

@@ -499,9 +499,9 @@ def select_release(releases, min_age=0, now=None, bypass=False):
 DUMP = r'''
 source "$1" >/dev/null || exit 1
 set +u
-for __watch_name in pkgver pkgrel epoch arch $(compgen -A variable | LC_ALL=C sort); do
+for __watch_name in pkgname pkgver pkgrel epoch arch $(compgen -A variable | LC_ALL=C sort); do
   case "$__watch_name" in
-    pkgver|pkgrel|epoch|arch|source|source_*|md5sums*|sha1sums*|sha224sums*|sha256sums*|sha384sums*|sha512sums*|b2sums*|_*)
+    pkgname|pkgver|pkgrel|epoch|arch|source|source_*|md5sums*|sha1sums*|sha224sums*|sha256sums*|sha384sums*|sha512sums*|b2sums*|_*)
       [[ $__watch_name == __watch_* ]] && continue
       declare -n __watch_value="$__watch_name"
       printf '%s\0' "$__watch_name" "${#__watch_value[@]}" "${__watch_value[@]}"
@@ -573,6 +573,153 @@ def bump_pkgrel(value):
     components = value.split(".")
     components[-1] = str(int(components[-1]) + 1)
     return ".".join(components)
+
+
+def pkgrel_above_official(style_pkgrel, official_pkgrel):
+    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", style_pkgrel) or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", official_pkgrel):
+        raise ValueError(f"invalid pkgrel: {style_pkgrel!r} vs {official_pkgrel!r}")
+    if "." in style_pkgrel:
+        return bump_pkgrel(official_pkgrel) if "." in official_pkgrel else f"{official_pkgrel}.1"
+    return str(int(official_pkgrel.split(".", 1)[0]) + 1)
+
+
+def _version_normalized(version):
+    return version[2:] if version.startswith("0:") else version
+
+
+def _version_base(version):
+    return _version_normalized(version).rsplit("-", 1)[0]
+
+
+def _format_version(epoch, pkgver, pkgrel):
+    prefix = "" if epoch in ("", "0") else f"{epoch}:"
+    return f"{prefix}{pkgver}-{pkgrel}"
+
+
+def _parse_alpm_db_names(archive_path):
+    names = {}
+    try:
+        with tarfile.open(archive_path, "r:*") as archive:
+            for member in archive.getmembers():
+                if not member.isfile() or not member.name.endswith("/desc"):
+                    continue
+                stream = archive.extractfile(member)
+                if stream is None:
+                    continue
+                name = version = ""
+                pending = None
+                for line in stream.read().decode("utf-8", "replace").splitlines():
+                    if pending == "%NAME%":
+                        name, pending = line, None
+                    elif pending == "%VERSION%":
+                        version, pending = line, None
+                    elif line in ("%NAME%", "%VERSION%"):
+                        pending = line
+                if not (name and version):
+                    # Arch Linux ARM serves occasional all-NUL desc files that
+                    # libalpm resolves from the "<name>-<pkgver>-<pkgrel>/desc"
+                    # directory name.
+                    parent = posixpath.dirname(member.name.rstrip("/"))
+                    parts = parent.rsplit("-", 2)
+                    if len(parts) == 3 and all(parts):
+                        name = name or parts[0]
+                        version = version or f"{parts[1]}-{parts[2]}"
+                if name and version:
+                    names.setdefault(name, version)
+    except (tarfile.TarError, EOFError, lzma.LZMAError, zlib.error) as error:
+        raise ValueError(f"unreadable official repo database {archive_path.name}: {error}") from error
+    return names
+
+
+def official_repo_versions(arch, fetch):
+    cache = getattr(fetch, "_official_repo_dbs", None)
+    if cache is None:
+        cache = {}
+        try:
+            setattr(fetch, "_official_repo_dbs", cache)
+        except AttributeError:
+            pass
+    if arch in cache:
+        return cache[arch]
+    if arch == "x86_64":
+        base = (os.environ.get("OMARCHY_X86_MIRROR_BASE_URL") or "https://mirror.omarchy.org").rstrip("/")
+        urls = [f"{base}/{repo}/os/x86_64/{repo}.db" for repo in ("core", "extra", "multilib")]
+    elif arch == "aarch64":
+        base = (os.environ.get("OMARCHY_ALARM_BASE_URL") or "https://arm-mirror.omarchy.org/aarch64").rstrip("/")
+        urls = [f"{base}/{repo}/{repo}.db" for repo in ("core", "extra", "alarm", "aur")]
+    else:
+        return {}
+    versions = {}
+    for url in urls:
+        for name, version in _parse_alpm_db_names(fetch.file(url)).items():
+            versions.setdefault(name, version)
+    cache[arch] = versions
+    return versions
+
+
+def _shadowed_package_set(package_dir):
+    shadowed_file = package_dir.parent.parent / "release" / "shadowed-packages.txt"
+    if not shadowed_file.is_file():
+        return set()
+    names = set()
+    for raw in shadowed_file.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if line and not line.startswith("#"):
+            names.add(line.split()[0])
+    return names
+
+
+def lift_shadowed_pkgrel(package_dir, before, pkgver, pkgrel, fetch, *, style_pkgrel=None):
+    """Keep shadowed packages ahead of official Arch / Arch Linux ARM builds.
+
+    Only recipes with an output package listed in release/shadowed-packages.txt
+    consult official databases. If official repos already carry the same
+    epoch:pkgver at >= candidate pkgrel, lift pkgrel strictly above official
+    (preserving fractional vs integer style). If official repos already carry a
+    strictly newer epoch:pkgver, fail loudly instead of opening a doomed PR.
+    """
+    shadowed = _shadowed_package_set(package_dir)
+    if not shadowed:
+        return pkgrel
+    raw_arches = before.get("arch") or []
+    arches = ["x86_64", "aarch64"] if "any" in raw_arches else [a for a in ("x86_64", "aarch64") if a in raw_arches]
+    if not arches:
+        return pkgrel
+
+    path = package_dir / "PKGBUILD"
+    arch_recipes = {}
+    all_names = {package_dir.name}
+    for arch in arches:
+        rec = before if arch == "x86_64" else read_recipe(path, arch)
+        arch_recipes[arch] = rec
+        all_names.update(rec.get("pkgname") or [package_dir.name])
+    if not (all_names & shadowed):
+        return pkgrel
+
+    style = style_pkgrel if style_pkgrel is not None else scalar(before, "pkgrel", "1")
+    candidate_pkgrel = pkgrel
+    for arch, rec in arch_recipes.items():
+        official = official_repo_versions(arch, fetch)
+        epoch = scalar(rec, "epoch", "0")
+        our_base = _version_base(_format_version(epoch, pkgver, candidate_pkgrel))
+        for name in rec.get("pkgname") or [package_dir.name]:
+            if name not in shadowed:
+                continue
+            official_v = official.get(name)
+            if not official_v or "-" not in official_v:
+                continue
+            off_base = _version_base(official_v)
+            base_cmp = vercmp(off_base, our_base)
+            if base_cmp > 0:
+                raise ValueError(
+                    f"{arch}/{name} {_format_version(epoch, pkgver, candidate_pkgrel)} is behind official "
+                    f"{official_v}; refusing to open a stale shadowed update"
+                )
+            if base_cmp == 0:
+                cand_v = _format_version(epoch, pkgver, candidate_pkgrel)
+                if vercmp(official_v, cand_v) >= 0:
+                    candidate_pkgrel = pkgrel_above_official(style, official_v.rsplit("-", 1)[1])
+    return candidate_pkgrel
 
 
 def complete_version(recipe):
@@ -830,6 +977,8 @@ def sync(package, fetch, min_age=0, check=False):
         if revision_field not in changed_variables or vercmp(changed_variables[revision_field], scalar(before, revision_field, "0")) <= 0:
             raise ValueError("release metadata changed without a newer version/revision")
     new_pkgrel = "1" if order > 0 else bump_pkgrel(scalar(before, "pkgrel"))
+    if not check:
+        new_pkgrel = lift_shadowed_pkgrel(package, before, release["pkgver"], new_pkgrel, fetch, style_pkgrel=scalar(before, "pkgrel", "1"))
     text = replace_scalar(original, "pkgver", release["pkgver"])
     text = replace_scalar(text, "pkgrel", new_pkgrel)
     for name, value in release["variables"].items():
