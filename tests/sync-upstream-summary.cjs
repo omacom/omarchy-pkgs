@@ -494,6 +494,70 @@ test('every package-prs.yml concurrency group owns a disjoint prefix and gates c
     const parsed = Object.fromEntries(readFileSync(out, 'utf8').trim().split('\n').map(line => line.split('=')));
     assert.equal(parsed['close-superseded'], expectedClose, `sync-rebuilds PACKAGES=${JSON.stringify(pkgs)}`);
   }
+
+  // Partial failure disables close-superseded even on an unscoped run.
+  {
+    const f = fixture(t, 0);
+    const out = join(f.resultsPath, 'rebuilds-failed-out');
+    execFileSync('bash', ['-e', '-c', rebuildsGroupScript], {
+      env: { ...process.env, PACKAGES: '', SYNC_FAILED: 'true', GITHUB_OUTPUT: out },
+    });
+    const parsed = Object.fromEntries(readFileSync(out, 'utf8').trim().split('\n').map(line => line.split('=')));
+    assert.equal(parsed['close-superseded'], 'false', 'sync-rebuilds must disable close-superseded when SYNC_FAILED=true');
+  }
+
+  // Verify sync-rebuilds.yml failure routing across partial failure, failure with no
+  // changed packages (where prs is skipped), and clean no-op runs.
+  const checkSyncIf = rebuildsWorkflow.match(/\n  check-sync:\n    needs: \[sync, prs\]\n    if: \$\{\{ (.+) \}\}\n/);
+  assert.ok(checkSyncIf, 'sync-rebuilds.yml must define check-sync with needs: [sync, prs]');
+  const notifyMatch = rebuildsWorkflow.match(/\n  notify:\n    needs: \[sync, prs, check-sync\]\n    if: \$\{\{ (.+) \}\}\n/);
+  assert.ok(notifyMatch, 'sync-rebuilds.yml notify must depend on [sync, prs, check-sync]');
+
+  const evalGhaIf = (expr, { needs, isCancelled = false }) => {
+    const usesStatusFn = /\b(?:always|failure|success|cancelled)\(\)/.test(expr);
+    const defaultSuccess = Object.values(needs).every(n => n.result === 'success');
+    const js = expr.replace(/\.([a-z]+-[a-z-]+)/g, "['$1']");
+    const result = new Function('always', 'cancelled', 'failure', 'success', 'needs', `return (${js})`)(
+      () => true,
+      () => isCancelled,
+      () => Object.values(needs).some(n => n.result === 'failure'),
+      () => defaultSuccess,
+      needs,
+    );
+    return usesStatusFn ? Boolean(result) : Boolean(defaultSuccess && result);
+  };
+  const prsIfExpr = rebuildsWorkflow.match(/\n  prs:\n    needs: sync\n    if: \$\{\{ (.+) \}\}\n/)[1];
+
+  const simulateRun = ({ groups, closeSuperseded, syncFailed, syncResult = 'success', prsOutcome = 'success' }) => {
+    const syncNeed = { result: syncResult, outputs: { groups, 'close-superseded': closeSuperseded, 'sync-failed': syncFailed } };
+    const prsRuns = evalGhaIf(prsIfExpr, { needs: { sync: syncNeed } });
+    const prsNeed = { result: prsRuns ? prsOutcome : 'skipped' };
+    const checkSyncRuns = evalGhaIf(checkSyncIf[1], { needs: { sync: syncNeed, prs: prsNeed } });
+    const checkSyncNeed = { result: checkSyncRuns ? 'failure' : 'skipped' };
+    const notifyRuns = evalGhaIf(notifyMatch[1], { needs: { sync: syncNeed, prs: prsNeed, 'check-sync': checkSyncNeed } });
+    return { prsRuns, checkSyncRuns, notifyRuns };
+  };
+
+  // Partial failure: healthy PRs still open, check-sync fails, notify alerts Basecamp.
+  assert.deepEqual(
+    simulateRun({ groups: '[{"branch":"auto/sync-rebuilds-aquamarine","packages":"aquamarine"}]', closeSuperseded: 'false', syncFailed: 'true' }),
+    { prsRuns: true, checkSyncRuns: true, notifyRuns: true },
+  );
+  // Failure with no changed packages: prs skips, check-sync STILL runs (via always()), notify alerts Basecamp.
+  assert.deepEqual(
+    simulateRun({ groups: '[]', closeSuperseded: 'false', syncFailed: 'true' }),
+    { prsRuns: false, checkSyncRuns: true, notifyRuns: true },
+  );
+  // Clean no-op unscoped run: prs runs close-superseded, check-sync and notify skip.
+  assert.deepEqual(
+    simulateRun({ groups: '[]', closeSuperseded: 'true', syncFailed: 'false' }),
+    { prsRuns: true, checkSyncRuns: false, notifyRuns: false },
+  );
+  // Clean no-op scoped run: prs, check-sync, and notify all skip.
+  assert.deepEqual(
+    simulateRun({ groups: '[]', closeSuperseded: 'false', syncFailed: 'false' }),
+    { prsRuns: false, checkSyncRuns: false, notifyRuns: false },
+  );
 });
 
 test('invalid cadence fails before selecting packages or PR branches', t => {
