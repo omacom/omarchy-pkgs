@@ -1162,6 +1162,66 @@ test('every EFI_PACKAGES recipe is grouped with review: true so planArms skips i
   }
 });
 
+test('sync-rebuilds auto-merges reviewed upstream-tracked non-EFI packages while still holding upstream syncs, rebuild-only reviewed packages, and EFI recipes', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'package-pr-groups-rebuilds-review-'));
+  try {
+    const git = (...args) => execFileSync('git', ['-C', dir, '-c', 'user.name=T', '-c', 'user.email=t@t', ...args]);
+    git('init', '-q');
+    const write = (name, meta, hook = false) => {
+      const pkg = join(dir, 'pkgbuilds', name);
+      mkdirSync(join(pkg, '.omarchy'), { recursive: true });
+      writeFileSync(join(pkg, 'PKGBUILD'), `pkgname=${name}\npkgver=1\npkgrel=1\n`);
+      writeFileSync(join(pkg, '.omarchy/package.json'), JSON.stringify(meta));
+      if (hook) writeFileSync(join(pkg, '.omarchy/upstream.sh'), '#!/bin/sh\necho "{}"\n');
+    };
+    write('mesa', {
+      source: 'local',
+      review: true,
+      upstream: { watch: { git_tags: 'https://gitlab.freedesktop.org/mesa/mesa.git', pattern: 'mesa-(?P<version>[0-9.]+)$' } },
+      rebuild_on: ['libdisplay-info'],
+    });
+    write('hooked-reviewed', {
+      source: 'local',
+      review: true,
+      rebuild_on: ['libdisplay-info'],
+    }, true);
+    write('rebuild-only-reviewed', {
+      source: 'local',
+      review: true,
+      rebuild_on: ['libdisplay-info'],
+    });
+    write('fwupd-efi-omarchy-signed', {
+      source: 'local',
+      review: true,
+      upstream: { watch: { github: 'fwupd/fwupd-efi', pattern: '(?P<version>[0-9.]+)' } },
+      rebuild_on: ['sbsigntools'],
+    });
+    git('add', '.');
+    git('commit', '-qm', 'base');
+    for (const name of ['mesa', 'hooked-reviewed', 'rebuild-only-reviewed', 'fwupd-efi-omarchy-signed']) {
+      writeFileSync(join(dir, 'pkgbuilds', name, 'PKGBUILD'), `pkgname=${name}\npkgver=1\npkgrel=2\n`);
+    }
+
+    const rebuildGroups = JSON.parse(execFileSync(groupsScript, ['auto/sync-rebuilds', join(dir, 'rebuilds.patch')], { cwd: dir, encoding: 'utf8' }));
+    assert.deepEqual(rebuildGroups, [
+      { branch: 'auto/sync-rebuilds-fwupd-efi-omarchy-signed', packages: 'fwupd-efi-omarchy-signed', review: true },
+      { branch: 'auto/sync-rebuilds-hooked-reviewed', packages: 'hooked-reviewed' },
+      { branch: 'auto/sync-rebuilds-mesa', packages: 'mesa' },
+      { branch: 'auto/sync-rebuilds-rebuild-only-reviewed', packages: 'rebuild-only-reviewed', review: true },
+    ]);
+
+    const upstreamGroups = JSON.parse(execFileSync(groupsScript, ['auto/sync-upstream', join(dir, 'upstream.patch')], { cwd: dir, encoding: 'utf8' }));
+    assert.deepEqual(upstreamGroups, [
+      { branch: 'auto/sync-upstream-fwupd-efi-omarchy-signed', packages: 'fwupd-efi-omarchy-signed', review: true },
+      { branch: 'auto/sync-upstream-hooked-reviewed', packages: 'hooked-reviewed', review: true },
+      { branch: 'auto/sync-upstream-mesa', packages: 'mesa', review: true },
+      { branch: 'auto/sync-upstream-rebuild-only-reviewed', packages: 'rebuild-only-reviewed', review: true },
+    ]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // hold-reviewed-pr.sh against a fake gh: a recorded log of calls, and a PR
 // state file the fake's mutations change unless `stuck` pins it.
 const holdScript = join(__dirname, '../.github/scripts/hold-reviewed-pr.sh');
