@@ -121,3 +121,19 @@ x64 hosts only. Google builds Chrome for Linux arm64 the same way.
 The fast-ring check runs the package in the aarch64 builder image under QEMU.
 `bin/check-fast-ring` builds that image when it is missing: a cross build
 leaves only the x86_64 one.
+
+## Scoped user namespaces (`flatpak-builder` / `bwrap`)
+
+Builder containers run under Docker's default seccomp, AppArmor, and masked
+`/proc`/`/sys` settings, which block `unshare(CLONE_NEWUSER)`, private mounts,
+and mounting a fresh `procfs` inside a nested PID namespace.
+`package_needs_userns` in `helpers/package-metadata.sh` maintains a
+`master`-owned allowlist (currently `aurora-flatpak-gl`, whose build runs
+`flatpak-builder` / `bwrap`) so `bin/build` passes
+`--security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined`
+on Docker (or `--security-opt seccomp=unconfined --security-opt unmask=ALL --security-opt label=disable`,
+plus `--security-opt apparmor=unconfined` when host AppArmor is enabled, on
+Podman) only to that package's build container while keeping planning and all
+other packages confined. Because PR CI runs `bin/build` and `helpers/` from
+`master`, an untrusted PR cannot opt itself into relaxed confinement via
+`pkgbuilds/`.

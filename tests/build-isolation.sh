@@ -218,6 +218,60 @@ EOF
     exit 1
   fi
   printf 'PASS: failed package meson-logs persist under src/ without clobbering existing trees\n'
+
+  # Allowlisted packages (aurora-flatpak-gl, which invokes bubblewrap via
+  # flatpak-builder) can create unprivileged user+mount+pid namespaces, mount
+  # procfs and a private tmpfs inside them, while an ordinary package built in
+  # the same bin/build invocation under Docker remains confined.
+  fixture "$ws" aurora-flatpak-gl ''
+  cat >> "$ws/pkgbuilds/aurora-flatpak-gl/PKGBUILD" <<'EOF'
+check() {
+  command -v unshare >/dev/null
+  unshare --user --mount --pid --fork --map-root-user --mount-proc bash -euo pipefail -c '
+    [[ $$ == 1 ]]
+    d=$(mktemp -d)
+    trap "rmdir \"$d\" 2>/dev/null || true" EXIT
+    mount -t tmpfs tmpfs "$d"
+    umount "$d"
+  '
+  printf 'PROBE_OK: aurora-flatpak-gl userns+mount+proc\n'
+}
+EOF
+  if [[ "$CONTAINER_ENGINE" == "docker" ]]; then
+    fixture "$ws" no-userns ''
+    cat >> "$ws/pkgbuilds/no-userns/PKGBUILD" <<'EOF'
+check() {
+  command -v unshare >/dev/null
+  local err=""
+  if err=$(unshare --user --mount --map-root-user true 2>&1); then
+    echo "ordinary package unexpectedly created a user namespace" >&2
+    return 1
+  fi
+  if [[ "$err" != *"Operation not permitted"* && "$err" != *"Permission denied"* ]]; then
+    echo "unexpected unshare failure: $err" >&2
+    return 1
+  fi
+  printf 'PROBE_OK: no-userns denied\n'
+}
+EOF
+    run_build "$ws" aurora-flatpak-gl no-userns > "$ws/userns.log" 2>&1 || {
+      cat "$ws/userns.log"
+      exit 1
+    }
+    compgen -G "$ws/build-output/edge/$TEST_ARCH/aurora-flatpak-gl-1-1-*.pkg.tar.zst" >/dev/null
+    compgen -G "$ws/build-output/edge/$TEST_ARCH/no-userns-1-1-*.pkg.tar.zst" >/dev/null
+    grep -qx 'PROBE_OK: aurora-flatpak-gl userns+mount+proc' "$ws/userns.log"
+    grep -qx 'PROBE_OK: no-userns denied' "$ws/userns.log"
+    printf 'PASS: allowlisted aurora-flatpak-gl gets userns+mount+proc while same-run ordinary Docker builds stay confined\n'
+  else
+    run_build "$ws" aurora-flatpak-gl > "$ws/userns.log" 2>&1 || {
+      cat "$ws/userns.log"
+      exit 1
+    }
+    compgen -G "$ws/build-output/edge/$TEST_ARCH/aurora-flatpak-gl-1-1-*.pkg.tar.zst" >/dev/null
+    grep -qx 'PROBE_OK: aurora-flatpak-gl userns+mount+proc' "$ws/userns.log"
+    printf 'PASS: allowlisted aurora-flatpak-gl build can create user, mount, and pid+proc namespaces\n'
+  fi
 }
 
 # Worker 2: release/dev pairs and Flea in one isolated build run.

@@ -679,6 +679,19 @@ package_build_host() {
   esac
 }
 
+# Packages whose build runs bubblewrap (flatpak-builder) and therefore needs
+# unprivileged user/mount namespaces inside the builder container. Allowlisted
+# here on master rather than in pkgbuilds/*/.omarchy/package.json so an
+# untrusted PR cannot opt itself into relaxed container confinement.
+package_needs_userns() {
+  local name="$1"
+
+  case "$name" in
+  aurora-flatpak-gl) return 0 ;;
+  *) return 1 ;;
+  esac
+}
+
 package_runner() {
   local name="$1" arch="$2"
 
