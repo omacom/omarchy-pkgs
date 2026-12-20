@@ -2,20 +2,21 @@
 # Apple Silicon hardware TSO, APFLG, elevated-execution hardening, async signal
 # hardening, and user4k/Aurora guest Mesa provider integration.
 #
-# Audited against upstream FEX-2611.1: aurora-silicon/fex main (f6abfc287b) is
-# 244 commits ahead / 0 behind FEX-2611 and includes all 5 FEX-2611.1 fixes.
+# Audited against upstream FEX-2611.1: aurora-silicon/fex main (735512b558)
+# includes all FEX-2611.1 fixes plus native FEXCompatTool Steam launch support
+# (aurora-silicon/fex#67) and subsequent Aurora JIT/syscall fixes.
 # Using the 2611.1.r<date>.<sha> pkgver sorts cleanly above both rc (2604-2)
 # and edge (2611.1-1) without requiring an epoch.
 pkgbase=fex-emu
 pkgname=('fex-emu' 'fex-emu-steam')
-pkgver=2611.1.r20261207.f6abfc287b
-pkgrel=2
+pkgver=2611.1.r20261220.735512b558
+pkgrel=1
 pkgdesc='Fast usermode x86 and x86-64 emulator for ARM64 (Aurora build)'
 arch=('aarch64')
 groups=('omarchy-platform-apple-silicon')
 url='https://github.com/aurora-silicon/fex'
 license=('MIT' 'Apache-2.0' 'BSL-1.0' 'BSD-2-Clause' 'BSD-3-Clause' 'GPL-2.0-only')
-_commit=f6abfc287bf3a64ac3eba48ef2e62dc9105fa812
+_commit=735512b558700b2b540aee4d0adbd33cbad421be
 _describe="FEX-2611.1-aurora-g${_commit::7}"
 makedepends=('cmake' 'ninja' 'git' 'clang' 'lld' 'llvm' 'binutils' 'python'
              'python-setuptools' 'python-packaging' 'fmt' 'xxhash' 'catch2'
@@ -24,6 +25,7 @@ source=("fex-aurora::git+https://github.com/aurora-silicon/fex.git#commit=${_com
         0001-FEXInterpreter-name-the-distribution-RootFS-package.patch
         0002-FEXServer-run-the-RootFS-image-FUSE-helper-with-native-pages.patch
         0003-Config-read-a-runtime-system-config-over-the-global-one.patch
+        0004-Steam-CompatTool-scope-config-writes-and-handle-path-verbs.patch
         50-aurora-fex-rootfs.conf
         70-aurora-fex-provider.hook
         71-aurora-fex-rootfs.hook
@@ -32,12 +34,12 @@ source=("fex-aurora::git+https://github.com/aurora-silicon/fex.git#commit=${_com
         aurora-fex-provider-up
         aurora-fex-rootfs
         compatibilitytool.vdf
-        fex-compat-tool
         fex-guest-rootfs.mount)
 sha256sums=('SKIP'
             '1f17040b84c7f35c6644292d994d47dc67dae7ca364b7a5d37098f4d14707406'
             'aff4f13a4c96e0ff29a5fb6d3f49a4913821f556039c8964300c73a5d6afafe1'
             'b946b84e532ad99282e4856e5e1bc5c792e87027876acb43b1c25bc487a8ab6e'
+            'f65729a17feabbcfa3d8b7c19d7aee4afdb063b2be691e702d862d8ea637ee70'
             'a7e4ef3a29aef94678eaf243f7182d0c894ad3c8a67b750fea70c310ecfbc54f'
             '092148de73be50c3f3a17bc8c0e8d2225e199a9794f86832c2b2bdf754e6c389'
             '78b3cfd244aac185628cf5b062720451d6c6150e4257aa00ca704dfbcac7aaa1'
@@ -46,7 +48,6 @@ sha256sums=('SKIP'
             '306b5cc0def06152a4b974ee89345cb68f0939189182f87e7c6561b2efe1cff9'
             '6205fe20f285aebc8e6cd1ed8695dcef2cbf14201ed2a849242988e1190c83c7'
             '2c5b006cb2a699f8fe5ace06d57736499f08f927eb2c2f44cc9b6262c81a6e69'
-            '77b1f4eac6dbd23eee06840e670be56ef531971f7c64d6350cdef99959b4fcc2'
             '95d9d6dd1c9540ee57c489151854cf76cfe69342fd46a2424c1caf89c1a78846')
 
 prepare() {
@@ -60,6 +61,7 @@ prepare() {
   # /run/fex-emu/Config.json overrides the global config while aurora-fex-mesa
   # is mounted; a user's own Config.json and FEX_ROOTFS still win.
   patch -Np1 -i "$srcdir/0003-Config-read-a-runtime-system-config-over-the-global-one.patch"
+  patch -Np1 -i "$srcdir/0004-Steam-CompatTool-scope-config-writes-and-handle-path-verbs.patch"
 }
 
 build() {
@@ -125,7 +127,42 @@ check() {
       return 1
     fi
   done
-  bash -n "$srcdir/fex-compat-tool" || return 1
+  [[ $(env -u FEX_APP_CONFIG -u STEAM_COMPAT_EMULATOR steam-build/Bin/FEXCompatTool getcompatpath -- /tmp/probe) == /tmp/probe ]] || return 1
+  [[ $(env -u FEX_APP_CONFIG -u STEAM_COMPAT_EMULATOR steam-build/Bin/FEXCompatTool getnativepath /tmp/probe) == /tmp/probe ]] || return 1
+  local rc=0
+  env -u FEX_APP_CONFIG -u STEAM_COMPAT_EMULATOR steam-build/Bin/FEXCompatTool unsupportedverb -- /bin/true >/dev/null 2>&1 || rc=$?
+  [[ $rc -eq 1 ]] || { echo "Expected exit 1 for unsupported Steam verb, got $rc" >&2; return 1; }
+  local sentinel_dir
+  sentinel_dir=$(mktemp -d)
+  printf '%s\n' '{"sentinel":true}' > "$sentinel_dir/Config.json"
+  rc=0
+  env -u STEAM_COMPAT_DATA_PATH -u FEX_APP_CONFIG -u STEAM_COMPAT_EMULATOR FEX_APP_CONFIG_LOCATION="$sentinel_dir/" \
+    steam-build/Bin/FEXCompatTool waitforexitandrun -- /bin/true >/dev/null 2>&1 || rc=$?
+  if [[ $rc -ne 1 ]]; then
+    rm -rf "$sentinel_dir"
+    echo "Expected exit 1 without STEAM_COMPAT_DATA_PATH, got $rc" >&2
+    return 1
+  fi
+  [[ $(cat "$sentinel_dir/Config.json") == '{"sentinel":true}' ]] || { rm -rf "$sentinel_dir"; return 1; }
+  mkdir -p "$sentinel_dir/tool/usr/bin" "$sentinel_dir/compat/fex-emu" "$sentinel_dir/dirlink-compat" "$sentinel_dir/personal"
+  cp steam-build/Bin/FEXCompatTool "$sentinel_dir/tool/FEXCompatTool"
+  cp fex-aurora/Source/Steam/ConfigTemplate.json "$sentinel_dir/tool/ConfigTemplate.json"
+  ln -s FEXCompatTool "$sentinel_dir/tool/fex-compat-tool"
+  ln -s /bin/true "$sentinel_dir/tool/usr/bin/FEX"
+  ln -s "$sentinel_dir/Config.json" "$sentinel_dir/compat/fex-emu/Config.json"
+  ln -s "$sentinel_dir/Config.json" "$sentinel_dir/compat/fex-emu/app_config.json"
+  env -u FEX_APP_CONFIG -u STEAM_COMPAT_EMULATOR -u FEX_APP_CONFIG_LOCATION \
+    STEAM_COMPAT_DATA_PATH="$sentinel_dir/compat" "$sentinel_dir/tool/fex-compat-tool" waitforexitandrun -- /bin/true || { rm -rf "$sentinel_dir"; return 1; }
+  [[ ! -L $sentinel_dir/compat/fex-emu/Config.json && ! -L $sentinel_dir/compat/fex-emu/app_config.json ]] || { rm -rf "$sentinel_dir"; return 1; }
+  [[ $(cat "$sentinel_dir/Config.json") == '{"sentinel":true}' ]] || { rm -rf "$sentinel_dir"; return 1; }
+  printf '%s\n' '{"personal":true}' > "$sentinel_dir/personal/Config.json"
+  chmod 0444 "$sentinel_dir/personal/Config.json"
+  ln -s "$sentinel_dir/personal" "$sentinel_dir/dirlink-compat/fex-emu"
+  env -u FEX_APP_CONFIG -u STEAM_COMPAT_EMULATOR -u FEX_APP_CONFIG_LOCATION \
+    STEAM_COMPAT_DATA_PATH="$sentinel_dir/dirlink-compat" "$sentinel_dir/tool/fex-compat-tool" waitforexitandrun -- /bin/true || { chmod 0644 "$sentinel_dir/personal/Config.json"; rm -rf "$sentinel_dir"; return 1; }
+  [[ $(cat "$sentinel_dir/personal/Config.json") == '{"personal":true}' ]] || { chmod 0644 "$sentinel_dir/personal/Config.json"; rm -rf "$sentinel_dir"; return 1; }
+  chmod 0644 "$sentinel_dir/personal/Config.json"
+  rm -rf "$sentinel_dir"
   sh -n "$srcdir/aurora-fex-rootfs" || return 1
   sh -n "$srcdir/aurora-fex-provider-up" || return 1
 }
@@ -168,12 +205,16 @@ package_fex-emu() {
 
 package_fex-emu-steam() {
   pkgdesc='FEX as a Steam compatibility tool, "FEX (Aurora)" (Aurora build)'
-  depends=('glibc' 'gcc-libs' 'bash')
+  depends=('glibc' 'gcc-libs')
 
   local tool="$pkgdir/usr/share/steam/compatibilitytools.d/fex-aurora"
   DESTDIR="$tool" cmake --install steam-build
   install -Dm644 compatibilitytool.vdf "$tool/compatibilitytool.vdf"
-  install -Dm755 fex-compat-tool "$tool/fex-compat-tool"
+  ln -s FEXCompatTool "$tool/fex-compat-tool"
+  [[ -L $tool/fex-compat-tool && $(readlink "$tool/fex-compat-tool") == FEXCompatTool ]] || return 1
+  [[ -f $tool/FEXCompatTool && -x $tool/FEXCompatTool ]] || return 1
+  [[ -f $tool/usr/bin/FEX && -x $tool/usr/bin/FEX ]] || return 1
+  [[ -r $tool/toolmanifest.vdf && -r $tool/compatibilitytool.vdf && -r $tool/emulator.json ]] || return 1
   install -Dm644 fex-aurora/LICENSE "$pkgdir/usr/share/licenses/fex-emu-steam/LICENSE"
   install -Dm644 fex-aurora/External/xxhash/LICENSE "$pkgdir/usr/share/licenses/fex-emu-steam/LICENSE.xxhash"
 }

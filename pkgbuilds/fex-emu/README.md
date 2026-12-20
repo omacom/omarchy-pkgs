@@ -3,8 +3,10 @@
 Aurora Silicon's fork of FEX-Emu (`https://github.com/aurora-silicon/fex`),
 built for Apple Silicon Macs running `linux-aurora` with `user4k=on`.
 
-Compared to stock upstream `FEX-2611.1`, `aurora-silicon/fex` (`f6abfc287b`)
+Compared to stock upstream `FEX-2611.1`, `aurora-silicon/fex` (`735512b558`)
 includes all `FEX-2611.1` fixes plus:
+
+- Native Steam `FEXCompatTool` launch setup (`aurora-silicon/fex#67`).
 
 - Elevated-execution configuration/environment/seccomp hardening and binfmt
   registration without the `C` flag (`aurora-silicon/fex#42`).
