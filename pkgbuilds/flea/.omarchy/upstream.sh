@@ -24,8 +24,7 @@ best_published_at=''
 
 while IFS=$'\t' read -r tag published_at; do
   if [[ ! $tag =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
-    printf '%s has an unusable stable release tag: %s\n' "$REPO" "${tag:-<empty>}" >&2
-    exit 1
+    continue
   fi
   version=${BASH_REMATCH[1]}
 

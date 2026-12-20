@@ -1,0 +1,259 @@
+From 596073d7822ad58621ab6ce6c5e88503405409b6 Mon Sep 17 00:00:00 2001
+From: Roman Stingler <roman.stingler@gmail.com>
+Date: Sat, 5 Dec 2026 01:34:36 +0100
+Subject: [PATCH] cpufreq: fix schedutil's boost frequency handling
+
+On Snapdragon X Elite (and X2 Elite) the SoC exposes a boost step above
+the non-boost maximum through a CPUFREQ_BOOST_FREQ entry in the frequency
+table and the cpufreq/boost switch. Two gaps keep that step unused:
+
+1. capacity_freq_ref, the per-CPU frequency-invariance reference used by
+   schedutil, is seeded from policy->cpuinfo.max_freq at policy creation.
+   If boost is not enabled yet at boot, max_freq only reflects the
+   non-boost ceiling, so capacity_freq_ref never learns about the boost
+   frequency for the policy's lifetime. get_next_freq() maps utilisation
+   to at most capacity_freq_ref, so schedutil can never request the boost
+   step even at full utilisation, while the performance governor (which
+   pins scaling_max_freq) can.
+
+2. The generic boost callback only raises cpuinfo.max_freq, never lowers
+   it. Once boost has been enabled, disabling it leaves cpuinfo.max_freq
+   pinned at the boost ceiling, so policy->max and scaling_max_freq stay
+   there until a reboot.
+
+Seed capacity_freq_ref with the highest frequency in the table (boost
+entries included, regardless of the current boost state) so schedutil can
+scale utilisation up to the boost step from policy creation. Track the
+highest non-boost frequency (max_base_freq) and use the table maximum /
+max_base_freq to drive the boost QoS request, so the policy maximum falls
+back to the non-boost ceiling when boost is disabled.
+
+Because capacity_freq_ref now covers the boost frequencies while boost is
+disabled at boot, policy->max < capacity_freq_ref becomes the common case
+on DT systems. There cpu_scale is normalised only from the
+CPUFREQ_CREATE_POLICY notification of the last policy, so the cpufreq
+pressure of every other policy was computed from the raw, not yet
+normalised, capacity and stays cached. Refresh the pressure of all
+policies once from parsing_done_workfn(), after the capacities are final.
+
+The first two parts are based on the v3 series by Ananthu C V and
+Sibi Sankar (still under review); the DT pressure refresh is a companion
+fix for the ordering issue raised in that thread:
+https://lore.kernel.org/linux-kernel/20260929-schedutil-boost-frequency-handling-v3-0-68de169498c7@oss.qualcomm.com/
+
+Co-authored-by: Ananthu C V <ananthu.cv@oss.qualcomm.com>
+Co-authored-by: Sibi Sankar <sibi.sankar@oss.qualcomm.com>
+Signed-off-by: Roman Stingler <roman.stingler@gmail.com>
+---
+ drivers/base/arch_topology.c | 15 +++++++++++++-
+ drivers/cpufreq/cpufreq.c    | 38 +++++++++++++++++++++++++++++++++++-
+ drivers/cpufreq/freq_table.c |  9 ++++++++-
+ include/linux/cpufreq.h      | 27 +++++++++++++++++++++++++
+ 4 files changed, 86 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/base/arch_topology.c b/drivers/base/arch_topology.c
+index 8c5e47c28d9a..248f9126528c 100644
+--- a/drivers/base/arch_topology.c
++++ b/drivers/base/arch_topology.c
+@@ -404,7 +404,8 @@ init_cpu_capacity_callback(struct notifier_block *nb,
+ 	cpumask_andnot(cpus_to_visit, cpus_to_visit, policy->related_cpus);
+ 
+ 	for_each_cpu(cpu, policy->related_cpus) {
+-		per_cpu(capacity_freq_ref, cpu) = policy->cpuinfo.max_freq;
++		per_cpu(capacity_freq_ref, cpu) = max(policy->cpuinfo.max_freq,
++						      cpufreq_frequency_table_max(policy));
+ 		freq_inv_set_max_ratio(cpu,
+ 				       per_cpu(capacity_freq_ref, cpu) * HZ_PER_KHZ);
+ 	}
+@@ -454,9 +455,21 @@ core_initcall(register_cpufreq_notifier);
+ 
+ static void parsing_done_workfn(struct work_struct *work)
+ {
++	int cpu;
++
+ 	cpufreq_unregister_notifier(&init_cpu_capacity_notifier,
+ 					 CPUFREQ_POLICY_NOTIFIER);
+ 	free_cpumask_var(cpus_to_visit);
++
++	/*
++	 * The cpufreq pressure of all policies but the last one has been
++	 * computed before topology_normalize_cpu_scale(), so update it now
++	 * that cpu_scale is final. This matters when capacity_freq_ref covers
++	 * the boost frequencies while boost is disabled at boot, as then
++	 * policy->max < capacity_freq_ref and the pressure is non-zero.
++	 */
++	for_each_possible_cpu(cpu)
++		cpufreq_refresh_pressure(cpu);
+ }
+ 
+ #else
+diff --git a/drivers/cpufreq/cpufreq.c b/drivers/cpufreq/cpufreq.c
+index 54dde8419bdc..67cf1f90ddc9 100644
+--- a/drivers/cpufreq/cpufreq.c
++++ b/drivers/cpufreq/cpufreq.c
+@@ -580,6 +580,8 @@ static ssize_t show_local_boost(struct cpufreq_policy *policy, char *buf)
+ 
+ static int policy_set_boost(struct cpufreq_policy *policy, bool enable)
+ {
++	unsigned int max_freq;
++	unsigned int max_table_freq;
+ 	int ret;
+ 
+ 	lockdep_assert_held_write(&policy->rwsem);
+@@ -587,7 +589,19 @@ static int policy_set_boost(struct cpufreq_policy *policy, bool enable)
+ 		return ret;
+ 	}
+ 
+-	ret = freq_qos_update_request(&policy->boost_freq_req, policy->cpuinfo.max_freq);
++	max_table_freq = cpufreq_frequency_table_max(policy);
++
++	if (policy_has_boost_freq(policy)) {
++		max_freq = enable ? max_table_freq : policy->cpuinfo.max_base_freq;
++
++		if (!max_freq)
++			/* when the freq table contains only boost frequencies */
++			max_freq = max_table_freq;
++	} else {
++		max_freq = policy->cpuinfo.max_freq;
++	}
++
++	ret = freq_qos_update_request(&policy->boost_freq_req, max_freq);
+ 	if (ret < 0) {
+ 		policy->boost_enabled = !policy->boost_enabled;
+ 		cpufreq_driver->set_boost(policy, policy->boost_enabled);
+@@ -2611,6 +2625,28 @@ static void cpufreq_update_pressure(struct cpufreq_policy *policy)
+ 		WRITE_ONCE(per_cpu(cpufreq_pressure, cpu), pressure);
+ }
+ 
++/**
++ * cpufreq_refresh_pressure() - Recompute cpufreq pressure for a CPU's policy
++ * @cpu: CPU whose policy's cpufreq pressure is to be recomputed
++ *
++ * To be called when arch_scale_cpu_capacity() of @cpu has changed while the
++ * limits of its policy have not, so the cached cpufreq pressure would
++ * otherwise stay stale. Takes the policy rwsem, so the caller must not hold it.
++ */
++void cpufreq_refresh_pressure(unsigned int cpu)
++{
++	struct cpufreq_policy *policy __free(put_cpufreq_policy) = cpufreq_cpu_get(cpu);
++
++	if (!policy)
++		return;
++
++	guard(cpufreq_policy_write)(policy);
++
++	if (!policy_is_inactive(policy))
++		cpufreq_update_pressure(policy);
++}
++EXPORT_SYMBOL_GPL(cpufreq_refresh_pressure);
++
+ /**
+  * cpufreq_set_policy - Modify cpufreq policy parameters.
+  * @policy: Policy object to modify.
+diff --git a/drivers/cpufreq/freq_table.c b/drivers/cpufreq/freq_table.c
+index ea994647abc8..820ed4559f6c 100644
+--- a/drivers/cpufreq/freq_table.c
++++ b/drivers/cpufreq/freq_table.c
+@@ -14,7 +14,7 @@
+  *                     FREQUENCY TABLE HELPERS                       *
+  *********************************************************************/
+ 
+-static bool policy_has_boost_freq(struct cpufreq_policy *policy)
++bool policy_has_boost_freq(struct cpufreq_policy *policy)
+ {
+ 	struct cpufreq_frequency_table *pos, *table = policy->freq_table;
+ 
+@@ -27,17 +27,22 @@ static bool policy_has_boost_freq(struct cpufreq_policy *policy)
+ 
+ 	return false;
+ }
++EXPORT_SYMBOL_GPL(policy_has_boost_freq);
+ 
+ int cpufreq_frequency_table_cpuinfo(struct cpufreq_policy *policy)
+ {
+ 	struct cpufreq_frequency_table *pos, *table = policy->freq_table;
+ 	unsigned int min_freq = ~0;
+ 	unsigned int max_freq = 0;
++	unsigned int max_base_freq = 0;
+ 	unsigned int freq, i;
+ 
+ 	cpufreq_for_each_valid_entry_idx(pos, table, i) {
+ 		freq = pos->frequency;
+ 
++		if (!(pos->flags & CPUFREQ_BOOST_FREQ) && freq > max_base_freq)
++			max_base_freq = freq;
++
+ 		if ((!cpufreq_boost_enabled() || !policy->boost_enabled)
+ 		    && (pos->flags & CPUFREQ_BOOST_FREQ))
+ 			continue;
+@@ -57,6 +62,8 @@ int cpufreq_frequency_table_cpuinfo(struct cpufreq_policy *policy)
+ 	if (policy->cpuinfo.max_freq < max_freq)
+ 		policy->cpuinfo.max_freq = max_freq;
+ 
++	policy->cpuinfo.max_base_freq = max_base_freq;
++
+ 	if (min_freq == ~0)
+ 		return -EINVAL;
+ 	else
+diff --git a/include/linux/cpufreq.h b/include/linux/cpufreq.h
+index d3d0d9d02aa4..b60bedfc48c6 100644
+--- a/include/linux/cpufreq.h
++++ b/include/linux/cpufreq.h
+@@ -45,6 +45,7 @@ enum cpufreq_table_sorting {
+ struct cpufreq_cpuinfo {
+ 	unsigned int		max_freq;
+ 	unsigned int		min_freq;
++	unsigned int		max_base_freq; /* Highest non-boost frequency in the table */
+ 
+ 	/* in 10^(-9) s = nanoseconds */
+ 	unsigned int		transition_latency;
+@@ -251,6 +252,7 @@ u64 get_cpu_idle_time(unsigned int cpu, u64 *wall, int io_busy);
+ void refresh_frequency_limits(struct cpufreq_policy *policy);
+ void cpufreq_update_policy(unsigned int cpu);
+ void cpufreq_update_limits(unsigned int cpu);
++void cpufreq_refresh_pressure(unsigned int cpu);
+ bool have_governor_per_policy(void);
+ bool cpufreq_supports_freq_invariance(void);
+ struct kobject *get_governor_parent_kobj(struct cpufreq_policy *policy);
+@@ -794,6 +796,8 @@ struct cpufreq_frequency_table {
+ 
+ int cpufreq_frequency_table_cpuinfo(struct cpufreq_policy *policy);
+ 
++bool policy_has_boost_freq(struct cpufreq_policy *policy);
++
+ int cpufreq_frequency_table_verify(struct cpufreq_policy_data *policy);
+ 
+ int cpufreq_generic_frequency_table_verify(struct cpufreq_policy_data *policy);
+@@ -1110,6 +1114,29 @@ static inline int cpufreq_frequency_table_target(struct cpufreq_policy *policy,
+ 	return idx;
+ }
+ 
++/**
++ * cpufreq_frequency_table_max - Get the highest frequency in a policy's table
++ * @policy: the &struct cpufreq_policy to inspect
++ *
++ * Boost entries (%CPUFREQ_BOOST_FREQ) are taken into account regardless of
++ * whether or not boost is currently enabled.
++ *
++ * Return: the highest valid frequency in @policy->freq_table, or the policy's
++ * cpuinfo.max_freq if there is no frequency table.
++ */
++static inline unsigned int cpufreq_frequency_table_max(struct cpufreq_policy *policy)
++{
++	int idx;
++
++	if (!policy->freq_table)
++		return policy->cpuinfo.max_freq;
++
++	idx = cpufreq_frequency_table_target(policy, UINT_MAX, 0, UINT_MAX,
++					 CPUFREQ_RELATION_H);
++
++	return policy->freq_table[idx].frequency;
++}
++
+ static inline int cpufreq_table_count_valid_entries(const struct cpufreq_policy *policy)
+ {
+ 	struct cpufreq_frequency_table *pos;
+-- 
+2.56.1
+

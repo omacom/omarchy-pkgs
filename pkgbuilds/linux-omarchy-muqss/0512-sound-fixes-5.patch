@@ -1,0 +1,354 @@
+diff --git a/sound/core/pcm_compat.c b/sound/core/pcm_compat.c
+--- a/sound/core/pcm_compat.c
++++ b/sound/core/pcm_compat.c
+@@ -338,6 +338,9 @@ static int snd_pcm_ioctl_xfern_compat(struct snd_pcm_substream *substream,
+ 		return -ENOTTY;
+ 	if (substream->stream != dir)
+ 		return -EINVAL;
++	SND_PCM_BUFFER_ACQUIRE(substream->runtime, lock);
++	if (SND_PCM_BUFFER_ACQUIRE_ERR(lock))
++		return -EBUSY;
+ 	if (snd_pcm_get_state(substream) == SNDRV_PCM_STATE_OPEN)
+ 		return -EBADFD;
+ 
+diff --git a/sound/core/pcm_lib.c b/sound/core/pcm_lib.c
+--- a/sound/core/pcm_lib.c
++++ b/sound/core/pcm_lib.c
+@@ -2377,10 +2377,9 @@ snd_pcm_sframes_t __snd_pcm_lib_xfer(struct snd_pcm_substream *substream,
+ 			err = -EINVAL;
+ 			goto _end_unlock;
+ 		}
+-		if (!atomic_inc_unless_negative(&runtime->buffer_accessing)) {
+-			err = -EBUSY;
++		err = snd_pcm_buffer_access_get(runtime);
++		if (err < 0)
+ 			goto _end_unlock;
+-		}
+ 		snd_pcm_stream_unlock_irq(substream);
+ 		if (!is_playback)
+ 			snd_pcm_dma_buffer_sync(substream, SNDRV_DMA_SYNC_CPU);
+@@ -2389,7 +2388,7 @@ snd_pcm_sframes_t __snd_pcm_lib_xfer(struct snd_pcm_substream *substream,
+ 		if (is_playback)
+ 			snd_pcm_dma_buffer_sync(substream, SNDRV_DMA_SYNC_DEVICE);
+ 		snd_pcm_stream_lock_irq(substream);
+-		atomic_dec(&runtime->buffer_accessing);
++		snd_pcm_buffer_access_put(runtime);
+ 		if (err < 0)
+ 			goto _end_unlock;
+ 		err = pcm_accessible_state(substream);
+diff --git a/sound/core/pcm_local.h b/sound/core/pcm_local.h
+--- a/sound/core/pcm_local.h
++++ b/sound/core/pcm_local.h
+@@ -86,4 +86,30 @@ static inline void snd_pcm_dma_buffer_sync(struct snd_pcm_substream *substream,
+ #define is_oss_stream(substream)	false
+ #endif
+ 
++/*
++ * helpers for restricting hw_params / hw_refine changes
++ */
++static inline int snd_pcm_buffer_access_get(struct snd_pcm_runtime *runtime)
++{
++	if (!atomic_inc_unless_negative(&runtime->buffer_accessing))
++		return -EBUSY;
++	return 0;
++}
++
++static inline void snd_pcm_buffer_access_put(struct snd_pcm_runtime *runtime)
++{
++	atomic_dec(&runtime->buffer_accessing);
++}
++
++/* auto-cleanup macros */
++DEFINE_GUARD(snd_pcm_buffer_access, struct snd_pcm_runtime *,
++	     snd_pcm_buffer_access_get(_T), snd_pcm_buffer_access_put(_T));
++DEFINE_GUARD_COND(snd_pcm_buffer_access, _try,
++		  snd_pcm_buffer_access_get(_T), _RET == 0);
++
++#define SND_PCM_BUFFER_ACQUIRE(runtime, var) \
++	ACQUIRE(snd_pcm_buffer_access_try, var)(runtime)
++#define SND_PCM_BUFFER_ACQUIRE_ERR(var) \
++	ACQUIRE_ERR(snd_pcm_buffer_access_try, &(var))
++
+ #endif	/* __SOUND_CORE_PCM_LOCAL_H */
+diff --git a/sound/core/pcm_native.c b/sound/core/pcm_native.c
+--- a/sound/core/pcm_native.c
++++ b/sound/core/pcm_native.c
+@@ -3147,7 +3147,8 @@ static snd_pcm_sframes_t snd_pcm_rewind(struct snd_pcm_substream *substream,
+ 		return 0;
+ 
+ 	/* Keep the DMA buffer alive through the sync below. */
+-	if (!atomic_inc_unless_negative(&runtime->buffer_accessing))
++	SND_PCM_BUFFER_ACQUIRE(runtime, lock);
++	if (SND_PCM_BUFFER_ACQUIRE_ERR(lock))
+ 		return -EBUSY;
+ 	scoped_guard(pcm_stream_lock_irq, substream) {
+ 		ret = do_pcm_hwsync(substream);
+@@ -3157,7 +3158,6 @@ static snd_pcm_sframes_t snd_pcm_rewind(struct snd_pcm_substream *substream,
+ 	}
+ 	if (ret >= 0)
+ 		snd_pcm_dma_buffer_sync(substream, SNDRV_DMA_SYNC_DEVICE);
+-	atomic_dec(&runtime->buffer_accessing);
+ 	return ret;
+ }
+ 
+@@ -3171,7 +3171,8 @@ static snd_pcm_sframes_t snd_pcm_forward(struct snd_pcm_substream *substream,
+ 		return 0;
+ 
+ 	/* Keep the DMA buffer alive through the sync below. */
+-	if (!atomic_inc_unless_negative(&runtime->buffer_accessing))
++	SND_PCM_BUFFER_ACQUIRE(runtime, lock);
++	if (SND_PCM_BUFFER_ACQUIRE_ERR(lock))
+ 		return -EBUSY;
+ 	scoped_guard(pcm_stream_lock_irq, substream) {
+ 		ret = do_pcm_hwsync(substream);
+@@ -3181,7 +3182,6 @@ static snd_pcm_sframes_t snd_pcm_forward(struct snd_pcm_substream *substream,
+ 	}
+ 	if (ret >= 0)
+ 		snd_pcm_dma_buffer_sync(substream, SNDRV_DMA_SYNC_DEVICE);
+-	atomic_dec(&runtime->buffer_accessing);
+ 	return ret;
+ }
+ 
+@@ -3192,7 +3192,8 @@ static int snd_pcm_delay(struct snd_pcm_substream *substream,
+ 	int err;
+ 
+ 	/* Keep the DMA buffer alive through the sync below. */
+-	if (!atomic_inc_unless_negative(&runtime->buffer_accessing))
++	SND_PCM_BUFFER_ACQUIRE(runtime, lock);
++	if (SND_PCM_BUFFER_ACQUIRE_ERR(lock))
+ 		return -EBUSY;
+ 	scoped_guard(pcm_stream_lock_irq, substream) {
+ 		err = do_pcm_hwsync(substream);
+@@ -3200,7 +3201,6 @@ static int snd_pcm_delay(struct snd_pcm_substream *substream,
+ 			*delay = snd_pcm_calc_delay(substream);
+ 	}
+ 	snd_pcm_dma_buffer_sync(substream, SNDRV_DMA_SYNC_CPU);
+-	atomic_dec(&runtime->buffer_accessing);
+ 
+ 	return err;
+ }
+@@ -3441,6 +3441,9 @@ static int snd_pcm_xfern_frames_ioctl(struct snd_pcm_substream *substream,
+ 	void *bufs __free(kfree) = NULL;
+ 	snd_pcm_sframes_t result;
+ 
++	SND_PCM_BUFFER_ACQUIRE(runtime, lock);
++	if (SND_PCM_BUFFER_ACQUIRE_ERR(lock))
++		return -EBUSY;
+ 	if (snd_pcm_get_state(substream) == SNDRV_PCM_STATE_OPEN)
+ 		return -EBADFD;
+ 	if (runtime->channels > 128)
+@@ -3680,6 +3683,9 @@ static ssize_t snd_pcm_read(struct file *file, char __user *buf, size_t count,
+ 	if (PCM_RUNTIME_CHECK(substream))
+ 		return -ENXIO;
+ 	runtime = substream->runtime;
++	SND_PCM_BUFFER_ACQUIRE(runtime, lock);
++	if (SND_PCM_BUFFER_ACQUIRE_ERR(lock))
++		return -EBUSY;
+ 	if (snd_pcm_state_open_or_disconnected(substream))
+ 		return -EBADFD;
+ 	if (!frame_aligned(runtime, count))
+@@ -3704,6 +3710,9 @@ static ssize_t snd_pcm_write(struct file *file, const char __user *buf,
+ 	if (PCM_RUNTIME_CHECK(substream))
+ 		return -ENXIO;
+ 	runtime = substream->runtime;
++	SND_PCM_BUFFER_ACQUIRE(runtime, lock);
++	if (SND_PCM_BUFFER_ACQUIRE_ERR(lock))
++		return -EBUSY;
+ 	if (snd_pcm_state_open_or_disconnected(substream))
+ 		return -EBADFD;
+ 	if (!frame_aligned(runtime, count))
+@@ -3730,6 +3739,9 @@ static ssize_t snd_pcm_readv(struct kiocb *iocb, struct iov_iter *to)
+ 	if (PCM_RUNTIME_CHECK(substream))
+ 		return -ENXIO;
+ 	runtime = substream->runtime;
++	SND_PCM_BUFFER_ACQUIRE(runtime, lock);
++	if (SND_PCM_BUFFER_ACQUIRE_ERR(lock))
++		return -EBUSY;
+ 	if (snd_pcm_state_open_or_disconnected(substream))
+ 		return -EBADFD;
+ 	if (!user_backed_iter(to))
+@@ -3769,6 +3781,9 @@ static ssize_t snd_pcm_writev(struct kiocb *iocb, struct iov_iter *from)
+ 	if (PCM_RUNTIME_CHECK(substream))
+ 		return -ENXIO;
+ 	runtime = substream->runtime;
++	SND_PCM_BUFFER_ACQUIRE(runtime, lock);
++	if (SND_PCM_BUFFER_ACQUIRE_ERR(lock))
++		return -EBUSY;
+ 	if (snd_pcm_state_open_or_disconnected(substream))
+ 		return -EBADFD;
+ 	if (!user_backed_iter(from))
+@@ -4116,32 +4131,23 @@ int snd_pcm_mmap_data(struct snd_pcm_substream *substream, struct file *file,
+ 	}
+ 	runtime = substream->runtime;
+ 	/* don't race with buffer reallocation in hw_params/hw_free */
+-	if (!atomic_inc_unless_negative(&runtime->buffer_accessing))
++	SND_PCM_BUFFER_ACQUIRE(runtime, lock);
++	if (SND_PCM_BUFFER_ACQUIRE_ERR(lock))
+ 		return -EBUSY;
+-	if (runtime->state == SNDRV_PCM_STATE_OPEN) {
+-		err = -EBADFD;
+-		goto out;
+-	}
+-	if (!(runtime->info & SNDRV_PCM_INFO_MMAP)) {
+-		err = -ENXIO;
+-		goto out;
+-	}
++	if (runtime->state == SNDRV_PCM_STATE_OPEN)
++		return -EBADFD;
++	if (!(runtime->info & SNDRV_PCM_INFO_MMAP))
++		return -ENXIO;
+ 	if (runtime->access == SNDRV_PCM_ACCESS_RW_INTERLEAVED ||
+-	    runtime->access == SNDRV_PCM_ACCESS_RW_NONINTERLEAVED) {
+-		err = -EINVAL;
+-		goto out;
+-	}
++	    runtime->access == SNDRV_PCM_ACCESS_RW_NONINTERLEAVED)
++		return -EINVAL;
+ 	size = area->vm_end - area->vm_start;
+ 	offset = area->vm_pgoff << PAGE_SHIFT;
+ 	dma_bytes = PAGE_ALIGN(runtime->dma_bytes);
+-	if ((size_t)size > dma_bytes) {
+-		err = -EINVAL;
+-		goto out;
+-	}
+-	if (offset > dma_bytes - size) {
+-		err = -EINVAL;
+-		goto out;
+-	}
++	if ((size_t)size > dma_bytes)
++		return -EINVAL;
++	if (offset > dma_bytes - size)
++		return -EINVAL;
+ 
+ 	area->vm_ops = &snd_pcm_vm_ops_data;
+ 	area->vm_private_data = substream;
+@@ -4151,8 +4157,6 @@ int snd_pcm_mmap_data(struct snd_pcm_substream *substream, struct file *file,
+ 		err = snd_pcm_lib_default_mmap(substream, area);
+ 	if (!err)
+ 		atomic_inc(&substream->mmap_count);
+-out:
+-	atomic_dec(&runtime->buffer_accessing);
+ 	return err;
+ }
+ EXPORT_SYMBOL(snd_pcm_mmap_data);
+diff --git a/sound/hda/codecs/realtek/alc269.c b/sound/hda/codecs/realtek/alc269.c
+--- a/sound/hda/codecs/realtek/alc269.c
++++ b/sound/hda/codecs/realtek/alc269.c
+@@ -1462,6 +1462,17 @@ static void alc245_fixup_minisforum_jack_detect(struct hda_codec *codec,
+ 		alc_update_coef_idx(codec, 0x4a, BIT(15), 0);
+ }
+ 
++static void alc245_fixup_acer_hp_jd_reset(struct hda_codec *codec,
++					  const struct hda_fixup *fix,
++					  int action)
++{
++	if (action == HDA_FIXUP_ACT_INIT) {
++		/* Pulse Reset HP JD */
++		alc_update_coef_idx(codec, 0x4a, BIT(15), BIT(15));
++		alc_update_coef_idx(codec, 0x4a, BIT(15), 0);
++	}
++}
++
+ /* turn on/off mic-mute LED per capture hook via VREF change */
+ static int vref_micmute_led_set(struct led_classdev *led_cdev,
+ 				enum led_brightness brightness)
+@@ -4554,6 +4565,7 @@ enum {
+ 	ALC233_FIXUP_LENOVO_GPIO2_MIC_HOTKEY,
+ 	ALC245_FIXUP_BASS_HP_DAC,
+ 	ALC245_FIXUP_ACER_MICMUTE_LED,
++	ALC245_FIXUP_ACER_HP_JD_RESET,
+ 	ALC245_FIXUP_CS35L41_I2C_2_MUTE_LED,
+ 	ALC245_FIXUP_CS35L41_I2C_2_MUTE_MICMUTE_LED,
+ 	ALC256_FIXUP_HONOR_MRB_XXX_M1020_AUDIO,
+@@ -7392,6 +7404,12 @@ static const struct hda_fixup alc269_fixups[] = {
+ 		.chained = true,
+ 		.chain_id = ALC2XX_FIXUP_HEADSET_MIC,
+ 	},
++	[ALC245_FIXUP_ACER_HP_JD_RESET] = {
++		.type = HDA_FIXUP_FUNC,
++		.v.func = alc245_fixup_acer_hp_jd_reset,
++		.chained = true,
++		.chain_id = ALC245_FIXUP_ACER_MICMUTE_LED,
++	},
+ 	[ALC245_FIXUP_CS35L41_I2C_2_MUTE_LED] = {
+ 		.type = HDA_FIXUP_FUNC,
+ 		.v.func = alc245_fixup_hp_mute_led_coefbit,
+@@ -7576,7 +7594,7 @@ static const struct hda_quirk alc269_fixup_tbl[] = {
+ 	SND_PCI_QUIRK(0x1025, 0x166c, "Acer Predator PH16-71", ALC2XX_FIXUP_HEADSET_MIC),
+ 	SND_PCI_QUIRK(0x1025, 0x1679, "Acer Nitro 16 AN16-41", ALC2XX_FIXUP_HEADSET_MIC),
+ 	SND_PCI_QUIRK(0x1025, 0x169a, "Acer Swift SFG16", ALC256_FIXUP_ACER_SFG16_MICMUTE_LED),
+-	SND_PCI_QUIRK(0x1025, 0x170f, "Acer Predator PHN16-71", ALC2XX_FIXUP_HEADSET_MIC),
++	SND_PCI_QUIRK(0x1025, 0x170f, "Acer Predator PHN16-71", ALC245_FIXUP_ACER_HP_JD_RESET),
+ 	SND_PCI_QUIRK(0x1025, 0x171e, "Acer Nitro ANV15-51", ALC245_FIXUP_ACER_MICMUTE_LED),
+ 	SND_PCI_QUIRK(0x1025, 0x172c, "Acer Nitro ANV16-41", ALC2XX_FIXUP_HEADSET_MIC),
+ 	SND_PCI_QUIRK(0x1025, 0x1731, "Acer Predator PHN16-72", ALC245_FIXUP_ACER_MICMUTE_LED),
+@@ -7789,6 +7807,7 @@ static const struct hda_quirk alc269_fixup_tbl[] = {
+ 	SND_PCI_QUIRK(0x103c, 0x86c1, "HP Laptop 15-da3001TU", ALC236_FIXUP_HP_MUTE_LED_COEFBIT2),
+ 	SND_PCI_QUIRK(0x103c, 0x86c7, "HP Envy AiO 32", ALC274_FIXUP_HP_ENVY_GPIO),
+ 	SND_PCI_QUIRK(0x103c, 0x86c8, "HP Laptop 14s-dr1xxx", ALC236_FIXUP_HP_MUTE_LED_COEFBIT2),
++	SND_PCI_QUIRK(0x103c, 0x86e2, "HP Pavilion 15-cs3xxx", ALC269_FIXUP_HP_MUTE_LED_MIC3),
+ 	SND_PCI_QUIRK(0x103c, 0x86e7, "HP Spectre x360 15-eb0xxx", ALC285_FIXUP_HP_SPECTRE_X360_EB1),
+ 	SND_PCI_QUIRK(0x103c, 0x863e, "HP Spectre x360 15-df1xxx", ALC285_FIXUP_HP_SPECTRE_X360_DF1),
+ 	SND_PCI_QUIRK(0x103c, 0x86e8, "HP Spectre x360 15-eb0xxx", ALC285_FIXUP_HP_SPECTRE_X360_EB1),
+@@ -8147,7 +8166,7 @@ static const struct hda_quirk alc269_fixup_tbl[] = {
+ 	SND_PCI_QUIRK(0x103c, 0x8ee4, "HP Bantie A6U", ALC236_FIXUP_HP_MUTE_LED_MICMUTE_GPIO),
+ 	SND_PCI_QUIRK(0x103c, 0x8ee5, "HP Bantie A6U", ALC236_FIXUP_HP_MUTE_LED_MICMUTE_GPIO),
+ 	SND_PCI_QUIRK(0x103c, 0x8ee7, "HP Abe A6U", ALC236_FIXUP_HP_MUTE_LED_MICMUTE_GPIO),
+-	SND_PCI_QUIRK(0x103c, 0x8f07, "HP Agusta G7KX", ALC287_FIXUP_CS35L41_I2C_2),
++	SND_PCI_QUIRK(0x103c, 0x8f07, "HP OmniBook 7 Laptop 14-hg0xxx", ALC287_FIXUP_CS35L41_I2C_2_HP_MUTE_LEDS),
+ 	SND_PCI_QUIRK(0x103c, 0x8f0c, "HP ZBook X G2i 16W", ALC236_FIXUP_HP_GPIO_LED),
+ 	SND_PCI_QUIRK(0x103c, 0x8f0e, "HP ZBook X G2i 16W", ALC236_FIXUP_HP_GPIO_LED),
+ 	SND_PCI_QUIRK(0x103c, 0x8f2d, "HP Auster 14", ALC287_FIXUP_CS35L41_I2C_2),
+@@ -8241,6 +8260,7 @@ static const struct hda_quirk alc269_fixup_tbl[] = {
+ 	SND_PCI_QUIRK(0x1043, 0x18d3, "ASUS UM3504DA", ALC287_FIXUP_CS35L41_I2C_2),
+ 	SND_PCI_QUIRK(0x1043, 0x18f1, "Asus FX505DT", ALC256_FIXUP_ASUS_HEADSET_MIC),
+ 	SND_PCI_QUIRK(0x1043, 0x194e, "ASUS UX563FD", ALC294_FIXUP_ASUS_HPE),
++	SND_PCI_QUIRK(0x1043, 0x1961, "ASUS VivoBook X509UA", ALC256_FIXUP_ASUS_MIC_NO_PRESENCE),
+ 	SND_PCI_QUIRK(0x1043, 0x1970, "ASUS UX550VE", ALC289_FIXUP_ASUS_GA401),
+ 	SND_PCI_QUIRK(0x1043, 0x197e, "ASUS VivoBook X509DAP", ALC256_FIXUP_ASUS_MIC_NO_PRESENCE),
+ 	SND_PCI_QUIRK(0x1043, 0x1982, "ASUS B1400CEPE", ALC256_FIXUP_ASUS_HPE),
+@@ -8818,6 +8838,7 @@ static const struct hda_quirk alc269_fixup_tbl[] = {
+ 	SND_PCI_QUIRK(0x2782, 0xa128, "Positivo N15RPE-S", ALC269_FIXUP_LIMIT_INT_MIC_BOOST),
+ 	SND_PCI_QUIRK(0x2782, 0xa212, "Lunnen Ground 14", ALC269VC_FIXUP_LUNNEN_GROUND_14),
+ 	SND_PCI_QUIRK(0x2782, 0xa248, "COLORFUL L1 Plus", ALC233_FIXUP_MEDION_MTL_SPK),
++	SND_PCI_QUIRK(0x2782, 0xa24a, "Infinix BL51A7H", ALC233_FIXUP_MEDION_MTL_SPK),
+ 	SND_PCI_QUIRK(0x7017, 0x2014, "Star Labs StarFighter", ALC233_FIXUP_STARLABS_STARFIGHTER),
+ 	SND_PCI_QUIRK(0x8086, 0x2073, "Intel NUC 8 Hades Canyon",
+ 		      ALC700_FIXUP_INTEL_HADES_CANYON),
+diff --git a/sound/usb/quirks.c b/sound/usb/quirks.c
+--- a/sound/usb/quirks.c
++++ b/sound/usb/quirks.c
+@@ -2552,6 +2552,9 @@ static const struct usb_audio_quirk_flags_table quirk_flags_table[] = {
+ 	DEVICE_FLG(0x046d, 0x0aba, /* Logitech PRO X Wireless */
+ 		   QUIRK_FLAG_MIXER_GET_CUR_OK |
+ 		   QUIRK_FLAG_MIXER_PLAYBACK_MIN_MUTE),
++	DEVICE_FLG(0x046d, 0x0af7, /* Logitech PRO X 2 LIGHTSPEED */
++		   QUIRK_FLAG_CTL_MSG_DELAY_1M | QUIRK_FLAG_SKIP_IFACE_SETUP |
++		   QUIRK_FLAG_IFACE_DELAY),
+ 	DEVICE_FLG(0x0499, 0x1506, /* Yamaha THR5 */
+ 		   QUIRK_FLAG_GENERIC_IMPLICIT_FB),
+ 	DEVICE_FLG(0x0499, 0x1509, /* Steinberg UR22 */
+@@ -2681,6 +2684,10 @@ static const struct usb_audio_quirk_flags_table quirk_flags_table[] = {
+ 		   QUIRK_FLAG_FIXED_RATE),
+ 	DEVICE_FLG(0x0fd9, 0x0008, /* Hauppauge HVR-950Q */
+ 		   QUIRK_FLAG_SHARE_MEDIA_DEVICE | QUIRK_FLAG_ALIGN_TRANSFER),
++	DEVICE_FLG(0x0fd9, 0x0070, /* Elgato Wave:3 */
++		   QUIRK_FLAG_GENERIC_IMPLICIT_FB),
++	DEVICE_FLG(0x0fd9, 0x00a6, /* Elgato XLR Dock */
++		   QUIRK_FLAG_GENERIC_IMPLICIT_FB),
+ 	DEVICE_FLG(0x1038, 0x1294, /* SteelSeries Arctis Pro Wireless */
+ 		   QUIRK_FLAG_MIXER_PLAYBACK_MIN_MUTE),
+ 	DEVICE_FLG(0x1101, 0x0003, /* Audioengine D1 */
+@@ -2801,8 +2808,12 @@ static const struct usb_audio_quirk_flags_table quirk_flags_table[] = {
+ 		   QUIRK_FLAG_SET_IFACE_FIRST),
+ 	DEVICE_FLG(0x25aa, 0x600b, /* TAE1159 */
+ 		   QUIRK_FLAG_FORCE_IFACE_RESET | QUIRK_FLAG_IFACE_DELAY),
++	DEVICE_FLG(0x262a, 0x0001, /* Fosi Audio DS2 */
++		   QUIRK_FLAG_DSD_RAW),
+ 	DEVICE_FLG(0x262a, 0x9302, /* ddHiFi TC44C */
+ 		   QUIRK_FLAG_DSD_RAW),
++	DEVICE_FLG(0x262a, 0x1a0b, /* iBasso Macaron */
++		   QUIRK_FLAG_DSD_RAW),
+ 	DEVICE_FLG(0x2772, 0x0502, /* Musical Fidelity M6s DAC */
+ 		   0), /* for avoiding QUIRK_FLAG_DSD_RAW with vendor match */
+ 	DEVICE_FLG(0x2912, 0x30c8, /* Audioengine D1 */
