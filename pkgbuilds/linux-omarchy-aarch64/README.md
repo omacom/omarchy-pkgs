@@ -925,3 +925,11 @@ The seven `misc: fastrpc` fixes Greg Kroah-Hartman sent to Linus in `char-misc-7
 - `3102` (`d2aa638ce218`) makes `3100`'s once-only `put_work` scheduling lock-free (`atomic_xchg()`), because it runs from the GLINK receive interrupt and could spin forever on an `fl->lock` its own CPU held.
 
 Tested as an out-of-tree `fastrpc.ko` built from the same `fastrpc.c` (byte for byte what these patches make of 7.3.8's) against `7.3.6-47-omarchy` on a Microsoft Surface Pro 11 with the LCD (X1P-64-100): in 3 of 3 runs of SIGKILL during llama.cpp generation on the NPU, all pinned memory came back, and generation speed was unchanged. The patched 7.3.8 package itself has not been built or booted. Drop all seven once the base kernel carries them: 7.4, or a 7.3.y stable release that picks them up (7.3.9, released on 2026-12-14, has none).
+
+### Qualcomm PCIe interrupts after resume (`3112`)
+
+The [Surface Laptop 7 report](https://github.com/omacom/omarchy-pkgs/issues/6149)
+traces an idle interrupt storm on the NVMe and Wi-Fi root ports to the loss of
+`PARF_INT_ALL_MASK` when the controller powers down. Restore the mask at the
+end of host initialization, before link training. This covers both resume and
+root port reset. Drop the patch once the driver restores the mask on resume.
