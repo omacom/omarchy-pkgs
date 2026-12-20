@@ -77,7 +77,7 @@ async function inspectPR({ github, context, group, result }) {
 }
 
 module.exports = async function summarize({ github, context, core, groups,
-  syncResult, prsResult, resultsPath, cadence }) {
+  syncResult, prsResult, resultsPath, cadence, label = 'Upstream sync' }) {
   const runUrl = `${context.serverUrl || 'https://github.com'}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
   const problems = [];
   if (syncResult !== 'success') problems.push(`Sync job: ${syncResult}`);
@@ -135,7 +135,7 @@ module.exports = async function summarize({ github, context, core, groups,
   }
 
   const succeeded = problems.length === 0;
-  const heading = succeeded ? '🟢 Upstream sync ran successfully' : '🔴 Upstream sync failed';
+  const heading = succeeded ? `🟢 ${escape(label)} ran successfully` : `🔴 ${escape(label)} failed`;
   const content = [`<strong>${heading}</strong>`];
   if (cadence) content.push(`Package group: ${escape(cadence)}.`);
   if (groups.length) {
@@ -180,6 +180,6 @@ module.exports = async function summarize({ github, context, core, groups,
   await core.summary.addRaw(html + table).write();
   // Missing reports and orchestration errors remain failures. Individual PR
   // update/check failures are actionable summary data, not a failed sync.
-  if (!succeeded) core.setFailed('Upstream sync did not complete; see the summary.');
+  if (!succeeded) core.setFailed(`${label} did not complete; see the summary.`);
   return { succeeded, updates, checks, rows, content: quiet ? '' : html };
 };
