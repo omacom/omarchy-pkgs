@@ -304,9 +304,7 @@ diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
  }
  
 -static inline void __min_vruntime_update(struct sched_entity *se, struct rb_node *node)
-+/* min() for wrapping vruntimes */
-+static inline u64 __min_vruntime(u64 a, u64 b)
- {
+-{
 -	if (node) {
 -		struct sched_entity *rse = __node_2_se(node);
 -
@@ -325,14 +323,17 @@ diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
 -}
 -
 -static inline void __max_slice_update(struct sched_entity *se, struct rb_node *node)
--{
++/* min() for wrapping vruntimes */
++static inline u64 __min_vruntime(u64 a, u64 b)
+ {
 -	if (node) {
 -		struct sched_entity *rse = __node_2_se(node);
 -		if (rse->max_slice > se->max_slice)
 -			se->max_slice = rse->max_slice;
 -	}
--}
--
++	return vruntime_cmp(a, "<", b) ? a : b;
+ }
+ 
 -static inline void min_vruntime_copy(struct sched_entity *new, struct sched_entity *old)
 -{
 -	new->min_vruntime = old->min_vruntime;
@@ -365,9 +366,8 @@ diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
 -	return se->min_vruntime == old_min_vruntime &&
 -	       se->min_slice == old_min_slice &&
 -	       se->max_slice == old_max_slice;
-+	return vruntime_cmp(a, "<", b) ? a : b;
- }
- 
+-}
+-
 -
 -RB_DECLARE_CALLBACKS_MULTI(static, min_vruntime_cb, struct sched_entity,
 -		     run_node, min_vruntime_copy, min_vruntime_update);
@@ -399,25 +399,16 @@ diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
  	u64 vruntime = min_vruntime(se->vruntime, avg_vruntime(cfs_rq));
 +	u64 slice = cfs_rq_min_slice(cfs_rq);
 +	u64 vprot = min_vruntime(se->vprot, vruntime + calc_delta_fair(slice, se));
- 
--	se->vprot = min_vruntime(se->vprot, vruntime + calc_delta_fair(slice, se));
++
 +	if (sched_feat(PREEMPT_SHORT) && slice != se->slice)
 +		vprot = min_vruntime(vprot, ineligible_vruntime(cfs_rq));
-+
+ 
+-	se->vprot = min_vruntime(se->vprot, vruntime + calc_delta_fair(slice, se));
 +	se->vprot = vprot;
  }
  
  static inline bool protect_slice(struct sched_entity *se)
-@@ -8330,7 +8273,7 @@ requeue_delayed_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags
- 		cfs_rq->h_nr_queued++;
- 	}
- 
--	update_load_avg(cfs_rq, se, 0);
-+	update_load_avg(cfs_rq_of(se), se, 0);
- 	clear_delayed(se);
- }
- 
-@@ -10297,8 +10240,14 @@ static inline bool set_preempt_buddy(struct cfs_rq *cfs_rq, struct sched_entity
+@@ -10290,8 +10233,14 @@ static inline bool set_preempt_buddy(struct cfs_rq *cfs_rq, struct sched_entity
  
  static inline bool set_short_buddy(struct cfs_rq *cfs_rq, struct sched_entity *pse)
  {
@@ -434,58 +425,3 @@ diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
  
  	set_next_buddy(cfs_rq, pse);
  	return true;
-@@ -15530,32 +15479,23 @@ static inline void task_tick_core(struct rq *rq, struct task_struct *curr)
-  */
- 
- /*
-- * se_fi_update - Update the cfs_rq->zero_vruntime_fi in a CFS hierarchy if needed.
-+ * cfs_rq_fi_update - Update the cfs_rq->zero_vruntime_fi in a CFS hierarchy if needed.
-  */
--static void se_fi_update(const struct sched_entity *se, unsigned int fi_seq,
--			 bool forceidle)
-+static void cfs_rq_fi_update(struct cfs_rq *cfs_rq, unsigned int fi_seq, bool forceidle)
- {
--	for_each_sched_entity(se) {
--		struct cfs_rq *cfs_rq = cfs_rq_of(se);
--
--		if (forceidle) {
--			if (cfs_rq->forceidle_seq == fi_seq)
--				break;
--			cfs_rq->forceidle_seq = fi_seq;
--		}
-+	if (forceidle && cfs_rq->forceidle_seq == fi_seq)
-+		return;
- 
--		cfs_rq->zero_vruntime_fi = cfs_rq->zero_vruntime;
--	}
-+	cfs_rq->forceidle_seq = fi_seq;
-+	cfs_rq->zero_vruntime_fi = cfs_rq->zero_vruntime;
- }
- 
- void task_vruntime_update(struct rq *rq, struct task_struct *p, bool in_fi)
- {
--	struct sched_entity *se = &p->se;
--
- 	if (p->sched_class != &fair_sched_class)
- 		return;
- 
--	se_fi_update(se, rq->core->core_forceidle_seq, in_fi);
-+	cfs_rq_fi_update(&rq->cfs, rq->core->core_forceidle_seq, in_fi);
- }
- 
- bool cfs_prio_less(const struct task_struct *a, const struct task_struct *b,
-@@ -15573,10 +15513,13 @@ bool cfs_prio_less(const struct task_struct *a, const struct task_struct *b,
- 	cfs_rqa = &task_rq(a)->cfs;
- 	cfs_rqb = &task_rq(b)->cfs;
- 
-+	cfs_rq_fi_update(cfs_rqa, rq->core->core_forceidle_seq, in_fi);
-+	cfs_rq_fi_update(cfs_rqb, rq->core->core_forceidle_seq, in_fi);
-+
- 	/*
- 	 * Find delta after normalizing se's vruntime with its cfs_rq's
- 	 * zero_vruntime_fi, which would have been updated in prior calls
--	 * to se_fi_update().
-+	 * to cfs_rq_fi_update().
- 	 */
- 	delta = vruntime_op(sea->vruntime, "-", seb->vruntime) +
- 		vruntime_op(cfs_rqb->zero_vruntime_fi, "-", cfs_rqa->zero_vruntime_fi);
