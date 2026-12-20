@@ -1,0 +1,236 @@
+#!/bin/bash
+
+# Steam invokes STEAM_GAME_LAUNCH_SHELL as: <shell> "<command>"
+
+set -euo pipefail
+
+aurora_fex_ready() {
+  local tool="$1" link_target expected_target
+  [[ -L $tool/fex-compat-tool && -f $tool/FEXCompatTool && -x $tool/FEXCompatTool && -r $tool/emulator.json ]] || return 1
+  link_target=$(readlink -f "$tool/fex-compat-tool" 2>/dev/null || true)
+  expected_target=$(readlink -f "$tool/FEXCompatTool" 2>/dev/null || true)
+  [[ -n $link_target && $link_target == "$expected_target" ]]
+}
+
+split_colon_list() {
+  local value="$1" rest="${1}:" entry
+  local -n out_arr="$2"
+  out_arr=()
+  if [[ -z $value ]]; then
+    return 0
+  fi
+  while [[ -n $rest ]]; do
+    entry="${rest%%:*}"
+    rest="${rest#*:}"
+    out_arr+=("$entry")
+  done
+}
+
+replace_colon_path() {
+  local value="$1" target="$2" replacement="$3" drop_if_usr="${4:-0}"
+  local out="" entry first=1 rest="${value}:"
+  while [[ -n $rest ]]; do
+    entry="${rest%%:*}"
+    rest="${rest#*:}"
+    if [[ $entry == "$target" ]]; then
+      if [[ $drop_if_usr == 1 && $replacement == /usr/* ]]; then
+        continue
+      fi
+      entry="$replacement"
+    fi
+    if (( first )); then
+      out="$entry"
+      first=0
+    else
+      out+=":$entry"
+    fi
+  done
+  printf '%s' "$out"
+}
+
+extract_first_shell_word() {
+  local _s="$1" _len=${#1} _i=0 _ch _in_single=0 _in_double=0 _word=""
+  while (( _i < _len )) && [[ ${_s:_i:1} == [[:space:]] ]]; do
+    (( _i += 1 ))
+  done
+  while (( _i < _len )); do
+    _ch="${_s:_i:1}"
+    if (( _in_single )); then
+      if [[ $_ch == "'" ]]; then
+        _in_single=0
+      else
+        _word+="$_ch"
+      fi
+    elif (( _in_double )); then
+      if [[ $_ch == '\' ]] && (( _i + 1 < _len )); then
+        _word+="${_s:_i+1:1}"
+        (( _i += 2 ))
+        continue
+      elif [[ $_ch == '"' ]]; then
+        _in_double=0
+      else
+        _word+="$_ch"
+      fi
+    else
+      if [[ $_ch == [[:space:]] ]]; then
+        break
+      elif [[ $_ch == '\' ]] && (( _i + 1 < _len )); then
+        _word+="${_s:_i+1:1}"
+        (( _i += 2 ))
+        continue
+      elif [[ $_ch == "'" ]]; then
+        _in_single=1
+      elif [[ $_ch == '"' ]]; then
+        _in_double=1
+      else
+        _word+="$_ch"
+      fi
+    fi
+    (( _i += 1 ))
+  done
+  printf -v "$2" '%s' "$_word"
+  printf -v "$3" '%s' "${_s:_i}"
+}
+
+tail_invokes_proton() {
+  local rest="$1" word="" next_word=""
+  extract_first_shell_word "$rest" word rest
+  if [[ $word == */scout-on-soldier-entry-point-v2 ]]; then
+    extract_first_shell_word "$rest" next_word rest
+    if [[ $next_word == "--" ]]; then
+      extract_first_shell_word "$rest" word rest
+    else
+      word="$next_word"
+    fi
+  fi
+  [[ $word == proton || $word == */proton ]]
+}
+
+find_slr_fex_redirect_offset() {
+  local cmd="$1" valve_dir="$2" slr_dir="$3"
+  local len=${#cmd} i=0 ch in_single=0 in_double=0
+  local verb chain prefix tail
+  local -a verbs=(waitforexitandrun run)
+
+  while (( i < len )); do
+    if (( !in_single && !in_double )); then
+      if (( i == 0 )) || [[ ${cmd:0:i} == *" -- " ]]; then
+        for verb in "${verbs[@]}"; do
+          chain="'$valve_dir'/fex-compat-tool $verb -- '$slr_dir'/_v2-entry-point --verb=$verb -- "
+          if [[ ${cmd:i:${#chain}} == "$chain" ]]; then
+            prefix="${cmd:0:i}"
+            if (( i > 0 )); then
+              if [[ $prefix != *"steam-launch-wrapper "* \
+                 && $prefix != *"steam-launch-wrapper' "* \
+                 && $prefix != *"/reaper "* \
+                 && $prefix != *"/reaper' "* \
+                 && $prefix != "reaper "* ]]; then
+                continue
+              fi
+              if [[ $prefix == *FEX_APP_CONFIG_LOCATION* || $prefix == *STEAM_COMPAT_DATA_PATH* ]]; then
+                return 1
+              fi
+            fi
+            tail="${cmd:i+${#chain}}"
+            if tail_invokes_proton "$tail"; then
+              return 1
+            fi
+            printf '%d' "$i"
+            return 0
+          fi
+        done
+      fi
+    fi
+
+    ch="${cmd:i:1}"
+    if (( in_single )); then
+      if [[ $ch == "'" ]]; then
+        in_single=0
+      fi
+    elif (( in_double )); then
+      if [[ $ch == '\' ]] && (( i + 1 < len )); then
+        (( i += 2 ))
+        continue
+      elif [[ $ch == '"' ]]; then
+        in_double=0
+      fi
+    else
+      if [[ $ch == '\' ]] && (( i + 1 < len )); then
+        (( i += 2 ))
+        continue
+      elif [[ $ch == "'" ]]; then
+        in_single=1
+      elif [[ $ch == '"' ]]; then
+        in_double=1
+      fi
+    fi
+    (( i += 1 ))
+  done
+  return 1
+}
+
+main() {
+  unset STEAM_GAME_LAUNCH_SHELL
+
+  if (( $# == 1 )); then
+    set -- -c "$1"
+  fi
+
+  local aurora="${AURORA_FEX_STEAM_TOOL:-/usr/share/steam/compatibilitytools.d/fex-aurora}"
+  local nl=$'\n'
+
+  if [[ ${OMARCHY_STEAM_USE_VALVE_FEX:-0} != 1 \
+     && $# == 2 && $1 == "-c" \
+     && -n ${STEAM_COMPAT_DATA_PATH:-} \
+     && -z ${FEX_APP_CONFIG_LOCATION:-} \
+     && -n ${STEAM_COMPAT_TOOL_PATHS:-} \
+     && $aurora != *"$nl"* \
+     && $STEAM_COMPAT_TOOL_PATHS != *"$nl"* \
+     && ${STEAM_COMPAT_MOUNTS:-} != *"$nl"* \
+     && $aurora != *"'"* \
+     && $2 == *"/fex-compat-tool "* ]] \
+     && aurora_fex_ready "$aurora"; then
+    local -a tool_paths=() slr_dirs=()
+    local entry valve_dir="" slr_dir="" has_proton=0
+    split_colon_list "$STEAM_COMPAT_TOOL_PATHS" tool_paths
+
+    for entry in "${tool_paths[@]}"; do
+      if [[ -n $entry && ( -x $entry/proton || ${entry##*/} == *Proton* ) ]]; then
+        has_proton=1
+        break
+      fi
+      if [[ -z $valve_dir && $entry == /*/steamapps/common/FEX-Emu && $entry != *"'"* ]]; then
+        valve_dir="$entry"
+      elif [[ $entry == /*/steamapps/common/SteamLinuxRuntime* && $entry != *"'"* ]]; then
+        slr_dirs+=("$entry")
+      fi
+    done
+
+    if (( !has_proton )) && [[ -n $valve_dir && ${#slr_dirs[@]} -gt 0 ]]; then
+      local offset="" orig_exe="'$valve_dir'/fex-compat-tool " repl_exe="'$aurora'/fex-compat-tool "
+      for slr_dir in "${slr_dirs[@]}"; do
+        if offset=$(find_slr_fex_redirect_offset "$2" "$valve_dir" "$slr_dir"); then
+          local new_tool_paths new_mounts
+          new_tool_paths=$(replace_colon_path "$STEAM_COMPAT_TOOL_PATHS" "$valve_dir" "$aurora" 0)
+          export STEAM_COMPAT_TOOL_PATHS="$new_tool_paths"
+          if [[ -n ${STEAM_COMPAT_MOUNTS:-} ]]; then
+            new_mounts=$(replace_colon_path "$STEAM_COMPAT_MOUNTS" "$valve_dir" "$aurora" 1)
+            if [[ -n $new_mounts ]]; then
+              export STEAM_COMPAT_MOUNTS="$new_mounts"
+            else
+              unset STEAM_COMPAT_MOUNTS
+            fi
+          fi
+          set -- -c "${2:0:offset}${repl_exe}${2:offset+${#orig_exe}}"
+          break
+        fi
+      done
+    fi
+  fi
+
+  exec /bin/sh "$@"
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+  main "$@"
+fi

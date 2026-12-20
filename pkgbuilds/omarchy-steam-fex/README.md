@@ -10,6 +10,26 @@
    when readable and not already set by the caller (overridable via
    `AURORA_FEX_GRAPHICS_PROVIDER`).
 2. **Native 4K Steam (preferred whenever `user4k` is active)**:
+   - Exports `STEAM_GAME_LAUNCH_SHELL=/usr/lib/omarchy-steam-fex/omarchy-steam-launch-shell`
+     when unset and `/usr/share/steam/compatibilitytools.d/fex-aurora` has its
+     native `fex-compat-tool -> FEXCompatTool` symlink and `emulator.json`.
+   - Steam's arm64 client hardcodes Valve's `FEX-Emu` (AppID `3127680`) as the
+     emulator for Steam Linux Runtime 1.0/2.0/3.0/4.0. The launch shell
+     redirects recognized Steam Linux Runtime `run` and `waitforexitandrun`
+     launches from Valve's `FEX-Emu` to Aurora's `fex-aurora` when
+     `STEAM_COMPAT_DATA_PATH` is non-empty, `FEX_APP_CONFIG_LOCATION` is unset,
+     and the tool paths contain no single quotes or newlines.
+   - Proton launches, native arm64 games, unsupported Steam verbs, manual
+     compatibility tool selections, and launches with quoted apostrophes or
+     custom `FEX_APP_CONFIG_LOCATION` pass through unchanged.
+   - To opt out and keep Valve's `FEX-Emu`, set `OMARCHY_STEAM_USE_VALVE_FEX=1`
+     (or your own `STEAM_GAME_LAUNCH_SHELL`) before starting Steam. An already
+     running Steam client must be restarted for this variable to take effect;
+     putting `OMARCHY_STEAM_USE_VALVE_FEX=1 %command%` in per-game Steam launch
+     options does not disable the redirect because Steam runs the launch shell
+     before evaluating the game command string. Launching `/usr/bin/steam`
+     directly also bypasses `omarchy-launch-steam`, while `steam://` URLs
+     routed through `steam.desktop` go through `omarchy-launch-steam`.
    - If the current process already has 4 KiB pages (`getconf PAGESIZE == 4096`),
      raises the soft open-file limit to the hard limit and execs `steam "$@"`.
    - Else if `userpages 4k true` succeeds (`aurora-userpages` on a `user4k=on`

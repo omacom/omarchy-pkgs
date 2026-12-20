@@ -15,6 +15,10 @@ LAUNCHER = Path(os.environ.get(
     'STEAM_LAUNCHER_TEST_SCRIPT',
     Path(__file__).with_name('omarchy-launch-steam'),
 ))
+LAUNCH_SHELL = Path(os.environ.get(
+    'STEAM_LAUNCH_SHELL_TEST_SCRIPT',
+    Path(__file__).with_name('omarchy-steam-launch-shell'),
+))
 
 # A representative minified Steam network initialization block, including
 # surrounding code that must survive the patch. Deliberately not a regex.
@@ -44,6 +48,7 @@ if name == 'userpages':
         log.write(json.dumps({
             'argv': [name, *sys.argv[1:]],
             'graphics_provider': os.environ.get('STEAM_COMPAT_GRAPHICS_PROVIDER'),
+            'launch_shell': os.environ.get('STEAM_GAME_LAUNCH_SHELL'),
         }) + '\\n')
     assert sys.argv[1] == '4k'
     target = shutil.which(sys.argv[2])
@@ -57,6 +62,7 @@ with open(os.environ['TEST_CALLS'], 'a') as log:
     log.write(json.dumps({
         'argv': [name, *sys.argv[1:]],
         'graphics_provider': os.environ.get('STEAM_COMPAT_GRAPHICS_PROVIDER'),
+        'launch_shell': os.environ.get('STEAM_GAME_LAUNCH_SHELL'),
     }) + '\\n')
 if name == 'muvm':
     assert sys.argv[1:3] == ['--', 'FEXBash']
@@ -79,6 +85,12 @@ class SteamLauncherTests(unittest.TestCase):
         self.calls_path = self.root / 'calls.jsonl'
         self.provider = self.root / 'graphics_provider.json'
         self.provider.write_text('{"graphics_provider_v0": {}}\n')
+        self.aurora_tool = self.root / 'fex-aurora'
+        self.aurora_tool.mkdir()
+        (self.aurora_tool / 'FEXCompatTool').write_text('#!/bin/sh\n')
+        (self.aurora_tool / 'FEXCompatTool').chmod(0o755)
+        (self.aurora_tool / 'fex-compat-tool').symlink_to('FEXCompatTool')
+        (self.aurora_tool / 'emulator.json').write_text('{"emulator_v0": {}}\n')
         self.steam_4k_helper = self.root / 'steam-4k-pages'
         self.mock(self.steam_4k_helper)
         self.env = {
@@ -86,9 +98,13 @@ class SteamLauncherTests(unittest.TestCase):
             if k not in (
                 'STEAM_COMPAT_GRAPHICS_PROVIDER',
                 'AURORA_FEX_GRAPHICS_PROVIDER',
+                'AURORA_FEX_STEAM_TOOL',
                 'AURORA_USERPAGES_LAUNCHER',
                 'OMARCHY_STEAM_FORCE_MUVM',
                 'OMARCHY_STEAM_4K_HELPER',
+                'OMARCHY_STEAM_LAUNCH_SHELL',
+                'OMARCHY_STEAM_USE_VALVE_FEX',
+                'STEAM_GAME_LAUNCH_SHELL',
             )
         }
         self.env.update(
@@ -101,9 +117,11 @@ class SteamLauncherTests(unittest.TestCase):
             TEST_STEAM_4K_HELPER_RC='1',
             TEST_EXIT='0',
             AURORA_FEX_GRAPHICS_PROVIDER=str(self.provider),
+            AURORA_FEX_STEAM_TOOL=str(self.aurora_tool),
             OMARCHY_STEAM_4K_HELPER=str(self.steam_4k_helper),
+            OMARCHY_STEAM_LAUNCH_SHELL=str(LAUNCH_SHELL),
         )
-        for name in ['mkdir', 'cat', 'python3']:
+        for name in ['mkdir', 'cat', 'python3', 'readlink']:
             (self.tools / name).symlink_to(shutil.which(name))
         for name in ['uname', 'getconf', 'userpages', 'muvm', 'FEXBash', 'steam']:
             self.mock(self.tools / name)
@@ -165,8 +183,37 @@ class SteamLauncherTests(unittest.TestCase):
             ['steam', *args],
         ])
         self.assertEqual(records[-1]['graphics_provider'], str(self.provider))
+        self.assertEqual(records[-1]['launch_shell'], str(LAUNCH_SHELL))
         self.assertEqual(stderr, '')
         self.assertFalse(self.desktop.exists())
+
+    def test_launch_shell_opt_out_and_caller_override(self):
+        self.env['TEST_USERPAGES_RC'] = '0'
+        self.env['OMARCHY_STEAM_USE_VALVE_FEX'] = '1'
+        records, _ = self.run_launcher_result()
+        self.assertIsNone(records[-1]['launch_shell'])
+
+        self.calls_path.unlink()
+        del self.env['OMARCHY_STEAM_USE_VALVE_FEX']
+        self.env['STEAM_GAME_LAUNCH_SHELL'] = '/custom/launch-shell'
+        records, _ = self.run_launcher_result()
+        self.assertEqual(records[-1]['launch_shell'], '/custom/launch-shell')
+
+    def test_launch_shell_rejects_legacy_wrapper_and_wrong_symlink_target(self):
+        self.env['TEST_USERPAGES_RC'] = '0'
+        (self.aurora_tool / 'fex-compat-tool').unlink()
+        (self.aurora_tool / 'fex-compat-tool').write_text('#!/bin/sh\n')
+        (self.aurora_tool / 'fex-compat-tool').chmod(0o755)
+        records, _ = self.run_launcher_result()
+        self.assertIsNone(records[-1]['launch_shell'])
+
+        self.calls_path.unlink()
+        (self.aurora_tool / 'other-bin').write_text('#!/bin/sh\n')
+        (self.aurora_tool / 'other-bin').chmod(0o755)
+        (self.aurora_tool / 'fex-compat-tool').unlink()
+        (self.aurora_tool / 'fex-compat-tool').symlink_to('other-bin')
+        records, _ = self.run_launcher_result()
+        self.assertIsNone(records[-1]['launch_shell'])
 
     def test_already_4k_pages_launches_native_steam_directly_without_rewrapping(self):
         self.env['TEST_PAGESIZE'] = '4096'
@@ -357,6 +404,292 @@ class SteamLauncherTests(unittest.TestCase):
     def test_fex_exit_status_is_preserved(self):
         self.env['TEST_EXIT'] = '29'
         self.assert_fex(self.run_launcher(expected=29), ['-cef-force-occlusion'], [])
+
+
+class SteamLaunchShellTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix='steam-launch-shell-test-')
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.steam_dir = self.root / 'Steam Library'
+        self.valve_fex = self.steam_dir / 'steamapps/common/FEX-Emu'
+        self.valve_fex.mkdir(parents=True)
+        self.aurora_fex = self.root / 'aurora-fex'
+        self.aurora_fex.mkdir()
+        self.slr = self.steam_dir / 'steamapps/common/SteamLinuxRuntime_soldier'
+        self.slr.mkdir(parents=True)
+        self.scout = self.steam_dir / 'steamapps/common/SteamLinuxRuntime'
+        self.scout.mkdir(parents=True)
+        self.compat_data = self.steam_dir / 'steamapps/compatdata/250900'
+        self.compat_data.mkdir(parents=True)
+        self.wrapper_dir = self.steam_dir / 'linuxarm64'
+        self.wrapper_dir.mkdir(parents=True)
+        self.reaper_dir = self.steam_dir / 'steamrtarm64'
+        self.reaper_dir.mkdir(parents=True)
+        self.out = self.root / 'invoked.json'
+
+        pass_stub = f"""#!{sys.executable}
+import os, sys
+idx = sys.argv.index('--')
+os.execv(sys.argv[idx + 1], sys.argv[idx + 1:])
+"""
+        for p in [self.wrapper_dir / 'steam-launch-wrapper', self.reaper_dir / 'reaper']:
+            p.write_text(pass_stub)
+            p.chmod(0o755)
+
+        tool_stub = f"""#!{sys.executable}
+import json, os, sys
+with open({str(self.out)!r}, 'w') as fh:
+    json.dump({{
+        'exe': sys.argv[0],
+        'argv': sys.argv[1:],
+        'tool_paths': os.environ.get('STEAM_COMPAT_TOOL_PATHS'),
+        'mounts': os.environ.get('STEAM_COMPAT_MOUNTS'),
+        'launch_shell': os.environ.get('STEAM_GAME_LAUNCH_SHELL'),
+        'foo': os.environ.get('FOO'),
+    }}, fh)
+sys.exit(int(os.environ.get('TEST_TOOL_EXIT', '0')))
+"""
+        for tool_dir, name in [(self.valve_fex, 'fex-compat-tool'), (self.aurora_fex, 'FEXCompatTool')]:
+            p = tool_dir / name
+            p.write_text(tool_stub)
+            p.chmod(0o755)
+        (self.aurora_fex / 'fex-compat-tool').symlink_to('FEXCompatTool')
+        (self.aurora_fex / 'emulator.json').write_text('{"emulator_v0": {}}\n')
+
+        self.env = {
+            'PATH': '/usr/bin:/bin',
+            'AURORA_FEX_STEAM_TOOL': str(self.aurora_fex),
+            'STEAM_COMPAT_DATA_PATH': str(self.compat_data),
+            'STEAM_GAME_LAUNCH_SHELL': str(LAUNCH_SHELL),
+        }
+
+    def run_shell(self, command, extra_env=None, expected=0):
+        env = dict(self.env)
+        if extra_env:
+            for k, v in extra_env.items():
+                if v is None:
+                    env.pop(k, None)
+                else:
+                    env[k] = v
+        result = subprocess.run(['/bin/bash', str(LAUNCH_SHELL), command], env=env,
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, expected, result.stderr)
+        return json.loads(self.out.read_text())
+
+    def real_steam_chain(self, verb='waitforexitandrun', tail=None):
+        if tail is None:
+            tail = f"'{self.scout}'/scout-on-soldier-entry-point-v2 -- '/games/isaac/run-x64.sh'"
+        return (
+            f"'{self.wrapper_dir}/steam-launch-wrapper' -- "
+            f"'{self.reaper_dir}/reaper' SteamLaunch AppId=250900 -- "
+            f"'{self.valve_fex}'/fex-compat-tool {verb} -- "
+            f"'{self.slr}'/_v2-entry-point --verb={verb} -- {tail}"
+        )
+
+    def test_redirects_real_steam_wrapper_and_reaper_chain(self):
+        rec = self.run_shell(self.real_steam_chain('waitforexitandrun'), {
+            'STEAM_COMPAT_TOOL_PATHS': f'{self.scout}:{self.slr}:{self.valve_fex}',
+            'STEAM_COMPAT_MOUNTS': f'{self.scout}:{self.slr}:{self.valve_fex}',
+        })
+        self.assertEqual(rec['exe'], f'{self.aurora_fex}/fex-compat-tool')
+        self.assertEqual(rec['argv'][:5], [
+            'waitforexitandrun', '--', f'{self.slr}/_v2-entry-point', '--verb=waitforexitandrun', '--',
+        ])
+        self.assertEqual(rec['tool_paths'], f'{self.scout}:{self.slr}:{self.aurora_fex}')
+        self.assertEqual(rec['mounts'], f'{self.scout}:{self.slr}:{self.aurora_fex}')
+        self.assertIsNone(rec['launch_shell'])
+
+    def test_redirects_run_verb_and_propagates_exit_status(self):
+        cmd = f"'{self.valve_fex}'/fex-compat-tool run -- '{self.slr}'/_v2-entry-point --verb=run -- game"
+        rec = self.run_shell(cmd, {
+            'STEAM_COMPAT_TOOL_PATHS': f'{self.slr}:{self.valve_fex}',
+            'STEAM_COMPAT_MOUNTS': f'{self.slr}:{self.valve_fex}',
+            'TEST_TOOL_EXIT': '42',
+        }, expected=42)
+        self.assertEqual(rec['exe'], f'{self.aurora_fex}/fex-compat-tool')
+        self.assertEqual(rec['argv'], ['run', '--', f'{self.slr}/_v2-entry-point', '--verb=run', '--', 'game'])
+        self.assertEqual(rec['tool_paths'], f'{self.slr}:{self.aurora_fex}')
+        self.assertEqual(rec['mounts'], f'{self.slr}:{self.aurora_fex}')
+
+    def test_preserves_quoted_launch_option_containing_valve_fex_path(self):
+        quoted_val = f"'{self.valve_fex}'/fex-compat-tool waitforexitandrun -- '{self.slr}'/_v2-entry-point --verb=waitforexitandrun -- "
+        cmd = f'FOO="{quoted_val}" {self.real_steam_chain("waitforexitandrun")}'
+        rec = self.run_shell(cmd, {
+            'STEAM_COMPAT_TOOL_PATHS': f'{self.slr}:{self.valve_fex}',
+            'STEAM_COMPAT_MOUNTS': f'{self.slr}:{self.valve_fex}',
+        })
+        self.assertEqual(rec['exe'], f'{self.aurora_fex}/fex-compat-tool')
+        self.assertEqual(rec['foo'], quoted_val)
+
+        other = self.root / 'other-tool'
+        other.write_text((self.valve_fex / 'fex-compat-tool').read_text())
+        other.chmod(0o755)
+        non_fex_cmd = f'FOO="{quoted_val}" \'{other}\' arg1'
+        rec = self.run_shell(non_fex_cmd, {
+            'STEAM_COMPAT_TOOL_PATHS': f'{self.slr}:{self.valve_fex}',
+            'STEAM_COMPAT_MOUNTS': f'{self.slr}:{self.valve_fex}',
+        })
+        self.assertEqual(rec['exe'], str(other))
+        self.assertEqual(rec['foo'], quoted_val)
+        self.assertEqual(rec['tool_paths'], f'{self.slr}:{self.valve_fex}')
+        self.assertEqual(rec['mounts'], f'{self.slr}:{self.valve_fex}')
+
+    def test_proton_plus_fex_chain_is_never_redirected(self):
+        proton_dir = self.steam_dir / 'steamapps/common/Proton - Experimental'
+        proton_dir.mkdir(parents=True)
+        (proton_dir / 'proton').write_text('#!/bin/sh\n')
+        (proton_dir / 'proton').chmod(0o755)
+
+        cmd = self.real_steam_chain('waitforexitandrun', f"'{proton_dir}'/proton waitforexitandrun game.exe")
+        rec = self.run_shell(cmd, {
+            'STEAM_COMPAT_TOOL_PATHS': f'{proton_dir}:{self.slr}:{self.valve_fex}',
+            'STEAM_COMPAT_MOUNTS': f'{proton_dir}:{self.slr}:{self.valve_fex}',
+        })
+        self.assertEqual(rec['exe'], f'{self.valve_fex}/fex-compat-tool')
+        self.assertEqual(rec['tool_paths'], f'{proton_dir}:{self.slr}:{self.valve_fex}')
+
+        for tail in [
+            f"'{proton_dir}'/proton waitforexitandrun game.exe",
+            f"'{proton_dir}/proton' waitforexitandrun game.exe",
+            f'"{proton_dir}/proton" waitforexitandrun game.exe',
+            f"'{self.scout}'/scout-on-soldier-entry-point-v2 -- '{proton_dir}/proton' waitforexitandrun game.exe",
+            f'"{self.scout}/scout-on-soldier-entry-point-v2" -- "{proton_dir}/proton" waitforexitandrun game.exe',
+        ]:
+            with self.subTest(tail=tail):
+                cmd = self.real_steam_chain('waitforexitandrun', tail)
+                rec = self.run_shell(cmd, {
+                    'STEAM_COMPAT_TOOL_PATHS': f'{self.slr}:{self.valve_fex}',
+                    'STEAM_COMPAT_MOUNTS': f'{self.slr}:{self.valve_fex}',
+                })
+                self.assertEqual(rec['exe'], f'{self.valve_fex}/fex-compat-tool')
+                self.assertEqual(rec['tool_paths'], f'{self.slr}:{self.valve_fex}')
+
+        rec = self.run_shell(
+            self.real_steam_chain('waitforexitandrun', "'/games/Proton Pulse/game.x64'"),
+            {
+                'STEAM_COMPAT_TOOL_PATHS': f'{self.slr}:{self.valve_fex}',
+                'STEAM_COMPAT_MOUNTS': f'{self.slr}:{self.valve_fex}',
+            },
+        )
+        self.assertEqual(rec['exe'], f'{self.aurora_fex}/fex-compat-tool')
+
+    def test_unsupported_verbs_and_non_slr_chains_are_not_redirected(self):
+        for cmd in [
+            f"'{self.valve_fex}'/fex-compat-tool getcompatpath -- /tmp/save",
+            f"'{self.valve_fex}'/fex-compat-tool getnativepath /tmp/save",
+            f"'{self.valve_fex}'/fex-compat-tool waitforexitandrun -- /usr/bin/custom-game",
+        ]:
+            with self.subTest(cmd=cmd):
+                rec = self.run_shell(cmd, {
+                    'STEAM_COMPAT_TOOL_PATHS': f'{self.slr}:{self.valve_fex}',
+                    'STEAM_COMPAT_MOUNTS': f'{self.slr}:{self.valve_fex}',
+                })
+                self.assertEqual(rec['exe'], f'{self.valve_fex}/fex-compat-tool')
+                self.assertEqual(rec['tool_paths'], f'{self.slr}:{self.valve_fex}')
+
+    def test_requires_compat_data_path_and_preserves_custom_fex_config_location(self):
+        sentinel_dir = self.root / 'custom-fex-config'
+        sentinel_dir.mkdir()
+        sentinel = sentinel_dir / 'Config.json'
+        sentinel.write_text('{"sentinel": "keep"}\n')
+
+        for override in [
+            {'STEAM_COMPAT_DATA_PATH': None},
+            {'STEAM_COMPAT_DATA_PATH': ''},
+            {'FEX_APP_CONFIG_LOCATION': str(sentinel_dir) + '/'},
+        ]:
+            with self.subTest(override=override):
+                env = {
+                    'STEAM_COMPAT_TOOL_PATHS': f'{self.slr}:{self.valve_fex}',
+                    'STEAM_COMPAT_MOUNTS': f'{self.slr}:{self.valve_fex}',
+                    **override,
+                }
+                rec = self.run_shell(self.real_steam_chain('waitforexitandrun'), env)
+                self.assertEqual(rec['exe'], f'{self.valve_fex}/fex-compat-tool')
+                self.assertEqual(rec['tool_paths'], f'{self.slr}:{self.valve_fex}')
+                self.assertEqual(sentinel.read_text(), '{"sentinel": "keep"}\n')
+
+        for prefix_cmd in [
+            f"FEX_APP_CONFIG_LOCATION='{sentinel_dir}/' {self.real_steam_chain('waitforexitandrun')}",
+            f"env -u STEAM_COMPAT_DATA_PATH {self.real_steam_chain('waitforexitandrun')}",
+        ]:
+            with self.subTest(prefix_cmd=prefix_cmd):
+                rec = self.run_shell(prefix_cmd, {
+                    'STEAM_COMPAT_TOOL_PATHS': f'{self.slr}:{self.valve_fex}',
+                    'STEAM_COMPAT_MOUNTS': f'{self.slr}:{self.valve_fex}',
+                })
+                self.assertEqual(rec['exe'], f'{self.valve_fex}/fex-compat-tool')
+                self.assertEqual(rec['tool_paths'], f'{self.slr}:{self.valve_fex}')
+                self.assertEqual(sentinel.read_text(), '{"sentinel": "keep"}\n')
+
+    def test_opt_out_timing_before_steam_vs_in_command_string(self):
+        env = {
+            'STEAM_COMPAT_TOOL_PATHS': f'{self.slr}:{self.valve_fex}',
+            'STEAM_COMPAT_MOUNTS': f'{self.slr}:{self.valve_fex}',
+        }
+        rec = self.run_shell(self.real_steam_chain('run'), {**env, 'OMARCHY_STEAM_USE_VALVE_FEX': '1'})
+        self.assertEqual(rec['exe'], f'{self.valve_fex}/fex-compat-tool')
+
+        rec = self.run_shell(f"OMARCHY_STEAM_USE_VALVE_FEX=1 {self.real_steam_chain('run')}", env)
+        self.assertEqual(rec['exe'], f'{self.aurora_fex}/fex-compat-tool')
+
+    def test_wrong_symlink_target_and_legacy_file_are_skipped(self):
+        (self.aurora_fex / 'other').write_text('#!/bin/sh\n')
+        (self.aurora_fex / 'other').chmod(0o755)
+        (self.aurora_fex / 'fex-compat-tool').unlink()
+        (self.aurora_fex / 'fex-compat-tool').symlink_to('other')
+        rec = self.run_shell(self.real_steam_chain('waitforexitandrun'), {
+            'STEAM_COMPAT_TOOL_PATHS': f'{self.slr}:{self.valve_fex}',
+        })
+        self.assertEqual(rec['exe'], f'{self.valve_fex}/fex-compat-tool')
+
+        (self.aurora_fex / 'fex-compat-tool').unlink()
+        (self.aurora_fex / 'fex-compat-tool').write_text('#!/bin/sh\n')
+        (self.aurora_fex / 'fex-compat-tool').chmod(0o755)
+        rec = self.run_shell(self.real_steam_chain('waitforexitandrun'), {
+            'STEAM_COMPAT_TOOL_PATHS': f'{self.slr}:{self.valve_fex}',
+        })
+        self.assertEqual(rec['exe'], f'{self.valve_fex}/fex-compat-tool')
+
+    def test_colon_list_preserves_empty_fields_rejects_newlines_and_drops_usr_mounts(self):
+        rec = self.run_shell(self.real_steam_chain('waitforexitandrun'), {
+            'STEAM_COMPAT_TOOL_PATHS': f':{self.slr}:{self.valve_fex}:',
+            'STEAM_COMPAT_MOUNTS': f':{self.slr}:{self.valve_fex}:',
+        })
+        self.assertEqual(rec['exe'], f'{self.aurora_fex}/fex-compat-tool')
+        self.assertEqual(rec['tool_paths'], f':{self.slr}:{self.aurora_fex}:')
+        self.assertEqual(rec['mounts'], f':{self.slr}:{self.aurora_fex}:')
+
+        nl_mounts = f'{self.slr}:{self.valve_fex}\n/extra'
+        rec = self.run_shell(self.real_steam_chain('waitforexitandrun'), {
+            'STEAM_COMPAT_TOOL_PATHS': f'{self.slr}:{self.valve_fex}',
+            'STEAM_COMPAT_MOUNTS': nl_mounts,
+        })
+        self.assertEqual(rec['exe'], f'{self.valve_fex}/fex-compat-tool')
+        self.assertEqual(rec['mounts'], nl_mounts)
+
+        script = (
+            f'source {str(LAUNCH_SHELL)!r}\n'
+            'printf "%s\\n" "$(replace_colon_path "/a:/v:/b" "/v" "/usr/share/steam/compatibilitytools.d/fex-aurora" 1)"\n'
+            'printf "%s\\n" "$(replace_colon_path "/v" "/v" "/usr/share/steam/compatibilitytools.d/fex-aurora" 1)"\n'
+            'printf "%s\\n" "$(replace_colon_path ":/v:" "/v" "/usr/share/steam/compatibilitytools.d/fex-aurora" 1)"\n'
+        )
+        res = subprocess.run(['/bin/bash', '-c', script], capture_output=True, text=True, check=True)
+        self.assertEqual(res.stdout.splitlines(), ['/a:/b', '', ':'])
+
+    def test_apostrophe_in_valve_path_falls_back_cleanly(self):
+        apos_fex = self.root / "Bob's Library/steamapps/common/FEX-Emu"
+        apos_fex.mkdir(parents=True)
+        (apos_fex / 'fex-compat-tool').write_text((self.valve_fex / 'fex-compat-tool').read_text())
+        (apos_fex / 'fex-compat-tool').chmod(0o755)
+        cmd = f"'{str(apos_fex).replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'/fex-compat-tool run -- game"
+        rec = self.run_shell(cmd, {
+            'STEAM_COMPAT_TOOL_PATHS': f'{self.slr}:{apos_fex}',
+            'STEAM_COMPAT_MOUNTS': f'{self.slr}:{apos_fex}',
+        })
+        self.assertEqual(rec['exe'], f'{apos_fex}/fex-compat-tool')
+        self.assertEqual(rec['tool_paths'], f'{self.slr}:{apos_fex}')
 
 
 if __name__ == '__main__':
