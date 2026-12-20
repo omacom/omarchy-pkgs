@@ -98,6 +98,7 @@ x86_backup=(
   etc/systemd/zram-generator.conf
 )
 keyboard_unit=default/systemd/user/omarchy-brightness-keyboard-auto.service
+wifi_unit=default/systemd/user/omarchy-wifi-recover.service
 nvpcr_dropins=(
   default/systemd/system/systemd-tpm2-setup-early.service.d/10-omarchy-nvpcr.conf
   default/systemd/system/systemd-pcrproduct.service.d/10-omarchy-nvpcr.conf
@@ -152,7 +153,7 @@ in_list() {
 fixtures=$BUILD_ROOT/tests/fixtures/settings-boot
 make_source "$scratch/legacy"
 cp "$fixtures/omarchy_hooks-v4.0.4.conf" "$scratch/legacy/etc/mkinitcpio.conf.d/omarchy_hooks.conf"
-make_source "$scratch/profile" default/settings-runtime-profile "$keyboard_unit" "${nvpcr_dropins[@]}" "$camera_dropin" "$soundwire_dropin"
+make_source "$scratch/profile" default/settings-runtime-profile "$keyboard_unit" "$wifi_unit" "${nvpcr_dropins[@]}" "$camera_dropin" "$soundwire_dropin"
 cp "$fixtures"/omarchy-13362/*.conf "$scratch/profile/etc/mkinitcpio.conf.d/"
 
 for recipe in omarchy-settings omarchy-settings-dev; do
@@ -222,6 +223,8 @@ for recipe in omarchy-settings omarchy-settings-dev; do
     fail 'the HOOKS baseline drop-in is backed up where the source has it'
   in_list usr/lib/systemd/user/omarchy-brightness-keyboard-auto.service "$scratch/profile-aarch64.files" ||
     fail 'the keyboard unit first-run enables ships when the source has it'
+  cmp -s "$scratch/profile/$wifi_unit" "$scratch/profile-aarch64/usr/lib/${wifi_unit#default/}" ||
+    fail 'the Wi-Fi recovery unit ships when the source has it'
   for dropin in "${nvpcr_dropins[@]}"; do
     in_list "usr/lib/${dropin#default/}" "$scratch/profile-aarch64.files" ||
       fail 'the NvPCR drop-ins ship when the source has them'
@@ -237,7 +240,7 @@ for recipe in omarchy-settings omarchy-settings-dev; do
     cmp -s "$fixtures/omarchy-13362/$conf" "$scratch/profile-aarch64/etc/mkinitcpio.conf.d/$conf" ||
       fail "runtime-profile source ships its $conf as it is on aarch64"
   done
-  [[ $(cat "$scratch/added") == "$(printf '%s\n' usr/lib/systemd/user/omarchy-brightness-keyboard-auto.service usr/share/omarchy/default/settings-runtime-profile "usr/share/omarchy/$keyboard_unit" etc/mkinitcpio.conf.d/00-omarchy-hooks.conf "${nvpcr_dropins[@]/#default/usr/lib}" "${nvpcr_dropins[@]/#/usr/share/omarchy/}" "usr/lib/${camera_dropin#default/}" "usr/share/omarchy/$camera_dropin" "usr/lib/${soundwire_dropin#default/}" "usr/share/omarchy/$soundwire_dropin" | sort)" ]] ||
+  [[ $(cat "$scratch/added") == "$(printf '%s\n' usr/lib/systemd/user/omarchy-brightness-keyboard-auto.service usr/share/omarchy/default/settings-runtime-profile "usr/share/omarchy/$keyboard_unit" "usr/lib/${wifi_unit#default/}" "usr/share/omarchy/$wifi_unit" etc/mkinitcpio.conf.d/00-omarchy-hooks.conf "${nvpcr_dropins[@]/#default/usr/lib}" "${nvpcr_dropins[@]/#/usr/share/omarchy/}" "usr/lib/${camera_dropin#default/}" "usr/share/omarchy/$camera_dropin" "usr/lib/${soundwire_dropin#default/}" "usr/share/omarchy/$soundwire_dropin" | sort)" ]] ||
     fail 'x86_64 gains only the new source files from a runtime-profile source' "$(cat "$scratch/added")"
   echo "PASS: $recipe: a runtime-profile source ships the full set on aarch64"
 done
