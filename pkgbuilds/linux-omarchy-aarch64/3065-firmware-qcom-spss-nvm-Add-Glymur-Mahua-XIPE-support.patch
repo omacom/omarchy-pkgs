@@ -1,0 +1,552 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Birk Skyum <birk.skyum@pm.me>
+Date: Mon, 7 Dec 2026 22:35:01 +0100
+Subject: [PATCH] firmware: qcom: spss-nvm: Add Glymur/Mahua XIPE support
+
+Glymur and Mahua (Snapdragon X2) SPSS firmware uses the XIPE secure NVM layout and protocol instead of Hamoa v1:
+
+- Disjoint 36 KiB (0x9000) SPI NOR slots per backup (0x02000/0x0b000 for sec_nvm_sp_nvm, 0x14000/0x1d000 for sec_nvm_stpm_lite_msft, 0x26000/0x2f000 for sec_nvm_ksp_msft) and 136 KiB (0x22000) shared DDR buffers inside spu_secure_shared_memory_mem.
+- Scattered DDR layout (data +0x0, tags +0x8000, L0 +0x18000, L1 +0x20000, L2 +0x20800, 32x u32 dirties with 0x96 flag +0x20880) packed into the reduced flash layout (data +0x0, tags +0x8000, L0 +0x8800, L1 +0x8c00, L2 +0x8c80, dirties +0x8d00, SW metadata +0x8d80 of 0xa0 bytes for SKP / 0x50 bytes for non-SKP, LE32 counter, and SHA-256).
+- XIPE RPMSG opcodes: IsCommitOp (0x05, versions 3..6, 53-byte response), XipeCreatePartitionOp (0x13/0x16), XipeOpenPartitionOp (0x14/0x17, 186-byte response returning SW metadata for SKP), XipeCommitMasterOp (0x15, 209-byte request, 50-byte response returning 32-byte committed ARC), and XipeCommitOp (0x18, 113-byte request, 50-byte response).
+
+Select XIPE mode via the qcom,glymur-spss-nvm DT compatible so Hamoa/Purwa behavior remains unchanged. Also publish drvdata and initialize the request queue before slow SPI NOR reads in nvm_probe() so early RPMSG requests arriving during probe are queued rather than dropped.
+
+Validated bare-metal on a Microsoft Surface Pro 13-inch 12th Edition (qcom,mahua, X2P-64-100, MSFT Pluton.TPM.Q): 100% byte-for-byte DDR vs flash match on both sec_nvm_sp_nvm and sec_nvm_stpm_lite_msft, /dev/tpm0 and /dev/tpmrm0 registration, PCR 0/7 read, persistent NV write/read across a full UEFI cold reboot, and preservation of all existing Windows TPM handles.
+
+Signed-off-by: Birk Skyum <birk.skyum@pm.me>
+---
+ drivers/firmware/qcom/qcom_spss_nvm.c | 421 ++++++++++++++++++++++----
+ 1 file changed, 369 insertions(+), 52 deletions(-)
+
+diff --git a/drivers/firmware/qcom/qcom_spss_nvm.c b/drivers/firmware/qcom/qcom_spss_nvm.c
+index c6d463b..1f63f11 100644
+--- a/drivers/firmware/qcom/qcom_spss_nvm.c
++++ b/drivers/firmware/qcom/qcom_spss_nvm.c
+@@ -23,6 +23,28 @@
+ #define NVM_FRAME_SIZE		8
+ #define NVM_ERROR_INVALID	4
+ #define NVM_ERROR_STORAGE	9
++#define NVM_ERROR_VERSION	10
++
++#define NVM_MAX_RESPONSE_SIZE	0xba
++
++/* Glymur/Mahua XIPE shared DDR (136 KiB per app) and reduced flash offsets */
++#define NVM_XIPE_SHARED_SIZE	0x22000
++#define NVM_XIPE_DDR_TAGS_OFF	0x08000
++#define NVM_XIPE_DDR_L0_OFF	0x18000
++#define NVM_XIPE_DDR_L1_OFF	0x20000
++#define NVM_XIPE_DDR_L2_OFF	0x20800
++#define NVM_XIPE_DDR_DIRTY_OFF	0x20880
++#define NVM_XIPE_FLASH_TAGS_OFF	0x8000
++#define NVM_XIPE_FLASH_L0_OFF	0x8800
++#define NVM_XIPE_FLASH_L1_OFF	0x8c00
++#define NVM_XIPE_FLASH_L2_OFF	0x8c80
++#define NVM_XIPE_FLASH_DIRTY_OFF 0x8d00
++#define NVM_XIPE_FLASH_SW_MD_OFF 0x8d80
++#define NVM_XIPE_SKP_SW_MD_SIZE	0xa0
++#define NVM_XIPE_NONSKP_SW_MD_SIZE 0x50
++#define NVM_XIPE_SKP_ARC_OFF	(NVM_XIPE_FLASH_SW_MD_OFF + 0x70)
++#define NVM_XIPE_NONSKP_CMAC_OFF (NVM_XIPE_FLASH_SW_MD_OFF + 0x40)
++#define NVM_XIPE_DIRTY_FLAG	0x96
+ 
+ struct spss_nvm_app {
+ 	const char *channel;
+@@ -36,6 +58,12 @@ static const struct spss_nvm_app nvm_apps[] = {
+ 	{ "sec_nvm_ksp_msft", 0x1a000, 0x1d000 },
+ };
+ 
++static const struct spss_nvm_app nvm_xipe_apps[] = {
++	{ "sec_nvm_sp_nvm", 0x00000, 0x02000 },
++	{ "sec_nvm_stpm_lite_msft", 0x22000, 0x14000 },
++	{ "sec_nvm_ksp_msft", 0x44000, 0x26000 },
++};
++
+ struct spss_nvm_layout {
+ 	u32 blocks;
+ 	u32 data_size;
+@@ -62,8 +90,10 @@ struct spss_nvm {
+ 	u8 *snapshot;
+ 	u8 uuid[16];
+ 	u8 async_response[18];
++	bool xipe;
+ 	bool have_uuid;
+ 	bool async_done;
++	bool ready;
+ 	bool stopping;
+ 	unsigned int index;
+ };
+@@ -259,10 +289,10 @@ static int nvm_find_partition(struct spss_nvm *nvm)
+ 	return -ENOENT;
+ }
+ 
+-/* The SP NVM backup shares its seven middle sectors with the primary. */
++/* On Hamoa, the SP NVM backup shares its seven middle sectors with the primary. */
+ static u32 nvm_sector_offset(struct spss_nvm *nvm, unsigned int slot, u32 offset)
+ {
+-	if (!nvm->index && slot) {
++	if (!nvm->xipe && !nvm->index && slot) {
+ 		if (!offset)
+ 			return 0x9000;
+ 		if (offset == 0x8000)
+@@ -308,6 +338,20 @@ static struct spss_nvm_layout nvm_layout(u32 blocks)
+ 	return layout;
+ }
+ 
++static struct spss_nvm_layout nvm_xipe_layout(bool skp)
++{
++	u32 sw_md_size = skp ? NVM_XIPE_SKP_SW_MD_SIZE : NVM_XIPE_NONSKP_SW_MD_SIZE;
++	struct spss_nvm_layout layout = {
++		.blocks = NVM_MAX_BLOCKS,
++		.data_size = NVM_MAX_BLOCKS * SZ_1K,
++		.root_offset = skp ? NVM_XIPE_SKP_ARC_OFF + 32 : NVM_XIPE_NONSKP_CMAC_OFF,
++		.counter_offset = NVM_XIPE_FLASH_SW_MD_OFF + sw_md_size,
++	};
++
++	layout.digest_offset = layout.counter_offset + 4;
++	return layout;
++}
++
+ static bool nvm_valid_slot(const struct spss_nvm_layout *layout, const u8 *data)
+ {
+ 	u8 digest[SHA256_DIGEST_SIZE];
+@@ -468,12 +512,249 @@ static int nvm_load(struct spss_nvm *nvm, const u8 *marker, bool skp)
+ 	return 0;
+ }
+ 
++static int nvm_xipe_load(struct spss_nvm *nvm, const u8 *marker, bool skp,
++			 u8 *sw_md_out)
++{
++	const u8 *src;
++	unsigned int i;
++	int active, ret;
++
++	for (i = 0; i < 2; i++) {
++		ret = nvm_read_slot(nvm, i, nvm->slots[i]);
++		if (ret)
++			return ret;
++	}
++
++	active = nvm_select_slot(nvm, marker, skp);
++	if (active < 0)
++		return active;
++
++	src = nvm->slots[active];
++	memset_io(nvm->shared, 0, NVM_XIPE_SHARED_SIZE);
++	memcpy_toio(nvm->shared, src, nvm->layout.data_size);
++	memcpy_toio(nvm->shared + NVM_XIPE_DDR_TAGS_OFF,
++		    src + NVM_XIPE_FLASH_TAGS_OFF, 0x0800);
++	memcpy_toio(nvm->shared + NVM_XIPE_DDR_L0_OFF,
++		    src + NVM_XIPE_FLASH_L0_OFF, 0x0400);
++	memcpy_toio(nvm->shared + NVM_XIPE_DDR_L1_OFF,
++		    src + NVM_XIPE_FLASH_L1_OFF, 0x0080);
++	memcpy_toio(nvm->shared + NVM_XIPE_DDR_L2_OFF,
++		    src + NVM_XIPE_FLASH_L2_OFF, 0x0080);
++	/* Complete the shared-memory update before replying to SPSS. */
++	wmb();
++
++	if (sw_md_out)
++		memcpy(sw_md_out, src + NVM_XIPE_FLASH_SW_MD_OFF,
++		       skp ? NVM_XIPE_SKP_SW_MD_SIZE : NVM_XIPE_NONSKP_SW_MD_SIZE);
++
++	return 0;
++}
++
++static int nvm_xipe_commit(struct spss_nvm *nvm, const u8 *marker,
++			   const u8 *new_sw_md, bool skp, u8 *arc_out)
++{
++	const struct spss_nvm_layout *layout = &nvm->layout;
++	u32 sw_md_size = skp ? NVM_XIPE_SKP_SW_MD_SIZE : NVM_XIPE_NONSKP_SW_MD_SIZE;
++	__le32 dirties[NVM_MAX_BLOCKS];
++	u8 *data = nvm->snapshot;
++	u32 i, counter;
++	int active, ret;
++
++	for (i = 0; i < 2; i++) {
++		ret = nvm_read_slot(nvm, i, nvm->slots[i]);
++		if (ret)
++			return ret;
++	}
++
++	active = nvm_select_slot(nvm, marker, skp);
++	if (active < 0)
++		return active;
++
++	counter = get_unaligned_le32(nvm->slots[active] + layout->counter_offset);
++	if (counter == U32_MAX)
++		return -EOVERFLOW;
++
++	memcpy(data, nvm->slots[active], NVM_SLOT_SIZE);
++	memcpy(data + layout->digest_offset + SHA256_DIGEST_SIZE,
++	       nvm->slots[active ^ 1] + layout->digest_offset + SHA256_DIGEST_SIZE,
++	       NVM_SLOT_SIZE - layout->digest_offset - SHA256_DIGEST_SIZE);
++
++	/* Observe SPSS writes to shared DDR before reading dirty blocks. */
++	rmb();
++	memcpy_fromio(dirties, nvm->shared + NVM_XIPE_DDR_DIRTY_OFF, sizeof(dirties));
++	for (i = 0; i < NVM_MAX_BLOCKS; i++) {
++		if (le32_to_cpu(dirties[i]) != NVM_XIPE_DIRTY_FLAG)
++			continue;
++
++		memcpy_fromio(data + i * SZ_1K, nvm->shared + i * SZ_1K, SZ_1K);
++		memcpy_fromio(data + NVM_XIPE_FLASH_TAGS_OFF + i * 64,
++			      nvm->shared + NVM_XIPE_DDR_TAGS_OFF + i * 64, 64);
++		memcpy_fromio(data + NVM_XIPE_FLASH_L0_OFF + (i >> 2) * 128,
++			      nvm->shared + NVM_XIPE_DDR_L0_OFF + (i >> 2) * 128, 128);
++		memcpy_fromio(data + NVM_XIPE_FLASH_L1_OFF + (i >> 6) * 128,
++			      nvm->shared + NVM_XIPE_DDR_L1_OFF + (i >> 6) * 128, 128);
++	}
++
++	memcpy_fromio(data + NVM_XIPE_FLASH_L2_OFF,
++		      nvm->shared + NVM_XIPE_DDR_L2_OFF, 128);
++	memcpy(data + NVM_XIPE_FLASH_DIRTY_OFF, dirties, sizeof(dirties));
++	memcpy(data + NVM_XIPE_FLASH_SW_MD_OFF, new_sw_md, sw_md_size);
++	put_unaligned_le32(counter + 1, data + layout->counter_offset);
++	sha256(data, layout->digest_offset, data + layout->digest_offset);
++	ret = nvm_write_slot(nvm, active ^ 1, data);
++	if (ret)
++		return ret;
++
++	memset_io(nvm->shared + NVM_XIPE_DDR_DIRTY_OFF, 0, sizeof(dirties));
++	/* Clear the shared dirty array before acknowledging the commit. */
++	wmb();
++
++	dev_dbg(&nvm->rpdev->dev, "committed XIPE secure NVM backup %u\n", active ^ 1);
++
++	if (arc_out)
++		memcpy(arc_out, data + NVM_XIPE_SKP_ARC_OFF, 32);
++
++	return 0;
++}
++
++static int nvm_xipe_dispatch(struct spss_nvm *nvm, const u8 *request,
++			     size_t size, u8 *response)
++{
++	u8 operation = request[0];
++	bool is_skp = !nvm->index;
++	int ret, response_size = 0x12;
++
++	dev_dbg(&nvm->rpdev->dev, "XIPE NVM request %u, %zu bytes\n", operation, size);
++
++	if (operation == 13 || operation == 15) {
++		response[0] = 0x6b;
++		return 2;
++	}
++
++	if (operation == 14 || operation == 16) {
++		response[0] = 0x6c;
++		response[1] = NVM_ERROR_INVALID;
++		return 2;
++	}
++
++	if (operation == 5) {
++		response[0] = 0x69;
++		if (size < 2 || request[1] < 3 || request[1] > 6) {
++			response[0x34] = size < 2 ? NVM_ERROR_INVALID : NVM_ERROR_VERSION;
++			return 0x35;
++		}
++
++		response[0x33] = 1;
++		response[0x34] = 0;
++		return 0x35;
++	}
++
++	/* The firmware owns provisioning of these pre-existing partitions. */
++	if (operation == 0x13 || operation == 0x16) {
++		response[0] = 0x64;
++		if (size >= 0x11)
++			memcpy(response + 1, request + 1, 16);
++		response[0x19] = NVM_ERROR_INVALID;
++		return 0x1a;
++	}
++
++	if (size < 0x11) {
++		response[0] = 0x65;
++		response[0x11] = NVM_ERROR_INVALID;
++		return response_size;
++	}
++
++	if (nvm->have_uuid && memcmp(nvm->uuid, request + 1, sizeof(nvm->uuid))) {
++		bool is_open = operation == 0x14 || operation == 0x17;
++
++		response[0] = is_open ? 0x65 : 0x66;
++		response[is_open ? 0x19 : 0x11] = NVM_ERROR_INVALID;
++		return is_open ? 0xba : 0x32;
++	}
++
++	switch (operation) {
++	case 0x14:
++	case 0x17: {
++		bool req_skp = operation == 0x14;
++		u32 data_size, md_size;
++
++		response[0] = 0x65;
++		memcpy(response + 1, request + 1, 16);
++		put_unaligned_le64(nvm->shared_address, response + 0x11);
++		response_size = 0xba;
++
++		if (size < 0x4d || req_skp != is_skp) {
++			response[0x19] = NVM_ERROR_INVALID;
++			return response_size;
++		}
++
++		data_size = get_unaligned_le32(request + 0x11);
++		md_size = get_unaligned_le32(request + 0x15);
++		if (data_size != nvm->layout.data_size ||
++		    md_size > NVM_XIPE_SHARED_SIZE - data_size) {
++			response[0x19] = NVM_ERROR_INVALID;
++			return response_size;
++		}
++
++		ret = nvm_xipe_load(nvm, request + (req_skp ? 0x1d : 0x3d),
++				    req_skp, req_skp ? response + 0x1a : NULL);
++		response[0x19] = ret ? NVM_ERROR_STORAGE : 0;
++		break;
++	}
++	case 0x15:
++		response[0] = 0x66;
++		response_size = 0x32;
++		if (size != 0xd1 || !is_skp) {
++			response[0x11] = NVM_ERROR_INVALID;
++			return response_size;
++		}
++
++		ret = nvm_xipe_commit(nvm, request + 0x11, request + 0x31, true,
++				      response + 0x12);
++		response[0x11] = ret ? NVM_ERROR_STORAGE : 0;
++		break;
++	case 0x18:
++		response[0] = 0x66;
++		response_size = 0x32;
++		if (size < 0x71 || is_skp) {
++			response[0x11] = NVM_ERROR_INVALID;
++			return response_size;
++		}
++
++		ret = nvm_xipe_commit(nvm, request + 0x11, request + 0x21, false, NULL);
++		response[0x11] = ret ? NVM_ERROR_STORAGE : 0;
++		break;
++	default:
++		ret = -EOPNOTSUPP;
++		response[0] = operation + 100;
++		response[0x11] = NVM_ERROR_INVALID;
++		break;
++	}
++
++	if (ret) {
++		dev_err_ratelimited(&nvm->rpdev->dev, "XIPE NVM operation %u failed: %d\n",
++				    operation, ret);
++	} else if (!nvm->have_uuid) {
++		memcpy(nvm->uuid, request + 1, sizeof(nvm->uuid));
++		nvm->have_uuid = true;
++	}
++
++	return response_size;
++}
++
+ static int nvm_dispatch(struct spss_nvm *nvm, const u8 *request, size_t size,
+ 			u8 *response)
+ {
+-	u8 operation = request[0];
+-	bool skp = operation == 7 || operation == 12;
+-	int ret, response_size = 0x12;
++	u8 operation;
++	bool skp;
++	int ret, response_size;
++
++	if (nvm->xipe)
++		return nvm_xipe_dispatch(nvm, request, size, response);
++
++	operation = request[0];
++	skp = operation == 7 || operation == 12;
++	response_size = 0x12;
+ 
+ 	dev_dbg(&nvm->rpdev->dev, "NVM request %u, %zu bytes\n", operation, size);
+ 
+@@ -584,7 +865,7 @@ static void nvm_work(struct work_struct *work)
+ {
+ 	struct spss_nvm *nvm = container_of(work, struct spss_nvm, work);
+ 	struct sk_buff *skb;
+-	u8 response[NVM_FRAME_SIZE + 0x32];
++	u8 response[NVM_FRAME_SIZE + NVM_MAX_RESPONSE_SIZE];
+ 	int size, ret;
+ 
+ 	while ((skb = skb_dequeue(&nvm->requests))) {
+@@ -624,7 +905,8 @@ static int nvm_callback(struct rpmsg_device *rpdev, void *data, int length,
+ 	}
+ 
+ 	__skb_queue_tail(&nvm->requests, skb);
+-	queue_work(nvm->workqueue, &nvm->work);
++	if (nvm->ready)
++		queue_work(nvm->workqueue, &nvm->work);
+ 	return 0;
+ }
+ 
+@@ -667,6 +949,7 @@ static int nvm_probe(struct rpmsg_device *rpdev)
+ 	struct device_node *node;
+ 	struct resource resource;
+ 	struct spss_nvm *nvm;
++	u32 shared_size;
+ 	unsigned int i;
+ 	int ret;
+ 
+@@ -686,48 +969,9 @@ static int nvm_probe(struct rpmsg_device *rpdev)
+ 
+ 	nvm->rpdev = rpdev;
+ 	nvm->index = i;
+-	nvm->app = &nvm_apps[i];
+-	node = of_parse_phandle(dev->of_node, "memory-region", 0);
+-	if (!node)
+-		return -EINVAL;
+-
+-	ret = of_address_to_resource(node, 0, &resource);
+-	of_node_put(node);
+-	if (ret)
+-		return ret;
+-
+-	if (resource_size(&resource) < nvm->app->shared_offset + NVM_SLOT_SIZE)
+-		return -EINVAL;
+-
+-	resource.start += nvm->app->shared_offset;
+-	resource.end = resource.start + NVM_SLOT_SIZE - 1;
+-	nvm->shared_address = resource.start;
+-	nvm->shared = devm_ioremap_resource(dev, &resource);
+-	if (IS_ERR(nvm->shared))
+-		return PTR_ERR(nvm->shared);
+-
+-	ret = nvm_find_partition(nvm);
+-	if (ret)
+-		return dev_err_probe(dev, ret, "cannot locate secure NVM partition\n");
+-
+-	for (i = 0; i < 2; i++) {
+-		nvm->slots[i] = devm_kmalloc(dev, NVM_SLOT_SIZE, GFP_KERNEL);
+-		if (!nvm->slots[i])
+-			return -ENOMEM;
+-
+-		ret = nvm_read_slot(nvm, i, nvm->slots[i]);
+-		if (ret)
+-			return dev_err_probe(dev, ret, "cannot read secure NVM\n");
+-	}
+-
+-	nvm->layout = nvm_layout(NVM_MAX_BLOCKS);
+-	if (!nvm_valid_slot(&nvm->layout, nvm->slots[0]) &&
+-	    !nvm_valid_slot(&nvm->layout, nvm->slots[1]))
+-		return dev_err_probe(dev, -EBADMSG, "no valid secure NVM backup\n");
+-
+-	nvm->snapshot = devm_kmalloc(dev, NVM_SLOT_SIZE, GFP_KERNEL);
+-	if (!nvm->snapshot)
+-		return -ENOMEM;
++	nvm->xipe = of_device_is_compatible(dev->of_node, "qcom,glymur-spss-nvm");
++	nvm->app = nvm->xipe ? &nvm_xipe_apps[i] : &nvm_apps[i];
++	shared_size = nvm->xipe ? NVM_XIPE_SHARED_SIZE : NVM_SLOT_SIZE;
+ 
+ 	skb_queue_head_init(&nvm->requests);
+ 	INIT_WORK(&nvm->work, nvm_work);
+@@ -735,22 +979,94 @@ static int nvm_probe(struct rpmsg_device *rpdev)
+ 	if (!nvm->workqueue)
+ 		return -ENOMEM;
+ 
++	/* Publish drvdata before slow SPI NOR reads so early RX frames are queued. */
+ 	dev_set_drvdata(dev, nvm);
++
++	node = of_parse_phandle(dev->of_node, "memory-region", 0);
++	if (!node) {
++		ret = -EINVAL;
++		goto err_workqueue;
++	}
++
++	ret = of_address_to_resource(node, 0, &resource);
++	of_node_put(node);
++	if (ret)
++		goto err_workqueue;
++
++	if (resource_size(&resource) < nvm->app->shared_offset + shared_size) {
++		ret = -EINVAL;
++		goto err_workqueue;
++	}
++
++	resource.start += nvm->app->shared_offset;
++	resource.end = resource.start + shared_size - 1;
++	nvm->shared_address = resource.start;
++	nvm->shared = devm_ioremap_resource(dev, &resource);
++	if (IS_ERR(nvm->shared)) {
++		ret = PTR_ERR(nvm->shared);
++		goto err_workqueue;
++	}
++
++	ret = nvm_find_partition(nvm);
++	if (ret) {
++		dev_err_probe(dev, ret, "cannot locate secure NVM partition\n");
++		goto err_workqueue;
++	}
++
++	for (i = 0; i < 2; i++) {
++		nvm->slots[i] = devm_kmalloc(dev, NVM_SLOT_SIZE, GFP_KERNEL);
++		if (!nvm->slots[i]) {
++			ret = -ENOMEM;
++			goto err_workqueue;
++		}
++
++		ret = nvm_read_slot(nvm, i, nvm->slots[i]);
++		if (ret) {
++			dev_err_probe(dev, ret, "cannot read secure NVM\n");
++			goto err_workqueue;
++		}
++	}
++
++	nvm->layout = nvm->xipe ? nvm_xipe_layout(!nvm->index) : nvm_layout(NVM_MAX_BLOCKS);
++	if (!nvm_valid_slot(&nvm->layout, nvm->slots[0]) &&
++	    !nvm_valid_slot(&nvm->layout, nvm->slots[1])) {
++		ret = dev_err_probe(dev, -EBADMSG, "no valid secure NVM backup\n");
++		goto err_workqueue;
++	}
++
++	nvm->snapshot = devm_kmalloc(dev, NVM_SLOT_SIZE, GFP_KERNEL);
++	if (!nvm->snapshot) {
++		ret = -ENOMEM;
++		goto err_workqueue;
++	}
++
+ 	scoped_guard(mutex, &nvm_devices_lock)
+ 		nvm_devices[nvm->index] = dev;
+ 
++	scoped_guard(spinlock_irqsave, &nvm->requests.lock) {
++		nvm->ready = true;
++		if (!skb_queue_empty(&nvm->requests))
++			queue_work(nvm->workqueue, &nvm->work);
++	}
++
+ 	if (nvm->index == 1) {
+ 		ret = nvm_add_tpm(nvm);
+ 		if (ret) {
+ 			scoped_guard(mutex, &nvm_devices_lock)
+ 				nvm_devices[nvm->index] = NULL;
+-
+-			destroy_workqueue(nvm->workqueue);
+-			return ret;
++			goto err_workqueue;
+ 		}
+ 	}
+ 
+ 	return 0;
++
++err_workqueue:
++	scoped_guard(spinlock_irqsave, &nvm->requests.lock)
++		nvm->stopping = true;
++	dev_set_drvdata(dev, NULL);
++	destroy_workqueue(nvm->workqueue);
++	skb_queue_purge(&nvm->requests);
++	return ret;
+ }
+ 
+ static void nvm_remove(struct rpmsg_device *rpdev)
+@@ -782,6 +1098,7 @@ MODULE_DEVICE_TABLE(rpmsg, nvm_id_table);
+ 
+ static const struct of_device_id nvm_of_match[] = {
+ 	{ .compatible = "qcom,hamoa-spss-nvm" },
++	{ .compatible = "qcom,glymur-spss-nvm" },
+ 	{}
+ };
+ MODULE_DEVICE_TABLE(of, nvm_of_match);
+-- 
+2.56.1
+

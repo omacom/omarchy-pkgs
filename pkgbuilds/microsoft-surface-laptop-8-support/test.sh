@@ -283,16 +283,56 @@ assert open(os.path.join(root, 'usr/lib/firmware/updates', 'test/router.bin'), '
 assert not os.path.exists(os.path.join(root, 'usr/lib/firmware/updates', 'test/other.bin'))
 PY
 
-# Device tree and touchpad: only this model.
+# Device tree: the hardware-ID file names the 13.8-inch model's tree.
 python - "$package_dir/glymur-microsoft-surface-laptop8.json" <<'PY' || fail "the hardware-ID file maps to the Surface Laptop 8 device tree"
 import json, sys
 data = json.load(open(sys.argv[1]))
 assert data["type"] == "devicetree" and data["compatible"] == "microsoft,surface-laptop-8-13p8", data
 assert data["hwids"], data
 PY
-grep -q '^MatchDMIModalias=dmi:\*svnMicrosoftCorporation:pnSurfaceLaptop13.8in8thEdSnapdragon:\*$' \
-  "$package_dir/99-surface-laptop8.quirks" || fail "the touchpad quirk matches only this model"
+# The touchpad quirk: one section per size, each scoped to the ELAN 3370 on i2c.
+python - "$package_dir/99-surface-laptop8.quirks" <<'PY' || fail "the touchpad quirk covers both sizes and only this laptop"
+import sys
+sections, current = [], None
+for line in open(sys.argv[1]):
+    line = line.strip()
+    if not line or line.startswith('#'):
+        continue
+    if line.startswith('['):
+        current = {}
+        sections.append(current)
+    else:
+        key, value = line.split('=', 1)
+        current[key] = value
+models = []
+for section in sections:
+    assert section['MatchUdevType'] == 'touchpad', section
+    assert section['MatchBus'] == 'i2c', section
+    assert section['MatchVendor'] == '0x04F3' and section['MatchProduct'] == '0x3370', section
+    assert section['AttrInputProp'] == '+INPUT_PROP_PRESSUREPAD', section
+    models.append(section['MatchDMIModalias'])
+assert models == ['dmi:*svnMicrosoftCorporation:pnSurfaceLaptop13.8in8thEdSnapdragon:*',
+                  'dmi:*svnMicrosoftCorporation:pnSurfaceLaptop15in8thEdSnapdragon:*'], models
+PY
 grep -q '^MemorySleepMode=s2idle$' "$package_dir/60-surface-laptop8-sleep.conf" || fail "sleep uses s2idle"
+
+# Front camera plumbing: the loopback webcam the relay fills, the soft ISP's
+# buffers for the desktop user, and pickers showing only the relayed camera.
+grep -qx 'options v4l2loopback video_nr=50 card_label="Front Camera" exclusive_caps=1 max_buffers=4' \
+  "$package_dir/surface-laptop8-camera-modprobe.conf" || fail "the loopback webcam is Front Camera at /dev/video50"
+grep -qx 'v4l2loopback' "$package_dir/surface-laptop8-camera-modules-load.conf" || fail "v4l2loopback is loaded at boot"
+camera_rules="$package_dir/70-surface-laptop8-camera.rules"
+if command -v udevadm >/dev/null 2>&1; then
+  udevadm verify --no-style "$camera_rules" >/dev/null || fail "the camera udev rules pass udevadm verify"
+fi
+[[ $(sed '/^[[:space:]]*#/d; /^[[:space:]]*$/d' "$camera_rules") == 'SUBSYSTEM=="dma_heap", KERNEL=="system", TAG+="uaccess"' ]] ||
+  fail "udev grants uaccess on the system dma_heap only"
+cameras="$package_dir/50-surface-laptop8-cameras.conf"
+grep -q 'api.libcamera.path = "/base/soc@0/cci@ac16000/i2c-bus@1/camera@36"' "$cameras" ||
+  fail "pickers hide the raw OV02C10 the relay owns"
+grep -q 'device.bus-path = "platform-acb6000.isp"' "$cameras" || fail "pickers hide the raw camera subsystem nodes"
+[[ " ${depends[*]} " == *" V4L2LOOPBACK-MODULE "* && " ${depends[*]} " != *" microsoft-surface-laptop-8-camera-tuning "* ]] ||
+  fail "the loopback module is a dependency, and the build does not need the camera tuning"
 
 # package() on stand-ins for what the build makes and the licences it takes
 # from installed packages: each size's card long name links to the shipped
@@ -303,7 +343,9 @@ pkgdir="$scratch/pkg"
 mkdir -p "$srcdir/audioreach-topology" "$scratch/licenses"
 for f in GLYMUR-Microsoft-Surface-Laptop-8.conf HiFi.conf WSAInit.conf SpeakerSeq.conf \
   glymur-microsoft-surface-laptop8.json qcom-firmware-extract-provided.list surface-laptop8-usb4-firmware \
-  60-surface-laptop8-usb-runtime-pm.rules 60-surface-laptop8-sleep.conf 99-surface-laptop8.quirks \
+  60-surface-laptop8-usb-runtime-pm.rules 60-surface-laptop8-usb-wakeup.rules 60-surface-laptop8-sleep.conf \
+  99-surface-laptop8.quirks 50-surface-laptop8-cameras.conf 70-surface-laptop8-camera.rules \
+  surface-laptop8-camera-modprobe.conf surface-laptop8-camera-modules-load.conf \
   README.package.md LICENSE; do
   cp "$package_dir/$f" "$srcdir/"
 done
@@ -322,8 +364,15 @@ install() {
   done
   command install "${args[@]}"
 }
-(cd "$srcdir" && package) || fail "package() installs the package"
+(cd "$srcdir" && package && printf '%s\n' "${depends[@]}" >"$scratch/depends") || fail "package() installs the package"
 unset -f install
+
+# The USB-A wakeup rule is installed and touches only the multiport controller.
+rule="$pkgdir/usr/lib/udev/rules.d/60-surface-laptop8-usb-wakeup.rules"
+cmp -s "$rule" "$package_dir/60-surface-laptop8-usb-wakeup.rules" || fail "the USB-A wakeup rule is installed"
+wakeup_rules=$(sed '/^[[:space:]]*#/d; /^[[:space:]]*$/d' "$rule")
+[[ $wakeup_rules == 'ACTION=="add|bind", SUBSYSTEM=="platform", DRIVER=="dwc3-qcom", KERNEL=="a400000.usb", TEST=="power/wakeup", ATTR{power/wakeup}="disabled"' ]] ||
+  fail "the USB-A wakeup rule matches only a400000.usb"
 
 ucm="$pkgdir/usr/share/alsa/ucm2"
 profile=$(readlink -f "$ucm/Qualcomm/surface-laptop8/GLYMUR-Microsoft-Surface-Laptop-8.conf")
@@ -336,6 +385,13 @@ for compatible in microsoft,surface-laptop-8-13p8 microsoft,surface-laptop-8-15;
   cmp -s "$pkgdir/usr/share/qcom-firmware-extract/provided.d/$compatible.list" \
     "$package_dir/qcom-firmware-extract-provided.list" ||
     fail "the board list is installed for $compatible"
+done
+
+grep -qx microsoft-surface-laptop-8-camera-tuning "$scratch/depends" ||
+  fail "the installed package depends on the camera tuning"
+for path in usr/lib/modprobe.d/surface-laptop8-camera.conf usr/lib/modules-load.d/surface-laptop8-camera.conf \
+  usr/lib/udev/rules.d/70-surface-laptop8-camera.rules usr/share/wireplumber/wireplumber.conf.d/50-surface-laptop8-cameras.conf; do
+  [[ -f $pkgdir/$path ]] || fail "the camera plumbing installs $path"
 done
 
 echo "ok - microsoft-surface-laptop-8-support"

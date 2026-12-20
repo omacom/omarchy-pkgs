@@ -1,0 +1,915 @@
+diff --git a/include/sound/cs35l41.h b/include/sound/cs35l41.h
+--- a/include/sound/cs35l41.h
++++ b/include/sound/cs35l41.h
+@@ -924,5 +924,7 @@ bool cs35l41_safe_reset(struct regmap *regmap, enum cs35l41_boost_type b_type);
+ int cs35l41_mdsync_up(struct regmap *regmap);
+ int cs35l41_global_enable(struct device *dev, struct regmap *regmap, enum cs35l41_boost_type b_type,
+ 			  int enable, struct cs_dsp *dsp);
++int cs35l41_wait_boot_done(struct device *dev, struct regmap *regmap);
++int cs35l41_reset_and_boot(struct device *dev, struct regmap *regmap);
+ 
+ #endif /* __CS35L41_H */
+diff --git a/sound/core/control.c b/sound/core/control.c
+--- a/sound/core/control.c
++++ b/sound/core/control.c
+@@ -1759,9 +1759,10 @@ static int snd_ctl_elem_add(struct snd_ctl_file *file,
+ 	if (strnlen(info->id.name, sizeof(info->id.name)) >= sizeof(info->id.name))
+ 		return -EINVAL;
+ 
++	info->id.numid = 0;
++
+ 	/* Delete a control to replace them if needed. */
+ 	if (replace) {
+-		info->id.numid = 0;
+ 		err = snd_ctl_remove_user_ctl(file, &info->id);
+ 		if (err)
+ 			return err;
+diff --git a/sound/core/pcm_native.c b/sound/core/pcm_native.c
+--- a/sound/core/pcm_native.c
++++ b/sound/core/pcm_native.c
+@@ -776,14 +776,15 @@ static void pcm_qos_req_update(struct snd_pcm_substream *substream, int usecs)
+ 					    usecs);
+ }
+ 
+-static int hw_params_state_check(struct snd_pcm_substream *substream)
++static int hw_params_state_check(struct snd_pcm_substream *substream,
++				 bool check_mmap)
+ {
+ 	guard(pcm_stream_lock_irq)(substream);
+ 	switch (substream->runtime->state) {
+ 	case SNDRV_PCM_STATE_OPEN:
+ 	case SNDRV_PCM_STATE_SETUP:
+ 	case SNDRV_PCM_STATE_PREPARED:
+-		if (!is_oss_stream(substream) &&
++		if (check_mmap && !is_oss_stream(substream) &&
+ 		    atomic_read(&substream->mmap_count))
+ 			return -EBADFD;
+ 		return 0;
+@@ -806,7 +807,7 @@ static int snd_pcm_hw_params(struct snd_pcm_substream *substream,
+ 	err = snd_pcm_buffer_access_lock(runtime);
+ 	if (err < 0)
+ 		return err;
+-	err = hw_params_state_check(substream);
++	err = hw_params_state_check(substream, true);
+ 	if (err)
+ 		goto unlock;
+ 
+@@ -944,7 +945,8 @@ static int snd_pcm_hw_refine_with_lock(struct snd_pcm_substream *substream,
+ 	err = snd_pcm_buffer_access_lock(runtime);
+ 	if (err < 0)
+ 		return err;
+-	err = hw_params_state_check(substream);
++	/* Refinement queries constraints without changing the mapped buffer. */
++	err = hw_params_state_check(substream, false);
+ 	if (err)
+ 		goto unlock;
+ 
+diff --git a/sound/hda/codecs/ca0132.c b/sound/hda/codecs/ca0132.c
+--- a/sound/hda/codecs/ca0132.c
++++ b/sound/hda/codecs/ca0132.c
+@@ -8416,6 +8416,10 @@ static int ae5_strip_send_frame(struct hda_codec *codec, const u32 *grb_colors,
+ 	struct hdac_stream *hstr = NULL;
+ 	unsigned int format, stream_tag;
+ 	u32 enc_words[4];
++	struct {
++		u32 r100, r104, r400, r408, r40c, r410, rc04;
++		u32 ser_base[4], ser_clk[4], ser_out[4];
++	} saved;
+ 	__le32 *dst;
+ 	int word_idx = 0;
+ 	int frame_words;
+@@ -8501,6 +8505,24 @@ static int ae5_strip_send_frame(struct hda_codec *codec, const u32 *grb_colors,
+ 	/* Ensure DMA buffer writes are committed before triggering the HDA stream */
+ 	wmb();
+ 
++	/*
++	 * Save every BAR2 register the strip transport reprograms, so that the
++	 * audio serializer/clock/routing setup done at codec init can be put
++	 * back afterwards. Leaving them modified silences the analog outputs.
++	 */
++	saved.r100 = readl(spec->mem_base + 0x100);
++	saved.r104 = readl(spec->mem_base + 0x104);
++	saved.r400 = readl(spec->mem_base + 0x400);
++	saved.r408 = readl(spec->mem_base + 0x408);
++	saved.r40c = readl(spec->mem_base + 0x40c);
++	saved.r410 = readl(spec->mem_base + 0x410);
++	saved.rc04 = readl(spec->mem_base + 0xc04);
++	for (i = 0; i < 4; i++) {
++		saved.ser_base[i] = readl(CA0113_SERIALIZER_BASE(spec, i));
++		saved.ser_clk[i] = readl(CA0113_SERIALIZER_CLK(spec, i));
++		saved.ser_out[i] = readl(CA0113_SERIALIZER_OUT(spec, i));
++	}
++
+ 	/* 2. Configure CA0113 BAR2 hardware registers */
+ 	/* Power up clocks (CtxHdb 0x141b7 / 0x14210) */
+ 	writel(readl(spec->mem_base + 0xc04) | 0x7, spec->mem_base + 0xc04);
+@@ -8559,8 +8581,19 @@ static int ae5_strip_send_frame(struct hda_codec *codec, const u32 *grb_colors,
+ 	snd_hdac_dsp_trigger(hstr, false);
+ 	codec_dbg(codec, "AE5 strip: trigger complete\n");
+ 
+-	/* Teardown: clear 0x104 pin mux back to 0 */
+-	writel(0x00000000, spec->mem_base + 0x104);
++	/* Teardown: put back the registers exactly as the audio path left them */
++	writel(saved.r104, spec->mem_base + 0x104);
++	for (i = 0; i < 4; i++) {
++		writel(saved.ser_out[i], CA0113_SERIALIZER_OUT(spec, i));
++		writel(saved.ser_clk[i], CA0113_SERIALIZER_CLK(spec, i));
++		writel(saved.ser_base[i], CA0113_SERIALIZER_BASE(spec, i));
++	}
++	writel(saved.r100, spec->mem_base + 0x100);
++	writel(saved.r410, spec->mem_base + 0x410);
++	writel(saved.r40c, spec->mem_base + 0x40c);
++	writel(saved.r408, spec->mem_base + 0x408);
++	writel(saved.r400, spec->mem_base + 0x400);
++	writel(saved.rc04, spec->mem_base + 0xc04);
+ 
+ 	snd_hdac_dsp_cleanup(hstr, &dmab);
+ 	scoped_guard(spinlock_irq, &bus->reg_lock)
+@@ -8613,6 +8646,12 @@ static int ae5_strip_ctl_put(struct snd_kcontrol *kcontrol,
+ 	}
+ 	change = memcmp(spec->ae5_strip_cur_colors, colors,
+ 			sizeof(spec->ae5_strip_cur_colors)) != 0;
++	/*
++	 * alsactl restores this control at every card probe with the saved
++	 * values; do not run the whole transmit routine when nothing changed.
++	 */
++	if (!change)
++		return 0;
+ 	num_leds = spec->ae5_strip_cur_num_leds;
+ 	ret = ae5_strip_send_frame(codec, colors, num_leds);
+ 	if (ret < 0)
+diff --git a/sound/hda/codecs/conexant.c b/sound/hda/codecs/conexant.c
+--- a/sound/hda/codecs/conexant.c
++++ b/sound/hda/codecs/conexant.c
+@@ -1193,6 +1193,7 @@ static const struct hda_quirk cxt5066_fixups[] = {
+ 	SND_PCI_QUIRK(0x1025, 0x1937, "Acer Aspire Go 16", CXT_FIXUP_ACER_ASPIRE_GO_MUTE_LED),
+ 	SND_PCI_QUIRK(0x103c, 0x8079, "HP EliteBook 840 G3", CXT_FIXUP_HP_DOCK),
+ 	SND_PCI_QUIRK(0x103c, 0x807C, "HP EliteBook 820 G3", CXT_FIXUP_HP_DOCK),
++	SND_PCI_QUIRK(0x103c, 0x80d6, "HP ZBook 17 G3", CXT_FIXUP_MUTE_LED_GPIO),
+ 	SND_PCI_QUIRK(0x103c, 0x80FD, "HP ProBook 640 G2", CXT_FIXUP_HP_DOCK),
+ 	SND_PCI_QUIRK(0x103c, 0x8115, "HP Z1 Gen3", CXT_FIXUP_HP_GATE_MIC),
+ 	SND_PCI_QUIRK(0x103c, 0x814f, "HP ZBook 15u G3", CXT_FIXUP_MUTE_LED_GPIO),
+diff --git a/sound/hda/codecs/hdmi/nvhdmi.c b/sound/hda/codecs/hdmi/nvhdmi.c
+--- a/sound/hda/codecs/hdmi/nvhdmi.c
++++ b/sound/hda/codecs/hdmi/nvhdmi.c
+@@ -66,6 +66,102 @@ static const struct drm_audio_component_audio_ops nvhdmi_audio_ops = {
+ 	.master_unbind = snd_hda_hdmi_acomp_master_unbind,
+ };
+ 
++/*
++ * All pins of these codecs share one connection list, as on Intel.  An idle
++ * pin left selecting the converter that another pin streams on takes that
++ * stream: the display that plays stays silent and the audio goes to the
++ * other display instead.  Seen on GB202 (0x10de00aa) with an HDMI TV and a
++ * DP monitor: whenever the monitor's PCM was opened first (PipeWire probes
++ * every PCM at start-up), its pin kept the converter the TV got next.
++ *
++ * Move every other connected pin off the converter just assigned, to a
++ * converter nobody uses.
++ */
++static void nvhdmi_not_share_assigned_cvt(struct hda_codec *codec,
++					  hda_nid_t pin_nid, int dev_id,
++					  hda_nid_t cvt_nid)
++{
++	struct hdmi_spec *spec = codec->spec;
++	struct hdmi_spec_per_pin *per_pin;
++	struct hdmi_spec_per_cvt *per_cvt;
++	int pin_idx, cvt_idx, mux_idx, curr, dev_id_saved;
++
++	if (!cvt_nid)
++		return;
++
++	for (pin_idx = 0; pin_idx < spec->num_pins; pin_idx++) {
++		per_pin = get_pin(spec, pin_idx);
++		/* no display on this pin */
++		if (!per_pin->pcm)
++			continue;
++		if (per_pin->pin_nid == pin_nid && per_pin->dev_id == dev_id)
++			continue;
++		if (per_pin->dev_id >=
++		    snd_hda_get_num_devices(codec, per_pin->pin_nid) + 1)
++			continue;
++
++		dev_id_saved = snd_hda_get_dev_select(codec, per_pin->pin_nid);
++		snd_hda_set_dev_select(codec, per_pin->pin_nid, per_pin->dev_id);
++		curr = snd_hda_codec_read(codec, per_pin->pin_nid, 0,
++					  AC_VERB_GET_CONNECT_SEL, 0);
++		if (curr < 0 || curr >= per_pin->num_mux_nids ||
++		    per_pin->mux_nids[curr] != cvt_nid)
++			goto restore;
++
++		for (cvt_idx = 0; cvt_idx < spec->num_cvts; cvt_idx++) {
++			per_cvt = get_cvt(spec, cvt_idx);
++			if (per_cvt->assigned || per_cvt->cvt_nid == cvt_nid)
++				continue;
++			for (mux_idx = 0; mux_idx < per_pin->num_mux_nids; mux_idx++)
++				if (per_pin->mux_nids[mux_idx] == per_cvt->cvt_nid)
++					break;
++			if (mux_idx == per_pin->num_mux_nids)
++				continue;
++			codec_dbg(codec,
++				  "hdmi: move pin 0x%x off cvt 0x%x to cvt 0x%x\n",
++				  per_pin->pin_nid, cvt_nid, per_cvt->cvt_nid);
++			snd_hda_codec_write_cache(codec, per_pin->pin_nid, 0,
++						  AC_VERB_SET_CONNECT_SEL,
++						  mux_idx);
++			break;
++		}
++restore:
++		snd_hda_set_dev_select(codec, per_pin->pin_nid, dev_id_saved);
++	}
++}
++
++/*
++ * The hardware can drop a pin's converter selection, e.g. on a display
++ * reset.  snd_hda_hdmi_generic_pcm_prepare() relies on pin_cvt_fixup() to
++ * restore it, as i915_pin_cvt_fixup() does on Intel.
++ */
++static void nvhdmi_verify_pin_cvt_connect(struct hda_codec *codec,
++					  struct hdmi_spec_per_pin *per_pin)
++{
++	int curr;
++
++	curr = snd_hda_codec_read(codec, per_pin->pin_nid, 0,
++				  AC_VERB_GET_CONNECT_SEL, 0);
++	if (curr != per_pin->mux_idx)
++		snd_hda_codec_write_cache(codec, per_pin->pin_nid, 0,
++					  AC_VERB_SET_CONNECT_SEL,
++					  per_pin->mux_idx);
++}
++
++static void nvhdmi_pin_cvt_fixup(struct hda_codec *codec,
++				 struct hdmi_spec_per_pin *per_pin,
++				 hda_nid_t cvt_nid)
++{
++	if (per_pin) {
++		snd_hda_set_dev_select(codec, per_pin->pin_nid, per_pin->dev_id);
++		nvhdmi_verify_pin_cvt_connect(codec, per_pin);
++		nvhdmi_not_share_assigned_cvt(codec, per_pin->pin_nid,
++					      per_pin->dev_id, per_pin->cvt_nid);
++	} else {
++		nvhdmi_not_share_assigned_cvt(codec, 0, 0, cvt_nid);
++	}
++}
++
+ static int probe_generic(struct hda_codec *codec)
+ {
+ 	struct hdmi_spec *spec;
+@@ -77,6 +173,7 @@ static int probe_generic(struct hda_codec *codec)
+ 	codec->dp_mst = true;
+ 
+ 	spec = codec->spec;
++	spec->ops.pin_cvt_fixup = nvhdmi_pin_cvt_fixup;
+ 
+ 	err = snd_hda_hdmi_parse_codec(codec);
+ 	if (err < 0) {
+diff --git a/sound/hda/codecs/hdmi/tegrahdmi.c b/sound/hda/codecs/hdmi/tegrahdmi.c
+--- a/sound/hda/codecs/hdmi/tegrahdmi.c
++++ b/sound/hda/codecs/hdmi/tegrahdmi.c
+@@ -338,6 +338,7 @@ static const struct hda_device_id snd_hda_id_tegrahdmi[] = {
+ 	HDA_CODEC_ID_MODEL(0x10de0033, "SoC 33 HDMI/DP",	MODEL_TEGRA234),
+ 	HDA_CODEC_ID_MODEL(0x10de0034, "Tegra264 HDMI/DP",	MODEL_TEGRA234),
+ 	HDA_CODEC_ID_MODEL(0x10de0035, "SoC 35 HDMI/DP",	MODEL_TEGRA234),
++	HDA_CODEC_ID_MODEL(0x10de0037, "Tegra268 HDMI/DP",	MODEL_TEGRA234),
+ 	{} /* terminator */
+ };
+ MODULE_DEVICE_TABLE(hdaudio, snd_hda_id_tegrahdmi);
+diff --git a/sound/hda/codecs/realtek/alc269.c b/sound/hda/codecs/realtek/alc269.c
+--- a/sound/hda/codecs/realtek/alc269.c
++++ b/sound/hda/codecs/realtek/alc269.c
+@@ -4330,6 +4330,7 @@ enum {
+ 	ALC255_FIXUP_DELL_HEADSET_MIC,
+ 	ALC256_FIXUP_HUAWEI_MACH_WX9_PINS,
+ 	ALC256_FIXUP_HUAWEI_MACHR_WX9_PINS,
++	ALC256_FIXUP_HUAWEI_MACHC_WAX9_PINS,
+ 	ALC298_FIXUP_HUAWEI_MBX_STEREO,
+ 	ALC295_FIXUP_HP_X360,
+ 	ALC295_FIXUP_HP_PAVILION_X360,
+@@ -4551,6 +4552,7 @@ enum {
+ 	ALC256_FIXUP_IPASON_SMARTBOOK_S1,
+ 	ALC256_FIXUP_ASUS_SPEAKER_COEFS,
+ 	ALC245_FIXUP_MINISFORUM_V3_MIC_NO_PRESENCE,
++	ALC287_FIXUP_TAS2781_I2C_DAC,
+ };
+ 
+ /* A special fixup for Lenovo C940 and Yoga Duet 7;
+@@ -5062,6 +5064,15 @@ static const struct hda_fixup alc269_fixups[] = {
+ 		.chained = true,
+ 		.chain_id = ALC269_FIXUP_HEADSET_MODE
+ 	},
++	[ALC256_FIXUP_HUAWEI_MACHC_WAX9_PINS] = {
++		.type = HDA_FIXUP_PINS,
++		.v.pins = (const struct hda_pintbl[]) {
++			{ 0x19, 0x04a11140 }, /* use as headset mic, without its own jack detect */
++			{ }
++		},
++		.chained = true,
++		.chain_id = ALC269_FIXUP_HEADSET_MODE
++	},
+ 	[ALC298_FIXUP_HUAWEI_MBX_STEREO] = {
+ 		.type = HDA_FIXUP_FUNC,
+ 		.v.func = alc298_fixup_huawei_mbx_stereo,
+@@ -7050,6 +7061,12 @@ static const struct hda_fixup alc269_fixups[] = {
+ 		.chained = true,
+ 		.chain_id = ALC285_FIXUP_THINKPAD_HEADSET_JACK,
+ 	},
++	[ALC287_FIXUP_TAS2781_I2C_DAC] = {
++		.type = HDA_FIXUP_FUNC,
++		.v.func = alc295_fixup_asus_dacs,
++		.chained_before = true,
++		.chain_id = ALC287_FIXUP_TAS2781_I2C,
++	},
+ 	[ALC287_FIXUP_ASUS_ALLY_X] = {
+ 		.type = HDA_FIXUP_PINS,
+ 		.v.pins = (const struct hda_pintbl[]) {
+@@ -7526,6 +7543,7 @@ static const struct hda_quirk alc269_fixup_tbl[] = {
+ 	SND_PCI_QUIRK(0x1025, 0x166c, "Acer Predator PH16-71", ALC2XX_FIXUP_HEADSET_MIC),
+ 	SND_PCI_QUIRK(0x1025, 0x1679, "Acer Nitro 16 AN16-41", ALC2XX_FIXUP_HEADSET_MIC),
+ 	SND_PCI_QUIRK(0x1025, 0x169a, "Acer Swift SFG16", ALC256_FIXUP_ACER_SFG16_MICMUTE_LED),
++	SND_PCI_QUIRK(0x1025, 0x170f, "Acer Predator PHN16-71", ALC2XX_FIXUP_HEADSET_MIC),
+ 	SND_PCI_QUIRK(0x1025, 0x171e, "Acer Nitro ANV15-51", ALC245_FIXUP_ACER_MICMUTE_LED),
+ 	SND_PCI_QUIRK(0x1025, 0x172c, "Acer Nitro ANV16-41", ALC2XX_FIXUP_HEADSET_MIC),
+ 	SND_PCI_QUIRK(0x1025, 0x1731, "Acer Predator PHN16-72", ALC245_FIXUP_ACER_MICMUTE_LED),
+@@ -8337,8 +8355,8 @@ static const struct hda_quirk alc269_fixup_tbl[] = {
+ 	SND_PCI_QUIRK(0x144d, 0xc1cc, "Samsung Galaxy Book3 Ultra (NT960XFH)", ALC298_FIXUP_SAMSUNG_AMP_V2_4_AMPS),
+ 	SND_PCI_QUIRK(0x1458, 0x900e, "Gigabyte G5 KF5 (2023)", ALC2XX_FIXUP_HEADSET_MIC),
+ 	SND_PCI_QUIRK(0x1458, 0xfa53, "Gigabyte BXBT-2807", ALC283_FIXUP_HEADSET_MIC),
+-	SND_PCI_QUIRK(0x1462, 0x12fb, "MSI GE66 Raider 11UE",
+-		      ALC298_FIXUP_MSI_GE66_ALC1316_AMP),
++	SND_PCI_QUIRK(0x1462, 0x12fb, "MSI GE66 Raider 11UE", ALC298_FIXUP_MSI_GE66_ALC1316_AMP),
++	SND_PCI_QUIRK(0x1462, 0x1305, "MSI GE76 Raider 11UG", ALC298_FIXUP_MSI_GE66_ALC1316_AMP),
+ 	SND_PCI_QUIRK(0x1462, 0xb120, "MSI Cubi MS-B120", ALC283_FIXUP_HEADSET_MIC),
+ 	SND_PCI_QUIRK(0x1462, 0xb171, "Cubi N 8GL (MS-B171)", ALC283_FIXUP_HEADSET_MIC),
+ 	SND_PCI_QUIRK(0x152d, 0x1082, "Quanta NL3", ALC269_FIXUP_LIFEBOOK),
+@@ -8555,8 +8573,8 @@ static const struct hda_quirk alc269_fixup_tbl[] = {
+ 	HDA_CODEC_QUIRK(0x17aa, 0x386a, "Lenovo Yoga 7 16IAP7", ALC287_FIXUP_YOGA9_14IAP7_BASS_SPK_PIN),
+ 	HDA_CODEC_QUIRK(0x17aa, 0x386e, "Legion Y9000X 2022 IAH7", ALC287_FIXUP_CS35L41_I2C_2),
+ 	SND_PCI_QUIRK(0x17aa, 0x386e, "Yoga Pro 7 14ARP8", ALC285_FIXUP_YOGA_SPEAKER2_TO_DAC1),
+-	HDA_CODEC_QUIRK(0x17aa, 0x38a7, "Legion Pro 7 16ARX8H", ALC287_FIXUP_TAS2781_I2C), /* this must match before PCI SSID 17aa:386f below */
+-	HDA_CODEC_QUIRK(0x17aa, 0x38a8, "Legion Pro 7 16ARX8H", ALC287_FIXUP_TAS2781_I2C), /* this must match before PCI SSID 17aa:386f below */
++	HDA_CODEC_QUIRK(0x17aa, 0x38a7, "Legion Pro 7 16ARX8H", ALC287_FIXUP_TAS2781_I2C_DAC), /* this must match before PCI SSID 17aa:386f below */
++	HDA_CODEC_QUIRK(0x17aa, 0x38a8, "Legion Pro 7 16ARX8H", ALC287_FIXUP_TAS2781_I2C_DAC), /* this must match before PCI SSID 17aa:386f below */
+ 	SND_PCI_QUIRK(0x17aa, 0x386f, "Legion Pro 7i 16IAX7", ALC287_FIXUP_CS35L41_I2C_2),
+ 	SND_PCI_QUIRK(0x17aa, 0x3870, "Lenovo Yoga 7 14ARB7", ALC287_FIXUP_YOGA7_14ARB7_I2C),
+ 	SND_PCI_QUIRK(0x17aa, 0x3871, "Lenovo ThinkBook 16p Gen 3 ARH", ALC287_FIXUP_YOGA7_14ARB7_I2C),
+@@ -8681,6 +8699,7 @@ static const struct hda_quirk alc269_fixup_tbl[] = {
+ 	SND_PCI_QUIRK(0x1854, 0x0490, "LG Gram Style 14 (14Z90RS)", ALC298_FIXUP_LG_GRAM_STYLE_14),
+ 	SND_PCI_QUIRK(0x1854, 0x0554, "LG gram 16 (16Z90TR)", ALC298_FIXUP_SAMSUNG_AMP_V2_2_AMPS),
+ 	SND_PCI_QUIRK(0x19e5, 0x3204, "Huawei MACH-WX9", ALC256_FIXUP_HUAWEI_MACH_WX9_PINS),
++	SND_PCI_QUIRK(0x19e5, 0x320d, "Huawei WRT-WX9", ALC269_FIXUP_HEADSET_MODE),
+ 	SND_PCI_QUIRK(0x19e5, 0x320f, "Huawei WRT-WX9 ", ALC256_FIXUP_ASUS_MIC_NO_PRESENCE),
+ 	SND_PCI_QUIRK(0x19e5, 0x3212, "Huawei KLV-WX9 ", ALC256_FIXUP_ACER_HEADSET_MIC),
+ 	SND_PCI_QUIRK(0x19e5, 0x3e13, "Huawei MACHR-WX9", ALC256_FIXUP_HUAWEI_MACHR_WX9_PINS),
+@@ -8725,6 +8744,7 @@ static const struct hda_quirk alc269_fixup_tbl[] = {
+ 	SND_PCI_QUIRK(0x1e50, 0x7007, "Positivo DN50E", ALC269_FIXUP_LIMIT_INT_MIC_BOOST),
+ 	SND_PCI_QUIRK(0x1e50, 0x7036, "Acer Gadget E10 ETBook", ALC233_FIXUP_WUJIE_SPEAKERS),
+ 	SND_PCI_QUIRK(0x1e50, 0x7038, "Positivo DN140", ALC269_FIXUP_LIMIT_INT_MIC_BOOST),
++	SND_PCI_QUIRK(0x1e83, 0x3e21, "Huawei MACHC-WAX9", ALC256_FIXUP_HUAWEI_MACHC_WAX9_PINS),
+ 	SND_PCI_QUIRK(0x1ee7, 0x204e, "HONOR DRA-XX M1020", ALC256_FIXUP_HONOR_DRA_XX_SPEAKERS),
+ 	SND_PCI_QUIRK(0x1ee7, 0x2078, "HONOR BRB-X M1010", ALC2XX_FIXUP_HEADSET_MIC),
+ 	SND_PCI_QUIRK(0x1ee7, 0x2081, "HONOR MRB-XXX M1020", ALC256_FIXUP_HONOR_MRB_XXX_M1020_AUDIO),
+diff --git a/sound/hda/codecs/realtek/alc662.c b/sound/hda/codecs/realtek/alc662.c
+--- a/sound/hda/codecs/realtek/alc662.c
++++ b/sound/hda/codecs/realtek/alc662.c
+@@ -284,6 +284,21 @@ static void alc662_fixup_csl_amp(struct hda_codec *codec,
+ 	}
+ }
+ 
++static void alc897_fixup_asus_b650m_depop(struct hda_codec *codec,
++					  const struct hda_fixup *fix, int action)
++{
++	if (action != HDA_FIXUP_ACT_INIT)
++		return;
++
++	alc_auto_setup_eapd(codec, false);
++	snd_hda_codec_write(codec, 0x1b, 0,
++			    AC_VERB_SET_EAPD_BTLENABLE, 0);
++	msleep(200);
++	alc_auto_setup_eapd(codec, true);
++	snd_hda_codec_write(codec, 0x1b, 0,
++			    AC_VERB_SET_EAPD_BTLENABLE, 2);
++}
++
+ enum {
+ 	ALC662_FIXUP_ASPIRE,
+ 	ALC662_FIXUP_LED_GPIO1,
+@@ -345,6 +360,7 @@ enum {
+ 	ALC662_FIXUP_CSL_GPIO,
+ 	ALC897_FIXUP_BEELINK_SER6_AMP,
+ 	ALC897_FIXUP_LIMIT_LINEIN_BOOST,
++	ALC897_FIXUP_ASUS_B650M_DEPOP,
+ };
+ 
+ static const struct hda_fixup alc662_fixups[] = {
+@@ -810,6 +826,10 @@ static const struct hda_fixup alc662_fixups[] = {
+ 		.type = HDA_FIXUP_FUNC,
+ 		.v.func = alc897_fixup_limit_linein_boost,
+ 	},
++	[ALC897_FIXUP_ASUS_B650M_DEPOP] = {
++		.type = HDA_FIXUP_FUNC,
++		.v.func = alc897_fixup_asus_b650m_depop,
++	},
+ };
+ 
+ static const struct hda_quirk alc662_fixup_tbl[] = {
+@@ -858,6 +878,7 @@ static const struct hda_quirk alc662_fixup_tbl[] = {
+ 	SND_PCI_QUIRK(0x1043, 0x1b73, "ASUS N55SF", ALC662_FIXUP_BASS_16),
+ 	SND_PCI_QUIRK(0x1043, 0x1bf3, "ASUS N76VZ", ALC662_FIXUP_BASS_MODE4_CHMAP),
+ 	SND_PCI_QUIRK(0x1043, 0x8469, "ASUS mobo", ALC662_FIXUP_NO_JACK_DETECT),
++	SND_PCI_QUIRK(0x1043, 0x87fb, "ASUS PRIME B650M-K", ALC897_FIXUP_ASUS_B650M_DEPOP),
+ 	SND_PCI_QUIRK(0x105b, 0x0cd6, "Foxconn", ALC662_FIXUP_ASUS_MODE2),
+ 	SND_PCI_QUIRK(0x144d, 0xc051, "Samsung R720", ALC662_FIXUP_IDEAPAD),
+ 	SND_PCI_QUIRK(0x14cd, 0x5003, "USI", ALC662_FIXUP_USI_HEADSET_MODE),
+diff --git a/sound/hda/codecs/side-codecs/aw88399_hda.c b/sound/hda/codecs/side-codecs/aw88399_hda.c
+--- a/sound/hda/codecs/side-codecs/aw88399_hda.c
++++ b/sound/hda/codecs/side-codecs/aw88399_hda.c
+@@ -184,7 +184,6 @@ static const struct aw88399_prop_model aw88399_prop_model_table[] = {
+ static int aw88399_hda_acpi_probe(struct aw88399_hda *aw88399)
+ {
+ 	struct acpi_device *adev;
+-	const char *sub;
+ 	const struct aw88399_prop_model *model;
+ 
+ 	aw88399->index = aw88399_hda_index_from_i2c(aw88399);
+@@ -203,14 +202,13 @@ static int aw88399_hda_acpi_probe(struct aw88399_hda *aw88399)
+ 	if (!physdev)
+ 		return -ENODEV;
+ 
+-	sub = acpi_get_subsystem_id(ACPI_HANDLE(physdev));
++	const char *sub __free(kfree) = acpi_get_subsystem_id(ACPI_HANDLE(physdev));
+ 	if (IS_ERR_OR_NULL(sub)) {
+ 		dev_err(aw88399->dev, "ACPI subsystem ID not available\n");
+ 		return -ENODEV;
+ 	}
+ 
+ 	aw88399->acpi_subsystem_id = devm_kstrdup(aw88399->dev, sub, GFP_KERNEL);
+-	kfree(sub);
+ 	if (!aw88399->acpi_subsystem_id)
+ 		return -ENOMEM;
+ 
+@@ -357,6 +355,7 @@ const struct dev_pm_ops aw88399_hda_pm_ops = {
+ EXPORT_SYMBOL_NS_GPL(aw88399_hda_pm_ops, "SND_HDA_SCODEC_AW88399");
+ 
+ MODULE_DESCRIPTION("AW88399 HDA driver");
++MODULE_IMPORT_NS("SND_SOC_AW88399_LIB");
+ MODULE_AUTHOR("Yakov Till <yakov.till@gmail.com>");
+ MODULE_AUTHOR("Marco Giunta <marco_giunta@outlook.it>");
+ MODULE_LICENSE("GPL");
+diff --git a/sound/hda/codecs/side-codecs/aw88399_hda_i2c.c b/sound/hda/codecs/side-codecs/aw88399_hda_i2c.c
+--- a/sound/hda/codecs/side-codecs/aw88399_hda_i2c.c
++++ b/sound/hda/codecs/side-codecs/aw88399_hda_i2c.c
+@@ -50,5 +50,7 @@ module_i2c_driver(aw88399_hda_i2c_driver);
+ 
+ MODULE_DESCRIPTION("HDA AW88399 I2C driver");
+ MODULE_IMPORT_NS("SND_HDA_SCODEC_AW88399");
++MODULE_IMPORT_NS("SND_SOC_AW88399_LIB");
+ MODULE_AUTHOR("Yakov Till <yakov.till@gmail.com>");
++MODULE_AUTHOR("Marco Giunta <marco_giunta@outlook.it>");
+ MODULE_LICENSE("GPL");
+diff --git a/sound/hda/codecs/side-codecs/cs35l41_hda.c b/sound/hda/codecs/side-codecs/cs35l41_hda.c
+--- a/sound/hda/codecs/side-codecs/cs35l41_hda.c
++++ b/sound/hda/codecs/side-codecs/cs35l41_hda.c
+@@ -974,30 +974,6 @@ static int cs35l41_system_suspend(struct device *dev)
+ 	return ret;
+ }
+ 
+-static int cs35l41_wait_boot_done(struct cs35l41_hda *cs35l41)
+-{
+-	unsigned int int_status;
+-	int ret;
+-
+-	ret = regmap_read_poll_timeout(cs35l41->regmap, CS35L41_IRQ1_STATUS4, int_status,
+-				       int_status & CS35L41_OTP_BOOT_DONE, 1000, 100000);
+-	if (ret) {
+-		dev_err(cs35l41->dev, "Failed waiting for OTP_BOOT_DONE\n");
+-		return ret;
+-	}
+-
+-	ret = regmap_read(cs35l41->regmap, CS35L41_IRQ1_STATUS3, &int_status);
+-	if (ret || (int_status & CS35L41_OTP_BOOT_ERR)) {
+-		dev_err(cs35l41->dev, "OTP Boot status %x error\n",
+-			int_status & CS35L41_OTP_BOOT_ERR);
+-		if (!ret)
+-			ret = -EIO;
+-		return ret;
+-	}
+-
+-	return 0;
+-}
+-
+ static int cs35l41_system_resume(struct device *dev)
+ {
+ 	struct cs35l41_hda *cs35l41 = dev_get_drvdata(dev);
+@@ -1020,10 +996,7 @@ static int cs35l41_system_resume(struct device *dev)
+ 
+ 	regcache_cache_only(cs35l41->regmap, false);
+ 
+-	regmap_write(cs35l41->regmap, CS35L41_SFT_RESET, CS35L41_SOFTWARE_RESET);
+-	usleep_range(2000, 2100);
+-
+-	ret = cs35l41_wait_boot_done(cs35l41);
++	ret = cs35l41_reset_and_boot(cs35l41->dev, cs35l41->regmap);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -2004,11 +1977,9 @@ int cs35l41_hda_probe(struct device *dev, const char *device_name, int id, int i
+ 		gpiod_set_value_cansleep(cs35l41->reset_gpio, 1);
+ 	}
+ 
+-	usleep_range(2000, 2100);
+-	regmap_write(cs35l41->regmap, CS35L41_SFT_RESET, CS35L41_SOFTWARE_RESET);
+ 	usleep_range(2000, 2100);
+ 
+-	ret = cs35l41_wait_boot_done(cs35l41);
++	ret = cs35l41_reset_and_boot(cs35l41->dev, cs35l41->regmap);
+ 	if (ret)
+ 		goto err;
+ 
+diff --git a/sound/hda/codecs/side-codecs/cs35l41_hda_property.c b/sound/hda/codecs/side-codecs/cs35l41_hda_property.c
+--- a/sound/hda/codecs/side-codecs/cs35l41_hda_property.c
++++ b/sound/hda/codecs/side-codecs/cs35l41_hda_property.c
+@@ -85,6 +85,7 @@ static const struct cs35l41_config cs35l41_config_table[] = {
+ 	{ "103C8C51", 2, INTERNAL, { CS35L41_LEFT, CS35L41_RIGHT, 0, 0 }, 0, 1, -1, 1000, 4100, 24 },
+ 	{ "103C8CDD", 2, INTERNAL, { CS35L41_LEFT, CS35L41_RIGHT, 0, 0 }, 0, 1, -1, 1000, 4100, 24 },
+ 	{ "103C8CDE", 2, INTERNAL, { CS35L41_LEFT, CS35L41_RIGHT, 0, 0 }, 0, 1, -1, 1000, 3900, 24 },
++	{ "103C8E13", 2, INTERNAL, { CS35L41_LEFT, CS35L41_RIGHT, 0, 0 }, 0, 1, -1, 1000, 4500, 24 },
+ 	{ "103C8E60", 2, INTERNAL, { CS35L41_LEFT, CS35L41_RIGHT, 0, 0 }, 0, 1, -1, 1000, 4500, 24 },
+ 	{ "103C8F07", 2, INTERNAL, { CS35L41_LEFT, CS35L41_RIGHT, 0, 0 }, 0, 1, -1, 1000, 3900, 24 },
+ 	{ "104312AF", 2, INTERNAL, { CS35L41_LEFT, CS35L41_RIGHT, 0, 0 }, 1, 2, 0, 1000, 4500, 24 },
+@@ -543,6 +544,7 @@ static const struct cs35l41_prop_model cs35l41_prop_model_table[] = {
+ 	{ "CSC3551", "103C8C6A", hp_i2c_int_2amp_dual_spkid },
+ 	{ "CSC3551", "103C8CDD", generic_dsd_config },
+ 	{ "CSC3551", "103C8CDE", generic_dsd_config },
++	{ "CSC3551", "103C8E13", generic_dsd_config },
+ 	{ "CSC3551", "103C8E60", generic_dsd_config },
+ 	{ "CSC3551", "103C8F07", generic_dsd_config },
+ 	{ "CSC3551", "104312AF", generic_dsd_config },
+diff --git a/sound/soc/codecs/aw88399-lib.c b/sound/soc/codecs/aw88399-lib.c
+--- a/sound/soc/codecs/aw88399-lib.c
++++ b/sound/soc/codecs/aw88399-lib.c
+@@ -23,7 +23,7 @@ const struct regmap_config aw88399_remap_config = {
+ 	.reg_format_endian = REGMAP_ENDIAN_LITTLE,
+ 	.val_format_endian = REGMAP_ENDIAN_BIG,
+ };
+-EXPORT_SYMBOL_GPL(aw88399_remap_config);
++EXPORT_SYMBOL_NS_GPL(aw88399_remap_config, "SND_SOC_AW88399_LIB");
+ 
+ static void aw_dev_pwd(struct aw_device *aw_dev, bool pwd)
+ {
+@@ -165,7 +165,7 @@ int aw_dev_check_syspll(struct aw_device *aw_dev)
+ 
+ 	return 0;
+ }
+-EXPORT_SYMBOL_GPL(aw_dev_check_syspll);
++EXPORT_SYMBOL_NS_GPL(aw_dev_check_syspll, "SND_SOC_AW88399_LIB");
+ 
+ static int aw_dev_check_sysst(struct aw_device *aw_dev)
+ {
+@@ -241,7 +241,7 @@ void aw_dev_dsp_enable(struct aw_device *aw_dev, bool is_enable)
+ 	if (ret)
+ 		dev_dbg(aw_dev->dev, "%s failed\n", __func__);
+ }
+-EXPORT_SYMBOL_GPL(aw_dev_dsp_enable);
++EXPORT_SYMBOL_NS_GPL(aw_dev_dsp_enable, "SND_SOC_AW88399_LIB");
+ 
+ static int aw88399_dev_get_icalk(struct aw88399 *aw88399, int16_t *icalk)
+ {
+@@ -418,7 +418,7 @@ int aw_dev_update_cali_re(struct aw_cali_desc *cali_desc)
+ 
+ 	return ret;
+ }
+-EXPORT_SYMBOL_GPL(aw_dev_update_cali_re);
++EXPORT_SYMBOL_NS_GPL(aw_dev_update_cali_re, "SND_SOC_AW88399_LIB");
+ 
+ static int aw_dev_fw_crc_check(struct aw_device *aw_dev)
+ {
+@@ -572,7 +572,7 @@ int aw_dev_get_dsp_status(struct aw_device *aw_dev)
+ 
+ 	return 0;
+ }
+-EXPORT_SYMBOL_GPL(aw_dev_get_dsp_status);
++EXPORT_SYMBOL_NS_GPL(aw_dev_get_dsp_status, "SND_SOC_AW88399_LIB");
+ 
+ static int aw_dev_dsp_check(struct aw_device *aw_dev)
+ {
+@@ -625,7 +625,7 @@ int aw_dev_set_volume(struct aw_device *aw_dev, unsigned int value)
+ 
+ 	return ret;
+ }
+-EXPORT_SYMBOL_GPL(aw_dev_set_volume);
++EXPORT_SYMBOL_NS_GPL(aw_dev_set_volume, "SND_SOC_AW88399_LIB");
+ 
+ static void aw_dev_fade_in(struct aw_device *aw_dev)
+ {
+@@ -682,7 +682,7 @@ void aw88399_dev_mute(struct aw_device *aw_dev, bool is_mute)
+ 		aw_dev_fade_in(aw_dev);
+ 	}
+ }
+-EXPORT_SYMBOL_GPL(aw88399_dev_mute);
++EXPORT_SYMBOL_NS_GPL(aw88399_dev_mute, "SND_SOC_AW88399_LIB");
+ 
+ static void aw88399_dev_set_dither(struct aw88399 *aw88399, bool dither)
+ {
+@@ -1038,7 +1038,7 @@ int aw88399_dev_get_prof_name(struct aw_device *aw_dev, int index, char **prof_n
+ 
+ 	return 0;
+ }
+-EXPORT_SYMBOL_GPL(aw88399_dev_get_prof_name);
++EXPORT_SYMBOL_NS_GPL(aw88399_dev_get_prof_name, "SND_SOC_AW88399_LIB");
+ 
+ static int aw88399_dev_get_prof_data(struct aw_device *aw_dev, int index,
+ 			struct aw_prof_desc **prof_desc)
+@@ -1163,7 +1163,7 @@ void aw88399_startup_work(struct work_struct *work)
+ 	aw88399_start_pa(aw88399);
+ 	mutex_unlock(&aw88399->lock);
+ }
+-EXPORT_SYMBOL_GPL(aw88399_startup_work);
++EXPORT_SYMBOL_NS_GPL(aw88399_startup_work, "SND_SOC_AW88399_LIB");
+ 
+ void aw88399_start(struct aw88399 *aw88399, bool sync_start)
+ {
+@@ -1191,7 +1191,7 @@ void aw88399_start(struct aw88399 *aw88399, bool sync_start)
+ 			&aw88399->start_work,
+ 			AW88399_START_WORK_DELAY_MS);
+ }
+-EXPORT_SYMBOL_GPL(aw88399_start);
++EXPORT_SYMBOL_NS_GPL(aw88399_start, "SND_SOC_AW88399_LIB");
+ 
+ static int aw_dev_check_sysint(struct aw_device *aw_dev)
+ {
+@@ -1244,7 +1244,7 @@ int aw88399_stop(struct aw_device *aw_dev)
+ 
+ 	return 0;
+ }
+-EXPORT_SYMBOL_GPL(aw88399_stop);
++EXPORT_SYMBOL_NS_GPL(aw88399_stop, "SND_SOC_AW88399_LIB");
+ 
+ static int aw88399_dev_init(struct aw88399 *aw88399, struct aw_container *aw_cfg)
+ {
+@@ -1323,7 +1323,7 @@ int aw88399_request_firmware_file(struct aw88399 *aw88399, const char *fw_name)
+ 
+ 	return ret;
+ }
+-EXPORT_SYMBOL_GPL(aw88399_request_firmware_file);
++EXPORT_SYMBOL_NS_GPL(aw88399_request_firmware_file, "SND_SOC_AW88399_LIB");
+ 
+ void aw88399_hw_reset(struct aw88399 *aw88399)
+ {
+@@ -1336,7 +1336,7 @@ void aw88399_hw_reset(struct aw88399 *aw88399)
+ 		usleep_range(AW88399_1000_US, AW88399_1000_US + 10);
+ 	}
+ }
+-EXPORT_SYMBOL_GPL(aw88399_hw_reset);
++EXPORT_SYMBOL_NS_GPL(aw88399_hw_reset, "SND_SOC_AW88399_LIB");
+ 
+ static void aw88399_parse_channel_dt(struct aw_device *aw_dev)
+ {
+@@ -1401,13 +1401,13 @@ int aw88399_init(struct aw88399 *aw88399, struct i2c_client *i2c, struct regmap
+ 
+ 	return 0;
+ }
+-EXPORT_SYMBOL_GPL(aw88399_init);
++EXPORT_SYMBOL_NS_GPL(aw88399_init, "SND_SOC_AW88399_LIB");
+ 
+ void aw88399_dev_set_channel(struct aw88399 *aw88399, int channel)
+ {
+ 	aw88399->aw_pa->channel = channel;
+ }
+-EXPORT_SYMBOL_GPL(aw88399_dev_set_channel);
++EXPORT_SYMBOL_NS_GPL(aw88399_dev_set_channel, "SND_SOC_AW88399_LIB");
+ 
+ MODULE_DESCRIPTION("AW88399 common device library");
+ MODULE_LICENSE("GPL");
+diff --git a/sound/soc/codecs/aw88399.c b/sound/soc/codecs/aw88399.c
+--- a/sound/soc/codecs/aw88399.c
++++ b/sound/soc/codecs/aw88399.c
+@@ -818,4 +818,5 @@ static struct i2c_driver aw88399_i2c_driver = {
+ module_i2c_driver(aw88399_i2c_driver);
+ 
+ MODULE_DESCRIPTION("ASoC AW88399 Smart PA Driver");
++MODULE_IMPORT_NS("SND_SOC_AW88399_LIB");
+ MODULE_LICENSE("GPL v2");
+diff --git a/sound/soc/codecs/cs35l41-lib.c b/sound/soc/codecs/cs35l41-lib.c
+--- a/sound/soc/codecs/cs35l41-lib.c
++++ b/sound/soc/codecs/cs35l41-lib.c
+@@ -17,6 +17,8 @@
+ #include <sound/cs35l41.h>
+ 
+ #define CS35L41_FIRMWARE_OLD_VERSION 0x001C00 /* v0.28.0 */
++#define CS35L41_GLOBAL_BOOT_DONE_TIMEOUT_US 100000
++#define CS35L41_GLOBAL_BOOT_DONE_SLEEP_US 2000
+ 
+ static const struct reg_default cs35l41_reg[] = {
+ 	{ CS35L41_PWR_CTRL1,			0x00000000 },
+@@ -1586,6 +1588,71 @@ int cs35l41_exit_hibernate(struct device *dev, struct regmap *regmap)
+ }
+ EXPORT_SYMBOL_GPL(cs35l41_exit_hibernate);
+ 
++int cs35l41_wait_boot_done(struct device *dev, struct regmap *regmap)
++{
++	ktime_t timeout;
++	unsigned int val = 0;
++	int ret = 0;
++
++	/*
++	 * The chip could NAK a read request while it is booting so ignore
++	 * errors from regmap_read.
++	 */
++	timeout = ktime_add_us(ktime_get(), CS35L41_GLOBAL_BOOT_DONE_TIMEOUT_US);
++	regmap_read(regmap, CS35L41_IRQ1_STATUS4, &val);
++	while (!(val & CS35L41_OTP_BOOT_DONE) && !ktime_after(ktime_get(), timeout)) {
++		usleep_range(CS35L41_GLOBAL_BOOT_DONE_SLEEP_US / 2,
++			     CS35L41_GLOBAL_BOOT_DONE_SLEEP_US);
++		regmap_read(regmap, CS35L41_IRQ1_STATUS4, &val);
++	}
++
++	if (!(val & CS35L41_OTP_BOOT_DONE)) {
++		dev_err(dev, "Timeout waiting for OTP_BOOT_DONE\n");
++		return -ETIMEDOUT;
++	}
++
++	ret = regmap_read(regmap, CS35L41_IRQ1_STATUS3, &val);
++	if (ret || (val & CS35L41_OTP_BOOT_ERR)) {
++		dev_err(dev, "OTP Boot status %x error\n",
++			val & CS35L41_OTP_BOOT_ERR);
++		if (!ret)
++			ret = -EIO;
++		return ret;
++	}
++	return 0;
++}
++EXPORT_SYMBOL_GPL(cs35l41_wait_boot_done);
++
++int cs35l41_reset_and_boot(struct device *dev, struct regmap *regmap)
++{
++	int ret;
++
++	ret = regmap_write(regmap, CS35L41_SFT_RESET, CS35L41_SOFTWARE_RESET);
++	if (ret) {
++		dev_warn(dev, "Failed to write software reset: %d\n", ret);
++
++		/*
++		 * If the write failed, it is likely because the chip is still booting after a
++		 * reset. Wait for boot, then retry the software reset. If the initial write failed
++		 * for another reason, then either waiting for boot, or the second write will fail,
++		 * So we can return the error then.
++		 */
++		ret = cs35l41_wait_boot_done(dev, regmap);
++		if (ret)
++			return ret;
++
++		ret = regmap_write(regmap, CS35L41_SFT_RESET, CS35L41_SOFTWARE_RESET);
++		if (ret) {
++			dev_err(dev, "Failed to write software reset on retry: %d\n", ret);
++			return ret;
++		}
++	}
++	usleep_range(2000, 2100);
++
++	return cs35l41_wait_boot_done(dev, regmap);
++}
++EXPORT_SYMBOL_GPL(cs35l41_reset_and_boot);
++
+ MODULE_DESCRIPTION("CS35L41 library");
+ MODULE_AUTHOR("David Rhodes, Cirrus Logic Inc, <david.rhodes@cirrus.com>");
+ MODULE_AUTHOR("Lucas Tanure, Cirrus Logic Inc, <tanureal@opensource.cirrus.com>");
+diff --git a/sound/soc/codecs/cs35l41.c b/sound/soc/codecs/cs35l41.c
+--- a/sound/soc/codecs/cs35l41.c
++++ b/sound/soc/codecs/cs35l41.c
+@@ -1211,7 +1211,7 @@ err:
+ 
+ int cs35l41_probe(struct cs35l41_private *cs35l41, const struct cs35l41_hw_cfg *hw_cfg)
+ {
+-	u32 regid, reg_revid, i, mtl_revid, int_status, chipid_match;
++	u32 regid, reg_revid, i, mtl_revid, chipid_match;
+ 	int irq_pol = 0;
+ 	int ret;
+ 
+@@ -1260,21 +1260,9 @@ int cs35l41_probe(struct cs35l41_private *cs35l41, const struct cs35l41_hw_cfg *
+ 
+ 	usleep_range(2000, 2100);
+ 
+-	ret = regmap_read_poll_timeout(cs35l41->regmap, CS35L41_IRQ1_STATUS4,
+-				       int_status, int_status & CS35L41_OTP_BOOT_DONE,
+-				       1000, 100000);
+-	if (ret) {
+-		dev_err_probe(cs35l41->dev, ret,
+-			      "Failed waiting for OTP_BOOT_DONE\n");
+-		goto err;
+-	}
+-
+-	regmap_read(cs35l41->regmap, CS35L41_IRQ1_STATUS3, &int_status);
+-	if (int_status & CS35L41_OTP_BOOT_ERR) {
+-		dev_err(cs35l41->dev, "OTP Boot error\n");
+-		ret = -EINVAL;
++	ret = cs35l41_reset_and_boot(cs35l41->dev, cs35l41->regmap);
++	if (ret)
+ 		goto err;
+-	}
+ 
+ 	ret = regmap_read(cs35l41->regmap, CS35L41_DEVID, &regid);
+ 	if (ret < 0) {
+diff --git a/sound/usb/midi.c b/sound/usb/midi.c
+--- a/sound/usb/midi.c
++++ b/sound/usb/midi.c
+@@ -194,10 +194,11 @@ static int snd_usbmidi_urb_error(const struct urb *urb)
+ 	case -ESHUTDOWN:
+ 	case -ENODEV:
+ 		return -ENODEV;
+-	/* errors that might occur during unplugging */
++	/* errors that might occur during unplugging or switching off */
+ 	case -EPROTO:
+ 	case -ETIME:
+ 	case -EILSEQ:
++	case -EPIPE:
+ 		return -EIO;
+ 	default:
+ 		dev_err(&urb->dev->dev, "urb status %d\n", urb->status);
+diff --git a/sound/usb/quirks-table.h b/sound/usb/quirks-table.h
+--- a/sound/usb/quirks-table.h
++++ b/sound/usb/quirks-table.h
+@@ -404,6 +404,20 @@ YAMAHA_DEVICE(0x105d, NULL),
+ 		}
+ 	}
+ },
++{
++	USB_DEVICE(0x0499, 0x1516),
++	QUIRK_DRIVER_INFO {
++		/* .vendor_name = "Yamaha", */
++		/* .product_name = "ZG02", */
++		QUIRK_DATA_COMPOSITE {
++			{ QUIRK_DATA_STANDARD_AUDIO(1) },
++			{ QUIRK_DATA_STANDARD_AUDIO(2) },
++			{ QUIRK_DATA_MIDI_YAMAHA(3) },
++			{ QUIRK_DATA_IGNORE(4) },
++			QUIRK_COMPOSITE_END
++		}
++	}
++},
+ {
+ 	USB_DEVICE(0x0499, 0x1718),
+ 	QUIRK_DRIVER_INFO {
+@@ -4437,6 +4451,27 @@ QUIRK_RME_DIGIFACE(0x3fa0),
+ 	}
+ },
+ 
++/*
++ * CVT Touch Device (1ff7:0f33) is a USB composite device with HID + UAC
++ * audio interfaces. The device iProduct is "Touch Device" but Windows
++ * displays the audio function as "MAXHUB Speaker" (from iTerminal).
++ * Override the card shortname to match the Windows display name, while
++ * keeping normal stream/mixer creation (ifnum = QUIRK_NO_INTERFACE).
++ */
++{
++	.match_flags = USB_DEVICE_ID_MATCH_DEVICE |
++		       USB_DEVICE_ID_MATCH_INT_CLASS |
++		       USB_DEVICE_ID_MATCH_INT_SUBCLASS,
++	.idVendor = 0x1ff7,
++	.idProduct = 0x0f33,
++	.bInterfaceClass = USB_CLASS_AUDIO,
++	.bInterfaceSubClass = USB_SUBCLASS_AUDIOCONTROL,
++	.driver_info = (unsigned long) &(const struct snd_usb_audio_quirk) {
++		.product_name = "MAXHUB Speaker",
++		.ifnum = QUIRK_NO_INTERFACE,
++	}
++},
++
+ #undef QUIRK_AF16RIG_CLOCK
+ #undef QUIRK_AF16RIG
+ 
+diff --git a/sound/usb/quirks.c b/sound/usb/quirks.c
+--- a/sound/usb/quirks.c
++++ b/sound/usb/quirks.c
+@@ -2556,6 +2556,8 @@ static const struct usb_audio_quirk_flags_table quirk_flags_table[] = {
+ 		   QUIRK_FLAG_GENERIC_IMPLICIT_FB),
+ 	DEVICE_FLG(0x0499, 0x1509, /* Steinberg UR22 */
+ 		   QUIRK_FLAG_GENERIC_IMPLICIT_FB),
++	DEVICE_FLG(0x0499, 0x1516, /* Yamaha ZG02 */
++		   QUIRK_FLAG_GENERIC_IMPLICIT_FB),
+ 	DEVICE_FLG(0x0499, 0x1764, /* Yamaha MODX M, 5 stereo, MIDI 2.0 */
+ 		   QUIRK_FLAG_ALWAYS_SET_RATE),
+ 	DEVICE_FLG(0x0499, 0x1773, /* Yamaha MODX M, 5 stereo, MIDI 1.0 */
+@@ -2813,6 +2815,8 @@ static const struct usb_audio_quirk_flags_table quirk_flags_table[] = {
+ 		   QUIRK_FLAG_GENERIC_IMPLICIT_FB),
+ 	DEVICE_FLG(0x2b73, 0x0047, /* AlphaTheta EUPHONIA */
+ 		   QUIRK_FLAG_PLAYBACK_FIRST | QUIRK_FLAG_GENERIC_IMPLICIT_FB),
++	DEVICE_FLG(0x2bdf, 0x0280, /* HIK 1080P Camera */
++		   QUIRK_FLAG_CTL_MSG_DELAY_1M),
+ 	DEVICE_FLG(0x2d95, 0x8011, /* VIVO USB-C HEADSET */
+ 		   QUIRK_FLAG_CTL_MSG_DELAY_1M),
+ 	DEVICE_FLG(0x2d95, 0x8021, /* VIVO USB-C-XE710 HEADSET */
+diff --git a/sound/usb/usx2y/usb_stream.c b/sound/usb/usx2y/usb_stream.c
+--- a/sound/usb/usx2y/usb_stream.c
++++ b/sound/usb/usx2y/usb_stream.c
+@@ -692,10 +692,7 @@ dotry:
+ 		struct urb *outurb = sk->outurb[u];
+ 
+ 		playback_prep_freqn(sk, outurb);
+-		inurb->number_of_packets = outurb->number_of_packets;
+-		inurb->transfer_buffer_length =
+-			inurb->number_of_packets *
+-			inurb->iso_frame_desc[0].length;
++		prepare_inurb(outurb->number_of_packets, inurb);
+ 
+ 		if (u == 0) {
+ 			int now;
