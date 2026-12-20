@@ -1,0 +1,430 @@
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -341,6 +341,15 @@ void sched_core_dequeue(struct rq *rq, struct task_struct *p, int flags)
+ 		RB_CLEAR_NODE(&p->core_node);
+ 	}
+ 
++	/*
++	 * @p left this rq, so it can no longer be the pick a sibling made.
++	 * This also avoids forced idle accounting charging it once it is gone.
++	 */
++	if (rq->core_pick == p) {
++		rq->core_pick = NULL;
++		rq->core_dl_server = NULL;
++	}
++
+ 	/*
+ 	 * Migrating the last task off the cpu, with the cpu in forced idle
+ 	 * state. Reschedule to create an accounting edge for forced idle,
+@@ -351,6 +360,15 @@ void sched_core_dequeue(struct rq *rq, struct task_struct *p, int flags)
+ 		resched_curr(rq);
+ }
+ 
++/*
++ * An idle CPU with an empty runqueue must still call pick_next_task() while
++ * the core is forced idle. Only that pick ends or re-examines the forced idle.
++ */
++static inline bool sched_core_idle_needs_pick(struct rq *rq)
++{
++	return sched_core_enabled(rq) && rq->core->core_forceidle_count;
++}
++
+ static int sched_task_is_throttled(struct task_struct *p, int cpu)
+ {
+ 	if (p->sched_class->task_is_throttled)
+@@ -554,6 +572,7 @@ void sched_core_put(void)
+ static inline void sched_core_enqueue(struct rq *rq, struct task_struct *p) { }
+ static inline void
+ sched_core_dequeue(struct rq *rq, struct task_struct *p, int flags) { }
++static inline bool sched_core_idle_needs_pick(struct rq *rq) { return false; }
+ 
+ #endif /* !CONFIG_SCHED_CORE */
+ 
+@@ -6435,10 +6454,15 @@ restart:
+ 				p = sched_core_find(rq_i, cookie);
+ 			if (!p)
+ 				p = idle_sched_class.pick_task(rq_i, rf);
++
++			/*
++			 * Neither a core tree pick nor idle comes through a
++			 * DL server; drop the one the replaced pick left.
++			 */
++			rq_i->core_dl_server = rq_i->dl_server = NULL;
+ 		}
+ 
+ 		rq_i->core_pick = p;
+-		rq_i->core_dl_server = NULL;
+ 
+ 		if (p == rq_i->idle) {
+ 			if (rq_i->nr_running) {
+@@ -7219,8 +7243,13 @@ static void __sched notrace __schedule(int sched_mode)
+ 	 */
+ 	prev_state = READ_ONCE(prev->__state);
+ 	if (sched_mode == SM_IDLE) {
+-		/* SCX must consult the BPF scheduler to tell if rq is empty */
+-		if (!rq->nr_running && !scx_enabled()) {
++		/*
++		 * SCX must consult the BPF scheduler to tell if rq is empty,
++		 * and core scheduling may need pick_next_task() to end forced
++		 * idle.
++		 */
++		if (!rq->nr_running && !scx_enabled() &&
++		    !sched_core_idle_needs_pick(rq)) {
+ 			next = prev;
+ 			rq->next_class = &idle_sched_class;
+ 			goto picked;
+@@ -9890,6 +9919,8 @@ static int cpu_uclamp_max_show(struct seq_file *sf, void *v)
+ }
+ #endif /* CONFIG_UCLAMP_TASK_GROUP */
+ 
++DEFINE_MUTEX(cpu_weight_mutex);
++
+ #ifdef CONFIG_GROUP_SCHED_WEIGHT
+ static unsigned long tg_weight(struct task_group *tg)
+ {
+@@ -9907,7 +9938,10 @@ static int cpu_shares_write_u64(struct cgroup_subsys_state *css,
+ 
+ 	if (shareval > scale_load_down(ULONG_MAX))
+ 		shareval = MAX_SHARES;
+-	ret = sched_group_set_shares(css_tg(css), scale_load(shareval));
++
++	guard(mutex)(&cpu_weight_mutex);
++
++	ret = sched_group_set_shares_locked(css_tg(css), scale_load(shareval));
+ 	if (!ret)
+ 		scx_group_set_weight(css_tg(css),
+ 				     sched_weight_to_cgroup(shareval));
+@@ -9922,8 +9956,6 @@ static u64 cpu_shares_read_u64(struct cgroup_subsys_state *css,
+ #endif /* CONFIG_GROUP_SCHED_WEIGHT */
+ 
+ #ifdef CONFIG_CFS_BANDWIDTH
+-static DEFINE_MUTEX(cfs_constraints_mutex);
+-
+ static int __cfs_schedulable(struct task_group *tg, u64 period, u64 runtime);
+ 
+ static int tg_set_cfs_bandwidth(struct task_group *tg,
+@@ -9942,13 +9974,6 @@ static int tg_set_cfs_bandwidth(struct task_group *tg,
+ 
+ 	burst = (u64)burst_us * NSEC_PER_USEC;
+ 
+-	/*
+-	 * Prevent race between setting of cfs_rq->runtime_enabled and
+-	 * unthrottle_offline_cfs_rqs().
+-	 */
+-	guard(cpus_read_lock)();
+-	guard(mutex)(&cfs_constraints_mutex);
+-
+ 	ret = __cfs_schedulable(tg, period, quota);
+ 	if (ret)
+ 		return ret;
+@@ -10200,6 +10225,8 @@ static u64 cpu_period_read_u64(struct cgroup_subsys_state *css,
+ 	return period_us;
+ }
+ 
++static DEFINE_MUTEX(cpu_max_mutex);
++
+ static int tg_set_bandwidth(struct task_group *tg,
+ 			    u64 period_us, u64 quota_us, u64 burst_us)
+ {
+@@ -10242,6 +10269,13 @@ static int tg_set_bandwidth(struct task_group *tg,
+ 					burst_us + quota_us > max_bw_runtime_us))
+ 		return -EINVAL;
+ 
++	/*
++	 * Prevent race between setting of cfs_rq->runtime_enabled and
++	 * unthrottle_offline_cfs_rqs().
++	 */
++	guard(cpus_read_lock)();
++	guard(mutex)(&cpu_max_mutex);
++
+ #ifdef CONFIG_CFS_BANDWIDTH
+ 	ret = tg_set_cfs_bandwidth(tg, period_us, quota_us, burst_us);
+ #endif /* CONFIG_CFS_BANDWIDTH */
+@@ -10340,6 +10374,8 @@ static int cpu_idle_write_s64(struct cgroup_subsys_state *css,
+ {
+ 	int ret;
+ 
++	guard(mutex)(&cpu_weight_mutex);
++
+ 	ret = sched_group_set_idle(css_tg(css), idle);
+ 	if (!ret)
+ 		scx_group_set_idle(css_tg(css), idle);
+@@ -10516,7 +10552,9 @@ static int cpu_weight_write_u64(struct cgroup_subsys_state *css,
+ 
+ 	weight = sched_weight_from_cgroup(cgrp_weight);
+ 
+-	ret = sched_group_set_shares(css_tg(css), scale_load(weight));
++	guard(mutex)(&cpu_weight_mutex);
++
++	ret = sched_group_set_shares_locked(css_tg(css), scale_load(weight));
+ 	if (!ret)
+ 		scx_group_set_weight(css_tg(css), cgrp_weight);
+ 	return ret;
+@@ -10553,7 +10591,9 @@ static int cpu_weight_nice_write_s64(struct cgroup_subsys_state *css,
+ 	idx = array_index_nospec(idx, 40);
+ 	weight = sched_prio_to_weight[idx];
+ 
+-	ret = sched_group_set_shares(css_tg(css), scale_load(weight));
++	guard(mutex)(&cpu_weight_mutex);
++
++	ret = sched_group_set_shares_locked(css_tg(css), scale_load(weight));
+ 	if (!ret)
+ 		scx_group_set_weight(css_tg(css),
+ 				     sched_weight_to_cgroup(weight));
+diff --git a/kernel/sched/deadline.c b/kernel/sched/deadline.c
+--- a/kernel/sched/deadline.c
++++ b/kernel/sched/deadline.c
+@@ -1097,7 +1097,7 @@ static int start_dl_timer(struct sched_dl_entity *dl_se)
+ 	 * chosen as the deadline is too small, don't even try to
+ 	 * start the timer in the past!
+ 	 */
+-	if (ktime_us_delta(act, now) < 0)
++	if (ktime_before(act, now))
+ 		return 0;
+ 
+ 	/*
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -15944,13 +15944,11 @@ void init_tg_cfs_entry(struct task_group *tg, struct cfs_rq *cfs_rq,
+ 	se->parent = parent;
+ }
+ 
+-static DEFINE_MUTEX(shares_mutex);
+-
+ static int __sched_group_set_shares(struct task_group *tg, unsigned long shares)
+ {
+ 	int i;
+ 
+-	lockdep_assert_held(&shares_mutex);
++	lockdep_assert_held(&cpu_weight_mutex);
+ 
+ 	/*
+ 	 * We can't change the weight of the root cgroup.
+@@ -15982,16 +15980,16 @@ static int __sched_group_set_shares(struct task_group *tg, unsigned long shares)
+ 	return 0;
+ }
+ 
+-int sched_group_set_shares(struct task_group *tg, unsigned long shares)
++int sched_group_set_shares_locked(struct task_group *tg, unsigned long shares)
+ {
+ 	int ret;
+ 
+-	mutex_lock(&shares_mutex);
++	lockdep_assert_held(&cpu_weight_mutex);
++
+ 	if (tg_is_idle(tg))
+ 		ret = -EINVAL;
+ 	else
+ 		ret = __sched_group_set_shares(tg, shares);
+-	mutex_unlock(&shares_mutex);
+ 
+ 	return ret;
+ }
+@@ -16033,17 +16031,24 @@ static int tg_set_idle_up(struct task_group *tg, void *data)
+ 	return 0;
+ }
+ 
++int sched_group_set_shares(struct task_group *tg, unsigned long shares)
++{
++	guard(mutex)(&cpu_weight_mutex);
++	return sched_group_set_shares_locked(tg, shares);
++}
++
+ int sched_group_set_idle(struct task_group *tg, long idle)
+ {
+ 	int i;
+ 
++	lockdep_assert_held(&cpu_weight_mutex);
++
+ 	if (tg == &root_task_group)
+ 		return -EINVAL;
+ 
+ 	if (idle < 0 || idle > 1)
+ 		return -EINVAL;
+ 
+-	guard(mutex)(&shares_mutex);
+ 	if (tg->idle == idle)
+ 		return 0;
+ 
+diff --git a/kernel/sched/idle.c b/kernel/sched/idle.c
+--- a/kernel/sched/idle.c
++++ b/kernel/sched/idle.c
+@@ -573,6 +573,13 @@ static void update_curr_idle(struct rq *rq)
+ 
+ 	se->exec_start = now;
+ 
++	/*
++	 * Forced idle was not time available to any class on this rq, so
++	 * don't let the deferred servers consume their runtime on it.
++	 */
++	if (forced_idle_rq(rq))
++		return;
++
+ 	dl_server_update_idle(&rq->fair_server, delta_exec);
+ #ifdef CONFIG_SCHED_CLASS_EXT
+ 	dl_server_update_idle(&rq->ext_server, delta_exec);
+diff --git a/kernel/sched/psi.c b/kernel/sched/psi.c
+--- a/kernel/sched/psi.c
++++ b/kernel/sched/psi.c
+@@ -626,8 +626,6 @@ static void init_rtpoll_triggers(struct psi_group *group, u64 now)
+ static void psi_schedule_rtpoll_work(struct psi_group *group, unsigned long delay,
+ 				   bool force)
+ {
+-	struct task_struct *task;
+-
+ 	/*
+ 	 * atomic_xchg should be called even when !force to provide a
+ 	 * full memory barrier (see the comment inside psi_rtpoll_work).
+@@ -635,19 +633,16 @@ static void psi_schedule_rtpoll_work(struct psi_group *group, unsigned long dela
+ 	if (atomic_xchg(&group->rtpoll_scheduled, 1) && !force)
+ 		return;
+ 
+-	rcu_read_lock();
+-
+-	task = rcu_dereference(group->rtpoll_task);
+ 	/*
+-	 * kworker might be NULL in case psi_trigger_destroy races with
+-	 * psi_task_change (hotpath) which can't use locks
++	 * Only test whether a worker is installed; do not dereference the task.
++	 * A racing trigger destruction may leave the timer armed.
++	 * psi_cgroup_free() shuts it down before freeing the group.
++	 * The system PSI group is static.
+ 	 */
+-	if (likely(task))
++	if (likely(rcu_access_pointer(group->rtpoll_task)))
+ 		mod_timer(&group->rtpoll_timer, jiffies + delay);
+ 	else
+ 		atomic_set(&group->rtpoll_scheduled, 0);
+-
+-	rcu_read_unlock();
+ }
+ 
+ static void psi_rtpoll_work(struct psi_group *group)
+@@ -1488,22 +1483,12 @@ void psi_trigger_destroy(struct psi_trigger *t)
+ 		mutex_unlock(&group->rtpoll_trigger_lock);
+ 	}
+ 
+-	/*
+-	 * Wait for psi_schedule_rtpoll_work RCU to complete its read-side
+-	 * critical section before destroying the trigger and optionally the
+-	 * rtpoll_task.
+-	 */
+-	synchronize_rcu();
+ 	/*
+ 	 * Stop kthread 'psimon' after releasing rtpoll_trigger_lock to prevent
+ 	 * a deadlock while waiting for psi_rtpoll_work to acquire
+ 	 * rtpoll_trigger_lock
+ 	 */
+ 	if (task_to_destroy) {
+-		/*
+-		 * After the RCU grace period has expired, the worker
+-		 * can no longer be found through group->rtpoll_task.
+-		 */
+ 		kthread_stop(task_to_destroy);
+ 		atomic_set(&group->rtpoll_scheduled, 0);
+ 	}
+diff --git a/kernel/sched/sched.h b/kernel/sched/sched.h
+--- a/kernel/sched/sched.h
++++ b/kernel/sched/sched.h
+@@ -599,7 +599,10 @@ extern void sched_release_group(struct task_group *tg);
+ extern void sched_move_task(struct task_struct *tsk, bool for_autogroup);
+ 
+ #ifdef CONFIG_FAIR_GROUP_SCHED
++extern struct mutex cpu_weight_mutex;
++
+ extern int sched_group_set_shares(struct task_group *tg, unsigned long shares);
++extern int sched_group_set_shares_locked(struct task_group *tg, unsigned long shares);
+ 
+ extern int sched_group_set_idle(struct task_group *tg, long idle);
+ 
+@@ -607,6 +610,10 @@ extern void set_task_rq_fair(struct sched_entity *se,
+ 			     struct cfs_rq *prev, struct cfs_rq *next);
+ #else /* !CONFIG_FAIR_GROUP_SCHED: */
+ static inline int sched_group_set_shares(struct task_group *tg, unsigned long shares) { return 0; }
++static inline int sched_group_set_shares_locked(struct task_group *tg, unsigned long shares)
++{
++	return 0;
++}
+ static inline int sched_group_set_idle(struct task_group *tg, long idle) { return 0; }
+ #endif /* !CONFIG_FAIR_GROUP_SCHED */
+ 
+@@ -1495,6 +1502,16 @@ static __always_inline bool sched_core_disabled(void)
+ 	return !static_branch_unlikely(&__sched_core_enabled);
+ }
+ 
++/*
++ * True while core scheduling keeps @rq idle because a SMT sibling runs a task
++ * with an incompatible cookie, even though @rq has runnable tasks of its own.
++ */
++static inline bool forced_idle_rq(struct rq *rq)
++{
++	return sched_core_enabled(rq) && rq->core->core_forceidle_count &&
++	       rq->nr_running;
++}
++
+ /*
+  * Be careful with this function; not for general use. The return value isn't
+  * stable unless you actually hold a relevant rq->__lock.
+@@ -1629,6 +1646,11 @@ static inline bool sched_core_disabled(void)
+ 	return true;
+ }
+ 
++static inline bool forced_idle_rq(struct rq *rq)
++{
++	return false;
++}
++
+ static __always_inline raw_spinlock_t *rq_lockp(struct rq *rq)
+ {
+ 	return &rq->__lock;
+diff --git a/kernel/sched/wait.c b/kernel/sched/wait.c
+--- a/kernel/sched/wait.c
++++ b/kernel/sched/wait.c
+@@ -54,14 +54,13 @@ int add_wait_queue_priority_exclusive(struct wait_queue_head *wq_head,
+ {
+ 	struct list_head *head = &wq_head->head;
+ 
+-	wq_entry->flags |= WQ_FLAG_EXCLUSIVE | WQ_FLAG_PRIORITY;
+-
+ 	guard(spinlock_irqsave)(&wq_head->lock);
+ 
+ 	if (!list_empty(head) &&
+ 	    (list_first_entry(head, typeof(*wq_entry), entry)->flags & WQ_FLAG_PRIORITY))
+ 		return -EBUSY;
+ 
++	wq_entry->flags |= WQ_FLAG_EXCLUSIVE | WQ_FLAG_PRIORITY;
+ 	list_add(&wq_entry->entry, head);
+ 	return 0;
+ }
+diff --git a/kernel/smpboot.c b/kernel/smpboot.c
+--- a/kernel/smpboot.c
++++ b/kernel/smpboot.c
+@@ -103,6 +103,7 @@ static int smpboot_thread_fn(void *data)
+ {
+ 	struct smpboot_thread_data *td = data;
+ 	struct smp_hotplug_thread *ht = td->ht;
++	bool should_run;
+ 
+ 	while (1) {
+ 		set_current_state(TASK_INTERRUPTIBLE);
+@@ -117,7 +118,8 @@ static int smpboot_thread_fn(void *data)
+ 			return 0;
+ 		}
+ 
+-		if (kthread_should_park()) {
++		should_run = td->status == HP_THREAD_ACTIVE && ht->thread_should_run(td->cpu);
++		if (kthread_should_park() && !should_run) {
+ 			__set_current_state(TASK_RUNNING);
+ 			preempt_enable();
+ 			if (ht->park && td->status == HP_THREAD_ACTIVE) {
+@@ -151,7 +153,7 @@ static int smpboot_thread_fn(void *data)
+ 			continue;
+ 		}
+ 
+-		if (!ht->thread_should_run(td->cpu)) {
++		if (!should_run) {
+ 			preempt_enable_no_resched();
+ 			schedule();
+ 		} else {
