@@ -129,11 +129,25 @@ Builder containers run under Docker's default seccomp, AppArmor, and masked
 and mounting a fresh `procfs` inside a nested PID namespace.
 `package_needs_userns` in `helpers/package-metadata.sh` maintains a
 `master`-owned allowlist (currently `aurora-flatpak-gl`, whose build runs
-`flatpak-builder` / `bwrap`) so `bin/build` passes
-`--security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined`
-on Docker (or `--security-opt seccomp=unconfined --security-opt unmask=ALL --security-opt label=disable`,
-plus `--security-opt apparmor=unconfined` when host AppArmor is enabled, on
-Podman) only to that package's build container while keeping planning and all
-other packages confined. Because PR CI runs `bin/build` and `helpers/` from
-`master`, an untrusted PR cannot opt itself into relaxed confinement via
-`pkgbuilds/`.
+`flatpak-builder` / `bwrap`) so `bin/build` grants nested namespace access only
+to that package's build container while keeping planning and all other packages
+confined:
+
+- On AppArmor hosts (including Ubuntu 24.04 CI runners where
+  `kernel.apparmor_restrict_unprivileged_userns=1` blocks `uid_map` even for
+  `unconfined` processes), `prepare_userns_security_args` loads
+  `helpers/apparmor-userns` (`omarchy-builder-userns`) and passes
+  `--security-opt apparmor=omarchy-builder-userns`. That profile grants
+  `userns,`, `mount,`, `remount,`, `umount,`, and `pivot_root,` without
+  changing host-wide sysctls while continuing to deny writes to `/proc/sys/**`,
+  `/sys/**`, and sensitive `/proc` controls despite `systempaths=unconfined`.
+- On rootless Podman (`--userns=keep-id`) or user-namespace-remapped Docker,
+  host `/proc/sys` is already isolated by the outer user namespace, so
+  `bin/build` passes `seccomp=unconfined` and `unmask=ALL` /
+  `systempaths=unconfined` (plus `omarchy-builder-userns` if AppArmor is active).
+- On rootful Docker without AppArmor or user-namespace remapping, `bin/build`
+  refuses to pass `systempaths=unconfined` by default unless
+  `OMARCHY_ALLOW_UNCONFINED_USERNS=1` is set for a trusted local build.
+
+Because PR CI runs `bin/build` and `helpers/` from `master`, an untrusted PR
+cannot opt itself into relaxed confinement via `pkgbuilds/`.

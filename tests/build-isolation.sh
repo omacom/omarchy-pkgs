@@ -221,8 +221,9 @@ EOF
 
   # Allowlisted packages (aurora-flatpak-gl, which invokes bubblewrap via
   # flatpak-builder) can create unprivileged user+mount+pid namespaces, mount
-  # procfs and a private tmpfs inside them, while an ordinary package built in
-  # the same bin/build invocation under Docker remains confined.
+  # procfs and a private tmpfs inside them, while host /proc/sys stays
+  # write-protected even via sudo, and an ordinary package built in the same
+  # bin/build invocation under Docker remains confined.
   fixture "$ws" aurora-flatpak-gl ''
   cat >> "$ws/pkgbuilds/aurora-flatpak-gl/PKGBUILD" <<'EOF'
 check() {
@@ -235,6 +236,17 @@ check() {
     umount "$d"
   '
   printf 'PROBE_OK: aurora-flatpak-gl userns+mount+proc\n'
+
+  local sysctl_err=""
+  if sysctl_err=$(sudo sh -c 'v=$(cat /proc/sys/kernel/panic); printf "%s\n" "$v" > /proc/sys/kernel/panic' 2>&1); then
+    echo "allowlisted container unexpectedly wrote /proc/sys/kernel/panic" >&2
+    return 1
+  fi
+  if [[ "$sysctl_err" != *"Permission denied"* && "$sysctl_err" != *"Read-only file system"* ]]; then
+    echo "unexpected /proc/sys write failure: $sysctl_err" >&2
+    return 1
+  fi
+  printf 'PROBE_OK: aurora-flatpak-gl proc-sys protected\n'
 }
 EOF
   if [[ "$CONTAINER_ENGINE" == "docker" ]]; then
@@ -261,8 +273,9 @@ EOF
     compgen -G "$ws/build-output/edge/$TEST_ARCH/aurora-flatpak-gl-1-1-*.pkg.tar.zst" >/dev/null
     compgen -G "$ws/build-output/edge/$TEST_ARCH/no-userns-1-1-*.pkg.tar.zst" >/dev/null
     grep -qx 'PROBE_OK: aurora-flatpak-gl userns+mount+proc' "$ws/userns.log"
+    grep -qx 'PROBE_OK: aurora-flatpak-gl proc-sys protected' "$ws/userns.log"
     grep -qx 'PROBE_OK: no-userns denied' "$ws/userns.log"
-    printf 'PASS: allowlisted aurora-flatpak-gl gets userns+mount+proc while same-run ordinary Docker builds stay confined\n'
+    printf 'PASS: allowlisted aurora-flatpak-gl gets userns+mount+proc with /proc/sys protected while same-run ordinary Docker builds stay confined\n'
   else
     run_build "$ws" aurora-flatpak-gl > "$ws/userns.log" 2>&1 || {
       cat "$ws/userns.log"
@@ -270,7 +283,8 @@ EOF
     }
     compgen -G "$ws/build-output/edge/$TEST_ARCH/aurora-flatpak-gl-1-1-*.pkg.tar.zst" >/dev/null
     grep -qx 'PROBE_OK: aurora-flatpak-gl userns+mount+proc' "$ws/userns.log"
-    printf 'PASS: allowlisted aurora-flatpak-gl build can create user, mount, and pid+proc namespaces\n'
+    grep -qx 'PROBE_OK: aurora-flatpak-gl proc-sys protected' "$ws/userns.log"
+    printf 'PASS: allowlisted aurora-flatpak-gl build can create user, mount, and pid+proc namespaces with /proc/sys protected\n'
   fi
 }
 
