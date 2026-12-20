@@ -1,0 +1,295 @@
+From 98fbf975e515a45815efa97b1b3fbaef6f153458 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E4=BC=81=E9=B9=852035?= <qie2035@qq.com>
+Date: Fri, 20 Nov 2026 10:03:54 +0800
+Subject: [PATCH] nvidia-drm: publish display events without waiting for DRM
+ locks
+
+The NVKMS event thread delivers the flip events that a blocking atomic
+commit waits for.  It also ran the display change, content protection and
+HDCP topology handlers, and those took mode_config.mutex.  The content
+protection work item took mode_config.mutex and then waited for
+connection_mutex, which the blocking commit holds while it waits for its
+flip event, so the three tasks could wait on each other: the commit waited
+for the event thread, the event thread waited for mode_config.mutex, and
+the work item waited for the commit.  After three seconds the commit logged
+"Flip event timeout", drained the flip list itself, and the real event then
+hit the nv_flip == NULL warning in __nv_drm_handle_flip_event().
+
+Keep the event thread free of DRM locks.  It now only records what changed
+for a display: cp and cp_event_pending for a content protection change, and
+the topology bytes for a topology change.  content_protection_event_work
+publishes both under connection_mutex, with a new driver mutex cp_lock
+protecting the content protection fields.  The lock order is
+connection_mutex before cp_lock, and the commit path that updates content
+protection takes cp_lock after the connection_mutex it already holds.
+
+The MST dynamic display connected path still calls nv_drm_add_encoder(),
+which takes mode_config.mutex; it is recorded as a known limitation.
+
+Signed-off-by: qie2035 <qie2035@qq.com>
+---
+ kernel-open/nvidia-drm/nvidia-drm-connector.c | 14 +++++--
+ kernel-open/nvidia-drm/nvidia-drm-connector.h |  7 ++++
+ kernel-open/nvidia-drm/nvidia-drm-drv.c       | 26 +++++++++++-
+ kernel-open/nvidia-drm/nvidia-drm-encoder.c   | 40 ++++++++++++-------
+ kernel-open/nvidia-drm/nvidia-drm-modeset.c   |  7 ++++
+ kernel-open/nvidia-drm/nvidia-drm-priv.h      | 17 ++++++++
+ 6 files changed, 91 insertions(+), 20 deletions(-)
+
+diff --git a/kernel-open/nvidia-drm/nvidia-drm-connector.c b/kernel-open/nvidia-drm/nvidia-drm-connector.c
+index e5391930aa..e685ce94f7 100644
+--- a/kernel-open/nvidia-drm/nvidia-drm-connector.c
++++ b/kernel-open/nvidia-drm/nvidia-drm-connector.c
+@@ -1111,8 +1111,9 @@ bool nv_drm_connector_revoke_permissions(struct drm_device *dev,
+ }
+ 
+ /*
+- * The caller must hold dev->mode_config.mutex (for nv_connector->cp) and
+- * dev->mode_config.connection_mutex (for calling drm_hdcp_update_content_protection).
++ * The caller must hold nv_drm_device::cp_lock (for nv_connector->cp) and
++ * dev->mode_config.connection_mutex (for calling
++ * drm_hdcp_update_content_protection).
+  */
+ void nv_drm_connector_update_content_protection(struct nv_drm_connector *nv_connector)
+ {
+@@ -1125,7 +1126,7 @@ void nv_drm_connector_update_content_protection(struct nv_drm_connector *nv_conn
+     bool update_cp = false;
+     unsigned int cp_val;
+ 
+-    WARN_ON(!mutex_is_locked(&dev->mode_config.mutex));
++    lockdep_assert_held(&to_nv_device(dev)->cp_lock);
+     WARN_ON(!drm_modeset_is_locked(&dev->mode_config.connection_mutex));
+ 
+     state = connector->state;
+@@ -1160,6 +1161,11 @@ void nv_drm_connector_update_content_protection(struct nv_drm_connector *nv_conn
+ #endif
+ }
+ 
++/*
++ * The caller must hold dev->mode_config.connection_mutex (as does
++ * content_protection_event_work, the only caller).  The topology blob is
++ * owned by the connector and is not atomic state.
++ */
+ int nv_drm_connector_update_topology_property(struct nv_drm_connector *nv_connector,
+                                               const void *topology)
+ {
+@@ -1169,6 +1175,8 @@ int nv_drm_connector_update_topology_property(struct nv_drm_connector *nv_connec
+     struct nv_drm_device *nv_dev = to_nv_device(dev);
+     int ret;
+ 
++    WARN_ON(!drm_modeset_is_locked(&dev->mode_config.connection_mutex));
++
+     ret = drm_property_replace_global_blob(dev,
+                                             &nv_connector->hdcp_topology_blob,
+                                             NVKMS_HDCP_TOPOLOGY_SIZE,
+diff --git a/kernel-open/nvidia-drm/nvidia-drm-connector.h b/kernel-open/nvidia-drm/nvidia-drm-connector.h
+index 8a0e27ce16..d357008bb4 100644
+--- a/kernel-open/nvidia-drm/nvidia-drm-connector.h
++++ b/kernel-open/nvidia-drm/nvidia-drm-connector.h
+@@ -64,6 +64,13 @@ struct nv_drm_connector {
+      */
+     struct drm_property_blob *hdcp_topology_blob;
+ 
++    /*
++     * The most recent HDCP topology, recorded by the NVKMS event thread and
++     * published to the topology property by content_protection_event_work.
++     */
++    NvU8 cp_topology[NVKMS_HDCP_TOPOLOGY_SIZE];
++    bool cp_topology_pending;
++
+     atomic_t connection_status_dirty;
+ 
+     /**
+diff --git a/kernel-open/nvidia-drm/nvidia-drm-drv.c b/kernel-open/nvidia-drm/nvidia-drm-drv.c
+index 486731eabe..176b912ee6 100644
+--- a/kernel-open/nvidia-drm/nvidia-drm-drv.c
++++ b/kernel-open/nvidia-drm/nvidia-drm-drv.c
+@@ -814,13 +814,34 @@ static void nv_drm_handle_content_protection_event_work(struct work_struct *work
+     struct drm_connector *connector;
+     struct drm_connector_list_iter conn_iter;
+ 
+-    mutex_lock(&dev->mode_config.mutex);
++    /*
++     * The NVKMS event thread only records display events; publishing them
++     * requires DRM locks and happens here.  connection_mutex is taken first
++     * and cp_lock second, matching the atomic commit path, which holds
++     * connection_mutex and takes cp_lock around the content protection
++     * update.
++     *
++     * Do not take mode_config.mutex here.  A blocking atomic commit can hold
++     * connection_mutex while it waits for the flip event that only the
++     * NVKMS event thread delivers, and that thread takes cp_lock in the
++     * display event handlers.  Taking mode_config.mutex in this work item
++     * would let the commit wait for an event thread that is itself waiting
++     * for this work item.
++     */
+     drm_modeset_lock(&dev->mode_config.connection_mutex, NULL);
++    mutex_lock(&nv_dev->cp_lock);
+ 
+     drm_connector_list_iter_begin(dev, &conn_iter);
+ 
+     drm_for_each_connector_iter(connector, &conn_iter) {
+         struct nv_drm_connector *nv_connector = to_nv_connector(connector);
++
++        if (nv_connector->cp_topology_pending) {
++            nv_connector->cp_topology_pending = false;
++            nv_drm_connector_update_topology_property(nv_connector,
++                                                      nv_connector->cp_topology);
++        }
++
+         if (nv_connector->cp_event_pending) {
+             nv_connector->cp_event_pending = false;
+             nv_drm_connector_update_content_protection(nv_connector);
+@@ -829,8 +850,8 @@ static void nv_drm_handle_content_protection_event_work(struct work_struct *work
+ 
+     drm_connector_list_iter_end(&conn_iter);
+ 
++    mutex_unlock(&nv_dev->cp_lock);
+     drm_modeset_unlock(&dev->mode_config.connection_mutex);
+-    mutex_unlock(&dev->mode_config.mutex);
+ }
+ 
+ static int nv_drm_dev_load(struct drm_device *dev)
+@@ -2200,6 +2221,7 @@ void nv_drm_register_drm_device(const struct NvKmsKapiGpuInfo *gpu_info)
+     nv_dev->gpu_mig_device = gpu_info->migDevice;
+ 
+     mutex_init(&nv_dev->lock);
++    mutex_init(&nv_dev->cp_lock);
+ 
+     /* Allocate DRM device */
+ 
+diff --git a/kernel-open/nvidia-drm/nvidia-drm-encoder.c b/kernel-open/nvidia-drm/nvidia-drm-encoder.c
+index e3ff2ca4c7..861516429c 100644
+--- a/kernel-open/nvidia-drm/nvidia-drm-encoder.c
++++ b/kernel-open/nvidia-drm/nvidia-drm-encoder.c
+@@ -261,6 +261,15 @@ nv_drm_add_encoder(struct drm_device *dev, NvKmsKapiDisplay hDisplay)
+     return ret != 0 ? ERR_PTR(ret) : encoder;
+ }
+ 
++/*
++ * The display event handlers below run on the NVKMS event thread, which is
++ * also the only thread that delivers flip events.  They must not wait for a
++ * DRM lock: a blocking atomic commit can hold a modeset lock while it waits
++ * for a flip event from this thread.  Encoders are added at device load,
++ * from this thread for a dynamic (MST) display, and removed at unload after
++ * event handling has been disabled; all of those paths hold nv_dev->lock,
++ * which nv_drm_event_callback() holds while calling these handlers.
++ */
+ static inline struct nv_drm_encoder*
+ get_nv_encoder_from_nvkms_display(struct drm_device *dev,
+                                   NvKmsKapiDisplay hDisplay)
+@@ -284,12 +293,8 @@ void nv_drm_handle_display_change(struct nv_drm_device *nv_dev,
+     struct drm_device *dev = nv_dev->dev;
+     struct nv_drm_encoder *nv_encoder = NULL;
+ 
+-    mutex_lock(&dev->mode_config.mutex);
+-
+     nv_encoder = get_nv_encoder_from_nvkms_display(dev, hDisplay);
+ 
+-    mutex_unlock(&dev->mode_config.mutex);
+-
+     if (nv_encoder == NULL) {
+         return;
+     }
+@@ -306,20 +311,20 @@ void nv_drm_handle_display_cp_change(struct nv_drm_device *nv_dev,
+     struct drm_device *dev = nv_dev->dev;
+     struct nv_drm_encoder *nv_encoder = NULL;
+ 
+-    mutex_lock(&dev->mode_config.mutex);
+     nv_encoder = get_nv_encoder_from_nvkms_display(dev, hDisplay);
+     if (nv_encoder == NULL) {
+-        mutex_unlock(&dev->mode_config.mutex);
+         return;
+     }
+ 
+     /*
+-     * Defer the DRM content protection update to a workqueue so that it
+-     * doesn't block flip events while waiting for dev->mode_config.connection_mutex.
++     * Record the new state; content_protection_event_work publishes it under
++     * connection_mutex and cp_lock.  Take only cp_lock here and never a DRM
++     * lock, so that this thread stays free to deliver flip events.
+      */
++    mutex_lock(&nv_dev->cp_lock);
+     nv_encoder->nv_connector->cp = cp;
+     nv_encoder->nv_connector->cp_event_pending = true;
+-    mutex_unlock(&dev->mode_config.mutex);
++    mutex_unlock(&nv_dev->cp_lock);
+     schedule_delayed_work(&nv_dev->content_protection_event_work, 0);
+ }
+ 
+@@ -330,17 +335,22 @@ void nv_drm_handle_display_cp_topology_change(struct nv_drm_device *nv_dev,
+     struct drm_device *dev = nv_dev->dev;
+     struct nv_drm_encoder *nv_encoder = NULL;
+ 
+-    mutex_lock(&dev->mode_config.mutex);
+-
+     nv_encoder = get_nv_encoder_from_nvkms_display(dev, hDisplay);
+     if (nv_encoder == NULL) {
+         NV_DRM_DEV_LOG_ERR(nv_dev, "Encoder not found for display %d", hDisplay);
+-        goto out;
++        return;
+     }
+-    nv_drm_connector_update_topology_property(nv_encoder->nv_connector, topology);
+ 
+-out:
+-    mutex_unlock(&dev->mode_config.mutex);
++    /*
++     * Updating the property needs connection_mutex, so record the topology
++     * and let content_protection_event_work publish it.
++     */
++    mutex_lock(&nv_dev->cp_lock);
++    memcpy(nv_encoder->nv_connector->cp_topology, topology,
++           NVKMS_HDCP_TOPOLOGY_SIZE);
++    nv_encoder->nv_connector->cp_topology_pending = true;
++    mutex_unlock(&nv_dev->cp_lock);
++    schedule_delayed_work(&nv_dev->content_protection_event_work, 0);
+ }
+ 
+ void nv_drm_handle_dynamic_display_connected(struct nv_drm_device *nv_dev,
+diff --git a/kernel-open/nvidia-drm/nvidia-drm-modeset.c b/kernel-open/nvidia-drm/nvidia-drm-modeset.c
+index 5697b7be05..5a64a4acb9 100644
+--- a/kernel-open/nvidia-drm/nvidia-drm-modeset.c
++++ b/kernel-open/nvidia-drm/nvidia-drm-modeset.c
+@@ -518,7 +518,14 @@ nv_drm_atomic_apply_modeset_config(struct drm_device *dev,
+ 
+         for_each_new_connector_in_state(state, connector, connector_state, j) {
+             if (connector->state->content_protection == DRM_MODE_CONTENT_PROTECTION_DESIRED) {
++                /*
++                 * The commit already holds connection_mutex; cp_lock keeps
++                 * the content protection state consistent with the event
++                 * thread and content_protection_event_work.
++                 */
++                mutex_lock(&nv_dev->cp_lock);
+                 nv_drm_connector_update_content_protection(to_nv_connector(connector));
++                mutex_unlock(&nv_dev->cp_lock);
+             }
+         }
+     }
+diff --git a/kernel-open/nvidia-drm/nvidia-drm-priv.h b/kernel-open/nvidia-drm/nvidia-drm-priv.h
+index 6120401799..7b0c8da7bb 100644
+--- a/kernel-open/nvidia-drm/nvidia-drm-priv.h
++++ b/kernel-open/nvidia-drm/nvidia-drm-priv.h
+@@ -154,6 +154,23 @@ struct nv_drm_device {
+ 
+     struct delayed_work hotplug_event_work;
+     struct delayed_work content_protection_event_work;
++
++    /**
++     * @cp_lock:
++     *
++     * Protects the content protection fields of every nv_drm_connector
++     * (cp, cp_event_pending, cp_topology and cp_topology_pending).
++     *
++     * The NVKMS event thread records these fields and then queues
++     * content_protection_event_work, which publishes them.  The event thread
++     * must never wait for a DRM lock, because a blocking atomic commit can
++     * hold one while waiting for a flip event that only this thread delivers.
++     *
++     * Lock order: dev->mode_config.connection_mutex before cp_lock.  cp_lock
++     * is never held while waiting for a DRM lock.
++     */
++    struct mutex cp_lock;
++
+     atomic_t enable_event_handling;
+ 
+     /**

@@ -1,0 +1,1565 @@
+diff --git a/include/linux/memcontrol.h b/include/linux/memcontrol.h
+--- a/include/linux/memcontrol.h
++++ b/include/linux/memcontrol.h
+@@ -1685,6 +1685,7 @@ static inline u64 mem_cgroup_get_socket_pressure(struct mem_cgroup *memcg)
+ }
+ #endif
+ 
++void shrinker_unit_cache_init(void);
+ int alloc_shrinker_info(struct mem_cgroup *memcg);
+ void free_shrinker_info(struct mem_cgroup *memcg);
+ void set_shrinker_bit(struct mem_cgroup *memcg, int nid, int shrinker_id);
+diff --git a/include/linux/mm.h b/include/linux/mm.h
+--- a/include/linux/mm.h
++++ b/include/linux/mm.h
+@@ -4304,6 +4304,12 @@ void mapping_rmap_tree_insert_after(struct vm_area_struct *vma,
+ 				    struct address_space *mapping);
+ void mapping_rmap_tree_remove(struct vm_area_struct *vma,
+ 			      struct address_space *mapping);
++void mapping_rmap_tree_pre_update(struct vm_area_struct *vma,
++				  struct address_space *mapping,
++				  bool pgoff_unchanged);
++void mapping_rmap_tree_post_update(struct vm_area_struct *vma,
++				   struct address_space *mapping,
++				   bool pgoff_unchanged);
+ struct vm_area_struct *
+ mapping_rmap_tree_iter_first(struct address_space *mapping,
+ 			     pgoff_t pgoff_start, pgoff_t pgoff_last);
+@@ -4321,6 +4327,10 @@ void anon_rmap_tree_insert(struct anon_vma_chain *avc,
+ 			   struct anon_vma *anon_vma);
+ void anon_rmap_tree_remove(struct anon_vma_chain *avc,
+ 			   struct anon_vma *anon_vma);
++void anon_rmap_tree_pre_update_vma(struct vm_area_struct *vma,
++				   bool anon_pgoff_unchanged);
++void anon_rmap_tree_post_update_vma(struct vm_area_struct *vma,
++				    bool anon_pgoff_unchanged);
+ struct anon_vma_chain *
+ anon_rmap_tree_iter_first(struct anon_vma *anon_vma,
+ 			  pgoff_t pgoff_start, pgoff_t pgoff_last);
+diff --git a/include/linux/page_counter.h b/include/linux/page_counter.h
+--- a/include/linux/page_counter.h
++++ b/include/linux/page_counter.h
+@@ -68,6 +68,7 @@ static inline unsigned long page_counter_read(struct page_counter *counter)
+ 	return atomic_long_read(&counter->usage);
+ }
+ 
++long page_counter_margin(struct page_counter *counter);
+ void page_counter_cancel(struct page_counter *counter, unsigned long nr_pages);
+ void page_counter_charge(struct page_counter *counter, unsigned long nr_pages);
+ bool page_counter_try_charge(struct page_counter *counter,
+diff --git a/include/linux/swap.h b/include/linux/swap.h
+--- a/include/linux/swap.h
++++ b/include/linux/swap.h
+@@ -318,6 +318,9 @@ static inline bool lru_cache_disabled(void)
+ 
+ extern unsigned long shrink_all_memory(unsigned long nr_pages);
+ long remove_mapping(struct address_space *mapping, struct folio *folio);
++long remove_mapping_set_shadow(struct address_space *mapping,
++			       struct folio *folio,
++			       struct mem_cgroup *target_memcg);
+ 
+ #if defined(CONFIG_SYSFS) && defined(CONFIG_NUMA)
+ extern int reclaim_register_node(struct node *node);
+@@ -402,6 +405,8 @@ void swap_put_entries_direct(swp_entry_t entry, int nr);
+  */
+ bool folio_free_swap(struct folio *folio);
+ 
++void swap_writeback_dropbehind_folio(struct folio *folio);
++
+ /* Allocate / free (hibernation) exclusive entries */
+ swp_entry_t swap_alloc_hibernation_slot(int type);
+ void swap_free_hibernation_slot(swp_entry_t entry);
+@@ -412,6 +417,7 @@ static inline void put_swap_device(struct swap_info_struct *si)
+ }
+ 
+ #else /* CONFIG_SWAP */
++static inline void swap_writeback_dropbehind_folio(struct folio *folio) {}
+ static inline struct swap_info_struct *get_swap_device(swp_entry_t entry)
+ {
+ 	return NULL;
+@@ -508,6 +514,7 @@ static inline void mem_cgroup_uncharge_swap(unsigned short id, unsigned int nr_p
+ 	__mem_cgroup_uncharge_swap(id, nr_pages);
+ }
+ 
++long mem_cgroup_get_folio_swap_margin(struct folio *folio);
+ extern long mem_cgroup_get_nr_swap_pages(struct mem_cgroup *memcg);
+ extern bool mem_cgroup_swap_full(struct folio *folio);
+ #else
+@@ -521,6 +528,11 @@ static inline void mem_cgroup_uncharge_swap(unsigned short id,
+ {
+ }
+ 
++static inline long mem_cgroup_get_folio_swap_margin(struct folio *folio)
++{
++	return PAGE_COUNTER_MAX;
++}
++
+ static inline long mem_cgroup_get_nr_swap_pages(struct mem_cgroup *memcg)
+ {
+ 	return get_nr_swap_pages();
+diff --git a/include/linux/zswap.h b/include/linux/zswap.h
+--- a/include/linux/zswap.h
++++ b/include/linux/zswap.h
+@@ -27,7 +27,7 @@ struct zswap_lruvec_state {
+ unsigned long zswap_total_pages(void);
+ bool zswap_store(struct folio *folio);
+ int zswap_load(struct folio *folio);
+-void zswap_invalidate(swp_entry_t swp);
++void zswap_invalidate(int type, pgoff_t offset, unsigned long nr_entries);
+ int zswap_swapon(int type, unsigned long nr_pages);
+ void zswap_swapoff(int type);
+ void zswap_memcg_offline_cleanup(struct mem_cgroup *memcg);
+@@ -49,7 +49,11 @@ static inline int zswap_load(struct folio *folio)
+ 	return -ENOENT;
+ }
+ 
+-static inline void zswap_invalidate(swp_entry_t swp) {}
++static inline void zswap_invalidate(int type, pgoff_t offset,
++		unsigned long nr_entries)
++{
++}
++
+ static inline int zswap_swapon(int type, unsigned long nr_pages)
+ {
+ 	return 0;
+diff --git a/mm/filemap.c b/mm/filemap.c
+--- a/mm/filemap.c
++++ b/mm/filemap.c
+@@ -917,14 +917,6 @@ noinline int __filemap_add_folio(struct address_space *mapping,
+ 
+ 		mapping->nrpages += nr;
+ 
+-		/* hugetlb pages do not participate in page cache accounting */
+-		if (!huge) {
+-			lruvec_stat_mod_folio(folio, NR_FILE_PAGES, nr);
+-			if (folio_test_pmd_mappable(folio))
+-				lruvec_stat_mod_folio(folio,
+-						NR_FILE_THPS, nr);
+-		}
+-
+ unlock:
+ 		xas_unlock_irq(&xas);
+ 
+@@ -941,6 +933,13 @@ unlock:
+ 	if (xas_error(&xas))
+ 		goto error;
+ 
++	/* hugetlb pages do not participate in page cache accounting */
++	if (!huge) {
++		lruvec_stat_mod_folio(folio, NR_FILE_PAGES, nr);
++		if (folio_test_pmd_mappable(folio))
++			lruvec_stat_mod_folio(folio, NR_FILE_THPS, nr);
++	}
++
+ 	trace_mm_filemap_add_to_page_cache(folio);
+ 	return 0;
+ error:
+@@ -1697,6 +1696,8 @@ EXPORT_SYMBOL_GPL(folio_end_writeback_no_dropbehind);
+  */
+ void folio_end_writeback(struct folio *folio)
+ {
++	bool swap_dropbehind;
++
+ 	VM_BUG_ON_FOLIO(!folio_test_writeback(folio), folio);
+ 
+ 	/*
+@@ -1706,7 +1707,24 @@ void folio_end_writeback(struct folio *folio)
+ 	 * reused before the folio_wake_bit().
+ 	 */
+ 	folio_get(folio);
++
++	/*
++	 * Sample this before folio_end_writeback_no_dropbehind() clears
++	 * PG_writeback: until then a racing swapin cannot remove the folio from
++	 * the swap cache. Afterwards it can, and the drop below then finds a
++	 * non-swapcache folio and puts it back on the LRU instead. The
++	 * reference taken above keeps the folio alive across that window.
++	 */
++	swap_dropbehind = folio_test_swapcache(folio) &&
++			  folio_test_dropbehind(folio);
++
+ 	folio_end_writeback_no_dropbehind(folio);
++
++	if (swap_dropbehind) {
++		swap_writeback_dropbehind_folio(folio);
++		return;
++	}
++
+ 	folio_end_dropbehind(folio);
+ 	folio_put(folio);
+ }
+diff --git a/mm/interval_tree.c b/mm/interval_tree.c
+--- a/mm/interval_tree.c
++++ b/mm/interval_tree.c
+@@ -64,6 +64,51 @@ void mapping_rmap_tree_remove(struct vm_area_struct *vma,
+ 	__mapping_rmap_tree_remove(vma, &mapping->i_mmap);
+ }
+ 
++static void mapping_rmap_tree_update_inplace(struct vm_area_struct *vma)
++{
++	/* Propagate all the way up the tree. */
++	__mapping_rmap_tree_augment.propagate(&vma->shared.rb, NULL);
++}
++
++/**
++ * mapping_rmap_tree_pre_update() - Prepare the file rmap tree for a change to
++ * be made to @vma.
++ * @vma: The VMA about to be updated.
++ * @mapping: The file rmap to which @vma belongs.
++ * @pgoff_unchanged: Whether @vma's page offset will remain unchanged.
++ *
++ * The file rmap lock must be held across the entire update.
++ */
++void mapping_rmap_tree_pre_update(struct vm_area_struct *vma,
++				  struct address_space *mapping,
++				  bool pgoff_unchanged)
++{
++	/* If the pgoff has changed, then remove and reinsert afterwards. */
++	if (!pgoff_unchanged)
++		mapping_rmap_tree_remove(vma, mapping);
++}
++
++/**
++ * mapping_rmap_tree_post_update() - Update the file rmap tree to reflect a
++ * change that has been made to @vma.
++ * @vma: The VMA that has been updated.
++ * @mapping: The file rmap to which @vma belongs.
++ * @pgoff_unchanged: Whether @vma's page offset remained unchanged.
++ *
++ * mapping_rmap_tree_pre_update() must have been called prior to this.
++ *
++ * The file rmap lock must be held across the entire update.
++ */
++void mapping_rmap_tree_post_update(struct vm_area_struct *vma,
++				   struct address_space *mapping,
++				   bool pgoff_unchanged)
++{
++	if (pgoff_unchanged)
++		mapping_rmap_tree_update_inplace(vma);
++	else
++		mapping_rmap_tree_insert(vma, mapping);
++}
++
+ struct vm_area_struct *
+ mapping_rmap_tree_iter_first(struct address_space *mapping,
+ 			     pgoff_t pgoff_start, pgoff_t pgoff_last)
+@@ -111,6 +156,62 @@ void anon_rmap_tree_remove(struct anon_vma_chain *avc,
+ 	__anon_rmap_tree_remove(avc, &anon_vma->rb_root);
+ }
+ 
++static void anon_rmap_tree_update_inplace(struct anon_vma_chain *avc)
++{
++#ifdef CONFIG_DEBUG_VM_RB
++	avc->cached_vma_last = avc_last_pgoff(avc);
++#endif
++	/* Propagate all the way up the tree. */
++	__anon_rmap_tree_augment.propagate(&avc->rb, NULL);
++}
++
++/**
++ * anon_rmap_tree_pre_update_vma() - Prepare the anon rmap trees for a change
++ * to be made to @vma.
++ * @vma: The VMA about to be updated, which has an anon rmap assigned and is
++ *       already inserted on its interval trees.
++ * @anon_pgoff_unchanged: Whether @vma's anonymous page offset will remain
++ *                        unchanged.
++ *
++ * The anon rmap lock must be held across the entire update.
++ */
++void anon_rmap_tree_pre_update_vma(struct vm_area_struct *vma,
++				   bool anon_pgoff_unchanged)
++{
++	struct anon_vma_chain *avc;
++
++	if (anon_pgoff_unchanged)
++		return;
++
++	/* If the pgoff has changed, then remove and reinsert afterwards. */
++	list_for_each_entry(avc, &vma->anon_vma_chain, same_vma)
++		anon_rmap_tree_remove(avc, avc->anon_vma);
++}
++
++/**
++ * anon_rmap_tree_post_update_vma() - Update the anon rmap trees to reflect a
++ * change that has been made to @vma.
++ * @vma: The VMA that has been updated.
++ * @anon_pgoff_unchanged: Whether @vma's anonymous page offset remained
++ *                        unchanged.
++ *
++ * anon_rmap_tree_pre_update_vma() must have been called prior to this.
++ *
++ * The anon rmap lock must be held across the entire update.
++ */
++void anon_rmap_tree_post_update_vma(struct vm_area_struct *vma,
++				    bool anon_pgoff_unchanged)
++{
++	struct anon_vma_chain *avc;
++
++	list_for_each_entry(avc, &vma->anon_vma_chain, same_vma) {
++		if (anon_pgoff_unchanged)
++			anon_rmap_tree_update_inplace(avc);
++		else
++			anon_rmap_tree_insert(avc, avc->anon_vma);
++	}
++}
++
+ struct anon_vma_chain *
+ anon_rmap_tree_iter_first(struct anon_vma *anon_vma,
+ 			  pgoff_t pgoff_start, pgoff_t pgoff_last)
+diff --git a/mm/madvise.c b/mm/madvise.c
+--- a/mm/madvise.c
++++ b/mm/madvise.c
+@@ -297,11 +297,12 @@ static long madvise_willneed(struct madvise_behavior *madv_behavior)
+ 	loff_t offset;
+ 
+ #ifdef CONFIG_SWAP
+-	if (!file) {
++	if (vma_is_cow_mapping(vma) && vma->anon_vma) {
+ 		walk_page_range_vma(vma, start, end, &swapin_walk_ops, vma);
+ 		lru_add_drain(); /* Push any new pages onto the LRU now */
+-		return 0;
+ 	}
++	if (!file)
++		return 0;
+ 
+ 	if (shmem_mapping(file->f_mapping)) {
+ 		shmem_swapin_range(vma, start, end, file->f_mapping);
+diff --git a/mm/memblock.c b/mm/memblock.c
+--- a/mm/memblock.c
++++ b/mm/memblock.c
+@@ -155,11 +155,6 @@ struct memblock_type physmem = {
+  */
+ static __refdata struct memblock_type *memblock_memory = &memblock.memory;
+ 
+-#define for_each_memblock_type(i, memblock_type, rgn)			\
+-	for (i = 0, rgn = &memblock_type->regions[0];			\
+-	     i < memblock_type->cnt;					\
+-	     i++, rgn = &memblock_type->regions[i])
+-
+ #define memblock_dbg(fmt, ...)						\
+ 	do {								\
+ 		if (memblock_debug)					\
+@@ -591,6 +586,29 @@ static void __init_memblock memblock_insert_region(struct memblock_type *type,
+ 	type->total_size += size;
+ }
+ 
++/**
++ * __memblock_search - Find the first region index where rend > base
++ * @type: memblock type to search
++ * @base: base physical address of the candidate range
++ *
++ * Return: the first region index that could potentially overlap @base.
++ */
++static int __init_memblock __memblock_search(struct memblock_type *type,
++						  phys_addr_t base)
++{
++	int mid, low = 0;
++	int high = type->cnt;
++
++	while (low < high) {
++		mid = (low + high) / 2;
++		if (type->regions[mid].base + type->regions[mid].size <= base)
++			low = mid + 1;
++		else
++			high = mid;
++	}
++	return low;
++}
++
+ /**
+  * memblock_add_range - add new memblock region
+  * @type: memblock type to add new region into
+@@ -614,8 +632,7 @@ static int __init_memblock memblock_add_range(struct memblock_type *type,
+ 	bool insert = false;
+ 	phys_addr_t obase = base;
+ 	phys_addr_t end = base + memblock_cap_size(base, &size);
+-	int idx, nr_new, start_rgn = -1, end_rgn;
+-	struct memblock_region *rgn;
++	int idx, nr_new, start_rgn = -1, end_rgn = 0;
+ 
+ 	if (!size)
+ 		return 0;
+@@ -651,7 +668,8 @@ repeat:
+ 	base = obase;
+ 	nr_new = 0;
+ 
+-	for_each_memblock_type(idx, type, rgn) {
++	for (idx = __memblock_search(type, base); idx < type->cnt; idx++) {
++		struct memblock_region *rgn = &type->regions[idx];
+ 		phys_addr_t rbase = rgn->base;
+ 		phys_addr_t rend = rbase + rgn->size;
+ 
+@@ -814,8 +832,6 @@ static int __init_memblock memblock_isolate_range(struct memblock_type *type,
+ 					int *start_rgn, int *end_rgn)
+ {
+ 	phys_addr_t end = base + memblock_cap_size(base, &size);
+-	int idx;
+-	struct memblock_region *rgn;
+ 
+ 	*start_rgn = *end_rgn = 0;
+ 
+@@ -827,7 +843,8 @@ static int __init_memblock memblock_isolate_range(struct memblock_type *type,
+ 		if (memblock_double_array(type, base, size) < 0)
+ 			return -ENOMEM;
+ 
+-	for_each_memblock_type(idx, type, rgn) {
++	for (int idx = __memblock_search(type, base); idx < type->cnt; idx++) {
++		struct memblock_region *rgn = &type->regions[idx];
+ 		phys_addr_t rbase = rgn->base;
+ 		phys_addr_t rend = rbase + rgn->size;
+ 
+@@ -2067,19 +2084,10 @@ void __init memblock_mem_limit_remove_map(phys_addr_t limit)
+ 
+ static int __init_memblock memblock_search(struct memblock_type *type, phys_addr_t addr)
+ {
+-	unsigned int left = 0, right = type->cnt;
+-
+-	do {
+-		unsigned int mid = (right + left) / 2;
++	int idx = __memblock_search(type, addr);
+ 
+-		if (addr < type->regions[mid].base)
+-			right = mid;
+-		else if (addr >= (type->regions[mid].base +
+-				  type->regions[mid].size))
+-			left = mid + 1;
+-		else
+-			return mid;
+-	} while (left < right);
++	if (idx < type->cnt && addr >= type->regions[idx].base)
++		return idx;
+ 	return -1;
+ }
+ 
+@@ -2194,11 +2202,11 @@ static void __init_memblock memblock_dump(struct memblock_type *type)
+ 	phys_addr_t base, end, size;
+ 	enum memblock_flags flags;
+ 	int idx;
+-	struct memblock_region *rgn;
+ 
+ 	pr_info(" %s.cnt  = 0x%lx\n", type->name, type->cnt);
+ 
+-	for_each_memblock_type(idx, type, rgn) {
++	for (idx = 0; idx < type->cnt; idx++) {
++		struct memblock_region *rgn = &type->regions[idx];
+ 		char nid_buf[32] = "";
+ 
+ 		base = rgn->base;
+diff --git a/mm/memcontrol.c b/mm/memcontrol.c
+--- a/mm/memcontrol.c
++++ b/mm/memcontrol.c
+@@ -2061,6 +2061,15 @@ void mem_cgroup_print_oom_group(struct mem_cgroup *memcg)
+  * nr_pages in a single cacheline. This may change in future.
+  */
+ #define NR_MEMCG_STOCK 7
++
++/*
++ * Watermarks for a charge stock slot, in the spirit of pcp->high and
++ * pcp->batch: MEMCG_STOCK_HIGH is the high watermark at which a slot is
++ * trimmed, and it is trimmed down to MEMCG_STOCK_LOW rather than emptied.
++ */
++#define MEMCG_STOCK_LOW		(MEMCG_CHARGE_BATCH / 2)
++#define MEMCG_STOCK_HIGH	(MEMCG_CHARGE_BATCH)
++
+ #define FLUSHING_CACHED_CHARGE	0
+ struct memcg_stock_pcp {
+ 	local_trylock_t lock;
+@@ -2241,17 +2250,18 @@ static void refill_stock(struct mem_cgroup *memcg, unsigned int nr_pages)
+ {
+ 	struct memcg_stock_pcp *stock;
+ 	struct mem_cgroup *cached;
+-	uint8_t stock_pages;
++	unsigned int stock_pages;
+ 	bool success = false;
+ 	int empty_slot = -1;
+ 	int i;
+ 
+ 	/*
+-	 * For now limit MEMCG_CHARGE_BATCH to 127 and less. In future if we
+-	 * decide to increase it more than 127 then we will need more careful
+-	 * handling of nr_pages[] in struct memcg_stock_pcp.
++	 * nr_pages[] is a uint8_t and a slot's count is capped at
++	 * MEMCG_STOCK_HIGH. Raising MEMCG_CHARGE_BATCH beyond 127 would need
++	 * more careful handling of nr_pages[] in struct memcg_stock_pcp.
+ 	 */
+ 	BUILD_BUG_ON(MEMCG_CHARGE_BATCH > S8_MAX);
++	BUILD_BUG_ON(MEMCG_STOCK_HIGH > U8_MAX);
+ 
+ 	VM_WARN_ON_ONCE(mem_cgroup_is_root(memcg));
+ 
+@@ -2272,9 +2282,12 @@ static void refill_stock(struct mem_cgroup *memcg, unsigned int nr_pages)
+ 			empty_slot = i;
+ 		if (memcg == READ_ONCE(stock->cached[i])) {
+ 			stock_pages = READ_ONCE(stock->nr_pages[i]) + nr_pages;
++			if (stock_pages > MEMCG_STOCK_HIGH) {
++				memcg_uncharge(memcg,
++					       stock_pages - MEMCG_STOCK_LOW);
++				stock_pages = MEMCG_STOCK_LOW;
++			}
+ 			WRITE_ONCE(stock->nr_pages[i], stock_pages);
+-			if (stock_pages > MEMCG_CHARGE_BATCH)
+-				drain_stock(stock, i);
+ 			success = true;
+ 			break;
+ 		}
+@@ -5814,6 +5827,8 @@ int __init mem_cgroup_init(void)
+ 	memcg_pn_cachep = KMEM_CACHE(mem_cgroup_per_node,
+ 				     SLAB_PANIC | SLAB_HWCACHE_ALIGN);
+ 
++	shrinker_unit_cache_init();
++
+ 	return 0;
+ }
+ 
+@@ -5899,15 +5914,35 @@ long mem_cgroup_get_nr_swap_pages(struct mem_cgroup *memcg)
+ {
+ 	long nr_swap_pages = get_nr_swap_pages();
+ 
+-	if (mem_cgroup_disabled() || do_memsw_account())
+-		return nr_swap_pages;
+-	for (; !mem_cgroup_is_root(memcg); memcg = parent_mem_cgroup(memcg))
+-		nr_swap_pages = min_t(long, nr_swap_pages,
+-				      READ_ONCE(memcg->swap.max) -
+-				      page_counter_read(&memcg->swap));
++	if (!mem_cgroup_disabled() && !do_memsw_account())
++		nr_swap_pages = min(nr_swap_pages, page_counter_margin(&memcg->swap));
++
+ 	return nr_swap_pages;
+ }
+ 
++/**
++ * mem_cgroup_get_folio_swap_margin - get a folio's memcg swap margin
++ * @folio: folio whose memcg margin is queried
++ *
++ * Return: Remaining chargeable pages in the folio's memcg hierarchy.
++ */
++long mem_cgroup_get_folio_swap_margin(struct folio *folio)
++{
++	struct mem_cgroup *memcg;
++	long margin;
++
++	if (mem_cgroup_disabled() || do_memsw_account() ||
++	    !folio_memcg_charged(folio))
++		return PAGE_COUNTER_MAX;
++
++	rcu_read_lock();
++	memcg = folio_memcg(folio);
++	margin = page_counter_margin(&memcg->swap);
++	rcu_read_unlock();
++
++	return margin;
++}
++
+ bool mem_cgroup_swap_full(struct folio *folio)
+ {
+ 	struct mem_cgroup *memcg;
+diff --git a/mm/memory-failure.c b/mm/memory-failure.c
+--- a/mm/memory-failure.c
++++ b/mm/memory-failure.c
+@@ -1281,13 +1281,13 @@ static bool panic_on_unrecoverable_mf(enum mf_action_page_type type,
+ static int action_result(unsigned long pfn, enum mf_action_page_type type,
+ 			 enum mf_result result)
+ {
+-	trace_memory_failure_event(pfn, type, result);
+-
+ 	if (type != MF_MSG_ALREADY_POISONED && type != MF_MSG_PFN_MAP) {
+ 		num_poisoned_pages_inc(pfn);
+ 		update_per_node_mf_stats(pfn, result);
+ 	}
+ 
++	trace_memory_failure_event(pfn, type, result);
++
+ 	pr_err("%#lx: recovery action for %s: %s\n",
+ 		pfn, action_page_types[type], action_name[result]);
+ 
+diff --git a/mm/page_counter.c b/mm/page_counter.c
+--- a/mm/page_counter.c
++++ b/mm/page_counter.c
+@@ -47,6 +47,26 @@ static void propagate_protected_usage(struct page_counter *c,
+ 	}
+ }
+ 
++/**
++ * page_counter_margin - remaining usable space within hierarchical limits
++ * @counter: counter
++ *
++ * Return: The minimum value of max minus usage across @counter and all of
++ * its ancestors. The value may be negative during a concurrent charge.
++ */
++long page_counter_margin(struct page_counter *counter)
++{
++	long margin = PAGE_COUNTER_MAX;
++
++	do {
++		long m = READ_ONCE(counter->max) - page_counter_read(counter);
++
++		margin = min(margin, m);
++	} while ((counter = counter->parent));
++
++	return margin;
++}
++
+ /**
+  * page_counter_cancel - take pages out of the local counter
+  * @counter: counter
+diff --git a/mm/page_io.c b/mm/page_io.c
+--- a/mm/page_io.c
++++ b/mm/page_io.c
+@@ -248,7 +248,7 @@ int swap_writeout(struct swap_io_ctx *ctx, struct folio *folio)
+ 	}
+ 	rcu_read_unlock();
+ 
+-	__swap_writepage(ctx, folio);
++	__swap_writeout(ctx, folio);
+ 	return 0;
+ out_unlock:
+ 	folio_unlock(folio);
+@@ -367,7 +367,7 @@ static void swap_add_folio(struct swap_io_ctx *ctx, struct folio *folio, int rw)
+ 	}
+ }
+ 
+-void __swap_writepage(struct swap_io_ctx *ctx, struct folio *folio)
++void __swap_writeout(struct swap_io_ctx *ctx, struct folio *folio)
+ {
+ 	VM_BUG_ON_FOLIO(!folio_test_swapcache(folio), folio);
+ 
+@@ -602,6 +602,15 @@ static void swap_bdev_submit_write(struct swap_io_ctx *ctx)
+ 		submit_bio_wait(bio);
+ 		end_swap_bio_write(bio);
+ 	} else {
++		int p;
++
++		for (p = 0; p < sio->nr_bvecs; p++) {
++			if (folio_test_dropbehind(bvec_folio(&sio->bvecs[p]))) {
++				bio_set_flag(bio, BIO_COMPLETE_IN_TASK);
++				break;
++			}
++		}
++
+ 		bio->bi_end_io = end_swap_bio_write;
+ 		submit_bio(bio);
+ 	}
+diff --git a/mm/shmem.c b/mm/shmem.c
+--- a/mm/shmem.c
++++ b/mm/shmem.c
+@@ -1642,7 +1642,7 @@ int shmem_writeout(struct swap_io_ctx *ctx, struct folio *folio,
+ 	struct shmem_inode_info *info = SHMEM_I(inode);
+ 	struct shmem_sb_info *sbinfo = SHMEM_SB(inode->i_sb);
+ 	pgoff_t index;
+-	int nr_pages;
++	int nr_pages, ret;
+ 	bool split = false;
+ 
+ 	if ((info->flags & SHMEM_F_LOCKED) || sbinfo->noswap)
+@@ -1723,7 +1723,8 @@ try_split:
+ 		folio_mark_uptodate(folio);
+ 	}
+ 
+-	if (!folio_alloc_swap(folio)) {
++	ret = folio_alloc_swap(folio);
++	if (!ret) {
+ 		bool first_swapped = shmem_recalc_inode(inode, 0, nr_pages);
+ 		int error;
+ 
+@@ -1787,7 +1788,7 @@ try_split:
+ 		swap_cache_del_folio(folio);
+ 		goto redirty;
+ 	}
+-	if (nr_pages > 1)
++	if (nr_pages > 1 && ret == -E2BIG)
+ 		goto try_split;
+ redirty:
+ 	folio_mark_dirty(folio);
+diff --git a/mm/shrinker.c b/mm/shrinker.c
+--- a/mm/shrinker.c
++++ b/mm/shrinker.c
+@@ -12,6 +12,12 @@ DEFINE_MUTEX(shrinker_mutex);
+ 
+ #ifdef CONFIG_MEMCG
+ static int shrinker_nr_max;
++static struct kmem_cache *shrinker_unit_cachep;
++
++void __init shrinker_unit_cache_init(void)
++{
++	shrinker_unit_cachep = KMEM_CACHE(shrinker_info_unit, SLAB_PANIC);
++}
+ 
+ static inline int shrinker_unit_size(int nr_items)
+ {
+@@ -33,7 +39,7 @@ static inline void shrinker_unit_free(struct shrinker_info *info, int start)
+ 		if (!unit[i])
+ 			break;
+ 
+-		kfree(unit[i]);
++		kmem_cache_free(shrinker_unit_cachep, unit[i]);
+ 		unit[i] = NULL;
+ 	}
+ }
+@@ -47,7 +53,8 @@ static inline int shrinker_unit_alloc(struct shrinker_info *new,
+ 	int i;
+ 
+ 	for (i = start; i < nr; i++) {
+-		unit = kzalloc_node(sizeof(*unit), GFP_KERNEL, nid);
++		unit = kmem_cache_alloc_node(shrinker_unit_cachep,
++					     GFP_KERNEL | __GFP_ZERO, nid);
+ 		if (!unit) {
+ 			shrinker_unit_free(new, start);
+ 			return -ENOMEM;
+diff --git a/mm/swap.h b/mm/swap.h
+--- a/mm/swap.h
++++ b/mm/swap.h
+@@ -258,7 +258,7 @@ void swap_read_folio(struct swap_io_ctx *ctx, struct folio *folio);
+ void swap_read_submit(struct swap_io_ctx *ctx);
+ void swap_write_submit(struct swap_io_ctx *ctx);
+ int swap_writeout(struct swap_io_ctx *ctx, struct folio *folio);
+-void __swap_writepage(struct swap_io_ctx *ctx, struct folio *folio);
++void __swap_writeout(struct swap_io_ctx *ctx, struct folio *folio);
+ 
+ /* linux/mm/swap_state.c */
+ extern struct address_space swap_space __read_mostly;
+@@ -312,9 +312,9 @@ bool swap_cache_has_folio(swp_entry_t entry);
+ struct folio *swap_cache_get_folio(swp_entry_t entry);
+ void *swap_cache_get_shadow(swp_entry_t entry);
+ void swap_cache_del_folio(struct folio *folio);
+-struct folio *swap_cache_alloc_folio(swp_entry_t target_entry, gfp_t gfp_mask,
+-				     unsigned long orders, struct vm_fault *vmf,
+-				     struct mempolicy *mpol, pgoff_t ilx);
++struct folio *__swap_cache_alloc_folio(swp_entry_t target_entry, gfp_t gfp_mask,
++				       unsigned long orders, struct vm_fault *vmf,
++				       struct mempolicy *mpol, pgoff_t ilx);
+ /* Below helpers require the caller to lock and pass in the swap cluster. */
+ void __swap_cache_add_folio(struct swap_cluster_info *ci,
+ 			    struct folio *folio, swp_entry_t entry);
+diff --git a/mm/swap_state.c b/mm/swap_state.c
+--- a/mm/swap_state.c
++++ b/mm/swap_state.c
+@@ -506,13 +506,11 @@ static struct folio *__swap_cache_alloc(struct swap_cluster_info *ci,
+ 	node_stat_mod_folio(folio, NR_FILE_PAGES, nr_pages);
+ 	lruvec_stat_mod_folio(folio, NR_SWAPCACHE, nr_pages);
+ 
+-	/* Caller will initiate read into locked new_folio */
+-	folio_add_lru(folio);
+ 	return folio;
+ }
+ 
+ /**
+- * swap_cache_alloc_folio - Allocate folio for swapped out slot in swap cache.
++ * __swap_cache_alloc_folio - Allocate folio for swapped out slot in swap cache.
+  * @targ_entry: swap entry indicating the target slot
+  * @gfp: memory allocation flags
+  * @orders: allocation orders, must be non zero
+@@ -524,13 +522,17 @@ static struct folio *__swap_cache_alloc(struct swap_cluster_info *ci,
+  * doing IO (e.g. swap in or zswap writeback). The swap slot indicated by
+  * @targ_entry must have a non-zero swap count (swapped out).
+  *
++ * The returned folio is locked and is NOT on the LRU. The caller must either
++ * add it to the LRU with folio_add_lru() so page reclaim can find it, or free
++ * it directly once done; a folio left off the LRU is unreclaimable and leaks.
++ *
+  * Context: Caller must protect the swap device with reference count or locks.
+  * Return: Returns the folio if allocation succeeded and folio is in the swap
+  * cache. Returns error code if failed due to race, OOM or invalid arguments.
+  */
+-struct folio *swap_cache_alloc_folio(swp_entry_t targ_entry, gfp_t gfp,
+-				     unsigned long orders, struct vm_fault *vmf,
+-				     struct mempolicy *mpol, pgoff_t ilx)
++struct folio *__swap_cache_alloc_folio(swp_entry_t targ_entry, gfp_t gfp,
++				       unsigned long orders, struct vm_fault *vmf,
++				       struct mempolicy *mpol, pgoff_t ilx)
+ {
+ 	int order, err;
+ 	struct folio *ret;
+@@ -558,6 +560,48 @@ struct folio *swap_cache_alloc_folio(swp_entry_t targ_entry, gfp_t gfp,
+ 	return ret;
+ }
+ 
++/**
++ * swap_writeback_dropbehind_folio - drop a dropbehind swap cache folio
++ * @folio: the off-LRU folio whose writeback has completed
++ *
++ * Context: task context, with the reference taken by folio_end_writeback()
++ * donated to us.
++ */
++void swap_writeback_dropbehind_folio(struct folio *folio)
++{
++	struct mem_cgroup *memcg;
++
++	folio_lock(folio);
++
++	/* The folio was allocated off the LRU and nothing re-adds it here. */
++	VM_WARN_ON_ONCE_FOLIO(folio_test_lru(folio), folio);
++
++	rcu_read_lock();
++	memcg = folio_memcg(folio);
++	if (!mem_cgroup_tryget(memcg))
++		memcg = NULL;
++	rcu_read_unlock();
++
++	/*
++	 * Gate remove_mapping_set_shadow() on folio_test_swapcache(): a racing
++	 * swapin may have freed the swap slot (folio_free_swap()) and dropped the
++	 * folio from the cache, and it must not run on a non-swapcache folio (it
++	 * would trip __remove_mapping()'s mapping == folio_mapping() check).
++	 */
++	if (!folio_test_swapcache(folio) || folio_test_writeback(folio) ||
++	    !remove_mapping_set_shadow(swap_address_space(folio->swap), folio,
++				       memcg)) {
++		/* Raced: the folio is now owned by the swapin; put it back. */
++		folio_clear_dropbehind(folio);
++		folio_add_lru(folio);
++	}
++
++	mem_cgroup_put(memcg);
++
++	folio_unlock(folio);
++	folio_put(folio);
++}
++
+ /*
+  * If we are the only user, then try to free up the swap cache.
+  *
+@@ -666,12 +710,13 @@ static struct folio *swap_cache_read_folio(struct swap_io_ctx *ctx,
+ 		folio = swap_cache_get_folio(entry);
+ 		if (folio)
+ 			return folio;
+-		folio = swap_cache_alloc_folio(entry, gfp, BIT(0), NULL, mpol, ilx);
++		folio = __swap_cache_alloc_folio(entry, gfp, BIT(0), NULL, mpol, ilx);
+ 	} while (PTR_ERR(folio) == -EEXIST);
+ 
+ 	if (IS_ERR_OR_NULL(folio))
+ 		return NULL;
+ 
++	folio_add_lru(folio);
+ 	swap_read_folio(ctx, folio);
+ 	if (readahead) {
+ 		folio_set_readahead(folio);
+@@ -707,12 +752,13 @@ struct folio *swapin_sync(swp_entry_t entry, gfp_t gfp, unsigned long orders,
+ 		folio = swap_cache_get_folio(entry);
+ 		if (folio)
+ 			return folio;
+-		folio = swap_cache_alloc_folio(entry, gfp, orders, vmf, mpol, ilx);
++		folio = __swap_cache_alloc_folio(entry, gfp, orders, vmf, mpol, ilx);
+ 	} while (PTR_ERR(folio) == -EEXIST);
+ 
+ 	if (IS_ERR(folio))
+ 		return folio;
+ 
++	folio_add_lru(folio);
+ 	swap_read_folio(&ctx, folio);
+ 	swap_read_submit(&ctx);
+ 	return folio;
+diff --git a/mm/swapfile.c b/mm/swapfile.c
+--- a/mm/swapfile.c
++++ b/mm/swapfile.c
+@@ -1389,10 +1389,8 @@ static void swap_range_free(struct swap_info_struct *si, unsigned long offset,
+ {
+ 	unsigned long end = offset + nr_entries - 1;
+ 	void (*swap_slot_free_notify)(struct block_device *, unsigned long);
+-	unsigned int i;
+ 
+-	for (i = 0; i < nr_entries; i++)
+-		zswap_invalidate(swp_entry(si->type, offset + i));
++	zswap_invalidate(si->type, offset, nr_entries);
+ 
+ 	if (si->flags & SWP_BLKDEV)
+ 		swap_slot_free_notify =
+@@ -1806,7 +1804,9 @@ failed:
+  * swap cache.
+  *
+  * Context: Caller needs to hold the folio lock.
+- * Return: Whether the folio was added to the swap cache.
++ * Return: %0 on success, %-E2BIG if splitting the folio might allow swapout,
++ * %-ENOSPC if no global swap space is available, or %-ENOMEM if splitting
++ * would not help.
+  */
+ int folio_alloc_swap(struct folio *folio)
+ {
+@@ -1818,11 +1818,11 @@ int folio_alloc_swap(struct folio *folio)
+ 
+ 	if (order) {
+ 		/*
+-		 * Reject large allocation when THP_SWAP is disabled,
+-		 * the caller should split the folio and try again.
++		 * Reject large allocation when THP_SWAP is disabled. Check below
++		 * whether splitting and retrying can make progress.
+ 		 */
+ 		if (!IS_ENABLED(CONFIG_THP_SWAP))
+-			return -EAGAIN;
++			goto failed;
+ 
+ 		/*
+ 		 * Allocation size should never exceed cluster size
+@@ -1830,7 +1830,7 @@ int folio_alloc_swap(struct folio *folio)
+ 		 */
+ 		if (size > SWAPFILE_CLUSTER) {
+ 			VM_WARN_ON_ONCE(1);
+-			return -EINVAL;
++			goto failed;
+ 		}
+ 	}
+ 
+@@ -1846,13 +1846,23 @@ again:
+ 	}
+ 
+ 	/* Need to call this even if allocation failed, for MEMCG_SWAP_FAIL. */
+-	if (unlikely(mem_cgroup_try_charge_swap(folio)))
++	if (unlikely(mem_cgroup_try_charge_swap(folio))) {
+ 		swap_cache_del_folio(folio);
++		goto failed;
++	}
+ 
+ 	if (unlikely(!folio_test_swapcache(folio)))
+-		return -ENOMEM;
++		goto failed;
+ 
+ 	return 0;
++
++failed:
++	if (get_nr_swap_pages() <= 0)
++		return -ENOSPC;
++	if (mem_cgroup_get_folio_swap_margin(folio) <= 0)
++		return -ENOMEM;
++
++	return order ? -E2BIG : -ENOMEM;
+ }
+ 
+ /**
+@@ -1944,7 +1954,7 @@ void folio_put_swap(struct folio *folio, struct page *page)
+  *   CPU1				CPU2
+  *   do_swap_page()
+  *     ...				swapoff+swapon
+- *     swap_cache_alloc_folio()
++ *     __swap_cache_alloc_folio()
+  *       // check swap_map
+  *     // verify PTE not changed
+  *
+@@ -3016,7 +3026,7 @@ EXPORT_SYMBOL_GPL(add_swap_extent);
+ /*
+  * A `swap extent' is a simple thing which maps a contiguous range of pages
+  * onto a contiguous range of disk blocks.  A rbtree of swap extents is
+- * built at swapon time and is then used at swap_writepage/swap_read_folio
++ * built at swapon time and is then used at swap_writeout/swap_read_folio
+  * time for locating where on disk a page belongs.
+  *
+  * If the swapfile is an S_ISBLK block device, a single extent is installed.
+diff --git a/mm/vma.c b/mm/vma.c
+--- a/mm/vma.c
++++ b/mm/vma.c
+@@ -200,8 +200,15 @@ static void init_multi_vma_prep(struct vma_prepare *vp,
+ 	if (vp->file)
+ 		vp->mapping = vma->vm_file->f_mapping;
+ 
+-	if (vmg && vmg->skip_vma_uprobe)
++	if (!vmg)
++		return;
++
++	if (vmg->skip_vma_uprobe)
+ 		vp->skip_vma_uprobe = true;
++	if (vma_start_pgoff(vma) == vmg_start_pgoff(vmg))
++		vp->file_pgoff_unchanged = true;
++	if (vma_start_anon_pgoff(vma) == vmg_start_anon_pgoff(vmg))
++		vp->anon_pgoff_unchanged = true;
+ }
+ 
+ /*
+@@ -298,38 +305,6 @@ static void __remove_shared_vm_struct(struct vm_area_struct *vma,
+ 	flush_dcache_mmap_unlock(mapping);
+ }
+ 
+-/*
+- * vma has some anon_vma assigned, and is already inserted on that
+- * anon_vma's interval trees.
+- *
+- * Before updating the vma's vm_start / vm_end / vm_pgoff fields, the
+- * vma must be removed from the anon_vma's interval trees using
+- * anon_rmap_tree_pre_update_vma().
+- *
+- * After the update, the vma will be reinserted using
+- * anon_rmap_tree_post_update_vma().
+- *
+- * The entire update must be protected by exclusive mmap_lock and by
+- * the root anon_vma's mutex.
+- */
+-static void
+-anon_rmap_tree_pre_update_vma(struct vm_area_struct *vma)
+-{
+-	struct anon_vma_chain *avc;
+-
+-	list_for_each_entry(avc, &vma->anon_vma_chain, same_vma)
+-		anon_rmap_tree_remove(avc, avc->anon_vma);
+-}
+-
+-static void
+-anon_rmap_tree_post_update_vma(struct vm_area_struct *vma)
+-{
+-	struct anon_vma_chain *avc;
+-
+-	list_for_each_entry(avc, &vma->anon_vma_chain, same_vma)
+-		anon_rmap_tree_insert(avc, avc->anon_vma);
+-}
+-
+ /*
+  * vma_prepare() - Helper function for handling locking VMAs prior to altering
+  * @vp: The initialized vma_prepare struct
+@@ -358,16 +333,19 @@ static void vma_prepare(struct vma_prepare *vp)
+ 
+ 	if (vp->anon_vma) {
+ 		anon_vma_lock_write(vp->anon_vma);
+-		anon_rmap_tree_pre_update_vma(vp->vma);
++		anon_rmap_tree_pre_update_vma(vp->vma, vp->anon_pgoff_unchanged);
++		/* The adjacent VMA's start is moved, so its page offset changes. */
+ 		if (vp->adj_next)
+-			anon_rmap_tree_pre_update_vma(vp->adj_next);
++			anon_rmap_tree_pre_update_vma(vp->adj_next, false);
+ 	}
+ 
+ 	if (vp->file) {
+ 		flush_dcache_mmap_lock(vp->mapping);
+-		mapping_rmap_tree_remove(vp->vma, vp->mapping);
++		mapping_rmap_tree_pre_update(vp->vma, vp->mapping,
++					     vp->file_pgoff_unchanged);
+ 		if (vp->adj_next)
+-			mapping_rmap_tree_remove(vp->adj_next, vp->mapping);
++			mapping_rmap_tree_pre_update(vp->adj_next, vp->mapping,
++						     false);
+ 	}
+ 
+ }
+@@ -385,8 +363,10 @@ static void vma_complete(struct vma_prepare *vp, struct vma_iterator *vmi,
+ {
+ 	if (vp->file) {
+ 		if (vp->adj_next)
+-			mapping_rmap_tree_insert(vp->adj_next, vp->mapping);
+-		mapping_rmap_tree_insert(vp->vma, vp->mapping);
++			mapping_rmap_tree_post_update(vp->adj_next, vp->mapping,
++						      false);
++		mapping_rmap_tree_post_update(vp->vma, vp->mapping,
++					      vp->file_pgoff_unchanged);
+ 		flush_dcache_mmap_unlock(vp->mapping);
+ 	}
+ 
+@@ -405,9 +385,9 @@ static void vma_complete(struct vma_prepare *vp, struct vma_iterator *vmi,
+ 	}
+ 
+ 	if (vp->anon_vma) {
+-		anon_rmap_tree_post_update_vma(vp->vma);
++		anon_rmap_tree_post_update_vma(vp->vma, vp->anon_pgoff_unchanged);
+ 		if (vp->adj_next)
+-			anon_rmap_tree_post_update_vma(vp->adj_next);
++			anon_rmap_tree_post_update_vma(vp->adj_next, false);
+ 		anon_vma_unlock_write(vp->anon_vma);
+ 	}
+ 
+@@ -599,6 +579,8 @@ __split_vma(struct vma_iterator *vmi, struct vm_area_struct *vma,
+ 
+ 	init_vma_prep(&vp, vma);
+ 	vp.insert = new;
++	vp.file_pgoff_unchanged = !new_below;
++	vp.anon_pgoff_unchanged = !new_below;
+ 	vma_prepare(&vp);
+ 
+ 	/*
+@@ -1371,6 +1353,8 @@ int vma_shrink(struct vma_iterator *vmi, struct vm_area_struct *vma,
+ 	vma_start_write(vma);
+ 
+ 	init_vma_prep(&vp, vma);
++	vp.file_pgoff_unchanged = true;
++	vp.anon_pgoff_unchanged = true;
+ 	vma_prepare(&vp);
+ 	vma_adjust_trans_huge(vma, vma->vm_start, end, NULL);
+ 
+@@ -3375,11 +3359,11 @@ int expand_upwards(struct vm_area_struct *vma, unsigned long address)
+ 				if (vma_test(vma, VMA_LOCKED_BIT))
+ 					mm->locked_vm += grow;
+ 				vm_stat_account(mm, vma->vm_flags, grow);
+-				anon_rmap_tree_pre_update_vma(vma);
++				anon_rmap_tree_pre_update_vma(vma, true);
+ 				vma->vm_end = address;
+ 				/* Overwrite old entry in mtree. */
+ 				vma_iter_store_overwrite(&vmi, vma);
+-				anon_rmap_tree_post_update_vma(vma);
++				anon_rmap_tree_post_update_vma(vma, true);
+ 
+ 				perf_event_mmap(vma);
+ 			}
+@@ -3452,12 +3436,12 @@ int expand_downwards(struct vm_area_struct *vma, unsigned long address)
+ 				if (vma_test(vma, VMA_LOCKED_BIT))
+ 					mm->locked_vm += grow;
+ 				vm_stat_account(mm, vma->vm_flags, grow);
+-				anon_rmap_tree_pre_update_vma(vma);
++				anon_rmap_tree_pre_update_vma(vma, false);
+ 				vma->vm_start = address;
+ 				vma_sub_pgoff(vma, grow);
+ 				/* Overwrite old entry in mtree. */
+ 				vma_iter_store_overwrite(&vmi, vma);
+-				anon_rmap_tree_post_update_vma(vma);
++				anon_rmap_tree_post_update_vma(vma, false);
+ 
+ 				perf_event_mmap(vma);
+ 			}
+diff --git a/mm/vma.h b/mm/vma.h
+--- a/mm/vma.h
++++ b/mm/vma.h
+@@ -28,6 +28,8 @@ struct vma_prepare {
+ 	struct vm_area_struct *remove2;
+ 
+ 	bool skip_vma_uprobe :1;
++	bool file_pgoff_unchanged :1;
++	bool anon_pgoff_unchanged :1;
+ };
+ 
+ struct unlink_vma_file_batch {
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -182,17 +182,37 @@ struct scan_control {
+ };
+ 
+ #ifdef ARCH_HAS_PREFETCHW
+-#define prefetchw_prev_lru_folio(_folio, _base, _field)			\
+-	do {								\
+-		if ((_folio)->lru.prev != _base) {			\
+-			struct folio *prev;				\
+-									\
+-			prev = lru_to_folio(&(_folio->lru));		\
+-			prefetchw(&prev->_field);			\
+-		}							\
+-	} while (0)
++static inline void prefetchw_prev_lru_folio(struct folio *folio,
++		struct list_head *base)
++{
++	if (folio->lru.prev != base) {
++		struct folio *prev;
++
++		prev = lru_to_folio(&folio->lru);
++		prefetchw(&prev->flags);
++	}
++}
++
++static inline void prefetchw_next_lru_folio(struct folio *folio,
++		struct list_head *base)
++{
++	if (folio->lru.next != base) {
++		struct folio *next;
++
++		next = list_entry(folio->lru.next, struct folio, lru);
++		prefetchw(&next->flags);
++	}
++}
+ #else
+-#define prefetchw_prev_lru_folio(_folio, _base, _field) do { } while (0)
++static inline void prefetchw_prev_lru_folio(struct folio *folio,
++		struct list_head *base)
++{
++}
++
++static inline void prefetchw_next_lru_folio(struct folio *folio,
++		struct list_head *base)
++{
++}
+ #endif
+ 
+ /*
+@@ -783,6 +803,22 @@ cannot_free:
+ 	return 0;
+ }
+ 
++static long __remove_mapping_unfreeze(struct address_space *mapping,
++				      struct folio *folio, bool reclaimed,
++				      struct mem_cgroup *target_memcg)
++{
++	if (__remove_mapping(mapping, folio, reclaimed, target_memcg)) {
++		/*
++		 * Unfreezing the refcount with 1 effectively
++		 * drops the pagecache ref for us without requiring another
++		 * atomic operation.
++		 */
++		folio_ref_unfreeze(folio, 1);
++		return folio_nr_pages(folio);
++	}
++	return 0;
++}
++
+ /**
+  * remove_mapping() - Attempt to remove a folio from its mapping.
+  * @mapping: The address space.
+@@ -797,16 +833,29 @@ cannot_free:
+  */
+ long remove_mapping(struct address_space *mapping, struct folio *folio)
+ {
+-	if (__remove_mapping(mapping, folio, false, NULL)) {
+-		/*
+-		 * Unfreezing the refcount with 1 effectively
+-		 * drops the pagecache ref for us without requiring another
+-		 * atomic operation.
+-		 */
+-		folio_ref_unfreeze(folio, 1);
+-		return folio_nr_pages(folio);
+-	}
+-	return 0;
++	return __remove_mapping_unfreeze(mapping, folio, false, NULL);
++}
++
++/**
++ * remove_mapping_set_shadow() - Remove a folio and record an eviction shadow.
++ * @mapping: The address space.
++ * @folio: The folio to remove.
++ * @target_memcg: The memcg to charge the eviction shadow to; the caller must
++ *                keep it alive across the call.
++ *
++ * Like remove_mapping(), but stores a workingset eviction shadow the way page
++ * reclaim does, so that a later refault can be detected and the folio
++ * re-activated.
++ * Return: The number of pages removed from the mapping.  0 if the folio
++ * could not be removed.
++ * Context: The caller should have a single refcount on the folio and
++ * hold its lock.
++ */
++long remove_mapping_set_shadow(struct address_space *mapping,
++			       struct folio *folio,
++			       struct mem_cgroup *target_memcg)
++{
++	return __remove_mapping_unfreeze(mapping, folio, true, target_memcg);
+ }
+ 
+ /**
+@@ -1259,6 +1308,8 @@ retry:
+ 		 */
+ 		if (folio_test_anon(folio) && folio_test_swapbacked(folio) &&
+ 				!folio_test_swapcache(folio)) {
++			int ret;
++
+ 			if (!(sc->gfp_mask & __GFP_IO))
+ 				goto keep_locked;
+ 			if (folio_maybe_dma_pinned(folio))
+@@ -1277,11 +1328,14 @@ retry:
+ 				    split_folio_to_list(folio, folio_list))
+ 					goto activate_locked;
+ 			}
+-			if (folio_alloc_swap(folio)) {
++			ret = folio_alloc_swap(folio);
++			if (ret) {
+ 				int __maybe_unused order = folio_order(folio);
+ 
+ 				if (!folio_test_large(folio))
+ 					goto activate_locked_split;
++				if (ret != -E2BIG)
++					goto activate_locked;
+ 				/* Fallback to swap normal pages */
+ 				if (split_folio_to_list(folio, folio_list))
+ 					goto activate_locked;
+@@ -1695,7 +1749,7 @@ static unsigned long isolate_lru_folios(unsigned long nr_to_scan,
+ 		struct folio *folio;
+ 
+ 		folio = lru_to_folio(src);
+-		prefetchw_prev_lru_folio(folio, src, flags);
++		prefetchw_prev_lru_folio(folio, src);
+ 
+ 		nr_pages = folio_nr_pages(folio);
+ 		total_scan += nr_pages;
+@@ -3300,21 +3354,21 @@ static int folio_update_gen(struct folio *folio, int gen, int *type,
+ 	return ((old_flags & LRU_GEN_MASK) >> LRU_GEN_PGOFF) - 1;
+ }
+ 
+-/* protect pages accessed multiple times through file descriptors */
+-static int folio_inc_gen(struct lruvec *lruvec, struct folio *folio)
++static int __folio_inc_gen(struct folio *folio, int old_gen, bool *increased)
+ {
+-	int type = folio_is_file_lru(folio);
+-	struct lru_gen_folio *lrugen = &lruvec->lrugen;
+-	int new_gen, old_gen = lru_gen_from_seq(lrugen->min_seq[type]);
+ 	unsigned long new_flags, old_flags = READ_ONCE(folio->flags.f);
++	int new_gen;
+ 
+ 	VM_WARN_ON_ONCE_FOLIO(!(old_flags & LRU_GEN_MASK), folio);
+ 
+ 	do {
+ 		new_gen = ((old_flags & LRU_GEN_MASK) >> LRU_GEN_PGOFF) - 1;
+ 		/* folio_update_gen() has promoted this page? */
+-		if (new_gen >= 0 && new_gen != old_gen)
++		if (new_gen >= 0 && new_gen != old_gen) {
++			if (increased)
++				*increased = false;
+ 			return new_gen;
++		}
+ 
+ 		new_gen = (old_gen + 1) % MAX_NR_GENS;
+ 
+@@ -3322,8 +3376,22 @@ static int folio_inc_gen(struct lruvec *lruvec, struct folio *folio)
+ 		new_flags |= (new_gen + 1UL) << LRU_GEN_PGOFF;
+ 	} while (!try_cmpxchg(&folio->flags.f, &old_flags, new_flags));
+ 
+-	lru_gen_update_size(lruvec, folio, old_gen, new_gen);
++	if (increased)
++		*increased = true;
++	return new_gen;
++}
+ 
++/* protect pages accessed multiple times through file descriptors */
++static int folio_inc_gen(struct lruvec *lruvec, struct folio *folio)
++{
++	int type = folio_is_file_lru(folio);
++	struct lru_gen_folio *lrugen = &lruvec->lrugen;
++	int new_gen, old_gen = lru_gen_from_seq(lrugen->min_seq[type]);
++	bool gen_increased;
++
++	new_gen = __folio_inc_gen(folio, old_gen, &gen_increased);
++	if (gen_increased)
++		lru_gen_update_size(lruvec, folio, old_gen, new_gen);
+ 	return new_gen;
+ }
+ 
+@@ -3901,6 +3969,19 @@ static void clear_mm_walk(void)
+ 		kfree(walk);
+ }
+ 
++static inline void flush_lru_batch(struct list_head *head, struct list_head **batch_end,
++				   struct list_head *dst)
++{
++	LIST_HEAD(movable);
++
++	if (!*batch_end)
++		return;
++
++	list_cut_position(&movable, head, *batch_end);
++	list_splice_tail_init(&movable, dst);
++	*batch_end = NULL;
++}
++
+ static bool inc_min_seq(struct lruvec *lruvec, int type, int swappiness)
+ {
+ 	int zone;
+@@ -3908,6 +3989,7 @@ static bool inc_min_seq(struct lruvec *lruvec, int type, int swappiness)
+ 	struct lru_gen_folio *lrugen = &lruvec->lrugen;
+ 	int hist = lru_hist_from_seq(lrugen->min_seq[type]);
+ 	int new_gen, old_gen = lru_gen_from_seq(lrugen->min_seq[type]);
++	int target_gen = (old_gen + 1) % MAX_NR_GENS;
+ 
+ 	/* For file type, skip the check if swappiness is anon only */
+ 	if (type && (swappiness == SWAPPINESS_ANON_ONLY))
+@@ -3917,35 +3999,63 @@ static bool inc_min_seq(struct lruvec *lruvec, int type, int swappiness)
+ 	if (!type && !swappiness)
+ 		goto done;
+ 
++	VM_WARN_ON_ONCE(get_nr_gens(lruvec, type) != MAX_NR_GENS);
++	VM_WARN_ON_ONCE(lru_gen_is_active(lruvec, old_gen) !=
++			lru_gen_is_active(lruvec, target_gen));
+ 	/* prevent cold/hot inversion if the type is evictable */
+ 	for (zone = 0; zone < MAX_NR_ZONES; zone++) {
++		struct list_head *target_list = &lrugen->folios[target_gen][type][zone];
+ 		struct list_head *head = &lrugen->folios[old_gen][type][zone];
++		struct list_head *pos = head->next;
++		struct list_head *batch_end = NULL;
++		long delta = 0;
+ 
+-		while (!list_empty(head)) {
+-			struct folio *folio = lru_to_folio(head);
++		while (pos != head) {
++			struct folio *folio = list_entry(pos, struct folio, lru);
++			long nr_pages = folio_nr_pages(folio);
+ 			int refs = folio_lru_refs(folio);
+ 			bool workingset = folio_test_workingset(folio);
++			bool gen_increased;
+ 
+ 			VM_WARN_ON_ONCE_FOLIO(folio_test_unevictable(folio), folio);
+ 			VM_WARN_ON_ONCE_FOLIO(folio_test_active(folio), folio);
+ 			VM_WARN_ON_ONCE_FOLIO(folio_is_file_lru(folio) != type, folio);
+ 			VM_WARN_ON_ONCE_FOLIO(folio_zonenum(folio) != zone, folio);
+ 
+-			new_gen = folio_inc_gen(lruvec, folio);
+-			list_move_tail(&folio->lru, &lrugen->folios[new_gen][type][zone]);
++			prefetchw_next_lru_folio(folio, head);
++			pos = pos->next;
++			new_gen = __folio_inc_gen(folio, old_gen, &gen_increased);
++			/*
++			 * If gen_increased is false, this is a promotion. Put folios
++			 * at the head of the promoted gen. Otherwise, put them at
++			 * the tail of the second-oldest gen.
++			 */
++			if (gen_increased) {
++				delta += nr_pages;
++				batch_end = &folio->lru;
+ 
+-			/* don't count the workingset being lazily promoted */
+-			if (refs + workingset != BIT(LRU_REFS_WIDTH) + 1) {
+-				int tier = lru_tier_from_refs(refs, workingset);
+-				int delta = folio_nr_pages(folio);
++				/* don't count the workingset being lazily promoted */
++				if (refs + workingset != BIT(LRU_REFS_WIDTH) + 1) {
++					int tier = lru_tier_from_refs(refs, workingset);
+ 
+-				WRITE_ONCE(lrugen->protected[hist][type][tier],
+-					   lrugen->protected[hist][type][tier] + delta);
++					WRITE_ONCE(lrugen->protected[hist][type][tier],
++						   lrugen->protected[hist][type][tier] + nr_pages);
++				}
++			} else {
++				flush_lru_batch(head, &batch_end, target_list);
++				list_move(&folio->lru, &lrugen->folios[new_gen][type][zone]);
+ 			}
+-
+ 			if (!--remaining)
+-				return false;
++				break;
+ 		}
++		flush_lru_batch(head, &batch_end, target_list);
++
++		WRITE_ONCE(lrugen->nr_pages[old_gen][type][zone],
++			   lrugen->nr_pages[old_gen][type][zone] - delta);
++		WRITE_ONCE(lrugen->nr_pages[target_gen][type][zone],
++			   lrugen->nr_pages[target_gen][type][zone] + delta);
++		if (!remaining)
++			return false;
+ 	}
+ done:
+ 	reset_ctrl_pos(lruvec, type, true);
+diff --git a/mm/zswap.c b/mm/zswap.c
+--- a/mm/zswap.c
++++ b/mm/zswap.c
+@@ -228,10 +228,15 @@ static bool zswap_has_pool;
+ /* One swap address space for each 64M swap space */
+ #define ZSWAP_ADDRESS_SPACE_SHIFT 14
+ #define ZSWAP_ADDRESS_SPACE_PAGES (1 << ZSWAP_ADDRESS_SPACE_SHIFT)
++
++static inline struct xarray *zswap_tree(int type, pgoff_t offset)
++{
++	return &zswap_trees[type][offset >> ZSWAP_ADDRESS_SPACE_SHIFT];
++}
++
+ static inline struct xarray *swap_zswap_tree(swp_entry_t swp)
+ {
+-	return &zswap_trees[swp_type(swp)][swp_offset(swp)
+-		>> ZSWAP_ADDRESS_SPACE_SHIFT];
++	return zswap_tree(swp_type(swp), swp_offset(swp));
+ }
+ 
+ #define zswap_pool_debug(msg, p)			\
+@@ -1003,8 +1008,8 @@ static int zswap_writeback_entry(struct zswap_entry *entry,
+ 		return -ENOENT;
+ 
+ 	mpol = get_task_policy(current);
+-	folio = swap_cache_alloc_folio(swpentry, GFP_KERNEL, BIT(0), NULL, mpol,
+-				       NO_INTERLEAVE_INDEX);
++	folio = __swap_cache_alloc_folio(swpentry, GFP_KERNEL, BIT(0), NULL, mpol,
++					 NO_INTERLEAVE_INDEX);
+ 	put_swap_device(si);
+ 
+ 	/*
+@@ -1017,6 +1022,8 @@ static int zswap_writeback_entry(struct zswap_entry *entry,
+ 	if (IS_ERR(folio))
+ 		return PTR_ERR(folio);
+ 
++	folio_clear_active(folio);
++
+ 	/*
+ 	 * folio is locked, and the swapcache is now secured against
+ 	 * concurrent swapping to and from the slot, and concurrent
+@@ -1029,12 +1036,12 @@ static int zswap_writeback_entry(struct zswap_entry *entry,
+ 	tree = swap_zswap_tree(swpentry);
+ 	if (entry != xa_load(tree, offset)) {
+ 		ret = -ENOMEM;
+-		goto out;
++		goto err;
+ 	}
+ 
+ 	if (!zswap_decompress(entry, folio)) {
+ 		ret = -EIO;
+-		goto out;
++		goto err;
+ 	}
+ 
+ 	xa_erase(tree, offset);
+@@ -1048,18 +1055,30 @@ static int zswap_writeback_entry(struct zswap_entry *entry,
+ 	/* folio is up to date */
+ 	folio_mark_uptodate(folio);
+ 
+-	/* move it to the tail of the inactive list after end_writeback */
+-	folio_set_reclaim(folio);
++	folio_set_dropbehind(folio);
++
++	/*
++	 * Drop our reference before starting writeback so the swap cache holds
++	 * the only one: the drop in folio_end_writeback() needs that for
++	 * remove_mapping_set_shadow() to succeed, otherwise the folio is
++	 * handed back to reclaim instead.
++	 *
++	 * Nothing can free the folio in the meantime: we hold the folio lock
++	 * until writeback starts, PG_writeback then blocks swap cache removal,
++	 * and folio_end_writeback() takes its own reference before clearing
++	 * PG_writeback and donates it to the drop.
++	 */
++	folio_put(folio);
+ 
+ 	/* start writeback */
+-	__swap_writepage(&ctx, folio);
++	__swap_writeout(&ctx, folio);
+ 	swap_write_submit(&ctx);
+ 
+-out:
+-	if (ret) {
+-		swap_cache_del_folio(folio);
+-		folio_unlock(folio);
+-	}
++	return 0;
++
++err:
++	swap_cache_del_folio(folio);
++	folio_unlock(folio);
+ 	folio_put(folio);
+ 	return ret;
+ }
+@@ -1556,19 +1575,8 @@ check_old:
+ 	 * offsets corresponding to each page of the folio. Otherwise,
+ 	 * writeback could overwrite the new data in the swapfile.
+ 	 */
+-	if (!ret) {
+-		unsigned type = swp_type(swp);
+-		pgoff_t offset = swp_offset(swp);
+-		struct zswap_entry *entry;
+-		struct xarray *tree;
+-
+-		for (index = 0; index < nr_pages; ++index) {
+-			tree = swap_zswap_tree(swp_entry(type, offset + index));
+-			entry = xa_erase(tree, offset + index);
+-			if (entry)
+-				zswap_entry_free(entry);
+-		}
+-	}
++	if (!ret)
++		zswap_invalidate(swp_type(swp), swp_offset(swp), nr_pages);
+ 
+ 	return ret;
+ }
+@@ -1674,18 +1682,25 @@ int zswap_load(struct folio *folio)
+ 	return 0;
+ }
+ 
+-void zswap_invalidate(swp_entry_t swp)
++void zswap_invalidate(int type, pgoff_t offset, unsigned long nr_entries)
+ {
+-	pgoff_t offset = swp_offset(swp);
+-	struct xarray *tree = swap_zswap_tree(swp);
+ 	struct zswap_entry *entry;
++	struct xarray *tree;
++	unsigned long i;
+ 
+-	if (xa_empty(tree))
++	if (zswap_never_enabled())
+ 		return;
+ 
+-	entry = xa_erase(tree, offset);
+-	if (entry)
+-		zswap_entry_free(entry);
++	for (i = 0; i < nr_entries; i++) {
++		tree = zswap_tree(type, offset + i);
++
++		if (xa_empty(tree))
++			continue;
++
++		entry = xa_erase(tree, offset + i);
++		if (entry)
++			zswap_entry_free(entry);
++	}
+ }
+ 
+ int zswap_swapon(int type, unsigned long nr_pages)
