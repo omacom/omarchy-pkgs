@@ -283,6 +283,78 @@ class OrchestrationTests(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("self-test takes no additional", err.getvalue())
 
+    def test_self_writing_shadowed_hook_lifts_pkgrel_and_rolls_back_on_stale_official(self):
+        import tarfile
+
+        def make_db(dest: Path, entries: list[tuple[str, str]]) -> None:
+            with tarfile.open(dest, "w:gz") as tf:
+                for name, version in entries:
+                    desc = f"%NAME%\n{name}\n\n%VERSION%\n{version}\n".encode()
+                    info = tarfile.TarInfo(f"{name}-{version}/desc")
+                    info.size = len(desc)
+                    tf.addfile(info, io.BytesIO(desc))
+
+        root = self.root / "self-writing-shadow"
+        pkgbuilds = root / "pkgbuilds"
+        (root / "release").mkdir(parents=True)
+        (root / "release/shadowed-packages.txt").write_text("nvidia-utils\nlib32-nvidia-utils\n", encoding="utf-8")
+
+        empty_db = root / "empty.db"
+        x86_db = root / "x86.db"
+        make_db(empty_db, [])
+        make_db(x86_db, [("nvidia-utils", "620.90.01-2"), ("lib32-nvidia-utils", "620.90.01-3")])
+
+        class FakeFetcher:
+            def __init__(self, db_path: Path) -> None:
+                self.db_path = db_path
+
+            def file(self, url: str) -> Path:
+                if url.endswith("/extra.db") and "x86_64" in url:
+                    return self.db_path
+                return empty_db
+
+        hook = (
+            "#!/bin/bash\nset -euo pipefail\n"
+            "sed -i -e 's/^pkgver=.*/pkgver=620.90.01/' -e 's/^pkgrel=.*/pkgrel=1/' PKGBUILD ../lib32-nvidia-utils/PKGBUILD\n"
+            "echo '{}'\n"
+        )
+        nu_pb = write_pkg(
+            pkgbuilds, "nvidia-utils",
+            "pkgname=nvidia-utils\npkgver=620.85.02\npkgrel=2\narch=('x86_64')\n",
+            {"source": "local", "lockstep": "nvidia"},
+            hook=hook,
+        ) / "PKGBUILD"
+        lib32_pb = write_pkg(
+            pkgbuilds, "lib32-nvidia-utils",
+            "pkgname=lib32-nvidia-utils\npkgver=620.85.02\npkgrel=1.1\narch=('x86_64')\n",
+            {"source": "local", "lockstep": "nvidia"},
+        ) / "PKGBUILD"
+
+        runner = su.SyncRunner(pkgbuilds, "all", FakeFetcher(x86_db), dict(os.environ))
+        with contextlib.redirect_stdout(io.StringIO()):
+            runner.sync_package("nvidia-utils")
+        self.assertEqual(runner.failed, 0)
+        self.assertEqual(su.read_pkgbuild_scalar(nu_pb, "pkgver"), "620.90.01")
+        self.assertEqual(su.read_pkgbuild_scalar(nu_pb, "pkgrel"), "3")
+        self.assertEqual(su.read_pkgbuild_scalar(lib32_pb, "pkgver"), "620.90.01")
+        self.assertEqual(su.read_pkgbuild_scalar(lib32_pb, "pkgrel"), "3.1")
+
+        # Stale official version (621.00.00-1 > 620.90.01) must fail and roll back both recipes
+        stale_db = root / "stale.db"
+        make_db(stale_db, [("nvidia-utils", "621.00.00-1")])
+        nu_orig = "pkgname=nvidia-utils\npkgver=620.85.02\npkgrel=2\narch=('x86_64')\n"
+        lib32_orig = "pkgname=lib32-nvidia-utils\npkgver=620.85.02\npkgrel=1.1\narch=('x86_64')\n"
+        nu_pb.write_text(nu_orig, encoding="utf-8")
+        lib32_pb.write_text(lib32_orig, encoding="utf-8")
+        err = io.StringIO()
+        runner2 = su.SyncRunner(pkgbuilds, "all", FakeFetcher(stale_db), dict(os.environ))
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            runner2.sync_package("nvidia-utils")
+        self.assertEqual(runner2.failed, 1)
+        self.assertIn("behind official 621.00.00-1", err.getvalue())
+        self.assertEqual(nu_pb.read_text(encoding="utf-8"), nu_orig)
+        self.assertEqual(lib32_pb.read_text(encoding="utf-8"), lib32_orig)
+
 
 class NetrcTests(unittest.TestCase):
     def setUp(self):

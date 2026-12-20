@@ -125,9 +125,10 @@ responses. Run it before merging a change.
 
 The box also keeps the repo's clock. GitHub's `on: schedule` started these
 workflows 3 to 7 hours late and fired an hourly one about once every four
-hours, so they have no cron. A systemd timer per schedule runs
-`ci/dispatch.sh <name>`, which starts the workflow with `workflow_dispatch`
-on `master`.
+hours, so the sync and builder-image workflows have no GitHub cron (`check-shadowed.yml`
+and `simulate-world.yml` retain their GitHub `on: schedule` as a backstop). A
+systemd timer per schedule runs `ci/dispatch.sh <name>`, which starts the
+workflow with `workflow_dispatch` on `master`.
 
 | Timer | UTC | Starts |
 |---|---|---|
