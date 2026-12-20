@@ -451,6 +451,20 @@ class SyncRebuildsTest(unittest.TestCase):
         self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
         self.assertEqual(self.pkgrel_of(p_split), "1.2")
 
+        # Tracked AUR package lifted across an integer pkgrel boundary preserves base via pkgrel.offset.
+        root3 = self.make_root("shadowed-aur-offset")
+        p_aur_lift = self.add_pkg(
+            root3, "t-aur-shadow", "2.7",
+            {"source": "aur", "pkgrel": {"suffix": 7, "offset": 1}, "rebuild_on": ["libdisplay-info"], "rebuilt_against": {"x86_64": {"libdisplay-info": "0.3.0-1"}}},
+            pkgver="1.0", arches="x86_64",
+        )
+        self.stub_pacman(root3, {"libdisplay-info": "0.4.0-1", "t-aur-shadow": "1.0-4"})
+        self.stub_curl(root3, channels={("edge", "x86_64"): {"t-aur-shadow": "1.0-2.7"}})
+        res3 = self.run_sync(root3, arches="x86_64")
+        self.assertEqual(res3.returncode, 0, res3.stdout + res3.stderr)
+        self.assertEqual(self.pkgrel_of(p_aur_lift), "4.1")
+        self.assertEqual(self.meta_of(p_aur_lift)["pkgrel"], {"suffix": 1, "offset": 3})
+
 
 if __name__ == "__main__":
     unittest.main()
