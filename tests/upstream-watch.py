@@ -225,6 +225,7 @@ b2sums=('old' 'local-b2')
         git = ['git', '-C', str(repo), '-c', 'user.name=Test', '-c', 'user.email=test@example.test']
         old = {**os.environ, 'GIT_COMMITTER_DATE': '2020-01-01T00:00:00+00:00', 'GIT_AUTHOR_DATE': '2020-01-01T00:00:00+00:00'}
         subprocess.run(['git', 'init', '-q', '-b', 'main', str(repo)], check=True)
+        subprocess.run(['git', '-C', str(repo), 'config', 'uploadpack.allowFilter', 'true'], check=True)
         shas = []
         def commit(index, env):
             (repo / 'source').write_text(f'revision {index}')
@@ -386,6 +387,27 @@ os.execv(os.environ['REAL_GIT'], ['git', *args])
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn('Lockstep violation', result.stdout + result.stderr)
         self.assertEqual(before, {p: p.read_bytes() for p in before})
+
+    def test_unscoped_lane_still_catches_split_branch_pair(self):
+        packages, tip, sync = self.branch_sync_fixture()
+        metadata = packages / "settings-dev/.omarchy/package.json"
+        metadata.write_text(metadata.read_text().replace("\"auto_merge\": true", "\"auto_merge\": false"))
+        before = {p: p.read_bytes() for p in packages.glob("*/PKGBUILD")}
+        result = sync("--lane", "auto-merge")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("Lockstep violation", result.stdout + result.stderr)
+        self.assertEqual(before, {p: p.read_bytes() for p in before})
+
+    def test_unrelated_lane_ignores_out_of_lane_skew_and_skips_quietly(self):
+        packages, tip, sync = self.branch_sync_fixture()
+        # Skew the auto-merge pair on disk; five-minute has no packages and must
+        # neither snapshot nor fail on out-of-lane recipes.
+        other = packages / "settings-dev/PKGBUILD"
+        other.write_text(other.read_text().replace("_commit=", "_commit=deadbeef00000000000000000000000000000000 # "))
+        result = sync("--lane", "five-minute")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("Lockstep violation", result.stdout + result.stderr)
+        self.assertNotIn("not in the five-minute lane", result.stdout)
 
     def test_git_branch_tag_template_requires_tag_pattern(self):
         base = {'git_branch': 'https://example.test/tool.git', 'branch': 'main'}

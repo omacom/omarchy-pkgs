@@ -1,7 +1,7 @@
-# Signed aarch64 EFI kernel image (stubble-wrapped vmlinuz.efi + Qualcomm DTBs
+# Signed aarch64 EFI kernel image (systemd-stub-wrapped vmlinuz.efi + Qualcomm DTBs
 # and SMBIOS HWIDs) for Omarchy UEFI Secure Boot Type 1 entries.
 #
-# Wraps linux-omarchy's zboot vmlinuz.efi with stubble-omarchy and every
+# Wraps linux-omarchy's zboot vmlinuz.efi with systemd-stub-omarchy and every
 # Snapdragon .dtb from linux-omarchy-dtbs-build plus SMBIOS .hwids (with zero
 # embedded .cmdline or .initrd), installing /usr/lib/modules/<kver>/vmlinuz.efi.signed
 # beside Limine's raw ARM64 Image (/usr/lib/modules/<kver>/vmlinuz).
@@ -13,7 +13,7 @@
 pkgname=linux-omarchy-efi-signed
 _kernel=linux-omarchy
 pkgver=7.3
-pkgrel=2
+pkgrel=28
 pkgdesc="Omarchy-signed aarch64 EFI kernel image with embedded Snapdragon device trees"
 arch=('aarch64')
 url='https://omarchy.org'
@@ -22,7 +22,7 @@ makedepends=(
   "$_kernel"
   "$_kernel-dtbs"
   "$_kernel-dtbs-build"
-  'stubble-omarchy'
+  'systemd-stub-omarchy'
   'systemd'
   'systemd-ukify'
 )
@@ -51,7 +51,7 @@ build() {
   local kver vmlinuz_efi stub dtb_dir hwids_dir dtb
   kver=$(_find_kver)
   vmlinuz_efi="/usr/lib/modules/$kver/vmlinuz.efi"
-  stub="/usr/lib/stubble-omarchy/stubbleaa64.efi"
+  stub="/usr/lib/systemd-stub-omarchy/linuxaa64.efi.stub"
   dtb_dir="/usr/share/$_kernel-dtbs/qcom"
   hwids_dir="/usr/lib/systemd/boot/hwids/aa64"
 
@@ -71,28 +71,43 @@ build() {
     return 1
   fi
 
-  # Pin PE COFF TimeDateStamp and explicit --os-release so clean rebuilds
-  # produce the exact same unsigned EFI SHA-256 regardless of builder host.
-  export SOURCE_DATE_EPOCH
-  SOURCE_DATE_EPOCH=$(stat -c %Y "$vmlinuz_efi")
+  # Include both the global uki,1 entry and our vendor uki.omarchy entry
+  # (passing --sbat replaces ukify's default STUB_SBAT).
+  local sbat
+  sbat=$(printf '%s\n' \
+    'sbat,1,SBAT Version,sbat,1,https://github.com/rhboot/shim/blob/main/SBAT.md' \
+    'uki,1,UKI,uki,1,https://uapi-group.org/specifications/specs/unified_kernel_image/' \
+    "uki.omarchy,1,Omarchy,$pkgname,$pkgver-$pkgrel,https://omarchy.org")
 
+  # Pass explicit --os-release so clean rebuilds produce the same unsigned EFI
+  # SHA-256 regardless of builder host (TimeDateStamp comes from the stub).
   ukify build \
     --stub="$stub" \
     --linux="$vmlinuz_efi" \
     --uname="$kver" \
     --os-release=$'ID=omarchy\nNAME=Omarchy' \
+    --sbat="$sbat" \
     --hwids="$hwids_dir" \
     "${dtb_args[@]}" \
     --output="$srcdir/vmlinuz.efi.signed"
 
-  # Fail closed if ukify accidentally baked in a cmdline or initrd, or omitted
-  # the required .linux/.hwids/.dtbauto/.sbat sections.
-  python3 - "$srcdir/vmlinuz.efi.signed" <<'PY'
+  # Fail closed if ukify accidentally baked in a cmdline or initrd, omitted
+  # required sections, or dropped the vendor uki.omarchy SBAT entry.
+  python3 - "$srcdir/vmlinuz.efi.signed" "$pkgname" "$pkgver-$pkgrel" <<'PY'
 import sys, pefile
 
 pe = pefile.PE(sys.argv[1])
+pkgname, fullver = sys.argv[2], sys.argv[3]
 if pe.FILE_HEADER.Machine != 0xAA64:
     raise SystemExit(f"unexpected PE machine 0x{pe.FILE_HEADER.Machine:04x}")
+if not (pe.OPTIONAL_HEADER.DllCharacteristics & 0x0100):
+    raise SystemExit(
+        f"missing NX_COMPAT (0x0100) in DllCharacteristics: 0x{pe.OPTIONAL_HEADER.DllCharacteristics:04x}"
+    )
+for s in pe.sections:
+    if (s.Characteristics & 0x80000000) and (s.Characteristics & 0x20000000):
+        name = s.Name.rstrip(b"\x00").decode("ascii", "replace")
+        raise SystemExit(f"writable+executable section breaks UEFI NX: {name}")
 names = [s.Name.rstrip(b"\x00").decode("ascii", "replace") for s in pe.sections]
 for forbidden in (".cmdline", ".initrd"):
     if forbidden in names:
@@ -102,6 +117,16 @@ for required in (".linux", ".hwids", ".sbat", ".uname"):
         raise SystemExit(f"required section missing from kernel image: {required}")
 if names.count(".dtbauto") == 0:
     raise SystemExit("no .dtbauto sections embedded")
+sbat_sec = next(s for s in pe.sections if s.Name.rstrip(b"\x00") == b".sbat")
+sbat_lines = sbat_sec.get_data().rstrip(b"\x00").decode("utf-8").splitlines()
+expected_uki = f"uki.omarchy,1,Omarchy,{pkgname},{fullver},https://omarchy.org"
+if not sbat_lines or not sbat_lines[0].startswith("sbat,1,"):
+    raise SystemExit(f"missing sbat,1 header on line 0: {sbat_lines}")
+for prefix in ("systemd-stub,", "systemd-stub.omarchy,", "uki,1,"):
+    if not any(line.startswith(prefix) for line in sbat_lines):
+        raise SystemExit(f"missing SBAT entry starting with {prefix!r}: {sbat_lines}")
+if expected_uki not in sbat_lines:
+    raise SystemExit(f"missing vendor UKI SBAT entry {expected_uki!r}: {sbat_lines}")
 PY
 }
 
@@ -112,10 +137,12 @@ package() {
   dtbs_from=$(pacman -Q "$_kernel-dtbs") || return
   pkgdesc+=" (built from ${built_from/ / }, ${dtbs_from/ / })"
 
-  # Never install a newer signed kernel image beside an older kernel, while
-  # avoiding hard-blocking pacman -Syu if linux-omarchy moves ahead before the
-  # matching detached HSM signature lands.
-  depends=("$_kernel>=${built_from#* }")
+  # Pin the exact kernel version this signed image wraps. Allowing
+  # linux-omarchy to advance ahead of linux-omarchy-efi-signed deletes the old
+  # /usr/lib/modules/<kver>/ while omarchy-boot-sync refuses to publish an
+  # unsigned newer kernel under Secure Boot, leaving the old signed entry to
+  # boot without modules into emergency mode.
+  depends=("linux-omarchy=${built_from#* }")
 
   install -Dm644 "$srcdir/vmlinuz.efi.signed" \
     "$pkgdir/usr/lib/modules/$kver/vmlinuz.efi.signed"

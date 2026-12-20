@@ -1,5 +1,5 @@
 const assert = require('node:assert/strict');
-const { readdirSync, readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync } = require('node:fs');
+const { readdirSync, readFileSync, symlinkSync, writeFileSync, mkdirSync, mkdtempSync, rmSync } = require('node:fs');
 const { join } = require('node:path');
 const { tmpdir } = require('node:os');
 const { test } = require('node:test');
@@ -24,8 +24,11 @@ const run = (id, path, overrides = {}) => ({
   ...overrides,
 });
 
-function fixture(initial = [run(1, TESTS, { created_at: earlier }), run(2, SHADOWED, { created_at: earlier }), run(3, BUILD)], options = {}) {
-  const state = { pr: clone(pr), runs: clone(initial), approved: [], reads: 0, tick: 0, transitions: [] };
+function fixture(initial = [run(1, TESTS, { created_at: earlier }), run(2, SHADOWED, { created_at: earlier }), run(3, BUILD, { created_at: earlier })], options = {}) {
+  const state = {
+    pr: clone(pr), runs: clone(initial), jobs: clone(options.jobs ?? {}),
+    approved: [], reran: [], reads: 0, tick: 0,
+  };
   const repo = { owner: 'omacom', repo: 'omarchy-pkgs' };
   const github = {
     rest: {
@@ -37,11 +40,7 @@ function fixture(initial = [run(1, TESTS, { created_at: earlier }), run(2, SHADO
       } },
       actions: {
         listWorkflowRunsForRepo() {},
-        getWorkflowRun: async ({ run_id }) => {
-          const current = state.runs.find(run => run.id === run_id);
-          state.transitions.push([run_id, current.status]);
-          return { data: clone(current) };
-        },
+        listJobsForWorkflowRun() {},
         approveWorkflowRun: async args => {
           assert.deepEqual(args, { ...repo, run_id: args.run_id });
           options.onApprove?.(state, args.run_id);
@@ -51,12 +50,27 @@ function fixture(initial = [run(1, TESTS, { created_at: earlier }), run(2, SHADO
           current.status = 'queued';
           current.conclusion = null;
         },
+        reRunWorkflow: async args => {
+          assert.deepEqual(args, { ...repo, run_id: args.run_id });
+          options.onRerun?.(state, args.run_id);
+          const current = state.runs.find(run => run.id === args.run_id);
+          assert.equal(current.status, 'completed');
+          state.reran.push(current.id);
+          current.status = 'queued';
+          current.conclusion = null;
+        },
       },
     },
     paginate: async (method, args) => {
-      assert.equal(method, github.rest.actions.listWorkflowRunsForRepo);
-      assert.deepEqual(args, { ...repo, event: 'pull_request', head_sha: pr.head.sha, per_page: 100 });
-      return clone(state.runs).reverse(); // GitHub returns newest first.
+      if (method === github.rest.actions.listWorkflowRunsForRepo) {
+        assert.deepEqual(args, { ...repo, event: 'pull_request', head_sha: pr.head.sha, per_page: 100 });
+        return clone(state.runs).reverse(); // GitHub returns newest first.
+      }
+      if (method === github.rest.actions.listJobsForWorkflowRun) {
+        assert.deepEqual(args, { ...repo, run_id: args.run_id, filter: 'latest', per_page: 100 });
+        return clone(state.jobs[args.run_id] ?? []);
+      }
+      assert.fail('unexpected paginate method');
     },
   };
   const invoke = overrides => approve({
@@ -99,47 +113,83 @@ test('a first-time fork PR with only held opened/synchronize runs approves build
   }
 });
 
-test('waits for the label-triggered build instead of stopping at the old build', async () => {
-  const { state, invoke } = fixture([
-    run(1, BUILD, { created_at: earlier }), run(2, TESTS, { created_at: earlier }),
-    run(3, SHADOWED, { created_at: earlier }),
-  ], {
-    onSleep(state) {
-      if (state.tick === 2) {
-        assert.deepEqual(state.approved, []);
-        state.runs.push(run(4, BUILD));
-      }
-    },
-    queueUntil: 4,
-    onApprove(state, id) {
-      if (id === 4) assert.equal(state.runs.find(run => run.id === 1).status, 'in_progress');
-    },
-  });
-  await invoke({ attempts: 10 });
-  assert.deepEqual(state.approved, [1, 2, 3, 4]);
-  assert.ok(state.transitions.some(([id, status]) => id === 1 && status === 'queued'));
+test('reruns a build that completed at Awaiting build approval for unvouched or newly vouched authors', async () => {
+  for (const vouchStatus of ['unknown', 'vouched', 'collaborator']) {
+    const { state, invoke } = fixture([
+      run(1, TESTS, { created_at: earlier, conclusion: 'success' }),
+      run(2, SHADOWED, { created_at: earlier, conclusion: 'success' }),
+      run(3, BUILD, { created_at: earlier, status: 'completed', conclusion: 'success' }),
+    ], {
+      jobs: { 3: [{ name: 'gate', conclusion: 'success' }, { name: 'Awaiting build approval', conclusion: 'success' }] },
+    });
+    await invoke({ vouchStatus });
+    assert.deepEqual(state.approved, [], vouchStatus);
+    assert.deepEqual(state.reran, [3], vouchStatus);
+  }
 });
 
-test('approves a late label-triggered build arriving after fallback approval', async () => {
-  const { state, invoke } = fixture([
-    run(1, BUILD, { created_at: earlier }),
-    run(2, TESTS, { created_at: earlier, conclusion: 'success' }),
-    run(3, SHADOWED, { created_at: earlier, conclusion: 'success' }),
+test('waits for an in-flight gate to finish at Awaiting build approval before rerunning, but skips rerun when changes already started', async () => {
+  const awaiting = fixture([
+    run(1, TESTS, { created_at: earlier, conclusion: 'success' }),
+    run(2, SHADOWED, { created_at: earlier, conclusion: 'success' }),
+    run(3, BUILD, { created_at: earlier, status: 'in_progress', conclusion: null }),
   ], {
+    jobs: { 3: [{ name: 'gate', status: 'in_progress', conclusion: null }] },
     onSleep(state) {
-      if (state.tick === 4) {
-        assert.deepEqual(state.approved, [1]);
-        state.runs.push(run(4, BUILD));
+      if (state.tick === 2) {
+        state.runs[2].status = 'completed';
+        state.runs[2].conclusion = 'success';
+        state.jobs[3] = [
+          { name: 'gate', status: 'completed', conclusion: 'success' },
+          { name: 'Awaiting build approval', status: 'completed', conclusion: 'success' },
+        ];
       }
     },
-    queueUntil: 5,
-    onApprove(state, id) {
-      if (id === 4) assert.equal(state.runs.find(run => run.id === 1).status, 'in_progress');
-    },
   });
-  await invoke({ attempts: 10 });
-  assert.deepEqual(state.approved, [1, 4]);
-  assert.ok(state.transitions.some(([id, status]) => id === 1 && status === 'queued'));
+  await awaiting.invoke();
+  assert.deepEqual(awaiting.state.approved, []);
+  assert.deepEqual(awaiting.state.reran, [3]);
+
+  const alreadyBuilding = fixture([
+    run(1, TESTS, { created_at: earlier, conclusion: 'success' }),
+    run(2, SHADOWED, { created_at: earlier, conclusion: 'success' }),
+    run(3, BUILD, { created_at: earlier, status: 'in_progress', conclusion: null }),
+  ], {
+    jobs: { 3: [
+      { name: 'gate', status: 'completed', conclusion: 'success' },
+      { name: 'changes', status: 'in_progress', conclusion: null },
+    ] },
+  });
+  await alreadyBuilding.invoke();
+  assert.deepEqual(alreadyBuilding.state.approved, []);
+  assert.deepEqual(alreadyBuilding.state.reran, []);
+});
+
+test('does not rerun builds that already reported result, failed, or had approval revoked', async () => {
+  for (const [desc, overrides, jobs] of [
+    ['completed result', { status: 'completed', conclusion: 'success' }, [{ name: 'gate', conclusion: 'success' }, { name: 'result', conclusion: 'success' }]],
+    ['failed build', { status: 'completed', conclusion: 'failure' }, [{ name: 'gate', conclusion: 'success' }, { name: 'result', conclusion: 'failure' }]],
+    ['cancelled build', { status: 'completed', conclusion: 'cancelled' }, [{ name: 'gate', conclusion: 'cancelled' }]],
+  ]) {
+    const { state, invoke } = fixture([
+      run(1, TESTS, { created_at: earlier, conclusion: 'success' }),
+      run(2, SHADOWED, { created_at: earlier, conclusion: 'success' }),
+      run(3, BUILD, { created_at: earlier, ...overrides }),
+    ], { jobs: { 3: jobs } });
+    await invoke();
+    assert.deepEqual(state.reran, [], desc);
+  }
+
+  const revoked = fixture([
+    run(1, TESTS, { created_at: earlier, conclusion: 'success' }),
+    run(2, SHADOWED, { created_at: earlier, conclusion: 'success' }),
+    run(3, BUILD, { created_at: earlier, status: 'completed', conclusion: 'success' }),
+  ], {
+    jobs: { 3: [{ name: 'gate', conclusion: 'success' }, { name: 'Awaiting build approval', conclusion: 'success' }] },
+    onRead(state) { if (state.reads === 2) state.pr.labels = []; },
+  });
+  await revoked.invoke();
+  assert.deepEqual(revoked.state.reran, []);
 });
 
 test('approves only the three known workflows for this fork, branch, PR and SHA', async () => {
@@ -166,22 +216,33 @@ test('does not restart running or completed workflows', async () => {
     run(1, TESTS, { conclusion: 'success' }),
     run(2, SHADOWED, { conclusion: 'success' }),
     run(3, BUILD, { status: 'in_progress', conclusion: null }),
-  ]);
+  ], {
+    jobs: { 3: [{ name: 'gate', conclusion: 'success' }, { name: 'changes', conclusion: 'success' }] },
+  });
   await invoke();
   assert.deepEqual(state.approved, []);
+  assert.deepEqual(state.reran, []);
 });
 
-test('an obsolete build hold cannot cancel a newer build that was already released', async () => {
+test('an obsolete build hold cannot cancel a newer build or be resurrected alongside a newer hold', async () => {
   for (const current of [
     { status: 'queued', conclusion: null }, { status: 'in_progress', conclusion: null },
     { status: 'completed', conclusion: 'success' }, { status: 'completed', conclusion: 'failure' },
   ]) {
     const { state, invoke } = fixture([
       run(1, BUILD, { created_at: earlier }), run(2, TESTS), run(3, SHADOWED), run(4, BUILD, current),
-    ]);
+    ], {
+      jobs: { 4: [{ name: 'gate', conclusion: 'success' }, { name: 'changes', conclusion: 'success' }, { name: 'result', conclusion: 'success' }] },
+    });
     await invoke();
     assert.deepEqual(state.approved, [2, 3]);
   }
+
+  const twoHolds = fixture([
+    run(1, BUILD, { created_at: earlier }), run(2, TESTS), run(3, SHADOWED), run(4, BUILD),
+  ]);
+  await twoHolds.invoke();
+  assert.deepEqual(twoHolds.state.approved, [2, 3, 4]);
 });
 
 for (const status of ['denounced', '', undefined, 'unexpected']) {
@@ -241,7 +302,6 @@ test('a lone build left pending behind an older in-flight build does not hold ba
   const { state, invoke } = fixture([run(1, BUILD), run(2, TESTS), run(3, SHADOWED)], { queueUntil: Infinity });
   await invoke();
   assert.deepEqual(state.approved, [1, 2, 3]);
-  assert.deepEqual(state.transitions, []);
 });
 
 test('reopening a labeled PR waits for its new tests and check-shadowed for a vouched author, and skips unknown authors', async () => {
@@ -276,12 +336,9 @@ test('reopening a labeled PR waits for its new tests and check-shadowed for a vo
 });
 
 test('missing current runs time out without approving stale builds', async () => {
-  const completedBuild = fixture([
-    run(1, TESTS), run(2, SHADOWED),
-    run(3, BUILD, { created_at: earlier, conclusion: 'success' }),
-  ]);
-  await assert.rejects(completedBuild.invoke(), /Timed out/);
-  assert.deepEqual(completedBuild.state.approved, []);
+  const missingBuild = fixture([run(1, TESTS), run(2, SHADOWED)]);
+  await assert.rejects(missingBuild.invoke(), /Timed out/);
+  assert.deepEqual(missingBuild.state.approved, []);
 
   const legacyLabeled = fixture([run(1, TESTS, { created_at: earlier }), run(2, BUILD)]);
   await legacyLabeled.invoke();
@@ -361,6 +418,7 @@ test('no workflow or action uses mitchellh/vouch or setup-nu', () => {
 });
 
 test('build-pr.yml runs gate before planning and package build jobs', () => {
+  assert.match(workflow, /pull_request:\n    types: \[opened, synchronize, reopened\]\n/);
   const jobs = parseWorkflowJobs(workflow);
   const gate = jobs.get('gate');
   const changes = jobs.get('changes');
@@ -377,12 +435,17 @@ test('build-pr.yml runs gate before planning and package build jobs', () => {
   assert.equal(changes.condition, "needs.gate.outputs.trusted == 'true'");
   assert.deepEqual(build.needs, ['changes']);
   assert.equal(build.condition, "needs.changes.outputs.count != '0'");
-  assert.deepEqual([...result.needs].sort(), ['build', 'changes', 'gate']);
+  assert.deepEqual([...result.needs].sort(), ['build', 'build-modules', 'changes', 'gate', 'simulate']);
   assert.equal(result.condition, 'always()');
 
   const behindGate = (name, seen = new Set()) => {
     const job = !seen.has(name) && jobs.get(name);
-    if (!job || /\b(?:always|failure|cancelled)\s*\(/.test(job.condition)) return false;
+    if (!job) return false;
+    if (/\b(?:always|failure)\s*\(/.test(job.condition)) return false;
+    if (/\bcancelled\s*\(/.test(job.condition)) {
+      return job.condition.includes("needs.gate.outputs.trusted == 'true'")
+        && job.condition.includes("needs.changes.result == 'success'");
+    }
     seen.add(name);
     return name === 'changes' || job.needs.some(dep => behindGate(dep, seen));
   };
@@ -526,7 +589,7 @@ test('the build gate permits a missing vouch only with approval, never a denounc
 // a PR whose build never ran. GitHub keeps a missing required check pending.
 const resultJob = workflow.slice(workflow.indexOf('\n  result:\n'));
 const resultName = resultJob.match(/^    name: (.+)$/m)[1];
-const resultScript = resultJob.split('      - run: |\n')[1];
+const resultScript = resultJob.split(/^\s+(?:- )?run: \|\n/m)[1];
 function report({
   trusted = 'false',
   vouch = 'unknown',
@@ -534,11 +597,16 @@ function report({
   gate = 'success',
   changes = gate === 'success' && trusted === 'true' ? 'success' : 'skipped',
   build = 'skipped',
+  buildModules = 'skipped',
+  simulate = build === 'success' || buildModules === 'success' ? 'success' : 'skipped',
+  simCount = build === 'success' ? '1' : '0',
 } = {}) {
   const needs = {
     gate: { result: gate, outputs: { trusted, vouch_status: vouch } },
     changes: { result: changes, outputs: { empty } },
     build: { result: build },
+    'build-modules': { result: buildModules },
+    simulate: { result: simulate },
   };
   // The reporting expressions use &&, || and string equality, with the
   // same semantics in JavaScript and Actions for these string-only fixtures.
@@ -548,7 +616,7 @@ function report({
   const summaryPath = join(directory, 'summary');
   try {
     const result = spawnSync('bash', ['-e', '-c', render(resultScript)], {
-      env: { ...process.env, GITHUB_STEP_SUMMARY: summaryPath }, encoding: 'utf8',
+      env: { ...process.env, GITHUB_STEP_SUMMARY: summaryPath, SIMULATE_RESULT: simulate, SIM_COUNT: simCount, BUILD_MODULES_RESULT: buildModules }, encoding: 'utf8',
     });
     return { name: render(resultName), ...result,
       summary: result.stdout.includes('::notice::') ? readFileSync(summaryPath, 'utf8') : '' };
@@ -574,6 +642,12 @@ test('applying build-approved transitions the waiting PR to the required build r
   const failed = report({ trusted: 'true', build: 'failure' });
   assert.equal(failed.name, 'result');
   assert.notEqual(failed.status, 0);
+  const simFailed = report({ trusted: 'true', build: 'success', simulate: 'failure' });
+  assert.equal(simFailed.name, 'result');
+  assert.notEqual(simFailed.status, 0);
+  const simSkipped = report({ trusted: 'true', build: 'skipped', simCount: '1', simulate: 'skipped' });
+  assert.equal(simSkipped.name, 'result');
+  assert.notEqual(simSkipped.status, 0);
 });
 
 test('trusted tooling-only PRs still satisfy the required result without a package build', () => {
@@ -597,6 +671,7 @@ for (const [name, overrides] of [
   ['unskipped planning on untrusted PR', { changes: 'success' }],
   ['empty PR', { trusted: 'true', empty: 'true' }],
   ['cancelled build', { trusted: 'true', build: 'cancelled' }],
+  ['failed build-modules', { trusted: 'true', buildModules: 'failure' }],
 ]) {
   test(`${name} fails the required result instead of masquerading as pending approval`, () => {
     const result = report(overrides);
@@ -1001,23 +1076,87 @@ test('package PRs split per package and keep branch siblings and lockstep groups
     write('untouched', { github: 'x/y' });
     write('nvidia-utils', undefined, { lockstep: 'nvidia' });
     write('linux-omarchy', undefined, { lockstep: 'nvidia' });
+    write('linux-omarchy-dtbs', undefined, { rebuild_on: ['linux-omarchy'], rebuild_in_pr: true });
+    write('linux-omarchy-efi-signed', undefined, { rebuild_on: ['linux-omarchy', 'linux-omarchy-dtbs'], rebuild_in_pr: true });
     git('add', '.');
     git('commit', '-qm', 'base');
-    for (const name of ['omarchy-dev', 'omarchy-settings-dev', 'omasnap-git', 'zed', 'speakersafetyd', 'nvidia-utils', 'linux-omarchy']) {
+    for (const name of ['omarchy-dev', 'omarchy-settings-dev', 'omasnap-git', 'zed', 'speakersafetyd', 'nvidia-utils', 'linux-omarchy', 'linux-omarchy-dtbs', 'linux-omarchy-efi-signed']) {
       writeFileSync(join(dir, 'pkgbuilds', name, 'PKGBUILD'), `pkgname=${name}\npkgver=2\npkgrel=1\n`);
     }
     const patch = join(dir, 'pins.patch');
     const groups = JSON.parse(execFileSync(groupsScript, ['auto/track-branches', patch], { cwd: dir, encoding: 'utf8' }));
     assert.deepEqual(groups, [
-      { branch: 'auto/track-branches-linux-omarchy-nvidia-utils', packages: 'linux-omarchy nvidia-utils' },
+      { branch: 'auto/track-branches-linux-omarchy-linux-omarchy-dtbs-linux-omarchy-e-a2da5f5d9a', packages: 'linux-omarchy linux-omarchy-dtbs linux-omarchy-efi-signed nvidia-utils', review: true },
       { branch: 'auto/track-branches-omarchy-dev-omarchy-settings-dev', packages: 'omarchy-dev omarchy-settings-dev' },
       { branch: 'auto/track-branches-omasnap-git', packages: 'omasnap-git' },
       { branch: 'auto/track-branches-speakersafetyd', packages: 'speakersafetyd', review: true },
       { branch: 'auto/track-branches-zed', packages: 'zed' },
     ]);
+
+    // Multi-trigger rebuild_in_pr package must unify distinct changed triggers into one PR.
+    const dir2 = mkdtempSync(join(tmpdir(), 'pr-groups-multi-'));
+    try {
+      const git2 = (...args) => execFileSync('git', args, { cwd: dir2, encoding: 'utf8', env: { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' } });
+      git2('init', '-q');
+      for (const [pkg, meta] of [
+        ['linux-omarchy-dtbs', { source: 'local' }],
+        ['systemd-stub-omarchy', { source: 'local' }],
+        ['linux-omarchy-efi-signed', { source: 'local', rebuild_on: ['linux-omarchy-dtbs', 'systemd-stub-omarchy'], rebuild_in_pr: true }],
+      ]) {
+        mkdirSync(join(dir2, 'pkgbuilds', pkg, '.omarchy'), { recursive: true });
+        writeFileSync(join(dir2, 'pkgbuilds', pkg, 'PKGBUILD'), `pkgname=${pkg}\npkgver=1\npkgrel=1\n`);
+        writeFileSync(join(dir2, 'pkgbuilds', pkg, '.omarchy', 'package.json'), JSON.stringify(meta));
+      }
+      git2('add', '.');
+      git2('commit', '-qm', 'base');
+      for (const pkg of ['linux-omarchy-dtbs', 'systemd-stub-omarchy', 'linux-omarchy-efi-signed']) {
+        writeFileSync(join(dir2, 'pkgbuilds', pkg, 'PKGBUILD'), `pkgname=${pkg}\npkgver=1\npkgrel=2\n`);
+      }
+      const g2 = JSON.parse(execFileSync(groupsScript, ['auto/track-branches', join(dir2, 'p2.patch')], { cwd: dir2, encoding: 'utf8' }));
+      assert.equal(g2.length, 1);
+      assert.equal(g2[0].packages, 'linux-omarchy-dtbs linux-omarchy-efi-signed systemd-stub-omarchy');
+      assert.equal(g2[0].review, true);
+    } finally {
+      rmSync(dir2, { recursive: true, force: true });
+    }
     assert.match(readFileSync(patch, 'utf8'), /pkgbuilds\/zed\/PKGBUILD/);
     git('checkout', '-q', '--', 'pkgbuilds');
     assert.deepEqual(JSON.parse(execFileSync(groupsScript, ['auto/sync-upstream', patch], { cwd: dir, encoding: 'utf8' })), []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('every EFI_PACKAGES recipe is grouped with review: true so planArms skips it', async () => {
+  const { EFI_PACKAGES } = require('../.github/scripts/auto-merge-pr.cjs');
+  assert.ok(EFI_PACKAGES instanceof Set && EFI_PACKAGES.size > 0);
+  const dir = mkdtempSync(join(tmpdir(), 'package-pr-groups-efi-'));
+  try {
+    const git = (...args) => execFileSync('git', ['-C', dir, '-c', 'user.name=T', '-c', 'user.email=t@t', ...args]);
+    git('init', '-q');
+    for (const name of EFI_PACKAGES) {
+      const pkg = join(dir, 'pkgbuilds', name);
+      mkdirSync(join(pkg, '.omarchy'), { recursive: true });
+      writeFileSync(join(pkg, 'PKGBUILD'), `pkgname=${name}\npkgver=1\npkgrel=1\n`);
+      writeFileSync(join(pkg, '.omarchy/package.json'), JSON.stringify({ source: 'local' }));
+    }
+    git('add', '.');
+    git('commit', '-qm', 'base');
+    for (const name of EFI_PACKAGES) {
+      writeFileSync(join(dir, 'pkgbuilds', name, 'PKGBUILD'), `pkgname=${name}\npkgver=1\npkgrel=2\n`);
+    }
+    // Invoke via bare relative path (.github/scripts/package-pr-groups.sh),
+    // matching sync-upstream.yml and sync-rebuilds.yml.
+    mkdirSync(join(dir, '.github'), { recursive: true });
+    symlinkSync(join(__dirname, '../.github/scripts'), join(dir, '.github/scripts'));
+    const groups = JSON.parse(execFileSync('.github/scripts/package-pr-groups.sh', ['auto/sync-rebuilds', join(dir, 'pins.patch')], { cwd: dir, encoding: 'utf8' }));
+    assert.equal(groups.length, EFI_PACKAGES.size);
+    for (const group of groups) {
+      assert.equal(group.review, true, `${group.packages} must carry review: true`);
+    }
+    const github = { rest: { repos: { get: async () => ({ data: { default_branch: 'master' } }) } } };
+    const plan = await planArms({ github, context: { repo: { owner: 'omacom', repo: 'omarchy-pkgs' } }, core: { info() {} }, groups });
+    assert.deepEqual(plan, []);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -1116,33 +1255,26 @@ const mergeable = (overrides = {}) => ({
 const packageFiles = [{ filename: 'pkgbuilds/superwhisper-bin/PKGBUILD' },
   { filename: 'pkgbuilds/superwhisper-bin/.omarchy/package.json' }];
 
-test('auto-merge requires collaborator, vouched, or bot status and ignores build-approved', () => {
-  for (const vouchStatus of ['collaborator', 'vouched', 'bot']) {
-    assert.equal(decide({ pr: mergeable(), files: packageFiles, vouchStatus, repository }).enable, true, vouchStatus);
-  }
-  assert.equal(decide({ pr: mergeable(), files: packageFiles, vouchStatus: 'unknown', repository }).enable, false);
+test('auto-merge requires bot status and rejects human, collaborator, vouched, and build-approved PRs', () => {
+  assert.equal(decide({ pr: mergeable(), files: packageFiles, vouchStatus: 'bot', repository }).enable, true);
   const labelled = mergeable({ labels: [{ name: 'build-approved' }] });
-  assert.equal(decide({ pr: labelled, files: packageFiles, vouchStatus: 'unknown', repository }).enable, false);
-  // A denouncement is absolute, and a failed lookup is not approval.
-  for (const vouchStatus of ['denounced', '', undefined, 'error']) {
-    assert.equal(decide({ pr: labelled, files: packageFiles, vouchStatus, repository }).enable, false, String(vouchStatus));
+  for (const vouchStatus of ['collaborator', 'vouched', 'unknown', 'non-bot', 'denounced', '', undefined, 'error']) {
+    assert.equal(decide({ pr: mergeable(), files: packageFiles, vouchStatus, repository }).enable, false, String(vouchStatus));
+    assert.equal(decide({ pr: labelled, files: packageFiles, vouchStatus, repository }).enable, false, `${vouchStatus} labelled`);
   }
 });
 
-test('auto-merge leaves the PRs of an author who merges by hand, and takes back one armed earlier', () => {
-  for (const login of ['emirb', 'EmirB']) {
-    const decision = decide({ pr: mergeable({ user: { login } }), files: packageFiles, vouchStatus: 'collaborator', repository });
-    assert.equal(decision.enable, false, login);
-    assert.match(decision.reason, /merges by hand/);
+test('auto-merge leaves EFI-signed kernel and bootloader recipes for manual review', () => {
+  for (const dir of ['linux-omarchy', 'linux-omarchy-aarch64', 'linux-omarchy-dtbs', 'systemd-stub-omarchy', 'linux-omarchy-efi-signed', 'systemd-boot-omarchy-signed', 'fwupd-efi-omarchy-signed', 'linux-omarchy-modules', 'linux-omarchy-aarch64-modules', 'linux-omarchy-eevdf-modules', 'linux-omarchy-muqss-modules']) {
+    const files = [{ filename: `pkgbuilds/${dir}/PKGBUILD` }];
+    const decision = decide({ pr: mergeable({ changed_files: 1 }), files, vouchStatus: 'bot', repository });
+    assert.equal(decision.enable, false, dir);
+    assert.match(decision.reason, /EFI/);
   }
-  const { withdraw } = require('../.github/scripts/auto-merge-pr.cjs');
-  const mine = decide({ pr: mergeable({ user: { login: 'emirb' } }), files: packageFiles, vouchStatus: 'collaborator', repository });
-  assert.equal(withdraw(mine, 'collaborator', false), true);
-  assert.equal(decide({ pr: mergeable({ user: { login: 'ryanrhughes' } }), files: packageFiles, vouchStatus: 'collaborator', repository }).enable, true);
 });
 
 test('auto-merge only lands PRs that change nothing outside pkgbuilds/', () => {
-  const check = files => decide({ pr: mergeable(), files, vouchStatus: 'collaborator', repository }).enable;
+  const check = files => decide({ pr: mergeable(), files, vouchStatus: 'bot', repository }).enable;
   assert.equal(check(packageFiles), true);
   assert.equal(check([...packageFiles, { filename: '.github/workflows/publish.yml' }]), false);
   assert.equal(check([{ filename: 'bin/build' }]), false);
@@ -1151,7 +1283,7 @@ test('auto-merge only lands PRs that change nothing outside pkgbuilds/', () => {
 });
 
 test('auto-merge accepts a new test file, never a change to test.yml or an existing test', () => {
-  const check = files => decide({ pr: mergeable({ changed_files: files.length }), files, vouchStatus: 'collaborator', repository }).enable;
+  const check = files => decide({ pr: mergeable({ changed_files: files.length }), files, vouchStatus: 'bot', repository }).enable;
   const wiring = patch => ({ filename: '.github/workflows/test.yml', status: 'modified', patch });
   const newTest = { filename: 'tests/superwhisper-bin-install.sh', status: 'added' };
   assert.equal(check([...packageFiles, newTest]), true);
@@ -1164,7 +1296,7 @@ test('auto-merge accepts a new test file, never a change to test.yml or an exist
 });
 
 test('auto-merge only lands PRs into the default branch', () => {
-  const check = base => decide({ pr: mergeable({ base }), files: packageFiles, vouchStatus: 'collaborator', repository });
+  const check = base => decide({ pr: mergeable({ base }), files: packageFiles, vouchStatus: 'bot', repository });
   assert.equal(check({ ref: 'master', repo: { full_name: repository, default_branch: 'master' } }).enable, true);
   // rc has no required checks: an armed PR into it would merge at once, unbuilt.
   const rc = check({ ref: 'rc', repo: { full_name: repository, default_branch: 'master' } });
@@ -1179,7 +1311,7 @@ test('auto-merge only lands PRs into the default branch', () => {
 });
 
 test('auto-merge refuses a PR whose file list the API cut short', () => {
-  const check = changed_files => decide({ pr: mergeable({ changed_files }), files: packageFiles, vouchStatus: 'collaborator', repository });
+  const check = changed_files => decide({ pr: mergeable({ changed_files }), files: packageFiles, vouchStatus: 'bot', repository });
   assert.equal(check(2).enable, true);
   const cut = check(3001);
   assert.equal(cut.enable, false);
@@ -1201,7 +1333,7 @@ test('auto-merge accepts regenerated owners.json directories, never a change to 
   const sudo = { dir: 'weather', kind: 'replaces', name: 'sudo', arches: ['x86_64'] };
   const base = owners([], [dir('walker', ['walker'])]);
   const check = (head, files = [...packageFiles, file]) =>
-    decide({ pr: mergeable(), files, vouchStatus: 'collaborator', repository, owners: { base, head } }).enable;
+    decide({ pr: mergeable(), files, vouchStatus: 'bot', repository, owners: { base, head } }).enable;
   // A new package, and a renamed one: only directories change.
   assert.equal(check(owners([], [dir('walker', ['walker']), dir('weather', ['weather'])])), true);
   assert.equal(check(owners([], [dir('walker', ['walker', 'walker-git'])])), true);
@@ -1213,22 +1345,13 @@ test('auto-merge accepts regenerated owners.json directories, never a change to 
   assert.equal(check(JSON.stringify({ version: 3, approved: [], dirs: [] })), false);
   assert.equal(check('{"version":2,'), false);
   assert.equal(check(owners([], []), [...packageFiles, { ...file, status: 'added' }]), false);
-  assert.equal(decide({ pr: mergeable(), files: [...packageFiles, file], vouchStatus: 'collaborator', repository }).enable, false);
+  assert.equal(decide({ pr: mergeable(), files: [...packageFiles, file], vouchStatus: 'bot', repository }).enable, false);
 });
 
-test('auto-merge is withdrawn when the PR no longer qualifies, and on a failed lookup only when its files do not', () => {
+test('auto-merge is withdrawn whenever a PR does not qualify', () => {
   const { withdraw } = require('../.github/scripts/auto-merge-pr.cjs');
-  const no = { enable: false }, yes = { enable: true };
-  for (const status of ['bot', 'collaborator', 'vouched', 'unknown', 'denounced']) {
-    assert.equal(withdraw(no, status), true, status);
-    assert.equal(withdraw(yes, status), false, status);
-  }
-  // The vouch lookup failed: no answer about the author, so auto-merge
-  // stays as it is while the files still qualify, and goes when they do not.
-  for (const status of ['', undefined, 'error']) {
-    assert.equal(withdraw(no, status, true), false, String(status));
-    assert.equal(withdraw(no, status, false), true, String(status));
-  }
+  assert.equal(withdraw({ enable: false }), true);
+  assert.equal(withdraw({ enable: true }), false);
   const text = readFileSync(join(__dirname, '../.github/workflows/auto-merge-pr.yml'), 'utf8');
   assert.match(text, /types: \[opened, reopened, synchronize,/);
   assert.match(text, /gh pr merge --disable-auto "\$PR" -R "\$GITHUB_REPOSITORY" \|\| \[\[ "\$\(armed\)" == false \]\]/);
@@ -1273,7 +1396,7 @@ test('auto-merge decides without a write credential and arms with the merge App 
   const uses = [...apply.matchAll(/uses: ([^@\s]+)@/g)].map(match => match[1]);
   assert.deepEqual(uses, ['actions/checkout', 'actions/github-script', 'actions/create-github-app-token']);
   assert.doesNotMatch(apply, /needs\.decide\.outputs\.(?!action)/);
-  assert.match(apply, /vouched: readFileSync\('\.github\/VOUCHED\.td', 'utf8'\)/);
+  assert.doesNotMatch(text, /VOUCHED\.td/);
   assert.match(apply, /NUMBER: \$\{\{ github\.event\.pull_request\.number \|\| github\.event\.inputs\.pr \}\}/);
   assert.ok(apply.indexOf('github-script') < apply.indexOf('create-github-app-token'), 'decides before the token exists');
   assert.match(text, /types: \[opened, reopened, synchronize, ready_for_review, edited\]/);
@@ -1369,24 +1492,21 @@ test('a transient permission error is retried and returns error instead of downg
     'vouched authors stay vouched even on collaborator API failure');
 });
 
-test('a transient permission API failure preserves collaborator auto-merge unless content disqualifies', async () => {
+test('autoMerge arms qualifying bot PRs, disarms bot PRs after disqualifying pushes, and withdraws human PRs', async () => {
   const autoMerge = require('../.github/scripts/auto-merge-pr.cjs');
-  const wait = async () => {};
-  const runCase = async ({ status, permission, files, labels = [], failCompare = false, vouched = '' }) => {
+  const runCase = async ({ login = 'omarchy-pkgs-sync[bot]', ref = 'auto/sync-upstream-foo', baseRef = 'master', files, labels = [], failCompare = false }) => {
     const outputs = {};
+    let permCalls = 0;
     const pr = {
-      number: 42, state: 'open', draft: false, labels, user: { login: 'wes' },
-      head: { ref: 'pkg-update', sha: sha('a'), repo: { full_name: 'omacom/omarchy-pkgs' } },
-      base: { ref: 'master', sha: sha('b'), repo: { default_branch: 'master' } },
+      number: 42, state: 'open', draft: false, labels, user: { login },
+      head: { ref, sha: sha('a'), repo: { full_name: 'omacom/omarchy-pkgs' } },
+      base: { ref: baseRef, sha: sha('b'), repo: { default_branch: 'master' } },
       changed_files: files.length,
     };
     const github = { rest: {
       pulls: { get: async () => ({ data: pr }) },
       repos: {
-        getCollaboratorPermissionLevel: async () => {
-          if (status) throw Object.assign(new Error(String(status)), { status });
-          return { data: { permission } };
-        },
+        getCollaboratorPermissionLevel: async () => { permCalls++; return { data: { permission: 'write' } }; },
         compareCommitsWithBasehead: async () => {
           if (failCompare) throw Object.assign(new Error('503'), { status: 503 });
           return { data: { files } };
@@ -1395,58 +1515,59 @@ test('a transient permission API failure preserves collaborator auto-merge unles
     } };
     const context = { repo: { owner: 'omacom', repo: 'omarchy-pkgs' }, payload: {} };
     const core = { info() {}, setOutput: (k, v) => { outputs[k] = v; } };
-    await autoMerge({ github, context, core, number: 42, vouched, wait });
-    return outputs;
+    await autoMerge({ github, context, core, number: 42 });
+    return { outputs, permCalls };
   };
 
   const pkgOnly = [{ filename: 'pkgbuilds/foo/PKGBUILD', status: 'modified' }];
+  const withBin = [...pkgOnly, { filename: 'bin/publish-artifact', status: 'modified' }];
   const withWorkflow = [...pkgOnly, { filename: '.github/workflows/publish.yml', status: 'modified' }];
 
-  const kept = await runCase({ status: 503, files: pkgOnly });
-  assert.equal(kept.enable, 'false');
-  assert.equal(kept.withdraw, 'false', 'never withdraws qualifying PR on transient 5xx');
+  const botOk = await runCase({ files: pkgOnly });
+  assert.equal(botOk.outputs.enable, 'true');
+  assert.equal(botOk.outputs.withdraw, 'false');
+  assert.equal(botOk.outputs.method, 'merge');
+  assert.equal(botOk.permCalls, 0);
 
-  const stripped = await runCase({ status: 503, files: withWorkflow });
-  assert.equal(stripped.enable, 'false');
-  assert.equal(stripped.withdraw, 'true', 'still withdraws disqualifying PR on transient 5xx');
+  // A collaborator pushing a tooling or workflow change onto an armed bot PR disarms it.
+  for (const [label, opts] of [
+    ['bin/ push', { files: withBin }],
+    ['workflow push', { files: withWorkflow }],
+    ['base edited to rc', { files: pkgOnly, baseRef: 'rc' }],
+  ]) {
+    const res = await runCase(opts);
+    assert.equal(res.outputs.enable, 'false', label);
+    assert.equal(res.outputs.withdraw, 'true', label);
+    assert.equal(res.permCalls, 0, label);
+  }
 
-  const denouncedOnError = await runCase({ status: 503, files: pkgOnly, vouched: '-github:wes\n' });
-  assert.equal(denouncedOnError.enable, 'false');
-  assert.equal(denouncedOnError.withdraw, 'true', 'withdraws denounced author even if collaborator API fails');
+  // Human, collaborator, and vouched PRs (even with build-approved) never arm and withdraw any existing auto-merge.
+  for (const [label, opts] of [
+    ['human PR', { login: 'wes', ref: 'pkg-update', files: pkgOnly, failCompare: true }],
+    ['build-approved human PR', { login: 'wes', ref: 'pkg-update', files: pkgOnly, labels: [{ name: 'build-approved' }], failCompare: true }],
+  ]) {
+    const res = await runCase(opts);
+    assert.equal(res.outputs.enable, 'false', label);
+    assert.equal(res.outputs.withdraw, 'true', label);
+    assert.equal(res.permCalls, 0, label);
+  }
 
-  const vouchedOnError = await runCase({ status: 503, files: pkgOnly, vouched: 'github:wes\n' });
-  assert.equal(vouchedOnError.enable, 'true');
-  assert.equal(vouchedOnError.withdraw, 'false', 'vouched author still qualifies when collaborator API fails');
-
-  const realUnknown = await runCase({ status: 404, files: pkgOnly, failCompare: true });
-  assert.equal(realUnknown.enable, 'false');
-  assert.equal(realUnknown.withdraw, 'true', '404 resolves to unknown and withdraws even when diff compare fails');
-
-  const unknownWithLabel = await runCase({ status: 404, files: pkgOnly, labels: [{ name: 'build-approved' }], failCompare: true });
-  assert.equal(unknownWithLabel.enable, 'false');
-  assert.equal(unknownWithLabel.withdraw, 'true', 'build-approved does not arm auto-merge for an unknown author');
-
-  // planArms classifies an exhausted collaborator permission error as failure, not refused.
+  // planArms refuses non-bot PRs without calling the collaborator permission API.
   const humanPr = {
-    number: 77, state: 'open', draft: false, merged_at: null, labels: [], user: { login: 'wes' },
+    number: 77, state: 'open', draft: false, merged_at: null, labels: [{ name: 'build-approved' }], user: { login: 'wes' },
     head: { ref: 'auto/sync-upstream-x', sha: sha('7'), repo: { full_name: 'omacom/omarchy-pkgs', owner: { login: 'omacom' } } },
     base: { ref: 'master', sha: sha('b'), repo: { default_branch: 'master' } },
     changed_files: 1, files: pkgOnly,
   };
+  let planPermCalls = 0;
   const { github } = fakeGitHub({ 77: humanPr });
-  github.rest.repos.getCollaboratorPermissionLevel = async () => { throw Object.assign(new Error('503'), { status: 503 }); };
+  github.rest.repos.getCollaboratorPermissionLevel = async () => { planPermCalls++; return { data: { permission: 'write' } }; };
   const context = { repo: { owner: 'omacom', repo: 'omarchy-pkgs' } };
-  const plan = await planArms({ github, context, core: { info() {} }, groups: [{ branch: 'auto/sync-upstream-x' }], vouched: '', wait });
+  const plan = await planArms({ github, context, core: { info() {} }, groups: [{ branch: 'auto/sync-upstream-x' }] });
   assert.equal(plan.length, 1);
-  assert.equal(plan[0].outcome, 'failure');
-  assert.match(plan[0].reason, /\(error\)/);
-
-  const labelledUnknownPr = { ...humanPr, number: 78, labels: [{ name: 'build-approved' }] };
-  const { github: unknownGh } = fakeGitHub({ 78: labelledUnknownPr });
-  const unknownPlan = await planArms({ github: unknownGh, context, core: { info() {} }, groups: [{ branch: 'auto/sync-upstream-x' }], vouched: '', wait });
-  assert.equal(unknownPlan.length, 1);
-  assert.equal(unknownPlan[0].outcome, 'refused');
-  assert.match(unknownPlan[0].reason, /\(unknown\)/);
+  assert.equal(plan[0].outcome, 'refused');
+  assert.match(plan[0].reason, /author not eligible for auto-merge \(non-bot\)/);
+  assert.equal(planPermCalls, 0);
 });
 
 test('a PR number is taken only as a person types it', () => {
@@ -1511,7 +1632,7 @@ test('the arm plan judges each group PR by the auto-merge rule and never a fork 
   const groups = ['a', 'b', 'c', 'd', 'e', 'f'].map(x => ({ branch: `auto/sync-upstream-${x}` }))
     .concat([{ branch: 'auto/sync-upstream-g', review: true }], ['h', 'i', 'j'].map(x => ({ branch: `auto/sync-upstream-${x}` })));
   const context = { repo: { owner: 'omacom', repo: 'omarchy-pkgs' } };
-  const plan = await planArms({ github, context, core: { info() {} }, groups, vouched: '' });
+  const plan = await planArms({ github, context, core: { info() {} }, groups });
   const brief = plan.map(({ branch, number, action, outcome, head_sha, method }) =>
     [branch.slice(-1), number, action || outcome, head_sha && head_sha[0], method]);
   assert.deepEqual(brief, [
@@ -1785,12 +1906,17 @@ test('close-superseded isolates five-minute and hourly prefixes so neither close
   }
 });
 
-test('check-shadowed runs on every PR without paths filter and narrows full-tree helper triggers', () => {
+test('check-shadowed and test workflows cancel superseded PR runs without paths filters', () => {
   const wf = readFileSync(join(__dirname, '../.github/workflows/check-shadowed.yml'), 'utf8');
   const onBlock = wf.split('\njobs:\n')[0];
   assert.doesNotMatch(onBlock, /^ +paths:/m);
+  assert.match(onBlock, /concurrency:\n  group: check-shadowed-\$\{\{ github\.event\.pull_request\.number \|\| github\.run_id \}\}\n  cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \}\}/);
   assert.match(wf, /helpers\/message-helpers\.sh helpers\/paths\.sh helpers\/package-metadata\.sh/);
   assert.doesNotMatch(wf, /release\/shadowed-packages\.txt helpers /);
+
+  const testWf = readFileSync(join(__dirname, '../.github/workflows/test.yml'), 'utf8');
+  const testHeader = testWf.split('\njobs:\n')[0];
+  assert.match(testHeader, /concurrency:\n  group: test-\$\{\{ github\.event\.pull_request\.number \|\| github\.run_id \}\}\n  cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \}\}/);
 });
 test('publish.yml renders PR comments as Markdown tables for sources and slots', () => {
   const { execFileSync } = require('node:child_process');
@@ -2105,7 +2231,8 @@ test('approve-pr.yml resets build-approved on synchronize and reopened with isol
 
   assert.match(approveJob.body, /permissions:\n      contents: read\n      pull-requests: read\n      actions: write\n/);
   assert.doesNotMatch(approveJob.body, /pull-requests: write/);
-  assert.match(approveJob.body, /^    if: contains\(github\.event\.pull_request\.labels\.\*\.name, 'build-approved'\)$/m);
+  assert.match(approveJob.body, /contains\(github\.event\.pull_request\.labels\.\*\.name, 'build-approved'\) &&/);
+  assert.match(approveJob.body, /github\.event\.action != 'labeled' \|\| github\.event\.label\.name == 'build-approved'/);
   assert.match(approveJob.body, /cancel-in-progress: true/);
   assert.match(approveJob.body, /group: approve-pr-\$\{\{ github\.event\.pull_request\.number \}\}\n/);
 });

@@ -26,6 +26,7 @@ const args = process.argv.slice(2);
 fs.appendFileSync(process.env.ENGINE_LOG, JSON.stringify(args) + '\\n');
 if (args[0] === 'manifest' && process.env.PRIVATE_IMAGE === '1') process.exit(1);
 if (args[0] === 'push' && process.env.PUSH_FAIL === '1') process.exit(1);
+if (args[0] === 'pull' && process.env.PULL_FAIL === '1') process.exit(1);
 if (args[0] === 'image' && args[1] === 'inspect') console.log('ghcr.io/omacom/omarchy-pkg-builder@sha256:' + 'a'.repeat(64));
 `);
   chmodSync(join(engine, 'docker'), 0o755);
@@ -245,3 +246,63 @@ test('build/Dockerfile and build/ scripts enforce strict package SigLevel for re
     assert.deepEqual(problems, [], `build/${name} has weak SigLevel for a non-file:// repo:\n  ${problems.join('\n  ')}`);
   }
 });
+
+for (const file of ['build-pr.yml', 'publish.yml']) {
+  const step = readFileSync(join(root, '.github/workflows', file), 'utf8')
+    .split('        id: build\n')[1].split(/\n {6}[-#] /)[0];
+  const [envBlock, script] = step.split('        run: |\n');
+  assert.ok(envBlock && script, `${file}: expected id: build step with env and run block`);
+
+  const runBuild = (t, arch, builder, extraEnv = {}) => {
+    const f = fixture(t);
+    const outputFile = join(f.directory, 'output');
+    writeFileSync(f.env.ENGINE_LOG, '');
+    writeFileSync(outputFile, '');
+    mkdirSync(join(f.directory, 'pkgbuilds/foo'), { recursive: true });
+    writeFileSync(join(f.directory, 'pkgbuilds/foo/PKGBUILD'), 'pkgver=1\n');
+    writeFileSync(join(f.directory, 'bin/build'), `#!/bin/bash
+if [[ " $* " == *" --dry-run "* ]]; then
+  echo "==> Plan complete. Packages that would build: $PLAN"
+  exit 0
+fi
+printf '["bin/build","%s","skip=%s"]\\n' "$*" "\${OMARCHY_SKIP_BUILDER_IMAGE:-0}" >> "$ENGINE_LOG"
+`);
+    chmodSync(join(f.directory, 'bin/build'), 0o755);
+    const result = spawnSync('bash', ['-c', script], {
+      cwd: f.directory, encoding: 'utf8', env: {
+        ...f.env, OMARCHY_SKIP_BUILDER_IMAGE: '', PACKAGE: 'foo', PLAN: 'foo',
+        TARGET_ARCH: arch, MATRIX_BUILDER_ARCH: builder,
+        GITHUB_OUTPUT: outputFile, GITHUB_STEP_SUMMARY: join(f.directory, 'summary'), ...extraEnv,
+      },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    return {
+      calls: f.calls(),
+      output: readFileSync(outputFile, 'utf8').trim(),
+      image: `ghcr.io/omacom/omarchy-pkg-builder:${f.key('--arch', builder)}`,
+    };
+  };
+
+  test(`${file} binds MATRIX_BUILDER_ARCH and pulls the published image or falls back`, t => {
+    assert.match(envBlock, /^ {10}MATRIX_BUILDER_ARCH: \$\{\{ matrix\.builder_arch \|\| matrix\.arch \}\}$/m);
+    for (const [arch, builder] of [['x86_64', 'x86_64'], ['aarch64', 'aarch64'], ['aarch64', 'x86_64']]) {
+      const args = `--mirror edge --arch ${arch} --package foo`;
+      const hit = runBuild(t, arch, builder);
+      assert.deepEqual(hit.calls, [
+        ['pull', '--quiet', hit.image],
+        ['tag', hit.image, `omarchy-pkg-builder:latest-${builder}-edge`],
+        ['bin/build', args, 'skip=1'],
+      ]);
+      assert.equal(hit.output, 'built=true');
+      const miss = runBuild(t, arch, builder, { PULL_FAIL: '1' });
+      assert.deepEqual(miss.calls, [
+        ['pull', '--quiet', miss.image],
+        ['bin/build', args, 'skip=0'],
+      ]);
+      assert.equal(miss.output, 'built=true');
+    }
+    const skip = runBuild(t, 'x86_64', 'x86_64', { PLAN: '' });
+    assert.deepEqual(skip.calls, []);
+    assert.equal(skip.output, 'built=false');
+  });
+}
