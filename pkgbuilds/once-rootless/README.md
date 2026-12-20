@@ -1,6 +1,6 @@
 # Rootless ONCE package
 
-This source build is based on the checksum-pinned upstream ONCE v0.3.2 archive. It provides `once-bin` for existing menu/package checks and conflicts with that vendor binary package. It does not install or enable an engine, change host sysctls, or enable the legacy system service.
+`once-rootless` builds the checksum-pinned upstream ONCE v0.3.2 archive. It provides `once` and conflicts with the vendor `once-bin` package. It does not replace an existing installation automatically, install or enable an engine, change host sysctls, or enable the legacy system service.
 
 `rootless.patch` contains the integration fixes required by both container proposals:
 

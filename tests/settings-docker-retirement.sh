@@ -3,6 +3,8 @@
 set -euo pipefail
 [[ -e /run/.containerenv || -e /.dockerenv ]] || { echo 'Requires a disposable container' >&2; exit 1; }
 (( EUID == 0 )) || exit 1
+# Minimal images do not run systemd-tmpfiles to prepare the grant lock.
+install -d -m 0755 /run/lock
 for package in docker docker-git podman-docker omarchy-settings omarchy-settings-dev; do
   if pacman -Q "$package" >/dev/null 2>&1; then
     echo "Fixture requires an empty package baseline: $package" >&2
@@ -63,6 +65,11 @@ EOF
 }
 install_fixture() {
   pacman -U --noconfirm --ask 4 "$work/$1-$2.pkg.tar.zst"
+  # pacman can exit successfully after a failed scriptlet.
+  if [[ $1 == omarchy-settings* && -e /run/omarchy-sudo-passwordless-package-removing ]]; then
+    echo "Temporary grant cleanup failed during $1 installation" >&2
+    exit 1
+  fi
 }
 assert_pending() {
   [[ $(cat /etc/docker/daemon.json) == 'custom Docker settings' ]]
@@ -84,13 +91,14 @@ package_fixture docker-git 1
 for variant in omarchy-settings omarchy-settings-dev; do
   (
     source "$ROOT/pkgbuilds/$variant/$variant.install"
-    for failing in none grants overrides retirement; do
+    for failing in none grants overrides modes retirement; do
       calls=()
       _passwordless_package_transition() { calls+=(grants); [[ $failing != "grants" ]]; }
       _etc_overrides_apply() { calls+=(overrides); [[ $failing != "overrides" ]]; }
+      _package_dir_modes_repair() { calls+=(modes); [[ $failing != "modes" ]]; }
       _docker_defaults_retire() { calls+=(retirement); [[ $failing != "retirement" ]]; }
       if post_install >/dev/null 2>&1; then status=0; else status=$?; fi
-      [[ ${calls[*]} == "grants overrides retirement" ]]
+      [[ ${calls[*]} == "grants overrides modes retirement" ]]
       if [[ $failing == "none" ]]; then (( status == 0 )); else (( status != 0 )); fi
     done
   )
@@ -116,7 +124,8 @@ for variant in omarchy-settings omarchy-settings-dev; do
   assert_pending
   printf 'ok - %s stops retirement after a failed custom-config backup\n' "$variant"
   install_fixture podman-docker 1
-  [[ $(pacman -Qq docker) == podman-docker ]]
+  pacman -Q podman-docker
+  pacman -T docker
   install_fixture "$variant" 3
   assert_retired
   install_fixture "$variant" 3
@@ -132,7 +141,8 @@ for variant in omarchy-settings omarchy-settings-dev; do
   printf 'ok - %s older source without the Podman generator retains its Docker defaults\n' "$variant"
   pacman -R --noconfirm "$variant"
   install_fixture docker-git 1
-  [[ $(pacman -Qq docker) == docker-git ]]
+  pacman -Q docker-git
+  pacman -T docker
   install_fixture "$variant" 1
   printf 'custom Docker settings\n' >/etc/docker/daemon.json
   chmod 600 /etc/docker/daemon.json

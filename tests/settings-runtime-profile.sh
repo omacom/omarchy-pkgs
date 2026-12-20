@@ -304,7 +304,7 @@ for variant in omarchy-settings omarchy-settings-dev; do
         cmp "$OMARCHY_SRC/default/docker/rootless/$helper" "$pkgdir/usr/share/omarchy/default/docker/rootless/$helper"
         check_metadata "1234:1234:$file_mode" "$OMARCHY_SRC/default/docker/rootless/$helper"
       done
-      check_metadata "1234:1234:$file_mode" "$pkgdir/usr/share/omarchy/default/untouched"
+      check_metadata 1234:1234:644 "$pkgdir/usr/share/omarchy/default/untouched"
       check_metadata "1234:1234:$directory_mode" "$OMARCHY_SRC/default/docker/rootless"
       printf 'PASS: %s %s source modes and ownership\n' "$variant" "$scenario"
     )

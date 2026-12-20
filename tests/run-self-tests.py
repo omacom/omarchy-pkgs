@@ -316,9 +316,11 @@ def main():
     color = use_color(os.environ, sys.stdout.isatty())
     gha = os.environ.get("GITHUB_ACTIONS") == "true"
     off_cpu, cpu_bound = build_test_list()
+    # The retirement test transacts against the container's package database.
+    serial = [("settings-docker-retirement", ["./tests/settings-docker-retirement.sh"], {})]
 
     t_check = time.monotonic()
-    orphan_errors = check_registered_tests(off_cpu, cpu_bound)
+    orphan_errors = check_registered_tests(off_cpu, cpu_bound + serial)
     dt_check = time.monotonic() - t_check
     if orphan_errors:
         sys.stdout.write(
@@ -379,6 +381,7 @@ def main():
             futs.extend(cpu_pool.submit(run_one, item) for item in cpu_bound)
             for fut in concurrent.futures.as_completed(futs):
                 results.append(fut.result())
+        results.extend(run_one(item) for item in serial)
 
     total_wall = time.monotonic() - t_start
     sys.stdout.write(format_summary(results, total_wall, workers, color=color, gha=gha))
