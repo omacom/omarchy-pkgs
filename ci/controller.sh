@@ -30,10 +30,10 @@ TAG=${TAG:-omarchy-builder}
 SIZES=${SIZES:-${SIZE:-g5-32vcpu-64gb-50gb g5-32vcpu-128gb-50gb}}
 # The large pool: jobs that ask for LARGE_LABEL get droplets of LARGE_SIZES,
 # at most MAX_LARGE_DROPLETS at once. package_runner sends chromium* there,
-# because its build was killed for memory on a 64 GB builder. The label is
-# fixed, since package_runner names it too. Large droplets carry it as a
-# second tag. Each pool has its own cap, so idle droplets of one pool never
-# hold back the other's jobs.
+# because its build was killed for memory on a 64 GB builder, and x86_64
+# kernels for time. The label is fixed, since package_runner names it too.
+# Large droplets carry it as a second tag. Each pool has its own cap, so idle
+# droplets of one pool never hold back the other's jobs.
 LARGE_LABEL=omarchy-builder-large
 LARGE_SIZES=${LARGE_SIZES:-g5-64vcpu-128gb-80gb}
 MAX_LARGE_DROPLETS=${MAX_LARGE_DROPLETS:-1}

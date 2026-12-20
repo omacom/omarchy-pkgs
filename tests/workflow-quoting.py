@@ -49,6 +49,24 @@ def check_basecamp_curls():
             m = re.search(rf"(?:^|\s){flag}(?:=|\s+)(\d+(?:\.\d+)?)(?=\s|$)", cmd)
             check(m and float(m.group(1)) > 0, f"{name}: curl missing positive {flag}")
 
+def check_artifact_curls():
+    cmds = []
+    for wf in sorted((ROOT / ".github/workflows").glob("*.yml")):
+        for j in ((yaml.safe_load(wf.read_text()) or {}).get("jobs") or {}).values():
+            for s in j.get("steps") or []:
+                text = "\n".join(re.sub(r"(?:^|\s)#.*$", "", l) for l in (s.get("run") or "").splitlines())
+                for line in re.sub(r"\\\n", " ", text).splitlines():
+                    if re.search(r"(?:^|[\s(`])curl(?=\s)", line) and ("/actions/artifacts" in line or "artifact.zip" in line):
+                        cmds.append((wf.name, line))
+    check(len(cmds) >= 4, f"expected >=4 artifact curl commands, found {len(cmds)}")
+    for name, cmd in cmds:
+        check(len(re.findall(r"(?:^|[\s(`])curl(?=\s)", cmd)) == 1, f"{name}: expected 1 curl per line")
+        check(not re.search(r"(?:^|\s)--retry-all-errors(?=\s|$)", cmd), f"{name}: artifact curl must not use --retry-all-errors")
+        m = re.search(r"(?:^|\s)--retry(?:=|\s+)(\d+)(?=\s|$)", cmd)
+        check(m and int(m.group(1)) > 0, f"{name}: artifact curl missing positive integer --retry")
+        m = re.search(r"(?:^|\s)--connect-timeout(?:=|\s+)(\d+(?:\.\d+)?)(?=\s|$)", cmd)
+        check(m and float(m.group(1)) > 0, f"{name}: artifact curl missing positive --connect-timeout")
+
 def check_workflow_argv_boundaries():
     with tempfile.TemporaryDirectory() as td:
         root, repo, log, gh_env = Path(td), Path(td) / "repo", Path(td) / "calls.jsonl", Path(td) / "gh-env"
@@ -59,7 +77,7 @@ def check_workflow_argv_boundaries():
         for path, body in (
             (repo / "bin/builder-image", "#!/bin/sh\necho stub\n"),
             (repo / "bin/unpublish-plan", py + rec + "print('RETIRE_STABLE_X86_64=b*  ??\\nRETIRE_STABLE_AARCH64=\\nRETIRE_EDGE_X86_64=foo\\nRETIRE_EDGE_AARCH64=')\n"),
-            (root / "stubs/docker", py + "if sys.argv[1:2] == ['run']:\n    " + rec),
+            (root / "stubs/docker", py + "if sys.argv[1:2] == ['run']:\n    if 'bin/promote-channel' in sys.argv or 'bin/unpublish-packages' in sys.argv:\n        " + rec + "    if 'rclone cat' in ' '.join(sys.argv):\n        print(os.environ.get('STUB_DB_HASH', 'deadbeef'))\n"),
         ):
             path.write_text(body)
             path.chmod(0o755)
@@ -70,8 +88,23 @@ def check_workflow_argv_boundaries():
         for pkgs, want in (("foo\nbar", "::error::Packages must be a single space-separated line\n"), ("b*  ??", "::error::Not a package name: b*\n")):
             r = run_step(p_in, repo, {**env, "DIRECTION": "edge -> rc", "PACKAGES": pkgs})
             check(r.returncode != 0 and r.stdout == want, f"promote inputs ({pkgs!r}): {r.stdout!r}")
-        r = run_step(step_run("promote.yml", lambda s: s.get("id") == "promote"), repo, {**env, "FROM": "edge", "TO": "rc", "DRY_RUN": "true", "PACKAGES": "b*  ??"})
-        check(r.returncode == 0 and len(calls()) == 2 and all(c[-3:] == ["--dry-run", "b*", "??"] for c in calls()), f"promote argv: {r.stderr} {calls()!r}")
+        r = run_step(step_run("promote.yml", lambda s: s.get("id") == "plan"), repo, {**env, "FROM": "edge", "TO": "rc", "PACKAGES": "b*  ??"})
+        check(r.returncode == 0 and len(calls()) == 2 and all(c[-3:] == ["--dry-run", "b*", "??"] for c in calls()), f"promote plan argv: {r.stderr} {calls()!r}")
+        log.write_text("")
+        p_run = step_run("promote.yml", lambda s: s.get("id") == "promote")
+        for label, extra in (
+            ("failed check", {"PLAN_RESULT": "success", "CHECK_RESULT": "failure", "PROOF_RUN": "false"}),
+            ("skipped check", {"PLAN_RESULT": "success", "CHECK_RESULT": "skipped", "PROOF_RUN": "false"}),
+            ("failed plan", {"PLAN_RESULT": "failure", "CHECK_RESULT": "skipped", "PROOF_RUN": "false"}),
+        ):
+            r = run_step(p_run, repo, {**env, "FROM": "edge", "TO": "rc", "DRY_RUN": "false", "PACKAGES": "b*  ??", **extra})
+            check(r.returncode != 0 and not calls(), f"promote {label} must not publish: rc={r.returncode} {calls()!r}")
+        (root / "runner-tmp/promote/plan.jsonl").write_text('{"type":"plan","arch":"x86_64","action":"promote"}\n')
+        r = run_step(p_run, repo, {**env, "FROM": "edge", "TO": "rc", "DRY_RUN": "false", "PLAN_RESULT": "success", "CHECK_RESULT": "success", "PROOF_RUN": "false", "STUB_DB_HASH": "changed", "PACKAGES": "b*  ??"})
+        rec_text = (root / "runner-tmp/promote/record.jsonl").read_text()
+        check(r.returncode != 0 and not calls() and '"type":"plan"' in rec_text, f"promote dest db drift must refuse and keep plan: rc={r.returncode} calls={calls()!r} rec={rec_text!r}")
+        r = run_step(p_run, repo, {**env, "FROM": "edge", "TO": "rc", "DRY_RUN": "false", "PLAN_RESULT": "success", "CHECK_RESULT": "success", "PROOF_RUN": "false", "PACKAGES": "b*  ??"})
+        check(r.returncode == 0 and len(calls()) == 4 and all(c[-2:] == ["b*", "??"] for c in calls()), f"promote publish argv: {r.stderr} {calls()!r}")
 
         log.write_text("")
         u_plan = step_run("unpublish.yml", lambda s: "bin/unpublish-plan" in s["run"])
@@ -177,9 +210,27 @@ def check_rclone_pins():
             check(bad.returncode != 0 and not events, f"{name}: checksum mismatch did not fail closed before unzip: rc={bad.returncode} events={events!r}")
             check(not list(rtmp.iterdir()), f"{name}: leaked temp files after checksum failure: {list(rtmp.iterdir())}")
 
+
+def check_local_action_lockfile():
+    bp = yaml.safe_load((ROOT / ".github/workflows/build-pr.yml").read_text())
+    bp_uses = [s["uses"] for j in bp["jobs"].values() for s in j.get("steps", []) if s.get("uses")]
+    check("./.github/actions/upload-packages" in bp_uses, "build-pr.yml must invoke ./.github/actions/upload-packages from base checkout")
+    check("$/.github/actions/upload-packages" not in bp_uses, "build-pr.yml must not use $/.github/actions/upload-packages (runs PR merge commit)")
+    action = yaml.safe_load((ROOT / ".github/actions/upload-packages/action.yml").read_text())
+    action_uses = {s["uses"] for s in action["runs"]["steps"] if s.get("uses")}
+    check(bool(action_uses), "upload-packages/action.yml has no uses: steps")
+    lock = yaml.safe_load((ROOT / ".github/workflows/actions.lock").read_text())
+    locked_for_bp = set(lock["workflows"][".github/workflows/build-pr.yml"])
+    missing = action_uses - locked_for_bp
+    check(not missing, f"upload-packages uses not locked for build-pr.yml: {sorted(missing)}")
+    for ref in action_uses:
+        check(ref in lock["dependencies"], f"upload-packages ref {ref!r} missing from actions.lock dependencies")
+
 if __name__ == "__main__":
     check_runner_labels()
     check_basecamp_curls()
+    check_artifact_curls()
     check_rclone_pins()
     check_workflow_argv_boundaries()
+    check_local_action_lockfile()
     print("PASS: workflow quoting, Basecamp curls, rclone pins, and jactionlint runner labels")

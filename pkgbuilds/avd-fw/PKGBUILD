@@ -1,53 +1,89 @@
 # Open replacement firmware for the Apple Video Decoder.
-# Built from AsahiLinux sources, without extracting proprietary firmware.
+# Built from the pinned Aurora source, without extracting proprietary firmware.
 
 pkgname=avd-fw
-pkgver=0.2
+pkgver=0.2.aurora4
+_commit=c5c9d7a7f8857556f006814e48a883783b21d5b0
 pkgrel=1
 pkgdesc='Open replacement firmware for the Apple Video Decoder (AVD) on Apple Silicon'
 # This recipe uses the native ARM linker and serves Apple Silicon systems.
 # Restrict both builds and publication to aarch64.
 arch=('aarch64')
-url='https://github.com/AsahiLinux/avd-fw'
+url='https://github.com/aurora-silicon/avd-fw'
 license=('MIT')
 # clang cross-compiles to arm-none-eabi out of the box, so no arm-none-eabi
 # toolchain is required; llvm supplies llvm-objcopy, which meson.build looks
 # up by name to turn each linked ELF into a padded raw image.
-makedepends=('meson' 'clang' 'llvm' 'git')
+# LLVM 23 changes image bytes; the shared hash manifest requires LLVM 22.
+makedepends=('meson' 'clang22' 'llvm22' 'lld22' 'python')
 # !buildflags is load-bearing: makepkg's CFLAGS/LDFLAGS target the aarch64 host
 # and would be injected into a bare-metal Cortex-M3 build. !strip keeps makepkg
 # from running the host strip over raw firmware images.
 options=('!strip' '!debug' '!buildflags' '!lto')
-# version.sh runs `git describe` during meson setup, so build from the tagged git checkout.
-source=("git+$url.git#tag=v$pkgver")
-sha256sums=('55143fd61f6a834e1308cdb225ea5aa3741738c9c11172c2c88a5fb7498556c0')
+source=("$pkgname-$_commit.tar.gz::https://codeload.github.com/aurora-silicon/avd-fw/tar.gz/$_commit")
+sha256sums=('e6dfdef15f21f7c2b81ada75fe4a900e524da6deec437228d64d1f3bf99992bd')
 
 build() {
+  export PATH="/usr/lib/llvm22/bin:$PATH"
   # The cross file selects clang, pins the host machine to cortex-m3 and sets
   # libdir=lib, which lands the images in /usr/lib/firmware/apple.
   #
-  # Optimization is pinned to match upstream's Makefile (-O2). Meson's default
-  # buildtype is "debug" (-O0 -g), which would ship unoptimized firmware; the
-  # MMIO accessors in src/util.c go through a volatile typedef, so -O2 cannot
-  # elide register reads or writes.
+  # Upstream defaults match Make (-O2, no debug) for reproducible images.
   meson setup \
-    --cross-file "$pkgname/llvm.ini" \
+    --cross-file "$pkgname-$_commit/llvm.ini" \
     --prefix=/usr \
-    -Doptimization=2 \
-    -Ddebug=false \
-    -Dvideo-codecs=all \
-    "$pkgname" build
+    "$pkgname-$_commit" build
 
   meson compile -C build
 }
 
+check() {
+  export PATH="/usr/lib/llvm22/bin:$PATH"
+  meson test -C build --print-errorlogs
+  python - <<'CHECK'
+from pathlib import Path
+import hashlib
+import struct
+# clang 22, upstream Make and Meson defaults must produce these exact images.
+expected = [
+    ('v2-t0', 0xc000, '0db99c023d91e89e866d763229912e373cb0cfd5b91f46603df9d926ce036967'),
+    ('v3-t0', 0x10000, 'fc5219b2166e114fcd88898a8b2fb93fadfa8406dfb2c63c4d48c1b75adb49a9'),
+    ('v3-t1', 0x10000, '6d7f74406e93b9e0b6b6cf7bd630b5669a2e8b43a143d6abaaa85c1f93b02e34'),
+    ('v3-t2', 0x10000, '7bc2f5a30543331be6050ed2bb68198139e905b42c4622724b50cf8bf59e531a'),
+    ('v4-t0', 0x10000, '92d30e532e9c9d0f3dcd0c8d689aec474696106b28338d5b5b4e127caec88c6f'),
+    ('v5-t0', 0x10000, 'aaa50276a9cc2320cb0ee6633319e82a54cf339018c03e22f33961a336bc61d1'),
+    ('v5-t1', 0x12000, '6490420bc7c0156686aface9057815849a4e4a823a0bef7a82f9274144c03343'),
+    ('v5-t2', 0x12000, '585f0a54c47078cb1c8c5928d7937dbcb99391aab53cec8f712af30c15071d5f'),
+]
+for name, size, expected_hash in expected:
+    files = list(Path('build').rglob('avd-fw-' + name + '.bin'))
+    assert len(files) == 1 and files[0].stat().st_size == size, name
+    firmware = files[0].read_bytes()
+    actual_hash = hashlib.sha256(firmware).hexdigest()
+    print(f"{actual_hash}  {files[0].name}", flush=True)
+    if actual_hash != expected_hash:
+        raise SystemExit(f"{name}: expected {expected_hash}, got {actual_hash}; check the clang toolchain")
+    elf = (Path('build') / ('avd-fw-' + name + '.elf')).read_bytes()
+    assert elf[:6] == b'\x7fELF\x01\x01' and struct.unpack_from('<H', elf, 18)[0] == 40
+    stack, reset = struct.unpack_from('<II', firmware)
+    entry = struct.unpack_from('<I', elf, 24)[0]
+    assert stack and stack % 8 == 0 and reset & 1 and reset == entry, name
+    assert 0 < (reset & ~1) < size, name
+CHECK
+}
+
 package() {
+  export PATH="/usr/lib/llvm22/bin:$PATH"
   meson install -C build --destdir "$pkgdir"
+  # Retain the exact linked symbols alongside the open firmware.
+  for elf in build/avd-fw-*.elf; do
+    install -Dm644 "$elf" "$pkgdir/usr/lib/debug/firmware/apple/${elf##*/}"
+  done
 
   # meson installs custom_target outputs 0755; these are firmware blobs, not
   # programs, and every other firmware file on the system is 0644.
   chmod 644 "$pkgdir"/usr/lib/firmware/apple/*.bin
 
-  install -Dm644 "$pkgname/LICENSE" \
+  install -Dm644 "$pkgname-$_commit/LICENSE" \
     "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

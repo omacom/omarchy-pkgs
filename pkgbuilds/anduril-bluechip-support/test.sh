@@ -178,4 +178,23 @@ run_sleep_hook "$f_hib" pre hibernate
 [[ $(<"$f_hib/sys/bus/platform/devices/a200000.usb/power/wakeup") == "enabled" ]] ||
   fail "hibernate skips s2idle sleep hook"
 
-echo "ok - Anduril BlueChip camera plumbing, power rules and deep sleep"
+# qcom-firmware-extract provided.d list for boot-started SOCCP firmware
+provided_list="$package_dir/anduril,bluechip.list"
+grep -qx 'qcom/glymur/soccp\.mbn' "$provided_list" ||
+  fail "provided.d list names qcom/glymur/soccp.mbn"
+grep -qx 'qcom/glymur/soccp_dtb\.mbn' "$provided_list" ||
+  fail "provided.d list names qcom/glymur/soccp_dtb.mbn"
+if grep -q 'adsp' "$provided_list"; then
+  fail "provided.d list must not mask ADSP firmware"
+fi
+pkgdir="$scratch/pkg"
+(
+  cd "$package_dir"
+  # shellcheck source=/dev/null
+  source ./PKGBUILD
+  package
+)
+cmp -s "$pkgdir/usr/share/qcom-firmware-extract/provided.d/anduril,bluechip.list" "$provided_list" ||
+  fail "package() installs provided.d/anduril,bluechip.list"
+
+echo "ok - Anduril BlueChip camera plumbing, power rules, deep sleep and SOCCP provided.d list"

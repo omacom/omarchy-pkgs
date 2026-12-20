@@ -13,6 +13,8 @@ source "$BUILD_ROOT/helpers/package-metadata.sh"
 print_header "Omarchy Package Builder"
 
 DRY_RUN=false
+PACKAGES=""
+OMARCHY_SRC_DIR=""
 
 # Knobs for builds driven from CI or resumed by hand. Each defaults to the
 # historical behaviour, so an unadorned `bin/build` is unchanged.
@@ -31,9 +33,13 @@ DRY_RUN=false
 #                                   with --nodeps (see build/build.sh); only
 #                                   for a pipeline that verifies the install
 #                                   transaction afterwards.
+#   OMARCHY_FORCE_BUILD=true        build explicitly named --package targets
+#                                   even when the published channel already
+#                                   holds master's version.
 KEEP_BUILD_WORKSPACE=${OMARCHY_KEEP_BUILD_WORKSPACE:-0}
 SKIP_BUILDER_IMAGE=${OMARCHY_SKIP_BUILDER_IMAGE:-0}
 DEFER_RUNTIME_DEPS=${OMARCHY_DEFER_RUNTIME_DEPS:-false}
+FORCE_BUILD=${OMARCHY_FORCE_BUILD:-false}
 
 # Parse command line arguments
 while [[ $# -gt 0 ]]; do
@@ -65,6 +71,11 @@ while [[ $# -gt 0 ]]; do
     DRY_RUN=true
     shift
     ;;
+  --omarchy-src)
+    [[ $# -ge 2 && -n "$2" ]] || { print_error "--omarchy-src requires a non-empty directory"; exit 1; }
+    OMARCHY_SRC_DIR="$2"
+    shift 2
+    ;;
   -h | --help)
     echo "Usage: $0 [OPTIONS]"
     echo ""
@@ -73,6 +84,7 @@ while [[ $# -gt 0 ]]; do
     echo "  --mirror <mirror>    Mirror to use (edge, rc, or stable, default: edge)"
     echo "  --package <names>    Build only the specified package(s) (space-separated)"
     echo "  --dry-run           Show what would build without running makepkg"
+    echo "  --omarchy-src <dir> Mount a pre-fetched omarchy checkout read-only into package builds"
     echo "  -h, --help           Show this help message"
     echo ""
     echo "This script builds packages from pkgbuilds/ based on .omarchy/package.json:"
@@ -93,6 +105,7 @@ while [[ $# -gt 0 ]]; do
     echo "  OMARCHY_KEEP_BUILD_WORKSPACE=1   keep build-output and reuse packages already there"
     echo "  OMARCHY_SKIP_BUILDER_IMAGE=1     use the existing builder image instead of building it"
     echo "  OMARCHY_DEFER_RUNTIME_DEPS=true  build the omarchy pair with --nodeps (transaction verified later)"
+    echo "  OMARCHY_FORCE_BUILD=true         build named --package targets even when already published"
     echo "  OMARCHY_PUBLISHED_REPO_URL=<url> channel to plan and resolve against when no local tree exists"
     echo "                                   (default https://pkgs.omarchy.org; empty disables the fallback)"
     echo ""
@@ -110,6 +123,18 @@ require_valid_arch "$ARCH"
 if [[ $DEFER_RUNTIME_DEPS != "false" && $DEFER_RUNTIME_DEPS != "true" ]]; then
   print_error "OMARCHY_DEFER_RUNTIME_DEPS must be true or false"
   exit 1
+fi
+
+if [[ $FORCE_BUILD != "false" && $FORCE_BUILD != "true" ]]; then
+  print_error "OMARCHY_FORCE_BUILD must be true or false"
+  exit 1
+fi
+if [[ $FORCE_BUILD == "true" ]]; then
+  read -ra _force_pkgs <<<"$PACKAGES"
+  if (( ${#_force_pkgs[@]} == 0 )); then
+    print_error "OMARCHY_FORCE_BUILD requires --package"
+    exit 1
+  fi
 fi
 
 # Deferring runtime dependencies is only sound for the omarchy pair, and only
@@ -174,6 +199,7 @@ if [[ "$DRY_RUN" == true ]]; then
     PACKAGES="$PACKAGES" \
     DRY_RUN=true \
     DEFER_RUNTIME_DEPS="$DEFER_RUNTIME_DEPS" \
+    OMARCHY_FORCE_BUILD="$FORCE_BUILD" \
     PKGBUILDS_DIR="$PKGBUILDS_DIR" \
     BUILD_OUTPUT_DIR="$BUILD_OUTPUT_DIR" \
     FINAL_OUTPUT_DIR="$REPO_DIR" \
@@ -185,6 +211,12 @@ fi
 
 # Create directories if they don't exist
 mkdir -p "$BUILD_OUTPUT_DIR" "$REPO_DIR" "$SRC_DIR"
+
+if [[ -n "$OMARCHY_SRC_DIR" ]]; then
+  [[ -d "$OMARCHY_SRC_DIR" ]] || { print_error "--omarchy-src directory not found: $OMARCHY_SRC_DIR"; exit 1; }
+  OMARCHY_SRC_DIR=$(realpath -- "$OMARCHY_SRC_DIR")
+  [[ "$OMARCHY_SRC_DIR" != *:* ]] || { print_error "--omarchy-src path must not contain ':'"; exit 1; }
+fi
 
 # Check the selected container engine is available
 check_engine
@@ -312,6 +344,7 @@ DOCKER_ARGS=(
   -e OMARCHY_RC_PINS="${OMARCHY_RC_PINS:-}"
   -e OMARCHY_PUBLISHED_REPO_URL="${OMARCHY_PUBLISHED_REPO_URL-https://pkgs.omarchy.org}"
   -e DEFER_RUNTIME_DEPS="$DEFER_RUNTIME_DEPS"
+  -e OMARCHY_FORCE_BUILD="$FORCE_BUILD"
   -e BUILD_PLAN_DIR=/build-plan
   -v "$REPO_ROOT:/pkgs.omarchy.org:ro"
   -v "$BUILD_DIR:/build:ro"
@@ -386,6 +419,9 @@ for package in "${ORDERED_PACKAGES[@]}"; do
     -v "$PLAN_DIR/dependencies:/build-plan/dependencies:ro"
     -v "$BUILD_OUTPUT_DIR:/build-output/$MIRROR/$ARCH"
   )
+  if [[ -n "$OMARCHY_SRC_DIR" ]]; then
+    pkg_docker_args+=(-v "$OMARCHY_SRC_DIR:/omarchy-src:ro" -e OMARCHY_SRC=/omarchy-src)
+  fi
   pkg_log_dir=""
   pkg_cmd=(/build/build.sh)
   if (( EXPORT_MESON_LOGS )); then
@@ -433,9 +469,11 @@ echo "  Blocked:        ${#BLOCKED_PACKAGES[@]}"
 # distinguishes package failures from an interrupted/failed orchestrator;
 # only artifacts belonging to fully successful builds may be published.
 if [[ -n "${OMARCHY_BUILD_RESULT_DIR:-}" ]]; then
-  mkdir -p "$OMARCHY_BUILD_RESULT_DIR"
+  rm -rf "$OMARCHY_BUILD_RESULT_DIR/by-package"
+  mkdir -p "$OMARCHY_BUILD_RESULT_DIR/by-package"
   : > "$OMARCHY_BUILD_RESULT_DIR/artifacts"
   for package in "${SUCCESSFUL_PACKAGES[@]}"; do
+    cp "$PLAN_DIR/artifacts/$package" "$OMARCHY_BUILD_RESULT_DIR/by-package/$package"
     cat "$PLAN_DIR/artifacts/$package" >> "$OMARCHY_BUILD_RESULT_DIR/artifacts"
   done
   printf '%s\n' "${FAILED_PACKAGES[@]}" | sed '/^$/d' > "$OMARCHY_BUILD_RESULT_DIR/failed"

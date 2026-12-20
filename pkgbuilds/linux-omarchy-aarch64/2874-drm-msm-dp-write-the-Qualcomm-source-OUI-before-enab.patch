@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Stewings <stewings@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 09:56:48 +0100
+Subject: [PATCH] drm/msm/dp: write the Qualcomm source OUI before enabling an
+ eDP stream
+
+Some eDP OLED panels (such as the Samsung ATNA40CT01 on the Lenovo
+IdeaPad Slim 5x) ignore DPCD backlight writes until the source writes
+its IEEE OUI to DP_SOURCE_OUI (0x300-0x302). On a cold boot the UEFI
+GOP writes Qualcomm's OUI (8c:fd:f0), but when vreg_edp_3p3 powers off
+in s2idle the panel resets and DP_SOURCE_OUI reads back 00:00:1a,
+leaving brightness adjustment dead until reboot.
+
+Read DP_SOURCE_OUI before enabling an eDP stream (when DPCD rev >= 1.1)
+and write Qualcomm's OUI if it does not already match, mirroring i915
+and amdgpu. Writing it in msm_dp_display_enable() before
+msm_dp_ctrl_on_stream() places it after panel prepare powers the rail
+back on and before panel enable initializes DPCD backlight control.
+
+Adapted from Stewings's gist (0009) with DPCD rev guard and
+read-before-write via drm_dp_dpcd_read_data()/drm_dp_dpcd_write_data().
+
+Link: https://github.com/jglathe/linux_ms_dev_kit/issues/102#issuecomment-7308412687
+Signed-off-by: Birk Skyum <birk.skyum@pm.me>
+---
+ drivers/gpu/drm/msm/dp/dp_display.c | 29 +++++++++++++++++++++++++++++
+ 1 file changed, 29 insertions(+)
+
+diff --git a/drivers/gpu/drm/msm/dp/dp_display.c b/drivers/gpu/drm/msm/dp/dp_display.c
+index 4dcbd9b..c642a80 100644
+--- a/drivers/gpu/drm/msm/dp/dp_display.c
++++ b/drivers/gpu/drm/msm/dp/dp_display.c
+@@ -652,6 +652,32 @@ static int msm_dp_display_prepare_link(struct msm_dp_display_private *dp)
+ 	return msm_dp_ctrl_prepare_stream_on(dp->ctrl, dp->panel, force_link_train);
+ }
+ 
++static void msm_dp_display_set_source_oui(struct msm_dp_display_private *dp,
++					  struct msm_dp_panel *msm_dp_panel)
++{
++	/* Qualcomm IEEE OUI, matching what UEFI GOP writes on cold boot */
++	u8 qcom_oui[] = { 0x8c, 0xfd, 0xf0 };
++	u8 buf[sizeof(qcom_oui)] = {};
++	int rc;
++
++	if (msm_dp_panel->dpcd[DP_DPCD_REV] < 0x11)
++		return;
++
++	/*
++	 * Some Samsung eDP OLED panels ignore DPCD backlight writes after a
++	 * power cycle until DP_SOURCE_OUI is programmed. Read first and skip
++	 * rewriting if it already matches, mirroring i915.
++	 */
++	rc = drm_dp_dpcd_read_data(dp->aux, DP_SOURCE_OUI, buf, sizeof(buf));
++	if (!rc && !memcmp(buf, qcom_oui, sizeof(qcom_oui)))
++		return;
++
++	rc = drm_dp_dpcd_write_data(dp->aux, DP_SOURCE_OUI, qcom_oui,
++				    sizeof(qcom_oui));
++	if (rc < 0)
++		drm_dbg_dp(dp->drm_dev, "failed to write source OUI: %d\n", rc);
++}
++
+ static int msm_dp_display_enable(struct msm_dp_display_private *dp,
+ 				 struct msm_dp_panel *msm_dp_panel)
+ {
+@@ -664,6 +690,9 @@ static int msm_dp_display_enable(struct msm_dp_display_private *dp,
+ 		return 0;
+ 	}
+ 
++	if (msm_dp_display->is_edp)
++		msm_dp_display_set_source_oui(dp, msm_dp_panel);
++
+ 	rc = msm_dp_ctrl_on_stream(dp->ctrl, msm_dp_panel);
+ 	if (!rc)
+ 		msm_dp_display->power_on = true;
+-- 
+2.56.0
+

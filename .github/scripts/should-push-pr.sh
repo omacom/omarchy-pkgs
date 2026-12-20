@@ -10,9 +10,16 @@
 # a maintainer's manual fix commit pushed directly onto the PR branch while
 # upstream has not moved past the bot's original commit.
 #
+# In the five-minute lane, a newer update also waits while the PR's checks run
+# and none has failed. quattro often moves faster than its build takes, so
+# pushing over a build kept starting the PR again. Once the PR merges, the next
+# run opens one for the newest commit. Other lanes push at once: a rebuild must
+# not land against a library that has already moved on.
+#
 # Still refreshes immediately when:
 # - upstream produces any different package tree (new version, revision, hash,
-#   rebuilt_against, or a recipe fix landed on master);
+#   rebuilt_against, or a recipe fix landed on master),
+#   except over a running five-minute build;
 # - the PR conflicts with base (and carries no protected maintainer commit);
 # - checks never started or ended in a transient status (TIMED_OUT, CANCELLED,
 #   STARTUP_FAILURE); or
@@ -22,7 +29,7 @@
 # Prints key=value lines suitable for $GITHUB_OUTPUT:
 #   push=true|false
 #   pr=<number or empty>
-#   reason=new|updated|conflict|transient-check|stale-retry|unchanged|human-commit
+#   reason=new|landed|updated|building|conflict|transient-check|stale-retry|unchanged|human-commit
 set -euo pipefail
 
 branch=${1:?branch required}
@@ -37,10 +44,41 @@ emit() {
   printf "push=%s\npr=%s\nreason=%s\n" "$1" "$2" "$3"
 }
 
+paths=()
+for package in "$@"; do paths+=("pkgbuilds/$package"); done
+
+# Stage pkgbuilds/<pkg>/ (including newly added untracked files) into a
+# throwaway index and compare that candidate tree against FETCH_HEAD so both
+# newly added files and already-present added files compare accurately.
+tree_matches_fetch_head() {
+  local tmp_index rc=0
+  tmp_index=$(mktemp)
+  GIT_INDEX_FILE="$tmp_index" git read-tree HEAD &&
+    GIT_INDEX_FILE="$tmp_index" git add -A -- "${paths[@]}" &&
+    GIT_INDEX_FILE="$tmp_index" git diff --cached --quiet FETCH_HEAD -- "${paths[@]}" || rc=$?
+  rm -f "$tmp_index"
+  return "$rc"
+}
+
 # Only this repository's open PR targeting base.
 pr=$(gh api -X GET "repos/$repo/pulls" -f head="${repo%%/*}:$branch" -f base="$base" -f state=open \
   --jq '.[0].number // empty')
 if [[ -z $pr ]]; then
+  # The branch's PR may have merged after this run checked master out. If the
+  # merge carried these exact files and HEAD does not contain it, the update is
+  # already on master. A merge HEAD does contain was reverted there since.
+  merged=$(gh api -X GET "repos/$repo/pulls" -f head="${repo%%/*}:$branch" -f base="$base" -f state=closed \
+    --jq '.[0] | select(.merged_at) | .merge_commit_sha')
+  if [[ -n $merged ]]; then
+    git fetch --quiet --no-tags --depth=1 origin "$merged"
+    if tree_matches_fetch_head; then
+      contains=$(gh api "repos/$repo/compare/$merged...$(git rev-parse HEAD)" --jq .status)
+      if [[ $contains != ahead ]]; then
+        emit false "" landed
+        exit 0
+      fi
+    fi
+  fi
   emit true "" new
   exit 0
 fi
@@ -59,27 +97,13 @@ IFS='|' read -r mergeable commit_count first_oid tip_oid tip_author tip_date che
         (.statusCheckRollup // []) as $r |
         if ($r | length) == 0 then "NONE"
         elif any($r[]; (.conclusion // "") | IN("TIMED_OUT", "CANCELLED", "STARTUP_FAILURE", "STALE")) then "TRANSIENT"
+        elif any($r[]; .conclusion == "FAILURE") then "SETTLED"
+        elif any($r[]; (.workflowName // "") != "" and .status != "COMPLETED") then "RUNNING"
         else "SETTLED"
         end
       )
     ] | join("|")'
 )
-
-paths=()
-for package in "$@"; do paths+=("pkgbuilds/$package"); done
-
-# Stage pkgbuilds/<pkg>/ (including newly added untracked files) into a
-# throwaway index and compare that candidate tree against FETCH_HEAD so both
-# newly added files and already-present added files compare accurately.
-tree_matches_fetch_head() {
-  local tmp_index rc=0
-  tmp_index=$(mktemp)
-  GIT_INDEX_FILE="$tmp_index" git read-tree HEAD &&
-    GIT_INDEX_FILE="$tmp_index" git add -A -- "${paths[@]}" &&
-    GIT_INDEX_FILE="$tmp_index" git diff --cached --quiet FETCH_HEAD -- "${paths[@]}" || rc=$?
-  rm -f "$tmp_index"
-  return "$rc"
-}
 
 # Check for maintainer commits BEFORE handling conflicts so a conflict on master
 # never wipes out a human fix commit pushed onto the PR branch. An empty
@@ -111,9 +135,14 @@ if ! git fetch --quiet --no-tags --depth=1 origin "$fetch_ref"; then
 fi
 
 # Any difference in pkgbuilds/<pkg>/ (new upstream release, revision, checksum,
-# rebuilt_against, new file, or a recipe fix that landed on master) refreshes the PR.
+# rebuilt_against, new file, or a recipe fix that landed on master) refreshes
+# the PR, except over a running five-minute build.
 if ! tree_matches_fetch_head; then
-  emit true "$pr" updated
+  if [[ $branch == auto/sync-five-minute-* && $check_state == RUNNING ]]; then
+    emit false "$pr" building
+  else
+    emit true "$pr" updated
+  fi
   exit 0
 fi
 

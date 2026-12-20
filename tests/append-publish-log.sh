@@ -235,6 +235,9 @@ import pathlib, sys, yaml
 root = pathlib.Path(sys.argv[1])
 workflows_dir = root / ".github" / "workflows"
 writers = []
+# promote.yml holds the lock for its whole run, so the channels its link checks
+# read cannot move before it publishes. Only a dry run takes a group of its own.
+promote_group = "${{ github.event.inputs.dry_run == 'true' && format('promote-dry-run-{0}', github.run_id) || 'publish' }}"
 
 for wf_path in sorted(workflows_dir.glob("*.yml")):
     text = wf_path.read_text()
@@ -260,14 +263,19 @@ for wf_path in sorted(workflows_dir.glob("*.yml")):
         if uses_log:
             if not has_checkout_before:
                 sys.exit(f"FAIL: {wf_path.name}:{job_id} invokes bin/append-publish-log without prior actions/checkout")
-            conc = job.get("concurrency") or {}
+            conc = (doc if wf_path.name == "promote.yml" else job).get("concurrency") or {}
             if not isinstance(conc, dict):
                 sys.exit(f"FAIL: {wf_path.name}:{job_id} must use mapping concurrency config")
             if conc.get("cancel-in-progress") is not False:
                 sys.exit(f"FAIL: {wf_path.name}:{job_id} must set concurrency.cancel-in-progress: false")
             if conc.get("queue") != "max":
                 sys.exit(f"FAIL: {wf_path.name}:{job_id} must set concurrency.queue: max")
-            writers.append((wf_path.name, job_id, conc.get("group")))
+            group = conc.get("group")
+            if wf_path.name == "promote.yml":
+                if group != promote_group:
+                    sys.exit(f"FAIL: promote.yml must hold {promote_group!r} for the whole run, got {group!r}")
+                group = "publish"
+            writers.append((wf_path.name, job_id, group))
 
 expected = {("publish.yml", "publish"), ("promote.yml", "promote"), ("release-rc.yml", "publish")}
 found = {(wf, job) for wf, job, _ in writers}
@@ -287,6 +295,9 @@ for wf_path in sorted(workflows_dir.glob("*.yml")):
         if isinstance(conc, dict) and conc.get("group") == shared_group:
             if conc.get("cancel-in-progress") is not False or conc.get("queue") != "max":
                 sys.exit(f"FAIL: {wf_path.name}:{job_id} in group {shared_group!r} must set cancel-in-progress: false and queue: max")
+        # A job asking for the group its own workflow run holds never starts.
+        if wf_path.name == "promote.yml" and conc:
+            sys.exit(f"FAIL: promote.yml:{job_id} must not take a lock inside the run's own")
         if wf_path.name == "publish.yml" and job_id == "report" and conc:
             sys.exit("FAIL: publish.yml:report should not hold a concurrency lock")
 

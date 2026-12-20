@@ -1,0 +1,66 @@
+_confirm_rex() {
+  # libalpm gives the scriptlet a socket on stdin. Only use the controlling
+  # terminal when pacman itself is interactive and in the foreground.
+  local comm group foreground arg answer
+  read -r _ comm _ _ group _ _ foreground _ < "/proc/$PPID/stat" || return 1
+  [[ $comm == "(pacman)" && $group == "$foreground" ]] || return 1
+  [[ -c /proc/$PPID/fd/0 ]] && [[ -t 0 ]] < "/proc/$PPID/fd/0" || return 1
+  while IFS= read -r -d '' arg; do
+    case $arg in
+      --nocon*|--ask*) return 1 ;;
+    esac
+  done < "/proc/$PPID/cmdline" || return 1
+
+  if ! read -r -t 60 -p "Rex is missing. Enable Superlogical's signed $1 repo and install Rex? [y/N] " \
+      answer </dev/tty 2>/dev/tty; then
+    echo
+    return 1
+  fi
+  [[ $answer == [Yy] || $answer == [Yy][Ee][Ss] ]]
+}
+
+post_install() {
+  [[ -x /usr/bin/omarchy-update-pacman-guard && -d /run/systemd/system ]] || return 0
+  systemd-detect-virt --quiet --chroot && return 0
+  if command -v rex >/dev/null || [[ -x /usr/local/bin/rex ]]; then
+    return 0
+  fi
+
+  # Respect per-user installs on a sudo invocation. Only the caller checks
+  # paths in their home directory.
+  if [[ ${SUDO_UID:-} =~ ^[1-9][0-9]*$ && ${SUDO_GID:-} =~ ^[0-9]+$ ]] &&
+    setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --clear-groups --reset-env \
+      /bin/sh -c 'test -x "$HOME/.local/bin/rex" || test -x "$HOME/.nix-profile/bin/rex"'; then
+    return 0
+  fi
+
+  local channel
+  if ! channel=$(/usr/lib/little-arms/install-rex --print-channel); then
+    echo "==> Cannot verify the Rex repository. Check /etc/pacman.conf and /etc/pacman.d/rex.conf."
+    return 0
+  fi
+  if ! _confirm_rex "$channel" 2>/dev/null; then
+    echo "==> To install Rex later, run sudo /usr/lib/little-arms/install-rex"
+    return 0
+  fi
+
+  # Pacman still owns db.lck here, even during PostTransaction hooks.
+  # Pacman's tmpfiles hook sets modes on /home and /run/user and creates
+  # /root/.ssh. Give it writable private mounts without exposing user data.
+  if systemd-run --quiet --no-block --collect --unit=little-arms-install-rex \
+      --property=PrivateTmp=yes --property=NoNewPrivileges=yes \
+      --property='TemporaryFileSystem=/home:noexec,mode=0755 /root:noexec,mode=0700 /run/user:noexec,mode=0755' \
+      /usr/lib/little-arms/install-rex "$channel"; then
+    echo "==> Rex will install after pacman finishes."
+    echo "    Follow progress with journalctl -fu little-arms-install-rex"
+  else
+    echo "==> Could not queue Rex setup. After pacman finishes, run sudo /usr/lib/little-arms/install-rex"
+  fi
+  return 0
+}
+
+post_upgrade() {
+  # Offer setup on upgrades from the broken installer and stable-only helper.
+  [[ $2 == "0.2.0-2" || $2 == "0.2.0-3" ]] || return 0
+  post_install
+}

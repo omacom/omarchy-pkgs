@@ -42,6 +42,7 @@ files=(
   default/sddm/hyprland.lua
   default/sddm/omarchy/Main.qml
   default/snapper/root
+  default/systemd/system-sleep/omarchy-sleep-stats
   default/systemd/system-sleep/unmount-fuse
   default/systemd/system/plocate-updatedb.service.d/10-omarchy.conf
   default/systemd/user/app.slice.d/10-oomd.conf
@@ -51,6 +52,8 @@ files=(
   default/systemd/user/omarchy-migrate-notify.service
   default/systemd/user/omarchy-recover-internal-monitor.service
   default/systemd/user/omarchy-sleep-lock.service
+  default/systemd/user/omarchy-tailscale-bridge@.service
+  default/systemd/user/omarchy-tailscale-bridge-receive@.service
   default/systemd/user/omarchy-tailscale-receive.service
   default/systemd/zram-generator.conf.d/90-omarchy.conf
   default/tensaku/state.toml

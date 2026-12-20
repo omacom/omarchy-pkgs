@@ -6,8 +6,15 @@ all call it.
 ## Dependency resolution
 
 Within one `bin/build` run, the build system handles dependencies between the
-packages it was asked to build. CI builds each package in its own job, so a
-PR's packages do not see each other's fresh builds; they resolve from `edge`.
+packages it was asked to build. CI normally builds each package in its own job
+against `edge`, with two exceptions: packages coupled via `"rebuild_in_pr": true`
+(`helpers/pr-build-groups.py`) run together in one ordered `bin/build` job so
+downstream packages build against the PR's freshly built prerequisites and
+publish together atomically, and out-of-tree kernel modules
+(`linux-omarchy*-modules`) run in `build-modules` after `build`, downloading
+the same-run kernel headers artifact into `build-output/edge/<arch>` with
+`OMARCHY_KEEP_BUILD_WORKSPACE=1` when both change together (otherwise staging
+live `edge` headers) and recording the exact headers digest in `index-*.json`.
 
 1. Plans dependency order once, including `depends`, `makedepends`,
    `checkdepends`, and their architecture-specific arrays.
@@ -29,7 +36,8 @@ containers and runs, where `<arch>` is the builder's architecture. The installed
 container updates its base system before resolving build dependencies, so a
 cached builder image cannot cause a partial system upgrade. The existing
 `OMARCHY_KEEP_BUILD_WORKSPACE`, `OMARCHY_SKIP_BUILDER_IMAGE`, and
-`OMARCHY_DEFER_RUNTIME_DEPS` flags retain their behavior.
+`OMARCHY_DEFER_RUNTIME_DEPS` flags retain their behavior; `OMARCHY_FORCE_BUILD=true`
+rebuilds explicitly named `--package` targets even when already published.
 
 `tests/build-isolation.sh` exercises conflicting package pairs, failed
 prerequisites, resumed builds, cache replacement, and deferred dependencies
@@ -80,9 +88,9 @@ refreshes preserve that package visibility.
 `publish.yml`, `promote.yml`, `release-rc.yml` and `unpublish.yml` pull the
 compatible image to sign and update databases, and build it on the runner when
 no image carries the key yet (a change to `build/` publishes before its image
-refresh has finished). Package build jobs in `build-pr.yml` pull it the same
-way, for their own architecture, and build it only when no image carries the
-key.
+refresh has finished). Package build jobs in `build-pr.yml` and `publish.yml`
+pull it the same way, for their builder architecture, and fall back to building
+it when the pull fails.
 
 ## Cross builds
 
