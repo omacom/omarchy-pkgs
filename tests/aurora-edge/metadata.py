@@ -577,9 +577,10 @@ class EdgeMetadataTests(unittest.TestCase):
         self.assertEqual(gl['url'], mesa['url'])
         self.assertEqual(gl['arch'], ['aarch64'])
         self.assertEqual(gl['groups'], ['omarchy-platform-apple-silicon'])
+        exact = f"{mesa['epoch'][0]}:{mesa['pkgver'][0]}"
         self.assertEqual(
             gl['depends'],
-            ['flatpak', 'python', 'linux-aurora>=7.3.0', 'mesa-aurora', 'vulkan-aurora'],
+            ['flatpak', 'python', 'linux-aurora>=7.3.0', f'mesa-aurora={exact}', f'vulkan-aurora={exact}'],
         )
         build_dependencies = subprocess.check_output(
             ['bash', '-c', 'source "$1"; printf "%s\\n" "${depends[@]}"',
