@@ -34,4 +34,20 @@ grep -qx 'SUBSYSTEM=="dma_heap", KERNEL=="system", TAG+="uaccess"' "$rules" ||
 grep -q 'KERNEL=="ir:flash\*".*ATTR{brightness}="0"' "$rules" ||
   fail "udev keeps the IR emitter off on probe"
 
-echo "ok - ASUS Zenbook A14 UX3407NA camera plumbing"
+power_rules="$package_dir/90-asus-zenbook-a14-ux3407na-power.rules"
+if command -v udevadm >/dev/null 2>&1; then
+  udevadm verify --no-style "$power_rules" >/dev/null ||
+    fail "the power udev rules pass udevadm verify"
+fi
+grep -q 'ATTR{\[dmi/id\]sys_vendor}=="ASUS\*", ATTR{\[dmi/id\]board_name}=="UX3407NA\*"' "$power_rules" ||
+  fail "power rules are positively DMI-guarded for UX3407NA"
+grep -q 'TEST=="/run/archiso/bootmnt"' "$power_rules" ||
+  fail "power rules skip live ISO sessions"
+grep -q 'DRIVER=="dwc3-qcom"' "$power_rules" ||
+  fail "power rules enable runtime PM on dwc3-qcom"
+grep -q 'DRIVER=="xhci-hcd"' "$power_rules" ||
+  fail "power rules enable runtime PM on xhci-hcd"
+grep -q 'DRIVER=="qcom-qmp-combo-phy|qcom-qmp-usb-phy"' "$power_rules" ||
+  fail "power rules enable runtime PM on QMP USB/combo PHYs"
+
+echo "ok - ASUS Zenbook A14 UX3407NA camera and power plumbing"
