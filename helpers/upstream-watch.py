@@ -598,6 +598,13 @@ def _format_version(epoch, pkgver, pkgrel):
 
 def _parse_alpm_db_names(archive_path):
     names = {}
+    archive_errors = [tarfile.TarError, EOFError, lzma.LZMAError, zlib.error]
+    try:
+        from compression import zstd as _zstd
+    except ImportError:
+        _zstd = None
+    if _zstd is not None and hasattr(_zstd, "ZstdError"):
+        archive_errors.append(_zstd.ZstdError)
     try:
         with tarfile.open(archive_path, "r:*") as archive:
             for member in archive.getmembers():
@@ -626,7 +633,7 @@ def _parse_alpm_db_names(archive_path):
                         version = version or f"{parts[1]}-{parts[2]}"
                 if name and version:
                     names.setdefault(name, version)
-    except (tarfile.TarError, EOFError, lzma.LZMAError, zlib.error) as error:
+    except tuple(archive_errors) as error:
         raise ValueError(f"unreadable official repo database {archive_path.name}: {error}") from error
     return names
 

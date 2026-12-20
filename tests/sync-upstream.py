@@ -355,6 +355,27 @@ class OrchestrationTests(unittest.TestCase):
         self.assertEqual(nu_pb.read_text(encoding="utf-8"), nu_orig)
         self.assertEqual(lib32_pb.read_text(encoding="utf-8"), lib32_orig)
 
+        # Corrupt zstd official DB must also fail and roll back every modified recipe
+        from compression import zstd
+        tar_buf = io.BytesIO()
+        with tarfile.open(fileobj=tar_buf, mode="w") as tf:
+            payload = b"x" * 200000
+            info = tarfile.TarInfo("nvidia-utils-620.90.01-1/desc")
+            info.size = len(payload)
+            tf.addfile(info, io.BytesIO(payload))
+        compressed = bytearray(zstd.compress(tar_buf.getvalue()))
+        compressed[-20:-10] = b"\xff" * 10
+        corrupt_zst = root / "corrupt.db"
+        corrupt_zst.write_bytes(bytes(compressed))
+        err2 = io.StringIO()
+        runner3 = su.SyncRunner(pkgbuilds, "all", FakeFetcher(corrupt_zst), dict(os.environ))
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err2):
+            runner3.sync_package("nvidia-utils")
+        self.assertEqual(runner3.failed, 1)
+        self.assertIn("unreadable official repo database", err2.getvalue())
+        self.assertEqual(nu_pb.read_text(encoding="utf-8"), nu_orig)
+        self.assertEqual(lib32_pb.read_text(encoding="utf-8"), lib32_orig)
+
 
 class NetrcTests(unittest.TestCase):
     def setUp(self):
