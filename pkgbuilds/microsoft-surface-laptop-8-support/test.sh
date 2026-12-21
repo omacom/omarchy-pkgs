@@ -316,23 +316,13 @@ assert models == ['dmi:*svnMicrosoftCorporation:pnSurfaceLaptop13.8in8thEdSnapdr
 PY
 grep -q '^MemorySleepMode=s2idle$' "$package_dir/60-surface-laptop8-sleep.conf" || fail "sleep uses s2idle"
 
-# Front camera plumbing: the loopback webcam the relay fills, the soft ISP's
-# buffers for the desktop user, and pickers showing only the relayed camera.
-grep -qx 'options v4l2loopback video_nr=50 card_label="Front Camera" exclusive_caps=1 max_buffers=4' \
-  "$package_dir/surface-laptop8-camera-modprobe.conf" || fail "the loopback webcam is Front Camera at /dev/video50"
-grep -qx 'v4l2loopback' "$package_dir/surface-laptop8-camera-modules-load.conf" || fail "v4l2loopback is loaded at boot"
-camera_rules="$package_dir/70-surface-laptop8-camera.rules"
-if command -v udevadm >/dev/null 2>&1; then
-  udevadm verify --no-style "$camera_rules" >/dev/null || fail "the camera udev rules pass udevadm verify"
-fi
-[[ $(sed '/^[[:space:]]*#/d; /^[[:space:]]*$/d' "$camera_rules") == 'SUBSYSTEM=="dma_heap", KERNEL=="system", TAG+="uaccess"' ]] ||
-  fail "udev grants uaccess on the system dma_heap only"
+# Front camera plumbing: shared v4l2loopback/dma_heap/CAMSS rules come from
+# qualcomm-camera-relay; this package hides the board's raw OV02C10 sensor.
 cameras="$package_dir/50-surface-laptop8-cameras.conf"
 grep -q 'api.libcamera.path = "/base/soc@0/cci@ac16000/i2c-bus@1/camera@36"' "$cameras" ||
   fail "pickers hide the raw OV02C10 the relay owns"
-grep -q 'device.bus-path = "platform-acb6000.isp"' "$cameras" || fail "pickers hide the raw camera subsystem nodes"
-[[ " ${depends[*]} " == *" V4L2LOOPBACK-MODULE "* && " ${depends[*]} " != *" microsoft-surface-laptop-8-camera-tuning "* ]] ||
-  fail "the loopback module is a dependency, and the build does not need the camera tuning"
+[[ " ${depends[*]} " != *" qualcomm-camera-relay "* && " ${depends[*]} " != *" microsoft-surface-laptop-8-camera-tuning "* ]] ||
+  fail "the build does not need qualcomm-camera-relay or the camera tuning"
 
 # package() on stand-ins for what the build makes and the licences it takes
 # from installed packages: each size's card long name links to the shipped
@@ -344,8 +334,7 @@ mkdir -p "$srcdir/audioreach-topology" "$scratch/licenses"
 for f in GLYMUR-Microsoft-Surface-Laptop-8.conf HiFi.conf WSAInit.conf SpeakerSeq.conf \
   glymur-microsoft-surface-laptop8.json qcom-firmware-extract-provided.list surface-laptop8-usb4-firmware \
   60-surface-laptop8-usb-runtime-pm.rules 60-surface-laptop8-usb-wakeup.rules 60-surface-laptop8-sleep.conf \
-  99-surface-laptop8.quirks 50-surface-laptop8-cameras.conf 70-surface-laptop8-camera.rules \
-  surface-laptop8-camera-modprobe.conf surface-laptop8-camera-modules-load.conf \
+  99-surface-laptop8.quirks 50-surface-laptop8-cameras.conf \
   README.package.md LICENSE; do
   cp "$package_dir/$f" "$srcdir/"
 done
@@ -387,11 +376,11 @@ for compatible in microsoft,surface-laptop-8-13p8 microsoft,surface-laptop-8-15;
     fail "the board list is installed for $compatible"
 done
 
+grep -qx qualcomm-camera-relay "$scratch/depends" ||
+  fail "the installed package depends on qualcomm-camera-relay"
 grep -qx microsoft-surface-laptop-8-camera-tuning "$scratch/depends" ||
   fail "the installed package depends on the camera tuning"
-for path in usr/lib/modprobe.d/surface-laptop8-camera.conf usr/lib/modules-load.d/surface-laptop8-camera.conf \
-  usr/lib/udev/rules.d/70-surface-laptop8-camera.rules usr/share/wireplumber/wireplumber.conf.d/50-surface-laptop8-cameras.conf; do
-  [[ -f $pkgdir/$path ]] || fail "the camera plumbing installs $path"
-done
+[[ -f $pkgdir/usr/share/wireplumber/wireplumber.conf.d/50-surface-laptop8-cameras.conf ]] ||
+  fail "the camera plumbing installs 50-surface-laptop8-cameras.conf"
 
 echo "ok - microsoft-surface-laptop-8-support"
