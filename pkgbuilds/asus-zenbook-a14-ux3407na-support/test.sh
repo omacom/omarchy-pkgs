@@ -9,6 +9,9 @@ fail() {
   exit 1
 }
 
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+
 grep -q 'card_label="Front Camera"' "$package_dir/zenbook-a14-ux3407na-camera-modprobe.conf" ||
   fail "the loopback device is labelled Front Camera"
 grep -q 'exclusive_caps=1' "$package_dir/zenbook-a14-ux3407na-camera-modprobe.conf" ||
@@ -34,4 +37,18 @@ grep -qx 'SUBSYSTEM=="dma_heap", KERNEL=="system", TAG+="uaccess"' "$rules" ||
 grep -q 'KERNEL=="ir:flash\*".*ATTR{brightness}="0"' "$rules" ||
   fail "udev keeps the IR emitter off on probe"
 
-echo "ok - ASUS Zenbook A14 UX3407NA camera plumbing"
+# package() smoke test & shared Glymur power dependency
+pkgdir="$scratch/pkg"
+(
+  cd "$package_dir"
+  # shellcheck source=/dev/null
+  source ./PKGBUILD
+  package
+  printf '%s\n' "${depends[@]}" >"$scratch/depends"
+)
+grep -qx 'qualcomm-glymur-power' "$scratch/depends" ||
+  fail "package() declares dependency on qualcomm-glymur-power"
+cmp -s "$pkgdir/usr/lib/udev/rules.d/70-zenbook-a14-ux3407na-camera.rules" "$rules" ||
+  fail "package() installs 70-zenbook-a14-ux3407na-camera.rules"
+
+echo "ok - ASUS Zenbook A14 UX3407NA camera plumbing and shared Glymur power dependency"

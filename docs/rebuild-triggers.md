@@ -1,7 +1,8 @@
 # Rebuild triggers
 
 ```bash
-bin/sync-rebuilds                       # Bump every package whose dependencies moved
+bin/sync-rebuilds                       # Bump every async rebuild_on package whose dependencies moved
+bin/sync-rebuilds --in-pr               # Bump rebuild_in_pr packages against local pkgbuilds/ in a PR
 bin/sync-rebuilds quickshell-git        # Update specific packages
 bin/sync-rebuilds --self-test           # Run the regression tests
 ```
@@ -45,16 +46,27 @@ auto-merge is enabled and each PR lands once `result`, `self-tests` and
 `build-isolation` pass, and the merge publishes. A rebuild that fails stays an
 open red PR for a maintainer without holding back the others.
 
-Packages that also set `"review": true` in `.omarchy/package.json` (such as
-`linux-omarchy-efi-signed`, which requires a non-author maintainer approval
-before EFI signing) open as drafts without auto-merge. CI still builds the
-unsigned artifact and its build index on the PR. Once reviewed, a maintainer
-marks the PR **Ready for review**, submits an approving review on the PR head
-commit, and merges it once checks pass so `publish.yml` signs and publishes the
-package automatically.
+Packages that set `"rebuild_in_pr": true` in `.omarchy/package.json` (such as
+`linux-omarchy-dtbs` and `linux-omarchy-efi-signed`) are skipped by scheduled
+`sync-rebuilds` runs and are never deferred by `world-sim` on `edge`. Instead,
+any PR that advances one of their local `rebuild_on` triggers bumps them in the
+same PR (`bin/sync-rebuilds --in-pr`, enforced by `tests/in-pr-rebuilds.py`).
+`build-pr.yml` groups the coupled chain into one ordered `bin/build` job
+(`linux-omarchy-aarch64` -> `linux-omarchy-dtbs` -> `linux-omarchy-efi-signed`,
+or `linux-omarchy-dtbs` -> `linux-omarchy-efi-signed` on DTB-only PRs), uploads
+separate per-package artifacts and indexes, and `publish.yml` signs and
+publishes the whole set in one atomic `edge/aarch64` database update.
 
-For non-EFI reviewed rebuild PRs that do not touch files outside `pkgbuilds/`,
-marking the PR **Ready for review** arms auto-merge as usual; EFI-signed
-recipes are excluded from `auto-merge-pr.cjs` and always require a manual
-merge. A newer rebuild turns a ready PR back into a draft and takes auto-merge
-off (`hold-reviewed-pr.sh`) before pushing the update.
+On `auto/sync-rebuilds`, `"review": true` only holds rebuild-only packages
+(those with no upstream watch or `.omarchy/upstream.sh` hook) and recipes in
+`EFI_PACKAGES`. For non-EFI packages that also track an upstream release (such
+as `mesa`, `intel-media-driver`, and `aurora-fwextract`), `"review": true`
+gates upstream version bumps in `sync-upstream`, while pure dependency rebuilds
+(unchanged upstream sources and checksums) open ready and auto-merge once green
+so soname bumps never stall in draft and break `edge`. Rebuild-only reviewed
+packages and `EFI_PACKAGES` open as drafts without auto-merge; marking a
+non-EFI rebuild-only PR **Ready for review** arms auto-merge, while EFI-signed
+recipes and their coupled upstream triggers are excluded from
+`auto-merge-pr.cjs` and always require a manual merge. A newer rebuild turns a
+ready reviewed PR back into a draft and takes auto-merge off
+(`hold-reviewed-pr.sh`) before pushing the update.

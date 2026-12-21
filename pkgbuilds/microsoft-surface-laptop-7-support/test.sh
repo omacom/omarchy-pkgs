@@ -167,17 +167,6 @@ grep -qx 'ExecStart=/usr/lib/microsoft-surface-laptop-7-support/surface-laptop-7
 grep -qx 'ExecCondition=/usr/lib/microsoft-surface-laptop-7-support/surface-laptop-7-camera-guard --needed' "$unit" ||
   fail "the camera guard stands down once libcamera 0.8.0 is installed"
 
-# USB and QMP PHY runtime PM udev rule.
-usb_rules="$package_dir/60-surface-laptop-7-usb-runtime-pm.rules"
-grep -q 'ATTR{\[dmi/id\]sys_vendor}!="Microsoft Corporation"' "$usb_rules" ||
-  fail "the USB runtime-PM rule is guarded on Microsoft Corporation"
-grep -q 'ATTR{\[dmi/id\]board_name}!="Microsoft Surface Laptop, 7th Edition"' "$usb_rules" ||
-  fail "the USB runtime-PM rule is guarded on Surface Laptop 7"
-grep -q 'DRIVER=="dwc3-qcom".*ATTR{power/control}="auto"' "$usb_rules" ||
-  fail "the USB runtime-PM rule enables runtime PM on dwc3-qcom"
-grep -q 'DRIVER=="xhci-hcd|qcom-qmp-combo-phy|qcom-qmp-usb-phy".*ATTR{power/control}="auto"' "$usb_rules" ||
-  fail "the USB runtime-PM rule enables runtime PM on xhci-hcd and QMP PHYs"
-
 # Superwhisper sleep helper and service.
 sw_helper="$package_dir/surface-laptop-7-superwhisper-sleep"
 bash -n "$sw_helper" || fail "the Superwhisper sleep helper has valid syntax"
@@ -250,4 +239,4 @@ grep -qx -- '--machine=alice@.host --user start superwhisper.service' "$scratch/
 grep -qx -- '--machine=carol@.host --user start superwhisper.service' "$scratch/sw/calls" ||
   fail "preserved user from prior interrupted pre run is also restarted on resume"
 
-echo "ok - Surface Laptop 7 battery reader, command, front camera relay, guard, USB PM and sleep helper"
+echo "ok - Surface Laptop 7 battery reader, command, front camera relay, guard and sleep helper"

@@ -1,0 +1,88 @@
+allocator/dumb, drm: let buffers outlive their allocator and backend
+
+A consumer can hold an IBuffer, or an IOutput whose state holds one,
+past the dumb allocator or the DRM backend it came from: a secondary
+GPU's removal, or the backend destroyed first. Releasing the buffer
+then went through expired weak pointers.
+
+A dumb buffer whose allocator is gone only unmaps itself: closing the
+allocator's fd freed its handle. A framebuffer whose backend is gone
+closes nothing: closing the device takes its handles and framebuffer
+along.
+
+diff --git a/src/allocator/DRMDumb.cpp b/src/allocator/DRMDumb.cpp
+--- a/src/allocator/DRMDumb.cpp
++++ b/src/allocator/DRMDumb.cpp
+@@ -63,7 +63,9 @@ Aquamarine::CDRMDumbBuffer::CDRMDumbBuffer(const SAllocatorBufferParams& params,
+ Aquamarine::CDRMDumbBuffer::~CDRMDumbBuffer() {
+     events.destroy.emit();
+ 
+-    TRACE(allocator->backend->log(AQ_LOG_TRACE, std::format("DRM Dumb: dropping buffer {}", primeFD)));
++    const auto ALLOCATOR = allocator.lock();
++    TRACE(if (const auto BACKEND = ALLOCATOR ? ALLOCATOR->backend.lock() : SP<CBackend>{}; BACKEND)
++              BACKEND->log(AQ_LOG_TRACE, std::format("DRM Dumb: dropping buffer {}", primeFD)));
+ 
+     if (primeFD >= 0)
+         close(primeFD);
+@@ -74,7 +76,9 @@ Aquamarine::CDRMDumbBuffer::~CDRMDumbBuffer() {
+     if (data)
+         munmap(data, bufferLen);
+ 
+-    drmModeDestroyDumbBuffer(allocator->drmFD(), handle);
++    // an allocator gone has closed its fd, which freed the handle
++    if (ALLOCATOR)
++        drmModeDestroyDumbBuffer(ALLOCATOR->drmFD(), handle);
+ }
+ 
+ eBufferCapability Aquamarine::CDRMDumbBuffer::caps() {
+diff --git a/src/backend/drm/DRM.cpp b/src/backend/drm/DRM.cpp
+--- a/src/backend/drm/DRM.cpp
++++ b/src/backend/drm/DRM.cpp
+@@ -3507,6 +3507,11 @@ void Aquamarine::CDRMFB::closeHandles() {
+ 
+     handlesClosed = true;
+ 
++    // closing the device takes the handles along with the backend
++    const auto BACKEND = backend.lock();
++    if (!BACKEND)
++        return;
++
+     std::vector<uint32_t> closed;
+ 
+     for (size_t i = 0; i < 4; ++i) {
+@@ -3523,8 +3528,8 @@ void Aquamarine::CDRMFB::closeHandles() {
+         if (exists)
+             continue;
+ 
+-        if (drmCloseBufferHandle(backend->gpu->fd, boHandles.at(i)))
+-            backend->backend->log(AQ_LOG_ERROR, "drm: drmCloseBufferHandle failed");
++        if (drmCloseBufferHandle(BACKEND->gpu->fd, boHandles.at(i)))
++            BACKEND->log(AQ_LOG_ERROR, "drm: drmCloseBufferHandle failed");
+     }
+ 
+     boHandles = {0, 0, 0, 0};
+@@ -3538,17 +3543,19 @@ void Aquamarine::CDRMFB::drop() {
+ 
+     closeHandles();
+ 
+-    if (!id)
++    // and the framebuffer
++    const auto BACKEND = backend.lock();
++    if (!id || !BACKEND)
+         return;
+ 
+-    TRACE(backend->backend->log(AQ_LOG_TRACE, std::format("drm: dropping buffer {}", id)));
++    TRACE(BACKEND->log(AQ_LOG_TRACE, std::format("drm: dropping buffer {}", id)));
+ 
+-    int ret = drmModeCloseFB(backend->gpu->fd, id);
++    int ret = drmModeCloseFB(BACKEND->gpu->fd, id);
+     if (ret == -EINVAL)
+-        ret = drmModeRmFB(backend->gpu->fd, id);
++        ret = drmModeRmFB(BACKEND->gpu->fd, id);
+ 
+     if (ret)
+-        backend->backend->log(AQ_LOG_ERROR, std::format("drm: Failed to close a buffer: {}", strerror(-ret)));
++        BACKEND->log(AQ_LOG_ERROR, std::format("drm: Failed to close a buffer: {}", strerror(-ret)));
+ }
+ 
+ uint32_t Aquamarine::CDRMFB::submitBuffer() {
