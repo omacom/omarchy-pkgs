@@ -1,0 +1,112 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bill Burton <bburton@mail.com>
+Date: Mon, 7 Dec 2026 17:01:38 -0500
+Subject: [PATCH] soundwire: qcom: queue multi-master broadcasts on both
+ controllers
+
+In Qualcomm SWRM v3.1.0 multi-master mode (MM_SYNC, e.g. Glymur swr2
+primary + swr1 dependent driving WCD9378), queueing a broadcast bank
+switch (SCP_FrameCtrl_B0/B1, dev_num=0xf, cmd_id=0xf) only on the
+primary master stalls waiting for the dependent peer over MM_SYNC, so
+SPECIAL_CMD_ID_FINISHED never fires.
+
+The previous workaround in qcom_swrm_xfer_msg() fanned broadcast
+SCP_FrameCtrl writes out to per-slave unicasts (dev_num=1, normal
+wcmd_id). Hardware inspection of SWRM_MCP_STATUS (0x104c) on both
+controllers shows that unicast SCP_FrameCtrl writes never switch banks
+on either swr2 or swr1 (both remain stuck on bank 0). Because
+drivers/soundwire/stream.c still advances its software bank counter
+twice across prepare+enable (0 -> 1 -> 0), sdw_enable_stream() ends up
+writing EN_CHAN directly into live active bank 0 on WCD9378 DP6 and
+swr1 DP1 at unsynchronized mid-frame instants instead of atomically at
+an SSP boundary, causing intermittent 50/50 left/right channel swaps
+on stereo 2-bit PDM headphone playback across stream opens.
+
+Remove the unicast fan-out workaround and mirror SWR_BROADCAST_CMD_ID
+writes to the dependent peer's CMD_FIFO_WR_CMD before writing the
+primary's FIFO (and wait for both write FIFOs to drain). On Glymur
+(ASUS Zenbook A14 UX3407NA, WCD9378), SPECIAL_CMD_ID_FINISHED now
+fires in <1 ms on every bank switch, both swr2 and swr1 toggle
+SWRM_MCP_STATUS atomically (0 -> 1 and 1 -> 0), and headphone L/R
+channel polarity stays 100% consistent across repeated stream cycles
+and hw-test verification.
+
+Signed-off-by: Bill Burton <bburton@mail.com>
+---
+ drivers/soundwire/qcom.c | 46 ++++++++++++++++------------------------
+ 1 file changed, 18 insertions(+), 28 deletions(-)
+
+diff --git a/drivers/soundwire/qcom.c b/drivers/soundwire/qcom.c
+index f286d1798..d3efc785c 100644
+--- a/drivers/soundwire/qcom.c
++++ b/drivers/soundwire/qcom.c
+@@ -538,6 +538,22 @@ static int qcom_swrm_cmd_fifo_wr_cmd(struct qcom_swrm_ctrl *ctrl, u8 cmd_data,
+ 	if (cmd_id == SWR_BROADCAST_CMD_ID)
+ 		reinit_completion(&ctrl->broadcast);
+ 
++	/*
++	 * In multi-master mode (MM_SYNC), the primary and dependent masters
++	 * must queue broadcast commands (such as SCP_FrameCtrl_B0/B1 bank
++	 * switches) together so both controllers switch banks atomically and
++	 * the primary asserts SPECIAL_CMD_ID_FINISHED.
++	 */
++	if (cmd_id == SWR_BROADCAST_CMD_ID &&
++	    ctrl->mm_role == QCOM_SWRM_MM_PRIMARY && ctrl->peer_ctrl) {
++		if (swrm_wait_for_wr_fifo_avail(ctrl->peer_ctrl))
++			return SDW_CMD_FAIL_OTHER;
++
++		ctrl->peer_ctrl->reg_write(ctrl->peer_ctrl,
++					   ctrl->peer_ctrl->reg_layout[SWRM_REG_CMD_FIFO_WR_CMD],
++					   val);
++	}
++
+ 	/* Its assumed that write is okay as we do not get any status back */
+ 	ctrl->reg_write(ctrl, ctrl->reg_layout[SWRM_REG_CMD_FIFO_WR_CMD], val);
+ 
+@@ -546,6 +562,8 @@ static int qcom_swrm_cmd_fifo_wr_cmd(struct qcom_swrm_ctrl *ctrl, u8 cmd_data,
+ 
+ 	if (cmd_id == SWR_BROADCAST_CMD_ID) {
+ 		swrm_wait_for_wr_fifo_done(ctrl);
++		if (ctrl->mm_role == QCOM_SWRM_MM_PRIMARY && ctrl->peer_ctrl)
++			swrm_wait_for_wr_fifo_done(ctrl->peer_ctrl);
+ 		/*
+ 		 * sleep for 10ms for MSM soundwire variant to allow broadcast
+ 		 * command to complete.
+@@ -1094,34 +1112,6 @@ static enum sdw_command_response qcom_swrm_xfer_msg(struct sdw_bus *bus,
+ 	struct qcom_swrm_ctrl *ctrl = to_qcom_sdw(bus);
+ 	int ret, i, len;
+ 
+-	/*
+-	 * HW never asserts SPECIAL_CMD_ID_FINISHED for broadcasts here;
+-	 * fan out to a unicast per enumerated slave.
+-	 */
+-	if (ctrl->mm_role == QCOM_SWRM_MM_PRIMARY && msg->dev_num == SDW_BROADCAST_DEV_NUM &&
+-	    (msg->addr == SDW_SCP_FRAMECTRL_B0 ||
+-	     msg->addr == SDW_SCP_FRAMECTRL_B1)) {
+-		struct sdw_slave *slave;
+-		enum sdw_command_response resp;
+-		u16 orig_dev_num = msg->dev_num;
+-
+-		list_for_each_entry(slave, &bus->slaves, node) {
+-			if (slave->dev_num == SDW_ENUM_DEV_NUM ||
+-			    slave->dev_num >= SDW_BROADCAST_DEV_NUM)
+-				continue;
+-
+-			msg->dev_num = slave->dev_num;
+-			resp = qcom_swrm_xfer_msg(bus, msg);
+-			if (resp != SDW_CMD_OK) {
+-				msg->dev_num = orig_dev_num;
+-				return resp;
+-			}
+-		}
+-
+-		msg->dev_num = orig_dev_num;
+-		return SDW_CMD_OK;
+-	}
+-
+ 	if (msg->page) {
+ 		if (ctrl->page1_cache[msg->dev_num] != msg->addr_page1) {
+ 			ret = qcom_swrm_cmd_fifo_wr_cmd(ctrl, msg->addr_page1,
+-- 
+2.56.1
+
