@@ -29,6 +29,8 @@ for entry in "${KERNELS[@]}"; do
   cmp -s "$CANONICAL" "$cert" || fail "$cert differs from $CANONICAL"
   grep -qxF 'CONFIG_SYSTEM_TRUSTED_KEYS="certs/omarchy-modules.pem"' "$cfg" ||
     fail "$cfg does not set CONFIG_SYSTEM_TRUSTED_KEYS=\"certs/omarchy-modules.pem\""
+  grep -qxF '# CONFIG_MODVERSIONS is not set' "$cfg" ||
+    fail "$cfg must disable CONFIG_MODVERSIONS so vermagic enforces UTS_RELEASE with a persistent module key"
   grep -qF 'certs/omarchy-modules.pem' "$dir/PKGBUILD" ||
     fail "$dir/PKGBUILD does not stage certs/omarchy-modules.pem"
 done
