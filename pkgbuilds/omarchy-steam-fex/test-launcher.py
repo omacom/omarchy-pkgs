@@ -121,7 +121,7 @@ class SteamLauncherTests(unittest.TestCase):
             OMARCHY_STEAM_4K_HELPER=str(self.steam_4k_helper),
             OMARCHY_STEAM_LAUNCH_SHELL=str(LAUNCH_SHELL),
         )
-        for name in ['mkdir', 'cat', 'python3', 'readlink']:
+        for name in ['mkdir', 'cat', 'python3']:
             (self.tools / name).symlink_to(shutil.which(name))
         for name in ['uname', 'getconf', 'userpages', 'muvm', 'FEXBash', 'steam']:
             self.mock(self.tools / name)
@@ -137,6 +137,7 @@ class SteamLauncherTests(unittest.TestCase):
         path.chmod(0o755)
 
     def run_launcher_result(self, *args, expected=0):
+        self.calls_path.unlink(missing_ok=True)
         result = subprocess.run(['/bin/bash', str(LAUNCHER), *args], env=self.env,
                                 capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, expected, result.stderr)
@@ -193,7 +194,6 @@ class SteamLauncherTests(unittest.TestCase):
         records, _ = self.run_launcher_result()
         self.assertIsNone(records[-1]['launch_shell'])
 
-        self.calls_path.unlink()
         del self.env['OMARCHY_STEAM_USE_VALVE_FEX']
         self.env['STEAM_GAME_LAUNCH_SHELL'] = '/custom/launch-shell'
         records, _ = self.run_launcher_result()
@@ -215,7 +215,6 @@ class SteamLauncherTests(unittest.TestCase):
         records, _ = self.run_launcher_result()
         self.assertIsNone(records[-1]['launch_shell'])
 
-        self.calls_path.unlink()
         (self.aurora_tool / 'other-bin').write_text('#!/bin/sh\n')
         (self.aurora_tool / 'other-bin').chmod(0o755)
         (self.aurora_tool / 'fex-compat-tool').unlink()
@@ -396,7 +395,6 @@ class SteamLauncherTests(unittest.TestCase):
                 self.assertEqual(records[0]['graphics_provider'], str(self.provider))
                 self.assertIn('4 KiB user pages are unavailable', stderr)
                 self.assertFalse(self.desktop.exists())
-                self.calls_path.unlink()
                 self.mock(missing)
 
     def test_x86_prepare_is_noop_and_launch_falls_back(self):
@@ -480,6 +478,7 @@ sys.exit(int(os.environ.get('TEST_TOOL_EXIT', '0')))
                     env.pop(k, None)
                 else:
                     env[k] = v
+        self.out.unlink(missing_ok=True)
         result = subprocess.run(['/bin/bash', str(LAUNCH_SHELL), command], env=env,
                                 capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, expected, result.stderr)
