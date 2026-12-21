@@ -323,3 +323,5 @@ Historical evidence from the earlier integrated Mica branch: native-built kernel
 `0158` Add the two USB4 PCIe roots for the S3607NA. A CalDigit TS4 exposed its Intel I225-LMvP Ethernet controller in a translated DMA domain on each port. The 2.5 Gb/s full-duplex link carried traffic on both ports, tested separately.
 
 `0159` Connect the S3607NA OV02C10 to CCI1 and CSIPHY4. The owner confirmed an upright 1080p preview with the 180-degree rotation and saw the privacy LED light up. The sensor suspended on release.
+
+`0160` Enable Iris on the S3607NA with its board VSS image and firmware stream 0x19e2. Local H.264 decoding through 3840×2160 matched software frames using a private FFmpeg build that waits for the initial source-change event. Browser acceleration is unverified.
