@@ -23,7 +23,7 @@ A patch stays here until the kernel moves to a new version. Then `pkgver` follow
 
 ## Dell Inspiron 14 5441
 
-The [three hardware reports](https://github.com/birkskyum/arewearmyet/tree/5082448/reports/dell-inc/inspiron-14-5441) have the same product name and SKU (`0C84`). Boards `0DGG6Y` and `0DM3W1` have the X1P-42-100 and need the Purwa tree. Board `09RV45` has the X1P-64-100 and needs the other tree. The [second Purwa report](https://github.com/turbineBMW/omarchy-hardware-reports/pull/83) identifies `0DM3W1` in SMBIOS type 2. Its display firmware selects the same PCF1 backlight configuration for the LGD07a6 and CSW143d panels.
+The [three hardware reports](https://github.com/birkskyum/arewearmyet/tree/5082448/reports/dell-inc/inspiron-14-5441) have the same product name and SKU (`0C84`). Boards `0DGG6Y` and `0DM3W1` have the X1P-42-100 and need the Purwa tree. Boards `09RV45` and `0VWX9H` have the X1P-64-100 and need the other tree. `0VWX9H` comes from an owner's SMBIOS table (BIOS 2.18.0, CSW143d panel) and isn't in those reports. The [second Purwa report](https://github.com/turbineBMW/omarchy-hardware-reports/pull/83) identifies `0DM3W1` in SMBIOS type 2. Its display firmware selects the same PCF1 backlight configuration for the LGD07a6 and CSW143d panels.
 
 The [systemd 262.2 stub](https://github.com/systemd/systemd/blob/v262.2/src/boot/chid.c#L36-L55) strips leading zeroes from each SMBIOS string before hashing. For example, `0C84` becomes `C84` and `0DM3W1` becomes `DM3W1`. The JSON files include both forms of each board's IDs for types 3, 6, 8 and 10. All four types include the baseboard manufacturer and product. A match on product name, SKU or panel alone could send the X1P-64-100 to the Purwa tree.
 
