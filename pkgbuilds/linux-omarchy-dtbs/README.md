@@ -312,16 +312,18 @@ Historical evidence from the earlier integrated Mica branch: native-built kernel
 
 `0153` marks the three QSPI clocks (`383`–`385`, `0x4b004`–`0x4b00c`, added in `linux-omarchy-aarch64` `3104` for 7.3.8-19) in `hamoa.dtsi`'s `&gcc` `protected-clocks`, and removes `protected-clocks` on `x1e80100-google-mica.dts` where `&qspi` is enabled. On UEFI Snapdragon X laptops TrustZone/XPU firewalls the QSPI clock registers, so reading them during `gcc_x1e80100_probe()` triggers a synchronous external abort (`0000000096000010`), leaving `&gcc` unregistered and breaking PCIe/NVMe and `i2c0` at initramfs boot. Verified on Dell Inspiron 14 5441 (`7.3.8-19-omarchy`).
 
-`0154` brings up HDMI on the ASUS Vivobook S16 S3607NA. The DP-only third PHY needs the same clock list as the UX3407NA in `0116`. With the change, the owner confirmed a 4K signal and successful HDMI reconnection. The tested modes include 2560×1440 at 120 Hz and 3840×2160 at 60 Hz (AreWeARMyet RUN-S53XBACERY).
+`0154` drops `wakeup-event-action = <EV_ACT_DEASSERTED>` from `gpio-keys/switch-lid` (TLMM GPIO 92, active low) in `glymur-asus-zenbook-a14-ux3407na.dts`, matching `0075` on the ASUS Zenbook A16 and `0076` on the Anduril BlueChip so open-lid `s2idle` does not fire a spurious lid wake on CX collapse exit while closed-lid wake stays intact.
 
-`0155` connects the S3607NA's WCD9378 on SoundWire using the UX3407NA wiring from `0091` and `0099`. The ASCD and QSJ0 tables match, including the GPIO 191 reset. Tested with `asus-zenbook-a14-ux3407na-audio` and the UX3407NA UCM profile on 7.3.6-47-omarchy. Jack detection, switching and stereo headphone playback worked. A headset microphone remains untested.
+`0155` brings up HDMI on the ASUS Vivobook S16 S3607NA. The DP-only third PHY needs the same clock list as the UX3407NA in `0116`. With the change, the owner confirmed a 4K signal and successful HDMI reconnection. The tested modes include 2560×1440 at 120 Hz and 3840×2160 at 60 Hz (AreWeARMyet RUN-S53XBACERY).
 
-`0156` connects both USB4 routers on the S3607NA. Each port negotiated 40 Gb/s with a CalDigit TS4 and carried DisplayPort, USB hubs and input on the owner’s test image.
+`0156` connects the S3607NA's WCD9378 on SoundWire using the UX3407NA wiring from `0091` and `0099`. The ASCD and QSJ0 tables match, including the GPIO 191 reset. Tested with `asus-zenbook-a14-ux3407na-audio` and the UX3407NA UCM profile on 7.3.6-47-omarchy. Jack detection, switching and stereo headphone playback worked. A headset microphone remains untested.
 
-`0157` Select the QCC2072 on UART14 on the S3607NA. A cold boot loaded the ORN firmware and completed UART setup. Pairing and Bluetooth audio remain untested.
+`0157` connects both USB4 routers on the S3607NA. Each port negotiated 40 Gb/s with a CalDigit TS4 and carried DisplayPort, USB hubs and input on the owner’s test image.
 
-`0158` Add the two USB4 PCIe roots for the S3607NA. A CalDigit TS4 exposed its Intel I225-LMvP Ethernet controller in a translated DMA domain on each port. The 2.5 Gb/s full-duplex link carried traffic on both ports, tested separately.
+`0158` Select the QCC2072 on UART14 on the S3607NA. A cold boot loaded the ORN firmware and completed UART setup. Pairing and Bluetooth audio remain untested.
 
-`0159` Connect the S3607NA OV02C10 to CCI1 and CSIPHY4. The owner confirmed an upright 1080p preview with the 180-degree rotation and saw the privacy LED light up. The sensor suspended on release.
+`0159` Add the two USB4 PCIe roots for the S3607NA. A CalDigit TS4 exposed its Intel I225-LMvP Ethernet controller in a translated DMA domain on each port. The 2.5 Gb/s full-duplex link carried traffic on both ports, tested separately.
 
-`0160` Enable Iris on the S3607NA with its board VSS image and firmware stream 0x19e2. Local H.264 decoding through 3840×2160 matched software frames using a private FFmpeg build that waits for the initial source-change event. Browser acceleration is unverified.
+`0160` Connect the S3607NA OV02C10 to CCI1 and CSIPHY4. The owner confirmed an upright 1080p preview with the 180-degree rotation and saw the privacy LED light up. The sensor suspended on release.
+
+`0161` Enable Iris on the S3607NA with its board VSS image and firmware stream 0x19e2. Local H.264 decoding through 3840×2160 matched software frames using a private FFmpeg build that waits for the initial source-change event. Browser acceleration is unverified.
