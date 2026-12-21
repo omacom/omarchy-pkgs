@@ -199,6 +199,14 @@ class SteamLauncherTests(unittest.TestCase):
         records, _ = self.run_launcher_result()
         self.assertEqual(records[-1]['launch_shell'], '/custom/launch-shell')
 
+    def test_dangling_link_with_trailing_newline_does_not_enable_launch_shell(self):
+        self.env['TEST_USERPAGES_RC'] = '0'
+        link = self.aurora_tool / 'fex-compat-tool'
+        link.unlink()
+        link.symlink_to('FEXCompatTool\n')
+        records, _ = self.run_launcher_result()
+        self.assertIsNone(records[-1]['launch_shell'])
+
     def test_launch_shell_rejects_legacy_wrapper_and_wrong_symlink_target(self):
         self.env['TEST_USERPAGES_RC'] = '0'
         (self.aurora_tool / 'fex-compat-tool').unlink()
@@ -651,6 +659,25 @@ sys.exit(int(os.environ.get('TEST_TOOL_EXIT', '0')))
 
         rec = self.run_shell(f"OMARCHY_STEAM_USE_VALVE_FEX=1 {self.real_steam_chain('run')}", env)
         self.assertEqual(rec['exe'], f'{self.aurora_fex}/fex-compat-tool')
+
+    def test_unusable_tool_keeps_valve_command_and_paths(self):
+        paths = f'{self.slr}:{self.valve_fex}'
+        colon_dir = self.root / 'Aurora:beta'
+        shutil.copytree(self.aurora_fex, colon_dir, symlinks=True)
+        link = self.aurora_fex / 'fex-compat-tool'
+        link.unlink()
+        link.symlink_to('FEXCompatTool\n')
+
+        for tool in [colon_dir, self.aurora_fex]:
+            with self.subTest(tool=tool):
+                rec = self.run_shell(self.real_steam_chain('run'), {
+                    'AURORA_FEX_STEAM_TOOL': str(tool),
+                    'STEAM_COMPAT_TOOL_PATHS': paths,
+                    'STEAM_COMPAT_MOUNTS': paths,
+                })
+                self.assertEqual(rec['exe'], f'{self.valve_fex}/fex-compat-tool')
+                self.assertEqual(rec['tool_paths'], paths)
+                self.assertEqual(rec['mounts'], paths)
 
     def test_wrong_symlink_target_and_legacy_file_are_skipped(self):
         (self.aurora_fex / 'other').write_text('#!/bin/sh\n')
