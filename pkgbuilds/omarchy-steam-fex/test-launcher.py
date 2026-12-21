@@ -574,6 +574,24 @@ sys.exit(int(os.environ.get('TEST_TOOL_EXIT', '0')))
         )
         self.assertEqual(rec['exe'], f'{self.aurora_fex}/fex-compat-tool')
 
+    def test_leaves_steam_chains_passed_as_arguments_unchanged(self):
+        recorder = self.root / 'record-args'
+        recorder.write_text((self.valve_fex / 'fex-compat-tool').read_text())
+        recorder.chmod(0o755)
+        paths = f'{self.slr}:{self.valve_fex}'
+        env = {'STEAM_COMPAT_TOOL_PATHS': paths, 'STEAM_COMPAT_MOUNTS': paths}
+        command = f"printf '%s\\n' {self.real_steam_chain('run')}"
+        original = subprocess.check_output(['/bin/sh', '-c', command], text=True)
+        actual = subprocess.check_output(['/bin/bash', str(LAUNCH_SHELL), command], env={**self.env, **env}, text=True)
+        self.assertEqual(actual, original)
+
+        for prefix in [f"'{recorder}'", f"'{self.wrapper_dir}/steam-launch-wrapper' -- '{recorder}'"]:
+            with self.subTest(prefix=prefix):
+                rec = self.run_shell(f"{prefix} {self.real_steam_chain('run')}", env)
+                self.assertIn(f'{self.valve_fex}/fex-compat-tool', rec['argv'])
+                self.assertEqual(rec['tool_paths'], paths)
+                self.assertEqual(rec['mounts'], paths)
+
     def test_unsupported_verbs_and_non_slr_chains_are_not_redirected(self):
         for cmd in [
             f"'{self.valve_fex}'/fex-compat-tool getcompatpath -- /tmp/save",
