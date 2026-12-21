@@ -1,9 +1,9 @@
-From 5c7fd78ff31e2e07e54e0fdfcacd0529054113c3 Mon Sep 17 00:00:00 2001
+From 4ab1229abef91ecd50ed394bcf1471cba0b2846c Mon Sep 17 00:00:00 2001
 From: Ahmed Bedair <ahmed.bedair81@icloud.com>
-Date: Mon, 21 Dec 2026 00:26:44 +0000
+Date: Mon, 21 Dec 2026 01:40:45 +0000
 Subject: [PATCH] Steam/CompatTool: scope config writes to STEAM_COMPAT_DATA_PATH and handle path verbs
 
-Squashed production diff from aurora-silicon/fex#133 (5c7fd78ff31e2e07e54e0fdfcacd0529054113c3) against
+Squashed production diff from aurora-silicon/fex#133 (4ab1229abef91ecd50ed394bcf1471cba0b2846c) against
 735512b558:
 - Scope generated Steam Config.json and app_config.json strictly to
   STEAM_COMPAT_DATA_PATH/fex-emu/ using O_DIRECTORY|O_NOFOLLOW dirfd and
@@ -12,6 +12,8 @@ Squashed production diff from aurora-silicon/fex#133 (5c7fd78ff31e2e07e54e0fdfca
 - Preserve non-empty caller FEX_APP_CONFIG_LOCATION and ignore empty
   STEAM_COMPAT_DATA_PATH / FEX_APP_CONFIG_LOCATION / XDG_CONFIG_HOME in
   Config.cpp.
+- Respect the Aurora graphics provider override when Steam leaves the
+  provider unset or empty.
 - Distinguish inner container emulator invocations (STEAM_COMPAT_EMULATOR set
   and argv[0] != fex-compat-tool) before parsing outer Steam verbs, handle
   getcompatpath/getnativepath, reject unsupported outer verbs with exit 1,
@@ -20,9 +22,9 @@ Squashed production diff from aurora-silicon/fex#133 (5c7fd78ff31e2e07e54e0fdfca
 Signed-off-by: Ahmed Bedair <ahmed.bedair81@icloud.com>
 ---
  Source/Common/Config.cpp         |  18 ++--
- Source/Steam/CompatTool.cpp      | 114 +++++++++++------------
+ Source/Steam/CompatTool.cpp      | 128 +++++++++++++-------------
  Source/Steam/CompatToolHelpers.h | 189 +++++++++++++++++++++++++++++++++++++++
- 3 files changed, 248 insertions(+), 73 deletions(-)
+ 3 files changed, 255 insertions(+), 80 deletions(-)
 
 diff --git a/Source/Common/Config.cpp b/Source/Common/Config.cpp
 index 9e18787..9604068 100644
@@ -75,10 +77,10 @@ index 9e18787..9604068 100644
    return ConfigDir;
  }
 diff --git a/Source/Steam/CompatTool.cpp b/Source/Steam/CompatTool.cpp
-index 9145dbf..ffd6ab0 100644
+index 9145dbf..2311e3f 100644
 --- a/Source/Steam/CompatTool.cpp
 +++ b/Source/Steam/CompatTool.cpp
-@@ -6,19 +6,20 @@ desc: Used for launching games from Steam
+@@ -6,19 +6,21 @@ desc: Used for launching games from Steam
  $end_info$
  */
  
@@ -94,6 +96,7 @@ index 9145dbf..ffd6ab0 100644
  #include <stdlib.h>
  #include <string.h>
  #include <tiny-json.h>
++#include <unistd.h>
  
 -fextl::string GenerateSteamConfigTemplate(const FEX::Config::PortableInformation& PortableInfo) {
 -  const auto ConfigTemplatePath = PortableInfo.InterpreterPath + "ConfigTemplate.json";
@@ -102,7 +105,16 @@ index 9145dbf..ffd6ab0 100644
    if (!FHU::Filesystem::Exists(ConfigTemplatePath)) {
      return {};
    }
-@@ -50,32 +51,20 @@ fextl::string GenerateSteamConfigTemplate(const FEX::Config::PortableInformation
+@@ -36,7 +38,7 @@ fextl::string GenerateSteamConfigTemplate(const FEX::Config::PortableInformation
+   const char* RuntimeDir = getenv("XDG_RUNTIME_DIR");
+   const char* CacheDir = getenv("XDG_CACHE_HOME");
+   const auto UserDirectory = fextl::fmt::format("/run/user/{}", geteuid());
+-  if (GraphicsProvider) {
++  if (FEX::Steam::IsNonEmpty(GraphicsProvider)) {
+     MountPoint = FHU::Filesystem::ParentPath(GraphicsProvider);
+   } else if (RuntimeDir) {
+     MountPoint = fextl::fmt::format("{}/fexrootfs/", RuntimeDir);
+@@ -50,32 +52,20 @@ fextl::string GenerateSteamConfigTemplate(const FEX::Config::PortableInformation
    }
  
    // Update the @FEX_COMPAT_TOOL@ config to point to the root of the depot.
@@ -140,7 +152,7 @@ index 9145dbf..ffd6ab0 100644
      // If user supplied config then don't use Steam config.
      return {};
    }
-@@ -177,35 +166,19 @@ fextl::string GenerateSteamAppConfig(const FEX::Config::PortableInformation& Por
+@@ -177,42 +167,25 @@ fextl::string GenerateSteamAppConfig(const FEX::Config::PortableInformation& Por
    Dest = json_objClose(Dest);
    json_end(Dest);
  
@@ -178,8 +190,20 @@ index 9145dbf..ffd6ab0 100644
 -  setenv("STEAM_COMPAT_EMULATOR", (PortableInfo.InterpreterPath + "emulator.json").c_str(), true);
 +  setenv("STEAM_COMPAT_EMULATOR", (ToolRoot + "emulator.json").c_str(), true);
  
-   // The x86 graphics drivers and root, unless Steam names them: the system's guest image, with
-   // the system's own Mesa laid over it where it provides one.
+-  // The x86 graphics drivers and root, unless Steam names them: the system's guest image, with
+-  // the system's own Mesa laid over it where it provides one.
+-  if (!getenv("STEAM_COMPAT_GRAPHICS_PROVIDER")) {
+-    for (const char* Provider : {"/usr/share/guestos/aurora-fex-mesa/graphics_provider.json",
+-                                 "/usr/share/guestos/fex-mesa/graphics_provider.json"}) {
+-      if (FHU::Filesystem::Exists(Provider)) {
++  if (!FEX::Steam::IsNonEmpty(getenv("STEAM_COMPAT_GRAPHICS_PROVIDER"))) {
++    const char* AuroraProvider = getenv("AURORA_FEX_GRAPHICS_PROVIDER");
++    for (const char* Provider :
++         {AuroraProvider, "/usr/share/guestos/aurora-fex-mesa/graphics_provider.json", "/usr/share/guestos/fex-mesa/graphics_provider.json"}) {
++      if (FEX::Steam::IsNonEmpty(Provider) && ::access(Provider, R_OK) == 0) {
+         setenv("STEAM_COMPAT_GRAPHICS_PROVIDER", Provider, true);
+         break;
+       }
 @@ -224,33 +197,52 @@ static void SetupSteamLaunch(const FEX::Config::PortableInformation& PortableInf
  }
  
