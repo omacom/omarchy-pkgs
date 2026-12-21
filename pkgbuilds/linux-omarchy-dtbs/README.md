@@ -317,3 +317,5 @@ Historical evidence from the earlier integrated Mica branch: native-built kernel
 `0155` connects the S3607NA's WCD9378 on SoundWire using the UX3407NA wiring from `0091` and `0099`. The ASCD and QSJ0 tables match, including the GPIO 191 reset. Tested with `asus-zenbook-a14-ux3407na-audio` and the UX3407NA UCM profile on 7.3.6-47-omarchy. Jack detection, switching and stereo headphone playback worked. A headset microphone remains untested.
 
 `0156` connects both USB4 routers on the S3607NA. Each port negotiated 40 Gb/s with a CalDigit TS4 and carried DisplayPort, USB hubs and input on the owner’s test image.
+
+`0157` Select the QCC2072 on UART14 on the S3607NA. A cold boot loaded the ORN firmware and completed UART setup. Pairing and Bluetooth audio remain untested.
