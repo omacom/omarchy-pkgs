@@ -925,3 +925,39 @@ The seven `misc: fastrpc` fixes Greg Kroah-Hartman sent to Linus in `char-misc-7
 - `3102` (`d2aa638ce218`) makes `3100`'s once-only `put_work` scheduling lock-free (`atomic_xchg()`), because it runs from the GLINK receive interrupt and could spin forever on an `fl->lock` its own CPU held.
 
 Tested as an out-of-tree `fastrpc.ko` built from the same `fastrpc.c` (byte for byte what these patches make of 7.3.8's) against `7.3.6-47-omarchy` on a Microsoft Surface Pro 11 with the LCD (X1P-64-100): in 3 of 3 runs of SIGKILL during llama.cpp generation on the NPU, all pinned memory came back, and generation speed was unchanged. The patched 7.3.8 package itself has not been built or booted. Drop all seven once the base kernel carries them: 7.4, or a 7.3.y stable release that picks them up (7.3.9, released on 2026-12-14, has none).
+
+### Qualcomm PCIe interrupts after resume (`3112`)
+
+The [Surface Laptop 7 report](https://github.com/omacom/omarchy-pkgs/issues/6149)
+traces an idle interrupt storm on the NVMe and Wi-Fi root ports to the loss of
+`PARF_INT_ALL_MASK` when the controller powers down. Restore the mask at the
+end of host initialization, before link training. This covers both resume and
+root port reset. Drop the patch once the driver restores the mask on resume.
+
+### Qualcomm SoundWire, LPASS macro, and LPI pinctrl system sleep PM (`3113`–`3115`)
+
+On Qualcomm Glymur laptops with the WCD9378 SDCA headset codec (such as the ASUS
+Zenbook A14 UX3407NA), `wcd9378_sdca_set_jack()` holds a runtime PM reference
+while armed for jack detection so interrupts keep working while awake. Because
+`soundwire-qcom`, `lpass-{rx,tx,va,wsa}-macro`, and `pinctrl-sm8650-lpass-lpi`
+only implement runtime PM and omit system sleep PM callbacks, the entire LPASS
+chain (`swr2`, `swr1`, RX/TX/VA macros, and `7760000.pinctrl`) stayed active
+across `s2idle`, holding Q6PRM `LPASS_CLK_ID_*_MCLK`, `LPASS_HW_MACRO`, and
+`LPASS_HW_DCODEC` votes and blocking CXSD, AOSD, and DDR collapse:
+
+- `3113`: wire `pm_runtime_force_suspend`/`pm_runtime_force_resume` into
+  `swrm_dev_pm_ops`, and on `clock_stop_not_supported` resume clear the
+  `SCP_ADDRPAGE1/2` cache and reset/re-initialize the multi-master dependent
+  `peer_ctrl` (`swr1`) alongside the primary (`swr2`).
+- `3114`: wire `SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)`
+  into `lpass-{rx,tx,va,wsa}-macro`.
+- `3115`: wire `SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)`
+  into `pinctrl-sm8650-lpass-lpi` so `7760000.pinctrl` drops the final
+  `LPASS_HW_MACRO` and `LPASS_HW_DCODEC` votes during `s2idle`.
+
+Verified on ASUS Zenbook A14 UX3407NA (`7.3.8-23-omarchy` with all six modules
+rebuilt from the patched `7.3.8` sources): all LPASS clocks drop to `0` during
+`s2idle`, `qcom_stats` reaches 99.0% APSS / 98.8% CXSD / 98.8% AOSD / 98.8% DDR
+collapse, and WCD9378, speakers, internal microphones, Wi-Fi, and Bluetooth all
+resume cleanly without unbinding the codec. Drop once upstream adds system sleep
+PM to these three drivers.

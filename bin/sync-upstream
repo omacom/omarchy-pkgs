@@ -288,8 +288,57 @@ class SyncRunner:
                 raise SyncError(f"Upstream watch failed for {package}") from exc
             return ("updated", f"  {res['before']} -> {res['after']}") if res["status"] == "updated" else ("skip", f"  {res['reason']}")
 
+        pre_hook_files: dict[Path, bytes] = {}
+        for entry in self.pkgbuilds_dir.iterdir():
+            if not entry.is_dir():
+                continue
+            for rel in ("PKGBUILD", ".omarchy/package.json"):
+                fp = entry / rel
+                if fp.is_file():
+                    pre_hook_files[fp] = fp.read_bytes()
+
         release = self._run_hook(package, package_dir, min_age)
         if "pkgver" not in release:
+            changed_dirs = sorted(
+                {
+                    fp.parent
+                    for fp, before_bytes in pre_hook_files.items()
+                    if fp.name == "PKGBUILD" and fp.is_file() and fp.read_bytes() != before_bytes
+                },
+                key=lambda d: d.name,
+            )
+            if changed_dirs:
+                try:
+                    for changed_dir in changed_dirs:
+                        changed_pb = changed_dir / "PKGBUILD"
+                        old_text = pre_hook_files[changed_pb].decode("utf-8", "replace")
+                        old_match = re.search(r"^pkgrel=(.*)$", old_text, re.M)
+                        old_rel = old_match.group(1).split("#", 1)[0].strip().strip("'\"") if old_match else "1"
+                        if not old_rel or not PKGREL_RE.fullmatch(old_rel):
+                            old_rel = "1"
+                        new_recipe = watch.read_recipe(changed_pb, "x86_64")
+                        new_ver = watch.scalar(new_recipe, "pkgver")
+                        new_rel = watch.scalar(new_recipe, "pkgrel")
+                        if not new_ver or not new_rel:
+                            continue
+                        lifted = watch.lift_shadowed_pkgrel(
+                            changed_dir, new_recipe, new_ver, new_rel, self.fetcher, style_pkgrel=old_rel
+                        )
+                        if lifted != new_rel:
+                            rewritten = watch.replace_scalar(changed_pb.read_text(encoding="utf-8"), "pkgrel", lifted)
+                            def _verify_rel(scratch: Path, expected_ver: str = new_ver, expected_rel: str = lifted) -> None:
+                                subprocess.run(["bash", "-n", str(scratch)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                dumped = watch.read_recipe(scratch, "x86_64")
+                                if watch.scalar(dumped, "pkgver") != expected_ver or watch.scalar(dumped, "pkgrel") != expected_rel:
+                                    raise SyncError("Rewritten PKGBUILD does not hold the lifted pkgrel")
+                            _atomic_replace(changed_pb, rewritten.encode("utf-8"), verify=_verify_rel)
+                except BaseException as exc:
+                    for fp, before_bytes in pre_hook_files.items():
+                        if fp.is_file() and fp.read_bytes() != before_bytes:
+                            _atomic_replace(fp, before_bytes)
+                    if isinstance(exc, Exception):
+                        raise SyncError(f"Failed to validate shadowed hook updates for {package}: {exc}") from exc
+                    raise
             return "skip", "  No upstream update reported"
         if not validate_release(release):
             raise SyncError(f"Upstream hook for {package} reported a malformed release")
@@ -319,10 +368,14 @@ class SyncRunner:
             return "warn_skip", f"  Upstream reports {pkgver}, older than the checked-in {cur_ver}; leaving it alone"
 
         try:
+            before_recipe = watch.read_recipe(pkgbuild, "x86_64")
+            target_rel = watch.lift_shadowed_pkgrel(
+                package_dir, before_recipe, pkgver, target_rel, self.fetcher, style_pkgrel=cur_rel or "1"
+            )
             apply_release(package_dir, release, pkgver, target_rel)
         except (SyncError, ValueError, OSError, subprocess.CalledProcessError) as exc:
             raise SyncError(f"Failed to update {package}: {exc}") from exc
-        label = f"  {cur_ver}-{cur_rel} -> {pkgver}-{target_rel}" if pkgver == cur_ver else f"  {cur_ver} -> {pkgver}"
+        label = f"  {cur_ver}-{cur_rel} -> {pkgver}-{target_rel}" if (pkgver == cur_ver or target_rel != "1") else f"  {cur_ver} -> {pkgver}"
         return "updated", label
 
     def sync_package(self, package: str, meta: dict | None = None) -> None:
