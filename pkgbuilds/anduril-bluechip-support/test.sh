@@ -9,18 +9,9 @@ fail() {
   exit 1
 }
 
-grep -q 'card_label="Front Camera"' "$package_dir/bluechip-camera-modprobe.conf" ||
-  fail "the loopback device is labelled Front Camera"
-grep -q 'exclusive_caps=1' "$package_dir/bluechip-camera-modprobe.conf" ||
-  fail "the loopback device uses exclusive_caps=1"
-
 cameras="$package_dir/50-bluechip-cameras.conf"
 grep -q 'api.libcamera.path = "/base/soc@0/cci@ac16000/i2c-bus@1/camera@10"' "$cameras" ||
   fail "pickers hide the raw OV08X40 camera owned by the relay"
-grep -q 'device.bus-path = "platform-acb6000.isp"' "$cameras" || fail "pickers hide the raw Glymur CAMSS nodes"
-
-grep -qx 'SUBSYSTEM=="dma_heap", KERNEL=="system", TAG+="uaccess"' "$package_dir/70-bluechip-camera.rules" ||
-  fail "udev grants uaccess on the system dma_heap"
 
 install_script="$package_dir/anduril-bluechip-support.install"
 sh -n "$install_script" || fail "install scriptlet has valid POSIX sh syntax"
@@ -75,9 +66,13 @@ pkgdir="$scratch/pkg"
   package
   printf '%s\n' "${depends[@]}" >"$scratch/depends"
 )
+grep -qx 'qualcomm-camera-relay' "$scratch/depends" ||
+  fail "package() declares dependency on qualcomm-camera-relay"
 grep -qx 'qualcomm-glymur-power' "$scratch/depends" ||
   fail "package() declares dependency on qualcomm-glymur-power"
+cmp -s "$pkgdir/usr/share/wireplumber/wireplumber.conf.d/50-bluechip-cameras.conf" "$cameras" ||
+  fail "package() installs 50-bluechip-cameras.conf"
 cmp -s "$pkgdir/usr/share/qcom-firmware-extract/provided.d/anduril,bluechip.list" "$provided_list" ||
   fail "package() installs provided.d/anduril,bluechip.list"
 
-echo "ok - Anduril BlueChip camera plumbing, SOCCP provided.d list, and shared Glymur power dependency"
+echo "ok - Anduril BlueChip camera sensor rule, SOCCP provided.d list, and shared Qualcomm dependencies"
