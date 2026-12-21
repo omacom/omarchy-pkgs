@@ -121,8 +121,8 @@ run_sleep_hook() {
   shift
   ZA16_SLEEP_SYSFS="$dir/sys" \
     ZA16_SLEEP_RUN_DIR="$dir/run" \
-    ZA16_SLEEP_SDW_WAIT_MS=30 \
-    ZA16_SLEEP_SDW_POLL_MS=10 \
+    ZA16_SLEEP_SDW_POLL_S=0.01 \
+    ZA16_SLEEP_SDW_MAX_POLLS=3 \
     bash "$sleep_hook" "$@"
 }
 

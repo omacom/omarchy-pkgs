@@ -118,6 +118,13 @@ elif [[ \${1:-} == "block" ]]; then
     fi
   fi
 elif [[ \${1:-} == "unblock" ]]; then
+  if [[ -f "$dir/fail_unblock_count" ]]; then
+    rem=\$(<"$dir/fail_unblock_count")
+    if (( rem > 0 )); then
+      echo \$((rem - 1)) >"$dir/fail_unblock_count"
+      exit 1
+    fi
+  fi
   echo "unblocked" >"$dir/bt_\$2"
   [[ \$2 == "0" ]] && echo "active" >"$uart/power/runtime_status"
   echo "unblock \$2" >>"$dir/rfkill.log"
@@ -135,6 +142,7 @@ run_sleep_hook() {
     GLYMUR_SLEEP_BT_POLL_S=0.02 \
     GLYMUR_SLEEP_BT_MAX_POLLS=25 \
     GLYMUR_SLEEP_BT_SETTLE=0 \
+    GLYMUR_SLEEP_BT_UNBLOCK_RETRY_S=0 \
     bash "$sleep_hook" "$@"
 }
 
@@ -179,6 +187,31 @@ touch "$f_rfkill_fail/fail_block"
 run_sleep_hook "$f_rfkill_fail" pre suspend
 [[ ! -e $f_rfkill_fail/run/qualcomm-glymur-sleep-bt ]] ||
   fail "failed rfkill block must not record adapter state"
+
+# Transient rfkill unblock failure retries and recovers; persistent failure logs
+f_unblock_retry="$scratch/sleep-unblock-retry"
+make_sleep_fixture "$f_unblock_retry" qcom,glymur unblocked
+run_sleep_hook "$f_unblock_retry" pre suspend
+echo 2 >"$f_unblock_retry/fail_unblock_count"
+run_sleep_hook "$f_unblock_retry" post suspend
+[[ $(<"$f_unblock_retry/bt_0") == "unblocked" ]] ||
+  fail "post resume retries transient rfkill unblock failures"
+
+f_unblock_fail="$scratch/sleep-unblock-fail"
+make_sleep_fixture "$f_unblock_fail" qcom,glymur unblocked
+run_sleep_hook "$f_unblock_fail" pre suspend
+echo 5 >"$f_unblock_fail/fail_unblock_count"
+unblock_err=$(run_sleep_hook "$f_unblock_fail" post suspend 2>&1)
+[[ $unblock_err == *"failed to unblock Bluetooth adapter 0"* ]] ||
+  fail "persistent rfkill unblock failure logs a warning to stderr"
+
+# Missing hci_uart_qca UART logs a fallback diagnostic
+f_no_uart="$scratch/sleep-no-uart"
+make_sleep_fixture "$f_no_uart" qcom,glymur unblocked
+rm -f "$f_no_uart/sys/bus/serial/drivers/hci_uart_qca/serial0-0"
+no_uart_err=$(run_sleep_hook "$f_no_uart" pre suspend 2>&1)
+[[ $no_uart_err == *"no hci_uart_qca UART found"* ]] ||
+  fail "missing hci_uart_qca UART logs a fallback warning to stderr"
 
 # Active UART timeout logs warning without failing suspend
 f_stuck="$scratch/sleep-stuck"

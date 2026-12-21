@@ -24,6 +24,7 @@ rfkill_bin=${GLYMUR_SLEEP_RFKILL:-/usr/bin/rfkill}
 bt_poll_s=${GLYMUR_SLEEP_BT_POLL_S:-0.05}
 bt_max_polls=${GLYMUR_SLEEP_BT_MAX_POLLS:-60}
 bt_settle=${GLYMUR_SLEEP_BT_SETTLE:-0.5}
+bt_unblock_retry_s=${GLYMUR_SLEEP_BT_UNBLOCK_RETRY_S:-0.1}
 
 compat_file="$sysfs/firmware/devicetree/base/compatible"
 [[ -r $compat_file ]] && grep -qzaFx 'qcom,glymur' "$compat_file" || exit 0
@@ -62,6 +63,7 @@ wait_for_qca_uarts() {
   done
 
   if (( ${#uarts[@]} == 0 )); then
+    echo "qualcomm-glymur-sleep: no hci_uart_qca UART found; falling back to ${bt_settle}s settle" >&2
     sleep "$bt_settle"
     return 0
   fi
@@ -105,8 +107,9 @@ pre_suspend() {
       [[ -r $wakeup_file && -w $wakeup_file ]] || continue
       read -r current <"$wakeup_file" || continue
       if [[ $current == "enabled" ]]; then
-        printf 'disabled\n' >"$wakeup_file" 2>/dev/null || true
-        append_unique "$state_usb" "$wakeup_file"
+        if printf 'disabled\n' >"$wakeup_file" 2>/dev/null; then
+          append_unique "$state_usb" "$wakeup_file"
+        fi
       fi
     done
   done
@@ -140,9 +143,20 @@ post_resume() {
 
   if [[ -r $state_bt ]]; then
     if [[ -x $rfkill_bin ]]; then
+      local attempt unblocked
       while IFS= read -r id; do
         [[ -n $id ]] || continue
-        "$rfkill_bin" unblock "$id" 2>/dev/null || true
+        unblocked=0
+        for attempt in 1 2 3; do
+          if "$rfkill_bin" unblock "$id" 2>/dev/null; then
+            unblocked=1
+            break
+          fi
+          (( attempt < 3 )) && sleep "$bt_unblock_retry_s"
+        done
+        if (( unblocked == 0 )); then
+          echo "qualcomm-glymur-sleep: failed to unblock Bluetooth adapter $id on resume" >&2
+        fi
       done <"$state_bt"
     fi
     rm -f "$state_bt"
