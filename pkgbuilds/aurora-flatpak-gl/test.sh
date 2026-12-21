@@ -114,6 +114,33 @@ with tempfile.TemporaryDirectory(prefix="aurora-flatpak-gl-test-") as td:
     assert not any("LIBGL_DRIVERS_PATH=" in a for a in custom_args), "mirrored unset LIBGL_DRIVERS_PATH"
     assert any("__EGL_VENDOR_LIBRARY_FILENAMES=" in a for a in custom_args), "failed to mirror EGL vendor"
 
+    # GKeyFile whitespace around '=' and indented keys are parsed consistently.
+    system_ws = tmp / "system-global-ws"
+    target_ws = tmp / "user-global-ws"
+    state_ws = tmp / ".aurora-gl-defaults-ws"
+    system_ws.write_text(
+        "[Context]\n"
+        "unset-environment = __EGL_VENDOR_LIBRARY_FILENAMES ;\n"
+        "[Environment]\n"
+        "# LIBGL_DRIVERS_PATH = /commented/out\n"
+        "  LIBGL_DRIVERS_PATH = /usr/lib/aarch64-linux-gnu/GL/aurora/lib/dri:/usr/lib/aarch64-linux-gnu/GL/lib/dri\n"
+    )
+    target_ws.write_text(
+        "[Environment]\n"
+        "  LIBGL_DRIVERS_PATH = /user/custom/dri\n"
+    )
+    captured.clear()
+    with mock.patch.object(user_gl.subprocess, "run", side_effect=lambda cmd, check=False: captured.append(cmd)):
+        user_gl.sync(target_ws, state_ws, system_ws, disabled_marker=disabled)
+    assert not captured, f"overwrote spaced user override or mirrored spaced unset: {captured}"
+
+    target_ws.unlink()
+    with mock.patch.object(user_gl.subprocess, "run", side_effect=lambda cmd, check=False: captured.append(cmd)):
+        user_gl.sync(target_ws, state_ws, system_ws, disabled_marker=disabled)
+    assert len(captured) == 1, f"expected one flatpak override call for spaced system key, got {captured}"
+    assert any("LIBGL_DRIVERS_PATH=/usr/lib/aarch64-linux-gnu/GL/aurora/lib/dri:/usr/lib/aarch64-linux-gnu/GL/lib/dri" in a for a in captured[0])
+    assert not any("__EGL_VENDOR_LIBRARY_FILENAMES=" in a for a in captured[0])
+
 # 2. Verify validate-repository.py requires aurora_icd + asahi shadow mask +
 #    00-borealis-defaults.conf + LLVM/Mesa licenses, and rejects broken payloads.
 with tempfile.TemporaryDirectory(prefix="aurora-flatpak-gl-val-") as td:
@@ -380,6 +407,50 @@ if grep -q '^__EGL_VENDOR_LIBRARY_FILENAMES=' "$tmp_gl/overrides/global"; then
 fi
 grep -qxF 'LIBGL_DRIVERS_PATH=/custom/dri' "$tmp_gl/overrides/global" || fail "3b: admin custom LIBGL_DRIVERS_PATH lost"
 grep -qxF 'VK_DRIVER_FILES=/custom/icd.json' "$tmp_gl/overrides/global" || fail "3b: admin custom VK_DRIVER_FILES lost"
+
+# 3b2. GKeyFile whitespace rules: spaced/indented admin keys and spaced
+#      [Context] unset-environment are preserved; non-[Environment] keys,
+#      comments, and spaced legacy managed values do not block enable.
+cat > "$tmp_gl/overrides/global" <<'EOF'
+[Environment]
+LIBGL_DRIVERS_PATH = /custom/dri
+  __EGL_VENDOR_LIBRARY_FILENAMES =/custom/egl.json
+EOF
+: > "$tmp_gl/log"
+run_gl enable
+if grep -q 'override --system --env=LIBGL_DRIVERS_PATH=' "$tmp_gl/log"; then
+  fail "3b2: spaced admin LIBGL_DRIVERS_PATH was overwritten"
+fi
+if grep -q 'override --system --env=__EGL_VENDOR_LIBRARY_FILENAMES=' "$tmp_gl/log"; then
+  fail "3b2: indented admin __EGL_VENDOR_LIBRARY_FILENAMES was overwritten"
+fi
+grep -qxF 'LIBGL_DRIVERS_PATH = /custom/dri' "$tmp_gl/overrides/global" || fail "3b2: spaced admin LIBGL_DRIVERS_PATH modified"
+grep -qxF '  __EGL_VENDOR_LIBRARY_FILENAMES =/custom/egl.json' "$tmp_gl/overrides/global" || fail "3b2: indented admin __EGL_VENDOR_LIBRARY_FILENAMES modified"
+
+cat > "$tmp_gl/overrides/global" <<'EOF'
+[Context]
+unset-environment = LIBGL_DRIVERS_PATH;
+
+[Other]
+__EGL_VENDOR_LIBRARY_FILENAMES = /ignored/other/section
+
+[Environment]
+# __EGL_VENDOR_LIBRARY_FILENAMES = /ignored/comment
+EOF
+: > "$tmp_gl/log"
+run_gl enable
+if grep -q 'override --system --env=LIBGL_DRIVERS_PATH=' "$tmp_gl/log"; then
+  fail "3b2: spaced unset-environment LIBGL_DRIVERS_PATH was overwritten"
+fi
+grep -q 'override --system --env=__EGL_VENDOR_LIBRARY_FILENAMES=' "$tmp_gl/log" || fail "3b2: non-[Environment] or commented key blocked __EGL_VENDOR_LIBRARY_FILENAMES"
+
+cat > "$tmp_gl/overrides/global" <<'EOF'
+[Environment]
+LIBGL_DRIVERS_PATH = /usr/lib/aarch64-linux-gnu/GL/lib/dri
+EOF
+: > "$tmp_gl/log"
+run_gl enable
+grep -q 'override --system --env=LIBGL_DRIVERS_PATH=/usr/lib/aarch64-linux-gnu/GL/aurora/lib/dri:/usr/lib/aarch64-linux-gnu/GL/lib/dri' "$tmp_gl/log" || fail "3b2: spaced legacy managed LIBGL_DRIVERS_PATH was not upgraded"
 
 # 3c. CLI disable stops active user units, persists disabled marker, removes only managed
 #     lines, preserves custom/unset-environment, and deletes even a disabled remote.

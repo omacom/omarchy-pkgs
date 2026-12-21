@@ -19,16 +19,25 @@ def environment(text):
     values = {}
     section = ''
     for line in text.splitlines():
-        line = line.strip()
-        if line.startswith('['):
-            section = line.strip()
+        line = line.lstrip()
+        if not line or line.startswith('#'):
+            continue
+        stripped = line.rstrip()
+        if stripped.startswith('[') and stripped.endswith(']'):
+            section = stripped
+            continue
         key, sep, value = line.partition('=')
-        key = key.strip()
-        if sep and section == '[Environment]' and key in KEYS:
+        if not sep:
+            continue
+        key = key.rstrip()
+        value = value.lstrip()
+        if section == '[Environment]' and key in KEYS:
             values[key] = value
-        if sep and section == '[Context]' and key == 'unset-environment':
+        elif section == '[Context]' and key == 'unset-environment':
             for unset in value.split(';'):
-                values[unset] = None
+                unset = unset.strip()
+                if unset:
+                    values[unset] = None
     return values
 
 
