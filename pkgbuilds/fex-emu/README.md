@@ -3,11 +3,14 @@
 Aurora Silicon's fork of FEX-Emu (`https://github.com/aurora-silicon/fex`),
 built for Apple Silicon Macs running `linux-aurora` with `user4k=on`.
 
-Compared to stock upstream `FEX-2611.1`, `aurora-silicon/fex` (`735512b558`)
+Compared to stock upstream `FEX-2611.1`, `aurora-silicon/fex` (`61aa5d55ce`)
 includes all `FEX-2611.1` fixes plus:
 
-- Native Steam `FEXCompatTool` launch setup (`aurora-silicon/fex#67`).
-
+- Native Steam launch support through `FEXCompatTool`, with per-game
+  configuration and Steam path queries (`aurora-silicon/fex#67` and `#133`).
+- Xwayland keyboard support for 32-bit and 64-bit x86 games linked to X11
+  or GLFW. If `XkbGetKeyboard` returns `NULL` for a full query of the core
+  keyboard, FEX retries without the geometry (`aurora-silicon/fex#134`).
 - Elevated-execution configuration/environment/seccomp hardening and binfmt
   registration without the `C` flag (`aurora-silicon/fex#42`).
 - Apple Silicon hardware TSO (`PR_SET_MEM_MODEL`) and hardware `APFLG` x86
