@@ -38,8 +38,16 @@ const OWNERS = 'release/owners.json';
 // approval on the merged PR head before the EFI signing service will sign them.
 const EFI_PACKAGES = new Set([
   'linux-omarchy',
+  'linux-omarchy-aarch64',
+  'linux-omarchy-dtbs',
+  'systemd-stub-omarchy',
   'linux-omarchy-efi-signed',
   'systemd-boot-omarchy-signed',
+  'fwupd-efi-omarchy-signed',
+  'linux-omarchy-modules',
+  'linux-omarchy-aarch64-modules',
+  'linux-omarchy-eevdf-modules',
+  'linux-omarchy-muqss-modules',
 ]);
 
 // Whether two texts of release/owners.json have the same version and the
@@ -266,3 +274,4 @@ module.exports.vouchedStatus = vouchedStatus;
 module.exports.authorStatus = authorStatus;
 module.exports.prNumber = prNumber;
 module.exports.planArms = planArms;
+module.exports.EFI_PACKAGES = EFI_PACKAGES;

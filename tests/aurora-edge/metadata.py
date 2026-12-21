@@ -102,7 +102,7 @@ class EdgeMetadataTests(unittest.TestCase):
             'aurora-fwextract': ['python', 'aurora-scripts', 'lzfse'],
             'omarchy-steam-fex': ['bash', 'coreutils', 'python', 'steam', 'fex-emu',
                                   'fex-emu-steam', 'aurora-userpages', 'mesa-aurora-fex-guest'],
-            'aurora-audio': ['alsa-ucm-conf-aurora>=10.aurora4', 'pipewire-audio', 'wireplumber',
+            'aurora-audio': ['alsa-ucm-conf-aurora>=10.aurora5', 'pipewire-audio', 'wireplumber',
                              'bankstown', 'lsp-plugins-lv2', 'triforce-lv2>=0.2.0',
                              'speakersafetyd', 'speakerguardd'],
             'omarchy-aurora-firmware': ['bash', 'iw', 'kmod', 'omarchy-mac-boot',
@@ -290,8 +290,10 @@ class EdgeMetadataTests(unittest.TestCase):
             0,
         )
         aura_pkg = srcinfo('aura')['aura']
+        aura_epoch = f"{aura_pkg['epoch'][0]}:" if 'epoch' in aura_pkg else ''
+        aura_ver = f"{aura_epoch}{aura_pkg['pkgver'][0]}-{aura_pkg['pkgrel'][0]}"
         self.assertGreaterEqual(
-            int(subprocess.check_output(['vercmp', aura_pkg['pkgver'][0], aura_floor], text=True)),
+            int(subprocess.check_output(['vercmp', aura_ver, aura_floor], text=True)),
             0,
         )
         m1n1_pkg = srcinfo('m1n1-aurora')['m1n1-aurora']
@@ -317,7 +319,7 @@ class EdgeMetadataTests(unittest.TestCase):
             kernel['provides'],
             ['WIREGUARD-MODULE', f'linux-asahi={ver}'],
         )
-        self.assertEqual(headers['depends'], ['pahole'])
+        self.assertEqual(headers['depends'], ['pahole', 'clang', 'lld', 'llvm'])
         self.assertCountEqual(
             headers['provides'],
             ['LINUX-HEADERS', f'linux-asahi-headers={ver}'],
@@ -362,15 +364,70 @@ class EdgeMetadataTests(unittest.TestCase):
         floor = next(line.split('=', 1)[1] for line in recipe.splitlines()
                      if line.startswith('_mesa_version='))
         self.assertGreaterEqual(int(subprocess.check_output(['vercmp', built, floor], text=True)), 0)
-        # A floor as a conflict, so a headless install does not pull Mesa in.
-        kernel = srcinfo('linux-aurora')['linux-aurora']
-        self.assertCountEqual(
-            kernel['conflicts'],
-            ['linux-asahi', f'mesa-aurora<{floor}', f'vulkan-aurora<{floor}'],
+        # A floor as a conflict, so a headless install does not pull Mesa, omarchy-mac, or audio in.
+        aura_floor = next(line.split('=', 1)[1] for line in recipe.splitlines()
+                          if line.startswith('_aura_version='))
+        omarchy_mac_floor = next(
+            (line.split('=', 1)[1] for line in recipe.splitlines()
+             if line.startswith('_omarchy_mac_version=')),
+            None,
         )
+        alsa_ucm_floor = next(
+            (line.split('=', 1)[1] for line in recipe.splitlines()
+             if line.startswith('_alsa_ucm_version=')),
+            None,
+        )
+        aurora_audio_floor = next(
+            (line.split('=', 1)[1] for line in recipe.splitlines()
+             if line.startswith('_aurora_audio_version=')),
+            None,
+        )
+        expected_conflicts = ['linux-asahi', f'mesa-aurora<{floor}', f'vulkan-aurora<{floor}']
+        needs_train1_floors = int(
+            subprocess.check_output(['vercmp', aura_floor, '1.0.0b20'], text=True)
+        ) >= 0
+        if needs_train1_floors:
+            self.assertIsNotNone(omarchy_mac_floor)
+            self.assertIsNotNone(alsa_ucm_floor)
+            self.assertIsNotNone(aurora_audio_floor)
+            aura_pkg = srcinfo('aura')['aura']
+            aura_epoch = f"{aura_pkg['epoch'][0]}:" if 'epoch' in aura_pkg else ''
+            aura_ver = f"{aura_epoch}{aura_pkg['pkgver'][0]}-{aura_pkg['pkgrel'][0]}"
+            self.assertGreaterEqual(
+                int(subprocess.check_output(['vercmp', aura_ver, f'{aura_floor}-1'], text=True)),
+                0,
+            )
+            expected_conflicts.append(f'aura<{aura_floor}-1')
+        if omarchy_mac_floor is not None:
+            omarchy_mac = srcinfo('omarchy-mac')['omarchy-mac']
+            omarchy_mac_ver = f"{omarchy_mac['pkgver'][0]}-{omarchy_mac['pkgrel'][0]}"
+            self.assertGreaterEqual(
+                int(subprocess.check_output(['vercmp', omarchy_mac_ver, omarchy_mac_floor], text=True)),
+                0,
+            )
+            expected_conflicts.append(f'omarchy-mac<{omarchy_mac_floor}')
+        if alsa_ucm_floor is not None:
+            alsa_ucm = srcinfo('alsa-ucm-conf-aurora')['alsa-ucm-conf-aurora']
+            alsa_ucm_ver = f"{alsa_ucm['pkgver'][0]}-{alsa_ucm['pkgrel'][0]}"
+            self.assertGreaterEqual(
+                int(subprocess.check_output(['vercmp', alsa_ucm_ver, alsa_ucm_floor], text=True)),
+                0,
+            )
+            expected_conflicts.append(f'alsa-ucm-conf-aurora<{alsa_ucm_floor}')
+        if aurora_audio_floor is not None:
+            aurora_audio = srcinfo('aurora-audio')['aurora-audio']
+            aurora_audio_ver = f"{aurora_audio['pkgver'][0]}-{aurora_audio['pkgrel'][0]}"
+            self.assertGreaterEqual(
+                int(subprocess.check_output(['vercmp', aurora_audio_ver, aurora_audio_floor], text=True)),
+                0,
+            )
+            expected_conflicts.append(f'aurora-audio<{aurora_audio_floor}')
+        kernel = srcinfo('linux-aurora')['linux-aurora']
+        self.assertCountEqual(kernel['conflicts'], expected_conflicts)
         depends = srcinfo('omarchy-mac')['omarchy-mac']['depends']
         self.assertIn('mesa-aurora>=' + floor, depends)
         self.assertIn('vulkan-aurora>=' + floor, depends)
+        self.assertIn('opencl-aurora', depends)
         self.assertNotIn('vulkan-asahi', depends)
 
     def test_kernel_ships_the_calibration_extractor_beside_aurora_touchid(self):
@@ -409,17 +466,29 @@ class EdgeMetadataTests(unittest.TestCase):
             for package in srcinfo(name).values():
                 self.assertEqual(package['groups'], ['omarchy-platform-apple-silicon'])
 
-    def test_mesa_follows_llvm_by_soname_and_never_spirv_tools(self):
-        # llvmpipe links the system LLVM. mesa-aurora depends on 'libLLVM.so',
-        # which makepkg versions from libgallium's NEEDED soname, so an LLVM
-        # major bump blocks the upgrade instead of breaking libgallium.
+    def test_mesa_follows_llvm_by_soname_and_only_rusticl_links_spirv_tools(self):
+        # llvmpipe and Rusticl link the system LLVM. Both packages depend on
+        # 'libLLVM.so', which makepkg versions from the NEEDED soname, so an
+        # LLVM major bump blocks the upgrade instead of breaking either driver.
+        # SPIRV-Tools has no versioned soname, so only OpenCL may follow it.
         packages = srcinfo('mesa-aurora')
-        for package in packages.values():
-            self.assertNotIn('spirv-tools', package['depends'])
+        self.assertEqual(sorted(packages), ['mesa-aurora', 'opencl-aurora', 'vulkan-aurora'])
+        for name, package in packages.items():
+            if name != 'opencl-aurora':
+                self.assertNotIn('spirv-tools', package['depends'])
             self.assertNotIn('llvm-libs', package['depends'])
-        self.assertEqual([d for d in packages['mesa-aurora']['depends'] if d.startswith('libLLVM')],
-                         ['libLLVM.so'])
+        for name in ('mesa-aurora', 'opencl-aurora'):
+            self.assertEqual([d for d in packages[name]['depends'] if d.startswith('libLLVM')],
+                             ['libLLVM.so'])
         self.assertFalse([d for d in packages['vulkan-aurora']['depends'] if d.startswith('libLLVM')])
+        opencl = packages['opencl-aurora']
+        mesa = packages['mesa-aurora']
+        self.assertIn(f"mesa-aurora={mesa['epoch'][0]}:{mesa['pkgver'][0]}-{mesa['pkgrel'][0]}",
+                      opencl['depends'])
+        self.assertIn('clang-libs', opencl['depends'])
+        self.assertNotIn('clang', opencl['depends'])
+        self.assertEqual(opencl['provides'], ['opencl-driver'])
+        self.assertEqual(opencl['conflicts'], ['opencl-mesa'])
 
     def test_mesa_epoch_and_existing_neo_versions_upgrade(self):
         installed = {'mesa-aurora': '1:26.3.0_devel-932.a0bcbcb28528',
@@ -490,7 +559,7 @@ class EdgeMetadataTests(unittest.TestCase):
         # of mesa-aurora do not break pacman -Syu for Steam users.
         exact = f"{mesa['epoch'][0]}:{mesa['pkgver'][0]}"
         self.assertEqual(guest['depends'], [f'mesa-aurora={exact}', f'vulkan-aurora={exact}', 'util-linux'])
-        self.assertIn('fex-emu<2611.1.r20261128.d0165c3130-3', guest['conflicts'])
+        self.assertIn('fex-emu<2611.1.r20261207.f6abfc287b-2', guest['conflicts'])
         build_dependencies = subprocess.check_output(
             ['bash', '-c', 'source "$1"; printf "%s\\n" "${depends[@]}" "${conflicts[@]}"',
              'fixture', str(ROOT / 'pkgbuilds' / 'mesa-aurora-fex-guest' / 'PKGBUILD')], text=True)

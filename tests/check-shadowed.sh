@@ -317,3 +317,12 @@ grep -qF "./bin/check-shadowed -- " "$wf" ||
 ! grep -Eq "./bin/check-shadowed.*--arch[[:space:]]+x86_64" "$wf" ||
   fail "check-shadowed.yml must not restrict check-shadowed to x86_64 only"
 pass "check-shadowed.yml enforces ghcr.io image, -- separator, and dual-arch checking"
+
+# 10. Always source ./PKGBUILD, never a decoy PKGBUILD on PATH
+setup_clean_tree
+recipe foo foo 1.0 1 "x86_64 aarch64"
+mkdir -p "$T/decoy-path"
+printf 'pkgname=(decoy)\npkgver=99.0\npkgrel=1\narch=(x86_64 aarch64)\n' > "$T/decoy-path/PKGBUILD"
+PATH="$T/decoy-path:$PATH" expect_rc 1 "local PKGBUILD wins over PKGBUILD on PATH" --arch x86_64 -- foo
+assert_has "[x86_64] foo shadows extra/foo with an older build: ours 1.0-1, extra 2.0-1" "real local PKGBUILD was sourced"
+pass "check-shadowed sources ./PKGBUILD rather than searching PATH"

@@ -28,6 +28,7 @@ Read `README.md` first for how packages build, reach users, and promote across c
 
 - Put pure Device Tree patches in `pkgbuilds/linux-omarchy-dtbs` so they ship without a full kernel rebuild. Keep board-specific quirks out of shared SoC `.dtsi` files.
 - Keep `linux-omarchy`, `linux-omarchy-eevdf`, and `linux-omarchy-muqss` in parity for hardware quirks, security fixes, and non-scheduler config changes, or explain why they differ.
+- Any PR that bumps `pkgver`, `pkgrel`, or `epoch` in `linux-omarchy`, `linux-omarchy-eevdf`, `linux-omarchy-muqss`, or `linux-omarchy-aarch64` must also bump its paired `linux-omarchy*-modules` recipe (and rewrite the x86 kernel pins) in the same PR so `edge` users are never stranded; driver-only updates touch only `linux-omarchy*-modules`.
 - When adding a kernel patch, enable any required `CONFIG_*` options and scope DMI/PCI/USB/ACPI/DT quirks tightly so unrelated machines are unaffected.
 - Do not change global boot-time defaults (CPU/IO governors, preemption, THP/zswap, LSM/lockdown) without bare-metal before/after measurements and a reason runtime opt-in is not enough.
 - Install OEM firmware files `.xz`-compressed (under `/usr/lib/firmware/`) so they do not conflict with or outrank upstream `linux-firmware`'s `.zst` files.
