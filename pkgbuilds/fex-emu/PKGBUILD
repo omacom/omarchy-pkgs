@@ -39,7 +39,7 @@ sha256sums=('SKIP'
             '1f17040b84c7f35c6644292d994d47dc67dae7ca364b7a5d37098f4d14707406'
             'aff4f13a4c96e0ff29a5fb6d3f49a4913821f556039c8964300c73a5d6afafe1'
             'b946b84e532ad99282e4856e5e1bc5c792e87027876acb43b1c25bc487a8ab6e'
-            'f65729a17feabbcfa3d8b7c19d7aee4afdb063b2be691e702d862d8ea637ee70'
+            '6697b348be9d743ca258974635c67c8ce05de35b082c77a85cd9aeeacf9491c4'
             'a7e4ef3a29aef94678eaf243f7182d0c894ad3c8a67b750fea70c310ecfbc54f'
             '092148de73be50c3f3a17bc8c0e8d2225e199a9794f86832c2b2bdf754e6c389'
             '78b3cfd244aac185628cf5b062720451d6c6150e4257aa00ca704dfbcac7aaa1'
@@ -61,6 +61,7 @@ prepare() {
   # /run/fex-emu/Config.json overrides the global config while aurora-fex-mesa
   # is mounted; a user's own Config.json and FEX_ROOTFS still win.
   patch -Np1 -i "$srcdir/0003-Config-read-a-runtime-system-config-over-the-global-one.patch"
+  # Backport aurora-silicon/fex#133: scope Steam config writes, preserve symlinks/read-only configs, handle path verbs and inner launches.
   patch -Np1 -i "$srcdir/0004-Steam-CompatTool-scope-config-writes-and-handle-path-verbs.patch"
 }
 
@@ -127,42 +128,74 @@ check() {
       return 1
     fi
   done
-  [[ $(env -u FEX_APP_CONFIG -u STEAM_COMPAT_EMULATOR steam-build/Bin/FEXCompatTool getcompatpath -- /tmp/probe) == /tmp/probe ]] || return 1
-  [[ $(env -u FEX_APP_CONFIG -u STEAM_COMPAT_EMULATOR steam-build/Bin/FEXCompatTool getnativepath /tmp/probe) == /tmp/probe ]] || return 1
-  local rc=0
-  env -u FEX_APP_CONFIG -u STEAM_COMPAT_EMULATOR steam-build/Bin/FEXCompatTool unsupportedverb -- /bin/true >/dev/null 2>&1 || rc=$?
-  [[ $rc -eq 1 ]] || { echo "Expected exit 1 for unsupported Steam verb, got $rc" >&2; return 1; }
-  local sentinel_dir
-  sentinel_dir=$(mktemp -d)
-  printf '%s\n' '{"sentinel":true}' > "$sentinel_dir/Config.json"
-  rc=0
-  env -u STEAM_COMPAT_DATA_PATH -u FEX_APP_CONFIG -u STEAM_COMPAT_EMULATOR FEX_APP_CONFIG_LOCATION="$sentinel_dir/" \
-    steam-build/Bin/FEXCompatTool waitforexitandrun -- /bin/true >/dev/null 2>&1 || rc=$?
-  if [[ $rc -ne 1 ]]; then
-    rm -rf "$sentinel_dir"
-    echo "Expected exit 1 without STEAM_COMPAT_DATA_PATH, got $rc" >&2
-    return 1
-  fi
-  [[ $(cat "$sentinel_dir/Config.json") == '{"sentinel":true}' ]] || { rm -rf "$sentinel_dir"; return 1; }
-  mkdir -p "$sentinel_dir/tool/usr/bin" "$sentinel_dir/compat/fex-emu" "$sentinel_dir/dirlink-compat" "$sentinel_dir/personal"
-  cp steam-build/Bin/FEXCompatTool "$sentinel_dir/tool/FEXCompatTool"
-  cp fex-aurora/Source/Steam/ConfigTemplate.json "$sentinel_dir/tool/ConfigTemplate.json"
-  ln -s FEXCompatTool "$sentinel_dir/tool/fex-compat-tool"
-  ln -s /bin/true "$sentinel_dir/tool/usr/bin/FEX"
-  ln -s "$sentinel_dir/Config.json" "$sentinel_dir/compat/fex-emu/Config.json"
-  ln -s "$sentinel_dir/Config.json" "$sentinel_dir/compat/fex-emu/app_config.json"
-  env -u FEX_APP_CONFIG -u STEAM_COMPAT_EMULATOR -u FEX_APP_CONFIG_LOCATION \
-    STEAM_COMPAT_DATA_PATH="$sentinel_dir/compat" "$sentinel_dir/tool/fex-compat-tool" waitforexitandrun -- /bin/true || { rm -rf "$sentinel_dir"; return 1; }
-  [[ ! -L $sentinel_dir/compat/fex-emu/Config.json && ! -L $sentinel_dir/compat/fex-emu/app_config.json ]] || { rm -rf "$sentinel_dir"; return 1; }
-  [[ $(cat "$sentinel_dir/Config.json") == '{"sentinel":true}' ]] || { rm -rf "$sentinel_dir"; return 1; }
-  printf '%s\n' '{"personal":true}' > "$sentinel_dir/personal/Config.json"
-  chmod 0444 "$sentinel_dir/personal/Config.json"
-  ln -s "$sentinel_dir/personal" "$sentinel_dir/dirlink-compat/fex-emu"
-  env -u FEX_APP_CONFIG -u STEAM_COMPAT_EMULATOR -u FEX_APP_CONFIG_LOCATION \
-    STEAM_COMPAT_DATA_PATH="$sentinel_dir/dirlink-compat" "$sentinel_dir/tool/fex-compat-tool" waitforexitandrun -- /bin/true || { chmod 0644 "$sentinel_dir/personal/Config.json"; rm -rf "$sentinel_dir"; return 1; }
-  [[ $(cat "$sentinel_dir/personal/Config.json") == '{"personal":true}' ]] || { chmod 0644 "$sentinel_dir/personal/Config.json"; rm -rf "$sentinel_dir"; return 1; }
-  chmod 0644 "$sentinel_dir/personal/Config.json"
-  rm -rf "$sentinel_dir"
+  bash -euo pipefail <<'EOF' || return 1
+    sentinel_dir=$(mktemp -d)
+    trap 'chmod -R u+w "$sentinel_dir" 2>/dev/null || true; rm -rf "$sentinel_dir"' EXIT
+
+    _run_compat() {
+      env -u FEX_APP_CONFIG -u STEAM_COMPAT_EMULATOR -u FEX_APP_CONFIG_LOCATION -u STEAM_COMPAT_DATA_PATH "$@"
+    }
+    _assert_file_eq() {
+      [[ $(cat "$1") == "$2" ]]
+    }
+
+    [[ $(_run_compat steam-build/Bin/FEXCompatTool getcompatpath -- /tmp/probe) == /tmp/probe ]]
+    [[ $(_run_compat steam-build/Bin/FEXCompatTool getnativepath /tmp/probe) == /tmp/probe ]]
+    rc=0
+    _run_compat steam-build/Bin/FEXCompatTool unsupportedverb -- /bin/true >/dev/null 2>&1 || rc=$?
+    [[ $rc -eq 1 ]] || { echo "Expected exit 1 for unsupported Steam verb, got $rc" >&2; exit 1; }
+
+    printf '%s\n' '{"sentinel":true}' > "$sentinel_dir/Config.json"
+    rc=0
+    _run_compat FEX_APP_CONFIG_LOCATION="$sentinel_dir/" \
+      steam-build/Bin/FEXCompatTool waitforexitandrun -- /bin/true >/dev/null 2>&1 || rc=$?
+    [[ $rc -eq 1 ]] || { echo "Expected exit 1 without STEAM_COMPAT_DATA_PATH, got $rc" >&2; exit 1; }
+    _assert_file_eq "$sentinel_dir/Config.json" '{"sentinel":true}'
+
+    mkdir -p "$sentinel_dir/tool/usr/bin" "$sentinel_dir/compat/fex-emu" \
+      "$sentinel_dir/dirlink-compat" "$sentinel_dir/personal" \
+      "$sentinel_dir/readonly-compat/fex-emu"
+    cp steam-build/Bin/FEXCompatTool "$sentinel_dir/tool/FEXCompatTool"
+    cp fex-aurora/Source/Steam/ConfigTemplate.json "$sentinel_dir/tool/ConfigTemplate.json"
+    ln -s FEXCompatTool "$sentinel_dir/tool/fex-compat-tool"
+    printf '#!/bin/sh\nprintf "%%s\\n" "$*"\n' > "$sentinel_dir/tool/usr/bin/FEX"
+    chmod 0755 "$sentinel_dir/tool/usr/bin/FEX"
+
+    # File symlinks inside compatdata/fex-emu must be replaced with regular files without modifying targets.
+    ln -s "$sentinel_dir/Config.json" "$sentinel_dir/compat/fex-emu/Config.json"
+    ln -s "$sentinel_dir/Config.json" "$sentinel_dir/compat/fex-emu/app_config.json"
+    _run_compat STEAM_COMPAT_DATA_PATH="$sentinel_dir/compat" \
+      "$sentinel_dir/tool/fex-compat-tool" waitforexitandrun -- /bin/true >/dev/null
+    [[ -f $sentinel_dir/compat/fex-emu/Config.json && ! -L $sentinel_dir/compat/fex-emu/Config.json ]]
+    [[ -f $sentinel_dir/compat/fex-emu/app_config.json && ! -L $sentinel_dir/compat/fex-emu/app_config.json ]]
+    _assert_file_eq "$sentinel_dir/Config.json" '{"sentinel":true}'
+
+    # Symlinked fex-emu directory must not be traversed even when its target is writable.
+    printf '%s\n' '{"personal":true}' > "$sentinel_dir/personal/Config.json"
+    printf '%s\n' '{"personal_app":true}' > "$sentinel_dir/personal/app_config.json"
+    ln -s "$sentinel_dir/personal" "$sentinel_dir/dirlink-compat/fex-emu"
+    _run_compat STEAM_COMPAT_DATA_PATH="$sentinel_dir/dirlink-compat" \
+      "$sentinel_dir/tool/fex-compat-tool" waitforexitandrun -- /bin/true >/dev/null
+    _assert_file_eq "$sentinel_dir/personal/Config.json" '{"personal":true}'
+    _assert_file_eq "$sentinel_dir/personal/app_config.json" '{"personal_app":true}'
+
+    # Real fex-emu directory with read-only configs must preserve both files and their mode.
+    printf '%s\n' '{"locked_cfg":true}' > "$sentinel_dir/readonly-compat/fex-emu/Config.json"
+    printf '%s\n' '{"locked_app":true}' > "$sentinel_dir/readonly-compat/fex-emu/app_config.json"
+    chmod 0444 "$sentinel_dir/readonly-compat/fex-emu/Config.json" "$sentinel_dir/readonly-compat/fex-emu/app_config.json"
+    _run_compat STEAM_COMPAT_DATA_PATH="$sentinel_dir/readonly-compat" \
+      "$sentinel_dir/tool/fex-compat-tool" waitforexitandrun -- /bin/true >/dev/null
+    _assert_file_eq "$sentinel_dir/readonly-compat/fex-emu/Config.json" '{"locked_cfg":true}'
+    _assert_file_eq "$sentinel_dir/readonly-compat/fex-emu/app_config.json" '{"locked_app":true}'
+    [[ $(stat -c '%a' "$sentinel_dir/readonly-compat/fex-emu/Config.json") == 444 ]]
+    [[ $(stat -c '%a' "$sentinel_dir/readonly-compat/fex-emu/app_config.json") == 444 ]]
+
+    # Inner container emulator invocations must forward commands named after Steam verbs.
+    [[ $(_run_compat STEAM_COMPAT_EMULATOR="$sentinel_dir/tool/emulator.json" \
+      "$sentinel_dir/tool/FEXCompatTool" run arg) == "run arg" ]]
+    [[ $(_run_compat STEAM_COMPAT_EMULATOR="$sentinel_dir/tool/emulator.json" \
+      "$sentinel_dir/tool/FEXCompatTool" getnativepath arg) == "getnativepath arg" ]]
+EOF
   sh -n "$srcdir/aurora-fex-rootfs" || return 1
   sh -n "$srcdir/aurora-fex-provider-up" || return 1
 }
