@@ -321,3 +321,5 @@ Historical evidence from the earlier integrated Mica branch: native-built kernel
 `0157` Select the QCC2072 on UART14 on the S3607NA. A cold boot loaded the ORN firmware and completed UART setup. Pairing and Bluetooth audio remain untested.
 
 `0158` Add the two USB4 PCIe roots for the S3607NA. A CalDigit TS4 exposed its Intel I225-LMvP Ethernet controller in a translated DMA domain on each port. The 2.5 Gb/s full-duplex link carried traffic on both ports, tested separately.
+
+`0159` Connect the S3607NA OV02C10 to CCI1 and CSIPHY4. The owner confirmed an upright 1080p preview with the 180-degree rotation and saw the privacy LED light up. The sensor suspended on release.
