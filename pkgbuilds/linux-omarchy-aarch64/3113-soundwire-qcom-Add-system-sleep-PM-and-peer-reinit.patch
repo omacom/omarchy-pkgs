@@ -1,0 +1,54 @@
+From: David Heinemeier Hansson <david@hey.com>
+Subject: [PATCH] soundwire: qcom: Add system sleep PM and multi-master peer re-init
+
+swrm_dev_pm_ops only implements runtime PM callbacks and has no system
+sleep PM hooks. When a SoundWire peripheral holds a runtime PM reference
+while awake (for example WCD9378 jack detection in wcd9378_sdca_set_jack()),
+the SoundWire controllers stay runtime-active across s2idle and hold
+lpass-tx-mclk and lpass-rx-mclk enabled, preventing CXSD, AOSD, and DDR
+collapse on Qualcomm Glymur laptops.
+
+Wire pm_runtime_force_suspend() and pm_runtime_force_resume() into
+swrm_dev_pm_ops so active SoundWire controllers suspend after their
+children (and dependent multi-master peers suspend after the primary via
+the existing device link) and resume in reverse order.
+
+Also, on v3.1.0 controllers where clock_stop_not_supported is true,
+swrm_runtime_resume() soft-resets and re-initializes the primary
+controller but did not invalidate the SCP_ADDRPAGE1/2 cache or reset and
+re-initialize a multi-master dependent peer_ctrl. Reset and call
+qcom_swrm_init() on peer_ctrl (matching qcom_swrm_probe()) and clear the
+page caches so multi-master audio recovers cleanly across CX collapse.
+---
+ drivers/soundwire/qcom.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/drivers/soundwire/qcom.c b/drivers/soundwire/qcom.c
+--- a/drivers/soundwire/qcom.c
++++ b/drivers/soundwire/qcom.c
+@@ -2193,10 +2193,17 @@ static int __maybe_unused swrm_runtime_resume(struct device *dev)
+ 
+ 	if (ctrl->clock_stop_not_supported) {
+ 		reinit_completion(&ctrl->enumeration);
++		memset(ctrl->page1_cache, 0xff, sizeof(ctrl->page1_cache));
++		memset(ctrl->page2_cache, 0xff, sizeof(ctrl->page2_cache));
+ 		ctrl->reg_write(ctrl, SWRM_COMP_SW_RESET, 0x01);
++		if (ctrl->mm_role == QCOM_SWRM_MM_PRIMARY && ctrl->peer_ctrl)
++			ctrl->peer_ctrl->reg_write(ctrl->peer_ctrl,
++						   SWRM_COMP_SW_RESET, 0x01);
+ 		usleep_range(100, 105);
+ 
+ 		qcom_swrm_init(ctrl);
++		if (ctrl->mm_role == QCOM_SWRM_MM_PRIMARY && ctrl->peer_ctrl)
++			qcom_swrm_init(ctrl->peer_ctrl);
+ 
+ 		usleep_range(100, 105);
+ 		if (!swrm_wait_for_frame_gen_enabled(ctrl))
+@@ -2302,6 +2309,7 @@ static int __maybe_unused swrm_runtime_suspend(struct device *dev)
+ }
+ 
+ static const struct dev_pm_ops swrm_dev_pm_ops = {
++	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
+ 	SET_RUNTIME_PM_OPS(swrm_runtime_suspend, swrm_runtime_resume, NULL)
+ };
+ 

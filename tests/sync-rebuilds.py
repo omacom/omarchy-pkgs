@@ -83,6 +83,8 @@ class SyncRebuildsTest(unittest.TestCase):
         if alarm is not None:
             self._build_db(root / "stub" / "alarm-core.db", {"unrelated": "1-1"}, zstd=False)
             self._build_db(root / "stub" / "alarm-extra.db", alarm, zstd=False)
+            self._build_db(root / "stub" / "alarm-alarm.db", {}, zstd=False)
+            self._build_db(root / "stub" / "alarm-aur.db", {}, zstd=False)
         stub = root / "stub" / "curl"
         stub.write_text(
             "#!/bin/bash\n"
@@ -381,6 +383,87 @@ class SyncRebuildsTest(unittest.TestCase):
         r_noop = self.run_sync(root, "--in-pr", "linux-omarchy-dtbs", "linux-omarchy-dtbs", arches="aarch64")
         self.assertEqual(r_noop.returncode, 0, r_noop.stdout + r_noop.stderr)
         self.assertEqual((self.pkgrel_of(root / "pkgbuilds/linux-omarchy-dtbs"), self.pkgrel_of(root / "pkgbuilds/linux-omarchy-efi-signed")), ("177", "25"))
+
+    def test_shadowed_package_lifts_pkgrel_and_rejects_stale_pkgver(self) -> None:
+        root = self.make_root("shadowed")
+        # Fractional pkgrel behind official pkgrel at same pkgver (e.g. aquamarine 0.16.0-1.7 vs extra 0.16.0-2):
+        p_aq = self.add_pkg(
+            root, "aquamarine", "1.7",
+            {"source": "local", "rebuild_on": ["libdisplay-info"], "rebuilt_against": {"x86_64": {"libdisplay-info": "0.3.0-1"}, "aarch64": {"libdisplay-info": "0.3.0-1"}}},
+            pkgver="0.16.0", arches="x86_64 aarch64",
+        )
+        # Integer pkgrel equal to official pkgrel at same pkgver -> lifts strictly above (1 -> 3).
+        p_int = self.add_pkg(
+            root, "t-shadow-int", "1",
+            {"source": "local", "rebuild_on": ["libdisplay-info"], "rebuilt_against": {"x86_64": {"libdisplay-info": "0.3.0-1"}}},
+            pkgver="1.0", arches="x86_64",
+        )
+        # Shadowed package behind official pkgver (e.g. wlroots0.20 0.20.2-1.3 vs extra 0.20.3-2):
+        # fails cleanly instead of bumping to a doomed 0.20.2-1.4, without blocking healthy siblings.
+        p_wlr = self.add_pkg(
+            root, "wlroots0.20", "1.3",
+            {"source": "local", "rebuild_on": ["libdisplay-info"], "rebuilt_against": {"x86_64": {"libdisplay-info": "0.3.0-1"}, "aarch64": {"libdisplay-info": "0.3.0-1"}}},
+            pkgver="0.20.2", arches="x86_64 aarch64",
+        )
+        self.stub_pacman(root, {
+            "libdisplay-info": "0.4.0-1",
+            "aquamarine": "0.16.0-2",
+            "t-shadow-int": "1.0-2",
+            "wlroots0.20": "0.20.3-2",
+        })
+        self.stub_curl(
+            root,
+            channels={
+                ("edge", "x86_64"): {"aquamarine": "0.16.0-1.7", "t-shadow-int": "1.0-1", "wlroots0.20": "0.20.2-1.3"},
+                ("edge", "aarch64"): {"aquamarine": "0.16.0-1.7", "wlroots0.20": "0.20.2-1.3"},
+            },
+            alarm={"libdisplay-info": "0.3.0-1", "aquamarine": "0.16.0-1", "wlroots0.20": "0.20.3-1"},
+        )
+        res = self.run_sync(root, arches="x86_64 aarch64")
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertEqual(self.pkgrel_of(p_aq), "2.1")
+        self.assertEqual(self.meta_of(p_aq)["rebuilt_against"]["x86_64"]["libdisplay-info"], "0.4.0-1")
+        self.assertEqual(self.pkgrel_of(p_int), "3")
+        self.assertEqual(self.pkgrel_of(p_wlr), "1.3")
+        self.assertIn("behind official 0.20.3-2", res.stdout)
+        self.assertIn("Updated: 2", res.stdout)
+        self.assertIn("Failed: 1", res.stdout)
+
+        # Official ARM split package whose %BASE% matches our pkgname (but %NAME% does not)
+        # must not be treated as shadowing our package.
+        root2 = self.make_root("shadowed-arm-pkgbase")
+        p_split = self.add_pkg(
+            root2, "foo", "1.1",
+            {"source": "local", "rebuild_on": ["libdisplay-info"], "rebuilt_against": {"aarch64": {"libdisplay-info": "0.3.0-1"}}},
+            pkgver="1.0", arches="aarch64",
+        )
+        self.stub_pacman(root2, {})
+        self.stub_curl(root2, alarm={"libdisplay-info": "0.4.0-1"})
+        # Add a split package entry in alarm-extra.db with %NAME%=foo-docs, %BASE%=foo, %VERSION%=9.9-1.
+        extra_d = root2 / "stub" / "alarm-extra.d" / "foo-docs-9.9-1"
+        extra_d.mkdir(parents=True)
+        (extra_d / "desc").write_text(
+            "%FILENAME%\nfoo-docs-9.9-1-any.pkg.tar.zst\n\n%NAME%\nfoo-docs\n\n%BASE%\nfoo\n\n%VERSION%\n9.9-1\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["tar", "-z", "-cf", str(root2 / "stub" / "alarm-extra.db"), "-C", str(root2 / "stub" / "alarm-extra.d"), "."], check=True, timeout=30)
+        res2 = self.run_sync(root2, arches="aarch64")
+        self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
+        self.assertEqual(self.pkgrel_of(p_split), "1.2")
+
+        # Tracked AUR package lifted across an integer pkgrel boundary preserves base via pkgrel.offset.
+        root3 = self.make_root("shadowed-aur-offset")
+        p_aur_lift = self.add_pkg(
+            root3, "t-aur-shadow", "2.7",
+            {"source": "aur", "pkgrel": {"suffix": 7, "offset": 1}, "rebuild_on": ["libdisplay-info"], "rebuilt_against": {"x86_64": {"libdisplay-info": "0.3.0-1"}}},
+            pkgver="1.0", arches="x86_64",
+        )
+        self.stub_pacman(root3, {"libdisplay-info": "0.4.0-1", "t-aur-shadow": "1.0-4"})
+        self.stub_curl(root3, channels={("edge", "x86_64"): {"t-aur-shadow": "1.0-2.7"}})
+        res3 = self.run_sync(root3, arches="x86_64")
+        self.assertEqual(res3.returncode, 0, res3.stdout + res3.stderr)
+        self.assertEqual(self.pkgrel_of(p_aur_lift), "4.1")
+        self.assertEqual(self.meta_of(p_aur_lift)["pkgrel"], {"suffix": 1, "offset": 3})
 
 
 if __name__ == "__main__":

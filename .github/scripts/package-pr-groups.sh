@@ -6,9 +6,13 @@
 # line, the PRs they split into: [{"branch": ..., "packages": "a b"}, ...].
 #
 # One PR per package, so a package whose build fails holds back only itself.
-# A group holding a package marked "review": true or listed in EFI_PACKAGES
-# (auto-merge-pr.cjs) carries "review": true, and package-prs.yml opens it as
-# a draft without arming auto-merge.
+# A group holding a package listed in EFI_PACKAGES (auto-merge-pr.cjs) always
+# carries "review": true. A package marked "review": true in package.json
+# carries "review": true on upstream syncs and for rebuild-only packages (no
+# upstream watch or hook); dependency-only rebuilds (auto/sync-rebuilds) for
+# non-EFI upstream-tracked packages auto-merge once green because their
+# upstream sources and checksums did not change. package-prs.yml opens any
+# group carrying "review": true as a draft without arming auto-merge.
 # Packages pinned from the same upstream branch (omarchy-dev and
 # omarchy-settings-dev) share a PR: sync-upstream moves them in lockstep, and
 # merging one without the other would ship the pair from different commits.
@@ -71,8 +75,15 @@ done <<<"$efi_list"
 for package in "${changed_pkgs[@]}"; do
   key="${pkg_key[$package]:-$package}"
   members["$key"]+="$package "
-  if [[ -n "${efi_pkgs[$package]:-}" ]] || [[ $(jq -r '.review == true' "pkgbuilds/$package/.omarchy/package.json" 2>/dev/null) == true ]]; then
+  if [[ -n "${efi_pkgs[$package]:-}" ]]; then
     review["$key"]=1
+  elif [[ $(jq -r '.review == true' "pkgbuilds/$package/.omarchy/package.json" 2>/dev/null) == true ]]; then
+    if [[ $prefix != auto/sync-rebuilds ]] || {
+      [[ ! -f "pkgbuilds/$package/.omarchy/upstream.sh" ]] &&
+      [[ $(jq -r '(.upstream? | type == "object" and (.watch? | type == "object"))' "pkgbuilds/$package/.omarchy/package.json" 2>/dev/null) != true ]]
+    }; then
+      review["$key"]=1
+    fi
   fi
 done
 
