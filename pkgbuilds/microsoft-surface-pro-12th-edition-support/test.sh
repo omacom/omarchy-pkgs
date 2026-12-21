@@ -254,6 +254,34 @@ u0 = os.path.join(root, 'usr/lib/firmware/updates', wanted0.firmware)
 u1 = os.path.join(root, 'usr/lib/firmware/updates', wanted1.firmware)
 assert os.path.isfile(u0) and os.path.isfile(u1)
 
+# A manual rerun must refresh the managed boot images, even with both files present.
+tools = os.path.join(scratch, 'tools')
+os.mkdir(tools)
+os.environ['PATH'] = tools
+calls = os.path.join(scratch, 'calls')
+os.environ['CALLS'] = calls
+for name in ('omarchy-boot-rebuild', 'limine-update', 'mkinitcpio'):
+    path = os.path.join(tools, name)
+    with open(path, 'w') as script:
+        script.write('#!/bin/sh\necho "${0##*/}${*:+ $*}" >> "$CALLS"\nexit "${RESULT:-0}"\n')
+    os.chmod(path, 0o755)
+
+def check_rebuild(args, result, expected, status=0):
+    os.environ['RESULT'] = str(status)
+    open(calls, 'w').close()
+    assert router.main(args) == result
+    assert open(calls).read().splitlines() == expected
+
+check_rebuild(['--no-rebuild', drv_path], 0, [])
+check_rebuild([drv_path], 0, ['omarchy-boot-rebuild'])
+check_rebuild([drv_path], 1, ['omarchy-boot-rebuild'], status=1)
+os.unlink(os.path.join(tools, 'omarchy-boot-rebuild'))
+check_rebuild([drv_path], 0, ['limine-update'])
+os.unlink(os.path.join(tools, 'limine-update'))
+check_rebuild([drv_path], 0, ['mkinitcpio -P'])
+os.unlink(os.path.join(tools, 'mkinitcpio'))
+check_rebuild([drv_path], 1, [])
+
 # Package both images under /usr/lib/firmware (one .zst, one plain) -> --retire removes BOTH!
 p0 = os.path.join(root, 'usr/lib/firmware', wanted0.firmware + '.zst')
 p1 = os.path.join(root, 'usr/lib/firmware', wanted1.firmware)
