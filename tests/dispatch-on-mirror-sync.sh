@@ -53,22 +53,33 @@ cat >"$T/bin/curl" <<'STUB'
 printf '%s\n' "$@" >"$STUB_DIR/curl-args"
 out=""
 retries=0
+url=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --output|-o) out=$2; shift 2 ;;
     --retry) retries=$2; shift 2 ;;
-    *) shift ;;
+    -H|--connect-timeout|--max-time|--retry-delay|--retry-max-time) shift 2 ;;
+    -*) shift ;;
+    *) url=$1; shift ;;
   esac
 done
-if [[ -n ${STUB_CURL_EXIT:-} && ${STUB_CURL_EXIT} != 0 ]]; then
+printf '%s\n' "$url" >>"$STUB_DIR/curl-urls"
+if [[ $url == *arm-mirror.omarchy.org* && -n ${STUB_ARM_CURL_EXIT+set} ]]; then
+  cexit=$STUB_ARM_CURL_EXIT
+  cbody=${STUB_ARM_CURL_BODY-}
+else
+  cexit=${STUB_CURL_EXIT:-0}
+  cbody=${STUB_CURL_BODY-}
+fi
+if [[ -n $cexit && $cexit != 0 ]]; then
   echo "curl: (22) The requested URL returned error: 503" >&2
-  exit "$STUB_CURL_EXIT"
+  exit "$cexit"
 fi
 write_body() {
   if [[ -n ${STUB_CURL_BODY_FILE:-} ]]; then
     cat "$STUB_CURL_BODY_FILE"
   else
-    printf '%s' "${STUB_CURL_BODY-}"
+    printf '%s' "$cbody"
   fi
 }
 if [[ -n ${STUB_CURL_PARTIAL:-} ]]; then
@@ -131,7 +142,7 @@ T_FUTURE=$((FIXED_NOW + 172800))
 T_MILLIS=$((FIXED_NOW * 1000))
 
 run_sync() {
-  rm -f "$T/curl-args" "$T/timeout-args" "$T/dispatch-calls" "$T/stdout" "$T/stderr" \
+  rm -f "$T/curl-args" "$T/curl-urls" "$T/timeout-args" "$T/dispatch-calls" "$T/stdout" "$T/stderr" \
     "$T/state-during-dispatch" "$T/tmp-inode-during-dispatch"
   set +e
   STATE_DIRECTORY="${1:-$T/state}" \
@@ -355,3 +366,42 @@ MIRROR=https://mirror.omarchy.org/ STUB_CURL_EXIT=0 STUB_CURL_BODY="$T_FUTURE_ED
 grep -qx -- "https://mirror.omarchy.org/lastsync?$FIXED_NOW" "$T/curl-args" \
   || fail "trailing slash produced malformed URL: $(tr '\n' ' ' <"$T/curl-args")"
 pass "trailing slash in MIRROR and exact future-skew boundary work cleanly"
+
+# 13. Default (MIRROR unset) polls both mirror.omarchy.org and arm-mirror.omarchy.org,
+#     dispatches once when either or both advance, and isolates per-mirror failures.
+mkdir -p "$T/dual-state"
+unset MIRROR
+STUB_CURL_EXIT=0 STUB_CURL_BODY="$T_1"$'\n' \
+  STUB_ARM_CURL_EXIT=0 STUB_ARM_CURL_BODY="$T_2"$'\n' \
+  STUB_DISPATCH_EXIT=0 run_sync "$T/dual-state"
+[[ $RC -eq 0 && $(dispatch_count) -eq 1 ]] || fail "dual first run failed (rc=$RC, dispatches=$(dispatch_count))"
+[[ $(cat "$T/dual-state/mirror-lastsync") == "$T_1" ]] || fail "dual x86 state wrong"
+[[ $(cat "$T/dual-state/arm-mirror-lastsync") == "$T_2" ]] || fail "dual arm state wrong"
+grep -qx -- "https://mirror.omarchy.org/lastsync?$FIXED_NOW" "$T/curl-urls" || fail "dual missing x86 url"
+grep -qx -- "https://arm-mirror.omarchy.org/lastsync?$FIXED_NOW" "$T/curl-urls" || fail "dual missing arm url"
+
+# Only ARM advances -> dispatches once, leaves x86 state untouched
+STUB_CURL_EXIT=0 STUB_CURL_BODY="$T_1"$'\n' \
+  STUB_ARM_CURL_EXIT=0 STUB_ARM_CURL_BODY="$T_3"$'\n' \
+  STUB_DISPATCH_EXIT=0 run_sync "$T/dual-state"
+[[ $RC -eq 0 && $(dispatch_count) -eq 1 ]] || fail "arm-only advance failed (rc=$RC, dispatches=$(dispatch_count))"
+[[ $(cat "$T/dual-state/mirror-lastsync") == "$T_1" ]] || fail "arm-only advance altered x86 state"
+[[ $(cat "$T/dual-state/arm-mirror-lastsync") == "$T_3" ]] || fail "arm-only advance did not update arm state"
+
+# x86 fails with HTTP 503 while ARM advances -> still dispatches for ARM, updates ARM state, exits non-zero
+STUB_CURL_EXIT=22 STUB_CURL_BODY="" \
+  STUB_ARM_CURL_EXIT=0 STUB_ARM_CURL_BODY="$T_4"$'\n' \
+  STUB_DISPATCH_EXIT=0 run_sync "$T/dual-state"
+[[ $RC -ne 0 && $(dispatch_count) -eq 1 ]] || fail "partial mirror failure did not dispatch healthy mirror (rc=$RC, dispatches=$(dispatch_count))"
+[[ $(cat "$T/dual-state/mirror-lastsync") == "$T_1" ]] || fail "failed mirror state changed"
+[[ $(cat "$T/dual-state/arm-mirror-lastsync") == "$T_4" ]] || fail "healthy arm mirror state did not advance"
+
+# Dispatch fails when both advance -> neither state file advances and zero stray temp files remain
+STUB_CURL_EXIT=0 STUB_CURL_BODY="$T_5"$'\n' \
+  STUB_ARM_CURL_EXIT=0 STUB_ARM_CURL_BODY="$T_5"$'\n' \
+  STUB_DISPATCH_EXIT=1 run_sync "$T/dual-state"
+[[ $RC -ne 0 && $(dispatch_count) -eq 1 ]] || fail "dual dispatch failure check failed"
+[[ $(cat "$T/dual-state/mirror-lastsync") == "$T_1" ]] || fail "dual dispatch failure altered x86 state"
+[[ $(cat "$T/dual-state/arm-mirror-lastsync") == "$T_4" ]] || fail "dual dispatch failure altered arm state"
+[[ $(find "$T/dual-state" -maxdepth 1 -name ".*.tmp.*" | wc -l | tr -d " ") -eq 0 ]] || fail "dual dispatch failure left stray temps"
+pass "default dual-mirror mode polls x86_64 and aarch64 mirrors, dispatches once, and isolates partial errors"

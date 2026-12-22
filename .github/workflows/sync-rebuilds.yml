@@ -38,6 +38,7 @@ jobs:
     outputs:
       groups: ${{ steps.groups.outputs.groups }}
       close-superseded: ${{ steps.groups.outputs.close-superseded }}
+      sync-failed: ${{ steps.sync.outputs.sync-failed }}
 
     steps:
       - name: Checkout repository
@@ -50,9 +51,14 @@ jobs:
       # against and a different mirror can be hours ahead of it. Recording a
       # version the build never saw is the one failure this command must not
       # have: nothing re-fires once the record matches.
+      #
+      # Partial failures (e.g. a shadowed package behind upstream pkgver) are
+      # recorded via sync-failed instead of aborting here, so healthy packages
+      # still open their rebuild PRs while check-sync + notify page Basecamp.
       - name: Bump pkgrel for packages whose dependencies moved
         id: sync
         run: |
+          sync_rc=0
           docker run --rm \
             -e PACKAGES="$PACKAGES" \
             -e HOST_UID="$(id -u)" \
@@ -65,6 +71,7 @@ jobs:
               set -euo pipefail
 
               printf "Server = https://mirror.omarchy.org/\$repo/os/\$arch\n" > /etc/pacman.d/mirrorlist
+              printf "\n[multilib]\nInclude = /etc/pacman.d/mirrorlist\n" >> /etc/pacman.conf
               pacman -Syu --noconfirm python
 
               groupadd -g "$HOST_GID" runner
@@ -77,7 +84,12 @@ jobs:
               else
                 runuser -u runner -- ./bin/sync-rebuilds
               fi
-            '
+            ' || sync_rc=$?
+          if (( sync_rc != 0 )); then
+            echo "sync-failed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "sync-failed=false" >> "$GITHUB_OUTPUT"
+          fi
         env:
           PACKAGES: ${{ inputs.packages }}
 
@@ -86,10 +98,11 @@ jobs:
         id: groups
         env:
           PACKAGES: ${{ inputs.packages }}
+          SYNC_FAILED: ${{ steps.sync.outputs.sync-failed }}
         run: |
           groups=$(.github/scripts/package-pr-groups.sh auto/sync-rebuilds "$RUNNER_TEMP/pins.patch")
           read -r -a package_args <<< "${PACKAGES:-}"
-          if (( ${#package_args[@]} > 0 )); then
+          if (( ${#package_args[@]} > 0 )) || [[ ${SYNC_FAILED:-false} == "true" ]]; then
             close_superseded=false
           else
             close_superseded=true
@@ -121,6 +134,7 @@ jobs:
       prefix: auto/sync-rebuilds
       title: Rebuild against updated dependencies
       close-superseded: ${{ needs.sync.outputs.close-superseded == 'true' }}
+      report-package-failures: true
       body: |
         Automated pkgrel bump for a package that links against a dependency
         which has moved in the official repositories.
@@ -139,17 +153,55 @@ jobs:
 
   notify:
     needs: [sync, prs]
-    if: ${{ failure() }}
+    if: ${{ !cancelled() && (needs.sync.result != 'success' || needs.sync.outputs.sync-failed == 'true' || (needs.prs.result != 'success' && needs.prs.result != 'skipped') || (needs.sync.outputs.groups != '' && needs.sync.outputs.groups != '[]')) }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+      checks: read
+      statuses: read
     steps:
-      - name: Notify Basecamp on failure
-        if: ${{ env.BASECAMP_CHATBOT_URL != '' }}
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fetch package results
+        if: ${{ needs.sync.outputs.groups != '' && needs.sync.outputs.groups != '[]' }}
+        continue-on-error: true
+        uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: package-pr-result-*
+          path: ${{ runner.temp }}/package-pr-results
+          merge-multiple: true
+
+      - name: Summarize the rebuild sync and PR results
+        id: summary
+        uses: actions/github-script@v9.0.0
+        env:
+          GROUPS_JSON: ${{ needs.sync.outputs.groups }}
+          SYNC_RESULT: ${{ needs.sync.outputs.sync-failed == 'true' && 'failure' || needs.sync.result }}
+          PRS_RESULT: ${{ needs.prs.result }}
+        with:
+          script: |
+            const summarize = require('./.github/scripts/sync-upstream-summary.cjs');
+            await summarize({ github, context, core,
+              groups: JSON.parse(process.env.GROUPS_JSON || '[]'),
+              syncResult: process.env.SYNC_RESULT,
+              prsResult: process.env.PRS_RESULT,
+              label: 'Rebuild trigger sync',
+              resultsPath: `${process.env.RUNNER_TEMP}/package-pr-results`,
+            });
+
+      - name: Notify Basecamp of the rebuild sync results
+        if: ${{ !cancelled() && steps.summary.outputs.content != '' && env.BASECAMP_CHATBOT_URL != '' }}
         env:
           BASECAMP_CHATBOT_URL: ${{ secrets.BASECAMP_CHATBOT_URL }}
+          CONTENT: ${{ steps.summary.outputs.content }}
         run: |
-          curl -fsS --connect-timeout 10 --max-time 30 -o /dev/null \
+          curl --fail-with-body --silent --show-error --connect-timeout 10 --max-time 30 -o /dev/null \
             -H "Content-Type: application/json" \
-            -d "$(jq -n --arg content \
-              "🔴 <strong>Rebuild trigger sync failed</strong><br><a href=\"${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}\">View run</a>" \
-              '{content: $content}')" \
+            -d "$(jq -n --arg content "$CONTENT" '{content: $content}')" \
             "$BASECAMP_CHATBOT_URL"
