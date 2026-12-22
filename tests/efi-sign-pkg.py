@@ -1737,7 +1737,12 @@ class EfiSignPkgTest(unittest.TestCase):
 
         repo = self.tmp / "repo"
         (repo / "bin").mkdir(parents=True)
-        (repo / "pkgbuilds" / "linux-omarchy-efi-signed").mkdir(parents=True)
+        (repo / "helpers").mkdir(parents=True)
+        shutil.copy2(ROOT / "helpers" / "pr-build-groups.py", repo / "helpers" / "pr-build-groups.py")
+        (repo / "pkgbuilds" / "linux-omarchy-efi-signed" / ".omarchy").mkdir(parents=True)
+        (repo / "pkgbuilds" / "linux-omarchy-efi-signed" / ".omarchy" / "package.json").write_text(
+            '{"source":"local","rebuild_on":["linux-omarchy-aarch64","linux-omarchy-dtbs"],"rebuild_in_pr":true}\n'
+        )
         bm = repo / "bin" / "build-matrix"
         bm.write_text(
             '#!/bin/bash\n'
@@ -1823,6 +1828,7 @@ class EfiSignPkgTest(unittest.TestCase):
         out_ok, sum_ok = run_case("ok", {})
         self.assertIn("planned=0", out_ok)
         self.assertIn("Reused existing build artifacts", sum_ok)
+        self.assertIn('"download_url":"https://example.invalid/artifact.zip"', out_ok)
 
         # 2. Cancelled run alone is NOT reused
         out_c, sum_c = run_case("cancelled", {"ONLY_CANCELLED": "1"})
@@ -1833,6 +1839,42 @@ class EfiSignPkgTest(unittest.TestCase):
         out_mi, sum_mi = run_case("missing_index", {"MISSING_INDEX": "1"})
         self.assertIn("planned=1", out_mi)
         self.assertNotIn("Reused existing build artifacts", sum_mi)
+
+        # 4. Coupled rebuild_in_pr group (dtbs + efi-signed) invalidates partial reuse and groups into one ordered job
+        (repo / "pkgbuilds" / "linux-omarchy-dtbs" / ".omarchy").mkdir(parents=True)
+        (repo / "pkgbuilds" / "linux-omarchy-dtbs" / "PKGBUILD").write_text("pkgver=7.3\npkgrel=177\n")
+        (repo / "pkgbuilds" / "linux-omarchy-dtbs" / ".omarchy" / "package.json").write_text(
+            '{"source":"local","rebuild_on":["linux-omarchy-aarch64"],"rebuild_in_pr":true}\n'
+        )
+        subprocess.run(["git", "add", "pkgbuilds/linux-omarchy-dtbs"], cwd=repo, env=git_env, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "add dtbs"], cwd=repo, env=git_env, check=True)
+        head2 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+        bm.write_text(
+            '#!/bin/bash\ncat >/dev/null\n'
+            'echo \'{"include":[{"package":"linux-omarchy-dtbs","arch":"aarch64","channels":"edge","publish_arches":"aarch64","runner":"[\\"ubuntu-24.04-arm\\"]","builder_arch":"aarch64"},{"package":"linux-omarchy-efi-signed","arch":"aarch64","channels":"edge","publish_arches":"aarch64","runner":"[\\"ubuntu-24.04-arm\\"]","builder_arch":"aarch64"}]}\'\n'
+        )
+        gh_stub.write_text("#!/bin/bash\nprintf 'pkgbuilds/linux-omarchy-dtbs/PKGBUILD\\npkgbuilds/linux-omarchy-efi-signed/PKGBUILD\\n'\n")
+        # Return cached artifact ONLY for efi-signed (not dtbs) -> partial reuse must be invalidated
+        curl_stub.write_text(
+            "#!/bin/bash\n"
+            'url="${@: -1}"\n'
+            'if [[ "$url" == *"/actions/runs/7001/artifacts"* ]]; then\n'
+            '  idx="${url#*name=}"; idx="${idx%%&*}"\n'
+            '  printf \'{"artifacts":[{"name":"%s","expired":false}]}\' "$idx"\n'
+            'elif [[ "$url" == *"/actions/runs/7001" ]]; then\n'
+            '  printf \'{"status":"completed","conclusion":"success","event":"pull_request","path":".github/workflows/build-pr.yml"}\'\n'
+            'elif [[ "$url" == *"linux-omarchy-efi-signed"* ]]; then\n'
+            '  printf \'{"artifacts":[{"expired":false,"created_at":"2026-12-05T00:00:00Z","archive_download_url":"https://example.invalid/efi.zip","workflow_run":{"id":7001,"head_sha":"%s"}}]}\' "$PR_HEAD_SHA"\n'
+            'else\n'
+            '  printf \'{"artifacts":[]}\'\n'
+            'fi\n'
+        )
+        out_grp, sum_grp = run_case("grouped_partial", {"PR_HEAD_SHA": head2})
+        self.assertIn("planned=1", out_grp)
+        self.assertIn("sim_count=2", out_grp)
+        self.assertIn('"packages":"linux-omarchy-dtbs linux-omarchy-efi-signed"', out_grp)
+        self.assertNotIn("Reused existing build artifacts", sum_grp)
+        self.assertNotIn('"download_url"', out_grp)
 
     def test_publish_workflow_efi_jobs_and_separation_of_duties(self) -> None:
         wf = yaml.safe_load((ROOT / ".github" / "workflows" / "publish.yml").read_text())
@@ -1873,8 +1915,81 @@ class EfiSignPkgTest(unittest.TestCase):
         # build-pr.yml Upload each package must not be continue-on-error and EFI reuse pins PR_HEAD_SHA
         bpr = yaml.safe_load((ROOT / ".github" / "workflows" / "build-pr.yml").read_text())
         build_steps = bpr["jobs"]["build"]["steps"]
-        upload_each = next(st for st in build_steps if st.get("name") == "Upload each package")
-        self.assertFalse(upload_each.get("continue-on-error", False))
+        upload_slots = [st for st in build_steps if str(st.get("uses", "")) == "./.github/actions/upload-packages"]
+        self.assertEqual(len(upload_slots), 4)
+        for st in upload_slots:
+            self.assertFalse(st.get("continue-on-error", False))
+        tar_slots = [st for st in build_steps if str(st.get("name", "")).startswith("Upload artifact (slot ")]
+        self.assertEqual(len(tar_slots), 4)
+        for st in tar_slots:
+            self.assertTrue((st.get("with") or {}).get("overwrite"), st)
+        # publish.yml must never rebuild co-changed aarch64 EFI chain members and must pin them to linux-omarchy-efi-signed's run ID
+        pub_changes_run = "\n".join(st.get("run", "") for st in jobs["changes"]["steps"])
+        self.assertIn("is_aarch64_efi_chain=1", pub_changes_run)
+        pub_collect_run = "\n".join(st.get("run", "") for st in jobs["publish"]["steps"])
+        self.assertIn('."linux-omarchy-efi-signed:aarch64"', pub_collect_run)
+
+        # Behavioral test: publish.yml Collect step pins co-published aarch64 EFI chain members to linux-omarchy-efi-signed's run ID
+        collect_step = next(st for st in jobs["publish"]["steps"] if 'run-ids.json' in st.get("run", ""))
+        work = self.tmp / "collect_pin"
+        repo = work / "repo"
+        (repo / "bin").mkdir(parents=True)
+        (repo / "helpers").mkdir(parents=True)
+        shutil.copy2(ROOT / "helpers" / "artifact-helpers.sh", repo / "helpers" / "artifact-helpers.sh")
+        for pkg in ("linux-omarchy-aarch64", "linux-omarchy-dtbs", "linux-omarchy-efi-signed"):
+            (repo / "pkgbuilds" / pkg).mkdir(parents=True)
+            (repo / "pkgbuilds" / pkg / "PKGBUILD").write_text(f"pkgname={pkg}\npkgver=7.3\npkgrel=1\n")
+        git_env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+        subprocess.run(["git", "init", "-q"], cwd=repo, env=git_env, check=True)
+        subprocess.run(["git", "add", "."], cwd=repo, env=git_env, check=True)
+        subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, env=git_env, check=True)
+        (repo / "bin" / "build").write_text("#!/bin/bash\necho '==> Plan complete: Packages that would build: pkg'\n")
+        (repo / "bin" / "build").chmod(0o755)
+        sig_dir = work / "efi-sigs"
+        sig_dir.mkdir()
+        (sig_dir / "run-ids.json").write_text('{"linux-omarchy-efi-signed:aarch64": 101}\n')
+        (repo / "matrix.json").write_text(json.dumps({
+            "include": [
+                {"package": "linux-omarchy-aarch64", "arch": "aarch64", "channels": "edge", "publish_arches": "aarch64"},
+                {"package": "linux-omarchy-dtbs", "arch": "aarch64", "channels": "edge", "publish_arches": "aarch64"},
+                {"package": "linux-omarchy-efi-signed", "arch": "aarch64", "channels": "edge", "publish_arches": "aarch64"},
+            ]
+        }))
+        (repo / "plan.txt").write_text(
+            "linux-omarchy-aarch64 aarch64 edge aarch64\n"
+            "linux-omarchy-dtbs aarch64 edge aarch64\n"
+            "linux-omarchy-efi-signed aarch64 edge aarch64\n"
+        )
+        stub_bin = work / "stub_bin"
+        stub_bin.mkdir()
+        urls_log = work / "urls.log"
+        curl_stub = stub_bin / "curl"
+        curl_stub.write_text(
+            "#!/bin/bash\n"
+            + 'url="${@: -1}"; echo "$url" >> "' + str(urls_log) + '"\n'
+            + "printf '{\"artifacts\":[]}'\n"
+        )
+        curl_stub.chmod(0o755)
+        env = {
+            **os.environ,
+            "PATH": f"{stub_bin}:{os.environ['PATH']}",
+            "GITHUB_REPOSITORY": "omacom/omarchy-pkgs",
+            "GITHUB_SHA": "0" * 40,
+            "GITHUB_RUN_ID": "999",
+            "GITHUB_SERVER_URL": "https://github.com",
+            "GITHUB_EVENT_NAME": "push",
+            "GH_TOKEN": "tok",
+            "EFI_SIG_DIR": str(sig_dir),
+            "MATRIX_JSON": (repo / "matrix.json").read_text(),
+        }
+        r_col = subprocess.run(["bash", "-c", collect_step["run"]], cwd=repo, env=env, capture_output=True, text=True, check=False)
+        self.assertNotEqual(r_col.returncode, 0, "missing artifact in signing run 101 must fail closed")
+        seen_urls = urls_log.read_text().splitlines()
+        self.assertTrue(seen_urls, "expected curl calls from Collect step")
+        self.assertTrue(
+            all("/actions/runs/101/artifacts?" in u for u in seen_urls),
+            f"all co-published aarch64 EFI chain lookups must pin to run 101: {seen_urls}",
+        )
         changes_runs = "\n".join(st.get("run", "") for st in bpr["jobs"]["changes"]["steps"])
         self.assertIn('(.workflow_run.head_sha // "") == $head', changes_runs)
 

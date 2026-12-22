@@ -16,12 +16,14 @@ REPO=${REPO:?owner/name}
 REF=${REF:-master}
 
 case "${1:-}" in
-  sync-five-minute) workflow=sync-upstream.yml inputs='{"cadence":"five-minute"}' ;;
-  sync-hourly)     workflow=sync-upstream.yml  inputs='{"cadence":"hourly"}' ;;
-  sync-six-hourly) workflow=sync-upstream.yml  inputs='{"cadence":"six-hourly"}' ;;
-  sync-rebuilds)   workflow=sync-rebuilds.yml  inputs='{}' ;;
-  builder-images)  workflow=builder-images.yml inputs='{}' ;;
-  *) echo "usage: $0 sync-five-minute|sync-hourly|sync-six-hourly|sync-rebuilds|builder-images" >&2; exit 2 ;;
+  sync-five-minute) workflow=sync-upstream.yml  inputs='{"cadence":"five-minute"}' ;;
+  sync-hourly)      workflow=sync-upstream.yml  inputs='{"cadence":"hourly"}' ;;
+  sync-six-hourly)  workflow=sync-upstream.yml  inputs='{"cadence":"six-hourly"}' ;;
+  sync-rebuilds)    workflow=sync-rebuilds.yml  inputs='{}' ;;
+  builder-images)   workflow=builder-images.yml inputs='{}' ;;
+  check-shadowed)   workflow=check-shadowed.yml inputs='{"scheduled":true}' ;;
+  simulate-world)   workflow=simulate-world.yml inputs='{"scheduled":true}' ;;
+  *) echo "usage: $0 sync-five-minute|sync-hourly|sync-six-hourly|sync-rebuilds|builder-images|check-shadowed|simulate-world" >&2; exit 2 ;;
 esac
 
 echo "dispatching $workflow on $REF with $inputs"
