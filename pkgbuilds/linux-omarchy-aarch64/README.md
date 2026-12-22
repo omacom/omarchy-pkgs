@@ -961,3 +961,20 @@ rebuilt from the patched `7.3.8` sources): all LPASS clocks drop to `0` during
 collapse, and WCD9378, speakers, internal microphones, Wi-Fi, and Bluetooth all
 resume cleanly without unbinding the codec. Drop once upstream adds system sleep
 PM to these three drivers.
+
+### System sleep after a platform xHCI host dies (`3116`)
+
+The [Surface Laptop 7 log](https://github.com/omacom/omarchy/issues/18970#issuecomment-6991208684)
+shows `platform_pm_suspend` returning `-22` after a stop endpoint timeout.
+A dead host's root hubs can still appear to be running, so `xhci_suspend()`
+rejects every sleep attempt. Skip the dead controller during system and
+runtime suspend and resume. If the host is runtime suspended, resume it
+first so its DWC3 parent has power when it reads registers during system
+suspend. USB still needs controller recovery.
+
+The Surface Laptop 7 no longer enables USB runtime PM; the Surface Laptop 8,
+Surface Pro 12th Edition and `qualcomm-glymur-power` packages do.
+
+Compile-tested against `7.3.8-26-omarchy` arm64 headers with `-Werror`.
+Hardware testing is pending. Drop `3116` when upstream adds an equivalent
+dead-host check in `xhci-plat.c`.
