@@ -47,7 +47,10 @@ its `revision_variable`. With unchanged pkgver, only an increasing revision can
 advance that variable, and the downstream pkgrel increments instead of resetting.
 Cursor CLI uses `sequence` to preserve its date/counter/hash version convention
 when the vendor publishes a second hash on the same day. A new pkgver resets
-pkgrel to 1, but the complete epoch:pkgver-pkgrel must still increase.
+pkgrel to 1 (except for shadowed packages in `release/shadowed-packages.txt`,
+whose pkgrel is lifted strictly above any official Arch / Arch Linux ARM build
+at the same `epoch:pkgver`, failing closed if official repos already carry a
+newer `epoch:pkgver`), and the complete epoch:pkgver-pkgrel must still increase.
 
 GitHub releases always exclude drafts, exclude prereleases unless
 `allow_prerelease` is true, and paginate up to five pages of 100 entries only
@@ -122,9 +125,11 @@ before it pushes the update (`hold-reviewed-pr.sh`), so the new release gets
 its own review.
 `review` cannot be combined with `auto_merge`, and needs an upstream watch,
 hook, or `rebuild_on` (for rebuild-only packages that need
-maintainer review or signing before merge; see
+maintainer review or signing before merge; for non-EFI packages that also carry
+an upstream watch or hook, `review` holds upstream release bumps while pure
+dependency rebuilds from `sync-rebuilds` still auto-merge once green — see
 [`docs/rebuild-triggers.md`](rebuild-triggers.md)). Outside the Asahi-derived
-table below, `facetimehd-dkms`, `intel-media-driver`,
+table below, `facetimehd-dkms`, `intel-media-driver`, `mesa`,
 and `superwhisper-bin` also set `"review": true` (`linux-omarchy-dtbs` and `linux-omarchy-efi-signed` instead set `"rebuild_in_pr": true` and rebuild in the originating PR; see [`docs/rebuild-triggers.md`](rebuild-triggers.md)).
 
 A reviewed package can carry `.omarchy/desktop-test.sh` to prove an update on a desktop rather than only in a build. For each draft update PR, omabot installs the PR's x86_64 build on a fresh Omarchy worker, runs the test with `--setup`, reboots, runs it again with no argument, and comments its `ok -` and `not ok -` lines on the PR; any failure exits non-zero. The test is read from the base branch, never from the PR, so an update cannot change the test that judges it, and omabot never marks the PR ready. `superwhisper-bin`'s test checks that Hyprland survives login and reloads, that the shortcut bridge exits when its pipe closes and on SIGTERM, which 1.4.0's did not, and that Superwhisper's own shortcut still starts a recording.
@@ -436,7 +441,13 @@ An empty object (`{}`) reports no update, which is how a hook waits out a releas
 that has landed for one architecture but not yet the other.
 
 When the reported version is newer than the checked-in one, `bin/sync-upstream`
-rewrites `pkgver` and those checksum arrays and resets `pkgrel` to 1. A hook may
+rewrites `pkgver` and those checksum arrays and resets `pkgrel` to 1 — except
+for shadowed packages listed in `release/shadowed-packages.txt`, where
+`bin/sync-upstream` checks official Arch (`core`/`extra`/`multilib`) and Arch
+Linux ARM (`core`/`extra`/`alarm`/`aur`) databases, lifts `pkgrel` strictly
+above any official build at the same `epoch:pkgver`, and fails closed if
+official repos already carry a strictly newer `epoch:pkgver` (including recipes
+rewritten directly by self-writing hooks such as `nvidia-utils`). A hook may
 also report an explicit `"pkgrel"` for a same-`pkgver` rebuild (such as
 `notion-desktop` advancing off a pruned OSTree commit) when `vercmp` confirms
 `pkgver-pkgrel` increases. An equal or older release leaves the package alone,
