@@ -1,0 +1,225 @@
+diff --git a/src/desktop/view/window/Window.cpp b/src/desktop/view/window/Window.cpp
+index 0c96988..bca29a7 100644
+--- a/src/desktop/view/window/Window.cpp
++++ b/src/desktop/view/window/Window.cpp
+@@ -1127,7 +1127,20 @@ SP<CWLSurfaceResource> CWindow::getSolitaryResource() const {
+             auto surf = subsurf->m_surface.lock();
+ 
+             // check if the subsurface covers the main surface
+-            if (!surf || surf->m_subsurfaces.size() != 0 || surf->extends() != res->extends() || !surf->m_current.texture || !surf->m_current.texture->m_opaque)
++            if (!surf || surf->m_subsurfaces.size() != 0 || surf->extends() != res->extends() || !surf->m_current.texture)
++                return nullptr;
++
++            const auto surfSize   = surf->m_current.size;
++            bool       surfOpaque = surf->m_current.texture->m_opaque;
++            if (!surfOpaque && surfSize.x > 0 && surfSize.y > 0 && !surf->m_current.opaque.empty()) {
++                const auto EXTENTS = surf->m_current.opaque.getExtents();
++                if (EXTENTS.x <= 0 && EXTENTS.y <= 0 && EXTENTS.x + EXTENTS.w >= surfSize.x && EXTENTS.y + EXTENTS.h >= surfSize.y) {
++                    CRegion uncovered = CBox{{}, surfSize};
++                    uncovered.subtract(surf->m_current.opaque);
++                    surfOpaque = uncovered.empty();
++                }
++            }
++            if (!surfOpaque)
+                 return nullptr;
+ 
+             return surf;
+diff --git a/src/desktop/view/window/WindowPresentation.cpp b/src/desktop/view/window/WindowPresentation.cpp
+index 984fb05..e87b64a 100644
+--- a/src/desktop/view/window/WindowPresentation.cpp
++++ b/src/desktop/view/window/WindowPresentation.cpp
+@@ -238,12 +238,21 @@ bool CWindowPresentation::opaque(const Render::SWindowRenderPresentation& presen
+     if (m_window.backend().isX11())
+         return solitaryResource->m_current.texture->m_opaque;
+ 
+-    // TODO: this is wrong
+-    const auto EXTENTS = solitaryResource->m_current.opaque.getExtents();
+-    if (EXTENTS.w >= solitaryResource->m_current.bufferSize.x && EXTENTS.h >= solitaryResource->m_current.bufferSize.y)
++    if (solitaryResource->m_current.texture->m_opaque)
+         return true;
+ 
+-    return solitaryResource->m_current.texture->m_opaque;
++    const auto SIZE = solitaryResource->m_current.size;
++    if (SIZE.x > 0 && SIZE.y > 0 && !solitaryResource->m_current.opaque.empty()) {
++        const auto EXTENTS = solitaryResource->m_current.opaque.getExtents();
++        if (EXTENTS.x <= 0 && EXTENTS.y <= 0 && EXTENTS.x + EXTENTS.w >= SIZE.x && EXTENTS.y + EXTENTS.h >= SIZE.y) {
++            CRegion uncovered = CBox{{}, SIZE};
++            uncovered.subtract(solitaryResource->m_current.opaque);
++            if (uncovered.empty())
++                return true;
++        }
++    }
++
++    return false;
+ }
+ 
+ Render::SWindowRenderPresentation CWindowPresentation::renderPresentation() const {
+diff --git a/src/output/Monitor.cpp b/src/output/Monitor.cpp
+index 7b5410b..629ed2b 100644
+--- a/src/output/Monitor.cpp
++++ b/src/output/Monitor.cpp
+@@ -2049,7 +2049,7 @@ bool CMonitor::attemptDirectScanout() {
+         PROTO::presentation->tagQueued(m_self.lock(), 0, m_tearingState.activelyTearing, m_vrrActive);
+ 
+         if (m_scanoutNeedsCursorUpdate) {
+-            if (!m_state.test()) {
++            if (!m_output->test()) {
+                 LOG(Log::TRACE, "attemptDirectScanout: failed basic test on cursor update");
+                 return false;
+             }
+@@ -2075,18 +2075,36 @@ bool CMonitor::attemptDirectScanout() {
+     LOG(Log::TRACE, "attemptDirectScanout: surface {:x} passed, will attempt, buffer {} fmt: {} -> {} (mod {})", rc<uintptr_t>(PSURFACE.get()),
+         rc<uintptr_t>(PSURFACE->m_current.buffer.m_buffer.get()), m_drmFormat, params.format, params.modifier);
+ 
+-    // FIXME: make sure the buffer actually follows the available scanout dmabuf formats
+-    // and comes from the appropriate device. This may implode on multi-gpu!!
++    const auto renderFormats = m_output->getRenderFormats();
++    if (!renderFormats.empty()) {
++        const bool formatSupported = std::ranges::any_of(renderFormats, [&params](const auto& rf) {
++            if (rf.drmFormat != params.format)
++                return false;
++            if (params.modifier == DRM_FORMAT_MOD_INVALID)
++                return true;
++            return std::ranges::any_of(rf.modifiers, [mod = params.modifier](uint64_t m) { return m == mod || m == DRM_FORMAT_MOD_INVALID; });
++        });
++        if (!formatSupported) {
++            LOG(Log::TRACE, "attemptDirectScanout: buffer fmt {:x} mod {:x} unsupported by output", params.format, params.modifier);
++            return false;
++        }
++    }
+ 
+     // entering into scanout, so save monitor format
+     if (m_lastScanout.expired())
+         m_prevDrmFormat = m_drmFormat;
+ 
++    const auto  prevStateSnapshot        = m_output->state->snapshot();
++    const auto  prevCommitted            = prevStateSnapshot.state().committed;
++    const bool  formatWasCommitted       = (prevCommitted & Aquamarine::COutputState::AQ_OUTPUT_STATE_FORMAT) != 0;
++    const bool  bufferWasCommitted       = (prevCommitted & Aquamarine::COutputState::AQ_OUTPUT_STATE_BUFFER) != 0;
++    const bool  presModeWasCommitted     = (prevCommitted & Aquamarine::COutputState::AQ_OUTPUT_STATE_PRESENTATION_MODE) != 0;
+     const auto  previousFormat           = m_drmFormat;
+     const auto  previousBuffer           = m_output->state->state().buffer;
+     const auto  previousPresentationMode = m_output->state->state().presentationMode;
+     bool        scanoutCommitted         = false;
+-    CScopeGuard rollbackState            = {[this, previousFormat, previousBuffer, previousPresentationMode, &scanoutCommitted]() {
++    CScopeGuard rollbackState            = {[this, &prevStateSnapshot, formatWasCommitted, bufferWasCommitted, presModeWasCommitted, previousFormat, previousBuffer,
++                                  previousPresentationMode, &scanoutCommitted]() {
+         if (scanoutCommitted)
+             return;
+ 
+@@ -2095,6 +2113,14 @@ bool CMonitor::attemptDirectScanout() {
+         m_output->state->setBuffer(previousBuffer);
+         m_output->state->setPresentationMode(previousPresentationMode);
+         m_output->state->resetExplicitFences();
++        m_output->state->consume(m_output->state->snapshot());
++        m_output->state->rearm(prevStateSnapshot);
++        if (formatWasCommitted)
++            m_output->state->setFormat(previousFormat);
++        if (bufferWasCommitted)
++            m_output->state->setBuffer(previousBuffer);
++        if (presModeWasCommitted)
++            m_output->state->setPresentationMode(previousPresentationMode);
+     }};
+ 
+     const bool  NEEDS_TEST = !m_lastScanout || m_drmFormat != params.format; // do not retest while it's active
+@@ -2108,7 +2134,7 @@ bool CMonitor::attemptDirectScanout() {
+     m_output->state->setPresentationMode(m_tearingState.activelyTearing ? Aquamarine::eOutputPresentationMode::AQ_OUTPUT_PRESENTATION_IMMEDIATE :
+                                                                           Aquamarine::eOutputPresentationMode::AQ_OUTPUT_PRESENTATION_VSYNC);
+ 
+-    if (NEEDS_TEST && !m_state.test()) {
++    if (NEEDS_TEST && !m_output->test()) {
+         LOG(Log::TRACE, "attemptDirectScanout: failed basic test");
+         return false;
+     }
+diff --git a/src/output/OutputCommitCoordinator.cpp b/src/output/OutputCommitCoordinator.cpp
+index 1338270..9102e3c 100644
+--- a/src/output/OutputCommitCoordinator.cpp
++++ b/src/output/OutputCommitCoordinator.cpp
+@@ -230,7 +230,8 @@ void COutputCommitCoordinator::failed(SFrame&& frame, bool rollbackSwapchain) {
+     if (frame.kind == FRAME_DIRECT_SCANOUT) {
+         if (frame.previousFormat) {
+             m_monitor->m_drmFormat = *frame.previousFormat;
+-            m_monitor->m_output->state->setFormat(*frame.previousFormat);
++            if (m_monitor->m_output->state->state().drmFormat != *frame.previousFormat)
++                m_monitor->m_output->state->setFormat(*frame.previousFormat);
+         }
+         m_monitor->m_output->state->setBuffer(nullptr);
+         m_monitor->m_lastScanout.reset();
+diff --git a/src/render/Renderer.cpp b/src/render/Renderer.cpp
+index 7dcf0b2..27e3def 100644
+--- a/src/render/Renderer.cpp
++++ b/src/render/Renderer.cpp
+@@ -2684,14 +2684,20 @@ void IHyprRenderer::handleFullscreenSettings(PHLMONITOR pMonitor) {
+     if (*PCT)
+         pMonitor->m_output->state->setContentType(NContentType::toDRM(FULLSCREEN_WINDOW ? FULLSCREEN_WINDOW->getContentType() : CONTENT_TYPE_NONE));
+ 
+-    if (FULLSCREEN_WINDOW != pMonitor->m_previousFSWindow || (!FULLSCREEN_WINDOW && pMonitor->m_noShaderCTM) || pMonitor->m_ctmUpdated) {
++    static std::unordered_map<const void*, bool> s_prevDSActive;
++    const bool DS_ACTIVE = !pMonitor->m_lastScanout.expired();
++    const auto prevIt    = s_prevDSActive.find(pMonitor.get());
++    const bool PREV_DS   = prevIt != s_prevDSActive.end() && prevIt->second;
++
++    if (FULLSCREEN_WINDOW != pMonitor->m_previousFSWindow || DS_ACTIVE != PREV_DS || (!FULLSCREEN_WINDOW && pMonitor->m_noShaderCTM) ||
++        pMonitor->m_ctmUpdated) {
+         const bool INTEROP  = (*PNSINTEROP == 1 || (*PNSINTEROP == 2 && FULLSCREEN_WINDOW && FULLSCREEN_WINDOW->getContentType() == CONTENT_TYPE_NONE));
+         bool       resetCTM = !FULLSCREEN_WINDOW;
+         if (FULLSCREEN_WINDOW) {
+             if (*PNONSHADER == CM_NS_IGNORE)
+                 resetCTM = true;
+-            else if (const auto FS_DESC = pMonitor->getFSImageDescription(); pMonitor->needsCM() && pMonitor->canNoShaderCM(!pMonitor->m_lastScanout.expired()) &&
+-                     FS_DESC.has_value() && (*PNONSHADER != CM_NS_ONDEMAND || !pMonitor->m_lastScanout.expired())) {
++            else if (const auto FS_DESC = pMonitor->getFSImageDescription(); pMonitor->needsCM() && pMonitor->canNoShaderCM(DS_ACTIVE) &&
++                     FS_DESC.has_value() && (*PNONSHADER != CM_NS_ONDEMAND || DS_ACTIVE)) {
+                 LOG(Log::INFO, "[CM] Updating fullscreen CTM");
+                 pMonitor->m_noShaderCTM = true;
+                 pMonitor->m_ctmUpdated  = false;
+@@ -2745,6 +2751,10 @@ void IHyprRenderer::handleFullscreenSettings(PHLMONITOR pMonitor) {
+     }
+ 
+     pMonitor->m_previousFSWindow = FULLSCREEN_WINDOW;
++    if (FULLSCREEN_WINDOW && DS_ACTIVE)
++        s_prevDSActive[pMonitor.get()] = true;
++    else
++        s_prevDSActive.erase(pMonitor.get());
+ }
+ 
+ bool IHyprRenderer::commitPendingAndDoExplicitSync(PHLMONITOR pMonitor, std::optional<Monitor::CDamageRing::CTransaction> damage, const CRegion& renderedDamage) {
+diff --git a/src/xwayland/XWM.cpp b/src/xwayland/XWM.cpp
+index 9f081e5..4ba44f7 100644
+--- a/src/xwayland/XWM.cpp
++++ b/src/xwayland/XWM.cpp
+@@ -250,11 +250,19 @@ void CXWM::readProp(SP<CXWaylandSurface> XSURF, uint32_t atom, xcb_get_property_
+     };
+ 
+     auto handleWMState = [&]() {
+-        auto* atoms = rc<const xcb_atom_t*>(value);
++        auto* atoms      = rc<const xcb_atom_t*>(value);
++        bool  fullscreen = false;
+         for (uint32_t i = 0; i < reply->value_len; i++) {
+             if (atoms[i] == HYPRATOMS["_NET_WM_STATE_MODAL"])
+                 XSURF->m_modal = true;
++            else if (atoms[i] == HYPRATOMS["_NET_WM_STATE_FULLSCREEN"])
++                fullscreen = true;
+         }
++
++        // EWMH: a client sets _NET_WM_STATE itself while the window is withdrawn (Wine does this for fullscreen
++        // games). Take it as the initial state so the window maps fullscreen. Once mapped, the WM owns the property.
++        if (!XSURF->m_mapped)
++            XSURF->m_fullscreen = fullscreen;
+     };
+ 
+     auto handleWMHints = [&]() {
+@@ -461,8 +469,12 @@ void CXWM::handleClientMessage(xcb_client_message_event_t* e) {
+                     return false;
+                 };
+ 
+-                if (prop == HYPRATOMS["_NET_WM_STATE_FULLSCREEN"])
++                if (prop == HYPRATOMS["_NET_WM_STATE_FULLSCREEN"]) {
+                     XSURF->m_state.requestsFullscreen = updateState(action, XSURF->m_fullscreen);
++                    // No window exists yet to act on the request: keep it as the initial state for map.
++                    if (!XSURF->m_mapped)
++                        XSURF->m_fullscreen = *XSURF->m_state.requestsFullscreen;
++                }
+                 if (prop == HYPRATOMS["_NET_WM_STATE_HIDDEN"])
+                     XSURF->m_state.requestsMinimize = updateState(action, XSURF->m_minimized);
+                 if (prop == HYPRATOMS["_NET_WM_STATE_MAXIMIZED_VERT"] || prop == HYPRATOMS["_NET_WM_STATE_MAXIMIZED_HORZ"])
