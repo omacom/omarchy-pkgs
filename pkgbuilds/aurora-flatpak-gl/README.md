@@ -18,8 +18,12 @@ Vulkan (Borealis/Honeykrisp) acceleration on Apple Silicon running
   environment overrides (`__EGL_VENDOR_LIBRARY_FILENAMES` and
   `LIBGL_DRIVERS_PATH`) while preserving any administrator-customized or
   symlinked override file, then restarts unmasked active users'
-  `aurora-flatpak-gl-user.service` units so installs, upgrades, and re-enables
-  take effect immediately in existing login sessions.
+  `aurora-flatpak-gl-user.service` units so mirrored per-user overrides update
+  immediately in existing sessions. On a first install, users must log out and
+  back in (or reboot) before desktop-launched apps inherit
+  `FLATPAK_GL_DRIVERS=aurora:default:host` and mount `GL.aurora`; upgrades and
+  re-enables in a session that already has `FLATPAK_GL_DRIVERS` take effect
+  without logging out.
 - `VK_DRIVER_FILES` is intentionally not set globally so runtime branches
   without `GL.aurora` (such as `25.08`) keep their own Vulkan ICDs. On `26.08`,
   `GL.aurora`'s priority-10 `aurora_icd.aarch64.json` and non-ICD
@@ -55,18 +59,29 @@ Vulkan (Borealis/Honeykrisp) acceleration on Apple Silicon running
   keep working until `flatpak uninstall --unused` reclaims it.
 - **Manual cleanup after an unclean logout and package removal:** if a user
   session ended uncleanly and `aurora-flatpak-gl` was removed before that user
-  logged back in, clear their mirrored user overrides with:
+  logged back in, remove Aurora's mirrored override lines (avoiding
+  `flatpak override --unset-env`, which writes `[Context] unset-environment=`
+  and would opt out of future reinstalls) with:
   ```bash
-  flatpak override --user --unset-env=LIBGL_DRIVERS_PATH --unset-env=__EGL_VENDOR_LIBRARY_FILENAMES
+  sed -i -E '\#^(LIBGL_DRIVERS_PATH|__EGL_VENDOR_LIBRARY_FILENAMES)=/usr/lib/aarch64-linux-gnu/GL/#d' \
+    "${FLATPAK_USER_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/flatpak}/overrides/global"
   rm -f "${FLATPAK_USER_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/flatpak}/.aurora-gl-defaults"
   ```
 
 ## Build-environment note
 
 `build()` runs `flatpak-builder`, which invokes `bwrap` (bubblewrap) to create
-unprivileged user/mount namespaces. A default unprivileged Docker container
-(`bin/build`'s standard `docker run --rm`) blocks `unshare(CLONE_NEWUSER)`
-(`bwrap: Creating new namespace failed: Operation not permitted`), so building
-this recipe requires either a native `aarch64` host or a builder container with
-user-namespace creation permitted (`--security-opt seccomp=unconfined
---security-opt apparmor=unconfined` or `--privileged`).
+nested user, mount, and PID namespaces. `bin/build --package aurora-flatpak-gl`
+handles this through the `master`-owned `package_needs_userns` allowlist in
+`helpers/package-metadata.sh`, scoping the relaxed confinement to this
+package's build container only:
+
+- On AppArmor hosts (including Ubuntu 24.04 CI runners), `bin/build` loads the
+  `omarchy-builder-userns` profile from `helpers/apparmor-userns`.
+- Rootless Podman and user-namespace-remapped or rootless Docker work directly.
+- Rootful Docker without AppArmor or user-namespace remapping is refused by
+  default unless `OMARCHY_ALLOW_UNCONFINED_USERNS=1` is set for a trusted local
+  build.
+
+See [Scoped user namespaces](../../docs/builds.md#scoped-user-namespaces-flatpak-builder--bwrap)
+for full details.

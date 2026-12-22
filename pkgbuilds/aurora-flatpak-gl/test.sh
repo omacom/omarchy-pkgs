@@ -557,4 +557,31 @@ run_gl disable --remove
 [ ! -f "$tmp_gl/state/installed/26.08" ] || fail "3f: disable --remove left retired branch 26.08"
 [ ! -f "$tmp_gl/state/installed/27.08" ] || fail "3f: disable --remove left active branch 27.08"
 
+# 3g. Manual cleanup docs/install hints must not suggest --unset-env (which records
+#     an explicit opt-out in [Context] unset-environment=), and the documented sed
+#     command must drop only Aurora's lines while preserving custom overrides.
+! grep -q -- '--unset-env' "$PKG_DIR/aurora-flatpak-gl.install" || fail "3g: .install suggests --unset-env"
+! grep -qE '^[[:space:]]*(sudo[[:space:]]+)?flatpak[[:space:]]+override.*--unset-env' "$PKG_DIR/README.md" || fail "3g: README.md suggests flatpak override --unset-env"
+cat > "$tmp_gl/manual-cleanup-fixture" <<'EOF'
+[Context]
+filesystems=home;
+[Environment]
+LIBGL_DRIVERS_PATH=/usr/lib/aarch64-linux-gnu/GL/aurora/lib/dri:/usr/lib/aarch64-linux-gnu/GL/lib/dri
+__EGL_VENDOR_LIBRARY_FILENAMES=/usr/lib/aarch64-linux-gnu/GL/glvnd/egl_vendor.d/50_mesa.json
+CUSTOM_KEY=keep
+EOF
+sed -i -E '\#^(LIBGL_DRIVERS_PATH|__EGL_VENDOR_LIBRARY_FILENAMES)=/usr/lib/aarch64-linux-gnu/GL/#d' \
+  "$tmp_gl/manual-cleanup-fixture"
+! grep -q '^LIBGL_DRIVERS_PATH=' "$tmp_gl/manual-cleanup-fixture" || fail "3g: sed left LIBGL_DRIVERS_PATH"
+! grep -q '^__EGL_VENDOR_LIBRARY_FILENAMES=' "$tmp_gl/manual-cleanup-fixture" || fail "3g: sed left __EGL_VENDOR_LIBRARY_FILENAMES"
+grep -qxF 'filesystems=home;' "$tmp_gl/manual-cleanup-fixture" || fail "3g: sed dropped unrelated [Context] line"
+grep -qxF 'CUSTOM_KEY=keep' "$tmp_gl/manual-cleanup-fixture" || fail "3g: sed dropped custom env var"
+cat > "$tmp_gl/manual-cleanup-custom" <<'EOF'
+[Environment]
+LIBGL_DRIVERS_PATH=/custom/dri
+EOF
+sed -i -E '\#^(LIBGL_DRIVERS_PATH|__EGL_VENDOR_LIBRARY_FILENAMES)=/usr/lib/aarch64-linux-gnu/GL/#d' \
+  "$tmp_gl/manual-cleanup-custom"
+grep -qxF 'LIBGL_DRIVERS_PATH=/custom/dri' "$tmp_gl/manual-cleanup-custom" || fail "3g: sed dropped custom LIBGL_DRIVERS_PATH"
+
 echo "PASS: aurora-flatpak-gl shell lifecycle tests"
