@@ -64,16 +64,25 @@ def bump_pkgrel(pkgrel: str) -> str | None:
         return f"{head}.{int(tail) + 1}"
     return str(int(pkgrel) + 1)
 
+def pkgrel_above_official(current_pkgrel: str, official_pkgrel: str) -> str | None:
+    """Return a pkgrel strictly greater than official_pkgrel, preserving fractional vs integer style."""
+    if not PKGREL_RE.fullmatch(current_pkgrel) or not PKGREL_RE.fullmatch(official_pkgrel):
+        return None
+    if "." in current_pkgrel:
+        return bump_pkgrel(official_pkgrel) if "." in official_pkgrel else f"{official_pkgrel}.1"
+    return str(int(official_pkgrel.split(".", 1)[0]) + 1)
+
 @dataclasses.dataclass(frozen=True)
 class RecipeFields:
-    epoch: str; pkgver: str; pkgrel: str; arches: tuple[str, ...]
+    epoch: str; pkgver: str; pkgrel: str; arches: tuple[str, ...]; pkgnames: tuple[str, ...] = ()
 
 _READ_FIELDS_BASH = r"""
-unset arch epoch pkgver pkgrel
+unset arch epoch pkgver pkgrel pkgname
 source ./PKGBUILD >/dev/null 2>&1; rc=$?
 if ! declare -p arch >/dev/null 2>&1; then (( rc != 0 )) && printf '__UNSET__\0'; exit 1; fi
-printf '%s\0%s\0%s\0' "${epoch:-}" "${pkgver:-}" "${pkgrel:-}"
+printf '%s\0%s\0%s\0%s\0' "${epoch:-}" "${pkgver:-}" "${pkgrel:-}" "${#arch[@]}"
 for a in "${arch[@]}"; do printf '%s\0' "$a"; done
+for p in "${pkgname[@]}"; do printf '%s\0' "$p"; done
 exit "$rc"
 """
 def read_pkgbuild_fields(pkgdir: Path, arch: str = "x86_64") -> RecipeFields | None:
@@ -82,10 +91,17 @@ def read_pkgbuild_fields(pkgdir: Path, arch: str = "x86_64") -> RecipeFields | N
     if proc is not None and proc.stdout == "__UNSET__\0":
         return None
     parts = proc.stdout.split("\0") if proc is not None else []
-    arches = tuple(a for a in parts[3:-1] if a) if len(parts) >= 4 else ()
-    if proc is None or not arches or (proc.returncode != 0 and (arch in arches or "any" in arches)):
+    if proc is None or len(parts) < 5:
         raise SyncError(f"Could not evaluate {pkgdir.name}/PKGBUILD for {arch}")
-    return RecipeFields(parts[0], parts[1], parts[2], arches)
+    try:
+        arch_count = int(parts[3])
+    except ValueError as exc:
+        raise SyncError(f"Could not evaluate {pkgdir.name}/PKGBUILD for {arch}") from exc
+    arches = tuple(a for a in parts[4 : 4 + arch_count] if a)
+    pkgnames = tuple(p for p in parts[4 + arch_count : -1] if p)
+    if not arches or (proc.returncode != 0 and (arch in arches or "any" in arches)):
+        raise SyncError(f"Could not evaluate {pkgdir.name}/PKGBUILD for {arch}")
+    return RecipeFields(parts[0], parts[1], parts[2], arches, pkgnames)
 def package_supports_arch(pkgdir: Path, target: str) -> bool:
     if (fields := read_pkgbuild_fields(pkgdir, target)) is not None:
         return target in fields.arches or "any" in fields.arches
@@ -135,6 +151,7 @@ class RepoCache:
         self.alarm_base_url = os.environ.get("OMARCHY_ALARM_BASE_URL") or "https://arm-mirror.omarchy.org/aarch64"
         self._native: dict[str, str | None] = {}
         self._alarm: dict[str, dict[str, str]] = {}
+        self._alarm_names: dict[str, dict[str, str]] = {}
         self._published_loaded = False
         self.published_versions: dict[tuple[str, str], str] = {}
         self.edge_versions: dict[tuple[str, str], str] = {}
@@ -163,26 +180,30 @@ class RepoCache:
                             break
             self._native[package] = version
         return self._native[package]
-    def alarm_version(self, package: str) -> str | None:
+    def alarm_version(self, package: str, *, include_base: bool = True) -> str | None:
         for repo in ALARM_REPOS:
             if repo not in self._alarm:
                 fetched, entries = self._fetch_db(f"{self.alarm_base_url}/{repo}/{repo}.db", self.temp_dir / f"alarm-{repo}.db")
                 if not fetched or entries is None:
                     raise SyncError(f"{'Could not read the' if not fetched else 'Unreadable'} aarch64 {repo} repository database")
                 index: dict[str, str] = {}
+                names_only: dict[str, str] = {}
                 for name, base, ver in entries:
                     index.setdefault(name, ver)
+                    names_only.setdefault(name, ver)
                     if base and base != name:
                         index.setdefault(base, ver)
                 self._alarm[repo] = index
-            if version := self._alarm[repo].get(package):
+                self._alarm_names[repo] = names_only
+            table = self._alarm[repo] if include_base else self._alarm_names[repo]
+            if version := table.get(package):
                 return version
         return None
-    def repo_version(self, arch: str, package: str) -> str | None:
+    def repo_version(self, arch: str, package: str, *, include_base: bool = True) -> str | None:
         if arch == "x86_64":
             return self.native_version(package)
         if arch == "aarch64":
-            return self.alarm_version(package)
+            return self.alarm_version(package, include_base=include_base)
         raise SyncError(f"Unsupported architecture: {arch}")
     def load_published(self) -> None:
         if self._published_loaded:
@@ -469,6 +490,7 @@ def _write_staged(target: Path, content: bytes, mode: int) -> Path:
 def apply_package_update(
     package_dir: Path, next_pkgrel: str, current: dict[str, dict[str, str]], supported_arches: list[str],
     metadata: dict, suffix: int | None, expected_versions: dict[str, tuple[str, str]] | None = None,
+    offset_delta: int = 0,
 ) -> None:
     pkgbuild_path = package_dir / "PKGBUILD"
     metadata_path = package_dir / ".omarchy" / "package.json"
@@ -482,7 +504,13 @@ def apply_package_update(
         pkgrel_meta = updated.get("pkgrel")
         if pkgrel_meta is not None and not isinstance(pkgrel_meta, dict):
             raise SyncError("pkgrel metadata must be a JSON object")
-        updated["pkgrel"] = {**(pkgrel_meta or {}), "suffix": suffix}
+        merged_pkgrel = {**(pkgrel_meta or {}), "suffix": suffix}
+        if offset_delta:
+            old_offset = merged_pkgrel.get("offset", 0)
+            if not isinstance(old_offset, int) or isinstance(old_offset, bool):
+                raise SyncError("pkgrel.offset metadata must be an integer")
+            merged_pkgrel["offset"] = old_offset + offset_delta
+        updated["pkgrel"] = merged_pkgrel
     by_arch = normalize_recorded(updated.get("rebuilt_against"))
     for arch, triggers in current.items():
         by_arch[arch] = {**by_arch.get(arch, {}), **triggers}
@@ -651,11 +679,52 @@ def _sync_package(
 
         if not in_pr:
             repo.load_published()
-        expected_versions: dict[str, tuple[str, str]] = {}
+        arch_fields: dict[str, RecipeFields] = {}
         for arch in current:
             af = read_pkgbuild_fields(package_dir, arch)
             if af is None or not af.pkgver or not af.pkgrel:
                 raise SyncError(f"  Could not read {arch} pkgver/pkgrel for {package}; leaving it alone")
+            arch_fields[arch] = af
+
+        offset_delta = 0
+        # Keep shadowed packages ahead of official Arch / Arch Linux ARM builds:
+        # if official repos bumped pkgrel at the same epoch:pkgver (e.g. a matching
+        # soname rebuild), lift next_pkgrel above it; if official repos moved to a
+        # newer epoch:pkgver, fail loudly instead of opening a PR doomed to fail
+        # check-shadowed.
+        if not in_pr:
+            initial_base = int(next_pkgrel.split(".", 1)[0])
+            for arch, af in arch_fields.items():
+                old_v = format_carried_version(af)
+                assert old_v
+                our_base = version_without_pkgrel(old_v)
+                for name in af.pkgnames or (package,):
+                    official_v = repo.repo_version(arch, name, include_base=False)
+                    if not official_v or "-" not in official_v:
+                        continue
+                    off_base = version_without_pkgrel(official_v)
+                    base_cmp = vercmp(off_base, our_base)
+                    if base_cmp > 0:
+                        raise SyncError(
+                            f"  {arch}/{name} is behind official {official_v} (ours {old_v}); "
+                            f"update pkgver instead of bumping pkgrel"
+                        )
+                    if base_cmp == 0:
+                        cand_v = format_carried_version(RecipeFields(af.epoch, af.pkgver, next_pkgrel, af.arches))
+                        assert cand_v
+                        if vercmp(official_v, cand_v) >= 0:
+                            lifted = pkgrel_above_official(next_pkgrel, official_v.rsplit("-", 1)[1])
+                            if not lifted:
+                                raise SyncError(
+                                    f"  Cannot lift pkgrel={af.pkgrel} above official {arch}/{name} {official_v}; bump it by hand"
+                                )
+                            next_pkgrel = lifted
+                            if suffix is not None and "." in next_pkgrel:
+                                suffix = int(next_pkgrel.rsplit(".", 1)[1])
+                                offset_delta = int(next_pkgrel.split(".", 1)[0]) - initial_base
+
+        expected_versions: dict[str, tuple[str, str]] = {}
+        for arch, af in arch_fields.items():
             old_v = format_carried_version(af)
             new_v = format_carried_version(RecipeFields(af.epoch, af.pkgver, next_pkgrel, af.arches))
             assert old_v and new_v
@@ -667,7 +736,7 @@ def _sync_package(
                     raise SyncError(f"  {new_v} would not be an upgrade over the published {arch} {floor}; leaving {package} alone")
             expected_versions[arch] = (af.epoch, af.pkgver)
 
-        apply_package_update(package_dir, next_pkgrel, current, supported_arches, metadata or {}, suffix, expected_versions)
+        apply_package_update(package_dir, next_pkgrel, current, supported_arches, metadata or {}, suffix, expected_versions, offset_delta=offset_delta)
         print_success(f"  {', '.join(moved)}; pkgrel {fields.pkgrel} -> {next_pkgrel}")
         stats.updated += 1
     finally:
