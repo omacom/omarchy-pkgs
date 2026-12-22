@@ -2257,6 +2257,42 @@ fi
     writeFileSync(join(work, 'pkgbuilds/demo/PKGBUILD'), 'pkgname=demo\npkgver=2.0\npkgrel=1\n_build=1\ndepends=(gtk4-layer-shell)\n');
     assert.deepEqual(run('auto/sync-upstream-demo', { STUB_PR: '42', STUB_MERGEABLE: 'MERGEABLE', STUB_COMMITS: '1', STUB_AUTHOR: 'omarchy-pkgs-sync' }),
       { push: 'true', pr: '42', reason: 'updated' });
+
+    // 9. auto/sync-rebuilds-* retries simulate-only failures after SIMULATE_RETRY_AFTER_SECONDS (30m)
+    //    so PRs that raced ahead of sibling soname rebuilds do not wait 7 days, while real build
+    //    failures, non-rebuild lanes, and still-running workflows stay unchanged.
+    writeFileSync(join(work, 'pkgbuilds/demo/PKGBUILD'), 'pkgname=demo\npkgver=2.0\npkgrel=1\n_build=1\n');
+    git(work, ['push', '-q', 'origin', `${botOid}:refs/heads/auto/sync-rebuilds-demo`]);
+    const fortyMinAgo = new Date(Date.now() - 40 * 60 * 1000).toISOString();
+    const fiveMinAgo = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+    const simRun = (branch, committedDate, rollup) => run(branch, {
+      STUB_PR: '42',
+      STUB_VIEW: JSON.stringify({
+        mergeable: 'MERGEABLE',
+        commits: [{ oid: botOid, authors: [{ login: 'omarchy-pkgs-sync' }], committedDate }],
+        statusCheckRollup: rollup,
+      }),
+    });
+    const simOnlyRollup = [
+      { name: 'build (demo, aarch64, edge, aarch64)', status: 'COMPLETED', conclusion: 'SUCCESS', workflowName: 'Build changed packages' },
+      { name: 'simulate', status: 'COMPLETED', conclusion: 'FAILURE', workflowName: 'Build changed packages' },
+      { name: 'result', status: 'COMPLETED', conclusion: 'FAILURE', workflowName: 'Build changed packages' },
+    ];
+    assert.deepEqual(simRun('auto/sync-rebuilds-demo', fortyMinAgo, simOnlyRollup),
+      { push: 'true', pr: '42', reason: 'simulate-retry' });
+    assert.deepEqual(simRun('auto/sync-rebuilds-demo', fiveMinAgo, simOnlyRollup),
+      { push: 'false', pr: '42', reason: 'unchanged' });
+    assert.deepEqual(simRun('auto/sync-upstream-demo', fortyMinAgo, simOnlyRollup),
+      { push: 'false', pr: '42', reason: 'unchanged' });
+    assert.deepEqual(simRun('auto/sync-rebuilds-demo', fortyMinAgo, [
+      { name: 'build (demo, aarch64, edge, aarch64)', status: 'COMPLETED', conclusion: 'FAILURE', workflowName: 'Build changed packages' },
+      { name: 'simulate', status: 'COMPLETED', conclusion: 'FAILURE', workflowName: 'Build changed packages' },
+      { name: 'result', status: 'COMPLETED', conclusion: 'FAILURE', workflowName: 'Build changed packages' },
+    ]), { push: 'false', pr: '42', reason: 'unchanged' });
+    assert.deepEqual(simRun('auto/sync-rebuilds-demo', fortyMinAgo, [
+      ...simOnlyRollup,
+      { name: 'self-tests', status: 'IN_PROGRESS', conclusion: '', workflowName: 'Tests' },
+    ]), { push: 'false', pr: '42', reason: 'unchanged' });
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

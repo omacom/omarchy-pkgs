@@ -47,7 +47,10 @@ its `revision_variable`. With unchanged pkgver, only an increasing revision can
 advance that variable, and the downstream pkgrel increments instead of resetting.
 Cursor CLI uses `sequence` to preserve its date/counter/hash version convention
 when the vendor publishes a second hash on the same day. A new pkgver resets
-pkgrel to 1, but the complete epoch:pkgver-pkgrel must still increase.
+pkgrel to 1 (except for shadowed packages in `release/shadowed-packages.txt`,
+whose pkgrel is lifted strictly above any official Arch / Arch Linux ARM build
+at the same `epoch:pkgver`, failing closed if official repos already carry a
+newer `epoch:pkgver`), and the complete epoch:pkgver-pkgrel must still increase.
 
 GitHub releases always exclude drafts, exclude prereleases unless
 `allow_prerelease` is true, and paginate up to five pages of 100 entries only
@@ -438,7 +441,13 @@ An empty object (`{}`) reports no update, which is how a hook waits out a releas
 that has landed for one architecture but not yet the other.
 
 When the reported version is newer than the checked-in one, `bin/sync-upstream`
-rewrites `pkgver` and those checksum arrays and resets `pkgrel` to 1. A hook may
+rewrites `pkgver` and those checksum arrays and resets `pkgrel` to 1 — except
+for shadowed packages listed in `release/shadowed-packages.txt`, where
+`bin/sync-upstream` checks official Arch (`core`/`extra`/`multilib`) and Arch
+Linux ARM (`core`/`extra`/`alarm`/`aur`) databases, lifts `pkgrel` strictly
+above any official build at the same `epoch:pkgver`, and fails closed if
+official repos already carry a strictly newer `epoch:pkgver` (including recipes
+rewritten directly by self-writing hooks such as `nvidia-utils`). A hook may
 also report an explicit `"pkgrel"` for a same-`pkgver` rebuild (such as
 `notion-desktop` advancing off a pruned OSTree commit) when `vercmp` confirms
 `pkgver-pkgrel` increases. An equal or older release leaves the package alone,

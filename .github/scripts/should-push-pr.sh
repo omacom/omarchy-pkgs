@@ -24,12 +24,16 @@
 # - checks never started or ended in a transient status (TIMED_OUT, CANCELLED,
 #   STARTUP_FAILURE); or
 # - the PR head commit is older than RETRY_AFTER_SECONDS (default 7 days), so
-#   toolchain or shared-infra fixes on master still get re-tested periodically.
+#   toolchain or shared-infra fixes on master still get re-tested periodically;
+# - for auto/sync-rebuilds-* PRs, only simulate failed (every build job passed)
+#   and the PR head commit is older than SIMULATE_RETRY_AFTER_SECONDS (default
+#   30 minutes), so a rebuild that raced ahead of sibling soname rebuilds
+#   retries once they publish instead of waiting a week.
 #
 # Prints key=value lines suitable for $GITHUB_OUTPUT:
 #   push=true|false
 #   pr=<number or empty>
-#   reason=new|landed|updated|building|conflict|transient-check|stale-retry|unchanged|human-commit
+#   reason=new|landed|updated|building|conflict|transient-check|simulate-retry|stale-retry|unchanged|human-commit
 set -euo pipefail
 
 branch=${1:?branch required}
@@ -39,6 +43,7 @@ repo=${GITHUB_REPOSITORY:?GITHUB_REPOSITORY required}
 base=${DEFAULT_BRANCH:-master}
 bot_login=${SYNC_BOT_LOGIN:-omarchy-pkgs-sync}
 retry_after=${RETRY_AFTER_SECONDS:-604800}
+simulate_retry_after=${SIMULATE_RETRY_AFTER_SECONDS:-1800}
 
 emit() {
   printf "push=%s\npr=%s\nreason=%s\n" "$1" "$2" "$3"
@@ -97,7 +102,13 @@ IFS='|' read -r mergeable commit_count first_oid tip_oid tip_author tip_date che
         (.statusCheckRollup // []) as $r |
         if ($r | length) == 0 then "NONE"
         elif any($r[]; (.conclusion // "") | IN("TIMED_OUT", "CANCELLED", "STARTUP_FAILURE", "STALE")) then "TRANSIENT"
-        elif any($r[]; .conclusion == "FAILURE") then "SETTLED"
+        elif any($r[]; .conclusion == "FAILURE") then
+          if (any($r[]; .name == "simulate" and .conclusion == "FAILURE") and
+              all($r[]; (.conclusion != "FAILURE") or (.name | IN("simulate", "result"))) and
+              (any($r[]; (.workflowName // "") != "" and .status != "COMPLETED") | not))
+          then "SIMULATE_ONLY"
+          else "SETTLED"
+          end
         elif any($r[]; (.workflowName // "") != "" and .status != "COMPLETED") then "RUNNING"
         else "SETTLED"
         end
@@ -153,8 +164,15 @@ if [[ $check_state == NONE || $check_state == TRANSIENT ]]; then
 fi
 
 # Periodic retry so Arch repo or shared-tooling fixes on master re-test old PRs.
+# For rebuild PRs where only simulate failed (all builds passed), retry on a
+# shorter window so a PR that raced ahead of sibling soname rebuilds recovers
+# automatically once those siblings publish.
 if [[ -n $tip_date ]] && tip_epoch=$(date --date="$tip_date" +%s 2>/dev/null); then
   now=$(date +%s)
+  if [[ $branch == auto/sync-rebuilds-* && $check_state == SIMULATE_ONLY ]] && (( now - tip_epoch >= simulate_retry_after )); then
+    emit true "$pr" simulate-retry
+    exit 0
+  fi
   if (( now - tip_epoch >= retry_after )); then
     emit true "$pr" stale-retry
     exit 0
