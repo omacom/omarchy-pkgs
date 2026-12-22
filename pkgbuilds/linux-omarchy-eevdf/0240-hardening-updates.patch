@@ -1,0 +1,846 @@
+diff --git a/.get_maintainer.ignore b/.get_maintainer.ignore
+--- a/.get_maintainer.ignore
++++ b/.get_maintainer.ignore
+@@ -6,6 +6,7 @@ Christoph Hellwig <hch@lst.de>
+ Jeff Kirsher <jeffrey.t.kirsher@intel.com>
+ Johannes Berg <johannes.berg@intel.com>
+ Johannes Berg <johannes@sipsolutions.net>
++Kees Cook <kees@kernel.org>
+ Marc Gonzalez <marc.w.gonzalez@free.fr>
+ Nathan Chancellor <nathan@kernel.org>
+ Ralf Baechle <ralf@linux-mips.org>
+diff --git a/arch/x86/kernel/cpu/common.c b/arch/x86/kernel/cpu/common.c
+--- a/arch/x86/kernel/cpu/common.c
++++ b/arch/x86/kernel/cpu/common.c
+@@ -490,9 +490,6 @@ set_register:
+ 			  bits_changed);
+ 	}
+ }
+-#if IS_MODULE(CONFIG_LKDTM)
+-EXPORT_SYMBOL_GPL(native_write_cr4);
+-#endif
+ 
+ void cr4_update_irqsoff(unsigned long set, unsigned long clear)
+ {
+diff --git a/drivers/scsi/lpfc/lpfc_sli.c b/drivers/scsi/lpfc/lpfc_sli.c
+--- a/drivers/scsi/lpfc/lpfc_sli.c
++++ b/drivers/scsi/lpfc/lpfc_sli.c
+@@ -8108,7 +8108,6 @@ u32 lpfc_rx_monitor_report(struct lpfc_hba *phba,
+ 	spinlock_t *ring_lock = &rx_monitor->lock;
+ 	u32 ring_size = rx_monitor->entries;
+ 	u32 cnt = 0;
+-	char tmp[DBG_LOG_STR_SZ] = {0};
+ 	bool log_to_kmsg = (!buf || !buf_len) ? true : false;
+ 	struct seq_buf s;
+ 
+@@ -8133,27 +8132,37 @@ u32 lpfc_rx_monitor_report(struct lpfc_hba *phba,
+ 
+ 		/* Read out this entry's data. */
+ 		if (!log_to_kmsg) {
++			unsigned int len;
++
++			/* A header that did not fit leaves no room. */
++			if (seq_buf_has_overflowed(&s))
++				break;
++			len = seq_buf_used(&s);
++
++			seq_buf_printf(&s,
++				       "%03d:\t%-16llu%-16llu%-16llu%-16llu%-8llu%-8llu%-8llu%-8u%-8u%-8u%u(%u)\n",
++				       *head_idx,
++				       entry->max_bytes_per_interval,
++				       entry->cmf_bytes,
++				       entry->total_bytes,
++				       entry->rcv_bytes,
++				       entry->avg_io_latency,
++				       entry->avg_io_size,
++				       entry->max_read_cnt,
++				       entry->cmf_busy, entry->io_cnt,
++				       entry->cmf_info,
++				       entry->timer_utilization,
++				       entry->timer_interval);
++
+ 			/*
+ 			 * Drop a record whole if it does not fit, without
+-			 * consuming its ring entry.
++			 * consuming its ring entry: the reader takes the
++			 * string up to its NUL.
+ 			 */
+-			scnprintf(tmp, sizeof(tmp),
+-				  "%03d:\t%-16llu%-16llu%-16llu%-16llu%-8llu%-8llu%-8llu%-8u%-8u%-8u%u(%u)\n",
+-				  *head_idx,
+-				  entry->max_bytes_per_interval,
+-				  entry->cmf_bytes,
+-				  entry->total_bytes,
+-				  entry->rcv_bytes,
+-				  entry->avg_io_latency,
+-				  entry->avg_io_size,
+-				  entry->max_read_cnt,
+-				  entry->cmf_busy, entry->io_cnt,
+-				  entry->cmf_info,
+-				  entry->timer_utilization,
+-				  entry->timer_interval);
+-
+-			if (seq_buf_puts(&s, tmp) < 0)
++			if (seq_buf_has_overflowed(&s)) {
++				buf[len] = '\0';
+ 				break;
++			}
+ 		} else {
+ 			lpfc_printf_log(phba, KERN_INFO, LOG_CGN_MGMT,
+ 					"4410 %02u: MBPI %llu Xmit %llu "
+diff --git a/include/linux/device/devres.h b/include/linux/device/devres.h
+--- a/include/linux/device/devres.h
++++ b/include/linux/device/devres.h
+@@ -62,6 +62,108 @@ static inline void *devm_kcalloc(struct device *dev, size_t n, size_t size, gfp_
+ {
+ 	return devm_kmalloc_array(dev, n, size, flags | __GFP_ZERO);
+ }
++
++/**
++ * __devm_alloc_objs - Device-managed allocation of objects of a given type
++ * @DEVM_ALLOC: which device-managed size-based allocator to use.
++ * @DEV: device to scope the allocation lifetime to.
++ * @GFP: GFP flags for the allocation.
++ * @TYPE: type to allocate space for.
++ * @COUNT: how many @TYPE objects to allocate.
++ *
++ * Device-managed counterpart of __alloc_objs().
++ * @DEVM_ALLOC takes (@DEV, size, gfp).
++ *
++ * Returns: Newly allocated pointer to (first) @TYPE of @COUNT-many allocated
++ * @TYPE objects, or NULL on failure.
++ */
++#define __devm_alloc_objs(DEVM_ALLOC, DEV, GFP, TYPE, COUNT)		\
++({									\
++	const size_t __obj_size = size_mul(sizeof(TYPE), COUNT);	\
++	(TYPE *)DEVM_ALLOC(DEV, __obj_size, GFP);			\
++})
++
++/**
++ * devm_kmalloc_obj - Device-managed allocation of a single typed object
++ * @DEV: Device to scope the allocation lifetime to.
++ * @VAR_OR_TYPE: Variable or type to allocate.
++ * @GFP: Optional GFP flags (defaults to %GFP_KERNEL).
++ *
++ * Device-managed counterpart of kmalloc_obj(): the allocation is sized from
++ * @VAR_OR_TYPE and returned as a pointer to that type, not void *.
++ *
++ * Returns: newly allocated pointer to a @VAR_OR_TYPE on success, or NULL on
++ * failure.
++ */
++#define devm_kmalloc_obj(DEV, VAR_OR_TYPE, ...)				\
++	__devm_alloc_objs(devm_kmalloc, DEV, default_gfp(__VA_ARGS__),	\
++			  typeof(VAR_OR_TYPE), 1)
++
++/**
++ * devm_kmalloc_objs - Device-managed allocation of an array of a typed object
++ * @DEV: Device to scope the allocation lifetime to.
++ * @VAR_OR_TYPE: Variable or type to allocate an array of.
++ * @COUNT: How many elements in the array.
++ * @GFP: Optional GFP flags (defaults to %GFP_KERNEL).
++ *
++ * Returns: newly allocated pointer to an array of @VAR_OR_TYPE on success, or
++ * NULL on failure (including when the total size overflows).
++ */
++#define devm_kmalloc_objs(DEV, VAR_OR_TYPE, COUNT, ...) \
++	__devm_alloc_objs(devm_kmalloc, DEV, default_gfp(__VA_ARGS__), \
++			  typeof(VAR_OR_TYPE), COUNT)
++
++/**
++ * __devm_alloc_flex - Device-managed allocation of a trailing-flex-array object
++ * @DEVM_ALLOC: which device-managed allocator to use.
++ * @DEV: device to scope the allocation lifetime to.
++ * @GFP: GFP flags for the allocation.
++ * @TYPE: type of structure to allocate space for.
++ * @FAM: name of the flexible array member of @TYPE.
++ * @COUNT: how many @FAM elements to allocate space for.
++ *
++ * Device-managed counterpart of __alloc_flex().
++ * @DEVM_ALLOC takes (@DEV, size, gfp).
++ *
++ * Returns: Newly allocated pointer to @TYPE with @COUNT-many trailing @FAM
++ * elements, or NULL on failure.
++ */
++#define __devm_alloc_flex(DEVM_ALLOC, DEV, GFP, TYPE, FAM, COUNT)	\
++({									\
++	const size_t __count = (COUNT);					\
++	const size_t __obj_size = struct_size_t(TYPE, FAM, __count);	\
++	TYPE *__obj_ptr = DEVM_ALLOC(DEV, __obj_size, GFP);		\
++	if (__obj_ptr)							\
++		__set_flex_counter(__obj_ptr->FAM, __count);		\
++	__obj_ptr;							\
++})
++
++/**
++ * devm_kmalloc_flex - Device-managed allocation of a flexible-array structure
++ * @DEV: Device to scope the allocation lifetime to.
++ * @VAR_OR_TYPE: Variable or type to allocate (with its flexible array).
++ * @FAM: The name of the flexible array member of the structure.
++ * @COUNT: How many flexible array member elements to allocate.
++ * @GFP: Optional GFP flags (defaults to %GFP_KERNEL).
++ *
++ * Returns: newly allocated pointer to @VAR_OR_TYPE on success, or NULL on
++ * failure. If @FAM has been annotated with __counted_by(), its counter is set
++ * to @COUNT.
++ */
++#define devm_kmalloc_flex(DEV, VAR_OR_TYPE, FAM, COUNT, ...) \
++	__devm_alloc_flex(devm_kmalloc, DEV, default_gfp(__VA_ARGS__), \
++			  typeof(VAR_OR_TYPE), FAM, COUNT)
++
++/* All devm_kzalloc aliases for devm_kmalloc_(obj|objs|flex). */
++#define devm_kzalloc_obj(DEV, P, ...) \
++	__devm_alloc_objs(devm_kzalloc, DEV, default_gfp(__VA_ARGS__), typeof(P), 1)
++#define devm_kzalloc_objs(DEV, P, COUNT, ...) \
++	__devm_alloc_objs(devm_kzalloc, DEV, default_gfp(__VA_ARGS__), \
++			  typeof(P), COUNT)
++#define devm_kzalloc_flex(DEV, P, FAM, COUNT, ...) \
++	__devm_alloc_flex(devm_kzalloc, DEV, default_gfp(__VA_ARGS__), \
++			  typeof(P), FAM, COUNT)
++
+ static inline __realloc_size(3, 4) void * __must_check
+ devm_krealloc_array(struct device *dev, void *p, size_t new_n, size_t new_size, gfp_t flags)
+ {
+diff --git a/include/linux/gfp.h b/include/linux/gfp.h
+--- a/include/linux/gfp.h
++++ b/include/linux/gfp.h
+@@ -13,10 +13,6 @@
+ struct vm_area_struct;
+ struct mempolicy;
+ 
+-/* Helper macro to avoid gfp flags if they are the default one */
+-#define __default_gfp(a,b,...) b
+-#define default_gfp(...) __default_gfp(,##__VA_ARGS__,GFP_KERNEL)
+-
+ static inline bool gfpflags_allow_blocking(const gfp_t gfp_flags)
+ {
+ 	return !!(gfp_flags & __GFP_DIRECT_RECLAIM);
+diff --git a/include/linux/gfp_types.h b/include/linux/gfp_types.h
+--- a/include/linux/gfp_types.h
++++ b/include/linux/gfp_types.h
+@@ -382,4 +382,8 @@ enum {
+ 			 __GFP_NOMEMALLOC | __GFP_NOWARN) & ~__GFP_RECLAIM)
+ #define GFP_TRANSHUGE	(GFP_TRANSHUGE_LIGHT | __GFP_DIRECT_RECLAIM)
+ 
++/* Helper macro to avoid gfp flags if they are the default one */
++#define __default_gfp(a,b,...) b
++#define default_gfp(...) __default_gfp(,##__VA_ARGS__,GFP_KERNEL)
++
+ #endif /* __LINUX_GFP_TYPES_H */
+diff --git a/include/linux/overflow.h b/include/linux/overflow.h
+--- a/include/linux/overflow.h
++++ b/include/linux/overflow.h
+@@ -418,7 +418,7 @@ static __always_inline size_t __must_check size_sub(size_t minuend, size_t subtr
+ #define flex_array_size(p, member, count)				\
+ 	__builtin_choose_expr(__is_constexpr(count),			\
+ 		(count) * sizeof(*(p)->member) + __must_be_array((p)->member),	\
+-		size_mul(count, sizeof(*(p)->member) + __must_be_array((p)->member)))
++		size_mul(count, sizeof(*(p)->member)) + __must_be_array((p)->member))
+ 
+ /**
+  * struct_size() - Calculate size of structure with trailing flexible array.
+diff --git a/include/linux/seq_buf.h b/include/linux/seq_buf.h
+--- a/include/linux/seq_buf.h
++++ b/include/linux/seq_buf.h
+@@ -5,6 +5,7 @@
+ #include <linux/bug.h>
+ #include <linux/minmax.h>
+ #include <linux/seq_file.h>
++#include <linux/string.h>
+ #include <linux/types.h>
+ 
+ /*
+@@ -30,6 +31,10 @@ struct seq_buf {
+ 		.size = SIZE,				\
+ 	}
+ 
++/**
++ * seq_buf_clear - reset the seq_buf to be read / appended from the beginning
++ * @s: the seq_buf handle
++ */
+ static inline void seq_buf_clear(struct seq_buf *s)
+ {
+ 	s->len = 0;
+@@ -37,6 +42,14 @@ static inline void seq_buf_clear(struct seq_buf *s)
+ 		s->buffer[0] = '\0';
+ }
+ 
++/**
++ * seq_buf_init - initialize a seq_buf
++ * @s: the seq_buf handle
++ * @buf: pointer to the buffer
++ * @size: total size of @buf
++ *
++ * The contents of the buffer are ignored.
++ */
+ static inline void
+ seq_buf_init(struct seq_buf *s, char *buf, unsigned int size)
+ {
+@@ -55,12 +68,46 @@ seq_buf_has_overflowed(struct seq_buf *s)
+ 	return s->len > s->size;
+ }
+ 
++/*
++ * Mark @s as overflowed, which discards the length of what it holds. The
++ * bytes up to its last one are the string from then on, as that is where
++ * seq_buf_str() terminates it, so clear whatever was not written: a writer
++ * sets len to how much it filled, and anything past that was never adopted.
++ */
+ static inline void
+ seq_buf_set_overflow(struct seq_buf *s)
+ {
++	if (s->len < s->size)
++		memset(s->buffer + s->len, 0, s->size - s->len);
++
+ 	s->len = s->size + 1;
+ }
+ 
++/**
++ * seq_buf_init_append - initialize a seq_buf over a buffer that may
++ *			 already hold NUL-terminated content
++ * @s: the seq_buf handle
++ * @buf: pointer to the (possibly non-empty) buffer
++ * @size: total size of @buf
++ *
++ * Unlike seq_buf_init(), which always starts @buf at len=0, this
++ * preserves whatever NUL-terminated content @buf already holds and
++ * positions @s to append after it. Useful for converting code that used
++ * to append to an existing buffer with strlcat()/scnprintf() and friends.
++ *
++ * If @buf holds no NUL within @size, @s starts out overflowed, as
++ * strlcat() treats such a buffer as already truncated.
++ */
++static inline void
++seq_buf_init_append(struct seq_buf *s, char *buf, unsigned int size)
++{
++	s->buffer = buf;
++	s->size = size;
++	s->len = strnlen(buf, size);
++	if (s->len == size)
++		seq_buf_set_overflow(s);
++}
++
+ /*
+  * How much buffer is left on the seq_buf?
+  */
+@@ -79,6 +126,27 @@ static inline unsigned int seq_buf_used(struct seq_buf *s)
+ 	return min(s->len, s->size);
+ }
+ 
++/*
++ * NUL-terminate the buffer in @s: directly after the data when there is
++ * room for it, otherwise in the last byte of the buffer. @s->size must not
++ * be zero.
++ *
++ * Returns: the offset of the NUL.
++ */
++static inline size_t __seq_buf_terminate(struct seq_buf *s)
++{
++	size_t end;
++
++	if (seq_buf_buffer_left(s))
++		end = s->len;
++	else
++		end = s->size - 1;
++
++	s->buffer[end] = 0;
++
++	return end;
++}
++
+ /**
+  * seq_buf_str - get NUL-terminated C string from seq_buf
+  * @s: the seq_buf handle
+@@ -88,7 +156,14 @@ static inline unsigned int seq_buf_used(struct seq_buf *s)
+  *
+  * Note, if this is called when the buffer has overflowed, then
+  * the last byte of the buffer is zeroed, and the len will still
+- * point passed it.
++ * point passed it. The same happens when the buffer is exactly
++ * full: the NUL takes the place of the last byte written, which is
++ * lost, though seq_buf_used() still counts it.
++ *
++ * A zero-sized seq_buf has nowhere to put a NUL, so the empty string
++ * is returned instead of writing to @s->buffer. Any other seq_buf
++ * returns @s->buffer, even when it holds an empty string, so callers
++ * always get their own buffer back.
+  *
+  * After this function is called, s->buffer is safe to use
+  * in string operations.
+@@ -97,17 +172,67 @@ static inline unsigned int seq_buf_used(struct seq_buf *s)
+  */
+ static inline const char *seq_buf_str(struct seq_buf *s)
+ {
+-	if (WARN_ON(s->size == 0))
++	if (s->size == 0)
+ 		return "";
+ 
+-	if (seq_buf_buffer_left(s))
+-		s->buffer[s->len] = 0;
+-	else
+-		s->buffer[s->size - 1] = 0;
++	__seq_buf_terminate(s);
+ 
+ 	return s->buffer;
+ }
+ 
++/**
++ * seq_buf_strlen - get the length of the NUL-terminated C string in seq_buf
++ * @s: the seq_buf handle
++ *
++ * This makes sure that the buffer in @s is NUL-terminated, exactly as
++ * seq_buf_str() does, and returns the length of the resulting string
++ * without walking it. Unlike seq_buf_used(), this does not count the byte
++ * given up to the NUL when the buffer is full or has overflowed. When the
++ * buffer is exactly full, that byte is the last one written, and calling
++ * either function loses it.
++ *
++ * A zero-sized seq_buf holds no string, so 0 is returned without writing
++ * to @s->buffer, matching what seq_buf_str() returns for one.
++ *
++ * After this function is called, s->buffer is safe to use
++ * in string operations.
++ *
++ * Returns: the offset of the NUL that terminates @s->buffer. That is the
++ * length of the string unless an earlier NUL is in the way, either one the
++ * data written to @s carried itself, or one seq_buf_set_overflow() left
++ * behind when it cleared what no writer had claimed.
++ */
++static inline size_t seq_buf_strlen(struct seq_buf *s)
++{
++	if (s->size == 0)
++		return 0;
++
++	return __seq_buf_terminate(s);
++}
++
++/**
++ * seq_buf_terminate - NUL-terminate the string in a seq_buf
++ * @s: the seq_buf handle
++ *
++ * Terminate @s->buffer exactly as seq_buf_str() and seq_buf_strlen() do,
++ * for callers that want neither the pointer nor the length and only need
++ * the buffer to be safe to read as a C string. A zero-sized seq_buf has
++ * nowhere to put a NUL and is left untouched.
++ *
++ * Nothing is returned on purpose: a caller that wants the length should
++ * use seq_buf_strlen(), which says so.
++ *
++ * After this function is called, s->buffer is safe to use
++ * in string operations.
++ */
++static inline void seq_buf_terminate(struct seq_buf *s)
++{
++	if (s->size == 0)
++		return;
++
++	__seq_buf_terminate(s);
++}
++
+ /**
+  * seq_buf_get_buf - get buffer to write arbitrary data to
+  * @s: the seq_buf handle
+diff --git a/kernel/bpf/diagnostics.c b/kernel/bpf/diagnostics.c
+--- a/kernel/bpf/diagnostics.c
++++ b/kernel/bpf/diagnostics.c
+@@ -351,7 +351,7 @@ static void diag_fmt_restore(struct bpf_verifier_env *env, struct diag_fmt_mark
+ 
+ 	if (mark.chunk) {
+ 		mark.chunk->seq.len = mark.len;
+-		seq_buf_str(&mark.chunk->seq);
++		seq_buf_terminate(&mark.chunk->seq);
+ 	}
+ }
+ 
+@@ -631,11 +631,7 @@ static void format_disasm_line(struct bpf_verifier_env *env, int insn_idx,
+ 		return;
+ 
+ 	print_bpf_insn(&cbs, insn, env->allow_ptr_leaks);
+-	seq_buf_str(&ctx.seq);
+-	ctx.seq.len = strnlen(line->text, sizeof(line->text));
+-	while (ctx.seq.len && line->text[ctx.seq.len - 1] == '\n')
+-		seq_buf_pop(&ctx.seq);
+-	seq_buf_str(&ctx.seq);
++	seq_buf_terminate(&ctx.seq);
+ 
+ 	line->valid = true;
+ }
+diff --git a/kernel/trace/trace_events.c b/kernel/trace/trace_events.c
+--- a/kernel/trace/trace_events.c
++++ b/kernel/trace/trace_events.c
+@@ -4908,7 +4908,7 @@ static __init int event_trace_enable(void)
+ 	 */
+ 	__trace_early_add_events(tr);
+ 
+-	seq_buf_str(&bootup_event_seq);
++	seq_buf_terminate(&bootup_event_seq);
+ 	early_enable_events(tr, bootup_event_buf, false);
+ 
+ 	trace_printk_start_comm();
+@@ -4937,7 +4937,7 @@ static __init int event_trace_enable_again(void)
+ 	if (!tr)
+ 		return -ENODEV;
+ 
+-	seq_buf_str(&bootup_event_seq);
++	seq_buf_terminate(&bootup_event_seq);
+ 	early_enable_events(tr, bootup_event_buf, true);
+ 
+ 	return 0;
+diff --git a/kernel/trace/trace_events_hist.c b/kernel/trace/trace_events_hist.c
+--- a/kernel/trace/trace_events_hist.c
++++ b/kernel/trace/trace_events_hist.c
+@@ -3001,8 +3001,7 @@ find_synthetic_field_var(struct hist_trigger_data *target_hist_data,
+ 	seq_buf_init(&s, synthetic_name, MAX_FILTER_STR_VAL);
+ 	seq_buf_printf(&s, "synthetic_%s", field_name);
+ 
+-	/* Terminate synthetic_name with a NUL. */
+-	seq_buf_str(&s);
++	seq_buf_terminate(&s);
+ 
+ 	if (seq_buf_has_overflowed(&s)) {
+ 		kfree(synthetic_name);
+@@ -3119,8 +3118,7 @@ create_field_var_hist(struct hist_trigger_data *target_hist_data,
+ 	if (saved_filter)
+ 		seq_buf_printf(&s, " if %s", saved_filter);
+ 
+-	/* Terminate cmd with a NUL. */
+-	seq_buf_str(&s);
++	seq_buf_terminate(&s);
+ 
+ 	if (seq_buf_has_overflowed(&s)) {
+ 		kfree(cmd);
+diff --git a/lib/seq_buf.c b/lib/seq_buf.c
+--- a/lib/seq_buf.c
++++ b/lib/seq_buf.c
+@@ -76,6 +76,8 @@ int seq_buf_vprintf(struct seq_buf *s, const char *fmt, va_list args)
+ 			s->len += len;
+ 			return 0;
+ 		}
++		/* vsnprintf() wrote as much as fits, so none of it is stale */
++		s->len = s->size;
+ 	}
+ 	seq_buf_set_overflow(s);
+ 	return -1;
+@@ -164,6 +166,8 @@ int seq_buf_bprintf(struct seq_buf *s, const char *fmt, const u32 *binary)
+ 			s->len += ret;
+ 			return 0;
+ 		}
++		/* bstr_printf() wrote as much as fits, so none of it is stale */
++		s->len = s->size;
+ 	}
+ 	seq_buf_set_overflow(s);
+ 	return -1;
+@@ -175,7 +179,9 @@ int seq_buf_bprintf(struct seq_buf *s, const char *fmt, const u32 *binary)
+  * @s: seq_buf descriptor
+  * @str: simple string to record
+  *
+- * Copy a simple string into the sequence buffer.
++ * Copy a simple string into the sequence buffer. If @str does not fit,
++ * as much of it as fits is copied, followed by a null byte, as
++ * seq_buf_printf() does.
+  *
+  * Returns: zero on success, -1 on overflow.
+  */
+@@ -194,6 +200,11 @@ int seq_buf_puts(struct seq_buf *s, const char *str)
+ 		s->len += len - 1;
+ 		return 0;
+ 	}
++	/* Copy what fits, so the buffer never holds stale bytes */
++	if (s->len < s->size) {
++		strscpy(s->buffer + s->len, str, s->size - s->len);
++		s->len = s->size;
++	}
+ 	seq_buf_set_overflow(s);
+ 	return -1;
+ }
+@@ -229,7 +240,7 @@ EXPORT_SYMBOL_GPL(seq_buf_putc);
+  *
+  * There may be cases where raw memory needs to be written into the
+  * buffer and a strcpy() would not work. Using this function allows
+- * for such cases.
++ * for such cases. If @mem does not fit, as much of it as fits is copied.
+  *
+  * Returns: zero on success, -1 on overflow.
+  */
+@@ -242,9 +253,15 @@ int seq_buf_putmem(struct seq_buf *s, const void *mem, unsigned int len)
+ 		s->len += len;
+ 		return 0;
+ 	}
++	/* Copy what fits, so the buffer never holds stale bytes */
++	if (s->len < s->size) {
++		memcpy(s->buffer + s->len, mem, s->size - s->len);
++		s->len = s->size;
++	}
+ 	seq_buf_set_overflow(s);
+ 	return -1;
+ }
++EXPORT_SYMBOL_GPL(seq_buf_putmem);
+ 
+ #define MAX_MEMHEX_BYTES	8U
+ #define HEX_CHARS		(MAX_MEMHEX_BYTES*2 + 1)
+@@ -330,6 +347,7 @@ int seq_buf_path(struct seq_buf *s, const struct path *path, const char *esc)
+ 
+ 	return res;
+ }
++EXPORT_SYMBOL_GPL(seq_buf_path);
+ 
+ /**
+  * seq_buf_to_user - copy the sequence buffer to user space
+@@ -391,12 +409,13 @@ int seq_buf_to_user(struct seq_buf *s, char __user *ubuf, size_t start, int cnt)
+  *
+  * Function is an analogue of print_hex_dump() and thus has similar interface.
+  *
+- * linebuf size is maximal length for one line.
+- * 32 * 3 - maximum bytes per line, each printed into 2 chars + 1 for
+- *	separating space
+- * 2 - spaces separating hex dump and ASCII representation
+- * 32 - ASCII representation
+- * 1 - terminating '\0'
++ * linebuf size is maximal length for one line::
++ *
++ *	32 * 3 - maximum bytes per line, each printed into 2 chars + 1 for
++ *		 separating space
++ *	2 - spaces separating hex dump and ASCII representation
++ *	32 - ASCII representation
++ *	1 - terminating '\0'
+  *
+  * Returns: zero on success, -1 on overflow.
+  */
+diff --git a/scripts/coccinelle/api/kmalloc_objs.cocci b/scripts/coccinelle/api/kmalloc_objs.cocci
+--- a/scripts/coccinelle/api/kmalloc_objs.cocci
++++ b/scripts/coccinelle/api/kmalloc_objs.cocci
+@@ -24,27 +24,57 @@ def alloc_array(name):
+ 		print(f"Unknown transform for {name}", file=sys.stderr)
+ 	return func
+ 
+-// This excludes anything that is assigning to or from integral types or
+-// string literals. Everything else gets the sizeof() extracted for the
+-// kmalloc_obj() type/var argument. sizeof(void *) is also excluded because
+-// it will need case-by-case double-checking to make sure the right type is
++// Allocations sized by a byte-sized type (BYTE_TYPES) or a string literal,
++// and allocations assigned to a pointer to a byte-sized type, are byte
++// buffers and are left alone. sizeof(void *) is also excluded because it
++// will need case-by-case double-checking to make sure the right type is
+ // being assigned.
++//
++// Allocations sized by a multi-byte integral type (MULTIBYTE_TYPES) are
++// converted when they are assigned to a pointer to that same type.
++// Otherwise they are left alone: the target may be a pointer to an array
++// of that type, such as "s16 (*pairs)[2]", for which the converted
++// allocation would have the wrong pointer type. For the same reason,
++// arrays of pointers to integral types sized as sizeof(char *) and the
++// like are left alone. Allocations of other types assigned to a pointer to
++// a multi-byte integral type are left alone too.
++//
++// Everything else gets the sizeof() extracted for the kmalloc_obj()
++// type/var argument.
++//
++// The first matching alternative below wins, so the exclusions must come
++// before the more general conversions.
+ @direct depends on patch && !(file in "tools") && !(file in "samples")@
+ typedef u8, u16, u32, u64;
+ typedef __u8, __u16, __u32, __u64;
+ typedef uint8_t, uint16_t, uint32_t, uint64_t;
++typedef s8, s16, s32, s64;
++typedef __s8, __s16, __s32, __s64;
++typedef int8_t, int16_t, int32_t, int64_t;
+ typedef uchar, ushort, uint, ulong;
+ typedef __le16, __le32, __le64;
+ typedef __be16, __be32, __be64;
+ typedef wchar_t;
+-type INTEGRAL = {u8,__u8,uint8_t,char,unsigned char,uchar,wchar_t,
+-		 u16,__u16,uint16_t,unsigned short,ushort,
+-		 u32,__u32,uint32_t,unsigned int,uint,
+-		 u64,__u64,uint64_t,unsigned long,ulong,
+-		 __le16,__le32,__le64,__be16,__be32,__be64};
++type BYTE_TYPES = {char,signed char,unsigned char,uchar,
++		   u8,__u8,uint8_t,s8,__s8,int8_t};
++type MULTIBYTE_TYPES = {short,short int,signed short,signed short int,
++			unsigned short,unsigned short int,ushort,
++			int,signed,signed int,unsigned,unsigned int,uint,
++			long,long int,signed long,signed long int,
++			unsigned long,unsigned long int,ulong,
++			long long,long long int,
++			signed long long,signed long long int,
++			unsigned long long,unsigned long long int,
++			u16,__u16,uint16_t,s16,__s16,int16_t,
++			u32,__u32,uint32_t,s32,__s32,int32_t,
++			u64,__u64,uint64_t,s64,__s64,int64_t,
++			__le16,__le32,__le64,__be16,__be32,__be64,
++			wchar_t};
+ char [] STRING;
+-INTEGRAL *BYTES;
+-INTEGRAL **BYTES_PTRS;
++BYTE_TYPES *BYTES;
++MULTIBYTE_TYPES *MULTIBYTES;
++const MULTIBYTE_TYPES *CONST_MULTIBYTES;
++MULTIBYTE_TYPES MULTIBYTE;
+ type TYPE;
+ expression VAR;
+ expression GFP;
+@@ -59,66 +89,133 @@ fresh identifier ALLOC_OBJS = script:python(ALLOC_ARRAY) { alloc_array(ALLOC_ARR
+ @@
+ 
+ (
++// Convert a single object sized by its target: p = kmalloc(sizeof(*p), gfp)
+ -	VAR = ALLOC((sizeof(*VAR)), GFP)
+ +	VAR = ALLOC_OBJ(*VAR, GFP)
+ |
+-	ALLOC((\(sizeof(STRING)\|sizeof(INTEGRAL)\|sizeof(INTEGRAL *)\)), GFP)
++// Exclude byte buffers and integral pointers: kmalloc(sizeof(u8), gfp),
++//   kmalloc(sizeof("str"), gfp), kmalloc(sizeof(char *), gfp)
++	ALLOC((\(sizeof(STRING)\|sizeof(BYTE_TYPES)\|
++		sizeof(BYTE_TYPES *)\|sizeof(MULTIBYTE_TYPES *)\)), GFP)
+ |
+-	BYTES = ALLOC((sizeof(E)), GFP)
++// Exclude anything assigned to a byte pointer:
++//   u8 *buf = kmalloc(sizeof(*hdr), gfp)
++	BYTES = ALLOC((\(sizeof(E)\|sizeof(TYPE)\)), GFP)
+ |
+-	BYTES = ALLOC((sizeof(TYPE)), GFP)
++// Convert a multi-byte type to a pointer to it:
++//   u32 *p = kmalloc(sizeof(u32), gfp)
++	\(MULTIBYTES\|CONST_MULTIBYTES\) =
++-		ALLOC((sizeof(MULTIBYTE_TYPES)), GFP)
+++		ALLOC_OBJ(MULTIBYTE_TYPES, GFP)
+ |
+-	BYTES_PTRS = ALLOC((sizeof(E)), GFP)
++// Same by expression: u32 *p = kmalloc(sizeof(p[0]), gfp)
++	\(MULTIBYTES\|CONST_MULTIBYTES\) =
++-		ALLOC((sizeof(MULTIBYTE)), GFP)
+++		ALLOC_OBJ(MULTIBYTE, GFP)
+ |
+-	BYTES_PTRS = ALLOC((sizeof(TYPE)), GFP)
++// Exclude other multi-byte sizes, e.g. to pointers to arrays: s16 (*p)[2] = ...
++	ALLOC((\(sizeof(MULTIBYTE_TYPES)\|sizeof(MULTIBYTE)\)), GFP)
+ |
++// Exclude anything else assigned to a multi-byte pointer:
++//   u32 *p = kmalloc(sizeof(*hdr), gfp)
++	\(MULTIBYTES\|CONST_MULTIBYTES\) = ALLOC((\(sizeof(E)\|sizeof(TYPE)\)), GFP)
++|
++// Exclude void pointers, to be checked by hand: kmalloc(sizeof(void *), gfp)
+ 	ALLOC((sizeof(void *)), GFP)
+ |
++// Convert any other expression: p = kmalloc(sizeof(s->item), gfp)
+ -	ALLOC((sizeof(E)), GFP)
+ +	ALLOC_OBJ(E, GFP)
+ |
++// Convert any other type: p = kmalloc(sizeof(struct item), gfp)
+ -	ALLOC((sizeof(TYPE)), GFP)
+ +	ALLOC_OBJ(TYPE, GFP)
+ |
+-	ALLOC_ARRAY(COUNT, (\(sizeof(STRING)\|sizeof(INTEGRAL)\|sizeof(INTEGRAL *)\)), GFP)
+-|
+-	BYTES = ALLOC_ARRAY(COUNT, (sizeof(E)), GFP)
+-|
+-	BYTES = ALLOC_ARRAY(COUNT, (sizeof(TYPE)), GFP)
+-|
+-	BYTES_PTRS = ALLOC_ARRAY(COUNT, (sizeof(E)), GFP)
++// The same, for arrays allocated as (count, size):
++// Exclude byte buffers and integral pointers: kcalloc(n, sizeof(u8), gfp),
++//   kcalloc(n, sizeof(char *), gfp)
++	ALLOC_ARRAY(COUNT, (\(sizeof(STRING)\|sizeof(BYTE_TYPES)\|
++			    sizeof(BYTE_TYPES *)\|sizeof(MULTIBYTE_TYPES *)\)), GFP)
+ |
+-	BYTES_PTRS = ALLOC_ARRAY(COUNT, (sizeof(TYPE)), GFP)
++// Exclude arrays assigned to a byte pointer:
++//   u8 *buf = kcalloc(n, sizeof(*hdr), gfp)
++	BYTES = ALLOC_ARRAY(COUNT, (\(sizeof(E)\|sizeof(TYPE)\)), GFP)
+ |
+-	ALLOC_ARRAY((\(sizeof(STRING)\|sizeof(INTEGRAL)\|sizeof(INTEGRAL *)\)), COUNT, GFP)
++// Convert a multi-byte array to a pointer to it:
++//   u32 *p = kcalloc(n, sizeof(u32), gfp)
++	\(MULTIBYTES\|CONST_MULTIBYTES\) =
++-		ALLOC_ARRAY(COUNT, (sizeof(MULTIBYTE_TYPES)), GFP)
+++		ALLOC_OBJS(MULTIBYTE_TYPES, COUNT, GFP)
+ |
+-	BYTES = ALLOC_ARRAY((sizeof(E)), COUNT, GFP)
++// Same by expression: u32 *p = kcalloc(n, sizeof(*p), gfp)
++	\(MULTIBYTES\|CONST_MULTIBYTES\) =
++-		ALLOC_ARRAY(COUNT, (sizeof(MULTIBYTE)), GFP)
+++		ALLOC_OBJS(MULTIBYTE, COUNT, GFP)
+ |
+-	BYTES = ALLOC_ARRAY((sizeof(TYPE)), COUNT, GFP)
++// Exclude other multi-byte arrays:
++//   s16 (*pairs)[2] = kcalloc(n, sizeof(s16), gfp)
++	ALLOC_ARRAY(COUNT, (\(sizeof(MULTIBYTE_TYPES)\|sizeof(MULTIBYTE)\)), GFP)
+ |
+-	BYTES_PTRS = ALLOC_ARRAY((sizeof(E)), COUNT, GFP)
+-|
+-	BYTES_PTRS = ALLOC_ARRAY((sizeof(TYPE)), COUNT, GFP)
++// Exclude other arrays assigned to a multi-byte pointer:
++//   u32 *p = kcalloc(n, sizeof(*hdr), gfp)
++	\(MULTIBYTES\|CONST_MULTIBYTES\) = ALLOC_ARRAY(COUNT, (\(sizeof(E)\|sizeof(TYPE)\)), GFP)
+ |
++// Exclude arrays of void pointers: kcalloc(n, sizeof(void *), gfp)
+ 	ALLOC_ARRAY(COUNT, (sizeof(void *)), GFP)
+ |
+-	ALLOC_ARRAY((sizeof(void *)), COUNT, GFP)
+-|
++// Convert any other expression: p = kcalloc(n, sizeof(*p), gfp)
+ -	ALLOC_ARRAY(COUNT, (sizeof(E)), GFP)
+ +	ALLOC_OBJS(E, COUNT, GFP)
+ |
++// Convert any other type: p = kcalloc(n, sizeof(struct item), gfp)
+ -	ALLOC_ARRAY(COUNT, (sizeof(TYPE)), GFP)
+ +	ALLOC_OBJS(TYPE, COUNT, GFP)
+ |
++// The same, for arrays allocated as (size, count):
++// Exclude byte buffers and integral pointers: kcalloc(sizeof(u8), n, gfp),
++//   kcalloc(sizeof(char *), n, gfp)
++	ALLOC_ARRAY((\(sizeof(STRING)\|sizeof(BYTE_TYPES)\|
++		      sizeof(BYTE_TYPES *)\|sizeof(MULTIBYTE_TYPES *)\)), COUNT, GFP)
++|
++// Exclude arrays assigned to a byte pointer:
++//   u8 *buf = kcalloc(sizeof(*hdr), n, gfp)
++	BYTES = ALLOC_ARRAY((\(sizeof(E)\|sizeof(TYPE)\)), COUNT, GFP)
++|
++// Convert a multi-byte array to a pointer to it:
++//   u32 *p = kcalloc(sizeof(u32), n, gfp)
++	\(MULTIBYTES\|CONST_MULTIBYTES\) =
++-		ALLOC_ARRAY((sizeof(MULTIBYTE_TYPES)), COUNT, GFP)
+++		ALLOC_OBJS(MULTIBYTE_TYPES, COUNT, GFP)
++|
++// Same by expression: u32 *p = kcalloc(sizeof(*p), n, gfp)
++	\(MULTIBYTES\|CONST_MULTIBYTES\) =
++-		ALLOC_ARRAY((sizeof(MULTIBYTE)), COUNT, GFP)
+++		ALLOC_OBJS(MULTIBYTE, COUNT, GFP)
++|
++// Exclude other multi-byte arrays:
++//   s16 (*pairs)[2] = kcalloc(sizeof(s16), n, gfp)
++	ALLOC_ARRAY((\(sizeof(MULTIBYTE_TYPES)\|sizeof(MULTIBYTE)\)), COUNT, GFP)
++|
++// Exclude other arrays assigned to a multi-byte pointer:
++//   u32 *p = kcalloc(sizeof(*hdr), n, gfp)
++	\(MULTIBYTES\|CONST_MULTIBYTES\) = ALLOC_ARRAY((\(sizeof(E)\|sizeof(TYPE)\)), COUNT, GFP)
++|
++// Exclude arrays of void pointers: kcalloc(sizeof(void *), n, gfp)
++	ALLOC_ARRAY((sizeof(void *)), COUNT, GFP)
++|
++// Convert any other expression: p = kcalloc(sizeof(*p), n, gfp)
+ -	ALLOC_ARRAY((sizeof(E)), COUNT, GFP)
+ +	ALLOC_OBJS(E, COUNT, GFP)
+ |
++// Convert any other type: p = kcalloc(sizeof(struct item), n, gfp)
+ -	ALLOC_ARRAY((sizeof(TYPE)), COUNT, GFP)
+ +	ALLOC_OBJS(TYPE, COUNT, GFP)
+ |
++// Convert flexible array structures: p = kmalloc(struct_size(p, data, n), gfp)
+ -	ALLOC(struct_size(VAR, FLEX, COUNT), GFP)
+ +	ALLOC_FLEX(*VAR, FLEX, COUNT, GFP)
+ |
++// Same by type: kmalloc(struct_size_t(struct item, data, n), gfp)
+ -	ALLOC(struct_size_t(TYPE, FLEX, COUNT), GFP)
+ +	ALLOC_FLEX(TYPE, FLEX, COUNT, GFP)
+ )
+diff --git a/scripts/gcc-plugins/randomize_layout_plugin.c b/scripts/gcc-plugins/randomize_layout_plugin.c
+--- a/scripts/gcc-plugins/randomize_layout_plugin.c
++++ b/scripts/gcc-plugins/randomize_layout_plugin.c
+@@ -22,7 +22,7 @@
+ #define ORIG_TYPE_NAME(node) \
+ 	(TYPE_NAME(TYPE_MAIN_VARIANT(node)) != NULL_TREE ? ((const unsigned char *)IDENTIFIER_POINTER(TYPE_NAME(TYPE_MAIN_VARIANT(node)))) : (const unsigned char *)"anonymous")
+ 
+-#define INFORM(loc, msg, ...)	inform(loc, "randstruct: " msg, ##__VA_ARGS__)
++#define INFORM(loc, msg, ...)	warning_at(loc, 0, "randstruct: " msg, ##__VA_ARGS__)
+ #define MISMATCH(loc, how, ...)	INFORM(loc, "casting between randomized structure pointer types (" how "): %qT and %qT\n", __VA_ARGS__)
+ 
+ __visible int plugin_is_GPL_compatible;

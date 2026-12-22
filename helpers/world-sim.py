@@ -430,15 +430,16 @@ def open_world(arch: str, src_dir: Path, dbdir: Path) -> tuple[WorldView, int]:
     return WorldView(arch, dbs), h
 
 
-def load_pkgbuild_metadata(pkgbuilds_dir: Path | None, *, explicit: bool = False) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+def load_pkgbuild_metadata(pkgbuilds_dir: Path | None, *, explicit: bool = False) -> tuple[dict[str, list[str]], dict[str, list[str]], set[str]]:
     rebuild_on: dict[str, list[str]] = {}
     lockstep: dict[str, list[str]] = {}
+    rebuild_in_pr: set[str] = set()
     if not pkgbuilds_dir:
-        return rebuild_on, lockstep
+        return rebuild_on, lockstep, rebuild_in_pr
     if not pkgbuilds_dir.is_dir():
         if explicit:
             raise SimError(f"missing --pkgbuilds-dir: {pkgbuilds_dir}")
-        return rebuild_on, lockstep
+        return rebuild_on, lockstep, rebuild_in_pr
     for meta_path in sorted(pkgbuilds_dir.glob("*/.omarchy/package.json")):
         try:
             data = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -449,9 +450,11 @@ def load_pkgbuild_metadata(pkgbuilds_dir: Path | None, *, explicit: bool = False
         base = meta_path.parent.parent.name
         if isinstance(data.get("rebuild_on"), list) and data["rebuild_on"]:
             rebuild_on[base] = [t for t in data["rebuild_on"] if isinstance(t, str) and t]
+            if data.get("rebuild_in_pr") is True:
+                rebuild_in_pr.add(base)
         if isinstance(data.get("lockstep"), str) and data["lockstep"]:
             lockstep.setdefault(data["lockstep"], []).append(base)
-    return rebuild_on, lockstep
+    return rebuild_on, lockstep, rebuild_in_pr
 
 
 # --- Gate 1: Real libalpm installs & -Syu upgrades --------------------------
@@ -1061,7 +1064,7 @@ def run_simulation(args: argparse.Namespace) -> int:
         raise SimError("--after-omarchy cannot be combined with --before-dir")
 
     alpm = _require_libalpm()
-    rebuild_on, lockstep_groups = load_pkgbuild_metadata(Path(args.pkgbuilds_dir) if args.pkgbuilds_dir else (ROOT / "pkgbuilds"), explicit=bool(args.pkgbuilds_dir))
+    rebuild_on, lockstep_groups, rebuild_in_pr = load_pkgbuild_metadata(Path(args.pkgbuilds_dir) if args.pkgbuilds_dir else (ROOT / "pkgbuilds"), explicit=bool(args.pkgbuilds_dir))
     repos = REPO_ORDER[args.arch]
     tmp_live: tempfile.TemporaryDirectory | None = None
     try:
@@ -1135,7 +1138,7 @@ def run_simulation(args: argparse.Namespace) -> int:
                 changed_bases = {w.effective[n][1]["base"] for w in (after, before) for n in changed if n in w.effective}
                 changed_lockstep = {g for g, bs in lockstep_groups.items() if set(bs) & changed_bases}
                 changed_rebuild = {n for n, p in after.dbs["omarchy"].items() if p["base"] in rebuild_on and (set(rebuild_on[p["base"]]) & (changed | changed_bases))}
-                pending_rebuild_pkgs = {n for n in changed_rebuild if n not in changed} if args.allow_pending_rebuilds else set()
+                pending_rebuild_pkgs = {n for n in changed_rebuild if n not in changed and after.dbs["omarchy"][n]["base"] not in rebuild_in_pr} if args.allow_pending_rebuilds else set()
                 if has_files:
                     so_f, so_def = gate_dropped_sonames(after, changed, before_so, after_so, pending_rebuild_pkgs=pending_rebuild_pkgs, rebuild_on=rebuild_on)
                     all_findings.extend(so_f)
