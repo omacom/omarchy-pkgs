@@ -250,7 +250,15 @@ check() {
   '
   bwrap --unshare-all --unshare-user --disable-userns --ro-bind / / --proc /proc --dev /dev --tmpfs /tmp -- bash -euo pipefail -c '
     [[ \$\$ == 2 ]]
-    ! unshare --user true 2>/dev/null
+    nested_err=""
+    if nested_err=\$(unshare --user true 2>&1); then
+      echo "nested userns unexpectedly succeeded inside bwrap --disable-userns" >&2
+      exit 1
+    fi
+    if [[ "\$nested_err" != *"No space left on device"* && "\$nested_err" != *"Operation not permitted"* && "\$nested_err" != *"Permission denied"* ]]; then
+      echo "unexpected nested unshare failure: \$nested_err" >&2
+      exit 1
+    fi
     d=\$(mktemp -d)
     rmdir "\$d"
   '
