@@ -352,23 +352,31 @@ pkg.close()
 EOF
 }
 
-# Trimmed from https://wiki.t2linux.org/tools/firmware.sh for the
-# apple-bcm-firmware-fetcher package: only "Method 4" (retrieve the firmware
-# directly from the macOS volume) is kept, and it runs non-interactively as root
-# so it can be called from the pacman post_install hook.
+# Adapted from https://wiki.t2linux.org/tools/firmware.sh for the
+# apple-bcm-firmware-fetcher package. It runs non-interactively as root, from the
+# pacman post_install hook and from apple-bcm-firmware-fetcher.service. The
+# firmware comes from the macOS volume ("Method 4") when there is one, and with
+# -r from a macOS Recovery image downloaded from Apple ("Method 3") when macOS
+# has been erased, which a single-OS install does.
 
 set -euo pipefail
 
 verbose=""
-while getopts "vhx" option; do
+recovery=""
+while getopts "vhxr" option; do
 	case $option in
 		v) verbose="-v" ;;
+		r) recovery=1 ;;
 		h)
 		cat <<- EOF
-		usage: $0 [-vhx]
+		usage: $0 [-vhxr]
 
 		Retrieve the Wi-Fi and Bluetooth firmware directly from the macOS volume
 		(via the APFS driver) and install it to /lib/firmware/brcm.
+
+		-r  when there is no macOS volume, download a macOS Recovery image from
+		    Apple instead, verify it against Apple's signature and take the
+		    firmware from it (about 800 MB)
 		EOF
 		exit 0 ;;
 		x) set -x ;;
@@ -376,8 +384,12 @@ while getopts "vhx" option; do
 	esac
 done
 
-state_dir=/var/lib/apple-bcm-firmware-fetcher
-brcm_dir=/lib/firmware/brcm
+state_dir=${APPLE_BCM_FETCHER_STATE:-/var/lib/apple-bcm-firmware-fetcher}
+brcm_dir=${APPLE_BCM_FIRMWARE_DIR:-/lib/firmware/brcm}
+pci_dir=${APPLE_BCM_PCI_DIR:-/sys/bus/pci/devices}
+dmi_dir=${APPLE_BCM_DMI_DIR:-/sys/class/dmi/id}
+work_root=${APPLE_BCM_WORK_DIR:-/var/tmp}
+libexec=${APPLE_BCM_LIBEXEC:-/usr/lib/apple-bcm-firmware-fetcher}
 
 log() {
 	while read -r line; do
@@ -396,29 +408,53 @@ reload_kernel_modules () {
 	modprobe ${verbose} hci_bcm4377 2>/dev/null || true
 }
 
-if [[ $EUID -ne 0 ]]; then
-	echo "Error: this script must be run as root."
-	exit 1
-fi
+has_pci() {
+	local device
+	for device in "${pci_dir}"/*; do
+		[[ $(<"$device/vendor") == "$1" && " ${*:2} " == *" $(<"$device/device") "* ]] && return 0
+	done 2>/dev/null
+	return 1
+}
+
+# The chip brcmfmac names its firmware after, for the Broadcom Wi-Fi T2 Macs carry.
+wifi_chip() {
+	local device id
+	for device in "${pci_dir}"/*; do
+		[[ $(<"$device/vendor") == 0x14e4 ]] || continue
+		id=$(<"$device/device")
+		case $id in
+			0x43dc) echo 4355; return 0 ;;
+			0x4464) echo 4364; return 0 ;;
+			0x4488) echo 4377; return 0 ;;
+		esac
+	done 2>/dev/null
+	return 1
+}
 
 if [[ $(uname -s) != "Linux" ]]; then
 	echo "Error: unsupported platform"
 	exit 1
 fi
 
-mkdir -p "${brcm_dir}"
+# Apple's license allows the firmware only on Apple hardware, and only T2 Macs need it from macOS.
+if ! has_pci 0x106b 0x1801 0x1802; then
+	echo "Not a T2 Mac; nothing to fetch"
+	exit 0
+fi
 
-echo -e "\nLoading the APFS driver"
-if ! modprobe ${verbose} apfs 2>&1 | log; then
-	cat <<- EOF
-	Error: could not load the APFS driver (apfs.ko).
-	The T2 kernels (linux-t2, linux-lts-t2) ship it in-tree; on any other kernel install it from
-	  https://github.com/linux-apfs/linux-apfs-rw
-	EOF
+if chip=$(wifi_chip) && compgen -G "${brcm_dir}/brcmfmac${chip}??-pcie.apple,*" >/dev/null; then
+	echo "The Wi-Fi firmware for this Mac's BCM${chip} is already installed in ${brcm_dir}"
+	exit 0
+fi
+
+if [[ $EUID -ne 0 ]]; then
+	echo "Error: this script must be run as root."
 	exit 1
 fi
 
-workdir=$(mktemp -d)
+mkdir -p "${brcm_dir}"
+
+workdir=$(mktemp -d -p "${work_root}" apple-bcm-firmware-fetcher.XXXXXX)
 macosdir=$(mktemp -d)
 
 unmount_macos_and_cleanup () {
@@ -431,35 +467,85 @@ unmount_macos_and_cleanup () {
 }
 trap unmount_macos_and_cleanup EXIT
 
-echo -e "\nMounting the macOS volume"
-macosvol=$(lsblk -rno PATH,FSTYPE | awk '$1 ~ /nvme0n1/ && $2 == "apfs" {print $1; exit}')
-if [[ -z ${macosvol} ]]; then
-	echo "Error: could not find an APFS partition on nvme0n1. Is macOS still installed?"
-	exit 1
-fi
 fwlocation=""
-for i in 0 1 2 3 4 5
-do
-	mkdir -p "${macosdir}/vol${i}"
-	if [[ ${verbose} = "-v" ]]
-	then
-		mount -v -o ro,vol=${i} "${macosvol}" "${macosdir}/vol${i}" || true
-	else
-		mount -o ro,vol=${i} "${macosvol}" "${macosdir}/vol${i}" 2>/dev/null || true
+
+find_macos_firmware () {
+	local macosvol i
+	echo -e "\nLoading the APFS driver"
+	if ! modprobe ${verbose} apfs 2>&1 | log; then
+		cat <<- EOF
+		Error: could not load the APFS driver (apfs.ko).
+		The T2 kernels (linux-t2, linux-lts-t2) ship it in-tree; on any other kernel install it from
+		  https://github.com/linux-apfs/linux-apfs-rw
+		EOF
+		return 1
 	fi
 
-	if [ -d "${macosdir}/vol${i}/usr/share/firmware" ]
-	then
-		fwlocation="${macosdir}/vol${i}/usr/share/firmware"
+	echo -e "\nMounting the macOS volume"
+	macosvol=$(lsblk -rno PATH,FSTYPE | awk '$1 ~ /nvme0n1/ && $2 == "apfs" {print $1; exit}')
+	if [[ -z ${macosvol} ]]; then
+		echo "Error: could not find an APFS partition on nvme0n1. Is macOS still installed?"
+		return 1
 	fi
-done
+	for i in 0 1 2 3 4 5
+	do
+		mkdir -p "${macosdir}/vol${i}"
+		if [[ ${verbose} = "-v" ]]
+		then
+			mount -v -o ro,vol=${i} "${macosvol}" "${macosdir}/vol${i}" || true
+		else
+			mount -o ro,vol=${i} "${macosvol}" "${macosdir}/vol${i}" 2>/dev/null || true
+		fi
+
+		if [ -d "${macosdir}/vol${i}/usr/share/firmware" ]
+		then
+			fwlocation="${macosdir}/vol${i}/usr/share/firmware"
+		fi
+	done
+	if [[ -z ${fwlocation} ]]; then
+		echo "Error: the macOS volume has no firmware in /usr/share/firmware."
+		return 1
+	fi
+}
+
+# 7-Zip reads the recovery image's HFS+ volume directly, so nothing is converted or mounted. Only the image's
+# signature is trusted: the download is plain HTTP, as Apple serves it, and every byte is checked against Apple's
+# signed chunklist before anything reads it.
+find_recovery_firmware () {
+	local status=0
+	if [[ $(cat "${dmi_dir}/product_name" 2>/dev/null) == iMacPro1,1 ]]; then
+		echo "Error: the iMac Pro's Wi-Fi needs files only its installed macOS can tell apart; a recovery image cannot supply them."
+		exit 3
+	fi
+	echo -e "\nDownloading a macOS Recovery image from Apple (about 800 MB)"
+	python3 -I "${libexec}/apple-bcm-recovery-image" "${workdir}" | log || status=$?
+	if (( status != 0 )); then
+		echo "Error: could not download a verified macOS Recovery image from Apple."
+		exit "${status}"
+	fi
+	echo "Extracting the firmware from the recovery image"
+	if ! 7z x -y -bd -o"${workdir}/image" "${workdir}/BaseSystem.dmg" '*/usr/share/firmware/*' 2>&1 | log; then
+		echo "Error: could not extract the firmware from the recovery image."
+		exit 1
+	fi
+	rm -f "${workdir}/BaseSystem.dmg"
+	fwlocation=$(find "${workdir}/image" -mindepth 3 -maxdepth 4 -type d -path '*/usr/share/firmware' -print -quit)
+	if [[ -z ${fwlocation} || ! -d ${fwlocation}/wifi ]]; then
+		echo "Error: the recovery image Apple served has no Wi-Fi firmware."
+		exit 3
+	fi
+}
+
+if ! find_macos_firmware; then
+	if [[ -z ${recovery} ]]; then
+		echo -e "\nCould not find location of firmware. Aborting!"
+		echo "Run 'apple-bcm-firmware-fetcher -r' to download it from Apple instead."
+		exit 1
+	fi
+	find_recovery_firmware
+fi
 
 echo "Getting firmware"
-if [[ ${fwlocation} = "" ]]
-then
-	echo -e "Could not find location of firmware. Aborting!"
-	exit 1
-fi
 if ! rename_firmware "${fwlocation}" "${workdir}/firmware-renamed.tar" ${verbose}; then
 	echo -e "\nCouldn't extract firmware. Try running the script again. If error still persists, try restarting your Mac and then run the script again, or choose some other method from https://wiki.t2linux.org/guides/wifi-bluetooth/"
 	exit 1
@@ -467,6 +553,6 @@ fi
 
 echo "Installing Wi-Fi and Bluetooth firmware to ${brcm_dir}"
 mkdir -p "${state_dir}"
-tar -v -xC "${brcm_dir}" -f "${workdir}/firmware-renamed.tar" | tee "${state_dir}/installed-files" | log
+tar -v -xC "${brcm_dir}" -f "${workdir}/firmware-renamed.tar" --no-same-owner | tee "${state_dir}/installed-files" | log
 reload_kernel_modules
 echo "Done!"
