@@ -961,3 +961,21 @@ rebuilt from the patched `7.3.8` sources): all LPASS clocks drop to `0` during
 collapse, and WCD9378, speakers, internal microphones, Wi-Fi, and Bluetooth all
 resume cleanly without unbinding the codec. Drop once upstream adds system sleep
 PM to these three drivers.
+
+### Qualcomm LPASS clock supplier links (`3116`)
+
+`3113` and `3114` need SoundWire to suspend before the WSA/RX/TX macros and those
+before the VA macro, with the reverse on resume. `fw_devlink` drops those links
+when `deferred_probe_timeout` expires before the macro drivers load, for example
+while an encrypted root waits for its passphrase. SoundWire can then resume while
+the VA macro is still suspended, which warns at `regcache.c:530` and delays the
+register restore until the VA macro resumes
+([#6383](https://github.com/omacom/omarchy-pkgs/issues/6383)).
+It needs SoundWire active as sleep starts; reading a `wsa884x` hwmon temperature
+within the previous 3 seconds is enough.
+
+`3116` links each macro to its `fsgen` supplier and each SoundWire controller to
+its `iface` supplier, and makes SoundWire resume return clock enable errors that
+were ignored. All four objects build with `-Werror` against `7.3.8-26-omarchy`;
+suspend and resume with the patch have not been tested on hardware. Drop it once
+upstream orders these devices itself.
