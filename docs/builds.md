@@ -139,8 +139,10 @@ confined:
   `helpers/apparmor-userns` (`omarchy-builder-userns`) and passes
   `--security-opt apparmor=omarchy-builder-userns`. That profile grants
   `userns,`, `mount,`, `remount,`, `umount,`, and `pivot_root,` without
-  changing host-wide sysctls while continuing to deny writes to `/proc/sys/**`,
-  `/sys/**`, and sensitive `/proc` controls despite `systempaths=unconfined`.
+  changing host-wide sysctls while continuing to deny writes to `/proc/sys/**`
+  (except `/proc/sys/user/max_user_namespaces`, which `bwrap --disable-userns`
+  writes inside its child user namespace), `/sys/**`, and sensitive `/proc`
+  controls despite `systempaths=unconfined`.
 - On rootless Podman (`--userns=keep-id`) or user-namespace-remapped Docker,
   host `/proc/sys` is already isolated by the outer user namespace, so
   `bin/build` passes `seccomp=unconfined` and `unmask=ALL` /

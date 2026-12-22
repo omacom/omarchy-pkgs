@@ -228,10 +228,11 @@ EOF
   if apparmor_enabled; then
     expect_apparmor_profile=1
   fi
-  fixture "$ws" aurora-flatpak-gl ''
+  fixture "$ws" aurora-flatpak-gl "makedepends=('bubblewrap')"
   cat >> "$ws/pkgbuilds/aurora-flatpak-gl/PKGBUILD" <<EOF
 check() {
   command -v unshare >/dev/null
+  command -v bwrap >/dev/null
   if (( $expect_apparmor_profile )); then
     local aa_attr=""
     aa_attr=\$(tr -d '\0\n' < /proc/self/attr/current)
@@ -247,17 +248,25 @@ check() {
     mount -t tmpfs tmpfs "\$d"
     umount "\$d"
   '
+  bwrap --unshare-all --unshare-user --disable-userns --ro-bind / / --proc /proc --dev /dev --tmpfs /tmp -- bash -euo pipefail -c '
+    [[ \$\$ == 2 ]]
+    ! unshare --user true 2>/dev/null
+    d=\$(mktemp -d)
+    rmdir "\$d"
+  '
   printf 'PROBE_OK: aurora-flatpak-gl userns+mount+proc\n'
 
   local sysctl_err=""
-  if sysctl_err=\$(sudo sh -c 'v=\$(cat /proc/sys/kernel/panic); printf "%s\n" "\$v" > /proc/sys/kernel/panic' 2>&1); then
-    echo "allowlisted container unexpectedly wrote /proc/sys/kernel/panic" >&2
-    return 1
-  fi
-  if [[ "\$sysctl_err" != *"Permission denied"* && "\$sysctl_err" != *"Read-only file system"* ]]; then
-    echo "unexpected /proc/sys write failure: \$sysctl_err" >&2
-    return 1
-  fi
+  for protected_sysctl in /proc/sys/kernel/panic /proc/sys/user/max_uts_namespaces; do
+    if sysctl_err=\$(sudo sh -c 'p="\$1"; v=\$(cat "\$p"); printf "%s\n" "\$v" > "\$p"' _ "\$protected_sysctl" 2>&1); then
+      echo "allowlisted container unexpectedly wrote \$protected_sysctl" >&2
+      return 1
+    fi
+    if [[ "\$sysctl_err" != *"Permission denied"* && "\$sysctl_err" != *"Read-only file system"* ]]; then
+      echo "unexpected \$protected_sysctl write failure: \$sysctl_err" >&2
+      return 1
+    fi
+  done
   printf 'PROBE_OK: aurora-flatpak-gl proc-sys protected\n'
 }
 EOF
