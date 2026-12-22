@@ -961,3 +961,11 @@ rebuilt from the patched `7.3.8` sources): all LPASS clocks drop to `0` during
 collapse, and WCD9378, speakers, internal microphones, Wi-Fi, and Bluetooth all
 resume cleanly without unbinding the codec. Drop once upstream adds system sleep
 PM to these three drivers.
+
+### Surface Laptop 7 13.8-inch panel (`3116`)
+
+`7.3.8-27` adds the 13.8-inch Surface Laptop 7's LG Display LP138WTA_MP17
+(`LGD 0x0780`) to `panel-edp`. Without the entry the driver warns at every
+boot and falls back to conservative timings. The panel's EDID lists
+2304x1536 at 120 Hz and 60 Hz. With no datasheet available, `3116` uses
+`delay_200_500_e200_d200` like the LG panels in `2160` and `3062`.
