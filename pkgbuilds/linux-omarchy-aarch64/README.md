@@ -961,3 +961,19 @@ rebuilt from the patched `7.3.8` sources): all LPASS clocks drop to `0` during
 collapse, and WCD9378, speakers, internal microphones, Wi-Fi, and Bluetooth all
 resume cleanly without unbinding the codec. Drop once upstream adds system sleep
 PM to these three drivers.
+
+### Qualcomm USB-only QMP PHY clocks during DWC3 reset (`3116`)
+
+Patch `2356` registers the pipe clock before enabling runtime PM. The clock
+no longer holds the PHY active, so the PHY can gate its clocks between
+`phy_init()` and `phy_power_on()` while DWC3 still needs them for core reset.
+Apply the combo PHY guard from `2354` to USB-only QMP PHYs. Once DWC3 calls
+`phy_power_on()`, the PHY can still enter autonomous mode during host
+runtime suspend.
+
+The Surface Laptop 7 no longer enables USB runtime PM; the Surface Laptop 8,
+Surface Pro 12th Edition and `qualcomm-glymur-power` packages do.
+
+Compile-tested against `7.3.8-26-omarchy` arm64 headers with `-Werror`.
+Hardware testing is pending. Drop `3116` together with `2356`. Mainline
+does not have the pipe clock registration change that causes this race.
