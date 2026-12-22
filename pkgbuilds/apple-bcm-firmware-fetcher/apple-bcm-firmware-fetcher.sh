@@ -442,7 +442,22 @@ if ! has_pci 0x106b 0x1801 0x1802; then
 	exit 0
 fi
 
-if chip=$(wifi_chip) && compgen -G "${brcm_dir}/brcmfmac${chip}??-pcie.apple,*" >/dev/null; then
+# Installed means the chip has a non-empty firmware image, no install was cut short, and every file the last install
+# recorded is still there. Firmware put in place by hand has no record, and counts once its image is there.
+firmware_installed() {
+	local image f
+	[[ ! -e ${state_dir}/installing ]] || return 1
+	for image in "${brcm_dir}/brcmfmac${1}"??-pcie.apple,*.bin; do
+		[[ -s $image ]] && break
+	done
+	[[ -s $image ]] || return 1
+	[[ -f ${state_dir}/installed-files ]] || return 0
+	while IFS= read -r f || [[ -n $f ]]; do
+		[[ -z $f || -s ${brcm_dir}/$f ]] || return 1
+	done < "${state_dir}/installed-files"
+}
+
+if chip=$(wifi_chip) && firmware_installed "${chip}"; then
 	echo "The Wi-Fi firmware for this Mac's BCM${chip} is already installed in ${brcm_dir}"
 	exit 0
 fi
@@ -551,8 +566,21 @@ if ! rename_firmware "${fwlocation}" "${workdir}/firmware-renamed.tar" ${verbose
 	exit 1
 fi
 
+# Each file is unpacked beside the live ones and renamed into place, so the driver never reads half a file, and the
+# marker makes an install that is cut short count as not done until one finishes.
 echo "Installing Wi-Fi and Bluetooth firmware to ${brcm_dir}"
 mkdir -p "${state_dir}"
-tar -v -xC "${brcm_dir}" -f "${workdir}/firmware-renamed.tar" --no-same-owner | tee "${state_dir}/installed-files" | log
+touch "${state_dir}/installing"
+staging=$(mktemp -d -p "${brcm_dir}" .apple-bcm-firmware-fetcher.XXXXXX)
+trap 'rm -rf "${staging}"; unmount_macos_and_cleanup' EXIT
+tar -xC "${staging}" -f "${workdir}/firmware-renamed.tar" --no-same-owner
+tar -tf "${workdir}/firmware-renamed.tar" > "${state_dir}/installed-files.new"
+while IFS= read -r f; do
+	chmod 644 "${staging}/${f}"
+	mv -f "${staging}/${f}" "${brcm_dir}/${f}"
+	echo "${f}" | log
+done < "${state_dir}/installed-files.new"
+mv -f "${state_dir}/installed-files.new" "${state_dir}/installed-files"
+rm -f "${state_dir}/installing"
 reload_kernel_modules
 echo "Done!"

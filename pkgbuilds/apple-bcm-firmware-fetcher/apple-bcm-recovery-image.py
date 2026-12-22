@@ -36,10 +36,26 @@ class Invalid(Exception):
     pass
 
 
+def check_apple(url):
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme not in ("http", "https") or not (parts.hostname or "").endswith(".apple.com"):
+        raise Invalid(f"Apple's recovery server pointed outside apple.com: {url}")
+
+
+class AppleOnlyRedirects(urllib.request.HTTPRedirectHandler):
+    # Plain HTTP lets anyone on the path answer with a redirect, so each one is checked before it is followed.
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        check_apple(urllib.parse.urljoin(req.full_url, newurl))
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+OPENER = urllib.request.build_opener(AppleOnlyRedirects)
+
+
 def request(url, headers=None, data=None):
     req = urllib.request.Request(url, data=data, headers={"User-Agent": USER_AGENT, "Connection": "close", **(headers or {})})
     try:
-        return urllib.request.urlopen(req, timeout=TIMEOUT)
+        return OPENER.open(req, timeout=TIMEOUT)
     except OSError as err:
         raise Retry(f"could not reach {urllib.parse.urlsplit(url).hostname}: {err}") from err
 
@@ -71,9 +87,7 @@ def image_info(cookie):
         if key not in info:
             raise Retry(f"Apple's recovery server answered without {key}")
     for key in ("AU", "CU"):
-        url = urllib.parse.urlsplit(info[key])
-        if url.scheme not in ("http", "https") or not (url.hostname or "").endswith(".apple.com"):
-            raise Invalid(f"Apple's recovery server pointed outside apple.com: {info[key]}")
+        check_apple(info[key])
     return info
 
 
@@ -93,8 +107,12 @@ def parse_chunklist(data):
         raise Invalid("the chunklist has a layout this does not know")
     if signature_method != 1:
         raise Invalid("the chunklist is not signed by Apple")
-    if signature_offset != chunk_offset + CHUNK.size * count or len(data) != signature_offset + 256:
+    if signature_offset != chunk_offset + CHUNK.size * count:
         raise Invalid("the chunklist's size does not match its header")
+    if len(data) < signature_offset + 256:
+        raise Retry("the chunklist was cut short")
+    if len(data) > signature_offset + 256:
+        raise Invalid("the chunklist is longer than its header says")
     digest = hashlib.sha256(data[:signature_offset]).digest()
     signature = int.from_bytes(data[signature_offset:], "little")
     expected = int("1" + "f" * 404 + "003031300d060960864801650304020105000420" + "0" * 64, 16) | int.from_bytes(digest, "big")
