@@ -218,6 +218,114 @@ EOF
     exit 1
   fi
   printf 'PASS: failed package meson-logs persist under src/ without clobbering existing trees\n'
+
+  # Allowlisted packages (aurora-flatpak-gl, which invokes bubblewrap via
+  # flatpak-builder) can create unprivileged user+mount+pid namespaces, mount
+  # procfs and a private tmpfs inside them, while host /proc/sys stays
+  # write-protected even via sudo, and an ordinary package built in the same
+  # bin/build invocation under Docker remains confined.
+  local expect_apparmor_profile=0
+  if apparmor_enabled; then
+    expect_apparmor_profile=1
+  fi
+  fixture "$ws" aurora-flatpak-gl "makedepends=('bubblewrap')"
+  cat >> "$ws/pkgbuilds/aurora-flatpak-gl/PKGBUILD" <<EOF
+check() {
+  command -v unshare >/dev/null
+  command -v bwrap >/dev/null
+  if (( $expect_apparmor_profile )); then
+    local aa_attr=""
+    aa_attr=\$(tr -d '\0\n' < /proc/self/attr/current)
+    [[ "\$aa_attr" == "omarchy-builder-userns (enforce)" ]] || {
+      echo "expected omarchy-builder-userns AppArmor profile, got: \$aa_attr" >&2
+      return 1
+    }
+  fi
+  unshare --user --mount --pid --fork --map-root-user --mount-proc bash -euo pipefail -c '
+    [[ \$\$ == 1 ]]
+    d=\$(mktemp -d)
+    trap "rmdir \"\$d\" 2>/dev/null || true" EXIT
+    mount -t tmpfs tmpfs "\$d"
+    umount "\$d"
+  '
+  bwrap --unshare-all --unshare-user --disable-userns --ro-bind / / --proc /proc --dev /dev --tmpfs /tmp -- bash -euo pipefail -c '
+    [[ \$\$ == 2 ]]
+    ! unshare --user true 2>/dev/null
+    d=\$(mktemp -d)
+    rmdir "\$d"
+  '
+  printf 'PROBE_OK: aurora-flatpak-gl userns+mount+proc\n'
+
+  local sysctl_err=""
+  for protected_sysctl in /proc/sys/kernel/panic /proc/sys/user/max_uts_namespaces; do
+    if sysctl_err=\$(sudo sh -c 'p="\$1"; v=\$(cat "\$p"); printf "%s\n" "\$v" > "\$p"' _ "\$protected_sysctl" 2>&1); then
+      echo "allowlisted container unexpectedly wrote \$protected_sysctl" >&2
+      return 1
+    fi
+    if [[ "\$sysctl_err" != *"Permission denied"* && "\$sysctl_err" != *"Read-only file system"* ]]; then
+      echo "unexpected \$protected_sysctl write failure: \$sysctl_err" >&2
+      return 1
+    fi
+  done
+  printf 'PROBE_OK: aurora-flatpak-gl proc-sys protected\n'
+}
+EOF
+  if [[ "$CONTAINER_ENGINE" == "docker" ]]; then
+    fixture "$ws" no-userns ''
+    cat >> "$ws/pkgbuilds/no-userns/PKGBUILD" <<'EOF'
+check() {
+  command -v unshare >/dev/null
+  local err=""
+  # Ordinary containers must not be able to enter a usable user+mount namespace.
+  if err=$(unshare --user --mount --map-root-user true 2>&1); then
+    echo "ordinary package unexpectedly created a user+mount namespace" >&2
+    return 1
+  fi
+  if [[ "$err" != *"Operation not permitted"* && "$err" != *"Permission denied"* ]]; then
+    echo "unexpected unshare failure: $err" >&2
+    return 1
+  fi
+  printf 'PROBE_OK: no-userns denied\n'
+}
+EOF
+    local docker_sec_opts=""
+    docker_sec_opts=$("$TEST_ENGINE" info --format '{{.SecurityOptions}}' 2>/dev/null || true)
+    if apparmor_enabled || [[ "$docker_sec_opts" == *"name=userns"* || "$docker_sec_opts" == *"name=rootless"* ]]; then
+      run_build "$ws" aurora-flatpak-gl no-userns > "$ws/userns.log" 2>&1 || {
+        cat "$ws/userns.log"
+        exit 1
+      }
+      compgen -G "$ws/build-output/edge/$TEST_ARCH/aurora-flatpak-gl-1-1-*.pkg.tar.zst" >/dev/null
+      compgen -G "$ws/build-output/edge/$TEST_ARCH/no-userns-1-1-*.pkg.tar.zst" >/dev/null
+      grep -qx 'PROBE_OK: aurora-flatpak-gl userns+mount+proc' "$ws/userns.log"
+      grep -qx 'PROBE_OK: aurora-flatpak-gl proc-sys protected' "$ws/userns.log"
+      grep -qx 'PROBE_OK: no-userns denied' "$ws/userns.log"
+      printf 'PASS: allowlisted aurora-flatpak-gl gets userns+mount+proc with /proc/sys protected while same-run ordinary Docker builds stay confined\n'
+    else
+      if run_build "$ws" aurora-flatpak-gl > "$ws/userns-refused.log" 2>&1; then
+        cat "$ws/userns-refused.log"
+        echo "FAIL: rootful Docker without AppArmor or userns-remap unexpectedly allowed aurora-flatpak-gl" >&2
+        exit 1
+      fi
+      grep -q 'Refusing to unmask /proc for a rootful Docker build without AppArmor or user-namespace remapping' "$ws/userns-refused.log"
+      run_build "$ws" no-userns > "$ws/no-userns.log" 2>&1 || {
+        cat "$ws/no-userns.log"
+        exit 1
+      }
+      compgen -G "$ws/build-output/edge/$TEST_ARCH/no-userns-1-1-*.pkg.tar.zst" >/dev/null
+      grep -qx 'PROBE_OK: no-userns denied' "$ws/no-userns.log"
+      printf 'PASS: rootful Docker without AppArmor/userns refuses aurora-flatpak-gl while ordinary builds stay confined\n'
+    fi
+  else
+    run_build "$ws" aurora-flatpak-gl > "$ws/userns.log" 2>&1 || {
+      cat "$ws/userns.log"
+      exit 1
+    }
+    compgen -G "$ws/build-output/edge/$TEST_ARCH/aurora-flatpak-gl-1-1-*.pkg.tar.zst" >/dev/null
+    grep -qx 'PROBE_OK: aurora-flatpak-gl userns+mount+proc' "$ws/userns.log"
+    grep -qx 'PROBE_OK: aurora-flatpak-gl proc-sys protected' "$ws/userns.log"
+    printf 'PASS: allowlisted aurora-flatpak-gl build can create user, mount, and pid+proc namespaces with /proc/sys protected\n'
+  fi
 }
 
 # Worker 2: release/dev pairs and Flea in one isolated build run.
