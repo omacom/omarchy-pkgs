@@ -934,12 +934,12 @@ traces an idle interrupt storm on the NVMe and Wi-Fi root ports to the loss of
 end of host initialization, before link training. This covers both resume and
 root port reset. Drop the patch once the driver restores the mask on resume.
 
-### Qualcomm SoundWire, LPASS macro, and LPI pinctrl system sleep PM (`3113`–`3115`)
+### Qualcomm SoundWire, LPASS macro, and LPI pinctrl system sleep PM (`3113`–`3116`)
 
 On Qualcomm Glymur laptops with the WCD9378 SDCA headset codec (such as the ASUS
 Zenbook A14 UX3407NA), `wcd9378_sdca_set_jack()` holds a runtime PM reference
 while armed for jack detection so interrupts keep working while awake. Because
-`soundwire-qcom`, `lpass-{rx,tx,va,wsa}-macro`, and `pinctrl-sm8650-lpass-lpi`
+`soundwire-qcom`, `lpass-{rx,tx,va,wsa}-macro`, and the `lpass-lpi` pinctrl drivers
 only implement runtime PM and omit system sleep PM callbacks, the entire LPASS
 chain (`swr2`, `swr1`, RX/TX/VA macros, and `7760000.pinctrl`) stayed active
 across `s2idle`, holding Q6PRM `LPASS_CLK_ID_*_MCLK`, `LPASS_HW_MACRO`, and
@@ -951,13 +951,25 @@ across `s2idle`, holding Q6PRM `LPASS_CLK_ID_*_MCLK`, `LPASS_HW_MACRO`, and
   `peer_ctrl` (`swr1`) alongside the primary (`swr2`).
 - `3114`: wire `SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)`
   into `lpass-{rx,tx,va,wsa}-macro`.
-- `3115`: wire `SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)`
-  into `pinctrl-sm8650-lpass-lpi` so `7760000.pinctrl` drops the final
-  `LPASS_HW_MACRO` and `LPASS_HW_DCODEC` votes during `s2idle`.
+- `3115` (`d4a6257af491`): move the identical `dev_pm_ops` of every SoC driver into
+  `pinctrl-lpass-lpi`. 7.3.8 has no `pinctrl-hawi-lpass-lpi`, so that hunk is
+  dropped.
+- `3116` (`55d571be69fa`): wire `pm_runtime_force_suspend`/`pm_runtime_force_resume`
+  into those shared ops, so the pin controller drops the final `LPASS_HW_MACRO`
+  and `LPASS_HW_DCODEC` votes during sleep.
 
-Verified on ASUS Zenbook A14 UX3407NA (`7.3.8-23-omarchy` with all six modules
-rebuilt from the patched `7.3.8` sources): all LPASS clocks drop to `0` during
+`3115` and `3116` replace a local patch that covered only `pinctrl-sm8650-lpass-lpi`
+(Glymur, `7760000.pinctrl`). They extend the same callbacks to every `lpass-lpi`
+SoC, including `pinctrl-sm8550-lpass-lpi` on X1E/X1P (`6e80000.pinctrl`), which
+stayed active across sleep on a Surface Laptop 7. All 13 `lpass-lpi` objects
+build with `-Werror` against `7.3.8-26-omarchy`; the X1 change has not been
+tested on hardware.
+
+Verified with the earlier `sm8650`-only patch on ASUS Zenbook A14 UX3407NA
+(`7.3.8-23-omarchy` with all six modules rebuilt from the patched `7.3.8`
+sources): all LPASS clocks drop to `0` during
 `s2idle`, `qcom_stats` reaches 99.0% APSS / 98.8% CXSD / 98.8% AOSD / 98.8% DDR
 collapse, and WCD9378, speakers, internal microphones, Wi-Fi, and Bluetooth all
-resume cleanly without unbinding the codec. Drop once upstream adds system sleep
-PM to these three drivers.
+resume cleanly without unbinding the codec. Drop `3115` and `3116` once the base
+kernel carries them, and `3113` and `3114` once upstream adds system sleep PM to
+those drivers.
