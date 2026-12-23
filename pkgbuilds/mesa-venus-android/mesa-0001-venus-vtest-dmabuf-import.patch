@@ -1,0 +1,186 @@
+diff --git a/src/virtio/vtest/vtest_protocol.h b/src/virtio/vtest/vtest_protocol.h
+--- a/src/virtio/vtest/vtest_protocol.h
++++ b/src/virtio/vtest/vtest_protocol.h
+@@ -93,6 +93,7 @@
+ #define VCMD_DRM_SYNC_QUERY 36
+ #define VCMD_DRM_SYNC_TRANSFER 37
+ #define VCMD_RESOURCE_EXPORT_FD 38
++#define VCMD_RESOURCE_IMPORT_BLOB 39
+ 
+ #define VCMD_RES_CREATE_SIZE 10
+ #define VCMD_RES_CREATE_RES_HANDLE 0 /* must be 0 since protocol version 3 */
+@@ -349,4 +350,10 @@
+ #define VCMD_RESOURCE_EXPORT_FD_RES_HANDLE 0
+ /* rsp fd */
+ 
++#define VCMD_RES_IMPORT_BLOB_SIZE 3
++#define VCMD_RES_IMPORT_BLOB_SIZE_LO 0
++#define VCMD_RES_IMPORT_BLOB_SIZE_HI 1
++#define VCMD_RES_IMPORT_BLOB_FD_TYPE 2
++/* req fd, rsp res_id */
++
+ #endif /* VTEST_PROTOCOL */
+diff --git a/src/virtio/vulkan/vn_renderer_vtest.c b/src/virtio/vulkan/vn_renderer_vtest.c
+--- a/src/virtio/vulkan/vn_renderer_vtest.c
++++ b/src/virtio/vulkan/vn_renderer_vtest.c
+@@ -106,7 +106,7 @@
+    char *ptr = buf;
+    do {
+       const ssize_t ret = read(vtest->sock_fd, ptr, size);
+-      if (unlikely(ret < 0)) {
++      if (unlikely(ret <= 0)) {
+          vn_log(vtest->instance,
+                 "lost connection to rendering server on %zu read %zi %d",
+                 size, ret, errno);
+@@ -149,6 +149,38 @@
+    return *((int *)CMSG_DATA(cmsg));
+ }
+ 
++static void
++vtest_send_fd(struct vtest *vtest, int fd)
++{
++   char cmsg_buf[CMSG_SPACE(sizeof(int))];
++   char dummy = 0;
++   struct msghdr msg = {
++      .msg_iov =
++         &(struct iovec){
++            .iov_base = &dummy,
++            .iov_len = sizeof(dummy),
++         },
++      .msg_iovlen = 1,
++      .msg_control = cmsg_buf,
++      .msg_controllen = sizeof(cmsg_buf),
++   };
++
++   struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
++   cmsg->cmsg_level = SOL_SOCKET;
++   cmsg->cmsg_type = SCM_RIGHTS;
++   cmsg->cmsg_len = CMSG_LEN(sizeof(int));
++   *((int *)CMSG_DATA(cmsg)) = fd;
++
++   ssize_t ret;
++   do {
++      ret = sendmsg(vtest->sock_fd, &msg, 0);
++   } while (ret < 0 && errno == EINTR);
++   if (unlikely(ret < 0)) {
++      vn_log(vtest->instance, "sendmsg failed: %s", strerror(errno));
++      abort();
++   }
++}
++
+ static void
+ vtest_write(struct vtest *vtest, const void *buf, size_t size)
+ {
+@@ -355,6 +387,36 @@
+    return res_id;
+ }
+ 
++static uint32_t
++vtest_vcmd_resource_import_blob(struct vtest *vtest,
++                                VkDeviceSize size,
++                                uint32_t fd_type,
++                                int fd)
++{
++   uint32_t vtest_hdr[VTEST_HDR_SIZE];
++   uint32_t vcmd_res_import_blob[VCMD_RES_IMPORT_BLOB_SIZE];
++
++   vtest_hdr[VTEST_CMD_LEN] = VCMD_RES_IMPORT_BLOB_SIZE;
++   vtest_hdr[VTEST_CMD_ID] = VCMD_RESOURCE_IMPORT_BLOB;
++
++   vcmd_res_import_blob[VCMD_RES_IMPORT_BLOB_SIZE_LO] = (uint32_t)size;
++   vcmd_res_import_blob[VCMD_RES_IMPORT_BLOB_SIZE_HI] =
++      (uint32_t)(size >> 32);
++   vcmd_res_import_blob[VCMD_RES_IMPORT_BLOB_FD_TYPE] = fd_type;
++
++   vtest_write(vtest, vtest_hdr, sizeof(vtest_hdr));
++   vtest_write(vtest, vcmd_res_import_blob, sizeof(vcmd_res_import_blob));
++   vtest_send_fd(vtest, fd);
++
++   vtest_read(vtest, vtest_hdr, sizeof(vtest_hdr));
++   assert(vtest_hdr[VTEST_CMD_LEN] == 1);
++   assert(vtest_hdr[VTEST_CMD_ID] == VCMD_RESOURCE_IMPORT_BLOB);
++
++   uint32_t res_id;
++   vtest_read(vtest, &res_id, sizeof(res_id));
++   return res_id;
++}
++
+ static void
+ vtest_vcmd_resource_unref(struct vtest *vtest, uint32_t res_id)
+ {
+@@ -744,6 +806,57 @@
+    return VK_SUCCESS;
+ }
+ 
++static VkResult
++vtest_bo_create_from_dma_buf(struct vn_renderer *renderer,
++                             VkDeviceSize size,
++                             int fd,
++                             VkMemoryPropertyFlags flags,
++                             struct vn_renderer_bo **out_bo)
++{
++   struct vtest *vtest = (struct vtest *)renderer;
++
++   if (!size) {
++      const off_t probed = lseek(fd, 0, SEEK_END);
++      if (probed > 0) {
++         size = (VkDeviceSize)probed;
++         lseek(fd, 0, SEEK_SET);
++      } else {
++         size = 4096;
++      }
++   }
++
++   const int res_fd = os_dupfd_cloexec(fd);
++   if (res_fd < 0)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++   const uint32_t blob_flags =
++      vtest_bo_blob_flags(flags, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT);
++
++   mtx_lock(&vtest->sock_mutex);
++   const uint32_t res_id =
++      vtest_vcmd_resource_import_blob(vtest, size, 1, fd);
++   mtx_unlock(&vtest->sock_mutex);
++   if (!res_id) {
++      close(res_fd);
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++   }
++
++   struct vtest_bo *bo = util_sparse_array_get(&vtest->bo_array, res_id);
++   *bo = (struct vtest_bo){
++      .base = {
++         .refcount = VN_REFCOUNT_INIT(1),
++         .res_id = res_id,
++         .mmap_size = size,
++      },
++      .res_fd = res_fd,
++      .blob_flags = blob_flags,
++   };
++
++   *out_bo = &bo->base;
++
++   return VK_SUCCESS;
++}
++
+ static void
+ vtest_shmem_destroy_now(struct vn_renderer *renderer,
+                         struct vn_renderer_shmem *_shmem)
+@@ -886,7 +999,7 @@
+    info->pci.vendor_id = VTEST_PCI_VENDOR_ID;
+    info->pci.device_id = VTEST_PCI_DEVICE_ID;
+ 
+-   info->has_dma_buf_import = false;
++   info->has_dma_buf_import = true;
+    info->has_external_sync = false;
+    info->has_timeline_sync = !VN_PERF(NO_TIMELINE_SYNC);
+    info->has_implicit_fencing = false;
+@@ -1032,7 +1145,7 @@
+ 
+    vtest->base.bo_ops.create_from_device_memory =
+       vtest_bo_create_from_device_memory;
+-   vtest->base.bo_ops.create_from_dma_buf = NULL;
++   vtest->base.bo_ops.create_from_dma_buf = vtest_bo_create_from_dma_buf;
+    vtest->base.bo_ops.destroy = vtest_bo_destroy;
+    vtest->base.bo_ops.export_dma_buf = vtest_bo_export_dma_buf;
+    vtest->base.bo_ops.export_sync_file =

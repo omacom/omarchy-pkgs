@@ -1,0 +1,163 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Birk Skyum <birk.skyum@pm.me>
+Date: Fri, 11 Dec 2026 21:12:59 +0100
+Subject: [PATCH] wifi: ath12k: query and cache TX power per link vif
+
+On WCN7850, MLO links on different bands share one struct ath12k but use
+different firmware pdevs. A TX power query selects the first started vif
+and caches the reply for five seconds on the shared radio. A query for
+the other link can therefore report the first link's power.
+
+For a started link on single_pdev_only hardware, select the firmware
+pdev from that link's channel. Cache the value on the link vif and
+invalidate it at vdev start, restart and stop. Use the link
+configuration for the fallback when available.
+
+During a four-stream TCP transfer on 7.3.8 the 2.4 GHz link reported 5
+dBm while the 5 GHz link reported 17 dBm. At idle the 2.4 GHz value
+returned to 20 dBm. This only changes the power reported to userspace.
+
+Tested-on: WCN7850 hw2.0 PCI WLAN.HMT.1.1.c7-00108-QCAHMTSWPL_V1.0_V2.0_SILICONZ_UPSTREAM-3
+
+Fixes: e92c658b056b ("wifi: ath12k: add get_txpower mac ops")
+---
+ drivers/net/wireless/ath/ath12k/core.h |  4 ++--
+ drivers/net/wireless/ath/ath12k/mac.c  | 27 ++++++++++++++++-----------
+ 2 files changed, 18 insertions(+), 13 deletions(-)
+
+diff --git a/drivers/net/wireless/ath/ath12k/core.h b/drivers/net/wireless/ath/ath12k/core.h
+index 99d71da..fef0d67 100644
+--- a/drivers/net/wireless/ath/ath12k/core.h
++++ b/drivers/net/wireless/ath/ath12k/core.h
+@@ -312,6 +312,8 @@ struct ath12k_link_vif {
+ 
+ 	struct wmi_wmm_params_all_arg wmm_params;
+ 	struct list_head list;
++	u32 chan_tx_pwr;
++	unsigned long last_tx_power_update;
+ 
+ 	bool is_created;
+ 	bool is_started;
+@@ -650,7 +652,6 @@ struct ath12k {
+ 	u32 txpower_limit_5g;
+ 	u32 txpower_scale;
+ 	u32 power_scale;
+-	u32 chan_tx_pwr;
+ 	u32 rts_threshold;
+ 	u32 num_stations;
+ 	u32 max_num_stations;
+@@ -758,7 +759,6 @@ struct ath12k {
+ 	u32 mlo_setup_status;
+ 	u8 ftm_msgref;
+ 	struct ath12k_fw_stats fw_stats;
+-	unsigned long last_tx_power_update;
+ 
+ 	s8 max_allowed_tx_power;
+ 	struct ath12k_pdev_rssi_offsets rssi_info;
+diff --git a/drivers/net/wireless/ath/ath12k/mac.c b/drivers/net/wireless/ath/ath12k/mac.c
+index bbdbae9..b80ea4e 100644
+--- a/drivers/net/wireless/ath/ath12k/mac.c
++++ b/drivers/net/wireless/ath/ath12k/mac.c
+@@ -1570,6 +1570,7 @@ int ath12k_mac_vdev_stop(struct ath12k_link_vif *arvif)
+ 	WARN_ON(ar->num_started_vdevs == 0);
+ 
+ 	ar->num_started_vdevs--;
++	arvif->chan_tx_pwr = ATH12K_PDEV_TX_POWER_INVALID;
+ 	ath12k_dbg(ar->ab, ATH12K_DBG_MAC, "vdev %pM stopped, vdev_id %d\n",
+ 		   ahvif->vif->addr, arvif->vdev_id);
+ 
+@@ -4232,6 +4233,7 @@ static void ath12k_mac_init_arvif(struct ath12k_vif *ahvif,
+ 
+ 	arvif->ahvif = ahvif;
+ 	arvif->link_id = _link_id;
++	arvif->chan_tx_pwr = ATH12K_PDEV_TX_POWER_INVALID;
+ 
+ 	/* Protects the datapath stats update on a per link basis */
+ 	spin_lock_init(&arvif->link_stats_lock);
+@@ -5504,6 +5506,7 @@ int ath12k_mac_op_get_txpower(struct ieee80211_hw *hw,
+ {
+ 	struct ath12k_vif *ahvif = ath12k_vif_to_ahvif(vif);
+ 	struct ath12k_fw_stats_req_params params = {};
++	struct ieee80211_bss_conf *link_conf;
+ 	struct ath12k_fw_stats_pdev *pdev;
+ 	struct ath12k_hw *ah = hw->priv;
+ 	struct ath12k_link_vif *arvif;
+@@ -5532,13 +5535,16 @@ int ath12k_mac_op_get_txpower(struct ieee80211_hw *hw,
+ 		return -EAGAIN;
+ 
+ 	/* Limit the requests to Firmware for fetching the tx power */
+-	if (ar->chan_tx_pwr != ATH12K_PDEV_TX_POWER_INVALID &&
++	if (arvif->chan_tx_pwr != ATH12K_PDEV_TX_POWER_INVALID &&
+ 	    time_before(jiffies,
+ 			msecs_to_jiffies(ATH12K_PDEV_TX_POWER_REFRESH_TIME_MSECS) +
+-					 ar->last_tx_power_update))
++					 arvif->last_tx_power_update))
+ 		goto send_tx_power;
+ 
+-	params.pdev_id = ath12k_mac_get_target_pdev_id(ar);
++	if (ab->hw_params->single_pdev_only && arvif->is_started)
++		params.pdev_id = ath12k_mac_get_target_pdev_id_from_vif(arvif);
++	else
++		params.pdev_id = ath12k_mac_get_target_pdev_id(ar);
+ 	params.vdev_id = arvif->vdev_id;
+ 	params.stats_id = WMI_REQUEST_PDEV_STAT;
+ 	ret = ath12k_mac_get_fw_stats(ar, &params);
+@@ -5556,20 +5562,21 @@ int ath12k_mac_op_get_txpower(struct ieee80211_hw *hw,
+ 	}
+ 
+ 	/* tx power reported by firmware is in units of 0.5 dBm */
+-	ar->chan_tx_pwr = pdev->chan_tx_power / 2;
++	arvif->chan_tx_pwr = pdev->chan_tx_power / 2;
+ 	spin_unlock_bh(&ar->data_lock);
+-	ar->last_tx_power_update = jiffies;
++	arvif->last_tx_power_update = jiffies;
+ 	ath12k_fw_stats_reset(ar);
+ 
+ send_tx_power:
+-	*dbm = ar->chan_tx_pwr;
++	*dbm = arvif->chan_tx_pwr;
+ 	ath12k_dbg(ar->ab, ATH12K_DBG_MAC, "txpower fetched from firmware %d dBm\n",
+ 		   *dbm);
+ 	return 0;
+ 
+ err_fallback:
+-	/* We didn't get txpower from FW. Hence, relying on vif->bss_conf.txpower */
+-	*dbm = vif->bss_conf.txpower;
++	/* We didn't get txpower from FW. Rely on link_conf->txpower. */
++	link_conf = ath12k_mac_get_link_bss_conf(arvif);
++	*dbm = link_conf ? link_conf->txpower : vif->bss_conf.txpower;
+ 	ath12k_dbg(ar->ab, ATH12K_DBG_MAC, "txpower from firmware NaN, reported %d dBm\n",
+ 		   *dbm);
+ 	return 0;
+@@ -9843,7 +9850,6 @@ static int ath12k_mac_start(struct ath12k *ar)
+ 	ar->num_created_vdevs = 0;
+ 	ar->num_peers = 0;
+ 	ar->allocated_vdev_map = 0;
+-	ar->chan_tx_pwr = ATH12K_PDEV_TX_POWER_INVALID;
+ 
+ 	spin_lock_bh(&ar->data_lock);
+ 	ar->incumbent_signal_interference.handling_in_progress = false;
+@@ -11217,7 +11223,6 @@ int ath12k_mac_op_add_chanctx(struct ieee80211_hw *hw,
+ 	 */
+ 	ar->rx_channel = ctx->def.chan;
+ 	spin_unlock_bh(&ar->data_lock);
+-	ar->chan_tx_pwr = ATH12K_PDEV_TX_POWER_INVALID;
+ 
+ 	return 0;
+ }
+@@ -11247,7 +11252,6 @@ void ath12k_mac_op_remove_chanctx(struct ieee80211_hw *hw,
+ 	 */
+ 	ar->rx_channel = NULL;
+ 	spin_unlock_bh(&ar->data_lock);
+-	ar->chan_tx_pwr = ATH12K_PDEV_TX_POWER_INVALID;
+ }
+ EXPORT_SYMBOL(ath12k_mac_op_remove_chanctx);
+ 
+@@ -11487,6 +11491,7 @@ ath12k_mac_vdev_start_restart(struct ath12k_link_vif *arvif,
+ 
+ 	if (!restart)
+ 		ar->num_started_vdevs++;
++	arvif->chan_tx_pwr = ATH12K_PDEV_TX_POWER_INVALID;
+ 	ath12k_dbg(ab, ATH12K_DBG_MAC,  "vdev %pM started, vdev_id %d\n",
+ 		   ahvif->vif->addr, arvif->vdev_id);
+ 
