@@ -6,7 +6,7 @@ set -euo pipefail
 
 REPO_ROOT=$(realpath "${BASH_SOURCE[0]%/*}/..")
 PKGBUILDS=${1:-"$REPO_ROOT/pkgbuilds"}
-KERNELS=(linux-omarchy linux-omarchy-eevdf linux-omarchy-muqss)
+KERNELS=(linux-omarchy-modules linux-omarchy-eevdf-modules linux-omarchy-muqss-modules)
 
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 

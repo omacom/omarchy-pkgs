@@ -2,7 +2,7 @@
 set -euo pipefail
 shopt -s inherit_errexit
 
-# Every x86_64 linux-omarchy recipe builds its $kernel-nvidia-580xx modules from
+# Every x86_64 linux-omarchy-modules recipe builds its $kernel-nvidia-580xx modules from
 # the closed R580 driver that nvidia-580xx-utils ships (with the same kernel
 # patches in the same order), and lib32-nvidia-580xx-utils pins the same release.
 # A driver update that misses any of them ships modules that no longer match
@@ -11,7 +11,7 @@ shopt -s inherit_errexit
 REPO_ROOT=$(realpath "${BASH_SOURCE[0]%/*}/..")
 PKGBUILDS=${1:-"$REPO_ROOT/pkgbuilds"}
 UTILS="$PKGBUILDS/nvidia-580xx-utils"
-KERNELS=(linux-omarchy linux-omarchy-eevdf linux-omarchy-muqss)
+KERNELS=(linux-omarchy-modules linux-omarchy-eevdf-modules linux-omarchy-muqss-modules)
 SIBLINGS=(lib32-nvidia-580xx-utils)
 export CARCH=x86_64
 
@@ -66,13 +66,13 @@ for kernel in "${KERNELS[@]}"; do
   while IFS= read -r line; do
     case $line in
       nvidia580ver=*) found=${line#nvidia580ver=} ;;
-      pkgname="$kernel-nvidia-580xx") has_split=1 ;;
+      pkgname="${kernel%-modules}-nvidia-580xx") has_split=1 ;;
       source=nvidia580-*.patch) kernel_patches+=("${line#source=}") ;;
     esac
   done <<<"$meta"
 
   [[ $found == "$version" ]] || fail "$kernel builds NVIDIA 580xx ${found:-nothing}, nvidia-580xx-utils is $version"
-  (( has_split )) || fail "$kernel does not declare split package $kernel-nvidia-580xx"
+  (( has_split )) || fail "$kernel does not declare split package ${kernel%-modules}-nvidia-580xx"
 
   expected_patches=()
   for patch in "${utils_patches[@]}"; do
