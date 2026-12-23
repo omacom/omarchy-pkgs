@@ -1,0 +1,150 @@
+drm: respect the explicit device list on GPU hot-add when requested
+
+A late native GPU can appear while the boot splash is still using the
+firmware framebuffer. Opening it immediately can keep the splash
+running with the firmware scale after the firmware device goes away.
+Let the splash apply its explicit list to new GPUs so it can restart
+on native KMS with the right scale. Keep the default GPU hot-add
+policy and connector hotplug on opened GPUs unchanged.
+
+--- a/docs/env.md
++++ b/docs/env.md
+@@ -4,7 +4,8 @@
+ 
+ ### DRM
+ 
+-`AQ_DRM_DEVICES` -> Set an explicit list of DRM devices (GPUs) to use. It's a colon-separated list of paths, with the first being the primary. E.g. `/dev/dri/card1:/dev/dri/card0`
++`AQ_DRM_DEVICES` -> Set an explicit list of DRM devices (GPUs) to use. It's a colon-separated list of paths, with the first being the primary. E.g. `/dev/dri/card1:/dev/dri/card0`. Paths containing `:` need a colon-free symlink.
++`AQ_DRM_DEVICES_STRICT` -> Apply `AQ_DRM_DEVICES` to newly added GPUs too. No effect if the list is unset or on connector hotplug for an opened GPU. A selected symlink must resolve when the GPU's udev add event is handled.
+ `AQ_NO_ATOMIC` -> Disables drm atomic modesetting
+ `AQ_MGPU_NO_EXPLICIT` -> Disables explicit syncing on mgpu buffers
+ `AQ_NO_MODIFIERS` -> Disables modifiers for DRM buffers
+--- a/src/backend/Backend.cpp
++++ b/src/backend/Backend.cpp
+@@ -14,6 +14,7 @@
+ #include <unistd.h>
+ 
+ #include "Logger.hpp"
++#include "drm/DeviceSelection.hpp"
+ 
+ using namespace Hyprutils::Memory;
+ using namespace Hyprutils::OS;
+@@ -323,6 +324,11 @@
+     if (handedOff)
+         return;
+ 
++    if (!DRM::allowsGpuHotplug(*this, path)) {
++        log(AQ_LOG_DEBUG, std::format("backend: ignoring GPU {} outside AQ_DRM_DEVICES", path));
++        return;
++    }
++
+     const auto primary    = std::ranges::find_if(implementations, [](SP<IBackendImplementation> value) { return value->type() == Aquamarine::AQ_BACKEND_DRM; });
+     const auto primaryDrm = primary != implementations.end() ? ((Aquamarine::CDRMBackend*)(*primary).get())->self.lock() : nullptr;
+ 
+--- a/src/backend/drm/DRM.cpp
++++ b/src/backend/drm/DRM.cpp
+@@ -7,6 +7,7 @@
+ #include <aquamarine/allocator/GBM.hpp>
+ #include <aquamarine/allocator/DRMDumb.hpp>
+ #include <cstdint>
++#include <cstdlib>
+ #include <format>
+ #include <hyprutils/math/Mat3x3.hpp>
+ #include <hyprutils/memory/Atomic.hpp>
+@@ -33,6 +34,7 @@
+ #include <libdisplay-info/edid.h>
+ }
+ 
++#include "DeviceSelection.hpp"
+ #include "Props.hpp"
+ #include "FormatUtils.hpp"
+ #include "Shared.hpp"
+@@ -132,6 +134,36 @@
+     return num;
+ }
+ 
++static std::string canonicalDrmPath(CBackend& backend, const std::string& path) {
++    std::error_code ec;
++    const auto      canonical = std::filesystem::canonical(path, ec);
++    if (!ec)
++        return canonical.string();
++
++    backend.log(AQ_LOG_ERROR, std::format("drm: Failed to canonicalize path {}", path));
++    return path;
++}
++
++static Hyprutils::String::CVarList explicitDrmDevices(CBackend& backend, const char* list) {
++    Hyprutils::String::CVarList devices(list, 0, ':', true);
++    for (auto& path : devices)
++        path = canonicalDrmPath(backend, path);
++
++    return devices;
++}
++
++bool Aquamarine::DRM::allowsGpuHotplug(CBackend& backend, const std::string& path) {
++    if (!envEnabled("AQ_DRM_DEVICES_STRICT"))
++        return true;
++
++    const auto* list = getenv("AQ_DRM_DEVICES");
++    if (!list)
++        return true;
++
++    const auto devices = explicitDrmDevices(backend, list);
++    return std::ranges::find(devices, canonicalDrmPath(backend, path)) != devices.end();
++}
++
+ static std::vector<SP<CSessionDevice>> scanGPUs(SP<CBackend> backend) {
+     auto enumerate = enumDRMCards(backend->session->udevHandle);
+ 
+@@ -216,35 +248,12 @@
+     auto                            explicitGpus = getenv("AQ_DRM_DEVICES");
+     if (explicitGpus) {
+         backend->log(AQ_LOG_DEBUG, std::format("drm: Explicit device list {}", explicitGpus));
+-        Hyprutils::String::CVarList explicitDevices(explicitGpus, 0, ':', true);
+-
+-        // Iterate over GPUs and canonicalize the paths
+-        for (auto& d : explicitDevices) {
+-            std::error_code ec;
+-
+-            auto            canonicalFilePath = std::filesystem::canonical(d, ec);
+-
+-            // If there is an error, log and continue.
+-            // TODO: Verify that the path is a valid DRM device. (https://gitlab.freedesktop.org/wlroots/wlroots/-/blob/master/backend/session/session.c?ref_type=heads#L369-387)
+-            if (ec) {
+-                backend->log(AQ_LOG_ERROR, std::format("drm: Failed to canonicalize path {}", d));
+-                continue;
+-            }
+-
+-            d = canonicalFilePath.string();
+-        }
++        const auto explicitDevices = explicitDrmDevices(*backend, explicitGpus);
+ 
+         for (auto const& d : explicitDevices) {
+             bool found = false;
+             for (auto const& vd : devices) {
+-                std::error_code ec;
+-                auto            canonicalFilePath = std::filesystem::canonical(vd->path, ec);
+-                if (ec) {
+-                    backend->log(AQ_LOG_ERROR, std::format("drm: Failed to canonicalize path {}", d));
+-                    canonicalFilePath = vd->path;
+-                }
+-
+-                if (canonicalFilePath == d) {
++                if (canonicalDrmPath(*backend, vd->path) == d) {
+                     vecDevices.emplace_back(vd);
+                     found = true;
+                     break;
+--- /dev/null
++++ b/src/backend/drm/DeviceSelection.hpp
+@@ -0,0 +1,11 @@
++#pragma once
++
++#include <string>
++
++namespace Aquamarine {
++    class CBackend;
++
++    namespace DRM {
++        bool allowsGpuHotplug(CBackend& backend, const std::string& path);
++    }
++}
