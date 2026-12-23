@@ -961,3 +961,7 @@ rebuilt from the patched `7.3.8` sources): all LPASS clocks drop to `0` during
 collapse, and WCD9378, speakers, internal microphones, Wi-Fi, and Bluetooth all
 resume cleanly without unbinding the codec. Drop once upstream adds system sleep
 PM to these three drivers.
+
+### Samsung USB-C source attach (`3116`)
+
+`3116` lets `samsung-emuec` take VBUS as an attached source. On a Galaxy Book4 Edge 16 bit 4 of `BC_STATUS`, which the driver waited for, stays clear with a USB stick in the port, so the port stayed in device mode and the stick was never detected. The Galaxy Book4 Edge 14 and 15 use the same driver and are untested with it.
