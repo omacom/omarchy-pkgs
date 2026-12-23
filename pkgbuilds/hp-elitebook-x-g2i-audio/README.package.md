@@ -19,10 +19,12 @@ Omarchy default kernel:
 | `0532-asoc-ptl-match-hp-elitebook-x-g2i` | Adds the match-table entry for the board's RT712 (link 3) + quad TAS2783A (link 2). Without it SOF falls back to a barebones machine driver and never instantiates the amps. The array lists the amps L,R,L,R by physical side, which is load-bearing for stereo. |
 | `0533-soundwire-stream-second-dai-ports` | Stops a second DAI joining a stream from overwriting the first DAI's port config. Not board-specific. |
 | `0536-sof-sdw-four-amp-two-pdis` | Gives the amp dai_link two CPU pins, which selects the `sdca-2amp` topology. |
-| `0540-tas2783-firmware-described-whole-port` | Keeps the whole two-channel port on an amp the BIOS describes (BIOS 01.02.02). Each amp then takes its own side, as its firmware image selects. |
 
-On a BIOS that does not describe the amps (01.01.18), the driver gives each amp
-one channel itself; that is upstream since 7.3 (`173cb3147ba2`). The card
+On a BIOS that describes the amps (01.02.02), each amp keeps the whole
+two-channel port and takes its own side, as its firmware image selects. The
+Omarchy kernel series has that guard in `0516-asoc-fixes-7`. On a BIOS that
+does not describe the amps (01.01.18), the driver gives each amp one channel
+itself; that is upstream since 7.3 (`173cb3147ba2`). The card
 reports `spk:tas2783` (the TAS2783A component name) from 7.2 on. The remaining
 tas2783 patches in `linux-omarchy` (`0534`, `0535`, `0537`-`0539`, `0541`)
 cover resume, the factory calibration and the volume controls, and are
@@ -117,7 +119,7 @@ retires a layer when it lands:
 | TAS2783A component name | Linux, `sound/soc/sdw_utils/soc_sdw_utils.c` | merged, `79bec4638` |
 | Second-DAI port overwrite | Linux, `drivers/soundwire/stream.c` | ported, not posted; a general bug |
 | Two-PDI amp split | Linux, `sof_sdw.c` | ported, not posted |
-| Whole port for a described amp | Linux, `tas2783-sdw.c` | upstream in another form for 7.4 (`5310547c148b`, `29993a4d8c8d`) |
+| Whole port for a described amp | Linux, `tas2783-sdw.c` | upstream in another form for 7.4 (`5310547c148b`, `29993a4d8c8d`); in `linux-omarchy` through `0516-asoc-fixes-7` |
 | Firmware naming | `linux-firmware` / `tas2783-sdw.c` | reworked in the sound tree for 7.5 (`9d28c97118`) |
 | Speaker device definition | `alsa-ucm-conf` | generic `tas2783.conf` merged (`182d0122`), not in a release |
 
