@@ -3,9 +3,12 @@
 Builds and installs the `aarch64` Flatpak GL extension
 `org.freedesktop.Platform.GL.aurora//26.08` from the exact `omacom/mesa` commit
 shipped by `pkgbuilds/mesa-aurora` (enforced by
-`tests/aurora-edge/metadata.py`), giving Flatpak apps hardware OpenGL/EGL and
-Vulkan (Borealis/Honeykrisp) acceleration on Apple Silicon running
-`linux-aurora` 7.3.
+`tests/aurora-edge/metadata.py`), giving Flatpak apps on the `26.08` runtime
+hardware OpenGL/EGL and Vulkan (Borealis/Honeykrisp) acceleration on Apple
+Silicon running `linux-aurora` 7.3. Only apps on the `26.08` runtime (or
+runtimes based on it, such as GNOME 51) are GPU-accelerated. Apps on `25.08`
+stay on `GL.default`, which rendered with llvmpipe for both OpenGL and Vulkan
+when tested on an M1 Pro and an M3.
 
 ## How activation works
 
@@ -25,7 +28,8 @@ Vulkan (Borealis/Honeykrisp) acceleration on Apple Silicon running
   re-enables in a session that already has `FLATPAK_GL_DRIVERS` take effect
   without logging out.
 - `VK_DRIVER_FILES` is intentionally not set globally so runtime branches
-  without `GL.aurora` (such as `25.08`) keep their own Vulkan ICDs. On `26.08`,
+  without `GL.aurora` (such as `25.08`, which renders in software) keep their
+  own Vulkan ICDs. On `26.08`,
   `GL.aurora`'s priority-10 `aurora_icd.aarch64.json` and non-ICD
   `asahi_icd.aarch64.json` shadow mask win the merged directory directly.
 - `LD_LIBRARY_PATH` is intentionally not set globally so apps' own
@@ -61,7 +65,9 @@ Vulkan (Borealis/Honeykrisp) acceleration on Apple Silicon running
   session ended uncleanly and `aurora-flatpak-gl` was removed before that user
   logged back in, remove Aurora's mirrored override lines (avoiding
   `flatpak override --unset-env`, which writes `[Context] unset-environment=`
-  and would opt out of future reinstalls) with:
+  and would opt out of future reinstalls) with the commands below. Skip the
+  `sed` command if the overrides file is a symlink: Aurora leaves symlinked
+  override files alone, and `sed -i` would replace the link with a regular file.
   ```bash
   sed -i -E '\#^(LIBGL_DRIVERS_PATH|__EGL_VENDOR_LIBRARY_FILENAMES)=/usr/lib/aarch64-linux-gnu/GL/#d' \
     "${FLATPAK_USER_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/flatpak}/overrides/global"
