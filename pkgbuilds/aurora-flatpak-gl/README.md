@@ -57,6 +57,12 @@ when tested on an M1 Pro and an M3.
 - **Per-user opt-out:** because `aurora-flatpak-gl-user.service` is
   vendor-enabled, disabling it for a single user account requires masking it:
   `systemctl --user mask --now aurora-flatpak-gl-user.service`.
+- **Per-app exceptions:** set per-app overrides for `LIBGL_DRIVERS_PATH` or
+  `__EGL_VENDOR_LIBRARY_FILENAMES` as the desktop user with `--user` (for
+  example `flatpak override --user --env=LIBGL_DRIVERS_PATH=... <app-id>`).
+  Flatpak merges overrides in the order system global, system per-app, user
+  global, then user per-app, so the mirrored user `global` defaults take
+  precedence over a `--system` per-app override for the same key.
 - **Branch retirement:** when a future package drops an older runtime branch
   (for example moving from `26.08` to `27.08`), `enable` unpins the retired
   installed branch without uninstalling it so apps still using the old runtime
