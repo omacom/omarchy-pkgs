@@ -125,9 +125,10 @@ responses. Run it before merging a change.
 
 The box also keeps the repo's clock. GitHub's `on: schedule` started these
 workflows 3 to 7 hours late and fired an hourly one about once every four
-hours, so they have no cron. A systemd timer per schedule runs
-`ci/dispatch.sh <name>`, which starts the workflow with `workflow_dispatch`
-on `master`.
+hours, so the sync and builder-image workflows have no GitHub cron (`check-shadowed.yml`
+and `simulate-world.yml` retain their GitHub `on: schedule` as a backstop). A
+systemd timer per schedule runs `ci/dispatch.sh <name>`, which starts the
+workflow with `workflow_dispatch` on `master`.
 
 | Timer | UTC | Starts |
 |---|---|---|
@@ -136,7 +137,9 @@ on `master`.
 | `omarchy-dispatch-sync-six-hourly` | 00:20, 06:20, 12:20, 18:20 | `sync-upstream.yml`, `cadence=six-hourly` |
 | `omarchy-dispatch-sync-rebuilds` | every hour at :50 | `sync-rebuilds.yml` |
 | `omarchy-dispatch-builder-images` | 04:23 | `builder-images.yml` |
-| `omarchy-rebuilds-on-mirror-sync` | every five minutes from :02 | `sync-rebuilds.yml`, when the edge mirror's `lastsync` moved (`dispatch-on-mirror-sync.sh`) |
+| `omarchy-dispatch-check-shadowed` | every two hours at :15 | `check-shadowed.yml`, `scheduled=true` |
+| `omarchy-dispatch-simulate-world` | every four hours at :17 | `simulate-world.yml`, `scheduled=true` |
+| `omarchy-rebuilds-on-mirror-sync` | every five minutes from :02 | `sync-rebuilds.yml`, when `mirror.omarchy.org` or `arm-mirror.omarchy.org`'s `lastsync` moved (`dispatch-on-mirror-sync.sh`) |
 
 ```bash
 systemctl list-timers 'omarchy-*'                           # Next and last run
