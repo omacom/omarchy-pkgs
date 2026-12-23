@@ -961,3 +961,7 @@ rebuilt from the patched `7.3.8` sources): all LPASS clocks drop to `0` during
 collapse, and WCD9378, speakers, internal microphones, Wi-Fi, and Bluetooth all
 resume cleanly without unbinding the codec. Drop once upstream adds system sleep
 PM to these three drivers.
+
+### Galaxy Book4 Edge 16 camera link timing (`3117`)
+
+`3117` takes 6 off the CSIPHY settle count camss calculates, on the Samsung Galaxy Book4 Edge 16 only. With the calculated 18 its front camera (OV02C10, two lanes at 800 Mbps) delivers one frame or none, with thousands of CRC errors, while the nine values tried from 0 to 17 receive cleanly. The patch gives 12, and ten starts out of ten then deliver every frame. A Yoga Slim 7x with the same sensor and link works with the calculated count, so other laptops keep it.
