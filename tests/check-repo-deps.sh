@@ -10,15 +10,17 @@ CHECK="$ROOT/helpers/check-repo-deps.py"
 pass() { echo "PASS: $1"; }
 fail() { echo "FAIL: $1"; cat "$T/out"; exit 1; }
 
-make_db() { # make_db <db> "name version [dependency...]"...
-  local db=$1 stage entry name ver
+make_db() { # make_db <db> "name[:base] version [dependency...]"...
+  local db=$1 stage entry name base ver deps
   shift
   stage=$(mktemp -d "$T/stage.XXXXXX")
   for entry in "$@"; do
     read -r name ver deps <<<"$entry"
+    base=${name#*:}
+    name=${name%%:*}
     mkdir -p "$stage/$name-$ver"
     {
-      printf '%%FILENAME%%\n%s-%s-any.pkg.tar.zst\n\n%%NAME%%\n%s\n\n%%BASE%%\n%s\n\n%%VERSION%%\n%s\n\n' "$name" "$ver" "$name" "$name" "$ver"
+      printf '%%FILENAME%%\n%s-%s-any.pkg.tar.zst\n\n%%NAME%%\n%s\n\n%%BASE%%\n%s\n\n%%VERSION%%\n%s\n\n' "$name" "$ver" "$name" "$base" "$ver"
       [[ -z ${deps:-} ]] || printf '%%DEPENDS%%\n%s\n\n' "${deps// /$'\n'}"
     } >"$stage/$name-$ver/desc"
   done
@@ -143,3 +145,40 @@ status=0; python3 "$CHECK" --reverse "$T/rev/pacman.conf" "$T/missing-sync" "$T/
   && { status=0; python3 "$CHECK" --reverse "$T/rev/pacman.conf" "$T/rev/sync" "$T/rev/pkgs/missing.pkg.tar.zst" >"$T/out" 2>&1 || status=$?; (( status == 2 )) && grep -q 'no package at .*/missing.pkg.tar.zst' "$T/out"; } \
   && { printf '[options]\n' >"$T/rev/empty.conf"; status=0; python3 "$CHECK" --reverse "$T/rev/empty.conf" "$T/rev/sync" "$T/rev/pkgs/foo.pkg.tar.zst" >"$T/out" 2>&1 || status=$?; (( status == 2 )) && grep -q 'no repositories in .*/empty.conf' "$T/out"; } \
   && pass "reverse fails closed on missing sync db, missing package, or empty pacman.conf" || fail "reverse fail closed"
+
+# Kernel + out-of-tree modules promote atomically: promoting linux-omarchy alone
+# while destination serves linux-omarchy-modules pinning the old kernel holds
+# back linux-omarchy; promoting both together succeeds; holding back modules
+# holds back the kernel too.
+make_db "$T/km-dest.db" \
+  "linux-omarchy 7.3.6-19" \
+  "linux-omarchy-nvidia-open:linux-omarchy-modules 7.3.6-19 linux-omarchy=7.3.6-19"
+make_db "$T/km-src.db" \
+  "linux-omarchy 7.3.7-1" \
+  "linux-omarchy-nvidia-open:linux-omarchy-modules 7.3.7-1 linux-omarchy=7.3.7-1"
+python3 "$CHECK" --plan "$T/km-src.db" "$T/km-dest.db" rc/x86_64 linux-omarchy >"$T/out" 2>&1 \
+  && grep -q $'^linux-omarchy\tlinux-omarchy-nvidia-open in rc/x86_64 pins linux-omarchy=7.3.6-19' "$T/out" \
+  && pass "plan holds back kernel when destination modules pin the older kernel" || fail "plan kernel without modules"
+
+python3 "$CHECK" --plan "$T/km-src.db" "$T/km-dest.db" rc/x86_64 linux-omarchy linux-omarchy-modules >"$T/out" 2>&1 \
+  && [[ ! -s "$T/out" ]] \
+  && pass "plan promotes kernel and matching modules together" || fail "plan kernel with modules"
+
+make_db "$T/km-broken-src.db" \
+  "linux-omarchy 7.3.7-1" \
+  "linux-omarchy-nvidia-open:linux-omarchy-modules 7.3.7-1 linux-omarchy=7.3.7-1 nvidia-utils=999.0" \
+  "nvidia-utils 595.0-1"
+python3 "$CHECK" --plan "$T/km-broken-src.db" "$T/km-dest.db" rc/x86_64 linux-omarchy linux-omarchy-modules nvidia-utils >"$T/out" 2>&1 \
+  && grep -q $'^linux-omarchy-modules\t' "$T/out" \
+  && grep -q $'^linux-omarchy\t' "$T/out" \
+  && pass "plan cascades holdback from modules to kernel in the fixed-point loop" || fail "plan modules holdback cascade"
+
+# First-promotion transition: destination still serves linux-omarchy-nvidia-open
+# under the old monolithic base linux-omarchy, while source moved it to
+# linux-omarchy-modules. Promoting linux-omarchy alone must still be held back.
+make_db "$T/km-legacy-dest.db" \
+  "linux-omarchy 7.3.6-18" \
+  "linux-omarchy-nvidia-open:linux-omarchy 7.3.6-18 linux-omarchy=7.3.6-18"
+python3 "$CHECK" --plan "$T/km-src.db" "$T/km-legacy-dest.db" rc/x86_64 linux-omarchy >"$T/out" 2>&1 \
+  && grep -q $'^linux-omarchy\tlinux-omarchy-nvidia-open in rc/x86_64 pins linux-omarchy=7.3.6-18' "$T/out" \
+  && pass "plan holds back kernel during first-promotion transition from monolithic base" || fail "plan transition holdback"

@@ -1,0 +1,228 @@
+drm: add a dumb buffer mode for consumers that draw on the CPU
+
+SBackendOptionsV2::dumbBuffers makes every DRM output scan out
+CPU-mapped dumb buffers allocated on its own GPU. The primary allocator
+is the primary GPU's dumb allocator, no GBM device or EGL renderer is
+created, and nothing is blitted between GPUs, so Mesa is never loaded.
+GPUs without dumb buffers are skipped, test commits on secondary GPUs
+reach the kernel, and evdi's CPU copy fallback, which copies the
+primary's buffer, applies only where a GPU scans out the primary's
+buffers. Outputs on secondary GPUs have no cursor plane, as setCursor()
+takes none there.
+
+Consumers allocate SBackendOptions, so it keeps its size: the option is
+in SBackendOptionsV2, which derives from it and which a create()
+overload of its own takes. The ABI only grows.
+
+diff --git a/include/aquamarine/backend/Backend.hpp b/include/aquamarine/backend/Backend.hpp
+--- a/include/aquamarine/backend/Backend.hpp
++++ b/include/aquamarine/backend/Backend.hpp
+@@ -74,6 +74,21 @@ namespace Aquamarine {
+         Hyprutils::Memory::CSharedPointer<Hyprutils::CLI::CLoggerConnection> logConnection;
+     };
+ 
++    /*
++        SBackendOptions with the options added since, for the create() that takes them. Consumers allocate
++        SBackendOptions, so it keeps its size.
++    */
++    struct SBackendOptionsV2 : SBackendOptions {
++        SBackendOptionsV2() = default;
++
++        /*
++            For consumers that draw on the CPU: every DRM output scans out CPU-mapped dumb buffers from its own GPU.
++            GBM and EGL are never loaded and nothing is blitted between GPUs, so outputs on secondary GPUs get no
++            hardware cursor, and GPUs without dumb buffers are skipped. DRM backends only.
++        */
++        bool dumbBuffers = false;
++    };
++
+     struct SPollFD {
+         int                       fd = -1;
+         std::function<void(void)> onSignal; /* call this when signaled */
+@@ -111,6 +126,7 @@ namespace Aquamarine {
+       public:
+         /* Create a backend, with the provided options. May return a single or a multi-backend. */
+         static Hyprutils::Memory::CSharedPointer<CBackend> create(const std::vector<SBackendImplementationOptions>& backends, const SBackendOptions& options);
++        static Hyprutils::Memory::CSharedPointer<CBackend> create(const std::vector<SBackendImplementationOptions>& backends, const SBackendOptionsV2& options);
+ 
+         ~CBackend();
+ 
+@@ -173,7 +189,7 @@ namespace Aquamarine {
+ 
+         std::vector<SBackendImplementationOptions>                             implementationOptions;
+         std::vector<Hyprutils::Memory::CSharedPointer<IBackendImplementation>> implementations;
+-        SBackendOptions                                                        options;
++        SBackendOptionsV2                                                      options;
+         Hyprutils::Memory::CWeakPointer<CBackend>                              self;
+         std::vector<Hyprutils::Memory::CSharedPointer<SPollFD>>                sessionFDs;
+         Hyprutils::Memory::CSharedPointer<CLogger>                             logger;
+diff --git a/include/aquamarine/backend/DRM.hpp b/include/aquamarine/backend/DRM.hpp
+--- a/include/aquamarine/backend/DRM.hpp
++++ b/include/aquamarine/backend/DRM.hpp
+@@ -526,6 +526,8 @@ namespace Aquamarine {
+         bool     pauseCommitQueue(uint64_t queueKey);
+         void     resumeCommitQueue(uint64_t queueKey);
+         uint64_t nextAsyncOwnerID();
++        bool     usesPrimaryBuffers();
++        void     createSwapchain(Hyprutils::Memory::CSharedPointer<CDRMOutput> output);
+ 
+         Hyprutils::Memory::CSharedPointer<CSessionDevice>     gpu;
+         Hyprutils::Memory::CSharedPointer<IDRMImplementation> impl;
+diff --git a/src/backend/Backend.cpp b/src/backend/Backend.cpp
+--- a/src/backend/Backend.cpp
++++ b/src/backend/Backend.cpp
+@@ -58,6 +58,12 @@ Aquamarine::SBackendOptions::SBackendOptions() : logFunction(nullptr) {
+ }
+ 
+ Hyprutils::Memory::CSharedPointer<CBackend> Aquamarine::CBackend::create(const std::vector<SBackendImplementationOptions>& backends, const SBackendOptions& options) {
++    SBackendOptionsV2 all;
++    static_cast<SBackendOptions&>(all) = options;
++    return create(backends, all);
++}
++
++Hyprutils::Memory::CSharedPointer<CBackend> Aquamarine::CBackend::create(const std::vector<SBackendImplementationOptions>& backends, const SBackendOptionsV2& options) {
+     auto backend = SP<CBackend>(new CBackend());
+ 
+     backend->options               = options;
+@@ -161,6 +167,15 @@ bool Aquamarine::CBackend::start() {
+ 
+     // TODO: obviously change this when (if) we add different allocators.
+     for (auto const& b : implementations) {
++        // every DRM backend has dumb buffers in this mode, as one without is skipped
++        if (options.dumbBuffers) {
++            if (b->type() != AQ_BACKEND_DRM)
++                continue;
++
++            primaryAllocator = b->preferredAllocator();
++            break;
++        }
++
+         if (b->drmFD() >= 0) {
+             auto fd = reopenDRMNode(b->drmFD());
+             if (fd < 0) {
+diff --git a/src/backend/drm/DRM.cpp b/src/backend/drm/DRM.cpp
+--- a/src/backend/drm/DRM.cpp
++++ b/src/backend/drm/DRM.cpp
+@@ -296,6 +296,10 @@ SP<CDRMBackend> Aquamarine::CDRMBackend::fromGpu(std::string path, SP<CBackend>
+     drmBackend->grabFormats();
+ 
+     drmBackend->dumbAllocator = CDRMDumbAllocator::create(gpu->fd, backend);
++    if (!drmBackend->dumbAllocator && backend->options.dumbBuffers) {
++        backend->log(AQ_LOG_ERROR, std::format("drm: gpu {} has no dumb buffers, skipping it", gpu->path));
++        return nullptr;
++    }
+ 
+     // so that session can handle udev change/remove events for this gpu
+     backend->session->sessionDevices.push_back(gpu);
+@@ -372,6 +376,12 @@ std::vector<SP<CDRMBackend>> Aquamarine::CDRMBackend::attempt(SP<CBackend> backe
+ 
+         drmBackend->grabFormats();
+ 
++        drmBackend->dumbAllocator = CDRMDumbAllocator::create(gpu->fd, backend);
++        if (!drmBackend->dumbAllocator && backend->options.dumbBuffers) {
++            backend->log(AQ_LOG_ERROR, std::format("drm: gpu {} has no dumb buffers, skipping it", gpu->path));
++            continue;
++        }
++
+         drmBackend->recheckOutputs();
+ 
+         if (!newPrimary) {
+@@ -379,8 +389,6 @@ std::vector<SP<CDRMBackend>> Aquamarine::CDRMBackend::attempt(SP<CBackend> backe
+             newPrimary = drmBackend;
+         }
+ 
+-        drmBackend->dumbAllocator = CDRMDumbAllocator::create(gpu->fd, backend);
+-
+         backends.emplace_back(drmBackend);
+ 
+         // so that session can handle udev change/remove events for this gpu
+@@ -1136,6 +1144,10 @@ bool Aquamarine::CDRMBackend::registerGPU(SP<CSessionDevice> gpu_, SP<CDRMBacken
+         rendererRequired = false;
+     }
+ 
++    // dumb buffer consumers draw on the CPU, see SBackendOptionsV2::dumbBuffers
++    if (backend->options.dumbBuffers)
++        rendererRequired = false;
++
+     backend->log(AQ_LOG_DEBUG,
+                  std::format("drm: Starting backend for {}, with driver {}{}", drmName ? drmName : "unknown", drmVerName,
+                              (primary ? std::format(" with primary {}", primary->gpu->path) : "")));
+@@ -1594,9 +1606,7 @@ void Aquamarine::CDRMBackend::onReady() {
+         backend->log(AQ_LOG_DEBUG, std::format("drm: onReady: connector {} has output name {}", c->id, c->output->name));
+ 
+         // swapchain has to be created here because allocator is absent in connect if not ready
+-        auto primaryBackend  = primary ? primary : self;
+-        c->output->swapchain = CSwapchain::create(backend->primaryAllocator, primaryBackend.lock());
+-        c->output->swapchain->reconfigure(SSwapchainOptions{.length = 0, .scanout = true, .multigpu = !!primary, .scanoutOutput = c->output}); // mark the swapchain for scanout
++        createSwapchain(c->output);
+         c->output->needsFrame = true;
+ 
+         backend->events.newOutput.emit(SP<IOutput>(c->output));
+@@ -1669,10 +1679,26 @@ int Aquamarine::CDRMBackend::getNonMasterFD() {
+ }
+ 
+ SP<IAllocator> Aquamarine::CDRMBackend::preferredAllocator() {
++    if (backend->options.dumbBuffers)
++        return dumbAllocator;
+     return backend->primaryAllocator;
+ }
+ 
++bool Aquamarine::CDRMBackend::usesPrimaryBuffers() {
++    // a secondary GPU scans out the primary's buffers, or copies of them, but dumb buffers of its own
++    return primary && !backend->options.dumbBuffers;
++}
++
++void Aquamarine::CDRMBackend::createSwapchain(SP<CDRMOutput> output) {
++    const bool FROM_PRIMARY = usesPrimaryBuffers();
++    const auto IMPL         = FROM_PRIMARY ? primary : self;
++    output->swapchain       = CSwapchain::create(preferredAllocator(), IMPL.lock());
++    output->swapchain->reconfigure(SSwapchainOptions{.length = 0, .scanout = true, .multigpu = FROM_PRIMARY, .scanoutOutput = output}); // mark the swapchain for scanout
++}
++
+ std::vector<SP<IAllocator>> Aquamarine::CDRMBackend::getAllocators() {
++    if (backend->options.dumbBuffers)
++        return {dumbAllocator};
+     return {backend->primaryAllocator, dumbAllocator};
+ }
+ 
+@@ -2178,9 +2204,7 @@ void Aquamarine::SDRMConnector::connect(drmModeConnector* connector) {
+         return;
+     }
+ 
+-    auto primaryBackend = backend->primary ? backend->primary : backend;
+-    output->swapchain   = CSwapchain::create(backend->backend->primaryAllocator, primaryBackend.lock());
+-    output->swapchain->reconfigure(SSwapchainOptions{.length = 0, .scanout = true, .multigpu = !!backend->primary, .scanoutOutput = output}); // mark the swapchain for scanout
++    backend->createSwapchain(output);
+     output->needsFrame = true;
+     backend->backend->events.newOutput.emit(SP<IOutput>(output));
+     output->scheduleFrame(IOutput::AQ_SCHEDULE_NEW_CONNECTOR);
+@@ -2705,7 +2729,7 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
+     }
+ 
+     // we can't go further without a blit
+-    if (backend->primary && onlyTest)
++    if (backend->usesPrimaryBuffers() && onlyTest)
+         return true;
+ 
+     SDRMConnectorCommitData data;
+@@ -2791,7 +2815,8 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
+ 
+             drmFB = CDRMFB::create(NEWAQBUF, backend, nullptr); // will return attachment if present
+         } else {
+-            const bool EVDI = backend->driver == AQ_BACKEND_GPU_DRIVER_EVDI;
++            // the CPU copy is of the primary's buffer, through the primary's renderer
++            const bool EVDI = backend->driver == AQ_BACKEND_GPU_DRIVER_EVDI && backend->usesPrimaryBuffers();
+ 
+             if (!(EVDI && backend->cpuCopyFallback))
+                 drmFB = CDRMFB::create(STATE.buffer, backend, nullptr); // will return attachment if present
+@@ -3146,6 +3171,10 @@ Vector2D Aquamarine::CDRMOutput::cursorPlaneSize() {
+ }
+ 
+ bool Aquamarine::CDRMOutput::hasCursorPlane() const {
++    // setCursor() takes none on a secondary GPU in dumb buffer mode, where nothing is blitted to one
++    if (!backend || (backend->primary && !backend->usesPrimaryBuffers()))
++        return false;
++
+     return connector->status == DRM_MODE_CONNECTED && connector->crtc && connector->crtc->cursor && !connector->crtc->cursor->formats.empty();
+ }
+ 

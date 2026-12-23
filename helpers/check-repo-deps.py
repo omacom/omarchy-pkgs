@@ -27,6 +27,15 @@ from pathlib import Path
 
 OPERATORS = (">=", "<=", "=", ">", "<")
 
+# Kernel + out-of-tree module pairs promote atomically so a channel never
+# serves a new kernel whose matching extramodules were held back.
+KERNEL_MODULE_UNITS: tuple[tuple[str, str], ...] = (
+    ("linux-omarchy", "linux-omarchy-modules"),
+    ("linux-omarchy-aarch64", "linux-omarchy-aarch64-modules"),
+    ("linux-omarchy-eevdf", "linux-omarchy-eevdf-modules"),
+    ("linux-omarchy-muqss", "linux-omarchy-muqss-modules"),
+)
+
 
 def iter_db_entries(archive: Path, *, skip_nul: bool = False):
     with tarfile.open(archive, "r|*") as tf:
@@ -182,6 +191,15 @@ def plan(source: Path, destination: Path, channel: str, bases: list[str]) -> int
         held = {}
         for name, dep, _, have in broken_pins(names, src, served):
             held.setdefault(base(name, src[name]), f"{name} pins {dep}, which {channel} would serve as {have}")
+        for kernel_base, modules_base in KERNEL_MODULE_UNITS:
+            if kernel_base not in moving or modules_base in moving:
+                continue
+            dest_mod_names = [n for n, e in dest.items() if base(n, e) == modules_base or (n in src and base(n, src[n]) == modules_base)]
+            for mod_name, dep, _, have in broken_pins(dest_mod_names, dest, served):
+                held.setdefault(
+                    kernel_base,
+                    f"{mod_name} in {channel} pins {dep}, which promoting {kernel_base} alone would break ({have})",
+                )
         if not held:
             return 0
         for held_base, reason in sorted(held.items()):

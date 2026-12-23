@@ -7,10 +7,14 @@ all call it.
 
 Within one `bin/build` run, the build system handles dependencies between the
 packages it was asked to build. CI normally builds each package in its own job
-against `edge`, except packages coupled via `"rebuild_in_pr": true`
-(`helpers/pr-build-groups.py`), which run together in one ordered `bin/build`
-job so downstream packages build against the PR's freshly built prerequisites
-and publish together atomically.
+against `edge`, with two exceptions: packages coupled via `"rebuild_in_pr": true`
+(`helpers/pr-build-groups.py`) run together in one ordered `bin/build` job so
+downstream packages build against the PR's freshly built prerequisites and
+publish together atomically, and out-of-tree kernel modules
+(`linux-omarchy*-modules`) run in `build-modules` after `build`, downloading
+the same-run kernel headers artifact into `build-output/edge/<arch>` with
+`OMARCHY_KEEP_BUILD_WORKSPACE=1` when both change together (otherwise staging
+live `edge` headers) and recording the exact headers digest in `index-*.json`.
 
 1. Plans dependency order once, including `depends`, `makedepends`,
    `checkdepends`, and their architecture-specific arrays.
@@ -117,3 +121,35 @@ x64 hosts only. Google builds Chrome for Linux arm64 the same way.
 The fast-ring check runs the package in the aarch64 builder image under QEMU.
 `bin/check-fast-ring` builds that image when it is missing: a cross build
 leaves only the x86_64 one.
+
+## Scoped user namespaces (`flatpak-builder` / `bwrap`)
+
+Builder containers run under Docker's default seccomp, AppArmor, and masked
+`/proc`/`/sys` settings, which block `unshare(CLONE_NEWUSER)`, private mounts,
+and mounting a fresh `procfs` inside a nested PID namespace.
+`package_needs_userns` in `helpers/package-metadata.sh` maintains a
+`master`-owned allowlist (currently `aurora-flatpak-gl`, whose build runs
+`flatpak-builder` / `bwrap`) so `bin/build` grants nested namespace access only
+to that package's build container while keeping planning and all other packages
+confined:
+
+- On AppArmor hosts (including Ubuntu 24.04 CI runners where
+  `kernel.apparmor_restrict_unprivileged_userns=1` blocks `uid_map` even for
+  `unconfined` processes), `prepare_userns_security_args` loads
+  `helpers/apparmor-userns` (`omarchy-builder-userns`) and passes
+  `--security-opt apparmor=omarchy-builder-userns`. That profile grants
+  `userns,`, `mount,`, `remount,`, `umount,`, and `pivot_root,` without
+  changing host-wide sysctls while continuing to deny writes to `/proc/sys/**`
+  (except `/proc/sys/user/max_user_namespaces`, which `bwrap --disable-userns`
+  writes inside its child user namespace), `/sys/**`, and sensitive `/proc`
+  controls despite `systempaths=unconfined`.
+- On rootless Podman (`--userns=keep-id`) or user-namespace-remapped Docker,
+  host `/proc/sys` is already isolated by the outer user namespace, so
+  `bin/build` passes `seccomp=unconfined` and `unmask=ALL` /
+  `systempaths=unconfined` (plus `omarchy-builder-userns` if AppArmor is active).
+- On rootful Docker without AppArmor or user-namespace remapping, `bin/build`
+  refuses to pass `systempaths=unconfined` by default unless
+  `OMARCHY_ALLOW_UNCONFINED_USERNS=1` is set for a trusted local build.
+
+Because PR CI runs `bin/build` and `helpers/` from `master`, an untrusted PR
+cannot opt itself into relaxed confinement via `pkgbuilds/`.
