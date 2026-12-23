@@ -961,3 +961,9 @@ rebuilt from the patched `7.3.8` sources): all LPASS clocks drop to `0` during
 collapse, and WCD9378, speakers, internal microphones, Wi-Fi, and Bluetooth all
 resume cleanly without unbinding the codec. Drop once upstream adds system sleep
 PM to these three drivers.
+
+### ASUS Vivobook 14 X1407QA embedded controller (`3120`)
+
+Extends `asus-glymur-ec` (and its binding) with `"asus,vivobook-14-x1407qa-ec"`, paired with `linux-omarchy-dtbs`'s `0162`. The X1407QA's embedded controller (firmware 3.0.1) sits at `0x76` / `0x5b` on `i2c5` and takes the UX3480QA's Modern Standby commands, but its DSDT writes `0x02` to EC RAM `0x061d` on entry where the UX3480QA uses `0x01`, so the value moves into the per-variant data. Battery sync and SECC fan control stay off because they are not tested on this board.
+
+Without the driver, the power LED stays solid in sleep. On an X1407QAB, sending the same messages from userspace made it slow-blink and lowered lid-closed `deep` sleep from 1.01 W to 0.76 W. With the module built out-of-tree and bound to `0x76` on `i2c-3` (`7.3.8-26-omarchy`), a 44-minute `deep` sleep averaged 0.24 W and resumed with no kernel errors. That run also held CX with `prevent_cx_collapse` and used the panel supply change from #6310. `fan1_input` read 0 RPM at idle and has not been checked under load. The device tree node and its interrupt have not been booted.
