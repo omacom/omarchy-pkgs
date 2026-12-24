@@ -1,0 +1,320 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Felipe Infante de Castro <18445184+fidecastro@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 18:24:55 -0500
+Subject: [PATCH] clk: qcom: gcc-x1e80100: add the USB4 router start-up
+ operations
+
+The USB4 host router start-up moves both RX clock muxes, holds and
+releases the router's eleven MISC resets as one word, pulses the USB
+PIPE reset and a reset with no identifier, and sets the SYS memory-force
+and PIPE clock-gating bits at fixed points between reset, firmware
+upload and PHY power-on. Provide them as narrow checked operations owned
+by the clock driver, as gcc-glymur does for its routers.
+
+Offsets come from the Surface Laptop 7 ACPI tables and Windows driver
+and were exercised on that machine by bench modules.
+
+Assisted-by: OpenAI Codex
+Assisted-by: Claude Fable 5.2
+---
+ drivers/clk/qcom/gcc-x1e80100.c        | 182 ++++++++++++++++++++++++-
+ include/linux/soc/qcom/x1e80100-usb4.h |  80 +++++++++++
+ 2 files changed, 261 insertions(+), 1 deletion(-)
+ create mode 100644 include/linux/soc/qcom/x1e80100-usb4.h
+
+diff --git a/drivers/clk/qcom/gcc-x1e80100.c b/drivers/clk/qcom/gcc-x1e80100.c
+index 6ab89c1c2..404286709 100644
+--- a/drivers/clk/qcom/gcc-x1e80100.c
++++ b/drivers/clk/qcom/gcc-x1e80100.c
+@@ -7,6 +7,7 @@
+ #include <linux/module.h>
+ #include <linux/platform_device.h>
+ #include <linux/regmap.h>
++#include <linux/soc/qcom/x1e80100-usb4.h>
+ 
+ #include <dt-bindings/clock/qcom,x1e80100-gcc.h>
+ 
+@@ -7477,6 +7478,180 @@ static const struct of_device_id gcc_x1e80100_match_table[] = {
+ };
+ MODULE_DEVICE_TABLE(of, gcc_x1e80100_match_table);
+ 
++/*
++ * USB4 host router start-up operations, the X1E counterpart of the Glymur
++ * ones in gcc-glymur.c. The router start-up sequence moves the RX clock
++ * muxes, holds and releases the router's MISC resets as one word, pulses a
++ * reset that has no clock or reset identifier, and sets memory-force and
++ * clock-gating bits at fixed points between reset, firmware upload and PHY
++ * power-on. They are narrow checked operations owned by this driver. The
++ * offsets were read from the ACPI tables and the Windows USB4 driver of the
++ * Surface Laptop 7 and exercised on that machine; router 0 is the port in
++ * GCC block 0x9f000 and router 1 the one in 0x2b000.
++ */
++struct x1e80100_usb4_gcc_regs {
++	u32 sys;
++	u32 pipe;
++	u32 rx_gate[2];
++	u32 rx_mux[2];
++	u32 misc;
++	u32 extra_reset;
++};
++
++static const struct x1e80100_usb4_gcc_regs x1e80100_usb4_gcc_regs[] = {
++	[0] = {
++		.sys = 0x9f054,
++		.pipe = 0x9f0a4,
++		.rx_gate = { 0x9f0b0, 0x9f0c0 },
++		.rx_mux = { 0x9f0ac, 0x9f0bc },
++		.misc = 0xad0f8,
++		.extra_reset = 0x5001c,
++	},
++	[1] = {
++		.sys = 0x2b054,
++		.pipe = 0x2b0a4,
++		.rx_gate = { 0x2b0b0, 0x2b0c0 },
++		.rx_mux = { 0x2b0ac, 0x2b0bc },
++		.misc = 0xae0f8,
++		.extra_reset = 0x2a01c,
++	},
++};
++
++#define X1E80100_USB4_RX_MUX_MASK	GENMASK(1, 0)
++#define X1E80100_USB4_RX_MUX_PHY	0
++#define X1E80100_USB4_RX_MUX_PARK	2
++#define X1E80100_USB4_MISC_ALL		GENMASK(10, 0)
++#define X1E80100_USB4_MISC_USB_PIPE	BIT(3)
++#define X1E80100_USB4_PIPE_HWCG_BIT	BIT(1)
++
++static struct regmap *x1e80100_gcc_regmap;
++
++static const struct x1e80100_usb4_gcc_regs *x1e80100_usb4_regs(unsigned int port)
++{
++	if (!x1e80100_gcc_regmap || port >= ARRAY_SIZE(x1e80100_usb4_gcc_regs))
++		return NULL;
++	return &x1e80100_usb4_gcc_regs[port];
++}
++
++int x1e80100_gcc_usb4_rx_select(unsigned int port, bool phy)
++{
++	const struct x1e80100_usb4_gcc_regs *r = x1e80100_usb4_regs(port);
++	u32 want = phy ? X1E80100_USB4_RX_MUX_PHY : X1E80100_USB4_RX_MUX_PARK;
++	int i, ret;
++
++	if (!r)
++		return -ENODEV;
++	/* Gates off, selectors, then gates on only when the PHY feeds them. */
++	for (i = 0; i < 2; i++) {
++		ret = regmap_update_bits(x1e80100_gcc_regmap, r->rx_gate[i], BIT(0), 0);
++		if (ret)
++			return ret;
++	}
++	for (i = 0; i < 2; i++) {
++		ret = regmap_update_bits(x1e80100_gcc_regmap, r->rx_mux[i],
++					 X1E80100_USB4_RX_MUX_MASK, want);
++		if (ret)
++			return ret;
++	}
++	if (!phy)
++		return 0;
++	for (i = 0; i < 2; i++) {
++		ret = regmap_update_bits(x1e80100_gcc_regmap, r->rx_gate[i], BIT(0), BIT(0));
++		if (ret)
++			return ret;
++	}
++	return 0;
++}
++EXPORT_SYMBOL_GPL(x1e80100_gcc_usb4_rx_select);
++
++int x1e80100_gcc_usb4_misc_reset(unsigned int port, bool assert)
++{
++	const struct x1e80100_usb4_gcc_regs *r = x1e80100_usb4_regs(port);
++
++	if (!r)
++		return -ENODEV;
++	return regmap_update_bits(x1e80100_gcc_regmap, r->misc, X1E80100_USB4_MISC_ALL,
++				  assert ? X1E80100_USB4_MISC_ALL : 0);
++}
++EXPORT_SYMBOL_GPL(x1e80100_gcc_usb4_misc_reset);
++
++int x1e80100_gcc_usb4_pipe_reset(unsigned int port, bool assert)
++{
++	const struct x1e80100_usb4_gcc_regs *r = x1e80100_usb4_regs(port);
++
++	if (!r)
++		return -ENODEV;
++	return regmap_update_bits(x1e80100_gcc_regmap, r->misc, X1E80100_USB4_MISC_USB_PIPE,
++				  assert ? X1E80100_USB4_MISC_USB_PIPE : 0);
++}
++EXPORT_SYMBOL_GPL(x1e80100_gcc_usb4_pipe_reset);
++
++int x1e80100_gcc_usb4_extra_reset(unsigned int port, bool assert)
++{
++	const struct x1e80100_usb4_gcc_regs *r = x1e80100_usb4_regs(port);
++
++	if (!r)
++		return -ENODEV;
++	return regmap_update_bits(x1e80100_gcc_regmap, r->extra_reset, BIT(0),
++				  assert ? BIT(0) : 0);
++}
++EXPORT_SYMBOL_GPL(x1e80100_gcc_usb4_extra_reset);
++
++int x1e80100_gcc_usb4_sys_force_mem(unsigned int port, bool on)
++{
++	const struct x1e80100_usb4_gcc_regs *r = x1e80100_usb4_regs(port);
++
++	if (!r)
++		return -ENODEV;
++	return regmap_update_bits(x1e80100_gcc_regmap, r->sys, CBCR_FORCE_MEM_CORE_ON,
++				  on ? CBCR_FORCE_MEM_CORE_ON : 0);
++}
++EXPORT_SYMBOL_GPL(x1e80100_gcc_usb4_sys_force_mem);
++
++int x1e80100_gcc_usb4_pipe_hwcg(unsigned int port, bool enable)
++{
++	const struct x1e80100_usb4_gcc_regs *r = x1e80100_usb4_regs(port);
++
++	if (!r)
++		return -ENODEV;
++	return regmap_update_bits(x1e80100_gcc_regmap, r->pipe, X1E80100_USB4_PIPE_HWCG_BIT,
++				  enable ? X1E80100_USB4_PIPE_HWCG_BIT : 0);
++}
++EXPORT_SYMBOL_GPL(x1e80100_gcc_usb4_pipe_hwcg);
++
++int x1e80100_gcc_usb4_sys_ready(unsigned int port, unsigned int timeout_us)
++{
++	const struct x1e80100_usb4_gcc_regs *r = x1e80100_usb4_regs(port);
++	u32 val;
++
++	if (!r)
++		return -ENODEV;
++	return regmap_read_poll_timeout(x1e80100_gcc_regmap, r->sys, val,
++					!(val & CBCR_CLK_OFF), 10, timeout_us);
++}
++EXPORT_SYMBOL_GPL(x1e80100_gcc_usb4_sys_ready);
++
++int x1e80100_gcc_usb4_pipe_state(unsigned int port, u32 *mux, u32 *native, u32 *router)
++{
++	static const struct { u32 mux, native; } usb34[] = {
++		{ 0x39070, 0x39068 },
++		{ 0xa1070, 0xa1068 },
++	};
++	const struct x1e80100_usb4_gcc_regs *r = x1e80100_usb4_regs(port);
++	int ret;
++
++	if (!r || port >= ARRAY_SIZE(usb34))
++		return -ENODEV;
++	ret = regmap_read(x1e80100_gcc_regmap, usb34[port].mux, mux);
++	if (!ret)
++		ret = regmap_read(x1e80100_gcc_regmap, usb34[port].native, native);
++	if (!ret)
++		ret = regmap_read(x1e80100_gcc_regmap, r->pipe, router);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(x1e80100_gcc_usb4_pipe_state);
++
++
+ static int gcc_x1e80100_probe(struct platform_device *pdev)
+ {
+ 	struct regmap *regmap;
+@@ -7508,7 +7683,12 @@ static int gcc_x1e80100_probe(struct platform_device *pdev)
+ 	qcom_branch_set_force_mem_core(regmap, gcc_ufs_phy_ice_core_clk, true);
+ 	qcom_branch_set_force_mem_core(regmap, gcc_ufs_phy_axi_clk, true);
+ 
+-	return qcom_cc_really_probe(&pdev->dev, &gcc_x1e80100_desc, regmap);
++	ret = qcom_cc_really_probe(&pdev->dev, &gcc_x1e80100_desc, regmap);
++	if (ret)
++		return ret;
++	x1e80100_gcc_regmap = regmap;
++
++	return 0;
+ }
+ 
+ static struct platform_driver gcc_x1e80100_driver = {
+diff --git a/include/linux/soc/qcom/x1e80100-usb4.h b/include/linux/soc/qcom/x1e80100-usb4.h
+new file mode 100644
+index 000000000..a3ff1f333
+--- /dev/null
++++ b/include/linux/soc/qcom/x1e80100-usb4.h
+@@ -0,0 +1,80 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * X1E80100 GCC operations required by the USB4 host router start-up sequence.
++ *
++ * Like the Glymur ones in glymur-usb4.h, these registers belong to the global
++ * clock controller but are not ordinary clock enables or resets: the router
++ * start-up toggles them at fixed points between resets, firmware upload and
++ * PHY initialization. Only USB4 ports 0 and 1 are described.
++ */
++#ifndef __LINUX_SOC_QCOM_X1E80100_USB4_H
++#define __LINUX_SOC_QCOM_X1E80100_USB4_H
++
++#include <linux/errno.h>
++#include <linux/types.h>
++
++#if IS_ENABLED(CONFIG_CLK_X1E80100_GCC)
++/* Both RX muxes: gates off, selectors to the PHY (gates on) or parked (gates off). */
++int x1e80100_gcc_usb4_rx_select(unsigned int port, bool phy);
++/* Hold or release all eleven MISC resets of the router at once. */
++int x1e80100_gcc_usb4_misc_reset(unsigned int port, bool assert);
++/* The USB PIPE reset alone (MISC bit 3), pulsed during router start-up. */
++int x1e80100_gcc_usb4_pipe_reset(unsigned int port, bool assert);
++/* The unnamed reset next to the port's native PHY resets. */
++int x1e80100_gcc_usb4_extra_reset(unsigned int port, bool assert);
++/* CBCR_FORCE_MEM_CORE_ON on the router SYS branch, after firmware upload. */
++int x1e80100_gcc_usb4_sys_force_mem(unsigned int port, bool on);
++/* Hardware clock gating bit of the USB PIPE branch. */
++int x1e80100_gcc_usb4_pipe_hwcg(unsigned int port, bool enable);
++/* Poll the SYS branch CLK_OFF status clear after reset release. */
++int x1e80100_gcc_usb4_sys_ready(unsigned int port, unsigned int timeout_us);
++/*
++ * Read only: the selector of the USB controller's PIPE clock, the branch of
++ * the native PHY's PIPE clock and the branch of the router's USB PIPE clock.
++ */
++int x1e80100_gcc_usb4_pipe_state(unsigned int port, u32 *mux, u32 *native, u32 *router);
++#else
++static inline int x1e80100_gcc_usb4_pipe_state(unsigned int port, u32 *mux,
++					       u32 *native, u32 *router)
++{
++	return -ENODEV;
++}
++
++static inline int x1e80100_gcc_usb4_rx_select(unsigned int port, bool phy)
++{
++	return -ENODEV;
++}
++
++static inline int x1e80100_gcc_usb4_misc_reset(unsigned int port, bool assert)
++{
++	return -ENODEV;
++}
++
++static inline int x1e80100_gcc_usb4_pipe_reset(unsigned int port, bool assert)
++{
++	return -ENODEV;
++}
++
++static inline int x1e80100_gcc_usb4_extra_reset(unsigned int port, bool assert)
++{
++	return -ENODEV;
++}
++
++static inline int x1e80100_gcc_usb4_sys_force_mem(unsigned int port, bool on)
++{
++	return -ENODEV;
++}
++
++static inline int x1e80100_gcc_usb4_pipe_hwcg(unsigned int port, bool enable)
++{
++	return -ENODEV;
++}
++
++static inline int x1e80100_gcc_usb4_sys_ready(unsigned int port,
++					      unsigned int timeout_us)
++{
++	return -ENODEV;
++}
++#endif
++
++#endif
+-- 
+2.56.1
+

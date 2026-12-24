@@ -1,0 +1,145 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Felipe Infante de Castro <18445184+fidecastro@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 20:58:36 -0500
+Subject: [PATCH] thunderbolt: qcom: tell the tunnelled root complex before its
+ tunnel stops
+
+When a dock is deauthorised the PCIe adapters stop forwarding at once,
+but the root complex reports its link down some 20 ms later. A request
+sent in between is lost: the root port logs a replay timeout, then a
+non-fatal Completion Timeout, and AER recovery fails, on every
+deauthorisation.
+
+Add a pcie_tunnel_stopping operation to the host interface glue, called
+before the adapters of a PCIe tunnel are disabled, and have the Qualcomm
+glue pass it to the root complex when the tunnel is its only one.
+
+Assisted-by: Claude Fable 5.2
+---
+ drivers/thunderbolt/nhi.h            |  3 +++
+ drivers/thunderbolt/qcom-usb4-host.c |  6 ++++++
+ drivers/thunderbolt/qcom-usb4-pcie.c | 24 ++++++++++++++++++++++++
+ drivers/thunderbolt/qcom-usb4-pcie.h |  1 +
+ drivers/thunderbolt/tunnel.c         |  5 +++++
+ 5 files changed, 39 insertions(+)
+
+diff --git a/drivers/thunderbolt/nhi.h b/drivers/thunderbolt/nhi.h
+index d083d0487..4c08b105c 100644
+--- a/drivers/thunderbolt/nhi.h
++++ b/drivers/thunderbolt/nhi.h
+@@ -63,6 +63,8 @@ extern const struct dev_pm_ops nhi_pm_ops;
+  * @pcie_tunnel_get: A PCIe tunnel was created. Keep the PCIe ports it runs
+  *		     through powered if they cannot wake for a hotplug.
+  * @pcie_tunnel_put: A PCIe tunnel is gone. Balances @pcie_tunnel_get.
++ * @pcie_tunnel_stopping: A PCIe tunnel is about to be deactivated; its
++ *			  adapters still forward. May sleep.
+  * @disable_interrupts: Optional controller-wide interrupt mask/clear transport.
+  *	  Called during init (before @init_interrupts) and shutdown without
+  *	  the NHI lock held. The caller must keep MMIO accessible and serialize
+@@ -87,6 +89,7 @@ struct tb_nhi_ops {
+ 	int (*init_interrupts)(struct tb_nhi *nhi);
+ 	void (*pcie_tunnel_get)(struct tb_nhi *nhi);
+ 	void (*pcie_tunnel_put)(struct tb_nhi *nhi);
++	void (*pcie_tunnel_stopping)(struct tb_nhi *nhi);
+ 	void (*disable_interrupts)(struct tb_nhi *nhi);
+ 	void (*ring_interrupt_mask)(struct tb_nhi *nhi, unsigned int cause,
+ 				    bool mask);
+diff --git a/drivers/thunderbolt/qcom-usb4-host.c b/drivers/thunderbolt/qcom-usb4-host.c
+index 9f6a75f92..62774fc55 100644
+--- a/drivers/thunderbolt/qcom-usb4-host.c
++++ b/drivers/thunderbolt/qcom-usb4-host.c
+@@ -1315,6 +1315,11 @@ static void qcom_usb4_host_pcie_tunnel_put(struct tb_nhi *nhi)
+ 	qcom_usb4_pcie_tunnel_put(&qcom_usb4_host_from_nhi(nhi)->pcie);
+ }
+ 
++static void qcom_usb4_host_pcie_tunnel_stopping(struct tb_nhi *nhi)
++{
++	qcom_usb4_pcie_tunnel_stopping_notify(&qcom_usb4_host_from_nhi(nhi)->pcie);
++}
++
+ static const struct tb_nhi_ops qcom_usb4_host_nhi_ops = {
+ 	.init_interrupts = qcom_usb4_nhi_init_interrupts,
+ 	.request_ring_irq = qcom_usb4_nhi_request_ring_irq,
+@@ -1326,6 +1331,7 @@ static const struct tb_nhi_ops qcom_usb4_host_nhi_ops = {
+ 	.is_present = qcom_usb4_host_nhi_present,
+ 	.pcie_tunnel_get = qcom_usb4_host_pcie_tunnel_get,
+ 	.pcie_tunnel_put = qcom_usb4_host_pcie_tunnel_put,
++	.pcie_tunnel_stopping = qcom_usb4_host_pcie_tunnel_stopping,
+ };
+ 
+ /* Resources. */
+diff --git a/drivers/thunderbolt/qcom-usb4-pcie.c b/drivers/thunderbolt/qcom-usb4-pcie.c
+index 54fe9fd4a..7f93fe1a2 100644
+--- a/drivers/thunderbolt/qcom-usb4-pcie.c
++++ b/drivers/thunderbolt/qcom-usb4-pcie.c
+@@ -41,6 +41,7 @@
+ #include <linux/notifier.h>
+ #include <linux/of.h>
+ #include <linux/of_platform.h>
++#include <linux/pcie-qcom-usb4.h>
+ #include <linux/platform_device.h>
+ #include <linux/spinlock.h>
+ 
+@@ -379,6 +380,29 @@ void qcom_usb4_pcie_tunnel_put(struct qcom_usb4_pcie *pcie)
+ 		mod_delayed_work(system_long_wq, &pcie->work, 0);
+ }
+ 
++/*
++ * The connection manager is about to take a PCIe tunnel down, and its
++ * adapters still forward. If it is the only one, tell the root complex,
++ * which keeps everything off its link from then on: it learns of the lost
++ * link only some time after the router stopped forwarding. Not while the
++ * work creates or removes the root complex; that is then done or follows.
++ */
++void qcom_usb4_pcie_tunnel_stopping_notify(struct qcom_usb4_pcie *pcie)
++{
++	bool only;
++
++	if (!pcie->np)
++		return;
++	spin_lock(&pcie->state_lock);
++	only = pcie->tunnels == 1;
++	spin_unlock(&pcie->state_lock);
++	if (!only || !mutex_trylock(&pcie->lock))
++		return;
++	if (pcie->pdev)
++		qcom_usb4_pcie_tunnel_stopping(&pcie->pdev->dev);
++	mutex_unlock(&pcie->lock);
++}
++
+ /* The router runs: a new domain follows, with no tunnels yet. */
+ void qcom_usb4_pcie_router_started(struct qcom_usb4_pcie *pcie)
+ {
+diff --git a/drivers/thunderbolt/qcom-usb4-pcie.h b/drivers/thunderbolt/qcom-usb4-pcie.h
+index 154d9a186..6f0d48ee5 100644
+--- a/drivers/thunderbolt/qcom-usb4-pcie.h
++++ b/drivers/thunderbolt/qcom-usb4-pcie.h
+@@ -69,6 +69,7 @@ void qcom_usb4_pcie_router_started(struct qcom_usb4_pcie *pcie);
+ void qcom_usb4_pcie_router_stopping(struct qcom_usb4_pcie *pcie);
+ void qcom_usb4_pcie_tunnel_get(struct qcom_usb4_pcie *pcie);
+ void qcom_usb4_pcie_tunnel_put(struct qcom_usb4_pcie *pcie);
++void qcom_usb4_pcie_tunnel_stopping_notify(struct qcom_usb4_pcie *pcie);
+ void qcom_usb4_pcie_sleep(struct qcom_usb4_pcie *pcie);
+ void qcom_usb4_pcie_wake(struct qcom_usb4_pcie *pcie);
+ void qcom_usb4_pcie_router_halted(struct qcom_usb4_pcie *pcie, bool halted);
+diff --git a/drivers/thunderbolt/tunnel.c b/drivers/thunderbolt/tunnel.c
+index 1dc4f77f8..43991ee2b 100644
+--- a/drivers/thunderbolt/tunnel.c
++++ b/drivers/thunderbolt/tunnel.c
+@@ -389,8 +389,13 @@ static void tb_pci_hold_ports(struct tb_tunnel *tunnel)
+ 
+ static int tb_pci_activate(struct tb_tunnel *tunnel, bool activate)
+ {
++	struct tb_nhi *nhi = tunnel->tb ? tunnel->tb->nhi : NULL;
+ 	int res;
+ 
++	/* While the adapters still forward: nothing more onto the link. */
++	if (!activate && nhi && nhi->ops->pcie_tunnel_stopping)
++		nhi->ops->pcie_tunnel_stopping(nhi);
++
+ 	if (activate) {
+ 		res = tb_pci_set_ext_encapsulation(tunnel, activate);
+ 		if (res)
+-- 
+2.56.1
+

@@ -973,3 +973,18 @@ PM to these three drivers.
 ### ASUS Zenbook A14 UX3407NA speaker digital ceiling (`3120`) and 3S amplifier profile (`3121`)
 
 `3120` adds `asus,zenbook-a14-ux3407na` to the `0 dB` (`84`) `WSA_RX* Digital Volume` ceiling in `sound/soc/qcom/x1e80100.c`, matching the Zenbook A16 (`2439`) and Zenbook 14 UX3480QA (`2973`), while keeping `PA Volume` at the upstream `6` cap. `3121` enables the `wsa884x` `3S`/4-ohm profile (`3117`, `min_gain = G_7P5_DB`) on `asus,zenbook-a14-ux3407na`, whose two WSA8845 amplifiers report `VPHX_SYS_EN_STATUS = 0x3` (3S). Verified bare-metal on `7.3.8-29-omarchy`: both amplifiers detect 3S cleanly with zero PA faults or SoundWire errors. Paired with `SectionDevice."Speaker".EnableSequence` in `alsa-ucm-conf` and `api.alsa.soft-mixer = true` in `asus-zenbook-a14-ux3407na-support`.
+
+### USB4 on the Galaxy Book4 Edge 16 (`3125`-`3148`)
+
+`3125`-`3146` are Felipe Infante de Castro's X1E80100 USB4 series for the Surface Laptop 7 15", from [surface-laptop-7-usb4](https://github.com/fidecastro/surface-laptop-7-usb4) at `c68fd2e` (GPL-2.0-only). They extend Jim Martin's Glymur host router and tunnelled PCIe drivers (`2391`-`2433`, `2890`-`2906`) to the X1's routers, clocks and combo PHY. His patches `0002`, `0005` and `0020` only describe the Surface and are not here, and neither is the device tree part of `0003` (`3126`). The last hunk of `0019` (`3141`) has its context refreshed.
+
+- `3147` allows the PHY's USB4 start-up on the Galaxy Book4 Edge 16.
+- `3148` lets `samsung-emuec` hand a USB4 partner to the host router. It is off unless `samsung_emuec.usb4=1` is set. It also names `thunderbolt_qcom` as a soft dependency, which brings that driver into the initramfs: the port waits for the router's mux and the display for the port, so without it the screen stays dark until the disk is unlocked.
+
+Only the Galaxy Book4 Edge 16's port further from the display is described in a device tree (`0166` in `linux-omarchy-dtbs`), so no other X1 laptop starts a router.
+
+The router needs `qcom/x1e80100/usb4.bin`, which `linux-firmware` has from 2026-12-01.
+
+**No IOMMU covers tunnelled PCIe on these laptops.** A device behind the port can read and write all memory once it has a driver, so it gets none by itself: `pcie_qcom_usb4.allow_uncontained=1` lets the tunnel start, the device has to be authorised, and its PCI function then has to be written to the root complex's `trust` attribute. A USB4 drive that only offers PCIe does not show up as a disk until then. Write the function to `distrust` before unplugging.
+
+Tested on an NP960XMB with a LaCie Rugged SSD4: two lanes at 20 Gb/s, 2.0 GB/s read over PCIe against 877 MB/s over USB 3, no PCIe errors, and a clean hand-back to USB. Plugging in again (which sends Enter_USB), a USB 3 stick and a charger on the port work too. So does deep sleep with the drive attached: the session stops before sleep and the link is back about three seconds after waking, unauthorised. That was with `qcom_aoss.prevent_aoss_sleep=1`; without it, one deep sleep of two and a half minutes with no drive attached worked too. Those tests ran on a 7.3.8-26 build of the same series. Not tested: more than an hour of sleep, sleep with PCIe authorised, docks and DisplayPort.

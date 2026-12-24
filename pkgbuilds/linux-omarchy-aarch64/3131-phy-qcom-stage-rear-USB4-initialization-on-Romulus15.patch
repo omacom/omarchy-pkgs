@@ -1,0 +1,343 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Felipe Infante de Castro <18445184+fidecastro@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 18:22:46 -0500
+Subject: [PATCH] phy: qcom: stage rear USB4 initialization on Romulus15
+
+Take the idle rear PHY resources at init and hold them until exit. Run
+the common reset pulse through the PHY provider. Defer the common, AUX,
+lane table, board tuning and PCS sequence to power_on. Cache native
+mux requests during the session and hand the last mode back at exit.
+
+This experimental sequence assumes that release of the native host
+asserted both PHY resets. A live reset readback and hardware validation
+are required before staging it.
+
+Assisted-by: OpenAI Codex
+---
+ drivers/phy/qualcomm/phy-qcom-qmp-combo.c | 226 ++++++++++++++++++++--
+ 1 file changed, 214 insertions(+), 12 deletions(-)
+
+diff --git a/drivers/phy/qualcomm/phy-qcom-qmp-combo.c b/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
+index ffc8e743b..25b833842 100644
+--- a/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
++++ b/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
+@@ -2797,6 +2797,15 @@ struct qmp_phy_cfg {
+ 	bool invert_cc_polarity;
+ };
+ 
++enum x1_phy_phase {
++	X1_PHY_IDLE,
++	X1_PHY_PREPARED,
++	X1_PHY_RESET_DONE,
++	X1_PHY_POWERED,
++	X1_PHY_STOPPED,
++	X1_PHY_FAILED,
++};
++
+ struct qmp_combo {
+ 	struct device *dev;
+ 
+@@ -2857,6 +2866,8 @@ struct qmp_combo {
+ 	bool typec_mode_pending;
+ 	bool com_powered_on;
+ 	u32 usb4_rx_eq;
++	enum x1_phy_phase x1_phase;
++	bool x1_clamp_was_set;
+ 
+ 	struct clk_fixed_rate pipe_clk_fixed;
+ 	struct clk_hw dp_link_hw;
+@@ -4651,6 +4662,10 @@ static int qmp_combo_dp_init(struct phy *phy)
+ 	int ret;
+ 
+ 	mutex_lock(&qmp->phy_mutex);
++	if (qmp->x1_phase != X1_PHY_IDLE) {
++		ret = -EBUSY;
++		goto out_unlock;
++	}
+ 
+ 	ret = qmp_combo_com_init(qmp, false);
+ 	if (ret)
+@@ -4690,6 +4705,10 @@ static int qmp_combo_dp_power_on(struct phy *phy)
+ 	int ret = 0;
+ 
+ 	mutex_lock(&qmp->phy_mutex);
++	if (qmp->x1_phase != X1_PHY_IDLE) {
++		ret = -EBUSY;
++		goto out_unlock;
++	}
+ 
+ 	/*
+ 	 * DisplayPort tunneling: while the PHY is in USB4 mode the lanes
+@@ -4760,6 +4779,10 @@ static int qmp_combo_dp_power_off(struct phy *phy)
+ 	struct qmp_combo *qmp = phy_get_drvdata(phy);
+ 
+ 	mutex_lock(&qmp->phy_mutex);
++	if (qmp->x1_phase != X1_PHY_IDLE) {
++		mutex_unlock(&qmp->phy_mutex);
++		return -EBUSY;
++	}
+ 
+ 	/* Assert DP PHY power down */
+ 	if (qmp->com_powered_on)
+@@ -4988,6 +5011,9 @@ static int qmp_combo_usb_power_on(struct phy *phy)
+ 	if (cfg->has_pwrdn_delay)
+ 		usleep_range(10, 20);
+ 
++	if (qmp->x1_phase == X1_PHY_RESET_DONE)
++		writel(0, qmp->com + QPHY_V3_DP_COM_SW_RESET);
++
+ 	/* Pull PHY out of reset state */
+ 	qphy_clrbits(pcs, cfg->regs[QPHY_SW_RESET], SW_RESET);
+ 
+@@ -5037,6 +5063,9 @@ static int qmp_combo_usb_init(struct phy *phy)
+ 	int ret;
+ 
+ 	guard(mutex)(&qmp->phy_mutex);
++	if (qmp->x1_phase != X1_PHY_IDLE)
++		return -EBUSY;
++
+ 
+ 	/* USB4 mode takes precedence, do not reprogram the PHY in that case */
+ 	if (qmp->usb4_init_count) {
+@@ -5147,17 +5176,6 @@ static int qmp_combo_usb4_init(struct phy *phy)
+ 	guard(mutex)(&qmp->phy_mutex);
+ 	old_mode = qmp->qmpphy_mode;
+ 
+-	/*
+-	 * Router cold start on the Romulus15 rear port owns both lane pairs.
+-	 * Runtime suspend can stop the PIPE clock while DWC3 still owns its
+-	 * initialized PHY. Check the provider before reconfiguring the lanes.
+-	 */
+-	if (qmp->cfg == &x1e80100_usb43dpphy_cfg && qmp->usb4_dp_aux &&
+-	    of_machine_is_compatible("microsoft,romulus15") &&
+-	    (qmp->init_count || qmp->com_powered_on || qmp->dp_powered_on ||
+-	     READ_ONCE(qmp->usb_powered_on)))
+-		return -EBUSY;
+-
+ 	if (qmp->cfg->configure_usb4_phy && qmp->usb4_rx_eq > 0xff)
+ 		return dev_err_probe(qmp->dev, -EINVAL,
+ 				     "USB4 requires qcom,usb4-rx-eq board tuning\n");
+@@ -5286,6 +5304,9 @@ static int qmp_combo_usb4_set_mode(struct phy *phy, enum phy_mode mode, int subm
+ 	if (submode != PHY_SUBMODE_USB4 && submode != PHY_SUBMODE_TBT3)
+ 		return -EINVAL;
+ 
++	guard(mutex)(&qmp->phy_mutex);
++	if (qmp->x1_phase != X1_PHY_IDLE && submode != qmp->usb4_phy_submode)
++		return -EBUSY;
+ 	qmp->usb4_phy_submode = submode;
+ 
+ 	return 0;
+@@ -5301,6 +5322,9 @@ static int qmp_combo_usb_phy_power_on(struct phy *phy)
+ {
+ 	struct qmp_combo *qmp = phy_get_drvdata(phy);
+ 
++	guard(mutex)(&qmp->phy_mutex);
++	if (qmp->x1_phase != X1_PHY_IDLE)
++		return -EBUSY;
+ 	WRITE_ONCE(qmp->usb_powered_on, true);
+ 
+ 	return 0;
+@@ -5324,6 +5348,177 @@ static const struct phy_ops qmp_combo_usb_phy_ops = {
+ 	.owner		= THIS_MODULE,
+ };
+ 
++/*
++ * The rear Romulus15 port uses X1 router firmware. Keep the native drivers
++ * excluded and hold provider power across the gap between init and power_on.
++ * The host uploads firmware and writes the DROM during this interval.
++ */
++static int qmp_combo_x1_usb4_init(struct phy *phy)
++{
++	struct qmp_combo *qmp = phy_get_drvdata(phy);
++	const struct qmp_phy_cfg *cfg = qmp->cfg;
++	u32 clamp = cfg->regs[QPHY_PCS_USB4_CLAMP_ENABLE];
++	int ret;
++
++	guard(mutex)(&qmp->phy_mutex);
++
++	if (qmp->init_count || qmp->com_powered_on || qmp->dp_powered_on ||
++	    READ_ONCE(qmp->usb_powered_on) || qmp->x1_phase != X1_PHY_IDLE)
++		return -EBUSY;
++	if (!qmp->p2rr2p_pipe_clk || !qmp->pcs_aon || !qmp->usb4_dp_aux ||
++	    qmp->usb4_rx_eq > 0xff || cfg->num_resets != 2)
++		return -EINVAL;
++
++	ret = pm_runtime_resume_and_get(qmp->dev);
++	if (ret < 0)
++		return ret;
++	ret = regulator_bulk_enable(cfg->num_vregs, qmp->vregs);
++	if (ret)
++		goto put_pm;
++	ret = clk_bulk_prepare_enable(qmp->num_clks, qmp->clks);
++	if (ret)
++		goto disable_regulators;
++	ret = clk_prepare_enable(qmp->pipe_clk);
++	if (ret)
++		goto disable_clocks;
++	ret = clk_prepare_enable(qmp->p2rr2p_pipe_clk);
++	if (ret)
++		goto disable_pipe;
++
++	/* Native release asserted these resets. Release them before PHY access. */
++	ret = reset_control_bulk_deassert(cfg->num_resets, qmp->resets);
++	if (ret)
++		goto disable_p2rr2p;
++	if (readl(qmp->com + QPHY_V3_DP_COM_PHY_MODE_CTRL) & DP_TUNNELING_CLOCK_GEN_EN) {
++		ret = -EBUSY;
++		goto assert_resets;
++	}
++	qmp->x1_clamp_was_set = readl(qmp->pcs_aon + clamp) & CLAMP_EN;
++	qphy_setbits(qmp->pcs_aon, clamp, CLAMP_EN);
++	if (!(readl(qmp->pcs_aon + clamp) & CLAMP_EN)) {
++		ret = -EIO;
++		goto assert_resets;
++	}
++
++	qmp->typec_mode = qmp->qmpphy_mode;
++	qmp->typec_mode_pending = false;
++	qmp->qmpphy_mode = QMPPHY_MODE_USB4;
++	qmp->usb4_init_count++;
++	qmp->x1_phase = X1_PHY_PREPARED;
++	return 0;
++
++assert_resets:
++	if (reset_control_bulk_assert(cfg->num_resets, qmp->resets))
++		dev_err(qmp->dev, "failed to restore rear PHY resets during preparation\n");
++disable_p2rr2p:
++	clk_disable_unprepare(qmp->p2rr2p_pipe_clk);
++disable_pipe:
++	clk_disable_unprepare(qmp->pipe_clk);
++disable_clocks:
++	clk_bulk_disable_unprepare(qmp->num_clks, qmp->clks);
++disable_regulators:
++	regulator_bulk_disable(cfg->num_vregs, qmp->vregs);
++put_pm:
++	pm_runtime_put(qmp->dev);
++	return ret;
++}
++
++static int qmp_combo_x1_usb4_reset(struct phy *phy)
++{
++	struct qmp_combo *qmp = phy_get_drvdata(phy);
++	int ret;
++
++	guard(mutex)(&qmp->phy_mutex);
++	if (qmp->x1_phase != X1_PHY_PREPARED)
++		return -EINVAL;
++
++	/* "common" is GCC_USB4_0_DP0_PHY_PRIM_BCR; GCC supplies the 1 us pulse. */
++	ret = reset_control_reset(qmp->resets[1].rstc);
++	qmp->x1_phase = ret ? X1_PHY_FAILED : X1_PHY_RESET_DONE;
++	return ret;
++}
++
++static int qmp_combo_x1_usb4_power_on(struct phy *phy)
++{
++	struct qmp_combo *qmp = phy_get_drvdata(phy);
++	int ret;
++
++	guard(mutex)(&qmp->phy_mutex);
++	if (qmp->x1_phase != X1_PHY_RESET_DONE)
++		return -EINVAL;
++
++	qmp_combo_program_common(qmp, USB4_MODE);
++	qmp->com_powered_on = true;
++	writel(0, qmp->usb4_dp_aux + QMP_USB4_DP_AUX_MODE);
++	writel(QMP_USB4_DP_AUX_CFG1_VAL, qmp->usb4_dp_aux + QMP_USB4_DP_AUX_CFG1);
++	writel(SW_RESET, qmp->com + QPHY_V3_DP_COM_SW_RESET);
++	writel(SW_RESET, qmp->pcs + qmp->cfg->regs[QPHY_SW_RESET]);
++
++	ret = qmp_combo_usb_power_on(phy);
++	if (ret) {
++		qmp_combo_usb_power_off(phy);
++		qmp->x1_phase = X1_PHY_FAILED;
++		return ret;
++	}
++	qmp->x1_phase = X1_PHY_POWERED;
++	return 0;
++}
++
++static int qmp_combo_x1_usb4_power_off(struct phy *phy)
++{
++	struct qmp_combo *qmp = phy_get_drvdata(phy);
++
++	guard(mutex)(&qmp->phy_mutex);
++	if (qmp->x1_phase != X1_PHY_POWERED)
++		return -EINVAL;
++	qmp_combo_usb_power_off(phy);
++	qmp->x1_phase = X1_PHY_STOPPED;
++	return 0;
++}
++
++static int qmp_combo_x1_usb4_exit(struct phy *phy)
++{
++	struct qmp_combo *qmp = phy_get_drvdata(phy);
++	const struct qmp_phy_cfg *cfg = qmp->cfg;
++	int ret;
++
++	guard(mutex)(&qmp->phy_mutex);
++	if (qmp->x1_phase == X1_PHY_POWERED)
++		return -EBUSY;
++	if (qmp->x1_phase == X1_PHY_IDLE)
++		return -EINVAL;
++	if (qmp->com_powered_on && cfg->regs[QPHY_USB4_AON_TOGGLE_ENABLE])
++		qphy_setbits(qmp->pcs_aon, cfg->regs[QPHY_USB4_AON_TOGGLE_ENABLE], 1);
++
++	if (!qmp->x1_clamp_was_set)
++		qphy_clrbits(qmp->pcs_aon, cfg->regs[QPHY_PCS_USB4_CLAMP_ENABLE], CLAMP_EN);
++	ret = reset_control_bulk_assert(cfg->num_resets, qmp->resets);
++	if (ret)
++		return ret;
++
++	clk_disable_unprepare(qmp->p2rr2p_pipe_clk);
++	clk_disable_unprepare(qmp->pipe_clk);
++	clk_bulk_disable_unprepare(qmp->num_clks, qmp->clks);
++	regulator_bulk_disable(cfg->num_vregs, qmp->vregs);
++	qmp->com_powered_on = false;
++	qmp->usb4_init_count--;
++	qmp->qmpphy_mode = qmp->typec_mode;
++	qmp->typec_mode_pending = false;
++	qmp->x1_phase = X1_PHY_IDLE;
++	pm_runtime_put(qmp->dev);
++	return 0;
++}
++
++static const struct phy_ops qmp_combo_x1_usb4_phy_ops = {
++	.init		= qmp_combo_x1_usb4_init,
++	.reset		= qmp_combo_x1_usb4_reset,
++	.power_on	= qmp_combo_x1_usb4_power_on,
++	.power_off	= qmp_combo_x1_usb4_power_off,
++	.exit		= qmp_combo_x1_usb4_exit,
++	.set_mode	= qmp_combo_usb4_set_mode,
++	.owner		= THIS_MODULE,
++};
++
+ static const struct phy_ops qmp_combo_usb4_phy_ops = {
+ 	.init		= qmp_combo_usb4_init,
+ 	.exit		= qmp_combo_usb4_exit,
+@@ -5472,6 +5667,8 @@ static int __maybe_unused qmp_combo_suspend_noirq(struct device *dev)
+ 	struct qmp_combo *qmp = dev_get_drvdata(dev);
+ 
+ 	guard(mutex)(&qmp->phy_mutex);
++	if (qmp->x1_phase != X1_PHY_IDLE)
++		return -EBUSY;
+ 	if (qmp->usb4_init_count && qmp->pcs_aon &&
+ 	    qmp->cfg->regs[QPHY_PCS_USB4_CLAMP_ENABLE])
+ 		qphy_clrbits(qmp->pcs_aon, qmp->cfg->regs[QPHY_PCS_USB4_CLAMP_ENABLE],
+@@ -6401,7 +6598,12 @@ static int qmp_combo_probe(struct platform_device *pdev)
+ 	phy_set_drvdata(qmp->dp_phy, qmp);
+ 
+ 	if (qmp->cfg->usb4_serdes_tbl || qmp->cfg->configure_usb4_phy) {
+-		qmp->usb4_phy = devm_phy_create(dev, dev->of_node, &qmp_combo_usb4_phy_ops);
++		const struct phy_ops *ops = &qmp_combo_usb4_phy_ops;
++
++		if (qmp->cfg == &x1e80100_usb43dpphy_cfg && qmp->usb4_dp_aux &&
++		    of_machine_is_compatible("microsoft,romulus15"))
++			ops = &qmp_combo_x1_usb4_phy_ops;
++		qmp->usb4_phy = devm_phy_create(dev, dev->of_node, ops);
+ 		if (IS_ERR(qmp->usb4_phy)) {
+ 			ret = PTR_ERR(qmp->usb4_phy);
+ 			dev_err(dev, "failed to create USB4 PHY: %d\n", ret);
+-- 
+2.56.1
+

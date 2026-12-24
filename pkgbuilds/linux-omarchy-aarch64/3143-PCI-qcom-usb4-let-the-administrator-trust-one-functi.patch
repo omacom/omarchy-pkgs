@@ -1,0 +1,502 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Felipe Infante de Castro <18445184+fidecastro@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 20:58:36 -0500
+Subject: [PATCH] PCI: qcom-usb4: let the administrator trust one function
+ without an IOMMU
+
+On X1E80100 booted at EL1 the firmware keeps the PCIe IOMMU, so a root
+complex started with allow_uncontained holds every function below it
+without a driver. Binding one meant clearing the driver override by hand.
+
+Give such a root complex three attributes. "trust" takes the name of one
+held function, lifts its hold alone and starts the driver search; a
+function that gets no driver is held again. "distrust" unbinds it with
+the link up, clears bus mastering and holds it again. "trusted" lists
+them. The choice ends with the function: what is found later at the same
+address is held like anything new.
+
+A trusted function is kept to INTx unless trusted_msi is set. A Radeon
+Pro WX 2100 rendered that way through the hinge-side port of a Surface
+Laptop 7; with MSI its audio function timed out. One cause is fixed
+here: PARF_INT_ALL_MASK also gates the controller's own MSI receiver,
+and only the link-down bit was set in it. MSI is untested since.
+
+Also add qcom_usb4_pcie_tunnel_stopping(), for the router's driver to
+call before a tunnel is taken down: it blocks the outbound address space
+and marks the devices as gone before the link is cut.
+
+Assisted-by: Claude Fable 5.2
+---
+ drivers/pci/controller/dwc/pcie-qcom-usb4.c | 335 +++++++++++++++++++-
+ include/linux/pcie-qcom-usb4.h              |  19 ++
+ 2 files changed, 341 insertions(+), 13 deletions(-)
+ create mode 100644 include/linux/pcie-qcom-usb4.h
+
+diff --git a/drivers/pci/controller/dwc/pcie-qcom-usb4.c b/drivers/pci/controller/dwc/pcie-qcom-usb4.c
+index a45f997b0..13e1ea6d8 100644
+--- a/drivers/pci/controller/dwc/pcie-qcom-usb4.c
++++ b/drivers/pci/controller/dwc/pcie-qcom-usb4.c
+@@ -18,12 +18,13 @@
+  * the driver refuses to start: the devices below are then confined to their
+  * own translated mappings before any of their drivers runs.
+  *
+- * One exception exists, for bring-up on machines whose firmware keeps the
+- * PCIe IOMMU to itself (X1E80100 booted at EL1): with the allow_uncontained
+- * parameter set, a controller without an IOMMU starts all the same, but no
+- * driver is bound to a device below the root port by itself and such a device
+- * is left with bus mastering off. Whoever then binds a driver by hand lets
+- * that device read and write all of memory.
++ * One exception exists, for machines whose firmware keeps the PCIe IOMMU to
++ * itself (X1E80100 booted at EL1): with the allow_uncontained parameter set,
++ * a controller without an IOMMU starts all the same, but no driver is bound
++ * to a device below the root port by itself and such a device is left with
++ * bus mastering off. The administrator may then name one function at a time
++ * as trusted, in the controller's "trust" attribute; that function gets its
++ * driver and with it the run of all of memory. See the end of the file.
+  *
+  * The root port is a hot-plug slot, as on Windows. A link that went down is
+  * not trained again by the controller until the controller is reset, and
+@@ -43,12 +44,14 @@
+ #include <linux/delay.h>
+ #include <linux/interconnect.h>
+ #include <linux/interrupt.h>
++#include <linux/list.h>
+ #include <linux/iommu.h>
+ #include <linux/iopoll.h>
+ #include <linux/module.h>
+ #include <linux/moduleparam.h>
+ #include <linux/of.h>
+ #include <linux/pci.h>
++#include <linux/pcie-qcom-usb4.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/reset.h>
+@@ -73,6 +76,7 @@
+ #define PARF_INT_ALL_CLEAR			0x228
+ #define PARF_INT_ALL_MASK			0x22c
+ #define PARF_INT_ALL_LINK_DOWN			BIT(1)
++#define PARF_INT_ALL_MSI_DEV_0_7		GENMASK(30, 23)
+ #define PARF_DBI_BASE_ADDR_V2			0x350
+ #define PARF_DBI_BASE_ADDR_V2_HI		0x354
+ #define PARF_SLV_ADDR_SPACE_SIZE_V2		0x358
+@@ -159,6 +163,11 @@ module_param(allow_uncontained, bool, 0644);
+ MODULE_PARM_DESC(allow_uncontained,
+ 		 "Start a root complex that has no IOMMU; devices below it get no driver by themselves (default: no)");
+ 
++static bool trusted_msi;
++module_param(trusted_msi, bool, 0644);
++MODULE_PARM_DESC(trusted_msi,
++		 "Let a device trusted without an IOMMU use MSI instead of INTx (default: no)");
++
+ struct qcom_usb4_pcie {
+ 	struct dw_pcie pci;
+ 	const struct qcom_usb4_pcie_cfg *cfg;
+@@ -171,6 +180,9 @@ struct qcom_usb4_pcie {
+ 	 * below, so until something does, no hold is lifted here.
+ 	 */
+ 	bool msi_target_in_dma_space;
++	/* Functions the administrator trusted without an IOMMU. */
++	struct mutex trust_lock;
++	struct list_head trusted;
+ 	void __iomem *parf;
+ 	struct clk_bulk_data *clks;
+ 	int num_clks;
+@@ -571,8 +583,15 @@ static void qcom_usb4_pcie_configure(struct qcom_usb4_pcie *pcie)
+ 	/*
+ 	 * Also where this controller's interrupt is not known: the line is
+ 	 * then raised to nobody, and can be found at the interrupt controller.
++	 *
++	 * This register also gates the controller's own MSI receiver: once
++	 * anything is written here, the MSI lines stay silent unless their
++	 * bits are set too (pcie-qcom does the same).
+ 	 */
+-	writel(PARF_INT_ALL_LINK_DOWN, pcie->parf + PARF_INT_ALL_MASK);
++	val = PARF_INT_ALL_LINK_DOWN;
++	if (pci->pp.use_imsi_rx)
++		val |= PARF_INT_ALL_MSI_DEV_0_7;
++	writel(val, pcie->parf + PARF_INT_ALL_MASK);
+ 	if (!pcie->cfg->x1e80100)
+ 		writel(readl(pcie->parf + PARF_4A0) & ~BIT(0), pcie->parf + PARF_4A0);
+ }
+@@ -705,6 +724,8 @@ static bool qcom_usb4_pcie_port_contained(struct qcom_usb4_pcie *pcie)
+ 	return contained;
+ }
+ 
++static void qcom_usb4_pcie_forget_trusted(struct qcom_usb4_pcie *pcie);
++
+ static void qcom_usb4_pcie_remove(struct platform_device *pdev)
+ {
+ 	struct qcom_usb4_pcie *pcie = platform_get_drvdata(pdev);
+@@ -729,6 +750,7 @@ static void qcom_usb4_pcie_remove(struct platform_device *pdev)
+ 	if (!qcom_usb4_pcie_link_up(&pcie->pci))
+ 		pci_walk_bus(bus, pci_dev_set_disconnected, NULL);
+ 	dw_pcie_host_deinit(&pcie->pci.pp);
++	qcom_usb4_pcie_forget_trusted(pcie);
+ }
+ 
+ static int qcom_usb4_pcie_probe(struct platform_device *pdev)
+@@ -758,6 +780,8 @@ static int qcom_usb4_pcie_probe(struct platform_device *pdev)
+ 		pci->pp.ops = &qcom_usb4_pcie_host_ops_intx;
+ 	}
+ 	spin_lock_init(&pcie->block_lock);
++	mutex_init(&pcie->trust_lock);
++	INIT_LIST_HEAD(&pcie->trusted);
+ 	platform_set_drvdata(pdev, pcie);
+ 
+ 	pcie->cfg = of_device_get_match_data(dev);
+@@ -819,7 +843,7 @@ static int qcom_usb4_pcie_probe(struct platform_device *pdev)
+ 			return dev_err_probe(dev, -EPERM,
+ 					     "no IOMMU or no external-facing root port: not started\n");
+ 		pcie->uncontained = true;
+-		dev_warn(dev, "no IOMMU: started for enumeration only, devices below get no driver by themselves\n");
++		dev_warn(dev, "no IOMMU: devices below get no driver by themselves, see the trust attribute\n");
+ 	}
+ 
+ 	ret = qcom_usb4_pcie_alloc_lost(pcie);
+@@ -933,11 +957,14 @@ static const struct of_device_id qcom_usb4_pcie_of_match[] = {
+ };
+ MODULE_DEVICE_TABLE(of, qcom_usb4_pcie_of_match);
+ 
++static const struct attribute_group *qcom_usb4_pcie_groups[];
++
+ static struct platform_driver qcom_usb4_pcie_driver = {
+ 	.probe = qcom_usb4_pcie_probe,
+ 	.remove = qcom_usb4_pcie_remove,
+ 	.driver = {
+ 		.name = "qcom-pcie-usb4",
++		.dev_groups = qcom_usb4_pcie_groups,
+ 		.of_match_table = qcom_usb4_pcie_of_match,
+ 		.pm = pm_sleep_ptr(&qcom_usb4_pcie_pm_ops),
+ 		/* Bound and unbound by the USB4 host router driver only. */
+@@ -982,11 +1009,11 @@ DECLARE_PCI_FIXUP_HEADER(PCI_VENDOR_ID_QCOM, PCI_ANY_ID, qcom_usb4_pcie_no_bus_r
+  * run late, in one pass; the hold is in place all that time, and lifting it
+  * then also starts the driver search that was missed.
+  *
+- * Without an IOMMU (allow_uncontained) nothing lifts the hold. That keeps a
+- * device that honours its command register from reaching memory; it does not
+- * contain a hostile one. Clearing the override in sysfs and binding a driver
+- * is the administrator's decision to let that one device read and write all
+- * of memory.
++ * Without an IOMMU (allow_uncontained) nothing lifts the hold by itself.
++ * That keeps a device that honours its command register from reaching
++ * memory; it does not contain a hostile one. Lifting it is the
++ * administrator's decision to let one function read and write all of memory,
++ * made in the controller's "trust" attribute, below.
+  */
+ enum qcom_usb4_pcie_hold_mode {
+ 	QCOM_USB4_PCIE_NOT_OURS,
+@@ -1147,4 +1174,286 @@ static void qcom_usb4_pcie_release(struct pci_dev *dev)
+ }
+ DECLARE_PCI_FIXUP_FINAL(PCI_ANY_ID, PCI_ANY_ID, qcom_usb4_pcie_release);
+ 
++/*
++ * Trusting a function without an IOMMU.
++ *
++ * A controller started without an IOMMU has three attributes. Writing the
++ * name of a held function below it ("0000:03:00.0") to "trust" lifts the
++ * hold of that function alone and starts the search for its driver; the
++ * other functions of the same card stay held. Writing the name to "distrust"
++ * unbinds the driver while the link is still up, switches bus mastering off
++ * and holds the function again. "trusted" lists what is trusted now.
++ *
++ * The choice is for the function as it was found: it ends when the function
++ * is removed, with its tunnel or by a hot-unplug below, and what turns up
++ * later at the same address is held like anything new. A function that finds
++ * no driver is held again at once.
++ *
++ * A trusted function is kept to INTx unless the trusted_msi parameter is
++ * set: a graphics card has been seen to work that way through this
++ * controller, and MSIs through the controller's own receiver have not.
++ */
++struct qcom_usb4_pcie_trusted {
++	struct list_head node;
++	struct pci_dev *dev;
++	bool no_msi;
++};
++
++static void qcom_usb4_pcie_forget_trusted(struct qcom_usb4_pcie *pcie)
++{
++	struct qcom_usb4_pcie_trusted *t, *tmp;
++
++	guard(mutex)(&pcie->trust_lock);
++	list_for_each_entry_safe(t, tmp, &pcie->trusted, node) {
++		list_del(&t->node);
++		pci_dev_put(t->dev);
++		kfree(t);
++	}
++}
++
++/*
++ * Finds @dev among the trusted functions, and forgets those that were
++ * removed since, by a hot-unplug below the dock. Called with @trust_lock
++ * held.
++ */
++static struct qcom_usb4_pcie_trusted *
++qcom_usb4_pcie_find_trusted(struct qcom_usb4_pcie *pcie, struct pci_dev *dev)
++{
++	struct qcom_usb4_pcie_trusted *t, *tmp, *found = NULL;
++
++	list_for_each_entry_safe(t, tmp, &pcie->trusted, node) {
++		if (t->dev == dev) {
++			found = t;
++		} else if (!pci_dev_is_added(t->dev)) {
++			list_del(&t->node);
++			pci_dev_put(t->dev);
++			kfree(t);
++		}
++	}
++	return found;
++}
++
++/*
++ * The function named in @buf, if it is one this controller holds or held:
++ * below this root complex, not a port, still there. Called under the rescan
++ * lock; the caller drops the reference.
++ */
++static struct pci_dev *qcom_usb4_pcie_named(struct qcom_usb4_pcie *pcie, const char *buf)
++{
++	unsigned int domain, bus, slot, fn;
++	struct pci_dev *dev;
++	char rest;
++
++	if (sscanf(buf, "%x:%x:%x.%x %c", &domain, &bus, &slot, &fn, &rest) != 4 ||
++	    bus > 0xff || slot > 0x1f || fn > 7)
++		return ERR_PTR(-EINVAL);
++	dev = pci_get_domain_bus_and_slot(domain, bus, PCI_DEVFN(slot, fn));
++	if (!dev)
++		return ERR_PTR(-ENODEV);
++	if (pci_find_host_bridge(dev->bus) != pcie->pci.pp.bridge ||
++	    qcom_usb4_pcie_hold_mode(dev) != QCOM_USB4_PCIE_UNCONTAINED ||
++	    pci_dev_is_disconnected(dev) || !pci_dev_is_added(dev)) {
++		pci_dev_put(dev);
++		return ERR_PTR(-ENODEV);
++	}
++	return dev;
++}
++
++static int qcom_usb4_pcie_hold_again(struct pci_dev *dev)
++{
++	u16 cmd;
++
++	if (!pci_dev_is_disconnected(dev)) {
++		pci_read_config_word(dev, PCI_COMMAND, &cmd);
++		if (cmd != 0xffff && (cmd & PCI_COMMAND_MASTER))
++			pci_write_config_word(dev, PCI_COMMAND,
++					      cmd & ~PCI_COMMAND_MASTER);
++		dev->is_busmaster = 0;
++	}
++	return device_set_driver_override(&dev->dev, "none-without-iommu");
++}
++
++static ssize_t trust_store(struct device *device, struct device_attribute *attr,
++			   const char *buf, size_t count)
++{
++	struct qcom_usb4_pcie *pcie = dev_get_drvdata(device);
++	struct qcom_usb4_pcie_trusted *t;
++	struct pci_dev *dev;
++	int ret;
++
++	t = kzalloc_obj(*t);
++	if (!t)
++		return -ENOMEM;
++
++	pci_lock_rescan_remove();
++	dev = qcom_usb4_pcie_named(pcie, buf);
++	if (IS_ERR(dev)) {
++		ret = PTR_ERR(dev);
++		goto out_unlock;
++	}
++	scoped_guard(mutex, &pcie->trust_lock) {
++		if (dev->dev.driver || qcom_usb4_pcie_find_trusted(pcie, dev)) {
++			ret = -EBUSY;
++			goto out_put;
++		}
++		t->dev = pci_dev_get(dev);
++		t->no_msi = dev->no_msi;
++		list_add_tail(&t->node, &pcie->trusted);
++	}
++	if (!READ_ONCE(trusted_msi))
++		dev->no_msi = 1;
++	ret = device_set_driver_override(&dev->dev, "");
++	if (!ret) {
++		pci_warn(dev, "trusted by the administrator with no IOMMU: its driver lets it read and write all of memory\n");
++		ret = device_attach(&dev->dev);
++		/* No driver, or one whose probe failed: not left open. */
++		ret = ret == 1 ? 0 : ret ?: -ENODEV;
++	}
++	if (ret) {
++		pci_warn(dev, "no driver bound (%d): held again, bus mastering off\n", ret);
++		/*
++		 * The override first, then an unbind: a driver that registered
++		 * meanwhile, or a deferred probe, may have bound after all.
++		 */
++		if (device_set_driver_override(&dev->dev, "none-without-iommu"))
++			pci_dev_set_disconnected(dev, NULL);
++		device_release_driver(&dev->dev);
++		dev->no_msi = t->no_msi;
++		if (qcom_usb4_pcie_hold_again(dev))
++			pci_dev_set_disconnected(dev, NULL);
++		scoped_guard(mutex, &pcie->trust_lock)
++			list_del(&t->node);
++		pci_dev_put(t->dev);
++	} else {
++		t = NULL;
++	}
++out_put:
++	pci_dev_put(dev);
++out_unlock:
++	pci_unlock_rescan_remove();
++	kfree(t);
++	return ret ?: count;
++}
++static DEVICE_ATTR_WO(trust);
++
++static ssize_t distrust_store(struct device *device, struct device_attribute *attr,
++			      const char *buf, size_t count)
++{
++	struct qcom_usb4_pcie *pcie = dev_get_drvdata(device);
++	struct qcom_usb4_pcie_trusted *t;
++	struct pci_dev *dev;
++	int ret = 0;
++
++	pci_lock_rescan_remove();
++	dev = qcom_usb4_pcie_named(pcie, buf);
++	if (IS_ERR(dev)) {
++		ret = PTR_ERR(dev);
++		goto out_unlock;
++	}
++	scoped_guard(mutex, &pcie->trust_lock) {
++		t = qcom_usb4_pcie_find_trusted(pcie, dev);
++		if (t)
++			list_del(&t->node);
++	}
++	if (!t) {
++		ret = -ENOENT;
++		goto out_put;
++	}
++	/* The override first: nothing binds between the two steps. */
++	ret = device_set_driver_override(&dev->dev, "none-without-iommu");
++	device_release_driver(&dev->dev);
++	dev->no_msi = t->no_msi;
++	if (ret || qcom_usb4_pcie_hold_again(dev)) {
++		pci_dev_set_disconnected(dev, NULL);
++		pci_err(dev, "no driver override: configuration access blocked instead\n");
++	} else {
++		pci_info(dev, "no longer trusted: held without a driver, bus mastering off\n");
++	}
++	pci_dev_put(t->dev);
++	kfree(t);
++	ret = 0;
++out_put:
++	pci_dev_put(dev);
++out_unlock:
++	pci_unlock_rescan_remove();
++	return ret ?: count;
++}
++static DEVICE_ATTR_WO(distrust);
++
++static ssize_t trusted_show(struct device *device, struct device_attribute *attr,
++			    char *buf)
++{
++	struct qcom_usb4_pcie *pcie = dev_get_drvdata(device);
++	struct qcom_usb4_pcie_trusted *t;
++	ssize_t len = 0;
++
++	guard(mutex)(&pcie->trust_lock);
++	list_for_each_entry(t, &pcie->trusted, node)
++		if (pci_dev_is_added(t->dev) && !pci_dev_is_disconnected(t->dev))
++			len += sysfs_emit_at(buf, len, "%s\n", pci_name(t->dev));
++	return len;
++}
++static DEVICE_ATTR_RO(trusted);
++
++static struct attribute *qcom_usb4_pcie_trust_attrs[] = {
++	&dev_attr_trust.attr,
++	&dev_attr_distrust.attr,
++	&dev_attr_trusted.attr,
++	NULL
++};
++
++static umode_t qcom_usb4_pcie_trust_visible(struct kobject *kobj,
++					    struct attribute *attr, int n)
++{
++	struct qcom_usb4_pcie *pcie = dev_get_drvdata(kobj_to_dev(kobj));
++
++	return pcie && pcie->uncontained ? attr->mode : 0;
++}
++
++static const struct attribute_group qcom_usb4_pcie_trust_group = {
++	.attrs = qcom_usb4_pcie_trust_attrs,
++	.is_visible = qcom_usb4_pcie_trust_visible,
++};
++
++static const struct attribute_group *qcom_usb4_pcie_groups[] = {
++	&qcom_usb4_pcie_trust_group,
++	NULL
++};
++
++/**
++ * qcom_usb4_pcie_tunnel_stopping() - the tunnel is about to be taken down
++ * @dev: the root complex
++ *
++ * The controller reports the loss of its link some 20 ms after the router
++ * stopped forwarding, and a request sent meanwhile ends in a completion
++ * timeout. Told beforehand, keep everything off the link from now on; the
++ * link-down interrupt and the removal follow as for any lost link.
++ *
++ * The caller keeps @dev from being unregistered.
++ */
++void qcom_usb4_pcie_tunnel_stopping(struct device *dev)
++{
++	struct qcom_usb4_pcie *pcie;
++	struct pci_dev *port;
++
++	guard(device)(dev);
++	if (dev->driver != &qcom_usb4_pcie_driver.driver)
++		return;
++	pcie = dev_get_drvdata(dev);
++	if (!pcie->powered || !pcie->pci.pp.bridge->bus)
++		return;
++	/*
++	 * Only what is behind the tunnel is gone. The root port is local and
++	 * its services still run: marked as gone, its own registers would
++	 * read as all ones to them.
++	 */
++	port = pci_get_slot(pcie->pci.pp.bridge->bus, 0);
++	if (port && port->subordinate)
++		pci_walk_bus(port->subordinate, pci_dev_set_disconnected, NULL);
++	pci_dev_put(port);
++	qcom_usb4_pcie_block_slave(pcie, true);
++	dev_dbg(dev, "tunnel stopping, address space blocked\n");
++}
++EXPORT_SYMBOL_GPL(qcom_usb4_pcie_tunnel_stopping);
++
+ builtin_platform_driver(qcom_usb4_pcie_driver);
+diff --git a/include/linux/pcie-qcom-usb4.h b/include/linux/pcie-qcom-usb4.h
+new file mode 100644
+index 000000000..be43f7def
+--- /dev/null
++++ b/include/linux/pcie-qcom-usb4.h
+@@ -0,0 +1,19 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Qualcomm PCIe root complex behind a USB4 host router: what the router's
++ * driver tells it
++ */
++#ifndef _LINUX_PCIE_QCOM_USB4_H
++#define _LINUX_PCIE_QCOM_USB4_H
++
++#include <linux/kconfig.h>
++
++struct device;
++
++#if IS_ENABLED(CONFIG_PCIE_QCOM_USB4)
++void qcom_usb4_pcie_tunnel_stopping(struct device *dev);
++#else
++static inline void qcom_usb4_pcie_tunnel_stopping(struct device *dev) { }
++#endif
++
++#endif
+-- 
+2.56.1
+

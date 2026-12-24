@@ -1,0 +1,306 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Birk Skyum <birk.skyum@pm.me>
+Date: Wed, 23 Dec 2026 17:45:00 +0100
+Subject: [PATCH] usb: typec: samsung-emuec: Hand USB4 partners to the host router
+
+The PDIC firmware finds out by itself that a partner can do USB4. Read that
+from the Enter_USB status (0x56), have the firmware send Enter_USB if the
+partner has not been entered yet, and put the mux into USB4 mode with the
+Enter_USB data object once it has, so that the USB4 host router behind the
+connector starts. The object is built from the cable's Discover Identity
+response; cables that do not carry USB4, and active ones, stay at USB 3.
+
+The registers and their order follow Samsung's Windows driver.
+
+This only happens on a connector that leads to an enabled X1E80100 host
+router, and only with the new "usb4" parameter set. It is off by default:
+these laptops have no IOMMU for tunnelled PCIe, so a USB4 drive gets no
+driver until the administrator allows it, while over USB 3 it just works.
+
+The port waits for the router's mux and the display waits for the port, so
+name the router's driver as a soft dependency. mkinitcpio then puts it in the
+initramfs with this driver. Without it the screen stays dark until the root
+filesystem is mounted, with no prompt for its passphrase.
+
+The USB role switch becomes optional, as the router needs the port's USB
+controller to be host only.
+
+Tested on a Galaxy Book4 Edge 16 with a LaCie Rugged SSD4: with the
+partner already in USB4 mode when the parameter was set, with Enter_USB
+sent on plugging in, and across a deep suspend with the drive attached.
+
+Signed-off-by: Birk Skyum <birk.skyum@pm.me>
+---
+diff --git a/drivers/usb/typec/samsung-emuec.c b/drivers/usb/typec/samsung-emuec.c
+index ef8b01927..50416e75a 100644
+--- a/drivers/usb/typec/samsung-emuec.c
++++ b/drivers/usb/typec/samsung-emuec.c
+@@ -7,6 +7,7 @@
+  * contract through its mailbox and reports the resulting Type-C state.
+  */
+ 
++#include <linux/bitfield.h>
+ #include <linux/bitops.h>
+ #include <linux/cleanup.h>
+ #include <linux/delay.h>
+@@ -18,6 +19,7 @@
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/of.h>
++#include <linux/of_graph.h>
+ #include <linux/pm.h>
+ #include <linux/power_supply.h>
+ #include <linux/suspend.h>
+@@ -47,10 +49,13 @@
+ #define S2MM006_REG_SWITCH_COMMAND	0x4e
+ #define S2MM006_REG_TX_STATUS		0x50
+ #define S2MM006_REG_DP_PIN_ASSIGN	0x51
++#define S2MM006_REG_ENTER_USB_CONTROL	0x52
+ #define S2MM006_REG_ENTER_USB_STATUS	0x56
+ #define S2MM006_REG_TX_BUFFER		0x80
+ #define S2MM006_REG_ACTIVE_RDO		0x6a4
++#define S2MM006_REG_ENTER_USB_MESSAGE	0x840
+ #define S2MM006_REG_SOURCE_CAPS		0x900
++#define S2MM006_REG_CABLE_IDENTITY	0x960
+ #define S2MM006_REG_DISCOVER_SVID	0xa20
+ #define S2MM006_REG_DISCOVER_MODE	0xa40
+ #define S2MM006_REG_ENTER_MODE		0xa60
+@@ -67,12 +72,28 @@
+ #define S2MM006_DP_STATUS_RECEIVED	BIT(5)
+ #define S2MM006_DP_CONFIG_RECEIVED	BIT(6)
+ #define S2MM006_DP_ATTENTION_RECEIVED	BIT(7)
++#define S2MM006_ENTER_USB_SEND		BIT(2)
++#define S2MM006_ENTER_USB_RESPONSE	GENMASK(3, 2)
+ #define S2MM006_ENTER_USB_SUCCESS	(2 << 2)
++#define S2MM006_ENTER_USB_FAILED	(3 << 2)
++#define S2MM006_DISCOVERY		GENMASK(5, 4)
++#define S2MM006_DISCOVERY_USB4		(1 << 4)
+ #define S2MM006_MAX_CHARGE_MV		20000
+ 
+ /* PD requests sent again per attach after the charger turns one down. */
+ #define SAMSUNG_EMUEC_REQUEST_RETRIES	2
+ 
++/* Enter_USB messages sent per attach before the partner is left at USB3. */
++#define SAMSUNG_EMUEC_USB4_TRIES	2
++
++/*
++ * Off by default: without an IOMMU for tunnelled PCIe a USB4 drive stays without
++ * a driver until the administrator allows it, while over USB 3 it just works.
++ */
++static bool usb4;
++module_param(usb4, bool, 0644);
++MODULE_PARM_DESC(usb4, "Enter USB4 with partners that offer it (default N)");
++
+ enum samsung_emuec_mode {
+ 	SAMSUNG_EMUEC_MODE_NONE,
+ 	SAMSUNG_EMUEC_MODE_CONSUMER,
+@@ -110,6 +131,10 @@ struct samsung_emuec {
+ 	bool dp_active;
+ 	bool dp_enter_requested;
+ 	bool dp_hpd;
++	bool usb4_host;
++	bool usb4_active;
++	u8 usb4_tries;
++	u32 eudo;
+ 	u8 dp_pin;
+ 	u32 requested_rdo;
+ 	u32 requested_pdo;
+@@ -279,6 +304,9 @@ static void samsung_emuec_detach(struct samsung_emuec *pdic)
+ 	pdic->attached = false;
+ 	pdic->dp_active = false;
+ 	pdic->dp_enter_requested = false;
++	pdic->usb4_active = false;
++	pdic->usb4_tries = 0;
++	pdic->eudo = 0;
+ 	if (pdic->dp_hpd) {
+ 		WRITE_ONCE(pdic->dp_hpd, false);
+ 		schedule_work(&pdic->hpd_work);
+@@ -793,6 +821,145 @@ static int samsung_emuec_register_bridge(struct samsung_emuec *pdic)
+ 	return devm_drm_bridge_add(dev, bridge);
+ }
+ 
++/* True if the connector leads to an enabled USB4 host router. */
++static bool samsung_emuec_has_usb4_host(struct samsung_emuec *pdic)
++{
++	struct device_node *ep;
++
++	for_each_endpoint_of_node(pdic->connector, ep) {
++		struct device_node *remote __free(device_node) =
++			of_graph_get_remote_port_parent(ep);
++
++		if (remote && of_device_is_available(remote) &&
++		    of_device_is_compatible(remote, "qcom,x1e80100-usb4")) {
++			of_node_put(ep);
++			return true;
++		}
++	}
++
++	return false;
++}
++
++/* The Enter_USB data object for the attached cable, 0 if it cannot do USB4. */
++static u32 samsung_emuec_usb4_eudo(struct samsung_emuec *pdic)
++{
++	u32 vdm, id, cable, speed, type;
++	u8 buf[28];
++
++	if (samsung_emuec_read(pdic, S2MM006_REG_CABLE_IDENTITY, buf, sizeof(buf)))
++		return 0;
++
++	vdm = get_unaligned_le32(buf + 4);
++	id = get_unaligned_le32(buf + 8);
++	cable = get_unaligned_le32(buf + 20);
++	if (PD_VDO_VID(vdm) != USB_SID_PD || PD_VDO_CMD(vdm) != CMD_DISCOVER_IDENT ||
++	    PD_VDO_CMDT(vdm) != CMDT_RSP_ACK)
++		return 0;
++
++	/* Only passive cables: how the firmware reports active ones is untested. */
++	if (PD_IDH_PTYPE(id) != IDH_PTYPE_PCABLE)
++		return 0;
++	type = EUDO_CABLE_TYPE_PASSIVE;
++
++	switch (VDO_TYPEC_CABLE_SPEED(cable)) {
++	case CABLE_USB4_GEN3:
++	case 4: /* Gen 4, which the host router does not do */
++		speed = EUDO_CABLE_SPEED_USB4_GEN3;
++		break;
++	case CABLE_USB32_4_GEN2:
++		speed = EUDO_CABLE_SPEED_USB4_GEN2;
++		break;
++	default:
++		return 0;
++	}
++
++	return FIELD_PREP(EUDO_USB_MODE_MASK, EUDO_USB_MODE_USB4) |
++	       FIELD_PREP(EUDO_CABLE_SPEED_MASK, speed) |
++	       FIELD_PREP(EUDO_CABLE_TYPE_MASK, type) |
++	       FIELD_PREP(EUDO_CABLE_CURRENT_MASK,
++			  ((cable >> 5) & 0x3) == CABLE_CURR_5A ?
++			  EUDO_CABLE_CURRENT_5A : EUDO_CABLE_CURRENT_3A) |
++	       EUDO_PCIE_SUPPORT | EUDO_DP_SUPPORT | EUDO_TBT_SUPPORT |
++	       EUDO_HOST_PRESENT;
++}
++
++/* As the Windows driver does it: fill in the message, then have it sent. */
++static int samsung_emuec_send_enter_usb(struct samsung_emuec *pdic, u32 eudo)
++{
++	u8 message[8], control;
++	int ret;
++
++	ret = samsung_emuec_read(pdic, S2MM006_REG_ENTER_USB_MESSAGE,
++				 message, sizeof(message));
++	if (ret)
++		return ret;
++	put_unaligned_le32(eudo, message + 4);
++	ret = samsung_emuec_write(pdic, S2MM006_REG_ENTER_USB_MESSAGE,
++				  message, sizeof(message));
++	if (ret)
++		return ret;
++
++	ret = samsung_emuec_read(pdic, S2MM006_REG_ENTER_USB_CONTROL,
++				 &control, sizeof(control));
++	if (ret)
++		return ret;
++	control |= S2MM006_ENTER_USB_SEND;
++
++	return samsung_emuec_write(pdic, S2MM006_REG_ENTER_USB_CONTROL,
++				   &control, sizeof(control));
++}
++
++/*
++ * The firmware finds out by itself that the partner can do USB4, but enters
++ * it only when told to. Once the partner has accepted, the host router takes
++ * the connection over through the mux.
++ */
++static void samsung_emuec_update_usb4(struct samsung_emuec *pdic, u8 status)
++{
++	struct enter_usb_data data = {};
++	struct typec_mux_state state = { .mode = TYPEC_MODE_USB4, .data = &data };
++	struct device *dev = &pdic->client->dev;
++	u8 response = status & S2MM006_ENTER_USB_RESPONSE;
++	int ret;
++
++	if (!READ_ONCE(usb4) || !pdic->usb4_host || pdic->usb4_active || pdic->dp_active ||
++	    pdic->data_role != TYPEC_HOST)
++		return;
++
++	if (response == S2MM006_ENTER_USB_SUCCESS) {
++		if (!pdic->eudo)
++			pdic->eudo = samsung_emuec_usb4_eudo(pdic);
++		if (!pdic->eudo)
++			return;
++		data.eudo = pdic->eudo;
++		ret = samsung_emuec_set_mux(pdic, &state);
++		if (ret) {
++			dev_warn(dev, "failed to enable USB4 mux: %d\n", ret);
++			return;
++		}
++		pdic->usb4_active = true;
++		dev_info(dev, "USB4 entered, EUDO %#010x\n", pdic->eudo);
++		return;
++	}
++
++	if ((status & S2MM006_DISCOVERY) != S2MM006_DISCOVERY_USB4 ||
++	    pdic->usb4_tries >= SAMSUNG_EMUEC_USB4_TRIES ||
++	    (pdic->usb4_tries && response != S2MM006_ENTER_USB_FAILED))
++		return;
++
++	pdic->eudo = samsung_emuec_usb4_eudo(pdic);
++	if (!pdic->eudo) {
++		pdic->usb4_tries = SAMSUNG_EMUEC_USB4_TRIES;
++		dev_info(dev, "the cable does not carry USB4, staying at USB3\n");
++		return;
++	}
++
++	pdic->usb4_tries++;
++	ret = samsung_emuec_send_enter_usb(pdic, pdic->eudo);
++	dev_info(dev, "USB4 partner, sent Enter_USB %#010x: %d\n", pdic->eudo, ret);
++	mod_delayed_work(system_dfl_wq, &pdic->work, msecs_to_jiffies(150));
++}
++
+ static void samsung_emuec_sync(struct work_struct *work)
+ {
+ 	struct samsung_emuec *pdic = container_of(to_delayed_work(work),
+@@ -957,7 +1124,9 @@ static void samsung_emuec_sync(struct work_struct *work)
+ 		pdic->usb_mode = USB_MODE_NONE;
+ 	}
+ 
+-	samsung_emuec_update_dp(pdic);
++	if (!pdic->usb4_active)
++		samsung_emuec_update_dp(pdic);
++	samsung_emuec_update_usb4(pdic, enter_usb);
+ 
+ 	/* The DWC3 host timed out when started with this PHY in four-lane DP. */
+ 	usb_role = USB_ROLE_NONE;
+@@ -1049,6 +1218,7 @@ static int samsung_emuec_probe(struct i2c_client *client)
+ 	if (!pdic->connector)
+ 		return dev_err_probe(dev, -EINVAL, "missing Type-C connector\n");
+ 
++	pdic->usb4_host = samsung_emuec_has_usb4_host(pdic);
+ 	typec_cap.fwnode = of_fwnode_handle(pdic->connector);
+ 	typec_cap.driver_data = pdic;
+ 
+@@ -1057,10 +1227,7 @@ static int samsung_emuec_probe(struct i2c_client *client)
+ 		ret = PTR_ERR(pdic->role_sw);
+ 		goto err_node;
+ 	}
+-	if (!pdic->role_sw) {
+-		ret = -ENODEV;
+-		goto err_node;
+-	}
++	/* None for a controller that is host only. */
+ 
+ 	pdic->mux = fwnode_typec_mux_get(typec_cap.fwnode);
+ 	if (IS_ERR(pdic->mux)) {
+@@ -1277,5 +1444,11 @@ static struct i2c_driver samsung_emuec_driver = {
+ };
+ module_i2c_driver(samsung_emuec_driver);
+ 
++/*
++ * A port wired to a USB4 host router waits for the router's mux, and the display
++ * waits for the port's bridge. Have the router's driver in the initramfs too, or
++ * the screen stays dark until the root filesystem is mounted.
++ */
++MODULE_SOFTDEP("post: thunderbolt_qcom");
+ MODULE_DESCRIPTION("Samsung EmuEC USB Type-C and Power Delivery driver");
+ MODULE_LICENSE("GPL");
