@@ -275,9 +275,25 @@ def check_rebuild(args, result, expected, status=0):
 check_rebuild(['--no-rebuild', drv_path], 0, [])
 check_rebuild([drv_path], 0, ['omarchy-boot-rebuild'])
 check_rebuild([drv_path], 1, ['omarchy-boot-rebuild'], status=1)
-os.unlink(os.path.join(tools, 'omarchy-boot-rebuild'))
+
+# Legacy fallback is only for absent commands.
+dispatcher = os.path.join(tools, 'omarchy-boot-rebuild')
+os.chmod(dispatcher, 0o644)
+check_rebuild([drv_path], 1, [])
+os.chmod(dispatcher, 0o755)
+with open(dispatcher, 'w') as script:
+    script.write(f'#!{tools}/missing-interpreter\n')
+check_rebuild([drv_path], 1, [])
+os.unlink(dispatcher)
+os.symlink('missing-dispatcher', dispatcher)
+check_rebuild([drv_path], 1, [])
+os.unlink(dispatcher)
+
 check_rebuild([drv_path], 0, ['limine-update'])
-os.unlink(os.path.join(tools, 'limine-update'))
+limine = os.path.join(tools, 'limine-update')
+os.chmod(limine, 0o644)
+check_rebuild([drv_path], 1, [])
+os.unlink(limine)
 check_rebuild([drv_path], 0, ['mkinitcpio -P'])
 os.unlink(os.path.join(tools, 'mkinitcpio'))
 check_rebuild([drv_path], 1, [])
