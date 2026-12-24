@@ -70,8 +70,12 @@ sits on a separate downstream stage.
 `tas2783-sdw.c` requests `8E86-2-{9,A,C,D}.bin`. `linux-firmware` ships the same
 per-amp calibration blobs as `8E86-2-0x{9,A,C,D}.bin.zst`. A naming bug, not
 missing firmware — so the package symlinks rather than copies, leaving
-`linux-firmware` owning the real files. `post_remove` removes only symlinks it
-created, never a real file.
+`linux-firmware` owning the real files. The install script writes each link it
+makes to `/var/lib/hp-elitebook-x-g2i-audio/firmware-links`. `post_remove`
+removes only the links in that list, and only while each is still a link to the
+`0x` name. A name that existed before the install is not replaced and not
+removed. An upgrade from a release before 1.1.0-14, which kept no list, takes
+over the links of that exact form.
 
 ### 3. Boot-race protection, two layers
 
@@ -80,7 +84,7 @@ card first, the Speaker device is skipped and the whole HiFi profile comes up
 unavailable — no sinks, no sources — on a random subset of boots.
 
 `wait-tas2783-controls` runs as WirePlumber's `ExecStartPre` and waits, bounded
-at 20 s, for every amp to settle. It does not wait on a kcontrol appearing and
+at 20 s on the clock for the whole probe, for every amp to settle. It does not wait on a kcontrol appearing and
 a fixed sleep: all four controls are created when the components probe, but
 each amp then applies its factory calibration in turn, about a second apart,
 and an amp is not ready until its own pass is done. While one is still
