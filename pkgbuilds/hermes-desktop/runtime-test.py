@@ -1,13 +1,18 @@
 """Check launch settings and sandbox gates without running Hermes or sudo."""
 import ast
+import fcntl
 import json
 import os
 from pathlib import Path
+import pty
+import select
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
+import termios
+import time
 
 source, patch_file, launcher = map(Path, sys.argv[1:])
 with tempfile.TemporaryDirectory(prefix="hermes-runtime-check-") as temporary:
@@ -271,4 +276,102 @@ def load_config():
     assert subprocess.check_output(gate, env={**env, "TEST_NAMESPACE_RESULT": "1"}, text=True).startswith("manual:")
     gate[-1] = "/opt/hermes-desktop/Hermes"
     assert subprocess.check_output(gate, env=env, text=True).startswith("skew:")
-print("PASS: desktop settings, environment, native/fallback namespace sandbox and updater gate")
+
+    # Verify scripts/install.sh installs the systemd gateway service non-interactively
+    # without hanging on hidden prompts when run under a controlling terminal.
+    install_script = source / "scripts/install.sh"
+    subprocess.run(["bash", "-n", str(install_script)], check=True)
+    gw_home = root / "gateway-home"
+    gw_hermes_home = gw_home / ".hermes"
+    gw_runtime = gw_hermes_home / "hermes-agent"
+    gw_runtime.mkdir(parents=True)
+    (gw_hermes_home / ".env").write_text("TELEGRAM_BOT_TOKEN=test-token\n")
+    gw_bin = root / "gateway-bin"
+    gw_bin.mkdir()
+    gw_systemctl = gw_bin / "systemctl"
+    gw_systemctl.write_text("#!/bin/sh\nexit 0\n")
+    gw_systemctl.chmod(0o755)
+    gw_log = root / "gateway-calls.jsonl"
+    gw_hermes = gw_bin / "hermes"
+    gw_hermes.write_text(f"#!{sys.executable}\n" + '''import json, os, sys
+from pathlib import Path
+entry = {
+    "args": sys.argv[1:],
+    "stdin_isatty": sys.stdin.isatty(),
+    "stderr_isatty": sys.stderr.isatty(),
+}
+with Path(os.environ["TEST_GW_LOG"]).open("a") as fh:
+    fh.write(json.dumps(entry) + "\\n")
+if sys.argv[1:3] == ["gateway", "install"] and sys.stdin.isatty():
+    if "--start-now" not in sys.argv and "--no-start-now" not in sys.argv:
+        input("Start the gateway now after installing the service? [Y/n]: ")
+    if "--start-on-login" not in sys.argv and "--no-start-on-login" not in sys.argv:
+        input("Start the gateway automatically on login/boot with systemd? [Y/n]: ")
+    input("Remove the legacy unit(s) before installing? [Y/n]: ")
+''')
+    gw_hermes.chmod(0o755)
+
+    master_fd, slave_fd = pty.openpty()
+
+    def attach_ctty():
+        fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
+
+    gw_env = {
+        "HOME": str(gw_home),
+        "PATH": f"{gw_bin}:/usr/bin:/bin",
+        "TERM": "dumb",
+        "TEST_GW_LOG": str(gw_log),
+    }
+    proc = None
+    try:
+        try:
+            proc = subprocess.Popen(
+                ["bash", str(install_script), "--stage", "gateway",
+                 "--dir", str(gw_runtime), "--hermes-home", str(gw_hermes_home)],
+                stdin=slave_fd, stdout=slave_fd, stderr=slave_fd,
+                env=gw_env, start_new_session=True, preexec_fn=attach_ctty, close_fds=True,
+            )
+        finally:
+            os.close(slave_fd)
+        answered = False
+        transcript = bytearray()
+        deadline = time.monotonic() + 10.0
+        while (remaining := deadline - time.monotonic()) > 0:
+            ready, _, _ = select.select([master_fd], [], [], min(0.1, remaining))
+            if ready:
+                try:
+                    chunk = os.read(master_fd, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                transcript.extend(chunk)
+                if not answered and b"install the gateway as a background service" in transcript:
+                    os.write(master_fd, b"y\n")
+                    answered = True
+            elif proc.poll() is not None:
+                break
+        try:
+            proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+            raise AssertionError(
+                f"gateway install stage hung waiting for input:\n{transcript.decode(errors='replace')}"
+            ) from None
+    finally:
+        os.close(master_fd)
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+    decoded = transcript.decode(errors="replace")
+    assert answered and proc.returncode == 0, f"rc={proc.returncode}, answered={answered}\n{decoded}"
+    assert "Gateway service installed" in decoded and "Gateway started!" in decoded, decoded
+    gw_calls = [json.loads(line) for line in gw_log.read_text().splitlines()]
+    assert gw_calls == [
+        {"args": ["gateway", "install", "--no-start-now", "--start-on-login"],
+         "stdin_isatty": False, "stderr_isatty": True},
+        {"args": ["gateway", "start"], "stdin_isatty": True, "stderr_isatty": False},
+    ], gw_calls
+print("PASS: desktop settings, environment, native/fallback namespace sandbox, updater gate and gateway installer")
