@@ -1,0 +1,66 @@
+Don't crash when a window or layout changes while no monitor is focused
+
+Between the last output going away and FALLBACK or the next output taking
+over, Desktop::focusState()->monitor() is null. Lua handlers for monitor and
+workspace events run in that gap, and two things they do dereferenced it:
+
+- Focusing a window. CFocusState::rawWindowFocus reads the focused monitor's
+  workspace for a pinned window, and for a window on a hidden workspace calls
+  CMonitor::changeWorkspace, which reads its special workspace.
+- Flushing a property refresh that changes a workspace's layout to dwindle.
+  CDwindleAlgorithm::newTarget reads the focused monitor's workspace.
+
+Without a focused monitor, remember the window as its workspace's last
+focused one and leave it there, and let dwindle use the workspace's own
+monitor.
+
+Not yet upstream. Upstream main still has the unchecked reads in
+CMonitor::changeWorkspace and CDwindleAlgorithm::newTarget.
+
+--- a/src/desktop/state/FocusState.cpp
++++ b/src/desktop/state/FocusState.cpp
+@@ -162,7 +162,8 @@
+     if (m_focusWindow.lock() == pWindow && g_pSeatManager->m_state.keyboardFocus == surface && g_pSeatManager->m_state.keyboardFocus)
+         return;
+ 
+-    if (pWindow->m_state & Desktop::View::WINDOW_STATE_PINNED)
++    // no monitor is focused between the last output going away and the next one taking over
++    if ((pWindow->m_state & Desktop::View::WINDOW_STATE_PINNED) && m_focusMonitor)
+         pWindow->m_workspace = m_focusMonitor->m_activeWorkspace;
+ 
+     const auto PMONITOR = pWindow->m_monitor.lock();
+@@ -170,7 +171,10 @@
+     if (!pWindow->m_workspace || !pWindow->m_workspace->visible()) {
+         const auto PWORKSPACE = pWindow->m_workspace;
+         // This is to fix incorrect feedback on the focus history.
+-        PWORKSPACE->rememberFocusedWindow(pWindow);
++        if (PWORKSPACE)
++            PWORKSPACE->rememberFocusedWindow(pWindow);
++        if (!PWORKSPACE || !m_focusMonitor)
++            return;
+         if (PWORKSPACE->type() == Workspace::eWorkspaceType::SPECIAL)
+             m_focusMonitor->changeWorkspace(PWORKSPACE, false, true); // if special ws, open on current monitor
+         else if (PMONITOR)
+--- a/src/layout/algorithm/tiled/dwindle/DwindleAlgorithm.cpp
++++ b/src/layout/algorithm/tiled/dwindle/DwindleAlgorithm.cpp
+@@ -83,7 +83,8 @@
+     SP<SDwindleNodeData> OPENINGON;
+ 
+     const auto           MOUSECOORDS = m_overrideFocalPoint.value_or(g_pInputManager->getMouseCoordsInternal());
+-    const auto           ACTIVE_MON  = Desktop::focusState()->monitor();
++    // a layout change can run while no monitor is focused, such as when the last output has just gone away
++    const auto           ACTIVE_MON  = Desktop::focusState()->monitor() ? Desktop::focusState()->monitor() : PMONITOR.lock();
+ 
+     if ((PWORKSPACE == ACTIVE_MON->m_activeWorkspace || (PWORKSPACE->type() == Workspace::eWorkspaceType::SPECIAL && PMONITOR->m_activeSpecialWorkspace)) && !*PUSEACTIVE) {
+         OPENINGON = getNodeFromWindow(
+--- a/src/output/Monitor.cpp
++++ b/src/output/Monitor.cpp
+@@ -1421,7 +1421,7 @@
+                 w->layoutTarget()->assignToSpace(pWorkspace->space());
+         }
+ 
+-        if (!noFocus && !Desktop::focusState()->monitor()->m_activeSpecialWorkspace &&
++        if (!noFocus && Desktop::focusState()->monitor() && !Desktop::focusState()->monitor()->m_activeSpecialWorkspace &&
+             !(Desktop::focusState()->window() && (Desktop::focusState()->window()->m_state & WINDOW_STATE_PINNED) && Desktop::focusState()->window()->m_monitor == m_self)) {
+             static auto PFOLLOWMOUSE = CConfigValue<Config::INTEGER>("input:follow_mouse");
+ 
