@@ -1,0 +1,38 @@
+#!/bin/bash
+# Runs after systemd's 30-systemd-daemon-reload-user.hook, so each user manager already sees the new unit files.
+
+# Image builds and offline installations have no running user managers.
+if systemd-detect-virt --chroot || ! systemd-notify --booted; then
+  exit 0
+fi
+
+if ! managers=$(systemctl list-units 'user@*.service' --state=running --no-legend --plain); then
+  echo ':: Could not list the user managers; Pods sets itself up for each user at the next login.' >&2
+  exit 0
+fi
+# Limit how long a user manager or its outstanding restart job can hold pacman.
+user_manager_timeout=30s
+user_manager_kill_grace=5s
+user_systemctl() {
+  local user_id=$1
+  shift
+  timeout --kill-after="$user_manager_kill_grace" "$user_manager_timeout" \
+    systemctl --user --machine="$user_id@.host" "$@"
+}
+
+# Sample input: user@1000.service loaded active running User Manager for UID 1000
+while read -r unit _; do
+  [[ $unit =~ ^user@([0-9]+)\.service$ ]] || continue
+  user_id=${BASH_REMATCH[1]}
+  if ! fragment=$(user_systemctl "$user_id" show --property=FragmentPath --value podsd.service); then
+    echo ":: Could not locate podsd.service for user $user_id; restart podsd.service in that session." >&2
+  elif [[ $fragment == /usr/lib/systemd/user/podsd.service ]]; then
+    # try-restart moves a running daemon onto the new binary and never starts a stopped one.
+    user_systemctl "$user_id" try-restart podsd.service ||
+      echo ":: Could not restart Pods for user $user_id; restart podsd.service in that session." >&2
+  fi
+  user_systemctl "$user_id" start --no-block pods-setup.service ||
+    echo ":: Could not start Pods setup for user $user_id; run /usr/share/pods/setup-user in that session." >&2
+done <<< "$managers"
+# One user's failed session never fails the pacman transaction.
+exit 0

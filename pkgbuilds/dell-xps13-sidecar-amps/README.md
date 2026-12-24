@@ -11,13 +11,16 @@ Arch kernel ships it, this package selects the equivalent existing driver path
 with the module's `quirk=65536` override.
 
 The package does not replace the kernel, audio firmware, or speaker tuning. It
-owns only a modprobe drop-in and rebuilds the boot images when installed,
-upgraded, or removed.
+owns only a modprobe drop-in and rebuilds the boot images on live systems when
+installed, upgraded, or removed. In chroot or offline environments, the
+scriptlet skips the rebuild and prints a reminder to rebuild boot images before
+rebooting.
 
 `dell-xps13-sidecar-amps-apply` repeats the legacy cleanup and boot-image
 rebuild idempotently. System integrations can run it as root after installation
 when they need a directly observable success or failure status; package-manager
-scriptlet failures are otherwise only reported by Pacman.
+scriptlet failures are otherwise only reported by Pacman. Pass `--no-rebuild`
+to perform only legacy override cleanup.
 
 ## Removal
 
@@ -29,5 +32,6 @@ sudo pacman -Rns dell-xps13-sidecar-amps
 systemctl reboot
 ```
 
-Removing the package deletes its modprobe drop-in and rebuilds the boot images,
-so no temporary override remains embedded in the initramfs or Limine UKIs.
+Removing the package deletes its modprobe drop-in and rebuilds the boot images
+on live systems (or skips the rebuild when offline), so no temporary override
+remains embedded in the initramfs or Limine UKIs once boot images are rebuilt.

@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Birk Skyum <birk.skyum@pm.me>
+Date: Fri, 11 Dec 2026 21:12:59 +0100
+Subject: [PATCH] wifi: ath12k: cancel pending connection loss on the beacon
+ link
+
+A beacon miss queues connection_loss_work on the affected link vif. On
+beacon reception ath12k_mac_handle_beacon_iter() only looks at the
+default link and compares the beacon BSSID to vif->bss_conf.bssid.
+
+For MLO stations the BSSID belongs to a link. A beacon from that link
+can therefore fail to cancel the work, causing a disconnect even after
+beacons resume.
+
+Walk the created link vifs under the interface iterator's RCU read lock
+and cancel the work on the link whose BSSID matches the beacon.
+
+Tested-on: WCN7850 hw2.0 PCI WLAN.HMT.1.1.c7-00108-QCAHMTSWPL_V1.0_V2.0_SILICONZ_UPSTREAM-3
+
+Fixes: dcdb05a43df9 ("wifi: ath12k: Extend beacon miss handling for MLO non-AP STA")
+---
+ drivers/net/wireless/ath/ath12k/mac.c | 25 ++++++++++++++++++++-----
+ 1 file changed, 20 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/net/wireless/ath/ath12k/mac.c b/drivers/net/wireless/ath/ath12k/mac.c
+index b80ea4e..415bff7 100644
+--- a/drivers/net/wireless/ath/ath12k/mac.c
++++ b/drivers/net/wireless/ath/ath12k/mac.c
+@@ -1955,15 +1955,30 @@ static void ath12k_mac_handle_beacon_iter(void *data, u8 *mac,
+ 	struct sk_buff *skb = data;
+ 	struct ieee80211_mgmt *mgmt = (void *)skb->data;
+ 	struct ath12k_vif *ahvif = ath12k_vif_to_ahvif(vif);
+-	struct ath12k_link_vif *arvif = &ahvif->deflink;
++	struct ieee80211_bss_conf *link_conf;
++	struct ath12k_link_vif *arvif;
++	unsigned long links;
++	u8 link_id;
+ 
+-	if (vif->type != NL80211_IFTYPE_STATION || !arvif->is_created)
++	if (vif->type != NL80211_IFTYPE_STATION)
+ 		return;
+ 
+-	if (!ether_addr_equal(mgmt->bssid, vif->bss_conf.bssid))
+-		return;
++	links = ahvif->links_map;
++	for_each_set_bit(link_id, &links, IEEE80211_MLD_MAX_NUM_LINKS) {
++		arvif = rcu_dereference(ahvif->link[link_id]);
++		if (!arvif || !arvif->is_created)
++			continue;
+ 
+-	cancel_delayed_work(&arvif->connection_loss_work);
++		link_conf = rcu_dereference(vif->link_conf[link_id]);
++		if (!link_conf)
++			continue;
++
++		if (!ether_addr_equal(mgmt->bssid, link_conf->bssid))
++			continue;
++
++		cancel_delayed_work(&arvif->connection_loss_work);
++		return;
++	}
+ }
+ 
+ void ath12k_mac_handle_beacon(struct ath12k *ar, struct sk_buff *skb)
