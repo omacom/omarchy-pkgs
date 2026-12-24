@@ -590,9 +590,10 @@ build_package() {
     makepkg_flags=(-cf --noconfirm --nodeps)
   fi
 
-  local use_ccache=0
+  local use_ccache=0 ccache_orig_owner=""
   if [[ -n "${OMARCHY_CCACHE_DIR:-}" && -d "$OMARCHY_CCACHE_DIR" && -d /usr/lib/ccache/bin ]]; then
     if [[ ! -w "$OMARCHY_CCACHE_DIR" ]]; then
+      ccache_orig_owner=$(stat -c '%u:%g' "$OMARCHY_CCACHE_DIR") || return 1
       sudo chown -R "$(id -u):$(id -g)" "$OMARCHY_CCACHE_DIR" || return 1
     fi
     use_ccache=1
@@ -611,6 +612,9 @@ build_package() {
   PACMAN=/usr/local/bin/pacman-for-makepkg makepkg "${makepkg_flags[@]}" || makepkg_rc=$?
   if (( use_ccache )); then
     ccache -s || true
+    if [[ -n "$ccache_orig_owner" ]]; then
+      sudo chown -R "$ccache_orig_owner" "$OMARCHY_CCACHE_DIR" || true
+    fi
   fi
 
   if (( makepkg_rc == 0 )); then
