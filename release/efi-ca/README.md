@@ -6,5 +6,6 @@ CA (DER SHA-256:
 
 It contains **no private key** and is intentionally public. `bin/efi-sign-pkg`
 passes it to `sbverify --cert` during `publish.yml` to verify that EFI
-signatures (`linux-omarchy`, `linux-omarchy-efi-signed`, `systemd-boot-omarchy-signed`, and
+signatures (`linux-omarchy`, `linux-omarchy-eevdf`, `linux-omarchy-muqss`,
+`linux-omarchy-efi-signed`, `systemd-boot-omarchy-signed`, and
 `fwupd-efi-omarchy-signed`) chain to the Omarchy Root CA before publishing.
