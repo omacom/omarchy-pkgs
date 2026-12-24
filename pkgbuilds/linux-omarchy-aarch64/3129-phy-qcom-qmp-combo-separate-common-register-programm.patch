@@ -1,0 +1,148 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Felipe Infante de Castro <18445184+fidecastro@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 18:22:46 -0500
+Subject: [PATCH] phy: qcom: qmp-combo: separate common register programming
+
+The X1 host needs to prepare the PHY before the router firmware upload
+and program its common registers later. Isolate the register programming
+from resource acquisition and its rollback. Keep the existing callers'
+clock, reset, regulator and register ordering, including the early clamp
+and DP tunnel clock read in USB4 mode.
+
+Assisted-by: OpenAI Codex
+---
+ drivers/phy/qualcomm/phy-qcom-qmp-combo.c | 98 ++++++++++++-----------
+ 1 file changed, 50 insertions(+), 48 deletions(-)
+
+diff --git a/drivers/phy/qualcomm/phy-qcom-qmp-combo.c b/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
+index 2cbee6b8d..b1cab85a7 100644
+--- a/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
++++ b/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
+@@ -4472,66 +4472,22 @@ static int qmp_combo_dp_calibrate(struct phy *phy)
+ 	return ret;
+ }
+ 
+-static int qmp_combo_com_init(struct qmp_combo *qmp, bool force)
++static void qmp_combo_program_common(struct qmp_combo *qmp, u32 usb4_mode)
+ {
+ 	const struct qmp_phy_cfg *cfg = qmp->cfg;
+ 	u32 dp_reset_val = SW_DPPHY_RESET_MUX | SW_DPPHY_RESET;
+-	void __iomem *pcs_aon = qmp->pcs_aon;
++	void __iomem *aon_toggle = qmp->aon_toggle ?: qmp->pcs_aon;
+ 	void __iomem *pcs = qmp->pcs;
+ 	void __iomem *com = qmp->com;
+-	void __iomem *aon_toggle;
+-	int ret;
+-	u32 val, usb4_mode = USB4_MODE;
+-
+-	if (!force && qmp->init_count++ && qmp->com_powered_on)
+-		return 0;
+-
+-	if (qmp->aon_toggle)
+-		aon_toggle = qmp->aon_toggle;
+-	else
+-		aon_toggle = qmp->pcs_aon;
++	u32 val;
+ 
+ 	if (qmp->qmpphy_mode == QMPPHY_MODE_USB4) {
+ 		pcs = qmp->usb4_pcs;
+-		usb4_mode |= readl(com + QPHY_V3_DP_COM_PHY_MODE_CTRL) &
+-			      DP_TUNNELING_CLOCK_GEN_EN;
+-
+-		qphy_setbits(pcs_aon, cfg->regs[QPHY_PCS_USB4_CLAMP_ENABLE], CLAMP_EN);
+-
+-		/* Do not disturb the DP PLL in case there's an active DP tunnel */
++		/* Do not disturb the DP PLL in case there's an active DP tunnel. */
+ 		if (usb4_mode & DP_TUNNELING_CLOCK_GEN_EN)
+ 			dp_reset_val &= ~SW_DPPHY_RESET_MUX;
+ 	}
+ 
+-	ret = regulator_bulk_enable(cfg->num_vregs, qmp->vregs);
+-	if (ret) {
+-		dev_err(qmp->dev, "failed to enable regulators, err=%d\n", ret);
+-		goto err_decrement_count;
+-	}
+-
+-	ret = reset_control_bulk_assert(cfg->num_resets, qmp->resets);
+-	if (ret) {
+-		dev_err(qmp->dev, "reset assert failed\n");
+-		goto err_disable_regulators;
+-	}
+-
+-	ret = reset_control_bulk_deassert(cfg->num_resets, qmp->resets);
+-	if (ret) {
+-		dev_err(qmp->dev, "reset deassert failed\n");
+-		goto err_disable_regulators;
+-	}
+-
+-	ret = clk_bulk_prepare_enable(qmp->num_clks, qmp->clks);
+-	if (ret)
+-		goto err_assert_reset;
+-
+-	/* In DP-only mode, the pipe clk is still required for USB2 */
+-	ret = clk_prepare_enable(qmp->pipe_clk);
+-	if (ret) {
+-		dev_err(qmp->dev, "pipe_clk enable failed err=%d\n", ret);
+-		goto err_disable_clocks;
+-	}
+-
+ 	qphy_setbits(com, QPHY_V3_DP_COM_POWER_DOWN_CTRL, SW_PWRDN);
+ 
+ 	/* override hardware control for reset of qmp phy */
+@@ -4604,7 +4560,53 @@ static int qmp_combo_com_init(struct qmp_combo *qmp, bool force)
+ 
+ 	qphy_setbits(pcs, cfg->regs[QPHY_PCS_POWER_DOWN_CONTROL],
+ 			SW_PWRDN);
++}
+ 
++static int qmp_combo_com_init(struct qmp_combo *qmp, bool force)
++{
++	const struct qmp_phy_cfg *cfg = qmp->cfg;
++	u32 usb4_mode = USB4_MODE;
++	int ret;
++
++	if (!force && qmp->init_count++ && qmp->com_powered_on)
++		return 0;
++
++	if (qmp->qmpphy_mode == QMPPHY_MODE_USB4) {
++		usb4_mode |= readl(qmp->com + QPHY_V3_DP_COM_PHY_MODE_CTRL) &
++			      DP_TUNNELING_CLOCK_GEN_EN;
++		qphy_setbits(qmp->pcs_aon, cfg->regs[QPHY_PCS_USB4_CLAMP_ENABLE], CLAMP_EN);
++	}
++
++	ret = regulator_bulk_enable(cfg->num_vregs, qmp->vregs);
++	if (ret) {
++		dev_err(qmp->dev, "failed to enable regulators, err=%d\n", ret);
++		goto err_decrement_count;
++	}
++
++	ret = reset_control_bulk_assert(cfg->num_resets, qmp->resets);
++	if (ret) {
++		dev_err(qmp->dev, "reset assert failed\n");
++		goto err_disable_regulators;
++	}
++
++	ret = reset_control_bulk_deassert(cfg->num_resets, qmp->resets);
++	if (ret) {
++		dev_err(qmp->dev, "reset deassert failed\n");
++		goto err_disable_regulators;
++	}
++
++	ret = clk_bulk_prepare_enable(qmp->num_clks, qmp->clks);
++	if (ret)
++		goto err_assert_reset;
++
++	/* In DP-only mode, the pipe clk is still required for USB2 */
++	ret = clk_prepare_enable(qmp->pipe_clk);
++	if (ret) {
++		dev_err(qmp->dev, "pipe_clk enable failed err=%d\n", ret);
++		goto err_disable_clocks;
++	}
++
++	qmp_combo_program_common(qmp, usb4_mode);
+ 	qmp->com_powered_on = true;
+ 	return 0;
+ 
+-- 
+2.56.1
+

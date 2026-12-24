@@ -1,0 +1,193 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Felipe Infante de Castro <18445184+fidecastro@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 23:47:40 -0500
+Subject: [PATCH] PCI: qcom-usb4: let trust name the driver that may bind
+
+Writing a function to "trust" clears its hold and attaches it, so the
+first registered driver whose ID table matches gets it. Which one that
+is depends on the order the modules were loaded in. For a card with two
+candidate drivers the administrator can only make the choice by
+unloading the other one first, and a driver that registers between that
+and the write still wins.
+
+Accept "<function> <driver>" as well. The function then goes from the
+hold override straight to an override for the named driver, so no other
+driver can probe it at any point, and it stays reserved for that driver
+until it is distrusted. An override by itself would let any driver bind,
+since the PCI core treats it as a match: the driver must be registered
+and must list the function in its own ID table, or the write fails with
+-ENOENT or -ENXIO and the function is held as before. IDs added at run
+time are not considered.
+
+Some drivers do not stay loaded unless they find a device while they
+register: NVIDIA's leaves with -ENODEV when its probe was not called. For
+those, "<function> <driver> reserve" accepts a driver that is not
+registered yet. The function is then trusted and reserved with no driver
+bound, bus mastering still off, and the driver of that name binds as it
+registers. Its ID table cannot be checked at that point; a driver that
+is already registered is checked as above.
+
+The function-only form is unchanged. A new read-only attribute,
+trust_forms, lists the forms accepted, so a tool can tell what the
+running kernel takes.
+
+Not run on hardware.
+
+Assisted-by: Claude Fable 5.2
+---
+ drivers/pci/controller/dwc/pcie-qcom-usb4.c | 94 ++++++++++++++++++++-
+ 1 file changed, 90 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/pci/controller/dwc/pcie-qcom-usb4.c b/drivers/pci/controller/dwc/pcie-qcom-usb4.c
+index 13e1ea6d8..ee533ff81 100644
+--- a/drivers/pci/controller/dwc/pcie-qcom-usb4.c
++++ b/drivers/pci/controller/dwc/pcie-qcom-usb4.c
+@@ -1192,7 +1192,24 @@ DECLARE_PCI_FIXUP_FINAL(PCI_ANY_ID, PCI_ANY_ID, qcom_usb4_pcie_release);
+  * A trusted function is kept to INTx unless the trusted_msi parameter is
+  * set: a graphics card has been seen to work that way through this
+  * controller, and MSIs through the controller's own receiver have not.
++ *
++ * "trust" takes the function alone, and then whichever matching driver
++ * registered first binds, or the function followed by a driver's name. The
++ * named form goes from the hold straight to an override for that driver, so
++ * no other driver can probe the function at any point, and it stays reserved
++ * for that driver until it is distrusted. The driver has to be registered and
++ * to list the function in its own ID table: an override by itself would let
++ * any driver bind.
++ *
++ * Some drivers do not stay loaded unless they find a device while they
++ * register. For those, "reserve" after the driver's name accepts a driver
++ * that is not registered yet: the function is left without a driver, trusted
++ * and reserved, and the driver of that name binds as it registers. Its ID
++ * table cannot be checked then, so whoever asks for this has to know the
++ * module is the right one.
+  */
++#define QCOM_USB4_PCIE_DRIVER_NAME	64
++
+ struct qcom_usb4_pcie_trusted {
+ 	struct list_head node;
+ 	struct pci_dev *dev;
+@@ -1259,6 +1276,39 @@ static struct pci_dev *qcom_usb4_pcie_named(struct qcom_usb4_pcie *pcie, const c
+ 	return dev;
+ }
+ 
++struct qcom_usb4_pcie_wanted {
++	const char *name;
++	struct pci_dev *dev;
++	int ret;
++};
++
++/* For bus_for_each_drv(), which keeps @drv alive for the call. */
++static int qcom_usb4_pcie_wanted_driver(struct device_driver *drv, void *data)
++{
++	struct qcom_usb4_pcie_wanted *wanted = data;
++
++	if (strcmp(drv->name, wanted->name))
++		return 0;
++	wanted->ret = pci_match_id(to_pci_driver(drv)->id_table, wanted->dev) ?
++		      0 : -ENXIO;
++	return 1;
++}
++
++/*
++ * 0 if the PCI driver called @name is registered and its ID table lists
++ * @dev; -ENOENT if there is no such driver, -ENXIO if it does not list the
++ * function. IDs added to a driver at run time do not count.
++ */
++static int qcom_usb4_pcie_driver_for(struct pci_dev *dev, const char *name)
++{
++	struct qcom_usb4_pcie_wanted wanted = { .name = name, .dev = dev };
++
++	if (!bus_for_each_drv(&pci_bus_type, NULL, &wanted,
++			      qcom_usb4_pcie_wanted_driver))
++		return -ENOENT;
++	return wanted.ret;
++}
++
+ static int qcom_usb4_pcie_hold_again(struct pci_dev *dev)
+ {
+ 	u16 cmd;
+@@ -1277,16 +1327,24 @@ static ssize_t trust_store(struct device *device, struct device_attribute *attr,
+ 			   const char *buf, size_t count)
+ {
+ 	struct qcom_usb4_pcie *pcie = dev_get_drvdata(device);
++	char function[16], driver[QCOM_USB4_PCIE_DRIVER_NAME] = "", mode[8] = "";
+ 	struct qcom_usb4_pcie_trusted *t;
++	bool reserved = false;
+ 	struct pci_dev *dev;
++	char rest;
+ 	int ret;
+ 
++	/* "<function>", "<function> <driver>" or "<function> <driver> reserve". */
++	ret = sscanf(buf, "%15s %63s %7s %c", function, driver, mode, &rest);
++	if (ret < 1 || ret > 3 || (ret == 3 && strcmp(mode, "reserve")))
++		return -EINVAL;
++
+ 	t = kzalloc_obj(*t);
+ 	if (!t)
+ 		return -ENOMEM;
+ 
+ 	pci_lock_rescan_remove();
+-	dev = qcom_usb4_pcie_named(pcie, buf);
++	dev = qcom_usb4_pcie_named(pcie, function);
+ 	if (IS_ERR(dev)) {
+ 		ret = PTR_ERR(dev);
+ 		goto out_unlock;
+@@ -1302,12 +1360,31 @@ static ssize_t trust_store(struct device *device, struct device_attribute *attr,
+ 	}
+ 	if (!READ_ONCE(trusted_msi))
+ 		dev->no_msi = 1;
+-	ret = device_set_driver_override(&dev->dev, "");
++	ret = 0;
++	if (driver[0]) {
++		ret = qcom_usb4_pcie_driver_for(dev, driver);
++		if (ret == -ENOENT && mode[0]) {
++			reserved = true;
++			ret = 0;
++		} else if (ret == -ENOENT) {
++			pci_warn(dev, "no PCI driver called %s is registered\n", driver);
++		} else if (ret) {
++			pci_warn(dev, "the %s driver does not list this function\n", driver);
++		}
++	}
++	/* From the hold to the wanted driver's name, never through "any". */
++	if (!ret)
++		ret = device_set_driver_override(&dev->dev, driver);
+ 	if (!ret) {
+ 		pci_warn(dev, "trusted by the administrator with no IOMMU: its driver lets it read and write all of memory\n");
+ 		ret = device_attach(&dev->dev);
+-		/* No driver, or one whose probe failed: not left open. */
+-		ret = ret == 1 ? 0 : ret ?: -ENODEV;
++		if (!ret && reserved)
++			/* Left for the named driver to take as it registers. */
++			pci_info(dev, "reserved for the %s driver, which is not registered yet\n",
++				 driver);
++		else
++			/* No driver, or one whose probe failed: not left open. */
++			ret = ret == 1 ? 0 : ret ?: -ENODEV;
+ 	}
+ 	if (ret) {
+ 		pci_warn(dev, "no driver bound (%d): held again, bus mastering off\n", ret);
+@@ -1395,10 +1472,19 @@ static ssize_t trusted_show(struct device *device, struct device_attribute *attr
+ }
+ static DEVICE_ATTR_RO(trusted);
+ 
++/* What "trust" accepts, one form a line, for tools to check. */
++static ssize_t trust_forms_show(struct device *device, struct device_attribute *attr,
++				char *buf)
++{
++	return sysfs_emit(buf, "function\nfunction driver\nfunction driver reserve\n");
++}
++static DEVICE_ATTR_RO(trust_forms);
++
+ static struct attribute *qcom_usb4_pcie_trust_attrs[] = {
+ 	&dev_attr_trust.attr,
+ 	&dev_attr_distrust.attr,
+ 	&dev_attr_trusted.attr,
++	&dev_attr_trust_forms.attr,
+ 	NULL
+ };
+ 
+-- 
+2.56.1
+

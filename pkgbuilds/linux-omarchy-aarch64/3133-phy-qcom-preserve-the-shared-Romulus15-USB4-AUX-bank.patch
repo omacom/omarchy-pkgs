@@ -1,0 +1,288 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Felipe Infante de Castro <18445184+fidecastro@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 18:22:46 -0500
+Subject: [PATCH] phy: qcom: preserve the shared Romulus15 USB4 AUX bank
+
+Port 1 programs an additional AUX bank which is port 0's primary bank.
+Serialize the staged USB4 users across init/exit and restore the shared
+words while the PHY still holds its clocks, including failed starts.
+
+Assisted-by: OpenAI Codex
+---
+ drivers/phy/qualcomm/phy-qcom-qmp-combo.c | 111 ++++++++++++++++++++--
+ include/linux/phy/phy-qcom-qmp-combo.h    |  32 +++++++
+ 2 files changed, 134 insertions(+), 9 deletions(-)
+ create mode 100644 include/linux/phy/phy-qcom-qmp-combo.h
+
+diff --git a/drivers/phy/qualcomm/phy-qcom-qmp-combo.c b/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
+index a890e7447..7b534d673 100644
+--- a/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
++++ b/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
+@@ -14,6 +14,7 @@
+ #include <linux/of.h>
+ #include <linux/of_address.h>
+ #include <linux/of_graph.h>
++#include <linux/phy/phy-qcom-qmp-combo.h>
+ #include <linux/phy/phy.h>
+ #include <linux/platform_device.h>
+ #include <linux/regulator/consumer.h>
+@@ -2867,7 +2868,16 @@ struct qmp_combo {
+ 	bool com_powered_on;
+ 	u32 usb4_rx_eq;
+ 	enum x1_phy_phase x1_phase;
++	/*
++	 * USB PHY users that arrived while the router owns the lanes. They
++	 * only count: the PHY is neither programmed nor stopped for them.
++	 */
++	unsigned int x1_usb_guests;
++	/* The router is stopping: no further guest, see qcom_qmp_combo_x1_usb_close(). */
++	bool x1_usb_closed;
+ 	bool x1_clamp_was_set;
++	bool x1_aux_saved;
++	u32 x1_aux_mode, x1_aux_cfg1;
+ 
+ 	struct clk_fixed_rate pipe_clk_fixed;
+ 	struct clk_hw dp_link_hw;
+@@ -5063,10 +5073,19 @@ static int qmp_combo_usb_init(struct phy *phy)
+ 	int ret;
+ 
+ 	guard(mutex)(&qmp->phy_mutex);
++	/*
++	 * The router runs on these lanes: the USB controller may be bound
++	 * for the USB3 tunnel, and leaves the PHY as it is.
++	 */
++	if (qmp->x1_phase == X1_PHY_POWERED && !qmp->x1_usb_closed) {
++		qmp->init_count++;
++		qmp->usb_init_count++;
++		qmp->x1_usb_guests++;
++		return 0;
++	}
+ 	if (qmp->x1_phase != X1_PHY_IDLE)
+ 		return -EBUSY;
+ 
+-
+ 	/* USB4 mode takes precedence, do not reprogram the PHY in that case */
+ 	if (qmp->usb4_init_count) {
+ 		qmp->init_count++;
+@@ -5096,6 +5115,14 @@ static int qmp_combo_usb_exit(struct phy *phy)
+ 
+ 	guard(mutex)(&qmp->phy_mutex);
+ 
++	/* Whatever the router did since: this user never started the PHY. */
++	if (qmp->x1_usb_guests) {
++		qmp->x1_usb_guests--;
++		qmp->init_count--;
++		qmp->usb_init_count--;
++		return 0;
++	}
++
+ 	/* USB4 mode takes precedence, do not reprogram the PHY in that case */
+ 	if (qmp->usb4_init_count) {
+ 		qmp->init_count--;
+@@ -5323,6 +5350,9 @@ static int qmp_combo_usb_phy_power_on(struct phy *phy)
+ 	struct qmp_combo *qmp = phy_get_drvdata(phy);
+ 
+ 	guard(mutex)(&qmp->phy_mutex);
++	/* A guest of the router: nothing to record, see qmp_combo_usb_init(). */
++	if (qmp->x1_phase == X1_PHY_POWERED && qmp->x1_usb_guests)
++		return 0;
+ 	if (qmp->x1_phase != X1_PHY_IDLE)
+ 		return -EBUSY;
+ 	WRITE_ONCE(qmp->usb_powered_on, true);
+@@ -5348,8 +5378,10 @@ static const struct phy_ops qmp_combo_usb_phy_ops = {
+ 	.owner		= THIS_MODULE,
+ };
+ 
++static atomic_t romulus_aux_claimed = ATOMIC_INIT(0);
++
+ /*
+- * The rear Romulus15 port uses X1 router firmware. Keep the native drivers
++ * The Romulus15 ports use X1 router firmware. Keep the native drivers
+  * excluded and hold provider power across the gap between init and power_on.
+  * The host uploads firmware and writes the DROM during this interval.
+  */
+@@ -5369,9 +5401,12 @@ static int qmp_combo_x1_usb4_init(struct phy *phy)
+ 	    qmp->usb4_rx_eq > 0xff || cfg->num_resets != 2)
+ 		return -EINVAL;
+ 
++	/* The port-1 secondary AUX block is also the port-0 primary block. */
++	if (atomic_cmpxchg(&romulus_aux_claimed, 0, 1))
++		return -EBUSY;
+ 	ret = pm_runtime_resume_and_get(qmp->dev);
+ 	if (ret < 0)
+-		return ret;
++		goto release_aux;
+ 	ret = regulator_bulk_enable(cfg->num_vregs, qmp->vregs);
+ 	if (ret)
+ 		goto put_pm;
+@@ -5404,6 +5439,7 @@ static int qmp_combo_x1_usb4_init(struct phy *phy)
+ 	qmp->typec_mode_pending = false;
+ 	qmp->qmpphy_mode = QMPPHY_MODE_USB4;
+ 	qmp->usb4_init_count++;
++	qmp->x1_usb_closed = false;
+ 	qmp->x1_phase = X1_PHY_PREPARED;
+ 	return 0;
+ 
+@@ -5420,6 +5456,8 @@ static int qmp_combo_x1_usb4_init(struct phy *phy)
+ 	regulator_bulk_disable(cfg->num_vregs, qmp->vregs);
+ put_pm:
+ 	pm_runtime_put(qmp->dev);
++release_aux:
++	atomic_set(&romulus_aux_claimed, 0);
+ 	return ret;
+ }
+ 
+@@ -5457,19 +5495,40 @@ static int qmp_combo_x1_usb4_power_on(struct phy *phy)
+ 
+ 	qmp_combo_program_common(qmp, USB4_MODE);
+ 	qmp->com_powered_on = true;
++	if (qmp->usb4_dp_aux2) {
++		qmp->x1_aux_mode = readl(qmp->usb4_dp_aux2 + QMP_USB4_DP_AUX_MODE);
++		qmp->x1_aux_cfg1 = readl(qmp->usb4_dp_aux2 + QMP_USB4_DP_AUX_CFG1);
++		if (qmp->x1_aux_mode == U32_MAX || qmp->x1_aux_cfg1 == U32_MAX) {
++			ret = -EIO;
++			goto stop_phy;
++		}
++		qmp->x1_aux_saved = true;
++	}
++	/* Surface port 1 programs its own AUX first, then the shared block. */
+ 	writel(0, qmp->usb4_dp_aux + QMP_USB4_DP_AUX_MODE);
+ 	writel(QMP_USB4_DP_AUX_CFG1_VAL, qmp->usb4_dp_aux + QMP_USB4_DP_AUX_CFG1);
++	if (qmp->usb4_dp_aux2) {
++		writel(0, qmp->usb4_dp_aux2 + QMP_USB4_DP_AUX_MODE);
++		writel(QMP_USB4_DP_AUX_CFG1_VAL, qmp->usb4_dp_aux2 + QMP_USB4_DP_AUX_CFG1);
++		if (readl(qmp->usb4_dp_aux2 + QMP_USB4_DP_AUX_MODE) ||
++		    (readl(qmp->usb4_dp_aux2 + QMP_USB4_DP_AUX_CFG1) & 0xff) != QMP_USB4_DP_AUX_CFG1_VAL) {
++			ret = -EIO;
++			goto stop_phy;
++		}
++	}
+ 	writel(SW_RESET, qmp->com + QPHY_V3_DP_COM_SW_RESET);
+ 	writel(SW_RESET, qmp->pcs + qmp->cfg->regs[QPHY_SW_RESET]);
+ 
+ 	ret = qmp_combo_usb_power_on(phy);
+-	if (ret) {
+-		qmp_combo_usb_power_off(phy);
+-		qmp->x1_phase = X1_PHY_FAILED;
+-		return ret;
+-	}
++	if (ret)
++		goto stop_phy;
+ 	qmp->x1_phase = X1_PHY_POWERED;
+ 	return 0;
++
++stop_phy:
++	qmp_combo_usb_power_off(phy);
++	qmp->x1_phase = X1_PHY_FAILED;
++	return ret;
+ }
+ 
+ static int qmp_combo_x1_usb4_power_off(struct phy *phy)
+@@ -5479,6 +5538,12 @@ static int qmp_combo_x1_usb4_power_off(struct phy *phy)
+ 	guard(mutex)(&qmp->phy_mutex);
+ 	if (qmp->x1_phase != X1_PHY_POWERED)
+ 		return -EINVAL;
++	/*
++	 * The USB controller still counts on the lanes: it goes first, and
++	 * the router then closes them, unless it had to give up on that.
++	 */
++	if (qmp->x1_usb_guests && !qmp->x1_usb_closed)
++		return -EBUSY;
+ 	qmp_combo_usb_power_off(phy);
+ 	qmp->x1_phase = X1_PHY_STOPPED;
+ 	return 0;
+@@ -5495,6 +5560,19 @@ static int qmp_combo_x1_usb4_exit(struct phy *phy)
+ 		return -EBUSY;
+ 	if (qmp->x1_phase == X1_PHY_IDLE)
+ 		return -EINVAL;
++	if (qmp->x1_aux_saved) {
++		writel(qmp->x1_aux_cfg1, qmp->usb4_dp_aux2 + QMP_USB4_DP_AUX_CFG1);
++		writel(qmp->x1_aux_mode, qmp->usb4_dp_aux2 + QMP_USB4_DP_AUX_MODE);
++		/*
++		 * Carry on regardless: an exit that stops here would keep the
++		 * PHY staged and the AUX claim held, with no USB on this port
++		 * and no USB4 on the other until a reboot.
++		 */
++		if (readl(qmp->usb4_dp_aux2 + QMP_USB4_DP_AUX_MODE) != qmp->x1_aux_mode ||
++		    readl(qmp->usb4_dp_aux2 + QMP_USB4_DP_AUX_CFG1) != qmp->x1_aux_cfg1)
++			dev_err(qmp->dev, "shared AUX settings not restored after USB4\n");
++		qmp->x1_aux_saved = false;
++	}
+ 	if (qmp->com_powered_on && cfg->regs[QPHY_USB4_AON_TOGGLE_ENABLE])
+ 		qphy_setbits(qmp->pcs_aon, cfg->regs[QPHY_USB4_AON_TOGGLE_ENABLE], 1);
+ 
+@@ -5502,7 +5580,7 @@ static int qmp_combo_x1_usb4_exit(struct phy *phy)
+ 		qphy_clrbits(qmp->pcs_aon, cfg->regs[QPHY_PCS_USB4_CLAMP_ENABLE], CLAMP_EN);
+ 	ret = reset_control_bulk_assert(cfg->num_resets, qmp->resets);
+ 	if (ret)
+-		return ret;
++		dev_err(qmp->dev, "PHY resets not asserted after USB4: %d\n", ret);
+ 
+ 	clk_disable_unprepare(qmp->p2rr2p_pipe_clk);
+ 	clk_disable_unprepare(qmp->pipe_clk);
+@@ -5514,9 +5592,24 @@ static int qmp_combo_x1_usb4_exit(struct phy *phy)
+ 	qmp->typec_mode_pending = false;
+ 	qmp->x1_phase = X1_PHY_IDLE;
+ 	pm_runtime_put(qmp->dev);
++	atomic_set(&romulus_aux_claimed, 0);
+ 	return 0;
+ }
+ 
++int qcom_qmp_combo_x1_usb_close(struct phy *phy, bool force)
++{
++	struct qmp_combo *qmp = phy_get_drvdata(phy);
++
++	guard(mutex)(&qmp->phy_mutex);
++	if (qmp->x1_usb_guests && !force)
++		return qmp->x1_usb_guests;
++	if (qmp->x1_usb_guests)
++		dev_crit(qmp->dev, "lanes closed under %u USB user(s)\n", qmp->x1_usb_guests);
++	qmp->x1_usb_closed = true;
++	return 0;
++}
++EXPORT_SYMBOL_GPL(qcom_qmp_combo_x1_usb_close);
++
+ static const struct phy_ops qmp_combo_x1_usb4_phy_ops = {
+ 	.init		= qmp_combo_x1_usb4_init,
+ 	.reset		= qmp_combo_x1_usb4_reset,
+diff --git a/include/linux/phy/phy-qcom-qmp-combo.h b/include/linux/phy/phy-qcom-qmp-combo.h
+new file mode 100644
+index 000000000..b3e4c32c8
+--- /dev/null
++++ b/include/linux/phy/phy-qcom-qmp-combo.h
+@@ -0,0 +1,32 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __LINUX_PHY_QCOM_QMP_COMBO_H
++#define __LINUX_PHY_QCOM_QMP_COMBO_H
++
++#include <linux/errno.h>
++#include <linux/kconfig.h>
++#include <linux/types.h>
++
++struct phy;
++
++#if IS_REACHABLE(CONFIG_PHY_QCOM_QMP_COMBO)
++/*
++ * X1E80100, @phy being the USB4 PHY of a QMP combo PHY whose lanes the router
++ * owns. USB PHY users taken on meanwhile ("guests") must be gone before the
++ * router powers the PHY off. This closes the lanes to further guests if there
++ * is none, in one step with the check, and they stay closed until the router
++ * starts the PHY again.
++ *
++ * Returns 0 once closed, or the number of guests that are still there and
++ * nothing done. With @force the lanes are closed whatever the count: for a
++ * router that is going away and cannot wait. The guests are then left with a
++ * PHY that stops under them, and only uncount when they leave.
++ */
++int qcom_qmp_combo_x1_usb_close(struct phy *phy, bool force);
++#else
++static inline int qcom_qmp_combo_x1_usb_close(struct phy *phy, bool force)
++{
++	return 0;
++}
++#endif
++
++#endif
+-- 
+2.56.1
+
