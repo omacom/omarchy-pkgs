@@ -973,3 +973,7 @@ PM to these three drivers.
 ### ASUS Zenbook A14 UX3407NA speaker digital ceiling (`3120`) and 3S amplifier profile (`3121`)
 
 `3120` adds `asus,zenbook-a14-ux3407na` to the `0 dB` (`84`) `WSA_RX* Digital Volume` ceiling in `sound/soc/qcom/x1e80100.c`, matching the Zenbook A16 (`2439`) and Zenbook 14 UX3480QA (`2973`), while keeping `PA Volume` at the upstream `6` cap. `3121` enables the `wsa884x` `3S`/4-ohm profile (`3117`, `min_gain = G_7P5_DB`) on `asus,zenbook-a14-ux3407na`, whose two WSA8845 amplifiers report `VPHX_SYS_EN_STATUS = 0x3` (3S). Verified bare-metal on `7.3.8-29-omarchy`: both amplifiers detect 3S cleanly with zero PA faults or SoundWire errors. Paired with `SectionDevice."Speaker".EnableSequence` in `alsa-ucm-conf` and `api.alsa.soft-mixer = true` in `asus-zenbook-a14-ux3407na-support`.
+
+### Silent speakers after sleep with WSA883x amplifiers (`3125`)
+
+If the SoundWire clock stops for sleep while a WSA883x speaker amplifier is on, the amplifier reports a fault and shuts itself down, and the speakers stay silent until a restart. The kernel logs nothing. `3125` switches the amplifier off before sleep and on again afterwards, and clears such a fault whenever it is switched on. Seen on the Samsung Galaxy Book4 Edge 16.

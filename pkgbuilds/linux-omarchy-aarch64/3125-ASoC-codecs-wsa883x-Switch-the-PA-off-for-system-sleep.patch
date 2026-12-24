@@ -1,0 +1,124 @@
+From b3a1ac11a7e30ff9c966b7c39512b73429cc195b Mon Sep 17 00:00:00 2001
+From: Birk Skyum <birk.skyum@pm.me>
+Date: Thu, 24 Dec 2026 16:15:02 +0100
+Subject: [PATCH] ASoC: codecs: wsa883x: Switch the PA off for system sleep
+
+The Qualcomm DAI links set ignore_suspend, so ASoC does not mute a running
+stream for system sleep. The SoundWire clock then stops with the PA on, the
+PA reports a fault and shuts itself down, and nothing clears that. The
+speakers stay silent until the next boot, while the stream keeps running
+and no error is logged. Opening the stream again does not help either.
+
+On a Samsung Galaxy Book4 Edge 16, after deep sleep with audio playing:
+
+  PA_FSM_STA 0x58, PA_FSM_ERR_COND 0x0c, INTR_STATUS0 0x40, INTR_STATUS1 0x02
+
+instead of 0x0d and zeros. Resetting both amplifiers and opening the stream
+again brought the sound back.
+
+Switch the PA off before the bus suspends and on again after it has resumed.
+Also clear the interrupts before switching the PA on, so that a PA that did
+shut down recovers with the next stream.
+
+Signed-off-by: Birk Skyum <birk.skyum@pm.me>
+---
+ sound/soc/codecs/wsa883x.c | 58 ++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 58 insertions(+)
+
+diff --git a/sound/soc/codecs/wsa883x.c b/sound/soc/codecs/wsa883x.c
+index 17d8babc6..1322e04ff 100644
+--- a/sound/soc/codecs/wsa883x.c
++++ b/sound/soc/codecs/wsa883x.c
+@@ -485,6 +485,7 @@ struct wsa883x_priv {
+ 	struct mutex sp_lock;
+ 	unsigned int temperature;
+ 	bool pa_on;
++	bool pa_suspended;
+ };
+ 
+ enum {
+@@ -1378,9 +1379,19 @@ static int wsa883x_set_sdw_stream(struct snd_soc_dai *dai,
+ 	return 0;
+ }
+ 
++/* A PA that has shut itself down stays off until its interrupts are cleared */
++static void wsa883x_clear_faults(struct wsa883x_priv *wsa883x)
++{
++	regmap_write(wsa883x->regmap, WSA883X_INTR_CLEAR0, 0xff);
++	regmap_write(wsa883x->regmap, WSA883X_INTR_CLEAR1, 0xff);
++	regmap_write(wsa883x->regmap, WSA883X_INTR_CLEAR0, 0x00);
++	regmap_write(wsa883x->regmap, WSA883X_INTR_CLEAR1, 0x00);
++}
++
+ static int wsa883x_digital_mute(struct snd_soc_dai *dai, int mute, int stream)
+ {
+ 	struct snd_soc_component *component = dai->component;
++	struct wsa883x_priv *wsa883x = snd_soc_component_get_drvdata(component);
+ 
+ 	if (mute) {
+ 		snd_soc_component_write_field(component, WSA883X_DRE_CTL_1,
+@@ -1389,6 +1400,7 @@ static int wsa883x_digital_mute(struct snd_soc_dai *dai, int mute, int stream)
+ 					      WSA883X_GLOBAL_PA_EN_MASK, 0);
+ 
+ 	} else {
++		wsa883x_clear_faults(wsa883x);
+ 		snd_soc_component_write_field(component, WSA883X_DRE_CTL_1,
+ 					      WSA883X_DRE_GAIN_EN_MASK,
+ 					      WSA883X_DRE_GAIN_FROM_CSR);
+@@ -1711,7 +1723,53 @@ static int wsa883x_runtime_resume(struct device *dev)
+ 	return 0;
+ }
+ 
++/*
++ * The DAI links ignore suspend, so nothing mutes a running stream for system
++ * sleep. If the bus clock stops with the PA on, the PA reports a fault and
++ * stays off. Switch it off before the bus suspends, and on again afterwards.
++ */
++static int wsa883x_system_suspend(struct device *dev)
++{
++	struct wsa883x_priv *wsa883x = dev_get_drvdata(dev);
++	int ret;
++
++	wsa883x->pa_suspended = false;
++	if (pm_runtime_status_suspended(dev) ||
++	    regmap_test_bits(wsa883x->regmap, WSA883X_PA_FSM_CTL,
++			     WSA883X_GLOBAL_PA_EN_MASK) <= 0)
++		return 0;
++
++	/* An amplifier that doesn't answer must not keep the system awake */
++	ret = regmap_clear_bits(wsa883x->regmap, WSA883X_PA_FSM_CTL,
++				WSA883X_GLOBAL_PA_EN_MASK);
++	if (ret)
++		dev_warn(dev, "failed to switch the PA off: %d\n", ret);
++
++	wsa883x->pa_suspended = true;
++
++	return 0;
++}
++
++static int wsa883x_system_resume(struct device *dev)
++{
++	struct wsa883x_priv *wsa883x = dev_get_drvdata(dev);
++	int ret;
++
++	if (!wsa883x->pa_suspended)
++		return 0;
++
++	wsa883x->pa_suspended = false;
++	wsa883x_clear_faults(wsa883x);
++	ret = regmap_set_bits(wsa883x->regmap, WSA883X_PA_FSM_CTL,
++			      WSA883X_GLOBAL_PA_EN_MASK);
++	if (ret)
++		dev_warn(dev, "failed to switch the PA on: %d\n", ret);
++
++	return 0;
++}
++
+ static const struct dev_pm_ops wsa883x_pm_ops = {
++	SYSTEM_SLEEP_PM_OPS(wsa883x_system_suspend, wsa883x_system_resume)
+ 	RUNTIME_PM_OPS(wsa883x_runtime_suspend, wsa883x_runtime_resume, NULL)
+ };
+ 
+-- 
+2.98.0
+
