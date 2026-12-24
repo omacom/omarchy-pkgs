@@ -1,22 +1,63 @@
-Don't crash when a window or layout changes while no monitor is focused
+Don't crash when a dispatcher or layout change runs while no monitor is focused
 
 Between the last output going away and FALLBACK or the next output taking
-over, Desktop::focusState()->monitor() is null. Lua handlers for monitor and
-workspace events run in that gap, and two things they do dereferenced it:
+over, Desktop::focusState()->monitor() is null and the monitor list is empty.
+Lua handlers for monitor and workspace events run in that gap, and these
+things they can do read a monitor that isn't there:
 
 - Focusing a window. CFocusState::rawWindowFocus reads the focused monitor's
   workspace for a pinned window, and for a window on a hidden workspace calls
   CMonitor::changeWorkspace, which reads its special workspace.
 - Flushing a property refresh that changes a workspace's layout to dwindle.
   CDwindleAlgorithm::newTarget reads the focused monitor's workspace.
+- Moving a dwindle window in a direction, which uses the monitor at the
+  target point.
+- Cycling windows without a focused one, and moving the current workspace to
+  another monitor. Both read the focused monitor's workspace.
+- Naming a monitor as "+1" or "-1", which divides by the number of monitors.
 
 Without a focused monitor, remember the window as its workspace's last
-focused one and leave it there, and let dwindle use the workspace's own
-monitor.
+focused one and leave it there, let dwindle use the workspace's own monitor,
+and make the others return an error or do nothing.
 
-Not yet upstream. Upstream main still has the unchecked reads in
-CMonitor::changeWorkspace and CDwindleAlgorithm::newTarget.
+Upstream main already has the same guards for cycling windows and moving the
+current workspace. It still has the other unchecked reads, except the one for a
+pinned window.
 
+--- a/src/config/lua/bindings/LuaBindingsDispatchers.cpp
++++ b/src/config/lua/bindings/LuaBindingsDispatchers.cpp
+@@ -1231,10 +1231,14 @@
+ }
+ 
+ static int dsp_moveCurrentWorkspaceToMonitor(lua_State* L) {
+-    const auto PMONITOR = State::monitorState()->query().relativeTo(Desktop::focusState()->monitor()).configString(lua_tostring(L, lua_upvalueindex(1))).run();
++    const auto PFOCUSEDMONITOR = Desktop::focusState()->monitor();
++    if (!PFOCUSEDMONITOR)
++        return Internal::dispatcherError(L, "No focused monitor", WARN, C_NOTARGET);
++
++    const auto PMONITOR = State::monitorState()->query().relativeTo(PFOCUSEDMONITOR).configString(lua_tostring(L, lua_upvalueindex(1))).run();
+     if (!PMONITOR)
+         return Internal::dispatcherError(L, "Monitor not found", WARN, C_NOTFOUND);
+-    const auto PCURRENTWORKSPACE = Desktop::focusState()->monitor()->m_activeWorkspace;
++    const auto PCURRENTWORKSPACE = PFOCUSEDMONITOR->m_activeWorkspace;
+     if (!PCURRENTWORKSPACE)
+         return Internal::dispatcherError(L, "Invalid workspace", ERR, C_INVARG);
+     return Internal::checkResult(L, CA::moveToMonitor(PCURRENTWORKSPACE, PMONITOR));
+--- a/src/config/shared/actions/ConfigActions.cpp
++++ b/src/config/shared/actions/ConfigActions.cpp
+@@ -1760,7 +1760,11 @@
+     auto window = xtract(w);
+ 
+     if (!window) {
+-        const auto PWS = Desktop::focusState()->monitor()->m_activeWorkspace;
++        const auto PMONITOR = Desktop::focusState()->monitor();
++        if (!PMONITOR)
++            return actionError("No focused monitor", eActionErrorLevel::WARNING, eActionErrorCode::INVALID_STATE);
++
++        const auto PWS = PMONITOR->m_activeWorkspace;
+         if (PWS && PWS->getWindowCount() > 0) {
+             const auto PFIRST = PWS->getFirstWindow();
+             switchToWindow(PFIRST);
 --- a/src/desktop/state/FocusState.cpp
 +++ b/src/desktop/state/FocusState.cpp
 @@ -162,7 +162,8 @@
@@ -53,6 +94,15 @@ CMonitor::changeWorkspace and CDwindleAlgorithm::newTarget.
  
      if ((PWORKSPACE == ACTIVE_MON->m_activeWorkspace || (PWORKSPACE->type() == Workspace::eWorkspaceType::SPECIAL && PMONITOR->m_activeSpecialWorkspace)) && !*PUSEACTIVE) {
          OPENINGON = getNodeFromWindow(
+@@ -568,7 +569,7 @@
+ 
+     const auto PMONITORFOCAL = State::monitorState()->query().vec(FOCAL_POINT.value_or(t->position().middle())).run();
+ 
+-    if (PMONITORFOCAL != m_parent->space()->workspace()->m_monitor && !*PMONITORFALLBACK)
++    if (!PMONITORFOCAL || (PMONITORFOCAL != m_parent->space()->workspace()->m_monitor && !*PMONITORFALLBACK))
+         return; // noop
+ 
+     // if we're moving directly toward the most immediate split divider, and
 --- a/src/output/Monitor.cpp
 +++ b/src/output/Monitor.cpp
 @@ -1421,7 +1421,7 @@
@@ -64,3 +114,14 @@ CMonitor::changeWorkspace and CDwindleAlgorithm::newTarget.
              !(Desktop::focusState()->window() && (Desktop::focusState()->window()->m_state & WINDOW_STATE_PINNED) && Desktop::focusState()->window()->m_monitor == m_self)) {
              static auto PFOLLOWMOUSE = CConfigValue<Config::INTEGER>("input:follow_mouse");
  
+--- a/src/state/MonitorQueryCore.cpp
++++ b/src/state/MonitorQueryCore.cpp
+@@ -194,7 +194,7 @@
+ }
+ 
+ SP<Monitor::IMonitorQueryable> CMonitorQueryCore::fromConfigString(std::string_view sv) const {
+-    if (sv.empty())
++    if (sv.empty() || m_monitors.empty())
+         return nullptr;
+ 
+     if (sv == "current")
