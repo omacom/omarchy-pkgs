@@ -1,0 +1,173 @@
+diff --git a/drivers/i2c/busses/i2c-piix4.c b/drivers/i2c/busses/i2c-piix4.c
+--- a/drivers/i2c/busses/i2c-piix4.c
++++ b/drivers/i2c/busses/i2c-piix4.c
+@@ -147,6 +147,21 @@ static const char *piix4_main_port_names_sb800[PIIX4_MAX_ADAPTERS] = {
+ };
+ static const char *piix4_aux_port_name_sb800 = " port 1";
+ 
++/*
++ * AMD's CPM firmware library accesses the SMBus controller from AML, for
++ * example from the _PS0 method of a USB4 root port. It claims the same
++ * semaphore bit in SMBSLVCNT as this driver does, so the semaphore does not
++ * keep the two apart. The AML side serializes itself with the mutex \M408,
++ * so take it around each transaction as well.
++ */
++#define PIIX4_CPM_MUTEX_PATH		"\\M408"
++#define PIIX4_CPM_READ_BYTE_PATH	"\\M409"
++#define PIIX4_CPM_WRITE_BYTE_PATH	"\\M410"
++#define PIIX4_CPM_MUTEX_TIMEOUT_MS	1000
++
++/* NULL if the firmware does not contain the CPM SMBus code */
++static acpi_handle piix4_cpm_mutex;
++
+ struct i2c_piix4_adapdata {
+ 	unsigned short smba;
+ 
+@@ -769,6 +784,93 @@ int piix4_sb800_port_sel(u8 port, struct sb800_mmio_cfg *mmio_cfg)
+ }
+ EXPORT_SYMBOL_NS_GPL(piix4_sb800_port_sel, "PIIX4_SMBUS");
+ 
++static bool piix4_is_acpi_method(const char *path, u8 param_count)
++{
++	struct acpi_device_info *info;
++	acpi_handle handle;
++	bool match;
++
++	if (ACPI_FAILURE(acpi_get_handle(NULL, path, &handle)))
++		return false;
++
++	if (ACPI_FAILURE(acpi_get_object_info(handle, &info)))
++		return false;
++
++	match = info->type == ACPI_TYPE_METHOD &&
++		info->param_count == param_count;
++	kfree(info);
++
++	return match;
++}
++
++/*
++ * The object names are generated, so check that the mutex comes together with
++ * the SMBus byte read and write methods it protects before relying on it.
++ */
++static acpi_handle piix4_find_cpm_mutex(void)
++{
++	acpi_object_type type;
++	acpi_handle handle;
++
++	if (ACPI_FAILURE(acpi_get_handle(NULL, PIIX4_CPM_MUTEX_PATH, &handle)))
++		return NULL;
++
++	if (ACPI_FAILURE(acpi_get_type(handle, &type)) ||
++	    type != ACPI_TYPE_MUTEX)
++		return NULL;
++
++	if (!piix4_is_acpi_method(PIIX4_CPM_READ_BYTE_PATH, 3) ||
++	    !piix4_is_acpi_method(PIIX4_CPM_WRITE_BYTE_PATH, 4))
++		return NULL;
++
++	return handle;
++}
++
++static int piix4_cpm_lock(struct i2c_adapter *adap)
++{
++	acpi_status status;
++
++	if (!piix4_cpm_mutex)
++		return 0;
++
++	status = acpi_acquire_mutex(piix4_cpm_mutex, NULL,
++				    PIIX4_CPM_MUTEX_TIMEOUT_MS);
++	if (ACPI_FAILURE(status)) {
++		dev_warn_ratelimited(&adap->dev,
++				     "SMBus is in use by the firmware\n");
++		return -EBUSY;
++	}
++
++	return 0;
++}
++
++static void piix4_cpm_unlock(void)
++{
++	if (piix4_cpm_mutex)
++		acpi_release_mutex(piix4_cpm_mutex, NULL);
++}
++
++/*
++ * The CPM code takes the same mutex for the auxiliary SMBus, so lock around
++ * plain piix4_access() as well. Without the mutex this is a no-op.
++ */
++static s32 piix4_access_locked(struct i2c_adapter *adap, u16 addr,
++			       unsigned short flags, char read_write,
++			       u8 command, int size, union i2c_smbus_data *data)
++{
++	int retval;
++
++	retval = piix4_cpm_lock(adap);
++	if (retval)
++		return retval;
++
++	retval = piix4_access(adap, addr, flags, read_write, command, size,
++			      data);
++	piix4_cpm_unlock();
++
++	return retval;
++}
++
+ /*
+  * Handles access to multiple SMBus ports on the SB800.
+  * The port is selected by bits 2:1 of the smb_en register (0x2c).
+@@ -792,6 +894,11 @@ static s32 piix4_access_sb800(struct i2c_adapter *adap, u16 addr,
+ 	if (retval)
+ 		return retval;
+ 
++	/* Keep the firmware's AML code off the SMBus */
++	retval = piix4_cpm_lock(adap);
++	if (retval)
++		goto release;
++
+ 	/* Request the SMBUS semaphore, avoid conflicts with the IMC */
+ 	smbslvcnt  = inb_p(SMBSLVCNT);
+ 	do {
+@@ -807,7 +914,7 @@ static s32 piix4_access_sb800(struct i2c_adapter *adap, u16 addr,
+ 	/* SMBus is still owned by the IMC, we give up */
+ 	if (!retries) {
+ 		retval = -EBUSY;
+-		goto release;
++		goto unlock;
+ 	}
+ 
+ 	/*
+@@ -858,6 +965,8 @@ static s32 piix4_access_sb800(struct i2c_adapter *adap, u16 addr,
+ 	if ((size == I2C_SMBUS_BLOCK_DATA) && adapdata->notify_imc)
+ 		piix4_imc_wakeup();
+ 
++unlock:
++	piix4_cpm_unlock();
+ release:
+ 	piix4_sb800_region_release(&adap->dev, &adapdata->mmio_cfg);
+ 	return retval;
+@@ -871,7 +980,7 @@ static u32 piix4_func(struct i2c_adapter *adapter)
+ }
+ 
+ static const struct i2c_algorithm smbus_algorithm = {
+-	.smbus_xfer	= piix4_access,
++	.smbus_xfer	= piix4_access_locked,
+ 	.functionality	= piix4_func,
+ };
+ 
+@@ -1037,6 +1146,14 @@ static int piix4_probe(struct pci_dev *dev, const struct pci_device_id *id)
+ 		bool notify_imc = false;
+ 		is_sb800 = true;
+ 
++		/* Must be set before the adapters are used */
++		if (dev->vendor == PCI_VENDOR_ID_AMD)
++			piix4_cpm_mutex = piix4_find_cpm_mutex();
++		if (piix4_cpm_mutex)
++			dev_info(&dev->dev,
++				 "Sharing the SMBus with the firmware using ACPI mutex %s\n",
++				 PIIX4_CPM_MUTEX_PATH);
++
+ 		if ((dev->vendor == PCI_VENDOR_ID_AMD ||
+ 		     dev->vendor == PCI_VENDOR_ID_HYGON) &&
+ 		    dev->device == PCI_DEVICE_ID_AMD_KERNCZ_SMBUS) {

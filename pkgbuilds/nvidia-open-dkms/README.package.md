@@ -69,6 +69,15 @@ adds the Bigscreen Beyond VR headset (`0x2709:0x1234`) to `src/common/displaypor
 And `0014-fix-rmapi-insert-dma-mapping-before-devmemorytable.patch` ([NVIDIA/open-gpu-kernel-modules#1542](https://github.com/NVIDIA/open-gpu-kernel-modules/pull/1542), fixing [#1540](https://github.com/NVIDIA/open-gpu-kernel-modules/issues/1540), via CachyOS `3fb943321130`):
 inserts the DMA mapping into `pDmaMappingList` before `DevMemoryTable` in `intermapRegisterDmaMapping()`, preventing a failed `btreeInsert()` from unlinking a live `VirtualMemory` entry (`btreeUnlink` NULL dereference or tree-cycle deadlock on the RM API lock). Carried on both architectures (`source`).
 
+And `0015-nvidia-drm-check-sync-file-create-for-null.patch` ([NVIDIA/open-gpu-kernel-modules#1711](https://github.com/NVIDIA/open-gpu-kernel-modules/pull/1711), fixing [#1601](https://github.com/NVIDIA/open-gpu-kernel-modules/issues/1601)):
+checks `sync == NULL` instead of `IS_ERR(sync)` after `sync_file_create()` in `nv_drm_create_sync_file()`, releasing the reserved file descriptor and returning `-ENOMEM` instead of dereferencing NULL on file allocation failure. Carried on both architectures (`source`).
+
+And `0016-nvidia-drm-allow-vmalloc-fallback-atomic-state.patch` ([NVIDIA/open-gpu-kernel-modules#1525](https://github.com/NVIDIA/open-gpu-kernel-modules/pull/1525), `ac3d0691c20d`):
+allocates and frees `struct nv_drm_atomic_state` with `kvzalloc()`/`kvfree()` so high-order modeset allocations fall back to vmalloc under fragmentation instead of triggering false OOM kills. Carried on both architectures (`source`).
+
+And `0017-nvidia-free-gsp-tsg-when-channel-group-construction-fails.patch` ([NVIDIA/open-gpu-kernel-modules#1398](https://github.com/NVIDIA/open-gpu-kernel-modules/pull/1398), fixing [#1379](https://github.com/NVIDIA/open-gpu-kernel-modules/issues/1379) and [#1408](https://github.com/NVIDIA/open-gpu-kernel-modules/issues/1408)):
+frees the allocated GSP/host TSG in the `kchangrpapiConstruct_IMPL()` failure path when a later step such as `ctxBufPoolReserve()` fails on VRAM exhaustion, preventing `NV_ERR_STATE_IN_USE` and `NV_ERR_INSERT_DUPLICATE_NAME` lockouts. Carried on both architectures (`source`).
+
 Patches `0003`–`0010` are carried for ARM only (`source_aarch64`).
 
 Requires `[omarchy]` before `[extra]` and the matching `nvidia-utils` version. Omarchy carries the driver on both architectures; `nvidia-utils`'s README says why and what a driver update changes. The `linux-omarchy` recipes (x86_64 and aarch64), `linux-omarchy-eevdf` and `linux-omarchy-muqss` build the same driver into their prebuilt modules, copying the shared patches (and, for `linux-omarchy-aarch64`, the ARM patches) with an `nvidia-` prefix: update them in the same change (`tests/nvidia-open-lockstep.sh` checks them).

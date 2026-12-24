@@ -1,0 +1,67 @@
+From 22c1638ab58c9c5421ac0617dd559059feb47787 Mon Sep 17 00:00:00 2001
+From: Sammy Tourani <sammytourani@gmail.com>
+Date: Thu, 24 Sep 2026 11:15:30 -0400
+Subject: [PATCH] nvidia: free the GSP TSG when channel group construction
+ fails after the alloc RPC
+
+kchangrpapiConstruct_IMPL() sends the TSG alloc RPC and can still fail
+afterwards: ctxBufPoolReserve() running out of vidmem, the
+PROMOTE_FAULT_METHOD_BUFFERS control, or listAppendValue(). A failed
+constructor is never destructed, so the RPC free that bRpcFree asks for
+never happens and GSP-RM keeps the TSG after kernel-RM has released its
+handle and grpID.
+
+Since 615.71.09 kernel-RM passes its grpID to GSP-RM, so every later TSG
+or bare channel allocation that gets the leaked grpID fails on GSP-RM
+with NV_ERR_STATE_IN_USE, and the client reusing the handle fails with
+NV_ERR_INSERT_DUPLICATE_NAME, until the leaking client exits.
+
+Free the object on GSP/host in the failure path once the alloc RPC has
+succeeded, as kchannelConstruct_IMPL() already does for channels.
+
+Fixes: https://github.com/NVIDIA/open-gpu-kernel-modules/issues/1379
+Link: https://github.com/NVIDIA/open-gpu-kernel-modules/issues/1408
+Link: https://github.com/NVIDIA/open-gpu-kernel-modules/pull/1398
+---
+diff --git a/src/nvidia/src/kernel/gpu/fifo/kernel_channel_group_api.c b/src/nvidia/src/kernel/gpu/fifo/kernel_channel_group_api.c
+index 7bd616a..8d6e3a4 100644
+--- a/src/nvidia/src/kernel/gpu/fifo/kernel_channel_group_api.c
++++ b/src/nvidia/src/kernel/gpu/fifo/kernel_channel_group_api.c
+@@ -55,6 +55,7 @@ kchangrpapiConstruct_IMPL
+ )
+ {
+     NvBool                                  bTsgAllocated       = NV_FALSE;
++    NvBool                                  bRpcAllocated       = NV_FALSE;
+     RsResourceRef                          *pResourceRef        = pCallContext->pResourceRef;
+     NV_STATUS                               rmStatus;
+     OBJVASPACE                             *pVAS                = NULL;
+@@ -477,6 +478,7 @@ kchangrpapiConstruct_IMPL
+                       "KernelChannelGroupApi alloc RPC to vGpu Host failed\n");
+             goto failed;
+         }
++        bRpcAllocated = NV_TRUE;
+ 
+         if (IS_VIRTUAL_WITH_FULL_SRIOV(pGpu) || IS_GSP_CLIENT(pGpu))
+         {
+@@ -560,6 +562,21 @@ failed:
+                          pKernelChannelGroupApi->hKernelGraphicsContext);
+         }
+ 
++        //
++        // A failed constructor is never destructed, so the RPC free requested
++        // through bRpcFree does not happen. Free the object on GSP/host here,
++        // otherwise it keeps its handle and grpID there after they are
++        // released on this side.
++        //
++        if (bRpcAllocated)
++        {
++            NV_STATUS tmpStatus = NV_OK;
++
++            NV_RM_RPC_FREE(pGpu, pParams->hClient, pParams->hParent,
++                           pParams->hResource, tmpStatus);
++            NV_ASSERT(tmpStatus == NV_OK);
++        }
++
+         if (pKernelChannelGroup != NULL)
+         {
+             if (bTsgAllocated)
