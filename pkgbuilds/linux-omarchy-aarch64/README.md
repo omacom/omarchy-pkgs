@@ -974,6 +974,12 @@ PM to these three drivers.
 
 `3120` adds `asus,zenbook-a14-ux3407na` to the `0 dB` (`84`) `WSA_RX* Digital Volume` ceiling in `sound/soc/qcom/x1e80100.c`, matching the Zenbook A16 (`2439`) and Zenbook 14 UX3480QA (`2973`), while keeping `PA Volume` at the upstream `6` cap. `3121` enables the `wsa884x` `3S`/4-ohm profile (`3117`, `min_gain = G_7P5_DB`) on `asus,zenbook-a14-ux3407na`, whose two WSA8845 amplifiers report `VPHX_SYS_EN_STATUS = 0x3` (3S). Verified bare-metal on `7.3.8-29-omarchy`: both amplifiers detect 3S cleanly with zero PA faults or SoundWire errors. Paired with `SectionDevice."Speaker".EnableSequence` in `alsa-ucm-conf` and `api.alsa.soft-mixer = true` in `asus-zenbook-a14-ux3407na-support`.
 
+### Dark band when the pointer moves between two screens (`3124`)
+
+With virtual planes the display driver (DPU) could hand a hardware plane to one screen while another screen was still drawing with it. Moving the pointer from an HDMI monitor to the laptop panel did that, and part of the monitor flashed dark. `3124` prefers planes that no other screen is still using, and waits for the other screen's next frame when there is none.
+
+Tested on a Samsung Galaxy Book4 Edge 16 (NP960XMB-KB1DE) with a 60 Hz 4K monitor on HDMI and the 120 Hz panel, on the 7.3.8-26 source with this patch: the band is gone. Other laptops are untested.
+
 ### Snapdragon X sound streams over system sleep (`3135`–`3137`)
 
 `x1e80100.c` has no PM ops, and `qcom_snd_parse_of()` marks its links
