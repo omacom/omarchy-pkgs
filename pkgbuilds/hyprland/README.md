@@ -21,3 +21,7 @@ Automatic upstream version bumps are held (`sync: false`) because `omarchy-hyprl
 ## x86_64
 
 This recipe also builds for x86_64, so PCs take this build instead of Arch's `extra/hyprland`: `[omarchy]` comes before `[extra]` in Omarchy's `pacman.conf`. That gives PCs the patches above and keeps them on the Hyprland the titlebars plugin was built against when Arch moves first. Move both architectures and the plugin to a newer Hyprland in one change, with a `pkgrel` above Arch's for the same version so a machine already on Arch's build moves to this one.
+
+## XWayland drag-and-drop fix
+
+`xwayland-dnd-clipboard.patch` stops `sendSelectionToDevice` from creating an X11 clipboard offer when focus moves to an XWayland window. That offer cleared `m_dndDataOffers`, so dragging a file from a Wayland app such as Nautilus into an XWayland app such as VLC dropped the clipboard contents instead of the file ([hyprwm/Hyprland discussion #11179](https://github.com/hyprwm/Hyprland/discussions/11179)). The upstream PR for it was closed without merging, so the fix is not in any Hyprland release yet. Rebase it with `--fuzz=0` on a version bump, and drop it once the selected release carries an equivalent fix.
