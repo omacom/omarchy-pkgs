@@ -37,6 +37,17 @@ to icamerasrc verbatim), can widen the exposure ceiling so AE stops riding
 12.5-15.5x analog gain at the 33ms/30fps pin; longer exposure trades fps and
 motion blur for noise. All three are documented in the conf file.
 
+Since 2.0.2-10 the sensor driver carries a second patch,
+`0002-ov05c10-pixel-rate-900mhz-mode.patch`. Intel's driver reports a pixel
+rate of 192 MHz for both modes. That is right for the 480 MHz link and wrong
+for the 900 MHz link this machine uses, where the real rate is 360 MHz. The
+HAL computes exposure time from that number, so its 33 ms limit was 17.4 ms on
+the sensor and auto exposure made up the rest with analog gain: 248, the
+maximum, in a dim room. With the patch the same room measures exposure 3500
+lines, analog gain 140 and 31 fps, against 1941, 248 and 57.5 fps before. The
+"33ms/30fps pin" above was this fault. The two AE clamps are not yet retested
+with the patch.
+
 Everything below this line is the 1.x record. It stays because the softisp
 engine is still exactly that code, and because the diagnosis explains why the
 CamHAL runtime must stay pinned.
@@ -149,20 +160,28 @@ open permanently. Disabling the service without reverting
 `/usr/lib/modprobe.d/99-hp-elitebook-x-g2i-v4l2loopback.conf` leaves every reader
 failing with `VIDIOC_STREAMON: Input/output error`.
 
-**2. Frame-aligned source switching.** The privacy LED follows the *sensor*, so
-the sensor is powered down when nothing is using the camera. To keep a writer
-attached anyway, one persistent ffmpeg reads NV12 from a FIFO whose *source*
-switches between black frames and the sensor. Because that FIFO carries raw
-frames with no boundary markers, a feeder killed mid-frame desyncs the stream
-permanently — every later frame splits across two, showing as a torn image with
-green/magenta bands (Y and UV misaligned). Both switch directions therefore stop
-on a frame boundary: the idle feeder exits on a flag checked between whole
-frames, and the sensor feeder gets SIGTERM plus a bounded wait.
+**2. Whole frames only, from one writer.** The privacy LED follows the
+*sensor*, so the sensor is powered down when nothing is using the camera. The
+daemon is the one writer on `/dev/video50` the whole time: it writes a black
+frame every 200 ms while idle and the engine's frames while an application
+reads. Every write is one complete NV12 frame. The camhal engine runs
+`gst-launch-1.0` with `icamerasrc` as a child and sends its frames to the
+daemon through a pipe; the daemon reads one whole frame, then writes it, and
+drops a part frame when the child ends. The softisp engine hands over
+complete libcamera buffers. So a switch between black and the sensor always
+falls on a frame boundary, and a reader never sees a torn image.
+
+The first daemon, a shell script, did this with a persistent ffmpeg and a
+FIFO. A raw NV12 FIFO has no frame boundaries, and a feeder killed in the
+middle of a frame left green and magenta bands until a restart. The present
+daemon has no FIFO and no second writer.
 
 ## Behaviour
 
 - Privacy LED lights only while an application is using the camera.
-- Device appears as **Hardware ISP Camera**, `/dev/video50`, NV12 1920x1080@30.
+- Device appears as **HP EliteBook X G2i Webcam**, `/dev/video50`, NV12
+  1920x1080@30. The name is the `card_label` in
+  `/usr/lib/modprobe.d/99-hp-elitebook-x-g2i-v4l2loopback.conf`.
 - An app opening the camera sees black for 1–2s while the sensor spins up.
 
 ## Kernel modules

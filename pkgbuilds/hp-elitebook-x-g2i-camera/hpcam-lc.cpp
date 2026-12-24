@@ -1708,7 +1708,9 @@ int Daemon::run()
 	logf("%s", statusLine().c_str());
 
 	uint64_t lastPoll = 0, lastBlack = 0, lastHeartbeat = monoMs();
-	int idleFor = 0;
+	/* When a poll last saw a consumer. Idle time is measured on the clock
+	 * from here, so IDLE_STOP is in seconds whatever POLL is. */
+	uint64_t lastConsumer = 0;
 	int backoffMs = 0;
 	uint64_t backoffUntil = 0;
 	fpsWindowStart_ = monoMs();
@@ -1745,7 +1747,14 @@ int Daemon::run()
 				logf("camhal delivering again — failure count reset");
 				camhalFailures_ = 0;
 			}
-			if (exited || now - lastCameraFrame_.load() > tmo) {
+			/* The frame thread stamps lastCameraFrame_ with its own
+			 * clock read. A frame that lands after `now` was read
+			 * above gives last > now, and the unsigned difference
+			 * would wrap to a huge value: a timeout on a healthy
+			 * stream. Such a frame is 0 ms old, not late. */
+			const uint64_t last = lastCameraFrame_.load();
+			const bool stalled = now > last && now - last > tmo;
+			if (exited || stalled) {
 				backoffMs = backoffMs ? std::min(backoffMs * 2, 30000)
 						      : 2000;
 				backoffUntil = now + backoffMs;
@@ -1793,7 +1802,7 @@ int Daemon::run()
 		bool transitioned = false;
 
 		if (consumers_ > 0) {
-			idleFor = 0;
+			lastConsumer = now;
 			if (state_ == State::Idle && now >= backoffUntil) {
 				sensorStarts_++;
 				if (engineStart()) {
@@ -1826,16 +1835,16 @@ int Daemon::run()
 				}
 			}
 		} else if (state_ == State::Active) {
-			idleFor += std::max(cfg_.pollMs / 1000, 1);
-			if (idleFor >= cfg_.idleStop) {
+			const uint64_t idleMs = now - lastConsumer;
+			if (idleMs >= (uint64_t)cfg_.idleStop * 1000) {
 				char why[80];
-				snprintf(why, sizeof(why), "no consumers for %ds", idleFor);
+				snprintf(why, sizeof(why), "no consumers for %llus",
+					 (unsigned long long)(idleMs / 1000));
 				engineStop(why);
 				state_ = State::Idle;
 				stateSince_ = monoMs();
 				reason_ = why;
 				lastBlack = 0;
-				idleFor = 0;
 				transitioned = true;
 			}
 		}
