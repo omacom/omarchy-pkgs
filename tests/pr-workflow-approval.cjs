@@ -1333,7 +1333,7 @@ test('auto-merge leaves EFI-signed kernel and bootloader recipes for manual revi
     ...rawTargets.modules.map(m => m.package),
   ]);
   assert.deepEqual([...EFI_PACKAGES].sort(), [...expected].sort());
-  for (const dir of ['linux-omarchy', 'linux-omarchy-aarch64', 'linux-omarchy-dtbs', 'systemd-stub-omarchy', 'linux-omarchy-efi-signed', 'systemd-boot-omarchy-signed', 'fwupd-efi-omarchy-signed', 'linux-omarchy-modules', 'linux-omarchy-aarch64-modules', 'linux-omarchy-eevdf-modules', 'linux-omarchy-muqss-modules']) {
+  for (const dir of ['linux-omarchy', 'linux-omarchy-eevdf', 'linux-omarchy-muqss', 'linux-omarchy-aarch64', 'linux-omarchy-dtbs', 'systemd-stub-omarchy', 'linux-omarchy-efi-signed', 'systemd-boot-omarchy-signed', 'fwupd-efi-omarchy-signed', 'linux-omarchy-modules', 'linux-omarchy-aarch64-modules', 'linux-omarchy-eevdf-modules', 'linux-omarchy-muqss-modules']) {
     assert.ok(EFI_PACKAGES.has(dir), dir);
     const files = [{ filename: `pkgbuilds/${dir}/PKGBUILD` }];
     const decision = decide({ pr: mergeable({ changed_files: 1 }), files, vouchStatus: 'bot', repository });
