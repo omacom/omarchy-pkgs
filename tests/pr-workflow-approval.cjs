@@ -1971,7 +1971,7 @@ test('check-shadowed and test workflows cancel superseded PR runs without paths 
   const onBlock = wf.split('\njobs:\n')[0];
   assert.doesNotMatch(onBlock, /^ +paths:/m);
   assert.match(onBlock, /concurrency:\n  group: check-shadowed-\$\{\{ github\.event\.pull_request\.number \|\| github\.run_id \}\}\n  cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \}\}/);
-  assert.match(wf, /helpers\/message-helpers\.sh helpers\/paths\.sh helpers\/package-metadata\.sh/);
+  assert.match(wf, /helpers\/message-helpers\.sh\|helpers\/paths\.sh\|helpers\/package-metadata\.sh/);
   assert.doesNotMatch(wf, /release\/shadowed-packages\.txt helpers /);
 
   const testWf = readFileSync(join(__dirname, '../.github/workflows/test.yml'), 'utf8');
