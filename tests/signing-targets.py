@@ -233,6 +233,40 @@ class SigningTargetsTest(unittest.TestCase):
             [(m["package"], m["kernel_dir"]) for m in merged["modules"]],
             [("linux-omarchy-modules", "linux-omarchy"), ("linux-omarchy-new-modules", "linux-omarchy-new")],
         )
+        self.assertIn("git cat-file -e \"$PR_HEAD_SHA:helpers/signing-targets.json\"", list_script)
+
+        bm_overlay = next(
+            s["run"]
+            for s in bpr["jobs"]["build-modules"]["steps"]
+            if s.get("name") == "Overlay the PR's package directories onto base tooling"
+        )
+        bm_marker = "jq -n --argjson base \"$base_targets\" --argjson head \"$head_targets\" '"
+        self.assertIn(bm_marker, bm_overlay)
+        bm_jq = bm_overlay.split(bm_marker, 1)[1].split("' > helpers/signing-targets.json.tmp", 1)[0]
+        full_base = json.loads(TARGETS_PATH.read_text(encoding="utf-8"))
+        full_head = {
+            **full_base,
+            "modules": full_base["modules"] + [{
+                "package": "linux-omarchy-new-modules",
+                "arch": "x86_64",
+                "kernel_dir": "linux-omarchy-new",
+                "kernel_pkg": "linux-omarchy-new",
+                "headers_pkg": "linux-omarchy-new-headers",
+            }],
+        }
+        bm_proc = subprocess.run(
+            ["jq", "-n", "--argjson", "base", json.dumps(full_base), "--argjson", "head", json.dumps(full_head), bm_jq],
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        import pkg_sign_common
+        with tempfile.TemporaryDirectory(prefix="bm-merge-") as td:
+            merged_path = Path(td) / "signing-targets.json"
+            merged_path.write_text(bm_proc.stdout, encoding="utf-8")
+            _, merged_mods = pkg_sign_common.load_signing_targets(merged_path)
+            self.assertIn(("linux-omarchy-new-modules", "x86_64"), merged_mods)
+            self.assertEqual(merged_mods[("linux-omarchy-new-modules", "x86_64")]["headers_pkg"], "linux-omarchy-new-headers")
 
 
 if __name__ == "__main__":
