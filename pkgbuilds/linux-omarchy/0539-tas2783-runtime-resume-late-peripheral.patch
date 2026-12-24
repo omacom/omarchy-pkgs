@@ -1,4 +1,4 @@
-From 72e0e2c7f042803eb999ac230b1be6234dd56f57 Mon Sep 17 00:00:00 2001
+From 2ba72313931d847ffd1b5d400dcd2311c457275e Mon Sep 17 00:00:00 2001
 From: Meir Dick <mdick85@gmail.com>
 Date: Wed, 16 Sep 2026 09:00:00 -0400
 Subject: [PATCH] ASoC: tas2783: do not fail runtime resume on a late
@@ -37,11 +37,23 @@ same part: .startup tries to re-initialize it over a bus it is not on
 and returns -EIO, and hw_params refuses a part with no firmware. Every
 codec DAI on the link has to succeed for the PCM to open, so one absent
 amplifier still took the card down. Make both tolerate it: skip the
-re-init when the part is not attached, and leave a part with no
-firmware out of the stream instead of failing it. hw_free already
+re-init when the part is not attached, and leave a part that is not
+ready out of the stream instead of failing it. hw_free already
 tolerates a part that was never added. The card keeps working on the
 amplifiers that are present; the late one joins on the next stream
 start after it attaches.
+
+"Not ready" in hw_params means not on the bus, not initialized or no
+firmware. fw_dl_success alone is not enough there: a detach clears only
+hw_init, so the flag stays set from the last load while the part is off
+the bus, and the part would be added to the stream. A part with the
+status ALERT is on the bus.
+
+.startup therefore also re-initializes a part whose hw_init is clear;
+otherwise a part whose firmware loaded but whose init writes failed
+would be left out of every stream. And when the re-init fails, .startup
+no longer returns -EIO: the stream starts without that part and the
+next stream start tries again.
 
 Report the outcome of the UEFI calibration read at info and warn level
 instead of debug. Whether the factory calibration was found decides
@@ -56,14 +68,14 @@ place, so nothing here overlaps it.
 
 Signed-off-by: Meir Dick <mdick85@gmail.com>
 ---
- sound/soc/codecs/tas2783-sdw.c | 62 ++++++++++++++++++++++++++++++----
- 1 file changed, 56 insertions(+), 6 deletions(-)
+ sound/soc/codecs/tas2783-sdw.c | 99 ++++++++++++++++++++++++++++++----
+ 1 file changed, 89 insertions(+), 10 deletions(-)
 
 diff --git a/sound/soc/codecs/tas2783-sdw.c b/sound/soc/codecs/tas2783-sdw.c
-index 2418d4f9c..e44f2f16d 100644
+index 501f484a8..7edd0dab8 100644
 --- a/sound/soc/codecs/tas2783-sdw.c
 +++ b/sound/soc/codecs/tas2783-sdw.c
-@@ -694,7 +694,9 @@ static void tas2783_set_calib_params_to_device(struct tas2783_prv *tas_dev, u32
+@@ -696,7 +696,9 @@ static void tas2783_set_calib_params_to_device(struct tas2783_prv *tas_dev, u32
  		dev_err(tas_dev->dev,
  			"unique id not found in the calib data\n");
  	else
@@ -74,7 +86,7 @@ index 2418d4f9c..e44f2f16d 100644
  }
  
  static s32 tas2783_update_calibdata(struct tas2783_prv *tas_dev)
-@@ -744,8 +746,13 @@ static s32 tas2783_update_calibdata(struct tas2783_prv *tas_dev)
+@@ -746,8 +748,13 @@ static s32 tas2783_update_calibdata(struct tas2783_prv *tas_dev)
  	}
  
  	if (status != EFI_SUCCESS) {
@@ -90,28 +102,68 @@ index 2418d4f9c..e44f2f16d 100644
  		return 0;
  	}
  
-@@ -1021,8 +1028,16 @@ static s32 tas_sdw_hw_params(struct snd_pcm_substream *substream,
+@@ -1009,6 +1016,16 @@ static void tas_sdw_shutdown(struct snd_pcm_substream *substream,
+ 	snd_soc_dai_set_dma_data(dai, substream, NULL);
+ }
+ 
++/*
++ * A part that raised an interrupt has the status ALERT until the bus has
++ * handled it. It is still on the bus, so only UNATTACHED counts as absent.
++ */
++static bool tas_on_bus(struct tas2783_prv *tas_dev)
++{
++	return tas_dev->status == SDW_SLAVE_ATTACHED ||
++	       tas_dev->status == SDW_SLAVE_ALERT;
++}
++
+ /*
+  * True for the DAI link that sof_sdw makes for four amplifiers on one
+  * SoundWire link, split across two PDIs. Two links that carry two
+@@ -1045,9 +1062,21 @@ static s32 tas_sdw_hw_params(struct snd_pcm_substream *substream,
+ 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
  	s32 ret, retry = 3;
  
- 	if (!tas_dev->fw_dl_success) {
+-	if (!tas_dev->fw_dl_success) {
 -		dev_err(tas_dev->dev, "error playback without fw download");
 -		return -EINVAL;
++	if (!tas_on_bus(tas_dev) || !tas_dev->hw_init ||
++	    !tas_dev->fw_dl_success) {
 +		/*
-+		 * No firmware means the part is not on the bus or has not
-+		 * finished coming back. Do not add it to the stream, and do
++		 * The part is not on the bus or has not finished coming
++		 * back. fw_dl_success alone does not show that: it stays
++		 * set when the part detaches, and only the next attach
++		 * clears it. So ask for all three: on the bus, initialized,
++		 * firmware loaded. Do not add the part to the stream, and do
 +		 * not fail the stream for it either: the amplifiers that are
 +		 * present keep playing. hw_free tolerates a part that was
 +		 * never added.
 +		 */
 +		dev_warn(tas_dev->dev,
-+			 "no firmware loaded, leaving this amplifier out of the stream\n");
++			 "not ready, leaving this amplifier out of the stream\n");
 +		return 0;
  	}
  
  	sdw_stream = snd_soc_dai_get_dma_data(dai, substream);
-@@ -1141,6 +1156,19 @@ static int tas_sdw_startup(struct snd_pcm_substream *substream,
- 	if (!tas_dev->force_reinit && tas_dev->fw_dl_success)
+@@ -1168,7 +1197,15 @@ static int tas_sdw_startup(struct snd_pcm_substream *substream,
+ 		snd_soc_component_get_drvdata(component);
+ 	s32 ret;
+ 
+-	if (!tas_dev->force_reinit && tas_dev->fw_dl_success)
++	/*
++	 * hw_init is part of this test because hw_params asks for it. A part
++	 * whose firmware loaded but whose init writes failed has
++	 * fw_dl_success set and hw_init clear; without the test it would
++	 * never be tried again and never be added to a stream. It also
++	 * sends a part that the attach path is working on to the lock below.
++	 */
++	if (!tas_dev->force_reinit && tas_dev->fw_dl_success &&
++	    tas_dev->hw_init)
  		return 0;
+ 
+ 	/*
+@@ -1180,15 +1217,35 @@ static int tas_sdw_startup(struct snd_pcm_substream *substream,
+ 	 */
+ 	guard(mutex)(&tas_dev->init_lock);
  
 +	/*
 +	 * A part that is not on the bus cannot be re-initialized, and
@@ -120,16 +172,34 @@ index 2418d4f9c..e44f2f16d 100644
 +	 * tas_update_status() initializes it when it attaches, and the next
 +	 * stream picks it up.
 +	 */
-+	if (tas_dev->status != SDW_SLAVE_ATTACHED) {
++	if (!tas_on_bus(tas_dev)) {
 +		dev_warn(tas_dev->dev,
 +			 "not attached, starting the stream without it\n");
 +		return 0;
 +	}
 +
- 	tas_dev->hw_init = false;
+ 	if (tas_dev->force_reinit || !tas_dev->fw_dl_success)
+ 		tas_dev->hw_init = false;
  	regcache_cache_only(tas_dev->regmap, false);
  
-@@ -1264,10 +1292,32 @@ static s32 tas2783_sdca_dev_resume(struct device *dev)
+ 	ret = tas_io_init(tas_dev->dev, tas_dev->sdw_peripheral);
+ 	if (ret || !tas_dev->fw_dl_success) {
+-		dev_err(tas_dev->dev, "re-init before playback failed, err=%d\n",
++		/*
++		 * Same rule as for a part that is not attached: one
++		 * amplifier must not take the others down. hw_params leaves
++		 * this one out, force_reinit stays set, and the next stream
++		 * start tries again.
++		 */
++		dev_err(tas_dev->dev,
++			"re-init before playback failed, err=%d; starting the stream without it\n",
+ 			ret);
+-		return -EIO;
++		return 0;
+ 	}
+ 
+ 	tas_dev->force_reinit = false;
+@@ -1304,10 +1361,32 @@ static s32 tas2783_sdca_dev_resume(struct device *dev)
  	struct tas2783_prv *tas_dev = dev_get_drvdata(dev);
  	int ret;
  

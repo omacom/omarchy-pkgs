@@ -1,4 +1,4 @@
-From 3f6cfdd0cdcc7c7ad6fae801c1f2e4e0fd0c4601 Mon Sep 17 00:00:00 2001
+From 0fd215efcedd0280ceec456d97336c8f9318e7ea Mon Sep 17 00:00:00 2001
 From: jml <jml@carbonforge.ai>
 Date: Sun, 23 Aug 2026 20:41:53 -0700
 Subject: [PATCH] ASoC: tas2783: re-initialise amplifiers from .startup after
@@ -29,10 +29,14 @@ DSP still holds its program.
 Signed-off-by: jml <jml@carbonforge.ai>
 Link: https://lore.kernel.org/r/20260824034153.50193-4-jml@carbonforge.ai
 Link: https://patchwork.kernel.org/project/alsa-devel/patch/20260824034153.50193-4-jml@carbonforge.ai/
-[mdick85: patch 3/3 of the v2 series with one change: unregister the PM
- notifier again when tas_init() fails. Without that the notifier stays
- on the chain after devres frees the driver data, and the next suspend
- calls into freed memory. Stalled: Mark Brown's
+[mdick85: patch 3/3 of the v2 series with two changes. One: unregister
+ the PM notifier again when tas_init() fails. Without that the notifier
+ stays on the chain after devres frees the driver data, and the next
+ suspend calls into freed memory. Two: a mutex, init_lock, around
+ tas_io_init(). The bus attach path and .startup can both call it, and
+ without the lock .startup can reset an amplifier while the attach path
+ loads its firmware. .startup now waits for the attach path and resets
+ the part only if a re-init is still owed. Stalled: Mark Brown's
  review of 2026-08-31 (Link below) calls the approach a bodge and asks
  for the resume path to bring the part back on its own. Carried until
  something does; Baojun Xu's "add firmware download status check" (v4,
@@ -41,11 +45,11 @@ Link: https://patchwork.kernel.org/project/alsa-devel/patch/20260824034153.50193
 Link: https://lore.kernel.org/r/0c55f950-fc93-4826-9178-193dcf64658f@sirena.org.uk
 Signed-off-by: Meir Dick <mdick85@gmail.com>
 ---
- sound/soc/codecs/tas2783-sdw.c | 84 +++++++++++++++++++++++++++++++++-
- 1 file changed, 83 insertions(+), 1 deletion(-)
+ sound/soc/codecs/tas2783-sdw.c | 108 ++++++++++++++++++++++++++++++++-
+ 1 file changed, 107 insertions(+), 1 deletion(-)
 
 diff --git a/sound/soc/codecs/tas2783-sdw.c b/sound/soc/codecs/tas2783-sdw.c
-index a6fdabedc..6a8a85166 100644
+index a6fdabedc..42f5ad8f4 100644
 --- a/sound/soc/codecs/tas2783-sdw.c
 +++ b/sound/soc/codecs/tas2783-sdw.c
 @@ -24,6 +24,7 @@
@@ -56,7 +60,16 @@ index a6fdabedc..6a8a85166 100644
  #include <linux/wait.h>
  #include <linux/soundwire/sdw.h>
  #include <linux/soundwire/sdw_registers.h>
-@@ -104,8 +105,13 @@ struct tas2783_prv {
+@@ -89,6 +90,8 @@ struct tas2783_prv {
+ 	struct mutex calib_lock;
+ 	/* pde and firmware download */
+ 	struct mutex pde_lock;
++	/* one tas_io_init() at a time: the bus attach path or .startup */
++	struct mutex init_lock;
+ 	struct regmap *regmap;
+ 	struct device *dev;
+ 	struct class *class;
+@@ -104,8 +107,13 @@ struct tas2783_prv {
  	bool fw_dl_success;
  	/* use fallback fw name */
  	bool fw_use_fallback;
@@ -70,7 +83,7 @@ index a6fdabedc..6a8a85166 100644
  static const struct reg_default tas2783_reg_default[] = {
  	{TAS2783_AMP_LEVEL, 0x28},
  	{TASDEV_REG_SDW(0, 0, 0x04), 0x21},
-@@ -1054,7 +1060,47 @@ static s32 tas_sdw_pcm_hw_free(struct snd_pcm_substream *substream,
+@@ -1054,7 +1062,57 @@ static s32 tas_sdw_pcm_hw_free(struct snd_pcm_substream *substream,
  			    TAS2783_SDCA_POW_STATE_OFF);
  }
  
@@ -98,7 +111,17 @@ index a6fdabedc..6a8a85166 100644
 +	if (!tas_dev->force_reinit && tas_dev->fw_dl_success)
 +		return 0;
 +
-+	tas_dev->hw_init = false;
++	/*
++	 * The bus attach path can be part-way through tas_io_init() for this
++	 * amplifier, for example when it attached late after a resume. A
++	 * second reset then would land in the middle of its firmware load.
++	 * Wait for that path, then look again: reset the part only if a
++	 * re-init is still owed.
++	 */
++	guard(mutex)(&tas_dev->init_lock);
++
++	if (tas_dev->force_reinit || !tas_dev->fw_dl_success)
++		tas_dev->hw_init = false;
 +	regcache_cache_only(tas_dev->regmap, false);
 +
 +	ret = tas_io_init(tas_dev->dev, tas_dev->sdw_peripheral);
@@ -118,7 +141,31 @@ index a6fdabedc..6a8a85166 100644
  	.hw_params	= tas_sdw_hw_params,
  	.hw_free	= tas_sdw_pcm_hw_free,
  	.set_stream	= tas_set_sdw_stream,
-@@ -1440,6 +1486,32 @@ static void tas_remove(struct tas2783_prv *tas_dev)
+@@ -1277,6 +1335,8 @@ static s32 tas_io_init(struct device *dev, struct sdw_slave *slave)
+ 	struct tas2783_prv *tas_dev = dev_get_drvdata(dev);
+ 	s32 ret;
+ 
++	lockdep_assert_held(&tas_dev->init_lock);
++
+ 	if (tas_dev->hw_init)
+ 		return 0;
+ 
+@@ -1326,6 +1386,14 @@ static s32 tas_update_status(struct sdw_slave *slave,
+ 		 status == SDW_SLAVE_ATTACHED ? "attached" : "alert");
+ 
+ 	tas_dev->status = status;
++
++	/*
++	 * .startup can call tas_io_init() while this path does. Hold
++	 * init_lock so that only one of them resets the part and loads its
++	 * firmware, and so that hw_init changes under one lock.
++	 */
++	guard(mutex)(&tas_dev->init_lock);
++
+ 	if (status == SDW_SLAVE_UNATTACHED)
+ 		tas_dev->hw_init = false;
+ 
+@@ -1440,6 +1508,32 @@ static void tas_remove(struct tas2783_prv *tas_dev)
  	snd_soc_unregister_component(tas_dev->dev);
  }
  
@@ -151,7 +198,15 @@ index a6fdabedc..6a8a85166 100644
  static s32 tas_sdw_probe(struct sdw_slave *peripheral,
  			 const struct sdw_device_id *id)
  {
-@@ -1512,13 +1584,23 @@ static s32 tas_sdw_probe(struct sdw_slave *peripheral,
+@@ -1498,6 +1592,7 @@ static s32 tas_sdw_probe(struct sdw_slave *peripheral,
+ 	tas_dev->fw_version = 0;
+ 	mutex_init(&tas_dev->calib_lock);
+ 	mutex_init(&tas_dev->pde_lock);
++	mutex_init(&tas_dev->init_lock);
+ 
+ 	init_waitqueue_head(&tas_dev->fw_wait);
+ 	dev_set_drvdata(dev, tas_dev);
+@@ -1512,17 +1607,28 @@ static s32 tas_sdw_probe(struct sdw_slave *peripheral,
  	/* keep in cache until the device is fully initialized */
  	regcache_cache_only(regmap, true);
  	tas_dev->regmap = regmap;
@@ -176,3 +231,8 @@ index a6fdabedc..6a8a85166 100644
  	pm_runtime_disable(tas_dev->dev);
  	tas_remove(tas_dev);
  	mutex_destroy(&tas_dev->calib_lock);
+ 	mutex_destroy(&tas_dev->pde_lock);
++	mutex_destroy(&tas_dev->init_lock);
+ 	dev_set_drvdata(&peripheral->dev, NULL);
+ }
+ 
