@@ -982,3 +982,9 @@ Two fixes to `tpm_qcom_spss` (on top of `3049`-`3051`) for the start-up stall `S
 - `3123`: keeps 20 ms between the end of one SPSS step and the next doorbell. SPSS sometimes never answers a doorbell that follows within a few milliseconds (seen in the TPM core's null-key context save/flush/load burst at chip registration) and then stays silent until the next boot. Costs about 60 ms per TPM command. The cause inside SPSS is not known.
 
 Measured on a Microsoft Surface Pro 11 LCD (`x1p64100-microsoft-denali`, X1P-64-100) on a Fedora 7.3.8 kernel carrying the same driver files, unattended warm reboots: unchanged driver 10 stalls in 100 boots; with `3123` 0 in 100 (0 in 400 more with an equivalent test module); `3122` let a suspend self-test complete in about 9 s on each of the 10 stalled boots. Not validated on this package or on other machines.
+
+### Dark band when the pointer moves between two screens (`3124`)
+
+With virtual planes the display driver (DPU) could hand a hardware plane to one screen while another screen was still drawing with it. Moving the pointer from an HDMI monitor to the laptop panel did that, and part of the monitor flashed dark. `3124` prefers planes that no other screen is still using, and waits for the other screen's next frame when there is none.
+
+Tested on a Samsung Galaxy Book4 Edge 16 (NP960XMB-KB1DE) with a 60 Hz 4K monitor on HDMI and the 120 Hz panel, on the 7.3.8-26 source with this patch: the band is gone. Other laptops are untested.
