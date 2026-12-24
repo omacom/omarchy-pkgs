@@ -1,4 +1,4 @@
-From d652df8376cbcc5a3727a7982976fcf2ff5d7521 Mon Sep 17 00:00:00 2001
+From d793074f251964e8c57aed4f32f736da3b88695d Mon Sep 17 00:00:00 2001
 From: Birk Skyum <birk.skyum@pm.me>
 Date: Thu, 24 Dec 2026 00:22:25 +0100
 Subject: [PATCH] drm/msm/dpu: Don't reuse an SSPP that another CRTC still
@@ -22,19 +22,18 @@ whose release has flipped, and if there is none wait for the flip before
 programming the hardware, like vc4 does for its HVS channels.
 
 Fixes: 774bcfb73176 ("drm/msm/dpu: add support for virtual planes")
-Signed-off-by: Birk Skyum <birk.skyum@pm.me>
 ---
- drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c | 89 +++++++++++++++++++++++++
- drivers/gpu/drm/msm/disp/dpu1/dpu_kms.h |  5 ++
- drivers/gpu/drm/msm/disp/dpu1/dpu_rm.c  | 48 +++++++++++--
- drivers/gpu/drm/msm/msm_atomic.c        | 14 ++++
- drivers/gpu/drm/msm/msm_drv.h           |  1 +
- drivers/gpu/drm/msm/msm_kms.c           |  1 +
- drivers/gpu/drm/msm/msm_kms.h           | 17 +++++
- 7 files changed, 168 insertions(+), 7 deletions(-)
+ drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c | 105 ++++++++++++++++++++++++
+ drivers/gpu/drm/msm/disp/dpu1/dpu_kms.h |   5 ++
+ drivers/gpu/drm/msm/disp/dpu1/dpu_rm.c  |  48 +++++++++--
+ drivers/gpu/drm/msm/msm_atomic.c        |  14 ++++
+ drivers/gpu/drm/msm/msm_drv.h           |   1 +
+ drivers/gpu/drm/msm/msm_kms.c           |   1 +
+ drivers/gpu/drm/msm/msm_kms.h           |  17 ++++
+ 7 files changed, 184 insertions(+), 7 deletions(-)
 
 diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
-index d4cc2c001..514d110cf 100644
+index d4cc2c001..7601510fa 100644
 --- a/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
 +++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
 @@ -349,11 +349,16 @@ static struct drm_private_state *
@@ -66,7 +65,7 @@ index d4cc2c001..514d110cf 100644
  
  	kfree(dpu_state);
  }
-@@ -405,6 +415,83 @@ static void dpu_kms_global_obj_fini(struct dpu_kms *dpu_kms)
+@@ -405,6 +415,99 @@ static void dpu_kms_global_obj_fini(struct dpu_kms *dpu_kms)
  	drm_atomic_private_obj_fini(&dpu_kms->global_state);
  }
  
@@ -119,38 +118,54 @@ index d4cc2c001..514d110cf 100644
 +/*
 + * dpu_rm_reserve_sspp() avoids SSPPs that another CRTC may still scan out. When
 + * it had to take one anyway, wait for that CRTC to flip away from it.
++ *
++ * Commits on other CRTCs can overtake this one, and the next one to change the
++ * global state frees the state this one swapped in. Only the old state is this
++ * commit's own by now, so take the new assignment from the planes.
 + */
 +static void dpu_kms_wait_dependencies(struct msm_kms *kms, struct drm_atomic_commit *state)
 +{
 +	struct dpu_kms *dpu_kms = to_dpu_kms(kms);
-+	struct drm_private_state *old_priv, *new_priv;
-+	struct dpu_global_state *old_state, *new_state;
-+	int i;
++	struct drm_private_state *old_priv;
++	struct dpu_global_state *old_state;
++	struct drm_plane_state *plane_state;
++	struct drm_plane *plane;
++	int i, j;
 +
 +	old_priv = drm_atomic_get_old_private_obj_state(state, &dpu_kms->global_state);
-+	new_priv = drm_atomic_get_new_private_obj_state(state, &dpu_kms->global_state);
-+	if (!old_priv || !new_priv)
++	if (!old_priv)
 +		return;
 +
 +	old_state = to_dpu_global_state(old_priv);
-+	new_state = to_dpu_global_state(new_priv);
 +
-+	for (i = 0; i < ARRAY_SIZE(new_state->sspp_release); i++) {
-+		struct drm_crtc_commit *commit = old_state->sspp_release[i];
++	for_each_new_plane_in_state(state, plane, plane_state, i) {
++		struct dpu_plane_state *pstate = to_dpu_plane_state(plane_state);
 +
-+		if (!commit || !new_state->sspp_to_crtc_id[i] ||
-+		    new_state->sspp_to_crtc_id[i] == commit->crtc->base.id)
++		if (!plane_state->crtc || !plane_state->visible)
 +			continue;
 +
-+		if (drm_crtc_commit_wait(commit))
-+			DPU_ERROR("timed out waiting for SSPP %d\n", i);
++		for (j = 0; j < PIPES_PER_PLANE; j++) {
++			struct dpu_hw_sspp *sspp = pstate->pipe[j].sspp;
++			struct drm_crtc_commit *commit;
++
++			if (!sspp)
++				continue;
++
++			commit = old_state->sspp_release[sspp->idx - SSPP_NONE];
++			if (!commit || commit->crtc == plane_state->crtc)
++				continue;
++
++			if (drm_crtc_commit_wait(commit))
++				DPU_ERROR("timed out waiting for SSPP %d\n",
++					  sspp->idx - SSPP_NONE);
++		}
 +	}
 +}
 +
  static int dpu_kms_parse_data_bus_icc_path(struct dpu_kms *dpu_kms)
  {
  	struct icc_path *path0;
-@@ -1125,6 +1212,8 @@ static const struct msm_kms_funcs kms_funcs = {
+@@ -1125,6 +1228,8 @@ static const struct msm_kms_funcs kms_funcs = {
  	.enable_commit   = dpu_kms_enable_commit,
  	.disable_commit  = dpu_kms_disable_commit,
  	.check_mode_changed = dpu_kms_check_mode_changed,
@@ -346,4 +361,3 @@ index dd91b052a..a19c9b222 100644
  	 * (async or otherwise) commit has completed.
 -- 
 2.98.0
-
