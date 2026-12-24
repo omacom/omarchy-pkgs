@@ -24,6 +24,10 @@ cp \
   "$package_dir/lenovo-yoga-slim-7-14q8y11-npu-environment.conf" \
   "$srcdir/"
 
+# Stand in for the video firmware, which prepare() takes from Qualcomm's download.
+mkdir "$srcdir/iris"
+echo 'video firmware' > "$srcdir/iris/qcvss8480.mbn"
+
 pkgdir="$scratch/pkg"
 (cd "$srcdir" && package)
 
@@ -31,6 +35,7 @@ fw="$pkgdir/usr/lib/firmware"
 for f in qcadsp8480.mbn adsp_dtbs.elf adspr.jsn adsps.jsn adspua.jsn qccdsp8480.mbn cdsp_dtbs.elf qcvss8480.mbn; do
   [[ -s "$fw/qcom/glymur/LENOVO/83QR/$f.xz" ]] || fail "installs $f.xz where the device tree asks for $f"
 done
+[[ $(xz -dc "$fw/qcom/glymur/LENOVO/83QR/qcvss8480.mbn.xz") == 'video firmware' ]] || fail "installs Qualcomm's video firmware, not the older one from the DriverStore"
 [[ -z $(find "$fw" -type f ! -name '*.xz') ]] || fail "installs no uncompressed firmware path linux-firmware could also ship"
 
 cdsp="$pkgdir/usr/share/qcom/glymur/LENOVO/83QR/dsp/cdsp"
