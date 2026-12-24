@@ -592,20 +592,27 @@ build_package() {
 
   local use_ccache=0 ccache_orig_owner=""
   if [[ -n "${OMARCHY_CCACHE_DIR:-}" && -d "$OMARCHY_CCACHE_DIR" && -d /usr/lib/ccache/bin ]]; then
-    if [[ ! -w "$OMARCHY_CCACHE_DIR" ]]; then
-      ccache_orig_owner=$(stat -c '%u:%g' "$OMARCHY_CCACHE_DIR") || return 1
-      sudo chown -R "$(id -u):$(id -g)" "$OMARCHY_CCACHE_DIR" || return 1
-    fi
     use_ccache=1
     export CCACHE_DIR="$OMARCHY_CCACHE_DIR"
-    export CCACHE_MAXSIZE="${OMARCHY_CCACHE_MAXSIZE:-2G}"
     export CCACHE_COMPRESS=1
     export CCACHE_BASEDIR="$SRC_DIR"
     export CCACHE_NOHASHDIR=1
     export CCACHE_SLOPPINESS="include_file_ctime,include_file_mtime"
     export PATH="/usr/lib/ccache/bin:$PATH"
-    ccache -z >/dev/null 2>&1 || true
-    echo "    ccache enabled: $CCACHE_DIR (max $CCACHE_MAXSIZE)"
+    if [[ "${OMARCHY_CCACHE_READONLY:-false}" == "true" ]]; then
+      mkdir -p /tmp/ccache-tmp
+      export CCACHE_READONLY=1
+      export CCACHE_TEMPDIR=/tmp/ccache-tmp
+      echo "    ccache enabled (read-only): $CCACHE_DIR"
+    else
+      if [[ ! -w "$OMARCHY_CCACHE_DIR" ]]; then
+        ccache_orig_owner=$(stat -c '%u:%g' "$OMARCHY_CCACHE_DIR") || return 1
+        sudo chown -R "$(id -u):$(id -g)" "$OMARCHY_CCACHE_DIR" || return 1
+      fi
+      export CCACHE_MAXSIZE="${OMARCHY_CCACHE_MAXSIZE:-2G}"
+      ccache -z >/dev/null 2>&1 || true
+      echo "    ccache enabled: $CCACHE_DIR (max $CCACHE_MAXSIZE)"
+    fi
   fi
 
   local makepkg_rc=0

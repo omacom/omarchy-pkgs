@@ -412,10 +412,11 @@ jobs:
       # step failed on the empty output and the required result went red.
       # The changes job drops these before a builder starts; this catches a
       # plan it could not make.
-      # Kernel ccache: prefers a Namespace cache volume ($NSC_CACHE_PATH) scoped
-      # per PR (seeded read-only from master's cache if present), falling back to
-      # actions/cache when no volume is attached. linux-aurora invokes clang by
-      # absolute path via LLVM= and is excluded until its recipe opts in.
+      # Kernel ccache: PR builds only read from master's trusted cache (mounted
+      # read-only with CCACHE_READONLY=1) so earlier PR commits or other PRs can
+      # never influence signed artifacts. Prefers a Namespace cache volume
+      # ($NSC_CACHE_PATH) when present, falling back to actions/cache/restore.
+      # linux-aurora invokes clang by absolute path via LLVM= and is excluded.
       - name: Select kernel ccache backend
         id: ccache
         if: >-
@@ -424,22 +425,27 @@ jobs:
           !endsWith(matrix.package, '-shim') &&
           matrix.package != 'linux-omarchy-bore' &&
           matrix.package != 'linux-aurora'
+        env:
+          PACKAGE: ${{ matrix.package }}
+          MATRIX_PACKAGES: ${{ matrix.packages || '' }}
+          TARGET_ARCH: ${{ matrix.arch }}
         run: |
-          if [[ -n "${NSC_CACHE_PATH:-}" && -d "$NSC_CACHE_PATH" ]]; then
+          read -ra pkgs <<<"${MATRIX_PACKAGES:-$PACKAGE}"
+          if [[ -n "${NSC_CACHE_PATH:-}" && -d "$NSC_CACHE_PATH/ccache/master/$TARGET_ARCH/${pkgs[0]}" ]]; then
             echo "use_actions_cache=false" >> "$GITHUB_OUTPUT"
           else
             echo "use_actions_cache=true" >> "$GITHUB_OUTPUT"
           fi
       - name: Restore kernel ccache
         if: steps.ccache.outputs.use_actions_cache == 'true'
-        uses: actions/cache@v6.1.0
+        uses: actions/cache/restore@v6.1.0
         with:
           path: ${{ runner.temp }}/ccache
-          key: ccache-${{ matrix.arch }}-${{ matrix.package }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: ccache-master-${{ matrix.arch }}-${{ matrix.package }}-${{ github.base_ref }}
           restore-keys: |
-            ccache-${{ matrix.arch }}-${{ matrix.package }}-
-            ccache-${{ matrix.arch }}-linux-omarchy-
-            ccache-${{ matrix.arch }}-linux-
+            ccache-master-${{ matrix.arch }}-${{ matrix.package }}-
+            ccache-master-${{ matrix.arch }}-linux-omarchy-
+            ccache-master-${{ matrix.arch }}-linux-
       - name: Build ${{ matrix.package }} (${{ matrix.arch }}, ships to ${{ matrix.channels }})
         id: build
         env:
@@ -449,7 +455,6 @@ jobs:
           TARGET_ARCH: ${{ matrix.arch }}
           MATRIX_BUILDER_ARCH: ${{ matrix.builder_arch || matrix.arch }}
           OMARCHY_BUILD_RESULT_DIR: ${{ runner.temp }}/build-result
-          PR_NUMBER: ${{ github.event.pull_request.number || '' }}
         run: |
           set -euo pipefail
           [[ -n "${OMARCHY_BUILD_RESULT_DIR:-}" ]] && rm -rf "$OMARCHY_BUILD_RESULT_DIR"
@@ -488,20 +493,13 @@ jobs:
             echo "==> Builder image: none published for this key, building it"
           fi
           if [[ "$PACKAGE" == linux-* && "$PACKAGE" != linux-firmware-* && "$PACKAGE" != *-shim && "$PACKAGE" != linux-omarchy-bore && "$PACKAGE" != linux-aurora ]]; then
-            if [[ -n "${NSC_CACHE_PATH:-}" && -d "$NSC_CACHE_PATH" ]]; then
-              scope="${PR_NUMBER:+pr-$PR_NUMBER}"
-              scope="${scope:-run-$GITHUB_RUN_ID}"
-              pr_cache="$NSC_CACHE_PATH/ccache/$scope/$TARGET_ARCH/${pkgs[0]}"
-              master_cache="$NSC_CACHE_PATH/ccache/master/$TARGET_ARCH/${pkgs[0]}"
-              if [[ ! -d "$pr_cache" && -d "$master_cache" ]]; then
-                mkdir -p "$(dirname "$pr_cache")"
-                cp -a --reflink=auto "$master_cache" "$pr_cache" 2>/dev/null || rm -rf "$pr_cache"
-              fi
-              export OMARCHY_CCACHE_DIR="$pr_cache"
-            else
+            if [[ -n "${NSC_CACHE_PATH:-}" && -d "$NSC_CACHE_PATH/ccache/master/$TARGET_ARCH/${pkgs[0]}" ]]; then
+              export OMARCHY_CCACHE_DIR="$NSC_CACHE_PATH/ccache/master/$TARGET_ARCH/${pkgs[0]}"
+              export OMARCHY_CCACHE_READONLY=true
+            elif [[ -d "$RUNNER_TEMP/ccache" ]]; then
               export OMARCHY_CCACHE_DIR="$RUNNER_TEMP/ccache"
+              export OMARCHY_CCACHE_READONLY=true
             fi
-            export OMARCHY_CCACHE_MAXSIZE="2G"
           fi
           bin/build --mirror edge --arch "$TARGET_ARCH" --package "${pkgs[@]}"
           echo "built=true" >> "$GITHUB_OUTPUT"
