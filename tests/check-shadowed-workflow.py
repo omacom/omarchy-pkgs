@@ -207,9 +207,9 @@ class ShadowScopeTest(unittest.TestCase):
             with self.subTest(package=name):
                 self.merge({f"pkgbuilds/{name}/PKGBUILD": "pkgver=1\n"})
                 result, outputs = self.scope()
-                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.returncode, 1)
                 self.assertEqual(outputs, {})
-                self.assertIn("Not a package directory name", result.stdout)
+                self.assertEqual(result.stdout, "::error::Not a package directory name\n")
                 self.assertFalse((self.repo / "injected").exists())
 
 
