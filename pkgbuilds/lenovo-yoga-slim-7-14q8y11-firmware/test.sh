@@ -26,16 +26,17 @@ cp \
 
 # Stand in for the video firmware, which prepare() takes from Qualcomm's download.
 mkdir "$srcdir/iris"
-echo 'video firmware' > "$srcdir/iris/qcvss8480.mbn"
+echo 'video firmware' > "$srcdir/iris/qcvss8480-rel0048.mbn"
 
 pkgdir="$scratch/pkg"
 (cd "$srcdir" && package)
 
 fw="$pkgdir/usr/lib/firmware"
-for f in qcadsp8480.mbn adsp_dtbs.elf adspr.jsn adsps.jsn adspua.jsn qccdsp8480.mbn cdsp_dtbs.elf qcvss8480.mbn; do
+for f in qcadsp8480.mbn adsp_dtbs.elf adspr.jsn adsps.jsn adspua.jsn qccdsp8480.mbn cdsp_dtbs.elf qcvss8480-rel0048.mbn; do
   [[ -s "$fw/qcom/glymur/LENOVO/83QR/$f.xz" ]] || fail "installs $f.xz where the device tree asks for $f"
 done
-[[ $(xz -dc "$fw/qcom/glymur/LENOVO/83QR/qcvss8480.mbn.xz") == 'video firmware' ]] || fail "installs Qualcomm's video firmware, not the older one from the DriverStore"
+[[ $(xz -dc "$fw/qcom/glymur/LENOVO/83QR/qcvss8480-rel0048.mbn.xz") == 'video firmware' ]] || fail "installs Qualcomm's video firmware, not the older one from the DriverStore"
+[[ ! -e $fw/qcom/glymur/LENOVO/83QR/qcvss8480.mbn.xz ]] || fail "does not install the January video firmware"
 [[ -z $(find "$fw" -type f ! -name '*.xz') ]] || fail "installs no uncompressed firmware path linux-firmware could also ship"
 
 cdsp="$pkgdir/usr/share/qcom/glymur/LENOVO/83QR/dsp/cdsp"
@@ -54,7 +55,7 @@ grep -qx 'DSPQUEUE_QUEUE_MONITOR=2' "$envconf" || fail "sets DSPQUEUE_QUEUE_MONI
 
 list="$pkgdir/usr/share/qcom-firmware-extract/provided.d/lenovo,yoga-slim7x-gen11-kalambo.list"
 [[ -f $list ]] || fail "tells qcom-firmware-extract which firmware the board does not need from Windows"
-for f in qcadsp8480.mbn adsp_dtbs.elf adspr.jsn adsps.jsn adspua.jsn qccdsp8480.mbn cdsp_dtbs.elf qcvss8480.mbn soccp.mbn soccp_dtb.mbn; do
+for f in qcadsp8480.mbn adsp_dtbs.elf adspr.jsn adsps.jsn adspua.jsn qccdsp8480.mbn cdsp_dtbs.elf qcvss8480.mbn qcvss8480-rel0048.mbn soccp.mbn soccp_dtb.mbn; do
   grep -qx "qcom/glymur/LENOVO/83QR/$f" "$list" || fail "lists $f as provided"
 done
 
