@@ -995,13 +995,7 @@ class EfiSignPkgTest(unittest.TestCase):
         wf = yaml.safe_load((ROOT / ".github" / "workflows" / "publish.yml").read_text())
         steps = wf["jobs"]["publish"]["steps"]
         step = next(s for s in steps if s.get("name") == "Attach and verify EFI signatures")
-        self.assertEqual(
-            step["if"].strip(),
-            "contains(fromJSON(needs.changes.outputs.matrix).include.*.package, 'linux-omarchy') "
-            "|| contains(fromJSON(needs.changes.outputs.matrix).include.*.package, 'linux-omarchy-efi-signed') "
-            "|| contains(fromJSON(needs.changes.outputs.matrix).include.*.package, 'systemd-boot-omarchy-signed') "
-            "|| contains(fromJSON(needs.changes.outputs.matrix).include.*.package, 'fwupd-efi-omarchy-signed')",
-        )
+        self.assertEqual(step["if"].strip(), "needs.changes.outputs.has_efi == 'true'")
         script = step["run"]
 
         pe_k = build_minimal_pe64(b"\x90" * 512)
@@ -1024,6 +1018,7 @@ class EfiSignPkgTest(unittest.TestCase):
         ) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
             wd = self.tmp / f"wf_{case_name}"
             (wd / "bin").mkdir(parents=True)
+            (wd / "helpers").mkdir(parents=True)
             (wd / "release" / "efi-ca").mkdir(parents=True)
             sig_dir = wd / "efi-signatures"
             sig_dir.mkdir(parents=True)
@@ -1031,6 +1026,7 @@ class EfiSignPkgTest(unittest.TestCase):
             (wd / "stubbin").mkdir(parents=True)
 
             (wd / "bin" / "efi-sign-pkg").symlink_to(TOOL)
+            (wd / "helpers" / "signing-targets.json").symlink_to(ROOT / "helpers" / "signing-targets.json")
             shutil.copy2(self.root_crt, wd / "release" / "efi-ca" / "root.pem")
             if sig_kernel:
                 (sig_dir / f"{sha256_hex(pe_k)}.sig").write_bytes(sig_k)
@@ -1440,20 +1436,11 @@ class EfiSignPkgTest(unittest.TestCase):
         wf = yaml.safe_load((ROOT / ".github" / "workflows" / "publish.yml").read_text())
         steps = wf["jobs"]["publish"]["steps"]
         step = next(s for s in steps if s.get("name") == "Attach and verify EFI signatures")
-        step_if = step.get("if", "")
-        if_pkgs = set(
-            re.findall(
-                r"contains\(fromJSON\(needs\.changes\.outputs\.matrix\)\.include\.\*\.package,\s*'([^']+)'\)",
-                step_if,
-            )
-        )
         self.assertEqual(
-            if_pkgs,
-            {"linux-omarchy", "linux-omarchy-efi-signed", "systemd-boot-omarchy-signed", "fwupd-efi-omarchy-signed"},
-            f"Attach and verify EFI signatures step `if:` must match all EFI packages, got {step_if!r}",
+            step.get("if", "").strip(),
+            "needs.changes.outputs.has_efi == 'true'",
+            f"Attach and verify EFI signatures step `if:` must gate on has_efi, got {step.get('if')!r}",
         )
-        # Ensure wrapper-only publish matrix triggers the outer step `if:` condition
-        self.assertTrue(any(p in if_pkgs for p in ("linux-omarchy-efi-signed",)))
         script = step["run"]
 
         pe_x64 = build_minimal_pe64(b"\x90" * 768, machine=0x8664)
@@ -1492,6 +1479,7 @@ class EfiSignPkgTest(unittest.TestCase):
         ) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
             wd = self.tmp / f"wfaa_{case_name}"
             (wd / "bin").mkdir(parents=True)
+            (wd / "helpers").mkdir(parents=True)
             (wd / "release" / "efi-ca").mkdir(parents=True)
             sig_dir = wd / "efi-signatures"
             sig_dir.mkdir(parents=True)
@@ -1500,6 +1488,7 @@ class EfiSignPkgTest(unittest.TestCase):
             (wd / "stubbin").mkdir(parents=True)
 
             (wd / "bin" / "efi-sign-pkg").symlink_to(TOOL)
+            (wd / "helpers" / "signing-targets.json").symlink_to(ROOT / "helpers" / "signing-targets.json")
             shutil.copy2(self.root_crt, wd / "release" / "efi-ca" / "root.pem")
             if sig_x:
                 (sig_dir / f"{sha256_hex(pe_x64)}.sig").write_bytes(sig_x64)
@@ -1739,6 +1728,7 @@ class EfiSignPkgTest(unittest.TestCase):
         (repo / "bin").mkdir(parents=True)
         (repo / "helpers").mkdir(parents=True)
         shutil.copy2(ROOT / "helpers" / "pr-build-groups.py", repo / "helpers" / "pr-build-groups.py")
+        shutil.copy2(ROOT / "helpers" / "signing-targets.json", repo / "helpers" / "signing-targets.json")
         (repo / "pkgbuilds" / "linux-omarchy-efi-signed" / ".omarchy").mkdir(parents=True)
         (repo / "pkgbuilds" / "linux-omarchy-efi-signed" / ".omarchy" / "package.json").write_text(
             '{"source":"local","rebuild_on":["linux-omarchy-aarch64","linux-omarchy-dtbs"],"rebuild_in_pr":true}\n'
@@ -1936,6 +1926,7 @@ class EfiSignPkgTest(unittest.TestCase):
         (repo / "bin").mkdir(parents=True)
         (repo / "helpers").mkdir(parents=True)
         shutil.copy2(ROOT / "helpers" / "artifact-helpers.sh", repo / "helpers" / "artifact-helpers.sh")
+        shutil.copy2(ROOT / "helpers" / "signing-targets.json", repo / "helpers" / "signing-targets.json")
         for pkg in ("linux-omarchy-aarch64", "linux-omarchy-dtbs", "linux-omarchy-efi-signed"):
             (repo / "pkgbuilds" / pkg).mkdir(parents=True)
             (repo / "pkgbuilds" / pkg / "PKGBUILD").write_text(f"pkgname={pkg}\npkgver=7.3\npkgrel=1\n")
