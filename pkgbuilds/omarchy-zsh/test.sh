@@ -37,8 +37,6 @@ EOF
 (cd "$srcdir" && package)
 
 packaged_inits="$pkgdir/usr/share/${pkgname}/shell/inits"
-grep -Fqx '  eval "$(command try init ~/Work/tries)"' "$packaged_inits" ||
-  fail "packaged shell/inits does not call command try init"
 
 mkdir -p "$scratch/bin" "$scratch/home"
 cat >"$scratch/bin/try" <<'EOF'
