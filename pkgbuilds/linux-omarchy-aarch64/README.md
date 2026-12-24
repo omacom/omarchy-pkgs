@@ -400,6 +400,8 @@ Qualcomm builds the topologies linux-firmware ships for the three laptops from t
 
 `2193` adds `drivers/hid/hid-asus-ec.c` (`CONFIG_HID_ASUS_EC=m`) for the I2C-HID embedded controller keyboard on the ASUS Zenbook A14 (`0b05:0220`, UX3407QA/RA). It exposes `asus::kbd_backlight` (4 levels driven through the EC mailbox at `0x5b` on `b94000.i2c`, with `mutex` serialization and devm adapter lifetime management) and maps EC report `0x5a` Fn notifications (brightness, backlight toggle, mic mute, camera/touchpad toggles, Copilot, performance) to standard input events. Tested on the UX3407QA.
 
+`2195` fixes the dedicated Copilot key on the UX3407QA. The keyboard reports F23 (`0x72`) above its logical maximum of `0x65`, so only Left Meta and Left Shift reached evdev. As in `1109`, raise the logical maximum to match the usage maximum of `0xdd`. The A14 uses `hid-asus-ec`, so the fix in `hid-asus` does not cover it. Tested on the UX3407QA with both Copilot and Fn+Copilot (Menu).
+
 ### Surface Laptop 7 15-inch panel
 
 `2793` adds the Surface Laptop 7 15-inch's panel, a Sharp LQ150P1JX61 (`SHP 0x1577`), to panel-edp, with the delays of the LQ138P1JX61 (`0x1572`, `2383`), the 13.8-inch panel of the same family. Without it panel-edp warned at every boot ("Unknown panel SHP 0x1577, using conservative timings", with a stack trace). Tested on that laptop with panel-edp rebuilt with the entry and loaded from `updates/` in the boot image: "Detected SHP LQ150P1JX61 (0x1577)", no warning, the panel lit at the disk unlock prompt and in the desktop at 120 Hz, and it came back after two suspend and resume cycles. Not sent upstream yet.
