@@ -39,6 +39,7 @@ Modules that fail these criteria will not be signed centrally, even when a PR bu
 | `v4l2loopback` | `x86_64`, `aarch64` | Virtual camera device required by camera relay and video apps |
 | `openrazer` | `x86_64` | Hardware and peripheral support for Razer laptops and devices |
 | `xpadneo` | `x86_64`, `aarch64` | Bluetooth Xbox controller driver |
+| `evdi` | `x86_64` | DisplayLink docks and USB displays (alongside `evdi-dkms`, which still provides `libevdi`) |
 
 These modules build in dedicated lockstep recipes (`linux-omarchy-modules`, `linux-omarchy-aarch64-modules`, and `linux-omarchy-eevdf-modules`), pinned to exact kernel `pkgver-pkgrel` versions and signed at publish time via `bin/module-sign-pkg` (tracked in [`helpers/signing-targets.json`](../helpers/signing-targets.json)).
 
