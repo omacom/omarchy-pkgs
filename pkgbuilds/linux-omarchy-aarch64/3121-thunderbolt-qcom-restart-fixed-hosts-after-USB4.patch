@@ -1,0 +1,203 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SpaceshipCreative <149419511+SpaceshipCreative@users.noreply.github.com>
+Subject: [PATCH] thunderbolt: qcom: restart fixed hosts after USB4
+
+The Zenbook A16 needs dr_mode = "host" on both USB-C controllers.
+There is no role switch for the router to hold while it returns the
+SuperSpeed lanes to USB 3. An xHCI left running through the switch
+can miss a device that falls back from USB4 without disconnecting.
+
+Have the Qualcomm DWC3 driver take its xHCI child down and start it
+again on either side of the hand-back. Keep the controller in host
+mode throughout. Hold a runtime reference and the device lock from
+pause to restart so the controller stays powered and bound. Protect
+the xHCI pointer against the wake IRQ and clear it on restart failure.
+
+Keep the role switch path for dual-role ports and skip both paths for
+system sleep, when the router will resume with its tunnels intact.
+
+Assisted-by: GPT-6 via Codex
+---
+diff --git a/drivers/thunderbolt/qcom-usb4-host.c b/drivers/thunderbolt/qcom-usb4-host.c
+index 49e16c3..a6a1a2c 100644
+--- a/drivers/thunderbolt/qcom-usb4-host.c
++++ b/drivers/thunderbolt/qcom-usb4-host.c
+@@ -39,6 +39,7 @@
+ #include <linux/soc/qcom/glymur-usb4.h>
+ #include <linux/soc/qcom/smem.h>
+ #include <linux/soc/qcom/socinfo.h>
++#include <linux/usb/dwc3-qcom.h>
+ #include <linux/usb/role.h>
+ #include <linux/usb/typec.h>
+ #include <linux/usb/typec_mux.h>
+@@ -1236,7 +1237,10 @@ static void qcom_usb4_host_usb_host_return(struct qcom_usb4_host *host,
+ 
+ static void qcom_usb4_host_release(struct qcom_usb4_host *host)
+ {
++	struct device *ctrl = host->tunnel_ctrl;
+ 	struct usb_role_switch *sw = NULL;
++	bool paused = false;
++	int ret;
+ 
+ 	dev_dbg(host->dev, "%s: stopping USB4 host router %u\n",
+ 		host->suspending ? "system sleep" : "no USB4 partner", host->port);
+@@ -1246,11 +1250,27 @@ static void qcom_usb4_host_release(struct qcom_usb4_host *host)
+ 	 * either: it waits for the controller's role work, which is on a
+ 	 * freezable workqueue.
+ 	 */
+-	if (!host->suspending)
++	if (!host->suspending && ctrl &&
++	    device_property_match_string(ctrl, "dr_mode", "host") >= 0) {
++		ret = dwc3_qcom_usb4_pause(ctrl);
++		if (ret)
++			dev_warn(ctrl, "failed to pause fixed USB host: %d\n", ret);
++		else
++			paused = true;
++	} else if (!host->suspending) {
+ 		sw = qcom_usb4_host_usb_host_leave(host);
++	}
++
+ 	qcom_usb4_host_stop_all(host);
+ 	host->released = true;
+-	qcom_usb4_host_usb_host_return(host, sw);
++
++	if (paused) {
++		ret = dwc3_qcom_usb4_restart(ctrl);
++		if (ret)
++			dev_err(ctrl, "failed to restart fixed USB host: %d\n", ret);
++	} else {
++		qcom_usb4_host_usb_host_return(host, sw);
++	}
+ }
+ 
+ static int qcom_usb4_host_acquire(struct qcom_usb4_host *host)
+diff --git a/drivers/usb/dwc3/dwc3-qcom.c b/drivers/usb/dwc3/dwc3-qcom.c
+index d3bb5b4..ec509d8 100644
+--- a/drivers/usb/dwc3/dwc3-qcom.c
++++ b/drivers/usb/dwc3/dwc3-qcom.c
+@@ -14,6 +14,7 @@
+ #include <linux/interconnect.h>
+ #include <linux/platform_device.h>
+ #include <linux/phy/phy.h>
++#include <linux/usb/dwc3-qcom.h>
+ #include <linux/usb/of.h>
+ #include <linux/reset.h>
+ #include <linux/iopoll.h>
+@@ -996,6 +997,62 @@ static struct platform_driver dwc3_qcom_driver = {
+ 	},
+ };
+ 
++/*
++ * A fixed host has no role switch. Remove just its xHCI child until the
++ * router has handed the PIPE interface back to the native PHY. Keep the
++ * DWC3 bound and awake throughout. As in a role change, serialize changes
++ * to dwc->xhci with the wake IRQ thread, but let it run during teardown
++ * of the router, when there is no host for it to wake.
++ */
++int dwc3_qcom_usb4_pause(struct device *dev)
++{
++	struct dwc3 *dwc;
++	int ret = -ENODEV;
++
++	device_lock(dev);
++	if (dev->driver != &dwc3_qcom_driver.driver)
++		goto unlock;
++
++	dwc = dev_get_drvdata(dev);
++	if (!dwc || dwc->dr_mode != USB_DR_MODE_HOST ||
++	    !device_property_present(dev, "usb4-host-interface"))
++		goto unlock;
++
++	mutex_lock(&dwc->mutex);
++	ret = pm_runtime_resume_and_get(dev);
++	if (ret < 0) {
++		mutex_unlock(&dwc->mutex);
++		goto unlock;
++	}
++	if (dwc->xhci)
++		dwc3_host_exit(dwc);
++	mutex_unlock(&dwc->mutex);
++
++	return 0;
++
++unlock:
++	device_unlock(dev);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(dwc3_qcom_usb4_pause);
++
++int dwc3_qcom_usb4_restart(struct device *dev)
++{
++	struct dwc3 *dwc = dev_get_drvdata(dev);
++	int ret;
++
++	device_lock_assert(dev);
++	mutex_lock(&dwc->mutex);
++	ret = dwc3_host_init(dwc);
++	mutex_unlock(&dwc->mutex);
++	pm_runtime_mark_last_busy(dev);
++	pm_runtime_put_autosuspend(dev);
++	device_unlock(dev);
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(dwc3_qcom_usb4_restart);
++
+ module_platform_driver(dwc3_qcom_driver);
+ 
+ MODULE_LICENSE("GPL v2");
+diff --git a/drivers/usb/dwc3/host.c b/drivers/usb/dwc3/host.c
+index db9e6fd..30e392b 100644
+--- a/drivers/usb/dwc3/host.c
++++ b/drivers/usb/dwc3/host.c
+@@ -269,6 +269,7 @@ int dwc3_host_init(struct dwc3 *dwc)
+ 
+ 	return 0;
+ err:
++	dwc->xhci = NULL;
+ 	platform_device_put(xhci);
+ 	return ret;
+ }
+@@ -276,6 +277,10 @@ EXPORT_SYMBOL_GPL(dwc3_host_init);
+ 
+ void dwc3_host_exit(struct dwc3 *dwc)
+ {
++	/* A failed restart can leave a fixed host without an xHCI child. */
++	if (!dwc->xhci)
++		return;
++
+ 	if (dwc->sys_wakeup)
+ 		device_init_wakeup(&dwc->xhci->dev, false);
+ 
+diff --git a/include/linux/usb/dwc3-qcom.h b/include/linux/usb/dwc3-qcom.h
+new file mode 100644
+index 0000000..84dc607
+--- /dev/null
++++ b/include/linux/usb/dwc3-qcom.h
+@@ -0,0 +1,26 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef __LINUX_USB_DWC3_QCOM_H
++#define __LINUX_USB_DWC3_QCOM_H
++
++#include <linux/errno.h>
++#include <linux/kconfig.h>
++
++struct device;
++
++#if IS_REACHABLE(CONFIG_USB_DWC3_QCOM)
++/* Pair a successful pause with a restart in the same task. */
++int dwc3_qcom_usb4_pause(struct device *dev);
++int dwc3_qcom_usb4_restart(struct device *dev);
++#else
++static inline int dwc3_qcom_usb4_pause(struct device *dev)
++{
++	return -EOPNOTSUPP;
++}
++
++static inline int dwc3_qcom_usb4_restart(struct device *dev)
++{
++	return -EOPNOTSUPP;
++}
++#endif
++
++#endif
