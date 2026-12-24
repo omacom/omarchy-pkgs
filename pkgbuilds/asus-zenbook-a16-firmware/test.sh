@@ -68,15 +68,22 @@ done
 # The display waits for the USB4 router driver, so both have to be in the initramfs.
 (
   OMARCHY_ZENBOOK_A16_FIRMWARE_ROOT="$fw"
+  KERNELVERSION=7.3-test
+  modinfo() {
+    [[ $* == "-k 7.3-test -F filename thunderbolt_qcom" ]] || return 1
+    echo /usr/lib/modules/7.3-test/thunderbolt_qcom.ko
+  }
   MODULES=(existing) FILES=(existing)
   source "$pkgdir/etc/mkinitcpio.conf.d/60-asus-zenbook-a16-usb4.conf"
   usb4="qcom/glymur/ASUSTeK/UX3607OA/usb4-router"
-  [[ ${MODULES[*]} == "existing thunderbolt_qcom?" ]] || fail "adds the USB4 router driver to the initramfs"
+  [[ ${MODULES[*]} == "existing thunderbolt_qcom" ]] || fail "adds the USB4 router driver to the initramfs"
   [[ ${FILES[*]} == "existing $fw/$usb4-legacy.bin.xz $fw/$usb4-v2.bin.xz" ]] || fail "adds the packaged router firmware"
   mkdir -p "$fw/updates/${usb4%/*}"
   touch "$fw/updates/$usb4-v2.bin"
-  FILES=()
+  modinfo() { echo "(builtin)"; }
+  MODULES=(existing) FILES=()
   source "$pkgdir/etc/mkinitcpio.conf.d/60-asus-zenbook-a16-usb4.conf"
+  [[ ${MODULES[*]} == existing ]] || fail "omits built-in drivers from modules-load.d"
   [[ ${FILES[*]} == "$fw/$usb4-legacy.bin.xz $fw/updates/$usb4-v2.bin" ]] || fail "prefers firmware in updates/ like the kernel"
 )
 
