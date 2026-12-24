@@ -978,7 +978,7 @@ PM to these three drivers.
 
 Two fixes to `tpm_qcom_spss` (on top of `3049`-`3051`) for the start-up stall `SPSS command 0x7003 timed out: request=0x0 status=0x1 start=0x1` ([omarchy#23354](https://github.com/omacom/omarchy/issues/23354)):
 
-- `3122`: after a command timeout the suspend callback still sent `CLOSE` and waited 120 s, aborting every suspend. It now waits 2 s on a transport that is already down, lets the suspend proceed with the session left open, and skips the reopen on resume.
+- `3122`: after a command timeout the suspend callback still sent `CLOSE` and waited 120 s, aborting every suspend. It now waits 2 s on a transport that is already down, lets the suspend proceed with the session left open, and skips the reopen on resume. The first `CLOSE` that fails on a transport that worked until then still aborts that one suspend.
 - `3123`: keeps 20 ms between the end of one SPSS step and the next doorbell. SPSS sometimes never answers a doorbell that follows within a few milliseconds (seen in the TPM core's null-key context save/flush/load burst at chip registration) and then stays silent until the next boot. Costs about 60 ms per TPM command. The cause inside SPSS is not known.
 
 Measured on a Microsoft Surface Pro 11 LCD (`x1p64100-microsoft-denali`, X1P-64-100) on a Fedora 7.3.8 kernel carrying the same driver files, unattended warm reboots: unchanged driver 10 stalls in 100 boots; with `3123` 0 in 100 (0 in 400 more with an equivalent test module); `3122` let a suspend self-test complete in about 9 s on each of the 10 stalled boots. Not validated on this package or on other machines.
