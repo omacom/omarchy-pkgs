@@ -40,20 +40,42 @@ jobs:
       - name: Pick the packages to check
         id: scope
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
           packages=()
-          if [[ -n $BASE_SHA ]] && git diff --quiet "$BASE_SHA"...HEAD -- \
-            bin/check-shadowed release/shadowed-packages.txt \
-            helpers/message-helpers.sh helpers/paths.sh helpers/package-metadata.sh \
-            .github/workflows/check-shadowed.yml; then
+          changes=$(mktemp)
+          trap 'rm -f "$changes"' EXIT
+          whole_tree=true
+          # The event base can predate the tested merge's first parent. Only
+          # narrow a verified PR merge; otherwise keep the whole-tree check.
+          if [[ ${GITHUB_EVENT_NAME:-} == "pull_request" && -n ${PR_HEAD_SHA:-} ]] &&
+            parents=$(git rev-list --parents -n 1 HEAD) &&
+            read -r checkout base head extra <<< "$parents" &&
+            [[ $checkout == "${GITHUB_SHA:-}" && -n $base && $head == "$PR_HEAD_SHA" && -z $extra ]] &&
+            git cat-file -e "$base^{commit}" && git cat-file -e "$head^{commit}" &&
+            git diff --no-renames --name-only -z "$base" "$checkout" -- > "$changes"; then
+            whole_tree=false
+            while IFS= read -r -d '' path; do
+              case $path in
+                bin/check-shadowed|release/shadowed-packages.txt|helpers/message-helpers.sh|helpers/paths.sh|helpers/package-metadata.sh|.github/workflows/check-shadowed.yml)
+                  whole_tree=true
+                  break
+                  ;;
+              esac
+            done < "$changes"
+          fi
+          if [[ $whole_tree == false ]]; then
             # Only paths inside a recipe directory name a package; a file at
-            # the top of pkgbuilds/ does not.
-            mapfile -t packages < <(git diff --name-only "$BASE_SHA"...HEAD -- pkgbuilds/ | awk -F/ 'NF > 2 { print $2 }' | sort -u)
-            for package in "${packages[@]}"; do
-              [[ $package =~ ^[a-z0-9@._+][a-z0-9@._+-]*$ ]] || { echo "::error::Not a package directory name: $package"; exit 1; }
-            done
+            # the top of pkgbuilds/ does not. NUL records keep filenames literal.
+            while IFS= read -r -d '' path; do
+              if [[ $path == pkgbuilds/*/* ]]; then
+                package=${path#pkgbuilds/}
+                package=${package%%/*}
+                [[ $package =~ ^[a-z0-9@._+][a-z0-9@._+-]*$ ]] || { echo "::error::Not a package directory name: $package"; exit 1; }
+                [[ " ${packages[*]} " == *" $package "* ]] || packages+=("$package")
+              fi
+            done < "$changes"
             # No recipe changed, so there is nothing for this pull request to
             # answer for. With no names the check would take the whole tree.
             if ((${#packages[@]} == 0)); then
