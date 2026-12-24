@@ -963,3 +963,15 @@ rebuilt from the patched `7.3.8` sources): all LPASS clocks drop to `0` during
 collapse, and WCD9378, speakers, internal microphones, Wi-Fi, and Bluetooth all
 resume cleanly without unbinding the codec. Drop once upstream adds system sleep
 PM to these three drivers.
+
+### Galaxy Book4 Edge 16 USB-C source attach (`3118`)
+
+`3118` lets `samsung-emuec` take VBUS as an attached source on the Samsung Galaxy Book4 Edge 16 only. There bit 4 of `BC_STATUS`, which the driver waited for, stays clear with a USB stick in the port, so the port stayed in device mode and the stick was never detected. The Galaxy Book4 Edge 14 and 15 use the same driver and keep its check, since nobody has tried this on them.
+
+### Galaxy Book4 Edge 16 camera link timing (`3119`)
+
+`3119` takes 6 off the CSIPHY settle count camss calculates, on the Samsung Galaxy Book4 Edge 16 only. With the calculated 18 its front camera (OV02C10, two lanes at 800 Mbps) delivers one frame or none, with thousands of CRC errors, while the nine values tried from 0 to 17 receive cleanly. The patch gives 12, and ten starts out of ten then deliver every frame. A Yoga Slim 7x with the same sensor and link works with the calculated count, so other laptops keep it.
+
+### ASUS Zenbook A14 UX3407NA speaker digital ceiling (`3120`) and 3S amplifier profile (`3121`)
+
+`3120` adds `asus,zenbook-a14-ux3407na` to the `0 dB` (`84`) `WSA_RX* Digital Volume` ceiling in `sound/soc/qcom/x1e80100.c`, matching the Zenbook A16 (`2439`) and Zenbook 14 UX3480QA (`2973`), while keeping `PA Volume` at the upstream `6` cap. `3121` enables the `wsa884x` `3S`/4-ohm profile (`3117`, `min_gain = G_7P5_DB`) on `asus,zenbook-a14-ux3407na`, whose two WSA8845 amplifiers report `VPHX_SYS_EN_STATUS = 0x3` (3S). Verified bare-metal on `7.3.8-29-omarchy`: both amplifiers detect 3S cleanly with zero PA faults or SoundWire errors. Paired with `SectionDevice."Speaker".EnableSequence` in `alsa-ucm-conf` and `api.alsa.soft-mixer = true` in `asus-zenbook-a14-ux3407na-support`.
