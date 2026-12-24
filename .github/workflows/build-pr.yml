@@ -134,10 +134,6 @@ jobs:
             git checkout "$PR_HEAD_SHA" -- bin/build-matrix helpers/
             echo "::notice::base branch has no bin/build-matrix; using the PR's copy for planning"
           fi
-          if [[ ! -f helpers/signing-targets.json ]]; then
-            git checkout "$PR_HEAD_SHA" -- helpers/signing-targets.json
-            echo "::notice::base branch has no helpers/signing-targets.json; using the PR's copy for planning"
-          fi
       # One matrix entry per package per architecture. Every package builds
       # once, against edge; the channels it ships to on merge are carried
       # along for information. A filename means one set of bytes.
@@ -217,7 +213,27 @@ jobs:
           # build) is not built again. The simulate job still re-simulates every
           # reused package against the current live channel. workflow_dispatch
           # is an explicit request and always builds.
-          jq -e '(.efi | type == "array" and length > 0) and (.modules | type == "array" and length > 0)' helpers/signing-targets.json >/dev/null
+          # Merge base and PR-head signing targets additively so a PR cannot
+          # drop or alter existing base entries, while a PR adding a new EFI or
+          # module target alongside its recipe gets strict_reuse and build-modules.
+          base_targets='{"efi":[],"modules":[]}'
+          if [[ "$GITHUB_EVENT_NAME" != pull_request || -f helpers/signing-targets.json ]]; then
+            jq -e '(.efi | type == "array" and length > 0) and (.modules | type == "array" and length > 0)' helpers/signing-targets.json >/dev/null
+            base_targets=$(cat helpers/signing-targets.json)
+          fi
+          head_targets="$base_targets"
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            head_targets=$(git show "$PR_HEAD_SHA:helpers/signing-targets.json")
+            jq -e '(.efi | type == "array" and length > 0) and (.modules | type == "array" and length > 0)' <<<"$head_targets" >/dev/null
+          fi
+          signing_targets=$(jq -nc --argjson base "$base_targets" --argjson head "$head_targets" '
+            def merge_by_key($b; $h):
+              $b + [$h[] | select(. as $x | ($b | any(.package == $x.package and .arch == $x.arch)) | not)];
+            {
+              efi: merge_by_key($base.efi; $head.efi),
+              modules: merge_by_key($base.modules; $head.modules)
+            }
+          ')
           reused_json='{}'
           declare -A label_by_key=()
           declare -A reused_run_by_key=()
@@ -236,7 +252,7 @@ jobs:
               label="$package-$arch-$(git rev-parse "$head:pkgbuilds/$package")"
               label_by_key["$package:$arch"]="$label"
               strict_reuse=0
-              if jq -e --arg p "$package" --arg a "$arch" '(.efi + .modules) | any(.package == $p and .arch == $a)' helpers/signing-targets.json >/dev/null \
+              if jq -e --arg p "$package" --arg a "$arch" '(.efi + .modules) | any(.package == $p and .arch == $a)' <<<"$signing_targets" >/dev/null \
                 || jq -e '.rebuild_in_pr == true' "pkgbuilds/$package/.omarchy/package.json" >/dev/null 2>&1 \
                 || [[ "$strict_in_pr" == *" $package "* ]]; then
                 strict_reuse=1
@@ -275,7 +291,7 @@ jobs:
             # build-pr.yml run_id so the signer can verify headers against the
             # same run's kernel index. If either side is being built now (or
             # reused from a different run), build both in this run.
-            module_pairs=$(jq -r '.modules[] | "\(.kernel_dir):\(.package):\(.arch)"' helpers/signing-targets.json)
+            module_pairs=$(jq -r '.modules[] | "\(.kernel_dir):\(.package):\(.arch)"' <<<"$signing_targets")
             while IFS=: read -r kpkg mpkg parch; do
               has_k=$(jq -r --arg p "$kpkg" --arg a "$parch" 'any(.include[]; .package == $p and .arch == $a)' <<<"$matrix")
               has_m=$(jq -r --arg p "$mpkg" --arg a "$parch" 'any(.include[]; .package == $p and .arch == $a)' <<<"$matrix")
@@ -309,7 +325,7 @@ jobs:
           while read -r e; do
             [[ -n "$e" ]] || continue
             ep=$(jq -r .package <<<"$e"); ea=$(jq -r .arch <<<"$e")
-            kpkg=$(jq -r --arg p "$ep" --arg a "$ea" 'first(.modules[] | select(.package == $p and .arch == $a) | .kernel_dir) // empty' helpers/signing-targets.json)
+            kpkg=$(jq -r --arg p "$ep" --arg a "$ea" 'first(.modules[] | select(.package == $p and .arch == $a) | .kernel_dir) // empty' <<<"$signing_targets")
             if [[ -n "$kpkg" ]]; then
               k_in_run=$(jq -r --arg p "$kpkg" --arg a "$ea" 'any(.[]; .arch == $a and (((.packages // .package) | split(" ") | index($p)) != null))' <<<"$build_entries_json")
               module_kept+=("$(jq -c --arg k "$kpkg" --arg kr "$k_in_run" '. + {kernel_dir: $k, kernel_in_run: ($kr == "true")}' <<<"$e")")

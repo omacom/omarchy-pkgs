@@ -204,6 +204,36 @@ class SigningTargetsTest(unittest.TestCase):
             self.assertNotIn("has_modules", out)
             self.assertNotIn("rebuild", out)
 
+    def test_build_pr_merges_base_and_head_signing_targets_additively(self) -> None:
+        bpr = yaml.safe_load((ROOT / ".github" / "workflows" / "build-pr.yml").read_text(encoding="utf-8"))
+        list_script = next(s["run"] for s in bpr["jobs"]["changes"]["steps"] if s.get("id") == "list")
+        marker = "signing_targets=$(jq -nc --argjson base \"$base_targets\" --argjson head \"$head_targets\" '"
+        self.assertIn(marker, list_script)
+        jq_expr = list_script.split(marker, 1)[1].split("')", 1)[0]
+
+        base = {
+            "efi": [{"package": "linux-omarchy", "arch": "x86_64", "path_re": "^a$"}],
+            "modules": [{"package": "linux-omarchy-modules", "arch": "x86_64", "kernel_dir": "linux-omarchy"}],
+        }
+        head = {
+            "efi": [{"package": "linux-omarchy", "arch": "x86_64", "path_re": "^tampered$"}],
+            "modules": [
+                {"package": "linux-omarchy-new-modules", "arch": "x86_64", "kernel_dir": "linux-omarchy-new"},
+            ],
+        }
+        proc = subprocess.run(
+            ["jq", "-nc", "--argjson", "base", json.dumps(base), "--argjson", "head", json.dumps(head), jq_expr],
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        merged = json.loads(proc.stdout)
+        self.assertEqual(merged["efi"], base["efi"])
+        self.assertEqual(
+            [(m["package"], m["kernel_dir"]) for m in merged["modules"]],
+            [("linux-omarchy-modules", "linux-omarchy"), ("linux-omarchy-new-modules", "linux-omarchy-new")],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
