@@ -1005,8 +1005,10 @@ amplifiers were enabled; they latched a fault and stayed silent until a reboot.
   back ends keep `ignore_suspend`, because the core would unmute the amplifiers
   on resume before their SoundWire stream runs.
 
-This changes every laptop that uses `x1e80100.c`. Tested only on the `83QR`, with
-the three modules built out of tree for `7.3.8-26-omarchy`: seven sleeps, with
-music playing, just paused or during a recording, reached 153 s of collapse in
-171 s, and sound came back each time.
+This changes every laptop that uses `x1e80100.c`. On the `83QR`, with the three
+modules built out of tree for `7.3.8-26-omarchy`: seven sleeps, with music
+playing, just paused or during a recording, reached 153 s of collapse in 171 s,
+and sound came back each time. Sound also came back on a Samsung Galaxy Book4
+Edge 16 (X1E-84-100, WSA883x) and an ASUS Vivobook 14 X1407QA (X1-26-100,
+WSA8845).
 Not sent upstream yet.
