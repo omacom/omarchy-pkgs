@@ -1,0 +1,228 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Alfonso Vega <216350372+avega97@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 18:17:08 +0100
+Subject: [PATCH] platform: arm64: qcom-hamoa-ec: Add the Lenovo Yoga Slim 7x
+ mic mute key and LED
+
+The Lenovo Yoga Slim 7x (14Q8X9, 83ED) has the IdeaPad Slim 3x's F4 mic
+mute key: the EC raises SCI event 0x04, which the driver reports as
+KEY_MICMUTE for lenovo,ideapad-slim3-ec only. Its tree names the EC
+lenovo,yoga-slim7x-ec with qcom,hamoa-crd-ec as the fallback, so the
+driver bound without the key.
+
+Match lenovo,yoga-slim7x-ec, report the key for it and name each
+laptop's input device after the laptop.
+
+The LED in the F4 key is the EC's too. Writing 0x01 to EC register 0x84
+lights it and 0x02 turns it off, as the IT8987 register notes in
+maccraft123/it8987-qcom-tool have it. Register it as platform::micmute
+with the audio-micmute trigger, the name ThinkPads and IdeaPads use and
+desktops look for. The register reads back 0xff, so the driver keeps the
+state and writes it again after resume and after an EC reset.
+
+Tested on a Yoga Slim 7x with EC firmware 0.99.0: F4 toggles the mute
+and the LED together, and a lit LED is still lit after suspend.
+
+Signed-off-by: Alfonso Vega <216350372+avega97@users.noreply.github.com>
+---
+ drivers/platform/arm64/Kconfig         |  1 +
+ drivers/platform/arm64/qcom-hamoa-ec.c | 80 +++++++++++++++++++++++++-
+ 2 files changed, 79 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/platform/arm64/Kconfig b/drivers/platform/arm64/Kconfig
+index 996461f..0e07266 100644
+--- a/drivers/platform/arm64/Kconfig
++++ b/drivers/platform/arm64/Kconfig
+@@ -168,6 +168,7 @@ config EC_QCOM_HAMOA
+ 	depends on I2C
+ 	depends on THERMAL || THERMAL=n
+ 	depends on INPUT || INPUT=n
++	depends on LEDS_CLASS || LEDS_CLASS=n
+ 	help
+ 	  Say M or Y here to enable the Embedded Controller driver for Qualcomm
+ 	  Snapdragon-based Hamoa/Glymur reference devices. The driver handles fan
+diff --git a/drivers/platform/arm64/qcom-hamoa-ec.c b/drivers/platform/arm64/qcom-hamoa-ec.c
+index afc20b8..ec78377 100644
+--- a/drivers/platform/arm64/qcom-hamoa-ec.c
++++ b/drivers/platform/arm64/qcom-hamoa-ec.c
+@@ -14,6 +14,7 @@
+ #include <linux/input.h>
+ #include <linux/interrupt.h>
+ #include <linux/kernel.h>
++#include <linux/leds.h>
+ #include <linux/math64.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+@@ -32,6 +33,7 @@
+ #define EC_FAN_DBG_CONTROL_CMD	0x30
+ #define EC_SCI_EVT_CONTROL_CMD	0x35
+ #define EC_THERMAL_CAP_CMD	0x42
++#define EC_LENOVO_MICMUTE_LED_CMD	0x84
+ 
+ #define EC_SOC_TEMP_SOURCE_TJ	0x01
+ #define EC_SOC_TEMP_DATA_SIZE	2
+@@ -44,6 +46,9 @@
+ #define EC_MODERN_STANDBY_ENTER	0x01
+ #define EC_MODERN_STANDBY_EXIT	0x00
+ 
++#define EC_LENOVO_MICMUTE_LED_ON	0x01
++#define EC_LENOVO_MICMUTE_LED_OFF	0x02
++
+ #define EC_FAN_DEBUG_MODE_OFF	0
+ #define EC_FAN_DEBUG_MODE_ON	BIT(0)
+ #define EC_FAN_ON		BIT(1)
+@@ -73,7 +78,9 @@ enum qcom_ec_sci_events {
+ };
+ 
+ struct qcom_ec_match_data {
++	const char *input_name;
+ 	bool has_micmute_key;
++	bool has_micmute_led;
+ };
+ 
+ struct qcom_ec_version {
+@@ -103,6 +110,7 @@ struct qcom_ec {
+ 	const struct qcom_ec_match_data *match_data;
+ 	struct qcom_ec_cooling_dev *ec_cdev;
+ 	struct input_dev *idev;
++	struct led_classdev micmute_led;
+ 	struct thermal_zone_device **soc_tj_zones;
+ 	struct delayed_work soc_tj_work;
+ 	struct mutex io_lock; /* serializes EC I2C commands and fan state */
+@@ -111,6 +119,8 @@ struct qcom_ec {
+ 	int num_soc_tj_zones;
+ 	unsigned int poll_tick;
+ 	bool suspended;
++	bool micmute_led_registered;
++	bool micmute_led_on;
+ };
+ 
+ static bool qcom_ec_is_nack(int ret)
+@@ -452,6 +462,34 @@ static int qcom_ec_fan_set_pwm_locked(struct qcom_ec *ec,
+ 	return ret;
+ }
+ 
++static int qcom_ec_micmute_led_write_locked(struct qcom_ec *ec)
++{
++	lockdep_assert_held(&ec->io_lock);
++
++	if (!ec->micmute_led_registered)
++		return 0;
++
++	return qcom_ec_smbus_write_byte(ec, EC_LENOVO_MICMUTE_LED_CMD,
++					ec->micmute_led_on ? EC_LENOVO_MICMUTE_LED_ON :
++							     EC_LENOVO_MICMUTE_LED_OFF);
++}
++
++static int qcom_ec_micmute_led_set(struct led_classdev *led_cdev,
++				   enum led_brightness brightness)
++{
++	struct qcom_ec *ec = container_of(led_cdev, struct qcom_ec, micmute_led);
++	int ret = 0;
++
++	mutex_lock(&ec->io_lock);
++	ec->micmute_led_on = brightness != LED_OFF;
++	/* While suspended only remember the state: resume writes it. */
++	if (!ec->suspended)
++		ret = qcom_ec_micmute_led_write_locked(ec);
++	mutex_unlock(&ec->io_lock);
++
++	return ret;
++}
++
+ static void qcom_ec_reapply_fan_states_locked(struct qcom_ec *ec)
+ {
+ 	lockdep_assert_held(&ec->io_lock);
+@@ -523,8 +561,10 @@ static void qcom_ec_drain_sci_events(struct qcom_ec *ec, bool report_keys)
+ 		case EC_RECOVERED_FROM_RESET_EVT:
+ 			dev_dbg_ratelimited(dev, "EC recovered from reset\n");
+ 			mutex_lock(&ec->io_lock);
+-			if (!ec->suspended)
++			if (!ec->suspended) {
+ 				qcom_ec_reapply_fan_states_locked(ec);
++				qcom_ec_micmute_led_write_locked(ec);
++			}
+ 			mutex_unlock(&ec->io_lock);
+ 			break;
+ 		default:
+@@ -685,6 +725,7 @@ static int qcom_ec_resume(struct device *dev)
+ 
+ 	mutex_lock(&ec->io_lock);
+ 	qcom_ec_reapply_fan_states_locked(ec);
++	qcom_ec_micmute_led_write_locked(ec);
+ 	mutex_unlock(&ec->io_lock);
+ 
+ 	enable_irq(client->irq);
+@@ -751,7 +792,7 @@ static int qcom_ec_register_input(struct qcom_ec *ec)
+ 	if (!idev)
+ 		return -ENOMEM;
+ 
+-	idev->name = "Lenovo IdeaPad Slim 3x EC hotkeys";
++	idev->name = ec->match_data->input_name;
+ 	idev->phys = "qcom-hamoa-ec/input0";
+ 	idev->id.bustype = BUS_I2C;
+ 	idev->dev.parent = dev;
+@@ -766,6 +807,29 @@ static int qcom_ec_register_input(struct qcom_ec *ec)
+ 	return 0;
+ }
+ 
++static int qcom_ec_register_micmute_led(struct qcom_ec *ec)
++{
++	struct device *dev = &ec->client->dev;
++	int ret;
++
++	if (!IS_ENABLED(CONFIG_LEDS_CLASS) ||
++	    !ec->match_data || !ec->match_data->has_micmute_led)
++		return 0;
++
++	ec->micmute_led.name = "platform::micmute";
++	ec->micmute_led.max_brightness = 1;
++	ec->micmute_led.brightness_set_blocking = qcom_ec_micmute_led_set;
++	ec->micmute_led.default_trigger = "audio-micmute";
++
++	ret = devm_led_classdev_register(dev, &ec->micmute_led);
++	if (ret)
++		return ret;
++
++	ec->micmute_led_registered = true;
++
++	return 0;
++}
++
+ static int qcom_ec_probe(struct i2c_client *client)
+ {
+ 	struct device *dev = &client->dev;
+@@ -806,6 +870,10 @@ static int qcom_ec_probe(struct i2c_client *client)
+ 	if (ret < 0)
+ 		return dev_err_probe(dev, ret, "Failed to register EC input device\n");
+ 
++	ret = qcom_ec_register_micmute_led(ec);
++	if (ret < 0)
++		return dev_err_probe(dev, ret, "Failed to register the mic mute LED\n");
++
+ 	if (ec->thermal_cap.fan_cnt == 0 && bind_of_cdev) {
+ 		ec->thermal_cap.fan_cnt = 1;
+ 		dev_info(dev, "EC reported 0 fans; falling back to fan 0 for DT cooling curve\n");
+@@ -870,11 +938,19 @@ static int qcom_ec_probe(struct i2c_client *client)
+ }
+ 
+ static const struct qcom_ec_match_data lenovo_ideapad_slim3_ec_data = {
++	.input_name = "Lenovo IdeaPad Slim 3x EC hotkeys",
+ 	.has_micmute_key = true,
+ };
+ 
++static const struct qcom_ec_match_data lenovo_yoga_slim7x_ec_data = {
++	.input_name = "Lenovo Yoga Slim 7x EC hotkeys",
++	.has_micmute_key = true,
++	.has_micmute_led = true,
++};
++
+ static const struct of_device_id qcom_ec_of_match[] = {
+ 	{ .compatible = "lenovo,ideapad-slim3-ec", .data = &lenovo_ideapad_slim3_ec_data },
++	{ .compatible = "lenovo,yoga-slim7x-ec", .data = &lenovo_yoga_slim7x_ec_data },
+ 	{ .compatible = "qcom,hamoa-crd-ec" },
+ 	{}
+ };
+-- 
+2.56.1
+

@@ -1,0 +1,116 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Birk Skyum <birk.skyum@pm.me>
+Date: Fri, 11 Dec 2026 21:12:59 +0100
+Subject: [PATCH] wifi: ath12k: keep peer delete waiters until all MLO links
+ finish
+
+Disconnecting a dual-link WCN7850 station repeatedly produced the
+warning "failed to find link peer with vdev id 1" during peer deletion.
+
+A WMI trace showed two delete responses for the same vdev ID and
+address, one before HTT peer unmap and one after it. The first response
+satisfies the completion. Once unmap arrives the driver can remove that
+link's waiter while the remaining links are still being deleted. The
+second response then has no waiter to match.
+
+Clean up the data path for all links before sending the first delete
+command so that synchronize_rcu() in link peer unassignment does not
+separate the commands. Keep the successfully registered waiters until
+the wait loop has finished for every link. A failed send still removes
+its waiter immediately.
+
+No such warning was seen in 15 reconnect cycles with the fixes on a
+WCN7850 running 7.3.8.
+
+Tested-on: WCN7850 hw2.0 PCI WLAN.HMT.1.1.c7-00108-QCAHMTSWPL_V1.0_V2.0_SILICONZ_UPSTREAM-3
+
+Fixes: 01cc0f59aac3 ("wifi: ath12k: fix MLO peer delete race")
+Link: https://lore.kernel.org/r/20261128162039.18561-1-Failforce@gmail.com
+---
+ drivers/net/wireless/ath/ath12k/peer.c | 44 +++++++++++++++++++++++++++-------
+ 1 file changed, 35 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/net/wireless/ath/ath12k/peer.c b/drivers/net/wireless/ath/ath12k/peer.c
+index 80edebf..f584c69 100644
+--- a/drivers/net/wireless/ath/ath12k/peer.c
++++ b/drivers/net/wireless/ath/ath12k/peer.c
+@@ -390,11 +390,9 @@ int ath12k_peer_mlo_link_peers_delete(struct ath12k_vif *ahvif, struct ath12k_st
+ 	bitmap_zero(registered, IEEE80211_MLD_MAX_NUM_LINKS);
+ 
+ 	/*
+-	 * Firmware expects delete of all link peers at once before waiting
+-	 * for reception of peer unmap or delete responses. Phase 1 registers
+-	 * a per-link stack waiter and sends WMI peer delete for every
+-	 * link; the resp_event handler matches each response to its
+-	 * (vdev_id, addr) waiter on ar->peer_delete_waits.
++	 * Clean up and unassign all link peers before sending any WMI peer
++	 * delete commands so synchronize_rcu() in unassign does not stall
++	 * between link peer delete commands.
+ 	 */
+ 	links = ahsta->links_map;
+ 	for_each_set_bit(link_id, &links, IEEE80211_MLD_MAX_NUM_LINKS) {
+@@ -413,6 +411,24 @@ int ath12k_peer_mlo_link_peers_delete(struct ath12k_vif *ahvif, struct ath12k_st
+ 					     &(ath12k_ar_to_ah(ar)->dp_hw),
+ 					     arvif->vdev_id, arsta->addr,
+ 					     ar->hw_link_id);
++	}
++
++	/*
++	 * Firmware expects delete of all link peers at once before waiting
++	 * for reception of peer unmap or delete responses. Phase 1 registers
++	 * a per-link waiter and sends WMI peer delete for every link; the
++	 * resp_event handler matches each response to its (vdev_id, addr)
++	 * waiter on ar->peer_delete_waits.
++	 */
++	for_each_set_bit(link_id, &links, IEEE80211_MLD_MAX_NUM_LINKS) {
++		arvif = wiphy_dereference(ah->hw->wiphy, ahvif->link[link_id]);
++		arsta = wiphy_dereference(ah->hw->wiphy, ahsta->link[link_id]);
++		if (!arvif || !arsta)
++			continue;
++
++		ar = arvif->ar;
++		if (!ar)
++			continue;
+ 
+ 		ath12k_peer_delete_wait_register(ar, &waits[link_id],
+ 						 arvif->vdev_id, arsta->addr);
+@@ -431,10 +447,12 @@ int ath12k_peer_mlo_link_peers_delete(struct ath12k_vif *ahvif, struct ath12k_st
+ 	}
+ 
+ 	/*
+-	 * Phase 2: wait for unmap + delete_resp on each registered link
+-	 * and tear down the waiter.
++	 * Phase 2: wait for unmap + delete_resp on each registered link.
++	 * Keep waiters registered until all links have completed so a
++	 * firmware that sends an early delete_resp before unmap followed
++	 * by a second identical delete_resp after unmap does not log a
++	 * spurious missing-waiter warning while tearing down remaining links.
+ 	 */
+-	links = ahsta->links_map;
+ 	for_each_set_bit(link_id, &links, IEEE80211_MLD_MAX_NUM_LINKS) {
+ 		if (!test_bit(link_id, registered))
+ 			continue;
+@@ -443,7 +461,6 @@ int ath12k_peer_mlo_link_peers_delete(struct ath12k_vif *ahvif, struct ath12k_st
+ 		ar = arvif->ar;
+ 
+ 		ret = ath12k_wait_for_peer_delete_done(ar, &waits[link_id]);
+-		ath12k_peer_delete_wait_unregister(ar, &waits[link_id]);
+ 		if (ret) {
+ 			err_ret = ret;
+ 			continue;
+@@ -451,6 +468,15 @@ int ath12k_peer_mlo_link_peers_delete(struct ath12k_vif *ahvif, struct ath12k_st
+ 		ar->num_peers--;
+ 	}
+ 
++	/* Phase 3: unregister all waiters after all links have completed. */
++	for_each_set_bit(link_id, &links, IEEE80211_MLD_MAX_NUM_LINKS) {
++		if (!test_bit(link_id, registered))
++			continue;
++
++		arvif = wiphy_dereference(ah->hw->wiphy, ahvif->link[link_id]);
++		ath12k_peer_delete_wait_unregister(arvif->ar, &waits[link_id]);
++	}
++
+ 	return err_ret;
+ }
+ 

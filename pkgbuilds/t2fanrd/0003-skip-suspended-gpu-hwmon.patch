@@ -1,0 +1,215 @@
+diff --git a/src/main.rs b/src/main.rs
+index c694b6a..dc24f09 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -200,11 +200,32 @@ struct GpuSensor {
+     hwmon: PathBuf,
+     is_amdgpu: bool,
+     complete: bool,
++    runtime_status: Option<std::fs::File>,
+     files: Vec<std::fs::File>,
+ }
+ 
++fn is_runtime_suspended_file(file: &mut std::fs::File, buf: &mut String) -> bool {
++    buf.clear();
++    if file.read_to_string(buf).is_err() {
++        return false;
++    }
++    let _ = file.rewind();
++    let suspended = matches!(buf.trim(), "suspended" | "suspending" | "resuming");
++    buf.clear();
++    suspended
++}
++
+ impl GpuSensor {
+-    fn read(&mut self, temp_buf: &mut String) -> Result<u8> {
++    fn is_suspended(&mut self, temp_buf: &mut String) -> bool {
++        self.runtime_status
++            .as_mut()
++            .is_some_and(|f| is_runtime_suspended_file(f, temp_buf))
++    }
++
++    fn read(&mut self, temp_buf: &mut String) -> Result<Option<u8>> {
++        if self.is_suspended(temp_buf) {
++            return Ok(None);
++        }
+         let mut max: Option<u8> = None;
+         let mut last_err = None;
+         for file in &mut self.files {
+@@ -214,7 +235,8 @@ impl GpuSensor {
+             }
+         }
+         match max {
+-            Some(temp) => Ok(temp),
++            Some(temp) => Ok(Some(temp)),
++            None if self.is_suspended(temp_buf) => Ok(None),
+             None => Err(last_err.expect("GpuSensor always has at least one sensor file")),
+         }
+     }
+@@ -251,13 +273,21 @@ fn open_gpu_sensor(hwmon: PathBuf, temp_buf: &mut String) -> Option<GpuSensor> {
+         inputs.push(hwmon.join("temp1_input"));
+     }
+ 
++    let mut runtime_status = hwmon
++        .parent()
++        .and_then(Path::parent)
++        .and_then(|dev| std::fs::File::open(dev.join("power/runtime_status")).ok());
++    let suspended = runtime_status
++        .as_mut()
++        .is_some_and(|f| is_runtime_suspended_file(f, temp_buf));
++
+     let expected = inputs.len();
+     let mut files = Vec::new();
+     for input in inputs {
+         let Ok(mut file) = std::fs::File::open(&input) else {
+             continue;
+         };
+-        if read_temp_file(&mut file, temp_buf).is_ok() {
++        if suspended || read_temp_file(&mut file, temp_buf).is_ok() {
+             files.push(file);
+         }
+     }
+@@ -266,6 +296,7 @@ fn open_gpu_sensor(hwmon: PathBuf, temp_buf: &mut String) -> Option<GpuSensor> {
+         hwmon,
+         is_amdgpu,
+         complete: is_amdgpu && files.len() == expected,
++        runtime_status,
+         files,
+     })
+ }
+@@ -375,7 +406,8 @@ fn start_temp_loop(
+         }
+         if let Some(sensor) = &mut gpu_sensor {
+             match sensor.read(&mut temp_buffer) {
+-                Ok(gpu_temp) => temp = temp.max(gpu_temp),
++                Ok(Some(gpu_temp)) => temp = temp.max(gpu_temp),
++                Ok(None) => {}
+                 Err(err) => {
+                     println!(
+                         "GPU temperature unreadable ({err}), using the CPU sensor until it returns"
+@@ -580,7 +612,7 @@ mod tests {
+         let mut buf = String::new();
+         let mut sensor = find_gpu_sensor_in(&pattern, &mut buf).unwrap();
+         assert_eq!(sensor.files.len(), 2);
+-        assert_eq!(sensor.read(&mut buf).unwrap(), 84);
++        assert_eq!(sensor.read(&mut buf).unwrap(), Some(84));
+ 
+         let _ = fs::remove_dir_all(&base);
+     }
+@@ -606,7 +638,7 @@ mod tests {
+         let mut buf = String::new();
+         let mut sensor = find_gpu_sensor_in(&pattern, &mut buf).unwrap();
+         assert_eq!(sensor.files.len(), 1);
+-        assert_eq!(sensor.read(&mut buf).unwrap(), 51);
++        assert_eq!(sensor.read(&mut buf).unwrap(), Some(51));
+         assert!(!sensor.is_amdgpu);
+ 
+         let _ = fs::remove_dir_all(&base);
+@@ -629,11 +661,11 @@ mod tests {
+         let mut buf = String::new();
+         let mut sensor = find_gpu_sensor_in(&pattern, &mut buf).unwrap();
+         assert!(sensor.is_amdgpu);
+-        assert_eq!(sensor.read(&mut buf).unwrap(), 79);
++        assert_eq!(sensor.read(&mut buf).unwrap(), Some(79));
+ 
+         // Corrupt junction read; valid edge reading must still be returned.
+         fs::write(dgpu.join("temp2_input"), "bad\n").unwrap();
+-        assert_eq!(sensor.read(&mut buf).unwrap(), 68);
++        assert_eq!(sensor.read(&mut buf).unwrap(), Some(68));
+ 
+         let _ = fs::remove_dir_all(&base);
+     }
+@@ -655,7 +687,7 @@ mod tests {
+         let mut buf = String::new();
+         let mut sensor = find_gpu_sensor_in(&pattern, &mut buf);
+         assert_eq!(sensor.as_ref().unwrap().files.len(), 1);
+-        assert_eq!(sensor.as_mut().unwrap().read(&mut buf).unwrap(), 62);
++        assert_eq!(sensor.as_mut().unwrap().read(&mut buf).unwrap(), Some(62));
+ 
+         // Still unreadable: rescan must not churn.
+         assert!(!rescan_gpu_sensor(&mut sensor, &pattern, &mut buf));
+@@ -664,11 +696,83 @@ mod tests {
+         fs::write(dgpu.join("temp2_input"), "85000\n").unwrap();
+         assert!(rescan_gpu_sensor(&mut sensor, &pattern, &mut buf));
+         assert_eq!(sensor.as_ref().unwrap().files.len(), 2);
+-        assert_eq!(sensor.as_mut().unwrap().read(&mut buf).unwrap(), 85);
++        assert_eq!(sensor.as_mut().unwrap().read(&mut buf).unwrap(), Some(85));
+ 
+         // Now complete: further rescans are no-ops.
+         assert!(!rescan_gpu_sensor(&mut sensor, &pattern, &mut buf));
+ 
+         let _ = fs::remove_dir_all(&base);
+     }
++
++    #[test]
++    fn gpu_sensor_skips_read_while_runtime_suspended() {
++        let base = std::env::temp_dir().join(format!("t2fanrd-gpu-susp-{}", std::process::id()));
++        let _ = fs::remove_dir_all(&base);
++        let dgpu = base.join("card2/device/hwmon/hwmon6");
++        let power = base.join("card2/device/power");
++        fs::create_dir_all(&dgpu).unwrap();
++        fs::create_dir_all(&power).unwrap();
++
++        fs::write(power.join("runtime_status"), "active\n").unwrap();
++        fs::write(dgpu.join("name"), "amdgpu\n").unwrap();
++        fs::write(dgpu.join("temp1_label"), "edge\n").unwrap();
++        fs::write(dgpu.join("temp1_input"), "62000\n").unwrap();
++        fs::write(dgpu.join("temp2_label"), "junction\n").unwrap();
++        fs::write(dgpu.join("temp2_input"), "75000\n").unwrap();
++
++        let pattern = format!("{}/card*/device/hwmon/hwmon*", base.display());
++        let mut buf = String::new();
++        let mut sensor = find_gpu_sensor_in(&pattern, &mut buf).unwrap();
++        assert_eq!(sensor.read(&mut buf).unwrap(), Some(75));
++
++        fs::write(power.join("runtime_status"), "suspended\n").unwrap();
++        fs::write(dgpu.join("temp1_input"), "unreadable\n").unwrap();
++        fs::write(dgpu.join("temp2_input"), "unreadable\n").unwrap();
++        assert_eq!(sensor.read(&mut buf).unwrap(), None);
++
++        fs::write(power.join("runtime_status"), "active\n").unwrap();
++        fs::write(dgpu.join("temp1_input"), "64000\n").unwrap();
++        fs::write(dgpu.join("temp2_input"), "80000\n").unwrap();
++        assert_eq!(sensor.read(&mut buf).unwrap(), Some(80));
++
++        let _ = fs::remove_dir_all(&base);
++    }
++
++    #[test]
++    fn gpu_sensor_opens_suspended_amdgpu_and_reads_immediately_on_wake() {
++        let base = std::env::temp_dir().join(format!("t2fanrd-gpu-start-susp-{}", std::process::id()));
++        let _ = fs::remove_dir_all(&base);
++        let igpu = base.join("card1/device/hwmon/hwmon1");
++        let dgpu = base.join("card2/device/hwmon/hwmon6");
++        let power = base.join("card2/device/power");
++        fs::create_dir_all(&igpu).unwrap();
++        fs::create_dir_all(&dgpu).unwrap();
++        fs::create_dir_all(&power).unwrap();
++
++        fs::write(igpu.join("name"), "i915\n").unwrap();
++        fs::write(igpu.join("temp1_input"), "48000\n").unwrap();
++
++        fs::write(power.join("runtime_status"), "suspended\n").unwrap();
++        fs::write(dgpu.join("name"), "amdgpu\n").unwrap();
++        fs::write(dgpu.join("temp1_label"), "edge\n").unwrap();
++        fs::write(dgpu.join("temp1_input"), "unreadable\n").unwrap();
++        fs::write(dgpu.join("temp2_label"), "junction\n").unwrap();
++        fs::write(dgpu.join("temp2_input"), "unreadable\n").unwrap();
++
++        let pattern = format!("{}/card*/device/hwmon/hwmon*", base.display());
++        let mut buf = String::new();
++        let mut sensor = find_gpu_sensor_in(&pattern, &mut buf).unwrap();
++        assert!(sensor.is_amdgpu);
++        assert!(sensor.complete);
++        assert_eq!(sensor.files.len(), 2);
++        assert_eq!(sensor.read(&mut buf).unwrap(), None);
++
++        // GPU wakes: reads immediately on the very next tick without rescanning.
++        fs::write(power.join("runtime_status"), "active\n").unwrap();
++        fs::write(dgpu.join("temp1_input"), "61000\n").unwrap();
++        fs::write(dgpu.join("temp2_input"), "78000\n").unwrap();
++        assert_eq!(sensor.read(&mut buf).unwrap(), Some(78));
++
++        let _ = fs::remove_dir_all(&base);
++    }
+ }

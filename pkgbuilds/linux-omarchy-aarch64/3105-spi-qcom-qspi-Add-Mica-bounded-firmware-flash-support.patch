@@ -1,0 +1,1097 @@
+--- a/drivers/spi/spi-qcom-qspi.c
++++ b/drivers/spi/spi-qcom-qspi.c
+@@ -15,6 +15,36 @@
+ #include <linux/pm_opp.h>
+ #include <linux/spi/spi.h>
+ #include <linux/spi/spi-mem.h>
++#include "mica-fw-flash.h"
++#include "mica-layout.h"
++
++static bool mica_lab_opt_in;
++module_param(mica_lab_opt_in, bool, 0);
++MODULE_PARM_DESC(mica_lab_opt_in, "Explicit Mica lab registration (module only)");
++
++static bool mica_write_opt_in;
++module_param(mica_write_opt_in, bool, 0);
++MODULE_PARM_DESC(mica_write_opt_in, "Explicit Mica Bank B + NV append write opt-in");
++
++static bool mica_layout_valid(struct device_node *expected)
++{
++	unsigned int count = 0;
++
++	if (!IS_MODULE(CONFIG_SPI_QCOM_QSPI) || !mica_layout(expected))
++		return false;
++	for_each_compatible_node_scoped(np, NULL, MICA_HOST)
++		count++;
++	for_each_compatible_node_scoped(np, NULL, "qcom,hamoa-spss-nvm")
++		return false;
++	for_each_compatible_node_scoped(np, NULL, "qcom,glymur-spss-nvm")
++		return false;
++	return count == 1;
++}
++
++static bool mica_preflight(struct device_node *expected)
++{
++	return mica_lab_opt_in && mica_layout_valid(expected);
++}
+ 
+ 
+ #define QSPI_NUM_CS		2
+@@ -176,6 +206,11 @@
+ 	struct icc_path *icc_path_cpu_to_qspi;
+ 	struct icc_path *icc_path_mem;
+ 	unsigned long last_speed;
++	bool mica_lab;
++	bool mica_fault;
++	bool mica_boot_cleared;
++	int mica_active_slot;
++	struct spi_transfer *mica_active;
+ 	/* Lock to protect data accessed by IRQs */
+ 	spinlock_t lock;
+ };
+@@ -228,14 +263,39 @@
+ 	writel(pio_xfer_ctrl, ctrl->base + PIO_XFER_CTRL);
+ }
+ 
+-static void qcom_qspi_pio_xfer(struct qcom_qspi *ctrl)
++static int qcom_qspi_pio_xfer(struct qcom_qspi *ctrl)
+ {
+ 	u32 ints;
+ 
+ 	qcom_qspi_pio_xfer_cfg(ctrl);
+ 
+-	/* Ack any previous interrupts that might be hanging around */
+-	writel(QSPI_ALL_IRQS, ctrl->base + MSTR_INT_STATUS);
++	/* Never silently discard a late fault between diagnostic transfers.
++	 * Exclude error bits from the blanket write-one-to-clear as well.
++	 */
++	if (ctrl->mica_lab) {
++		u32 pending = readl(ctrl->base + MSTR_INT_STATUS);
++
++		if (!ctrl->mica_boot_cleared) {
++			ctrl->mica_boot_cleared = true;
++			if (pending) {
++				dev_info(ctrl->dev, "mica-v6: clearing boot status=%08x\n", pending);
++				writel(pending, ctrl->base + MSTR_INT_STATUS);
++				writel(RESET_FIFO, ctrl->base + RD_FIFO_RESET);
++				pending = readl(ctrl->base + MSTR_INT_STATUS);
++			}
++		}
++		if (pending & (QSPI_ERR_IRQS | DMA_CHAIN_DONE)) {
++			dev_err(ctrl->dev, "mica-v2: before start status=%08x dir=%u bytes=%u\n",
++				pending, ctrl->xfer.dir, ctrl->xfer.rem_bytes);
++			WRITE_ONCE(ctrl->mica_fault, true);
++			ctrl->mica_active = NULL;
++			return -EIO;
++		}
++		writel(QSPI_ALL_IRQS & ~(QSPI_ERR_IRQS | DMA_CHAIN_DONE),
++		       ctrl->base + MSTR_INT_STATUS);
++	} else {
++		writel(QSPI_ALL_IRQS, ctrl->base + MSTR_INT_STATUS);
++	}
+ 
+ 	/* Setup new interrupts */
+ 	if (ctrl->xfer.dir == QSPI_WRITE)
+@@ -246,6 +306,7 @@
+ 
+ 	/* Kick off the transfer */
+ 	qcom_qspi_pio_xfer_ctrl(ctrl);
++	return 0;
+ }
+ 
+ static void qcom_qspi_handle_err(struct spi_controller *host,
+@@ -260,7 +321,14 @@
+ 	writel(0, ctrl->base + MSTR_INT_EN);
+ 	int_status = readl(ctrl->base + MSTR_INT_STATUS);
+ 	writel(int_status, ctrl->base + MSTR_INT_STATUS);
++	if (ctrl->mica_lab)
++		dev_err(ctrl->dev, "mica-v2: cleanup status=%08x remaining=%u\n",
++			int_status, ctrl->xfer.rem_bytes);
+ 	ctrl->xfer.rem_bytes = 0;
++	if (ctrl->mica_lab) {
++		ctrl->mica_active = NULL;
++		WRITE_ONCE(ctrl->mica_fault, true);
++	}
+ 
+ 	/* free cmd descriptors if they are around (DMA mode) */
+ 	for (i = 0; i < ctrl->n_cmd_desc; i++)
+@@ -437,7 +505,19 @@
+ 	if (ret)
+ 		return ret;
+ 
++	if (ctrl->mica_lab && clk_get_rate(ctrl->clks[QSPI_CLK_CORE].clk) != 100000000)
++		return -ERANGE;
++
+ 	spin_lock_irqsave(&ctrl->lock, flags);
++	if (ctrl->mica_lab) {
++		if (ctrl->mica_fault || xfer->rx_sg.nents || xfer->tx_sg.nents) {
++			dev_err(ctrl->dev, "mica-v2: fault=%d rx_sg=%u tx_sg=%u\n",
++				ctrl->mica_fault, xfer->rx_sg.nents, xfer->tx_sg.nents);
++			spin_unlock_irqrestore(&ctrl->lock, flags);
++			return -EIO;
++		}
++		ctrl->mica_active = xfer;
++	}
+ 	mstr_cfg = readl(ctrl->base + MSTR_CONFIG);
+ 
+ 	/* We are half duplex, so either rx or tx will be set */
+@@ -477,7 +557,7 @@
+ 		mstr_cfg &= ~DMA_ENABLE;
+ 		writel(mstr_cfg, ctrl->base + MSTR_CONFIG);
+ 	}
+-	qcom_qspi_pio_xfer(ctrl);
++	ret = qcom_qspi_pio_xfer(ctrl);
+ 
+ exit:
+ 	spin_unlock_irqrestore(&ctrl->lock, flags);
+@@ -489,6 +569,62 @@
+ 	return 1;
+ }
+ 
++bool qcom_qspi_mica_lab(struct spi_controller *host);
++
++bool qcom_qspi_mica_lab(struct spi_controller *host)
++{
++	struct qcom_qspi *ctrl;
++
++	if (host->transfer_one != qcom_qspi_transfer_one || host->can_dma)
++		return false;
++	ctrl = spi_controller_get_devdata(host);
++	return ctrl->mica_lab && !READ_ONCE(ctrl->mica_fault) &&
++		mica_preflight(ctrl->dev->of_node);
++}
++EXPORT_SYMBOL_GPL(qcom_qspi_mica_lab);
++
++int qcom_qspi_mica_active_slot(struct spi_controller *host);
++int qcom_qspi_mica_active_slot(struct spi_controller *host)
++{
++	struct qcom_qspi *ctrl = spi_controller_get_devdata(host);
++
++	return (ctrl && ctrl->mica_lab) ? ctrl->mica_active_slot : -ENODEV;
++}
++EXPORT_SYMBOL_GPL(qcom_qspi_mica_active_slot);
++
++static bool mica_message_ok(struct qcom_qspi *ctrl, struct spi_message *msg)
++{
++	struct spi_transfer *tx, *rx, *x;
++	unsigned int count = 0;
++
++	if (msg->spi->mode || spi_get_chipselect(msg->spi, 0) ||
++	    !of_device_is_compatible(msg->spi->dev.of_node, "omarchy,mica-nor-fw"))
++		return false;
++	list_for_each_entry(x, &msg->transfers, transfer_list) {
++		if (++count > 2 || x->bits_per_word != 8 || x->speed_hz != 25000000 ||
++		    x->cs_off || x->cs_change || x->dummy_data || x->dtr_mode ||
++		    x->offload_flags || x->multi_lane_mode)
++			return false;
++	}
++	if (count == 1) {
++		tx = list_first_entry(&msg->transfers, struct spi_transfer, transfer_list);
++		return mica_write_opt_in && tx->tx_buf && !tx->rx_buf &&
++			tx->tx_nbits == SPI_NBITS_SINGLE &&
++			mica_fw_write_allowed(ctrl->mica_active_slot, tx->tx_buf, tx->len, 0);
++	}
++	if (count != 2)
++		return false;
++	tx = list_first_entry(&msg->transfers, struct spi_transfer, transfer_list);
++	rx = list_last_entry(&msg->transfers, struct spi_transfer, transfer_list);
++	if (!tx->tx_buf || tx->rx_buf || tx->tx_nbits != SPI_NBITS_SINGLE)
++		return false;
++	if (!rx->tx_buf && rx->rx_buf && rx->rx_nbits == SPI_NBITS_SINGLE)
++		return mica_read_allowed(tx->tx_buf, tx->len, rx->len);
++	if (mica_write_opt_in && rx->tx_buf && !rx->rx_buf && rx->tx_nbits == SPI_NBITS_SINGLE)
++		return mica_fw_write_allowed(ctrl->mica_active_slot, tx->tx_buf, tx->len, rx->len);
++	return false;
++}
++
+ static int qcom_qspi_prepare_message(struct spi_controller *host,
+ 				     struct spi_message *message)
+ {
+@@ -499,6 +635,8 @@
+ 	unsigned long flags;
+ 
+ 	ctrl = spi_controller_get_devdata(host);
++	if (ctrl->mica_lab && (!mica_message_ok(ctrl, message) || !qcom_qspi_mica_lab(host)))
++		return -EPERM;
+ 	spin_lock_irqsave(&ctrl->lock, flags);
+ 
+ 	mstr_cfg = readl(ctrl->base + MSTR_CONFIG);
+@@ -506,7 +644,10 @@
+ 	if (spi_get_chipselect(message->spi, 0))
+ 		mstr_cfg |= CHIP_SELECT_NUM;
+ 
+-	mstr_cfg |= FB_CLK_EN | PIN_WPN | PIN_HOLDN | SBL_EN | FULL_CYCLE_MODE;
++	/* Do not force WP# or HOLD# high during Mica diagnostics. */
++	if (!ctrl->mica_lab)
++		mstr_cfg |= PIN_WPN | PIN_HOLDN;
++	mstr_cfg |= FB_CLK_EN | SBL_EN | FULL_CYCLE_MODE;
+ 	mstr_cfg &= ~(SPI_MODE_MSK | TX_DATA_OE_DELAY_MSK | TX_DATA_DELAY_MSK);
+ 	mstr_cfg |= message->spi->mode << SPI_MODE_SHFT;
+ 	mstr_cfg |= tx_data_oe_delay << TX_DATA_OE_DELAY_SHFT;
+@@ -548,6 +689,11 @@
+ 	}
+ 
+ 	wr_cnts = (rd_fifo_status & WR_CNTS_MSK) >> WR_CNTS_SHFT;
++	/* Diagnostic responses fit in one FIFO. Never trim an excess
++	 * count or splice together ambiguous short responses.
++	 */
++	if (ctrl->mica_lab && wr_cnts != ctrl->xfer.rem_bytes)
++		return IRQ_NONE;
+ 	wr_cnts = min(wr_cnts, ctrl->xfer.rem_bytes);
+ 
+ 	words_to_read = wr_cnts / QSPI_BYTES_PER_WORD;
+@@ -621,15 +767,29 @@
+ 	u32 int_status;
+ 	struct qcom_qspi *ctrl = dev_id;
+ 	irqreturn_t ret = IRQ_NONE;
++	unsigned int remaining;
+ 
+ 	spin_lock(&ctrl->lock);
++	if (ctrl->mica_lab && !ctrl->mica_active) {
++		spin_unlock(&ctrl->lock);
++		return IRQ_NONE;
++	}
+ 
+ 	int_status = readl(ctrl->base + MSTR_INT_STATUS);
+ 	writel(int_status, ctrl->base + MSTR_INT_STATUS);
+ 
+-	/* Ignore disabled interrupts */
++	/* Acknowledge but never ignore a latched diagnostic fault. */
++	if (ctrl->mica_lab && (int_status & (QSPI_ERR_IRQS | DMA_CHAIN_DONE)))
++		goto mica_error;
++
+ 	int_status &= readl(ctrl->base + MSTR_INT_EN);
+ 
++	if (ctrl->mica_lab && !int_status) {
++		spin_unlock(&ctrl->lock);
++		return IRQ_NONE;
++	}
++	remaining = ctrl->xfer.rem_bytes;
++
+ 	/* PIO mode handling */
+ 	if (ctrl->xfer.dir == QSPI_WRITE) {
+ 		if (int_status & WR_FIFO_EMPTY)
+@@ -639,6 +799,9 @@
+ 			ret = pio_read(ctrl);
+ 	}
+ 
++	if (ctrl->mica_lab && ctrl->xfer.rem_bytes == remaining)
++		goto mica_error;
++
+ 	if (int_status & QSPI_ERR_IRQS) {
+ 		if (int_status & RESP_FIFO_UNDERRUN)
+ 			dev_err(ctrl->dev, "IRQ error: FIFO underrun\n");
+@@ -650,6 +813,7 @@
+ 	}
+ 
+ 	if (!ctrl->xfer.rem_bytes) {
++		ctrl->mica_active = NULL;
+ 		writel(0, ctrl->base + MSTR_INT_EN);
+ 		spi_finalize_current_transfer(dev_get_drvdata(ctrl->dev));
+ 	}
+@@ -672,6 +836,18 @@
+ 
+ 	spin_unlock(&ctrl->lock);
+ 	return ret;
++
++mica_error:
++	dev_err(ctrl->dev, "mica-v2: IRQ status=%08x dir=%u remaining=%u\n",
++		int_status, ctrl->xfer.dir, ctrl->xfer.rem_bytes);
++	ctrl->mica_active->error |= SPI_TRANS_FAIL_IO;
++	WRITE_ONCE(ctrl->mica_fault, true);
++	ctrl->mica_active = NULL;
++	ctrl->xfer.rem_bytes = 0;
++	writel(0, ctrl->base + MSTR_INT_EN);
++	spi_finalize_current_transfer(dev_get_drvdata(ctrl->dev));
++	spin_unlock(&ctrl->lock);
++	return IRQ_HANDLED;
+ }
+ 
+ static int qcom_qspi_adjust_op_size(struct spi_mem *mem, struct spi_mem_op *op)
+@@ -707,6 +883,17 @@
+ 
+ 	dev = &pdev->dev;
+ 
++	if (of_machine_is_compatible("google,mica") ||
++	    of_device_is_compatible(dev->of_node, MICA_HOST)) {
++		if (!dev->of_node || !mica_layout_valid(dev->of_node))
++			return -ENODEV;
++		if (!mica_lab_opt_in) {
++			platform_set_drvdata(pdev, NULL);
++			dev_info(dev, "mica-fw: bound idle (mica_lab_opt_in=0); suppliers released for sync_state\n");
++			return 0;
++		}
++	}
++
+ 	host = devm_spi_alloc_host(dev, sizeof(*ctrl));
+ 	if (!host)
+ 		return -ENOMEM;
+@@ -717,6 +904,24 @@
+ 
+ 	spin_lock_init(&ctrl->lock);
+ 	ctrl->dev = dev;
++	ctrl->mica_lab = of_machine_is_compatible("google,mica") ||
++		of_device_is_compatible(dev->of_node, MICA_HOST);
++	if (ctrl->mica_lab && (!dev->of_node || !mica_preflight(dev->of_node)))
++		return -ENODEV;
++	ctrl->mica_active_slot = -1;
++	if (ctrl->mica_lab) {
++		struct device_node *cros = of_find_node_by_path("/firmware/chromeos");
++		if (cros) {
++			int vlen = 0;
++			const u8 *vbsd = of_get_property(cros, "vboot-shared-data", &vlen);
++			if (vbsd && vlen > 146 && (vbsd[146] == 0 || vbsd[146] == 1))
++				ctrl->mica_active_slot = vbsd[146];
++			of_node_put(cros);
++		}
++		dev_info(dev, "mica-fw: active slot=%s (inactive bank writable only)\n",
++			 ctrl->mica_active_slot == 0 ? "A" :
++			 ctrl->mica_active_slot == 1 ? "B" : "unknown-locked");
++	}
+ 	ctrl->base = devm_platform_ioremap_resource(pdev, 0);
+ 	if (IS_ERR(ctrl->base))
+ 		return PTR_ERR(ctrl->base);
+@@ -770,9 +975,11 @@
+ 		return ret;
+ 	}
+ 
+-	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
+-	if (ret)
+-		return dev_err_probe(dev, ret, "could not set DMA mask\n");
++	if (!ctrl->mica_lab) {
++		ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
++		if (ret)
++			return dev_err_probe(dev, ret, "could not set DMA mask\n");
++	}
+ 
+ 	host->max_speed_hz = 300000000;
+ 	/* as per HPG, it is 64KB, limit to 60KB to avoid boundary condition failures */
+@@ -787,10 +994,16 @@
+ 	host->prepare_message = qcom_qspi_prepare_message;
+ 	host->transfer_one = qcom_qspi_transfer_one;
+ 	host->handle_err = qcom_qspi_handle_err;
+-	if (of_property_present(pdev->dev.of_node, "iommus"))
+-		host->can_dma = qcom_qspi_can_dma;
++	if (ctrl->mica_lab) {
++		host->mode_bits = SPI_MODE_0;
++		host->num_chipselect = 1;
++		host->max_speed_hz = 25000000;
++	} else {
++		if (of_property_present(pdev->dev.of_node, "iommus"))
++			host->can_dma = qcom_qspi_can_dma;
++		host->mem_ops = &qcom_qspi_mem_ops;
++	}
+ 	host->auto_runtime_pm = true;
+-	host->mem_ops = &qcom_qspi_mem_ops;
+ 
+ 	ret = devm_pm_opp_set_clkname(&pdev->dev, "core");
+ 	if (ret)
+@@ -802,9 +1015,11 @@
+ 		return ret;
+ 	}
+ 
+-	ret = qcom_qspi_alloc_dma(ctrl);
+-	if (ret)
+-		return ret;
++	if (!ctrl->mica_lab) {
++		ret = qcom_qspi_alloc_dma(ctrl);
++		if (ret)
++			return ret;
++	}
+ 
+ 	pm_runtime_use_autosuspend(dev);
+ 	pm_runtime_set_autosuspend_delay(dev, 250);
+@@ -823,6 +1038,9 @@
+ {
+ 	struct spi_controller *host = platform_get_drvdata(pdev);
+ 
++	if (!host)
++		return;
++
+ 	/* Unregister _before_ disabling pm_runtime() so we stop transfers */
+ 	spi_unregister_controller(host);
+ 
+@@ -832,9 +1050,13 @@
+ static int qcom_qspi_runtime_suspend(struct device *dev)
+ {
+ 	struct spi_controller *host = dev_get_drvdata(dev);
+-	struct qcom_qspi *ctrl = spi_controller_get_devdata(host);
++	struct qcom_qspi *ctrl;
+ 	int ret;
+ 
++	if (!host)
++		return 0;
++	ctrl = spi_controller_get_devdata(host);
++
+ 	clk_bulk_disable_unprepare(QSPI_NUM_CLKS, ctrl->clks);
+ 
+ 	ret = icc_disable(ctrl->icc_path_cpu_to_qspi);
+@@ -876,9 +1098,13 @@
+ static int qcom_qspi_runtime_resume(struct device *dev)
+ {
+ 	struct spi_controller *host = dev_get_drvdata(dev);
+-	struct qcom_qspi *ctrl = spi_controller_get_devdata(host);
++	struct qcom_qspi *ctrl;
+ 	int ret;
+ 
++	if (!host)
++		return 0;
++	ctrl = spi_controller_get_devdata(host);
++
+ 	ret = dev_pm_opp_set_rate(dev, ctrl->last_speed * 4);
+ 	if (ret)
+ 		return ret;
+@@ -922,6 +1148,9 @@
+ 	struct spi_controller *host = dev_get_drvdata(dev);
+ 	int ret;
+ 
++	if (!host)
++		return 0;
++
+ 	ret = spi_controller_suspend(host);
+ 	if (ret)
+ 		return ret;
+@@ -938,6 +1167,9 @@
+ 	struct spi_controller *host = dev_get_drvdata(dev);
+ 	int ret;
+ 
++	if (!host)
++		return 0;
++
+ 	ret = pm_runtime_force_resume(dev);
+ 	if (ret)
+ 		return ret;
+@@ -970,7 +1202,36 @@
+ 	.probe = qcom_qspi_probe,
+ 	.remove = qcom_qspi_remove,
+ };
+-module_platform_driver(qcom_qspi_driver);
++
++/* Bind idle on ordinary Mica boots (mica_lab_opt_in=0) so fw_devlink
++ * releases interconnect/clock suppliers (mc_virt, gcc, etc.) for sync_state()
++ * and low-power sleep, while keeping SPI controller + flash access disabled
++ * unless mica_lab_opt_in=1 is explicitly passed.
++ */
++static const struct of_device_id mica_qspi_match[] = {
++	{ .compatible = MICA_HOST },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, mica_qspi_match);
++
++static int __init qcom_qspi_init(void)
++{
++	if (of_machine_is_compatible("google,mica")) {
++		if (!mica_layout_valid(NULL))
++			return -ENODEV;
++		qcom_qspi_driver.driver.of_match_table = mica_qspi_match;
++	} else if (mica_lab_opt_in || mica_write_opt_in) {
++		return -ENODEV;
++	}
++	return platform_driver_register(&qcom_qspi_driver);
++}
++module_init(qcom_qspi_init);
++
++static void __exit qcom_qspi_exit(void)
++{
++	platform_driver_unregister(&qcom_qspi_driver);
++}
++module_exit(qcom_qspi_exit);
+ 
+ MODULE_DESCRIPTION("SPI driver for QSPI cores");
+ MODULE_LICENSE("GPL v2");
+--- /dev/null
++++ b/drivers/spi/mica-fw-flash.h
+@@ -0,0 +1,98 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Mica (google,mica) bounded AP firmware flash helper.
++ *
++ * Enforces hardware-level write/erase bounds in both the QSPI controller and
++ * child flash driver: only the INACTIVE RW bank (A or B, determined from
++ * vboot-shared-data at probe) may be erased/programmed, and RW_NVRAM is
++ * strictly append-only (16-byte valid-CRC8 records, never erased).
++ * WP_RO [0, 0x800000) and the currently active RW bank are unconditionally
++ * blocked.
++ */
++#ifndef MICA_FW_FLASH_H
++#define MICA_FW_FLASH_H
++
++#define MICA_AP_BYTES   (32U * 1024 * 1024)
++#define MICA_CHUNK      4096U
++#define MICA_NVRAM_OFF  0x082a000U
++#define MICA_NVRAM_LEN  0x0004000U
++#define MICA_BANK_A_OFF 0x082e000U
++#define MICA_BANK_B_OFF 0x10ae000U
++#define MICA_BANK_LEN   0x0880000U
++
++#define MICA_SLOT_A     0
++#define MICA_SLOT_B     1
++
++static inline unsigned int mica_inactive_off(int active_slot)
++{
++	if (active_slot == MICA_SLOT_A)
++		return MICA_BANK_B_OFF;
++	if (active_slot == MICA_SLOT_B)
++		return MICA_BANK_A_OFF;
++	return 0;
++}
++
++static inline unsigned int mica_addr4(const unsigned char *cmd)
++{
++	return ((unsigned int)cmd[1] << 24) | ((unsigned int)cmd[2] << 16) |
++	       ((unsigned int)cmd[3] << 8) | cmd[4];
++}
++
++static inline int mica_read_allowed(const unsigned char *cmd, unsigned int tx,
++				    unsigned int rx)
++{
++	if (!cmd)
++		return 0;
++	if (tx == 5 && *cmd == 0x13)
++		return rx == 16 && cmd[1] < 2 && !(cmd[4] & 15);
++	if (tx == 1)
++		return (rx == 1 && (*cmd == 0x05 || *cmd == 0x35 || *cmd == 0x15)) ||
++		       (rx == 3 && *cmd == 0x9f);
++	if (tx != 5 || *cmd != 0x5a || cmd[1] || cmd[2] || cmd[4])
++		return 0;
++	if (rx == 16)
++		return !cmd[3] || (cmd[3] >= 0x80 && cmd[3] <= 0xb0 && !(cmd[3] & 15));
++	return rx == 8 && (cmd[3] == 0x10 || (cmd[3] >= 0xc0 && cmd[3] <= 0xf8 && !(cmd[3] & 3)));
++}
++
++static inline int mica_fw_write_allowed(int active_slot, const unsigned char *cmd,
++					unsigned int tx0, unsigned int tx1)
++{
++	unsigned int inactive = mica_inactive_off(active_slot);
++	unsigned int addr;
++
++	if (!cmd || !inactive)
++		return 0;
++	if (tx0 == 1 && tx1 == 0)
++		return *cmd == 0x06;
++	if (tx0 != 5)
++		return 0;
++	addr = mica_addr4(cmd);
++	if (*cmd == 0x21 && tx1 == 0)
++		return addr >= inactive && addr < inactive + MICA_BANK_LEN &&
++		       (addr & 0xfffU) == 0;
++	if (*cmd == 0x12) {
++		if (tx1 == 64 && addr >= inactive &&
++		    addr <= inactive + MICA_BANK_LEN - 64 && (addr & 63U) == 0)
++			return 1;
++		if (tx1 == 16 && addr >= MICA_NVRAM_OFF &&
++		    addr <= MICA_NVRAM_OFF + MICA_NVRAM_LEN - 16 && (addr & 15U) == 0)
++			return 1;
++	}
++	return 0;
++}
++
++static inline unsigned char mica_crc8(const unsigned char *data, unsigned int len)
++{
++	unsigned char value = 0;
++	unsigned int i, bit;
++
++	for (i = 0; i < len; i++) {
++		value ^= data[i];
++		for (bit = 0; bit < 8; bit++)
++			value = (unsigned char)((value << 1) ^ ((value & 0x80) ? 7 : 0));
++	}
++	return value;
++}
++
++#endif
+--- /dev/null
++++ b/drivers/spi/mica-layout.h
+@@ -0,0 +1,56 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Lab guard against known incompatible DTs. NOT proof of bus ownership. */
++#ifndef MICA_LAYOUT_H
++#define MICA_LAYOUT_H
++#define MICA_HOST "omarchy,mica-qspi-fw"
++#define MICA_PATH "/soc@0/spi@88dc000"
++
++static bool mica_property(const struct device_node *n, const char *name,
++			  const void *expected, int size)
++{
++	int len;
++	const void *value;
++
++	if (!n)
++		return false;
++	value = of_get_property(n, name, &len);
++	return value && len == size && !memcmp(value, expected, size);
++}
++
++#define mica_exact(n, key, literal) mica_property(n, key, literal, sizeof(literal))
++
++static bool mica_layout(struct device_node *expected)
++{
++	struct device_node *root = of_find_node_by_path("/");
++	struct device_node *host = of_find_node_by_path(MICA_PATH);
++	struct device_node *chip = of_find_node_by_path(MICA_PATH "/firmware-flash@0");
++	struct device_node *sd = of_find_node_by_path("/soc@0/mmc@8844000");
++	struct device_node *sp = of_find_node_by_path("/soc@0/spss-glink@1885008");
++	const __be32 reg[] = { 0, cpu_to_be32(0x88dc000), 0, cpu_to_be32(4096) };
++	const __be32 irq[] = { 0, cpu_to_be32(297), cpu_to_be32(4) };
++	const __be32 hz[] = { cpu_to_be32(25000000) };
++	const __be32 cs[] = { 0 };
++	bool ok;
++
++	ok = (!expected || host == expected) &&
++		mica_exact(root, "compatible", "google,mica\0qcom,x1e80100") &&
++		mica_exact(sd, "status", "disabled") &&
++		mica_exact(sp, "compatible", "qcom,hamoa-spss-glink") &&
++		mica_exact(sp, "status", "disabled") && !of_get_child_count(sp) &&
++		mica_exact(host, "compatible", MICA_HOST) &&
++		mica_exact(host, "status", "okay") &&
++		mica_exact(host, "reg", reg) && mica_exact(host, "interrupts", irq) &&
++		!of_property_present(host, "interrupts-extended") &&
++		!of_property_present(host, "iommus") && !of_property_present(host, "dmas") &&
++		!of_property_present(host, "cs-gpios") && of_get_child_count(host) == 1 &&
++		mica_exact(chip, "compatible", "omarchy,mica-nor-fw") &&
++		mica_exact(chip, "reg", cs) && mica_exact(chip, "spi-max-frequency", hz) &&
++		!of_property_present(chip, "status") && !of_get_child_count(chip);
++	of_node_put(sp);
++	of_node_put(sd);
++	of_node_put(chip);
++	of_node_put(host);
++	of_node_put(root);
++	return ok;
++}
++#endif
+--- /dev/null
++++ b/drivers/spi/mica-fw-flash.c
+@@ -0,0 +1,408 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Mica (google,mica) bounded AP firmware flash driver.
++ *
++ * Dynamically locks out WP_RO [0, 0x800000) and whichever RW bank (A or B)
++ * booted this kernel, exposing only:
++ *   - active_slot   (0444): "A\n" or "B\n"
++ *   - inactive_bank (0600): 8.5 MiB RW for the inactive RW bank only
++ *   - nvram         (0600): 16 KiB read, 16-byte append-only CRC8-verified write
++ * No MTD registration; never disables Winbond SR1 BP=8 protection.
++ */
++#include <linux/capability.h>
++#include <linux/delay.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of_address.h>
++#include <linux/slab.h>
++#include <linux/spi/spi.h>
++#include "mica-fw-flash.h"
++
++extern bool qcom_qspi_mica_lab(struct spi_controller *host);
++extern int qcom_qspi_mica_active_slot(struct spi_controller *host);
++
++static DEFINE_MUTEX(mica_fw_lock);
++
++static int mica_read(struct spi_device *spi, const unsigned char *cmd,
++		     unsigned int tx, unsigned char *out, unsigned int rx)
++{
++	struct spi_transfer xfers[2] = { };
++	struct spi_message msg;
++	u8 *buf;
++	int ret;
++
++	if (!mica_read_allowed(cmd, tx, rx))
++		return -EPERM;
++	buf = kzalloc(32, GFP_KERNEL);
++	if (!buf)
++		return -ENOMEM;
++	memcpy(buf, cmd, tx);
++	xfers[0].tx_buf = buf;
++	xfers[0].len = tx;
++	xfers[1].rx_buf = buf + 16;
++	xfers[1].len = rx;
++	spi_message_init_with_transfers(&msg, xfers, ARRAY_SIZE(xfers));
++	ret = spi_sync_locked(spi, &msg);
++	if (!ret && msg.actual_length != tx + rx)
++		ret = -EIO;
++	if (!ret)
++		memcpy(out, buf + 16, rx);
++	kfree_sensitive(buf);
++	return ret;
++}
++
++static int mica_tx(struct spi_device *spi, int slot, const unsigned char *cmd,
++		   unsigned int tx0, const unsigned char *data, unsigned int tx1)
++{
++	struct spi_transfer xfers[2] = { };
++	struct spi_message msg;
++	u8 *buf;
++	int ret;
++
++	if (!mica_fw_write_allowed(slot, cmd, tx0, tx1))
++		return -EPERM;
++	buf = kzalloc(80, GFP_KERNEL);
++	if (!buf)
++		return -ENOMEM;
++	memcpy(buf, cmd, tx0);
++	xfers[0].tx_buf = buf;
++	xfers[0].len = tx0;
++	if (tx1) {
++		memcpy(buf + 16, data, tx1);
++		xfers[1].tx_buf = buf + 16;
++		xfers[1].len = tx1;
++		spi_message_init_with_transfers(&msg, xfers, 2);
++	} else {
++		spi_message_init_with_transfers(&msg, xfers, 1);
++	}
++	ret = spi_sync_locked(spi, &msg);
++	if (!ret && msg.actual_length != tx0 + tx1)
++		ret = -EIO;
++	kfree_sensitive(buf);
++	return ret;
++}
++
++static int mica_scan_page(struct spi_device *spi, unsigned int addr, unsigned char *out)
++{
++	unsigned char cmd[5] = { 0x13 }, status = 0x05, sr;
++	unsigned int i;
++	int ret;
++
++	if (addr >= MICA_AP_BYTES || (addr % MICA_CHUNK))
++		return -EINVAL;
++	ret = mica_read(spi, &status, 1, &sr, 1);
++	if (ret || sr != 0xe0)
++		return ret ? ret : -EBUSY;
++	for (i = 0; i < MICA_CHUNK; i += 16, addr += 16) {
++		cmd[1] = addr >> 24;
++		cmd[2] = addr >> 16;
++		cmd[3] = addr >> 8;
++		cmd[4] = addr;
++		ret = mica_read(spi, cmd, 5, out + i, 16);
++		if (ret)
++			return ret;
++	}
++	ret = mica_read(spi, &status, 1, &sr, 1);
++	return ret ? ret : (sr == 0xe0 ? 0 : -EIO);
++}
++
++static int mica_wait_ready(struct spi_device *spi, unsigned int max_ms, unsigned int sleep_us)
++{
++	unsigned char cmd = 0x05, sr;
++	unsigned int elapsed = 0;
++	int ret;
++
++	while (elapsed <= max_ms * 1000U) {
++		ret = mica_read(spi, &cmd, 1, &sr, 1);
++		if (ret)
++			return ret;
++		if (!(sr & 1))
++			return sr == 0xe0 ? 0 : -EIO;
++		usleep_range(sleep_us, sleep_us + 200);
++		elapsed += sleep_us;
++	}
++	return -ETIMEDOUT;
++}
++
++static int mica_wren(struct spi_device *spi, int slot)
++{
++	unsigned char wren = 0x06, rdsr = 0x05, sr;
++	int ret;
++
++	ret = mica_read(spi, &rdsr, 1, &sr, 1);
++	if (ret || sr != 0xe0)
++		return ret ? ret : -EBUSY;
++	ret = mica_tx(spi, slot, &wren, 1, NULL, 0);
++	if (ret)
++		return ret;
++	ret = mica_read(spi, &rdsr, 1, &sr, 1);
++	if (ret)
++		return ret;
++	return sr == 0xe2 ? 0 : -EIO;
++}
++
++static bool all_ff(const unsigned char *buf, unsigned int len)
++{
++	unsigned int i;
++
++	for (i = 0; i < len; i++)
++		if (buf[i] != 0xff)
++			return false;
++	return true;
++}
++
++static ssize_t active_slot_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct spi_device *spi = to_spi_device(dev);
++	int slot = qcom_qspi_mica_active_slot(spi->controller);
++
++	if (slot != MICA_SLOT_A && slot != MICA_SLOT_B)
++		return -ENODEV;
++	return sysfs_emit(buf, "%c\n", slot == MICA_SLOT_A ? 'A' : 'B');
++}
++static DEVICE_ATTR_RO(active_slot);
++
++static ssize_t inactive_bank_read(struct file *file, struct kobject *obj,
++				  const struct bin_attribute *attr, char *buf,
++				  loff_t pos, size_t count)
++{
++	struct spi_device *spi = to_spi_device(kobj_to_dev(obj));
++	unsigned int base = mica_inactive_off(qcom_qspi_mica_active_slot(spi->controller));
++	int ret;
++
++	if (!capable(CAP_SYS_RAWIO) || !base)
++		return -EPERM;
++	if (count != MICA_CHUNK || pos < 0 || pos >= MICA_BANK_LEN || (pos % MICA_CHUNK))
++		return -EINVAL;
++	if (!mutex_trylock(&mica_fw_lock))
++		return -EBUSY;
++	ret = spi_bus_lock(spi->controller);
++	if (!ret) {
++		ret = mica_scan_page(spi, base + (unsigned int)pos, (unsigned char *)buf);
++		spi_bus_unlock(spi->controller);
++	}
++	mutex_unlock(&mica_fw_lock);
++	return ret ? ret : MICA_CHUNK;
++}
++
++static ssize_t inactive_bank_write(struct file *file, struct kobject *obj,
++				   const struct bin_attribute *attr, char *buf,
++				   loff_t pos, size_t count)
++{
++	struct spi_device *spi = to_spi_device(kobj_to_dev(obj));
++	int slot = qcom_qspi_mica_active_slot(spi->controller);
++	unsigned int off = mica_inactive_off(slot);
++	unsigned char *cur, cmd[5];
++	unsigned int base, i;
++	int ret;
++
++	if (!capable(CAP_SYS_RAWIO) || !off)
++		return -EPERM;
++	if (count != MICA_CHUNK || pos < 0 || pos >= MICA_BANK_LEN || (pos % MICA_CHUNK))
++		return -EINVAL;
++	cur = kmalloc(MICA_CHUNK, GFP_KERNEL);
++	if (!cur)
++		return -ENOMEM;
++	if (!mutex_trylock(&mica_fw_lock)) {
++		kfree(cur);
++		return -EBUSY;
++	}
++	base = off + (unsigned int)pos;
++	ret = spi_bus_lock(spi->controller);
++	if (ret)
++		goto out_unlock;
++	ret = mica_scan_page(spi, base, cur);
++	if (ret || !memcmp(cur, buf, MICA_CHUNK))
++		goto out_bus;
++	ret = mica_wren(spi, slot);
++	if (ret)
++		goto out_bus;
++	cmd[0] = 0x21;
++	cmd[1] = base >> 24;
++	cmd[2] = base >> 16;
++	cmd[3] = base >> 8;
++	cmd[4] = base;
++	ret = mica_tx(spi, slot, cmd, 5, NULL, 0);
++	if (ret)
++		goto out_bus;
++	ret = mica_wait_ready(spi, 1000, 2000);
++	if (ret)
++		goto out_bus;
++	for (i = 0; i < MICA_CHUNK; i += 64) {
++		if (all_ff((const unsigned char *)buf + i, 64))
++			continue;
++		ret = mica_wren(spi, slot);
++		if (ret)
++			goto out_bus;
++		cmd[0] = 0x12;
++		cmd[1] = (base + i) >> 24;
++		cmd[2] = (base + i) >> 16;
++		cmd[3] = (base + i) >> 8;
++		cmd[4] = (base + i);
++		ret = mica_tx(spi, slot, cmd, 5, (const unsigned char *)buf + i, 64);
++		if (ret)
++			goto out_bus;
++		ret = mica_wait_ready(spi, 50, 300);
++		if (ret)
++			goto out_bus;
++	}
++	ret = mica_scan_page(spi, base, cur);
++	if (!ret && memcmp(cur, buf, MICA_CHUNK))
++		ret = -EIO;
++out_bus:
++	spi_bus_unlock(spi->controller);
++out_unlock:
++	mutex_unlock(&mica_fw_lock);
++	kfree_sensitive(cur);
++	return ret ? ret : MICA_CHUNK;
++}
++
++static ssize_t nvram_read(struct file *file, struct kobject *obj,
++			  const struct bin_attribute *attr, char *buf,
++			  loff_t pos, size_t count)
++{
++	struct spi_device *spi = to_spi_device(kobj_to_dev(obj));
++	int ret;
++
++	if (!capable(CAP_SYS_RAWIO) || !qcom_qspi_mica_lab(spi->controller))
++		return -EPERM;
++	if (count != MICA_CHUNK || pos < 0 || pos >= MICA_NVRAM_LEN || (pos % MICA_CHUNK))
++		return -EINVAL;
++	if (!mutex_trylock(&mica_fw_lock))
++		return -EBUSY;
++	ret = spi_bus_lock(spi->controller);
++	if (!ret) {
++		ret = mica_scan_page(spi, MICA_NVRAM_OFF + (unsigned int)pos, (unsigned char *)buf);
++		spi_bus_unlock(spi->controller);
++	}
++	mutex_unlock(&mica_fw_lock);
++	return ret ? ret : MICA_CHUNK;
++}
++
++static ssize_t nvram_write(struct file *file, struct kobject *obj,
++			   const struct bin_attribute *attr, char *buf,
++			   loff_t pos, size_t count)
++{
++	struct spi_device *spi = to_spi_device(kobj_to_dev(obj));
++	int slot = qcom_qspi_mica_active_slot(spi->controller);
++	unsigned char cmd[5], cur[16];
++	unsigned int addr;
++	int ret;
++
++	if (!capable(CAP_SYS_RAWIO) || !mica_inactive_off(slot))
++		return -EPERM;
++	if (count != 16 || pos < 0 || pos > MICA_NVRAM_LEN - 16 || (pos % 16))
++		return -EINVAL;
++	if ((((unsigned char)buf[0]) & 0xc3) != 0x40 ||
++	    mica_crc8((const unsigned char *)buf, 15) != (unsigned char)buf[15])
++		return -EINVAL;
++	if (!mutex_trylock(&mica_fw_lock))
++		return -EBUSY;
++	addr = MICA_NVRAM_OFF + (unsigned int)pos;
++	ret = spi_bus_lock(spi->controller);
++	if (ret)
++		goto out_unlock;
++	cmd[0] = 0x13;
++	cmd[1] = addr >> 24;
++	cmd[2] = addr >> 16;
++	cmd[3] = addr >> 8;
++	cmd[4] = addr;
++	ret = mica_read(spi, cmd, 5, cur, 16);
++	if (ret)
++		goto out_bus;
++	if (!all_ff(cur, 16)) {
++		ret = -EEXIST;
++		goto out_bus;
++	}
++	ret = mica_wren(spi, slot);
++	if (ret)
++		goto out_bus;
++	cmd[0] = 0x12;
++	ret = mica_tx(spi, slot, cmd, 5, (const unsigned char *)buf, 16);
++	if (ret)
++		goto out_bus;
++	ret = mica_wait_ready(spi, 50, 300);
++	if (ret)
++		goto out_bus;
++	cmd[0] = 0x13;
++	ret = mica_read(spi, cmd, 5, cur, 16);
++	if (!ret && memcmp(cur, buf, 16))
++		ret = -EIO;
++out_bus:
++	spi_bus_unlock(spi->controller);
++out_unlock:
++	mutex_unlock(&mica_fw_lock);
++	memzero_explicit(cur, sizeof(cur));
++	return ret ? ret : 16;
++}
++
++static const struct bin_attribute bin_attr_inactive_bank = {
++	.attr = { .name = "inactive_bank", .mode = 0600 },
++	.size = MICA_BANK_LEN,
++	.read = inactive_bank_read,
++	.write = inactive_bank_write,
++};
++
++static const struct bin_attribute bin_attr_nvram = {
++	.attr = { .name = "nvram", .mode = 0600 },
++	.size = MICA_NVRAM_LEN,
++	.read = nvram_read,
++	.write = nvram_write,
++};
++
++static int mica_fw_probe(struct spi_device *spi)
++{
++	struct device_node *node = spi->controller->dev.of_node;
++	struct resource res;
++	int ret;
++
++	if (!of_machine_is_compatible("google,mica") ||
++	    !of_device_is_compatible(spi->dev.of_node, "omarchy,mica-nor-fw") ||
++	    !of_device_is_compatible(node, "omarchy,mica-qspi-fw") ||
++	    of_address_to_resource(node, 0, &res) || res.start != 0x088dc000 ||
++	    resource_size(&res) != 0x1000 ||
++	    !mica_inactive_off(qcom_qspi_mica_active_slot(spi->controller)) ||
++	    spi_get_chipselect(spi, 0) || spi->mode || spi->bits_per_word != 8 ||
++	    spi->max_speed_hz != 25000000)
++		return -ENODEV;
++	ret = device_create_file(&spi->dev, &dev_attr_active_slot);
++	if (ret)
++		return ret;
++	ret = device_create_bin_file(&spi->dev, &bin_attr_inactive_bank);
++	if (ret)
++		goto err_slot;
++	ret = device_create_bin_file(&spi->dev, &bin_attr_nvram);
++	if (ret)
++		goto err_bank;
++	return 0;
++err_bank:
++	device_remove_bin_file(&spi->dev, &bin_attr_inactive_bank);
++err_slot:
++	device_remove_file(&spi->dev, &dev_attr_active_slot);
++	return ret;
++}
++
++static void mica_fw_remove(struct spi_device *spi)
++{
++	device_remove_bin_file(&spi->dev, &bin_attr_nvram);
++	device_remove_bin_file(&spi->dev, &bin_attr_inactive_bank);
++	device_remove_file(&spi->dev, &dev_attr_active_slot);
++}
++
++static const struct of_device_id mica_fw_match[] = {
++	{ .compatible = "omarchy,mica-nor-fw" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, mica_fw_match);
++
++static struct spi_driver mica_fw_driver = {
++	.driver = {
++		.name = "mica-fw-flash",
++		.of_match_table = mica_fw_match,
++	},
++	.probe = mica_fw_probe,
++	.remove = mica_fw_remove,
++};
++module_spi_driver(mica_fw_driver);
++MODULE_DESCRIPTION("Mica bounded inactive-bank AP firmware flash driver");
++MODULE_LICENSE("GPL");
+--- a/drivers/spi/Kconfig
++++ b/drivers/spi/Kconfig
+@@ -988,4 +988,12 @@ config SPI_QCOM_QSPI
+ 	help
+ 	  QSPI(Quad SPI) driver for Qualcomm QSPI controller.
++
++config SPI_MICA_FW_FLASH
++	tristate "Google Mica bounded AP firmware flash driver"
++	depends on SPI_QCOM_QSPI && OF
++	help
++	  Bounded SPI NOR flash interface for Dell XPS 13 Googlebook (google,mica).
++	  Locks out WP_RO and the currently active RW bank at the controller level,
++	  exposing only the inactive RW bank and append-only RW_NVRAM.
+ 
+ config SPI_QPIC_SNAND
+--- a/drivers/spi/Makefile
++++ b/drivers/spi/Makefile
+@@ -124,6 +124,7 @@
+ obj-$(CONFIG_SPI_PXA2XX_PCI)		+= spi-pxa2xx-pci.o
+ obj-$(CONFIG_SPI_QCOM_GENI)		+= spi-geni-qcom.o
+ obj-$(CONFIG_SPI_QCOM_QSPI)		+= spi-qcom-qspi.o
++obj-$(CONFIG_SPI_MICA_FW_FLASH)		+= mica-fw-flash.o
+ obj-$(CONFIG_SPI_QPIC_SNAND)            += spi-qpic-snand.o
+ obj-$(CONFIG_SPI_QUP)			+= spi-qup.o
+ obj-$(CONFIG_SPI_ROCKCHIP)		+= spi-rockchip.o
