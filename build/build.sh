@@ -592,13 +592,16 @@ build_package() {
 
   local use_ccache=0
   if [[ -n "${OMARCHY_CCACHE_DIR:-}" && -d "$OMARCHY_CCACHE_DIR" && -d /usr/lib/ccache/bin ]]; then
+    if [[ ! -w "$OMARCHY_CCACHE_DIR" ]]; then
+      sudo chown -R "$(id -u):$(id -g)" "$OMARCHY_CCACHE_DIR" || return 1
+    fi
     use_ccache=1
     export CCACHE_DIR="$OMARCHY_CCACHE_DIR"
     export CCACHE_MAXSIZE="${OMARCHY_CCACHE_MAXSIZE:-2G}"
     export CCACHE_COMPRESS=1
     export CCACHE_BASEDIR="$SRC_DIR"
     export CCACHE_NOHASHDIR=1
-    export CCACHE_SLOPPINESS="file_macro,time_macros,include_file_mtime,include_file_ctime,random_seed"
+    export CCACHE_SLOPPINESS="include_file_ctime,include_file_mtime"
     export PATH="/usr/lib/ccache/bin:$PATH"
     ccache -z >/dev/null 2>&1 || true
     echo "    ccache enabled: $CCACHE_DIR (max $CCACHE_MAXSIZE)"
