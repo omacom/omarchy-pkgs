@@ -1,0 +1,79 @@
+Subject: [PATCH] usb: xhci-plat: Skip dead hosts during suspend and resume
+
+After a stop endpoint timeout kills the host, hcd_bus_suspend() skips
+the dead root hubs. Their state can still be HC_STATE_RUNNING, so
+xhci_suspend() returns -EINVAL and aborts system sleep on every attempt.
+
+Follow hcd-pci and skip controller callbacks for a dead host in both
+system and runtime PM. xhci_hc_died() reports the primary HCD to
+usb_hc_died(), which marks both root hubs dead.
+
+If a dead host is runtime suspended, resume it first so its parent
+is powered before the parent's system suspend callback runs. DWC3
+needs its clocks on to read registers during suspend. Skip
+xhci_suspend() and xhci_resume() for the dead host, but keep platform
+clock gating paired even if the host dies between suspend and resume.
+
+Leave MediaTek v2 on its existing PM paths. A failed low-power exit
+can mark the host dead with its power domain still off. Suspend must
+still reject an inaccessible host and resume must attempt to bring
+the domain back up. Runtime PM stays unsupported on these hosts.
+
+Link: https://github.com/omacom/omarchy/issues/18970#issuecomment-6991208684
+Link: https://github.com/omacom/omarchy-pkgs/pull/5562
+Assisted-by: LLM
+---
+diff --git a/drivers/usb/host/xhci-plat.c b/drivers/usb/host/xhci-plat.c
+index e5ca61c96aea..2b198832a6ad 100644
+--- a/drivers/usb/host/xhci-plat.c
++++ b/drivers/usb/host/xhci-plat.c
+@@ -604,6 +604,11 @@ static int xhci_plat_suspend_common(struct device *dev)
+ 		if (ret < 0)
+ 			return ret;
+ 	}
++
++	/* A dead host's root hubs may never reach HC_STATE_SUSPENDED. */
++	if (!priv->is_mtk_v2 && HCD_DEAD(hcd))
++		goto disable_clks;
++
+ 	if (priv->is_mtk_v2 && !HCD_HW_ACCESSIBLE(hcd))
+ 		return -ESHUTDOWN;
+ 
+@@ -631,6 +636,7 @@ static int xhci_plat_suspend_common(struct device *dev)
+ 		}
+ 	}
+ 
++disable_clks:
+ 	if (!device_may_wakeup(dev) && (xhci->quirks & XHCI_SUSPEND_RESUME_CLKS)) {
+ 		clk_disable_unprepare(xhci->clk);
+ 		clk_disable_unprepare(xhci->reg_clk);
+@@ -677,6 +683,9 @@ static int xhci_plat_resume_common(struct device *dev, bool power_lost)
+ 		}
+ 	}
+ 
++	if (!priv->is_mtk_v2 && HCD_DEAD(hcd))
++		return 0;
++
+ 	if (priv->is_mtk_v2) {
+ 		ret = xhci_mtk_exit_lps(xhci);
+ 		if (ret)
+@@ -759,6 +768,9 @@ static int __maybe_unused xhci_plat_runtime_suspend(struct device *dev)
+ 	if (priv->is_mtk_v2)
+ 		return -EOPNOTSUPP;
+ 
++	if (HCD_DEAD(hcd))
++		return 0;
++
+ 	ret = xhci_priv_suspend_quirk(hcd);
+ 	if (ret)
+ 		return ret;
+@@ -779,6 +791,9 @@ static int __maybe_unused xhci_plat_runtime_resume(struct device *dev)
+ 	if (priv->is_mtk_v2)
+ 		return -EOPNOTSUPP;
+ 
++	if (HCD_DEAD(hcd))
++		return 0;
++
+ 	return xhci_resume(xhci, false, true);
+ }
+ 
