@@ -1,0 +1,113 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Martin Wozenilek <martin@wozenilek.de>
+Date: Sun, 20 Dec 2026 23:06:40 +0100
+Subject: [PATCH] drm/msm: switch refresh rates of a compressed eDP stream
+ without a modeset
+
+Switching between two eDP modes that differ only in vertical blanking
+without a modeset left out a stream compressed with DSC, in three
+places: the sink was not asked to ignore the MSA timing parameters at
+link training, and the encoder and the DP display both refused the
+vertical timing update. So the Surface Laptop 8 15-inch, whose LG
+LP150UD2-SPA2 panel (EDID LGD 0x07cc) is driven with DSC, still went
+through a full modeset, with the screen dark for a moment, on every
+change between its 120 Hz mode (3270x2180, vtotal 2308) and its 60 Hz
+mode (vtotal 4616), which share the 927.82 MHz pixel clock and the
+horizontal timing.
+
+DSC does not get in the way of the update. It changes only the
+horizontal interface timing, and drm_mode_to_intf_timing_params(),
+which the update already calls, computes that the same way as at
+enable. The picture parameter set depends on the active height and the
+slice size, not on the vertical total, and the DP controller's timing
+registers have no compressed variant.
+
+Take a compressed eDP stream too: ask the sink to ignore the MSA timing
+parameters when the panel has such a mode pair, whether or not the
+stream is compressed, and let the encoder and the DP display accept the
+update. Streams in YUV 4:2:0 and panels without such a mode pair stay
+as they were.
+
+On the Surface Laptop 8 15-inch the switch now logs "vtotal 4616 ->
+2308 without a modeset" and the picture stays. After each switch DPCD
+0x107 reads 0x90, the link status is clean and the symbol error
+counters are 0 on all four lanes.
+
+Signed-off-by: Martin Wozenilek <martin@wozenilek.de>
+---
+ drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c | 8 +++++---
+ drivers/gpu/drm/msm/dp/dp_ctrl.c            | 4 ++--
+ drivers/gpu/drm/msm/dp/dp_display.c         | 5 ++---
+ 3 files changed, 9 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+index b507866..50da773 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+@@ -812,7 +812,10 @@ bool dpu_encoder_dp_stream_off(struct drm_encoder *drm_enc)
+  * @drm_enc: Pointer to drm encoder structure
+  *
+  * Only a single video mode interface feeding an eDP sink that ignores the
+- * MSA timing parameters qualifies.
++ * MSA timing parameters qualifies. DSC does not get in the way: it changes
++ * only the horizontal interface timing, which drm_mode_to_intf_timing_params()
++ * computes the same way for the update, and the PPS does not depend on the
++ * vertical blanking.
+  */
+ bool dpu_encoder_can_update_vtiming(struct drm_encoder *drm_enc)
+ {
+@@ -822,8 +825,7 @@ bool dpu_encoder_can_update_vtiming(struct drm_encoder *drm_enc)
+ 	if (!dpu_edp_seamless_vtotal)
+ 		return false;
+ 
+-	if (dpu_enc->num_phys_encs != 1 || dpu_enc->dsc ||
+-	    dpu_enc->disp_info.is_cmd_mode)
++	if (dpu_enc->num_phys_encs != 1 || dpu_enc->disp_info.is_cmd_mode)
+ 		return false;
+ 
+ 	phys = dpu_enc->phys_encs[0];
+diff --git a/drivers/gpu/drm/msm/dp/dp_ctrl.c b/drivers/gpu/drm/msm/dp/dp_ctrl.c
+index 510be4c..a4e5e91 100644
+--- a/drivers/gpu/drm/msm/dp/dp_ctrl.c
++++ b/drivers/gpu/drm/msm/dp/dp_ctrl.c
+@@ -2112,7 +2112,8 @@ static int msm_dp_ctrl_link_train(struct msm_dp_ctrl_private *ctrl,
+ 	 * that lets a mode that differs only in vertical blanking be switched
+ 	 * to without retraining the link (eDP 1.4b, DPCD 0x107 bit 7).
+ 	 * Only request it when the panel actually exposes a vblank-only mode
+-	 * pair and the stream is neither compressed nor YUV 4:2:0, since some
++	 * pair and the stream is not YUV 4:2:0 (compressed is fine: DSC leaves
++	 * the vertical timing alone), since some
+ 	 * single-mode eDP panels (such as the ThinkPad X13s LGD 0x0727) set
+ 	 * DP_MSA_TIMING_PAR_IGNORED yet go blank when bit 7 is enabled.
+ 	 */
+@@ -2120,7 +2121,6 @@ static int msm_dp_ctrl_link_train(struct msm_dp_ctrl_private *ctrl,
+ 		     panel->connector &&
+ 		     panel->connector->connector_type == DRM_MODE_CONNECTOR_eDP &&
+ 		     READ_ONCE(panel->has_vblank_modes) &&
+-		     !panel->msm_dp_mode.dsc_en &&
+ 		     !panel->msm_dp_mode.out_fmt_is_yuv_420 &&
+ 		     (dpcd[DP_DOWN_STREAM_PORT_COUNT] & DP_MSA_TIMING_PAR_IGNORED);
+ 	if (msa_ignore)
+diff --git a/drivers/gpu/drm/msm/dp/dp_display.c b/drivers/gpu/drm/msm/dp/dp_display.c
+index 5b97359..c243b49 100644
+--- a/drivers/gpu/drm/msm/dp/dp_display.c
++++ b/drivers/gpu/drm/msm/dp/dp_display.c
+@@ -2120,8 +2120,8 @@ bool msm_dp_needs_periph_flush(const struct msm_dp *msm_dp_display,
+  *	without a modeset
+  * @msm_dp_display: the DP display
+  *
+- * True for an eDP stream that is on, uncompressed, without PSR, whose sink
+- * was told to ignore the MSA timing parameters at link training.
++ * True for an eDP stream that is on, compressed (DSC) or not, without PSR,
++ * whose sink was told to ignore the MSA timing parameters at link training.
+  */
+ bool msm_dp_vtotal_update_supported(const struct msm_dp *msm_dp_display)
+ {
+@@ -2134,7 +2134,6 @@ bool msm_dp_vtotal_update_supported(const struct msm_dp *msm_dp_display)
+ 	dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
+ 
+ 	return dp->ctrl->msa_timing_par_ignore_en &&
+-	       !dp->panel->msm_dp_mode.dsc_en &&
+ 	       !dp->panel->msm_dp_mode.out_fmt_is_yuv_420;
+ }
+ 
