@@ -973,3 +973,25 @@ PM to these three drivers.
 ### ASUS Zenbook A14 UX3407NA speaker digital ceiling (`3120`) and 3S amplifier profile (`3121`)
 
 `3120` adds `asus,zenbook-a14-ux3407na` to the `0 dB` (`84`) `WSA_RX* Digital Volume` ceiling in `sound/soc/qcom/x1e80100.c`, matching the Zenbook A16 (`2439`) and Zenbook 14 UX3480QA (`2973`), while keeping `PA Volume` at the upstream `6` cap. `3121` enables the `wsa884x` `3S`/4-ohm profile (`3117`, `min_gain = G_7P5_DB`) on `asus,zenbook-a14-ux3407na`, whose two WSA8845 amplifiers report `VPHX_SYS_EN_STATUS = 0x3` (3S). Verified bare-metal on `7.3.8-29-omarchy`: both amplifiers detect 3S cleanly with zero PA faults or SoundWire errors. Paired with `SectionDevice."Speaker".EnableSequence` in `alsa-ucm-conf` and `api.alsa.soft-mixer = true` in `asus-zenbook-a14-ux3407na-support`.
+
+### Snapdragon X sound streams over system sleep (`3135`–`3137`)
+
+`x1e80100.c` has no PM ops, and `qcom_snd_parse_of()` marks its links
+`ignore_suspend`, so nothing suspends a running stream. With music playing, a
+Yoga Slim 7 14Q8Y11 (`83QR`) spent 0 s of a 137 s sleep in CXSD, AOSD and DDR
+collapse. `3113` then reset the SoundWire bus on resume while the WSA8845
+amplifiers were enabled; they latched a fault and stayed silent until a reboot.
+
+- `3135`: `q6apm-dai` stops the stream on suspend and no longer claims
+  `SNDRV_PCM_INFO_RESUME`, so applications prepare it again.
+- `3136`: a `q6apm` helper that stops all running DSP graphs.
+- `3137`: `x1e80100` suspends its front ends, then takes every open stream down
+  in the order of a normal close: mute, DAPM, SoundWire ports, DSP graphs. The
+  back ends keep `ignore_suspend`, because the core would unmute the amplifiers
+  on resume before their SoundWire stream runs.
+
+This changes every laptop that uses `x1e80100.c`. Tested only on the `83QR`, with
+the three modules built out of tree for `7.3.8-26-omarchy`: seven sleeps, with
+music playing, just paused or during a recording, reached 153 s of collapse in
+171 s, and sound came back each time.
+Not sent upstream yet.
