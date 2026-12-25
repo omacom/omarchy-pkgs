@@ -300,5 +300,105 @@ class FindPackageArtifactTest(unittest.TestCase):
         self.assertEqual(res.stdout.strip(), f"{self.api}/dl/1001\t100")
 
 
+    def test_in_repo_bot_branch_reuses_across_force_push_and_rejects_fork(self) -> None:
+        old_bot_sha = "7" * 40
+        new_bot_sha = "8" * 40
+        bot_merge_sha = "a" * 40
+        self.gh.runs[400] = {
+            "id": 400,
+            "status": "completed",
+            "conclusion": "success",
+            "path": ".github/workflows/build-pr.yml",
+            "event": "pull_request",
+            "head_sha": old_bot_sha,
+            "head_branch": "auto/sync-hourly",
+            "head_repository": {"id": 1, "owner": {"login": "omacom"}, "full_name": "omacom/omarchy-pkgs"},
+        }
+        self.gh.runs[401] = {
+            "id": 401,
+            "status": "completed",
+            "conclusion": "success",
+            "path": ".github/workflows/build-pr.yml",
+            "event": "pull_request",
+            "head_sha": old_bot_sha,
+            "head_branch": "auto/sync-hourly",
+            "head_repository": {"id": 99, "owner": {"login": "bob"}, "full_name": "bob/omarchy-pkgs"},
+        }
+        self.gh.pulls["omacom:auto/sync-hourly"] = [
+            {
+                "base": {"ref": "master"},
+                "merged_at": "2026-12-24T08:00:00Z",
+                "merge_commit_sha": bot_merge_sha,
+                "head": {"sha": new_bot_sha, "ref": "auto/sync-hourly", "repo": {"id": 1}},
+            }
+        ]
+        self.gh.pulls["bob:auto/sync-hourly"] = [
+            {
+                "base": {"ref": "master"},
+                "merged_at": None,
+                "merge_commit_sha": None,
+                "head": {"sha": old_bot_sha, "ref": "auto/sync-hourly", "repo": {"id": 99}},
+            }
+        ]
+        self.gh.compare[(bot_merge_sha, self.master_sha)] = "ahead"
+        self.gh.artifacts = [
+            {
+                "id": 4000,
+                "name": self.label,
+                "expired": False,
+                "created_at": "2026-12-24T07:00:00Z",
+                "expires_at": "2026-12-31T07:00:00Z",
+                "archive_download_url": f"{self.api}/dl/4000",
+                "workflow_run": {"id": 400},
+            },
+            {
+                "id": 4001,
+                "name": self.label,
+                "expired": False,
+                "created_at": "2026-12-24T08:00:00Z",
+                "expires_at": "2026-12-31T08:00:00Z",
+                "archive_download_url": f"{self.api}/dl/4001",
+                "workflow_run": {"id": 401},
+            },
+        ]
+        # In-repo bot PR reuses its prior head artifact and skips fork artifact 4001
+        res_pr = self.run_cli(
+            "--mode", "pr", "--label", self.label,
+            "--head-sha", new_bot_sha, "--pr-branch", "auto/sync-hourly", "--pr-repo", "omacom/omarchy-pkgs",
+            "--sha", self.master_sha, "--current-run-id", "888", "--format", "download",
+        )
+        self.assertEqual(res_pr.returncode, 0, res_pr.stderr)
+        self.assertEqual(res_pr.stdout.strip(), f"{self.api}/dl/4000\t400")
+
+        # Fork PR with same branch name must NOT reuse fork artifact 4001
+        self.gh.artifacts = [self.gh.artifacts[1]]
+        res_fork = self.run_cli(
+            "--mode", "pr", "--label", self.label,
+            "--head-sha", new_bot_sha, "--pr-branch", "auto/sync-hourly", "--pr-repo", "bob/omarchy-pkgs",
+            "--sha", self.master_sha, "--current-run-id", "888", "--format", "download",
+        )
+        self.assertEqual(res_fork.returncode, 0, res_fork.stderr)
+        self.assertEqual(res_fork.stdout.strip(), "")
+
+        # Publish accepts merged in-repo bot PR artifact 4000 across force-push
+        self.gh.artifacts = [
+            {
+                "id": 4000,
+                "name": self.label,
+                "expired": False,
+                "created_at": "2026-12-24T07:00:00Z",
+                "expires_at": "2026-12-31T07:00:00Z",
+                "archive_download_url": f"{self.api}/dl/4000",
+                "workflow_run": {"id": 400},
+            }
+        ]
+        res_pub = self.run_cli(
+            "--mode", "publish", "--label", self.label,
+            "--sha", self.master_sha, "--current-run-id", "999", "--format", "download",
+        )
+        self.assertEqual(res_pub.returncode, 0, res_pub.stderr)
+        self.assertEqual(res_pub.stdout.strip(), f"{self.api}/dl/4000\t400")
+
+
 if __name__ == "__main__":
     unittest.main()

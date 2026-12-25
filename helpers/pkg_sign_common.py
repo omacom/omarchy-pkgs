@@ -544,12 +544,20 @@ def find_pr_index_artifact(
     )
 
 
+_BOT_PR_PREFIXES = ("auto/sync-", "auto/track-branches")
+
+
+def _is_in_repo_bot_branch(repo: str, full_name: str, branch: str) -> bool:
+    return bool(repo and full_name == repo and branch.startswith(_BOT_PR_PREFIXES))
+
+
 def _run_matches_merged_pr(
     repo: str,
     token: str,
     run: dict[str, Any],
     sha: str,
     *,
+    allow_bot_branch_reuse: bool = False,
     github_api: str,
     ua: str,
 ) -> bool:
@@ -578,8 +586,13 @@ def _run_matches_merged_pr(
             continue
         if ((pr.get("head") or {}).get("repo") or {}).get("id") != head_repo_id:
             continue
-        if (pr.get("head") or {}).get("sha") != head_sha:
-            continue
+        pr_head = pr.get("head") or {}
+        if pr_head.get("sha") != head_sha:
+            in_repo_bot = allow_bot_branch_reuse and _is_in_repo_bot_branch(
+                repo, str(head_repo.get("full_name") or ""), head_branch
+            )
+            if not (in_repo_bot and pr_head.get("ref") == head_branch):
+                continue
         if gh_is_ancestor(repo, token, pr["merge_commit_sha"], sha, github_api=github_api, ua=ua):
             return True
     return False
@@ -614,6 +627,8 @@ def find_package_artifact(
     mode: str,
     sha: str = "",
     head_sha: str = "",
+    pr_branch: str = "",
+    pr_repo: str = "",
     current_run_id: int | None = None,
     github_api: str = "https://api.github.com",
     ua: str = "omarchy-pkgs-artifact",
@@ -646,16 +661,25 @@ def find_package_artifact(
         run = gh_json(f"/repos/{repo}/actions/runs/{wrun_int}", token, github_api=github_api, ua=ua)
         if (
             mode == "pr"
-            and head_sha
             and run.get("status") == "completed"
             and run.get("conclusion") == "success"
             and run.get("path") == BUILD_PR_WORKFLOW
             and run.get("event") == "pull_request"
-            and run.get("head_sha") == head_sha
         ):
-            return result
+            if head_sha and run.get("head_sha") == head_sha:
+                return result
+            run_repo = str((run.get("head_repository") or {}).get("full_name") or "")
+            run_branch = str(run.get("head_branch") or "")
+            if (
+                _is_in_repo_bot_branch(repo, pr_repo, pr_branch)
+                and run_repo == repo
+                and run_branch == pr_branch
+            ):
+                return result
         if sha and (
-            _run_matches_merged_pr(repo, token, run, sha, github_api=github_api, ua=ua)
+            _run_matches_merged_pr(
+                repo, token, run, sha, allow_bot_branch_reuse=True, github_api=github_api, ua=ua
+            )
             or _run_matches_master_publish(repo, token, run, sha, github_api=github_api, ua=ua)
         ):
             return result
