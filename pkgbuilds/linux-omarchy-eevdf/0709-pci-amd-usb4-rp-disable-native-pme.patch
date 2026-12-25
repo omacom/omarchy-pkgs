@@ -1,0 +1,111 @@
+diff --git a/arch/x86/pci/fixup.c b/arch/x86/pci/fixup.c
+--- a/arch/x86/pci/fixup.c
++++ b/arch/x86/pci/fixup.c
+@@ -3,10 +3,12 @@
+  * Exceptions for specific devices. Usually work-arounds for fatal design flaws.
+  */
+ 
++#include <linux/acpi.h>
+ #include <linux/bitfield.h>
+ #include <linux/delay.h>
+ #include <linux/dmi.h>
+ #include <linux/pci.h>
++#include <linux/property.h>
+ #include <linux/suspend.h>
+ #include <linux/vgaarb.h>
+ #include <asm/amd/node.h>
+@@ -1180,3 +1182,39 @@ static void quirk_tuxeo_rp_d3(struct pci_dev *pdev)
+ }
+ DECLARE_PCI_FIXUP_FINAL(PCI_VENDOR_ID_AMD, 0x1502, quirk_tuxeo_rp_d3);
+ #endif /* CONFIG_SUSPEND */
++
++/*
++ * On AMD platforms with integrated USB4 routers, using MSI for native PCIe PME
++ * events on the PCIe Root Ports used for tunneling does not work properly.
++ * These Root Ports have no legacy INTx pin so MSI must remain enabled for
++ * pciehp; disable only native PCIe PME on them instead.
++ */
++static void quirk_amd_usb4_rp_no_native_pme(struct pci_dev *pdev)
++{
++	struct pci_dev *nhi;
++
++	if (!pci_is_pcie(pdev) || pci_pcie_type(pdev) != PCI_EXP_TYPE_ROOT_PORT)
++		return;
++
++	struct fwnode_handle *fwnode __free(fwnode_handle) =
++		fwnode_find_reference(dev_fwnode(&pdev->dev),
++				      "usb4-host-interface", 0);
++	if (IS_ERR(fwnode))
++		return;
++
++	struct device *nhi_dev __free(put_device) =
++		acpi_bus_get_primary_device(to_acpi_device_node(fwnode));
++	if (!nhi_dev || !dev_is_pci(nhi_dev))
++		return;
++
++	nhi = to_pci_dev(nhi_dev);
++	if (nhi->vendor != PCI_VENDOR_ID_AMD ||
++	    nhi->class != PCI_CLASS_SERIAL_USB_USB4)
++		return;
++
++	pdev->no_native_pme = 1;
++	pci_info(pdev, "Disabling native PME for AMD USB4 tunneled root port\n");
++}
++DECLARE_PCI_FIXUP_CLASS_FINAL(PCI_VENDOR_ID_AMD, PCI_ANY_ID,
++			      PCI_CLASS_BRIDGE_PCI, 8,
++			      quirk_amd_usb4_rp_no_native_pme);
+diff --git a/drivers/pci/pcie/portdrv.c b/drivers/pci/pcie/portdrv.c
+--- a/drivers/pci/pcie/portdrv.c
++++ b/drivers/pci/pcie/portdrv.c
+@@ -248,14 +248,15 @@ static int get_port_device_capability(struct pci_dev *dev)
+ 	if ((pci_pcie_type(dev) == PCI_EXP_TYPE_ROOT_PORT ||
+ 	     pci_pcie_type(dev) == PCI_EXP_TYPE_RC_EC) &&
+ 	    host->native_pme) {
+-		services |= PCIE_PORT_SERVICE_PME;
+-
+ 		/*
+ 		 * Disable PME interrupt on this port in case it's been enabled
+ 		 * by the BIOS (the PME service driver will enable it when
+ 		 * necessary).
+ 		 */
+ 		pcie_pme_interrupt_enable(dev, false);
++
++		if (!dev->no_native_pme)
++			services |= PCIE_PORT_SERVICE_PME;
+ 	}
+ 
+ 	/*
+diff --git a/drivers/thunderbolt/nhi.h b/drivers/thunderbolt/nhi.h
+--- a/drivers/thunderbolt/nhi.h
++++ b/drivers/thunderbolt/nhi.h
+@@ -118,8 +118,6 @@ struct tb_nhi_ops {
+ #define PCI_DEVICE_ID_INTEL_PTL_P_NHI0			0xe433
+ #define PCI_DEVICE_ID_INTEL_PTL_P_NHI1			0xe434
+ 
+-#define PCI_CLASS_SERIAL_USB_USB4			0x0c0340
+-
+ /* Host interface quirks */
+ #define QUIRK_AUTO_CLEAR_INT	BIT(0)
+ #define QUIRK_E2E		BIT(1)
+diff --git a/include/linux/pci.h b/include/linux/pci.h
+--- a/include/linux/pci.h
++++ b/include/linux/pci.h
+@@ -434,6 +434,7 @@ struct pci_dev {
+ 	unsigned int	clear_retrain_link:1;	/* Need to clear Retrain Link
+ 						   bit manually */
+ 	unsigned int	no_bw_notif:1;	/* BW notifications may cause issues */
++	unsigned int	no_native_pme:1; /* Do not use native PCIe PME */
+ 	unsigned int	d3hot_delay;	/* D3hot->D0 transition time in ms */
+ 	unsigned int	d3cold_delay;	/* D3cold->D0 transition time in ms */
+ 
+diff --git a/include/linux/pci_ids.h b/include/linux/pci_ids.h
+--- a/include/linux/pci_ids.h
++++ b/include/linux/pci_ids.h
+@@ -121,6 +121,7 @@
+ #define PCI_CLASS_SERIAL_USB_OHCI	0x0c0310
+ #define PCI_CLASS_SERIAL_USB_EHCI	0x0c0320
+ #define PCI_CLASS_SERIAL_USB_XHCI	0x0c0330
++#define PCI_CLASS_SERIAL_USB_USB4	0x0c0340
+ #define PCI_CLASS_SERIAL_USB_CDNS	0x0c0380
+ #define PCI_CLASS_SERIAL_USB_DEVICE	0x0c03fe
+ #define PCI_CLASS_SERIAL_FIBER		0x0c04
