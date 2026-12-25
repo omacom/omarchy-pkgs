@@ -5,13 +5,13 @@ the dead root hubs. Their state can still be HC_STATE_RUNNING, so
 xhci_suspend() returns -EINVAL and aborts system sleep on every attempt.
 
 Follow hcd-pci and skip controller callbacks for a dead host in both
-system and runtime PM. xhci_hc_died() reports the primary HCD to
-usb_hc_died(), which marks both root hubs dead.
+system and runtime PM when no other work depends on those callbacks.
+xhci_hc_died() reports the primary HCD to usb_hc_died(), which marks
+both root hubs dead.
 
 If a dead host is runtime suspended, resume it first so its parent
 is powered before the parent's system suspend callback runs. DWC3
-needs its clocks on to read registers during suspend. Skip
-xhci_suspend() and xhci_resume() for the dead host, but keep platform
+needs its clocks on to read registers during suspend. Keep platform
 clock gating paired even if the host dies between suspend and resume.
 
 Leave MediaTek v2 on its existing PM paths. A failed low-power exit
@@ -19,27 +19,52 @@ can mark the host dead with its power domain still off. Suspend must
 still reject an inaccessible host and resume must attempt to bring
 the domain back up. Runtime PM stays unsupported on these hosts.
 
+Keep hosts with a debug capability on the normal path so suspend can
+drain DbC work or fail before the controller loses power. Also keep
+platform PM quirks paired. On RZ/G3E, resume must deassert the shared
+reset even if the host died after suspend asserted it.
+
 Link: https://github.com/omacom/omarchy/issues/18970#issuecomment-6991208684
 Link: https://github.com/omacom/omarchy-pkgs/pull/5562
 Assisted-by: LLM
 ---
 diff --git a/drivers/usb/host/xhci-plat.c b/drivers/usb/host/xhci-plat.c
-index e5ca61c96aea..2b198832a6ad 100644
+index e5ca61c96aea..23080344044d 100644
 --- a/drivers/usb/host/xhci-plat.c
 +++ b/drivers/usb/host/xhci-plat.c
-@@ -604,6 +604,11 @@ static int xhci_plat_suspend_common(struct device *dev)
+@@ -592,6 +592,19 @@ void xhci_plat_remove(struct platform_device *dev)
+ }
+ EXPORT_SYMBOL_GPL(xhci_plat_remove);
+ 
++static bool xhci_plat_skip_dead_host(struct usb_hcd *hcd)
++{
++	struct xhci_plat_priv *priv = hcd_to_xhci_priv(hcd);
++	struct xhci_hcd *xhci = hcd_to_xhci(hcd);
++
++	/*
++	 * Keep the normal PM path for MediaTek power domains, DbC work
++	 * and paired platform operations such as the RZ/G3E reset.
++	 */
++	return HCD_DEAD(hcd) && !priv->is_mtk_v2 && !xhci->dbc &&
++	       !priv->suspend_quirk && !priv->resume_quirk && !priv->post_resume_quirk;
++}
++
+ static int xhci_plat_suspend_common(struct device *dev)
+ {
+ 	struct usb_hcd	*hcd = dev_get_drvdata(dev);
+@@ -604,6 +617,11 @@ static int xhci_plat_suspend_common(struct device *dev)
  		if (ret < 0)
  			return ret;
  	}
 +
 +	/* A dead host's root hubs may never reach HC_STATE_SUSPENDED. */
-+	if (!priv->is_mtk_v2 && HCD_DEAD(hcd))
++	if (xhci_plat_skip_dead_host(hcd))
 +		goto disable_clks;
 +
  	if (priv->is_mtk_v2 && !HCD_HW_ACCESSIBLE(hcd))
  		return -ESHUTDOWN;
  
-@@ -631,6 +636,7 @@ static int xhci_plat_suspend_common(struct device *dev)
+@@ -631,6 +649,7 @@ static int xhci_plat_suspend_common(struct device *dev)
  		}
  	}
  
@@ -47,31 +72,31 @@ index e5ca61c96aea..2b198832a6ad 100644
  	if (!device_may_wakeup(dev) && (xhci->quirks & XHCI_SUSPEND_RESUME_CLKS)) {
  		clk_disable_unprepare(xhci->clk);
  		clk_disable_unprepare(xhci->reg_clk);
-@@ -677,6 +683,9 @@ static int xhci_plat_resume_common(struct device *dev, bool power_lost)
+@@ -677,6 +696,9 @@ static int xhci_plat_resume_common(struct device *dev, bool power_lost)
  		}
  	}
  
-+	if (!priv->is_mtk_v2 && HCD_DEAD(hcd))
++	if (xhci_plat_skip_dead_host(hcd))
 +		return 0;
 +
  	if (priv->is_mtk_v2) {
  		ret = xhci_mtk_exit_lps(xhci);
  		if (ret)
-@@ -759,6 +768,9 @@ static int __maybe_unused xhci_plat_runtime_suspend(struct device *dev)
+@@ -759,6 +781,9 @@ static int __maybe_unused xhci_plat_runtime_suspend(struct device *dev)
  	if (priv->is_mtk_v2)
  		return -EOPNOTSUPP;
  
-+	if (HCD_DEAD(hcd))
++	if (xhci_plat_skip_dead_host(hcd))
 +		return 0;
 +
  	ret = xhci_priv_suspend_quirk(hcd);
  	if (ret)
  		return ret;
-@@ -779,6 +791,9 @@ static int __maybe_unused xhci_plat_runtime_resume(struct device *dev)
+@@ -779,6 +804,9 @@ static int __maybe_unused xhci_plat_runtime_resume(struct device *dev)
  	if (priv->is_mtk_v2)
  		return -EOPNOTSUPP;
  
-+	if (HCD_DEAD(hcd))
++	if (xhci_plat_skip_dead_host(hcd))
 +		return 0;
 +
  	return xhci_resume(xhci, false, true);
