@@ -1,4 +1,4 @@
-From 0fd215efcedd0280ceec456d97336c8f9318e7ea Mon Sep 17 00:00:00 2001
+From b2e2299f2dea9d1fd202f4ae43ce5f57fec6b94d Mon Sep 17 00:00:00 2001
 From: jml <jml@carbonforge.ai>
 Date: Sun, 23 Aug 2026 20:41:53 -0700
 Subject: [PATCH] ASoC: tas2783: re-initialise amplifiers from .startup after
@@ -29,14 +29,19 @@ DSP still holds its program.
 Signed-off-by: jml <jml@carbonforge.ai>
 Link: https://lore.kernel.org/r/20260824034153.50193-4-jml@carbonforge.ai
 Link: https://patchwork.kernel.org/project/alsa-devel/patch/20260824034153.50193-4-jml@carbonforge.ai/
-[mdick85: patch 3/3 of the v2 series with two changes. One: unregister
+[mdick85: patch 3/3 of the v2 series with three changes. One: unregister
  the PM notifier again when tas_init() fails. Without that the notifier
  stays on the chain after devres frees the driver data, and the next
  suspend calls into freed memory. Two: a mutex, init_lock, around
  tas_io_init(). The bus attach path and .startup can both call it, and
  without the lock .startup can reset an amplifier while the attach path
  loads its firmware. .startup now waits for the attach path and resets
- the part only if a re-init is still owed. Stalled: Mark Brown's
+ the part only if a re-init is still owed. Three: the status from the
+ bus changes under init_lock, and the four TAS2783_FW_VERSION bytes
+ are volatile. The loader skips the PRAM block when that version equals
+ the image. Read from the cache, it let .startup skip the block on a
+ part that lost power, when .startup took the lock before the attach
+ path dropped the cache. Stalled: Mark Brown's
  review of 2026-08-31 (Link below) calls the approach a bodge and asks
  for the resume path to bring the part back on its own. Carried until
  something does; Baojun Xu's "add firmware download status check" (v4,
@@ -45,11 +50,11 @@ Link: https://patchwork.kernel.org/project/alsa-devel/patch/20260824034153.50193
 Link: https://lore.kernel.org/r/0c55f950-fc93-4826-9178-193dcf64658f@sirena.org.uk
 Signed-off-by: Meir Dick <mdick85@gmail.com>
 ---
- sound/soc/codecs/tas2783-sdw.c | 108 ++++++++++++++++++++++++++++++++-
- 1 file changed, 107 insertions(+), 1 deletion(-)
+ sound/soc/codecs/tas2783-sdw.c | 119 ++++++++++++++++++++++++++++++++-
+ 1 file changed, 118 insertions(+), 1 deletion(-)
 
 diff --git a/sound/soc/codecs/tas2783-sdw.c b/sound/soc/codecs/tas2783-sdw.c
-index a6fdabedc..42f5ad8f4 100644
+index a6fdabedc..1be7cf978 100644
 --- a/sound/soc/codecs/tas2783-sdw.c
 +++ b/sound/soc/codecs/tas2783-sdw.c
 @@ -24,6 +24,7 @@
@@ -83,7 +88,21 @@ index a6fdabedc..42f5ad8f4 100644
  static const struct reg_default tas2783_reg_default[] = {
  	{TAS2783_AMP_LEVEL, 0x28},
  	{TASDEV_REG_SDW(0, 0, 0x04), 0x21},
-@@ -1054,7 +1062,57 @@ static s32 tas_sdw_pcm_hw_free(struct snd_pcm_substream *substream,
+@@ -499,6 +507,13 @@ static bool tas2783_volatile_register(struct device *dev, u32 reg)
+ 	case 0x400 ... 0x440: /* Data port 4. */
+ 	case 0x500 ... 0x540: /* Data port 5. */
+ 	case 0x800001:
++	/*
++	 * The firmware loader compares this version with the image and skips
++	 * the PRAM block on a match. That test must read the part and not
++	 * the cache: a part that lost power has no program, while the cache
++	 * still holds the version from before.
++	 */
++	case TAS2783_FW_VERSION ... TAS2783_FW_VERSION + 3:
+ 		return true;
+ 
+ 	default:
+@@ -1054,7 +1069,57 @@ static s32 tas_sdw_pcm_hw_free(struct snd_pcm_substream *substream,
  			    TAS2783_SDCA_POW_STATE_OFF);
  }
  
@@ -141,7 +160,7 @@ index a6fdabedc..42f5ad8f4 100644
  	.hw_params	= tas_sdw_hw_params,
  	.hw_free	= tas_sdw_pcm_hw_free,
  	.set_stream	= tas_set_sdw_stream,
-@@ -1277,6 +1335,8 @@ static s32 tas_io_init(struct device *dev, struct sdw_slave *slave)
+@@ -1277,6 +1342,8 @@ static s32 tas_io_init(struct device *dev, struct sdw_slave *slave)
  	struct tas2783_prv *tas_dev = dev_get_drvdata(dev);
  	s32 ret;
  
@@ -150,22 +169,27 @@ index a6fdabedc..42f5ad8f4 100644
  	if (tas_dev->hw_init)
  		return 0;
  
-@@ -1326,6 +1386,14 @@ static s32 tas_update_status(struct sdw_slave *slave,
+@@ -1325,7 +1392,19 @@ static s32 tas_update_status(struct sdw_slave *slave,
+ 		status == SDW_SLAVE_UNATTACHED ? "unattached" :
  		 status == SDW_SLAVE_ATTACHED ? "attached" : "alert");
  
- 	tas_dev->status = status;
-+
 +	/*
 +	 * .startup can call tas_io_init() while this path does. Hold
 +	 * init_lock so that only one of them resets the part and loads its
 +	 * firmware, and so that hw_init changes under one lock.
++	 *
++	 * The status changes under the lock too. .startup reads it there, and
++	 * must not see the new status and start its own init before this path
++	 * has the lock and drops the register cache below.
 +	 */
 +	guard(mutex)(&tas_dev->init_lock);
++
+ 	tas_dev->status = status;
 +
  	if (status == SDW_SLAVE_UNATTACHED)
  		tas_dev->hw_init = false;
  
-@@ -1440,6 +1508,32 @@ static void tas_remove(struct tas2783_prv *tas_dev)
+@@ -1440,6 +1519,32 @@ static void tas_remove(struct tas2783_prv *tas_dev)
  	snd_soc_unregister_component(tas_dev->dev);
  }
  
@@ -198,7 +222,7 @@ index a6fdabedc..42f5ad8f4 100644
  static s32 tas_sdw_probe(struct sdw_slave *peripheral,
  			 const struct sdw_device_id *id)
  {
-@@ -1498,6 +1592,7 @@ static s32 tas_sdw_probe(struct sdw_slave *peripheral,
+@@ -1498,6 +1603,7 @@ static s32 tas_sdw_probe(struct sdw_slave *peripheral,
  	tas_dev->fw_version = 0;
  	mutex_init(&tas_dev->calib_lock);
  	mutex_init(&tas_dev->pde_lock);
@@ -206,7 +230,7 @@ index a6fdabedc..42f5ad8f4 100644
  
  	init_waitqueue_head(&tas_dev->fw_wait);
  	dev_set_drvdata(dev, tas_dev);
-@@ -1512,17 +1607,28 @@ static s32 tas_sdw_probe(struct sdw_slave *peripheral,
+@@ -1512,17 +1618,28 @@ static s32 tas_sdw_probe(struct sdw_slave *peripheral,
  	/* keep in cache until the device is fully initialized */
  	regcache_cache_only(regmap, true);
  	tas_dev->regmap = regmap;
