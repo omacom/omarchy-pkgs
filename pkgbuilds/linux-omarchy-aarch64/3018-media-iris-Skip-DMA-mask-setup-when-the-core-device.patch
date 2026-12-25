@@ -1,0 +1,113 @@
+From 04b873245d866e82a50bf7a991e1b405866fe1d0 Mon Sep 17 00:00:00 2001
+From: Vikash Garodia <vikash.garodia@oss.qualcomm.com>
+Date: Fri, 20 Nov 2026 16:40:56 +0530
+Subject: [PATCH] media: iris: Skip DMA mask setup when the core device has no
+ IOMMU
+
+Once the streams are described as context bank subnodes, the "iommus"
+property no longer sits on the parent iris node. That device then has no
+IOMMU domain of its own and never performs DMA directly, so calling
+dma_set_mask_and_coherent() on it is meaningless, and on a device with no
+IOMMU it can fail and abort probe.
+
+Set the DMA mask only when device_iommu_mapped() reports an IOMMU on the
+core device. IOVA reservation and cleanup are also skipped when the core
+device is not attached to an IOMMU domain. Platforms that have not been
+converted still carry "iommus" on the parent node and keep the existing
+setup. For converted platforms the mask is applied to each context bank
+device instead, in iris_create_cb_dev().
+
+Reviewed-by: Dmitry Baryshkov <dmitry.baryshkov@oss.qualcomm.com>
+Co-developed-by: Vishnu Reddy <busanna.reddy@oss.qualcomm.com>
+Signed-off-by: Vishnu Reddy <busanna.reddy@oss.qualcomm.com>
+Signed-off-by: Vikash Garodia <vikash.garodia@oss.qualcomm.com>
+Link: https://lore.kernel.org/all/20261120-vpu_iommu_iova_handling-v7-6-25a771235a7f@oss.qualcomm.com
+
+[Backport note: 7.3.6 does not yet carry of_iommu iommu-ranges support, so iris_reserve_iova_region() is called after iris_init_cb_devs() on core->np_dev when present (falling back to core->dev).]
+---
+ drivers/media/platform/qcom/iris/iris_probe.c | 30 ++++++++++++-------
+ 1 file changed, 19 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/media/platform/qcom/iris/iris_probe.c b/drivers/media/platform/qcom/iris/iris_probe.c
+index d372c4c00..54e680f6c 100644
+--- a/drivers/media/platform/qcom/iris/iris_probe.c
++++ b/drivers/media/platform/qcom/iris/iris_probe.c
+@@ -156,6 +156,9 @@ static void iris_unreserve_iova_region(struct device *dev, struct dma_iova_state
+ {
+ 	unsigned int i;
+ 
++	if (!dev || !iova_state || !device_iommu_mapped(dev))
++		return;
++
+ 	for (i = 0; dma_iova_size(&iova_state[i]); i++)
+ 		dma_iova_free(dev, &iova_state[i]);
+ }
+@@ -169,6 +172,9 @@ static int iris_reserve_iova_region(struct device *dev, struct dma_iova_state **
+ 	unsigned int count = 0;
+ 	int ret = -ENOMEM;
+ 
++	if (!device_iommu_mapped(dev))
++		return 0;
++
+ 	state = devm_kcalloc(dev, BITS_PER_TYPE(dma_addr_t) + 1, sizeof(*state), GFP_KERNEL);
+ 	if (!state)
+ 		return ret;
+@@ -369,7 +375,7 @@ static void iris_remove(struct platform_device *pdev)
+ 
+ 	v4l2_device_unregister(&core->v4l2_dev);
+ 
+-	iris_unreserve_iova_region(core->dev, core->iova_state);
++	iris_unreserve_iova_region(core->np_dev ? core->np_dev : core->dev, core->iova_state);
+ }
+ 
+ static void iris_sys_error_handler(struct work_struct *work)
+@@ -442,16 +448,16 @@ static int iris_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = iris_reserve_iova_region(dev, &core->iova_state, IRIS_NP_RESERVE_IOVA_START,
+-				       IRIS_NP_RESERVE_IOVA_SIZE);
+-	if (ret)
+-		return ret;
+-
+ 	iris_session_init_caps(core);
+ 
+ 	ret = iris_init_cb_devs(core);
+ 	if (ret)
+-		goto err_unresv_iova_region;
++		return ret;
++
++	ret = iris_reserve_iova_region(core->np_dev ? core->np_dev : dev, &core->iova_state,
++				       IRIS_NP_RESERVE_IOVA_START, IRIS_NP_RESERVE_IOVA_SIZE);
++	if (ret)
++		return ret;
+ 
+ 	ret = v4l2_device_register(dev, &core->v4l2_dev);
+ 	if (ret)
+@@ -469,9 +475,11 @@ static int iris_probe(struct platform_device *pdev)
+ 
+ 	dma_mask = core->iris_platform_data->dma_mask;
+ 
+-	ret = dma_set_mask_and_coherent(dev, dma_mask);
+-	if (ret)
+-		goto err_vdev_unreg_enc;
++	if (device_iommu_mapped(dev)) {
++		ret = dma_set_mask_and_coherent(dev, dma_mask);
++		if (ret)
++			goto err_vdev_unreg_enc;
++	}
+ 
+ 	dma_set_max_seg_size(&pdev->dev, DMA_BIT_MASK(32));
+ 	dma_set_seg_boundary(&pdev->dev, DMA_BIT_MASK(32));
+@@ -489,7 +497,7 @@ static int iris_probe(struct platform_device *pdev)
+ err_v4l2_unreg:
+ 	v4l2_device_unregister(&core->v4l2_dev);
+ err_unresv_iova_region:
+-	iris_unreserve_iova_region(dev, core->iova_state);
++	iris_unreserve_iova_region(core->np_dev ? core->np_dev : dev, core->iova_state);
+ 
+ 	return ret;
+ }
+-- 
+2.56.1
+

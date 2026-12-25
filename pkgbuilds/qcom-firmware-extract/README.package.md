@@ -2,7 +2,8 @@
 
 Copies the vendor-signed Qualcomm firmware a Snapdragon laptop needs, including
 the GPU zap shader and audio/compute DSP images, from the owner's own Windows
-installation on the same machine into `/usr/lib/firmware/updates/`.
+installation on the same machine, or a Googlebook's own firmware partition,
+into `/usr/lib/firmware/updates/`.
 
 The package itself contains no firmware. The files it copies never leave the
 machine and are never downloaded. It is a temporary measure until laptop
@@ -25,13 +26,30 @@ package, every file of the node comes from the one driver package whose INF
 `DriverVer` Windows ranks first (date, then version). Identical duplicates are
 accepted; other differing variants are skipped. The result is
 installed under `/usr/lib/firmware/updates/<name>`. The GPU zap shader is
-added to the initramfs through `/etc/mkinitcpio.conf.d/qcom-firmware.conf`;
-the DSP images are loaded from the root filesystem. What was installed, from
+added to the initramfs through `/etc/mkinitcpio.conf.d/qcom-firmware.conf`.
+If that file has gone when the image is built, for example a copy moved away
+by hand, the image takes the file the kernel would load instead, or leaves the
+shader out, so the build still succeeds. The DSP images are loaded from the root filesystem. What was installed, from
 where, and its checksum is recorded in
 `/var/lib/omarchy/qcom-firmware/manifest`.
 
-Nothing is model-specific. A laptop whose firmware linux-firmware already
-ships gets nothing copied; a machine without a device tree exits at once.
+Windows extraction remains model-independent. The firmware-partition path below is restricted to `google,mica`. A laptop whose firmware linux-firmware already ships gets nothing copied; a machine without a device tree exits at once.
+
+## Mica Googlebook firmware
+
+The Dell XPS Googlebook DX13267 (device-tree compatible `google,mica`) has board-signed DSP images in `image/` on its internal FAT partition labelled `modem_a`. The tool mounts that partition read-only (`ro,nosuid,nodev,noexec`) as its only automatic firmware source. Mica never falls back to Windows partitions; Windows scanning on other boards is unchanged. This path is enabled only on Mica, in both staging and installed-system modes. Removable, hotplug and USB-backed devices, including a partition whose parent reports USB transport, are excluded. Multiple eligible internal `modem_a` partitions are ambiguous and are not mounted. Slot B's `modem_b` is never read. Other Googlebook boards require separate qualification.
+
+Split images consist of an `.mdt` header and sibling `.b00`, `.b01`, ... segments. The device tree names the header; the tool checks its bounded little-endian ELF32 program headers and requires every referenced load/hash segment at its exact size before publishing it, then stages, installs and records its segments beside it under lower-case extensions. This is a completeness check, not vendor-signature verification. Duplicate headers are accepted only when their segment sets also match. Missing or damaged manifest-recorded segments make a staged or installed split image incomplete; rerunning with an intact source repairs the set. The header is copied last. An explicit `-d DIR` remains an administrator-selected override and must contain firmware for this same board. Unnamed service tables such as `*.jsn` are not copied.
+
+Retirement requires matching packaged replacements for the header and **every recorded segment**, compared after supported decompression. A missing, different, corrupt, hand-edited or unrecorded overriding segment keeps the whole node's extracted set. Unrecorded files are never removed. Header equality alone is not sufficient to replace a board-signed DSP image.
+
+This package copies firmware only: it does not flash BIOS/EC firmware, alter partition layouts, install UCM profiles or speaker tuning, or enable speakers. It cannot recover an erased `modem_a` partition.
+
+### Boot rebuild boundary
+
+On Mica, a requested rebuild calls `omarchy-googlebook-boot rebuild` directly; it never falls back to incidental Limine or generic UEFI tooling. If the board tool is missing or fails, extraction/rebuild exits nonzero. `--no-rebuild` suppresses the call for an installer or administrator arranging a separate rebuild; it does not make the new firmware available in an existing boot image by itself.
+
+The board tool can write the fixed A-slot boot partitions. This extractor PR does not qualify those writes or a rescue path, and package publication is not a recommendation to deploy a new boot stack. On other platforms the tool prefers `omarchy-boot-rebuild`, with the existing Limine/mkinitcpio fallback when that dispatcher is absent.
 
 ## Firmware that does not come from Windows
 
@@ -97,9 +115,13 @@ only once packages ship every file the node names (a name a board lists in
 `provided.d` with no file, such as one the boot firmware loads, does not hold a
 node back). They go only if every copy in the node is one the manifest records,
 unchanged since, a plain file in `/usr/lib/firmware/updates` itself, and not
-listed in `provided.d`; otherwise the node keeps all of its copies, with a
-warning. Nodes that share a name are tied: when one keeps its copies, every
-node linked to it through shared names keeps them too. Without the
+listed in `provided.d`, and every copy has the same content as the packaged
+file it would give way to (compared after decompression when the packaged file
+is compressed); otherwise the node keeps all of its copies, with a warning.
+Packaged firmware can be a different vendor release signed for another board,
+as on the ASUS Vivobook S 15, so a copy that differs keeps loading. Nodes that
+share a name are tied: when one keeps its copies, every node linked to it
+through shared names keeps them too. Without the
 kernel's configuration only an uncompressed packaged file counts. The manifest
 stops recording a copy before it is removed, and the GPU zap shader's initramfs
 entry follows to the packaged file.
