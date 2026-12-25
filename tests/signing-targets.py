@@ -152,6 +152,8 @@ class SigningTargetsTest(unittest.TestCase):
             (repo / "bin" / "build").chmod(0o755)
             (repo / "bin" / "shadow-release").write_text("#!/bin/bash\nexit 0\n")
             (repo / "bin" / "shadow-release").chmod(0o755)
+            (repo / "helpers" / "find-package-artifact").write_text("#!/bin/bash\nexit 0\n")
+            (repo / "helpers" / "find-package-artifact").chmod(0o755)
 
             stubs = Path(td) / "stubs"
             stubs.mkdir()

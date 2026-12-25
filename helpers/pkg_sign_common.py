@@ -14,6 +14,7 @@ import re
 import subprocess
 import tarfile
 import tempfile
+import time
 from typing import Any
 import urllib.error
 import urllib.parse
@@ -28,6 +29,7 @@ PAX_STANDARD_FIELDS = frozenset({"path", "linkpath", "size", "uid", "gid", "unam
 TAR_EOF_BYTES = 1024
 SIGNER_AUDIENCE = "omarchy-signer"
 BUILD_PR_WORKFLOW = ".github/workflows/build-pr.yml"
+PUBLISH_WORKFLOW = ".github/workflows/publish.yml"
 SIGNING_TARGETS_PATH = Path(__file__).resolve().parent / "signing-targets.json"
 
 
@@ -412,6 +414,9 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
         raise
 
 
+_RETRY_STATUSES = {429, 500, 502, 503, 504}
+
+
 def http_req(
     url: str,
     *,
@@ -422,17 +427,28 @@ def http_req(
     ua: str = "omarchy-pkgs-sign",
 ) -> tuple[int, bytes]:
     hdrs = {"User-Agent": ua, **(headers or {})}
-    req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.status, resp.read()
-    except urllib.error.HTTPError as exc:
+    attempts = 5 if method == "GET" else 1
+    for attempt in range(attempts):
+        req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
         try:
-            return exc.code, exc.read()
-        finally:
-            exc.close()
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise VerifyError(f"{method} {url}: {exc}") from exc
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.status, resp.read()
+        except urllib.error.HTTPError as exc:
+            try:
+                body = exc.read()
+                code = exc.code
+            finally:
+                exc.close()
+            if code in _RETRY_STATUSES and attempt + 1 < attempts:
+                time.sleep(min(2**attempt, 8))
+                continue
+            return code, body
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            if attempt + 1 < attempts:
+                time.sleep(min(2**attempt, 8))
+                continue
+            raise VerifyError(f"{method} {url}: {exc}") from exc
+    raise VerifyError(f"{method} {url}: exhausted retries")
 
 
 def gh_json(path: str, token: str, *, github_api: str, ua: str) -> Any:
@@ -520,36 +536,127 @@ def find_pr_index_artifact(
         if not wrun:
             continue
         run = gh_json(f"/repos/{repo}/actions/runs/{wrun}", token, github_api=github_api, ua=ua)
-        if run.get("status") != "completed" or run.get("conclusion") != "success":
-            continue
-        if run.get("path") != BUILD_PR_WORKFLOW or run.get("event") != "pull_request":
-            continue
-        head_sha = run.get("head_sha", "")
-        head_branch = run.get("head_branch", "")
-        head_repo = run.get("head_repository") or {}
-        head_repo_id = head_repo.get("id", 0)
-        owner = (head_repo.get("owner") or {}).get("login", "")
-        if not (head_sha and head_branch and head_repo_id and owner):
-            continue
-        head_spec = urllib.parse.quote(f"{owner}:{head_branch}")
-        pulls = gh_json(
-            f"/repos/{repo}/pulls?state=all&head={head_spec}&per_page=100",
-            token,
-            github_api=github_api,
-            ua=ua,
-        )
-        for pr in pulls:
-            if (pr.get("base") or {}).get("ref") != "master":
-                continue
-            if not pr.get("merged_at") or not pr.get("merge_commit_sha"):
-                continue
-            if ((pr.get("head") or {}).get("repo") or {}).get("id") != head_repo_id:
-                continue
-            if (pr.get("head") or {}).get("sha") != head_sha:
-                continue
-            if gh_is_ancestor(repo, token, pr["merge_commit_sha"], sha, github_api=github_api, ua=ua):
-                return int(art["id"]), int(wrun)
+        if _run_matches_merged_pr(repo, token, run, sha, github_api=github_api, ua=ua):
+            return int(art["id"]), int(wrun)
     raise VerifyError(
         f"no valid merged build-pr.yml index artifact {want_name!r} found for {pkg_dir} ({arch}); "
         "re-run build-pr.yml on the PR before merging"
     )
+
+
+def _run_matches_merged_pr(
+    repo: str,
+    token: str,
+    run: dict[str, Any],
+    sha: str,
+    *,
+    github_api: str,
+    ua: str,
+) -> bool:
+    if run.get("status") != "completed" or run.get("conclusion") != "success":
+        return False
+    if run.get("path") != BUILD_PR_WORKFLOW or run.get("event") != "pull_request":
+        return False
+    head_sha = run.get("head_sha", "")
+    head_branch = run.get("head_branch", "")
+    head_repo = run.get("head_repository") or {}
+    head_repo_id = head_repo.get("id", 0)
+    owner = (head_repo.get("owner") or {}).get("login", "")
+    if not (head_sha and head_branch and head_repo_id and owner):
+        return False
+    head_spec = urllib.parse.quote(f"{owner}:{head_branch}")
+    pulls = gh_json(
+        f"/repos/{repo}/pulls?state=all&head={head_spec}&per_page=100",
+        token,
+        github_api=github_api,
+        ua=ua,
+    )
+    for pr in pulls:
+        if (pr.get("base") or {}).get("ref") != "master":
+            continue
+        if not pr.get("merged_at") or not pr.get("merge_commit_sha"):
+            continue
+        if ((pr.get("head") or {}).get("repo") or {}).get("id") != head_repo_id:
+            continue
+        if (pr.get("head") or {}).get("sha") != head_sha:
+            continue
+        if gh_is_ancestor(repo, token, pr["merge_commit_sha"], sha, github_api=github_api, ua=ua):
+            return True
+    return False
+
+
+def _run_matches_master_publish(
+    repo: str,
+    token: str,
+    run: dict[str, Any],
+    sha: str,
+    *,
+    github_api: str,
+    ua: str,
+) -> bool:
+    if run.get("status") != "completed" or run.get("conclusion") != "success":
+        return False
+    if run.get("path") != PUBLISH_WORKFLOW or run.get("event") not in ("push", "workflow_dispatch"):
+        return False
+    if run.get("head_branch") != "master":
+        return False
+    if (run.get("head_repository") or {}).get("full_name") != repo:
+        return False
+    head_sha = run.get("head_sha", "")
+    return bool(head_sha) and gh_is_ancestor(repo, token, head_sha, sha, github_api=github_api, ua=ua)
+
+
+def find_package_artifact(
+    repo: str,
+    token: str,
+    label: str,
+    *,
+    mode: str,
+    sha: str = "",
+    head_sha: str = "",
+    current_run_id: int | None = None,
+    github_api: str = "https://api.github.com",
+    ua: str = "omarchy-pkgs-artifact",
+) -> dict[str, Any] | None:
+    """Return the newest verified artifact matching label, or None."""
+    if mode not in ("publish", "pr"):
+        raise VerifyError(f"unsupported artifact lookup mode: {mode!r}")
+    q = urllib.parse.quote(label)
+    path = f"/repos/{repo}/actions/artifacts?name={q}&per_page=100"
+    arts = [
+        a
+        for a in gh_json(path, token, github_api=github_api, ua=ua).get("artifacts", [])
+        if a.get("name") == label and not a.get("expired")
+    ]
+    for art in sorted(arts, key=lambda a: a.get("created_at", ""), reverse=True):
+        wrun = (art.get("workflow_run") or {}).get("id")
+        if not wrun:
+            continue
+        wrun_int = int(wrun)
+        result = {
+            "id": int(art["id"]),
+            "run_id": wrun_int,
+            "archive_download_url": str(art.get("archive_download_url") or ""),
+            "expires_at": str(art.get("expires_at") or ""),
+        }
+        if not result["archive_download_url"]:
+            continue
+        if current_run_id is not None and wrun_int == current_run_id:
+            return result
+        run = gh_json(f"/repos/{repo}/actions/runs/{wrun_int}", token, github_api=github_api, ua=ua)
+        if (
+            mode == "pr"
+            and head_sha
+            and run.get("status") == "completed"
+            and run.get("conclusion") == "success"
+            and run.get("path") == BUILD_PR_WORKFLOW
+            and run.get("event") == "pull_request"
+            and run.get("head_sha") == head_sha
+        ):
+            return result
+        if sha and (
+            _run_matches_merged_pr(repo, token, run, sha, github_api=github_api, ua=ua)
+            or _run_matches_master_publish(repo, token, run, sha, github_api=github_api, ua=ua)
+        ):
+            return result
+    return None
