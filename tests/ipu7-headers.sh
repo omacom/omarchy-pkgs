@@ -112,7 +112,13 @@ grep -Fxq "make -C $srcdir/ipu7-drivers-check BUILD_INTEL_IPU_ACPI=1 KERNEL_SRC=
 
 for TEST_SCENARIO in missing-package missing-makefile; do
   : >"$TEST_CALLS"
-  if check; then fail "check() accepted $TEST_SCENARIO"; fi
+  if check >"$TEST_ROOT/check.out" 2>&1; then fail "check() accepted $TEST_SCENARIO"; fi
+  if [[ $TEST_SCENARIO == missing-makefile ]]; then
+    grep -Fq 'Unable to locate the linux-omarchy-headers build tree' "$TEST_ROOT/check.out" ||
+      fail "missing headers error message for $TEST_SCENARIO: $(cat "$TEST_ROOT/check.out")"
+  elif [[ -s $TEST_ROOT/check.out ]]; then
+    fail "unexpected output for $TEST_SCENARIO: $(cat "$TEST_ROOT/check.out")"
+  fi
   grep -Fxq 'pacman -Qql linux-omarchy-headers' "$TEST_CALLS" || fail "headers query skipped for $TEST_SCENARIO"
   if grep -Eq '^(checkpatch|make) ' "$TEST_CALLS"; then fail "build continued after $TEST_SCENARIO"; fi
 done
