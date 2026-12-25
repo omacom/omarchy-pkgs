@@ -79,7 +79,7 @@ fixture_rm() {
   local path
   for path in "$@"; do
     case "$path" in
-      "$FIXTURE_ROOT/etc/sudoers.d/99-omarchy-nopasswd-"*|"$FIXTURE_ROOT/run/omarchy-sudo-passwordless-package-removing") ;;
+      "$FIXTURE_ROOT/etc/sudoers.d/zz-omarchy-nopasswd-"*|"$FIXTURE_ROOT/etc/sudoers.d/99-omarchy-nopasswd-"*|"$FIXTURE_ROOT/run/omarchy-sudo-passwordless-package-removing") ;;
       *) return 2 ;;
     esac
     /usr/bin/rm -f -- "$path" || return 1
@@ -116,7 +116,8 @@ def fixture(root, rule=True, cleanup=True):
         path.mkdir(parents=True, exist_ok=True)
         path.chmod(0o755)
     if rule:
-        (root / "etc/sudoers.d/99-omarchy-nopasswd-alice").write_text("synthetic rule\n")
+        (root / "etc/sudoers.d/zz-omarchy-nopasswd-alice").write_text("synthetic rule\n")
+        (root / "etc/sudoers.d/99-omarchy-nopasswd-alice").write_text("synthetic legacy rule\n")
     if cleanup:
         (root / "etc/tmpfiles.d/omarchy-nopasswd-sudo.conf").write_text("synthetic cleanup\n")
 
@@ -139,28 +140,30 @@ def run_suite(scriptlet, channel):
         root = base / "upgrade"
         fixture(root)
         status, _ = run_callback(source, root, "pre_upgrade")
-        check("upgrade revokes rule and blocks publication", (status, (root / "etc/sudoers.d/99-omarchy-nopasswd-alice").exists(), (root / "run/omarchy-sudo-passwordless-package-removing").exists()), (0, False, True))
-        (root / "etc/sudoers.d/99-omarchy-nopasswd-late").write_text("synthetic late rule\n")
+        check("upgrade revokes rule and blocks publication", (status, (root / "etc/sudoers.d/zz-omarchy-nopasswd-alice").exists(), (root / "etc/sudoers.d/99-omarchy-nopasswd-alice").exists(), (root / "run/omarchy-sudo-passwordless-package-removing").exists()), (0, False, False, True))
+        (root / "etc/sudoers.d/zz-omarchy-nopasswd-late").write_text("synthetic late rule\n")
+        (root / "etc/sudoers.d/99-omarchy-nopasswd-late").write_text("synthetic late legacy rule\n")
         status, _ = run_callback(source, root, "post_upgrade")
-        check("upgrade sweeps late rule before clearing blocker", (status, (root / "etc/sudoers.d/99-omarchy-nopasswd-late").exists(), (root / "run/omarchy-sudo-passwordless-package-removing").exists()), (0, False, False))
+        check("upgrade sweeps late rule before clearing blocker", (status, (root / "etc/sudoers.d/zz-omarchy-nopasswd-late").exists(), (root / "etc/sudoers.d/99-omarchy-nopasswd-late").exists(), (root / "run/omarchy-sudo-passwordless-package-removing").exists()), (0, False, False, False))
 
         root = base / "remove"
         fixture(root)
         status, _ = run_callback(source, root, "pre_remove")
-        check("removal revokes rule and keeps blocker", (status, (root / "etc/sudoers.d/99-omarchy-nopasswd-alice").exists(), (root / "run/omarchy-sudo-passwordless-package-removing").exists()), (0, False, True))
-        (root / "etc/sudoers.d/99-omarchy-nopasswd-late").write_text("synthetic late rule\n")
+        check("removal revokes rule and keeps blocker", (status, (root / "etc/sudoers.d/zz-omarchy-nopasswd-alice").exists(), (root / "etc/sudoers.d/99-omarchy-nopasswd-alice").exists(), (root / "run/omarchy-sudo-passwordless-package-removing").exists()), (0, False, False, True))
+        (root / "etc/sudoers.d/zz-omarchy-nopasswd-late").write_text("synthetic late rule\n")
+        (root / "etc/sudoers.d/99-omarchy-nopasswd-late").write_text("synthetic late legacy rule\n")
         status, _ = run_callback(source, root, "post_remove")
-        check("removal re-sweeps and leaves publication blocked", (status, (root / "etc/sudoers.d/99-omarchy-nopasswd-late").exists(), (root / "run/omarchy-sudo-passwordless-package-removing").exists()), (0, False, True))
+        check("removal re-sweeps and leaves publication blocked", (status, (root / "etc/sudoers.d/zz-omarchy-nopasswd-late").exists(), (root / "etc/sudoers.d/99-omarchy-nopasswd-late").exists(), (root / "run/omarchy-sudo-passwordless-package-removing").exists()), (0, False, False, True))
 
         root = base / "failed-revocation"
         fixture(root, rule=False)
         # A directory in the reserved namespace makes rm -f fail safely.
-        (root / "etc/sudoers.d/99-omarchy-nopasswd-blocked").mkdir()
+        (root / "etc/sudoers.d/zz-omarchy-nopasswd-blocked").mkdir()
         status, _ = run_callback(source, root, "pre_upgrade")
-        check("failed revocation reports failure and retains blocker", (status != 0, (root / "etc/sudoers.d/99-omarchy-nopasswd-blocked").is_dir(), (root / "run/omarchy-sudo-passwordless-package-removing").exists()), (True, True, True))
+        check("failed revocation reports failure and retains blocker", (status != 0, (root / "etc/sudoers.d/zz-omarchy-nopasswd-blocked").is_dir(), (root / "run/omarchy-sudo-passwordless-package-removing").exists()), (True, True, True))
         status, _ = run_callback(source, root, "post_upgrade")
         check("failed install cannot certify nonempty namespace", (status != 0, (root / "run/omarchy-sudo-passwordless-package-removing").exists()), (True, True))
-        (root / "etc/sudoers.d/99-omarchy-nopasswd-blocked").rmdir()
+        (root / "etc/sudoers.d/zz-omarchy-nopasswd-blocked").rmdir()
         status, _ = run_callback(source, root, "post_upgrade")
         check("retry recovers after namespace clears", (status, (root / "run/omarchy-sudo-passwordless-package-removing").exists()), (0, False))
 
@@ -180,7 +183,7 @@ def run_suite(scriptlet, channel):
         root = base / "inherited-failglob"
         fixture(root, rule=False)
         status, _ = run_callback(source, root, "post_install", failglob=True)
-        check("no-rule install clears blocker with failglob enabled", (status, (root / "run/omarchy-sudo-passwordless-package-removing").exists(), list((root / "etc/sudoers.d").glob("99-omarchy-nopasswd-*"))), (0, False, []))
+        check("no-rule install clears blocker with failglob enabled", (status, (root / "run/omarchy-sudo-passwordless-package-removing").exists(), list((root / "etc/sudoers.d").glob("zz-omarchy-nopasswd-*")) + list((root / "etc/sudoers.d").glob("99-omarchy-nopasswd-*"))), (0, False, []))
 
     for failure in failures:
         print(f"FAIL {channel}: {failure}", file=sys.stderr)
