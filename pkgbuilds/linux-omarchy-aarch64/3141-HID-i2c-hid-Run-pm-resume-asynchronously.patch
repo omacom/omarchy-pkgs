@@ -9,23 +9,106 @@ i2c_hid_core_pm_resume() runs synchronously inside dpm_resume and delays
 dpm_complete (msm_dpu screen-on) by the full 229 ms.
 
 Queue i2c_hid_core_resume() onto system_dfl_wq in i2c_hid_core_pm_resume(),
-flushing it in i2c_hid_core_pm_suspend()/restore() and cancelling it in
-i2c_hid_core_remove()/shutdown(), matching the existing async pattern used
-for panel_follower touchscreens.
+and wait on a resume_done completion in i2c_hid_open(),
+i2c_hid_raw_request(), and i2c_hid_output_report() for external callers
+(mirroring spi-hid's async resume synchronization) so HID requests never
+race a sleeping device before power-on and IRQ re-enable complete. Flush
+pm_resume_work in suspend/restore and cancel/complete it in
+remove/shutdown.
 
 Signed-off-by: Syurf <googlebook@mail.syurf.com>
 ---
---- a/drivers/hid/i2c-hid/i2c-hid-core.c
-+++ b/drivers/hid/i2c-hid/i2c-hid-core.c
-@@ -113,6 +113,7 @@
+diff -ruN a/drivers/hid/i2c-hid/i2c-hid-core.c b/drivers/hid/i2c-hid/i2c-hid-core.c
+--- a/drivers/hid/i2c-hid/i2c-hid-core.c	2026-12-25 18:32:15.001830620 +0000
++++ b/drivers/hid/i2c-hid/i2c-hid-core.c	2026-12-25 18:32:15.023418663 +0000
+@@ -29,6 +29,7 @@
+ #include <linux/pm_wakeirq.h>
+ #include <linux/device.h>
+ #include <linux/wait.h>
++#include <linux/completion.h>
+ #include <linux/err.h>
+ #include <linux/string.h>
+ #include <linux/list.h>
+@@ -113,6 +114,10 @@
  	struct i2chid_ops	*ops;
  	struct drm_panel_follower panel_follower;
  	struct work_struct	panel_follower_work;
 +	struct work_struct	pm_resume_work;
++	struct completion	resume_done;
++	int			resume_error;
++	struct task_struct	*resume_task;
  	bool			is_panel_follower;
  	bool			panel_follower_work_finished;
  };
-@@ -1160,6 +1161,16 @@
+@@ -726,8 +731,40 @@
+ 	return ret;
+ }
+ 
++#define I2C_HID_RESUME_TIMEOUT	5000
++
++static int i2c_hid_wait_resume(struct i2c_hid *ihid)
++{
++	long ret;
++	int error;
++
++	if (READ_ONCE(ihid->resume_task) == current)
++		return 0;
++
++	ret = wait_for_completion_interruptible_timeout(
++		&ihid->resume_done, msecs_to_jiffies(I2C_HID_RESUME_TIMEOUT));
++	if (ret < 0)
++		return ret;
++	if (!ret)
++		return -ETIMEDOUT;
++
++	error = READ_ONCE(ihid->resume_error);
++	if (error)
++		return error;
++
++	return 0;
++}
++
+ static int i2c_hid_output_report(struct hid_device *hid, u8 *buf, size_t count)
+ {
++	struct i2c_client *client = hid->driver_data;
++	struct i2c_hid *ihid = i2c_get_clientdata(client);
++	int ret;
++
++	ret = i2c_hid_wait_resume(ihid);
++	if (ret)
++		return ret;
++
+ 	return i2c_hid_output_raw_report(hid, HID_OUTPUT_REPORT, buf, count,
+ 					 false);
+ }
+@@ -736,6 +773,14 @@
+ 			       __u8 *buf, size_t len, unsigned char rtype,
+ 			       int reqtype)
+ {
++	struct i2c_client *client = hid->driver_data;
++	struct i2c_hid *ihid = i2c_get_clientdata(client);
++	int ret;
++
++	ret = i2c_hid_wait_resume(ihid);
++	if (ret)
++		return ret;
++
+ 	switch (reqtype) {
+ 	case HID_REQ_GET_REPORT:
+ 		return i2c_hid_get_raw_report(hid, rtype, reportnum, buf, len);
+@@ -848,6 +893,11 @@
+ {
+ 	struct i2c_client *client = hid->driver_data;
+ 	struct i2c_hid *ihid = i2c_get_clientdata(client);
++	int ret;
++
++	ret = i2c_hid_wait_resume(ihid);
++	if (ret)
++		return ret;
+ 
+ 	set_bit(I2C_HID_STARTED, &ihid->flags);
+ 	return 0;
+@@ -1160,6 +1210,20 @@
  	smp_wmb();
  }
  
@@ -34,23 +117,30 @@ Signed-off-by: Syurf <googlebook@mail.syurf.com>
 +	struct i2c_hid *ihid = container_of(work, struct i2c_hid, pm_resume_work);
 +	int ret;
 +
++	WRITE_ONCE(ihid->resume_task, current);
 +	ret = i2c_hid_core_resume(ihid);
 +	if (ret)
 +		dev_warn(&ihid->client->dev, "Async resume failed: %d\n", ret);
++	WRITE_ONCE(ihid->resume_error, ret);
++	WRITE_ONCE(ihid->resume_task, NULL);
++	complete_all(&ihid->resume_done);
 +}
 +
  static int i2c_hid_core_panel_follower_resume(struct drm_panel_follower *follower)
  {
  	struct i2c_hid *ihid = container_of(follower, struct i2c_hid, panel_follower);
-@@ -1264,6 +1275,7 @@
+@@ -1263,7 +1327,10 @@
+ 	init_waitqueue_head(&ihid->wait);
  	mutex_init(&ihid->cmd_lock);
  	mutex_init(&ihid->reset_lock);
++	init_completion(&ihid->resume_done);
++	complete_all(&ihid->resume_done);
  	INIT_WORK(&ihid->panel_follower_work, ihid_core_panel_follower_work);
 +	INIT_WORK(&ihid->pm_resume_work, i2c_hid_core_pm_resume_work);
  
  	/* we need to allocate the command buffer without knowing the maximum
  	 * size of the reports. Let's use HID_MIN_BUFFER_SIZE, then we do the
-@@ -1338,10 +1350,12 @@
+@@ -1338,10 +1405,14 @@
  	 * If we're a follower, the act of unfollowing will cause us to be
  	 * powered down. Otherwise we need to manually do it.
  	 */
@@ -60,12 +150,14 @@ Signed-off-by: Syurf <googlebook@mail.syurf.com>
 -	else
 +	} else {
 +		cancel_work_sync(&ihid->pm_resume_work);
++		WRITE_ONCE(ihid->resume_error, -ENODEV);
++		complete_all(&ihid->resume_done);
  		i2c_hid_core_suspend(ihid, true);
 +	}
  
  	hid = ihid->hid;
  	hid_destroy_device(hid);
-@@ -1362,10 +1376,12 @@
+@@ -1362,10 +1433,14 @@
  	 * unfollowing will cause us to be powered down. Otherwise we need to
  	 * manually do it.
  	 */
@@ -75,12 +167,14 @@ Signed-off-by: Syurf <googlebook@mail.syurf.com>
 -	else
 +	} else {
 +		cancel_work_sync(&ihid->pm_resume_work);
++		WRITE_ONCE(ihid->resume_error, -ENODEV);
++		complete_all(&ihid->resume_done);
  		i2c_hid_set_power(ihid, I2C_HID_PWR_SLEEP);
 +	}
  
  	free_irq(client->irq, ihid);
  
-@@ -1381,6 +1397,8 @@
+@@ -1381,6 +1456,8 @@
  	if (ihid->is_panel_follower)
  		return 0;
  
@@ -89,17 +183,20 @@ Signed-off-by: Syurf <googlebook@mail.syurf.com>
  	return i2c_hid_core_suspend(ihid, false);
  }
  
-@@ -1392,7 +1410,8 @@
+@@ -1392,7 +1469,11 @@
  	if (ihid->is_panel_follower)
  		return 0;
  
 -	return i2c_hid_core_resume(ihid);
++	WRITE_ONCE(ihid->resume_error, 0);
++	reinit_completion(&ihid->resume_done);
 +	queue_work(system_dfl_wq, &ihid->pm_resume_work);
++
 +	return 0;
  }
  
  static int i2c_hid_core_pm_restore(struct device *dev)
-@@ -1403,6 +1422,7 @@
+@@ -1403,6 +1484,7 @@
  	if (ihid->is_panel_follower)
  		return 0;
  

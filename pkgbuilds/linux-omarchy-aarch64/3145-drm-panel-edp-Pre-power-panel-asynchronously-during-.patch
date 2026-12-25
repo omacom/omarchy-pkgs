@@ -6,40 +6,98 @@ dpm_prepare, pm_runtime_force_suspend() sees the panel is already runtime
 suspended and pm_runtime_force_resume() does nothing in dpm_resume. The
 panel's ~200 ms HPD power-on delay then runs serially inside dpm_complete.
 
-Kick off pm_runtime_get() asynchronously in panel_edp_sys_resume() so the
-panel power-on overlaps with the rest of dpm_resume, hand off the extra
-reference cleanly in panel_edp_prepare(), and release it via
+Queue a work item on the non-freezable system_dfl_wq in
+panel_edp_sys_resume() (rather than pm_runtime_get(), whose pm_wq is
+freezable and stays frozen until after dpm_complete) so pm_runtime_get_sync()
+actually overlaps with the rest of dpm_resume. Flush the work item and hand
+off the extra reference in panel_edp_prepare(), or release it via
 pm_runtime_put_autosuspend() in panel_edp_sys_complete() if the display
 remains off.
 
 ---
---- a/drivers/gpu/drm/panel/panel-edp.c
-+++ b/drivers/gpu/drm/panel/panel-edp.c
-@@ -234,6 +234,7 @@
+diff -ruN a/drivers/gpu/drm/panel/panel-edp.c b/drivers/gpu/drm/panel/panel-edp.c
+--- a/drivers/gpu/drm/panel/panel-edp.c	2026-12-25 18:26:59.856416044 +0000
++++ b/drivers/gpu/drm/panel/panel-edp.c	2026-12-25 18:26:59.876518266 +0000
+@@ -30,6 +30,7 @@
+ #include <linux/platform_device.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/regulator/consumer.h>
++#include <linux/workqueue.h>
+ 
+ #include <video/display_timing.h>
+ #include <video/of_display_timing.h>
+@@ -234,6 +235,8 @@
  struct panel_edp {
  	struct drm_panel base;
  	bool no_hpd;
++	struct work_struct pre_power_work;
 +	atomic_t pre_powered;
  
  	ktime_t prepared_time;
  	ktime_t powered_on_time;
-@@ -543,9 +544,12 @@
+@@ -541,11 +544,28 @@
+ 	return ret;
+ }
  
++static void panel_edp_pre_power_work(struct work_struct *work)
++{
++	struct panel_edp *p = container_of(work, struct panel_edp, pre_power_work);
++	struct device *dev = p->base.dev;
++	int ret;
++
++	ret = pm_runtime_get_sync(dev);
++	if (ret < 0) {
++		pm_runtime_put_noidle(dev);
++		atomic_set(&p->pre_powered, 0);
++	}
++}
++
  static int panel_edp_prepare(struct drm_panel *panel)
  {
 +	struct panel_edp *p = to_panel_edp(panel);
  	int ret;
  
++	flush_work(&p->pre_power_work);
  	ret = pm_runtime_get_sync(panel->dev);
 +	if (atomic_cmpxchg(&p->pre_powered, 1, 0) == 1)
 +		pm_runtime_put_noidle(panel->dev);
  	if (ret < 0) {
  		pm_runtime_put_autosuspend(panel->dev);
  		return ret;
-@@ -2280,10 +2284,39 @@
+@@ -938,6 +958,7 @@
+ 	 * to optimize powering the panel on briefly to read the EDID before
+ 	 * fully enabling the panel.
+ 	 */
++	INIT_WORK(&panel->pre_power_work, panel_edp_pre_power_work);
+ 	pm_runtime_enable(dev);
+ 	pm_runtime_set_autosuspend_delay(dev, 1000);
+ 	pm_runtime_use_autosuspend(dev);
+@@ -985,6 +1006,10 @@
+ {
+ 	struct panel_edp *panel = dev_get_drvdata(dev);
+ 
++	cancel_work_sync(&panel->pre_power_work);
++	if (atomic_cmpxchg(&panel->pre_powered, 1, 0) == 1)
++		pm_runtime_put_noidle(dev);
++
+ 	/*
+ 	 * NOTE: the following two calls don't really belong here. It is the
+ 	 * responsibility of a correctly written DRM modeset driver to call
+@@ -2280,10 +2305,46 @@
  	panel_edp_shutdown(&pdev->dev);
  }
  
++static int panel_edp_sys_suspend(struct device *dev)
++{
++	struct panel_edp *p = dev_get_drvdata(dev);
++
++	cancel_work_sync(&p->pre_power_work);
++	if (atomic_cmpxchg(&p->pre_powered, 1, 0) == 1)
++		pm_runtime_put_sync_suspend(dev);
++
++	return pm_runtime_force_suspend(dev);
++}
++
 +static int panel_edp_sys_resume(struct device *dev)
 +{
 +	struct panel_edp *p = dev_get_drvdata(dev);
@@ -49,13 +107,8 @@ remains off.
 +	if (ret)
 +		return ret;
 +
-+	if (!pm_runtime_active(dev) && atomic_cmpxchg(&p->pre_powered, 0, 1) == 0) {
-+		ret = pm_runtime_get(dev);
-+		if (ret < 0 && ret != -EINPROGRESS) {
-+			pm_runtime_put_noidle(dev);
-+			atomic_set(&p->pre_powered, 0);
-+		}
-+	}
++	if (!pm_runtime_active(dev) && atomic_cmpxchg(&p->pre_powered, 0, 1) == 0)
++		queue_work(system_dfl_wq, &p->pre_power_work);
 +
 +	return 0;
 +}
@@ -64,14 +117,16 @@ remains off.
 +{
 +	struct panel_edp *p = dev_get_drvdata(dev);
 +
++	flush_work(&p->pre_power_work);
 +	if (atomic_cmpxchg(&p->pre_powered, 1, 0) == 1)
 +		pm_runtime_put_autosuspend(dev);
 +}
 +
  static const struct dev_pm_ops panel_edp_pm_ops = {
  	SET_RUNTIME_PM_OPS(panel_edp_suspend, panel_edp_resume, NULL)
- 	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
+-	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
 -				pm_runtime_force_resume)
++	SET_SYSTEM_SLEEP_PM_OPS(panel_edp_sys_suspend,
 +				panel_edp_sys_resume)
 +	.complete = panel_edp_sys_complete,
  };
