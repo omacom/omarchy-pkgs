@@ -213,6 +213,28 @@ jobs:
           # build) is not built again. The simulate job still re-simulates every
           # reused package against the current live channel. workflow_dispatch
           # is an explicit request and always builds.
+          # Merge base and PR-head signing targets additively so a PR cannot
+          # drop or alter existing base entries, while a PR adding a new EFI or
+          # module target alongside its recipe gets strict_reuse and build-modules.
+          base_targets='{"efi":[],"modules":[]}'
+          if [[ "$GITHUB_EVENT_NAME" != pull_request || -f helpers/signing-targets.json ]]; then
+            jq -e '(.efi | type == "array" and length > 0) and (.modules | type == "array" and length > 0)' helpers/signing-targets.json >/dev/null
+            base_targets=$(cat helpers/signing-targets.json)
+          fi
+          head_targets="$base_targets"
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]] && git cat-file -e "$PR_HEAD_SHA:helpers/signing-targets.json" 2>/dev/null; then
+            head_targets=$(git show "$PR_HEAD_SHA:helpers/signing-targets.json")
+            jq -e '(.efi | type == "array" and length > 0) and (.modules | type == "array" and length > 0)' <<<"$head_targets" >/dev/null
+          fi
+          signing_targets=$(jq -nc --argjson base "$base_targets" --argjson head "$head_targets" '
+            def merge_by_key($b; $h):
+              $b + [$h[] | select(. as $x | ($b | any(.package == $x.package and .arch == $x.arch)) | not)];
+            {
+              efi: merge_by_key($base.efi; $head.efi),
+              modules: merge_by_key($base.modules; $head.modules)
+            }
+          ')
+          jq -e '(.efi | length > 0) and (.modules | length > 0)' <<<"$signing_targets" >/dev/null
           reused_json='{}'
           declare -A label_by_key=()
           declare -A reused_run_by_key=()
@@ -231,7 +253,7 @@ jobs:
               label="$package-$arch-$(git rev-parse "$head:pkgbuilds/$package")"
               label_by_key["$package:$arch"]="$label"
               strict_reuse=0
-              if [[ ( "$package" == "linux-omarchy" && "$arch" == "x86_64" ) || ( "$package" == "linux-omarchy-efi-signed" && "$arch" == "aarch64" ) || "$package" == "systemd-boot-omarchy-signed" || "$package" == "fwupd-efi-omarchy-signed" || ( "$package" == "linux-omarchy-modules" && "$arch" == "x86_64" ) || ( "$package" == "linux-omarchy-aarch64-modules" && "$arch" == "aarch64" ) || ( "$package" == "linux-omarchy-eevdf-modules" && "$arch" == "x86_64" ) || ( "$package" == "linux-omarchy-muqss-modules" && "$arch" == "x86_64" ) ]] \
+              if jq -e --arg p "$package" --arg a "$arch" '(.efi + .modules) | any(.package == $p and .arch == $a)' <<<"$signing_targets" >/dev/null \
                 || jq -e '.rebuild_in_pr == true' "pkgbuilds/$package/.omarchy/package.json" >/dev/null 2>&1 \
                 || [[ "$strict_in_pr" == *" $package "* ]]; then
                 strict_reuse=1
@@ -270,12 +292,8 @@ jobs:
             # build-pr.yml run_id so the signer can verify headers against the
             # same run's kernel index. If either side is being built now (or
             # reused from a different run), build both in this run.
-            for pair in \
-              "linux-omarchy:linux-omarchy-modules:x86_64" \
-              "linux-omarchy-aarch64:linux-omarchy-aarch64-modules:aarch64" \
-              "linux-omarchy-eevdf:linux-omarchy-eevdf-modules:x86_64" \
-              "linux-omarchy-muqss:linux-omarchy-muqss-modules:x86_64"; do
-              IFS=: read -r kpkg mpkg parch <<<"$pair"
+            module_pairs=$(jq -r '.modules[] | "\(.kernel_dir):\(.package):\(.arch)"' <<<"$signing_targets")
+            while IFS=: read -r kpkg mpkg parch; do
               has_k=$(jq -r --arg p "$kpkg" --arg a "$parch" 'any(.include[]; .package == $p and .arch == $a)' <<<"$matrix")
               has_m=$(jq -r --arg p "$mpkg" --arg a "$parch" 'any(.include[]; .package == $p and .arch == $a)' <<<"$matrix")
               if [[ "$has_k" == "true" && "$has_m" != "true" ]]; then
@@ -289,7 +307,7 @@ jobs:
                   reused_json=$(jq -cn --argjson m "$reused_json" --arg k "$kpkg:$parch" --arg mk "$mpkg:$parch" '$m | del(.[$k], .[$mk])')
                 fi
               fi
-            done
+            done <<<"$module_pairs"
           fi
           grouped=$(python3 helpers/pr-build-groups.py plan --pkgbuilds pkgbuilds --matrix-json "$matrix" --reused-json "$reused_json")
           sim_matrix=$(jq -c '.sim_matrix' <<<"$grouped")
@@ -308,8 +326,8 @@ jobs:
           while read -r e; do
             [[ -n "$e" ]] || continue
             ep=$(jq -r .package <<<"$e"); ea=$(jq -r .arch <<<"$e")
-            if [[ ("$ep" == "linux-omarchy-modules" && "$ea" == "x86_64") || ("$ep" == "linux-omarchy-aarch64-modules" && "$ea" == "aarch64") || ("$ep" == "linux-omarchy-eevdf-modules" && "$ea" == "x86_64") || ("$ep" == "linux-omarchy-muqss-modules" && "$ea" == "x86_64") ]]; then
-              kpkg="${ep%-modules}"
+            kpkg=$(jq -r --arg p "$ep" --arg a "$ea" 'first(.modules[] | select(.package == $p and .arch == $a) | .kernel_dir) // empty' <<<"$signing_targets")
+            if [[ -n "$kpkg" ]]; then
               k_in_run=$(jq -r --arg p "$kpkg" --arg a "$ea" 'any(.[]; .arch == $a and (((.packages // .package) | split(" ") | index($p)) != null))' <<<"$build_entries_json")
               module_kept+=("$(jq -c --arg k "$kpkg" --arg kr "$k_in_run" '. + {kernel_dir: $k, kernel_in_run: ($kr == "true")}' <<<"$e")")
             else
@@ -356,6 +374,9 @@ jobs:
     name: build (${{ matrix.package }}, ${{ matrix.arch }}, ${{ matrix.channels }}, ${{ matrix.publish_arches }})
     runs-on: ${{ matrix.runner && fromJSON(matrix.runner) || (matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || fromJSON('["self-hosted","omarchy-builder"]')) }}
     timeout-minutes: 180
+    permissions:
+      contents: read
+      actions: read
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.changes.outputs.matrix) }}
@@ -394,6 +415,65 @@ jobs:
       # step failed on the empty output and the required result went red.
       # The changes job drops these before a builder starts; this catches a
       # plan it could not make.
+      # Kernel ccache: PR builds only read from master's trusted cache (mounted
+      # read-only with CCACHE_READONLY=1) so earlier PR commits or other PRs can
+      # never influence signed artifacts. Prefers a Namespace cache volume
+      # ($NSC_CACHE_PATH) when present, falling back to actions/cache/restore.
+      # linux-aurora invokes clang by absolute path via LLVM= and is excluded.
+      - name: Select kernel ccache backend
+        id: ccache
+        if: >-
+          (github.event_name != 'pull_request' || github.event.pull_request.base.ref == 'master') &&
+          startsWith(matrix.package, 'linux-') &&
+          !startsWith(matrix.package, 'linux-firmware-') &&
+          !endsWith(matrix.package, '-shim') &&
+          !endsWith(matrix.package, '-modules') &&
+          matrix.package != 'linux-omarchy-dtbs' &&
+          matrix.package != 'linux-omarchy-efi-signed' &&
+          matrix.package != 'linux-omarchy-bore' &&
+          matrix.package != 'linux-aurora'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE: ${{ matrix.package }}
+          MATRIX_PACKAGES: ${{ matrix.packages || '' }}
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          read -ra pkgs <<<"${MATRIX_PACKAGES:-$PACKAGE}"
+          if [[ -n "${NSC_CACHE_PATH:-}" && -d "$NSC_CACHE_PATH/ccache/master/$TARGET_ARCH/${pkgs[0]}" ]]; then
+            echo "use_actions_cache=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Resolve the newest exact cache key from refs/heads/master (using --
+          # as delimiter so linux-omarchy never matches linux-omarchy-eevdf) and
+          # verify the PR ref has no cache shadowing that key.
+          master_key=$(curl -fsS --connect-timeout 10 --max-time 30 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/caches?ref=refs/heads/master&key=ccache-master-$TARGET_ARCH--${pkgs[0]}--&sort=created_at&direction=desc&per_page=1" \
+            | jq -r '.actions_caches[0].key // empty') || master_key=""
+          if [[ -n "$master_key" ]]; then
+            pr_shadow=""
+            if [[ "$GITHUB_REF" != "refs/heads/master" ]]; then
+              pr_shadow=$(curl -fsS --connect-timeout 10 --max-time 30 \
+                -H "Authorization: Bearer $GH_TOKEN" \
+                -H "Accept: application/vnd.github+json" \
+                "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/caches?ref=$GITHUB_REF&key=$master_key&per_page=1" \
+                | jq -r '.actions_caches[0].key // empty') || pr_shadow="error"
+            fi
+            if [[ -z "$pr_shadow" ]]; then
+              echo "use_actions_cache=true" >> "$GITHUB_OUTPUT"
+              echo "cache_key=$master_key" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo "use_actions_cache=false" >> "$GITHUB_OUTPUT"
+      - name: Restore kernel ccache
+        if: steps.ccache.outputs.use_actions_cache == 'true'
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ${{ steps.ccache.outputs.cache_key }}
       - name: Build ${{ matrix.package }} (${{ matrix.arch }}, ships to ${{ matrix.channels }})
         id: build
         env:
@@ -439,6 +519,15 @@ jobs:
             echo "==> Builder image: pulled $published"
           else
             echo "==> Builder image: none published for this key, building it"
+          fi
+          if [[ "$PACKAGE" == linux-* && "$PACKAGE" != linux-firmware-* && "$PACKAGE" != *-shim && "$PACKAGE" != *-modules && "$PACKAGE" != linux-omarchy-dtbs && "$PACKAGE" != linux-omarchy-efi-signed && "$PACKAGE" != linux-omarchy-bore && "$PACKAGE" != linux-aurora ]]; then
+            if [[ -n "${NSC_CACHE_PATH:-}" && -d "$NSC_CACHE_PATH/ccache/master/$TARGET_ARCH/${pkgs[0]}" ]]; then
+              export OMARCHY_CCACHE_DIR="$NSC_CACHE_PATH/ccache/master/$TARGET_ARCH/${pkgs[0]}"
+              export OMARCHY_CCACHE_READONLY=true
+            elif [[ -d "$RUNNER_TEMP/ccache" ]]; then
+              export OMARCHY_CCACHE_DIR="$RUNNER_TEMP/ccache"
+              export OMARCHY_CCACHE_READONLY=true
+            fi
           fi
           bin/build --mirror edge --arch "$TARGET_ARCH" --package "${pkgs[@]}"
           echo "built=true" >> "$GITHUB_OUTPUT"
@@ -620,6 +709,23 @@ jobs:
           set -euo pipefail
           git fetch --no-tags --depth=1 origin "$PR_HEAD_SHA"
           git checkout "$PR_HEAD_SHA" -- pkgbuilds/
+          if git cat-file -e "$PR_HEAD_SHA:helpers/signing-targets.json" 2>/dev/null; then
+            base_targets='{"efi":[],"aarch64_efi_chain":[],"modules":[]}'
+            if [[ -f helpers/signing-targets.json ]]; then
+              base_targets=$(cat helpers/signing-targets.json)
+            fi
+            head_targets=$(git show "$PR_HEAD_SHA:helpers/signing-targets.json")
+            jq -n --argjson base "$base_targets" --argjson head "$head_targets" '
+              def merge_by_key($b; $h):
+                $b + [$h[] | select(. as $x | ($b | any(.package == $x.package and .arch == $x.arch)) | not)];
+              {
+                efi: merge_by_key($base.efi; $head.efi),
+                aarch64_efi_chain: ($base.aarch64_efi_chain + [$head.aarch64_efi_chain[] | select(. as $x | ($base.aarch64_efi_chain | index($x)) == null)]),
+                modules: merge_by_key($base.modules; $head.modules)
+              }
+            ' > helpers/signing-targets.json.tmp
+            mv helpers/signing-targets.json.tmp helpers/signing-targets.json
+          fi
       - name: Stage kernel headers for ${{ matrix.package }} (${{ matrix.arch }})
         id: headers
         env:
