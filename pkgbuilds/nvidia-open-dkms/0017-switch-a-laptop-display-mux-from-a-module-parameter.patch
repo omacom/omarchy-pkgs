@@ -1,0 +1,573 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: lorenzo <lorenzo@ulter.io>
+Date: Fri, 25 Dec 2026 12:38:06 -0600
+Subject: [PATCH] nvkms: switch a laptop's display mux from a module parameter
+
+The Razer Blade 18 (RZ09-0509) has a display mux between its Intel and
+NVIDIA GPUs ("Dynamic Display Switch" in the firmware setup), and after
+boot its 3840x2400 200 Hz panel is wired to Intel. nvkms cannot take the
+panel over under a Wayland compositor:
+
+- MuxInit() gives RM one hard-coded pair of ACPI id and display id
+  (0x8001a420, 0x1000). The Blade's panel is LCD0 at 0x8000a450, on
+  display id 0x200, and ACPI returns no EDID for it, so the mux is never
+  initialized and the panel never counts as mux-capable.
+- NVKMS_IOCTL_SWITCH_MUX is for the client that owns modesetting. Under
+  Wayland that is nvidia-drm, which never switches the mux, so nothing
+  can.
+- nvRmMuxPre() never skips the self-refresh entry, and RM refuses the
+  pre-switch stage of this panel with NV_ERR_NOT_SUPPORTED (0x56).
+- After a resume from suspend, RM sends no hotplug event when the mux
+  hands the panel over, and the panel is not detected.
+
+Add three nvidia-modeset parameters that name the panel for MuxInit():
+mux_acpi_id, mux_edid_manufacturer and mux_edid_product. Add a fourth,
+internal_panel_mux, that reads as the state of the mux and that root
+writes to: "integrated" and "discrete" run the three stages of the
+switch with self-refresh skipped, and "detect" detects the panel as a
+hotplug event would.
+
+Nothing changes while the parameters are unset: MuxInit() uses its
+table, and the ioctl passes RM the flags it always did.
+---
+ .../nvidia-modeset/nvidia-modeset-linux.c     | 138 ++++++++++++++++++
+ .../nvidia-modeset-os-interface.h             |   3 +
+ kernel-open/nvidia-modeset/nvkms.h            |  10 ++
+ src/nvidia-modeset/exports_link_command.txt   |   2 +-
+ src/nvidia-modeset/include/nvkms-rm.h         |  10 +-
+ .../include/nvidia-modeset-os-interface.h     |   3 +
+ .../os-interface/include/nvkms.h              |  10 ++
+ src/nvidia-modeset/src/nvkms-rm.c             |  73 ++++++++-
+ src/nvidia-modeset/src/nvkms.c                |  88 ++++++++++-
+ 9 files changed, 325 insertions(+), 12 deletions(-)
+
+diff --git a/kernel-open/nvidia-modeset/nvidia-modeset-linux.c b/kernel-open/nvidia-modeset/nvidia-modeset-linux.c
+index 69f853f..16a84fe 100644
+--- a/kernel-open/nvidia-modeset/nvidia-modeset-linux.c
++++ b/kernel-open/nvidia-modeset/nvidia-modeset-linux.c
+@@ -132,6 +132,22 @@ MODULE_PARM_DESC(enhanced_pcon_support,
+ static bool enhanced_pcon_support = false;
+ module_param_named(enhanced_pcon_support, enhanced_pcon_support, bool, 0444);
+ 
++/* For a laptop whose display mux NVKMS has no table entry for. */
++MODULE_PARM_DESC(mux_acpi_id,
++                 "ACPI address of the internal panel below the GPU, on a laptop with a display mux NVKMS does not know (0 = built-in table)");
++static unsigned int mux_acpi_id = 0;
++module_param_named(mux_acpi_id, mux_acpi_id, uint, 0444);
++
++MODULE_PARM_DESC(mux_edid_manufacturer,
++                 "EDID manufacturer id of the internal panel, where ACPI has no EDID for the display mux to read");
++static unsigned int mux_edid_manufacturer = 0;
++module_param_named(mux_edid_manufacturer, mux_edid_manufacturer, uint, 0444);
++
++MODULE_PARM_DESC(mux_edid_product,
++                 "EDID product id of the internal panel, where ACPI has no EDID for the display mux to read");
++static unsigned int mux_edid_product = 0;
++module_param_named(mux_edid_product, mux_edid_product, uint, 0444);
++
+ /* Fail allocating the RM core channel for NVKMS using the i-th method (see
+  * FailAllocCoreChannelMethod). Failures not using the i-th method are ignored. */
+ MODULE_PARM_DESC(fail_alloc_core_channel, "Control testing for hardware core channel allocation failure");
+@@ -228,6 +244,21 @@ NvBool nvkms_conceal_vrr_caps(void)
+     return conceal_vrr_caps;
+ }
+ 
++NvU32 nvkms_mux_acpi_id(void)
++{
++    return mux_acpi_id;
++}
++
++NvU32 nvkms_mux_edid_manufacturer(void)
++{
++    return mux_edid_manufacturer;
++}
++
++NvU32 nvkms_mux_edid_product(void)
++{
++    return mux_edid_product;
++}
++
+ NvBool nvkms_enhanced_pcon_support(void)
+ {
+     return enhanced_pcon_support;
+@@ -2161,6 +2192,111 @@ void* nvkms_get_per_open_data(int fd)
+     return data;
+ }
+ 
++/*************************************************************************
++ * The internal_panel_mux parameter: which GPU the internal panel of a
++ * laptop with a display mux is wired to. It reads as integrated, discrete
++ * or unknown, and as none where NVKMS has no mux to switch.
++ *
++ * Root can write to it, once the module is loaded:
++ *   integrated [brightness]  wire the panel to the integrated GPU
++ *   discrete [brightness]    wire the panel to this GPU
++ *   detect                   detect the panel on this GPU (after a resume
++ *                            from suspend, RM sends no hotplug event when
++ *                            the mux hands the panel over)
++ *
++ * brightness is the backlight level to carry across the switch, 0 to 100,
++ * and 100 when left out.
++ *************************************************************************/
++
++static NvBool nvkms_internal_panel_mux_ready;
++
++static int nvkms_internal_panel_mux_set(const char *val,
++                                        const struct kernel_param *kp)
++{
++    enum NvKmsInternalPanelMuxAction action;
++    unsigned int brightness = 100;
++    char buf[32];
++    char *word, *arg;
++    NvBool ok;
++
++    /* On the kernel or modprobe command line: there is no device yet. */
++    if (!nvkms_internal_panel_mux_ready) {
++        printk(KERN_NOTICE NVKMS_LOG_PREFIX
++               "internal_panel_mux is ignored until the module is loaded\n");
++        return 0;
++    }
++
++    if (strlen(val) >= sizeof(buf)) {
++        return -EINVAL;
++    }
++    strcpy(buf, val);
++
++    word = strim(buf);
++    arg = strchr(word, ' ');
++    if (arg != NULL) {
++        *arg = '\0';
++        arg = skip_spaces(arg + 1);
++    }
++
++    if (strcmp(word, "integrated") == 0) {
++        action = NVKMS_INTERNAL_PANEL_MUX_INTEGRATED;
++    } else if (strcmp(word, "discrete") == 0) {
++        action = NVKMS_INTERNAL_PANEL_MUX_DISCRETE;
++    } else if (strcmp(word, "detect") == 0 && arg == NULL) {
++        action = NVKMS_INTERNAL_PANEL_MUX_DETECT;
++    } else {
++        return -EINVAL;
++    }
++
++    if (arg != NULL &&
++        (kstrtouint(arg, 10, &brightness) != 0 || brightness > 100)) {
++        return -EINVAL;
++    }
++
++    /* Not while the system suspends or resumes. */
++    if (nvkms_read_trylock_pm_lock()) {
++        return -EBUSY;
++    }
++
++    down(&nvkms_lock);
++    ok = nvkms_internal_panel_mux_ready &&
++         nvKmsInternalPanelMux(action, brightness);
++    up(&nvkms_lock);
++    nvkms_read_unlock_pm_lock();
++
++    return ok ? 0 : -EIO;
++}
++
++static int nvkms_internal_panel_mux_get(char *buffer,
++                                        const struct kernel_param *kp)
++{
++    const char *state = "none";
++
++    if (nvkms_internal_panel_mux_ready) {
++        if (nvkms_read_trylock_pm_lock()) {
++            return -EBUSY;
++        }
++
++        down(&nvkms_lock);
++        if (nvkms_internal_panel_mux_ready) {
++            state = nvKmsInternalPanelMuxState();
++        }
++        up(&nvkms_lock);
++        nvkms_read_unlock_pm_lock();
++    }
++
++    return scnprintf(buffer, PAGE_SIZE, "%s\n", state);
++}
++
++static const struct kernel_param_ops nvkms_internal_panel_mux_ops = {
++    .set = nvkms_internal_panel_mux_set,
++    .get = nvkms_internal_panel_mux_get,
++};
++
++MODULE_PARM_DESC(internal_panel_mux,
++                 "The GPU a laptop's internal panel is wired to through its display mux (integrated or discrete)");
++module_param_cb(internal_panel_mux, &nvkms_internal_panel_mux_ops, NULL, 0644);
++
+ static int __init nvkms_init(void)
+ {
+     int ret;
+@@ -2213,6 +2349,7 @@ static int __init nvkms_init(void)
+         goto fail_module_load;
+     }
+     nvkms_read_config_file_locked();
++    nvkms_internal_panel_mux_ready = NV_TRUE;
+     up(&nvkms_lock);
+ 
+     nvkms_proc_init();
+@@ -2243,6 +2380,7 @@ static void __exit nvkms_exit(void)
+     nvkms_proc_exit();
+ 
+     down(&nvkms_lock);
++    nvkms_internal_panel_mux_ready = NV_FALSE;
+     nvKmsModuleUnload();
+     up(&nvkms_lock);
+ 
+diff --git a/kernel-open/nvidia-modeset/nvidia-modeset-os-interface.h b/kernel-open/nvidia-modeset/nvidia-modeset-os-interface.h
+index 8097941..df20931 100644
+--- a/kernel-open/nvidia-modeset/nvidia-modeset-os-interface.h
++++ b/kernel-open/nvidia-modeset/nvidia-modeset-os-interface.h
+@@ -119,6 +119,9 @@ enum NvKmsFrlRateForce {
+ NvBool nvkms_test_fail_alloc_core_channel(enum NvKmsFailAllocCoreChannelMethod method);
+ enum NvKmsFrlRateForce nvkms_force_frl_rate(void);
+ NvBool nvkms_conceal_vrr_caps(void);
++NvU32 nvkms_mux_acpi_id(void);
++NvU32 nvkms_mux_edid_manufacturer(void);
++NvU32 nvkms_mux_edid_product(void);
+ NvBool nvkms_enhanced_pcon_support(void);
+ NvBool nvkms_output_rounding_fix(void);
+ NvBool nvkms_disable_hdmi_frl(void);
+diff --git a/kernel-open/nvidia-modeset/nvkms.h b/kernel-open/nvidia-modeset/nvkms.h
+index d350ef7..84da488 100644
+--- a/kernel-open/nvidia-modeset/nvkms.h
++++ b/kernel-open/nvidia-modeset/nvkms.h
+@@ -112,6 +112,16 @@ NvBool nvKmsSetBacklight(NvU32 display_id, void *drv_priv, NvU32 brightness);
+ 
+ NvBool nvKmsOpenDevHasSubOwnerPermissionOrBetter(const struct NvKmsPerOpenDev *pOpenDev);
+ 
++enum NvKmsInternalPanelMuxAction {
++    NVKMS_INTERNAL_PANEL_MUX_INTEGRATED,
++    NVKMS_INTERNAL_PANEL_MUX_DISCRETE,
++    NVKMS_INTERNAL_PANEL_MUX_DETECT,
++};
++
++const char *nvKmsInternalPanelMuxState(void);
++NvBool nvKmsInternalPanelMux(enum NvKmsInternalPanelMuxAction action,
++                             NvU32 iGpuBrightness);
++
+ NvU32 nvKmsKapiF16ToF32Internal(NvU16 a);
+ 
+ NvU16 nvKmsKapiF32ToF16Internal(NvU32 a);
+diff --git a/src/nvidia-modeset/exports_link_command.txt b/src/nvidia-modeset/exports_link_command.txt
+index 7606407..d906af3 100644
+--- a/src/nvidia-modeset/exports_link_command.txt
++++ b/src/nvidia-modeset/exports_link_command.txt
+@@ -1 +1 @@
+- --undefined=nvKmsIoctl --undefined=nvKmsClose --undefined=nvKmsOpen --undefined=nvKmsModuleLoad --undefined=nvKmsModuleUnload --undefined=nvKmsSuspend --undefined=nvKmsResume --undefined=nvKmsGetProcFiles --undefined=nvKmsReadConf --undefined=nvKmsKapiHandleEventQueueChange --undefined=nvKmsKapiGetFunctionsTableInternal --undefined=nvKmsKapiProbe --undefined=nvKmsKapiRemove --undefined=nvKmsKapiSuspendResume --undefined=nvKmsSetBacklight --undefined=nvKmsGetBacklight --undefined=nvKmsKapiF16ToF32Internal --undefined=nvKmsKapiF32ToF16Internal --undefined=nvKmsKapiF32MulInternal --undefined=nvKmsKapiF32DivInternal --undefined=nvKmsKapiF32AddInternal --undefined=nvKmsKapiF32ToUI32RMinMagInternal --undefined=nvKmsKapiUI32ToF32Internal
++ --undefined=nvKmsIoctl --undefined=nvKmsClose --undefined=nvKmsOpen --undefined=nvKmsModuleLoad --undefined=nvKmsModuleUnload --undefined=nvKmsSuspend --undefined=nvKmsResume --undefined=nvKmsGetProcFiles --undefined=nvKmsReadConf --undefined=nvKmsKapiHandleEventQueueChange --undefined=nvKmsKapiGetFunctionsTableInternal --undefined=nvKmsKapiProbe --undefined=nvKmsKapiRemove --undefined=nvKmsKapiSuspendResume --undefined=nvKmsSetBacklight --undefined=nvKmsGetBacklight --undefined=nvKmsKapiF16ToF32Internal --undefined=nvKmsKapiF32ToF16Internal --undefined=nvKmsKapiF32MulInternal --undefined=nvKmsKapiF32DivInternal --undefined=nvKmsKapiF32AddInternal --undefined=nvKmsKapiF32ToUI32RMinMagInternal --undefined=nvKmsKapiUI32ToF32Internal --undefined=nvKmsInternalPanelMux --undefined=nvKmsInternalPanelMuxState
+diff --git a/src/nvidia-modeset/include/nvkms-rm.h b/src/nvidia-modeset/include/nvkms-rm.h
+index 0385bf3..827f94d 100644
+--- a/src/nvidia-modeset/include/nvkms-rm.h
++++ b/src/nvidia-modeset/include/nvkms-rm.h
+@@ -138,10 +138,14 @@ NvBool nvRmRegisterRgInterruptCallback(NVDispEvoPtr pDispEvo);
+ void nvRmUnregisterRgInterruptCallback(NVDispEvoPtr pDispEvo);
+ 
+ void nvRmMuxInit(NVDevEvoPtr pDevEvo);
+-NvBool nvRmMuxPre(const NVDpyEvoRec *pDpyEvo, NvMuxState state);
+-NvBool nvRmMuxSwitch(const NVDpyEvoRec *pDpyEvo, NvMuxState state);
+-NvBool nvRmMuxPost(const NVDpyEvoRec *pDpyEvo, NvMuxState state);
++NvBool nvRmMuxPre(const NVDpyEvoRec *pDpyEvo, NvMuxState state,
++                  NvBool skipSelfRefresh, NvU32 iGpuBrightness);
++NvBool nvRmMuxSwitch(const NVDpyEvoRec *pDpyEvo, NvMuxState state,
++                     NvBool skipSelfRefresh);
++NvBool nvRmMuxPost(const NVDpyEvoRec *pDpyEvo, NvMuxState state,
++                   NvBool skipSelfRefresh);
+ NvMuxState nvRmMuxState(const NVDpyEvoRec *pDpyEvo);
++void nvRmMuxDetect(NVDpyEvoPtr pDpyEvo);
+ 
+ void nvRmRegisterBacklight(NVDispEvoRec *pDispEvo);
+ void nvRmUnregisterBacklight(NVDispEvoRec *pDispEvo);
+diff --git a/src/nvidia-modeset/os-interface/include/nvidia-modeset-os-interface.h b/src/nvidia-modeset/os-interface/include/nvidia-modeset-os-interface.h
+index 8097941..df20931 100644
+--- a/src/nvidia-modeset/os-interface/include/nvidia-modeset-os-interface.h
++++ b/src/nvidia-modeset/os-interface/include/nvidia-modeset-os-interface.h
+@@ -119,6 +119,9 @@ enum NvKmsFrlRateForce {
+ NvBool nvkms_test_fail_alloc_core_channel(enum NvKmsFailAllocCoreChannelMethod method);
+ enum NvKmsFrlRateForce nvkms_force_frl_rate(void);
+ NvBool nvkms_conceal_vrr_caps(void);
++NvU32 nvkms_mux_acpi_id(void);
++NvU32 nvkms_mux_edid_manufacturer(void);
++NvU32 nvkms_mux_edid_product(void);
+ NvBool nvkms_enhanced_pcon_support(void);
+ NvBool nvkms_output_rounding_fix(void);
+ NvBool nvkms_disable_hdmi_frl(void);
+diff --git a/src/nvidia-modeset/os-interface/include/nvkms.h b/src/nvidia-modeset/os-interface/include/nvkms.h
+index d350ef7..84da488 100644
+--- a/src/nvidia-modeset/os-interface/include/nvkms.h
++++ b/src/nvidia-modeset/os-interface/include/nvkms.h
+@@ -112,6 +112,16 @@ NvBool nvKmsSetBacklight(NvU32 display_id, void *drv_priv, NvU32 brightness);
+ 
+ NvBool nvKmsOpenDevHasSubOwnerPermissionOrBetter(const struct NvKmsPerOpenDev *pOpenDev);
+ 
++enum NvKmsInternalPanelMuxAction {
++    NVKMS_INTERNAL_PANEL_MUX_INTEGRATED,
++    NVKMS_INTERNAL_PANEL_MUX_DISCRETE,
++    NVKMS_INTERNAL_PANEL_MUX_DETECT,
++};
++
++const char *nvKmsInternalPanelMuxState(void);
++NvBool nvKmsInternalPanelMux(enum NvKmsInternalPanelMuxAction action,
++                             NvU32 iGpuBrightness);
++
+ NvU32 nvKmsKapiF16ToF32Internal(NvU16 a);
+ 
+ NvU16 nvKmsKapiF32ToF16Internal(NvU32 a);
+diff --git a/src/nvidia-modeset/src/nvkms-rm.c b/src/nvidia-modeset/src/nvkms-rm.c
+index 9c67bff..6a2c312 100644
+--- a/src/nvidia-modeset/src/nvkms-rm.c
++++ b/src/nvidia-modeset/src/nvkms-rm.c
+@@ -5616,6 +5616,13 @@ static void MuxInit(const NVDpyEvoRec *pDpyEvo)
+         NVParsedEdidEvoRec *pParsedEdid = NULL;
+         NVEvoInfoStringRec infoString;
+ 
++        /* A laptop the table does not know says where its panel is with
++         * nvidia-modeset's mux_acpi_id parameter. */
++        if (nvkms_mux_acpi_id() != 0) {
++            acpiMap.mapTable[0].acpiId = nvkms_mux_acpi_id();
++            acpiMap.mapTable[0].displayId = nvDpyEvoGetConnectorId(pDpyEvo);
++        }
++
+         ret = nvRmApiControl(nvEvoGlobal.clientHandle,
+                              pDevEvo->displayCommonHandle,
+                              NV0073_CTRL_CMD_SPECIFIC_SET_ACPI_ID_MAPPING,
+@@ -5648,6 +5655,16 @@ edid_done:
+         nvFree(edid.buffer);
+         nvFree(pParsedEdid);
+ 
++        /* Where ACPI hands out no EDID for the panel, its ids come from
++         * nvidia-modeset's mux_edid_manufacturer and mux_edid_product
++         * parameters. */
++        if ((!params.manfId || !params.productId) &&
++            nvkms_mux_edid_manufacturer() != 0 &&
++            nvkms_mux_edid_product() != 0) {
++            params.manfId = nvkms_mux_edid_manufacturer();
++            params.productId = nvkms_mux_edid_product();
++        }
++
+         /* Internal mux initialization will fail without manfId/productId */
+         if (!params.manfId || !params.productId) {
+             return;
+@@ -5701,10 +5718,13 @@ void nvRmMuxInit(NVDevEvoPtr pDevEvo)
+  *
+  * \param[in] pDpyEvo             The Dpy of the target mux
+  * \param[in] state               The target mux state
++ * \param[in] skipSelfRefresh     Leave the panel out of self-refresh
++ * \param[in] iGpuBrightness      The brightness (0 to 100) to start from
+  *
+  * \return TRUE on success; FALSE on failure
+  */
+-NvBool nvRmMuxPre(const NVDpyEvoRec *pDpyEvo, NvMuxState state)
++NvBool nvRmMuxPre(const NVDpyEvoRec *pDpyEvo, NvMuxState state,
++                  NvBool skipSelfRefresh, NvU32 iGpuBrightness)
+ {
+     NV0073_CTRL_CMD_DFP_RUN_PRE_DISP_MUX_OPERATIONS_PARAMS params = { 0 };
+     NVDispEvoPtr pDispEvo;
+@@ -5729,6 +5749,13 @@ NvBool nvRmMuxPre(const NVDpyEvoRec *pDpyEvo, NvMuxState state)
+         return FALSE;
+     }
+ 
++    if (skipSelfRefresh) {
++        params.flags |= DRF_DEF(0073_CTRL_DFP, _DISP_MUX_FLAGS,
++                                _SR_ENTER_SKIP, _YES);
++    }
++
++    params.iGpuBrightness = iGpuBrightness;
++
+     ret = nvRmApiControl(nvEvoGlobal.clientHandle,
+                          pDevEvo->displayCommonHandle,
+                          NV0073_CTRL_CMD_DFP_RUN_PRE_DISP_MUX_OPERATIONS,
+@@ -5742,12 +5769,14 @@ NvBool nvRmMuxPre(const NVDpyEvoRec *pDpyEvo, NvMuxState state)
+ /*!
+  * Perform mux switch operation
+  *
+- * \param[in] pDpyEvo    The Dpy of the target mux
+- * \param[in] state      The target mux state
++ * \param[in] pDpyEvo            The Dpy of the target mux
++ * \param[in] state              The target mux state
++ * \param[in] skipSelfRefresh    Leave the panel out of self-refresh
+  *
+  * \return TRUE on success; FALSE on failure
+  */
+-NvBool nvRmMuxSwitch(const NVDpyEvoRec *pDpyEvo, NvMuxState state)
++NvBool nvRmMuxSwitch(const NVDpyEvoRec *pDpyEvo, NvMuxState state,
++                     NvBool skipSelfRefresh)
+ {
+     NV0073_CTRL_CMD_DFP_SWITCH_DISP_MUX_PARAMS params = { 0 };
+     NVDispEvoPtr pDispEvo;
+@@ -5771,6 +5800,11 @@ NvBool nvRmMuxSwitch(const NVDpyEvoRec *pDpyEvo, NvMuxState state)
+         return FALSE;
+     }
+ 
++    if (skipSelfRefresh) {
++        params.flags |= DRF_DEF(0073_CTRL_DFP, _DISP_MUX_SWITCH,
++                                _SKIP_SIDEBAND_ACCESS, _YES);
++    }
++
+     ret = nvRmApiControl(nvEvoGlobal.clientHandle,
+                          pDevEvo->displayCommonHandle,
+                          NV0073_CTRL_CMD_DFP_SWITCH_DISP_MUX,
+@@ -5799,10 +5833,12 @@ NvBool nvRmMuxSwitch(const NVDpyEvoRec *pDpyEvo, NvMuxState state)
+  *
+  * \param[in] pDpyEvo                The Dpy of the target mux
+  * \param[in] state                  The target mux state
++ * \param[in] skipSelfRefresh        Leave the panel out of self-refresh
+  *
+  * \return TRUE on success; FALSE on failure
+  */
+-NvBool nvRmMuxPost(const NVDpyEvoRec *pDpyEvo, NvMuxState state)
++NvBool nvRmMuxPost(const NVDpyEvoRec *pDpyEvo, NvMuxState state,
++                   NvBool skipSelfRefresh)
+ {
+     NV0073_CTRL_CMD_DFP_RUN_POST_DISP_MUX_OPERATIONS_PARAMS params = { 0 };
+     NVDispEvoPtr pDispEvo;
+@@ -5827,6 +5863,11 @@ NvBool nvRmMuxPost(const NVDpyEvoRec *pDpyEvo, NvMuxState state)
+         return FALSE;
+     }
+ 
++    if (skipSelfRefresh) {
++        params.flags |= DRF_DEF(0073_CTRL_DFP, _DISP_MUX_FLAGS,
++                                _SR_EXIT_SKIP, _YES);
++    }
++
+     ret = nvRmApiControl(nvEvoGlobal.clientHandle,
+                          pDevEvo->displayCommonHandle,
+                          NV0073_CTRL_CMD_DFP_RUN_POST_DISP_MUX_OPERATIONS,
+@@ -5877,6 +5918,28 @@ NvMuxState nvRmMuxState(const NVDpyEvoRec *pDpyEvo)
+     return MUX_STATE_UNKNOWN;
+ }
+ 
++/*!
++ * Detect a display the mux has handed to this GPU, as
++ * nvHandleHotplugEventDeferredWork() does for one that was plugged in.
++ *
++ * After a resume from suspend, RM sends no hotplug event when the mux hands
++ * over the internal panel, and the panel is never detected.
++ *
++ * \param[in] pDpyEvo    The Dpy of the target mux
++ */
++void nvRmMuxDetect(NVDpyEvoPtr pDpyEvo)
++{
++    NVConnectorEvoPtr pConnectorEvo = pDpyEvo->pConnectorEvo;
++
++    if (!nvConnectorUsesDPLib(pConnectorEvo)) {
++        return;
++    }
++
++    nvRmGetConnectorORInfo(pConnectorEvo, TRUE);
++    nvDPNotifyLongPulse(pConnectorEvo, TRUE);
++    pDpyEvo->hotplugged = TRUE;
++}
++
+ void nvRmRegisterBacklight(NVDispEvoRec *pDispEvo)
+ {
+     NVDevEvoRec *pDevEvo = pDispEvo->pDevEvo;
+diff --git a/src/nvidia-modeset/src/nvkms.c b/src/nvidia-modeset/src/nvkms.c
+index b40637c..bdd0fc8 100644
+--- a/src/nvidia-modeset/src/nvkms.c
++++ b/src/nvidia-modeset/src/nvkms.c
+@@ -4176,11 +4176,11 @@ static NvBool SwitchMux(
+ 
+     switch (pParams->request.operation) {
+         case NVKMS_SWITCH_MUX_PRE:
+-            return nvRmMuxPre(pDpyEvo, r->state);
++            return nvRmMuxPre(pDpyEvo, r->state, FALSE, 0);
+         case NVKMS_SWITCH_MUX:
+-            return nvRmMuxSwitch(pDpyEvo, r->state);
++            return nvRmMuxSwitch(pDpyEvo, r->state, FALSE);
+         case NVKMS_SWITCH_MUX_POST:
+-            return nvRmMuxPost(pDpyEvo, r->state);
++            return nvRmMuxPost(pDpyEvo, r->state, FALSE);
+         default:
+             return FALSE;
+     }
+@@ -7043,3 +7043,85 @@ NvBool nvKmsOpenDevHasSubOwnerPermissionOrBetter(const struct NvKmsPerOpenDev *p
+            pOpenDev->pDevEvo->modesetOwner == pOpenDev ||
+            pOpenDev->pDevEvo->modesetSubOwner == pOpenDev;
+ }
++
++/*
++ * The laptop's internal panel, for nvidia-modeset's internal_panel_mux
++ * parameter.
++ */
++static NVDpyEvoPtr InternalPanel(void)
++{
++    NVDevEvoPtr pDevEvo;
++
++    FOR_ALL_EVO_DEVS(pDevEvo) {
++        NVDispEvoPtr pDispEvo;
++        NvU32 dispIndex;
++
++        FOR_ALL_EVO_DISPLAYS(pDispEvo, dispIndex, pDevEvo) {
++            NVDpyEvoPtr pDpyEvo;
++
++            FOR_ALL_EVO_DPYS(pDpyEvo, pDispEvo->validDisplays, pDispEvo) {
++                if (pDpyEvo->internal) {
++                    return pDpyEvo;
++                }
++            }
++        }
++    }
++
++    return NULL;
++}
++
++const char *nvKmsInternalPanelMuxState(void)
++{
++    const NVDpyEvoRec *pDpyEvo = InternalPanel();
++
++    if (pDpyEvo == NULL ||
++        !nvDpyIdIsInDpyIdList(pDpyEvo->id, pDpyEvo->pDispEvo->muxDisplays)) {
++        return "none";
++    }
++
++    switch (nvRmMuxState(pDpyEvo)) {
++        case MUX_STATE_INTEGRATED:
++            return "integrated";
++        case MUX_STATE_DISCRETE:
++            return "discrete";
++        default:
++            return "unknown";
++    }
++}
++
++/*
++ * NVKMS_IOCTL_SWITCH_MUX is for the client that owns modesetting, which under
++ * a Wayland compositor is nvidia-drm, and nvidia-drm never switches the mux.
++ * This does it from the kernel, the three stages in one go. It leaves the
++ * panel out of self-refresh: nothing on Linux puts the panel into
++ * self-refresh on the other GPU for the switch, and RM refuses the pre-switch
++ * stage of a self-refresh panel otherwise.
++ */
++NvBool nvKmsInternalPanelMux(enum NvKmsInternalPanelMuxAction action,
++                             NvU32 iGpuBrightness)
++{
++    NVDpyEvoPtr pDpyEvo = InternalPanel();
++    NvMuxState state;
++
++    if (pDpyEvo == NULL) {
++        return FALSE;
++    }
++
++    switch (action) {
++        case NVKMS_INTERNAL_PANEL_MUX_INTEGRATED:
++            state = MUX_STATE_INTEGRATED;
++            break;
++        case NVKMS_INTERNAL_PANEL_MUX_DISCRETE:
++            state = MUX_STATE_DISCRETE;
++            break;
++        case NVKMS_INTERNAL_PANEL_MUX_DETECT:
++            nvRmMuxDetect(pDpyEvo);
++            return TRUE;
++        default:
++            return FALSE;
++    }
++
++    return nvRmMuxPre(pDpyEvo, state, TRUE, iGpuBrightness) &&
++           nvRmMuxSwitch(pDpyEvo, state, TRUE) &&
++           nvRmMuxPost(pDpyEvo, state, TRUE);
++}
