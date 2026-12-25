@@ -129,6 +129,7 @@
 #include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <climits>
 #include <cmath>
 #include <cstdarg>
 #include <cstdint>
@@ -603,9 +604,12 @@ Config loadConfig()
 	c.camW = (unsigned)envLong("CAM_W", 2888);
 	c.camH = (unsigned)envLong("CAM_H", 1808);
 	c.fps = (unsigned)envLong("FPS", 30);
-	c.idleStop = (int)envLong("IDLE_STOP", 5);
-	if (c.idleStop < 0)
-		c.idleStop = 0; /* stop at once; a negative value must not wrap */
+	/*
+	 * Limit the long before the cast. A value outside the int range wraps
+	 * in the cast: a large negative number became INT_MAX seconds, and the
+	 * sensor then never stopped. A negative value means stop at once.
+	 */
+	c.idleStop = (int)std::clamp(envLong("IDLE_STOP", 5), 0L, (long)INT_MAX);
 	c.pollMs = (int)(envDouble("POLL", 1.0) * 1000);
 	c.blackMs = (int)envLong("BLACK_MS", 200);
 	c.frameTimeoutMs = (int)envLong("FRAME_TIMEOUT", 5) * 1000;
