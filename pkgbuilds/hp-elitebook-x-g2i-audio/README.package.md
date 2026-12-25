@@ -71,14 +71,21 @@ sits on a separate downstream stage.
 per-amp calibration blobs as `8E86-2-0x{9,A,C,D}.bin.zst`. A naming bug, not
 missing firmware — so the package symlinks rather than copies, leaving
 `linux-firmware` owning the real files. The install script writes each link it
-makes to `/var/lib/hp-elitebook-x-g2i-audio/firmware-links`. `post_remove`
+makes to `/var/lib/hp-elitebook-x-g2i-audio/created-links`. `post_remove`
 removes only the links in that list, and only while each is still a link to the
 `0x` name. A name that existed before the install is not replaced and not
-removed. Links from a release before 1.1.0-14 are in no list, and nothing tells
-them from a link that was there before the package. They stay when the package
-is removed. To remove them by hand:
+removed. Links from a release before 1.1.0-16 are in no list that this release
+reads, and nothing tells them from a link that was there before the package.
+They stay when the package is removed.
 
-    sudo rm /usr/lib/firmware/8E86-2-{9,A,C,D}.bin.zst
+There is no safe command that removes all four names. One of them can be a
+regular file, or a link that was there before the package. Look at each name
+first:
+
+    ls -l /usr/lib/firmware/8E86-2-{9,A,C,D}.bin.zst
+
+Remove a name only when it is a link to the `0x` name beside it and you know
+this package made it.
 
 ### 3. Boot-race protection, two layers
 
