@@ -1,0 +1,80 @@
+From 5fc3b1c003eff478d844b00a386138d1b5642683 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <dylan@dylanironside.io>
+Date: Fri, 25 Dec 2026 17:09:02 -0600
+Subject: [PATCH] monitor: only pick FP16 work buffers in auto for HDR, linear,
+ or ICC output
+
+render:use_fp16 = 2 (auto) turns FP16 on whenever the output isn't sRGB
+or 10-bit is enabled. On a 10-bit or wide-gamut SDR panel (such as Apple
+Silicon displays configured with cm = "edid" and 10-bit output) that
+allocates every persistent per-monitor work, blur, and mirror buffer as
+ABGR16161616F (8 bytes per pixel) for SDR content that blends in the
+output's own 10-bit format (4 bytes per pixel).
+
+In auto mode, use FP16 in CMonitor::useFP16() only when the output uses
+an HDR or extended-linear transfer function (PQ, HLG, or EXT_LINEAR),
+has an active ICC profile (where workBufferImageDescription() still
+routes through an internal work buffer before the 3D LUT), or has HDR
+metadata active. SDR output (10-bit or wide gamut included) falls back
+to the output's own DRM format via resources().
+
+Keep transient close-animation snapshots in snapshotFormat() on
+ABGR16161616F when 10-bit output is active and FP16 is not explicitly
+disabled (render:use_fp16 != 0), so 10-bit SDR fade-outs retain full
+10-bit color precision and smooth alpha without falling back to 8-bit
+ABGR8888 (or 2-bit-alpha ABGR2101010) and with zero steady-state VRAM
+cost. use_fp16 = 1 still forces FP16 and 0 still disables it.
+---
+ src/output/Monitor.cpp  | 17 +++++++----------
+ src/render/Renderer.cpp |  5 ++++-
+ 2 files changed, 11 insertions(+), 11 deletions(-)
+
+diff --git a/src/output/Monitor.cpp b/src/output/Monitor.cpp
+index ed4ad72..0692d92 100644
+--- a/src/output/Monitor.cpp
++++ b/src/output/Monitor.cpp
+@@ -2741,18 +2741,15 @@ bool CMonitor::needsUnmodifiedCopy() {
+ bool CMonitor::useFP16() {
+     static const auto PFP16 = CConfigValue<Hyprlang::INT>("render:use_fp16");
+ 
+-    auto              isSRGB = [this] {
+-        if (m_imageDescription->value().transferFunction != CM_TRANSFER_FUNCTION_SRGB && m_imageDescription->value().transferFunction != CM_TRANSFER_FUNCTION_GAMMA22)
+-            return false;
+-
+-        if (m_imageDescription->value().primariesNamed != CM_PRIMARIES_SRGB)
+-            return false;
+-
+-        return true;
++    auto              needsFP16 = [this] {
++        const auto& VALUE = m_imageDescription->value();
++        const auto  TF    = VALUE.transferFunction;
++        return TF == CM_TRANSFER_FUNCTION_ST2084_PQ || TF == CM_TRANSFER_FUNCTION_HLG || TF == CM_TRANSFER_FUNCTION_EXT_LINEAR || VALUE.icc.present || inHDR();
+     };
+ 
+-    // Auto: use FP16 if the monitor is not sRGB or is 10 bit
+-    return g_pHyprRenderer->fp16Supported() && (*PFP16 == 1 || (*PFP16 == 2 && (!isSRGB() || m_enabled10bit)));
++    // Auto: use FP16 only for HDR/linear output or ICC profiles. SDR output (10-bit or wide gamut included)
++    // blends in the output's own format (e.g. 2101010) at half the memory of FP16.
++    return g_pHyprRenderer->fp16Supported() && (*PFP16 == 1 || (*PFP16 == 2 && needsFP16()));
+ }
+ 
+ PImageDescription CMonitor::workBufferImageDescription() {
+diff --git a/src/render/Renderer.cpp b/src/render/Renderer.cpp
+index 7dcf0b2..3914230 100644
+--- a/src/render/Renderer.cpp
++++ b/src/render/Renderer.cpp
+@@ -3372,7 +3372,10 @@ void IHyprRenderer::addWindowToRenderUnfocused(PHLWINDOW window) {
+ }
+ 
+ static DRMFormat snapshotFormat(PHLMONITOR monitor) {
+-    return monitor->useFP16() ? DRM_FORMAT_ABGR16161616F : DRM_FORMAT_ABGR8888;
++    static const auto PFP16 = CConfigValue<Config::INTEGER>("render:use_fp16");
++    if (monitor->useFP16() || (*PFP16 != 0 && monitor->m_enabled10bit && g_pHyprRenderer->fp16Supported()))
++        return DRM_FORMAT_ABGR16161616F;
++    return DRM_FORMAT_ABGR8888;
+ }
+ 
+ SP<IFramebuffer> IHyprRenderer::makeSnapshotFB(PHLWINDOW pWindow) {
+-- 
+2.56.1
+
