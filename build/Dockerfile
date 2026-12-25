@@ -4,6 +4,11 @@
 # ==============================================================================
 
 # ------------------------------------------------------------------------------
+# Stage 0: Pinned Arch Linux bootstrap keyring (arch=any data files only)
+# ------------------------------------------------------------------------------
+FROM --platform=linux/amd64 ghcr.io/archlinux/archlinux:base@sha256:29e904a2b9491102cd46bc28b3b3093d2f41eb1a92b07722e11e0cc5ac8b6c73 AS arch-keyring
+
+# ------------------------------------------------------------------------------
 # Stage 1: Bootstrap - Create base Arch/ALARM system from scratch
 # ------------------------------------------------------------------------------
 FROM docker.io/alpine:3.21 AS bootstrapper
@@ -18,7 +23,6 @@ RUN apk add --no-cache \
     pacman-makepkg \
     curl \
     bash \
-    zstd \
     gnupg
 
 # Map Docker TARGETARCH (amd64/arm64) to Arch naming (x86_64/aarch64)
@@ -58,20 +62,23 @@ RUN if [ "${TARGETARCH}" = "amd64" ]; then \
     fi
 
 # Bootstrap keyrings (required before pacstrap can verify packages)
+COPY --from=arch-keyring /usr/share/pacman/keyrings/ /usr/share/pacman/keyrings-arch/
 RUN mkdir -p /usr/share/pacman/keyrings && \
     if [ "${TARGETARCH}" = "arm64" ]; then \
-        KEYRING_URL="https://raw.githubusercontent.com/archlinuxarm/PKGBUILDs/master/core/archlinuxarm-keyring/" && \
+        KEYRING_URL="https://raw.githubusercontent.com/archlinuxarm/PKGBUILDs/29432c01130efc4ad297dfe8f487d5b79cbaf8e9/core/archlinuxarm-keyring/" && \
         for file in archlinuxarm-revoked archlinuxarm-trusted archlinuxarm.gpg; do \
-            curl -fsSL "${KEYRING_URL}${file}" -o /usr/share/pacman/keyrings/${file} || exit 1; \
+            curl -fsSL "${KEYRING_URL}${file}" -o "/usr/share/pacman/keyrings/${file}" || exit 1; \
         done && \
-        BOOTSTRAP_EXTRA="archlinuxarm-keyring"; \
+        printf "%s\n" \
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  /usr/share/pacman/keyrings/archlinuxarm-revoked" \
+            "f2a7250f2a2b77542f82f4219b2bae7895f27b3dcfdf350b497e2be306af776d  /usr/share/pacman/keyrings/archlinuxarm-trusted" \
+            "6ce771e853f04a38a5b533cb33e61f877b9b06b58b6db051eb8a15d737a2332f  /usr/share/pacman/keyrings/archlinuxarm.gpg" \
+            | sha256sum -c - && \
+        true; \
     else \
-        mkdir /tmp/archlinux-keyring && \
-        curl -fsSL https://archlinux.org/packages/core/any/archlinux-keyring/download | \
-            unzstd | tar -C /tmp/archlinux-keyring -xv && \
-        mv /tmp/archlinux-keyring/usr/share/pacman/keyrings/* /usr/share/pacman/keyrings/ && \
-        BOOTSTRAP_EXTRA=""; \
+        cp /usr/share/pacman/keyrings-arch/* /usr/share/pacman/keyrings/; \
     fi && \
+    rm -rf /usr/share/pacman/keyrings-arch && \
     pacman-key --init && \
     pacman-key --populate
 
@@ -107,7 +114,7 @@ RUN ln -sf /usr/lib/os-release /etc/os-release && \
     pacman-key --init && \
     if pacman -Q archlinuxarm-keyring >/dev/null 2>&1; then \
         pacman-key --populate archlinux archlinuxarm && \
-        pacman-key --lsign-key 77193F152BDBE6A6; \
+        pacman-key --lsign-key 68B3537F39A313B3E574D06777193F152BDBE6A6; \
     else \
         pacman-key --populate archlinux; \
     fi

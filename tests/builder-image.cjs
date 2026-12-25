@@ -306,3 +306,25 @@ printf '["bin/build","%s","skip=%s"]\\n' "$*" "\${OMARCHY_SKIP_BUILDER_IMAGE:-0}
     assert.equal(skip.output, 'built=false');
   });
 }
+
+test('builder Dockerfile pins bootstrap keyrings and full key fingerprints', () => {
+  const dockerfile = readFileSync(join(root, 'build/Dockerfile'), 'utf8');
+  assert.match(
+    dockerfile,
+    /FROM\s+--platform=linux\/amd64\s+ghcr\.io\/archlinux\/archlinux:base@sha256:[a-f0-9]{64}\s+AS\s+arch-keyring/,
+  );
+  assert.doesNotMatch(dockerfile, /archlinux\.org\/packages\/core\/any\/archlinux-keyring\/download/);
+  assert.doesNotMatch(dockerfile, /archlinuxarm\/PKGBUILDs\/master\//);
+  assert.match(dockerfile, /archlinuxarm\/PKGBUILDs\/[a-f0-9]{40}\/core\/archlinuxarm-keyring\//);
+  assert.match(dockerfile, /sha256sum\s+-c\s+-/);
+  const lsignMatches = [...dockerfile.matchAll(/pacman-key\s+--lsign-key\s+([^\s;&|]+)/g)];
+  assert.ok(lsignMatches.length >= 2, `expected at least 2 --lsign-key calls, got ${lsignMatches.length}`);
+  for (const m of lsignMatches) {
+    const raw = m[1].replace(/^['"]|['"]$/g, '');
+    const varMatch = raw.match(/^\$\{([A-Z0-9_]+)\}$/);
+    const value = varMatch
+      ? (dockerfile.match(new RegExp(`^ARG\\s+${varMatch[1]}=([^\\s]+)`, 'm')) || [])[1]
+      : raw;
+    assert.match(value || '', /^[A-F0-9]{40}$/, `expected 40-hex fingerprint for --lsign-key ${m[1]}, got ${value}`);
+  }
+});
