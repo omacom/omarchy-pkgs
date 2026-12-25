@@ -1,0 +1,262 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 8558e2e..d0e7868 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -167,6 +167,14 @@ add_test(
+   COMMAND commitThread "commitThread")
+ add_dependencies(tests commitThread)
+ 
++add_executable(drmPlane "tests/DRMPlane.cpp")
++target_link_libraries(drmPlane PRIVATE PkgConfig::deps aquamarine)
++add_test(
++  NAME "drmPlane"
++  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}/tests
++  COMMAND drmPlane "drmPlane")
++add_dependencies(tests drmPlane)
++
+ # Installation
+ install(TARGETS aquamarine)
+ install(DIRECTORY "include/aquamarine" DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+diff --git a/include/aquamarine/backend/DRM.hpp b/include/aquamarine/backend/DRM.hpp
+index 9ecbd72..3566600 100644
+--- a/include/aquamarine/backend/DRM.hpp
++++ b/include/aquamarine/backend/DRM.hpp
+@@ -116,6 +116,7 @@ namespace Aquamarine {
+ 
+     struct SDRMPlane {
+         bool                                         init(drmModePlane* plane);
++        bool                                         supportsFormatModifier(uint32_t format, uint64_t modifier) const;
+ 
+         uint64_t                                     type          = 0;
+         uint32_t                                     id            = 0;
+diff --git a/src/backend/drm/DRM.cpp b/src/backend/drm/DRM.cpp
+index 3382127..a89a631 100644
+--- a/src/backend/drm/DRM.cpp
++++ b/src/backend/drm/DRM.cpp
+@@ -1890,14 +1890,7 @@ bool Aquamarine::SDRMPlane::init(drmModePlane* plane) {
+ 
+     backend->backend->log(AQ_LOG_DEBUG, std::format("drm: Plane {} has {} formats", id, plane->count_formats));
+ 
+-    for (size_t i = 0; i < plane->count_formats; ++i) {
+-        if (type != DRM_PLANE_TYPE_CURSOR)
+-            formats.emplace_back(SDRMFormat{.drmFormat = plane->formats[i], .modifiers = {DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_INVALID}});
+-        else
+-            formats.emplace_back(SDRMFormat{.drmFormat = plane->formats[i], .modifiers = {DRM_FORMAT_MOD_LINEAR}});
+-
+-        TRACE(backend->backend->log(AQ_LOG_TRACE, std::format("drm: | Format {}", fourccToName(plane->formats[i]))));
+-    }
++    bool parsedInFormats = false;
+ 
+     if (props.values.in_formats && backend->drmProps.supportsAddFb2Modifiers) {
+         backend->backend->log(AQ_LOG_DEBUG, "drm: Plane: checking for modifiers");
+@@ -1927,6 +1920,18 @@ bool Aquamarine::SDRMPlane::init(drmModePlane* plane) {
+         }
+ 
+         drmModeFreePropertyBlob(blob);
++        parsedInFormats = !formats.empty();
++    }
++
++    if (!parsedInFormats) {
++        for (size_t i = 0; i < plane->count_formats; ++i) {
++            if (type != DRM_PLANE_TYPE_CURSOR)
++                formats.emplace_back(SDRMFormat{.drmFormat = plane->formats[i], .modifiers = {DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_INVALID}});
++            else
++                formats.emplace_back(SDRMFormat{.drmFormat = plane->formats[i], .modifiers = {DRM_FORMAT_MOD_LINEAR}});
++
++            TRACE(backend->backend->log(AQ_LOG_TRACE, std::format("drm: | Format {}", fourccToName(plane->formats[i]))));
++        }
+     }
+ 
+     for (size_t i = 0; i < backend->crtcs.size(); ++i) {
+@@ -1949,6 +1954,20 @@ bool Aquamarine::SDRMPlane::init(drmModePlane* plane) {
+     return true;
+ }
+ 
++bool Aquamarine::SDRMPlane::supportsFormatModifier(uint32_t format, uint64_t modifier) const {
++    auto it = std::ranges::find_if(formats, [format](const auto& e) { return e.drmFormat == format; });
++    if (it == formats.end())
++        return false;
++
++    if (modifier == DRM_FORMAT_MOD_INVALID) {
++        if (type == DRM_PLANE_TYPE_PRIMARY)
++            return true;
++        return std::ranges::any_of(it->modifiers, [](uint64_t m) { return m == DRM_FORMAT_MOD_LINEAR || m == DRM_FORMAT_MOD_INVALID; });
++    }
++
++    return std::ranges::find(it->modifiers, modifier) != it->modifiers.end();
++}
++
+ SP<SDRMCRTC> Aquamarine::SDRMConnector::getCurrentCRTC(const drmModeConnector* connector) {
+     uint32_t crtcID = 0;
+     if (props.values.crtc_id) {
+@@ -2748,8 +2767,20 @@ bool Aquamarine::CDRMOutput::prepareAsyncCommitData(const COutputState::CSnapsho
+         data.outputState.explicitInFence = mgpuFence.get();
+ 
+         drmFB = CDRMFB::create(NEW_BUFFER, backend, nullptr);
+-    } else
++    } else {
++        const auto ATTRS = STATE.buffer->dmabuf();
++        if (ATTRS.success && connector->crtc->primary && !connector->crtc->primary->supportsFormatModifier(ATTRS.format, ATTRS.modifier)) {
++            if (backend->driver == AQ_BACKEND_GPU_DRIVER_EVDI) {
++                requiresSync = true;
++                return false;
++            }
++            TRACE(backend->log(AQ_LOG_TRACE,
++                               std::format("drm: Asynchronous commit buffer format {} with modifier 0x{:x} : {} is not supported by primary plane",
++                                           fourccToName(ATTRS.format), ATTRS.modifier, drmModifierToName(ATTRS.modifier))));
++            return false;
++        }
+         drmFB = CDRMFB::create(STATE.buffer, backend, nullptr);
++    }
+ 
+     if (!drmFB && backend->driver == AQ_BACKEND_GPU_DRIVER_EVDI) {
+         requiresSync = true;
+@@ -3037,9 +3068,20 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
+             drmFB = CDRMFB::create(NEWAQBUF, backend, nullptr); // will return attachment if present
+         } else {
+             // the CPU copy is of the primary's buffer, through the primary's renderer
+-            const bool EVDI = backend->driver == AQ_BACKEND_GPU_DRIVER_EVDI && backend->usesPrimaryBuffers();
++            const bool EVDI  = backend->driver == AQ_BACKEND_GPU_DRIVER_EVDI && backend->usesPrimaryBuffers();
++            const auto ATTRS = STATE.buffer->dmabuf();
++            const bool PLANE_SUPPORTS =
++                !ATTRS.success || !connector->crtc->primary || connector->crtc->primary->supportsFormatModifier(ATTRS.format, ATTRS.modifier);
++
++            if (!PLANE_SUPPORTS && !EVDI) {
++                TRACE(backend->backend->log(
++                    AQ_LOG_TRACE,
++                    std::format("drm: Buffer format {} with modifier 0x{:x} : {} is not supported by primary plane, skipping KMS import",
++                                fourccToName(ATTRS.format), ATTRS.modifier, drmModifierToName(ATTRS.modifier))));
++                return false;
++            }
+ 
+-            if (!(EVDI && backend->cpuCopyFallback))
++            if (PLANE_SUPPORTS && !(EVDI && backend->cpuCopyFallback))
+                 drmFB = CDRMFB::create(STATE.buffer, backend, nullptr); // will return attachment if present
+ 
+             if (!drmFB && EVDI && backend->dumbAllocator) {
+@@ -3118,6 +3160,14 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
+                 backend->backend->log(AQ_LOG_ERROR, "drm: Cannot enable overlay plane without an active primary framebuffer");
+                 return false;
+             }
++            const auto OATTRS = STATE.overlay.buffer ? STATE.overlay.buffer->dmabuf() : SDMABUFAttrs{};
++            if (OATTRS.success && connector->crtc->overlay && !connector->crtc->overlay->supportsFormatModifier(OATTRS.format, OATTRS.modifier)) {
++                TRACE(backend->backend->log(
++                    AQ_LOG_TRACE,
++                    std::format("drm: Overlay buffer format {} with modifier 0x{:x} : {} is not supported by overlay plane, skipping KMS import",
++                                fourccToName(OATTRS.format), OATTRS.modifier, drmModifierToName(OATTRS.modifier))));
++                return false;
++            }
+             auto overlayFB = CDRMFB::create(STATE.overlay.buffer, backend, nullptr);
+             if (!overlayFB || overlayFB->dead) {
+                 backend->backend->log(AQ_LOG_ERROR, "drm: Overlay buffer failed to import to KMS");
+@@ -3125,7 +3175,10 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
+             }
+             data.overlayFB = overlayFB;
+         } else if (hasOverlayPlane() && data.mainFB && STATE.overlay.buffer && !STATE.overlay.buffer->attachments.has<CDRMBufferUnimportable>()) {
+-            auto overlayFB = CDRMFB::create(STATE.overlay.buffer, backend, nullptr);
++            const auto OATTRS = STATE.overlay.buffer->dmabuf();
++            const bool OVERLAY_SUPPORTS =
++                !OATTRS.success || !connector->crtc->overlay || connector->crtc->overlay->supportsFormatModifier(OATTRS.format, OATTRS.modifier);
++            auto overlayFB = OVERLAY_SUPPORTS ? CDRMFB::create(STATE.overlay.buffer, backend, nullptr) : nullptr;
+             if (overlayFB && !overlayFB->dead)
+                 data.overlayFB = overlayFB;
+             else
+@@ -3793,7 +3846,7 @@ void Aquamarine::CDRMFB::import() {
+     }
+ 
+     if (buffer->attachments.has<CDRMBufferUnimportable>()) {
+-        backend->backend->log(AQ_LOG_ERROR, "drm: Buffer submitted is unimportable");
++        backend->backend->log(AQ_LOG_DEBUG, "drm: Buffer submitted is unimportable");
+         return;
+     }
+ 
+@@ -3921,7 +3974,10 @@ uint32_t Aquamarine::CDRMFB::submitBuffer() {
+                                                 fourccToName(attrs.format), attrs.modifier, drmModifierToName(attrs.modifier))));
+         if (drmModeAddFB2WithModifiers(backend->gpu->fd, attrs.size.x, attrs.size.y, attrs.format, boHandles.data(), attrs.strides.data(), attrs.offsets.data(), mods.data(),
+                                        &newID, DRM_MODE_FB_MODIFIERS)) {
+-            backend->backend->log(AQ_LOG_ERROR, "drm: Failed to submit a buffer with drmModeAddFB2WithModifiers");
++            backend->backend->log(AQ_LOG_ERROR,
++                                  std::format("drm: Failed to submit a buffer with drmModeAddFB2WithModifiers ({}): size {}, format {}, mod 0x{:x} : {}, planes {}, stride0 {}, offset0 {}",
++                                              strerror(errno), attrs.size, fourccToName(attrs.format), attrs.modifier, drmModifierToName(attrs.modifier), attrs.planes,
++                                              attrs.strides[0], attrs.offsets[0]));
+             return 0;
+         }
+     } else {
+@@ -3935,7 +3991,10 @@ uint32_t Aquamarine::CDRMFB::submitBuffer() {
+                                                 fourccToName(attrs.format), attrs.modifier, drmModifierToName(attrs.modifier))));
+ 
+         if (drmModeAddFB2(backend->gpu->fd, attrs.size.x, attrs.size.y, attrs.format, boHandles.data(), attrs.strides.data(), attrs.offsets.data(), &newID, 0)) {
+-            backend->backend->log(AQ_LOG_ERROR, "drm: Failed to submit a buffer with drmModeAddFB2");
++            backend->backend->log(AQ_LOG_ERROR,
++                                  std::format("drm: Failed to submit a buffer with drmModeAddFB2 ({}): size {}, format {}, mod 0x{:x} : {}, planes {}, stride0 {}, offset0 {}",
++                                              strerror(errno), attrs.size, fourccToName(attrs.format), attrs.modifier, drmModifierToName(attrs.modifier), attrs.planes,
++                                              attrs.strides[0], attrs.offsets[0]));
+             return 0;
+         }
+     }
+diff --git a/tests/DRMPlane.cpp b/tests/DRMPlane.cpp
+new file mode 100644
+index 0000000..a465f86
+--- /dev/null
++++ b/tests/DRMPlane.cpp
+@@ -0,0 +1,60 @@
++#include <aquamarine/backend/DRM.hpp>
++#include <drm_fourcc.h>
++#include "shared.hpp"
++
++using namespace Aquamarine;
++
++int main() {
++    int       ret = 0;
++    SDRMPlane overlayPlane;
++    overlayPlane.type = DRM_PLANE_TYPE_OVERLAY;
++
++    constexpr uint64_t MOD_INTERCHANGE          = 0x0c00000000000003ULL;
++    constexpr uint64_t MOD_GPU_TILED_COMPRESSED = 0x0c00000000000002ULL;
++    constexpr uint64_t MOD_GPU_TILED            = 0x0c00000000000001ULL;
++
++    overlayPlane.formats = {
++        SDRMFormat{.drmFormat = DRM_FORMAT_ARGB2101010, .modifiers = {MOD_INTERCHANGE, DRM_FORMAT_MOD_LINEAR}},
++        SDRMFormat{.drmFormat = DRM_FORMAT_XRGB8888, .modifiers = {MOD_INTERCHANGE, DRM_FORMAT_MOD_LINEAR}},
++        SDRMFormat{.drmFormat = DRM_FORMAT_ARGB8888, .modifiers = {MOD_INTERCHANGE, DRM_FORMAT_MOD_LINEAR}},
++        SDRMFormat{.drmFormat = DRM_FORMAT_NV12, .modifiers = {MOD_INTERCHANGE}},
++    };
++
++    EXPECT(overlayPlane.supportsFormatModifier(DRM_FORMAT_ARGB2101010, MOD_INTERCHANGE), true);
++    EXPECT(overlayPlane.supportsFormatModifier(DRM_FORMAT_ARGB2101010, DRM_FORMAT_MOD_LINEAR), true);
++    EXPECT(overlayPlane.supportsFormatModifier(DRM_FORMAT_ARGB2101010, DRM_FORMAT_MOD_INVALID), true);
++    EXPECT(overlayPlane.supportsFormatModifier(DRM_FORMAT_ARGB2101010, MOD_GPU_TILED_COMPRESSED), false);
++    EXPECT(overlayPlane.supportsFormatModifier(DRM_FORMAT_XRGB8888, MOD_GPU_TILED_COMPRESSED), false);
++    EXPECT(overlayPlane.supportsFormatModifier(DRM_FORMAT_ARGB8888, MOD_GPU_TILED), false);
++    EXPECT(overlayPlane.supportsFormatModifier(DRM_FORMAT_XRGB2101010, MOD_INTERCHANGE), false);
++    EXPECT(overlayPlane.supportsFormatModifier(DRM_FORMAT_XRGB2101010, DRM_FORMAT_MOD_INVALID), false);
++    EXPECT(overlayPlane.supportsFormatModifier(DRM_FORMAT_NV12, MOD_INTERCHANGE), true);
++    EXPECT(overlayPlane.supportsFormatModifier(DRM_FORMAT_NV12, DRM_FORMAT_MOD_INVALID), false);
++
++    SDRMPlane primaryPlane;
++    primaryPlane.type    = DRM_PLANE_TYPE_PRIMARY;
++    primaryPlane.formats = {
++        SDRMFormat{.drmFormat = DRM_FORMAT_ARGB2101010, .modifiers = {MOD_INTERCHANGE, DRM_FORMAT_MOD_LINEAR}},
++        SDRMFormat{.drmFormat = DRM_FORMAT_XRGB8888, .modifiers = {MOD_INTERCHANGE}},
++    };
++
++    // Primary plane allows implicit modifier (DRM_FORMAT_MOD_INVALID) whenever the
++    // format is present, letting plain AddFB2 decide even if IN_FORMATS omits LINEAR.
++    EXPECT(primaryPlane.supportsFormatModifier(DRM_FORMAT_XRGB8888, MOD_INTERCHANGE), true);
++    EXPECT(primaryPlane.supportsFormatModifier(DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_INVALID), true);
++    EXPECT(primaryPlane.supportsFormatModifier(DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_LINEAR), false);
++    EXPECT(primaryPlane.supportsFormatModifier(DRM_FORMAT_XRGB8888, MOD_GPU_TILED_COMPRESSED), false);
++    EXPECT(primaryPlane.supportsFormatModifier(DRM_FORMAT_ARGB2101010, MOD_GPU_TILED_COMPRESSED), false);
++    EXPECT(primaryPlane.supportsFormatModifier(DRM_FORMAT_XRGB2101010, DRM_FORMAT_MOD_INVALID), false);
++
++    SDRMPlane cursorPlane;
++    cursorPlane.type    = DRM_PLANE_TYPE_CURSOR;
++    cursorPlane.formats = {
++        SDRMFormat{.drmFormat = DRM_FORMAT_ARGB8888, .modifiers = {MOD_INTERCHANGE}},
++    };
++
++    EXPECT(cursorPlane.supportsFormatModifier(DRM_FORMAT_ARGB8888, MOD_INTERCHANGE), true);
++    EXPECT(cursorPlane.supportsFormatModifier(DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID), false);
++
++    return ret;
++}
