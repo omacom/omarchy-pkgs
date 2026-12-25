@@ -1,4 +1,4 @@
-From 05ca8f761a2d52807540f8381ccb482ca0d050e8 Mon Sep 17 00:00:00 2001
+From 75e3aa5996ff396b9e6942820b598d6df9dfa0e9 Mon Sep 17 00:00:00 2001
 From: minpeter <kali2005611@gmail.com>
 Date: Sun, 18 Oct 2026 23:12:16 +0900
 Subject: [PATCH] synaptics: drive the ThinkPad side LED like the Windows
@@ -33,15 +33,15 @@ commands until reopened.
 
 Tested on a ThinkPad X1 Carbon Gen 10 (06cb:00fc, BIOS N3AET91W) only.
 ---
- libfprint/drivers/synaptics/synaptics.c | 478 ++++++++++++++++++++++++
- libfprint/drivers/synaptics/synaptics.h |  13 +
- 2 files changed, 491 insertions(+)
+ libfprint/drivers/synaptics/synaptics.c | 511 +++++++++++++++++++++++-
+ libfprint/drivers/synaptics/synaptics.h |  14 +
+ 2 files changed, 523 insertions(+), 2 deletions(-)
 
 diff --git a/libfprint/drivers/synaptics/synaptics.c b/libfprint/drivers/synaptics/synaptics.c
-index c44fd82..a631b8e 100644
+index c44fd82..ada9c3b 100644
 --- a/libfprint/drivers/synaptics/synaptics.c
 +++ b/libfprint/drivers/synaptics/synaptics.c
-@@ -68,6 +68,425 @@ static const FpIdEntry id_table[] = {
+@@ -68,6 +68,452 @@ static const FpIdEntry id_table[] = {
    { .vid = 0,  .pid = 0,  .driver_data = 0 },   /* terminating entry */
  };
  
@@ -236,6 +236,10 @@ index c44fd82..a631b8e 100644
 +} SynapticsLedCmd;
 +
 +static void synaptics_led_flush (FpiDeviceSynaptics *self);
++static void cmd_forget_cb (FpiUsbTransfer *transfer,
++                           FpDevice       *device,
++                           gpointer        user_data,
++                           GError         *error);
 +
 +static void
 +synaptics_led_exchange_done (FpiDeviceSynaptics *self,
@@ -326,8 +330,8 @@ index c44fd82..a631b8e 100644
 +    }
 +}
 +
-+/* Sends the next queued LED command or, with none it may send, lets a held
-+ * command state machine run on. */
++/* Sends any deferred cancel command, the next queued LED command, or, with
++ * none it may send, lets a held command state machine run on. */
 +static void
 +synaptics_led_flush (FpiDeviceSynaptics *self)
 +{
@@ -336,6 +340,13 @@ index c44fd82..a631b8e 100644
 +
 +  if (self->led_in_flight)
 +    return;
++
++  if (self->cmd_cancel_transfer)
++    {
++      FpiUsbTransfer *cancel_transfer = g_steal_pointer (&self->cmd_cancel_transfer);
++
++      fpi_usb_transfer_submit (cancel_transfer, 1000, NULL, cmd_forget_cb, NULL);
++    }
 +
 +  if (synaptics_led_may_send (self))
 +    cmd = g_queue_pop_head (&self->led_queue);
@@ -362,6 +373,22 @@ index c44fd82..a631b8e 100644
 +  memcpy (transfer->buffer, cmd->data, SYNAPTICS_LED_CMD_LEN);
 +  self->led_in_flight = TRUE;
 +  fpi_usb_transfer_submit (transfer, 1000, NULL, synaptics_led_request_cb, NULL);
++}
++
++/* Submit an async cancel transfer only once no LED exchange owns the bulk
++ * endpoints, so the LED reply read cannot consume BMKT_RSP_CANCEL_OP_OK. */
++static void
++synaptics_led_submit_cancel (FpiDeviceSynaptics *self,
++                             FpiUsbTransfer     *transfer)
++{
++  if (self->led_in_flight)
++    {
++      g_clear_pointer (&self->cmd_cancel_transfer, fpi_usb_transfer_unref);
++      self->cmd_cancel_transfer = transfer;
++      return;
++    }
++
++  fpi_usb_transfer_submit (transfer, 1000, NULL, cmd_forget_cb, NULL);
 +}
 +
 +/* For command states about to use the bulk endpoints: TRUE holds the state
@@ -467,7 +494,7 @@ index c44fd82..a631b8e 100644
  
  static void
  cmd_receive_cb (FpiUsbTransfer *transfer,
-@@ -155,6 +574,7 @@ cmd_receive_cb (FpiUsbTransfer *transfer,
+@@ -155,6 +601,7 @@ cmd_receive_cb (FpiUsbTransfer *transfer,
        if (resp.response_id == BMKT_RSP_CANCEL_OP_OK)
          {
            fp_dbg ("Received cancellation success response");
@@ -475,7 +502,7 @@ index c44fd82..a631b8e 100644
            fpi_ssm_mark_failed (transfer->ssm,
                                 g_error_new_literal (G_IO_ERROR,
                                                      G_IO_ERROR_CANCELLED,
-@@ -280,6 +700,9 @@ synaptics_cmd_run_state (FpiSsm   *ssm,
+@@ -280,6 +727,9 @@ synaptics_cmd_run_state (FpiSsm   *ssm,
      case SYNAPTICS_CMD_SEND_PENDING:
        if (self->cmd_pending_transfer)
          {
@@ -485,7 +512,7 @@ index c44fd82..a631b8e 100644
            self->cmd_pending_transfer->ssm = ssm;
            fpi_usb_transfer_submit (self->cmd_pending_transfer,
                                     1000,
-@@ -295,6 +718,9 @@ synaptics_cmd_run_state (FpiSsm   *ssm,
+@@ -295,6 +745,9 @@ synaptics_cmd_run_state (FpiSsm   *ssm,
        break;
  
      case SYNAPTICS_CMD_GET_RESP:
@@ -495,7 +522,7 @@ index c44fd82..a631b8e 100644
        transfer = fpi_usb_transfer_new (dev);
        transfer->ssm = ssm;
        fpi_usb_transfer_fill_bulk (transfer, USB_EP_REPLY, MAX_TRANSFER_LEN);
-@@ -307,6 +733,9 @@ synaptics_cmd_run_state (FpiSsm   *ssm,
+@@ -307,6 +760,9 @@ synaptics_cmd_run_state (FpiSsm   *ssm,
        break;
  
      case SYNAPTICS_CMD_WAIT_INTERRUPT:
@@ -505,7 +532,7 @@ index c44fd82..a631b8e 100644
        /* Interruptions are permitted only during an interrupt transfer */
        fpi_device_critical_leave (dev);
  
-@@ -322,6 +751,9 @@ synaptics_cmd_run_state (FpiSsm   *ssm,
+@@ -322,6 +778,9 @@ synaptics_cmd_run_state (FpiSsm   *ssm,
        break;
  
      case SYNAPTICS_CMD_SEND_ASYNC:
@@ -515,7 +542,7 @@ index c44fd82..a631b8e 100644
        transfer = fpi_usb_transfer_new (dev);
        transfer->ssm = ssm;
        fpi_usb_transfer_fill_bulk (transfer, USB_EP_REQUEST, SENSOR_FW_CMD_HEADER_LEN);
-@@ -340,12 +772,17 @@ synaptics_cmd_run_state (FpiSsm   *ssm,
+@@ -340,12 +799,17 @@ synaptics_cmd_run_state (FpiSsm   *ssm,
  
      case SYNAPTICS_CMD_SUSPENDED:
        /* The resume handler continues to the next state! */
@@ -533,7 +560,7 @@ index c44fd82..a631b8e 100644
        fpi_ssm_jump_to_state (ssm, SYNAPTICS_CMD_WAIT_INTERRUPT);
        break;
      }
-@@ -365,6 +802,11 @@ cmd_ssm_done (FpiSsm *ssm, FpDevice *dev, GError *error)
+@@ -365,6 +829,12 @@ cmd_ssm_done (FpiSsm *ssm, FpDevice *dev, GError *error)
  
    fpi_device_critical_leave (dev);
    self->cmd_complete_on_removal = FALSE;
@@ -541,11 +568,23 @@ index c44fd82..a631b8e 100644
 +  /* LED commands that waited for the sensor command */
 +  self->cmd_cancelling = FALSE;
 +  self->led_ssm_held = FALSE;
++  g_clear_pointer (&self->cmd_cancel_transfer, fpi_usb_transfer_unref);
 +  synaptics_led_flush (self);
  }
  
  static void
-@@ -605,6 +1047,7 @@ verify_msg_cb (FpiDeviceSynaptics *self,
+@@ -446,8 +916,8 @@ synaptics_sensor_cmd (FpiDeviceSynaptics *self,
+     {
+       g_assert (callback == NULL);
+ 
+-      /* We just send and forget here. */
+-      fpi_usb_transfer_submit (transfer, 1000, NULL, cmd_forget_cb, NULL);
++      /* We just send and forget here, serialized behind any in-flight LED exchange. */
++      synaptics_led_submit_cancel (self, g_steal_pointer (&transfer));
+     }
+   else
+     {
+@@ -605,6 +1075,7 @@ verify_msg_cb (FpiDeviceSynaptics *self,
        break;
  
      case BMKT_RSP_VERIFY_FAIL:
@@ -553,7 +592,7 @@ index c44fd82..a631b8e 100644
        if (resp->result == BMKT_SENSOR_STIMULUS_ERROR)
          {
            fp_info ("Match error occurred");
-@@ -615,6 +1058,7 @@ verify_msg_cb (FpiDeviceSynaptics *self,
+@@ -615,6 +1086,7 @@ verify_msg_cb (FpiDeviceSynaptics *self,
        else if (resp->result == BMKT_FP_NO_MATCH)
          {
            fp_info ("Print didn't match");
@@ -561,7 +600,7 @@ index c44fd82..a631b8e 100644
            fpi_device_verify_report (device, FPI_MATCH_FAIL, NULL, NULL);
            verify_complete_after_finger_removal (self);
          }
-@@ -637,6 +1081,7 @@ verify_msg_cb (FpiDeviceSynaptics *self,
+@@ -637,6 +1109,7 @@ verify_msg_cb (FpiDeviceSynaptics *self,
      case BMKT_RSP_VERIFY_OK:
        fp_info ("Verify was successful! for user: %s finger: %d score: %f",
                 verify_resp->user_id, verify_resp->finger_id, verify_resp->match_result);
@@ -569,7 +608,7 @@ index c44fd82..a631b8e 100644
        fpi_device_verify_report (device, FPI_MATCH_SUCCESS, NULL, NULL);
        verify_complete_after_finger_removal (self);
        break;
-@@ -669,6 +1114,7 @@ verify (FpDevice *device)
+@@ -669,6 +1142,7 @@ verify (FpDevice *device)
  
    self->action_starting = TRUE;
    fpi_device_critical_enter (device);
@@ -577,7 +616,7 @@ index c44fd82..a631b8e 100644
    synaptics_sensor_cmd (self, 0, BMKT_CMD_VERIFY_USER, user_id, user_id_len, verify_msg_cb);
  }
  
-@@ -732,6 +1178,7 @@ identify_msg_cb (FpiDeviceSynaptics *self,
+@@ -732,6 +1206,7 @@ identify_msg_cb (FpiDeviceSynaptics *self,
        }
  
      case BMKT_RSP_ID_FAIL:
@@ -585,7 +624,7 @@ index c44fd82..a631b8e 100644
        if (resp->result == BMKT_SENSOR_STIMULUS_ERROR)
          {
            fp_info ("Match error occurred");
-@@ -742,6 +1189,7 @@ identify_msg_cb (FpiDeviceSynaptics *self,
+@@ -742,6 +1217,7 @@ identify_msg_cb (FpiDeviceSynaptics *self,
        else if (resp->result == BMKT_FP_NO_MATCH)
          {
            fp_info ("Print didn't match");
@@ -593,7 +632,7 @@ index c44fd82..a631b8e 100644
            fpi_device_identify_report (device, NULL, NULL, NULL);
            identify_complete_after_finger_removal (self, NULL);
          }
-@@ -779,6 +1227,8 @@ identify_msg_cb (FpiDeviceSynaptics *self,
+@@ -779,6 +1255,8 @@ identify_msg_cb (FpiDeviceSynaptics *self,
                                                    (GEqualFunc) fp_print_equal,
                                                    &index);
  
@@ -602,7 +641,7 @@ index c44fd82..a631b8e 100644
          if (found)
            fpi_device_identify_report (device, g_ptr_array_index (prints, index), print, NULL);
          else
-@@ -810,6 +1260,7 @@ identify (FpDevice *device)
+@@ -810,6 +1288,7 @@ identify (FpDevice *device)
  
    self->action_starting = TRUE;
    fpi_device_critical_enter (device);
@@ -610,7 +649,7 @@ index c44fd82..a631b8e 100644
  
    init_identify_msg (device);
    compose_and_send_identify_msg (device);
-@@ -959,17 +1410,29 @@ enroll_msg_cb (FpiDeviceSynaptics *self,
+@@ -959,17 +1438,29 @@ enroll_msg_cb (FpiDeviceSynaptics *self,
           * touches. */
          if (self->enroll_stage == done_stages)
            {
@@ -640,7 +679,7 @@ index c44fd82..a631b8e 100644
          break;
        }
  
-@@ -988,6 +1451,7 @@ enroll_msg_cb (FpiDeviceSynaptics *self,
+@@ -988,6 +1479,7 @@ enroll_msg_cb (FpiDeviceSynaptics *self,
      case BMKT_RSP_ENROLL_FAIL:
        {
          fp_info ("Enrollment has failed!: %d", resp->result);
@@ -648,7 +687,7 @@ index c44fd82..a631b8e 100644
          if (resp->result == BMKT_FP_DATABASE_FULL)
            {
              fpi_device_enroll_complete (device,
-@@ -1010,6 +1474,7 @@ enroll_msg_cb (FpiDeviceSynaptics *self,
+@@ -1010,6 +1502,7 @@ enroll_msg_cb (FpiDeviceSynaptics *self,
          FpPrint *print = NULL;
  
          fp_info ("Enrollment was successful!");
@@ -656,7 +695,7 @@ index c44fd82..a631b8e 100644
  
          fpi_device_get_enroll_data (device, &print);
  
-@@ -1067,6 +1532,7 @@ enroll (FpDevice *device)
+@@ -1067,6 +1560,7 @@ enroll (FpDevice *device)
  
    self->action_starting = TRUE;
    fpi_device_critical_enter (device);
@@ -664,7 +703,7 @@ index c44fd82..a631b8e 100644
  
    synaptics_sensor_cmd (self, 0, BMKT_CMD_ENROLL_USER, payload, user_id_len + 2, enroll_msg_cb);
  }
-@@ -1436,6 +1902,8 @@ dev_init (FpDevice *device)
+@@ -1436,6 +1930,8 @@ dev_init (FpDevice *device)
    if (!g_usb_device_claim_interface (fpi_device_get_usb_device (device), 0, 0, &error))
      goto error;
  
@@ -673,7 +712,7 @@ index c44fd82..a631b8e 100644
    synaptics_sensor_cmd (self, 0, BMKT_CMD_FPS_INIT, NULL, 0, fps_init_msg_cb);
  
    return;
-@@ -1451,6 +1919,8 @@ dev_exit (FpDevice *device)
+@@ -1451,6 +1947,8 @@ dev_exit (FpDevice *device)
  
    G_DEBUG_HERE ();
  
@@ -682,19 +721,20 @@ index c44fd82..a631b8e 100644
    synaptics_sensor_cmd (self, 0, BMKT_CMD_POWER_DOWN_NOTIFY, NULL, 0, fps_deinit_cb);
  }
  
-@@ -1459,6 +1929,11 @@ cancel (FpDevice *dev)
+@@ -1459,6 +1957,12 @@ cancel (FpDevice *dev)
  {
    FpiDeviceSynaptics *self = FPI_DEVICE_SYNAPTICS (dev);
  
 +  /* No LED command may go out between the cancel request and its reply */
 +  self->led_waiting = FALSE;
 +  synaptics_led_stop_rearm (self);
++  g_queue_clear_full (&self->led_queue, g_free);
 +  self->cmd_cancelling = TRUE;
 +
    /* We just send out a cancel command and hope for the best. */
    synaptics_sensor_cmd (self, -1, BMKT_CMD_CANCEL_OP, NULL, 0, NULL);
  
-@@ -1488,6 +1963,9 @@ suspend (FpDevice *dev)
+@@ -1488,6 +1992,9 @@ suspend (FpDevice *dev)
    g_assert (self->cmd_ssm);
    g_assert (fpi_ssm_get_cur_state (self->cmd_ssm) == SYNAPTICS_CMD_WAIT_INTERRUPT);
    self->cmd_suspended = TRUE;
@@ -705,7 +745,7 @@ index c44fd82..a631b8e 100644
    /* Cancel the current transfer.
     * The CMD SSM will go into the suspend state and signal readiness. */
 diff --git a/libfprint/drivers/synaptics/synaptics.h b/libfprint/drivers/synaptics/synaptics.h
-index 6138db3..d437421 100644
+index 6138db3..f21dd92 100644
 --- a/libfprint/drivers/synaptics/synaptics.h
 +++ b/libfprint/drivers/synaptics/synaptics.h
 @@ -37,6 +37,7 @@ G_DECLARE_FINAL_TYPE (FpiDeviceSynaptics, fpi_device_synaptics, FPI, DEVICE_SYNA
@@ -716,15 +756,18 @@ index 6138db3..d437421 100644
  #define SENSOR_CMD_ACE_COMMAND 167
  #define SENSOR_CMD_ASYNCMSG_READ 168
  
-@@ -113,6 +114,7 @@ struct _FpiDeviceSynaptics
+@@ -111,8 +112,10 @@ struct _FpiDeviceSynaptics
+   guint8                last_seq_num;
+   FpiSsm               *cmd_ssm;
    FpiUsbTransfer       *cmd_pending_transfer;
++  FpiUsbTransfer       *cmd_cancel_transfer;
    gboolean              cmd_complete_on_removal;
    gboolean              cmd_suspended;
 +  gboolean              cmd_cancelling;
    guint8                id_idx;
  
    bmkt_sensor_version_t mis_version;
-@@ -128,4 +130,15 @@ struct _FpiDeviceSynaptics
+@@ -128,4 +131,15 @@ struct _FpiDeviceSynaptics
    struct syna_enroll_resp_data enroll_resp_data;
    syna_state_t                 state;
    GError                      *delay_error;

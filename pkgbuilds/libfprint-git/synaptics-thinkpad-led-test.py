@@ -62,27 +62,29 @@ typedef struct _GUsbDevice {
   guint16 pid;
 } GUsbDevice;
 
-typedef struct _FpiDeviceSynaptics {
-  GUsbDevice   usb_dev;
-  FpiSsm      *cmd_ssm;
-  gboolean     cmd_cancelling;
+typedef struct _FpiUsbTransfer FpiUsbTransfer;
 
-  gboolean     led_enabled;
-  gboolean     led_waiting;
-  gboolean     led_ready_shown;
-  gboolean     led_in_flight;
-  gboolean     led_ssm_held;
-  GQueue       led_queue;
-  GSource     *led_rearm_source;
-  gint64       led_busy_until;
-  guint8       led_green_duty;
-  guint8       led_amber_duty;
+typedef struct _FpiDeviceSynaptics {
+  GUsbDevice      usb_dev;
+  FpiSsm         *cmd_ssm;
+  FpiUsbTransfer *cmd_cancel_transfer;
+  gboolean        cmd_cancelling;
+
+  gboolean        led_enabled;
+  gboolean        led_waiting;
+  gboolean        led_ready_shown;
+  gboolean        led_in_flight;
+  gboolean        led_ssm_held;
+  GQueue          led_queue;
+  GSource        *led_rearm_source;
+  gint64          led_busy_until;
+  guint8          led_green_duty;
+  guint8          led_amber_duty;
 } FpiDeviceSynaptics;
 
 #define FP_DEVICE(x) ((FpDevice *)(x))
 #define FPI_DEVICE_SYNAPTICS(x) ((FpiDeviceSynaptics *)(x))
 
-typedef struct _FpiUsbTransfer FpiUsbTransfer;
 typedef void (*FpiUsbTransferCallback)(FpiUsbTransfer *transfer,
                                        FpDevice       *device,
                                        gpointer        user_data,
@@ -127,6 +129,8 @@ static gboolean fail_next_req_timeout = FALSE;
 
 static int sent_count = 0;
 static guint8 sent_pkts[32][125];
+static int cancel_submitted_count = 0;
+static int cancel_unreffed_count = 0;
 static int rearm_created = 0;
 static int rearm_destroyed = 0;
 static FakeSource *active_source = NULL;
@@ -146,6 +150,8 @@ reset_harness (void)
   fail_next_req_timeout = FALSE;
   sent_count = 0;
   memset (sent_pkts, 0, sizeof (sent_pkts));
+  cancel_submitted_count = 0;
+  cancel_unreffed_count = 0;
   rearm_created = 0;
   rearm_destroyed = 0;
   g_clear_pointer (&active_source, g_free);
@@ -252,6 +258,26 @@ fpi_usb_transfer_new (FpDevice *device)
 }
 
 static void
+fpi_usb_transfer_unref (FpiUsbTransfer *t)
+{
+  cancel_unreffed_count += 1;
+  g_free (t);
+}
+
+static void
+cmd_forget_cb (FpiUsbTransfer *transfer,
+               FpDevice       *device,
+               gpointer        user_data,
+               GError         *error)
+{
+  (void) transfer;
+  (void) device;
+  (void) user_data;
+  if (error)
+    g_error_free (error);
+}
+
+static void
 fpi_usb_transfer_fill_bulk (FpiUsbTransfer *t, guint8 ep, gsize len)
 {
   t->endpoint = ep;
@@ -265,13 +291,20 @@ complete_transfer (FpiUsbTransfer *t)
 
   if (t->endpoint == USB_EP_REQUEST)
     {
-      assert (sent_count < 32);
-      assert (t->length == 125);
-      memcpy (sent_pkts[sent_count++], t->buffer, 125);
-      if (fail_next_req_timeout)
+      if (t->callback == cmd_forget_cb)
         {
-          fail_next_req_timeout = FALSE;
-          err = g_error_new_literal (1, 1, "USB transfer timed out");
+          cancel_submitted_count += 1;
+        }
+      else
+        {
+          assert (sent_count < 32);
+          assert (t->length == 125);
+          memcpy (sent_pkts[sent_count++], t->buffer, 125);
+          if (fail_next_req_timeout)
+            {
+              fail_next_req_timeout = FALSE;
+              err = g_error_new_literal (1, 1, "USB transfer timed out");
+            }
         }
     }
   else
@@ -305,7 +338,7 @@ fpi_usb_transfer_submit (FpiUsbTransfer        *t,
   t->callback = cb;
   t->user_data = user_data;
 
-  if (hold_transfers)
+  if (hold_transfers && cb != cmd_forget_cb)
     {
       if (t->endpoint == USB_EP_REQUEST)
         {
@@ -660,6 +693,109 @@ test_error_disables_led (void)
   assert (!dev.led_enabled);
 }
 
+static void
+test_cancel_defers_while_led_in_flight (void)
+{
+  FpiDeviceSynaptics dev;
+  FpiSsm ssm = { .cur_state = SYNAPTICS_CMD_WAIT_INTERRUPT };
+  FpiUsbTransfer *cancel_xfer;
+
+  /* 1. Cancel during WAIT_INTERRUPT while an LED reply is still pending */
+  reset_harness ();
+  memset (&dev, 0, sizeof (dev));
+  dev.usb_dev.pid = 0x00FC;
+  dev.cmd_ssm = &ssm;
+  synaptics_led_init (&dev);
+
+  hold_transfers = TRUE;
+  synaptics_led_finger_needed (&dev);
+  assert (dev.led_in_flight);
+  assert (pending_req != NULL);
+
+  /* LED request sent, reply now owed by the sensor */
+  FpiUsbTransfer *req = pending_req;
+  pending_req = NULL;
+  complete_transfer (req);
+  assert (sent_count == 1);
+  assert (pending_reply != NULL);
+
+  /* cancel() runs while LED reply is still outstanding */
+  dev.led_waiting = FALSE;
+  synaptics_led_stop_rearm (&dev);
+  g_queue_clear_full (&dev.led_queue, g_free);
+  dev.cmd_cancelling = TRUE;
+
+  cancel_xfer = fpi_usb_transfer_new (FP_DEVICE (&dev));
+  fpi_usb_transfer_fill_bulk (cancel_xfer, USB_EP_REQUEST, 10);
+  synaptics_led_submit_cancel (&dev, cancel_xfer);
+
+  /* Cancel must NOT be submitted on USB_EP_REQUEST while LED reply is owed */
+  assert (cancel_submitted_count == 0);
+  assert (dev.cmd_cancel_transfer == cancel_xfer);
+
+  /* Interrupt cancellation moves SSM to GET_RESP, which holds until LED reply completes */
+  ssm.cur_state = SYNAPTICS_CMD_GET_RESP;
+  assert (synaptics_led_hold_ssm (&dev, FALSE) == TRUE);
+  assert (ssm.jumps == 0);
+
+  /* LED reply completes: flush submits deferred cancel FIRST, then resumes GET_RESP */
+  FpiUsbTransfer *rep = pending_reply;
+  pending_reply = NULL;
+  complete_transfer (rep);
+  assert (!dev.led_in_flight);
+  assert (dev.cmd_cancel_transfer == NULL);
+  assert (cancel_submitted_count == 1);
+  assert (ssm.jumps == 1 && ssm.last_jump_state == SYNAPTICS_CMD_GET_RESP);
+  assert (synaptics_led_hold_ssm (&dev, FALSE) == FALSE);
+
+  /* 2. Even if the in-flight LED exchange fails with an error, deferred cancel still runs */
+  reset_harness ();
+  memset (&dev, 0, sizeof (dev));
+  dev.usb_dev.pid = 0x00FC;
+  dev.cmd_ssm = &ssm;
+  ssm.cur_state = SYNAPTICS_CMD_WAIT_INTERRUPT;
+  ssm.jumps = 0;
+  synaptics_led_init (&dev);
+
+  hold_transfers = TRUE;
+  synaptics_led_finger_needed (&dev);
+  req = pending_req;
+  pending_req = NULL;
+  complete_transfer (req);
+  assert (pending_reply != NULL);
+
+  dev.led_waiting = FALSE;
+  dev.cmd_cancelling = TRUE;
+  cancel_xfer = fpi_usb_transfer_new (FP_DEVICE (&dev));
+  fpi_usb_transfer_fill_bulk (cancel_xfer, USB_EP_REQUEST, 10);
+  synaptics_led_submit_cancel (&dev, cancel_xfer);
+  assert (cancel_submitted_count == 0);
+
+  ssm.cur_state = SYNAPTICS_CMD_GET_RESP;
+  assert (synaptics_led_hold_ssm (&dev, FALSE) == TRUE);
+
+  next_reply_status = 7;
+  rep = pending_reply;
+  pending_reply = NULL;
+  complete_transfer (rep);
+  assert (!dev.led_enabled);
+  assert (!dev.led_in_flight);
+  assert (dev.cmd_cancel_transfer == NULL);
+  assert (cancel_submitted_count == 1);
+  assert (ssm.jumps == 1 && ssm.last_jump_state == SYNAPTICS_CMD_GET_RESP);
+
+  /* 3. When no LED exchange is in flight, cancel submits immediately */
+  reset_harness ();
+  memset (&dev, 0, sizeof (dev));
+  dev.usb_dev.pid = 0x00FC;
+  synaptics_led_init (&dev);
+  cancel_xfer = fpi_usb_transfer_new (FP_DEVICE (&dev));
+  fpi_usb_transfer_fill_bulk (cancel_xfer, USB_EP_REQUEST, 10);
+  synaptics_led_submit_cancel (&dev, cancel_xfer);
+  assert (cancel_submitted_count == 1);
+  assert (dev.cmd_cancel_transfer == NULL);
+}
+
 int
 main (void)
 {
@@ -668,6 +804,7 @@ main (void)
   test_suspend_during_timed_pattern_sends_off ();
   test_usb_ordering_cancel_and_close_during_timed ();
   test_error_disables_led ();
+  test_cancel_defers_while_led_in_flight ();
   puts ("synaptics-thinkpad-led-test: all tests passed");
   return 0;
 }
