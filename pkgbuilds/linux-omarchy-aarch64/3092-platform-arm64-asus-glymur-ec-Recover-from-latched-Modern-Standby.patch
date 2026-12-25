@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Roman Stingler <roman.stingler@gmail.com>
+Date: Mon, 14 Dec 2026 20:13:52 +0100
+Subject: [PATCH] platform: arm64: asus-glymur-ec: Exit latched Modern Standby
+ on probe and retry resume exit
+
+A failed Modern Standby exit write during s2idle resume latches the
+EC in standby. Observed on the Zenbook A16 UX3607OA (7.3.8-15-omarchy):
+the 16:31 suspend resumed with asus_glymur_ec_resume returning -EIO,
+after which the EC held both fans at 0 RPM under full compile load
+(~90C SoC zones), EC RAM sleep byte 0x061d stayed 0x01, and the EC
+SoC temp register (subdev 0x5b page 0xc6 reg 0x2a) read 0 while the
+CPU temp kept updating. Reboots did not clear it: probe never sends
+exit, so only an EC power reset or a successful resume exit recovers.
+
+The EC answers register reads while latched, so the exit write itself
+is the recovery mechanism. Harden both paths:
+
+- Probe: send Modern Standby exit best-effort right after the version
+  read (bus just proved alive), warning on failure without failing
+  probe. Every boot then recovers a previously latched EC.
+- Resume: retry the exit write up to 5 times with 20/40/80/160 ms
+  backoff instead of returning the first -EIO from the async resume
+  callback, when the EC/I2C controller may not be ready yet.
+
+set_sleep_state(false) is idempotent, and the pre-registration
+reapply is a no-op (no cooling device or platform profile yet), so
+both changes are safe on every variant sharing this driver.
+---
+ drivers/platform/arm64/asus-glymur-ec.c | 29 ++++++++++++++++++++++++-
+ 1 file changed, 28 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/platform/arm64/asus-glymur-ec.c b/drivers/platform/arm64/asus-glymur-ec.c
+index cb0f38e..1168222 100644
+--- a/drivers/platform/arm64/asus-glymur-ec.c
++++ b/drivers/platform/arm64/asus-glymur-ec.c
+@@ -1007,6 +1007,8 @@ static void asus_ec_drain_events(struct asus_ec *ec)
+ 	}
+ }
+ 
++static int asus_glymur_ec_set_sleep_state(struct asus_ec *ec, bool enter);
++
+ static int asus_glymur_ec_probe(struct i2c_client *client)
+ {
+ 	struct device *dev = &client->dev;
+@@ -1047,6 +1049,19 @@ static int asus_glymur_ec_probe(struct i2c_client *client)
+ 
+ 	dev_dbg(dev, "ASUS Zenbook EC version %u.%u.%u\n", major, minor, patch);
+ 
++	/*
++	 * A resume whose Modern Standby exit write fails (the EC may
++	 * not answer yet when the async resume callback runs) leaves
++	 * the EC latched in standby: the autonomous fan curve stops
++	 * (0 RPM at full load) and the EC SoC temp reads 0, persisting
++	 * across reboots because nothing sends exit at probe. Send
++	 * exit best-effort so every boot recovers a latched EC; the
++	 * version read above just proved the bus and EC are talking.
++	 */
++	ret = asus_glymur_ec_set_sleep_state(ec, false);
++	if (ret)
++		dev_warn(dev, "Failed to exit EC standby on probe: %d\n", ret);
++
+ 	if (IS_ENABLED(CONFIG_POWER_SUPPLY) && ec->variant->rsoc_ram_addr &&
+ 	    of_machine_is_compatible("asus,zenbook-14-ux3480qa")) {
+ 		ec->rsoc_ram_addr = ec->variant->rsoc_ram_addr;
+@@ -1231,8 +1246,20 @@ static int asus_glymur_ec_resume(struct device *dev)
+ {
+ 	struct asus_ec *ec = dev_get_drvdata(dev);
+ 	int ret;
++	int tries;
+ 
+-	ret = asus_glymur_ec_set_sleep_state(ec, false);
++	/*
++	 * The EC may not answer the Modern Standby exit write yet when
++	 * this async resume callback runs. Retry with backoff instead
++	 * of returning the transient -EIO: a single failed exit latches
++	 * the EC in standby (fans off until the next power cycle).
++	 */
++	for (tries = 0; tries < 5; tries++) {
++		ret = asus_glymur_ec_set_sleep_state(ec, false);
++		if (!ret || tries == 4)
++			break;
++		msleep(20 << tries);
++	}
+ 
+ 	if (ec->client->irq > 0) {
+ 		asus_ec_drain_events(ec);
+-- 
+2.56.1
+

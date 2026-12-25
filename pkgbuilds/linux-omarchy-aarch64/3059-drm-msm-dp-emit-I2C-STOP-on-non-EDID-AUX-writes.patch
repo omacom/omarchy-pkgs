@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CyberZenSec <217651867+CyberZenSec@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 20:25:00 -0600
+Subject: [PATCH] drm/msm/dp: emit I2C STOP on non-EDID AUX writes
+
+msm_dp_aux_transfer() drops zero-sized address-only I2C-over-AUX STOP
+messages (msg->size == 0) and unconditionally sets aux->no_send_stop = true
+on all I2C writes. That leaves non-EDID I2C writes (such as DDC/CI setvcp
+commands to 0x37) unterminated on the sink, so monitors silently ignore
+brightness writes even when every AUX transaction ACKs.
+
+Fix non-EDID I2C-over-AUX write termination without altering EDID (0x50 /
+0x30) behavior:
+
+1. Set no_zero_sized = true on struct drm_dp_aux so drm_dp_i2c_xfer() clears
+   DP_AUX_I2C_MOT on the final chunk instead of emitting a separate
+   zero-sized STOP message that msm_dp_aux_transfer() ignores.
+2. Guard msm_dp_aux_transfer_helper() on !aux->native instead of i2c_mot so
+   the final EDID read chunk (which now arrives with MOT cleared) still
+   tracks offsets cleanly across multi-block EDIDs.
+3. For non-EDID I2C-over-AUX transfers (address != 0x50 && != 0x30), set
+   aux->no_send_stop = !!(msg->request & DP_AUX_I2C_MOT) so writes emit I2C
+   STOP on their final packet while preserving the existing EDID/segment
+   handling.
+
+Verified on an HP OmniBook 5 14-he0xxx (Snapdragon X Plus X1P-42-100 /
+Purwa) driving an external LG UltraGear+ 44.5" OLED over USB-C DP Alt Mode:
+384-byte (3-block) EDID reads remain intact and write-only DDC/CI brightness
+control (ddcutil --skip-ddc-checks --noverify setvcp 10 <val>) physically
+changes monitor brightness. (DDC/CI reads from 0x37 remain tracked
+separately in omacom/omarchy#21404.)
+---
+ drivers/gpu/drm/msm/dp/dp_aux.c | 17 +++++++++--------
+ 1 file changed, 9 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/gpu/drm/msm/dp/dp_aux.c b/drivers/gpu/drm/msm/dp/dp_aux.c
+index 3a1ee09..c1472c9 100644
+--- a/drivers/gpu/drm/msm/dp/dp_aux.c
++++ b/drivers/gpu/drm/msm/dp/dp_aux.c
+@@ -288,11 +288,10 @@ static void msm_dp_aux_transfer_helper(struct msm_dp_aux_private *aux,
+ 	u32 edid_address = 0x50;
+ 	u32 segment_address = 0x30;
+ 	u32 const edid_block_length = 0x80;
+-	bool i2c_mot = input_msg->request & DP_AUX_I2C_MOT;
+ 	bool i2c_read = input_msg->request &
+ 		(DP_AUX_I2C_READ & DP_AUX_NATIVE_READ);
+ 
+-	if (!i2c_mot || !i2c_read || (input_msg->size == 0))
++	if (aux->native || !i2c_read || (input_msg->size == 0))
+ 		return;
+ 
+ 	/*
+@@ -431,11 +430,12 @@ static ssize_t msm_dp_aux_transfer(struct drm_dp_aux *msm_dp_aux,
+ 	aux->read = msg->request & (DP_AUX_I2C_READ & DP_AUX_NATIVE_READ);
+ 	aux->cmd_busy = true;
+ 
+-	if (aux->read) {
+-		aux->no_send_addr = true;
++	aux->no_send_addr = true;
++	if (!aux->native && msg->address != 0x50 && msg->address != 0x30) {
++		aux->no_send_stop = !!(msg->request & DP_AUX_I2C_MOT);
++	} else if (aux->read) {
+ 		aux->no_send_stop = false;
+ 	} else {
+-		aux->no_send_addr = true;
+ 		aux->no_send_stop = true;
+ 	}
+ 
+@@ -791,6 +791,7 @@ struct drm_dp_aux *msm_dp_aux_get(struct device *dev,
+ 	aux->msm_dp_aux.dev = dev;
+ 	aux->msm_dp_aux.transfer = msm_dp_aux_transfer;
+ 	aux->msm_dp_aux.wait_hpd_asserted = msm_dp_wait_hpd_asserted;
++	aux->msm_dp_aux.no_zero_sized = true;
+ 	drm_dp_aux_init(&aux->msm_dp_aux);
+ 
+ 	return &aux->msm_dp_aux;
