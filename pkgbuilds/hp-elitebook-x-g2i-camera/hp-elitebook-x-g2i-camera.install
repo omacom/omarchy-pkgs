@@ -1,0 +1,145 @@
+# The DKMS modules are built by the dkms pacman hooks, which fire on any
+# package that installs /usr/src/*/dkms.conf. Nothing to do here for that.
+
+# Earlier revisions of this work, installed by hand from the enablement repo,
+# registered a DKMS module named ipu7-ov05c10-hp-g2i that built both ov05c10
+# and a forked ipu-bridge. Its ipu-bridge overrides the in-tree one, which now
+# carries the link-frequency patch from linux-omarchy, so leaving it registered
+# would quietly undo that.
+_warn_about_predecessor() {
+  if dkms status 2>/dev/null | grep -q '^ipu7-ov05c10-hp-g2i'; then
+    cat <<'MSG'
+
+  NOTE: a DKMS module named ipu7-ov05c10-hp-g2i is still registered. It builds
+  a forked ipu-bridge that overrides the in-tree one, which would undo the
+  link-frequency patch this machine's kernel now carries. Remove it:
+
+    sudo dkms remove ipu7-ov05c10-hp-g2i/1.0 --all
+    sudo rm -rf /usr/src/ipu7-ov05c10-hp-g2i-1.0
+
+MSG
+  fi
+}
+
+# enable and disable only write links, so they also work in a chroot or an
+# image build. Everything that talks to the manager needs a running systemd.
+_systemd_running() {
+  [ -d /run/systemd/system ]
+}
+
+# Anyone who brought this machine up by hand before the package existed has
+# services in /etc/systemd/system doing the same job. Two writers fighting over
+# the sensor and /dev/video50 does not fail cleanly: both units report active,
+# and this one crash-loops while the older one keeps the device. Stand them down
+# rather than leave the user to work that out from a restart counter.
+_retire_legacy_units() {
+  local u
+  for u in hp-g2i-camera-bypass hp-g2i-camera-watchdog camera-init; do
+    # Only ever touch units no package owns.
+    [ -e "/etc/systemd/system/$u.service" ] || continue
+    if pacman -Qo "/etc/systemd/system/$u.service" >/dev/null 2>&1; then
+      echo "  leaving $u alone -- a package owns it"
+      continue
+    fi
+    # And only the units from the hand bring-up of this camera. camera-init is
+    # a name another unit could have; the one meant here loads ov05c10.
+    grep -Eq 'ov05c10|hp-g2i' "/etc/systemd/system/$u.service" 2>/dev/null || continue
+    systemctl disable "$u.service" >/dev/null 2>&1 || true
+    _systemd_running && systemctl stop "$u.service" >/dev/null 2>&1 || true
+    echo "  retired the hand-installed $u.service, superseded by this package"
+  done
+}
+
+# This package installs the tuning file to /etc/libcamera/ipa/simple, which
+# libcamera searches before /usr/share/libcamera/ipa/simple. A hand-placed copy
+# in the datadir therefore stops having any effect the moment this package is
+# installed, without anything saying so. Editing that copy afterwards and seeing
+# no change in the colour is a bad afternoon, so say it out loud. Do not delete
+# it: no package owns it, and it may be someone's newer working copy.
+_warn_about_shadowed_tuning() {
+  local stale=/usr/share/libcamera/ipa/simple/ov05c10.yaml
+  [ -e "$stale" ] || return 0
+  pacman -Qo "$stale" >/dev/null 2>&1 && return 0
+  cat <<MSG
+
+  NOTE: $stale is still present and no package owns it. libcamera reads
+  /etc/libcamera/ipa/simple/ov05c10.yaml first, so that copy is now inert.
+  Delete it once you have confirmed nothing there is newer:
+
+    sudo rm $stale
+
+MSG
+}
+
+# Up to 2.0.2-13 the tuning file had an "Lsc" (lens shading) block, and
+# libcamera-ov05c10 up to 0.7.2-4 had the algorithm for it. Both are gone. An
+# edited tuning file is kept by pacman, block and all, and the software ISP
+# then fails to start ("Algorithm 'Lsc' not found"). That path is the fallback,
+# so nothing shows until the camhal engine fails. Say it at upgrade time.
+_warn_about_lsc_block() {
+  local f=/etc/libcamera/ipa/simple/ov05c10.yaml
+  grep -qE '^[[:space:]]*-[[:space:]]*Lsc:' "$f" 2>/dev/null || return 0
+  cat <<MSG
+
+  WARNING: $f
+  still has an "Lsc" block. libcamera-ov05c10 0.7.2-5 has no such algorithm,
+  and the software ISP fallback does not start with it. Remove the block, or
+  take the new file from $f.pacnew.
+
+MSG
+}
+
+post_install() {
+  _systemd_running && systemctl daemon-reload >/dev/null 2>&1 || true
+  _retire_legacy_units
+  _warn_about_shadowed_tuning
+  systemctl enable hp-elitebook-x-g2i-camera.service >/dev/null 2>&1 || true
+
+  cat <<'MSG'
+HP EliteBook X G2i webcam installed.
+
+  Reboot required: the ov05c10 module cannot be swapped live (the intel_ipu7
+  stack hard-hangs the machine if unloaded while active), v4l2loopback must
+  reload to pick up exclusive_caps=1, and the ipu-bridge link frequency comes
+  from linux-omarchy.
+
+  After rebooting the camera appears as "HP EliteBook X G2i Webcam"
+  (/dev/video50) in Chrome, Firefox, OBS and the Omarchy screen recorder.
+
+  The default engine is Intel's hardware ISP (CamHAL) from the pinned runtime
+  in hp-elitebook-x-g2i-camhal-runtime. If it fails twice in a row the daemon
+  switches to the libcamera SoftISP engine until the next boot and says so in
+  the journal. See /usr/share/doc/hp-elitebook-x-g2i-camera/README.md.
+  Two things worth knowing up front:
+
+    * The service must stay enabled. It holds /dev/video50 open at all times so
+      the device keeps advertising capture-only, which is what makes Chrome
+      list it. Disable it without also reverting the modprobe drop-in and every
+      camera app will fail to open the device.
+
+    * The privacy LED lights only while an application is actually using the
+      camera; the sensor is powered down otherwise.
+MSG
+
+  _warn_about_predecessor
+}
+
+post_upgrade() {
+  if _systemd_running; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl try-restart hp-elitebook-x-g2i-camera.service >/dev/null 2>&1 || true
+  fi
+  _warn_about_predecessor
+  _warn_about_shadowed_tuning
+  _warn_about_lsc_block
+}
+
+pre_remove() {
+  systemctl disable hp-elitebook-x-g2i-camera.service >/dev/null 2>&1 || true
+  _systemd_running && systemctl stop hp-elitebook-x-g2i-camera.service >/dev/null 2>&1 || true
+}
+
+post_remove() {
+  echo "Removed. Reboot to drop exclusive_caps=1, or readers will fail with"
+  echo "VIDIOC_STREAMON: Input/output error while no writer is attached."
+}

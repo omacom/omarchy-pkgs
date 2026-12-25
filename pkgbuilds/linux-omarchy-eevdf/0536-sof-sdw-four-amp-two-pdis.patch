@@ -1,0 +1,181 @@
+From 32bcc482e4a6bc9fddc9180ee9c204cf30b2919a Mon Sep 17 00:00:00 2001
+From: Meir Dick <mdick85@gmail.com>
+Date: Thu, 3 Sep 2026 22:46:00 -0400
+Subject: [PATCH] ASoC: Intel: sof_sdw: split a four-amp TAS2783A link into two
+ PDIs
+
+Four TAS2783A mono amplifiers aggregated on one SoundWire link cannot
+be driven from a single two-channel PDI. The bus hands every peripheral
+on the link the same pair of slots, so all four amplifiers play the
+same channel and the machine has no stereo image at all.
+
+Give the amplifier dai_link two CPU DAI pins instead of one. Two pins
+select the sdca-2amp function topology, whose ALH multi-gateway copier
+duplicates the stereo stream to both PDIs, and the bus then packs the
+slots as [L, R, L, R] in codec-list order.
+
+How each amplifier takes its own channel depends on the BIOS. With SDCA
+SmartAmp function data (BIOS 01.02.02 on this board) every amplifier
+gets the whole port and its firmware posture selects the side. Without
+that data (BIOS 01.01.18) tas2783_init_seq gives every amplifier the
+same posture, and tas_sdw_hw_params() must give each one a single
+channel. Its check for that case covers two codecs on one PDI only, so
+add four codecs on two PDIs to it. The odd and even split by name
+prefix then follows the L, R, L, R codec list.
+
+The split is confined to board 8E86 by DMI, and to a playback link that
+carries exactly four TI TAS2783A parts (vendor 0x0102, part 0x0000), so
+no other machine changes behaviour. The board is named because the slot
+order follows the order of the amplifiers in its match table entry;
+another board with four of these parts can list them in another order.
+
+Tested on BIOS 01.02.02. The path without SmartAmp data is not tested:
+no machine with BIOS 01.01.18 was available.
+
+Depends on "soundwire: stream: append ports when a second DAI joins a
+stream"; without it the second PDI overwrites the first port's
+configuration and the link is silent.
+
+Signed-off-by: Meir Dick <mdick85@gmail.com>
+---
+ sound/soc/codecs/tas2783-sdw.c   | 32 +++++++++++++++++++++--
+ sound/soc/intel/boards/sof_sdw.c | 44 +++++++++++++++++++++++++++++++-
+ 2 files changed, 73 insertions(+), 3 deletions(-)
+
+diff --git a/sound/soc/codecs/tas2783-sdw.c b/sound/soc/codecs/tas2783-sdw.c
+index 1be7cf978..62bdf3786 100644
+--- a/sound/soc/codecs/tas2783-sdw.c
++++ b/sound/soc/codecs/tas2783-sdw.c
+@@ -959,6 +959,28 @@ static void tas_sdw_shutdown(struct snd_pcm_substream *substream,
+ 	snd_soc_dai_set_dma_data(dai, substream, NULL);
+ }
+ 
++/*
++ * True for the DAI link that sof_sdw makes for four amplifiers on one
++ * SoundWire link, split across two PDIs. Two links that carry two
++ * amplifiers each also have four codecs and two CPU DAIs; they are not
++ * this case, so check that every codec sits on our own link.
++ */
++static bool tas_four_amps_on_two_pdis(struct snd_soc_pcm_runtime *rtd,
++				      struct device *dev)
++{
++	struct snd_soc_dai *codec_dai;
++	int i;
++
++	if (rtd->dai_link->num_codecs != 4 || rtd->dai_link->num_cpus != 2)
++		return false;
++
++	for_each_rtd_codec_dais(rtd, i, codec_dai)
++		if (codec_dai->dev->parent != dev->parent)
++			return false;
++
++	return true;
++}
++
+ static s32 tas_sdw_hw_params(struct snd_pcm_substream *substream,
+ 			     struct snd_pcm_hw_params *params,
+ 			     struct snd_soc_dai *dai)
+@@ -970,6 +992,7 @@ static s32 tas_sdw_hw_params(struct snd_pcm_substream *substream,
+ 	struct sdw_port_config port_config = {0};
+ 	struct sdw_stream_runtime *sdw_stream;
+ 	struct sdw_slave *sdw_peripheral = tas_dev->sdw_peripheral;
++	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+ 	s32 ret, retry = 3;
+ 
+ 	if (!tas_dev->fw_dl_success) {
+@@ -1021,12 +1044,17 @@ static s32 tas_sdw_hw_params(struct snd_pcm_substream *substream,
+ 	 * in codec order in the DAI link.  Links with more amps than channels,
+ 	 * amps on separate links and platforms where the init table is
+ 	 * applied keep the full mask.
++	 *
++	 * Four amps on one link that sof_sdw split across two PDIs are the
++	 * same case twice: two amps for each PDI, one for each channel. The
++	 * codec list is L, R, L, R, so the odd and even split below still
++	 * gives each amp its side, and the slots come out [L, R, L, R].
+ 	 */
+ 	if (!tas_dev->sa_func_data &&
+ 	    substream->stream == SNDRV_PCM_STREAM_PLAYBACK &&
+ 	    params_channels(params) == 2 &&
+-	    snd_soc_substream_to_rtd(substream)->dai_link->num_codecs == 2 &&
+-	    snd_soc_substream_to_rtd(substream)->dai_link->num_cpus == 1 &&
++	    ((rtd->dai_link->num_codecs == 2 && rtd->dai_link->num_cpus == 1) ||
++	     tas_four_amps_on_two_pdis(rtd, tas_dev->dev)) &&
+ 	    component->name_prefix) {
+ 		const char *idx_str = strrchr(component->name_prefix, '-');
+ 		unsigned long idx;
+diff --git a/sound/soc/intel/boards/sof_sdw.c b/sound/soc/intel/boards/sof_sdw.c
+index 50ff39d08..5d8e7ead5 100644
+--- a/sound/soc/intel/boards/sof_sdw.c
++++ b/sound/soc/intel/boards/sof_sdw.c
+@@ -913,6 +913,24 @@ static const struct snd_soc_ops sdw_ops = {
+ 
+ static const char * const type_strings[] = {"SimpleJack", "SmartAmp", "SmartMic"};
+ 
++/*
++ * Boards whose four TAS2783A amplifiers share one SoundWire link and are
++ * listed L, R, L, R by physical side in their ACPI match table entry.
++ * create_sdw_dailink() splits that link across two PDIs. The slot order
++ * follows the codec list, so the split is right only for a board whose
++ * entry has that order; do not apply it to a board that is not here.
++ */
++static const struct dmi_system_id sof_sdw_four_amp_split_table[] = {
++	{
++		/* HP EliteBook X G2i and EliteBook X Flip G2i */
++		.matches = {
++			DMI_MATCH(DMI_SYS_VENDOR, "HP"),
++			DMI_EXACT_MATCH(DMI_BOARD_NAME, "8E86"),
++		},
++	},
++	{}
++};
++
+ static int create_sdw_dailink(struct snd_soc_card *card,
+ 			      struct asoc_sdw_dailink *sof_dai,
+ 			      struct snd_soc_dai_link **dai_links,
+@@ -960,6 +978,7 @@ static int create_sdw_dailink(struct snd_soc_card *card,
+ 		struct snd_soc_dai_link_component *platform;
+ 		int num_cpus = hweight32(sof_dai->link_mask[stream]);
+ 		int num_codecs = sof_dai->num_devs[stream];
++		bool split_amp_pdis = false;
+ 		int playback, capture;
+ 		int cur_link = 0;
+ 		int i = 0, j = 0;
+@@ -985,6 +1004,28 @@ static int create_sdw_dailink(struct snd_soc_card *card,
+ 		if (!name)
+ 			return -ENOMEM;
+ 
++		/*
++		 * Four TAS2783A mono amplifiers aggregated on one SoundWire
++		 * link (HP EliteBook X G2i, board 8E86, the only board in
++		 * sof_sdw_four_amp_split_table) cannot be driven from
++		 * a single 2ch PDI: the bus gives every peripheral the same
++		 * pair of slots, so all four play the same channel. Split them
++		 * across two CPU DAI pins. The ALH multi-gateway copier in the
++		 * resulting sdca-2amp topology duplicates the stereo stream to
++		 * both PDIs, and because the bus packs slots in codec-list
++		 * order - the match table lists the amplifiers L, R, L, R by
++		 * physical side - the slots come out [L, R, L, R] and each
++		 * amplifier's own channel mask selects its side.
++		 */
++		if (stream == SNDRV_PCM_STREAM_PLAYBACK && num_cpus == 1 &&
++		    num_codecs == 4 && sof_end->codec_info->vendor_id == 0x0102 &&
++		    sof_end->codec_info->part_id == 0x0000 &&
++		    dmi_first_match(sof_sdw_four_amp_split_table)) {
++			split_amp_pdis = true;
++			num_cpus = 2;
++			dev_dbg(dev, "four-amp TAS2783A link: splitting into 2 PDIs\n");
++		}
++
+ 		cpus = devm_kcalloc(dev, num_cpus, sizeof(*cpus), GFP_KERNEL);
+ 		if (!cpus)
+ 			return -ENOMEM;
+@@ -1005,7 +1046,8 @@ static int create_sdw_dailink(struct snd_soc_card *card,
+ 			if (!sof_end->dai_info->direction[stream])
+ 				continue;
+ 
+-			if (cur_link != sof_end->link_mask) {
++			if (cur_link != sof_end->link_mask ||
++			    (split_amp_pdis && j == 2)) {
+ 				int link_num = ffs(sof_end->link_mask) - 1;
+ 				int pin_num = intel_ctx->sdw_pin_index[link_num]++;
+ 
