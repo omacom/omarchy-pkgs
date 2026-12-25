@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Marco Ribeiro <marrbr@gmail.com>
+Date: Wed, 9 Dec 2026 22:10:00 -0300
+Subject: [PATCH] power: supply: surface_charger: Report the adapter's removal
+
+Reading the adapter's online property updates the state that the
+adapter event is checked against. When userspace reads it after the
+change but before SAM's adapter event arrives, the event finds nothing
+changed, so no change is reported and UPower keeps the adapter online.
+
+On the Surface Laptop 8 this happens on every removal: the USB-C port's
+power supply goes offline before SAM's adapter event arrives, and
+userspace reacting to it, such as a udev rule that reads every power
+supply's online property, can read the adapter in between. The adapter's
+online property already reads 0, but it never sends a change, so the
+desktop keeps showing the laptop charging until the adapter is plugged
+in again.
+
+Read SAM into a local value for the property and leave the state to the
+event path, and read the initial state at registration, so the first
+change after probe is reported too. If that first read fails, the
+adapter is not registered, where before it registered with an online
+property that could not be read.
+
+Tested on the Surface Laptop 8 13.8-inch: before, three removals sent
+no ADP1 change and UPower stayed online; after, both removals sent
+ONLINE=0 and UPower followed, and insertions still report as before.
+
+Fixes: e61ffb344591 ("power: supply: Add AC driver for Surface Aggregator Module")
+Signed-off-by: Marco Ribeiro <marrbr@gmail.com>
+Assisted-by: Claude:claude-opus-5-5
+---
+ drivers/power/supply/surface_charger.c | 34 +++++++++++++++-----------
+ 1 file changed, 20 insertions(+), 14 deletions(-)
+
+diff --git a/drivers/power/supply/surface_charger.c b/drivers/power/supply/surface_charger.c
+index d4bba6b..f14a79d 100644
+--- a/drivers/power/supply/surface_charger.c
++++ b/drivers/power/supply/surface_charger.c
+@@ -140,27 +140,28 @@ static int spwr_ac_get_property(struct power_supply *psy, enum power_supply_prop
+ 				union power_supply_propval *val)
+ {
+ 	struct spwr_ac_device *ac = power_supply_get_drvdata(psy);
++	__le32 psrc;
+ 	int status;
+ 
+-	mutex_lock(&ac->lock);
+-
+-	status = spwr_ac_update_unlocked(ac);
+-	if (status)
+-		goto out;
+-
+ 	switch (psp) {
+ 	case POWER_SUPPLY_PROP_ONLINE:
+-		val->intval = !!le32_to_cpu(ac->state);
+-		break;
++		/*
++		 * Leave ac->state to the event path. Updating it here hides a
++		 * change from spwr_ac_recheck() if the property is read before
++		 * SAM sends its adapter event, as userspace reacting to the
++		 * USB-C port's own change does, and the change is then never
++		 * reported.
++		 */
++		status = ssam_retry(ssam_bat_get_psrc, ac->sdev, &psrc);
++		if (status)
++			return status;
++
++		val->intval = !!le32_to_cpu(psrc);
++		return 0;
+ 
+ 	default:
+-		status = -EINVAL;
+-		goto out;
++		return -EINVAL;
+ 	}
+-
+-out:
+-	mutex_unlock(&ac->lock);
+-	return status;
+ }
+ 
+ 
+@@ -208,6 +209,11 @@ static int spwr_ac_register(struct spwr_ac_device *ac)
+ 	if ((le32_to_cpu(sta) & SAM_BATTERY_STA_OK) != SAM_BATTERY_STA_OK)
+ 		return -ENODEV;
+ 
++	/* Start from the current state, so the first change is reported. */
++	status = spwr_ac_update(ac);
++	if (status < 0)
++		return status;
++
+ 	psy_cfg.drv_data = ac;
+ 	psy_cfg.supplied_to = battery_supplied_to;
+ 	psy_cfg.num_supplicants = ARRAY_SIZE(battery_supplied_to);
+-- 
+2.56.1
+

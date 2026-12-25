@@ -1,0 +1,220 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ryan Murray <ryan@aurorasilicon.org>
+Date: Sat, 5 Dec 2026 12:59:07 +0000
+Subject: [PATCH] firmware: isp: collect camera ANE networks (ispane.afpp)
+
+Extend asahi_firmware.isp.ISPFWCollection to collect
+isp/afpp/<board>/ispane.afpp as apple/ispane-<board>.afpp during
+fallback archive rebuilds, validating board directory names, regular
+file type, size bounds, and conflicting duplicates.
+
+Add unit tests in tests/test_isp.py covering synthetic per-board
+collection, FWPackage and all_firmware.tar.gz round-trip, and
+rejection of invalid board names, empty files, and symlinks.
+
+Signed-off-by: Ryan Murray <ryan@aurorasilicon.org>
+
+(cherry picked from aurora-silicon/aurora-installer commit 71205759c0287dc455816775c74d4181e30215b4)
+[j604: limited to asahi_firmware/isp.py and tests/test_isp.py; adapted
+ test_isp.py to v0.9.2 FWPackage.close() and stdlib tarfile extraction
+ and a case-insensitive-safe invalid board name.]
+Signed-off-by: Dylan Ironside <dylan@dylanironside.io>
+---
+ asahi_firmware/isp.py | 58 +++++++++++++++++++++++++++++++-
+ tests/test_isp.py     | 78 ++++++++++++++++++++++++++++++++++++++++++-
+ 2 files changed, 134 insertions(+), 2 deletions(-)
+
+diff --git a/asahi_firmware/isp.py b/asahi_firmware/isp.py
+index a087ba0..f729c6d 100644
+--- a/asahi_firmware/isp.py
++++ b/asahi_firmware/isp.py
+@@ -1,11 +1,14 @@
+ # SPDX-License-Identifier: MIT
+-import struct, os, logging
++import struct, os, re, stat, logging
+ from collections import namedtuple
+ from .core import FWFile
+ 
+ SetFile = namedtuple('SetFile', ['sensor', 'magic', 'name', 'size', 'file_size'], defaults=[None])
+ 
+ ISP_PREFIX = "apple/isp_"
++ISP_ANE_BOARD_RE = re.compile(r"\A[a-z][a-z0-9]{0,31}\Z")
++ISP_ANE_FILENAME = "ispane.afpp"
++ISP_ANE_MAX_BYTES = 64 << 20
+ ISP_SETFILE_ALIGNMENT = 0x1000
+ ISP_SETFILES = [
+     SetFile(0x248, 0x18200103, "1820_01XX", 0x442c),
+@@ -78,10 +81,14 @@ def isp_setfile_header_check(hdr):
+         (hdr[7] == 0x3c00000)
+     )
+ 
++def isp_ane_firmware_name(board):
++    return f"apple/ispane-{board}.afpp"
++
+ class ISPFWCollection(object):
+     def __init__(self, source_path):
+         self.fwfiles = []
+         self.sources = {}
++        self.ane_sources = {}
+         self.load(source_path)
+ 
+     def extract_isp(self, data):
+@@ -146,7 +153,56 @@ class ISPFWCollection(object):
+ 
+         if not self.sources:
+             log.warning("Camera daemon not found, cannot extract ISP sensor tuning. Webcam output will be low quality.")
++
++        if os.path.isdir(source_path):
++            self._load_ane(source_path, files)
++
+         self.fwfiles = sorted(files.items())
+ 
++    def _load_ane(self, source_path, files):
++        isp_dir = os.path.join(source_path, "isp")
++        afpp_dir = os.path.join(isp_dir, "afpp")
++        try:
++            if not stat.S_ISDIR(os.lstat(isp_dir).st_mode):
++                return
++            if not stat.S_ISDIR(os.lstat(afpp_dir).st_mode):
++                return
++        except OSError:
++            return
++
++        for board in sorted(os.listdir(afpp_dir)):
++            if not ISP_ANE_BOARD_RE.match(board):
++                log.warning("isp-ane: Skipping invalid board directory %r", board)
++                continue
++            board_dir = os.path.join(afpp_dir, board)
++            try:
++                if not stat.S_ISDIR(os.lstat(board_dir).st_mode):
++                    continue
++            except OSError:
++                continue
++            afpp_path = os.path.join(board_dir, ISP_ANE_FILENAME)
++            try:
++                st = os.lstat(afpp_path)
++            except OSError:
++                continue
++            if not stat.S_ISREG(st.st_mode):
++                log.warning("isp-ane: Skipping non-regular file %s", afpp_path)
++                continue
++            if st.st_size <= 0 or st.st_size > ISP_ANE_MAX_BYTES:
++                log.warning("isp-ane: Skipping %s with invalid size %d", afpp_path, st.st_size)
++                continue
++            with open(afpp_path, "rb") as fd:
++                data = fd.read(ISP_ANE_MAX_BYTES + 1)
++            if not data or len(data) > ISP_ANE_MAX_BYTES:
++                log.warning("isp-ane: Skipping %s with invalid length %d", afpp_path, len(data))
++                continue
++            fw_name = isp_ane_firmware_name(board)
++            fwf = FWFile(fw_name, data)
++            if fw_name in files and files[fw_name] != fwf:
++                raise ValueError("Conflicting camera ANE network firmware")
++            self.ane_sources[board] = data
++            files[fw_name] = fwf
++            log.info("isp-ane: Collected %s (%d bytes)", fw_name, len(data))
++
+     def files(self):
+         return self.fwfiles
+diff --git a/tests/test_isp.py b/tests/test_isp.py
+index bb572ff..d83ef68 100644
+--- a/tests/test_isp.py
++++ b/tests/test_isp.py
+@@ -1,11 +1,13 @@
+ # SPDX-License-Identifier: MIT
++import io
++import os
+ import struct
+ import tarfile
+ import tempfile
+ import unittest
+ from pathlib import Path
+ 
+-from asahi_firmware.isp import ISPFWCollection, ISP_SETFILE_MAP
++from asahi_firmware.isp import ISPFWCollection, ISP_SETFILE_MAP, isp_ane_firmware_name
+ from asahi_firmware.core import FWPackage
+ 
+ 
+@@ -72,5 +74,79 @@ class CameraExtractionTests(unittest.TestCase):
+                 ISPFWCollection(root)
+ 
+ 
++    def test_isp_ane_collection_and_fallback_archive_round_trip(self):
++        # Synthetic bytes only: verify per-board isp/afpp/<board>/ispane.afpp
++        # is packaged as apple/ispane-<board>.afpp alongside ISP setfiles and
++        # survives a full all_firmware.tar.gz -> vendorfw rebuild.
++        for board in ('j604', 'j614s', 'j616s', 'j614c', 'j616c'):
++            with self.subTest(board=board), tempfile.TemporaryDirectory() as tmp:
++                root = Path(tmp)
++                payload = f'synthetic-ispane-{board}'.encode() * 128
++                afpp = root / 'isp' / 'afpp' / board / 'ispane.afpp'
++                afpp.parent.mkdir(parents=True)
++                afpp.write_bytes(payload)
++                daemon = root / 'appleh16camerad'
++                daemon.write_bytes(tuning(0x22240106))
++
++                collection = ISPFWCollection(root)
++                files = dict(collection.files())
++                expected_name = isp_ane_firmware_name(board)
++                self.assertEqual(expected_name, f'apple/ispane-{board}.afpp')
++                self.assertIn(expected_name, files)
++                self.assertIn('apple/isp_2224_01XX.dat', files)
++                self.assertEqual(files[expected_name].data, payload)
++                self.assertEqual(collection.ane_sources, {board: payload})
++
++                # Round-trip through FWPackage tar.
++                pkg_dir = root / 'pkg'
++                pkg_dir.mkdir()
++                pkg = FWPackage(str(pkg_dir))
++                pkg.add_files(collection.files())
++                pkg.close()
++                with tarfile.open(pkg_dir / 'firmware.tar') as archive:
++                    self.assertEqual(archive.extractfile(expected_name).read(), payload)
++
++                # Round-trip through all_firmware.tar.gz extraction.
++                raw_archive = root / 'all_firmware.tar.gz'
++                with tarfile.open(raw_archive, 'w:gz') as tar:
++                    info = tarfile.TarInfo(f'isp/afpp/{board}/ispane.afpp')
++                    info.size = len(payload)
++                    tar.addfile(info, io.BytesIO(payload))
++                extracted_dir = root / 'extracted'
++                extracted_dir.mkdir()
++                with tarfile.open(raw_archive, 'r:gz') as tar:
++                    tar.extractall(extracted_dir, filter='data')
++                rebuilt_files = dict(ISPFWCollection(extracted_dir).files())
++                self.assertEqual(set(rebuilt_files), {expected_name})
++                self.assertEqual(rebuilt_files[expected_name].data, payload)
++
++    def test_isp_ane_skips_invalid_board_empty_and_symlink_entries(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            root = Path(tmp)
++            afpp_root = root / 'isp' / 'afpp'
++            # Invalid board name (uppercase)
++            bad_name = afpp_root / 'BADBOARD' / 'ispane.afpp'
++            bad_name.parent.mkdir(parents=True)
++            bad_name.write_bytes(b'synthetic')
++            # Empty file
++            empty = afpp_root / 'j614s' / 'ispane.afpp'
++            empty.parent.mkdir(parents=True)
++            empty.write_bytes(b'')
++            # Symlink to a file outside
++            outside = root / 'outside.afpp'
++            outside.write_bytes(b'outside')
++            linked = afpp_root / 'j616c' / 'ispane.afpp'
++            linked.parent.mkdir(parents=True)
++            os.symlink(outside, linked)
++            # Valid sibling must still be collected
++            good = afpp_root / 'j616s' / 'ispane.afpp'
++            good.parent.mkdir(parents=True)
++            good.write_bytes(b'valid-ispane')
++
++            files = dict(ISPFWCollection(root).files())
++            self.assertEqual(set(files), {'apple/ispane-j616s.afpp'})
++            self.assertEqual(files['apple/ispane-j616s.afpp'].data, b'valid-ispane')
++
++
+ if __name__ == '__main__':
+     unittest.main()
+-- 
+2.55.0
+
