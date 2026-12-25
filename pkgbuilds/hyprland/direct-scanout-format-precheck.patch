@@ -1,0 +1,61 @@
+diff --git a/src/output/Monitor.cpp b/src/output/Monitor.cpp
+index 39e1d47..3d4d952 100644
+--- a/src/output/Monitor.cpp
++++ b/src/output/Monitor.cpp
+@@ -2075,8 +2075,28 @@ bool CMonitor::attemptDirectScanout() {
+     LOG(Log::TRACE, "attemptDirectScanout: surface {:x} passed, will attempt, buffer {} fmt: {} -> {} (mod {})", rc<uintptr_t>(PSURFACE.get()),
+         rc<uintptr_t>(PSURFACE->m_current.buffer.m_buffer.get()), m_drmFormat, params.format, params.modifier);
+ 
+-    // FIXME: make sure the buffer actually follows the available scanout dmabuf formats
+-    // and comes from the appropriate device. This may implode on multi-gpu!!
++    // Reject client buffers whose DRM format the output's scanout plane does not offer before
++    // mutating output state; otherwise setFormat() + rollback dirties AQ_OUTPUT_STATE_FORMAT and
++    // forces a modeset on every composed frame. Aquamarine adds LINEAR and INVALID to every plane
++    // format, so the modifier branch always matches there and this effectively checks DRM format.
++    if (m_lastScanout.expired() || m_drmFormat != params.format) {
++        if (const auto scanoutFormats = m_output->getRenderFormats(); !scanoutFormats.empty()) {
++            const bool formatSupported = std::ranges::any_of(scanoutFormats, [&](const auto& f) {
++                if (f.drmFormat != params.format)
++                    return false;
++                if (params.modifier == DRM_FORMAT_MOD_INVALID || f.modifiers.empty())
++                    return true;
++                return std::ranges::contains(f.modifiers, params.modifier) ||
++                       std::ranges::contains(f.modifiers, DRM_FORMAT_MOD_INVALID);
++            });
++            if (!formatSupported) {
++                LOG(Log::TRACE, "attemptDirectScanout: buffer format {} (mod {}) not supported by output scanout plane", params.format, params.modifier);
++                return false;
++            }
++        }
++    }
++
++    // FIXME: make sure the buffer comes from the appropriate device. This may implode on multi-gpu!!
+ 
+     // entering into scanout, so save monitor format
+     if (m_lastScanout.expired())
+@@ -2091,7 +2111,10 @@ bool CMonitor::attemptDirectScanout() {
+             return;
+ 
+         m_drmFormat = previousFormat;
+-        m_output->state->setFormat(previousFormat);
++        // Only call setFormat() if the format actually changed; calling it unconditionally
++        // dirties AQ_OUTPUT_STATE_FORMAT and forces a modeset on the next composed commit.
++        if (m_output->state->state().drmFormat != previousFormat)
++            m_output->state->setFormat(previousFormat);
+         m_output->state->setBuffer(previousBuffer);
+         m_output->state->setPresentationMode(previousPresentationMode);
+         m_output->state->resetExplicitFences();
+diff --git a/src/output/OutputCommitCoordinator.cpp b/src/output/OutputCommitCoordinator.cpp
+index 1338270..9102e3c 100644
+--- a/src/output/OutputCommitCoordinator.cpp
++++ b/src/output/OutputCommitCoordinator.cpp
+@@ -230,7 +230,8 @@ void COutputCommitCoordinator::failed(SFrame&& frame, bool rollbackSwapchain) {
+     if (frame.kind == FRAME_DIRECT_SCANOUT) {
+         if (frame.previousFormat) {
+             m_monitor->m_drmFormat = *frame.previousFormat;
+-            m_monitor->m_output->state->setFormat(*frame.previousFormat);
++            if (m_monitor->m_output->state->state().drmFormat != *frame.previousFormat)
++                m_monitor->m_output->state->setFormat(*frame.previousFormat);
+         }
+         m_monitor->m_output->state->setBuffer(nullptr);
+         m_monitor->m_lastScanout.reset();
