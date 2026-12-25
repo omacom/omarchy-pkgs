@@ -1,88 +1,59 @@
-diff --git a/drivers/acpi/button.c b/drivers/acpi/button.c
---- a/drivers/acpi/button.c
-+++ b/drivers/acpi/button.c
-@@ -170,6 +170,30 @@ static const struct dmi_system_id dmi_lid_quirks[] = {
- 	{}
- };
+diff --git a/drivers/acpi/device_pm.c b/drivers/acpi/device_pm.c
+index d975700..5046912 100644
+--- a/drivers/acpi/device_pm.c
++++ b/drivers/acpi/device_pm.c
+@@ -13,6 +13,7 @@
+ #define pr_fmt(fmt) "PM: " fmt
  
-+/*
-+ * On these Apple MacBooks, DSDT LID0._PSW(1) sets EC.EWLO=1; if the system
-+ * enters ACPI S3 while the lid is already open (EC.ELSW=1), the Apple EC
-+ * fires the lid wake GPE (~3 s into S3) and immediately wakes the machine.
-+ * Suppress LID0 wakeup during ACPI S3 only when the lid is open on entry,
-+ * restoring it on resume so closed-lid wake-on-open and S4 hibernation
-+ * wakeup keep working.
-+ */
-+static const struct dmi_system_id dmi_lid_no_open_s3_wake[] = {
-+	{
-+		.matches = {
-+			DMI_MATCH(DMI_SYS_VENDOR, "Apple Inc."),
-+			DMI_EXACT_MATCH(DMI_PRODUCT_NAME, "MacBookPro14,2"),
-+		},
-+	},
-+	{
-+		.matches = {
-+			DMI_MATCH(DMI_SYS_VENDOR, "Apple Inc."),
-+			DMI_EXACT_MATCH(DMI_PRODUCT_NAME, "MacBookPro11,5"),
-+		},
-+	},
-+	{}
-+};
+ #include <linux/acpi.h>
++#include <linux/dmi.h>
+ #include <linux/export.h>
+ #include <linux/mutex.h>
+ #include <linux/pm_qos.h>
+@@ -20,6 +21,8 @@
+ #include <linux/pm_runtime.h>
+ #include <linux/suspend.h>
+ 
++#include <acpi/button.h>
 +
- static int acpi_button_probe(struct platform_device *pdev);
- static void acpi_button_remove(struct platform_device *pdev);
+ #include "fan.h"
+ #include "internal.h"
  
-@@ -205,6 +229,7 @@ struct acpi_button {
- 	bool suspended;
- 	bool lid_state_initialized;
- 	bool gpe_enabled;
-+	bool lid_wake_suppressed;
- };
- 
- static long lid_init_state = -1;
-@@ -518,8 +543,29 @@ static u32 acpi_button_event(void *data)
- static int acpi_button_suspend(struct device *dev)
- {
- 	struct acpi_button *button = dev_get_drvdata(dev);
-+	int ret;
- 
- 	button->suspended = true;
-+	if (button->lid_wake_suppressed) {
-+		ret = device_set_wakeup_enable(dev, true);
-+		if (ret)
-+			dev_warn(dev, "Failed to restore lid wakeup before suspend: %d\n",
-+				 ret);
-+		else
-+			button->lid_wake_suppressed = false;
-+	}
-+	if (button->type == ACPI_BUTTON_TYPE_LID &&
-+	    acpi_target_system_state() == ACPI_STATE_S3 &&
-+	    device_may_wakeup(dev) &&
-+	    dmi_check_system(dmi_lid_no_open_s3_wake) &&
-+	    acpi_lid_evaluate_state(button->adev->handle) > 0) {
-+		ret = device_set_wakeup_enable(dev, false);
-+		if (ret)
-+			dev_warn(dev, "Failed to suppress open-lid S3 wakeup: %d\n",
-+				 ret);
-+		else
-+			button->lid_wake_suppressed = true;
-+	}
- 	return 0;
+@@ -1210,6 +1213,24 @@ int acpi_subsys_suspend(struct device *dev)
  }
+ EXPORT_SYMBOL_GPL(acpi_subsys_suspend);
  
-@@ -529,6 +575,15 @@ static int acpi_button_resume(struct device *dev)
- 	struct input_dev *input;
- 
- 	button->suspended = false;
-+	if (button->lid_wake_suppressed) {
-+		int ret = device_set_wakeup_enable(dev, true);
++/* On these Macs, arming _PSW with the lid already open can wake S3
++ * immediately. Skip arming for this transition only, preserving user policy.
++ */
++static bool acpi_skip_open_lid_wake(struct device *dev)
++{
++	struct acpi_device *adev = ACPI_COMPANION(dev);
++	unsigned long long open;
 +
-+		if (ret)
-+			dev_warn(dev, "Failed to restore lid wakeup on resume: %d\n",
-+				 ret);
-+		else
-+			button->lid_wake_suppressed = false;
-+	}
- 	if (button->type == ACPI_BUTTON_TYPE_LID) {
- 		button->last_state = !!acpi_lid_evaluate_state(ACPI_HANDLE(dev));
- 		button->last_time = ktime_get();
++	if (!adev || acpi_target_system_state() != ACPI_STATE_S3 ||
++	    !acpi_dev_hid_uid_match(adev, ACPI_BUTTON_HID_LID, NULL) ||
++	    !dmi_match(DMI_SYS_VENDOR, "Apple Inc.") ||
++	    !(dmi_match(DMI_PRODUCT_NAME, "MacBookPro14,2") ||
++	      dmi_match(DMI_PRODUCT_NAME, "MacBookPro11,5")))
++		return false;
++
++	return ACPI_SUCCESS(acpi_evaluate_integer(adev->handle, "_LID", NULL, &open)) && open;
++}
++
+ /**
+  * acpi_subsys_suspend_late - Suspend device using ACPI.
+  * @dev: Device to suspend.
+@@ -1225,7 +1246,11 @@ int acpi_subsys_suspend_late(struct device *dev)
+ 		return 0;
+ 
+ 	ret = pm_generic_suspend_late(dev);
+-	return ret ? ret : acpi_dev_suspend(dev, device_may_wakeup(dev));
++	if (ret)
++		return ret;
++
++	return acpi_dev_suspend(dev, device_may_wakeup(dev) &&
++				!acpi_skip_open_lid_wake(dev));
+ }
+ EXPORT_SYMBOL_GPL(acpi_subsys_suspend_late);
+ 
