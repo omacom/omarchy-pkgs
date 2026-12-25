@@ -473,7 +473,7 @@ for a cancelled one, [check the channel](#check-that-a-version-is-live).
 | `rebuild` | No artifact existed; built during this run |
 | `already-published` | `edge` already held this version; nothing done |
 | `build-failed` | No artifact: the build failed, or the artifact expired |
-| `artifact-download-failed` | The artifact exists but could not be fetched or unpacked |
+| `artifact-download-failed` | The artifact could not be looked up, fetched, or unpacked |
 | `built`, `native-rebuild`, `native-build-failed` | Written by earlier versions of the workflow: built during the run, or failed to |
 
 `slots[].status` is `published` or `failed`. An empty `slots` means the run

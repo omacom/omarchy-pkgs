@@ -414,7 +414,18 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
         raise
 
 
-_RETRY_STATUSES = {429, 500, 502, 503, 504}
+_RETRY_STATUSES = {408, 429, 500, 502, 503, 504}
+
+
+def _retry_delay(attempt: int, retry_after: str | None = None) -> float:
+    if retry_after:
+        try:
+            secs = float(retry_after.strip())
+            if secs > 0:
+                return min(secs, 60.0)
+        except ValueError:
+            pass
+    return float(min(2**attempt, 8))
 
 
 def http_req(
@@ -437,10 +448,11 @@ def http_req(
             try:
                 body = exc.read()
                 code = exc.code
+                retry_after = exc.headers.get("Retry-After") if exc.headers else None
             finally:
                 exc.close()
             if code in _RETRY_STATUSES and attempt + 1 < attempts:
-                time.sleep(min(2**attempt, 8))
+                time.sleep(_retry_delay(attempt, retry_after))
                 continue
             return code, body
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
