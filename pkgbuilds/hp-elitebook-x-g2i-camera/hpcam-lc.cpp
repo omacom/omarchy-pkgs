@@ -604,6 +604,8 @@ Config loadConfig()
 	c.camH = (unsigned)envLong("CAM_H", 1808);
 	c.fps = (unsigned)envLong("FPS", 30);
 	c.idleStop = (int)envLong("IDLE_STOP", 5);
+	if (c.idleStop < 0)
+		c.idleStop = 0; /* stop at once; a negative value must not wrap */
 	c.pollMs = (int)(envDouble("POLL", 1.0) * 1000);
 	c.blackMs = (int)envLong("BLACK_MS", 200);
 	c.frameTimeoutMs = (int)envLong("FRAME_TIMEOUT", 5) * 1000;
