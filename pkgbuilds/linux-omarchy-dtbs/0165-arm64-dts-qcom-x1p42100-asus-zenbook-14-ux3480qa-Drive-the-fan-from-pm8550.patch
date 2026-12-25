@@ -1,0 +1,192 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lee Stabler <7979680+Jewbacca74@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 12:27:51 -0500
+Subject: [PATCH] arm64: dts: qcom: x1p42100-asus-zenbook-14-ux3480qa: Drive
+ the fan from pm8550
+
+With the SECC fan curve from 0137, a sustained all-core load at 2.96 GHz
+still ends in an EC hard power-off on BIOS UX3480QA.304
+(omacom/omarchy#22336). The CPU top sensors settle at 65-68 C, just
+under the 70 C step, so the fan holds at 45% while the board keeps
+heating; in the logged run the last sample, 47 s in, had pm8550 at
+62.7 C. pm8550 is a proxy here: the sensor the EC acts on is not known.
+
+pm8550-thermal can't carry fan trips itself: on this TEMP_GEN2 v2.0
+PMIC, spmi-temp-alarm writes every trip of its zone into the
+over-temperature stage registers (80 C and up), and with a 50 C trip it
+fails to probe ("invalid TEMP_DAC temp = 50000"). So read the same
+pm8550 die temperature through the ADC (pmk8550_vadc
+ADC5_GEN3_DIE_TEMP(1), the channel temp-alarm already uses; the ADC
+serializes reads) with generic-adc-thermal, in a zone of its own polled
+once a second:
+
+- active trips at 52/55/57/60 C drive the fan at 20/45/75/100%
+  (3 C hysteresis); whichever zone asks for more fan wins
+- a passive trip at 60.5 C (1.5 C hysteresis) lets step_wise throttle
+  both CPU clusters, polled every 200 ms while it is crossed (as the
+  CPU zones do), and releases below 59 C
+
+pm8550-thermal compiles byte-identical. The Vivobook S5x08 dtsi deletes
+the new sensor and zone, so its four DTBs are byte-identical before and
+after.
+
+Measured on UX3480QA (BIOS UX3480QA.304) from test boot images, with the
+same 8-core floating-point load as the original failure, balanced
+profile. The first "after" run is this patch on 7.3.8-29-omarchy; the
+others are from 7.3.8-26-omarchy with the same fan curve and passive trip
+temperature, and the 1122 s and everyday-load runs polled the passive
+trip every 1 s.
+
+- before, on battery on a lap, starting at pm8550 44.8 C: power-off
+  after 47 s (fan held at 45%)
+- after, on battery, starting at pm8550 47.6 C: no power-off in 1500 s;
+  fan at 100% from 31 s, pm8550 at 58.2-60.7 C after the first minute
+  without climbing. The passive trip engaged 19 times for 10-19 s each
+  (19% of samples); the clusters averaged 2857 and 2911 MHz
+- after, on battery on a lapdesk on a table, starting at 47.8 C: no
+  power-off in 1122 s; fan at 45% from 15 s and 100% from 35 s, pm8550
+  at 59.4-60.3 C until 69 s and 57.5-59.4 C after, CPUs at 2956 MHz.
+  The passive trip (60.5 C) was not reached
+- passive trip lowered to 55 C at runtime, on battery: throttling
+  engaged at the next sample after pm8550 crossed 55 C, peaked at
+  56.0 C within 10 s and held 54.8-56.8 C to the 240 s limit
+- suspend/resume: after an 11 min deep suspend, a 75 s load stepped the
+  fan through 20/32/45/75% again; the 75% step came from pm8550 (57.3 C)
+- everyday load while charging: light work ran the fan on 22% of
+  samples at 20% (two starts in 10 min), moderate work mostly at 20%;
+  an earlier first step of 45% at 50 C ran it at 45% under both
+
+Not tested: a patched run on a lap, sustained load while charging,
+power-saver with the new zone, and the UX3480QAB, which uses the same
+tree.
+
+Assisted-by: Claude:claude-opus-5-5
+Assisted-by: Claude:claude-opus-5-6
+Signed-off-by: Lee Stabler <7979680+Jewbacca74@users.noreply.github.com>
+---
+ .../dts/qcom/x126100-asus-vivobook-s5x08.dtsi |  8 ++
+ .../x1p42100-asus-zenbook-14-ux3480qa.dts     | 92 +++++++++++++++++++
+ 2 files changed, 100 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/x126100-asus-vivobook-s5x08.dtsi b/arch/arm64/boot/dts/qcom/x126100-asus-vivobook-s5x08.dtsi
+index 42fac63..469991c 100644
+--- a/arch/arm64/boot/dts/qcom/x126100-asus-vivobook-s5x08.dtsi
++++ b/arch/arm64/boot/dts/qcom/x126100-asus-vivobook-s5x08.dtsi
+@@ -152,3 +152,11 @@ EC_DROP_FAN_COOLING(cpu1-1-top-thermal);
+ EC_DROP_FAN_COOLING(cpu1-2-top-thermal);
+ EC_DROP_FAN_COOLING(cpu1-3-top-thermal);
+ EC_DROP_FAN_COOLING(gpuss-0-thermal);
++
++/ {
++	/delete-node/ pm8550-die-thermal-sensor;
++};
++
++&{/thermal-zones} {
++	/delete-node/ pm8550-fan-thermal;
++};
+diff --git a/arch/arm64/boot/dts/qcom/x1p42100-asus-zenbook-14-ux3480qa.dts b/arch/arm64/boot/dts/qcom/x1p42100-asus-zenbook-14-ux3480qa.dts
+index 8ce8616..a4b1472 100644
+--- a/arch/arm64/boot/dts/qcom/x1p42100-asus-zenbook-14-ux3480qa.dts
++++ b/arch/arm64/boot/dts/qcom/x1p42100-asus-zenbook-14-ux3480qa.dts
+@@ -641,6 +641,98 @@ EC_FAN_COOLING(cpu1-2-top-thermal, cpu1_2);
+ EC_FAN_COOLING(cpu1-3-top-thermal, cpu1_3);
+ EC_FAN_COOLING(gpuss-0-thermal, gpuss_0);
+ 
++/*
++ * Under a sustained all-core load at 2.96 GHz the CPU top sensors settle at
++ * 65-68 C, just under the 70 C step, so the fan holds at 45% while the board
++ * keeps heating until the EC cuts power, seen with pm8550 at about 62.7 C
++ * (BIOS UX3480QA.304).
++ *
++ * pm8550-thermal can't carry fan trips: on this TEMP_GEN2 v2.0 PMIC,
++ * spmi-temp-alarm writes every trip of its zone into the over-temperature
++ * stage registers (80 C and up) and fails to probe otherwise. So read the
++ * same die temperature through the ADC with generic-adc-thermal, in a zone
++ * of its own, and drive the fan from it too (20% at 52 C to 100% at 60 C).
++ * Whichever zone asks for more fan wins. From 60.5 C step_wise also
++ * throttles both CPU clusters, releasing below 59 C.
++ */
++/ {
++	pm8550_die_sensor: pm8550-die-thermal-sensor {
++		compatible = "generic-adc-thermal";
++		#thermal-sensor-cells = <0>;
++		io-channels = <&pmk8550_vadc ADC5_GEN3_DIE_TEMP(1)>;
++		io-channel-names = "sensor-channel";
++	};
++};
++
++&{/thermal-zones} {
++	pm8550-fan-thermal {
++		polling-delay-passive = <200>;
++		polling-delay = <1000>;
++
++		thermal-sensors = <&pm8550_die_sensor>;
++
++		trips {
++			pm8550_fan_active0: active0 {
++				temperature = <52000>;
++				hysteresis = <3000>;
++				type = "active";
++			};
++
++			pm8550_fan_active1: active1 {
++				temperature = <55000>;
++				hysteresis = <3000>;
++				type = "active";
++			};
++
++			pm8550_fan_active2: active2 {
++				temperature = <57000>;
++				hysteresis = <3000>;
++				type = "active";
++			};
++
++			pm8550_fan_active3: active3 {
++				temperature = <60000>;
++				hysteresis = <3000>;
++				type = "active";
++			};
++
++			pm8550_fan_alert: passive0 {
++				temperature = <60500>;
++				hysteresis = <1500>;
++				type = "passive";
++			};
++		};
++
++		cooling-maps {
++			map-active0 {
++				trip = <&pm8550_fan_active0>;
++				cooling-device = <&ux3480qa_ec 20 20>;
++			};
++
++			map-active1 {
++				trip = <&pm8550_fan_active1>;
++				cooling-device = <&ux3480qa_ec 45 45>;
++			};
++
++			map-active2 {
++				trip = <&pm8550_fan_active2>;
++				cooling-device = <&ux3480qa_ec 75 75>;
++			};
++
++			map-active3 {
++				trip = <&pm8550_fan_active3>;
++				cooling-device = <&ux3480qa_ec 100 100>;
++			};
++
++			map-passive0 {
++				trip = <&pm8550_fan_alert>;
++				cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
++						 <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++			};
++		};
++	};
++};
++
+ /*
+  * The Zenbook 14 UX3480QAB (BIOS UX3480QAB.304) resets, with no panic, about
+  * half a second after qcom_aoss binds while these CoreSight blocks are on.
+-- 
+2.56.1
+
