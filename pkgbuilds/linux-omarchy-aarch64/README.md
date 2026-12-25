@@ -1028,8 +1028,10 @@ Three cases keep their normal system and runtime PM paths.
 - MediaTek v2 can leave a dead host inaccessible after a failed low-power
   exit. Suspend must still check for that state and resume must still try
   to power the host back up.
-- A USB debug port (DbC) can keep polling registers after the host dies.
-  Suspend must drain that work or fail before the controller loses power.
+- An active USB debug port (DbC) can keep polling registers after the host
+  dies. Suspend must drain that work or fail before power is cut. A port
+  stopped for suspend still needs its matching resume. A disabled port
+  with no pending restart can safely take the shortcut.
 - Platform PM quirks may need to undo work from suspend. On Renesas RZ/G3E,
   resume must release the shared reset even if the host died during sleep.
 

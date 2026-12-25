@@ -19,40 +19,54 @@ can mark the host dead with its power domain still off. Suspend must
 still reject an inaccessible host and resume must attempt to bring
 the domain back up. Runtime PM stays unsupported on these hosts.
 
-Keep hosts with a debug capability on the normal path so suspend can
-drain DbC work or fail before the controller loses power. Also keep
-platform PM quirks paired. On RZ/G3E, resume must deassert the shared
-reset even if the host died after suspend asserted it.
+An allocated debug port can be disabled. Check its state under the
+same locks used to start and stop it. Leave active ports on the normal
+path so suspend can drain debug work or fail before power is cut.
+A port stopped by suspend also looks disabled, so preserve its resume
+path when a restart is pending.
+
+Keep platform PM quirks paired. On RZ/G3E, resume must deassert the
+shared reset even if the host died after suspend asserted it.
 
 Link: https://github.com/omacom/omarchy/issues/18970#issuecomment-6991208684
 Link: https://github.com/omacom/omarchy-pkgs/pull/5562
 Assisted-by: LLM
 ---
 diff --git a/drivers/usb/host/xhci-plat.c b/drivers/usb/host/xhci-plat.c
-index e5ca61c96aea..23080344044d 100644
+index e5ca61c96aea..7271f4ef984a 100644
 --- a/drivers/usb/host/xhci-plat.c
 +++ b/drivers/usb/host/xhci-plat.c
-@@ -592,6 +592,19 @@ void xhci_plat_remove(struct platform_device *dev)
+@@ -592,6 +592,29 @@ void xhci_plat_remove(struct platform_device *dev)
  }
  EXPORT_SYMBOL_GPL(xhci_plat_remove);
  
 +static bool xhci_plat_skip_dead_host(struct usb_hcd *hcd)
 +{
 +	struct xhci_plat_priv *priv = hcd_to_xhci_priv(hcd);
-+	struct xhci_hcd *xhci = hcd_to_xhci(hcd);
++	struct xhci_dbc *dbc = hcd_to_xhci(hcd)->dbc;
++
++	/* Preserve MediaTek power handling and paired platform PM hooks. */
++	if (!HCD_DEAD(hcd) || priv->is_mtk_v2 || priv->suspend_quirk ||
++	    priv->resume_quirk || priv->post_resume_quirk)
++		return false;
++
++	if (!dbc)
++		return true;
 +
 +	/*
-+	 * Keep the normal PM path for MediaTek power domains, DbC work
-+	 * and paired platform operations such as the RZ/G3E reset.
++	 * A debug port exists even before it is enabled. Keep the normal
++	 * path if a worker can still poll registers or suspend stopped
++	 * the port and left it waiting for xhci_dbc_resume().
 +	 */
-+	return HCD_DEAD(hcd) && !priv->is_mtk_v2 && !xhci->dbc &&
-+	       !priv->suspend_quirk && !priv->resume_quirk && !priv->post_resume_quirk;
++	guard(mutex)(&dbc->enable_mutex);
++	guard(spinlock_irqsave)(&dbc->lock);
++	return dbc->state == DS_DISABLED && !dbc->resume_required;
 +}
 +
  static int xhci_plat_suspend_common(struct device *dev)
  {
  	struct usb_hcd	*hcd = dev_get_drvdata(dev);
-@@ -604,6 +617,11 @@ static int xhci_plat_suspend_common(struct device *dev)
+@@ -604,6 +627,11 @@ static int xhci_plat_suspend_common(struct device *dev)
  		if (ret < 0)
  			return ret;
  	}
@@ -64,7 +78,7 @@ index e5ca61c96aea..23080344044d 100644
  	if (priv->is_mtk_v2 && !HCD_HW_ACCESSIBLE(hcd))
  		return -ESHUTDOWN;
  
-@@ -631,6 +649,7 @@ static int xhci_plat_suspend_common(struct device *dev)
+@@ -631,6 +659,7 @@ static int xhci_plat_suspend_common(struct device *dev)
  		}
  	}
  
@@ -72,7 +86,7 @@ index e5ca61c96aea..23080344044d 100644
  	if (!device_may_wakeup(dev) && (xhci->quirks & XHCI_SUSPEND_RESUME_CLKS)) {
  		clk_disable_unprepare(xhci->clk);
  		clk_disable_unprepare(xhci->reg_clk);
-@@ -677,6 +696,9 @@ static int xhci_plat_resume_common(struct device *dev, bool power_lost)
+@@ -677,6 +706,9 @@ static int xhci_plat_resume_common(struct device *dev, bool power_lost)
  		}
  	}
  
@@ -82,7 +96,7 @@ index e5ca61c96aea..23080344044d 100644
  	if (priv->is_mtk_v2) {
  		ret = xhci_mtk_exit_lps(xhci);
  		if (ret)
-@@ -759,6 +781,9 @@ static int __maybe_unused xhci_plat_runtime_suspend(struct device *dev)
+@@ -759,6 +791,9 @@ static int __maybe_unused xhci_plat_runtime_suspend(struct device *dev)
  	if (priv->is_mtk_v2)
  		return -EOPNOTSUPP;
  
@@ -92,7 +106,7 @@ index e5ca61c96aea..23080344044d 100644
  	ret = xhci_priv_suspend_quirk(hcd);
  	if (ret)
  		return ret;
-@@ -779,6 +804,9 @@ static int __maybe_unused xhci_plat_runtime_resume(struct device *dev)
+@@ -779,6 +814,9 @@ static int __maybe_unused xhci_plat_runtime_resume(struct device *dev)
  	if (priv->is_mtk_v2)
  		return -EOPNOTSUPP;
  
