@@ -9,9 +9,10 @@ for FEX on Apple Silicon Macs running `linux-aurora`.
   `vulkan-aurora` (allowing independent `pkgrel` rebuilds), with exact runtime
   `epoch:pkgver` pinning.
 - Ships the Mesa overlay lower layer as a read-only EROFS image loop-mounted
-  at `/run/aurora-fex-mesa/layer` rather than a mutable directory, so
-  `pacman -Syu` / `omarchy update` can replace the image atomically while x86
-  programs and background daemons stay running on the unlinked old inode.
+  at `/usr/share/guestos/aurora-fex-mesa-layer` rather than unpacked files in
+  a mutable directory, so `pacman -Syu` / `omarchy update` can replace the
+  image atomically while x86 programs and background daemons stay running on
+  the unlinked old inode.
 - Uses the Arch guest root layout (`x86_64` in `/usr/lib`, `i686` in
   `/usr/lib32`, no `usr/lib64`), bundles the `libdisplay-info` SONAME linked by
   `libvulkan_aurora.so` for both architectures, and ships

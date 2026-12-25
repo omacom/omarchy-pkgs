@@ -24,10 +24,6 @@ OUR_OPTS = (
     'ro,nosuid,nodev,relatime,'
     'lowerdir=/usr/share/guestos/aurora-fex-mesa-layer:/usr/share/guestos/fex-mesa,uuid=on'
 )
-EROFS_OUR_OPTS = (
-    'ro,nosuid,nodev,relatime,'
-    'lowerdir=/run/aurora-fex-mesa/layer:/usr/share/guestos/fex-mesa,uuid=on'
-)
 CUSTOM_EXT4_OPTS = 'rw,relatime'
 CUSTOM_LAYER_OVERLAY_OPTS = (
     'ro,relatime,'
@@ -65,8 +61,8 @@ class UpgradeHarness:
         self.state_file = root / 'state.json'
         self.provider = root / 'provider'
         self.image = root / 'aurora-fex-mesa-layer.erofs'
+        self.layer_dir: Path | None = None
         self.run_dir = root / 'run'
-        self.layer_mount = self.run_dir / 'aurora-fex-mesa' / 'layer'
         self.fex_dir = self.run_dir / 'fex-emu'
         self.rootfs = self.fex_dir / 'rootfs'
         self.config = self.fex_dir / 'Config.json'
@@ -79,7 +75,6 @@ class UpgradeHarness:
         self.state_active = self.run_dir / 'aurora-fex-mesa.upgrade-active'
         self.proc_root = root / 'proc'
         self.provider.mkdir(parents=True)
-        self.image.write_bytes(b'erofs-fixture')
         self.fex_dir.mkdir(parents=True)
         self.systemd_dir.mkdir(parents=True)
         self.unit_file.parent.mkdir(parents=True)
@@ -110,6 +105,12 @@ class UpgradeHarness:
         }
         self._save()
         self._install_stubs()
+
+    def enable_erofs_mode(self) -> Path:
+        self.layer_dir = self.root / 'layer'
+        self.layer_dir.mkdir(parents=True, exist_ok=True)
+        self.image.write_bytes(b'erofs-fixture')
+        return self.layer_dir
 
     def _save(self):
         self.state_file.write_text(json.dumps(self.state), encoding='utf-8')
@@ -272,20 +273,11 @@ rc = 0
 def top_of(rows):
     parents = {{m['parent'] for m in rows}}
     return next((m for m in rows if m['id'] not in parents), None)
-def is_erofs(m):
-    if not m or m['fstype'] != 'overlay' or m['fsroot'] != '/':
-        return False
-    o = ',' + m['opts'] + ','
-    if f',lowerdir={str(self.layer_mount)}:/usr/share/guestos/fex-mesa,' not in o and ',lowerdir=/run/aurora-fex-mesa/layer:/usr/share/guestos/fex-mesa,' not in o:
-        return False
-    return ',upperdir=' not in o and ',workdir=' not in o and ',lowerdir+=' not in o
 def is_ours(m):
-    if is_erofs(m):
-        return True
     if not m or m['fstype'] != 'overlay' or m['fsroot'] != '/':
         return False
     o = ',' + m['opts'] + ','
-    if ',lowerdir=/usr/share/guestos/aurora-fex-mesa-layer:/usr/share/guestos/fex-mesa,' not in o:
+    if ',lowerdir=/usr/share/guestos/aurora-fex-mesa-layer:/usr/share/guestos/fex-mesa,' not in o and f',lowerdir={str(self.root / "layer")}:/usr/share/guestos/fex-mesa,' not in o:
         return False
     return ',upperdir=' not in o and ',workdir=' not in o and ',lowerdir+=' not in o
 def marker_matches():
@@ -322,18 +314,21 @@ elif cmd == 'stop':
         prows = s['mounts'].get(provider, [])
         ptop = top_of(prows)
         if ptop:
-            if not is_ours(ptop) or (not is_erofs(ptop) and provider in s.get('busy_targets', [])):
+            lpath = {str(self.root / "layer")!r}
+            lrows = s['mounts'].get(lpath, [])
+            ltop = top_of(lrows)
+            erofs_backed = bool(ltop and ltop.get('fstype') == 'erofs')
+            has_child = any(t.startswith(provider + '/') or t.startswith(lpath + '/') for t in s['mounts'])
+            if not is_ours(ptop) or ((not erofs_backed or has_child) and provider in s.get('busy_targets', [])):
                 s['unit_state'] = 'failed'
             else:
                 prows.remove(ptop)
                 if not prows:
                     s['mounts'].pop(provider, None)
-                lrows = s['mounts'].get({str(self.layer_mount)!r}, [])
-                ltop = top_of(lrows)
-                if ltop and ltop.get('fstype') == 'erofs':
+                if erofs_backed and not has_child:
                     lrows.remove(ltop)
                     if not lrows:
-                        s['mounts'].pop({str(self.layer_mount)!r}, None)
+                        s['mounts'].pop(lpath, None)
                 rrows = s['mounts'].get(rootfs, [])
                 rtop = top_of(rrows)
                 expected_cfg = json.dumps({{'Config': {{'RootFS': rootfs}}}}, indent=2) + '\\n'
@@ -377,7 +372,8 @@ sys.exit(rc)
     def _rewrite_ctl(self, script: str) -> str:
         script = script.replace('PROVIDER=/usr/share/guestos/aurora-fex-mesa', f'PROVIDER={shlex.quote(str(self.provider))}')
         script = script.replace('IMAGE=/usr/share/guestos/aurora-fex-mesa-layer.erofs', f'IMAGE={shlex.quote(str(self.image))}')
-        script = script.replace('LAYER_MOUNT=/run/aurora-fex-mesa/layer', f'LAYER_MOUNT={shlex.quote(str(self.layer_mount))}')
+        if self.layer_dir is not None:
+            script = script.replace('LAYER=/usr/share/guestos/aurora-fex-mesa-layer', f'LAYER={shlex.quote(str(self.layer_dir))}')
         script = script.replace('ROOTFS=/run/fex-emu/rootfs', f'ROOTFS={shlex.quote(str(self.rootfs))}')
         script = script.replace('CONFIG=/run/fex-emu/Config.json', f'CONFIG={shlex.quote(str(self.config))}')
         script = script.replace('MANAGED_MARKER=/run/fex-emu/.aurora-managed-config', f'MANAGED_MARKER={shlex.quote(str(self.managed_marker))}')
@@ -456,6 +452,7 @@ class UpgradeLifecycleTests(unittest.TestCase):
     def test_start_and_stop_enforce_provider_ownership_and_tx_lock(self):
         with tempfile.TemporaryDirectory(prefix='mesa ctl ') as tmp:
             h = UpgradeHarness(Path(tmp))
+            h.enable_erofs_mode()
             foreign = mnt(200, 10, 'ext4', '/', CUSTOM_EXT4_OPTS)
             h.state['mounts'][str(h.provider)] = [foreign]
             h._save()
@@ -964,17 +961,23 @@ class UpgradeLifecycleTests(unittest.TestCase):
                 self.assertFalse(h.state_upgrade.exists())
                 self.assertFalse(h.state_active.exists())
 
-    def test_erofs_live_upgrade_succeeds_while_rootfs_and_provider_are_busy(self):
+    def test_erofs_live_upgrade_succeeds_while_rootfs_provider_and_docker_overlay2_are_busy(self):
         with tempfile.TemporaryDirectory(prefix='mesa erofs_up ') as tmp:
             h = UpgradeHarness(Path(tmp))
-            erofs_opts = f'ro,nosuid,nodev,relatime,lowerdir={h.layer_mount}:/usr/share/guestos/fex-mesa,uuid=on'
+            layer = h.enable_erofs_mode()
+            erofs_opts = f'ro,nosuid,nodev,relatime,lowerdir={layer}:/usr/share/guestos/fex-mesa,uuid=on'
             h.state['unit_state'] = 'active'
             h.state['enabled'] = True
             h.state['loop_back']['/dev/loop10'] = {'file': str(h.image), 'ino': h.image.stat().st_ino}
-            h.state['mounts'][str(h.layer_mount)] = [mnt(90, 10, 'erofs', '/', 'ro,nosuid,nodev', source='/dev/loop10')]
+            h.state['mounts'][str(layer)] = [mnt(90, 10, 'erofs', '/', 'ro,nosuid,nodev', source='/dev/loop10')]
             h.state['mounts'][str(h.provider)] = [mnt(100, 10, 'overlay', '/', erofs_opts)]
             h.state['mounts'][str(h.rootfs)] = [mnt(101, 10, 'overlay', '/', erofs_opts)]
-            h.state['busy_targets'] = [str(h.provider), str(h.layer_mount), str(h.rootfs)]
+            h.state['busy_targets'] = [str(h.provider), str(layer), str(h.rootfs)]
+            # Docker overlay2 uses relative l/... lowerdirs; must NOT abort an EROFS upgrade.
+            h.add_foreign_namespace_mount(
+                4242, '4026539999',
+                '99 20 0:99 / /var/lib/docker/overlay2/abc/merged rw - overlay overlay rw,lowerdir=l/AAA:l/BBB,upperdir=u,workdir=w',
+            )
             h.write_managed_config()
             h._save()
 
@@ -983,9 +986,10 @@ class UpgradeLifecycleTests(unittest.TestCase):
             st = h.load()
             self.assertEqual(st['unit_state'], 'inactive')
             self.assertNotIn(str(h.provider), st['mounts'])
-            self.assertNotIn(str(h.layer_mount), st['mounts'])
+            self.assertNotIn(str(layer), st['mounts'])
             # Busy EROFS bind at /run/fex-emu/rootfs stays mounted during extraction so running x86 apps keep working.
             self.assertIn(str(h.rootfs), st['mounts'])
+            self.assertNotIn(['umount', '-l', str(h.rootfs)], st['calls'])
             self.assertFalse(h.config.exists())
             self.assertTrue(h.tx_lock.exists())
             self.assertTrue(h.state_upgrade.read_text(encoding='utf-8').startswith('enabled '))
@@ -996,17 +1000,18 @@ class UpgradeLifecycleTests(unittest.TestCase):
             self.assertFalse(h.tx_lock.exists())
             self.assertFalse(h.state_upgrade.exists())
 
-    def test_erofs_live_removal_detaches_busy_erofs_binds_and_cleans_config(self):
+    def test_erofs_live_removal_keeps_busy_rootfs_bind_alive_and_cleans_config(self):
         with tempfile.TemporaryDirectory(prefix='mesa erofs_rm ') as tmp:
             h = UpgradeHarness(Path(tmp))
-            erofs_opts = f'ro,nosuid,nodev,relatime,lowerdir={h.layer_mount}:/usr/share/guestos/fex-mesa,uuid=on'
+            layer = h.enable_erofs_mode()
+            erofs_opts = f'ro,nosuid,nodev,relatime,lowerdir={layer}:/usr/share/guestos/fex-mesa,uuid=on'
             h.state['unit_state'] = 'active'
             h.state['enabled'] = True
             h.state['loop_back']['/dev/loop10'] = {'file': str(h.image), 'ino': h.image.stat().st_ino}
-            h.state['mounts'][str(h.layer_mount)] = [mnt(90, 10, 'erofs', '/', 'ro,nosuid,nodev', source='/dev/loop10')]
+            h.state['mounts'][str(layer)] = [mnt(90, 10, 'erofs', '/', 'ro,nosuid,nodev', source='/dev/loop10')]
             h.state['mounts'][str(h.provider)] = [mnt(100, 10, 'overlay', '/', erofs_opts)]
             h.state['mounts'][str(h.rootfs)] = [mnt(101, 10, 'overlay', '/', erofs_opts)]
-            h.state['busy_targets'] = [str(h.provider), str(h.layer_mount), str(h.rootfs)]
+            h.state['busy_targets'] = [str(h.provider), str(layer), str(h.rootfs)]
             h.write_managed_config()
             h._save()
 
@@ -1014,24 +1019,66 @@ class UpgradeLifecycleTests(unittest.TestCase):
             self.assertEqual(r_rm.returncode, 0, r_rm.stderr)
             st = h.load()
             self.assertNotIn(str(h.provider), st['mounts'])
-            self.assertNotIn(str(h.layer_mount), st['mounts'])
-            self.assertNotIn(str(h.rootfs), st['mounts'])
-            self.assertIn(['umount', '-l', str(h.rootfs)], st['calls'])
+            self.assertNotIn(str(layer), st['mounts'])
+            # Never umount -l on /run/fex-emu/rootfs: running FEXServer still advertises it until clients exit.
+            self.assertIn(str(h.rootfs), st['mounts'])
+            self.assertNotIn(['umount', '-l', str(h.rootfs)], st['calls'])
             self.assertFalse(h.config.exists())
             self.assertFalse(h.state_upgrade.exists())
 
-    def test_foreign_mount_on_erofs_layer_mount_blocks_start_stop_and_tx(self):
+    def test_foreign_mount_on_layer_preserves_perms_and_underneath_foreign_mount_never_exposed(self):
         with tempfile.TemporaryDirectory(prefix='mesa erofs_for ') as tmp:
             h = UpgradeHarness(Path(tmp))
+            layer = h.enable_erofs_mode()
+            layer.chmod(0o700)
             foreign = mnt(205, 10, 'ext4', '/', CUSTOM_EXT4_OPTS, source='/dev/sda9')
-            h.state['mounts'][str(h.layer_mount)] = [foreign]
+            h.state['mounts'][str(layer)] = [foreign]
             h._save()
 
             self.assertNotEqual(h.run_ctl('start').returncode, 0)
+            # Must NOT chmod 0755 on a mounted foreign filesystem!
+            self.assertEqual(stat.S_IMODE(layer.stat().st_mode), 0o700)
             self.assertNotEqual(h.run_ctl('stop').returncode, 0)
             self.assertNotEqual(h.run_ctl('pre-upgrade').returncode, 0)
             self.assertNotEqual(h.run_ctl('pre-remove').returncode, 0)
-            self.assertEqual(h.load()['mounts'].get(str(h.layer_mount)), [foreign])
+            self.assertEqual(h.load()['mounts'].get(str(layer)), [foreign])
+
+            # Stale Aurora EROFS layer stacked above a foreign mount must refuse to expose/use the foreign mount.
+            h.state['loop_back']['/dev/loop10'] = {'file': f'{h.image} (deleted)', 'ino': 1}
+            stale_erofs = mnt(206, 205, 'erofs', '/', 'ro,nosuid,nodev', source='/dev/loop10')
+            h.state['mounts'][str(layer)] = [foreign, stale_erofs]
+            h._save()
+            self.assertNotEqual(h.run_ctl('start').returncode, 0)
+            self.assertEqual(h.load()['mounts'].get(str(layer)), [foreign])
+            self.assertNotIn(str(h.provider), h.load()['mounts'])
+
+            # Stale Aurora provider stacked above a foreign mount must refuse to cover the foreign mount.
+            erofs_opts = f'ro,nosuid,nodev,relatime,lowerdir={layer}:/usr/share/guestos/fex-mesa,uuid=on'
+            h.state['mounts'].pop(str(layer), None)
+            h.state['mounts'][str(h.provider)] = [
+                mnt(300, 10, 'ext4', '/', CUSTOM_EXT4_OPTS, source='/dev/sda8'),
+                mnt(301, 300, 'overlay', '/', erofs_opts),
+            ]
+            h._save()
+            self.assertNotEqual(h.run_ctl('start').returncode, 0)
+            self.assertEqual([m['id'] for m in h.load()['mounts'].get(str(h.provider), [])], [300])
+
+    def test_child_submount_under_provider_or_layer_blocks_lazy_detach(self):
+        with tempfile.TemporaryDirectory(prefix='mesa erofs_sub ') as tmp:
+            h = UpgradeHarness(Path(tmp))
+            layer = h.enable_erofs_mode()
+            erofs_opts = f'ro,nosuid,nodev,relatime,lowerdir={layer}:/usr/share/guestos/fex-mesa,uuid=on'
+            h.state['loop_back']['/dev/loop10'] = {'file': str(h.image), 'ino': h.image.stat().st_ino}
+            h.state['mounts'][str(layer)] = [mnt(90, 10, 'erofs', '/', 'ro,nosuid,nodev', source='/dev/loop10')]
+            h.state['mounts'][str(h.provider)] = [mnt(100, 10, 'overlay', '/', erofs_opts)]
+            h.state['mounts'][f'{h.provider}/mnt'] = [mnt(150, 100, 'ext4', '/', CUSTOM_EXT4_OPTS, source='/dev/sdb1')]
+            h.state['busy_targets'] = [str(h.provider)]
+            h._save()
+
+            r_stop = h.run_ctl('stop')
+            self.assertNotEqual(r_stop.returncode, 0)
+            self.assertNotIn(['umount', '-l', str(h.provider)], h.load()['calls'])
+            self.assertIn(f'{h.provider}/mnt', h.load()['mounts'])
 
 
 def _build_minimal_chroot(root: Path):
@@ -1120,11 +1167,11 @@ if [[ " $* " == *" -t erofs "* ]]; then
   echo "/dev/loop10 $img $ino" > /tmp/loops.txt
   echo "499 $target 10 erofs / ro,nosuid,nodev /dev/loop10" >> /tmp/mounts.txt
 elif [[ " $* " == *" --bind "* ]]; then
-  opts=$(awk '$2 == "/usr/share/guestos/aurora-fex-mesa" { o=$6 } END { print (o ? o : "ro,nosuid,nodev,lowerdir=/run/aurora-fex-mesa/layer:/usr/share/guestos/fex-mesa") }' /tmp/mounts.txt 2>/dev/null)
+  opts=$(awk '$2 == "/usr/share/guestos/aurora-fex-mesa" { o=$6 } END { print (o ? o : "ro,nosuid,nodev,lowerdir=/usr/share/guestos/aurora-fex-mesa-layer:/usr/share/guestos/fex-mesa") }' /tmp/mounts.txt 2>/dev/null)
   echo "501 $target 10 overlay / $opts" >> /tmp/mounts.txt
 elif [[ " $* " == *" -t overlay "* ]]; then
   opts=$(printf '%s\n' "$@" | awk 'prev=="-o"{print; exit} {prev=$0}')
-  echo "500 $target 10 overlay / ${opts:-ro,nosuid,nodev,lowerdir=/run/aurora-fex-mesa/layer:/usr/share/guestos/fex-mesa}" >> /tmp/mounts.txt
+  echo "500 $target 10 overlay / ${opts:-ro,nosuid,nodev,lowerdir=/usr/share/guestos/aurora-fex-mesa-layer:/usr/share/guestos/fex-mesa}" >> /tmp/mounts.txt
 fi
 exit 0
 ''')
@@ -1474,13 +1521,13 @@ class RealPacmanTransactionTests(unittest.TestCase):
                 'usr/lib/mesa-aurora-fex-guest/aurora-fex-mesa-ctl': (CTL.read_text(encoding='utf-8'), 0o755),
             },
             install_script=INSTALL.read_text(encoding='utf-8'),
-            conflicts=['fex-emu<2611.1.r20261207.f6abfc287b-3'],
+            conflicts=['fex-emu<2611.1.r20261207.f6abfc287b-2'],
         )
 
     def test_erofs_live_upgrade_and_removal_succeed_with_busy_x86_programs(self):
         pkg1 = self._mesa_pkg_erofs('1:2.0-1')
-        fex3 = self._fex_pkg('2611.1.r20261207.f6abfc287b-3')
-        r_inst = self._pacman('-U', str(pkg1), str(fex3))
+        fex2 = self._fex_pkg('2611.1.r20261207.f6abfc287b-2')
+        r_inst = self._pacman('-U', str(pkg1), str(fex2))
         self.assertEqual(r_inst.returncode, 0, r_inst.stderr)
 
         img = self.root / 'usr/share/guestos/aurora-fex-mesa-layer.erofs'
@@ -1489,13 +1536,13 @@ class RealPacmanTransactionTests(unittest.TestCase):
         (self.root / 'tmp/unit_state').write_text('active\n', encoding='utf-8')
         (self.root / 'tmp/loops.txt').write_text(f'/dev/loop10 /usr/share/guestos/aurora-fex-mesa-layer.erofs {ino1}\n', encoding='utf-8')
         (self.root / 'tmp/mounts.txt').write_text(
-            '499 /run/aurora-fex-mesa/layer 10 erofs / ro,nosuid,nodev /dev/loop10\n'
-            '500 /usr/share/guestos/aurora-fex-mesa 10 overlay / ro,nosuid,nodev,lowerdir=/run/aurora-fex-mesa/layer:/usr/share/guestos/fex-mesa\n'
-            '501 /run/fex-emu/rootfs 10 overlay / ro,nosuid,nodev,lowerdir=/run/aurora-fex-mesa/layer:/usr/share/guestos/fex-mesa\n',
+            '499 /usr/share/guestos/aurora-fex-mesa-layer 10 erofs / ro,nosuid,nodev /dev/loop10\n'
+            '500 /usr/share/guestos/aurora-fex-mesa 10 overlay / ro,nosuid,nodev,lowerdir=/usr/share/guestos/aurora-fex-mesa-layer:/usr/share/guestos/fex-mesa\n'
+            '501 /run/fex-emu/rootfs 10 overlay / ro,nosuid,nodev,lowerdir=/usr/share/guestos/aurora-fex-mesa-layer:/usr/share/guestos/fex-mesa\n',
             encoding='utf-8',
         )
         (self.root / 'tmp/busy.txt').write_text(
-            '/usr/share/guestos/aurora-fex-mesa\n/run/aurora-fex-mesa/layer\n/run/fex-emu/rootfs\n',
+            '/usr/share/guestos/aurora-fex-mesa\n/usr/share/guestos/aurora-fex-mesa-layer\n/run/fex-emu/rootfs\n',
             encoding='utf-8',
         )
 
@@ -1508,10 +1555,11 @@ class RealPacmanTransactionTests(unittest.TestCase):
         self.assertFalse((self.root / 'run/aurora-fex-mesa.tx-lock').exists())
         self.assertFalse((self.root / 'run/aurora-fex-mesa.upgrade').exists())
 
-        # Removal while all three mounts are busy also succeeds cleanly.
+        # Removal while all three mounts are busy also succeeds cleanly, leaving busy /run/fex-emu/rootfs intact.
         r_rm = self._pacman('-R', 'mesa-aurora-fex-guest')
         self.assertEqual(r_rm.returncode, 0, r_rm.stderr)
         self.assertFalse(img.exists())
+        self.assertIn('/run/fex-emu/rootfs', (self.root / 'tmp/mounts.txt').read_text(encoding='utf-8'))
         self.assertFalse((self.root / 'run/aurora-fex-mesa.tx-lock').exists())
 
 

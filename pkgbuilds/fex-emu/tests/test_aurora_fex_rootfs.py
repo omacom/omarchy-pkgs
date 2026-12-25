@@ -17,10 +17,6 @@ OUR_OPTS = (
     'ro,nosuid,nodev,relatime,'
     'lowerdir=/usr/share/guestos/aurora-fex-mesa-layer:/usr/share/guestos/fex-mesa,uuid=on'
 )
-EROFS_OUR_OPTS = (
-    'ro,nosuid,nodev,relatime,'
-    'lowerdir=/run/aurora-fex-mesa/layer:/usr/share/guestos/fex-mesa,uuid=on'
-)
 CUSTOM_EXT4_OPTS = 'rw,relatime'
 CUSTOM_OVERLAY_DIFF_LOWER = (
     'ro,relatime,'
@@ -223,11 +219,10 @@ sys.exit(0)
 import json, sys
 path = {str(self.state_file)!r}
 s = json.loads(open(path).read())
-lazy = '-l' in sys.argv[1:]
 target = sys.argv[-1]
-s['calls'].append(['umount'] + sys.argv[1:])
+s['calls'].append(['umount', target])
 rows = s['mounts'].get(target, [])
-if not rows or (not lazy and target in s.get('busy_targets', [])):
+if not rows or target in s.get('busy_targets', []):
     open(path, 'w').write(json.dumps(s))
     sys.exit(1)
 parents = {{m['parent'] for m in rows}}
@@ -646,36 +641,6 @@ class AuroraFexRootfsTests(unittest.TestCase):
         state = self.h.load()
         self.assertIn(str(self.h.rootfs), state['mounts'])
         self.assertTrue(self.h.config.exists())
-
-    def test_rebind_detaches_busy_erofs_bind_without_stacking(self):
-        self.h.populate_usable_provider()
-        self.h.state['mounts'][str(self.h.provider)] = [mnt(200, 10, opts=EROFS_OUR_OPTS)]
-        self.h.state['devs'][str(self.h.provider)] = 200
-        self.h.state['mounts'][str(self.h.rootfs)] = [mnt(101, 10, opts=EROFS_OUR_OPTS)]
-        self.h.state['devs'][str(self.h.rootfs)] = 100
-        self.h.state['busy_targets'] = [str(self.h.rootfs)]
-        self.h._save()
-
-        res = self.h.run_helper()
-        self.assertEqual(res.returncode, 0, res.stderr)
-        state = self.h.load()
-        self.assertEqual(len(state['mounts'].get(str(self.h.rootfs), [])), 1)
-        self.assertEqual(state['devs'][str(self.h.rootfs)], 200)
-        self.assertIn(['umount', '-l', str(self.h.rootfs)], state['calls'])
-        self.assertTrue(self.h.config.exists())
-
-    def test_stop_keeps_busy_erofs_bind_while_removing_config(self):
-        self.h.write_managed_config()
-        self.h.state['mounts'][str(self.h.rootfs)] = [mnt(101, 10, opts=EROFS_OUR_OPTS)]
-        self.h.state['busy_targets'] = [str(self.h.rootfs)]
-        self.h._save()
-
-        res = self.h.run_helper()
-        self.assertEqual(res.returncode, 0, res.stderr)
-        state = self.h.load()
-        self.assertEqual(len(state['mounts'].get(str(self.h.rootfs), [])), 1)
-        self.assertNotIn(['umount', '-l', str(self.h.rootfs)], state['calls'])
-        self.assertFalse(self.h.config.exists())
 
 
 if __name__ == '__main__':

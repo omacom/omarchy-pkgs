@@ -3,9 +3,9 @@
 # pacman upgrade/removal transactions.
 #
 # Subcommands:
-#   start            Mount the read-only EROFS Mesa layer and Aurora overlay
-#                    provider (verifies mount ownership and refuses to mount
-#                    during a live Mesa transaction).
+#   start            Mount the read-only EROFS Mesa layer at $LAYER and the
+#                    Aurora overlay provider at $PROVIDER (verifies mount
+#                    ownership and refuses to mount during a live transaction).
 #   stop             Unmount the Aurora overlay provider and EROFS layer only
 #                    if the resolved top mounts are ours.
 #   pre-upgrade      PreTransaction hook for mesa-aurora-fex-guest upgrades.
@@ -16,7 +16,6 @@ set -uo pipefail
 
 PROVIDER=/usr/share/guestos/aurora-fex-mesa
 IMAGE=/usr/share/guestos/aurora-fex-mesa-layer.erofs
-LAYER_MOUNT=/run/aurora-fex-mesa/layer
 LAYER=/usr/share/guestos/aurora-fex-mesa-layer
 LOWER=/usr/share/guestos/fex-mesa
 ROOTFS=/run/fex-emu/rootfs
@@ -166,21 +165,7 @@ top_mount_source_row() {
   ' <<<"$rows"
 }
 
-is_erofs_mount_row() {
-  local _id _parent fstype fsroot opts
-  read -r _id _parent fstype fsroot opts <<<"$1" || return 1
-  [[ $fstype == overlay && $fsroot == / ]] || return 1
-  case ",$opts," in
-    *",lowerdir=$LAYER_MOUNT:$LOWER,"*) ;;
-    *) return 1 ;;
-  esac
-  case ",$opts," in
-    *",upperdir="*|*",workdir="*|*",lowerdir+="* ) return 1 ;;
-  esac
-  return 0
-}
-
-is_legacy_mount_row() {
+is_our_mount_row() {
   local _id _parent fstype fsroot opts
   read -r _id _parent fstype fsroot opts <<<"$1" || return 1
   [[ $fstype == overlay && $fsroot == / ]] || return 1
@@ -192,16 +177,6 @@ is_legacy_mount_row() {
     *",upperdir="*|*",workdir="*|*",lowerdir+="* ) return 1 ;;
   esac
   return 0
-}
-
-is_our_mount_row() {
-  is_erofs_mount_row "$1" || is_legacy_mount_row "$1"
-}
-
-is_erofs_mount() {
-  local row
-  row=$(top_mount_row "$1") || return 1
-  is_erofs_mount_row "$row"
 }
 
 is_our_mount() {
@@ -230,7 +205,7 @@ is_our_layer_mount() {
 
 layer_mount_is_current() {
   local row _id _parent fstype fsroot source _opts back back_ino img_ino
-  row=$(top_mount_source_row "$LAYER_MOUNT") || return 1
+  row=$(top_mount_source_row "$LAYER") || return 1
   read -r _id _parent fstype fsroot source _opts <<<"$row" || return 1
   [[ $fstype == erofs && $fsroot == / ]] || return 1
   [[ -f $IMAGE && ! -L $IMAGE ]] || return 1
@@ -249,6 +224,33 @@ layer_mount_is_current() {
       return 0
       ;;
   esac
+  return 1
+}
+
+# True if any mount exists strictly underneath $1 (child submounts such as
+# an admin's bind mount under $PROVIDER/mnt). Fail closed if findmnt fails so
+# umount -l can never detach an unseen child mount subtree.
+has_child_mounts() {
+  local base=$1 escaped output fstype target opts
+  escaped=${base// /\\x20}
+  if ! output=$(findmnt -n -r -o FSTYPE,TARGET,OPTIONS 2>/dev/null); then
+    return 0
+  fi
+  while IFS=' ' read -r fstype target opts; do
+    if [[ $target == "$base/"* || $target == "$escaped/"* ]]; then
+      return 0
+    fi
+  done <<<"$output"
+  return 1
+}
+
+# True when $LAYER is an unmounted directory on disk containing legacy unpacked
+# files (or when no packaged EROFS image exists, e.g. legacy pre-EROFS install).
+legacy_dir_mode() {
+  [[ -f $IMAGE && ! -L $IMAGE ]] || return 0
+  if [[ -d $LAYER ]] && ! mountpoint -q "$LAYER"; then
+    [[ -n $(ls -A "$LAYER" 2>/dev/null) ]] && return 0
+  fi
   return 1
 }
 
@@ -573,42 +575,50 @@ report_busy_holders() {
   done
 }
 
+# Unmount idle Aurora binds on $ROOTFS only (never umount -l on $ROOTFS: a
+# running FEXServer still advertises /run/fex-emu/rootfs to its user's x86
+# processes, and lazy-detaching it would leave new launches or guest path
+# lookups facing an empty directory, or detach admin submounts underneath).
 release_our_binds() {
   while is_our_mount "$ROOTFS"; do
     umount "$ROOTFS" 2>/dev/null || break
   done
 }
 
-release_our_binds_detach_erofs() {
-  while is_our_mount "$ROOTFS"; do
-    if ! umount "$ROOTFS" 2>/dev/null; then
-      if is_erofs_mount "$ROOTFS"; then
-        umount -l "$ROOTFS" 2>/dev/null || break
-      else
-        break
-      fi
-    fi
-  done
-}
-
+# Unmount our top mount on $PROVIDER. Only fall back to umount -l when the
+# provider is backed by our immutable EROFS mount (allow_lazy=1) AND no child
+# submounts exist underneath $PROVIDER.
+# Returns: 0 = unmounted/absent, 1 = busy or child mount present, 2 = foreign mount.
 detach_our_provider() {
+  local allow_lazy=${1:-0}
   mountpoint -q "$PROVIDER" || return 0
   if ! is_our_mount "$PROVIDER"; then
     return 2
   fi
-  if is_erofs_mount "$PROVIDER"; then
-    /usr/bin/umount "$PROVIDER" 2>/dev/null || /usr/bin/umount -l "$PROVIDER" 2>/dev/null || return 1
-  else
-    /usr/bin/umount "$PROVIDER" 2>/dev/null || return 1
+  if /usr/bin/umount "$PROVIDER" 2>/dev/null; then
+    return 0
   fi
+  if (( allow_lazy )) && ! has_child_mounts "$PROVIDER"; then
+    /usr/bin/umount -l "$PROVIDER" 2>/dev/null && return 0
+  fi
+  return 1
 }
 
+# Unmount our EROFS layer mount on $LAYER. Only fall back to umount -l when no
+# child submounts exist underneath $LAYER.
+# Returns: 0 = unmounted/absent, 1 = busy or child mount present, 2 = foreign mount.
 detach_our_layer() {
-  mountpoint -q "$LAYER_MOUNT" || return 0
-  if ! is_our_layer_mount "$LAYER_MOUNT"; then
+  mountpoint -q "$LAYER" || return 0
+  if ! is_our_layer_mount "$LAYER"; then
     return 2
   fi
-  /usr/bin/umount "$LAYER_MOUNT" 2>/dev/null || /usr/bin/umount -l "$LAYER_MOUNT" 2>/dev/null || return 1
+  if /usr/bin/umount "$LAYER" 2>/dev/null; then
+    return 0
+  fi
+  if ! has_child_mounts "$LAYER"; then
+    /usr/bin/umount -l "$LAYER" 2>/dev/null && return 0
+  fi
+  return 1
 }
 
 is_our_config() {
@@ -690,13 +700,26 @@ cmd_start() {
     exit 1
   fi
   rm -f "$TX_LOCK"
+
+  # Never cover or chmod a foreign mount on $PROVIDER or $LAYER.
   if mountpoint -q "$PROVIDER"; then
     if ! is_our_mount "$PROVIDER"; then
       echo "aurora-fex-mesa: $PROVIDER has a non-Aurora mount; refusing to cover it" >&2
       exit 1
     fi
-    if is_erofs_mount "$PROVIDER" && ! layer_mount_is_current; then
-      detach_our_provider || exit 1
+    if [[ -f $IMAGE && ! -L $IMAGE ]] && ! layer_mount_is_current; then
+      if mountpoint -q "$LAYER" && ! is_our_layer_mount "$LAYER"; then
+        echo "aurora-fex-mesa: $LAYER has a non-Aurora mount; refusing to cover it" >&2
+        exit 1
+      fi
+      local allow_lazy=0
+      is_our_layer_mount "$LAYER" && allow_lazy=1
+      detach_our_provider "$allow_lazy" || exit 1
+      # Re-verify no foreign mount was exposed underneath our detached provider.
+      if mountpoint -q "$PROVIDER" && ! is_our_mount "$PROVIDER"; then
+        echo "aurora-fex-mesa: $PROVIDER has a non-Aurora mount underneath; refusing to cover it" >&2
+        exit 1
+      fi
     else
       rm -f "$STATE_UPGRADE" "$STATE_ACTIVE"
       return 0
@@ -704,26 +727,43 @@ cmd_start() {
   fi
 
   if [[ -f $IMAGE && ! -L $IMAGE ]]; then
-    mkdir -p "$LAYER_MOUNT" || exit 1
-    chmod 755 "$(dirname "$LAYER_MOUNT")" "$LAYER_MOUNT" 2>/dev/null || :
-    if mountpoint -q "$LAYER_MOUNT"; then
-      if ! is_our_layer_mount "$LAYER_MOUNT"; then
-        echo "aurora-fex-mesa: $LAYER_MOUNT has a non-Aurora mount; refusing to cover it" >&2
+    if mountpoint -q "$LAYER"; then
+      if ! is_our_layer_mount "$LAYER"; then
+        echo "aurora-fex-mesa: $LAYER has a non-Aurora mount; refusing to cover it" >&2
         exit 1
       fi
       if ! layer_mount_is_current; then
-        detach_our_layer || exit 1
+        while mountpoint -q "$LAYER"; do
+          if ! is_our_layer_mount "$LAYER"; then
+            echo "aurora-fex-mesa: $LAYER has a non-Aurora mount underneath; refusing to cover it" >&2
+            exit 1
+          fi
+          detach_our_layer || exit 1
+        done
       fi
+    else
+      mkdir -m 755 -p "$LAYER" || exit 1
     fi
-    if ! mountpoint -q "$LAYER_MOUNT"; then
-      /usr/bin/mount -t erofs -o ro,loop,nosuid,nodev "$IMAGE" "$LAYER_MOUNT" || exit 1
+    if ! mountpoint -q "$LAYER"; then
+      /usr/bin/mount -t erofs -o ro,loop,nosuid,nodev "$IMAGE" "$LAYER" || exit 1
     fi
-    if ! /usr/bin/mount -t overlay overlay \
-      -o "ro,nosuid,nodev,lowerdir=$LAYER_MOUNT:$LOWER" "$PROVIDER"; then
+    if mountpoint -q "$PROVIDER" && ! is_our_mount "$PROVIDER"; then
+      echo "aurora-fex-mesa: $PROVIDER has a non-Aurora mount; refusing to cover it" >&2
       detach_our_layer || :
       exit 1
     fi
+    if ! mountpoint -q "$PROVIDER"; then
+      if ! /usr/bin/mount -t overlay overlay \
+        -o "ro,nosuid,nodev,lowerdir=$LAYER:$LOWER" "$PROVIDER"; then
+        detach_our_layer || :
+        exit 1
+      fi
+    fi
   elif [[ -d $LAYER ]]; then
+    if mountpoint -q "$LAYER"; then
+      echo "aurora-fex-mesa: $LAYER has a non-Aurora mount; refusing to cover it" >&2
+      exit 1
+    fi
     /usr/bin/mount -t overlay overlay \
       -o "ro,nosuid,nodev,lowerdir=$LAYER:$LOWER" "$PROVIDER" || exit 1
   else
@@ -739,9 +779,19 @@ cmd_stop() {
     exit 1
   }
   trap 'lock_release' EXIT
-  local rc=0
+  local allow_lazy=0 rc=0
+  if mountpoint -q "$LAYER"; then
+    if is_our_layer_mount "$LAYER"; then
+      allow_lazy=1
+    else
+      echo "aurora-fex-mesa: $LAYER has a non-Aurora mount; refusing to unmount it" >&2
+      exit 1
+    fi
+  elif [[ -f $IMAGE && ! -L $IMAGE ]] && ! legacy_dir_mode; then
+    allow_lazy=1
+  fi
   if mountpoint -q "$PROVIDER"; then
-    detach_our_provider || rc=$?
+    detach_our_provider "$allow_lazy" || rc=$?
     if (( rc == 2 )); then
       echo "aurora-fex-mesa: $PROVIDER has a non-Aurora mount; refusing to unmount it" >&2
       exit 1
@@ -750,10 +800,10 @@ cmd_stop() {
     fi
   fi
   rc=0
-  if mountpoint -q "$LAYER_MOUNT"; then
+  if mountpoint -q "$LAYER"; then
     detach_our_layer || rc=$?
     if (( rc == 2 )); then
-      echo "aurora-fex-mesa: $LAYER_MOUNT has a non-Aurora mount; refusing to unmount it" >&2
+      echo "aurora-fex-mesa: $LAYER has a non-Aurora mount; refusing to unmount it" >&2
       exit 1
     elif (( rc != 0 )); then
       exit 1
@@ -793,17 +843,20 @@ stop_provider_for_tx() {
   }
   lock_release
 
-  # Never let systemctl stop unmount a foreign mount covering $PROVIDER or $LAYER_MOUNT.
+  # Never let systemctl stop unmount a foreign mount covering $PROVIDER or $LAYER.
   if mountpoint -q "$PROVIDER" && ! is_our_mount "$PROVIDER"; then
     echo "aurora-fex-mesa: $PROVIDER has a non-Aurora mount; unmount it before $verb" >&2
     exit 1
   fi
-  if mountpoint -q "$LAYER_MOUNT" && ! is_our_layer_mount "$LAYER_MOUNT"; then
-    echo "aurora-fex-mesa: $LAYER_MOUNT has a non-Aurora mount; unmount it before $verb" >&2
+  if mountpoint -q "$LAYER" && ! is_our_layer_mount "$LAYER"; then
+    echo "aurora-fex-mesa: $LAYER has a non-Aurora mount; unmount it before $verb" >&2
     exit 1
   fi
 
-  local was_active=0 was_enabled=0 was_failed=0
+  local was_active=0 was_enabled=0 was_failed=0 was_erofs_layer=0
+  if mountpoint -q "$LAYER" && is_our_layer_mount "$LAYER"; then
+    was_erofs_layer=1
+  fi
   if systemctl -q is-enabled aurora-fex-mesa.service 2>/dev/null; then
     was_enabled=1
   fi
@@ -838,30 +891,35 @@ stop_provider_for_tx() {
   fi
 
   if (( was_active || was_failed )); then
-    local rc=0
+    local allow_lazy=$was_erofs_layer rc=0
+    if mountpoint -q "$LAYER" && is_our_layer_mount "$LAYER"; then
+      allow_lazy=1
+    elif ! legacy_dir_mode; then
+      allow_lazy=1
+    fi
     if mountpoint -q "$PROVIDER"; then
-      detach_our_provider || rc=$?
+      detach_our_provider "$allow_lazy" || rc=$?
       if (( rc == 2 )); then
         echo "aurora-fex-mesa: $PROVIDER has a non-Aurora mount; unmount it before $verb" >&2
         exit 1
       fi
     fi
     rc=0
-    if mountpoint -q "$LAYER_MOUNT"; then
+    if mountpoint -q "$LAYER"; then
       detach_our_layer || rc=$?
       if (( rc == 2 )); then
-        echo "aurora-fex-mesa: $LAYER_MOUNT has a non-Aurora mount; unmount it before $verb" >&2
+        echo "aurora-fex-mesa: $LAYER has a non-Aurora mount; unmount it before $verb" >&2
         exit 1
       fi
     fi
     if ! mountpoint -q "$PROVIDER"; then
-      if [[ $mode == remove ]]; then
-        release_our_binds_detach_erofs
-      else
-        release_our_binds
-      fi
+      release_our_binds
     fi
-    if mountpoint -q "$PROVIDER" || mountpoint -q "$LAYER_MOUNT" || any_layer_reference; then
+    # In EROFS mode ($IMAGE present and unmounted $LAYER dir empty), pacman
+    # atomically replaces the single .erofs file while unlinked inodes remain
+    # immutable for already-running x86 apps — so busy /run/fex-emu/rootfs
+    # binds and unrelated Docker relative lowerdirs never need to abort.
+    if mountpoint -q "$PROVIDER" || mountpoint -q "$LAYER" || { legacy_dir_mode && any_layer_reference; }; then
       if [[ $mode == upgrade ]] && (( was_active )); then
         write_active_intent "$was_enabled" || :
       fi
@@ -896,24 +954,24 @@ stop_provider_for_tx() {
     exit 1
   fi
 
-  if mountpoint -q "$LAYER_MOUNT"; then
-    if is_our_layer_mount "$LAYER_MOUNT"; then
+  if mountpoint -q "$LAYER"; then
+    if is_our_layer_mount "$LAYER"; then
       detach_our_layer || {
-        echo "aurora-fex-mesa: $LAYER_MOUNT could not be unmounted before $verb" >&2
+        echo "aurora-fex-mesa: $LAYER could not be unmounted before $verb" >&2
         exit 1
       }
     else
-      echo "aurora-fex-mesa: $LAYER_MOUNT has a non-Aurora mount; unmount it before $verb" >&2
+      echo "aurora-fex-mesa: $LAYER has a non-Aurora mount; unmount it before $verb" >&2
       exit 1
     fi
   fi
 
   if [[ $mode == remove ]]; then
-    release_our_binds_detach_erofs
+    release_our_binds
     clean_config
   fi
 
-  if any_layer_reference; then
+  if legacy_dir_mode && any_layer_reference; then
     release_our_binds
     if any_layer_reference; then
       echo "FEX overlay or layer mount is still busy; close running x86 programs before $verb" >&2
