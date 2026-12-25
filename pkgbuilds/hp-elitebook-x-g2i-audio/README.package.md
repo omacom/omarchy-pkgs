@@ -74,8 +74,11 @@ missing firmware — so the package symlinks rather than copies, leaving
 makes to `/var/lib/hp-elitebook-x-g2i-audio/firmware-links`. `post_remove`
 removes only the links in that list, and only while each is still a link to the
 `0x` name. A name that existed before the install is not replaced and not
-removed. An upgrade from a release before 1.1.0-14, which kept no list, takes
-over the links of that exact form.
+removed. Links from a release before 1.1.0-14 are in no list, and nothing tells
+them from a link that was there before the package. They stay when the package
+is removed. To remove them by hand:
+
+    sudo rm /usr/lib/firmware/8E86-2-{9,A,C,D}.bin.zst
 
 ### 3. Boot-race protection, two layers
 
@@ -83,8 +86,10 @@ The amps download firmware asynchronously at boot. If WirePlumber enumerates the
 card first, the Speaker device is skipped and the whole HiFi profile comes up
 unavailable — no sinks, no sources — on a random subset of boots.
 
-`wait-tas2783-controls` runs as WirePlumber's `ExecStartPre` and waits, bounded
-at 20 s on the clock for the whole probe, for every amp to settle. It does not wait on a kcontrol appearing and
+`wait-tas2783-controls` runs as WirePlumber's `ExecStartPre` and waits for
+every amp to settle. The wait has two limits: the script stops at 19 s on its
+own clock, and `timeout 20s` in the drop-in ends it at 20 s even when an
+`amixer` call hangs. It does not wait on a kcontrol appearing and
 a fixed sleep: all four controls are created when the components probe, but
 each amp then applies its factory calibration in turn, about a second apart,
 and an amp is not ready until its own pass is done. While one is still
