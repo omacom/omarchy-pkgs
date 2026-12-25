@@ -115,9 +115,11 @@ for path in sorted(glob.glob(os.path.join(root, ".github", "workflows", "*.y*ml"
             builder_jobs.append((wf, job_id, timeout))
 
 found_jobs = {(wf, job_id) for wf, job_id, _ in builder_jobs}
-missing_jobs = sorted({("build-pr.yml", "build"), ("publish.yml", "rebuild"), ("release-rc.yml", "build")} - found_jobs)
+missing_jobs = sorted({("build-pr.yml", "build"), ("publish.yml", "rebuild")} - found_jobs)
 if missing_jobs:
     sys.exit(f"FAIL: workflow scan missed expected builder jobs: {missing_jobs}")
+if ("release-rc.yml", "build") in found_jobs:
+    sys.exit("FAIL: release-rc.yml:build must run on hosted runners, not self-hosted droplets")
 
 max_wf, max_job, max_timeout = max(builder_jobs, key=lambda x: x[2])
 # Margin above timeout + MAX_BOOT_MINUTES for cloud-init, runner registration,

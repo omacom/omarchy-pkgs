@@ -143,12 +143,14 @@ RUN export GNUPGHOME="$(mktemp -d)" && \
 RUN pacman -Syu --noconfirm && \
     pacman -S --noconfirm \
         base-devel \
+        ccache \
         git \
         sudo \
         wget \
         curl \
         jq \
         rclone \
+        python \
         gnupg && \
     pacman -Scc --noconfirm && \
     rm -rf /var/cache/pacman/pkg/*

@@ -79,18 +79,18 @@ snapshots rc was tested on (each pair's `lastsync` stamps match).
 Snapshots only move forward:
 
 - **Feature RC (`edge → rc`)**: run `omarchy-mirror-sync-rc` on the x86_64
-  mirror host. If `rsync` fails (for example `IO error encountered -- skipping
-  file deletion`), the stage stays unstamped and nothing uploads; resolve the
-  error, re-run `omarchy-mirror-sync-rc`, and confirm `rc-mirror.omarchy.org/lastsync`
-  advanced before cutting the RC. On the ARM mirror host, load
-  `/etc/omarchy-mirror/r2.env` and run `omarchy-mirror-promote-arm --from
-  omarchy:omarchy-mirror-arm --to omarchy:omarchy-mirror-arm-rc`.
+  mirror host and, with `/etc/omarchy-mirror/r2.env` sourced,
+  `omarchy-mirror-promote-arm --from omarchy:omarchy-mirror-arm --to
+  omarchy:omarchy-mirror-arm-rc` on the ARM mirror host. Both promote the
+  tested `edge` snapshot server-side inside R2 via `omarchy-mirror-promote`.
+  Confirm `rc-mirror.omarchy.org/lastsync` and
+  `arm-rc-mirror.omarchy.org/lastsync` advanced before cutting the RC.
 - **Patch RC**: leave both mirrors alone (rc and stable share the snapshot
   from the last ship).
 - **Release day (`rc → stable`)**: run `omarchy-mirror-sync-stable-from-rc`
-  on the x86_64 mirror host and `omarchy-mirror-promote-arm --from
-  omarchy:omarchy-mirror-arm-rc --to omarchy:omarchy-mirror-arm-stable` (with
-  `/etc/omarchy-mirror/r2.env` sourced) on the ARM mirror host, then `ship`.
+  on the x86_64 mirror host and, with `/etc/omarchy-mirror/r2.env` sourced,
+  `omarchy-mirror-promote-arm --from omarchy:omarchy-mirror-arm-rc --to
+  omarchy:omarchy-mirror-arm-stable` on the ARM mirror host, then `ship`.
 
 Stable never syncs from upstream. If it is ever newer than rc, `ship` says
 so: copying rc over it would roll stable back, so it gives the command that

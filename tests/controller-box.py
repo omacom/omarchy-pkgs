@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Self-test for ci/controller-box/create.sh and cloud-init.yaml."""
+"""Self-test for ci/controller-box/create.sh, cloud-init.yaml and the unit install steps."""
 import base64
 import json
 import os
@@ -11,7 +11,8 @@ import unittest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
-CREATE_SCRIPT = ROOT / "ci/controller-box/create.sh"
+CONTROLLER_BOX = ROOT / "ci/controller-box"
+CREATE_SCRIPT = CONTROLLER_BOX / "create.sh"
 TEST_SSH_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey"
 SECOND_SSH_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAISecondKey"
 VALID_FINGERPRINT = "3b:16:bf:e4:8b:00:8b:b8:59:8c:a9:d3:f0:19:45:fa"
@@ -56,6 +57,14 @@ elif url == "https://api.digitalocean.com/v2/droplets":
 else:
     sys.exit(f"unexpected curl url: {{url}}")
 """
+
+
+def unit_files():
+    return {p.name for p in CONTROLLER_BOX.iterdir() if p.suffix in (".service", ".timer")}
+
+
+def timer_files():
+    return {name for name in unit_files() if name.endswith(".timer")}
 
 
 class ControllerBoxTest(unittest.TestCase):
@@ -263,6 +272,55 @@ class ControllerBoxTest(unittest.TestCase):
                 self.assertIn("placeholder", proc.stderr.lower())
                 self.assertFalse(self.curl_log.exists(), f"unexpected network call: {label}")
                 self.assertFalse(self.post_body.exists(), f"unexpected request body: {label}")
+
+    def test_cloud_init_installs_every_unit(self):
+        runcmd = yaml.safe_load((CONTROLLER_BOX / "cloud-init.yaml").read_text())["runcmd"]
+        copied, enabled = set(), set()
+        for words in (cmd.split() for cmd in runcmd if isinstance(cmd, str)):
+            if words[:1] == ["cp"]:
+                copied |= {
+                    Path(w).name for w in words[1:-1] if w.startswith("/opt/omarchy-pkgs/ci/controller-box/")
+                }
+            elif words[:3] == ["systemctl", "enable", "--now"]:
+                enabled |= set(words[3:])
+        self.assertEqual(copied, unit_files())
+        self.assertEqual(enabled, timer_files())
+
+    # The box only runs a changed or new unit once someone follows these steps,
+    # so a unit they skip is a schedule that silently never fires.
+    def test_readme_update_steps_install_every_unit(self):
+        readme = (ROOT / "ci/README.md").read_text()
+        section = readme.split("### Change the controller", 1)[1]
+        steps = section.split("```bash\n", 1)[1].split("```", 1)[0]
+
+        root = Path(self.temp.name)
+        systemd_dir = root / "systemd"
+        systemd_dir.mkdir()
+        bin_dir = root / "stub-bin"
+        bin_dir.mkdir()
+        systemctl_log = root / "systemctl.log"
+        systemctl = bin_dir / "systemctl"
+        systemctl.write_text(f'#!/bin/bash\necho "$*" >>{systemctl_log}\n')
+        systemctl.chmod(0o755)
+
+        steps = steps.replace("/opt/omarchy-pkgs", str(ROOT)).replace("/etc/systemd/system", str(systemd_dir))
+        # Real cp runs below, so it must not reach the real /etc/systemd/system.
+        self.assertNotIn("/etc/systemd/system", steps)
+        proc = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", steps],
+            env=os.environ | {"PATH": f"{bin_dir}:{os.environ['PATH']}"},
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual({p.name for p in systemd_dir.iterdir()}, unit_files())
+
+        calls = [line.split() for line in systemctl_log.read_text().splitlines()]
+        self.assertEqual(calls[0], ["daemon-reload"])
+        for action in ("enable", "restart"):
+            with self.subTest(action=action):
+                named = {unit for call in calls if call[0] == action for unit in call[1:]}
+                self.assertEqual(named, timer_files())
 
 
 if __name__ == "__main__":

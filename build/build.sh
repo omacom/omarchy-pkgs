@@ -27,6 +27,7 @@ SRC_DIR=${SRC_DIR:-/src}
 # Set by bin/build from OMARCHY_DEFER_RUNTIME_DEPS after it has checked the
 # request; re-checked here so the container never trusts a stray value.
 DEFER_RUNTIME_DEPS=${DEFER_RUNTIME_DEPS:-false}
+FORCE_BUILD=${OMARCHY_FORCE_BUILD:-false}
 
 source "$HELPERS_DIR/package-metadata.sh"
 source "$HELPERS_DIR/package-owners.sh"
@@ -56,6 +57,17 @@ fi
 if [[ $DEFER_RUNTIME_DEPS != "false" && $DEFER_RUNTIME_DEPS != "true" ]]; then
   echo "DEFER_RUNTIME_DEPS must be true or false" >&2
   exit 1
+fi
+if [[ $FORCE_BUILD != "false" && $FORCE_BUILD != "true" ]]; then
+  echo "OMARCHY_FORCE_BUILD must be true or false" >&2
+  exit 1
+fi
+if [[ $FORCE_BUILD == "true" ]]; then
+  read -ra _force_pkgs <<<"$PACKAGES"
+  if (( ${#_force_pkgs[@]} == 0 )); then
+    echo "OMARCHY_FORCE_BUILD requires PACKAGES" >&2
+    exit 1
+  fi
 fi
 if [[ $DEFER_RUNTIME_DEPS == "true" ]]; then
   deferred_runtime=0
@@ -578,7 +590,43 @@ build_package() {
     makepkg_flags=(-cf --noconfirm --nodeps)
   fi
 
-  if PACMAN=/usr/local/bin/pacman-for-makepkg makepkg "${makepkg_flags[@]}"; then
+  local use_ccache=0
+  if [[ -n "${OMARCHY_CCACHE_DIR:-}" && -d "$OMARCHY_CCACHE_DIR" && -d /usr/lib/ccache/bin ]]; then
+    if [[ "${OMARCHY_CCACHE_READONLY:-false}" == "true" ]]; then
+      use_ccache=1
+      mkdir -p /tmp/ccache-tmp
+      export CCACHE_DIR="$OMARCHY_CCACHE_DIR"
+      export CCACHE_COMPRESS=1
+      export CCACHE_BASEDIR="$SRC_DIR"
+      export CCACHE_NOHASHDIR=1
+      export CCACHE_SLOPPINESS="include_file_ctime,include_file_mtime"
+      export CCACHE_READONLY=1
+      export CCACHE_TEMPDIR=/tmp/ccache-tmp
+      export PATH="/usr/lib/ccache/bin:$PATH"
+      echo "    ccache enabled (read-only): $CCACHE_DIR"
+    elif [[ -w "$OMARCHY_CCACHE_DIR" ]]; then
+      use_ccache=1
+      export CCACHE_DIR="$OMARCHY_CCACHE_DIR"
+      export CCACHE_MAXSIZE="${OMARCHY_CCACHE_MAXSIZE:-2G}"
+      export CCACHE_COMPRESS=1
+      export CCACHE_BASEDIR="$SRC_DIR"
+      export CCACHE_NOHASHDIR=1
+      export CCACHE_SLOPPINESS="include_file_ctime,include_file_mtime"
+      export PATH="/usr/lib/ccache/bin:$PATH"
+      ccache -z >/dev/null 2>&1 || true
+      echo "    ccache enabled: $CCACHE_DIR (max $CCACHE_MAXSIZE)"
+    else
+      echo "    ccache directory is not writable by builder; skipping ccache: $OMARCHY_CCACHE_DIR"
+    fi
+  fi
+
+  local makepkg_rc=0
+  PACMAN=/usr/local/bin/pacman-for-makepkg makepkg "${makepkg_flags[@]}" || makepkg_rc=$?
+  if (( use_ccache )); then
+    ccache -s || true
+  fi
+
+  if (( makepkg_rc == 0 )); then
     # Ensure output directory exists
     mkdir -p "$BUILD_OUTPUT_DIR"
 
@@ -612,6 +660,7 @@ build_package() {
       # pacman installs the owners a package records, so a package with a
       # file a local user would own never leaves the build.
       check_package_owners "$pkg_file" || return 1
+      check_any_package_elfs "$pkg_file" || return 1
 
       cp "$pkg_file" "$BUILD_OUTPUT_DIR/" || return 1
       new_pkgs+=("$pkg_file")
@@ -718,6 +767,8 @@ check_needs_build() {
     return 2
   fi
   mapfile -t pkgnames <<< "$pkgnames_out"
+
+  [[ "$FORCE_BUILD" == true ]] && return 0
 
   load_local_versions
   local -a target_versions=()

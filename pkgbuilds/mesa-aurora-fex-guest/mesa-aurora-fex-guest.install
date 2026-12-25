@@ -5,89 +5,621 @@ _in_chroot() {
   command -v systemd-detect-virt >/dev/null 2>&1 && systemd-detect-virt --chroot --quiet
 }
 
-_top_our_bind() {
-  findmnt -n -o FSTYPE,OPTIONS -M /run/fex-emu/rootfs 2>/dev/null |
-    tail -n 1 |
-    grep -q '^overlay .*lowerdir=/usr/share/guestos/aurora-fex-mesa-layer:'
+_proc_starttime() {
+  local pid=$1 stat rest
+  local -a fields
+  [[ $pid =~ ^[0-9]+$ && -r /proc/$pid/stat ]] || return 1
+  stat=$(<"/proc/$pid/stat") || return 1
+  rest=${stat##*) }
+  read -ra fields <<<"$rest"
+  [[ ${fields[19]:-} =~ ^[0-9]+$ ]] || return 1
+  printf '%s\n' "${fields[19]}"
 }
 
-_any_our_bind() {
-  findmnt -n -o FSTYPE,OPTIONS -M /run/fex-emu/rootfs 2>/dev/null |
-    grep -q '^overlay .*lowerdir=/usr/share/guestos/aurora-fex-mesa-layer:'
+_tx_owner_id() {
+  local pid=$PPID cur=$PPID hops=0 comm stat rest st
+  local -a fields
+  while [[ $cur =~ ^[0-9]+$ && $cur -gt 1 && $hops -lt 8 ]]; do
+    if [[ -r /proc/$cur/comm ]]; then
+      comm=$(<"/proc/$cur/comm")
+      if [[ $comm == pacman ]]; then
+        pid=$cur
+        break
+      fi
+    fi
+    if [[ -r /proc/$cur/stat ]]; then
+      stat=$(<"/proc/$cur/stat")
+      rest=${stat##*) }
+      read -ra fields <<<"$rest"
+      cur=${fields[1]:-0}
+    else
+      break
+    fi
+    hops=$((hops + 1))
+  done
+  if st=$(_proc_starttime "$pid"); then
+    printf '%s %s\n' "$pid" "$st"
+  else
+    printf '%s 0\n' "$pid"
+  fi
+}
+
+_tx_lock_is_live() {
+  local tx_lock=/run/aurora-fex-mesa.tx-lock
+  [[ -f $tx_lock ]] || return 1
+  local pid st cur_st
+  read -r pid st <"$tx_lock" 2>/dev/null || return 1
+  [[ $pid =~ ^[0-9]+$ ]] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  if [[ -n $st && $st != 0 ]]; then
+    cur_st=$(_proc_starttime "$pid") || return 1
+    [[ $cur_st == "$st" ]] || return 1
+  fi
+  return 0
+}
+
+_top_mount_row() {
+  local rows
+  rows=$(findmnt -n -r -o ID,PARENT,FSTYPE,FSROOT,OPTIONS -M "$1" 2>/dev/null) || return 1
+  [[ -n $rows ]] || return 1
+  awk '
+    NF >= 5 { ids[NR]=$1; parents[$2]=1; lines[NR]=$0 }
+    END {
+      found = 0
+      for (i = 1; i <= NR; i++) {
+        if (!(ids[i] in parents)) {
+          if (found) exit 2
+          out = lines[i]
+          found = 1
+        }
+      }
+      if (!found) exit 1
+      print out
+    }
+  ' <<<"$rows"
+}
+
+_is_our_mount_row() {
+  local _id _parent fstype fsroot opts
+  read -r _id _parent fstype fsroot opts <<<"$1" || return 1
+  [[ $fstype == overlay && $fsroot == / ]] || return 1
+  case ",$opts," in
+    *",lowerdir=/usr/share/guestos/aurora-fex-mesa-layer:/usr/share/guestos/fex-mesa,"*) ;;
+    *) return 1 ;;
+  esac
+  case ",$opts," in
+    *",upperdir="*|*",workdir="*|*",lowerdir+="* ) return 1 ;;
+  esac
+  return 0
+}
+
+_is_our_mount() {
+  local row
+  row=$(_top_mount_row "$1") || return 1
+  _is_our_mount_row "$row"
+}
+
+_resolve_layer_backing() {
+  local layer=/usr/share/guestos/aurora-fex-mesa-layer
+  LAYER="$layer" awk '
+    BEGIN { layer = ENVIRON["LAYER"] }
+    {
+      sep = 0
+      for (i = 1; i <= NF; i++) {
+        if ($i == "-") { sep = i; break }
+      }
+      if (!sep || sep + 3 > NF) next
+      n++
+      id[n] = $1
+      parent[n] = $2
+      dev[n] = $3
+      fsroot[n] = $4
+      target[n] = $5
+      idx_by_id[$1] = n
+      if ($5 == "/") {
+        slash_ids[++ns] = $1
+        slash_parents[$2] = 1
+      }
+    }
+    END {
+      if (ns == 0) exit 1
+      cur_id = ""
+      found_root = 0
+      for (i = 1; i <= ns; i++) {
+        if (!(slash_ids[i] in slash_parents)) {
+          if (found_root) exit 2
+          cur_id = slash_ids[i]
+          found_root = 1
+        }
+      }
+      if (!found_root) exit 1
+
+      trimmed = layer
+      sub(/^\/+/, "", trimmed)
+      ncomp = split(trimmed, comp, "/")
+      pref = ""
+      for (c = 1; c <= ncomp; c++) {
+        if (comp[c] == "") continue
+        pref = pref "/" comp[c]
+        while (1) {
+          next_id = ""
+          matches = 0
+          for (i = 1; i <= n; i++) {
+            if (parent[i] == cur_id && target[i] == pref) {
+              next_id = id[i]
+              matches++
+            }
+          }
+          if (matches == 0) break
+          if (matches > 1) exit 2
+          cur_id = next_id
+        }
+      }
+
+      k = idx_by_id[cur_id]
+      t = target[k]
+      mroot = fsroot[k]
+      if (t == layer) {
+        rel = ""
+      } else if (t == "/") {
+        rel = layer
+      } else {
+        rel = substr(layer, length(t) + 1)
+      }
+      if (mroot == "/") {
+        lroot = (rel == "" ? "/" : rel)
+      } else {
+        lroot = mroot rel
+      }
+      print dev[k], lroot
+    }
+  '
+}
+
+_mountinfo_content_references_layer() {
+  local layer=/usr/share/guestos/aurora-fex-mesa-layer layer_dev=$1 layer_fsroot=$2
+  LAYER="$layer" LDEV="$layer_dev" LROOT="$layer_fsroot" awk '
+    BEGIN {
+      layer = ENVIRON["LAYER"]
+      ldev = ENVIRON["LDEV"]
+      lroot = ENVIRON["LROOT"]
+    }
+    {
+      sep = 0
+      for (i = 1; i <= NF; i++) {
+        if ($i == "-") { sep = i; break }
+      }
+      if (!sep || sep + 3 > NF) next
+      dev = $3
+      fsroot = $4
+      target = $5
+      if (target == layer || index(target, layer "/") == 1) {
+        found = 1; exit 0
+      }
+      if (ldev != "" && dev == ldev) {
+        if (lroot == "/" || fsroot == lroot || index(fsroot, lroot "/") == 1) {
+          found = 1; exit 0
+        }
+        suffix = ""
+        if (fsroot == "/") {
+          suffix = lroot
+        } else if (index(lroot, fsroot "/") == 1) {
+          suffix = substr(lroot, length(fsroot) + 1)
+        }
+        if (suffix != "") {
+          alias = (target == "/" ? suffix : target suffix)
+          aliases[alias] = 1
+        }
+      }
+      fstype = $(sep + 1)
+      if (fstype == "overlay") {
+        ov_opts[++n_ov] = "," $(sep + 3) ","
+      }
+    }
+    END {
+      if (found) exit 0
+      aliases[layer] = 1
+      for (k = 1; k <= n_ov; k++) {
+        opts = ov_opts[k]
+        while (match(opts, /,(lowerdir|lowerdir\+)=[^,]*/)) {
+          val = substr(opts, RSTART, RLENGTH)
+          sub(/^,(lowerdir|lowerdir\+)=/, "", val)
+          n = split(val, parts, ":")
+          for (j = 1; j <= n; j++) {
+            p = parts[j]
+            if (substr(p, 1, 1) != "/") {
+              exit 0
+            }
+            gsub(/\/+/, "/", p)
+            while (sub(/\/\.\//, "/", p)) {}
+            sub(/\/\.$/, "", p)
+            if (p == "") p = "/"
+            if (("/" p "/") ~ /\/\.\.\//) {
+              exit 0
+            }
+            while (length(p) > 1 && substr(p, length(p)) == "/") {
+              p = substr(p, 1, length(p) - 1)
+            }
+            for (a in aliases) {
+              if (p == a || index(p, a "/") == 1) {
+                exit 0
+              }
+            }
+          }
+          opts = substr(opts, RSTART + RLENGTH)
+        }
+      }
+      exit 1
+    }
+  '
+}
+
+_task_is_exited() {
+  local stat rest state
+  stat=$(cat "$1/stat" 2>/dev/null) || return 1
+  [[ $stat == *") "* ]] || return 1
+  rest=${stat##*) }
+  state=${rest%% *}
+  [[ $state == Z || $state == X || $state == x ]]
+}
+
+_inspect_task_mountinfo() {
+  local tdir=$1 layer_dev=$2 layer_fsroot=$3 fast_needle=$4
+  local layer=/usr/share/guestos/aurora-fex-mesa-layer
+  local mi="$tdir/mountinfo" mi_content rc
+  if ! mi_content=$(cat "$mi" 2>/dev/null); then
+    if [[ ! -d $tdir ]]; then
+      return 1
+    fi
+    if _task_is_exited "$tdir"; then
+      return 2
+    fi
+    if [[ ! -d $tdir ]]; then
+      return 1
+    fi
+    echo "mesa-aurora-fex-guest: cannot read $mi; aborting" >&2
+    return 0
+  fi
+  if [[ -n $fast_needle && $mi_content != *"$fast_needle"* && $mi_content != *"$layer"* && $mi_content != *"lowerdir="* && $mi_content != *"lowerdir+="* ]]; then
+    return 1
+  fi
+  rc=0
+  _mountinfo_content_references_layer "$layer_dev" "$layer_fsroot" <<<"$mi_content" || rc=$?
+  if (( rc == 0 )); then
+    return 0
+  elif (( rc != 1 )); then
+    echo "mesa-aurora-fex-guest: failed to parse $mi; aborting" >&2
+    return 0
+  fi
+  return 1
+}
+
+_any_layer_reference() {
+  local output fstype target opts layer=/usr/share/guestos/aurora-fex-mesa-layer
+  if ! output=$(findmnt -n -r -o FSTYPE,TARGET,OPTIONS 2>/dev/null); then
+    echo 'mesa-aurora-fex-guest: cannot read mount table via findmnt; aborting' >&2
+    return 0
+  fi
+  while IFS=' ' read -r fstype target opts; do
+    if [[ $target == "$layer" || $target == "$layer/"* ]]; then
+      return 0
+    fi
+    [[ $fstype == overlay ]] || continue
+    if [[ ,$opts, =~ ,(lowerdir|lowerdir\+)=([^,]*:)?${layer}(/[^,:]*)?(:|,|$) ]]; then
+      return 0
+    fi
+  done <<<"$output"
+
+  local self_mi backing layer_dev layer_fsroot fast_needle="" rc
+  if ! self_mi=$(cat /proc/self/mountinfo 2>/dev/null); then
+    echo 'mesa-aurora-fex-guest: cannot read /proc/self/mountinfo; aborting' >&2
+    return 0
+  fi
+  if ! backing=$(_resolve_layer_backing <<<"$self_mi") || [[ -z $backing ]]; then
+    echo "mesa-aurora-fex-guest: cannot resolve backing filesystem for $layer; aborting" >&2
+    return 0
+  fi
+  read -r layer_dev layer_fsroot <<<"$backing"
+  if [[ -z $layer_dev || -z $layer_fsroot ]]; then
+    echo "mesa-aurora-fex-guest: invalid backing filesystem metadata for $layer; aborting" >&2
+    return 0
+  fi
+  rc=0
+  _mountinfo_content_references_layer "$layer_dev" "$layer_fsroot" <<<"$self_mi" || rc=$?
+  if (( rc == 0 )); then
+    return 0
+  elif (( rc != 1 )); then
+    echo 'mesa-aurora-fex-guest: failed to parse /proc/self/mountinfo; aborting' >&2
+    return 0
+  fi
+
+  if [[ $layer_fsroot != / && $layer_fsroot != *\\* ]]; then
+    fast_needle=${layer_fsroot##*/}
+  fi
+
+  local pdir pid tdir
+  shopt -s nullglob
+  for pdir in /proc/[0-9]*; do
+    rc=0
+    _inspect_task_mountinfo "$pdir" "$layer_dev" "$layer_fsroot" "$fast_needle" || rc=$?
+    if (( rc == 0 )); then
+      shopt -u nullglob
+      return 0
+    fi
+    pid=${pdir##*/}
+    if [[ -d $pdir/task ]]; then
+      if [[ ! -r $pdir/task || ! -x $pdir/task ]]; then
+        if [[ -d $pdir/task ]]; then
+          shopt -u nullglob
+          echo "mesa-aurora-fex-guest: cannot list $pdir/task; aborting" >&2
+          return 0
+        fi
+        continue
+      fi
+      for tdir in "$pdir"/task/[0-9]*; do
+        [[ ${tdir##*/} == "$pid" ]] && continue
+        rc=0
+        _inspect_task_mountinfo "$tdir" "$layer_dev" "$layer_fsroot" "$fast_needle" || rc=$?
+        if (( rc == 0 )); then
+          shopt -u nullglob
+          return 0
+        fi
+      done
+    fi
+  done
+  shopt -u nullglob
+  return 1
 }
 
 _release_our_binds() {
-  while _top_our_bind; do
+  while _is_our_mount /run/fex-emu/rootfs; do
     umount /run/fex-emu/rootfs 2>/dev/null || break
   done
 }
 
+_is_our_config() {
+  local config=/run/fex-emu/Config.json
+  [[ -f $config && ! -L $config ]] || return 1
+  local want actual
+  want=$(printf '{\n  "Config": {\n    "RootFS": "%s"\n  }\n}\nx' /run/fex-emu/rootfs)
+  actual=$(cat "$config" 2>/dev/null; printf x) || return 1
+  [[ ${actual%x} == "${want%x}" ]]
+}
+
+_config_matches_marker() {
+  local marker=/run/fex-emu/.aurora-managed-config config=/run/fex-emu/Config.json
+  [[ -f $marker && -f $config && ! -L $config ]] || return 1
+  local recorded actual
+  recorded=$(<"$marker") || return 1
+  actual=$(stat -c '%d:%i' "$config" 2>/dev/null) || return 1
+  [[ -n $recorded && $recorded == "$actual" ]]
+}
+
 _clean_config() {
-  grep -q '"/run/fex-emu/rootfs"' /run/fex-emu/Config.json 2>/dev/null && rm -f /run/fex-emu/Config.json || :
+  if _is_our_config; then
+    if ! mountpoint -q /run/fex-emu/rootfs || _is_our_mount /run/fex-emu/rootfs || _config_matches_marker; then
+      rm -f /run/fex-emu/Config.json /run/fex-emu/.aurora-managed-config
+    fi
+  fi
+}
+
+_unit_is_active_or_starting() {
+  local state
+  state=$(systemctl is-active aurora-fex-mesa.service 2>/dev/null || :)
+  case "$state" in
+    active|activating|reloading) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+_write_active_intent() {
+  local was_enabled=${1:-0}
+  if (( was_enabled )); then
+    printf 'enabled\n' >/run/aurora-fex-mesa.upgrade-active
+  else
+    printf 'active-disabled\n' >/run/aurora-fex-mesa.upgrade-active
+  fi
+}
+
+# Returns: 0 = promoted, 1 = intentionally dropped, 2 = write error.
+_reconcile_saved_active_intent() {
+  local owner=$1 prior
+  [[ -f /run/aurora-fex-mesa.upgrade-active ]] || return 1
+  read -r prior </run/aurora-fex-mesa.upgrade-active 2>/dev/null || prior=
+  case "$prior" in
+    active-disabled)
+      printf 'active-disabled %s\n' "$owner" >/run/aurora-fex-mesa.upgrade || return 2
+      return 0
+      ;;
+    enabled|"")
+      if systemctl -q is-enabled aurora-fex-mesa.service 2>/dev/null; then
+        printf 'enabled %s\n' "$owner" >/run/aurora-fex-mesa.upgrade || return 2
+        return 0
+      fi
+      return 1
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+_consume_saved_active_intent() {
+  local rc=0
+  _reconcile_saved_active_intent "$1" || rc=$?
+  if (( rc == 2 )); then
+    return 2
+  fi
+  rm -f /run/aurora-fex-mesa.upgrade-active
+  return 0
 }
 
 post_install() {
   systemctl --no-reload enable aurora-fex-mesa.service 2>/dev/null || :
-  if ! _in_chroot && [ -d /run/systemd/system ]; then
-    systemctl daemon-reload
-    systemctl start aurora-fex-mesa.service || :
+  if ! _in_chroot && [[ -d /run/systemd/system ]]; then
+    rm -f /run/aurora-fex-mesa.tx-lock /run/aurora-fex-mesa.upgrade-active
+    if [[ -x /usr/lib/mesa-aurora-fex-guest/aurora-fex-mesa-ctl && -f /usr/share/libalpm/hooks/65-aurora-fex-mesa-post.hook ]]; then
+      # Defer initial start to PostTransaction so any companion fex-emu
+      # upgrade in the same transaction extracts before ExecStartPost runs.
+      printf 'install 0 0\n' >/run/aurora-fex-mesa.upgrade 2>/dev/null || :
+    else
+      rm -f /run/aurora-fex-mesa.upgrade
+      systemctl daemon-reload
+      systemctl start aurora-fex-mesa.service || :
+    fi
   fi
 }
 
 pre_upgrade() {
-  if ! _in_chroot && [ -d /run/systemd/system ]; then
-    local was_active=0 was_failed=0
-    if systemctl -q is-active aurora-fex-mesa.service; then
-      was_active=1
-      systemctl stop aurora-fex-mesa.service || return 1
-      ! systemctl -q is-active aurora-fex-mesa.service || return 1
-    fi
-    systemctl -q is-failed aurora-fex-mesa.service && was_failed=1 || :
-    if (( was_active || was_failed )); then
-      if mountpoint -q /usr/share/guestos/aurora-fex-mesa; then
-        umount /usr/share/guestos/aurora-fex-mesa 2>/dev/null || :
+  if _in_chroot || [[ ! -d /run/systemd/system ]]; then
+    return 0
+  fi
+  if _tx_lock_is_live; then
+    return 0
+  fi
+  if mountpoint -q /usr/share/guestos/aurora-fex-mesa && ! _is_our_mount /usr/share/guestos/aurora-fex-mesa; then
+    echo 'FEX overlay has a non-Aurora mount; unmount it before upgrading' >&2
+    return 1
+  fi
+  local was_active=0 was_enabled=0 was_failed=0 owner
+  local state_upgrade=/run/aurora-fex-mesa.upgrade
+  local state_active=/run/aurora-fex-mesa.upgrade-active
+  local tx_lock=/run/aurora-fex-mesa.tx-lock
+  owner=$(_tx_owner_id) || return 1
+  printf '%s\n' "$owner" >"$tx_lock" || return 1
+  if systemctl -q is-enabled aurora-fex-mesa.service 2>/dev/null; then
+    was_enabled=1
+  fi
+  if _unit_is_active_or_starting; then
+    was_active=1
+    if ! systemctl stop aurora-fex-mesa.service; then
+      if ! _unit_is_active_or_starting; then
+        _write_active_intent "$was_enabled" || :
       fi
-      if ! mountpoint -q /usr/share/guestos/aurora-fex-mesa; then
-        _release_our_binds
-      fi
-      if mountpoint -q /usr/share/guestos/aurora-fex-mesa || _any_our_bind; then
-        echo 'FEX overlay or /run/fex-emu/rootfs bind remains mounted after stopping its service' >&2
-        return 1
-      fi
-      _clean_config
-      systemctl reset-failed aurora-fex-mesa.service 2>/dev/null || :
-      if (( was_active )) || systemctl -q is-enabled aurora-fex-mesa.service 2>/dev/null; then
-        touch /run/aurora-fex-mesa.upgrade
-      fi
-    elif mountpoint -q /usr/share/guestos/aurora-fex-mesa; then
-      echo 'FEX overlay or /run/fex-emu/rootfs bind is mounted without an active service; unmount it before upgrading' >&2
+      rm -f "$tx_lock"
       return 1
-    elif _any_our_bind; then
-      _release_our_binds
-      if _any_our_bind; then
-        echo 'FEX overlay or /run/fex-emu/rootfs bind remains mounted after stopping its service' >&2
+    fi
+    if _unit_is_active_or_starting; then
+      rm -f "$tx_lock"
+      return 1
+    fi
+  fi
+  systemctl -q is-failed aurora-fex-mesa.service && was_failed=1 || :
+  if (( was_active || was_failed )); then
+    if mountpoint -q /usr/share/guestos/aurora-fex-mesa; then
+      if _is_our_mount /usr/share/guestos/aurora-fex-mesa; then
+        umount /usr/share/guestos/aurora-fex-mesa 2>/dev/null || :
+      else
+        rm -f "$tx_lock"
         return 1
       fi
-      _clean_config
-      if systemctl -q is-enabled aurora-fex-mesa.service 2>/dev/null; then
-        touch /run/aurora-fex-mesa.upgrade
-      fi
     fi
+    if ! mountpoint -q /usr/share/guestos/aurora-fex-mesa; then
+      _release_our_binds
+    fi
+    if mountpoint -q /usr/share/guestos/aurora-fex-mesa || _any_layer_reference; then
+      if (( was_active )); then
+        _write_active_intent "$was_enabled" || :
+      fi
+      rm -f "$tx_lock"
+      echo 'FEX overlay or layer mount remains mounted after stopping its service' >&2
+      return 1
+    fi
+    _clean_config
+    systemctl reset-failed aurora-fex-mesa.service 2>/dev/null || :
+    if systemctl -q is-enabled aurora-fex-mesa.service 2>/dev/null; then
+      printf 'enabled %s\n' "$owner" >"$state_upgrade" || { rm -f "$tx_lock"; return 1; }
+      rm -f "$state_active"
+    elif (( was_active && ! was_enabled )); then
+      printf 'active-disabled %s\n' "$owner" >"$state_upgrade" || { rm -f "$tx_lock"; return 1; }
+      rm -f "$state_active"
+    elif (( was_active && was_enabled )); then
+      rm -f "$state_upgrade" "$state_active"
+    else
+      _consume_saved_active_intent "$owner" || { rm -f "$tx_lock"; return 1; }
+    fi
+  elif mountpoint -q /usr/share/guestos/aurora-fex-mesa; then
+    rm -f "$tx_lock"
+    echo 'FEX overlay is mounted without an active service; unmount it before upgrading' >&2
+    return 1
+  elif _any_layer_reference; then
+    _release_our_binds
+    if _any_layer_reference; then
+      rm -f "$tx_lock"
+      echo 'FEX overlay or layer mount remains mounted after stopping its service' >&2
+      return 1
+    fi
+    _clean_config
+    if [[ -f $state_active ]]; then
+      _consume_saved_active_intent "$owner" || { rm -f "$tx_lock"; return 1; }
+    elif systemctl -q is-enabled aurora-fex-mesa.service 2>/dev/null; then
+      printf 'enabled %s\n' "$owner" >"$state_upgrade" || { rm -f "$tx_lock"; return 1; }
+    fi
+  else
+    if [[ -f $state_active ]]; then
+      _consume_saved_active_intent "$owner" || { rm -f "$tx_lock"; return 1; }
+    fi
+    # Preserve a legacy empty /run/aurora-fex-mesa.upgrade created by the <= -2
+    # hook during the first -2 -> -3 transition; PostTransaction will restart it.
   fi
 }
 
 post_upgrade() {
-  if ! _in_chroot && [ -e /run/aurora-fex-mesa.upgrade ]; then
+  if _in_chroot || [[ ! -d /run/systemd/system ]]; then
+    return 0
+  fi
+  if [[ -x /usr/lib/mesa-aurora-fex-guest/aurora-fex-mesa-ctl && -f /usr/share/libalpm/hooks/65-aurora-fex-mesa-post.hook ]]; then
+    return 0
+  fi
+  rm -f /run/aurora-fex-mesa.tx-lock /run/aurora-fex-mesa.upgrade-active
+  if [[ -e /run/aurora-fex-mesa.upgrade ]]; then
+    local mode="" _rest="" should_start=0 en_state
+    if [[ -s /run/aurora-fex-mesa.upgrade ]]; then
+      read -r mode _rest </run/aurora-fex-mesa.upgrade 2>/dev/null || mode=""
+    else
+      mode=legacy
+    fi
+    case "$mode" in
+      enabled)
+        if systemctl -q is-enabled aurora-fex-mesa.service 2>/dev/null; then
+          should_start=1
+        fi
+        ;;
+      active-disabled|legacy)
+        en_state=$(systemctl is-enabled aurora-fex-mesa.service 2>/dev/null || :)
+        case "$en_state" in
+          masked|masked-runtime) should_start=0 ;;
+          *) should_start=1 ;;
+        esac
+        ;;
+      *)
+        should_start=0
+        ;;
+    esac
     systemctl daemon-reload
-    systemctl start aurora-fex-mesa.service || return 1
-    rm -f /run/aurora-fex-mesa.upgrade
+    if (( should_start )); then
+      if systemctl start aurora-fex-mesa.service; then
+        rm -f /run/aurora-fex-mesa.upgrade
+      else
+        return 1
+      fi
+    else
+      rm -f /run/aurora-fex-mesa.upgrade
+    fi
   fi
 }
 
 pre_remove() {
-  if ! _in_chroot && [ -d /run/systemd/system ]; then
+  if ! _in_chroot && [[ -d /run/systemd/system ]]; then
     systemctl --no-reload disable --now aurora-fex-mesa.service || return 1
+    rm -f /run/aurora-fex-mesa.upgrade /run/aurora-fex-mesa.upgrade-active
   else
     systemctl --no-reload disable aurora-fex-mesa.service 2>/dev/null || :
+  fi
+}
+
+post_remove() {
+  if ! _in_chroot && [[ -d /run/systemd/system ]]; then
+    rm -f /run/aurora-fex-mesa.tx-lock /run/aurora-fex-mesa.upgrade /run/aurora-fex-mesa.upgrade-active
   fi
 }

@@ -190,4 +190,49 @@ FAKE_VERCMP=1 run_hook "$stubbin:/usr/bin:/bin" post_upgrade "580.196.11-2" "580
   fail "post_upgrade from > 560.35.03-16 should succeed"
 [[ ! -s "$CALLS" ]] || fail "post_upgrade from > 560.35.03-16 should not touch services"
 
+# 7. Split packages emit versioned nvidia-utils and opencl-nvidia provides.
+srcinfo_root=$(mktemp -d /tmp/nvidia-580xx-srcinfo.XXXXXX)
+trap 'rm -rf "$scratch" "$srcinfo_root"' EXIT
+srcinfo_dir="$srcinfo_root/srcinfo"
+srcinfo_conf="$srcinfo_root/makepkg.conf"
+mkdir -p "$srcinfo_dir"
+{ cat "${MAKEPKG_CONF:-/etc/makepkg.conf}"; printf '\nCARCH="x86_64"\n'; } > "$srcinfo_conf"
+
+as_user=()
+srcinfo_cwd="$package_dir"
+if (( EUID == 0 )); then
+  cp "$package_dir/PKGBUILD" "$package_dir/nvidia-580xx-utils.install" "$srcinfo_dir/"
+  chmod 711 "$srcinfo_root"
+  chmod 644 "$srcinfo_conf"
+  chmod -R u+rwX "$srcinfo_dir"
+  chown -R nobody "$srcinfo_dir"
+  as_user=(runuser -u nobody --)
+  srcinfo_cwd="$srcinfo_dir"
+fi
+
+srcinfo=$(
+  cd "$srcinfo_cwd" &&
+    "${as_user[@]}" env HOME="$srcinfo_dir" BUILDDIR="$srcinfo_dir" PKGDEST="$srcinfo_dir" \
+      SRCDEST="$srcinfo_dir" SRCPKGDEST="$srcinfo_dir" LOGDEST="$srcinfo_dir" \
+      makepkg --config "$srcinfo_conf" --printsrcinfo
+) || fail "makepkg --printsrcinfo failed"
+
+pkgver=$(awk -F ' = ' '$1 ~ /^[[:space:]]*pkgver$/ { print $2; exit }' <<< "$srcinfo")
+[[ -n $pkgver ]] || fail "failed to read pkgver from .SRCINFO"
+
+check_provide() {
+  local split=$1 want=$2
+  awk -v target="$split" -v want="$want" '
+    /^pkgname = / { cur = substr($0, 11); next }
+    cur == target && /^[[:space:]]*provides = / {
+      sub(/^[[:space:]]*provides = /, "")
+      if ($0 == want) found = 1
+    }
+    END { exit(found ? 0 : 1) }
+  ' <<< "$srcinfo" || fail "$split must declare provides = $want"
+}
+
+check_provide "nvidia-580xx-utils" "nvidia-utils=${pkgver}"
+check_provide "opencl-nvidia-580xx" "opencl-nvidia=${pkgver}"
+
 echo "ok - nvidia-580xx-utils"

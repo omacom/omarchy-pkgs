@@ -325,11 +325,17 @@ case "$cmd" in
     ;;
   run)
     ch="" pkg=""
+    rev=""
     for arg in "$@"; do
       case "$arg" in
         omarchy-promotion-check:*-*) ch=${arg##*-} ;;
+        CHECK_REVERSE_PINS=*) rev=${arg#CHECK_REVERSE_PINS=} ;;
       esac
     done
+    if [[ " $* " == *" warm-cache "* ]]; then
+      printf 'warm-cache %s\n' "$ch" >> "$FAKE_LOG"
+      exit 0
+    fi
     last=${!#}
     if [[ $last == https://* ]]; then
       pkg=${*: -2:1}
@@ -338,6 +344,7 @@ case "$cmd" in
       pkg=${last%%=*}
     fi
     printf 'inspect %s %s\n' "$ch" "$pkg" >> "$FAKE_LOG"
+    printf 'rev %s %s\n' "$ch" "$rev" >> "${FAKE_REV_LOG:-/dev/null}"
     case "${FAKE_CASE:-}:$ch:$pkg" in
       clean-erc:rc:*|clean-rs:stable:*) ;;
       rule-only:rc:alpha)
@@ -469,8 +476,11 @@ run_promo_case excused-erc edge rc "$T/plan-one" \
 
 ! run_promo_case multi-rs rc stable "$T/plan-multi" \
   && grep -q '^prepare-view stable$' "$T/fake.log" \
+  && grep -q '^warm-cache stable$' "$T/fake.log" \
   && grep -q '^prepare-view rc$' "$T/fake.log" \
+  && grep -q '^warm-cache rc$' "$T/fake.log" \
   && grep -q '^prepare edge$' "$T/fake.log" \
+  && ! grep -q '^warm-cache edge$' "$T/fake.log" \
   && [[ $(grep '^inspect rc ' "$T/fake.log" | sort | tr '\n' ';') == "inspect rc brokenrc;inspect rc excused;inspect rc unrelated;" ]] \
   && [[ $(grep '^inspect edge ' "$T/fake.log" | sort | tr '\n' ';') == "inspect edge brokenrc;inspect edge excused;" ]] \
   && grep -q '^  /usr/bin/u: libcrypto.so.4 => not found$' "$T/promo.out" \
@@ -552,3 +562,120 @@ printf '[core]\n' > "$T/prep-pacman.conf"
 FAKE_FAIL_RM=1 run_promo_case excused-erc edge rc "$T/plan-one" \
   && grep -q '^rm-f .*-rc .*-edge$' "$T/fake.log" \
   && pass "cleanup force-removes every prepared container after a failed rm" || fail "rm-cleanup: $(cat "$T/fake.log")"
+
+# warm_cache resolves unique repo/name targets and invokes download-only pacman -Sddw;
+# empty resolution succeeds cleanly under set -euo pipefail.
+: > "$T/warm.log"
+(
+  source "$ROOT/helpers/fast-ring-check.sh"
+  pacman() {
+    if [[ " $* " == *" --print "* ]]; then
+      printf 'promoted/alpha\ncore/dep\ncore/dep\n'
+      return 0
+    fi
+    printf '%s\n' "$*" > "$T/warm.log"
+  }
+  warm_cache "$T/warm-dir" alpha beta
+) && [[ "$(cat "$T/warm.log")" == "-Sddw --noconfirm --ask 4 --cachedir $T/warm-dir core/dep promoted/alpha" ]] \
+  && pass "warm_cache deduplicates repo/name targets and runs pacman -Sddw into cachedir" || fail "warm_cache: $(cat "$T/warm.log")"
+
+: > "$T/warm-empty.log"
+(
+  source "$ROOT/helpers/fast-ring-check.sh"
+  pacman() {
+    if [[ " $* " == *" --print "* ]]; then
+      return 1
+    fi
+    printf 'unexpected:%s\n' "$*" > "$T/warm-empty.log"
+  }
+  warm_cache "$T/warm-dir" alpha
+) && [[ ! -s "$T/warm-empty.log" ]] \
+  && pass "warm_cache succeeds cleanly when no targets resolve" || fail "warm_cache empty: $(cat "$T/warm-empty.log")"
+
+# check_plan checks /var/cache/pacman/pkg before PKG_CACHE_DIR, matching pacman's CacheDir order.
+mkdir -p "$T/plan-cache"
+printf 'cached' > "$T/plan-cache/alpha-1-1-x86_64.pkg.tar.zst"
+(
+  source "$ROOT/helpers/fast-ring-check.sh"
+  pacman() {
+    if [[ $1 == -Sddp ]]; then printf 'alpha-1-1-x86_64.pkg.tar.zst\n'; return 0; fi
+    return 0
+  }
+  check() { printf '%s\n' "$2" > "$1"; }
+  PKG_CACHE_DIR="$T/plan-cache" check_plan "$T/plan-cache.out" "alpha=alpha-1-1-x86_64.pkg.tar.zst"
+) && [[ "$(cat "$T/plan-cache.out")" == "$T/plan-cache/alpha-1-1-x86_64.pkg.tar.zst" ]] \
+  && pass "check_plan uses pre-warmed package from PKG_CACHE_DIR when not in writable cache" || fail "check_plan cache: $(cat "$T/plan-cache.out")"
+
+mkdir -p "$T/plan-rw-cache"
+printf 'fresh' > "$T/plan-rw-cache/alpha-1-1-x86_64.pkg.tar.zst"
+(
+  source "$ROOT/helpers/fast-ring-check.sh"
+  pacman() {
+    if [[ $1 == -Sddp ]]; then printf 'alpha-1-1-x86_64.pkg.tar.zst\n'; return 0; fi
+    return 0
+  }
+  check() { printf '%s\n' "$2" > "$1"; }
+  PACMAN_PKG_DIR="$T/plan-rw-cache" PKG_CACHE_DIR="$T/plan-cache" check_plan "$T/plan-rw.out" "alpha=alpha-1-1-x86_64.pkg.tar.zst"
+) && [[ "$(cat "$T/plan-rw.out")" == "$T/plan-rw-cache/alpha-1-1-x86_64.pkg.tar.zst" ]] \
+  && pass "check_plan prefers writable cache over PKG_CACHE_DIR when both exist" || fail "check_plan rw precedence: $(cat "$T/plan-rw.out")"
+
+# If batched pacman -Sddw hits an inner conflict between two promoted packages,
+# warm_cache falls back to per-package pacman -Sw so shared deps still warm.
+: > "$T/warm-fallback.log"
+(
+  source "$ROOT/helpers/fast-ring-check.sh"
+  pacman() {
+    if [[ " $* " == *" --print "* ]]; then
+      printf 'promoted/alpha\npromoted/beta\n'
+      return 0
+    fi
+    printf '%s\n' "$*" >> "$T/warm-fallback.log"
+    [[ $1 == -Sddw ]] && return 1
+    return 0
+  }
+  warm_cache "$T/warm-dir" alpha beta
+) && grep -q '^-Sddw ' "$T/warm-fallback.log" \
+  && grep -q '^-Sw --noconfirm --ask 4 --cachedir .*/warm-dir promoted/alpha$' "$T/warm-fallback.log" \
+  && grep -q '^-Sw --noconfirm --ask 4 --cachedir .*/warm-dir promoted/beta$' "$T/warm-fallback.log" \
+  && pass "warm_cache falls back to per-package pacman -Sw on batched inner conflicts" || fail "warm_cache fallback: $(cat "$T/warm-fallback.log")"
+
+# check() reports reverse version pin breaks as rule failures, skips them when
+# CHECK_REVERSE_PINS=0 (baseline channels), and fails non-zero when sync DBs
+# cannot be read so callers report a check failure with stderr diagnostics.
+mkdir -p "$T/revcheck/pkg" "$T/revcheck/sync" "$T/revcheck/extra/nvidia-open-620.73.04-3"
+printf "pkgname = nvidia-utils\npkgver = 620.85.02-2\n" > "$T/revcheck/pkg/.PKGINFO"
+(cd "$T/revcheck/pkg" && bsdtar --zstd -cf "$T/revcheck/nvidia-utils-620.85.02-2-x86_64.pkg.tar.zst" .PKGINFO)
+printf "%%NAME%%\nnvidia-open\n\n%%VERSION%%\n620.73.04-3\n\n%%DEPENDS%%\nlinux\nnvidia-utils=620.73.04\n\n" \
+  > "$T/revcheck/extra/nvidia-open-620.73.04-3/desc"
+(cd "$T/revcheck/extra" && bsdtar -czf "$T/revcheck/sync/extra.db" -- *)
+printf "[extra]\nServer = stub\n" > "$T/revcheck/pacman.conf"
+(
+  source "$ROOT/helpers/fast-ring-check.sh"
+  pacman() {
+    case $1 in
+      -U) return 0 ;;
+      -Q) echo "nvidia-utils 620.85.02-2"; return 0 ;;
+      -Qlq) return 0 ;;
+    esac
+  }
+  PACMAN_CONF="$T/revcheck/pacman.conf" PACMAN_SYNC="$T/revcheck/sync" \
+    check "$T/revcheck/res.out" "$T/revcheck/nvidia-utils-620.85.02-2-x86_64.pkg.tar.zst"
+  PACMAN_CONF="$T/revcheck/pacman.conf" PACMAN_SYNC="$T/revcheck/sync" CHECK_REVERSE_PINS=0 \
+    check "$T/revcheck/skip.out" "$T/revcheck/nvidia-utils-620.85.02-2-x86_64.pkg.tar.zst"
+  err_rc=0
+  PACMAN_CONF="$T/revcheck/pacman.conf" PACMAN_SYNC="$T/revcheck/missing-sync" \
+    check "$T/revcheck/err.out" "$T/revcheck/nvidia-utils-620.85.02-2-x86_64.pkg.tar.zst" 2>"$T/revcheck/err.stderr" || err_rc=$?
+  (( err_rc == 1 ))
+)
+grep -qxF $'rule\textra/nvidia-open\t620.73.04-3 depends on nvidia-utils=620.73.04, broken by nvidia-utils 620.85.02-2' "$T/revcheck/res.out" \
+  && [[ ! -s "$T/revcheck/skip.out" ]] \
+  && grep -q "no database at .*/missing-sync/extra.db" "$T/revcheck/err.stderr" \
+  && pass "check reports reverse version pin breaks as rule failures and returns non-zero on sync errors" \
+  || fail "check reverse pins: res=$(cat "$T/revcheck/res.out") skip=$(cat "$T/revcheck/skip.out") err=$(cat "$T/revcheck/err.stderr")"
+
+# bin/check-promotion checks reverse pins on TO only (never on FROM/edge baselines).
+: > "$T/rev.log"
+FAKE_REV_LOG="$T/rev.log" run_promo_case excused-erc edge rc "$T/plan-one" \
+  && [[ $(tr '\n' ';' < "$T/rev.log") == "rev rc 1;rev edge 0;" ]] \
+  && { : > "$T/rev.log"; FAKE_REV_LOG="$T/rev.log" run_promo_case edge-err-rs rc stable "$T/plan-one" || true; [[ $(tr '\n' ';' < "$T/rev.log") == "rev stable 1;rev rc 0;rev edge 0;" ]]; } \
+  && pass "check-promotion checks reverse pins on TO and skips them on baselines" || fail "promo rev env: $(cat "$T/rev.log")"

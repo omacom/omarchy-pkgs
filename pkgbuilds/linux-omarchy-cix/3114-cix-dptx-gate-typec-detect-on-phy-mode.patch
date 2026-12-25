@@ -1,0 +1,212 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Clay Stan <claystan97@gmail.com>
+Date: Tue, 24 Nov 2026 12:14:00 +0800
+Subject: [PATCH] drm/cix/dptx: gate Type-C connector detect on PHY_MODE_DP
+
+On CIX Sky1 Type-C ports, the USBDP combo PHY starts in PHY_MODE_INVALID
+until the RTS5453 PD controller negotiates DisplayPort Alt-Mode and
+switches the lane mux to PHY_MODE_DP.  While trilin_dp_hpd_event_work_func()
+waits for phy_get_mode() == PHY_MODE_DP before probing, synchronous callers
+such as drm_fbdev_dma_setup() invoke trilin_dp_connector_detect() directly.
+
+If HPD is already asserted before the Type-C mux reaches PHY_MODE_DP,
+trilin_dp_connector_detect() previously reported connector_status_connected,
+causing two failures:
+
+1. fbdev/DRM immediately ran trilin_dp_encoder_enable() -> trilin_dp_prepare()
+   against a USB-configured PHY, timing out in usbdp_phy_cmn_ready_ack.
+2. dp->status was already mutated to connector_status_connected, so when
+   trilin_dp_hpd_event_work_func() finished waiting for PHY_MODE_DP 80 ms
+   later it saw old_status == dp->status ("dp status is same : 1") and
+   returned without firing a hotplug event or training the link.
+
+Treat the connector as disconnected in trilin_dp_connector_detect() while
+its PHY is not yet in PHY_MODE_DP and schedule hpd_event_work to re-probe
+once the mux settles.  Make trilin_dp_enable() return -ENODEV when the host
+is not initialized or ready so callers never treat a skipped enable as
+success.  If an earlier enable failed while connected, serialize recovery
+through DRM's normal modeset path by marking link_status BAD under
+connection_mutex (dropping the stale flag if the connector is no longer
+attached to a CRTC), triggering a connector hotplug event, and forcing a
+modeset on allow_modeset commits in trilin_dp_connector_atomic_check().
+
+Signed-off-by: Clay Stan <claystan97@gmail.com>
+---
+diff --git a/drivers/gpu/drm/cix/dptx/trilin_dptx.c b/drivers/gpu/drm/cix/dptx/trilin_dptx.c
+index 1ecdc0e..99de500 100644
+--- a/drivers/gpu/drm/cix/dptx/trilin_dptx.c
++++ b/drivers/gpu/drm/cix/dptx/trilin_dptx.c
+@@ -24,6 +24,7 @@
+ #include <drm/drm_panel.h>
+ #include <drm/drm_managed.h>
+ #include <drm/drm_modes.h>
++#include <drm/drm_modeset_lock.h>
+ #include <drm/drm_of.h>
+ #include <drm/drm_probe_helper.h>
+ #include <drm/drm_simple_kms_helper.h>
+@@ -2999,7 +3000,35 @@ static void trilin_dp_hpd_event_work_func(struct work_struct *work)
+ 	old_status = dp->status;
+ 	drm_helper_probe_detect(&dp->connector.base, NULL, false);
+ 
+-	if(old_status == dp->status) {
++	if (old_status == dp->status) {
++		bool retry_modeset = false;
++
++		if (dp->status == connector_status_connected) {
++			struct drm_connector *connector = &dp->connector.base;
++			struct drm_device *dev = connector->dev;
++
++			drm_modeset_lock(&dev->mode_config.connection_mutex,
++					 NULL);
++			mutex_lock(&dp->session_lock);
++			if (dp->prepare_failed) {
++				if (connector->state && connector->state->crtc) {
++					connector->state->link_status =
++						DRM_MODE_LINK_STATUS_BAD;
++					retry_modeset = true;
++				} else {
++					dp->prepare_failed = false;
++				}
++			}
++			mutex_unlock(&dp->session_lock);
++			drm_modeset_unlock(&dev->mode_config.connection_mutex);
++		}
++		if (retry_modeset) {
++			DP_INFO("requesting DRM modeset retry after PHY ready\n");
++			drm_kms_helper_connector_hotplug_event(&dp->connector.base);
++			dptx_audio_handle_plugged_change(dp_audio, true);
++			cix_hdcp_hpd_event_process(&dp->hdcp, true);
++			return;
++		}
+ 		DP_INFO("dp status is same : %d", dp->status);
+ 		return;
+ 	}
+@@ -3311,6 +3340,7 @@ int trilin_dp_enable(struct trilin_dp *dp, struct trilin_dp_panel *dp_panel)
+ 	 */
+ 	if (!(dp->state & DPTX_STATE_INITIALIZED) || !(dp->state & DPTX_STATE_READY)) {
+ 		DP_WARN("[host not ready]");
++		rc = -ENODEV;
+ 		goto end;
+ 	}
+ 
+@@ -3462,6 +3492,10 @@ int trilin_dp_init_config(struct trilin_dp *dp)
+ 		goto err;
+ 
+ 	DP_INFO("init hpd high is %d\n", trilin_dp_get_hpd_state(dp));
++	if (trilin_dp_get_hpd_state(dp) && !IS_ERR_OR_NULL(dp->phy.base) &&
++	    phy_get_mode(dp->phy.base) != PHY_MODE_DP)
++		queue_delayed_work(system_freezable_wq, &dp->hpd_event_work,
++				   msecs_to_jiffies(50));
+ 	return rc;
+ err:
+ 	cancel_delayed_work_sync(&dp->hpd_irq_work);
+diff --git a/drivers/gpu/drm/cix/dptx/trilin_dptx.h b/drivers/gpu/drm/cix/dptx/trilin_dptx.h
+index a94cdb4..38c65fa 100644
+--- a/drivers/gpu/drm/cix/dptx/trilin_dptx.h
++++ b/drivers/gpu/drm/cix/dptx/trilin_dptx.h
+@@ -463,6 +463,7 @@ struct trilin_dp {
+ 	enum drm_connector_status status;
+ 	bool enabled;
+ 	bool core_power_on;
++	bool prepare_failed;
+ 	bool psr_default_on;
+ 	bool psr_config_on;
+ 	bool fasttrain_default_on;
+diff --git a/drivers/gpu/drm/cix/dptx/trilin_drm.c b/drivers/gpu/drm/cix/dptx/trilin_drm.c
+index 0983331..d576fe9 100644
+--- a/drivers/gpu/drm/cix/dptx/trilin_drm.c
++++ b/drivers/gpu/drm/cix/dptx/trilin_drm.c
+@@ -22,6 +22,7 @@
+ #include <linux/kernel.h>
+ #include <linux/property.h>
+ #include <linux/string.h>
++#include <linux/workqueue.h>
+ 
+ #include "trilin_dptx_reg.h"
+ #include "trilin_host_tmr.h"
+@@ -83,6 +84,8 @@ trilin_dp_connector_detect(struct drm_connector *connector, bool force)
+ 	struct trilin_dp *dp = connector_to_dp(connector);
+ 	int rc;
+ 	enum drm_connector_status real_status;
++	bool hpd;
++	bool phy_ready = true;
+ 	bool vrr_capable = false;
+ 
+ 	DP_DEBUG("enter\n");
+@@ -97,9 +100,25 @@ trilin_dp_connector_detect(struct drm_connector *connector, bool force)
+ 	if (rc)
+ 		goto end;
+ 
++	hpd = trilin_dp_get_hpd_state(dp);
++	if (hpd && !IS_ERR_OR_NULL(dp->phy.base) &&
++	    phy_get_mode(dp->phy.base) != PHY_MODE_DP) {
++		/*
++		 * Hold off reporting connected until the Type-C USBDP mux
++		 * reaches PHY_MODE_DP so early fbdev/DRM callers neither
++		 * attempt link training on a USB-mode PHY nor poison
++		 * dp->status ahead of trilin_dp_hpd_event_work_func().
++		 */
++		phy_ready = false;
++		if (current_work() != &dp->hpd_event_work.work)
++			queue_delayed_work(system_freezable_wq,
++					   &dp->hpd_event_work,
++					   msecs_to_jiffies(50));
++	}
++
+ 	mutex_unlock(&dp->session_lock);
+ 
+-	if (!trilin_dp_get_hpd_state(dp)) {
++	if (!hpd || !phy_ready) {
+ 		trilin_dp_handle_disconnect(dp, false);
+ 		real_status = dp->status = connector_status_disconnected;
+ 	} else {
+@@ -204,6 +223,12 @@ static int trilin_dp_connector_atomic_check(struct drm_connector *conn,
+ 		return -EINVAL;
+ 	}
+ 
++	if (old_con_state->link_status == DRM_MODE_LINK_STATUS_BAD &&
++	    state->allow_modeset) {
++		new_crtc_state->mode_changed = true;
++		new_con_state->link_status = DRM_MODE_LINK_STATUS_GOOD;
++	}
++
+ 	if (!dp->caps.vsc_supported)
+ 		return 0;
+ 	/*
+@@ -713,6 +738,9 @@ static void trilin_dp_encoder_enable(struct drm_encoder *encoder,
+ 	/*link trainning*/
+ 	rc = trilin_dp_prepare(dp);
+ 	if (rc) {
++		mutex_lock(&dp->session_lock);
++		dp->prepare_failed = true;
++		mutex_unlock(&dp->session_lock);
+ 		DP_ERR("DP display prepare failed, rc=%d\n", rc);
+ 		return;
+ 	}
+@@ -722,9 +750,15 @@ static void trilin_dp_encoder_enable(struct drm_encoder *encoder,
+ 
+ 	rc = trilin_dp_enable(dp, dp_panel);
+ 	if (rc) {
++		mutex_lock(&dp->session_lock);
++		dp->prepare_failed = true;
++		mutex_unlock(&dp->session_lock);
+ 		DP_ERR("DP display enable failed, rc=%d\n", rc);
+ 		return;
+ 	}
++	mutex_lock(&dp->session_lock);
++	dp->prepare_failed = false;
++	mutex_unlock(&dp->session_lock);
+ 	/*update hdr and hdcp ? */
+ 	trilin_dp_post_enable(dp, dp_panel);
+ 	dp->enabled_by_gop = 0;
+@@ -742,6 +776,10 @@ static void trilin_dp_encoder_disable(struct drm_encoder *encoder,
+ 	struct drm_crtc *crtc;
+ 	struct drm_crtc_state *new_crtc_state = NULL;
+ 
++	mutex_lock(&dp->session_lock);
++	dp->prepare_failed = false;
++	mutex_unlock(&dp->session_lock);
++
+ 	if (!(dp->state & DPTX_STATE_INITIALIZED)) {
+ 		DP_DEBUG("[not init]");
+ 		return;

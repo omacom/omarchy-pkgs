@@ -498,4 +498,12 @@ assert_eq "dead MAINPID skips refresh" "sleep 2" "$(cat "$CALLS")"
 PATH="$BIN_DIR:$PATH" CALLS="$CALLS" MAINPID="$$" MANAGERS="user@1001.service loaded active running" bash "$REFRESH"
 assert_eq "live MAINPID runs refresh" $'sleep 2\nsystemctl list-units user@*.service --state=running --no-legend --plain\nsystemctl --user --no-block --machine=1001@.host try-restart wireplumber.service' "$(cat "$CALLS")"
 
-echo "PASS: intel-ipu7-camera sleep hook, browser flag scriptlet, and WirePlumber refresh tests"
+# ==============================================================================
+# 4. camera-init.service: must not block graphical.target
+# ==============================================================================
+[[ -f "$PKG_DIR/camera-init.service" ]] \
+  || { printf 'FAIL: camera-init.service missing\n' >&2; exit 1; }
+! grep -Eq '^[[:space:]]*Before=(.*[[:space:]])?graphical\.target([[:space:]]|$)' "$PKG_DIR/camera-init.service" \
+  || { printf 'FAIL: camera-init.service must not order Before=graphical.target\n' >&2; exit 1; }
+
+echo "PASS: intel-ipu7-camera sleep hook, browser flag scriptlet, WirePlumber refresh, and unit ordering tests"
