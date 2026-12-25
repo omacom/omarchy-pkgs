@@ -6,7 +6,7 @@ set -euo pipefail
 
 REPO_ROOT=$(realpath "${BASH_SOURCE[0]%/*}/..")
 PKGBUILDS=${1:-"$REPO_ROOT/pkgbuilds"}
-KERNELS=(linux-omarchy linux-omarchy-eevdf linux-omarchy-muqss)
+KERNELS=(linux-omarchy-modules linux-omarchy-eevdf-modules linux-omarchy-muqss-modules)
 
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 
@@ -16,10 +16,13 @@ recipe() {
 }
 
 version=$(recipe "$PKGBUILDS/openrazer-driver" 'echo "$pkgver"')
+commit=$(recipe "$PKGBUILDS/openrazer-driver" 'echo "${_openrazer_commit:-}"')
 
 for kernel in "${KERNELS[@]}"; do
   found=$(recipe "$PKGBUILDS/$kernel" 'echo "$_openrazerver"')
   [[ $found == "$version" ]] || fail "$kernel builds OpenRazer ${found:-nothing}, openrazer-driver is $version"
+  found_commit=$(recipe "$PKGBUILDS/$kernel" 'echo "${_openrazer_commit:-}"')
+  [[ $found_commit == "$commit" ]] || fail "$kernel pins OpenRazer commit ${found_commit:-none}, openrazer-driver pins ${commit:-none}"
 done
 
-echo "OpenRazer $version in step between openrazer-driver and ${#KERNELS[@]} kernels"
+echo "OpenRazer $version${commit:+ ($commit)} in step between openrazer-driver and ${#KERNELS[@]} kernels"

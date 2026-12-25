@@ -21,7 +21,7 @@ pass() {
 upstream=$package_dir/tests/update-m1n1.upstream
 [[ $(sha256sum "$upstream" | cut -d' ' -f1) == "7a91a24aea0abe3e5df0d88b8681ed98ca9c9a9faac96201490e258bff232d53" ]] ||
   fail "tests/update-m1n1.upstream is not asahi-scripts 20261023's update-m1n1"
-grep -Fqx "        update-m1n1-boot-ctxr.patch)" "$package_dir/PKGBUILD" ||
+grep -Fqx "        update-m1n1-boot-ctxr.patch" "$package_dir/PKGBUILD" ||
   fail "the PKGBUILD does not list update-m1n1-boot-ctxr.patch as a source"
 
 # /bin/sh is bash on Arch, which cleans up on SIGTERM by itself; dash needs the signal trap.
@@ -68,6 +68,7 @@ run_update() {
   : >"$scratch/calls"
   PATH=$scratch/bin:$PATH M1N1=$scratch/inputs/m1n1.bin U_BOOT=$scratch/inputs/u-boot-nodtb.bin \
     DTBS="$scratch/inputs/a.dtb $scratch/inputs/b.dtb" CONFIG=$work/no-m1n1.conf \
+    OMARCHY_DT_COMPATIBLE="${OMARCHY_DT_COMPATIBLE:-/dev/null}" \
     "$update_shell" "$work/update-m1n1" "$@"
 }
 expected() {
@@ -197,6 +198,176 @@ reset_esp
 out=$(run_update 2>&1) || fail "update-m1n1 refused a large image on a Mac without boot-ctxr.bin" "$out"
 [[ $(stat -c %s "$esp/m1n1/boot.bin") -gt $((16 << 20)) ]] || fail "the large image did not reach boot.bin"
 pass "an image over 16 MiB is refused only where boot-ctxr.bin exists"
+
+# Execute-window chips (M4, A18 Pro / j700, M5+) proactively seed boot-ctxr.bin
+# when absent only once aura (##aura_ver##) and a CTXR-capable U-Boot
+# (aurora,ctxr-exec-window) are installed, still enforce the 16 MiB cap, and
+# never follow symlinks; M1-M3 do not seed.
+write_compat() {
+  printf '%s\0%s\0apple,arm-platform\0' "$1" "$2" >"$scratch/compatible"
+}
+
+write_compat "apple,j700" "apple,t8140"
+printf 'm1n1-aurora legacy stage 2\n' >"$scratch/inputs/m1n1.bin"
+printf 'u-boot without ctxr\n' >"$scratch/inputs/u-boot-nodtb.bin"
+reset_esp
+out=$(OMARCHY_DT_COMPATIBLE="$scratch/compatible" run_update 2>&1) ||
+  fail "update-m1n1 failed on j700 with legacy m1n1/u-boot" "$out"
+[[ ! -e $esp/m1n1/boot-ctxr.bin ]] || fail "update-m1n1 seeded boot-ctxr.bin without aura/CTXR U-Boot"
+
+printf 'aura ##aura_ver##1.0.0b18-test\0\n' >"$scratch/inputs/m1n1.bin"
+reset_esp
+out=$(OMARCHY_DT_COMPATIBLE="$scratch/compatible" run_update 2>&1) ||
+  fail "update-m1n1 failed on j700 without CTXR U-Boot" "$out"
+[[ ! -e $esp/m1n1/boot-ctxr.bin ]] || fail "update-m1n1 seeded boot-ctxr.bin without aurora,ctxr-exec-window in U-Boot"
+
+printf 'm1n1-aurora legacy stage 2\n' >"$scratch/inputs/m1n1.bin"
+printf 'u-boot aurora,ctxr-exec-window\n' >"$scratch/inputs/u-boot-nodtb.bin"
+reset_esp
+out=$(OMARCHY_DT_COMPATIBLE="$scratch/compatible" run_update 2>&1) ||
+  fail "update-m1n1 failed on j700 without aura" "$out"
+[[ ! -e $esp/m1n1/boot-ctxr.bin ]] || fail "update-m1n1 seeded boot-ctxr.bin without ##aura_ver## in m1n1"
+pass "proactive seeding waits for both aura and CTXR-capable U-Boot"
+
+printf 'aura ##aura_ver##1.0.0b18-test\0\n' >"$scratch/inputs/m1n1.bin"
+printf 'u-boot aurora,ctxr-exec-window\n' >"$scratch/inputs/u-boot-nodtb.bin"
+expected >"$scratch/expected.bin"
+
+for pair in "apple,j700 apple,t8140" "apple,j604 apple,t8132" "apple,j616s apple,t6040" \
+            "apple,j815 apple,t8142" "apple,j716c apple,t6050"; do
+  set -- $pair
+  write_compat "$1" "$2"
+  reset_esp
+  out=$(OMARCHY_DT_COMPATIBLE="$scratch/compatible" run_update 2>&1) ||
+    fail "update-m1n1 failed to seed boot-ctxr.bin on $2" "$out"
+  same "$esp/m1n1/boot.bin" "$scratch/expected.bin" || fail "boot.bin mismatch when seeding on $2"
+  same "$esp/m1n1/boot-ctxr.bin" "$scratch/expected.bin" || fail "boot-ctxr.bin was not seeded on $2"
+  [[ ! -e $esp/m1n1/boot-ctxr.bin.old && ! -e $esp/m1n1/boot-ctxr.bin.new ]] ||
+    fail "initial seed left extra files on $2" "$(ls -a "$esp/m1n1")"
+  [[ $out == *"m1n1 updated at $esp/m1n1/boot-ctxr.bin"* && $out != *"boot-ctxr.bin.old"* ]] ||
+    fail "unexpected output on initial seed for $2" "$out"
+  grep -qx "umount $esp" "$scratch/calls" || fail "ESP left mounted after seeding on $2"
+done
+pass "execute-window chips proactively seed boot-ctxr.bin without spurious .old warnings"
+
+# A subsequent change after seeding keeps the seeded copy in boot-ctxr.bin.old.
+write_compat "apple,j700" "apple,t8140"
+printf 'aura ##aura_ver##1.0.0b18-v2\0\n' >"$scratch/inputs/m1n1.bin"
+expected >"$scratch/expected-v2.bin"
+out=$(OMARCHY_DT_COMPATIBLE="$scratch/compatible" run_update 2>&1) ||
+  fail "update-m1n1 failed on second run after seeding" "$out"
+same "$esp/m1n1/boot-ctxr.bin" "$scratch/expected-v2.bin" || fail "second run did not update seeded boot-ctxr.bin"
+same "$esp/m1n1/boot-ctxr.bin.old" "$scratch/expected.bin" || fail "second run did not back up seeded boot-ctxr.bin"
+printf 'aura ##aura_ver##1.0.0b18-test\0\n' >"$scratch/inputs/m1n1.bin"
+pass "a seeded boot-ctxr.bin keeps boot-ctxr.bin.old on subsequent updates"
+
+# Non-execute-window chips (M1-M3) do not seed boot-ctxr.bin when absent.
+for pair in "apple,j274 apple,t8103" "apple,j413 apple,t8112" "apple,j613 apple,t8122" \
+            "apple,j314s apple,t6000" "apple,j516m apple,t6034"; do
+  set -- $pair
+  write_compat "$1" "$2"
+  reset_esp
+  out=$(OMARCHY_DT_COMPATIBLE="$scratch/compatible" run_update 2>&1) ||
+    fail "update-m1n1 failed on non-execute-window chip $2" "$out"
+  [[ ! -e $esp/m1n1/boot-ctxr.bin ]] || fail "update-m1n1 seeded boot-ctxr.bin on M1-M3 chip $2"
+  [[ $out != *boot-ctxr* ]] || fail "update-m1n1 mentioned boot-ctxr.bin on $2" "$out"
+done
+pass "M1-M3 chips do not seed boot-ctxr.bin"
+
+# Symlink (valid or dangling) is still untouched on an execute-window chip.
+write_compat "apple,j700" "apple,t8140"
+reset_esp
+ln -s "$scratch/nonexistent-target" "$esp/m1n1/boot-ctxr.bin"
+out=$(OMARCHY_DT_COMPATIBLE="$scratch/compatible" run_update 2>&1) ||
+  fail "update-m1n1 failed beside a dangling boot-ctxr.bin link on j700" "$out"
+[[ -L $esp/m1n1/boot-ctxr.bin && ! -e $scratch/nonexistent-target ]] ||
+  fail "update-m1n1 replaced or followed a dangling boot-ctxr.bin link on j700"
+pass "a dangling boot-ctxr.bin link is left alone on execute-window chips"
+
+# Explicit TARGET leaves the ESP untouched even on an execute-window chip.
+reset_esp
+out=$(OMARCHY_DT_COMPATIBLE="$scratch/compatible" run_update "$scratch/staged-j700.bin" 2>&1) ||
+  fail "update-m1n1 failed with a TARGET on j700" "$out"
+[[ ! -e $esp/m1n1/boot-ctxr.bin && ! -s $scratch/calls ]] ||
+  fail "update-m1n1 with a TARGET touched the ESP on j700"
+pass "a TARGET leaves the ESP alone on execute-window chips"
+
+# Over-16-MiB image is refused during initial proactive seeding on j700.
+{ printf 'aura ##aura_ver##1.0.0b18-test\0'; head -c $((16 << 20)) /dev/zero; } >"$scratch/inputs/m1n1.bin"
+reset_esp
+if out=$(OMARCHY_DT_COMPATIBLE="$scratch/compatible" run_update 2>&1); then
+  fail "update-m1n1 seeded an oversized boot-ctxr.bin on j700" "$out"
+fi
+[[ $(cat "$esp/m1n1/boot.bin") == "old boot.bin" && ! -e $esp/m1n1/boot-ctxr.bin ]] ||
+  fail "an oversized initial seed modified the ESP"
+[[ $out == *"16 MiB slot"* ]] || fail "oversized initial seed did not name the 16 MiB slot" "$out"
+grep -qx "umount $esp" "$scratch/calls" || fail "ESP left mounted after oversized initial seed"
+pass "an oversized image is refused on initial proactive seeding"
+
+# 96-aurora-grub-mkconfig.hook: aurora-grub-mkconfig runs grub-mkconfig only where GRUB is the boot loader.
+hook=$package_dir/96-aurora-grub-mkconfig.hook
+grep -Fqx "Exec = /usr/share/libalpm/scripts/aurora-grub-mkconfig" "$hook" || fail "the hook does not run aurora-grub-mkconfig"
+grep -Fqx "When = PostTransaction" "$hook" || fail "the hook is not a PostTransaction hook"
+for operation in Install Upgrade Remove; do
+  grep -Fqx "Operation = $operation" "$hook" || fail "the hook does not trigger on $operation"
+done
+grep -Fqx "Target = usr/lib/modules/*/vmlinuz" "$hook" || fail "the hook does not watch the kernel image"
+grep -Fqx "        96-aurora-grub-mkconfig.hook" "$package_dir/PKGBUILD" &&
+  grep -Fqx "        aurora-grub-mkconfig)" "$package_dir/PKGBUILD" ||
+  fail "the PKGBUILD does not list the hook and its script as sources"
+
+grub_script=$scratch/aurora-grub-mkconfig
+grub_boot=$scratch/grubroot/boot/grub
+mac_boot_hook=$scratch/grubroot/usr/share/libalpm/hooks/93-omarchy-mac-boot-grub.hook
+sed -e "s#/boot/grub/grub.cfg#$grub_boot/grub.cfg#g" \
+  -e "s#/usr/share/libalpm/hooks/93-omarchy-mac-boot-grub.hook#$mac_boot_hook#g" \
+  "$package_dir/aurora-grub-mkconfig" >"$grub_script"
+generated_cfg() { printf '#\n# DO NOT EDIT THIS FILE\n#\n# It is automatically generated by grub-mkconfig\n' >"$grub_boot/grub.cfg"; }
+cat >"$scratch/bin/grub-mkconfig" <<EOF
+#!/bin/bash
+echo "grub-mkconfig \$*" >>"$scratch/grub-calls"
+[[ -z \${GRUB_FAIL:-} ]]
+EOF
+chmod +x "$scratch/bin/grub-mkconfig"
+# A PATH that has sh and no grub-mkconfig.
+mkdir -p "$scratch/nogrub"
+ln -s "$(command -v sh)" "$scratch/nogrub/sh"
+run_grub() { : >"$scratch/grub-calls"; env PATH="$1" "${@:2}" sh "$grub_script"; }
+
+mkdir -p "$grub_boot"
+generated_cfg
+run_grub "$scratch/bin:$PATH" || fail "aurora-grub-mkconfig failed on a GRUB Mac"
+[[ $(cat "$scratch/grub-calls") == "grub-mkconfig -o $grub_boot/grub.cfg" ]] ||
+  fail "aurora-grub-mkconfig did not run grub-mkconfig -o grub.cfg" "$(cat "$scratch/grub-calls")"
+pass "grub-mkconfig regenerates grub.cfg where GRUB is the boot loader"
+
+out=$(run_grub "$scratch/nogrub" 2>&1) || fail "aurora-grub-mkconfig failed without grub-mkconfig" "$out"
+[[ ! -s $scratch/grub-calls && -z $out ]] || fail "aurora-grub-mkconfig did something without grub-mkconfig" "$out"
+pass "nothing runs and nothing is printed without grub-mkconfig"
+
+rm -f "$grub_boot/grub.cfg"
+out=$(run_grub "$scratch/bin:$PATH" 2>&1) || fail "aurora-grub-mkconfig failed without a grub.cfg" "$out"
+[[ ! -s $scratch/grub-calls && -z $out ]] || fail "aurora-grub-mkconfig ran grub-mkconfig without a grub.cfg" "$out"
+pass "nothing runs without a grub.cfg"
+
+generated_cfg
+out=$(run_grub "$scratch/bin:$PATH" GRUB_FAIL=1 2>&1) || fail "a failing grub-mkconfig failed the transaction" "$out"
+[[ $out == *"grub-mkconfig failed"* ]] || fail "a failing grub-mkconfig was not reported" "$out"
+pass "a failing grub-mkconfig warns and exits 0"
+
+printf 'menuentry "by hand" {\n}\n' >"$grub_boot/grub.cfg"
+out=$(run_grub "$scratch/bin:$PATH" 2>&1) || fail "aurora-grub-mkconfig failed beside a hand-written grub.cfg" "$out"
+[[ ! -s $scratch/grub-calls ]] || fail "aurora-grub-mkconfig replaced a hand-written grub.cfg"
+[[ $out == *"not written by grub-mkconfig"* ]] || fail "aurora-grub-mkconfig did not warn about a hand-written grub.cfg" "$out"
+pass "a hand-written grub.cfg is left alone, with a warning"
+
+generated_cfg
+mkdir -p "${mac_boot_hook%/*}"
+: >"$mac_boot_hook"
+out=$(run_grub "$scratch/bin:$PATH" 2>&1) || fail "aurora-grub-mkconfig failed beside omarchy-mac-boot's GRUB hook" "$out"
+[[ ! -s $scratch/grub-calls && -z $out ]] || fail "aurora-grub-mkconfig ran beside omarchy-mac-boot's GRUB hook" "$out"
+rm -f "$mac_boot_hook"
+pass "omarchy-mac-boot's GRUB hook is left to refresh grub.cfg"
 
 if [[ -z ${UPDATE_M1N1_SHELL:-} ]] && command -v dash >/dev/null; then
   UPDATE_M1N1_SHELL=dash bash "${BASH_SOURCE[0]}" | sed 's/$/ (dash)/'

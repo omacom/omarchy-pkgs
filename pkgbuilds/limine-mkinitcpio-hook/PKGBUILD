@@ -3,7 +3,7 @@ _pkgname="limine-entry-tool"
 pkgname="limine-mkinitcpio-hook"
 _gradle_version=9.7.1
 pkgver=1.41.0
-pkgrel=2
+pkgrel=3
 pkgdesc="Install kernels for the Limine bootloader."
 arch=('x86_64' 'aarch64')
 url="https://gitlab.com/Zesko/limine-entry-tool"
@@ -90,6 +90,7 @@ package() {
 	if [[ $CARCH == aarch64 ]]; then
 		_apple_silicon_hooks
 		_device_tree_targets
+		_sync_mkinitcpio_targets
 	fi
 }
 
@@ -109,6 +110,107 @@ _device_tree_targets() {
 			return 1
 		}
 	done
+}
+
+# Print the Target entries of the first [Trigger] block when it is Type = Path.
+_first_path_trigger_targets() {
+	awk '
+		/^\[Trigger\]$/ { block++; next }
+		/^\[/ { if (block == 1) exit }
+		block == 1 && /^Type = / { type = substr($0, 8); next }
+		block == 1 && /^Target = / { targets[++n] = substr($0, 10) }
+		END {
+			if (type != "Path" || n == 0) exit 1
+			for (i = 1; i <= n; i++) print targets[i]
+		}
+	' "$1"
+}
+
+# Limine's kernel hook ships an older subset of mkinitcpio's path triggers,
+# omitting modprobe.d, systemd-udevd, cryptsetup/smartcard libraries, mdadm
+# and pdata_tools. Sync the first-block Path targets from
+# mkinitcpio-install.hook into 90-mkinitcpio-install.hook on aarch64 so any
+# transaction that triggers 90-mkinitcpio-apple-install.hook also rebuilds
+# the Limine UKI. limine-mkinitcpio-install rebuilds every kernel's UKI for
+# any target outside usr/lib/modules; only the first [Trigger] block is
+# synced, so kernel detection stays on modules.builtin (never vmlinuz).
+_sync_mkinitcpio_targets() {
+	local kernel_hook="$pkgdir/etc/pacman.d/hooks/90-mkinitcpio-install.hook"
+	local mac_source="$srcdir/mkinitcpio-install.hook"
+	local -a wanted=() existing=() final_targets=() missing=()
+	local -A have=() count=()
+	local target
+
+	mapfile -t wanted < <(_first_path_trigger_targets "$mac_source")
+	if ((${#wanted[@]} == 0)); then
+		echo "$mac_source: no first-block Path Target entries found" >&2
+		return 1
+	fi
+
+	mapfile -t existing < <(_first_path_trigger_targets "$kernel_hook")
+	if ((${#existing[@]} == 0)); then
+		echo "$kernel_hook: no first-block Path Target entries found" >&2
+		return 1
+	fi
+	for target in "${existing[@]}"; do
+		have[$target]=1
+	done
+
+	for target in "${wanted[@]}"; do
+		[[ $target == *vmlinuz* ]] && continue
+		if [[ -z ${have[$target]+x} ]]; then
+			missing+=("$target")
+		fi
+	done
+
+	if ((${#missing[@]} > 0)); then
+		local tmp="${kernel_hook}.tmp"
+		local insert
+		insert=$(printf 'Target = %s\n' "${missing[@]}")
+		SYNC_TARGETS="$insert" awk '
+			BEGIN { in_first = 0; seen = 0; inserted = 0; insert = ENVIRON["SYNC_TARGETS"] }
+			/^\[Trigger\]$/ && !seen {
+				seen = 1
+				in_first = 1
+				print
+				next
+			}
+			in_first && (/^\[/ || /^[[:space:]]*$/) {
+				printf "%s\n", insert
+				inserted = 1
+				in_first = 0
+			}
+			{ print }
+			END {
+				if (in_first && !inserted) {
+					printf "%s\n", insert
+					inserted = 1
+				}
+				if (!inserted) exit 1
+			}
+		' "$kernel_hook" >"$tmp" || {
+			rm -f "$tmp"
+			echo "$kernel_hook: failed to insert synced targets into first [Trigger] block" >&2
+			return 1
+		}
+		mv "$tmp" "$kernel_hook"
+	fi
+
+	mapfile -t final_targets < <(_first_path_trigger_targets "$kernel_hook")
+	for target in "${final_targets[@]}"; do
+		count[$target]=$(( ${count[$target]:-0} + 1 ))
+	done
+	for target in "${wanted[@]}"; do
+		[[ $target == *vmlinuz* ]] && continue
+		[[ ${count[$target]:-0} == 1 ]] || {
+			echo "$kernel_hook: expected one first-block 'Target = $target'" >&2
+			return 1
+		}
+	done
+	if grep -q '^Target = .*vmlinuz' "$kernel_hook"; then
+		echo "$kernel_hook: unexpected vmlinuz target" >&2
+		return 1
+	fi
 }
 
 # An Apple Silicon Mac boots GRUB until Omarchy activates Limine, and keeps

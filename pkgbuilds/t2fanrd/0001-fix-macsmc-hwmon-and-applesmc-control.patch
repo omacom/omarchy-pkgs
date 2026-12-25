@@ -1,0 +1,658 @@
+diff --git a/src/config.rs b/src/config.rs
+index 16c6845..f96b2c3 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -95,11 +95,14 @@ fn parse_config_file(file_raw: &str, fan_count: NonZeroUsize) -> Result<Vec<FanC
+     let mut configs = Vec::with_capacity(fan_count.get());
+ 
+     for i in 1..=fan_count.get() {
+-        let section = file
+-            .section(Some(format!("Fan{i}")))
+-            .ok_or(Error::MissingFanConfig(i))?;
++        let config = if let Some(section) = file.section(Some(format!("Fan{i}"))) {
++            FanConfig::try_from(section)?
++        } else {
++            println!("Fan{i} not in config file, using default settings");
++            FanConfig::default()
++        };
+ 
+-        configs.push(FanConfig::try_from(section)?);
++        configs.push(config);
+     }
+ 
+     Ok(configs)
+@@ -139,3 +142,25 @@ pub fn load_fan_configs(fan_paths: NonEmptyVec<FanPath>) -> Result<NonEmptyVec<F
+ 
+     Ok(NonEmptyVec::from_vec(fans).unwrap())
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn missing_fan_section_uses_default_config() {
++        let ini = "[Fan1]\nlow_temp=60\nhigh_temp=80\nspeed_curve=exponential\nalways_full_speed=false\n";
++        let configs = parse_config_file(ini, NonZeroUsize::new(4).unwrap()).unwrap();
++        assert_eq!(configs.len(), 4);
++        assert_eq!(configs[0].low_temp, 60);
++        assert_eq!(configs[2].low_temp, 55);
++        assert_eq!(configs[3].high_temp, 75);
++    }
++
++    #[test]
++    fn invalid_config_value_still_fails() {
++        let ini = "[Fan1]\nlow_temp=bad\nhigh_temp=80\nspeed_curve=linear\nalways_full_speed=false\n";
++        let err = parse_config_file(ini, NonZeroUsize::new(1).unwrap()).unwrap_err();
++        assert!(matches!(err, Error::InvalidConfigValue("low_temp")));
++    }
++}
+diff --git a/src/error.rs b/src/error.rs
+index d9e7253..9970ce6 100644
+--- a/src/error.rs
++++ b/src/error.rs
+@@ -22,6 +22,8 @@ pub enum Error {
+     MaxSpeedRead(#[source] std::io::Error),
+     #[error("Cannot parse maximum fan speed")]
+     MaxSpeedParse(#[source] std::num::ParseIntError),
++    #[error("Invalid fan speed bounds: min ({0}) > max ({1})")]
++    InvalidSpeedBounds(u32, u32),
+ 
+     #[error("Cannot read pid file")]
+     PidRead(#[source] std::io::Error),
+@@ -42,8 +44,6 @@ pub enum Error {
+         #[source]
+         ini::ParseError,
+     ),
+-    #[error("Missing Fan{0} in config file")]
+-    MissingFanConfig(usize),
+     #[error("Missing {0} in config file")]
+     MissingConfigValue(&'static str),
+     #[error("Invalid {0} in config file")]
+diff --git a/src/fan_controller.rs b/src/fan_controller.rs
+index 846895e..32d30d9 100644
+--- a/src/fan_controller.rs
++++ b/src/fan_controller.rs
+@@ -1,4 +1,7 @@
+-use std::io::{IsTerminal, Write};
++use std::{
++    io::{ErrorKind, IsTerminal, Write},
++    path::{Path, PathBuf},
++};
+ 
+ use crate::{
+     config::{FanConfig, SpeedCurve},
+@@ -6,10 +9,21 @@ use crate::{
+     FanPath,
+ };
+ 
++/// Margin kept inside `macsmc_hwmon` min/max RPM bounds to avoid `EINVAL`
++/// when the SMC's reported bounds jitter slightly between cycles.
++const HWMON_RPM_MARGIN: u32 = 20;
++
++fn read_speed(path: &Path) -> Option<u32> {
++    std::fs::read_to_string(path).ok()?.trim().parse().ok()
++}
++
+ #[derive(Debug)]
+ pub struct FanController {
+-    manual_file: Option<std::fs::File>,
+-    output_file: std::fs::File,
++    manual_path: Option<PathBuf>,
++    output_path: PathBuf,
++    min_speed_path: PathBuf,
++    max_speed_path: PathBuf,
++    is_hwmon: bool,
+     config: FanConfig,
+ 
+     min_speed: u32,
+@@ -18,34 +32,46 @@ pub struct FanController {
+ 
+ impl FanController {
+     pub fn new(path: &FanPath, config: FanConfig) -> Result<Self> {
+-        let min_speed = std::fs::read_to_string(path.min_speed_path())
++        let min_speed_path = path.min_speed_path();
++        let max_speed_path = path.max_speed_path();
++
++        let min_speed = std::fs::read_to_string(&min_speed_path)
+             .map_err(Error::MinSpeedRead)?
+             .trim()
+             .parse()
+             .map_err(Error::MinSpeedParse)?;
+ 
+-        let max_speed = std::fs::read_to_string(path.max_speed_path())
++        let max_speed = std::fs::read_to_string(&max_speed_path)
+             .map_err(Error::MaxSpeedRead)?
+             .trim_end()
+             .parse()
+             .map_err(Error::MaxSpeedParse)?;
+ 
+-        let mut open_options = std::fs::OpenOptions::new();
+-        open_options.write(true).truncate(true);
++        if min_speed > max_speed {
++            return Err(Error::InvalidSpeedBounds(min_speed, max_speed));
++        }
+ 
+-        let manual_file = path
+-            .manual_path()
+-            .map(|p| open_options.open(p))
+-            .transpose()
+-            .map_err(Error::FanOpen)?;
++        let manual_path = path.manual_path();
++        if let Some(p) = &manual_path {
++            std::fs::OpenOptions::new()
++                .read(true)
++                .write(true)
++                .open(p)
++                .map_err(Error::FanOpen)?;
++        }
+ 
+-        let output_file = open_options
+-            .open(path.input_path())
++        let output_path = path.input_path();
++        std::fs::OpenOptions::new()
++            .write(true)
++            .open(&output_path)
+             .map_err(Error::FanOpen)?;
+ 
+         let this = Self {
+-            manual_file,
+-            output_file,
++            manual_path,
++            output_path,
++            min_speed_path,
++            max_speed_path,
++            is_hwmon: path.is_hwmon(),
+             config,
+             min_speed,
+             max_speed,
+@@ -56,31 +82,73 @@ impl FanController {
+     }
+ 
+     pub fn set_manual(&self, enabled: bool) -> Result<()> {
+-        self.manual_file
+-            .as_ref()
+-            .map_or(Ok(()), |mut p| {
+-                (&mut p).write_all(if enabled { b"1" } else { b"0" })
+-            })
+-            .map_err(Error::FanWrite)
++        match &self.manual_path {
++            Some(path) => {
++                std::fs::write(path, if enabled { "1" } else { "0" }).map_err(Error::FanWrite)
++            }
++            // On macsmc_hwmon, writing 0 to fanN_target hands control back to firmware.
++            None if !enabled => std::fs::write(&self.output_path, "0").map_err(Error::FanWrite),
++            None => Ok(()),
++        }
+     }
+ 
+-    pub fn set_speed(&self, mut speed: u32) -> Result<()> {
+-        if speed < self.min_speed {
+-            speed = self.min_speed;
+-        } else if speed > self.max_speed {
+-            speed = self.max_speed;
++    /// Re-enables manual mode on `applesmc` if firmware cleared it (e.g. after S3 resume).
++    /// Returns `true` when manual mode had to be reasserted.
++    pub fn ensure_manual(&self) -> Result<bool> {
++        let Some(path) = &self.manual_path else {
++            return Ok(false);
++        };
++        let state = std::fs::read_to_string(path).map_err(Error::FanWrite)?;
++        if state.trim() == "1" {
++            return Ok(false);
+         }
++        std::fs::write(path, "1").map_err(Error::FanWrite)?;
++        Ok(true)
++    }
++
++    fn effective_bounds(&self, margin: u32) -> (u32, u32) {
++        if !self.is_hwmon {
++            return (self.min_speed, self.max_speed);
++        }
++
++        let (min, max) = match (
++            read_speed(&self.min_speed_path),
++            read_speed(&self.max_speed_path),
++        ) {
++            (Some(live_min), Some(live_max)) if live_min <= live_max => (live_min, live_max),
++            _ => (self.min_speed, self.max_speed),
++        };
++
++        if margin > 0 && max > min.saturating_add(margin * 2) {
++            (min + margin, max - margin)
++        } else {
++            (min, max)
++        }
++    }
++
++    pub fn set_speed(&self, speed: u32) -> Result<()> {
++        let (min_speed, max_speed) = self.effective_bounds(0);
++        let clamped = speed.clamp(min_speed, max_speed);
+ 
+         {
+             let mut stdout = std::io::stdout().lock();
+             if stdout.is_terminal() {
+-                print!("\x1b[1K\rSetting fan speed to {speed}");
++                print!("\x1b[1K\rSetting fan speed to {clamped}");
+                 let _ = stdout.flush();
+             }
+         }
+ 
+-        write!(&self.output_file, "{speed}").map_err(Error::FanWrite)?;
+-        Ok(())
++        match std::fs::write(&self.output_path, clamped.to_string()) {
++            Ok(()) => Ok(()),
++            // On macsmc_hwmon, live bounds can shift between read and write;
++            // refresh with an inward margin and retry once.
++            Err(err) if self.is_hwmon && err.kind() == ErrorKind::InvalidInput => {
++                let (retry_min, retry_max) = self.effective_bounds(HWMON_RPM_MARGIN);
++                let retry_speed = speed.clamp(retry_min, retry_max);
++                std::fs::write(&self.output_path, retry_speed.to_string()).map_err(Error::FanWrite)
++            }
++            Err(err) => Err(Error::FanWrite(err)),
++        }
+     }
+ 
+     pub fn calc_speed(&self, temp: u8) -> u32 {
+@@ -117,3 +185,108 @@ impl FanController {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::fs;
++
++    fn temp_dir(name: &str) -> PathBuf {
++        let dir = std::env::temp_dir().join(format!("t2fanrd-fc-{name}-{}", std::process::id()));
++        let _ = fs::remove_dir_all(&dir);
++        fs::create_dir_all(&dir).unwrap();
++        dir
++    }
++
++    #[test]
++    fn hwmon_shutdown_hands_control_back_to_firmware() {
++        let dir = temp_dir("handback");
++        fs::write(dir.join("fan1_min"), "1836\n").unwrap();
++        fs::write(dir.join("fan1_max"), "5616\n").unwrap();
++        fs::write(dir.join("fan1_target"), "3000\n").unwrap();
++
++        let fan = FanController::new(&FanPath::Hwmon(dir.join("fan1")), FanConfig::default()).unwrap();
++        fan.set_manual(true).unwrap();
++        fan.set_speed(3200).unwrap();
++        assert_eq!(fs::read_to_string(dir.join("fan1_target")).unwrap(), "3200");
++        fan.set_manual(false).unwrap();
++        assert_eq!(fs::read_to_string(dir.join("fan1_target")).unwrap(), "0");
++        let _ = fs::remove_dir_all(&dir);
++    }
++
++    #[test]
++    fn hwmon_set_speed_tracks_live_bounds_and_retry_margin() {
++        let dir = temp_dir("jitter");
++        fs::write(dir.join("fan1_min"), "1700\n").unwrap();
++        fs::write(dir.join("fan1_max"), "4400\n").unwrap();
++        fs::write(dir.join("fan1_target"), "1700\n").unwrap();
++
++        let fan = FanController::new(&FanPath::Hwmon(dir.join("fan1")), FanConfig::default()).unwrap();
++        fs::write(dir.join("fan1_min"), "1705\n").unwrap();
++        fs::write(dir.join("fan1_max"), "4395\n").unwrap();
++
++        // First attempt respects exact live bounds so full speed reaches max_speed.
++        fan.set_speed(1700).unwrap();
++        assert_eq!(fs::read_to_string(dir.join("fan1_target")).unwrap(), "1705");
++        fan.set_speed(4400).unwrap();
++        assert_eq!(fs::read_to_string(dir.join("fan1_target")).unwrap(), "4395");
++
++        // EINVAL retry path applies the inward margin.
++        assert_eq!(
++            fan.effective_bounds(HWMON_RPM_MARGIN),
++            (1705 + HWMON_RPM_MARGIN, 4395 - HWMON_RPM_MARGIN)
++        );
++        let _ = fs::remove_dir_all(&dir);
++    }
++
++    #[test]
++    fn hwmon_inverted_live_bounds_fall_back_safely() {
++        let dir = temp_dir("inverted-live");
++        fs::write(dir.join("fan1_min"), "1836\n").unwrap();
++        fs::write(dir.join("fan1_max"), "5616\n").unwrap();
++        fs::write(dir.join("fan1_target"), "2000\n").unwrap();
++
++        let fan = FanController::new(&FanPath::Hwmon(dir.join("fan1")), FanConfig::default()).unwrap();
++        fs::write(dir.join("fan1_min"), "5000\n").unwrap();
++        fs::write(dir.join("fan1_max"), "0\n").unwrap();
++
++        fan.set_speed(1000).unwrap();
++        assert_eq!(fs::read_to_string(dir.join("fan1_target")).unwrap(), "1836");
++        let _ = fs::remove_dir_all(&dir);
++    }
++
++    #[test]
++    fn startup_rejects_inverted_bounds() {
++        let dir = temp_dir("inverted-startup");
++        fs::write(dir.join("fan1_min"), "5616\n").unwrap();
++        fs::write(dir.join("fan1_max"), "1836\n").unwrap();
++        fs::write(dir.join("fan1_target"), "2000\n").unwrap();
++
++        let err = FanController::new(&FanPath::Hwmon(dir.join("fan1")), FanConfig::default()).unwrap_err();
++        assert!(matches!(err, Error::InvalidSpeedBounds(5616, 1836)));
++        let _ = fs::remove_dir_all(&dir);
++    }
++
++    #[test]
++    fn applesmc_manual_enable_disable_and_resume_reassert() {
++        let dir = temp_dir("applesmc-resume");
++        fs::write(dir.join("fan1_min"), "1836\n").unwrap();
++        fs::write(dir.join("fan1_max"), "5616\n").unwrap();
++        fs::write(dir.join("fan1_manual"), "0\n").unwrap();
++        fs::write(dir.join("fan1_output"), "1836\n").unwrap();
++
++        let fan = FanController::new(&FanPath::AppleSmc(dir.join("fan1")), FanConfig::default()).unwrap();
++        fan.set_manual(true).unwrap();
++        assert_eq!(fs::read_to_string(dir.join("fan1_manual")).unwrap(), "1");
++        assert!(!fan.ensure_manual().unwrap());
++
++        // Simulate S3 resume clearing fan1_manual back to 0.
++        fs::write(dir.join("fan1_manual"), "0\n").unwrap();
++        assert!(fan.ensure_manual().unwrap());
++        assert_eq!(fs::read_to_string(dir.join("fan1_manual")).unwrap(), "1");
++
++        fan.set_manual(false).unwrap();
++        assert_eq!(fs::read_to_string(dir.join("fan1_manual")).unwrap(), "0");
++        let _ = fs::remove_dir_all(&dir);
++    }
++}
+diff --git a/src/main.rs b/src/main.rs
+index 8f8b0b0..c51c8e7 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -11,7 +11,7 @@
+ 
+ use std::{
+     io::{ErrorKind, Read, Seek, Write},
+-    path::PathBuf,
++    path::{Path, PathBuf},
+     process::ExitCode,
+     sync::{atomic::AtomicBool, Arc},
+ };
+@@ -54,6 +54,10 @@ enum FanPath {
+ }
+ 
+ impl FanPath {
++    pub fn is_hwmon(&self) -> bool {
++        matches!(self, FanPath::Hwmon(_))
++    }
++
+     pub fn min_speed_path(&self) -> PathBuf {
+         match self {
+             FanPath::AppleSmc(path) | FanPath::Hwmon(path) => join_suffix(path.clone(), "_min"),
+@@ -78,42 +82,67 @@ impl FanPath {
+     }
+ }
+ 
+-fn find_fan_paths() -> Result<NonEmptyVec<FanPath>> {
+-    let applesmc_fans = glob::glob("/sys/devices/pci*/*/*/*/APP0001:00/fan*_input")?
++fn collect_fan_paths<F>(
++    pattern: &str,
++    mut filter: F,
++    wrap: fn(PathBuf) -> FanPath,
++) -> Result<Vec<FanPath>>
++where
++    F: FnMut(&Path) -> bool,
++{
++    Ok(glob::glob(pattern)?
+         .filter_map(Result::ok)
++        .filter(|p| filter(p))
+         .filter_map(|mut path| {
+             let file_name = path.file_name()?.to_str()?;
+             let fan_name = file_name.strip_suffix("_input")?;
+             let fan_name_owned = fan_name.to_owned();
+             path.set_file_name(fan_name_owned);
+-            Some(FanPath::AppleSmc(path))
+-        });
+-    let hwmon_fans = glob::glob("/sys/class/hwmon/hwmon*/fan*_input")?
+-        .filter_map(Result::ok)
+-        .filter(|p| {
+-            p.parent()
+-                .map(|p| p.join("name"))
+-                .and_then(|p| std::fs::read_to_string(p).ok())
+-                .is_none_or(|p| p.trim() != "amdgpu")
++            Some(wrap(path))
+         })
+-        .filter_map(|mut path| {
+-            let file_name = path.file_name()?.to_str()?;
+-            let fan_name = file_name.strip_suffix("_input")?;
+-            let fan_name_owned = fan_name.to_owned();
+-            path.set_file_name(fan_name_owned);
+-            Some(FanPath::Hwmon(path))
+-        });
+-    NonEmptyVec::collect(applesmc_fans.chain(hwmon_fans)).ok_or(Error::NoFan)
++        .collect())
++}
++
++fn is_macsmc_hwmon(fan_input_path: &Path) -> bool {
++    fan_input_path
++        .parent()
++        .map(|p| p.join("name"))
++        .and_then(|p| std::fs::read_to_string(p).ok())
++        .is_some_and(|name| name.trim() == "macsmc_hwmon")
++}
++
++fn find_fan_paths() -> Result<NonEmptyVec<FanPath>> {
++    // Prefer the canonical ACPI bus path (covers both LNXSYSTM and PCI hierarchies
++    // without duplicates), falling back to the legacy PCI glob if absent.
++    let mut applesmc_fans = collect_fan_paths(
++        "/sys/bus/acpi/devices/APP0001:00/fan*_input",
++        |_| true,
++        FanPath::AppleSmc,
++    )?;
++    if applesmc_fans.is_empty() {
++        applesmc_fans = collect_fan_paths(
++            "/sys/devices/pci*/*/*/*/APP0001:00/fan*_input",
++            |_| true,
++            FanPath::AppleSmc,
++        )?;
++    }
++    if let Some(fans) = NonEmptyVec::from_vec(applesmc_fans) {
++        return Ok(fans);
++    }
++
++    let hwmon_fans = collect_fan_paths(
++        "/sys/class/hwmon/hwmon*/fan*_input",
++        is_macsmc_hwmon,
++        FanPath::Hwmon,
++    )?;
++    NonEmptyVec::from_vec(hwmon_fans).ok_or(Error::NoFan)
+ }
+ 
+ fn check_pid_file() -> Result<()> {
+     match std::fs::read_to_string(PID_FILE) {
+         Ok(pid) => {
+-            let mut proc_path = std::path::PathBuf::new();
+-            proc_path.push("/proc");
+-            proc_path.push(pid);
+-
+-            if proc_path.exists() {
++            let pid = pid.trim();
++            if !pid.is_empty() && Path::new("/proc").join(pid).exists() {
+                 return Err(Error::AlreadyRunning);
+             }
+         }
+@@ -187,10 +216,25 @@ fn start_temp_loop(
+     signal_hook::flag::register(SIGINT, cancellation_token.clone()).map_err(Error::Signal)?;
+     signal_hook::flag::register(SIGTERM, cancellation_token.clone()).map_err(Error::Signal)?;
+ 
+-    let mut last_temp = 0;
++    let mut last_temp: Option<u16> = None;
+     let mut temps = ArrayDeque::<u8, 50, arraydeque::Wrapping>::new();
+     let mut was_long_sleep = false;
++    let mut last_manual_check = std::time::Instant::now();
+     while !cancellation_token.load(std::sync::atomic::Ordering::Relaxed) {
++        if last_manual_check.elapsed() >= std::time::Duration::from_secs(1) {
++            last_manual_check = std::time::Instant::now();
++            let mut manual_reasserted = false;
++            for fan in fans {
++                if fan.ensure_manual()? {
++                    manual_reasserted = true;
++                }
++            }
++            if manual_reasserted {
++                println!("Re-enabled manual fan control after firmware reset");
++                last_temp = None;
++            }
++        }
++
+         let cpu_temp = read_temp_file(&mut cpu_temp_file, &mut temp_buffer)?;
+         let temp = if let Some(gpu_temp_file) = &mut gpu_temp_file {
+             let gpu_temp = read_temp_file(gpu_temp_file, &mut temp_buffer)?;
+@@ -213,11 +257,11 @@ fn start_temp_loop(
+ 
+         let sum_temp: u16 = temps.iter().map(|t| *t as u16).sum();
+         let mean_temp = sum_temp / (temps.len() as u16);
+-        if mean_temp == last_temp {
++        if last_temp == Some(mean_temp) {
+             std::thread::sleep(std::time::Duration::from_secs(1));
+             was_long_sleep = true;
+         } else {
+-            last_temp = mean_temp;
++            last_temp = Some(mean_temp);
+             for fan in fans {
+                 fan.set_speed(fan.calc_speed(mean_temp as u8))?;
+             }
+@@ -237,42 +281,124 @@ fn enable_macsmc_manual_support() -> Result<()> {
+             .write(true)
+             .open(MACSMC_MANUAL_FILE)
+             .map_err(Error::MacSmcManualToggle)?
+-            .write_all("1".as_bytes())
++            .write_all(b"1")
+             .map_err(Error::MacSmcManualToggle)?;
+         println!("Enabled macsmc fan control support");
+     }
+     Ok(())
+ }
+ 
+-fn real_main() -> Result<()> {
+-    if get_current_euid() != 0 {
+-        return Err(Error::NotRoot);
++fn release_fans<'a>(fans: impl IntoIterator<Item = &'a FanController>) -> Result<()> {
++    let mut first_err = None;
++    for (idx, fan) in fans.into_iter().enumerate() {
++        if let Err(err) = fan.set_manual(false) {
++            eprintln!("Warning: failed to release Fan{} back to firmware: {err}", idx + 1);
++            if first_err.is_none() {
++                first_err = Some(err);
++            }
++        }
+     }
++    first_err.map_or(Ok(()), Err)
++}
+ 
+-    check_pid_file()?;
+-
++fn run_daemon() -> Result<()> {
+     let mut temp_buffer = String::new();
+ 
+     let fan_paths = find_fan_paths()?;
++    if fan_paths.first().is_hwmon() {
++        enable_macsmc_manual_support()?;
++    }
+     let fans = load_fan_configs(fan_paths)?;
+     let cpu_temp_file = find_cpu_temp_file(&mut temp_buffer)?;
+     let gpu_temp_file = find_gpu_temp_file(&mut temp_buffer)?;
+ 
+     println!();
+-    enable_macsmc_manual_support()?;
++    let mut acquired = 0usize;
++    let mut acquire_err = None;
+     for fan in &fans {
+-        fan.set_manual(true)?;
++        if let Err(err) = fan.set_manual(true) {
++            acquire_err = Some(err);
++            break;
++        }
++        acquired += 1;
+     }
+ 
+-    let res = start_temp_loop(temp_buffer, cpu_temp_file, gpu_temp_file, &fans);
++    let run_res = if let Some(err) = acquire_err {
++        Err(err)
++    } else {
++        start_temp_loop(temp_buffer, cpu_temp_file, gpu_temp_file, &fans)
++    };
++
+     println!("T2 Fan Daemon is shutting down...");
+-    for fan in fans {
+-        fan.set_manual(false)?;
++    let release_res = release_fans(fans.iter().take(acquired));
++    match (run_res, release_res) {
++        (Err(err), _) | (_, Err(err)) => Err(err),
++        (Ok(()), Ok(())) => Ok(()),
+     }
++}
+ 
++fn real_main() -> Result<()> {
++    if get_current_euid() != 0 {
++        return Err(Error::NotRoot);
++    }
++
++    check_pid_file()?;
++    let res = run_daemon();
+     let pid_res = std::fs::remove_file(PID_FILE).map_err(Error::PidDelete);
+     match (res, pid_res) {
+         (Err(err), _) | (_, Err(err)) => Err(err),
+         (Ok(()), Ok(())) => Ok(()),
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::fs;
++
++    #[test]
++    fn hwmon_filter_matches_only_macsmc_hwmon() {
++        let base = std::env::temp_dir().join(format!("t2fanrd-hwmon-filter-{}", std::process::id()));
++        let _ = fs::remove_dir_all(&base);
++
++        let macsmc = base.join("hwmon6");
++        let amdgpu = base.join("hwmon1");
++        fs::create_dir_all(&macsmc).unwrap();
++        fs::create_dir_all(&amdgpu).unwrap();
++
++        fs::write(macsmc.join("name"), "macsmc_hwmon\n").unwrap();
++        fs::write(macsmc.join("fan1_input"), "1832\n").unwrap();
++        fs::write(amdgpu.join("name"), "amdgpu\n").unwrap();
++        fs::write(amdgpu.join("fan1_input"), "0\n").unwrap();
++
++        assert!(is_macsmc_hwmon(&macsmc.join("fan1_input")));
++        assert!(!is_macsmc_hwmon(&amdgpu.join("fan1_input")));
++
++        let _ = fs::remove_dir_all(&base);
++    }
++
++    #[test]
++    fn release_fans_releases_second_fan_even_if_first_fails() {
++        use std::os::unix::fs::symlink;
++
++        let base = std::env::temp_dir().join(format!("t2fanrd-release-{}", std::process::id()));
++        let _ = fs::remove_dir_all(&base);
++        fs::create_dir_all(&base).unwrap();
++
++        fs::write(base.join("fan1_min"), "1836\n").unwrap();
++        fs::write(base.join("fan1_max"), "5616\n").unwrap();
++        symlink("/dev/full", base.join("fan1_target")).unwrap();
++
++        fs::write(base.join("fan2_min"), "1700\n").unwrap();
++        fs::write(base.join("fan2_max"), "5200\n").unwrap();
++        fs::write(base.join("fan2_target"), "3000\n").unwrap();
++
++        let fan1 = FanController::new(&FanPath::Hwmon(base.join("fan1")), config::FanConfig::default()).unwrap();
++        let fan2 = FanController::new(&FanPath::Hwmon(base.join("fan2")), config::FanConfig::default()).unwrap();
++
++        assert!(release_fans([&fan1, &fan2]).is_err());
++        assert_eq!(fs::read_to_string(base.join("fan2_target")).unwrap(), "0");
++
++        let _ = fs::remove_dir_all(&base);
++    }
++}
