@@ -1,0 +1,123 @@
+From: Syurf <googlebook@mail.syurf.com>
+Date: Tue, 22 Dec 2026 18:00:00 +0000
+Subject: [PATCH] wifi: cfg80211: Run wiphy_resume asynchronously
+
+wiphy_resume() currently runs rdev_resume() (which calls mac80211's
+ieee80211_reconfig() -> drv_start()) synchronously inside dpm_resume,
+blocking dpm_complete (msm_dpu screen-on) until Wi-Fi finishes
+reconfiguring.
+
+Defer the rdev_resume() body of wiphy_resume() (including clearing
+rdev->suspended and queueing rdev->wiphy_work) to a dedicated
+rdev->resume_work on system_dfl_wq, flushing it in wiphy_suspend() and
+cancelling it in wiphy_unregister().
+
+Signed-off-by: Syurf <googlebook@mail.syurf.com>
+---
+diff -ruN a/net/wireless/core.c b/net/wireless/core.c
+--- a/net/wireless/core.c	2026-12-23 17:31:13.193769599 +0000
++++ b/net/wireless/core.c	2026-12-23 17:31:13.215101768 +0000
+@@ -713,6 +713,9 @@
+ 		  cfg80211_mgmt_registrations_update_wk);
+ 	spin_lock_init(&rdev->mgmt_registrations_lock);
+ 	INIT_WORK(&rdev->wiphy_work, cfg80211_wiphy_work);
++#ifdef CONFIG_PM
++	INIT_WORK(&rdev->resume_work, wiphy_resume_work);
++#endif
+ 	INIT_LIST_HEAD(&rdev->wiphy_work_list);
+ 	spin_lock_init(&rdev->wiphy_work_lock);
+ 
+@@ -1351,6 +1354,10 @@
+ {
+ 	struct cfg80211_registered_device *rdev = wiphy_to_rdev(wiphy);
+ 
++#ifdef CONFIG_PM
++	cancel_work_sync(&rdev->resume_work);
++#endif
++
+ 	wait_event(rdev->dev_wait, ({
+ 		int __count;
+ 		wiphy_lock(&rdev->wiphy);
+diff -ruN a/net/wireless/core.h b/net/wireless/core.h
+--- a/net/wireless/core.h	2026-12-23 17:31:13.193625300 +0000
++++ b/net/wireless/core.h	2026-12-23 17:31:13.214701923 +0000
+@@ -128,6 +128,9 @@
+ 	spinlock_t mgmt_registrations_lock;
+ 
+ 	struct work_struct wiphy_work;
++#ifdef CONFIG_PM
++	struct work_struct resume_work;
++#endif
+ 	struct list_head wiphy_work_list;
+ 	/* protects the list above */
+ 	spinlock_t wiphy_work_lock;
+diff -ruN a/net/wireless/sysfs.c b/net/wireless/sysfs.c
+--- a/net/wireless/sysfs.c	2026-12-23 17:31:13.193842890 +0000
++++ b/net/wireless/sysfs.c	2026-12-23 17:31:13.215239316 +0000
+@@ -96,6 +96,7 @@
+ 	struct cfg80211_registered_device *rdev = dev_to_rdev(dev);
+ 	int ret = 0;
+ 
++	flush_work(&rdev->resume_work);
+ 	rdev->suspend_at = ktime_get_boottime_seconds();
+ 
+ 	rtnl_lock();
+@@ -130,14 +131,13 @@
+ 	return ret;
+ }
+ 
+-static int wiphy_resume(struct device *dev)
++void wiphy_resume_work(struct work_struct *work)
+ {
+-	struct cfg80211_registered_device *rdev = dev_to_rdev(dev);
++	struct cfg80211_registered_device *rdev =
++		container_of(work, struct cfg80211_registered_device,
++			     resume_work);
+ 	int ret = 0;
+ 
+-	/* Age scan results with time spent in suspend */
+-	cfg80211_bss_age(rdev, ktime_get_boottime_seconds() - rdev->suspend_at);
+-
+ 	rtnl_lock();
+ 	wiphy_lock(&rdev->wiphy);
+ 	if (rdev->wiphy.registered && rdev->ops->resume)
+@@ -146,12 +146,24 @@
+ 	queue_work(system_dfl_wq, &rdev->wiphy_work);
+ 	wiphy_unlock(&rdev->wiphy);
+ 
+-	if (ret)
++	if (ret) {
++		dev_err(&rdev->wiphy.dev, "wiphy resume failed: %d\n", ret);
+ 		cfg80211_shutdown_all_interfaces(&rdev->wiphy);
++	}
+ 
+ 	rtnl_unlock();
++}
+ 
+-	return ret;
++static int wiphy_resume(struct device *dev)
++{
++	struct cfg80211_registered_device *rdev = dev_to_rdev(dev);
++
++	/* Age scan results with time spent in suspend */
++	cfg80211_bss_age(rdev, ktime_get_boottime_seconds() - rdev->suspend_at);
++
++	queue_work(system_dfl_wq, &rdev->resume_work);
++
++	return 0;
+ }
+ 
+ static SIMPLE_DEV_PM_OPS(wiphy_pm_ops, wiphy_suspend, wiphy_resume);
+diff -ruN a/net/wireless/sysfs.h b/net/wireless/sysfs.h
+--- a/net/wireless/sysfs.h	2026-12-23 17:31:13.193700414 +0000
++++ b/net/wireless/sysfs.h	2026-12-23 17:31:13.214861955 +0000
+@@ -4,6 +4,9 @@
+ 
+ int wiphy_sysfs_init(void);
+ void wiphy_sysfs_exit(void);
++#ifdef CONFIG_PM
++void wiphy_resume_work(struct work_struct *work);
++#endif
+ 
+ extern struct class ieee80211_class;
+ 

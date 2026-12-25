@@ -1,0 +1,79 @@
+From: Andrew Denta <andrew@denta.io>
+Subject: [PATCH] drm/panel-edp: Pre-power panel asynchronously during system resume
+
+When drm_mode_config_helper_suspend() unprepares an eDP panel in
+dpm_prepare, pm_runtime_force_suspend() sees the panel is already runtime
+suspended and pm_runtime_force_resume() does nothing in dpm_resume. The
+panel's ~200 ms HPD power-on delay then runs serially inside dpm_complete.
+
+Kick off pm_runtime_get() asynchronously in panel_edp_sys_resume() so the
+panel power-on overlaps with the rest of dpm_resume, hand off the extra
+reference cleanly in panel_edp_prepare(), and release it via
+pm_runtime_put_autosuspend() in panel_edp_sys_complete() if the display
+remains off.
+
+---
+--- a/drivers/gpu/drm/panel/panel-edp.c
++++ b/drivers/gpu/drm/panel/panel-edp.c
+@@ -234,6 +234,7 @@
+ struct panel_edp {
+ 	struct drm_panel base;
+ 	bool no_hpd;
++	atomic_t pre_powered;
+ 
+ 	ktime_t prepared_time;
+ 	ktime_t powered_on_time;
+@@ -543,9 +544,12 @@
+ 
+ static int panel_edp_prepare(struct drm_panel *panel)
+ {
++	struct panel_edp *p = to_panel_edp(panel);
+ 	int ret;
+ 
+ 	ret = pm_runtime_get_sync(panel->dev);
++	if (atomic_cmpxchg(&p->pre_powered, 1, 0) == 1)
++		pm_runtime_put_noidle(panel->dev);
+ 	if (ret < 0) {
+ 		pm_runtime_put_autosuspend(panel->dev);
+ 		return ret;
+@@ -2280,10 +2284,39 @@
+ 	panel_edp_shutdown(&pdev->dev);
+ }
+ 
++static int panel_edp_sys_resume(struct device *dev)
++{
++	struct panel_edp *p = dev_get_drvdata(dev);
++	int ret;
++
++	ret = pm_runtime_force_resume(dev);
++	if (ret)
++		return ret;
++
++	if (!pm_runtime_active(dev) && atomic_cmpxchg(&p->pre_powered, 0, 1) == 0) {
++		ret = pm_runtime_get(dev);
++		if (ret < 0 && ret != -EINPROGRESS) {
++			pm_runtime_put_noidle(dev);
++			atomic_set(&p->pre_powered, 0);
++		}
++	}
++
++	return 0;
++}
++
++static void panel_edp_sys_complete(struct device *dev)
++{
++	struct panel_edp *p = dev_get_drvdata(dev);
++
++	if (atomic_cmpxchg(&p->pre_powered, 1, 0) == 1)
++		pm_runtime_put_autosuspend(dev);
++}
++
+ static const struct dev_pm_ops panel_edp_pm_ops = {
+ 	SET_RUNTIME_PM_OPS(panel_edp_suspend, panel_edp_resume, NULL)
+ 	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
+-				pm_runtime_force_resume)
++				panel_edp_sys_resume)
++	.complete = panel_edp_sys_complete,
+ };
+ 
+ static struct platform_driver panel_edp_platform_driver = {

@@ -1,0 +1,109 @@
+From: Syurf <googlebook@mail.syurf.com>
+Date: Tue, 22 Dec 2026 18:30:00 +0000
+Subject: [PATCH] HID: i2c-hid: Run PM resume asynchronously
+
+Powering up an I2C HID touchscreen/touchpad on resume can take >200 ms
+(229 ms for the touchscreen at 0-0010 on Snapdragon X Elite / google,mica).
+When the device is not registered as a DRM panel_follower,
+i2c_hid_core_pm_resume() runs synchronously inside dpm_resume and delays
+dpm_complete (msm_dpu screen-on) by the full 229 ms.
+
+Queue i2c_hid_core_resume() onto system_dfl_wq in i2c_hid_core_pm_resume(),
+flushing it in i2c_hid_core_pm_suspend()/restore() and cancelling it in
+i2c_hid_core_remove()/shutdown(), matching the existing async pattern used
+for panel_follower touchscreens.
+
+Signed-off-by: Syurf <googlebook@mail.syurf.com>
+---
+--- a/drivers/hid/i2c-hid/i2c-hid-core.c
++++ b/drivers/hid/i2c-hid/i2c-hid-core.c
+@@ -113,6 +113,7 @@
+ 	struct i2chid_ops	*ops;
+ 	struct drm_panel_follower panel_follower;
+ 	struct work_struct	panel_follower_work;
++	struct work_struct	pm_resume_work;
+ 	bool			is_panel_follower;
+ 	bool			panel_follower_work_finished;
+ };
+@@ -1160,6 +1161,16 @@
+ 	smp_wmb();
+ }
+ 
++static void i2c_hid_core_pm_resume_work(struct work_struct *work)
++{
++	struct i2c_hid *ihid = container_of(work, struct i2c_hid, pm_resume_work);
++	int ret;
++
++	ret = i2c_hid_core_resume(ihid);
++	if (ret)
++		dev_warn(&ihid->client->dev, "Async resume failed: %d\n", ret);
++}
++
+ static int i2c_hid_core_panel_follower_resume(struct drm_panel_follower *follower)
+ {
+ 	struct i2c_hid *ihid = container_of(follower, struct i2c_hid, panel_follower);
+@@ -1264,6 +1275,7 @@
+ 	mutex_init(&ihid->cmd_lock);
+ 	mutex_init(&ihid->reset_lock);
+ 	INIT_WORK(&ihid->panel_follower_work, ihid_core_panel_follower_work);
++	INIT_WORK(&ihid->pm_resume_work, i2c_hid_core_pm_resume_work);
+ 
+ 	/* we need to allocate the command buffer without knowing the maximum
+ 	 * size of the reports. Let's use HID_MIN_BUFFER_SIZE, then we do the
+@@ -1338,10 +1350,12 @@
+ 	 * If we're a follower, the act of unfollowing will cause us to be
+ 	 * powered down. Otherwise we need to manually do it.
+ 	 */
+-	if (ihid->is_panel_follower)
++	if (ihid->is_panel_follower) {
+ 		drm_panel_remove_follower(&ihid->panel_follower);
+-	else
++	} else {
++		cancel_work_sync(&ihid->pm_resume_work);
+ 		i2c_hid_core_suspend(ihid, true);
++	}
+ 
+ 	hid = ihid->hid;
+ 	hid_destroy_device(hid);
+@@ -1362,10 +1376,12 @@
+ 	 * unfollowing will cause us to be powered down. Otherwise we need to
+ 	 * manually do it.
+ 	 */
+-	if (ihid->is_panel_follower)
++	if (ihid->is_panel_follower) {
+ 		drm_panel_remove_follower(&ihid->panel_follower);
+-	else
++	} else {
++		cancel_work_sync(&ihid->pm_resume_work);
+ 		i2c_hid_set_power(ihid, I2C_HID_PWR_SLEEP);
++	}
+ 
+ 	free_irq(client->irq, ihid);
+ 
+@@ -1381,6 +1397,8 @@
+ 	if (ihid->is_panel_follower)
+ 		return 0;
+ 
++	flush_work(&ihid->pm_resume_work);
++
+ 	return i2c_hid_core_suspend(ihid, false);
+ }
+ 
+@@ -1392,7 +1410,8 @@
+ 	if (ihid->is_panel_follower)
+ 		return 0;
+ 
+-	return i2c_hid_core_resume(ihid);
++	queue_work(system_dfl_wq, &ihid->pm_resume_work);
++	return 0;
+ }
+ 
+ static int i2c_hid_core_pm_restore(struct device *dev)
+@@ -1403,6 +1422,7 @@
+ 	if (ihid->is_panel_follower)
+ 		return 0;
+ 
++	flush_work(&ihid->pm_resume_work);
+ 	i2c_hid_core_restore_sequence(ihid);
+ 
+ 	return i2c_hid_core_resume(ihid);
