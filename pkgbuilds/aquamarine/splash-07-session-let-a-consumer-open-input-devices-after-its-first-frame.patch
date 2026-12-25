@@ -1,0 +1,195 @@
+session: let a consumer open input devices after its first frame
+
+With SBackendOptionsV2::deferInput the session opens no input devices
+while the backend is created. CBackend::startInput() creates libinput's
+context and assigns the seat later, after start(), and announces the
+devices it finds at once rather than at their first event. Assigning
+the seat loads libinput's quirks and opens every device, which can take
+long: opening a USB HID device sleeps 50 ms in the kernel.
+
+While the seat is away, libinput's device opens fail at once, and
+libinput, suspended, opens them when it comes back.
+
+The ABI only grows: SBackendOptionsV2, new with the dumb buffer mode,
+takes the option, and SBackendOptions keeps its size.
+
+diff --git a/include/aquamarine/backend/Backend.hpp b/include/aquamarine/backend/Backend.hpp
+--- a/include/aquamarine/backend/Backend.hpp
++++ b/include/aquamarine/backend/Backend.hpp
+@@ -87,6 +87,11 @@ namespace Aquamarine {
+             hardware cursor, and GPUs without dumb buffers are skipped. DRM backends only.
+         */
+         bool dumbBuffers = false;
++
++        /*
++            Open no input devices until startInput(), for consumers that put something on screen first.
++        */
++        bool deferInput = false;
+     };
+ 
+     struct SPollFD {
+@@ -170,6 +175,12 @@ namespace Aquamarine {
+         */
+         void handoff();
+ 
++        /*
++            Open the session's input devices that SBackendOptionsV2::deferInput held back, after start() and before
++            handoff(). The devices found are announced at once. True if input is open, now or already.
++        */
++        bool startInput();
++
+         struct {
+             Hyprutils::Signal::CSignalT<Hyprutils::Memory::CSharedPointer<IOutput>>     newOutput;
+             Hyprutils::Signal::CSignalT<Hyprutils::Memory::CSharedPointer<IPointer>>    newPointer;
+@@ -221,5 +232,6 @@ namespace Aquamarine {
+         } m_sEventLoopInternals;
+ 
+         friend class CDRMBackend;
++        friend class CSession;
+     };
+ };
+diff --git a/include/aquamarine/backend/Session.hpp b/include/aquamarine/backend/Session.hpp
+--- a/include/aquamarine/backend/Session.hpp
++++ b/include/aquamarine/backend/Session.hpp
+@@ -223,6 +223,9 @@ namespace Aquamarine {
+         bool                                                            switchVT(uint32_t vt);
+         void                                                            onReady();
+ 
++        // creates libinput's context and opens the seat's devices, from attempt() unless SBackendOptionsV2::deferInput
++        bool                                                            startInput();
++
+         void                                                            dispatchUdevEvents();
+         void                                                            dispatchLibinputEvents();
+         void                                                            dispatchLibseatEvents();
+diff --git a/src/backend/Backend.cpp b/src/backend/Backend.cpp
+--- a/src/backend/Backend.cpp
++++ b/src/backend/Backend.cpp
+@@ -343,6 +343,26 @@ void Aquamarine::CBackend::onNewGpu(std::string path) {
+     ref->recheckOutputs(); // Now we can recheck outputs
+ }
+ 
++bool Aquamarine::CBackend::startInput() {
++    // devices found before start() are never announced
++    if (!session || !ready || handedOff) {
++        log(AQ_LOG_ERROR, "startInput: needs a started session that wasn't handed off");
++        return false;
++    }
++    if (session->libinputHandle)
++        return true;
++
++    if (!session->startInput())
++        return false;
++
++    sessionFDs = session->pollFDs();
++    events.pollFDsChanged.emit();
++
++    // the devices the seat has, now rather than at their first event
++    session->dispatchLibinputEvents();
++    return true;
++}
++
+ void Aquamarine::CBackend::handoff() {
+     if (handedOff)
+         return;
+diff --git a/src/backend/Session.cpp b/src/backend/Session.cpp
+--- a/src/backend/Session.cpp
++++ b/src/backend/Session.cpp
+@@ -105,6 +105,10 @@ static const libseat_seat_listener libseatListener = {
+ static int libinputOpen(const char* path, int flags, void* data) {
+     auto SESSION = (CSession*)data;
+ 
++    // the seat's devices aren't ours to open while it's away: libinput opens them again when it resumes
++    if (!SESSION->active)
++        return -EACCES;
++
+     auto dev = makeShared<CSessionDevice>(SESSION->self.lock(), path);
+     if (dev->deviceID < 0)
+         return -1;
+@@ -340,38 +344,52 @@ SP<CSession> Aquamarine::CSession::attempt(Hyprutils::Memory::CSharedPointer<CBa
+     udev_monitor_filter_add_match_subsystem_devtype(session->udevMonitor, "drm", nullptr);
+     udev_monitor_enable_receiving(session->udevMonitor);
+ 
+-    // ----------- Libinput
+-
+-    session->libinputHandle = libinput_udev_create_context(&libinputListener, session.get(), session->udevHandle);
+-    if (!session->libinputHandle) {
+-        session->backend->log(AQ_LOG_ERROR, "libinput: failed to create a new context");
++    if (!backend_->options.deferInput && !session->startInput())
+         return nullptr;
++
++    return session;
++}
++
++bool Aquamarine::CSession::startInput() {
++    if (libinputHandle)
++        return true;
++
++    libinputHandle = libinput_udev_create_context(&libinputListener, this, udevHandle);
++    if (!libinputHandle) {
++        backend->log(AQ_LOG_ERROR, "libinput: failed to create a new context");
++        return false;
+     }
+ 
+-    libinput_log_set_handler(session->libinputHandle, ::libinputLog);
+-    libinput_log_set_priority(session->libinputHandle, LIBINPUT_LOG_PRIORITY_DEBUG);
++    libinput_log_set_handler(libinputHandle, ::libinputLog);
++    libinput_log_set_priority(libinputHandle, LIBINPUT_LOG_PRIORITY_DEBUG);
+ 
+ #ifdef AQUAMARINE_HAS_LIBINPUT_PLUGINS
+     if (envEnabled("AQ_LIBINPUT_NO_PLUGINS"))
+-        session->backend->log(AQ_LOG_DEBUG, "libinput: plugin loading disabled by AQ_LIBINPUT_NO_PLUGINS");
++        backend->log(AQ_LOG_DEBUG, "libinput: plugin loading disabled by AQ_LIBINPUT_NO_PLUGINS");
+     else {
+-        libinput_plugin_system_append_default_paths(session->libinputHandle);
++        libinput_plugin_system_append_default_paths(libinputHandle);
+ 
+-        if (int ret = libinput_plugin_system_load_plugins(session->libinputHandle, LIBINPUT_PLUGIN_SYSTEM_FLAG_NONE); ret < 0) {
++        if (int ret = libinput_plugin_system_load_plugins(libinputHandle, LIBINPUT_PLUGIN_SYSTEM_FLAG_NONE); ret < 0) {
+             if (ret == -ENOSYS)
+-                session->backend->log(AQ_LOG_WARNING, "libinput: plugin support is not available in this libinput build");
++                backend->log(AQ_LOG_WARNING, "libinput: plugin support is not available in this libinput build");
+             else
+-                session->backend->log(AQ_LOG_WARNING, std::format("libinput: failed to load plugins: {}", strerror(-ret)));
++                backend->log(AQ_LOG_WARNING, std::format("libinput: failed to load plugins: {}", strerror(-ret)));
+         }
+     }
+ #endif
+ 
+-    if (libinput_udev_assign_seat(session->libinputHandle, session->seatName.c_str())) {
+-        session->backend->log(AQ_LOG_ERROR, "libinput: failed to assign a seat");
+-        return nullptr;
++    if (libinput_udev_assign_seat(libinputHandle, seatName.c_str())) {
++        backend->log(AQ_LOG_ERROR, "libinput: failed to assign a seat");
++        libinput_unref(libinputHandle);
++        libinputHandle = nullptr;
++        return false;
+     }
+ 
+-    return session;
++    // the seat went away before input started: libseat's disable callback had no context to suspend
++    if (!active)
++        libinput_suspend(libinputHandle);
++
++    return true;
+ }
+ 
+ Aquamarine::CSession::~CSession() {
+@@ -519,12 +537,16 @@ void Aquamarine::CSession::dispatchPendingEventsAsync() {
+ 
+ std::vector<Hyprutils::Memory::CSharedPointer<SPollFD>> Aquamarine::CSession::pollFDs() {
+     // clang-format off
+-    return {
++    std::vector<Hyprutils::Memory::CSharedPointer<SPollFD>> fds = {
+         makeShared<SPollFD>(libseat_get_fd(libseatHandle), [this](){    dispatchLibseatEvents();  }),
+         makeShared<SPollFD>(udev_monitor_get_fd(udevMonitor), [this](){ dispatchUdevEvents();     }),
+-        makeShared<SPollFD>(libinput_get_fd(libinputHandle), [this](){  dispatchLibinputEvents(); })
+     };
+     // clang-format on
++
++    if (libinputHandle)
++        fds.emplace_back(makeShared<SPollFD>(libinput_get_fd(libinputHandle), [this]() { dispatchLibinputEvents(); }));
++
++    return fds;
+ }
+ 
+ bool Aquamarine::CSession::switchVT(uint32_t vt) {

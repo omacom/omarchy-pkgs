@@ -1,190 +1,183 @@
+diff --git a/fs/btrfs/block-group.c b/fs/btrfs/block-group.c
+--- a/fs/btrfs/block-group.c
++++ b/fs/btrfs/block-group.c
+@@ -1862,12 +1862,15 @@ void btrfs_delete_unused_bgs(struct btrfs_fs_info *fs_info)
+ 			/*
+ 			 * A concurrent scrub might have added us to the list
+ 			 * fs_info->unused_bgs, so use a list_move operation
+-			 * to add the block group to the deleted_bgs list.
++			 * to add the block group to the deleted_bgs list. In
++			 * that case the list reference moves along with it,
++			 * so only take a new one if we were not on any list.
+ 			 */
++			if (list_empty(&block_group->bg_list))
++				btrfs_get_block_group(block_group);
+ 			list_move(&block_group->bg_list,
+ 				  &trans->transaction->deleted_bgs);
+ 			spin_unlock(&fs_info->unused_bgs_lock);
+-			btrfs_get_block_group(block_group);
+ 		}
+ end_trans:
+ 		/*
+diff --git a/fs/btrfs/disk-io.c b/fs/btrfs/disk-io.c
+--- a/fs/btrfs/disk-io.c
++++ b/fs/btrfs/disk-io.c
+@@ -1129,6 +1129,15 @@ static struct btrfs_root *btrfs_lookup_fs_root(struct btrfs_fs_info *fs_info,
+ {
+ 	struct btrfs_root *root;
+ 
++#if BITS_PER_LONG == 32
++	/*
++	 * Roots with ids above ULONG_MAX are never inserted into the radix
++	 * tree, and a truncated index may hit an unrelated root.
++	 */
++	if (root_id > ULONG_MAX)
++		return NULL;
++#endif
++
+ 	spin_lock(&fs_info->fs_roots_radix_lock);
+ 	root = radix_tree_lookup(&fs_info->fs_roots_radix,
+ 				 (unsigned long)root_id);
+@@ -1181,6 +1190,10 @@ int btrfs_insert_fs_root(struct btrfs_fs_info *fs_info,
+ {
+ 	int ret;
+ 
++	ret = btrfs_check_subvolid(fs_info, btrfs_root_id(root));
++	if (ret)
++		return ret;
++
+ 	ret = radix_tree_preload(GFP_NOFS);
+ 	if (ret)
+ 		return ret;
+diff --git a/fs/btrfs/disk-io.h b/fs/btrfs/disk-io.h
+--- a/fs/btrfs/disk-io.h
++++ b/fs/btrfs/disk-io.h
+@@ -106,6 +106,24 @@ static inline struct btrfs_root *btrfs_grab_root(struct btrfs_root *root)
+ 	return NULL;
+ }
+ 
++/*
++ * fs_roots_radix is indexed by unsigned long, so on 32-bit systems a subvolume
++ * id above ULONG_MAX is truncated, and can conflict with other subvolumes.
++ * Such subvolumes are not supported.
++ */
++static inline int btrfs_check_subvolid(const struct btrfs_fs_info *fs_info, u64 subvolid)
++{
++#if BITS_PER_LONG == 32
++	if (unlikely(subvolid > ULONG_MAX)) {
++		btrfs_err_rl(fs_info,
++	"subvolume id %llu is too large for 32-bit systems, max supported id is %lu",
++			     subvolid, ULONG_MAX);
++		return -EOVERFLOW;
++	}
++#endif
++	return 0;
++}
++
+ void btrfs_put_root(struct btrfs_root *root);
+ void btrfs_mark_buffer_dirty(struct btrfs_trans_handle *trans,
+ 			     struct extent_buffer *buf);
 diff --git a/fs/btrfs/inode.c b/fs/btrfs/inode.c
 --- a/fs/btrfs/inode.c
 +++ b/fs/btrfs/inode.c
-@@ -9623,7 +9623,6 @@ int btrfs_encoded_read_regular_fill_pages(struct btrfs_inode *inode,
- 	struct completion sync_reads;
- 	unsigned long i = 0;
- 	struct btrfs_bio *bbio;
--	int ret;
+@@ -4873,6 +4873,7 @@ int btrfs_delete_subvolume(struct btrfs_inode *dir, struct dentry *dentry)
+ out_up_write:
+ 	up_write(&fs_info->subvol_sem);
+ 	if (!ret) {
++		drop_nlink(inode);
+ 		d_invalidate(dentry);
+ 		btrfs_prune_dentries(dest);
+ 		ASSERT(dest->send_in_progress == 0);
+@@ -5632,6 +5633,14 @@ void btrfs_evict_inode(struct inode *inode)
+ 	if (is_bad_inode(inode))
+ 		goto out;
  
- 	/*
- 	 * Fast path for synchronous reads which completes in this call, io_uring
-@@ -9670,10 +9669,10 @@ int btrfs_encoded_read_regular_fill_pages(struct btrfs_inode *inode,
- 
- 	if (uring_ctx) {
- 		if (refcount_dec_and_test(&priv->pending_refs)) {
--			ret = blk_status_to_errno(READ_ONCE(priv->status));
--			btrfs_uring_read_extent_endio(uring_ctx, ret);
-+			int error = blk_status_to_errno(READ_ONCE(priv->status));
++	/*
++	 * For a deleted subvolume we drop the link count to 0 and we don't need
++	 * to truncate items in its btree (which is dropped all at once).
++	 */
++	if (btrfs_ino(BTRFS_I(inode)) == BTRFS_FIRST_FREE_OBJECTID &&
++	    btrfs_root_refs(&root->root_item) == 0)
++		goto out;
 +
-+			btrfs_uring_read_extent_endio(uring_ctx, error);
- 			kfree(priv);
--			return ret;
- 		}
+ 	if (test_bit(BTRFS_FS_LOG_RECOVERING, &fs_info->flags))
+ 		goto out;
  
- 		return -EIOCBQUEUED;
+@@ -6677,11 +6686,20 @@ int btrfs_create_new_inode(struct btrfs_trans_handle *trans,
+ 
+ 	btrfs_set_inode_mapping_order(BTRFS_I(inode));
+ 	if (S_ISREG(inode->i_mode)) {
+-		if (btrfs_test_opt(fs_info, NODATASUM))
+-			BTRFS_I(inode)->flags |= BTRFS_INODE_NODATASUM;
+-		if (btrfs_test_opt(fs_info, NODATACOW))
+-			BTRFS_I(inode)->flags |= BTRFS_INODE_NODATACOW |
+-				BTRFS_INODE_NODATASUM;
++		/*
++		 * If we inherited compression from the parent directory, it
++		 * takes precedence to nodatacow/nodatasum and we don't set
++		 * compression along with nodatacow/nodatasun, otherwise if a
++		 * user attempts to change some other attribute (say chattr +i),
++		 * it will fail at -EINVAL.
++		 */
++		if (!(BTRFS_I(inode)->flags & BTRFS_INODE_COMPRESS)) {
++			if (btrfs_test_opt(fs_info, NODATASUM))
++				BTRFS_I(inode)->flags |= BTRFS_INODE_NODATASUM;
++			if (btrfs_test_opt(fs_info, NODATACOW))
++				BTRFS_I(inode)->flags |= BTRFS_INODE_NODATACOW |
++					BTRFS_INODE_NODATASUM;
++		}
+ 		btrfs_update_inode_mapping_flags(BTRFS_I(inode));
+ 	}
+ 
+@@ -10121,6 +10139,16 @@ ssize_t btrfs_do_encoded_write(struct kiocb *iocb, struct iov_iter *from,
+ 		ret = PTR_ERR(ordered);
+ 		goto out_free_reserved;
+ 	}
++	/*
++	 * A fast fsync can't deal with encoded writes because it neither
++	 * dirties folios nor it waits for ordered extent completion (or finish
++	 * its IO only) before unlocking the inode.
++	 * The consequence is that it results in a race that can make the fast
++	 * fsync log file extent items with the incorrect csum items,
++	 * as the data may not reach disks, or the csum is not properly
++	 * generated yet.
++	 */
++	btrfs_set_inode_full_sync(inode);
+ 	btrfs_dec_block_group_reservations(fs_info, ins.objectid);
+ 
+ 	if (start + encoded->len > inode->vfs_inode.i_size)
 diff --git a/fs/btrfs/ioctl.c b/fs/btrfs/ioctl.c
 --- a/fs/btrfs/ioctl.c
 +++ b/fs/btrfs/ioctl.c
-@@ -4601,7 +4601,7 @@ static void btrfs_uring_read_finished(struct io_tw_req tw_req, io_tw_token_t tw)
- 	size_t page_offset;
- 	ssize_t ret;
- 
--	/* The inode lock has already been acquired in btrfs_uring_read_extent.  */
-+	/* The inode lock has already been acquired in btrfs_encoded_read(). */
- 	btrfs_lockdep_inode_acquire(inode, i_rwsem);
- 
- 	if (priv->err) {
-@@ -4667,7 +4667,6 @@ static int btrfs_uring_read_extent(struct kiocb *iocb, struct iov_iter *iter,
- 				   struct iovec *iov, struct io_uring_cmd *cmd)
- {
- 	struct btrfs_inode *inode = BTRFS_I(file_inode(iocb->ki_filp));
--	struct extent_io_tree *io_tree = &inode->io_tree;
- 	struct page **pages = NULL;
- 	struct btrfs_uring_priv *priv = NULL;
- 	unsigned long nr_pages;
-@@ -4723,8 +4722,6 @@ static int btrfs_uring_read_extent(struct kiocb *iocb, struct iov_iter *iter,
- 	return -EIOCBQUEUED;
- 
- out_fail:
--	btrfs_unlock_extent(io_tree, start, lockend, &cached_state);
--	btrfs_inode_unlock(inode, BTRFS_ILOCK_SHARED);
- 	kfree(priv);
- 	for (int i = 0; i < nr_pages; i++) {
- 		if (pages[i])
-@@ -4837,7 +4834,7 @@ static int btrfs_uring_encoded_read(struct io_uring_cmd *cmd, unsigned int issue
- 	ret = btrfs_encoded_read(&kiocb, &data->iter, &data->args, &cached_state,
- 				 &disk_bytenr, &disk_io_size);
- 	if (ret == -EAGAIN)
--		goto out_acct;
-+		goto out_free;
- 	if (ret < 0 && ret != -EIOCBQUEUED)
- 		goto out_free;
- 
-@@ -4865,8 +4862,10 @@ static int btrfs_uring_encoded_read(struct io_uring_cmd *cmd, unsigned int issue
- 					      cached_state, disk_bytenr, disk_io_size,
- 					      count, data->args.compression,
- 					      data->iov, cmd);
--
--		goto out_acct;
-+		if (ret == -EIOCBQUEUED)
-+			goto out_acct;
-+		btrfs_unlock_extent(io_tree, start, lockend, &cached_state);
-+		btrfs_inode_unlock(inode, BTRFS_ILOCK_SHARED);
+@@ -5046,6 +5046,7 @@ static int btrfs_ioctl_subvol_sync(struct btrfs_fs_info *fs_info, void __user *a
+ 	struct btrfs_ioctl_subvol_wait args = { 0 };
+ 	signed long sched_ret;
+ 	int refs;
++	int ret;
+ 	u64 root_flags;
+ 	bool wait_for_deletion = false;
+ 	bool found = false;
+@@ -5116,8 +5117,9 @@ static int btrfs_ioctl_subvol_sync(struct btrfs_fs_info *fs_info, void __user *a
  	}
  
- out_free:
-@@ -4877,8 +4876,10 @@ static int btrfs_uring_encoded_read(struct io_uring_cmd *cmd, unsigned int issue
- 		add_rchar(current, ret);
- 	inc_syscr(current);
+ 	/* 32bit limitation: fs_roots_radix key is not wide enough. */
+-	if (sizeof(unsigned long) != sizeof(u64) && args.subvolid > U32_MAX)
+-		return -EOVERFLOW;
++	ret = btrfs_check_subvolid(fs_info, args.subvolid);
++	if (ret < 0)
++		return ret;
  
--	if (ret != -EIOCBQUEUED && ret != -EAGAIN)
-+	if (ret != -EIOCBQUEUED) {
- 		kfree(data);
-+		bc->data = NULL;
-+	}
+ 	while (1) {
+ 		/* Wait for the specific one. */
+diff --git a/fs/btrfs/tree-log.c b/fs/btrfs/tree-log.c
+--- a/fs/btrfs/tree-log.c
++++ b/fs/btrfs/tree-log.c
+@@ -3064,7 +3064,7 @@ static noinline int walk_up_log_tree(struct btrfs_path *path, int *level,
+ 	int slot;
+ 	int ret;
  
- 	return ret;
- }
-@@ -4907,6 +4908,11 @@ static int btrfs_uring_encoded_write(struct io_uring_cmd *cmd, unsigned int issu
- 		goto out_acct;
- 	}
- 
-+	if (issue_flags & IO_URING_F_NONBLOCK) {
-+		ret = -EAGAIN;
-+		goto out_acct;
-+	}
-+
- 	if (!data) {
- 		data = kzalloc_obj(*data, GFP_NOFS);
- 		if (!data) {
-@@ -4975,11 +4981,6 @@ static int btrfs_uring_encoded_write(struct io_uring_cmd *cmd, unsigned int issu
- 		}
- 	}
- 
--	if (issue_flags & IO_URING_F_NONBLOCK) {
--		ret = -EAGAIN;
--		goto out_acct;
--	}
--
- 	pos = data->args.offset;
- 	ret = rw_verify_area(WRITE, file, &pos, data->args.len);
- 	if (ret < 0)
-@@ -5005,8 +5006,8 @@ static int btrfs_uring_encoded_write(struct io_uring_cmd *cmd, unsigned int issu
- 		add_wchar(current, ret);
- 	inc_syscw(current);
- 
--	if (ret != -EAGAIN)
--		kfree(data);
-+	kfree(data);
-+	bc->data = NULL;
- 	return ret;
- }
- 
-diff --git a/fs/btrfs/scrub.c b/fs/btrfs/scrub.c
---- a/fs/btrfs/scrub.c
-+++ b/fs/btrfs/scrub.c
-@@ -536,8 +536,10 @@ static int scrub_print_warning_inode(u64 inum, u64 offset, u64 num_bytes,
- 	}
- 	ret = paths_from_inode(inum, ipath);
- 
--	if (ret < 0)
-+	if (ret < 0) {
-+		btrfs_put_root(local_root);
- 		goto err;
-+	}
- 
- 	/*
- 	 * we deliberately ignore the bit ipath might have been too small to
-diff --git a/fs/btrfs/transaction.c b/fs/btrfs/transaction.c
---- a/fs/btrfs/transaction.c
-+++ b/fs/btrfs/transaction.c
-@@ -432,6 +432,7 @@ static int record_root_in_trans(struct btrfs_trans_handle *trans,
- 		spin_lock(&fs_info->fs_roots_radix_lock);
- 		if (btrfs_get_root_last_trans(root) == trans->transid && !force) {
- 			spin_unlock(&fs_info->fs_roots_radix_lock);
-+			clear_bit(BTRFS_ROOT_IN_TRANS_SETUP, &root->state);
- 			return 0;
- 		}
- 		radix_tree_tag_set(&fs_info->fs_roots_radix,
-diff --git a/fs/btrfs/xattr.c b/fs/btrfs/xattr.c
---- a/fs/btrfs/xattr.c
-+++ b/fs/btrfs/xattr.c
-@@ -161,6 +161,7 @@ int btrfs_setxattr(struct btrfs_trans_handle *trans, struct inode *inode,
- 		const u16 old_data_len = btrfs_dir_data_len(leaf, di);
- 		const u32 item_size = btrfs_item_size(leaf, slot);
- 		const u32 data_size = sizeof(*di) + name_len + size;
-+		unsigned long name_ptr;
- 		unsigned long data_ptr;
- 		char *ptr;
- 
-@@ -189,8 +190,16 @@ int btrfs_setxattr(struct btrfs_trans_handle *trans, struct inode *inode,
- 		ptr = btrfs_item_ptr(leaf, slot, char);
- 		ptr += btrfs_item_size(leaf, slot) - data_size;
- 		di = (struct btrfs_dir_item *)ptr;
-+		memzero_extent_buffer(leaf, (unsigned long)ptr +
-+				      offsetof(struct btrfs_dir_item, location),
-+				      sizeof(struct btrfs_disk_key));
-+		btrfs_set_dir_flags(leaf, di, BTRFS_FT_XATTR);
-+		btrfs_set_dir_transid(leaf, di, trans->transid);
-+		btrfs_set_dir_name_len(leaf, di, name_len);
- 		btrfs_set_dir_data_len(leaf, di, size);
-+		name_ptr = (unsigned long)(di + 1);
- 		data_ptr = ((unsigned long)(di + 1)) + name_len;
-+		write_extent_buffer(leaf, name, name_ptr, name_len);
- 		write_extent_buffer(leaf, value, data_ptr, size);
- 	} else {
- 		/*
-@@ -320,10 +329,8 @@ ssize_t btrfs_listxattr(struct dentry *dentry, char *buffer, size_t size)
- 			if (!size)
- 				goto next;
- 
--			if (!buffer || (name_len + 1) > size_left) {
--			        iter_ret = -ERANGE;
--				break;
--			}
-+			if (!buffer || (name_len + 1) > size_left)
-+				return -ERANGE;
- 
- 			read_extent_buffer(leaf, buffer, name_ptr, name_len);
- 			buffer[name_len] = '\0';
+-	for (i = *level; i < BTRFS_MAX_LEVEL - 1 && path->nodes[i]; i++) {
++	for (i = *level; i < BTRFS_MAX_LEVEL && path->nodes[i]; i++) {
+ 		slot = path->slots[i];
+ 		if (slot + 1 < btrfs_header_nritems(path->nodes[i])) {
+ 			path->slots[i]++;

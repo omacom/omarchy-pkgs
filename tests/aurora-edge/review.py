@@ -20,13 +20,12 @@ class KernelRecipeTests(unittest.TestCase):
     def test_command_line_bindgen_wins_over_kbuild_assignment_in_every_phase(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            (root / 'Makefile').write_text('BINDGEN = ignored-system-bindgen\nprobe:\n\t@echo $(BINDGEN)\n\t@echo $$AURORA_BINDGEN_REAL\n\t@echo $$RUSTUP_TOOLCHAIN\n\t@echo $$RUSTFMT\n')
+            (root / 'Makefile').write_text('BINDGEN = ignored-system-bindgen\nprobe:\n\t@echo $(BINDGEN)\n\t@echo $$RUSTUP_TOOLCHAIN\n\t@echo $$RUSTFMT\n')
             recipe = ROOT / 'pkgbuilds/linux-aurora/PKGBUILD'
             result = shell('source "$1"; srcdir="$2"; rustup() { [[ "$*" == "which --toolchain 1.99.0 rustfmt" ]] && echo /qualified/rustfmt; }; _make -s -f "$2/Makefile" probe', recipe, root)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout.splitlines(), [
-                str(root / 'bindgen-kernel.py'),
-                str(root / 'private-bindgen/rust-bindgen-0.73.2/target/release/bindgen'), '1.85.0',
+                str(root / 'private-bindgen/rust-bindgen-0.73.2/target/release/bindgen'), '1.96.0',
                 '/qualified/rustfmt'])
 
     def test_shared_config_keeps_existing_machine_behaviour(self):
@@ -146,19 +145,203 @@ _package-headers
 
 class MesaRecipeTests(unittest.TestCase):
     def test_cpu_tests_fail_the_package_and_runtime_abi_is_checked(self):
+        # Only libgallium may link LLVM, exactly one libLLVM.so.<major>.<minor>,
+        # and it must be executable so makepkg versions the 'libLLVM.so' depend
+        # from it; it must link LLVM, or llvmpipe is missing. SPIRV-Tools stays
+        # out of that build. libRusticlOpenCL, from a build of its own, may link
+        # SPIRV-Tools, must be executable, must link libgallium's LLVM and must
+        # not link libgallium.
         recipe = ROOT / 'pkgbuilds/mesa-aurora/PKGBUILD'
-        for test_status, runtime, reader_status, expected in [
-            (0, '', 0, 0), (1, '', 0, 1), (0, 'libLLVM.so.23', 0, 1),
-            (0, 'libSPIRV-Tools.so', 0, 1), (0, '', 1, 1)]:
-            with self.subTest(tests=test_status, runtime=runtime, reader=reader_status), tempfile.TemporaryDirectory() as temporary:
+        llvm23, llvm24 = 'libLLVM.so.23.1', 'libLLVM.so.24.1'
+        spirv = 'libSPIRV-Tools.so libLLVMSPIRVLib.so.23.1'
+        # (test_status, gallium NEEDED, other NEEDED, reader_status, executable, expected, expected_errs)
+        cases = [
+            (0, llvm23, '', 0, True, 0, ()),
+            (0, llvm24, '', 0, True, 0, ()),
+            (1, llvm23, '', 0, True, 1, ('mock meson test failed',)),
+            (0, llvm23, '', 1, True, 1, ('mock readelf failed',)),
+            (0, llvm23, '', 0, False, 1, ('makepkg would not version the libLLVM.so depend from', 'libgallium-26.3.0-devel.so')),
+            (0, '', '', 0, True, 1, ('libgallium does not link LLVM, so llvmpipe is missing',)),
+            (0, f'{llvm23} {llvm24}', '', 0, True, 1, ('libgallium must link exactly one libLLVM.so.<major>.<minor>',)),
+            (0, llvm23, llvm23, 0, True, 1, ('Only libgallium may link LLVM', 'libvulkan_aurora.so')),
+            (0, llvm23, 'libSPIRV-Tools.so', 0, True, 1, ('Unexpected compiler runtime dependency', 'libvulkan_aurora.so'))]
+        # (libRusticlOpenCL's NEEDED, it is executable, the ICD file exists, expected, expected_errs)
+        rusticl_cases = [
+            (f'{llvm23} {spirv}', True, True, 0, ()),
+            (f'{llvm24} {spirv}', True, True, 1, (f'libRusticlOpenCL links {llvm24}, libgallium {llvm23}',)),
+            (spirv, True, True, 1, (f'libRusticlOpenCL links no LLVM, libgallium {llvm23}',)),
+            (f'{llvm23} {llvm24} {spirv}', True, True, 1, (f'libRusticlOpenCL links {llvm23}\n{llvm24}, libgallium {llvm23}',)),
+            (f'{llvm23} {spirv} libgallium-26.3.0-devel.so', True, True, 1, ("libRusticlOpenCL must not link this build's libgallium",)),
+            (f'{llvm23} {spirv}', False, True, 1, ('makepkg would not version the libLLVM.so depend from', 'libRusticlOpenCL.so.1.0.0')),
+            (f'{llvm23} {spirv}', True, False, 1, ('Missing Rusticl ICD file:', 'rusticl.icd'))]
+        matrix = [(*case[:6], f'{case[1].split(" ")[0]} {spirv}', True, True, case[6]) for case in cases]
+        matrix += [(0, llvm23, '', 0, True, expected, needed, executable, icd, expected_errs)
+                   for needed, executable, icd, expected, expected_errs in rusticl_cases]
+        for index, (test_status, gallium, other, reader_status, executable, expected,
+                    rusticl, rusticl_executable, icd, expected_errs) in enumerate(matrix):
+            with self.subTest(tests=test_status, gallium=gallium, other=other, reader=reader_status,
+                              executable=executable, rusticl=rusticl,
+                              rusticl_executable=rusticl_executable, icd=icd), \
+                    tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 stage = root / 'mesa-stage'
                 stage.mkdir()
-                (stage / 'driver.so').write_bytes(b'fixture')
-                result = shell('source "$1"\nsrcdir="$2"\nmeson() { printf \'%s\\n\' "$*"; return "$TEST_STATUS"; }\nreadelf() { [[ -z $RUNTIME ]] || echo "NEEDED $RUNTIME"; return "$READER_STATUS"; }\ncheck\n', recipe, root, env=dict(os.environ, TEST_STATUS=str(test_status),
-                          RUNTIME=runtime, READER_STATUS=str(reader_status)))
+                gallium_file = stage / 'libgallium-26.3.0-devel.so'
+                gallium_file.write_bytes(b'fixture')
+                gallium_file.chmod(0o755 if executable else 0o644)
+                other_file = stage / 'libvulkan_aurora.so'
+                other_file.write_bytes(b'fixture')
+                other_file.chmod(0o755)
+                rusticl_file = root / 'rusticl-stage/usr/lib/libRusticlOpenCL.so.1.0.0'
+                rusticl_file.parent.mkdir(parents=True)
+                rusticl_file.write_bytes(b'fixture')
+                rusticl_file.chmod(0o755 if rusticl_executable else 0o644)
+                if icd:
+                    icd_file = root / 'rusticl-stage/etc/OpenCL/vendors/rusticl.icd'
+                    icd_file.parent.mkdir(parents=True)
+                    icd_file.write_text('libRusticlOpenCL.so.1\n')
+                result = shell('source "$1"\nsrcdir="$2"\n'
+                               'meson() { printf \'%s\\n\' "$*"; (( TEST_STATUS )) && echo "mock meson test failed" >&2; return "$TEST_STATUS"; }\n'
+                               'readelf() { local needed=$OTHER; [[ ${2##*/} == libgallium-* ]] && needed=$GALLIUM; '
+                               '[[ ${2##*/} == libRusticlOpenCL.* ]] && needed=$RUSTICL; '
+                               'for lib in $needed; do echo " 0x1 (NEEDED) Shared library: [$lib]"; done; '
+                               '(( READER_STATUS )) && echo "mock readelf failed: $2" >&2; return "$READER_STATUS"; }\ncheck\n',
+                               recipe, root, env=dict(os.environ, TEST_STATUS=str(test_status),
+                               GALLIUM=gallium, OTHER=other, RUSTICL=rusticl,
+                               READER_STATUS=str(reader_status)))
                 self.assertEqual(result.returncode, expected, result.stderr)
+                if expected == 0:
+                    self.assertEqual(result.stderr, '')
+                else:
+                    self.assertTrue(expected_errs)
+                    expected_lines = max(fragment.count('\n') + 1 for fragment in expected_errs)
+                    self.assertEqual(len(result.stderr.splitlines()), expected_lines, result.stderr)
+                    for fragment in expected_errs:
+                        self.assertIn(fragment, result.stderr)
+                if index < len(cases):
+                    # A libgallium case must fail on libgallium, not on the later Rusticl guard.
+                    self.assertNotIn('libRusticlOpenCL', result.stderr)
+                    self.assertNotIn('Missing Rusticl ICD file', result.stderr)
                 self.assertIn('test -C build --print-errorlogs', result.stdout)
+
+
+
+class M1n1RecipeTests(unittest.TestCase):
+    def test_stage_roles_artwork_and_installer_compatibility(self):
+        recipe = ROOT / 'pkgbuilds/m1n1-aurora/PKGBUILD'
+        record = json.loads(recipe.with_name('build-qualification.json').read_text())
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / 'm1n1'
+            (source / 'data').mkdir(parents=True)
+            (source / '3rdparty_licenses').mkdir()
+            (source / 'LICENSE').write_text('fixture notice')
+            (source / '3rdparty_licenses/fixture').write_text('fixture notice')
+            for size in (48, 128, 256):
+                (root / f'bootlogo_{size}.bin').write_bytes(recipe.with_name(f'bootlogo_{size}.bin').read_bytes())
+            for name in ('build-qualification.json', 'validate-qualification.py'):
+                (root / name).write_bytes(recipe.with_name(name).read_bytes())
+            result = shell(r'''set -euo pipefail
+source "$1"
+srcdir="$2"
+pkgdir="$2/package"
+git() { [[ "$*" == "-C $srcdir/m1n1 rev-parse HEAD" ]] || return 91; printf '%s\n' "$TEST_PIN"; }
+rustup() { [[ "$*" == 'toolchain install 1.89.0 --profile minimal --target aarch64-unknown-none-softfloat' ]] || return 92; }
+make() {
+  [[ "$PWD" == "$srcdir/m1n1" ]] || return 93
+  if [[ "$*" == clean ]]; then rm -rf build; return; fi
+  [[ " $* " == *' RELEASE=1 '* && " $* " == *' CHAINLOADING=1 '* && " $* " == *' USE_CLANG=1 '* && " $* " == *' EXTRA_CFLAGS=-Os '* ]] || return 94
+  [[ "$RUSTUP_TOOLCHAIN" == '1.89.0' ]] || return 95
+  for size in 48 128 256; do cmp "$srcdir/bootlogo_$size.bin" "data/bootlogo_$size.bin"; done
+  mkdir build
+  local role=stage1
+  [[ " $* " != *' ESP_STAGE2=1 '* ]] || role=stage2
+  printf '%s-raw' "$role" > build/m1n1.bin
+  printf '%s-macho' "$role" > build/m1n1.macho
+}
+prepare
+build
+package
+''', recipe, root, env=dict(os.environ, TEST_PIN=record['source_commit']))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            package = root / 'package'
+            expected = {
+                'usr/lib/asahi-boot/m1n1.bin': 'stage2-raw',
+                'usr/share/m1n1-aurora/stage1/m1n1-raw.bin': 'stage1-raw',
+                'usr/share/m1n1-aurora/stage1/m1n1.macho': 'stage1-macho',
+                'usr/share/aura/stage1/aura-raw.bin': 'stage1-raw',
+                'usr/share/aura/stage1/aura.macho': 'stage1-macho',
+            }
+            for name, value in expected.items():
+                self.assertEqual((package / name).read_text(), value)
+                self.assertFalse((package / name).is_symlink())
+            self.assertEqual((package / 'usr/lib/m1n1-neo/m1n1.bin').resolve(), package / 'usr/lib/asahi-boot/m1n1.bin')
+            self.assertFalse((package / 'boot').exists())
+            self.assertFalse((package / 'usr/share/libalpm/hooks').exists())
+            self.assertIs(json.loads((package / 'usr/share/doc/m1n1-aurora/build-qualification.json').read_text())['hardware_tested'], False)
+
+    def test_prepare_refuses_a_different_source_pin(self):
+        recipe = ROOT / 'pkgbuilds/m1n1-aurora/PKGBUILD'
+        pin = json.loads(recipe.with_name('build-qualification.json').read_text())['source_commit']
+        for actual in (pin, '0' * 40):
+            with self.subTest(pin_matches=actual == pin), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                data = root / 'm1n1/data'
+                data.mkdir(parents=True)
+                for size in (48, 128, 256):
+                    (root / f'bootlogo_{size}.bin').write_bytes(b'new-logo')
+                    (data / f'bootlogo_{size}.bin').write_bytes(b'original-logo')
+                result = shell(r'''set -e
+source "$1"
+srcdir="$2"
+git() { printf '%s\n' "$ACTUAL_PIN"; }
+rustup() { printf 'toolchain touched' > "$srcdir/toolchain"; }
+prepare
+''', recipe, root, env=dict(os.environ, ACTUAL_PIN=actual))
+                if actual == pin:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertTrue((root / 'toolchain').is_file())
+                else:
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertFalse((root / 'toolchain').exists())
+                for size in (48, 128, 256):
+                    self.assertEqual((data / f'bootlogo_{size}.bin').read_bytes(),
+                                     b'new-logo' if actual == pin else b'original-logo')
+
+    def test_canonical_candidate_cannot_claim_hardware_qualification(self):
+        path = ROOT / 'pkgbuilds/m1n1-aurora/validate-qualification.py'
+        spec = importlib.util.spec_from_file_location('m1n1_qualification', path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        record = json.loads(path.with_name('build-qualification.json').read_text())
+        module.validate(record, record['source_commit'], require_hardware=False)
+        with self.assertRaisesRegex(ValueError, 'not hardware-qualified'):
+            module.validate(record, record['source_commit'])
+
+
+    def test_promotion_requires_each_legacy_boot_pair(self):
+        path = ROOT / 'pkgbuilds/m1n1-aurora/validate-qualification.py'
+        spec = importlib.util.spec_from_file_location('m1n1_promotion_qualification', path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        record = json.loads(path.with_name('build-qualification.json').read_text())
+        gates = ['native_build', 'matched_stage1_stage2_boot', 'repair', 'upgrade',
+                 'legacy_stage1_omacom_stage2_m1_cold_boot',
+                 'legacy_stage1_omacom_stage2_m2_cold_boot',
+                 'aura_stage1_omacom_stage2_m1_cold_boot',
+                 'aura_stage1_omacom_stage2_m2_cold_boot',
+                 'aura_stage1_omacom_stage2_m3_cold_boot',
+                 'aura_stage1_omacom_stage2_neo_cold_boot']
+        record['hardware_tested'] = True
+        record['evidence'] = {gate: {'passed': True, 'report': 'synthetic test fixture only'}
+                              for gate in gates}
+        module.validate(record, record['source_commit'])
+        for gate in gates:
+            with self.subTest(missing=gate):
+                partial = dict(record, evidence={k: v for k, v in record['evidence'].items() if k != gate})
+                with self.assertRaisesRegex(ValueError, gate):
+                    module.validate(partial, record['source_commit'])
+
 
 
 class QualificationTests(unittest.TestCase):

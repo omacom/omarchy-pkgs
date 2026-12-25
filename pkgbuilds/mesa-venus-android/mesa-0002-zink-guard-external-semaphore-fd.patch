@@ -1,0 +1,104 @@
+--- a/src/gallium/drivers/zink/zink_batch.c	2026-11-18 15:56:09.000000000 +0000
++++ b/src/gallium/drivers/zink/zink_batch.c	2026-12-05 18:19:52.494743680 +0000
+@@ -833,7 +833,7 @@
+       /* Add the batch's fence as a write fence if the batch wrote the image,
+        * otherwise as a read fence, which only later writers wait for.
+        */
+-      if (res->obj->exportable_dmabuf) {
++      if (screen->info.have_KHR_external_semaphore_fd && res->obj->exportable_dmabuf) {
+          bool write = entry->data != NULL;
+          for (; res; res = zink_resource(res->base.b.next))
+             zink_screen_import_dmabuf_semaphore(screen, res, sem[i++], write);
+@@ -925,15 +925,17 @@
+     * for the write fences if the batch just read the image, but for all of
+     * them if the batch wrote it.
+     */
+-   hash_table_foreach(&bs->dmabuf_exports, entry) {
+-      struct zink_resource *res = (void*)entry->key;
+-      if (!res->obj->exportable_dmabuf)
+-         continue;
+-      bool write = entry->data != NULL;
+-      for (struct zink_resource *r = res; r; r = zink_resource(r->base.b.next)) {
+-         VkSemaphore sem = zink_screen_export_dmabuf_semaphore(screen, r, write);
+-         if (sem)
+-            util_dynarray_append(&bs->fd_wait_semaphores, sem);
++   if (screen->info.have_KHR_external_semaphore_fd) {
++      hash_table_foreach(&bs->dmabuf_exports, entry) {
++         struct zink_resource *res = (void*)entry->key;
++         if (!res->obj->exportable_dmabuf)
++            continue;
++         bool write = entry->data != NULL;
++         for (struct zink_resource *r = res; r; r = zink_resource(r->base.b.next)) {
++            VkSemaphore sem = zink_screen_export_dmabuf_semaphore(screen, r, write);
++            if (sem)
++               util_dynarray_append(&bs->fd_wait_semaphores, sem);
++         }
+       }
+    }
+ 
+@@ -982,15 +984,18 @@
+             _mesa_set_add(ctx->need_barriers[i], res);
+       }
+ 
+-      for (; res; res = zink_resource(res->base.b.next)) {
+-         VkSemaphore sem = zink_create_exportable_semaphore(screen);
+-         if (sem) {
+-            util_dynarray_append(&ctx->bs->signal_semaphores, sem);
++      if (screen->info.have_KHR_external_semaphore_fd) {
++         for (; res; res = zink_resource(res->base.b.next)) {
++            VkSemaphore sem = zink_create_exportable_semaphore(screen);
++            if (sem) {
++               util_dynarray_append(&ctx->bs->signal_semaphores, sem);
++            }
+          }
+       }
+       bs->has_work = true;
+    }
+ 
++   bool wait_dmabuf = !screen->info.have_KHR_external_semaphore_fd && bs->dmabuf_exports.entries;
+    util_dynarray_foreach(&bs->fences, struct zink_tc_fence*, mfence)
+       (*mfence)->deferred_ctx = NULL;
+ 
+@@ -1003,6 +1008,12 @@
+       submit_queue(bs, NULL, 0);
+       simple_mtx_unlock(&screen->submit_lock);
+    }
++   if (wait_dmabuf) {
++      if (screen->threaded_submit)
++         util_queue_fence_wait(&bs->flush_completed);
++      if (!bs->is_device_lost && bs->fence.batch_id)
++         zink_screen_timeline_wait(screen, bs->fence.batch_id, OS_TIMEOUT_INFINITE);
++   }
+ 
+    ctx->last_transfer_sync = 0;
+    ctx->rp_counter = 0;
+--- a/src/gallium/drivers/zink/zink_screen.c	2026-11-18 15:56:09.000000000 +0000
++++ b/src/gallium/drivers/zink/zink_screen.c	2026-12-05 18:19:52.495094944 +0000
+@@ -2502,6 +2502,9 @@
+ VkSemaphore
+ zink_create_exportable_semaphore(struct zink_screen *screen)
+ {
++   if (!screen->info.have_KHR_external_semaphore_fd)
++      return VK_NULL_HANDLE;
++
+    VkExportSemaphoreCreateInfo eci = {
+       VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO,
+       NULL,
+@@ -2554,6 +2557,8 @@
+ zink_screen_export_dmabuf_semaphore(struct zink_screen *screen, struct zink_resource *res, bool write)
+ {
+    VkSemaphore sem = VK_NULL_HANDLE;
++   if (!screen->info.have_KHR_external_semaphore_fd)
++      return VK_NULL_HANDLE;
+ #if defined(HAVE_LIBDRM) && (DETECT_OS_LINUX || DETECT_OS_BSD)
+    struct dma_buf_export_sync_file export = {
+       .flags = write ? DMA_BUF_SYNC_RW : DMA_BUF_SYNC_READ,
+@@ -2603,6 +2608,8 @@
+ bool
+ zink_screen_import_dmabuf_semaphore(struct zink_screen *screen, struct zink_resource *res, VkSemaphore sem, bool write)
+ {
++   if (!screen->info.have_KHR_external_semaphore_fd || !sem)
++      return false;
+ #if defined(HAVE_LIBDRM) && (DETECT_OS_LINUX || DETECT_OS_BSD)
+    const VkSemaphoreGetFdInfoKHR get_fd_info = {
+       .sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR,

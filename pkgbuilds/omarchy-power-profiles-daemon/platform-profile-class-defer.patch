@@ -1,0 +1,191 @@
+Subject: [PATCH] platform-profile: Defer probe until a class handler appears
+
+On devicetree systems without /sys/firmware/acpi/platform_profile, the
+platform-profile class device (such as surface_platform_profile on
+Snapdragon X laptops) can register after power-profiles-daemon starts.
+Previously, finding neither the ACPI file nor any class handler returned
+PPD_PROBE_RESULT_FAIL, so the driver was never probed again and the
+placeholder driver remained in charge.
+
+When ACPI is absent and zero platform-profile-* class handlers exist,
+return PPD_PROBE_RESULT_DEFER and watch the platform-profile udev
+subsystem for class devices arriving later, emitting probe-request so
+the daemon re-probes drivers once a handler appears. Re-check after
+creating the udev monitor to avoid missing a device registered in the
+race window. Keep returning PPD_PROBE_RESULT_FAIL when two or more class
+handlers exist without an ACPI aggregate.
+---
+ src/ppd-driver-platform-profile.c | 63 ++++++++++++++++++++++++++++---
+ tests/integration_test.py         | 34 +++++++++++++++++++
+ 2 files changed, 88 insertions(+), 9 deletions(-)
+
+diff --git a/src/ppd-driver-platform-profile.c b/src/ppd-driver-platform-profile.c
+--- a/src/ppd-driver-platform-profile.c
++++ b/src/ppd-driver-platform-profile.c
+@@ -31,6 +31,7 @@ struct _PpdDriverPlatformProfile
+   char **profile_choices;
+   char *profile_path;
+   char *choices_path;
++  GUdevClient *udev_client;
+   gboolean has_low_power;
+   GFileMonitor *lapmode_mon;
+   GFileMonitor *acpi_platform_profile_mon;
+@@ -297,7 +298,7 @@ find_dytc (GUdevDevice *dev,
+  * others behind, which the aggregate interface exists to avoid.
+  * https://www.kernel.org/doc/Documentation/ABI/testing/sysfs-class-platform-profile
+  */
+-static gboolean
++static PpdProbeResult
+ find_platform_profile_paths (PpdDriverPlatformProfile *self)
+ {
+   g_autofree char *acpi_path = NULL;
+@@ -310,31 +311,56 @@ find_platform_profile_paths (PpdDriverPlatformProfile *self)
+   if (g_file_test (acpi_path, G_FILE_TEST_EXISTS)) {
+     self->profile_path = g_steal_pointer (&acpi_path);
+     self->choices_path = ppd_utils_get_sysfs_path (ACPI_PLATFORM_PROFILE_CHOICES_PATH);
+-    return TRUE;
++    return PPD_PROBE_RESULT_SUCCESS;
+   }
+ 
+   class_path = ppd_utils_get_sysfs_path (PLATFORM_PROFILE_CLASS_PATH);
+   dir = g_dir_open (class_path, 0, NULL);
+   if (!dir)
+-    return FALSE;
++    return PPD_PROBE_RESULT_DEFER;
+ 
+   while ((name = g_dir_read_name (dir)) != NULL) {
+     if (!g_str_has_prefix (name, "platform-profile-"))
+       continue;
+     if (handler != NULL) {
+       g_debug ("Several platform profile handlers and no ACPI platform_profile, not using them");
+-      return FALSE;
++      return PPD_PROBE_RESULT_FAIL;
+     }
+     handler = g_build_filename (class_path, name, NULL);
+   }
+ 
+   if (handler == NULL)
+-    return FALSE;
++    return PPD_PROBE_RESULT_DEFER;
+ 
+   g_debug ("No ACPI platform_profile, using %s", handler);
+   self->profile_path = g_build_filename (handler, "profile", NULL);
+   self->choices_path = g_build_filename (handler, "choices", NULL);
+-  return TRUE;
++  return PPD_PROBE_RESULT_SUCCESS;
++}
++
++static void
++udev_uevent_cb (GUdevClient *client,
++                const char  *action,
++                GUdevDevice *device,
++                gpointer     user_data)
++{
++  PpdDriverPlatformProfile *self = user_data;
++  const char *name;
++
++  if (self->probe_result != PPD_PROBE_RESULT_DEFER)
++    return;
++
++  if (g_strcmp0 (action, "add") != 0 &&
++      g_strcmp0 (action, "change") != 0 &&
++      g_strcmp0 (action, "bind") != 0)
++    return;
++
++  name = g_udev_device_get_name (device);
++  if (!name || !g_str_has_prefix (name, "platform-profile-"))
++    return;
++
++  g_debug ("Platform profile class device %s (%s), requesting probe", name, action);
++  g_signal_emit_by_name (G_OBJECT (self), "probe-request", 0);
+ }
+ 
+ static PpdProbeResult
+@@ -342,13 +368,31 @@ ppd_driver_platform_profile_probe (PpdDriver  *driver)
+ {
+   PpdDriverPlatformProfile *self = PPD_DRIVER_PLATFORM_PROFILE (driver);
+   g_autoptr(GFile) acpi_platform_profile = NULL;
++  PpdProbeResult result;
+ 
+   g_return_val_if_fail (self->probe_result == PPD_PROBE_RESULT_UNSET, PPD_PROBE_RESULT_FAIL);
+ 
+   /* Profile interface */
+-  if (!find_platform_profile_paths (self)) {
+-    g_debug ("No platform_profile sysfs file");
+-    return PPD_PROBE_RESULT_FAIL;
++  result = find_platform_profile_paths (self);
++  if (result == PPD_PROBE_RESULT_DEFER) {
++    const gchar * const subsystems[] = { "platform-profile", NULL };
++
++    self->udev_client = g_udev_client_new (subsystems);
++    g_signal_connect_object (G_OBJECT (self->udev_client), "uevent",
++                             G_CALLBACK (udev_uevent_cb), self, 0);
++
++    /* Re-check in case a class handler appeared before the udev monitor was up. */
++    result = find_platform_profile_paths (self);
++    if (result != PPD_PROBE_RESULT_DEFER)
++      g_clear_object (&self->udev_client);
++  }
++  if (result != PPD_PROBE_RESULT_SUCCESS) {
++    g_debug ("%s",
++             result == PPD_PROBE_RESULT_DEFER ?
++             "No platform_profile sysfs file yet, waiting for platform-profile uevents" :
++             "No platform_profile sysfs file");
++    self->probe_result = result;
++    return self->probe_result;
+   }
+   if (!save_platform_profile_choices (self))
+     return PPD_PROBE_RESULT_FAIL;
+@@ -404,6 +448,7 @@ ppd_driver_platform_profile_finalize (GObject *object)
+   g_clear_pointer (&driver->profile_choices, g_strfreev);
+   g_clear_pointer (&driver->profile_path, g_free);
+   g_clear_pointer (&driver->choices_path, g_free);
++  g_clear_object (&driver->udev_client);
+   g_clear_object (&driver->device);
+   g_clear_object (&driver->lapmode_mon);
+   g_clear_object (&driver->acpi_platform_profile_mon);
+diff --git a/tests/integration_test.py b/tests/integration_test.py
+--- a/tests/integration_test.py
++++ b/tests/integration_test.py
+@@ -2948,6 +2948,40 @@ class Tests(dbusmock.DBusTestCase):
+         profiles = self.get_dbus_property("Profiles")
+         self.assertEqual(profiles[0]["PlatformDriver"], "placeholder")
+ 
++    def test_platform_profile_class_late_device(self):
++        """A platform-profile class handler added after startup is picked up"""
++        self.start_daemon()
++        profiles = self.get_dbus_property("Profiles")
++        self.assertEqual(len(profiles), 2)
++        self.assertEqual(profiles[0]["PlatformDriver"], "placeholder")
++
++        self.testbed.add_device(
++            "platform-profile",
++            "platform-profile-0",
++            None,
++            [
++                "choices",
++                "low-power balanced performance\n",
++                "profile",
++                "balanced\n",
++            ],
++            [],
++        )
++
++        self.assert_eventually(
++            lambda: self.get_dbus_property("Profiles")[0].get("PlatformDriver")
++            == "platform_profile"
++        )
++        profiles = self.get_dbus_property("Profiles")
++        self.assertEqual(len(profiles), 3)
++        self.assertEqual(self.get_dbus_property("ActiveProfile"), "balanced")
++
++        handler = "sys/class/platform-profile/platform-profile-0"
++        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
++        self.assertEqual(self.read_sysfs_file(handler + "/profile"), b"low-power")
++        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("performance"))
++        self.assertEqual(self.read_sysfs_file(handler + "/profile"), b"performance")
++
+     def test_platform_profile_emulated_power_saver(self):
+         """Emulated power-saver survives the readback of its own balanced write"""
+         self.create_platform_profile()
+

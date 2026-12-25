@@ -1,0 +1,94 @@
+#!/bin/bash
+
+# Board-specific systemd sleep hook for the ASUS Zenbook A16 (UX3607OA, Glymur).
+#
+# Generic Glymur USB wakeup and Bluetooth UART handling live in
+# qualcomm-glymur-sleep (qualcomm-glymur-power). This hook handles only the A16's
+# WSA SoundWire controllers (6c80000/6ca0000.soundwire): 60-asus-zenbook-a16-
+# soundwire.rules keeps them power/control=on while awake to prevent WSA884x
+# clock-stop unattach. On kernels without qcom-soundwire system-suspend PM ops,
+# staying "on" holds LPASS mclk/wsa2-mclk active and blocks CXSD, AOSD and DDR
+# collapse. Record controllers currently "on", switch them to "auto" before
+# s2idle, wait for runtime suspend, and restore only those recorded controllers
+# to "on" on resume.
+
+set -euo pipefail
+
+sysfs=${ZA16_SLEEP_SYSFS:-/sys}
+run_dir=${ZA16_SLEEP_RUN_DIR:-/run}
+sdw_poll_s=${ZA16_SLEEP_SDW_POLL_S:-0.1}
+sdw_max_polls=${ZA16_SLEEP_SDW_MAX_POLLS:-40}
+
+board_name=""
+if [[ -r $sysfs/class/dmi/id/board_name ]]; then
+  read -r board_name <"$sysfs/class/dmi/id/board_name" || true
+fi
+[[ $board_name == "UX3607OA" ]] || exit 0
+
+case "${2:-}" in
+  suspend|hybrid-sleep|suspend-then-hibernate) ;;
+  *) exit 0 ;;
+esac
+
+state_sdw="$run_dir/zenbook-a16-sleep-sdw"
+sdw_devs=(6c80000.soundwire 6ca0000.soundwire)
+
+append_unique() {
+  local file=$1 value=$2
+  [[ -f $file ]] && grep -qxF "$value" "$file" && return 0
+  printf '%s\n' "$value" >>"$file"
+}
+
+write_sysfs() {
+  local path=$1 value=$2
+  [[ -w $path ]] && printf '%s\n' "$value" >"$path" 2>/dev/null
+}
+
+soundwire_suspended() {
+  local dev status_file status
+  for dev in "${sdw_devs[@]}"; do
+    status_file="$sysfs/bus/platform/devices/$dev/power/runtime_status"
+    [[ -r $status_file ]] || continue
+    read -r status <"$status_file" || continue
+    [[ $status == "suspended" ]] || return 1
+  done
+  return 0
+}
+
+pre_suspend() {
+  local dev control_file current poll
+  mkdir -p "$run_dir"
+
+  for dev in "${sdw_devs[@]}"; do
+    control_file="$sysfs/bus/platform/devices/$dev/power/control"
+    [[ -r $control_file && -w $control_file ]] || continue
+    read -r current <"$control_file" || continue
+    if [[ $current == "on" ]] && write_sysfs "$control_file" auto; then
+      append_unique "$state_sdw" "$dev"
+    fi
+  done
+
+  for (( poll = 0; poll <= sdw_max_polls; poll++ )); do
+    soundwire_suspended && return 0
+    (( poll < sdw_max_polls )) && sleep "$sdw_poll_s"
+  done
+
+  echo "zenbook-a16-sleep: SoundWire stayed active after ${sdw_max_polls} polls (audio stream open?); CXSD/AOSD/DDR may not collapse" >&2
+}
+
+post_resume() {
+  local dev
+
+  if [[ -r $state_sdw ]]; then
+    while IFS= read -r dev; do
+      [[ -n $dev ]] || continue
+      write_sysfs "$sysfs/bus/platform/devices/$dev/power/control" on || true
+    done <"$state_sdw"
+    rm -f "$state_sdw"
+  fi
+}
+
+case "${1:-}" in
+  pre) pre_suspend ;;
+  post) post_resume ;;
+esac
