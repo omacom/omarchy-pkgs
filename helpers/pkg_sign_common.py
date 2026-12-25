@@ -591,7 +591,11 @@ def _run_matches_merged_pr(
             in_repo_bot = allow_bot_branch_reuse and _is_in_repo_bot_branch(
                 repo, str(head_repo.get("full_name") or ""), head_branch
             )
-            if not (in_repo_bot and pr_head.get("ref") == head_branch):
+            run_created = str(run.get("created_at") or "")
+            pr_created = str(pr.get("created_at") or "")
+            pr_merged = str(pr.get("merged_at") or "")
+            within_pr_window = bool(run_created and pr_created and pr_merged and pr_created <= run_created <= pr_merged)
+            if not (in_repo_bot and pr_head.get("ref") == head_branch and within_pr_window):
                 continue
         if gh_is_ancestor(repo, token, pr["merge_commit_sha"], sha, github_api=github_api, ua=ua):
             return True

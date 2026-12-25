@@ -310,7 +310,19 @@ class FindPackageArtifactTest(unittest.TestCase):
             "conclusion": "success",
             "path": ".github/workflows/build-pr.yml",
             "event": "pull_request",
+            "created_at": "2026-12-24T07:00:00Z",
             "head_sha": old_bot_sha,
+            "head_branch": "auto/sync-hourly",
+            "head_repository": {"id": 1, "owner": {"login": "omacom"}, "full_name": "omacom/omarchy-pkgs"},
+        }
+        self.gh.runs[402] = {
+            "id": 402,
+            "status": "completed",
+            "conclusion": "success",
+            "path": ".github/workflows/build-pr.yml",
+            "event": "pull_request",
+            "created_at": "2026-12-24T09:00:00Z",
+            "head_sha": "b" * 40,
             "head_branch": "auto/sync-hourly",
             "head_repository": {"id": 1, "owner": {"login": "omacom"}, "full_name": "omacom/omarchy-pkgs"},
         }
@@ -327,6 +339,7 @@ class FindPackageArtifactTest(unittest.TestCase):
         self.gh.pulls["omacom:auto/sync-hourly"] = [
             {
                 "base": {"ref": "master"},
+                "created_at": "2026-12-24T06:00:00Z",
                 "merged_at": "2026-12-24T08:00:00Z",
                 "merge_commit_sha": bot_merge_sha,
                 "head": {"sha": new_bot_sha, "ref": "auto/sync-hourly", "repo": {"id": 1}},
@@ -380,7 +393,7 @@ class FindPackageArtifactTest(unittest.TestCase):
         self.assertEqual(res_fork.returncode, 0, res_fork.stderr)
         self.assertEqual(res_fork.stdout.strip(), "")
 
-        # Publish accepts merged in-repo bot PR artifact 4000 across force-push
+        # Publish rejects a newer open-PR run (402, created after merged_at) and selects 400
         self.gh.artifacts = [
             {
                 "id": 4000,
@@ -390,7 +403,16 @@ class FindPackageArtifactTest(unittest.TestCase):
                 "expires_at": "2026-12-31T07:00:00Z",
                 "archive_download_url": f"{self.api}/dl/4000",
                 "workflow_run": {"id": 400},
-            }
+            },
+            {
+                "id": 4002,
+                "name": self.label,
+                "expired": False,
+                "created_at": "2026-12-24T09:00:00Z",
+                "expires_at": "2026-12-31T09:00:00Z",
+                "archive_download_url": f"{self.api}/dl/4002",
+                "workflow_run": {"id": 402},
+            },
         ]
         res_pub = self.run_cli(
             "--mode", "publish", "--label", self.label,
