@@ -4,11 +4,6 @@
 # ==============================================================================
 
 # ------------------------------------------------------------------------------
-# Stage 0: Pinned Arch Linux bootstrap keyring (arch=any data files only)
-# ------------------------------------------------------------------------------
-FROM --platform=linux/amd64 ghcr.io/archlinux/archlinux:base@sha256:29e904a2b9491102cd46bc28b3b3093d2f41eb1a92b07722e11e0cc5ac8b6c73 AS arch-keyring
-
-# ------------------------------------------------------------------------------
 # Stage 1: Bootstrap - Create base Arch/ALARM system from scratch
 # ------------------------------------------------------------------------------
 FROM docker.io/alpine:3.21 AS bootstrapper
@@ -62,7 +57,6 @@ RUN if [ "${TARGETARCH}" = "amd64" ]; then \
     fi
 
 # Bootstrap keyrings (required before pacstrap can verify packages)
-COPY --from=arch-keyring /usr/share/pacman/keyrings/ /usr/share/pacman/keyrings-arch/
 RUN mkdir -p /usr/share/pacman/keyrings && \
     if [ "${TARGETARCH}" = "arm64" ]; then \
         KEYRING_URL="https://raw.githubusercontent.com/archlinuxarm/PKGBUILDs/29432c01130efc4ad297dfe8f487d5b79cbaf8e9/core/archlinuxarm-keyring/" && \
@@ -73,12 +67,18 @@ RUN mkdir -p /usr/share/pacman/keyrings && \
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  /usr/share/pacman/keyrings/archlinuxarm-revoked" \
             "f2a7250f2a2b77542f82f4219b2bae7895f27b3dcfdf350b497e2be306af776d  /usr/share/pacman/keyrings/archlinuxarm-trusted" \
             "6ce771e853f04a38a5b533cb33e61f877b9b06b58b6db051eb8a15d737a2332f  /usr/share/pacman/keyrings/archlinuxarm.gpg" \
-            | sha256sum -c - && \
-        true; \
+            | sha256sum -c -; \
     else \
-        cp /usr/share/pacman/keyrings-arch/* /usr/share/pacman/keyrings/; \
+        curl -fsSL "https://archive.archlinux.org/packages/a/archlinux-keyring/archlinux-keyring-20261204-1-any.pkg.tar.zst" \
+            -o /tmp/archlinux-keyring.pkg.tar.zst && \
+        printf "%s\n" \
+            "adddf1ca7b3f89731c9821b6dad9f69c438a407bc977ff43c16f7d0cfc1d3303  /tmp/archlinux-keyring.pkg.tar.zst" \
+            | sha256sum -c - && \
+        mkdir /tmp/archlinux-keyring && \
+        bsdtar -C /tmp/archlinux-keyring -xf /tmp/archlinux-keyring.pkg.tar.zst usr/share/pacman/keyrings && \
+        mv /tmp/archlinux-keyring/usr/share/pacman/keyrings/* /usr/share/pacman/keyrings/ && \
+        rm -rf /tmp/archlinux-keyring /tmp/archlinux-keyring.pkg.tar.zst; \
     fi && \
-    rm -rf /usr/share/pacman/keyrings-arch && \
     pacman-key --init && \
     pacman-key --populate
 

@@ -311,12 +311,12 @@ test('builder Dockerfile pins bootstrap keyrings and full key fingerprints', () 
   const dockerfile = readFileSync(join(root, 'build/Dockerfile'), 'utf8');
   assert.match(
     dockerfile,
-    /FROM\s+--platform=linux\/amd64\s+ghcr\.io\/archlinux\/archlinux:base@sha256:[a-f0-9]{64}\s+AS\s+arch-keyring/,
+    /archive\.archlinux\.org\/packages\/a\/archlinux-keyring\/archlinux-keyring-[0-9]+-[0-9]+-any\.pkg\.tar\.zst/,
   );
   assert.doesNotMatch(dockerfile, /archlinux\.org\/packages\/core\/any\/archlinux-keyring\/download/);
   assert.doesNotMatch(dockerfile, /archlinuxarm\/PKGBUILDs\/master\//);
   assert.match(dockerfile, /archlinuxarm\/PKGBUILDs\/[a-f0-9]{40}\/core\/archlinuxarm-keyring\//);
-  assert.match(dockerfile, /sha256sum\s+-c\s+-/);
+  assert.ok([...dockerfile.matchAll(/sha256sum\s+-c\s+-/g)].length >= 2, 'expected sha256sum verification for both architectures');
   const lsignMatches = [...dockerfile.matchAll(/pacman-key\s+--lsign-key\s+([^\s;&|]+)/g)];
   assert.ok(lsignMatches.length >= 2, `expected at least 2 --lsign-key calls, got ${lsignMatches.length}`);
   for (const m of lsignMatches) {
