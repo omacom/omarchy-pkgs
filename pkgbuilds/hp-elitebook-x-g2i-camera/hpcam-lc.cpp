@@ -500,6 +500,11 @@ bool findGraph(MediaGraph &g)
 
 enum class Engine { CamHal, SoftIsp };
 
+/* Added to the first-frame deadline of an engine start that has to build the
+ * GStreamer registry first. Measured: 9.5 s for the scan at a load average
+ * near 30 on a 16-thread machine. */
+constexpr uint64_t kColdRegistryExtraMs = 20000;
+
 /* Outside RuntimeDirectory= on purpose: systemd wipes that directory on every
  * service stop, and this flag has to survive Restart=always cycles to mean
  * "for the rest of the boot". /run itself dies with the boot, which is the
@@ -759,6 +764,21 @@ private:
 	std::thread gstThread_;
 	std::atomic<bool> gstEof_{ false };
 	std::atomic<uint64_t> sessionFrames_{ 0 };
+	/* The GStreamer registry (the plugin list gst-launch needs before it
+	 * can start). Building it scans every plugin on the system: 1 to 3 s
+	 * on an idle machine, near 10 s under load. It is kept in the unit's
+	 * CacheDirectory so that it survives a service restart, and it is
+	 * built at daemon start so that the first camera start does not pay
+	 * for it. */
+	std::string cachedir_;
+	pid_t warmPid_ = -1;
+	uint64_t warmSince_ = 0;
+	bool warmWaitLogged_ = false;
+	bool coldRegistry_ = false;
+	std::string registryPath() const;
+	std::vector<std::string> camhalBaseEnv() const;
+	void warmRegistry();
+	bool warmRunning();
 	/* Set before Camera::stop(). Requests that complete during the stop are
 	 * dropped rather than re-queued: libcamera reports FrameSuccess for
 	 * buffers already in flight, and queueRequest() on a camera in the
@@ -1463,6 +1483,112 @@ std::string Daemon::camhalCfgPath()
 	return overlay + "/";
 }
 
+std::string Daemon::registryPath() const
+{
+	const std::string &dir = cachedir_.empty() ? rundir_ : cachedir_;
+	return dir.empty() ? std::string() : dir + "/gst-registry.bin";
+}
+
+/*
+ * The environment that makes gst-launch and gst-inspect load the pinned
+ * runtime rather than anything system-wide. GST_REGISTRY keeps root's plugin
+ * cache out of /root/.cache. The registry is only valid for the plugin path
+ * it was built with, so the warm-up and the engine must share this.
+ */
+std::vector<std::string> Daemon::camhalBaseEnv() const
+{
+	std::vector<std::string> envs;
+	for (char **e = environ; e && *e; e++) {
+		if (!strncmp(*e, "LD_LIBRARY_PATH=", 16) ||
+		    !strncmp(*e, "GST_PLUGIN_PATH=", 16) ||
+		    !strncmp(*e, "CAMERA_CFG_PATH=", 16) ||
+		    !strncmp(*e, "GST_REGISTRY=", 13) ||
+		    !strncmp(*e, "HPCAM_NR_STRENGTH=", 18))
+			continue;
+		envs.push_back(*e);
+	}
+	/* GST_PLUGIN_PATH is additive — the system plugin dirs are still
+	 * scanned — which is how the denoise stage's vapostproc (system
+	 * gst-plugin-va) loads next to the prefix's icamerasrc in one pipeline.
+	 * gst-va opens /dev/dri/renderD* directly (we run as root) and needs no
+	 * LIBVA_* variables, and the prefix ships no GStreamer core libs for
+	 * LD_LIBRARY_PATH to shadow. Both facts verified with gst-inspect-1.0
+	 * under exactly this environment, 2026-08-31. */
+	envs.push_back("LD_LIBRARY_PATH=" + cfg_.camhalPrefix + "/lib");
+	envs.push_back("GST_PLUGIN_PATH=" + cfg_.camhalPrefix + "/lib/gstreamer-1.0");
+	const std::string reg = registryPath();
+	if (!reg.empty())
+		envs.push_back("GST_REGISTRY=" + reg);
+	return envs;
+}
+
+/*
+ * Build or refresh the registry now, in a child, while nobody waits for the
+ * camera. With a current registry this takes well under a second. The scan
+ * loads the icamerasrc plugin, which initialises the HAL library, so the
+ * engine is not started while this child runs (see warmRunning()).
+ */
+void Daemon::warmRegistry()
+{
+	if (registryPath().empty())
+		return;
+	std::vector<std::string> envs = camhalBaseEnv();
+	std::vector<char *> envp;
+	for (auto &s : envs)
+		envp.push_back(s.data());
+	envp.push_back(nullptr);
+	char a0[] = "gst-inspect-1.0", a1[] = "--exists", a2[] = "icamerasrc";
+	char *argv[] = { a0, a1, a2, nullptr };
+
+	pid_t pid = fork();
+	if (pid < 0) {
+		logf("registry warm-up: fork: %s", strerror(errno));
+		return;
+	}
+	if (pid == 0) {
+		/* Single-threaded here: this runs before the main loop and
+		 * before any engine. */
+		prctl(PR_SET_PDEATHSIG, SIGKILL);
+		int nul = open("/dev/null", O_RDWR);
+		if (nul >= 0) {
+			dup2(nul, 0);
+			dup2(nul, 1);	/* the HAL logs its init on stdout */
+		}
+		execve("/usr/bin/gst-inspect-1.0", argv, envp.data());
+		_exit(127);
+	}
+	warmPid_ = pid;
+	warmSince_ = monoMs();
+}
+
+/* True while the warm-up child still runs. Reaps it when it is done. */
+bool Daemon::warmRunning()
+{
+	if (warmPid_ <= 0)
+		return false;
+	const uint64_t ms = monoMs() - warmSince_;
+	int st = 0;
+	pid_t r = waitpid(warmPid_, &st, WNOHANG);
+	if (r == 0) {
+		if (ms < 60000)
+			return true;
+		/* Never let a stuck scan keep the camera off. */
+		logf("registry warm-up still running after %llu s — stopping it",
+		     (unsigned long long)(ms / 1000));
+		kill(warmPid_, SIGKILL);
+		waitpid(warmPid_, &st, 0);
+	} else if (r == warmPid_ && WIFEXITED(st) && WEXITSTATUS(st) == 0) {
+		logf("GStreamer registry ready after %llu ms (%s)",
+		     (unsigned long long)ms, registryPath().c_str());
+	} else {
+		logf("registry warm-up ended without success after %llu ms — "
+		     "the first camera start builds it",
+		     (unsigned long long)ms);
+	}
+	warmPid_ = -1;
+	return false;
+}
+
 bool Daemon::camhalStart()
 {
 	char caps[96];
@@ -1519,32 +1645,16 @@ bool Daemon::camhalStart()
 	 * plugin cache out of /root/.cache. Built before fork so the child does
 	 * nothing but exec. */
 	std::string cfgPath = camhalCfgPath();
-	std::vector<std::string> envs;
-	for (char **e = environ; e && *e; e++) {
-		if (!strncmp(*e, "LD_LIBRARY_PATH=", 16) ||
-		    !strncmp(*e, "GST_PLUGIN_PATH=", 16) ||
-		    !strncmp(*e, "CAMERA_CFG_PATH=", 16) ||
-		    !strncmp(*e, "GST_REGISTRY=", 13) ||
-		    !strncmp(*e, "HPCAM_NR_STRENGTH=", 18))
-			continue;
-		envs.push_back(*e);
-	}
-	/* GST_PLUGIN_PATH is additive — the system plugin dirs are still
-	 * scanned — which is how the denoise stage's vapostproc (system
-	 * gst-plugin-va) loads next to the prefix's icamerasrc in one pipeline.
-	 * gst-va opens /dev/dri/renderD* directly (we run as root) and needs no
-	 * LIBVA_* variables, and the prefix ships no GStreamer core libs for
-	 * LD_LIBRARY_PATH to shadow. Both facts verified with gst-inspect-1.0
-	 * under exactly this environment, 2026-08-31. */
-	envs.push_back("LD_LIBRARY_PATH=" + cfg_.camhalPrefix + "/lib");
-	envs.push_back("GST_PLUGIN_PATH=" + cfg_.camhalPrefix + "/lib/gstreamer-1.0");
+	std::vector<std::string> envs = camhalBaseEnv();
 	envs.push_back("CAMERA_CFG_PATH=" + cfgPath);
 	/* The runtime's HAL carries a local patch that reads this (the config
 	 * knob is validated in loadConfig; re-exported so the value the child
 	 * sees is always the one the daemon logged). */
 	envs.push_back("HPCAM_NR_STRENGTH=" + std::to_string(cfg_.nrStrength));
-	if (!rundir_.empty())
-		envs.push_back("GST_REGISTRY=" + rundir_ + "/gst-registry.bin");
+	/* No registry file yet: gst-launch builds it before the pipeline
+	 * starts, and that time must not count as a missing first frame. */
+	const std::string reg = registryPath();
+	coldRegistry_ = reg.empty() || access(reg.c_str(), F_OK) != 0;
 	std::vector<char *> envp;
 	for (auto &s : envs)
 		envp.push_back(s.data());
@@ -1667,6 +1777,11 @@ int Daemon::run()
 		mkdir(rundir_.c_str(), 0700);
 		chmod(rundir_.c_str(), 0700);
 	}
+	/* The unit's CacheDirectory. systemd gives a colon-separated list when
+	 * there are several; there is one. Without it (a run by hand) the
+	 * registry goes to the runtime directory, as before. */
+	cachedir_ = envStr("CACHE_DIRECTORY", "");
+	cachedir_ = cachedir_.substr(0, cachedir_.find(':'));
 
 	makeBlackFrame();
 	if (!openLoopback())
@@ -1702,6 +1817,8 @@ int Daemon::run()
 	 * hardware punishes. softispStart() initialises it lazily instead. */
 	if (engine_ == Engine::SoftIsp && !cameraInit())
 		return 1;
+	if (engine_ == Engine::CamHal)
+		warmRegistry();
 
 	/* Take the output token immediately: until a frame has been written the
 	 * loopback still advertises OUTPUT and Chrome will not list it. */
@@ -1742,12 +1859,13 @@ int Daemon::run()
 			/* Engine A has one extra failure mode the frame timeout
 			 * would catch 5 s late: the subprocess dying outright.
 			 * And its start deadline is its own, because CamHAL
-			 * legitimately takes ~2 s to the first frame (longer on
-			 * the first run of a boot while gst builds a registry). */
+			 * legitimately takes ~2 s to the first frame. A start
+			 * that also has to build the registry gets more. */
 			const bool exited = camhal && gstEof_.load();
 			uint64_t tmo = (uint64_t)cfg_.frameTimeoutMs;
 			if (camhal && sessionFrames_.load() == 0)
-				tmo = (uint64_t)cfg_.camhalStartMs;
+				tmo = (uint64_t)cfg_.camhalStartMs +
+				      (coldRegistry_ ? kColdRegistryExtraMs : 0);
 			if (camhal && camhalFailures_ > 0 &&
 			    sessionFrames_.load() >= 30) {
 				logf("camhal delivering again — failure count reset");
@@ -1806,10 +1924,16 @@ int Daemon::run()
 
 		consumers_ = countConsumers();
 		bool transitioned = false;
+		const bool warming = warmRunning();
 
 		if (consumers_ > 0) {
 			lastConsumer = now;
-			if (state_ == State::Idle && now >= backoffUntil) {
+			if (warming && state_ == State::Idle && !warmWaitLogged_) {
+				logf("consumer present — waiting for the GStreamer "
+				     "registry before the camera starts");
+				warmWaitLogged_ = true;
+			}
+			if (state_ == State::Idle && now >= backoffUntil && !warming) {
 				sensorStarts_++;
 				if (engineStart()) {
 					state_ = State::Active;
