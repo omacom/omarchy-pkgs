@@ -3,6 +3,15 @@ set -euo pipefail
 
 source "$(dirname "$0")/1password.install"
 APP_DIR=$(mktemp -d)
+BIN_DIR="$APP_DIR/bin"
+mkdir "$BIN_DIR"
+alias_path="$APP_DIR/onepassword-mcp"
+command_path="$BIN_DIR/1password-mcp"
+owned_path=""
+pacman() {
+  [[ $1 == -Qlq && $owned_path != error ]] || return 1
+  printf "%s\n" "$owned_path"
+}
 trap 'rm -rf "$APP_DIR"' EXIT
 POLICY_FILE="$APP_DIR/policy"
 PASSWD_FILE="$APP_DIR/passwd"
@@ -46,6 +55,8 @@ unpack() {
 }
 
 assert_install() {
+  [[ $(readlink "$alias_path") == "$server" ]]
+  [[ $(readlink "$command_path") == "$server" ]]
   [[ ${ownership[$browser]} == onepassword ]]
   [[ ${ownership[$server]} == root:onepassword-mcp ]]
   [[ ${ownership[$pam]} == root:onepassword-mcp ]]
@@ -57,6 +68,17 @@ pre_install
 unpack
 post_install
 assert_install
+# Model the vendor repair on an older installation.
+pre_remove
+[[ ! -L $alias_path && ! -L $command_path ]]
+ln -s "$server" "$alias_path"
+ln -s "$server" "$command_path"
+before=$(stat -c %i "$alias_path" "$command_path")
+post_upgrade
+assert_install
+[[ $(stat -c %i "$alias_path" "$command_path") == "$before" ]]
+echo 'PASS: manual repair survives upgrade without replacing either link'
+
 unset 'groups[onepassword-mcp]'
 for upgrade in first repeat; do
   pre_upgrade
@@ -96,6 +118,26 @@ for hook in post_install post_upgrade; do
   done
   echo "PASS: $hook reports failures and runs independent steps"
 done
+
+unpack
+owned_path=error
+if pre_remove; then exit 1; fi
+[[ -L $command_path && -L $alias_path ]]
+owned_path="$command_path"
+pre_remove
+[[ -L $command_path && ! -L $alias_path ]]
+unlink "$command_path"
+post_upgrade
+[[ ! -L $command_path ]]
+owned_path=""
+echo 'local file' > "$command_path"
+unlink "$alias_path"
+ln -s "$APP_DIR/missing" "$alias_path"
+if post_upgrade; then exit 1; fi
+pre_remove
+[[ $(cat "$command_path") == "local file" ]]
+[[ $(readlink "$alias_path") == "$APP_DIR/missing" ]]
+echo 'PASS: preserve package-owned paths, files and unrelated dangling links'
 
 post_remove
 [[ ${#groups[@]} == 0 ]]
