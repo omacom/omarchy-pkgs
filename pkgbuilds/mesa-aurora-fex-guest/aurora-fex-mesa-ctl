@@ -3,10 +3,11 @@
 # pacman upgrade/removal transactions.
 #
 # Subcommands:
-#   start            Mount the Aurora overlay provider (verifies mount ownership
-#                    and refuses to mount during a live Mesa transaction).
-#   stop             Unmount the Aurora overlay provider only if the resolved
-#                    top mount at the provider path is ours.
+#   start            Mount the read-only EROFS Mesa layer and Aurora overlay
+#                    provider (verifies mount ownership and refuses to mount
+#                    during a live Mesa transaction).
+#   stop             Unmount the Aurora overlay provider and EROFS layer only
+#                    if the resolved top mounts are ours.
 #   pre-upgrade      PreTransaction hook for mesa-aurora-fex-guest upgrades.
 #   pre-remove       PreTransaction hook for mesa-aurora-fex-guest removals.
 #   post-transaction PostTransaction hook clearing the live transaction lock
@@ -14,6 +15,8 @@
 set -uo pipefail
 
 PROVIDER=/usr/share/guestos/aurora-fex-mesa
+IMAGE=/usr/share/guestos/aurora-fex-mesa-layer.erofs
+LAYER_MOUNT=/run/aurora-fex-mesa/layer
 LAYER=/usr/share/guestos/aurora-fex-mesa-layer
 LOWER=/usr/share/guestos/fex-mesa
 ROOTFS=/run/fex-emu/rootfs
@@ -142,7 +145,42 @@ top_mount_row() {
   ' <<<"$rows"
 }
 
-is_our_mount_row() {
+top_mount_source_row() {
+  local rows
+  rows=$(findmnt -n -r -o ID,PARENT,FSTYPE,FSROOT,SOURCE,OPTIONS -M "$1" 2>/dev/null) || return 1
+  [[ -n $rows ]] || return 1
+  awk '
+    NF >= 6 { ids[NR]=$1; parents[$2]=1; lines[NR]=$0 }
+    END {
+      found = 0
+      for (i = 1; i <= NR; i++) {
+        if (!(ids[i] in parents)) {
+          if (found) exit 2
+          out = lines[i]
+          found = 1
+        }
+      }
+      if (!found) exit 1
+      print out
+    }
+  ' <<<"$rows"
+}
+
+is_erofs_mount_row() {
+  local _id _parent fstype fsroot opts
+  read -r _id _parent fstype fsroot opts <<<"$1" || return 1
+  [[ $fstype == overlay && $fsroot == / ]] || return 1
+  case ",$opts," in
+    *",lowerdir=$LAYER_MOUNT:$LOWER,"*) ;;
+    *) return 1 ;;
+  esac
+  case ",$opts," in
+    *",upperdir="*|*",workdir="*|*",lowerdir+="* ) return 1 ;;
+  esac
+  return 0
+}
+
+is_legacy_mount_row() {
   local _id _parent fstype fsroot opts
   read -r _id _parent fstype fsroot opts <<<"$1" || return 1
   [[ $fstype == overlay && $fsroot == / ]] || return 1
@@ -156,10 +194,62 @@ is_our_mount_row() {
   return 0
 }
 
+is_our_mount_row() {
+  is_erofs_mount_row "$1" || is_legacy_mount_row "$1"
+}
+
+is_erofs_mount() {
+  local row
+  row=$(top_mount_row "$1") || return 1
+  is_erofs_mount_row "$row"
+}
+
 is_our_mount() {
   local row
   row=$(top_mount_row "$1") || return 1
   is_our_mount_row "$row"
+}
+
+is_our_layer_mount() {
+  local row _id _parent fstype fsroot source _opts back
+  row=$(top_mount_source_row "$1") || return 1
+  read -r _id _parent fstype fsroot source _opts <<<"$row" || return 1
+  [[ $fstype == erofs && $fsroot == / ]] || return 1
+  if [[ $source == "$IMAGE" ]]; then
+    return 0
+  fi
+  case "$source" in
+    /dev/loop*)
+      back=$(losetup -n -O BACK-FILE "$source" 2>/dev/null || :)
+      [[ $back == "$IMAGE" || $back == "$IMAGE (deleted)" ]]
+      return
+      ;;
+  esac
+  return 1
+}
+
+layer_mount_is_current() {
+  local row _id _parent fstype fsroot source _opts back back_ino img_ino
+  row=$(top_mount_source_row "$LAYER_MOUNT") || return 1
+  read -r _id _parent fstype fsroot source _opts <<<"$row" || return 1
+  [[ $fstype == erofs && $fsroot == / ]] || return 1
+  [[ -f $IMAGE && ! -L $IMAGE ]] || return 1
+  if [[ $source == "$IMAGE" ]]; then
+    return 0
+  fi
+  case "$source" in
+    /dev/loop*)
+      back=$(losetup -n -O BACK-FILE "$source" 2>/dev/null || :)
+      [[ $back == "$IMAGE" ]] || return 1
+      back_ino=$(losetup -n -O BACK-INO "$source" 2>/dev/null || :)
+      img_ino=$(stat -c '%i' "$IMAGE" 2>/dev/null || :)
+      if [[ $back_ino =~ ^[0-9]+$ && $img_ino =~ ^[0-9]+$ ]]; then
+        [[ $back_ino == "$img_ino" ]] || return 1
+      fi
+      return 0
+      ;;
+  esac
+  return 1
 }
 
 # Resolve the backing (major:minor, fsroot) of $LAYER from /proc/self/mountinfo
@@ -378,10 +468,11 @@ inspect_task_mountinfo() {
 }
 
 # Inventory pacman's mount namespace AND every other (mount-namespace, root)
-# view visible under $PROC_ROOT (e.g. Steam pressure-vessel private mount
-# namespaces, bind-mount aliases, and chrooted siblings). Fails closed
-# (returns 0 = "referenced") whenever mount state of any live task cannot be
-# read, while skipping confirmed zombies without overlooking surviving threads.
+# view visible under $PROC_ROOT for references to the mutable legacy directory
+# $LAYER (e.g. Steam pressure-vessel private mount namespaces, bind-mount
+# aliases, and chrooted siblings). Fails closed (returns 0 = "referenced")
+# whenever mount state of any live task cannot be read, while skipping
+# confirmed zombies without overlooking surviving threads.
 any_layer_reference() {
   local output fstype target opts
   if ! output=$(findmnt -n -r -o FSTYPE,TARGET,OPTIONS 2>/dev/null); then
@@ -462,10 +553,62 @@ any_layer_reference() {
   return 1
 }
 
+report_busy_holders() {
+  local target pids pid comm unit
+  command -v fuser >/dev/null 2>&1 || return 0
+  for target in "$ROOTFS" "$PROVIDER"; do
+    mountpoint -q "$target" 2>/dev/null || continue
+    pids=$(fuser -m "$target" 2>/dev/null | tr -s ' ' '\n' | grep -E '^[0-9]+$' | head -n 8 || :)
+    [[ -n $pids ]] || continue
+    echo "aurora-fex-mesa: processes holding $target busy:" >&2
+    for pid in $pids; do
+      comm=$(cat "$PROC_ROOT/$pid/comm" 2>/dev/null || printf '?')
+      unit=$(awk -F/ '/^0::/ { print $NF }' "$PROC_ROOT/$pid/cgroup" 2>/dev/null || :)
+      if [[ -n $unit ]]; then
+        echo "  pid $pid ($comm, $unit)" >&2
+      else
+        echo "  pid $pid ($comm)" >&2
+      fi
+    done
+  done
+}
+
 release_our_binds() {
   while is_our_mount "$ROOTFS"; do
     umount "$ROOTFS" 2>/dev/null || break
   done
+}
+
+release_our_binds_detach_erofs() {
+  while is_our_mount "$ROOTFS"; do
+    if ! umount "$ROOTFS" 2>/dev/null; then
+      if is_erofs_mount "$ROOTFS"; then
+        umount -l "$ROOTFS" 2>/dev/null || break
+      else
+        break
+      fi
+    fi
+  done
+}
+
+detach_our_provider() {
+  mountpoint -q "$PROVIDER" || return 0
+  if ! is_our_mount "$PROVIDER"; then
+    return 2
+  fi
+  if is_erofs_mount "$PROVIDER"; then
+    /usr/bin/umount "$PROVIDER" 2>/dev/null || /usr/bin/umount -l "$PROVIDER" 2>/dev/null || return 1
+  else
+    /usr/bin/umount "$PROVIDER" 2>/dev/null || return 1
+  fi
+}
+
+detach_our_layer() {
+  mountpoint -q "$LAYER_MOUNT" || return 0
+  if ! is_our_layer_mount "$LAYER_MOUNT"; then
+    return 2
+  fi
+  /usr/bin/umount "$LAYER_MOUNT" 2>/dev/null || /usr/bin/umount -l "$LAYER_MOUNT" 2>/dev/null || return 1
 }
 
 is_our_config() {
@@ -552,9 +695,40 @@ cmd_start() {
       echo "aurora-fex-mesa: $PROVIDER has a non-Aurora mount; refusing to cover it" >&2
       exit 1
     fi
-  else
+    if is_erofs_mount "$PROVIDER" && ! layer_mount_is_current; then
+      detach_our_provider || exit 1
+    else
+      rm -f "$STATE_UPGRADE" "$STATE_ACTIVE"
+      return 0
+    fi
+  fi
+
+  if [[ -f $IMAGE && ! -L $IMAGE ]]; then
+    mkdir -p "$LAYER_MOUNT" || exit 1
+    chmod 755 "$(dirname "$LAYER_MOUNT")" "$LAYER_MOUNT" 2>/dev/null || :
+    if mountpoint -q "$LAYER_MOUNT"; then
+      if ! is_our_layer_mount "$LAYER_MOUNT"; then
+        echo "aurora-fex-mesa: $LAYER_MOUNT has a non-Aurora mount; refusing to cover it" >&2
+        exit 1
+      fi
+      if ! layer_mount_is_current; then
+        detach_our_layer || exit 1
+      fi
+    fi
+    if ! mountpoint -q "$LAYER_MOUNT"; then
+      /usr/bin/mount -t erofs -o ro,loop,nosuid,nodev "$IMAGE" "$LAYER_MOUNT" || exit 1
+    fi
+    if ! /usr/bin/mount -t overlay overlay \
+      -o "ro,nosuid,nodev,lowerdir=$LAYER_MOUNT:$LOWER" "$PROVIDER"; then
+      detach_our_layer || :
+      exit 1
+    fi
+  elif [[ -d $LAYER ]]; then
     /usr/bin/mount -t overlay overlay \
       -o "ro,nosuid,nodev,lowerdir=$LAYER:$LOWER" "$PROVIDER" || exit 1
+  else
+    echo "aurora-fex-mesa: missing EROFS layer image $IMAGE" >&2
+    exit 1
   fi
   rm -f "$STATE_UPGRADE" "$STATE_ACTIVE"
 }
@@ -565,14 +739,26 @@ cmd_stop() {
     exit 1
   }
   trap 'lock_release' EXIT
-  if ! mountpoint -q "$PROVIDER"; then
-    exit 0
+  local rc=0
+  if mountpoint -q "$PROVIDER"; then
+    detach_our_provider || rc=$?
+    if (( rc == 2 )); then
+      echo "aurora-fex-mesa: $PROVIDER has a non-Aurora mount; refusing to unmount it" >&2
+      exit 1
+    elif (( rc != 0 )); then
+      exit 1
+    fi
   fi
-  if ! is_our_mount "$PROVIDER"; then
-    echo "aurora-fex-mesa: $PROVIDER has a non-Aurora mount; refusing to unmount it" >&2
-    exit 1
+  rc=0
+  if mountpoint -q "$LAYER_MOUNT"; then
+    detach_our_layer || rc=$?
+    if (( rc == 2 )); then
+      echo "aurora-fex-mesa: $LAYER_MOUNT has a non-Aurora mount; refusing to unmount it" >&2
+      exit 1
+    elif (( rc != 0 )); then
+      exit 1
+    fi
   fi
-  /usr/bin/umount "$PROVIDER"
 }
 
 stop_provider_for_tx() {
@@ -607,9 +793,13 @@ stop_provider_for_tx() {
   }
   lock_release
 
-  # Never let systemctl stop unmount a foreign mount covering $PROVIDER.
+  # Never let systemctl stop unmount a foreign mount covering $PROVIDER or $LAYER_MOUNT.
   if mountpoint -q "$PROVIDER" && ! is_our_mount "$PROVIDER"; then
     echo "aurora-fex-mesa: $PROVIDER has a non-Aurora mount; unmount it before $verb" >&2
+    exit 1
+  fi
+  if mountpoint -q "$LAYER_MOUNT" && ! is_our_layer_mount "$LAYER_MOUNT"; then
+    echo "aurora-fex-mesa: $LAYER_MOUNT has a non-Aurora mount; unmount it before $verb" >&2
     exit 1
   fi
 
@@ -634,7 +824,7 @@ stop_provider_for_tx() {
     was_failed=1
   fi
 
-  # Re-acquire flock for the final unmount and full-namespace inventory so a
+  # Re-acquire flock for the final unmount and legacy-namespace inventory so a
   # concurrent `start` is serialized against both our check and live $TX_LOCK.
   lock_acquire || {
     echo "aurora-fex-mesa: cannot acquire $LOCK_FILE; aborting" >&2
@@ -648,22 +838,35 @@ stop_provider_for_tx() {
   fi
 
   if (( was_active || was_failed )); then
+    local rc=0
     if mountpoint -q "$PROVIDER"; then
-      if is_our_mount "$PROVIDER"; then
-        umount "$PROVIDER" 2>/dev/null || :
-      else
+      detach_our_provider || rc=$?
+      if (( rc == 2 )); then
         echo "aurora-fex-mesa: $PROVIDER has a non-Aurora mount; unmount it before $verb" >&2
         exit 1
       fi
     fi
-    if ! mountpoint -q "$PROVIDER"; then
-      release_our_binds
+    rc=0
+    if mountpoint -q "$LAYER_MOUNT"; then
+      detach_our_layer || rc=$?
+      if (( rc == 2 )); then
+        echo "aurora-fex-mesa: $LAYER_MOUNT has a non-Aurora mount; unmount it before $verb" >&2
+        exit 1
+      fi
     fi
-    if mountpoint -q "$PROVIDER" || any_layer_reference; then
+    if ! mountpoint -q "$PROVIDER"; then
+      if [[ $mode == remove ]]; then
+        release_our_binds_detach_erofs
+      else
+        release_our_binds
+      fi
+    fi
+    if mountpoint -q "$PROVIDER" || mountpoint -q "$LAYER_MOUNT" || any_layer_reference; then
       if [[ $mode == upgrade ]] && (( was_active )); then
         write_active_intent "$was_enabled" || :
       fi
       echo "FEX overlay or layer mount is still busy; close running x86 programs before $verb" >&2
+      report_busy_holders
       exit 1
     fi
     clean_config
@@ -693,10 +896,28 @@ stop_provider_for_tx() {
     exit 1
   fi
 
+  if mountpoint -q "$LAYER_MOUNT"; then
+    if is_our_layer_mount "$LAYER_MOUNT"; then
+      detach_our_layer || {
+        echo "aurora-fex-mesa: $LAYER_MOUNT could not be unmounted before $verb" >&2
+        exit 1
+      }
+    else
+      echo "aurora-fex-mesa: $LAYER_MOUNT has a non-Aurora mount; unmount it before $verb" >&2
+      exit 1
+    fi
+  fi
+
+  if [[ $mode == remove ]]; then
+    release_our_binds_detach_erofs
+    clean_config
+  fi
+
   if any_layer_reference; then
     release_our_binds
     if any_layer_reference; then
       echo "FEX overlay or layer mount is still busy; close running x86 programs before $verb" >&2
+      report_busy_holders
       exit 1
     fi
     clean_config

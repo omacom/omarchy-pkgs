@@ -138,7 +138,12 @@ class FinishedPayloadTests(unittest.TestCase):
                     path = self.layer / f'usr/{libdir}/{name}'
                     saved = path.with_name(path.name + '.saved')
                     path.rename(saved)
-                    self.assertIn(f'usr/{libdir}/' + ('libgallium-*.so' if name.startswith('libgallium') else name), self.errors())
+                    expected_name = (
+                        'libgallium-*.so' if name.startswith('libgallium')
+                        else 'libdisplay-info.so.*' if name.startswith('libdisplay-info')
+                        else name
+                    )
+                    self.assertIn(f'usr/{libdir}/{expected_name}', self.errors())
                     saved.rename(path)
 
     def test_wrong_elf_class_machine_endianness_and_malformed_headers(self):
@@ -234,7 +239,7 @@ class FinishedPayloadTests(unittest.TestCase):
         result, out, err = self.cli('--package-root', self.package)
         self.assertEqual((result, out), (1, ''))
         self.assertIn('graphics_provider.json: missing', err)
-        self.assertIn('usr/lib32/libdisplay-info.so.3: missing', err)
+        self.assertIn('usr/lib32/libdisplay-info.so.', err)
 
     def test_package_layer_cannot_redirect_to_build_tree(self):
         build = self.package / 'srcdir/layer'
@@ -264,6 +269,46 @@ class FinishedPayloadTests(unittest.TestCase):
         before = snapshot()
         self.assertEqual(self.errors(), '')
         self.assertEqual(snapshot(), before)
+
+    def test_libdisplay_info_so4_accepted_and_wrong_arch_rejected(self):
+        for libdir in ('lib', 'lib32'):
+            (self.layer / f'usr/{libdir}/libdisplay-info.so.3').unlink()
+        self.write('usr/lib/libdisplay-info.so.4', elf(2, 62))
+        self.write('usr/lib32/libdisplay-info.so.4', elf(1, 3))
+        self.assertEqual(self.errors(), '')
+        self.write('usr/lib32/libdisplay-info.so.4', elf(2, 62))
+        self.assertIn('usr/lib32/libdisplay-info.so.4', self.errors())
+
+    def test_erofs_package_image_validation_and_guards(self):
+        import subprocess
+        img_pkg = Path(self.tmp.name) / 'erofs-pkg'
+        img_path = img_pkg / validator.LAYER_IMAGE
+        img_path.parent.mkdir(parents=True)
+
+        # Bad magic is rejected even without fsck.erofs.
+        img_path.write_bytes(b'\x00' * 2048)
+        result, _, err = self.cli('--package-root', img_pkg)
+        self.assertEqual(result, 1)
+        self.assertIn('invalid EROFS superblock magic', err)
+
+        # Symlinked image is rejected.
+        img_path.unlink()
+        real_img = Path(self.tmp.name) / 'outside.erofs'
+        real_img.write_bytes(b'\x00' * 2048)
+        img_path.symlink_to(real_img)
+        result, _, err = self.cli('--package-root', img_pkg)
+        self.assertEqual(result, 1)
+        self.assertIn('must not be a symlink', err)
+        img_path.unlink()
+
+        if shutil.which('mkfs.erofs') and shutil.which('fsck.erofs'):
+            subprocess.run(
+                ['mkfs.erofs', '-zlz4hc', '-b', '4096', '-T', '0', '--all-root', str(img_path), str(self.layer)],
+                check=True, capture_output=True,
+            )
+            result, out, err = self.cli('--package-root', img_pkg)
+            self.assertEqual((result, err), (0, ''))
+            self.assertIn('FEX guest payload: OK', out)
 
 
 if __name__ == '__main__':

@@ -20,7 +20,8 @@ if command -v systemd-detect-virt >/dev/null 2>&1 && systemd-detect-virt --chroo
 	exit 0
 fi
 provider=/usr/share/guestos/aurora-fex-mesa
-layer=/usr/share/guestos/aurora-fex-mesa-layer
+layer=/run/aurora-fex-mesa/layer
+legacy_layer=/usr/share/guestos/aurora-fex-mesa-layer
 lower=/usr/share/guestos/fex-mesa
 dir=/run/fex-emu
 rootfs=$dir/rootfs
@@ -98,9 +99,9 @@ top_mount_row() {
 	'
 }
 
-# Check whether the resolved topmost mount at $1 is Aurora's full read-only
-# overlay provider (FSROOT=/ and exact lowerdir, with no upperdir/workdir).
-is_our_mount() {
+# Check whether the resolved topmost mount at $1 is Aurora's EROFS-backed
+# read-only overlay provider (FSROOT=/ and exact EROFS lowerdir).
+is_erofs_mount() {
 	row=$(top_mount_row "$1") || return 1
 	set -- $row
 	[ "$#" -ge 5 ] || return 1
@@ -110,6 +111,27 @@ is_our_mount() {
 	[ "$fstype" = overlay ] && [ "$fsroot" = / ] || return 1
 	case ",$opts," in
 	*",lowerdir=$layer:$lower,"*) ;;
+	*) return 1 ;;
+	esac
+	case ",$opts," in
+	*",upperdir="*|*",workdir="*|*",lowerdir+="* ) return 1 ;;
+	esac
+	return 0
+}
+
+# Check whether the resolved topmost mount at $1 is Aurora's full read-only
+# overlay provider (EROFS-backed or legacy directory-backed, FSROOT=/ and exact
+# lowerdir, with no upperdir/workdir).
+is_our_mount() {
+	row=$(top_mount_row "$1") || return 1
+	set -- $row
+	[ "$#" -ge 5 ] || return 1
+	fstype=$3
+	fsroot=$4
+	opts=$5
+	[ "$fstype" = overlay ] && [ "$fsroot" = / ] || return 1
+	case ",$opts," in
+	*",lowerdir=$layer:$lower,"*|*",lowerdir=$legacy_layer:$lower,"*) ;;
 	*) return 1 ;;
 	esac
 	case ",$opts," in
@@ -193,6 +215,22 @@ release() {
 	done
 }
 
+# Before binding a freshly mounted provider over $rootfs, detach any busy
+# EROFS-backed Aurora bind cleanly (MNT_DETACH) so old x86 processes keep their
+# open immutable EROFS files while new processes see only the single new bind
+# without stacking mounts or pinning old loop devices.
+release_for_rebind() {
+	while is_our_mount "$rootfs"; do
+		if ! umount "$rootfs" 2>/dev/null; then
+			if is_erofs_mount "$rootfs"; then
+				umount -l "$rootfs" 2>/dev/null || break
+			else
+				break
+			fi
+		fi
+	done
+}
+
 if ! usable; then
 	clean_config
 	if mountpoint -q "$rootfs" && ! is_our_mount "$rootfs"; then
@@ -214,7 +252,7 @@ fi
 did_bind=0
 before_top_id=
 if ! mountpoint -q "$rootfs" || [ "$(stat -c %d "$rootfs")" != "$(stat -c %d "$provider")" ]; then
-	release
+	release_for_rebind
 	if mountpoint -q "$rootfs" && ! is_our_mount "$rootfs"; then
 		echo "aurora-fex-rootfs: $rootfs has a non-Aurora mount; leaving it untouched" >&2
 		exit 1

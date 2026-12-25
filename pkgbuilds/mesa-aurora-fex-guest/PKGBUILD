@@ -9,7 +9,7 @@ epoch=1
 # pkgbuilds/mesa-aurora/PKGBUILD so host and guest drivers match the same Mesa
 # source while allowing independent host-only pkgrel rebuilds.
 pkgver=27.0.0_devel.20261220.243657.d3ab9bb2a08
-pkgrel=1
+pkgrel=2
 pkgdesc='Aurora Mesa (x86_64 and i686) as the FEX guest graphics provider'
 arch=('aarch64')
 groups=('omarchy-platform-apple-silicon')
@@ -19,7 +19,7 @@ _commit=d3ab9bb2a0872ecc9e23b4d62e4fbdb0c8df574b
 makedepends=('git' 'meson' 'ninja' 'python-mako' 'python-yaml' 'python-packaging'
              'python-pycparser' 'python-ply' 'bison' 'flex' 'glslang' 'binutils'
              'clang' 'llvm' 'libclc' 'spirv-llvm-translator' 'spirv-tools' 'spirv-headers'
-             'rust' 'rust-bindgen' 'cbindgen'
+             'rust' 'rust-bindgen' 'cbindgen' 'erofs-utils'
              'lib32-glibc' 'lib32-gcc-libs'
              'libdrm' 'expat' 'libglvnd' 'libx11' 'libxcb' 'libxext' 'libxfixes' 'libxrandr'
              'libxshmfence' 'libxxf86vm' 'wayland' 'wayland-protocols' 'vulkan-headers'
@@ -39,19 +39,19 @@ source=("mesa-omacom::git+https://github.com/omacom/mesa.git#commit=$_commit"
         graphics_provider.json
         check-fex-guest-payload.py)
 sha256sums=('SKIP'
-            '5e9725dd3f4d189db98ea5db9ecedc24b3038f06eb68b6258c680e639a496a2b'
-            '7b89db368811b39dbec015bd6dcef723815bc535410caa80aa8ea6e296b34992'
-            'ea2f76eb069745ade7c01a8f31eb03f954cb29c0c0cc3d546d01ac54da8fba0c'
+            '1bc979f2b07f6d964ec93d315bd3c2583537140f5836688e075f3f4e9a37feb7'
+            '06211e66648079b2a081b602b43b435b95b11658a13a697a2fd1b571dc43b542'
+            '31fd6d91ae2d87082def18b4ba515387f042c05b5fc968eba95672721be3f41e'
             '639dedaea0721cf5d4b5c2f8c2dfae74b47c7ef3de22a3aa261d079abe27836a'
-            '0a45513466b0bbefb10febd09c2f879b891d64537da510b48e7643d2ce17c093'
+            'dbe5a4ecb90be1847aed24e4f647853d1da1a331a8959607686f323a84c9baf3'
             'ee9a8cdc6c19a194246c4e8695245ec84a72d85e5c907278a9c82a73cc44c8e7'
-            '5896fb2f5769d1b5691334e5ebfc96df04339c76b5940d15b002d5cd060e7e69')
+            '16d8d0db9c748ed2c5c5ed14dbcf7d34254fd8c860d6e4a982e69a19ab06e75f')
 install=mesa-aurora-fex-guest.install
 # x86 guest libraries for an aarch64 host: never strip with host rules and
 # keep runtime dependency checks scoped to the guest rootfs.
 options=('!strip' '!debug' '!lto')
 
-_layer=usr/share/guestos/aurora-fex-mesa-layer
+_layer_image=usr/share/guestos/aurora-fex-mesa-layer.erofs
 _options=(--prefix=/usr --buildtype=release -Db_ndebug=true --wrap-mode=nodownload
   -Dplatforms=x11,wayland -Dgallium-drivers=aurora,zink,softpipe
   -Dvulkan-drivers=aurora -Dvulkan-layers= -Dglx=dri -Degl=enabled -Dgbm=enabled
@@ -99,9 +99,14 @@ build() {
   DESTDIR="$srcdir/stage" meson install -C b64 --no-rebuild
   DESTDIR="$srcdir/stage" meson install -C b32 --no-rebuild
   rm -rf stage/usr/include stage/usr/lib/pkgconfig stage/usr/lib32/pkgconfig
-  # The March 2026 Arch guest root has no libdisplay-info.so.3, which libvulkan_aurora links.
-  cp -L /usr/lib/libdisplay-info.so.3 stage/usr/lib/
-  cp -L /usr/lib32/libdisplay-info.so.3 stage/usr/lib32/
+  # The March 2026 Arch guest root has no libdisplay-info matching host Mesa;
+  # bundle whichever libdisplay-info SONAME each arch's libvulkan_aurora links.
+  local di64 di32
+  di64=$(LC_ALL=C readelf -d stage/usr/lib/libvulkan_aurora.so | sed -n 's/.*Shared library: \[\(libdisplay-info\.so\.[0-9]\+\)\].*/\1/p')
+  di32=$(LC_ALL=C readelf -d stage/usr/lib32/libvulkan_aurora.so | sed -n 's/.*Shared library: \[\(libdisplay-info\.so\.[0-9]\+\)\].*/\1/p')
+  [[ -n $di64 && -n $di32 ]] || { echo 'Failed to detect libdisplay-info SONAME from libvulkan_aurora.so' >&2; return 1; }
+  cp -L "/usr/lib/$di64" stage/usr/lib/
+  cp -L "/usr/lib32/$di32" stage/usr/lib32/
   install -Dm644 "$srcdir/graphics_provider.json" stage/graphics_provider.json
   printf '%s\n' "$_commit" > stage/.aurora-mesa-commit
 }
@@ -133,10 +138,12 @@ package() {
   # pacman -Syu for Steam users, and reject pre-hardening fex-emu releases
   # whose ExecStopPost helper lacked mount/config ownership checks and flock.
   depends=("mesa-aurora=$epoch:$pkgver" "vulkan-aurora=$epoch:$pkgver" 'util-linux')
-  conflicts=('fex-emu<2611.1.r20261207.f6abfc287b-2')
+  conflicts=('fex-emu<2611.1.r20261207.f6abfc287b-3')
 
-  install -d "$pkgdir/$_layer" "$pkgdir/usr/share/guestos/aurora-fex-mesa"
-  cp -a "$srcdir/stage/." "$pkgdir/$_layer/"
+  install -d "$pkgdir/usr/share/guestos/aurora-fex-mesa"
+  mkfs.erofs -zlz4hc -b 4096 -T 0 --all-root \
+    "$pkgdir/$_layer_image" "$srcdir/stage"
+  chmod 0644 "$pkgdir/$_layer_image"
   python3 "$srcdir/check-fex-guest-payload.py" --package-root "$pkgdir"
   install -Dm644 aurora-fex-mesa.service "$pkgdir/usr/lib/systemd/system/aurora-fex-mesa.service"
   install -Dm644 60-aurora-fex-mesa-upgrade.hook "$pkgdir/usr/share/libalpm/hooks/60-aurora-fex-mesa-upgrade.hook"

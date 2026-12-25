@@ -24,6 +24,10 @@ OUR_OPTS = (
     'ro,nosuid,nodev,relatime,'
     'lowerdir=/usr/share/guestos/aurora-fex-mesa-layer:/usr/share/guestos/fex-mesa,uuid=on'
 )
+EROFS_OUR_OPTS = (
+    'ro,nosuid,nodev,relatime,'
+    'lowerdir=/run/aurora-fex-mesa/layer:/usr/share/guestos/fex-mesa,uuid=on'
+)
 CUSTOM_EXT4_OPTS = 'rw,relatime'
 CUSTOM_LAYER_OVERLAY_OPTS = (
     'ro,relatime,'
@@ -47,8 +51,8 @@ LEGACY_V2_HOOK = (
 )
 
 
-def mnt(mid: int, parent: int, fstype: str = 'overlay', fsroot: str = '/', opts: str = OUR_OPTS):
-    return {'id': mid, 'parent': parent, 'fstype': fstype, 'fsroot': fsroot, 'opts': opts}
+def mnt(mid: int, parent: int, fstype: str = 'overlay', fsroot: str = '/', opts: str = OUR_OPTS, source: str = 'overlay'):
+    return {'id': mid, 'parent': parent, 'fstype': fstype, 'fsroot': fsroot, 'source': source, 'opts': opts}
 
 
 class UpgradeHarness:
@@ -60,7 +64,9 @@ class UpgradeHarness:
         self.bin.mkdir()
         self.state_file = root / 'state.json'
         self.provider = root / 'provider'
+        self.image = root / 'aurora-fex-mesa-layer.erofs'
         self.run_dir = root / 'run'
+        self.layer_mount = self.run_dir / 'aurora-fex-mesa' / 'layer'
         self.fex_dir = self.run_dir / 'fex-emu'
         self.rootfs = self.fex_dir / 'rootfs'
         self.config = self.fex_dir / 'Config.json'
@@ -73,6 +79,7 @@ class UpgradeHarness:
         self.state_active = self.run_dir / 'aurora-fex-mesa.upgrade-active'
         self.proc_root = root / 'proc'
         self.provider.mkdir(parents=True)
+        self.image.write_bytes(b'erofs-fixture')
         self.fex_dir.mkdir(parents=True)
         self.systemd_dir.mkdir(parents=True)
         self.unit_file.parent.mkdir(parents=True)
@@ -95,6 +102,8 @@ class UpgradeHarness:
             'start_rc': 0,
             'fail_findmnt': False,
             'next_id': 500,
+            'next_loop': 10,
+            'loop_back': {},
             'mounts': {},
             'busy_targets': [],
             'calls': [],
@@ -152,11 +161,16 @@ if s.get('fail_findmnt'):
     sys.exit(1)
 if '-M' in sys.argv:
     target = sys.argv[sys.argv.index('-M') + 1]
+    cols = sys.argv[sys.argv.index('-o') + 1] if '-o' in sys.argv else ''
     rows = s['mounts'].get(target, [])
     if not rows:
         sys.exit(1)
     for m in rows:
-        print(f"{{m['id']}} {{m['parent']}} {{m['fstype']}} {{m['fsroot']}} {{m['opts']}}")
+        src = m.get('source', m['fstype'])
+        if 'SOURCE' in cols:
+            print(f"{{m['id']}} {{m['parent']}} {{m['fstype']}} {{m['fsroot']}} {{src}} {{m['opts']}}")
+        else:
+            print(f"{{m['id']}} {{m['parent']}} {{m['fstype']}} {{m['fsroot']}} {{m['opts']}}")
     sys.exit(0)
 print('ext4 / rw,relatime')
 for target, rows in s['mounts'].items():
@@ -164,8 +178,31 @@ for target, rows in s['mounts'].items():
         print(f"{{m['fstype']}} {{target.replace(' ', '\\\\x20')}} {{m['opts']}}")
 sys.exit(0)
 """)
+        self._write_stub('losetup', f"""#!/usr/bin/env python3
+import json, os, sys
+s = json.loads(open({str(self.state_file)!r}).read())
+col = sys.argv[sys.argv.index('-O') + 1] if '-O' in sys.argv else 'BACK-FILE'
+dev = sys.argv[-1]
+info = s.get('loop_back', {{}}).get(dev)
+if not info:
+    sys.exit(1)
+if isinstance(info, str):
+    back_file, back_ino = info, None
+else:
+    back_file, back_ino = info.get('file', ''), info.get('ino')
+if col == 'BACK-INO':
+    if back_ino is None:
+        if back_file and os.path.exists(back_file):
+            back_ino = os.stat(back_file).st_ino
+        else:
+            sys.exit(1)
+    print(back_ino)
+else:
+    print(back_file)
+sys.exit(0)
+""")
         self._write_stub('mount', f"""#!/usr/bin/env python3
-import json, sys
+import json, os, sys
 path = {str(self.state_file)!r}
 s = json.loads(open(path).read())
 args = sys.argv[1:]
@@ -173,6 +210,14 @@ s['calls'].append(['mount'] + args)
 target = args[-1]
 opts = args[args.index('-o') + 1] if '-o' in args else 'ro'
 fstype = args[args.index('-t') + 1] if '-t' in args else 'overlay'
+source = 'overlay'
+if fstype == 'erofs':
+    img = args[-2]
+    lnum = s.get('next_loop', 10)
+    s['next_loop'] = lnum + 1
+    source = f'/dev/loop{{lnum}}'
+    ino = os.stat(img).st_ino if os.path.exists(img) else 0
+    s.setdefault('loop_back', {{}})[source] = {{'file': img, 'ino': ino}}
 rows = s['mounts'].setdefault(target, [])
 parents = {{m['parent'] for m in rows}}
 top = next((m for m in rows if m['id'] not in parents), None)
@@ -183,6 +228,7 @@ rows.append({{
     'parent': top['id'] if top else 10,
     'fstype': fstype,
     'fsroot': '/',
+    'source': source,
     'opts': opts,
 }})
 open(path, 'w').write(json.dumps(s))
@@ -192,10 +238,11 @@ sys.exit(0)
 import json, sys
 path = {str(self.state_file)!r}
 s = json.loads(open(path).read())
+lazy = '-l' in sys.argv[1:]
 target = sys.argv[-1]
-s['calls'].append(['umount', target])
+s['calls'].append(['umount'] + sys.argv[1:])
 rows = s['mounts'].get(target, [])
-if not rows or target in s.get('busy_targets', []):
+if not rows or (not lazy and target in s.get('busy_targets', [])):
     open(path, 'w').write(json.dumps(s))
     sys.exit(1)
 parents = {{m['parent'] for m in rows}}
@@ -225,7 +272,16 @@ rc = 0
 def top_of(rows):
     parents = {{m['parent'] for m in rows}}
     return next((m for m in rows if m['id'] not in parents), None)
+def is_erofs(m):
+    if not m or m['fstype'] != 'overlay' or m['fsroot'] != '/':
+        return False
+    o = ',' + m['opts'] + ','
+    if f',lowerdir={str(self.layer_mount)}:/usr/share/guestos/fex-mesa,' not in o and ',lowerdir=/run/aurora-fex-mesa/layer:/usr/share/guestos/fex-mesa,' not in o:
+        return False
+    return ',upperdir=' not in o and ',workdir=' not in o and ',lowerdir+=' not in o
 def is_ours(m):
+    if is_erofs(m):
+        return True
     if not m or m['fstype'] != 'overlay' or m['fsroot'] != '/':
         return False
     o = ',' + m['opts'] + ','
@@ -266,12 +322,18 @@ elif cmd == 'stop':
         prows = s['mounts'].get(provider, [])
         ptop = top_of(prows)
         if ptop:
-            if not is_ours(ptop) or provider in s.get('busy_targets', []):
+            if not is_ours(ptop) or (not is_erofs(ptop) and provider in s.get('busy_targets', [])):
                 s['unit_state'] = 'failed'
             else:
                 prows.remove(ptop)
                 if not prows:
                     s['mounts'].pop(provider, None)
+                lrows = s['mounts'].get({str(self.layer_mount)!r}, [])
+                ltop = top_of(lrows)
+                if ltop and ltop.get('fstype') == 'erofs':
+                    lrows.remove(ltop)
+                    if not lrows:
+                        s['mounts'].pop({str(self.layer_mount)!r}, None)
                 rrows = s['mounts'].get(rootfs, [])
                 rtop = top_of(rrows)
                 expected_cfg = json.dumps({{'Config': {{'RootFS': rootfs}}}}, indent=2) + '\\n'
@@ -314,6 +376,8 @@ sys.exit(rc)
 
     def _rewrite_ctl(self, script: str) -> str:
         script = script.replace('PROVIDER=/usr/share/guestos/aurora-fex-mesa', f'PROVIDER={shlex.quote(str(self.provider))}')
+        script = script.replace('IMAGE=/usr/share/guestos/aurora-fex-mesa-layer.erofs', f'IMAGE={shlex.quote(str(self.image))}')
+        script = script.replace('LAYER_MOUNT=/run/aurora-fex-mesa/layer', f'LAYER_MOUNT={shlex.quote(str(self.layer_mount))}')
         script = script.replace('ROOTFS=/run/fex-emu/rootfs', f'ROOTFS={shlex.quote(str(self.rootfs))}')
         script = script.replace('CONFIG=/run/fex-emu/Config.json', f'CONFIG={shlex.quote(str(self.config))}')
         script = script.replace('MANAGED_MARKER=/run/fex-emu/.aurora-managed-config', f'MANAGED_MARKER={shlex.quote(str(self.managed_marker))}')
@@ -900,6 +964,75 @@ class UpgradeLifecycleTests(unittest.TestCase):
                 self.assertFalse(h.state_upgrade.exists())
                 self.assertFalse(h.state_active.exists())
 
+    def test_erofs_live_upgrade_succeeds_while_rootfs_and_provider_are_busy(self):
+        with tempfile.TemporaryDirectory(prefix='mesa erofs_up ') as tmp:
+            h = UpgradeHarness(Path(tmp))
+            erofs_opts = f'ro,nosuid,nodev,relatime,lowerdir={h.layer_mount}:/usr/share/guestos/fex-mesa,uuid=on'
+            h.state['unit_state'] = 'active'
+            h.state['enabled'] = True
+            h.state['loop_back']['/dev/loop10'] = {'file': str(h.image), 'ino': h.image.stat().st_ino}
+            h.state['mounts'][str(h.layer_mount)] = [mnt(90, 10, 'erofs', '/', 'ro,nosuid,nodev', source='/dev/loop10')]
+            h.state['mounts'][str(h.provider)] = [mnt(100, 10, 'overlay', '/', erofs_opts)]
+            h.state['mounts'][str(h.rootfs)] = [mnt(101, 10, 'overlay', '/', erofs_opts)]
+            h.state['busy_targets'] = [str(h.provider), str(h.layer_mount), str(h.rootfs)]
+            h.write_managed_config()
+            h._save()
+
+            r_pre = h.run_ctl('pre-upgrade')
+            self.assertEqual(r_pre.returncode, 0, r_pre.stderr)
+            st = h.load()
+            self.assertEqual(st['unit_state'], 'inactive')
+            self.assertNotIn(str(h.provider), st['mounts'])
+            self.assertNotIn(str(h.layer_mount), st['mounts'])
+            # Busy EROFS bind at /run/fex-emu/rootfs stays mounted during extraction so running x86 apps keep working.
+            self.assertIn(str(h.rootfs), st['mounts'])
+            self.assertFalse(h.config.exists())
+            self.assertTrue(h.tx_lock.exists())
+            self.assertTrue(h.state_upgrade.read_text(encoding='utf-8').startswith('enabled '))
+
+            r_post = h.run_ctl('post-transaction')
+            self.assertEqual(r_post.returncode, 0, r_post.stderr)
+            self.assertEqual(h.load()['unit_state'], 'active')
+            self.assertFalse(h.tx_lock.exists())
+            self.assertFalse(h.state_upgrade.exists())
+
+    def test_erofs_live_removal_detaches_busy_erofs_binds_and_cleans_config(self):
+        with tempfile.TemporaryDirectory(prefix='mesa erofs_rm ') as tmp:
+            h = UpgradeHarness(Path(tmp))
+            erofs_opts = f'ro,nosuid,nodev,relatime,lowerdir={h.layer_mount}:/usr/share/guestos/fex-mesa,uuid=on'
+            h.state['unit_state'] = 'active'
+            h.state['enabled'] = True
+            h.state['loop_back']['/dev/loop10'] = {'file': str(h.image), 'ino': h.image.stat().st_ino}
+            h.state['mounts'][str(h.layer_mount)] = [mnt(90, 10, 'erofs', '/', 'ro,nosuid,nodev', source='/dev/loop10')]
+            h.state['mounts'][str(h.provider)] = [mnt(100, 10, 'overlay', '/', erofs_opts)]
+            h.state['mounts'][str(h.rootfs)] = [mnt(101, 10, 'overlay', '/', erofs_opts)]
+            h.state['busy_targets'] = [str(h.provider), str(h.layer_mount), str(h.rootfs)]
+            h.write_managed_config()
+            h._save()
+
+            r_rm = h.run_ctl('pre-remove')
+            self.assertEqual(r_rm.returncode, 0, r_rm.stderr)
+            st = h.load()
+            self.assertNotIn(str(h.provider), st['mounts'])
+            self.assertNotIn(str(h.layer_mount), st['mounts'])
+            self.assertNotIn(str(h.rootfs), st['mounts'])
+            self.assertIn(['umount', '-l', str(h.rootfs)], st['calls'])
+            self.assertFalse(h.config.exists())
+            self.assertFalse(h.state_upgrade.exists())
+
+    def test_foreign_mount_on_erofs_layer_mount_blocks_start_stop_and_tx(self):
+        with tempfile.TemporaryDirectory(prefix='mesa erofs_for ') as tmp:
+            h = UpgradeHarness(Path(tmp))
+            foreign = mnt(205, 10, 'ext4', '/', CUSTOM_EXT4_OPTS, source='/dev/sda9')
+            h.state['mounts'][str(h.layer_mount)] = [foreign]
+            h._save()
+
+            self.assertNotEqual(h.run_ctl('start').returncode, 0)
+            self.assertNotEqual(h.run_ctl('stop').returncode, 0)
+            self.assertNotEqual(h.run_ctl('pre-upgrade').returncode, 0)
+            self.assertNotEqual(h.run_ctl('pre-remove').returncode, 0)
+            self.assertEqual(h.load()['mounts'].get(str(h.layer_mount)), [foreign])
+
 
 def _build_minimal_chroot(root: Path):
     """Populate a tiny chroot with bash/coreutils/awk/grep/flock + stubbed mount/systemctl."""
@@ -946,7 +1079,6 @@ def _build_minimal_chroot(root: Path):
         p.chmod(0o755)
 
     write_stub('systemd-detect-virt', '#!/bin/bash\nexit 1\n')
-    write_stub('losetup', '#!/bin/bash\nexit 1\n')
     write_stub('mountpoint', r'''#!/bin/bash
 target="${!#}"
 [[ -f /tmp/mounts.txt ]] && grep -Fq " $target " /tmp/mounts.txt
@@ -956,7 +1088,9 @@ target="${!#}"
 if [[ " $* " == *" -M "* ]]; then
   target="${!#}"
   [[ -f /tmp/mounts.txt ]] || exit 1
-  if [[ " $* " == *" ID,PARENT,"* ]]; then
+  if [[ "$*" == *"SOURCE"* ]]; then
+    awk -v t="$target" '$2 == t { src=(NF>=7?$7:$4); print $1, $3, $4, $5, src, $6; found=1 } END { exit !found }' /tmp/mounts.txt
+  elif [[ " $* " == *" ID,PARENT,"* ]]; then
     awk -v t="$target" '$2 == t { print $1, $3, $4, $5, $6; found=1 } END { exit !found }' /tmp/mounts.txt
   else
     awk -v t="$target" '$2 == t { print $4, $6; found=1 } END { exit !found }' /tmp/mounts.txt
@@ -968,20 +1102,40 @@ else
   fi
 fi
 ''')
+    write_stub('losetup', r'''#!/bin/bash
+dev="${!#}"
+[[ -f /tmp/loops.txt ]] || exit 1
+if [[ " $* " == *" BACK-INO "* ]]; then
+  awk -v d="$dev" '$1 == d { print $3; found=1 } END { exit !found }' /tmp/loops.txt
+else
+  awk -v d="$dev" '$1 == d { print $2; found=1 } END { exit !found }' /tmp/loops.txt
+fi
+''')
     write_stub('mount', r'''#!/bin/bash
 echo "mount $*" >> /tmp/calls.log
 target="${!#}"
-if [[ " $* " == *" --bind "* ]]; then
-  echo "501 $target 10 overlay / ro,nosuid,nodev,lowerdir=/usr/share/guestos/aurora-fex-mesa-layer:/usr/share/guestos/fex-mesa" >> /tmp/mounts.txt
+if [[ " $* " == *" -t erofs "* ]]; then
+  img="${@: -2:1}"
+  ino=$(stat -c '%i' "$img" 2>/dev/null || echo 1)
+  echo "/dev/loop10 $img $ino" > /tmp/loops.txt
+  echo "499 $target 10 erofs / ro,nosuid,nodev /dev/loop10" >> /tmp/mounts.txt
+elif [[ " $* " == *" --bind "* ]]; then
+  opts=$(awk '$2 == "/usr/share/guestos/aurora-fex-mesa" { o=$6 } END { print (o ? o : "ro,nosuid,nodev,lowerdir=/run/aurora-fex-mesa/layer:/usr/share/guestos/fex-mesa") }' /tmp/mounts.txt 2>/dev/null)
+  echo "501 $target 10 overlay / $opts" >> /tmp/mounts.txt
 elif [[ " $* " == *" -t overlay "* ]]; then
-  echo "500 $target 10 overlay / ro,nosuid,nodev,lowerdir=/usr/share/guestos/aurora-fex-mesa-layer:/usr/share/guestos/fex-mesa" >> /tmp/mounts.txt
+  opts=$(printf '%s\n' "$@" | awk 'prev=="-o"{print; exit} {prev=$0}')
+  echo "500 $target 10 overlay / ${opts:-ro,nosuid,nodev,lowerdir=/run/aurora-fex-mesa/layer:/usr/share/guestos/fex-mesa}" >> /tmp/mounts.txt
 fi
 exit 0
 ''')
     write_stub('umount', r'''#!/bin/bash
 echo "umount $*" >> /tmp/calls.log
+lazy=0
+[[ " $* " == *" -l "* ]] && lazy=1
 target="${!#}"
-[[ -f /tmp/busy.txt ]] && grep -Fxq "$target" /tmp/busy.txt && exit 1
+if (( ! lazy )) && [[ -f /tmp/busy.txt ]] && grep -Fxq "$target" /tmp/busy.txt; then
+  exit 1
+fi
 [[ -f /tmp/mounts.txt ]] || exit 1
 awk -v t="$target" '
   $2 == t { rows[++n]=$0; ids[n]=$1; parents[$3]=1; next }
@@ -1307,6 +1461,58 @@ class RealPacmanTransactionTests(unittest.TestCase):
         r_rm = self._pacman('-R', 'mesa-aurora-fex-guest')
         self.assertNotEqual(r_rm.returncode, 0)
         self.assertTrue((self.root / 'usr/share/guestos/aurora-fex-mesa-layer/.aurora-mesa-commit').exists())
+
+    def _mesa_pkg_erofs(self, version: str) -> Path:
+        return _make_pkg(
+            self.pkgs, 'mesa-aurora-fex-guest', version,
+            {
+                'usr/share/guestos/aurora-fex-mesa-layer.erofs': (f'erofs-{version}\n', 0o644),
+                'usr/lib/systemd/system/aurora-fex-mesa.service': (SERVICE.read_text(encoding='utf-8'), 0o644),
+                'usr/share/libalpm/hooks/60-aurora-fex-mesa-upgrade.hook': (UPGRADE_HOOK.read_text(encoding='utf-8'), 0o644),
+                'usr/share/libalpm/hooks/60-aurora-fex-mesa-remove.hook': (REMOVE_HOOK.read_text(encoding='utf-8'), 0o644),
+                'usr/share/libalpm/hooks/65-aurora-fex-mesa-post.hook': (POST_HOOK.read_text(encoding='utf-8'), 0o644),
+                'usr/lib/mesa-aurora-fex-guest/aurora-fex-mesa-ctl': (CTL.read_text(encoding='utf-8'), 0o755),
+            },
+            install_script=INSTALL.read_text(encoding='utf-8'),
+            conflicts=['fex-emu<2611.1.r20261207.f6abfc287b-3'],
+        )
+
+    def test_erofs_live_upgrade_and_removal_succeed_with_busy_x86_programs(self):
+        pkg1 = self._mesa_pkg_erofs('1:2.0-1')
+        fex3 = self._fex_pkg('2611.1.r20261207.f6abfc287b-3')
+        r_inst = self._pacman('-U', str(pkg1), str(fex3))
+        self.assertEqual(r_inst.returncode, 0, r_inst.stderr)
+
+        img = self.root / 'usr/share/guestos/aurora-fex-mesa-layer.erofs'
+        ino1 = img.stat().st_ino
+        (self.root / 'tmp/unit_enabled').write_text('1\n', encoding='utf-8')
+        (self.root / 'tmp/unit_state').write_text('active\n', encoding='utf-8')
+        (self.root / 'tmp/loops.txt').write_text(f'/dev/loop10 /usr/share/guestos/aurora-fex-mesa-layer.erofs {ino1}\n', encoding='utf-8')
+        (self.root / 'tmp/mounts.txt').write_text(
+            '499 /run/aurora-fex-mesa/layer 10 erofs / ro,nosuid,nodev /dev/loop10\n'
+            '500 /usr/share/guestos/aurora-fex-mesa 10 overlay / ro,nosuid,nodev,lowerdir=/run/aurora-fex-mesa/layer:/usr/share/guestos/fex-mesa\n'
+            '501 /run/fex-emu/rootfs 10 overlay / ro,nosuid,nodev,lowerdir=/run/aurora-fex-mesa/layer:/usr/share/guestos/fex-mesa\n',
+            encoding='utf-8',
+        )
+        (self.root / 'tmp/busy.txt').write_text(
+            '/usr/share/guestos/aurora-fex-mesa\n/run/aurora-fex-mesa/layer\n/run/fex-emu/rootfs\n',
+            encoding='utf-8',
+        )
+
+        # Upgrade while all three mounts are busy (e.g., Perimeter81 + Steam running).
+        pkg2 = self._mesa_pkg_erofs('1:2.0-2')
+        r_up = self._pacman('-U', str(pkg2))
+        self.assertEqual(r_up.returncode, 0, r_up.stderr)
+        self.assertEqual(img.read_text(encoding='utf-8'), 'erofs-1:2.0-2\n')
+        self.assertEqual((self.root / 'tmp/unit_state').read_text(encoding='utf-8').strip(), 'active')
+        self.assertFalse((self.root / 'run/aurora-fex-mesa.tx-lock').exists())
+        self.assertFalse((self.root / 'run/aurora-fex-mesa.upgrade').exists())
+
+        # Removal while all three mounts are busy also succeeds cleanly.
+        r_rm = self._pacman('-R', 'mesa-aurora-fex-guest')
+        self.assertEqual(r_rm.returncode, 0, r_rm.stderr)
+        self.assertFalse(img.exists())
+        self.assertFalse((self.root / 'run/aurora-fex-mesa.tx-lock').exists())
 
 
 if __name__ == '__main__':

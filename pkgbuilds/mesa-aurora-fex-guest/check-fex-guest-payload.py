@@ -4,11 +4,17 @@ import argparse
 import json
 from pathlib import Path, PurePosixPath
 import re
+import shutil
 import stat
 import struct
+import subprocess
 import sys
+import tempfile
 
 LAYER = 'usr/share/guestos/aurora-fex-mesa-layer'
+LAYER_IMAGE = 'usr/share/guestos/aurora-fex-mesa-layer.erofs'
+EROFS_MAGIC = b'\xe2\xe1\xf5\xe0'
+EROFS_SUPER_OFFSET = 1024
 ARCHITECTURES = (
     ('x86_64-linux-gnu', 'x86_64', 'lib', 2, 62),
     ('i386-linux-gnu', 'i686', 'lib32', 1, 3),
@@ -149,10 +155,23 @@ def validate_payload(root):
     check(check_provider)
     for _, arch, libdir, elf_class, machine in ARCHITECTURES:
         check(check_icd, arch, libdir, elf_class, machine)
-        for library in ('libdisplay-info.so.3', 'libEGL_mesa.so.0', 'libGLX_mesa.so.0',
+        for library in ('libEGL_mesa.so.0', 'libGLX_mesa.so.0',
                         'libgbm.so.1', 'gbm/dri_gbm.so', 'dri/aurora_dri.so',
                         'dri/asahi_dri.so', 'dri/zink_dri.so', 'dri/swrast_dri.so'):
             check(Payload.elf, f'usr/{libdir}/{library}', elf_class, machine)
+
+        def display_info(payload):
+            directory = payload.path(f'usr/{libdir}')
+            libraries = sorted(
+                p for p in directory.glob('libdisplay-info.so.*')
+                if re.fullmatch(r'libdisplay-info\.so\.[0-9]+', p.name)
+            )
+            if not libraries:
+                raise ValueError(f'usr/{libdir}/libdisplay-info.so.*: missing packaged libdisplay-info library')
+            for library in libraries:
+                payload.elf(f'usr/{libdir}/{library.name}', elf_class, machine)
+
+        check(display_info)
 
         def gallium(payload):
             directory = payload.path(f'usr/{libdir}')
@@ -166,6 +185,28 @@ def validate_payload(root):
     return errors
 
 
+def validate_erofs_image(image_path: Path):
+    """Validate EROFS magic and extract into a temporary directory for payload checks."""
+    with image_path.open('rb') as stream:
+        stream.seek(EROFS_SUPER_OFFSET)
+        magic = stream.read(4)
+    if magic != EROFS_MAGIC:
+        raise ValueError(f'{LAYER_IMAGE}: invalid EROFS superblock magic (expected 0xE0F5E1E2)')
+    fsck = shutil.which('fsck.erofs')
+    if not fsck:
+        raise ValueError(f'{LAYER_IMAGE}: fsck.erofs is required to inspect packaged EROFS image')
+    with tempfile.TemporaryDirectory(prefix='fex-guest-erofs-') as tmpdir:
+        out_dir = Path(tmpdir) / 'layer'
+        proc = subprocess.run(
+            [fsck, f'--extract={out_dir}', str(image_path)],
+            capture_output=True, text=True, check=False,
+        )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).strip()
+            raise ValueError(f'{LAYER_IMAGE}: fsck.erofs extraction failed: {detail}')
+        return validate_payload(out_dir)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     roots = parser.add_mutually_exclusive_group(required=True)
@@ -175,12 +216,24 @@ def main(argv=None):
     try:
         if args.package_root is not None:
             package = Payload(args.package_root)
-            root = package.path(LAYER)
-            if root != package.root / LAYER:
-                raise ValueError(f'{LAYER}: package layer location must not be redirected by symlinks')
+            image_candidate = package.root / LAYER_IMAGE
+            legacy_candidate = package.root / LAYER
+            if image_candidate.exists() or image_candidate.is_symlink():
+                if image_candidate.is_symlink():
+                    raise ValueError(f'{LAYER_IMAGE}: package EROFS image must not be a symlink')
+                image = package.file(LAYER_IMAGE)
+                if image != image_candidate:
+                    raise ValueError(f'{LAYER_IMAGE}: package EROFS image location must not be redirected by symlinks')
+                errors = validate_erofs_image(image)
+            elif legacy_candidate.exists() or legacy_candidate.is_symlink():
+                root = package.path(LAYER)
+                if root != legacy_candidate:
+                    raise ValueError(f'{LAYER}: package layer location must not be redirected by symlinks')
+                errors = validate_payload(root)
+            else:
+                raise ValueError(f'{LAYER_IMAGE}: missing packaged EROFS image (and legacy {LAYER} absent)')
         else:
-            root = args.layer_root
-        errors = validate_payload(root)
+            errors = validate_payload(args.layer_root)
     except (OSError, ValueError) as error:
         errors = [str(error)]
     if errors:
