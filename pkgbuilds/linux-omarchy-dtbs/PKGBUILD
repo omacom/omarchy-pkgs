@@ -32,7 +32,7 @@ pkgdesc="Device trees and hardware IDs for the Snapdragon laptops on $_kernel"
 url='https://omarchy.org'
 arch=(aarch64)
 license=(GPL-2.0-only)
-makedepends=("$_kernel-headers>=$_kernel_min")
+makedepends=("$_kernel-headers>=$_kernel_min" dtc)
 source=(
   0001-arm64-dts-qcom-romulus15-add-the-QSPI-touchpad.patch
   0002-arm64-dts-qcom-Add-the-Purwa-IdeaCentre-Mini-01Q8X10.patch
@@ -198,7 +198,7 @@ source=(
   0162-arm64-dts-qcom-x1e84100-samsung-galaxy-book4-edge-16-Add-USB-C-retimers.patch
   0163-arm64-dts-qcom-kodiak-Make-the-ADSP-remote-heap-no-map.patch
   0164-arm64-dts-qcom-glymur-Make-the-ADSP-remote-heap-no-map.patch
-  0165-arm64-dts-qcom-x1-Add-shared-DisplayPort-audio-links.patch
+  0165-arm64-dts-qcom-x1e80100-lenovo-yoga-slim7x-Use-the-CRD-s-audio-topology.patch
   glymur-anduril-bluechip.json
   glymur-asus-ascent-qn10.json
   glymur-asus-proart-pz14-ht7407na.json
@@ -443,7 +443,7 @@ b2sums=('3958fea31ee1141c79ccb01ef8dea9402c9dbc44876698dab92679a017208ac620da1da
         '34ba9182c64e1c75f9eeb402dc2166aecd8f8538d9e1a85b14bbcce7e86e5264f58803860e4c3230d2a5a7d2ccb919d78b29d39d0fc48b4d48878a08d9a262ba'
         '040def509604d9be6296f35b6999c53aea503c164607c96e1b7acc170860bd3872cba5693afb9596e4b39bfeb10b0db74e61656e7929fce23325a12feda9a9e9'
         '58be88d706ce2d15f31f3526789931808af5990a61e9f5da8cbea4e02c526d9d7f7eef180d18d969ca7bd2820b7524bb116325d44f7bc39756615f5942f6328f'
-        '683fa7d37471a95050a9fff3cabbdba68d87f4f6ec3d549829b660c106328c5621e2a151708a1f2416045d2cbea7e7a1a11ae3f62fb3db02d0e424d4d34bcb19'
+        '57bddeb121ee4139b355aee0640e6dd16707c389160510189f21b4851a127c966c54c95fa2e16d7e004f5be6c0a9d605778675728d6186a9059c7a280c88a682'
         '1ccd5c84199ce6aff6a1ef340b574c2bbaf2d3193ac3ba369a9f04fef7f8a420adedf4a8755e9c2b43325b8486ac2610fea5a057ae3162f33d45e4fc2aafcf1f'
         '7789d19f475eae73ddb22d709faf7e2ad22ef8bf68ce8272c0870db943537c69a5ad2f2978a3df0022ca0443e6f295f791df0c176cbce76eb9f22697b1428b3e'
         '204c60e007e3c7708648c10bbf542f61cc63b0cd724d33b1368a29c97d7e4634a6252cbbe82412a5ff3200a7396ef3e3bcb8e1bce67ccd81c2a316ce82a16da3'
@@ -556,18 +556,59 @@ prepare() {
 
 # As Kbuild builds a tree, with the headers' dtc. Every tree gets the symbols
 # an overlay needs (-@), which Kbuild gives only those with an EL2 variant.
+# Compile source $1, whose includes sit next to $2, to $3.dtb.
+_compile_dtb() {
+  gcc -E -nostdinc -undef -D__DTS__ -x assembler-with-cpp \
+    -I "${2%/*}" -I "$prefixes" -o "$3.pre.dts" "$1"
+  "/usr/src/$_kernel/scripts/dtc/dtc" -q -@ -O dtb -b 0 \
+    -i "${2%/*}" -i "$prefixes" -o "$3.dtb" "$3.pre.dts"
+  rm "$3.pre.dts"
+}
+
+# Print the sound card links board $1's sources lack, so monitors can play
+# sound: one for each DisplayPort controller the compiled tree $2 enables, if
+# the card links none. A link to a disabled controller would stop the whole
+# card. The built-in panel's controller (aux-bus) has no sound.
+_monitor_sound_links() {
+  local card link name i path ports=()
+  card=$(fdtget "$2" /sound compatible 2>/dev/null) || return 0
+  [[ " $card " =~ \ (qcom,x1e80100|dell,xps13-9345)-sndcard\  ]] || return 0
+  for link in $(fdtget -l "$2" /sound); do
+    name=$(fdtget "$2" "/sound/$link" link-name 2>/dev/null) || continue
+    [[ ! $name =~ ^(DP|DisplayPort|HDMI) ]] || return 0
+  done
+  for i in 0 1 2; do
+    path=$(fdtget "$2" /__symbols__ "mdss_dp$i")
+    [[ $(fdtget -d okay "$2" "$path" status) == okay ]] || continue
+    ! fdtget -l "$2" "$path" | grep -qx aux-bus || continue
+    ports+=("$i")
+    cat <<LINK
+&{/sound} {
+	displayport-$i-dai-link {
+		link-name = "DisplayPort$i Playback";
+		codec { sound-dai = <&mdss_dp$i>; };
+		cpu { sound-dai = <&q6apmbedai DISPLAY_PORT_RX_$i>; };
+		platform { sound-dai = <&q6apm>; };
+	};
+};
+LINK
+  done
+  echo "$1: monitor sound on DisplayPort ${ports[*]:-(none enabled)}" >&2
+}
+
 build() {
   cd tree
-  local prefixes=scripts/dtc/include-prefixes dts out
+  local prefixes=scripts/dtc/include-prefixes dts out links
   rm -rf ../dtbs
   mkdir -p ../dtbs
   for dts in arch/arm64/boot/dts/qcom/*.dts; do
     out=../dtbs/$(basename "${dts%.dts}")
-    gcc -E -nostdinc -undef -D__DTS__ -x assembler-with-cpp \
-      -I "$prefixes" -o "$out.pre.dts" "$dts"
-    "/usr/src/$_kernel/scripts/dtc/dtc" -q -@ -O dtb -b 0 \
-      -i "${dts%/*}" -i "$prefixes" -o "$out.dtb" "$out.pre.dts"
-    rm "$out.pre.dts"
+    _compile_dtb "$dts" "$dts" "$out"
+    links=$(_monitor_sound_links "${out##*/}" "$out.dtb")
+    [[ -n $links ]] || continue
+    { cat "$dts"; printf '#include <dt-bindings/sound/qcom,q6dsp-lpass-ports.h>\n%s\n' "$links"; } >"$out.dts"
+    _compile_dtb "$out.dts" "$dts" "$out"
+    rm "$out.dts"
   done
 }
 
