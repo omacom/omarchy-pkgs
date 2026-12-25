@@ -28,11 +28,68 @@ PAX_STANDARD_FIELDS = frozenset({"path", "linkpath", "size", "uid", "gid", "unam
 TAR_EOF_BYTES = 1024
 SIGNER_AUDIENCE = "omarchy-signer"
 BUILD_PR_WORKFLOW = ".github/workflows/build-pr.yml"
+SIGNING_TARGETS_PATH = Path(__file__).resolve().parent / "signing-targets.json"
 
 
 class VerifyError(Exception):
     """Raised when a package, payload, or detached signature fails verification."""
 
+
+def _require_nonempty_str_fields(path: Path, section: str, entry: object, fields: tuple[str, ...]) -> dict[str, str]:
+    if not isinstance(entry, dict):
+        raise VerifyError(f"{path}: invalid {section} entry {entry!r}")
+    out: dict[str, str] = {}
+    for field in fields:
+        val = entry.get(field)
+        if not isinstance(val, str) or not val:
+            raise VerifyError(f"{path}: invalid {section} entry {entry!r}")
+        out[field] = val
+    return out
+
+
+def load_signing_targets(
+    path: Path = SIGNING_TARGETS_PATH,
+) -> tuple[dict[tuple[str, str], re.Pattern[str]], dict[tuple[str, str], dict[str, str]]]:
+    """Load and validate EFI and kernel module signing targets from signing-targets.json."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise VerifyError(f"failed to load signing targets {path}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise VerifyError(f"{path}: expected JSON object")
+
+    for section in ("efi", "aarch64_efi_chain", "modules"):
+        if not isinstance(raw.get(section), list) or not raw[section]:
+            raise VerifyError(f"{path}: {section} must be a non-empty list")
+
+    chain: set[str] = set()
+    for pkg in raw["aarch64_efi_chain"]:
+        if not isinstance(pkg, str) or not pkg or pkg in chain:
+            raise VerifyError(f"{path}: invalid or duplicate aarch64_efi_chain entry {pkg!r}")
+        chain.add(pkg)
+
+    efi: dict[tuple[str, str], re.Pattern[str]] = {}
+    for entry in raw["efi"]:
+        rec = _require_nonempty_str_fields(path, "efi", entry, ("package", "arch", "path_re"))
+        key = (rec["package"], rec["arch"])
+        if key in efi:
+            raise VerifyError(f"{path}: duplicate efi target {key!r}")
+        try:
+            efi[key] = re.compile(rec["path_re"])
+        except re.error as exc:
+            raise VerifyError(f"{path}: invalid efi regex {rec['path_re']!r}: {exc}") from exc
+
+    modules: dict[tuple[str, str], dict[str, str]] = {}
+    for entry in raw["modules"]:
+        rec = _require_nonempty_str_fields(
+            path, "modules", entry, ("package", "arch", "kernel_dir", "kernel_pkg", "headers_pkg")
+        )
+        key = (rec["package"], rec["arch"])
+        if key in modules:
+            raise VerifyError(f"{path}: duplicate modules target {key!r}")
+        modules[key] = {k: rec[k] for k in ("kernel_dir", "kernel_pkg", "headers_pkg")}
+
+    return efi, modules
 
 def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
