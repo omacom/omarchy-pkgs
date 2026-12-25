@@ -25,6 +25,7 @@
      printing a deprecation notice to stderr because `muvm` GPU passthrough is
      not supported on Aurora 7.3+. `muvm` is an optional dependency and is no
      longer pulled in by default.
+   - Starts a private D-Bus session inside the guest before FEXBash so SteamRT3 can start its launcher service.
    - Retains the legacy `-cef-force-occlusion` and Steam UI network
      initialization chunk patch (`-noverifyfiles` after initial bootstrap).
 4. **Fallback**: execs `steam "$@"` without modifying user files.
