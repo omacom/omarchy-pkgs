@@ -1080,6 +1080,76 @@ class UpgradeLifecycleTests(unittest.TestCase):
             self.assertNotIn(['umount', '-l', str(h.provider)], h.load()['calls'])
             self.assertIn(f'{h.provider}/mnt', h.load()['mounts'])
 
+    def test_child_submount_under_rootfs_aborts_upgrade_but_allows_retry_and_removal(self):
+        with tempfile.TemporaryDirectory(prefix='mesa rootfs_sub ') as tmp:
+            h = UpgradeHarness(Path(tmp))
+            layer = h.enable_erofs_mode()
+            erofs_opts = f'ro,nosuid,nodev,relatime,lowerdir={layer}:/usr/share/guestos/fex-mesa,uuid=on'
+            child = f'{h.rootfs}/usr/lib32'
+            h.state['unit_state'] = 'active'
+            h.state['enabled'] = True
+            h.state['loop_back']['/dev/loop10'] = {'file': str(h.image), 'ino': h.image.stat().st_ino}
+            h.state['mounts'][str(layer)] = [mnt(90, 10, 'erofs', '/', 'ro,nosuid,nodev', source='/dev/loop10')]
+            h.state['mounts'][str(h.provider)] = [mnt(100, 10, 'overlay', '/', erofs_opts)]
+            h.state['mounts'][str(h.rootfs)] = [mnt(101, 10, 'overlay', '/', erofs_opts)]
+            h.state['mounts'][child] = [mnt(151, 101, 'ext4', '/', CUSTOM_EXT4_OPTS, source='/dev/sdb2')]
+            h.state['busy_targets'] = [str(h.provider), str(layer), str(h.rootfs)]
+            h.write_managed_config()
+            h._save()
+
+            # Upgrade must abort BEFORE stopping the service so post-transaction
+            # rebind cannot overmount and hide the child mount beneath $ROOTFS.
+            r_pre = h.run_ctl('pre-upgrade')
+            self.assertNotEqual(r_pre.returncode, 0)
+            self.assertIn('child mounts', r_pre.stderr)
+            st = h.load()
+            self.assertEqual(st['unit_state'], 'active')
+            self.assertIn(str(h.provider), st['mounts'])
+            self.assertIn(str(layer), st['mounts'])
+            self.assertIn(str(h.rootfs), st['mounts'])
+            self.assertIn(child, st['mounts'])
+            self.assertFalse(h.tx_lock.exists())
+            self.assertFalse(h.state_upgrade.exists())
+
+            # Unmount the child mount while keeping a busy reader on $ROOTFS:
+            # retry must now succeed and post-transaction restores the service.
+            st['mounts'].pop(child, None)
+            h.state = st
+            h._save()
+            r_retry = h.run_ctl('pre-upgrade')
+            self.assertEqual(r_retry.returncode, 0, r_retry.stderr)
+            st2 = h.load()
+            self.assertEqual(st2['unit_state'], 'inactive')
+            self.assertIn(str(h.rootfs), st2['mounts'])
+            r_post = h.run_ctl('post-transaction')
+            self.assertEqual(r_post.returncode, 0, r_post.stderr)
+            self.assertEqual(h.load()['unit_state'], 'active')
+
+        # Removal does not overmount $ROOTFS, so a child mount under $ROOTFS
+        # must NOT block pre-remove (and remains untouched on busy $ROOTFS).
+        with tempfile.TemporaryDirectory(prefix='mesa rootfs_sub_rm ') as tmp:
+            h = UpgradeHarness(Path(tmp))
+            layer = h.enable_erofs_mode()
+            erofs_opts = f'ro,nosuid,nodev,relatime,lowerdir={layer}:/usr/share/guestos/fex-mesa,uuid=on'
+            child = f'{h.rootfs}/usr/lib32'
+            h.state['unit_state'] = 'active'
+            h.state['enabled'] = True
+            h.state['loop_back']['/dev/loop10'] = {'file': str(h.image), 'ino': h.image.stat().st_ino}
+            h.state['mounts'][str(layer)] = [mnt(90, 10, 'erofs', '/', 'ro,nosuid,nodev', source='/dev/loop10')]
+            h.state['mounts'][str(h.provider)] = [mnt(100, 10, 'overlay', '/', erofs_opts)]
+            h.state['mounts'][str(h.rootfs)] = [mnt(101, 10, 'overlay', '/', erofs_opts)]
+            h.state['mounts'][child] = [mnt(151, 101, 'ext4', '/', CUSTOM_EXT4_OPTS, source='/dev/sdb2')]
+            h.state['busy_targets'] = [str(h.provider), str(layer), str(h.rootfs)]
+            h.write_managed_config()
+            h._save()
+
+            r_rm = h.run_ctl('pre-remove')
+            self.assertEqual(r_rm.returncode, 0, r_rm.stderr)
+            st = h.load()
+            self.assertIn(str(h.rootfs), st['mounts'])
+            self.assertIn(child, st['mounts'])
+            self.assertFalse(h.config.exists())
+
 
 def _build_minimal_chroot(root: Path):
     """Populate a tiny chroot with bash/coreutils/awk/grep/flock + stubbed mount/systemctl."""
