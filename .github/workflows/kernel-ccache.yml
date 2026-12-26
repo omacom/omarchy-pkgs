@@ -1,0 +1,118 @@
+name: Warm kernel ccache
+
+# Populates the trusted master ccache after kernel merges (and on manual
+# dispatch) so PR builds can mount it read-only without ever letting a PR
+# write into shared compiler state. Runs outside publish.yml so it never
+# blocks signing or release.
+on:
+  push:
+    branches: [master]
+    paths: ["pkgbuilds/linux-*/**"]
+  workflow_dispatch:
+    inputs:
+      packages:
+        description: "Space-separated kernel package directories to warm (default: linux-omarchy-aarch64 linux-omarchy)"
+        required: false
+        default: "linux-omarchy-aarch64 linux-omarchy"
+
+permissions:
+  contents: read
+
+jobs:
+  changes:
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.list.outputs.matrix }}
+      count: ${{ steps.list.outputs.count }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: list
+        env:
+          INPUT_PACKAGES: ${{ github.event.inputs.packages }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$INPUT_PACKAGES" ]]; then
+            raw=$(tr -s '[:space:]' '\n' <<<"$INPUT_PACKAGES")
+          else
+            raw=$(git diff --name-only "$BEFORE_SHA..$GITHUB_SHA" -- 'pkgbuilds/linux-*' \
+              | awk -F/ '$1=="pkgbuilds" && NF>2 {print $2}' | sort -u)
+          fi
+          kernels=()
+          while IFS= read -r pkg; do
+            [[ -n "$pkg" ]] || continue
+            case "$pkg" in
+              linux-firmware-* | *-shim | *-modules | *-dtbs | *-efi-signed | linux-omarchy-bore | linux-aurora) continue ;;
+              linux-*) kernels+=("$pkg") ;;
+            esac
+          done <<<"$raw"
+          if (( ${#kernels[@]} == 0 )); then
+            matrix='{"include":[]}'
+          else
+            matrix=$(printf '%s\n' "${kernels[@]}" | bin/build-matrix)
+          fi
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          echo "count=$(jq '.include | length' <<<"$matrix")" >> "$GITHUB_OUTPUT"
+          jq -r '.include[] | "\(.package) (\(.arch)) on \(.runner)"' <<<"$matrix"
+
+  warm:
+    needs: changes
+    if: github.ref == 'refs/heads/master' && needs.changes.outputs.count != '0'
+    runs-on: ${{ fromJSON(matrix.runner) }}
+    timeout-minutes: 120
+    concurrency:
+      group: kernel-ccache-${{ matrix.arch }}-${{ matrix.package }}
+      cancel-in-progress: false
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.changes.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Select kernel ccache backend
+        id: ccache
+        run: |
+          if [[ -n "${NSC_CACHE_PATH:-}" && -d "$NSC_CACHE_PATH" ]]; then
+            echo "use_actions_cache=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "use_actions_cache=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Restore and save master kernel ccache
+        if: steps.ccache.outputs.use_actions_cache == 'true'
+        uses: actions/cache@v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-master-${{ matrix.arch }}--${{ matrix.package }}--${{ github.sha }}
+          restore-keys: |
+            ccache-master-${{ matrix.arch }}--${{ matrix.package }}--
+      - name: Warm ccache for ${{ matrix.package }} (${{ matrix.arch }})
+        env:
+          CONTAINER_ENGINE: docker
+          PACKAGE: ${{ matrix.package }}
+          TARGET_ARCH: ${{ matrix.arch }}
+          MATRIX_BUILDER_ARCH: ${{ matrix.builder_arch || matrix.arch }}
+        run: |
+          set -euo pipefail
+          published="ghcr.io/omacom/omarchy-pkg-builder:$(bin/builder-image key --arch "$MATRIX_BUILDER_ARCH" --mirror edge)"
+          if docker pull --quiet "$published"; then
+            docker tag "$published" "omarchy-pkg-builder:latest-$MATRIX_BUILDER_ARCH-edge"
+            export OMARCHY_SKIP_BUILDER_IMAGE=1
+            echo "==> Builder image: pulled $published"
+          fi
+          if [[ -n "${NSC_CACHE_PATH:-}" && -d "$NSC_CACHE_PATH" ]]; then
+            export OMARCHY_CCACHE_DIR="$NSC_CACHE_PATH/ccache/master/$TARGET_ARCH/$PACKAGE"
+          else
+            export OMARCHY_CCACHE_DIR="$RUNNER_TEMP/ccache"
+          fi
+          mkdir -p "$OMARCHY_CCACHE_DIR"
+          # The builder container runs as uid 1000 while GitHub/Namespace runners
+          # may run as uid 1001; prepare this dedicated CI cache dir for builder.
+          sudo chown -R 1000:1000 "$OMARCHY_CCACHE_DIR"
+          export OMARCHY_CCACHE_MAXSIZE="2G"
+          export OMARCHY_FORCE_BUILD=true
+          bin/build --mirror edge --arch "$TARGET_ARCH" --package "$PACKAGE"

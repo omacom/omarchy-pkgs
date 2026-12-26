@@ -289,7 +289,8 @@ fast-ring packages (`bin/promote-channel --fast-ring`), copying `edge`'s file
 where they are behind. Naming a fast-ring package here repairs a channel that
 never got it, such as one that joined the fast ring after its last build.
 
-EFI-signed packages (`linux-omarchy` on `x86_64`, `linux-omarchy-efi-signed` on
+EFI-signed packages (`linux-omarchy`, `linux-omarchy-eevdf`, and
+`linux-omarchy-muqss` on `x86_64`, `linux-omarchy-efi-signed` on
 `aarch64`, `systemd-boot-omarchy-signed`, and `fwupd-efi-omarchy-signed`) and
 out-of-tree kernel module packages (`linux-omarchy-modules`,
 `linux-omarchy-eevdf-modules`, `linux-omarchy-muqss-modules` on `x86_64`, and
@@ -411,7 +412,8 @@ version coherence, forward-only `vercmp` checks, dropped public SONAMEs, and
 cross-repo `*.files` collisions. It is enforced in `build-pr.yml` (`simulate` job, deferring
 declared `rebuild_on` downstream packages only on `edge`), in `publish.yml`,
 `promote.yml`, `release-rc.yml`, and `unpublish.yml` via `--simulate-world`, and across all six
-live channels every six hours in `simulate-world.yml`.
+live channels every four hours via the controller box (`simulate-world.yml`, with a six-hour
+GitHub schedule backstop).
 
 ### Check that a version is live
 
@@ -620,7 +622,8 @@ under `tests/`, and the lines of `release/owners.json` that
 `bin/release-owners` writes. Anything from a human author, or anything touching
 workflows, `test.yml` included, scripts, build tooling, an existing test, or an
 EFI-signed recipe, aarch64 EFI chain input, or module-signed recipe
-(`linux-omarchy`, `linux-omarchy-aarch64`, `linux-omarchy-dtbs`,
+(`linux-omarchy`, `linux-omarchy-eevdf`, `linux-omarchy-muqss`,
+`linux-omarchy-aarch64`, `linux-omarchy-dtbs`,
 `systemd-stub-omarchy`, `linux-omarchy-efi-signed`,
 `systemd-boot-omarchy-signed`, `fwupd-efi-omarchy-signed`,
 `linux-omarchy-modules`, `linux-omarchy-aarch64-modules`,
