@@ -32,7 +32,9 @@ for FEX on Apple Silicon Macs running `linux-aurora`.
   - Before downgrading from an EROFS build to an older directory-based build,
     stop `aurora-fex-mesa.service` first (`sudo systemctl stop
     aurora-fex-mesa.service`) so pacman's pre-hook file-conflict check sees an
-    empty `/usr/share/guestos/aurora-fex-mesa-layer` directory.
+    empty `/usr/share/guestos/aurora-fex-mesa-layer` directory, then start it
+    again afterward (`sudo systemctl start aurora-fex-mesa.service`) since a
+    manually stopped service is not auto-restarted by the downgrade hook.
 - Uses the Arch guest root layout (`x86_64` in `/usr/lib`, `i686` in
   `/usr/lib32`, no `usr/lib64`), bundles the `libdisplay-info` SONAME linked by
   `libvulkan_aurora.so` for both architectures, and ships
