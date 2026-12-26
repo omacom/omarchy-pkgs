@@ -1,0 +1,160 @@
+diff --git a/app/lib/provider/app_arguments_provider.dart b/app/lib/provider/app_arguments_provider.dart
+index 4ffe84e..31dd034 100644
+--- a/app/lib/provider/app_arguments_provider.dart
++++ b/app/lib/provider/app_arguments_provider.dart
+@@ -3,8 +3,11 @@ import 'dart:async';
+ import 'package:flutter/material.dart';
+ import 'package:localsend_app/pages/home_page.dart';
+ import 'package:localsend_app/pages/home_page_controller.dart';
++import 'package:localsend_app/provider/network/send_provider.dart';
++import 'package:localsend_app/provider/network/server/server_provider.dart';
+ import 'package:localsend_app/provider/selection/selected_sending_files_provider.dart';
+ import 'package:localsend_app/widget/dialogs/loading_dialog.dart';
++import 'package:localsend_isolates/model/session_status.dart';
+ import 'package:refena_flutter/addons.dart';
+ import 'package:refena_flutter/refena_flutter.dart';
+ 
+@@ -14,6 +17,10 @@ final appArgumentsProvider = Provider(
+   debugLabel: 'appArgumentsProvider',
+ );
+ 
++bool _isActiveSessionStatus(SessionStatus status) {
++  return status == SessionStatus.waiting || status == SessionStatus.sending;
++}
++
+ class HandleAppStartArgumentsAction extends AsyncGlobalAction {
+   final List<String> args;
+ 
+@@ -25,6 +32,19 @@ class HandleAppStartArgumentsAction extends AsyncGlobalAction {
+       return;
+     }
+ 
++    // Close already-ended sessions before loading new files so SendNotifier.closeSession
++    // does not clear the newly added selection afterwards.
++    final serverState = ref.read(serverProvider);
++    final receiveSession = serverState?.session;
++    if (receiveSession != null && !_isActiveSessionStatus(receiveSession.status)) {
++      ref.notifier(serverProvider).closeSession();
++    }
++    for (final session in ref.read(sendProvider).values.toList()) {
++      if (!_isActiveSessionStatus(session.status)) {
++        ref.notifier(sendProvider).closeSession(session.sessionId);
++      }
++    }
++
+     DialogRoute<void>? progress;
+     final timer = Timer(const Duration(milliseconds: 300), () {
+       final navigator = ref.read(navigationProvider).key.currentState;
+@@ -34,11 +54,9 @@ class HandleAppStartArgumentsAction extends AsyncGlobalAction {
+         unawaited(navigator.push(route));
+       }
+     });
++    bool filesAdded = false;
+     try {
+-      final filesAdded = await ref.redux(selectedSendingFilesProvider).dispatchAsyncTakeResult(LoadSelectionFromArgsAction(args));
+-      if (filesAdded) {
+-        ref.redux(homePageControllerProvider).dispatch(ChangeTabAction(HomeTab.send));
+-      }
++      filesAdded = await ref.redux(selectedSendingFilesProvider).dispatchAsyncTakeResult(LoadSelectionFromArgsAction(args));
+     } finally {
+       timer.cancel();
+       final route = progress;
+@@ -46,5 +64,14 @@ class HandleAppStartArgumentsAction extends AsyncGlobalAction {
+         route.navigator!.removeRoute(route);
+       }
+     }
++
++    if (filesAdded) {
++      final hasActiveReceive = ref.read(serverProvider)?.session != null;
++      final hasActiveSend = ref.read(sendProvider).values.any((s) => _isActiveSessionStatus(s.status));
++      if (!hasActiveReceive && !hasActiveSend && ref.read(serverProvider)?.web == null) {
++        ref.global.dispatch(NavigateAction.popUntilRoot());
++      }
++      ref.redux(homePageControllerProvider).dispatch(ChangeTabAction(HomeTab.send));
++    }
+   }
+ }
+diff --git a/app/lib/provider/selection/selected_sending_files_provider.dart b/app/lib/provider/selection/selected_sending_files_provider.dart
+index ae2aa15..a22fbd8 100644
+--- a/app/lib/provider/selection/selected_sending_files_provider.dart
++++ b/app/lib/provider/selection/selected_sending_files_provider.dart
+@@ -296,6 +296,10 @@ class LoadSelectionFromArgsAction extends AsyncReduxActionWithResult<SelectedSen
+     bool nextShare = false;
+     bool nextText = false;
+     for (final arg in args) {
++      if (!nextShare && !nextText && arg == '--replace') {
++        dispatch(ClearSelectionAction());
++        continue;
++      }
+       if (arg == '--share') {
+         nextShare = true;
+         continue;
+diff --git a/app/lib/widget/watcher/window_watcher.dart b/app/lib/widget/watcher/window_watcher.dart
+index 315ee28..1db9d74 100644
+--- a/app/lib/widget/watcher/window_watcher.dart
++++ b/app/lib/widget/watcher/window_watcher.dart
+@@ -1,12 +1,17 @@
+ import 'dart:async';
+ import 'package:flutter/material.dart';
+ import 'package:localsend_app/provider/animation_provider.dart';
++import 'package:localsend_app/provider/network/send_provider.dart';
++import 'package:localsend_app/provider/network/server/server_provider.dart';
++import 'package:localsend_app/provider/selection/selected_sending_files_provider.dart';
+ import 'package:localsend_app/provider/settings_provider.dart';
+ import 'package:localsend_app/provider/window_dimensions_provider.dart';
+ import 'package:localsend_app/util/native/exit_helper.dart';
+ import 'package:localsend_app/util/native/platform_check.dart';
+ import 'package:localsend_app/util/native/tray_helper.dart';
++import 'package:localsend_isolates/model/session_status.dart';
+ import 'package:logging/logging.dart';
++import 'package:refena_flutter/addons.dart';
+ import 'package:refena_flutter/refena_flutter.dart';
+ import 'package:window_manager/window_manager.dart';
+ 
+@@ -87,6 +92,38 @@ class _WindowWatcherState extends State<WindowWatcher> with WindowListener, Refe
+     await _dimensionsController?.storeSize(windowSize: windowSize);
+   }
+ 
++  bool _isActiveSessionStatus(SessionStatus status) {
++    return status == SessionStatus.waiting || status == SessionStatus.sending;
++  }
++
++  Future<void> _resetIdleStateBeforeHide() async {
++    final serverState = ref.read(serverProvider);
++    final receiveSession = serverState?.session;
++    if (receiveSession != null) {
++      if (receiveSession.message != null && receiveSession.status == SessionStatus.waiting) {
++        await ref.notifier(serverProvider).acceptFileRequest({});
++      } else if (!_isActiveSessionStatus(receiveSession.status)) {
++        ref.notifier(serverProvider).closeSession();
++      }
++    }
++
++    for (final session in ref.read(sendProvider).values.toList()) {
++      if (!_isActiveSessionStatus(session.status)) {
++        ref.notifier(sendProvider).closeSession(session.sessionId);
++      }
++    }
++
++    final hasActiveSend = ref.read(sendProvider).values.any((s) => _isActiveSessionStatus(s.status));
++    if (!hasActiveSend) {
++      ref.redux(selectedSendingFilesProvider).dispatch(ClearSelectionAction());
++    }
++
++    final hasActiveReceive = ref.read(serverProvider)?.session != null;
++    if (!hasActiveReceive && !hasActiveSend && ref.read(serverProvider)?.web == null) {
++      ref.global.dispatch(NavigateAction.popUntilRoot());
++    }
++  }
++
+   @override
+   Future<void> onWindowClose() async {
+     final windowOffset = await windowManager.getPosition();
+@@ -99,6 +136,7 @@ class _WindowWatcherState extends State<WindowWatcher> with WindowListener, Refe
+ 
+     try {
+       if (ref.read(settingsProvider).minimizeToTray) {
++        await _resetIdleStateBeforeHide();
+         await hideToTray();
+       } else {
+         await destroyTray();
