@@ -58,9 +58,9 @@ with open(os.environ['TEST_CALLS'], 'a') as log:
         'argv': [name, *sys.argv[1:]],
         'graphics_provider': os.environ.get('STEAM_COMPAT_GRAPHICS_PROVIDER'),
     }) + '\\n')
-if name == 'muvm':
-    assert sys.argv[1:3] == ['--', 'FEXBash']
-    os.execv(shutil.which('FEXBash'), sys.argv[2:])
+if name in ('muvm', 'dbus-run-session'):
+    assert sys.argv[1] == '--'
+    os.execv(shutil.which(sys.argv[2]), sys.argv[2:])
 if name == 'FEXBash':
     os.execv('/bin/bash', ['/bin/bash', *sys.argv[1:]])
 sys.exit(int(os.environ.get('TEST_EXIT', '0')))
@@ -105,7 +105,7 @@ class SteamLauncherTests(unittest.TestCase):
         )
         for name in ['mkdir', 'cat', 'python3']:
             (self.tools / name).symlink_to(shutil.which(name))
-        for name in ['uname', 'getconf', 'userpages', 'muvm', 'FEXBash', 'steam']:
+        for name in ['uname', 'getconf', 'userpages', 'muvm', 'dbus-run-session', 'FEXBash', 'steam']:
             self.mock(self.tools / name)
         self.fex_launcher = self.user_home / '.local/share/fex-steam/steam-launcher/bin_steam.sh'
         self.mock(self.fex_launcher)
@@ -148,9 +148,11 @@ class SteamLauncherTests(unittest.TestCase):
 
     def assert_fex(self, calls, flags, user_args):
         args = [str(self.fex_launcher), *flags, *user_args]
+        fex = ['FEXBash', '-c', 'exec "$@"', 'omarchy-steam', *args]
         self.assertEqual(calls, [
-            ['muvm', '--', 'FEXBash', '-c', 'exec "$@"', 'omarchy-steam', *args],
-            ['FEXBash', '-c', 'exec "$@"', 'omarchy-steam', *args],
+            ['muvm', '--', 'dbus-run-session', '--', *fex],
+            ['dbus-run-session', '--', *fex],
+            fex,
             ['bin_steam.sh', *flags, *user_args],
         ])
 
