@@ -4,8 +4,7 @@
 Preflight validates configuration and paths before writing. The existing configuration, Docker
 access and the Workbench context list are inspected first; only once they are
 accepted does the helper back up and rewrite ~/.nvwb state and enable the
-per-user system service. The exact privileged commands are the two systemctl
-calls at the end; see README.md for the authorization they need.
+user service. Only previously configured system instances use legacy authorization.
 """
 import argparse
 import datetime
@@ -18,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import yaml
+from spark_engine import Engine, RUNTIME, SYSTEMCTL, native_ready
 
 CLI = '/usr/lib/nvwb-spark/nvwb-cli'
 LINKS = {
@@ -26,7 +26,18 @@ LINKS = {
     'credential-manager': '/opt/NVIDIA AI Workbench/resources/bin/credential-manager',
 }
 HOME_ROOT = Path('/home')
-SYSTEMCTL = ['/usr/bin/sudo', '-n', '/usr/bin/systemctl']
+PCI_DEVICES = Path('/sys/bus/pci/devices')
+
+
+def gb10_present(devices=PCI_DEVICES):
+    for device in devices.iterdir():
+        try:
+            ids = tuple((device / name).read_text().strip() for name in ('vendor', 'device'))
+        except OSError:
+            continue
+        if ids == ('0x10de', '0x2e12'):
+            return True
+    return False
 
 
 def fail(message):
@@ -39,12 +50,14 @@ def state_paths(base, home):
             + [home / n for n in ('.bashrc', '.zshrc')])
 
 
-def preflight(user, home):
+def preflight(user, home, configure_runtime):
     """Validate account, configuration, Docker access and contexts without writing."""
     if os.geteuid() == 0:
         fail('run as the desktop user, not root')
     if home != HOME_ROOT / user:
         fail('this Spark service template requires a /home/<username> home directory')
+    if not gb10_present():
+        fail('this package supports only NVIDIA GB10 systems such as the DGX Spark')
     base = home / '.nvwb'
     for directory in (base, base / 'bin', base / 'spark-backups'):
         if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
@@ -63,13 +76,33 @@ def preflight(user, home):
     for key in ('container', 'service'):
         if key in config and not isinstance(config[key], dict):
             fail(f'{key} in {config_file} must be a mapping')
-    runtime = config.get('container', {}).get('runtime')
-    if runtime not in (None, '', 'docker'):
+    if config.get('service', {}).get('working_dir') not in (None, '', str(base)):
+        fail('existing service working directory points elsewhere; inspect it before migration')
+    if any(config.get('container', {}).get(key) not in (None, '', 'docker') for key in ('runtime', 'buildtime')):
         fail('existing non-Docker runtime requires a deliberate migration')
-    groups = subprocess.check_output(['/usr/bin/id', '-nG', user], text=True).split()
-    if 'docker' not in groups:
-        fail('docker-group membership is required for the native backend')
-    subprocess.run(['/usr/bin/newgrp', 'docker', '-c', '/usr/bin/docker info >/dev/null'], check=True)
+    engine = Engine(home)
+    if engine.rootless:
+        state = subprocess.run([SYSTEMCTL, 'show', '--property=ActiveState', '--value', engine.legacy_unit],
+                               stdout=subprocess.PIPE, text=True, check=True)
+        if state.stdout.strip() not in ('inactive', 'failed'):
+            fail(f'stop the previous {engine.legacy_unit} before switching to the user service')
+        subprocess.run([SYSTEMCTL, '--user', 'is-active', '--quiet', 'docker.service'], check=True)
+        # Toolkit 1.20.3+ can generate in-memory CDI specs at runtime on NVML
+        # systems. Check discovery as the user; do not change global cgroup policy.
+        cdi = subprocess.run(['/usr/bin/nvidia-ctk', 'cdi', 'generate', '--mode=nvml', '--format=json', '--output='],
+                             stdout=subprocess.PIPE, text=True, check=True)
+        spec = json.loads(cdi.stdout)
+        if spec.get('kind') != 'nvidia.com/gpu' or not any(d.get('name') == '0' for d in spec.get('devices', [])):
+            fail('the NVIDIA toolkit could not discover a GPU as this user')
+    info = engine.info()
+    register = not engine.runtime_ready(info)
+    if register:
+        if not engine.rootless:
+            fail('legacy system Docker lacks its NVIDIA runtime; initialize rootless Docker before setup')
+        if not configure_runtime:
+            fail('rerun with --configure-runtime to register NVIDIA and restart your user Docker service')
+        if info.get('ContainersRunning') != 0 or info.get('ContainersPaused') != 0:
+            fail('stop your containers before restarting rootless Docker')
     # The packaged CLI reads ~/.nvwb/contexts.json; nothing has been written yet.
     listing = subprocess.run([CLI, 'list', 'contexts', '-o', 'json'], capture_output=True, text=True, check=True)
     response = json.loads(listing.stdout) if listing.stdout.strip() else {}
@@ -78,7 +111,7 @@ def preflight(user, home):
     local = next((c for c in contexts if c.get('name') == 'local'), None)
     if local and (local.get('hostname') != 'localhost' or local.get('workbenchDir') != str(base)):
         fail('existing local context points elsewhere; inspect it before migration')
-    return {'base': base, 'config': config, 'local': local}
+    return {'base': base, 'config': config, 'local': local, 'engine': engine, 'register': register}
 
 
 def write_private(path, text):
@@ -94,6 +127,36 @@ def write_private(path, text):
         raise
 
 
+def register_runtime(engine, backup):
+    """Stage the toolkit's change and accept only a single runtime addition."""
+    path = engine.home / '.config/docker/daemon.json'
+    if path.is_symlink() or not path.is_file():
+        fail(f'expected a regular file at {path}')
+    original = path.read_bytes()
+    expected = json.loads(original)
+    runtimes = expected.setdefault('runtimes', {})
+    if not isinstance(runtimes, dict):
+        fail(f'invalid runtimes in {path}')
+    if 'nvidia' in runtimes:
+        if runtimes['nvidia'] not in ({'path': RUNTIME, 'args': []}, {'path': 'nvidia-container-runtime', 'args': []}):
+            fail(f'custom NVIDIA runtime in {path}; inspect it before setup')
+    else:
+        runtimes['nvidia'] = {'path': RUNTIME, 'args': []}
+        with tempfile.TemporaryDirectory(dir=path.parent) as directory:
+            staged = Path(directory) / 'daemon.json'
+            staged.write_bytes(original)
+            subprocess.run(['/usr/bin/nvidia-ctk', 'runtime', 'configure', '--runtime=docker',
+                            f'--config={staged}', f'--nvidia-runtime-path={RUNTIME}'], check=True)
+            if json.loads(staged.read_bytes()) != expected or path.read_bytes() != original:
+                fail('unexpected Docker configuration change; inspect daemon.json before retrying')
+            shutil.copy2(path, backup / 'daemon.json')
+            shutil.copymode(path, staged)
+            staged.replace(path)
+    subprocess.run([SYSTEMCTL, '--user', 'restart', 'docker.service'], check=True)
+    if not engine.runtime_ready(engine.info()):
+        fail('the restarted user Docker service did not load the NVIDIA runtime')
+
+
 def configure(user, home, plan):
     """Apply the accepted plan; existing files are copied to a timestamped backup first."""
     base, config = plan['base'], plan['config']
@@ -106,6 +169,9 @@ def configure(user, home, plan):
         if path.exists() or path.is_symlink():
             shutil.copy2(path, backup / path.name, follow_symlinks=False)
     print('Recovery backup:', backup, file=sys.stderr)
+    engine = plan['engine']
+    if plan['register']:
+        register_runtime(engine, backup)
     # The vendor service reads this file but does not create it on first serve.
     # Preserve existing projects; create only the empty inventory on a new account.
     if not (base / 'inventory.json').exists():
@@ -129,19 +195,24 @@ def configure(user, home, plan):
         subprocess.run([cli, 'create', 'context', 'local', 'localhost', '--context-workbench-dir', str(base),
                         '--description', 'Native Arch ARM'], check=True)
     subprocess.run([cli, 'internal', 'install-hook', user, str(os.getuid()), str(os.getgid())], check=True)
-    # The unit file was installed by pacman, whose systemd hook already reloaded
-    # the manager; only this user's instance needs enabling and starting.
-    unit = f'nvwb-spark@{user}.service'
-    subprocess.run([*SYSTEMCTL, 'enable', unit], check=True)
-    subprocess.run([*SYSTEMCTL, 'start', unit], check=True)
-    write_private(base / 'spark-ready', '1\n')
+    # Check the user/version endpoint and vendor host capabilities, not just
+    # whether systemd could execute the wrapper.
+    subprocess.run([CLI, 'internal', 'ensure-context-ready', 'local'], check=True)
+    result = subprocess.run([LINKS['wb-svc'], 'info'], stdout=subprocess.PIPE, text=True, check=True)
+    if not native_ready(json.loads(result.stdout), engine.rootless) or not engine.active():
+        fail(f'Workbench did not verify Docker and GPU capabilities; inspect {engine.unit} and wb-svc info')
+    engine.control('enable').check_returncode()
+    write_private(base / 'spark-ready', engine.marker + '\n')
     return backup
 
 
 def main(argv=None):
-    argparse.ArgumentParser(description='Configure the native NVIDIA AI Workbench backend for this user.').parse_args(argv)
+    parser = argparse.ArgumentParser(description='Configure the native NVIDIA AI Workbench backend for this user.')
+    parser.add_argument('--configure-runtime', action='store_true',
+                        help='allow registering NVIDIA and restarting the idle user Docker service if needed')
+    args = parser.parse_args(argv)
     user, home = getpass.getuser(), Path.home()
-    plan = preflight(user, home)
+    plan = preflight(user, home, args.configure_runtime)
     backup = configure(user, home, plan)
     print('Native Workbench configured; existing files backed up under', backup)
     return 0

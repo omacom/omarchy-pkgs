@@ -1,33 +1,17 @@
-"""Authorization cannot select another account or grant arbitrary service control."""
+"""No privilege grants or fallback from a user daemon to the system socket."""
 import json
+import os
 from pathlib import Path
+import stat
+import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from helpers import load_script
+import spark_engine
 
-module = load_script('nvwb-spark-authorize')
-
-
-class Authorization(unittest.TestCase):
-    def test_bad_names_are_rejected_before_lookup(self):
-        with patch.object(module.pwd, 'getpwnam') as lookup:
-            for name in ('', 'root ALL', 'alice*', '../alice', 'alice,root', 'alice\\nroot'):
-                with self.assertRaises(ValueError):
-                    module.account({'SUDO_USER': name, 'SUDO_UID': '1000'})
-            lookup.assert_not_called()
-
-    def test_identity_and_home_must_match(self):
-        for uid, home, sudo_uid in ((0, '/home/alice', '0'), (1000, '/srv/alice', '1000'), (1000, '/home/alice', '1001')):
-            with patch.object(module.pwd, 'getpwnam', return_value=SimpleNamespace(pw_uid=uid, pw_dir=home)):
-                with self.assertRaises(ValueError):
-                    module.account({'SUDO_USER': 'alice', 'SUDO_UID': sudo_uid})
-
-    def test_policy_is_limited_to_own_packaged_unit(self):
-        rule = module.policy('alice')
-        self.assertEqual(rule, 'alice ALL=(root) NOPASSWD: /usr/bin/systemctl enable nvwb-spark@alice.service, /usr/bin/systemctl start nvwb-spark@alice.service, /usr/bin/systemctl stop nvwb-spark@alice.service\n')
-        self.assertNotIn('*', rule)
+module = load_script('nvwb-spark-setup')
 
 
 class Platform(unittest.TestCase):
@@ -44,65 +28,78 @@ class Platform(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             self.assertTrue(module.gb10_present(self.devices(Path(temp), ('0x8086', '0x2e12'), ('0x10de', '0x2e12'))))
         with tempfile.TemporaryDirectory() as temp:
-            # An N1x GPU and a GB10 device ID under another vendor are not a GB10.
             self.assertFalse(module.gb10_present(self.devices(Path(temp), ('0x10de', '0x2e06'), ('0x8086', '0x2e12'))))
 
-
     def test_other_machines_are_refused_before_any_change(self):
-        with patch.object(module.os, 'geteuid', return_value=0), patch.object(module.sys, 'argv', ['authorize']), \
-                patch.object(module, 'gb10_present', return_value=False), \
-                patch.object(module, 'account') as account, patch.object(module.subprocess, 'run') as run:
-            with self.assertRaises(SystemExit):
-                module.main()
-            account.assert_not_called()
+        with patch.object(module.os, 'geteuid', return_value=1000), patch.object(module, 'gb10_present', return_value=False), \
+                patch.object(module.subprocess, 'run') as run:
+            with self.assertRaisesRegex(SystemExit, 'GB10'):
+                module.preflight('alice', Path('/home/alice'), True)
             run.assert_not_called()
 
 
-class Docker(unittest.TestCase):
-    def run_configure(self, active, runtimes):
-        calls = []
+class Authorization(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name) / 'alice'
+        self.machine = Path(temp.name) / 'machine'
+        self.machine.mkdir()
+        self.marker = self.home / spark_engine.USER_MARKER
+        self.marker.parent.mkdir(parents=True)
+        self.ready = self.home / '.nvwb/spark-ready'
+        self.ready.parent.mkdir()
+        self.enterContext(patch.object(spark_engine, 'MACHINE', self.machine))
+        self.enterContext(patch.object(os, 'geteuid', return_value=1001))
+        self.enterContext(patch.dict(os.environ, DOCKER_HOST='tcp://elsewhere', DOCKER_CONTEXT='remote',
+                                    DOCKER_TLS_VERIFY='1', XDG_RUNTIME_DIR='/run/user/9999'))
+        self.run_command = self.enterContext(patch.object(subprocess, 'run'))
 
-        def run(command, check=False, capture_output=False, text=False):
-            calls.append(command[1] if command[0] == '/usr/bin/systemctl' else command[0])
-            if command[0] == '/usr/bin/docker':
-                self.assertEqual(command[1:3], ['--host', 'unix:///run/docker.sock'])
-            if command[1] == 'is-active':
-                return SimpleNamespace(returncode=0 if active else 3)
-            if command[0] == '/usr/bin/docker':
-                return SimpleNamespace(stdout=json.dumps(runtimes) + '\n')
-            return SimpleNamespace(returncode=0)
+    def test_missing_or_incomplete_migration_never_selects_system_docker(self):
+        with self.assertRaises(SystemExit):
+            spark_engine.Engine(self.home)
+        self.ready.write_text('1\n')
+        for name in ('enabled', 'migration-owner'):
+            marker = self.machine / name
+            marker.touch()
+            with self.assertRaises(SystemExit):
+                spark_engine.Engine(self.home)
+            marker.unlink()
+        self.ready.write_text('rootless\n')
+        with self.assertRaises(SystemExit):
+            spark_engine.Engine(self.home)
+        self.run_command.assert_not_called()
 
-        with patch.object(module.subprocess, 'run', side_effect=run):
-            module.configure_docker()
-        return calls
+    def test_existing_legacy_service_stays_pinned_until_account_initialization(self):
+        self.ready.write_text('1\n')
+        legacy = spark_engine.Engine(self.home)
+        self.assertEqual(os.environ['DOCKER_HOST'], 'unix:///run/docker.sock')
+        legacy.control('stop')
+        self.run_command.assert_called_once_with(['/usr/bin/sudo', '-n', '/usr/bin/systemctl', 'stop', 'nvwb-spark@alice.service'])
+        self.marker.touch()
+        user = spark_engine.Engine(self.home)
+        self.assertFalse(user.configured)
+        self.assertEqual(os.environ['DOCKER_HOST'], 'unix:///run/user/1001/docker.sock')
+        user.control('start')
+        self.run_command.assert_called_with(['/usr/bin/systemctl', '--user', 'start', 'nvwb-spark.service'])
 
-    def test_running_daemon_without_the_runtime_restarts(self):
-        # Also the retry after an interrupted restart: the file already holds
-        # the runtime, but the running daemon has not loaded it.
-        self.assertEqual(self.run_configure(True, {'runc': {}}),
-                         ['/usr/bin/nvidia-ctk', 'is-active', '/usr/bin/docker', 'restart'])
+    def test_root_or_wrong_socket_owner_cannot_probe_user_engine(self):
+        self.marker.touch()
+        with patch.object(os, 'geteuid', return_value=0), self.assertRaises(SystemExit):
+            spark_engine.Engine(self.home)
+        engine = spark_engine.Engine(self.home)
+        for mode, uid in ((stat.S_IFSOCK, 0), (stat.S_IFLNK, 1001), (stat.S_IFREG, 1001)):
+            with patch.object(Path, 'lstat', return_value=SimpleNamespace(st_mode=mode, st_uid=uid)), self.assertRaises(SystemExit):
+                engine.info()
+        self.run_command.assert_not_called()
 
-    def test_running_daemon_with_the_runtime_keeps_running(self):
-        self.assertEqual(self.run_configure(True, {'nvidia': {}, 'runc': {}}),
-                         ['/usr/bin/nvidia-ctk', 'is-active', '/usr/bin/docker'])
-
-    def test_stopped_daemon_is_not_started(self):
-        self.assertEqual(self.run_configure(False, {}), ['/usr/bin/nvidia-ctk', 'is-active'])
-
-    def test_runtime_is_registered_before_access_is_granted(self):
-        steps = []
-        with tempfile.TemporaryDirectory() as temp:
-            policy_file = tempfile.mkstemp(dir=temp)
-            with patch.object(module.os, 'geteuid', return_value=0), patch.object(module.sys, 'argv', ['authorize']), \
-                    patch.object(module, 'gb10_present', return_value=True), \
-                    patch.object(module, 'account', return_value=SimpleNamespace(pw_name='alice')), \
-                    patch.object(module.tempfile, 'mkstemp', return_value=policy_file), \
-                    patch.object(module.subprocess, 'run', side_effect=lambda command, check: steps.append(command[0])), \
-                    patch.object(module, 'configure_docker', side_effect=lambda: steps.append('docker')), \
-                    patch.object(module.os, 'replace', side_effect=lambda *_: steps.append('grant')):
-                module.main()
-        self.assertEqual(steps, ['/usr/bin/visudo', 'docker', '/usr/bin/usermod', 'grant'])
-
-
-if __name__ == '__main__':
-    unittest.main()
+    def test_user_endpoint_rejects_rootful_server_and_ambient_context(self):
+        self.marker.touch()
+        engine = spark_engine.Engine(self.home)
+        self.assertNotIn('DOCKER_CONTEXT', os.environ)
+        self.assertNotIn('DOCKER_TLS_VERIFY', os.environ)
+        self.run_command.return_value.stdout = json.dumps({'ServerVersion': '29', 'SecurityOptions': ['name=seccomp']})
+        with patch.object(Path, 'lstat', return_value=SimpleNamespace(st_mode=stat.S_IFSOCK, st_uid=1001)):
+            with self.assertRaisesRegex(SystemExit, 'expected Docker daemon'):
+                engine.info()
+        self.assertEqual(self.run_command.call_args.args[0][:3], ['/usr/bin/docker', '--host', 'unix:///run/user/1001/docker.sock'])
