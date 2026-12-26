@@ -1081,8 +1081,8 @@ class UpgradeLifecycleTests(unittest.TestCase):
             self.assertIn(f'{h.provider}/mnt', h.load()['mounts'])
 
     def test_child_submount_under_rootfs_aborts_upgrade_but_allows_retry_and_removal(self):
-        with tempfile.TemporaryDirectory(prefix='mesa rootfs_sub ') as tmp:
-            h = UpgradeHarness(Path(tmp))
+        def make_fixture(tmp_dir: str):
+            h = UpgradeHarness(Path(tmp_dir))
             layer = h.enable_erofs_mode()
             erofs_opts = f'ro,nosuid,nodev,relatime,lowerdir={layer}:/usr/share/guestos/fex-mesa,uuid=on'
             child = f'{h.rootfs}/usr/lib32'
@@ -1096,6 +1096,10 @@ class UpgradeLifecycleTests(unittest.TestCase):
             h.state['busy_targets'] = [str(h.provider), str(layer), str(h.rootfs)]
             h.write_managed_config()
             h._save()
+            return h, layer, child
+
+        with tempfile.TemporaryDirectory(prefix='mesa rootfs_sub ') as tmp:
+            h, layer, child = make_fixture(tmp)
 
             # Upgrade must abort BEFORE stopping the service so post-transaction
             # rebind cannot overmount and hide the child mount beneath $ROOTFS.
@@ -1128,20 +1132,7 @@ class UpgradeLifecycleTests(unittest.TestCase):
         # Removal does not overmount $ROOTFS, so a child mount under $ROOTFS
         # must NOT block pre-remove (and remains untouched on busy $ROOTFS).
         with tempfile.TemporaryDirectory(prefix='mesa rootfs_sub_rm ') as tmp:
-            h = UpgradeHarness(Path(tmp))
-            layer = h.enable_erofs_mode()
-            erofs_opts = f'ro,nosuid,nodev,relatime,lowerdir={layer}:/usr/share/guestos/fex-mesa,uuid=on'
-            child = f'{h.rootfs}/usr/lib32'
-            h.state['unit_state'] = 'active'
-            h.state['enabled'] = True
-            h.state['loop_back']['/dev/loop10'] = {'file': str(h.image), 'ino': h.image.stat().st_ino}
-            h.state['mounts'][str(layer)] = [mnt(90, 10, 'erofs', '/', 'ro,nosuid,nodev', source='/dev/loop10')]
-            h.state['mounts'][str(h.provider)] = [mnt(100, 10, 'overlay', '/', erofs_opts)]
-            h.state['mounts'][str(h.rootfs)] = [mnt(101, 10, 'overlay', '/', erofs_opts)]
-            h.state['mounts'][child] = [mnt(151, 101, 'ext4', '/', CUSTOM_EXT4_OPTS, source='/dev/sdb2')]
-            h.state['busy_targets'] = [str(h.provider), str(layer), str(h.rootfs)]
-            h.write_managed_config()
-            h._save()
+            h, _layer, child = make_fixture(tmp)
 
             r_rm = h.run_ctl('pre-remove')
             self.assertEqual(r_rm.returncode, 0, r_rm.stderr)
