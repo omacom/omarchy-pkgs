@@ -544,8 +544,46 @@ class SyncRebuildsTest(unittest.TestCase):
         self.stub_curl(root)
         res = self.run_sync(root)
         self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
-        self.assertIn("Unresolved empty depends entry for x86_64", res.stdout + res.stderr)
+        self.assertIn("Empty dependency entry in depends", res.stdout + res.stderr)
         for pkg in (pkgbase_blank, split_blank):
+            self.assertEqual(self.pkgrel_of(pkg), "1")
+            self.assertNotIn("rebuilt_against", self.meta_of(pkg))
+
+    def test_split_lone_empty_depends_string_fails(self) -> None:
+        root = self.make_root("split-empty-str")
+        split_empty = self.add_pkg(root, "t-split-empty", "1", {"source": "local", "rebuild_on": ["libtsm"]})
+        (split_empty / "PKGBUILD").write_text(
+            "pkgbase=t-split-empty\n"
+            "pkgname=(t-split-empty t-split-empty-data)\n"
+            "pkgver=1.0\n"
+            "pkgrel=1\n"
+            "arch=(x86_64)\n"
+            "depends=(libtsm)\n"
+            "package_t-split-empty-data() {\n"
+            "  depends=('')\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        arch_empty = self.add_pkg(root, "t-arch-empty", "1", {"source": "local", "rebuild_on": ["libtsm"]})
+        (arch_empty / "PKGBUILD").write_text(
+            "pkgbase=t-arch-empty\n"
+            "pkgname=(t-arch-empty t-arch-empty-data)\n"
+            "pkgver=1.0\n"
+            "pkgrel=1\n"
+            "arch=(x86_64)\n"
+            "depends=(libtsm)\n"
+            "package_t-arch-empty-data() {\n"
+            "  depends_x86_64=('')\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        self.stub_pacman(root, {"libtsm": "4.8.1-1"})
+        self.stub_curl(root)
+        res = self.run_sync(root)
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn("Empty dependency entry in depends", res.stdout + res.stderr)
+        self.assertIn("Empty dependency entry in depends_x86_64", res.stdout + res.stderr)
+        for pkg in (split_empty, arch_empty):
             self.assertEqual(self.pkgrel_of(pkg), "1")
             self.assertNotIn("rebuilt_against", self.meta_of(pkg))
 
