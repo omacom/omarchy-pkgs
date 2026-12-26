@@ -473,7 +473,7 @@ for a cancelled one, [check the channel](#check-that-a-version-is-live).
 | `rebuild` | No artifact existed; built during this run |
 | `already-published` | `edge` already held this version; nothing done |
 | `build-failed` | No artifact: the build failed, or the artifact expired |
-| `artifact-download-failed` | The artifact exists but could not be fetched or unpacked |
+| `artifact-download-failed` | The artifact could not be looked up, fetched, or unpacked |
 | `built`, `native-rebuild`, `native-build-failed` | Written by earlier versions of the workflow: built during the run, or failed to |
 
 `slots[].status` is `published` or `failed`. An empty `slots` means the run
@@ -560,6 +560,7 @@ for an older run, rerun only while master still holds every recipe it planned.
 | `rebuild` | `Makepkg failed for <package>` | The recipe does not build. Fix it in a PR. Meanwhile publish the other packages of that merge: `gh workflow run publish.yml -f packages="<the healthy ones>"` |
 | `rebuild` | an error before the package build starts: the builder image, a mirror, the network | Not the recipe. Rerun: `gh run rerun <run-id> --failed` |
 | `publish`, step "Collect artifacts" | `no artifact from the rebuild job` | Either that package's build failed (see the `rebuild` job), or its artifact expired mid-run. For the second, rerun every job: `gh run rerun <run-id>` |
+| `publish`, step "Collect artifacts" | `artifact lookup failed` | Transient GitHub API error or rate limit: rerun `gh run rerun <run-id> --failed`. If a referenced PR build run was deleted, check which packages and channels still need publication and bump `pkgrel` in a reviewed PR for all unpublished or partially published packages from that merge so builds, signing, and publish run fresh |
 | `publish`, step "Collect artifacts" | the artifact could not be downloaded or unpacked | Rerun: `gh run rerun <run-id> --failed`. If it fails again the artifact is bad: bump `pkgrel` in a PR to get a fresh build |
 | `publish`, step "Publish" | `Already published with DIFFERENT bytes, refusing to overwrite` | That version is already out with other contents. Bump `pkgrel` in a PR |
 | `publish`, step "Publish" | `its artifact has no files with pkgbase <base>` | The build produced packages under another pkgbase than the recipe declares. Fix the recipe's `pkgbase`/`pkgname` in a PR |

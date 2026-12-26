@@ -58,7 +58,7 @@ def check_artifact_curls():
                 for line in re.sub(r"\\\n", " ", text).splitlines():
                     if re.search(r"(?:^|[\s(`])curl(?=\s)", line) and ("/actions/artifacts" in line or "artifact.zip" in line):
                         cmds.append((wf.name, line))
-    check(len(cmds) >= 4, f"expected >=4 artifact curl commands, found {len(cmds)}")
+    check(len(cmds) >= 2, f"expected >=2 artifact curl commands, found {len(cmds)}")
     for name, cmd in cmds:
         check(len(re.findall(r"(?:^|[\s(`])curl(?=\s)", cmd)) == 1, f"{name}: expected 1 curl per line")
         check(not re.search(r"(?:^|\s)--retry-all-errors(?=\s|$)", cmd), f"{name}: artifact curl must not use --retry-all-errors")

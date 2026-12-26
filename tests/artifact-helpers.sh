@@ -79,3 +79,46 @@ out=$(printf 'ghost ghost x86_64 edge x86_64\n' | plan_slots "$T/map" "$T/slots/
 echo "ghost x86_64" > "$T/skip"
 out=$(printf 'ghost ghost x86_64 edge x86_64\n' | plan_slots "$T/map" "$T/slots/edge" "$T/skip" 2>&1) \
   && [[ -z $out ]] && pass "plan_slots: an already-published entry may have no files" || fail "already-published: ${out:-accepted with output}"
+
+# ---- unpack_packages: member name and file-type validation ------------------
+assert_unpack_refused() {
+  local label=$1 art_dir=$2 want=$3 err; local dest="$T/refuse_${label//[^a-zA-Z0-9]/_}" err
+  mkdir -p "$dest"
+  if err=$(unpack_packages "$art_dir" "$dest" 2>&1); then
+    fail "$label was accepted"
+  fi
+  [[ "$err" == *"$want"* ]] || fail "$label wrong error: $err"
+  [[ -z "$(ls -A "$dest")" ]] || fail "$label wrote files to $dest: $(ls -A "$dest")"
+  pass "$label refused"
+}
+
+mkdir -p "$T/bad_sub/sub"
+echo x > "$T/bad_sub/sub/$PLAIN"
+tar -cf "$T/bad_sub/packages.tar" -C "$T/bad_sub" "sub/$PLAIN"
+assert_unpack_refused "subdirectory tar member" "$T/bad_sub" "unpack_packages: unexpected tar member: sub/$PLAIN"
+
+mkdir -p "$T/bad_name"
+echo x > "$T/bad_name/not-a-package.sh"
+tar -cf "$T/bad_name/packages.tar" -C "$T/bad_name" "not-a-package.sh"
+assert_unpack_refused "non-package tar member" "$T/bad_name" "unpack_packages: unexpected tar member: not-a-package.sh"
+
+mkdir -p "$T/bad_link"
+ln -s /etc/passwd "$T/bad_link/$PLAIN"
+tar -cf "$T/bad_link/packages.tar" -C "$T/bad_link" "$PLAIN"
+assert_unpack_refused "symlink tar member" "$T/bad_link" "unpack_packages: non-regular tar member:"
+
+mkdir -p "$T/bad_dot"
+echo x > "$T/bad_dot/.hidden-1.0-1-x86_64.pkg.tar.zst"
+tar -cf "$T/bad_dot/packages.tar" -C "$T/bad_dot" ".hidden-1.0-1-x86_64.pkg.tar.zst"
+assert_unpack_refused "dotfile tar member" "$T/bad_dot" "unpack_packages: unexpected tar member: .hidden-1.0-1-x86_64.pkg.tar.zst"
+
+TILDE='firefox-i18n-beta-161.0~rc1-1-any.pkg.tar.zst'
+mkdir -p "$T/tilde_in" "$T/tilde_art" "$T/tilde_out"
+echo tilde > "$T/tilde_in/$TILDE"
+pack_packages "$T/tilde_in" "$T/tilde_art/packages.tar" || fail "pack tilde"
+unpack_packages "$T/tilde_art" "$T/tilde_out" && [[ "$(cat "$T/tilde_out/$TILDE")" == tilde ]] \
+  && pass "tilde pkgver survives pack and unpack" || fail "tilde pkgver"
+
+mkdir -p "$T/trunc_art"
+head -c 700 "$T/tilde_art/packages.tar" > "$T/trunc_art/packages.tar"
+assert_unpack_refused "truncated tar" "$T/trunc_art" "Unexpected EOF"
