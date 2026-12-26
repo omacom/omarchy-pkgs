@@ -8,6 +8,7 @@ All Gallium drivers (`-D gallium-drivers=all`, `-D teflon=true`, `-D video-codec
 
 1. `0001-panfrost-Fix-types-of-panfrost_vdrm-functions.patch`: carried directly from Arch Linux ARM's `extra/mesa 1:26.3.1-3` for `-D panfrost-virtio=true`.
 2. `0002-freedreno-Add-chip-id-support-for-Adreno-X2-45.patch`: backport of upstream Mesa commit `02d8e720ee76` (`MR !46961`, "freedreno: Add chip-id support for Adreno X2-45" by Lakshman Chandu Kondreddy) onto `26.3.1` (dropping `main`-only `gmem_size` and `a8xx_vpc_cache_lg` fields). Without it, Freedreno OpenGL and Turnip Vulkan reject Adreno X2-45 (`0x16544060020` / `0xc144060020`) with `fd_pipe_new2: unsupported GPU id 0x0`.
+3. `0003-gallium-util-Key-the-screen-table-on-the-screen-s-own-fd.patch`: fixes a use-after-free when overlapping GBM devices share a screen, which crashed Chromium-based browsers' GPU process with `qcom-va-driver`. Not upstream as of `26.3.3`; keep it across updates until it is.
 
 ## Evidence
 
@@ -23,4 +24,4 @@ Updates are reviewed (`"review": true`):
 
 ## Retiring the carry
 
-Drop this recipe (and remove `mesa` and `vulkan-freedreno` from `release/shadowed-packages.txt`, then run `bin/release-owners`) once Arch Linux ARM ships a `mesa` release containing `02d8e720ee76`. Deleting the directory is not enough: unpublish `mesa` from `edge`, `rc`, and `stable` via `unpublish.yml` so machines move back to Arch Linux ARM's `[extra]`.
+Drop this recipe (and remove `mesa` and `vulkan-freedreno` from `release/shadowed-packages.txt`, then run `bin/release-owners`) once Arch Linux ARM ships a `mesa` release containing `02d8e720ee76` and the screen table fix. Deleting the directory is not enough: unpublish `mesa` from `edge`, `rc`, and `stable` via `unpublish.yml` so machines move back to Arch Linux ARM's `[extra]`.
