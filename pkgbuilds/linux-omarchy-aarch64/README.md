@@ -706,7 +706,7 @@ The trees of `2510`-`2532` build against this recipe's patches on 7.3 (2026-11-0
 
 ### `7.3.6-23` ARM PC rollup
 
-- `1119` (NVIDIA N1x NVMe s2idle, #4271): shut down NVMe drives during s2idle on the Surface Laptop Ultra and ASUS ProArt P16 so the drive does not stay hot and drain the battery in sleep.
+- `1119` (NVIDIA N1x NVMe s2idle, #4271): shut down NVMe drives during s2idle on NVIDIA N1x laptops (`NVDA6210` + `NVDA0200`, respecting `nvme.noacpi=1`) so the drive does not stay hot and drain the battery in sleep.
 - `2378` (eDP v8 PHY lane resistor offsets, #4309): add `edp_lane1_res_offset` and `edp_lane3_res_offset` module parameters (validated `0x00`–`0x1f`, default `0x06`) for per-unit v8 TX tuning on Surface Laptop 8.
 - `2708` (eDP seamless refresh rate, #4308): allow seamless refresh-rate switches on MSM DP/DPU when only vertical back porch changes.
 - `2983` (Hamoa EC `0x42` probe resilience): keep `qcom-hamoa-ec` probing when EC thermal-capabilities command `0x42` returns zeros or fails (such as on Lenovo IdeaPad Slim 3x), preserving `KEY_MICMUTE` and `0x20` Tj temperature reporting while falling back to fan 0 when the device tree declares `#cooling-cells`.
