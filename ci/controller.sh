@@ -48,6 +48,16 @@ MAX_AGE_MINUTES=${MAX_AGE_MINUTES:-265}
 # stuck provisioning. Left alone it counts as a runner booting, and holds a
 # queued job until MAX_AGE_MINUTES.
 MAX_BOOT_MINUTES=${MAX_BOOT_MINUTES:-10}
+# Pause droplet creation when droplets rapidly power off with no busy runners
+# (for example, a broken runner pin that fails startup immediately). Age is
+# measured at reap time (now - created_at), so 4m covers startup failures up to
+# ~3m plus up to 1m of timer polling delay; 5 failures in 1200s (20m) also
+# trips single-slot pools such as MAX_LARGE_DROPLETS=1. State lives in
+# "${LOCK}.breaker", serialized under the same flock.
+RAPID_OFF_MAX_AGE_MINUTES=${RAPID_OFF_MAX_AGE_MINUTES:-4}
+RAPID_OFF_WINDOW_SECONDS=${RAPID_OFF_WINDOW_SECONDS:-1200}
+RAPID_OFF_THRESHOLD=${RAPID_OFF_THRESHOLD:-5}
+RAPID_OFF_COOLDOWN_SECONDS=${RAPID_OFF_COOLDOWN_SECONDS:-900}
 # Runner version and SHA-256 live in runner-cloud-init.yaml.
 BUNDLED_CLOUD_INIT=$(dirname "${BASH_SOURCE[0]}")/runner-cloud-init.yaml
 # Operator public keys authorized on every builder (JSON array of strings).
@@ -88,7 +98,8 @@ gh_api() { # gh_api <path> [curl args...]
 # the counts. Delete the marked ones, carrying on past a failure; a droplet
 # already gone counts as deleted, and a deleted one leaves the snapshot.
 reap() {
-  local list doomed id status age response failed=0
+  local list doomed id status age rapid response failed=0
+  TICK_RAPID_OFF=0
   list=$(do_items "droplets?tag_name=$TAG" droplets) || return 1
   list=$(jq -sc --argjson now "$(date +%s)" \
     --argjson max_age "$((MAX_AGE_MINUTES * 60))" --argjson boot "$((MAX_BOOT_MINUTES * 60))" '
@@ -96,13 +107,16 @@ reap() {
       | .reap = (.status == "off" or .secs > $max_age or (.status == "new" and .secs > $boot)))[]' \
     <<< "$list") || return 1
   TICK_DROPLETS=$list
-  doomed=$(jq -r 'select(.reap) | "\(.id) \(.status) \(.secs / 60 | floor)"' <<< "$list") || return 1
-  while read -r id status age; do
+  doomed=$(jq -r --argjson rapid_max "$((RAPID_OFF_MAX_AGE_MINUTES * 60))" '
+    select(.reap) | "\(.id) \(.status) \(.secs / 60 | floor) \(.status == "off" and .secs <= $rapid_max)"' \
+    <<< "$list") || return 1
+  while read -r id status age rapid; do
     [[ -n $id ]] || continue
     log "deleting droplet $id (status=$status age=${age}m)"
     if response=$(do_api "droplets/$id" -X DELETE) ||
        jq -e '.id == "not_found"' <<< "$response" >/dev/null 2>&1; then
       TICK_DROPLETS=$(jq -c --argjson id "$id" 'select(.id != $id)' <<< "$TICK_DROPLETS") || return 1
+      [[ $rapid != true ]] || (( TICK_RAPID_OFF += 1 ))
     else
       log "deleting droplet $id failed: $response"
       failed=1
@@ -166,8 +180,87 @@ pool_droplets() { # pool_droplets <label>
 }
 
 busy_runners() {
-  gh_items "repos/$REPO/actions/runners" runners |
-    jq -s --arg l "$LABEL" '[.[] | select(.busy) | select(any(.labels[]; .name == $l))] | length'
+  local runners
+  if [[ -n ${TICK_RUNNERS+set} ]]; then runners=$TICK_RUNNERS; else runners=$(gh_items "repos/$REPO/actions/runners" runners) || return 1; fi
+  jq -s --arg l "$LABEL" '[.[] | select(.busy) | select(any(.labels[]; .name == $l))] | length' <<< "$runners"
+}
+
+# --- circuit breaker -------------------------------------------------------
+# Return 0 to allow droplet creation, 1 when the circuit breaker is open or
+# runner/state checks fail. State lives in "${LOCK}.breaker" (line 1: cooldown
+# end epoch or 0; remaining lines: rapid-off epochs within the window), written
+# atomically while holding LOCK's flock.
+rapid_off_breaker() {
+  local state="${LOCK}.breaker" now cutoff cooldown_until=0 busy line tmp remaining i rc=0
+  local -a events=()
+
+  if (( TICK_RAPID_OFF == 0 )) && [[ ! -f $state ]]; then
+    return 0
+  fi
+
+  now=$(date +%s) || return 1
+  if [[ -z ${TICK_RUNNERS+set} ]]; then
+    TICK_RUNNERS=$(gh_items "repos/$REPO/actions/runners" runners) || return 1
+  fi
+  busy=$(jq -s --arg l "$LABEL" --arg large "$LARGE_LABEL" \
+    '[.[] | select(.busy) | select(any(.labels[]; .name == $l or .name == $large))] | length' \
+    <<< "$TICK_RUNNERS") || return 1
+
+  # Any busy runner proves the runner binary and registration work.
+  if (( busy > 0 )); then
+    rm -f "$state"
+    return 0
+  fi
+
+  cutoff=$(( now - RAPID_OFF_WINDOW_SECONDS ))
+  if [[ -f $state ]]; then
+    {
+      IFS= read -r line || line=""
+      if [[ $line =~ ^[0-9]+$ ]]; then
+        cooldown_until=$line
+      fi
+      while IFS= read -r line; do
+        if [[ $line =~ ^[0-9]+$ ]] && (( line >= cutoff )); then
+          events+=("$line")
+        fi
+      done
+    } < "$state"
+  fi
+
+  if (( cooldown_until > now )); then
+    remaining=$(( cooldown_until - now ))
+    log "circuit breaker open: skipping droplet creation (${remaining}s left in cooldown)"
+    return 1
+  fi
+
+  if (( cooldown_until > 0 )); then
+    log "circuit breaker closed: cooldown expired, resuming droplet creation"
+    cooldown_until=0
+    events=()
+  fi
+
+  for (( i = 0; i < TICK_RAPID_OFF; i++ )); do
+    events+=("$now")
+  done
+
+  if (( ${#events[@]} >= RAPID_OFF_THRESHOLD )); then
+    cooldown_until=$(( now + RAPID_OFF_COOLDOWN_SECONDS ))
+    log "circuit breaker open: ${#events[@]} droplets powered off within ${RAPID_OFF_MAX_AGE_MINUTES}m in ${RAPID_OFF_WINDOW_SECONDS}s with 0 busy runners; pausing creation for ${RAPID_OFF_COOLDOWN_SECONDS}s"
+    events=()
+    rc=1
+  fi
+
+  if (( cooldown_until == 0 && ${#events[@]} == 0 )); then
+    rm -f "$state"
+    return 0
+  fi
+
+  tmp=$(mktemp "${state}.XXXXXX") || return 1
+  if ! printf '%s\n' "$cooldown_until" ${events[@]+"${events[@]}"} > "$tmp" || ! mv -f "$tmp" "$state"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  return "$rc"
 }
 
 # --- capacity --------------------------------------------------------------
@@ -315,10 +408,11 @@ pool_tick() { # pool_tick <label> <sizes> <max droplets>
 # delays ordinary builds. Both pools are tried even when reap or the first
 # pool fails, and the tick fails after, so the unit shows it.
 controller_tick() {
-  local failed=0 TICK_QUEUE TICK_DROPLETS
+  local failed=0 TICK_QUEUE TICK_DROPLETS TICK_RUNNERS TICK_RAPID_OFF=0
   reap || failed=1
   # Without the snapshot no pool can be counted.
   [[ -n ${TICK_DROPLETS+set} ]] || return 1
+  rapid_off_breaker || return 1
   TICK_QUEUE=$(queued_job_labels) || return 1
   pool_tick "$LABEL" "$SIZES" "$MAX_DROPLETS" || failed=1
   pool_tick "$LARGE_LABEL" "$LARGE_SIZES" "$MAX_LARGE_DROPLETS" || failed=1
