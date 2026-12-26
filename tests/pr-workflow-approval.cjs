@@ -1325,11 +1325,65 @@ test('auto-merge requires bot status and rejects human, collaborator, vouched, a
 });
 
 test('auto-merge leaves EFI-signed kernel and bootloader recipes for manual review', () => {
-  for (const dir of ['linux-omarchy', 'linux-omarchy-aarch64', 'linux-omarchy-dtbs', 'systemd-stub-omarchy', 'linux-omarchy-efi-signed', 'systemd-boot-omarchy-signed', 'fwupd-efi-omarchy-signed', 'linux-omarchy-modules', 'linux-omarchy-aarch64-modules', 'linux-omarchy-eevdf-modules', 'linux-omarchy-muqss-modules']) {
+  const { EFI_PACKAGES } = require('../.github/scripts/auto-merge-pr.cjs');
+  const rawTargets = JSON.parse(readFileSync(join(__dirname, '../helpers/signing-targets.json'), 'utf8'));
+  const expected = new Set([
+    ...rawTargets.efi.map(e => e.package),
+    ...rawTargets.aarch64_efi_chain,
+    ...rawTargets.modules.map(m => m.package),
+  ]);
+  assert.deepEqual([...EFI_PACKAGES].sort(), [...expected].sort());
+  for (const dir of ['linux-omarchy', 'linux-omarchy-eevdf', 'linux-omarchy-muqss', 'linux-omarchy-aarch64', 'linux-omarchy-dtbs', 'systemd-stub-omarchy', 'linux-omarchy-efi-signed', 'systemd-boot-omarchy-signed', 'fwupd-efi-omarchy-signed', 'linux-omarchy-modules', 'linux-omarchy-aarch64-modules', 'linux-omarchy-eevdf-modules', 'linux-omarchy-muqss-modules']) {
+    assert.ok(EFI_PACKAGES.has(dir), dir);
     const files = [{ filename: `pkgbuilds/${dir}/PKGBUILD` }];
     const decision = decide({ pr: mergeable({ changed_files: 1 }), files, vouchStatus: 'bot', repository });
     assert.equal(decision.enable, false, dir);
     assert.match(decision.reason, /EFI/);
+  }
+});
+
+test('auto-merge-pr.cjs loads signing-targets.json independent of cwd and lazily for sparse gate checkout', () => {
+  const scriptPath = join(__dirname, '../.github/scripts/auto-merge-pr.cjs');
+  const fromTmp = execFileSync(process.execPath, [
+    '-e',
+    'const { EFI_PACKAGES } = require(process.argv[1]); console.log(JSON.stringify([...EFI_PACKAGES].sort()));',
+    scriptPath,
+  ], { cwd: '/tmp', encoding: 'utf8' });
+  const { EFI_PACKAGES } = require('../.github/scripts/auto-merge-pr.cjs');
+  assert.deepEqual(JSON.parse(fromTmp), [...EFI_PACKAGES].sort());
+
+  // Sparse checkout (.github only, no helpers/signing-targets.json): authorStatus/vouchedStatus
+  // work without helpers/, while EFI_PACKAGES and decide() fail closed.
+  const sparse = mkdtempSync(join(tmpdir(), 'auto-merge-sparse-'));
+  try {
+    const scriptsDir = join(sparse, '.github/scripts');
+    mkdirSync(scriptsDir, { recursive: true });
+    const sparseCopy = join(scriptsDir, 'auto-merge-pr.cjs');
+    writeFileSync(sparseCopy, readFileSync(scriptPath, 'utf8'));
+    const checkSparse = execFileSync(process.execPath, [
+      '-e',
+      `const mod = require(process.argv[1]);
+       const pr = JSON.parse(process.argv[2]);
+       const repository = JSON.parse(process.argv[3]);
+       if (mod.vouchedStatus('github:alice', 'alice') !== 'vouched') process.exit(2);
+       for (const [code, fn] of [
+         [3, () => void mod.EFI_PACKAGES],
+         [4, () => mod.decide({ pr, files: [{ filename: 'pkgbuilds/zed/PKGBUILD' }], vouchStatus: 'bot', repository })],
+       ]) {
+         let matched = false;
+         try { fn(); } catch (err) {
+           matched = err && err.code === 'ENOENT' && /signing-targets\.json/.test(err.message);
+         }
+         if (!matched) process.exit(code);
+       }
+       console.log('ok');`,
+      sparseCopy,
+      JSON.stringify(mergeable({ changed_files: 1 })),
+      JSON.stringify(repository),
+    ], { cwd: sparse, encoding: 'utf8' });
+    assert.equal(checkSparse.trim(), 'ok');
+  } finally {
+    rmSync(sparse, { recursive: true, force: true });
   }
 });
 
