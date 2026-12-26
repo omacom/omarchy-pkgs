@@ -2,7 +2,7 @@
 
 Audio DSP, compute DSP and video firmware for the Microsoft Surface Pro 12th Edition, from Microsoft's Windows driver download and Qualcomm's official ARM64 Windows Adreno Graphics Driver.
 
-The DSP firmware only runs if Microsoft signed it for this board, and the video firmware (`qcvss8480.mbn`) is Qualcomm production-signed (`oem_id=0`) for Glymur and Mahua, so linux-firmware cannot carry them until Microsoft or Qualcomm submits them. The package holds no firmware itself. Its recipe downloads the driver packages below when the package is built, unpacks them without running anything, checks every file against the SHA-256 it was matched to and installs it under the name the device tree asks for, compressed with xz.
+The DSP firmware only runs if Microsoft signed it for this board, and the video firmware (`qcvss8480.mbn`) is Qualcomm production-signed (`oem_id=0`) for Glymur and Mahua, so linux-firmware cannot carry them until Microsoft or Qualcomm submits them. The package holds no firmware itself. Its recipe downloads the driver packages below when the package is built, unpacks them without running anything, checks each file against its SHA-256 and compresses the kernel firmware with xz.
 
 `qcvss8480.mbn` comes from Qualcomm's Adreno driver `v2026.10.1` (`vfw-3.6:rel0048`) rather than Microsoft's `26.091.14453.0` MSI because the older Jan 2026 firmware in Microsoft's MSI swaps `EFUSE_MONITOR` bits 27 and 28 during `HFI_CMD_INIT`, causing VCODEC core 0 to be rejected on single-VCODEC Mahua silicon.
 
@@ -24,10 +24,16 @@ The DSP firmware only runs if Microsoft signed it for this board, and the video 
 | `qcom/glymur/microsoft/surface-pro-12th-edition/qccdsp8480.mbn` | `2798125b8458d47b4e1adbd3ae2451fdb20ee6add9ea4dc6211c96d96210a2b9` | Surface Pro 12th Edition with Snapdragon, `SurfaceUpdate/qcnspmcdm8480/qccdsp8480.mbn` |
 | `qcom/glymur/microsoft/surface-pro-12th-edition/qcvss8480.mbn` | `f6f275d4dcb47a9da73270234bbeb8d289c7d95c3106bc33619d62cc72186b34` | Qualcomm Adreno Windows Graphics Driver v2026.10.1, `Qualcomm_Adreno_Driver-v2026.10.1.exe!/qcdx8480/qcvss8480.mbn` |
 
+## Compute DSP runtime
+
+FastRPC applications need a shell from the same build as the compute DSP firmware. The recipe takes `fastrpc_shell_3`, `fastrpc_shell_unsigned_3`, `libc++.so.1` and `libc++abi.so.1` from `SurfaceUpdate/qcnspmcdm8480/CDSP` in the Microsoft installer above. It checks their individual hashes and installs them uncompressed in `/usr/share/qcom/glymur/microsoft/surface-pro-12th-edition/dsp/cdsp`.
+
+The FastRPC configuration in `/usr/share/qcom/conf.d` maps both 13-inch Snapdragon X2 panel variants to that directory through the same DSP library path. The [FastRPC package](../fastrpc/README.package.md) supplies the host libraries separately. Applications still need a compatible Hexagon backend.
+
 ## How Omarchy installs it
 
 The package provides `qcom-firmware-glymur-microsoft-surface-pro-12th-edition`. Omarchy's `install/hardware/qualcomm/oem-firmware.sh` takes the folders the machine's device tree loads firmware from, as `qcom-firmware-extract --list-missing` prints them, and installs the package that provides each folder's name, so the machine needs no step of its own.
 
 ## Retirement
 
-The kernel tries the plain name, then `.zst`, then `.xz`, so once linux-firmware ships the same files, its copies are the ones loaded. The recipe is generated from [the firmware table](https://arewearmyet.com/firmware-sources.json) by [snapdragon-firmware-recipes.py](https://github.com/birkskyum/arewearmyet/blob/main/scripts/snapdragon-firmware-recipes.py), which leaves out what linux-firmware ships and says when nothing is left. Drop the package then.
+The kernel tries the plain name, then `.zst`, then `.xz`, so once linux-firmware ships the same files, its copies are the ones loaded. The recipe is generated from [the firmware table](https://arewearmyet.com/firmware-sources.json) by [snapdragon-firmware-recipes.py](https://github.com/birkskyum/arewearmyet/blob/main/scripts/snapdragon-firmware-recipes.py), which leaves out what linux-firmware ships and says when nothing is left. Before retiring this package, also check that a replacement supplies the matching CDSP runtime and model mapping.
