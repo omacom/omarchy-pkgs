@@ -43,28 +43,10 @@ diff --git a/fs/btrfs/ioctl.c b/fs/btrfs/ioctl.c
  	ret = copy_to_user((void __user *)(unsigned long)loi->inodes, inodes,
  			   size);
  	if (ret)
-diff --git a/fs/btrfs/reflink.c b/fs/btrfs/reflink.c
---- a/fs/btrfs/reflink.c
-+++ b/fs/btrfs/reflink.c
-@@ -150,8 +150,12 @@ static int copy_inline_to_page(struct btrfs_inode *inode,
- 	 *
- 	 * So what's in the range [500, 4095] corresponds to zeroes.
- 	 */
--	if (datal < block_size)
--		folio_zero_range(folio, datal, block_size - datal);
-+	if (datal < block_size) {
-+		const size_t foffset = offset_in_folio(folio, file_offset) + datal;
-+		const size_t zero_len = round_up(foffset, block_size) - foffset;
-+
-+		folio_zero_range(folio, foffset, zero_len);
-+	}
- 
- 	btrfs_folio_set_uptodate(fs_info, folio, file_offset, block_size);
- 	btrfs_folio_set_dirty(fs_info, folio, file_offset, block_size);
 diff --git a/fs/btrfs/transaction.c b/fs/btrfs/transaction.c
 --- a/fs/btrfs/transaction.c
 +++ b/fs/btrfs/transaction.c
-@@ -309,7 +309,7 @@ loop:
+@@ -309,7 +309,7 @@ static noinline int join_transaction(struct btrfs_fs_info *fs_info,
  	/* The file system has been taken offline. No new transactions. */
  	if (unlikely(BTRFS_FS_ERROR(fs_info))) {
  		spin_unlock(&fs_info->trans_lock);
@@ -73,7 +55,7 @@ diff --git a/fs/btrfs/transaction.c b/fs/btrfs/transaction.c
  	}
  
  	cur_trans = fs_info->running_transaction;
-@@ -370,7 +370,7 @@ loop:
+@@ -370,7 +370,7 @@ static noinline int join_transaction(struct btrfs_fs_info *fs_info,
  		btrfs_lockdep_release(fs_info, btrfs_trans_num_extwriters);
  		btrfs_lockdep_release(fs_info, btrfs_trans_num_writers);
  		kfree(cur_trans);
@@ -109,50 +91,3 @@ diff --git a/fs/btrfs/transaction.c b/fs/btrfs/transaction.c
  			goto lockdep_release;
  		}
  	}
-diff --git a/fs/btrfs/tree-log.c b/fs/btrfs/tree-log.c
---- a/fs/btrfs/tree-log.c
-+++ b/fs/btrfs/tree-log.c
-@@ -7509,11 +7509,18 @@ static int log_all_new_ancestors(struct btrfs_trans_handle *trans,
- 
- 	trace_btrfs_log_all_new_ancestors_enter(trans, inode);
- 
-+	if (inode->vfs_inode.i_nlink == 0) {
-+		ret = 0;
-+		goto out;
-+	}
-+
- 	/*
- 	 * For a single hard link case, go through a fast path that does not
--	 * need to iterate the fs/subvolume tree.
-+	 * need to iterate the fs/subvolume tree. But not if the inode had a
-+	 * link, unlink or rename in the current transaction, since the dentry
-+	 * used for the fsync may then be an unlinked one.
- 	 */
--	if (inode->vfs_inode.i_nlink < 2) {
-+	if (inode->vfs_inode.i_nlink < 2 && inode->last_unlink_trans < trans->transid) {
- 		ret = log_new_ancestors_fast(trans, inode, parent, ctx);
- 		goto out;
- 	}
-diff --git a/fs/btrfs/zoned.c b/fs/btrfs/zoned.c
---- a/fs/btrfs/zoned.c
-+++ b/fs/btrfs/zoned.c
-@@ -2535,6 +2535,7 @@ static void wait_eb_writebacks(struct btrfs_block_group *block_group)
- static int call_zone_finish(struct btrfs_block_group *block_group,
- 			    struct btrfs_io_stripe *stripe)
- {
-+	struct btrfs_fs_info *fs_info = block_group->fs_info;
- 	struct btrfs_device *device = stripe->dev;
- 	const u64 physical = stripe->physical;
- 	struct btrfs_zoned_device_info *zinfo = device->zone_info;
-@@ -2560,9 +2561,11 @@ static int call_zone_finish(struct btrfs_block_group *block_group,
- 			return ret;
- 	}
- 
-+	spin_lock(&fs_info->zone_active_bgs_lock);
- 	cleared = btrfs_dev_clear_active_zone(device, physical);
- 	if (!(block_group->flags & BTRFS_BLOCK_GROUP_DATA) && cleared)
- 		zinfo->reserved_active_zones++;
-+	spin_unlock(&fs_info->zone_active_bgs_lock);
- 
- 	return 0;
- }
