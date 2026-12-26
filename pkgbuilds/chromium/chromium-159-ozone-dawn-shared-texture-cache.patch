@@ -1,0 +1,589 @@
+diff --git a/gpu/command_buffer/service/shared_image/dawn_ozone_image_representation.cc b/gpu/command_buffer/service/shared_image/dawn_ozone_image_representation.cc
+index 003d878..e640db7 100644
+--- a/gpu/command_buffer/service/shared_image/dawn_ozone_image_representation.cc
++++ b/gpu/command_buffer/service/shared_image/dawn_ozone_image_representation.cc
+@@ -35,12 +35,14 @@ DawnOzoneImageRepresentation::DawnOzoneImageRepresentation(
+     wgpu::Device device,
+     wgpu::TextureFormat format,
+     std::vector<wgpu::TextureFormat> view_formats,
+-    scoped_refptr<gfx::NativePixmap> pixmap)
++    scoped_refptr<gfx::NativePixmap> pixmap,
++    bool is_graphite_device)
+     : DawnImageRepresentation(manager, backing, tracker),
+       device_(std::move(device)),
+       format_(format),
+       view_formats_(std::move(view_formats)),
+-      pixmap_(pixmap) {
++      pixmap_(pixmap),
++      is_graphite_device_(is_graphite_device) {
+   DCHECK(device_);
+ }
+ 
+@@ -81,21 +83,98 @@ wgpu::Texture DawnOzoneImageRepresentation::BeginAccess(
+     return nullptr;
+   }
+ 
+-  if (!ozone_backing()->BeginAccess(is_readonly_,
+-                                    OzoneImageBacking::AccessStream::kWebGPU,
+-                                    &fences, need_end_fence)) {
++  static_assert(VK_IMAGE_LAYOUT_UNDEFINED == 0);
++  int32_t cached_old_layout = VK_IMAGE_LAYOUT_UNDEFINED;
++  int32_t cached_new_layout = VK_IMAGE_LAYOUT_UNDEFINED;
++  uint64_t leased_generation = 0;
++#if BUILDFLAG(SKIA_USE_DAWN)
++  if (is_graphite_device_) {
++    if (!shared_texture_memory_) {
++      shared_texture_memory_ =
++          ozone_backing()->TakeCachedDawnSharedTextureMemory(
++              device_, &cached_old_layout, &cached_new_layout,
++              &leased_generation);
++    } else {
++      leased_generation = ozone_backing()->GetDawnLayoutGeneration();
++    }
++  }
++#endif  // BUILDFLAG(SKIA_USE_DAWN)
++
++  gfx::Size pixmap_size = pixmap_->GetBufferSize();
++
++  if (!shared_texture_memory_) {
++    wgpu::SharedTextureMemoryDmaBufDescriptor dmaBufDesc;
++    dmaBufDesc.size = {static_cast<uint32_t>(pixmap_size.width()),
++                       static_cast<uint32_t>(pixmap_size.height())};
++
++    dmaBufDesc.drmFormat = ui::GetFourCCFormatFromSharedImageFormat(
++        pixmap_->GetSharedImageFormat());
++    dmaBufDesc.drmModifier = pixmap_->GetFormatModifier();
++
++    std::vector<wgpu::SharedTextureMemoryDmaBufPlane> planes(
++        pixmap_->GetNumberOfPlanes());
++    dmaBufDesc.planeCount = pixmap_->GetNumberOfPlanes();
++    // We assume the pixmap is not disjoint (VK_IMAGE_CREATE_DISJOINT_BIT). All
++    // planes will have the the same fd but different pitch/offsets. This will
++    // not actually be reflected in the fds for each plane due to duping of the
++    // same fd elsewhere. This is why we cannot (d)check for this condition.
++    const int fd_for_all_planes = pixmap_->GetDmaBufFd(0);
++    for (uint32_t plane_idx = 0; plane_idx < dmaBufDesc.planeCount;
++         ++plane_idx) {
++      // Dawn is not an ownership transfer. Dawn will internally duplicate fds
++      // as necessary.
++      planes[plane_idx].fd = fd_for_all_planes;
++      planes[plane_idx].stride = pixmap_->GetDmaBufPitch(plane_idx);
++      planes[plane_idx].offset = pixmap_->GetDmaBufOffset(plane_idx);
++    }
++
++    dmaBufDesc.planes = planes.data();
++
++    wgpu::SharedTextureMemoryDescriptor desc;
++    desc.label = "DawnOzoneImageRepresentation";
++    desc.nextInChain = &dmaBufDesc;
++
++    shared_texture_memory_ = device_.ImportSharedTextureMemory(&desc);
++  }
++
++  if (!shared_texture_memory_ || shared_texture_memory_.IsDeviceLost()) {
++    shared_texture_memory_ = nullptr;
++    return nullptr;
++  }
++
++  OzoneImageBacking::BeginAccessRollback rollback;
++  if (!ozone_backing()->BeginAccessWithRollback(
++          is_readonly_, OzoneImageBacking::AccessStream::kWebGPU, &fences,
++          need_end_fence, &rollback)) {
++#if BUILDFLAG(SKIA_USE_DAWN)
++    if (is_graphite_device_) {
++      ozone_backing()->ReturnCachedDawnSharedTextureMemory(
++          device_, std::move(shared_texture_memory_), cached_old_layout,
++          cached_new_layout, leased_generation);
++    }
++#endif  // BUILDFLAG(SKIA_USE_DAWN)
+     return nullptr;
+   }
+   DCHECK(need_end_fence || is_readonly_);
+ 
++#if BUILDFLAG(SKIA_USE_DAWN)
++  if (!is_graphite_device_) {
++    // Non-Graphite Dawn/WebGPU access may transition the Vulkan image layout.
++    ozone_backing()->InvalidateCachedDawnLayout();
++  } else if (ozone_backing()->GetDawnLayoutGeneration() != leased_generation) {
++    // BeginAccess detected overlap or concurrent-read-write usage; discard the
++    // leased layouts so this access begins from VK_IMAGE_LAYOUT_UNDEFINED.
++    cached_old_layout = VK_IMAGE_LAYOUT_UNDEFINED;
++    cached_new_layout = VK_IMAGE_LAYOUT_UNDEFINED;
++  }
++#endif  // BUILDFLAG(SKIA_USE_DAWN)
++
+   wgpu::SharedTextureMemoryBeginAccessDescriptor begin_access_desc = {};
+   begin_access_desc.initialized = IsCleared();
+ 
+   wgpu::SharedTextureMemoryVkImageLayoutBeginState begin_layout{};
+-
+-  // TODO(crbug.com/330385376): Track layouts correctly.
+-  begin_layout.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+-  begin_layout.newLayout = VK_IMAGE_LAYOUT_UNDEFINED;
++  begin_layout.oldLayout = cached_old_layout;
++  begin_layout.newLayout = cached_new_layout;
+   begin_access_desc.nextInChain = &begin_layout;
+ 
+   // If the semaphore from BeginWrite is valid then pass it to
+@@ -125,7 +204,6 @@ wgpu::Texture DawnOzoneImageRepresentation::BeginAccess(
+     begin_access_desc.fences = shared_fences.data();
+     begin_access_desc.signaledValues = shared_fence_signals.data();
+   }
+-  gfx::Size pixmap_size = pixmap_->GetBufferSize();
+ 
+   wgpu::DawnTextureInternalUsageDescriptor internalDesc;
+   internalDesc.internalUsage = internal_usage;
+@@ -143,53 +221,27 @@ wgpu::Texture DawnOzoneImageRepresentation::BeginAccess(
+   texture_descriptor.viewFormats = view_formats_.data();
+   texture_descriptor.nextInChain = &internalDesc;
+ 
+-  wgpu::SharedTextureMemoryDmaBufDescriptor dmaBufDesc;
+-  dmaBufDesc.size = {static_cast<uint32_t>(pixmap_size.width()),
+-                     static_cast<uint32_t>(pixmap_size.height())};
+-
+-  dmaBufDesc.drmFormat =
+-      ui::GetFourCCFormatFromSharedImageFormat(pixmap_->GetSharedImageFormat());
+-  dmaBufDesc.drmModifier = pixmap_->GetFormatModifier();
+-
+-  std::vector<wgpu::SharedTextureMemoryDmaBufPlane> planes(
+-      pixmap_->GetNumberOfPlanes());
+-  dmaBufDesc.planeCount = pixmap_->GetNumberOfPlanes();
+-  // We assume the pixmap is not disjoint (VK_IMAGE_CREATE_DISJOINT_BIT). All
+-  // planes will have the the same fd but different pitch/offsets. This will not
+-  // actually be reflected in the fds for each plane due to duping of the same
+-  // fd elsewhere. This is why we cannot (d)check for this condition.
+-  const int fd_for_all_planes = pixmap_->GetDmaBufFd(0);
+-  for (uint32_t plane_idx = 0; plane_idx < dmaBufDesc.planeCount; ++plane_idx) {
+-    // Dawn is not an ownership transfer. Dawn will internally duplicate fds as
+-    // necessary.
+-    planes[plane_idx].fd = fd_for_all_planes;
+-    planes[plane_idx].stride = pixmap_->GetDmaBufPitch(plane_idx);
+-    planes[plane_idx].offset = pixmap_->GetDmaBufOffset(plane_idx);
+-  }
+-
+-  dmaBufDesc.planes = planes.data();
+-
+-  wgpu::SharedTextureMemoryDescriptor desc;
+-  desc.label = "DawnOzoneImageRepresentation";
+-  desc.nextInChain = &dmaBufDesc;
+-
+-  if (!shared_texture_memory_) {
+-    shared_texture_memory_ = device_.ImportSharedTextureMemory(&desc);
+-  }
+-
+   texture_ = shared_texture_memory_.CreateTexture(&texture_descriptor);
+   if (shared_texture_memory_.BeginAccess(texture_, &begin_access_desc) !=
+       wgpu::Status::Success) {
+     LOG(ERROR) << "Failed to begin access for shared image.";
+-    // End the access on the backing and restore its fence, as Dawn did not
+-    // consume it.
+-    ozone_backing()->EndAccess(
++    // Transactionally restore the backing's prior fence and access state
++    // without publishing a successful write.
++    ozone_backing()->CancelBeginAccess(
+         is_readonly_, OzoneImageBacking::AccessStream::kWebGPU,
+-        fences.empty() ? gfx::GpuFenceHandle() : std::move(fences[0]));
++        std::move(fences), std::move(rollback));
+ 
+     // Set `texture_` to nullptr to signal failure to BeginScopedAccess(),
+     // which will itself then return nullptr to signal failure to the client.
++    texture_.Destroy();
+     texture_ = nullptr;
++    if (is_graphite_device_) {
++      shared_texture_memory_ = nullptr;
++    }
++  } else {
++    active_old_layout_ = cached_old_layout;
++    active_new_layout_ = cached_new_layout;
++    active_layout_generation_ = leased_generation;
+   }
+ 
+   return texture_;
+@@ -201,10 +253,16 @@ void DawnOzoneImageRepresentation::EndAccess() {
+   }
+   wgpu::SharedTextureMemoryEndAccessState end_access_desc = {};
+   wgpu::SharedTextureMemoryVkImageLayoutEndState end_layout{};
++  // Seed end_layout with the active layouts so unused accesses (where Dawn
++  // skips EndAccessImpl and leaves end_layout untouched) preserve history.
++  end_layout.oldLayout = active_old_layout_;
++  end_layout.newLayout = active_new_layout_;
+   end_access_desc.nextInChain = &end_layout;
+ 
+-  if (shared_texture_memory_.EndAccess(texture_, &end_access_desc) !=
+-      wgpu::Status::Success) {
++  const bool end_access_ok =
++      shared_texture_memory_.EndAccess(texture_, &end_access_desc) ==
++      wgpu::Status::Success;
++  if (!end_access_ok) {
+     LOG(ERROR) << "Failed to end access for DawnOzoneImageRepresentation";
+   }
+ 
+@@ -246,6 +304,21 @@ void DawnOzoneImageRepresentation::EndAccess() {
+ 
+   texture_.Destroy();
+   texture_ = nullptr;
++  const uint64_t end_layout_generation = active_layout_generation_;
++  active_old_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
++  active_new_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
++  active_layout_generation_ = 0;
++#if BUILDFLAG(SKIA_USE_DAWN)
++  if (is_graphite_device_) {
++    if (end_access_ok) {
++      ozone_backing()->ReturnCachedDawnSharedTextureMemory(
++          device_, std::move(shared_texture_memory_), end_layout.oldLayout,
++          end_layout.newLayout, end_layout_generation);
++    } else {
++      shared_texture_memory_ = nullptr;
++    }
++  }
++#endif  // BUILDFLAG(SKIA_USE_DAWN)
+ }
+ 
+ }  // namespace gpu
+diff --git a/gpu/command_buffer/service/shared_image/dawn_ozone_image_representation.h b/gpu/command_buffer/service/shared_image/dawn_ozone_image_representation.h
+index 72eaf54..f20f449 100644
+--- a/gpu/command_buffer/service/shared_image/dawn_ozone_image_representation.h
++++ b/gpu/command_buffer/service/shared_image/dawn_ozone_image_representation.h
+@@ -29,7 +29,8 @@ class DawnOzoneImageRepresentation : public DawnImageRepresentation {
+                                wgpu::Device device,
+                                wgpu::TextureFormat format,
+                                std::vector<wgpu::TextureFormat> view_formats,
+-                               scoped_refptr<gfx::NativePixmap> pixmap);
++                               scoped_refptr<gfx::NativePixmap> pixmap,
++                               bool is_graphite_device = false);
+ 
+   DawnOzoneImageRepresentation(const DawnOzoneImageRepresentation&) = delete;
+   DawnOzoneImageRepresentation& operator=(const DawnOzoneImageRepresentation&) =
+@@ -54,6 +55,12 @@ class DawnOzoneImageRepresentation : public DawnImageRepresentation {
+   scoped_refptr<gfx::NativePixmap> pixmap_;
+   wgpu::Texture texture_;
+   bool is_readonly_ = false;
++  const bool is_graphite_device_ = false;
++  // Active Vulkan image layouts and generation for the current access (0 ==
++  // VK_IMAGE_LAYOUT_UNDEFINED), preserved across sequential unused EndAccess().
++  int32_t active_old_layout_ = 0;
++  int32_t active_new_layout_ = 0;
++  uint64_t active_layout_generation_ = 0;
+   wgpu::SharedTextureMemory shared_texture_memory_;
+ };
+ 
+diff --git a/gpu/command_buffer/service/shared_image/ozone_image_backing.cc b/gpu/command_buffer/service/shared_image/ozone_image_backing.cc
+index 5570552..43d7d10 100644
+--- a/gpu/command_buffer/service/shared_image/ozone_image_backing.cc
++++ b/gpu/command_buffer/service/shared_image/ozone_image_backing.cc
+@@ -122,6 +122,9 @@ void OzoneImageBacking::Update(gfx::GpuFenceHandle in_fence) {
+   if (!in_fence.is_null()) {
+     external_write_fence_ = std::move(in_fence);
+   }
++#if BUILDFLAG(SKIA_USE_DAWN)
++  InvalidateCachedDawnLayout();
++#endif  // BUILDFLAG(SKIA_USE_DAWN)
+ }
+ 
+ scoped_refptr<gfx::NativePixmap> OzoneImageBacking::GetNativePixmap() {
+@@ -168,9 +171,18 @@ std::unique_ptr<DawnImageRepresentation> OzoneImageBacking::ProduceDawn(
+     return nullptr;
+   }
+ 
++  bool is_graphite_device = false;
++#if BUILDFLAG(SKIA_USE_DAWN)
++  const auto* shared_dawn_context =
++      context_state ? context_state->dawn_context_provider() : nullptr;
++  is_graphite_device =
++      shared_dawn_context && device &&
++      shared_dawn_context->GetDevice().Get() == device.Get();
++#endif  // BUILDFLAG(SKIA_USE_DAWN)
++
+   return std::make_unique<DawnOzoneImageRepresentation>(
+       manager, this, tracker, device, webgpu_format, std::move(view_formats),
+-      pixmap_);
++      pixmap_, is_graphite_device);
+ #else  // !BUILDFLAG(USE_DAWN)
+   return nullptr;
+ #endif
+@@ -206,6 +218,75 @@ OzoneImageBacking::ProduceSkiaGraphite(
+ #endif
+ }
+ 
++#if BUILDFLAG(SKIA_USE_DAWN)
++wgpu::SharedTextureMemory OzoneImageBacking::TakeCachedDawnSharedTextureMemory(
++    const wgpu::Device& device,
++    int32_t* old_layout,
++    int32_t* new_layout,
++    uint64_t* layout_generation) {
++  *old_layout = 0;
++  *new_layout = 0;
++  const uintptr_t device_key = reinterpret_cast<uintptr_t>(device.Get());
++  if (cached_dawn_shared_texture_memory_ &&
++      (cached_dawn_shared_texture_memory_.IsDeviceLost() ||
++       cached_dawn_device_key_ != device_key)) {
++    cached_dawn_shared_texture_memory_ = nullptr;
++    cached_dawn_device_key_ = 0;
++    InvalidateCachedDawnLayout();
++  }
++  *layout_generation = dawn_layout_generation_;
++  if (cached_dawn_shared_texture_memory_) {
++    cached_dawn_device_key_ = 0;
++    if (!usage().Has(SHARED_IMAGE_USAGE_CONCURRENT_READ_WRITE)) {
++      *old_layout = cached_dawn_old_layout_;
++      *new_layout = cached_dawn_new_layout_;
++    }
++    cached_dawn_old_layout_ = 0;
++    cached_dawn_new_layout_ = 0;
++    return std::move(cached_dawn_shared_texture_memory_);
++  }
++  return nullptr;
++}
++
++void OzoneImageBacking::ReturnCachedDawnSharedTextureMemory(
++    const wgpu::Device& device,
++    wgpu::SharedTextureMemory shared_texture_memory,
++    int32_t old_layout,
++    int32_t new_layout,
++    uint64_t layout_generation) {
++  if (!shared_texture_memory || shared_texture_memory.IsDeviceLost()) {
++    return;
++  }
++  const uintptr_t device_key = reinterpret_cast<uintptr_t>(device.Get());
++  if (cached_dawn_shared_texture_memory_ &&
++      (cached_dawn_shared_texture_memory_.IsDeviceLost() ||
++       cached_dawn_device_key_ != device_key)) {
++    cached_dawn_shared_texture_memory_ = nullptr;
++    cached_dawn_device_key_ = 0;
++    InvalidateCachedDawnLayout();
++  }
++  // Preserve layout history only when the backing tracks accesses exclusively,
++  // no other access is active, and no invalidation or overlap occurred since
++  // this access began.
++  const bool layout_valid =
++      !usage().Has(SHARED_IMAGE_USAGE_CONCURRENT_READ_WRITE) &&
++      reads_in_progress_ == 0 && !is_write_in_progress_ &&
++      layout_generation == dawn_layout_generation_;
++  if (!cached_dawn_shared_texture_memory_) {
++    cached_dawn_device_key_ = device_key;
++    cached_dawn_shared_texture_memory_ = std::move(shared_texture_memory);
++    cached_dawn_old_layout_ = layout_valid ? old_layout : 0;
++    cached_dawn_new_layout_ = layout_valid ? new_layout : 0;
++  }
++}
++
++void OzoneImageBacking::InvalidateCachedDawnLayout() {
++  cached_dawn_old_layout_ = 0;
++  cached_dawn_new_layout_ = 0;
++  ++dawn_layout_generation_;
++}
++#endif  // BUILDFLAG(SKIA_USE_DAWN)
++
+ scoped_refptr<OzoneImageGLTexturesHolder>
+ OzoneImageBacking::RetainGLTexturePerContextCache() {
+   gl::GLContext* current_context = gl::GLContext::GetCurrent();
+@@ -809,10 +890,28 @@ void OzoneImageBacking::FlushAndSubmitIfNecessary(
+   }
+ }
+ 
++OzoneImageBacking::BeginAccessRollback::BeginAccessRollback() = default;
++OzoneImageBacking::BeginAccessRollback::~BeginAccessRollback() = default;
++OzoneImageBacking::BeginAccessRollback::BeginAccessRollback(
++    BeginAccessRollback&&) = default;
++OzoneImageBacking::BeginAccessRollback&
++OzoneImageBacking::BeginAccessRollback::operator=(BeginAccessRollback&&) =
++    default;
++
+ bool OzoneImageBacking::BeginAccess(bool readonly,
+                                     AccessStream access_stream,
+                                     std::vector<gfx::GpuFenceHandle>* fences,
+                                     bool& need_end_fence) {
++  return BeginAccessWithRollback(readonly, access_stream, fences,
++                                 need_end_fence, /*rollback=*/nullptr);
++}
++
++bool OzoneImageBacking::BeginAccessWithRollback(
++    bool readonly,
++    AccessStream access_stream,
++    std::vector<gfx::GpuFenceHandle>* fences,
++    bool& need_end_fence,
++    BeginAccessRollback* rollback) {
+   // Track reads and writes if not being used for concurrent read/writes.
+   if (!usage().Has(SHARED_IMAGE_USAGE_CONCURRENT_READ_WRITE)) {
+     if (is_write_in_progress_) {
+@@ -841,7 +940,12 @@ bool OzoneImageBacking::BeginAccess(bool readonly,
+       // stream.
+       if (stream != access_stream) {
+         DCHECK(!fence.is_null());
++        if (rollback) {
++          rollback->moved_read_streams.push_back(stream);
++        }
+         fences->emplace_back(std::move(fence));
++      } else if (rollback) {
++        rollback->same_stream_read_fence = std::move(fence);
+       }
+     }
+     read_fences_.clear();
+@@ -853,6 +957,9 @@ bool OzoneImageBacking::BeginAccess(bool readonly,
+     // For write access we expect new `write_fence_` so we can move the
+     // old fence here.
+     if (!readonly) {
++      if (rollback) {
++        rollback->had_external_write_fence = true;
++      }
+       fences->emplace_back(std::move(external_write_fence_));
+     } else {
+       fences->emplace_back(external_write_fence_.Clone());
+@@ -867,6 +974,9 @@ bool OzoneImageBacking::BeginAccess(bool readonly,
+     // For write access we expect new `write_fence_` so we can move the old
+     // fence here.
+     if (!readonly) {
++      if (rollback) {
++        rollback->had_other_write_fence = true;
++      }
+       fences->emplace_back(std::move(write_fence_));
+     } else {
+       fences->emplace_back(write_fence_.Clone());
+@@ -892,9 +1002,56 @@ bool OzoneImageBacking::BeginAccess(bool readonly,
+     need_end_fence = true;
+   }
+ 
++#if BUILDFLAG(SKIA_USE_DAWN)
++  if (access_stream != AccessStream::kWebGPU || reads_in_progress_ > 1 ||
++      usage().Has(SHARED_IMAGE_USAGE_CONCURRENT_READ_WRITE)) {
++    InvalidateCachedDawnLayout();
++  }
++#endif  // BUILDFLAG(SKIA_USE_DAWN)
++
+   return true;
+ }
+ 
++void OzoneImageBacking::CancelBeginAccess(
++    bool readonly,
++    AccessStream access_stream,
++    std::vector<gfx::GpuFenceHandle> fences,
++    BeginAccessRollback rollback) {
++  if (!usage().Has(SHARED_IMAGE_USAGE_CONCURRENT_READ_WRITE)) {
++    if (readonly) {
++      DCHECK_GT(reads_in_progress_, 0u);
++      --reads_in_progress_;
++    } else {
++      DCHECK(is_write_in_progress_);
++      is_write_in_progress_ = false;
++    }
++  }
++
++  if (readonly) {
++    return;
++  }
++
++  size_t idx = 0;
++  for (AccessStream stream : rollback.moved_read_streams) {
++    DCHECK_LT(idx, fences.size());
++    read_fences_[stream] = std::move(fences[idx++]);
++  }
++  if (!rollback.same_stream_read_fence.is_null()) {
++    read_fences_[access_stream] = std::move(rollback.same_stream_read_fence);
++  }
++  if (rollback.had_external_write_fence) {
++    DCHECK_LT(idx, fences.size());
++    DCHECK(write_fence_.is_null());
++    external_write_fence_ = std::move(fences[idx++]);
++  }
++  if (rollback.had_other_write_fence) {
++    DCHECK_LT(idx, fences.size());
++    DCHECK(external_write_fence_.is_null());
++    write_fence_ = std::move(fences[idx++]);
++  }
++  DCHECK_EQ(idx, fences.size());
++}
++
+ void OzoneImageBacking::EndAccess(bool readonly,
+                                   AccessStream access_stream,
+                                   gfx::GpuFenceHandle fence) {
+diff --git a/gpu/command_buffer/service/shared_image/ozone_image_backing.h b/gpu/command_buffer/service/shared_image/ozone_image_backing.h
+index c0dc4f3..d9f3786 100644
+--- a/gpu/command_buffer/service/shared_image/ozone_image_backing.h
++++ b/gpu/command_buffer/service/shared_image/ozone_image_backing.h
+@@ -6,8 +6,10 @@
+ #define GPU_COMMAND_BUFFER_SERVICE_SHARED_IMAGE_OZONE_IMAGE_BACKING_H_
+ 
+ #include <dawn/webgpu_cpp.h>
++#include <stdint.h>
+ 
+ #include <memory>
++#include <vector>
+ 
+ #include "base/containers/flat_map.h"
+ #include "base/gtest_prod_util.h"
+@@ -21,6 +23,7 @@
+ #include "gpu/command_buffer/service/shared_image/shared_image_backing.h"
+ #include "gpu/config/gpu_driver_bug_workarounds.h"
+ #include "gpu/gpu_gles2_export.h"
++#include "skia/buildflags.h"
+ #include "ui/gfx/buffer_types.h"
+ #include "ui/gfx/color_space.h"
+ #include "ui/gfx/geometry/size.h"
+@@ -124,10 +127,31 @@ class GPU_GLES2_EXPORT OzoneImageBacking final
+       std::vector<GrBackendSemaphore> signal_semaphores,
+       SharedContextState* const shared_context_state);
+ 
++  struct BeginAccessRollback {
++    BeginAccessRollback();
++    ~BeginAccessRollback();
++    BeginAccessRollback(BeginAccessRollback&&);
++    BeginAccessRollback& operator=(BeginAccessRollback&&);
++
++    std::vector<AccessStream> moved_read_streams;
++    gfx::GpuFenceHandle same_stream_read_fence;
++    bool had_external_write_fence = false;
++    bool had_other_write_fence = false;
++  };
++
+   bool BeginAccess(bool readonly,
+                    AccessStream access_stream,
+                    std::vector<gfx::GpuFenceHandle>* fences,
+                    bool& need_end_fence);
++  bool BeginAccessWithRollback(bool readonly,
++                               AccessStream access_stream,
++                               std::vector<gfx::GpuFenceHandle>* fences,
++                               bool& need_end_fence,
++                               BeginAccessRollback* rollback);
++  void CancelBeginAccess(bool readonly,
++                         AccessStream access_stream,
++                         std::vector<gfx::GpuFenceHandle> fences,
++                         BeginAccessRollback rollback);
+   void EndAccess(bool readonly,
+                  AccessStream access_stream,
+                  gfx::GpuFenceHandle fence);
+@@ -151,6 +175,35 @@ class GPU_GLES2_EXPORT OzoneImageBacking final
+   bool UploadFromMemoryGraphite(const std::vector<SkPixmap>& pixmaps);
+   bool ReadbackToMemoryGraphite(const std::vector<SkPixmap>& pixmaps);
+ #endif  // BUILDFLAG(USE_DAWN)
++#if BUILDFLAG(SKIA_USE_DAWN)
++  // Lease a cached Graphite SharedTextureMemory and its last released Vulkan
++  // layouts for sequential reuse across DawnOzoneImageRepresentation instances.
++  // Taking ownership during BeginAccess and returning it on EndAccess ensures
++  // concurrent read-only representations never share one Vulkan
++  // SharedTextureMemory (Dawn Vulkan does not support concurrentRead).
++  // `dawn_layout_generation_` increments on every invalidation or overlap so
++  // an overlapping lease can never restore a stale layout upon EndAccess.
++  wgpu::SharedTextureMemory TakeCachedDawnSharedTextureMemory(
++      const wgpu::Device& device,
++      int32_t* old_layout,
++      int32_t* new_layout,
++      uint64_t* layout_generation);
++  void ReturnCachedDawnSharedTextureMemory(
++      const wgpu::Device& device,
++      wgpu::SharedTextureMemory shared_texture_memory,
++      int32_t old_layout,
++      int32_t new_layout,
++      uint64_t layout_generation);
++  void InvalidateCachedDawnLayout();
++  uint64_t GetDawnLayoutGeneration() const { return dawn_layout_generation_; }
++
++  uintptr_t cached_dawn_device_key_ = 0;
++  wgpu::SharedTextureMemory cached_dawn_shared_texture_memory_;
++  // VK_IMAGE_LAYOUT_UNDEFINED == 0 in Vulkan ABI.
++  int32_t cached_dawn_old_layout_ = 0;
++  int32_t cached_dawn_new_layout_ = 0;
++  uint64_t dawn_layout_generation_ = 0;
++#endif  // BUILDFLAG(SKIA_USE_DAWN)
+ 
+   uint32_t reads_in_progress_ = 0;
+   bool is_write_in_progress_ = false;
