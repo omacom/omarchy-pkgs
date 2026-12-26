@@ -1012,3 +1012,28 @@ and sound came back each time. Sound also came back on a Samsung Galaxy Book4
 Edge 16 (X1E-84-100, WSA883x) and an ASUS Vivobook 14 X1407QA (X1-26-100,
 WSA8845).
 Not sent upstream yet.
+
+### System sleep after a platform xHCI host dies (`3138`)
+
+The [Surface Laptop 7 log](https://github.com/omacom/omarchy/issues/18970#issuecomment-6991208684)
+shows `platform_pm_suspend` returning `-22` after a stop endpoint timeout.
+A dead host's root hubs can still appear to be running, so `xhci_suspend()`
+rejects every sleep attempt. Skip the dead controller's suspend and resume
+callbacks while keeping its platform clocks paired. Resume a runtime-suspended
+host first so its DWC3 parent has power when it reads registers during
+system suspend. The USB controller still needs separate recovery.
+
+Three cases keep their normal system and runtime PM paths.
+
+- MediaTek v2 can leave a dead host inaccessible after a failed low-power
+  exit. Suspend must still check for that state and resume must still try
+  to power the host back up.
+- An active USB debug port (DbC) can keep polling registers after the host
+  dies. Suspend must drain that work or fail before power is cut. A port
+  stopped for suspend still needs its matching resume. A disabled port
+  with no pending restart can safely take the shortcut.
+- Platform PM quirks may need to undo work from suspend. On Renesas RZ/G3E,
+  resume must release the shared reset even if the host died during sleep.
+
+Hardware testing is pending. Drop `3138` when upstream handles dead
+platform hosts in `xhci-plat.c`.
