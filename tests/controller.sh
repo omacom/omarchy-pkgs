@@ -12,7 +12,7 @@ TEST_DIR=$(mktemp -d)
 trap 'rm -rf "$TEST_DIR"' EXIT
 export REPO=o/r DIGITALOCEAN_TOKEN=x GITHUB_TOKEN=x
 export LOCK="$TEST_DIR/controller.lock"
-unset MAX_AGE_MINUTES MAX_BOOT_MINUTES RUNNER_VERSION RUNNER_SHA256 CLOUD_INIT
+unset MAX_AGE_MINUTES MAX_BOOT_MINUTES RAPID_OFF_MAX_AGE_MINUTES RAPID_OFF_WINDOW_SECONDS RAPID_OFF_THRESHOLD RAPID_OFF_COOLDOWN_SECONDS RUNNER_VERSION RUNNER_SHA256 CLOUD_INIT
 CONTROLLER_LIBRARY_ONLY=1 source "$ROOT/ci/controller.sh"
 
 # The clock stands still, so ages land exactly on their limits.
@@ -569,3 +569,201 @@ if out=$(CLEANUP_FAIL=1 SIZES="small gone" create_droplet); then echo "FAIL: fai
 [[ $out == *"could not delete unused runner 88"* && $out == *"no size in 'small gone' can be created in any region"* ]] \
   && echo "PASS: a failed unused-runner DELETE logs and still returns failure" \
   || { echo "FAIL: cleanup failure logging"; echo "$out"; cat "$CALLS_FILE"; exit 1; }
+
+# Rapid-off circuit breaker: when droplets rapidly power off with zero busy
+# runners, stop creating replacements during cooldown while still reaping, and
+# self-heal when a runner is busy or cooldown expires.
+if [[ $RAPID_OFF_MAX_AGE_MINUTES != 4 || $RAPID_OFF_WINDOW_SECONDS != 1200 || $RAPID_OFF_THRESHOLD != 5 || $RAPID_OFF_COOLDOWN_SECONDS != 900 ]]; then
+  echo "FAIL: unexpected rapid-off defaults ($RAPID_OFF_MAX_AGE_MINUTES/$RAPID_OFF_WINDOW_SECONDS/$RAPID_OFF_THRESHOLD/$RAPID_OFF_COOLDOWN_SECONDS)"
+  exit 1
+fi
+if (( (RAPID_OFF_THRESHOLD - 1) * RAPID_OFF_MAX_AGE_MINUTES * 60 > RAPID_OFF_WINDOW_SECONDS )); then
+  echo "FAIL: default window cannot trip a single-slot pool at max rapid-off age"
+  exit 1
+fi
+echo "PASS: rapid-off circuit breaker defaults match documented values and cover single-slot pools"
+
+BREAKER_STATE="${LOCK}.breaker"
+do_api() {
+  local path=$1; shift
+  echo "do $path $*" >>"$CALLS_FILE"
+  case "$path" in
+    sizes\?*) echo '{"sizes":[{"slug":"g5-32vcpu-64gb-50gb","available":true,"regions":["ric1"]},{"slug":"g5-64vcpu-128gb-80gb","available":true,"regions":["ric1"]}]}' ;;
+    droplets\?*) printf '%s\n' "$DROPLETS" | jq -Rs '{droplets: [split("\n")[] | select(length>0) | split(" ") | {id: .[0]|tonumber, status: .[1], created_at: .[2]}]}' ;;
+    droplets) cat >/dev/null; echo '{"droplet":{"id":999}}' ;;
+    droplets/*)
+      if [[ " ${DELETE_FAIL:-} " == *" ${path#droplets/} "* ]]; then
+        echo '{"id":"server_error"}'
+        return 22
+      fi
+      echo '{}' ;;
+  esac
+}
+gh_api() {
+  local path=$1; shift
+  echo "gh $path $*" >>"$CALLS_FILE"
+  case "$path" in
+    */actions/runs\?status=in_progress*) echo '{"workflow_runs":[]}' ;;
+    */actions/runs\?*) echo '{"workflow_runs":[{"id":1}]}' ;;
+    */actions/runs/*/jobs\?*) jq -nc --argjson d "$QUEUED" --argjson l "$QUEUED_LARGE" '{jobs: ([range($d) | {id: ., status: "queued", labels: ["self-hosted","omarchy-builder"]}] + [range($l) | {id: (. + 100), status: "queued", labels: ["self-hosted","omarchy-builder-large"]}])}' ;;
+    */actions/runners\?*) jq -nc --argjson d "$BUSY" --argjson l "$BUSY_LARGE" '{runners: ([range($d) | {busy: true, labels: [{name: "omarchy-builder"}]}] + [range($l) | {busy: true, labels: [{name: "omarchy-builder-large"}]}])}' ;;
+    */generate-jitconfig) echo '{"runner":{"id":42},"encoded_jit_config":"SklUQ0ZH"}' ;;
+    */actions/runners/*) echo '' ;;
+    *) echo "Unexpected GitHub API request: $path" >&2; return 1 ;;
+  esac
+}
+make_off_droplets() { # make_off_droplets <count> <age_seconds>
+  local n=$1 age=$2 ts i
+  ts=$(ago "$age")
+  for (( i = 1; i <= n; i++ )); do
+    printf '%s off %s\n' "$i" "$ts"
+  done
+}
+run_logged() { # run_logged <expected_rc>
+  local rc=0
+  : >"$CALLS_FILE"
+  TICK_OUT=$(controller_tick 2>&1) || rc=$?
+  if [[ $rc != "$1" ]]; then
+    echo "FAIL: tick exited $rc, want $1"
+    echo "$TICK_OUT"
+    cat "$CALLS_FILE"
+    exit 1
+  fi
+}
+
+MAX_DROPLETS=6 MAX_LARGE_DROPLETS=1
+SIZES="g5-32vcpu-64gb-50gb" LARGE_SIZES="g5-64vcpu-128gb-80gb" REGIONS=""
+DELETE_FAIL=""
+
+# 1. Normal status=off droplets older than RAPID_OFF_MAX_AGE_MINUTES (241s) never trip.
+rm -f "$BREAKER_STATE"
+DROPLETS=$(make_off_droplets 5 241) QUEUED=1 QUEUED_LARGE=0 BUSY=0 BUSY_LARGE=0
+run_logged 0
+check "status=off droplets older than RAPID_OFF_MAX_AGE_MINUTES do not trip breaker" 1 5
+
+# 2. Failed DELETEs do not count toward rapid-off threshold.
+rm -f "$BREAKER_STATE"
+DROPLETS=$(make_off_droplets 5 60) QUEUED=1 QUEUED_LARGE=0 BUSY=0 BUSY_LARGE=0 DELETE_FAIL="1 2 3 4 5"
+run_logged 1
+if [[ -f $BREAKER_STATE ]]; then
+  echo "FAIL: failed DELETEs created breaker state"
+  cat "$BREAKER_STATE"
+  exit 1
+fi
+echo "PASS: failed DELETEs on rapid-off droplets do not count toward threshold"
+DELETE_FAIL=""
+
+# 3. Rapid-off droplets at exact 240s boundary accumulate across ticks and trip at threshold.
+rm -f "$BREAKER_STATE"
+DROPLETS=$(make_off_droplets 3 240) QUEUED=1 QUEUED_LARGE=0 BUSY=0 BUSY_LARGE=0
+run_logged 0
+check "3 rapid-off droplets at 240s boundary stay below threshold and still create" 1 3
+
+TEST_NOW=$((TEST_NOW + 60))
+DROPLETS=$(make_off_droplets 2 195) QUEUED=2 QUEUED_LARGE=1 BUSY=0 BUSY_LARGE=0
+run_logged 1
+if [[ $TICK_OUT != *"circuit breaker open:"* ]]; then
+  echo "FAIL: tripping tick did not log circuit breaker open"
+  echo "$TICK_OUT"
+  exit 1
+fi
+check "5 rapid-off droplets within window trip breaker and skip creates while reaping" 0 2
+
+# 4. Single-slot pool (MAX_LARGE_DROPLETS=1) failing one droplet every 4m (reaped at 3m15s-4m) trips.
+rm -f "$BREAKER_STATE"
+for i in 1 2 3 4; do
+  TEST_NOW=$((TEST_NOW + 240))
+  DROPLETS=$(make_off_droplets 1 215) QUEUED=0 QUEUED_LARGE=1 BUSY=0 BUSY_LARGE=0
+  run_logged 0
+done
+TEST_NOW=$((TEST_NOW + 240))
+DROPLETS=$(make_off_droplets 1 215) QUEUED=0 QUEUED_LARGE=1 BUSY=0 BUSY_LARGE=0
+run_logged 1
+if [[ $TICK_OUT != *"circuit breaker open:"* ]]; then
+  echo "FAIL: single-slot large pool loop did not trip breaker"
+  echo "$TICK_OUT"
+  exit 1
+fi
+check "single-slot pool failing one droplet every 4m trips breaker on 5th failure" 0 1
+
+# 5. During cooldown (including 1s before expiry), keep reaping, skip creates and queue scan.
+TEST_NOW=$((TEST_NOW + RAPID_OFF_COOLDOWN_SECONDS - 1))
+DROPLETS=$(make_off_droplets 2 60) QUEUED=2 QUEUED_LARGE=1 BUSY=0 BUSY_LARGE=0
+run_logged 1
+if [[ $TICK_OUT != *"circuit breaker open:"* ]] || grep -q "actions/runs" "$CALLS_FILE"; then
+  echo "FAIL: cooldown tick did not stay open or scanned runs"
+  echo "$TICK_OUT"
+  cat "$CALLS_FILE"
+  exit 1
+fi
+check "during cooldown controller keeps reaping and creates nothing" 0 2
+
+# 6. Cooldown expiry closes breaker and self-heals droplet creation.
+TEST_NOW=$((TEST_NOW + 1))
+DROPLETS="" QUEUED=1 QUEUED_LARGE=1 BUSY=0 BUSY_LARGE=0
+run_logged 0
+if [[ $TICK_OUT != *"circuit breaker closed:"* ]] || [[ -f $BREAKER_STATE ]]; then
+  echo "FAIL: cooldown expiry did not close breaker cleanly"
+  echo "$TICK_OUT"
+  exit 1
+fi
+check "cooldown expiry closes breaker and resumes droplet creation" 2 0
+
+# 7. A busy runner (in default or large pool) prevents tripping and clears an open breaker.
+rm -f "$BREAKER_STATE"
+DROPLETS=$(make_off_droplets 5 60) QUEUED=2 QUEUED_LARGE=0 BUSY=1 BUSY_LARGE=0
+run_logged 0
+if [[ -f $BREAKER_STATE ]]; then
+  echo "FAIL: busy runner left breaker state behind"
+  exit 1
+fi
+check "busy default-pool runner prevents trip and resets breaker state" 2 5
+
+# Trip breaker, then verify a busy large-pool runner clears the open breaker immediately.
+DROPLETS=$(make_off_droplets 5 60) QUEUED=1 QUEUED_LARGE=0 BUSY=0 BUSY_LARGE=0
+run_logged 1
+DROPLETS="" QUEUED=1 QUEUED_LARGE=0 BUSY=0 BUSY_LARGE=1
+run_logged 0
+if [[ -f $BREAKER_STATE ]]; then
+  echo "FAIL: busy large-pool runner did not clear open breaker"
+  exit 1
+fi
+check "busy large-pool runner clears open breaker and resumes creation" 1 0
+
+# 8. Entries older than RAPID_OFF_WINDOW_SECONDS are pruned and do not trip.
+rm -f "$BREAKER_STATE"
+DROPLETS=$(make_off_droplets 3 60) QUEUED=1 QUEUED_LARGE=0 BUSY=0 BUSY_LARGE=0
+run_logged 0
+TEST_NOW=$((TEST_NOW + RAPID_OFF_WINDOW_SECONDS + 1))
+DROPLETS=$(make_off_droplets 2 60) QUEUED=1 QUEUED_LARGE=0 BUSY=0 BUSY_LARGE=0
+run_logged 0
+check "rapid-off entries older than RAPID_OFF_WINDOW_SECONDS are pruned" 1 2
+
+# 9. Corrupt state file recovers cleanly without blocking creation.
+printf 'garbage\nnot-a-number\n' >"$BREAKER_STATE"
+DROPLETS="" QUEUED=1 QUEUED_LARGE=0 BUSY=0 BUSY_LARGE=0
+run_logged 0
+if [[ -f $BREAKER_STATE ]]; then
+  echo "FAIL: corrupt breaker state file was not cleaned up"
+  exit 1
+fi
+check "corrupt breaker state file recovers cleanly" 1 0
+
+# 10. GitHub runners API failure during active breaker skips creates and preserves cooldown.
+DROPLETS=$(make_off_droplets 5 60) QUEUED=1 QUEUED_LARGE=0 BUSY=0 BUSY_LARGE=0
+run_logged 1
+gh_api() {
+  local path=$1; shift
+  echo "gh $path $*" >>"$CALLS_FILE"
+  case "$path" in
+    */actions/runners\?*) return 22 ;;
+    *) echo "Unexpected GitHub API request: $path" >&2; return 1 ;;
+  esac
+}
+DROPLETS="" QUEUED=1 QUEUED_LARGE=0
+run_logged 1
+if [[ ! -f $BREAKER_STATE ]]; then
+  echo "FAIL: runner API failure dropped breaker state"
+  exit 1
+fi
+check "runner API failure while breaker is open skips creates and keeps cooldown state" 0 0
