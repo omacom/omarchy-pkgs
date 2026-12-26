@@ -79,6 +79,94 @@ for name in WSAInit.conf SpeakerSeq.conf; do
   grep -rq "/Qualcomm/surface-pro-12th-edition/$name" "$package_dir"/*.conf ||
     fail "the profile includes the shipped $name"
 done
+grep -q "WSA WSA_RX0 Digital Volume' 100%" "$package_dir/GLYMUR-Microsoft-Surface-Pro-12.conf" &&
+  grep -q "WSA WSA_RX1 Digital Volume' 100%" "$package_dir/GLYMUR-Microsoft-Surface-Pro-12.conf" ||
+  fail "the card profile resets WSA digital volumes to 100% on every boot"
+! grep -Eq '^[[:space:]]*PlaybackMixerElem\b' "$package_dir/HiFi.conf" ||
+  fail "HiFi.conf omits PlaybackMixerElem so PipeWire scales volume in software"
+"$python_bin" -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' "$package_dir/dolby2pipewire.py" ||
+  fail "dolby2pipewire.py is valid Python"
+grep -q 'node.name = "surface_pro_12th_edition_speakers"' "$package_dir/50-surface-pro-12th-edition-speakers.conf" &&
+  grep -q 'target.object = "alsa_output.platform-sound.HiFi__Speaker__sink"' "$package_dir/50-surface-pro-12th-edition-speakers.conf" &&
+  grep -q 'MSHW0787&REV_0C' "$package_dir/50-surface-pro-12th-edition-speakers.conf" &&
+  grep -q 'outputs = \[ "vol_l:Out" "vol_r:Out" \]' "$package_dir/50-surface-pro-12th-edition-speakers.conf" &&
+  grep -q 'control = "vol_clamp_l:Max" min = 0.0 max = 1.0 scale = linear' "$package_dir/50-surface-pro-12th-edition-speakers.conf" &&
+  grep -q 'control = "vol_clamp_r:Max" min = 0.0 max = 1.0 scale = linear' "$package_dir/50-surface-pro-12th-edition-speakers.conf" ||
+  fail "50-surface-pro-12th-edition-speakers.conf defines the Surface Pro 12th Edition Dolby filter chain with clamped post-limiter volume"
+"$python_bin" - "$package_dir/dolby2pipewire.py" "$scratch/dax.xml" <<'CHECK' || fail "dolby2pipewire.py --module-args emits bare SPA-JSON properties without args wrapper or comments"
+import subprocess, sys
+# Minimal synthetic Dolby DAX3 XML matching the structure parse() reads.
+freqs = ",".join(str(f) for f in [47, 141, 234, 328, 469, 656, 844, 1031, 1312, 1688, 2250, 3000, 3938, 5062, 6375, 7875, 9562, 11812, 14812, 18562])
+zeros = ",".join(["0"] * 20)
+open(sys.argv[2], "w").write(f"""<root>
+  <tuning_version value="22"/>
+  <setting><security-key value="TEST_HWID=0"/></setting>
+  <constant><band_20_freq fs_48000="{freqs}"/></constant>
+  <endpoint type="internal_speaker">
+    <profile type="music">
+      <tuning-cp>
+        <regulator-enable value="1"/>
+        <volmax-boost value="96"/>
+        <system-gain value="0"/>
+        <postgain value="0"/>
+        <volume-leveler-enable value="0"/>
+        <volume-leveler-amount value="0"/>
+      </tuning-cp>
+      <tuning-vlldp>
+        <audio-optimizer-enable value="1"/>
+        <audio-optimizer-bands>
+          <ch_00 value="{zeros}"/>
+          <ch_01 value="{zeros}"/>
+        </audio-optimizer-bands>
+        <regulator-speaker-dist-enable value="1"/>
+        <regulator-tuning>
+          <threshold_high value="{zeros}"/>
+          <threshold_low value="{zeros}"/>
+          <isolated_band value="{zeros}"/>
+        </regulator-tuning>
+        <peak-level value="0"/>
+        <system-gain value="0"/>
+        <postgain value="0"/>
+      </tuning-vlldp>
+    </profile>
+  </endpoint>
+</root>""")
+out = subprocess.check_output([sys.executable, sys.argv[1], "--module-args", sys.argv[2]], text=True)
+lines = [l for l in out.splitlines() if l.strip()]
+ok = (
+    lines[0] == "{"
+    and lines[-1] == "}"
+    and not any(l.lstrip().startswith("#") for l in lines)
+    and not any(l.strip().startswith("args =") for l in lines)
+    and any("filter.graph = {" in l for l in lines)
+    and any('control = "vol_clamp_l:Max"' in l for l in lines)
+)
+sys.exit(0 if ok else 1)
+CHECK
+"$python_bin" - "$package_dir/51-surface-pro-12th-edition-speakers.conf" <<'CHECK' || fail "the speaker card starts at unity gain with software volume and hides the raw sink"
+import re, sys
+conf = open(sys.argv[1]).read()
+card = re.search(r'device\.name = "alsa_card\.platform-sound".*?update-props = \{(.*?)\}', conf, re.S)
+sink = re.search(r'node\.name = "alsa_output\.platform-sound\.HiFi__Speaker__sink".*?update-props = \{(.*?)\}', conf, re.S)
+ok = (
+    card and re.search(r'device\.routes\.default-sink-volume = 1\.0\b', card.group(1))
+    and re.search(r'api\.alsa\.soft-mixer = true\b', card.group(1))
+    and sink and re.search(r'media\.class = "Audio/Sink/Internal"', sink.group(1))
+)
+sys.exit(0 if ok else 1)
+CHECK
+
+# Cameras: the infrared sensor is hidden from camera pickers and IMX681 has its measured black level.
+grep -Fq 'api.libcamera.path = "/base/soc@0/cci@ac15000/i2c-bus@0/camera@60"' "$package_dir/50-surface-pro-12th-edition-cameras.conf" &&
+  grep -Fq 'device.disabled = true' "$package_dir/50-surface-pro-12th-edition-cameras.conf" ||
+  fail "the infrared sensor is hidden from camera pickers"
+! grep -q 'monitor.v4l2.rules' "$package_dir/50-surface-pro-12th-edition-cameras.conf" ||
+  fail "V4L2 devices are not disabled; in WirePlumber 0.5 that stalls camera discovery"
+grep -A1 -- '- BlackLevel:' "$package_dir/imx681.yaml" | grep 'blackLevel: 4096$' >/dev/null ||
+  fail "the front camera tuning carries the measured IMX681 black level"
+grep -q 'usr/share/wireplumber/wireplumber.conf.d/50-surface-pro-12th-edition-cameras.conf' "$package_dir/PKGBUILD" &&
+  grep -q 'usr/share/libcamera/ipa/simple/imx681.yaml' "$package_dir/PKGBUILD" ||
+  fail "PKGBUILD installs the camera WirePlumber rule and IMX681 Simple-IPA tuning"
 
 # Board list names the SOCCP pair and both USB4 router images.
 listed=$(sed 's/#.*//; s/[[:space:]]//g; /^$/d' "$package_dir/qcom-firmware-extract-provided.list")
@@ -196,5 +284,8 @@ PY
 
 bash -n "$package_dir/surface-pro-12th-edition-iptsd-sleep" || fail "iptsd sleep hook has valid bash syntax"
 bash -n "$package_dir/60-surface-pro-12th-edition-usb4.conf" || fail "mkinitcpio drop-in has valid bash syntax"
+grep -q 'ACTION=="add|bind", SUBSYSTEM=="pci", ATTR{vendor}=="0x17cb", ATTR{device}=="0x1107".*ATTR{link/l1_aspm}="0".*ATTR{link/l1_1_aspm}="0".*ATTR{link/l1_2_aspm}="0"' \
+  "$package_dir/60-surface-pro-12th-edition-ath12k-aspm.rules" ||
+  fail "WCN7850 ASPM rule disables L1 on both add and bind"
 
 echo "ok - microsoft-surface-pro-12th-edition-support"

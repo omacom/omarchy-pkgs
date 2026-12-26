@@ -1,0 +1,394 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josh O'Rourke <28533+jpo@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 10:48:34 -0600
+Subject: [PATCH] platform: arm64: asus-glymur-ec: Add platform_profile support
+ for UX3480QA
+
+On the ASUS Zenbook 14 UX3480QA (EC firmware 3.0.4, BIOS 303 and 304),
+active fan cooling is driven via the SECC cooling device (asus-ec-fan)
+because EC firmware does not autonomously spin up the fan under Linux.
+Without a platform_profile handler, power-profiles-daemon falls back to
+its placeholder platform driver and profile switches do not affect fan
+acoustics or cooling headroom.
+
+Add platform_profile support to asus-glymur-ec (selected via
+ACPI_PLATFORM_PROFILE if ACPI and gated on has_secc_fan and
+#cooling-cells so Glymur and Vivobook S5x08 boards remain unaffected):
+
+- Register "asus-ec" with quiet, balanced (default), and performance
+  profiles under /sys/class/platform-profile/. Treat registration
+  failure as non-fatal so active SECC fan cooling stays bound.
+- Scale non-zero SECC fan duties per profile: quiet scales to 70%
+  (clamped to the verified 16% minimum spin-up floor), balanced keeps
+  the 100% DTB curve unchanged, and performance scales to 130% (capped
+  at 100%). Idle (fan_state == 0) remains 0% (silent) in all profiles,
+  and the 82 C emergency trip (100%) is never throttled.
+- Track the last applied hardware duty (fan_hw_duty) separately from
+  thermal cooling state (fan_state) so profile switches immediately
+  adjust a spinning fan while get_cur_state() still reports the thermal
+  governor state; on a failed SECC write during profile switch, restore
+  the previous fan duty best-effort before returning the error.
+- Send EC thermal profile command 0x24 (0=Standard, 1=Quiet,
+  2=Performance per DSDT ATKD 0x00110019) best-effort after profile
+  registration/switch, on resume, and on EC reset recovery, and handle
+  SCI 0x35 quietly.
+
+Tested live on ASUS Zenbook 14 UX3480QA (BIOS UX3480QA.304, EC 3.0.4,
+7.3.6-52-omarchy) with omarchy-power-profiles-daemon 0.30-11:
+- /sys/class/platform-profile/platform-profile-0 exposes name=asus-ec,
+  choices="quiet balanced performance", profile=balanced, and
+  powerprofilesctl list binds PlatformDriver: platform_profile across
+  all three profiles.
+- Idle stays 0 RPM across power-saver, balanced, and performance.
+- At gpuss-0-thermal emul_temp=66 C (cur_state=45): power-saver=2280 RPM,
+  balanced=3060 RPM, performance=3780 RPM.
+- At gpuss-0-thermal emul_temp=83 C (cur_state=100) while in quiet:
+  emergency override spins to 5520 RPM; clearing emul_temp returns to
+  0 RPM cleanly with zero kernel errors.
+
+Signed-off-by: Josh O'Rourke <28533+jpo@users.noreply.github.com>
+---
+ drivers/platform/arm64/Kconfig          |   1 +
+ drivers/platform/arm64/asus-glymur-ec.c | 190 +++++++++++++++++++++++-
+ 2 files changed, 185 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/platform/arm64/Kconfig b/drivers/platform/arm64/Kconfig
+index 0e07266..8df928a 100644
+--- a/drivers/platform/arm64/Kconfig
++++ b/drivers/platform/arm64/Kconfig
+@@ -58,6 +58,7 @@ config EC_ASUS_GLYMUR
+ 	depends on INPUT
+ 	depends on PM
+ 	depends on THERMAL || THERMAL=n
++	select ACPI_PLATFORM_PROFILE if ACPI
+ 	help
+ 	  Say M or Y here to enable the EC driver for the Qualcomm Snapdragon-
+ 	  based ASUS Zenbook A16 (UX3607OA) and similar machines. It provides
+diff --git a/drivers/platform/arm64/asus-glymur-ec.c b/drivers/platform/arm64/asus-glymur-ec.c
+index 1838212..71fffe5 100644
+--- a/drivers/platform/arm64/asus-glymur-ec.c
++++ b/drivers/platform/arm64/asus-glymur-ec.c
+@@ -20,9 +20,11 @@
+ #include <linux/interrupt.h>
+ #include <linux/kernel.h>
+ #include <linux/lockdep.h>
++#include <linux/minmax.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/of.h>
++#include <linux/platform_profile.h>
+ #include <linux/pm.h>
+ #include <linux/thermal.h>
+ #include <linux/types.h>
+@@ -44,7 +46,10 @@
+   #define ASUS_QCOM_EC_SECC_FAN_AUTO	0x00
+   #define ASUS_QCOM_EC_SECC_FAN_MANUAL	0x01
+  #define ASUS_QCOM_EC_SECC_FAN1_DUTY	0x1b
++ #define ASUS_QCOM_EC_SECC_MIN_DUTY	16
+  #define ASUS_QCOM_EC_SECC_MAX_DUTY	100
++ #define ASUS_QCOM_EC_SECC_QUIET_PCT	70
++ #define ASUS_QCOM_EC_SECC_PERF_PCT	130
+ #define ASUS_QCOM_EC_RECM_OFFS		0x52
+ #define ASUS_QCOM_EC_RECM_FRAME_LEN	5
+ #define ASUS_QCOM_EC_WECM_OFFS		0x54
+@@ -63,6 +68,11 @@
+ #define ASUS_QCOM_EC_PURWA_MS_ENTER		0x01
+ #define ASUS_QCOM_EC_PURWA_MS_EXIT		0x00
+ 
++#define ASUS_QCOM_EC_PROFILE_CMD		0x24
++ #define ASUS_QCOM_EC_PROFILE_STANDARD		0x00
++ #define ASUS_QCOM_EC_PROFILE_QUIET		0x01
++ #define ASUS_QCOM_EC_PROFILE_PERFORMANCE	0x02
++
+ 
+ /* ASUS-specific registers (secondary device @ 0x5b) */
+ #define ASUS_EC_SUBDEV_ADDR		0x5b
+@@ -87,6 +97,7 @@ enum asus_ec_event {
+ 	ASUS_EC_EVT_CHARGE_STATE = 0x1c,
+ 	ASUS_EC_EVT_AC_STATE = 0x1d,
+ 	ASUS_EC_EVT_CRIT_TRIP = 0x1e,
++	ASUS_EC_EVT_PROFILE_DONE = 0x35,
+ 	ASUS_EC_EVT_RESET = 0x3d,
+ 	ASUS_EC_EVT_THERMISTOR = 0x4f,
+ 	ASUS_EC_EVT_HOTKEY = 0xda,
+@@ -113,7 +124,10 @@ struct asus_ec {
+ 	struct mutex lock;
+ 	struct device *hwmon_dev;
+ 	struct thermal_cooling_device *cdev;
++	struct device *profile_dev;
++	enum platform_profile_option profile;
+ 	unsigned long fan_state;
++	u8 fan_hw_duty;
+ 	bool fan_hw_synced;
+ 	bool suspended;
+ };
+@@ -222,24 +236,87 @@ static int asus_ec_secc_set_fan_locked(struct asus_ec *ec, u8 duty)
+ 				       ASUS_QCOM_EC_SECC_FAN_MANUAL);
+ }
+ 
+-static void asus_ec_reapply_fan_locked(struct asus_ec *ec)
++static int asus_ec_profile_to_ec_val(enum platform_profile_option profile,
++				     u8 *val)
+ {
++	switch (profile) {
++	case PLATFORM_PROFILE_QUIET:
++		*val = ASUS_QCOM_EC_PROFILE_QUIET;
++		return 0;
++	case PLATFORM_PROFILE_BALANCED:
++		*val = ASUS_QCOM_EC_PROFILE_STANDARD;
++		return 0;
++	case PLATFORM_PROFILE_PERFORMANCE:
++		*val = ASUS_QCOM_EC_PROFILE_PERFORMANCE;
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++static void asus_ec_send_profile_locked(struct asus_ec *ec,
++					enum platform_profile_option profile)
++{
++	u8 val;
+ 	int ret;
+ 
+ 	lockdep_assert_held(&ec->lock);
+ 
++	if (asus_ec_profile_to_ec_val(profile, &val) < 0)
++		return;
++
++	ret = i2c_smbus_write_byte_data(ec->client, ASUS_QCOM_EC_PROFILE_CMD,
++					val);
++	if (ret < 0)
++		dev_dbg(&ec->client->dev,
++			"Failed to send EC profile %u: %d\n", val, ret);
++}
++
++static u8 asus_ec_effective_fan_duty(enum platform_profile_option profile,
++				     unsigned long state)
++{
++	if (state == 0)
++		return 0;
++	if (state >= ASUS_QCOM_EC_SECC_MAX_DUTY)
++		return ASUS_QCOM_EC_SECC_MAX_DUTY;
++
++	switch (profile) {
++	case PLATFORM_PROFILE_QUIET:
++		return max_t(u8, ASUS_QCOM_EC_SECC_MIN_DUTY,
++			     DIV_ROUND_CLOSEST(state * ASUS_QCOM_EC_SECC_QUIET_PCT, 100));
++	case PLATFORM_PROFILE_PERFORMANCE:
++		return min_t(u8, ASUS_QCOM_EC_SECC_MAX_DUTY,
++			     DIV_ROUND_CLOSEST(state * ASUS_QCOM_EC_SECC_PERF_PCT, 100));
++	case PLATFORM_PROFILE_BALANCED:
++	default:
++		return state;
++	}
++}
++
++static void asus_ec_reapply_fan_locked(struct asus_ec *ec)
++{
++	u8 duty;
++	int ret;
++
++	lockdep_assert_held(&ec->lock);
++
++	if (ec->profile_dev)
++		asus_ec_send_profile_locked(ec, ec->profile);
++
+ 	if (!ec->cdev || ec->fan_state == 0)
+ 		return;
+ 
+-	ret = asus_ec_secc_set_fan_locked(ec, ec->fan_state);
++	duty = asus_ec_effective_fan_duty(ec->profile, ec->fan_state);
++	ret = asus_ec_secc_set_fan_locked(ec, duty);
+ 	if (ret < 0) {
+ 		dev_warn(&ec->client->dev,
+-			 "Failed to restore fan duty %lu%%: %d\n",
+-			 ec->fan_state, ret);
++			 "Failed to restore fan duty %u%% (state %lu%%): %d\n",
++			 duty, ec->fan_state, ret);
+ 		ec->fan_hw_synced = false;
+ 		return;
+ 	}
+ 
++	ec->fan_hw_duty = duty;
+ 	ec->fan_hw_synced = true;
+ }
+ 
+@@ -444,6 +521,10 @@ static irqreturn_t asus_ec_irq(int irq, void *data)
+ 	case ASUS_EC_EVT_RSOC_SYNC:
+ 		break;
+ 
++	case ASUS_EC_EVT_PROFILE_DONE:
++		dev_dbg_ratelimited(dev, "EC profile switch acknowledged\n");
++		break;
++
+ 	case ASUS_EC_EVT_RESET:
+ 		dev_dbg_ratelimited(dev, "EC recovered from reset\n");
+ 		scoped_guard(mutex, &ec->lock) {
+@@ -579,6 +660,7 @@ static int asus_ec_fan_set_cur_state(struct thermal_cooling_device *cdev,
+ 				     unsigned long state)
+ {
+ 	struct asus_ec *ec = cdev->devdata;
++	u8 duty;
+ 	int ret;
+ 
+ 	if (state > ASUS_QCOM_EC_SECC_MAX_DUTY)
+@@ -586,22 +668,26 @@ static int asus_ec_fan_set_cur_state(struct thermal_cooling_device *cdev,
+ 
+ 	guard(mutex)(&ec->lock);
+ 
++	duty = asus_ec_effective_fan_duty(ec->profile, state);
+ 	if (ec->suspended) {
+ 		ec->fan_state = state;
+ 		ec->fan_hw_synced = false;
+ 		return 0;
+ 	}
+ 
+-	if (ec->fan_hw_synced && state == ec->fan_state)
++	if (ec->fan_hw_synced && duty == ec->fan_hw_duty) {
++		ec->fan_state = state;
+ 		return 0;
++	}
+ 
+-	ret = asus_ec_secc_set_fan_locked(ec, state);
++	ret = asus_ec_secc_set_fan_locked(ec, duty);
+ 	if (ret < 0) {
+ 		ec->fan_hw_synced = false;
+ 		return ret;
+ 	}
+ 
+ 	ec->fan_state = state;
++	ec->fan_hw_duty = duty;
+ 	ec->fan_hw_synced = true;
+ 
+ 	return 0;
+@@ -613,6 +699,75 @@ static const struct thermal_cooling_device_ops asus_ec_cooling_ops = {
+ 	.set_cur_state	= asus_ec_fan_set_cur_state,
+ };
+ 
++static int asus_ec_profile_probe(void *drvdata, unsigned long *choices)
++{
++	__set_bit(PLATFORM_PROFILE_QUIET, choices);
++	__set_bit(PLATFORM_PROFILE_BALANCED, choices);
++	__set_bit(PLATFORM_PROFILE_PERFORMANCE, choices);
++
++	return 0;
++}
++
++static int asus_ec_profile_get(struct device *dev,
++			       enum platform_profile_option *profile)
++{
++	struct asus_ec *ec = dev_get_drvdata(dev);
++
++	guard(mutex)(&ec->lock);
++	*profile = ec->profile;
++
++	return 0;
++}
++
++static int asus_ec_profile_set(struct device *dev,
++			       enum platform_profile_option profile)
++{
++	struct asus_ec *ec = dev_get_drvdata(dev);
++	u8 ec_val, duty, prev_duty;
++	int ret;
++
++	ret = asus_ec_profile_to_ec_val(profile, &ec_val);
++	if (ret < 0)
++		return ret;
++
++	guard(mutex)(&ec->lock);
++
++	if (ec->suspended) {
++		ec->profile = profile;
++		ec->fan_hw_synced = false;
++		return 0;
++	}
++
++	duty = asus_ec_effective_fan_duty(profile, ec->fan_state);
++	if (duty != ec->fan_hw_duty || (duty > 0 && !ec->fan_hw_synced)) {
++		ret = asus_ec_secc_set_fan_locked(ec, duty);
++		if (ret < 0) {
++			prev_duty = asus_ec_effective_fan_duty(ec->profile,
++							       ec->fan_state);
++			if (asus_ec_secc_set_fan_locked(ec, prev_duty) == 0) {
++				ec->fan_hw_duty = prev_duty;
++				ec->fan_hw_synced = true;
++			} else {
++				ec->fan_hw_synced = false;
++			}
++			return ret;
++		}
++		ec->fan_hw_duty = duty;
++		ec->fan_hw_synced = true;
++	}
++
++	ec->profile = profile;
++	asus_ec_send_profile_locked(ec, profile);
++
++	return 0;
++}
++
++static const struct platform_profile_ops asus_ec_profile_ops = {
++	.probe		= asus_ec_profile_probe,
++	.profile_get	= asus_ec_profile_get,
++	.profile_set	= asus_ec_profile_set,
++};
++
+ static void asus_ec_fan_auto_action(void *data)
+ {
+ 	struct asus_ec *ec = data;
+@@ -622,6 +777,7 @@ static void asus_ec_fan_auto_action(void *data)
+ 	if (!ec->suspended) {
+ 		asus_ec_secc_set_fan_locked(ec, 0);
+ 		ec->fan_state = 0;
++		ec->fan_hw_duty = 0;
+ 		ec->fan_hw_synced = false;
+ 	}
+ }
+@@ -697,6 +853,8 @@ static int asus_glymur_ec_probe(struct i2c_client *client)
+ 				     "Failed to register hwmon\n");
+ 	}
+ 
++	ec->profile = PLATFORM_PROFILE_BALANCED;
++
+ 	if (IS_REACHABLE(CONFIG_THERMAL) && ec->variant->has_secc_fan &&
+ 	    of_property_present(dev->of_node, "#cooling-cells")) {
+ 		ret = devm_add_action_or_reset(dev, asus_ec_fan_auto_action, ec);
+@@ -712,6 +870,25 @@ static int asus_glymur_ec_probe(struct i2c_client *client)
+ 			return dev_err_probe(dev, PTR_ERR(ec->cdev),
+ 					     "Failed to register fan cooling device\n");
+ 		}
++
++		if (IS_REACHABLE(CONFIG_ACPI_PLATFORM_PROFILE)) {
++			struct device *profile_dev;
++
++			profile_dev = devm_platform_profile_register(dev,
++								     "asus-ec",
++								     ec,
++								     &asus_ec_profile_ops);
++			if (IS_ERR(profile_dev)) {
++				dev_warn(dev,
++					 "Failed to register platform profile: %ld\n",
++					 PTR_ERR(profile_dev));
++			} else {
++				scoped_guard(mutex, &ec->lock) {
++					ec->profile_dev = profile_dev;
++					asus_ec_send_profile_locked(ec, ec->profile);
++				}
++			}
++		}
+ 	}
+ 
+ 	return 0;
+@@ -778,6 +955,7 @@ static void asus_glymur_ec_shutdown(struct i2c_client *client)
+ 	if (!ec->suspended) {
+ 		asus_ec_secc_set_fan_locked(ec, 0);
+ 		ec->fan_state = 0;
++		ec->fan_hw_duty = 0;
+ 		ec->fan_hw_synced = false;
+ 	}
+ }
+-- 
+2.56.1
+

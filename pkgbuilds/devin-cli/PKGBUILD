@@ -1,6 +1,6 @@
 # Maintainer: The Omarchy Authors
 pkgname=devin-cli
-pkgver=3000.16.16
+pkgver=3000.18.13
 pkgrel=1
 pkgdesc="Devin for Terminal, Cognition's coding agent CLI"
 arch=('x86_64' 'aarch64')
@@ -15,8 +15,8 @@ source_x86_64=("devin-${pkgver}-x86_64.tar.gz::https://static.devin.ai/cli/${pkg
 source_aarch64=("devin-${pkgver}-aarch64.tar.gz::https://static.devin.ai/cli/${pkgver}/devin-${pkgver}-aarch64-unknown-linux.tar.gz")
 noextract=("devin-${pkgver}-x86_64.tar.gz" "devin-${pkgver}-aarch64.tar.gz")
 sha256sums=('de69acad53d40805405affe8bcdd80c0c2c8fe60a2389ac2ebb6b402fb9e1a4b')
-sha256sums_x86_64=('1cb9f1395caa1b430154fd8c9420d1f174d5b6a4fa211f472a4bfe957bc84c45')
-sha256sums_aarch64=('bfec88bd4d63fc91531b56f18567d07bf6553e57685b24ee26a48457e0040939')
+sha256sums_x86_64=('1edcb419fd3b1327624c2458d7d08db653a7619a6b57831076a7fe6c89f3589d')
+sha256sums_aarch64=('b21fd1d1fb0f00bdc05adb81cd9e0ef535e96ae35ca8a3f7ade008b7391b400f')
 
 package() {
   # Devin reads its bundled docs from share/devin beside bin/.

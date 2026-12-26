@@ -418,6 +418,215 @@ else
   fail "HTTP error warning missing manual flags: $out"
 fi
 
+# 17. Matching [epoch:]pkgver with independent pkgrel bumps dispatches cleanly
+DB_SPLIT="$WORKDIR/stable-split.db"
+make_db "$DB_SPLIT" omarchy 4.6.1-1 omarchy-settings 4.6.1-3
+cat > "$WORKDIR/promote-split-both.json" <<'JSON'
+{
+  "kind": "promote",
+  "from": "rc",
+  "to": "stable",
+  "dry_run": false,
+  "target": "live",
+  "result": "success",
+  "slots": [
+    {"mirror": "stable", "arch": "aarch64", "status": "published", "packages": ["omarchy-4.6.1-1-aarch64", "omarchy-settings-4.6.1-3-aarch64"]}
+  ]
+}
+JSON
+
+reset_log
+out=$(STUB_DB_FILE="$DB_SPLIT" run_script --dry-run "$WORKDIR/promote-split-both.json")
+if [[ $(jq -r '[.channel, .release_tag, .omarchy_version, .omarchy_settings_version] | join("|")' <<<"$out") == "stable|v4.6.1|4.6.1-1|4.6.1-3" ]]; then
+  pass "split pkgrel pair in record and live DB dispatches with exact versions"
+else
+  fail "split pkgrel pair should dispatch: $out"
+fi
+
+# Settings-only pkgrel promotion to stable where omarchy 4.6.1-1 is already live
+cat > "$WORKDIR/promote-settings-only.json" <<'JSON'
+{
+  "kind": "promote",
+  "from": "rc",
+  "to": "stable",
+  "dry_run": false,
+  "target": "live",
+  "result": "success",
+  "slots": [
+    {"mirror": "stable", "arch": "aarch64", "status": "published", "packages": ["omarchy-settings-4.6.1-3-aarch64"]}
+  ]
+}
+JSON
+
+reset_log
+out=$(STUB_DB_FILE="$DB_SPLIT" MAC_INSTALLER_DISPATCH_TOKEN=secret run_script "$WORKDIR/promote-settings-only.json")
+if [[ $out == *"omarchy 4.6.1-1, omarchy-settings 4.6.1-3"* && $(jq -r '[.client_payload.omarchy_version, .client_payload.omarchy_settings_version] | join("|")' "$STUB_LOG/curl-body.json") == "4.6.1-1|4.6.1-3" ]]; then
+  pass "settings-only pkgrel promotion dispatches when [epoch:]pkgver matches"
+else
+  fail "settings-only pkgrel promotion should dispatch: $out"
+fi
+
+# Stale settings-only pkgrel record against newer live settings pkgrel still skips
+jq '.slots[0].packages = ["omarchy-settings-4.6.1-2-aarch64"]' "$WORKDIR/promote-settings-only.json" > "$WORKDIR/promote-settings-stale.json"
+reset_log
+out=$(STUB_DB_FILE="$DB_SPLIT" MAC_INSTALLER_DISPATCH_TOKEN=secret run_script "$WORKDIR/promote-settings-stale.json")
+if [[ ! -f "$STUB_LOG/curl-body.json" && $out == *"skipping stale dispatch"* ]]; then
+  pass "stale settings pkgrel record skips dispatch"
+else
+  fail "stale settings pkgrel record should skip: $out"
+fi
+
+# Matching nonzero epoch with split pkgrel dispatches cleanly
+DB_EPOCH="$WORKDIR/stable-epoch.db"
+make_db "$DB_EPOCH" omarchy 1:4.6.1-1 omarchy-settings 1:4.6.1-3
+cat > "$WORKDIR/promote-epoch.json" <<'JSON'
+{
+  "kind": "promote",
+  "from": "rc",
+  "to": "stable",
+  "dry_run": false,
+  "target": "live",
+  "result": "success",
+  "slots": [
+    {"mirror": "stable", "arch": "aarch64", "status": "published", "packages": ["omarchy-1:4.6.1-1-aarch64", "omarchy-settings-1:4.6.1-3-aarch64"]}
+  ]
+}
+JSON
+
+reset_log
+out=$(STUB_DB_FILE="$DB_EPOCH" run_script --dry-run "$WORKDIR/promote-epoch.json")
+if [[ $(jq -r '[.release_tag, .omarchy_version, .omarchy_settings_version] | join("|")' <<<"$out") == "v4.6.1|1:4.6.1-1|1:4.6.1-3" ]]; then
+  pass "matching nonzero epoch with split pkgrel dispatches cleanly"
+else
+  fail "matching nonzero epoch should dispatch: $out"
+fi
+
+# Mismatched epoch in record or live DB is refused
+cat > "$WORKDIR/mismatch-epoch-rec.json" <<'JSON'
+{
+  "kind": "promote",
+  "from": "rc",
+  "to": "stable",
+  "dry_run": false,
+  "target": "live",
+  "result": "success",
+  "slots": [
+    {"mirror": "stable", "arch": "aarch64", "status": "published", "packages": ["omarchy-1:4.6.1-1-aarch64", "omarchy-settings-4.6.1-3-aarch64"]}
+  ]
+}
+JSON
+
+reset_log
+out=$(STUB_DB_FILE="$DB_SPLIT" MAC_INSTALLER_DISPATCH_TOKEN=secret run_script "$WORKDIR/mismatch-epoch-rec.json")
+if [[ ! -f "$STUB_LOG/curl-body.json" && $out == *"mismatched release pair"* ]]; then
+  pass "mismatched epoch in record is refused"
+else
+  fail "mismatched epoch in record was not refused: $out"
+fi
+
+DB_EPOCH_MISMATCH="$WORKDIR/stable-epoch-mismatch.db"
+make_db "$DB_EPOCH_MISMATCH" omarchy 1:4.6.1-1 omarchy-settings 4.6.1-3
+reset_log
+out=$(STUB_DB_FILE="$DB_EPOCH_MISMATCH" MAC_INSTALLER_DISPATCH_TOKEN=secret run_script "$WORKDIR/promote-settings-only.json")
+if [[ ! -f "$STUB_LOG/curl-body.json" && $out == *"does not serve a matching pair"* ]]; then
+  pass "mismatched epoch in live DB is refused"
+else
+  fail "mismatched epoch in live DB was not refused: $out"
+fi
+
+# Malformed pkgrel or missing pkgrel alongside a valid sibling in record is refused
+cat > "$WORKDIR/bad-pkgrel-rec.json" <<'JSON'
+{
+  "kind": "promote",
+  "from": "rc",
+  "to": "stable",
+  "dry_run": false,
+  "target": "live",
+  "result": "success",
+  "slots": [
+    {"mirror": "stable", "arch": "aarch64", "status": "published", "packages": ["omarchy-4.6.1-bogus-aarch64"]}
+  ]
+}
+JSON
+
+reset_log
+out=$(STUB_DB_FILE="$DB_SPLIT" MAC_INSTALLER_DISPATCH_TOKEN=secret run_script "$WORKDIR/bad-pkgrel-rec.json")
+if [[ ! -f "$STUB_LOG/curl-body.json" && $out == *"invalid package entry"* ]]; then
+  pass "malformed pkgrel in record is refused"
+else
+  fail "malformed pkgrel in record was not refused: $out"
+fi
+
+cat > "$WORKDIR/missing-pkgrel-sibling.json" <<'JSON'
+{
+  "kind": "promote",
+  "from": "rc",
+  "to": "stable",
+  "dry_run": false,
+  "target": "live",
+  "result": "success",
+  "slots": [
+    {"mirror": "stable", "arch": "aarch64", "status": "published", "packages": ["omarchy-4.6.1-aarch64", "omarchy-settings-4.6.1-3-aarch64"]}
+  ]
+}
+JSON
+
+reset_log
+out=$(STUB_DB_FILE="$DB_SPLIT" MAC_INSTALLER_DISPATCH_TOKEN=secret run_script "$WORKDIR/missing-pkgrel-sibling.json")
+if [[ ! -f "$STUB_LOG/curl-body.json" && $out == *"invalid package entry"* ]]; then
+  pass "missing pkgrel alongside valid sibling is refused instead of partial dispatch"
+else
+  fail "missing pkgrel alongside valid sibling should not dispatch: $out"
+fi
+
+for bad_case in \
+  'empty-entry|["", "omarchy-settings-4.6.1-3-aarch64"]' \
+  'null-entry|[null, "omarchy-settings-4.6.1-3-aarch64"]' \
+  'bad-arch|["omarchy-4.6.1-1-x86_64", "omarchy-settings-4.6.1-3-aarch64"]'; do
+  label=${bad_case%%|*}
+  pkgs=${bad_case#*|}
+  jq --argjson pkgs "$pkgs" '.slots[0].packages = $pkgs' "$WORKDIR/promote-settings-only.json" > "$WORKDIR/$label.json"
+  reset_log
+  out=$(STUB_DB_FILE="$DB_SPLIT" MAC_INSTALLER_DISPATCH_TOKEN=secret run_script "$WORKDIR/$label.json")
+  if [[ ! -f "$STUB_LOG/curl-body.json" && $out == *"invalid package entry"* ]]; then
+    pass "malformed record entry ($label) is refused"
+  else
+    fail "malformed record entry ($label) should not dispatch: $out"
+  fi
+done
+
+cat > "$WORKDIR/duplicate-sibling.json" <<'JSON'
+{
+  "kind": "promote",
+  "from": "rc",
+  "to": "stable",
+  "dry_run": false,
+  "target": "live",
+  "result": "success",
+  "slots": [
+    {"mirror": "stable", "arch": "aarch64", "status": "published", "packages": ["omarchy-4.6.1-1-aarch64", "omarchy-4.6.1-2-aarch64", "omarchy-settings-4.6.1-3-aarch64"]}
+  ]
+}
+JSON
+
+reset_log
+out=$(STUB_DB_FILE="$DB_SPLIT" MAC_INSTALLER_DISPATCH_TOKEN=secret run_script "$WORKDIR/duplicate-sibling.json")
+if [[ ! -f "$STUB_LOG/curl-body.json" && $out == *"duplicate omarchy release entry"* ]]; then
+  pass "duplicate omarchy release entry in record is refused"
+else
+  fail "duplicate omarchy release entry should not dispatch: $out"
+fi
+
+DB_BAD_PKGREL="$WORKDIR/stable-bad-pkgrel.db"
+make_db "$DB_BAD_PKGREL" omarchy 4.6.1-bogus omarchy-settings 4.6.1-3
+reset_log
+out=$(STUB_DB_FILE="$DB_BAD_PKGREL" MAC_INSTALLER_DISPATCH_TOKEN=secret run_script "$WORKDIR/promote-settings-only.json")
+if [[ ! -f "$STUB_LOG/curl-body.json" && $out == *"does not serve a matching pair"* ]]; then
+  pass "malformed pkgrel in live DB is refused"
+else
+  fail "malformed pkgrel in live DB was not refused: $out"
+fi
+
 echo ""
 echo "Passed: $PASS  Failed: $FAIL"
 (( FAIL == 0 ))

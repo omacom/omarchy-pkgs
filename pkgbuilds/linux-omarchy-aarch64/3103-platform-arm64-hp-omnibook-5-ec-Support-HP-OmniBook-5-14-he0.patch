@@ -1,0 +1,168 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: CyberZenSec <217651867+CyberZenSec@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 13:15:00 -0600
+Subject: [PATCH] platform: arm64: hp-omnibook-5-ec: Support HP OmniBook 5 14-he0 (board 8E33)
+
+The HP OmniBook 5 Laptop 14-he0xxx (board 8E33, Snapdragon X Plus
+X1P-42-100 / Purwa) uses the same HP embedded controller at I2C 0x76
+with the 0xEF/0xED/0xEE mailbox protocol, event register 0x00, standby
+register 0x23, mute/mic-mute LEDs (0x06: 0x08/0x09), keyboard backlight
+level/timeout (0x05), and fan RPM (0xBC/0x03) as the Snapdragon X2
+OmniBook 5 16-bf1xxx, with two board differences documented in its ACPI
+DSDT/SSDT:
+
+- Its four enabled thermal zones (TZ39/TZ40/TZ44/TZ45 via TRFE) read EC
+  thermistor channels 0x00, 0x01, 0x05, and 0x06 rather than 0x00, 0x07,
+  0x04, and 0x0a (which return 0 on 8E33 for temp2-temp4).
+- Its EC firmware does not implement the 0xBD Fn-lock query command
+  (reading fn_lock times out with -ETIMEDOUT; Fn+Left Shift toggles the
+  Fn LED internally in hardware).
+
+Add a per-compatible hpec_config match table with hp,omnibook-5-14-he0-ec
+(thermistors 0x00, 0x01, 0x05, 0x06; has_fn_lock = false), hide the
+fn_lock sysfs attribute when unsupported, ignore the remaining DSDT
+thermistor/reset event codes (0x39-0x3d), and document the compatible in
+the binding schema.
+---
+diff --git a/Documentation/devicetree/bindings/embedded-controller/hp,omnibook-5-16-bf1xxx-ec.yaml b/Documentation/devicetree/bindings/embedded-controller/hp,omnibook-5-16-bf1xxx-ec.yaml
+--- a/Documentation/devicetree/bindings/embedded-controller/hp,omnibook-5-16-bf1xxx-ec.yaml
++++ b/Documentation/devicetree/bindings/embedded-controller/hp,omnibook-5-16-bf1xxx-ec.yaml
+@@ -17,7 +17,9 @@
+ 
+ properties:
+   compatible:
+-    const: hp,omnibook-5-16-bf1xxx-ec
++    enum:
++      - hp,omnibook-5-14-he0-ec
++      - hp,omnibook-5-16-bf1xxx-ec
+ 
+   reg:
+     const: 0x76
+diff --git a/drivers/platform/arm64/hp-omnibook-5-ec.c b/drivers/platform/arm64/hp-omnibook-5-ec.c
+--- a/drivers/platform/arm64/hp-omnibook-5-ec.c
++++ b/drivers/platform/arm64/hp-omnibook-5-ec.c
+@@ -19,6 +19,7 @@
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/pm.h>
++#include <linux/property.h>
+ #include <linux/string.h>
+ #include <linux/sysfs.h>
+ #include <linux/unaligned.h>
+@@ -62,10 +63,25 @@
+ /* Reply byte 0 of HPEC_FN_LOCK_GET in action-keys mode (media keys first) */
+ #define HPEC_FN_LOCK_ACTION_KEYS 0x01
+ 
++#define HPEC_THERMISTOR_COUNT	4
++
++struct hpec_config {
++	u8 thermistors[HPEC_THERMISTOR_COUNT];
++	bool has_fn_lock;
++};
++
+ /* The four thermistors HP's thermal zones enable, in their order */
+-static const u8 hpec_thermistors[] = { 0x00, 0x07, 0x04, 0x0a };
++static const struct hpec_config hpec_bf1xxx_cfg = {
++	.thermistors = { 0x00, 0x07, 0x04, 0x0a },
++	.has_fn_lock = true,
++};
+ 
+-static const char * const hpec_thermistor_labels[] = {
++static const struct hpec_config hpec_14_he0_cfg = {
++	.thermistors = { 0x00, 0x01, 0x05, 0x06 },
++	.has_fn_lock = false,
++};
++
++static const char * const hpec_thermistor_labels[HPEC_THERMISTOR_COUNT] = {
+ 	"EC thermistor 1", "EC thermistor 2", "EC thermistor 3", "EC thermistor 4",
+ };
+ 
+@@ -89,6 +105,11 @@
+ 	{ KE_IGNORE, 0x36, },
+ 	{ KE_IGNORE, 0x37, },
+ 	{ KE_IGNORE, 0x38, },
++	{ KE_IGNORE, 0x39, },
++	{ KE_IGNORE, 0x3a, },
++	{ KE_IGNORE, 0x3b, },
++	{ KE_IGNORE, 0x3c, },
++	{ KE_IGNORE, 0x3d, },			/* EC reset recovery */
+ 	{ KE_IGNORE, 0x88, },			/* Fn lock, WMI 0x21ab */
+ 	{ KE_END, 0 }
+ };
+@@ -116,6 +137,7 @@
+ 
+ struct hpec {
+ 	struct i2c_client *client;
++	const struct hpec_config *cfg;
+ 	struct mutex lock;	/* serializes mailbox commands */
+ 	struct hpec_led leds[ARRAY_SIZE(hpec_leds)];
+ 	struct led_classdev kbd_led;
+@@ -185,7 +207,7 @@
+ 		*val = get_unaligned_le16(reply);
+ 		return 0;
+ 	case hwmon_temp:
+-		ret = hpec_command(ec, HPEC_THERMISTOR, hpec_thermistors[channel], reply);
++		ret = hpec_command(ec, HPEC_THERMISTOR, ec->cfg->thermistors[channel], reply);
+ 		if (ret)
+ 			return ret;
+ 		if (reply[0] == HPEC_THERMISTOR_INVALID)
+@@ -301,7 +323,7 @@
+ 	}
+ 
+ 	/* Left Shift+Fn switches the mode inside the EC */
+-	if (event == HPEC_EVENT_FN_LOCK)
++	if (event == HPEC_EVENT_FN_LOCK && ec->cfg->has_fn_lock)
+ 		sysfs_notify(&dev->kobj, NULL, "fn_lock");
+ 
+ 	if (event == HPEC_EVENT_HOT) {
+@@ -365,12 +387,28 @@
+ }
+ static DEVICE_ATTR_RO(fn_lock);
+ 
++static umode_t hpec_attr_is_visible(struct kobject *kobj,
++				    struct attribute *attr, int index)
++{
++	struct hpec *ec = dev_get_drvdata(kobj_to_dev(kobj));
++
++	if (attr == &dev_attr_fn_lock.attr && !ec->cfg->has_fn_lock)
++		return 0;
++
++	return attr->mode;
++}
++
+ static struct attribute *hpec_attrs[] = {
+ 	&dev_attr_fn_lock.attr,
+ 	&dev_attr_kbd_backlight_timeout.attr,
+ 	NULL
+ };
+-ATTRIBUTE_GROUPS(hpec);
++
++static const struct attribute_group hpec_group = {
++	.attrs = hpec_attrs,
++	.is_visible = hpec_attr_is_visible,
++};
++__ATTRIBUTE_GROUPS(hpec);
+ 
+ static int hpec_probe(struct i2c_client *client)
+ {
+@@ -385,6 +423,10 @@
+ 	if (!ec)
+ 		return -ENOMEM;
+ 
++	ec->cfg = device_get_match_data(dev);
++	if (!ec->cfg)
++		return -EINVAL;
++
+ 	ec->client = client;
+ 	i2c_set_clientdata(client, ec);
+ 	ret = devm_mutex_init(dev, &ec->lock);
+@@ -514,7 +556,8 @@
+ static DEFINE_SIMPLE_DEV_PM_OPS(hpec_pm_ops, hpec_suspend, hpec_resume);
+ 
+ static const struct of_device_id hpec_of_match[] = {
+-	{ .compatible = "hp,omnibook-5-16-bf1xxx-ec" },
++	{ .compatible = "hp,omnibook-5-14-he0-ec", .data = &hpec_14_he0_cfg },
++	{ .compatible = "hp,omnibook-5-16-bf1xxx-ec", .data = &hpec_bf1xxx_cfg },
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(of, hpec_of_match);

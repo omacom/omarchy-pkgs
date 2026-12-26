@@ -38,17 +38,18 @@ class FinishedPayloadTests(unittest.TestCase):
                 'fallback_library_paths': [f'/usr/{libdir}'],
                 'gconv': f'/usr/{libdir}/gconv',
             }
-            for name in ('libvulkan_asahi.so', 'libdisplay-info.so.3', 'libEGL_mesa.so.0.0.0',
+            for name in ('libvulkan_aurora.so', 'libdisplay-info.so.4', 'libEGL_mesa.so.0.0.0',
                          'libGLX_mesa.so.0', 'libgbm.so.1', 'libgallium-26.3.0-devel.so',
-                         'gbm/dri_gbm.so', 'dri/asahi_dri.so', 'dri/zink_dri.so', 'dri/swrast_dri.so'):
+                         'gbm/dri_gbm.so', 'dri/aurora_dri.so', 'dri/asahi_dri.so',
+                         'dri/zink_dri.so', 'dri/swrast_dri.so'):
                 self.write(f'usr/{libdir}/{name}', elf(elf_class, machine))
             (self.layer / f'usr/{libdir}/libEGL_mesa.so.0').symlink_to('libEGL_mesa.so.0.0.0')
-            self.write(f'usr/share/vulkan/icd.d/asahi_icd.{icd_arch}.json',
+            self.write(f'usr/share/vulkan/icd.d/aurora_icd.{icd_arch}.json',
                        json.dumps({
                            'file_format_version': '1.0.0',
                            'ICD': {
                                'api_version': '1.4.363',
-                               'library_path': f'/usr/{libdir}/libvulkan_asahi.so',
+                               'library_path': f'/usr/{libdir}/libvulkan_aurora.so',
                            },
                        }))
         self.provider = {'graphics_provider_v0': {'root': './', 'architectures': architectures}}
@@ -91,10 +92,10 @@ class FinishedPayloadTests(unittest.TestCase):
         (self.layer / 'usr/lib32').rename(self.layer / 'usr/lib')
         (self.layer / 'graphics_provider.json').unlink()
         for arch, libdir in (('x86_64', 'lib64'), ('i686', 'lib')):
-            self.write(f'usr/share/vulkan/icd.d/asahi_icd.{arch}.json',
+            self.write(f'usr/share/vulkan/icd.d/aurora_icd.{arch}.json',
                        json.dumps({
                            'file_format_version': '1.0.0',
-                           'ICD': {'api_version': '1.4.363', 'library_path': f'/usr/{libdir}/libvulkan_asahi.so'},
+                           'ICD': {'api_version': '1.4.363', 'library_path': f'/usr/{libdir}/libvulkan_aurora.so'},
                        }))
         errors = self.errors()
         for message in ('usr/lib64: real path shadows', 'graphics_provider.json: missing',
@@ -130,9 +131,9 @@ class FinishedPayloadTests(unittest.TestCase):
 
     def test_final_libraries_required_for_both_architectures(self):
         for libdir in ('lib', 'lib32'):
-            for name in ('libdisplay-info.so.3', 'libEGL_mesa.so.0', 'libGLX_mesa.so.0',
+            for name in ('libdisplay-info.so.4', 'libEGL_mesa.so.0', 'libGLX_mesa.so.0',
                          'libgbm.so.1', 'libgallium-26.3.0-devel.so', 'gbm/dri_gbm.so',
-                         'dri/asahi_dri.so', 'dri/zink_dri.so', 'dri/swrast_dri.so'):
+                         'dri/aurora_dri.so', 'dri/asahi_dri.so', 'dri/zink_dri.so', 'dri/swrast_dri.so'):
                 with self.subTest(libdir=libdir, name=name):
                     path = self.layer / f'usr/{libdir}/{name}'
                     saved = path.with_name(path.name + '.saved')
@@ -151,17 +152,17 @@ class FinishedPayloadTests(unittest.TestCase):
             for bad in (b'', b'not ELF', good[:20], elf(elf_class, 183),
                         elf(3 - elf_class, machine), bad_endian, bad_version, bad_size, bad_type):
                 with self.subTest(libdir=libdir, header=bad):
-                    self.write(f'usr/{libdir}/libdisplay-info.so.3', bad)
-                    self.assertIn(f'usr/{libdir}/libdisplay-info.so.3: expected little-endian ELF', self.errors())
-            self.write(f'usr/{libdir}/libdisplay-info.so.3', good)
+                    self.write(f'usr/{libdir}/libdisplay-info.so.4', bad)
+                    self.assertIn(f'usr/{libdir}/libdisplay-info.so.4: expected little-endian ELF', self.errors())
+            self.write(f'usr/{libdir}/libdisplay-info.so.4', good)
 
     def test_icds_must_be_packaged_valid_and_select_exact_arch_driver(self):
         for arch, libdir in (('x86_64', 'lib'), ('i686', 'lib32')):
-            name = f'usr/share/vulkan/icd.d/asahi_icd.{arch}.json'
+            name = f'usr/share/vulkan/icd.d/aurora_icd.{arch}.json'
             good = (self.layer / name).read_bytes()
             for bad in ('{', '[]', '{}', '{"ICD": []}', json.dumps({'ICD': {'library_path':
                         f'/usr/{libdir}/libGLX_mesa.so.0'}}), json.dumps({'ICD': {'library_path':
-                        '/usr/lib64/libvulkan_asahi.so'}}), json.dumps({'ICD': {'library_path':
+                        '/usr/lib64/libvulkan_aurora.so'}}), json.dumps({'ICD': {'library_path':
                         '../../../../host.so'}})):
                 self.write(name, bad)
                 self.assertIn(name, self.errors())
@@ -171,7 +172,7 @@ class FinishedPayloadTests(unittest.TestCase):
 
     def test_missing_and_wrong_arch_icd_targets(self):
         for _, _, libdir, elf_class, machine in validator.ARCHITECTURES:
-            name = f'usr/{libdir}/libvulkan_asahi.so'
+            name = f'usr/{libdir}/libvulkan_aurora.so'
             (self.layer / name).unlink()
             self.assertIn(name + ': missing', self.errors())
             self.write(name, elf(elf_class, 183))
@@ -180,9 +181,9 @@ class FinishedPayloadTests(unittest.TestCase):
 
     def test_benign_guest_symlinks(self):
         (self.layer / 'usr/lib64').symlink_to('lib')
-        path = self.layer / 'usr/lib/libdisplay-info.so.3'
-        path.rename(path.with_name('libdisplay-info.so.3.0'))
-        path.symlink_to('/usr/lib/libdisplay-info.so.3.0')
+        path = self.layer / 'usr/lib/libdisplay-info.so.4'
+        path.rename(path.with_name('libdisplay-info.so.4.0'))
+        path.symlink_to('/usr/lib/libdisplay-info.so.4.0')
         self.assertEqual(self.errors(), '')
 
     def test_wrong_or_dangling_lib64_alias(self):
@@ -195,13 +196,13 @@ class FinishedPayloadTests(unittest.TestCase):
     def test_file_symlinks_never_validate_host_libraries(self):
         host = Path(self.tmp.name) / 'host.so'
         host.write_bytes(elf(2, 62))
-        path = self.layer / 'usr/lib/libdisplay-info.so.3'
+        path = self.layer / 'usr/lib/libdisplay-info.so.4'
         path.unlink()
         for target in (os.path.relpath(host, path.parent), str(host), '/' + str(host),
                        'missing.so', path.name):
             with self.subTest(target=target):
                 path.symlink_to(target)
-                self.assertIn('usr/lib/libdisplay-info.so.3:', self.errors())
+                self.assertIn('usr/lib/libdisplay-info.so.4:', self.errors())
                 path.unlink()
 
     def test_directory_symlink_escape_is_rejected(self):
@@ -219,7 +220,7 @@ class FinishedPayloadTests(unittest.TestCase):
         self.assertIn('graphics_provider.json: path escapes', self.errors())
 
     def test_non_regular_file_is_rejected_without_reading(self):
-        path = self.layer / 'usr/lib/libdisplay-info.so.3'
+        path = self.layer / 'usr/lib/libdisplay-info.so.4'
         path.unlink()
         os.mkfifo(path)
         self.assertIn('expected a regular packaged file', self.errors())
@@ -229,11 +230,11 @@ class FinishedPayloadTests(unittest.TestCase):
         shutil.copytree(self.layer, build, symlinks=True)
         self.assertEqual(validator.validate_payload(build), [])
         (self.layer / 'graphics_provider.json').unlink()
-        (self.layer / 'usr/lib32/libdisplay-info.so.3').unlink()
+        (self.layer / 'usr/lib32/libdisplay-info.so.4').unlink()
         result, out, err = self.cli('--package-root', self.package)
         self.assertEqual((result, out), (1, ''))
         self.assertIn('graphics_provider.json: missing', err)
-        self.assertIn('usr/lib32/libdisplay-info.so.3: missing', err)
+        self.assertIn('usr/lib32/libdisplay-info.so.4: missing', err)
 
     def test_package_layer_cannot_redirect_to_build_tree(self):
         build = self.package / 'srcdir/layer'
@@ -246,13 +247,13 @@ class FinishedPayloadTests(unittest.TestCase):
 
     def test_icd_requires_file_format_version_and_api_version(self):
         for name, payload, expected in (
-            ('missing file_format_version', {'ICD': {'api_version': '1.4.363', 'library_path': '/usr/lib/libvulkan_asahi.so'}}, 'file_format_version'),
-            ('bad file_format_version', {'file_format_version': '1.0', 'ICD': {'api_version': '1.4.363', 'library_path': '/usr/lib/libvulkan_asahi.so'}}, 'file_format_version'),
-            ('missing api_version', {'file_format_version': '1.0.0', 'ICD': {'library_path': '/usr/lib/libvulkan_asahi.so'}}, 'ICD.api_version'),
-            ('bad api_version', {'file_format_version': '1.0.0', 'ICD': {'api_version': 'invalid', 'library_path': '/usr/lib/libvulkan_asahi.so'}}, 'ICD.api_version'),
+            ('missing file_format_version', {'ICD': {'api_version': '1.4.363', 'library_path': '/usr/lib/libvulkan_aurora.so'}}, 'file_format_version'),
+            ('bad file_format_version', {'file_format_version': '1.0', 'ICD': {'api_version': '1.4.363', 'library_path': '/usr/lib/libvulkan_aurora.so'}}, 'file_format_version'),
+            ('missing api_version', {'file_format_version': '1.0.0', 'ICD': {'library_path': '/usr/lib/libvulkan_aurora.so'}}, 'ICD.api_version'),
+            ('bad api_version', {'file_format_version': '1.0.0', 'ICD': {'api_version': 'invalid', 'library_path': '/usr/lib/libvulkan_aurora.so'}}, 'ICD.api_version'),
         ):
             with self.subTest(case=name):
-                self.write('usr/share/vulkan/icd.d/asahi_icd.x86_64.json', json.dumps(payload))
+                self.write('usr/share/vulkan/icd.d/aurora_icd.x86_64.json', json.dumps(payload))
                 self.assertIn(expected, self.errors())
 
     def test_check_does_not_modify_payload(self):

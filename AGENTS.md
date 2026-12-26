@@ -1,13 +1,13 @@
 # Instructions for agents
 
-Read `README.md` first for how packages build, reach users, and promote across channels. For writing and shell style, follow `AGENTS.md` in `omacom/omarchy`. Deeper references live in `docs/builds.md`, `docs/releases.md`, and `docs/upstream-sources.md`.
+Read `README.md` first for how packages build, reach users, and promote across channels. For writing and shell style, follow `AGENTS.md` in `omacom/omarchy`. Deeper references live in `docs/builds.md`, `docs/releases.md`, `docs/upstream-sources.md`, and `docs/kernel-modules.md`.
 
 ## Before opening a PR
 
 - Check open and recently merged PRs before changing a package. Packages with `.omarchy/` tracking update automatically via `Sync Upstream`, so avoid hand-bumping them unless urgent.
 - Run the fast checks locally before pushing: `python3 tests/recipe-hygiene.py`, `tests/pinned-sources.sh`, `tests/package-metadata.sh`, `tests/pkgname-unique.sh`, and `tests/pgp-keys-vendored.sh` (plus `bin/release-owners --check` on Arch).
 - PR CI runs build tooling from `master` and takes only `pkgbuilds/` from the PR. Prove changes to `build/`, `bin/`, or `helpers/` locally with `bin/build --package <name>` and the relevant scripts under `tests/` (or `tests/run-self-tests.py` in an Arch container).
-- Only eligible non-draft package PRs into `master` auto-merge when green (see `README.md`). Open a normal PR unless you want to hold back an eligible auto-merge.
+- Only eligible non-draft bot package PRs into `master` auto-merge when green (see `README.md`). Human and vouched PRs require a maintainer to merge them.
 - This repository curates packages Omarchy ships or supports on target hardware. Do not submit unrequested third-party apps without a clear Omarchy use case, and include `.omarchy/` metadata (`docs/upstream-sources.md`) and `release/owners.json` when adding a package.
 
 ## Packaging and recipe hygiene
@@ -26,8 +26,10 @@ Read `README.md` first for how packages build, reach users, and promote across c
 
 ## Kernels, DTBs, and hardware
 
+- Read `docs/kernel-modules.md` before proposing a new signed out-of-tree kernel module. Get maintainer approval on an issue before opening a PR that adds a prebuilt module.
 - Put pure Device Tree patches in `pkgbuilds/linux-omarchy-dtbs` so they ship without a full kernel rebuild. Keep board-specific quirks out of shared SoC `.dtsi` files.
 - Keep `linux-omarchy`, `linux-omarchy-eevdf`, and `linux-omarchy-muqss` in parity for hardware quirks, security fixes, and non-scheduler config changes, or explain why they differ.
+- Any PR that bumps `pkgver`, `pkgrel`, or `epoch` in `linux-omarchy`, `linux-omarchy-eevdf`, `linux-omarchy-muqss`, or `linux-omarchy-aarch64` must also bump its paired `linux-omarchy*-modules` recipe (and rewrite the x86 kernel pins) in the same PR so `edge` users are never stranded; driver-only updates touch only `linux-omarchy*-modules`.
 - When adding a kernel patch, enable any required `CONFIG_*` options and scope DMI/PCI/USB/ACPI/DT quirks tightly so unrelated machines are unaffected.
 - Do not change global boot-time defaults (CPU/IO governors, preemption, THP/zswap, LSM/lockdown) without bare-metal before/after measurements and a reason runtime opt-in is not enough.
 - Install OEM firmware files `.xz`-compressed (under `/usr/lib/firmware/`) so they do not conflict with or outrank upstream `linux-firmware`'s `.zst` files.
