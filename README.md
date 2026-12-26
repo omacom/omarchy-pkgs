@@ -415,6 +415,8 @@ declared `rebuild_on` downstream packages only on `edge`), in `publish.yml`,
 live channels every four hours via the controller box (`simulate-world.yml`, with a six-hour
 GitHub schedule backstop).
 
+When a migration requires a package to be available, list its timestamp and package requirements in `pkgbuilds/omarchy/.omarchy/package.json` under `migration_packages`. The simulation checks requirements for migrations in the candidate package against the destination channel, including packages promoted alongside it. This check does not install optional packages on users' machines.
+
 ### Check that a version is live
 
 What the recipe says, from an up-to-date checkout of `master` (`<recipe>` is
