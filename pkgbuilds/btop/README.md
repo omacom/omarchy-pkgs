@@ -1,6 +1,6 @@
 # btop
 
-Arch Linux ARM's `extra/btop`, rebuilt on `aarch64` with three upstream-bound patches enabling Linux `aarch64` GPU support, native Apple Silicon AGX GPU monitoring, and deterministic Apple Silicon CPU temperature sensor discovery. `[omarchy]` comes before `[extra]` in Omarchy's `pacman.conf`, so `aarch64` machines take this build instead of Arch Linux ARM's (`GPU_SUPPORT=false`), while `x86_64` machines stay on Arch's official `extra/btop`.
+Arch Linux ARM's `extra/btop`, rebuilt on `aarch64` with four upstream-bound patches enabling Linux `aarch64` GPU support, native Apple Silicon AGX GPU monitoring, deterministic Apple Silicon CPU temperature sensor discovery, and guarding Linux battery remaining-time calculation against `"Not charging"` / zero-rate division overflow on `aarch64`. `[omarchy]` comes before `[extra]` in Omarchy's `pacman.conf`, so `aarch64` machines take this build instead of Arch Linux ARM's (`GPU_SUPPORT=false`), while `x86_64` machines stay on Arch's official `extra/btop`.
 
 ## The patches
 
@@ -12,6 +12,7 @@ Arch Linux ARM's `extra/btop`, rebuilt on `aarch64` with three upstream-bound pa
    - Restricts hwmon scanning to strict `temp<N>_input` files so non-temperature `in*_input` / `curr*_input` / `power*_input` / `fan*_input` channels are never registered as temperatures (and avoids an out-of-bounds `+4` filename read on short entries).
    - Deterministically selects Apple Silicon CPU / SoC die temperature sensors (matching the same SMC-first priority: `SoC Die Temperature`, `CPU Die Max`, `CPU Die Hottest`, `macsmc_soc_die`, `SoC Die TCMb`, `SMC TCMb`, `CPU TCMb`, then `apple_pmp` / `apple-pmp-die`) instead of logging `No good candidate for cpu sensor found, using random from all found sensors.` and picking an arbitrary hash bucket.
    - Parses sysfs millidegree readings without throwing and retains the last valid temperature on transient `-ENODATA` instead of flashing `0°C`.
+4. `0004-linux-battery-zero-power-guard.patch`: fixes a Linux battery remaining-time overflow that manifests visibly on `aarch64` as `106751991167300d 15:30` (`INT64_MAX` seconds) whenever a battery reports `status: Not charging` (e.g. plugged in at a charge-control limit) or `power_now`/`current_now == 0`. Excludes `"not charging"` from the time-to-empty path, routes all four energy/charge rate calculations through `Cpu::compute_battery_seconds()` with zero-rate, finiteness, and `numeric_limits<long>::max()` bounds checks (changing unreadable rate fallbacks from `"1"` to `"0"`), and adds `battery.*` GoogleTest coverage.
 
 All interfaces read by `Gpu::Agx` are world-readable (`0444`), so no `setcap` capabilities are required on Apple Silicon.
 
@@ -21,12 +22,13 @@ All interfaces read by `Gpu::Agx` are world-readable (`0444`), so no `setcap` ca
 - `neo` (`MacBook Neo` / `A18 Pro`, `linux-aurora 7.3.0-0testedgeC-1-ARCH`): verified qualified `agx_stats`, `gpu_memory`, and `macsmc_hwmon` schema handling.
 - `m4` (`Apple M4`, J604 / T8132 and J713 / Mac16,12, `linux-aurora 7.3.0`): on J604 all 18 `macsmc_hwmon` `GPU Tg0*` keys return `-ENODATA` (holding `-4.5°C` placeholders even under GPU load); live 50-sample measurement at 100 ms intervals showed `apple_pmp` (`PMP aggregate die hotspot`) returned `-ENODATA` on 8/50 reads (16%) with an 11.25°C idle swing (`68.50–79.75°C`), while `macsmc_soc_die/temp1_input` (`= SMC TCMb = max(SoC die Te*/Tp*)`) had 0/50 errors and stayed within 1.24°C (`71.30–72.53°C`). Both J604 and J713 (`Mac16,12`, Aurora 11) now select `macsmc_soc_die` first for both CPU (zero random-sensor warning, zero non-temp `in*`/`curr*`/`power*` channels scanned) and GPU (falling back through `SMC TCMb` -> `apple_pmp` -> `max(SoC die Te*/Tp*)`). All 24/24 CTest suites (including 16/16 `agx_gpu.*` and 5/5 `cpu_sensors.*` GoogleTest suites) pass under GCC 16.1.1 (`-Wall -Wextra -pedantic`) with zero warnings.
 - `box` (`x86_64`, GCC 16.2.1): verified both patches compile cleanly with `-DGPU_SUPPORT -DINTEL_GPU_SUPPORT` and zero warnings.
+- `hp-omnibook-5` (`Qualcomm Snapdragon X Plus X1P-42-100`, `7.3.8-23-omarchy`, `qcom-battmgr-bat` at 79% / `status: Not charging` / `power_now: 0`): `0001`–`0004` applied cleanly at `--fuzz=0`; `make` and `cmake` built with zero warnings under GCC 16.1.1 (`-Wall -Wextra -pedantic`); all 27 CTest unit tests (including 16 `agx_gpu.*`, 5 `cpu_sensors.*`, and 3 `battery.*` suites) passed; live `btop` header changed from `BAT○ 79% ... 106751991167300d 15:30 0.00W` to `BAT○ 79% ... 0.00W`.
 
 ## Updates
 
 Updates are reviewed (`"review": true`): a new upstream release opens a draft PR. Before marking one ready:
 
-- Check whether the release includes both upstream PRs (Linux `aarch64` `GPU_SUPPORT` gating and the Linux `Gpu::Agx` collector). Both patches are applied with `--fuzz=0`, so changed surrounding lines fail loudly at `prepare()`. If both PRs have merged into the release, retire the carry instead.
+- Check whether the release includes all carried upstream patches (Linux `aarch64` `GPU_SUPPORT` gating, the Linux `Gpu::Agx` collector, Apple Silicon CPU temperature sensor discovery, and the Linux battery zero-power guard). All patches are applied with `--fuzz=0`, so changed surrounding lines fail loudly at `prepare()`. If all patches have merged into the release, retire the carry instead.
 - `bin/check-shadowed` goes red when Arch Linux ARM's version passes this one; treat that as the prompt to update the carry or retire it.
 - Compare Arch's [PKGBUILD](https://gitlab.archlinux.org/archlinux/packaging/packages/btop) for new options, dependencies, or patches.
 - Set `pkgrel` to Arch Linux ARM's current `pkgrel` with `.1` after it (`1.1`), so this build outranks the Arch build it replaces and yields cleanly to Arch's next build.
