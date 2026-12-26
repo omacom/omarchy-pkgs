@@ -69,6 +69,9 @@ adds the Bigscreen Beyond VR headset (`0x2709:0x1234`) to `src/common/displaypor
 And `0014-fix-rmapi-insert-dma-mapping-before-devmemorytable.patch` ([NVIDIA/open-gpu-kernel-modules#1542](https://github.com/NVIDIA/open-gpu-kernel-modules/pull/1542), fixing [#1540](https://github.com/NVIDIA/open-gpu-kernel-modules/issues/1540), via CachyOS `3fb943321130`):
 inserts the DMA mapping into `pDmaMappingList` before `DevMemoryTable` in `intermapRegisterDmaMapping()`, preventing a failed `btreeInsert()` from unlinking a live `VirtualMemory` entry (`btreeUnlink` NULL dereference or tree-cycle deadlock on the RM API lock). Carried on both architectures (`source`).
 
-Patches `0003`–`0010` are carried for ARM only (`source_aarch64`).
+And `0017-skip-early-runtime-d3-on-surface-laptop-ultra.patch` ([NVIDIA/open-gpu-kernel-modules#1669](https://github.com/NVIDIA/open-gpu-kernel-modules/pull/1669)):
+keeps the Surface Laptop Ultra GPU awake between probe and the first open. With the default power policy, the driver can let the GPU enter runtime D3 before it finishes checking support. On this laptop that transition coincides with two SMMU translation faults at startup. The patch matches GPU `10de:2e03` on Microsoft subsystem `1414:0109` and leaves explicit settings and system suspend alone. Remove it when NVIDIA handles this board during probe.
+
+Patches `0003`–`0010` and `0017` are carried for ARM only (`source_aarch64`).
 
 Requires `[omarchy]` before `[extra]` and the matching `nvidia-utils` version. Omarchy carries the driver on both architectures; `nvidia-utils`'s README says why and what a driver update changes. The `linux-omarchy` recipes (x86_64 and aarch64), `linux-omarchy-eevdf` and `linux-omarchy-muqss` build the same driver into their prebuilt modules, copying the shared patches (and, for `linux-omarchy-aarch64`, the ARM patches) with an `nvidia-` prefix: update them in the same change (`tests/nvidia-open-lockstep.sh` checks them).
