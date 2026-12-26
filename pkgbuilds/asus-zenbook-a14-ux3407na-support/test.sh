@@ -25,9 +25,10 @@ grep -q 'api.alsa.soft-mixer = true' "$soft_volume" ||
   fail "soft-volume rule enables api.alsa.soft-mixer"
 
 rules="$package_dir/70-zenbook-a14-ux3407na-camera.rules"
+usb="$package_dir/91-zenbook-a14-ux3407na-usb-a.rules"
 if command -v udevadm >/dev/null 2>&1; then
-  udevadm verify --no-style "$rules" >/dev/null ||
-    fail "the camera udev rules pass udevadm verify"
+  udevadm verify --no-style "$rules" "$usb" >/dev/null ||
+    fail "the camera and USB rules pass udevadm verify"
 fi
 grep -q 'KERNEL=="ir:flash\*".*ATTR{brightness}="0"' "$rules" ||
   fail "udev keeps the IR emitter off on probe"
@@ -51,5 +52,7 @@ cmp -s "$pkgdir/usr/share/wireplumber/wireplumber.conf.d/60-zenbook-a14-ux3407na
   fail "package() installs 60-zenbook-a14-ux3407na-soft-volume.conf"
 cmp -s "$pkgdir/usr/lib/udev/rules.d/70-zenbook-a14-ux3407na-camera.rules" "$rules" ||
   fail "package() installs 70-zenbook-a14-ux3407na-camera.rules"
+cmp -s "$pkgdir/usr/lib/udev/rules.d/91-zenbook-a14-ux3407na-usb-a.rules" "$usb" ||
+  fail "package() installs the USB-A override after the shared power rule"
 
 echo "ok - ASUS Zenbook A14 UX3407NA IR/sensor plumbing and shared Qualcomm dependencies"
