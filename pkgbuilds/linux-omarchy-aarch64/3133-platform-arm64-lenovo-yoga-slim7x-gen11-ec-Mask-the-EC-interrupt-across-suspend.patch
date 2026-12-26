@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Stuart Foy <5239789+blackalice@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 17:39:53 +0000
+Subject: [PATCH] platform/arm64: lenovo-yoga-slim7x-gen11-ec: Mask the EC
+ interrupt across suspend
+
+An EC event raised while the system sleeps is handled right after the
+noirq resume phase, when interrupts are enabled again. The parent I2C
+controller is still runtime-PM disabled at that point, so reading the
+event fails and it waits until the EC signals it again:
+
+  geni_i2c a84000.i2c: error turning SE resources:-13
+
+Disable the interrupt in suspend, after a running handler has finished,
+and enable it again at the end of resume, when the bus can be used. A
+pending event is then read as soon as the interrupt is enabled.
+
+Seen on a Lenovo Yoga Slim 7 14Q8Y11 (83QR, X2 Plus) on 7.3.8: the error
+came with each of three resumes from s2idle without this change, and with
+none of two with it.
+
+Assisted-by: LLM
+---
+ .../platform/arm64/lenovo-yoga-slim7x-gen11-ec.c | 16 ++++++++++++----
+ 1 file changed, 12 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/platform/arm64/lenovo-yoga-slim7x-gen11-ec.c b/drivers/platform/arm64/lenovo-yoga-slim7x-gen11-ec.c
+index 1a3ba53..fb62e91 100644
+--- a/drivers/platform/arm64/lenovo-yoga-slim7x-gen11-ec.c
++++ b/drivers/platform/arm64/lenovo-yoga-slim7x-gen11-ec.c
+@@ -526,6 +526,10 @@ static int slim7x11_ec_suspend(struct device *dev)
+ {
+ 	struct slim7x11_ec *ec = dev_get_drvdata(dev);
+ 
++	/* the I2C bus is not usable yet when a pending event would fire */
++	if (ec->client->irq)
++		disable_irq(ec->client->irq);
++
+ 	guard(mutex)(&ec->lock);
+ 	ec->kblt_restore = !slim7x11_ec_kbd_led_level(ec, 0, &ec->kblt_level);
+ 
+@@ -536,12 +540,16 @@ static int slim7x11_ec_resume(struct device *dev)
+ {
+ 	struct slim7x11_ec *ec = dev_get_drvdata(dev);
+ 
+-	guard(mutex)(&ec->lock);
+-	if (ec->kblt_restore) {
+-		ec->kblt_restore = false;
+-		slim7x11_ec_kbd_led_level(ec, ec->kblt_level, NULL);
++	scoped_guard(mutex, &ec->lock) {
++		if (ec->kblt_restore) {
++			ec->kblt_restore = false;
++			slim7x11_ec_kbd_led_level(ec, ec->kblt_level, NULL);
++		}
+ 	}
+ 
++	if (ec->client->irq)
++		enable_irq(ec->client->irq);
++
+ 	return 0;
+ }
+ 
