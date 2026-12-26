@@ -1,0 +1,178 @@
+Don't crash when a dispatcher or layout change runs while no monitor is focused
+
+Between the last output going away and FALLBACK or the next output taking
+over, Desktop::focusState()->monitor() is null and the monitor list is empty.
+Lua handlers for monitor and workspace events run in that gap, and these
+things they can do read a monitor that isn't there:
+
+- Focusing a window. CFocusState::rawWindowFocus reads the focused monitor's
+  workspace for a pinned window, and for a window on a hidden workspace calls
+  CMonitor::changeWorkspace, which reads its special workspace.
+- Flushing a property refresh that changes a workspace's layout to dwindle.
+  CDwindleAlgorithm::newTarget reads the focused monitor's workspace.
+- Moving a dwindle window in a direction, which uses the monitor at the
+  target point.
+- Cycling windows without a focused one, and moving the current workspace to
+  another monitor. Both read the focused monitor's workspace.
+- Naming a monitor as "+1" or "-1", which divides by the number of monitors.
+
+A pinned window can also be left without a monitor after its output is gone,
+and centering it reads that monitor.
+
+A workspace is without a monitor right after its output is gone too. Resizing
+a tiled window there reads it in the dwindle and master layouts.
+
+Windows tiled while their workspace has no usable monitor get splits of
+size 0, and resizing one divides by that. The split ratio is then NaN from
+there on, and drawing the window's border aborts Hyprland.
+
+Without a focused monitor, remember the window as its workspace's last
+focused one and leave it there, let dwindle use the workspace's own monitor,
+and make the others return an error or do nothing.
+
+Upstream main already has the same guards for cycling windows, moving the
+current workspace and centering a window. It still has the other unchecked reads, except the one for a
+pinned window.
+
+--- a/src/config/lua/bindings/LuaBindingsDispatchers.cpp
++++ b/src/config/lua/bindings/LuaBindingsDispatchers.cpp
+@@ -1231,10 +1231,14 @@
+ }
+ 
+ static int dsp_moveCurrentWorkspaceToMonitor(lua_State* L) {
+-    const auto PMONITOR = State::monitorState()->query().relativeTo(Desktop::focusState()->monitor()).configString(lua_tostring(L, lua_upvalueindex(1))).run();
++    const auto PFOCUSEDMONITOR = Desktop::focusState()->monitor();
++    if (!PFOCUSEDMONITOR)
++        return Internal::dispatcherError(L, "No focused monitor", WARN, C_NOTARGET);
++
++    const auto PMONITOR = State::monitorState()->query().relativeTo(PFOCUSEDMONITOR).configString(lua_tostring(L, lua_upvalueindex(1))).run();
+     if (!PMONITOR)
+         return Internal::dispatcherError(L, "Monitor not found", WARN, C_NOTFOUND);
+-    const auto PCURRENTWORKSPACE = Desktop::focusState()->monitor()->m_activeWorkspace;
++    const auto PCURRENTWORKSPACE = PFOCUSEDMONITOR->m_activeWorkspace;
+     if (!PCURRENTWORKSPACE)
+         return Internal::dispatcherError(L, "Invalid workspace", ERR, C_INVARG);
+     return Internal::checkResult(L, CA::moveToMonitor(PCURRENTWORKSPACE, PMONITOR));
+--- a/src/config/shared/actions/ConfigActions.cpp
++++ b/src/config/shared/actions/ConfigActions.cpp
+@@ -649,6 +649,8 @@
+         return actionError("No floating window found", eActionErrorLevel::INFO, eActionErrorCode::NOT_FOUND);
+ 
+     const auto PMONITOR = window->m_monitor.lock();
++    if (!PMONITOR)
++        return actionError("Window has no monitor", eActionErrorLevel::WARNING, eActionErrorCode::INVALID_STATE);
+ 
+     g_layoutManager->setTargetGeom(
+         CBox{PMONITOR->logicalBoxMinusReserved().middle() - window->size(Desktop::View::IGeometric::GEOMETRIC_GOAL) / 2.F, window->layoutTarget()->position().size()},
+@@ -1760,7 +1762,11 @@
+     auto window = xtract(w);
+ 
+     if (!window) {
+-        const auto PWS = Desktop::focusState()->monitor()->m_activeWorkspace;
++        const auto PMONITOR = Desktop::focusState()->monitor();
++        if (!PMONITOR)
++            return actionError("No focused monitor", eActionErrorLevel::WARNING, eActionErrorCode::INVALID_STATE);
++
++        const auto PWS = PMONITOR->m_activeWorkspace;
+         if (PWS && PWS->getWindowCount() > 0) {
+             const auto PFIRST = PWS->getFirstWindow();
+             switchToWindow(PFIRST);
+--- a/src/desktop/state/FocusState.cpp
++++ b/src/desktop/state/FocusState.cpp
+@@ -162,7 +162,8 @@
+     if (m_focusWindow.lock() == pWindow && g_pSeatManager->m_state.keyboardFocus == surface && g_pSeatManager->m_state.keyboardFocus)
+         return;
+ 
+-    if (pWindow->m_state & Desktop::View::WINDOW_STATE_PINNED)
++    // no monitor is focused between the last output going away and the next one taking over
++    if ((pWindow->m_state & Desktop::View::WINDOW_STATE_PINNED) && m_focusMonitor)
+         pWindow->m_workspace = m_focusMonitor->m_activeWorkspace;
+ 
+     const auto PMONITOR = pWindow->m_monitor.lock();
+@@ -170,7 +171,10 @@
+     if (!pWindow->m_workspace || !pWindow->m_workspace->visible()) {
+         const auto PWORKSPACE = pWindow->m_workspace;
+         // This is to fix incorrect feedback on the focus history.
+-        PWORKSPACE->rememberFocusedWindow(pWindow);
++        if (PWORKSPACE)
++            PWORKSPACE->rememberFocusedWindow(pWindow);
++        if (!PWORKSPACE || !m_focusMonitor)
++            return;
+         if (PWORKSPACE->type() == Workspace::eWorkspaceType::SPECIAL)
+             m_focusMonitor->changeWorkspace(PWORKSPACE, false, true); // if special ws, open on current monitor
+         else if (PMONITOR)
+--- a/src/layout/algorithm/tiled/dwindle/DwindleAlgorithm.cpp
++++ b/src/layout/algorithm/tiled/dwindle/DwindleAlgorithm.cpp
+@@ -83,7 +83,8 @@
+     SP<SDwindleNodeData> OPENINGON;
+ 
+     const auto           MOUSECOORDS = m_overrideFocalPoint.value_or(g_pInputManager->getMouseCoordsInternal());
+-    const auto           ACTIVE_MON  = Desktop::focusState()->monitor();
++    // a layout change can run while no monitor is focused, such as when the last output has just gone away
++    const auto           ACTIVE_MON  = Desktop::focusState()->monitor() ? Desktop::focusState()->monitor() : PMONITOR.lock();
+ 
+     if ((PWORKSPACE == ACTIVE_MON->m_activeWorkspace || (PWORKSPACE->type() == Workspace::eWorkspaceType::SPECIAL && PMONITOR->m_activeSpecialWorkspace)) && !*PUSEACTIVE) {
+         OPENINGON = getNodeFromWindow(
+@@ -322,7 +323,16 @@
+     static auto PSMARTRESIZING = CConfigValue<Config::INTEGER>("dwindle:smart_resizing");
+ 
+     // get some data about our window
+-    const auto PMONITOR         = m_parent->space()->workspace()->m_monitor;
++    const auto PMONITOR = m_parent->space()->workspace()->m_monitor;
++    if (!PMONITOR)
++        return;
++
++    // the splits have no size yet if the workspace was laid out without a monitor, and dividing by it makes them NaN for good
++    for (auto PPARENT = PNODE->pParent.lock(); PPARENT; PPARENT = PPARENT->pParent.lock()) {
++        if (PPARENT->box.w <= 0 || PPARENT->box.h <= 0)
++            return;
++    }
++
+     const auto MONITOR_WORKAREA = PMONITOR->logicalBoxMinusReserved();
+     const auto BOX              = target->position();
+     const bool DISPLAYLEFT      = STICKS(BOX.x, MONITOR_WORKAREA.x);
+@@ -568,7 +578,7 @@
+ 
+     const auto PMONITORFOCAL = State::monitorState()->query().vec(FOCAL_POINT.value_or(t->position().middle())).run();
+ 
+-    if (PMONITORFOCAL != m_parent->space()->workspace()->m_monitor && !*PMONITORFALLBACK)
++    if (!PMONITORFOCAL || (PMONITORFOCAL != m_parent->space()->workspace()->m_monitor && !*PMONITORFALLBACK))
+         return; // noop
+ 
+     // if we're moving directly toward the most immediate split divider, and
+--- a/src/layout/algorithm/tiled/master/MasterAlgorithm.cpp
++++ b/src/layout/algorithm/tiled/master/MasterAlgorithm.cpp
+@@ -321,7 +321,10 @@
+     if (!PNODE)
+         return;
+ 
+-    const auto   PMONITOR            = m_parent->space()->workspace()->m_monitor;
++    const auto PMONITOR = m_parent->space()->workspace()->m_monitor;
++    if (!PMONITOR)
++        return;
++
+     static auto  SLAVECOUNTFORCENTER = CConfigValue<Config::INTEGER>("master:slave_count_for_center_master");
+     static auto  PSMARTRESIZING      = CConfigValue<Config::INTEGER>("master:smart_resizing");
+ 
+--- a/src/output/Monitor.cpp
++++ b/src/output/Monitor.cpp
+@@ -1421,7 +1421,7 @@
+                 w->layoutTarget()->assignToSpace(pWorkspace->space());
+         }
+ 
+-        if (!noFocus && !Desktop::focusState()->monitor()->m_activeSpecialWorkspace &&
++        if (!noFocus && Desktop::focusState()->monitor() && !Desktop::focusState()->monitor()->m_activeSpecialWorkspace &&
+             !(Desktop::focusState()->window() && (Desktop::focusState()->window()->m_state & WINDOW_STATE_PINNED) && Desktop::focusState()->window()->m_monitor == m_self)) {
+             static auto PFOLLOWMOUSE = CConfigValue<Config::INTEGER>("input:follow_mouse");
+ 
+--- a/src/state/MonitorQueryCore.cpp
++++ b/src/state/MonitorQueryCore.cpp
+@@ -194,7 +194,7 @@
+ }
+ 
+ SP<Monitor::IMonitorQueryable> CMonitorQueryCore::fromConfigString(std::string_view sv) const {
+-    if (sv.empty())
++    if (sv.empty() || m_monitors.empty())
+         return nullptr;
+ 
+     if (sv == "current")
