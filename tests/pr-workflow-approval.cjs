@@ -1162,6 +1162,66 @@ test('every EFI_PACKAGES recipe is grouped with review: true so planArms skips i
   }
 });
 
+test('sync-rebuilds auto-merges reviewed upstream-tracked non-EFI packages while still holding upstream syncs, rebuild-only reviewed packages, and EFI recipes', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'package-pr-groups-rebuilds-review-'));
+  try {
+    const git = (...args) => execFileSync('git', ['-C', dir, '-c', 'user.name=T', '-c', 'user.email=t@t', ...args]);
+    git('init', '-q');
+    const write = (name, meta, hook = false) => {
+      const pkg = join(dir, 'pkgbuilds', name);
+      mkdirSync(join(pkg, '.omarchy'), { recursive: true });
+      writeFileSync(join(pkg, 'PKGBUILD'), `pkgname=${name}\npkgver=1\npkgrel=1\n`);
+      writeFileSync(join(pkg, '.omarchy/package.json'), JSON.stringify(meta));
+      if (hook) writeFileSync(join(pkg, '.omarchy/upstream.sh'), '#!/bin/sh\necho "{}"\n');
+    };
+    write('mesa', {
+      source: 'local',
+      review: true,
+      upstream: { watch: { git_tags: 'https://gitlab.freedesktop.org/mesa/mesa.git', pattern: 'mesa-(?P<version>[0-9.]+)$' } },
+      rebuild_on: ['libdisplay-info'],
+    });
+    write('hooked-reviewed', {
+      source: 'local',
+      review: true,
+      rebuild_on: ['libdisplay-info'],
+    }, true);
+    write('rebuild-only-reviewed', {
+      source: 'local',
+      review: true,
+      rebuild_on: ['libdisplay-info'],
+    });
+    write('fwupd-efi-omarchy-signed', {
+      source: 'local',
+      review: true,
+      upstream: { watch: { github: 'fwupd/fwupd-efi', pattern: '(?P<version>[0-9.]+)' } },
+      rebuild_on: ['sbsigntools'],
+    });
+    git('add', '.');
+    git('commit', '-qm', 'base');
+    for (const name of ['mesa', 'hooked-reviewed', 'rebuild-only-reviewed', 'fwupd-efi-omarchy-signed']) {
+      writeFileSync(join(dir, 'pkgbuilds', name, 'PKGBUILD'), `pkgname=${name}\npkgver=1\npkgrel=2\n`);
+    }
+
+    const rebuildGroups = JSON.parse(execFileSync(groupsScript, ['auto/sync-rebuilds', join(dir, 'rebuilds.patch')], { cwd: dir, encoding: 'utf8' }));
+    assert.deepEqual(rebuildGroups, [
+      { branch: 'auto/sync-rebuilds-fwupd-efi-omarchy-signed', packages: 'fwupd-efi-omarchy-signed', review: true },
+      { branch: 'auto/sync-rebuilds-hooked-reviewed', packages: 'hooked-reviewed' },
+      { branch: 'auto/sync-rebuilds-mesa', packages: 'mesa' },
+      { branch: 'auto/sync-rebuilds-rebuild-only-reviewed', packages: 'rebuild-only-reviewed', review: true },
+    ]);
+
+    const upstreamGroups = JSON.parse(execFileSync(groupsScript, ['auto/sync-upstream', join(dir, 'upstream.patch')], { cwd: dir, encoding: 'utf8' }));
+    assert.deepEqual(upstreamGroups, [
+      { branch: 'auto/sync-upstream-fwupd-efi-omarchy-signed', packages: 'fwupd-efi-omarchy-signed', review: true },
+      { branch: 'auto/sync-upstream-hooked-reviewed', packages: 'hooked-reviewed', review: true },
+      { branch: 'auto/sync-upstream-mesa', packages: 'mesa', review: true },
+      { branch: 'auto/sync-upstream-rebuild-only-reviewed', packages: 'rebuild-only-reviewed', review: true },
+    ]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // hold-reviewed-pr.sh against a fake gh: a recorded log of calls, and a PR
 // state file the fake's mutations change unless `stuck` pins it.
 const holdScript = join(__dirname, '../.github/scripts/hold-reviewed-pr.sh');
@@ -1265,11 +1325,65 @@ test('auto-merge requires bot status and rejects human, collaborator, vouched, a
 });
 
 test('auto-merge leaves EFI-signed kernel and bootloader recipes for manual review', () => {
-  for (const dir of ['linux-omarchy', 'linux-omarchy-aarch64', 'linux-omarchy-dtbs', 'systemd-stub-omarchy', 'linux-omarchy-efi-signed', 'systemd-boot-omarchy-signed', 'fwupd-efi-omarchy-signed', 'linux-omarchy-modules', 'linux-omarchy-aarch64-modules', 'linux-omarchy-eevdf-modules', 'linux-omarchy-muqss-modules']) {
+  const { EFI_PACKAGES } = require('../.github/scripts/auto-merge-pr.cjs');
+  const rawTargets = JSON.parse(readFileSync(join(__dirname, '../helpers/signing-targets.json'), 'utf8'));
+  const expected = new Set([
+    ...rawTargets.efi.map(e => e.package),
+    ...rawTargets.aarch64_efi_chain,
+    ...rawTargets.modules.map(m => m.package),
+  ]);
+  assert.deepEqual([...EFI_PACKAGES].sort(), [...expected].sort());
+  for (const dir of ['linux-omarchy', 'linux-omarchy-eevdf', 'linux-omarchy-muqss', 'linux-omarchy-aarch64', 'linux-omarchy-dtbs', 'systemd-stub-omarchy', 'linux-omarchy-efi-signed', 'systemd-boot-omarchy-signed', 'fwupd-efi-omarchy-signed', 'linux-omarchy-modules', 'linux-omarchy-aarch64-modules', 'linux-omarchy-eevdf-modules', 'linux-omarchy-muqss-modules']) {
+    assert.ok(EFI_PACKAGES.has(dir), dir);
     const files = [{ filename: `pkgbuilds/${dir}/PKGBUILD` }];
     const decision = decide({ pr: mergeable({ changed_files: 1 }), files, vouchStatus: 'bot', repository });
     assert.equal(decision.enable, false, dir);
     assert.match(decision.reason, /EFI/);
+  }
+});
+
+test('auto-merge-pr.cjs loads signing-targets.json independent of cwd and lazily for sparse gate checkout', () => {
+  const scriptPath = join(__dirname, '../.github/scripts/auto-merge-pr.cjs');
+  const fromTmp = execFileSync(process.execPath, [
+    '-e',
+    'const { EFI_PACKAGES } = require(process.argv[1]); console.log(JSON.stringify([...EFI_PACKAGES].sort()));',
+    scriptPath,
+  ], { cwd: '/tmp', encoding: 'utf8' });
+  const { EFI_PACKAGES } = require('../.github/scripts/auto-merge-pr.cjs');
+  assert.deepEqual(JSON.parse(fromTmp), [...EFI_PACKAGES].sort());
+
+  // Sparse checkout (.github only, no helpers/signing-targets.json): authorStatus/vouchedStatus
+  // work without helpers/, while EFI_PACKAGES and decide() fail closed.
+  const sparse = mkdtempSync(join(tmpdir(), 'auto-merge-sparse-'));
+  try {
+    const scriptsDir = join(sparse, '.github/scripts');
+    mkdirSync(scriptsDir, { recursive: true });
+    const sparseCopy = join(scriptsDir, 'auto-merge-pr.cjs');
+    writeFileSync(sparseCopy, readFileSync(scriptPath, 'utf8'));
+    const checkSparse = execFileSync(process.execPath, [
+      '-e',
+      `const mod = require(process.argv[1]);
+       const pr = JSON.parse(process.argv[2]);
+       const repository = JSON.parse(process.argv[3]);
+       if (mod.vouchedStatus('github:alice', 'alice') !== 'vouched') process.exit(2);
+       for (const [code, fn] of [
+         [3, () => void mod.EFI_PACKAGES],
+         [4, () => mod.decide({ pr, files: [{ filename: 'pkgbuilds/zed/PKGBUILD' }], vouchStatus: 'bot', repository })],
+       ]) {
+         let matched = false;
+         try { fn(); } catch (err) {
+           matched = err && err.code === 'ENOENT' && /signing-targets\.json/.test(err.message);
+         }
+         if (!matched) process.exit(code);
+       }
+       console.log('ok');`,
+      sparseCopy,
+      JSON.stringify(mergeable({ changed_files: 1 })),
+      JSON.stringify(repository),
+    ], { cwd: sparse, encoding: 'utf8' });
+    assert.equal(checkSparse.trim(), 'ok');
+  } finally {
+    rmSync(sparse, { recursive: true, force: true });
   }
 });
 
@@ -2197,6 +2311,42 @@ fi
     writeFileSync(join(work, 'pkgbuilds/demo/PKGBUILD'), 'pkgname=demo\npkgver=2.0\npkgrel=1\n_build=1\ndepends=(gtk4-layer-shell)\n');
     assert.deepEqual(run('auto/sync-upstream-demo', { STUB_PR: '42', STUB_MERGEABLE: 'MERGEABLE', STUB_COMMITS: '1', STUB_AUTHOR: 'omarchy-pkgs-sync' }),
       { push: 'true', pr: '42', reason: 'updated' });
+
+    // 9. auto/sync-rebuilds-* retries simulate-only failures after SIMULATE_RETRY_AFTER_SECONDS (30m)
+    //    so PRs that raced ahead of sibling soname rebuilds do not wait 7 days, while real build
+    //    failures, non-rebuild lanes, and still-running workflows stay unchanged.
+    writeFileSync(join(work, 'pkgbuilds/demo/PKGBUILD'), 'pkgname=demo\npkgver=2.0\npkgrel=1\n_build=1\n');
+    git(work, ['push', '-q', 'origin', `${botOid}:refs/heads/auto/sync-rebuilds-demo`]);
+    const fortyMinAgo = new Date(Date.now() - 40 * 60 * 1000).toISOString();
+    const fiveMinAgo = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+    const simRun = (branch, committedDate, rollup) => run(branch, {
+      STUB_PR: '42',
+      STUB_VIEW: JSON.stringify({
+        mergeable: 'MERGEABLE',
+        commits: [{ oid: botOid, authors: [{ login: 'omarchy-pkgs-sync' }], committedDate }],
+        statusCheckRollup: rollup,
+      }),
+    });
+    const simOnlyRollup = [
+      { name: 'build (demo, aarch64, edge, aarch64)', status: 'COMPLETED', conclusion: 'SUCCESS', workflowName: 'Build changed packages' },
+      { name: 'simulate', status: 'COMPLETED', conclusion: 'FAILURE', workflowName: 'Build changed packages' },
+      { name: 'result', status: 'COMPLETED', conclusion: 'FAILURE', workflowName: 'Build changed packages' },
+    ];
+    assert.deepEqual(simRun('auto/sync-rebuilds-demo', fortyMinAgo, simOnlyRollup),
+      { push: 'true', pr: '42', reason: 'simulate-retry' });
+    assert.deepEqual(simRun('auto/sync-rebuilds-demo', fiveMinAgo, simOnlyRollup),
+      { push: 'false', pr: '42', reason: 'unchanged' });
+    assert.deepEqual(simRun('auto/sync-upstream-demo', fortyMinAgo, simOnlyRollup),
+      { push: 'false', pr: '42', reason: 'unchanged' });
+    assert.deepEqual(simRun('auto/sync-rebuilds-demo', fortyMinAgo, [
+      { name: 'build (demo, aarch64, edge, aarch64)', status: 'COMPLETED', conclusion: 'FAILURE', workflowName: 'Build changed packages' },
+      { name: 'simulate', status: 'COMPLETED', conclusion: 'FAILURE', workflowName: 'Build changed packages' },
+      { name: 'result', status: 'COMPLETED', conclusion: 'FAILURE', workflowName: 'Build changed packages' },
+    ]), { push: 'false', pr: '42', reason: 'unchanged' });
+    assert.deepEqual(simRun('auto/sync-rebuilds-demo', fortyMinAgo, [
+      ...simOnlyRollup,
+      { name: 'self-tests', status: 'IN_PROGRESS', conclusion: '', workflowName: 'Tests' },
+    ]), { push: 'false', pr: '42', reason: 'unchanged' });
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

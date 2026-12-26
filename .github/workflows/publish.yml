@@ -42,8 +42,10 @@ jobs:
       rebuild_count: ${{ steps.list.outputs.rebuild_count }}
       efi_targets: ${{ steps.list.outputs.efi_targets }}
       efi_count: ${{ steps.list.outputs.efi_count }}
+      has_efi: ${{ steps.list.outputs.has_efi }}
       module_targets: ${{ steps.list.outputs.module_targets }}
       module_count: ${{ steps.list.outputs.module_count }}
+      has_modules: ${{ steps.list.outputs.has_modules }}
       shadow_rebuild: ${{ steps.list.outputs.shadow_rebuild }}
       shadow_rebuild_count: ${{ steps.list.outputs.shadow_rebuild_count }}
     steps:
@@ -71,13 +73,16 @@ jobs:
           # no build artifact (PR artifacts last 7 days; a dispatch may name
           # any package) goes to the rebuild job, on the runner build-matrix
           # names for it: the one its PR build would have had.
+          jq -e '(.efi | type == "array" and length > 0) and (.aarch64_efi_chain | type == "array" and length > 0) and (.modules | type == "array" and length > 0)' helpers/signing-targets.json >/dev/null
           rebuild=()
           efi_targets=()
+          has_efi=false
           has_aarch64_efi_signed=0
           if jq -e 'any(.include[]; .package == "linux-omarchy-efi-signed" and .arch == "aarch64")' <<<"$matrix" >/dev/null; then
             has_aarch64_efi_signed=1
           fi
           module_targets=()
+          has_modules=false
           pending_modules=()
           declare -A publish_entry=()
           echo "| package | arch | tree | decision |" >> "$GITHUB_STEP_SUMMARY"
@@ -88,20 +93,17 @@ jobs:
             label="$package-$arch-$hash"
             is_efi=0
             is_aarch64_efi_chain=0
-            if [[ ("$package" == "linux-omarchy" && "$arch" == "x86_64") || \
-                  ("$package" == "linux-omarchy-efi-signed" && "$arch" == "aarch64") || \
-                  (("$package" == "systemd-boot-omarchy-signed" || "$package" == "fwupd-efi-omarchy-signed") && ("$arch" == "x86_64" || "$arch" == "aarch64")) ]]; then
+            if jq -e --arg p "$package" --arg a "$arch" '.efi | any(.package == $p and .arch == $a)' helpers/signing-targets.json >/dev/null; then
               is_efi=1
+              has_efi=true
             elif (( has_aarch64_efi_signed )) && [[ "$arch" == "aarch64" ]] && \
-                 [[ "$package" == "linux-omarchy-aarch64" || "$package" == "linux-omarchy-dtbs" || "$package" == "systemd-stub-omarchy" ]]; then
+                 jq -e --arg p "$package" '.aarch64_efi_chain | index($p) != null' helpers/signing-targets.json >/dev/null; then
               is_aarch64_efi_chain=1
             fi
             is_modules=0
-            if [[ ("$package" == "linux-omarchy-modules" && "$arch" == "x86_64") || \
-                  ("$package" == "linux-omarchy-aarch64-modules" && "$arch" == "aarch64") || \
-                  ("$package" == "linux-omarchy-eevdf-modules" && "$arch" == "x86_64") || \
-                  ("$package" == "linux-omarchy-muqss-modules" && "$arch" == "x86_64") ]]; then
+            if jq -e --arg p "$package" --arg a "$arch" '.modules | any(.package == $p and .arch == $a)' helpers/signing-targets.json >/dev/null; then
               is_modules=1
+              has_modules=true
             fi
             found=$(curl -fsS --retry 5 --connect-timeout 30 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
               "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts?name=$label&per_page=5" \
@@ -149,7 +151,7 @@ jobs:
           done < <(jq -c '.include[]' <<<"$matrix")
           for spec in "${pending_modules[@]}"; do
             IFS=: read -r package arch hash <<<"$spec"
-            kpkg="${package%-modules}"
+            kpkg=$(jq -r --arg p "$package" --arg a "$arch" 'first(.modules[] | select(.package == $p and .arch == $a) | .kernel_dir) // error("unknown module target")' helpers/signing-targets.json)
             ktree=""
             if [[ -n ${publish_entry["$kpkg:$arch"]:-} ]]; then
               ktree=$(git rev-parse "HEAD:pkgbuilds/$kpkg")
@@ -193,14 +195,10 @@ jobs:
                 --argjson x86 "$x86_mat" \
                 --argjson arm "$arm_mat" \
                 --argjson rebuilding "$rebuild_json" \
-                'def efi:
-                   (.package == "linux-omarchy" and .arch == "x86_64") or
-                   (.package == "linux-omarchy-efi-signed" and .arch == "aarch64") or
-                   ((.package == "systemd-boot-omarchy-signed" or .package == "fwupd-efi-omarchy-signed") and (.arch == "x86_64" or .arch == "aarch64")) or
-                   (.package == "linux-omarchy-modules" and .arch == "x86_64") or
-                   (.package == "linux-omarchy-aarch64-modules" and .arch == "aarch64") or
-                   (.package == "linux-omarchy-eevdf-modules" and .arch == "x86_64") or
-                   (.package == "linux-omarchy-muqss-modules" and .arch == "x86_64");
+                --slurpfile targets helpers/signing-targets.json \
+                '($targets[0].efi + $targets[0].modules) as $signed |
+                 def efi:
+                   . as $e | $signed | any(.package == $e.package and .arch == $e.arch);
                  def covers($pkg; $arch):
                    any(.[]; .package == $pkg and (.arch == $arch or ((.publish_arches | split(" ")) | index($arch) != null)));
                  ($x86.include | map(. as $e | select((efi | not) and ($rebuilding.include | covers($e.package; $e.arch) | not)))) as $x |
@@ -217,8 +215,10 @@ jobs:
             echo "rebuild_count=${#rebuild[@]}"
             echo "efi_targets=$efi_targets_json"
             echo "efi_count=${#efi_targets[@]}"
+            echo "has_efi=$has_efi"
             echo "module_targets=$module_targets_json"
             echo "module_count=${#module_targets[@]}"
+            echo "has_modules=$has_modules"
             echo "shadow_rebuild=$shadow_rebuild_json"
             echo "shadow_rebuild_count=$(jq '.include | length' <<<"$shadow_rebuild_json")"
           } >> "$GITHUB_OUTPUT"
@@ -580,6 +580,10 @@ jobs:
               done <<<"$planned"
             fi
           fi
+          if ! jq -e '.aarch64_efi_chain | type == "array" and length > 0' helpers/signing-targets.json >/dev/null; then
+            echo "::error::Failed to parse helpers/signing-targets.json"
+            failed=1
+          fi
           while (( failed == 0 )) && read -r package arch channels publish_arches; do
             hash=$(git rev-parse "HEAD:pkgbuilds/$package")
             label="$package-$arch-$hash"
@@ -588,7 +592,7 @@ jobs:
             efi_run_id=""
             if [[ -f "$EFI_SIG_DIR/run-ids.json" ]]; then
               efi_run_id=$(jq -r --arg k "$package:$arch" '.[$k] | select(type == "number") | tostring' "$EFI_SIG_DIR/run-ids.json" 2>/dev/null || true)
-              if [[ -z "$efi_run_id" && "$arch" == "aarch64" ]] && [[ "$package" == "linux-omarchy-aarch64" || "$package" == "linux-omarchy-dtbs" || "$package" == "systemd-stub-omarchy" ]]; then
+              if [[ -z "$efi_run_id" && "$arch" == "aarch64" ]] && jq -e --arg p "$package" '.aarch64_efi_chain | index($p) != null' helpers/signing-targets.json >/dev/null; then
                 efi_run_id=$(jq -r '."linux-omarchy-efi-signed:aarch64" | select(type == "number") | tostring' "$EFI_SIG_DIR/run-ids.json" 2>/dev/null || true)
               fi
             fi
@@ -653,7 +657,7 @@ jobs:
           fi
 
       - name: Attach and verify EFI signatures
-        if: contains(fromJSON(needs.changes.outputs.matrix).include.*.package, 'linux-omarchy') || contains(fromJSON(needs.changes.outputs.matrix).include.*.package, 'linux-omarchy-efi-signed') || contains(fromJSON(needs.changes.outputs.matrix).include.*.package, 'systemd-boot-omarchy-signed') || contains(fromJSON(needs.changes.outputs.matrix).include.*.package, 'fwupd-efi-omarchy-signed')
+        if: needs.changes.outputs.has_efi == 'true'
         env:
           OMARCHY_PUBLISH_PREFIX: ${{ vars.OMARCHY_PUBLISH_PREFIX }}
           EFI_SIG_DIR: ${{ runner.temp }}/efi-signatures
@@ -697,20 +701,22 @@ jobs:
           if ! sources_json=$(jq -se 'if all(.[]; type == "object") then . else error("non-object row") end' sources.jsonl); then
             record_efi_failure "Failed to parse sources.jsonl; refusing to publish" "efi-signing:x86_64"
           fi
+          if ! signing_targets_json=$(jq -se 'if length == 1 and (.[0] | type == "object") and (.[0].efi | type == "array" and length > 0) then .[0] else error("invalid signing-targets.json") end' helpers/signing-targets.json); then
+            record_efi_failure "Failed to parse helpers/signing-targets.json; refusing to publish" "efi-signing:x86_64"
+          fi
           targets=()
           target_pkgs=()
           target_arches=()
           target_pairs=()
           for efi_arch in x86_64 aarch64; do
-            if [[ "$efi_arch" == "x86_64" ]]; then
-              efi_packages_json='["linux-omarchy","systemd-boot-omarchy-signed","fwupd-efi-omarchy-signed"]'
-              pkg_args=(--package linux-omarchy --package systemd-boot-omarchy-signed --package fwupd-efi-omarchy-signed)
-              staged_re='^(linux-omarchy|systemd-boot-omarchy-signed|fwupd-efi-omarchy-signed)-[^-]+-[^-]+-[^-]+\.pkg\.tar\.zst$'
-            else
-              efi_packages_json='["linux-omarchy-efi-signed","systemd-boot-omarchy-signed","fwupd-efi-omarchy-signed"]'
-              pkg_args=(--package linux-omarchy-efi-signed --package systemd-boot-omarchy-signed --package fwupd-efi-omarchy-signed)
-              staged_re='^(linux-omarchy-efi-signed|systemd-boot-omarchy-signed|fwupd-efi-omarchy-signed)-[^-]+-[^-]+-[^-]+\.pkg\.tar\.zst$'
-            fi
+            efi_packages_json=$(jq -c --arg arch "$efi_arch" '[.efi[] | select(.arch == $arch) | .package] | unique' <<<"$signing_targets_json")
+            mapfile -t efi_pkgs < <(jq -r '.[]' <<<"$efi_packages_json")
+            (( ${#efi_pkgs[@]} > 0 )) || continue
+            pkg_args=()
+            for p in "${efi_pkgs[@]}"; do
+              pkg_args+=(--package "$p")
+            done
+            staged_re=$(jq -r 'map(gsub("(?<c>[.^$*+?()\\[\\]{}|\\\\])"; "\\\(.c)")) | "^(" + join("|") + ")-[^-]+-[^-]+-[^-]+\\.pkg\\.tar\\.zst$"' <<<"$efi_packages_json")
             planned_pkgs=$(jq -r --arg arch "$efi_arch" --argjson efi "$efi_packages_json" '
               [.include[] | select(.arch == $arch and (.package as $p | $efi | index($p) != null)) | .package]
               | unique | .[]
@@ -804,19 +810,12 @@ jobs:
 
       - name: Stage EFI-signed packages for shadow
         id: efi_shadow
-        if: ${{ github.event_name == 'push' && (contains(fromJSON(needs.changes.outputs.matrix).include.*.package, 'linux-omarchy') || contains(fromJSON(needs.changes.outputs.matrix).include.*.package, 'linux-omarchy-efi-signed') || contains(fromJSON(needs.changes.outputs.matrix).include.*.package, 'systemd-boot-omarchy-signed') || contains(fromJSON(needs.changes.outputs.matrix).include.*.package, 'fwupd-efi-omarchy-signed')) }}
+        if: ${{ github.event_name == 'push' && needs.changes.outputs.has_efi == 'true' }}
         continue-on-error: true
         run: |
           set -euo pipefail
-          for spec in \
-            linux-omarchy:x86_64 \
-            linux-omarchy-efi-signed:aarch64 \
-            systemd-boot-omarchy-signed:x86_64 \
-            systemd-boot-omarchy-signed:aarch64 \
-            fwupd-efi-omarchy-signed:x86_64 \
-            fwupd-efi-omarchy-signed:aarch64; do
-            dir=${spec%%:*}
-            arch=${spec#*:}
+          efi_specs=$(jq -er 'if (.efi | type == "array" and length > 0) then .efi[] | "\(.package):\(.arch)" else error("invalid efi targets") end' helpers/signing-targets.json)
+          while IFS=: read -r dir arch; do
             repack_dir="$RUNNER_TEMP/efi-repack/$dir/$arch"
             rm -rf "$repack_dir"
             mkdir -p "$repack_dir"
@@ -836,7 +835,7 @@ jobs:
               out_key="tree_${dir//-/_}_${arch}"
               echo "$out_key=$(git rev-parse "HEAD:pkgbuilds/$dir")" >> "$GITHUB_OUTPUT"
             fi
-          done
+          done <<<"$efi_specs"
 
       - name: Upload EFI-signed linux-omarchy (x86_64)
         if: ${{ steps.efi_shadow.outputs.tree_linux_omarchy_x86_64 != '' }}
@@ -847,6 +846,26 @@ jobs:
           arch: x86_64
           tree: ${{ steps.efi_shadow.outputs.tree_linux_omarchy_x86_64 }}
           path: ${{ runner.temp }}/efi-repack/linux-omarchy/x86_64
+
+      - name: Upload EFI-signed linux-omarchy-eevdf (x86_64)
+        if: ${{ steps.efi_shadow.outputs.tree_linux_omarchy_eevdf_x86_64 != '' }}
+        continue-on-error: true
+        uses: $/.github/actions/upload-packages
+        with:
+          dir: linux-omarchy-eevdf
+          arch: x86_64
+          tree: ${{ steps.efi_shadow.outputs.tree_linux_omarchy_eevdf_x86_64 }}
+          path: ${{ runner.temp }}/efi-repack/linux-omarchy-eevdf/x86_64
+
+      - name: Upload EFI-signed linux-omarchy-muqss (x86_64)
+        if: ${{ steps.efi_shadow.outputs.tree_linux_omarchy_muqss_x86_64 != '' }}
+        continue-on-error: true
+        uses: $/.github/actions/upload-packages
+        with:
+          dir: linux-omarchy-muqss
+          arch: x86_64
+          tree: ${{ steps.efi_shadow.outputs.tree_linux_omarchy_muqss_x86_64 }}
+          path: ${{ runner.temp }}/efi-repack/linux-omarchy-muqss/x86_64
 
       - name: Upload EFI-signed linux-omarchy-efi-signed (aarch64)
         if: ${{ steps.efi_shadow.outputs.tree_linux_omarchy_efi_signed_aarch64 != '' }}
@@ -899,7 +918,7 @@ jobs:
           path: ${{ runner.temp }}/efi-repack/fwupd-efi-omarchy-signed/aarch64
 
       - name: Attach and verify kernel module signatures
-        if: contains(fromJSON(needs.changes.outputs.matrix).include.*.package, 'linux-omarchy-modules') || contains(fromJSON(needs.changes.outputs.matrix).include.*.package, 'linux-omarchy-aarch64-modules') || contains(fromJSON(needs.changes.outputs.matrix).include.*.package, 'linux-omarchy-eevdf-modules') || contains(fromJSON(needs.changes.outputs.matrix).include.*.package, 'linux-omarchy-muqss-modules')
+        if: needs.changes.outputs.has_modules == 'true'
         env:
           OMARCHY_PUBLISH_PREFIX: ${{ vars.OMARCHY_PUBLISH_PREFIX }}
           MODULE_SIG_DIR: ${{ runner.temp }}/module-signatures
@@ -923,17 +942,12 @@ jobs:
 
       - name: Stage module-signed packages for shadow release
         id: module_shadow
-        if: ${{ github.event_name == 'push' && (contains(fromJSON(needs.changes.outputs.matrix).include.*.package, 'linux-omarchy-modules') || contains(fromJSON(needs.changes.outputs.matrix).include.*.package, 'linux-omarchy-aarch64-modules') || contains(fromJSON(needs.changes.outputs.matrix).include.*.package, 'linux-omarchy-eevdf-modules') || contains(fromJSON(needs.changes.outputs.matrix).include.*.package, 'linux-omarchy-muqss-modules')) }}
+        if: ${{ github.event_name == 'push' && needs.changes.outputs.has_modules == 'true' }}
         continue-on-error: true
         run: |
           set -euo pipefail
-          for spec in \
-            linux-omarchy-modules:x86_64 \
-            linux-omarchy-aarch64-modules:aarch64 \
-            linux-omarchy-eevdf-modules:x86_64 \
-            linux-omarchy-muqss-modules:x86_64; do
-            dir=${spec%%:*}
-            arch=${spec#*:}
+          module_specs=$(jq -er 'if (.modules | type == "array" and length > 0) then .modules[] | "\(.package):\(.arch)" else error("invalid module targets") end' helpers/signing-targets.json)
+          while IFS=: read -r dir arch; do
             repack_dir="$RUNNER_TEMP/module-repack/$dir/$arch"
             rm -rf "$repack_dir"
             mkdir -p "$repack_dir"
@@ -944,7 +958,7 @@ jobs:
               out_key="tree_${dir//-/_}_${arch}"
               echo "$out_key=$(git rev-parse "HEAD:pkgbuilds/$dir")" >> "$GITHUB_OUTPUT"
             fi
-          done
+          done <<<"$module_specs"
 
       - name: Upload module-signed linux-omarchy-modules (x86_64)
         if: ${{ steps.module_shadow.outputs.tree_linux_omarchy_modules_x86_64 != '' }}

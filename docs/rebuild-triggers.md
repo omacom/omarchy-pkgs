@@ -57,9 +57,16 @@ or `linux-omarchy-dtbs` -> `linux-omarchy-efi-signed` on DTB-only PRs), uploads
 separate per-package artifacts and indexes, and `publish.yml` signs and
 publishes the whole set in one atomic `edge/aarch64` database update.
 
-Packages that set `"review": true` with `rebuild_on` (without `rebuild_in_pr`)
-open as drafts without auto-merge; marking one **Ready for review** arms
-auto-merge for non-EFI packages, while EFI-signed recipes and their coupled
-upstream triggers are excluded from `auto-merge-pr.cjs` and always require a
-manual merge. A newer rebuild turns a ready reviewed PR back into a draft and
-takes auto-merge off (`hold-reviewed-pr.sh`) before pushing the update.
+On `auto/sync-rebuilds`, `"review": true` only holds rebuild-only packages
+(those with no upstream watch or `.omarchy/upstream.sh` hook) and recipes in
+`EFI_PACKAGES`. For non-EFI packages that also track an upstream release (such
+as `mesa`, `intel-media-driver`, and `aurora-fwextract`), `"review": true`
+gates upstream version bumps in `sync-upstream`, while pure dependency rebuilds
+(unchanged upstream sources and checksums) open ready and auto-merge once green
+so soname bumps never stall in draft and break `edge`. Rebuild-only reviewed
+packages and `EFI_PACKAGES` open as drafts without auto-merge; marking a
+non-EFI rebuild-only PR **Ready for review** arms auto-merge, while EFI-signed
+recipes and their coupled upstream triggers are excluded from
+`auto-merge-pr.cjs` and always require a manual merge. A newer rebuild turns a
+ready reviewed PR back into a draft and takes auto-merge off
+(`hold-reviewed-pr.sh`) before pushing the update.
