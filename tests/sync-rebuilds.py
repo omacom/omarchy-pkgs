@@ -329,7 +329,7 @@ class SyncRebuildsTest(unittest.TestCase):
         rel = MOD.bump_pkgrel(self.pkgrel_of(module))
         self.add_pkg(root, "linux-aurora", "3", {"source": "local"}, pkgver="99.0", arches="aarch64")
         versions = {"linux-aurora": "99.0-3"}
-        self.stub_curl(root, channels={("edge", "aarch64"): versions})
+        self.stub_curl(root, channels={("edge", "aarch64"): versions}, alarm={})
         result = self.run_sync(root, name, arches="aarch64")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.pkgrel_of(module), rel)
