@@ -1012,3 +1012,11 @@ and sound came back each time. Sound also came back on a Samsung Galaxy Book4
 Edge 16 (X1E-84-100, WSA883x) and an ASUS Vivobook 14 X1407QA (X1-26-100,
 WSA8845).
 Not sent upstream yet.
+
+### Surface Laptop 7 13.8-inch panel (`3138`)
+
+`7.3.8-38` adds the 13.8-inch Surface Laptop 7's LG Display LP138WTA_MP17
+(`LGD 0x0780`) to `panel-edp`. Without the entry the driver warns at every
+boot and falls back to conservative timings. The panel's EDID lists
+2304x1536 at 120 Hz and 60 Hz. With no datasheet available, `3138` uses
+`delay_200_500_e200_d200` like the LG panels in `2160` and `3062`.
