@@ -350,8 +350,13 @@ class SyncRebuildsTest(unittest.TestCase):
         ):
             old = ["depends = linux-aurora=1-1", f"makedepends = {dep}={before}"]
             new = [f"depends = linux-aurora={runtime}", f"makedepends = {dep}={after}"]
-            with self.subTest(dep=dep, before=before, after=after, runtime=runtime), self.assertRaises(MOD.SyncError):
-                MOD._check_srcinfo_diff("aarch64", old, new, current)
+            with self.subTest(dep=dep, before=before, after=after, runtime=runtime):
+                with self.assertRaises(MOD.SyncError) as error:
+                    MOD._check_srcinfo_diff("aarch64", old, new, current)
+                self.assertEqual(
+                    str(error.exception),
+                    f"Rewritten PKGBUILD unexpectedly changed aarch64 metadata: {old[1]!r} -> {new[1]!r}",
+                )
 
     def test_real_pkgbuilds_rewrite_and_validate(self) -> None:
         checked = 0
