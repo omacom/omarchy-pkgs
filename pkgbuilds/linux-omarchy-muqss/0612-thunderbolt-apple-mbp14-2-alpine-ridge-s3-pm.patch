@@ -1,0 +1,657 @@
+diff --git a/drivers/thunderbolt/Makefile b/drivers/thunderbolt/Makefile
+--- a/drivers/thunderbolt/Makefile
++++ b/drivers/thunderbolt/Makefile
+@@ -5,7 +5,7 @@ thunderbolt-objs := nhi.o ctl.o tb.o switch.o cap.o pci.o path.o tunnel.o eeprom
+ thunderbolt-objs += domain.o dma_port.o icm.o property.o xdomain.o lc.o tmu.o usb4.o
+ thunderbolt-objs += usb4_port.o nvm.o retimer.o quirks.o clx.o
+ 
+-thunderbolt-${CONFIG_ACPI} += acpi.o
++thunderbolt-${CONFIG_ACPI} += acpi.o apple_ar_pm.o
+ thunderbolt-$(CONFIG_DEBUG_FS) += debugfs.o
+ thunderbolt-$(CONFIG_USB4_CONFIGFS) += configfs.o
+ thunderbolt-${CONFIG_USB4_KUNIT_TEST} += test.o
+diff --git a/drivers/thunderbolt/domain.c b/drivers/thunderbolt/domain.c
+--- a/drivers/thunderbolt/domain.c
++++ b/drivers/thunderbolt/domain.c
+@@ -896,6 +896,8 @@ int tb_domain_init(void)
+ 	if (ret)
+ 		goto err_xdomain;
+ 
++	tb_apple_ar_pm_init();
++
+ 	return 0;
+ 
+ err_xdomain:
+@@ -909,6 +911,7 @@ err_acpi:
+ 
+ void tb_domain_exit(void)
+ {
++	tb_apple_ar_pm_exit();
+ 	bus_unregister(&tb_bus_type);
+ 	ida_destroy(&tb_domain_ida);
+ 	tb_nvm_exit();
+diff --git a/drivers/thunderbolt/tb.h b/drivers/thunderbolt/tb.h
+--- a/drivers/thunderbolt/tb.h
++++ b/drivers/thunderbolt/tb.h
+@@ -1573,4 +1573,12 @@ static inline int tb_configfs_init(void) { return 0; }
+ static inline void tb_configfs_exit(void) { }
+ #endif
+ 
++#ifdef CONFIG_ACPI
++void tb_apple_ar_pm_init(void);
++void tb_apple_ar_pm_exit(void);
++#else
++static inline void tb_apple_ar_pm_init(void) { }
++static inline void tb_apple_ar_pm_exit(void) { }
++#endif
++
+ #endif
+diff --git a/drivers/thunderbolt/apple_ar_pm.c b/drivers/thunderbolt/apple_ar_pm.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/thunderbolt/apple_ar_pm.c
+@@ -0,0 +1,604 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * MacBookPro14,2 loses Alpine Ridge bridge configuration during NHI sleep.
++ * Save it early for S3 and hold the link disabled and PERST# asserted while
++ * cutting power. Native NHI device links order tunneled device resume.
++ */
++
++#include <linux/acpi.h>
++#include <linux/delay.h>
++#include <linux/dmi.h>
++#include <linux/ktime.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/pci.h>
++#include <linux/pm.h>
++#include <linux/pm_domain.h>
++#include <linux/slab.h>
++#include <linux/suspend.h>
++
++#include "tb.h"
++
++#define MAX_BRIDGES		4
++#define BRIDGE_WAIT_MS		1500
++#define SUBTREE_WAIT_MS		500
++
++static const struct dmi_system_id mbp14_dmi_table[] = {
++	{
++		.ident = "Apple MacBookPro14,2",
++		.matches = {
++			DMI_EXACT_MATCH(DMI_SYS_VENDOR, "Apple Inc."),
++			DMI_EXACT_MATCH(DMI_PRODUCT_NAME, "MacBookPro14,2"),
++		},
++	},
++	{ }
++};
++MODULE_DEVICE_TABLE(dmi, mbp14_dmi_table);
++
++static const struct dev_pm_ops *bus_pm;
++static struct pci_dev *upsb[MAX_BRIDGES];
++struct ar_port {
++	u32 tb, usb, rst;
++	bool cut, s3;
++	struct pci_saved_state *saved;
++};
++
++static struct ar_port ports[MAX_BRIDGES];
++static DEFINE_MUTEX(acpi_seq_lock);
++
++static bool is_acpi_s3(void)
++{
++	return acpi_target_system_state() == ACPI_STATE_S3;
++}
++
++static int slot_of(struct pci_dev *pdev)
++{
++	int i;
++
++	for (i = 0; i < MAX_BRIDGES; i++)
++		if (upsb[i] == pdev)
++			return i;
++	return -1;
++}
++
++static int map_port(struct pci_dev *pdev, struct ar_port *port)
++{
++	struct pci_dev *rp = pci_upstream_bridge(pdev);
++	acpi_handle handle;
++
++	if (!rp || !ACPI_HANDLE(&rp->dev) || !ACPI_HANDLE(&pdev->dev))
++		return -ENODEV;
++	if (ACPI_SUCCESS(acpi_get_handle(NULL, "\\_SB.PCI0.RP05", &handle)) &&
++	    handle == ACPI_HANDLE(&rp->dev))
++		*port = (struct ar_port){ .tb = 0x02060000, .usb = 0x02060001,
++					 .rst = 0x02060004 };
++	else if (ACPI_SUCCESS(acpi_get_handle(NULL, "\\_SB.PCI0.RP09", &handle)) &&
++		 handle == ACPI_HANDLE(&rp->dev))
++		*port = (struct ar_port){ .tb = 0x02060002, .usb = 0x02060003,
++					 .rst = 0x02060005 };
++	else
++		return -ENODEV;
++	return 0;
++}
++
++static int eval_acpi_pin_1(const char *path, u32 pin)
++{
++	acpi_handle h = NULL;
++
++	if (ACPI_FAILURE(acpi_get_handle(NULL, (acpi_string)path, &h)) ||
++	    ACPI_FAILURE(acpi_execute_simple_method(h, NULL, pin)))
++		return -EIO;
++	return 0;
++}
++
++static int eval_acpi_pin_2(const char *path, u32 pin, u64 val)
++{
++	acpi_handle h = NULL;
++	union acpi_object objs[2] = {
++		{ .integer = { .type = ACPI_TYPE_INTEGER, .value = pin } },
++		{ .integer = { .type = ACPI_TYPE_INTEGER, .value = val } },
++	};
++	struct acpi_object_list args = { .count = 2, .pointer = objs };
++
++	if (ACPI_FAILURE(acpi_get_handle(NULL, (acpi_string)path, &h)) ||
++	    ACPI_FAILURE(acpi_evaluate_object(h, NULL, &args, NULL)))
++		return -EIO;
++	return 0;
++}
++
++static int read_pin_method(const char *method, u32 pin)
++{
++	acpi_handle h = NULL;
++	union acpi_object arg = { .integer = { .type = ACPI_TYPE_INTEGER, .value = pin } };
++	struct acpi_object_list args = { .count = 1, .pointer = &arg };
++	u64 val = 9;
++
++	if (ACPI_SUCCESS(acpi_get_handle(NULL, (acpi_string)method, &h)) &&
++	    ACPI_SUCCESS(acpi_evaluate_integer(h, NULL, &args, &val)))
++		return (int)val;
++	return -1;
++}
++
++/* GGDV reports pad direction; GGOV reads the output latch. */
++static int read_acpi_pin(u32 pin)
++{
++	return read_pin_method("\\_SB.GGDV", pin);
++}
++
++static bool dev_answers_raw(struct pci_dev *pdev, int ms)
++{
++	u32 id = 0xffffffff;
++
++	for (;;) {
++		if (!pci_bus_read_config_dword(pdev->bus, pdev->devfn, PCI_VENDOR_ID, &id) &&
++		    id == ((u32)pdev->device << 16 | pdev->vendor))
++			return true;
++		if (ms <= 0)
++			return false;
++		msleep(20);
++		ms -= 20;
++	}
++}
++
++static int rp_wait_link(struct pci_dev *pdev, bool want_up, int max_ms)
++{
++	struct pci_dev *rp = pci_upstream_bridge(pdev);
++	u16 lnksta = 0;
++
++	if (!rp)
++		return -EIO;
++	for (;;) {
++		if (pcie_capability_read_word(rp, PCI_EXP_LNKSTA, &lnksta) ||
++		    lnksta == 0xffff)
++			return -EIO;
++		if (want_up) {
++			if (!(lnksta & PCI_EXP_LNKSTA_LT) &&
++			    (lnksta & PCI_EXP_LNKSTA_DLLLA))
++				return 0;
++		} else {
++			if (!(lnksta & PCI_EXP_LNKSTA_DLLLA))
++				return 0;
++		}
++		if (max_ms <= 0)
++			return -ETIMEDOUT;
++		msleep(10);
++		max_ms -= 10;
++	}
++}
++
++static int save_cb(struct pci_dev *dev, void *data)
++{
++	int *saved = data;
++	u32 id = 0xffffffff;
++
++	if (pci_read_config_dword(dev, PCI_VENDOR_ID, &id) || !id || id == 0xffffffff)
++		return 0;
++
++	if (dev->class == PCI_CLASS_SERIAL_USB_XHCI) {
++		if (dev->current_state != PCI_D0)
++			return 0;
++		if (pci_save_state(dev) == 0) {
++			(*saved)++;
++			pci_prepare_to_sleep(dev);
++		}
++		return 0;
++	}
++
++	if (pci_save_state(dev) == 0)
++		(*saved)++;
++	return 0;
++}
++
++static int recover_bridge(struct pci_dev *pdev, struct ar_port *port);
++static int restore_bridge_tree(struct pci_dev *pdev, struct ar_port *port);
++
++static bool bridge_bus_valid(struct pci_dev *pdev)
++{
++	u32 buses = 0;
++
++	if (!pdev->subordinate || !pdev->bus)
++		return true;
++	if (pci_read_config_dword(pdev, PCI_PRIMARY_BUS, &buses))
++		return false;
++	return (buses & 0xff) == pdev->bus->number &&
++	       ((buses >> 8) & 0xff) == pdev->subordinate->number &&
++	       ((buses >> 16) & 0xff) == pdev->subordinate->busn_res.end;
++}
++
++static int ar_suspend_late(struct device *dev)
++{
++	struct pci_dev *pdev = to_pci_dev(dev);
++	struct pci_saved_state *state;
++	int ret, i, saved = 0;
++
++	ret = bus_pm->suspend_late ? bus_pm->suspend_late(dev) : 0;
++	if (ret)
++		return ret;
++
++	i = slot_of(pdev);
++	if (i < 0)
++		return 0;
++	ports[i].s3 = is_acpi_s3();
++	if (!ports[i].s3)
++		return 0;
++	if (ports[i].cut) {
++		ret = recover_bridge(pdev, &ports[i]);
++		if (!ret)
++			ret = restore_bridge_tree(pdev, &ports[i]);
++		if (ret) {
++			pci_err(pdev, "Alpine Ridge still unrecovered (%d); aborting S3\n", ret);
++			return ret;
++		}
++	}
++
++	if (!bridge_bus_valid(pdev)) {
++		pci_err(pdev, "Alpine Ridge bridge bus numbers invalid; aborting S3\n");
++		return -EIO;
++	}
++
++	save_cb(pdev, &saved);
++	if (pdev->state_saved) {
++		state = pci_store_saved_state(pdev);
++		if (state) {
++			kfree(ports[i].saved);
++			ports[i].saved = state;
++		}
++	}
++	if (pdev->subordinate)
++		pci_walk_bus(pdev->subordinate, save_cb, &saved);
++
++	pci_info(pdev, "tb_ar_mbp14: suspend_late saved %d devices\n", saved);
++	return 0;
++}
++
++static int drive_low(u32 pin)
++{
++	if (eval_acpi_pin_2("\\_SB.SGOV", pin, 0) ||
++	    eval_acpi_pin_1("\\_SB.SGDO", pin) || read_acpi_pin(pin) != 0 ||
++	    read_pin_method("\\_SB.GGOV", pin) != 0)
++		return -EIO;
++	return 0;
++}
++
++static int enable_link(struct pci_dev *pdev)
++{
++	struct pci_dev *rp = pci_upstream_bridge(pdev);
++
++	if (pcie_capability_clear_word(rp, PCI_EXP_LNKCTL, PCI_EXP_LNKCTL_LD) ||
++	    pcie_capability_set_word(rp, PCI_EXP_LNKCTL, PCI_EXP_LNKCTL_RL))
++		return -EIO;
++	return rp_wait_link(pdev, true, 1000);
++}
++
++static int power_up_rails(struct pci_dev *rp, struct ar_port *port)
++{
++	int ret = -EAGAIN;
++
++	mutex_lock(&acpi_seq_lock);
++	if (ACPI_SUCCESS(acpi_evaluate_object(ACPI_HANDLE(&rp->dev), "UGIO", NULL, NULL)) &&
++	    read_acpi_pin(port->tb) == 1 && read_acpi_pin(port->usb) == 1 &&
++	    !eval_acpi_pin_1("\\_SB.SGDI", port->rst))
++		ret = 0;
++	mutex_unlock(&acpi_seq_lock);
++	if (ret)
++		return ret;
++	msleep(50);
++	return read_acpi_pin(port->rst) == 1 ? 0 : -EAGAIN;
++}
++
++static int power_up(struct pci_dev *pdev, struct ar_port *port)
++{
++	struct pci_dev *rp = pci_upstream_bridge(pdev);
++	int ret = power_up_rails(rp, port);
++
++	if (ret)
++		return ret;
++	return enable_link(pdev);
++}
++
++static int check_rail(u32 pin)
++{
++	int val = read_acpi_pin(pin);
++
++	if (!val)
++		return read_pin_method("\\_SB.GGOV", pin) == 0 ? 0 : -EIO;
++	if (val != 1 || drive_low(pin))
++		return -EIO;
++	msleep(100);
++	return 0;
++}
++
++static int cut_power(struct pci_dev *pdev, struct ar_port *port)
++{
++	struct pci_dev *rp = pci_upstream_bridge(pdev);
++	acpi_handle sxfp;
++	u16 ctl, disabled;
++
++	if (ACPI_FAILURE(acpi_get_handle(ACPI_HANDLE(&pdev->dev), "DSB0.NHI0.SXFP", &sxfp)) ||
++	    pcie_capability_read_word(rp, PCI_EXP_LNKCTL, &ctl) || ctl == 0xffff ||
++	    (ctl & PCI_EXP_LNKCTL_LD))
++		return -EIO;
++
++	if (pcie_capability_set_word(rp, PCI_EXP_LNKCTL, PCI_EXP_LNKCTL_LD) ||
++	    pcie_capability_read_word(rp, PCI_EXP_LNKCTL, &disabled) ||
++	    disabled == 0xffff || !(disabled & PCI_EXP_LNKCTL_LD) ||
++	    rp_wait_link(pdev, false, 200)) {
++		if (pcie_capability_write_word(rp, PCI_EXP_LNKCTL, ctl))
++			pci_warn(pdev, "Failed to restore link control\n");
++		return -EIO;
++	}
++
++	/* Even partial failure after this point requires power-up rollback. */
++	port->cut = true;
++	if (drive_low(port->rst))
++		return -EIO;
++	msleep(20);
++	if (ACPI_FAILURE(acpi_execute_simple_method(sxfp, NULL, 0)) ||
++	    check_rail(port->usb) || check_rail(port->tb))
++		return -EIO;
++	return 0;
++}
++
++static int ar_suspend_noirq(struct device *dev)
++{
++	struct pci_dev *pdev = to_pci_dev(dev);
++	int i = slot_of(pdev);
++	int ret = bus_pm->suspend_noirq ? bus_pm->suspend_noirq(dev) : 0;
++
++	if (ret || i < 0 || !is_acpi_s3())
++		return ret;
++	ret = cut_power(pdev, &ports[i]);
++	if (!ret)
++		return 0;
++
++	/* PM core skips resume_noirq for the device that failed suspend. */
++	pci_warn(pdev, "Alpine Ridge teardown failed; aborting S3\n");
++	if (ports[i].cut) {
++		if (recover_bridge(pdev, &ports[i]) ||
++		    restore_bridge_tree(pdev, &ports[i]))
++			pci_err(pdev, "Failed to undo Alpine Ridge teardown\n");
++	}
++	if (bus_pm->resume_noirq && bus_pm->resume_noirq(dev))
++		pci_warn(pdev, "PCI resume failed during rollback\n");
++	return ret;
++}
++
++static int retry_gen1(struct pci_dev *pdev)
++{
++	struct pci_dev *rp = pci_upstream_bridge(pdev);
++	u16 saved;
++	int ret = -EIO, final_ret;
++
++	if (pcie_capability_read_word(rp, PCI_EXP_LNKCTL2, &saved) || saved == 0xffff)
++		return -EIO;
++	if (!pcie_capability_clear_and_set_word(rp, PCI_EXP_LNKCTL2,
++			PCI_EXP_LNKCTL2_TLS, PCI_EXP_LNKCTL2_TLS_2_5GT) &&
++	    !pcie_capability_set_word(rp, PCI_EXP_LNKCTL, PCI_EXP_LNKCTL_LD)) {
++		ret = rp_wait_link(pdev, false, 200);
++		if (!ret) {
++			msleep(50);
++			ret = enable_link(pdev);
++		}
++	}
++	if (pcie_capability_write_word(rp, PCI_EXP_LNKCTL2, saved)) {
++		pci_err(pdev, "Failed to restore target link speed\n");
++		ret = -EIO;
++	}
++	/* Link-wait timeouts are recoverable; PCI access failures are not. */
++	final_ret = enable_link(pdev);
++	return ret && ret != -ETIMEDOUT ? ret : final_ret;
++}
++
++static int recover_bridge(struct pci_dev *pdev, struct ar_port *port)
++{
++	int ret = power_up(pdev, port);
++
++	if (!ret && dev_answers_raw(pdev, 500)) {
++		port->cut = false;
++		return 0;
++	}
++	if (ret == -EAGAIN) {
++		msleep(50);
++		ret = power_up(pdev, port);
++		if (!ret && dev_answers_raw(pdev, 500)) {
++			port->cut = false;
++			return 0;
++		}
++	}
++	if (!ret || ret == -ETIMEDOUT) {
++		ret = cut_power(pdev, port);
++		if (!ret)
++			msleep(250);
++		ret = power_up(pdev, port);
++	}
++	if (ret && ret != -ETIMEDOUT)
++		return ret == -EAGAIN ? -EIO : ret;
++	if (ret || !dev_answers_raw(pdev, 500)) {
++		ret = retry_gen1(pdev);
++		if (ret)
++			return ret;
++	}
++	if (!dev_answers_raw(pdev, BRIDGE_WAIT_MS))
++		return -ENODEV;
++	port->cut = false;
++	return 0;
++}
++
++static int restore_cb(struct pci_dev *dev, void *data)
++{
++	struct pci_dev *host = data;
++	struct pci_dev *parent = pci_upstream_bridge(dev);
++
++	/* Leave endpoints behind hotplug ports to normal tunnel resume. */
++	if (!parent || !dev->state_saved || dev->vendor != PCI_VENDOR_ID_INTEL)
++		return 0;
++	if (parent == host) {
++		if (dev->device != 0x15d3)
++			return 0;
++	} else if (pci_upstream_bridge(parent) != host || parent->is_hotplug_bridge ||
++		   (dev->device != 0x15d2 && dev->device != 0x15d4)) {
++		return 0;
++	}
++	if (dev_answers_raw(dev, SUBTREE_WAIT_MS))
++		pci_restore_state(dev);
++	return 0;
++}
++
++static int restore_bridge_tree(struct pci_dev *pdev, struct ar_port *port)
++{
++	if (!pdev->state_saved && port->saved)
++		pci_load_saved_state(pdev, port->saved);
++	if (pdev->state_saved)
++		pci_restore_state(pdev);
++	if (!bridge_bus_valid(pdev)) {
++		port->cut = true;
++		return -EIO;
++	}
++	if (pdev->subordinate)
++		pci_walk_bus(pdev->subordinate, restore_cb, pdev);
++	return 0;
++}
++
++static int ar_resume_noirq(struct device *dev)
++{
++	struct pci_dev *pdev = to_pci_dev(dev);
++	ktime_t t0 = ktime_get();
++	int i = slot_of(pdev);
++	int ret, recovery;
++
++	if (i < 0 || !ports[i].s3 || !ports[i].cut)
++		return bus_pm->resume_noirq ? bus_pm->resume_noirq(dev) : 0;
++
++	ports[i].s3 = false;
++	recovery = recover_bridge(pdev, &ports[i]);
++	if (recovery)
++		pci_err(pdev, "Alpine Ridge recovery failed: %d\n", recovery);
++	ret = bus_pm->resume_noirq ? bus_pm->resume_noirq(dev) : 0;
++	if (ret || recovery)
++		return ret ?: recovery;
++	ret = restore_bridge_tree(pdev, &ports[i]);
++	if (ret) {
++		pci_err(pdev, "Alpine Ridge bridge state invalid after resume\n");
++		return ret;
++	}
++	pci_info(pdev, "tb_ar_mbp14: resumed Alpine Ridge tree in %lld ms\n",
++		 ktime_ms_delta(ktime_get(), t0));
++	return 0;
++}
++
++static struct dev_pm_domain ar_pd;
++
++static void restore_upsb_domain(struct pci_dev *pdev)
++{
++	if (pdev->dev.driver)
++		device_release_driver(&pdev->dev);
++	dev_pm_domain_set(&pdev->dev, NULL);
++	if (device_attach(&pdev->dev) != 1)
++		pci_warn(pdev, "tb_ar_mbp14: re-attach did not bind driver\n");
++}
++
++static void attach_upsb(struct pci_dev *pdev)
++{
++	struct ar_port port;
++	int i, ret;
++
++	if (map_port(pdev, &port)) {
++		pci_warn(pdev, "tb_ar_mbp14: skipping Alpine Ridge UPSB on unrecognized root port\n");
++		return;
++	}
++
++	pci_lock_rescan_remove();
++	if (!device_is_registered(&pdev->dev))
++		goto out;
++	for (i = 0; i < MAX_BRIDGES && upsb[i]; i++)
++		if (upsb[i] == pdev)
++			goto out;
++	if (i == MAX_BRIDGES)
++		goto out;
++
++	ports[i] = port;
++	upsb[i] = pci_dev_get(pdev);
++	device_release_driver(&pdev->dev);
++	dev_pm_domain_set(&pdev->dev, &ar_pd);
++	ret = device_attach(&pdev->dev);
++	if (ret != 1 || pdev->dev.pm_domain != &ar_pd) {
++		pci_warn(pdev, "tb_ar_mbp14: device_attach did not bind driver (%d), unwinding\n",
++			 ret);
++		restore_upsb_domain(pdev);
++		pci_dev_put(upsb[i]);
++		upsb[i] = NULL;
++		goto out;
++	}
++	pci_info(pdev, "tb_ar_mbp14: attached to Alpine Ridge UPSB\n");
++out:
++	pci_unlock_rescan_remove();
++}
++
++static void detach_all(void)
++{
++	int i;
++
++	pci_lock_rescan_remove();
++	for (i = 0; i < MAX_BRIDGES; i++) {
++		if (!upsb[i])
++			continue;
++		if (device_is_registered(&upsb[i]->dev) &&
++		    upsb[i]->dev.pm_domain == &ar_pd) {
++			if (ports[i].cut) {
++				int ret = recover_bridge(upsb[i], &ports[i]);
++
++				if (!ret)
++					ret = restore_bridge_tree(upsb[i], &ports[i]);
++				if (ret)
++					pci_err(upsb[i],
++						"tb_ar_mbp14: bridge still offline during detach (%d)\n",
++						ret);
++			}
++			restore_upsb_domain(upsb[i]);
++		}
++		kfree(ports[i].saved);
++		ports[i].saved = NULL;
++		pci_dev_put(upsb[i]);
++		upsb[i] = NULL;
++	}
++	pci_unlock_rescan_remove();
++}
++
++static bool is_ar_host_upsb(struct pci_dev *pdev)
++{
++	struct pci_dev *rp;
++
++	if (pdev->vendor != PCI_VENDOR_ID_INTEL || pdev->device != 0x1578)
++		return false;
++	if (!pci_is_pcie(pdev) || pci_pcie_type(pdev) != PCI_EXP_TYPE_UPSTREAM)
++		return false;
++	rp = pci_upstream_bridge(pdev);
++	return rp && pci_pcie_type(rp) == PCI_EXP_TYPE_ROOT_PORT;
++}
++
++void tb_apple_ar_pm_init(void)
++{
++	struct pci_dev *pdev = NULL;
++
++	if (!dmi_check_system(mbp14_dmi_table))
++		return;
++
++	bus_pm = pci_bus_type.pm;
++	if (!bus_pm)
++		return;
++
++	ar_pd.ops = *bus_pm;
++	ar_pd.ops.suspend_late = ar_suspend_late;
++	ar_pd.ops.suspend_noirq = ar_suspend_noirq;
++	ar_pd.ops.resume_noirq = ar_resume_noirq;
++
++	for_each_pci_dev(pdev) {
++		if (is_ar_host_upsb(pdev))
++			attach_upsb(pdev);
++	}
++}
++
++void tb_apple_ar_pm_exit(void)
++{
++	detach_all();
++}
