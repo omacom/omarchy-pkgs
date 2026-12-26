@@ -13,6 +13,16 @@ for FEX on Apple Silicon Macs running `linux-aurora`.
   a mutable directory, so `pacman -Syu` / `omarchy update` can replace the
   image atomically while x86 programs and background daemons stay running on
   the unlinked old inode.
+- **Releasing old images after busy transactions:** if an upgrade or removal
+  runs while x86 programs hold `/run/fex-emu/rootfs` busy, the old bind mount
+  stays attached so running processes keep their mounted tree and `FEXServer`
+  keeps serving `/run/fex-emu/rootfs` (keeping the unlinked old `.erofs`
+  image(s) allocated on disk until released). Once those x86 programs exit:
+  - After upgrades: `sudo systemctl restart aurora-fex-mesa.service` unmounts
+    the stacked old bind(s) and releases the deleted image(s).
+  - After removal (with `fex-emu` still installed):
+    `sudo /usr/lib/fex-emu/aurora-fex-rootfs` releases the remaining bind(s).
+  - Rebooting also releases any lingering old images.
 - Uses the Arch guest root layout (`x86_64` in `/usr/lib`, `i686` in
   `/usr/lib32`, no `usr/lib64`), bundles the `libdisplay-info` SONAME linked by
   `libvulkan_aurora.so` for both architectures, and ships
