@@ -1,0 +1,60 @@
+Don't query HDR on a monitor whose output was destroyed
+
+When a monitor's output is destroyed, such as a DisplayPort monitor that
+drops off the link in deep sleep, CMonitor clears m_output but the monitor
+object stays alive, and surfaces that had entered it still reference it.
+If that was the last monitor, the FALLBACK output comes up next, and
+applying its colour management notifies every colour-management feedback
+surface. For a surface still on the old monitor,
+CWLSurfaceResource::getPreferredImageDescription() calls
+getAutoHDRImageDescription() on it, and supportsWideColor() and
+supportsHDR() dereference the null m_output: SIGSEGV, and Hyprland
+restarts in safe mode with the session lock stranded.
+
+Treat a monitor without an output as supporting neither wide colour nor
+HDR, return no auto HDR description for it, and give a surface on such a
+monitor the compositor's preferred description. Upstream master still
+dereferences m_output unchecked in supportsWideColor().
+
+--- a/src/output/Monitor.cpp
++++ b/src/output/Monitor.cpp
+@@ -2368,7 +2368,7 @@
+     switch (m_supportsWideColor) {
+         case -1: return false;
+         case 1: return true;
+-        default: return m_output->parsedEDID.supportsBT2020;
++        default: return m_output && m_output->parsedEDID.supportsBT2020;
+     }
+ }
+ 
+@@ -2379,7 +2379,7 @@
+     switch (m_supportsHDR) {
+         case -1: return false;
+         case 1: return true;
+-        default: return m_output->parsedEDID.hdrMetadata.has_value() ? m_output->parsedEDID.hdrMetadata->supportsPQ : false;
++        default: return m_output && m_output->parsedEDID.hdrMetadata.has_value() ? m_output->parsedEDID.hdrMetadata->supportsPQ : false;
+     }
+ }
+ 
+@@ -2434,7 +2434,8 @@
+ std::optional<NColorManagement::PImageDescription> CMonitor::getAutoHDRImageDescription(const SP<CWLSurfaceResource>& surface) {
+     static const auto PAUTOHDR = CConfigValue<Config::INTEGER>("render:cm_auto_hdr");
+ 
+-    if (!*PAUTOHDR || !supportsHDR() || !m_activeMonitorRule.m_iccFile.empty() || m_cmType == NCMType::CM_HDR || m_cmType == NCMType::CM_HDR_EDID)
++    // a monitor whose output was destroyed (unplugged, or dropped off DP in deep sleep) has no output
++    if (!m_output || !*PAUTOHDR || !supportsHDR() || !m_activeMonitorRule.m_iccFile.empty() || m_cmType == NCMType::CM_HDR || m_cmType == NCMType::CM_HDR_EDID)
+         return {};
+ 
+     const auto FS_WINDOW = Fullscreen::controller()->getFullscreenWindow(m_self.lock());
+--- a/src/protocols/core/Compositor.cpp
++++ b/src/protocols/core/Compositor.cpp
+@@ -725,7 +725,8 @@
+     else if (m_hlSurface.valid() && WINDOW)
+         monitor = WINDOW->m_monitor;
+ 
+-    if (!monitor)
++    // a surface can still reference a monitor whose output is gone while the fallback output comes up
++    if (!monitor || !monitor->m_output)
+         return g_pCompositor->getPreferredImageDescription();
+ 
+     // auto HDR only switches once a fullscreen client submits HDR content, so offer it the description it would switch to
