@@ -138,7 +138,12 @@ class FinishedPayloadTests(unittest.TestCase):
                     path = self.layer / f'usr/{libdir}/{name}'
                     saved = path.with_name(path.name + '.saved')
                     path.rename(saved)
-                    self.assertIn(f'usr/{libdir}/' + ('libgallium-*.so' if name.startswith('libgallium') else name), self.errors())
+                    expected_name = (
+                        'libgallium-*.so' if name.startswith('libgallium')
+                        else 'libdisplay-info.so.*' if name.startswith('libdisplay-info')
+                        else name
+                    )
+                    self.assertIn(f'usr/{libdir}/{expected_name}', self.errors())
                     saved.rename(path)
 
     def test_wrong_elf_class_machine_endianness_and_malformed_headers(self):
@@ -234,7 +239,7 @@ class FinishedPayloadTests(unittest.TestCase):
         result, out, err = self.cli('--package-root', self.package)
         self.assertEqual((result, out), (1, ''))
         self.assertIn('graphics_provider.json: missing', err)
-        self.assertIn('usr/lib32/libdisplay-info.so.4: missing', err)
+        self.assertIn('usr/lib32/libdisplay-info.so.', err)
 
     def test_package_layer_cannot_redirect_to_build_tree(self):
         build = self.package / 'srcdir/layer'
@@ -264,6 +269,83 @@ class FinishedPayloadTests(unittest.TestCase):
         before = snapshot()
         self.assertEqual(self.errors(), '')
         self.assertEqual(snapshot(), before)
+
+    def test_libdisplay_info_soname_variants_and_wrong_arch_rejected(self):
+        for libdir in ('lib', 'lib32'):
+            (self.layer / f'usr/{libdir}/libdisplay-info.so.4').unlink()
+        self.write('usr/lib/libdisplay-info.so.3', elf(2, 62))
+        self.write('usr/lib32/libdisplay-info.so.3', elf(1, 3))
+        self.assertEqual(self.errors(), '')
+        self.write('usr/lib32/libdisplay-info.so.3', elf(2, 62))
+        self.assertIn('usr/lib32/libdisplay-info.so.3', self.errors())
+
+    def test_libdisplay_info_must_match_dt_needed_of_libvulkan_aurora(self):
+        def elf64_with_needed(soname: str) -> bytes:
+            # Minimal ELF64 ET_DYN with PT_LOAD + PT_DYNAMIC + DT_NEEDED + DT_STRTAB
+            strtab = b'\x00' + soname.encode() + b'\x00'
+            ehdr_sz = 64
+            phdr_sz = 56
+            phdrs_off = ehdr_sz
+            dyn_off = phdrs_off + 2 * phdr_sz
+            dyn_entries = [
+                (1, 1),                # DT_NEEDED -> offset 1 in strtab
+                (5, dyn_off + 48),     # DT_STRTAB -> right after 3 dyn entries
+                (10, len(strtab)),     # DT_STRSZ
+                (0, 0),                # DT_NULL
+            ]
+            dyn_bytes = b''.join(struct.pack('<qQ', t, v) for t, v in dyn_entries)
+            strtab_off = dyn_off + len(dyn_bytes)
+            # Re-pack DT_STRTAB with exact offset
+            dyn_entries[1] = (5, strtab_off)
+            dyn_bytes = b''.join(struct.pack('<qQ', t, v) for t, v in dyn_entries)
+            total_sz = strtab_off + len(strtab)
+            ehdr = bytearray(ehdr_sz)
+            ehdr[:7] = b'\x7fELF\x02\x01\x01'
+            struct.pack_into('<HHI', ehdr, 16, 3, 62, 1)
+            struct.pack_into('<Q', ehdr, 32, phdrs_off)
+            struct.pack_into('<HHH', ehdr, 52, ehdr_sz, phdr_sz, 2)
+            pt_load = struct.pack('<IIQQQQQQ', 1, 5, 0, 0, 0, total_sz, total_sz, 0x1000)
+            pt_dyn = struct.pack('<IIQQQQQQ', 2, 6, dyn_off, dyn_off, dyn_off, len(dyn_bytes), len(dyn_bytes), 8)
+            return bytes(ehdr) + pt_load + pt_dyn + dyn_bytes + strtab
+
+        # libvulkan_aurora.so requires libdisplay-info.so.3, but only .so.4 is packaged -> MUST FAIL!
+        self.write('usr/lib/libvulkan_aurora.so', elf64_with_needed('libdisplay-info.so.3'))
+        self.assertIn('usr/lib/libdisplay-info.so.3', self.errors())
+
+        # Packaging the matching .so.3 passes!
+        self.write('usr/lib/libdisplay-info.so.3', elf(2, 62))
+        self.assertEqual(self.errors(), '')
+
+    def test_erofs_package_image_validation_and_guards(self):
+        import subprocess
+        img_pkg = Path(self.tmp.name) / 'erofs-pkg'
+        img_path = img_pkg / validator.LAYER_IMAGE
+        img_path.parent.mkdir(parents=True)
+
+        # Bad magic is rejected even without fsck.erofs.
+        img_path.write_bytes(b'\x00' * 2048)
+        result, _, err = self.cli('--package-root', img_pkg)
+        self.assertEqual(result, 1)
+        self.assertIn('invalid EROFS superblock magic', err)
+
+        # Symlinked image is rejected.
+        img_path.unlink()
+        real_img = Path(self.tmp.name) / 'outside.erofs'
+        real_img.write_bytes(b'\x00' * 2048)
+        img_path.symlink_to(real_img)
+        result, _, err = self.cli('--package-root', img_pkg)
+        self.assertEqual(result, 1)
+        self.assertIn('must not be a symlink', err)
+        img_path.unlink()
+
+        if shutil.which('mkfs.erofs') and shutil.which('fsck.erofs'):
+            subprocess.run(
+                ['mkfs.erofs', '-zlz4hc', '-b', '4096', '-T', '0', '--all-root', str(img_path), str(self.layer)],
+                check=True, capture_output=True,
+            )
+            result, out, err = self.cli('--package-root', img_pkg)
+            self.assertEqual((result, err), (0, ''))
+            self.assertIn('FEX guest payload: OK', out)
 
 
 if __name__ == '__main__':
