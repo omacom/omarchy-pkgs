@@ -1,0 +1,212 @@
+From: The Omarchy Authors <pkgs@omarchy.org>
+Subject: [PATCH] power: supply: macsmc: use nominal voltage for ACPI energy and fix probe/design voltage
+
+On Intel/ACPI Macs, macsmc-power currently computes ENERGY_FULL_DESIGN,
+ENERGY_FULL, and ENERGY_NOW by multiplying mAh registers (B0DC/B0FC/B0RM) by
+instantaneous battery voltage (B0AV). Because voltage sags under load and rises
+while charging, energy_full_design drifts across boots (e.g. 53-63 Wh on a
+58 Wh MacBookPro15,2), causing UPower to fragment /var/lib/upower/history-*.dat
+across shifting battery IDs and causing userspace battery capacity readouts to
+fluctuate every second.
+
+Fix the Intel/ACPI path to:
+- Initialize power->nominal_voltage_mv (using BNCB with BC3V fallback, matching
+  Apple Silicon's 3800 mV/cell constant) and use it for ENERGY_FULL_DESIGN,
+  ENERGY_FULL, and ENERGY_NOW.
+- Use BVVN (little-endian per-cell max design voltage, matching B0DC) instead of
+  BCMV (live highest cell voltage) for VOLTAGE_MAX_DESIGN, and omit
+  VOLTAGE_MIN_DESIGN when BITV is absent or confirmed 0.
+- Call power_supply_changed() after successful charge_control_end_threshold
+  writes (handling apple_smc_write()'s positive byte-count return on ACPI).
+- Acquire power->adapter (managed via devm_add_action_or_reset) before
+  registering the power supplies so early property reads cannot race a NULL
+  adapter pointer.
+
+Tested on MacBookPro15,2 (i5-8259U, linux-t2 7.3.6): energy_full_design holds
+steady at 58.0032 Wh and voltage_max_design at 12.93 V (4310 mV x 3 cells)
+across battery, AC plug/unplug, and S3 suspend/resume.
+
+---
+--- a/drivers/power/supply/macsmc-power.c
++++ b/drivers/power/supply/macsmc-power.c
+@@ -679,13 +679,8 @@
+ 		break;
+ 	case POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN:
+ 		/* Calculate total max design voltage from per-cell maximum voltage */
+-		if (power->smc->is_acpi) {
+-			ret = apple_smc_read_u16(power->smc, SMC_KEY(BCMV), &vu16);
+-			val->intval = swab16(vu16) * 1000 * power->num_cells;
+-		} else {
+-			ret = apple_smc_read_u16(power->smc, SMC_KEY(BVVN), &vu16);
+-			val->intval = vu16 * 1000 * power->num_cells;
+-		}
++		ret = apple_smc_read_u16(power->smc, SMC_KEY(BVVN), &vu16);
++		val->intval = vu16 * 1000 * power->num_cells;
+ 		break;
+ 	case POWER_SUPPLY_PROP_VOLTAGE_MIN:
+ 		/* Lifetime min */
+@@ -748,41 +743,20 @@
+ 		break;
+ 	case POWER_SUPPLY_PROP_ENERGY_FULL_DESIGN:
+ 		ret = apple_smc_read_u16(power->smc, SMC_KEY(B0DC), &vu16);
+-		if (power->smc->is_acpi) {
+-			if (ret < 0)
+-				return ret;
+-
+-			u16 voltage;
+-
+-			ret = apple_smc_read_u16(power->smc, SMC_KEY(B0AV), &voltage);
+-			val->intval = vu16 * swab16(voltage);
+-		} else
+-			val->intval = vu16 * power->nominal_voltage_mv;
++		val->intval = vu16 * power->nominal_voltage_mv;
+ 		break;
+ 	case POWER_SUPPLY_PROP_ENERGY_FULL:
+ 		ret = apple_smc_read_u16(power->smc, SMC_KEY(B0FC), &vu16);
+-		if (power->smc->is_acpi) {
+-			if (ret < 0)
+-				return ret;
+-
+-			u16 voltage;
+-
+-			ret = apple_smc_read_u16(power->smc, SMC_KEY(B0AV), &voltage);
+-			val->intval = swab16(vu16) * swab16(voltage);
+-		} else
++		if (power->smc->is_acpi)
++			val->intval = swab16(vu16) * power->nominal_voltage_mv;
++		else
+ 			val->intval = vu16 * power->nominal_voltage_mv;
+ 		break;
+ 	case POWER_SUPPLY_PROP_ENERGY_NOW:
+ 		ret = apple_smc_read_u16(power->smc, SMC_KEY(B0RM), &vu16);
+-		if (power->smc->is_acpi) {
+-			if (ret < 0)
+-				return ret;
+-
+-			u16 voltage;
+-
+-			ret = apple_smc_read_u16(power->smc, SMC_KEY(B0AV), &voltage);
+-			val->intval = swab16(vu16) * swab16(voltage);
+-		} else
++		if (power->smc->is_acpi)
++			val->intval = swab16(vu16) * power->nominal_voltage_mv;
++		else
+ 			val->intval = macsmc_swap_b0rm(power, vu16) * power->nominal_voltage_mv;
+ 		break;
+ 	case POWER_SUPPLY_PROP_TEMP:
+@@ -845,15 +819,23 @@
+ 	switch (psp) {
+ 	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+ 		return macsmc_battery_set_charge_behaviour(power, val->intval);
+-	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
++	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD: {
++		int ret;
++
+ 		if (val->intval > 100 || val->intval < 1)
+ 			return -EINVAL;
+ 		if (power->has_chls) {
+ 			u16 vu16 = val->intval & 0xFF;
+ 
+-			return apple_smc_write_u16(power->smc, SMC_KEY(CHLS), vu16);
++			ret = apple_smc_write_u16(power->smc, SMC_KEY(CHLS), vu16);
++		} else {
++			ret = apple_smc_write_u8(power->smc, SMC_KEY(BCLM), (u8) val->intval);
+ 		}
+-		return apple_smc_write_u8(power->smc, SMC_KEY(BCLM), (u8) val->intval);
++		if (ret < 0)
++			return ret;
++		power_supply_changed(psy);
++		return 0;
++	}
+ 	default:
+ 		return -EINVAL;
+ 	}
+@@ -1060,6 +1042,11 @@
+ }
+ 
+ 
++static void macsmc_power_put_adapter(void *data)
++{
++	acpi_dev_put(data);
++}
++
+ static int macsmc_power_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -1115,6 +1102,16 @@
+ 	if (!has_battery && !has_ac_adapter)
+ 		return -ENODEV;
+ 
++	if (smc->is_acpi && has_battery) {
++		power->adapter = acpi_dev_get_first_match_dev("ACPI0003", NULL, -1);
++		if (!power->adapter)
++			return -ENODEV;
++		ret = devm_add_action_or_reset(dev, macsmc_power_put_adapter,
++					       power->adapter);
++		if (ret)
++			return ret;
++	}
++
+ 	if (has_battery) {
+ 		power->batt_desc = macsmc_battery_desc_template;
+ 		props = devm_kcalloc(dev, MACSMC_MAX_BATT_PROPS,
+@@ -1157,15 +1154,21 @@
+ 				power->has_b0ap = true;
+ 			if (apple_smc_key_exists(smc, SMC_KEY(B0TE)))
+ 				props[nprops++] = POWER_SUPPLY_PROP_TIME_TO_EMPTY_NOW;
+-			if (apple_smc_key_exists(smc, SMC_KEY(BITV)))
++			if (apple_smc_key_exists(smc, SMC_KEY(BITV)) &&
++			    (apple_smc_read_u16(smc, SMC_KEY(BITV), &vu16) < 0 || vu16 != 0))
+ 				props[nprops++] = POWER_SUPPLY_PROP_VOLTAGE_MIN_DESIGN;
+-			if (apple_smc_key_exists(smc, SMC_KEY(BCMV)))
++			if (apple_smc_key_exists(smc, SMC_KEY(BVVN)))
+ 				props[nprops++] = POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN;
+ 
+-			if (apple_smc_key_exists(smc, SMC_KEY(BC3V)))
+-				power->num_cells = 3;
+-			else
+-				power->num_cells = 2;
++			if (apple_smc_read_u8(power->smc, SMC_KEY(BNCB), &power->num_cells) < 0 ||
++			    !power->num_cells) {
++				if (apple_smc_key_exists(smc, SMC_KEY(BC3V)))
++					power->num_cells = 3;
++				else
++					power->num_cells = 2;
++			}
++			power->nominal_voltage_mv = MACSMC_NOMINAL_CELL_VOLTAGE_MV *
++							power->num_cells;
+ 		} else {
+ 			/* Fundamental properties */
+ 			props[nprops++] = POWER_SUPPLY_PROP_STATUS;
+@@ -1347,17 +1350,10 @@
+ 		power->nb.notifier_call = macsmc_power_event;
+ 		blocking_notifier_chain_register(smc->event_handlers, &power->nb);
+ 	} else if (power->has_battery) {
+-		power->adapter = acpi_dev_get_first_match_dev("ACPI0003", NULL, -1);
+-		if (!power->adapter)
+-			return -ENODEV;
+-
+ 		ret = acpi_dev_install_notify_handler(power->adapter, ACPI_DEVICE_NOTIFY,
+ 					macsmc_power_acpi_notify, power);
+-		if (ret) {
+-			acpi_dev_put(power->adapter);
+-			power->adapter = NULL;
++		if (ret)
+ 			return ret;
+-		}
+ 	}
+ 	return 0;
+ }
+@@ -1368,11 +1364,9 @@
+ 
+ 	if (!power->smc->is_acpi)
+ 		blocking_notifier_chain_unregister(power->smc->event_handlers, &power->nb);
+-	else if (power->has_battery) {
++	else if (power->has_battery)
+ 		acpi_dev_remove_notify_handler(power->adapter, ACPI_DEVICE_NOTIFY,
+ 				macsmc_power_acpi_notify);
+-		acpi_dev_put(power->adapter);
+-	}
+ }
+ 
+ static const struct platform_device_id macsmc_power_id[] = {
