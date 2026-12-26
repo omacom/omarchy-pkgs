@@ -466,6 +466,8 @@ Both OmniBook 3 trees build with `W=1` and no warnings, and `CHECK_DTBS=y` gives
 
 `3091` adds battery RSOC synchronization and DSDT `I2C6.EAPQ` SCI event classification to `asus-glymur-ec`. On `asus,zenbook-14-ux3480qa` (`rsoc_ram_addr = 0x064e`, gated on both the EC variant and `of_machine_is_compatible("asus,zenbook-14-ux3480qa")` so Glymur and Vivobook S5x08 boards receive no RSOC writes), a single work item reads the system battery percentage via `power_supply_for_each_psy()` (filtering out `POWER_SUPPLY_SCOPE_DEVICE` peripherals and absent batteries) and writes it to EC RAM `0x064e` via `WECM` (`0x54`) on probe, `PSY_EVENT_PROP_CHANGED` capacity updates, SCI `0xe5`, EC reset (`0x3d`), and successful resume, with clean IRQ/notifier/work quiescing on remove, suspend, and shutdown. It also drains up to 16 queued events per IRQ in `asus_ec_irq()` (warning if the limit is hit) and classifies the remaining DSDT SCI events (`0x18`, `0x1a`, `0x1f`, `0x30`–`0x34`, and `0x36`–`0x3c`). Live-tested on UX3480QA (`BIOS UX3480QA.304`, EC `3.0.4`, `7.3.8-8-omarchy`, `W=1` clean): after poisoning `0x064e` to `0x00`, probe synced `0x064e` to `qcom-battmgr-bat/capacity` and charging across a `+1%` step automatically updated `0x064e` via the `power_supply` notifier with zero redundant writes or kernel errors.
 
+On the Zenbook A16 UX3607OA, a failed Modern Standby exit write during resume left the embedded controller in standby across reboots. The owner observed both fans at 0 RPM under load and a zero SoC temperature reading from the controller on 7.3.8-15. A manual standby exit restored both readings and the fans. Patch `3092` asks the controller to leave standby after reading its version at probe. If the write fails, the driver warns and continues. On resume it tries up to five times, waiting 20, 40, 80 and 160 ms between attempts. The shared driver uses each model’s existing standby command. The manual recovery did not exercise the patched probe or resume paths.
+
 ### Surface Laptop 8 15-inch
 
 `2764` adds the Surface Laptop 8 with the 15-inch display (`glymur-microsoft-surface-laptop8-15.dtb`, `microsoft,surface-laptop-8-15`), written from an owner's hardware report (turbineBMW/omarchy-hardware-reports#19). Its ACPI tables are the 13.8-inch model's, switched by a board ID that is 3 on this laptop, so the tree includes the 13.8-inch one and replaces what that board ID changes: the touchscreen is MSHW0774 at 0x34 on i2c8 (interrupt TLMM 51, TLMM 31 driven in its power states) instead of MSHW0776 at 0x41, and its power switch on TLMM 49, which the panel depends on too, stays on. The panel is the 13.8-inch tree's `edp-panel` with the same PMIC PWM backlight. panel-edp has no entry for its LG LP150UD2-SPA2 (LGD 0x07cc) and uses its conservative timings.
@@ -510,6 +512,8 @@ Since `7.3-66` the kernel also builds the trees of the Windows on Arm laptops wi
 `2911` and `2912` are for the Dell Inspiron 14 3420 (SC8180XP). Its tree, Matt Durr's port (jmdurr/dell-inspiron-3420-arm), and its hardware IDs come in `linux-omarchy-dtbs`'s `0042` and `0043` (#2888); without them no machine matches the two patches. The PCIe links to its NVMe drive and Wi-Fi card stay down once the QMP PCIe driver resets the PHYs and loads its SC8180X tables, while the settings the UEFI firmware leaves work, so `2911` keeps the firmware's setup on this machine when the firmware left the PHY started, as the driver already does for PHYs with a no-CSR reset. A PHY the firmware didn't start is still programmed, and other machines don't change. The laptop doesn't power off through UEFI's ResetSystem, so `2912`, Matt Durr's patch, powers it off through PSCI. Both match `dell,inspiron-3420-sc8180xp` and do nothing elsewhere. Neither is posted upstream, and neither is tested on Omarchy yet.
 
 `2913` and `2914` are Rahul Pon's driver for the embedded controller of the HP OmniBook 5 16-bf1 (`hp,omnibook-5-16-bf1xxx-ec`, I2C 0x76), with its binding, from his tree at d3f2409 (theflyingrahul/linux-hp-omnibook-5-glymur), where it is the v2 he sent to platform-drivers-x86. It reports the fan speed and the four thermistors HP's thermal zones use, which the board's tree already names as thermal sensors, drives the mute and mic mute LEDs, exposes the keyboard backlight level and timeout and the Fn lock, reports the F9 and F11 hotkeys only the EC sees, and tells the EC about modern standby on suspend and resume. Built as `EC_HP_OMNIBOOK5=m`. The 14-he1, on the same 8F47 board, has the node too. Only the Makefile line moves, after linux-omarchy's `dell-arm64-hotkeys` line.
+
+`3103` extends `hp-omnibook-5-ec` (and its binding) with `"hp,omnibook-5-14-he0-ec"` for the Purwa HP OmniBook 5 Laptop 14-he0xxx (board `8E33`). The driver needs a matching device tree node before it can probe on this board. The `8E33` EC at `0x76` on `i2c5` (TLMM GPIO 66 IRQ) uses the same mailbox, hotkey, LED, keyboard-backlight, fan-RPM, and Modern Standby protocol as `16-bf1`, but its four enabled ACPI thermal zones (`TZ39`/`TZ40`/`TZ44`/`TZ45` in SSDT2) read thermistor indices `{ 0x00, 0x01, 0x05, 0x06 }` instead of `{ 0x00, 0x07, 0x04, 0x0a }`, and command `0xBD` (`fn_lock`) is unimplemented on `8E33` (times out with `-ETIMEDOUT`, while `Fn + Left Shift` toggles the Fn LED directly in firmware). Adding per-compatible match data (`thermistors` and `has_fn_lock`) with an `is_visible` callback keeps `hp,omnibook-5-16-bf1xxx-ec` unchanged while giving `14-he0` all four live thermistor readings and omitting the unsupported `fn_lock` sysfs attribute. Tested bare-metal on an HP OmniBook 5 14-he0xxx (board `8E33`, BIOS `F.07`, `7.3.8-12-omarchy`) with the patched module built out-of-tree: F9 mic-mute hotkey + `platform::micmute` LED, `platform::mute` LED, `platform::kbd_backlight` + `kbd_backlight_timeout`, `fan1_input`, all four hwmon temperatures (`27–30 °C` idle), and a 51 s `deep` sleep/resume cycle all work with zero EC or I2C errors.
 
 `2915` and `2916` are a driver for the embedded controller of the HP OmniBook 3 Laptop AI 16-ct0xxx (`hp,omnibook-3-16-ct0-ec`, I2C 0x76 on `i2c10`, events on TLMM GPIO 18), with its binding. The ct0 has no pmic_glink battery: HP's ACPI reads the battery and the AC adapter from this EC, and the driver reports both through power_supply from the same commands and layouts as HP's `_BIX`, `_BST` and `_PSR`. It refreshes them on the EC's events and every 30 s, since the EC sends no event when the state of charge moves by itself, and writes HP's modern standby notification on suspend and resume. Built as `EC_HP_OMNIBOOK3=m`. The node is in `linux-omarchy-dtbs`. Tested on a 16-ct0 (board 8FD0): the battery and the AC adapter follow the charger, through suspend and resume.
 
@@ -884,3 +888,127 @@ TMP client came up next to the other six SAM clients, and the nine
 channels read 28.3–37.4 °C after boot and 28.7–36.3 °C after one s2idle
 cycle, with no SAM errors in the kernel log. A full kernel package build
 remains untested, and the 15-inch has not booted the change.
+
+### Repeated USB4 connects on Snapdragon X2 (`3093`)
+
+On the Surface Pro 12th Edition LCD, GLINK reported the same USB4
+connection twice about 905 ms apart. Sending both commands to the
+router restarted training while Linux was discovering the Satechi
+Thunderbolt 4 Slim Hub. The Qualcomm host driver now skips the repeat
+only if the previous command succeeded and lane 0 is still active.
+A different command, an inactive lane or a failed status read still
+allows a new attempt. On a test kernel with this and other USB4 changes,
+both ports reached 40 Gb/s with one acknowledgement per insertion.
+
+### PCIe discovery behind a Surface Pro USB4 dock (`3094`)
+
+With an OWC Thunderbolt 10G adapter already plugged into a Satechi
+Thunderbolt 4 Slim Hub, the Surface Pro 12th Edition LCD found the
+adapter's Intel switch but missed its AQC113 Ethernet controller on the
+first scan. The Qualcomm USB4 root complex driver now waits for the
+internal link before scanning the child bus. The wait is limited to
+the non-hotplug port at device 0, function 0 on the observed JHL9480
+switch behind a Goshen Ridge dock on this Surface family. Enumeration
+continues on timeout. The match uses the bridge topology, so other
+adapters with the same switches can also incur the wait.
+
+### FastRPC context and DMA map leak fixes (`3096`–`3102`)
+
+The seven `misc: fastrpc` fixes Greg Kroah-Hartman sent to Linus in `char-misc-7.4-rc7` (merged into mainline as `c283b6cbdd9c` on 2026-12-11, after `v7.4-rc6`), all `Cc: stable`, taken unchanged in mainline order. With the stock 7.3 driver, a process killed while it runs code on the compute DSP (for example llama.cpp's Hexagon backend killed with SIGKILL mid-generation) leaves its pinned DMA memory and its DSP mappings behind until reboot, about 700 MiB per kill on a Surface Pro 11. With these patches all of it comes back. `drivers/misc/fastrpc.c` is the same in 7.3.6 and 7.3.8 and no other patch here touches it.
+
+- `3096` (`85f055e32e9f`) unregisters the misc devices before clearing `cctx->rpdev` in `fastrpc_rpmsg_remove()`, so an `open()` racing a channel teardown can't dereference a NULL `rpdev`.
+- `3097` (`367972113065`) initialises the channel context and populates the compute-cb sessions before `misc_register()` makes the device node visible, fixing a refcount-on-zero warning and a use-after-free in `fastrpc_rpmsg_callback()`.
+- `3098` (`e8ac43ce9e5e`) removes an unreachable drain of `fl->pending` from `fastrpc_user_free()`.
+- `3099` (`5cb8f2410bee`) drops the reference held for the DSP's response when the channel goes away, so contexts in flight at a subsystem restart, with their DMA maps, are freed.
+- `3100` (`28b1f55cba43`) keeps a signal-interrupted invoke's context on a new `fl->interrupted` list and resumes it on retry, instead of leaking it on `fl->pending` and sending the DSP a duplicate call, which could hang a DSP thread waiting for a reverse-RPC response.
+- `3101` (`f116b7202308`) stops taking an extra reference for DMA handle arguments that share a buffer argument's dma-buf, which left a duplicate mapping and an unbalanced reference count.
+- `3102` (`d2aa638ce218`) makes `3100`'s once-only `put_work` scheduling lock-free (`atomic_xchg()`), because it runs from the GLINK receive interrupt and could spin forever on an `fl->lock` its own CPU held.
+
+Tested as an out-of-tree `fastrpc.ko` built from the same `fastrpc.c` (byte for byte what these patches make of 7.3.8's) against `7.3.6-47-omarchy` on a Microsoft Surface Pro 11 with the LCD (X1P-64-100): in 3 of 3 runs of SIGKILL during llama.cpp generation on the NPU, all pinned memory came back, and generation speed was unchanged. The patched 7.3.8 package itself has not been built or booted. Drop all seven once the base kernel carries them: 7.4, or a 7.3.y stable release that picks them up (7.3.9, released on 2026-12-14, has none).
+
+### Qualcomm PCIe interrupts after resume (`3112`)
+
+The [Surface Laptop 7 report](https://github.com/omacom/omarchy-pkgs/issues/6149)
+traces an idle interrupt storm on the NVMe and Wi-Fi root ports to the loss of
+`PARF_INT_ALL_MASK` when the controller powers down. Restore the mask at the
+end of host initialization, before link training. This covers both resume and
+root port reset. Drop the patch once the driver restores the mask on resume.
+
+### Qualcomm SoundWire, LPASS macro, and LPI pinctrl system sleep PM (`3113`–`3115`)
+
+On Qualcomm Glymur laptops with the WCD9378 SDCA headset codec (such as the ASUS
+Zenbook A14 UX3407NA), `wcd9378_sdca_set_jack()` holds a runtime PM reference
+while armed for jack detection so interrupts keep working while awake. Because
+`soundwire-qcom`, `lpass-{rx,tx,va,wsa}-macro`, and `pinctrl-sm8650-lpass-lpi`
+only implement runtime PM and omit system sleep PM callbacks, the entire LPASS
+chain (`swr2`, `swr1`, RX/TX/VA macros, and `7760000.pinctrl`) stayed active
+across `s2idle`, holding Q6PRM `LPASS_CLK_ID_*_MCLK`, `LPASS_HW_MACRO`, and
+`LPASS_HW_DCODEC` votes and blocking CXSD, AOSD, and DDR collapse:
+
+- `3113`: wire `pm_runtime_force_suspend`/`pm_runtime_force_resume` into
+  `swrm_dev_pm_ops`, and on `clock_stop_not_supported` resume clear the
+  `SCP_ADDRPAGE1/2` cache and reset/re-initialize the multi-master dependent
+  `peer_ctrl` (`swr1`) alongside the primary (`swr2`).
+- `3114`: wire `SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)`
+  into `lpass-{rx,tx,va,wsa}-macro`.
+- `3115`: wire `SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)`
+  into `pinctrl-sm8650-lpass-lpi` so `7760000.pinctrl` drops the final
+  `LPASS_HW_MACRO` and `LPASS_HW_DCODEC` votes during `s2idle`.
+
+Verified on ASUS Zenbook A14 UX3407NA (`7.3.8-23-omarchy` with all six modules
+rebuilt from the patched `7.3.8` sources): all LPASS clocks drop to `0` during
+`s2idle`, `qcom_stats` reaches 99.0% APSS / 98.8% CXSD / 98.8% AOSD / 98.8% DDR
+collapse, and WCD9378, speakers, internal microphones, Wi-Fi, and Bluetooth all
+resume cleanly without unbinding the codec. Drop once upstream adds system sleep
+PM to these three drivers.
+
+### Galaxy Book4 Edge 16 USB-C source attach (`3118`)
+
+`3118` lets `samsung-emuec` take VBUS as an attached source on the Samsung Galaxy Book4 Edge 16 only. There bit 4 of `BC_STATUS`, which the driver waited for, stays clear with a USB stick in the port, so the port stayed in device mode and the stick was never detected. The Galaxy Book4 Edge 14 and 15 use the same driver and keep its check, since nobody has tried this on them.
+
+### Galaxy Book4 Edge 16 camera link timing (`3119`)
+
+`3119` takes 6 off the CSIPHY settle count camss calculates, on the Samsung Galaxy Book4 Edge 16 only. With the calculated 18 its front camera (OV02C10, two lanes at 800 Mbps) delivers one frame or none, with thousands of CRC errors, while the nine values tried from 0 to 17 receive cleanly. The patch gives 12, and ten starts out of ten then deliver every frame. A Yoga Slim 7x with the same sensor and link works with the calculated count, so other laptops keep it.
+
+### ASUS Zenbook A14 UX3407NA speaker digital ceiling (`3120`) and 3S amplifier profile (`3121`)
+
+`3120` adds `asus,zenbook-a14-ux3407na` to the `0 dB` (`84`) `WSA_RX* Digital Volume` ceiling in `sound/soc/qcom/x1e80100.c`, matching the Zenbook A16 (`2439`) and Zenbook 14 UX3480QA (`2973`), while keeping `PA Volume` at the upstream `6` cap. `3121` enables the `wsa884x` `3S`/4-ohm profile (`3117`, `min_gain = G_7P5_DB`) on `asus,zenbook-a14-ux3407na`, whose two WSA8845 amplifiers report `VPHX_SYS_EN_STATUS = 0x3` (3S). Verified bare-metal on `7.3.8-29-omarchy`: both amplifiers detect 3S cleanly with zero PA faults or SoundWire errors. Paired with `SectionDevice."Speaker".EnableSequence` in `alsa-ucm-conf` and `api.alsa.soft-mixer = true` in `asus-zenbook-a14-ux3407na-support`.
+
+### SPSS `sTPM` doorbell pacing and suspend after a timeout (`3122`-`3123`)
+
+Two fixes to `tpm_qcom_spss` (on top of `3049`-`3051`) for the start-up stall `SPSS command 0x7003 timed out: request=0x0 status=0x1 start=0x1` ([omarchy#23354](https://github.com/omacom/omarchy/issues/23354)):
+
+- `3122`: after a command timeout the suspend callback still sent `CLOSE` and waited 120 s, aborting every suspend. It now waits 2 s on a transport that is already down, lets the suspend proceed with the session left open, and skips the reopen on resume. The first `CLOSE` that fails on a transport that worked until then still aborts that one suspend.
+- `3123`: keeps 20 ms between the end of one SPSS step and the next doorbell. SPSS sometimes never answers a doorbell that follows within a few milliseconds (seen in the TPM core's null-key context save/flush/load burst at chip registration) and then stays silent until the next boot. Costs about 60 ms per TPM command. The cause inside SPSS is not known.
+
+Measured on a Microsoft Surface Pro 11 LCD (`x1p64100-microsoft-denali`, X1P-64-100) on a Fedora 7.3.8 kernel carrying the same driver files, unattended warm reboots: unchanged driver 10 stalls in 100 boots; with `3123` 0 in 100 (0 in 400 more with an equivalent test module); `3122` let a suspend self-test complete in about 9 s on each of the 10 stalled boots. Not validated on this package or on other machines.
+
+### Dark band when the pointer moves between two screens (`3124`)
+
+With virtual planes the display driver (DPU) could hand a hardware plane to one screen while another screen was still drawing with it. Moving the pointer from an HDMI monitor to the laptop panel did that, and part of the monitor flashed dark. `3124` prefers planes that no other screen is still using, and waits for the other screen's next frame when there is none.
+
+Tested on a Samsung Galaxy Book4 Edge 16 (NP960XMB-KB1DE) with a 60 Hz 4K monitor on HDMI and the 120 Hz panel, on the 7.3.8-26 source with this patch: the band is gone. Other laptops are untested.
+
+### Snapdragon X sound streams over system sleep (`3135`–`3137`)
+
+`x1e80100.c` has no PM ops, and `qcom_snd_parse_of()` marks its links
+`ignore_suspend`, so nothing suspends a running stream. With music playing, a
+Yoga Slim 7 14Q8Y11 (`83QR`) spent 0 s of a 137 s sleep in CXSD, AOSD and DDR
+collapse. `3113` then reset the SoundWire bus on resume while the WSA8845
+amplifiers were enabled; they latched a fault and stayed silent until a reboot.
+
+- `3135`: `q6apm-dai` stops the stream on suspend and no longer claims
+  `SNDRV_PCM_INFO_RESUME`, so applications prepare it again.
+- `3136`: a `q6apm` helper that stops all running DSP graphs.
+- `3137`: `x1e80100` suspends its front ends, then takes every open stream down
+  in the order of a normal close: mute, DAPM, SoundWire ports, DSP graphs. The
+  back ends keep `ignore_suspend`, because the core would unmute the amplifiers
+  on resume before their SoundWire stream runs.
+
+This changes every laptop that uses `x1e80100.c`. On the `83QR`, with the three
+modules built out of tree for `7.3.8-26-omarchy`: seven sleeps, with music
+playing, just paused or during a recording, reached 153 s of collapse in 171 s,
+and sound came back each time. Sound also came back on a Samsung Galaxy Book4
+Edge 16 (X1E-84-100, WSA883x) and an ASUS Vivobook 14 X1407QA (X1-26-100,
+WSA8845).
+Not sent upstream yet.

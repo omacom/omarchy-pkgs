@@ -79,6 +79,14 @@ refuse "backslashes in channels are not unescaped" '::error::Unknown channel: st
 mkdir -p "$T/glob-cwd" && : > "$T/glob-cwd/stable"
 (cd "$T/glob-cwd" && refuse "a globbing channel name is refused without expansion" "::error::Unknown channel: st*" --channels "st*" gone)
 
+mkdir -p "$T/decoy-path"
+printf 'pkgname=decoy\npkgver=1\npkgrel=1\narch=(x86_64 aarch64)\n' > "$T/decoy-path/PKGBUILD"
+PATH="$T/decoy-path:$PATH" plan --channels "edge rc stable" icons-light >"$T/out" &&
+  fail "decoy PKGBUILD on PATH let a live split package be retired: $(cat "$T/out")"
+[[ ! -s $T/out ]] && grep -q "still published to every channel" "$T/err" &&
+  pass "unpublish-plan sources ./PKGBUILD rather than searching PATH" ||
+  fail "PATH decoy test failed: out=$(cat "$T/out") err=$(cat "$T/err")"
+
 recipe broken "x86_64 aarch64"
 sed -i '1i return 1' "$T/pkgbuilds/broken/PKGBUILD"
 plan --channels "stable" gone >/dev/null && fail "a plan was made although a PKGBUILD could not be read"

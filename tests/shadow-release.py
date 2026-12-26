@@ -313,7 +313,12 @@ class ShadowReleaseTests(unittest.TestCase):
                     return 200, {}, json.dumps({"total_count": len(matched), "artifacts": matched}).encode()
                 if p.endswith("/actions/artifacts"):
                     name = q.get("name", [""])[0]
-                    if scenario["mode"] == "reused_pr" and name in (f"index-bar-aarch64-{tree}.json", f"index-fwupd-efi-omarchy-signed-x86_64-{tree}.json"):
+                    if scenario["mode"] == "reused_pr" and name in (
+                        f"index-bar-aarch64-{tree}.json",
+                        f"index-fwupd-efi-omarchy-signed-x86_64-{tree}.json",
+                        f"index-linux-omarchy-eevdf-x86_64-{tree}.json",
+                        f"index-linux-omarchy-muqss-x86_64-{tree}.json",
+                    ):
                         return 200, {}, json.dumps({"artifacts": [{"id": 703, "name": name, "expired": False, "created_at": "2026-12-01T00:00:00Z", "workflow_run": {"id": 20}}]}).encode()
                     if scenario["mode"] == "earlier_publish" and name == f"index-bar-aarch64-{tree}.json":
                         return 200, {}, json.dumps({"artifacts": [
@@ -336,7 +341,7 @@ class ShadowReleaseTests(unittest.TestCase):
                     return 200, {}, json.dumps({"truncated": False, "tree": [{"path": ".github", "mode": "040000", "type": "tree", "sha": "clean"}, {"path": "pkgbuilds", "mode": "040000", "type": "tree", "sha": "p2"}]}).encode()
                 if p.endswith(f"/git/trees/{c2}%3Apkgbuilds"):
                     bar_sha = "f" * 40 if scenario["tamper_pkg_tree"] else tree
-                    return 200, {}, json.dumps({"truncated": False, "tree": [{"path": "bar", "mode": "040000", "type": "tree", "sha": bar_sha}, {"path": "fwupd-efi-omarchy-signed", "mode": "040000", "type": "tree", "sha": tree}]}).encode()
+                    return 200, {}, json.dumps({"truncated": False, "tree": [{"path": "bar", "mode": "040000", "type": "tree", "sha": bar_sha}, {"path": "fwupd-efi-omarchy-signed", "mode": "040000", "type": "tree", "sha": tree}, {"path": "linux-omarchy-eevdf", "mode": "040000", "type": "tree", "sha": tree}, {"path": "linux-omarchy-muqss", "mode": "040000", "type": "tree", "sha": tree}]}).encode()
                 if "/artifacts/70" in p and p.endswith("/zip"):
                     aid = p.split("/")[-2]
                     return 302, {"Location": f"{base}/blob/{aid}"}, b""
@@ -374,8 +379,9 @@ class ShadowReleaseTests(unittest.TestCase):
 
                 # EFI targets never fall back to unsigned build-pr.yml artifacts.
                 scenario["mode"] = "reused_pr"
-                with self.assertRaisesRegex(RuntimeError, rf"no valid build index artifact for fwupd-efi-omarchy-signed \(x86_64, tree {tree}\)"):
-                    MOD.find_index_artifact("omacom/omarchy-pkgs", "tok", 10, sha, "fwupd-efi-omarchy-signed", "x86_64", tree)
+                for efi_pkg in ("fwupd-efi-omarchy-signed", "linux-omarchy-eevdf", "linux-omarchy-muqss"):
+                    with self.assertRaisesRegex(RuntimeError, rf"no valid build index artifact for {efi_pkg} \(x86_64, tree {tree}\)"):
+                        MOD.find_index_artifact("omacom/omarchy-pkgs", "tok", 10, sha, efi_pkg, "x86_64", tree)
                 # Static PKGBUILD parser rejects indirect shell mutations and split overrides.
                 self.assertEqual(MOD.static_pkgbuild_version("pkgname=foo\npkgver=1.0\npkgrel=1\npackage() {\n  true\n}\n"), "1.0-1")
                 for bad in (
@@ -472,7 +478,10 @@ class ShadowReleaseTests(unittest.TestCase):
                     "GH_TOKEN": "tok", "GITHUB_OUTPUT": str(gh_out),
                     "ACTIONS_ID_TOKEN_REQUEST_URL": f"{base}/oidc", "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "rtok",
                 })
-                self.assertEqual(MOD.main(["sign", "--signer-url", f"{base}/signer/v1/release", "--request", str(prep_dir / "request.json"), "--database-artifact-id", "12", "--out", str(rel_dir)]), 0)
+                sign_out = io.StringIO()
+                with contextlib.redirect_stdout(sign_out):
+                    self.assertEqual(MOD.main(["sign", "--signer-url", f"{base}/signer/v1/release", "--request", str(prep_dir / "request.json"), "--database-artifact-id", "12", "--out", str(rel_dir)]), 0)
+                self.assertIn("::notice::shadow sign edge/x86_64 superseded", sign_out.getvalue())
                 self.assertIn("signed_x86_64=false", gh_out.read_text())
 
                 mode["sign"] = "200"
@@ -493,7 +502,10 @@ class ShadowReleaseTests(unittest.TestCase):
                 self.assertEqual(events["uploaded"], {sha256_bytes(pkg_live), sha256_bytes(pkg_art), sha256_bytes(sig_bytes), sha256_bytes(epoch_sig_bytes)})
 
                 mode["publish"] = "stale"
-                self.assertEqual(MOD.main(deliver_args), 0)
+                stale_out = io.StringIO()
+                with contextlib.redirect_stdout(stale_out):
+                    self.assertEqual(MOD.main(deliver_args), 0)
+                self.assertIn("::notice::shadow publish edge/x86_64 stale", stale_out.getvalue())
                 mode["publish"] = "conflict"
                 with self.assertRaisesRegex(RuntimeError, r'publish HTTP 409: \{"error":"object conflict"\}'):
                     MOD.main(deliver_args)
@@ -512,16 +524,22 @@ class ShadowReleaseTests(unittest.TestCase):
             self.assertNotIn(name, jobs["result"]["needs"])
             self.assertNotIn(name, jobs["publish"]["needs"])
 
-        # Publish uploads EFI-repacked packages using trusted $/ action refs
+        # Publish uploads EFI-repacked and module-signed packages using trusted $/ action refs
         pub_steps = jobs["publish"]["steps"]
-        efi_uploads = [s for s in pub_steps if s.get("uses") == "$/.github/actions/upload-packages"]
-        self.assertEqual({(s["with"]["dir"], s["with"]["arch"]) for s in efi_uploads}, {
+        repack_uploads = [s for s in pub_steps if s.get("uses") == "$/.github/actions/upload-packages"]
+        self.assertEqual({(s["with"]["dir"], s["with"]["arch"]) for s in repack_uploads}, {
             ("linux-omarchy", "x86_64"),
+            ("linux-omarchy-eevdf", "x86_64"),
+            ("linux-omarchy-muqss", "x86_64"),
             ("linux-omarchy-efi-signed", "aarch64"),
             ("systemd-boot-omarchy-signed", "x86_64"),
             ("systemd-boot-omarchy-signed", "aarch64"),
             ("fwupd-efi-omarchy-signed", "x86_64"),
             ("fwupd-efi-omarchy-signed", "aarch64"),
+            ("linux-omarchy-modules", "x86_64"),
+            ("linux-omarchy-aarch64-modules", "aarch64"),
+            ("linux-omarchy-eevdf-modules", "x86_64"),
+            ("linux-omarchy-muqss-modules", "x86_64"),
         })
         self.assertFalse(any(str(s.get("uses", "")).startswith("./") for j in jobs.values() for s in j.get("steps", [])))
 
@@ -829,9 +847,11 @@ class ShadowReleaseTests(unittest.TestCase):
                     redir_calls += 1
                     raise urllib.error.URLError(TimeoutError("timed out"))
 
-                with mock.patch.object(MOD._NO_REDIRECT, "open", side_effect=timeout_open):
+                retry_err = io.StringIO()
+                with mock.patch.object(MOD._NO_REDIRECT, "open", side_effect=timeout_open), contextlib.redirect_stderr(retry_err):
                     with self.assertRaises(urllib.error.URLError):
                         MOD.find_index_artifact("omacom/omarchy-pkgs", "tok", 10, "a" * 40, "bar", "x86_64", "t1")
+                self.assertIn("retrying URLError:", retry_err.getvalue())
                 self.assertEqual(redir_calls, MOD.HTTP_MAX_ATTEMPTS)
                 self.assertEqual(sleep_mock.call_count, MOD.HTTP_MAX_ATTEMPTS - 1)
 
@@ -849,9 +869,11 @@ class ShadowReleaseTests(unittest.TestCase):
                 (rel_dir / "sources.json").write_text(json.dumps({"art-1-1-x86_64.pkg.tar.zst": 910}))
                 (rel_dir / "signatures.json").write_text("{}")
                 (rel_dir / "envelope.json").write_text("{}")
-                with mock.patch.object(MOD._NO_REDIRECT, "open", side_effect=timeout_open):
+                retry_err = io.StringIO()
+                with mock.patch.object(MOD._NO_REDIRECT, "open", side_effect=timeout_open), contextlib.redirect_stderr(retry_err):
                     with self.assertRaises(urllib.error.URLError):
                         MOD.main(["deliver", "--intake-url", f"{base}/intake", "--publish-url", f"{base}/publish", "--live-url", f"{base}/live", "--repo", "omacom/omarchy-pkgs", "--release-dir", str(rel_dir), "--db-dir", str(db_dir)])
+                self.assertIn("retrying URLError:", retry_err.getvalue())
                 self.assertEqual(redir_calls, MOD.HTTP_MAX_ATTEMPTS)
                 self.assertEqual(sleep_mock.call_count, MOD.HTTP_MAX_ATTEMPTS - 1)
 
@@ -1200,4 +1222,4 @@ class ShadowReleaseTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    unittest.main(buffer=True)

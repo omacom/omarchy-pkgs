@@ -423,8 +423,11 @@ pacman_in() {
   local root=$1
   shift
   mkdir -p "$root/var/lib/pacman" "$root/cache"
-  pacman --root "$root" --dbpath "$root/var/lib/pacman" --cachedir "$root/cache" \
-    --config "$scratch/pacman.conf" --logfile /dev/null --noconfirm --nodeps --noscriptlet "$@" >/dev/null
+  if ! pacman --root "$root" --dbpath "$root/var/lib/pacman" --cachedir "$root/cache" \
+    --config "$scratch/pacman.conf" --logfile /dev/null --noconfirm --nodeps --noscriptlet "$@" >/dev/null 2>"$scratch/pacman.err"; then
+    cat "$scratch/pacman.err" >&2
+    return 1
+  fi
 }
 
 stripped=$(make_pkg 1-1)

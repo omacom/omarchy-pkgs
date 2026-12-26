@@ -1,0 +1,122 @@
+#!/bin/bash
+set -euo pipefail
+
+if (( EUID != 0 )); then
+  echo "Run with sudo /usr/lib/little-arms/install-rex" >&2
+  exit 1
+fi
+
+repo=/etc/pacman.d/rex.conf
+
+rex_repo() {
+  cat <<REPO
+[rex]
+SigLevel = Required DatabaseRequired
+Server = https://pkgs.superlogical.com/rex/arch/$1/\$arch
+REPO
+}
+
+# Ask pacman to expand $arch and normalize signature policy and formatting.
+repo_settings() {
+  { printf '[options]\nArchitecture = %s\n' "$1"; cat; } |
+    pacman-conf --config /dev/stdin --repo rex
+}
+
+# Only match official channels, even when Omarchy dropped the Include line.
+rex_channel() {
+  local arch actual channel expected
+  arch=$(pacman-conf Architecture) || return 1
+  if grep -Fxq rex <<< "$repos"; then
+    actual=$(pacman-conf --repo rex) || return 1
+  elif [[ -e $repo || -L $repo ]]; then
+    # An inactive file must be safe to include again. Don't enable other
+    # sections, options, includes or mirrors along with Rex.
+    [[ -f $repo && ! -L $repo ]] || return 1
+    awk '
+      /^[[:space:]]*(#|$)/ { next }
+      !section && /^[[:space:]]*\[rex\][[:space:]]*(#|$)/ { section = 1; next }
+      section && /^[[:space:]]*(Server|SigLevel)[[:space:]]*=/ { next }
+      { exit 1 }
+    ' "$repo" || return 1
+    actual=$(repo_settings "$arch" < "$repo") || return 1
+  else
+    echo stable
+    return 0
+  fi
+
+  for channel in stable preview snapshot; do
+    expected=$(rex_repo "$channel" | repo_settings "$arch") || return 1
+    if [[ ${actual%/} == "$expected" ]]; then
+      echo "$channel"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# The package prompt needs the channel while pacman still owns db.lck.
+if [[ ${1:-} == "--print-channel" ]]; then
+  repos=$(pacman-conf --repo-list)
+  rex_channel
+  exit
+fi
+
+# A manual retry can overlap the job queued by pacman.
+exec 9<"$0"
+flock 9
+db=$(pacman-conf DBPath)
+while [[ -e ${db%/}/db.lck ]]; do
+  if (( SECONDS >= 300 )); then
+    echo "Pacman is still busy. Retry with sudo /usr/lib/little-arms/install-rex" >&2
+    exit 1
+  fi
+  sleep 1
+done
+[[ -x /usr/bin/omarchy-update-pacman-guard ]] || exit 0
+pacman -Qq little-arms >/dev/null 2>&1 || exit 0
+if command -v rex >/dev/null || pacman -Qq rex >/dev/null 2>&1; then
+  exit 0
+fi
+
+repos=$(pacman-conf --repo-list)
+if ! channel=$(rex_channel); then
+  echo "Cannot verify the Rex repository. Check /etc/pacman.conf and $repo for a custom server or signature policy." >&2
+  exit 1
+fi
+if (( $# )) && [[ $1 != "$channel" ]]; then
+  echo "The Rex channel changed after confirmation. Retry with sudo /usr/lib/little-arms/install-rex" >&2
+  exit 1
+fi
+
+# Follow Superlogical's Omarchy instructions locally. Only the signing key,
+# signed database and packages come from the vendor.
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+rex_repo "$channel" > "$work/rex.conf"
+echo "Installing Rex from Superlogical's $channel channel."
+
+curl -qfsSL --proto '=https' --tlsv1.2 --connect-timeout 10 --max-time 60 --retry 2 \
+  -o "$work/rex.asc" https://pkgs.superlogical.com/rex/keys/rex.asc
+if ! echo "5997346176b2d32286286e79e3a86923c598b3a7d5a2831a132e49a08ee03e84  $work/rex.asc" | sha256sum --check --status; then
+  echo "Superlogical's Rex signing key changed. Refusing to import it." >&2
+  exit 1
+fi
+pacman-key --init
+pacman-key --add "$work/rex.asc"
+pacman-key --lsign-key E28636AC71905C6DDE40C1EDFAA6B80F641307A7
+
+# Retain the system DBPath, keyring and download settings. Syncing every
+# repository without a full upgrade would leave Omarchy with newer indexes.
+pacman-conf | awk '/^\[/ { keep = ($0 == "[options]") } keep' > "$work/pacman.conf"
+grep -Fxq '[options]' "$work/pacman.conf"
+cat "$work/rex.conf" >> "$work/pacman.conf"
+pacman --config "$work/pacman.conf" -Syy
+pacman --config "$work/pacman.conf" -S --needed --noconfirm rex/rex
+
+# Leave active configurations (including an inline [rex]) untouched.
+if ! grep -Fxq rex <<< "$repos"; then
+  if [[ ! -e $repo ]]; then
+    install -m644 "$work/rex.conf" "$repo"
+  fi
+  printf '\nInclude = %s\n' "$repo" >> /etc/pacman.conf
+fi
