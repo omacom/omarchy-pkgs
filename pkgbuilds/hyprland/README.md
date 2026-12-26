@@ -10,6 +10,10 @@ Automatic upstream version bumps are held (`sync: false`) because `omarchy-hyprl
 
 `dpms-release-sampled-buffers.patch` fences and releases the client buffers that a snapshot (`FULL_FAKE`) or aborted render sampled right away, instead of parking them for the next presented frame. Since 0.57.0 nothing else releases them, and with every output DPMS-off on the DRM backend no frame comes, so clients don't get those buffers back until wake. Locking a laptop with its lid closed for a day kept about 6 GB of dmabufs in Hyprland (omacom/omarchy#10612). It isn't upstream yet; drop it once the selected release releases these buffers without a presented frame.
 
+## HDR mirror tonemapping
+
+`hdr-mirror-tonemap.patch` scales HDR surfaces by their reference white and tonemaps them into the unmodified SDR mirror copy (`m_mirrorTex`) used by screenshots and screenshare, instead of dividing linear nits by hardcoded 80 nits (which clipped tones above `#A9A9A9` to white and washed out dark UI). It also anchors SDR white in `saveBufferForMirror` when no unmodified mirror texture is active, and keeps ICC + mirror shaders compiling (upstream in hyprwm/Hyprland commits `6bf117e9ce`, `3773b9cfc5`, `b5abd60ccb`, `bd9d4c59bc`, and `705a5d89f3`, after 0.57.2; drop once the selected release carries them).
+
 ## Pointer focus through a press
 
 `held-pointer-without-keyboard-focus.patch` keeps a pressed surface's pointer focus until the button is released, whether or not anything holds keyboard focus. Upstream keeps it only while some surface has keyboard focus, so on an empty workspace a drag that starts on a layer surface ends the moment the pointer leaves it: Hyprland hit-tests every motion afresh and hands the pointer to whatever is underneath. Omarchy's bar needs its drags to leave its strip (a widget pulled off the bar is removed, and the bar is dragged to another edge), and without this it had to keep a transparent surface over its whole screen, about 155 MiB of VRAM per 4K screen. The requirement arrived as an incidental check in the 2024 wl-data-device rewrite; drop the patch once upstream holds an implicit grab without keyboard focus.

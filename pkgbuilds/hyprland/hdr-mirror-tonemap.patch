@@ -1,0 +1,186 @@
+Tonemap HDR surfaces into the unmodified SDR mirror copy
+
+When an HDR output keeps an unmodified SDR mirror copy (used by screenshots
+and screenshare when keep_unmodified_copy is enabled or SDR overrides are
+active), v0.57.2 still had an unimplemented TODO in cm_helpers.glsl that
+converted HDR linear nits directly through fromLinearNit with hardcoded
+SDR_MAX_LUMINANCE (80 nits) instead of scaling by the target reference white
+(e.g. 203 nits) and tonemapping. HDR PQ/HLG/scRGB surfaces (including
+Chromium/Brave over wp_color_manager_v1, HDR mpv, and HDR games) were
+overexposed by ~2.54x (+1.35 stops), clipping highlights above #A9A9A9 to
+pure white and washing out dark UI tones.
+
+Backport the upstream fix series without changing installed C++ headers or
+plugin ABI (keeping the unused srcRefLuminance parameter in tonemap instead
+of pulling 1421d4f5's 17-file signature cleanup):
+- 6bf117e9ce: map HDR reference white onto target reference white when
+  tonemapping, and keep Kawase blur intermediate ranges unscaled
+- 3773b9cfc5 + b5abd60ccb: scale and tonemap HDR content into the unmodified
+  SDR mirror copy (including when main-target tonemapping is disabled or
+  tonemap = off)
+- bd9d4c59bc: keep mirrorColor declared in ICC + mirror shader variants
+- 705a5d89f3: anchor SDR white in saveBufferForMirror for HDR outputs
+  without an unmodified copy so reference-white mapping does not darken SDR
+  white into gray
+
+Upstream: hyprwm/Hyprland commits 6bf117e9ce, 3773b9cfc5, b5abd60ccb,
+bd9d4c59bc, and 705a5d89f3, merged after v0.57.2. Drop once the packaged
+release carries these fixes.
+
+--- a/src/render/Renderer.cpp
++++ b/src/render/Renderer.cpp
+@@ -2193,13 +2193,25 @@ SCMSettings IHyprRenderer::getCMSettings(CRenderContext& ctx, const NColorManage
+         ((ctx.m_data.pMonitor->m_sdrSaturation > 0 && ctx.m_data.pMonitor->m_sdrSaturation != 1.0f) ||
+          (ctx.m_data.pMonitor->m_sdrBrightness > 0 && ctx.m_data.pMonitor->m_sdrBrightness != 1.0f));
+ 
+-    const bool needsTonemap = maxLuminance >= dstMaxLuminance * 1.01;
++    const float srcTFMin = imageDescription->value().getTFMinLuminance(needsSDRmod ? sdrMinLuminance : -1);
++    const float srcTFMax = imageDescription->value().getTFMaxLuminance(needsSDRmod ? sdrMaxLuminance : -1);
+ 
+-    auto       result = SCMSettings{
++    // in HDR, we need to map the sources reference white onto the target by scaling srcTFRange
++    const bool SRC_IS_HDR = srcTF == NColorManagement::CM_TRANSFER_FUNCTION_ST2084_PQ || srcTF == NColorManagement::CM_TRANSFER_FUNCTION_HLG ||
++        srcTF == NColorManagement::CM_TRANSFER_FUNCTION_EXT_LINEAR;
++    // extended sRGB keeps its 80-nit encoding range, but carries a declared reference white like other HDR TFs
++    const bool  SRC_HAS_DECLARED_REF = SRC_IS_HDR || srcTF == NColorManagement::CM_TRANSFER_FUNCTION_EXT_SRGB;
++    const float SRC_REF              = SRC_HAS_DECLARED_REF ? sc<float>(std::max(1U, imageDescription->value().luminances.reference)) : imageDescription->value().getTFRefLuminance();
++    const float REF_SCALE            = needsSDRmod ? 1.F : sc<float>(targetImageDescription->value().luminances.reference) / SRC_REF;
++    const float SRC_MAX              = SRC_IS_HDR ? maxLuminance : (srcTF == NColorManagement::CM_TRANSFER_FUNCTION_EXT_SRGB ? std::max(srcTFMax, maxLuminance) : srcTFMax);
++    const float scaledMaxLuminance   = SRC_MAX * REF_SCALE;
++
++    const bool  needsTonemap = scaledMaxLuminance >= dstMaxLuminance * 1.01;
++
++    auto        result = SCMSettings{
+         .sourceTF        = srcTF,
+         .targetTF        = targetImageDescription->value().transferFunction,
+-        .srcTFRange      = {.min = imageDescription->value().getTFMinLuminance(needsSDRmod ? sdrMinLuminance : -1),
+-                            .max = imageDescription->value().getTFMaxLuminance(needsSDRmod ? sdrMaxLuminance : -1)},
++        .srcTFRange      = {.min = srcTFMin * REF_SCALE, .max = srcTFMax * REF_SCALE},
+         .dstTFRange      = {.min = targetImageDescription->value().getTFMinLuminance(needsSDRmod ? sdrMinLuminance : -1),
+                             .max = targetImageDescription->value().getTFMaxLuminance(needsSDRmod ? sdrMaxLuminance : -1)},
+         .srcRefLuminance = imageDescription->value().luminances.reference,
+@@ -2208,8 +2220,7 @@ SCMSettings IHyprRenderer::getCMSettings(CRenderContext& ctx, const NColorManage
+ 
+         .needsTonemap            = tonemapMode != 0 && needsTonemap,
+         .tonemapMode             = tonemapMode,
+-        .maxLuminance            = needsTonemap && tonemapMode == 2 ? dstMaxLuminance :
+-                                                                      maxLuminance * targetImageDescription->value().luminances.reference / imageDescription->value().luminances.reference,
++        .maxLuminance            = needsTonemap && tonemapMode == 2 ? dstMaxLuminance : scaledMaxLuminance,
+         .dstMaxLuminance         = dstMaxLuminance,
+         .dstPrimaries2XYZ        = toXYZ.mat(),
+         .needsSDRmod             = needsMod,
+--- a/src/render/gl/blur/Kawase.cpp
++++ b/src/render/gl/blur/Kawase.cpp
+@@ -15,8 +15,12 @@ static SCMSettings blurIntermediateCMSettings(CRenderContext& ctx, bool toInterm
+     const auto WORKBUFFER   = g_pHyprRenderer->workBufferImageDescription(ctx);
+     const auto INTERMEDIATE = getDefaultImageDescription();
+ 
++    const auto SOURCE = toIntermediate ? WORKBUFFER : INTERMEDIATE;
++
+     auto       settings = toIntermediate ? g_pHyprRenderer->getCMSettings(ctx, WORKBUFFER, INTERMEDIATE) : g_pHyprRenderer->getCMSettings(ctx, INTERMEDIATE, WORKBUFFER);
+-    auto&      range    = toIntermediate ? settings.dstTFRange : settings.srcTFRange;
++
++    settings.srcTFRange = {.min = SOURCE->value().getTFMinLuminance(), .max = SOURCE->value().getTFMaxLuminance()};
++    auto& range         = toIntermediate ? settings.dstTFRange : settings.srcTFRange;
+     range.max           = std::max(range.max, sc<float>(WORKBUFFER->value().luminances.max));
+     return settings;
+ }
+--- a/src/render/OpenGL.cpp
++++ b/src/render/OpenGL.cpp
+@@ -1531,12 +1531,19 @@ WP<CShader> CHyprOpenGLImpl::renderToFBInternal(CRenderContext& ctx, SP<ITexture
+ 
+         shaderFeatures |= SH_FEAT_CM;
+ 
++        // the unmodified SDR copy of HDR content always needs an HDR -> SDR tonemap, even if the main target doesn't
++        const bool SRC_IS_HDR = settings.sourceTF == CM_TRANSFER_FUNCTION_ST2084_PQ || settings.sourceTF == CM_TRANSFER_FUNCTION_HLG ||
++            settings.sourceTF == CM_TRANSFER_FUNCTION_EXT_LINEAR || settings.sourceTF == CM_TRANSFER_FUNCTION_EXT_SRGB;
++        const bool MIRROR_ONLY_TONEMAP = !TARGET_IMAGE_DESCRIPTION->value().icc.present && !settings.needsTonemap && SRC_IS_HDR && (globalFeatures(ctx) & SH_FEAT_MIRROR);
++        // tonemap = off only applies to the main target, the mirror falls back to the default tonemapper
++        const int  MIRROR_TONEMAP_MODE = settings.tonemapMode == 0 ? 1 : settings.tonemapMode;
++
+         if (TARGET_IMAGE_DESCRIPTION->value().icc.present)
+             shaderFeatures |= SH_FEAT_ICC;
+         else {
+-            if (settings.needsTonemap) {
++            if (settings.needsTonemap || MIRROR_ONLY_TONEMAP) {
+                 shaderFeatures |= SH_FEAT_TONEMAP;
+-                if (settings.tonemapMode == 3)
++                if ((MIRROR_ONLY_TONEMAP ? MIRROR_TONEMAP_MODE : settings.tonemapMode) == 3)
+                     shaderFeatures |= SH_FEAT_ALT_TONEMAP;
+             }
+ 
+@@ -1549,6 +1556,10 @@ WP<CShader> CHyprOpenGLImpl::renderToFBInternal(CRenderContext& ctx, SP<ITexture
+         shader = useShader(shader);
+ 
+         passCMUniforms(shader, SOURCE_IMAGE_DESCRIPTION, TARGET_IMAGE_DESCRIPTION, true, ctx.m_data.pMonitor->m_sdrMinLuminance, ctx.m_data.pMonitor->m_sdrMaxLuminance, settings);
++
++        // negative mode tells the shader to skip the main tonemap and only tonemap the mirror
++        if (MIRROR_ONLY_TONEMAP)
++            shader->setUniformInt(SHADER_TONEMAP_MODE, -MIRROR_TONEMAP_MODE);
+     } else {
+         if (!shader)
+             shader = getShaderVariant(SH_FRAG_SURFACE, shaderFeatures | globalFeatures(ctx));
+@@ -2400,8 +2411,17 @@ bool CHyprOpenGLImpl::saveBufferForMirror(CRenderContext& ctx, const CBox& box)
+         LOG(Log::ERR, "Invalid source texture for mirror");
+         return false;
+     }
+-    auto fb    = ctx.m_data.pMonitor->resources()->mirrorFB();
+-    auto guard = g_pHyprRenderer->bindTempFB(ctx, fb);
++    auto              fb    = ctx.m_data.pMonitor->resources()->mirrorFB();
++    auto              guard = g_pHyprRenderer->bindTempFB(ctx, fb);
++
++    const auto        DESCRIPTION = TEX->m_imageDescription;
++    const CScopeGuard restoreDescription([&] { TEX->m_imageDescription = DESCRIPTION; });
++
++    // SDR white isn't at the reference luminance in HDR work buffers. Map it to the copy's white and let anything brighter clip.
++    if (!ctx.m_data.pMonitor->resources()->m_mirrorTex && ctx.m_data.pMonitor->m_imageDescription->value().transferFunction == CM_TRANSFER_FUNCTION_ST2084_PQ) {
++        const auto SDR_WHITE    = sc<uint32_t>(std::max(1, ctx.m_data.pMonitor->m_sdrMaxLuminance));
++        TEX->m_imageDescription = DESCRIPTION->with({.min = DESCRIPTION->value().luminances.min, .max = SDR_WHITE, .reference = SDR_WHITE});
++    }
+ 
+     LOG(Log::TRACE, "CM: saveBufferForMirror {} -> {}", TEX->m_imageDescription->value(), ctx.m_data.currentFB->imageDescription()->value());
+ 
+--- a/src/render/shaders/glsl/cm_helpers.glsl
++++ b/src/render/shaders/glsl/cm_helpers.glsl
+@@ -239,20 +239,37 @@ vec4
+     pixColor.rgb = applyIcc3DLut(pixColor.rgb, iccLut3D, iccLutSize);
+     pixColor.a   = finalAlpha;
+     pixColor.rgb *= pixColor.a;
++#if USE_MIRROR
++    vec4 mirrorColor = pixColor;
++#endif
+ #else
+     pixColor.rgb = convertMatrix * pixColor.rgb;
+     if (srcTF != CM_TRANSFER_FUNCTION_LINEAR)
+         pixColor = toNit(pixColor, srcTFRange);
+     pixColor.a   = finalAlpha;
+     pixColor.rgb *= pixColor.a;
++#if USE_MIRROR
++    vec4 mirrorColor = pixColor;
++#endif
+ #if USE_TONEMAP
+-    pixColor = tonemap(pixColor, dstxyz, maxLuminance, dstMaxLuminance, dstRefLuminance, srcRefLuminance, tonemapMode);
++    // negative tonemapMode means that only the mirror needs to be tonemapped
++    if (tonemapMode > 0)
++        pixColor = tonemap(pixColor, dstxyz, maxLuminance, dstMaxLuminance, dstRefLuminance, srcRefLuminance, tonemapMode);
+ #endif
+ 
+ #if USE_MIRROR
+-    // TODO HDR -> SDR tonemap
+-    vec4 mirrorColor = fromLinearNit(pixColor, CM_TRANSFER_FUNCTION_SRGB,
+-                                     srcTF == CM_TRANSFER_FUNCTION_GAMMA22 || srcTF == CM_TRANSFER_FUNCTION_SRGB ? srcTFRange : vec2(SDR_MIN_LUMINANCE, SDR_MAX_LUMINANCE));
++    if (srcTF != CM_TRANSFER_FUNCTION_ST2084_PQ && srcTF != CM_TRANSFER_FUNCTION_HLG && srcTF != CM_TRANSFER_FUNCTION_EXT_LINEAR && srcTF != CM_TRANSFER_FUNCTION_EXT_SRGB)
++        mirrorColor = fromLinearNit(mirrorColor, CM_TRANSFER_FUNCTION_SRGB, srcTFRange);
++    else {
++#if USE_TONEMAP
++        // HDR -> SDR: map the targets reference white to our SDR white, and tonemap the rest (see getCMSettings)
++        mirrorColor.rgb *= SDR_MAX_LUMINANCE / dstRefLuminance;
++        mirrorColor = tonemap(mirrorColor, dstxyz, maxLuminance * SDR_MAX_LUMINANCE / dstRefLuminance, SDR_MAX_LUMINANCE, SDR_MAX_LUMINANCE, srcRefLuminance, abs(tonemapMode));
++#else
++        mirrorColor = pixColor;
++#endif
++        mirrorColor = fromLinearNit(mirrorColor, CM_TRANSFER_FUNCTION_SRGB, vec2(SDR_MIN_LUMINANCE, SDR_MAX_LUMINANCE));
++    }
+ #endif
+     pixColor = fromLinearNit(pixColor, dstTF, dstTFRange);
+ #if USE_SDR_MOD
