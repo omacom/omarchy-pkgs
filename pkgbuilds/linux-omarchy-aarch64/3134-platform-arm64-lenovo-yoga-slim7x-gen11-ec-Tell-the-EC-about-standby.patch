@@ -1,0 +1,248 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Stuart Foy <5239789+blackalice@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:55:48 +0000
+Subject: [PATCH] platform/arm64: lenovo-yoga-slim7x-gen11-ec: Tell the EC
+ about standby
+
+The EC is not told that the laptop sleeps, so the Fn lock LED stays on
+and the power LED stays solid.
+
+The DSDT of the Yoga Slim 7 14Q8Y11 (83QR) tells it in PEP0._DSM: bit 2
+of EC RAM 0x09 is set while the display is off, bit 6 of 0xa6 is set on
+modern standby entry and bit 7 on exit. Do the same on suspend and
+resume, but not for hibernation, and only on this model.
+
+The EC takes up one of the two bits by clearing the other. Wait for that,
+so that a suspend that is aborted at once cannot leave it in standby. If
+the other bit was not set, nothing confirms it: give the EC the whole time
+instead.
+
+End a standby left over from a reset when the driver probes. If its state
+cannot be read then, go on without: the keys and sensors do not need it,
+and the next resume ends it too.
+
+Assisted-by: LLM
+---
+ .../platform/arm64/lenovo-yoga-slim7x-gen11-ec.c   | 152 ++++++++++++++++++++-
+ 1 file changed, 149 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/platform/arm64/lenovo-yoga-slim7x-gen11-ec.c b/drivers/platform/arm64/lenovo-yoga-slim7x-gen11-ec.c
+index fb62e91..dd2b8dd 100644
+--- a/drivers/platform/arm64/lenovo-yoga-slim7x-gen11-ec.c
++++ b/drivers/platform/arm64/lenovo-yoga-slim7x-gen11-ec.c
+@@ -19,6 +19,7 @@
+ #include <linux/lockdep.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
++#include <linux/of.h>
+ #include <linux/pm.h>
+ #include <linux/sysfs.h>
+ #include <linux/types.h>
+@@ -51,6 +52,16 @@
+ #define SLIM7X11_EC_KBLT_MAX	2
+ #define SLIM7X11_EC_KBLT_MIC_MUTE	BIT(6)
+ 
++/* What the vendor ACPI code (PEP0 _DSM) sets around modern standby */
++#define SLIM7X11_EC_EN09		0x09
++#define SLIM7X11_EC_EN09_DISPLAY_OFF	BIT(2)
++#define SLIM7X11_EC_CSST		0xa6
++#define SLIM7X11_EC_CSST_ENTER		BIT(6)
++#define SLIM7X11_EC_CSST_EXIT		BIT(7)
++#define SLIM7X11_EC_STANDBY_TRIES	3
++#define SLIM7X11_EC_STANDBY_POLLS	20
++#define SLIM7X11_EC_STANDBY_POLL_MS	5
++
+ #define SLIM7X11_EC_TEMP_FIRST	0x12
+ #define SLIM7X11_EC_NUM_TEMP	6
+ #define SLIM7X11_EC_TEMP_MAX	120
+@@ -64,6 +75,7 @@ struct slim7x11_ec {
+ 	struct led_classdev mic_led;
+ 	u8 kblt_level;
+ 	bool kblt_restore;
++	bool has_standby;
+ 	struct input_dev *keys;
+ };
+ 
+@@ -434,6 +446,105 @@ static struct attribute *slim7x11_ec_attrs[] = {
+ };
+ ATTRIBUTE_GROUPS(slim7x11_ec);
+ 
++static int slim7x11_ec_ram_update(struct slim7x11_ec *ec, u8 addr, u8 clear, u8 set)
++{
++	int ret;
++	u8 raw;
++
++	ret = slim7x11_ec_ram_read(ec, addr, &raw);
++	if (ret)
++		return ret;
++
++	return slim7x11_ec_ram_write(ec, addr, (raw & ~clear) | set);
++}
++
++/*
++ * The EC takes the entry or exit bit up by clearing the other one. Wait for
++ * that, so that a suspend that ends at once cannot overtake its entry: the EC
++ * runs the fan and must not stay in standby.
++ *
++ * If the other bit is not set to begin with, its being clear confirms nothing.
++ * Then give the EC the whole time.
++ */
++static int slim7x11_ec_csst(struct slim7x11_ec *ec, u8 set, u8 other)
++{
++	unsigned int try, poll;
++	bool confirms;
++	int ret = 0;
++	u8 raw;
++
++	for (try = 0; try < SLIM7X11_EC_STANDBY_TRIES; try++) {
++		ret = slim7x11_ec_ram_read(ec, SLIM7X11_EC_CSST, &raw);
++		if (ret)
++			continue;
++
++		confirms = raw & other;
++		dev_dbg(&ec->client->dev, "standby %#04x: try %u, before: %#04x\n",
++			set, try, raw);
++		ret = slim7x11_ec_ram_write(ec, SLIM7X11_EC_CSST, raw | set);
++
++		for (poll = 0; !ret && poll < SLIM7X11_EC_STANDBY_POLLS; poll++) {
++			ret = slim7x11_ec_ram_read(ec, SLIM7X11_EC_CSST, &raw);
++			if (ret)
++				break;
++
++			dev_dbg(&ec->client->dev, "standby %#04x: try %u, poll %u: %#04x\n",
++				set, try, poll, raw);
++			if (confirms && !(raw & other))
++				return 0;
++
++			msleep(SLIM7X11_EC_STANDBY_POLL_MS);
++		}
++
++		if (!ret && !confirms)
++			return 0;
++	}
++
++	return ret ?: -ETIMEDOUT;
++}
++
++static void slim7x11_ec_standby(struct slim7x11_ec *ec, bool enter)
++{
++	int ret, err;
++
++	if (enter) {
++		ret = slim7x11_ec_ram_update(ec, SLIM7X11_EC_EN09, 0,
++					     SLIM7X11_EC_EN09_DISPLAY_OFF);
++		err = slim7x11_ec_csst(ec, SLIM7X11_EC_CSST_ENTER, SLIM7X11_EC_CSST_EXIT);
++	} else {
++		err = slim7x11_ec_csst(ec, SLIM7X11_EC_CSST_EXIT, SLIM7X11_EC_CSST_ENTER);
++		ret = slim7x11_ec_ram_update(ec, SLIM7X11_EC_EN09,
++					     SLIM7X11_EC_EN09_DISPLAY_OFF, 0);
++	}
++
++	if (ret || err)
++		dev_err(&ec->client->dev, "failed to %s standby: %d\n",
++			enter ? "enter" : "leave", err ?: ret);
++}
++
++/* After a reset during sleep the EC may still be in standby. */
++static void slim7x11_ec_standby_init(struct slim7x11_ec *ec)
++{
++	int ret;
++	u8 raw;
++
++	/* Only known for the Yoga Slim 7 14Q8Y11 (83QR). */
++	ec->has_standby = of_machine_is_compatible("lenovo,yoga-slim7x-gen11-kalambo");
++	if (!ec->has_standby)
++		return;
++
++	/* Not worth losing the keys and sensors for: the next resume ends it too */
++	ret = slim7x11_ec_ram_read(ec, SLIM7X11_EC_CSST, &raw);
++	if (ret) {
++		dev_warn(&ec->client->dev, "failed to read the standby state: %d\n", ret);
++		return;
++	}
++
++	dev_dbg(&ec->client->dev, "standby at probe: %#04x\n", raw);
++	if (raw & SLIM7X11_EC_CSST_ENTER)
++		slim7x11_ec_standby(ec, false);
++}
++
+ static int slim7x11_ec_probe(struct i2c_client *client)
+ {
+ 	struct device *dev = &client->dev;
+@@ -467,6 +578,8 @@ static int slim7x11_ec_probe(struct i2c_client *client)
+ 			if (raw > 0 && raw <= SLIM7X11_EC_TEMP_MAX)
+ 				ec->temp_present |= BIT(i);
+ 		}
++
++		slim7x11_ec_standby_init(ec);
+ 	}
+ 
+ 	if (!ec->temp_present)
+@@ -522,7 +635,7 @@ static int slim7x11_ec_probe(struct i2c_client *client)
+ 	return 0;
+ }
+ 
+-static int slim7x11_ec_suspend(struct device *dev)
++static int slim7x11_ec_quiesce(struct device *dev, bool standby)
+ {
+ 	struct slim7x11_ec *ec = dev_get_drvdata(dev);
+ 
+@@ -532,15 +645,20 @@ static int slim7x11_ec_suspend(struct device *dev)
+ 
+ 	guard(mutex)(&ec->lock);
+ 	ec->kblt_restore = !slim7x11_ec_kbd_led_level(ec, 0, &ec->kblt_level);
++	if (standby && ec->has_standby)
++		slim7x11_ec_standby(ec, true);
+ 
+ 	return 0;
+ }
+ 
+-static int slim7x11_ec_resume(struct device *dev)
++static int slim7x11_ec_unquiesce(struct device *dev, bool standby)
+ {
+ 	struct slim7x11_ec *ec = dev_get_drvdata(dev);
+ 
+ 	scoped_guard(mutex, &ec->lock) {
++		if (standby && ec->has_standby)
++			slim7x11_ec_standby(ec, false);
++
+ 		if (ec->kblt_restore) {
+ 			ec->kblt_restore = false;
+ 			slim7x11_ec_kbd_led_level(ec, ec->kblt_level, NULL);
+@@ -553,7 +671,35 @@ static int slim7x11_ec_resume(struct device *dev)
+ 	return 0;
+ }
+ 
+-static DEFINE_SIMPLE_DEV_PM_OPS(slim7x11_ec_pm_ops, slim7x11_ec_suspend, slim7x11_ec_resume);
++static int slim7x11_ec_suspend(struct device *dev)
++{
++	return slim7x11_ec_quiesce(dev, true);
++}
++
++static int slim7x11_ec_resume(struct device *dev)
++{
++	return slim7x11_ec_unquiesce(dev, true);
++}
++
++/* Hibernation powers the machine off: that is not standby. */
++static int slim7x11_ec_freeze(struct device *dev)
++{
++	return slim7x11_ec_quiesce(dev, false);
++}
++
++static int slim7x11_ec_thaw(struct device *dev)
++{
++	return slim7x11_ec_unquiesce(dev, false);
++}
++
++static const struct dev_pm_ops slim7x11_ec_pm_ops = {
++	.suspend = pm_sleep_ptr(slim7x11_ec_suspend),
++	.resume = pm_sleep_ptr(slim7x11_ec_resume),
++	.freeze = pm_sleep_ptr(slim7x11_ec_freeze),
++	.thaw = pm_sleep_ptr(slim7x11_ec_thaw),
++	.poweroff = pm_sleep_ptr(slim7x11_ec_freeze),
++	.restore = pm_sleep_ptr(slim7x11_ec_thaw),
++};
+ 
+ static const struct of_device_id slim7x11_ec_of_match[] = {
+ 	{ .compatible = "lenovo,yoga-slim7x-gen11-ec" },
