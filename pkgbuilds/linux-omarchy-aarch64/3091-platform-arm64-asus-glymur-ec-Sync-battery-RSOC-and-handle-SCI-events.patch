@@ -1,0 +1,553 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josh O'Rourke <28533+jpo@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 10:06:16 -0600
+Subject: [PATCH] platform: arm64: asus-glymur-ec: Sync battery RSOC and
+ classify SCI events
+
+On the ASUS Zenbook 14 UX3480QA (EC firmware 3.0.4, BIOS UX3480QA.304),
+the DSDT I2C6.EAPQ() handler answers SCI event 0xe5 by reading battery
+RSOC from PMIC GLINK and writing the percentage (0..100) to EC RAM
+0x064e via WECM (0x54). Currently asus-glymur-ec drops 0xe5 as a no-op,
+and live hardware inspection confirms 0x064e remains stuck at 0x00 under
+Linux even across AC plug/unplug and charging cycles.
+
+Add battery RSOC synchronization and DSDT SCI event classification:
+
+- Gate RSOC writes on both the EC variant (rsoc_ram_addr = 0x064e) and
+  of_machine_is_compatible("asus,zenbook-14-ux3480qa") at probe time, so
+  Glymur boards and Vivobook S5x08 models that share the UX3480QA EC
+  compatible receive no RSOC writes.
+- Serialize all RSOC reads and writes through a single work item
+  (rsoc_work) so IRQ events and power_supply notifications cannot
+  interleave stale writes or block the threaded IRQ on GLINK RPCs.
+- Read the system battery capacity via power_supply_for_each_psy()
+  outside ec->lock, filtering out POWER_SUPPLY_SCOPE_DEVICE peripherals
+  and absent batteries, and write 0x064e on probe, PSY_EVENT_PROP_CHANGED
+  capacity updates (skipping unchanged values), SCI 0xe5, EC reset
+  recovery 0x3d, and successful resume.
+- Quiesce the EC IRQ, power_supply notifier, and RSOC work item cleanly
+  across remove, suspend, and shutdown.
+- Drain up to 16 queued SCI events per IRQ in asus_ec_irq() (matching
+  asus_ec_drain_events(), with a rate-limited warning if the limit is
+  reached), and classify the remaining DSDT I2C6.EAPQ() events: 0x18
+  (no-op), 0x1a (hot trip), 0x1f (power-limit flag in 0x0609 BIT(1)),
+  0x30-0x34 (fan status/speed/LUT), and 0x36-0x3c (EC thermistors 1-7).
+
+Tested live on ASUS Zenbook 14 UX3480QA (BIOS UX3480QA.304, EC 3.0.4,
+7.3.8-8-omarchy) with the patched module built out-of-tree (W=1 clean):
+- Poisoning 0x064e to 0x00 while unloaded and loading the patched module
+  synced 0x064e to match qcom-battmgr-bat/capacity on probe.
+- Charging across a +1% step automatically updated 0x064e via the
+  power_supply notifier with zero redundant writes.
+- hwmon fan1_input, platform_profile (asus-ec), and module unload/reload
+  all worked cleanly with zero kernel errors.
+
+Signed-off-by: Josh O'Rourke <28533+jpo@users.noreply.github.com>
+---
+ drivers/platform/arm64/asus-glymur-ec.c | 308 ++++++++++++++++++++++--
+ 1 file changed, 282 insertions(+), 26 deletions(-)
+
+diff --git a/drivers/platform/arm64/asus-glymur-ec.c b/drivers/platform/arm64/asus-glymur-ec.c
+index 71fffe5..cb0f38e 100644
+--- a/drivers/platform/arm64/asus-glymur-ec.c
++++ b/drivers/platform/arm64/asus-glymur-ec.c
+@@ -10,6 +10,7 @@
+  *  [0x76] is the Hamoa EC-derived interface
+  */
+ 
++#include <linux/bits.h>
+ #include <linux/cleanup.h>
+ #include <linux/delay.h>
+ #include <linux/device.h>
+@@ -23,18 +24,22 @@
+ #include <linux/minmax.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
++#include <linux/notifier.h>
+ #include <linux/of.h>
+ #include <linux/platform_profile.h>
+ #include <linux/pm.h>
++#include <linux/power_supply.h>
+ #include <linux/thermal.h>
+ #include <linux/types.h>
+ #include <linux/unaligned.h>
+ #include <linux/units.h>
++#include <linux/workqueue.h>
+ 
+ /* Qualcomm-derived registers (main device @ 0x76) */
+ #define ASUS_QCOM_EC_EVENT_CMD		0x05
+  #define ASUS_QCOM_EC_EVENT_NONE	0x00
+  #define ASUS_QCOM_EC_EVENT_INVALID	0xff
++ #define ASUS_QCOM_EC_MAX_EVENTS	16
+ 
+ #define ASUS_QCOM_EC_SUBCMD_FULL_VER	0x0f
+ #define ASUS_QCOM_EC_FULL_VER_LEN	7
+@@ -57,10 +62,12 @@
+ 
+ #define ASUS_QCOM_EC_RAM_FAN_CPU	0x0602
+ #define ASUS_QCOM_EC_RAM_AC_STATUS	0x0609
++ #define ASUS_QCOM_EC_POWER_LIMIT	BIT(1)
+ #define ASUS_QCOM_EC_RAM_SLEEP_STATE	0x061d
+  #define ASUS_QCOM_EC_SLEEP_EXIT	0x00
+  #define ASUS_QCOM_EC_SLEEP_ENTER	0x01
+ #define ASUS_QCOM_EC_RAM_FAN_GPU	0x0624
++#define ASUS_QCOM_EC_RAM_RSOC		0x064e
+ 
+ #define ASUS_QCOM_EC_MODERN_STANDBY_CMD		0x23
+ #define ASUS_QCOM_EC_MODERN_STANDBY_ENTER	0x07
+@@ -94,10 +101,25 @@
+  #define ASUS_EC_TEMP_MAX		0x7f
+ 
+ enum asus_ec_event {
++	ASUS_EC_EVT_NOOP = 0x18,
++	ASUS_EC_EVT_HOT_TRIP = 0x1a,
+ 	ASUS_EC_EVT_CHARGE_STATE = 0x1c,
+ 	ASUS_EC_EVT_AC_STATE = 0x1d,
+ 	ASUS_EC_EVT_CRIT_TRIP = 0x1e,
++	ASUS_EC_EVT_POWER_LIMIT = 0x1f,
++	ASUS_EC_EVT_FAN1_STATUS = 0x30,
++	ASUS_EC_EVT_FAN2_STATUS = 0x31,
++	ASUS_EC_EVT_FAN1_SPEED = 0x32,
++	ASUS_EC_EVT_FAN2_SPEED = 0x33,
++	ASUS_EC_EVT_LUT_DONE = 0x34,
+ 	ASUS_EC_EVT_PROFILE_DONE = 0x35,
++	ASUS_EC_EVT_THERM1 = 0x36,
++	ASUS_EC_EVT_THERM2 = 0x37,
++	ASUS_EC_EVT_THERM3 = 0x38,
++	ASUS_EC_EVT_THERM4 = 0x39,
++	ASUS_EC_EVT_THERM5 = 0x3a,
++	ASUS_EC_EVT_THERM6 = 0x3b,
++	ASUS_EC_EVT_THERM7 = 0x3c,
+ 	ASUS_EC_EVT_RESET = 0x3d,
+ 	ASUS_EC_EVT_THERMISTOR = 0x4f,
+ 	ASUS_EC_EVT_HOTKEY = 0xda,
+@@ -111,6 +133,7 @@ struct asus_ec_variant {
+ 	u8 ms_enter;
+ 	u8 ms_exit;
+ 	u16 sleep_ram_addr;
++	u16 rsoc_ram_addr;
+ 	u8 num_fans;
+ 	bool has_c6_temps;
+ 	bool has_secc_fan;
+@@ -125,10 +148,16 @@ struct asus_ec {
+ 	struct device *hwmon_dev;
+ 	struct thermal_cooling_device *cdev;
+ 	struct device *profile_dev;
++	struct notifier_block psy_nb;
++	struct work_struct rsoc_work;
+ 	enum platform_profile_option profile;
+ 	unsigned long fan_state;
++	u16 rsoc_ram_addr;
+ 	u8 fan_hw_duty;
++	u8 last_rsoc;
+ 	bool fan_hw_synced;
++	bool rsoc_synced;
++	bool psy_nb_registered;
+ 	bool suspended;
+ };
+ 
+@@ -465,36 +494,153 @@ static int asus_ec_get_fan_rpm(struct asus_ec *ec, u16 base, long *rpm)
+ 	return 0;
+ }
+ 
+-static irqreturn_t asus_ec_irq(int irq, void *data)
++#if IS_ENABLED(CONFIG_POWER_SUPPLY)
++struct asus_ec_rsoc_ctx {
++	u8 capacity;
++	bool found;
++};
++
++static int asus_ec_match_battery(struct power_supply *psy, void *data)
++{
++	struct asus_ec_rsoc_ctx *ctx = data;
++	union power_supply_propval val;
++	int ret;
++
++	if (!psy || !psy->desc || psy->desc->type != POWER_SUPPLY_TYPE_BATTERY)
++		return 0;
++
++	ret = power_supply_get_property(psy, POWER_SUPPLY_PROP_SCOPE, &val);
++	if (ret == 0 && val.intval == POWER_SUPPLY_SCOPE_DEVICE)
++		return 0;
++
++	ret = power_supply_get_property(psy, POWER_SUPPLY_PROP_PRESENT, &val);
++	if (ret == 0 && !val.intval)
++		return 0;
++
++	ret = power_supply_get_property(psy, POWER_SUPPLY_PROP_CAPACITY, &val);
++	if (ret < 0 || val.intval < 0 || val.intval > 100)
++		return 0;
++
++	ctx->capacity = val.intval;
++	ctx->found = true;
++
++	return 1;
++}
++
++static bool asus_ec_read_system_rsoc(u8 *rsoc)
++{
++	struct asus_ec_rsoc_ctx ctx = {};
++
++	power_supply_for_each_psy(&ctx, asus_ec_match_battery);
++	if (!ctx.found)
++		return false;
++
++	*rsoc = ctx.capacity;
++
++	return true;
++}
++#else
++static bool asus_ec_read_system_rsoc(u8 *rsoc)
++{
++	return false;
++}
++#endif
++
++static void asus_ec_rsoc_work(struct work_struct *work)
++{
++	struct asus_ec *ec = container_of(work, struct asus_ec, rsoc_work);
++	struct device *dev = &ec->client->dev;
++	u8 rsoc;
++	int ret;
++
++	if (!ec->rsoc_ram_addr)
++		return;
++
++	scoped_guard(mutex, &ec->lock) {
++		if (ec->suspended)
++			return;
++	}
++
++	if (!asus_ec_read_system_rsoc(&rsoc))
++		return;
++
++	scoped_guard(mutex, &ec->lock) {
++		if (ec->suspended)
++			return;
++		if (ec->rsoc_synced && ec->last_rsoc == rsoc)
++			return;
++
++		ret = asus_qcom_ec_write_ram_byte(ec, ec->rsoc_ram_addr, rsoc);
++		if (ret < 0) {
++			ec->rsoc_synced = false;
++			dev_warn_ratelimited(dev,
++					     "Failed to sync battery RSOC %u%%: %d\n",
++					     rsoc, ret);
++			return;
++		}
++
++		ec->last_rsoc = rsoc;
++		ec->rsoc_synced = true;
++		dev_dbg_ratelimited(dev, "Synced battery RSOC: %u%%\n", rsoc);
++	}
++}
++
++static int asus_ec_psy_notify(struct notifier_block *nb,
++			      unsigned long event, void *data)
++{
++	struct asus_ec *ec = container_of(nb, struct asus_ec, psy_nb);
++	struct power_supply *psy = data;
++
++	if (event != PSY_EVENT_PROP_CHANGED || !psy || !psy->desc ||
++	    psy->desc->type != POWER_SUPPLY_TYPE_BATTERY)
++		return NOTIFY_DONE;
++
++	schedule_work(&ec->rsoc_work);
++
++	return NOTIFY_DONE;
++}
++
++static void asus_ec_rsoc_cleanup_action(void *data)
+ {
+ 	struct asus_ec *ec = data;
+-	struct device *dev = &ec->client->dev;
+-	int code;
+ 
+-	scoped_guard(mutex, &ec->lock)
+-		code = i2c_smbus_read_byte_data(ec->client, ASUS_QCOM_EC_EVENT_CMD);
+-
+-	if (code < 0) {
+-		dev_err_ratelimited(dev, "Failed to read EC event: %d\n", code);
+-		return IRQ_HANDLED;
++	if (ec->psy_nb_registered) {
++		power_supply_unreg_notifier(&ec->psy_nb);
++		ec->psy_nb_registered = false;
+ 	}
+-	if (code == ASUS_QCOM_EC_EVENT_NONE ||
+-	    code == ASUS_QCOM_EC_EVENT_INVALID)
+-		return IRQ_HANDLED;
++	cancel_work_sync(&ec->rsoc_work);
++}
++
++static void asus_ec_handle_event(struct asus_ec *ec, int code)
++{
++	struct device *dev = &ec->client->dev;
+ 
+ 	switch (code) {
++	case ASUS_EC_EVT_NOOP:
++		break;
++
+ 	case ASUS_EC_EVT_HOTKEY:
+ 		/* Present in DSDT, don't know what triggers it */
+ 		dev_dbg_ratelimited(dev, "EC hotkey event\n");
+ 		break;
+ 
++	case ASUS_EC_EVT_FAN1_STATUS:
++	case ASUS_EC_EVT_FAN2_STATUS:
++	case ASUS_EC_EVT_FAN1_SPEED:
++	case ASUS_EC_EVT_FAN2_SPEED:
+ 	case ASUS_EC_EVT_FAN_STATUS:
+-		dev_dbg_ratelimited(dev, "Fan status changed\n");
++		dev_dbg_ratelimited(dev, "Fan event %#x\n", code);
++		break;
++
++	case ASUS_EC_EVT_LUT_DONE:
++		dev_dbg_ratelimited(dev, "EC fan LUT update acknowledged\n");
+ 		break;
+ 
+ 	/* Maybe the temperature of the EC itself? */
++	case ASUS_EC_EVT_HOT_TRIP:
+ 	case ASUS_EC_EVT_THERMAL_TRIP:
+ 	case ASUS_EC_EVT_CRIT_TRIP:
++	case ASUS_EC_EVT_THERM1 ... ASUS_EC_EVT_THERM7:
+ 	/* ASUS_EC_TEMP_SOC climbing above 91 *C or falling below 92 *C */
+ 	case ASUS_EC_EVT_THERMISTOR:
+ 		dev_dbg_ratelimited(dev, "Thermal event %#x\n", code);
+@@ -509,16 +655,49 @@ static irqreturn_t asus_ec_irq(int irq, void *data)
+ 			ret = asus_qcom_ec_read_ram(ec, ASUS_QCOM_EC_RAM_AC_STATUS, 1, &ac);
+ 		if (ret < 0) {
+ 			dev_warn_ratelimited(dev,
+-						"Failed to read AC status: %d\n",
+-						ret);
++					     "Failed to read AC status: %d\n",
++					     ret);
+ 		} else {
+ 			dev_dbg_ratelimited(dev, "AC event: 0x%x\n", ac);
+ 		}
+ 		break;
+ 	}
++
++	case ASUS_EC_EVT_POWER_LIMIT: {
++		u16 status = 0;
++		int ret;
++
++		scoped_guard(mutex, &ec->lock)
++			ret = asus_qcom_ec_read_ram(ec, ASUS_QCOM_EC_RAM_AC_STATUS,
++						    1, &status);
++		if (ret < 0) {
++			dev_warn_ratelimited(dev,
++					     "Failed to read power limit status: %d\n",
++					     ret);
++		} else {
++			dev_dbg_ratelimited(dev,
++					    "Power limit event: 0x%x (%s)\n",
++					    status,
++					    (status & ASUS_QCOM_EC_POWER_LIMIT) ?
++					    "active" : "cleared");
++		}
++		break;
++	}
++
+ 	case ASUS_EC_EVT_CHARGE_STATE:
++		dev_dbg_ratelimited(dev, "Battery state event %#x\n", code);
++		break;
++
+ 	case ASUS_EC_EVT_CHARGE_COMMIT:
++		dev_dbg_ratelimited(dev, "Charge commit event\n");
++		break;
++
+ 	case ASUS_EC_EVT_RSOC_SYNC:
++		if (ec->rsoc_ram_addr) {
++			scoped_guard(mutex, &ec->lock)
++				ec->rsoc_synced = false;
++			schedule_work(&ec->rsoc_work);
++		}
+ 		break;
+ 
+ 	case ASUS_EC_EVT_PROFILE_DONE:
+@@ -529,15 +708,47 @@ static irqreturn_t asus_ec_irq(int irq, void *data)
+ 		dev_dbg_ratelimited(dev, "EC recovered from reset\n");
+ 		scoped_guard(mutex, &ec->lock) {
+ 			ec->fan_hw_synced = false;
++			ec->rsoc_synced = false;
+ 			if (!ec->suspended)
+ 				asus_ec_reapply_fan_locked(ec);
+ 		}
++		if (ec->rsoc_ram_addr)
++			schedule_work(&ec->rsoc_work);
+ 		break;
+ 
+ 	default:
+ 		dev_info_ratelimited(dev, "unknown EC event: %#x\n", code);
+ 		break;
+ 	}
++}
++
++static irqreturn_t asus_ec_irq(int irq, void *data)
++{
++	struct asus_ec *ec = data;
++	struct device *dev = &ec->client->dev;
++	int code, i;
++
++	for (i = 0; i < ASUS_QCOM_EC_MAX_EVENTS; i++) {
++		scoped_guard(mutex, &ec->lock)
++			code = i2c_smbus_read_byte_data(ec->client,
++							ASUS_QCOM_EC_EVENT_CMD);
++
++		if (code < 0) {
++			dev_err_ratelimited(dev, "Failed to read EC event: %d\n",
++					    code);
++			break;
++		}
++		if (code == ASUS_QCOM_EC_EVENT_NONE ||
++		    code == ASUS_QCOM_EC_EVENT_INVALID)
++			break;
++
++		asus_ec_handle_event(ec, code);
++	}
++
++	if (i == ASUS_QCOM_EC_MAX_EVENTS)
++		dev_warn_ratelimited(dev,
++				     "EC event drain reached %u-event limit\n",
++				     ASUS_QCOM_EC_MAX_EVENTS);
+ 
+ 	return IRQ_HANDLED;
+ }
+@@ -788,7 +999,7 @@ static void asus_ec_drain_events(struct asus_ec *ec)
+ 
+ 	guard(mutex)(&ec->lock);
+ 
+-	for (i = 0; i < 16; i++) {
++	for (i = 0; i < ASUS_QCOM_EC_MAX_EVENTS; i++) {
+ 		code = i2c_smbus_read_byte_data(ec->client,
+ 						ASUS_QCOM_EC_EVENT_CMD);
+ 		if (code <= 0 || code == ASUS_QCOM_EC_EVENT_INVALID)
+@@ -817,6 +1028,8 @@ static int asus_glymur_ec_probe(struct i2c_client *client)
+ 	if (ret)
+ 		return ret;
+ 
++	INIT_WORK(&ec->rsoc_work, asus_ec_rsoc_work);
++
+ 	ec->subdev_client = devm_i2c_new_dummy_device(dev, client->adapter,
+ 						      ASUS_EC_SUBDEV_ADDR);
+ 	if (IS_ERR(ec->subdev_client)) {
+@@ -834,6 +1047,23 @@ static int asus_glymur_ec_probe(struct i2c_client *client)
+ 
+ 	dev_dbg(dev, "ASUS Zenbook EC version %u.%u.%u\n", major, minor, patch);
+ 
++	if (IS_ENABLED(CONFIG_POWER_SUPPLY) && ec->variant->rsoc_ram_addr &&
++	    of_machine_is_compatible("asus,zenbook-14-ux3480qa")) {
++		ec->rsoc_ram_addr = ec->variant->rsoc_ram_addr;
++		ec->psy_nb.notifier_call = asus_ec_psy_notify;
++		ret = power_supply_reg_notifier(&ec->psy_nb);
++		if (ret)
++			dev_warn(dev, "Failed to register power supply notifier: %d\n",
++				 ret);
++		else
++			ec->psy_nb_registered = true;
++
++		ret = devm_add_action_or_reset(dev, asus_ec_rsoc_cleanup_action,
++					       ec);
++		if (ret)
++			return ret;
++	}
++
+ 	if (client->irq > 0) {
+ 		asus_ec_drain_events(ec);
+ 
+@@ -891,6 +1121,9 @@ static int asus_glymur_ec_probe(struct i2c_client *client)
+ 		}
+ 	}
+ 
++	if (ec->rsoc_ram_addr)
++		schedule_work(&ec->rsoc_work);
++
+ 	return 0;
+ }
+ 
+@@ -937,6 +1170,7 @@ static int asus_glymur_ec_set_sleep_state(struct asus_ec *ec, bool enter)
+ 		}
+ 	} else {
+ 		ec->suspended = false;
++		ec->rsoc_synced = false;
+ 		asus_ec_reapply_fan_locked(ec);
+ 	}
+ 
+@@ -947,17 +1181,29 @@ static void asus_glymur_ec_shutdown(struct i2c_client *client)
+ {
+ 	struct asus_ec *ec = i2c_get_clientdata(client);
+ 
+-	if (!ec || !ec->cdev)
++	if (!ec)
+ 		return;
+ 
+-	guard(mutex)(&ec->lock);
++	if (client->irq > 0)
++		disable_irq(client->irq);
+ 
+-	if (!ec->suspended) {
+-		asus_ec_secc_set_fan_locked(ec, 0);
+-		ec->fan_state = 0;
+-		ec->fan_hw_duty = 0;
+-		ec->fan_hw_synced = false;
++	if (ec->psy_nb_registered) {
++		power_supply_unreg_notifier(&ec->psy_nb);
++		ec->psy_nb_registered = false;
+ 	}
++
++	scoped_guard(mutex, &ec->lock) {
++		if (!ec->suspended && ec->cdev) {
++			asus_ec_secc_set_fan_locked(ec, 0);
++			ec->fan_state = 0;
++			ec->fan_hw_duty = 0;
++			ec->fan_hw_synced = false;
++		}
++		ec->suspended = true;
++	}
++
++	if (ec->rsoc_ram_addr)
++		cancel_work_sync(&ec->rsoc_work);
+ }
+ 
+ static int asus_glymur_ec_suspend(struct device *dev)
+@@ -969,10 +1215,16 @@ static int asus_glymur_ec_suspend(struct device *dev)
+ 		disable_irq(ec->client->irq);
+ 
+ 	ret = asus_glymur_ec_set_sleep_state(ec, true);
+-	if (ret < 0 && ec->client->irq > 0)
+-		enable_irq(ec->client->irq);
++	if (ret < 0) {
++		if (ec->client->irq > 0)
++			enable_irq(ec->client->irq);
++		return ret;
++	}
+ 
+-	return ret;
++	if (ec->rsoc_ram_addr)
++		cancel_work_sync(&ec->rsoc_work);
++
++	return 0;
+ }
+ 
+ static int asus_glymur_ec_resume(struct device *dev)
+@@ -987,6 +1239,9 @@ static int asus_glymur_ec_resume(struct device *dev)
+ 		enable_irq(ec->client->irq);
+ 	}
+ 
++	if (!ret && ec->rsoc_ram_addr)
++		schedule_work(&ec->rsoc_work);
++
+ 	return ret;
+ }
+ 
+@@ -1005,6 +1260,7 @@ static const struct asus_ec_variant asus_ux3480qa_ec_data = {
+ 	.ms_enter = ASUS_QCOM_EC_PURWA_MS_ENTER,
+ 	.ms_exit = ASUS_QCOM_EC_PURWA_MS_EXIT,
+ 	.sleep_ram_addr = ASUS_QCOM_EC_RAM_SLEEP_STATE,
++	.rsoc_ram_addr = ASUS_QCOM_EC_RAM_RSOC,
+ 	.num_fans = 1,
+ 	.has_c6_temps = false,
+ 	.has_secc_fan = true,
+-- 
+2.56.1
+

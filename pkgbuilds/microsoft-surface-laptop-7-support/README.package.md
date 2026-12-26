@@ -36,8 +36,13 @@ The package contains no Microsoft or Qualcomm firmware; `microsoft-surface-lapto
 
     Measured on a 13.8": 12 of 12 quick camera on/off cycles with 1-3 s gaps got frames, against a failure after five to eight before. Opening the camera during a restart works. A forced allocation failure was recovered within the same open. It survives a restart and a deep suspend. Idle, it uses about 0.1 s of CPU a minute.
 - **Camera pickers**: a WirePlumber rule that leaves "Front Camera" as the only camera. It hides the monochrome infrared sensor (ST VD55G0, 15"), the front camera's own libcamera entry, which the relay owns, and the camera subsystem's 16 raw `qcom-camss` nodes (bus path `platform-acb7000.isp`), none of them a usable camera. The libcamera rules name the sensors by their device tree paths, so they do nothing on a tree without them.
+- **Superwhisper sleep workaround** (`surface-laptop-7-superwhisper-sleep.service`): Superwhisper sets `session.keep-inputs-ready: true` on its PipeWire client, which causes WirePlumber to hold the internal microphone capture stream (`node.slow-resume: true`, `pcm3c`) in `state: RUNNING` across suspend, keeping the Qualcomm ADSP awake and blocking DDR (`0xd4`) sleep collapse. This `Before=sleep.target` unit stops active user `superwhisper.service` instances before `user.slice` is frozen, waits for capture PCMs to close, and restarts them on resume. Measured on a 13.8" (`romulus13`), this restored 99.95% ADSP and 99.94% DDR sleep residency and reduced overnight `deep` suspend drain from ~0.66–0.71%/hr (~0.33–0.36 W) to ~0.44%/hr (~0.22–0.27 W).
 
 The battery timer and its service check for the `microsoft,romulus13` or `microsoft,romulus15` device tree and do nothing elsewhere. Tested on a 13.8": 69 cycles, 94% health, same placeholder battery data as the 15".
+
+## Upgrading from 1-6
+
+Reboot after upgrading to clear the USB runtime power settings applied by 1-6. Version 1-7 removes the rule for both Surface Laptop 7 sizes after reports of USB failures. The kernel and any local rules now control USB runtime power management. Idle power use may increase.
 
 ## Retirement
 
@@ -45,3 +50,4 @@ The battery timer and its service check for the `microsoft,romulus13` or `micros
 - Camera guard: drop once libcamera 0.8.0 is in the repositories; it stands down by itself where 0.8.0 is installed. 0.8.0 fixes both faults: `a00a4ca2` "debayer_egl: Avoid EGL context leaks" and `0f045015`, which skips stop when the ISP worker has not started.
 - Camera relay: drop once the apps Omarchy ships read cameras through PipeWire or libcamera. Drop the digital gain once libcamera's simple pipeline uses it, or lengthens frames, and the tuning file once libcamera ships one for the OV02C10.
 - Camera pickers: keep while the laptop's tree describes the infrared sensor, and while the relay owns the front camera.
+- Superwhisper sleep workaround: drop once Superwhisper releases `session.keep-inputs-ready` on `PrepareForSleep` (or WirePlumber suspends `keep-inputs-ready` nodes across sleep).

@@ -4,6 +4,8 @@
 set -euo pipefail
 ROOT=$(realpath "${BASH_SOURCE[0]%/*}/..")
 T=$(mktemp -d); chmod 755 "$T"; trap 'rm -rf "$T"' EXIT
+: > "$T/rclone.conf"
+export RCLONE_CONFIG="$T/rclone.conf"
 REMOTE="$T/r2"; mkdir -p "$REMOTE"
 
 # throwaway signing key (for bootstrapping via publish-artifact)

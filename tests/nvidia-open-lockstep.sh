@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-# Every linux-omarchy recipe builds its $kernel-nvidia-open modules from the
+# Every linux-omarchy-modules recipe builds its $kernel-nvidia-open modules from the
 # driver nvidia-open-dkms ships, pinned to nvidia-utils, which
 # lib32-nvidia-utils pins too. A driver update that misses one of them ships
 # modules that no longer match nvidia-utils, a userspace pacman cannot
@@ -10,7 +10,7 @@ set -euo pipefail
 REPO_ROOT=$(realpath "${BASH_SOURCE[0]%/*}/..")
 PKGBUILDS=${1:-"$REPO_ROOT/pkgbuilds"}
 DKMS="$PKGBUILDS/nvidia-open-dkms"
-KERNELS=(linux-omarchy linux-omarchy-eevdf linux-omarchy-muqss linux-omarchy-aarch64)
+KERNELS=(linux-omarchy-modules linux-omarchy-eevdf-modules linux-omarchy-muqss-modules linux-omarchy-aarch64-modules)
 DRIVER=(nvidia-utils nvidia-open-dkms lib32-nvidia-utils)
 
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
@@ -37,7 +37,7 @@ mapfile -t arm_patches < <(recipe aarch64 "$DKMS" 'printf "%s\n" "${source_aarch
 
 for kernel in "${KERNELS[@]}"; do
   KERNEL="$PKGBUILDS/$kernel"
-  if [[ $kernel == linux-omarchy-aarch64 ]]; then
+  if [[ $kernel == linux-omarchy-aarch64-modules ]]; then
     carch=aarch64
     expected=("${shared_patches[@]}" "${arm_patches[@]}")
   else

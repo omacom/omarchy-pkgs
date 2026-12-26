@@ -1,0 +1,353 @@
+diff --git a/sound/soc/codecs/sn624x-sdca-sdw.c b/sound/soc/codecs/sn624x-sdca-sdw.c
+--- a/sound/soc/codecs/sn624x-sdca-sdw.c
++++ b/sound/soc/codecs/sn624x-sdca-sdw.c
+@@ -176,6 +176,9 @@ static int sn624x_uaj_ge35_apply_detected_mode(struct device *dev,
+ 	SDW_SDCA_CTL(SN624X_FUNC_NUM_MIC_ARRAY, SN624X_SDCA_ENT_ENTITY0, \
+ 		     SN624X_SDCA_CTL_FUNCTION_STATUS, 0)
+ 
++#define SN624X_REG_AMP_FUN_STATUS_CTL \
++	SDW_SDCA_CTL(SN624X_FUNC_NUM_SPEAKER_AMP, SN624X_SDCA_ENT_ENTITY0, \
++		     SN624X_SDCA_CTL_FUNCTION_STATUS, 0)
+ /*
+  * Write REQUESTED_PS then poll ACTUAL_PS with the shared SDCA helper
+  * (sdca_asoc_pde_poll_actual_ps). Caller must not hand-roll ACTUAL_PS waits.
+@@ -1055,6 +1058,49 @@ static int sn624x_dmic_apply_defaults(struct device *dev,
+ 	return sn624x_dmic_oem_fallback_init(dev, sn624x);
+ }
+ 
++/*
++ * Return true only when ACPI DisCo is present and lists no MIC function.
++ * Without DisCo, return false so the legacy OEM fallback path still runs.
++ */
++static bool sn624x_sdca_disco_omits_mic(const struct sdw_slave *slave)
++{
++	int i;
++
++	if (!slave->sdca_data.interface_revision || !slave->sdca_data.num_functions)
++		return false;
++	for (i = 0; i < slave->sdca_data.num_functions; i++) {
++		const struct sdca_function_desc *desc = &slave->sdca_data.function[i];
++
++		if (desc->adr == SN624X_FUNC_NUM_MIC_ARRAY)
++			return false;
++		switch (desc->type) {
++		case SDCA_FUNCTION_TYPE_SMART_MIC:
++		case SDCA_FUNCTION_TYPE_SIMPLE_MIC:
++			return false;
++		default:
++			break;
++		}
++	}
++	return true;
++}
++
++static int sn624x_amp_apply_defaults(struct device *dev,
++				     struct sn624x_sdca_priv *sn624x)
++{
++	int ret;
++
++	if (!sn624x || !sn624x->regmap || !sn624x->slave)
++		return -ENODEV;
++	if (!sn624x->amp_func)
++		return 0;
++	ret = sn624x_write_sdca_init_table(dev, sn624x, sn624x->amp_func, "amp");
++	if (ret == -ENOENT)
++		return 0;
++	if (ret == 0)
++		usleep_range(1000, 1500);
++	return ret;
++}
++
+ static int sn624x_sdca_jack_function_init(struct device *dev,
+ 					  struct sn624x_sdca_priv *sn624x)
+ {
+@@ -1088,11 +1134,18 @@ static int sn624x_sdca_jack_function_init(struct device *dev,
+ static int sn624x_sdca_dmic_function_init(struct device *dev,
+ 					  struct sn624x_sdca_priv *sn624x)
+ {
++	struct sdw_slave *slave = sn624x->slave;
+ 	unsigned int dmic_func_status;
+ 	const struct reg_sequence clear_status =
+ 		REG_SEQ0(SN624X_REG_DMIC_FUN_STATUS_CTL, 0x61);
+ 	int ret;
+ 
++	if (sn624x_sdca_disco_omits_mic(slave)) {
++		dev_dbg(dev,
++			"sn624x: ACPI DisCo has no MIC function, skip DMIC init\n");
++		return 0;
++	}
++
+ 	ret = regmap_read_bypassed(sn624x->regmap,
+ 				   SN624X_REG_DMIC_FUN_STATUS_CTL,
+ 				   &dmic_func_status);
+@@ -1104,6 +1157,39 @@ static int sn624x_sdca_dmic_function_init(struct device *dev,
+ 		return 0;
+ 
+ 	ret = sn624x_dmic_apply_defaults(dev, sn624x);
++	if (ret < 0)
++		return ret;
++	ret = regmap_multi_reg_write_bypassed(sn624x->regmap, &clear_status, 1);
++	if (ret < 0)
++		return ret;
++	usleep_range(1000, 1500);
++	return 0;
++}
++
++static int sn624x_sdca_amp_function_init(struct device *dev,
++					 struct sn624x_sdca_priv *sn624x)
++{
++	unsigned int amp_func_status;
++	const struct reg_sequence clear_status =
++		REG_SEQ0(SN624X_REG_AMP_FUN_STATUS_CTL, 0x61);
++	int ret;
++
++	if (!sn624x->amp_func)
++		return 0;
++	ret = regmap_read_bypassed(sn624x->regmap,
++				   SN624X_REG_AMP_FUN_STATUS_CTL,
++				   &amp_func_status);
++	if (ret < 0)
++		return ret;
++	if (!(amp_func_status & (SN624X_JACK_FUN_NEEDS_INIT |
++				 SN624X_JACK_FUN_HAS_BEEN_RESET))) {
++		if (!sn624x->amp_func->num_init_table)
++			return 0;
++		dev_dbg(dev,
++			"sn624x: amp FUN STATUS 0x%x, apply ACPI init table\n",
++			amp_func_status);
++	}
++	ret = sn624x_amp_apply_defaults(dev, sn624x);
+ 	if (ret < 0)
+ 		return ret;
+ 
+@@ -1161,6 +1247,11 @@ static int sn624x_sdca_io_init(struct device *dev, struct sdw_slave *slave)
+ 		dev_err(dev, "sn624x: jack function init failed (%d)\n", ret);
+ 		goto err;
+ 	}
++	ret = sn624x_sdca_amp_function_init(dev, sn624x);
++	if (ret < 0) {
++		dev_err(dev, "sn624x: amp function init failed (%d)\n", ret);
++		goto err;
++	}
+ 
+ 	ret = sn624x_sdca_dmic_function_init(dev, sn624x);
+ 	if (ret < 0) {
+@@ -1253,8 +1344,9 @@ static int sn624x_sdca_read_prop(struct sdw_slave *slave)
+ 	prop->use_domain_irq = true;
+ 	prop->wake_capable = true;
+ 
+-	prop->source_ports = BIT(SN624X_PORT_JACK_CAPTURE) |
+-			     BIT(SN624X_PORT_DMIC_CAPTURE);
++	prop->source_ports = BIT(SN624X_PORT_JACK_CAPTURE);
++	if (!sn624x_sdca_disco_omits_mic(slave))
++		prop->source_ports |= BIT(SN624X_PORT_DMIC_CAPTURE);
+ 	prop->sink_ports = BIT(SN624X_PORT_JACK_PLAYBACK) |
+ 			   BIT(SN624X_PORT_SPEAKER_PLAYBACK);
+ 
+@@ -1292,8 +1384,9 @@ static int sn624x_sdca_read_prop(struct sdw_slave *slave)
+ 	prop->simple_clk_stop_capable = true;
+ 	prop->lane_control_support = true;
+ 	SN624X_DBG(&slave->dev,
+-		   "read_prop: src_ports=0x%x sink_ports=0x%x lane irq paging\n",
+-		   prop->source_ports, prop->sink_ports);
++		   "read_prop: src_ports=0x%x sink_ports=0x%x disco_omits_mic=%d lane irq paging\n",
++		   prop->source_ports, prop->sink_ports,
++		   sn624x_sdca_disco_omits_mic(slave));
+ 
+ 	return 0;
+ }
+diff --git a/sound/soc/sdw_utils/soc_sdw_senary_dmic.c b/sound/soc/sdw_utils/soc_sdw_senary_dmic.c
+--- a/sound/soc/sdw_utils/soc_sdw_senary_dmic.c
++++ b/sound/soc/sdw_utils/soc_sdw_senary_dmic.c
+@@ -15,6 +15,10 @@ static const struct snd_soc_dapm_route senary_dmic_map[] = {
+ 	{ "sn624x DMIC", NULL, "Dmic" },
+ };
+ 
++static const struct snd_soc_dapm_route senary_dmic_map_bare[] = {
++	{ "DMIC", NULL, "Dmic" },
++};
++
+ int asoc_sdw_senary_dmic_rtd_init(struct snd_soc_pcm_runtime *rtd, struct snd_soc_dai *dai)
+ {
+ 	struct snd_soc_card *card = rtd->card;
+@@ -25,14 +29,21 @@ int asoc_sdw_senary_dmic_rtd_init(struct snd_soc_pcm_runtime *rtd, struct snd_so
+ 
+ 	component = dai->component;
+ 
+-	ret = snd_soc_dapm_add_routes(dapm, senary_dmic_map,
+-				      ARRAY_SIZE(senary_dmic_map));
++	if (component->name_prefix) {
++		ret = snd_soc_dapm_add_routes(dapm, senary_dmic_map,
++					      ARRAY_SIZE(senary_dmic_map));
++		mic_name = devm_kstrdup(card->dev, component->name_prefix, GFP_KERNEL);
++	} else {
++		dev_warn(card->dev, "sn624x dmic: component %s has no name_prefix\n",
++			 component->name);
++		ret = snd_soc_dapm_add_routes(dapm, senary_dmic_map_bare,
++					      ARRAY_SIZE(senary_dmic_map_bare));
++		mic_name = devm_kstrdup(card->dev, "sn624x", GFP_KERNEL);
++	}
+ 	if (ret) {
+ 		dev_err(card->dev, "senary dmic map addition failed: %d\n", ret);
+ 		return ret;
+ 	}
+-
+-	mic_name = devm_kasprintf(card->dev, GFP_KERNEL, "%s", component->name_prefix);
+ 	if (!mic_name)
+ 		return -ENOMEM;
+ 
+diff --git a/sound/soc/sdw_utils/soc_sdw_senary_sdca.c b/sound/soc/sdw_utils/soc_sdw_senary_sdca.c
+--- a/sound/soc/sdw_utils/soc_sdw_senary_sdca.c
++++ b/sound/soc/sdw_utils/soc_sdw_senary_sdca.c
+@@ -18,6 +18,10 @@ static const struct snd_soc_dapm_route sn624x_spk_map[] = {
+ 	{ "Speaker", NULL, "sn624x SPK" },
+ };
+ 
++static const struct snd_soc_dapm_route sn624x_spk_map_bare[] = {
++	{ "Speaker", NULL, "SPK" },
++};
++
+ /* Structure to map codec names to respective route arrays and sizes */
+ struct codec_route_map {
+ 	const char *codec_name;
+@@ -45,16 +49,30 @@ int asoc_sdw_senary_sdca_spk_rtd_init(struct snd_soc_pcm_runtime *rtd, struct sn
+ 	struct snd_soc_dapm_context *dapm = snd_soc_card_to_dapm(card);
+ 	int ret;
+ 
+-	/* Match by DAI name prefix (e.g. sn624x-sdca-aif2). */
+ 	const struct codec_route_map *route_map = get_codec_route_map(dai->name);
++	const struct snd_soc_dapm_route *routes;
++	size_t nroutes;
+ 
+ 	if (!route_map) {
+ 		dev_err(rtd->dev, "failed to get codec name and route map\n");
+ 		return -EINVAL;
+ 	}
+ 
+-	/* Add routes */
+-	ret = snd_soc_dapm_add_routes(dapm, route_map->route_map, route_map->route_size);
++	/*
++	 * No name_prefix means the codec widgets were created as "SPK",
++	 * not "sn624x SPK". DAI name is still sn624x-sdca-aif2.
++	 */
++	if (!dai->component->name_prefix) {
++		dev_warn(rtd->dev, "sn624x spk: component %s has no name_prefix\n",
++			 dai->component->name);
++		routes = sn624x_spk_map_bare;
++		nroutes = ARRAY_SIZE(sn624x_spk_map_bare);
++	} else {
++		routes = route_map->route_map;
++		nroutes = route_map->route_size;
++	}
++
++	ret = snd_soc_dapm_add_routes(dapm, routes, nroutes);
+ 	if (ret)
+ 		dev_err(rtd->dev, "failed to add rt sdca spk map: %d\n", ret);
+ 
+diff --git a/sound/soc/sdw_utils/soc_sdw_senary_sdca_jack_common.c b/sound/soc/sdw_utils/soc_sdw_senary_sdca_jack_common.c
+--- a/sound/soc/sdw_utils/soc_sdw_senary_sdca_jack_common.c
++++ b/sound/soc/sdw_utils/soc_sdw_senary_sdca_jack_common.c
+@@ -57,6 +57,12 @@ static const struct snd_soc_dapm_route senary_sdca_jack_map[] = {
+ 	{ "sn624x MIC2", NULL, "Headset Mic" },
+ };
+ 
++/* Widget names stay bare when codec_conf did not apply a name_prefix. */
++static const struct snd_soc_dapm_route senary_sdca_jack_map_bare[] = {
++	{ "Headphone", NULL, "HP" },
++	{ "MIC2", NULL, "Headset Mic" },
++};
++
+ static struct snd_soc_jack_pin senary_sdca_jack_pins[] = {
+ 	{
+ 		.pin    = "Headphone",
+@@ -68,10 +74,6 @@ static struct snd_soc_jack_pin senary_sdca_jack_pins[] = {
+ 	},
+ };
+ 
+-static const char * const need_sdca_suffix[] = {
+-	"sn624x"
+-};
+-
+ int asoc_sdw_senary_sdca_jack_rtd_init(struct snd_soc_pcm_runtime *rtd, struct snd_soc_dai *dai)
+ {
+ 	struct snd_soc_card *card = rtd->card;
+@@ -79,38 +81,41 @@ int asoc_sdw_senary_sdca_jack_rtd_init(struct snd_soc_pcm_runtime *rtd, struct s
+ 	struct asoc_sdw_mc_private *ctx = snd_soc_card_get_drvdata(card);
+ 	struct snd_soc_component *component;
+ 	struct snd_soc_jack *jack;
++	const struct snd_soc_dapm_route *routes = senary_sdca_jack_map;
++	const char *prefix;
++	int nroutes = ARRAY_SIZE(senary_sdca_jack_map);
+ 	int ret;
+-	int i;
+ 
+ 	component = dai->component;
++	prefix = component->name_prefix;
++	/*
++	 * codec_conf should set name_prefix to "sn624x" before DAPM widgets
++	 * are created. If that match fails, name_prefix is NULL: strstr()
++	 * oopses, and the widgets keep the bare names from the codec driver.
++	 */
++	if (!prefix) {
++		dev_warn(card->dev,
++			 "sn624x jack: component %s has no name_prefix\n",
++			 component->name);
++		prefix = "sn624x";
++		routes = senary_sdca_jack_map_bare;
++		nroutes = ARRAY_SIZE(senary_sdca_jack_map_bare);
++	} else if (!strstr(prefix, "sn624x")) {
++		dev_err(card->dev, "%s is not supported\n", prefix);
++		return -EINVAL;
++	}
++
+ 	card->components = devm_kasprintf(card->dev, GFP_KERNEL,
+-					  "%s hs:%s",
+-					  card->components, component->name_prefix);
++					  "%s hs:%s-sdca",
++					  card->components, prefix);
+ 	if (!card->components)
+ 		return -ENOMEM;
+ 
+-	for (i = 0; i < ARRAY_SIZE(need_sdca_suffix); i++) {
+-		if (!strstr(component->name_prefix, need_sdca_suffix[i]))
+-			continue;
+-
+-		card->components = devm_kasprintf(card->dev, GFP_KERNEL,
+-						  "%s-sdca", card->components);
+-		if (!card->components)
+-			return -ENOMEM;
+-
+-		ret = snd_soc_dapm_add_routes(dapm, senary_sdca_jack_map,
+-					      ARRAY_SIZE(senary_sdca_jack_map));
+-		if (ret) {
+-			dev_err(card->dev,
+-				"senary sdca jack map addition failed: %d\n", ret);
+-			return ret;
+-		}
+-		break;
+-	}
+-
+-	if (i == ARRAY_SIZE(need_sdca_suffix)) {
+-		dev_err(card->dev, "%s is not supported\n", component->name_prefix);
+-		return -EINVAL;
++	ret = snd_soc_dapm_add_routes(dapm, routes, nroutes);
++	if (ret) {
++		dev_err(card->dev, "senary sdca jack map addition failed: %d\n",
++			ret);
++		return ret;
+ 	}
+ 
+ 	ret = snd_soc_card_jack_new_pins(rtd->card, "Headset Jack",
+@@ -150,10 +155,9 @@ int asoc_sdw_senary_sdca_jack_exit(struct snd_soc_card *card, struct snd_soc_dai
+ 	if (!ctx->headset_codec_dev)
+ 		return 0;
+ 
+-	if (!SOC_SDW_JACK_JDSRC(ctx->mc_quirk))
+-		return 0;
++	if (SOC_SDW_JACK_JDSRC(ctx->mc_quirk))
++		device_remove_software_node(ctx->headset_codec_dev);
+ 
+-	device_remove_software_node(ctx->headset_codec_dev);
+ 	put_device(ctx->headset_codec_dev);
+ 	ctx->headset_codec_dev = NULL;
+ 

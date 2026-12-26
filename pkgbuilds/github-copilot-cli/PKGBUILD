@@ -1,6 +1,6 @@
 # Maintainer: The Omarchy Authors
 pkgname=github-copilot-cli
-pkgver=1.0.124
+pkgver=1.0.129
 pkgrel=1
 pkgdesc="GitHub Copilot CLI, the Copilot coding agent in your terminal"
 arch=('x86_64' 'aarch64')
@@ -16,9 +16,9 @@ options=('!strip' '!debug')
 source=("CHANGELOG-${pkgver}.md::https://raw.githubusercontent.com/github/copilot-cli/v${pkgver}/changelog.md")
 source_x86_64=("copilot-linux-x64-${pkgver}.tgz::https://registry.npmjs.org/@github/copilot-linux-x64/-/copilot-linux-x64-${pkgver}.tgz")
 source_aarch64=("copilot-linux-arm64-${pkgver}.tgz::https://registry.npmjs.org/@github/copilot-linux-arm64/-/copilot-linux-arm64-${pkgver}.tgz")
-sha256sums=('fab4494c23788b4906d4433d371207f045739ee419b18be7f9274bf10316ea97')
-sha256sums_x86_64=('214f676e0d9f254f6df106ab1c674aac30fe5a840f19c4dfb025caa599704c8d')
-sha256sums_aarch64=('6ec5071d63318b3753d21b1503a4fd1f6401c8e0c93661b99a69c82285c81afd')
+sha256sums=('a45c7dd8af24eb9a578bcea46b89feec3db8a01772dbf6a19ea893f63cdcf1e9')
+sha256sums_x86_64=('5ba0ebcdd6c60e35137f17396b1dd7eaf9d1c00cd86e0b9b98295c2e1ddf903a')
+sha256sums_aarch64=('1bc81a192e5f7088b878f95cd77d26c937cad449d034f970d8ee8a1ba36eb4a4')
 
 build() {
   # Keep the binary off the network and out of the builder's home while it
