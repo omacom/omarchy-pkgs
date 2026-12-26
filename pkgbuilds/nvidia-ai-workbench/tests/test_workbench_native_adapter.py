@@ -14,14 +14,22 @@ class Delegated(Exception):
 
 
 class NativeReadiness(unittest.TestCase):
+    def setUp(self):
+        self.engine = self.enterContext(patch.object(module, 'Engine')).return_value
+        self.engine.active.return_value = True
+        self.engine.runtime_ready.return_value = True
+
     def test_running_local_service_needs_no_start(self):
-        with patch.object(module, 'ready', return_value=True), patch.object(module.subprocess, 'run') as run:
+        with patch.object(module, 'ready', return_value=True):
             self.assertEqual(module.main(['internal', 'ensure-context-ready', 'local']), 0)
-            run.assert_not_called()
+            self.engine.control.assert_not_called()
 
     def test_start_failure_is_not_reported_ready(self):
-        with patch.object(module, 'ready', return_value=False), patch.object(module.subprocess, 'run', return_value=subprocess.CompletedProcess([], 7)):
+        self.engine.active.return_value = False
+        self.engine.control.return_value = subprocess.CompletedProcess([], 7)
+        with patch.object(module, 'ready', return_value=True):
             self.assertEqual(module.main(['internal', 'ensure-context-ready', 'local']), 7)
+            self.engine.control.assert_called_once_with('start')
 
     def test_other_contexts_and_directories_delegate_unchanged(self):
         cases = [
