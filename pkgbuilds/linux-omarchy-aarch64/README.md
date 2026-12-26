@@ -1012,3 +1012,21 @@ and sound came back each time. Sound also came back on a Samsung Galaxy Book4
 Edge 16 (X1E-84-100, WSA883x) and an ASUS Vivobook 14 X1407QA (X1-26-100,
 WSA8845).
 Not sent upstream yet.
+
+### Qualcomm LPASS clock supplier links (`3138`)
+
+`3113` and `3114` need SoundWire to suspend before the WSA/RX/TX macros and those
+before the VA macro, with the reverse on resume. `fw_devlink` drops those links
+when `deferred_probe_timeout` expires before the macro drivers load, for example
+while an encrypted root waits for its passphrase. SoundWire can then resume while
+the VA macro is still suspended, which warns at `regcache.c:530` and delays the
+register restore until the VA macro resumes
+([#6383](https://github.com/omacom/omarchy-pkgs/issues/6383)).
+It needs SoundWire active as sleep starts; reading a `wsa884x` hwmon temperature
+within the previous 3 seconds is enough.
+
+`3138` links each macro to its `fsgen` supplier and each SoundWire controller to
+its `iface` supplier, and makes SoundWire resume return clock enable errors that
+were ignored. All four objects build with `-Werror` against `7.3.8-26-omarchy`;
+suspend and resume with the patch have not been tested on hardware. Drop it once
+upstream orders these devices itself.
