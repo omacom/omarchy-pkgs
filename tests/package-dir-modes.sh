@@ -140,6 +140,8 @@ for recipe in "${RECIPES[@]}"; do
       _passwordless_package_transition() { return "$post_rc"; }
       # shellcheck disable=SC2329 # Invoked by the sourced install script.
       _etc_overrides_apply() { return 0; }
+      # shellcheck disable=SC2329 # Invoked by the sourced install script.
+      _docker_defaults_retire() { return 0; }
       # shellcheck disable=SC1090 # Generated above from the real install file.
       source "$extracted"
       "$fn"
