@@ -50,7 +50,7 @@ diff --git a/drivers/thunderbolt/apple_ar_pm.c b/drivers/thunderbolt/apple_ar_pm
 new file mode 100644
 --- /dev/null
 +++ b/drivers/thunderbolt/apple_ar_pm.c
-@@ -0,0 +1,519 @@
+@@ -0,0 +1,529 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * MacBookPro14,2 loses Alpine Ridge bridge configuration during NHI sleep.
@@ -240,6 +240,8 @@ new file mode 100644
 +	return 0;
 +}
 +
++static int recover_bridge(struct pci_dev *pdev, struct ar_port *port);
++
 +static int ar_suspend_late(struct device *dev)
 +{
 +	struct pci_dev *pdev = to_pci_dev(dev);
@@ -255,8 +257,13 @@ new file mode 100644
 +	ports[i].s3 = is_acpi_s3();
 +	if (!ports[i].s3)
 +		return 0;
-+	if (ports[i].cut)
-+		return -EIO;
++	if (ports[i].cut) {
++		ret = recover_bridge(pdev, &ports[i]);
++		if (ret) {
++			pci_err(pdev, "Alpine Ridge still unrecovered (%d); aborting S3\n", ret);
++			return ret;
++		}
++	}
 +
 +	save_cb(pdev, &saved);
 +	if (pdev->subordinate)
@@ -382,16 +389,18 @@ new file mode 100644
 +		return -EIO;
 +	if (!pcie_capability_clear_and_set_word(rp, PCI_EXP_LNKCTL2,
 +			PCI_EXP_LNKCTL2_TLS, PCI_EXP_LNKCTL2_TLS_2_5GT) &&
-+	    !pcie_capability_set_word(rp, PCI_EXP_LNKCTL, PCI_EXP_LNKCTL_LD) &&
-+	    !rp_wait_link(pdev, false, 200)) {
-+		msleep(50);
-+		ret = enable_link(pdev);
++	    !pcie_capability_set_word(rp, PCI_EXP_LNKCTL, PCI_EXP_LNKCTL_LD)) {
++		ret = rp_wait_link(pdev, false, 200);
++		if (!ret) {
++			msleep(50);
++			ret = enable_link(pdev);
++		}
 +	}
 +	if (pcie_capability_write_word(rp, PCI_EXP_LNKCTL2, saved)) {
 +		pci_err(pdev, "Failed to restore target link speed\n");
 +		ret = -EIO;
 +	}
-+	/* A Gen1 timeout is recoverable; PCI access failures are not. */
++	/* Link-wait timeouts are recoverable; PCI access failures are not. */
 +	final_ret = enable_link(pdev);
 +	return ret && ret != -ETIMEDOUT ? ret : final_ret;
 +}
@@ -468,6 +477,15 @@ new file mode 100644
 +
 +static struct dev_pm_domain ar_pd;
 +
++static void restore_upsb_domain(struct pci_dev *pdev)
++{
++	if (pdev->dev.driver)
++		device_release_driver(&pdev->dev);
++	dev_pm_domain_set(&pdev->dev, NULL);
++	if (device_attach(&pdev->dev) != 1)
++		pci_warn(pdev, "tb_ar_mbp14: re-attach did not bind driver\n");
++}
++
 +static void attach_upsb(struct pci_dev *pdev)
 +{
 +	struct ar_port port;
@@ -495,11 +513,7 @@ new file mode 100644
 +	if (ret != 1 || pdev->dev.pm_domain != &ar_pd) {
 +		pci_warn(pdev, "tb_ar_mbp14: device_attach did not bind driver (%d), unwinding\n",
 +			 ret);
-+		if (ret == 1)
-+			device_release_driver(&pdev->dev);
-+		dev_pm_domain_set(&pdev->dev, NULL);
-+		if (device_attach(&pdev->dev) != 1)
-+			pci_warn(pdev, "tb_ar_mbp14: restore device_attach did not bind driver\n");
++		restore_upsb_domain(pdev);
 +		pci_dev_put(upsb[i]);
 +		upsb[i] = NULL;
 +		ports[i].cut = false;
@@ -518,13 +532,9 @@ new file mode 100644
 +	for (i = 0; i < MAX_BRIDGES; i++) {
 +		if (!upsb[i])
 +			continue;
-+		if (!device_is_registered(&upsb[i]->dev) || upsb[i]->dev.pm_domain != &ar_pd)
-+			goto put;
-+		device_release_driver(&upsb[i]->dev);
-+		dev_pm_domain_set(&upsb[i]->dev, NULL);
-+		if (device_attach(&upsb[i]->dev) != 1)
-+			pci_warn(upsb[i], "tb_ar_mbp14: re-attach did not bind driver\n");
-+put:
++		if (device_is_registered(&upsb[i]->dev) &&
++		    upsb[i]->dev.pm_domain == &ar_pd)
++			restore_upsb_domain(upsb[i]);
 +		pci_dev_put(upsb[i]);
 +		upsb[i] = NULL;
 +		ports[i].cut = false;
