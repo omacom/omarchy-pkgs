@@ -1,6 +1,6 @@
 # Instructions for agents
 
-Read `README.md` first for how packages build, reach users, and promote across channels. For writing and shell style, follow `AGENTS.md` in `omacom/omarchy`. Deeper references live in `docs/builds.md`, `docs/releases.md`, and `docs/upstream-sources.md`.
+Read `README.md` first for how packages build, reach users, and promote across channels. For writing and shell style, follow `AGENTS.md` in `omacom/omarchy`. Deeper references live in `docs/builds.md`, `docs/releases.md`, `docs/upstream-sources.md`, and `docs/kernel-modules.md`.
 
 ## Before opening a PR
 
@@ -26,6 +26,7 @@ Read `README.md` first for how packages build, reach users, and promote across c
 
 ## Kernels, DTBs, and hardware
 
+- Read `docs/kernel-modules.md` before proposing a new signed out-of-tree kernel module. Get maintainer approval on an issue before opening a PR that adds a prebuilt module.
 - Put pure Device Tree patches in `pkgbuilds/linux-omarchy-dtbs` so they ship without a full kernel rebuild. Keep board-specific quirks out of shared SoC `.dtsi` files.
 - Keep `linux-omarchy`, `linux-omarchy-eevdf`, and `linux-omarchy-muqss` in parity for hardware quirks, security fixes, and non-scheduler config changes, or explain why they differ.
 - Any PR that bumps `pkgver`, `pkgrel`, or `epoch` in `linux-omarchy`, `linux-omarchy-eevdf`, `linux-omarchy-muqss`, or `linux-omarchy-aarch64` must also bump its paired `linux-omarchy*-modules` recipe (and rewrite the x86 kernel pins) in the same PR so `edge` users are never stranded; driver-only updates touch only `linux-omarchy*-modules`.
