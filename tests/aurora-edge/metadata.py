@@ -5,6 +5,7 @@ import functools
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -101,7 +102,8 @@ class EdgeMetadataTests(unittest.TestCase):
             'm1n1-aurora': ['aurora-scripts>=20260127.1', 'uboot-asahi'],
             'aurora-fwextract': ['python', 'aurora-scripts', 'lzfse'],
             'omarchy-steam-fex': ['bash', 'coreutils', 'python', 'steam', 'fex-emu',
-                                  'fex-emu-steam', 'aurora-userpages', 'mesa-aurora-fex-guest'],
+                                  'fex-emu-steam>=2611.1.r20261221.61aa5d55ce-1',
+                                  'aurora-userpages', 'mesa-aurora-fex-guest'],
             'aurora-audio': ['alsa-ucm-conf-aurora>=10.aurora5', 'pipewire-audio', 'wireplumber',
                              'bankstown', 'lsp-plugins-lv2', 'triforce-lv2>=0.2.0',
                              'speakersafetyd', 'speakerguardd'],
@@ -205,6 +207,16 @@ class EdgeMetadataTests(unittest.TestCase):
             ['bash', '-c', 'source "$1"; printf "%s\\n" "${depends[@]}"',
              'fixture', str(ROOT / 'pkgbuilds/fex-emu/PKGBUILD')], text=True)
         self.assertEqual(build_depends.strip(), '')
+
+    def test_steam_launcher_paths_match_the_packages_that_install_them(self):
+        pkgbuilds = ROOT / 'pkgbuilds'
+        for script, pattern, package in [
+            ('omarchy-launch-steam', r'STEAM_GAME_LAUNCH_SHELL=(/\S+)', 'omarchy-steam-fex'),
+            ('omarchy-steam-launch-shell', r'AURORA_FEX_STEAM_TOOL:-(/[^}]+)', 'fex-emu'),
+        ]:
+            with self.subTest(script=script):
+                path = re.search(pattern, (pkgbuilds / 'omarchy-steam-fex' / script).read_text())[1]
+                self.assertIn(f'"$pkgdir{path}"', (pkgbuilds / package / 'PKGBUILD').read_text())
 
     def test_fex_emu_rootfs_arch_upgrades_asahi_alarm_without_muvm(self):
         package = srcinfo('fex-emu-rootfs-arch')['fex-emu-rootfs-arch']
