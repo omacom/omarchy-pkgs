@@ -49,11 +49,14 @@ MAX_AGE_MINUTES=${MAX_AGE_MINUTES:-265}
 # queued job until MAX_AGE_MINUTES.
 MAX_BOOT_MINUTES=${MAX_BOOT_MINUTES:-10}
 # Pause droplet creation when droplets rapidly power off with no busy runners
-# (for example, a broken runner pin that fails startup immediately). State lives
-# in "${LOCK}.breaker", serialized under the same flock.
-RAPID_OFF_MAX_AGE_MINUTES=${RAPID_OFF_MAX_AGE_MINUTES:-3}
-RAPID_OFF_WINDOW_SECONDS=${RAPID_OFF_WINDOW_SECONDS:-600}
-RAPID_OFF_THRESHOLD=${RAPID_OFF_THRESHOLD:-10}
+# (for example, a broken runner pin that fails startup immediately). Age is
+# measured at reap time (now - created_at), so 4m covers startup failures up to
+# ~3m plus up to 1m of timer polling delay; 5 failures in 1200s (20m) also
+# trips single-slot pools such as MAX_LARGE_DROPLETS=1. State lives in
+# "${LOCK}.breaker", serialized under the same flock.
+RAPID_OFF_MAX_AGE_MINUTES=${RAPID_OFF_MAX_AGE_MINUTES:-4}
+RAPID_OFF_WINDOW_SECONDS=${RAPID_OFF_WINDOW_SECONDS:-1200}
+RAPID_OFF_THRESHOLD=${RAPID_OFF_THRESHOLD:-5}
 RAPID_OFF_COOLDOWN_SECONDS=${RAPID_OFF_COOLDOWN_SECONDS:-900}
 # Runner version and SHA-256 live in runner-cloud-init.yaml.
 BUNDLED_CLOUD_INIT=$(dirname "${BASH_SOURCE[0]}")/runner-cloud-init.yaml
