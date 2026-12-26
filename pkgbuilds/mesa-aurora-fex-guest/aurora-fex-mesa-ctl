@@ -197,9 +197,7 @@ layer_mount_is_current() {
       [[ $back == "$IMAGE" ]] || return 1
       back_ino=$(losetup -n -O BACK-INO "$source" 2>/dev/null || :)
       img_ino=$(stat -c '%i' "$IMAGE" 2>/dev/null || :)
-      if [[ $back_ino =~ ^[0-9]+$ && $img_ino =~ ^[0-9]+$ ]]; then
-        [[ $back_ino == "$img_ino" ]] || return 1
-      fi
+      [[ $back_ino =~ ^[0-9]+$ && $img_ino =~ ^[0-9]+$ && $back_ino == "$img_ino" ]] || return 1
       return 0
       ;;
   esac
@@ -559,21 +557,10 @@ report_busy_holders() {
 # processes, and lazy-detaching it would leave new launches or guest path
 # lookups facing an empty directory, or detach admin submounts underneath).
 release_our_binds() {
-  local mode=${1:-}
   while is_our_mount "$ROOTFS"; do
     if ! umount "$ROOTFS" 2>/dev/null; then
       if ! legacy_dir_mode; then
-        case "$mode" in
-          upgrade)
-            echo "aurora-fex-mesa: $ROOTFS is still busy and keeps previous Mesa image(s) on disk until x86 programs exit; then restart aurora-fex-mesa.service (or reboot) to release them." >&2
-            ;;
-          remove)
-            echo "aurora-fex-mesa: $ROOTFS is still busy and keeps removed Mesa image(s) on disk until x86 programs exit; then run /usr/lib/fex-emu/aurora-fex-rootfs (or reboot) to release them." >&2
-            ;;
-          *)
-            echo "aurora-fex-mesa: $ROOTFS is still busy and keeps old Mesa image(s) on disk until x86 programs exit; then restart aurora-fex-mesa.service, run /usr/lib/fex-emu/aurora-fex-rootfs, or reboot to release them." >&2
-            ;;
-        esac
+        echo "aurora-fex-mesa: $ROOTFS is still busy and keeps previous Mesa image(s) on disk until x86 programs exit; then restart aurora-fex-mesa.service if it is active, otherwise run /usr/lib/fex-emu/aurora-fex-rootfs (if fex-emu is still installed) or reboot to release them." >&2
       fi
       break
     fi
@@ -847,6 +834,14 @@ stop_provider_for_tx() {
     echo "aurora-fex-mesa: $LAYER has a non-Aurora mount; unmount it before $verb" >&2
     exit 1
   fi
+  if mountpoint -q "$PROVIDER" && has_child_mounts "$PROVIDER"; then
+    echo "aurora-fex-mesa: $PROVIDER has child mounts; unmount them before $verb" >&2
+    exit 1
+  fi
+  if mountpoint -q "$LAYER" && has_child_mounts "$LAYER"; then
+    echo "aurora-fex-mesa: $LAYER has child mounts; unmount them before $verb" >&2
+    exit 1
+  fi
   # Prevent an upgrade's post-transaction rebind from overmounting and hiding
   # child mounts placed beneath our $ROOTFS bind mount.
   if [[ $mode == upgrade ]] && is_our_mount "$ROOTFS" && has_child_mounts "$ROOTFS"; then
@@ -892,29 +887,29 @@ stop_provider_for_tx() {
   fi
 
   if (( was_active || was_failed )); then
-    local allow_lazy=$was_erofs_layer rc=0
+    local allow_lazy=$was_erofs_layer prov_rc=0 rc=0
     if mountpoint -q "$LAYER" && is_our_layer_mount "$LAYER"; then
       allow_lazy=1
     elif ! legacy_dir_mode; then
       allow_lazy=1
     fi
     if mountpoint -q "$PROVIDER"; then
-      detach_our_provider "$allow_lazy" || rc=$?
-      if (( rc == 2 )); then
+      detach_our_provider "$allow_lazy" || prov_rc=$?
+      if (( prov_rc == 2 )); then
         echo "aurora-fex-mesa: $PROVIDER has a non-Aurora mount; unmount it before $verb" >&2
         exit 1
       fi
     fi
-    rc=0
-    if mountpoint -q "$LAYER"; then
-      detach_our_layer || rc=$?
-      if (( rc == 2 )); then
-        echo "aurora-fex-mesa: $LAYER has a non-Aurora mount; unmount it before $verb" >&2
-        exit 1
+    if (( prov_rc == 0 )) && ! mountpoint -q "$PROVIDER"; then
+      rc=0
+      if mountpoint -q "$LAYER"; then
+        detach_our_layer || rc=$?
+        if (( rc == 2 )); then
+          echo "aurora-fex-mesa: $LAYER has a non-Aurora mount; unmount it before $verb" >&2
+          exit 1
+        fi
       fi
-    fi
-    if ! mountpoint -q "$PROVIDER"; then
-      release_our_binds "$mode"
+      release_our_binds
     fi
     # In EROFS mode ($IMAGE present and unmounted $LAYER dir empty), pacman
     # atomically replaces the single .erofs file while unlinked inodes remain
@@ -967,15 +962,13 @@ stop_provider_for_tx() {
     fi
   fi
 
-  if [[ $mode == remove ]]; then
-    release_our_binds "$mode"
+  if [[ $mode == remove ]] || ! legacy_dir_mode; then
+    release_our_binds
     clean_config
-  elif ! legacy_dir_mode; then
-    release_our_binds "$mode"
   fi
 
   if legacy_dir_mode && any_layer_reference; then
-    release_our_binds "$mode"
+    release_our_binds
     if any_layer_reference; then
       echo "FEX overlay or layer mount is still busy; close running x86 programs before $verb" >&2
       report_busy_holders

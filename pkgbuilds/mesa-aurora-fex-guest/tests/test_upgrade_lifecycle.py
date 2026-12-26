@@ -307,6 +307,8 @@ elif cmd == 'is-enabled':
         rc = 1
 elif cmd == 'stop':
     rc = s.get('stop_rc', 0)
+    for t, r in s.get('mount_on_stop', {{}}).items():
+        s['mounts'][t] = r
     if s.get('disable_during_stop'):
         s['enabled'] = False
     if not s.get('stop_leaves_active'):
@@ -984,7 +986,8 @@ class UpgradeLifecycleTests(unittest.TestCase):
             r_pre = h.run_ctl('pre-upgrade')
             self.assertEqual(r_pre.returncode, 0, r_pre.stderr)
             self.assertIn('is still busy', r_pre.stderr)
-            self.assertIn('aurora-fex-mesa.service', r_pre.stderr)
+            self.assertIn('aurora-fex-mesa.service if it is active', r_pre.stderr)
+            self.assertIn('aurora-fex-rootfs (if fex-emu is still installed)', r_pre.stderr)
             st = h.load()
             self.assertEqual(st['unit_state'], 'inactive')
             self.assertNotIn(str(h.provider), st['mounts'])
@@ -1020,7 +1023,7 @@ class UpgradeLifecycleTests(unittest.TestCase):
             r_rm = h.run_ctl('pre-remove')
             self.assertEqual(r_rm.returncode, 0, r_rm.stderr)
             self.assertIn('is still busy', r_rm.stderr)
-            self.assertIn('aurora-fex-rootfs', r_rm.stderr)
+            self.assertIn('aurora-fex-rootfs (if fex-emu is still installed)', r_rm.stderr)
             st = h.load()
             self.assertNotIn(str(h.provider), st['mounts'])
             self.assertNotIn(str(layer), st['mounts'])
@@ -1141,7 +1144,7 @@ class UpgradeLifecycleTests(unittest.TestCase):
             r_rm = h.run_ctl('pre-remove')
             self.assertEqual(r_rm.returncode, 0, r_rm.stderr)
             self.assertIn('is still busy', r_rm.stderr)
-            self.assertIn('aurora-fex-rootfs', r_rm.stderr)
+            self.assertIn('aurora-fex-rootfs (if fex-emu is still installed)', r_rm.stderr)
             st = h.load()
             self.assertIn(str(h.rootfs), st['mounts'])
             self.assertIn(child, st['mounts'])
@@ -1171,8 +1174,11 @@ class UpgradeLifecycleTests(unittest.TestCase):
                     self.assertNotIn(str(h.rootfs), st['mounts'])
                     self.assertNotIn(str(h.provider), st['mounts'])
                     self.assertNotIn(str(layer), st['mounts'])
+                    self.assertFalse(h.config.exists())
 
-        # Inactive service with a lingering busy $ROOTFS bind during pre-upgrade also warns.
+        # Inactive service with a lingering busy $ROOTFS bind during pre-upgrade also warns
+        # and directs the user to aurora-fex-rootfs (without starting the stopped service)
+        # while still cleaning any stale managed Config.json.
         with tempfile.TemporaryDirectory(prefix='mesa erofs_inact_busy ') as tmp:
             h = UpgradeHarness(Path(tmp))
             layer = h.enable_erofs_mode()
@@ -1181,13 +1187,86 @@ class UpgradeLifecycleTests(unittest.TestCase):
             h.state['enabled'] = True
             h.state['mounts'][str(h.rootfs)] = [mnt(101, 10, 'overlay', '/', erofs_opts)]
             h.state['busy_targets'] = [str(h.rootfs)]
+            h.write_managed_config()
             h._save()
 
             r = h.run_ctl('pre-upgrade')
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn('is still busy', r.stderr)
-            self.assertIn('aurora-fex-mesa.service', r.stderr)
+            self.assertIn('aurora-fex-mesa.service if it is active', r.stderr)
+            self.assertIn('/usr/lib/fex-emu/aurora-fex-rootfs (if fex-emu is still installed)', r.stderr)
             self.assertIn(str(h.rootfs), h.load()['mounts'])
+            self.assertFalse(h.config.exists())
+
+    def test_child_submount_under_provider_or_layer_aborts_tx_and_keeps_layer_when_provider_busy(self):
+        # Pre-stop guard covers $PROVIDER and $LAYER for both upgrade and removal.
+        for action in ('pre-upgrade', 'pre-remove'):
+            for parent_kind in ('provider', 'layer'):
+                with self.subTest(action=action, parent_kind=parent_kind), tempfile.TemporaryDirectory(prefix='mesa sub_early ') as tmp:
+                    h = UpgradeHarness(Path(tmp))
+                    layer = h.enable_erofs_mode()
+                    erofs_opts = f'ro,nosuid,nodev,relatime,lowerdir={layer}:/usr/share/guestos/fex-mesa,uuid=on'
+                    h.state['unit_state'] = 'active'
+                    h.state['enabled'] = True
+                    h.state['loop_back']['/dev/loop10'] = {'file': str(h.image), 'ino': h.image.stat().st_ino}
+                    h.state['mounts'][str(layer)] = [mnt(90, 10, 'erofs', '/', 'ro,nosuid,nodev', source='/dev/loop10')]
+                    h.state['mounts'][str(h.provider)] = [mnt(100, 10, 'overlay', '/', erofs_opts)]
+                    child = f'{h.provider}/mnt' if parent_kind == 'provider' else f'{layer}/mnt'
+                    parent_id = 100 if parent_kind == 'provider' else 90
+                    h.state['mounts'][child] = [mnt(150, parent_id, 'ext4', '/', CUSTOM_EXT4_OPTS, source='/dev/sdb1')]
+                    h._save()
+
+                    r = h.run_ctl(action)
+                    self.assertNotEqual(r.returncode, 0)
+                    self.assertIn('child mounts', r.stderr)
+                    st = h.load()
+                    self.assertEqual(st['unit_state'], 'active')
+                    self.assertIn(str(h.provider), st['mounts'])
+                    self.assertIn(str(layer), st['mounts'])
+                    self.assertIn(child, st['mounts'])
+                    self.assertFalse(h.tx_lock.exists())
+
+        # If a child mount appears under $PROVIDER during systemctl stop so
+        # detach_our_provider fails, stop_provider_for_tx must NOT detach $LAYER
+        # out from under the still-mounted $PROVIDER.
+        with tempfile.TemporaryDirectory(prefix='mesa sub_race ') as tmp:
+            h = UpgradeHarness(Path(tmp))
+            layer = h.enable_erofs_mode()
+            erofs_opts = f'ro,nosuid,nodev,relatime,lowerdir={layer}:/usr/share/guestos/fex-mesa,uuid=on'
+            child = f'{h.provider}/mnt'
+            h.state['unit_state'] = 'active'
+            h.state['enabled'] = True
+            h.state['loop_back']['/dev/loop10'] = {'file': str(h.image), 'ino': h.image.stat().st_ino}
+            h.state['mounts'][str(layer)] = [mnt(90, 10, 'erofs', '/', 'ro,nosuid,nodev', source='/dev/loop10')]
+            h.state['mounts'][str(h.provider)] = [mnt(100, 10, 'overlay', '/', erofs_opts)]
+            h.state['busy_targets'] = [str(h.provider)]
+            h.state['mount_on_stop'] = {child: [mnt(150, 100, 'ext4', '/', CUSTOM_EXT4_OPTS, source='/dev/sdb1')]}
+            h._save()
+
+            r = h.run_ctl('pre-upgrade')
+            self.assertNotEqual(r.returncode, 0)
+            st = h.load()
+            self.assertIn(str(h.provider), st['mounts'])
+            self.assertIn(str(layer), st['mounts'])
+            self.assertIn(child, st['mounts'])
+            self.assertNotIn(['umount', str(layer)], st['calls'])
+            self.assertNotIn(['umount', '-l', str(layer)], st['calls'])
+
+        # layer_mount_is_current must fail closed when BACK-INO cannot be read,
+        # so `start` replaces the layer mount instead of assuming it is current.
+        with tempfile.TemporaryDirectory(prefix='mesa bad_ino ') as tmp:
+            h = UpgradeHarness(Path(tmp))
+            layer = h.enable_erofs_mode()
+            h.state['loop_back']['/dev/loop10'] = {'file': str(h.image), 'ino': ''}
+            h.state['mounts'][str(layer)] = [mnt(90, 10, 'erofs', '/', 'ro,nosuid,nodev', source='/dev/loop10')]
+            h._save()
+
+            r = h.run_ctl('start')
+            self.assertEqual(r.returncode, 0, r.stderr)
+            st = h.load()
+            self.assertIn(['umount', str(layer)], st['calls'])
+            self.assertEqual(st['mounts'][str(layer)][-1]['source'], '/dev/loop10')
+            self.assertEqual(st['loop_back']['/dev/loop10']['ino'], h.image.stat().st_ino)
 
 
 def _build_minimal_chroot(root: Path):
