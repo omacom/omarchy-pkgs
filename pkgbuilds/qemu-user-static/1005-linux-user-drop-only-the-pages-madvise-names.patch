@@ -1,0 +1,120 @@
+From: kaczordodgers <336236323+kaczordodgers@users.noreply.github.com>
+Subject: [PATCH] linux-user: drop only the pages that MADV_DONTNEED names
+
+The host rounds the length of madvise() up to its own page size, and
+refuses a start that isn't aligned to it. With 16K host pages, a 4K guest
+that drops one page lost up to 12K of live data behind it, or got EINVAL.
+jemalloc hits the first (Redis returned wrong values), V8 the second (node
+stops with "Check failed: 0 == ret").
+
+Pass only whole host pages through. Zero the guest pages at either end if
+they are private and anonymous. Shared pages keep their content, as on
+Linux. So do pages of a private file mapping, which Linux would read from
+the file again; QEMU already reports success without dropping them where
+passthrough isn't possible.
+
+Signed-off-by: kaczordodgers <336236323+kaczordodgers@users.noreply.github.com>
+---
+--- a/include/exec/page-protection.h
++++ b/include/exec/page-protection.h
+@@ -35,6 +35,8 @@
+  * included in a core dump.
+  */
+ #define PAGE_DONTDUMP  0x0100
++/* For linux-user, indicates that the page is not MAP_PRIVATE. */
++#define PAGE_SHARED    0x0800
+ /* Target-specific bits that will be used via page_get_flags().  */
+ #define PAGE_TARGET_1  0x0200
+ #define PAGE_TARGET_2  0x0400
+--- a/linux-user/mmap.c
++++ b/linux-user/mmap.c
+@@ -773,6 +773,9 @@ static abi_long mmap_end(abi_ulong start
+     if (flags & MAP_ANONYMOUS) {
+         page_flags |= PAGE_ANON;
+     }
++    if ((flags & MAP_TYPE) != MAP_PRIVATE) {
++        page_flags |= PAGE_SHARED;
++    }
+     if (passthrough_start > passthrough_last) {
+         page_set_flags(start, last, page_flags, PAGE_VALID);
+     } else {
+@@ -1545,6 +1548,66 @@ abi_long target_mremap(abi_ulong old_add
+     return new_addr;
+ }
+ 
++/*
++ * MADV_DONTNEED for guest pages that are only a part of the host page at
++ * @host_start. The host can't drop them alone: zero them if they are private
++ * and anonymous. Shared pages keep their content on Linux too. Those of a
++ * private file mapping should be read from the file again; they (wrongly!)
++ * keep their content, as where passthrough isn't possible.
++ */
++static int madvise_dontneed_frag(vaddr host_start, vaddr start, vaddr last)
++{
++    int host_page_size = qemu_real_host_page_size();
++    void *host = g2h_untagged(host_start);
++    int flags = 0;
++
++    for (vaddr a = start; a < last; a += TARGET_PAGE_SIZE) {
++        int f = page_get_flags(a);
++
++        if (!(f & PAGE_ANON) || (f & PAGE_SHARED)) {
++            return 0;
++        }
++    }
++    for (int i = 0; i < host_page_size; i += TARGET_PAGE_SIZE) {
++        flags |= page_get_flags(host_start + i);
++    }
++
++    if (!(flags & PAGE_WRITE) &&
++        mprotect(host, host_page_size, PROT_READ | PROT_WRITE)) {
++        return -1;
++    }
++    memset(g2h_untagged(start), 0, last - start + 1);
++    if (!(flags & PAGE_WRITE)) {
++        return mprotect(host, host_page_size, target_to_host_prot(flags));
++    }
++    return 0;
++}
++
++/*
++ * The host rounds the length up to its own page size, so with host pages
++ * larger than the guest's, pass only whole host pages through.
++ */
++static int madvise_dontneed(vaddr start, vaddr last)
++{
++    vaddr host_page_size = qemu_real_host_page_size();
++    vaddr mid = ROUND_UP(start, host_page_size);
++    vaddr end = ROUND_DOWN(last + 1, host_page_size);
++
++    if (start < mid &&
++        madvise_dontneed_frag(mid - host_page_size, start,
++                              MIN(last, mid - 1))) {
++        return -1;
++    }
++    if (mid < end &&
++        madvise(g2h_untagged(mid), end - mid, MADV_DONTNEED)) {
++        return -1;
++    }
++    if (mid <= end && end <= last) {
++        return madvise_dontneed_frag(end, end, last);
++    }
++    return 0;
++}
++
+ abi_long target_madvise(abi_ulong start, abi_ulong len_in, int advice)
+ {
+     abi_ulong len;
+@@ -1622,7 +1685,11 @@ abi_long target_madvise(abi_ulong start,
+         /* fall through */
+     case MADV_DONTNEED:
+         if (page_check_range(start, len, PAGE_PASSTHROUGH)) {
+-            ret = get_errno(madvise(g2h_untagged(start), len, advice));
++            if (advice == MADV_DONTNEED) {
++                ret = get_errno(madvise_dontneed(start, start + len - 1));
++            } else {
++                ret = get_errno(madvise(g2h_untagged(start), len, advice));
++            }
+             if ((advice == MADV_DONTNEED) && (ret == 0)) {
+                 page_reset_target_data(start, start + len - 1);
+             }
