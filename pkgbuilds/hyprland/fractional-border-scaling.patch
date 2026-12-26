@@ -1,0 +1,931 @@
+Account for rounded physical border extents on fractional scales
+
+CHyprOpenGLImpl::renderBorder rounds the border width to physical pixels
+(std::round(borderSize * scale)), while CHyprBorderDecoration reported
+the unscaled logical borderSize() as its decoration extent. On fractional
+scales such as 1.3333x or 1.8x with border_size = 2, the rendered top
+border can extend one physical pixel past the damaged area when dragging
+a floating window with omarchy-hyprland-titlebars loaded, leaving 1px
+horizontal trails behind until a full monitor repaint.
+
+Use Render::borderExtentInLogical() so layout, decoration positioning,
+and border rendering agree on the same rounded physical border width.
+
+Subtracting that fractional extent after moving the box to monitor space can
+round a border edge one pixel off at scales such as 1.25x, so shrink the box
+while it is still window-relative.
+
+Reserving whole physical pixels leaves windows with fractional logical sizes, so
+damage, opaque and blur regions have to cover the fractional edge, the
+no_screen_share box has to round to whole pixels, configure sizes are floored
+before they are compared, and subsurfaces scale to the fractional window size.
+
+Upstream, all merged after 0.57.2:
+https://github.com/hyprwm/Hyprland/pull/16928 (8e988db18d, 948ac1abcd, 4ade6e4cfc)
+https://github.com/hyprwm/Hyprland/pull/16986 (only 8535dcfdfe)
+https://github.com/hyprwm/Hyprland/pull/17190 (819428d3b)
+Drop it once the packaged release carries them.
+Refs: https://github.com/omacom/omarchy/issues/21134
+
+diff --git a/src/desktop/view/window/WindowPresentation.cpp b/src/desktop/view/window/WindowPresentation.cpp
+index 984fb05f7ac..7875cfe1bfe 100644
+--- a/src/desktop/view/window/WindowPresentation.cpp
++++ b/src/desktop/view/window/WindowPresentation.cpp
+@@ -213,6 +213,10 @@ int CWindowPresentation::borderSize() const {
+     return m_borderDecoration->borderSize();
+ }
+ 
++double CWindowPresentation::borderExtent() const {
++    return m_borderDecoration->borderExtent();
++}
++
+ void CWindowPresentation::invalidateBorderSize() {
+     m_borderDecoration->invalidateBorderSize();
+ }
+diff --git a/src/desktop/view/window/WindowPresentation.hpp b/src/desktop/view/window/WindowPresentation.hpp
+index c0db455b181..8236510ab32 100644
+--- a/src/desktop/view/window/WindowPresentation.hpp
++++ b/src/desktop/view/window/WindowPresentation.hpp
+@@ -59,6 +59,7 @@ namespace Desktop::View {
+         float                                             alphaTotalGoal() const;
+ 
+         int                                               borderSize() const;
++        double                                            borderExtent() const;
+         void                                              invalidateBorderSize();
+         bool                                              opaque() const;
+         bool                                              opaque(const Render::SWindowRenderPresentation& presentation) const;
+diff --git a/src/layout/target/WindowGeometry.cpp b/src/layout/target/WindowGeometry.cpp
+new file mode 100644
+index 00000000000..9ea6f5d3f7d
+--- /dev/null
++++ b/src/layout/target/WindowGeometry.cpp
+@@ -0,0 +1,30 @@
++#include "WindowGeometry.hpp"
++
++#include <algorithm>
++#include <cmath>
++#include <limits>
++
++static double canonicalDimension(double value) {
++    const auto INTEGER   = std::round(value);
++    const auto TOLERANCE = std::numeric_limits<float>::epsilon() * std::max(1.0, std::abs(value));
++    return std::abs(value - INTEGER) <= TOLERANCE ? INTEGER : value;
++}
++
++CBox Layout::windowContentBox(const CBox& allocation, const SBoxExtents& reserved, const Vector2D& monitorPosition, double scale) {
++    const auto OUTER        = allocation.copy().translate(-monitorPosition).scale(scale).round();
++    const auto TOP_LEFT     = (reserved.topLeft * scale).round();
++    const auto BOTTOM_RIGHT = (reserved.bottomRight * scale).round();
++
++    // Reserve whole physical pixels inside the allocation, then retain the fractional logical geometry.
++    const CBox INNER   = {OUTER.pos() + TOP_LEFT, OUTER.size() - TOP_LEFT - BOTTOM_RIGHT};
++    auto       logical = INNER.copy().scale(1.0 / scale);
++
++    // Monitor scales are floats. Do not turn an integral client size into e.g. 249.99999 and configure 249.
++    auto canonical = logical;
++    canonical.w    = canonicalDimension(logical.w);
++    canonical.h    = canonicalDimension(logical.h);
++    if (canonical.copy().scale(scale).round() == INNER)
++        logical = canonical;
++
++    return logical.translate(monitorPosition);
++}
+diff --git a/src/layout/target/WindowGeometry.hpp b/src/layout/target/WindowGeometry.hpp
+new file mode 100644
+index 00000000000..79130e00dba
+--- /dev/null
++++ b/src/layout/target/WindowGeometry.hpp
+@@ -0,0 +1,7 @@
++#pragma once
++
++#include "../../helpers/math/Math.hpp"
++
++namespace Layout {
++    CBox windowContentBox(const CBox& allocation, const SBoxExtents& reserved, const Vector2D& monitorPosition, double scale);
++}
+diff --git a/src/layout/target/WindowTarget.cpp b/src/layout/target/WindowTarget.cpp
+index f987135d707..54cb2fd09d8 100644
+--- a/src/layout/target/WindowTarget.cpp
++++ b/src/layout/target/WindowTarget.cpp
+@@ -1,4 +1,5 @@
+ #include "WindowTarget.hpp"
++#include "WindowGeometry.hpp"
+ #include "../../desktop/view/window/Window.hpp"
+ #include "../../desktop/view/window/WindowPresentation.hpp"
+ #include "../../desktop/view/window/WindowStateTracker.hpp"
+@@ -89,6 +90,15 @@ void CWindowTarget::updatePos(uint8_t flags) {
+         return;
+     }
+ 
++    const auto pixelAlignedBorder = [&](PHLWINDOW window) { return std::floor(PMONITOR->m_scale) != PMONITOR->m_scale && window->presentation().borderExtent() > 0; };
++    const auto contentBox         = [&](const CBox& allocation, PHLWINDOW window) {
++        const auto RESERVED = window->getFullWindowReservedArea();
++        if (pixelAlignedBorder(window))
++            return windowContentBox(allocation, RESERVED, PMONITOR->m_position, PMONITOR->m_scale);
++
++        return CBox{allocation.pos() + RESERVED.topLeft, allocation.size() - RESERVED.topLeft - RESERVED.bottomRight};
++    };
++
+     /* FS Handling */
+ 
+     // prevent re-setting a covering FS window's pos after it is set by the FS calls
+@@ -111,9 +121,7 @@ void CWindowTarget::updatePos(uint8_t flags) {
+ 
+             // Reserved area must be updated before this is called
+             // Reserved area for all windows in a group are owned by the leading window. Other windows are hidden anyway so this simply ensures their sizes are uniform when FSed
+-            const auto RESERVED = effectiveWindow()->getFullWindowReservedArea();
+-
+-            m_window->setBox({visualBox.pos() + RESERVED.topLeft, visualBox.size() - (RESERVED.topLeft + RESERVED.bottomRight)});
++            m_window->setBox(contentBox(visualBox, effectiveWindow()));
+         }
+ 
+         m_window->presentation().updateDecorations();
+@@ -136,8 +144,7 @@ void CWindowTarget::updatePos(uint8_t flags) {
+ 
+             // Reserved area must be updated before this is called
+             // Reserved area for all windows in a group are owned by the leading window. Other windows are hidden anyway so this simply ensures their sizes are uniform when FSed
+-            const auto RESERVED = effectiveWindow()->getFullWindowReservedArea();
+-            m_window->setBox({visualBox.pos() + RESERVED.topLeft, visualBox.size() - (RESERVED.topLeft + RESERVED.bottomRight)});
++            m_window->setBox(contentBox(visualBox, effectiveWindow()));
+         }
+ 
+         m_window->presentation().updateDecorations();
+@@ -228,9 +235,9 @@ void CWindowTarget::updatePos(uint8_t flags) {
+         }
+     }
+ 
+-    const auto RESERVED = m_window->getFullWindowReservedArea();
+-    calcPos             = calcPos + RESERVED.topLeft;
+-    calcSize            = calcSize - (RESERVED.topLeft + RESERVED.bottomRight);
++    const auto CONTENT_BOX = contentBox({calcPos, calcSize}, m_window.lock());
++    calcPos                = CONTENT_BOX.pos();
++    calcSize               = CONTENT_BOX.size();
+ 
+     Vector2D    availableSpace = calcSize;
+ 
+@@ -248,7 +255,8 @@ void CWindowTarget::updatePos(uint8_t flags) {
+     }
+ 
+     CBox wb = {calcPos, calcSize};
+-    wb.round(); // avoid rounding mess
++    if (!pixelAlignedBorder(m_window.lock()))
++        wb.round();
+ 
+     m_window->setBox(wb);
+ 
+diff --git a/src/managers/fullscreen/handler/FullscreenHandler.cpp b/src/managers/fullscreen/handler/FullscreenHandler.cpp
+index 581453663b7..fce080441e0 100644
+--- a/src/managers/fullscreen/handler/FullscreenHandler.cpp
++++ b/src/managers/fullscreen/handler/FullscreenHandler.cpp
+@@ -17,6 +17,7 @@
+ #include "../../../layout/target/Target.hpp"
+ #include "../../../layout/target/WindowGroupTarget.hpp"
+ #include "../../../layout/target/WindowTarget.hpp"
++#include "../../../layout/target/WindowGeometry.hpp"
+ 
+ #include "../../../render/Renderer.hpp"
+ #include "../../../animation/WorkspaceAnimationController.hpp"
+@@ -262,10 +263,11 @@ void IFullscreenHandler::syncTargetSizeAndPosition() {
+         const auto CURRENT_REAL_POS_GOAL  = WINDOW.get()->position(Desktop::View::IGeometric::GEOMETRIC_GOAL);
+         const auto CURRENT_REAL_SIZE_GOAL = WINDOW.get()->size(Desktop::View::IGeometric::GEOMETRIC_GOAL);
+ 
+-        const auto EXPECTED_REAL_POS  = roundedWorkArea.pos() + RESERVED.topLeft;
+-        const auto EXPECTED_REAL_SIZE = roundedWorkArea.size() - (RESERVED.topLeft + RESERVED.bottomRight);
++        auto       expectedBox = CBox{roundedWorkArea.pos() + RESERVED.topLeft, roundedWorkArea.size() - RESERVED.topLeft - RESERVED.bottomRight};
++        if (std::floor(MONITOR->m_scale) != MONITOR->m_scale && WINDOW->presentation().borderExtent() > 0)
++            expectedBox = Layout::windowContentBox(roundedWorkArea, RESERVED, MONITOR->m_position, MONITOR->m_scale);
+ 
+-        if (CURRENT_REAL_POS_GOAL != EXPECTED_REAL_POS || CURRENT_REAL_SIZE_GOAL != EXPECTED_REAL_SIZE) {
++        if (CURRENT_REAL_POS_GOAL != expectedBox.pos() || CURRENT_REAL_SIZE_GOAL != expectedBox.size()) {
+             controller()->m_windowPosSettingQueued = true;
+             LAYOUT_TARGET->setPositionGlobal(WORKSPACE->space()->workArea(FS_TARGET->floating()));
+         }
+diff --git a/src/render/OpenGL.cpp b/src/render/OpenGL.cpp
+index 6d88359757a..bde48185eb7 100644
+--- a/src/render/OpenGL.cpp
++++ b/src/render/OpenGL.cpp
+@@ -12,6 +12,7 @@
+ #include "../desktop/view/window/WindowPresentation.hpp"
+ #include "Renderer.hpp"
+ #include "SceneResources.hpp"
++#include "decorations/BorderGeometry.hpp"
+ #include "../Compositor.hpp"
+ #include "../helpers/MiscFunctions.hpp"
+ #include "../helpers/Format.hpp"
+@@ -2041,7 +2042,7 @@ void CHyprOpenGLImpl::renderBorder(CRenderContext& ctx, const CBox& box, const C
+     if (data.borderSize < 1)
+         return;
+ 
+-    int scaledBorderSize = std::round(data.borderSize * m_renderData.pMonitor->m_scale);
++    int scaledBorderSize = borderSizeInPixels(data.borderSize, m_renderData.pMonitor->m_scale);
+     scaledBorderSize     = std::round(scaledBorderSize * ctx.m_data.renderModif.combinedScale());
+ 
+     // adjust box
+@@ -2124,7 +2125,7 @@ void CHyprOpenGLImpl::renderBorder(CRenderContext& ctx, const CBox& box, const C
+     if (data.borderSize < 1)
+         return;
+ 
+-    int scaledBorderSize = std::round(data.borderSize * m_renderData.pMonitor->m_scale);
++    int scaledBorderSize = borderSizeInPixels(data.borderSize, m_renderData.pMonitor->m_scale);
+     scaledBorderSize     = std::round(scaledBorderSize * ctx.m_data.renderModif.combinedScale());
+ 
+     // adjust box
+diff --git a/src/render/decorations/BorderGeometry.cpp b/src/render/decorations/BorderGeometry.cpp
+new file mode 100644
+index 00000000000..0c71e7155bd
+--- /dev/null
++++ b/src/render/decorations/BorderGeometry.cpp
+@@ -0,0 +1,14 @@
++#include "BorderGeometry.hpp"
++
++#include <cmath>
++#include <hyprutils/memory/Casts.hpp>
++
++using namespace Hyprutils::Memory;
++
++int Render::borderSizeInPixels(int borderSize, float scale) {
++    return sc<int>(std::round(borderSize * scale));
++}
++
++double Render::borderExtentInLogical(int borderSize, float scale) {
++    return borderSizeInPixels(borderSize, scale) / sc<double>(scale);
++}
+diff --git a/src/render/decorations/BorderGeometry.hpp b/src/render/decorations/BorderGeometry.hpp
+new file mode 100644
+index 00000000000..418bd4faa32
+--- /dev/null
++++ b/src/render/decorations/BorderGeometry.hpp
+@@ -0,0 +1,6 @@
++#pragma once
++
++namespace Render {
++    int    borderSizeInPixels(int borderSize, float scale);
++    double borderExtentInLogical(int borderSize, float scale);
++}
+diff --git a/src/render/decorations/CHyprBorderDecoration.cpp b/src/render/decorations/CHyprBorderDecoration.cpp
+index 79b60d18254..d14f095655c 100644
+--- a/src/render/decorations/CHyprBorderDecoration.cpp
++++ b/src/render/decorations/CHyprBorderDecoration.cpp
+@@ -1,4 +1,5 @@
+ #include "CHyprBorderDecoration.hpp"
++#include "BorderGeometry.hpp"
+ #include "../../desktop/view/window/WindowGroupMembership.hpp"
+ #include "../../desktop/view/window/WindowPresentation.hpp"
+ #include "../../Compositor.hpp"
+@@ -19,12 +20,9 @@ CHyprBorderDecoration::CHyprBorderDecoration(PHLWINDOW pWindow) :
+ }
+ 
+ SDecorationPositioningInfo CHyprBorderDecoration::getPositioningInfo() {
+-    const auto BORDERSIZE = borderSize();
++    const auto BORDERSIZE = borderExtent();
+     m_extents             = {{BORDERSIZE, BORDERSIZE}, {BORDERSIZE, BORDERSIZE}};
+ 
+-    if (doesntWantBorders())
+-        m_extents = {{}, {}};
+-
+     SDecorationPositioningInfo info;
+     info.priority       = 10000;
+     info.policy         = DECORATION_POSITION_STICKY;
+@@ -58,7 +56,10 @@ void CHyprBorderDecoration::draw(Render::CRenderContext& ctx, PHLMONITOR pMonito
+     if (m_assignedGeometry.width < m_extents.topLeft.x + 1 || m_assignedGeometry.height < m_extents.topLeft.y + 1)
+         return;
+ 
+-    CBox windowBox = assignedBoxGlobal(presentation).translate(-pMonitor->m_position + presentation.floatingOffset).expand(-borderSize()).scale(pMonitor->m_scale).round();
++    // Shrink while still window-relative, so the fractional extent cancels out exactly before rounding.
++    const auto ORIGIN = g_pDecorationPositioner->getEdgeDefinedPoint(DECORATION_EDGE_BOTTOM | DECORATION_EDGE_LEFT | DECORATION_EDGE_RIGHT | DECORATION_EDGE_TOP, m_window) +
++        presentation.workspaceOffset + presentation.floatingOffset - pMonitor->m_position;
++    CBox windowBox = m_assignedGeometry.copy().expand(-m_extents.topLeft.x).translate(ORIGIN).scale(pMonitor->m_scale).round();
+ 
+     if (windowBox.width < 1 || windowBox.height < 1)
+         return;
+@@ -96,15 +97,12 @@ eDecorationType CHyprBorderDecoration::getDecorationType() {
+ }
+ 
+ void CHyprBorderDecoration::updateWindow(PHLWINDOW) {
+-    auto borderSize = this->borderSize();
++    const auto EXTENT = borderExtent();
+ 
+-    if (borderSize == m_lastBorderSize)
++    if (EXTENT == m_lastBorderExtent)
+         return;
+ 
+-    if (borderSize <= 0 && m_lastBorderSize <= 0)
+-        return;
+-
+-    m_lastBorderSize = borderSize;
++    m_lastBorderExtent = EXTENT;
+ 
+     g_pDecorationPositioner->repositionDeco(this);
+ }
+@@ -230,6 +228,14 @@ void CHyprBorderDecoration::invalidateBorderSize() {
+     m_borderSizeCacheDirty = true;
+ }
+ 
+-bool CHyprBorderDecoration::doesntWantBorders() {
++double CHyprBorderDecoration::borderExtent() const {
++    if (doesntWantBorders())
++        return 0;
++
++    const auto PMONITOR = m_window->m_monitor.lock();
++    return Render::borderExtentInLogical(borderSize(), PMONITOR ? PMONITOR->m_scale : 1.F);
++}
++
++bool CHyprBorderDecoration::doesntWantBorders() const {
+     return m_window->backend().traits().suggestsNoBorder || borderSize() == 0 || !m_window->m_ruleApplicator->decorate().valueOrDefault();
+ }
+diff --git a/src/render/decorations/CHyprBorderDecoration.hpp b/src/render/decorations/CHyprBorderDecoration.hpp
+index 0fbf94d9c7e..3dee17b8377 100644
+--- a/src/render/decorations/CHyprBorderDecoration.hpp
++++ b/src/render/decorations/CHyprBorderDecoration.hpp
+@@ -32,6 +32,7 @@ class CHyprBorderDecoration : public IHyprWindowDecoration {
+     virtual void                       onWindowFocus() override;
+ 
+     int                                borderSize() const;
++    double                             borderExtent() const;
+     void                               invalidateBorderSize();
+ 
+   private:
+@@ -42,7 +43,7 @@ class CHyprBorderDecoration : public IHyprWindowDecoration {
+ 
+     CBox                        m_assignedGeometry = {0};
+ 
+-    int                         m_lastBorderSize = -1;
++    double                      m_lastBorderExtent = -1;
+ 
+     CAnimatedDecorationGradient m_gradient;
+     mutable int                 m_cachedBorderSize     = -1;
+@@ -50,5 +51,5 @@ class CHyprBorderDecoration : public IHyprWindowDecoration {
+ 
+     CBox                        assignedBoxGlobal();
+     CBox                        assignedBoxGlobal(const Render::SWindowRenderPresentation& presentation);
+-    bool                        doesntWantBorders();
++    bool                        doesntWantBorders() const;
+ };
+diff --git a/src/render/decorations/DecorationPositioner.cpp b/src/render/decorations/DecorationPositioner.cpp
+index 38849677269..44a47d69860 100644
+--- a/src/render/decorations/DecorationPositioner.cpp
++++ b/src/render/decorations/DecorationPositioner.cpp
+@@ -149,7 +149,7 @@ void CDecorationPositioner::onWindowUpdate(PHLWINDOW pWindow) {
+     CBox wb = pWindow->getWindowMainSurfaceBox();
+ 
+     // calc reserved
+-    float reservedXL = 0, reservedYT = 0, reservedXR = 0, reservedYB = 0;
++    double reservedXL = 0, reservedYT = 0, reservedXR = 0, reservedYB = 0;
+     for (size_t i = 0; i < datas.size(); ++i) {
+         auto* const wd = datas[i];
+ 
+@@ -173,7 +173,7 @@ void CDecorationPositioner::onWindowUpdate(PHLWINDOW pWindow) {
+ 
+     WINDOWDATA->reserved = {{reservedXL, reservedYT}, {reservedXR, reservedYB}};
+ 
+-    float stickyOffsetXL = 0, stickyOffsetYT = 0, stickyOffsetXR = 0, stickyOffsetYB = 0;
++    double stickyOffsetXL = 0, stickyOffsetYT = 0, stickyOffsetXR = 0, stickyOffsetYB = 0;
+ 
+     for (size_t i = 0; i < datas.size(); ++i) {
+         auto* const wd = datas[i];
+diff --git a/src/desktop/view/Subsurface.cpp b/src/desktop/view/Subsurface.cpp
+index 649b0ac..3715f93 100644
+--- a/src/desktop/view/Subsurface.cpp
++++ b/src/desktop/view/Subsurface.cpp
+@@ -1,4 +1,5 @@
+ #include "Subsurface.hpp"
++#include "../../render/SurfaceGeometry.hpp"
+ #include "../state/FocusState.hpp"
+ #include "window/Window.hpp"
+ #include "../../config/ConfigValue.hpp"
+@@ -334,6 +335,10 @@ Vector2D CSubsurface::coordsGlobal() const {
+     return coords;
+ }
+ 
++Vector2D CSubsurface::renderScale() const {
++    return Render::windowSubsurfaceScale(m_windowParent.lock());
++}
++
+ void CSubsurface::initExistingSubsurfaces(SP<CWLSurfaceResource> pSurface) {
+     for (auto const& s : pSurface->m_subsurfaces) {
+         if (!s || s->m_surface->m_hlSurface /* already assigned */)
+diff --git a/src/desktop/view/Subsurface.hpp b/src/desktop/view/Subsurface.hpp
+index 6940696..e2de91e 100644
+--- a/src/desktop/view/Subsurface.hpp
++++ b/src/desktop/view/Subsurface.hpp
+@@ -40,6 +40,7 @@ namespace Desktop::View {
+ 
+         Vector2D                       coordsRelativeToParent() const;
+         Vector2D                       coordsGlobal() const;
++        Vector2D                       renderScale() const;
+         size_t                         allChildrenCount() const;
+         size_t                         allMappedChildrenCount() const;
+ 
+diff --git a/src/desktop/view/WLSurface.cpp b/src/desktop/view/WLSurface.cpp
+index f9d51ca..917faea 100644
+--- a/src/desktop/view/WLSurface.cpp
++++ b/src/desktop/view/WLSurface.cpp
+@@ -1,4 +1,5 @@
+ #include "WLSurface.hpp"
++#include "../../render/SurfaceDamage.hpp"
+ #include "LayerSurface.hpp"
+ #include "window/Window.hpp"
+ #include "../../protocols/core/Compositor.hpp"
+@@ -132,7 +133,7 @@ CRegion CWLSurface::computeDamage(const std::optional<CBox>& box) const {
+     damage.scale(SURFSIZE / BUFSIZE);
+ 
+     if (boxSize)
+-        damage.intersect(CBox{{}, boxSize.value()});
++        Render::clipSurfaceDamage(damage, *boxSize);
+ 
+     return damage;
+ }
+diff --git a/src/desktop/view/window/WaylandBackend.cpp b/src/desktop/view/window/WaylandBackend.cpp
+index ab58a48..3e7f0bc 100644
+--- a/src/desktop/view/window/WaylandBackend.cpp
++++ b/src/desktop/view/window/WaylandBackend.cpp
+@@ -307,12 +307,12 @@ void CWaylandBackend::configure(const CBox& logicalBox, PHLMONITOR preferredMoni
+     if (!TOPLEVEL)
+         return;
+ 
+-    const auto CLIENT_BOX = logicalToClient(logicalBox, preferredMonitor);
+-    if (!force && m_pendingReportedSize == CLIENT_BOX.size())
++    const auto CLIENT_SIZE = logicalToClient(logicalBox, preferredMonitor).size().floor();
++    if (!force && m_pendingReportedSize == CLIENT_SIZE)
+         return;
+ 
+-    m_pendingReportedSize = CLIENT_BOX.size();
+-    m_configureAcks.add(TOPLEVEL->setSize(CLIENT_BOX.size()), CLIENT_BOX.size().floor());
++    m_pendingReportedSize = CLIENT_SIZE;
++    m_configureAcks.add(TOPLEVEL->setSize(CLIENT_SIZE), CLIENT_SIZE);
+ }
+ 
+ void CWaylandBackend::acknowledgeConfigure(const CBox& clientBox) {
+diff --git a/src/managers/screenshare/ScreenshareFrame.cpp b/src/managers/screenshare/ScreenshareFrame.cpp
+index 67e3381..e248e93 100644
+--- a/src/managers/screenshare/ScreenshareFrame.cpp
++++ b/src/managers/screenshare/ScreenshareFrame.cpp
+@@ -303,6 +303,7 @@ void CScreenshareFrame::renderMonitor(Render::CRenderContext& ctx) {
+         const auto noScreenShareBox = CBox{REALPOS.x, REALPOS.y, std::max(REALSIZE.x, 5.0), std::max(REALSIZE.y, 5.0)}
+                                           .translate(-PMONITOR->m_position)
+                                           .scale(PMONITOR->m_scale)
++                                          .round()
+                                           .translate(-m_session->m_captureBox.pos());
+ 
+         // seems like rounding doesn't play well with how we manipulate the box position to render regions causing the window to leak through
+diff --git a/src/render/Renderer.cpp b/src/render/Renderer.cpp
+index 7dcf0b2..f44cd82 100644
+--- a/src/render/Renderer.cpp
++++ b/src/render/Renderer.cpp
+@@ -1,4 +1,6 @@
+ #include "Renderer.hpp"
++#include "../desktop/view/Subsurface.hpp"
++#include "SurfaceDamage.hpp"
+ #include "../Compositor.hpp"
+ #include "../helpers/math/Math.hpp"
+ #include <algorithm>
+@@ -3024,11 +3026,17 @@ void IHyprRenderer::damageSurface(SP<CWLSurfaceResource> pSurface, double x, dou
+     if (scale != 1.0)
+         damageBox.scale(scale);
+ 
+-    damageBox.translate({x, y});
+-
+-    const auto EXTENTS = damageBox.getExtents();
+-
+-    CRegion    damageBoxForEach;
++    Vector2D position = {x, y};
++    if (const auto SUBSURFACE = Desktop::View::CSubsurface::fromView(WLSURF->view())) {
++        const auto PROJECTION = SUBSURFACE->renderScale();
++        if (PROJECTION != Vector2D{1, 1}) {
++            // Match the window-local offset and size used by CSurfacePassElement.
++            position += SUBSURFACE->coordsRelativeToParent() * (PROJECTION - Vector2D{1, 1});
++            damageBox.scale(PROJECTION);
++            clipSurfaceDamage(damageBox, pSurface->m_current.size * PROJECTION);
++        }
++    }
++    const auto EXTENTS = damageBox.getExtents().translate(position);
+ 
+     for (auto const& m : State::monitorState()->monitors()) {
+         if (!m->m_output)
+@@ -3036,17 +3044,13 @@ void IHyprRenderer::damageSurface(SP<CWLSurfaceResource> pSurface, double x, dou
+         if (!EXTENTS.overlaps(m->logicalBox()))
+             continue;
+ 
+-        damageBoxForEach.set(damageBox);
+-        damageBoxForEach.translate({-m->m_position.x, -m->m_position.y}).scale(m->m_scale);
+-
+-        m->addDamage(damageBoxForEach);
++        m->addDamage(surfaceDamageToPixels(damageBox, position - m->m_position, m->m_scale));
+     }
+ 
+     static auto PLOGDAMAGE = CConfigValue<Config::INTEGER>("debug:log_damage");
+ 
+     if (*PLOGDAMAGE)
+-        LOG(Log::DEBUG, "Damage: Surface (extents): xy: {}, {} wh: {}, {}", damageBox.pixman()->extents.x1, damageBox.pixman()->extents.y1,
+-            damageBox.pixman()->extents.x2 - damageBox.pixman()->extents.x1, damageBox.pixman()->extents.y2 - damageBox.pixman()->extents.y1);
++        LOG(Log::DEBUG, "Damage: Surface (extents): xy: {}, {} wh: {}, {}", EXTENTS.x, EXTENTS.y, EXTENTS.w, EXTENTS.h);
+ }
+ 
+ void IHyprRenderer::damageWindow(PHLWINDOW pWindow, bool forceFull) {
+diff --git a/src/render/SurfaceDamage.cpp b/src/render/SurfaceDamage.cpp
+new file mode 100644
+index 0000000..c57232a
+--- /dev/null
++++ b/src/render/SurfaceDamage.cpp
+@@ -0,0 +1,31 @@
++#include "SurfaceDamage.hpp"
++
++#include <cmath>
++
++using namespace Hyprutils::Math;
++
++void Render::clipSurfaceDamage(CRegion& damage, const Vector2D& size) {
++    // An integral client size can leave a fractional logical strip covered by its projected texture.
++    if (!damage.empty() && size != size.floor()) {
++        // Whole-region unions avoid repeatedly merging individual rectangles in fragmented damage.
++        damage.add(damage.copy().translate({1, 0}));
++        damage.add(damage.copy().translate({-1, 0}));
++        damage.add(damage.copy().translate({0, 1}));
++        damage.add(damage.copy().translate({0, -1}));
++    }
++
++    damage.intersect(CBox{{}, {std::ceil(size.x), std::ceil(size.y)}});
++}
++
++CRegion Render::surfaceDamageToPixels(const CRegion& damage, const Vector2D& position, double scale) {
++    auto       pixels = damage.copy().scale(scale);
++    const auto OFFSET = position * scale;
++
++    // Cover both integer translations of a fractional origin, without quantizing it in logical space.
++    if (OFFSET.x != std::floor(OFFSET.x))
++        pixels.add(pixels.copy().translate({1, 0}));
++    if (OFFSET.y != std::floor(OFFSET.y))
++        pixels.add(pixels.copy().translate({0, 1}));
++
++    return pixels.translate(OFFSET.floor());
++}
+diff --git a/src/render/SurfaceDamage.hpp b/src/render/SurfaceDamage.hpp
+new file mode 100644
+index 0000000..be776f4
+--- /dev/null
++++ b/src/render/SurfaceDamage.hpp
+@@ -0,0 +1,8 @@
++#pragma once
++
++#include <hyprutils/math/Region.hpp>
++
++namespace Render {
++    void                     clipSurfaceDamage(Hyprutils::Math::CRegion& damage, const Hyprutils::Math::Vector2D& size);
++    Hyprutils::Math::CRegion surfaceDamageToPixels(const Hyprutils::Math::CRegion& damage, const Hyprutils::Math::Vector2D& position, double scale);
++}
+diff --git a/src/render/SurfaceGeometry.cpp b/src/render/SurfaceGeometry.cpp
+new file mode 100644
+index 0000000..10cfcc9
+--- /dev/null
++++ b/src/render/SurfaceGeometry.cpp
+@@ -0,0 +1,30 @@
++#include "SurfaceGeometry.hpp"
++#include "../desktop/view/window/Window.hpp"
++
++#include <cmath>
++
++Vector2D Render::subsurfaceScale(const Vector2D& windowSize, const Vector2D& reportedSize, bool animating) {
++    const auto axis = [animating](double size, double reported) {
++        if (reported <= 0 || size <= 0 || !std::isfinite(size) || !std::isfinite(reported))
++            return 1.0;
++
++        // Wayland configures are integral. Preserve the fractional remainder of a
++        // settled allocation, without stretching clients that chose another size.
++        if (!animating && std::floor(size) != reported)
++            return 1.0;
++
++        return size / reported;
++    };
++    return {axis(windowSize.x, reportedSize.x), axis(windowSize.y, reportedSize.y)};
++}
++
++Vector2D Render::windowSubsurfaceScale(PHLWINDOW window) {
++    if (!window)
++        return {1, 1};
++
++    const bool ANIMATING = window->sizeAnimation()->isBeingAnimated();
++    if (!ANIMATING && window->backend().isX11())
++        return {1, 1};
++
++    return subsurfaceScale(window->size(Desktop::View::IGeometric::GEOMETRIC_CURRENT), window->backend().reportedSize(), ANIMATING);
++}
+diff --git a/src/render/SurfaceGeometry.hpp b/src/render/SurfaceGeometry.hpp
+new file mode 100644
+index 0000000..5445410
+--- /dev/null
++++ b/src/render/SurfaceGeometry.hpp
+@@ -0,0 +1,9 @@
++#pragma once
++
++#include "../desktop/DesktopTypes.hpp"
++#include <hyprutils/math/Vector2D.hpp>
++
++namespace Render {
++    Hyprutils::Math::Vector2D subsurfaceScale(const Hyprutils::Math::Vector2D& windowSize, const Hyprutils::Math::Vector2D& reportedSize, bool animating);
++    Hyprutils::Math::Vector2D windowSubsurfaceScale(PHLWINDOW window);
++}
+diff --git a/src/render/pass/Pass.cpp b/src/render/pass/Pass.cpp
+index 913be94..e522809 100644
+--- a/src/render/pass/Pass.cpp
++++ b/src/render/pass/Pass.cpp
+@@ -1,6 +1,7 @@
+ #include "Pass.hpp"
+ #include "../SceneResources.hpp"
+ #include "../OpenGL.hpp"
++#include "../transformer/Transformer.hpp"
+ #include <algorithm>
+ #include <ranges>
+ #include "../../Compositor.hpp"
+@@ -58,7 +59,7 @@ void CRenderPass::simplify(CRenderContext& ctx, bool willBlur, const CRegion& li
+             continue;
+         }
+ 
+-        auto bb = bb1->scale(pMonitor->m_scale);
++        const auto bb = pixelBoxForLogical(*bb1, pMonitor->m_scale);
+ 
+         // drop if empty
+         if (CRegion copy = newDamage.copy(); copy.intersect(bb).empty()) {
+@@ -105,7 +106,7 @@ void CRenderPass::simplify(CRenderContext& ctx, bool willBlur, const CRegion& li
+             const auto BB = el2.element->boundingBox(ctx);
+             RASSERT(BB, "No bounding box for an element with live blur is illegal");
+ 
+-            m_totalLiveBlurRegion.add(BB->copy().scale(pMonitor->m_scale));
++            m_totalLiveBlurRegion.add(pixelBoxForLogical(*BB, pMonitor->m_scale));
+         }
+     }
+ }
+@@ -156,7 +157,7 @@ CRegion CRenderPass::render(CRenderContext& ctx, const CRegion& damage_) {
+             willBlur      = true;
+             const auto BB = el.element->boundingBox(ctx);
+             RASSERT(BB, "No bounding box for an element with live blur is illegal");
+-            blurRegion.add(*BB);
++            blurRegion.add(pixelBoxForLogical(*BB, pMonitor->m_scale));
+         }
+ 
+         if (el.element->needsPrecomputeBlurCached)
+@@ -203,8 +204,6 @@ CRegion CRenderPass::render(CRenderContext& ctx, const CRegion& damage_) {
+     // precompute the expanded live blur region for simplify() to use
+     CRegion liveBlurRegion;
+     if (willBlur && !*PDEBUGPASS) {
+-        blurRegion.scale(pMonitor->m_scale);
+-
+         // save a copy for simplify's occlusion test before we mutate for damage expansion
+         liveBlurRegion = blurRegion.copy();
+         g_pHyprRenderer->expandBlurDamage(liveBlurRegion, 2.F);
+@@ -262,7 +261,7 @@ CRegion CRenderPass::render(CRenderContext& ctx, const CRegion& damage_) {
+         else {
+             auto box = BB->copy().scale(pMonitor->m_scale);
+             ctx.m_data.renderModif.applyToBox(box);
+-            animatedBlurDamage.add(box);
++            animatedBlurDamage.add(pixelBoxForLogical(box, 1.0));
+         }
+ 
+         usesPrecomputedBlur = usesPrecomputedBlur || el.element->needsPrecomputeBlurCached;
+diff --git a/src/render/pass/SurfacePassElement.cpp b/src/render/pass/SurfacePassElement.cpp
+index a67f1e5..f08fa66 100644
+--- a/src/render/pass/SurfacePassElement.cpp
++++ b/src/render/pass/SurfacePassElement.cpp
+@@ -7,10 +7,12 @@
+ #include "../../managers/input/InputManager.hpp"
+ #include "../../layout/LayoutManager.hpp"
+ #include "../Renderer.hpp"
++#include "../SurfaceGeometry.hpp"
+ 
+ #include <hyprutils/math/Box.hpp>
+ #include <hyprutils/math/Vector2D.hpp>
+ #include <hyprutils/utils/ScopeGuard.hpp>
++#include <cmath>
+ using namespace Hyprutils::Utils;
+ 
+ CSurfacePassElement::CSurfacePassElement(const CSurfacePassElement::SRenderData& data_) : m_data(data_) {
+@@ -27,6 +29,7 @@ CBox CSurfacePassElement::getTexBox() {
+     auto         PSURFACE                    = Desktop::View::CWLSurface::fromResource(m_data.surface);
+ 
+     CBox         windowBox;
++    auto         localPos = m_data.localPos;
+     if (m_data.surface && m_data.mainSurface) {
+         windowBox = {sc<int>(outputX) + m_data.pos.x + m_data.localPos.x, sc<int>(outputY) + m_data.pos.y + m_data.localPos.y, m_data.w, m_data.h};
+ 
+@@ -56,22 +59,20 @@ CBox CSurfacePassElement::getTexBox() {
+ 
+         windowBox = {sc<int>(outputX) + m_data.pos.x + m_data.localPos.x, sc<int>(outputY) + m_data.pos.y + m_data.localPos.y, std::max(sc<float>(SURFSIZE.x), 2.F),
+                      std::max(sc<float>(SURFSIZE.y), 2.F)};
+-        if (m_data.pWindow && m_data.pWindow->sizeAnimation()->isBeingAnimated() && m_data.surface && !m_data.mainSurface && m_data.squishOversized /* subsurface */) {
+-            // adjust subsurfaces to the window
+-            const auto REPORTED = m_data.pWindow->backend().reportedSize();
+-            if (REPORTED.x != 0 && REPORTED.y != 0) {
+-                const auto REALSIZE = m_data.pWindow->size(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
+-                windowBox.width     = (windowBox.width / REPORTED.x) * REALSIZE.x;
+-                windowBox.height    = (windowBox.height / REPORTED.y) * REALSIZE.y;
+-            }
++        if (m_data.pWindow && m_data.squishOversized && !m_data.popup) {
++            const auto SCALE = Render::windowSubsurfaceScale(m_data.pWindow);
++            localPos         = m_data.localPos * SCALE;
++            windowBox.translate(localPos - m_data.localPos);
++            windowBox.w *= SCALE.x;
++            windowBox.h *= SCALE.y;
+         }
+     }
+ 
+     if (m_data.squishOversized) {
+-        if (m_data.localPos.x + windowBox.width > m_data.w)
+-            windowBox.width = m_data.w - m_data.localPos.x;
+-        if (m_data.localPos.y + windowBox.height > m_data.h)
+-            windowBox.height = m_data.h - m_data.localPos.y;
++        if (localPos.x + windowBox.width > m_data.w)
++            windowBox.width = m_data.w - localPos.x;
++        if (localPos.y + windowBox.height > m_data.h)
++            windowBox.height = m_data.h - localPos.y;
+     }
+ 
+     m_cachedTexBox = windowBox;
+@@ -126,14 +127,50 @@ CRegion CSurfacePassElement::opaqueRegion(Render::CRenderContext& ctx) {
+     if (ALPHA < 1.F)
+         return {};
+ 
++    const auto opaqueBox = [this](CBox box) -> CBox {
++        box.expand(-m_data.rounding);
++
++        // Only claim fully covered logical pixels, after all fractional transforms.
++        const double left = std::ceil(box.x), top = std::ceil(box.y);
++        const double right = std::floor(box.x + box.w), bottom = std::floor(box.y + box.h);
++        if (right > left && bottom > top)
++            return {left, top, right - left, bottom - top};
++        return {};
++    };
++
+     if (m_data.surface && m_data.surface->m_current.size == Vector2D{m_data.w, m_data.h}) {
+-        CRegion    opaqueSurf = m_data.surface->m_current.opaque.copy().intersect(CBox{{}, {m_data.w, m_data.h}});
+-        const auto texBox     = getTexBox();
+-        opaqueSurf.scale(texBox.size() / Vector2D{m_data.w, m_data.h});
+-        return opaqueSurf.translate(m_data.pos + m_data.localPos - m_data.pMonitor->m_position).expand(-m_data.rounding);
++        if (m_data.w <= 0 || m_data.h <= 0)
++            return {};
++
++        const auto texBox = getTexBox();
++        const auto size   = Vector2D{m_data.w, m_data.h};
++        const auto scale  = texBox.size() / size;
++        auto       rects  = m_data.surface->m_current.opaque.getRects();
++        size_t     count  = 0;
++        for (const auto& rect : rects) {
++            auto box = CBox(rect.x1, rect.y1, rect.x2 - rect.x1, rect.y2 - rect.y1).intersection(CBox{{}, size});
++            box      = opaqueBox(box.scale(scale).translate(texBox.pos()));
++            if (box.empty())
++                continue;
++
++            rects[count++] = {
++                .x1 = sc<int32_t>(box.x),
++                .y1 = sc<int32_t>(box.y),
++                .x2 = sc<int32_t>(box.x + box.w),
++                .y2 = sc<int32_t>(box.y + box.h),
++            };
++        }
++
++        if (count == 0)
++            return {};
++
++        pixman_region32_t opaque = {};
++        const bool        valid  = pixman_region32_init_rects(&opaque, rects.data(), sc<int>(count));
++        CScopeGuard       cleanup{[&opaque] { pixman_region32_fini(&opaque); }};
++        return valid ? CRegion{&opaque} : CRegion{};
+     }
+ 
+-    return m_data.texture && m_data.texture->m_opaque ? boundingBox(ctx)->expand(-m_data.rounding) : CRegion{};
++    return m_data.texture && m_data.texture->m_opaque ? CRegion{opaqueBox(*boundingBox(ctx))} : CRegion{};
+ }
+ 
+ CRegion CSurfacePassElement::visibleRegion(Render::CRenderContext& ctx, bool& cancel) {
+@@ -173,7 +210,7 @@ CRegion CSurfacePassElement::visibleRegion(Render::CRenderContext& ctx, bool& ca
+     texBox.round();
+ 
+     visibleRegion.scale((Vector2D(1, 1) / (uvBR - uvTL)) * (texBox.size() / bufferSize));
+-    visibleRegion.translate((m_data.pos + m_data.localPos - m_data.pMonitor->m_position) * m_data.pMonitor->m_scale);
++    visibleRegion.translate(texBox.pos());
+ 
+     return visibleRegion;
+ }
+diff --git a/tests/helpers/WindowGeometry.cpp b/tests/helpers/WindowGeometry.cpp
+new file mode 100644
+index 00000000000..8458118d1ea
+--- /dev/null
++++ b/tests/helpers/WindowGeometry.cpp
+@@ -0,0 +1,119 @@
++#include <layout/target/WindowGeometry.hpp>
++#include <render/decorations/BorderGeometry.hpp>
++
++#include <gtest/gtest.h>
++#include <tuple>
++
++static SBoxExtents borderExtents(int borderSize, float scale) {
++    const auto EXTENT = Render::borderExtentInLogical(borderSize, scale);
++    return {{EXTENT, EXTENT}, {EXTENT, EXTENT}};
++}
++
++static CBox pixelBox(CBox box, double scale, const Vector2D& monitorPosition = {}) {
++    return box.translate(-monitorPosition).scale(scale).round();
++}
++
++TEST(WindowGeometry, FractionalBordersFitFourKWorkArea) {
++    const CBox ALLOCATION = {0, 30, 2560, 1410};
++    const auto CONTENT    = Layout::windowContentBox(ALLOCATION, borderExtents(1, 1.5), {}, 1.5);
++    const auto PIXELS     = pixelBox(CONTENT, 1.5);
++
++    EXPECT_EQ(PIXELS, CBox(2, 47, 3836, 2111));
++    EXPECT_EQ(PIXELS.copy().expand(2), pixelBox(ALLOCATION, 1.5));
++    EXPECT_EQ(CONTENT.size().floor(), Vector2D(2557, 1407));
++    EXPECT_EQ((CONTENT.size().floor() * 1.5).round(), PIXELS.size());
++}
++
++TEST(WindowGeometry, OddBarReservationKeepsBothVerticalBorders) {
++    const CBox ALLOCATION = {0, 31, 2560, 1409};
++    const auto CONTENT    = Layout::windowContentBox(ALLOCATION, borderExtents(1, 1.5), {}, 1.5);
++    const auto PIXELS     = pixelBox(CONTENT, 1.5);
++
++    EXPECT_EQ(PIXELS, CBox(2, 49, 3836, 2109));
++    EXPECT_EQ(PIXELS.copy().expand(2), pixelBox(ALLOCATION, 1.5));
++}
++
++TEST(WindowGeometry, QuarterScalePreservesVisibleGeometry) {
++    const CBox ALLOCATION = {0, 30, 2048, 1122};
++    const auto CONTENT    = Layout::windowContentBox(ALLOCATION, borderExtents(1, 1.25), {}, 1.25);
++
++    EXPECT_EQ(pixelBox(CONTENT, 1.25), pixelBox(ALLOCATION.copy().expand(-1), 1.25));
++    EXPECT_EQ(pixelBox(CONTENT, 1.25).expand(1), pixelBox(ALLOCATION, 1.25));
++    EXPECT_EQ(CONTENT.size().floor(), Vector2D(2046, 1120));
++}
++
++TEST(WindowGeometry, BordersStayInsideAllocationAcrossPixelPhases) {
++    for (const double scale : {1.0, 1.25, 1.5, 1.75, 2.0}) {
++        for (const int border : {0, 1, 2, 3}) {
++            for (const int offset : {0, 1, 2, 3}) {
++                SCOPED_TRACE(::testing::Message() << "scale=" << scale << " border=" << border << " offset=" << offset);
++                const CBox ALLOCATION = {offset, offset, 801, 601};
++                const auto CONTENT    = Layout::windowContentBox(ALLOCATION, borderExtents(border, scale), {}, scale);
++                const auto PIXELS     = pixelBox(CONTENT, scale);
++
++                EXPECT_EQ(PIXELS.copy().expand(Render::borderSizeInPixels(border, scale)), pixelBox(ALLOCATION, scale));
++            }
++        }
++    }
++}
++
++TEST(WindowGeometry, PixelSnappingIsMonitorLocal) {
++    const CBox LOCAL_ALLOCATION = {11, 31, 801, 601};
++    const auto EXPECTED         = pixelBox(Layout::windowContentBox(LOCAL_ALLOCATION, borderExtents(1, 1.5), {}, 1.5), 1.5);
++
++    for (const Vector2D position : {Vector2D{-2048, -173}, Vector2D{2560, 137}}) {
++        const auto CONTENT = Layout::windowContentBox(LOCAL_ALLOCATION.copy().translate(position), borderExtents(1, 1.5), position, 1.5);
++        EXPECT_EQ(pixelBox(CONTENT, 1.5, position), EXPECTED);
++    }
++}
++
++TEST(WindowGeometry, AdjacentTilesShareTheSamePhysicalBoundary) {
++    const CBox LEFT          = {0, 30, 1235, 1410};
++    const CBox RIGHT         = {1235, 30, 1325, 1410};
++    const auto RESERVED      = borderExtents(1, 1.5);
++    const auto LEFT_CONTENT  = pixelBox(Layout::windowContentBox(LEFT, RESERVED, {}, 1.5), 1.5);
++    const auto RIGHT_CONTENT = pixelBox(Layout::windowContentBox(RIGHT, RESERVED, {}, 1.5), 1.5);
++
++    EXPECT_EQ(LEFT_CONTENT.x + LEFT_CONTENT.w + 2, RIGHT_CONTENT.x - 2);
++    EXPECT_EQ(LEFT_CONTENT.copy().expand(2), pixelBox(LEFT, 1.5));
++    EXPECT_EQ(RIGHT_CONTENT.copy().expand(2), pixelBox(RIGHT, 1.5));
++}
++
++TEST(WindowGeometry, OtherDecorationReservationsRemainSeparate) {
++    const CBox ALLOCATION = {0, 30, 2560, 1410};
++    auto       reserved   = borderExtents(1, 1.5);
++    reserved.topLeft.y += 24;
++
++    const auto CONTENT = pixelBox(Layout::windowContentBox(ALLOCATION, reserved, {}, 1.5), 1.5);
++    EXPECT_EQ(CONTENT, CBox(2, 83, 3836, 2075));
++    EXPECT_EQ(CONTENT.y - 2 - 36, pixelBox(ALLOCATION, 1.5).y);
++    EXPECT_EQ(CONTENT.y + CONTENT.h + 2, 2160);
++}
++
++TEST(WindowGeometry, IntegerScalesPreserveLogicalContent) {
++    const CBox        ALLOCATION = {17, 31, 800, 600};
++    const SBoxExtents RESERVED   = {{2, 26}, {2, 2}};
++
++    for (const double scale : {1.0, 2.0, 3.0})
++        EXPECT_EQ(Layout::windowContentBox(ALLOCATION, RESERVED, {}, scale), CBox(19, 57, 796, 572));
++}
++
++TEST(WindowGeometry, FloatScaleDoesNotReduceAnIntegralClientSize) {
++    const double SCALE      = 1.2F;
++    const CBox   ALLOCATION = {0, 0, 252, 252};
++    const auto   CONTENT    = Layout::windowContentBox(ALLOCATION, borderExtents(1, SCALE), {}, SCALE);
++
++    EXPECT_EQ(CONTENT.size(), Vector2D(250, 250));
++    EXPECT_EQ(CONTENT.size().floor(), Vector2D(250, 250));
++    EXPECT_EQ(pixelBox(CONTENT, SCALE), CBox(1, 1, 300, 300));
++    EXPECT_EQ(pixelBox(CONTENT, SCALE).expand(1), pixelBox(ALLOCATION, SCALE));
++}
++
++TEST(WindowGeometry, ReservedBordersUseTheRenderersFloatRounding) {
++    for (const auto& [border, scale, expected] : {std::tuple{5, 1.3F, 7}, std::tuple{3, 7.F / 6.F, 4}}) {
++        EXPECT_EQ(Render::borderSizeInPixels(border, scale), expected);
++        const CBox ALLOCATION = {0, 0, 800, 600};
++        const auto CONTENT    = Layout::windowContentBox(ALLOCATION, borderExtents(border, scale), {}, scale);
++        EXPECT_EQ(pixelBox(CONTENT, scale).expand(expected), pixelBox(ALLOCATION, scale));
++    }
++}
