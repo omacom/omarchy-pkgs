@@ -10,6 +10,8 @@ The `pkgrel` counts N1x revisions of this package and starts again at 1 when the
 
 `7.3.8-8` carries the WCN7850 Wi-Fi 7 multi-link fixes (`3075`–`3087`). The patches are local backports of Linux submission drafts. Check for upstream equivalents when updating the kernel.
 
+`7.3.8-38` builds the Bluetooth UART driver of the Raspberry Pi 5 and Compute Module 5 (`CONFIG_SERIAL_8250_BCM7271=m`). It depends on `ARCH_BRCMSTB`, which is now on; the Broadcom set-top box drivers that option turns on by default are set off again, as no Pi 5 tree uses them.
+
 ## GB10 desktops
 
 `1099` leaves the firmware DVFSRC flag unchanged on the NVIDIA DGX Spark.
