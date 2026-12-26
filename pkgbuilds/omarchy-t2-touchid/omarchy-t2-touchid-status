@@ -1,0 +1,110 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+
+set -euo pipefail
+
+sys_root=${OMARCHY_T2_SYS_ROOT:-/sys}
+dev_root=${OMARCHY_T2_DEV_ROOT:-/dev}
+pam_dir=${OMARCHY_T2_PAM_DIR:-/etc/pam.d}
+running_kernel=$(uname -r)
+
+t2_hw="absent"
+for path in "$sys_root"/bus/pci/devices/*; do
+  [[ -r $path/vendor && -r $path/device ]] || continue
+  if [[ $(<"$path/vendor") == "0x106b" && $(<"$path/device") == "0x1802" ]]; then
+    t2_hw="present (PCI 106b:1802)"
+    break
+  fi
+done
+if [[ $t2_hw == "absent" ]]; then
+  for path in "$sys_root"/bus/usb/devices/*/idVendor; do
+    [[ -r $path && -r ${path%/*}/idProduct ]] || continue
+    if [[ $(<"$path") == "05ac" && $(<"${path%/*}/idProduct") == "8233" ]]; then
+      t2_hw="present (USB 05ac:8233)"
+      break
+    fi
+  done
+fi
+
+if [[ -c $dev_root/smc ]] &&
+  compgen -G "$sys_root/bus/platform/drivers/macsmc-acpi/APP0001:*" >/dev/null; then
+  smc_driver="macsmc"
+elif compgen -G "$sys_root/bus/platform/drivers/macsmc-acpi/APP0001:*" >/dev/null; then
+  smc_driver="macsmc (missing /dev/smc)"
+elif compgen -G "$sys_root/bus/acpi/devices/APP0001:*/t2_sep_boot_state" >/dev/null ||
+  compgen -G "$sys_root/bus/platform/devices/applesmc*" >/dev/null; then
+  smc_driver="applesmc"
+else
+  smc_driver="none"
+fi
+
+boot_state_results=()
+for path in "$sys_root"/bus/acpi/devices/APP0001:*/t2_sep_boot_state \
+  "$sys_root"/bus/platform/devices/applesmc*/t2_sep_boot_state \
+  "$sys_root"/module/t2_sep_boot_state/parameters/result; do
+  [[ -e $path ]] || continue
+  if [[ -r $path ]]; then
+    boot_state_results+=("$(<"$path")")
+  else
+    boot_state_results+=("unavailable")
+  fi
+done
+if (( ${#boot_state_results[@]} == 0 )); then
+  boot_state="absent"
+  if [[ $smc_driver == "macsmc" ]] && modinfo -k "$running_kernel" -n t2_sep_boot_state >/dev/null 2>&1; then
+    boot_state="not loaded (t2_sep_boot_state installed on disk)"
+  fi
+elif (( ${#boot_state_results[@]} == 1 )); then
+  boot_state=${boot_state_results[0]}
+else
+  boot_state="ambiguous"
+fi
+
+transport_state="not loaded"
+if [[ -d $sys_root/module/t2_sep_transport ]]; then
+  transport_state="loaded"
+  [[ -e $dev_root/t2-aks && -e $dev_root/t2-acm ]] && transport_state="loaded (/dev/t2-aks, /dev/t2-acm)"
+elif modinfo -k "$running_kernel" -n t2_sep_transport >/dev/null 2>&1; then
+  transport_state="installed on disk (not loaded)"
+fi
+
+pam_active=()
+if [[ -f $pam_dir/sudo ]] && grep -q 't2-pam-fingerprint-ready' "$pam_dir/sudo" 2>/dev/null; then
+  pam_active+=(sudo)
+fi
+if [[ -f $pam_dir/polkit-1 ]] && grep -q 't2-pam-fingerprint-ready' "$pam_dir/polkit-1" 2>/dev/null; then
+  pam_active+=(polkit-1)
+fi
+if [[ -f $pam_dir/omarchy-lock-fingerprint ]] && grep -q 'pam_t2touch_action_prompt\.so' "$pam_dir/omarchy-lock-fingerprint" 2>/dev/null; then
+  pam_active+=(omarchy-lock-fingerprint)
+fi
+if (( ${#pam_active[@]} == 0 )); then
+  pam_state="inactive"
+else
+  pam_state="active (${pam_active[*]})"
+fi
+
+printf '%-28s %s\n' "Kernel:" "$running_kernel"
+printf '%-28s %s\n' "T2 SEP hardware:" "$t2_hw"
+printf '%-28s %s\n' "SMC driver:" "$smc_driver"
+printf '%-28s %s\n' "SEP boot state:" "$boot_state"
+printf '%-28s %s\n' "T2 transport:" "$transport_state"
+printf '%-28s %s\n' "PAM integration:" "$pam_state"
+
+for unit in \
+  t2-bridge-network.service \
+  t2-biometric-port-refresh.service \
+  t2-sep-transport.service \
+  t2-native-first-run.service \
+  t2-biometric-ready.service \
+  t2-touchid-post-reboot.service \
+  fprintd.service; do
+  state=$(systemctl is-active "$unit" 2>/dev/null || true)
+  printf '%-28s %s\n' "${unit%.service}:" "${state:-inactive}"
+done
+
+target_user=${SUDO_USER:-$(id -un)}
+if command -v fprintd-list >/dev/null 2>&1 && systemctl is-active --quiet fprintd.service 2>/dev/null; then
+  echo
+  fprintd-list "$target_user" 2>&1 || true
+fi
