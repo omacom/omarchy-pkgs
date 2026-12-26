@@ -827,8 +827,13 @@ signing key and bucket credentials: `GPG_PRIVATE_KEY`, `GPG_PASSPHRASE`,
 proof publish, manually dispatch `publish.yml` and select its `proof_run`
 checkbox. The run then writes under the `ci-proof/` scratch prefix. An
 ordinary manual dispatch and every push to `master` publish to the live
-channel paths. This setting applies only to `publish.yml`. Other workflows
-retain their own target selection.
+channel paths. This checkbox applies only to `publish.yml`.
+
+Keep `OMARCHY_PUBLISH_PREFIX` empty in the `publish` environment for live
+operations. `promote.yml`, `release-rc.yml` and `unpublish.yml` still use
+that variable. A nonempty prefix redirects those operations and suppresses
+the installer notification on promotion and RC release.
+
 The `bot-sync` environment (usable from `master` only) holds
 `PKGS_SYNC_APP_KEY`, the omarchy-pkgs-sync App's private key, and
 `bot-merge` holds `PKGS_MERGE_APP_KEY`, the omarchy-pkgs-merge App's. The

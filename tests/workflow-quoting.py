@@ -89,8 +89,9 @@ def check_publish_proof_scope():
     readme = (ROOT / "README.md").read_text()
     check("`proof_run`" in readme and "`ci-proof/`" in readme,
           "README.md: manual proof publication instructions are missing")
-    check("`OMARCHY_PUBLISH_PREFIX`" not in readme,
-          "README.md: obsolete persistent proof-prefix instructions remain")
+    check(all(f"`{name}`" in readme for name in
+              ("OMARCHY_PUBLISH_PREFIX", "promote.yml", "release-rc.yml", "unpublish.yml")),
+          "README.md: document workflows that still use the environment prefix")
 
 def check_workflow_argv_boundaries():
     with tempfile.TemporaryDirectory() as td:
