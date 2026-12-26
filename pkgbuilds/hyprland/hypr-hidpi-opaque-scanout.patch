@@ -1,0 +1,113 @@
+Fix HiDPI opaque checks, subsurface scanout, and ondemand CTM
+
+Three fixes for fullscreen direct scanout and color management on HiDPI /
+10-bit displays:
+
+1. CWindowPresentation::opaque(): compare the surface opaque region against
+   logical m_current.size (not bufferSize) and verify full coverage via region
+   subtraction so scale > 1 RGBA surfaces with a full opaque region are
+   recognized as opaque without falsely accepting rounded/hollow regions.
+2. CWindow::getSolitaryResource(): treat a single visible subsurface whose
+   declared opaque region covers its full logical size as opaque alongside
+   texture->m_opaque, allowing RGBA Vulkan/EGL subsurfaces to be scanned out
+   directly when they cover the main surface.
+3. IHyprRenderer::handleFullscreenSettings(): track direct-scanout active
+   state transitions in Renderer.cpp (keeping CMonitor plugin ABI intact) so
+   render:non_shader_cm = 2 (ondemand) applies/restores the fullscreen CTM
+   when direct scanout engages or leaves on an already-fullscreen window.
+
+diff --git a/src/desktop/view/window/Window.cpp b/src/desktop/view/window/Window.cpp
+index 0c96988..bca29a7 100644
+--- a/src/desktop/view/window/Window.cpp
++++ b/src/desktop/view/window/Window.cpp
+@@ -1127,7 +1127,20 @@ SP<CWLSurfaceResource> CWindow::getSolitaryResource() const {
+             auto surf = subsurf->m_surface.lock();
+ 
+             // check if the subsurface covers the main surface
+-            if (!surf || surf->m_subsurfaces.size() != 0 || surf->extends() != res->extends() || !surf->m_current.texture || !surf->m_current.texture->m_opaque)
++            if (!surf || surf->m_subsurfaces.size() != 0 || surf->extends() != res->extends() || !surf->m_current.texture)
++                return nullptr;
++
++            const auto surfSize   = surf->m_current.size;
++            bool       surfOpaque = surf->m_current.texture->m_opaque;
++            if (!surfOpaque && surfSize.x > 0 && surfSize.y > 0 && !surf->m_current.opaque.empty()) {
++                const auto EXTENTS = surf->m_current.opaque.getExtents();
++                if (EXTENTS.x <= 0 && EXTENTS.y <= 0 && EXTENTS.x + EXTENTS.w >= surfSize.x && EXTENTS.y + EXTENTS.h >= surfSize.y) {
++                    CRegion uncovered = CBox{{}, surfSize};
++                    uncovered.subtract(surf->m_current.opaque);
++                    surfOpaque = uncovered.empty();
++                }
++            }
++            if (!surfOpaque)
+                 return nullptr;
+ 
+             return surf;
+diff --git a/src/desktop/view/window/WindowPresentation.cpp b/src/desktop/view/window/WindowPresentation.cpp
+index 984fb05..e87b64a 100644
+--- a/src/desktop/view/window/WindowPresentation.cpp
++++ b/src/desktop/view/window/WindowPresentation.cpp
+@@ -238,12 +238,21 @@ bool CWindowPresentation::opaque(const Render::SWindowRenderPresentation& presen
+     if (m_window.backend().isX11())
+         return solitaryResource->m_current.texture->m_opaque;
+ 
+-    // TODO: this is wrong
+-    const auto EXTENTS = solitaryResource->m_current.opaque.getExtents();
+-    if (EXTENTS.w >= solitaryResource->m_current.bufferSize.x && EXTENTS.h >= solitaryResource->m_current.bufferSize.y)
++    if (solitaryResource->m_current.texture->m_opaque)
+         return true;
+ 
+-    return solitaryResource->m_current.texture->m_opaque;
++    const auto SIZE = solitaryResource->m_current.size;
++    if (SIZE.x > 0 && SIZE.y > 0 && !solitaryResource->m_current.opaque.empty()) {
++        const auto EXTENTS = solitaryResource->m_current.opaque.getExtents();
++        if (EXTENTS.x <= 0 && EXTENTS.y <= 0 && EXTENTS.x + EXTENTS.w >= SIZE.x && EXTENTS.y + EXTENTS.h >= SIZE.y) {
++            CRegion uncovered = CBox{{}, SIZE};
++            uncovered.subtract(solitaryResource->m_current.opaque);
++            if (uncovered.empty())
++                return true;
++        }
++    }
++
++    return false;
+ }
+ 
+ Render::SWindowRenderPresentation CWindowPresentation::renderPresentation() const {
+diff --git a/src/render/Renderer.cpp b/src/render/Renderer.cpp
+index 7dcf0b2..27e3def 100644
+--- a/src/render/Renderer.cpp
++++ b/src/render/Renderer.cpp
+@@ -2684,14 +2684,20 @@ void IHyprRenderer::handleFullscreenSettings(PHLMONITOR pMonitor) {
+     if (*PCT)
+         pMonitor->m_output->state->setContentType(NContentType::toDRM(FULLSCREEN_WINDOW ? FULLSCREEN_WINDOW->getContentType() : CONTENT_TYPE_NONE));
+ 
+-    if (FULLSCREEN_WINDOW != pMonitor->m_previousFSWindow || (!FULLSCREEN_WINDOW && pMonitor->m_noShaderCTM) || pMonitor->m_ctmUpdated) {
++    static std::unordered_map<const void*, bool> s_prevDSActive;
++    const bool DS_ACTIVE = !pMonitor->m_lastScanout.expired();
++    const auto prevIt    = s_prevDSActive.find(pMonitor.get());
++    const bool PREV_DS   = prevIt != s_prevDSActive.end() && prevIt->second;
++
++    if (FULLSCREEN_WINDOW != pMonitor->m_previousFSWindow || DS_ACTIVE != PREV_DS || (!FULLSCREEN_WINDOW && pMonitor->m_noShaderCTM) ||
++        pMonitor->m_ctmUpdated) {
+         const bool INTEROP  = (*PNSINTEROP == 1 || (*PNSINTEROP == 2 && FULLSCREEN_WINDOW && FULLSCREEN_WINDOW->getContentType() == CONTENT_TYPE_NONE));
+         bool       resetCTM = !FULLSCREEN_WINDOW;
+         if (FULLSCREEN_WINDOW) {
+             if (*PNONSHADER == CM_NS_IGNORE)
+                 resetCTM = true;
+-            else if (const auto FS_DESC = pMonitor->getFSImageDescription(); pMonitor->needsCM() && pMonitor->canNoShaderCM(!pMonitor->m_lastScanout.expired()) &&
+-                     FS_DESC.has_value() && (*PNONSHADER != CM_NS_ONDEMAND || !pMonitor->m_lastScanout.expired())) {
++            else if (const auto FS_DESC = pMonitor->getFSImageDescription(); pMonitor->needsCM() && pMonitor->canNoShaderCM(DS_ACTIVE) &&
++                     FS_DESC.has_value() && (*PNONSHADER != CM_NS_ONDEMAND || DS_ACTIVE)) {
+                 LOG(Log::INFO, "[CM] Updating fullscreen CTM");
+                 pMonitor->m_noShaderCTM = true;
+                 pMonitor->m_ctmUpdated  = false;
+@@ -2745,6 +2751,10 @@ void IHyprRenderer::handleFullscreenSettings(PHLMONITOR pMonitor) {
+     }
+ 
+     pMonitor->m_previousFSWindow = FULLSCREEN_WINDOW;
++    if (FULLSCREEN_WINDOW && DS_ACTIVE)
++        s_prevDSActive[pMonitor.get()] = true;
++    else
++        s_prevDSActive.erase(pMonitor.get());
+ }
+ 
+ bool IHyprRenderer::commitPendingAndDoExplicitSync(PHLMONITOR pMonitor, std::optional<Monitor::CDamageRing::CTransaction> damage, const CRegion& renderedDamage) {
