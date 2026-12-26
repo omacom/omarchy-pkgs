@@ -590,7 +590,43 @@ build_package() {
     makepkg_flags=(-cf --noconfirm --nodeps)
   fi
 
-  if PACMAN=/usr/local/bin/pacman-for-makepkg makepkg "${makepkg_flags[@]}"; then
+  local use_ccache=0
+  if [[ -n "${OMARCHY_CCACHE_DIR:-}" && -d "$OMARCHY_CCACHE_DIR" && -d /usr/lib/ccache/bin ]]; then
+    if [[ "${OMARCHY_CCACHE_READONLY:-false}" == "true" ]]; then
+      use_ccache=1
+      mkdir -p /tmp/ccache-tmp
+      export CCACHE_DIR="$OMARCHY_CCACHE_DIR"
+      export CCACHE_COMPRESS=1
+      export CCACHE_BASEDIR="$SRC_DIR"
+      export CCACHE_NOHASHDIR=1
+      export CCACHE_SLOPPINESS="include_file_ctime,include_file_mtime"
+      export CCACHE_READONLY=1
+      export CCACHE_TEMPDIR=/tmp/ccache-tmp
+      export PATH="/usr/lib/ccache/bin:$PATH"
+      echo "    ccache enabled (read-only): $CCACHE_DIR"
+    elif [[ -w "$OMARCHY_CCACHE_DIR" ]]; then
+      use_ccache=1
+      export CCACHE_DIR="$OMARCHY_CCACHE_DIR"
+      export CCACHE_MAXSIZE="${OMARCHY_CCACHE_MAXSIZE:-2G}"
+      export CCACHE_COMPRESS=1
+      export CCACHE_BASEDIR="$SRC_DIR"
+      export CCACHE_NOHASHDIR=1
+      export CCACHE_SLOPPINESS="include_file_ctime,include_file_mtime"
+      export PATH="/usr/lib/ccache/bin:$PATH"
+      ccache -z >/dev/null 2>&1 || true
+      echo "    ccache enabled: $CCACHE_DIR (max $CCACHE_MAXSIZE)"
+    else
+      echo "    ccache directory is not writable by builder; skipping ccache: $OMARCHY_CCACHE_DIR"
+    fi
+  fi
+
+  local makepkg_rc=0
+  PACMAN=/usr/local/bin/pacman-for-makepkg makepkg "${makepkg_flags[@]}" || makepkg_rc=$?
+  if (( use_ccache )); then
+    ccache -s || true
+  fi
+
+  if (( makepkg_rc == 0 )); then
     # Ensure output directory exists
     mkdir -p "$BUILD_OUTPUT_DIR"
 
