@@ -7,16 +7,25 @@ const checkStalledPrs = require('../.github/scripts/check-stalled-prs.cjs');
 
 const NOW = new Date('2026-12-26T08:00:00Z');
 
-function makePr(overrides = {}) {
+function makePr({ checkCompletedAt, state = 'SUCCESS', ...overrides } = {}) {
+  const updatedAt = overrides.updatedAt ?? '2026-12-20T08:00:00Z';
+  const rollup = state === null ? null : {
+    state,
+    contexts: {
+      nodes: checkCompletedAt === undefined
+        ? [{ completedAt: updatedAt }]
+        : (checkCompletedAt === null ? [] : [{ completedAt: checkCompletedAt }]),
+    },
+  };
   return {
     number: 100,
     title: 'Sync upstream (six-hourly): foo 1.0.0-1',
     url: 'https://github.com/omacom/omarchy-pkgs/pull/100',
     createdAt: '2026-12-20T08:00:00Z',
-    updatedAt: '2026-12-20T08:00:00Z',
+    updatedAt,
     isDraft: false,
     autoMergeRequest: null,
-    commits: { nodes: [{ commit: { statusCheckRollup: { state: 'SUCCESS' } } }] },
+    commits: { nodes: [{ commit: { statusCheckRollup: rollup } }] },
     ...overrides,
   };
 }
@@ -25,11 +34,13 @@ function fixture(t, {
   pages = [[]],
   pinnedVersion = '2.339.1',
   cloudInitContent,
-  latestRelease = {
+  releases = [{
     tag_name: 'v2.339.1',
     published_at: '2026-12-16T14:41:58Z',
     html_url: 'https://github.com/actions/runner/releases/tag/v2.339.1',
-  },
+    draft: false,
+    prerelease: false,
+  }],
   graphqlError = null,
   releaseError = null,
 } = {}) {
@@ -70,11 +81,11 @@ function fixture(t, {
     },
     rest: {
       repos: {
-        getLatestRelease: async ({ owner, repo }) => {
+        listReleases: async ({ owner, repo, page }) => {
           assert.equal(owner, 'actions');
           assert.equal(repo, 'runner');
           if (releaseError) throw releaseError;
-          return { data: latestRelease };
+          return { data: page === 1 ? releases : [] };
         },
       },
     },
@@ -115,9 +126,9 @@ test('healthy state outputs empty content and still writes step summary', async 
     pages: [[
       makePr({ number: 1, autoMergeRequest: { enabledAt: '2026-12-20T08:00:00Z' } }),
       makePr({ number: 2, updatedAt: '2026-12-25T09:00:00Z' }),
-      makePr({ number: 3, commits: { nodes: [{ commit: { statusCheckRollup: { state: 'PENDING' } } }] } }),
-      makePr({ number: 4, commits: { nodes: [{ commit: { statusCheckRollup: { state: 'EXPECTED' } } }] } }),
-      makePr({ number: 5, commits: { nodes: [{ commit: { statusCheckRollup: null } }] } }),
+      makePr({ number: 3, state: 'PENDING' }),
+      makePr({ number: 4, state: 'EXPECTED' }),
+      makePr({ number: 5, state: null }),
     ]],
   });
 
@@ -142,7 +153,7 @@ test('flags failing and error automated PRs with age and link', async t => {
         createdAt: '2026-12-16T20:00:00Z',
         updatedAt: '2026-12-16T20:00:00Z',
         autoMergeRequest: { enabledAt: '2026-12-16T20:01:00Z' },
-        commits: { nodes: [{ commit: { statusCheckRollup: { state: 'FAILURE' } } }] },
+        state: 'FAILURE',
       }),
       makePr({
         number: 3939,
@@ -150,7 +161,7 @@ test('flags failing and error automated PRs with age and link', async t => {
         url: 'https://github.com/omacom/omarchy-pkgs/pull/3939',
         createdAt: '2026-11-29T08:00:00Z',
         updatedAt: '2026-12-25T08:00:00Z',
-        commits: { nodes: [{ commit: { statusCheckRollup: { state: 'ERROR' } } }] },
+        state: 'ERROR',
       }),
     ]],
   });
@@ -165,39 +176,37 @@ test('flags failing and error automated PRs with age and link', async t => {
   assert.equal(f.summary, f.outputs.content);
 });
 
-test('flags green unarmed PRs at or over 24h and ignores under 24h or armed PRs', async t => {
+test('flags green unarmed PRs based on check completion time rather than PR comments', async t => {
   const f = fixture(t, {
     pages: [[
       makePr({
         number: 201,
         title: 'Ready unarmed exact 24h',
         url: 'https://github.com/omacom/omarchy-pkgs/pull/201',
-        updatedAt: '2026-12-25T08:00:00Z',
-        isDraft: false,
-        autoMergeRequest: null,
+        updatedAt: '2026-12-26T07:00:00Z',
+        checkCompletedAt: '2026-12-25T08:00:00Z',
       }),
       makePr({
         number: 202,
         title: 'Draft awaiting review',
         url: 'https://github.com/omacom/omarchy-pkgs/pull/202',
-        updatedAt: '2026-12-23T08:00:00Z',
+        updatedAt: '2026-12-26T07:30:00Z',
+        checkCompletedAt: '2026-12-23T08:00:00Z',
         isDraft: true,
-        autoMergeRequest: null,
       }),
       makePr({
         number: 203,
-        title: 'Fresh unarmed 23h',
+        title: 'Old PR that just turned green 2h ago',
         url: 'https://github.com/omacom/omarchy-pkgs/pull/203',
-        updatedAt: '2026-12-25T09:00:00Z',
-        isDraft: false,
-        autoMergeRequest: null,
+        createdAt: '2026-12-10T08:00:00Z',
+        updatedAt: '2026-12-20T08:00:00Z',
+        checkCompletedAt: '2026-12-26T06:00:00Z',
       }),
       makePr({
         number: 204,
         title: 'Green armed',
         url: 'https://github.com/omacom/omarchy-pkgs/pull/204',
         updatedAt: '2026-12-20T08:00:00Z',
-        isDraft: false,
         autoMergeRequest: { enabledAt: '2026-12-20T08:01:00Z' },
       }),
     ]],
@@ -221,7 +230,7 @@ test('paginates across multiple GraphQL pages using endCursor', async t => {
         title: 'Page two failure',
         url: 'https://github.com/omacom/omarchy-pkgs/pull/102',
         createdAt: '2026-12-24T08:00:00Z',
-        commits: { nodes: [{ commit: { statusCheckRollup: { state: 'FAILURE' } } }] },
+        state: 'FAILURE',
       })],
     ],
   });
@@ -243,11 +252,22 @@ test('fails closed if GraphQL reports hasNextPage without endCursor', async t =>
 test('flags stale RUNNER_VERSION when latest release is at least 14 days old', async t => {
   const f = fixture(t, {
     pinnedVersion: '2.339.2',
-    latestRelease: {
-      tag_name: 'v2.339.10',
-      published_at: '2026-12-12T08:00:00Z',
-      html_url: 'https://github.com/actions/runner/releases/tag/v2.339.10',
-    },
+    releases: [
+      {
+        tag_name: 'v2.339.10',
+        published_at: '2026-12-12T08:00:00Z',
+        html_url: 'https://github.com/actions/runner/releases/tag/v2.339.10',
+        draft: false,
+        prerelease: false,
+      },
+      {
+        tag_name: 'v2.339.2',
+        published_at: '2026-11-20T08:00:00Z',
+        html_url: 'https://github.com/actions/runner/releases/tag/v2.339.2',
+        draft: false,
+        prerelease: false,
+      },
+    ],
   });
 
   const result = await f.invoke();
@@ -261,14 +281,68 @@ test('flags stale RUNNER_VERSION when latest release is at least 14 days old', a
   assert.match(f.outputs.content, /released 2026-12-12, 14d ago/);
 });
 
+test('does not reset runner staleness age when a fresh patch release ships later', async t => {
+  const f = fixture(t, {
+    pinnedVersion: '2.339.1',
+    releases: [
+      {
+        tag_name: 'v2.340.1',
+        published_at: '2026-12-26T00:00:00Z',
+        html_url: 'https://github.com/actions/runner/releases/tag/v2.340.1',
+        draft: false,
+        prerelease: false,
+      },
+      {
+        tag_name: 'v2.340.0-pre',
+        published_at: '2026-11-01T00:00:00Z',
+        html_url: 'https://github.com/actions/runner/releases/tag/v2.340.0-pre',
+        draft: false,
+        prerelease: true,
+      },
+      {
+        tag_name: 'v2.340.0',
+        published_at: '2026-11-27T08:00:00Z',
+        html_url: 'https://github.com/actions/runner/releases/tag/v2.340.0',
+        draft: false,
+        prerelease: false,
+      },
+      {
+        tag_name: 'v2.339.1',
+        published_at: '2026-11-01T08:00:00Z',
+        html_url: 'https://github.com/actions/runner/releases/tag/v2.339.1',
+        draft: false,
+        prerelease: false,
+      },
+    ],
+  });
+
+  const result = await f.invoke();
+  assert.equal(result.runner.stale, true);
+  assert.equal(result.runner.latest, '2.340.1');
+  assert.equal(result.runner.firstNewer, '2.340.0');
+  assert.equal(result.runner.releaseDate, '2026-11-27');
+  assert.match(f.outputs.content, /behind <a href="https:\/\/github\.com\/actions\/runner\/releases\/tag\/v2\.340\.1">v2\.340\.1<\/a> \(first newer release v2\.340\.0 on 2026-11-27, 29d ago\)/);
+});
+
 test('stays quiet when newer actions/runner release is under 14 days old', async t => {
   const f = fixture(t, {
     pinnedVersion: '2.339.1',
-    latestRelease: {
-      tag_name: 'v2.340.0',
-      published_at: '2026-12-13T08:00:00Z',
-      html_url: 'https://github.com/actions/runner/releases/tag/v2.340.0',
-    },
+    releases: [
+      {
+        tag_name: 'v2.340.0',
+        published_at: '2026-12-13T08:00:00Z',
+        html_url: 'https://github.com/actions/runner/releases/tag/v2.340.0',
+        draft: false,
+        prerelease: false,
+      },
+      {
+        tag_name: 'v2.339.1',
+        published_at: '2026-11-01T08:00:00Z',
+        html_url: 'https://github.com/actions/runner/releases/tag/v2.339.1',
+        draft: false,
+        prerelease: false,
+      },
+    ],
   });
 
   const result = await f.invoke();
@@ -279,11 +353,13 @@ test('stays quiet when newer actions/runner release is under 14 days old', async
 test('stays quiet when pinned RUNNER_VERSION matches or exceeds latest', async t => {
   const f = fixture(t, {
     pinnedVersion: '2.340.0',
-    latestRelease: {
+    releases: [{
       tag_name: 'v2.339.1',
       published_at: '2026-11-01T08:00:00Z',
       html_url: 'https://github.com/actions/runner/releases/tag/v2.339.1',
-    },
+      draft: false,
+      prerelease: false,
+    }],
   });
 
   const result = await f.invoke();
@@ -312,7 +388,7 @@ test('escapes HTML metacharacters in PR titles and URLs', async t => {
         title: '<script>alert("x&y")</script>',
         url: 'https://github.com/omacom/omarchy-pkgs/pull/777?a=1&b="2"',
         createdAt: '2026-12-20T08:00:00Z',
-        commits: { nodes: [{ commit: { statusCheckRollup: { state: 'FAILURE' } } }] },
+        state: 'FAILURE',
       }),
     ]],
   });
@@ -325,11 +401,13 @@ test('escapes HTML metacharacters in PR titles and URLs', async t => {
 
 test('reads real ci/runner-cloud-init.yaml cleanly', async t => {
   const f = fixture(t, {
-    latestRelease: {
+    releases: [{
       tag_name: 'v2.0.0',
       published_at: '2020-01-01T00:00:00Z',
       html_url: 'https://github.com/actions/runner/releases/tag/v2.0.0',
-    },
+      draft: false,
+      prerelease: false,
+    }],
   });
   const realCloudInit = join(__dirname, '../ci/runner-cloud-init.yaml');
   const result = await f.invoke({ cloudInitPath: realCloudInit });

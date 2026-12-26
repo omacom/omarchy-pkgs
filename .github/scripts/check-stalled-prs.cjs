@@ -36,6 +36,17 @@ const AUTOMATED_PRS_QUERY = `query($owner: String!, $repo: String!, $cursor: Str
             commit {
               statusCheckRollup {
                 state
+                contexts(last: 100) {
+                  nodes {
+                    ... on CheckRun {
+                      completedAt
+                      startedAt
+                    }
+                    ... on StatusContext {
+                      createdAt
+                    }
+                  }
+                }
               }
             }
           }
@@ -51,6 +62,24 @@ function parseAgeMs(timestamp, nowMs, label) {
     throw new Error(`Invalid timestamp for ${label}: ${timestamp}`);
   }
   return Math.max(0, nowMs - parsed);
+}
+
+function latestCheckAgeMs(rollup, fallbackTimestamp, nowMs, label) {
+  const nodes = rollup?.contexts?.nodes;
+  if (Array.isArray(nodes)) {
+    let latestMs = -Infinity;
+    for (const node of nodes) {
+      const ts = node?.completedAt || node?.startedAt || node?.createdAt;
+      if (!ts) continue;
+      const parsed = Date.parse(ts);
+      if (Number.isNaN(parsed)) {
+        throw new Error(`Invalid check timestamp for ${label}: ${ts}`);
+      }
+      if (parsed > latestMs) latestMs = parsed;
+    }
+    if (latestMs !== -Infinity) return Math.max(0, nowMs - latestMs);
+  }
+  return parseAgeMs(fallbackTimestamp, nowMs, label);
 }
 
 function formatAge(ageMs) {
@@ -107,25 +136,59 @@ async function listAutomatedPrs(github, repo) {
 
 async function checkRunnerVersion({ github, cloudInitPath, nowMs, runnerMaxAgeDays }) {
   const pinned = readPinnedRunnerVersion(cloudInitPath);
-  const { data: release } = await github.rest.repos.getLatestRelease({
-    owner: 'actions',
-    repo: 'runner',
-  });
-  const latest = String(release?.tag_name || '').trim().replace(/^v/, '');
-  if (!latest) throw new Error('actions/runner latest release is missing tag_name');
-  if (compareSemver(latest, pinned) <= 0) {
-    return { pinned, latest, stale: false };
+  const stableReleases = [];
+  for (let page = 1; ; page++) {
+    const { data } = await github.rest.repos.listReleases({
+      owner: 'actions',
+      repo: 'runner',
+      per_page: 20,
+      page,
+    });
+    if (!Array.isArray(data)) {
+      throw new Error('Unexpected response while listing actions/runner releases');
+    }
+    let reachedPinned = false;
+    for (const rel of data) {
+      if (!rel || rel.draft || rel.prerelease) continue;
+      const version = String(rel.tag_name || '').trim().replace(/^v/, '');
+      if (!version) throw new Error('actions/runner release is missing tag_name');
+      const cmp = compareSemver(version, pinned);
+      stableReleases.push({ ...rel, version, cmp });
+      if (cmp <= 0) reachedPinned = true;
+    }
+    if (reachedPinned || data.length < 20) break;
   }
-  const publishedMs = Date.parse(release.published_at);
-  if (Number.isNaN(publishedMs)) {
-    throw new Error(`Invalid published_at for actions/runner v${latest}: ${release.published_at}`);
+  if (!stableReleases.length) {
+    throw new Error('No stable releases found for actions/runner');
   }
-  const ageMs = Math.max(0, nowMs - publishedMs);
+
+  const latest = stableReleases.reduce((best, rel) =>
+    (compareSemver(rel.version, best.version) > 0 ? rel : best));
+  const newer = stableReleases.filter(rel => rel.cmp > 0);
+  if (!newer.length) {
+    return { pinned, latest: latest.version, stale: false };
+  }
+
+  let firstNewer = null;
+  let firstNewerMs = Infinity;
+  for (const rel of newer) {
+    const publishedMs = Date.parse(rel.published_at);
+    if (Number.isNaN(publishedMs)) {
+      throw new Error(`Invalid published_at for actions/runner v${rel.version}: ${rel.published_at}`);
+    }
+    if (publishedMs < firstNewerMs) {
+      firstNewerMs = publishedMs;
+      firstNewer = rel;
+    }
+  }
+
+  const ageMs = Math.max(0, nowMs - firstNewerMs);
   return {
     pinned,
-    latest,
-    releaseDate: new Date(publishedMs).toISOString().slice(0, 10),
-    url: release.html_url || `https://github.com/actions/runner/releases/tag/v${latest}`,
+    latest: latest.version,
+    firstNewer: firstNewer.version,
+    releaseDate: new Date(firstNewerMs).toISOString().slice(0, 10),
+    url: latest.html_url || `https://github.com/actions/runner/releases/tag/v${latest.version}`,
     ageMs,
     stale: ageMs >= runnerMaxAgeDays * DAY_MS,
   };
@@ -151,12 +214,13 @@ module.exports = async function checkStalledPrs({
   const greenCutoffMs = greenMaxAgeHours * HOUR_MS;
 
   for (const pr of prs) {
-    const state = pr.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state ?? null;
+    const rollup = pr.commits?.nodes?.[0]?.commit?.statusCheckRollup;
+    const state = rollup?.state ?? null;
     if (state === 'FAILURE' || state === 'ERROR') {
       const ageMs = parseAgeMs(pr.createdAt || pr.updatedAt, nowMs, `PR #${pr.number}`);
       failingPrs.push({ ...pr, state, ageMs });
     } else if (state === 'SUCCESS' && !pr.autoMergeRequest) {
-      const ageMs = parseAgeMs(pr.updatedAt || pr.createdAt, nowMs, `PR #${pr.number}`);
+      const ageMs = latestCheckAgeMs(rollup, pr.updatedAt || pr.createdAt, nowMs, `PR #${pr.number}`);
       if (ageMs >= greenCutoffMs) {
         greenUnarmedPrs.push({ ...pr, state, ageMs });
       }
@@ -183,10 +247,12 @@ module.exports = async function checkStalledPrs({
       }
     }
     if (runner.stale) {
+      const detail = runner.firstNewer !== runner.latest
+        ? `first newer release v${escape(runner.firstNewer)} on ${escape(runner.releaseDate)}, ${formatAge(runner.ageMs)} ago`
+        : `released ${escape(runner.releaseDate)}, ${formatAge(runner.ageMs)} ago`;
       lines.push(
         `<strong>Stale runner pin:</strong> ci/runner-cloud-init.yaml pins ` +
-        `${escape(runner.pinned)}, behind ${link(runner.url, `v${runner.latest}`)} ` +
-        `(released ${escape(runner.releaseDate)}, ${formatAge(runner.ageMs)} ago).`
+        `${escape(runner.pinned)}, behind ${link(runner.url, `v${runner.latest}`)} (${detail}).`
       );
     }
     lines.push(link(runUrl, 'View run'));
