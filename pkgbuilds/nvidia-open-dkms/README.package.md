@@ -66,6 +66,9 @@ corrects `minqp444_8b`, `maxqp444_8b`, and `ofs_und8` RC parameter table entries
 And `0013-fix-dp-add-bigscreen-beyond-vr-headset-war.patch`:
 adds the Bigscreen Beyond VR headset (`0x2709:0x1234`) to `src/common/displayport/src/dp_wardatabase.cpp`, forcing 4-lane HBR2 to avoid intermittent link-training failures at 3840x1920@90Hz DSC. Carried on both architectures (`source`).
 
+And `0014-fix-rmapi-insert-dma-mapping-before-devmemorytable.patch` ([NVIDIA/open-gpu-kernel-modules#1542](https://github.com/NVIDIA/open-gpu-kernel-modules/pull/1542), fixing [#1540](https://github.com/NVIDIA/open-gpu-kernel-modules/issues/1540), via CachyOS `3fb943321130`):
+inserts the DMA mapping into `pDmaMappingList` before `DevMemoryTable` in `intermapRegisterDmaMapping()`, preventing a failed `btreeInsert()` from unlinking a live `VirtualMemory` entry (`btreeUnlink` NULL dereference or tree-cycle deadlock on the RM API lock). Carried on both architectures (`source`).
+
 Patches `0003`–`0010` are carried for ARM only (`source_aarch64`).
 
 Requires `[omarchy]` before `[extra]` and the matching `nvidia-utils` version. Omarchy carries the driver on both architectures; `nvidia-utils`'s README says why and what a driver update changes. The `linux-omarchy` recipes (x86_64 and aarch64), `linux-omarchy-eevdf` and `linux-omarchy-muqss` build the same driver into their prebuilt modules, copying the shared patches (and, for `linux-omarchy-aarch64`, the ARM patches) with an `nvidia-` prefix: update them in the same change (`tests/nvidia-open-lockstep.sh` checks them).

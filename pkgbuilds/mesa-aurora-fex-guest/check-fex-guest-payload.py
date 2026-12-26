@@ -149,7 +149,7 @@ def validate_payload(root):
     check(check_provider)
     for _, arch, libdir, elf_class, machine in ARCHITECTURES:
         check(check_icd, arch, libdir, elf_class, machine)
-        for library in ('libdisplay-info.so.3', 'libEGL_mesa.so.0', 'libGLX_mesa.so.0',
+        for library in ('libdisplay-info.so.4', 'libEGL_mesa.so.0', 'libGLX_mesa.so.0',
                         'libgbm.so.1', 'gbm/dri_gbm.so', 'dri/aurora_dri.so',
                         'dri/asahi_dri.so', 'dri/zink_dri.so', 'dri/swrast_dri.so'):
             check(Payload.elf, f'usr/{libdir}/{library}', elf_class, machine)

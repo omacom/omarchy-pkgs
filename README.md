@@ -289,7 +289,8 @@ fast-ring packages (`bin/promote-channel --fast-ring`), copying `edge`'s file
 where they are behind. Naming a fast-ring package here repairs a channel that
 never got it, such as one that joined the fast ring after its last build.
 
-EFI-signed packages (`linux-omarchy` on `x86_64`, `linux-omarchy-efi-signed` on
+EFI-signed packages (`linux-omarchy`, `linux-omarchy-eevdf`, and
+`linux-omarchy-muqss` on `x86_64`, `linux-omarchy-efi-signed` on
 `aarch64`, `systemd-boot-omarchy-signed`, and `fwupd-efi-omarchy-signed`) and
 out-of-tree kernel module packages (`linux-omarchy-modules`,
 `linux-omarchy-eevdf-modules`, `linux-omarchy-muqss-modules` on `x86_64`, and
@@ -411,7 +412,8 @@ version coherence, forward-only `vercmp` checks, dropped public SONAMEs, and
 cross-repo `*.files` collisions. It is enforced in `build-pr.yml` (`simulate` job, deferring
 declared `rebuild_on` downstream packages only on `edge`), in `publish.yml`,
 `promote.yml`, `release-rc.yml`, and `unpublish.yml` via `--simulate-world`, and across all six
-live channels every six hours in `simulate-world.yml`.
+live channels every four hours via the controller box (`simulate-world.yml`, with a six-hour
+GitHub schedule backstop).
 
 ### Check that a version is live
 
@@ -620,7 +622,8 @@ under `tests/`, and the lines of `release/owners.json` that
 `bin/release-owners` writes. Anything from a human author, or anything touching
 workflows, `test.yml` included, scripts, build tooling, an existing test, or an
 EFI-signed recipe, aarch64 EFI chain input, or module-signed recipe
-(`linux-omarchy`, `linux-omarchy-aarch64`, `linux-omarchy-dtbs`,
+(`linux-omarchy`, `linux-omarchy-eevdf`, `linux-omarchy-muqss`,
+`linux-omarchy-aarch64`, `linux-omarchy-dtbs`,
 `systemd-stub-omarchy`, `linux-omarchy-efi-signed`,
 `systemd-boot-omarchy-signed`, `fwupd-efi-omarchy-signed`,
 `linux-omarchy-modules`, `linux-omarchy-aarch64-modules`,
@@ -714,7 +717,7 @@ Details: [docs/upstream-sources.md](docs/upstream-sources.md),
 | `upstream` | Where releases come from. Mutually exclusive with an `.omarchy/upstream.sh` hook. |
 | `min_release_age` | Hold a new upstream release back this long (`"24h"`, `"2d"`). A release whose age cannot be proven fails the sync. |
 | `auto_merge` | `true` selects the hourly group in `sync-upstream.yml`; other packages are checked every 6 hours. Both groups auto-merge passing PRs. For packages that follow a moving branch, and for feeds worth shipping within the hour. Needs an upstream declaration. |
-| `lockstep` | Names a group of packages that only ever move together, such as `"nvidia"` for the NVIDIA driver and the kernels that build its modules. Their changes from one sync share a PR. |
+| `lockstep` | Names a group of packages that only ever move together, such as `"nvidia"` for the NVIDIA driver and the `linux-omarchy*-modules` recipes that build its modules. Their changes from one sync share a PR. |
 | `sync_cadence` | `"five-minute"` moves an `auto_merge` package from the hourly group to one checked every 5 minutes. For the dev packages that follow omarchy's `quattro`, so a merge reaches dev installs within minutes. |
 | `release_ring` | `fast`: publish to `rc` and `stable` on merge, not only `edge`. Only for packages that run on any channel's libraries: see [What can be on the fast ring](#what-can-be-on-the-fast-ring). Takes effect with the package's next version: bump `pkgrel` in the same PR. |
 | `pinned` | Version is set per release on the `rc` branch. Used by `omarchy` and `omarchy-settings`. |
@@ -837,3 +840,4 @@ Repository secret: `BASECAMP_CHATBOT_URL`.
 - [docs/upstream-sources.md](docs/upstream-sources.md): declaring upstream releases
 - [docs/rebuild-triggers.md](docs/rebuild-triggers.md): rebuilding when a dependency moves
 - [docs/releases.md](docs/releases.md): cutting a release, versioning rules
+- [docs/kernel-modules.md](docs/kernel-modules.md): out-of-tree kernel modules and Secure Boot signing policy
