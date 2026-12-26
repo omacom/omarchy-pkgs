@@ -1,0 +1,5178 @@
+diff --git a/arch/arm64/boot/dts/mediatek/mt8173.dtsi b/arch/arm64/boot/dts/mediatek/mt8173.dtsi
+--- a/arch/arm64/boot/dts/mediatek/mt8173.dtsi
++++ b/arch/arm64/boot/dts/mediatek/mt8173.dtsi
+@@ -56,6 +56,7 @@
+ 		opp-507000000 {
+ 			opp-hz = /bits/ 64 <507000000>;
+ 			opp-microvolt = <859000>;
++			opp-suspend;
+ 		};
+ 		opp-702000000 {
+ 			opp-hz = /bits/ 64 <702000000>;
+@@ -93,6 +94,7 @@
+ 		opp-507000000 {
+ 			opp-hz = /bits/ 64 <507000000>;
+ 			opp-microvolt = <828000>;
++			opp-suspend;
+ 		};
+ 		opp-702000000 {
+ 			opp-hz = /bits/ 64 <702000000>;
+diff --git a/arch/x86/kernel/acpi/cppc.c b/arch/x86/kernel/acpi/cppc.c
+--- a/arch/x86/kernel/acpi/cppc.c
++++ b/arch/x86/kernel/acpi/cppc.c
+@@ -5,13 +5,13 @@
+  */
+ 
+ #include <linux/bitfield.h>
+-
+ #include <linux/limits.h>
+ 
+ #include <acpi/cppc_acpi.h>
+ #include <asm/msr.h>
+ #include <asm/processor.h>
+ #include <asm/topology.h>
++#include <asm/cpu_device_id.h>
+ 
+ #define CPPC_HIGHEST_PERF_PERFORMANCE	196
+ #define CPPC_HIGHEST_PERF_PREFCORE	166
+@@ -96,31 +96,18 @@ int cpc_write_ffh(int cpunum, struct cpc_reg *reg, u64 val)
+ 
+ static void amd_set_max_freq_ratio(void)
+ {
+-	struct cppc_perf_caps perf_caps;
+-	u64 numerator, nominal_perf;
++	u64 numerator, denominator;
+ 	u64 perf_ratio;
+ 	int rc;
+ 
+-	rc = cppc_get_perf_caps(0, &perf_caps);
+-	if (rc) {
+-		pr_debug("Could not retrieve perf counters (%d)\n", rc);
+-		return;
+-	}
+-
+-	rc = amd_get_boost_ratio_numerator(0, &numerator);
++	rc = amd_get_boost_ratio(0, &numerator, &denominator);
+ 	if (rc) {
+-		pr_debug("Could not retrieve highest performance (%d)\n", rc);
+-		return;
+-	}
+-	nominal_perf = perf_caps.nominal_perf;
+-
+-	if (!nominal_perf) {
+-		pr_debug("Could not retrieve nominal performance\n");
++		pr_debug("Could not retrieve boost ratio (%d)\n", rc);
+ 		return;
+ 	}
+ 
+ 	/* midpoint between max_boost and max_P */
+-	perf_ratio = (div_u64(numerator * SCHED_CAPACITY_SCALE, nominal_perf) + SCHED_CAPACITY_SCALE) >> 1;
++	perf_ratio = (div_u64(numerator * SCHED_CAPACITY_SCALE, denominator) + SCHED_CAPACITY_SCALE) >> 1;
+ 
+ 	freq_invariance_set_perf_ratio(perf_ratio, false);
+ }
+@@ -240,35 +227,30 @@ int amd_detect_prefcore(bool *detected)
+ EXPORT_SYMBOL_GPL(amd_detect_prefcore);
+ 
+ /**
+- * amd_get_boost_ratio_numerator: Get the numerator to use for boost ratio calculation
+- * @cpu: CPU to get numerator for.
+- * @numerator: Output variable for numerator.
++ * amd_get_effective_highest_perf: Get the effective highest performance value
++ * @cpu: CPU to get highest performance for.
+  *
+- * Determine the numerator to use for calculating the boost ratio on
+- * a CPU. On systems that support preferred cores, this will be a hardcoded
+- * value. On other systems this will the highest performance register value.
++ * Get the effective highest performance value for a CPU, accounting for
++ * preferred cores and heterogeneous topologies. On systems with preferred
++ * cores, this may be a hardcoded value. On heterogeneous systems, this
++ * may be a per-CPU value. On other systems, this is the shared highest
++ * performance value.
+  *
+- * If booting the system with amd-pstate enabled but preferred cores disabled then
+- * the correct boost numerator will be returned to match hardware capabilities
+- * even if the preferred cores scheduling hints are not enabled.
+- *
+- * Return: 0 for success, negative error code otherwise.
++ * Return: Effective highest performance value, or negative error code.
+  */
+-int amd_get_boost_ratio_numerator(unsigned int cpu, u64 *numerator)
++int amd_get_effective_highest_perf(unsigned int cpu)
+ {
+ 	bool prefcore;
+ 	int ret;
+ 	u32 tmp;
+ 
+ 	ret = amd_detect_prefcore(&prefcore);
+-	if (ret)
++	if (ret < 0)
+ 		return ret;
+ 
+ 	/* without preferred cores, return the highest perf register value */
+-	if (!prefcore) {
+-		*numerator = boost_numerator;
+-		return 0;
+-	}
++	if (!prefcore)
++		return boost_numerator;
+ 
+ 	/*
+ 	 * For AMD CPUs with Family ID 19H and Model ID range 0x70 to 0x7f,
+@@ -278,8 +260,7 @@ int amd_get_boost_ratio_numerator(unsigned int cpu, u64 *numerator)
+ 	if (cpu_feature_enabled(X86_FEATURE_ZEN4)) {
+ 		switch (boot_cpu_data.x86_model) {
+ 		case 0x70 ... 0x7f:
+-			*numerator = CPPC_HIGHEST_PERF_PERFORMANCE;
+-			return 0;
++			return CPPC_HIGHEST_PERF_PERFORMANCE;
+ 		default:
+ 			break;
+ 		}
+@@ -287,28 +268,100 @@ int amd_get_boost_ratio_numerator(unsigned int cpu, u64 *numerator)
+ 
+ 	/* detect if running on heterogeneous design */
+ 	if (cpu_feature_enabled(X86_FEATURE_AMD_HTR_CORES)) {
+-		switch (cpu_data(cpu).topo.cpu_type) {
+-		case TOPO_CPU_TYPE_UNKNOWN:
+-		case TOPO_CPU_TYPE_ANY:
+-			pr_warn("Undefined core type found for cpu %d\n", cpu);
+-			break;
+-		case TOPO_CPU_TYPE_PERFORMANCE:
+-			/* use the max scale for performance cores */
+-			*numerator = CPPC_HIGHEST_PERF_PERFORMANCE;
+-			return 0;
+-		case TOPO_CPU_TYPE_LOW_POWER:
+-		case TOPO_CPU_TYPE_EFFICIENCY:
+-			/* use the highest perf value for efficiency and low-power cores */
+-			ret = amd_get_highest_perf(cpu, &tmp);
+-			if (ret)
+-				return ret;
+-			*numerator = tmp;
+-			return 0;
+-		}
++		if (cpu_feature_enabled(X86_FEATURE_ZEN5) &&
++		    cpu_data(cpu).topo.cpu_type == TOPO_CPU_TYPE_PERFORMANCE)
++			return CPPC_HIGHEST_PERF_PERFORMANCE;
++
++		/* Zen 5 efficiency, and Zen 6+ */
++		ret = amd_get_highest_perf(cpu, &tmp);
++		if (ret < 0)
++			return ret;
++
++		return tmp;
+ 	}
+ 
+-	*numerator = CPPC_HIGHEST_PERF_PREFCORE;
++	return CPPC_HIGHEST_PERF_PREFCORE;
++}
++EXPORT_SYMBOL_GPL(amd_get_effective_highest_perf);
++
++struct amd_max_freq {
++	u32 performance;
++	u32 efficiency;
++	u32 low_power;
++};
++
++static const struct amd_max_freq max_freq_zen6_client = {
++	.performance = 5025,
++	.efficiency = 3524,
++	.low_power = 2399,
++};
++
++int amd_get_max_frequency(unsigned int cpu)
++{
++	enum x86_topology_cpu_type type = cpu_data(cpu).topo.cpu_type;
++	const struct amd_max_freq *max_freq = NULL;
++
++	if (cpu_feature_enabled(X86_FEATURE_ZEN6) &&
++	    cpu_feature_enabled(X86_FEATURE_AMD_HTR_CORES))
++		max_freq = &max_freq_zen6_client;
++
++	if (!max_freq)
++		return 0;
++
++	switch (type) {
++	case TOPO_CPU_TYPE_PERFORMANCE:
++		return max_freq->performance;
++	case TOPO_CPU_TYPE_EFFICIENCY:
++		return max_freq->efficiency;
++	case TOPO_CPU_TYPE_LOW_POWER:
++		return max_freq->low_power;
++	default:
++		break;
++	}
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(amd_get_max_frequency);
++
++/**
++ * amd_get_boost_ratio: Get numerator and denominator for boost ratio
++ * @cpu: CPU to get the boost ratio for.
++ * @numerator: Output variable for numerator.
++ * @denominator: Output variable for denominator.
++ *
++ * Get the numerator and denominator for calculating the boost ratio.
++ *
++ * Return: 0 for success, negative error code otherwise.
++ */
++int amd_get_boost_ratio(unsigned int cpu, u64 *numerator, u64 *denominator)
++{
++	struct cppc_perf_caps perf_caps;
++	int max_frequency;
++	int ret;
++
++	ret = cppc_get_perf_caps(cpu, &perf_caps);
++	if (ret)
++		return ret;
++
++	max_frequency = amd_get_max_frequency(cpu);
++	/* Use frequency values if available */
++	if (max_frequency && perf_caps.nominal_freq) {
++		*numerator = max_frequency;
++		*denominator = perf_caps.nominal_freq;
++		return 0;
++	}
++
++	/* Fall back to performance values */
++	ret = amd_get_effective_highest_perf(cpu);
++	if (ret < 0)
++		return ret;
++
++	*numerator = ret;
++
++	*denominator = perf_caps.nominal_perf;
++	if (!*denominator)
++		return -EINVAL;
+ 
+ 	return 0;
+ }
+-EXPORT_SYMBOL_GPL(amd_get_boost_ratio_numerator);
++EXPORT_SYMBOL_GPL(amd_get_boost_ratio);
+diff --git a/drivers/acpi/cppc_acpi.c b/drivers/acpi/cppc_acpi.c
+--- a/drivers/acpi/cppc_acpi.c
++++ b/drivers/acpi/cppc_acpi.c
+@@ -34,9 +34,12 @@
+ #define pr_fmt(fmt)	"ACPI CPPC: " fmt
+ 
+ #include <linux/delay.h>
++#include <linux/interval_tree_generic.h>
+ #include <linux/iopoll.h>
+ #include <linux/ktime.h>
++#include <linux/list.h>
+ #include <linux/mutex.h>
++#include <linux/rbtree.h>
+ #include <linux/rwsem.h>
+ #include <linux/wait.h>
+ #include <linux/topology.h>
+@@ -71,6 +74,8 @@ struct cppc_pcc_data {
+ 	 *	Take write_lock for all purposes which gives exclusive access
+ 	 */
+ 	struct rw_semaphore pcc_lock;
++	/* Serialize byte-oriented accesses to aliased PCC payload fields. */
++	raw_spinlock_t payload_lock;
+ 
+ 	/* Wait queue for CPUs whose requests were batched */
+ 	wait_queue_head_t pcc_write_wait_q;
+@@ -82,6 +87,7 @@ struct cppc_pcc_data {
+ 
+ /* Array to represent the PCC channel per subspace ID */
+ static struct cppc_pcc_data *pcc_data[MAX_PCC_SUBSPACES];
++static DEFINE_MUTEX(pcc_data_lock);
+ /* The cpu_pcc_subspace_idx contains per CPU subspace ID */
+ static DEFINE_PER_CPU(int, cpu_pcc_subspace_idx);
+ 
+@@ -99,14 +105,72 @@ static DEFINE_MUTEX(cpc_desc_lock);
+ 
+ static void cpc_set_desc(unsigned int cpu, struct cpc_desc *desc)
+ {
+-	mutex_lock(&cpc_desc_lock);
++	guard(mutex)(&cpc_desc_lock);
+ 	per_cpu(cpc_desc_ptr, cpu) = desc;
+-	mutex_unlock(&cpc_desc_lock);
+ }
+ 
++struct cpc_sysmem_node {
++	struct rb_node rb;
++	u64 subtree_last;
++	u64 start;
++	u64 last;
++	struct cpc_desc *desc;
++	unsigned int reg_idx;
++	struct list_head aliases;
++	struct list_head alias_node;
++	struct cpc_sysmem_node *alias_of;
++	bool registered;
++};
++
++struct cpc_non_mmio_node {
++	struct rb_node rb;
++	u64 subtree_last;
++	u64 start;
++	u64 last;
++	struct cpc_desc *desc;
++	unsigned int reg_idx;
++	u8 space_id;
++	u8 pcc_ss_id;
++	bool registered;
++};
++
++#define CPC_SYSMEM_START(node) ((node)->start)
++#define CPC_SYSMEM_LAST(node) ((node)->last)
++
++INTERVAL_TREE_DEFINE(struct cpc_sysmem_node, rb, u64, subtree_last,
++		     CPC_SYSMEM_START, CPC_SYSMEM_LAST, static inline,
++		     cpc_sysmem_itree)
++
++static struct rb_root_cached cpc_sysmem_tree = RB_ROOT_CACHED;
++static DEFINE_MUTEX(cpc_sysmem_lock);
++
++#define CPC_NON_MMIO_START(node) ((node)->start)
++#define CPC_NON_MMIO_LAST(node) ((node)->last)
++
++INTERVAL_TREE_DEFINE(struct cpc_non_mmio_node, rb, u64, subtree_last,
++		     CPC_NON_MMIO_START, CPC_NON_MMIO_LAST, static inline,
++		     cpc_non_mmio_itree)
++
++static struct rb_root_cached cpc_pcc_trees[MAX_PCC_SUBSPACES];
++static struct rb_root_cached cpc_sysio_tree = RB_ROOT_CACHED;
++static DEFINE_MUTEX(cpc_non_mmio_lock);
++
++static struct cpc_sysmem_node *cpc_sysmem_first(u64 start, u64 last)
++{
++	return cpc_sysmem_itree_iter_first(&cpc_sysmem_tree, start, last);
++}
++
++static struct cpc_sysmem_node *cpc_sysmem_next(struct cpc_sysmem_node *node,
++					       u64 start, u64 last)
++{
++	return cpc_sysmem_itree_iter_next(node, start, last);
++}
++
++#define CPC_PCC_HEADER_SIZE	0x8
++
+ /* pcc mapped address + header size + offset within PCC subspace */
+ #define GET_PCC_VADDR(offs, pcc_ss_id) (pcc_data[pcc_ss_id]->pcc_channel->shmem + \
+-						0x8 + (offs))
++						CPC_PCC_HEADER_SIZE + (offs))
+ 
+ /* Check if a CPC register is in PCC */
+ #define CPC_IN_PCC(cpc) ((cpc)->type == ACPI_TYPE_BUFFER &&		\
+@@ -140,6 +204,28 @@ static void cpc_set_desc(unsigned int cpu, struct cpc_desc *desc)
+ 				!!(cpc)->cpc_entry.int_value :		\
+ 				!IS_NULL_REG(&(cpc)->cpc_entry.reg))
+ 
++static bool cpc_is_writable(const struct cpc_register_resource *cpc)
++{
++	return cpc->type == ACPI_TYPE_BUFFER &&
++	       !IS_NULL_REG(&cpc->cpc_entry.reg) &&
++	       !cpc->cpc_entry.write_unsupported;
++}
++
++static bool cpc_is_readable(const struct cpc_register_resource *cpc)
++{
++	return cpc->type != ACPI_TYPE_BUFFER ||
++	       !cpc->cpc_entry.read_unsupported;
++}
++
++static bool cpc_entry_present(const struct cpc_register_resource *cpc)
++{
++	if (cpc->type == ACPI_TYPE_INTEGER)
++		return true;
++
++	return cpc->type == ACPI_TYPE_BUFFER &&
++	       !IS_NULL_REG(&cpc->cpc_entry.reg);
++}
++
+ /*
+  * Each bit indicates the optionality of the register in per-cpu
+  * cpc_regs[] with the corresponding index. 0 means mandatory and 1
+@@ -153,6 +239,36 @@ static void cpc_set_desc(unsigned int cpu, struct cpc_desc *desc)
+  */
+ #define IS_OPTIONAL_CPC_REG(reg_idx) (REG_OPTIONAL & (1U << (reg_idx)))
+ 
++static bool cpc_integer_entry_valid(unsigned int reg_idx, u64 value,
++				    bool *legacy_null)
++{
++	*legacy_null = false;
++
++	switch (reg_idx) {
++	case HIGHEST_PERF:
++	case NOMINAL_PERF:
++	case LOW_NON_LINEAR_PERF:
++	case LOWEST_PERF:
++	case REFERENCE_PERF:
++	case LOWEST_FREQ:
++	case NOMINAL_FREQ:
++		return value <= U32_MAX;
++	case CTR_WRAP_TIME:
++		/* AML Integers and the kernel interface are both 64-bit. */
++		return true;
++	case AUTO_SEL_ENABLE:
++		return value <= 1;
++	case DESIRED_PERF:
++		/* Validated against Autonomous Selection after parsing. */
++		*legacy_null = value == 0;
++		return *legacy_null;
++	default:
++		/* Tolerate legacy Integer 0 placeholders for absent options. */
++		*legacy_null = value == 0 && IS_OPTIONAL_CPC_REG(reg_idx);
++		return *legacy_null;
++	}
++}
++
+ /*
+  * Arbitrary Retries in case the remote processor is slow to respond
+  * to PCC commands. Keeping it high enough to cover emulators where
+@@ -160,7 +276,8 @@ static void cpc_set_desc(unsigned int cpu, struct cpc_desc *desc)
+  */
+ #define NUM_RETRIES 500ULL
+ 
+-#define OVER_16BTS_MASK ~0xFFFFULL
++#define CPC_GENERIC_REGISTER_DESCRIPTOR 0x82
++#define CPC_GENERIC_REGISTER_LENGTH (sizeof(struct cpc_reg) - 3)
+ 
+ #define define_one_cppc_ro(_name)		\
+ static struct kobj_attribute _name =		\
+@@ -211,15 +328,82 @@ show_cppc_data(cppc_get_perf_ctrs, cppc_perf_fb_ctrs, wraparound_time);
+ 	((((val) & GENMASK(((reg)->bit_width) - 1, 0)) << (reg)->bit_offset) |		\
+ 	((prev_val) & ~(GENMASK(((reg)->bit_width) - 1, 0) << (reg)->bit_offset)))	\
+ 
+-static u64 cpc_sysmem_access_size(const struct cpc_register_resource *reg)
++static unsigned int cpc_reg_access_width(const struct cpc_reg *reg)
+ {
+-	const struct cpc_reg *gas = &reg->cpc_entry.reg;
+-	unsigned int width;
+-
+-	if (gas->access_width > 4)
++	if (reg->access_width > 4)
+ 		return 0;
+ 
+-	width = GET_BIT_WIDTH(gas);
++	if (reg->access_width)
++		return 8U << (reg->access_width - 1);
++
++	return reg->bit_width;
++}
++
++enum cpc_platform_quirk {
++	CPC_QUIRK_PERF_LIMITED_OWNS_UNIT = BIT(0),
++};
++
++static const struct acpi_platform_list cpc_platform_quirk_list[] = {
++	{
++		.oem_id = "NVIDIA",
++		.oem_table_id = "T41",
++		.table = ACPI_SIG_DSDT,
++		.pred = all_versions,
++		.reason = "Performance Limited owns its access unit",
++		.data = CPC_QUIRK_PERF_LIMITED_OWNS_UNIT,
++	},
++	{ }
++};
++
++static DEFINE_MUTEX(cpc_platform_quirk_lock);
++static bool cpc_platform_quirks_initialized;
++static u32 cpc_platform_quirks;
++
++static int cpc_get_platform_quirks(u32 *quirks)
++{
++	int idx, ret = 0;
++
++	mutex_lock(&cpc_platform_quirk_lock);
++	if (!cpc_platform_quirks_initialized) {
++		idx = acpi_match_platform_list(cpc_platform_quirk_list);
++		if (idx < 0 && idx != -ENODEV) {
++			ret = idx;
++			goto out;
++		}
++		if (idx >= 0)
++			cpc_platform_quirks = cpc_platform_quirk_list[idx].data;
++		cpc_platform_quirks_initialized = true;
++	}
++	*quirks = cpc_platform_quirks;
++out:
++	mutex_unlock(&cpc_platform_quirk_lock);
++
++	return ret;
++}
++
++static void cpc_apply_platform_quirks(struct cpc_reg *reg,
++				      unsigned int reg_idx, u32 quirks)
++{
++	unsigned int access_width;
++
++	if (!(quirks & CPC_QUIRK_PERF_LIMITED_OWNS_UNIT) ||
++	    reg_idx != PERF_LIMITED ||
++	    reg->space_id != ACPI_ADR_SPACE_SYSTEM_MEMORY ||
++	    reg->bit_width != 2 || reg->bit_offset)
++		return;
++
++	access_width = cpc_reg_access_width(reg);
++	if (access_width != 32)
++		return;
++
++	reg->bit_width = access_width;
++	pr_info_once("firmware quirk: Performance Limited owns its access unit, using Bit Width %u\n",
++		     access_width);
++}
++
++static u64 cpc_sysmem_access_size(const struct cpc_register_resource *reg)
++{
++	unsigned int width = cpc_reg_access_width(&reg->cpc_entry.reg);
+ 
+ 	if (width != 8 && width != 16 && width != 32 && width != 64)
+ 		return 0;
+@@ -227,13 +411,35 @@ static u64 cpc_sysmem_access_size(const struct cpc_register_resource *reg)
+ 	return width / 8;
+ }
+ 
++static u64 cpc_sysmem_field_size(const struct cpc_reg *gas)
++{
++	return DIV_ROUND_UP((u64)gas->bit_offset + gas->bit_width, 8);
++}
++
++static u64 cpc_sysmem_claim_size(const struct cpc_register_resource *reg)
++{
++	const struct cpc_reg *gas = &reg->cpc_entry.reg;
++	u64 access_size = cpc_sysmem_access_size(reg);
++
++	if (!gas->bit_width)
++		return access_size;
++
++	return max(access_size, cpc_sysmem_field_size(gas));
++}
++
++static bool cpc_reg_access_aligned(const struct cpc_reg *reg, u64 access_size)
++{
++	/* x86 MMIO and port-I/O accessors support unaligned addresses. */
++	return IS_ENABLED(CONFIG_X86) || IS_ALIGNED(reg->address, access_size);
++}
++
+ static bool cpc_sysmem_access_units_overlap(const struct cpc_register_resource *a,
+ 					    const struct cpc_register_resource *b)
+ {
+ 	const struct cpc_reg *a_gas = &a->cpc_entry.reg;
+ 	const struct cpc_reg *b_gas = &b->cpc_entry.reg;
+-	u64 a_size = cpc_sysmem_access_size(a);
+-	u64 b_size = cpc_sysmem_access_size(b);
++	u64 a_size = cpc_sysmem_claim_size(a);
++	u64 b_size = cpc_sysmem_claim_size(b);
+ 
+ 	/* Keep the conservative locking path for malformed access widths. */
+ 	if (!a_size || !b_size)
+@@ -245,36 +451,883 @@ static bool cpc_sysmem_access_units_overlap(const struct cpc_register_resource *
+ 	return a_gas->address - b_gas->address < b_size;
+ }
+ 
+-static void cpc_mark_rmw_lock_users(struct cpc_desc *cpc_desc)
++static bool cpc_reg_is_writable(unsigned int reg_idx)
++{
++	/* Only controls written by this driver can be competing writers. */
++	switch (reg_idx) {
++	case DESIRED_PERF:
++	case MIN_PERF:
++	case MAX_PERF:
++	case PERF_LIMITED:
++	case ENABLE:
++	case AUTO_SEL_ENABLE:
++	case AUTO_ACT_WINDOW:
++	case ENERGY_PERF:
++		return true;
++	default:
++		return false;
++	}
++}
++
++static bool cpc_reg_is_write_only(const struct cpc_desc *cpc_desc,
++				  unsigned int reg_idx)
+ {
+-	int i, j;
++	return cpc_desc->version >= CPPC_V4_REV &&
++	       (reg_idx == DESIRED_PERF || reg_idx == OSPM_NOMINAL_PERF);
++}
++
++static void cpc_disable_reg(struct cpc_desc *cpc_desc, unsigned int reg_idx)
++{
++	struct cpc_register_resource *reg = &cpc_desc->cpc_regs[reg_idx];
++
++	reg->type = ACPI_TYPE_INTEGER;
++	reg->cpc_entry.int_value = 0;
++}
++
++static bool cpc_optional_writer_can_be_disabled(unsigned int reg_idx)
++{
++	if (!IS_OPTIONAL_CPC_REG(reg_idx) || !cpc_reg_is_writable(reg_idx) ||
++	    reg_idx == MIN_PERF || reg_idx == MAX_PERF || reg_idx == ENABLE ||
++	    reg_idx == AUTO_SEL_ENABLE)
++		return false;
++
++	return true;
++}
++
++static bool cpc_sysmem_reg_needs_rmw(const struct cpc_register_resource *reg)
++{
++	const struct cpc_reg *gas = &reg->cpc_entry.reg;
++	u64 access_size = cpc_sysmem_access_size(reg);
++
++	return gas->bit_offset || gas->bit_width != access_size * 8;
++}
++
++static int cpc_validate_sysmem_reg(struct cpc_desc *cpc_desc,
++				   const struct cpc_reg *gas,
++				   unsigned int reg_idx)
++{
++	unsigned int access_width = cpc_reg_access_width(gas);
++	u64 access_size;
++
++	if (access_width != 8 && access_width != 16 &&
++	    access_width != 32 && access_width != 64)
++		goto invalid;
++
++	if (!gas->bit_width || gas->bit_width > access_width ||
++	    gas->bit_offset >= access_width ||
++	    gas->bit_width > access_width - gas->bit_offset)
++		goto invalid;
++
++	access_size = access_width / 8;
++	if (!gas->address || gas->address > U64_MAX - (access_size - 1))
++		goto invalid;
++	if (!cpc_reg_access_aligned(gas, access_size))
++		goto invalid;
++
++	if (reg_idx == PERF_LIMITED) {
++		if (access_width == 64 && !IS_ENABLED(CONFIG_64BIT)) {
++			pr_warn_once("CPU%d: Performance Limited register cannot be accessed atomically; keeping its range reserved\n",
++				     cpc_desc->cpu_id);
++			cpc_desc->cpc_regs[reg_idx].cpc_entry.read_unsupported = true;
++			cpc_desc->cpc_regs[reg_idx].cpc_entry.write_unsupported = true;
++			return 0;
++		}
++
++		if (gas->bit_offset || gas->bit_width != access_width) {
++			pr_warn_once("CPU%d: Performance Limited register cannot be cleared safely; keeping it readable\n",
++				     cpc_desc->cpu_id);
++			cpc_desc->cpc_regs[reg_idx].cpc_entry.write_unsupported = true;
++		}
++	}
++
++	return 0;
++
++invalid:
++	access_size = 0;
++	if (access_width == 8 || access_width == 16 ||
++	    access_width == 32 || access_width == 64)
++		access_size = access_width / 8;
++	if (gas->bit_width)
++		access_size = max(access_size, cpc_sysmem_field_size(gas));
++	if ((cpc_reg_is_write_only(cpc_desc, reg_idx) ||
++	     reg_idx == PERF_LIMITED) && gas->address && access_size &&
++	    gas->address <= U64_MAX - (access_size - 1)) {
++		struct cpc_register_resource *reg = &cpc_desc->cpc_regs[reg_idx];
++
++		if (reg_idx == PERF_LIMITED)
++			pr_warn_once("CPU%d: _CPC v%d register %u is inaccessible; keeping its range reserved\n",
++				     cpc_desc->cpu_id, cpc_desc->version, reg_idx);
++		else
++			pr_warn("CPU%d: _CPC v%d register %u is inaccessible; keeping its range reserved\n",
++				cpc_desc->cpu_id, cpc_desc->version, reg_idx);
++		reg->cpc_entry.read_unsupported = true;
++		reg->cpc_entry.write_unsupported = true;
++		return 0;
++	}
++
++	pr_debug("CPU:%d invalid SystemMemory GAS for _CPC register %u\n",
++		 cpc_desc->cpu_id, reg_idx);
++	return -EINVAL;
++}
++
++static bool cpc_immutable_autonomous(const struct cpc_desc *cpc_desc)
++{
++	const struct cpc_register_resource *reg;
++
++	reg = &cpc_desc->cpc_regs[AUTO_SEL_ENABLE];
++	return osc_sb_cppc2_support_acked && reg->type == ACPI_TYPE_INTEGER &&
++	       reg->cpc_entry.int_value == 1;
++}
++
++static bool cpc_retain_pcc_status(struct cpc_desc *cpc_desc,
++				  unsigned int reg_idx);
++
++static int cpc_resolve_unsupported(struct cpc_desc *cpc_desc,
++				   u32 unsupported)
++{
++	unsigned int i;
++	u32 bounds = BIT(MIN_PERF) | BIT(MAX_PERF);
++	bool min_unusable, max_unusable;
++
++	if (unsupported & bounds) {
++		min_unusable = (unsupported & BIT(MIN_PERF)) ||
++			       !cpc_is_writable(&cpc_desc->cpc_regs[MIN_PERF]);
++		max_unusable = (unsupported & BIT(MAX_PERF)) ||
++			       !cpc_is_writable(&cpc_desc->cpc_regs[MAX_PERF]);
++		if (min_unusable && max_unusable) {
++			pr_warn("CPU%d: ignoring inaccessible Minimum and Maximum Performance registers\n",
++				cpc_desc->cpu_id);
++			cpc_disable_reg(cpc_desc, MIN_PERF);
++			cpc_disable_reg(cpc_desc, MAX_PERF);
++			unsupported &= ~bounds;
++		}
++	}
+ 
+ 	for (i = 0; i < cpc_desc->num_entries - 2; i++) {
+-		struct cpc_register_resource *a = &cpc_desc->cpc_regs[i];
++		if (!(unsupported & BIT(i)))
++			continue;
++
++		/* CPPC control does not depend on Performance Limited status. */
++		if (i == PERF_LIMITED) {
++			if (CPC_IN_PCC(&cpc_desc->cpc_regs[i]) &&
++			    cpc_retain_pcc_status(cpc_desc, i))
++				continue;
++
++			pr_warn_once("CPU%d: ignoring inaccessible Performance Limited register\n",
++				     cpc_desc->cpu_id);
++			cpc_disable_reg(cpc_desc, i);
++			continue;
++		}
++
++		if (i == DESIRED_PERF && cpc_immutable_autonomous(cpc_desc)) {
++			pr_warn("CPU%d: ignoring inaccessible Desired Performance register in autonomous mode\n",
++				cpc_desc->cpu_id);
++			cpc_disable_reg(cpc_desc, i);
++			continue;
++		}
++
++		/*
++		 * A present Enable or Autonomous Selection control must remain
++		 * usable.  Disabling the latter could leave autonomous selection
++		 * enabled while OSPM believes that it has disabled it.
++		 */
++		if (i == ENABLE ||
++		    (i == AUTO_SEL_ENABLE && cpc_entry_present(&cpc_desc->cpc_regs[i])) ||
++		    i == MIN_PERF || i == MAX_PERF ||
++		    !IS_OPTIONAL_CPC_REG(i)) {
++			pr_err("CPU%d: cannot access _CPC register %u\n",
++			       cpc_desc->cpu_id, i);
++			return -EINVAL;
++		}
++
++		pr_warn("CPU%d: ignoring inaccessible optional _CPC register %u\n",
++			cpc_desc->cpu_id, i);
++		cpc_disable_reg(cpc_desc, i);
++	}
++
++	return 0;
++}
++
++static int cpc_validate_required_controls(struct cpc_desc *cpc_desc)
++{
++	unsigned int i;
++
++	/*
++	 * Performance Limited is required by the specification, but tolerate a
++	 * NULL descriptor used by firmware which cannot report limiting events.
++	 * CPPC control does not depend on this status.
++	 */
++	for (i = 0; i < cpc_desc->num_entries - 2; i++) {
++		if (i != DESIRED_PERF && i != PERF_LIMITED &&
++		    !IS_OPTIONAL_CPC_REG(i) &&
++		    !cpc_entry_present(&cpc_desc->cpc_regs[i])) {
++			pr_debug("CPU:%d lacks mandatory _CPC register %u\n",
++				 cpc_desc->cpu_id, i);
++			return -EINVAL;
++		}
++	}
++
++	/* Desired may be absent only for immutable autonomous operation. */
++	if (!cpc_is_writable(&cpc_desc->cpc_regs[DESIRED_PERF]) &&
++	    !cpc_immutable_autonomous(cpc_desc)) {
++		pr_debug("CPU:%d lacks a writable Desired Performance register\n",
++			 cpc_desc->cpu_id);
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++static int cpc_validate_bound_controls(struct cpc_desc *cpc_desc)
++{
++	bool have_min, have_max;
++
++	have_min = cpc_is_writable(&cpc_desc->cpc_regs[MIN_PERF]);
++	have_max = cpc_is_writable(&cpc_desc->cpc_regs[MAX_PERF]);
++	if (have_min != have_max) {
++		pr_err("CPU%d: _CPC must provide both Minimum and Maximum Performance or neither\n",
++		       cpc_desc->cpu_id);
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++static bool
++cpc_retain_pcc_status(struct cpc_desc *cpc_desc, unsigned int reg_idx)
++{
++	struct cpc_register_resource *reg = &cpc_desc->cpc_regs[reg_idx];
++	const struct cpc_reg *gas = &reg->cpc_entry.reg;
++	u64 size;
++
++	if (reg_idx != PERF_LIMITED || !gas->bit_width)
++		return false;
++
++	size = DIV_ROUND_UP((u64)gas->bit_offset + gas->bit_width, 8);
++	if (!size || gas->address > U64_MAX - (size - 1))
++		return false;
++
++	reg->cpc_entry.read_unsupported = true;
++	reg->cpc_entry.write_unsupported = true;
++	pr_warn_once("CPU%d: Performance Limited register cannot be accessed; keeping its PCC range reserved\n",
++		     cpc_desc->cpu_id);
++	return true;
++}
++
++static bool
++cpc_retain_sysio_status(struct cpc_desc *cpc_desc, unsigned int reg_idx)
++{
++	struct cpc_register_resource *reg = &cpc_desc->cpc_regs[reg_idx];
++	const struct cpc_reg *gas = &reg->cpc_entry.reg;
++
++	if (reg_idx != PERF_LIMITED || !gas->bit_width)
++		return false;
++
++	/* Retain any in-range portion for overlap validation only. */
++	if (gas->address > U16_MAX)
++		return false;
++
++	pr_warn_once("CPU%d: Performance Limited register cannot be accessed; keeping its SystemIO range reserved\n",
++		     cpc_desc->cpu_id);
++	reg->cpc_entry.read_unsupported = true;
++	reg->cpc_entry.write_unsupported = true;
++	return true;
++}
++
++static u64 cpc_non_mmio_access_size(const struct cpc_register_resource *reg)
++{
++	const struct cpc_reg *gas = &reg->cpc_entry.reg;
++
++	if (gas->space_id == ACPI_ADR_SPACE_PLATFORM_COMM)
++		return DIV_ROUND_UP((u64)gas->bit_offset + gas->bit_width, 8);
++
++	return max((u64)cpc_reg_access_width(gas) / 8,
++		   DIV_ROUND_UP((u64)gas->bit_offset + gas->bit_width, 8));
++}
++
++static void cpc_validate_pcc_bounds(struct cpc_desc *cpc_desc,
++				    int pcc_ss_id, struct cppc_pcc_data *data,
++				    u32 *unsupported)
++{
++	u64 shmem_size = data->pcc_channel->shmem_size;
++	unsigned int i;
++
++	for (i = 0; i < cpc_desc->num_entries - 2; i++) {
++		struct cpc_register_resource *reg = &cpc_desc->cpc_regs[i];
+ 		struct cpc_reg *gas;
+ 		u64 access_size;
+ 
+-		if (!CPC_SUPPORTED(a) || !CPC_IN_SYSTEM_MEMORY(a))
++		if ((*unsupported & BIT(i)) || !CPC_SUPPORTED(reg) ||
++		    !CPC_IN_PCC(reg))
+ 			continue;
+ 
+-		gas = &a->cpc_entry.reg;
+-		access_size = cpc_sysmem_access_size(a);
+-		if (gas->bit_offset || !access_size ||
+-		    gas->bit_width != access_size * 8)
+-			a->cpc_entry.use_rmw_lock = true;
++		gas = &reg->cpc_entry.reg;
++		if (gas->access_width != pcc_ss_id)
++			continue;
++		access_size = cpc_non_mmio_access_size(reg);
++		if (shmem_size >= CPC_PCC_HEADER_SIZE &&
++		    gas->address <= shmem_size - CPC_PCC_HEADER_SIZE &&
++		    access_size <= shmem_size - CPC_PCC_HEADER_SIZE - gas->address)
++			continue;
+ 
+-		for (j = i + 1; j < cpc_desc->num_entries - 2; j++) {
+-			struct cpc_register_resource *b = &cpc_desc->cpc_regs[j];
++		pr_debug("CPU%d: _CPC register %u exceeds the PCC shared region\n",
++			 cpc_desc->cpu_id, i);
++		*unsupported |= BIT(i);
++	}
++}
+ 
+-			if (!CPC_SUPPORTED(b) || !CPC_IN_SYSTEM_MEMORY(b))
+-				continue;
+-			if (!cpc_sysmem_access_units_overlap(a, b))
+-				continue;
++static bool cpc_pcc_access_needed(const struct cpc_desc *cpc_desc)
++{
++	unsigned int i;
++
++	for (i = 0; i < cpc_desc->num_entries - 2; i++) {
++		const struct cpc_register_resource *reg = &cpc_desc->cpc_regs[i];
++
++		if (CPC_SUPPORTED(reg) && CPC_IN_PCC(reg) &&
++		    (cpc_is_readable(reg) || cpc_is_writable(reg)))
++			return true;
++	}
++
++	return false;
++}
++
++static bool cpc_non_mmio_overlap_conflicts(u8 space_id, bool a_writable,
++					   bool b_writable, bool a_write_only,
++					   bool b_write_only)
++{
++	/* Only a write-only control can use a separate read-side port alias. */
++	if (space_id == ACPI_ADR_SPACE_SYSTEM_IO && a_writable != b_writable)
++		return a_writable ? !a_write_only : !b_write_only;
++
++	return a_writable || b_writable;
++}
++
++static bool
++cpc_sysio_perf_limited_conflicts(unsigned int a_idx, bool a_writable,
++				 unsigned int b_idx, bool b_writable)
++{
++	return (a_idx == PERF_LIMITED && b_writable) ||
++	       (b_idx == PERF_LIMITED && a_writable);
++}
++
++static struct rb_root_cached *cpc_non_mmio_tree(u8 space_id, u8 pcc_ss_id)
++{
++	if (space_id == ACPI_ADR_SPACE_PLATFORM_COMM)
++		return &cpc_pcc_trees[pcc_ss_id];
++	if (space_id == ACPI_ADR_SPACE_SYSTEM_IO)
++		return &cpc_sysio_tree;
++	return NULL;
++}
++
++static bool cpc_same_non_mmio_register(const struct cpc_non_mmio_node *a,
++				       const struct cpc_non_mmio_node *b)
++{
++	const struct cpc_reg *a_gas =
++		&a->desc->cpc_regs[a->reg_idx].cpc_entry.reg;
++	const struct cpc_reg *b_gas =
++		&b->desc->cpc_regs[b->reg_idx].cpc_entry.reg;
++
++	return a->space_id == b->space_id && a->pcc_ss_id == b->pcc_ss_id &&
++	       a->reg_idx == b->reg_idx && a->start == b->start &&
++	       a->last == b->last && a_gas->bit_offset == b_gas->bit_offset &&
++	       a_gas->bit_width == b_gas->bit_width &&
++	       (a->space_id == ACPI_ADR_SPACE_PLATFORM_COMM ||
++		cpc_reg_access_width(a_gas) == cpc_reg_access_width(b_gas));
++}
++
++static int cpc_validate_non_mmio_pair(const struct cpc_non_mmio_node *a,
++				      const struct cpc_non_mmio_node *b)
++{
++	const struct cpc_register_resource *a_reg;
++	const struct cpc_register_resource *b_reg;
++	bool a_writable, b_writable;
++	const char *name;
++
++	a_reg = &a->desc->cpc_regs[a->reg_idx];
++	b_reg = &b->desc->cpc_regs[b->reg_idx];
++	a_writable = cpc_reg_is_writable(a->reg_idx) && cpc_is_writable(a_reg);
++	b_writable = cpc_reg_is_writable(b->reg_idx) && cpc_is_writable(b_reg);
++
++	if (!cpc_non_mmio_overlap_conflicts(a->space_id, a_writable,
++					    b_writable,
++					    cpc_reg_is_write_only(a->desc, a->reg_idx),
++					    cpc_reg_is_write_only(b->desc, b->reg_idx)) &&
++	    !(a->space_id == ACPI_ADR_SPACE_SYSTEM_IO &&
++	      cpc_sysio_perf_limited_conflicts(a->reg_idx, a_writable,
++					       b->reg_idx, b_writable)))
++		return 0;
++
++	if (cpc_same_non_mmio_register(a, b))
++		return 0;
+ 
+-			a->cpc_entry.use_rmw_lock = true;
+-			b->cpc_entry.use_rmw_lock = true;
++	name = a->space_id == ACPI_ADR_SPACE_PLATFORM_COMM ?
++	       "PCC" : "SystemIO";
++	pr_err("CPU%d: %s _CPC register %u conflicts with CPU%d register %u\n",
++	       a->desc->cpu_id, name, a->reg_idx, b->desc->cpu_id,
++	       b->reg_idx);
++	return -EINVAL;
++}
++
++static void cpc_unregister_non_mmio_desc_locked(struct cpc_desc *cpc_desc)
++{
++	unsigned int i;
++
++	if (!cpc_desc->non_mmio_nodes)
++		return;
++
++	for (i = 0; i < cpc_desc->num_entries - 2; i++) {
++		struct cpc_non_mmio_node *node = &cpc_desc->non_mmio_nodes[i];
++		struct rb_root_cached *tree;
++
++		if (!node->registered)
++			continue;
++
++		tree = cpc_non_mmio_tree(node->space_id, node->pcc_ss_id);
++		cpc_non_mmio_itree_remove(node, tree);
++	}
++
++	kfree(cpc_desc->non_mmio_nodes);
++	cpc_desc->non_mmio_nodes = NULL;
++}
++
++static int cpc_register_non_mmio_desc(struct cpc_desc *cpc_desc)
++{
++	unsigned int nr_regs = cpc_desc->num_entries - 2;
++	unsigned int i;
++	int ret = 0;
++	bool found = false;
++
++	for (i = 0; i < nr_regs; i++) {
++		struct cpc_register_resource *reg = &cpc_desc->cpc_regs[i];
++		u8 space_id;
++
++		if (!CPC_SUPPORTED(reg) || reg->type != ACPI_TYPE_BUFFER)
++			continue;
++		space_id = reg->cpc_entry.reg.space_id;
++		if (space_id == ACPI_ADR_SPACE_PLATFORM_COMM ||
++		    space_id == ACPI_ADR_SPACE_SYSTEM_IO) {
++			found = true;
++			break;
++		}
++	}
++	if (!found)
++		return 0;
++
++	cpc_desc->non_mmio_nodes = kcalloc(nr_regs,
++					   sizeof(*cpc_desc->non_mmio_nodes),
++					   GFP_KERNEL);
++	if (!cpc_desc->non_mmio_nodes)
++		return -ENOMEM;
++
++	mutex_lock(&cpc_non_mmio_lock);
++
++	for (i = 0; i < nr_regs; i++) {
++		struct cpc_register_resource *reg = &cpc_desc->cpc_regs[i];
++		struct cpc_non_mmio_node *match, *node;
++		struct rb_root_cached *tree;
++		u8 space_id;
++		u64 size;
++
++		if (!CPC_SUPPORTED(reg) || reg->type != ACPI_TYPE_BUFFER)
++			continue;
++
++		space_id = reg->cpc_entry.reg.space_id;
++		if (space_id != ACPI_ADR_SPACE_PLATFORM_COMM &&
++		    space_id != ACPI_ADR_SPACE_SYSTEM_IO)
++			continue;
++
++		node = &cpc_desc->non_mmio_nodes[i];
++		size = cpc_non_mmio_access_size(reg);
++		node->start = reg->cpc_entry.reg.address;
++		node->last = node->start + size - 1;
++		node->desc = cpc_desc;
++		node->reg_idx = i;
++		node->space_id = space_id;
++		node->pcc_ss_id = space_id == ACPI_ADR_SPACE_PLATFORM_COMM ?
++				      reg->cpc_entry.reg.access_width : 0;
++		tree = cpc_non_mmio_tree(space_id, node->pcc_ss_id);
++
++		match = cpc_non_mmio_itree_iter_first(tree, node->start,
++						      node->last);
++		while (match) {
++			ret = cpc_validate_non_mmio_pair(node, match);
++			if (ret)
++				goto out_unregister;
++
++			match = cpc_non_mmio_itree_iter_next(match, node->start,
++							     node->last);
++		}
++		cpc_non_mmio_itree_insert(node, tree);
++		node->registered = true;
++	}
++
++	mutex_unlock(&cpc_non_mmio_lock);
++	return 0;
++
++out_unregister:
++	cpc_unregister_non_mmio_desc_locked(cpc_desc);
++	mutex_unlock(&cpc_non_mmio_lock);
++	return ret;
++}
++
++static void cpc_unregister_non_mmio_desc(struct cpc_desc *cpc_desc)
++{
++	if (!cpc_desc->non_mmio_nodes)
++		return;
++
++	mutex_lock(&cpc_non_mmio_lock);
++	cpc_unregister_non_mmio_desc_locked(cpc_desc);
++	mutex_unlock(&cpc_non_mmio_lock);
++}
++
++static void cpc_mark_rmw_lock_users(struct cpc_desc *cpc_desc)
++{
++	int i;
++
++	for (i = 0; i < cpc_desc->num_entries - 2; i++) {
++		struct cpc_register_resource *reg = &cpc_desc->cpc_regs[i];
++
++		if (CPC_SUPPORTED(reg) && CPC_IN_SYSTEM_MEMORY(reg) &&
++		    cpc_is_writable(reg))
++			reg->cpc_entry.use_rmw_lock =
++				cpc_sysmem_reg_needs_rmw(reg);
++	}
++}
++
++struct cpc_bit_position {
++	u64 byte;
++	u8 bit;
++};
++
++static bool cpc_bit_position_before(const struct cpc_bit_position *a,
++				    const struct cpc_bit_position *b)
++{
++	return a->byte < b->byte || (a->byte == b->byte && a->bit < b->bit);
++}
++
++static bool cpc_sysmem_fields_overlap(const struct cpc_register_resource *a,
++				      const struct cpc_register_resource *b)
++{
++	const struct cpc_reg *a_gas = &a->cpc_entry.reg;
++	const struct cpc_reg *b_gas = &b->cpc_entry.reg;
++	unsigned int a_last_bit = a_gas->bit_offset + a_gas->bit_width - 1;
++	unsigned int b_last_bit = b_gas->bit_offset + b_gas->bit_width - 1;
++	struct cpc_bit_position a_start = {
++		.byte = a_gas->address + a_gas->bit_offset / 8,
++		.bit = a_gas->bit_offset % 8,
++	};
++	struct cpc_bit_position a_end = {
++		.byte = a_gas->address + a_last_bit / 8,
++		.bit = a_last_bit % 8,
++	};
++	struct cpc_bit_position b_start = {
++		.byte = b_gas->address + b_gas->bit_offset / 8,
++		.bit = b_gas->bit_offset % 8,
++	};
++	struct cpc_bit_position b_end = {
++		.byte = b_gas->address + b_last_bit / 8,
++		.bit = b_last_bit % 8,
++	};
++
++	return !cpc_bit_position_before(&a_end, &b_start) &&
++	       !cpc_bit_position_before(&b_end, &a_start);
++}
++
++static bool cpc_sysmem_access_overlaps_field(const struct cpc_register_resource *access,
++					     const struct cpc_register_resource *field)
++{
++	const struct cpc_reg *access_gas = &access->cpc_entry.reg;
++	const struct cpc_reg *field_gas = &field->cpc_entry.reg;
++	u64 access_last;
++	u64 field_start;
++	u64 field_last;
++
++	if (!field_gas->bit_width)
++		return cpc_sysmem_access_units_overlap(access, field);
++
++	access_last = access_gas->address +
++		      cpc_sysmem_access_size(access) - 1;
++	field_start = field_gas->address + field_gas->bit_offset / 8;
++	field_last = field_gas->address +
++		     (field_gas->bit_offset + field_gas->bit_width - 1) / 8;
++
++	return access_gas->address <= field_last && field_start <= access_last;
++}
++
++static bool cpc_same_sysmem_register(unsigned int a_idx,
++				     const struct cpc_register_resource *a,
++				     unsigned int b_idx,
++				     const struct cpc_register_resource *b)
++{
++	const struct cpc_reg *a_gas = &a->cpc_entry.reg;
++	const struct cpc_reg *b_gas = &b->cpc_entry.reg;
++
++	return a_idx == b_idx &&
++	       a_gas->address == b_gas->address &&
++	       a_gas->bit_width == b_gas->bit_width &&
++	       a_gas->bit_offset == b_gas->bit_offset &&
++	       cpc_reg_access_width(a_gas) == cpc_reg_access_width(b_gas);
++}
++
++static int cpc_validate_sysmem_pair(const struct cpc_desc *a_desc,
++				    unsigned int a_idx,
++				    const struct cpc_desc *b_desc,
++				    unsigned int b_idx)
++{
++	const struct cpc_register_resource *a = &a_desc->cpc_regs[a_idx];
++	const struct cpc_register_resource *b = &b_desc->cpc_regs[b_idx];
++	bool a_write_only, b_write_only;
++	bool a_writable, b_writable;
++	bool fields_overlap;
++
++	/* The overlap helper includes each descriptor's conservative claim. */
++	if (!CPC_SUPPORTED(a) || !CPC_IN_SYSTEM_MEMORY(a) ||
++	    !CPC_SUPPORTED(b) || !CPC_IN_SYSTEM_MEMORY(b) ||
++	    !cpc_sysmem_access_units_overlap(a, b))
++		return 0;
++
++	a_write_only = cpc_reg_is_write_only(a_desc, a_idx);
++	b_write_only = cpc_reg_is_write_only(b_desc, b_idx);
++	fields_overlap = !a->cpc_entry.reg.bit_width ||
++			 !b->cpc_entry.reg.bit_width ||
++			 cpc_sysmem_fields_overlap(a, b);
++	/* A readable field must not expose another field's undefined bits. */
++	if (a_write_only != b_write_only &&
++	    cpc_is_readable(a_write_only ? b : a) &&
++	    fields_overlap)
++		goto conflict;
++
++	a_writable = cpc_reg_is_writable(a_idx) && cpc_is_writable(a);
++	b_writable = cpc_reg_is_writable(b_idx) && cpc_is_writable(b);
++	if (!a_writable && !b_writable)
++		return 0;
++
++	if (cpc_same_sysmem_register(a_idx, a, b_idx, b)) {
++		u64 access_size = cpc_sysmem_access_size(a);
++
++		/*
++		 * Exact partial aliases update the same field and retain
++		 * last-writer-wins semantics when the complete access is one native
++		 * transaction.  A 64-bit MMIO write may be split on 32-bit kernels,
++		 * and an unaligned x86 access is not guaranteed to be one device
++		 * transaction.
++		 */
++		if (!a_writable ||
++		    (IS_ALIGNED(a->cpc_entry.reg.address, access_size) &&
++		     (access_size < sizeof(u64) ||
++		      IS_ENABLED(CONFIG_64BIT))))
++			return 0;
++		goto conflict;
++	}
++
++	/*
++	 * The platform may set Performance Limited asynchronously.  A write to
++	 * another field in the same access unit could write back stale status
++	 * bits, which an OSPM lock cannot prevent.
++	 */
++	if ((a_idx == PERF_LIMITED && b_writable) ||
++	    (b_idx == PERF_LIMITED && a_writable))
++		goto conflict;
++
++	/* A full-width writer must not overwrite another logical field. */
++	if (fields_overlap &&
++	    ((a_writable && b_writable) ||
++	     (a_writable && !cpc_sysmem_reg_needs_rmw(a)) ||
++	     (b_writable && !cpc_sysmem_reg_needs_rmw(b))))
++		goto conflict;
++
++	/* Different descriptors do not share their partial-write locks. */
++	if (a_desc != b_desc && a_writable && b_writable)
++		goto conflict;
++
++	/*
++	 * RMW of either writer preserves the other field.  If that field is
++	 * write-only, its readback is undefined and cannot safely be replayed.
++	 */
++	if ((a_write_only && b_writable &&
++	     cpc_sysmem_reg_needs_rmw(b) &&
++	     cpc_sysmem_access_overlaps_field(b, a)) ||
++	    (b_write_only && a_writable &&
++	     cpc_sysmem_reg_needs_rmw(a) &&
++	     cpc_sysmem_access_overlaps_field(a, b)))
++		goto conflict;
++
++	return 0;
++
++conflict:
++	pr_err("CPU%d: SystemMemory _CPC register %u conflicts with CPU%d register %u\n",
++	       a_desc->cpu_id, a_idx, b_desc->cpu_id, b_idx);
++	return -EINVAL;
++}
++
++static bool cpc_disable_new_sysmem_writer(struct cpc_desc *cpc_desc,
++					  unsigned int reg_idx,
++					  const struct cpc_sysmem_node *node)
++{
++	struct cpc_register_resource *reg = &cpc_desc->cpc_regs[reg_idx];
++	struct cpc_sysmem_node *match;
++	unsigned int status_cpu = 0;
++	bool found = false;
++
++	if (!cpc_optional_writer_can_be_disabled(reg_idx) ||
++	    !cpc_is_writable(reg))
++		return false;
++
++	match = cpc_sysmem_first(node->start, node->last);
++	while (match) {
++		const struct cpc_register_resource *status;
++
++		if (match->reg_idx == PERF_LIMITED) {
++			status = &match->desc->cpc_regs[PERF_LIMITED];
++			if (!status->cpc_entry.reg.bit_width ||
++			    cpc_sysmem_fields_overlap(reg, status))
++				return false;
++			status_cpu = match->desc->cpu_id;
++			found = true;
++		}
++
++		match = cpc_sysmem_next(match, node->start, node->last);
++	}
++	if (!found)
++		return false;
++
++	pr_warn_once("CPU%d: ignoring optional _CPC register %u sharing CPU%d Performance Limited access unit\n",
++		     cpc_desc->cpu_id, reg_idx, status_cpu);
++	cpc_disable_reg(cpc_desc, reg_idx);
++	return true;
++}
++
++static void cpc_unregister_sysmem_desc_locked(struct cpc_desc *cpc_desc)
++{
++	unsigned int i;
++
++	if (!cpc_desc->sysmem_nodes)
++		return;
++
++	for (i = 0; i < cpc_desc->num_entries - 2; i++) {
++		struct cpc_sysmem_node *node = &cpc_desc->sysmem_nodes[i];
++		struct cpc_sysmem_node *alias, *child;
++
++		if (node->alias_of) {
++			list_del(&node->alias_node);
++			continue;
+ 		}
++		if (!node->registered)
++			continue;
++
++		cpc_sysmem_itree_remove(node, &cpc_sysmem_tree);
++		node->registered = false;
++		if (list_empty(&node->aliases))
++			continue;
++
++		/* Keep one representative for aliases owned by live descriptors. */
++		alias = list_first_entry(&node->aliases,
++					 struct cpc_sysmem_node, alias_node);
++		list_del_init(&alias->alias_node);
++		alias->alias_of = NULL;
++		alias->registered = true;
++		list_splice_init(&node->aliases, &alias->aliases);
++		list_for_each_entry(child, &alias->aliases, alias_node)
++			child->alias_of = alias;
++		cpc_sysmem_itree_insert(alias, &cpc_sysmem_tree);
+ 	}
++
++	kfree(cpc_desc->sysmem_nodes);
++	cpc_desc->sysmem_nodes = NULL;
++}
++
++static int cpc_register_sysmem_desc(struct cpc_desc *cpc_desc)
++{
++	unsigned int nr_regs = cpc_desc->num_entries - 2;
++	unsigned int i;
++	int ret = 0;
++	bool found = false;
++
++	for (i = 0; i < nr_regs; i++) {
++		struct cpc_register_resource *reg = &cpc_desc->cpc_regs[i];
++
++		if (CPC_SUPPORTED(reg) && CPC_IN_SYSTEM_MEMORY(reg)) {
++			found = true;
++			break;
++		}
++	}
++	if (!found)
++		return 0;
++
++	cpc_desc->sysmem_nodes = kcalloc(nr_regs,
++					 sizeof(*cpc_desc->sysmem_nodes),
++					 GFP_KERNEL);
++	if (!cpc_desc->sysmem_nodes)
++		return -ENOMEM;
++
++	mutex_lock(&cpc_sysmem_lock);
++
++	for (i = 0; i < nr_regs; i++) {
++		struct cpc_register_resource *reg = &cpc_desc->cpc_regs[i];
++		struct cpc_sysmem_node *alias = NULL, *match, *node;
++		u64 size;
++
++		if (!CPC_SUPPORTED(reg) || !CPC_IN_SYSTEM_MEMORY(reg))
++			continue;
++
++		node = &cpc_desc->sysmem_nodes[i];
++		size = cpc_sysmem_claim_size(reg);
++		node->start = reg->cpc_entry.reg.address;
++		node->last = node->start + size - 1;
++		node->desc = cpc_desc;
++		node->reg_idx = i;
++		INIT_LIST_HEAD(&node->aliases);
++		INIT_LIST_HEAD(&node->alias_node);
++
++		/* Performance Limited precedes every optional writer we may disable. */
++		if (cpc_disable_new_sysmem_writer(cpc_desc, i, node))
++			continue;
++
++		match = cpc_sysmem_first(node->start, node->last);
++		while (match) {
++			struct cpc_register_resource *match_reg;
++
++			match_reg = &match->desc->cpc_regs[match->reg_idx];
++			ret = cpc_validate_sysmem_pair(cpc_desc, i, match->desc,
++						       match->reg_idx);
++			if (ret)
++				goto out_unregister;
++			if (cpc_desc == match->desc) {
++				reg->cpc_entry.use_rmw_lock = true;
++				match_reg->cpc_entry.use_rmw_lock = true;
++			}
++			if (cpc_same_sysmem_register(i, reg, match->reg_idx, match_reg))
++				alias = match;
++
++			match = cpc_sysmem_next(match, node->start, node->last);
++		}
++		if (alias) {
++			node->alias_of = alias;
++			list_add_tail(&node->alias_node, &alias->aliases);
++			continue;
++		}
++
++		cpc_sysmem_itree_insert(node, &cpc_sysmem_tree);
++		node->registered = true;
++	}
++
++	mutex_unlock(&cpc_sysmem_lock);
++	return 0;
++
++out_unregister:
++	cpc_unregister_sysmem_desc_locked(cpc_desc);
++	mutex_unlock(&cpc_sysmem_lock);
++	return ret;
++}
++
++static void cpc_unregister_sysmem_desc(struct cpc_desc *cpc_desc)
++{
++	if (!cpc_desc->sysmem_nodes)
++		return;
++
++	mutex_lock(&cpc_sysmem_lock);
++	cpc_unregister_sysmem_desc_locked(cpc_desc);
++	mutex_unlock(&cpc_sysmem_lock);
+ }
+ 
+ static ssize_t show_feedback_ctrs(struct kobject *kobj,
+@@ -308,7 +1361,30 @@ static struct attribute *cppc_attrs[] = {
+ };
+ ATTRIBUTE_GROUPS(cppc);
+ 
++static void cppc_free_desc(struct cpc_desc *cpc_ptr)
++{
++	unsigned int i;
++
++	cpc_unregister_non_mmio_desc(cpc_ptr);
++	cpc_unregister_sysmem_desc(cpc_ptr);
++
++	for (i = 2; i < cpc_ptr->num_entries; i++) {
++		void __iomem *addr = cpc_ptr->cpc_regs[i - 2].sys_mem_vaddr;
++
++		if (addr)
++			iounmap(addr);
++	}
++
++	kfree(cpc_ptr);
++}
++
++static void cppc_kobj_release(struct kobject *kobj)
++{
++	cppc_free_desc(to_cpc_desc(kobj));
++}
++
+ static const struct kobj_type cppc_ktype = {
++	.release = cppc_kobj_release,
+ 	.sysfs_ops = &kobj_sysfs_ops,
+ 	.default_groups = cppc_groups,
+ };
+@@ -332,6 +1408,8 @@ static int check_pcc_chan(int pcc_ss_id, bool chk_err_bit)
+ 					pcc_ss_data->deadline_us);
+ 
+ 	if (likely(!ret)) {
++		/* Order completion status before reading the returned payload. */
++		rmb();
+ 		pcc_ss_data->platform_owns_pcc = false;
+ 		if (chk_err_bit && (status & PCC_ERROR_MASK))
+ 			ret = -EIO;
+@@ -344,13 +1422,47 @@ static int check_pcc_chan(int pcc_ss_id, bool chk_err_bit)
+ 	return ret;
+ }
+ 
++static void cppc_complete_pcc_write(int pcc_ss_id,
++				    struct cppc_pcc_data *pcc_ss_data, int ret)
++{
++	int i;
++
++	if (unlikely(ret)) {
++		for_each_possible_cpu(i) {
++			struct cpc_desc *desc = per_cpu(cpc_desc_ptr, i);
++
++			if (!desc ||
++			    per_cpu(cpu_pcc_subspace_idx, i) != pcc_ss_id)
++				continue;
++
++			if (desc->write_cmd_id == pcc_ss_data->pcc_write_cnt)
++				desc->write_cmd_status = ret;
++		}
++	}
++
++	pcc_ss_data->pcc_write_cnt++;
++	wake_up_all(&pcc_ss_data->pcc_write_wait_q);
++}
++
++/* The caller must hold pcc_lock for write. */
++static void cppc_abort_pending_pcc_write(int pcc_ss_id,
++					 struct cppc_pcc_data *pcc_ss_data,
++					 int ret)
++{
++	if (!pcc_ss_data->pending_pcc_write_cmd)
++		return;
++
++	pcc_ss_data->pending_pcc_write_cmd = false;
++	cppc_complete_pcc_write(pcc_ss_id, pcc_ss_data, ret);
++}
++
+ /*
+  * This function transfers the ownership of the PCC to the platform
+  * So it must be called while holding write_lock(pcc_lock)
+  */
+ static int send_pcc_cmd(int pcc_ss_id, u16 cmd)
+ {
+-	int ret = -EIO, i;
++	int ret = -EIO;
+ 	struct cppc_pcc_data *pcc_ss_data = pcc_data[pcc_ss_id];
+ 	struct acpi_pcct_shared_memory __iomem *generic_comm_base =
+ 					pcc_ss_data->pcc_channel->shmem;
+@@ -442,21 +1554,8 @@ static int send_pcc_cmd(int pcc_ss_id, u16 cmd)
+ 		mbox_client_txdone(pcc_ss_data->pcc_channel->mchan, ret);
+ 
+ end:
+-	if (cmd == CMD_WRITE) {
+-		if (unlikely(ret)) {
+-			for_each_possible_cpu(i) {
+-				struct cpc_desc *desc = per_cpu(cpc_desc_ptr, i);
+-
+-				if (!desc)
+-					continue;
+-
+-				if (desc->write_cmd_id == pcc_ss_data->pcc_write_cnt)
+-					desc->write_cmd_status = ret;
+-			}
+-		}
+-		pcc_ss_data->pcc_write_cnt++;
+-		wake_up_all(&pcc_ss_data->pcc_write_wait_q);
+-	}
++	if (cmd == CMD_WRITE)
++		cppc_complete_pcc_write(pcc_ss_id, pcc_ss_data, ret);
+ 
+ 	return ret;
+ }
+@@ -566,7 +1665,7 @@ bool cppc_allow_fast_switch(const struct cpumask *cpus)
+ 		min_reg = &cpc_ptr->cpc_regs[MIN_PERF];
+ 		max_reg = &cpc_ptr->cpc_regs[MAX_PERF];
+ 
+-		if (!CPC_SUPPORTED(desired_reg) ||
++		if (!cpc_is_writable(desired_reg) ||
+ 		    (!CPC_IN_SYSTEM_MEMORY(desired_reg) &&
+ 		     !CPC_IN_SYSTEM_IO(desired_reg)) ||
+ 		    (CPC_SUPPORTED(min_reg) &&
+@@ -654,35 +1753,49 @@ EXPORT_SYMBOL_GPL(acpi_get_psd_map);
+ 
+ static int register_pcc_channel(int pcc_ss_idx)
+ {
++	struct cppc_pcc_data *data;
+ 	struct pcc_mbox_chan *pcc_chan;
+ 	u64 usecs_lat;
++	int ret = 0;
+ 
+-	if (pcc_ss_idx >= 0) {
+-		pcc_chan = pcc_mbox_request_channel(&cppc_mbox_cl, pcc_ss_idx);
+-
+-		if (IS_ERR(pcc_chan)) {
+-			pr_err("Failed to find PCC channel for subspace %d\n",
+-			       pcc_ss_idx);
+-			return -ENODEV;
+-		}
++	if (pcc_ss_idx < 0 || pcc_ss_idx >= MAX_PCC_SUBSPACES)
++		return -EINVAL;
+ 
+-		pcc_data[pcc_ss_idx]->pcc_channel = pcc_chan;
+-		/*
+-		 * cppc_ss->latency is just a Nominal value. In reality
+-		 * the remote processor could be much slower to reply.
+-		 * So add an arbitrary amount of wait on top of Nominal.
+-		 */
+-		usecs_lat = NUM_RETRIES * pcc_chan->latency;
+-		pcc_data[pcc_ss_idx]->deadline_us = usecs_lat;
+-		pcc_data[pcc_ss_idx]->pcc_mrtt = pcc_chan->min_turnaround_time;
+-		pcc_data[pcc_ss_idx]->pcc_mpar = pcc_chan->max_access_rate;
+-		pcc_data[pcc_ss_idx]->pcc_nominal = pcc_chan->latency;
++	mutex_lock(&pcc_data_lock);
++	data = pcc_data[pcc_ss_idx];
++	if (!data) {
++		ret = -ENODEV;
++		goto out_unlock;
++	}
++	if (data->pcc_channel_acquired)
++		goto out_unlock;
+ 
+-		/* Set flag so that we don't come here for each CPU. */
+-		pcc_data[pcc_ss_idx]->pcc_channel_acquired = true;
++	pcc_chan = pcc_mbox_request_channel(&cppc_mbox_cl, pcc_ss_idx);
++	if (IS_ERR(pcc_chan)) {
++		ret = -ENODEV;
++		goto out_unlock;
+ 	}
+ 
+-	return 0;
++	data->pcc_channel = pcc_chan;
++	/*
++	 * cppc_ss->latency is just a Nominal value. In reality
++	 * the remote processor could be much slower to reply.
++	 * So add an arbitrary amount of wait on top of Nominal.
++	 */
++	usecs_lat = NUM_RETRIES * pcc_chan->latency;
++	data->deadline_us = usecs_lat;
++	data->pcc_mrtt = pcc_chan->min_turnaround_time;
++	data->pcc_mpar = pcc_chan->max_access_rate;
++	data->pcc_nominal = pcc_chan->latency;
++	init_rwsem(&data->pcc_lock);
++	init_waitqueue_head(&data->pcc_write_wait_q);
++
++	/* Reuse this channel when another CPU references the same subspace. */
++	data->pcc_channel_acquired = true;
++
++out_unlock:
++	mutex_unlock(&pcc_data_lock);
++	return ret;
+ }
+ 
+ /**
+@@ -724,19 +1837,50 @@ bool __weak cpc_supported_by_cpu(void)
+  */
+ static int pcc_data_alloc(int pcc_ss_id)
+ {
++	struct cppc_pcc_data *data;
++	int ret = 0;
++
+ 	if (pcc_ss_id < 0 || pcc_ss_id >= MAX_PCC_SUBSPACES)
+ 		return -EINVAL;
+ 
+-	if (pcc_data[pcc_ss_id]) {
+-		pcc_data[pcc_ss_id]->refcount++;
+-	} else {
+-		pcc_data[pcc_ss_id] = kzalloc_obj(struct cppc_pcc_data);
+-		if (!pcc_data[pcc_ss_id])
+-			return -ENOMEM;
+-		pcc_data[pcc_ss_id]->refcount++;
++	mutex_lock(&pcc_data_lock);
++	data = pcc_data[pcc_ss_id];
++	if (!data) {
++		data = kzalloc_obj(struct cppc_pcc_data);
++		if (!data) {
++			ret = -ENOMEM;
++			goto out_unlock;
++		}
++		raw_spin_lock_init(&data->payload_lock);
++		pcc_data[pcc_ss_id] = data;
+ 	}
++	data->refcount++;
+ 
+-	return 0;
++out_unlock:
++	mutex_unlock(&pcc_data_lock);
++	return ret;
++}
++
++static void pcc_data_put(int pcc_ss_id)
++{
++	struct cppc_pcc_data *data;
++
++	if (pcc_ss_id < 0 || pcc_ss_id >= MAX_PCC_SUBSPACES)
++		return;
++
++	mutex_lock(&pcc_data_lock);
++	data = pcc_data[pcc_ss_id];
++	if (!data || --data->refcount)
++		goto out_unlock;
++
++	pcc_data[pcc_ss_id] = NULL;
++	if (data->pcc_channel_acquired)
++		pcc_mbox_free_channel(data->pcc_channel);
++
++	kfree(data);
++
++out_unlock:
++	mutex_unlock(&pcc_data_lock);
+ }
+ 
+ /*
+@@ -783,9 +1927,24 @@ int acpi_cppc_processor_probe(struct acpi_processor *pr)
+ 	struct device *cpu_dev;
+ 	acpi_handle handle = pr->handle;
+ 	unsigned int num_ent, i, cpc_rev;
++	u32 unsupported_regs = 0;
++	u32 platform_quirks;
+ 	int pcc_subspace_id = -1;
++	bool pcc_data_ref = false;
++	bool cpc_present = false;
+ 	acpi_status status;
+-	int ret = -ENODATA;
++	int ret = -EINVAL;
++	int err;
++
++	if (per_cpu(cpc_desc_ptr, pr->id))
++		return 0;
++	ret = cpc_get_platform_quirks(&platform_quirks);
++	if (ret) {
++		pr_err("CPU%d: failed to match CPPC platform quirks: %d\n",
++		       pr->id, ret);
++		return ret;
++	}
++	per_cpu(cpu_pcc_subspace_idx, pr->id) = -1;
+ 
+ 	if (!osc_sb_cppc2_support_acked) {
+ 		pr_debug("CPPC v2 _OSC not acked\n");
+@@ -802,6 +1961,8 @@ int acpi_cppc_processor_probe(struct acpi_processor *pr)
+ 		ret = -ENODEV;
+ 		goto out_buf_free;
+ 	}
++	cpc_present = true;
++	ret = -EINVAL;
+ 
+ 	out_obj = (union acpi_object *) output.pointer;
+ 	if (out_obj->package.count < 2) {
+@@ -815,6 +1976,7 @@ int acpi_cppc_processor_probe(struct acpi_processor *pr)
+ 		ret = -ENOMEM;
+ 		goto out_buf_free;
+ 	}
++	cpc_ptr->cpu_id = pr->id;
+ 
+ 	/* First entry is NumEntries. */
+ 	cpc_obj = &out_obj->package.elements[0];
+@@ -882,11 +2044,45 @@ int acpi_cppc_processor_probe(struct acpi_processor *pr)
+ 		cpc_obj = &out_obj->package.elements[i];
+ 
+ 		if (cpc_obj->type == ACPI_TYPE_INTEGER)	{
+-			cpc_ptr->cpc_regs[i-2].type = ACPI_TYPE_INTEGER;
+-			cpc_ptr->cpc_regs[i-2].cpc_entry.int_value = cpc_obj->integer.value;
++			bool legacy_null;
++
++			if (!cpc_integer_entry_valid(i - 2,
++						     cpc_obj->integer.value,
++						     &legacy_null)) {
++				pr_debug("Invalid Integer _CPC register %u for CPU:%d\n",
++					 i - 2, pr->id);
++				ret = -EINVAL;
++				goto out_free;
++			}
++			if (legacy_null)
++				pr_warn_once(FW_BUG "_CPC register %u uses Integer 0 for an absent Buffer\n",
++					     i - 2);
++			cpc_ptr->cpc_regs[i - 2].type = ACPI_TYPE_INTEGER;
++			cpc_ptr->cpc_regs[i - 2].cpc_entry.int_value = cpc_obj->integer.value;
+ 		} else if (cpc_obj->type == ACPI_TYPE_BUFFER) {
++			if (cpc_obj->buffer.length < sizeof(*gas_t)) {
++				pr_debug("Invalid register descriptor for CPU:%d\n",
++					 pr->id);
++				ret = -EINVAL;
++				goto out_free;
++			}
++
+ 			gas_t = (struct cpc_reg *)
+ 				cpc_obj->buffer.pointer;
++			if (gas_t->descriptor != CPC_GENERIC_REGISTER_DESCRIPTOR ||
++			    gas_t->length != CPC_GENERIC_REGISTER_LENGTH) {
++				pr_debug("Invalid register resource for CPU:%d\n",
++					 pr->id);
++				ret = -EINVAL;
++				goto out_free;
++			}
++
++			cpc_ptr->cpc_regs[i - 2].type = ACPI_TYPE_BUFFER;
++			memcpy(&cpc_ptr->cpc_regs[i - 2].cpc_entry.reg, gas_t,
++			       sizeof(*gas_t));
++			gas_t = &cpc_ptr->cpc_regs[i - 2].cpc_entry.reg;
++			cpc_apply_platform_quirks(gas_t, i - 2,
++						  platform_quirks);
+ 
+ 			/* EPP interfaces require the full 0-255 preference range. */
+ 			if (i - 2 == ENERGY_PERF && gas_t->bit_width < 8 &&
+@@ -904,65 +2100,142 @@ int acpi_cppc_processor_probe(struct acpi_processor *pr)
+ 			 * so extract it only once.
+ 			 */
+ 			if (gas_t->space_id == ACPI_ADR_SPACE_PLATFORM_COMM) {
++				/* These registers have no specified 32-bit upper bound. */
++				bool wide_write = i - 2 == PERF_LIMITED ||
++						  i - 2 == ENABLE ||
++						  i - 2 == AUTO_SEL_ENABLE;
++				bool write_width_supported = gas_t->bit_width == 8 ||
++						     gas_t->bit_width == 16 ||
++						     gas_t->bit_width == 32 ||
++						     gas_t->bit_width == 64;
++				bool unsupported;
++
++				unsupported = !gas_t->bit_width ||
++					      gas_t->bit_width > 64 ||
++					      gas_t->bit_offset ||
++					      gas_t->bit_width % 8 ||
++					      (cpc_reg_is_writable(i - 2) &&
++					       (!write_width_supported ||
++						(!wide_write && gas_t->bit_width > 32)));
++				if (unsupported) {
++					if (!cpc_retain_pcc_status(cpc_ptr, i - 2))
++						unsupported_regs |= BIT(i - 2);
++					continue;
++				}
++
+ 				if (pcc_subspace_id < 0) {
+ 					pcc_subspace_id = gas_t->access_width;
+-					if (pcc_data_alloc(pcc_subspace_id))
+-						goto out_free;
+ 				} else if (pcc_subspace_id != gas_t->access_width) {
+ 					pr_debug("Mismatched PCC ids in _CPC for CPU:%d\n",
+ 						 pr->id);
++					ret = -EINVAL;
+ 					goto out_free;
+ 				}
++
++				if (!pcc_data_ref) {
++					err = pcc_data_alloc(pcc_subspace_id);
++					if (err) {
++						ret = err;
++						goto out_free;
++					}
++					pcc_data_ref = true;
++				}
+ 			} else if (gas_t->space_id == ACPI_ADR_SPACE_SYSTEM_MEMORY) {
+-				if (gas_t->address) {
++				if (!IS_NULL_REG(gas_t)) {
+ 					void __iomem *addr;
+ 					size_t access_width;
+ 
++					err = cpc_validate_sysmem_reg(cpc_ptr, gas_t,
++								      i - 2);
++					if (err) {
++						unsupported_regs |= BIT(i - 2);
++						continue;
++					}
++					if (!cpc_is_readable(&cpc_ptr->cpc_regs[i - 2]) &&
++					    !cpc_is_writable(&cpc_ptr->cpc_regs[i - 2]))
++						continue;
++
+ 					if (!osc_cpc_flexible_adr_space_confirmed) {
+ 						pr_debug("Flexible address space capability not supported\n");
++						ret = -EOPNOTSUPP;
+ 						if (!cpc_supported_by_cpu())
+ 							goto out_free;
++						ret = -EINVAL;
+ 					}
+ 
+-					access_width = GET_BIT_WIDTH(gas_t) / 8;
++					access_width = cpc_reg_access_width(gas_t);
++					access_width /= 8;
+ 					addr = ioremap(gas_t->address, access_width);
+-					if (!addr)
++					if (!addr) {
++						ret = -ENOMEM;
+ 						goto out_free;
+-					cpc_ptr->cpc_regs[i-2].sys_mem_vaddr = addr;
++					}
++					cpc_ptr->cpc_regs[i - 2].sys_mem_vaddr = addr;
+ 				}
+ 			} else if (gas_t->space_id == ACPI_ADR_SPACE_SYSTEM_IO) {
+-				if (gas_t->access_width < 1 || gas_t->access_width > 3) {
+-					/*
+-					 * 1 = 8-bit, 2 = 16-bit, and 3 = 32-bit.
+-					 * SystemIO doesn't implement 64-bit
+-					 * registers.
+-					 */
+-					pr_debug("Invalid access width %d for SystemIO register in _CPC\n",
+-						 gas_t->access_width);
+-					goto out_free;
++				u64 access_size;
++				const char *reason = "uses unsupported SystemIO geometry";
++				unsigned int access_width;
++				bool partial = false;
++				bool unsupported;
++
++				access_width = cpc_reg_access_width(gas_t);
++				unsupported = !IS_ENABLED(CONFIG_HAS_IOPORT);
++				if (unsupported)
++					reason = "requires unavailable SystemIO support";
++				else
++					unsupported = access_width != 8 &&
++					      access_width != 16 &&
++					      access_width != 32;
++				if (!unsupported) {
++					access_size = access_width / 8;
++					unsupported = !gas_t->bit_width ||
++						gas_t->bit_width > access_width ||
++						gas_t->bit_offset >= access_width ||
++						gas_t->bit_width > access_width -
++									   gas_t->bit_offset;
++					partial = gas_t->bit_offset ||
++						  gas_t->bit_width != access_width;
+ 				}
+-				if (gas_t->address & OVER_16BTS_MASK) {
+-					/* SystemIO registers use 16-bit integer addresses */
+-					pr_debug("Invalid IO port %llu for SystemIO register in _CPC\n",
+-						 gas_t->address);
+-					goto out_free;
++				if (!unsupported) {
++					unsupported = (cpc_reg_is_writable(i - 2) &&
++						i - 2 != PERF_LIMITED &&
++						cpc_is_writable(&cpc_ptr->cpc_regs[i - 2]) &&
++						partial) ||
++						!cpc_reg_access_aligned(gas_t,
++									access_size) ||
++						gas_t->address >
++						U16_MAX - (access_size - 1);
++				}
++				if (unsupported) {
++					if (cpc_retain_sysio_status(cpc_ptr, i - 2))
++						continue;
++					pr_debug("CPU%d: _CPC register %u %s\n",
++						 pr->id, i - 2, reason);
++					unsupported_regs |= BIT(i - 2);
++					continue;
++				}
++				if (i - 2 == PERF_LIMITED && partial) {
++					pr_warn_once("CPU%d: Performance Limited register cannot be cleared safely; keeping it readable\n",
++						     cpc_ptr->cpu_id);
++					cpc_ptr->cpc_regs[i - 2].cpc_entry.write_unsupported = true;
+ 				}
+ 				if (!osc_cpc_flexible_adr_space_confirmed) {
+ 					pr_debug("Flexible address space capability not supported\n");
++					ret = -EOPNOTSUPP;
+ 					if (!cpc_supported_by_cpu())
+ 						goto out_free;
++					ret = -EINVAL;
+ 				}
+ 			} else {
+ 				if (gas_t->space_id != ACPI_ADR_SPACE_FIXED_HARDWARE || !cpc_ffh_supported()) {
+ 					/* Support only PCC, SystemMemory, SystemIO, and FFH type regs. */
+ 					pr_debug("Unsupported register type (%d) in _CPC\n",
+ 						 gas_t->space_id);
++					ret = -EOPNOTSUPP;
+ 					goto out_free;
+ 				}
+ 			}
+-
+-			cpc_ptr->cpc_regs[i-2].type = ACPI_TYPE_BUFFER;
+-			memcpy(&cpc_ptr->cpc_regs[i-2].cpc_entry.reg, gas_t, sizeof(*gas_t));
+ 		} else if (cpc_obj->type == ACPI_TYPE_PACKAGE && (i - 2) == RESOURCE_PRIORITY) {
+ 			/*
+ 			 * ACPI 6.6, s8.4.6.1.2.7 defines Resource Priority as a
+@@ -979,17 +2252,18 @@ int acpi_cppc_processor_probe(struct acpi_processor *pr)
+ 			goto out_free;
+ 		}
+ 	}
+-	per_cpu(cpu_pcc_subspace_idx, pr->id) = pcc_subspace_id;
+ 
+-	/*
+-	 * In CPPC v1, DESIRED_PERF is mandatory. In CPPC v2, it is optional
+-	 * only when AUTO_SEL_ENABLE is supported.
+-	 */
+-	if (!CPC_SUPPORTED(&cpc_ptr->cpc_regs[DESIRED_PERF]) &&
+-	    (!osc_sb_cppc2_support_acked ||
+-	     !CPC_SUPPORTED(&cpc_ptr->cpc_regs[AUTO_SEL_ENABLE])))
+-		pr_warn("Desired perf. register is mandatory if CPPC v2 is not supported "
+-			"or autonomous selection is disabled\n");
++	per_cpu(cpu_pcc_subspace_idx, pr->id) = pcc_data_ref ?
++						 pcc_subspace_id : -1;
++
++	ret = cpc_resolve_unsupported(cpc_ptr, unsupported_regs);
++	if (ret)
++		goto out_free;
++	unsupported_regs = 0;
++
++	ret = cpc_validate_required_controls(cpc_ptr);
++	if (ret)
++		goto out_free;
+ 
+ 	/*
+ 	 * Initialize the remaining cpc_regs as unsupported.
+@@ -1002,8 +2276,6 @@ int acpi_cppc_processor_probe(struct acpi_processor *pr)
+ 	}
+ 
+ 
+-	/* Store CPU Logical ID */
+-	cpc_ptr->cpu_id = pr->id;
+ 	cpc_mark_rmw_lock_users(cpc_ptr);
+ 	raw_spin_lock_init(&cpc_ptr->rmw_lock);
+ 
+@@ -1012,16 +2284,43 @@ int acpi_cppc_processor_probe(struct acpi_processor *pr)
+ 	if (ret)
+ 		goto out_free;
+ 
++	ret = cpc_register_sysmem_desc(cpc_ptr);
++	if (ret)
++		goto out_free;
++
+ 	/* Register PCC channel once for all PCC subspace ID. */
+-	if (pcc_subspace_id >= 0 && !pcc_data[pcc_subspace_id]->pcc_channel_acquired) {
++	if (pcc_data_ref) {
+ 		ret = register_pcc_channel(pcc_subspace_id);
++		if (ret) {
++			pr_err("Failed to find PCC channel for subspace %d\n",
++			       pcc_subspace_id);
++			goto out_free;
++		}
++
++		cpc_validate_pcc_bounds(cpc_ptr, pcc_subspace_id,
++					pcc_data[pcc_subspace_id],
++					&unsupported_regs);
++
++		ret = cpc_resolve_unsupported(cpc_ptr, unsupported_regs);
+ 		if (ret)
+ 			goto out_free;
+ 
+-		init_rwsem(&pcc_data[pcc_subspace_id]->pcc_lock);
+-		init_waitqueue_head(&pcc_data[pcc_subspace_id]->pcc_write_wait_q);
++		/* A range-only status entry needs the channel only for bounds. */
++		if (!cpc_pcc_access_needed(cpc_ptr)) {
++			pcc_data_put(pcc_subspace_id);
++			pcc_data_ref = false;
++			per_cpu(cpu_pcc_subspace_idx, pr->id) = -1;
++		}
+ 	}
+ 
++	ret = cpc_validate_bound_controls(cpc_ptr);
++	if (ret)
++		goto out_free;
++
++	ret = cpc_register_non_mmio_desc(cpc_ptr);
++	if (ret)
++		goto out_free;
++
+ 	/* Everything looks okay */
+ 	pr_debug("Parsed CPC struct for CPU: %d\n", pr->id);
+ 
+@@ -1039,24 +2338,26 @@ int acpi_cppc_processor_probe(struct acpi_processor *pr)
+ 			"acpi_cppc");
+ 	if (ret) {
+ 		cpc_set_desc(pr->id, NULL);
++		cpc_unregister_non_mmio_desc(cpc_ptr);
++		cpc_unregister_sysmem_desc(cpc_ptr);
+ 		kobject_put(&cpc_ptr->kobj);
+-		goto out_free;
++		goto out_pcc_put;
+ 	}
+ 
+ 	kfree(output.pointer);
+ 	return 0;
+ 
+ out_free:
+-	/* Free all the mapped sys mem areas for this CPU */
+-	for (i = 2; i < cpc_ptr->num_entries; i++) {
+-		void __iomem *addr = cpc_ptr->cpc_regs[i-2].sys_mem_vaddr;
++	cppc_free_desc(cpc_ptr);
+ 
+-		if (addr)
+-			iounmap(addr);
+-	}
+-	kfree(cpc_ptr);
++out_pcc_put:
++	if (pcc_data_ref)
++		pcc_data_put(pcc_subspace_id);
++	per_cpu(cpu_pcc_subspace_idx, pr->id) = -1;
+ 
+ out_buf_free:
++	if (cpc_present)
++		pr_err("CPU%d: failed to initialize _CPC: %d\n", pr->id, ret);
+ 	kfree(output.pointer);
+ 	return ret;
+ }
+@@ -1071,36 +2372,24 @@ EXPORT_SYMBOL_GPL(acpi_cppc_processor_probe);
+ void acpi_cppc_processor_exit(struct acpi_processor *pr)
+ {
+ 	struct cpc_desc *cpc_ptr;
+-	unsigned int i;
+-	void __iomem *addr;
+-	int pcc_ss_id = per_cpu(cpu_pcc_subspace_idx, pr->id);
+-
+-	if (pcc_ss_id >= 0 && pcc_data[pcc_ss_id]) {
+-		if (pcc_data[pcc_ss_id]->pcc_channel_acquired) {
+-			pcc_data[pcc_ss_id]->refcount--;
+-			if (!pcc_data[pcc_ss_id]->refcount) {
+-				pcc_mbox_free_channel(pcc_data[pcc_ss_id]->pcc_channel);
+-				kfree(pcc_data[pcc_ss_id]);
+-				pcc_data[pcc_ss_id] = NULL;
+-			}
+-		}
+-	}
++	int pcc_ss_id;
+ 
+ 	cpc_ptr = per_cpu(cpc_desc_ptr, pr->id);
+-	if (!cpc_ptr)
++	if (!cpc_ptr) {
++		per_cpu(cpu_pcc_subspace_idx, pr->id) = -1;
+ 		return;
++	}
+ 
++	pcc_ss_id = per_cpu(cpu_pcc_subspace_idx, pr->id);
+ 	cpc_set_desc(pr->id, NULL);
++	kobject_del(&cpc_ptr->kobj);
++	cpc_unregister_non_mmio_desc(cpc_ptr);
++	cpc_unregister_sysmem_desc(cpc_ptr);
+ 
+-	/* Free all the mapped sys mem areas for this CPU */
+-	for (i = 2; i < cpc_ptr->num_entries; i++) {
+-		addr = cpc_ptr->cpc_regs[i-2].sys_mem_vaddr;
+-		if (addr)
+-			iounmap(addr);
+-	}
++	pcc_data_put(pcc_ss_id);
++	per_cpu(cpu_pcc_subspace_idx, pr->id) = -1;
+ 
+ 	kobject_put(&cpc_ptr->kobj);
+-	kfree(cpc_ptr);
+ }
+ EXPORT_SYMBOL_GPL(acpi_cppc_processor_exit);
+ 
+@@ -1159,10 +2448,16 @@ int __weak cpc_write_ffh(int cpunum, struct cpc_reg *reg, u64 val)
+ static int cpc_read(int cpu, struct cpc_register_resource *reg_res, u64 *val)
+ {
+ 	void __iomem *vaddr = NULL;
++	unsigned long flags;
++	u8 buf[sizeof(*val)];
++	unsigned int i;
+ 	int size;
+ 	int pcc_ss_id = per_cpu(cpu_pcc_subspace_idx, cpu);
+ 	struct cpc_reg *reg = &reg_res->cpc_entry.reg;
+ 
++	if (!cpc_is_readable(reg_res))
++		return -EOPNOTSUPP;
++
+ 	if (reg_res->type == ACPI_TYPE_INTEGER) {
+ 		*val = reg_res->cpc_entry.int_value;
+ 		return 0;
+@@ -1174,11 +2469,13 @@ static int cpc_read(int cpu, struct cpc_register_resource *reg_res, u64 *val)
+ 
+ 	size = GET_BIT_WIDTH(reg);
+ 
+-	if (IS_ENABLED(CONFIG_HAS_IOPORT) &&
+-	    reg->space_id == ACPI_ADR_SPACE_SYSTEM_IO) {
++	if (reg->space_id == ACPI_ADR_SPACE_SYSTEM_IO) {
+ 		u32 val_u32;
+ 		acpi_status status;
+ 
++		if (!IS_ENABLED(CONFIG_HAS_IOPORT))
++			return -EOPNOTSUPP;
++
+ 		status = acpi_os_read_port((acpi_io_address)reg->address,
+ 					   &val_u32, size);
+ 		if (ACPI_FAILURE(status)) {
+@@ -1187,17 +2484,32 @@ static int cpc_read(int cpu, struct cpc_register_resource *reg_res, u64 *val)
+ 			return -EFAULT;
+ 		}
+ 
+-		*val = val_u32;
++		*val = MASK_VAL_READ(reg, val_u32);
+ 		return 0;
+-	} else if (reg->space_id == ACPI_ADR_SPACE_PLATFORM_COMM && pcc_ss_id >= 0) {
++	} else if (reg->space_id == ACPI_ADR_SPACE_PLATFORM_COMM) {
++		if (pcc_ss_id < 0 || !pcc_data[pcc_ss_id])
++			return -ENODEV;
++
+ 		/*
+ 		 * For registers in PCC space, the register size is determined
+ 		 * by the bit width field; the access size is used to indicate
+ 		 * the PCC subspace id.
+ 		 */
+ 		vaddr = GET_PCC_VADDR(reg->address, pcc_ss_id);
+-	}
+-	else if (reg->space_id == ACPI_ADR_SPACE_SYSTEM_MEMORY)
++		size = reg->bit_width / 8;
++		if (!size || size > sizeof(buf) || reg->bit_width % 8)
++			return -EFAULT;
++
++		raw_spin_lock_irqsave(&pcc_data[pcc_ss_id]->payload_lock, flags);
++		memcpy_fromio(buf, vaddr, size);
++		raw_spin_unlock_irqrestore(&pcc_data[pcc_ss_id]->payload_lock,
++					   flags);
++
++		*val = 0;
++		for (i = 0; i < size; i++)
++			*val |= (u64)buf[i] << (i * 8);
++		return 0;
++	} else if (reg->space_id == ACPI_ADR_SPACE_SYSTEM_MEMORY)
+ 		vaddr = reg_res->sys_mem_vaddr;
+ 	else
+ 		return acpi_os_read_memory((acpi_physical_address)reg->address,
+@@ -1217,18 +2529,12 @@ static int cpc_read(int cpu, struct cpc_register_resource *reg_res, u64 *val)
+ 		*val = readq_relaxed(vaddr);
+ 		break;
+ 	default:
+-		if (reg->space_id == ACPI_ADR_SPACE_SYSTEM_MEMORY) {
+-			pr_debug("Error: Cannot read %u bit width from system memory: 0x%llx\n",
+-				size, reg->address);
+-		} else if (reg->space_id == ACPI_ADR_SPACE_PLATFORM_COMM) {
+-			pr_debug("Error: Cannot read %u bit width from PCC for ss: %d\n",
+-				size, pcc_ss_id);
+-		}
++		pr_debug("Error: Cannot read %u bit width from system memory: 0x%llx\n",
++			 size, reg->address);
+ 		return -EFAULT;
+ 	}
+ 
+-	if (reg->space_id == ACPI_ADR_SPACE_SYSTEM_MEMORY)
+-		*val = MASK_VAL_READ(reg, *val);
++	*val = MASK_VAL_READ(reg, *val);
+ 
+ 	return 0;
+ }
+@@ -1240,20 +2546,28 @@ static int cpc_write(int cpu, struct cpc_register_resource *reg_res, u64 val)
+ 	u64 prev_val;
+ 	void __iomem *vaddr = NULL;
+ 	int pcc_ss_id = per_cpu(cpu_pcc_subspace_idx, cpu);
+-	struct cpc_reg *reg = &reg_res->cpc_entry.reg;
++	struct cpc_reg *reg;
+ 	struct cpc_desc *cpc_desc;
+ 	unsigned long flags;
++	u8 buf[sizeof(val)];
++	unsigned int i;
+ 	bool locked = false;
+ 
++	if (!cpc_is_writable(reg_res))
++		return -EOPNOTSUPP;
++
++	reg = &reg_res->cpc_entry.reg;
+ 	if (reg->space_id == ACPI_ADR_SPACE_FIXED_HARDWARE)
+ 		return cpc_write_ffh(cpu, reg, val);
+ 
+ 	size = GET_BIT_WIDTH(reg);
+ 
+-	if (IS_ENABLED(CONFIG_HAS_IOPORT) &&
+-	    reg->space_id == ACPI_ADR_SPACE_SYSTEM_IO) {
++	if (reg->space_id == ACPI_ADR_SPACE_SYSTEM_IO) {
+ 		acpi_status status;
+ 
++		if (!IS_ENABLED(CONFIG_HAS_IOPORT))
++			return -EOPNOTSUPP;
++
+ 		status = acpi_os_write_port((acpi_io_address)reg->address,
+ 					    (u32)val, size);
+ 		if (ACPI_FAILURE(status)) {
+@@ -1263,58 +2577,72 @@ static int cpc_write(int cpu, struct cpc_register_resource *reg_res, u64 val)
+ 		}
+ 
+ 		return 0;
+-	} else if (reg->space_id == ACPI_ADR_SPACE_PLATFORM_COMM && pcc_ss_id >= 0) {
++	} else if (reg->space_id == ACPI_ADR_SPACE_PLATFORM_COMM) {
++		if (pcc_ss_id < 0 || !pcc_data[pcc_ss_id])
++			return -ENODEV;
++
+ 		/*
+ 		 * For registers in PCC space, the register size is determined
+ 		 * by the bit width field; the access size is used to indicate
+ 		 * the PCC subspace id.
+ 		 */
+ 		vaddr = GET_PCC_VADDR(reg->address, pcc_ss_id);
+-	}
+-	else if (reg->space_id == ACPI_ADR_SPACE_SYSTEM_MEMORY)
++		size = reg->bit_width / 8;
++		if (!size || size > sizeof(buf) || reg->bit_width % 8)
++			return -EFAULT;
++
++		for (i = 0; i < size; i++)
++			buf[i] = val >> (i * 8);
++
++		raw_spin_lock_irqsave(&pcc_data[pcc_ss_id]->payload_lock, flags);
++		memcpy_toio(vaddr, buf, size);
++		/* Publish every payload byte before another CPU can ring the doorbell. */
++		wmb();
++		raw_spin_unlock_irqrestore(&pcc_data[pcc_ss_id]->payload_lock,
++					   flags);
++		return 0;
++	} else if (reg->space_id == ACPI_ADR_SPACE_SYSTEM_MEMORY)
+ 		vaddr = reg_res->sys_mem_vaddr;
+ 	else
+ 		return acpi_os_write_memory((acpi_physical_address)reg->address,
+ 				val, size);
+ 
+-	if (reg->space_id == ACPI_ADR_SPACE_SYSTEM_MEMORY) {
+-		/*
+-		 * The _CPC layout is immutable after probe. The precomputed flag
+-		 * retains serialization for partial fields or overlapping access
+-		 * units; standalone full-width registers avoid the lock.
+-		 */
+-		locked = reg_res->cpc_entry.use_rmw_lock;
+-		if (locked) {
+-			cpc_desc = per_cpu(cpc_desc_ptr, cpu);
+-			if (!cpc_desc) {
+-				pr_debug("No CPC descriptor for CPU:%d\n", cpu);
+-				return -ENODEV;
+-			}
+-			raw_spin_lock_irqsave(&cpc_desc->rmw_lock, flags);
++	/* Partial fields and local overlaps use the descriptor lock. */
++	locked = reg_res->cpc_entry.use_rmw_lock;
++	if (locked) {
++		cpc_desc = per_cpu(cpc_desc_ptr, cpu);
++		if (!cpc_desc) {
++			pr_debug("No CPC descriptor for CPU:%d\n", cpu);
++			return -ENODEV;
+ 		}
++		raw_spin_lock_irqsave(&cpc_desc->rmw_lock, flags);
++	}
+ 
+-		if (reg->bit_offset || reg->bit_width != size) {
+-			switch (size) {
+-			case 8:
+-				prev_val = readb_relaxed(vaddr);
+-				break;
+-			case 16:
+-				prev_val = readw_relaxed(vaddr);
+-				break;
+-			case 32:
+-				prev_val = readl_relaxed(vaddr);
+-				break;
+-			case 64:
+-				prev_val = readq_relaxed(vaddr);
+-				break;
+-			default:
+-				if (locked)
+-					raw_spin_unlock_irqrestore(&cpc_desc->rmw_lock,
+-								   flags);
+-				return -EFAULT;
+-			}
+-			val = MASK_VAL_WRITE(reg, prev_val, val);
++	if (reg->bit_offset || reg->bit_width != size) {
++		/*
++		 * MASK_VAL_WRITE() discards the field's old bits, so undefined
++		 * readback from a write-only field is not propagated.
++		 */
++		switch (size) {
++		case 8:
++			prev_val = readb_relaxed(vaddr);
++			break;
++		case 16:
++			prev_val = readw_relaxed(vaddr);
++			break;
++		case 32:
++			prev_val = readl_relaxed(vaddr);
++			break;
++		case 64:
++			prev_val = readq_relaxed(vaddr);
++			break;
++		default:
++			if (locked)
++				raw_spin_unlock_irqrestore(&cpc_desc->rmw_lock,
++							   flags);
++			return -EFAULT;
+ 		}
++		val = MASK_VAL_WRITE(reg, prev_val, val);
+ 	}
+ 
+ 	switch (size) {
+@@ -1331,19 +2659,17 @@ static int cpc_write(int cpu, struct cpc_register_resource *reg_res, u64 val)
+ 		writeq_relaxed(val, vaddr);
+ 		break;
+ 	default:
+-		if (reg->space_id == ACPI_ADR_SPACE_SYSTEM_MEMORY) {
+-			pr_debug("Error: Cannot write %u bit width to system memory: 0x%llx\n",
+-				size, reg->address);
+-		} else if (reg->space_id == ACPI_ADR_SPACE_PLATFORM_COMM) {
+-			pr_debug("Error: Cannot write %u bit width to PCC for ss: %d\n",
+-				size, pcc_ss_id);
+-		}
++		pr_debug("Error: Cannot write %u bit width to system memory: 0x%llx\n",
++			 size, reg->address);
+ 		ret_val = -EFAULT;
+ 		break;
+ 	}
+ 
+-	if (locked)
++	if (locked) {
++		if (!ret_val)
++			mmiowb_set_pending();
+ 		raw_spin_unlock_irqrestore(&cpc_desc->rmw_lock, flags);
++	}
+ 
+ 	return ret_val;
+ }
+@@ -1385,15 +2711,25 @@ static int cppc_get_reg_val(int cpu, enum cppc_regs reg_idx, u64 *val)
+ 		pr_debug("No CPC descriptor for CPU:%d\n", cpu);
+ 		return -ENODEV;
+ 	}
++	if (cpc_reg_is_write_only(cpc_desc, reg_idx))
++		return -EOPNOTSUPP;
+ 
+ 	reg = &cpc_desc->cpc_regs[reg_idx];
+ 
+-	if ((reg->type == ACPI_TYPE_INTEGER && IS_OPTIONAL_CPC_REG(reg_idx) &&
++	/*
++	 * Desired and Performance Limited may be disabled despite not being
++	 * generally optional.
++	 */
++	if ((reg->type == ACPI_TYPE_INTEGER &&
++	     (IS_OPTIONAL_CPC_REG(reg_idx) || reg_idx == DESIRED_PERF ||
++	      reg_idx == PERF_LIMITED) &&
+ 	     !reg->cpc_entry.int_value) || (reg->type != ACPI_TYPE_INTEGER &&
+ 	     IS_NULL_REG(&reg->cpc_entry.reg))) {
+ 		pr_debug("CPC register is not supported\n");
+ 		return -EOPNOTSUPP;
+ 	}
++	if (!cpc_is_readable(reg))
++		return -EOPNOTSUPP;
+ 
+ 	if (CPC_IN_PCC(reg))
+ 		return cppc_get_reg_val_in_pcc(cpu, reg, val);
+@@ -1404,23 +2740,33 @@ static int cppc_get_reg_val(int cpu, enum cppc_regs reg_idx, u64 *val)
+ static int cppc_set_reg_val_in_pcc(int cpu, struct cpc_register_resource *reg, u64 val)
+ {
+ 	int pcc_ss_id = per_cpu(cpu_pcc_subspace_idx, cpu);
+-	struct cppc_pcc_data *pcc_ss_data = NULL;
++	struct cppc_pcc_data *pcc_ss_data;
+ 	int ret;
+ 
+ 	if (pcc_ss_id < 0) {
+ 		pr_debug("Invalid pcc_ss_id\n");
+ 		return -ENODEV;
+ 	}
++	pcc_ss_data = pcc_data[pcc_ss_id];
++	if (!pcc_ss_data)
++		return -ENODEV;
+ 
+-	ret = cpc_write(cpu, reg, val);
++	down_write(&pcc_ss_data->pcc_lock);
++
++	ret = check_pcc_chan(pcc_ss_id, false);
+ 	if (ret)
+-		return ret;
++		goto out;
+ 
+-	pcc_ss_data = pcc_data[pcc_ss_id];
++	ret = cpc_write(cpu, reg, val);
++	if (ret)
++		goto out;
+ 
+-	down_write(&pcc_ss_data->pcc_lock);
+ 	/* after writing CPC, transfer the ownership of PCC to platform */
+ 	ret = send_pcc_cmd(pcc_ss_id, CMD_WRITE);
++
++out:
++	if (ret)
++		cppc_abort_pending_pcc_write(pcc_ss_id, pcc_ss_data, ret);
+ 	up_write(&pcc_ss_data->pcc_lock);
+ 
+ 	return ret;
+@@ -1444,7 +2790,7 @@ static int cppc_set_reg_val(int cpu, enum cppc_regs reg_idx, u64 val)
+ 		return val == 1 ? 0 : -EOPNOTSUPP;
+ 
+ 	/* if a register is writeable, it must be a buffer and not null */
+-	if ((reg->type != ACPI_TYPE_BUFFER) || IS_NULL_REG(&reg->cpc_entry.reg)) {
++	if (!cpc_is_writable(reg)) {
+ 		pr_debug("CPC register is not supported\n");
+ 		return -EOPNOTSUPP;
+ 	}
+@@ -1455,11 +2801,6 @@ static int cppc_set_reg_val(int cpu, enum cppc_regs reg_idx, u64 val)
+ 	return cpc_write(cpu, reg, val);
+ }
+ 
+-static bool cppc_desired_perf_readable(const struct cpc_desc *cpc_desc)
+-{
+-	return cpc_desc->version < CPPC_V4_REV;
+-}
+-
+ /**
+  * cppc_get_desired_perf - Get the desired performance register value.
+  * @cpunum: CPU from which to get desired performance.
+@@ -1470,15 +2811,6 @@ static bool cppc_desired_perf_readable(const struct cpc_desc *cpc_desc)
+  */
+ int cppc_get_desired_perf(int cpunum, u64 *desired_perf)
+ {
+-	struct cpc_desc *cpc_desc = per_cpu(cpc_desc_ptr, cpunum);
+-
+-	if (!cpc_desc)
+-		return -ENODEV;
+-
+-	/* _CPC revision 4 no longer specifies Desired Performance as readable. */
+-	if (!cppc_desired_perf_readable(cpc_desc))
+-		return -EOPNOTSUPP;
+-
+ 	return cppc_get_reg_val(cpunum, DESIRED_PERF, desired_perf);
+ }
+ EXPORT_SYMBOL_GPL(cppc_get_desired_perf);
+@@ -1534,7 +2866,7 @@ int cppc_get_perf_caps(int cpunum, struct cppc_perf_caps *perf_caps)
+ 	struct cpc_register_resource *highest_reg, *lowest_reg,
+ 		*lowest_non_linear_reg, *nominal_reg, *reference_reg,
+ 		*guaranteed_reg, *low_freq_reg = NULL, *nom_freq_reg = NULL;
+-	u64 high, low, guaranteed, nom, ref, min_nonlinear,
++	u64 high, low, guaranteed = 0, nom, ref, min_nonlinear,
+ 	    low_f = 0, nom_f = 0;
+ 	int pcc_ss_id = per_cpu(cpu_pcc_subspace_idx, cpunum);
+ 	struct cppc_pcc_data *pcc_ss_data = NULL;
+@@ -1617,7 +2949,12 @@ int cppc_get_perf_caps(int cpunum, struct cppc_perf_caps *perf_caps)
+ 		goto out_err;
+ 	perf_caps->lowest_nonlinear_perf = min_nonlinear;
+ 
+-	if (!high || !low || !nom || !ref || !min_nonlinear) {
++	if (!high || !low || !nom || !ref || !min_nonlinear ||
++	    high > U32_MAX || low > U32_MAX || guaranteed > U32_MAX ||
++	    nom > U32_MAX || ref > U32_MAX || min_nonlinear > U32_MAX ||
++	    high < nom || nom < min_nonlinear || min_nonlinear < low ||
++	    (CPC_SUPPORTED(guaranteed_reg) &&
++	     (guaranteed < low || guaranteed > nom))) {
+ 		ret = -EFAULT;
+ 		goto out_err;
+ 	}
+@@ -1634,6 +2971,14 @@ int cppc_get_perf_caps(int cpunum, struct cppc_perf_caps *perf_caps)
+ 		if (ret)
+ 			goto out_err;
+ 	}
++	/* Require ordered anchors and a nonzero slope when frequencies differ. */
++	if (low_f > U32_MAX || nom_f > U32_MAX ||
++	    (low_f && nom_f &&
++	     (nom_f < low_f || nom < low ||
++	      (nom_f != low_f && nom == low)))) {
++		ret = -EFAULT;
++		goto out_err;
++	}
+ 
+ 	perf_caps->lowest_freq = low_f;
+ 	perf_caps->nominal_freq = nom_f;
+@@ -1800,8 +3145,10 @@ int cppc_set_epp_perf(int cpu, struct cppc_perf_ctrls *perf_ctrls, bool enable)
+ 	struct cpc_register_resource *auto_sel_reg;
+ 	struct cpc_desc *cpc_desc = per_cpu(cpc_desc_ptr, cpu);
+ 	struct cppc_pcc_data *pcc_ss_data = NULL;
+-	bool autosel_ffh_sysmem;
+-	bool epp_ffh_sysmem;
++	bool auto_sel_pcc;
++	bool auto_sel_non_pcc;
++	bool epp_pcc;
++	bool epp_non_pcc;
+ 	int ret;
+ 
+ 	if (!cpc_desc) {
+@@ -1811,53 +3158,69 @@ int cppc_set_epp_perf(int cpu, struct cppc_perf_ctrls *perf_ctrls, bool enable)
+ 
+ 	auto_sel_reg = &cpc_desc->cpc_regs[AUTO_SEL_ENABLE];
+ 	epp_set_reg = &cpc_desc->cpc_regs[ENERGY_PERF];
++	if (!enable && auto_sel_reg->type == ACPI_TYPE_INTEGER &&
++	    auto_sel_reg->cpc_entry.int_value == 1)
++		return -EOPNOTSUPP;
++
++	auto_sel_pcc = cpc_is_writable(auto_sel_reg) &&
++		CPC_IN_PCC(auto_sel_reg);
++	epp_pcc = cpc_is_writable(epp_set_reg) && CPC_IN_PCC(epp_set_reg);
+ 
+-	epp_ffh_sysmem = CPC_SUPPORTED(epp_set_reg) &&
+-		(CPC_IN_FFH(epp_set_reg) || CPC_IN_SYSTEM_MEMORY(epp_set_reg));
+-	autosel_ffh_sysmem = CPC_SUPPORTED(auto_sel_reg) &&
+-		(CPC_IN_FFH(auto_sel_reg) || CPC_IN_SYSTEM_MEMORY(auto_sel_reg));
++	auto_sel_non_pcc = cpc_is_writable(auto_sel_reg) && !auto_sel_pcc;
++	epp_non_pcc = cpc_is_writable(epp_set_reg) && !epp_pcc;
++
++	/* Complete fallible non-PCC writes before staging PCC data. */
++	if (auto_sel_non_pcc) {
++		ret = cpc_write(cpu, auto_sel_reg, enable);
++		if (ret)
++			return ret;
++	}
++	if (epp_non_pcc) {
++		ret = cpc_write(cpu, epp_set_reg, perf_ctrls->energy_perf);
++		if (ret)
++			return ret;
++	}
+ 
+-	if (CPC_IN_PCC(epp_set_reg) || CPC_IN_PCC(auto_sel_reg)) {
++	if (epp_pcc || auto_sel_pcc) {
+ 		if (pcc_ss_id < 0) {
+ 			pr_debug("Invalid pcc_ss_id for CPU:%d\n", cpu);
+ 			return -ENODEV;
+ 		}
+ 
+-		if (CPC_SUPPORTED(auto_sel_reg)) {
++		pcc_ss_data = pcc_data[pcc_ss_id];
++		if (!pcc_ss_data)
++			return -ENODEV;
++
++		down_write(&pcc_ss_data->pcc_lock);
++
++		ret = check_pcc_chan(pcc_ss_id, false);
++		if (ret)
++			goto out_unlock;
++
++		if (auto_sel_pcc) {
+ 			ret = cpc_write(cpu, auto_sel_reg, enable);
+ 			if (ret)
+-				return ret;
++				goto out_unlock;
+ 		}
+ 
+-		if (CPC_SUPPORTED(epp_set_reg)) {
++		if (epp_pcc) {
+ 			ret = cpc_write(cpu, epp_set_reg, perf_ctrls->energy_perf);
+ 			if (ret)
+-				return ret;
++				goto out_unlock;
+ 		}
+ 
+-		pcc_ss_data = pcc_data[pcc_ss_id];
+-
+-		down_write(&pcc_ss_data->pcc_lock);
+ 		/* after writing CPC, transfer the ownership of PCC to platform */
+ 		ret = send_pcc_cmd(pcc_ss_id, CMD_WRITE);
+-		up_write(&pcc_ss_data->pcc_lock);
+-	} else if (osc_cpc_flexible_adr_space_confirmed &&
+-		   (epp_ffh_sysmem || autosel_ffh_sysmem)) {
+-		if (autosel_ffh_sysmem) {
+-			ret = cpc_write(cpu, auto_sel_reg, enable);
+-			if (ret)
+-				return ret;
+-		}
+ 
+-		if (epp_ffh_sysmem) {
+-			ret = cpc_write(cpu, epp_set_reg,
+-					perf_ctrls->energy_perf);
+-			if (ret)
+-				return ret;
+-		}
++out_unlock:
++		if (ret)
++			cppc_abort_pending_pcc_write(pcc_ss_id, pcc_ss_data, ret);
++		up_write(&pcc_ss_data->pcc_lock);
++	} else if (epp_non_pcc || auto_sel_non_pcc) {
++		ret = 0;
+ 	} else {
+-		ret = -ENOTSUPP;
+-		pr_debug("_CPC in PCC/FFH/SystemMemory are not supported\n");
++		ret = -EOPNOTSUPP;
++		pr_debug("No writable EPP controls for CPU:%d\n", cpu);
+ 	}
+ 
+ 	return ret;
+@@ -1981,18 +3344,14 @@ bool cppc_auto_sel_is_immutable(int cpu)
+ {
+ 	struct cpc_desc *cpc_desc;
+ 	struct cpc_register_resource *reg;
+-	bool immutable = false;
+ 
+-	mutex_lock(&cpc_desc_lock);
++	guard(mutex)(&cpc_desc_lock);
+ 	cpc_desc = per_cpu(cpc_desc_ptr, cpu);
+-	if (cpc_desc) {
+-		reg = &cpc_desc->cpc_regs[AUTO_SEL_ENABLE];
+-		immutable = reg->type == ACPI_TYPE_INTEGER &&
+-			    reg->cpc_entry.int_value == 1;
+-	}
+-	mutex_unlock(&cpc_desc_lock);
++	if (!cpc_desc)
++		return false;
+ 
+-	return immutable;
++	reg = &cpc_desc->cpc_regs[AUTO_SEL_ENABLE];
++	return reg->type == ACPI_TYPE_INTEGER && reg->cpc_entry.int_value == 1;
+ }
+ EXPORT_SYMBOL_GPL(cppc_auto_sel_is_immutable);
+ 
+@@ -2054,6 +3413,7 @@ int cppc_get_perf(int cpu, struct cppc_perf_ctrls *perf_ctrls)
+ 	max_perf_reg = &cpc_desc->cpc_regs[MAX_PERF];
+ 	energy_perf_reg = &cpc_desc->cpc_regs[ENERGY_PERF];
+ 	auto_sel_reg = &cpc_desc->cpc_regs[AUTO_SEL_ENABLE];
++	perf_ctrls->min_perf_valid = false;
+ 
+ 	/* Are any of the regs PCC ?*/
+ 	if (CPC_IN_PCC(min_perf_reg) || CPC_IN_PCC(max_perf_reg) ||
+@@ -2078,6 +3438,10 @@ int cppc_get_perf(int cpu, struct cppc_perf_ctrls *perf_ctrls)
+ 		ret = cpc_read(cpu, max_perf_reg, &max);
+ 		if (ret)
+ 			goto out_err;
++		if (max > U32_MAX) {
++			ret = -EFAULT;
++			goto out_err;
++		}
+ 	}
+ 	perf_ctrls->max_perf = max;
+ 
+@@ -2085,6 +3449,11 @@ int cppc_get_perf(int cpu, struct cppc_perf_ctrls *perf_ctrls)
+ 		ret = cpc_read(cpu, min_perf_reg, &min);
+ 		if (ret)
+ 			goto out_err;
++		if (min > U32_MAX) {
++			ret = -EFAULT;
++			goto out_err;
++		}
++		perf_ctrls->min_perf_valid = true;
+ 	}
+ 	perf_ctrls->min_perf = min;
+ 
+@@ -2124,7 +3493,9 @@ int cppc_set_perf(int cpu, struct cppc_perf_ctrls *perf_ctrls)
+ 	struct cpc_register_resource *desired_reg, *min_perf_reg, *max_perf_reg;
+ 	int pcc_ss_id = per_cpu(cpu_pcc_subspace_idx, cpu);
+ 	struct cppc_pcc_data *pcc_ss_data = NULL;
+-	bool regs_in_pcc;
++	bool desired_update, min_update, max_update;
++	bool desired_pcc, min_pcc, max_pcc, pcc_update;
++	bool pcc_layout, direct_layout, mixed_layout;
+ 	int ret = 0;
+ 
+ 	if (!cpc_desc) {
+@@ -2135,54 +3506,162 @@ int cppc_set_perf(int cpu, struct cppc_perf_ctrls *perf_ctrls)
+ 	desired_reg = &cpc_desc->cpc_regs[DESIRED_PERF];
+ 	min_perf_reg = &cpc_desc->cpc_regs[MIN_PERF];
+ 	max_perf_reg = &cpc_desc->cpc_regs[MAX_PERF];
+-	regs_in_pcc = CPC_IN_PCC(desired_reg) || CPC_IN_PCC(min_perf_reg) ||
+-		      CPC_IN_PCC(max_perf_reg);
+-
+-	/*
+-	 * This is Phase-I where we want to write to CPC registers
+-	 * -> We want all CPUs to be able to execute this phase in parallel
+-	 *
+-	 * Since read_lock can be acquired by multiple CPUs simultaneously we
+-	 * achieve that goal here
+-	 */
+-	if (regs_in_pcc) {
++	desired_update = cpc_is_writable(desired_reg);
++	min_update = cpc_is_writable(min_perf_reg) &&
++		     (perf_ctrls->min_perf || perf_ctrls->min_perf_valid);
++	max_update = cpc_is_writable(max_perf_reg) &&
++		     perf_ctrls->max_perf;
++	desired_pcc = desired_update && CPC_IN_PCC(desired_reg);
++	min_pcc = min_update && CPC_IN_PCC(min_perf_reg);
++	max_pcc = max_update && CPC_IN_PCC(max_perf_reg);
++	pcc_update = desired_pcc || min_pcc || max_pcc;
++	pcc_layout = (cpc_is_writable(desired_reg) && CPC_IN_PCC(desired_reg)) ||
++		     (cpc_is_writable(min_perf_reg) && CPC_IN_PCC(min_perf_reg)) ||
++		     (cpc_is_writable(max_perf_reg) && CPC_IN_PCC(max_perf_reg));
++	direct_layout = (cpc_is_writable(desired_reg) &&
++			 !CPC_IN_PCC(desired_reg)) ||
++			(cpc_is_writable(min_perf_reg) &&
++			 !CPC_IN_PCC(min_perf_reg)) ||
++			(cpc_is_writable(max_perf_reg) &&
++			 !CPC_IN_PCC(max_perf_reg));
++	mixed_layout = pcc_layout && direct_layout;
++
++	if (mixed_layout || pcc_update) {
+ 		if (pcc_ss_id < 0) {
+ 			pr_debug("Invalid pcc_ss_id\n");
+ 			return -ENODEV;
+ 		}
+ 		pcc_ss_data = pcc_data[pcc_ss_id];
+-		down_read(&pcc_ss_data->pcc_lock); /* BEGIN Phase-I */
++		if (!pcc_ss_data)
++			return -ENODEV;
++	}
++
++	/*
++	 * A mixed layout cannot batch fallible direct writes safely: another
++	 * CPU's staged PCC values may no longer match if a direct write fails.
++	 * Serialize the complete mixed transaction and drain an older batch
++	 * before changing a direct control.
++	 */
++	if (mixed_layout) {
++		down_write(&pcc_ss_data->pcc_lock);
++		if (pcc_ss_data->pending_pcc_write_cmd) {
++			ret = send_pcc_cmd(pcc_ss_id, CMD_WRITE);
++			if (ret)
++				goto out_mixed_unlock;
++		}
++
+ 		if (pcc_ss_data->platform_owns_pcc) {
+ 			ret = check_pcc_chan(pcc_ss_id, false);
+-			if (ret) {
+-				up_read(&pcc_ss_data->pcc_lock);
++			if (ret)
++				goto out_mixed_unlock;
++		}
++
++		if (desired_update && !desired_pcc) {
++			ret = cpc_write(cpu, desired_reg,
++					perf_ctrls->desired_perf);
++			if (ret)
++				goto out_mixed_unlock;
++		}
++		if (min_update && !min_pcc) {
++			ret = cpc_write(cpu, min_perf_reg,
++					perf_ctrls->min_perf);
++			if (ret)
++				goto out_mixed_unlock;
++		}
++		if (max_update && !max_pcc) {
++			ret = cpc_write(cpu, max_perf_reg,
++					perf_ctrls->max_perf);
++			if (ret)
++				goto out_mixed_unlock;
++		}
++
++		if (desired_pcc) {
++			ret = cpc_write(cpu, desired_reg,
++					perf_ctrls->desired_perf);
++			if (ret)
++				goto out_mixed_unlock;
++		}
++		if (min_pcc) {
++			ret = cpc_write(cpu, min_perf_reg,
++					perf_ctrls->min_perf);
++			if (ret)
++				goto out_mixed_unlock;
++		}
++		if (max_pcc) {
++			ret = cpc_write(cpu, max_perf_reg,
++					perf_ctrls->max_perf);
++			if (ret)
++				goto out_mixed_unlock;
++		}
++
++		if (pcc_update) {
++			WRITE_ONCE(pcc_ss_data->pending_pcc_write_cmd, true);
++			cpc_desc->write_cmd_id = pcc_ss_data->pcc_write_cnt;
++			cpc_desc->write_cmd_status = 0;
++			ret = send_pcc_cmd(pcc_ss_id, CMD_WRITE);
++		}
++
++out_mixed_unlock:
++		up_write(&pcc_ss_data->pcc_lock);
++		return ret;
++	}
++
++	/* A request without PCC updates has no payload to coordinate. */
++	if (!pcc_update) {
++		if (desired_update) {
++			ret = cpc_write(cpu, desired_reg,
++					perf_ctrls->desired_perf);
++			if (ret)
+ 				return ret;
+-			}
+ 		}
+-		/*
+-		 * Update the pending_write to make sure a PCC CMD_READ will not
+-		 * arrive and steal the channel during the switch to write lock
+-		 */
+-		pcc_ss_data->pending_pcc_write_cmd = true;
+-		cpc_desc->write_cmd_id = pcc_ss_data->pcc_write_cnt;
+-		cpc_desc->write_cmd_status = 0;
++		if (min_update) {
++			ret = cpc_write(cpu, min_perf_reg,
++					perf_ctrls->min_perf);
++			if (ret)
++				return ret;
++		}
++		if (max_update)
++			ret = cpc_write(cpu, max_perf_reg,
++					perf_ctrls->max_perf);
++		return ret;
+ 	}
+ 
+-	if (CPC_SUPPORTED(desired_reg))
+-		cpc_write(cpu, desired_reg, perf_ctrls->desired_perf);
++	down_read(&pcc_ss_data->pcc_lock); /* BEGIN Phase-I */
++	if (pcc_ss_data->platform_owns_pcc) {
++		ret = check_pcc_chan(pcc_ss_id, false);
++		if (ret)
++			goto out_pcc_read_unlock;
++	}
+ 
+ 	/*
+-	 * Only write if min_perf and max_perf not zero. Some drivers pass zero
+-	 * value to min and max perf, but they don't mean to set the zero value,
+-	 * they just don't want to write to those registers.
++	 * This is Phase-I where we want to write to CPC registers
++	 * -> We want all CPUs to be able to execute this phase in parallel
++	 *
++	 * Since read_lock can be acquired by multiple CPUs simultaneously we
++	 * achieve that goal here.
+ 	 */
+-	if (perf_ctrls->min_perf && CPC_SUPPORTED(min_perf_reg))
+-		cpc_write(cpu, min_perf_reg, perf_ctrls->min_perf);
+-	if (perf_ctrls->max_perf && CPC_SUPPORTED(max_perf_reg))
+-		cpc_write(cpu, max_perf_reg, perf_ctrls->max_perf);
++	if (desired_pcc) {
++		ret = cpc_write(cpu, desired_reg, perf_ctrls->desired_perf);
++		if (ret)
++			goto out_pcc_read_unlock;
++	}
+ 
+-	if (regs_in_pcc)
+-		up_read(&pcc_ss_data->pcc_lock);	/* END Phase-I */
++	if (min_pcc) {
++		ret = cpc_write(cpu, min_perf_reg, perf_ctrls->min_perf);
++		if (ret)
++			goto out_pcc_read_unlock;
++	}
++	if (max_pcc) {
++		ret = cpc_write(cpu, max_perf_reg, perf_ctrls->max_perf);
++		if (ret)
++			goto out_pcc_read_unlock;
++	}
++
++	/* Block a PCC read until the staged payload has been submitted. */
++	WRITE_ONCE(pcc_ss_data->pending_pcc_write_cmd, true);
++	cpc_desc->write_cmd_id = pcc_ss_data->pcc_write_cnt;
++	cpc_desc->write_cmd_status = 0;
++	up_read(&pcc_ss_data->pcc_lock);	/* END Phase-I */
+ 	/*
+ 	 * This is Phase-II where we transfer the ownership of PCC to Platform
+ 	 *
+@@ -2229,20 +3708,22 @@ int cppc_set_perf(int cpu, struct cppc_perf_ctrls *perf_ctrls)
+ 	 * case during a CMD_READ and if there are pending writes it delivers
+ 	 * the write command before servicing the read command
+ 	 */
+-	if (regs_in_pcc) {
+-		if (down_write_trylock(&pcc_ss_data->pcc_lock)) {/* BEGIN Phase-II */
+-			/* Update only if there are pending write commands */
+-			if (pcc_ss_data->pending_pcc_write_cmd)
+-				send_pcc_cmd(pcc_ss_id, CMD_WRITE);
+-			up_write(&pcc_ss_data->pcc_lock);	/* END Phase-II */
+-		} else
+-			/* Wait until pcc_write_cnt is updated by send_pcc_cmd */
+-			wait_event(pcc_ss_data->pcc_write_wait_q,
+-				   cpc_desc->write_cmd_id != pcc_ss_data->pcc_write_cnt);
+-
+-		/* send_pcc_cmd updates the status in case of failure */
+-		ret = cpc_desc->write_cmd_status;
++	if (down_write_trylock(&pcc_ss_data->pcc_lock)) {/* BEGIN Phase-II */
++		/* Update only if there are pending write commands */
++		if (pcc_ss_data->pending_pcc_write_cmd)
++			send_pcc_cmd(pcc_ss_id, CMD_WRITE);
++		up_write(&pcc_ss_data->pcc_lock);	/* END Phase-II */
++	} else {
++		/* Wait until pcc_write_cnt is updated by send_pcc_cmd */
++		wait_event(pcc_ss_data->pcc_write_wait_q,
++			   cpc_desc->write_cmd_id != pcc_ss_data->pcc_write_cnt);
+ 	}
++
++	/* send_pcc_cmd updates the status in case of failure */
++	return cpc_desc->write_cmd_status;
++
++out_pcc_read_unlock:
++	up_read(&pcc_ss_data->pcc_lock);
+ 	return ret;
+ }
+ EXPORT_SYMBOL_GPL(cppc_set_perf);
+@@ -2266,7 +3747,7 @@ EXPORT_SYMBOL_GPL(cppc_get_perf_limited);
+ /**
+  * cppc_set_perf_limited() - Clear bits in the Performance Limited register.
+  * @cpu: CPU on which to write register.
+- * @bits_to_clear: Bitmask of bits to clear in the perf_limited register.
++ * @bits_to_clear: Zero for no-op or CPPC_PERF_LIMITED_MASK to clear both bits.
+  *
+  * The Performance Limited register contains two sticky bits set by platform:
+  *   - Bit 0 (Desired_Excursion): Set when delivered performance is constrained
+@@ -2275,31 +3756,29 @@ EXPORT_SYMBOL_GPL(cppc_get_perf_limited);
+  *     below minimum performance.
+  *
+  * These bits are sticky and remain set until OSPM explicitly clears them.
+- * This function only allows clearing bits (the platform sets them).
++ * Selective clears are unsupported because they require an interlocked RMW.
+  *
+  * Return: 0 for success, -EINVAL for invalid bits, -EIO on register
+  *         access failure, -EOPNOTSUPP if not supported.
+  */
+ int cppc_set_perf_limited(int cpu, u64 bits_to_clear)
+ {
+-	u64 current_val, new_val;
+-	int ret;
+-
+ 	/* Only bits 0 and 1 are valid */
+-	if (bits_to_clear & ~CPPC_PERF_LIMITED_MASK)
++	if (bits_to_clear & ~(u64)CPPC_PERF_LIMITED_MASK)
+ 		return -EINVAL;
+ 
+ 	if (!bits_to_clear)
+ 		return 0;
+ 
+-	ret = cppc_get_perf_limited(cpu, &current_val);
+-	if (ret)
+-		return ret;
+-
+-	/* Clear the specified bits */
+-	new_val = current_val & ~bits_to_clear;
++	/*
++	 * Writing zero clears both bits without depending on how a platform
++	 * treats written ones. ACPI does not define the effect of writing one,
++	 * so a selective clear cannot be implemented without an interlocked RMW.
++	 */
++	if (bits_to_clear != CPPC_PERF_LIMITED_MASK)
++		return -EOPNOTSUPP;
+ 
+-	return cppc_set_reg_val(cpu, PERF_LIMITED, new_val);
++	return cppc_set_reg_val(cpu, PERF_LIMITED, 0);
+ }
+ EXPORT_SYMBOL_GPL(cppc_set_perf_limited);
+ 
+@@ -2339,6 +3818,9 @@ int cppc_get_transition_latency(int cpu_num)
+ 		return -ENODATA;
+ 
+ 	desired_reg = &cpc_desc->cpc_regs[DESIRED_PERF];
++	if (!cpc_is_writable(desired_reg))
++		return -ENODATA;
++
+ 	if (CPC_IN_SYSTEM_MEMORY(desired_reg) || CPC_IN_SYSTEM_IO(desired_reg))
+ 		return 0;
+ 
+diff --git a/drivers/acpi/utils.c b/drivers/acpi/utils.c
+--- a/drivers/acpi/utils.c
++++ b/drivers/acpi/utils.c
+@@ -1110,19 +1110,26 @@ EXPORT_SYMBOL(acpi_dev_is_video_device);
+  * @plat: pointer to acpi_platform_list table terminated by a NULL entry
+  *
+  * Return the matched index if the system is found in the platform list.
+- * Otherwise, return a negative error code.
++ * Return -ENODEV for no match, or another negative error code if a table
++ * header could not be read and no entry matched.
+  */
+ int acpi_match_platform_list(const struct acpi_platform_list *plat)
+ {
+ 	struct acpi_table_header hdr;
++	acpi_status status;
++	int ret = -ENODEV;
+ 	int idx = 0;
+ 
+ 	if (acpi_disabled)
+ 		return -ENODEV;
+ 
+ 	for (; plat->oem_id[0]; plat++, idx++) {
+-		if (ACPI_FAILURE(acpi_get_table_header(plat->table, 0, &hdr)))
++		status = acpi_get_table_header(plat->table, 0, &hdr);
++		if (ACPI_FAILURE(status)) {
++			if (status != AE_NOT_FOUND)
++				ret = status == AE_NO_MEMORY ? -ENOMEM : -EIO;
+ 			continue;
++		}
+ 
+ 		if (strncmp(plat->oem_id, hdr.oem_id, ACPI_OEM_ID_SIZE))
+ 			continue;
+@@ -1137,6 +1144,6 @@ int acpi_match_platform_list(const struct acpi_platform_list *plat)
+ 			return idx;
+ 	}
+ 
+-	return -ENODEV;
++	return ret;
+ }
+ EXPORT_SYMBOL(acpi_match_platform_list);
+diff --git a/drivers/base/power/clock_ops.c b/drivers/base/power/clock_ops.c
+--- a/drivers/base/power/clock_ops.c
++++ b/drivers/base/power/clock_ops.c
+@@ -250,7 +250,7 @@ EXPORT_SYMBOL_GPL(pm_clk_add);
+  *
+  * Add the clock to the list of clocks used for the power management of @dev.
+  * The power-management code will take control of the clock reference, so
+- * callers should not call clk_put() on @clk after this function sucessfully
++ * callers should not call clk_put() on @clk after this function successfully
+  * returned.
+  */
+ int pm_clk_add_clk(struct device *dev, struct clk *clk)
+diff --git a/drivers/base/power/main.c b/drivers/base/power/main.c
+--- a/drivers/base/power/main.c
++++ b/drivers/base/power/main.c
+@@ -802,6 +802,7 @@ static void device_resume_noirq(struct device *dev, pm_message_t state, bool asy
+ 	const char *info = NULL;
+ 	bool skip_resume;
+ 	int error = 0;
++	DECLARE_DPM_WATCHDOG_ON_STACK(wd);
+ 
+ 	TRACE_DEVICE(dev);
+ 	TRACE_RESUME(0);
+@@ -827,6 +828,7 @@ static void device_resume_noirq(struct device *dev, pm_message_t state, bool asy
+ 	if (!dpm_wait_for_superior(dev, async))
+ 		goto Out;
+ 
++	dpm_watchdog_set(&wd, dev);
+ 	skip_resume = dev_pm_skip_resume(dev);
+ 	/*
+ 	 * If the driver callback is skipped below or by the middle layer
+@@ -871,6 +873,7 @@ Run:
+ 	error = dpm_run_callback(callback, dev, state, info);
+ 
+ Skip:
++	dpm_watchdog_clear(&wd);
+ 	dev->power.is_noirq_suspended = false;
+ 
+ Out:
+@@ -971,6 +974,7 @@ static void device_resume_early(struct device *dev, pm_message_t state, bool asy
+ 	pm_callback_t callback = NULL;
+ 	const char *info = NULL;
+ 	int error = 0;
++	DECLARE_DPM_WATCHDOG_ON_STACK(wd);
+ 
+ 	TRACE_DEVICE(dev);
+ 	TRACE_RESUME(0);
+@@ -987,6 +991,7 @@ static void device_resume_early(struct device *dev, pm_message_t state, bool asy
+ 	if (!dpm_wait_for_superior(dev, async))
+ 		goto Out;
+ 
++	dpm_watchdog_set(&wd, dev);
+ 	if (dev->pm_domain) {
+ 		info = "early power domain ";
+ 		callback = pm_late_early_op(&dev->pm_domain->ops, state);
+@@ -1004,7 +1009,7 @@ static void device_resume_early(struct device *dev, pm_message_t state, bool asy
+ 		goto Run;
+ 
+ 	if (dev_pm_skip_resume(dev))
+-		goto Skip;
++		goto End;
+ 
+ 	if (dev->driver && dev->driver->pm) {
+ 		info = "early driver ";
+@@ -1014,6 +1019,9 @@ static void device_resume_early(struct device *dev, pm_message_t state, bool asy
+ Run:
+ 	error = dpm_run_callback(callback, dev, state, info);
+ 
++End:
++	dpm_watchdog_clear(&wd);
++
+ Skip:
+ 	dev->power.is_late_suspended = false;
+ 	pm_runtime_enable(dev);
+@@ -1281,10 +1289,12 @@ static void device_complete(struct device *dev, pm_message_t state)
+ {
+ 	void (*callback)(struct device *) = NULL;
+ 	const char *info = NULL;
++	DECLARE_DPM_WATCHDOG_ON_STACK(wd);
+ 
+ 	if (dev->power.syscore)
+ 		goto out;
+ 
++	dpm_watchdog_set(&wd, dev);
+ 	device_lock(dev);
+ 
+ 	if (dev->pm_domain) {
+@@ -1312,6 +1322,7 @@ static void device_complete(struct device *dev, pm_message_t state)
+ 	}
+ 
+ 	device_unlock(dev);
++	dpm_watchdog_clear(&wd);
+ 
+ out:
+ 	/* If enabling runtime PM for the device is blocked, unblock it. */
+@@ -1471,6 +1482,7 @@ static pm_message_t resume_event(pm_message_t sleep_state)
+ 	case PM_EVENT_QUIESCE:
+ 		return PMSG_RECOVER;
+ 	case PM_EVENT_HIBERNATE:
++	case PM_EVENT_POWEROFF:
+ 		return PMSG_RESTORE;
+ 	}
+ 	return PMSG_ON;
+@@ -1508,6 +1520,7 @@ static void device_suspend_noirq(struct device *dev, pm_message_t state, bool as
+ 	pm_callback_t callback = NULL;
+ 	const char *info = NULL;
+ 	int error = 0;
++	DECLARE_DPM_WATCHDOG_ON_STACK(wd);
+ 
+ 	TRACE_DEVICE(dev);
+ 	TRACE_SUSPEND(0);
+@@ -1520,6 +1533,7 @@ static void device_suspend_noirq(struct device *dev, pm_message_t state, bool as
+ 	if (dev->power.syscore || dev->power.direct_complete)
+ 		goto Complete;
+ 
++	dpm_watchdog_set(&wd, dev);
+ 	if (dev->pm_domain) {
+ 		info = "noirq power domain ";
+ 		callback = pm_noirq_op(&dev->pm_domain->ops, state);
+@@ -1550,7 +1564,7 @@ Run:
+ 		WRITE_ONCE(async_error, error);
+ 		dpm_save_failed_dev(dev_name(dev));
+ 		pm_dev_err(dev, state, async ? " async noirq" : " noirq", error);
+-		goto Complete;
++		goto End;
+ 	}
+ 
+ Skip:
+@@ -1569,6 +1583,9 @@ Skip:
+ 	if (dev->power.must_resume)
+ 		dpm_superior_set_must_resume(dev);
+ 
++End:
++	dpm_watchdog_clear(&wd);
++
+ Complete:
+ 	complete_all(&dev->power.completion);
+ 	TRACE_SUSPEND(error);
+@@ -1703,6 +1720,7 @@ static void device_suspend_late(struct device *dev, pm_message_t state, bool asy
+ 	pm_callback_t callback = NULL;
+ 	const char *info = NULL;
+ 	int error = 0;
++	DECLARE_DPM_WATCHDOG_ON_STACK(wd);
+ 
+ 	TRACE_DEVICE(dev);
+ 	TRACE_SUSPEND(0);
+@@ -1720,6 +1738,8 @@ static void device_suspend_late(struct device *dev, pm_message_t state, bool asy
+ 	if (dev->power.direct_complete)
+ 		goto Complete;
+ 
++	dpm_watchdog_set(&wd, dev);
++
+ 	/*
+ 	 * After this point, any runtime PM operations targeting the device
+ 	 * will fail until the corresponding pm_runtime_enable() call in
+@@ -1761,13 +1781,16 @@ Run:
+ 		dpm_save_failed_dev(dev_name(dev));
+ 		pm_dev_err(dev, state, async ? " async late" : " late", error);
+ 		pm_runtime_enable(dev);
+-		goto Complete;
++		goto End;
+ 	}
+ 	dpm_propagate_wakeup_to_parent(dev);
+ 
+ Skip:
+ 	dev->power.is_late_suspended = true;
+ 
++End:
++	dpm_watchdog_clear(&wd);
++
+ Complete:
+ 	TRACE_SUSPEND(error);
+ 	complete_all(&dev->power.completion);
+@@ -2201,6 +2224,7 @@ static int device_prepare(struct device *dev, pm_message_t state)
+ 	int (*callback)(struct device *) = NULL;
+ 	bool smart_suspend;
+ 	int ret = 0;
++	DECLARE_DPM_WATCHDOG_ON_STACK(wd);
+ 
+ 	/*
+ 	 * If a device's parent goes into runtime suspend at the wrong time,
+@@ -2220,6 +2244,7 @@ static int device_prepare(struct device *dev, pm_message_t state)
+ 	if (dev->power.syscore)
+ 		return 0;
+ 
++	dpm_watchdog_set(&wd, dev);
+ 	device_lock(dev);
+ 
+ 	dev->power.wakeup_path = false;
+@@ -2245,6 +2270,7 @@ static int device_prepare(struct device *dev, pm_message_t state)
+ 
+ unlock:
+ 	device_unlock(dev);
++	dpm_watchdog_clear(&wd);
+ 
+ 	if (ret < 0) {
+ 		suspend_report_result(dev, callback, ret);
+diff --git a/drivers/base/power/runtime.c b/drivers/base/power/runtime.c
+--- a/drivers/base/power/runtime.c
++++ b/drivers/base/power/runtime.c
+@@ -162,14 +162,14 @@ static void pm_runtime_cancel_pending(struct device *dev)
+ 	dev->power.request = RPM_REQ_NONE;
+ }
+ 
+-/*
++/**
+  * pm_runtime_autosuspend_expiration - Get a device's autosuspend-delay expiration time.
+  * @dev: Device to handle.
+  *
+  * Compute the autosuspend-delay expiration time based on the device's
+  * power.last_busy time.  If the delay has already expired or is disabled
+  * (negative) or the power.use_autosuspend flag isn't set, return 0.
+- * Otherwise return the expiration time in nanoseconds (adjusted to be nonzero).
++ * Otherwise return the expiration time in nanoseconds.
+  *
+  * This function may be called either with or without dev->power.lock held.
+  * Either way it can be racy, since power.last_busy may be updated at any time.
+@@ -200,7 +200,7 @@ static int dev_memalloc_noio(struct device *dev, void *data)
+ 	return dev->power.memalloc_noio;
+ }
+ 
+-/*
++/**
+  * pm_runtime_set_memalloc_noio - Set a device's memalloc_noio flag.
+  * @dev: Device to handle.
+  * @enable: True for setting the flag and False for clearing the flag.
+@@ -1053,6 +1053,11 @@ static enum hrtimer_restart  pm_suspend_timer_fn(struct hrtimer *timer)
+  * pm_schedule_suspend - Set up a timer to submit a suspend request in future.
+  * @dev: Device to suspend.
+  * @delay: Time to wait before submitting a suspend request, in milliseconds.
++ *
++ * Return:
++ * * %1: Success; @dev is already %RPM_SUSPENDED.
++ * * %0: Success.
++ * * Error code on failure.
+  */
+ int pm_schedule_suspend(struct device *dev, unsigned int delay)
+ {
+@@ -1106,16 +1111,15 @@ static int rpm_drop_usage_count(struct device *dev)
+ }
+ 
+ /**
+- * __pm_runtime_idle - Entry point for runtime idle operations.
++ * __pm_runtime_idle - Core entry point for runtime idle operations.
+  * @dev: Device to send idle notification for.
+  * @rpmflags: Flag bits.
+  *
+- * If the RPM_GET_PUT flag is set, decrement the device's usage count and
+- * return immediately if it is larger than zero (if it becomes negative, log a
+- * warning, increment it, and return an error).  Then carry out an idle
+- * notification, either synchronous or asynchronous.
++ * Carry out an idle check for @dev, either synchronous or asynchronous.
++ * If %RPM_GET_PUT is set in @rpmflags, decrement the device's usage count
++ * first, proceeding with idle notification only if the counter drops to zero.
+  *
+- * This routine may be called in atomic context if the RPM_ASYNC flag is set,
++ * This routine may be called in atomic context if the %RPM_ASYNC flag is set,
+  * or if pm_runtime_irq_safe() has been called.
+  */
+ int __pm_runtime_idle(struct device *dev, int rpmflags)
+@@ -1144,16 +1148,15 @@ int __pm_runtime_idle(struct device *dev, int rpmflags)
+ EXPORT_SYMBOL_GPL(__pm_runtime_idle);
+ 
+ /**
+- * __pm_runtime_suspend - Entry point for runtime put/suspend operations.
++ * __pm_runtime_suspend - Core entry point for runtime put/suspend operations.
+  * @dev: Device to suspend.
+  * @rpmflags: Flag bits.
+  *
+- * If the RPM_GET_PUT flag is set, decrement the device's usage count and
+- * return immediately if it is larger than zero (if it becomes negative, log a
+- * warning, increment it, and return an error).  Then carry out a suspend,
+- * either synchronous or asynchronous.
++ * Carry out a suspend operation for @dev, either synchronous or asynchronous.
++ * If %RPM_GET_PUT is set in @rpmflags, decrement the device's usage count
++ * first, proceeding with suspend only if the counter drops to zero.
+  *
+- * This routine may be called in atomic context if the RPM_ASYNC flag is set,
++ * This routine may be called in atomic context if the %RPM_ASYNC flag is set,
+  * or if pm_runtime_irq_safe() has been called.
+  */
+ int __pm_runtime_suspend(struct device *dev, int rpmflags)
+@@ -1182,14 +1185,15 @@ int __pm_runtime_suspend(struct device *dev, int rpmflags)
+ EXPORT_SYMBOL_GPL(__pm_runtime_suspend);
+ 
+ /**
+- * __pm_runtime_resume - Entry point for runtime resume operations.
++ * __pm_runtime_resume - Core entry point for runtime resume operations.
+  * @dev: Device to resume.
+  * @rpmflags: Flag bits.
+  *
+- * If the RPM_GET_PUT flag is set, increment the device's usage count.  Then
+- * carry out a resume, either synchronous or asynchronous.
++ * Carry out a runtime resume operation for @dev, either synchronous or
++ * asynchronous. If %RPM_GET_PUT is set in @rpmflags, increment the device's
++ * usage count first, then bring the device to %RPM_ACTIVE state.
+  *
+- * This routine may be called in atomic context if the RPM_ASYNC flag is set,
++ * This routine may be called in atomic context if the %RPM_ASYNC flag is set,
+  * or if pm_runtime_irq_safe() has been called.
+  */
+ int __pm_runtime_resume(struct device *dev, int rpmflags)
+@@ -1259,14 +1263,16 @@ static int pm_runtime_get_conditional(struct device *dev, bool ign_usage_count)
+ }
+ 
+ /**
+- * pm_runtime_get_if_active - Bump up runtime PM usage counter if the device is
+- *			      in active state
++ * pm_runtime_get_if_active - Conditionally bump up runtime PM usage counter.
+  * @dev: Target device.
+  *
+  * Increment the runtime PM usage counter of @dev if its runtime PM status is
+- * %RPM_ACTIVE, in which case it returns 1. If the device is in a different
+- * state, 0 is returned. -EINVAL is returned if runtime PM is disabled for the
+- * device, in which case also the usage_count will remain unmodified.
++ * already %RPM_ACTIVE.
++ *
++ * Return:
++ * * %-EINVAL: Runtime PM is disabled for @dev. The usage counter is not incremented.
++ * * %1: Success; usage counter is incremented.
++ * * %0: @dev was not active.
+  */
+ int pm_runtime_get_if_active(struct device *dev)
+ {
+@@ -1278,17 +1284,15 @@ EXPORT_SYMBOL_GPL(pm_runtime_get_if_active);
+  * pm_runtime_get_if_in_use - Conditionally bump up runtime PM usage counter.
+  * @dev: Target device.
+  *
+- * Increment the runtime PM usage counter of @dev if its runtime PM status is
+- * %RPM_ACTIVE and its runtime PM usage counter is greater than 0 or it is not
+- * ignoring children and its active child count is nonzero.  1 is returned in
+- * this case.
+- *
+- * If @dev is in a different state or it is not in use (that is, its usage
+- * counter is 0, or it is ignoring children, or its active child count is 0),
+- * 0 is returned.
++ * Increment the runtime PM usage counter of @dev if it is "in use." A device
++ * is considered in use if its runtime PM status is %RPM_ACTIVE and its runtime
++ * PM usage counter is greater than 0, or if it is not ignoring children and
++ * its active child count is nonzero.
+  *
+- * -EINVAL is returned if runtime PM is disabled for the device, in which case
+- * also the usage counter of @dev is not updated.
++ * Return:
++ * * %-EINVAL: Runtime PM is disabled for @dev. The usage counter is not incremented.
++ * * %1: Success; usage counter is incremented.
++ * * %0: @dev was not in use; usage counter is not incremented.
+  */
+ int pm_runtime_get_if_in_use(struct device *dev)
+ {
+@@ -1297,7 +1301,7 @@ int pm_runtime_get_if_in_use(struct device *dev)
+ EXPORT_SYMBOL_GPL(pm_runtime_get_if_in_use);
+ 
+ /**
+- * __pm_runtime_set_status - Set runtime PM status of a device.
++ * __pm_runtime_set_status - Set runtime PM status of a device and clear errors.
+  * @dev: Device to handle.
+  * @status: New runtime PM status of the device.
+  *
+@@ -1316,7 +1320,7 @@ EXPORT_SYMBOL_GPL(pm_runtime_get_if_in_use);
+  * If @dev has any suppliers (as reflected by device links to them), and @status
+  * is RPM_ACTIVE, they will be activated upfront and if the activation of one
+  * of them fails, the status of @dev will be changed to RPM_SUSPENDED (instead
+- * of the @status value) and the suppliers will be deacticated on exit.  The
++ * of the @status value) and the suppliers will be deactivated on exit.  The
+  * error returned by the failing supplier activation will be returned in that
+  * case.
+  */
+@@ -1472,11 +1476,13 @@ static void __pm_runtime_barrier(struct device *dev)
+  * pm_runtime_barrier - Flush pending requests and wait for completions.
+  * @dev: Device to handle.
+  *
+- * Prevent the device from being suspended by incrementing its usage counter and
+- * if there's a pending resume request for the device, wake the device up.
+- * Next, make sure that all pending requests for the device have been flushed
+- * from pm_wq and wait for all runtime PM operations involving the device in
+- * progress to complete.
++ * If the device has a pending resume request, resume it synchronously. For all
++ * other request types, cancel any queued request, and wait for running
++ * operations to complete.
++ *
++ * Note that this is intentionally asymmetric, as it guarantees any queued
++ * asynchronous resume request will complete, but it may cancel asynchronous
++ * suspend requests.
+  */
+ void pm_runtime_barrier(struct device *dev)
+ {
+@@ -1560,8 +1566,16 @@ void __pm_runtime_disable(struct device *dev, bool check_resume)
+ EXPORT_SYMBOL_GPL(__pm_runtime_disable);
+ 
+ /**
+- * pm_runtime_enable - Enable runtime PM of a device.
++ * pm_runtime_enable - Enable runtime PM for a device.
+  * @dev: Device to handle.
++ *
++ * Enable runtime PM transitions for @dev by decrementing its disable counter.
++ * Once the counter reaches zero, the PM core is permitted to execute runtime
++ * PM callbacks for @dev as power conditions change.
++ *
++ * Callers should ensure that the device's runtime PM status accurately reflects
++ * its physical hardware state (via pm_runtime_set_active() or
++ * pm_runtime_set_suspended()) before enabling runtime PM.
+  */
+ void pm_runtime_enable(struct device *dev)
+ {
+@@ -1601,7 +1615,6 @@ static void pm_runtime_set_suspended_action(void *data)
+ 
+ /**
+  * devm_pm_runtime_set_active_enabled - set_active version of devm_pm_runtime_enable.
+- *
+  * @dev: Device to handle.
+  */
+ int devm_pm_runtime_set_active_enabled(struct device *dev)
+@@ -1628,11 +1641,10 @@ static void pm_runtime_disable_action(void *data)
+ 
+ /**
+  * devm_pm_runtime_enable - devres-enabled version of pm_runtime_enable.
++ * @dev: Device to handle.
+  *
+  * NOTE: this will also handle calling pm_runtime_dont_use_autosuspend() for
+  * you at driver exit time if needed.
+- *
+- * @dev: Device to handle.
+  */
+ int devm_pm_runtime_enable(struct device *dev)
+ {
+@@ -1649,7 +1661,6 @@ static void pm_runtime_put_noidle_action(void *data)
+ 
+ /**
+  * devm_pm_runtime_get_noresume - devres-enabled version of pm_runtime_get_noresume.
+- *
+  * @dev: Device to handle.
+  */
+ int devm_pm_runtime_get_noresume(struct device *dev)
+@@ -1884,6 +1895,9 @@ void pm_runtime_reinit(struct device *dev)
+ 	if (dev->power.runtime_status == RPM_ACTIVE)
+ 		pm_runtime_set_suspended(dev);
+ 
++	if (dev->power.use_autosuspend)
++		pm_runtime_dont_use_autosuspend(dev);
++
+ 	if (dev->power.irq_safe) {
+ 		spin_lock_irq(&dev->power.lock);
+ 		dev->power.irq_safe = 0;
+diff --git a/drivers/clocksource/timer-ti-dm.c b/drivers/clocksource/timer-ti-dm.c
+--- a/drivers/clocksource/timer-ti-dm.c
++++ b/drivers/clocksource/timer-ti-dm.c
+@@ -1533,7 +1533,7 @@ err_disable:
+  */
+ static void omap_dm_timer_remove(struct platform_device *pdev)
+ {
+-	struct dmtimer *timer;
++	struct dmtimer *timer, *found = NULL;
+ 	unsigned long flags;
+ 	int ret = -EINVAL;
+ 
+@@ -1541,14 +1541,17 @@ static void omap_dm_timer_remove(struct platform_device *pdev)
+ 	list_for_each_entry(timer, &omap_timer_list, node)
+ 		if (!strcmp(dev_name(&timer->pdev->dev),
+ 			    dev_name(&pdev->dev))) {
+-			if (!(timer->capability & OMAP_TIMER_ALWON))
+-				cpu_pm_unregister_notifier(&timer->nb);
+ 			list_del(&timer->node);
++			found = timer;
+ 			ret = 0;
+ 			break;
+ 		}
+ 	spin_unlock_irqrestore(&dm_timer_lock, flags);
+ 
++	/* Unregister outside the lock: cpu_pm_unregister_notifier() may sleep. */
++	if (found && !(found->capability & OMAP_TIMER_ALWON))
++		cpu_pm_unregister_notifier(&found->nb);
++
+ 	pm_runtime_disable(&pdev->dev);
+ 
+ 	if (ret)
+diff --git a/drivers/cpufreq/acpi-cpufreq.c b/drivers/cpufreq/acpi-cpufreq.c
+--- a/drivers/cpufreq/acpi-cpufreq.c
++++ b/drivers/cpufreq/acpi-cpufreq.c
+@@ -625,7 +625,7 @@ static int acpi_cpufreq_blacklist(struct cpuinfo_x86 *c)
+ static u64 get_max_boost_ratio(unsigned int cpu, u64 *nominal_freq)
+ {
+ 	struct cppc_perf_caps perf_caps;
+-	u64 highest_perf, nominal_perf;
++	u64 numerator, denominator;
+ 	int ret;
+ 
+ 	if (acpi_pstate_strict)
+@@ -639,32 +639,31 @@ static u64 get_max_boost_ratio(unsigned int cpu, u64 *nominal_freq)
+ 	}
+ 
+ 	if (boot_cpu_data.x86_vendor == X86_VENDOR_AMD) {
+-		ret = amd_get_boost_ratio_numerator(cpu, &highest_perf);
++		ret = amd_get_boost_ratio(cpu, &numerator, &denominator);
+ 		if (ret) {
+-			pr_debug("CPU%d: Unable to get boost ratio numerator (%d)\n",
++			pr_debug("CPU%d: Unable to get boost ratio (%d)\n",
+ 				 cpu, ret);
+ 			return 0;
+ 		}
+ 	} else {
+-		highest_perf = perf_caps.highest_perf;
++		numerator = perf_caps.highest_perf;
++		denominator = perf_caps.nominal_perf;
+ 	}
+ 
+-	nominal_perf = perf_caps.nominal_perf;
+-
+ 	if (nominal_freq)
+ 		*nominal_freq = perf_caps.nominal_freq * 1000;
+ 
+-	if (!highest_perf || !nominal_perf) {
++	if (!numerator || !denominator) {
+ 		pr_debug("CPU%d: highest or nominal performance missing\n", cpu);
+ 		return 0;
+ 	}
+ 
+-	if (highest_perf < nominal_perf) {
++	if (numerator < denominator) {
+ 		pr_debug("CPU%d: nominal performance above highest\n", cpu);
+ 		return 0;
+ 	}
+ 
+-	return div_u64(highest_perf << SCHED_CAPACITY_SHIFT, nominal_perf);
++	return div_u64(numerator << SCHED_CAPACITY_SHIFT, denominator);
+ }
+ 
+ #else
+diff --git a/drivers/cpufreq/amd-pstate.c b/drivers/cpufreq/amd-pstate.c
+--- a/drivers/cpufreq/amd-pstate.c
++++ b/drivers/cpufreq/amd-pstate.c
+@@ -44,7 +44,6 @@
+ #include <acpi/cppc_acpi.h>
+ 
+ #include <asm/msr.h>
+-#include <asm/processor.h>
+ #include <asm/cpufeature.h>
+ #include <asm/cpu_device_id.h>
+ 
+@@ -55,10 +54,10 @@
+ #define AMD_PSTATE_TRANSITION_DELAY	1000
+ #define AMD_PSTATE_FAST_CPPC_TRANSITION_DELAY 600
+ 
+-#define AMD_CPPC_EPP_PERFORMANCE		0x00
+-#define AMD_CPPC_EPP_BALANCE_PERFORMANCE	0x80
+-#define AMD_CPPC_EPP_BALANCE_POWERSAVE		0xBF
+-#define AMD_CPPC_EPP_POWERSAVE			0xFF
++#define AMD_CPPC_EPP_LEGACY_PERFORMANCE			0x00
++#define AMD_CPPC_EPP_LEGACY_BALANCE_PERFORMANCE		0x80
++#define AMD_CPPC_EPP_LEGACY_BALANCE_POWERSAVE		0xBF
++#define AMD_CPPC_EPP_LEGACY_POWERSAVE			0xFF
+ 
+ static const char * const amd_pstate_mode_string[] = {
+ 	[AMD_PSTATE_UNDEFINED]   = "undefined",
+@@ -90,53 +89,112 @@ static bool amd_pstate_prefcore = true;
+ static struct quirk_entry *quirks;
+ 
+ /*
+- * AMD Energy Preference Performance (EPP)
+- * The EPP is used in the CCLK DPM controller to drive
+- * the frequency that a core is going to operate during
+- * short periods of activity. EPP values will be utilized for
+- * different OS profiles (balanced, performance, power savings)
+- * display strings corresponding to EPP index in the
+- * energy_perf_strings[]
+- *	index		String
+- *-------------------------------------
+- *	0		default
+- *	1		performance
+- *	2		balance_performance
+- *	3		balance_power
+- *	4		power
+- *	5		custom (for raw EPP values)
+- *	6		dynamic (platform profile driven selection)
++ * The numeric EPP value programmed for each named preference. First dimension
++ * is CPU type (TOPO_CPU_TYPE_ANY for non-hybrid, TOPO_CPU_TYPE_PERFORMANCE/
++ * EFFICIENCY/LOW_POWER for hybrid). The initializer holds the legacy values
++ * used as the fallback on any platform not listed in amd_pstate_epp_soc_ids[];
++ * amd_pstate_init_epp_values() overwrites slots at boot when the running SoC
++ * has a per-SoC (and potentially per-CPU-type) override.
+  */
+-enum energy_perf_value_index {
+-	EPP_INDEX_DEFAULT = 0,
+-	EPP_INDEX_PERFORMANCE,
+-	EPP_INDEX_BALANCE_PERFORMANCE,
+-	EPP_INDEX_BALANCE_POWERSAVE,
+-	EPP_INDEX_POWERSAVE,
+-	EPP_INDEX_CUSTOM,
+-	EPP_INDEX_DYNAMIC,
+-	EPP_INDEX_MAX,
++static u8 epp_values[][EPP_INDEX_MAX] = {
++	/*
++	 * Initialize all CPU types to legacy defaults.
++	 * amd_pstate_init_epp_values() will fix these up
++	 * based on the platform during boot.
++	 */
++	[TOPO_CPU_TYPE_ANY ... TOPO_CPU_TYPE_LOW_POWER] = {
++		[EPP_INDEX_DEFAULT] = 0,
++		[EPP_INDEX_PERFORMANCE] = AMD_CPPC_EPP_LEGACY_PERFORMANCE,
++		[EPP_INDEX_BALANCE_PERFORMANCE] = AMD_CPPC_EPP_LEGACY_BALANCE_PERFORMANCE,
++		[EPP_INDEX_BALANCE_POWERSAVE] = AMD_CPPC_EPP_LEGACY_BALANCE_POWERSAVE,
++		[EPP_INDEX_POWERSAVE] = AMD_CPPC_EPP_LEGACY_POWERSAVE,
++	},
+ };
++static_assert(ARRAY_SIZE(epp_values) == TOPO_CPU_TYPE_LOW_POWER + 1,
++	      "epp_values must have entries for all CPU types up to TOPO_CPU_TYPE_LOW_POWER");
++
++/*
++ * Get the EPP value row for a given CPU, accounting for hybrid CPU types.
++ * Non-hybrid systems use TOPO_CPU_TYPE_ANY; hybrid systems use the CPU's
++ * actual type (PERFORMANCE/EFFICIENCY/LOW_POWER).
++ */
++u8 *amd_pstate_cpu_epp_values(enum x86_topology_cpu_type cpu_type)
++{
++	switch (cpu_type) {
++	case TOPO_CPU_TYPE_PERFORMANCE:
++	case TOPO_CPU_TYPE_EFFICIENCY:
++	case TOPO_CPU_TYPE_LOW_POWER:
++		return epp_values[cpu_type];
++	default:
++		return epp_values[TOPO_CPU_TYPE_ANY];
++	}
++}
++EXPORT_SYMBOL_FOR_PSTATE_UT(amd_pstate_cpu_epp_values);
+ 
+-static const char * const energy_perf_strings[] = {
+-	[EPP_INDEX_DEFAULT] = "default",
+-	[EPP_INDEX_PERFORMANCE] = "performance",
+-	[EPP_INDEX_BALANCE_PERFORMANCE] = "balance_performance",
+-	[EPP_INDEX_BALANCE_POWERSAVE] = "balance_power",
+-	[EPP_INDEX_POWERSAVE] = "power",
+-	[EPP_INDEX_CUSTOM] = "custom",
+-	[EPP_INDEX_DYNAMIC] = "dynamic",
++/**
++ * struct amd_pstate_epp_values - EPP values for the four named preferences
++ * @performance:	value for the "performance" preference
++ * @balance_performance: value for the "balance_performance" preference
++ * @balance_power:	value for the "balance_power" preference
++ * @power:		value for the "power" preference
++ */
++struct amd_pstate_epp_values {
++	u8 performance;
++	u8 balance_performance;
++	u8 balance_power;
++	u8 power;
+ };
+-static_assert(ARRAY_SIZE(energy_perf_strings) == EPP_INDEX_MAX);
+-
+-static unsigned int epp_values[] = {
+-	[EPP_INDEX_DEFAULT] = 0,
+-	[EPP_INDEX_PERFORMANCE] = AMD_CPPC_EPP_PERFORMANCE,
+-	[EPP_INDEX_BALANCE_PERFORMANCE] = AMD_CPPC_EPP_BALANCE_PERFORMANCE,
+-	[EPP_INDEX_BALANCE_POWERSAVE] = AMD_CPPC_EPP_BALANCE_POWERSAVE,
+-	[EPP_INDEX_POWERSAVE] = AMD_CPPC_EPP_POWERSAVE,
++
++/**
++ * struct amd_pstate_epp_soc - per-CPU-type EPP overrides for hybrid systems
++ * @performance_core:	values for TOPO_CPU_TYPE_PERFORMANCE cores
++ * @efficiency_core:	values for TOPO_CPU_TYPE_EFFICIENCY cores
++ * @low_power_core:	values for TOPO_CPU_TYPE_LOW_POWER cores
++ *
++ * Referenced from amd_pstate_epp_soc_ids[] to give a hybrid platform its own
++ * numeric EPP values for the four named preferences, with distinct values per
++ * CPU type. Non-hybrid systems are not listed in the table and always use the
++ * legacy defaults.
++ */
++struct amd_pstate_epp_soc {
++	struct amd_pstate_epp_values performance_core;
++	struct amd_pstate_epp_values efficiency_core;
++	struct amd_pstate_epp_values low_power_core;
++};
++
++/*
++ * Per-CPU-type EPP overrides for hybrid systems. Only hybrid SoCs should be
++ * listed here; non-hybrid systems always use the legacy defaults.
++ */
++static const struct amd_pstate_epp_soc epp_soc_zen6_client __initconst = {
++	.performance_core = {
++		.performance		= 25,
++		.balance_performance	= 51,
++		.balance_power		= 64,
++		.power			= 115,
++	},
++	.efficiency_core = {
++		.performance		= 25,
++		.balance_performance	= 51,
++		.balance_power		= 64,
++		.power			= 115,
++	},
++	.low_power_core = {
++		.performance		= 25,
++		.balance_performance	= 64,
++		.balance_power		= 64,
++		.power			= 64,
++	},
++};
++
++static const struct x86_cpu_id amd_pstate_epp_soc_ids[] __initconst = {
++	X86_MATCH_VENDOR_FAM_MODEL(AMD, 0x1A, 0x80, &epp_soc_zen6_client),
++	X86_MATCH_VENDOR_FAM_MODEL(AMD, 0x1A, 0x81, &epp_soc_zen6_client),
++	X86_MATCH_VENDOR_FAM_MODEL(AMD, 0x1A, 0x84, &epp_soc_zen6_client),
++	X86_MATCH_VENDOR_FAM_MODEL(AMD, 0x1A, 0x85, &epp_soc_zen6_client),
++	X86_MATCH_VENDOR_FAM_MODEL(AMD, 0x1A, 0xe0, &epp_soc_zen6_client),
++	{}
+ };
+-static_assert(ARRAY_SIZE(epp_values) == EPP_INDEX_MAX - 2);
+ 
+ typedef int (*cppc_mode_transition_fn)(int);
+ 
+@@ -457,11 +515,13 @@ static int msr_init_perf(struct amd_cpudata *cpudata)
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = amd_get_boost_ratio_numerator(cpudata->cpu, &numerator);
+-	if (ret)
++	ret = amd_get_effective_highest_perf(cpudata->cpu);
++	if (ret < 0)
+ 		return ret;
+ 
+-	ret = rdmsrq_on_cpu(cpudata->cpu, MSR_AMD_CPPC_REQ, &cppc_req);
++	numerator = ret;
++
++	ret = rdmsrq_safe_on_cpu(cpudata->cpu, MSR_AMD_CPPC_REQ, &cppc_req);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -492,10 +552,12 @@ static int shmem_init_perf(struct amd_cpudata *cpudata)
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = amd_get_boost_ratio_numerator(cpudata->cpu, &numerator);
+-	if (ret)
++	ret = amd_get_effective_highest_perf(cpudata->cpu);
++	if (ret < 0)
+ 		return ret;
+ 
++	numerator = ret;
++
+ 	perf.highest_perf = numerator;
+ 	perf.max_limit_perf = numerator;
+ 	perf.min_limit_perf = cppc_perf.lowest_perf;
+@@ -533,7 +595,11 @@ static int shmem_update_perf(struct cpufreq_policy *policy, u8 min_perf,
+ 			     u8 des_perf, u8 max_perf, u8 epp, bool fast_switch)
+ {
+ 	struct amd_cpudata *cpudata = policy->driver_data;
+-	struct cppc_perf_ctrls perf_ctrls;
++	struct cppc_perf_ctrls perf_ctrls = {
++		.max_perf = max_perf,
++		.min_perf = min_perf,
++		.desired_perf = des_perf,
++	};
+ 	u64 value, prev;
+ 	int ret;
+ 
+@@ -566,10 +632,6 @@ static int shmem_update_perf(struct cpufreq_policy *policy, u8 min_perf,
+ 	if (value == prev)
+ 		return 0;
+ 
+-	perf_ctrls.max_perf = max_perf;
+-	perf_ctrls.min_perf = min_perf;
+-	perf_ctrls.desired_perf = des_perf;
+-
+ 	ret = cppc_set_perf(cpudata->cpu, &perf_ctrls);
+ 	if (ret)
+ 		return ret;
+@@ -676,7 +738,10 @@ static void amd_pstate_update_min_max_limit(struct cpufreq_policy *policy)
+ 	struct amd_cpudata *cpudata = policy->driver_data;
+ 	union perf_cached perf = READ_ONCE(cpudata->perf);
+ 
+-	perf.max_limit_perf = freq_to_perf(perf, cpudata->nominal_freq, policy->max);
++	if (policy->max >= READ_ONCE(cpudata->max_freq))
++		perf.max_limit_perf = perf.highest_perf;
++	else
++		perf.max_limit_perf = freq_to_perf(perf, cpudata->nominal_freq, policy->max);
+ 	WRITE_ONCE(cpudata->max_limit_freq, policy->max);
+ 
+ 	if (cpudata->policy == CPUFREQ_POLICY_PERFORMANCE) {
+@@ -1002,8 +1067,10 @@ static int amd_pstate_init_freq(struct amd_cpudata *cpudata)
+ 
+ 	WRITE_ONCE(cpudata->nominal_freq, nominal_freq);
+ 
+-	/* max_freq is calculated according to (nominal_freq * highest_perf)/nominal_perf */
+-	max_freq = perf_to_freq(perf, nominal_freq, perf.highest_perf);
++	/* try to look up from BIOS/quirk first, fall back to (nominal_freq * highest_perf)/nominal_perf */
++	max_freq = amd_get_max_frequency(cpudata->cpu) * 1000;
++	if (!max_freq)
++		max_freq = perf_to_freq(perf, nominal_freq, perf.highest_perf);
+ 	WRITE_ONCE(cpudata->max_freq, max_freq);
+ 
+ 	lowest_nonlinear_freq = perf_to_freq(perf, nominal_freq, perf.lowest_nonlinear_perf);
+@@ -1057,6 +1124,7 @@ static int amd_pstate_cpu_init(struct cpufreq_policy *policy)
+ 		return -ENOMEM;
+ 
+ 	cpudata->cpu = policy->cpu;
++	cpudata->cpu_type = cpu_data(policy->cpu).topo.cpu_type;
+ 
+ 	ret = amd_pstate_init_perf(cpudata);
+ 	if (ret)
+@@ -1184,13 +1252,16 @@ static int amd_pstate_power_supply_notifier(struct notifier_block *nb,
+ static int amd_pstate_get_epp_from_platform_profile(struct cpufreq_policy *policy,
+ 						    enum platform_profile_option profile)
+ {
++	struct amd_cpudata *cpudata = policy->driver_data;
++	u8 *values = amd_pstate_cpu_epp_values(cpudata->cpu_type);
++
+ 	switch (profile) {
+ 	case PLATFORM_PROFILE_PERFORMANCE:
+-		return AMD_CPPC_EPP_PERFORMANCE;
++		return values[EPP_INDEX_PERFORMANCE];
+ 	case PLATFORM_PROFILE_BALANCED:
+ 		return amd_pstate_get_balanced_epp(policy);
+ 	case PLATFORM_PROFILE_LOW_POWER:
+-		return AMD_CPPC_EPP_POWERSAVE;
++		return values[EPP_INDEX_POWERSAVE];
+ 	default:
+ 		break;
+ 	}
+@@ -1402,6 +1473,7 @@ ssize_t store_energy_performance_preference(struct cpufreq_policy *policy,
+ 				    const char *buf, size_t count)
+ {
+ 	struct amd_cpudata *cpudata = policy->driver_data;
++	u8 *values = amd_pstate_cpu_epp_values(cpudata->cpu_type);
+ 	ssize_t ret;
+ 	bool raw_epp = false;
+ 	u8 epp;
+@@ -1436,12 +1508,13 @@ ssize_t store_energy_performance_preference(struct cpufreq_policy *policy,
+ 		}
+ 
+ 		if (ret)
+-			epp = epp_values[ret];
++			epp = values[ret];
+ 		else
+ 			epp = cpudata->epp_default_dc;
+ 	}
+ 
+-	if (epp > 0 && cpudata->policy == CPUFREQ_POLICY_PERFORMANCE) {
++	if (epp > 0 && epp != values[EPP_INDEX_PERFORMANCE] &&
++	    cpudata->policy == CPUFREQ_POLICY_PERFORMANCE) {
+ 		pr_debug("EPP cannot be set under performance policy\n");
+ 		return -EBUSY;
+ 	}
+@@ -1466,34 +1539,31 @@ EXPORT_SYMBOL_FOR_PSTATE_UT(store_energy_performance_preference);
+ ssize_t show_energy_performance_preference(struct cpufreq_policy *policy, char *buf)
+ {
+ 	struct amd_cpudata *cpudata = policy->driver_data;
+-	u8 preference, epp;
++	u8 *values = amd_pstate_cpu_epp_values(cpudata->cpu_type);
++	u8 epp;
++	int i;
+ 
+ 	epp = FIELD_GET(AMD_CPPC_EPP_PERF_MASK, cpudata->cppc_req_cached);
+ 
+ 	if (!cpudata->dynamic_epp && cpudata->raw_epp)
+ 		return sysfs_emit(buf, "%u\n", epp);
+ 
+-	switch (epp) {
+-	case AMD_CPPC_EPP_PERFORMANCE:
+-		preference = EPP_INDEX_PERFORMANCE;
+-		break;
+-	case AMD_CPPC_EPP_BALANCE_PERFORMANCE:
+-		preference = EPP_INDEX_BALANCE_PERFORMANCE;
+-		break;
+-	case AMD_CPPC_EPP_BALANCE_POWERSAVE:
+-		preference = EPP_INDEX_BALANCE_POWERSAVE;
+-		break;
+-	case AMD_CPPC_EPP_POWERSAVE:
+-		preference = EPP_INDEX_POWERSAVE;
+-		break;
+-	default:
+-		return -EINVAL;
+-	}
++	/*
++	 * Map the cached EPP value back to a named preference. Skip the
++	 * "default" slot (index 0) so an EPP of 0 reports as "performance".
++	 * Stop at POWERSAVE; CUSTOM and DYNAMIC are not initialized in epp_values.
++	 */
++	for (i = EPP_INDEX_PERFORMANCE; i <= EPP_INDEX_POWERSAVE; i++) {
++		const char *name = energy_perf_strings[i];
+ 
+-	if (cpudata->dynamic_epp)
+-		return sysfs_emit(buf, "dynamic(profile:%s)\n", energy_perf_strings[preference]);
++		if (epp == values[i]) {
++			if (cpudata->dynamic_epp)
++				return sysfs_emit(buf, "dynamic(profile:%s)\n", name);
++			return sysfs_emit(buf, "%s\n", name);
++		}
++	}
+ 
+-	return sysfs_emit(buf, "%s\n", energy_perf_strings[preference]);
++	return sysfs_emit(buf, "%u\n", epp);
+ }
+ EXPORT_SYMBOL_FOR_PSTATE_UT(show_energy_performance_preference);
+ 
+@@ -1795,7 +1865,8 @@ EXPORT_SYMBOL_FOR_PSTATE_UT(amd_pstate_get_status);
+ 
+ int amd_pstate_update_status(const char *buf, size_t size)
+ {
+-	int cpu, mode_idx, ret = 0;
++	cppc_mode_transition_fn fn;
++	int cpu, mode_idx;
+ 
+ 	if (size > strlen("passive") || size < strlen("active"))
+ 		return -EINVAL;
+@@ -1804,6 +1875,7 @@ int amd_pstate_update_status(const char *buf, size_t size)
+ 	if (mode_idx < 0)
+ 		return mode_idx;
+ 
++	/* Resolve the transition under the lock; cppc_state is only stable while held. */
+ 	guard(mutex)(&amd_pstate_driver_lock);
+ 
+ 	if (!mode_state_machine[cppc_state][mode_idx])
+@@ -1811,20 +1883,17 @@ int amd_pstate_update_status(const char *buf, size_t size)
+ 
+ 	if (mode_idx == AMD_PSTATE_PASSIVE &&
+ 	    !cpu_feature_enabled(X86_FEATURE_CPPC)) {
+-		cpus_read_lock();
++		guard(cpus_read_lock)();
++
+ 		/* Check offline CPUs too, before changing or removing the driver. */
+ 		for_each_present_cpu(cpu) {
+-			if (cppc_auto_sel_is_immutable(cpu)) {
+-				ret = -EOPNOTSUPP;
+-				break;
+-			}
++			if (cppc_auto_sel_is_immutable(cpu))
++				return -EOPNOTSUPP;
+ 		}
+-		cpus_read_unlock();
+-		if (ret)
+-			return ret;
+ 	}
+ 
+-	return mode_state_machine[cppc_state][mode_idx](mode_idx);
++	fn = mode_state_machine[cppc_state][mode_idx];
++	return fn(mode_idx);
+ }
+ EXPORT_SYMBOL_FOR_PSTATE_UT(amd_pstate_update_status);
+ 
+@@ -1910,6 +1979,7 @@ static int amd_pstate_epp_cpu_init(struct cpufreq_policy *policy)
+ 		return -ENOMEM;
+ 
+ 	cpudata->cpu = policy->cpu;
++	cpudata->cpu_type = cpu_data(policy->cpu).topo.cpu_type;
+ 
+ 	ret = amd_pstate_init_perf(cpudata);
+ 	if (ret)
+@@ -1960,9 +2030,11 @@ static int amd_pstate_epp_cpu_init(struct cpufreq_policy *policy)
+ 		cpudata->epp_default_ac = cpudata->epp_default_dc = default_epp;
+ 		cpudata->current_profile = PLATFORM_PROFILE_PERFORMANCE;
+ 	} else {
++		u8 *values = amd_pstate_cpu_epp_values(cpudata->cpu_type);
++
+ 		policy->policy = CPUFREQ_POLICY_POWERSAVE;
+-		cpudata->epp_default_ac = AMD_CPPC_EPP_PERFORMANCE;
+-		cpudata->epp_default_dc = AMD_CPPC_EPP_BALANCE_PERFORMANCE;
++		cpudata->epp_default_ac = values[EPP_INDEX_PERFORMANCE];
++		cpudata->epp_default_dc = values[EPP_INDEX_BALANCE_PERFORMANCE];
+ 		cpudata->current_profile = PLATFORM_PROFILE_BALANCED;
+ 	}
+ 
+@@ -2261,6 +2333,38 @@ static bool amd_cppc_supported(void)
+ 	return true;
+ }
+ 
++/*
++ * Resolve the numeric EPP values for hybrid systems. Only hybrid SoCs are listed
++ * in amd_pstate_epp_soc_ids[]; non-hybrid systems always use the legacy defaults.
++ */
++static inline void __init amd_pstate_set_epp_values(enum x86_topology_cpu_type type,
++						    const struct amd_pstate_epp_values *core)
++{
++	epp_values[type][EPP_INDEX_PERFORMANCE] = core->performance;
++	epp_values[type][EPP_INDEX_BALANCE_PERFORMANCE] = core->balance_performance;
++	epp_values[type][EPP_INDEX_BALANCE_POWERSAVE] = core->balance_power;
++	epp_values[type][EPP_INDEX_POWERSAVE] = core->power;
++}
++
++static void __init amd_pstate_init_epp_values(void)
++{
++	const struct x86_cpu_id *id = x86_match_cpu(amd_pstate_epp_soc_ids);
++	const struct amd_pstate_epp_soc *soc;
++
++	if (!id || !id->driver_data) {
++		if (cpu_feature_enabled(X86_FEATURE_ZEN6) &&
++		    cpu_feature_enabled(X86_FEATURE_AMD_HTR_CORES))
++			pr_warn_once("No EPP tunings found for platform\n");
++		return;
++	}
++
++	soc = (const struct amd_pstate_epp_soc *)id->driver_data;
++
++	amd_pstate_set_epp_values(TOPO_CPU_TYPE_PERFORMANCE, &soc->performance_core);
++	amd_pstate_set_epp_values(TOPO_CPU_TYPE_EFFICIENCY, &soc->efficiency_core);
++	amd_pstate_set_epp_values(TOPO_CPU_TYPE_LOW_POWER, &soc->low_power_core);
++}
++
+ static int __init amd_pstate_init(void)
+ {
+ 	struct device *dev_root;
+@@ -2288,6 +2392,9 @@ static int __init amd_pstate_init(void)
+ 	/* check if this machine need CPPC quirks */
+ 	dmi_check_system(amd_pstate_quirks_table);
+ 
++	/* resolve per-SoC EPP values for the named preferences */
++	amd_pstate_init_epp_values();
++
+ 	/*
+ 	* determine the driver mode from the command line or kernel config.
+ 	* If no command line input is provided, cppc_state will be AMD_PSTATE_UNDEFINED.
+diff --git a/drivers/cpufreq/amd-pstate.h b/drivers/cpufreq/amd-pstate.h
+--- a/drivers/cpufreq/amd-pstate.h
++++ b/drivers/cpufreq/amd-pstate.h
+@@ -11,6 +11,8 @@
+ #include <linux/pm_qos.h>
+ #include <linux/platform_profile.h>
+ 
++#include <asm/processor.h>
++
+ #if IS_MODULE(CONFIG_X86_AMD_PSTATE_UT)
+ #define EXPORT_SYMBOL_FOR_PSTATE_UT(symbol) \
+ 	EXPORT_SYMBOL_FOR_MODULES(symbol, "amd-pstate-ut")
+@@ -146,6 +148,8 @@ struct amd_cpudata {
+ 	enum platform_profile_option current_profile;
+ 	struct device *ppdev;
+ 	char *profile_name;
++
++	enum x86_topology_cpu_type cpu_type;
+ };
+ 
+ /*
+@@ -160,6 +164,48 @@ enum amd_pstate_mode {
+ 	AMD_PSTATE_MAX,
+ };
+ 
++/*
++ * AMD Energy Preference Performance (EPP)
++ * The EPP is used in the CCLK DPM controller to drive
++ * the frequency that a core is going to operate during
++ * short periods of activity. EPP values will be utilized for
++ * different OS profiles (balanced, performance, power savings)
++ * display strings corresponding to EPP index in the
++ * energy_perf_strings[]
++ *	index		String
++ *-------------------------------------
++ *	0		default
++ *	1		performance
++ *	2		balance_performance
++ *	3		balance_power
++ *	4		power
++ *	5		custom (for raw EPP values)
++ *	6		dynamic (platform profile driven selection)
++ */
++enum energy_perf_value_index {
++	EPP_INDEX_DEFAULT = 0,
++	EPP_INDEX_PERFORMANCE,
++	EPP_INDEX_BALANCE_PERFORMANCE,
++	EPP_INDEX_BALANCE_POWERSAVE,
++	EPP_INDEX_POWERSAVE,
++	EPP_INDEX_CUSTOM,
++	EPP_INDEX_DYNAMIC,
++	EPP_INDEX_MAX,
++};
++
++static const char * const energy_perf_strings[] = {
++	[EPP_INDEX_DEFAULT] = "default",
++	[EPP_INDEX_PERFORMANCE] = "performance",
++	[EPP_INDEX_BALANCE_PERFORMANCE] = "balance_performance",
++	[EPP_INDEX_BALANCE_POWERSAVE] = "balance_power",
++	[EPP_INDEX_POWERSAVE] = "power",
++	[EPP_INDEX_CUSTOM] = "custom",
++	[EPP_INDEX_DYNAMIC] = "dynamic",
++};
++static_assert(ARRAY_SIZE(energy_perf_strings) == EPP_INDEX_MAX);
++
++u8 *amd_pstate_cpu_epp_values(enum x86_topology_cpu_type cpu_type);
++
+ static inline u8 freq_to_perf(union perf_cached perf, u32 nominal_freq, unsigned int freq_val)
+ {
+ 	u32 perf_val = DIV_ROUND_UP_ULL((u64)freq_val * perf.nominal_perf, nominal_freq);
+diff --git a/drivers/cpufreq/bmips-cpufreq.c b/drivers/cpufreq/bmips-cpufreq.c
+--- a/drivers/cpufreq/bmips-cpufreq.c
++++ b/drivers/cpufreq/bmips-cpufreq.c
+@@ -132,8 +132,8 @@ static int bmips_cpufreq_init(struct cpufreq_policy *policy)
+ 
+ 	freq_table = bmips_cpufreq_get_freq_table(policy);
+ 	if (IS_ERR(freq_table)) {
+-		pr_err("%s: couldn't determine frequency table (%ld).\n",
+-			BMIPS_CPUFREQ_NAME, PTR_ERR(freq_table));
++		pr_err("%s: couldn't determine frequency table (%pe).\n",
++			BMIPS_CPUFREQ_NAME, freq_table);
+ 		return PTR_ERR(freq_table);
+ 	}
+ 
+diff --git a/drivers/cpufreq/cppc_cpufreq.c b/drivers/cpufreq/cppc_cpufreq.c
+--- a/drivers/cpufreq/cppc_cpufreq.c
++++ b/drivers/cpufreq/cppc_cpufreq.c
+@@ -198,12 +198,8 @@ static void cppc_cpufreq_cpu_fie_init(struct cpufreq_policy *policy)
+ }
+ 
+ /*
+- * We free all the resources on policy's removal and not on CPU removal as the
+- * irq-work are per-cpu and the hotplug core takes care of flushing the pending
+- * irq-works (hint: smpcfd_dying_cpu()) on CPU hotplug. Even if the kthread-work
+- * fires on another CPU after the concerned CPU is removed, it won't harm.
+- *
+- * We just need to make sure to remove them all on policy->exit().
++ * Drain work initialized by this policy even if processor removal has
++ * already unpublished the CPU's CPC descriptor.
+  */
+ static void cppc_cpufreq_cpu_fie_exit(struct cpufreq_policy *policy)
+ {
+@@ -251,8 +247,7 @@ static int cppc_fie_kworker_init(void)
+ 
+ 	worker = kthread_run_worker(0, "cppc_fie");
+ 	if (IS_ERR(worker)) {
+-		pr_warn("%s: failed to create kworker_fie: %ld\n", __func__,
+-			PTR_ERR(worker));
++		pr_warn("%s: failed to create kworker_fie: %pe\n", __func__, worker);
+ 		return PTR_ERR(worker);
+ 	}
+ 
+diff --git a/drivers/cpufreq/cpufreq-dt-platdev.c b/drivers/cpufreq/cpufreq-dt-platdev.c
+--- a/drivers/cpufreq/cpufreq-dt-platdev.c
++++ b/drivers/cpufreq/cpufreq-dt-platdev.c
+@@ -155,6 +155,7 @@ static const struct of_device_id blocklist[] __initconst = {
+ 	{ .compatible = "nvidia,tegra234", },
+ 
+ 	{ .compatible = "qcom,apq8096", },
++	{ .compatible = "qcom,milos", },
+ 	{ .compatible = "qcom,msm8909", },
+ 	{ .compatible = "qcom,msm8996", },
+ 	{ .compatible = "qcom,msm8998", },
+@@ -209,6 +210,7 @@ static const struct of_device_id blocklist[] __initconst = {
+ 	{ .compatible = "qcom,ipq8064", },
+ 	{ .compatible = "qcom,ipq8074", },
+ 	{ .compatible = "qcom,ipq9574", },
++	{ .compatible = "qcom,ipq9650", },
+ 	{ .compatible = "qcom,apq8064", },
+ 	{ .compatible = "qcom,msm8974", },
+ 	{ .compatible = "qcom,msm8960", },
+diff --git a/drivers/cpufreq/mediatek-cpufreq.c b/drivers/cpufreq/mediatek-cpufreq.c
+--- a/drivers/cpufreq/mediatek-cpufreq.c
++++ b/drivers/cpufreq/mediatek-cpufreq.c
+@@ -603,6 +603,7 @@ static int mtk_cpufreq_init(struct cpufreq_policy *policy)
+ 	policy->freq_table = freq_table;
+ 	policy->driver_data = info;
+ 	policy->clk = info->cpu_clk;
++	policy->suspend_freq = dev_pm_opp_get_suspend_opp_freq(info->cpu_dev) / 1000;
+ 
+ 	return 0;
+ }
+@@ -624,6 +625,7 @@ static struct cpufreq_driver mtk_cpufreq_driver = {
+ 	.init = mtk_cpufreq_init,
+ 	.exit = mtk_cpufreq_exit,
+ 	.register_em = cpufreq_register_em_with_opp,
++	.suspend = cpufreq_generic_suspend,
+ 	.name = "mtk-cpufreq",
+ };
+ 
+diff --git a/drivers/cpufreq/qcom-cpufreq-nvmem.c b/drivers/cpufreq/qcom-cpufreq-nvmem.c
+--- a/drivers/cpufreq/qcom-cpufreq-nvmem.c
++++ b/drivers/cpufreq/qcom-cpufreq-nvmem.c
+@@ -211,6 +211,14 @@ static int qcom_cpufreq_kryo_name_version(struct device *cpu_dev,
+ 	case QCOM_ID_IPQ5404:
+ 		drv->versions = (*speedbin == 0x3b) ? BIT(1) : BIT(0);
+ 		break;
++	case QCOM_ID_IPQ9610:
++	case QCOM_ID_IPQ9620:
++	case QCOM_ID_IPQ9630:
++	case QCOM_ID_IPQ9640:
++	case QCOM_ID_IPQ9650:
++	case QCOM_ID_IPQ9670:
++		drv->versions = (*speedbin == 0x4b) ? BIT(3) : BIT(2);
++		break;
+ 	case QCOM_ID_MSM8996SG:
+ 	case QCOM_ID_APQ8096SG:
+ 		drv->versions = 1 << ((unsigned int)(*speedbin) + 4);
+@@ -633,6 +641,7 @@ static const struct of_device_id qcom_cpufreq_match_list[] __initconst __maybe_u
+ 	{ .compatible = "qcom,ipq8074", .data = &match_data_ipq8074 },
+ 	{ .compatible = "qcom,apq8064", .data = &match_data_krait },
+ 	{ .compatible = "qcom,ipq9574", .data = &match_data_kryo },
++	{ .compatible = "qcom,ipq9650", .data = &match_data_kryo },
+ 	{ .compatible = "qcom,msm8974", .data = &match_data_krait },
+ 	{ .compatible = "qcom,msm8960", .data = &match_data_krait },
+ 	{},
+diff --git a/drivers/cpufreq/qoriq-cpufreq.c b/drivers/cpufreq/qoriq-cpufreq.c
+--- a/drivers/cpufreq/qoriq-cpufreq.c
++++ b/drivers/cpufreq/qoriq-cpufreq.c
+@@ -57,8 +57,7 @@ static u32 get_bus_freq(void)
+ 	/* get platform freq by its clock name */
+ 	pltclk = clk_get(NULL, "cg-pll0-div1");
+ 	if (IS_ERR(pltclk)) {
+-		pr_err("%s: can't get bus frequency %ld\n",
+-		       __func__, PTR_ERR(pltclk));
++		pr_err("%s: can't get bus frequency %pe\n", __func__, pltclk);
+ 		return PTR_ERR(pltclk);
+ 	}
+ 
+diff --git a/drivers/cpufreq/s3c64xx-cpufreq.c b/drivers/cpufreq/s3c64xx-cpufreq.c
+--- a/drivers/cpufreq/s3c64xx-cpufreq.c
++++ b/drivers/cpufreq/s3c64xx-cpufreq.c
+@@ -152,15 +152,14 @@ static int s3c64xx_cpufreq_driver_init(struct cpufreq_policy *policy)
+ 
+ 	policy->clk = clk_get(NULL, "armclk");
+ 	if (IS_ERR(policy->clk)) {
+-		pr_err("Unable to obtain ARMCLK: %ld\n",
+-		       PTR_ERR(policy->clk));
++		pr_err("Unable to obtain ARMCLK: %pe\n", policy->clk);
+ 		return PTR_ERR(policy->clk);
+ 	}
+ 
+ #ifdef CONFIG_REGULATOR
+ 	vddarm = regulator_get(NULL, "vddarm");
+ 	if (IS_ERR(vddarm)) {
+-		pr_err("Failed to obtain VDDARM: %ld\n", PTR_ERR(vddarm));
++		pr_err("Failed to obtain VDDARM: %pe\n", vddarm);
+ 		pr_err("Only frequency scaling available\n");
+ 		vddarm = NULL;
+ 	} else {
+diff --git a/drivers/cpuidle/cpuidle-tegra.c b/drivers/cpuidle/cpuidle-tegra.c
+--- a/drivers/cpuidle/cpuidle-tegra.c
++++ b/drivers/cpuidle/cpuidle-tegra.c
+@@ -281,7 +281,7 @@ static int tegra114_enter_s2idle(struct cpuidle_device *dev,
+  * LP2 | C7	(CPU core power gating)
+  * LP2 | CC6	(CPU cluster power gating)
+  *
+- * Note that that the older CPUIDLE driver versions didn't explicitly
++ * Note that the older CPUIDLE driver versions didn't explicitly
+  * differentiate the LP2 states because these states either used the same
+  * code path or because CC6 wasn't supported.
+  */
+diff --git a/drivers/idle/intel_idle.c b/drivers/idle/intel_idle.c
+--- a/drivers/idle/intel_idle.c
++++ b/drivers/idle/intel_idle.c
+@@ -1792,9 +1792,7 @@ static bool __init intel_idle_cst_usable(void)
+ {
+ 	int cstate, limit;
+ 
+-	limit = min_t(int, min_t(int, CPUIDLE_STATE_MAX, max_cstate + 1),
+-		      acpi_state_table.count);
+-
++	limit = min3(CPUIDLE_STATE_MAX, max_cstate + 1, acpi_state_table.count);
+ 	for (cstate = 1; cstate < limit; cstate++) {
+ 		struct acpi_processor_cx *cx = &acpi_state_table.states[cstate];
+ 
+@@ -1943,7 +1941,7 @@ static void __init intel_idle_init_cstates_acpi_lpi(struct cpuidle_driver *drv)
+ 
+ static void __init intel_idle_init_cstates_acpi_cst(struct cpuidle_driver *drv)
+ {
+-	int cstate, limit = min_t(int, CPUIDLE_STATE_MAX, acpi_state_table.count);
++	int cstate, limit = min(CPUIDLE_STATE_MAX, acpi_state_table.count);
+ 
+ 	/*
+ 	 * If limit > 0, intel_idle_cst_usable() has returned 'true', so all of
+@@ -2023,7 +2021,7 @@ static bool __init intel_idle_off_by_default_lpi(unsigned int flags, u32 mwait_h
+ 
+ static bool __init intel_idle_off_by_default_cst(unsigned int flags, u32 mwait_hint)
+ {
+-	int cstate, limit = min_t(int, CPUIDLE_STATE_MAX, acpi_state_table.count);
++	int cstate, limit = min(CPUIDLE_STATE_MAX, acpi_state_table.count);
+ 
+ 	/*
+ 	 * If limit > 0, intel_idle_cst_usable() has returned 'true', so all of
+diff --git a/drivers/powercap/intel_rapl_msr.c b/drivers/powercap/intel_rapl_msr.c
+--- a/drivers/powercap/intel_rapl_msr.c
++++ b/drivers/powercap/intel_rapl_msr.c
+@@ -456,6 +456,7 @@ static const struct x86_cpu_id rapl_ids[]  = {
+ 	X86_MATCH_VFM(INTEL_EMERALDRAPIDS_X,		&rapl_defaults_spr_server),
+ 	X86_MATCH_VFM(INTEL_LUNARLAKE_M,		&rapl_defaults_core),
+ 	X86_MATCH_VFM(INTEL_PANTHERLAKE_L,		&rapl_defaults_core_pl4_pmu),
++	X86_MATCH_VFM(INTEL_PANTHERLAKE_R,		&rapl_defaults_core_pl4_pmu),
+ 	X86_MATCH_VFM(INTEL_WILDCATLAKE_L,		&rapl_defaults_core_pl4_pmu),
+ 	X86_MATCH_VFM(INTEL_NOVALAKE,			&rapl_defaults_core_pl4),
+ 	X86_MATCH_VFM(INTEL_NOVALAKE_L,			&rapl_defaults_core_pl4),
+@@ -582,8 +583,8 @@ static int intel_rapl_msr_init(void)
+ 	rapl_msr_platdev = platform_device_register_data(NULL, "intel_rapl_msr", 0, def,
+ 							 sizeof(*def));
+ 	if (IS_ERR(rapl_msr_platdev))
+-		pr_debug("intel_rapl_msr device register failed, ret:%ld\n",
+-			 PTR_ERR(rapl_msr_platdev));
++		pr_debug("intel_rapl_msr device register failed, ret:%pe\n",
++			 rapl_msr_platdev);
+ 
+ 	return 0;
+ }
+diff --git a/include/acpi/cppc_acpi.h b/include/acpi/cppc_acpi.h
+--- a/include/acpi/cppc_acpi.h
++++ b/include/acpi/cppc_acpi.h
+@@ -72,11 +72,16 @@ struct cpc_register_resource {
+ 		struct {
+ 			struct cpc_reg reg;
+ 			bool use_rmw_lock;
++			bool read_unsupported;
++			bool write_unsupported;
+ 		};
+ 		u64 int_value;
+ 	} cpc_entry;
+ };
+ 
++struct cpc_sysmem_node;
++struct cpc_non_mmio_node;
++
+ /* Container to hold the CPC details for each CPU */
+ struct cpc_desc {
+ 	int num_entries;
+@@ -84,10 +89,12 @@ struct cpc_desc {
+ 	int cpu_id;
+ 	int write_cmd_status;
+ 	int write_cmd_id;
+-	/* Lock used for RMW operations in cpc_write() */
++	/* Serialize partial SystemMemory writes within this descriptor. */
+ 	raw_spinlock_t rmw_lock;
+ 	struct cpc_register_resource cpc_regs[MAX_CPC_REG_ENT];
+ 	struct acpi_psd_package domain_info;
++	struct cpc_sysmem_node *sysmem_nodes;
++	struct cpc_non_mmio_node *non_mmio_nodes;
+ 	struct kobject kobj;
+ };
+ 
+@@ -141,6 +148,8 @@ struct cppc_perf_ctrls {
+ 	u32 desired_perf;
+ 	u32 energy_perf;
+ 	bool auto_sel;
++	/* Allow an explicit zero minimum; otherwise zero omits the update. */
++	bool min_perf_valid;
+ };
+ 
+ struct cppc_perf_fb_ctrs {
+@@ -193,7 +202,9 @@ extern int cppc_set_auto_sel(int cpu, bool enable);
+ extern int cppc_get_perf_limited(int cpu, u64 *perf_limited);
+ extern int cppc_set_perf_limited(int cpu, u64 bits_to_clear);
+ extern int amd_get_highest_perf(unsigned int cpu, u32 *highest_perf);
+-extern int amd_get_boost_ratio_numerator(unsigned int cpu, u64 *numerator);
++extern int amd_get_effective_highest_perf(unsigned int cpu);
++extern int amd_get_max_frequency(unsigned int cpu);
++extern int amd_get_boost_ratio(unsigned int cpu, u64 *numerator, u64 *denominator);
+ extern int amd_detect_prefcore(bool *detected);
+ #else /* !CONFIG_ACPI_CPPC_LIB */
+ static inline int cppc_get_desired_perf(int cpunum, u64 *desired_perf)
+@@ -290,6 +301,7 @@ static inline int cppc_get_auto_sel(int cpu, bool *enable)
+ {
+ 	return -EOPNOTSUPP;
+ }
++
+ static inline bool cppc_auto_sel_is_immutable(int cpu)
+ {
+ 	return false;
+@@ -311,7 +323,15 @@ static inline int amd_get_highest_perf(unsigned int cpu, u32 *highest_perf)
+ {
+ 	return -ENODEV;
+ }
+-static inline int amd_get_boost_ratio_numerator(unsigned int cpu, u64 *numerator)
++static inline int amd_get_effective_highest_perf(unsigned int cpu)
++{
++	return -EOPNOTSUPP;
++}
++static inline int amd_get_max_frequency(unsigned int cpu)
++{
++	return 0;
++}
++static inline int amd_get_boost_ratio(unsigned int cpu, u64 *numerator, u64 *denominator)
+ {
+ 	return -EOPNOTSUPP;
+ }
+diff --git a/include/linux/pm.h b/include/linux/pm.h
+--- a/include/linux/pm.h
++++ b/include/linux/pm.h
+@@ -663,6 +663,99 @@ struct pm_subsys_data {
+ #define DPM_FLAG_SMART_SUSPEND		BIT(2)
+ #define DPM_FLAG_MAY_SKIP_RESUME	BIT(3)
+ 
++/**
++ * struct dev_pm_info - Device power management information.
++ *
++ * @power_state: Legacy power state (mostly unused in modern kernels).
++ * @can_wakeup: Device is capable of generating wakeup signals.
++ * @async_suspend: Device can be suspended and resumed asynchronously.
++ * @in_dpm_list: Device is on the dpm_list.
++ * @is_prepared: Device's ->prepare() callback has run successfully.
++ * @is_suspended: Device is suspended during a system sleep transition.
++ * @is_noirq_suspended: Device's noirq suspend callback has run successfully.
++ * @is_late_suspended: Device's late suspend callback has run successfully.
++ * @no_pm: Device does not participate in power management transitions.
++ * @early_init: Device was initialized before standard PM initialization.
++ * @direct_complete: Device can skip suspend/resume callbacks and remain
++ *   runtime-suspended during system sleep.
++ * @driver_flags: Driver flags (e.g. %DPM_FLAG_SMART_SUSPEND) set at probe time.
++ * @lock: Spinlock used for synchronizing PM state transitions and runtime PM
++ *   operations.
++ * @entry: List head for device power management lists.
++ * @completion: Completion for synchronization during asynchronous system
++ *   suspend/resume.
++ * @wakeup: Wakeup source object associated with the device.
++ * @work_in_progress: Asynchronous PM operation in progress.
++ * @wakeup_path: Device is in the wakeup path or can wake the system up.
++ * @syscore: Device participates in syscore power management operations.
++ * @no_pm_callbacks: Device has no PM callbacks; handled by parent or subsystem.
++ * @smart_suspend: Driver requested smart-suspend behavior.
++ * @must_resume: Device must be resumed during system resume.
++ * @may_skip_resume: Set by subsystems to indicate driver resume callbacks may
++ *   be skipped.
++ * @out_band_wakeup: Out-of-band wakeup is supported.
++ * @strict_midlayer: Middle layer code does not want callbacks invoked via
++ *   pm_runtime_force_suspend() / pm_runtime_force_resume().
++ * @should_wakeup: Wakeup flag when system sleep is not enabled.
++ * @suspend_timer: High-resolution timer used for scheduling delayed runtime
++ *   suspend and autosuspend requests.
++ * @timer_expires: Timer expiration time in nanoseconds monotonic time
++ *   (runtime PM).
++ * @work: Work structure used for queuing up requests into pm_wq (runtime PM).
++ * @wait_queue: Wait queue used if any helper functions need to wait for another
++ *   state change to complete (runtime PM).
++ * @wakeirq: Dedicated wakeup interrupt for the device.
++ * @usage_count: Device runtime PM usage counter.
++ * @child_count: Count of active children of the device (runtime PM).
++ * @disable_depth: Disable counter for runtime PM (runtime PM is enabled when
++ *   this is 0; initial value is 1).
++ * @idle_notification: Set if ->runtime_idle() is being executed.
++ * @request_pending: Set if a work item is queued into pm_wq (runtime PM).
++ * @deferred_resume: Set if ->runtime_resume() should run as soon as
++ *   ->runtime_suspend() completes.
++ * @needs_force_resume: Indicates the device was forced into suspend by
++ *   pm_runtime_force_suspend() and must be resumed by
++ *   pm_runtime_force_resume().
++ * @runtime_auto: User space has allowed the driver to power manage the device
++ *   at runtime via sysfs control attribute; also can be set by
++ *   pm_runtime_allow() or pm_runtime_forbid().
++ * @ignore_children: If set, the value of child_count is ignored for runtime
++ *   suspend and idle decisions.
++ * @no_callbacks: Indicates the device does not use runtime PM callbacks.
++ * @irq_safe: Indicates runtime PM callbacks will be invoked with the spinlock
++ *   held and interrupts disabled.
++ * @use_autosuspend: Indicates the device driver supports delayed runtime
++ *   autosuspend.
++ * @timer_autosuspends: Indicates the runtime PM core should attempt an
++ *   autosuspend rather than a normal suspend when the timer expires.
++ * @memalloc_noio: Indicates memory allocation during runtime PM transitions
++ *   must avoid I/O (GFP_NOIO).
++ * @links_count: Number of device links that require runtime PM coordination.
++ * @request: Type of pending runtime PM request (valid if request_pending is
++ *   set).
++ * @runtime_status: Runtime PM status of the device.
++ * @last_status: Last status captured before disabling runtime PM, or
++ *   %RPM_BLOCKED / %RPM_INVALID.
++ * @runtime_error: Fatal error code returned by a failing callback, blocking
++ *   helpers until cleared.
++ * @autosuspend_delay: Delay time in milliseconds to be used for runtime
++ *   autosuspend.
++ * @last_busy: Timestamp in nanoseconds when pm_runtime_mark_last_busy() was
++ *   last called. Used in calculating inactivity periods for autosuspend.
++ * @active_time: Accumulated time in nanoseconds spent in %RPM_ACTIVE state.
++ * @suspended_time: Accumulated time in nanoseconds spent in %RPM_SUSPENDED
++ *   state.
++ * @accounting_timestamp: Timestamp in nanoseconds of the last runtime PM state
++ *   accounting update.
++ * @subsys_data: Subsystem-specific power management data.
++ * @set_latency_tolerance: Callback for setting latency tolerance.
++ * @qos: Per-device PM Quality of Service (QoS) constraints.
++ * @detach_power_off: Indicates device should be detached from PM domain on
++ *   power off.
++ *
++ * Device power management information stored in the "power" member of struct
++ * device.
++ */
+ struct dev_pm_info {
+ 	pm_message_t		power_state;
+ 	bool			can_wakeup:1;
+diff --git a/include/linux/pm_runtime.h b/include/linux/pm_runtime.h
+--- a/include/linux/pm_runtime.h
++++ b/include/linux/pm_runtime.h
+@@ -137,13 +137,14 @@ static inline void pm_runtime_put_noidle(struct device *dev)
+  * pm_runtime_suspended - Check whether or not a device is runtime-suspended.
+  * @dev: Target device.
+  *
+- * Return %true if runtime PM is enabled for @dev and its runtime PM status is
+- * %RPM_SUSPENDED, or %false otherwise.
+- *
+  * Note that the return value of this function can only be trusted if it is
+  * called under the runtime PM lock of @dev or under conditions in which
+  * runtime PM cannot be either disabled or enabled for @dev and its runtime PM
+  * status cannot change.
++ *
++ * Return:
++ * * %true: @dev has runtime PM enabled and its status is %RPM_SUSPENDED.
++ * * %false: Otherwise.
+  */
+ static inline bool pm_runtime_suspended(struct device *dev)
+ {
+@@ -155,13 +156,14 @@ static inline bool pm_runtime_suspended(struct device *dev)
+  * pm_runtime_active - Check whether or not a device is runtime-active.
+  * @dev: Target device.
+  *
+- * Return %true if runtime PM is disabled for @dev or its runtime PM status is
+- * %RPM_ACTIVE, or %false otherwise.
+- *
+  * Note that the return value of this function can only be trusted if it is
+  * called under the runtime PM lock of @dev or under conditions in which
+  * runtime PM cannot be either disabled or enabled for @dev and its runtime PM
+  * status cannot change.
++ *
++ * Return:
++ * * %true: Runtime PM is disabled for @dev or its status is %RPM_ACTIVE.
++ * * %false: Otherwise.
+  */
+ static inline bool pm_runtime_active(struct device *dev)
+ {
+@@ -173,12 +175,13 @@ static inline bool pm_runtime_active(struct device *dev)
+  * pm_runtime_status_suspended - Check if runtime PM status is "suspended".
+  * @dev: Target device.
+  *
+- * Return %true if the runtime PM status of @dev is %RPM_SUSPENDED, or %false
+- * otherwise, regardless of whether or not runtime PM has been enabled for @dev.
+- *
+  * Note that the return value of this function can only be trusted if it is
+  * called under the runtime PM lock of @dev or under conditions in which the
+  * runtime PM status of @dev cannot change.
++ *
++ * Return:
++ * * %true: Runtime PM status of @dev is %RPM_SUSPENDED.
++ * * %false: Otherwise.
+  */
+ static inline bool pm_runtime_status_suspended(struct device *dev)
+ {
+@@ -189,11 +192,13 @@ static inline bool pm_runtime_status_suspended(struct device *dev)
+  * pm_runtime_enabled - Check if runtime PM is enabled.
+  * @dev: Target device.
+  *
+- * Return %true if runtime PM is enabled for @dev or %false otherwise.
+- *
+  * Note that the return value of this function can only be trusted if it is
+  * called under the runtime PM lock of @dev or under conditions in which
+  * runtime PM cannot be either disabled or enabled for @dev.
++ *
++ * Return:
++ * * %true: Runtime PM is enabled for @dev.
++ * * %false: Otherwise.
+  */
+ static inline bool pm_runtime_enabled(struct device *dev)
+ {
+@@ -205,6 +210,10 @@ static inline bool pm_runtime_enabled(struct device *dev)
+  * @dev: Target device.
+  *
+  * Do not call this function outside system suspend/resume code paths.
++ *
++ * Return:
++ * * %true: Runtime PM enabling is blocked for @dev.
++ * * %false: Otherwise.
+  */
+ static inline bool pm_runtime_blocked(struct device *dev)
+ {
+@@ -215,8 +224,9 @@ static inline bool pm_runtime_blocked(struct device *dev)
+  * pm_runtime_has_no_callbacks - Check if runtime PM callbacks may be present.
+  * @dev: Target device.
+  *
+- * Return %true if @dev is a special device without runtime PM callbacks or
+- * %false otherwise.
++ * Return:
++ * * %true: @dev is marked as having no runtime PM callbacks.
++ * * %false: Otherwise.
+  */
+ static inline bool pm_runtime_has_no_callbacks(struct device *dev)
+ {
+@@ -239,9 +249,11 @@ static inline void pm_runtime_mark_last_busy(struct device *dev)
+  * pm_runtime_is_irq_safe - Check if runtime PM can work in interrupt context.
+  * @dev: Target device.
+  *
+- * Return %true if @dev has been marked as an "IRQ-safe" device (with respect
+- * to runtime PM), in which case its runtime PM callabcks can be expected to
+- * work correctly when invoked from interrupt handlers.
++ * Return:
++ * * %true: @dev has been marked as an "IRQ-safe" device, in which case its
++ *   runtime PM callbacks can be expected to work correctly from interrupt
++ *   handlers.
++ * * %false: Otherwise.
+  */
+ static inline bool pm_runtime_is_irq_safe(struct device *dev)
+ {
+@@ -340,25 +352,25 @@ static inline int pm_runtime_force_resume(struct device *dev) { return -ENXIO; }
+ #endif /* CONFIG_PM_SLEEP */
+ 
+ /**
+- * pm_runtime_idle - Conditionally set up autosuspend of a device or suspend it.
++ * pm_runtime_idle - Conditionally initiate autosuspend of a device or suspend it.
+  * @dev: Target device.
+  *
+  * Invoke the "idle check" callback of @dev and, depending on its return value,
+- * set up autosuspend of @dev or suspend it (depending on whether or not
++ * initiate autosuspend of @dev or suspend it (depending on whether or not
+  * autosuspend has been enabled for it).
+  *
+  * Return:
+- * * 0: Success.
+- * * -EINVAL: Runtime PM error.
+- * * -EACCES: Runtime PM disabled.
+- * * -EAGAIN: Runtime PM usage counter non-zero, Runtime PM status change
+- *            ongoing or device not in %RPM_ACTIVE state.
+- * * -EBUSY: Runtime PM child_count non-zero.
+- * * -EPERM: Device PM QoS resume latency 0.
+- * * -EINPROGRESS: Suspend already in progress.
+- * * -ENOSYS: CONFIG_PM not enabled.
+- * Other values and conditions for the above values are possible as returned by
+- * Runtime PM idle and suspend callbacks.
++ * * %0: Success.
++ * * %-EINVAL: Runtime PM error.
++ * * %-EACCES: Runtime PM disabled.
++ * * %-EAGAIN: Runtime PM usage counter non-zero, Runtime PM status change
++ *   ongoing or device not in %RPM_ACTIVE state.
++ * * %-EBUSY: Runtime PM child_count non-zero.
++ * * %-EPERM: Device PM QoS resume latency 0.
++ * * %-EINPROGRESS: Suspend already in progress.
++ * * %-ENOSYS: %CONFIG_PM not enabled.
++ * * Other values and conditions for the above values are possible as returned
++ *   by Runtime PM idle and suspend callbacks.
+  */
+ static inline int pm_runtime_idle(struct device *dev)
+ {
+@@ -370,17 +382,17 @@ static inline int pm_runtime_idle(struct device *dev)
+  * @dev: Target device.
+  *
+  * Return:
+- * * 1: Success; device was already suspended.
+- * * 0: Success.
+- * * -EINVAL: Runtime PM error.
+- * * -EACCES: Runtime PM disabled.
+- * * -EAGAIN: Runtime PM usage counter non-zero or Runtime PM status change
+- *            ongoing.
+- * * -EBUSY: Runtime PM child_count non-zero.
+- * * -EPERM: Device PM QoS resume latency 0.
+- * * -ENOSYS: CONFIG_PM not enabled.
+- * Other values and conditions for the above values are possible as returned by
+- * Runtime PM suspend callbacks.
++ * * %1: Success; device was already suspended.
++ * * %0: Success.
++ * * %-EINVAL: Runtime PM error.
++ * * %-EACCES: Runtime PM disabled.
++ * * %-EAGAIN: Runtime PM usage counter non-zero or Runtime PM status change
++ *   ongoing.
++ * * %-EBUSY: Runtime PM child_count non-zero.
++ * * %-EPERM: Device PM QoS resume latency 0.
++ * * %-ENOSYS: %CONFIG_PM not enabled.
++ * * Other values and conditions for the above values are possible as returned
++ *   by Runtime PM suspend callbacks.
+  */
+ static inline int pm_runtime_suspend(struct device *dev)
+ {
+@@ -388,26 +400,26 @@ static inline int pm_runtime_suspend(struct device *dev)
+ }
+ 
+ /**
+- * pm_runtime_autosuspend - Update the last access time and set up autosuspend
++ * pm_runtime_autosuspend - Update the last access time and initiate autosuspend
+  * of a device.
+  * @dev: Target device.
+  *
+- * First update the last access time, then set up autosuspend of @dev or suspend
+- * it (depending on whether or not autosuspend is enabled for it) without
+- * engaging its "idle check" callback.
++ * First update the last access time, then initiate autosuspend of @dev or
++ * suspend it (depending on whether or not autosuspend is enabled for it)
++ * without engaging its "idle check" callback.
+  *
+  * Return:
+- * * 1: Success; device was already suspended.
+- * * 0: Success.
+- * * -EINVAL: Runtime PM error.
+- * * -EACCES: Runtime PM disabled.
+- * * -EAGAIN: Runtime PM usage counter non-zero or Runtime PM status change
+- *            ongoing.
+- * * -EBUSY: Runtime PM child_count non-zero.
+- * * -EPERM: Device PM QoS resume latency 0.
+- * * -ENOSYS: CONFIG_PM not enabled.
+- * Other values and conditions for the above values are possible as returned by
+- * Runtime PM suspend callbacks.
++ * * %1: Success; device was already suspended.
++ * * %0: Success.
++ * * %-EINVAL: Runtime PM error.
++ * * %-EACCES: Runtime PM disabled.
++ * * %-EAGAIN: Runtime PM usage counter non-zero or Runtime PM status change
++ *   ongoing.
++ * * %-EBUSY: Runtime PM child_count non-zero.
++ * * %-EPERM: Device PM QoS resume latency 0.
++ * * %-ENOSYS: %CONFIG_PM not enabled.
++ * * Other values and conditions for the above values are possible as returned
++ *   by Runtime PM suspend callbacks.
+  */
+ static inline int pm_runtime_autosuspend(struct device *dev)
+ {
+@@ -418,6 +430,11 @@ static inline int pm_runtime_autosuspend(struct device *dev)
+ /**
+  * pm_runtime_resume - Resume a device synchronously.
+  * @dev: Target device.
++ *
++ * Return:
++ * * %1: Success; @dev is already %RPM_ACTIVE.
++ * * %0: Success.
++ * * Error code on failure.
+  */
+ static inline int pm_runtime_resume(struct device *dev)
+ {
+@@ -425,22 +442,22 @@ static inline int pm_runtime_resume(struct device *dev)
+ }
+ 
+ /**
+- * pm_request_idle - Queue up "idle check" execution for a device.
++ * pm_request_idle - Request an asynchronous idle check for a device.
+  * @dev: Target device.
+  *
+- * Queue up a work item to run an equivalent of pm_runtime_idle() for @dev
+- * asynchronously.
++ * Asynchronously request the PM core to evaluate whether @dev can be idled
++ * or suspended, invoking its ->runtime_idle() callback if provided.
+  *
+  * Return:
+- * * 0: Success.
+- * * -EINVAL: Runtime PM error.
+- * * -EACCES: Runtime PM disabled.
+- * * -EAGAIN: Runtime PM usage counter non-zero, Runtime PM status change
+- *            ongoing or device not in %RPM_ACTIVE state.
+- * * -EBUSY: Runtime PM child_count non-zero.
+- * * -EPERM: Device PM QoS resume latency 0.
+- * * -EINPROGRESS: Suspend already in progress.
+- * * -ENOSYS: CONFIG_PM not enabled.
++ * * %0: Success.
++ * * %-EINVAL: Runtime PM error.
++ * * %-EACCES: Runtime PM disabled.
++ * * %-EAGAIN: Runtime PM usage counter non-zero, Runtime PM status change
++ *   ongoing or device not in %RPM_ACTIVE state.
++ * * %-EBUSY: Runtime PM child_count non-zero.
++ * * %-EPERM: Device PM QoS resume latency 0.
++ * * %-EINPROGRESS: Suspend already in progress.
++ * * %-ENOSYS: %CONFIG_PM not enabled.
+  */
+ static inline int pm_request_idle(struct device *dev)
+ {
+@@ -448,8 +465,16 @@ static inline int pm_request_idle(struct device *dev)
+ }
+ 
+ /**
+- * pm_request_resume - Queue up runtime-resume of a device.
++ * pm_request_resume - Request an asynchronous runtime resume for a device.
+  * @dev: Target device.
++ *
++ * Asynchronously request the PM core to resume @dev to %RPM_ACTIVE state
++ * without modifying its usage counter.
++ *
++ * Return:
++ * * %1: Success; @dev is already %RPM_ACTIVE.
++ * * %0: Success.
++ * * Error code on failure.
+  */
+ static inline int pm_request_resume(struct device *dev)
+ {
+@@ -457,24 +482,23 @@ static inline int pm_request_resume(struct device *dev)
+ }
+ 
+ /**
+- * pm_request_autosuspend - Update the last access time and queue up autosuspend
+- * of a device.
++ * pm_request_autosuspend - Update access time and request delayed suspension.
+  * @dev: Target device.
+  *
+- * Update the last access time of a device and queue up a work item to run an
+- * equivalent pm_runtime_autosuspend() for @dev asynchronously.
++ * Update the last access time of @dev and asynchronously request the PM core
++ * to suspend it after the autosuspend delay has elapsed.
+  *
+  * Return:
+- * * 1: Success; device was already suspended.
+- * * 0: Success.
+- * * -EINVAL: Runtime PM error.
+- * * -EACCES: Runtime PM disabled.
+- * * -EAGAIN: Runtime PM usage counter non-zero or Runtime PM status change
+- *            ongoing.
+- * * -EBUSY: Runtime PM child_count non-zero.
+- * * -EPERM: Device PM QoS resume latency 0.
+- * * -EINPROGRESS: Suspend already in progress.
+- * * -ENOSYS: CONFIG_PM not enabled.
++ * * %1: Success; device was already suspended.
++ * * %0: Success.
++ * * %-EINVAL: Runtime PM error.
++ * * %-EACCES: Runtime PM disabled.
++ * * %-EAGAIN: Runtime PM usage counter non-zero or Runtime PM status change
++ *   ongoing.
++ * * %-EBUSY: Runtime PM child_count non-zero.
++ * * %-EPERM: Device PM QoS resume latency 0.
++ * * %-EINPROGRESS: Suspend already in progress.
++ * * %-ENOSYS: %CONFIG_PM not enabled.
+  */
+ static inline int pm_request_autosuspend(struct device *dev)
+ {
+@@ -483,11 +507,16 @@ static inline int pm_request_autosuspend(struct device *dev)
+ }
+ 
+ /**
+- * pm_runtime_get - Bump up usage counter and queue up resume of a device.
++ * pm_runtime_get - Increment usage counter and request asynchronous resume.
+  * @dev: Target device.
+  *
+- * Bump up the runtime PM usage counter of @dev and queue up a work item to
+- * carry out runtime-resume of it.
++ * Increment the runtime PM usage counter of @dev and, if the device is
++ * currently suspended, asynchronously request the PM core to resume it.
++ *
++ * Return:
++ * * %1: Success; @dev is already %RPM_ACTIVE.
++ * * %0: Success; runtime-resume was queued.
++ * * Error code on failure.
+  */
+ static inline int pm_runtime_get(struct device *dev)
+ {
+@@ -501,12 +530,15 @@ static inline int pm_runtime_get(struct device *dev)
+  * Bump up the runtime PM usage counter of @dev and carry out runtime-resume of
+  * it synchronously.
+  *
+- * The possible return values of this function are the same as for
+- * pm_runtime_resume() and the runtime PM usage counter of @dev remains
+- * incremented in all cases, even if it returns an error code.
+- * Consider using pm_runtime_resume_and_get() instead of it, especially
+- * if its return value is checked by the caller, as this is likely to result
+- * in cleaner code.
++ * Note that the runtime PM usage counter of @dev remains incremented in all
++ * cases, even if it returns an error code. Consider using
++ * pm_runtime_resume_and_get() instead, especially if the return value is
++ * checked by the caller, as this is likely to result in cleaner code.
++ *
++ * Return:
++ * * %1: Success; @dev is already %RPM_ACTIVE.
++ * * %0: Success.
++ * * Error code on failure.
+  */
+ static inline int pm_runtime_get_sync(struct device *dev)
+ {
+@@ -531,8 +563,11 @@ static inline int pm_runtime_get_active(struct device *dev, int rpmflags)
+  * @dev: Target device.
+  *
+  * Resume @dev synchronously and if that is successful, increment its runtime
+- * PM usage counter. Return 0 if the runtime PM usage counter of @dev has been
+- * incremented or a negative error code otherwise.
++ * PM usage counter.
++ *
++ * Return:
++ * * %0: Success; @dev is active and its usage counter has been incremented.
++ * * Negative error code on failure; usage counter is unchanged.
+  */
+ static inline int pm_runtime_resume_and_get(struct device *dev)
+ {
+@@ -540,11 +575,12 @@ static inline int pm_runtime_resume_and_get(struct device *dev)
+ }
+ 
+ /**
+- * pm_runtime_put - Drop device usage counter and queue up "idle check" if 0.
++ * pm_runtime_put - Drop device usage counter and request asynchronous idle check.
+  * @dev: Target device.
+  *
+- * Decrement the runtime PM usage counter of @dev and if it turns out to be
+- * equal to 0, queue up a work item for @dev like in pm_request_idle().
++ * Decrement the runtime PM usage counter of @dev. If the counter reaches zero
++ * and the device has no active child dependencies, asynchronously request the
++ * PM core to idle or suspend the device.
+  */
+ static inline void pm_runtime_put(struct device *dev)
+ {
+@@ -559,16 +595,16 @@ static inline void pm_runtime_put(struct device *dev)
+  * equal to 0, queue up a work item for @dev like in pm_request_autosuspend().
+  *
+  * Return:
+- * * 1: Success. Usage counter dropped to zero, but device was already suspended.
+- * * 0: Success.
+- * * -EINVAL: Runtime PM error.
+- * * -EACCES: Runtime PM disabled.
+- * * -EAGAIN: Runtime PM usage counter became non-zero or Runtime PM status
+- *            change ongoing.
+- * * -EBUSY: Runtime PM child_count non-zero.
+- * * -EPERM: Device PM QoS resume latency 0.
+- * * -EINPROGRESS: Suspend already in progress.
+- * * -ENOSYS: CONFIG_PM not enabled.
++ * * %1: Success. Usage counter dropped to zero, but device was already suspended.
++ * * %0: Success.
++ * * %-EINVAL: Runtime PM error.
++ * * %-EACCES: Runtime PM disabled.
++ * * %-EAGAIN: Runtime PM usage counter became non-zero or Runtime PM status
++ *   change ongoing.
++ * * %-EBUSY: Runtime PM child_count non-zero.
++ * * %-EPERM: Device PM QoS resume latency 0.
++ * * %-EINPROGRESS: Suspend already in progress.
++ * * %-ENOSYS: %CONFIG_PM not enabled.
+  */
+ static inline int __pm_runtime_put_autosuspend(struct device *dev)
+ {
+@@ -576,25 +612,25 @@ static inline int __pm_runtime_put_autosuspend(struct device *dev)
+ }
+ 
+ /**
+- * pm_runtime_put_autosuspend - Update the last access time of a device, drop
+- * its usage counter and queue autosuspend if the usage counter becomes 0.
++ * pm_runtime_put_autosuspend - Update the last access time, drop usage counter
++ * and request autosuspend.
+  * @dev: Target device.
+  *
+- * Update the last access time of @dev, decrement runtime PM usage counter of
+- * @dev and if it turns out to be equal to 0, queue up a work item for @dev like
+- * in pm_request_autosuspend().
++ * Update the last access time of @dev and decrement its runtime PM usage
++ * counter. If the counter drops to zero, asynchronously request the PM core to
++ * suspend the device once its autosuspend delay has elapsed.
+  *
+  * Return:
+- * * 1: Success. Usage counter dropped to zero, but device was already suspended.
+- * * 0: Success.
+- * * -EINVAL: Runtime PM error.
+- * * -EACCES: Runtime PM disabled.
+- * * -EAGAIN: Runtime PM usage counter became non-zero or Runtime PM status
+- *            change ongoing.
+- * * -EBUSY: Runtime PM child_count non-zero.
+- * * -EPERM: Device PM QoS resume latency 0.
+- * * -EINPROGRESS: Suspend already in progress.
+- * * -ENOSYS: CONFIG_PM not enabled.
++ * * %1: Success. Usage counter dropped to zero, but device was already suspended.
++ * * %0: Success.
++ * * %-EINVAL: Runtime PM error.
++ * * %-EACCES: Runtime PM disabled.
++ * * %-EAGAIN: Runtime PM usage counter became non-zero or Runtime PM status
++ *   change ongoing.
++ * * %-EBUSY: Runtime PM child_count non-zero.
++ * * %-EPERM: Device PM QoS resume latency 0.
++ * * %-EINPROGRESS: Suspend already in progress.
++ * * %-ENOSYS: %CONFIG_PM not enabled.
+  */
+ static inline int pm_runtime_put_autosuspend(struct device *dev)
+ {
+@@ -653,26 +689,28 @@ DEFINE_GUARD_COND(pm_runtime_active_auto, _try_enabled,
+  * pm_runtime_put_sync - Drop device usage counter and run "idle check" if 0.
+  * @dev: Target device.
+  *
+- * Decrement the runtime PM usage counter of @dev and if it turns out to be
+- * equal to 0, invoke the "idle check" callback of @dev and, depending on its
+- * return value, set up autosuspend of @dev or suspend it (depending on whether
+- * or not autosuspend has been enabled for it).
++ * Decrement the runtime PM usage counter of @dev. If the counter drops to zero,
++ * synchronously evaluate and trigger idle/suspend handling.
++ *
++ * Note that this does not update the last access time, but it does respect
++ * existing autosuspend timers. If @dev uses autosuspend, consider using
++ * pm_runtime_put_sync_autosuspend() or pm_runtime_put_sync_suspend() instead.
+  *
+  * The runtime PM usage counter of @dev remains decremented in all cases, even
+  * if it returns an error code.
+  *
+  * Return:
+- * * 1: Success. Usage counter dropped to zero, but device was already suspended.
+- * * 0: Success.
+- * * -EINVAL: Runtime PM error.
+- * * -EACCES: Runtime PM disabled.
+- * * -EAGAIN: Runtime PM usage counter became non-zero or Runtime PM status
+- *            change ongoing.
+- * * -EBUSY: Runtime PM child_count non-zero.
+- * * -EPERM: Device PM QoS resume latency 0.
+- * * -ENOSYS: CONFIG_PM not enabled.
+- * Other values and conditions for the above values are possible as returned by
+- * Runtime PM suspend callbacks.
++ * * %1: Success. Usage counter dropped to zero, but device was already suspended.
++ * * %0: Success.
++ * * %-EINVAL: Runtime PM error.
++ * * %-EACCES: Runtime PM disabled.
++ * * %-EAGAIN: Runtime PM usage counter became non-zero or Runtime PM status
++ *   change ongoing.
++ * * %-EBUSY: Runtime PM child_count non-zero.
++ * * %-EPERM: Device PM QoS resume latency 0.
++ * * %-ENOSYS: %CONFIG_PM not enabled.
++ * * Other values and conditions for the above values are possible as returned
++ *   by Runtime PM suspend callbacks.
+  */
+ static inline int pm_runtime_put_sync(struct device *dev)
+ {
+@@ -683,24 +721,28 @@ static inline int pm_runtime_put_sync(struct device *dev)
+  * pm_runtime_put_sync_suspend - Drop device usage counter and suspend if 0.
+  * @dev: Target device.
+  *
+- * Decrement the runtime PM usage counter of @dev and if it turns out to be
+- * equal to 0, carry out runtime-suspend of @dev synchronously.
++ * Decrement the runtime PM usage counter of @dev. If the counter drops to zero,
++ * suspend the device synchronously.
++ *
++ * This API differs from pm_runtime_put_sync() and
++ * pm_runtime_put_sync_autosuspend() in that it ignores any outstanding
++ * autosuspend delays.
+  *
+  * The runtime PM usage counter of @dev remains decremented in all cases, even
+  * if it returns an error code.
+  *
+  * Return:
+- * * 1: Success. Usage counter dropped to zero, but device was already suspended.
+- * * 0: Success.
+- * * -EINVAL: Runtime PM error.
+- * * -EACCES: Runtime PM disabled.
+- * * -EAGAIN: Runtime PM usage counter became non-zero or Runtime PM status
+- *            change ongoing.
+- * * -EBUSY: Runtime PM child_count non-zero.
+- * * -EPERM: Device PM QoS resume latency 0.
+- * * -ENOSYS: CONFIG_PM not enabled.
+- * Other values and conditions for the above values are possible as returned by
+- * Runtime PM suspend callbacks.
++ * * %1: Success. Usage counter dropped to zero, but device was already suspended.
++ * * %0: Success.
++ * * %-EINVAL: Runtime PM error.
++ * * %-EACCES: Runtime PM disabled.
++ * * %-EAGAIN: Runtime PM usage counter became non-zero or Runtime PM status
++ *   change ongoing.
++ * * %-EBUSY: Runtime PM child_count non-zero.
++ * * %-EPERM: Device PM QoS resume latency 0.
++ * * %-ENOSYS: %CONFIG_PM not enabled.
++ * * Other values and conditions for the above values are possible as returned
++ *   by Runtime PM suspend callbacks.
+  */
+ static inline int pm_runtime_put_sync_suspend(struct device *dev)
+ {
+@@ -712,27 +754,28 @@ static inline int pm_runtime_put_sync_suspend(struct device *dev)
+  * drop device usage counter and autosuspend if 0.
+  * @dev: Target device.
+  *
+- * Update the last access time of @dev, decrement the runtime PM usage counter
+- * of @dev and if it turns out to be equal to 0, set up autosuspend of @dev or
+- * suspend it synchronously (depending on whether or not autosuspend has been
+- * enabled for it).
++ * Update the last access time of @dev and decrement its runtime PM usage
++ * counter. If the counter drops to zero, synchronously suspend the device (or
++ * schedule autosuspend if the delay has not elapsed).
++ *
++ * Prefer this API over pm_runtime_put_sync() for devices that use autosuspend.
+  *
+  * The runtime PM usage counter of @dev remains decremented in all cases, even
+  * if it returns an error code.
+  *
+  * Return:
+- * * 1: Success. Usage counter dropped to zero, but device was already suspended.
+- * * 0: Success.
+- * * -EINVAL: Runtime PM error.
+- * * -EACCES: Runtime PM disabled.
+- * * -EAGAIN: Runtime PM usage counter became non-zero or Runtime PM status
+- *            change ongoing.
+- * * -EBUSY: Runtime PM child_count non-zero.
+- * * -EPERM: Device PM QoS resume latency 0.
+- * * -EINPROGRESS: Suspend already in progress.
+- * * -ENOSYS: CONFIG_PM not enabled.
+- * Other values and conditions for the above values are possible as returned by
+- * Runtime PM suspend callbacks.
++ * * %1: Success. Usage counter dropped to zero, but device was already suspended.
++ * * %0: Success.
++ * * %-EINVAL: Runtime PM error.
++ * * %-EACCES: Runtime PM disabled.
++ * * %-EAGAIN: Runtime PM usage counter became non-zero or Runtime PM status
++ *   change ongoing.
++ * * %-EBUSY: Runtime PM child_count non-zero.
++ * * %-EPERM: Device PM QoS resume latency 0.
++ * * %-EINPROGRESS: Suspend already in progress.
++ * * %-ENOSYS: %CONFIG_PM not enabled.
++ * * Other values and conditions for the above values are possible as returned
++ *   by Runtime PM suspend callbacks.
+  */
+ static inline int pm_runtime_put_sync_autosuspend(struct device *dev)
+ {
+@@ -741,13 +784,22 @@ static inline int pm_runtime_put_sync_autosuspend(struct device *dev)
+ }
+ 
+ /**
+- * pm_runtime_set_active - Set runtime PM status to "active".
++ * pm_runtime_set_active - Set runtime PM status to "active" and clear errors.
+  * @dev: Target device.
+  *
+- * Set the runtime PM status of @dev to %RPM_ACTIVE and ensure that dependencies
+- * of it will be taken into account.
++ * Set the runtime PM status of @dev to %RPM_ACTIVE and ensure that its
++ * dependencies will be taken into account. Also clear the device's error
++ * status (@dev->power.runtime_error).
++ *
++ * It is only valid to call this function if runtime PM is disabled or if
++ * @dev->power.runtime_error is set.
+  *
+- * It is not valid to call this function for devices with runtime PM enabled.
++ * This will fail if suppliers cannot be resumed, or if the parent is not in
++ * the correct state.
++ *
++ * Return:
++ * * %0: Success.
++ * * Error code on failure.
+  */
+ static inline int pm_runtime_set_active(struct device *dev)
+ {
+@@ -755,13 +807,19 @@ static inline int pm_runtime_set_active(struct device *dev)
+ }
+ 
+ /**
+- * pm_runtime_set_suspended - Set runtime PM status to "suspended".
++ * pm_runtime_set_suspended - Set runtime PM status to "suspended" and clear errors.
+  * @dev: Target device.
+  *
+- * Set the runtime PM status of @dev to %RPM_SUSPENDED and ensure that
+- * dependencies of it will be taken into account.
++ * Set the runtime PM status of @dev to %RPM_SUSPENDED and ensure that its
++ * dependencies will be taken into account. Also clear the device's error
++ * status (@dev->power.runtime_error).
+  *
+- * It is not valid to call this function for devices with runtime PM enabled.
++ * It is only valid to call this function if runtime PM is disabled or if
++ * @dev->power.runtime_error is set.
++ *
++ * Return:
++ * * %0: Success.
++ * * Error code on failure.
+  */
+ static inline int pm_runtime_set_suspended(struct device *dev)
+ {
+@@ -777,9 +835,8 @@ static inline int pm_runtime_set_suspended(struct device *dev)
+  *
+  * If the counter is zero when this function runs and there is a pending runtime
+  * resume request for @dev, it will be resumed.  If the counter is still zero at
+- * that point, all of the pending runtime PM requests for @dev will be canceled
+- * and all runtime PM operations in progress involving it will be waited for to
+- * complete.
++ * that point, this function cancels all pending runtime PM requests for @dev
++ * and waits for its runtime PM operations to complete (if any).
+  *
+  * For each invocation of this function for @dev, there must be a matching
+  * pm_runtime_enable() call, so that runtime PM is eventually enabled for it

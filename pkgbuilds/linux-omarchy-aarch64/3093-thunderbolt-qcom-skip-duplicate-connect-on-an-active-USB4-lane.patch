@@ -1,0 +1,58 @@
+Subject: [PATCH] thunderbolt: qcom: Skip duplicate connects on an active USB4 lane
+
+On a Surface Pro 12th Edition with a Satechi Thunderbolt 4 Slim Hub,
+GLINK reported the same USB4 connection twice, 905 ms apart. Both
+lanes had bonded and retimer discovery was in progress when the second
+command reached the MCU. Training restarted and the downstream port
+stayed locked.
+
+Skip the second command only when the last acknowledged USB4 connect
+matches and lane 0 is still active. Read the same per-router register
+used on resume. A failed read or an inactive lane still allows a retry.
+Leave the explicit resume handshake and Thunderbolt 3 path alone.
+
+This applies to the Qualcomm host driver carried in patch 2428.
+
+Assisted-by: GPT-6.3-astra via Codex
+---
+diff --git a/drivers/thunderbolt/qcom-usb4-host.c b/drivers/thunderbolt/qcom-usb4-host.c
+index a9ecf84389c6..49e16c3d1fb5 100644
+--- a/drivers/thunderbolt/qcom-usb4-host.c
++++ b/drivers/thunderbolt/qcom-usb4-host.c
+@@ -528,6 +528,21 @@
+ 	return ret;
+ }
+ 
++static bool qcom_usb4_host_duplicate_connect(struct qcom_usb4_host *host)
++{
++	u32 lane;
++
++	if (!host->connected || host->phy_submode != PHY_SUBMODE_USB4 ||
++	    host->connect_command != host->pending_command)
++		return false;
++
++	/* An MCU acknowledgment alone does not mean training succeeded. */
++	if (qcom_usb4_host_read_router(host, host->desc->lane0_status, &lane))
++		return false;
++
++	return FIELD_GET(QCOM_USB4_LANE_STATE, lane) == QCOM_USB4_LANE_STATE_ACTIVE;
++}
++
+ static void qcom_usb4_host_apply_link(struct qcom_usb4_host *host)
+ {
+ 	lockdep_assert_held(&host->lock);
+@@ -544,6 +559,14 @@
+ 				mod_delayed_work(system_long_wq, &host->lifecycle_work, 0);
+ 			return;
+ 		}
++		/*
++		 * GLINK can repeat the USB4 notification while the connection
++		 * manager scans the retimers. Replaying the command puts the
++		 * PHY in standby and restarts the handshake under that scan.
++		 */
++		if (qcom_usb4_host_duplicate_connect(host))
++			break;
++
+ 		if (!qcom_usb4_host_send_command(host, host->pending_command, "connect")) {
+ 			host->connected = true;
+ 			host->connect_command = host->pending_command;
