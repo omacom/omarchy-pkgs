@@ -38,7 +38,7 @@ class FinishedPayloadTests(unittest.TestCase):
                 'fallback_library_paths': [f'/usr/{libdir}'],
                 'gconv': f'/usr/{libdir}/gconv',
             }
-            for name in ('libvulkan_aurora.so', 'libdisplay-info.so.3', 'libEGL_mesa.so.0.0.0',
+            for name in ('libvulkan_aurora.so', 'libdisplay-info.so.4', 'libEGL_mesa.so.0.0.0',
                          'libGLX_mesa.so.0', 'libgbm.so.1', 'libgallium-26.3.0-devel.so',
                          'gbm/dri_gbm.so', 'dri/aurora_dri.so', 'dri/asahi_dri.so',
                          'dri/zink_dri.so', 'dri/swrast_dri.so'):
@@ -131,7 +131,7 @@ class FinishedPayloadTests(unittest.TestCase):
 
     def test_final_libraries_required_for_both_architectures(self):
         for libdir in ('lib', 'lib32'):
-            for name in ('libdisplay-info.so.3', 'libEGL_mesa.so.0', 'libGLX_mesa.so.0',
+            for name in ('libdisplay-info.so.4', 'libEGL_mesa.so.0', 'libGLX_mesa.so.0',
                          'libgbm.so.1', 'libgallium-26.3.0-devel.so', 'gbm/dri_gbm.so',
                          'dri/aurora_dri.so', 'dri/asahi_dri.so', 'dri/zink_dri.so', 'dri/swrast_dri.so'):
                 with self.subTest(libdir=libdir, name=name):
@@ -152,9 +152,9 @@ class FinishedPayloadTests(unittest.TestCase):
             for bad in (b'', b'not ELF', good[:20], elf(elf_class, 183),
                         elf(3 - elf_class, machine), bad_endian, bad_version, bad_size, bad_type):
                 with self.subTest(libdir=libdir, header=bad):
-                    self.write(f'usr/{libdir}/libdisplay-info.so.3', bad)
-                    self.assertIn(f'usr/{libdir}/libdisplay-info.so.3: expected little-endian ELF', self.errors())
-            self.write(f'usr/{libdir}/libdisplay-info.so.3', good)
+                    self.write(f'usr/{libdir}/libdisplay-info.so.4', bad)
+                    self.assertIn(f'usr/{libdir}/libdisplay-info.so.4: expected little-endian ELF', self.errors())
+            self.write(f'usr/{libdir}/libdisplay-info.so.4', good)
 
     def test_icds_must_be_packaged_valid_and_select_exact_arch_driver(self):
         for arch, libdir in (('x86_64', 'lib'), ('i686', 'lib32')):
@@ -181,9 +181,9 @@ class FinishedPayloadTests(unittest.TestCase):
 
     def test_benign_guest_symlinks(self):
         (self.layer / 'usr/lib64').symlink_to('lib')
-        path = self.layer / 'usr/lib/libdisplay-info.so.3'
-        path.rename(path.with_name('libdisplay-info.so.3.0'))
-        path.symlink_to('/usr/lib/libdisplay-info.so.3.0')
+        path = self.layer / 'usr/lib/libdisplay-info.so.4'
+        path.rename(path.with_name('libdisplay-info.so.4.0'))
+        path.symlink_to('/usr/lib/libdisplay-info.so.4.0')
         self.assertEqual(self.errors(), '')
 
     def test_wrong_or_dangling_lib64_alias(self):
@@ -196,13 +196,13 @@ class FinishedPayloadTests(unittest.TestCase):
     def test_file_symlinks_never_validate_host_libraries(self):
         host = Path(self.tmp.name) / 'host.so'
         host.write_bytes(elf(2, 62))
-        path = self.layer / 'usr/lib/libdisplay-info.so.3'
+        path = self.layer / 'usr/lib/libdisplay-info.so.4'
         path.unlink()
         for target in (os.path.relpath(host, path.parent), str(host), '/' + str(host),
                        'missing.so', path.name):
             with self.subTest(target=target):
                 path.symlink_to(target)
-                self.assertIn('usr/lib/libdisplay-info.so.3:', self.errors())
+                self.assertIn('usr/lib/libdisplay-info.so.4:', self.errors())
                 path.unlink()
 
     def test_directory_symlink_escape_is_rejected(self):
@@ -220,7 +220,7 @@ class FinishedPayloadTests(unittest.TestCase):
         self.assertIn('graphics_provider.json: path escapes', self.errors())
 
     def test_non_regular_file_is_rejected_without_reading(self):
-        path = self.layer / 'usr/lib/libdisplay-info.so.3'
+        path = self.layer / 'usr/lib/libdisplay-info.so.4'
         path.unlink()
         os.mkfifo(path)
         self.assertIn('expected a regular packaged file', self.errors())
@@ -230,11 +230,11 @@ class FinishedPayloadTests(unittest.TestCase):
         shutil.copytree(self.layer, build, symlinks=True)
         self.assertEqual(validator.validate_payload(build), [])
         (self.layer / 'graphics_provider.json').unlink()
-        (self.layer / 'usr/lib32/libdisplay-info.so.3').unlink()
+        (self.layer / 'usr/lib32/libdisplay-info.so.4').unlink()
         result, out, err = self.cli('--package-root', self.package)
         self.assertEqual((result, out), (1, ''))
         self.assertIn('graphics_provider.json: missing', err)
-        self.assertIn('usr/lib32/libdisplay-info.so.3: missing', err)
+        self.assertIn('usr/lib32/libdisplay-info.so.4: missing', err)
 
     def test_package_layer_cannot_redirect_to_build_tree(self):
         build = self.package / 'srcdir/layer'
