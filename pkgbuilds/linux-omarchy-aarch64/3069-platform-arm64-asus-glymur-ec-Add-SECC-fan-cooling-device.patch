@@ -1,0 +1,384 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josh O'Rourke <28533+jpo@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 15:55:08 -0600
+Subject: [PATCH] platform: arm64: asus-glymur-ec: Add SECC fan cooling device
+ for UX3480QA
+
+On the ASUS Zenbook 14 UX3480QA (EC firmware 3.0.4, BIOS 303 and 304),
+the EC does not spin up the CPU fan autonomously under Linux load, and
+standard Qualcomm thermal commands (0x20, 0x24, 0x30) and legacy 0x5b
+full-speed override (0xc6:0x10 bit 6) leave the fan at 0 RPM. Without
+active cooling, sustained 8-core 2.96 GHz workloads hit the hardware
+thermal power-off cutoff in 62-85 s.
+
+Per the UX3480QA DSDT (WMIT.WMTK 0x00800002 -> SECC -> UMPC 0x76 cmd
+0x50), ASUS's direct EC command 0x50 controls fan 1 via register 0x1b
+(0..100% linear duty: 16%=1140 RPM, 32%=2280 RPM, 50%=3300-3360 RPM,
+70%=4260-4320 RPM, 100%=5520 RPM) and register 0x16 (0x01 manual
+override, 0x00 restore EC automatic control / 0 RPM).
+
+Add optional thermal cooling device support to asus-glymur-ec (gated on
+CONFIG_THERMAL, variant->has_secc_fan, and DT #cooling-cells = <2>, plus
+the optional binding property):
+
+- Register "asus-ec-fan" (states 0..100) bound to dev->of_node. State 0
+  writes SECC(0x16, 0x00) to restore EC auto control; states 1..100
+  write SECC(0x1b, duty) followed by SECC(0x16, 0x01).
+- Track whether hardware state is synchronized (fan_hw_synced) so equal
+  state requests are skipped only when the hardware state is known,
+  invalidating it on any failed/partial write, suspend, or EC reset.
+- Restore EC auto mode before entering sleep, on driver shutdown, and via
+  an ordered devm action on module unload (after the cooling device is
+  unregistered) so the fan never sticks on across sleep or teardown.
+- Defer state updates while suspended and reapply active fan duty on
+  resume, failed-suspend rollback, or EC reset recovery (SCI event 0x3d).
+
+Tested live on ASUS Zenbook 14 UX3480QA (BIOS UX3480QA.304, EC 3.0.4,
+7.3.6-43-omarchy) with the companion DTB active cooling curve:
+- 90 s 8-core 2.96 GHz openssl load ramped 0% -> 20% (1440 RPM) -> 32%
+  (2280 RPM) -> 45% (3060 RPM), holding CPU at 68-69 C and PM8550 at
+  60 C with zero throttling, then stepped cleanly back to 0% (0 RPM)
+  within 12 s of load stopping.
+- gpuss-0-thermal active trips verified via emul_temp (56 C -> 20% /
+  1440 RPM, 66 C -> 45% / 3060 RPM, clear -> 0% / 0 RPM).
+- Module unload while spinning at 32% (2280 RPM) cleanly restored 0 RPM
+  and re-probed cleanly at 0%.
+- Deep suspend/resume while spinning at 32% (2280 RPM) stopped the fan
+  and slow-blinked the side power LED during sleep, resumed cleanly with
+  zero kernel errors, and returned to 0 RPM at idle.
+
+Signed-off-by: Josh O'Rourke <28533+jpo@users.noreply.github.com>
+---
+ .../asus,zenbook-a16-ux3607oa-ec.yaml         |   3 +
+ drivers/platform/arm64/asus-glymur-ec.c       | 212 +++++++++++++++++-
+ 2 files changed, 210 insertions(+), 5 deletions(-)
+
+diff --git a/Documentation/devicetree/bindings/embedded-controller/asus,zenbook-a16-ux3607oa-ec.yaml b/Documentation/devicetree/bindings/embedded-controller/asus,zenbook-a16-ux3607oa-ec.yaml
+index d65629f..6caadd8 100644
+--- a/Documentation/devicetree/bindings/embedded-controller/asus,zenbook-a16-ux3607oa-ec.yaml
++++ b/Documentation/devicetree/bindings/embedded-controller/asus,zenbook-a16-ux3607oa-ec.yaml
+@@ -28,6 +28,9 @@ properties:
+   interrupts:
+     maxItems: 1
+ 
++  "#cooling-cells":
++    const: 2
++
+   "#thermal-sensor-cells":
+     const: 1
+ 
+diff --git a/drivers/platform/arm64/asus-glymur-ec.c b/drivers/platform/arm64/asus-glymur-ec.c
+index b6fff53..1838212 100644
+--- a/drivers/platform/arm64/asus-glymur-ec.c
++++ b/drivers/platform/arm64/asus-glymur-ec.c
+@@ -24,6 +24,7 @@
+ #include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/pm.h>
++#include <linux/thermal.h>
+ #include <linux/types.h>
+ #include <linux/unaligned.h>
+ #include <linux/units.h>
+@@ -36,7 +37,14 @@
+ #define ASUS_QCOM_EC_SUBCMD_FULL_VER	0x0f
+ #define ASUS_QCOM_EC_FULL_VER_LEN	7
+ 
+-/* These "read/write RAM" commands aren't actually part of the Qualcomm standard */
++/* These direct-command and RAM-access ops aren't part of the Qualcomm standard */
++#define ASUS_QCOM_EC_SECC_OFFS		0x50
++#define ASUS_QCOM_EC_SECC_FRAME_LEN	2
++ #define ASUS_QCOM_EC_SECC_FAN_MODE	0x16
++  #define ASUS_QCOM_EC_SECC_FAN_AUTO	0x00
++  #define ASUS_QCOM_EC_SECC_FAN_MANUAL	0x01
++ #define ASUS_QCOM_EC_SECC_FAN1_DUTY	0x1b
++ #define ASUS_QCOM_EC_SECC_MAX_DUTY	100
+ #define ASUS_QCOM_EC_RECM_OFFS		0x52
+ #define ASUS_QCOM_EC_RECM_FRAME_LEN	5
+ #define ASUS_QCOM_EC_WECM_OFFS		0x54
+@@ -79,6 +87,7 @@ enum asus_ec_event {
+ 	ASUS_EC_EVT_CHARGE_STATE = 0x1c,
+ 	ASUS_EC_EVT_AC_STATE = 0x1d,
+ 	ASUS_EC_EVT_CRIT_TRIP = 0x1e,
++	ASUS_EC_EVT_RESET = 0x3d,
+ 	ASUS_EC_EVT_THERMISTOR = 0x4f,
+ 	ASUS_EC_EVT_HOTKEY = 0xda,
+ 	ASUS_EC_EVT_FAN_STATUS = 0xdb,
+@@ -93,6 +102,7 @@ struct asus_ec_variant {
+ 	u16 sleep_ram_addr;
+ 	u8 num_fans;
+ 	bool has_c6_temps;
++	bool has_secc_fan;
+ };
+ 
+ struct asus_ec {
+@@ -102,6 +112,10 @@ struct asus_ec {
+ 	/* Serializes all EC access across both I2C devices */
+ 	struct mutex lock;
+ 	struct device *hwmon_dev;
++	struct thermal_cooling_device *cdev;
++	unsigned long fan_state;
++	bool fan_hw_synced;
++	bool suspended;
+ };
+ 
+ static int asus_qcom_ec_write(struct asus_ec *ec, u8 offset,
+@@ -180,6 +194,55 @@ static int asus_qcom_ec_write_ram_byte(struct asus_ec *ec, u16 addr, u8 val)
+ 				  ASUS_QCOM_EC_WECM_FRAME_LEN);
+ }
+ 
++static int asus_qcom_ec_secc_write(struct asus_ec *ec, u8 reg, u8 val)
++{
++	u8 frame[ASUS_QCOM_EC_SECC_FRAME_LEN] = { reg, val };
++
++	lockdep_assert_held(&ec->lock);
++
++	return asus_qcom_ec_write(ec, ASUS_QCOM_EC_SECC_OFFS, frame,
++				  sizeof(frame));
++}
++
++static int asus_ec_secc_set_fan_locked(struct asus_ec *ec, u8 duty)
++{
++	int ret;
++
++	lockdep_assert_held(&ec->lock);
++
++	if (duty == 0)
++		return asus_qcom_ec_secc_write(ec, ASUS_QCOM_EC_SECC_FAN_MODE,
++					       ASUS_QCOM_EC_SECC_FAN_AUTO);
++
++	ret = asus_qcom_ec_secc_write(ec, ASUS_QCOM_EC_SECC_FAN1_DUTY, duty);
++	if (ret < 0)
++		return ret;
++
++	return asus_qcom_ec_secc_write(ec, ASUS_QCOM_EC_SECC_FAN_MODE,
++				       ASUS_QCOM_EC_SECC_FAN_MANUAL);
++}
++
++static void asus_ec_reapply_fan_locked(struct asus_ec *ec)
++{
++	int ret;
++
++	lockdep_assert_held(&ec->lock);
++
++	if (!ec->cdev || ec->fan_state == 0)
++		return;
++
++	ret = asus_ec_secc_set_fan_locked(ec, ec->fan_state);
++	if (ret < 0) {
++		dev_warn(&ec->client->dev,
++			 "Failed to restore fan duty %lu%%: %d\n",
++			 ec->fan_state, ret);
++		ec->fan_hw_synced = false;
++		return;
++	}
++
++	ec->fan_hw_synced = true;
++}
++
+ static int asus_ec_readb(struct asus_ec *ec, u8 page, u8 reg, u8 *out)
+ {
+ 	u8 sel[2] = { page, reg };
+@@ -381,6 +444,15 @@ static irqreturn_t asus_ec_irq(int irq, void *data)
+ 	case ASUS_EC_EVT_RSOC_SYNC:
+ 		break;
+ 
++	case ASUS_EC_EVT_RESET:
++		dev_dbg_ratelimited(dev, "EC recovered from reset\n");
++		scoped_guard(mutex, &ec->lock) {
++			ec->fan_hw_synced = false;
++			if (!ec->suspended)
++				asus_ec_reapply_fan_locked(ec);
++		}
++		break;
++
+ 	default:
+ 		dev_info_ratelimited(dev, "unknown EC event: %#x\n", code);
+ 		break;
+@@ -484,6 +556,76 @@ static const struct hwmon_chip_info asus_ec_hwmon_chip_info = {
+ 	.info	= asus_ec_hwmon_info,
+ };
+ 
++static int asus_ec_fan_get_max_state(struct thermal_cooling_device *cdev,
++				     unsigned long *state)
++{
++	*state = ASUS_QCOM_EC_SECC_MAX_DUTY;
++
++	return 0;
++}
++
++static int asus_ec_fan_get_cur_state(struct thermal_cooling_device *cdev,
++				     unsigned long *state)
++{
++	struct asus_ec *ec = cdev->devdata;
++
++	guard(mutex)(&ec->lock);
++	*state = ec->fan_state;
++
++	return 0;
++}
++
++static int asus_ec_fan_set_cur_state(struct thermal_cooling_device *cdev,
++				     unsigned long state)
++{
++	struct asus_ec *ec = cdev->devdata;
++	int ret;
++
++	if (state > ASUS_QCOM_EC_SECC_MAX_DUTY)
++		return -EINVAL;
++
++	guard(mutex)(&ec->lock);
++
++	if (ec->suspended) {
++		ec->fan_state = state;
++		ec->fan_hw_synced = false;
++		return 0;
++	}
++
++	if (ec->fan_hw_synced && state == ec->fan_state)
++		return 0;
++
++	ret = asus_ec_secc_set_fan_locked(ec, state);
++	if (ret < 0) {
++		ec->fan_hw_synced = false;
++		return ret;
++	}
++
++	ec->fan_state = state;
++	ec->fan_hw_synced = true;
++
++	return 0;
++}
++
++static const struct thermal_cooling_device_ops asus_ec_cooling_ops = {
++	.get_max_state	= asus_ec_fan_get_max_state,
++	.get_cur_state	= asus_ec_fan_get_cur_state,
++	.set_cur_state	= asus_ec_fan_set_cur_state,
++};
++
++static void asus_ec_fan_auto_action(void *data)
++{
++	struct asus_ec *ec = data;
++
++	guard(mutex)(&ec->lock);
++
++	if (!ec->suspended) {
++		asus_ec_secc_set_fan_locked(ec, 0);
++		ec->fan_state = 0;
++		ec->fan_hw_synced = false;
++	}
++}
++
+ static void asus_ec_drain_events(struct asus_ec *ec)
+ {
+ 	int code, i;
+@@ -555,6 +697,23 @@ static int asus_glymur_ec_probe(struct i2c_client *client)
+ 				     "Failed to register hwmon\n");
+ 	}
+ 
++	if (IS_REACHABLE(CONFIG_THERMAL) && ec->variant->has_secc_fan &&
++	    of_property_present(dev->of_node, "#cooling-cells")) {
++		ret = devm_add_action_or_reset(dev, asus_ec_fan_auto_action, ec);
++		if (ret)
++			return ret;
++
++		ec->cdev = devm_thermal_of_child_cooling_device_register(dev,
++									 dev->of_node,
++									 "asus-ec-fan",
++									 ec,
++									 &asus_ec_cooling_ops);
++		if (IS_ERR(ec->cdev)) {
++			return dev_err_probe(dev, PTR_ERR(ec->cdev),
++					     "Failed to register fan cooling device\n");
++		}
++	}
++
+ 	return 0;
+ }
+ 
+@@ -566,22 +725,63 @@ static int asus_glymur_ec_set_sleep_state(struct asus_ec *ec, bool enter)
+ 
+ 	guard(mutex)(&ec->lock);
+ 
++	if (enter) {
++		ec->suspended = true;
++		if (ec->cdev) {
++			ec->fan_hw_synced = false;
++			ret = asus_ec_secc_set_fan_locked(ec, 0);
++			if (ret < 0)
++				dev_warn(&ec->client->dev,
++					 "Failed to restore auto fan for sleep: %d\n",
++					 ret);
++		}
++	}
++
+ 	if (ec->variant->sleep_ram_addr) {
+ 		ret = asus_qcom_ec_write_ram_byte(ec, ec->variant->sleep_ram_addr,
+ 						  ram_val);
+-		if (ret < 0)
++		if (ret < 0) {
++			ec->suspended = false;
++			asus_ec_reapply_fan_locked(ec);
+ 			return ret;
++		}
+ 	}
+ 
+ 	ret = i2c_smbus_write_byte_data(ec->client,
+ 					ASUS_QCOM_EC_MODERN_STANDBY_CMD, ms_val);
+-	if (ret < 0 && enter && ec->variant->sleep_ram_addr)
+-		asus_qcom_ec_write_ram_byte(ec, ec->variant->sleep_ram_addr,
+-					    ASUS_QCOM_EC_SLEEP_EXIT);
++	if (enter) {
++		if (ret < 0) {
++			if (ec->variant->sleep_ram_addr)
++				asus_qcom_ec_write_ram_byte(ec,
++							    ec->variant->sleep_ram_addr,
++							    ASUS_QCOM_EC_SLEEP_EXIT);
++			ec->suspended = false;
++			asus_ec_reapply_fan_locked(ec);
++		}
++	} else {
++		ec->suspended = false;
++		asus_ec_reapply_fan_locked(ec);
++	}
+ 
+ 	return ret;
+ }
+ 
++static void asus_glymur_ec_shutdown(struct i2c_client *client)
++{
++	struct asus_ec *ec = i2c_get_clientdata(client);
++
++	if (!ec || !ec->cdev)
++		return;
++
++	guard(mutex)(&ec->lock);
++
++	if (!ec->suspended) {
++		asus_ec_secc_set_fan_locked(ec, 0);
++		ec->fan_state = 0;
++		ec->fan_hw_synced = false;
++	}
++}
++
+ static int asus_glymur_ec_suspend(struct device *dev)
+ {
+ 	struct asus_ec *ec = dev_get_drvdata(dev);
+@@ -629,6 +829,7 @@ static const struct asus_ec_variant asus_ux3480qa_ec_data = {
+ 	.sleep_ram_addr = ASUS_QCOM_EC_RAM_SLEEP_STATE,
+ 	.num_fans = 1,
+ 	.has_c6_temps = false,
++	.has_secc_fan = true,
+ };
+ 
+ static const struct of_device_id asus_glymur_ec_of_match[] = {
+@@ -653,6 +854,7 @@ static struct i2c_driver asus_glymur_ec_driver = {
+ 		.pm		= pm_sleep_ptr(&asus_glymur_ec_pm_ops),
+ 	},
+ 	.probe		= asus_glymur_ec_probe,
++	.shutdown	= asus_glymur_ec_shutdown,
+ 	.id_table	= asus_glymur_ec_id,
+ };
+ module_i2c_driver(asus_glymur_ec_driver);
+-- 
+2.56.1
+

@@ -721,3 +721,17 @@ pub "$R1" && [[ "$(entries)" == *"pinloose-1.0-1/ "* ]] \
 
 # db must verify: each package's signature checks
 ( cd "$REMOTE/edge/x86_64" && for f in *.pkg.tar.zst; do GNUPGHOME="$T/g" gpg --batch --quiet --verify "$f.sig" "$f" 2>/dev/null || { echo "FAIL: signature $f"; exit 1; }; done ) && pass "all signatures verify"
+
+# --simulate-world runs bin/simulate-world before uploading and refuses on failure.
+SIMROOT="$T/sim-pub-root"; mkdir -p "$SIMROOT/bin"
+cp -r "$ROOT/helpers" "$SIMROOT/"
+cp "$ROOT/bin/publish-artifact" "$SIMROOT/bin/"
+printf '#!/bin/bash\nprintf "%%s\n" "$*" > "%s/sim-args"\nexit 1\n' "$T" > "$SIMROOT/bin/simulate-world"
+chmod +x "$SIMROOT/bin/simulate-world"
+S1=$(mkpkg simfail 1 x86_64)
+before=$(entries)
+! "$SIMROOT/bin/publish-artifact" --remote "$REMOTE" --simulate-world --mirror edge --arch x86_64 "$S1" >"$T/out" 2>&1 \
+  && grep -q 'Refusing upload: world simulation failed' "$T/out" \
+  && grep -q -- '--allow-pending-rebuilds' "$T/sim-args" \
+  && [[ "$(entries)" == "$before" ]] && ! ls "$REMOTE/edge/x86_64/" | grep -q '^simfail-' \
+  && pass "--simulate-world failure refuses upload and leaves channel untouched" || fail "--simulate-world refusal"

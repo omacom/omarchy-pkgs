@@ -529,3 +529,20 @@ else
     && grep -q 'Holding sigma' "$T/out" \
     && pass "--fast-ring promotes the rest and fails on a pin hold" || fail "fast-ring pin hold"
 fi
+
+# --simulate-world runs bin/simulate-world before uploading (and in --dry-run), probes $FROM before $TO, and never passes --allow-pending-rebuilds.
+recipe upsilon '{"source": "local"}'
+pub edge $(mkpkg upsilon 1)
+SIMPROOT="$T/sim-prom-root"; cp -r "$T/root" "$SIMPROOT"
+printf '#!/bin/bash\nprintf "%%s\n" "$*" > "%s/sim-prom-args"\nexit 1\n' "$T" > "$SIMPROOT/bin/simulate-world"
+chmod +x "$SIMPROOT/bin/simulate-world"
+before_rc=$(entries rc)
+! "$SIMPROOT/bin/promote-channel" --remote "$REMOTE" --simulate-world --dry-run --from edge --to rc --arch x86_64 upsilon >"$T/out" 2>&1 \
+  && grep -q 'Refusing promotion: world simulation failed' "$T/out" \
+  && ! grep -q -- '--allow-pending-rebuilds' "$T/sim-prom-args" \
+  && grep -q -- '--pkg-base-url https://pkgs.omarchy.org/edge/x86_64 --pkg-base-url https://pkgs.omarchy.org/rc/x86_64' "$T/sim-prom-args" \
+  && [[ "$(entries rc)" == "$before_rc" ]] \
+  && ! "$SIMPROOT/bin/promote-channel" --remote "$REMOTE" --simulate-world --from edge --to rc --arch x86_64 upsilon >"$T/out" 2>&1 \
+  && grep -q 'Refusing promotion: world simulation failed' "$T/out" \
+  && [[ "$(entries rc)" == "$before_rc" ]] \
+  && pass "--simulate-world failure refuses dry-run and live promotion, probing source before dest" || fail "promote --simulate-world refusal"

@@ -2,7 +2,7 @@
 # Carry one channel's packages forward into the next, for one architecture.
 #
 #   promote-channel --from <edge|rc> --to <rc|stable> --arch <arch> \
-#     [--dry-run] [--init] [--record FILE] [--batch-bytes N] [--expect FILE] [pkgbase...]
+#     [--dry-run] [--init] [--simulate-world] [--record FILE] [--batch-bytes N] [--expect FILE] [pkgbase...]
 #   promote-channel --fast-ring --from edge --to <rc|stable> --arch <arch> ...
 #
 # What it does, in order:
@@ -59,6 +59,7 @@ source "$BUILD_ROOT/helpers/package-metadata.sh"
 REMOTE=${REMOTE:-pkgs.omarchy.org:omarchy-pkgs}
 PREFIX=${OMARCHY_PUBLISH_PREFIX:-}
 DRY_RUN=false
+SIMULATE_WORLD=false
 INIT=false
 FAST_RING=false
 RECORD=/dev/null
@@ -71,6 +72,7 @@ while [[ $# -gt 0 ]]; do
   --arch) ARCH=$2; require_valid_arch "$ARCH"; shift 2 ;;
   --remote) REMOTE=$2; shift 2 ;;
   --dry-run) DRY_RUN=true; shift ;;
+  --simulate-world) SIMULATE_WORLD=true; shift ;;
   --init) INIT=true; shift ;;
   --fast-ring) FAST_RING=true; shift ;;
   --record) RECORD=$2; shift 2 ;;
@@ -326,7 +328,62 @@ reject_stable_prereleases() {
 }
 
 reject_stable_prereleases || exit 1
+stage_and_simulate() {
+  local -a pkgnames=("$@") splice_args=() prune_args=() sim_args=()
+  local dbg sim_prefix
+  mkdir -p "$WORK/out"
+  if ! rclone copyto "$SRC/omarchy.files.tar.zst" "$WORK/src.files.tar.zst" --s3-no-head; then
+    print_error "Failed to pull omarchy.files.tar.zst from $SRC"
+    return 1
+  fi
+  if [[ $DEST_EXISTS == true ]]; then
+    if ! rclone copyto "$DEST/omarchy.files.tar.zst" "$WORK/dest.files.tar.zst" --s3-no-head; then
+      print_error "Failed to pull omarchy.files.tar.zst from $DEST"
+      return 1
+    fi
+    splice_args+=(--dst-db "$WORK/dest.db.tar.zst" --dst-files "$WORK/dest.files.tar.zst")
+  fi
+  for dbg in "${STALE_DEBUG[@]}"; do
+    prune_args+=(--prune "$dbg")
+  done
+  python3 "$BUILD_ROOT/helpers/splice-repo-db.py" \
+    --src-db "$WORK/src.db.tar.zst" --src-files "$WORK/src.files.tar.zst" \
+    "${splice_args[@]}" "${prune_args[@]}" \
+    --out-db "$WORK/out/omarchy.db.tar.zst" --out-files "$WORK/out/omarchy.files.tar.zst" \
+    --manifest "$WORK/manifest.tsv" "${pkgnames[@]}" || return 1
+  if [[ $SIMULATE_WORLD == true ]]; then
+    # Probe $FROM before $TO: newly promoted packages are not uploaded to $TO
+    # yet, so probing $TO first would trigger CDN 404 negative caching.
+    sim_prefix=${PREFIX#/}; sim_prefix=${sim_prefix%/}
+    sim_args=(--channel "$TO" --arch "$ARCH" --after-omarchy "$WORK/out")
+    if [[ -n "$sim_prefix" ]]; then
+      sim_args+=(
+        --pkg-base-url "https://pkgs.omarchy.org/$sim_prefix/$FROM/$ARCH"
+        --pkg-base-url "https://pkgs.omarchy.org/$sim_prefix/$TO/$ARCH"
+      )
+    fi
+    sim_args+=(
+      --pkg-base-url "https://pkgs.omarchy.org/$FROM/$ARCH"
+      --pkg-base-url "https://pkgs.omarchy.org/$TO/$ARCH"
+    )
+    if [[ $DEST_EXISTS == true ]]; then
+      mkdir -p "$WORK/before"
+      ln -sf "$WORK/dest.db.tar.zst" "$WORK/before/omarchy.db.tar.zst"
+      ln -sf "$WORK/dest.files.tar.zst" "$WORK/before/omarchy.files.tar.zst"
+      sim_args+=(--before-omarchy "$WORK/before")
+    fi
+    "$BUILD_ROOT/bin/simulate-world" "${sim_args[@]}" || {
+      print_error "Refusing promotion: world simulation failed for $TO/$ARCH"
+      return 1
+    }
+  fi
+}
 if [[ $DRY_RUN == true ]]; then
+  if [[ $SIMULATE_WORLD == true ]] && (( promoted || ${#STALE_DEBUG[@]} )); then
+    dry_names=()
+    while IFS=$'\t' read -r _b _f _n _v; do dry_names+=("$_n"); done < "$WORK/promote.tsv"
+    stage_and_simulate "${dry_names[@]}" || exit 1
+  fi
   print_success "Dry run: nothing published"
   exit 0
 fi
@@ -376,32 +433,11 @@ verify_dest_obj() { # verify_dest_obj <obj> <kind> <want_hash> <src_size> <src_m
 }
 
 promote_body() {
-  local -a pkgnames=("$@") splice_args=() prune_args=()
+  local -a pkgnames=("$@")
   local src_lsf="" dst_lsf="" verify_lsf="" dst_rc=0
-  local obj want_size want_hash kind got_size got_md5 dbg
+  local obj want_size want_hash kind got_size got_md5
 
-  mkdir -p "$WORK/out"
-  if ! rclone copyto "$SRC/omarchy.files.tar.zst" "$WORK/src.files.tar.zst" --s3-no-head; then
-    print_error "Failed to pull omarchy.files.tar.zst from $SRC"
-    return 1
-  fi
-  if [[ $DEST_EXISTS == true ]]; then
-    if ! rclone copyto "$DEST/omarchy.files.tar.zst" "$WORK/dest.files.tar.zst" --s3-no-head; then
-      print_error "Failed to pull omarchy.files.tar.zst from $DEST"
-      return 1
-    fi
-    splice_args+=(--dst-db "$WORK/dest.db.tar.zst" --dst-files "$WORK/dest.files.tar.zst")
-  fi
-
-  for dbg in "${STALE_DEBUG[@]}"; do
-    prune_args+=(--prune "$dbg")
-  done
-
-  python3 "$BUILD_ROOT/helpers/splice-repo-db.py" \
-    --src-db "$WORK/src.db.tar.zst" --src-files "$WORK/src.files.tar.zst" \
-    "${splice_args[@]}" "${prune_args[@]}" \
-    --out-db "$WORK/out/omarchy.db.tar.zst" --out-files "$WORK/out/omarchy.files.tar.zst" \
-    --manifest "$WORK/manifest.tsv" "${pkgnames[@]}" || return 1
+  stage_and_simulate "${pkgnames[@]}" || return 1
 
   if [[ -s "$WORK/manifest.tsv" ]]; then
     cut -f1 "$WORK/manifest.tsv" > "$WORK/expected.list"
