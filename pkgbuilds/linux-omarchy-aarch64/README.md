@@ -1012,3 +1012,12 @@ and sound came back each time. Sound also came back on a Samsung Galaxy Book4
 Edge 16 (X1E-84-100, WSA883x) and an ASUS Vivobook 14 X1407QA (X1-26-100,
 WSA8845).
 Not sent upstream yet.
+
+### ChromeOS EC USB transport and zero-GPIO EC probe fix (`3138`–`3139`)
+
+Snapdragon Googlebooks (including Dell XPS 13 DX13267 / `google,mica`, USB `18d1:5406`, and HP Googlebook, USB `18d1:5405`) attach their ChromeOS fingerprint MCU (FPMCU) over a vendor USB interface implementing Zephyr's `ec_host_cmd` USB backend (vendor `0x18d1`, class `0xff`, subclass `0x5a`, protocol `0x00`).
+
+- `3138` adds the in-tree `cros_ec_usb` transport driver (`drivers/platform/chrome/cros_ec_usb.c`, enabled as `CONFIG_CROS_EC_USB=m` in `config.aarch64`), originating from `ericman2001`'s ChromeOS EC USB transport patch with hardening for short bulk OUT checks (`actual != len`), `actual = 0` initialization before `usb_bulk_msg()`, `CROS_EC_USB_BUF_SIZE` capping on the initial bulk IN read, serialized `probe_done`/`has_pending_event` handoff via `spin_lock_irqsave`, IRQ-free USB PM (`cros_ec_suspend_prepare()` / `cros_ec_resume_complete()` + `ec_dev->suspended` without calling `disable_irq(0)` / `enable_irq(0)`), `usb_poison_urb()` / `usb_unpoison_urb()` around suspend/resume and teardown to prevent in-flight `event_work` from resubmitting the interrupt URB, and disconnect-quiet interrupt URB resubmit error logging. It only binds to Google `0x18d1` `0xff/0x5a/0x00` interfaces and registers `/dev/cros_fp` through `cros_ec_dev`.
+- `3139` updates `drivers/gpio/gpio-cros-ec.c` to return `-ENODEV` quietly when an EC advertises the GPIO feature with zero GPIOs (as FPMCUs do), avoiding a noisy `-EINVAL` probe error.
+
+Provenance & qualification: The original `cros_ec_usb` transport was tested out-of-tree on `xps13-dragon` (`google,mica`) with `fprintd` + `libfprint`'s `crfpmoc` driver (enrollment, verification, and 31 retained `s2idle` cycles up to 3h 26m with 0 USB/PHY/disconnect failures and 1 transient non-fatal `EC_CMD_CONSOLE_READ` `0x98` `-110` timeout on resume; unplugged overnight standby not yet tested). This in-tree `7.3.8-37` package revision with the hardening and USB PM fixups has not yet been built or booted; native `aarch64` build and stock-package qualification happen in upstream CI and post-publish testing.
