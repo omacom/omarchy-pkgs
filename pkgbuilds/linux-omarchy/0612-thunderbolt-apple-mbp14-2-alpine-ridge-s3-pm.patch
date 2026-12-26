@@ -50,7 +50,7 @@ diff --git a/drivers/thunderbolt/apple_ar_pm.c b/drivers/thunderbolt/apple_ar_pm
 new file mode 100644
 --- /dev/null
 +++ b/drivers/thunderbolt/apple_ar_pm.c
-@@ -0,0 +1,529 @@
+@@ -0,0 +1,604 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * MacBookPro14,2 loses Alpine Ridge bridge configuration during NHI sleep.
@@ -67,6 +67,7 @@ new file mode 100644
 +#include <linux/pci.h>
 +#include <linux/pm.h>
 +#include <linux/pm_domain.h>
++#include <linux/slab.h>
 +#include <linux/suspend.h>
 +
 +#include "tb.h"
@@ -92,6 +93,7 @@ new file mode 100644
 +struct ar_port {
 +	u32 tb, usb, rst;
 +	bool cut, s3;
++	struct pci_saved_state *saved;
 +};
 +
 +static struct ar_port ports[MAX_BRIDGES];
@@ -241,10 +243,25 @@ new file mode 100644
 +}
 +
 +static int recover_bridge(struct pci_dev *pdev, struct ar_port *port);
++static int restore_bridge_tree(struct pci_dev *pdev, struct ar_port *port);
++
++static bool bridge_bus_valid(struct pci_dev *pdev)
++{
++	u32 buses = 0;
++
++	if (!pdev->subordinate || !pdev->bus)
++		return true;
++	if (pci_read_config_dword(pdev, PCI_PRIMARY_BUS, &buses))
++		return false;
++	return (buses & 0xff) == pdev->bus->number &&
++	       ((buses >> 8) & 0xff) == pdev->subordinate->number &&
++	       ((buses >> 16) & 0xff) == pdev->subordinate->busn_res.end;
++}
 +
 +static int ar_suspend_late(struct device *dev)
 +{
 +	struct pci_dev *pdev = to_pci_dev(dev);
++	struct pci_saved_state *state;
 +	int ret, i, saved = 0;
 +
 +	ret = bus_pm->suspend_late ? bus_pm->suspend_late(dev) : 0;
@@ -259,13 +276,27 @@ new file mode 100644
 +		return 0;
 +	if (ports[i].cut) {
 +		ret = recover_bridge(pdev, &ports[i]);
++		if (!ret)
++			ret = restore_bridge_tree(pdev, &ports[i]);
 +		if (ret) {
 +			pci_err(pdev, "Alpine Ridge still unrecovered (%d); aborting S3\n", ret);
 +			return ret;
 +		}
 +	}
 +
++	if (!bridge_bus_valid(pdev)) {
++		pci_err(pdev, "Alpine Ridge bridge bus numbers invalid; aborting S3\n");
++		return -EIO;
++	}
++
 +	save_cb(pdev, &saved);
++	if (pdev->state_saved) {
++		state = pci_store_saved_state(pdev);
++		if (state) {
++			kfree(ports[i].saved);
++			ports[i].saved = state;
++		}
++	}
 +	if (pdev->subordinate)
 +		pci_walk_bus(pdev->subordinate, save_cb, &saved);
 +
@@ -292,10 +323,9 @@ new file mode 100644
 +	return rp_wait_link(pdev, true, 1000);
 +}
 +
-+static int power_up(struct pci_dev *pdev, struct ar_port *port)
++static int power_up_rails(struct pci_dev *rp, struct ar_port *port)
 +{
-+	struct pci_dev *rp = pci_upstream_bridge(pdev);
-+	int ret = -EIO;
++	int ret = -EAGAIN;
 +
 +	mutex_lock(&acpi_seq_lock);
 +	if (ACPI_SUCCESS(acpi_evaluate_object(ACPI_HANDLE(&rp->dev), "UGIO", NULL, NULL)) &&
@@ -306,10 +336,17 @@ new file mode 100644
 +	if (ret)
 +		return ret;
 +	msleep(50);
-+	if (read_acpi_pin(port->rst) != 1)
-+		return -EIO;
-+	ret = enable_link(pdev);
-+	return ret;
++	return read_acpi_pin(port->rst) == 1 ? 0 : -EAGAIN;
++}
++
++static int power_up(struct pci_dev *pdev, struct ar_port *port)
++{
++	struct pci_dev *rp = pci_upstream_bridge(pdev);
++	int ret = power_up_rails(rp, port);
++
++	if (ret)
++		return ret;
++	return enable_link(pdev);
 +}
 +
 +static int check_rail(u32 pin)
@@ -369,8 +406,11 @@ new file mode 100644
 +
 +	/* PM core skips resume_noirq for the device that failed suspend. */
 +	pci_warn(pdev, "Alpine Ridge teardown failed; aborting S3\n");
-+	if (ports[i].cut && recover_bridge(pdev, &ports[i]))
-+		pci_err(pdev, "Failed to undo Alpine Ridge teardown\n");
++	if (ports[i].cut) {
++		if (recover_bridge(pdev, &ports[i]) ||
++		    restore_bridge_tree(pdev, &ports[i]))
++			pci_err(pdev, "Failed to undo Alpine Ridge teardown\n");
++	}
 +	if (bus_pm->resume_noirq && bus_pm->resume_noirq(dev))
 +		pci_warn(pdev, "PCI resume failed during rollback\n");
 +	return ret;
@@ -410,6 +450,14 @@ new file mode 100644
 +		port->cut = false;
 +		return 0;
 +	}
++	if (ret == -EAGAIN) {
++		msleep(50);
++		ret = power_up(pdev, port);
++		if (!ret && dev_answers_raw(pdev, 500)) {
++			port->cut = false;
++			return 0;
++		}
++	}
 +	if (!ret || ret == -ETIMEDOUT) {
 +		ret = cut_power(pdev, port);
 +		if (!ret)
@@ -417,7 +465,7 @@ new file mode 100644
 +		ret = power_up(pdev, port);
 +	}
 +	if (ret && ret != -ETIMEDOUT)
-+		return ret;
++		return ret == -EAGAIN ? -EIO : ret;
 +	if (ret || !dev_answers_raw(pdev, 500)) {
 +		ret = retry_gen1(pdev);
 +		if (ret)
@@ -449,6 +497,21 @@ new file mode 100644
 +	return 0;
 +}
 +
++static int restore_bridge_tree(struct pci_dev *pdev, struct ar_port *port)
++{
++	if (!pdev->state_saved && port->saved)
++		pci_load_saved_state(pdev, port->saved);
++	if (pdev->state_saved)
++		pci_restore_state(pdev);
++	if (!bridge_bus_valid(pdev)) {
++		port->cut = true;
++		return -EIO;
++	}
++	if (pdev->subordinate)
++		pci_walk_bus(pdev->subordinate, restore_cb, pdev);
++	return 0;
++}
++
 +static int ar_resume_noirq(struct device *dev)
 +{
 +	struct pci_dev *pdev = to_pci_dev(dev);
@@ -466,10 +529,11 @@ new file mode 100644
 +	ret = bus_pm->resume_noirq ? bus_pm->resume_noirq(dev) : 0;
 +	if (ret || recovery)
 +		return ret ?: recovery;
-+	if (pdev->state_saved)
-+		pci_restore_state(pdev);
-+	if (pdev->subordinate)
-+		pci_walk_bus(pdev->subordinate, restore_cb, pdev);
++	ret = restore_bridge_tree(pdev, &ports[i]);
++	if (ret) {
++		pci_err(pdev, "Alpine Ridge bridge state invalid after resume\n");
++		return ret;
++	}
 +	pci_info(pdev, "tb_ar_mbp14: resumed Alpine Ridge tree in %lld ms\n",
 +		 ktime_ms_delta(ktime_get(), t0));
 +	return 0;
@@ -516,7 +580,6 @@ new file mode 100644
 +		restore_upsb_domain(pdev);
 +		pci_dev_put(upsb[i]);
 +		upsb[i] = NULL;
-+		ports[i].cut = false;
 +		goto out;
 +	}
 +	pci_info(pdev, "tb_ar_mbp14: attached to Alpine Ridge UPSB\n");
@@ -533,11 +596,23 @@ new file mode 100644
 +		if (!upsb[i])
 +			continue;
 +		if (device_is_registered(&upsb[i]->dev) &&
-+		    upsb[i]->dev.pm_domain == &ar_pd)
++		    upsb[i]->dev.pm_domain == &ar_pd) {
++			if (ports[i].cut) {
++				int ret = recover_bridge(upsb[i], &ports[i]);
++
++				if (!ret)
++					ret = restore_bridge_tree(upsb[i], &ports[i]);
++				if (ret)
++					pci_err(upsb[i],
++						"tb_ar_mbp14: bridge still offline during detach (%d)\n",
++						ret);
++			}
 +			restore_upsb_domain(upsb[i]);
++		}
++		kfree(ports[i].saved);
++		ports[i].saved = NULL;
 +		pci_dev_put(upsb[i]);
 +		upsb[i] = NULL;
-+		ports[i].cut = false;
 +	}
 +	pci_unlock_rescan_remove();
 +}
