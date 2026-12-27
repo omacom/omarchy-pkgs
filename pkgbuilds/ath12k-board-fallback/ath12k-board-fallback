@@ -10,8 +10,12 @@
 # board.bin under /usr/lib/firmware/updates. It removes that copy again once linux-firmware
 # lists the card or a package installs its own board.bin for the chip.
 #
+# The firmware-fixes file lists firmware a linux-firmware release broke. While the installed
+# linux-firmware has the broken version, a machine with the chip gets the last working one, which
+# this package ships, in the same place.
+#
 # Usage: ath12k-board-fallback [--check | --remove]
-#   (none)    install or remove the copy for each Wi-Fi chip in this machine
+#   (none)    install or remove the copies for each Wi-Fi chip in this machine
 #   --check   say what it would do and change nothing
 #   --remove  remove every copy this tool installed
 
@@ -27,6 +31,7 @@ import tempfile
 SYSFS = os.environ.get("ATH12K_BOARD_SYSFS", "/sys/bus/pci/devices")
 FIRMWARE = os.environ.get("ATH12K_BOARD_FIRMWARE", "/usr/lib/firmware")
 CARDS = os.environ.get("ATH12K_BOARD_CARDS", "/usr/share/ath12k-board-fallback/cards")
+FIXES = os.environ.get("ATH12K_BOARD_FIXES", "/usr/share/ath12k-board-fallback/firmware-fixes")
 STATE = os.environ.get("ATH12K_BOARD_STATE", "/var/lib/ath12k-board-fallback/installed")
 
 # The firmware folder the driver loads each chip's board data from. ath11k's WCN6855 has two
@@ -65,6 +70,21 @@ def read_cards(path):
     return records, cards
 
 
+def read_fixes(path):
+    """{(chip, file): {sha256 of a broken version: the replacement}}, files relative to FIRMWARE."""
+    fixes = {}
+    with open(path) as f:
+        for n, line in enumerate(f, 1):
+            words = line.split("#", 1)[0].split()
+            if not words:
+                continue
+            if words[0] != "fix" or len(words) != 5 or words[1] not in CHIPS or not re.fullmatch(r"[0-9a-f]{64}", words[3]):
+                sys.exit(f"ath12k-board-fallback: {path}:{n}: cannot read {line.strip()!r}")
+            _, chip, rel, broken, replacement = words
+            fixes.setdefault((chip, rel), {})[broken] = os.path.join(FIRMWARE, replacement)
+    return fixes
+
+
 def machine_cards():
     """(chip, subsystem) for each Qualcomm Wi-Fi card on the PCI bus."""
     found = []
@@ -86,10 +106,10 @@ def machine_cards():
     return found
 
 
-def read_firmware(rel):
+def read_firmware(rel, folders=("updates", "")):
     """The file the kernel would load for rel: plain before compressed, updates first."""
     for suffix in ("", ".zst", ".xz"):
-        for base in (os.path.join(FIRMWARE, "updates"), FIRMWARE):
+        for base in (os.path.join(FIRMWARE, folder) for folder in folders):
             path = os.path.join(base, rel + suffix)
             if not os.path.isfile(path):
                 continue
@@ -193,6 +213,7 @@ def remove_copy(rel, state, check, why):
 
 
 def install_copy(rel, data, state, check, why):
+    """Returns whether it installed the copy, or would with --check."""
     path = os.path.join(FIRMWARE, "updates", rel)
     digest = sha256(data)
     if os.path.isfile(path):
@@ -202,9 +223,9 @@ def install_copy(rel, data, state, check, why):
             state.pop(rel, None)
             if current != digest:
                 log(f"leaving {path} in place: this tool did not install it")
-            return
+            return False
         if current == digest:
-            return
+            return False
     log(f"installing {path}: {why}")
     if not check:
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -213,6 +234,31 @@ def install_copy(rel, data, state, check, why):
         os.chmod(f.name, 0o644)
         os.replace(f.name, path)
     state[rel] = digest
+    return True
+
+
+def fix_firmware(fixes, here, state, check):
+    """Stand in for the firmware files the installed linux-firmware has a broken version of."""
+    chips = {chip for chip, _ in here}
+    for (chip, rel), replacements in sorted(fixes.items()):
+        if chip not in chips:
+            remove_copy(rel, state, check, "no card with this chip is in this machine")
+            continue
+        packaged = read_firmware(rel, folders=("",))
+        source = replacements.get(sha256(packaged)) if packaged is not None else None
+        if source is not None:
+            with open(source, "rb") as f:
+                data = f.read()
+            if install_copy(rel, data, state, check, f"the installed linux-firmware's version does not start the {chip} card") and not check:
+                log("shut this machine down and start it again to get its Wi-Fi back: a restart may not be enough")
+            continue
+        remove_copy(rel, state, check, "linux-firmware no longer has the broken version")
+        # The same file put there by hand, which would hold back every later version.
+        path = os.path.join(FIRMWARE, "updates", rel)
+        if packaged is not None and os.path.isfile(path) and rel not in state:
+            current = sha256(open(path, "rb").read())
+            if any(current == sha256(open(source, "rb").read()) for source in replacements.values()):
+                log(f"{path} was put there by hand and is no longer needed: delete it to use linux-firmware's version")
 
 
 def main():
@@ -230,6 +276,7 @@ def main():
 
     families, card_family = read_cards(CARDS)
     here = machine_cards()
+    fix_firmware(read_fixes(FIXES), here, state, check)
     for chip, folder in sorted(CHIPS.items()):
         rel = f"{folder}/board.bin"
         cards = [card for c, card in here if c == chip]
