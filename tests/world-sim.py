@@ -1245,5 +1245,36 @@ class WorldSimTests(unittest.TestCase):
                 f"expected leaf-c undeclared-missing failure: {res_alpm_bad['failures']}",
             )
 
+
+    def test_rebuild_in_pr_never_deferred_on_edge(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ws-in-pr-") as td:
+            root = Path(td)
+            before, after, meta, pool = root / "before", root / "after", root / "pkgbuilds", root / "pool"
+            for d in (before, after, meta, pool):
+                d.mkdir()
+            make_metadata(meta, "linux-omarchy-aarch64", {"source": "local"})
+            make_metadata(meta, "linux-omarchy-dtbs", {"source": "local", "rebuild_on": ["linux-omarchy-aarch64"], "rebuild_in_pr": True})
+            make_metadata(meta, "linux-omarchy-efi-signed", {"source": "local", "rebuild_on": ["linux-omarchy-aarch64", "linux-omarchy-dtbs"], "rebuild_in_pr": True})
+            make_pkg_archive(pool / "linux-omarchy-dtbs-7.3-176-aarch64.pkg.tar.zst", "linux-omarchy-dtbs", "7.3-176", installed={"linux-omarchy": "7.3.8-18"})
+            make_pkg_archive(pool / "linux-omarchy-efi-signed-7.3-24-aarch64.pkg.tar.zst", "linux-omarchy-efi-signed", "7.3-24",
+                             installed={"linux-omarchy": "7.3.8-18", "linux-omarchy-dtbs": "7.3-176"})
+            for d, kver in ((before, "7.3.8-18"), (after, "7.3.8-19")):
+                for db in ("core.db", "extra.db", "alarm.db"):
+                    make_repo_db(d / db, [])
+                make_repo_db(d / "omarchy.db", [
+                    {"name": "linux-omarchy", "base": "linux-omarchy-aarch64", "version": kver, "arch": "aarch64"},
+                    {"name": "linux-omarchy-dtbs", "base": "linux-omarchy-dtbs", "version": "7.3-176", "arch": "aarch64", "depends": ["linux-omarchy>=7.3.8-18"]},
+                    {"name": "linux-omarchy-efi-signed", "base": "linux-omarchy-efi-signed", "version": "7.3-24", "arch": "aarch64", "depends": ["linux-omarchy=7.3.8-18"]},
+                ])
+            rc, res, err = run_sim("--arch", "aarch64", "--before-dir", str(before), "--after-dir", str(after),
+                                   "--pkgbuilds-dir", str(meta), "--pkg-dir", str(pool), "--skip-files", "--allow-pending-rebuilds")
+            self.assertEqual(rc, 1, f"rebuild_in_pr skew must FAIL: rc={rc} err={err} res={res}")
+            self.assertEqual(res.get("pending_rebuilds", []), [])
+            fail_keys = {f["key"] for f in res.get("failures", [])}
+            self.assertTrue(any(k.startswith("alpm-install:linux-omarchy-efi-signed:") for k in fail_keys), fail_keys)
+            self.assertIn("rebuild-abi:linux-omarchy-efi-signed:linux-omarchy:7.3.8-18->7.3.8-19", fail_keys)
+            self.assertIn("rebuild-abi:linux-omarchy-dtbs:linux-omarchy:7.3.8-18->7.3.8-19", fail_keys)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
