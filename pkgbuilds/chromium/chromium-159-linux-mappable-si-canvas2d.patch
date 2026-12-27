@@ -1,16 +1,31 @@
 --- a/third_party/blink/renderer/platform/graphics/gpu/canvas_utils.cc
 +++ b/third_party/blink/renderer/platform/graphics/gpu/canvas_utils.cc
-@@ -116,6 +116,19 @@
+@@ -6,6 +6,9 @@
+ 
+ #include "base/command_line.h"
+ #include "build/build_config.h"
++#if BUILDFLAG(IS_LINUX)
++#include "base/process/process_metrics.h"
++#endif
+ #include "gpu/command_buffer/client/shared_image_interface.h"
+ #include "gpu/command_buffer/common/shared_image_capabilities.h"
+ #include "gpu/config/gpu_driver_bug_workaround_type.h"
+@@ -116,6 +119,24 @@ bool UseMappableSharedImagesForCanvas2D() {
    // this case they will have SCANOUT usage added as well (see the method
    // below).
    return IsDelegatedCompositingEnabled();
 +#elif BUILDFLAG(IS_LINUX)
 +  // Only opt HTML Canvas2D into mappable SharedImages for CPU raster when
-+  // Skia Graphite is active. Other paths can still request a SharedImage
-+  // on Ganesh. In particular, a transferred OffscreenCanvas bypasses this
-+  // check. With GPU compositing enabled, its placeholder needs a SharedImage
-+  // even for CPU raster. See
-+  // OffscreenCanvasRenderingContext2D::InitializeBacking().
++  // Skia Graphite is active and the process has enough file descriptors.
++  // Each mappable Canvas2D buffer holds a DMA-BUF FD in the renderer for
++  // its lifetime, and a busy canvas can own several recycled buffers.
++  // Without a raised FD limit, keep the software surface, which holds no
++  // FDs. Other paths (such as a transferred OffscreenCanvas) bypass this
++  // check; see OffscreenCanvasRenderingContext2D::InitializeBacking().
++  constexpr size_t kMinFdsForMappableCanvas2D = 65536;
++  if (base::GetMaxFds() < kMinFdsForMappableCanvas2D) {
++    return false;
++  }
 +  auto context_provider_wrapper = SharedGpuContext::ContextProviderWrapper();
 +  return context_provider_wrapper &&
 +         context_provider_wrapper->ContextProvider()
@@ -20,15 +35,24 @@
  #else
    return false;
  #endif
+--- a/third_party/blink/renderer/platform/graphics/gpu/DEPS
++++ b/third_party/blink/renderer/platform/graphics/gpu/DEPS
+@@ -16,6 +16,9 @@ include_rules = [
+ ]
+ 
+ specific_include_rules = {
++  "canvas_utils.cc": [
++    "+base/process/process_metrics.h",
++  ],
+   "drawing_buffer.h": [
+     "+base/containers/flat_set.h",
+   ],
 --- a/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
 +++ b/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
-@@ -392,8 +392,22 @@
-       IsScanoutSupportedForCanvasWithFormat(format, capabilities);
+@@ -395,6 +395,20 @@ void BaseRenderingContext2D::CreateSharedImageProvider(
+     return;
+   }
  
-   if (raster_mode == RasterMode::kCPU && !is_mappable_shared_image_allowed) {
-+    return;
-+  }
-+
 +#if BUILDFLAG(IS_LINUX)
 +  // gbm_wrapper.cc checks both dimensions against kMaxGbmBufferDimension
 +  // even when the GPU supports 32768px textures. Guard CPU allocations on
@@ -39,9 +63,213 @@
 +  if (raster_mode == RasterMode::kCPU &&
 +      (size.width() > kMaxLinuxMappableCanvas2DDimension ||
 +       size.height() > kMaxLinuxMappableCanvas2DDimension)) {
-     return;
-   }
++    return;
++  }
 +#endif
- 
++
    // If we cannot use overlay, we have to remove the scanout flag and the
    // concurrent read write flag.
+   const auto& shared_image_caps = context_provider_wrapper->ContextProvider()
+--- a/content/renderer/renderer_main_platform_delegate_linux.cc
++++ b/content/renderer/renderer_main_platform_delegate_linux.cc
+@@ -35,7 +35,9 @@ bool RendererMainPlatformDelegate::EnableSandbox() {
+   // process, which can exhaust the default 2048 FD limit on ChromeOS when many
+   // video decoders are active. So increasing the limit to 4096.
+   // See https://crbug.com/404365358 and https://crbug.com/563801582.
+-  base::IncreaseFdLimitTo(4096);
++  // Mappable Canvas2D on Linux can keep thousands of DMA-BUF descriptors
++  // alive across active and recycled canvas buffers.
++  base::IncreaseFdLimitTo(65536);
+ 
+   // The setuid sandbox is started in the zygote process: zygote_main_linux.cc
+   // https://chromium.googlesource.com/chromium/src/+/main/docs/linux/suid_sandbox.md
+--- a/content/gpu/gpu_main.cc
++++ b/content/gpu/gpu_main.cc
+@@ -584,7 +584,7 @@ bool StartSandboxLinux(gpu::GpuWatchdogThread* watchdog_thread,
+   // See https://crbug.com/404365358
+   const auto current_max_fds =
+       base::saturated_cast<unsigned int>(base::GetMaxFds());
+-  constexpr unsigned int kMaxFDsDelta = 1u << 14;
++  constexpr unsigned int kMaxFDsDelta = 1u << 16;
+   const auto new_max_fds =
+       static_cast<unsigned int>(base::ClampMax(current_max_fds, kMaxFDsDelta));
+   base::IncreaseFdLimitTo(new_max_fds);
+--- a/ui/gfx/gpu_memory_buffer_handle.cc
++++ b/ui/gfx/gpu_memory_buffer_handle.cc
+@@ -145,7 +145,24 @@ GpuMemoryBufferHandle GpuMemoryBufferHandle::Clone() const {
+   handle.offset = offset;
+   handle.stride = stride;
+ #if BUILDFLAG(IS_OZONE)
+-  handle.native_pixmap_handle_ = CloneHandleForIPC(native_pixmap_handle_);
++  if (type == GpuMemoryBufferType::NATIVE_PIXMAP) {
++    if (native_pixmap_handle_.planes.empty()) {
++      return GpuMemoryBufferHandle();
++    }
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++    for (const auto& plane : native_pixmap_handle_.planes) {
++      if (!plane.fd.is_valid()) {
++        return GpuMemoryBufferHandle();
++      }
++    }
++#endif
++    handle.native_pixmap_handle_ = CloneHandleForIPC(native_pixmap_handle_);
++    if (handle.native_pixmap_handle_.planes.empty()) {
++      return GpuMemoryBufferHandle();
++    }
++  } else {
++    handle.native_pixmap_handle_ = CloneHandleForIPC(native_pixmap_handle_);
++  }
+ #elif BUILDFLAG(IS_APPLE)
+   handle.io_surface_ = io_surface_;
+ #if BUILDFLAG(IS_IOS)
+@@ -163,6 +180,10 @@ GpuMemoryBufferHandle GpuMemoryBufferHandle::Clone() const {
+   }
+ #endif
+   handle.region_ = region_.Duplicate();
++  if (type == GpuMemoryBufferType::SHARED_MEMORY_BUFFER &&
++      !handle.region_.IsValid()) {
++    return GpuMemoryBufferHandle();
++  }
+   return handle;
+ }
+ 
+--- a/gpu/ipc/service/shared_image_stub.cc
++++ b/gpu/ipc/service/shared_image_stub.cc
+@@ -725,9 +725,10 @@ gfx::GpuMemoryBufferHandle SharedImageStub::CreateSharedImageWithHandle(
+         std::move(handle_for_service), pool_id);
+     channel_->scheduler()->ScheduleTask(
+         Scheduler::Task(sequence_, std::move(run_on_main), {}, SyncToken()));
++    return handle_for_client;
+   }
+ 
+-  return handle_for_client;
++  return gfx::GpuMemoryBufferHandle();
+ }
+ 
+ bool SharedImageStub::ValidateGpuMemoryBufferHandle(
+--- a/gpu/ipc/client/shared_image_interface_proxy.cc
++++ b/gpu/ipc/client/shared_image_interface_proxy.cc
+@@ -211,7 +211,12 @@ Mailbox SharedImageInterfaceProxy::CreateSharedImage(
+   // GpuChannelMessageFilter::CreateGpuMemoryBuffer() call in service side can
+   // itself can post a task from IO thread to gpu main thread to create a
+   // mailbox from handle and then return the handle back to SIIProxy.
+-  return CreateSharedImage(si_info, handle_to_populate->Clone(),
++  auto service_handle = handle_to_populate->Clone();
++  if (service_handle.is_null()) {
++    *handle_to_populate = gfx::GpuMemoryBufferHandle();
++    return Mailbox();
++  }
++  return CreateSharedImage(si_info, std::move(service_handle),
+                            std::move(pool_id));
+ }
+ 
+--- a/gpu/ipc/client/client_shared_image_interface.cc
++++ b/gpu/ipc/client/client_shared_image_interface.cc
+@@ -151,6 +151,22 @@ scoped_refptr<ClientSharedImage> ClientSharedImageInterface::CreateSharedImage(
+   }
+ 
+   CHECK(!buffer_handle.is_null());
++#if BUILDFLAG(IS_OZONE) && (BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS))
++  if (buffer_handle.type == gfx::GpuMemoryBufferType::NATIVE_PIXMAP) {
++    const auto& pixmap_handle = buffer_handle.native_pixmap_handle();
++    bool has_valid_planes = !pixmap_handle.planes.empty();
++    for (const auto& plane : pixmap_handle.planes) {
++      if (!plane.fd.is_valid()) {
++        has_valid_planes = false;
++        break;
++      }
++    }
++    if (!has_valid_planes) {
++      proxy_->DestroySharedImage({GenUnverifiedSyncToken()}, mailbox);
++      return nullptr;
++    }
++  }
++#endif
+   return base::MakeRefCounted<ClientSharedImage>(
+       AddMailbox(mailbox), si_info_copy, GenUnverifiedSyncToken(),
+       GpuMemoryBufferHandleInfo(std::move(buffer_handle), buffer_usage),
+@@ -182,6 +198,9 @@ scoped_refptr<ClientSharedImage> ClientSharedImageInterface::CreateSharedImage(
+   // Set CPU read/write usage based on buffer usage.
+   si_info_copy.usage |= GetCpuSIUsage(buffer_usage);
+   auto client_buffer_handle = buffer_handle.Clone();
++  if (client_buffer_handle.is_null()) {
++    return nullptr;
++  }
+   auto mailbox =
+       proxy_->CreateSharedImage(si_info_copy, std::move(buffer_handle));
+   return base::MakeRefCounted<ClientSharedImage>(
+--- a/gpu/command_buffer/client/client_shared_image.cc
++++ b/gpu/command_buffer/client/client_shared_image.cc
+@@ -779,8 +779,11 @@ ExportedSharedImage ClientSharedImage::Export(bool with_buffer_handle) {
+   std::optional<gfx::GpuMemoryBufferHandle> buffer_handle;
+   std::optional<gfx::BufferUsage> buffer_usage;
+   if (with_buffer_handle && mappable_buffer_) {
+-    buffer_handle = mappable_buffer_->CloneHandle();
+-    buffer_usage = buffer_usage_.value();
++    auto cloned = mappable_buffer_->CloneHandle();
++    if (!cloned.is_null()) {
++      buffer_handle = std::move(cloned);
++      buffer_usage = buffer_usage_.value();
++    }
+   }
+   return ExportedSharedImage(mailbox_, metadata_, creation_sync_token_,
+                              VerifyAndCollectSyncTokens(), debug_label_,
+@@ -1368,12 +1371,17 @@ ExportedSharedImage::ExportedSharedImage(
+ 
+ ExportedSharedImage ExportedSharedImage::Clone() const {
+   std::optional<gfx::GpuMemoryBufferHandle> handle = std::nullopt;
++  std::optional<gfx::BufferUsage> usage = std::nullopt;
+   if (buffer_handle_.has_value()) {
+-    handle = buffer_handle_->Clone();
++    auto cloned = buffer_handle_->Clone();
++    if (!cloned.is_null()) {
++      handle = std::move(cloned);
++      usage = buffer_usage_;
++    }
+   }
+   return ExportedSharedImage(mailbox_, metadata_, creation_sync_token_,
+                              managed_sync_tokens_, debug_label_,
+-                             std::move(handle), buffer_usage_, texture_target_,
++                             std::move(handle), usage, texture_target_,
+                              is_software_);
+ }
+ 
+--- a/gpu/command_buffer/client/internal/mappable_buffer_native_pixmap.cc
++++ b/gpu/command_buffer/client/internal/mappable_buffer_native_pixmap.cc
+@@ -143,7 +143,18 @@ gfx::GpuMemoryBufferType MappableBufferNativePixmap::GetType() const {
+ }
+ 
+ gfx::GpuMemoryBufferHandle MappableBufferNativePixmap::CloneHandle() const {
+-  gfx::GpuMemoryBufferHandle handle(pixmap_->CloneHandleForIPC());
++  gfx::NativePixmapHandle cloned = pixmap_->CloneHandleForIPC();
++  if (cloned.planes.empty()) {
++    return gfx::GpuMemoryBufferHandle();
++  }
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++  for (const auto& plane : cloned.planes) {
++    if (!plane.fd.is_valid()) {
++      return gfx::GpuMemoryBufferHandle();
++    }
++  }
++#endif
++  gfx::GpuMemoryBufferHandle handle(std::move(cloned));
+   return handle;
+ }
+ 
+--- a/gpu/command_buffer/client/internal/mappable_buffer_shared_memory.cc
++++ b/gpu/command_buffer/client/internal/mappable_buffer_shared_memory.cc
+@@ -208,13 +208,7 @@ gfx::GpuMemoryBufferHandle MappableBufferSharedMemory::CloneHandle() const {
+   base::UnsafeSharedMemoryRegion duped_region =
+       shared_memory_region_.Duplicate();
+   if (!duped_region.IsValid()) {
+-    SCOPED_CRASH_KEY_NUMBER("MappableBufferShmem", "dup_errno", errno);
+-    // This constructor call triggers a crash report since `duped_region` is
+-    // invalid.
+-    gfx::GpuMemoryBufferHandle handle(std::move(duped_region));
+-    handle.offset = offset_;
+-    handle.stride = stride_;
+-    return handle;
++    return gfx::GpuMemoryBufferHandle();
+   }
+ 
+   gfx::GpuMemoryBufferHandle handle(std::move(duped_region));
