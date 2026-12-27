@@ -50,11 +50,11 @@ diff --git a/drivers/thunderbolt/apple_ar_pm.c b/drivers/thunderbolt/apple_ar_pm
 new file mode 100644
 --- /dev/null
 +++ b/drivers/thunderbolt/apple_ar_pm.c
-@@ -0,0 +1,604 @@
+@@ -0,0 +1,616 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * MacBookPro14,2 loses Alpine Ridge bridge configuration during NHI sleep.
-+ * Save it early for S3 and hold the link disabled and PERST# asserted while
++ * Save it early for S3/s2idle and hold the link disabled and PERST# asserted while
 + * cutting power. Native NHI device links order tunneled device resume.
 + */
 +
@@ -99,9 +99,10 @@ new file mode 100644
 +static struct ar_port ports[MAX_BRIDGES];
 +static DEFINE_MUTEX(acpi_seq_lock);
 +
-+static bool is_acpi_s3(void)
++static bool is_ar_system_sleep(void)
 +{
-+	return acpi_target_system_state() == ACPI_STATE_S3;
++	return acpi_target_system_state() == ACPI_STATE_S3 ||
++	       pm_suspend_target_state == PM_SUSPEND_TO_IDLE;
 +}
 +
 +static int slot_of(struct pci_dev *pdev)
@@ -271,7 +272,7 @@ new file mode 100644
 +	i = slot_of(pdev);
 +	if (i < 0)
 +		return 0;
-+	ports[i].s3 = is_acpi_s3();
++	ports[i].s3 = is_ar_system_sleep();
 +	if (!ports[i].s3)
 +		return 0;
 +	if (ports[i].cut) {
@@ -398,7 +399,7 @@ new file mode 100644
 +	int i = slot_of(pdev);
 +	int ret = bus_pm->suspend_noirq ? bus_pm->suspend_noirq(dev) : 0;
 +
-+	if (ret || i < 0 || !is_acpi_s3())
++	if (ret || i < 0 || !is_ar_system_sleep())
 +		return ret;
 +	ret = cut_power(pdev, &ports[i]);
 +	if (!ret)
@@ -482,13 +483,20 @@ new file mode 100644
 +	struct pci_dev *host = data;
 +	struct pci_dev *parent = pci_upstream_bridge(dev);
 +
-+	/* Leave endpoints behind hotplug ports to normal tunnel resume. */
++	/*
++	 * Restore onboard Alpine Ridge bridges (0x15d3) and immediate onboard
++	 * NHI (0x15d2) / xHCI (0x15d4) endpoints. The 0x15d3 ports feeding
++	 * onboard xHCI are pciehp hotplug bridges, so gate on exact Intel IDs
++	 * and depth while leaving tunneled dock devices to normal tunnel resume.
++	 */
 +	if (!parent || !dev->state_saved || dev->vendor != PCI_VENDOR_ID_INTEL)
 +		return 0;
 +	if (parent == host) {
 +		if (dev->device != 0x15d3)
 +			return 0;
-+	} else if (pci_upstream_bridge(parent) != host || parent->is_hotplug_bridge ||
++	} else if (pci_upstream_bridge(parent) != host ||
++		   parent->vendor != PCI_VENDOR_ID_INTEL ||
++		   parent->device != 0x15d3 ||
 +		   (dev->device != 0x15d2 && dev->device != 0x15d4)) {
 +		return 0;
 +	}
@@ -545,7 +553,9 @@ new file mode 100644
 +{
 +	if (pdev->dev.driver)
 +		device_release_driver(&pdev->dev);
++	device_lock(&pdev->dev);
 +	dev_pm_domain_set(&pdev->dev, NULL);
++	device_unlock(&pdev->dev);
 +	if (device_attach(&pdev->dev) != 1)
 +		pci_warn(pdev, "tb_ar_mbp14: re-attach did not bind driver\n");
 +}
@@ -572,7 +582,9 @@ new file mode 100644
 +	ports[i] = port;
 +	upsb[i] = pci_dev_get(pdev);
 +	device_release_driver(&pdev->dev);
++	device_lock(&pdev->dev);
 +	dev_pm_domain_set(&pdev->dev, &ar_pd);
++	device_unlock(&pdev->dev);
 +	ret = device_attach(&pdev->dev);
 +	if (ret != 1 || pdev->dev.pm_domain != &ar_pd) {
 +		pci_warn(pdev, "tb_ar_mbp14: device_attach did not bind driver (%d), unwinding\n",
