@@ -105,11 +105,11 @@ jobs:
               is_modules=1
               has_modules=true
             fi
-            # Require 6h of retention headroom for rebuildable packages so a
+            # Require 7h of retention headroom for rebuildable packages so a
             # reused artifact cannot expire while other packages rebuild before
             # publish downloads it. EFI/module targets are never rebuilt here and
             # must stay in sync with the publish job's collection check.
-            reuse_margin_s=21600
+            reuse_margin_s=25200
             if (( is_efi || is_aarch64_efi_chain || is_modules )); then
               reuse_margin_s=0
             fi
@@ -559,6 +559,7 @@ jobs:
           CONTAINER_ENGINE: docker
           EFI_SIG_DIR: ${{ runner.temp }}/efi-signatures
           MODULE_SIG_DIR: ${{ runner.temp }}/module-signatures
+          REBUILD_MATRIX: ${{ needs.changes.outputs.rebuild }}
         run: |
           set -uo pipefail
           source helpers/artifact-helpers.sh
@@ -607,14 +608,39 @@ jobs:
             if [[ -z "$efi_run_id" && -f "$MODULE_SIG_DIR/run-ids.json" ]]; then
               efi_run_id=$(jq -r --arg k "$package:$arch" '.[$k] | select(type == "number") | tostring' "$MODULE_SIG_DIR/run-ids.json" 2>/dev/null || true)
             fi
+            # Signed EFI/module targets stay exempt (margin 0) and pin to their
+            # signed run when present. Rebuildable packages scheduled for rebuild
+            # must come from this run so collection never falls back to a stale
+            # PR artifact planning rejected; other rebuildable lookups require 30m
+            # headroom (matching this job's timeout) so already-published reruns
+            # do not fetch an expiring artifact.
+            is_signed_target=0
+            if [[ "$efi_run_id" =~ ^[0-9]+$ ]] \
+              || jq -e --arg p "$package" --arg a "$arch" '(.efi + .modules) | any(.package == $p and .arch == $a)' helpers/signing-targets.json >/dev/null \
+              || { [[ "$arch" == "aarch64" ]] && jq -e 'any(.include[]; .package == "linux-omarchy-efi-signed" and .arch == "aarch64")' matrix.json >/dev/null \
+                   && jq -e --arg p "$package" '.aarch64_efi_chain | index($p) != null' helpers/signing-targets.json >/dev/null; }; then
+              is_signed_target=1
+            fi
+            rebuild_planned=0
+            if [[ -n "${REBUILD_MATRIX:-}" ]] && jq -e --arg p "$package" --arg a "$arch" 'any(.include[]?; .package == $p and .arch == $a)' <<<"$REBUILD_MATRIX" >/dev/null; then
+              rebuild_planned=1
+            fi
+            collect_margin_s=1800
             if [[ "$efi_run_id" =~ ^[0-9]+$ ]]; then
+              collect_margin_s=0
               art_api="https://api.github.com/repos/$GITHUB_REPOSITORY/actions/runs/$efi_run_id/artifacts?name=$label&per_page=5"
+            elif (( ! is_signed_target && rebuild_planned )); then
+              collect_margin_s=0
+              art_api="https://api.github.com/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?name=$label&per_page=5"
             else
+              if (( is_signed_target )); then
+                collect_margin_s=0
+              fi
               art_api="https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts?name=$label&per_page=5"
             fi
             found=$(curl -fsS --retry 5 --connect-timeout 30 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
               "$art_api" \
-              | jq -r '[.artifacts[] | select(.expired|not)] | sort_by(.created_at) | last | select(. != null) | "\(.archive_download_url) \(.workflow_run.id)"')
+              | jq -r --argjson margin "$collect_margin_s" '[.artifacts[] | select((.expired|not) and (.expires_at == null or ((.expires_at | fromdateiso8601?) // 0) > (now + $margin)))] | sort_by(.created_at) | last | select(. != null) | "\(.archive_download_url) \(.workflow_run.id)"')
             read -r found from_run <<<"$found" || true
             mkdir -p "build-output/edge/$arch"
             if [[ -n "$found" ]]; then
