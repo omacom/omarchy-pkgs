@@ -1012,3 +1012,9 @@ and sound came back each time. Sound also came back on a Samsung Galaxy Book4
 Edge 16 (X1E-84-100, WSA883x) and an ASUS Vivobook 14 X1407QA (X1-26-100,
 WSA8845).
 Not sent upstream yet.
+
+### Qualcomm GPI I²C transmit ring exhaustion (`3138`)
+
+Backport upstream `f7d9c8c1bd77` so completed linked I²C transmit
+descriptors are reclaimed. The ASUS Zenbook A16's embedded controller
+bus can otherwise exhaust the ring during repeated reads.
