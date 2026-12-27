@@ -525,7 +525,7 @@ cix_hook() (
   _cix_audio_saved=$2/$cix_saved
   _cix_audio_fallback=$2/$cix_fallback
   _cix_audio_shipped=$(sha256sum < "$scratch/cix-audio-upgrade-test-pkg-1-1/$cix_audio" | cut -d' ' -f1)
-  "$3" > /dev/null
+  "$3" >> "$2/notices"
 )
 
 upgrade_cix() {
@@ -593,6 +593,24 @@ for recipe in omarchy-settings omarchy-settings-dev; do
     [[ $(cat "$root/$cix_fallback"*) == 'local edit' ]] ||
       { echo "FAIL: $recipe loses the CIX audio edit when /var/lib is not writable" >&2; exit 1; }
   done
+
+  # Nor there across two upgrades, with a second edit and an older .pacsave: each
+  # edit survives, and the last upgrade names the file that holds it.
+  root=$scratch/$recipe-cix-unwritable-stepped
+  pacman_in "$root" -U "$cix_plain"
+  : > "$root/${cix_saved%/*}"
+  echo 'first edit' > "$root/$cix_audio"
+  upgrade_cix "$script" "$root" "$cix_backed_up" 2> /dev/null
+  echo 'second edit' > "$root/$cix_audio"
+  echo 'older edit' > "$root/$cix_audio.pacsave"
+  : > "$root/notices"
+  upgrade_cix "$script" "$root" "$cix_moved" 2> /dev/null
+  check_cix "$recipe stepped upgrade without /var/lib" "$root"
+  [[ $(cat "$root/etc/${cix_audio##*/}"* | sort) == $'first edit\nolder edit\nsecond edit' ]] ||
+    { echo "FAIL: $recipe loses one of several CIX audio edits when /var/lib is not writable" >&2; exit 1; }
+  named=$(sed -n 's/.* are saved as \(.*\)\. The packaged rules .*/\1/p' "$root/notices" | xargs cat | sort -u)
+  [[ $named == $'older edit\nsecond edit' ]] ||
+    { echo "FAIL: $recipe names the wrong files for the saved CIX audio edits: $named" >&2; exit 1; }
 
   # WirePlumber still reads the user's own .conf files next to pacman's copies.
   root=$scratch/$recipe-cix-override
