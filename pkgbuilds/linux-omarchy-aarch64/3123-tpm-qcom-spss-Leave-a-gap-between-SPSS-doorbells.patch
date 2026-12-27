@@ -1,0 +1,137 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Openanonwriter <38511943+Openanonwriter@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 08:27:13 -0800
+Subject: [PATCH] tpm: qcom-spss: Leave a gap between SPSS doorbells
+
+On a Surface Pro 11 (X1P-64-100) about one boot in ten ends with
+
+  tpm_qcom_spss qcom_spss_nvm.tpm.0: SPSS command 0x7003 timed out: request=0x0 status=0x1 start=0x1
+
+and the TPM is gone until the next boot. The same line has been reported
+on an HP OmniBook 5 (X1P-42-100).
+
+With per-command debug output the stall is always in the burst of
+commands the TPM core sends while registering the chip (context save,
+flush and load of the null key, 13 to 27 ms apart). SPSS has read the
+message (the GLINK transmit queue is drained) but never answers it, sets
+bit 0 of the status word, and afterwards does not answer a close either.
+Nine times out of ten the unanswered doorbell is the one that starts a
+command; once it was the idle request right after a response.
+
+SPSS acknowledges a doorbell, and clears the request or start word,
+before it is ready for the next one. Keep 20 ms between the end of a
+step and the next doorbell.
+
+Measured on the Surface Pro 11, 100 warm boots each, first TPM command
+sent as soon as the device node exists:
+
+  unchanged driver                          10 stalls
+  50 ms pause after each command             1 stall
+  20 ms before every doorbell                0 stalls
+  20 ms before every doorbell, 300 boots     0 stalls
+
+The cause inside SPSS is not known; this avoids it, it does not explain
+it. The cost is about 60 ms per TPM command.
+
+Signed-off-by: Openanonwriter <38511943+Openanonwriter@users.noreply.github.com>
+---
+ drivers/char/tpm/tpm_qcom_spss.c | 28 ++++++++++++++++++++++++++++
+ 1 file changed, 28 insertions(+)
+
+diff --git a/drivers/char/tpm/tpm_qcom_spss.c b/drivers/char/tpm/tpm_qcom_spss.c
+index d9defe45e..fc16bc41f 100644
+--- a/drivers/char/tpm/tpm_qcom_spss.c
++++ b/drivers/char/tpm/tpm_qcom_spss.c
+@@ -3,12 +3,14 @@
+ #include <linux/auxiliary_bus.h>
+ #include <linux/cleanup.h>
+ #include <linux/completion.h>
++#include <linux/delay.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/firmware/qcom/qcom_scm.h>
+ #include <linux/firmware/qcom/qcom_tzmem.h>
+ #include <linux/firmware/qcom/spss.h>
+ #include <linux/iommu.h>
+ #include <linux/iopoll.h>
++#include <linux/ktime.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/pm.h>
+@@ -29,6 +31,14 @@
+ #define SPSS_TPM_BUFFER_SIZE	(3 * SZ_4K)
+ #define SPSS_TPM_TIMEOUT		msecs_to_jiffies(120000)
+ #define SPSS_TPM_DOWN_TIMEOUT	msecs_to_jiffies(2000)
++/*
++ * The SPSS application acknowledges a doorbell, and clears the request or
++ * start word, before it is ready for the next one. A doorbell that follows
++ * within a few milliseconds is sometimes never answered and the application
++ * stops responding until the next boot. Keep this long between the end of
++ * one step and the next doorbell.
++ */
++#define SPSS_TPM_GAP_MS		20
+ #define SPSS_TPM_FRAME_SIZE	8
+ 
+ struct spss_tpm {
+@@ -44,6 +54,7 @@ struct spss_tpm {
+ 	dma_addr_t address;
+ 	u64 vmids;
+ 	u32 transaction;
++	ktime_t quiet_until;
+ 	u16 command;
+ 	int result;
+ 	bool pending;
+@@ -89,6 +100,19 @@ static int spss_tpm_callback(struct rpmsg_device *rpdev, void *data, int length,
+ 	return 0;
+ }
+ 
++static void spss_tpm_step_done(struct spss_tpm *spss)
++{
++	spss->quiet_until = ktime_add_ms(ktime_get(), SPSS_TPM_GAP_MS);
++}
++
++static void spss_tpm_wait_gap(struct spss_tpm *spss)
++{
++	s64 remaining = ktime_us_delta(spss->quiet_until, ktime_get());
++
++	if (remaining > 0)
++		usleep_range(remaining, remaining + 2000);
++}
++
+ static int spss_tpm_exchange(struct spss_tpm *spss, u16 command,
+ 			     const u8 *payload, size_t size)
+ {
+@@ -99,6 +123,7 @@ static int spss_tpm_exchange(struct spss_tpm *spss, u16 command,
+ 	int ret;
+ 
+ 	lockdep_assert_held(&spss->lock);
++	spss_tpm_wait_gap(spss);
+ 	spin_lock_irqsave(&spss->response_lock, flags);
+ 	if (spss->broken && command != SPSS_TPM_CLOSE) {
+ 		spin_unlock_irqrestore(&spss->response_lock, flags);
+@@ -134,6 +159,7 @@ static int spss_tpm_exchange(struct spss_tpm *spss, u16 command,
+ 			command, get_unaligned_le32(spss->buffer),
+ 			get_unaligned_le32(spss->buffer + 4),
+ 			get_unaligned_le32(spss->buffer + 12));
++	spss_tpm_step_done(spss);
+ 
+ 	return ret;
+ }
+@@ -226,6 +252,7 @@ static int spss_tpm_send(struct tpm_chip *chip, u8 *buffer, size_t capacity,
+ 
+ 	/* Observe firmware's response writes after it clears the start flag. */
+ 	dma_rmb();
++	spss_tpm_step_done(spss);
+ 	if (get_unaligned_le32(control + 4) & BIT(0)) {
+ 		spss->broken = true;
+ 		return -EIO;
+@@ -282,6 +309,7 @@ static int spss_tpm_request(struct spss_tpm *spss, u32 request)
+ 
+ 	/* Firmware acknowledges the request by clearing it in shared memory. */
+ 	dma_rmb();
++	spss_tpm_step_done(spss);
+ 	if (request == 1 && get_unaligned_le32(spss->buffer + 4)) {
+ 		spss->broken = true;
+ 		return -EIO;
+-- 
+2.56.1
+

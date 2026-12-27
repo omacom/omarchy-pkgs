@@ -1,0 +1,177 @@
+From 2a4f0cc6b1c1d6dea70d50ca3aeb5413dc3ff08a Mon Sep 17 00:00:00 2001
+From: Antheas Kapenekakis <lkml@antheas.dev>
+Date: Mon, 16 Nov 2026 22:12:56 +0100
+Subject: [PATCH] firmware: qcom: scm: Add SPI NOR storage access helpers
+
+Expose geometry queries and sector reads and writes through the SCM
+storage service. Allocate request and transfer buffers from TZMem and map
+firmware errors to Linux error codes for the SPSS secure NVM service.
+
+Signed-off-by: Antheas Kapenekakis <lkml@antheas.dev>
+---
+ drivers/firmware/qcom/qcom_scm.c       | 116 +++++++++++++++++++++++++
+ drivers/firmware/qcom/qcom_scm.h       |   3 +
+ include/linux/firmware/qcom/qcom_scm.h |   4 +
+ 3 files changed, 123 insertions(+)
+
+diff --git a/drivers/firmware/qcom/qcom_scm.c b/drivers/firmware/qcom/qcom_scm.c
+index cbc67ae7e7b095..c709a1f5f81eae 100644
+--- a/drivers/firmware/qcom/qcom_scm.c
++++ b/drivers/firmware/qcom/qcom_scm.c
+@@ -31,6 +31,7 @@
+ #include <linux/remoteproc.h>
+ #include <linux/sizes.h>
+ #include <linux/types.h>
++#include <linux/unaligned.h>
+ 
+ #include <dt-bindings/interrupt-controller/arm-gic.h>
+ 
+@@ -2569,6 +2570,121 @@ static void qcom_scm_qtee_init(struct qcom_scm *scm)
+ 	devm_add_action_or_reset(scm->dev, qcom_scm_qtee_free, qtee_dev);
+ }
+ 
++struct qcom_scm_storage_request {
++	__le64 type;
++	__le64 slot;
++	__le64 lun;
++	__le64 partition;
++	__le64 command;
++};
++
++struct qcom_scm_storage_details {
++	__le64 lba;
++	__le64 length;
++	__le64 address;
++	__le64 size;
++};
++
++static int qcom_scm_storage_access(u64 command, u64 lba, void *data, size_t size)
++{
++	struct qcom_scm_storage_request *request;
++	struct qcom_scm_storage_details *details;
++	struct qcom_scm_desc desc = {
++		.svc = QCOM_SCM_SVC_STORAGE,
++		.cmd = QCOM_SCM_STORAGE_ACCESS,
++		.owner = ARM_SMCCC_OWNER_SIP,
++		.arginfo = QCOM_SCM_ARGS(4, QCOM_SCM_RO, QCOM_SCM_VAL,
++					 QCOM_SCM_RW, QCOM_SCM_VAL),
++	};
++	void *buffer __free(qcom_tzmem) = NULL;
++	struct qcom_scm_res res = {};
++	void *payload;
++	int ret;
++
++	if (!size || size > SZ_4K)
++		return -EINVAL;
++
++	buffer = qcom_tzmem_alloc(__scm->mempool, SZ_4K + size, GFP_KERNEL);
++	if (!buffer)
++		return -ENOMEM;
++
++	memset(buffer, 0, SZ_4K + size);
++	request = buffer;
++	details = buffer + sizeof(*request);
++	payload = buffer + SZ_4K;
++	request->type = cpu_to_le64(1); /* SPI NOR */
++	request->command = cpu_to_le64(command);
++	details->lba = cpu_to_le64(lba);
++	details->length = cpu_to_le64(size);
++	details->address = cpu_to_le64(qcom_tzmem_to_phys(payload));
++	if (command == 2)
++		memcpy(payload, data, size);
++
++	desc.args[0] = qcom_tzmem_to_phys(request);
++	desc.args[1] = sizeof(*request);
++	desc.args[2] = qcom_tzmem_to_phys(details);
++	desc.args[3] = sizeof(*details);
++	ret = qcom_scm_call(__scm->dev, &desc, &res);
++	if (ret)
++		return ret;
++
++	switch (res.result[0]) {
++	case 0:
++		if (command != 2)
++			memcpy(data, payload, size);
++		return 0;
++	case 1:
++		return -ENOMEM;
++	case 2:
++		return -EINVAL;
++	case 4:
++		return -EACCES;
++	case 5:
++		return -EOPNOTSUPP;
++	case 6:
++		return -EBADMSG;
++	case 7:
++		return -EBUSY;
++	case 8:
++		return -ENOENT;
++	case 9:
++		return -EROFS;
++	default:
++		return -EIO;
++	}
++}
++
++int qcom_scm_storage_get_geometry(u64 *blocks, u32 *block_size)
++{
++	u8 info[105];
++	int ret;
++
++	if (!__qcom_scm_is_call_available(__scm->dev, QCOM_SCM_SVC_STORAGE,
++					QCOM_SCM_STORAGE_ACCESS))
++		return -EOPNOTSUPP;
++
++	ret = qcom_scm_storage_access(4, 0, info, sizeof(info));
++	if (ret)
++		return ret;
++
++	*blocks = get_unaligned_le64(info);
++	*block_size = get_unaligned_le32(info + 8);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(qcom_scm_storage_get_geometry);
++
++int qcom_scm_storage_read(u64 lba, void *data, size_t size)
++{
++	return qcom_scm_storage_access(1, lba, data, size);
++}
++EXPORT_SYMBOL_GPL(qcom_scm_storage_read);
++
++int qcom_scm_storage_write(u64 lba, const void *data, size_t size)
++{
++	return qcom_scm_storage_access(2, lba, (void *)data, size);
++}
++EXPORT_SYMBOL_GPL(qcom_scm_storage_write);
++
+ /**
+  * qcom_scm_is_available() - Checks if SCM is available
+  */
+diff --git a/drivers/firmware/qcom/qcom_scm.h b/drivers/firmware/qcom/qcom_scm.h
+index cf90a565fdfbd7..0fad3dd1a45efe 100644
+--- a/drivers/firmware/qcom/qcom_scm.h
++++ b/drivers/firmware/qcom/qcom_scm.h
+@@ -150,6 +150,9 @@ int qcom_scm_shm_bridge_enable(struct device *scm_dev);
+ #define QCOM_SCM_SMMU_CONFIG_ERRATA1		0x03
+ #define QCOM_SCM_SMMU_CONFIG_ERRATA1_CLIENT_ALL	0x02
+ 
++#define QCOM_SCM_SVC_STORAGE		0x1a
++#define QCOM_SCM_STORAGE_ACCESS		0x01
++
+ #define QCOM_SCM_SVC_WAITQ			0x24
+ #define QCOM_SCM_WAITQ_RESUME			0x02
+ #define QCOM_SCM_WAITQ_GET_WQ_CTX		0x03
+diff --git a/include/linux/firmware/qcom/qcom_scm.h b/include/linux/firmware/qcom/qcom_scm.h
+index 5747bd191bf15e..3fa8b37c9ad6d6 100644
+--- a/include/linux/firmware/qcom/qcom_scm.h
++++ b/include/linux/firmware/qcom/qcom_scm.h
+@@ -195,4 +195,8 @@ int qcom_scm_qtee_invoke_smc(phys_addr_t inbuf, size_t inbuf_size,
+ int qcom_scm_qtee_callback_response(phys_addr_t buf, size_t buf_size,
+ 				    u64 *result, u64 *response_type);
+ 
++int qcom_scm_storage_get_geometry(u64 *blocks, u32 *block_size);
++int qcom_scm_storage_read(u64 lba, void *data, size_t size);
++int qcom_scm_storage_write(u64 lba, const void *data, size_t size);
++
+ #endif

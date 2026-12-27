@@ -1,0 +1,82 @@
+allocator/dumb: give the dumb allocator a DRM fd of its own
+
+It shared the KMS fd. Importing one of its buffers there for scanout
+returns the buffer's own GEM handle, which CDRMFB closes once the
+framebuffer exists, and a later buffer can then get that handle back
+and lose it when the first buffer is destroyed. Like the GBM allocator,
+it now allocates on its own reopened node, a primary one as dumb
+buffers need, which it owns and closes, and which stays valid after the
+backend's device is closed. create() reopens the node from the fd it's
+given, so its signature and callers stay as they were.
+
+diff --git a/include/aquamarine/allocator/DRMDumb.hpp b/include/aquamarine/allocator/DRMDumb.hpp
+--- a/include/aquamarine/allocator/DRMDumb.hpp
++++ b/include/aquamarine/allocator/DRMDumb.hpp
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "Allocator.hpp"
++#include <hyprutils/os/FileDescriptor.hpp>
+ 
+ namespace Aquamarine {
+     class CDRMDumbAllocator;
+@@ -42,6 +43,7 @@ namespace Aquamarine {
+     class CDRMDumbAllocator : public IAllocator {
+       public:
+         ~CDRMDumbAllocator();
++        // allocates on a primary node of drmfd_'s device opened for itself: a GEM handle is per open file, and the KMS fd closes the handles it imports
+         static Hyprutils::Memory::CSharedPointer<CDRMDumbAllocator> create(int drmfd_, Hyprutils::Memory::CWeakPointer<CBackend> backend_);
+ 
+         virtual Hyprutils::Memory::CSharedPointer<IBuffer>          acquire(const SAllocatorBufferParams& params, Hyprutils::Memory::CSharedPointer<CSwapchain> swapchain_);
+@@ -53,14 +55,14 @@ namespace Aquamarine {
+         Hyprutils::Memory::CWeakPointer<CDRMDumbAllocator> self;
+ 
+       private:
+-        CDRMDumbAllocator(int fd_, Hyprutils::Memory::CWeakPointer<CBackend> backend_);
++        CDRMDumbAllocator(Hyprutils::OS::CFileDescriptor fd_, Hyprutils::Memory::CWeakPointer<CBackend> backend_);
+ 
+         // a vector purely for tracking (debugging) the buffers and nothing more
+         std::vector<Hyprutils::Memory::CWeakPointer<CDRMDumbBuffer>> buffers;
+ 
+         Hyprutils::Memory::CWeakPointer<CBackend>                    backend;
+ 
+-        int                                                          drmfd = -1;
++        Hyprutils::OS::CFileDescriptor                               drmfd;
+ 
+         friend class CDRMDumbBuffer;
+         friend class CDRMRenderer;
+diff --git a/src/allocator/DRMDumb.cpp b/src/allocator/DRMDumb.cpp
+--- a/src/allocator/DRMDumb.cpp
++++ b/src/allocator/DRMDumb.cpp
+@@ -130,7 +130,13 @@ SP<CDRMDumbAllocator> Aquamarine::CDRMDumbAllocator::create(int drmfd_, Hyprutil
+         return nullptr;
+     }
+ 
+-    auto a  = SP<CDRMDumbAllocator>(new CDRMDumbAllocator(drmfd_, backend_));
++    Hyprutils::OS::CFileDescriptor fd{backend_->reopenDRMNode(drmfd_, false)};
++    if (!fd.isValid()) {
++        backend_->log(AQ_LOG_ERROR, "DRM Dumb: Failed to reopen the drm node");
++        return nullptr;
++    }
++
++    auto a  = SP<CDRMDumbAllocator>(new CDRMDumbAllocator(std::move(fd), backend_));
+     a->self = a;
+ 
+     backend_->log(AQ_LOG_DEBUG, "DRM Dumb: created a dumb allocator");
+@@ -150,13 +156,14 @@ SP<CBackend> Aquamarine::CDRMDumbAllocator::getBackend() {
+ }
+ 
+ int Aquamarine::CDRMDumbAllocator::drmFD() {
+-    return drmfd;
++    return drmfd.get();
+ }
+ 
+ eAllocatorType Aquamarine::CDRMDumbAllocator::type() {
+     return eAllocatorType::AQ_ALLOCATOR_TYPE_DRM_DUMB;
+ }
+ 
+-Aquamarine::CDRMDumbAllocator::CDRMDumbAllocator(int fd_, Hyprutils::Memory::CWeakPointer<CBackend> backend_) : backend(backend_), drmfd(fd_) {
++Aquamarine::CDRMDumbAllocator::CDRMDumbAllocator(Hyprutils::OS::CFileDescriptor fd_, Hyprutils::Memory::CWeakPointer<CBackend> backend_) :
++    backend(backend_), drmfd(std::move(fd_)) {
+     ; // nothing to do
+ }

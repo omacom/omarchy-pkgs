@@ -1,0 +1,84 @@
+--- a/update-m1n1
++++ b/update-m1n1
+@@ -62,6 +62,63 @@
+ gzip -c "$U_BOOT" >>"${TARGET}.new"
+ cat "$m1n1config" >>"${TARGET}.new"
+ 
++# Execute-window Apple Silicon chips (M4, A18 Pro, M5 and later: 0x8130..0x8fff
++# and 0x6040..0x6fff) boot m1n1/boot-ctxr.bin under aura's Mach-O Stage 1 into
++# a 16 MiB slot. Keep an existing boot-ctxr.bin current, and proactively seed
++# it on execute-window Macs once aura and a CTXR-capable U-Boot are installed;
++# any exit before it is in place removes what was staged.
++ctxr_chip_expected() {
++    compat_path="${OMARCHY_DT_COMPATIBLE:-/proc/device-tree/compatible}"
++    [ -r "$compat_path" ] || return 1
++    tr '\0' '\n' <"$compat_path" 2>/dev/null | {
++        while IFS= read -r entry || [ -n "$entry" ]; do
++            case "$entry" in
++                apple,t[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F])
++                    chip=$((0x${entry#apple,t}))
++                    if { [ "$chip" -ge $((0x8130)) ] && [ "$chip" -le $((0x8fff)) ]; } ||
++                       { [ "$chip" -ge $((0x6040)) ] && [ "$chip" -le $((0x6fff)) ]; }; then
++                        exit 0
++                    fi
++                    ;;
++            esac
++        done
++        exit 1
++    }
++}
++
++ctxr_payload_ready() {
++    grep -aq '##aura_ver##' "$M1N1" 2>/dev/null &&
++        grep -aq 'aurora,ctxr-exec-window' "$U_BOOT" 2>/dev/null
++}
++
++CTXR=""
++if $umount && [ ! -L /run/.system-efi/m1n1/boot-ctxr.bin ] &&
++   { [ -f /run/.system-efi/m1n1/boot-ctxr.bin ] ||
++     { [ ! -e /run/.system-efi/m1n1/boot-ctxr.bin ] && ctxr_chip_expected && ctxr_payload_ready; }; }; then
++    CTXR="/run/.system-efi/m1n1/boot-ctxr.bin"
++    if ! SIZE_NEW=$(stat -c %s "${TARGET}.new") || [ "$SIZE_NEW" -gt 16777216 ]; then
++        rm -f "${TARGET}.new"
++        warn "ERROR: the new m1n1 image does not fit the 16 MiB slot for ${CTXR}; neither image was changed"
++        umount /run/.system-efi
++        exit 1
++    fi
++    SHA512_CTXR=""
++    if [ -f "$CTXR" ]; then
++        SHA512_CTXR=$(sha512sum "$CTXR" | cut -d' ' -f1)
++    fi
++    SHA512_NEW=$(sha512sum "${TARGET}.new" | cut -d' ' -f1)
++    if [ -n "$SHA512_CTXR" ] && [ "$SHA512_CTXR" = "$SHA512_NEW" ]; then
++        CTXR=""
++    else
++        trap 'set +e; rm -f "${TARGET}.new" "${CTXR}.new"; umount /run/.system-efi 2>/dev/null' EXIT
++        trap 'exit 1' INT TERM HUP
++        if ! cp "${TARGET}.new" "${CTXR}.new"; then
++            warn "ERROR: could not stage ${CTXR}.new; neither image was changed"
++            exit 1
++        fi
++    fi
++fi
++
+ if [ -e "$TARGET" ]; then
+     # clobber "${TARGET}.old" only if "$TARGET" changes, use sha512sum to
+     # avoid dependency on diffutils
+@@ -73,5 +130,17 @@
+ mv -f "${TARGET}.new" "$TARGET"
+ 
+ echo "m1n1 updated at ${TARGET}"
++
++if [ -n "$CTXR" ]; then
++    if [ -e "$CTXR" ]; then
++        cp --preserve=timestamps -f "$CTXR" "${CTXR}.old" || warn "could not keep ${CTXR}.old; continuing"
++    fi
++    if ! mv -f "${CTXR}.new" "$CTXR"; then
++        warn "ERROR: could not replace ${CTXR}; run update-m1n1 again"
++        exit 1
++    fi
++    trap - EXIT INT TERM HUP
++    echo "m1n1 updated at ${CTXR}"
++fi
+ $umount && umount /run/.system-efi
+ true

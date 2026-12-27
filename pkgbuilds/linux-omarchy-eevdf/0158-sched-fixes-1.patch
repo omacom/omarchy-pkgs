@@ -1,0 +1,121 @@
+diff --git a/kernel/sched/deadline.c b/kernel/sched/deadline.c
+--- a/kernel/sched/deadline.c
++++ b/kernel/sched/deadline.c
+@@ -1097,7 +1097,7 @@ static int start_dl_timer(struct sched_dl_entity *dl_se)
+ 	 * chosen as the deadline is too small, don't even try to
+ 	 * start the timer in the past!
+ 	 */
+-	if (ktime_us_delta(act, now) < 0)
++	if (ktime_before(act, now))
+ 		return 0;
+ 
+ 	/*
+diff --git a/kernel/sched/psi.c b/kernel/sched/psi.c
+--- a/kernel/sched/psi.c
++++ b/kernel/sched/psi.c
+@@ -626,8 +626,6 @@ static void init_rtpoll_triggers(struct psi_group *group, u64 now)
+ static void psi_schedule_rtpoll_work(struct psi_group *group, unsigned long delay,
+ 				   bool force)
+ {
+-	struct task_struct *task;
+-
+ 	/*
+ 	 * atomic_xchg should be called even when !force to provide a
+ 	 * full memory barrier (see the comment inside psi_rtpoll_work).
+@@ -635,19 +633,16 @@ static void psi_schedule_rtpoll_work(struct psi_group *group, unsigned long dela
+ 	if (atomic_xchg(&group->rtpoll_scheduled, 1) && !force)
+ 		return;
+ 
+-	rcu_read_lock();
+-
+-	task = rcu_dereference(group->rtpoll_task);
+ 	/*
+-	 * kworker might be NULL in case psi_trigger_destroy races with
+-	 * psi_task_change (hotpath) which can't use locks
++	 * Only test whether a worker is installed; do not dereference the task.
++	 * A racing trigger destruction may leave the timer armed.
++	 * psi_cgroup_free() shuts it down before freeing the group.
++	 * The system PSI group is static.
+ 	 */
+-	if (likely(task))
++	if (likely(rcu_access_pointer(group->rtpoll_task)))
+ 		mod_timer(&group->rtpoll_timer, jiffies + delay);
+ 	else
+ 		atomic_set(&group->rtpoll_scheduled, 0);
+-
+-	rcu_read_unlock();
+ }
+ 
+ static void psi_rtpoll_work(struct psi_group *group)
+@@ -1488,22 +1483,12 @@ void psi_trigger_destroy(struct psi_trigger *t)
+ 		mutex_unlock(&group->rtpoll_trigger_lock);
+ 	}
+ 
+-	/*
+-	 * Wait for psi_schedule_rtpoll_work RCU to complete its read-side
+-	 * critical section before destroying the trigger and optionally the
+-	 * rtpoll_task.
+-	 */
+-	synchronize_rcu();
+ 	/*
+ 	 * Stop kthread 'psimon' after releasing rtpoll_trigger_lock to prevent
+ 	 * a deadlock while waiting for psi_rtpoll_work to acquire
+ 	 * rtpoll_trigger_lock
+ 	 */
+ 	if (task_to_destroy) {
+-		/*
+-		 * After the RCU grace period has expired, the worker
+-		 * can no longer be found through group->rtpoll_task.
+-		 */
+ 		kthread_stop(task_to_destroy);
+ 		atomic_set(&group->rtpoll_scheduled, 0);
+ 	}
+diff --git a/kernel/sched/wait.c b/kernel/sched/wait.c
+--- a/kernel/sched/wait.c
++++ b/kernel/sched/wait.c
+@@ -54,14 +54,13 @@ int add_wait_queue_priority_exclusive(struct wait_queue_head *wq_head,
+ {
+ 	struct list_head *head = &wq_head->head;
+ 
+-	wq_entry->flags |= WQ_FLAG_EXCLUSIVE | WQ_FLAG_PRIORITY;
+-
+ 	guard(spinlock_irqsave)(&wq_head->lock);
+ 
+ 	if (!list_empty(head) &&
+ 	    (list_first_entry(head, typeof(*wq_entry), entry)->flags & WQ_FLAG_PRIORITY))
+ 		return -EBUSY;
+ 
++	wq_entry->flags |= WQ_FLAG_EXCLUSIVE | WQ_FLAG_PRIORITY;
+ 	list_add(&wq_entry->entry, head);
+ 	return 0;
+ }
+diff --git a/kernel/smpboot.c b/kernel/smpboot.c
+--- a/kernel/smpboot.c
++++ b/kernel/smpboot.c
+@@ -103,6 +103,7 @@ static int smpboot_thread_fn(void *data)
+ {
+ 	struct smpboot_thread_data *td = data;
+ 	struct smp_hotplug_thread *ht = td->ht;
++	bool should_run;
+ 
+ 	while (1) {
+ 		set_current_state(TASK_INTERRUPTIBLE);
+@@ -117,7 +118,8 @@ static int smpboot_thread_fn(void *data)
+ 			return 0;
+ 		}
+ 
+-		if (kthread_should_park()) {
++		should_run = td->status == HP_THREAD_ACTIVE && ht->thread_should_run(td->cpu);
++		if (kthread_should_park() && !should_run) {
+ 			__set_current_state(TASK_RUNNING);
+ 			preempt_enable();
+ 			if (ht->park && td->status == HP_THREAD_ACTIVE) {
+@@ -151,7 +153,7 @@ static int smpboot_thread_fn(void *data)
+ 			continue;
+ 		}
+ 
+-		if (!ht->thread_should_run(td->cpu)) {
++		if (!should_run) {
+ 			preempt_enable_no_resched();
+ 			schedule();
+ 		} else {

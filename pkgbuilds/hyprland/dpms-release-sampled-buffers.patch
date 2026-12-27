@@ -1,0 +1,86 @@
+Release buffers sampled by off-screen and aborted renders on their own fence
+
+Since 0.57.0 (bcb5b7d8, "render: track sampled buffers per submission") the
+client buffers a FULL_FAKE render (unmap snapshots, some screenshare paths)
+or an aborted render sampled are parked in CHyprGLRenderer's pending list
+until the next NORMAL or TO_BUFFER endRender fences them. That commit also
+removed the clears that dropped the old per-monitor list on DPMS-off. With
+every output DPMS-off on the DRM backend no such frame comes, so the clients
+never get those buffers back. They pile up until the next wake: on an Apple
+Silicon laptop with the panel off for 33 hours Hyprland held 362 full-screen
+dmabufs (about 6 GB of Shmem), all released on the first frame after wake.
+
+Fence and release them at the end of every FULL_FAKE render and every abort,
+the same way endRender does for a presented frame, falling back to glFinish
+when no fence can be made. A buffer also sampled by the next presented frame
+keeps that frame's reference, so it still waits for both.
+
+Upstream: not reported as a fix. hyprwm/Hyprland discussion #16607 has the
+same symptom and was closed as fixed on 2026-12-09 with no commit named, and
+main as of 250940bc doesn't change this path. Drop it once the packaged
+release does.
+diff --git a/src/render/GLRenderer.cpp b/src/render/GLRenderer.cpp
+index 17d8c38b..09815d33 100644
+--- a/src/render/GLRenderer.cpp
++++ b/src/render/GLRenderer.cpp
+@@ -147,8 +147,10 @@ SRenderResult CHyprGLRenderer::endRender(const std::function<void()>& renderingD
+     finishRender();
+     finished = true;
+ 
+-    if (mode == RENDER_MODE_FULL_FAKE)
++    if (mode == RENDER_MODE_FULL_FAKE) {
++        releasePendingBufferUses();
+         return result;
++    }
+ 
+     if (!explicitSyncSupported()) {
+         LOG(Log::TRACE, "renderer: Explicit sync unsupported, falling back to implicit in endRender");
+@@ -209,10 +211,34 @@ SRenderResult CHyprGLRenderer::endRender(const std::function<void()>& renderingD
+ }
+ 
+ void CHyprGLRenderer::abortRender() {
+-    // Immediate draws may already have sampled these buffers. A later submission
+-    // (or shutdown) must synchronize them, without reporting a completed frame.
++    // Immediate draws may already have sampled these buffers. Fence them without reporting a completed frame.
+     mergeSurfaceBufferUses(m_pendingBufferUses, m_context.m_usedAsyncBuffers);
+     IHyprRenderer::abortRender();
++    releasePendingBufferUses();
++}
++
++void CHyprGLRenderer::releasePendingBufferUses() {
++    // Fence these now instead of waiting for the next presented frame: with every output DPMS-off
++    // no frame comes, while unmap snapshots keep sampling buffers, so clients never got them back.
++    if (m_pendingBufferUses.empty())
++        return;
++
++    g_pHyprOpenGL->makeEGLCurrent();
++    auto uses = std::exchange(m_pendingBufferUses, {});
++    // Same release path as endRender.
++    if (explicitSyncSupported()) {
++        auto eglSync = createSyncFDManager();
++        if (eglSync && eglSync->isValid()) {
++            auto completionFD = eglSync->fd().duplicate();
++            if (completionFD.isValid() && attachSurfaceBufferReleaseFences(uses, eglSync->fd())) {
++                eglSync.reset();
++                releaseSurfaceBuffersOnReadable(std::move(completionFD), std::move(uses), nullptr);
++                return;
++            }
++        }
++    }
++
++    glFinish(); // no usable fence: wait for the GPU, then drop the locks
+ }
+ 
+ void CHyprGLRenderer::renderOffToMain(CRenderContext& ctx, SP<IFramebuffer> off) {
+diff --git a/src/render/GLRenderer.hpp b/src/render/GLRenderer.hpp
+index ac00f5b0..faad8295 100644
+--- a/src/render/GLRenderer.hpp
++++ b/src/render/GLRenderer.hpp
+@@ -55,6 +55,7 @@ namespace Render::GL {
+ 
+       private:
+         void                 preRender(PHLMONITOR pMonitor);
++        void                 releasePendingBufferUses();
+         void                 renderOffToMain(CRenderContext& ctx, SP<IFramebuffer> off) override;
+         SP<IRenderbuffer>    getOrCreateRenderbufferInternal(SP<Aquamarine::IBuffer> buffer, uint32_t fmt) override;
+         bool                 beginRenderInternal(CRenderContext& ctx, PHLMONITOR pMonitor, CRegion& damage, bool simple = false) override;
