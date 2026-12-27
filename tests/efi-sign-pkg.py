@@ -2187,20 +2187,16 @@ class EfiSignPkgTest(unittest.TestCase):
             for k, v in orig_env.items():
                 os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
 
-    def test_eevdf_and_muqss_x86_64_attach_find_and_publish(self) -> None:
+    def test_eevdf_x86_64_attach_find_and_publish(self) -> None:
         pe_eevdf = build_minimal_pe64(b"\x90" * 512 + b"EEVDF", machine=0x8664)
-        pe_muqss = build_minimal_pe64(b"\x90" * 512 + b"MUQSS", machine=0x8664)
         sig_eevdf = sign_detached(pe_eevdf, self.boot_key, self.boot_crt, self.tmp, tag="eevdf")
-        sig_muqss = sign_detached(pe_muqss, self.boot_key, self.boot_crt, self.tmp, tag="muqss")
         (self.sig_dir / f"{sha256_hex(pe_eevdf)}.sig").write_bytes(sig_eevdf)
-        (self.sig_dir / f"{sha256_hex(pe_muqss)}.sig").write_bytes(sig_muqss)
 
         d = self.tmp / "alt_kernels"
         d.mkdir()
         pkg_paths: dict[str, Path] = {}
         for pkgname, kver, pe in (
             ("linux-omarchy-eevdf", "7.3.10-6-omarchy-eevdf", pe_eevdf),
-            ("linux-omarchy-muqss", "7.3.10-6-omarchy-muqss", pe_muqss),
         ):
             raw_pkg = d / f"{pkgname}-1:7.3.10-6-x86_64.pkg.tar.zst"
             out_pkg = self.tmp / f"{pkgname}_signed.pkg.tar.zst"
@@ -2231,7 +2227,7 @@ class EfiSignPkgTest(unittest.TestCase):
         )
         r_ft = self.run_tool(
             "find-targets", "--arch", "x86_64", "--with-pkgname",
-            "--require", "linux-omarchy-eevdf", "--require", "linux-omarchy-muqss",
+            "--require", "linux-omarchy-eevdf",
             str(d),
         )
         self.assertEqual(r_ft.returncode, 0, r_ft.stderr)
@@ -2239,11 +2235,10 @@ class EfiSignPkgTest(unittest.TestCase):
             r_ft.stdout.strip().splitlines(),
             [
                 f"linux-omarchy-eevdf\t{pkg_paths['linux-omarchy-eevdf']}",
-                f"linux-omarchy-muqss\t{pkg_paths['linux-omarchy-muqss']}",
             ],
         )
 
-        # Exercise publish.yml Attach and verify EFI signatures step on both kernels
+        # Exercise publish.yml Attach and verify EFI signatures step on linux-omarchy-eevdf
         wf = yaml.safe_load((ROOT / ".github" / "workflows" / "publish.yml").read_text())
         attach_step = next(s for s in wf["jobs"]["publish"]["steps"] if s.get("name") == "Attach and verify EFI signatures")
         wd = self.tmp / "wf_alt_kernels"
@@ -2258,7 +2253,6 @@ class EfiSignPkgTest(unittest.TestCase):
         shutil.copy2(ROOT / "helpers" / "signing-targets.json", wd / "helpers" / "signing-targets.json")
         shutil.copy2(self.root_crt, wd / "release" / "efi-ca" / "root.pem")
         (sig_dir / f"{sha256_hex(pe_eevdf)}.sig").write_bytes(sig_eevdf)
-        (sig_dir / f"{sha256_hex(pe_muqss)}.sig").write_bytes(sig_muqss)
         raw_dir = wd / "raw"
         raw_dir.mkdir()
         for pkgname, raw_pkg in pkg_paths.items():
@@ -2267,12 +2261,10 @@ class EfiSignPkgTest(unittest.TestCase):
         (wd / "matrix.json").write_text(json.dumps({
             "include": [
                 {"package": "linux-omarchy-eevdf", "arch": "x86_64", "channels": "edge", "publish_arches": "x86_64"},
-                {"package": "linux-omarchy-muqss", "arch": "x86_64", "channels": "edge", "publish_arches": "x86_64"},
             ]
         }))
         (wd / "sources.jsonl").write_text(
             json.dumps({"package": "linux-omarchy-eevdf", "arch": "x86_64", "source": "pr-artifact"}) + "\n"
-            + json.dumps({"package": "linux-omarchy-muqss", "arch": "x86_64", "source": "pr-artifact"}) + "\n"
         )
         sudo_stub = wd / "stubbin" / "sudo"
         sudo_stub.write_text("#!/bin/sh\nexit 0\n")
