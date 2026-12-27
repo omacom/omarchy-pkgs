@@ -193,8 +193,8 @@ real="$scratch/fw/ath11k/WCN6855/hw2.0/amss.bin"
 mkdir -p "$(dirname "$amss")" "$(dirname "$real")" "$scratch/fw/shipped"
 printf 'BROKEN' >"$real"
 ln -s ../hw2.0/amss.bin "$amss"
-printf 'WORKING' >"$scratch/fw/shipped/working.bin"
-echo "fix 17cb:1103 ath11k/WCN6855/hw2.1/amss.bin $(printf 'BROKEN' | sha256sum | cut -d' ' -f1) shipped/working.bin" >"$ATH12K_BOARD_FIXES"
+printf 'WORKING' | xz >"$scratch/fw/shipped/working.bin.xz"
+echo "fix 17cb:1103 ath11k/WCN6855/hw2.1/amss.bin $(printf 'BROKEN' | sha256sum | cut -d' ' -f1) shipped/working.bin.xz" >"$ATH12K_BOARD_FIXES"
 card 17cb 1112 105b e15a
 "$tool" >/dev/null
 [[ ! -e $fixed ]] || fail "leaves the firmware alone on a machine without the chip"
@@ -207,6 +207,9 @@ out=$("$tool")
 [[ $out == *"shut this machine down"* ]] || fail "says to shut the machine down"
 [[ $("$tool") != *"amss.bin"* ]] || fail "a second run leaves the working firmware alone"
 printf 'NEWER' >"$real"
+out=$("$tool" --check)
+[[ $(<"$fixed") == WORKING && $out == *"removing $fixed"* && $out != *"by hand"* ]] ||
+  fail "--check says it would remove its own copy and changes nothing"
 "$tool" >/dev/null
 [[ ! -e $fixed ]] || fail "removes the working firmware once linux-firmware has another version"
 echo "ok - replaces broken firmware until linux-firmware has another version"
@@ -236,8 +239,13 @@ echo "ok - never touches firmware put there by hand"
 
 # The fix list it ships reads, and names files the package installs.
 while read -r _ _ _ _ replacement; do
-  grep -q "^  \"${replacement##*/}::" "$package_dir/PKGBUILD" || fail "the package ships $replacement"
+  name=${replacement##*/}
+  grep -q "^  \"${name%.xz}::" "$package_dir/PKGBUILD" || fail "the package ships $replacement"
 done < <(grep '^fix ' "$package_dir/firmware-fixes")
 ATH12K_BOARD_FIXES="$package_dir/firmware-fixes" ATH12K_BOARD_SYSFS="$scratch/none" "$tool" --check >/dev/null ||
   fail "reads the fix list it ships"
+for revision in hw2.0 hw2.1; do
+  grep -q "^fix 17cb:1103 ath11k/WCN6855/$revision/amss.bin " "$package_dir/firmware-fixes" ||
+    fail "covers the WCN6855 $revision"
+done
 echo "ok - reads the fix list it ships"
