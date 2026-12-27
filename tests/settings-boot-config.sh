@@ -493,6 +493,7 @@ echo "PASS: pacman upgrades install the guarded hooks file and keep local change
 # the rules in backup=(), so that steamdeck-dsp can still replace /etc/wireplumber.
 cix_vendor=usr/share/wireplumber/wireplumber.conf.d/50-cix-sky1-audio.conf
 cix_saved=var/lib/omarchy-settings/50-cix-sky1-audio.conf
+cix_fallback=etc/50-cix-sky1-audio.conf.pacsave
 make_cix_pkg() {
   local ver=$1 path=$2 backup_line=${3:-} name=${4:-cix-audio-upgrade-test} dir
   dir=$scratch/$name-pkg-$ver
@@ -522,6 +523,7 @@ cix_hook() (
   _cix_audio=$2/$cix_audio
   _cix_audio_vendor=$2/$cix_vendor
   _cix_audio_saved=$2/$cix_saved
+  _cix_audio_fallback=$2/$cix_fallback
   _cix_audio_shipped=$(sha256sum < "$scratch/cix-audio-upgrade-test-pkg-1-1/$cix_audio" | cut -d' ' -f1)
   "$3" > /dev/null
 )
@@ -569,14 +571,38 @@ for recipe in omarchy-settings omarchy-settings-dev; do
   upgrade_cix "$script" "$root" "$cix_moved"
   check_cix "$recipe stepped upgrade" "$root" 'local edit' 'later edit'
 
-  # The first attempt stops after pacman removes the old file.
-  root=$scratch/$recipe-cix-retry
-  pacman_in "$root" -U "$cix_plain"
+  # The first attempt stops after pacman removes the old file or renames it.
+  for from in "$cix_plain" "$cix_backed_up"; do
+    root=$scratch/$recipe-cix-retry-$(basename "$from")
+    pacman_in "$root" -U "$from"
+    echo 'local edit' > "$root/$cix_audio"
+    cix_hook "$script" "$root" pre_upgrade
+    pacman_in "$root" -U "$cix_moved"
+    upgrade_cix "$script" "$root" "$cix_moved"
+    check_cix "$recipe retried upgrade" "$root" 'local edit'
+  done
+
+  # Nothing can be saved in /var/lib.
+  for from in "$cix_plain" "$cix_backed_up"; do
+    root=$scratch/$recipe-cix-unwritable-$(basename "$from")
+    pacman_in "$root" -U "$from"
+    : > "$root/${cix_saved%/*}"
+    echo 'local edit' > "$root/$cix_audio"
+    upgrade_cix "$script" "$root" "$cix_moved" 2> /dev/null
+    check_cix "$recipe upgrade without /var/lib" "$root"
+    [[ $(cat "$root/$cix_fallback"*) == 'local edit' ]] ||
+      { echo "FAIL: $recipe loses the CIX audio edit when /var/lib is not writable" >&2; exit 1; }
+  done
+
+  # WirePlumber still reads the user's own .conf files next to pacman's copies.
+  root=$scratch/$recipe-cix-override
+  pacman_in "$root" -U "$cix_backed_up"
   echo 'local edit' > "$root/$cix_audio"
-  cix_hook "$script" "$root" pre_upgrade
-  pacman_in "$root" -U "$cix_moved"
+  echo 'own rules' > "$root/$cix_audio.pacsave-local.conf"
+  echo 'own rules' > "$root/$cix_audio.pacsave.local.conf"
   upgrade_cix "$script" "$root" "$cix_moved"
-  check_cix "$recipe retried upgrade" "$root" 'local edit'
+  [[ -f $root/$cix_audio.pacsave-local.conf && -f $root/$cix_audio.pacsave.local.conf ]] ||
+    { echo "FAIL: $recipe moves the user's own WirePlumber rules" >&2; exit 1; }
 
   # steamdeck-dsp's /etc/wireplumber is a symlink to its own configuration.
   root=$scratch/$recipe-cix-deck
