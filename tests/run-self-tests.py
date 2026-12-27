@@ -67,6 +67,7 @@ def build_test_list():
         ("upstream-watch", ["python", "tests/upstream-watch.py"], {}),
         ("sync-pr-body", ["python", "tests/sync-pr-body.py"], {}),
         ("package-metadata", ["./tests/package-metadata.sh"], {}),
+        ("fetch-kernel-ccache", ["./tests/fetch-kernel-ccache.sh"], {}),
         ("settings-boot-config", ["./tests/settings-boot-config.sh"], {}),
         ("controller", ["./tests/controller.sh"], {}),
         ("controller-box", ["python", "tests/controller-box.py"], {}),

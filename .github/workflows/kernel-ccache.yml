@@ -1,8 +1,10 @@
 name: Warm kernel ccache
 
-# Populates the trusted master ccache after kernel merges (and on manual
-# dispatch) so PR builds can mount it read-only without ever letting a PR
-# write into shared compiler state. Runs outside publish.yml so it never
+# Compiles each merged kernel (or those named on manual dispatch) with an empty
+# ccache and uploads it as an artifact, which PR builds mount read-only
+# (bin/fetch-kernel-ccache). A PR never writes into shared compiler state.
+# An artifact, because actions/cache holds 10 GB for the whole repository and a
+# Namespace cache volume keeps only what the last job to finish left in it. Runs outside publish.yml so it never
 # blocks signing or release.
 on:
   push:
@@ -74,22 +76,6 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - name: Select kernel ccache backend
-        id: ccache
-        run: |
-          if [[ -n "${NSC_CACHE_PATH:-}" && -d "$NSC_CACHE_PATH" ]]; then
-            echo "use_actions_cache=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "use_actions_cache=true" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Restore and save master kernel ccache
-        if: steps.ccache.outputs.use_actions_cache == 'true'
-        uses: actions/cache@v6.1.0
-        with:
-          path: ${{ runner.temp }}/ccache
-          key: ccache-master-${{ matrix.arch }}--${{ matrix.package }}--${{ github.sha }}
-          restore-keys: |
-            ccache-master-${{ matrix.arch }}--${{ matrix.package }}--
       - name: Warm ccache for ${{ matrix.package }} (${{ matrix.arch }})
         env:
           CONTAINER_ENGINE: docker
@@ -104,15 +90,22 @@ jobs:
             export OMARCHY_SKIP_BUILDER_IMAGE=1
             echo "==> Builder image: pulled $published"
           fi
-          if [[ -n "${NSC_CACHE_PATH:-}" && -d "$NSC_CACHE_PATH" ]]; then
-            export OMARCHY_CCACHE_DIR="$NSC_CACHE_PATH/ccache/master/$TARGET_ARCH/$PACKAGE"
-          else
-            export OMARCHY_CCACHE_DIR="$RUNNER_TEMP/ccache"
-          fi
+          export OMARCHY_CCACHE_DIR="$RUNNER_TEMP/ccache"
           mkdir -p "$OMARCHY_CCACHE_DIR"
           # The builder container runs as uid 1000 while GitHub/Namespace runners
           # may run as uid 1001; prepare this dedicated CI cache dir for builder.
           sudo chown -R 1000:1000 "$OMARCHY_CCACHE_DIR"
-          export OMARCHY_CCACHE_MAXSIZE="2G"
+          # Room for one whole kernel. A smaller cache drops objects as it fills.
+          export OMARCHY_CCACHE_MAXSIZE="8G"
           export OMARCHY_FORCE_BUILD=true
           bin/build --mirror edge --arch "$TARGET_ARCH" --package "$PACKAGE"
+          sudo tar -cf "$RUNNER_TEMP/ccache.tar" -C "$OMARCHY_CCACHE_DIR" --exclude=./tmp .
+      - name: Upload the ccache
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: kernel-ccache-${{ matrix.package }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/ccache.tar
+          if-no-files-found: error
+          # ccache compresses its files already.
+          compression-level: 0
+          retention-days: 14

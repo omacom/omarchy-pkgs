@@ -602,6 +602,9 @@ build_package() {
       export CCACHE_SLOPPINESS="include_file_ctime,include_file_mtime"
       export CCACHE_READONLY=1
       export CCACHE_TEMPDIR=/tmp/ccache-tmp
+      # A read-only cache keeps no counters, so `ccache -s` would print the
+      # numbers of the run that filled it.
+      export CCACHE_STATSLOG=/tmp/ccache-tmp/stats.log
       export PATH="/usr/lib/ccache/bin:$PATH"
       echo "    ccache enabled (read-only): $CCACHE_DIR"
     elif [[ -w "$OMARCHY_CCACHE_DIR" ]]; then
@@ -623,7 +626,11 @@ build_package() {
   local makepkg_rc=0
   PACMAN=/usr/local/bin/pacman-for-makepkg makepkg "${makepkg_flags[@]}" || makepkg_rc=$?
   if (( use_ccache )); then
-    ccache -s || true
+    if [[ -n "${CCACHE_STATSLOG:-}" ]]; then
+      ccache --show-log-stats || true
+    else
+      ccache -s || true
+    fi
   fi
 
   if (( makepkg_rc == 0 )); then
