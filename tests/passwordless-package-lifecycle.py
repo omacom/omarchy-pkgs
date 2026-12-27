@@ -87,8 +87,8 @@ fixture_rm() {
 }
 _etc_overrides_apply() { :; }
 _package_dir_modes_repair() { :; }
-_cix_audio_hold() { :; }
-_cix_audio_restore() { :; }
+_cix_audio_save() { :; }
+_cix_audio_clear() { :; }
 '''
 
 
