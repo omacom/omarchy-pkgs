@@ -34,6 +34,15 @@ exception: its aarch64 build cross-compiles on a droplet too
 - **The controller deletes droplets** that are powered off, older than
   `MAX_AGE_MINUTES`, or still provisioning after `MAX_BOOT_MINUTES`, and
   replaces a stuck one in the same tick.
+- **A circuit breaker stops droplet churn on broken boots.** If
+  `RAPID_OFF_THRESHOLD` (default `5`) droplets are reaped as `status=off`
+  within `RAPID_OFF_MAX_AGE_MINUTES` (default `4`, measured at reap time to
+  include up to one minute of polling delay) over `RAPID_OFF_WINDOW_SECONDS`
+  (default `1200`) while zero runners across both pools are busy, the
+  controller pauses creating new droplets for `RAPID_OFF_COOLDOWN_SECONDS`
+  (default `900`) while continuing to reap dead droplets. State lives next to
+  `LOCK` (`${LOCK}.breaker`), resets automatically when any runner is busy or
+  when the cooldown expires, and can be cleared early by removing that file.
 - **Sizes and regions fall back.** Each tick tries every size in `SIZES`, in
   every region DigitalOcean lists it in stock. `REGIONS` only sets which
   regions go first. A refused create is logged with DigitalOcean's message.
@@ -59,6 +68,8 @@ systemctl list-timers omarchy-controller.timer      # Is it ticking
 | `no size in '<sizes>' can be created in any region` | Every create was refused. Read the `refused:` lines above it for why: out of stock (add a size to `SIZES`), or the account's droplet limit |
 | `at cap (<live>/<max>, <busy> busy) with <queued> queued` | `MAX_DROPLETS` is reached. Raise it if the queue is long |
 | `deleting droplet <id> (status=<status> age=<n>m)` | Reaping a finished, old or stuck droplet |
+| `circuit breaker open: ...` | Droplets are powering off within `RAPID_OFF_MAX_AGE_MINUTES` with no busy runners; creation is paused for `RAPID_OFF_COOLDOWN_SECONDS` (remove `/run/omarchy-controller/lock.breaker` to resume early after fixing the cause) |
+| `circuit breaker closed: cooldown expired, resuming droplet creation` | Cooldown ended; the controller is creating droplets again |
 
 Check the pool from anywhere:
 
@@ -91,6 +102,10 @@ Edit `/etc/omarchy-controller.env` on the box. The next tick reads it.
 | `REGIONS` | empty | Regions to try first; empty means any |
 | `MAX_AGE_MINUTES` | 265 | Delete a droplet older than this. Must exceed the longest builder job `timeout-minutes` plus `MAX_BOOT_MINUTES` and teardown headroom; on existing controller boxes seeded with `200` in `/etc/omarchy-controller.env`, raise it to `265` first or remove the line after the controller pulls the new default |
 | `MAX_BOOT_MINUTES` | 10 | Delete a droplet still provisioning after this |
+| `RAPID_OFF_MAX_AGE_MINUTES` | 4 (`controller.sh` default) | Count a `status=off` droplet as a rapid failure when its age at reap time (including up to 1m polling delay) is at most this many minutes |
+| `RAPID_OFF_WINDOW_SECONDS` | 1200 (`controller.sh` default) | Sliding window for counting rapid-off droplets (wide enough to trip single-slot pools like `MAX_LARGE_DROPLETS=1`) |
+| `RAPID_OFF_THRESHOLD` | 5 (`controller.sh` default) | Rapid-off droplets within the window (with zero busy runners) that open the circuit breaker |
+| `RAPID_OFF_COOLDOWN_SECONDS` | 900 (`controller.sh` default) | How long to pause droplet creation after the circuit breaker opens |
 | `DO_SSH_KEYS` | Ryan, DHH and Emir's account key IDs (overridden when `DO_SSH_KEYS` is passed to `create.sh`) | Attached to every builder. Without one, DigitalOcean emails a root password per builder |
 
 ### Change the controller
