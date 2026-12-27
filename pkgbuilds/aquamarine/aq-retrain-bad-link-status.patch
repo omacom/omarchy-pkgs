@@ -1,4 +1,4 @@
-From 3c28cfbffb7ac11983f4b0c83368464672bd765c Mon Sep 17 00:00:00 2001
+From d693dc7215cc32e165a142145070191a30333fb6 Mon Sep 17 00:00:00 2001
 From: Shawn Yeager <shawnyeager@users.noreply.github.com>
 Date: Sat, 26 Dec 2026 19:49:43 -0600
 Subject: [PATCH] drm: retrain link on hotplug when link-status is BAD
@@ -33,16 +33,16 @@ Check link-status on connected, active outputs during recheckOutputs():
   link_status = DRM_MODE_LINK_STATUS_GOOD, and reset link-status on
   legacy modesets.
 ---
- src/backend/drm/DRM.cpp         | 236 ++++++++++++++++++++++++++++++++
- src/backend/drm/impl/Atomic.cpp |  31 +++--
- src/backend/drm/impl/Legacy.cpp |   5 +
- 3 files changed, 260 insertions(+), 12 deletions(-)
+ src/backend/drm/DRM.cpp         | 281 ++++++++++++++++++++++++++++++++
+ src/backend/drm/impl/Atomic.cpp |  38 +++--
+ src/backend/drm/impl/Legacy.cpp |  11 ++
+ 3 files changed, 318 insertions(+), 12 deletions(-)
 
 diff --git a/src/backend/drm/DRM.cpp b/src/backend/drm/DRM.cpp
-index 12d5149..f8ad57d 100644
+index 12d5149..39cda14 100644
 --- a/src/backend/drm/DRM.cpp
 +++ b/src/backend/drm/DRM.cpp
-@@ -51,6 +51,65 @@ using namespace Hyprutils::Memory;
+@@ -51,6 +51,87 @@ using namespace Hyprutils::Memory;
  using namespace Hyprutils::Math;
  #define SP CSharedPointer
  
@@ -50,6 +50,28 @@ index 12d5149..f8ad57d 100644
 +static constexpr auto   LINK_RETRAIN_WINDOW       = std::chrono::seconds(10);
 +
 +using LinkRetrainTimestamps = std::deque<std::chrono::steady_clock::time_point>;
++
++static thread_local bool* g_drmModesetSubmitted = nullptr;
++
++struct SModesetSubmissionTracker {
++    bool        submitted = false;
++    bool* const prevFlag;
++
++    SModesetSubmissionTracker() : prevFlag(g_drmModesetSubmitted) {
++        g_drmModesetSubmitted = &submitted;
++    }
++
++    ~SModesetSubmissionTracker() {
++        g_drmModesetSubmitted = prevFlag;
++    }
++};
++
++namespace Aquamarine {
++    [[gnu::visibility("hidden")]] void noteDRMModesetSubmission() {
++        if (g_drmModesetSubmitted)
++            *g_drmModesetSubmitted = true;
++    }
++}
 +
 +static std::unordered_map<const CDRMBackend*, std::unordered_map<uint32_t, LinkRetrainTimestamps>>& linkRetrainStates() {
 +    static std::unordered_map<const CDRMBackend*, std::unordered_map<uint32_t, LinkRetrainTimestamps>> states;
@@ -108,7 +130,7 @@ index 12d5149..f8ad57d 100644
  static bool shouldSubmitCTM(SP<SDRMConnector> connector, const COutputState::SInternalState& state, bool modeset) {
      if (state.committed & COutputState::AQ_OUTPUT_STATE_CTM)
          return true;
-@@ -411,6 +470,7 @@ std::vector<SP<CDRMBackend>> Aquamarine::CDRMBackend::attempt(SP<CBackend> backe
+@@ -411,6 +492,7 @@ std::vector<SP<CDRMBackend>> Aquamarine::CDRMBackend::attempt(SP<CBackend> backe
  }
  
  Aquamarine::CDRMBackend::~CDRMBackend() {
@@ -116,7 +138,7 @@ index 12d5149..f8ad57d 100644
      stopCommitThread();
  
      for (auto& conn : connectors) {
-@@ -1270,8 +1330,13 @@ void Aquamarine::CDRMBackend::recheckOutputs() {
+@@ -1270,8 +1352,13 @@ void Aquamarine::CDRMBackend::recheckOutputs() {
      scanConnectors();
      markRedundantTiles();
  
@@ -130,7 +152,7 @@ index 12d5149..f8ad57d 100644
          if (conn->status != DRM_MODE_CONNECTED && conn->output) {
              backend->log(AQ_LOG_DEBUG, std::format("drm: Connector {} disconnected", conn->szName));
              conn->disconnect();
-@@ -1291,6 +1356,49 @@ void Aquamarine::CDRMBackend::recheckOutputs() {
+@@ -1291,6 +1378,50 @@ void Aquamarine::CDRMBackend::recheckOutputs() {
              backend->log(AQ_LOG_DEBUG, std::format("drm: Disconnecting tiling-redundant connector {}", conn->szName));
              conn->disconnect();
          }
@@ -149,7 +171,7 @@ index 12d5149..f8ad57d 100644
 +                                                 MAX_LINK_RETRAIN_ATTEMPTS));
 +                    } else {
 +                        const auto& STATE      = conn->output->state->state();
-+                        const auto  MODE       = STATE.customMode ? STATE.customMode : STATE.mode;
++                        const auto  MODE       = STATE.customMode ? SP<SOutputMode>{} : STATE.mode.lock();
 +                        bool        modePruned = false;
 +
 +                        if (MODE && MODE->modeInfo.has_value()) {
@@ -162,10 +184,11 @@ index 12d5149..f8ad57d 100644
 +                        }
 +
 +                        if (modePruned) {
-+                            const auto attempt = recordLinkRetrainSubmission(this, conn->id, now);
-+                            backend->log(AQ_LOG_DEBUG, std::format("drm: Connector {} link-status BAD and active mode pruned, reconnecting (attempt {}/{})", conn->szName, attempt,
-+                                                                   MAX_LINK_RETRAIN_ATTEMPTS));
++                            backend->log(AQ_LOG_DEBUG, std::format("drm: Connector {} link-status BAD and active mode pruned, reconnecting", conn->szName));
++                            SModesetSubmissionTracker tracker;
 +                            conn->disconnect();
++                            if (tracker.submitted)
++                                recordLinkRetrainSubmission(this, conn->id, now);
 +                            if (!handedOff())
 +                                conn->status = DRM_MODE_CONNECTED;
 +                        } else {
@@ -180,16 +203,20 @@ index 12d5149..f8ad57d 100644
      }
  
      recheckCRTCs();
-@@ -1318,6 +1426,134 @@ void Aquamarine::CDRMBackend::recheckOutputs() {
+@@ -1318,6 +1449,156 @@ void Aquamarine::CDRMBackend::recheckOutputs() {
          }
      }
  
++    const auto canRetrainConnector = [](const SP<SDRMConnector>& conn) {
++        return conn->status == DRM_MODE_CONNECTED && conn->crtc && conn->output && conn->output->enabledState && !conn->output->lease;
++    };
++
 +    std::vector<SP<SDRMConnector>> needsStateReset;
 +    for (const auto& conn : badLinkConnectors) {
 +        if (!backend->session || !sessionActive())
 +            break;
 +
-+        if (conn->status != DRM_MODE_CONNECTED || !conn->crtc || !conn->output || !conn->output->enabledState || conn->output->lease)
++        if (!canRetrainConnector(conn))
 +            continue;
 +
 +        cancelAsyncOutput(conn->output.get(), true);
@@ -199,7 +226,7 @@ index 12d5149..f8ad57d 100644
 +        if (!backend->session || !sessionActive())
 +            break;
 +
-+        if (conn->status != DRM_MODE_CONNECTED || !conn->crtc || !conn->output || !conn->output->enabledState || conn->output->lease)
++        if (!canRetrainConnector(conn))
 +            continue;
 +
 +        bool retrained = false;
@@ -218,7 +245,7 @@ index 12d5149..f8ad57d 100644
 +                break;
 +            }
 +
-+            if (conn->status != DRM_MODE_CONNECTED || !conn->crtc || !conn->output || !conn->output->enabledState || conn->output->lease)
++            if (!canRetrainConnector(conn))
 +                continue;
 +
 +            const auto& STATE = conn->output->state->state();
@@ -276,23 +303,41 @@ index 12d5149..f8ad57d 100644
 +            if (SENDS_HDR)
 +                data.hdrMetadata = STATE.hdrMetadata;
 +
-+            if (conn->crtc->pendingCursor && (data.committed & COutputState::AQ_OUTPUT_STATE_CURSOR_SHAPE))
-+                data.cursorFB = conn->crtc->pendingCursor;
-+            else if (conn->crtc->cursor)
++            if (data.committed & COutputState::AQ_OUTPUT_STATE_CURSOR_SHAPE) {
++                if (conn->crtc->pendingCursor)
++                    data.cursorFB = conn->crtc->pendingCursor;
++                else if (conn->crtc->cursor)
++                    data.cursorFB = conn->crtc->cursor->front;
++            } else if (conn->crtc->cursor && conn->crtc->cursor->backSet) {
++                // invalidateFrame() discarded the flip event for an already-submitted cursor change
++                // (or hide); re-submit back with CURSOR_SHAPE so applyCommit/onPresent promote it
++                // instead of retiring a buffer the cursor plane is still scanning out.
++                data.committed |= COutputState::AQ_OUTPUT_STATE_CURSOR_SHAPE;
++                data.cursorFB      = conn->crtc->cursor->back;
++                data.cursorVisible = conn->crtc->cursor->back != nullptr;
++            } else if (conn->crtc->cursor) {
 +                data.cursorFB = conn->crtc->cursor->front;
++            }
 +
-+            if (data.cursorFB && (data.cursorFB->dead || data.cursorFB->buffer.expired() || data.cursorFB->buffer->dmabuf().modifier == DRM_FORMAT_MOD_INVALID))
-+                data.cursorFB = nullptr;
++            if (data.cursorFB && (data.cursorFB->dead || data.cursorFB->buffer.expired() || data.cursorFB->buffer->dmabuf().modifier == DRM_FORMAT_MOD_INVALID)) {
++                data.cursorFB      = nullptr;
++                data.cursorVisible = false;
++            }
 +
 +            conn->adoptedMode.reset();
 +
-+            const auto attempt = recordLinkRetrainSubmission(this, conn->id, submitNow);
-+            backend->log(AQ_LOG_DEBUG,
-+                         std::format("drm: Connector {} has link-status BAD, retraining link (attempt {}/{})", conn->szName, attempt, MAX_LINK_RETRAIN_ATTEMPTS));
++            backend->log(AQ_LOG_DEBUG, std::format("drm: Connector {} has link-status BAD, retraining link", conn->szName));
 +
++            SModesetSubmissionTracker tracker;
 +            retrained = conn->commitState(data);
-+            if (!retrained)
-+                backend->log(AQ_LOG_ERROR, std::format("drm: Connector {} link retrain modeset failed", conn->szName));
++            if (tracker.submitted) {
++                const auto attempt = recordLinkRetrainSubmission(this, conn->id, submitNow);
++                if (!retrained)
++                    backend->log(AQ_LOG_ERROR,
++                                 std::format("drm: Connector {} link retrain modeset failed (attempt {}/{})", conn->szName, attempt, MAX_LINK_RETRAIN_ATTEMPTS));
++            } else if (!retrained) {
++                backend->log(AQ_LOG_ERROR, std::format("drm: Connector {} link retrain modeset failed before DRM commit", conn->szName));
++            }
 +        }
 +
 +        if (!backend->session || !sessionActive())
@@ -316,13 +361,17 @@ index 12d5149..f8ad57d 100644
          backend->log(AQ_LOG_ERROR, std::format("drm: Failed to update renderer state for {}", gpu->path));
  }
 diff --git a/src/backend/drm/impl/Atomic.cpp b/src/backend/drm/impl/Atomic.cpp
-index d7182f0..a6f9129 100644
+index d7182f0..5a9a3db 100644
 --- a/src/backend/drm/impl/Atomic.cpp
 +++ b/src/backend/drm/impl/Atomic.cpp
-@@ -16,6 +16,16 @@ using namespace Hyprutils::Memory;
+@@ -16,6 +16,20 @@ using namespace Hyprutils::Memory;
  using namespace Hyprutils::Math;
  #define SP CSharedPointer
  
++namespace Aquamarine {
++    [[gnu::visibility("hidden")]] void noteDRMModesetSubmission();
++}
++
 +static bool connectorModeDiffers(SP<SDRMConnector> connector, const drmModeModeInfo& mode) {
 +    drmModeModeInfo* currentMode = connector->getCurrentMode();
 +    if (!currentMode)
@@ -336,7 +385,7 @@ index d7182f0..a6f9129 100644
  Aquamarine::CDRMAtomicRequest::CDRMAtomicRequest(Hyprutils::Memory::CWeakPointer<CDRMBackend> backend_) : backend(backend_), req(drmModeAtomicAlloc()) {
      if (!req)
          failed = true;
-@@ -220,16 +230,13 @@ void Aquamarine::CDRMAtomicRequest::addConnector(Hyprutils::Memory::CSharedPoint
+@@ -220,16 +234,13 @@ void Aquamarine::CDRMAtomicRequest::addConnector(Hyprutils::Memory::CSharedPoint
      bool           maxBpcEmitted  = false;
  
      if (enable) {
@@ -358,7 +407,17 @@ index d7182f0..a6f9129 100644
          // Setup HDR
          if (connector->props.values.max_bpc && connector->maxBpcBounds.at(0) && connector->maxBpcBounds.at(1) && !connector->maxBpcFailed) {
              // max_bpc should not follow the scanout buffer format, and should instead always follow what we set in monitor specific configs.
-@@ -485,13 +492,13 @@ void Aquamarine::CDRMAtomicImpl::finalizeAsync(CDRMAtomicRequest& request, SP<SD
+@@ -378,6 +389,9 @@ bool Aquamarine::CDRMAtomicRequest::commit(uint32_t flagssss) {
+     const bool WANTSFLIP = conn && conn->crtc && (flagssss & DRM_MODE_PAGE_FLIP_EVENT) && !(flagssss & DRM_MODE_ATOMIC_TEST_ONLY);
+     const auto FLIPID    = WANTSFLIP ? conn->crtc->armPageFlip(conn, flagssss & DRM_MODE_PAGE_FLIP_ASYNC) : uintptr_t{0};
+ 
++    if ((flagssss & DRM_MODE_ATOMIC_ALLOW_MODESET) && !(flagssss & DRM_MODE_ATOMIC_TEST_ONLY))
++        noteDRMModesetSubmission();
++
+     if (auto ret = drmModeAtomicCommit(backend->gpu->fd, req, flagssss, rc<void*>(FLIPID)); ret) {
+         backend->log((flagssss & DRM_MODE_ATOMIC_TEST_ONLY) ? AQ_LOG_DEBUG : AQ_LOG_ERROR,
+                      std::format("atomic drm request: failed to commit: {}, flags: {}", strerror(ret == -1 ? errno : -ret), flagsToStr(flagssss)));
+@@ -485,13 +499,13 @@ void Aquamarine::CDRMAtomicImpl::finalizeAsync(CDRMAtomicRequest& request, SP<SD
  
  bool Aquamarine::CDRMAtomicImpl::prepareConnector(Hyprutils::Memory::CSharedPointer<SDRMConnector> connector, SDRMConnectorCommitData& data) {
      const auto& STATE  = data.outputState;
@@ -377,10 +436,21 @@ index d7182f0..a6f9129 100644
                  connector->backend->backend->log(AQ_LOG_ERROR, "atomic drm: failed to create a modeset blob");
                  return false;
 diff --git a/src/backend/drm/impl/Legacy.cpp b/src/backend/drm/impl/Legacy.cpp
-index 5c30486..19ff5b5 100644
+index 5c30486..e32fd8d 100644
 --- a/src/backend/drm/impl/Legacy.cpp
 +++ b/src/backend/drm/impl/Legacy.cpp
-@@ -45,6 +45,11 @@ bool Aquamarine::CDRMLegacyImpl::commitInternal(Hyprutils::Memory::CSharedPointe
+@@ -10,6 +10,10 @@ using namespace Hyprutils::Memory;
+ using namespace Hyprutils::Math;
+ #define SP CSharedPointer
+ 
++namespace Aquamarine {
++    [[gnu::visibility("hidden")]] void noteDRMModesetSubmission();
++}
++
+ Aquamarine::CDRMLegacyImpl::CDRMLegacyImpl(Hyprutils::Memory::CSharedPointer<CDRMBackend> backend_) : backend(backend_) {
+     ;
+ }
+@@ -45,6 +49,11 @@ bool Aquamarine::CDRMLegacyImpl::commitInternal(Hyprutils::Memory::CSharedPointe
              return false;
          }
  
@@ -392,6 +462,15 @@ index 5c30486..19ff5b5 100644
          std::vector<uint32_t> connectors;
          drmModeModeInfo*      mode = nullptr;
          if (enable) {
+@@ -59,6 +68,8 @@ bool Aquamarine::CDRMLegacyImpl::commitInternal(Hyprutils::Memory::CSharedPointe
+         } else
+             connector->backend->backend->log(AQ_LOG_DEBUG, "legacy drm: Modesetting CRTC, mode null");
+ 
++        noteDRMModesetSubmission();
++
+         if (auto ret = drmModeSetCrtc(connector->backend->gpu->fd, connector->crtc->id, mainFB ? mainFB->id : -1, 0, 0, connectors.data(), connectors.size(), mode); ret) {
+             connector->backend->backend->log(AQ_LOG_ERROR, std::format("legacy drm: drmModeSetCrtc failed: {}", strerror(-ret)));
+             return false;
 -- 
 2.98.0
 
