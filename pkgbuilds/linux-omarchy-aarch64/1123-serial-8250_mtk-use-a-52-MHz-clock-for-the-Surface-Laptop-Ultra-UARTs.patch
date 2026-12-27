@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Teo Casares <196403899+teo-casares@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 12:50:00 -0300
+Subject: [PATCH] serial: 8250_mtk: use a 52 MHz clock for the Surface Laptop
+ Ultra UARTs
+
+On ACPI there is no clock to ask for the UART's rate, so the driver
+assumes 26 MHz. On the Microsoft Surface Laptop Ultra (NVIDIA N1x) the
+NVDA0240 UART the firmware enables, \_SB.COM3, runs from a 52 MHz
+clock, so every rate set on it comes out twice as fast as asked.
+
+The Surface System Aggregator Module (MSHW0084) sits behind that UART
+at 4 Mbaud. At 26 MHz the driver programs 6 clocks per bit, which is
+8.7 Mbaud on the real clock before the fractional divider it also sets,
+and the EC never answers (surface_serial_hub: "failed to get firmware
+version", error -110), so there is no battery, AC adapter, platform
+profile, fan or thermal sensor. A sweep of the divider registers found
+the EC answers only between 12.3 and 13.3 UART clocks per bit at
+4 Mbaud, i.e. a clock of about 52 MHz. With 52 MHz and the previous
+patch the driver programs HIGHS 3, DLL 1, SAMPLE_COUNT 12 and no
+fraction: 13 clocks per bit.
+
+The firmware's _CRS has no clock and its SPCR leaves the UART clock
+frequency at 0, so there is nothing better to read. Use 52 MHz when
+there is no clock to ask, the device is NVDA0240 and DMI names a
+Surface Laptop Ultra. The rate is only known for this laptop, so
+NVDA0240 on every other machine keeps 26 MHz, and so does MTKI0511.
+A UART with a clock is not affected.
+
+The EC link has run on these register values on a Surface Laptop Ultra
+2115 (UEFI 7.1.0), where an out-of-tree module corrects the port's
+clock after the driver has probed, and the EC reports firmware
+6.68.102. This patch has not been booted there yet.
+
+This needs "serial: 8250_mtk: fix the fractional divider for clocks
+above 42.9 MHz"; without it the fractional divider is wrong at 52 MHz.
+
+Assisted-by: Claude Fable 5.2
+---
+ drivers/tty/serial/8250/8250_mtk.c | 30 +++++++++++++++++++++++++++++-
+ 1 file changed, 29 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/tty/serial/8250/8250_mtk.c b/drivers/tty/serial/8250/8250_mtk.c
+index 33993b7..b74c37e 100644
+--- a/drivers/tty/serial/8250/8250_mtk.c
++++ b/drivers/tty/serial/8250/8250_mtk.c
+@@ -17,8 +17,10 @@
+ #include <linux/pm_runtime.h>
+ #include <linux/serial_8250.h>
+ #include <linux/serial_reg.h>
++#include <linux/acpi.h>
+ #include <linux/console.h>
+ #include <linux/dma-mapping.h>
++#include <linux/dmi.h>
+ #include <linux/tty.h>
+ #include <linux/tty_flip.h>
+ #include <linux/units.h>
+@@ -522,6 +524,32 @@ static int mtk8250_probe_of(struct platform_device *pdev, struct uart_port *p,
+ 	return 0;
+ }
+ 
++/*
++ * On ACPI there is no clock to ask for the rate, so the driver assumes
++ * 26 MHz. On the Microsoft Surface Laptop Ultra the NVDA0240 UARTs run from
++ * a 52 MHz clock. DMI_MATCH() matches a substring: that laptop reports the
++ * product name "Microsoft Surface Laptop Ultra".
++ */
++static const struct dmi_system_id mtk8250_nvda0240_52mhz_dmi[] = {
++	{
++		.matches = {
++			DMI_MATCH(DMI_SYS_VENDOR, "Microsoft Corporation"),
++			DMI_MATCH(DMI_PRODUCT_NAME, "Surface Laptop Ultra"),
++		},
++	},
++	{ }
++};
++
++static unsigned int mtk8250_fallback_uartclk(struct device *dev)
++{
++	if (has_acpi_companion(dev) &&
++	    acpi_dev_hid_uid_match(ACPI_COMPANION(dev), "NVDA0240", NULL) &&
++	    dmi_check_system(mtk8250_nvda0240_52mhz_dmi))
++		return 52 * HZ_PER_MHZ;
++
++	return 26 * HZ_PER_MHZ;
++}
++
+ static int mtk8250_probe(struct platform_device *pdev)
+ {
+ 	struct uart_8250_port uart = {};
+@@ -574,7 +602,7 @@ static int mtk8250_probe(struct platform_device *pdev)
+ 	uart.port.set_termios = mtk8250_set_termios;
+ 	uart.port.uartclk = clk_get_rate(data->uart_clk);
+ 	if (!uart.port.uartclk)
+-		uart.port.uartclk = 26 * HZ_PER_MHZ;
++		uart.port.uartclk = mtk8250_fallback_uartclk(&pdev->dev);
+ #ifdef CONFIG_SERIAL_8250_DMA
+ 	if (data->dma)
+ 		uart.dma = data->dma;
