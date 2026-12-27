@@ -1,0 +1,92 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pawosc <pawoscil@gmail.com>
+Date: Wed, 9 Dec 2026 09:22:37 +0100
+Subject: [PATCH] drm/msm/dp: reset a stuck PSR state machine before eDP link
+ training
+
+Disabling the eDP CRTC while it is in self refresh takes the
+msm_edp_bridge_atomic_disable() path that exits PSR and returns, with no
+video reaching the controller. The PSR exit then never completes:
+REG_PSR_CMD stays 0xf0a12 (PSR_EXIT plus bit 4, which the hardware
+clears by itself after every normal exit), and neither the DP software
+reset nor runtime suspend clears it.
+
+On the next enable, link training times out waiting for the training
+state bit (STATE_CTRL 0x1, MAINLINK_READY 0x402), all retries fail with
+-ETIMEDOUT and msm_dp_display_atomic_enable() gives up. On a Surface Pro
+11 (X1E80100) with an external monitor attached this happens on every
+Type Cover close/open with msm.psr_enabled=1: closing the cover disables
+eDP-1 out of self refresh, and opening it hard-resets the machine.
+
+Writing PSR_CMD alone does not clear the state; clearing PSR1_SUPPORTED
+in PSR_CONFIG does. Do that before training the eDP link when a PSR
+command is still pending. msm_dp_display_post_enable() sets
+PSR1_SUPPORTED again once the link is up.
+
+Tested on a Surface Pro 11 OLED: hyprctl disable/enable of eDP-1 while
+in self refresh and three real cover close/open cycles. Every re-enable
+finds PSR_CMD 0xf0a12, trains the link on the first attempt and PSR keeps
+working afterwards.
+
+Assisted-by: Claude Opus 5.5
+Signed-off-by: pawosc <pawoscil@gmail.com>
+---
+ drivers/gpu/drm/msm/dp/dp_ctrl.c | 35 ++++++++++++++++++++++++++++++++
+ 1 file changed, 35 insertions(+)
+
+diff --git a/drivers/gpu/drm/msm/dp/dp_ctrl.c b/drivers/gpu/drm/msm/dp/dp_ctrl.c
+index 65f3702b5..510be4c37 100644
+--- a/drivers/gpu/drm/msm/dp/dp_ctrl.c
++++ b/drivers/gpu/drm/msm/dp/dp_ctrl.c
+@@ -2961,6 +2961,38 @@ static bool msm_dp_ctrl_channel_eq_ok(struct msm_dp_ctrl_private *ctrl)
+ 	return drm_dp_channel_eq_ok(link_status, num_lanes);
+ }
+ 
++/*
++ * Disabling the eDP CRTC straight out of self refresh exits PSR with no video
++ * reaching the controller (msm_edp_bridge_atomic_disable()), so the exit never
++ * completes: PSR_CMD keeps PSR_EXIT (and bit 4, which the hardware clears on
++ * its own once a normal exit is done) set. The DP software reset and runtime
++ * suspend leave that state in place, and the next link training then times
++ * out waiting for the training state bit (MAINLINK_READY). The eDP enable
++ * fails and, on X1E80100, the SoC resets once DPU starts scanning out.
++ *
++ * Writing PSR_CMD alone does not clear it; turning the PSR1 function off does.
++ * msm_dp_display_post_enable() turns it back on once the link is trained.
++ */
++static void msm_dp_ctrl_psr_reset_stuck(struct msm_dp_ctrl_private *ctrl,
++					struct msm_dp_panel *panel)
++{
++	u32 cmd, cfg;
++
++	if (!panel->psr_cap.version)
++		return;
++
++	cmd = msm_dp_read_link(ctrl, REG_PSR_CMD);
++	if (!(cmd & (PSR_ENTER | PSR_EXIT)))
++		return;
++
++	cfg = msm_dp_read_link(ctrl, REG_PSR_CONFIG);
++	msm_dp_write_link(ctrl, REG_PSR_CONFIG, cfg & ~PSR1_SUPPORTED);
++	msm_dp_write_link(ctrl, REG_PSR_CMD, cmd & ~(PSR_ENTER | PSR_EXIT | BIT(4)));
++
++	drm_dbg_dp(ctrl->drm_dev, "reset stuck PSR: PSR_CMD %#x -> %#x\n",
++		   cmd, msm_dp_read_link(ctrl, REG_PSR_CMD));
++}
++
+ int msm_dp_ctrl_on_link(struct msm_dp_ctrl *msm_dp_ctrl,
+ 			struct msm_dp_panel *panel)
+ {
+@@ -3032,6 +3064,9 @@ int msm_dp_ctrl_on_link(struct msm_dp_ctrl *msm_dp_ctrl,
+ 	if (rc)
+ 		return rc;
+ 
++	if (is_edp)
++		msm_dp_ctrl_psr_reset_stuck(ctrl, panel);
++
+ 	ctrl->lttpr_eq_tps3 = false;
+ 
+ 	while (--link_train_max_retries) {
+-- 
+2.56.1
+

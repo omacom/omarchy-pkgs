@@ -1,0 +1,56 @@
+#!/bin/bash
+# Import the sensor profile from the owner's copy of the Surface driver MSI.
+# Do this once on the machine, outside of the package build and service start.
+set -euo pipefail
+umask 077
+
+compatible=${SL8_SENSORS_COMPATIBLE:-/proc/device-tree/compatible}
+state=${SL8_SENSORS_STATE:-/var/lib/surface-laptop-8-sensors}
+msi_sha256=e888288deb0e5f25322a118d2b36522df06b25bd56be952cd6fb7b6ffb4f20a0
+config_sha256=31a0644953378dc964ad2d5224a51decb738e86f079acfb35eafe08f5b56570a
+
+die() { printf 'surface-laptop-8-sensors-extract: %s\n' "$*" >&2; exit 1; }
+
+[[ $# == 1 && -f $1 ]] || die "usage: surface-laptop-8-sensors-extract FILE.msi"
+if [[ ! -r $compatible ]] || ! tr '\0' '\n' <"$compatible" | grep -qxE 'microsoft,surface-laptop-8-(13p8|15)'; then
+  die "expected a Surface Laptop 8 (13.8-inch or 15-inch)"
+fi
+[[ $EUID == 0 || -n ${SL8_SENSORS_STATE:-} ]] || die "run as root to write $state"
+
+# Verify a private copy so the input cannot change between hashing and extraction.
+mkdir -p "$state"
+state=$(realpath -- "$state")
+work=$(mktemp -d "$state/.extract.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+cp -- "$1" "$work/driver.msi"
+cd "$work"
+echo "$msi_sha256  driver.msi" | sha256sum --check --status ||
+  die "expected SurfaceLaptop8withSnapdragon_Win11_28000_26.091.10521.0.msi (SHA-256 mismatch)"
+mkdir msi
+msiextract -C msi driver.msi >/dev/null
+
+# Keep the board identifiers. Setup obtains soc_id and revision at boot.
+src=msi/SurfaceUpdate/prosnscfgcrd8480
+mkdir -p source/config source/socinfo
+find "$src" -maxdepth 1 -type f \( -name '*.json' -o -name 'json.lst' -o -name '*.bin' -o -name '*.pb' \) \
+  -exec install -m0644 -t source/config {} +
+tr -d '\r' <"$src/sns_reg_config" >source/sns_reg.conf
+for file in hw_platform platform_subtype platform_subtype_id platform_version; do
+  printf '%s\n' "$(tr -d '\r\n' <"$src/$file")" >"source/socinfo/$file"
+done
+
+while IFS= read -r file; do
+  [[ -z $file || $file == \#* ]] && continue
+  [[ -s source/config/$file ]] || die "missing or empty file in json.lst: $file"
+done < <(tr -d '\r' <source/config/json.lst)
+
+# Only replace the local source after reproducing the entire tested manifest.
+# The daemon's separate root and its writable registry stay untouched.
+(cd source && find . -type f ! -name manifest -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) >source/manifest
+echo "$config_sha256  source/manifest" | sha256sum --check --status || die "unexpected sensor configuration"
+if [[ -d $state/source ]]; then
+  mv -T --exchange source "$state/source"
+else
+  mv -T source "$state/source"
+fi
+echo "Sensor configuration verified and installed in $state/source"

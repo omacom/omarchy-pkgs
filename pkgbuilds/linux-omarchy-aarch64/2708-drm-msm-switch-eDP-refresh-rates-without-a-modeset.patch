@@ -1,0 +1,601 @@
+From 5fdf9dfbccf1925ec0c4dd9d81bd6db018bafc7f Mon Sep 17 00:00:00 2001
+From: "Caleb E." <158400752+FoxesRCool1@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 19:49:50 +0100
+Subject: [PATCH] drm/msm: switch eDP refresh rates without a modeset
+
+Some eDP panels list two modes that differ only in vertical blanking.
+The Surface Laptop 7 13.8" (X1E80100, Sharp LQ138P1JX61) has 2304x1536
+at 120 Hz (vtotal 1579) and at 60 Hz (vtotal 3158), with the same
+466.88 MHz pixel clock and horizontal timing. The same panel on the
+Surface Laptop 8 puts the extra lines in the back porch: its front porch
+is 3 lines in both modes and its back porch 30 or 1609. The panel sets
+MSA_TIMING_PAR_IGNORED. Every switch between the two modes used to be a
+full modeset: the DP bridge chain was torn down, the link retrained and
+the backlight cycled, so the panel went black each time the desktop
+dropped to 60 Hz on battery.
+
+Treat such a change as a timing update instead:
+
+- dp: set MSA_TIMING_PAR_IGNORE_EN (DPCD 0x107 bit 7) at link training
+  on eDP sinks that report MSA_TIMING_PAR_IGNORED, recording it only
+  when the DPCD write succeeds.
+- dp: add msm_dp_vtotal_update_supported() and msm_dp_update_vtotal(),
+  which keep the stored mode and the MSA timing in step without touching
+  the link.
+- dpu: in the CRTC atomic_check, when a lit CRTC driving one video-mode
+  INTF to such a sink gets a mode that differs only in vertical blanking
+  (same pixel clock, horizontal timing, active height and vsync width),
+  clear mode_changed and flag a vertical timing update. The CRTC flush
+  waits until the interface is in its active region, rewrites the INTF
+  timing engine and sets the INTF flush bit, so the new vertical total
+  latches at the next frame boundary while the timing engine keeps
+  running.
+
+msm.edp_seamless_vtotal=0 restores the old full modeset.
+msm.edp_msa_ignore=0 leaves DPCD 0x107 bit 7 clear.
+
+Co-Authored-By: Birk Skyum <birk@omacom.io>
+---
+ drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c      | 85 +++++++++++++++++
+ drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.h      |  9 ++
+ drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c   | 77 +++++++++++++++
+ drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.h   |  5 +
+ .../gpu/drm/msm/disp/dpu1/dpu_encoder_phys.h  |  4 +
+ .../drm/msm/disp/dpu1/dpu_encoder_phys_vid.c  | 93 +++++++++++++++++++
+ drivers/gpu/drm/msm/dp/dp_ctrl.c              | 24 ++++-
+ drivers/gpu/drm/msm/dp/dp_ctrl.h              |  2 +
+ drivers/gpu/drm/msm/dp/dp_display.c           | 43 +++++++++
+ drivers/gpu/drm/msm/msm_drv.h                 | 13 +++
+ 10 files changed, 354 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
+index 44e3c7c..8354665 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
+@@ -1007,6 +1007,20 @@ static void dpu_crtc_atomic_flush(struct drm_crtc *crtc,
+ 		dpu_plane_flush(plane);
+ 	}
+ 
++	/* a vertical blanking change: retime the running interface */
++	if (cstate->vtiming_update || READ_ONCE(dpu_crtc->vtiming_update_pending)) {
++		struct drm_encoder *encoder;
++		bool pending = false;
++
++		drm_for_each_encoder_mask(encoder, crtc->dev,
++					  crtc->state->encoder_mask) {
++			if (dpu_encoder_update_vtiming(encoder,
++						       &crtc->state->adjusted_mode))
++				pending = true;
++		}
++		WRITE_ONCE(dpu_crtc->vtiming_update_pending, pending);
++	}
++
+ 	/* Kickoff will be scheduled by outer layer */
+ }
+ 
+@@ -1182,6 +1196,8 @@ static struct drm_crtc_state *dpu_crtc_duplicate_state(struct drm_crtc *crtc)
+ 	/* duplicate base helper */
+ 	__drm_atomic_helper_crtc_duplicate_state(crtc, &cstate->base);
+ 
++	cstate->vtiming_update = false;
++
+ 	return &cstate->base;
+ }
+ 
+@@ -1211,6 +1227,7 @@ static void dpu_crtc_disable(struct drm_crtc *crtc,
+ 	bool release_bandwidth = false;
+ 
+ 	DRM_DEBUG_KMS("crtc%d\n", crtc->base.id);
++	WRITE_ONCE(dpu_crtc->vtiming_update_pending, false);
+ 
+ 	/* If disable is triggered while in self refresh mode,
+ 	 * reset the encoder software state so that in enable
+@@ -1292,6 +1309,7 @@ static void dpu_crtc_enable(struct drm_crtc *crtc,
+ 	pm_runtime_get_sync(crtc->dev->dev);
+ 
+ 	DRM_DEBUG_KMS("crtc%d\n", crtc->base.id);
++	WRITE_ONCE(dpu_crtc->vtiming_update_pending, false);
+ 
+ 	drm_for_each_encoder_mask(encoder, crtc->dev, crtc->state->encoder_mask) {
+ 		/* in video mode, we hold an extra bandwidth reference
+@@ -1575,6 +1593,64 @@ int dpu_crtc_check_mode_changed(struct drm_crtc_state *old_crtc_state,
+ 	return 0;
+ }
+ 
++/*
++ * Two modes that differ only in vertical blanking: same pixel clock, same
++ * horizontal timing, same active height and vsync width. The extra lines may
++ * be in either porch.
++ */
++static bool dpu_crtc_modes_differ_in_vblank_only(const struct drm_display_mode *a,
++						 const struct drm_display_mode *b)
++{
++	return a->clock == b->clock &&
++	       a->hdisplay == b->hdisplay &&
++	       a->hsync_start == b->hsync_start &&
++	       a->hsync_end == b->hsync_end &&
++	       a->htotal == b->htotal &&
++	       a->hskew == b->hskew &&
++	       a->vdisplay == b->vdisplay &&
++	       a->vsync_end - a->vsync_start == b->vsync_end - b->vsync_start &&
++	       a->vscan == b->vscan &&
++	       a->flags == b->flags &&
++	       a->vtotal != b->vtotal;
++}
++
++/*
++ * A mode change that only stretches or shrinks the vertical blanking of a
++ * lit eDP panel that ignores the MSA timing does not need a modeset: the
++ * pixel clock, the link and the horizontal timing stay, and the interface
++ * timing engine takes the new vertical total at a frame boundary. The DRM
++ * helpers flag every mode change as a modeset, so undo that here, before
++ * resources are reassigned. Same idea as amdgpu's FreeSync video modes.
++ */
++static bool dpu_crtc_vtiming_only_change(struct drm_crtc *crtc,
++					 struct drm_atomic_commit *state,
++					 struct drm_crtc_state *new_state)
++{
++	struct drm_crtc_state *old_state = drm_atomic_get_old_crtc_state(state, crtc);
++	struct drm_encoder *drm_enc;
++
++	if (!old_state || !new_state->mode_changed ||
++	    READ_ONCE(to_dpu_crtc(crtc)->vtiming_update_pending) ||
++	    new_state->active_changed || new_state->connectors_changed ||
++	    !old_state->enable || !old_state->active ||
++	    !new_state->enable || !new_state->active ||
++	    old_state->self_refresh_active || new_state->self_refresh_active ||
++	    old_state->encoder_mask != new_state->encoder_mask ||
++	    hweight32(new_state->encoder_mask) != 1 ||
++	    drm_crtc_in_clone_mode(new_state))
++		return false;
++
++	if (!dpu_crtc_modes_differ_in_vblank_only(&old_state->adjusted_mode,
++						  &new_state->adjusted_mode))
++		return false;
++
++	drm_for_each_encoder_mask(drm_enc, crtc->dev, new_state->encoder_mask)
++		if (!dpu_encoder_can_update_vtiming(drm_enc))
++			return false;
++
++	return true;
++}
++
+ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
+ 		struct drm_atomic_commit *state)
+ {
+@@ -1590,6 +1666,15 @@ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
+ 
+ 	bool needs_dirtyfb = dpu_crtc_needs_dirtyfb(crtc_state);
+ 
++	if (dpu_crtc_vtiming_only_change(crtc, state, crtc_state)) {
++		DRM_DEBUG_ATOMIC("crtc%d: vtotal %d -> %d without a modeset\n",
++				 crtc->base.id,
++				 drm_atomic_get_old_crtc_state(state, crtc)->adjusted_mode.vtotal,
++				 crtc_state->adjusted_mode.vtotal);
++		crtc_state->mode_changed = false;
++		cstate->vtiming_update = true;
++	}
++
+ 	/* don't reallocate resources if only ACTIVE has beeen changed */
+ 	if (crtc_state->mode_changed || crtc_state->connectors_changed ||
+ 	    crtc_state->color_mgmt_changed) {
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.h b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.h
+index 20ac17e..cdae2a3 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.h
+@@ -171,6 +171,12 @@ struct dpu_crtc {
+ 	 * again on the next commit.
+ 	 */
+ 	bool cp_reprogram_pending;
++	/*
++	 * A seamless vertical blanking update timed out waiting for the active
++	 * region; retry on the next commit (or force a full modeset on another
++	 * mode change) and clear on disable.
++	 */
++	bool vtiming_update_pending;
+ 
+ 	struct list_head feature_list;
+ 	struct list_head active_list;
+@@ -232,6 +238,9 @@ struct dpu_crtc_state {
+ 
+ 	enum dpu_crtc_crc_source crc_source;
+ 	int crc_frame_skip_count;
++
++	/* the mode changed only in vertical blanking, applied without a modeset */
++	bool vtiming_update;
+ };
+ 
+ #define to_dpu_crtc_state(x) \
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+index 542ef38..eb10a7d 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+@@ -773,6 +773,83 @@ bool dpu_encoder_needs_modeset(struct drm_encoder *drm_enc, struct drm_atomic_co
+ 	return false;
+ }
+ 
++static bool dpu_edp_seamless_vtotal = true;
++module_param_named(edp_seamless_vtotal, dpu_edp_seamless_vtotal, bool, 0644);
++MODULE_PARM_DESC(edp_seamless_vtotal,
++		 "switch eDP modes that differ only in vertical blanking without a modeset (default true)");
++
++static struct msm_dp *dpu_encoder_get_dp(struct dpu_encoder_virt *dpu_enc)
++{
++	struct msm_drm_private *priv = dpu_enc->base.dev->dev_private;
++
++	if (dpu_enc->disp_info.intf_type != INTF_DP)
++		return NULL;
++
++	return priv->kms->dp[dpu_enc->disp_info.h_tile_instance[0]];
++}
++
++/**
++ * dpu_encoder_can_update_vtiming - check if the running encoder can take a
++ *	mode that differs only in vertical blanking without a modeset
++ * @drm_enc: Pointer to drm encoder structure
++ *
++ * Only a single video mode interface feeding an eDP sink that ignores the
++ * MSA timing parameters qualifies.
++ */
++bool dpu_encoder_can_update_vtiming(struct drm_encoder *drm_enc)
++{
++	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
++	struct dpu_encoder_phys *phys;
++
++	if (!dpu_edp_seamless_vtotal)
++		return false;
++
++	if (dpu_enc->num_phys_encs != 1 || dpu_enc->dsc ||
++	    dpu_enc->disp_info.is_cmd_mode)
++		return false;
++
++	phys = dpu_enc->phys_encs[0];
++	if (!phys || !phys->ops.update_vtiming || !phys->hw_intf || !phys->hw_ctl ||
++	    !phys->hw_intf->ops.get_line_count ||
++	    !phys->hw_intf->ops.setup_timing_gen ||
++	    !phys->hw_ctl->ops.update_pending_flush_intf ||
++	    phys->hw_cdm || phys->split_role != ENC_ROLE_SOLO ||
++	    phys->enable_state != DPU_ENC_ENABLED)
++		return false;
++
++	return msm_dp_vtotal_update_supported(dpu_encoder_get_dp(dpu_enc));
++}
++
++/**
++ * dpu_encoder_update_vtiming - apply a mode that differs only in vertical
++ *	blanking to the running encoder
++ * @drm_enc: Pointer to drm encoder structure
++ * @mode: the new adjusted mode
++ *
++ * The INTF flush that applies the new timing goes out with the next kickoff.
++ */
++int dpu_encoder_update_vtiming(struct drm_encoder *drm_enc,
++			       const struct drm_display_mode *mode)
++{
++	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
++	struct dpu_encoder_phys *phys;
++	struct msm_dp *dp;
++	int ret;
++
++	if (!dpu_encoder_can_update_vtiming(drm_enc))
++		return -EOPNOTSUPP;
++
++	phys = dpu_enc->phys_encs[0];
++	dp = dpu_encoder_get_dp(dpu_enc);
++
++	ret = phys->ops.update_vtiming(phys, mode);
++	if (ret)
++		return ret;
++	if (dp)
++		msm_dp_update_vtotal(dp, mode);
++	return 0;
++}
++
+ static void _dpu_encoder_update_vsync_source(struct dpu_encoder_virt *dpu_enc,
+ 			struct msm_display_info *disp_info)
+ {
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.h b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.h
+index 4942097..a682d56 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.h
+@@ -89,6 +89,11 @@ void dpu_encoder_update_topology(struct drm_encoder *drm_enc,
+ 
+ bool dpu_encoder_needs_modeset(struct drm_encoder *drm_enc, struct drm_atomic_commit *state);
+ 
++bool dpu_encoder_can_update_vtiming(struct drm_encoder *drm_enc);
++
++int dpu_encoder_update_vtiming(struct drm_encoder *drm_enc,
++			       const struct drm_display_mode *mode);
++
+ void dpu_encoder_prepare_wb_job(struct drm_encoder *drm_enc,
+ 		struct drm_writeback_job *job);
+ 
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys.h b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys.h
+index 3740273..167e68b 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys.h
+@@ -90,6 +90,8 @@ struct dpu_encoder_phys;
+  *                              on idle power collapse prepare
+  * @restore:			Restore all the encoder configs.
+  * @get_line_count:		Obtain current vertical line count
++ * @update_vtiming:		Reprogram a running interface for a mode that
++ *				differs only in vertical blanking
+  */
+ 
+ struct dpu_encoder_phys_ops {
+@@ -113,6 +115,8 @@ struct dpu_encoder_phys_ops {
+ 	void (*restore)(struct dpu_encoder_phys *phys);
+ 	int (*get_line_count)(struct dpu_encoder_phys *phys);
+ 	int (*get_frame_count)(struct dpu_encoder_phys *phys);
++	int (*update_vtiming)(struct dpu_encoder_phys *phys,
++			      const struct drm_display_mode *mode);
+ 	void (*prepare_wb_job)(struct dpu_encoder_phys *phys_enc,
+ 			struct drm_writeback_job *job);
+ 	void (*cleanup_wb_job)(struct dpu_encoder_phys *phys_enc,
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
+index fb7ab69..f0c0164 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
+@@ -766,6 +766,98 @@ static int dpu_encoder_phys_vid_get_frame_count(
+ 	return s.frame_count;
+ }
+ 
++/*
++ * Wait until the running timing engine is in the active region and at least
++ * a few lines away from its end, so the new timing written next is complete
++ * well before the frame boundary at which the flushed registers latch. The
++ * same rule as the downstream SDE driver's porch-based dynamic refresh.
++ */
++static int dpu_encoder_phys_vid_wait_for_active(struct dpu_encoder_phys *phys_enc,
++						int *line, unsigned int *polls)
++{
++	const struct drm_display_mode *mode = &phys_enc->cached_mode;
++	struct dpu_hw_intf *intf = phys_enc->hw_intf;
++	struct dpu_hw_intf_timing_params t;
++	u32 v_inactive, v_end, frame_us, poll_us, wait_us, i, max_polls;
++
++	*line = -1;
++	*polls = 0;
++
++	if (!intf->ops.get_line_count || !mode->clock || !mode->htotal || !mode->vtotal)
++		return -EINVAL;
++
++	/* the interface counts lines from the start of vsync */
++	drm_mode_to_intf_timing_params(phys_enc, mode, &t);
++	v_inactive = t.vsync_pulse_width + t.v_back_porch;
++	v_end = v_inactive + t.height;
++	if (v_end > v_inactive + 16)
++		v_end -= 16;
++
++	frame_us = div_u64((u64)mode->htotal * mode->vtotal * 1000, mode->clock);
++	poll_us = clamp_t(u32, frame_us / 64, 100, 1000);
++	wait_us = max_t(u32, 4 * frame_us, 100000);
++	max_polls = wait_us / poll_us + 1;
++
++	for (i = 0; i < max_polls; i++) {
++		*line = intf->ops.get_line_count(intf);
++		*polls = i;
++		if (*line >= v_inactive && *line < v_end)
++			return 0;
++		usleep_range(poll_us, poll_us + 50);
++	}
++
++	return -ETIMEDOUT;
++}
++
++/*
++ * dpu_encoder_phys_vid_update_vtiming - reprogram the running timing engine
++ *	for a mode that differs from the current one only in vertical
++ *	blanking. The new timing is applied by the INTF flush of the next
++ *	kickoff, at a frame boundary; the timing engine keeps running.
++ */
++static int dpu_encoder_phys_vid_update_vtiming(struct dpu_encoder_phys *phys_enc,
++					       const struct drm_display_mode *mode)
++{
++	struct dpu_hw_intf_timing_params timing_params = { 0 };
++	struct dpu_hw_ctl *ctl = phys_enc->hw_ctl;
++	const struct msm_format *fmt;
++	unsigned long lock_flags;
++	int old_vtotal = phys_enc->cached_mode.vtotal;
++	unsigned int polls;
++	int line, ret;
++
++	if (!phys_enc->hw_intf->ops.setup_timing_gen ||
++	    !ctl->ops.update_pending_flush_intf)
++		return -EOPNOTSUPP;
++
++	ret = dpu_encoder_phys_vid_wait_for_active(phys_enc, &line, &polls);
++	if (ret) {
++		DPU_ERROR_VIDENC(phys_enc,
++				 "vtotal %d -> %d failed waiting for active region (line %d after %u polls): %d\n",
++				 old_vtotal, mode->vtotal, line, polls, ret);
++		return ret;
++	}
++
++	phys_enc->cached_mode = *mode;
++	drm_mode_to_intf_timing_params(phys_enc, &phys_enc->cached_mode, &timing_params);
++
++	fmt = mdp_get_format(&phys_enc->dpu_kms->base,
++			     dpu_encoder_get_drm_fmt(phys_enc), 0);
++
++	spin_lock_irqsave(phys_enc->enc_spinlock, lock_flags);
++	phys_enc->hw_intf->ops.setup_timing_gen(phys_enc->hw_intf,
++						&timing_params, fmt);
++	spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
++
++	programmable_fetch_config(phys_enc, &timing_params);
++
++	ctl->ops.update_pending_flush_intf(ctl, phys_enc->hw_intf->idx);
++
++	DPU_DEBUG_VIDENC(phys_enc, "vtotal %d -> %d at line %d after %u polls\n",
++			 old_vtotal, mode->vtotal, line, polls);
++	return 0;
++}
++
+ static void dpu_encoder_phys_vid_init_ops(struct dpu_encoder_phys_ops *ops)
+ {
+ 	ops->is_master = dpu_encoder_phys_vid_is_master;
+@@ -782,6 +874,7 @@ static void dpu_encoder_phys_vid_init_ops(struct dpu_encoder_phys_ops *ops)
+ 	ops->needs_single_flush = dpu_encoder_phys_vid_needs_single_flush;
+ 	ops->get_line_count = dpu_encoder_phys_vid_get_line_count;
+ 	ops->get_frame_count = dpu_encoder_phys_vid_get_frame_count;
++	ops->update_vtiming = dpu_encoder_phys_vid_update_vtiming;
+ }
+ 
+ /**
+diff --git a/drivers/gpu/drm/msm/dp/dp_ctrl.c b/drivers/gpu/drm/msm/dp/dp_ctrl.c
+index a67a360..1284ca1 100644
+--- a/drivers/gpu/drm/msm/dp/dp_ctrl.c
++++ b/drivers/gpu/drm/msm/dp/dp_ctrl.c
+@@ -136,6 +136,11 @@ struct msm_dp_vc_tu_mapping_table {
+ 	u8 tu_size_minus1;
+ };
+ 
++static bool msm_dp_ctrl_edp_msa_ignore = true;
++module_param_named(edp_msa_ignore, msm_dp_ctrl_edp_msa_ignore, bool, 0444);
++MODULE_PARM_DESC(edp_msa_ignore,
++		 "set MSA_TIMING_PAR_IGNORE_EN on eDP sinks that support it (default true)");
++
+ struct msm_dp_ctrl_private {
+ 	struct msm_dp_ctrl msm_dp_ctrl;
+ 	struct drm_device *drm_dev;
+@@ -2001,11 +2006,14 @@ static int msm_dp_ctrl_link_train(struct msm_dp_ctrl_private *ctrl,
+ {
+ 	int i;
+ 	int ret = 0;
++	bool msa_ignore;
++	ssize_t written;
+ 	const u8 *dpcd = panel->dpcd;
+ 	u8 encoding[] = { 0, DP_SET_ANSI_8B10B };
+ 	u8 assr;
+ 	struct msm_dp_link_info link_info = {0};
+ 
++	ctrl->msm_dp_ctrl.msa_timing_par_ignore_en = false;
+ 	msm_dp_ctrl_config_ctrl_link(ctrl, panel);
+ 	msm_dp_ctrl_config_ctrl_streams(ctrl, panel);
+ 
+@@ -2070,8 +2078,22 @@ static int msm_dp_ctrl_link_train(struct msm_dp_ctrl_private *ctrl,
+ 	if (drm_dp_max_downspread(dpcd))
+ 		encoding[0] |= DP_SPREAD_AMP_0_5;
+ 
++	/*
++	 * An eDP sink that can ignore the MSA timing parameters keeps its
++	 * timing while the source stretches the vertical blanking. Asking for
++	 * that lets a mode that differs only in vertical blanking be switched
++	 * to without retraining the link (eDP 1.4b, DPCD 0x107 bit 7).
++	 */
++	msa_ignore = msm_dp_ctrl_edp_msa_ignore &&
++		     panel->connector &&
++		     panel->connector->connector_type == DRM_MODE_CONNECTOR_eDP &&
++		     (dpcd[DP_DOWN_STREAM_PORT_COUNT] & DP_MSA_TIMING_PAR_IGNORED);
++	if (msa_ignore)
++		encoding[0] |= DP_MSA_TIMING_PAR_IGNORE_EN;
++
+ 	/* config DOWNSPREAD_CTRL and MAIN_LINK_CHANNEL_CODING_SET */
+-	drm_dp_dpcd_write(ctrl->aux, DP_DOWNSPREAD_CTRL, encoding, 2);
++	written = drm_dp_dpcd_write(ctrl->aux, DP_DOWNSPREAD_CTRL, encoding, 2);
++	ctrl->msm_dp_ctrl.msa_timing_par_ignore_en = msa_ignore && written == 2;
+ 
+ 	if (drm_dp_alternate_scrambler_reset_cap(dpcd)) {
+ 		assr = DP_ALTERNATE_SCRAMBLER_RESET_ENABLE;
+diff --git a/drivers/gpu/drm/msm/dp/dp_ctrl.h b/drivers/gpu/drm/msm/dp/dp_ctrl.h
+index 42c5f84..6ad2a61 100644
+--- a/drivers/gpu/drm/msm/dp/dp_ctrl.h
++++ b/drivers/gpu/drm/msm/dp/dp_ctrl.h
+@@ -12,6 +12,8 @@
+ 
+ struct msm_dp_ctrl {
+ 	bool wide_bus_en;
++	/* the eDP sink was told to ignore the MSA timing (DP_MSA_TIMING_PAR_IGNORE_EN) */
++	bool msa_timing_par_ignore_en;
+ };
+ 
+ struct phy;
+diff --git a/drivers/gpu/drm/msm/dp/dp_display.c b/drivers/gpu/drm/msm/dp/dp_display.c
+index f246976..dda1dc2 100644
+--- a/drivers/gpu/drm/msm/dp/dp_display.c
++++ b/drivers/gpu/drm/msm/dp/dp_display.c
+@@ -1952,6 +1952,49 @@ bool msm_dp_needs_periph_flush(const struct msm_dp *msm_dp_display,
+ 	       msm_dp_dsc_enabled_for_mode(msm_dp_display, mode);
+ }
+ 
++/**
++ * msm_dp_vtotal_update_supported() - can the stream take a new vertical total
++ *	without a modeset
++ * @msm_dp_display: the DP display
++ *
++ * True for an eDP stream that is on, uncompressed, without PSR, whose sink
++ * was told to ignore the MSA timing parameters at link training.
++ */
++bool msm_dp_vtotal_update_supported(const struct msm_dp *msm_dp_display)
++{
++	struct msm_dp_display_private *dp;
++
++	if (!msm_dp_display || !msm_dp_display->is_edp ||
++	    !msm_dp_display->power_on || msm_dp_display->psr_supported)
++		return false;
++
++	dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
++
++	return dp->ctrl->msa_timing_par_ignore_en &&
++	       !dp->panel->msm_dp_mode.dsc_en &&
++	       !dp->panel->msm_dp_mode.out_fmt_is_yuv_420;
++}
++
++/**
++ * msm_dp_update_vtotal() - take a mode that differs only in vertical timing
++ * @msm_dp_display: the DP display
++ * @mode: the new adjusted mode
++ *
++ * Keeps the stored mode in step and reprograms the MSA timing. The sink
++ * ignores the MSA timing (msm_dp_vtotal_update_supported()), so this only
++ * keeps the registers truthful; the link is not touched.
++ */
++void msm_dp_update_vtotal(struct msm_dp *msm_dp_display,
++			  const struct drm_display_mode *mode)
++{
++	struct msm_dp_display_private *dp;
++
++	dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
++
++	drm_mode_copy(&dp->panel->msm_dp_mode.drm_mode, mode);
++	msm_dp_panel_timing_cfg(dp->panel, dp->ctrl->wide_bus_en);
++}
++
+ bool msm_dp_wide_bus_available(const struct msm_dp *msm_dp_display)
+ {
+ 	struct msm_dp_display_private *dp;
+diff --git a/drivers/gpu/drm/msm/msm_drv.h b/drivers/gpu/drm/msm/msm_drv.h
+index 8399b61..bf813c9 100644
+--- a/drivers/gpu/drm/msm/msm_drv.h
++++ b/drivers/gpu/drm/msm/msm_drv.h
+@@ -357,6 +357,9 @@ void msm_dp_snapshot(struct msm_disp_state *disp_state, struct msm_dp *dp_displa
+ bool msm_dp_needs_periph_flush(const struct msm_dp *dp_display,
+ 			       const struct drm_display_mode *mode);
+ bool msm_dp_wide_bus_available(const struct msm_dp *dp_display);
++bool msm_dp_vtotal_update_supported(const struct msm_dp *dp_display);
++void msm_dp_update_vtotal(struct msm_dp *dp_display,
++			  const struct drm_display_mode *mode);
+ 
+ /* Extra interface timing the DP driver derives for a compressed stream */
+ struct msm_dp_dsc_intf_timing {
+@@ -402,6 +405,16 @@ static inline bool msm_dp_wide_bus_available(const struct msm_dp *dp_display)
+ 	return false;
+ }
+ 
++static inline bool msm_dp_vtotal_update_supported(const struct msm_dp *dp_display)
++{
++	return false;
++}
++
++static inline void msm_dp_update_vtotal(struct msm_dp *dp_display,
++					const struct drm_display_mode *mode)
++{
++}
++
+ struct msm_dp_dsc_intf_timing;
+ 
+ static inline struct drm_dsc_config *
+-- 
+2.56.0
+
