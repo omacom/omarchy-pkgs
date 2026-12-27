@@ -639,6 +639,15 @@ if usb_ready "$usb_dt" "$scratch/archiso-present"; then
   fail "USB runtime PM helper refuses live/Try ISO sessions"
 fi
 
+if command -v udevadm >/dev/null 2>&1; then
+  udevadm verify --no-style "$package_dir/60-surface-pro-11-usb-runtime-pm.rules" >/dev/null ||
+    fail "USB runtime PM udev rule passes udevadm verify"
+fi
+
+grep -qx 'ACTION!="add|bind|change", GOTO="surface_pro_11_usb_pm_end"' \
+  "$package_dir/60-surface-pro-11-usb-runtime-pm.rules" ||
+  fail "USB runtime PM udev rule handles add, bind, and change events"
+
 grep -Fq 'PROGRAM!="/usr/lib/surface-pro-11-support/surface-pro-11-usb-pm-ready"' \
   "$package_dir/60-surface-pro-11-usb-runtime-pm.rules" ||
   fail "USB runtime PM udev rule guards on surface-pro-11-usb-pm-ready"
