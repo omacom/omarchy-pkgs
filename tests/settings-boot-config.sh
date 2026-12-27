@@ -57,10 +57,12 @@ for recipe in omarchy-settings omarchy-settings-dev; do
         echo "FAIL: $recipe $CARCH provides omarchy-mkinitcpio-hooks-baseline without 00-omarchy-hooks.conf" >&2
         exit 1
       fi
-      if printf '%s\n' "${backup[@]}" | grep -Fx etc/sysctl.d/90-omarchy-arp.conf >/dev/null; then
-        echo 'FAIL: backup names a 90-omarchy-arp.conf the source does not ship' >&2
-        exit 1
-      fi
+      for path in etc/sysctl.d/90-omarchy-arp.conf etc/wireplumber/wireplumber.conf.d/50-cix-sky1-audio.conf; do
+        if printf '%s\n' "${backup[@]}" | grep -Fx "$path" >/dev/null; then
+          echo "FAIL: backup names a ${path##*/} the source does not ship" >&2
+          exit 1
+        fi
+      done
       # The installer owns the machine-specific live configuration.
       [[ ! -e $pkgdir/etc/default/limine ]]
       if printf '%s\n' "${backup[@]}" | grep -Fx 'etc/default/limine' >/dev/null; then
@@ -108,6 +110,27 @@ for recipe in omarchy-settings omarchy-settings-dev; do
   done
 done
 rm "$fixture/etc/sysctl.d/90-omarchy-arp.conf"
+
+# Likewise a source from before the CIX Sky1 audio rules moved out of /etc.
+cix_audio=etc/wireplumber/wireplumber.conf.d/50-cix-sky1-audio.conf
+mkdir -p "$fixture/${cix_audio%/*}"
+printf 'monitor.alsa.rules = []\n' > "$fixture/$cix_audio"
+for recipe in omarchy-settings omarchy-settings-dev; do
+  for target_arch in aarch64 x86_64; do
+    (
+      export CARCH=$target_arch OMARCHY_SRC=$fixture
+      export srcdir=$scratch/src pkgdir=$scratch/cix-$recipe-$target_arch
+      backup=()
+      # shellcheck disable=SC1090 # Exercise each recipe's actual package function.
+      source "$BUILD_ROOT/pkgbuilds/$recipe/PKGBUILD"
+      package
+      cmp "$fixture/$cix_audio" "$pkgdir/$cix_audio"
+      printf '%s\n' "${backup[@]}" | grep -Fx "$cix_audio" >/dev/null
+      echo "PASS: $recipe $CARCH backs up the CIX audio rules while they ship in /etc"
+    )
+  done
+done
+rm -r "$fixture/etc/wireplumber"
 
 # The aarch64 packages also reach Apple Silicon Macs, whose initramfs needs the
 # asahi hook. Source mkinitcpio.conf and the drop-ins in mkinitcpio's order and
@@ -464,3 +487,72 @@ for upgrade in unchanged absent; do
   check_macs "$upgrade upgrade" "$etc"
 done
 echo "PASS: pacman upgrades install the guarded hooks file and keep local changes"
+
+# The CIX Sky1 audio rules move from /etc to WirePlumber's vendor directory.
+# Local edits survive as .pacsave both from a package that listed the rules in
+# backup=() and, through the scriptlet, straight from one that did not.
+cix_vendor=usr/share/wireplumber/wireplumber.conf.d/50-cix-sky1-audio.conf
+make_cix_pkg() {
+  local ver=$1 path=$2 backup_line=${3:-} dir=$scratch/cix-pkg-$1
+  mkdir -p "$dir/${path%/*}"
+  printf 'shipped rules\n' > "$dir/$path"
+  printf '%s\n' 'pkgname = cix-audio-upgrade-test' 'pkgbase = cix-audio-upgrade-test' "pkgver = $ver" \
+    'pkgdesc = CIX audio rules upgrade test' 'arch = any' 'size = 1' ${backup_line:+"backup = $backup_line"} > "$dir/.PKGINFO"
+  (cd "$dir" && bsdtar -cf "$scratch/cix-audio-$ver-any.pkg.tar" .PKGINFO "${path%%/*}")
+  printf '%s\n' "$scratch/cix-audio-$ver-any.pkg.tar"
+}
+cix_plain=$(make_cix_pkg 1-1 "$cix_audio")
+cix_backed_up=$(make_cix_pkg 2-1 "$cix_audio" "$cix_audio")
+cix_moved=$(make_cix_pkg 3-1 "$cix_vendor")
+
+# upgrade_cix INSTALL_SCRIPT ROOT PACKAGE: pacman between the scriptlet's steps.
+upgrade_cix() {
+  local script=$1 root=$2 package=$3
+  (
+    # shellcheck disable=SC1090 # Exercise each package's actual scriptlet.
+    source "$script"
+    _cix_audio=$root/$cix_audio
+    _cix_audio_vendor=$root/$cix_vendor
+    _cix_audio_held=$root/held
+    _cix_audio_hold
+    pacman_in "$root" -U "$package"
+    _cix_audio_restore >/dev/null
+  )
+  [[ ! -e $root/held ]] || { echo "FAIL: ${script##*/} leaves its held copy behind" >&2; exit 1; }
+}
+
+for recipe in omarchy-settings omarchy-settings-dev; do
+  script=$BUILD_ROOT/pkgbuilds/$recipe/$recipe.install
+
+  root=$scratch/$recipe-cix-direct
+  pacman_in "$root" -U "$cix_plain"
+  echo 'local edit' > "$root/$cix_audio"
+  upgrade_cix "$script" "$root" "$cix_moved"
+  [[ ! -e $root/$cix_audio && -f $root/$cix_vendor ]]
+  grep -Fxq 'local edit' "$root/$cix_audio.pacsave"
+
+  root=$scratch/$recipe-cix-stepped
+  pacman_in "$root" -U "$cix_plain"
+  echo 'local edit' > "$root/$cix_audio"
+  upgrade_cix "$script" "$root" "$cix_backed_up"
+  grep -Fxq 'local edit' "$root/$cix_audio"
+  [[ ! -e $root/$cix_audio.pacsave ]]
+  upgrade_cix "$script" "$root" "$cix_moved"
+  grep -Fxq 'local edit' "$root/$cix_audio.pacsave"
+  saved=("$root/$cix_audio".pacsave*)
+  [[ ${#saved[@]} == 1 ]] || { echo "FAIL: $recipe saves the edit twice: ${saved[*]}" >&2; exit 1; }
+
+  root=$scratch/$recipe-cix-unedited
+  pacman_in "$root" -U "$cix_plain"
+  upgrade_cix "$script" "$root" "$cix_moved"
+  [[ -f $root/$cix_vendor && ! -e $root/etc/wireplumber ]]
+
+  # steamdeck-dsp's /etc/wireplumber is a symlink to its own configuration.
+  root=$scratch/$recipe-cix-deck
+  mkdir -p "$root/etc" "$root/deck/wireplumber.conf.d"
+  echo 'deck rules' > "$root/deck/wireplumber.conf.d/${cix_audio##*/}"
+  ln -s ../deck "$root/etc/wireplumber"
+  upgrade_cix "$script" "$root" "$cix_moved"
+  [[ -L $root/etc/wireplumber && $(ls "$root/deck/wireplumber.conf.d") == "${cix_audio##*/}" ]]
+  echo "PASS: $recipe keeps local CIX audio edits through the move and leaves the Deck's symlink alone"
+done
