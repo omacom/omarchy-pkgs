@@ -571,6 +571,16 @@ for recipe in omarchy-settings omarchy-settings-dev; do
   upgrade_cix "$script" "$root" "$cix_moved"
   check_cix "$recipe stepped upgrade" "$root" 'local edit' 'later edit'
 
+  # A full disk left only a hard link at the first attempt.
+  root=$scratch/$recipe-cix-linked
+  pacman_in "$root" -U "$cix_plain"
+  echo 'local edit' > "$root/$cix_audio"
+  ln "$root/$cix_audio" "$root/$cix_fallback"
+  upgrade_cix "$script" "$root" "$cix_backed_up"
+  echo 'later edit' > "$root/$cix_audio"
+  upgrade_cix "$script" "$root" "$cix_moved"
+  check_cix "$recipe retry after a full disk" "$root" 'local edit' 'later edit'
+
   # The first attempt stops after pacman removes the old file or renames it.
   for from in "$cix_plain" "$cix_backed_up"; do
     root=$scratch/$recipe-cix-retry-$(basename "$from")
