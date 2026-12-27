@@ -36,7 +36,7 @@ new_src_b2=$(sum_of b2sum "$mirror/NVIDIA-kernel-module-source/NVIDIA-kernel-mod
 make_fixture() {
   local dir="$1"
   rm -rf "$dir"
-  for p in nvidia-utils nvidia-open-dkms lib32-nvidia-utils linux-omarchy-modules linux-omarchy-eevdf-modules linux-omarchy-muqss-modules linux-omarchy-aarch64-modules; do
+  for p in nvidia-utils nvidia-open-dkms lib32-nvidia-utils linux-omarchy-modules linux-omarchy-eevdf-modules linux-omarchy-aarch64-modules; do
     mkdir -p "$dir/$p"
   done
   cat > "$dir/nvidia-utils/PKGBUILD" <<EOF
@@ -66,11 +66,6 @@ b2sums=('$old_src_b2')
 EOF
   cat > "$dir/linux-omarchy-eevdf-modules/PKGBUILD" <<EOF
 pkgrel=7
-_nvidiaver=$old
-sha256sums=('$old_src_256')
-EOF
-  cat > "$dir/linux-omarchy-muqss-modules/PKGBUILD" <<EOF
-pkgrel=8
 _nvidiaver=$old
 sha256sums=('$old_src_256')
 EOF

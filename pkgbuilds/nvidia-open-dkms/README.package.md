@@ -1,6 +1,6 @@
 # NVIDIA open kernel modules (DKMS)
 
-NVIDIA's open kernel modules as DKMS sources, for aarch64 and x86_64, with N1x display fixes on ARM. Machines on `linux-omarchy`, `linux-omarchy-eevdf` or `linux-omarchy-muqss` get these modules prebuilt from their kernel recipe as `linux-omarchy-nvidia-open`, `linux-omarchy-eevdf-nvidia-open` or `linux-omarchy-muqss-nvidia-open` instead; this package is for any other kernel. Based on
+NVIDIA's open kernel modules as DKMS sources, for aarch64 and x86_64, with N1x display fixes on ARM. Machines on `linux-omarchy` or `linux-omarchy-eevdf` get these modules prebuilt from their kernel recipe as `linux-omarchy-nvidia-open` or `linux-omarchy-eevdf-nvidia-open` instead; this package is for any other kernel. Based on
 [Arch's DKMS recipe](https://gitlab.archlinux.org/archlinux/packaging/packages/nvidia-utils/-/commit/f9ae10b379f8b1d0832ec92bca1c12072aa123e9).
 It used to carry Martin Stark's
 [NVIDIA PR #1359](https://github.com/NVIDIA/open-gpu-kernel-modules/pull/1359)
@@ -83,4 +83,4 @@ guards `nv_drm_atomic_state_base_put(state)` with `if (state)` at the `done:` la
 
 Patches `0003`–`0010` are carried for ARM only (`source_aarch64`).
 
-Requires `[omarchy]` before `[extra]` and the matching `nvidia-utils` version. Omarchy carries the driver on both architectures; `nvidia-utils`'s README says why and what a driver update changes. The `linux-omarchy` recipes (x86_64 and aarch64), `linux-omarchy-eevdf` and `linux-omarchy-muqss` build the same driver into their prebuilt modules, copying the shared patches (and, for `linux-omarchy-aarch64`, the ARM patches) with an `nvidia-` prefix: update them in the same change (`tests/nvidia-open-lockstep.sh` checks them).
+Requires `[omarchy]` before `[extra]` and the matching `nvidia-utils` version. Omarchy carries the driver on both architectures; `nvidia-utils`'s README says why and what a driver update changes. The `linux-omarchy` recipes (x86_64 and aarch64) and `linux-omarchy-eevdf` build the same driver into their prebuilt modules, copying the shared patches (and, for `linux-omarchy-aarch64`, the ARM patches) with an `nvidia-` prefix: update them in the same change (`tests/nvidia-open-lockstep.sh` checks them).
