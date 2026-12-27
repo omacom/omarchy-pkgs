@@ -245,6 +245,7 @@ class ArtifactReuseExpiryTests(unittest.TestCase):
             "GITHUB_RUN_ATTEMPT": "1",
             "GH_TOKEN": "test-token",
             "CONTAINER_ENGINE": "docker",
+            "RUNNER_TEMP": str(self.tmp / "runner-temp"),
             "EFI_SIG_DIR": str(efi_dir),
             "MODULE_SIG_DIR": str(self.tmp / "no-mod-dir"),
             "REBUILD_MATRIX": json.dumps(rebuild_matrix),
