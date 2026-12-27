@@ -1012,3 +1012,22 @@ and sound came back each time. Sound also came back on a Samsung Galaxy Book4
 Edge 16 (X1E-84-100, WSA883x) and an ASUS Vivobook 14 X1407QA (X1-26-100,
 WSA8845).
 Not sent upstream yet.
+
+### Qualcomm `qcom_battmgr` udev notification when PMIC GLINK comes up (`3138`)
+
+`qcom_battmgr_probe()` registers its `power_supply` devices before
+`pmic_glink_client_register()` and before the ADSP/PMIC GLINK service reports
+`SERVREG_SERVICE_STATE_UP`. While `service_up` is false, property getters
+return `-EAGAIN`, which causes `power_supply_uevent()` (`add_prop_uevent()`)
+to abort the initial `KOBJ_ADD` uevent. As a result, `systemd-udevd` never
+runs `60-upower-battery.rules` on `qcom-battmgr-bat`, `CHARGE_LIMIT=75,80` is
+never imported from `hwdb`, and `upowerd` starts with
+`ChargeThresholdSupported=false` (breaking battery charge limits on Snapdragon
+laptops such as the ASUS Zenbook A14 UX3407NA, see
+[omarchy#22152](https://github.com/omacom/omarchy/issues/22152)).
+
+`3138` calls `power_supply_changed()` for the registered supplies from
+`qcom_battmgr_enable_worker()` once notification registration succeeds and the
+driver lock is released, so udev receives a live `change` uevent with
+`service_up == true` and imports `CHARGE_LIMIT` before `upowerd` starts.
+Not sent upstream yet.

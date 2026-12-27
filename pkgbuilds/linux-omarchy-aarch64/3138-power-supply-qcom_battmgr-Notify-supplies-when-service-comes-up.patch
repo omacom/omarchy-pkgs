@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jared Ogden <jaredogden4@gmail.com>
+Date: Sun, 27 Dec 2026 13:54:26 -0800
+Subject: [PATCH] power: supply: qcom_battmgr: Notify supplies when service
+ comes up
+
+qcom_battmgr_probe() registers the battery, AC, USB, and wireless
+power_supply devices before pmic_glink_client_register() and before the
+ADSP/PMIC GLINK service reports SERVREG_SERVICE_STATE_UP. While
+battmgr->service_up is false, all property getters return -EAGAIN.
+
+add_prop_uevent() in drivers/power/supply/power_supply_sysfs.c only
+ignores -ENODEV, -ENODATA, and -EINVAL, so the initial KOBJ_ADD uevent
+aborts with -EAGAIN and never reaches udev. Because udev never processes
+qcom-battmgr-bat, 60-upower-battery.rules never runs its hwdb lookup to
+import CHARGE_LIMIT=75,80. When upowerd starts, it sees no CHARGE_LIMIT
+property on the device and sets ChargeThresholdSupported=false, breaking
+battery charge limits until userspace manually replays udev and restarts
+upowerd.
+
+Emit power_supply_changed() for the registered supplies from
+qcom_battmgr_enable_worker() once notification registration succeeds and
+the driver lock is released. At that point service_up is true so
+power_supply_uevent() succeeds with live properties (including
+model_name), udev imports CHARGE_LIMIT via 60-upower-battery.rules, and
+upowerd sees ChargeThresholdSupported=true on startup.
+
+Signed-off-by: Jared Ogden <jaredogden4@gmail.com>
+---
+ drivers/power/supply/qcom_battmgr.c | 19 +++++++++++++++++--
+ 1 file changed, 17 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/power/supply/qcom_battmgr.c b/drivers/power/supply/qcom_battmgr.c
+index e08590b..793faa3 100644
+--- a/drivers/power/supply/qcom_battmgr.c
++++ b/drivers/power/supply/qcom_battmgr.c
+@@ -1653,7 +1653,8 @@ static void qcom_battmgr_enable_worker(struct work_struct *work)
+ 	ret = qcom_battmgr_request(battmgr, &req, sizeof(req));
+ 	if (ret) {
+ 		dev_err(battmgr->dev, "failed to request power notifications\n");
+-		goto out_unlock;
++		mutex_unlock(&battmgr->lock);
++		return;
+ 	}
+ 
+ 	/*
+@@ -1676,8 +1677,22 @@ static void qcom_battmgr_enable_worker(struct work_struct *work)
+ 				"failed to restore battery charge thresholds\n");
+ 	}
+ 
+-out_unlock:
+ 	mutex_unlock(&battmgr->lock);
++
++	/*
++	 * Initial KOBJ_ADD uevents during probe fail with -EAGAIN in
++	 * power_supply_uevent() while service_up is false, so udev rules
++	 * (such as UPower's CHARGE_LIMIT hwdb import) never run until a
++	 * change uevent is emitted once the remote service is ready.
++	 */
++	if (battmgr->bat_psy)
++		power_supply_changed(battmgr->bat_psy);
++	if (battmgr->ac_psy)
++		power_supply_changed(battmgr->ac_psy);
++	if (battmgr->usb_psy)
++		power_supply_changed(battmgr->usb_psy);
++	if (battmgr->wls_psy)
++		power_supply_changed(battmgr->wls_psy);
+ }
+ 
+ static void qcom_battmgr_pdr_notify(void *priv, int state)
+-- 
+2.56.1
+
