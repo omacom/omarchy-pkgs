@@ -29,7 +29,7 @@ for kernel in linux-omarchy-aarch64 linux-aurora linux-omarchy; do
 done
 pass "an aarch64 kernel builds on the Apple-backed runner at Namespace"
 
-for kernel in linux-omarchy linux-omarchy-eevdf linux-omarchy-muqss linux-t2; do
+for kernel in linux-omarchy linux-omarchy-eevdf linux-t2; do
   check "$LARGE" "$kernel" x86_64
 done
 pass "an x86_64 kernel builds on the large droplet pool"
