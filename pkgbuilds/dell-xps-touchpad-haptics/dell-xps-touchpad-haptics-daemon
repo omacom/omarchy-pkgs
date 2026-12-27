@@ -30,6 +30,7 @@ DISCOVERY_INTERVAL = 2.0
 HIDRAW_SYSFS_DIR = Path("/sys/class/hidraw")
 I2C_HID_DRIVER_NAME = "i2c_hid_acpi"
 I2C_HID_DRIVER_DIR = Path("/sys/bus/i2c/drivers/i2c_hid_acpi")
+I2C_BUS_DEVICES_DIR = Path("/sys/bus/i2c/devices")
 KMSG_PATH = Path("/dev/kmsg")
 BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
 DEFAULT_RUN_DIR = Path("/run/dell-xps-touchpad-haptics")
@@ -368,6 +369,11 @@ def i2c_hid_driver_dir():
     return Path(override) if override else I2C_HID_DRIVER_DIR
 
 
+def i2c_bus_devices_dir():
+    override = os.environ.get("DELL_XPS_I2C_BUS_DEVICES_PATH")
+    return Path(override) if override else I2C_BUS_DEVICES_DIR
+
+
 def kmsg_path():
     override = os.environ.get("DELL_XPS_TOUCHPAD_HAPTICS_KMSG")
     return Path(override) if override else KMSG_PATH
@@ -509,13 +515,141 @@ def record_boot_check(i2c_dev, status, error_line=None, marker_path=None):
         )
 
 
+def _is_i2c_adapter(dev_dir):
+    name = dev_dir.name
+    if name.startswith("i2c-") and name[4:].isdigit():
+        return True
+    try:
+        uevent = (dev_dir / "uevent").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    return "DEVTYPE=i2c_adapter" in uevent.splitlines()
+
+
+def _is_synaptics_i2c_sysfs_device(dev_dir):
+    tokens = (VENDOR, "SYNA")
+    if any(token in dev_dir.name.upper() for token in tokens):
+        return True
+
+    for meta_path in (
+        dev_dir / "name",
+        dev_dir / "modalias",
+        dev_dir / "uevent",
+        dev_dir / "firmware_node" / "hid",
+        dev_dir / "firmware_node" / "modalias",
+        dev_dir / "firmware_node" / "path",
+        dev_dir / "firmware_node" / "uevent",
+    ):
+        try:
+            content = meta_path.read_text(encoding="utf-8", errors="ignore").upper()
+        except OSError:
+            continue
+        if any(token in content for token in tokens):
+            return True
+
+    hid_dir_token = f":{VENDOR}:"
+    try:
+        for child in dev_dir.iterdir():
+            if hid_dir_token in child.name.upper():
+                return True
+    except OSError:
+        pass
+
+    hid_token = f"0000{VENDOR}"
+    for pattern in (
+        "*/uevent",
+        "*/hidraw/hidraw*/uevent",
+        "*/hidraw/hidraw*/device/uevent",
+        "*/input/input*/uevent",
+        "*/input/input*/device/uevent",
+        "hidraw/hidraw*/uevent",
+        "hidraw/hidraw*/device/uevent",
+        "input/input*/uevent",
+        "input/input*/device/uevent",
+    ):
+        for uevent_path in dev_dir.glob(pattern):
+            try:
+                content = uevent_path.read_text(encoding="utf-8", errors="ignore").upper()
+            except OSError:
+                continue
+            if hid_token in content:
+                return True
+
+    return False
+
+
+def discover_failed_i2c_hid_device(i2c_bus_dir=None, driver_dir=None, messages=None):
+    bus_dir = Path(i2c_bus_dir) if i2c_bus_dir is not None else i2c_bus_devices_dir()
+    if not bus_dir.is_dir():
+        return None, None
+
+    driver = Path(driver_dir) if driver_dir is not None else i2c_hid_driver_dir()
+    expected_driver_names = {I2C_HID_DRIVER_NAME, driver.name}
+    try:
+        expected_driver_resolved = driver.resolve(strict=False)
+    except OSError:
+        expected_driver_resolved = None
+
+    synaptics_devs = []
+    unbound_devs = []
+    try:
+        entries = sorted(bus_dir.glob("i2c-*"))
+    except OSError:
+        return None, None
+
+    for dev_dir in entries:
+        if not dev_dir.is_dir() or _is_i2c_adapter(dev_dir):
+            continue
+
+        driver_link = dev_dir / "driver"
+        if driver_link.is_symlink():
+            try:
+                resolved_driver = driver_link.resolve(strict=False)
+            except OSError:
+                continue
+            if (
+                resolved_driver.name not in expected_driver_names
+                and resolved_driver != expected_driver_resolved
+            ):
+                continue
+            is_bound = True
+        elif driver_link.exists():
+            continue
+        else:
+            is_bound = False
+
+        if _is_synaptics_i2c_sysfs_device(dev_dir):
+            synaptics_devs.append(dev_dir.name)
+        elif not is_bound:
+            unbound_devs.append(dev_dir.name)
+
+    if not synaptics_devs and not unbound_devs:
+        return None, None
+
+    if messages is None:
+        messages = read_kernel_messages()
+
+    for dev_name in synaptics_devs:
+        error_line = find_i2c_hid_init_error(dev_name, messages=messages)
+        if error_line:
+            return dev_name, error_line
+
+    for dev_name in unbound_devs:
+        error_line = find_i2c_hid_init_error(dev_name, messages=messages)
+        if error_line:
+            return dev_name, error_line
+
+    return None, None
+
+
 def rebind_i2c_hid_device(i2c_dev, driver_dir=None, delay=None):
     driver = Path(driver_dir) if driver_dir is not None else i2c_hid_driver_dir()
     unbind_path = driver / "unbind"
     bind_path = driver / "bind"
     rebind_delay = RESET_REBIND_DELAY if delay is None else delay
+    is_bound = (driver / i2c_dev).exists()
 
-    if not unbind_path.exists() or not bind_path.exists():
+    if not bind_path.exists() or (is_bound and not unbind_path.exists()):
         print(
             f"Cannot rebind {i2c_dev}: missing bind/unbind controls under {driver}",
             file=sys.stderr,
@@ -523,18 +657,19 @@ def rebind_i2c_hid_device(i2c_dev, driver_dir=None, delay=None):
         )
         return False
 
-    try:
-        unbind_path.write_text(f"{i2c_dev}\n", encoding="utf-8")
-    except OSError as error:
-        print(
-            f"Failed to unbind {i2c_dev} via {unbind_path}: {error}",
-            file=sys.stderr,
-            flush=True,
-        )
-        return False
+    if is_bound:
+        try:
+            unbind_path.write_text(f"{i2c_dev}\n", encoding="utf-8")
+        except OSError as error:
+            print(
+                f"Failed to unbind {i2c_dev} via {unbind_path}: {error}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return False
 
-    if rebind_delay > 0:
-        time.sleep(rebind_delay)
+        if rebind_delay > 0:
+            time.sleep(rebind_delay)
 
     try:
         bind_path.write_text(f"{i2c_dev}\n", encoding="utf-8")
@@ -550,9 +685,10 @@ def rebind_i2c_hid_device(i2c_dev, driver_dir=None, delay=None):
 
 
 def recover_if_boot_init_failed(
-    hidraw,
+    hidraw=None,
     close_fds=None,
     hidraw_sysfs_dir=None,
+    i2c_bus_dir=None,
     messages=None,
     driver_dir=None,
     marker_path=None,
@@ -561,30 +697,44 @@ def recover_if_boot_init_failed(
     if STATE["startup_probe_done"] or boot_check_already_done(marker_path):
         return False
 
-    i2c_dev = resolve_i2c_hid_device(hidraw, hidraw_sysfs_dir=hidraw_sysfs_dir)
-    if not i2c_dev:
-        return False
+    if hidraw is not None:
+        i2c_dev = resolve_i2c_hid_device(hidraw, hidraw_sysfs_dir=hidraw_sysfs_dir)
+        if not i2c_dev:
+            return False
 
-    error_line = find_i2c_hid_init_error(i2c_dev, messages=messages)
-    if not error_line:
-        record_boot_check(i2c_dev, "clean", marker_path=marker_path)
-        return False
+        error_line = find_i2c_hid_init_error(i2c_dev, messages=messages)
+        if not error_line:
+            record_boot_check(i2c_dev, "clean", marker_path=marker_path)
+            return False
+    else:
+        i2c_dev, error_line = discover_failed_i2c_hid_device(
+            i2c_bus_dir=i2c_bus_dir,
+            driver_dir=driver_dir,
+            messages=messages,
+        )
+        if not i2c_dev or not error_line:
+            return False
 
     if close_fds is not None:
         close_fds()
 
+    driver = Path(driver_dir) if driver_dir is not None else i2c_hid_driver_dir()
+    is_bound = (driver / i2c_dev).exists()
+    action = "unbind/rebind" if is_bound else "bind"
+
     log(
         f"Warning: detected pre-probe i2c_hid_acpi initialization error for {i2c_dev} ({error_line}); "
-        "attempting one-shot unbind/rebind recovery"
+        f"attempting one-shot {action} recovery"
     )
     record_boot_check(i2c_dev, "reset-attempted", error_line=error_line, marker_path=marker_path)
 
-    if rebind_i2c_hid_device(i2c_dev, driver_dir=driver_dir, delay=delay):
-        log(f"Rebound {i2c_dev}; waiting for Synaptics haptic touchpad devices to return")
+    if rebind_i2c_hid_device(i2c_dev, driver_dir=driver, delay=delay):
+        verb = "Rebound" if is_bound else "Bound"
+        log(f"{verb} {i2c_dev}; waiting for Synaptics haptic touchpad devices to return")
         return True
 
     log(
-        f"Automatic recovery rebind failed for {i2c_dev}; run 'dell-xps-touchpad-haptics reset' "
+        f"Automatic recovery {action} failed for {i2c_dev}; run 'dell-xps-touchpad-haptics reset' "
         "or 'omarchy-restart-trackpad' if haptics are unresponsive"
     )
     return True
@@ -598,6 +748,10 @@ def open_device_pair():
         event = find_touchpad_event()
 
         if not hidraw or not event:
+            if recover_if_boot_init_failed(None):
+                if RESET_REBIND_DELAY > 0:
+                    time.sleep(RESET_REBIND_DELAY)
+                continue
             if not waiting_logged:
                 log("Waiting for Synaptics haptic touchpad devices to appear")
                 waiting_logged = True
