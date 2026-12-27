@@ -1,4 +1,4 @@
-From 6f79204412450ef5cd955993db80480654eb08b7 Mon Sep 17 00:00:00 2001
+From 45cf5b5a17c588dc63e9c5321703399074d81b0a Mon Sep 17 00:00:00 2001
 From: CyberZenSec <217651867+CyberZenSec@users.noreply.github.com>
 Date: Wed, 9 Dec 2026 22:35:37 -0600
 Subject: [PATCH] Linux: add Qualcomm Adreno (msm) GPU and Hexagon HTP NPU
@@ -7,15 +7,15 @@ Subject: [PATCH] Linux: add Qualcomm Adreno (msm) GPU and Hexagon HTP NPU
 ---
  src/btop.cpp                 |   2 +
  src/btop_config.cpp          |   4 +-
- src/btop_draw.cpp            |  53 +++-
+ src/btop_draw.cpp            |  63 +++-
  src/btop_menu.cpp            |   2 +-
  src/btop_shared.cpp          |   1 +
  src/btop_shared.hpp          |  11 +
- src/linux/btop_collect.cpp   | 600 +++++++++++++++++++++++++++++++++++
- src/linux/qualcomm_stats.hpp | 443 ++++++++++++++++++++++++++
+ src/linux/btop_collect.cpp   | 671 ++++++++++++++++++++++++++++++++++-
+ src/linux/qualcomm_stats.hpp | 473 ++++++++++++++++++++++++
  tests/CMakeLists.txt         |   2 +-
- tests/qualcomm_gpu_npu.cpp   | 332 +++++++++++++++++++
- 10 files changed, 1437 insertions(+), 13 deletions(-)
+ tests/qualcomm_gpu_npu.cpp   | 375 ++++++++++++++++++++
+ 10 files changed, 1585 insertions(+), 19 deletions(-)
  create mode 100644 src/linux/qualcomm_stats.hpp
  create mode 100644 tests/qualcomm_gpu_npu.cpp
 
@@ -55,7 +55,7 @@ index 3f0b0b0..75e3936 100644
  	};
  	std::unordered_map<std::string_view, string> stringsTmp;
 diff --git a/src/btop_draw.cpp b/src/btop_draw.cpp
-index 1c3b1bc..8fd4e73 100644
+index 1c3b1bc..1138017 100644
 --- a/src/btop_draw.cpp
 +++ b/src/btop_draw.cpp
 @@ -824,9 +824,21 @@ namespace Cpu {
@@ -113,7 +113,24 @@ index 1c3b1bc..8fd4e73 100644
  				+ Theme::g("cpu").at(clamp(safeVal(gpu.gpu_percent, "gpu-totals"s).back(), 0ll, 100ll)) + rjust(to_string(safeVal(gpu.gpu_percent, "gpu-totals"s).back()), 5) + Theme::c("main_fg") + '%';
  
  			//? Temperature graph, I assume the device supports utilization if it supports temperature
-@@ -1149,9 +1171,9 @@ namespace Gpu {
+@@ -1129,6 +1151,16 @@ namespace Gpu {
+ 			out += Theme::c("div_line") + Symbols::v_line;
+ 			rows_used++;
+ 		}
++		else if (show_temps and not gpu.temp.empty()) {
++			const auto [temp, unit] = celsius_to(gpu.temp.back(), temp_scale);
++			const long long safe_temp_max = gpu.temp_max > 0 ? gpu.temp_max : 100;
++			const int label_pad = max(1, b_width - 14 - static_cast<int>(gpu.device_label.size()));
++			out += Mv::to(b_y + rows_used, b_x + 1) + Theme::c("main_fg") + Fx::b + gpu.device_label + string(label_pad, ' ')
++				+ Theme::c("inactive_fg") + graph_bg * 6 + Mv::l(6) + Theme::g("temp").at(clamp(gpu.temp.back() * 100 / safe_temp_max, 0ll, 100ll))
++				+ temp_graph(gpu.temp, data_same or redraw[index])
++				+ rjust(to_string(temp), 4) + Theme::c("main_fg") + unit + Theme::c("div_line") + Symbols::v_line;
++			rows_used++;
++		}
+ 
+ 		if (gpu.supported_functions.gpu_clock) {
+ 			string clock_speed_string = to_string(gpu.gpu_clock_speed);
+@@ -1149,9 +1181,9 @@ namespace Gpu {
  		//? Encode and Decode meters
  		bool drawnEncDec = gpu.supported_functions.encoder_utilization and gpu.supported_functions.decoder_utilization;
  		if (drawnEncDec) {
@@ -125,7 +142,7 @@ index 1c3b1bc..8fd4e73 100644
  				+ Theme::g("cpu").at(clamp(gpu.decoder_utilization, 0ll, 100ll)) + rjust(to_string(gpu.decoder_utilization), 4) + Theme::c("main_fg") + '%';
  			rows_used++;
  		}
-@@ -2410,7 +2432,20 @@ namespace Draw {
+@@ -2410,7 +2442,20 @@ namespace Draw {
  				height += (height+Cpu::height == Term::height-1);
  				height = max(height, b_height_vec[i] + 2);
  				x_vec[i] = 1; y_vec[i] = 1 + total_height + (not Config::getB("cpu_bottom"))*Cpu::shown*Cpu::height;
@@ -209,17 +226,20 @@ index d520ece..81b2120 100644
  	#ifdef __APPLE__
  	namespace AppleSilicon {
 diff --git a/src/linux/btop_collect.cpp b/src/linux/btop_collect.cpp
-index 7e15b47..3a99939 100644
+index 7e15b47..62d6b7a 100644
 --- a/src/linux/btop_collect.cpp
 +++ b/src/linux/btop_collect.cpp
-@@ -58,7 +58,20 @@ tab-size = 4
+@@ -58,7 +58,23 @@ tab-size = 4
  #include "cpu_sensors.hpp"
  
  #if defined(GPU_SUPPORT)
 +	#include <chrono>
++	#include <csignal>
 +	#include <cstring>
 +	#include <dirent.h>
++	#include <errno.h>
 +	#include <fcntl.h>
++	#include <poll.h>
 +	#include <sys/ioctl.h>
 +	#include <sys/sysinfo.h>
 +	#include <sys/wait.h>
@@ -233,7 +253,7 @@ index 7e15b47..3a99939 100644
  #endif
  
  #if defined(GPU_SUPPORT) && defined(INTEL_GPU_SUPPORT)
-@@ -336,6 +349,57 @@ namespace Gpu {
+@@ -336,6 +352,57 @@ namespace Gpu {
  		size_t slice_offset = 0;
  		vector<DeviceState> devices;
  	}
@@ -291,7 +311,7 @@ index 7e15b47..3a99939 100644
  }
  
  #endif // GPU_SUPPORT
-@@ -430,6 +494,14 @@ namespace Shared {
+@@ -430,6 +497,14 @@ namespace Shared {
  			Gpu::Agx::init();
  		}
  
@@ -306,7 +326,16 @@ index 7e15b47..3a99939 100644
  		if (not Gpu::gpu_names.empty()) {
  			for (auto const& [key, _] : Gpu::gpus[0].gpu_percent)
  				Cpu::available_fields.push_back(key);
-@@ -2364,6 +2436,532 @@ namespace Gpu {
+@@ -440,7 +515,7 @@ namespace Shared {
+ 			count = gpus.size();
+ 			gpu_b_height_offsets.resize(gpus.size());
+ 			for (size_t i = 0; i < gpu_b_height_offsets.size(); ++i)
+-				gpu_b_height_offsets[i] = gpus[i].supported_functions.gpu_utilization
++				gpu_b_height_offsets[i] = (gpus[i].supported_functions.gpu_utilization or gpus[i].supported_functions.temp_info)
+ 					   + gpus[i].supported_functions.pwr_usage
+ 					   + (gpus[i].supported_functions.encoder_utilization or gpus[i].supported_functions.decoder_utilization)
+ 					   + (gpus[i].supported_functions.mem_total or gpus[i].supported_functions.mem_used)
+@@ -2364,6 +2439,591 @@ namespace Gpu {
  		template bool collect<1>(gpu_info*);
  	}
  
@@ -632,13 +661,30 @@ index 7e15b47..3a99939 100644
 +				ensure_dsp_path();
 +				const char* uri = "file:///libsysmonquery_skel.so?sysmonquery_skel_handle_invoke&_modver=1.0&_dom=cdsp";
 +
++				auto reap_dodge_child = [](pid_t pid, int timeout_ms) {
++					if (pid <= 0) return;
++					const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
++					int status = 0;
++					while (true) {
++						const pid_t r = waitpid(pid, &status, WNOHANG);
++						if (r == pid or (r < 0 and errno != EINTR)) return;
++						if (std::chrono::steady_clock::now() >= deadline) break;
++						struct pollfd unused{};
++						(void)poll(&unused, 0, 10);
++					}
++					(void)kill(pid, SIGKILL);
++					while (waitpid(pid, &status, 0) < 0 and errno == EINTR) {}
++				};
++
 +				int p2c[2] = { -1, -1 };
 +				int c2p[2] = { -1, -1 };
 +				pid_t dodge_pid = -1;
++				bool dodge_timed_out = false;
 +				if (pipe(p2c) == 0) {
 +					if (pipe(c2p) == 0) {
 +						dodge_pid = fork();
 +						if (dodge_pid == 0) {
++							std::signal(SIGPIPE, SIG_IGN);
 +							close(p2c[1]);
 +							close(c2p[0]);
 +							void* dl = dlopen("libcdsprpc.so.1", RTLD_LAZY | RTLD_LOCAL);
@@ -655,7 +701,11 @@ index 7e15b47..3a99939 100644
 +							}
 +							char sig = 1;
 +							if (write(c2p[1], &sig, 1) < 0) {}
-+							if (read(p2c[0], &sig, 1) < 0) {}
++							//? Wait boundedly for parent to close p2c[1] (EOF/POLLHUP) before releasing slot 0
++							struct pollfd pfd{ p2c[0], POLLIN, 0 };
++							if (poll(&pfd, 1, 2000) > 0) {
++								if (read(p2c[0], &sig, 1) < 0) {}
++							}
 +							if (ch and c_close) c_close(ch);
 +							if (dl) dlclose(dl);
 +							close(c2p[1]);
@@ -664,8 +714,48 @@ index 7e15b47..3a99939 100644
 +						} else if (dodge_pid > 0) {
 +							close(p2c[0]);
 +							close(c2p[1]);
-+							char sig = 0;
-+							if (read(c2p[0], &sig, 1) < 0) {}
++							//? Bounded wait for child's slot-0 open so a stalled DSP shell never hangs startup
++							const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
++							bool child_ready = false;
++							bool poll_timed_out = false;
++							while (true) {
++								const auto now = std::chrono::steady_clock::now();
++								if (now >= deadline) {
++									poll_timed_out = true;
++									break;
++								}
++								const int rem_ms = static_cast<int>(
++									std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
++								struct pollfd pfd{ c2p[0], POLLIN, 0 };
++								const int pr = poll(&pfd, 1, std::max(1, rem_ms));
++								if (pr > 0) {
++									char sig = 0;
++									if (pfd.revents & POLLIN) {
++										if (read(c2p[0], &sig, 1) > 0) child_ready = true;
++									}
++									break;
++								}
++								if (pr == 0) {
++									poll_timed_out = true;
++									break;
++								}
++								if (errno != EINTR) break;
++							}
++							if (not child_ready) {
++								//? Child exited early or stalled; close pipes and reap boundedly
++								close(p2c[1]);
++								p2c[1] = -1;
++								close(c2p[0]);
++								c2p[0] = -1;
++								if (poll_timed_out) {
++									dodge_timed_out = true;
++									Logger::warning("Hexagon FastRPC slot-0 probe timed out; falling back to thermal-only mode");
++									reap_dodge_child(dodge_pid, 100);
++								} else {
++									reap_dodge_child(dodge_pid, 200);
++								}
++								dodge_pid = -1;
++							}
 +						} else {
 +							close(p2c[0]); close(p2c[1]);
 +							close(c2p[0]); close(c2p[1]);
@@ -676,54 +766,52 @@ index 7e15b47..3a99939 100644
 +					}
 +				}
 +
-+				dl_handle = dlopen("libcdsprpc.so.1", RTLD_LAZY | RTLD_LOCAL);
-+				if (not dl_handle) dl_handle = dlopen("libcdsprpc.so", RTLD_LAZY | RTLD_LOCAL);
-+				if (dl_handle) {
-+					void* so = dlsym(dl_handle, "remote_handle64_open");
-+					void* si = dlsym(dl_handle, "remote_handle64_invoke");
-+					void* sc = dlsym(dl_handle, "remote_handle64_close");
-+					std::memcpy(&rpc_open, &so, sizeof(so));
-+					std::memcpy(&rpc_invoke, &si, sizeof(si));
-+					std::memcpy(&rpc_close, &sc, sizeof(sc));
-+					if (rpc_open and rpc_invoke and rpc_close) {
-+						if (rpc_open(uri, &rpc_handle) == 0) {
-+							uint32_t in_init[1] = { 0 };
-+							remote_arg_t pra_init[1] = {};
-+							pra_init[0].buf = { in_init, sizeof(in_init) };
-+							if (rpc_invoke(rpc_handle, make_scalars(0, 2, 1, 0), pra_init) == 0) {
-+								sysmon_inited = true;
-+								//? Priming query to reset initial startup sentinel
-+								std::array<uint32_t, 64> prof{};
-+								uint32_t in_get[2] = { static_cast<uint32_t>(prof.size() * sizeof(uint32_t)), 0u };
-+								uint32_t no_metrics = 0;
-+								remote_arg_t pra_get[3] = {};
-+								pra_get[0].buf = { in_get, sizeof(in_get) };
-+								pra_get[1].buf = { &no_metrics, sizeof(no_metrics) };
-+								pra_get[2].buf = { prof.data(), prof.size() * sizeof(uint32_t) };
-+								(void)rpc_invoke(rpc_handle, make_scalars(0, 3, 1, 2), pra_get);
-+							} else {
-+								rpc_close(rpc_handle);
-+								rpc_handle = 0;
++				if (not dodge_timed_out) {
++					dl_handle = dlopen("libcdsprpc.so.1", RTLD_LAZY | RTLD_LOCAL);
++					if (not dl_handle) dl_handle = dlopen("libcdsprpc.so", RTLD_LAZY | RTLD_LOCAL);
++					if (dl_handle) {
++						void* so = dlsym(dl_handle, "remote_handle64_open");
++						void* si = dlsym(dl_handle, "remote_handle64_invoke");
++						void* sc = dlsym(dl_handle, "remote_handle64_close");
++						std::memcpy(&rpc_open, &so, sizeof(so));
++						std::memcpy(&rpc_invoke, &si, sizeof(si));
++						std::memcpy(&rpc_close, &sc, sizeof(sc));
++						if (rpc_open and rpc_invoke and rpc_close) {
++							if (rpc_open(uri, &rpc_handle) == 0) {
++								uint32_t in_init[1] = { 0 };
++								remote_arg_t pra_init[1] = {};
++								pra_init[0].buf = { in_init, sizeof(in_init) };
++								if (rpc_invoke(rpc_handle, make_scalars(0, 2, 1, 0), pra_init) == 0) {
++									sysmon_inited = true;
++									//? Priming query to reset initial startup sentinel
++									std::array<uint32_t, 64> prof{};
++									uint32_t in_get[2] = { static_cast<uint32_t>(prof.size() * sizeof(uint32_t)), 0u };
++									uint32_t no_metrics = 0;
++									remote_arg_t pra_get[3] = {};
++									pra_get[0].buf = { in_get, sizeof(in_get) };
++									pra_get[1].buf = { &no_metrics, sizeof(no_metrics) };
++									pra_get[2].buf = { prof.data(), prof.size() * sizeof(uint32_t) };
++									(void)rpc_invoke(rpc_handle, make_scalars(0, 3, 1, 2), pra_get);
++								} else {
++									rpc_close(rpc_handle);
++									rpc_handle = 0;
++								}
 +							}
 +						}
-+					}
-+					if (not sysmon_inited) {
-+						dlclose(dl_handle);
-+						dl_handle = nullptr;
-+						rpc_open = nullptr;
-+						rpc_invoke = nullptr;
-+						rpc_close = nullptr;
++						if (not sysmon_inited) {
++							dlclose(dl_handle);
++							dl_handle = nullptr;
++							rpc_open = nullptr;
++							rpc_invoke = nullptr;
++							rpc_close = nullptr;
++						}
 +					}
 +				}
 +
-+				if (dodge_pid > 0) {
-+					char sig = 1;
-+					if (write(p2c[1], &sig, 1) < 0) {}
-+					int status = 0;
-+					waitpid(dodge_pid, &status, 0);
-+					close(p2c[1]);
-+					close(c2p[0]);
-+				}
++				//? Signal release via EOF (close(p2c[1]) cannot raise SIGPIPE) and reap boundedly
++				if (p2c[1] >= 0) close(p2c[1]);
++				if (c2p[0] >= 0) close(c2p[0]);
++				if (dodge_pid > 0) reap_dodge_child(dodge_pid, 500);
 +			}
 +
 +			const bool has_readable_temp = not thermal_paths.empty()
@@ -839,21 +927,40 @@ index 7e15b47..3a99939 100644
  	//? Collect data from GPU-specific libraries
  	auto collect(bool no_update) -> vector<gpu_info>& {
  		if (Runner::stopping or (no_update and not gpus.empty())) return gpus;
-@@ -2378,6 +2976,8 @@ namespace Gpu {
+@@ -2378,15 +3038,14 @@ namespace Gpu {
  		Intel::collect<0>(gpus.data() + Nvml::device_count + Rsmi::device_count + Asysfs::device_count); // size = Intel::device_count
  	#endif
  		Agx::collect<0>(gpus.data() + Agx::slice_offset); // size = Agx::device_count
 +		Adreno::collect<0>(gpus.data() + Adreno::slice_offset); // size = Adreno::device_count
 +		Hexagon::collect<0>(gpus.data() + Hexagon::slice_offset); // size = Hexagon::device_count
  
- 		//* Calculate average usage
- 		long long avg = 0;
+-		//* Calculate average usage
+-		long long avg = 0;
++		//* Calculate average usage (excluding NPU devices when GPUs report utilization)
+ 		long long mem_usage_total = 0;
+ 		long long mem_total = 0;
+ 		long long pwr_total = 0;
+ 		for (auto& gpu : gpus) {
+-			if (gpu.supported_functions.gpu_utilization)
+-				avg += gpu.gpu_percent.at("gpu-totals").back();
+ 			if (gpu.supported_functions.mem_used)
+ 				mem_usage_total += gpu.mem_used;
+ 			if (gpu.supported_functions.mem_total)
+@@ -2408,7 +3067,7 @@ namespace Gpu {
+ 			}
+ 		}
+ 
+-		shared_gpu_percent.at("gpu-average").push_back(avg / gpus.size());
++		shared_gpu_percent.at("gpu-average").push_back(Qualcomm::compute_gpu_average_utilization(gpus));
+ 		if (mem_total != 0)
+ 			shared_gpu_percent.at("gpu-vram-total").push_back(static_cast<long long>(round(mem_usage_total * 100.0 / mem_total)));
+ 		if (gpu_pwr_total_max != 0)
 diff --git a/src/linux/qualcomm_stats.hpp b/src/linux/qualcomm_stats.hpp
 new file mode 100644
-index 0000000..12ec760
+index 0000000..3baf713
 --- /dev/null
 +++ b/src/linux/qualcomm_stats.hpp
-@@ -0,0 +1,443 @@
+@@ -0,0 +1,473 @@
 +/* Copyright 2021 Aristocratos (jakob@qvantnet.com)
 +
 +   Licensed under the Apache License, Version 2.0 (the "License");
@@ -1297,6 +1404,36 @@ index 0000000..12ec760
 +	}
 +
 +} // namespace Gpu::Hexagon
++
++namespace Gpu::Qualcomm {
++
++	//? Average GPU utilization across non-NPU GPUs that report utilization,
++	//? falling back to NPU devices only when no GPU reports utilization.
++	template <typename GpuVec>
++	inline auto compute_gpu_average_utilization(const GpuVec& gpus) -> long long {
++		long long gpu_sum = 0;
++		size_t gpu_count = 0;
++		long long npu_sum = 0;
++		size_t npu_count = 0;
++		for (const auto& gpu : gpus) {
++			if (not gpu.supported_functions.gpu_utilization) continue;
++			const auto it = gpu.gpu_percent.find("gpu-totals");
++			if (it == gpu.gpu_percent.end() or it->second.empty()) continue;
++			const long long val = it->second.back();
++			if (gpu.is_npu) {
++				npu_sum += val;
++				npu_count++;
++			} else {
++				gpu_sum += val;
++				gpu_count++;
++			}
++		}
++		if (gpu_count > 0) return gpu_sum / static_cast<long long>(gpu_count);
++		if (npu_count > 0) return npu_sum / static_cast<long long>(npu_count);
++		return 0;
++	}
++
++} // namespace Gpu::Qualcomm
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
 index b92a95c..2705198 100644
 --- a/tests/CMakeLists.txt
@@ -1312,10 +1449,10 @@ index b92a95c..2705198 100644
  include(GoogleTest)
 diff --git a/tests/qualcomm_gpu_npu.cpp b/tests/qualcomm_gpu_npu.cpp
 new file mode 100644
-index 0000000..1fd6997
+index 0000000..ccdb91b
 --- /dev/null
 +++ b/tests/qualcomm_gpu_npu.cpp
-@@ -0,0 +1,332 @@
+@@ -0,0 +1,375 @@
 +// SPDX-License-Identifier: Apache-2.0
 +
 +#include "linux/qualcomm_stats.hpp"
@@ -1648,6 +1785,49 @@ index 0000000..1fd6997
 +		"/custom/dsp;/usr/lib/dsp/cdsp;/usr/share/qcom/dsp/cdsp"
 +	);
 +}
++
++#ifdef GPU_SUPPORT
++TEST(qualcomm_gpu_npu, gpu_average_excludes_npu_when_gpus_present) {
++	//? Adreno at 100% + idle Hexagon NPU (0%) must report 100% GPU average, not 50%
++	std::vector<Gpu::gpu_info> gpus(2);
++	gpus[0].is_npu = false;
++	gpus[0].supported_functions.gpu_utilization = true;
++	gpus[0].gpu_percent["gpu-totals"] = { 100 };
++	gpus[1].is_npu = true;
++	gpus[1].supported_functions.gpu_utilization = true;
++	gpus[1].gpu_percent["gpu-totals"] = { 0 };
++	EXPECT_EQ(Gpu::Qualcomm::compute_gpu_average_utilization(gpus), 100LL);
++
++	//? Idle Adreno (0%) + busy Hexagon NPU (90%) must keep GPU average at 0%
++	gpus[0].gpu_percent["gpu-totals"] = { 0 };
++	gpus[1].gpu_percent["gpu-totals"] = { 90 };
++	EXPECT_EQ(Gpu::Qualcomm::compute_gpu_average_utilization(gpus), 0LL);
++
++	//? Thermal-only Hexagon NPU (gpu_utilization = false) must not dilute Adreno average
++	gpus[0].gpu_percent["gpu-totals"] = { 80 };
++	gpus[1].supported_functions.gpu_utilization = false;
++	EXPECT_EQ(Gpu::Qualcomm::compute_gpu_average_utilization(gpus), 80LL);
++
++	//? Multiple GPUs average only non-NPU GPUs
++	Gpu::gpu_info gpu2{};
++	gpu2.is_npu = false;
++	gpu2.supported_functions.gpu_utilization = true;
++	gpu2.gpu_percent["gpu-totals"] = { 40 };
++	gpus.push_back(gpu2);
++	EXPECT_EQ(Gpu::Qualcomm::compute_gpu_average_utilization(gpus), 60LL);
++
++	//? NPU-only system falls back to NPU utilization
++	std::vector<Gpu::gpu_info> npu_only(1);
++	npu_only[0].is_npu = true;
++	npu_only[0].supported_functions.gpu_utilization = true;
++	npu_only[0].gpu_percent["gpu-totals"] = { 64 };
++	EXPECT_EQ(Gpu::Qualcomm::compute_gpu_average_utilization(npu_only), 64LL);
++
++	//? Thermal-only NPU with no utilization returns 0 safely
++	npu_only[0].supported_functions.gpu_utilization = false;
++	EXPECT_EQ(Gpu::Qualcomm::compute_gpu_average_utilization(npu_only), 0LL);
++}
++#endif
 -- 
 2.98.0
 
