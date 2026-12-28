@@ -45,7 +45,7 @@ artifact() { # <zip name> <created> <branch> <head repository id> [expired]
 fetch() {
   rm -rf "$T/out" "$T/calls"
   PATH="$T/bin:$PATH" FAKE="$T" GH_TOKEN=t GITHUB_REPOSITORY=o/r bin/fetch-kernel-ccache linux-x aarch64 "$T/out" > "$T/log" 2>&1 ||
-    { cat "$T/log"; fail "$1: exited $?"; }
+    { rc=$?; cat "$T/log"; fail "$1: exited $rc"; }
   [[ ! -e "$T/out.zip" ]] || fail "$1: left the download behind"
 }
 

@@ -270,7 +270,7 @@ printf '["bin/build","%s","skip=%s"]\\n' "$*" "\${OMARCHY_SKIP_BUILDER_IMAGE:-0}
     chmodSync(join(f.directory, 'bin/build'), 0o755);
     const result = spawnSync('bash', ['-c', script], {
       cwd: f.directory, encoding: 'utf8', env: {
-        ...f.env, OMARCHY_SKIP_BUILDER_IMAGE: '', PACKAGE: 'foo', PLAN: 'foo',
+        ...f.env, RUNNER_TEMP: f.directory, OMARCHY_SKIP_BUILDER_IMAGE: '', PACKAGE: 'foo', PLAN: 'foo',
         TARGET_ARCH: arch, MATRIX_BUILDER_ARCH: builder,
         GITHUB_OUTPUT: outputFile, GITHUB_STEP_SUMMARY: join(f.directory, 'summary'), ...extraEnv,
       },
