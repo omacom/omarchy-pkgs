@@ -87,11 +87,23 @@ plan_slots() {
 # builds before packing hold the bare files. The bare form can go once
 # those artifacts have expired (7-day retention).
 unpack_packages() {
-  local src=$1 dest=$2 files=()
+  local src=$1 dest=$2 files=() line name members names
   mkdir -p "$dest"
   if [[ -f "$src/packages.tar" ]]; then
-    tar -xf "$src/packages.tar" -C "$dest"
-    return 0
+    members=$(tar -tvf "$src/packages.tar") || return 1
+    names=$(tar -tf "$src/packages.tar") || return 1
+    [[ -n "$members" && -n "$names" ]] || { echo "unpack_packages: empty packages.tar in $src" >&2; return 1; }
+    while IFS= read -r line; do
+      [[ "$line" == -* ]] || { echo "unpack_packages: non-regular tar member: $line" >&2; return 1; }
+    done <<<"$members"
+    while IFS= read -r name; do
+      [[ "$name" =~ ^[A-Za-z0-9@_+][A-Za-z0-9@._+:~-]*\.pkg\.tar\.zst$ ]] || {
+        echo "unpack_packages: unexpected tar member: $name" >&2
+        return 1
+      }
+    done <<<"$names"
+    tar --no-same-owner --no-same-permissions -xf "$src/packages.tar" -C "$dest"
+    return $?
   fi
   mapfile -t files < <(package_files "$src")
   (( ${#files[@]} )) || { echo "unpack_packages: nothing to unpack in $src" >&2; return 1; }
