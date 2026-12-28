@@ -6,11 +6,11 @@ This document sets the policy for signing out-of-tree kernel modules in `omarchy
 
 Hardware support belongs in upstream Linux and `linux-firmware`. `linux-omarchy` tracks recent mainline kernels closely, so upstream drivers reach users automatically with no ongoing maintenance cost.
 
-When a fix or board quirk is already posted upstream, prefer a tightly scoped in-tree kernel patch over a forked out-of-tree module. Keep `linux-omarchy`, `linux-omarchy-eevdf`, and `linux-omarchy-muqss` in parity for x86_64 changes.
+When a fix or board quirk is already posted upstream, prefer a tightly scoped in-tree kernel patch over a forked out-of-tree module. Keep `linux-omarchy` and `linux-omarchy-eevdf` in parity for x86_64 changes.
 
 ## Why Omarchy does not sign every DKMS driver
 
-Under UEFI Secure Boot, `linux-omarchy`, `linux-omarchy-eevdf`, `linux-omarchy-muqss`, and `linux-omarchy-aarch64` enforce `integrity` kernel lockdown (`CONFIG_LOCK_DOWN_IN_EFI_SECURE_BOOT=y`). These kernels verify module signatures against `.secondary_trusted_keys` (`CONFIG_SECONDARY_TRUSTED_KEYRING_SIGNED_BY_BUILTIN=y`), which trusts only built-in keys and keys signed by them. Only two built-in keys exist:
+Under UEFI Secure Boot, `linux-omarchy`, `linux-omarchy-eevdf`, and `linux-omarchy-aarch64` enforce `integrity` kernel lockdown (`CONFIG_LOCK_DOWN_IN_EFI_SECURE_BOOT=y`). These kernels verify module signatures against `.secondary_trusted_keys` (`CONFIG_SECONDARY_TRUSTED_KEYRING_SIGNED_BY_BUILTIN=y`), which trusts only built-in keys and keys signed by them. Only two built-in keys exist:
 
 1. The ephemeral per-build kernel key (`CONFIG_MODULE_SIG_KEY="certs/signing_key.pem"`), used for in-tree modules and discarded after each build.
 2. Omarchy's dedicated module-signing certificate (`certs/omarchy-modules.pem` via `CONFIG_SYSTEM_TRUSTED_KEYS`; see [`release/modules-ca/README.md`](../release/modules-ca/README.md)), used at publish time for the approved out-of-tree module recipes.
@@ -40,7 +40,7 @@ Modules that fail these criteria will not be signed centrally, even when a PR bu
 | `openrazer` | `x86_64` | Hardware and peripheral support for Razer laptops and devices |
 | `xpadneo` | `x86_64`, `aarch64` | Bluetooth Xbox controller driver |
 
-These modules build in dedicated lockstep recipes (`linux-omarchy-modules`, `linux-omarchy-aarch64-modules`, `linux-omarchy-eevdf-modules`, and `linux-omarchy-muqss-modules`), pinned to exact kernel `pkgver-pkgrel` versions and signed at publish time via `bin/module-sign-pkg` (tracked in [`helpers/signing-targets.json`](../helpers/signing-targets.json)).
+These modules build in dedicated lockstep recipes (`linux-omarchy-modules`, `linux-omarchy-aarch64-modules`, and `linux-omarchy-eevdf-modules`), pinned to exact kernel `pkgver-pkgrel` versions and signed at publish time via `bin/module-sign-pkg` (tracked in [`helpers/signing-targets.json`](../helpers/signing-targets.json)).
 
 ## Options for unsigned DKMS modules
 
