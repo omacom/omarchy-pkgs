@@ -11,7 +11,7 @@ shopt -s inherit_errexit
 REPO_ROOT=$(realpath "${BASH_SOURCE[0]%/*}/..")
 PKGBUILDS=${1:-"$REPO_ROOT/pkgbuilds"}
 UTILS="$PKGBUILDS/nvidia-580xx-utils"
-KERNELS=(linux-omarchy-modules linux-omarchy-eevdf-modules linux-omarchy-muqss-modules)
+KERNELS=(linux-omarchy-modules linux-omarchy-eevdf-modules)
 SIBLINGS=(lib32-nvidia-580xx-utils)
 export CARCH=x86_64
 

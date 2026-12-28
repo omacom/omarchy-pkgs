@@ -961,3 +961,54 @@ rebuilt from the patched `7.3.8` sources): all LPASS clocks drop to `0` during
 collapse, and WCD9378, speakers, internal microphones, Wi-Fi, and Bluetooth all
 resume cleanly without unbinding the codec. Drop once upstream adds system sleep
 PM to these three drivers.
+
+### Galaxy Book4 Edge 16 USB-C source attach (`3118`)
+
+`3118` lets `samsung-emuec` take VBUS as an attached source on the Samsung Galaxy Book4 Edge 16 only. There bit 4 of `BC_STATUS`, which the driver waited for, stays clear with a USB stick in the port, so the port stayed in device mode and the stick was never detected. The Galaxy Book4 Edge 14 and 15 use the same driver and keep its check, since nobody has tried this on them.
+
+### Galaxy Book4 Edge 16 camera link timing (`3119`)
+
+`3119` takes 6 off the CSIPHY settle count camss calculates, on the Samsung Galaxy Book4 Edge 16 only. With the calculated 18 its front camera (OV02C10, two lanes at 800 Mbps) delivers one frame or none, with thousands of CRC errors, while the nine values tried from 0 to 17 receive cleanly. The patch gives 12, and ten starts out of ten then deliver every frame. A Yoga Slim 7x with the same sensor and link works with the calculated count, so other laptops keep it.
+
+### ASUS Zenbook A14 UX3407NA speaker digital ceiling (`3120`) and 3S amplifier profile (`3121`)
+
+`3120` adds `asus,zenbook-a14-ux3407na` to the `0 dB` (`84`) `WSA_RX* Digital Volume` ceiling in `sound/soc/qcom/x1e80100.c`, matching the Zenbook A16 (`2439`) and Zenbook 14 UX3480QA (`2973`), while keeping `PA Volume` at the upstream `6` cap. `3121` enables the `wsa884x` `3S`/4-ohm profile (`3117`, `min_gain = G_7P5_DB`) on `asus,zenbook-a14-ux3407na`, whose two WSA8845 amplifiers report `VPHX_SYS_EN_STATUS = 0x3` (3S). Verified bare-metal on `7.3.8-29-omarchy`: both amplifiers detect 3S cleanly with zero PA faults or SoundWire errors. Paired with `SectionDevice."Speaker".EnableSequence` in `alsa-ucm-conf` and `api.alsa.soft-mixer = true` in `asus-zenbook-a14-ux3407na-support`.
+
+### SPSS `sTPM` doorbell pacing and suspend after a timeout (`3122`-`3123`)
+
+Two fixes to `tpm_qcom_spss` (on top of `3049`-`3051`) for the start-up stall `SPSS command 0x7003 timed out: request=0x0 status=0x1 start=0x1` ([omarchy#23354](https://github.com/omacom/omarchy/issues/23354)):
+
+- `3122`: after a command timeout the suspend callback still sent `CLOSE` and waited 120 s, aborting every suspend. It now waits 2 s on a transport that is already down, lets the suspend proceed with the session left open, and skips the reopen on resume. The first `CLOSE` that fails on a transport that worked until then still aborts that one suspend.
+- `3123`: keeps 20 ms between the end of one SPSS step and the next doorbell. SPSS sometimes never answers a doorbell that follows within a few milliseconds (seen in the TPM core's null-key context save/flush/load burst at chip registration) and then stays silent until the next boot. Costs about 60 ms per TPM command. The cause inside SPSS is not known.
+
+Measured on a Microsoft Surface Pro 11 LCD (`x1p64100-microsoft-denali`, X1P-64-100) on a Fedora 7.3.8 kernel carrying the same driver files, unattended warm reboots: unchanged driver 10 stalls in 100 boots; with `3123` 0 in 100 (0 in 400 more with an equivalent test module); `3122` let a suspend self-test complete in about 9 s on each of the 10 stalled boots. Not validated on this package or on other machines.
+
+### Dark band when the pointer moves between two screens (`3124`)
+
+With virtual planes the display driver (DPU) could hand a hardware plane to one screen while another screen was still drawing with it. Moving the pointer from an HDMI monitor to the laptop panel did that, and part of the monitor flashed dark. `3124` prefers planes that no other screen is still using, and waits for the other screen's next frame when there is none.
+
+Tested on a Samsung Galaxy Book4 Edge 16 (NP960XMB-KB1DE) with a 60 Hz 4K monitor on HDMI and the 120 Hz panel, on the 7.3.8-26 source with this patch: the band is gone. Other laptops are untested.
+
+### Snapdragon X sound streams over system sleep (`3135`–`3137`)
+
+`x1e80100.c` has no PM ops, and `qcom_snd_parse_of()` marks its links
+`ignore_suspend`, so nothing suspends a running stream. With music playing, a
+Yoga Slim 7 14Q8Y11 (`83QR`) spent 0 s of a 137 s sleep in CXSD, AOSD and DDR
+collapse. `3113` then reset the SoundWire bus on resume while the WSA8845
+amplifiers were enabled; they latched a fault and stayed silent until a reboot.
+
+- `3135`: `q6apm-dai` stops the stream on suspend and no longer claims
+  `SNDRV_PCM_INFO_RESUME`, so applications prepare it again.
+- `3136`: a `q6apm` helper that stops all running DSP graphs.
+- `3137`: `x1e80100` suspends its front ends, then takes every open stream down
+  in the order of a normal close: mute, DAPM, SoundWire ports, DSP graphs. The
+  back ends keep `ignore_suspend`, because the core would unmute the amplifiers
+  on resume before their SoundWire stream runs.
+
+This changes every laptop that uses `x1e80100.c`. On the `83QR`, with the three
+modules built out of tree for `7.3.8-26-omarchy`: seven sleeps, with music
+playing, just paused or during a recording, reached 153 s of collapse in 171 s,
+and sound came back each time. Sound also came back on a Samsung Galaxy Book4
+Edge 16 (X1E-84-100, WSA883x) and an ASUS Vivobook 14 X1407QA (X1-26-100,
+WSA8845).
+Not sent upstream yet.

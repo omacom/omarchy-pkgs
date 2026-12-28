@@ -1,0 +1,323 @@
+backend: add handoff(), which leaves the DRM outputs lit for the next master
+
+After handoff() nothing is committed: the DRM backends count the session
+as inactive, ignore hotplugs and rechecks queued before, schedule and
+emit no frames, skip disabling the outputs when destroyed, and no new
+GPU is taken on. A disconnect, or a restore after a VT switch, commits
+nothing more once one of its listeners hands off. The commit worker
+stops, cancelling what it queued; what it submitted and cancelled is
+finished as a dispatch would, so the flips it armed still complete. The
+primary planes' framebuffers are closed with CLOSEFB, so they stay on
+screen once the process closes the device, as are those of commits
+finished after a handoff that a listener made mid-dispatch. Cursors are
+turned off: a cursor plane by a commit of its own, a legacy cursor
+unset. Calling it again does nothing.
+
+diff --git a/include/aquamarine/backend/Backend.hpp b/include/aquamarine/backend/Backend.hpp
+--- a/include/aquamarine/backend/Backend.hpp
++++ b/include/aquamarine/backend/Backend.hpp
+@@ -162,6 +162,14 @@ namespace Aquamarine {
+         // called when a new DRM card is hotplugged
+         void onNewGpu(std::string path);
+ 
++        /*
++            Leave the DRM outputs as they are for the next DRM master to take over. From here on nothing is committed,
++            hotplugs and new GPUs are ignored, the primary planes' framebuffers are closed with CLOSEFB (Linux 6.8+) so
++            they stay on screen once the device is closed, and destroying the backend leaves the outputs lit. Hardware
++            cursors are turned off, and DRM master is left as it is. Calling it again does nothing.
++        */
++        void handoff();
++
+         struct {
+             Hyprutils::Signal::CSignalT<Hyprutils::Memory::CSharedPointer<IOutput>>     newOutput;
+             Hyprutils::Signal::CSignalT<Hyprutils::Memory::CSharedPointer<IPointer>>    newPointer;
+@@ -186,6 +194,7 @@ namespace Aquamarine {
+         CBackend();
+ 
+         bool                                                                   terminate = false;
++        bool                                                                   handedOff = false;
+ 
+         std::vector<SBackendImplementationOptions>                             implementationOptions;
+         std::vector<Hyprutils::Memory::CSharedPointer<IBackendImplementation>> implementations;
+diff --git a/include/aquamarine/backend/DRM.hpp b/include/aquamarine/backend/DRM.hpp
+--- a/include/aquamarine/backend/DRM.hpp
++++ b/include/aquamarine/backend/DRM.hpp
+@@ -520,6 +520,7 @@ namespace Aquamarine {
+         void     buildGlFormats(const std::vector<SGLFormat>& fmts);
+         bool     initCommitThread();
+         void     stopCommitThread();
++        void     finishCommitResults(bool stop);
+         void     cancelAsyncOutput(CDRMOutput* output, bool renewOwner = false);
+         void     emitAsyncCommitEvent(Hyprutils::Memory::CSharedPointer<CDRMOutput> output);
+         void     flushAsyncCommitEvents();
+@@ -527,7 +528,10 @@ namespace Aquamarine {
+         void     resumeCommitQueue(uint64_t queueKey);
+         uint64_t nextAsyncOwnerID();
+         bool     usesPrimaryBuffers();
++        bool     handedOff();
+         void     createSwapchain(Hyprutils::Memory::CSharedPointer<CDRMOutput> output);
++        void     handoff();
++        void     handOffCRTC(Hyprutils::Memory::CSharedPointer<SDRMCRTC> crtc);
+ 
+         Hyprutils::Memory::CSharedPointer<CSessionDevice>     gpu;
+         Hyprutils::Memory::CSharedPointer<IDRMImplementation> impl;
+diff --git a/src/backend/Backend.cpp b/src/backend/Backend.cpp
+--- a/src/backend/Backend.cpp
++++ b/src/backend/Backend.cpp
+@@ -320,6 +320,9 @@ void Aquamarine::CBackend::dispatchIdle() {
+ }
+ 
+ void Aquamarine::CBackend::onNewGpu(std::string path) {
++    if (handedOff)
++        return;
++
+     const auto primary    = std::ranges::find_if(implementations, [](SP<IBackendImplementation> value) { return value->type() == Aquamarine::AQ_BACKEND_DRM; });
+     const auto primaryDrm = primary != implementations.end() ? ((Aquamarine::CDRMBackend*)(*primary).get())->self.lock() : nullptr;
+ 
+@@ -340,6 +343,17 @@ void Aquamarine::CBackend::onNewGpu(std::string path) {
+     ref->recheckOutputs(); // Now we can recheck outputs
+ }
+ 
++void Aquamarine::CBackend::handoff() {
++    if (handedOff)
++        return;
++
++    handedOff = true;
++    for (auto const& i : implementations) {
++        if (i->type() == AQ_BACKEND_DRM)
++            sc<CDRMBackend*>(i.get())->handoff();
++    }
++}
++
+ // Yoinked from wlroots, render/allocator/allocator.c
+ // Ref-counting reasons, see https://gitlab.freedesktop.org/mesa/drm/-/merge_requests/110
+ int Aquamarine::CBackend::reopenDRMNode(int drmFD, bool allowRenderNode) {
+diff --git a/src/backend/drm/DRM.cpp b/src/backend/drm/DRM.cpp
+--- a/src/backend/drm/DRM.cpp
++++ b/src/backend/drm/DRM.cpp
+@@ -73,6 +73,9 @@ static bool shouldSubmitCTM(SP<SDRMConnector> connector, const COutputState::SIn
+ 
+ Aquamarine::CDRMBackend::CDRMBackend(SP<CBackend> backend_) : backend(backend_) {
+     listeners.sessionActivate = backend->session->events.changeActive.listen([this] {
++        if (handedOff())
++            return;
++
+         if (backend->session->active) {
+             // session got activated, we need to restore
+             restoreAfterVT();
+@@ -525,8 +528,13 @@ void Aquamarine::CDRMBackend::dispatchCommitResults() {
+     if (!commitThread || m_pendingAsyncCommitEvents > 0)
+         return;
+ 
++    finishCommitResults(false);
++}
++
++// what dispatchCommitResults() does with the worker's results; with stop, the worker stops first, cancelling its queue
++void Aquamarine::CDRMBackend::finishCommitResults(bool stop) {
+     auto* atomicImpl = dynamic_cast<CDRMAtomicImpl*>(impl.get());
+-    auto  results    = commitThread->drainResults();
++    auto  results    = stop ? commitThread->stopAndDrain() : commitThread->drainResults();
+     for (auto& result : results) {
+         auto* data = dynamic_cast<CDRMAsyncCommitData*>(result.request->data.get());
+         if (!data || !data->request || !atomicImpl)
+@@ -550,6 +558,10 @@ void Aquamarine::CDRMBackend::dispatchCommitResults() {
+                 CONNECTOR->releaseFBBuffer(fb);
+         }
+ 
++        // a listener of an earlier result handed off: what this one put on screen is handed off too
++        if (SUBMITTED && handedOff() && CRTC)
++            handOffCRTC(CRTC);
++
+         if (!SUBMITTED)
+             data->rollbackMgpu();
+         data->releasePins();
+@@ -557,7 +569,9 @@ void Aquamarine::CDRMBackend::dispatchCommitResults() {
+         const bool CURRENT = OUTPUT && result.request->ownerID == OUTPUT->asyncOwnerID && OUTPUT->pendingAsyncCommit == result.request->id;
+         if (!CURRENT) {
+             if (!SUBMITTED && CRTC) {
+-                commitThread->releaseQueue(CRTC->id, result.request->id);
++                // a listener's handoff can have stopped the worker
++                if (commitThread)
++                    commitThread->releaseQueue(CRTC->id, result.request->id);
+                 if (CRTC->pendingFlip.commitID == result.request->id)
+                     CRTC->disarmPageFlip();
+             }
+@@ -577,7 +591,8 @@ void Aquamarine::CDRMBackend::dispatchCommitResults() {
+             if (data->snapshot)
+                 OUTPUT->state->rearm(*data->snapshot);
+             if (CRTC) {
+-                commitThread->releaseQueue(CRTC->id, result.request->id);
++                if (commitThread)
++                    commitThread->releaseQueue(CRTC->id, result.request->id);
+                 if (CRTC->pendingFlip.commitID == result.request->id)
+                     CRTC->disarmPageFlip();
+             }
+@@ -610,7 +625,11 @@ void Aquamarine::CDRMBackend::log(eBackendLogLevel l, const std::string& s) {
+ }
+ 
+ bool Aquamarine::CDRMBackend::sessionActive() {
+-    return backend->session->active;
++    return !handedOff() && backend->session->active;
++}
++
++bool Aquamarine::CDRMBackend::handedOff() {
++    return backend && backend->handedOff;
+ }
+ 
+ void Aquamarine::CDRMBackend::restoreAfterVT() {
+@@ -642,6 +661,10 @@ void Aquamarine::CDRMBackend::restoreAfterVT() {
+     std::vector<SP<SDRMConnector>> noMode;
+ 
+     for (auto const& c : connectors) {
++        // a listener of the rescan's events can have handed off: nothing is restored then
++        if (handedOff())
++            return;
++
+         if (!c->crtc || !c->output)
+             continue;
+ 
+@@ -1157,6 +1180,9 @@ bool Aquamarine::CDRMBackend::registerGPU(SP<CSessionDevice> gpu_, SP<CDRMBacken
+     if (drmVer)
+         drmFreeVersion(drmVer);
+     listeners.gpuChange = gpu->events.change.listen([this](const CSessionDevice::SChangeEvent& E) {
++        if (handedOff())
++            return;
++
+         if (E.type == CSessionDevice::AQ_SESSION_EVENT_CHANGE_HOTPLUG) {
+             backend->log(AQ_LOG_DEBUG, std::format("drm: Got a hotplug event for {}", gpuName));
+             recheckOutputs();
+@@ -1536,7 +1562,7 @@ void Aquamarine::CDRMBackend::handlePageFlip(uintptr_t flipID, unsigned int seq,
+             flags &= ~IOutput::AQ_OUTPUT_PRESENT_HW_CLOCK;
+ 
+         CONNECTOR->output->events.present.emit(IOutput::SPresentEvent{
+-            .presented = sessionActive(),
++            .presented = backend->session->active,
+             .when      = &presented,
+             .seq       = seq,
+             .refresh   = sc<int>(CONNECTOR->refresh ? (1000000000000LL / CONNECTOR->refresh) : 0),
+@@ -1696,6 +1722,63 @@ void Aquamarine::CDRMBackend::createSwapchain(SP<CDRMOutput> output) {
+     output->swapchain->reconfigure(SSwapchainOptions{.length = 0, .scanout = true, .multigpu = FROM_PRIMARY, .scanoutOutput = output}); // mark the swapchain for scanout
+ }
+ 
++void Aquamarine::CDRMBackend::handoff() {
++    // Stop the worker, finishing what it submitted and what it cancels as a dispatch would: the flips it armed must still
++    // complete. CBackend::handoff() has marked the backend handed off, so none of it gets anything committed or a frame
++    // emitted. The thread's completion fd goes with it.
++    if (commitThread) {
++        flushAsyncCommitEvents();
++        finishCommitResults(true);
++        commitThread.reset();
++        backend->events.pollFDsChanged.emit();
++    }
++
++    for (auto const& crtc : crtcs)
++        handOffCRTC(crtc);
++
++    log(AQ_LOG_DEBUG, std::format("drm: Handed off {}", gpu->path));
++}
++
++void Aquamarine::CDRMBackend::handOffCRTC(SP<SDRMCRTC> crtc) {
++    if (!crtc->primary)
++        return;
++
++    // removing a framebuffer turns off the plane showing it, and closing the device removes them all. drop() closes
++    // it instead (CLOSEFB), which leaves the plane on, and falls back to removing it before Linux 6.8.
++    for (auto const& fb : {crtc->primary->front, crtc->primary->back}) {
++        if (fb)
++            fb->drop();
++    }
++
++    // a cursor isn't part of the picture handed off, and would outlive the device as well: a plane keeps a closed
++    // framebuffer, and a legacy cursor's is the kernel's. Turning it off takes DRM master.
++    if (!crtc->cursor || (!crtc->cursor->front && !crtc->cursor->back) || !backend->session->active)
++        return;
++
++    bool off = false;
++    if (atomic) {
++        CDRMAtomicRequest request(self);
++        request.planeProps(crtc->cursor, nullptr, 0, {});
++        off = request.commit(0);
++    } else
++        off = drmModeSetCursor(gpu->fd, crtc->id, 0, 0, 0) == 0;
++
++    if (!off)
++        log(AQ_LOG_ERROR, std::format("drm: Failed to turn the cursor off on crtc {}", crtc->id));
++
++    // the plane's buffers are released as SDRMConnector::releaseFBReferences() does
++    const bool SAME_BUFFER = crtc->cursor->front == crtc->cursor->back;
++    for (auto const& fb : {crtc->cursor->front, SAME_BUFFER ? nullptr : crtc->cursor->back}) {
++        if (auto buffer = fb ? fb->buffer.lock() : nullptr)
++            buffer->backendUnpin();
++    }
++
++    crtc->cursor->front.reset();
++    crtc->cursor->back.reset();
++    crtc->cursor->last.reset();
++    crtc->cursor->backSet = false;
++}
++
+ std::vector<SP<IAllocator>> Aquamarine::CDRMBackend::getAllocators() {
+     if (backend->options.dumbBuffers)
+         return {dumbAllocator};
+@@ -2222,7 +2305,7 @@ void Aquamarine::SDRMConnector::disconnect() {
+ 
+     // normal output commits reject disconnected connectors, so disable KMS
+     // directly before releasing the output and its framebuffer references.
+-    if (crtc && backend->backend->session && backend->backend->session->active && output->enabledState) {
++    if (crtc && backend->backend->session && backend->sessionActive() && output->enabledState) {
+         const auto QUEUE_KEY = crtc->id;
+         if (backend->pauseCommitQueue(QUEUE_KEY)) {
+             CScopeGuard             resume([this, QUEUE_KEY] { backend->resumeCommitQueue(QUEUE_KEY); });
+@@ -2231,7 +2314,10 @@ void Aquamarine::SDRMConnector::disconnect() {
+             data.blocking                = true;
+             data.committed               = COutputState::AQ_OUTPUT_STATE_ENABLED;
+ 
+-            if (backend->impl->commit(self.lock(), data)) {
++            // pausing dispatched the queue's results, and a listener can have handed off
++            if (!backend->sessionActive())
++                backend->log(AQ_LOG_DEBUG, std::format("drm: Not disabling KMS output {} before disconnect: session inactive or handed off", szName));
++            else if (backend->impl->commit(self.lock(), data)) {
+                 output->enabledState = false;
+                 backend->log(AQ_LOG_DEBUG, std::format("drm: Disabled KMS output {} before disconnect", szName));
+             } else
+@@ -2341,7 +2427,8 @@ void Aquamarine::SDRMConnector::applyCommit(SDRMConnectorCommitData& data) {
+             auto weak = bk->self;
+             bk->backend->addIdleEvent(makeShared<std::function<void(void)>>([weak] {
+                 auto b = weak.lock();
+-                if (b)
++                // the outputs are the next master's after a handoff, as they are
++                if (b && !b->handedOff())
+                     b->recheckOutputs();
+             }));
+         }
+@@ -2608,8 +2695,8 @@ static bool keepsNoHDRMetadata(SP<SDRMConnector> connector, const hdr_output_met
+ }
+ 
+ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
+-    if (!backend->backend->session->active) {
+-        backend->backend->log(AQ_LOG_ERROR, "drm: Session inactive");
++    if (!backend->sessionActive()) {
++        backend->backend->log(AQ_LOG_ERROR, "drm: Session inactive or handed off");
+         return false;
+     }
+ 
+@@ -3127,6 +3214,9 @@ void Aquamarine::CDRMOutput::scheduleFrame(const scheduleFrameReason reason) {
+     TRACE(backend->backend->log(AQ_LOG_TRACE,
+                                 std::format("CDRMOutput::scheduleFrame: reason {}, needsFrame {}, isPageFlipPending {}, frameEventScheduled {}", (uint32_t)reason, needsFrame,
+                                             connector->sched.frameInFlight(), connector->sched.frameScheduled())));
++    if (backend->handedOff())
++        return;
++
+     needsFrame = true;
+ 
+     if (!enabledState)
+@@ -3149,7 +3239,8 @@ void Aquamarine::CDRMOutput::scheduleFrame(const scheduleFrameReason reason) {
+                 return;
+ 
+             connector->sched.setFrameScheduled(false);
+-            if (connector->sched.frameInFlight() || connector->sched.frameRunning())
++            // nothing can be committed after a handoff, even for a frame scheduled before it
++            if (connector->sched.frameInFlight() || connector->sched.frameRunning() || (backend_ && backend_->handedOff()))
+                 return;
+ 
+             CFrameRunningGuard frameRunning(connector->sched);
