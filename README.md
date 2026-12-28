@@ -289,11 +289,10 @@ fast-ring packages (`bin/promote-channel --fast-ring`), copying `edge`'s file
 where they are behind. Naming a fast-ring package here repairs a channel that
 never got it, such as one that joined the fast ring after its last build.
 
-EFI-signed packages (`linux-omarchy`, `linux-omarchy-eevdf`, and
-`linux-omarchy-muqss` on `x86_64`, `linux-omarchy-efi-signed` on
-`aarch64`, `systemd-boot-omarchy-signed`, and `fwupd-efi-omarchy-signed`) and
-out-of-tree kernel module packages (`linux-omarchy-modules`,
-`linux-omarchy-eevdf-modules`, `linux-omarchy-muqss-modules` on `x86_64`, and
+EFI-signed packages (`linux-omarchy` and `linux-omarchy-eevdf` on `x86_64`,
+`linux-omarchy-efi-signed` on `aarch64`, `systemd-boot-omarchy-signed`, and
+`fwupd-efi-omarchy-signed`) and out-of-tree kernel module packages
+(`linux-omarchy-modules` and `linux-omarchy-eevdf-modules` on `x86_64`, and
 `linux-omarchy-aarch64-modules` on `aarch64`) refuse `workflow_dispatch`: they
 are signed automatically during a merged `push` run in `sign-efi` or
 `sign-modules`. To recover a failed EFI or module publish, rerun the merged
@@ -622,12 +621,11 @@ under `tests/`, and the lines of `release/owners.json` that
 `bin/release-owners` writes. Anything from a human author, or anything touching
 workflows, `test.yml` included, scripts, build tooling, an existing test, or an
 EFI-signed recipe, aarch64 EFI chain input, or module-signed recipe
-(`linux-omarchy`, `linux-omarchy-eevdf`, `linux-omarchy-muqss`,
-`linux-omarchy-aarch64`, `linux-omarchy-dtbs`,
-`systemd-stub-omarchy`, `linux-omarchy-efi-signed`,
+(`linux-omarchy`, `linux-omarchy-eevdf`, `linux-omarchy-aarch64`,
+`linux-omarchy-dtbs`, `systemd-stub-omarchy`, `linux-omarchy-efi-signed`,
 `systemd-boot-omarchy-signed`, `fwupd-efi-omarchy-signed`,
 `linux-omarchy-modules`, `linux-omarchy-aarch64-modules`,
-`linux-omarchy-eevdf-modules`, `linux-omarchy-muqss-modules`) needs a
+`linux-omarchy-eevdf-modules`) needs a
 maintainer to merge it (EFI and module-signed recipes also require a
 non-author maintainer approval before signing). The
 omarchy-pkgs-merge GitHub App arms it, so the merge starts `publish.yml`.
@@ -840,3 +838,4 @@ Repository secret: `BASECAMP_CHATBOT_URL`.
 - [docs/upstream-sources.md](docs/upstream-sources.md): declaring upstream releases
 - [docs/rebuild-triggers.md](docs/rebuild-triggers.md): rebuilding when a dependency moves
 - [docs/releases.md](docs/releases.md): cutting a release, versioning rules
+- [docs/kernel-modules.md](docs/kernel-modules.md): out-of-tree kernel modules and Secure Boot signing policy

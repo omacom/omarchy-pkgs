@@ -988,3 +988,27 @@ Measured on a Microsoft Surface Pro 11 LCD (`x1p64100-microsoft-denali`, X1P-64-
 With virtual planes the display driver (DPU) could hand a hardware plane to one screen while another screen was still drawing with it. Moving the pointer from an HDMI monitor to the laptop panel did that, and part of the monitor flashed dark. `3124` prefers planes that no other screen is still using, and waits for the other screen's next frame when there is none.
 
 Tested on a Samsung Galaxy Book4 Edge 16 (NP960XMB-KB1DE) with a 60 Hz 4K monitor on HDMI and the 120 Hz panel, on the 7.3.8-26 source with this patch: the band is gone. Other laptops are untested.
+
+### Snapdragon X sound streams over system sleep (`3135`–`3137`)
+
+`x1e80100.c` has no PM ops, and `qcom_snd_parse_of()` marks its links
+`ignore_suspend`, so nothing suspends a running stream. With music playing, a
+Yoga Slim 7 14Q8Y11 (`83QR`) spent 0 s of a 137 s sleep in CXSD, AOSD and DDR
+collapse. `3113` then reset the SoundWire bus on resume while the WSA8845
+amplifiers were enabled; they latched a fault and stayed silent until a reboot.
+
+- `3135`: `q6apm-dai` stops the stream on suspend and no longer claims
+  `SNDRV_PCM_INFO_RESUME`, so applications prepare it again.
+- `3136`: a `q6apm` helper that stops all running DSP graphs.
+- `3137`: `x1e80100` suspends its front ends, then takes every open stream down
+  in the order of a normal close: mute, DAPM, SoundWire ports, DSP graphs. The
+  back ends keep `ignore_suspend`, because the core would unmute the amplifiers
+  on resume before their SoundWire stream runs.
+
+This changes every laptop that uses `x1e80100.c`. On the `83QR`, with the three
+modules built out of tree for `7.3.8-26-omarchy`: seven sleeps, with music
+playing, just paused or during a recording, reached 153 s of collapse in 171 s,
+and sound came back each time. Sound also came back on a Samsung Galaxy Book4
+Edge 16 (X1E-84-100, WSA883x) and an ASUS Vivobook 14 X1407QA (X1-26-100,
+WSA8845).
+Not sent upstream yet.
