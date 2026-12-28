@@ -81,6 +81,15 @@ printf '%s\n' 'userptr fixture ran' >>"$TEST_CALLS"
 PROGRAM
     chmod +x "$8"
     ;;
+  c++)
+    printf 'c++ %s\n' "$*" >>"$TEST_CALLS"
+    [[ " $* " == *" $srcdir/check-shutter-switch.cpp "* && ${*: -2} == "-o $srcdir/check-shutter-switch" ]] || exit 1
+    cat >"$srcdir/check-shutter-switch" <<'PROGRAM'
+#!/bin/bash
+printf '%s\n' 'shutter fixture ran' >>"$TEST_CALLS"
+PROGRAM
+    chmod +x "$srcdir/check-shutter-switch"
+    ;;
   make)
     printf 'make %s\n' "$*" >>"$TEST_CALLS"
     (( $# == 4 )) && [[ $1 == '-C' && $2 == "$srcdir/ipu7-drivers-check" && $3 == 'BUILD_INTEL_IPU_ACPI=1' && $4 == "KERNEL_SRC=/$TEST_KERNEL_BUILD" ]] || exit 1
@@ -97,7 +106,7 @@ esac
 EOF
 chmod +x "$TEST_ROOT/bin/stub"
 "$TEST_ROOT/bin/stub" --probe 2>/dev/null || fail 'Set TMPDIR to an executable temporary directory for the test fixtures'
-for command in pacman cc make; do ln -s stub "$TEST_ROOT/bin/$command"; done
+for command in pacman cc c++ make; do ln -s stub "$TEST_ROOT/bin/$command"; done
 ln -s "$TEST_ROOT/bin/stub" "$TEST_KERNEL_BUILD/scripts/checkpatch.pl"
 export PATH="$TEST_ROOT/bin:$PATH"
 
@@ -107,6 +116,7 @@ export TEST_SCENARIO
 check || fail 'check() rejected valid Omarchy headers fixture'
 grep -Fxq 'pacman -Qql linux-omarchy-headers' "$TEST_CALLS" || fail 'Omarchy headers were not queried'
 grep -Fxq 'userptr fixture ran' "$TEST_CALLS" || fail 'compiled fixture was not run'
+grep -Fxq 'shutter fixture ran' "$TEST_CALLS" || fail 'shutter fixture was not run'
 grep -Fxq 'checkpatch --no-tree --strict --no-signoff 0005-ipu7-psys-harden-userptr-pinning.patch' "$TEST_CALLS" || fail 'checkpatch was not reached'
 grep -Fxq "make -C $srcdir/ipu7-drivers-check BUILD_INTEL_IPU_ACPI=1 KERNEL_SRC=/$TEST_KERNEL_BUILD" "$TEST_CALLS" || fail 'module build did not use Omarchy headers'
 
