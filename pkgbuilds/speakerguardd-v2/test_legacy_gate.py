@@ -9,8 +9,9 @@ pinned upstream packaging/session (the PKGBUILD's check()), the gate also
 runs against that pin's real speakerguardd-gate, which is installed
 unpatched: its own `legacy` stays upstream's constant no.
 
-SPEAKERGUARDD_PACKAGE_DIR: the recipe's directory (default: the one holding
-this file; under makepkg the sources are linked into another directory).
+SPEAKERGUARDD_PACKAGE_DIR: where the gate and drop-ins are (default: the
+directory holding this file). The PKGBUILD's check() names makepkg's $srcdir,
+which has no PKGBUILD, so the Recipe tests run only from the recipe itself.
 """
 import importlib.machinery
 import importlib.util
@@ -216,6 +217,7 @@ class Command(Scratch):
         self.assertIn("not starting the older daemons", err.getvalue())
 
 
+@unittest.skipUnless(PKGBUILD.exists(), "the recipe's text is checked from its directory (self-tests), not from makepkg's $srcdir")
 class Recipe(unittest.TestCase):
     def test_drop_in(self):
         body = [l for l in DROP_IN.read_text().splitlines() if l and not l.startswith("#")]
