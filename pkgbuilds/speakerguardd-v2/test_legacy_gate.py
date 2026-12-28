@@ -223,7 +223,9 @@ class Recipe(unittest.TestCase):
 
     def test_stop_k114_drop_in(self):
         body = [l for l in STOP_K114.read_text().splitlines() if l and not l.startswith("#")]
-        self.assertEqual(body, ["[Service]", "ExecStartPre=-/usr/bin/systemctl stop speakerguardd-k114.service"])
+        # "+": outside the supervisor's sandbox (CapabilityBoundingSet, ProtectSystem=strict),
+        # so the stop is not refused there; "-": a Mac without the K114 daemon still starts v2.
+        self.assertEqual(body, ["[Service]", "ExecStartPre=-+/usr/bin/systemctl stop speakerguardd-k114.service"])
 
     def test_recipe(self):
         text = PKGBUILD.read_text()

@@ -98,7 +98,10 @@ Overrides, all optional, go in `/etc/speakerguardd/provision.conf`:
 Until upstream's `older_stop()` knows `speakerguardd-k114.service`
 (aurora-silicon/speakerguardd#460), a switch would leave that daemon holding
 the volume lock: the package's `60-speakerguardd-v2-stop-k114.conf` drop-in
-stops it when the supervisor starts.
+stops it, outside the supervisor's sandbox, when the supervisor starts. That
+runs after upstream's own `speakerguardd-gate interface`, so on a K114 run
+`sudo systemctl stop speakerguardd-k114.service` before
+`aurora-speaker-upgrade run`.
 
 ## The microphone unit
 
