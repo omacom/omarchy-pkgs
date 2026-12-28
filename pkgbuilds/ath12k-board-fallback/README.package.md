@@ -52,7 +52,12 @@ the last working version, which this package ships compressed in
 while the installed linux-firmware has the broken version, the tool copies the working one to
 `/usr/lib/firmware/updates`. It removes the copy as soon as linux-firmware has any other version,
 older or newer. It never replaces a file someone else put there. When that file is the same working
-version, put there by hand, the tool says when it can go.
+version, put there by hand, compressed or not, the tool names it once it is no longer needed.
+
+To retire a fix, remove its line from `firmware-fixes`. The next run then removes the copies the
+tool made for it, unless they changed since. A machine that still has the broken linux-firmware
+loses its working copy too, so keep the line, and the firmware it names, until every channel has a
+linux-firmware that works.
 
 After a change, shut the machine down and start it again. Some owners found that a restart alone
 does not bring a card back that failed to start.
@@ -68,4 +73,4 @@ the same file and have the same PCI ID, so they get it too.
 
 The board data is unnecessary once linux-firmware's `board-2.bin` has an entry for each card,
 pointing at the record its family already uses there. The firmware fix is unnecessary once
-linux-firmware has a WCN6855 `amss.bin` that starts, and its entries can then be dropped.
+linux-firmware has a WCN6855 `amss.bin` that starts, and can then be retired as described above.
