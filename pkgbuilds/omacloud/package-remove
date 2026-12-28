@@ -1,0 +1,52 @@
+#!/bin/bash
+# Invoked by the package's Remove/PreTransaction ALPM hook.
+set -eu
+
+# Image builds and offline installations have no running user managers and must
+# remain untouched.
+if systemd-detect-virt --chroot || ! systemd-notify --booted; then
+  exit 0
+fi
+
+managers=$(systemctl list-units 'user@*.service' --state=running --no-legend --plain) || exit 1
+result=0
+while read -r unit _; do
+  [[ $unit =~ ^user@([0-9]+)\.service$ ]] || continue
+  user_id=${BASH_REMATCH[1]}
+  if ! load_state=$(systemctl --user --machine="$user_id@.host" show omacloud.service --property=LoadState --value); then
+    echo ":: Could not inspect omacloud.service for user $user_id; removal aborted." >&2
+    result=1
+    continue
+  fi
+  if [[ $load_state == not-found || $load_state == masked ]]; then
+    continue
+  fi
+  if ! effective=$(systemctl --user --machine="$user_id@.host" show omacloud.service --property=ExecStart --value); then
+    echo ":: Could not inspect omacloud.service for user $user_id; removal aborted." >&2
+    result=1
+    continue
+  fi
+  if [[ -n $effective && $effective != *"path=/usr/bin/omacloud ;"* ]]; then
+    echo ":: Preserving omacloud.service for user $user_id: it uses another executable."
+    continue
+  fi
+  if ! systemctl --user --machine="$user_id@.host" stop omacloud.service; then
+    echo ":: Could not stop omacloud.service for user $user_id; removal aborted." >&2
+    result=1
+    continue
+  fi
+  # A unit that had failed stays failed once stopped; reset only when failed,
+  # because systemd exits non-zero on reset-failed for an inactive healthy unit.
+  if ! active_state=$(systemctl --user --machine="$user_id@.host" show omacloud.service --property=ActiveState --value); then
+    echo ":: Could not inspect omacloud.service state for user $user_id; removal aborted." >&2
+    result=1
+    continue
+  fi
+  if [[ $active_state == failed ]]; then
+    if ! systemctl --user --machine="$user_id@.host" reset-failed omacloud.service; then
+      echo ":: Could not reset failed state for omacloud.service for user $user_id; removal aborted." >&2
+      result=1
+    fi
+  fi
+done <<< "$managers"
+exit "$result"
