@@ -427,6 +427,7 @@ class EdgeMetadataTests(unittest.TestCase):
         depends = srcinfo('omarchy-mac')['omarchy-mac']['depends']
         self.assertIn('mesa-aurora>=' + floor, depends)
         self.assertIn('vulkan-aurora>=' + floor, depends)
+        self.assertIn('opencl-aurora', depends)
         self.assertNotIn('vulkan-asahi', depends)
 
     def test_kernel_ships_the_calibration_extractor_beside_aurora_touchid(self):
