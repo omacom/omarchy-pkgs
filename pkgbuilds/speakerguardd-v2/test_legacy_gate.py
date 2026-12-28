@@ -238,6 +238,13 @@ class Recipe(unittest.TestCase):
         # Upstream's gate is installed unpatched and not rewritten: its `legacy` stays its own.
         self.assertIn('for f in speakerguardd-provision speakerguardd-gate speakerguardd-selfcheck speakerguardd-session; do', text)
         self.assertNotIn("PYLEGACY", text)
+
+    def test_needs_an_omarchy_mac_that_runs_this_gate(self):
+        # An older omarchy-mac asks the split gate's `legacy` (a constant no) and skips
+        # "Speaker Volume Unlock" on unswitched Macs: pacman refuses that pairing.
+        text = PKGBUILD.read_text()
+        body = text[text.index("package_speakerguardd-v2() {"):]
+        self.assertIn("  conflicts=('omarchy-mac<0.2.14-6')\n", body)
         self.assertNotIn('speakerguardd-gate"', text.replace('"$pkgdir$lx/speakerguardd-gate"', ""))
 
 

@@ -29,6 +29,11 @@ There is no board list: qualification is derived from the Mac's own tuning,
 device tree and self-check. `speakerguardd-gate explain` prints v2's decision;
 `speakerguardd-legacy-gate` decides the older daemons' (below).
 
+The package conflicts with `omarchy-mac` older than 0.2.14-6: before
+omacom/omarchy-mac-pkgs#350, omarchy-mac asked upstream's `legacy` (a
+constant no) and left an unswitched Mac's speakers at the kernel's limit.
+Update first (`sudo pacman -Syu`), then install.
+
 `aurora-speaker-upgrade` ships disabled: `aurora-speaker-upgrade --check` is a
 dry run that writes nothing, and `aurora-speaker-upgrade run` switches the Mac
 by hand. Its boot unit, enabled by hand, switches at boot only a speaker whose
