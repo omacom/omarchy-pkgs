@@ -1,0 +1,175 @@
+--- a/deps/defines.gypi
++++ b/deps/defines.gypi
+@@ -15,6 +15,7 @@
+     'SQLITE_DEFAULT_MEMSTATUS=0',
+     'SQLITE_DEFAULT_WAL_SYNCHRONOUS=1',
+     'SQLITE_DQS=0',
++    'SQLITE_ENABLE_BYTECODE_VTAB',
+     'SQLITE_ENABLE_COLUMN_METADATA',
+     'SQLITE_ENABLE_DBSTAT_VTAB',
+     'SQLITE_ENABLE_DESERIALIZE',
+--- a/src/objects/database.hpp
++++ b/src/objects/database.hpp
+@@ -78,11 +78,13 @@
+ 	static NODE_METHOD(JS_close);
+ 	static NODE_METHOD(JS_defaultSafeIntegers);
+ 	static NODE_METHOD(JS_unsafeMode);
++	static NODE_METHOD(JS_updateHook);
+ 	static NODE_GETTER(JS_open);
+ 	static NODE_GETTER(JS_inTransaction);
+ 
+ 	static bool Deserialize(Napi::Env env, Napi::Object buffer, Addon* addon, sqlite3* db_handle, bool readonly);
+ 	static void FreeSerialization(Napi::Env env, char* data);
++	static void UpdateHookCallback(void* self, int op, const char* db_name, const char* table, sqlite3_int64 rowid);
+ 
+ 	static const int MAX_BUFFER_SIZE;
+ 	static const int MAX_STRING_SIZE;
+@@ -97,6 +99,7 @@
+ 	unsigned short iterators;
+ 	Addon* const addon;
+ 	Napi::Reference<Napi::Value> logger;
++	Napi::FunctionReference update_hook;
+ 	std::set<Statement*, CompareStatement> stmts;
+ 	std::set<Backup*, CompareBackup> backups;
+ };
+--- a/src/objects/database.cpp
++++ b/src/objects/database.cpp
+@@ -21,6 +21,7 @@
+ 	iterators(0),
+ 	addon(static_cast<Addon*>(info.Data())),
+ 	logger(),
++	update_hook(),
+ 	stmts(),
+ 	backups() {
+ 	TYPE_TAG_CONSTRUCTOR(info);
+@@ -36,6 +37,8 @@
+ void Database::CloseHandles() {
+ 	if (open) {
+ 		open = false;
++		sqlite3_update_hook(db_handle, NULL, NULL);
++		update_hook.Reset();
+ 		for (Statement* stmt : stmts) stmt->CloseHandles();
+ 		for (Backup* backup : backups) backup->CloseHandles();
+ 		stmts.clear();
+@@ -137,6 +140,7 @@
+ 		PrototypeMethod<Database, &Database::JS_close>("close", addon),
+ 		PrototypeMethod<Database, &Database::JS_defaultSafeIntegers>("defaultSafeIntegers", addon),
+ 		PrototypeMethod<Database, &Database::JS_unsafeMode>("unsafeMode", addon),
++		PrototypeMethod<Database, &Database::JS_updateHook>("updateHook", addon),
+ 	}, addon);
+ }
+ 
+@@ -301,9 +305,12 @@
+ 			break;
+ 		}
+ 		do status = sqlite3_step(handle);
+-		while (status == SQLITE_ROW);
++		while (status == SQLITE_ROW && !db->was_js_error);
+ 		status = sqlite3_finalize(handle);
+-		if (status != SQLITE_OK) break;
++		if (status != SQLITE_OK || db->was_js_error) {
++			if (status == SQLITE_OK) status = -1;
++			break;
++		}
+ 	}
+ 
+ 	db->busy = false;
+@@ -481,6 +488,53 @@
+ 	return info.Env().Undefined();
+ }
+ 
++NODE_METHOD(Database::JS_updateHook) {
++	UNWRAP_OR_RETURN(Database, db, info.This());
++	REQUIRE_DATABASE_OPEN(db);
++	REQUIRE_DATABASE_NOT_BUSY(db);
++	REQUIRE_DATABASE_NO_ITERATORS(db);
++	UseIsolate;
++	if (info.Length() == 0 || info[0].IsNull() || info[0].IsUndefined()) {
++		sqlite3_update_hook(db->db_handle, NULL, NULL);
++		db->update_hook.Reset();
++		return env.Undefined();
++	}
++	REQUIRE_ARGUMENT_FUNCTION(first, Napi::Function fn);
++	db->update_hook = Napi::Persistent(fn);
++	sqlite3_update_hook(db->db_handle, Database::UpdateHookCallback, db);
++	return env.Undefined();
++}
++
++void Database::UpdateHookCallback(
++	void* self,
++	int op,
++	const char* db_name,
++	const char* table,
++	sqlite3_int64 rowid
++) {
++	Database* db = static_cast<Database*>(self);
++	if (db->update_hook.IsEmpty() || db->was_js_error) return;
++	const char* op_str;
++	switch (op) {
++		case SQLITE_INSERT: op_str = "insert"; break;
++		case SQLITE_UPDATE: op_str = "update"; break;
++		case SQLITE_DELETE: op_str = "delete"; break;
++		default: return;
++	}
++	Napi::Env env = db->update_hook.Env();
++	Napi::HandleScope scope(env);
++	napi_value args[4] = {
++		StringFromUtf8(env, op_str, -1),
++		StringFromUtf8(env, db_name ? db_name : "", -1),
++		StringFromUtf8(env, table ? table : "", -1),
++		db->safe_ints
++			? static_cast<napi_value>(Napi::BigInt::New(env, static_cast<int64_t>(rowid)))
++			: static_cast<napi_value>(Napi::Number::New(env, static_cast<double>(rowid))),
++	};
++	SafeCall(env, db->update_hook.Value(), env.Undefined(), 4, args);
++	if (env.IsExceptionPending()) db->was_js_error = true;
++}
++
+ NODE_GETTER(Database::JS_open) {
+ 	UNWRAP_OR_RETURN(Database, db, info.This());
+ 	return Napi::Boolean::New(info.Env(), db->open);
+--- a/src/objects/statement.cpp
++++ b/src/objects/statement.cpp
+@@ -169,7 +169,7 @@
+ 
+ 	FdVfs::BeginOperation();
+ 	sqlite3_step(handle);
+-	if (sqlite3_reset(handle) == SQLITE_OK) {
++	if (sqlite3_reset(handle) == SQLITE_OK && !db->GetState()->was_js_error) {
+ 		int changes = sqlite3_total_changes(db_handle) == total_changes_before ? 0 : sqlite3_changes(db_handle);
+ 		sqlite3_int64 id = sqlite3_last_insert_rowid(db_handle);
+ 		Addon* addon = db->GetAddon();
+@@ -200,6 +200,10 @@
+ 	STATEMENT_START(REQUIRE_STATEMENT_RETURNS_DATA, DOES_NOT_MUTATE);
+ 	FdVfs::BeginOperation();
+ 	int status = sqlite3_step(handle);
++	if (db->GetState()->was_js_error) {
++		sqlite3_reset(handle);
++		STATEMENT_THROW();
++	}
+ 	if (status == SQLITE_ROW) {
+ 		Napi::Value result = Data::GetRowJS(env, stmt, handle, stmt->safe_ints, stmt->mode);
+ 		sqlite3_reset(handle);
+@@ -222,10 +226,11 @@
+ 
+ 	FdVfs::BeginOperation();
+ 	while (sqlite3_step(handle) == SQLITE_ROW) {
++		if (db->GetState()->was_js_error) break;
+ 		rows.emplace_back(Data::GetRowJS(env, stmt, handle, safe_ints, mode));
+ 	}
+ 
+-	if (sqlite3_reset(handle) == SQLITE_OK) {
++	if (sqlite3_reset(handle) == SQLITE_OK && !db->GetState()->was_js_error) {
+ 		if (rows.size() > 0xffffffff) {
+ 			ThrowRangeError(env, "Array overflow (too many rows returned)");
+ 			db->GetState()->was_js_error = true;
+--- a/src/objects/statement-iterator.cpp
++++ b/src/objects/statement-iterator.cpp
+@@ -32,6 +32,7 @@
+ 	FdVfs::BeginOperation();
+ 	int status = sqlite3_step(handle);
+ 	db_state->busy = false;
++	if (db_state->was_js_error) return Throw(env);
+ 
+ 	if (status == SQLITE_ROW) {
+ 		Napi::Value row = Data::GetRowJS(env, stmt, handle, safe_ints, mode);
