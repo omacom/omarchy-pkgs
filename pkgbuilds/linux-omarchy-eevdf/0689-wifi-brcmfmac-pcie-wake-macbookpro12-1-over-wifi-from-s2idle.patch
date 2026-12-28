@@ -1,0 +1,115 @@
+diff --git i/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c w/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+index a805ef9..4c33dbc 100644
+--- i/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
++++ w/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+@@ -10,6 +10,7 @@
+ #include <linux/vmalloc.h>
+ #include <linux/delay.h>
+ #include <linux/interrupt.h>
++#include <linux/suspend.h>
+ #include <linux/bcma/bcma.h>
+ #include <linux/sched.h>
+ #include <linux/sched/signal.h>
+@@ -348,6 +349,7 @@ struct brcmf_pciedev_info {
+ 	bool mbdata_completed;
+ 	bool irq_allocated;
+ 	bool wowl_enabled;
++	bool wowl_in_d0;
+ 	u8 dma_idx_sz;
+ 	void *idxbuf;
+ 	u32 idxbuf_sz;
+@@ -958,7 +960,7 @@ static irqreturn_t brcmf_pcie_isr_thread(int irq, void *arg)
+ 		}
+ 	}
+ 	brcmf_pcie_bus_console_read(devinfo, false);
+-	if (devinfo->state == BRCMFMAC_PCIE_STATE_UP)
++	if (devinfo->state == BRCMFMAC_PCIE_STATE_UP || devinfo->wowl_in_d0)
+ 		brcmf_pcie_intr_enable(devinfo);
+ 	devinfo->in_irq = false;
+ 	return IRQ_HANDLED;
+@@ -2633,6 +2635,28 @@ brcmf_pcie_remove(struct pci_dev *pdev)
+ #ifdef CONFIG_PM
+ 
+ 
++static bool brcmf_pcie_is_mbp121(struct brcmf_pciedev_info *devinfo)
++{
++	const struct pci_dev *pdev = devinfo->pdev;
++
++	return devinfo->ci->chip == BRCM_CC_43602_CHIP_ID &&
++	       pdev->subsystem_vendor == PCI_VENDOR_ID_APPLE &&
++	       pdev->subsystem_device == 0x0133;
++}
++
++/*
++ * On the MacBookPro12,1 the firmware stops serving its rings when the card
++ * spends more than a few seconds in D3hot, and its PME never wakes the system.
++ * In suspend-to-idle the host memory and interrupts still work, so WoWL can
++ * run with the card in D0 and wake the system with its own interrupt.
++ */
++static bool brcmf_pcie_wowl_needs_d0(struct brcmf_pciedev_info *devinfo)
++{
++	return devinfo->wowl_enabled &&
++	       pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
++	       brcmf_pcie_is_mbp121(devinfo);
++}
++
+ static int brcmf_pcie_pm_enter_D3(struct device *dev)
+ {
+ 	struct brcmf_pciedev_info *devinfo;
+@@ -2663,21 +2687,25 @@ static int brcmf_pcie_pm_enter_D3(struct device *dev)
+ 
+ 	devinfo->state = BRCMFMAC_PCIE_STATE_DOWN;
+ 
++	if (brcmf_pcie_wowl_needs_d0(devinfo) &&
++	    !enable_irq_wake(devinfo->pdev->irq)) {
++		/* The PCI core leaves a device with a saved state in D0 */
++		pci_save_state(devinfo->pdev);
++		devinfo->wowl_in_d0 = true;
++		brcmf_pcie_intr_enable(devinfo);
++	}
++
+ 	return 0;
+ }
+ 
+-
+ /*
+  * The BCM43602 of the MacBookPro12,1 keeps its interrupt mask over a system
+- * sleep, but its firmware no longer answers, whether or not WoWL is enabled.
++ * sleep in D3, but its firmware no longer answers.
+  */
+-static bool brcmf_pcie_fw_lost_in_sleep(struct brcmf_pciedev_info *devinfo)
++static bool brcmf_pcie_fw_lost_in_sleep(struct brcmf_pciedev_info *devinfo,
++					bool slept_in_d0)
+ {
+-	const struct pci_dev *pdev = devinfo->pdev;
+-
+-	return devinfo->ci->chip == BRCM_CC_43602_CHIP_ID &&
+-	       pdev->subsystem_vendor == PCI_VENDOR_ID_APPLE &&
+-	       pdev->subsystem_device == 0x0133;
++	return !slept_in_d0 && brcmf_pcie_is_mbp121(devinfo);
+ }
+ 
+ static int brcmf_pcie_pm_leave_D3(struct device *dev)
+@@ -2685,6 +2713,7 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
+ 	struct brcmf_pciedev_info *devinfo;
+ 	struct brcmf_bus *bus;
+ 	struct pci_dev *pdev;
++	bool slept_in_d0;
+ 	int err;
+ 
+ 	brcmf_dbg(PCIE, "Enter\n");
+@@ -2693,7 +2722,13 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
+ 	devinfo = bus->bus_priv.pcie->devinfo;
+ 	brcmf_dbg(PCIE, "Enter, dev=%p, bus=%p\n", dev, bus);
+ 
+-	if (brcmf_pcie_fw_lost_in_sleep(devinfo)) {
++	slept_in_d0 = devinfo->wowl_in_d0;
++	if (slept_in_d0) {
++		devinfo->wowl_in_d0 = false;
++		disable_irq_wake(devinfo->pdev->irq);
++	}
++
++	if (brcmf_pcie_fw_lost_in_sleep(devinfo, slept_in_d0)) {
+ 		/*
+ 		 * Stop the chip while its core list is still there: the
+ 		 * removal below frees the rings without a reset. The BAR0
