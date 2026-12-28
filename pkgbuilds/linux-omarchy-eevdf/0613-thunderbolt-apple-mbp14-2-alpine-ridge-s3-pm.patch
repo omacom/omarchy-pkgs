@@ -50,7 +50,7 @@ diff --git a/drivers/thunderbolt/apple_ar_pm.c b/drivers/thunderbolt/apple_ar_pm
 new file mode 100644
 --- /dev/null
 +++ b/drivers/thunderbolt/apple_ar_pm.c
-@@ -0,0 +1,626 @@
+@@ -0,0 +1,645 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * MacBookPro14,2 loses Alpine Ridge bridge configuration during NHI sleep.
@@ -297,17 +297,28 @@ new file mode 100644
 +	 * s2idle resume pci_pm_resume() restores LnkDisable=1 after
 +	 * ar_resume_noirq() has already brought the link back up.
 +	 */
-+	if (rp && !rp->state_saved && pci_save_state(rp))
-+		pci_warn(rp, "tb_ar_mbp14: failed to pre-save root port state\n");
-+
-+	save_cb(pdev, &saved);
-+	if (pdev->state_saved) {
-+		state = pci_store_saved_state(pdev);
-+		if (state) {
-+			kfree(ports[i].saved);
-+			ports[i].saved = state;
++	if (rp && !rp->state_saved) {
++		ret = pci_save_state(rp);
++		if (ret) {
++			pci_err(rp, "tb_ar_mbp14: failed to pre-save root port state (%d)\n",
++				ret);
++			return ret;
 +		}
 +	}
++
++	ret = pci_save_state(pdev);
++	if (ret || !pdev->state_saved) {
++		pci_err(pdev, "tb_ar_mbp14: failed to save bridge state (%d)\n", ret);
++		return ret ?: -EIO;
++	}
++	saved++;
++	state = pci_store_saved_state(pdev);
++	if (!state) {
++		pci_err(pdev, "tb_ar_mbp14: failed to store bridge saved state\n");
++		return -ENOMEM;
++	}
++	kfree(ports[i].saved);
++	ports[i].saved = state;
 +	if (pdev->subordinate)
 +		pci_walk_bus(pdev->subordinate, save_cb, &saved);
 +
@@ -355,8 +366,12 @@ new file mode 100644
 +	struct pci_dev *rp = pci_upstream_bridge(pdev);
 +	int ret = power_up_rails(rp, port);
 +
++	if (ret == -EAGAIN) {
++		msleep(50);
++		ret = power_up_rails(rp, port);
++	}
 +	if (ret)
-+		return ret;
++		return ret == -EAGAIN ? -EIO : ret;
 +	return enable_link(pdev);
 +}
 +
@@ -461,14 +476,6 @@ new file mode 100644
 +		port->cut = false;
 +		return 0;
 +	}
-+	if (ret == -EAGAIN) {
-+		msleep(50);
-+		ret = power_up(pdev, port);
-+		if (!ret && dev_answers_raw(pdev, 500)) {
-+			port->cut = false;
-+			return 0;
-+		}
-+	}
 +	if (!ret || ret == -ETIMEDOUT) {
 +		ret = cut_power(pdev, port);
 +		if (!ret)
@@ -476,7 +483,7 @@ new file mode 100644
 +		ret = power_up(pdev, port);
 +	}
 +	if (ret && ret != -ETIMEDOUT)
-+		return ret == -EAGAIN ? -EIO : ret;
++		return ret;
 +	if (ret || !dev_answers_raw(pdev, 500)) {
 +		ret = retry_gen1(pdev);
 +		if (ret)
@@ -561,12 +568,17 @@ new file mode 100644
 +
 +static void restore_upsb_domain(struct pci_dev *pdev)
 +{
++	bool cleared = false;
++
 +	if (pdev->dev.driver)
 +		device_release_driver(&pdev->dev);
 +	device_lock(&pdev->dev);
-+	dev_pm_domain_set(&pdev->dev, NULL);
++	if (!pdev->dev.driver && pdev->dev.pm_domain == &ar_pd) {
++		dev_pm_domain_set(&pdev->dev, NULL);
++		cleared = true;
++	}
 +	device_unlock(&pdev->dev);
-+	if (device_attach(&pdev->dev) != 1)
++	if (cleared && device_attach(&pdev->dev) != 1)
 +		pci_warn(pdev, "tb_ar_mbp14: re-attach did not bind driver\n");
 +}
 +
@@ -593,6 +605,13 @@ new file mode 100644
 +	upsb[i] = pci_dev_get(pdev);
 +	device_release_driver(&pdev->dev);
 +	device_lock(&pdev->dev);
++	if (pdev->dev.driver || pdev->dev.pm_domain) {
++		device_unlock(&pdev->dev);
++		pci_warn(pdev, "tb_ar_mbp14: UPSB busy or owned during attach, skipping\n");
++		pci_dev_put(upsb[i]);
++		upsb[i] = NULL;
++		goto out;
++	}
 +	dev_pm_domain_set(&pdev->dev, &ar_pd);
 +	device_unlock(&pdev->dev);
 +	ret = device_attach(&pdev->dev);
