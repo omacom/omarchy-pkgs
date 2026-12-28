@@ -534,4 +534,59 @@ grep -q '^AttrEventCode=-BTN_RIGHT$' "$package_dir/50-surface-pro-11-flex-keyboa
 grep -q 'usr/share/libinput/50-surface-pro-11-flex-keyboard.quirks' "$package_dir/PKGBUILD" ||
   fail "the touchpad quirk is installed where libinput reads quirks"
 
+# Exercise the real request and cache logic with a simulated Surface EC.
+python - "$package_dir/surface-pro-11-battery-info" "$scratch/cycle-count" <<'PY'
+import ctypes
+from pathlib import Path
+import runpy
+import struct
+import sys
+from unittest.mock import patch
+
+refresh = runpy.run_path(sys.argv[1])["refresh"]
+output = Path(sys.argv[2])
+
+def update(cycles, *, status=0, length=119, revision=0):
+    def ioctl(fd, command, request):
+        assert command == 0xC028A501
+        assert len(request) == 40
+        assert request[:24] == bytes([2, 1, 2, 1, 1]) + bytes(19)
+        address, capacity = struct.unpack_from("<QH", request, 24)
+        assert capacity == 119
+        reply = struct.pack("<B15I", revision, 0, 51480, 47370, 1, 7580, 0, 0,
+                            cycles, 1000, 0, 0, 1000, 1000, 10, 10) + bytes(58)
+        ctypes.memmove(address, reply, min(length, capacity))
+        struct.pack_into("<h", request, 6, status)
+        struct.pack_into("<H", request, 32, length)
+
+    with patch("fcntl.ioctl", ioctl):
+        refresh("/dev/null", output)
+
+update(0)
+assert output.read_bytes() == b"0\n"
+update(0x10203)
+assert output.read_bytes() == b"66051\n"
+assert output.stat().st_mode & 0o777 == 0o644
+for invalid in ({"length": 32}, {"length": 118}, {"length": 120}, {"revision": 1}, {"status": -5}):
+    try:
+        update(148, **invalid)
+    except (ValueError, OSError):
+        pass
+    else:
+        raise AssertionError(f"accepted invalid EC reply {invalid}")
+    assert output.read_bytes() == b"66051\n"
+update(0xFFFFFFFF)
+assert not output.exists()
+update(0xFFFFFFFF)
+assert not output.exists()
+PY
+
+grep -q 'timers.target.wants/surface-pro-11-battery-info.timer' "$package_dir/PKGBUILD" ||
+  fail "the cycle count timer is enabled by the package"
+for unit in service timer; do
+  grep -Fxq 'ConditionFirmware=device-tree-compatible(microsoft,denali)' \
+    "$package_dir/surface-pro-11-battery-info.$unit" ||
+    fail "the battery $unit runs only on the Surface Pro 11"
+done
+
 echo "ok - microsoft-surface-pro-11-support verifies its hardware setup"

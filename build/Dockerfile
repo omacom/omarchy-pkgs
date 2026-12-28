@@ -143,6 +143,7 @@ RUN export GNUPGHOME="$(mktemp -d)" && \
 RUN pacman -Syu --noconfirm && \
     pacman -S --noconfirm \
         base-devel \
+        ccache \
         git \
         sudo \
         wget \

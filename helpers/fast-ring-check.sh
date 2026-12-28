@@ -472,6 +472,16 @@ check() {
     fi
     names+=("$name")
   done
+  if [[ ${CHECK_REVERSE_PINS:-1} == 1 ]]; then
+    local rev_out target detail
+    rev_out=$(python3 "${BASH_SOURCE[0]%/*}/check-repo-deps.py" --reverse \
+      "${PACMAN_CONF:-/etc/pacman.conf}" "${PACMAN_SYNC:-/var/lib/pacman/sync}" "$@") || return 1
+    if [[ -n $rev_out ]]; then
+      while IFS=$'\t' read -r target detail; do
+        problem rule "$target" "$detail" >> "$results"
+      done <<<"$rev_out"
+    fi
+  fi
   local list
   if ! list=$(pacman -Qlq "${names[@]}"); then
     problem rule - "pacman could not list the installed files" >> "$results"
