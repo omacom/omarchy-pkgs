@@ -33,7 +33,6 @@ KERNEL_MODULE_UNITS: tuple[tuple[str, str], ...] = (
     ("linux-omarchy", "linux-omarchy-modules"),
     ("linux-omarchy-aarch64", "linux-omarchy-aarch64-modules"),
     ("linux-omarchy-eevdf", "linux-omarchy-eevdf-modules"),
-    ("linux-omarchy-muqss", "linux-omarchy-muqss-modules"),
 )
 
 
