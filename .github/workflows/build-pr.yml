@@ -374,6 +374,9 @@ jobs:
     name: build (${{ matrix.package }}, ${{ matrix.arch }}, ${{ matrix.channels }}, ${{ matrix.publish_arches }})
     runs-on: ${{ matrix.runner && fromJSON(matrix.runner) || (matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || fromJSON('["self-hosted","omarchy-builder"]')) }}
     timeout-minutes: 180
+    permissions:
+      contents: read
+      actions: read
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.changes.outputs.matrix) }}
@@ -412,6 +415,65 @@ jobs:
       # step failed on the empty output and the required result went red.
       # The changes job drops these before a builder starts; this catches a
       # plan it could not make.
+      # Kernel ccache: PR builds only read from master's trusted cache (mounted
+      # read-only with CCACHE_READONLY=1) so earlier PR commits or other PRs can
+      # never influence signed artifacts. Prefers a Namespace cache volume
+      # ($NSC_CACHE_PATH) when present, falling back to actions/cache/restore.
+      # linux-aurora invokes clang by absolute path via LLVM= and is excluded.
+      - name: Select kernel ccache backend
+        id: ccache
+        if: >-
+          (github.event_name != 'pull_request' || github.event.pull_request.base.ref == 'master') &&
+          startsWith(matrix.package, 'linux-') &&
+          !startsWith(matrix.package, 'linux-firmware-') &&
+          !endsWith(matrix.package, '-shim') &&
+          !endsWith(matrix.package, '-modules') &&
+          matrix.package != 'linux-omarchy-dtbs' &&
+          matrix.package != 'linux-omarchy-efi-signed' &&
+          matrix.package != 'linux-omarchy-bore' &&
+          matrix.package != 'linux-aurora'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE: ${{ matrix.package }}
+          MATRIX_PACKAGES: ${{ matrix.packages || '' }}
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          read -ra pkgs <<<"${MATRIX_PACKAGES:-$PACKAGE}"
+          if [[ -n "${NSC_CACHE_PATH:-}" && -d "$NSC_CACHE_PATH/ccache/master/$TARGET_ARCH/${pkgs[0]}" ]]; then
+            echo "use_actions_cache=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Resolve the newest exact cache key from refs/heads/master (using --
+          # as delimiter so linux-omarchy never matches linux-omarchy-eevdf) and
+          # verify the PR ref has no cache shadowing that key.
+          master_key=$(curl -fsS --connect-timeout 10 --max-time 30 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/caches?ref=refs/heads/master&key=ccache-master-$TARGET_ARCH--${pkgs[0]}--&sort=created_at&direction=desc&per_page=1" \
+            | jq -r '.actions_caches[0].key // empty') || master_key=""
+          if [[ -n "$master_key" ]]; then
+            pr_shadow=""
+            if [[ "$GITHUB_REF" != "refs/heads/master" ]]; then
+              pr_shadow=$(curl -fsS --connect-timeout 10 --max-time 30 \
+                -H "Authorization: Bearer $GH_TOKEN" \
+                -H "Accept: application/vnd.github+json" \
+                "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/caches?ref=$GITHUB_REF&key=$master_key&per_page=1" \
+                | jq -r '.actions_caches[0].key // empty') || pr_shadow="error"
+            fi
+            if [[ -z "$pr_shadow" ]]; then
+              echo "use_actions_cache=true" >> "$GITHUB_OUTPUT"
+              echo "cache_key=$master_key" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo "use_actions_cache=false" >> "$GITHUB_OUTPUT"
+      - name: Restore kernel ccache
+        if: steps.ccache.outputs.use_actions_cache == 'true'
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ${{ steps.ccache.outputs.cache_key }}
       - name: Build ${{ matrix.package }} (${{ matrix.arch }}, ships to ${{ matrix.channels }})
         id: build
         env:
@@ -457,6 +519,15 @@ jobs:
             echo "==> Builder image: pulled $published"
           else
             echo "==> Builder image: none published for this key, building it"
+          fi
+          if [[ "$PACKAGE" == linux-* && "$PACKAGE" != linux-firmware-* && "$PACKAGE" != *-shim && "$PACKAGE" != *-modules && "$PACKAGE" != linux-omarchy-dtbs && "$PACKAGE" != linux-omarchy-efi-signed && "$PACKAGE" != linux-omarchy-bore && "$PACKAGE" != linux-aurora ]]; then
+            if [[ -n "${NSC_CACHE_PATH:-}" && -d "$NSC_CACHE_PATH/ccache/master/$TARGET_ARCH/${pkgs[0]}" ]]; then
+              export OMARCHY_CCACHE_DIR="$NSC_CACHE_PATH/ccache/master/$TARGET_ARCH/${pkgs[0]}"
+              export OMARCHY_CCACHE_READONLY=true
+            elif [[ -d "$RUNNER_TEMP/ccache" ]]; then
+              export OMARCHY_CCACHE_DIR="$RUNNER_TEMP/ccache"
+              export OMARCHY_CCACHE_READONLY=true
+            fi
           fi
           bin/build --mirror edge --arch "$TARGET_ARCH" --package "${pkgs[@]}"
           echo "built=true" >> "$GITHUB_OUTPUT"
