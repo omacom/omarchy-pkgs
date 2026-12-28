@@ -1,0 +1,165 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Stuart Foy <5239789+blackalice@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 19:49:15 +0000
+Subject: [PATCH] ASoC: qcom: x1e80100: Suspend the streams over system
+ sleep
+
+Nothing suspends a running stream on this card: the driver has no PM ops,
+and the links are marked ignore_suspend. On a Lenovo Yoga Slim 7 14Q8Y11
+(Glymur) with music playing, the audio DSP then stays awake and the SoC
+does not reach its deepest idle state in s2idle. The SoundWire bus is
+reset on resume while the WSA8845 amplifiers are enabled. They latch a
+fault (PA_FSM_STA1 0x0f, PA_FSM_ERR_COND0 0x08) and stay silent until a
+reboot.
+
+Suspend the front ends. Their triggers mute the amplifiers. Then take every
+open stream down in the order of a normal close: DAPM paths, SoundWire
+ports, DSP graphs.
+
+After resume, leave all of it off until the application prepares its
+stream again. The amplifiers must not be on without an active SoundWire
+stream, so the back ends keep ignore_suspend: the core would otherwise
+unmute them on resume, before their stream runs.
+
+Assisted-by: LLM
+---
+ sound/soc/qcom/x1e80100.c | 95 +++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 95 insertions(+)
+
+diff --git a/sound/soc/qcom/x1e80100.c b/sound/soc/qcom/x1e80100.c
+index 440a2ad..adc760b 100644
+--- a/sound/soc/qcom/x1e80100.c
++++ b/sound/soc/qcom/x1e80100.c
+@@ -13,6 +13,7 @@
+ 
+ #include "common.h"
+ #include "qdsp6/q6afe.h"
++#include "qdsp6/q6apm.h"
+ #include "qdsp6/q6dsp-common.h"
+ #include "sdw.h"
+ 
+@@ -232,6 +233,88 @@ static const struct snd_soc_ops x1e80100_be_ops = {
+ 	.prepare = x1e80100_snd_prepare,
+ };
+ 
++/*
++ * Take every open stream down, whatever its state, in the order of a normal
++ * close: mute, DAPM paths, SoundWire ports, DSP graphs. The amplifiers must
++ * never be on without an active SoundWire stream.
++ *
++ * Stopping the DAPM stream also keeps the paths off on resume. They, and the
++ * SoundWire ports whose setup the bus can lose in sleep, come back when the
++ * application prepares its stream again. Reset the DPCM state for that, as it
++ * decides whether a back end is prepared.
++ *
++ * User space is frozen and the front ends are suspended, so nothing else
++ * changes the streams now.
++ */
++static int x1e80100_snd_suspend_pre(struct snd_soc_card *card)
++{
++	struct snd_pcm_substream *substream;
++	struct snd_soc_dpcm_runtime *dpcm;
++	struct snd_soc_pcm_runtime *rtd;
++	struct snd_soc_dai *codec_dai;
++	int stream, i;
++
++	for_each_card_rtds(card, rtd) {
++		if (!rtd->pcm)
++			continue;
++
++		for_each_pcm_streams(stream) {
++			substream = snd_soc_dpcm_get_substream(rtd, stream);
++			if (!substream || !substream->runtime)
++				continue;
++
++			/* The trigger only mutes the amplifiers, not other codecs */
++			for_each_rtd_codec_dais(rtd, i, codec_dai)
++				snd_soc_dai_digital_mute(codec_dai, 1, stream);
++
++			snd_soc_dapm_stream_stop(rtd, stream);
++		}
++	}
++
++	for_each_card_rtds(card, rtd) {
++		if (!rtd->pcm)
++			continue;
++
++		for_each_pcm_streams(stream) {
++			substream = snd_soc_dpcm_get_substream(rtd, stream);
++			if (!substream || !substream->runtime)
++				continue;
++
++			/*
++			 * The fault recovery of an amplifier can switch it on
++			 * again until its DAPM widget is off, so mute it twice.
++			 */
++			for_each_rtd_codec_dais(rtd, i, codec_dai)
++				snd_soc_dai_digital_mute(codec_dai, 1, stream);
++
++			if (rtd->dai_link->no_pcm)
++				x1e80100_snd_hw_free(substream);
++
++			dpcm = &rtd->dpcm[stream];
++			dpcm->be_start = 0;
++			dpcm->be_pause = 0;
++			dpcm->fe_pause = false;
++
++			switch (dpcm->state) {
++			case SND_SOC_DPCM_STATE_PREPARE:
++			case SND_SOC_DPCM_STATE_START:
++			case SND_SOC_DPCM_STATE_STOP:
++			case SND_SOC_DPCM_STATE_PAUSED:
++			case SND_SOC_DPCM_STATE_SUSPEND:
++				dpcm->state = SND_SOC_DPCM_STATE_HW_PARAMS;
++				break;
++			default:
++				break;
++			}
++		}
++	}
++
++	/* A graph that did not stop costs power, but is no reason not to sleep */
++	q6apm_stop_graphs();
++
++	return 0;
++}
++
+ static void x1e80100_add_be_ops(struct snd_soc_card *card)
+ {
+ 	struct snd_soc_dai_link *link;
+@@ -243,6 +326,16 @@ static void x1e80100_add_be_ops(struct snd_soc_card *card)
+ 			link->exit = x1e80100_snd_exit;
+ 			link->be_hw_params_fixup = x1e80100_be_hw_params_fixup;
+ 			link->ops = &x1e80100_be_ops;
++		} else {
++			/*
++			 * Suspend the front ends, their triggers reach the
++			 * back ends. The back ends keep ignore_suspend, or the
++			 * core would unmute the amplifiers on resume, before
++			 * their stream runs.
++			 */
++			link->ignore_suspend = 0;
++			/* Power down at once in x1e80100_snd_suspend_pre() */
++			link->ignore_pmdown_time = 1;
+ 		}
+ 	}
+ }
+@@ -273,6 +366,7 @@ static int x1e80100_platform_probe(struct platform_device *pdev)
+ 
+ 	data->cfg = of_device_get_match_data(dev);
+ 	card->driver_name = data->cfg->driver_name;
++	card->suspend_pre = x1e80100_snd_suspend_pre;
+ 	x1e80100_add_be_ops(card);
+ 
+ 	return devm_snd_soc_register_card(dev, card);
+@@ -304,6 +398,7 @@ static struct platform_driver snd_x1e80100_driver = {
+ 	.driver = {
+ 		.name = "snd-x1e80100",
+ 		.of_match_table = snd_x1e80100_dt_match,
++		.pm = &snd_soc_pm_ops,
+ 	},
+ };
+ module_platform_driver(snd_x1e80100_driver);
+-- 
+2.50.1.windows.1
+
