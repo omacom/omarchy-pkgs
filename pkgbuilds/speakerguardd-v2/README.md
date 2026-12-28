@@ -11,8 +11,9 @@ Omarchy's `aurora-audio` depends on `speakersafetyd` and `speakerguardd`, and
 nothing depends on `speakerguardd-v2`, so a default install does not pull it.
 Where Aurora ships, v2 is the only speaker stack; here it is a per-Mac opt-in.
 
-Installing it changes nothing by itself. At every boot exactly one stack holds
-the speakers:
+Installing it changes no speaker behavior by itself (the microphone unit
+below runs on every boot). At every boot exactly one stack holds the
+speakers:
 
 - on a kernel with only the legacy interface ("Speaker Volume Unlock"), the
   older daemons;
@@ -52,6 +53,9 @@ ExecCondition=+/usr/lib/speakerguardd-v2/speakerguardd-legacy-gate
 ```
 
 It is additive: it can only withhold an older daemon's start, never add one.
+It waits up to 15 s for the speaker card, before omarchy-mac's own
+`wait-for-macaudio` runs, so an older daemon can start up to 15 s later on
+a slow boot.
 Upstream's gate answers `legacy` with a constant no (speakerguardd 4e690a85)
 and stays as upstream ships it; Omarchy's answer is
 `speakerguardd-legacy-gate`. omarchy-mac's `speaker-protection-select` runs it
