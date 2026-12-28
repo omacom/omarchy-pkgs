@@ -1,0 +1,237 @@
+diff --git a/drivers/bluetooth/btintel_pcie.c b/drivers/bluetooth/btintel_pcie.c
+--- a/drivers/bluetooth/btintel_pcie.c
++++ b/drivers/bluetooth/btintel_pcie.c
+@@ -261,7 +261,7 @@ static void btintel_pcie_set_tx_db(struct btintel_pcie_data *data, u16 index)
+ 	val = index;
+ 	val |= (BTINTEL_PCIE_TX_DB_VEC << 16);
+ 
+-	btintel_pcie_wr_reg32(data, BTINTEL_PCIE_CSR_HBUS_TARG_WRPTR, val);
++	btintel_pcie_wr_wrptr(data, val);
+ }
+ 
+ /* Copy the data to next(@tfd_index) data buffer and update the TFD(transfer
+@@ -471,7 +471,7 @@ static void btintel_pcie_set_rx_db(struct btintel_pcie_data *data, u16 index)
+ 	val = index;
+ 	val |= (BTINTEL_PCIE_RX_DB_VEC << 16);
+ 
+-	btintel_pcie_wr_reg32(data, BTINTEL_PCIE_CSR_HBUS_TARG_WRPTR, val);
++	btintel_pcie_wr_wrptr(data, val);
+ }
+ 
+ /* Update the FRBD (free buffer descriptor) with the @frbd_index and the
+@@ -788,15 +788,19 @@ static void btintel_pcie_dump_traces(struct hci_dev *hdev)
+ 	struct btintel_pcie_data *data = hci_get_drvdata(hdev);
+ 	int ret = 0;
+ 
++	mutex_lock(&data->mac_access_lock);
+ 	ret = btintel_pcie_get_mac_access(data);
+ 	if (ret) {
+ 		bt_dev_err(hdev, "Failed to get mac access: (%d)", ret);
++		btintel_pcie_release_mac_access(data);
++		mutex_unlock(&data->mac_access_lock);
+ 		return;
+ 	}
+ 
+ 	ret = btintel_pcie_read_dram_buffers(data);
+ 
+ 	btintel_pcie_release_mac_access(data);
++	mutex_unlock(&data->mac_access_lock);
+ 
+ 	if (ret)
+ 		bt_dev_err(hdev, "Failed to dump traces: (%d)", ret);
+@@ -913,9 +917,12 @@ static int btintel_pcie_read_device_mem(struct btintel_pcie_data *data,
+ 	u32 *val = buf;
+ 
+ 	/* Get device mac access */
++	mutex_lock(&data->mac_access_lock);
+ 	err = btintel_pcie_get_mac_access(data);
+ 	if (err) {
+ 		bt_dev_err(data->hdev, "Failed to get mac access %d", err);
++		btintel_pcie_release_mac_access(data);
++		mutex_unlock(&data->mac_access_lock);
+ 		return err;
+ 	}
+ 
+@@ -923,6 +930,7 @@ static int btintel_pcie_read_device_mem(struct btintel_pcie_data *data,
+ 		*val = btintel_pcie_rd_dev_mem(data, dev_addr);
+ 
+ 	btintel_pcie_release_mac_access(data);
++	mutex_unlock(&data->mac_access_lock);
+ 
+ 	return 0;
+ }
+@@ -980,24 +988,6 @@ static int btintel_parse_mbox_tlv(struct btintel_pcie_data *data)
+ 	struct mbox_tlv *tlv;
+ 	struct btintel_data *cnvi_data = hci_get_priv(data->hdev);
+ 	u8 hw_variant = INTEL_HW_VARIANT(cnvi_data->cnvi_bt);
+-	long t;
+-
+-	/* Wait for GP0 alive interrupt to post RX buffers */
+-	t = wait_event_timeout(data->mbox_parse_wait_q,
+-			       test_bit(BTINTEL_PCIE_MBOX_PARSE_READY, &data->flags),
+-			       msecs_to_jiffies(BTINTEL_PCIE_MBOX_INTR_TIMEOUT_MS));
+-	if (!t) {
+-		bt_dev_warn(data->hdev,
+-			    "Timeout (%u ms) waiting for alive interrupt before mbox TLV parse; skipping",
+-			    BTINTEL_PCIE_MBOX_INTR_TIMEOUT_MS);
+-		return 0;
+-	}
+-	clear_bit(BTINTEL_PCIE_MBOX_PARSE_READY, &data->flags);
+-
+-	bt_dev_info(data->hdev,
+-		    "mbox TLV parse started at %lld ns (%lld us after mbox interrupt)",
+-		    ktime_to_ns(ktime_get()),
+-		    ktime_to_us(ktime_sub(ktime_get(), data->mbox_intr_ts)));
+ 
+ 	memset(&data->dump_info, 0, sizeof(data->dump_info));
+ 
+@@ -1239,22 +1229,12 @@ static void btintel_pcie_msix_gp1_handler(struct btintel_pcie_data *data)
+ 	if (target_access &&
+ 	    !test_and_set_bit(BTINTEL_PCIE_MAIL_BOX_INTR,
+ 				   &data->flags)) {
+-		/* Arm the mbox<->alive handshake */
+-		clear_bit(BTINTEL_PCIE_MBOX_PARSE_READY, &data->flags);
+-		set_bit(BTINTEL_PCIE_MBOX_PARSE_PENDING, &data->flags);
+-		data->mbox_intr_ts = ktime_get();
+-
+-		bt_dev_info(data->hdev,
+-			    "mbox interrupt received at %lld ns; queuing mbox_work",
+-			    ktime_to_ns(data->mbox_intr_ts));
+-
+ 		WRITE_ONCE(data->debug_table_addr, addr);
+ 		WRITE_ONCE(data->debug_table_size, size);
+ 		if (!queue_work(data->dump_workqueue,
+-				&data->mbox_work)) {
+-			clear_bit(BTINTEL_PCIE_MAIL_BOX_INTR, &data->flags);
+-			clear_bit(BTINTEL_PCIE_MBOX_PARSE_PENDING, &data->flags);
+-		}
++				&data->mbox_work))
++			clear_bit(BTINTEL_PCIE_MAIL_BOX_INTR,
++				  &data->flags);
+ 	}
+ 
+ 	/* Mailbox is read, ack to FW */
+@@ -1383,12 +1363,6 @@ static void btintel_pcie_msix_gp0_handler(struct btintel_pcie_data *data)
+ 	if (submit_rx) {
+ 		btintel_pcie_reset_ia(data);
+ 		btintel_pcie_start_rx(data);
+-
+-		/* Complete the mbox<->alive handshake */
+-		if (test_and_clear_bit(BTINTEL_PCIE_MBOX_PARSE_PENDING, &data->flags)) {
+-			set_bit(BTINTEL_PCIE_MBOX_PARSE_READY, &data->flags);
+-			wake_up(&data->mbox_parse_wait_q);
+-		}
+ 	}
+ 	spin_unlock(&data->irq_lock);
+ 
+@@ -3391,6 +3365,8 @@ static int btintel_pcie_probe(struct pci_dev *pdev,
+ 
+ 	spin_lock_init(&data->irq_lock);
+ 	spin_lock_init(&data->hci_rx_lock);
++	spin_lock_init(&data->dev_mem_lock);
++	mutex_init(&data->mac_access_lock);
+ 
+ 	init_waitqueue_head(&data->gp0_wait_q);
+ 	data->gp0_received = false;
+@@ -3398,8 +3374,6 @@ static int btintel_pcie_probe(struct pci_dev *pdev,
+ 	init_waitqueue_head(&data->tx_wait_q);
+ 	data->tx_wait_done = false;
+ 
+-	init_waitqueue_head(&data->mbox_parse_wait_q);
+-
+ 	data->workqueue = alloc_ordered_workqueue(KBUILD_MODNAME, WQ_HIGHPRI);
+ 	if (!data->workqueue)
+ 		return -ENOMEM;
+@@ -3592,15 +3566,6 @@ static int btintel_pcie_set_dxstate(struct btintel_pcie_data *data, u32 dxstate)
+ 					 */
+ 					btintel_pcie_reset_ia(data);
+ 					err = btintel_pcie_start_rx(data);
+-
+-					/* Complete the mbox<->alive handshake */
+-					if (!err &&
+-					    test_and_clear_bit(BTINTEL_PCIE_MBOX_PARSE_PENDING,
+-							       &data->flags)) {
+-						set_bit(BTINTEL_PCIE_MBOX_PARSE_READY,
+-							&data->flags);
+-						wake_up(&data->mbox_parse_wait_q);
+-					}
+ 				}
+ 				spin_unlock(&data->irq_lock);
+ 
+diff --git a/drivers/bluetooth/btintel_pcie.h b/drivers/bluetooth/btintel_pcie.h
+--- a/drivers/bluetooth/btintel_pcie.h
++++ b/drivers/bluetooth/btintel_pcie.h
+@@ -127,8 +127,6 @@ enum {
+ 	BTINTEL_PCIE_RECOVERY_IN_PROGRESS,
+ 	BTINTEL_PCIE_SETUP_DONE,
+ 	BTINTEL_PCIE_MAIL_BOX_INTR,
+-	BTINTEL_PCIE_MBOX_PARSE_PENDING,
+-	BTINTEL_PCIE_MBOX_PARSE_READY
+ };
+ 
+ enum btintel_pcie_tlv_type {
+@@ -181,7 +179,6 @@ enum btintel_pcie_mbox_msg {
+ 
+ /* Default interrupt timeout in msec */
+ #define BTINTEL_DEFAULT_INTR_TIMEOUT_MS	3000
+-#define BTINTEL_PCIE_MBOX_INTR_TIMEOUT_MS	500
+ 
+ #define BTINTEL_PCIE_DX_TRANSITION_MAX_RETRIES	3
+ 
+@@ -537,6 +534,14 @@ struct btintel_pcie_data {
+ 	spinlock_t	irq_lock;
+ 	/* lock to serialize rx events */
+ 	spinlock_t	hci_rx_lock;
++	/* lock to serialize HBUS_TARG_WRPTR writes against the PRPH_DEV_ADDR/
++	 * PRPH_DEV_RD target access register pair. Never sleep while held.
++	 */
++	spinlock_t	dev_mem_lock;
++	/* lock to serialize the MAC_ACCESS_REQ get/release sequence together
++	 * with the target accesses done under it. Held across sleeping calls.
++	 */
++	struct mutex	mac_access_lock;
+ 
+ 	void __iomem	*base_addr;
+ 
+@@ -590,11 +595,6 @@ struct btintel_pcie_data {
+ 	u32	debug_table_size;
+ 	struct btintel_pcie_dump_mem_info	dump_info;
+ 	struct btintel_pcie_mbox	mbox;
+-
+-	/* Wait queue for mbox_worker to wait for GP0 alive interrupt */
+-	wait_queue_head_t	mbox_parse_wait_q;
+-	/* Timestamp captured in GP1 handler when mbox interrupt is received */
+-	ktime_t	mbox_intr_ts;
+ };
+ 
+ static inline u32 btintel_pcie_rd_reg32(struct btintel_pcie_data *data,
+@@ -635,10 +635,28 @@ static inline void btintel_pcie_clr_reg_bits(struct btintel_pcie_data *data,
+ 	iowrite32(r, data->base_addr + offset);
+ }
+ 
++/* Caller must hold MAC access. The address/data register pair is accessed
++ * under dev_mem_lock so that it neither overlaps a HBUS_TARG_WRPTR write nor
++ * interleaves with another reader.
++ */
+ static inline u32 btintel_pcie_rd_dev_mem(struct btintel_pcie_data *data,
+ 					  u32 addr)
+ {
++	u32 val;
++
++	spin_lock(&data->dev_mem_lock);
+ 	btintel_pcie_wr_reg32(data, BTINTEL_PCIE_PRPH_DEV_ADDR_REG, addr);
+-	return btintel_pcie_rd_reg32(data, BTINTEL_PCIE_PRPH_DEV_RD_REG);
++	val = btintel_pcie_rd_reg32(data, BTINTEL_PCIE_PRPH_DEV_RD_REG);
++	spin_unlock(&data->dev_mem_lock);
++
++	return val;
++}
++
++static inline void btintel_pcie_wr_wrptr(struct btintel_pcie_data *data,
++					 u32 val)
++{
++	spin_lock(&data->dev_mem_lock);
++	btintel_pcie_wr_reg32(data, BTINTEL_PCIE_CSR_HBUS_TARG_WRPTR, val);
++	spin_unlock(&data->dev_mem_lock);
+ }
+ 
