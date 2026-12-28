@@ -604,6 +604,7 @@ build_package() {
         export CCACHE_READONLY=1
       fi
       local ccache_remote_display="${CCACHE_REMOTE_STORAGE%%[[:space:]|]*}"
+      ccache_remote_display="${ccache_remote_display%%[?#]*}"
       if [[ "$ccache_remote_display" =~ ^([^:/]+://)[^/@]+@(.*)$ ]]; then
         ccache_remote_display="${BASH_REMATCH[1]}***@${BASH_REMATCH[2]}"
       fi
