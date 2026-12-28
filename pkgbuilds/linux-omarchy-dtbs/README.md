@@ -332,6 +332,8 @@ Historical evidence from the earlier integrated Mica branch: native-built kernel
 
 `0163` and `0164` make the audio DSP's 8 MiB memory pool `no-map` in `kodiak.dtsi` and `glymur.dtsi`, which the Galaxy Book2 Go and every Snapdragon X2 tree build on. Since 7.3.4 fastrpc hands the whole pool to the DSP when it starts, while Linux may still lend out the pages of a `reusable` pool and then has no access to them. That froze the HP OmniBook 3 16-ct0 within minutes before `0113`. Both are in 7.3.10 (mainline 0848803d3508 and bcd702e52ae0) and go with the move to it.
 
+`0166` enables the Surface Laptop 8's 3.5 mm jack (`glymur-microsoft-surface-laptop8.dts`), a WCD9378 SDCA codec on `swr2`/`swr1` as on the Zenbook A14 (`0099`): device 3 with its reset on TLMM 191, from `ASCD` in the laptop's DSDT, on rails the tree already had. Its streams need the topology and UCM profile of `microsoft-surface-laptop-8-support` 1-12. Tested on the 13.8-inch model. The 15-inch tree includes this one and gets the jack too, untested there.
+
 ### Monitor sound
 
 Many Snapdragon X trees link only the speakers, headset and microphones to the sound card, so a monitor shows a picture but plays no sound. The build adds the missing links (`_monitor_sound_links` in the PKGBUILD): when a card links no monitor port, it links every DisplayPort controller the tree enables, and prints the board and its ports. A board with links of its own is left alone, and a new board needs nothing.
