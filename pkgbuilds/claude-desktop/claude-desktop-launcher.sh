@@ -29,4 +29,13 @@ if [[ -n "${WAYLAND_DISPLAY:-}" || "${XDG_SESSION_TYPE:-}" == wayland ]]; then
   done
 fi
 
-exec /usr/lib/claude-desktop/claude-desktop "${platform_flags[@]}" "${user_flags[@]}" "$@"
+# Electron doesn't find GNOME Keyring on Hyprland by itself, and without it the
+# app can't save its sign-in. Pin it, unless the user has already picked a store.
+password_store=(--password-store=gnome-libsecret)
+for flag in "${user_flags[@]}" "$@"; do
+  if [[ $flag == --password-store=* ]]; then
+    password_store=()
+  fi
+done
+
+exec /usr/lib/claude-desktop/claude-desktop "${platform_flags[@]}" "${password_store[@]}" "${user_flags[@]}" "$@"
