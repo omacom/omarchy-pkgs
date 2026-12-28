@@ -104,13 +104,8 @@ why.
 Overrides, all optional, go in `/etc/speakerguardd/provision.conf`:
 `SGV2_SEAT_USER=<name>` and `SGV2_BUNDLE=<path>`.
 
-Until upstream's `older_stop()` knows `speakerguardd-k114.service`
-(aurora-silicon/speakerguardd#460), a switch would leave that daemon holding
-the volume lock: the package's `60-speakerguardd-v2-stop-k114.conf` drop-in
-stops it, outside the supervisor's sandbox, when the supervisor starts. That
-runs after upstream's own `speakerguardd-gate interface`, so on a K114 run
-`sudo systemctl stop speakerguardd-k114.service` before
-`aurora-speaker-upgrade run`.
+`aurora-speaker-upgrade` stops the older daemons, `speakerguardd-k114`
+included (speakerguardd#461), before it switches a Mac.
 
 ## The microphone unit
 
@@ -141,7 +136,6 @@ PipeWire.
 | `speakerguardd-v2{,-provision,-selfcheck,-switchtest,-seat,-sleep,-mic}.service`, `speakerguardd-v2-seat.path` | The upstream units, renamed and enabled; each one gated but the microphone's |
 | `speakerguardd-v2-session.service`, `speakerguardd-v2-graph.service` (user units) | The session helper, and the seat user's graph links |
 | `60-speakerguardd-v2-gate.conf` in `speakersafetyd.service.d`, `speakerguardd.service.d`, `speakerguardd-k114.service.d` | The gate on the older daemons' units (`speakerguardd-legacy-gate`) |
-| `60-speakerguardd-v2-stop-k114.conf` in `speakerguardd-v2.service.d` | Stops `speakerguardd-k114.service` when the supervisor starts, until speakerguardd#460 |
 | `/usr/lib/lv2/sgv2.lv2/` | The protection unit for the PipeWire filter-chain |
 | `/usr/bin/aurora-speaker-tuning` | Reader, validator and compiler for the Mac's own tuning bundle |
 | `/usr/share/speakerguardd/` | `gate.json`, `parity.json` and the reference graphs |

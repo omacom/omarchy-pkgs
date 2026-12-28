@@ -31,7 +31,6 @@ HERE = Path(__file__).resolve().parent
 PACKAGE = Path(os.environ.get("SPEAKERGUARDD_PACKAGE_DIR") or HERE)
 GATE = PACKAGE / "speakerguardd-legacy-gate"
 DROP_IN = PACKAGE / "60-speakerguardd-v2-gate.conf"
-STOP_K114 = PACKAGE / "60-speakerguardd-v2-stop-k114.conf"
 PKGBUILD = PACKAGE / "PKGBUILD"
 SESSION = os.environ.get("SPEAKERGUARDD_SESSION_DIR")
 
@@ -223,20 +222,14 @@ class Recipe(unittest.TestCase):
         body = [l for l in DROP_IN.read_text().splitlines() if l and not l.startswith("#")]
         self.assertEqual(body, ["[Service]", "ExecCondition=+/usr/lib/speakerguardd-v2/speakerguardd-legacy-gate"])
 
-    def test_stop_k114_drop_in(self):
-        body = [l for l in STOP_K114.read_text().splitlines() if l and not l.startswith("#")]
-        # "+": outside the supervisor's sandbox (CapabilityBoundingSet, ProtectSystem=strict),
-        # so the stop is not refused there; "-": a Mac without the K114 daemon still starts v2.
-        self.assertEqual(body, ["[Service]", "ExecStartPre=-+/usr/bin/systemctl stop speakerguardd-k114.service"])
-
     def test_recipe(self):
         text = PKGBUILD.read_text()
         self.assertIn('install -Dm755 "$srcdir/speakerguardd-legacy-gate" "$pkgdir$lx/speakerguardd-legacy-gate"', text)
         self.assertIn('local lx=/usr/lib/speakerguardd-v2 f u', text)
         self.assertIn('for u in speakersafetyd speakerguardd speakerguardd-k114; do', text)
         self.assertIn('"$pkgdir/usr/lib/systemd/system/$u.service.d/60-speakerguardd-v2-gate.conf"', text)
-        self.assertIn('install -Dm644 "$srcdir/60-speakerguardd-v2-stop-k114.conf" '
-                      '"$pkgdir/usr/lib/systemd/system/speakerguardd-v2.service.d/60-speakerguardd-v2-stop-k114.conf"', text)
+        # The switch stops speakerguardd-k114 itself since speakerguardd#461.
+        self.assertNotIn("stop-k114", text)
         # Upstream's gate is installed unpatched and not rewritten: its `legacy` stays its own.
         self.assertIn('for f in speakerguardd-provision speakerguardd-gate speakerguardd-selfcheck speakerguardd-session; do', text)
         self.assertNotIn("PYLEGACY", text)
