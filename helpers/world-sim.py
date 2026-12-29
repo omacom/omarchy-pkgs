@@ -1136,9 +1136,16 @@ def run_simulation(args: argparse.Namespace) -> int:
             if before is not None and not args.audit:
                 changed = {n for n, (r, p) in after.effective.items() if n not in before.effective or before.effective[n][0] != r or before.effective[n][1]["version"] != p["version"]} | (set(before.effective) - set(after.effective))
                 changed_bases = {w.effective[n][1]["base"] for w in (after, before) for n in changed if n in w.effective}
+                after_present = set(after.effective) | {p["base"] for _, p in after.effective.values()}
+                surviving_changed = (changed | changed_bases) & after_present
                 changed_lockstep = {g for g, bs in lockstep_groups.items() if set(bs) & changed_bases}
                 changed_rebuild = {n for n, p in after.dbs["omarchy"].items() if p["base"] in rebuild_on and (set(rebuild_on[p["base"]]) & (changed | changed_bases))}
-                pending_rebuild_pkgs = {n for n in changed_rebuild if n not in changed and after.dbs["omarchy"][n]["base"] not in rebuild_in_pr} if args.allow_pending_rebuilds else set()
+                pending_rebuild_pkgs = {
+                    n for n in changed_rebuild
+                    if n not in changed
+                    and after.dbs["omarchy"][n]["base"] not in rebuild_in_pr
+                    and (set(rebuild_on[after.dbs["omarchy"][n]["base"]]) & surviving_changed)
+                } if args.allow_pending_rebuilds else set()
                 if has_files:
                     so_f, so_def = gate_dropped_sonames(after, changed, before_so, after_so, pending_rebuild_pkgs=pending_rebuild_pkgs, rebuild_on=rebuild_on)
                     all_findings.extend(so_f)
@@ -1147,7 +1154,7 @@ def run_simulation(args: argparse.Namespace) -> int:
                 base_keys = base_install_keys | {f["key"] for f in gate_lockstep(before, lockstep_groups) + gate_split_pkg(before) + b_abi + before_file_findings}
                 trig_syms_map: dict[str, set[str]] = {}
                 if args.allow_pending_rebuilds and pending_rebuild_pkgs:
-                    all_trigs = {t for n in pending_rebuild_pkgs for t in rebuild_on[after.dbs["omarchy"][n]["base"]]}
+                    all_trigs = {t for n in pending_rebuild_pkgs for t in rebuild_on[after.dbs["omarchy"][n]["base"]] if t in after_present}
                     for w in (after, before):
                         for n, (_, p) in w.effective.items():
                             for key in (n, p["base"]):
@@ -1156,7 +1163,7 @@ def run_simulation(args: argparse.Namespace) -> int:
                                     s.add(n)
                                     s.update(split_dep(pr)[0] for pr in p["provides"])
                 def _declared_trigger_syms_for(om_pkg: str) -> set[str]:
-                    trigs = set(rebuild_on[after.dbs["omarchy"][om_pkg]["base"]])
+                    trigs = set(rebuild_on[after.dbs["omarchy"][om_pkg]["base"]]) & after_present
                     syms = set(trigs)
                     for t in trigs:
                         syms.update(trig_syms_map.get(t, ()))
