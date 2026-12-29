@@ -344,6 +344,8 @@ Historical evidence from the earlier integrated Mica branch: native-built kernel
 
 `0175` enables the two WSA8835 tweeters (`TweeterLeft` on `&swr0` addr 1, `TweeterRight` on `&swr3` addr 1) on the Samsung Galaxy Book4 Edge 14 (`x1e80100-samsung-galaxy-book4-edge-14.dts`), wired to SPK2/RX1 (PCM channels 3/4, `RL/RR`) and paired with the shipped `samsung-galaxy-book4-edge-14` PipeWire crossover (120 Hz LR4 woofer HPF, 2 kHz LR4 tweeter HPF) and existing UCM tweeter mixer controls.
 
+`0176` gets the Lenovo 10w (82ST) to the desktop, on the first tablet that booted `0051`'s tree. It disables the inline crypto engine, which serves UFS on a tablet with eMMC and stopped the boot, the CoreSight trace blocks, as `0158` does, and `dispcc`, whose driver turns off the firmware's framebuffer. It also disables `videocc`, so that the video codec never binds. The codec is the last consumer that holds back `sync_state()` of the interconnects the framebuffer needs, and the screen goes dark both when it binds and when its node is disabled, so `&venus` has to stay enabled. Video decoding needs a panel driver first. Tested on an 82ST with `7.3.8-26-omarchy` from the 4.6.3 live image: the desktop, keyboard, touchpad and touchscreen work, and so does Wi-Fi once `rmtfs` and `tqftpserv` run, which Omarchy doesn't package.
+
 ### Monitor sound
 
 Many Snapdragon X trees link only the speakers, headset and microphones to the sound card, so a monitor shows a picture but plays no sound. The build adds the missing links (`_monitor_sound_links` in the PKGBUILD): when a card links no monitor port, it links every DisplayPort controller the tree enables, and prints the board and its ports. A board with links of its own is left alone, and a new board needs nothing.
