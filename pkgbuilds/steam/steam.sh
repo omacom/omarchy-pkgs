@@ -17,6 +17,17 @@ if [[ $(id -u) == 0 ]]; then
   exit 1
 fi
 
+# Valve's arm64 client is linked for 4K pages and a 16K-page kernel (Apple
+# Silicon) cannot exec it. There, ask linux-aurora for 4K user pages, which
+# the client's whole process tree inherits.
+page_launcher=()
+pagesize=$(getconf PAGESIZE 2>/dev/null || true)
+if [[ $pagesize =~ ^[0-9]+$ && $pagesize -ne 4096 ]]; then
+  # Check before unpacking the client or redirecting an existing installation.
+  page_launcher=(/usr/lib/steam/steam-4k-pages)
+  "${page_launcher[@]}" /usr/bin/true
+fi
+
 # Like Valve's launcher, follow ~/.steam/steam when it points at a working
 # install, so a library that was moved keeps working.
 steamroot=$(readlink -e "$HOME/.steam/steam" || true)
@@ -69,15 +80,7 @@ ln -sfn "$steamroot" "$HOME/.steam/root"
 # that load the Steam API from ~/.steam.
 ln -sfn "$steamroot/linuxarm64" "$HOME/.steam/sdkarm64"
 
-# Valve's arm64 client is linked for 4K pages and a 16K-page kernel (Apple
-# Silicon) cannot exec it. There, ask linux-aurora for 4K user pages, which
-# the client's whole process tree inherits.
-client=("$steamroot/steamrtarm64/steam")
-pagesize=$(getconf PAGESIZE 2>/dev/null || true)
-if [[ $pagesize =~ ^[0-9]+$ && $pagesize -ne 4096 ]]; then
-  client=(/usr/lib/steam/steam-4k-pages "${client[@]}")
-fi
-
+client=("${page_launcher[@]}" "$steamroot/steamrtarm64/steam")
 cd "$steamroot"
 while :; do
   status=0
