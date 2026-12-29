@@ -1,0 +1,68 @@
+diff -ruN a/components/viz/service/display/overlay_candidate_factory.cc b/components/viz/service/display/overlay_candidate_factory.cc
+--- a/components/viz/service/display/overlay_candidate_factory.cc
++++ b/components/viz/service/display/overlay_candidate_factory.cc
+@@ -449,6 +449,21 @@
+         return status;
+       }
+     }
++  } else if (!candidate.requires_overlay && candidate.clip_rect.has_value() &&
++             quad->material == DrawQuad::Material::kTextureContent &&
++             TextureDrawQuad::MaterialCast(quad)->is_video_frame &&
++             (candidate.format == MultiPlaneFormat::kNV12 ||
++              candidate.format == MultiPlaneFormat::kP010) &&
++             std::holds_alternative<gfx::OverlayTransform>(
++                 candidate.transform) &&
++             gfx::RectF(*candidate.clip_rect)
++                 .Contains(candidate.display_rect)) {
++    // SurfaceAggregator::EmitSurfaceContent() attaches a surface_quad_clip to
++    // every quad merged from an embedded web renderer SurfaceDrawQuad, even
++    // when the video fits entirely inside the viewport. Drop a non-clipping
++    // clip_rect on YUV video quads so Ozone/Wayland can promote them without
++    // affecting non-video (WebGL/canvas/RGB) quads or partially clipped scroll.
++    candidate.clip_rect.reset();
+   }
+ 
+   candidate.has_mask_filter = !sqs->mask_filter_info.IsEmpty();
+diff -ruN a/ui/ozone/platform/wayland/gpu/wayland_overlay_manager.cc b/ui/ozone/platform/wayland/gpu/wayland_overlay_manager.cc
+--- a/ui/ozone/platform/wayland/gpu/wayland_overlay_manager.cc
++++ b/ui/ozone/platform/wayland/gpu/wayland_overlay_manager.cc
+@@ -7,9 +7,11 @@
+ #include <variant>
+ 
+ #include "base/logging.h"
++#include "components/viz/common/resources/shared_image_format.h"
+ #include "components/viz/common/resources/shared_image_format_utils.h"
+ #include "ui/gfx/geometry/rect_conversions.h"
+ #include "ui/gfx/geometry/rect_f.h"
++#include "ui/gfx/overlay_priority_hint.h"
+ #include "ui/ozone/platform/wayland/common/wayland_util.h"
+ #include "ui/ozone/platform/wayland/gpu/wayland_buffer_manager_gpu.h"
+ #include "ui/ozone/platform/wayland/gpu/wayland_overlay_candidates.h"
+@@ -32,6 +34,27 @@
+     gfx::AcceleratedWidget widget) {
+   for (auto& candidate : *candidates) {
+     bool can_handle = CanHandleCandidate(candidate, widget);
++    if (!can_handle && !candidate.requires_overlay &&
++        candidate.plane_z_order < 0 &&
++        candidate.priority_hint == gfx::OverlayPriorityHint::kVideo &&
++        std::holds_alternative<gfx::OverlayTransform>(candidate.transform) &&
++        (candidate.format == viz::MultiPlaneFormat::kNV12 ||
++         candidate.format == viz::MultiPlaneFormat::kP010) &&
++        !gfx::IsNearestRectWithinDistance(candidate.display_rect, 0.01f)) {
++      // Underlay video sits behind the primary plane punch-hole, which defines
++      // the exact anti-aliased edges. Snap fractional CSS sizes (e.g. 16:9
++      // players in tiled windows) outward to integer pixels so optional YUV
++      // video underlays promote cleanly without exposing a seam; crop_rect
++      // stays unchanged because normalized buffer UVs cannot expand beyond
++      // [0, 1] and the <1 px outward rounding is masked by the primary plane.
++      OverlaySurfaceCandidate snapped = candidate;
++      snapped.display_rect =
++          gfx::RectF(gfx::ToEnclosingRect(candidate.display_rect));
++      if (CanHandleCandidate(snapped, widget)) {
++        candidate.display_rect = snapped.display_rect;
++        can_handle = true;
++      }
++    }
+ 
+     // CanHandleCandidate() should never return false if the candidate is
+     // the primary plane.
