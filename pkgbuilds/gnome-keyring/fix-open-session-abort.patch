@@ -1,0 +1,162 @@
+From 9be8e69af3ad5f98a17189fca415198043caddf7 Mon Sep 17 00:00:00 2001
+From: Kacper Paczos <kacper-paczos@linux.pl>
+Date: Tue, 25 Aug 2026 13:35:19 +0200
+Subject: [PATCH 1/2] secret-service: don't abort OpenSession when the session
+ is missing
+
+aes_negotiate() and plain_negotiate() bail out through g_return_val_if_fail()
+when gkd_secret_service_get_pkcs11_session() returns NULL, which reports
+failure without ever setting the GError. service_method_open_session() only
+inspected the error, so it took the success branch and passed a NULL body to
+gkd_exported_service_complete_open_session(), where g_variant_new() logs at
+G_LOG_LEVEL_ERROR and aborts the daemon.
+
+Set a real G_DBUS_ERROR_FAILED on that path, and branch on the return value
+rather than on the error alone, refusing to complete the call with a NULL
+output or result.
+
+A caller that connects and invokes OpenSession immediately can reach the
+service before its ServiceClient record exists, so this is reachable from
+unprivileged callers: with a client opening a fresh connection per call, an
+unpatched daemon aborts within a few thousand calls.
+
+Closes: https://gitlab.gnome.org/GNOME/gnome-keyring/-/issues/190
+---
+ daemon/dbus/gkd-secret-service.c | 20 ++++++++++++++++----
+ daemon/dbus/gkd-secret-session.c | 14 ++++++++++++--
+ 2 files changed, 28 insertions(+), 6 deletions(-)
+
+diff --git a/daemon/dbus/gkd-secret-service.c b/daemon/dbus/gkd-secret-service.c
+index 72b3110a..31380785 100644
+--- a/daemon/dbus/gkd-secret-service.c
++++ b/daemon/dbus/gkd-secret-service.c
+@@ -424,18 +424,30 @@ service_method_open_session (GkdExportedService *skeleton,
+ 	GError *error = NULL;
+ 	const gchar *caller;
+ 	GVariant *input_payload;
++	gboolean opened;
+ 
+ 	caller = g_dbus_method_invocation_get_sender (invocation);
+ 
+ 	/* Now we can create a session with this information */
+ 	session = gkd_secret_session_new (self, caller);
+ 	input_payload = g_variant_get_variant (input);
+-	gkd_secret_session_handle_open (session, algorithm, input_payload,
+-					&output, &result,
+-					&error);
++	opened = gkd_secret_session_handle_open (session, algorithm, input_payload,
++						 &output, &result,
++						 &error);
+ 	g_variant_unref (input_payload);
+ 
+-	if (error != NULL) {
++	/* Branch on the return value, not on the error alone: a negotiate helper
++	 * that bails out through g_return_val_if_fail() reports failure without
++	 * ever setting one, and completing the call with a NULL body makes
++	 * g_variant_new() abort the whole daemon. */
++	if (!opened || output == NULL || result == NULL) {
++		if (error == NULL)
++			g_set_error_literal (&error, G_DBUS_ERROR,
++					     G_DBUS_ERROR_FAILED,
++					     "Couldn't open a session for this caller.");
++		if (output != NULL)
++			g_variant_unref (g_variant_ref_sink (output));
++		g_free (result);
+ 		g_dbus_method_invocation_take_error (invocation, error);
+ 	} else {
+ 		gkd_secret_service_publish_dispatch (self, caller,
+diff --git a/daemon/dbus/gkd-secret-session.c b/daemon/dbus/gkd-secret-session.c
+index aed7d323..78bba09e 100644
+--- a/daemon/dbus/gkd-secret-session.c
++++ b/daemon/dbus/gkd-secret-session.c
+@@ -183,7 +183,12 @@ aes_negotiate (GkdSecretSession *self,
+ 	gboolean ret;
+ 
+ 	session = gkd_secret_service_get_pkcs11_session (self->service, self->caller);
+-	g_return_val_if_fail (session, FALSE);
++	if (session == NULL) {
++		g_set_error_literal (error_out, G_DBUS_ERROR,
++				     G_DBUS_ERROR_FAILED,
++				     "Couldn't open a session for this caller.");
++		return FALSE;
++	}
+ 
+ 	if (!aes_create_dh_keys (session, "ietf-ike-grp-modp-1024", &pub, &priv)) {
+ 		g_set_error_literal (error_out, G_DBUS_ERROR,
+@@ -250,7 +255,12 @@ plain_negotiate (GkdSecretSession *self,
+ 	GckSession *session;
+ 
+ 	session = gkd_secret_service_get_pkcs11_session (self->service, self->caller);
+-	g_return_val_if_fail (session, FALSE);
++	if (session == NULL) {
++		g_set_error_literal (error_out, G_DBUS_ERROR,
++				     G_DBUS_ERROR_FAILED,
++				     "Couldn't open a session for this caller.");
++		return FALSE;
++	}
+ 
+ 	gck_builder_add_ulong (&builder, CKA_CLASS, CKO_SECRET_KEY);
+ 	gck_builder_add_ulong (&builder, CKA_KEY_TYPE, CKK_G_NULL);
+
+From e1fbf241b1b54ae7ff74b6ca147fe92c1a88fc13 Mon Sep 17 00:00:00 2001
+From: Kacper Paczos <kacper-paczos@linux.pl>
+Date: Tue, 25 Aug 2026 13:35:39 +0200
+Subject: [PATCH 2/2] secret-service: create the client record on demand
+
+The ServiceClient record for a peer is created from an idle callback queued by
+the message filter. The comment there assumes G_PRIORITY_HIGH orders that idle
+ahead of the method call it belongs to, but priority only orders idles against
+each other, not against a dispatched method call: a peer that connects and
+calls straight away can reach the service first.
+
+gkd_secret_service_get_pkcs11_session() and gkd_secret_service_publish_dispatch()
+then find no record and give up. With the previous commit in place that is no
+longer fatal, but the caller still gets an error for a request that was
+perfectly valid.
+
+Create the record when it is missing instead. initialize_service_client() is a
+struct allocation, a strdup, a hash table insert and the small local file read
+in update_default() -- no D-Bus round trip and no PKCS#11 work, since the
+PKCS#11 session is opened lazily further down the same function. That makes the
+idle an optimisation rather than a correctness requirement.
+
+Measured with a client opening a fresh connection per call, 3200 calls over 16
+threads: unpatched aborts, with only the previous commit 15 calls fail with
+"Couldn't open a session for this caller", with both none fail.
+---
+ daemon/dbus/gkd-secret-service.c | 15 ++++++++++++++-
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/daemon/dbus/gkd-secret-service.c b/daemon/dbus/gkd-secret-service.c
+index 31380785..8209a7de 100644
+--- a/daemon/dbus/gkd-secret-service.c
++++ b/daemon/dbus/gkd-secret-service.c
+@@ -1295,7 +1295,16 @@ gkd_secret_service_get_pkcs11_session (GkdSecretService *self, const gchar *call
+ 	g_return_val_if_fail (caller, NULL);
+ 
+ 	client = g_hash_table_lookup (self->clients, caller);
+-	g_return_val_if_fail (client, NULL);
++	if (client == NULL) {
++		/* The record is normally created by a high priority idle queued from
++		 * the message filter, but that idle is not ordered against the method
++		 * call that queued it: a peer which connects and calls straight away
++		 * can reach us first. Create it here instead of failing the call --
++		 * it is a hash table insert, not I/O. */
++		gkd_secret_service_ensure_client (self, caller);
++		client = g_hash_table_lookup (self->clients, caller);
++		g_return_val_if_fail (client, NULL);
++	}
+ 
+ 	/* Open a new session if necessary */
+ 	if (!client->pkcs11_session) {
+@@ -1430,6 +1439,10 @@ gkd_secret_service_publish_dispatch (GkdSecretService *self, const gchar *caller
+ 
+ 	/* Take ownership of the session */
+ 	client = g_hash_table_lookup (self->clients, caller);
++	if (client == NULL) {
++		gkd_secret_service_ensure_client (self, caller);
++		client = g_hash_table_lookup (self->clients, caller);
++	}
+ 	g_return_if_fail (client);
+ 	path = gkd_secret_dispatch_get_object_path (object);
+ 	g_return_if_fail (!g_hash_table_lookup (client->dispatch, path));
