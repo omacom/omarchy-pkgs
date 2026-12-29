@@ -1,4 +1,4 @@
-From 7b1aff0db8db83486d85e46bd96317ae19bf81ff Mon Sep 17 00:00:00 2001
+From 2b4989545594d27a25b66e5b6108fd936df94ffe Mon Sep 17 00:00:00 2001
 From: Clayton Faria <claytonfaria@gmail.com>
 Date: Tue, 29 Dec 2026 10:33:28 -0300
 Subject: [PATCH] cpufreq: Cap only the fastest cluster at 47% in power-saver
@@ -11,9 +11,9 @@ Use each policy's peak frequency (top_freq, including boost) for both the fastes
 When any policy lists scaling_boost_frequencies and the global boost switch is writable, turn boost off in power-saver and back on before lifting scaling_max_freq in balanced, performance, and on daemon shutdown so the kernel does not keep the cluster clamped at the cap. Propagate hard write failures on Apple policies requiring a cap or uncap so an unchanged E-cluster write cannot mask a failed P-cluster transition, and restore boost (and any partial caps) if initial profile activation fails. Upgrade from the boost fallback to caps if transiently unreadable frequency tables become readable later.
 ---
  README.md                 |  61 ++--
- src/ppd-driver-cpufreq.c  | 286 +++++++++++++----
- tests/integration_test.py | 655 +++++++++++++++++++++++++++++++++++++-
- 3 files changed, 909 insertions(+), 93 deletions(-)
+ src/ppd-driver-cpufreq.c  | 322 +++++++++++++----
+ tests/integration_test.py | 709 +++++++++++++++++++++++++++++++++++++-
+ 3 files changed, 996 insertions(+), 96 deletions(-)
 
 diff --git a/README.md b/README.md
 index a995970..8f70221 100644
@@ -100,7 +100,7 @@ index a995970..8f70221 100644
  On machines whose CPU frequency is managed by Arm SCMI or Qualcomm firmware,
  such as the Qualcomm Snapdragon X series, the same driver caps each policy's
 diff --git a/src/ppd-driver-cpufreq.c b/src/ppd-driver-cpufreq.c
-index 6112d41..e30cae2 100644
+index 6112d41..de39e5e 100644
 --- a/src/ppd-driver-cpufreq.c
 +++ b/src/ppd-driver-cpufreq.c
 @@ -19,12 +19,15 @@
@@ -287,7 +287,7 @@ index 6112d41..e30cae2 100644
  
    for (guint i = 1; i < policy->n_freqs; i++) {
      guint64 freq = policy->freqs[i];
-@@ -677,27 +708,90 @@ pick_up_new_policies (PpdDriverCpufreq *cpufreq)
+@@ -677,27 +708,110 @@ pick_up_new_policies (PpdDriverCpufreq *cpufreq)
  
    /* The cluster that lists boost frequencies may have been offline at probe */
    if (!cpufreq->boost_path)
@@ -295,24 +295,39 @@ index 6112d41..e30cae2 100644
 +    probe_caps_boost (cpufreq, dirs);
  }
  
- /* A failure is reported but doesn't fail the profile change: the caps are
+-/* A failure is reported but doesn't fail the profile change: the caps are
 - * what tells power-saver apart, and boost only adds to performance. */
 -static void
 -write_performance_boost (PpdDriverCpufreq *cpufreq,
 -                         const char       *value)
-+ * what tells power-saver apart, and boost only adds to the profiles. */
++/* On Snapdragon X a boost write failure is reported without failing the
++ * profile change: the caps are what tells power-saver apart. On Apple Silicon,
++ * when the driver owns a writable boost switch, passing a non-NULL error fails
++ * the transition so leaving power-saver cannot report success while the kernel
++ * clamps scaling_max_freq below boost frequencies. */
 +static gboolean
-+write_caps_boost (PpdDriverCpufreq *cpufreq,
-+                  const char       *value)
++write_caps_boost (PpdDriverCpufreq  *cpufreq,
++                  const char        *value,
++                  GError           **error)
  {
-   g_autoptr(GError) error = NULL;
+-  g_autoptr(GError) error = NULL;
++  g_autoptr(GError) local_error = NULL;
  
    if (!cpufreq->boost_path)
+-    return;
 +    return FALSE;
-+
-+  if (!ppd_utils_write (cpufreq->boost_path, value, &error)) {
-+    g_warning ("Could not write %s to %s: %s", value, cpufreq->boost_path,
-+               error ? error->message : "unknown error");
+ 
+-  if (!ppd_utils_write (cpufreq->boost_path, value, &error))
++  if (!ppd_utils_write (cpufreq->boost_path, value, &local_error)) {
+     g_warning ("Could not write %s to %s: %s", value, cpufreq->boost_path,
+-               error ? error->message : "unknown error");
++               local_error ? local_error->message : "unknown error");
++    if (error) {
++      if (!local_error)
++        g_set_error (&local_error, G_IO_ERROR, G_IO_ERROR_FAILED,
++                     "Could not write %s to %s", value, cpufreq->boost_path);
++      g_propagate_error (error, g_steal_pointer (&local_error));
++    }
 +    return FALSE;
 +  }
 +
@@ -333,29 +348,37 @@ index 6112d41..e30cae2 100644
 +    policy->top_freq = MAX (policy->top_freq, boost_freqs[n_boost_freqs - 1]);
 +}
 +
-+static void
-+retry_pending_boost_restore (PpdDriverCpufreq *cpufreq)
++static gboolean
++retry_pending_boost_restore (PpdDriverCpufreq  *cpufreq,
++                             GError           **error)
 +{
-+  g_autoptr(GError) error = NULL;
++  g_autoptr(GError) local_error = NULL;
 +
 +  if (!cpufreq->pending_boost_restore_path)
-     return;
- 
--  if (!ppd_utils_write (cpufreq->boost_path, value, &error))
--    g_warning ("Could not write %s to %s: %s", value, cpufreq->boost_path,
++    return TRUE;
++
 +  if (cpufreq->boost_path) {
 +    g_clear_pointer (&cpufreq->pending_boost_restore_path, g_free);
-+    return;
++    return TRUE;
 +  }
 +
-+  if (ppd_utils_write (cpufreq->pending_boost_restore_path, "1", &error))
++  if (ppd_utils_write (cpufreq->pending_boost_restore_path, "1", &local_error)) {
 +    g_clear_pointer (&cpufreq->pending_boost_restore_path, g_free);
-+  else
-+    g_warning ("Could not restore %s before leaving boost method: %s",
-+               cpufreq->pending_boost_restore_path,
-                error ? error->message : "unknown error");
- }
- 
++    return TRUE;
++  }
++
++  g_warning ("Could not restore %s before leaving boost method: %s",
++             cpufreq->pending_boost_restore_path,
++             local_error ? local_error->message : "unknown error");
++  if (error) {
++    if (!local_error)
++      g_set_error (&local_error, G_IO_ERROR, G_IO_ERROR_FAILED,
++                   "Could not restore %s", cpufreq->pending_boost_restore_path);
++    g_propagate_error (error, g_steal_pointer (&local_error));
++  }
++  return FALSE;
++}
++
 +/* Snapshot heterogeneous Apple cluster speeds before iterating, so a policy
 + * vanishing mid-loop cannot make capping depend on directory order, and
 + * retain the learned P-cluster peak if the E-cluster later disappears. */
@@ -375,8 +398,8 @@ index 6112d41..e30cae2 100644
 +  }
 +  if ((policies->len > 1 && slowest < fastest) || cpufreq->apple_fastest_freq > 0)
 +    cpufreq->apple_fastest_freq = MAX (cpufreq->apple_fastest_freq, fastest);
-+}
-+
+ }
+ 
  /* A policy whose CPUs are all offline returns EBUSY; cap the others. Other
 - * failures are reported, and the change only fails if nothing was capped. */
 + * failures are reported. On Snapdragon X, the change only fails if nothing
@@ -386,7 +409,7 @@ index 6112d41..e30cae2 100644
  static gboolean
  apply_caps (PpdDriverCpufreq  *cpufreq,
              PpdProfile         profile,
-@@ -705,24 +799,57 @@ apply_caps (PpdDriverCpufreq  *cpufreq,
+@@ -705,24 +819,67 @@ apply_caps (PpdDriverCpufreq  *cpufreq,
  {
    GPtrArray *policies = cpufreq->policies;
    g_autoptr(GError) last_error = NULL;
@@ -397,7 +420,10 @@ index 6112d41..e30cae2 100644
    guint written = 0;
  
    pick_up_new_policies (cpufreq);
-+  retry_pending_boost_restore (cpufreq);
++  if (!retry_pending_boost_restore (cpufreq,
++                                    profile == PPD_PROFILE_POWER_SAVER ? NULL : error) &&
++      profile != PPD_PROFILE_POWER_SAVER)
++    return FALSE;
  
 -  /* Before the caps, so that performance lifts them with boost already on */
 -  write_performance_boost (cpufreq,
@@ -410,10 +436,17 @@ index 6112d41..e30cae2 100644
 +  }
 +
 +  /* Before the caps, so lifting them happens with boost already on */
-+  boost_changed = write_caps_boost (cpufreq,
-+                                    cpufreq->apple_caps ?
-+                                      profile_to_boost (profile) :
-+                                      (profile == PPD_PROFILE_PERFORMANCE ? "1" : "0"));
++  if (cpufreq->apple_caps) {
++    if (cpufreq->boost_path) {
++      if (!write_caps_boost (cpufreq, profile_to_boost (profile), error))
++        return FALSE;
++      boost_changed = TRUE;
++    }
++  } else {
++    boost_changed = write_caps_boost (cpufreq,
++                                      profile == PPD_PROFILE_PERFORMANCE ? "1" : "0",
++                                      NULL);
++  }
  
    percent = profile_to_percent (profile);
 +
@@ -449,7 +482,7 @@ index 6112d41..e30cae2 100644
        guint64 freq;
  
        if (read_freq (policy->dir, "cpuinfo_max_freq", &freq))
-@@ -737,22 +864,42 @@ apply_caps (PpdDriverCpufreq  *cpufreq,
+@@ -737,22 +894,42 @@ apply_caps (PpdDriverCpufreq  *cpufreq,
          g_ptr_array_remove_index (policies, i);
          continue;
        }
@@ -478,7 +511,7 @@ index 6112d41..e30cae2 100644
 +  if (required_error || written == 0) {
 +    if (cpufreq->activated_profile == PPD_PROFILE_UNSET) {
 +      if (boost_changed && prev_boost)
-+        write_caps_boost (cpufreq, prev_boost);
++        write_caps_boost (cpufreq, prev_boost, NULL);
 +      if (cpufreq->apple_caps && required_error) {
 +        for (guint i = 0; i < policies->len; i++) {
 +          Policy *policy = g_ptr_array_index (policies, i);
@@ -498,7 +531,7 @@ index 6112d41..e30cae2 100644
      return FALSE;
    }
  
-@@ -775,6 +922,24 @@ apply_boost (PpdDriverCpufreq  *cpufreq,
+@@ -775,6 +952,24 @@ apply_boost (PpdDriverCpufreq  *cpufreq,
               PpdProfile         profile,
               GError           **error)
  {
@@ -523,7 +556,7 @@ index 6112d41..e30cae2 100644
    if (!ppd_utils_write (cpufreq->boost_path, profile_to_boost (profile), error))
      return FALSE;
  
-@@ -863,14 +1028,22 @@ ppd_driver_cpufreq_dispose (GObject *object)
+@@ -863,14 +1058,22 @@ ppd_driver_cpufreq_dispose (GObject *object)
        cpufreq->policies &&
        cpufreq->activated_profile != PPD_PROFILE_UNSET) {
      g_debug ("Lifting cpufreq caps");
@@ -532,8 +565,8 @@ index 6112d41..e30cae2 100644
 +    /* Restore boost before lifting caps: Apple Silicon starts with boost on
 +     * and clamps scaling_max_freq below boost frequencies while boost is off,
 +     * while Snapdragon starts with boost off. */
-+    retry_pending_boost_restore (cpufreq);
-+    write_caps_boost (cpufreq, cpufreq->apple_caps ? "1" : "0");
++    retry_pending_boost_restore (cpufreq, NULL);
++    write_caps_boost (cpufreq, cpufreq->apple_caps ? "1" : "0", NULL);
      for (guint i = 0; i < cpufreq->policies->len; i++) {
        Policy *policy = g_ptr_array_index (cpufreq->policies, i);
        g_autoptr(GError) error = NULL;
@@ -549,7 +582,7 @@ index 6112d41..e30cae2 100644
          continue;
        /* The kernel keeps an offline policy's limit until it is written again */
        if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_BUSY))
-@@ -898,6 +1071,7 @@ ppd_driver_cpufreq_finalize (GObject *object)
+@@ -898,6 +1101,7 @@ ppd_driver_cpufreq_finalize (GObject *object)
    PpdDriverCpufreq *cpufreq = PPD_DRIVER_CPUFREQ (object);
  
    g_clear_pointer (&cpufreq->boost_path, g_free);
@@ -558,7 +591,7 @@ index 6112d41..e30cae2 100644
    G_OBJECT_CLASS (ppd_driver_cpufreq_parent_class)->finalize (object);
  }
 diff --git a/tests/integration_test.py b/tests/integration_test.py
-index 3e17da4..ff47793 100644
+index 3e17da4..7e5d552 100644
 --- a/tests/integration_test.py
 +++ b/tests/integration_test.py
 @@ -1757,6 +1757,39 @@ class Tests(dbusmock.DBusTestCase):
@@ -625,7 +658,7 @@ index 3e17da4..ff47793 100644
          self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("balanced"))
          self.assertEqual(self.get_dbus_property("ActiveProfile"), "balanced")
          self.assert_file_eventually_contains(max0, "4056000")
-@@ -1834,14 +1867,619 @@ class Tests(dbusmock.DBusTestCase):
+@@ -1834,14 +1867,673 @@ class Tests(dbusmock.DBusTestCase):
  
          self.start_daemon()
          self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
@@ -1132,20 +1165,74 @@ index 3e17da4..ff47793 100644
 +        )
 +        self.create_cpufreq_policy("policy1", "apple-cpufreq", self.M3_MAX_E_FREQS)
 +
-+        # Transiently fail boost restoration during promotion to caps
++        # Transiently fail boost restoration during promotion to caps:
++        # balanced must fail instead of reporting success with boost still off
 +        self.change_immutable(boost, True)
 +        try:
-+            self.set_dbus_property(
-+                "ActiveProfile", GLib.Variant.new_string("balanced")
-+            )
-+            self.assert_file_eventually_contains(max0, "4056000")
++            with self.assertRaises(GLib.Error):
++                self.set_dbus_property(
++                    "ActiveProfile", GLib.Variant.new_string("balanced")
++                )
++            self.assertEqual(self.get_dbus_property("ActiveProfile"), "power-saver")
++            self.assert_file_eventually_contains(max0, "1884000")
 +            self.assertEqual(self.read_file_contents(boost), b"0")
 +        finally:
 +            self.change_immutable(boost, False)
 +
-+        # Next profile change retries and restores boost=1
-+        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("performance"))
++        # Retrying once writable restores boost=1 and lifts the cap
++        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("balanced"))
++        self.assertEqual(self.get_dbus_property("ActiveProfile"), "balanced")
 +        self.assert_file_eventually_contains(boost, "1")
++        self.assert_file_eventually_contains(max0, "4056000")
++
++    def test_cpufreq_apple_boost_write_failure_fails_activation(self):
++        """On Apple Silicon with an owned boost switch, a failed boost write
++        fails activation so leaving power-saver cannot report success while the
++        kernel keeps clamping scaling_max_freq below boost"""
++        max0, max1, boost = self.create_apple_with_boost()
++
++        self.start_daemon()
++        self.assertEqual(self.get_dbus_property("ActiveProfile"), "balanced")
++        self.assert_file_eventually_contains(boost, "1")
++        self.assert_file_eventually_contains(max0, "4464000")
++
++        # balanced -> power-saver fails if boost=0 cannot be written
++        self.change_immutable(boost, True)
++        try:
++            with self.assertRaises(GLib.Error):
++                self.set_dbus_property(
++                    "ActiveProfile", GLib.Variant.new_string("power-saver")
++                )
++            self.assertEqual(self.get_dbus_property("ActiveProfile"), "balanced")
++            self.assertEqual(self.read_file_contents(boost), b"1")
++            self.assertEqual(self.read_file_contents(max0), b"4464000")
++        finally:
++            self.change_immutable(boost, False)
++
++        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
++        self.assert_file_eventually_contains(boost, "0")
++        self.assert_file_eventually_contains(max0, "2088000")
++
++        # Leaving power-saver fails if boost=1 cannot be written
++        self.change_immutable(boost, True)
++        try:
++            for target in ("balanced", "performance"):
++                with self.assertRaises(GLib.Error):
++                    self.set_dbus_property(
++                        "ActiveProfile", GLib.Variant.new_string(target)
++                    )
++                self.assertEqual(self.get_dbus_property("ActiveProfile"), "power-saver")
++                self.assertEqual(self.read_file_contents(boost), b"0")
++                self.assertEqual(self.read_file_contents(max0), b"2088000")
++        finally:
++            self.change_immutable(boost, False)
++
++        # Retrying balanced once boost is writable succeeds cleanly
++        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("balanced"))
++        self.assertEqual(self.get_dbus_property("ActiveProfile"), "balanced")
++        self.assert_file_eventually_contains(boost, "1")
++        self.assert_file_eventually_contains(max0, "4464000")
++        self.assert_file_eventually_contains(max1, "2892000")
 +
 +    def test_cpufreq_apple_with_boost_unreadable_p_cluster(self):
 +        """An unreadable P-cluster at startup leaves a lone E-cluster uncapped,
@@ -1248,7 +1335,7 @@ index 3e17da4..ff47793 100644
          max0 = self.create_cpufreq_policy(
              "policy0",
              "apple-cpufreq",
-@@ -1856,9 +2494,10 @@ class Tests(dbusmock.DBusTestCase):
+@@ -1856,9 +2548,10 @@ class Tests(dbusmock.DBusTestCase):
          self.start_daemon()
          self.assertEqual(self.get_dbus_property("ActiveProfile"), "balanced")
          self.assert_file_eventually_contains(boost, "1")
