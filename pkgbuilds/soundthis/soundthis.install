@@ -26,16 +26,50 @@ _get_target_users() {
   done
 }
 
+_resolve_runtime_dir() {
+  local uid="$1"
+  local runtime_dir="/run/user/${uid}"
+  if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "$XDG_RUNTIME_DIR" && "$(stat -c '%u' "$XDG_RUNTIME_DIR" 2>/dev/null || true)" == "$uid" ]]; then
+    runtime_dir="$XDG_RUNTIME_DIR"
+  fi
+  printf '%s\n' "$runtime_dir"
+}
+
+_find_wayland_display() {
+  local runtime_dir="$1"
+  local newest=""
+  local sock
+  for sock in "$runtime_dir"/wayland-[0-9]*; do
+    [[ -S "$sock" ]] || continue
+    [[ "$sock" == *.lock ]] && continue
+    if [[ -z "$newest" || "$sock" -nt "$newest" ]]; then
+      newest="$sock"
+    fi
+  done
+  if [[ -n "$newest" ]]; then
+    printf '%s\n' "${newest##*/}"
+  fi
+}
+
+_run_omarchy_shell_ipc() {
+  local user_name="$1"
+  local runtime_dir="$2"
+  shift 2
+  [[ -n "$user_name" && -d "$runtime_dir" ]] || return 0
+  local wayland_display
+  wayland_display=$(_find_wayland_display "$runtime_dir")
+  if [[ -n "$wayland_display" ]]; then
+    sudo -u "$user_name" env OMARCHY_PATH=/usr/share/omarchy XDG_RUNTIME_DIR="$runtime_dir" WAYLAND_DISPLAY="$wayland_display" omarchy-shell -q shell "$@" 2>/dev/null || true
+  fi
+}
+
 post_install() {
   echo ":: Registering SoundThis desktop app and Omarchy bar widget..."
 
   for uid in $(_get_target_users); do
-    local user_name
+    local user_name runtime_dir
     user_name=$(id -nu "$uid" 2>/dev/null || true)
-    local runtime_dir="/run/user/${uid}"
-    if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "$XDG_RUNTIME_DIR" && "$(stat -c '%u' "$XDG_RUNTIME_DIR" 2>/dev/null || true)" == "$uid" ]]; then
-      runtime_dir="$XDG_RUNTIME_DIR"
-    fi
+    runtime_dir=$(_resolve_runtime_dir "$uid")
 
     # 1. Reload user systemd manager for optional on-demand service
     if command -v systemctl >/dev/null 2>&1; then
@@ -43,15 +77,8 @@ post_install() {
     fi
 
     # 2. Enable Omarchy shell plugin in active graphical session via user IPC
-    if [[ -n "$user_name" && -d "$runtime_dir" ]]; then
-      local wayland_socket
-      wayland_socket=$(ls -t "$runtime_dir"/wayland-[0-9]* 2>/dev/null | grep -v '\.lock$' | head -n1 || true)
-      if [[ -n "$wayland_socket" ]]; then
-        local wayland_display="${wayland_socket##*/}"
-        sudo -u "$user_name" env OMARCHY_PATH=/usr/share/omarchy XDG_RUNTIME_DIR="$runtime_dir" WAYLAND_DISPLAY="$wayland_display" omarchy-shell -q shell rescanPlugins 2>/dev/null || true
-        sudo -u "$user_name" env OMARCHY_PATH=/usr/share/omarchy XDG_RUNTIME_DIR="$runtime_dir" WAYLAND_DISPLAY="$wayland_display" omarchy-shell -q shell enablePlugin soundthis "{}" 2>/dev/null || true
-      fi
-    fi
+    _run_omarchy_shell_ipc "$user_name" "$runtime_dir" rescanPlugins
+    _run_omarchy_shell_ipc "$user_name" "$runtime_dir" enablePlugin soundthis "{}"
   done
 
   echo ":: SoundThis is ready! Launch from app menu or click the widget on the bar."
@@ -59,26 +86,16 @@ post_install() {
 
 post_upgrade() {
   for uid in $(_get_target_users); do
-    local user_name
+    local user_name runtime_dir
     user_name=$(id -nu "$uid" 2>/dev/null || true)
-    local runtime_dir="/run/user/${uid}"
-    if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "$XDG_RUNTIME_DIR" && "$(stat -c '%u' "$XDG_RUNTIME_DIR" 2>/dev/null || true)" == "$uid" ]]; then
-      runtime_dir="$XDG_RUNTIME_DIR"
-    fi
+    runtime_dir=$(_resolve_runtime_dir "$uid")
 
     if command -v systemctl >/dev/null 2>&1; then
       systemctl --user --machine="${uid}@.host" daemon-reload 2>/dev/null || true
       systemctl --user --machine="${uid}@.host" try-restart soundthis.service 2>/dev/null || true
     fi
 
-    if [[ -n "$user_name" && -d "$runtime_dir" ]]; then
-      local wayland_socket
-      wayland_socket=$(ls -t "$runtime_dir"/wayland-[0-9]* 2>/dev/null | grep -v '\.lock$' | head -n1 || true)
-      if [[ -n "$wayland_socket" ]]; then
-        local wayland_display="${wayland_socket##*/}"
-        sudo -u "$user_name" env OMARCHY_PATH=/usr/share/omarchy XDG_RUNTIME_DIR="$runtime_dir" WAYLAND_DISPLAY="$wayland_display" omarchy-shell -q shell rescanPlugins 2>/dev/null || true
-      fi
-    fi
+    _run_omarchy_shell_ipc "$user_name" "$runtime_dir" rescanPlugins
   done
 }
 
@@ -86,12 +103,9 @@ pre_remove() {
   echo ":: Stopping SoundThis daemon and removing Omarchy bar widget..."
 
   for uid in $(_get_target_users); do
-    local user_name
+    local user_name runtime_dir
     user_name=$(id -nu "$uid" 2>/dev/null || true)
-    local runtime_dir="/run/user/${uid}"
-    if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "$XDG_RUNTIME_DIR" && "$(stat -c '%u' "$XDG_RUNTIME_DIR" 2>/dev/null || true)" == "$uid" ]]; then
-      runtime_dir="$XDG_RUNTIME_DIR"
-    fi
+    runtime_dir=$(_resolve_runtime_dir "$uid")
 
     # 1. Stop and disable systemd service
     if command -v systemctl >/dev/null 2>&1; then
@@ -100,38 +114,21 @@ pre_remove() {
     fi
 
     # 2. Tell running omarchy-shell to disable the plugin via user IPC
-    if [[ -n "$user_name" && -d "$runtime_dir" ]]; then
-      local wayland_socket
-      wayland_socket=$(ls -t "$runtime_dir"/wayland-[0-9]* 2>/dev/null | grep -v '\.lock$' | head -n1 || true)
-      if [[ -n "$wayland_socket" ]]; then
-        local wayland_display="${wayland_socket##*/}"
-        sudo -u "$user_name" env OMARCHY_PATH=/usr/share/omarchy XDG_RUNTIME_DIR="$runtime_dir" WAYLAND_DISPLAY="$wayland_display" omarchy-shell -q shell setPluginEnabled soundthis false 2>/dev/null || true
-      fi
-    fi
+    _run_omarchy_shell_ipc "$user_name" "$runtime_dir" setPluginEnabled soundthis false
   done
 }
 
 post_remove() {
   for uid in $(_get_target_users); do
-    local user_name
+    local user_name runtime_dir
     user_name=$(id -nu "$uid" 2>/dev/null || true)
-    local runtime_dir="/run/user/${uid}"
-    if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "$XDG_RUNTIME_DIR" && "$(stat -c '%u' "$XDG_RUNTIME_DIR" 2>/dev/null || true)" == "$uid" ]]; then
-      runtime_dir="$XDG_RUNTIME_DIR"
-    fi
+    runtime_dir=$(_resolve_runtime_dir "$uid")
 
     if command -v systemctl >/dev/null 2>&1; then
       systemctl --user --machine="${uid}@.host" daemon-reload 2>/dev/null || true
     fi
 
-    if [[ -n "$user_name" && -d "$runtime_dir" ]]; then
-      local wayland_socket
-      wayland_socket=$(ls -t "$runtime_dir"/wayland-[0-9]* 2>/dev/null | grep -v '\.lock$' | head -n1 || true)
-      if [[ -n "$wayland_socket" ]]; then
-        local wayland_display="${wayland_socket##*/}"
-        sudo -u "$user_name" env OMARCHY_PATH=/usr/share/omarchy XDG_RUNTIME_DIR="$runtime_dir" WAYLAND_DISPLAY="$wayland_display" omarchy-shell -q shell rescanPlugins 2>/dev/null || true
-      fi
-    fi
+    _run_omarchy_shell_ipc "$user_name" "$runtime_dir" rescanPlugins
   done
 
   echo ":: SoundThis has been cleanly uninstalled and removed."
