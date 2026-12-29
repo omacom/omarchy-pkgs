@@ -206,6 +206,63 @@ check "ordinary bash with a decoy -p is rejected" fails bash "$HERE/omarchy-goog
 # Exercise real discovery with command-output fixtures, never block devices.
 # Strip only the CLI invocation, retaining the production safety predicates.
 sed '/^main "\$@"$/d' "$HERE/omarchy-googlebook-boot" >"$SCRATCH/library"
+# Lifecycle routing guards need no image tools. Stub only the runtime process
+# boundary here; digest, pending-marker and rebuild semantics belong to the
+# runtime's own suites.
+runtime_route() {
+  local scenario=$1
+  bash -p -c '
+    source "$1"
+    GB_ROOT=$2/$3
+    scenario=$3
+    SELF=$GB_ROOT/standalone
+    mkdir -p "$GB_ROOT/usr/bin" "$GB_ROOT/etc/mkinitcpio.conf.d"
+    for tool in omarchy-boot-rebuild omarchy-boot-sync-initcpio standalone; do
+      path=$GB_ROOT/usr/bin/$tool
+      [[ $tool != standalone ]] || path=$SELF
+      printf "#!/bin/bash\nprintf '\''%%s\\n'\'' '\''%s '\''\"\$*\" >>%q\nexit %s\n" "$tool" "$GB_ROOT/events" "${4:-0}" >"$path"
+      chmod 755 "$path"
+    done
+    board() { echo google,mica; }
+    is_googlebook() { [[ $scenario != unrelated ]]; }
+    cmdline_from_config() { [[ $scenario != incomplete ]] && echo root=fixture; }
+    require_writer() { :; }
+    with_lock() { :; }
+    resolve_partitions() { :; }
+    build_images() { mkdir -p "$1"; echo pack >>"$GB_ROOT/events"; }
+    stage_image() { :; }
+    write_partition() { :; }
+    guard_hashes() { :; }
+    sync() { :; }
+    cmd_provision_prepare() { :; }
+    staged_unlock_absent() { return 0; }
+    BOOT_PARTS=()
+    case $3 in
+      standalone) rm "$GB_ROOT/usr/bin/omarchy-boot-"* ;;
+      missing) rm "$GB_ROOT/usr/bin/omarchy-boot-sync-initcpio" ;;
+      writable) chmod o+w "$GB_ROOT/usr/bin/omarchy-boot-sync-initcpio" ;;
+      symlink) mv "$GB_ROOT/usr/bin/omarchy-boot-sync-initcpio" "$GB_ROOT/decoy"; ln -s "$GB_ROOT/decoy" "$GB_ROOT/usr/bin/omarchy-boot-sync-initcpio" ;;
+    esac
+    if [[ $3 == provision || $3 == standalone ]]; then
+      echo fixture >"$GB_ROOT/etc/mkinitcpio.conf.d/99-omarchy-provisioning-key.conf"
+      cmd_provision_commit
+      [[ ! -e $GB_ROOT/etc/mkinitcpio.conf.d/99-omarchy-provisioning-key.conf ]] || exit 1
+    else
+      cmd_update --hook
+    fi
+    [[ ! -e $GB_ROOT/events ]] || cat "$GB_ROOT/events"
+  ' _ "$SCRATCH/library" "$SCRATCH/runtime" "$scenario" "${2:-0}"
+}
+check "provision cleanup delegates rebuild to Omarchy when present" output_is "omarchy-boot-rebuild " runtime_route provision
+check "standalone provisioning keeps the direct board rebuild" output_is "standalone rebuild" runtime_route standalone
+check "package hook synchronizes and checks inputs before repacking" output_is $'omarchy-boot-sync-initcpio --pacman-hook\nomarchy-boot-sync-initcpio --check\npack' runtime_route hook
+check "package hook propagates runtime rebuild failure" fails runtime_route failure 9
+for scenario in missing writable symlink; do
+  check "$scenario runtime helper refuses the package hook" fails runtime_route "$scenario"
+done
+check "unrelated board skips before runtime input tracking" output_is "" runtime_route unrelated
+check "incomplete setup skips before runtime input tracking" output_is "" runtime_route incomplete
+
 discovery() {
   bash -p -c '
     source "$1"

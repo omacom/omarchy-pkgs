@@ -458,6 +458,53 @@ with_lock() {
 }
 
 # ---------------------------------------------------------------------------
+# Omarchy's input-digest lifecycle
+
+# Standalone image tooling may precede Omarchy. Once its runtime helpers or
+# digest state exist, however, do not bypass a missing or untrusted helper.
+# Root uses fixed installed files in its cleared environment; only unprivileged
+# fixtures use GB_ROOT. Never accept a PATH-selected replacement here.
+runtime_inputs_available() {
+  local dir=$GB_ROOT/usr/bin state=$GB_ROOT/var/lib/omarchy/initcpio.sha256 tool path top owner mode
+  if [[ ! -e $dir/omarchy-boot-rebuild && ! -L $dir/omarchy-boot-rebuild &&
+        ! -e $dir/omarchy-boot-sync-initcpio && ! -L $dir/omarchy-boot-sync-initcpio &&
+        ! -e $state && ! -L $state && ! -e $state.pending && ! -L $state.pending ]]; then
+    return 1
+  fi
+  for tool in omarchy-boot-rebuild omarchy-boot-sync-initcpio; do
+    path=$dir/$tool
+    top=${GB_ROOT:-/}
+    [[ -f $path && -x $path ]] || die "Omarchy input tracking needs $path"
+    while true; do
+      [[ ! -L $path ]] || die "untrusted Omarchy runtime path: $path"
+      read -r owner mode < <(stat -c '%u %a' -- "$path") || die "cannot inspect $path"
+      if ((owner != 0)); then
+        if [[ -z $GB_ROOT ]] || ((EUID == 0 || owner != EUID)); then
+          die "untrusted owner: $path"
+        fi
+      fi
+      (( (8#$mode & 8#022) == 0 )) || die "writable Omarchy runtime path: $path"
+      [[ $path != "$top" ]] || break
+      [[ $path != / ]] || die "runtime path is outside the fixture root"
+      path=$(dirname -- "$path")
+    done
+  done
+  return 0
+}
+
+# Provisioning changes a tracked drop-in before building. Let the runtime
+# capture those post-removal inputs BEFORE its board rebuild, verify, and
+# record them under its rebuild lock. A direct --record here would bless inputs
+# whose consumption we did not establish. Standalone use keeps its old path.
+rebuild_for_lifecycle() {
+  if runtime_inputs_available; then
+    "$GB_ROOT/usr/bin/omarchy-boot-rebuild"
+  else
+    "$SELF" rebuild
+  fi
+}
+
+# ---------------------------------------------------------------------------
 # Commands
 
 cmd_build() {
@@ -492,8 +539,17 @@ cmd_update() {
       note "the kernel command line has no root= yet; boot images not written (setup-boot writes them)"
       return 0
     fi
+    board >/dev/null || die "this machine is not a supported Googlebook"
   fi
   require_writer
+  if ((hook)) && runtime_inputs_available; then
+    # A boot-package-only upgrade can change initcpio inputs without a
+    # settings transaction. Reconcile before taking the board lock: the
+    # runtime rebuild takes that lock itself, with mkinitcpio --nopost, and
+    # cmd_rebuild's cmd_update does not re-enter this --hook branch.
+    "$GB_ROOT/usr/bin/omarchy-boot-sync-initcpio" --pacman-hook || return 1
+    "$GB_ROOT/usr/bin/omarchy-boot-sync-initcpio" --check || return 1
+  fi
   with_lock
   resolve_partitions
 
@@ -659,8 +715,13 @@ cmd_provision_commit() {
   require_writer
   # Refuse the wrong board/disk/kernel before deleting any staged unlock.
   cmd_provision_prepare
+  # Validate an installed runtime before removing any staged unlock. A partial
+  # or untrusted runtime is an error, not standalone mode.
+  if runtime_inputs_available; then
+    :
+  fi
   rm -f "${PROVISIONING_FILES[@]/#/$GB_ROOT}"
-  if "$SELF" rebuild && staged_unlock_absent; then
+  if rebuild_for_lifecycle && staged_unlock_absent; then
     return 0
   fi
   # Put the staged unlock back while the staged key still exists, so the
@@ -672,7 +733,7 @@ cmd_provision_commit() {
     echo 'KERNEL_CMDLINE[default]+=" cryptkey=rootfs:/etc/omarchy/provisioning.key"' \
       >"$GB_ROOT/etc/limine-entry-tool.d/99-omarchy-provisioning-unlock.conf"
     echo 'FILES+=(/etc/omarchy/provisioning.key)' >"$GB_ROOT/etc/mkinitcpio.conf.d/99-omarchy-provisioning-key.conf"
-    "$SELF" rebuild || true
+    rebuild_for_lifecycle || true
   fi
   return 1
 }
