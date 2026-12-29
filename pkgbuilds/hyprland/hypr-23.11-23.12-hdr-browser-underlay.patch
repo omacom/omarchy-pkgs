@@ -1,0 +1,896 @@
+diff --git a/src/config/shared/monitor/MonitorRuleManager.cpp b/src/config/shared/monitor/MonitorRuleManager.cpp
+index dcb08f6..ede28d2 100644
+--- a/src/config/shared/monitor/MonitorRuleManager.cpp
++++ b/src/config/shared/monitor/MonitorRuleManager.cpp
+@@ -10,11 +10,27 @@
+ #include "../../../state/MonitorLayoutController.hpp"
+ #include "../../../state/MonitorState.hpp"
+ 
++#include <cstdlib>
++#include <cstring>
+ #include <ranges>
+ #include <hyprutils/utils/ScopeGuard.hpp>
+ 
+ using namespace Config;
+ 
++namespace {
++    bool auroraRuleWantsHighDepth(const CMonitorRule& rule) {
++        return rule.m_enable10bit && (rule.m_cmType == NCMType::CM_HDR || rule.m_cmType == NCMType::CM_HDR_EDID || rule.m_cmType == NCMType::CM_WIDE);
++    }
++
++    bool auroraUnderlayDisabledByEnv() {
++        static const bool disabled = [] {
++            const char* env = std::getenv("HYPRLAND_NO_UNDERLAY");
++            return env && std::strcmp(env, "1") == 0;
++        }();
++        return disabled;
++    }
++}
++
+ UP<CMonitorRuleManager>& Config::monitorRuleMgr() {
+     static UP<CMonitorRuleManager> p = makeUnique<CMonitorRuleManager>();
+     return p;
+@@ -155,6 +171,13 @@ void CMonitorRuleManager::ensureMonitorStatus() {
+ 
+         auto cmp = rule.compare(m->m_activeMonitorRule);
+ 
++        // On underlay outputs, CMonitor::applyMonitorRule() chooses AR24 for SDR even when
++        // bitdepth=10 and upgrades to AB4H/10-bit only for HDR/wide-gamut cm presets.
++        // Force a full apply whenever that high-depth requirement flips across a cm change.
++        const bool preferAlphaPrimary = !auroraUnderlayDisabledByEnv() && m->m_output && m->m_output->overlayIsUnderlay();
++        if (preferAlphaPrimary && cmp != COMPARISON_NO_MATCH && auroraRuleWantsHighDepth(rule) != auroraRuleWantsHighDepth(m->m_activeMonitorRule))
++            cmp = COMPARISON_NO_MATCH;
++
+         if (!mustApplySoft && cmp == COMPARISON_FULL_MATCH)
+             continue;
+ 
+diff --git a/src/desktop/view/window/Window.cpp b/src/desktop/view/window/Window.cpp
+index eaaa306..7fbe14e 100644
+--- a/src/desktop/view/window/Window.cpp
++++ b/src/desktop/view/window/Window.cpp
+@@ -54,6 +54,7 @@
+ #include "../../../protocols/ContentType.hpp"
+ #include "../../../protocols/LayerShell.hpp"
+ #include "../../../helpers/Color.hpp"
++#include "../../../helpers/Format.hpp"
+ #include "../../../helpers/math/Expression.hpp"
+ #include "../../../render/Renderer.hpp"
+ #include "../../../render/scene/SceneSelection.hpp"
+@@ -81,6 +82,8 @@ using namespace Desktop;
+ using namespace Desktop::View;
+ 
+ bool auroraIsTextureOpaqueBlack(const Render::ITexture* tex);
++bool auroraIsTextureFullyTransparent(const Render::ITexture* tex);
++bool auroraSurfaceWasOpaqueBeforeUnderlay(const CWLSurfaceResource* surf);
+ 
+ static Layout::eRectCorner backendResizeEdgeToCorner(eBackendResizeEdge edge) {
+     switch (edge) {
+@@ -694,13 +697,72 @@ static bool auroraWindowTreeFullyOpaque(const CWindow& win, const Render::SWindo
+     return uncovered.empty();
+ }
+ 
++static bool auroraWindowHasDelegatedVideoUnderlay(const CWindow& win, const Render::SWindowRenderPresentation& presentation) {
++    if (win.backend().isX11() || !win.wlSurface() || !win.wlSurface()->resource())
++        return false;
++
++    const auto& pres = win.presentation();
++    if (pres.alphaValue(WINDOW_ALPHA_FADE) != 1.f || pres.alphaValue(WINDOW_ALPHA_FULLSCREEN) != 1.f || pres.alphaValue(WINDOW_ALPHA_ACTIVE) != 1.f)
++        return false;
++
++    if (presentation.workspaceAlpha != 1.f || presentation.alpha != 1.f || presentation.fadeAlpha != 1.f)
++        return false;
++
++    const auto wlSurf = win.wlSurface();
++    if (wlSurf->m_hasBackgroundEffect || (wlSurf->small() && !wlSurf->m_fillIgnoreSmall) || wlSurf->m_alphaModifier < 1.f || wlSurf->m_overallOpacity < 1.f)
++        return false;
++
++    const auto winSize = win.size(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
++    if (winSize.x <= 0.0 || winSize.y <= 0.0 || winSize != win.size(Desktop::View::IGeometric::GEOMETRIC_GOAL))
++        return false;
++
++    const auto rootSurf = wlSurf->resource();
++    if (rootSurf->m_subsurfaces.empty() || !rootSurf->m_current.texture || !auroraIsTextureFullyTransparent(rootSurf->m_current.texture.get()))
++        return false;
++
++    size_t idx                   = 0;
++    size_t minYUVIdx             = SIZE_MAX;
++    size_t maxOpaqueFullWinIdx   = 0;
++    bool   foundOpaqueFullWindow = false;
++
++    rootSurf->breadthfirst(
++        [&](SP<CWLSurfaceResource> s, const Vector2D& off, void*) {
++            const size_t curIdx = idx++;
++            if (!s || s == rootSurf || !s->m_current.texture || s->m_current.size.x <= 0.0 || s->m_current.size.y <= 0.0)
++                return;
++
++            if (const auto wlSub = Desktop::View::CWLSurface::fromResource(s); wlSub && (wlSub->m_alphaModifier < 1.f || wlSub->m_overallOpacity < 1.f))
++                return;
++
++            const auto& surfSize = s->m_current.size;
++            bool        isYUV    = false;
++            if (s->m_current.buffer && s->m_current.buffer->type() == Aquamarine::BUFFER_TYPE_DMABUF) {
++                const auto params = s->m_current.buffer->dmabuf();
++                isYUV             = params.success && NFormatUtils::isFormatYUV(params.format);
++            }
++
++            if (isYUV) {
++                minYUVIdx = std::min(minYUVIdx, curIdx);
++            } else if (std::abs(off.x) <= 1.0 && std::abs(off.y) <= 1.0 && std::abs(surfSize.x - winSize.x) <= 1.0 && std::abs(surfSize.y - winSize.y) <= 1.0 &&
++                       auroraSurfaceWasOpaqueBeforeUnderlay(s.get())) {
++                foundOpaqueFullWindow = true;
++                maxOpaqueFullWinIdx   = curIdx;
++            }
++        },
++        nullptr);
++
++    // Only skip compositor blur when a YUV underlay subsurface sits strictly below a full-window
++    // primary subsurface that was fully opaque prior to punching the underlay hole.
++    return foundOpaqueFullWindow && minYUVIdx < maxOpaqueFullWinIdx;
++}
++
+ bool CWindow::shouldBlur(const Render::SWindowRenderPresentation& presentation) const {
+     static auto PBLUR = CConfigValue<Config::INTEGER>("decoration:blur:enabled");
+     if (!*PBLUR)
+         return false;
+ 
+     const bool DONT_BLUR = m_ruleApplicator->noBlur().valueOrDefault() || m_ruleApplicator->RGBX().valueOrDefault() || this->presentation().opaque(presentation) ||
+-        auroraWindowTreeFullyOpaque(*this, presentation);
++        auroraWindowTreeFullyOpaque(*this, presentation) || auroraWindowHasDelegatedVideoUnderlay(*this, presentation);
+     if (DONT_BLUR)
+         return false;
+ 
+diff --git a/src/ipc/s1/Commands.cpp b/src/ipc/s1/Commands.cpp
+index e35a8a0..c07bcd4 100644
+--- a/src/ipc/s1/Commands.cpp
++++ b/src/ipc/s1/Commands.cpp
+@@ -99,6 +99,7 @@ static void trimTrailingComma(std::string& str) {
+ 
+ static std::string formatToString(uint32_t drmFormat) {
+     switch (drmFormat) {
++        case DRM_FORMAT_ABGR16161616F: return "ABGR16161616F";
+         case DRM_FORMAT_XRGB2101010: return "XRGB2101010";
+         case DRM_FORMAT_XBGR2101010: return "XBGR2101010";
+         case DRM_FORMAT_ARGB2101010: return "ARGB2101010";
+diff --git a/src/output/Monitor.cpp b/src/output/Monitor.cpp
+index bf1e86a..0873f2e 100644
+--- a/src/output/Monitor.cpp
++++ b/src/output/Monitor.cpp
+@@ -1011,8 +1011,6 @@ bool CMonitor::applyMonitorRule(Config::CMonitorRule&& pMonitorRule) {
+ 
+     m_pixelSize = m_size;
+ 
+-    m_output->state->setMaxBpc(RULE->m_enable10bit ? 10 : 8);
+-
+     static constexpr auto formats10bit =
+         std::to_array<uint32_t>({DRM_FORMAT_XRGB2101010, DRM_FORMAT_XBGR2101010, DRM_FORMAT_ARGB2101010, DRM_FORMAT_ABGR2101010});
+     static constexpr auto formats10bitAlphaHDR =
+@@ -1024,10 +1022,14 @@ bool CMonitor::applyMonitorRule(Config::CMonitorRule&& pMonitorRule) {
+ 
+     // Apple DCP maps AR30/XR30 to opaque L10R (no hardware alpha channel), which would block
+     // underlay punch-hole blending. On underlay outputs, use full-alpha AR24 for SDR (including
+-    // wide-gamut dp3/edid, saving half the scanout bandwidth vs FP16) and AB4H FP16 for HDR.
+-    const bool wantsHDR = RULE->m_cmType == NCMType::CM_HDR || RULE->m_cmType == NCMType::CM_HDR_EDID;
+-    const bool set10bit = preferAlphaPrimary ? (wantsHDR && RULE->m_enable10bit && trySetFormat(formats10bitAlphaHDR)) :
+-                                               (RULE->m_enable10bit && trySetFormat(formats10bit));
++    // wide-gamut dp3/edid, saving half the scanout bandwidth vs FP16) and AB4H FP16 for HDR
++    // or explicit BT.2020 wide color.
++    const bool wantsHighDepth = RULE->m_cmType == NCMType::CM_HDR || RULE->m_cmType == NCMType::CM_HDR_EDID || RULE->m_cmType == NCMType::CM_WIDE;
++    const bool want10bit      = preferAlphaPrimary ? (wantsHighDepth && RULE->m_enable10bit) : RULE->m_enable10bit;
++
++    m_output->state->setMaxBpc(want10bit ? 10 : 8);
++
++    const bool set10bit = want10bit && trySetFormat(preferAlphaPrimary ? formats10bitAlphaHDR : formats10bit);
+     if (!set10bit)
+         trySetFormat(preferAlphaPrimary ? formats8bitAlpha : formats8bit);
+ 
+@@ -2800,8 +2802,8 @@ uint32_t CMonitor::getPreferredReadFormat() {
+     auto              monFmt = m_output->state->state().drmFormat;
+ 
+     if (*PFORCE8BIT)
+-        if (monFmt == DRM_FORMAT_BGRA1010102 || monFmt == DRM_FORMAT_ARGB2101010 || monFmt == DRM_FORMAT_XRGB2101010 || monFmt == DRM_FORMAT_BGRX1010102 ||
+-            monFmt == DRM_FORMAT_XBGR2101010 || monFmt == DRM_FORMAT_ABGR2101010)
++        if (monFmt == DRM_FORMAT_ABGR16161616F || monFmt == DRM_FORMAT_BGRA1010102 || monFmt == DRM_FORMAT_ARGB2101010 || monFmt == DRM_FORMAT_XRGB2101010 ||
++            monFmt == DRM_FORMAT_BGRX1010102 || monFmt == DRM_FORMAT_XBGR2101010 || monFmt == DRM_FORMAT_ABGR2101010)
+             monFmt = DRM_FORMAT_XRGB8888;
+ 
+     return monFmt;
+diff --git a/src/protocols/PresentationTime.cpp b/src/protocols/PresentationTime.cpp
+index c5f068e..f9de1fe 100644
+--- a/src/protocols/PresentationTime.cpp
++++ b/src/protocols/PresentationTime.cpp
+@@ -188,7 +188,7 @@ void CPresentationProtocol::queueData(UP<CQueuedPresentationData>&& data) {
+ 
+ void CPresentationProtocol::tagQueued(PHLMONITOR monitor, uint64_t commitID, bool tearing, bool vrr) {
+     for (const auto& data : m_queue) {
+-        if (!data->m_surface || data->m_monitor != monitor || !data->m_commitID.has_value())
++        if (!data->m_surface || data->m_monitor != monitor || data->m_commitID.has_value())
+             continue;
+ 
+         data->setCommitInfo(commitID, tearing, vrr);
+diff --git a/src/protocols/SinglePixel.cpp b/src/protocols/SinglePixel.cpp
+index 5f48bb3..e855de8 100644
+--- a/src/protocols/SinglePixel.cpp
++++ b/src/protocols/SinglePixel.cpp
+@@ -4,6 +4,7 @@
+ #include "render/Renderer.hpp"
+ 
+ void auroraSetTextureOpaqueBlack(const Render::ITexture* tex, bool isOpaqueBlack);
++void auroraSetTextureFullyTransparent(const Render::ITexture* tex, bool isFullyTransparent);
+ 
+ CSinglePixelBuffer::CSinglePixelBuffer(uint32_t id, wl_client* client, CHyprColor col_) {
+     LOG(Log::DEBUG, "New single-pixel buffer with color 0x{:x}", col_.getAsHex());
+@@ -13,8 +14,10 @@ CSinglePixelBuffer::CSinglePixelBuffer(uint32_t id, wl_client* client, CHyprColo
+     m_opaque = col_.a >= 1.F;
+ 
+     m_texture = g_pHyprRenderer->createTexture(DRM_FORMAT_ARGB8888, rc<uint8_t*>(&m_color), 4, Vector2D{1, 1}, false, m_opaque);
+-    if (m_texture)
++    if (m_texture) {
+         auroraSetTextureOpaqueBlack(m_texture.get(), m_opaque && (m_color & 0x00FFFFFF) == 0);
++        auroraSetTextureFullyTransparent(m_texture.get(), !m_opaque && m_color == 0 && col_.a <= 0.F);
++    }
+ 
+     m_resource = CWLBufferResource::create(makeShared<CWlBuffer>(client, 1, id));
+ 
+diff --git a/src/protocols/core/Compositor.cpp b/src/protocols/core/Compositor.cpp
+index 04d7e29..1baaf7d 100644
+--- a/src/protocols/core/Compositor.cpp
++++ b/src/protocols/core/Compositor.cpp
+@@ -32,12 +32,15 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <unordered_map>
++#include <unordered_set>
+ #include "../../workspace/HLWorkspace.hpp"
+ 
+ using namespace NColorManagement;
+ 
+ void    auroraSetTextureOpaqueBlack(const Render::ITexture* tex, bool isOpaqueBlack);
+ bool    auroraIsTextureOpaqueBlack(const Render::ITexture* tex);
++void    auroraSetTextureFullyTransparent(const Render::ITexture* tex, bool isFullyTransparent);
++bool    auroraIsTextureFullyTransparent(const Render::ITexture* tex);
+ uint8_t auroraGetTextureYUVEncoding(const Render::ITexture* tex);
+ bool    auroraEnsureDMABufferYUVEncoding(CDMABuffer& dmaBuf, uint8_t encoding);
+ uint8_t auroraGetSurfaceYUVColorEncoding(CWLSurfaceResource& surf);
+@@ -383,6 +386,15 @@ static auto& auroraSurfaceFrameStates() {
+     return *map;
+ }
+ 
++static auto& auroraLastNonUnderlayOpaqueSurfaces() {
++    static auto* set = new std::unordered_set<const CWLSurfaceResource*>();
++    return *set;
++}
++
++bool auroraSurfaceWasOpaqueBeforeUnderlay(const CWLSurfaceResource* surf) {
++    return surf && auroraLastNonUnderlayOpaqueSurfaces().contains(surf);
++}
++
+ Time::steady_tp auroraSurfaceLastDamageCommit(const CWLSurfaceResource* surf) {
+     if (!surf)
+         return {};
+@@ -436,6 +448,7 @@ CWLSurfaceResource::~CWLSurfaceResource() {
+         }
+         states.erase(it);
+     }
++    auroraLastNonUnderlayOpaqueSurfaces().erase(this);
+     auroraForgetSurfaceRendererState(this);
+     discardPresentationFeedbacks();
+     m_events.destroy.emit();
+@@ -1326,8 +1339,35 @@ void CWLSurfaceResource::commitState(SSurfaceState& state) {
+ 
+     if (m_current.texture) {
+         m_current.texture->m_transform = Math::wlTransformToHyprutils(m_current.transform);
+-        if (m_current.buffer)
++        if (m_current.buffer) {
+             auroraSetTextureOpaqueBlack(m_current.texture.get(), m_current.buffer->m_texture && auroraIsTextureOpaqueBlack(m_current.buffer->m_texture.get()));
++            auroraSetTextureFullyTransparent(m_current.texture.get(), m_current.buffer->m_texture && auroraIsTextureFullyTransparent(m_current.buffer->m_texture.get()));
++        }
++
++        if (m_current.size.x > 0.0 && m_current.size.y > 0.0) {
++            bool fullyOpaque = m_current.texture->m_opaque;
++            if (!fullyOpaque && !m_current.opaque.empty()) {
++                CRegion uncovered{CBox{{0.0, 0.0}, m_current.size}};
++                uncovered.subtract(m_current.opaque);
++                fullyOpaque = uncovered.empty();
++            }
++            if (fullyOpaque) {
++                auroraLastNonUnderlayOpaqueSurfaces().insert(this);
++            } else if (auroraLastNonUnderlayOpaqueSurfaces().contains(this)) {
++                bool       hasYUVInTree = false;
++                const auto root         = auroraRootSurface(*this);
++                if (root) {
++                    root->breadthfirst(
++                        [&](SP<CWLSurfaceResource> s, const Vector2D&, void*) {
++                            if (!hasYUVInTree && s && s.get() != this && s->m_current.size.x > 0.0 && s->m_current.size.y > 0.0 && auroraSurfaceHasYUVBuffer(s.get()))
++                                hasYUVInTree = true;
++                        },
++                        nullptr);
++                }
++                if (!hasYUVInTree)
++                    auroraLastNonUnderlayOpaqueSurfaces().erase(this);
++            }
++        }
+     }
+ 
+     if (m_role->role() == SURFACE_ROLE_SUBSURFACE) {
+diff --git a/src/render/ElementRenderer.cpp b/src/render/ElementRenderer.cpp
+index 90dcd4d..f7e0e39 100644
+--- a/src/render/ElementRenderer.cpp
++++ b/src/render/ElementRenderer.cpp
+@@ -18,6 +18,7 @@
+ using namespace Render;
+ 
+ bool auroraSurfaceIsFullyOpaque(const SP<CWLSurfaceResource>& surface, const SP<Render::ITexture>& texture);
++bool auroraIsTextureFullyTransparent(const Render::ITexture* tex);
+ void auroraSetForceOpaqueSurface(bool active);
+ 
+ void IElementRenderer::drawElement(CRenderContext& ctx, WP<IPassElement> element, const CRegion& damage) {
+@@ -339,23 +340,76 @@ void IElementRenderer::drawSurface(CRenderContext& ctx, WP<CSurfacePassElement>
+     // FIXME: This is wrong and will bug the blur out as shit if the first surface
+     // is a subsurface that does NOT cover the entire frame. In such cases, we probably should fall back
+     // to what we do for misaligned surfaces (blur the entire thing and then render shit without blur)
+-    if (m_data.surfaceCounter == 0 && !m_data.popup) {
+-        if (BLUR) {
+-            CBox blurPatternBox = {m_data.pos.x - m_data.pMonitor->m_position.x, m_data.pos.y - m_data.pMonitor->m_position.y, m_data.w, m_data.h};
+-            blurPatternBox.scale(m_data.pMonitor->m_scale).round();
+-
++    const bool IS_FIRST_NON_POPUP            = m_data.surfaceCounter == 0 && !m_data.popup;
++    const bool WILL_BLUR_THIS_SURFACE        = BLUR && (IS_FIRST_NON_POPUP || m_data.popup);
++    const bool SKIP_TRANSPARENT_SINGLE_PIXEL = !WILL_BLUR_THIS_SURFACE && !CANDISABLEBLEND && !FULLY_OPAQUE_SURF && m_data.surface && m_data.surface->m_current.opaque.empty() &&
++        auroraIsTextureFullyTransparent(TEXTURE.get());
++
++    if (SKIP_TRANSPARENT_SINGLE_PIXEL) {
++        // Premultiplied (0,0,0,0) single-pixel placeholder surface (e.g. Chromium WaylandOverlayDelegation
++        // root_surface) contributes nothing without blur; skip the GL draw while still delivering presentFeedback.
++    } else if (BLUR && IS_FIRST_NON_POPUP) {
++        CBox blurPatternBox = {m_data.pos.x - m_data.pMonitor->m_position.x, m_data.pos.y - m_data.pMonitor->m_position.y, m_data.w, m_data.h};
++        blurPatternBox.scale(m_data.pMonitor->m_scale).round();
++
++        drawElement(ctx,
++                    makeShared<CTexPassElement>(CTexPassElement::SRenderData{
++                        .tex                   = TEXTURE,
++                        .box                   = windowBox,
++                        .a                     = ALPHA,
++                        .blurA                 = m_data.fadeAlpha,
++                        .overallA              = OVERALL_ALPHA,
++                        .round                 = roundInt,
++                        .roundingPower         = roundingPower,
++                        .blur                  = true,
++                        .blurPatternBox        = blurPatternBox,
++                        .blockBlurOptimization = m_data.blockBlurOptimization,
++                        .allowCustomUV         = true,
++                        .surface               = m_data.surface,
++                        .wrapX                 = m_data.wrapX,
++                        .wrapY                 = m_data.wrapY,
++                        .discardMode           = m_data.discardMode,
++                        .discardOpacity        = m_data.discardOpacity,
++                        .clipRegion            = clipRegion,
++                        .currentLS             = m_data.pLS,
++                        .blurOwner             = m_data.pWindow,
++                        .workspacePresentation = m_data.workspacePresentation,
++                    }),
++
++                    surfaceDamage());
++    } else if (BLUR && m_data.popup) {
++        drawElement(ctx,
++                    makeShared<CTexPassElement>(CTexPassElement::SRenderData{
++                        .tex                   = TEXTURE,
++                        .box                   = windowBox,
++                        .a                     = ALPHA,
++                        .blurA                 = m_data.fadeAlpha,
++                        .overallA              = OVERALL_ALPHA,
++                        .round                 = roundInt,
++                        .roundingPower         = roundingPower,
++                        .blur                  = true,
++                        .blockBlurOptimization = true,
++                        .allowCustomUV         = true,
++                        .surface               = m_data.surface,
++                        .wrapX                 = m_data.wrapX,
++                        .wrapY                 = m_data.wrapY,
++                        .discardMode           = m_data.discardMode,
++                        .discardOpacity        = m_data.discardOpacity,
++                        .clipRegion            = clipRegion,
++                        .currentLS             = m_data.pLS,
++                        .workspacePresentation = m_data.workspacePresentation,
++                    }),
++                    surfaceDamage());
++    } else {
++        const auto emitSurfaceTex = [&](int texRound, float texRoundPower, const CRegion& texDamage) {
+             drawElement(ctx,
+                         makeShared<CTexPassElement>(CTexPassElement::SRenderData{
+                             .tex                   = TEXTURE,
+                             .box                   = windowBox,
+-                            .a                     = ALPHA,
+-                            .blurA                 = m_data.fadeAlpha,
+-                            .overallA              = OVERALL_ALPHA,
+-                            .round                 = roundInt,
+-                            .roundingPower         = roundingPower,
+-                            .blur                  = true,
+-                            .blurPatternBox        = blurPatternBox,
+-                            .blockBlurOptimization = m_data.blockBlurOptimization,
++                            .a                     = ALPHA * OVERALL_ALPHA,
++                            .round                 = texRound,
++                            .roundingPower         = texRoundPower,
++                            .discardActive         = false,
+                             .allowCustomUV         = true,
+                             .surface               = m_data.surface,
+                             .wrapX                 = m_data.wrapX,
+@@ -364,149 +418,81 @@ void IElementRenderer::drawSurface(CRenderContext& ctx, WP<CSurfacePassElement>
+                             .discardOpacity        = m_data.discardOpacity,
+                             .clipRegion            = clipRegion,
+                             .currentLS             = m_data.pLS,
+-                            .blurOwner             = m_data.pWindow,
+                             .workspacePresentation = m_data.workspacePresentation,
+                         }),
++                        texDamage);
++        };
+ 
+-                        surfaceDamage());
+-        } else {
+-            const auto emitSurfaceTex = [&](int texRound, float texRoundPower, const CRegion& texDamage) {
+-                drawElement(ctx,
+-                            makeShared<CTexPassElement>(CTexPassElement::SRenderData{
+-                                .tex                   = TEXTURE,
+-                                .box                   = windowBox,
+-                                .a                     = ALPHA * OVERALL_ALPHA,
+-                                .round                 = texRound,
+-                                .roundingPower         = texRoundPower,
+-                                .discardActive         = false,
+-                                .allowCustomUV         = true,
+-                                .surface               = m_data.surface,
+-                                .wrapX                 = m_data.wrapX,
+-                                .wrapY                 = m_data.wrapY,
+-                                .discardMode           = m_data.discardMode,
+-                                .discardOpacity        = m_data.discardOpacity,
+-                                .clipRegion            = clipRegion,
+-                                .currentLS             = m_data.pLS,
+-                                .workspacePresentation = m_data.workspacePresentation,
+-                            }),
+-                            texDamage);
+-            };
+-
+-            const CRegion surfDmg                  = surfaceDamage();
+-            const bool    CAN_SPLIT_ROUNDED_OPAQUE = FULLY_OPAQUE_SURF && roundInt > 0 && !m_renderData.renderingTransformedSource && !m_renderData.renderModif.enabled &&
+-                std::abs(windowBox.rot) < 0.0001F && ctx.m_data.projectionType == RPT_MONITOR && !ctx.m_data.transformDamage && m_data.pMonitor &&
+-                m_data.pMonitor->m_transform == WL_OUTPUT_TRANSFORM_NORMAL;
+-
+-            bool handledRoundedSplit = false;
+-            if (CAN_SPLIT_ROUNDED_OPAQUE && !surfDmg.empty()) {
+-                const double x1 = std::floor(windowBox.x);
+-                const double y1 = std::floor(windowBox.y);
+-                const double x2 = std::ceil(windowBox.x + windowBox.w);
+-                const double y2 = std::ceil(windowBox.y + windowBox.h);
+-                const double r  = std::ceil(sc<double>(roundInt) + 2.0);
+-                if (x2 - x1 > r * 2.0 && y2 - y1 > r * 2.0) {
+-                    CRegion cornerRegion;
+-                    cornerRegion.add(CBox{x1, y1, r, r});
+-                    cornerRegion.add(CBox{x2 - r, y1, r, r});
+-                    cornerRegion.add(CBox{x1, y2 - r, r, r});
+-                    cornerRegion.add(CBox{x2 - r, y2 - r, r, r});
+-
+-                    CRegion interiorDmg = surfDmg.copy();
+-                    interiorDmg.subtract(cornerRegion);
+-                    CRegion cornerDmg = surfDmg.copy();
+-                    cornerDmg.intersect(cornerRegion);
+-
+-                    if (cornerDmg.empty() && !interiorDmg.empty()) {
++        const CRegion surfDmg                  = surfaceDamage();
++        const bool    CAN_SPLIT_ROUNDED_OPAQUE = !m_data.popup && FULLY_OPAQUE_SURF && roundInt > 0 && !m_renderData.renderingTransformedSource &&
++            !m_renderData.renderModif.enabled && std::abs(windowBox.rot) < 0.0001F && ctx.m_data.projectionType == RPT_MONITOR && !ctx.m_data.transformDamage && m_data.pMonitor &&
++            m_data.pMonitor->m_transform == WL_OUTPUT_TRANSFORM_NORMAL;
++
++        bool handledRoundedSplit = false;
++        if (CAN_SPLIT_ROUNDED_OPAQUE && !surfDmg.empty()) {
++            const double x1 = std::floor(windowBox.x);
++            const double y1 = std::floor(windowBox.y);
++            const double x2 = std::ceil(windowBox.x + windowBox.w);
++            const double y2 = std::ceil(windowBox.y + windowBox.h);
++            const double r  = std::ceil(sc<double>(roundInt) + 2.0);
++            if (x2 - x1 > r * 2.0 && y2 - y1 > r * 2.0) {
++                CRegion cornerRegion;
++                cornerRegion.add(CBox{x1, y1, r, r});
++                cornerRegion.add(CBox{x2 - r, y1, r, r});
++                cornerRegion.add(CBox{x1, y2 - r, r, r});
++                cornerRegion.add(CBox{x2 - r, y2 - r, r, r});
++
++                CRegion interiorDmg = surfDmg.copy();
++                interiorDmg.subtract(cornerRegion);
++                CRegion cornerDmg = surfDmg.copy();
++                cornerDmg.intersect(cornerRegion);
++
++                if (cornerDmg.empty() && !interiorDmg.empty()) {
++                    g_pHyprRenderer->blend(false);
++                    emitSurfaceTex(0, 2.0f, interiorDmg);
++                    handledRoundedSplit = true;
++                } else if (!interiorDmg.empty() && !cornerDmg.empty()) {
++                    CRegion effInterior = interiorDmg.copy();
++                    if (!m_renderData.clipBox.empty())
++                        effInterior.intersect(m_renderData.clipBox);
++                    if (!clipRegion.empty())
++                        effInterior.intersect(clipRegion);
++
++                    CRegion effCorner = cornerDmg.copy();
++                    if (!m_renderData.clipBox.empty())
++                        effCorner.intersect(m_renderData.clipBox);
++                    if (!clipRegion.empty())
++                        effCorner.intersect(clipRegion);
++
++                    const auto regionArea = [](const CRegion& reg) {
++                        int64_t area = 0;
++                        reg.forEachRect([&area](const auto& RECT) {
++                            const int64_t rw = sc<int64_t>(RECT.x2) - sc<int64_t>(RECT.x1);
++                            const int64_t rh = sc<int64_t>(RECT.y2) - sc<int64_t>(RECT.y1);
++                            if (rw > 0 && rh > 0)
++                                area += rw * rh;
++                        });
++                        return area;
++                    };
++
++                    const int64_t interiorArea = regionArea(effInterior);
++                    const int64_t cornerArea   = regionArea(effCorner);
++
++                    if (interiorArea >= 256 * 256 && interiorArea >= cornerArea * 4) {
++                        const CBox savedClipBox = m_renderData.clipBox;
+                         g_pHyprRenderer->blend(false);
+                         emitSurfaceTex(0, 2.0f, interiorDmg);
++                        m_renderData.clipBox = savedClipBox;
++                        g_pHyprRenderer->blend(true);
++                        emitSurfaceTex(roundInt, roundingPower, cornerDmg);
+                         handledRoundedSplit = true;
+-                    } else if (!interiorDmg.empty() && !cornerDmg.empty()) {
+-                        CRegion effInterior = interiorDmg.copy();
+-                        if (!m_renderData.clipBox.empty())
+-                            effInterior.intersect(m_renderData.clipBox);
+-                        if (!clipRegion.empty())
+-                            effInterior.intersect(clipRegion);
+-
+-                        CRegion effCorner = cornerDmg.copy();
+-                        if (!m_renderData.clipBox.empty())
+-                            effCorner.intersect(m_renderData.clipBox);
+-                        if (!clipRegion.empty())
+-                            effCorner.intersect(clipRegion);
+-
+-                        const auto regionArea = [](const CRegion& reg) {
+-                            int64_t area = 0;
+-                            reg.forEachRect([&area](const auto& RECT) {
+-                                const int64_t rw = sc<int64_t>(RECT.x2) - sc<int64_t>(RECT.x1);
+-                                const int64_t rh = sc<int64_t>(RECT.y2) - sc<int64_t>(RECT.y1);
+-                                if (rw > 0 && rh > 0)
+-                                    area += rw * rh;
+-                            });
+-                            return area;
+-                        };
+-
+-                        const int64_t interiorArea = regionArea(effInterior);
+-                        const int64_t cornerArea   = regionArea(effCorner);
+-
+-                        if (interiorArea >= 256 * 256 && interiorArea >= cornerArea * 4) {
+-                            const CBox savedClipBox = m_renderData.clipBox;
+-                            g_pHyprRenderer->blend(false);
+-                            emitSurfaceTex(0, 2.0f, interiorDmg);
+-                            m_renderData.clipBox = savedClipBox;
+-                            g_pHyprRenderer->blend(true);
+-                            emitSurfaceTex(roundInt, roundingPower, cornerDmg);
+-                            handledRoundedSplit = true;
+-                        }
+                     }
+                 }
+             }
+-
+-            if (!handledRoundedSplit)
+-                emitSurfaceTex(roundInt, roundingPower, surfDmg);
+         }
+-    } else {
+-        if (BLUR && m_data.popup)
+-            drawElement(ctx,
+-                        makeShared<CTexPassElement>(CTexPassElement::SRenderData{
+-                            .tex                   = TEXTURE,
+-                            .box                   = windowBox,
+-                            .a                     = ALPHA,
+-                            .blurA                 = m_data.fadeAlpha,
+-                            .overallA              = OVERALL_ALPHA,
+-                            .round                 = rounding,
+-                            .roundingPower         = roundingPower,
+-                            .blur                  = true,
+-                            .blockBlurOptimization = true,
+-                            .allowCustomUV         = true,
+-                            .surface               = m_data.surface,
+-                            .wrapX                 = m_data.wrapX,
+-                            .wrapY                 = m_data.wrapY,
+-                            .discardMode           = m_data.discardMode,
+-                            .discardOpacity        = m_data.discardOpacity,
+-                            .clipRegion            = clipRegion,
+-                            .currentLS             = m_data.pLS,
+-                            .workspacePresentation = m_data.workspacePresentation,
+-                        }),
+-                        surfaceDamage());
+-        else
+-            drawElement(ctx,
+-                        makeShared<CTexPassElement>(CTexPassElement::SRenderData{
+-                            .tex                   = TEXTURE,
+-                            .box                   = windowBox,
+-                            .a                     = ALPHA * OVERALL_ALPHA,
+-                            .round                 = rounding,
+-                            .roundingPower         = roundingPower,
+-                            .discardActive         = false,
+-                            .allowCustomUV         = true,
+-                            .surface               = m_data.surface,
+-                            .wrapX                 = m_data.wrapX,
+-                            .wrapY                 = m_data.wrapY,
+-                            .discardMode           = m_data.discardMode,
+-                            .discardOpacity        = m_data.discardOpacity,
+-                            .clipRegion            = clipRegion,
+-                            .currentLS             = m_data.pLS,
+-                            .workspacePresentation = m_data.workspacePresentation,
+-                        }),
+-                        surfaceDamage());
++
++        if (!handledRoundedSplit)
++            emitSurfaceTex(roundInt, roundingPower, surfDmg);
+     }
+ 
+     g_pHyprRenderer->blend(true);
+diff --git a/src/render/Renderer.cpp b/src/render/Renderer.cpp
+index 934933c..e43a641 100644
+--- a/src/render/Renderer.cpp
++++ b/src/render/Renderer.cpp
+@@ -796,14 +796,19 @@ namespace {
+     };
+ }
+ 
+-static const Monitor::CMonitor*  g_auroraSkipOverlayMonitor       = nullptr;
+-static const CWLSurfaceResource* g_auroraSkipOverlaySurface       = nullptr;
+-static CBox                      g_auroraSkipOverlayDstBox        = {};
+-static CBox                      g_auroraSkipOverlayRoundBox      = {};
+-static float                     g_auroraSkipOverlayRoundingPx    = 0.F;
+-static float                     g_auroraSkipOverlayRoundingPower = 2.F;
+-static bool                      g_auroraSkipOverlayIsUnderlay    = false;
+-static bool                      g_auroraOverlayFeedbackSent      = false;
++static const Monitor::CMonitor*      g_auroraSkipOverlayMonitor       = nullptr;
++static const CWLSurfaceResource*     g_auroraSkipOverlaySurface       = nullptr;
++static const Desktop::View::CWindow* g_auroraSkipOverlayWindow        = nullptr;
++static CBox                          g_auroraSkipOverlayDstBox        = {};
++static CBox                          g_auroraSkipOverlayRoundBox      = {};
++static float                         g_auroraSkipOverlayRoundingPx    = 0.F;
++static float                         g_auroraSkipOverlayRoundingPower = 2.F;
++static bool                          g_auroraSkipOverlayIsUnderlay    = false;
++static bool                          g_auroraOverlayFeedbackSent      = false;
++
++bool auroraIsActiveOverlayHoleWindow(const Monitor::CMonitor* monitor, const Desktop::View::CWindow* win) {
++    return monitor && win && g_auroraSkipOverlayMonitor == monitor && g_auroraSkipOverlayWindow == win && g_auroraSkipOverlayIsUnderlay;
++}
+ 
+ void IHyprRenderer::renderWindow(CRenderContext& ctx, PHLWINDOW pWindow, PHLMONITOR pMonitor, const SWindowRenderPresentation& presentation, const Time::steady_tp& time,
+                                  bool decorate, eRenderPassMode mode, bool ignorePosition, bool standalone) {
+@@ -961,6 +966,7 @@ void IHyprRenderer::renderWindow(CRenderContext& ctx, PHLWINDOW pWindow, PHLMONI
+                 if (ctx.m_mode == RENDER_MODE_NORMAL && !ctx.m_renderingSnapshot && !ctx.readOnlyEffects() && pMonitor &&
+                     g_auroraSkipOverlayMonitor == pMonitor.get() && g_auroraSkipOverlaySurface == s.get()) {
+                     if (g_auroraSkipOverlayIsUnderlay) {
++                        g_auroraSkipOverlayWindow = pWindow.get();
+                         auroraSetFrameHasUnderlayHole(true);
+                         addPassElement(ctx,
+                                        makeUnique<CAuroraUnderlayHolePassElement>(g_auroraSkipOverlayDstBox, g_auroraSkipOverlayRoundBox, g_auroraSkipOverlayRoundingPx,
+@@ -3420,13 +3426,17 @@ namespace {
+                     auroraRoundedCornersOverlap(CBox{winLocalPos, winSize}, sc<double>(rounding) + 2.0, localLogicalBox))
+                     continue;
+ 
+-                // Compute srcBox (buffer-pixel space) and dstBox (CRTC-pixel space)
++                // Compute srcBox (buffer-pixel space) and dstBox (CRTC-pixel space).
++                // Allow 0.01 px tolerance above bufSize to accommodate wl_fixed_t (1/256 ~= 0.0039)
++                // rounding on viewport-only commits before clamping to bufSize.
+                 CBox srcBox = s->m_current.viewport.hasSource ? s->m_current.viewport.source.copy().scale(s->m_current.scale) : CBox{{0, 0}, bufSize};
+-                if (srcBox.w <= 0.0 || srcBox.h <= 0.0 || srcBox.x < 0.0 || srcBox.y < 0.0 || srcBox.x + srcBox.w > bufSize.x + 0.001 ||
+-                    srcBox.y + srcBox.h > bufSize.y + 0.001)
++                if (srcBox.w <= 0.0 || srcBox.h <= 0.0 || srcBox.x < 0.0 || srcBox.y < 0.0 || srcBox.x >= bufSize.x || srcBox.y >= bufSize.y ||
++                    srcBox.x + srcBox.w > bufSize.x + 0.01 || srcBox.y + srcBox.h > bufSize.y + 0.01)
+                     continue;
+                 srcBox.w = std::min(srcBox.w, bufSize.x - srcBox.x);
+                 srcBox.h = std::min(srcBox.h, bufSize.y - srcBox.y);
++                if (srcBox.w <= 0.0 || srcBox.h <= 0.0)
++                    continue;
+ 
+                 const CBox dstScaled = localLogicalBox.copy().scale(pMonitor->m_scale);
+                 double     dx        = std::round(dstScaled.x);
+@@ -4103,8 +4113,31 @@ void IHyprRenderer::renderMonitor(PHLMONITOR pMonitor, bool commit) {
+                 pMonitor->m_ctmUpdated || pMonitor->m_noShaderCTM;
+ 
+             if (backendOverlayLive && !pendingNonOverlayState) {
++                const auto overlayRootSurface = [](const SP<CWLSurfaceResource>& surf) -> SP<CWLSurfaceResource> {
++                    if (!surf)
++                        return nullptr;
++                    if (surf->m_role && surf->m_role->role() == SURFACE_ROLE_SUBSURFACE) {
++                        if (const auto sub = sc<CSubsurfaceRole*>(surf->m_role.get())->m_subsurface.lock()) {
++                            if (const auto root = sub->t1Parent())
++                                return root;
++                        }
++                    }
++                    return surf;
++                };
++
++                const auto overlayRoot               = overlayRootSurface(overlayCandidate->surface);
++                bool       treeWaitingOnPresentation = overlayCandidate->surface->m_fifo && overlayCandidate->surface->m_current.waitingOnPresentation;
++                if (!treeWaitingOnPresentation && overlayRoot && overlayRoot != overlayCandidate->surface) {
++                    overlayRoot->breadthfirst(
++                        [&treeWaitingOnPresentation](SP<CWLSurfaceResource> s, const Vector2D&, void*) {
++                            if (!treeWaitingOnPresentation && s && s->m_fifo && s->m_current.waitingOnPresentation)
++                                treeWaitingOnPresentation = true;
++                        },
++                        nullptr);
++                }
++
+                 const bool sameFrame = pMonitor->m_vrrActive && curOutState.adaptiveSync && pMonitor->m_dpmsStatus && *PVFR != 0 && !pMonitor->m_pendingFrame &&
+-                    (curOutState.committed & CURSOR_BITS) == 0 && !overlayCandidate->surface->m_current.waitingOnPresentation &&
++                    (curOutState.committed & CURSOR_BITS) == 0 && !treeWaitingOnPresentation &&
+                     (!PROTO::presentation || !PROTO::presentation->hasPendingFeedbacks()) &&
+                     overlayCandidate->buffer == overlayState.lastBuffer.lock() && auroraBoxEqual(overlayCandidate->srcBox, overlayState.srcBox) &&
+                     auroraBoxEqual(overlayCandidate->dstBox, overlayState.dstBox) && overlayCandidate->colorEncoding == overlayState.colorEncoding &&
+@@ -4116,6 +4149,14 @@ void IHyprRenderer::renderMonitor(PHLMONITOR pMonitor, bool commit) {
+                     pMonitor->m_output->needsFrame = false;
+                     if (overlayCandidate->surface->m_fifo)
+                         overlayCandidate->surface->m_stateQueue.unlockFirst(LOCK_REASON_FIFO);
++                    if (overlayRoot && overlayRoot != overlayCandidate->surface) {
++                        overlayRoot->breadthfirst(
++                            [&](SP<CWLSurfaceResource> s, const Vector2D&, void*) {
++                                if (s && s != overlayCandidate->surface && s->m_fifo)
++                                    s->m_stateQueue.unlockFirst(LOCK_REASON_FIFO);
++                            },
++                            nullptr);
++                    }
+                     auroraScheduleMonitorFrameCallbacks(pMonitor);
+                     return;
+                 }
+@@ -4153,6 +4194,19 @@ void IHyprRenderer::renderMonitor(PHLMONITOR pMonitor, bool commit) {
+                     ok = !needsTest || pMonitor->m_output->test();
+                     if (ok) {
+                         overlayCandidate->surface->presentFeedback(NOW, pMonitor);
++                        // Clients using delegated subsurfaces (e.g. Chromium WaylandFrameManager) attach
++                        // wp_presentation_feedback to root_surface while updating only video_subsurface.
++                        // Flush any pending presentation feedbacks in the owning surface tree during Mode A
++                        // so presentation callbacks never stall when primary has zero damage.
++                        if (overlayRoot && overlayRoot != overlayCandidate->surface) {
++                            overlayRoot->breadthfirst(
++                                [&](SP<CWLSurfaceResource> s, const Vector2D&, void*) {
++                                    if (!s || s == overlayCandidate->surface || s->m_current.presentationFeedbacks.empty())
++                                        return;
++                                    s->presentFeedback(NOW, pMonitor);
++                                },
++                                nullptr);
++                        }
+                         PROTO::presentation->tagQueued(pMonitor, 0, false, pMonitor->m_vrrActive);
+                         ok = pMonitor->m_output->commit();
+                         if (!ok) {
+@@ -4264,6 +4318,7 @@ void IHyprRenderer::renderMonitor(PHLMONITOR pMonitor, bool commit) {
+     const CScopeGuard skipOverlayGuard([&] {
+         g_auroraSkipOverlayMonitor       = nullptr;
+         g_auroraSkipOverlaySurface       = nullptr;
++        g_auroraSkipOverlayWindow        = nullptr;
+         g_auroraSkipOverlayDstBox        = {};
+         g_auroraSkipOverlayRoundBox      = {};
+         g_auroraSkipOverlayRoundingPx    = 0.F;
+@@ -4274,6 +4329,7 @@ void IHyprRenderer::renderMonitor(PHLMONITOR pMonitor, bool commit) {
+     if (overlayCandidate.has_value()) {
+         g_auroraSkipOverlayMonitor       = pMonitor.get();
+         g_auroraSkipOverlaySurface       = overlayCandidate->surface.get();
++        g_auroraSkipOverlayWindow        = nullptr;
+         g_auroraSkipOverlayDstBox        = overlayCandidate->dstBox;
+         g_auroraSkipOverlayRoundBox      = overlayCandidate->roundBoxPx;
+         g_auroraSkipOverlayRoundingPx    = overlayCandidate->roundingPx;
+@@ -4396,6 +4452,19 @@ void IHyprRenderer::renderMonitor(PHLMONITOR pMonitor, bool commit) {
+     if (commit && overlayCandidate.has_value()) {
+         if (!g_auroraOverlayFeedbackSent)
+             overlayCandidate->surface->presentFeedback(NOW, pMonitor);
++        if (overlayCandidate->surface->m_role && overlayCandidate->surface->m_role->role() == SURFACE_ROLE_SUBSURFACE) {
++            if (const auto sub = sc<CSubsurfaceRole*>(overlayCandidate->surface->m_role.get())->m_subsurface.lock()) {
++                if (const auto overlayRoot = sub->t1Parent(); overlayRoot && overlayRoot != overlayCandidate->surface) {
++                    overlayRoot->breadthfirst(
++                        [&](SP<CWLSurfaceResource> s, const Vector2D&, void*) {
++                            if (!s || s == overlayCandidate->surface || s->m_current.presentationFeedbacks.empty())
++                                return;
++                            s->presentFeedback(NOW, pMonitor);
++                        },
++                        nullptr);
++                }
++            }
++        }
+         pMonitor->m_output->state->setOverlay(overlayCandidate->buffer, overlayCandidate->srcBox, overlayCandidate->dstBox, overlayCandidate->colorEncoding,
+                                               overlayCandidate->colorRange);
+     }
+diff --git a/src/render/gl/GLTexture.cpp b/src/render/gl/GLTexture.cpp
+index a9649b0..995ac6d 100644
+--- a/src/render/gl/GLTexture.cpp
++++ b/src/render/gl/GLTexture.cpp
+@@ -18,6 +18,11 @@ namespace {
+         return *set;
+     }
+ 
++    auto& fullyTransparentTextures() {
++        static auto* set = new std::unordered_set<const Render::ITexture*>();
++        return *set;
++    }
++
+     auto& textureYUVEncoding() {
+         static auto* map = new std::unordered_map<const Render::ITexture*, uint8_t>();
+         return *map;
+@@ -37,6 +42,19 @@ bool auroraIsTextureOpaqueBlack(const Render::ITexture* tex) {
+     return tex && opaqueBlackTextures().contains(tex);
+ }
+ 
++void auroraSetTextureFullyTransparent(const Render::ITexture* tex, bool isFullyTransparent) {
++    if (!tex)
++        return;
++    if (isFullyTransparent)
++        fullyTransparentTextures().insert(tex);
++    else
++        fullyTransparentTextures().erase(tex);
++}
++
++bool auroraIsTextureFullyTransparent(const Render::ITexture* tex) {
++    return tex && fullyTransparentTextures().contains(tex);
++}
++
+ void auroraSetTextureYUVEncoding(const Render::ITexture* tex, uint8_t encoding) {
+     if (!tex)
+         return;
+@@ -59,6 +77,7 @@ void auroraForgetTextureMeta(const Render::ITexture* tex) {
+     if (!tex)
+         return;
+     opaqueBlackTextures().erase(tex);
++    fullyTransparentTextures().erase(tex);
+     textureYUVEncoding().erase(tex);
+ }
+ 
+diff --git a/src/render/pass/Pass.cpp b/src/render/pass/Pass.cpp
+index 106c073..125f60f 100644
+--- a/src/render/pass/Pass.cpp
++++ b/src/render/pass/Pass.cpp
+@@ -15,11 +15,14 @@
+ #include "../../protocols/core/Compositor.hpp"
+ #include "../../state/MonitorState.hpp"
+ #include "RectPassElement.hpp"
++#include "SurfacePassElement.hpp"
+ #include "BackdropScopePassElement.hpp"
+ #include "macros.hpp"
+ 
+ using namespace Render;
+ 
++bool auroraIsTextureFullyTransparent(const Render::ITexture* tex);
++bool auroraIsActiveOverlayHoleWindow(const Monitor::CMonitor* monitor, const Desktop::View::CWindow* win);
+ void auroraSnapOutFBDamage(Render::CRenderContext& ctx, CRegion& damage, const CRegion& blurAvoidRegion);
+ void auroraPrepareMainFBForPass(Render::CRenderContext& ctx, const CRegion& passDamage, bool anyActiveLiveBlur, bool anyActivePrecomputeBlur, bool anyActivePreBlur,
+                                 bool anyActiveBackdropScope, bool anySafeCustom, bool anyUnsafeCustom, bool anyTransformedOrFB);
+@@ -341,6 +344,36 @@ CRegion CRenderPass::render(CRenderContext& ctx, const CRegion& damage_) {
+ 
+     for (auto& el : m_passElements) {
+         if (el.discard) {
++            if (!ctx.m_blockSurfaceFeedback && el.element->type() == EK_SURFACE) {
++                const auto* surfEl = sc<const CSurfacePassElement*>(el.element.get());
++                if (surfEl->m_data.pWindow && surfEl->m_data.mainSurface && surfEl->m_data.surface && surfEl->m_data.texture &&
++                    auroraIsTextureFullyTransparent(surfEl->m_data.texture.get())) {
++                    bool ownedTreeVisible = false;
++                    for (const auto& other : m_passElements) {
++                        if (other.discard || &other == &el)
++                            continue;
++                        if (other.element->type() == EK_SURFACE) {
++                            const auto* otherSurf = sc<const CSurfacePassElement*>(other.element.get());
++                            if (otherSurf->m_data.pWindow == surfEl->m_data.pWindow && !otherSurf->m_data.mainSurface && !otherSurf->m_data.popup) {
++                                ownedTreeVisible = true;
++                                break;
++                            }
++                        } else if (other.element->type() == EK_CUSTOM) {
++                            const char* rawName = other.element->passName();
++                            if (rawName && std::string_view{rawName} == "CAuroraUnderlayHolePassElement" &&
++                                auroraIsActiveOverlayHoleWindow(pMonitor.get(), surfEl->m_data.pWindow.get())) {
++                                ownedTreeVisible = true;
++                                break;
++                            }
++                        }
++                    }
++
++                    if (ownedTreeVisible) {
++                        surfEl->m_data.surface->presentFeedback(surfEl->m_data.when, surfEl->m_data.pMonitor->m_self.lock(), false);
++                        continue;
++                    }
++                }
++            }
+             el.element->discard(ctx);
+             continue;
+         }

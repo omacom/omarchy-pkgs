@@ -1,0 +1,2948 @@
+diff --git a/src/animation/AnimationManager.cpp b/src/animation/AnimationManager.cpp
+index 7967083..f92e66b 100644
+--- a/src/animation/AnimationManager.cpp
++++ b/src/animation/AnimationManager.cpp
+@@ -23,6 +23,8 @@
+ 
+ using namespace Animation;
+ 
++bool auroraIsWorkspaceSwipeActiveOnMonitor(PHLMONITOR pMonitor);
++
+ UP<CHyprAnimationManager>& Animation::mgr() {
+     static UP<CHyprAnimationManager> p = makeUnique<CHyprAnimationManager>();
+     return p;
+@@ -113,8 +115,10 @@ static void damageWindowForPolicies(PHLWINDOW pWindow, bool entire, const std::v
+ }
+ 
+ static void preDamageWorkspace(PHLWORKSPACE pWorkspace, PHLMONITOR pMonitor) {
+-    // don't damage the whole monitor on workspace change, unless it's a special workspace, because dim/blur etc
+-    if (pWorkspace->type() == Workspace::eWorkspaceType::SPECIAL)
++    // Damage the whole monitor on special workspaces (upstream) or when an active
++    // trackpad workspace swipe (including its post-release settle) slides the
++    // wallpaper & bottom layers with workspace renderOffset.
++    if (pWorkspace->type() == Workspace::eWorkspaceType::SPECIAL || auroraIsWorkspaceSwipeActiveOnMonitor(pMonitor))
+         g_pHyprRenderer->damageMonitor(pMonitor);
+ 
+     // TODO: just make this into a damn callback already vax...
+@@ -332,6 +336,9 @@ void CHyprAnimationManager::tick() {
+             damageWindowForPolicies(owner.window, owner.entire, owner.decorations);
+         else if (owner.workspace) {
+             if (owner.entire) {
++                if (owner.monitor && auroraIsWorkspaceSwipeActiveOnMonitor(owner.monitor))
++                    g_pHyprRenderer->damageMonitor(owner.monitor);
++
+                 for (auto const& w : Desktop::windowState()->windows()) {
+                     if (!validMapped(w) || w->m_workspace != owner.workspace || (w->m_state & Desktop::View::WINDOW_STATE_PINNED))
+                         continue;
+diff --git a/src/config/shared/monitor/MonitorRuleManager.cpp b/src/config/shared/monitor/MonitorRuleManager.cpp
+index ede28d2..f9bf938 100644
+--- a/src/config/shared/monitor/MonitorRuleManager.cpp
++++ b/src/config/shared/monitor/MonitorRuleManager.cpp
+@@ -1,5 +1,6 @@
+ #include "MonitorRuleManager.hpp"
+ 
++#include "../../ConfigValue.hpp"
+ #include "../../../debug/log/Logger.hpp"
+ #include "../../../protocols/OutputManagement.hpp"
+ #include "../../../output/Monitor.hpp"
+@@ -17,6 +18,9 @@
+ 
+ using namespace Config;
+ 
++int  auroraMonitorSupersampleConfig(const Monitor::CMonitor* monitor);
++bool auroraMonitorSupersampleActive(const Monitor::CMonitor* monitor);
++
+ namespace {
+     bool auroraRuleWantsHighDepth(const CMonitorRule& rule) {
+         return rule.m_enable10bit && (rule.m_cmType == NCMType::CM_HDR || rule.m_cmType == NCMType::CM_HDR_EDID || rule.m_cmType == NCMType::CM_WIDE);
+@@ -178,6 +182,11 @@ void CMonitorRuleManager::ensureMonitorStatus() {
+         if (preferAlphaPrimary && cmp != COMPARISON_NO_MATCH && auroraRuleWantsHighDepth(rule) != auroraRuleWantsHighDepth(m->m_activeMonitorRule))
+             cmp = COMPARISON_NO_MATCH;
+ 
++        static auto PSUPERSAMPLE = CConfigValue<Config::INTEGER>("render:supersample_2x");
++        if (m->m_enabled && (auroraMonitorSupersampleConfig(m.get()) != sc<int>(*PSUPERSAMPLE) ||
++                             (mustApplySoft && (*PSUPERSAMPLE != 0 || auroraMonitorSupersampleActive(m.get())))))
++            cmp = COMPARISON_NO_MATCH;
++
+         if (!mustApplySoft && cmp == COMPARISON_FULL_MATCH)
+             continue;
+ 
+diff --git a/src/config/values/ConfigValues.cpp b/src/config/values/ConfigValues.cpp
+index 0d40015..f322215 100644
+--- a/src/config/values/ConfigValues.cpp
++++ b/src/config/values/ConfigValues.cpp
+@@ -690,6 +690,10 @@ std::vector<SP<IValue>> Values::getConfigValues() {
+         MS<Int>("render:non_shader_cm_interop", "non_shader_cm interaction with ctm proto (hyprsunset and similar).", 2,
+                 {.min = 0, .max = 2, .map = OptionMap{{"disable", 0}, {"enable", 1}, {"auto", 2}}}),
+         MS<Int>("render:fp16_sdr_tf", "Internal workbuffer transfer function for fp16 in SDR mode", 0, {.min = 0, .max = 1, .map = OptionMap{{"monitor", 0}, {"linear", 1}}}),
++        MS<Int>("render:supersample_2x", "Render fractional-scaled DRM monitors at 2x Retina and downscale via hardware KMS plane scaler (auto) or 2-pass DCP-like GPU shader.", 0,
++                {.min = 0, .max = 2, .map = OptionMap{{"disable", 0}, {"auto", 1}, {"gpu", 2}}, .refresh = Supplementary::REFRESH_MONITOR_STATES}),
++        MS<Int>("render:supersample_filter", "Filter kernel for GPU supersample downscale fallback (0=catmull, 1=lanczos2, 2=mitchell).", 0,
++                {.min = 0, .max = 2, .map = OptionMap{{"catmull", 0}, {"lanczos2", 1}, {"mitchell", 2}}}),
+         MS<Int>("render:not_shown_fifo_lock",
+                 "Control fifo locking for not shown surfaces. always - use fifo lock for any surface, ignore_unfocused - ignore render_unfocused windows, never - skip locking "
+                 "invisible surfaces",
+diff --git a/src/ipc/s1/Commands.cpp b/src/ipc/s1/Commands.cpp
+index c07bcd4..2495ce9 100644
+--- a/src/ipc/s1/Commands.cpp
++++ b/src/ipc/s1/Commands.cpp
+@@ -82,6 +82,10 @@ using namespace Render::GL;
+ using namespace IPC::Socket1;
+ using eHyprCtlOutputFormat = eOutputFormat;
+ 
++bool     auroraMonitorSupersampleActive(const Monitor::CMonitor* monitor);
++bool     auroraMonitorSupersampleHw(const Monitor::CMonitor* monitor);
++Vector2D auroraMonitorPhysicalSize(const Monitor::CMonitor* monitor);
++
+ class CCommandFormatter {
+   public:
+     static std::string getWindowData(PHLWINDOW window, eOutputFormat format);
+@@ -335,7 +339,7 @@ std::string CCommandFormatter::getMonitorData(PHLMONITOR m, eHyprCtlOutputFormat
+             "{:x}\n\tdirectScanoutBlockedBy: {}\n\tdisabled: "
+             "{}\n\tcurrentFormat: {}\n\tmirrorOf: "
+             "{}\n\tavailableModes: {}\n\tcolorManagementPreset: {}\n\tsdrBrightness: {}\n\tsdrSaturation: {}\n\tsdrMinLuminance: {}\n\tsdrMaxLuminance: "
+-            "{}\n\thardwareCursorsInUse: {}\n\thardwareDetails:\n\t\tbackend: {}\n\t\thdr: {}\n\t\tchroma: {}\n\t\tbt2020: {}\n\t\tvrrCapable: {}\n\n",
++            "{}\n\thardwareCursorsInUse: {}\n\tsupersample: {}\n\thardwareDetails:\n\t\tbackend: {}\n\t\thdr: {}\n\t\tchroma: {}\n\t\tbt2020: {}\n\t\tvrrCapable: {}\n\n",
+             m->m_name,
+             m->m_id,
+             sc<int>(m->m_pixelSize.x),
+@@ -370,6 +374,10 @@ std::string CCommandFormatter::getMonitorData(PHLMONITOR m, eHyprCtlOutputFormat
+             m->m_mirrorOf ? std::format("{}", m->m_mirrorOf->m_id) : "none",
+             availableModesForOutput(m, format), (NCMType::toString(m->m_cmType)), (m->m_sdrBrightness), (m->m_sdrSaturation), (m->m_sdrMinLuminance), (m->m_sdrMaxLuminance),
+             (!m->shouldUseSoftwareCursors()),
++            auroraMonitorSupersampleActive(m.get())
++                ? std::format("{} ({}x{} -> {}x{})", auroraMonitorSupersampleHw(m.get()) ? "hw-kms" : "gpu-2pass", sc<int>(m->m_pixelSize.x), sc<int>(m->m_pixelSize.y),
++                              sc<int>(auroraMonitorPhysicalSize(m.get()).x), sc<int>(auroraMonitorPhysicalSize(m.get()).y))
++                : "none",
+             StringUtils::backendStr(m->m_output->getBackend()->type()),
+             yn(m->m_output->parsedEDID.hdrMetadata.has_value()),
+             yn(m->m_output->parsedEDID.chromaticityCoords.has_value()),
+diff --git a/src/layout/algorithm/tiled/scrolling/ScrollTapeController.cpp b/src/layout/algorithm/tiled/scrolling/ScrollTapeController.cpp
+index 36ca95c..0a2be27 100644
+--- a/src/layout/algorithm/tiled/scrolling/ScrollTapeController.cpp
++++ b/src/layout/algorithm/tiled/scrolling/ScrollTapeController.cpp
+@@ -54,6 +54,14 @@ double CScrollTapeController::getOffset() const {
+     return m_offset;
+ }
+ 
++void CScrollTapeController::setGestureActive(bool active) {
++    m_gestureActive = active;
++}
++
++bool CScrollTapeController::isGestureActive() const {
++    return m_gestureActive;
++}
++
+ struct SScrollInhibitor& CScrollTapeController::getScrollInhibitor() {
+     return m_scrollInhibitor;
+ }
+@@ -224,8 +232,8 @@ double CScrollTapeController::calculateCameraOffset(const CBox& usableArea, bool
+     const double maxExtent     = calculateMaxExtent(usableArea, fullscreenOnOne);
+     const double usablePrimary = getPrimary(usableArea.size());
+ 
+-    // don't adjust the offset if we are dragging
+-    if (isBeingDragged())
++    // don't adjust the offset if we are dragging or tracking a live gesture
++    if (isBeingDragged() || m_gestureActive)
+         return m_offset;
+ 
+     // if the content fits in viewport, center it
+diff --git a/src/layout/algorithm/tiled/scrolling/ScrollTapeController.hpp b/src/layout/algorithm/tiled/scrolling/ScrollTapeController.hpp
+index 6b4b35f..2ac0604 100644
+--- a/src/layout/algorithm/tiled/scrolling/ScrollTapeController.hpp
++++ b/src/layout/algorithm/tiled/scrolling/ScrollTapeController.hpp
+@@ -55,6 +55,8 @@ namespace Layout::Tiled {
+         void                     setOffset(double offset);
+         void                     adjustOffset(double delta);
+         double                   getOffset() const;
++        void                     setGestureActive(bool active);
++        bool                     isGestureActive() const;
+         struct SScrollInhibitor& getScrollInhibitor();
+ 
+         double                   calculateMaxExtent(const CBox& usableArea, bool fullscreenOnOne = false) const;
+@@ -75,10 +77,11 @@ namespace Layout::Tiled {
+         size_t                   getStripAtCenter(const CBox& usableArea, bool fullscreenOnOne = false) const;
+ 
+       private:
+-        eScrollDirection        m_direction = SCROLL_DIR_RIGHT;
++        eScrollDirection        m_direction     = SCROLL_DIR_RIGHT;
+         std::vector<SStripData> m_strips;
+         double                  m_offset = 0.0;
+         struct SScrollInhibitor m_scrollInhibitor; // for inhibiting scrolling (prevents the viewport from moving)
++        bool                    m_gestureActive = false;
+ 
+         double                  getPrimary(const Vector2D& v) const;
+         double                  getSecondary(const Vector2D& v) const;
+diff --git a/src/layout/algorithm/tiled/scrolling/ScrollingAlgorithm.cpp b/src/layout/algorithm/tiled/scrolling/ScrollingAlgorithm.cpp
+index 16fb15e..e6c96e7 100644
+--- a/src/layout/algorithm/tiled/scrolling/ScrollingAlgorithm.cpp
++++ b/src/layout/algorithm/tiled/scrolling/ScrollingAlgorithm.cpp
+@@ -435,6 +435,10 @@ SP<SColumnData> SScrollingData::atCenter() {
+ }
+ 
+ void SScrollingData::recalculate(bool forceInstant) {
++    recalculate(forceInstant, false);
++}
++
++void SScrollingData::recalculate(bool forceInstant, bool skipClientConfigure) {
+     if (!algorithm->m_parent || !algorithm->m_parent->space() || !algorithm->m_parent->space()->workspace() || !algorithm->m_parent->space()->workspace()->m_monitor)
+         return;
+ 
+@@ -554,7 +558,8 @@ void SScrollingData::recalculate(bool forceInstant) {
+                 if (targetIsCoveringFullscreen)
+                     Fullscreen::controller()->m_windowPosSettingQueued = true;
+                 // must set pos of the highest level target (i.e. if target a part of a group, must set that group's pos which will set the pos of all member targets)
+-                TDATA->target->setPositionGlobal(targetBoxWithGaps(TDATA->layoutBox, i, j, COL_HAS_FS_TARGET && TARGET_FS_MODE == Fullscreen::FSMODE_FULLSCREEN));
++                const uint8_t targetFlags = skipClientConfigure ? TARGET_UPDATE_NO_CLIENT_CONFIGURE : TARGET_UPDATE_NONE;
++                TDATA->target->setPositionGlobal(targetBoxWithGaps(TDATA->layoutBox, i, j, COL_HAS_FS_TARGET && TARGET_FS_MODE == Fullscreen::FSMODE_FULLSCREEN), targetFlags);
+                 Fullscreen::controller()->m_windowPosSettingQueued = false;
+             }
+ 
+@@ -1725,6 +1730,47 @@ void CScrollingAlgorithm::moveTapeNormalized(double delta) {
+     moveTape(delta * primary);
+ }
+ 
++void CScrollingAlgorithm::setTapeOffset(double offsetPx, bool forceInstant, bool skipClientConfigure) {
++    m_scrollingData->controller->setOffset(offsetPx);
++    m_scrollingData->recalculate(forceInstant, skipClientConfigure);
++}
++
++void CScrollingAlgorithm::setGestureActive(bool active) {
++    m_scrollingData->controller->setGestureActive(active);
++}
++
++std::pair<double, double> CScrollingAlgorithm::tapeSnapBoundsNormalized() {
++    static const auto PFSONONE   = CConfigValue<Config::INTEGER>("scrolling:fullscreen_on_one_column");
++    static const auto PFITMETHOD = CConfigValue<Config::INTEGER>("scrolling:focus_fit_method");
++
++    const auto        USABLE        = usableArea();
++    auto&             controller    = *m_scrollingData->controller;
++    const double      usablePrimary = controller.isPrimaryHorizontal() ? USABLE.w : USABLE.h;
++
++    if (controller.stripCount() == 0 || usablePrimary <= 0.0)
++        return {0.0, 0.0};
++
++    const double maxExtent = controller.calculateMaxExtent(USABLE, *PFSONONE);
++
++    if (*PFITMETHOD == 1) {
++        if (maxExtent <= usablePrimary) {
++            const double centered = (maxExtent - usablePrimary) / 2.0 / usablePrimary;
++            return {centered, centered};
++        }
++        return {0.0, (maxExtent - usablePrimary) / usablePrimary};
++    }
++
++    auto centerOffsetFor = [&](size_t index) {
++        const double start = controller.calculateStripStart(index, USABLE, *PFSONONE);
++        const double size  = controller.calculateStripSize(index, USABLE, *PFSONONE);
++        return (start - (usablePrimary - size) / 2.0) / usablePrimary;
++    };
++
++    const double firstCenter = centerOffsetFor(0);
++    const double lastCenter  = centerOffsetFor(controller.stripCount() - 1);
++    return {std::min(firstCenter, lastCenter), std::max(firstCenter, lastCenter)};
++}
++
+ void CScrollingAlgorithm::snapToGrid() {
+     snapToProjectedOffset(normalizedTapeOffset());
+ }
+diff --git a/src/layout/algorithm/tiled/scrolling/ScrollingAlgorithm.hpp b/src/layout/algorithm/tiled/scrolling/ScrollingAlgorithm.hpp
+index 98a43be..1fe4066 100644
+--- a/src/layout/algorithm/tiled/scrolling/ScrollingAlgorithm.hpp
++++ b/src/layout/algorithm/tiled/scrolling/ScrollingAlgorithm.hpp
+@@ -83,6 +83,7 @@ namespace Layout::Tiled {
+         void                         centerOrFitCol(SP<SColumnData> c);
+ 
+         void                         recalculate(bool forceInstant = false);
++        void                         recalculate(bool forceInstant, bool skipClientConfigure);
+ 
+         CScrollingAlgorithm*         algorithm = nullptr;
+         WP<SScrollingData>           self;
+@@ -113,6 +114,12 @@ namespace Layout::Tiled {
+ 
+         void                                       moveTape(float delta);
+         void                                       moveTapeNormalized(double delta);
++        void                                       setTapeOffset(double offsetPx, bool forceInstant = false, bool skipClientConfigure = false);
++        void                                       setGestureActive(bool active);
++        std::pair<double, double>                  tapeSnapBoundsNormalized();
++        WP<SScrollingData>                         scrollingDataWeak() const {
++            return m_scrollingData;
++        }
+         void                                       snapToGrid();
+         SP<SColumnData>                            snapToProjectedOffset(double projectedNormalizedOffset);
+         void                                       focusColumn(SP<SColumnData> column);
+diff --git a/src/layout/target/WindowTarget.cpp b/src/layout/target/WindowTarget.cpp
+index f987135..f45b6d4 100644
+--- a/src/layout/target/WindowTarget.cpp
++++ b/src/layout/target/WindowTarget.cpp
+@@ -248,7 +248,14 @@ void CWindowTarget::updatePos(uint8_t flags) {
+     }
+ 
+     CBox wb = {calcPos, calcSize};
+-    wb.round(); // avoid rounding mess
++    if (CONFIGURECLIENT)
++        wb.round(); // avoid rounding mess
++    else {
++        // Preserve sub-pixel position precision during live high-refresh trackpad drags
++        // so slow gestures glide smoothly instead of stepping by whole logical pixels.
++        wb.w = std::round(wb.w);
++        wb.h = std::round(wb.h);
++    }
+ 
+     m_window->setBox(wb);
+ 
+diff --git a/src/managers/input/UnifiedWorkspaceSwipeGesture.cpp b/src/managers/input/UnifiedWorkspaceSwipeGesture.cpp
+index b1960c8..6ac33cc 100644
+--- a/src/managers/input/UnifiedWorkspaceSwipeGesture.cpp
++++ b/src/managers/input/UnifiedWorkspaceSwipeGesture.cpp
+@@ -1,6 +1,7 @@
+ #include "UnifiedWorkspaceSwipeGesture.hpp"
+ 
+ #include "../../Compositor.hpp"
++#include "../../event/EventBus.hpp"
+ #include "../../state/WorkspaceState.hpp"
+ #include "../../state/workspace/Resolver.hpp"
+ #include "../../desktop/state/FocusState.hpp"
+@@ -10,10 +11,153 @@
+ #include "../../layout/algorithm/Algorithm.hpp"
+ #include "../../managers/fullscreen/FullscreenController.hpp"
+ 
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <functional>
++#include <optional>
++
++namespace {
++    constexpr double WORKSPACE_SWIPE_VELOCITY_SMOOTH = 0.35;
++    // Apple UIScrollView logarithmic rubberband: f(x, d) = (x * d * c) / (d + c * x)
++    constexpr double WORKSPACE_SWIPE_RUBBERBAND_COEF = 0.55;
++    constexpr double WORKSPACE_SWIPE_RUBBERBAND_DIM  = 0.30;
++    // Velocity-adaptive per-vblank exponential tracking filter (smooths 90Hz trackpad
++    // steps on high-refresh displays: glassy ease on slow drags, locked 1:1 on fast flicks).
++    constexpr double WORKSPACE_SWIPE_SLOW_TAU_SEC    = 0.036;
++    constexpr double WORKSPACE_SWIPE_FAST_TAU_SEC    = 0.010;
++    constexpr double WORKSPACE_SWIPE_SPEED_LO        = 0.8;
++    constexpr double WORKSPACE_SWIPE_SPEED_HI        = 12.0;
++    constexpr double WORKSPACE_SWIPE_SETTLE_DELTA    = 0.15;
++
++    double wsSmoothstep(double edge0, double edge1, double x) {
++        const double t = std::clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0);
++        return t * t * (3.0 - 2.0 * t);
++    }
++
++    struct SAuroraSwipeSettleMonitor {
++        PHLMONITORREF   monitor;
++        PHLWORKSPACEREF origin;
++        PHLWORKSPACEREF neighbor;
++        PHLWORKSPACEREF virtualNeighborWorkspace;
++        int             virtualNeighborDir = 0;
++    };
++
++    struct SAuroraWorkspaceSwipePhysics {
++        double                                 displayedDelta     = 0.0;
++        std::chrono::steady_clock::time_point  lastUpdateTime{};
++        std::chrono::steady_clock::time_point  lastRenderTime{};
++        bool                                   hasLastUpdate      = false;
++        bool                                   hasLastRenderTime  = false;
++        double                                 velocity           = 0.0;
++        bool                                   isRubberbanding    = false;
++        bool                                   hasVirtualNeighbor = false;
++        int                                    virtualNeighborDir = 0; // -1 = left empty, +1 = right empty
++        PHLMONITORREF                          activeMonitor;
++        PHLWORKSPACEREF                        activeWorkspace;
++        std::vector<SAuroraSwipeSettleMonitor> settleMonitors;
++        CHyprSignalListener                    renderPreListener;
++        std::function<void(double)>            applyVisualDelta;
++    } s_wsSwipePhys;
++
++    void auroraEraseSettleMonitor(const PHLMONITOR& mon) {
++        if (!mon)
++            return;
++        std::erase_if(s_wsSwipePhys.settleMonitors, [&mon](const SAuroraSwipeSettleMonitor& entry) {
++            const auto em = entry.monitor.lock();
++            return !em || em == mon;
++        });
++    }
++
++    void auroraPruneSettleMonitors() {
++        std::erase_if(s_wsSwipePhys.settleMonitors, [](const SAuroraSwipeSettleMonitor& entry) {
++            if (entry.monitor.expired())
++                return true;
++            const auto origin   = entry.origin.lock();
++            const auto neighbor = entry.neighbor.lock();
++            return !((origin && origin->m_renderOffset->isBeingAnimated()) || (neighbor && neighbor->m_renderOffset->isBeingAnimated()));
++        });
++    }
++}
++
++bool auroraIsWorkspaceSwipeGestureActive() {
++    return g_pUnifiedWorkspaceSwipe && g_pUnifiedWorkspaceSwipe->isGestureInProgress();
++}
++
++bool auroraIsWorkspaceSwipeActiveOnMonitor(PHLMONITOR pMonitor) {
++    if (!pMonitor)
++        return false;
++    if (auroraIsWorkspaceSwipeGestureActive() && s_wsSwipePhys.activeMonitor.lock() == pMonitor)
++        return true;
++    if (s_wsSwipePhys.settleMonitors.empty())
++        return false;
++    auroraPruneSettleMonitors();
++    return std::ranges::any_of(s_wsSwipePhys.settleMonitors, [&pMonitor](const SAuroraSwipeSettleMonitor& entry) { return entry.monitor.lock() == pMonitor; });
++}
++
++std::optional<Vector2D> auroraWorkspaceSwipeVirtualNeighborOffset(PHLWORKSPACE ws, PHLMONITOR pMonitor) {
++    if (!ws || !pMonitor)
++        return std::nullopt;
++    if LIKELY (!s_wsSwipePhys.hasVirtualNeighbor && s_wsSwipePhys.settleMonitors.empty())
++        return std::nullopt;
++
++    int        dir      = 0;
++    const auto activeWs = s_wsSwipePhys.activeWorkspace.lock();
++    if (activeWs && activeWs == ws) {
++        if (!s_wsSwipePhys.hasVirtualNeighbor || s_wsSwipePhys.isRubberbanding)
++            return std::nullopt;
++        dir = s_wsSwipePhys.virtualNeighborDir;
++    } else if (!s_wsSwipePhys.settleMonitors.empty()) {
++        auroraPruneSettleMonitors();
++        for (auto& entry : s_wsSwipePhys.settleMonitors) {
++            if (entry.monitor.lock() != pMonitor)
++                continue;
++            const auto virtWs = entry.virtualNeighborWorkspace.lock();
++            if (!virtWs || !virtWs->m_renderOffset->isBeingAnimated()) {
++                entry.virtualNeighborWorkspace.reset();
++                entry.virtualNeighborDir = 0;
++                continue;
++            }
++            if (virtWs == ws && entry.virtualNeighborDir != 0) {
++                dir = entry.virtualNeighborDir;
++                break;
++            }
++        }
++    } else {
++        return std::nullopt;
++    }
++
++    if (dir == 0)
++        return std::nullopt;
++
++    static auto    PWORKSPACEGAP = CConfigValue<Config::INTEGER>("general:gaps_workspaces");
++    const auto     ANIMSTYLE     = ws->m_renderOffset->getStyle();
++    const bool     VERTANIMS     = ANIMSTYLE == "slidevert" || ANIMSTYLE.starts_with("slidefadevert");
++    const Vector2D baseOff       = ws->m_renderOffset->value();
++
++    if (VERTANIMS) {
++        const double step = pMonitor->m_size.y + *PWORKSPACEGAP;
++        return Vector2D{baseOff.x, baseOff.y + (dir > 0 ? step : -step)};
++    } else {
++        const double step = pMonitor->m_size.x + *PWORKSPACEGAP;
++        return Vector2D{baseOff.x + (dir > 0 ? step : -step), baseOff.y};
++    }
++}
++
+ static bool sameWorkspaceIdentity(const State::Workspace::STarget& target, const PHLWORKSPACE& workspace) {
+     return workspace && target.id && *target.id == workspace->id() && target.type == workspace->type() && target.address == workspace->addressableName();
+ }
+ 
++static bool hasDirectionalNeighbor(const State::Workspace::STarget& target, const PHLWORKSPACE& origin, bool right) {
++    if (!target.valid() || !origin || sameWorkspaceIdentity(target, origin))
++        return false;
++    const auto BEGIN_ID  = origin->numberedID();
++    const auto TARGET_ID = target.id ? std::get_if<Workspace::SWorkspaceNumberedID>(&*target.id) : nullptr;
++    if (BEGIN_ID && TARGET_ID)
++        return right ? (TARGET_ID->value > *BEGIN_ID) : (TARGET_ID->value < *BEGIN_ID);
++    return true;
++}
++
+ bool CUnifiedWorkspaceSwipeGesture::isGestureInProgress() {
+     return !!m_workspaceBegin;
+ }
+@@ -146,6 +290,17 @@ void CUnifiedWorkspaceSwipeGesture::restoreLayers() {
+ 
+ void CUnifiedWorkspaceSwipeGesture::reset() {
+     resetListeners();
++    s_wsSwipePhys.renderPreListener.reset();
++    s_wsSwipePhys.applyVisualDelta     = {};
++    s_wsSwipePhys.activeMonitor.reset();
++    s_wsSwipePhys.activeWorkspace.reset();
++    s_wsSwipePhys.displayedDelta       = 0.0;
++    s_wsSwipePhys.hasLastUpdate        = false;
++    s_wsSwipePhys.hasLastRenderTime    = false;
++    s_wsSwipePhys.velocity             = 0.0;
++    s_wsSwipePhys.isRubberbanding      = false;
++    s_wsSwipePhys.hasVirtualNeighbor   = false;
++    s_wsSwipePhys.virtualNeighborDir   = 0;
+     m_workspaceBegin.reset();
+     m_monitor.reset();
+     m_delta            = 0;
+@@ -157,6 +312,8 @@ void CUnifiedWorkspaceSwipeGesture::reset() {
+ 
+ void CUnifiedWorkspaceSwipeGesture::cancel() {
+     resetListeners();
++    s_wsSwipePhys.renderPreListener.reset();
++    auroraEraseSettleMonitor(m_monitor.lock());
+     for (const auto& participant : m_participants) {
+         restore(participant);
+         if (const auto WORKSPACE = participant.workspace.lock())
+@@ -191,6 +348,183 @@ bool CUnifiedWorkspaceSwipeGesture::begin(PHLMONITOR monitor) {
+     m_initialDirection = 0;
+     m_sessionID        = ++m_sessionSerial;
+ 
++    s_wsSwipePhys.displayedDelta     = 0.0;
++    s_wsSwipePhys.hasLastUpdate      = false;
++    s_wsSwipePhys.hasLastRenderTime  = false;
++    s_wsSwipePhys.velocity           = 0.0;
++    s_wsSwipePhys.isRubberbanding    = false;
++    s_wsSwipePhys.hasVirtualNeighbor = false;
++    s_wsSwipePhys.virtualNeighborDir = 0;
++    s_wsSwipePhys.activeMonitor      = MONITOR;
++    s_wsSwipePhys.activeWorkspace    = PWORKSPACE;
++    auroraEraseSettleMonitor(MONITOR);
++
++    s_wsSwipePhys.applyVisualDelta = [this](double effDelta) {
++        if (!isGestureInProgress() || !m_monitor)
++            return;
++        if (!validOrigin()) {
++            cancel();
++            return;
++        }
++
++        static auto PSWIPEDIST    = CConfigValue<Config::INTEGER>("gestures:workspace_swipe_distance");
++        static auto PSWIPENEW     = CConfigValue<Config::INTEGER>("gestures:workspace_swipe_create_new");
++        static auto PSWIPEUSER    = CConfigValue<Config::INTEGER>("gestures:workspace_swipe_use_r");
++        static auto PWORKSPACEGAP = CConfigValue<Config::INTEGER>("general:gaps_workspaces");
++
++        const auto  PMON          = m_monitor.lock();
++        const auto  SWIPEDISTANCE = std::clamp(*PSWIPEDIST, sc<int64_t>(1LL), sc<int64_t>(UINT32_MAX));
++        const auto  XDISTANCE     = PMON->m_size.x + *PWORKSPACEGAP;
++        const auto  YDISTANCE     = PMON->m_size.y + *PWORKSPACEGAP;
++        const auto  ANIMSTYLE     = m_workspaceBegin->m_renderOffset->getStyle();
++        const bool  VERTANIMS     = ANIMSTYLE == "slidevert" || ANIMSTYLE.starts_with("slidefadevert");
++
++        auto        workspaceLeft  = State::Workspace::resolver()->getWorkspaceTargetFromString((*PSWIPEUSER ? "r-1" : "m-1"), PMON);
++        auto        workspaceRight = State::Workspace::resolver()->getWorkspaceTargetFromString((*PSWIPEUSER ? "r+1" : "m+1"), PMON);
++
++        acquire(m_workspaceBegin);
++
++        const bool HAS_LEFT_NEIGHBOR  = hasDirectionalNeighbor(workspaceLeft, m_workspaceBegin, false);
++        const bool HAS_RIGHT_NEIGHBOR = hasDirectionalNeighbor(workspaceRight, m_workspaceBegin, true);
++        const bool CAN_CREATE_RIGHT   = (*PSWIPENEW != 0) && (m_workspaceBegin->getWindowCount() > 0);
++
++        const bool AT_LEFT_EDGE  = (effDelta < 0.0) && !HAS_LEFT_NEIGHBOR;
++        const bool AT_RIGHT_EDGE = (effDelta > 0.0) && !HAS_RIGHT_NEIGHBOR && !CAN_CREATE_RIGHT;
++
++        if (AT_LEFT_EDGE || AT_RIGHT_EDGE) {
++            s_wsSwipePhys.isRubberbanding    = true;
++            s_wsSwipePhys.hasVirtualNeighbor = false;
++            s_wsSwipePhys.virtualNeighborDir = 0;
++
++            releaseOtherParticipants(nullptr);
++
++            // True Apple UIScrollView logarithmic rubberband: f(x, d) = (x * d * c) / (d + c * x)
++            const double axisDist = VERTANIMS ? YDISTANCE : XDISTANCE;
++            const double pull     = (std::abs(effDelta) / SWIPEDISTANCE) * axisDist;
++            const double dim      = axisDist * WORKSPACE_SWIPE_RUBBERBAND_DIM;
++            const double rbOffset = std::copysign((pull * dim * WORKSPACE_SWIPE_RUBBERBAND_COEF) / (dim + WORKSPACE_SWIPE_RUBBERBAND_COEF * pull), -effDelta);
++
++            setPreviewOffset(m_workspaceBegin, VERTANIMS ? Vector2D{0.0, rbOffset} : Vector2D{rbOffset, 0.0});
++            g_pHyprRenderer->damageMonitor(PMON);
++            m_workspaceBegin->updateWindowDecos();
++            return;
++        }
++
++        s_wsSwipePhys.isRubberbanding = false;
++        const double clampedDelta     = std::clamp(effDelta, sc<double>(-SWIPEDISTANCE), sc<double>(SWIPEDISTANCE));
++
++        if (clampedDelta < 0.0) {
++            const auto PWORKSPACE = HAS_LEFT_NEIGHBOR ? State::Workspace::state()->find(workspaceLeft) : nullptr;
++            releaseOtherParticipants(PWORKSPACE);
++
++            if (!PWORKSPACE) {
++                s_wsSwipePhys.hasVirtualNeighbor = true;
++                s_wsSwipePhys.virtualNeighborDir = -1;
++
++                if (VERTANIMS)
++                    setPreviewOffset(m_workspaceBegin, Vector2D(0.0, ((-clampedDelta) / SWIPEDISTANCE) * YDISTANCE));
++                else
++                    setPreviewOffset(m_workspaceBegin, Vector2D(((-clampedDelta) / SWIPEDISTANCE) * XDISTANCE, 0.0));
++
++                g_pHyprRenderer->damageMonitor(PMON);
++                m_workspaceBegin->updateWindowDecos();
++                return;
++            }
++
++            s_wsSwipePhys.hasVirtualNeighbor = false;
++            s_wsSwipePhys.virtualNeighborDir = 0;
++
++            setPreviewAlpha(PWORKSPACE, 1.f);
++
++            if (VERTANIMS) {
++                setPreviewOffset(PWORKSPACE, Vector2D(0.0, ((-clampedDelta) / SWIPEDISTANCE) * YDISTANCE - YDISTANCE));
++                setPreviewOffset(m_workspaceBegin, Vector2D(0.0, ((-clampedDelta) / SWIPEDISTANCE) * YDISTANCE));
++            } else {
++                setPreviewOffset(PWORKSPACE, Vector2D(((-clampedDelta) / SWIPEDISTANCE) * XDISTANCE - XDISTANCE, 0.0));
++                setPreviewOffset(m_workspaceBegin, Vector2D(((-clampedDelta) / SWIPEDISTANCE) * XDISTANCE, 0.0));
++            }
++
++            PWORKSPACE->updateWindowDecos();
++        } else {
++            const auto PWORKSPACE = HAS_RIGHT_NEIGHBOR ? State::Workspace::state()->find(workspaceRight) : nullptr;
++            releaseOtherParticipants(PWORKSPACE);
++
++            if (!PWORKSPACE) {
++                const bool creatingRight         = (clampedDelta > 0.01) && CAN_CREATE_RIGHT;
++                s_wsSwipePhys.hasVirtualNeighbor = creatingRight;
++                s_wsSwipePhys.virtualNeighborDir = creatingRight ? 1 : 0;
++
++                if (VERTANIMS)
++                    setPreviewOffset(m_workspaceBegin, Vector2D(0.0, ((-clampedDelta) / SWIPEDISTANCE) * YDISTANCE));
++                else
++                    setPreviewOffset(m_workspaceBegin, Vector2D(((-clampedDelta) / SWIPEDISTANCE) * XDISTANCE, 0.0));
++
++                g_pHyprRenderer->damageMonitor(PMON);
++                m_workspaceBegin->updateWindowDecos();
++                return;
++            }
++
++            s_wsSwipePhys.hasVirtualNeighbor = false;
++            s_wsSwipePhys.virtualNeighborDir = 0;
++
++            setPreviewAlpha(PWORKSPACE, 1.f);
++
++            if (VERTANIMS) {
++                setPreviewOffset(PWORKSPACE, Vector2D(0.0, ((-clampedDelta) / SWIPEDISTANCE) * YDISTANCE + YDISTANCE));
++                setPreviewOffset(m_workspaceBegin, Vector2D(0.0, ((-clampedDelta) / SWIPEDISTANCE) * YDISTANCE));
++            } else {
++                setPreviewOffset(PWORKSPACE, Vector2D(((-clampedDelta) / SWIPEDISTANCE) * XDISTANCE + XDISTANCE, 0.0));
++                setPreviewOffset(m_workspaceBegin, Vector2D(((-clampedDelta) / SWIPEDISTANCE) * XDISTANCE, 0.0));
++            }
++
++            PWORKSPACE->updateWindowDecos();
++        }
++
++        g_pHyprRenderer->damageMonitor(PMON);
++        m_workspaceBegin->updateWindowDecos();
++    };
++
++    s_wsSwipePhys.renderPreListener.reset();
++    s_wsSwipePhys.renderPreListener = Event::bus()->m_events.render.pre.listen([this](PHLMONITOR pMonitor) {
++        if (!isGestureInProgress() || !m_monitor || m_monitor.lock() != pMonitor)
++            return;
++
++        const auto NOW = std::chrono::steady_clock::now();
++        double     dt  = 1.0 / std::max(1.0, static_cast<double>(pMonitor->m_refreshRate));
++        if (s_wsSwipePhys.hasLastRenderTime)
++            dt = std::clamp(std::chrono::duration<double>(NOW - s_wsSwipePhys.lastRenderTime).count(), 0.001, 0.050);
++        s_wsSwipePhys.lastRenderTime    = NOW;
++        s_wsSwipePhys.hasLastRenderTime = true;
++
++        const double err = m_delta - s_wsSwipePhys.displayedDelta;
++        if (std::abs(err) <= WORKSPACE_SWIPE_SETTLE_DELTA) {
++            if (s_wsSwipePhys.displayedDelta != m_delta) {
++                s_wsSwipePhys.displayedDelta = m_delta;
++                if (s_wsSwipePhys.applyVisualDelta)
++                    s_wsSwipePhys.applyVisualDelta(s_wsSwipePhys.displayedDelta);
++            }
++            return;
++        }
++
++        const double sinceInputSec = s_wsSwipePhys.hasLastUpdate ? std::chrono::duration<double>(NOW - s_wsSwipePhys.lastUpdateTime).count() : 0.0;
++        const double speedDecay    = sinceInputSec > 0.025 ? std::exp(-(sinceInputSec - 0.025) / 0.035) : 1.0;
++        const double effSpeed      = std::abs(s_wsSwipePhys.velocity) * speedDecay;
++
++        const double fastFactor = wsSmoothstep(WORKSPACE_SWIPE_SPEED_LO, WORKSPACE_SWIPE_SPEED_HI, effSpeed);
++        const double tau        = WORKSPACE_SWIPE_SLOW_TAU_SEC + fastFactor * (WORKSPACE_SWIPE_FAST_TAU_SEC - WORKSPACE_SWIPE_SLOW_TAU_SEC);
++        const double alpha      = 1.0 - std::exp(-dt / tau);
++
++        s_wsSwipePhys.displayedDelta += err * alpha;
++        if (std::abs(m_delta - s_wsSwipePhys.displayedDelta) <= WORKSPACE_SWIPE_SETTLE_DELTA)
++            s_wsSwipePhys.displayedDelta = m_delta;
++
++        if (s_wsSwipePhys.applyVisualDelta)
++            s_wsSwipePhys.applyVisualDelta(s_wsSwipePhys.displayedDelta);
++
++        if (isGestureInProgress() && std::abs(m_delta - s_wsSwipePhys.displayedDelta) > WORKSPACE_SWIPE_SETTLE_DELTA)
++            g_pHyprRenderer->damageMonitor(pMonitor);
++    });
++
+     const auto VALIDATE = [this] {
+         if (!validOrigin())
+             cancel();
+@@ -225,122 +559,58 @@ void CUnifiedWorkspaceSwipeGesture::update(double delta) {
+     static auto  PSWIPEDIRLOCKTHRESHOLD = CConfigValue<Config::INTEGER>("gestures:workspace_swipe_direction_lock_threshold");
+     static auto  PSWIPEFOREVER          = CConfigValue<Config::INTEGER>("gestures:workspace_swipe_forever");
+     static auto  PSWIPEUSER             = CConfigValue<Config::INTEGER>("gestures:workspace_swipe_use_r");
+-    static auto  PWORKSPACEGAP          = CConfigValue<Config::INTEGER>("general:gaps_workspaces");
+ 
++    const auto   PMON          = m_monitor.lock();
+     const auto   SWIPEDISTANCE = std::clamp(*PSWIPEDIST, sc<int64_t>(1LL), sc<int64_t>(UINT32_MAX));
+-    const auto   XDISTANCE     = m_monitor->m_size.x + *PWORKSPACEGAP;
+-    const auto   YDISTANCE     = m_monitor->m_size.y + *PWORKSPACEGAP;
+-    const auto   ANIMSTYLE     = m_workspaceBegin->m_renderOffset->getStyle();
+-    const bool   VERTANIMS     = ANIMSTYLE == "slidevert" || ANIMSTYLE.starts_with("slidefadevert");
+-    const double d             = m_delta - delta;
+-    m_delta                    = delta;
+-
+-    m_avgSpeed = (m_avgSpeed * m_speedPoints + abs(d)) / (m_speedPoints + 1);
+-    m_speedPoints++;
+-
+-    auto workspaceLeft  = State::Workspace::resolver()->getWorkspaceTargetFromString((*PSWIPEUSER ? "r-1" : "m-1"), m_monitor.lock());
+-    auto workspaceRight = State::Workspace::resolver()->getWorkspaceTargetFromString((*PSWIPEUSER ? "r+1" : "m+1"), m_monitor.lock());
+-
+-    if (!workspaceLeft.valid() || !workspaceRight.valid() || (sameWorkspaceIdentity(workspaceLeft, m_workspaceBegin) && !*PSWIPENEW)) {
+-        cancel();
+-        return;
++    const auto   NOW           = std::chrono::steady_clock::now();
++    const double PREV          = m_delta;
++    const double STEP          = delta - PREV;
++
++    // Signed instantaneous release velocity (normalized to delta-units per 10ms)
++    if (s_wsSwipePhys.hasLastUpdate) {
++        const double DT_SEC = std::clamp(std::chrono::duration<double>(NOW - s_wsSwipePhys.lastUpdateTime).count(), 0.002, 0.150);
++        const double INST   = STEP / (DT_SEC * 100.0);
++        if (std::isfinite(INST))
++            s_wsSwipePhys.velocity = s_wsSwipePhys.velocity * (1.0 - WORKSPACE_SWIPE_VELOCITY_SMOOTH) + INST * WORKSPACE_SWIPE_VELOCITY_SMOOTH;
+     }
++    s_wsSwipePhys.lastUpdateTime = NOW;
++    s_wsSwipePhys.hasLastUpdate  = true;
+ 
+-    acquire(m_workspaceBegin);
++    m_avgSpeed = static_cast<float>(std::abs(s_wsSwipePhys.velocity));
++    m_speedPoints++;
+ 
+-    m_delta = std::clamp(m_delta, sc<double>(-SWIPEDISTANCE), sc<double>(SWIPEDISTANCE));
++    auto       workspaceLeft  = State::Workspace::resolver()->getWorkspaceTargetFromString((*PSWIPEUSER ? "r-1" : "m-1"), PMON);
++    auto       workspaceRight = State::Workspace::resolver()->getWorkspaceTargetFromString((*PSWIPEUSER ? "r+1" : "m+1"), PMON);
+ 
+-    const auto BEGIN_ID = m_workspaceBegin->numberedID();
+-    const auto LEFT_ID  = std::get_if<Workspace::SWorkspaceNumberedID>(&*workspaceLeft.id);
+-    const auto RIGHT_ID = std::get_if<Workspace::SWorkspaceNumberedID>(&*workspaceRight.id);
+-    if ((sameWorkspaceIdentity(workspaceLeft, m_workspaceBegin) && *PSWIPENEW && (m_delta < 0)) ||
+-        (m_delta > 0 && m_workspaceBegin->getWindowCount() == 0 && BEGIN_ID && RIGHT_ID && RIGHT_ID->value <= *BEGIN_ID) ||
+-        (m_delta < 0 && BEGIN_ID && LEFT_ID && *BEGIN_ID <= LEFT_ID->value)) {
++    const bool HAS_LEFT_NEIGHBOR  = hasDirectionalNeighbor(workspaceLeft, m_workspaceBegin, false);
++    const bool HAS_RIGHT_NEIGHBOR = hasDirectionalNeighbor(workspaceRight, m_workspaceBegin, true);
++    const bool CAN_CREATE_RIGHT   = (*PSWIPENEW != 0) && (m_workspaceBegin->getWindowCount() > 0);
++    const bool WILL_RUBBERBAND    = ((delta < 0.0) && !HAS_LEFT_NEIGHBOR) || ((delta > 0.0) && !HAS_RIGHT_NEIGHBOR && !CAN_CREATE_RIGHT);
+ 
+-        m_delta = 0;
+-        releaseOtherParticipants(nullptr);
+-        g_pHyprRenderer->damageMonitor(m_monitor.lock());
+-        setPreviewOffset(m_workspaceBegin, Vector2D(0.0, 0.0));
+-        return;
+-    }
++    // Allow smooth logarithmic over-pull past SWIPEDISTANCE when bouncing off an edge
++    const double maxAbsDelta = WILL_RUBBERBAND ? sc<double>(SWIPEDISTANCE) * 2.5 : sc<double>(SWIPEDISTANCE);
++    m_delta                  = std::clamp(delta, -maxAbsDelta, maxAbsDelta);
+ 
+-    if (*PSWIPEDIRLOCK) {
++    // Apply direction lock only when swiping toward an actual neighbor; never trap
++    // the user if they pushed into a rubberband edge and then reverse direction.
++    if (*PSWIPEDIRLOCK && !s_wsSwipePhys.isRubberbanding && !WILL_RUBBERBAND) {
+         if (m_initialDirection != 0 && m_initialDirection != (m_delta < 0 ? -1 : 1))
+             m_delta = 0;
+-        else if (m_initialDirection == 0 && abs(m_delta) > *PSWIPEDIRLOCKTHRESHOLD)
++        else if (m_initialDirection == 0 && std::abs(m_delta) > *PSWIPEDIRLOCKTHRESHOLD)
+             m_initialDirection = m_delta < 0 ? -1 : 1;
++    } else if (WILL_RUBBERBAND) {
++        m_initialDirection = 0;
+     }
+ 
+-    releaseOtherParticipants(State::Workspace::state()->find(m_delta < 0 ? workspaceLeft : workspaceRight));
+-
+-    if (m_delta < 0) {
+-        const auto PWORKSPACE = State::Workspace::state()->find(workspaceLeft);
+-
+-        if ((BEGIN_ID && LEFT_ID && LEFT_ID->value > *BEGIN_ID) || !PWORKSPACE) {
+-            if (*PSWIPENEW) {
+-                g_pHyprRenderer->damageMonitor(m_monitor.lock());
+-
+-                if (VERTANIMS)
+-                    setPreviewOffset(m_workspaceBegin, Vector2D(0.0, ((-m_delta) / SWIPEDISTANCE) * YDISTANCE));
+-                else
+-                    setPreviewOffset(m_workspaceBegin, Vector2D(((-m_delta) / SWIPEDISTANCE) * XDISTANCE, 0.0));
+-
+-                m_workspaceBegin->updateWindowDecos();
+-                return;
+-            }
+-            m_delta = 0;
+-            return;
+-        }
+-
+-        setPreviewAlpha(PWORKSPACE, 1.f);
+-
+-        if (VERTANIMS) {
+-            setPreviewOffset(PWORKSPACE, Vector2D(0.0, ((-m_delta) / SWIPEDISTANCE) * YDISTANCE - YDISTANCE));
+-            setPreviewOffset(m_workspaceBegin, Vector2D(0.0, ((-m_delta) / SWIPEDISTANCE) * YDISTANCE));
+-        } else {
+-            setPreviewOffset(PWORKSPACE, Vector2D(((-m_delta) / SWIPEDISTANCE) * XDISTANCE - XDISTANCE, 0.0));
+-            setPreviewOffset(m_workspaceBegin, Vector2D(((-m_delta) / SWIPEDISTANCE) * XDISTANCE, 0.0));
+-        }
+-
+-        PWORKSPACE->updateWindowDecos();
+-    } else {
+-        const auto PWORKSPACE = State::Workspace::state()->find(workspaceRight);
+-
+-        if ((BEGIN_ID && RIGHT_ID && RIGHT_ID->value < *BEGIN_ID) || !PWORKSPACE) {
+-            if (*PSWIPENEW) {
+-                g_pHyprRenderer->damageMonitor(m_monitor.lock());
+-
+-                if (VERTANIMS)
+-                    setPreviewOffset(m_workspaceBegin, Vector2D(0.0, ((-m_delta) / SWIPEDISTANCE) * YDISTANCE));
+-                else
+-                    setPreviewOffset(m_workspaceBegin, Vector2D(((-m_delta) / SWIPEDISTANCE) * XDISTANCE, 0.0));
++    g_pHyprRenderer->damageMonitor(PMON);
+ 
+-                m_workspaceBegin->updateWindowDecos();
++    if (*PSWIPEFOREVER && !WILL_RUBBERBAND) {
++        if (std::abs(m_delta) >= SWIPEDISTANCE) {
++            s_wsSwipePhys.displayedDelta = m_delta;
++            if (s_wsSwipePhys.applyVisualDelta)
++                s_wsSwipePhys.applyVisualDelta(s_wsSwipePhys.displayedDelta);
++            if (!isGestureInProgress())
+                 return;
+-            }
+-            m_delta = 0;
+-            return;
+-        }
+-
+-        setPreviewAlpha(PWORKSPACE, 1.f);
+-
+-        if (VERTANIMS) {
+-            setPreviewOffset(PWORKSPACE, Vector2D(0.0, ((-m_delta) / SWIPEDISTANCE) * YDISTANCE + YDISTANCE));
+-            setPreviewOffset(m_workspaceBegin, Vector2D(0.0, ((-m_delta) / SWIPEDISTANCE) * YDISTANCE));
+-        } else {
+-            setPreviewOffset(PWORKSPACE, Vector2D(((-m_delta) / SWIPEDISTANCE) * XDISTANCE + XDISTANCE, 0.0));
+-            setPreviewOffset(m_workspaceBegin, Vector2D(((-m_delta) / SWIPEDISTANCE) * XDISTANCE, 0.0));
+-        }
+-
+-        PWORKSPACE->updateWindowDecos();
+-    }
+-
+-    g_pHyprRenderer->damageMonitor(m_monitor.lock());
+-
+-    m_workspaceBegin->updateWindowDecos();
+-
+-    if (*PSWIPEFOREVER) {
+-        if (abs(m_delta) >= SWIPEDISTANCE) {
+             const auto MONITOR = m_monitor.lock();
+             const auto SESSION = m_sessionID;
+             const auto SERIAL  = m_sessionSerial;
+@@ -368,6 +638,9 @@ bool CUnifiedWorkspaceSwipeGesture::endSegment() {
+     const auto  MONITOR      = m_monitor.lock();
+     const auto  OWNS_SESSION = [this, SESSION, &ORIGIN, &MONITOR] { return m_sessionID == SESSION && m_workspaceBegin == ORIGIN && m_monitor == MONITOR; };
+ 
++    s_wsSwipePhys.renderPreListener.reset();
++    s_wsSwipePhys.hasLastRenderTime = false;
++
+     static auto PSWIPEPERC    = CConfigValue<Config::FLOAT>("gestures:workspace_swipe_cancel_ratio");
+     static auto PSWIPEDIST    = CConfigValue<Config::INTEGER>("gestures:workspace_swipe_distance");
+     static auto PSWIPEFORC    = CConfigValue<Config::INTEGER>("gestures:workspace_swipe_min_speed_to_force");
+@@ -378,62 +651,99 @@ bool CUnifiedWorkspaceSwipeGesture::endSegment() {
+     const bool  VERTANIMS     = ANIMSTYLE == "slidevert" || ANIMSTYLE.starts_with("slidefadevert");
+ 
+     // commit
+-    auto       workspaceLeft  = State::Workspace::resolver()->getWorkspaceTargetFromString((*PSWIPEUSER ? "r-1" : "m-1"), m_monitor.lock());
+-    auto       workspaceRight = State::Workspace::resolver()->getWorkspaceTargetFromString((*PSWIPEUSER ? "r+1" : "m+1"), m_monitor.lock());
++    auto       workspaceLeft  = State::Workspace::resolver()->getWorkspaceTargetFromString((*PSWIPEUSER ? "r-1" : "m-1"), MONITOR);
++    auto       workspaceRight = State::Workspace::resolver()->getWorkspaceTargetFromString((*PSWIPEUSER ? "r+1" : "m+1"), MONITOR);
+     const auto SWIPEDISTANCE  = std::clamp(*PSWIPEDIST, sc<int64_t>(1LL), sc<int64_t>(UINT32_MAX));
+ 
+-    // If we've been swiping off the right end with PSWIPENEW enabled, there is
+-    // no workspace there yet, and we need to choose an ID for a new one now.
+-    const auto BEGIN_ID = m_workspaceBegin->numberedID();
+-    const auto RIGHT_ID = workspaceRight.id ? std::get_if<Workspace::SWorkspaceNumberedID>(&*workspaceRight.id) : nullptr;
+-    if (BEGIN_ID && RIGHT_ID && RIGHT_ID->value <= *BEGIN_ID && *PSWIPENEW)
+-        workspaceRight = State::Workspace::resolver()->getWorkspaceTargetFromString("r+1", m_monitor.lock());
++    const bool HAS_LEFT_NEIGHBOR  = hasDirectionalNeighbor(workspaceLeft, m_workspaceBegin, false);
++    const bool HAS_RIGHT_NEIGHBOR = hasDirectionalNeighbor(workspaceRight, m_workspaceBegin, true);
++    const bool CAN_CREATE_RIGHT   = (*PSWIPENEW != 0) && (m_workspaceBegin->getWindowCount() > 0);
++    const bool AT_EDGE_NOW        = ((m_delta < 0.0) && !HAS_LEFT_NEIGHBOR) || ((m_delta > 0.0) && !HAS_RIGHT_NEIGHBOR && !CAN_CREATE_RIGHT);
+ 
+-    if (!workspaceLeft.valid() || !workspaceRight.valid()) {
+-        cancel();
+-        return false;
+-    }
++    if (!HAS_RIGHT_NEIGHBOR && CAN_CREATE_RIGHT)
++        workspaceRight = State::Workspace::resolver()->getWorkspaceTargetFromString("r+1", MONITOR);
+ 
+     // Our own activation emits the same signals that invalidate an externally replaced session.
+     resetListeners();
+ 
+-    auto       PWORKSPACER = State::Workspace::state()->find(workspaceRight); // not guaranteed if PSWIPENEW || PSWIPENUMBER
+-    auto       PWORKSPACEL = State::Workspace::state()->find(workspaceLeft);  // not guaranteed if PSWIPENUMBER
++    auto       PWORKSPACER = HAS_RIGHT_NEIGHBOR ? State::Workspace::state()->find(workspaceRight) : nullptr;
++    auto       PWORKSPACEL = HAS_LEFT_NEIGHBOR ? State::Workspace::state()->find(workspaceLeft) : nullptr;
+ 
+     const auto RENDEROFFSETMIDDLE = m_workspaceBegin->m_renderOffset->value();
+-    const auto XDISTANCE          = m_monitor->m_size.x + *PWORKSPACEGAP;
+-    const auto YDISTANCE          = m_monitor->m_size.y + *PWORKSPACEGAP;
++    const auto XDISTANCE          = MONITOR->m_size.x + *PWORKSPACEGAP;
++    const auto YDISTANCE          = MONITOR->m_size.y + *PWORKSPACEGAP;
++
++    // Decay stale velocity if fingers paused on the trackpad before lifting
++    if (s_wsSwipePhys.hasLastUpdate) {
++        const double pauseMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s_wsSwipePhys.lastUpdateTime).count();
++        if (pauseMs > 150.0)
++            s_wsSwipePhys.velocity = 0.0;
++        else if (pauseMs > 60.0)
++            s_wsSwipePhys.velocity *= std::exp(-(pauseMs - 60.0) / 40.0);
++    }
+ 
+-    if ((abs(m_delta) < SWIPEDISTANCE * *PSWIPEPERC && (*PSWIPEFORC == 0 || (*PSWIPEFORC != 0 && m_avgSpeed < *PSWIPEFORC))) || abs(m_delta) < 2) {
+-        // revert
+-        if (abs(m_delta) < 2) {
++    // macOS Spaces commit/cancel decision using signed release velocity + distance
++    const double velInDir       = (m_delta > 0.0) ? s_wsSwipePhys.velocity : -s_wsSwipePhys.velocity;
++    const bool   FLING_COMMIT   = (*PSWIPEFORC != 0) && (velInDir >= *PSWIPEFORC) && (std::abs(m_delta) >= 8.0);
++    const bool   FLING_CANCEL   = (*PSWIPEFORC != 0) && (velInDir <= -(*PSWIPEFORC * 0.5));
++    const bool   DIST_COMMIT    = (std::abs(m_delta) >= SWIPEDISTANCE * *PSWIPEPERC) && !FLING_CANCEL;
++    const bool   IS_EDGE_BOUNCE = s_wsSwipePhys.isRubberbanding || AT_EDGE_NOW;
++    const bool   SHOULD_REVERT  = IS_EDGE_BOUNCE || (std::abs(m_delta) < 2.0) || (!FLING_COMMIT && !DIST_COMMIT);
++
++    PHLWORKSPACE animatedNeighbor = nullptr;
++    PHLWORKSPACE settleVirtWs     = nullptr;
++    int          settleVirtDir    = 0;
++
++    if (SHOULD_REVERT) {
++        const bool HAS_VISUAL_OFFSET = std::abs(RENDEROFFSETMIDDLE.x) > 0.5 || std::abs(RENDEROFFSETMIDDLE.y) > 0.5;
++        if (std::abs(m_delta) < 2.0 && !HAS_VISUAL_OFFSET) {
+             if (PWORKSPACEL != m_workspaceBegin)
+                 release(PWORKSPACEL);
+             if (PWORKSPACER != m_workspaceBegin)
+                 release(PWORKSPACER);
+             m_workspaceBegin->m_renderOffset->setValueAndWarp(Vector2D(0, 0));
+         } else {
+-            if (m_delta < 0) {
+-                // to left
+-                if (PWORKSPACEL) {
++            if (IS_EDGE_BOUNCE) {
++                // Ensure even a sub-vblank fast flick against an edge visibly rebounds
++                if (!HAS_VISUAL_OFFSET && std::abs(m_delta) >= 2.0 && s_wsSwipePhys.applyVisualDelta)
++                    s_wsSwipePhys.applyVisualDelta(m_delta * 0.65);
++
++                // Keep pure matte-black edge void during the entire spring rebound
++                releaseOtherParticipants(nullptr);
++            } else {
++                if (s_wsSwipePhys.hasVirtualNeighbor && s_wsSwipePhys.virtualNeighborDir != 0) {
++                    // Keep the synthesized incoming empty desktop gliding smoothly off-screen
++                    settleVirtWs  = m_workspaceBegin;
++                    settleVirtDir = s_wsSwipePhys.virtualNeighborDir;
++                }
++
++                if (m_delta < 0.0) {
++                    if (PWORKSPACEL) {
++                        if (VERTANIMS)
++                            *PWORKSPACEL->m_renderOffset = Vector2D{0.0, -YDISTANCE};
++                        else
++                            *PWORKSPACEL->m_renderOffset = Vector2D{-XDISTANCE, 0.0};
++                        animatedNeighbor = PWORKSPACEL;
++                    }
++                } else if (PWORKSPACER) {
+                     if (VERTANIMS)
+-                        *PWORKSPACEL->m_renderOffset = Vector2D{0.0, -YDISTANCE};
++                        *PWORKSPACER->m_renderOffset = Vector2D{0.0, YDISTANCE};
+                     else
+-                        *PWORKSPACEL->m_renderOffset = Vector2D{-XDISTANCE, 0.0};
++                        *PWORKSPACER->m_renderOffset = Vector2D{XDISTANCE, 0.0};
++                    animatedNeighbor = PWORKSPACER;
+                 }
+-            } else if (PWORKSPACER) {
+-                // to right
+-                if (VERTANIMS)
+-                    *PWORKSPACER->m_renderOffset = Vector2D{0.0, YDISTANCE};
+-                else
+-                    *PWORKSPACER->m_renderOffset = Vector2D{XDISTANCE, 0.0};
+             }
+ 
+             *m_workspaceBegin->m_renderOffset = Vector2D();
+         }
+-    } else if (m_delta < 0) {
+-        // switch to left
+-        const auto RENDEROFFSET = PWORKSPACEL ? PWORKSPACEL->m_renderOffset->value() : Vector2D();
++    } else if (m_delta < 0.0) {
++        if (!workspaceLeft.valid()) {
++            cancel();
++            return false;
++        }
++        // Switch to left — always derive start offset from RENDEROFFSETMIDDLE so even
++        // 0-frame flicks or last-instant reversals slide cleanly from the left edge.
++        const auto RENDEROFFSET = RENDEROFFSETMIDDLE - (VERTANIMS ? Vector2D{0.0, YDISTANCE} : Vector2D{XDISTANCE, 0.0});
+ 
+         if (!PWORKSPACEL) {
+             PWORKSPACEL = State::Workspace::state()->create(workspaceLeft, MONITOR);
+@@ -466,12 +776,18 @@ bool CUnifiedWorkspaceSwipeGesture::endSegment() {
+             *m_workspaceBegin->m_renderOffset = Vector2D(XDISTANCE, 0.0);
+         m_workspaceBegin->m_alpha->setValueAndWarp(1.f);
+ 
++        animatedNeighbor = PWORKSPACEL;
+         g_pInputManager->unconstrainMouse();
+ 
+         LOG(Log::DEBUG, "Ended swipe to the left");
+     } else {
+-        // switch to right
+-        const auto RENDEROFFSET = PWORKSPACER ? PWORKSPACER->m_renderOffset->value() : Vector2D();
++        if (!workspaceRight.valid()) {
++            cancel();
++            return false;
++        }
++        // Switch to right — always derive start offset from RENDEROFFSETMIDDLE so even
++        // 0-frame flicks or last-instant reversals slide cleanly from the right edge.
++        const auto RENDEROFFSET = RENDEROFFSETMIDDLE + (VERTANIMS ? Vector2D{0.0, YDISTANCE} : Vector2D{XDISTANCE, 0.0});
+ 
+         if (!PWORKSPACER) {
+             PWORKSPACER = State::Workspace::state()->create(workspaceRight, MONITOR);
+@@ -504,14 +820,28 @@ bool CUnifiedWorkspaceSwipeGesture::endSegment() {
+             *m_workspaceBegin->m_renderOffset = Vector2D(-XDISTANCE, 0.0);
+         m_workspaceBegin->m_alpha->setValueAndWarp(1.f);
+ 
++        animatedNeighbor = PWORKSPACER;
+         g_pInputManager->unconstrainMouse();
+ 
+         LOG(Log::DEBUG, "Ended swipe to the right");
+     }
+ 
+-    g_pHyprRenderer->damageMonitor(m_monitor.lock());
++    const bool originAnimating   = m_workspaceBegin && m_workspaceBegin->m_renderOffset->isBeingAnimated();
++    const bool neighborAnimating = animatedNeighbor && animatedNeighbor->m_renderOffset->isBeingAnimated();
++    auroraEraseSettleMonitor(MONITOR);
++    if (originAnimating || neighborAnimating) {
++        s_wsSwipePhys.settleMonitors.push_back(SAuroraSwipeSettleMonitor{
++            .monitor                  = MONITOR,
++            .origin                   = m_workspaceBegin,
++            .neighbor                 = animatedNeighbor,
++            .virtualNeighborWorkspace = settleVirtWs,
++            .virtualNeighborDir       = settleVirtDir,
++        });
++    }
++
++    g_pHyprRenderer->damageMonitor(MONITOR);
+ 
+-    finishParticipants(m_delta < 0 ? PWORKSPACEL : PWORKSPACER);
++    finishParticipants(animatedNeighbor);
+     restoreLayers();
+     reset();
+     g_pInputManager->refocus();
+diff --git a/src/managers/input/trackpad/gestures/ScrollMoveGesture.cpp b/src/managers/input/trackpad/gestures/ScrollMoveGesture.cpp
+index 77aeeef..d8f943d 100644
+--- a/src/managers/input/trackpad/gestures/ScrollMoveGesture.cpp
++++ b/src/managers/input/trackpad/gestures/ScrollMoveGesture.cpp
+@@ -9,14 +9,61 @@
+ #include "../../../../layout/space/Space.hpp"
+ #include "../../../../config/ConfigValue.hpp"
+ #include "../../../../pointer/PointerController.hpp"
++#include "../../../../event/EventBus.hpp"
++#include "../../../../render/Renderer.hpp"
+ #include "../../../../Compositor.hpp"
+ 
+ #include <algorithm>
+ #include <cmath>
++#include <unordered_set>
+ 
+-constexpr double                           SCROLL_GESTURE_VELOCITY_DECAY  = 4.0;
++constexpr double                           SCROLL_GESTURE_VELOCITY_DECAY  = 3.2;
+ constexpr double                           SCROLL_GESTURE_MAX_PROJECTION  = 2.0;
+ constexpr double                           SCROLL_GESTURE_VELOCITY_SMOOTH = 0.35;
++constexpr double                           SCROLL_GESTURE_RUBBERBAND_DIM  = 0.45;
++constexpr double                           SCROLL_GESTURE_RUBBERBAND_COEF = 0.55;
++// Velocity-adaptive per-vblank exponential tracking filter (smooths 90Hz trackpad
++// steps on high-refresh displays: glassy ease on slow drags, instant 1:1 on fast flicks).
++constexpr double                           SCROLL_GESTURE_SLOW_TAU_SEC    = 0.045;
++constexpr double                           SCROLL_GESTURE_FAST_TAU_SEC    = 0.011;
++constexpr double                           SCROLL_GESTURE_SPEED_LO        = 0.05;
++constexpr double                           SCROLL_GESTURE_SPEED_HI        = 1.00;
++constexpr double                           SCROLL_GESTURE_SETTLE_PX       = 0.08;
++
++// Apple UIScrollView logarithmic rubberband resistance: f(x, d) = (x * d * c) / (d + c * x)
++static double appleRubberband(double over, double dim) {
++    const double absOver = std::abs(over);
++    if (absOver <= 0.0 || dim <= 0.0)
++        return 0.0;
++
++    return std::copysign((absOver * dim * SCROLL_GESTURE_RUBBERBAND_COEF) / (dim + SCROLL_GESTURE_RUBBERBAND_COEF * absOver), over);
++}
++
++static double smoothstep(double edge0, double edge1, double x) {
++    const double t = std::clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0);
++    return t * t * (3.0 - 2.0 * t);
++}
++
++static auto& auroraActiveScrollGestures() {
++    static auto* set = new std::unordered_set<const CScrollMoveTrackpadGesture*>();
++    return *set;
++}
++
++bool auroraIsScrollMoveGestureActive() {
++    return !auroraActiveScrollGestures().empty();
++}
++
++void CScrollMoveTrackpadGesture::clearStartedGestureActive() {
++    auroraActiveScrollGestures().erase(this);
++    if (const auto data = m_startedData.lock(); data && data->controller)
++        data->controller->setGestureActive(false);
++    m_startedData.reset();
++}
++
++CScrollMoveTrackpadGesture::~CScrollMoveTrackpadGesture() {
++    m_renderPreListener.reset();
++    clearStartedGestureActive();
++}
+ 
+ static Layout::Tiled::CScrollingAlgorithm* currentScrollingLayout() {
+     const auto PMONITOR = Desktop::focusState()->monitor();
+@@ -54,13 +101,84 @@ void CScrollMoveTrackpadGesture::begin(const ITrackpadGesture::STrackpadGestureB
+ 
+     const auto LAYOUT = currentScrollingLayout();
+ 
++    clearStartedGestureActive();
++
+     m_wasScrollingLayout = !!LAYOUT;
+     m_hasLastUpdate      = false;
+     m_lastUpdateTimeMs   = 0;
+     m_velocity           = 0.0;
++    m_hasLastRenderTime  = false;
++    m_lastInputWallTime  = std::chrono::steady_clock::now();
++
++    m_startedOffset   = LAYOUT ? LAYOUT->normalizedTapeOffset() : 0.0;
++    m_virtualOffset   = m_startedOffset;
++    m_targetOffset    = m_startedOffset;
++    m_displayedOffset = m_startedOffset;
++    m_startedColumn   = LAYOUT ? LAYOUT->currentColumn() : nullptr;
++
++    m_renderPreListener.reset();
++
++    if (LAYOUT) {
++        m_startedData = LAYOUT->scrollingDataWeak();
++        LAYOUT->setGestureActive(true);
++        auroraActiveScrollGestures().insert(this);
++        m_renderPreListener = Event::bus()->m_events.render.pre.listen([this](PHLMONITOR pMonitor) { onRenderPre(pMonitor); });
++    }
++}
++
++void CScrollMoveTrackpadGesture::onRenderPre(PHLMONITOR pMonitor) {
++    if (!m_wasScrollingLayout)
++        return;
++
++    const auto FOCUSED_MON = Desktop::focusState()->monitor();
++    if (!FOCUSED_MON || FOCUSED_MON != pMonitor)
++        return;
+ 
+-    m_startedOffset = LAYOUT ? LAYOUT->normalizedTapeOffset() : 0.0;
+-    m_startedColumn = LAYOUT ? LAYOUT->currentColumn() : nullptr;
++    const auto SCROLLING = currentScrollingLayout();
++    if (!SCROLLING)
++        return;
++    const auto STARTED_DATA = m_startedData.lock();
++    if (!STARTED_DATA || SCROLLING->scrollingDataWeak().lock() != STARTED_DATA)
++        return;
++
++    const double PRIMARY = SCROLLING->primaryViewportSize();
++    if (PRIMARY <= 0.0)
++        return;
++
++    const auto NOW = std::chrono::steady_clock::now();
++    double     dt  = 1.0 / std::max(1.0, static_cast<double>(pMonitor->m_refreshRate));
++    if (m_hasLastRenderTime)
++        dt = std::clamp(std::chrono::duration<double>(NOW - m_lastRenderTime).count(), 0.001, 0.050);
++    m_lastRenderTime    = NOW;
++    m_hasLastRenderTime = true;
++
++    const double errPx = (m_targetOffset - m_displayedOffset) * PRIMARY;
++    if (std::abs(errPx) <= SCROLL_GESTURE_SETTLE_PX) {
++        if (m_displayedOffset != m_targetOffset) {
++            m_displayedOffset = m_targetOffset;
++            SCROLLING->setTapeOffset(m_displayedOffset * PRIMARY, true, true);
++        }
++        return;
++    }
++
++    // Effective speed decays softly when fingers pause so settling eases smoothly
++    const double sinceInputSec = std::chrono::duration<double>(NOW - m_lastInputWallTime).count();
++    const double speedDecay    = sinceInputSec > 0.025 ? std::exp(-(sinceInputSec - 0.025) / 0.035) : 1.0;
++    const double effSpeed      = std::abs(m_velocity) * speedDecay;
++
++    const double fastFactor = smoothstep(SCROLL_GESTURE_SPEED_LO, SCROLL_GESTURE_SPEED_HI, effSpeed);
++    const double tau        = SCROLL_GESTURE_SLOW_TAU_SEC + fastFactor * (SCROLL_GESTURE_FAST_TAU_SEC - SCROLL_GESTURE_SLOW_TAU_SEC);
++    const double alpha      = 1.0 - std::exp(-dt / tau);
++
++    m_displayedOffset += (m_targetOffset - m_displayedOffset) * alpha;
++
++    if (std::abs(m_targetOffset - m_displayedOffset) * PRIMARY <= SCROLL_GESTURE_SETTLE_PX)
++        m_displayedOffset = m_targetOffset;
++
++    SCROLLING->setTapeOffset(m_displayedOffset * PRIMARY, true, true);
++
++    if (std::abs(m_targetOffset - m_displayedOffset) * PRIMARY > SCROLL_GESTURE_SETTLE_PX)
++        g_pHyprRenderer->damageMonitor(pMonitor);
+ }
+ 
+ void CScrollMoveTrackpadGesture::update(const ITrackpadGesture::STrackpadGestureUpdate& e) {
+@@ -70,6 +188,9 @@ void CScrollMoveTrackpadGesture::update(const ITrackpadGesture::STrackpadGesture
+     const auto SCROLLING = currentScrollingLayout();
+     if (!SCROLLING)
+         return;
++    const auto STARTED_DATA = m_startedData.lock();
++    if (!STARTED_DATA || SCROLLING->scrollingDataWeak().lock() != STARTED_DATA)
++        return;
+ 
+     const float  DELTA   = deltaForUpdate(e);
+     const double PRIMARY = SCROLLING->primaryViewportSize();
+@@ -80,54 +201,97 @@ void CScrollMoveTrackpadGesture::update(const ITrackpadGesture::STrackpadGesture
+     const double NORMALIZED_DELTA        = DELTA / PRIMARY;
+     const double NORMALIZED_OFFSET_DELTA = -NORMALIZED_DELTA;
+ 
+-    SCROLLING->moveTapeNormalized(NORMALIZED_DELTA);
++    m_virtualOffset += NORMALIZED_OFFSET_DELTA;
+ 
+-    if (!e.swipe)
+-        return;
++    const auto [minBound, maxBound] = SCROLLING->tapeSnapBoundsNormalized();
++    double targetOffset             = m_virtualOffset;
++
++    if (m_virtualOffset < minBound)
++        targetOffset = minBound + appleRubberband(m_virtualOffset - minBound, SCROLL_GESTURE_RUBBERBAND_DIM);
++    else if (m_virtualOffset > maxBound)
++        targetOffset = maxBound + appleRubberband(m_virtualOffset - maxBound, SCROLL_GESTURE_RUBBERBAND_DIM);
+ 
+-    if (m_hasLastUpdate && e.swipe->timeMs > m_lastUpdateTimeMs) {
+-        const double DT = (e.swipe->timeMs - m_lastUpdateTimeMs) / 1000.0;
++    m_targetOffset      = targetOffset;
++    m_lastInputWallTime = std::chrono::steady_clock::now();
++
++    if (e.swipe) {
++        if (m_hasLastUpdate && e.swipe->timeMs > m_lastUpdateTimeMs) {
++            const double DT = std::clamp((e.swipe->timeMs - m_lastUpdateTimeMs) / 1000.0, 0.002, 0.150);
+ 
+-        if (DT > 0.0) {
+             const double INSTANT_VELOCITY = NORMALIZED_OFFSET_DELTA / DT;
+ 
+             if (std::isfinite(INSTANT_VELOCITY))
+                 m_velocity = (m_velocity * (1.0 - SCROLL_GESTURE_VELOCITY_SMOOTH)) + (INSTANT_VELOCITY * SCROLL_GESTURE_VELOCITY_SMOOTH);
+         }
++
++        m_hasLastUpdate    = true;
++        m_lastUpdateTimeMs = e.swipe->timeMs;
+     }
+ 
+-    m_hasLastUpdate    = true;
+-    m_lastUpdateTimeMs = e.swipe->timeMs;
++    if (const auto PMON = Desktop::focusState()->monitor(); PMON)
++        g_pHyprRenderer->damageMonitor(PMON);
+ }
+ 
+ void CScrollMoveTrackpadGesture::end(const ITrackpadGesture::STrackpadGestureEnd& e) {
+     static auto PSNAP       = CConfigValue<Config::BOOL>("gestures:scrolling:move_snap_to_grid");
+     static auto PSNAPCURSOR = CConfigValue<Config::BOOL>("gestures:scrolling:move_snap_cursor");
+ 
+-    const auto  SCROLLING = currentScrollingLayout();
+-    if (!m_wasScrollingLayout || !SCROLLING) {
++    m_renderPreListener.reset();
++    m_hasLastRenderTime = false;
++    const auto startedData = m_startedData.lock();
++    clearStartedGestureActive();
++
++    const auto SCROLLING = currentScrollingLayout();
++    if (!m_wasScrollingLayout || !SCROLLING || (startedData && SCROLLING->scrollingDataWeak().lock() != startedData)) {
++        if (startedData && startedData->algorithm) {
++            if (*PSNAP)
++                startedData->algorithm->snapToGrid();
++            else
++                startedData->recalculate(false, false);
++        }
+         m_wasScrollingLayout = false;
+         m_hasLastUpdate      = false;
+         m_velocity           = 0.0;
+         return;
+     }
+ 
+-    const auto   CURRENT_FOCUS = Desktop::focusState()->window();
++    SCROLLING->setGestureActive(false);
++
++    const auto CURRENT_FOCUS = Desktop::focusState()->window();
++    const bool CANCELLED     = e.swipe && e.swipe->cancelled;
+ 
+-    const bool   CANCELLED = e.swipe && e.swipe->cancelled;
+-    const double Δ         = (CANCELLED ? 0.0 : std::clamp(m_velocity / SCROLL_GESTURE_VELOCITY_DECAY, -SCROLL_GESTURE_MAX_PROJECTION, SCROLL_GESTURE_MAX_PROJECTION));
+-    const double PROJECTED = SCROLLING->normalizedTapeOffset() + Δ;
++    // Decay stale release velocity if fingers paused on the trackpad before lifting
++    if (e.swipe && m_hasLastUpdate && e.swipe->timeMs > m_lastUpdateTimeMs) {
++        const double pauseMs = static_cast<double>(e.swipe->timeMs - m_lastUpdateTimeMs);
++        if (pauseMs > 150.0)
++            m_velocity = 0.0;
++        else if (pauseMs > 60.0)
++            m_velocity *= std::exp(-(pauseMs - 60.0) / 40.0);
++    }
++
++    const auto [minBound, maxBound] = SCROLLING->tapeSnapBoundsNormalized();
++    const double Δ                  = CANCELLED ? 0.0 : std::clamp(m_velocity / SCROLL_GESTURE_VELOCITY_DECAY, -SCROLL_GESTURE_MAX_PROJECTION, SCROLL_GESTURE_MAX_PROJECTION);
++
++    // Project from targetOffset so gentle slow drags preserve exact fingertip intent,
++    // while windows visually spring from their current sub-pixel m_displayedOffset.
++    double       PROJECTED          = m_targetOffset + Δ;
++    if (CANCELLED)
++        PROJECTED = m_startedOffset;
++    else if (m_virtualOffset < minBound && Δ <= 0.0)
++        PROJECTED = minBound;
++    else if (m_virtualOffset > maxBound && Δ >= 0.0)
++        PROJECTED = maxBound;
++    else
++        PROJECTED = std::clamp(PROJECTED, minBound, maxBound);
+ 
+     if (*PSNAP) {
++        // snapToProjectedOffset calls recalculate(false), springing smoothly to the target column
+         const auto LANDED = SCROLLING->snapToProjectedOffset(PROJECTED);
+-
+-        // if we land on the same thing we started, move the tape back
+-        if (LANDED == m_startedColumn && LANDED)
+-            SCROLLING->moveTapeNormalized(SCROLLING->normalizedTapeOffset() - m_startedOffset);
+-        else
++        if (LANDED && LANDED != m_startedColumn)
+             SCROLLING->focusColumn(LANDED);
+     } else {
+-        SCROLLING->moveTape(Δ);
++        const double PRIMARY = SCROLLING->primaryViewportSize();
++        SCROLLING->setTapeOffset(PROJECTED * PRIMARY, false, false);
+         const auto COL = SCROLLING->getColumnAtViewportCenter();
+         if (COL && !COL->targetDatas.empty() && COL->targetDatas.front()->target) {
+             if (const auto W = COL->targetDatas.front()->target->window(); W)
+diff --git a/src/managers/input/trackpad/gestures/ScrollMoveGesture.hpp b/src/managers/input/trackpad/gestures/ScrollMoveGesture.hpp
+index 26e51e0..8cfd01b 100644
+--- a/src/managers/input/trackpad/gestures/ScrollMoveGesture.hpp
++++ b/src/managers/input/trackpad/gestures/ScrollMoveGesture.hpp
+@@ -1,27 +1,42 @@
+ #pragma once
+ 
+ #include "ITrackpadGesture.hpp"
++#include "../../../../desktop/DesktopTypes.hpp"
++#include "../../../../helpers/signal/Signal.hpp"
+ 
++#include <chrono>
+ #include <cstdint>
+ 
+ namespace Layout::Tiled {
+     struct SColumnData;
++    struct SScrollingData;
+ }
+ 
+ class CScrollMoveTrackpadGesture : public ITrackpadGesture {
+   public:
+-    CScrollMoveTrackpadGesture()          = default;
+-    virtual ~CScrollMoveTrackpadGesture() = default;
++    CScrollMoveTrackpadGesture() = default;
++    virtual ~CScrollMoveTrackpadGesture();
+ 
+     virtual void begin(const ITrackpadGesture::STrackpadGestureBegin& e);
+     virtual void update(const ITrackpadGesture::STrackpadGestureUpdate& e);
+     virtual void end(const ITrackpadGesture::STrackpadGestureEnd& e);
+ 
+   private:
+-    bool                           m_wasScrollingLayout = false;
+-    bool                           m_hasLastUpdate      = false;
+-    uint32_t                       m_lastUpdateTimeMs   = 0;
+-    double                         m_velocity           = 0.0;
+-    double                         m_startedOffset      = 0.0;
+-    WP<Layout::Tiled::SColumnData> m_startedColumn      = nullptr;
++    void                                  onRenderPre(PHLMONITOR pMonitor);
++    void                                  clearStartedGestureActive();
++
++    bool                                  m_wasScrollingLayout = false;
++    bool                                  m_hasLastUpdate      = false;
++    uint32_t                              m_lastUpdateTimeMs   = 0;
++    double                                m_velocity           = 0.0;
++    double                                m_startedOffset      = 0.0;
++    double                                m_virtualOffset      = 0.0;
++    double                                m_targetOffset       = 0.0;
++    double                                m_displayedOffset    = 0.0;
++    std::chrono::steady_clock::time_point m_lastRenderTime{};
++    std::chrono::steady_clock::time_point m_lastInputWallTime{};
++    bool                                  m_hasLastRenderTime  = false;
++    CHyprSignalListener                   m_renderPreListener;
++    WP<Layout::Tiled::SColumnData>        m_startedColumn      = nullptr;
++    WP<Layout::Tiled::SScrollingData>     m_startedData        = nullptr;
+ };
+diff --git a/src/managers/input/trackpad/gestures/WorkspaceSwipeGesture.cpp b/src/managers/input/trackpad/gestures/WorkspaceSwipeGesture.cpp
+index a0ff175..11678f8 100644
+--- a/src/managers/input/trackpad/gestures/WorkspaceSwipeGesture.cpp
++++ b/src/managers/input/trackpad/gestures/WorkspaceSwipeGesture.cpp
+@@ -22,8 +22,6 @@ void CWorkspaceSwipeGesture::begin(const ITrackpadGesture::STrackpadGestureBegin
+     cancel();
+     ITrackpadGesture::begin(e);
+ 
+-    static auto PSWIPENEW = CConfigValue<Config::INTEGER>("gestures:workspace_swipe_create_new");
+-
+     if (g_pSessionLockManager->isSessionLocked() || g_pUnifiedWorkspaceSwipe->isGestureInProgress())
+         return;
+ 
+@@ -31,15 +29,6 @@ void CWorkspaceSwipeGesture::begin(const ITrackpadGesture::STrackpadGestureBegin
+     if (!MONITOR)
+         return;
+ 
+-    int onMonitor = 0;
+-    for (auto const& w : State::Workspace::state()->workspaces()) {
+-        if (w->m_monitor == MONITOR && w->type() != Workspace::eWorkspaceType::SPECIAL)
+-            onMonitor++;
+-    }
+-
+-    if (onMonitor < 2 && !*PSWIPENEW)
+-        return; // disallow swiping when there's 1 workspace on a monitor
+-
+     if (g_pUnifiedWorkspaceSwipe->begin(MONITOR))
+         m_sessionID = g_pUnifiedWorkspaceSwipe->sessionID();
+ }
+diff --git a/src/output/Monitor.cpp b/src/output/Monitor.cpp
+index 0873f2e..4db52fa 100644
+--- a/src/output/Monitor.cpp
++++ b/src/output/Monitor.cpp
+@@ -129,7 +129,73 @@ static auto& auroraFrameCallbackTimers() {
+     return *map;
+ }
+ 
++struct SAuroraSupersampleState {
++    Vector2D physicalSize = {};
++    bool     active       = false;
++    bool     hw           = false;
++    int      config       = 0;
++};
++
++static auto& auroraSupersampleStates() {
++    static auto* map = new std::unordered_map<const CMonitor*, SAuroraSupersampleState>();
++    return *map;
++}
++
++static uint32_t s_auroraActiveSupersampleCount = 0;
++
++static void auroraSetMonitorSupersampleState(const CMonitor* monitor, const SAuroraSupersampleState& next) {
++    if (!monitor)
++        return;
++    auto&      states = auroraSupersampleStates();
++    auto       it     = states.find(monitor);
++    const bool was    = it != states.end() && it->second.active;
++    if (was != next.active) {
++        if (next.active)
++            ++s_auroraActiveSupersampleCount;
++        else if (s_auroraActiveSupersampleCount > 0)
++            --s_auroraActiveSupersampleCount;
++    }
++    states[monitor] = next;
++}
++
++bool auroraMonitorSupersampleActive(const CMonitor* monitor) {
++    if LIKELY (s_auroraActiveSupersampleCount == 0 || !monitor)
++        return false;
++    const auto& states = auroraSupersampleStates();
++    const auto  it     = states.find(monitor);
++    return it != states.end() && it->second.active;
++}
++
++bool auroraMonitorSupersampleHw(const CMonitor* monitor) {
++    if LIKELY (s_auroraActiveSupersampleCount == 0 || !monitor)
++        return false;
++    const auto& states = auroraSupersampleStates();
++    const auto  it     = states.find(monitor);
++    return it != states.end() && it->second.active && it->second.hw;
++}
++
++int auroraMonitorSupersampleConfig(const CMonitor* monitor) {
++    if (!monitor)
++        return 0;
++    const auto& states = auroraSupersampleStates();
++    const auto  it     = states.find(monitor);
++    return it != states.end() ? it->second.config : 0;
++}
++
++Vector2D auroraMonitorPhysicalSize(const CMonitor* monitor) {
++    if (!monitor)
++        return {};
++    const auto& states = auroraSupersampleStates();
++    const auto  it     = states.find(monitor);
++    if (it != states.end() && it->second.physicalSize.x > 0 && it->second.physicalSize.y > 0)
++        return it->second.physicalSize;
++    return monitor->m_pixelSize;
++}
++
+ void    auroraForgetMonitorRendererState(const void* monitor);
++void    auroraForgetMonitorSupersampleFB(const Monitor::CMonitor* monitor);
++bool    auroraIsWorkspaceSwipeGestureActive();
++bool    auroraIsScrollMoveGestureActive();
+ void    auroraClearOverlayForMonitor(Monitor::CMonitor* monitor, bool damageDst, bool setBackoff = false);
+ void    auroraResetOverlayTracking(const Monitor::CMonitor* monitor);
+ int64_t auroraMonitorIdleCallbackIntervalUs(const CMonitor* mon, const Time::steady_tp& now);
+@@ -143,6 +209,13 @@ CMonitor::~CMonitor() {
+         }
+         timers.erase(it);
+     }
++    auto& ssStates = auroraSupersampleStates();
++    if (auto it = ssStates.find(this); it != ssStates.end()) {
++        if (it->second.active && s_auroraActiveSupersampleCount > 0)
++            --s_auroraActiveSupersampleCount;
++        ssStates.erase(it);
++    }
++    auroraForgetMonitorSupersampleFB(this);
+     auroraForgetMonitorRendererState(this);
+     m_events.destroy.emit();
+     if (g_pHyprRenderer && g_pHyprRenderer->glBackend())
+@@ -1009,7 +1082,9 @@ bool CMonitor::applyMonitorRule(Config::CMonitorRule&& pMonitorRule) {
+     m_vrrActive = m_output->state->state().adaptiveSync // disabled here, will be tested in CConfigManager::ensureVRR()
+         || m_createdByUser;                             // wayland backend doesn't allow for disabling adaptive_sync
+ 
+-    m_pixelSize = m_size;
++    const Vector2D PHYSICAL_SIZE = m_size;
++    m_pixelSize                  = m_size;
++    auroraSetMonitorSupersampleState(this, {.physicalSize = PHYSICAL_SIZE, .active = false, .hw = false, .config = 0});
+ 
+     static constexpr auto formats10bit =
+         std::to_array<uint32_t>({DRM_FORMAT_XRGB2101010, DRM_FORMAT_XBGR2101010, DRM_FORMAT_ARGB2101010, DRM_FORMAT_ABGR2101010});
+@@ -1099,6 +1174,51 @@ bool CMonitor::applyMonitorRule(Config::CMonitorRule&& pMonitorRule) {
+         }
+     }
+ 
++    bool willBeMirror = isMirror();
++    {
++        const auto PMIRRORMON = State::monitorState()->query().relativeTo(Desktop::focusState()->monitor()).configString(pMonitorRule.m_mirrorOf).run();
++        if (PMIRRORMON != m_mirrorOf && !(PMIRRORMON && PMIRRORMON->isMirror()) && PMIRRORMON != m_self)
++            willBeMirror = (PMIRRORMON != nullptr);
++    }
++
++    static auto             PSUPERSAMPLE = CConfigValue<Config::INTEGER>("render:supersample_2x");
++    const int               ssCfg        = sc<int>(*PSUPERSAMPLE);
++    SAuroraSupersampleState ssState{.physicalSize = PHYSICAL_SIZE, .active = false, .hw = false, .config = ssCfg};
++    if (ssCfg != 0 && !willBeMirror && m_scale > 1.01f && m_scale < 1.99f && m_output && m_output->getBackend()->type() == Aquamarine::eBackendType::AQ_BACKEND_DRM) {
++        const Vector2D logicalSz = (PHYSICAL_SIZE / m_scale).round();
++        const Vector2D virtualPx = logicalSz * 2.0;
++        if (virtualPx.x > PHYSICAL_SIZE.x && virtualPx.y > PHYSICAL_SIZE.y && virtualPx.x <= 8192 && virtualPx.y <= 8192) {
++            ssState.active = true;
++            m_pixelSize    = virtualPx;
++            m_scale        = 2.0f;
++
++            if (ssCfg == 1) {
++                ssState.hw = true;
++                auroraSetMonitorSupersampleState(this, ssState);
++                if (m_state.test()) {
++                    LOG(Log::INFO, "Monitor {}: enabled hardware KMS plane 2x supersampling ({:X0} @ 2x -> {:X0})", m_name, m_pixelSize, PHYSICAL_SIZE);
++                } else {
++                    LOG(Log::INFO, "Monitor {}: hardware KMS plane scaling rejected ({:X0} -> {:X0}), falling back to 2-pass DCP-like GPU scanout", m_name, m_pixelSize,
++                        PHYSICAL_SIZE);
++                    ssState.hw = false;
++                    auroraSetMonitorSupersampleState(this, ssState);
++                    m_state.updateSwapchain();
++                }
++            } else {
++                ssState.hw = false;
++                auroraSetMonitorSupersampleState(this, ssState);
++                LOG(Log::INFO, "Monitor {}: enabled GPU DCP-like 2x supersampling ({:X0} @ 2x -> {:X0})", m_name, m_pixelSize, PHYSICAL_SIZE);
++            }
++        } else {
++            auroraSetMonitorSupersampleState(this, ssState);
++        }
++    } else {
++        auroraSetMonitorSupersampleState(this, ssState);
++    }
++
++    if (!ssState.active || ssState.hw)
++        auroraForgetMonitorSupersampleFB(this);
++
+     m_output->scheduleFrame();
+ 
+     if (!m_state.commit())
+@@ -2157,6 +2277,12 @@ uint16_t CMonitor::isDSBlocked(bool full) {
+     static auto PNONSHADER     = CConfigValue<Config::INTEGER>("render:non_shader_cm");
+     const auto  PWORKSPACE     = m_activeWorkspace;
+ 
++    if (auroraMonitorSupersampleActive(this) || auroraIsWorkspaceSwipeGestureActive() || auroraIsScrollMoveGestureActive()) {
++        reasons |= DS_BLOCK_CANDIDATE;
++        if (!full)
++            return reasons;
++    }
++
+     // Fast reject for the hot render path; full=true callers still collect
+     // the remaining blockers for hyprctl/debug output below.
+     if (!canAttemptDirectScanoutFast()) {
+@@ -2556,6 +2682,9 @@ bool CMonitor::shouldUseSoftwareCursors() {
+     static auto PNOHW      = CConfigValue<Config::INTEGER>("cursor:no_hardware_cursors");
+     static auto PINVISIBLE = CConfigValue<Config::INTEGER>("cursor:invisible");
+ 
++    if (auroraMonitorSupersampleActive(this))
++        return true;
++
+     if (m_tearingState.activelyTearing)
+         return true;
+ 
+@@ -2964,9 +3093,16 @@ void CMonitorState::ensureBufferPresent() {
+     if (m_owner->m_output->state->needsReconfig())
+         auroraClearOverlayForMonitor(m_owner, false);
+ 
+-    if (STATE.buffer && !STATE.scanoutSrcBox && !STATE.scanoutDstBox && STATE.colorEncoding == Aquamarine::AQ_OUTPUT_COLOR_ENCODING_AUTO &&
++    const auto&               MODE        = STATE.mode ? STATE.mode : STATE.customMode;
++    const bool                HW_SS       = auroraMonitorSupersampleHw(m_owner) && m_owner->m_pixelSize.x > 0 && m_owner->m_pixelSize.y > 0;
++    const auto                TARGET_SIZE = HW_SS ? m_owner->m_pixelSize : (MODE ? MODE->pixelSize : Vector2D{});
++    const std::optional<CBox> TARGET_DST =
++        (HW_SS && MODE && MODE->pixelSize.x > 0 && MODE->pixelSize.y > 0) ? std::optional<CBox>{CBox{{0.0, 0.0}, MODE->pixelSize}} : std::nullopt;
++
++    if (STATE.buffer && !STATE.scanoutSrcBox && STATE.scanoutDstBox == TARGET_DST && STATE.colorEncoding == Aquamarine::AQ_OUTPUT_COLOR_ENCODING_AUTO &&
+         STATE.colorRange == Aquamarine::AQ_OUTPUT_COLOR_RANGE_AUTO) {
+-        if (const auto params = STATE.buffer->dmabuf(); params.success && params.format == m_owner->m_drmFormat)
++        if (const auto params = STATE.buffer->dmabuf();
++            params.success && params.format == m_owner->m_drmFormat && (TARGET_SIZE == Vector2D{} || STATE.buffer->size == TARGET_SIZE))
+             return;
+     }
+ 
+@@ -2974,7 +3110,7 @@ void CMonitorState::ensureBufferPresent() {
+     // where we test modes and buffers
+     LOG(Log::DEBUG, "CMonitorState::ensureBufferPresent: no buffer, mismatched format, or active scanout state, attaching one from the swapchain for modeset being possible");
+     auroraClearOverlayForMonitor(m_owner, false);
+-    m_owner->m_output->state->setScanoutGeometry(std::nullopt, std::nullopt);
++    m_owner->m_output->state->setScanoutGeometry(std::nullopt, TARGET_DST);
+     m_owner->m_output->state->setColorEncoding(Aquamarine::AQ_OUTPUT_COLOR_ENCODING_AUTO);
+     m_owner->m_output->state->setColorRange(Aquamarine::AQ_OUTPUT_COLOR_RANGE_AUTO);
+     m_owner->m_output->state->setBuffer(m_owner->m_output->swapchain->next(nullptr));
+@@ -3017,14 +3153,18 @@ bool CMonitorState::updateSwapchain() {
+         return true;
+     }
+ 
+-    if (OPTIONS.format == m_owner->m_drmFormat && OPTIONS.scanout && OPTIONS.length == 3 && OPTIONS.size == MODE->pixelSize)
++    const Vector2D TARGET_SIZE = (auroraMonitorSupersampleHw(m_owner) && m_owner->m_pixelSize.x > 0 && m_owner->m_pixelSize.y > 0)
++        ? m_owner->m_pixelSize
++        : MODE->pixelSize;
++
++    if (OPTIONS.format == m_owner->m_drmFormat && OPTIONS.scanout && OPTIONS.length == 3 && OPTIONS.size == TARGET_SIZE)
+         return true;
+ 
+     auto options    = OPTIONS;
+     options.format  = m_owner->m_drmFormat;
+     options.scanout = true;
+     options.length  = 3;
+-    options.size    = MODE->pixelSize;
++    options.size    = TARGET_SIZE;
+     return m_owner->m_output->swapchain->reconfigure(options);
+ }
+ void CMonitorState::applyModeWithSwapchain(const SP<Aquamarine::SOutputMode>& mode) {
+diff --git a/src/render/OpenGL.cpp b/src/render/OpenGL.cpp
+index 3b8d1e2..15bdee5 100644
+--- a/src/render/OpenGL.cpp
++++ b/src/render/OpenGL.cpp
+@@ -72,6 +72,44 @@ using namespace Desktop::View;
+ using namespace Render;
+ using namespace Render::GL;
+ 
++bool auroraMonitorSupersampleActive(const Monitor::CMonitor* monitor);
++bool auroraMonitorSupersampleHw(const Monitor::CMonitor* monitor);
++
++namespace {
++    struct SAuroraSupersampleGL {
++        bool   attempted = false;
++        bool   ready     = false;
++        GLuint prog      = 0;
++        GLuint vao       = 0;
++        GLuint vbo       = 0;
++        GLint  uTex      = -1;
++        GLint  uSrcSize  = -1;
++        GLint  uDstSize  = -1;
++        GLint  uAxis     = -1;
++        GLint  uFilter   = -1;
++        GLint  uInLin    = -1;
++        GLint  uOutLin   = -1;
++    } s_auroraSupersampleGL;
++
++    auto& auroraSupersampleHorizFBs() {
++        static auto* map = new std::unordered_map<const Monitor::CMonitor*, SP<IFramebuffer>>();
++        return *map;
++    }
++}
++
++void auroraForgetMonitorSupersampleFB(const Monitor::CMonitor* monitor) {
++    if (!monitor)
++        return;
++    auto& fbs = auroraSupersampleHorizFBs();
++    auto  it  = fbs.find(monitor);
++    if (it == fbs.end())
++        return;
++    if (g_pHyprOpenGL)
++        g_pHyprOpenGL->makeEGLCurrent();
++    it->second.reset();
++    fbs.erase(it);
++}
++
+ CBox Render::GL::resolveBlurUV(const CBox& destinationBox, const Vector2D& textureSize) {
+     if (textureSize.x <= 0.0 || textureSize.y <= 0.0)
+         return {};
+@@ -463,6 +501,18 @@ CHyprOpenGLImpl::CHyprOpenGLImpl() : m_drmFD(g_pCompositor->m_drmRenderNode.fd >
+ 
+ CHyprOpenGLImpl::~CHyprOpenGLImpl() {
+     m_monitorBGFBs.clear();
++    auroraSupersampleHorizFBs().clear();
++    if (s_auroraSupersampleGL.ready) {
++        if (m_eglDisplay && m_eglContext != EGL_NO_CONTEXT)
++            makeEGLCurrent();
++        if (s_auroraSupersampleGL.prog)
++            glDeleteProgram(s_auroraSupersampleGL.prog);
++        if (s_auroraSupersampleGL.vao)
++            glDeleteVertexArrays(1, &s_auroraSupersampleGL.vao);
++        if (s_auroraSupersampleGL.vbo)
++            glDeleteBuffers(1, &s_auroraSupersampleGL.vbo);
++    }
++    s_auroraSupersampleGL = {};
+ 
+     // Release the context before destroying it and terminating the display:
+     // NVIDIA's EGL crashes in eglReleaseThread() if the thread still holds a
+@@ -852,7 +902,7 @@ void auroraSnapOutFBDamage(Render::CRenderContext& ctx, CRegion& damage, const C
+         return;
+ 
+     const auto PMONITOR = ctx.m_data.pMonitor;
+-    if (PMONITOR->m_transform != WL_OUTPUT_TRANSFORM_NORMAL || ctx.m_data.mouseZoomFactor != 1.0F)
++    if (PMONITOR->m_transform != WL_OUTPUT_TRANSFORM_NORMAL || ctx.m_data.mouseZoomFactor != 1.0F || auroraMonitorSupersampleActive(PMONITOR.get()))
+         return;
+ 
+     const int monW = sc<int>(std::round(PMONITOR->m_transformedSize.x));
+@@ -922,6 +972,101 @@ void auroraSnapOutFBDamage(Render::CRenderContext& ctx, CRegion& damage, const C
+     damage = snapped;
+ }
+ 
++void auroraSnapSmallOpaqueOutFBDamage(Render::CRenderContext& ctx, CRegion& damage, const CRegion& avoidRegion) {
++    if (ctx.m_mode != RENDER_MODE_NORMAL || ctx.m_gl.offloadedFramebuffer || ctx.m_gl.fakeFrame || ctx.readOnlyEffects() || !ctx.m_data.pMonitor || !ctx.m_data.outFB)
++        return;
++
++    const auto PMONITOR = ctx.m_data.pMonitor;
++    if (PMONITOR->m_transform != WL_OUTPUT_TRANSFORM_NORMAL || ctx.m_data.mouseZoomFactor != 1.0F || auroraMonitorSupersampleActive(PMONITOR.get()))
++        return;
++
++    const int monW = sc<int>(std::round(PMONITOR->m_transformedSize.x));
++    const int monH = sc<int>(std::round(PMONITOR->m_transformedSize.y));
++    if (monW <= 0 || monH <= 0 || ctx.m_data.outFB->m_size != PMONITOR->m_transformedSize)
++        return;
++
++    CRegion clipped = damage.copy().intersect(CBox{0.0, 0.0, sc<double>(monW), sc<double>(monH)});
++    if (clipped.empty())
++        return;
++
++    int64_t       damageArea = 0;
++    const int64_t monArea    = sc<int64_t>(monW) * sc<int64_t>(monH);
++    clipped.forEachRect([&damageArea](const auto& RECT) {
++        const int64_t rw = sc<int64_t>(RECT.x2) - sc<int64_t>(RECT.x1);
++        const int64_t rh = sc<int64_t>(RECT.y2) - sc<int64_t>(RECT.y1);
++        if (rw > 0 && rh > 0)
++            damageArea += rw * rh;
++    });
++
++    if (damageArea < sc<int64_t>(64 * 64) || damageArea * 4 >= monArea)
++        return;
++
++    const bool hasAvoid = !avoidRegion.empty();
++    auto       stripClear = [&avoidRegion, hasAvoid](int sx, int sy, int sw, int sh) {
++        if (!hasAvoid || sw <= 0 || sh <= 0)
++            return true;
++        return avoidRegion.copy().intersect(CBox{sc<double>(sx), sc<double>(sy), sc<double>(sw), sc<double>(sh)}).empty();
++    };
++
++    CRegion snapped;
++    bool    allTileAligned = true;
++    clipped.forEachRect([&snapped, &stripClear, &allTileAligned, monW, monH](const auto& RECT) {
++        int x1 = RECT.x1;
++        int y1 = RECT.y1;
++        int x2 = RECT.x2;
++        int y2 = RECT.y2;
++        if (x2 <= x1 || y2 <= y1)
++            return;
++
++        const int candX1 = std::max(0, x1 & ~31);
++        if (candX1 < x1 && stripClear(candX1, y1, x1 - candX1, y2 - y1))
++            x1 = candX1;
++
++        const int candX2 = std::min(monW, (x2 + 31) & ~31);
++        if (candX2 > x2 && stripClear(x2, y1, candX2 - x2, y2 - y1))
++            x2 = candX2;
++
++        const int candY1 = std::max(0, y1 & ~31);
++        if (candY1 < y1 && stripClear(x1, candY1, x2 - x1, y1 - candY1))
++            y1 = candY1;
++
++        const int candY2 = std::min(monH, (y2 + 31) & ~31);
++        if (candY2 > y2 && stripClear(x1, y2, x2 - x1, candY2 - y2))
++            y2 = candY2;
++
++        if ((x1 & 31) != 0 || (y1 & 31) != 0 || ((x2 & 31) != 0 && x2 != monW) || ((y2 & 31) != 0 && y2 != monH))
++            allTileAligned = false;
++
++        snapped.add(CBox{sc<double>(x1), sc<double>(y1), sc<double>(x2 - x1), sc<double>(y2 - y1)});
++    });
++
++    if (!allTileAligned)
++        return;
++
++    CRegion strip = snapped.copy();
++    strip.subtract(clipped);
++    if (strip.empty())
++        return;
++
++    if (hasAvoid && !strip.copy().intersect(avoidRegion).empty())
++        return;
++
++    int64_t snappedArea = 0;
++    snapped.forEachRect([&snappedArea, &allTileAligned, monW, monH](const auto& RECT) {
++        const int64_t rw = sc<int64_t>(RECT.x2) - sc<int64_t>(RECT.x1);
++        const int64_t rh = sc<int64_t>(RECT.y2) - sc<int64_t>(RECT.y1);
++        if (rw <= 0 || rh <= 0)
++            return;
++        snappedArea += rw * rh;
++        if ((RECT.x1 & 31) != 0 || (RECT.y1 & 31) != 0 || ((RECT.x2 & 31) != 0 && RECT.x2 != monW) || ((RECT.y2 & 31) != 0 && RECT.y2 != monH))
++            allTileAligned = false;
++    });
++    if (!allTileAligned || snappedArea * 2 > damageArea * 5)
++        return;
++
++    damage = snapped;
++}
++
+ void auroraPrepareMainFBForPass(Render::CRenderContext& ctx, const CRegion& passDamage, bool anyActiveLiveBlur, bool anyActivePrecomputeBlur, bool anyActivePreBlur,
+                                 bool anyActiveBackdropScope, bool anySafeCustom, bool anyUnsafeCustom, bool anyTransformedOrFB) {
+     if (ctx.m_mode != RENDER_MODE_NORMAL || ctx.m_gl.fakeFrame || ctx.readOnlyEffects() || !ctx.m_data.pMonitor)
+@@ -1230,6 +1375,14 @@ void CHyprOpenGLImpl::end(CRenderContext& ctx) {
+             size_t                                             postProcessCount = 0;
+             bool                                               finalCMComplete  = false;
+ 
++            const bool                      EXPAND_POST_PROCESS_DAMAGE = WANTS_FINAL_SHADER && auroraMonitorSupersampleActive(PMONITOR.get()) &&
++                !auroraMonitorSupersampleHw(PMONITOR.get()) && !ctx.m_gl.fakeFrame && ctx.m_data.outFB && finalTexture && finalTexture->m_size != ctx.m_data.outFB->m_size &&
++                !ctx.m_data.finalDamage.empty();
++            if (EXPAND_POST_PROCESS_DAMAGE) {
++                const CBox monBounds = {0, 0, m_renderData.pMonitor->m_transformedSize.x, m_renderData.pMonitor->m_transformedSize.y};
++                ctx.m_data.damage    = ctx.m_data.finalDamage.copy().expand(16).intersect(monBounds);
++            }
++
+             if (WANTS_FINAL_SHADER) {
+                 if (NEEDS_CM) {
+                     postProcessFBs[postProcessCount] = g_pHyprRenderer->getWorkBuffer(ctx);
+@@ -1279,15 +1432,295 @@ void CHyprOpenGLImpl::end(CRenderContext& ctx) {
+                 }
+             }
+ 
+-            g_pHyprRenderer->bindFB(ctx, ctx.m_data.outFB);
+-            setViewport(0, 0, PMONITOR->m_pixelSize.x, PMONITOR->m_pixelSize.y);
+-            g_pHyprRenderer->setProjectionType(ctx, RPT_OUTPUT);
+-            ctx.m_data.transformDamage = true;
++            if (EXPAND_POST_PROCESS_DAMAGE)
++                ctx.m_data.damage = ctx.m_data.finalDamage;
++
++            const bool                      IS_SUPERSAMPLE_GPU = auroraMonitorSupersampleActive(PMONITOR.get()) && !auroraMonitorSupersampleHw(PMONITOR.get()) &&
++                !ctx.m_gl.fakeFrame && ctx.m_data.outFB && finalTexture && finalTexture->m_size != ctx.m_data.outFB->m_size;
++            const auto&                     MON_DESC           = ctx.m_data.pMonitor->m_imageDescription->value();
++            const auto&                     SRC_DESC           = (finalTexture && finalTexture->m_imageDescription) ? finalTexture->m_imageDescription->value()
++                                                                                                                    : ctx.m_data.mainFB->imageDescription()->value();
++            const bool                      MON_IS_PLAIN_SRGB  = !MON_DESC.icc.present && MON_DESC.transferFunction == CM_TRANSFER_FUNCTION_SRGB;
++            const bool                      CM_SIMPLE_LIN2SRGB = NEEDS_CM && !finalCMComplete && MON_IS_PLAIN_SRGB &&
++                SRC_DESC.transferFunction == CM_TRANSFER_FUNCTION_EXT_LINEAR && MON_DESC.primaries == SRC_DESC.primaries;
++            const bool                      USE_SUPERSAMPLE_2PASS = IS_SUPERSAMPLE_GPU && PMONITOR->m_transform == WL_OUTPUT_TRANSFORM_NORMAL &&
++                ctx.m_data.mouseZoomFactor == 1.0f && MON_IS_PLAIN_SRGB && (!NEEDS_CM || finalCMComplete || CM_SIMPLE_LIN2SRGB);
++
++            auto trySupersampleDownscale = [&](SP<ITexture> srcTex, SP<IFramebuffer> outFB, const CRegion& srcDamage) -> bool {
++                if (!srcTex || !srcTex->ok() || !outFB || srcDamage.empty())
++                    return false;
++
++                if (!s_auroraSupersampleGL.ready) {
++                    if (s_auroraSupersampleGL.attempted)
++                        return false;
++                    s_auroraSupersampleGL.attempted = true;
++
++                    static const char* kVert = R"(#version 300 es
++in vec2 pos;
++out vec2 v_uv;
++void main() {
++    gl_Position = vec4(pos * 2.0 - 1.0, 0.0, 1.0);
++    v_uv = pos;
++}
++)";
++                    static const char* kFrag = R"(#version 300 es
++precision highp float;
++in vec2 v_uv;
++uniform sampler2D tex;
++uniform vec2  srcSize;
++uniform vec2  dstSize;
++uniform int   axis;
++uniform int   filterMode;
++uniform int   inLin;
++uniform int   outLin;
++layout(location = 0) out vec4 fragColor;
++
++const float PI = 3.14159265358979323846;
++
++float kernelWeight(float x, int mode) {
++    float ax = abs(x);
++    if (ax >= 2.0)
++        return 0.0;
++    if (mode == 1) {
++        if (ax < 1e-5)
++            return 1.0;
++        float px = PI * ax;
++        return (sin(px) / px) * (sin(px * 0.5) / (px * 0.5));
++    }
++    float B = (mode == 2) ? (1.0 / 3.0) : 0.0;
++    float C = (mode == 2) ? (1.0 / 3.0) : 0.5;
++    if (ax < 1.0)
++        return (((12.0 - 9.0 * B - 6.0 * C) * ax + (-18.0 + 12.0 * B + 6.0 * C)) * ax * ax + (6.0 - 2.0 * B)) / 6.0;
++    return ((((-B - 6.0 * C) * ax + (6.0 * B + 30.0 * C)) * ax + (-12.0 * B - 48.0 * C)) * ax + (8.0 * B + 24.0 * C)) / 6.0;
++}
++
++vec3 srgbToLinear(vec3 c) {
++    vec3 lo = c / 12.92;
++    vec3 hi = pow(max((c + 0.055) / 1.055, vec3(0.0)), vec3(2.4));
++    return mix(hi, lo, lessThanEqual(c, vec3(0.04045)));
++}
++
++vec3 linearToSrgb(vec3 c) {
++    c = clamp(c, 0.0, 1.0);
++    vec3 lo = c * 12.92;
++    vec3 hi = 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055;
++    return mix(hi, lo, lessThanEqual(c, vec3(0.0031308)));
++}
++
++void main() {
++    float scale    = (axis == 0) ? (srcSize.x / dstSize.x) : (srcSize.y / dstSize.y);
++    float invScale = 1.0 / scale;
++    float coord    = (axis == 0) ? (v_uv.x * srcSize.x - 0.5) : (v_uv.y * srcSize.y - 0.5);
++    int   base     = int(floor(coord));
++    int   maxIdx   = int((axis == 0) ? srcSize.x : srcSize.y) - 1;
++    int   otherIdx = clamp(int(floor((axis == 0) ? (v_uv.y * srcSize.y) : (v_uv.x * srcSize.x))), 0, int((axis == 0) ? srcSize.y : srcSize.x) - 1);
++    int   rad      = clamp(int(ceil(2.0 * scale)), 2, 4);
++
++    vec3  acc  = vec3(0.0);
++    float wSum = 0.0;
++    for (int i = -(rad - 1); i <= rad; ++i) {
++        int   si = base + i;
++        float w  = kernelWeight((float(si) - coord) * invScale, filterMode);
++        if (w == 0.0)
++            continue;
++        int   ci = clamp(si, 0, maxIdx);
++        ivec2 tc = (axis == 0) ? ivec2(ci, otherIdx) : ivec2(otherIdx, ci);
++        vec3  s  = texelFetch(tex, tc, 0).rgb;
++        if (inLin == 0)
++            s = srgbToLinear(s);
++        acc  += s * w;
++        wSum += w;
++    }
++    vec3 lin    = (abs(wSum) > 1e-6) ? (acc / wSum) : vec3(0.0);
++    vec3 outRgb = (outLin == 1) ? lin : linearToSrgb(lin);
++    fragColor   = vec4(outRgb, 1.0);
++}
++)";
++                    auto compileStage = [](GLenum type, const char* src) -> GLuint {
++                        GLuint s = glCreateShader(type);
++                        glShaderSource(s, 1, &src, nullptr);
++                        glCompileShader(s);
++                        GLint ok = 0;
++                        glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
++                        if (!ok) {
++                            char buf[512] = {};
++                            glGetShaderInfoLog(s, sizeof(buf) - 1, nullptr, buf);
++                            LOG(Log::ERR, "[supersample] shader compile error: {}", buf);
++                            glDeleteShader(s);
++                            return 0;
++                        }
++                        return s;
++                    };
++
++                    GLuint vs = compileStage(GL_VERTEX_SHADER, kVert);
++                    GLuint fs = compileStage(GL_FRAGMENT_SHADER, kFrag);
++                    if (!vs || !fs) {
++                        if (vs)
++                            glDeleteShader(vs);
++                        if (fs)
++                            glDeleteShader(fs);
++                        return false;
++                    }
++                    GLuint prog = glCreateProgram();
++                    glAttachShader(prog, vs);
++                    glAttachShader(prog, fs);
++                    glBindAttribLocation(prog, 0, "pos");
++                    glLinkProgram(prog);
++                    glDeleteShader(vs);
++                    glDeleteShader(fs);
++                    GLint ok = 0;
++                    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
++                    if (!ok) {
++                        glDeleteProgram(prog);
++                        return false;
++                    }
+ 
+-            if (NEEDS_CM && !finalCMComplete)
+-                renderTexture(ctx, finalTexture, finalBox, {.finalMonitorCM = true});
+-            else
+-                renderTexturePrimitive(ctx, finalTexture, finalBox);
++                    static const float quadVerts[8] = {0.f, 0.f, 0.f, 1.f, 1.f, 0.f, 1.f, 1.f};
++                    glGenVertexArrays(1, &s_auroraSupersampleGL.vao);
++                    glGenBuffers(1, &s_auroraSupersampleGL.vbo);
++                    glBindVertexArray(s_auroraSupersampleGL.vao);
++                    bindArrayBuffer(s_auroraSupersampleGL.vbo);
++                    glBufferData(GL_ARRAY_BUFFER, sizeof(quadVerts), quadVerts, GL_STATIC_DRAW);
++                    glEnableVertexAttribArray(0);
++                    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 2 * sizeof(float), nullptr);
++                    glBindVertexArray(0);
++                    bindArrayBuffer(0);
++
++                    s_auroraSupersampleGL.prog     = prog;
++                    s_auroraSupersampleGL.uTex     = glGetUniformLocation(prog, "tex");
++                    s_auroraSupersampleGL.uSrcSize = glGetUniformLocation(prog, "srcSize");
++                    s_auroraSupersampleGL.uDstSize = glGetUniformLocation(prog, "dstSize");
++                    s_auroraSupersampleGL.uAxis    = glGetUniformLocation(prog, "axis");
++                    s_auroraSupersampleGL.uFilter  = glGetUniformLocation(prog, "filterMode");
++                    s_auroraSupersampleGL.uInLin   = glGetUniformLocation(prog, "inLin");
++                    s_auroraSupersampleGL.uOutLin  = glGetUniformLocation(prog, "outLin");
++                    s_auroraSupersampleGL.ready    = true;
++                }
++
++                const int srcW = sc<int>(srcTex->m_size.x);
++                const int srcH = sc<int>(srcTex->m_size.y);
++                const int dstW = sc<int>(outFB->m_size.x);
++                const int dstH = sc<int>(outFB->m_size.y);
++                if (srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0)
++                    return false;
++
++                auto& horizFB = auroraSupersampleHorizFBs()[PMONITOR.get()];
++                if (!horizFB)
++                    horizFB = g_pHyprRenderer->createFB("supersample horiz");
++                if (!horizFB->isAllocated() || sc<int>(horizFB->m_size.x) != dstW || sc<int>(horizFB->m_size.y) != srcH) {
++                    if (!horizFB->alloc(dstW, srcH, DRM_FORMAT_ABGR16161616F)) {
++                        if (!horizFB->alloc(dstW, srcH, PMONITOR->m_drmFormat))
++                            return false;
++                    }
++                }
++
++                static auto PFILTER    = CConfigValue<Config::INTEGER>("render:supersample_filter");
++                const int   filterMode = std::clamp(sc<int>(*PFILTER), 0, 2);
++                const auto  srcTF      = srcTex->m_imageDescription ? srcTex->m_imageDescription->value().transferFunction : CM_TRANSFER_FUNCTION_SRGB;
++                const int   srcIsLin   = (srcTF == CM_TRANSFER_FUNCTION_EXT_LINEAR) ? 1 : 0;
++                const int   horizIsLin = (horizFB->m_drmFormat == DRM_FORMAT_ABGR16161616F) ? 1 : 0;
++
++                const double sx = sc<double>(dstW) / sc<double>(srcW);
++                const double sy = sc<double>(dstH) / sc<double>(srcH);
++
++                glUseProgram(s_auroraSupersampleGL.prog);
++                m_currentProgram = s_auroraSupersampleGL.prog;
++                glBindVertexArray(s_auroraSupersampleGL.vao);
++                setActiveTexture(GL_TEXTURE0);
++                glUniform1i(s_auroraSupersampleGL.uTex, 0);
++                glUniform1i(s_auroraSupersampleGL.uFilter, filterMode);
++                setCapStatus(GL_SCISSOR_TEST, true);
++
++                // Pass 1: Horizontal (srcW x srcH -> dstW x srcH)
++                g_pHyprRenderer->bindFB(ctx, horizFB);
++                setViewport(0, 0, dstW, srcH);
++                srcTex->bind();
++                srcTex->setTexParameter(GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++                srcTex->setTexParameter(GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++                srcTex->setTexParameter(GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++                srcTex->setTexParameter(GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++
++                glUniform2f(s_auroraSupersampleGL.uSrcSize, sc<float>(srcW), sc<float>(srcH));
++                glUniform2f(s_auroraSupersampleGL.uDstSize, sc<float>(dstW), sc<float>(srcH));
++                glUniform1i(s_auroraSupersampleGL.uAxis, 0);
++                glUniform1i(s_auroraSupersampleGL.uInLin, srcIsLin);
++                glUniform1i(s_auroraSupersampleGL.uOutLin, horizIsLin);
++
++                srcDamage.forEachRect([&](const auto& RECT) {
++                    const int x0 = std::clamp(sc<int>(std::floor(RECT.x1 * sx)) - 4, 0, dstW);
++                    const int x1 = std::clamp(sc<int>(std::ceil(RECT.x2 * sx)) + 4, 0, dstW);
++                    const int y0 = std::clamp(sc<int>(RECT.y1) - 14, 0, srcH);
++                    const int y1 = std::clamp(sc<int>(RECT.y2) + 14, 0, srcH);
++                    if (x1 > x0 && y1 > y0) {
++                        scissor(ctx, CBox{sc<double>(x0), sc<double>(y0), sc<double>(x1 - x0), sc<double>(y1 - y0)}, false);
++                        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
++                    }
++                });
++                srcTex->unbind();
++
++                // Pass 2: Vertical (dstW x srcH -> dstW x dstH)
++                g_pHyprRenderer->bindFB(ctx, outFB);
++                setViewport(0, 0, dstW, dstH);
++                auto horizTex = horizFB->getTexture();
++                horizTex->bind();
++                horizTex->setTexParameter(GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++                horizTex->setTexParameter(GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++                horizTex->setTexParameter(GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++                horizTex->setTexParameter(GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++
++                glUniform2f(s_auroraSupersampleGL.uSrcSize, sc<float>(dstW), sc<float>(srcH));
++                glUniform2f(s_auroraSupersampleGL.uDstSize, sc<float>(dstW), sc<float>(dstH));
++                glUniform1i(s_auroraSupersampleGL.uAxis, 1);
++                glUniform1i(s_auroraSupersampleGL.uInLin, horizIsLin);
++                glUniform1i(s_auroraSupersampleGL.uOutLin, 0);
++
++                srcDamage.forEachRect([&](const auto& RECT) {
++                    const int x0 = std::clamp(sc<int>(std::floor(RECT.x1 * sx)) - 4, 0, dstW);
++                    const int x1 = std::clamp(sc<int>(std::ceil(RECT.x2 * sx)) + 4, 0, dstW);
++                    const int y0 = std::clamp(sc<int>(std::floor(RECT.y1 * sy)) - 4, 0, dstH);
++                    const int y1 = std::clamp(sc<int>(std::ceil(RECT.y2 * sy)) + 4, 0, dstH);
++                    if (x1 > x0 && y1 > y0) {
++                        scissor(ctx, CBox{sc<double>(x0), sc<double>(y0), sc<double>(x1 - x0), sc<double>(y1 - y0)}, false);
++                        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
++                    }
++                });
++                horizTex->unbind();
++
++                glBindVertexArray(0);
++                glUseProgram(0);
++                m_currentProgram = 0;
++                scissor(ctx, nullptr);
++                setViewport(0, 0, PMONITOR->m_pixelSize.x, PMONITOR->m_pixelSize.y);
++                return true;
++            };
++
++            if (USE_SUPERSAMPLE_2PASS && trySupersampleDownscale(finalTexture, ctx.m_data.outFB, ctx.m_data.finalDamage)) {
++                // 2-pass separable linear-light DCP-like downscale completed directly into outFB
++            } else {
++                g_pHyprRenderer->bindFB(ctx, ctx.m_data.outFB);
++                setViewport(0, 0, IS_SUPERSAMPLE_GPU ? ctx.m_data.outFB->m_size.x : PMONITOR->m_pixelSize.x,
++                            IS_SUPERSAMPLE_GPU ? ctx.m_data.outFB->m_size.y : PMONITOR->m_pixelSize.y);
++                g_pHyprRenderer->setProjectionType(ctx, RPT_OUTPUT);
++                ctx.m_data.transformDamage = true;
++
++                if (IS_SUPERSAMPLE_GPU && PMONITOR->m_pixelSize.x > 0 && PMONITOR->m_pixelSize.y > 0) {
++                    const double sx = ctx.m_data.outFB->m_size.x / PMONITOR->m_pixelSize.x;
++                    const double sy = ctx.m_data.outFB->m_size.y / PMONITOR->m_pixelSize.y;
++                    if (PMONITOR->m_transform != WL_OUTPUT_TRANSFORM_NORMAL) {
++                        const auto TR = Math::wlTransformToHyprutils(Math::invertTransform(PMONITOR->m_transform));
++                        ctx.m_data.damage.transform(TR, PMONITOR->m_transformedSize.x, PMONITOR->m_transformedSize.y);
++                        ctx.m_data.transformDamage = false;
++                    }
++                    ctx.m_data.damage.scale({sx, sy});
++                    ctx.m_data.damage.expand(2);
++                    ctx.m_data.damage.intersect(CBox{0, 0, ctx.m_data.outFB->m_size.x, ctx.m_data.outFB->m_size.y});
++                }
++
++                if (NEEDS_CM && !finalCMComplete)
++                    renderTexture(ctx, finalTexture, finalBox, {.finalMonitorCM = true});
++                else
++                    renderTexturePrimitive(ctx, finalTexture, finalBox);
++            }
+ 
+             for (size_t i = 0; i < postProcessCount; ++i)
+                 postProcessFBs[i]->setImageDescription(savedDescriptions[i]);
+@@ -2191,6 +2624,9 @@ void CHyprOpenGLImpl::renderTextureMesh(CRenderContext& ctx, SP<ITexture> tex, c
+                 damageClip.intersect(data.clipRegion);
+         }
+ 
++        if (data.damage)
++            damageClip.intersect(*data.damage);
++
+         if (!damageClip.empty()) {
+             damageClip.forEachRect([this, &ctx, &vertices](const auto& RECT) {
+                 scissor(ctx, &RECT, ctx.m_data.transformDamage);
+@@ -2466,7 +2902,37 @@ void CHyprOpenGLImpl::renderBorder(CRenderContext& ctx, const CBox& box, const C
+     newBox.width += 2 * scaledBorderSize;
+     newBox.height += 2 * scaledBorderSize;
+ 
+-    float       round = data.round + (data.round == 0 ? 0 : scaledBorderSize);
++    float   round = data.round + (data.round == 0 ? 0 : scaledBorderSize);
++
++    // Compute the damaged border ring before binding shader/uniforms: border.glsl
++    // discards everything inside innerBox along straight edges (smallest > thick)
++    // and only paints inside the four (data.round + 2) px corner squares.
++    CRegion borderRegion = ctx.m_data.damage.copy().intersect(newBox);
++    if (innerBox.rot == 0.0F) {
++        const double ix1 = std::ceil(innerBox.x);
++        const double iy1 = std::ceil(innerBox.y);
++        const double ix2 = std::floor(innerBox.x + innerBox.width);
++        const double iy2 = std::floor(innerBox.y + innerBox.height);
++        if (ix2 > ix1 && iy2 > iy1) {
++            CRegion interior{CBox{ix1, iy1, ix2 - ix1, iy2 - iy1}};
++            if (data.round > 0) {
++                const double cornerPad = std::ceil(sc<double>(data.round) + 2.0);
++                interior.subtract(CBox{ix1, iy1, cornerPad, cornerPad});
++                interior.subtract(CBox{ix2 - cornerPad, iy1, cornerPad, cornerPad});
++                interior.subtract(CBox{ix1, iy2 - cornerPad, cornerPad, cornerPad});
++                interior.subtract(CBox{ix2 - cornerPad, iy2 - cornerPad, cornerPad, cornerPad});
++            }
++            borderRegion.subtract(interior);
++        }
++    } else {
++        borderRegion.subtract(innerBox.copy().expand(-scaledBorderSize - round));
++    }
++
++    if (ctx.m_data.clipBox.width != 0 && ctx.m_data.clipBox.height != 0)
++        borderRegion.intersect(ctx.m_data.clipBox);
++
++    if (borderRegion.empty())
++        return;
+ 
+     const auto& glMatrix = g_pHyprRenderer->projectBoxToTarget(ctx, newBox);
+ 
+@@ -2502,20 +2968,10 @@ void CHyprOpenGLImpl::renderBorder(CRenderContext& ctx, const CBox& box, const C
+ 
+     glBindVertexArray(shader->getUniformLocation(SHADER_SHADER_VAO));
+ 
+-    // calculate the border's region, which we need to render over. No need to run the shader on
+-    // things outside there
+-    CRegion borderRegion = ctx.m_data.damage.copy().intersect(newBox);
+-    borderRegion.subtract(innerBox.copy().expand(-scaledBorderSize - round));
+-
+-    if (ctx.m_data.clipBox.width != 0 && ctx.m_data.clipBox.height != 0)
+-        borderRegion.intersect(ctx.m_data.clipBox);
+-
+-    if (!borderRegion.empty()) {
+-        borderRegion.forEachRect([this, &ctx](const auto& RECT) {
+-            scissor(ctx, &RECT, ctx.m_data.transformDamage);
+-            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+-        });
+-    }
++    borderRegion.forEachRect([this, &ctx](const auto& RECT) {
++        scissor(ctx, &RECT, ctx.m_data.transformDamage);
++        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
++    });
+ 
+     glBindVertexArray(0);
+ 
+@@ -2549,7 +3005,34 @@ void CHyprOpenGLImpl::renderBorder(CRenderContext& ctx, const CBox& box, const C
+     newBox.width += 2 * scaledBorderSize;
+     newBox.height += 2 * scaledBorderSize;
+ 
+-    float       round = data.round + (data.round == 0 ? 0 : scaledBorderSize);
++    float   round = data.round + (data.round == 0 ? 0 : scaledBorderSize);
++
++    CRegion borderRegion = ctx.m_data.damage.copy().intersect(newBox);
++    if (innerBox.rot == 0.0F) {
++        const double ix1 = std::ceil(innerBox.x);
++        const double iy1 = std::ceil(innerBox.y);
++        const double ix2 = std::floor(innerBox.x + innerBox.width);
++        const double iy2 = std::floor(innerBox.y + innerBox.height);
++        if (ix2 > ix1 && iy2 > iy1) {
++            CRegion interior{CBox{ix1, iy1, ix2 - ix1, iy2 - iy1}};
++            if (data.round > 0) {
++                const double cornerPad = std::ceil(sc<double>(data.round) + 2.0);
++                interior.subtract(CBox{ix1, iy1, cornerPad, cornerPad});
++                interior.subtract(CBox{ix2 - cornerPad, iy1, cornerPad, cornerPad});
++                interior.subtract(CBox{ix1, iy2 - cornerPad, cornerPad, cornerPad});
++                interior.subtract(CBox{ix2 - cornerPad, iy2 - cornerPad, cornerPad, cornerPad});
++            }
++            borderRegion.subtract(interior);
++        }
++    } else {
++        borderRegion.subtract(innerBox.copy().expand(-scaledBorderSize - round));
++    }
++
++    if (ctx.m_data.clipBox.width != 0 && ctx.m_data.clipBox.height != 0)
++        borderRegion.intersect(ctx.m_data.clipBox);
++
++    if (borderRegion.empty())
++        return;
+ 
+     const auto& glMatrix = g_pHyprRenderer->projectBoxToTarget(ctx, newBox);
+ 
+@@ -2588,20 +3071,10 @@ void CHyprOpenGLImpl::renderBorder(CRenderContext& ctx, const CBox& box, const C
+ 
+     glBindVertexArray(shader->getUniformLocation(SHADER_SHADER_VAO));
+ 
+-    // calculate the border's region, which we need to render over. No need to run the shader on
+-    // things outside there
+-    CRegion borderRegion = ctx.m_data.damage.copy().intersect(newBox);
+-    borderRegion.subtract(innerBox.copy().expand(-scaledBorderSize - round));
+-
+-    if (ctx.m_data.clipBox.width != 0 && ctx.m_data.clipBox.height != 0)
+-        borderRegion.intersect(ctx.m_data.clipBox);
+-
+-    if (!borderRegion.empty()) {
+-        borderRegion.forEachRect([this, &ctx](const auto& RECT) {
+-            scissor(ctx, &RECT, ctx.m_data.transformDamage);
+-            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+-        });
+-    }
++    borderRegion.forEachRect([this, &ctx](const auto& RECT) {
++        scissor(ctx, &RECT, ctx.m_data.transformDamage);
++        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
++    });
+ 
+     glBindVertexArray(0);
+     blend(BLEND);
+@@ -2626,6 +3099,64 @@ void CHyprOpenGLImpl::renderRoundedShadow(CRenderContext& ctx, const CBox& box,
+     CBox newBox = box;
+     ctx.m_data.renderModif.applyToBox(newBox);
+ 
++    CRegion drawRegion;
++    if (ctx.m_data.clipBox.width != 0 && ctx.m_data.clipBox.height != 0) {
++        drawRegion = {ctx.m_data.clipBox.x, ctx.m_data.clipBox.y, ctx.m_data.clipBox.width, ctx.m_data.clipBox.height};
++        drawRegion.intersect(ctx.m_data.damage);
++    } else
++        drawRegion = ctx.m_data.damage;
++
++    if (newBox.rot == 0.0F)
++        drawRegion.intersect(newBox);
++
++    bool     hasCutout = false;
++    Vector2D cutoutTopLeft{-1.F, -1.F};
++    Vector2D cutoutBottomRight{-1.F, -1.F};
++    float    cutoutRadius = 0.F;
++
++    if (ctx.m_data.currentWindow) {
++        const auto PWINDOW = ctx.m_data.currentWindow.lock();
++        if (PWINDOW) {
++            if (const auto WINDOWBOX = PWINDOW->surfaceLogicalBox(); WINDOWBOX.has_value()) {
++                CBox scaledWindowBox = WINDOWBOX.value();
++
++                scaledWindowBox.translate(presentation.workspaceOffset + presentation.floatingOffset);
++                scaledWindowBox.translate(-m_renderData.pMonitor->m_position);
++                scaledWindowBox.scale(m_renderData.pMonitor->m_scale).round();
++                m_renderData.renderModif.applyToBox(scaledWindowBox);
++
++                cutoutTopLeft     = scaledWindowBox.pos() - newBox.pos();
++                cutoutBottomRight = cutoutTopLeft + scaledWindowBox.size();
++                cutoutRadius      = std::max(0.F, sc<float>(PWINDOW->presentation().rounding() * m_renderData.pMonitor->m_scale));
++                cutoutRadius      = std::round(cutoutRadius * m_renderData.renderModif.combinedScale());
++                hasCutout         = true;
++
++                if (scaledWindowBox.rot == 0.0F) {
++                    const double wx1 = std::ceil(scaledWindowBox.x);
++                    const double wy1 = std::ceil(scaledWindowBox.y);
++                    const double wx2 = std::floor(scaledWindowBox.x + scaledWindowBox.width);
++                    const double wy2 = std::floor(scaledWindowBox.y + scaledWindowBox.height);
++                    if (wx2 > wx1 && wy2 > wy1) {
++                        CRegion winInterior{CBox{wx1, wy1, wx2 - wx1, wy2 - wy1}};
++                        if (cutoutRadius > 0.F) {
++                            const double cornerPad = std::ceil(sc<double>(cutoutRadius) + 2.0);
++                            winInterior.subtract(CBox{wx1, wy1, cornerPad, cornerPad});
++                            winInterior.subtract(CBox{wx2 - cornerPad, wy1, cornerPad, cornerPad});
++                            winInterior.subtract(CBox{wx1, wy2 - cornerPad, cornerPad, cornerPad});
++                            winInterior.subtract(CBox{wx2 - cornerPad, wy2 - cornerPad, cornerPad, cornerPad});
++                        }
++                        drawRegion.subtract(winInterior);
++                    }
++                } else {
++                    drawRegion.subtract(scaledWindowBox.copy().expand(-sc<int>(std::round(cutoutRadius))));
++                }
++            }
++        }
++    }
++
++    if (drawRegion.empty())
++        return;
++
+     static auto PSHADOWPOWER = CConfigValue<Config::INTEGER>("decoration:shadow:render_power");
+ 
+     const auto  SHADOWPOWER = std::clamp(sc<int>(*PSHADOWPOWER), 1, 4);
+@@ -2670,51 +3201,16 @@ void CHyprOpenGLImpl::renderRoundedShadow(CRenderContext& ctx, const CBox& box,
+     shader->setUniformFloat(SHADER_ROUNDING_POWER, roundingPower);
+     shader->setUniformFloat(SHADER_RANGE, range);
+     shader->setUniformFloat(SHADER_SHADOW_POWER, SHADOWPOWER);
+-    shader->setUniformFloat2(SHADER_WINDOW_TOP_LEFT, -1.F, -1.F);
+-    shader->setUniformFloat2(SHADER_WINDOW_BOTTOM_RIGHT, -1.F, -1.F);
+-    shader->setUniformFloat(SHADER_THICK, 0.F);
++    shader->setUniformFloat2(SHADER_WINDOW_TOP_LEFT, hasCutout ? sc<float>(cutoutTopLeft.x) : -1.F, hasCutout ? sc<float>(cutoutTopLeft.y) : -1.F);
++    shader->setUniformFloat2(SHADER_WINDOW_BOTTOM_RIGHT, hasCutout ? sc<float>(cutoutBottomRight.x) : -1.F, hasCutout ? sc<float>(cutoutBottomRight.y) : -1.F);
++    shader->setUniformFloat(SHADER_THICK, hasCutout ? cutoutRadius : 0.F);
+ 
+     glBindVertexArray(shader->getUniformLocation(SHADER_SHADER_VAO));
+ 
+-    CRegion drawRegion;
+-
+-    if (ctx.m_data.clipBox.width != 0 && ctx.m_data.clipBox.height != 0) {
+-        drawRegion = {ctx.m_data.clipBox.x, ctx.m_data.clipBox.y, ctx.m_data.clipBox.width, ctx.m_data.clipBox.height};
+-        drawRegion.intersect(ctx.m_data.damage);
+-    } else
+-        drawRegion = ctx.m_data.damage;
+-
+-    if (ctx.m_data.currentWindow) {
+-        const auto PWINDOW = ctx.m_data.currentWindow.lock();
+-        if (PWINDOW) {
+-            if (const auto WINDOWBOX = PWINDOW->surfaceLogicalBox(); WINDOWBOX.has_value()) {
+-                CBox scaledWindowBox = WINDOWBOX.value();
+-
+-                scaledWindowBox.translate(presentation.workspaceOffset + presentation.floatingOffset);
+-                scaledWindowBox.translate(-m_renderData.pMonitor->m_position);
+-                scaledWindowBox.scale(m_renderData.pMonitor->m_scale).round();
+-                m_renderData.renderModif.applyToBox(scaledWindowBox);
+-
+-                const auto cutoutTopLeft     = scaledWindowBox.pos() - newBox.pos();
+-                const auto cutoutBottomRight = cutoutTopLeft + scaledWindowBox.size();
+-
+-                float      cutoutRadius = std::max(0.F, sc<float>(PWINDOW->presentation().rounding() * m_renderData.pMonitor->m_scale));
+-                cutoutRadius            = std::round(cutoutRadius * m_renderData.renderModif.combinedScale());
+-
+-                shader->setUniformFloat2(SHADER_WINDOW_TOP_LEFT, sc<float>(cutoutTopLeft.x), sc<float>(cutoutTopLeft.y));
+-                shader->setUniformFloat2(SHADER_WINDOW_BOTTOM_RIGHT, sc<float>(cutoutBottomRight.x), sc<float>(cutoutBottomRight.y));
+-                shader->setUniformFloat(SHADER_THICK, cutoutRadius);
+-
+-                drawRegion.subtract(scaledWindowBox.copy().expand(-sc<int>(std::round(cutoutRadius))));
+-            }
+-        }
+-    }
+-
+-    if (!drawRegion.empty())
+-        drawRegion.forEachRect([this, &ctx](const auto& RECT) {
+-            scissor(ctx, &RECT, ctx.m_data.transformDamage);
+-            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+-        });
++    drawRegion.forEachRect([this, &ctx](const auto& RECT) {
++        scissor(ctx, &RECT, ctx.m_data.transformDamage);
++        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
++    });
+ 
+     glBindVertexArray(0);
+ }
+@@ -2852,6 +3348,9 @@ void CHyprOpenGLImpl::destroyMonitorResources(PHLMONITORREF pMonitor) {
+         g_pHyprOpenGL->m_monitorBGFBs.erase(TEXIT);
+     }
+ 
++    if (const auto mon = pMonitor.lock())
++        auroraForgetMonitorSupersampleFB(mon.get());
++
+     if (pMonitor)
+         LOG(Log::DEBUG, "Monitor {} -> destroyed all render data", pMonitor->m_name);
+ }
+diff --git a/src/render/Renderer.cpp b/src/render/Renderer.cpp
+index e43a641..15ae474 100644
+--- a/src/render/Renderer.cpp
++++ b/src/render/Renderer.cpp
+@@ -93,6 +93,21 @@ using namespace Hyprutils::Utils;
+ using namespace Hyprutils::OS;
+ using enum NContentType::eContentType;
+ using namespace NColorManagement;
++
++bool                    auroraMonitorSupersampleActive(const Monitor::CMonitor* monitor);
++bool                    auroraMonitorSupersampleHw(const Monitor::CMonitor* monitor);
++Vector2D                auroraMonitorPhysicalSize(const Monitor::CMonitor* monitor);
++bool                    auroraIsWorkspaceSwipeActiveOnMonitor(PHLMONITOR pMonitor);
++std::optional<Vector2D> auroraWorkspaceSwipeVirtualNeighborOffset(PHLWORKSPACE ws, PHLMONITOR pMonitor);
++
++namespace {
++    struct SAuroraLayerRenderOverride {
++        Vector2D offset  = {};
++        CBox     clipBox = {};
++        bool     active  = false;
++    };
++    SAuroraLayerRenderOverride s_auroraLayerOverride;
++}
+ using namespace Desktop::View;
+ using namespace Render;
+ 
+@@ -1260,7 +1275,8 @@ void IHyprRenderer::renderLayer(CRenderContext& ctx, PHLLS pLayer, PHLMONITOR pM
+ 
+     TRACY_GPU_ZONE("RenderLayer");
+ 
+-    const auto                       REALPOS = pLayer->position(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
++    const auto                       REALPOS =
++        pLayer->position(Desktop::View::IGeometric::GEOMETRIC_CURRENT) + (s_auroraLayerOverride.active ? s_auroraLayerOverride.offset : Vector2D{});
+     const auto                       REALSIZ = pLayer->size(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
+ 
+     CSurfacePassElement::SRenderData renderdata = {pMonitor, time, REALPOS};
+@@ -1273,7 +1289,9 @@ void IHyprRenderer::renderLayer(CRenderContext& ctx, PHLLS pLayer, PHLMONITOR pM
+     renderdata.pLS                              = pLayer;
+     renderdata.blockBlurOptimization            = pLayer->m_layer == ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM || pLayer->m_layer == ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND;
+ 
+-    renderdata.clipBox = CBox{0, 0, pMonitor->m_size.x, pMonitor->m_size.y}.scale(pMonitor->m_scale).round();
++    renderdata.clipBox = (s_auroraLayerOverride.active && !s_auroraLayerOverride.clipBox.empty())
++        ? s_auroraLayerOverride.clipBox
++        : CBox{0, 0, pMonitor->m_size.x, pMonitor->m_size.y}.scale(pMonitor->m_scale).round();
+     if (renderdata.blur && pLayer->m_ruleApplicator->ignoreAlpha().hasValue()) {
+         renderdata.discardMode |= DISCARD_ALPHA;
+         renderdata.discardOpacity = pLayer->m_ruleApplicator->ignoreAlpha().valueOrDefault();
+@@ -1476,20 +1494,101 @@ void IHyprRenderer::renderAllClientsForWorkspace(CRenderContext& ctx, PHLMONITOR
+         return;
+     }
+ 
+-    const auto SHELL_WORKSPACE = mode == eSceneMode::MONITOR ? nullptr : pWorkspace;
++    const auto SHELL_WORKSPACE   = mode == eSceneMode::MONITOR ? nullptr : pWorkspace;
++    bool       hasWorkspaceSlide = false;
+     if LIKELY (sceneIncludesShell(mode) && !*PXPMODE) {
+-        renderMonitorBackground(ctx, pMonitor, time, SHELL_WORKSPACE, mode);
++        std::vector<Vector2D> slidingDesktopOffsets;
++        if (mode == eSceneMode::MONITOR && auroraIsWorkspaceSwipeActiveOnMonitor(pMonitor)) {
++            const auto pushUniqueOffset = [&slidingDesktopOffsets, pMonitor](const Vector2D& off) {
++                if (std::abs(off.x) >= pMonitor->m_size.x || std::abs(off.y) >= pMonitor->m_size.y)
++                    return;
++                for (const auto& existing : slidingDesktopOffsets) {
++                    if (std::abs(existing.x - off.x) < 1.0 && std::abs(existing.y - off.y) < 1.0)
++                        return;
++                }
++                slidingDesktopOffsets.push_back(off);
++            };
+ 
+-        Event::bus()->m_events.render.stage.emit({RENDER_POST_WALLPAPER, pMonitor, ctx});
++            for (auto const& ws : State::Workspace::state()->workspaces()) {
++                if (!ws || ws->type() == Workspace::eWorkspaceType::SPECIAL || ws->m_monitor != pMonitor || ws == pWorkspace)
++                    continue;
++                const bool sliding = ws->m_renderOffset->isBeingAnimated() || ws->m_forceRendering;
++                if (!sliding)
++                    continue;
++                if (ws->m_alpha->value() <= 0.F && !ws->m_forceRendering)
++                    continue;
+ 
+-        for (auto const& ls : pMonitor->m_layerSurfaceLayers[ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM]) {
+-            renderLayer(ctx, ls.lock(), pMonitor, time, false, false, mode != eSceneMode::MONITOR);
++                const Vector2D off = ws->m_renderOffset->value();
++                if (std::abs(off.x) > 0.01 || std::abs(off.y) > 0.01)
++                    hasWorkspaceSlide = true;
++
++                pushUniqueOffset(off);
++            }
++
++            if (pWorkspace && pWorkspace->type() != Workspace::eWorkspaceType::SPECIAL) {
++                const Vector2D activeOff = pWorkspace->m_renderOffset->value();
++                if (std::abs(activeOff.x) > 0.01 || std::abs(activeOff.y) > 0.01)
++                    hasWorkspaceSlide = true;
++
++                if (const auto virtOff = auroraWorkspaceSwipeVirtualNeighborOffset(pWorkspace, pMonitor); virtOff.has_value())
++                    pushUniqueOffset(*virtOff);
++
++                // Draw active desktop last so it stays cleanly on top of any tiny spring overshoot
++                pushUniqueOffset(activeOff);
++            }
++        }
++
++        if (hasWorkspaceSlide && !slidingDesktopOffsets.empty()) {
++            const double topReserved  = std::clamp(pMonitor->m_reservedArea.top(), 0.0, pMonitor->m_size.y);
++            const CBox   belowBarClip = CBox{0.0, topReserved, pMonitor->m_size.x, pMonitor->m_size.y - topReserved}.scale(pMonitor->m_scale).round();
++            const CBox   barClip      = CBox{0.0, 0.0, pMonitor->m_size.x, topReserved}.scale(pMonitor->m_scale).round();
++
++            // Crisp matte-black backdrop behind the sliding spaces (fills the gap & edge-bounce void)
++            CRectPassElement::SRectData gapBg;
++            gapBg.box   = belowBarClip;
++            gapBg.color = CHyprColor(0.F, 0.F, 0.F, 1.F);
++            addPassElement(ctx, makeUnique<CRectPassElement>(gapBg));
++
++            const auto  savedLayerOverride = s_auroraLayerOverride;
++            CScopeGuard restoreLayerOverride([savedLayerOverride] { s_auroraLayerOverride = savedLayerOverride; });
++
++            for (const auto& wsOff : slidingDesktopOffsets) {
++                s_auroraLayerOverride = {.offset = wsOff, .clipBox = belowBarClip, .active = true};
++                for (auto const& ls : pMonitor->m_layerSurfaceLayers[ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND]) {
++                    renderLayer(ctx, ls.lock(), pMonitor, time, false, false, false);
++                }
++                for (auto const& ls : pMonitor->m_layerSurfaceLayers[ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM]) {
++                    renderLayer(ctx, ls.lock(), pMonitor, time, false, false, false);
++                }
++            }
++
++            // Keep the static wallpaper strip directly behind the top menubar pinned so the bar never flickers
++            if (topReserved > 0.0) {
++                s_auroraLayerOverride = {.offset = {}, .clipBox = barClip, .active = true};
++                for (auto const& ls : pMonitor->m_layerSurfaceLayers[ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND]) {
++                    renderLayer(ctx, ls.lock(), pMonitor, time, false, false, false);
++                }
++            }
++
++            s_auroraLayerOverride = savedLayerOverride;
++
++            renderFadeouts(ctx, pMonitor, Desktop::FADEOUT_PLANE_LAYER_BACKGROUND, SHELL_WORKSPACE, mode);
++            Event::bus()->m_events.render.stage.emit({RENDER_POST_WALLPAPER, pMonitor, ctx});
++            renderFadeouts(ctx, pMonitor, Desktop::FADEOUT_PLANE_LAYER_BOTTOM, SHELL_WORKSPACE, mode);
++        } else {
++            renderMonitorBackground(ctx, pMonitor, time, SHELL_WORKSPACE, mode);
++
++            Event::bus()->m_events.render.stage.emit({RENDER_POST_WALLPAPER, pMonitor, ctx});
++
++            for (auto const& ls : pMonitor->m_layerSurfaceLayers[ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM]) {
++                renderLayer(ctx, ls.lock(), pMonitor, time, false, false, mode != eSceneMode::MONITOR);
++            }
++            renderFadeouts(ctx, pMonitor, Desktop::FADEOUT_PLANE_LAYER_BOTTOM, SHELL_WORKSPACE, mode);
+         }
+-        renderFadeouts(ctx, pMonitor, Desktop::FADEOUT_PLANE_LAYER_BOTTOM, SHELL_WORKSPACE, mode);
+     }
+ 
+-    // pre window pass
+-    if (preBlurQueued(ctx))
++    // pre window pass — avoid baking a mid-slide black gap into the cached static blurFB
++    if (!hasWorkspaceSlide && preBlurQueued(ctx))
+         addPassElement(ctx, makeUnique<CPreBlurElement>());
+ 
+     if UNLIKELY /* subjective? */ (Fullscreen::controller()->hasFullscreen(pWorkspace))
+@@ -2965,6 +3064,9 @@ namespace {
+         if (!pMonitor || !pMonitor->m_output || !pMonitor->m_output->state || !pMonitor->m_output->hasOverlayPlane())
+             return std::nullopt;
+ 
++        if (auroraMonitorSupersampleActive(pMonitor.get()))
++            return std::nullopt;
++
+         const bool isUnderlay = pMonitor->m_output->overlayIsUnderlay();
+         if (isUnderlay && auroraUnderlayDisabledByEnv())
+             return std::nullopt;
+@@ -4448,7 +4550,19 @@ void IHyprRenderer::renderMonitor(PHLMONITOR pMonitor, bool commit) {
+ 
+     Event::bus()->m_events.render.stage.emit({RENDER_POST, pMonitor, std::nullopt});
+ 
+-    pMonitor->m_output->state->addDamage(frameDamage);
++    if (auroraMonitorSupersampleActive(pMonitor.get()) && !auroraMonitorSupersampleHw(pMonitor.get()) && !frameDamage.empty() && pMonitor->m_pixelSize.x > 0 &&
++        pMonitor->m_pixelSize.y > 0) {
++        const Vector2D physSz = auroraMonitorPhysicalSize(pMonitor.get());
++        if (physSz.x > 0 && physSz.y > 0) {
++            CRegion outDamage = frameDamage;
++            outDamage.scale({physSz.x / pMonitor->m_pixelSize.x, physSz.y / pMonitor->m_pixelSize.y});
++            outDamage.expand(6);
++            outDamage.intersect(CBox{0, 0, physSz.x, physSz.y});
++            pMonitor->m_output->state->addDamage(outDamage);
++        } else
++            pMonitor->m_output->state->addDamage(frameDamage);
++    } else
++        pMonitor->m_output->state->addDamage(frameDamage);
+     if (commit && overlayCandidate.has_value()) {
+         if (!g_auroraOverlayFeedbackSent)
+             overlayCandidate->surface->presentFeedback(NOW, pMonitor);
+diff --git a/src/render/pass/Pass.cpp b/src/render/pass/Pass.cpp
+index 125f60f..f70228d 100644
+--- a/src/render/pass/Pass.cpp
++++ b/src/render/pass/Pass.cpp
+@@ -17,13 +17,17 @@
+ #include "RectPassElement.hpp"
+ #include "SurfacePassElement.hpp"
+ #include "BackdropScopePassElement.hpp"
++#include "BorderPassElement.hpp"
+ #include "macros.hpp"
+ 
+ using namespace Render;
+ 
+ bool auroraIsTextureFullyTransparent(const Render::ITexture* tex);
+ bool auroraIsActiveOverlayHoleWindow(const Monitor::CMonitor* monitor, const Desktop::View::CWindow* win);
+-void auroraSnapOutFBDamage(Render::CRenderContext& ctx, CRegion& damage, const CRegion& blurAvoidRegion);
++bool auroraMonitorSupersampleActive(const Monitor::CMonitor* monitor);
++bool auroraMonitorSupersampleHw(const Monitor::CMonitor* monitor);
++void auroraSnapOutFBDamage(Render::CRenderContext& ctx, CRegion& damage, const CRegion& avoidRegion);
++void auroraSnapSmallOpaqueOutFBDamage(Render::CRenderContext& ctx, CRegion& damage, const CRegion& avoidRegion);
+ void auroraPrepareMainFBForPass(Render::CRenderContext& ctx, const CRegion& passDamage, bool anyActiveLiveBlur, bool anyActivePrecomputeBlur, bool anyActivePreBlur,
+                                 bool anyActiveBackdropScope, bool anySafeCustom, bool anyUnsafeCustom, bool anyTransformedOrFB);
+ 
+@@ -215,53 +219,173 @@ CRegion CRenderPass::render(CRenderContext& ctx, const CRegion& damage_) {
+     }
+ 
+     // precompute the expanded live blur region for simplify() to use
+-    CRegion liveBlurRegion;
++    CRegion    liveBlurRegion;
++    CRegion    origBlurRegion;
++    const bool supersampleActive = pMonitor && auroraMonitorSupersampleActive(pMonitor.get());
++    const bool supersampleGpu    = supersampleActive && !auroraMonitorSupersampleHw(pMonitor.get());
+     if (willBlur && !*PDEBUGPASS) {
+         blurRegion.scale(pMonitor->m_scale);
++        if (supersampleGpu)
++            origBlurRegion = blurRegion.copy();
+ 
+         // save a copy for simplify's occlusion test before we mutate for damage expansion
+         liveBlurRegion = blurRegion.copy();
+         g_pHyprRenderer->expandBlurDamage(liveBlurRegion, 2.F);
+     }
+ 
+-    if (this == &ctx.m_pass && !*PDEBUGPASS) {
+-        CRegion snapAvoidRegion = liveBlurRegion.copy();
+-        if (willPrecomputeBlur && !precomputeBlurRegion.empty()) {
+-            CRegion scaledPre = precomputeBlurRegion.copy();
+-            scaledPre.scale(pMonitor->m_scale);
+-            snapAvoidRegion.add(scaledPre);
+-        }
+-        // Never let 32 px tile snapping expand window scroll damage into undamaged
+-        // custom elements (e.g. hyprbars titlebars, which attach/detach outFB stencil)
+-        // or transformed/framebuffer passes.
+-        for (const auto& el : m_passElements) {
+-            const auto elType = el.element->type();
+-            if (elType == EK_CUSTOM) {
+-                const char*            rawName = el.element->passName();
+-                const std::string_view name    = rawName ? std::string_view{rawName} : std::string_view{};
+-                if (name == "CAuroraUnderlayHolePassElement")
+-                    continue;
+-            } else if (elType != EK_TRANSFORMED_WINDOW && elType != EK_FRAMEBUFFER) {
+-                continue;
++    if (this == &ctx.m_pass && !*PDEBUGPASS && !supersampleActive && ctx.m_mode == RENDER_MODE_NORMAL && !ctx.m_gl.offloadedFramebuffer && !ctx.m_gl.fakeFrame &&
++        !ctx.readOnlyEffects() && pMonitor && ctx.m_data.outFB && pMonitor->m_transform == WL_OUTPUT_TRANSFORM_NORMAL && ctx.m_data.mouseZoomFactor == 1.0F &&
++        ctx.m_data.outFB->m_size == pMonitor->m_transformedSize) {
++        const CBox    monBounds{{}, pMonitor->m_transformedSize};
++        const int64_t monW       = sc<int64_t>(std::round(pMonitor->m_transformedSize.x));
++        const int64_t monH       = sc<int64_t>(std::round(pMonitor->m_transformedSize.y));
++        const int64_t monArea    = monW * monH;
++        CRegion       clippedDmg = m_damage.copy().intersect(monBounds);
++        int64_t       dmgArea    = 0;
++        clippedDmg.forEachRect([&dmgArea](const auto& RECT) {
++            const int64_t rw = sc<int64_t>(RECT.x2) - sc<int64_t>(RECT.x1);
++            const int64_t rh = sc<int64_t>(RECT.y2) - sc<int64_t>(RECT.y1);
++            if (rw > 0 && rh > 0)
++                dmgArea += rw * rh;
++        });
++
++        if (monArea > 0 && dmgArea >= sc<int64_t>(64 * 64) && dmgArea < monArea) {
++            CRegion snapAvoidRegion = liveBlurRegion.copy();
++            if (willPrecomputeBlur && !precomputeBlurRegion.empty()) {
++                CRegion scaledPre = precomputeBlurRegion.copy();
++                scaledPre.scale(pMonitor->m_scale);
++                snapAvoidRegion.add(scaledPre);
+             }
+ 
+-            const auto BB = el.element->boundingBox(ctx);
+-            if (!BB)
+-                continue;
++            if (dmgArea * 4 >= monArea) {
++                // >= 25% damage path: preserve existing snapping below bars while never
++                // expanding into undamaged custom elements (e.g. hyprbars titlebars)
++                // or transformed/framebuffer passes.
++                for (const auto& el : m_passElements) {
++                    const auto elType = el.element->type();
++                    if (elType == EK_CUSTOM) {
++                        const char*            rawName = el.element->passName();
++                        const std::string_view name    = rawName ? std::string_view{rawName} : std::string_view{};
++                        if (name == "CAuroraUnderlayHolePassElement")
++                            continue;
++                    } else if (elType != EK_TRANSFORMED_WINDOW && elType != EK_FRAMEBUFFER) {
++                        continue;
++                    }
+ 
+-            auto         scaled = BB->copy().scale(pMonitor->m_scale);
+-            const double x1     = std::floor(scaled.x);
+-            const double y1     = std::floor(scaled.y);
+-            const double x2     = std::ceil(scaled.x + scaled.w);
+-            const double y2     = std::ceil(scaled.y + scaled.h);
+-            if (x2 <= x1 || y2 <= y1)
+-                continue;
++                    const auto BB = el.element->boundingBox(ctx);
++                    if (!BB)
++                        continue;
++
++                    auto         scaled = BB->copy().scale(pMonitor->m_scale);
++                    const double x1     = std::floor(scaled.x);
++                    const double y1     = std::floor(scaled.y);
++                    const double x2     = std::ceil(scaled.x + scaled.w);
++                    const double y2     = std::ceil(scaled.y + scaled.h);
++                    if (x2 <= x1 || y2 <= y1)
++                        continue;
++
++                    const CBox elBox{x1, y1, x2 - x1, y2 - y1};
++                    if (clippedDmg.copy().intersect(elBox).empty())
++                        snapAvoidRegion.add(elBox);
++                }
++                auroraSnapOutFBDamage(ctx, m_damage, snapAvoidRegion);
++            } else if (!ctx.m_data.noSimplify && !willDisableSimplification &&
++                       !std::ranges::any_of(m_passElements, [](const auto& e) { return e.element->type() == EK_HINTS; })) {
++                // < 25% small/medium damage path (e.g. 60 Hz active desktop widgets /
++                // sub-window updates): snap to 32 px tile boundaries ONLY when the entire
++                // damage stays strictly inside damaged opaque surfaces and never touches
++                // any undamaged element (layer surfaces, borders, titlebars, background).
++                CRegion damagedOpaque;
++                for (const auto& el : m_passElements | std::views::reverse) {
++                    const auto elType = el.element->type();
++                    if (elType == EK_PRE_BLUR || elType == EK_CLEAR || elType == EK_BACKDROP_SCOPE)
++                        continue;
++                    if (elType == EK_CUSTOM) {
++                        const char*            rawName = el.element->passName();
++                        const std::string_view name    = rawName ? std::string_view{rawName} : std::string_view{};
++                        if (name == "CAuroraUnderlayHolePassElement")
++                            continue;
++                    }
+ 
+-            const CBox elBox{x1, y1, x2 - x1, y2 - y1};
+-            if (m_damage.copy().intersect(elBox).empty())
+-                snapAvoidRegion.add(elBox);
++                    if (elType == EK_BORDER) {
++                        const auto& bdata = sc<const CBorderPassElement*>(el.element.get())->m_data;
++                        if (bdata.borderSize >= 1 && bdata.box.width > 0 && bdata.box.height > 0 && bdata.box.rot == 0.0F) {
++                            const int scaledBorder = sc<int>(std::round(bdata.borderSize * pMonitor->m_scale));
++                            CBox      outerBox     = bdata.box;
++                            outerBox.x -= scaledBorder;
++                            outerBox.y -= scaledBorder;
++                            outerBox.width += 2 * scaledBorder;
++                            outerBox.height += 2 * scaledBorder;
++                            CRegion      borderRing{outerBox};
++                            const double bx1 = std::ceil(bdata.box.x);
++                            const double by1 = std::ceil(bdata.box.y);
++                            const double bx2 = std::floor(bdata.box.x + bdata.box.width);
++                            const double by2 = std::floor(bdata.box.y + bdata.box.height);
++                            if (bx2 > bx1 && by2 > by1) {
++                                CRegion interior{CBox{bx1, by1, bx2 - bx1, by2 - by1}};
++                                if (bdata.round > 0) {
++                                    const double pad = std::ceil(sc<double>(bdata.round) + 2.0);
++                                    interior.subtract(CBox{bx1, by1, pad, pad});
++                                    interior.subtract(CBox{bx2 - pad, by1, pad, pad});
++                                    interior.subtract(CBox{bx1, by2 - pad, pad, pad});
++                                    interior.subtract(CBox{bx2 - pad, by2 - pad, pad, pad});
++                                }
++                                borderRing.subtract(interior);
++                            }
++                            borderRing.subtract(damagedOpaque);
++                            if (!borderRing.empty() && clippedDmg.copy().intersect(borderRing).empty())
++                                snapAvoidRegion.add(borderRing);
++                        }
++                        continue;
++                    }
++
++                    const auto BB = el.element->boundingBox(ctx);
++                    if (!BB)
++                        continue;
++
++                    auto         scaled = BB->copy().scale(pMonitor->m_scale);
++                    const double x1     = std::floor(scaled.x);
++                    const double y1     = std::floor(scaled.y);
++                    const double x2     = std::ceil(scaled.x + scaled.w);
++                    const double y2     = std::ceil(scaled.y + scaled.h);
++                    if (x2 <= x1 || y2 <= y1)
++                        continue;
++
++                    CRegion exposedEl{CBox{x1, y1, x2 - x1, y2 - y1}};
++                    exposedEl.subtract(damagedOpaque);
++                    if (exposedEl.empty())
++                        continue;
++
++                    if (clippedDmg.copy().intersect(exposedEl).empty()) {
++                        snapAvoidRegion.add(exposedEl);
++                        continue;
++                    }
++
++                    auto opaque = el.element->opaqueRegion(ctx);
++                    if (!opaque.empty()) {
++                        CRegion scaledOpaque;
++                        opaque.forEachRect([&scaledOpaque, pMonitor](const auto& RECT) {
++                            const double ox1 = std::ceil(RECT.x1 * pMonitor->m_scale);
++                            const double oy1 = std::ceil(RECT.y1 * pMonitor->m_scale);
++                            const double ox2 = std::floor(RECT.x2 * pMonitor->m_scale);
++                            const double oy2 = std::floor(RECT.y2 * pMonitor->m_scale);
++                            if (ox2 > ox1 && oy2 > oy1)
++                                scaledOpaque.add(CBox{ox1, oy1, ox2 - ox1, oy2 - oy1});
++                        });
++                        if (willBlur && !liveBlurRegion.empty())
++                            scaledOpaque.subtract(liveBlurRegion);
++                        damagedOpaque.add(scaledOpaque);
++                    }
++                }
++
++                if (!damagedOpaque.empty() && clippedDmg.copy().subtract(damagedOpaque).empty()) {
++                    CRegion outsideOpaque{monBounds};
++                    outsideOpaque.subtract(damagedOpaque);
++                    snapAvoidRegion.add(outsideOpaque);
++                    auroraSnapSmallOpaqueOutFBDamage(ctx, m_damage, snapAvoidRegion);
++                }
++            }
+         }
+-        auroraSnapOutFBDamage(ctx, m_damage, snapAvoidRegion);
+     }
+ 
+     if (willBlur && !*PDEBUGPASS) {
+@@ -279,6 +403,22 @@ CRegion CRenderPass::render(CRenderContext& ctx, const CRegion& damage_) {
+     } else
+         ctx.m_data.finalDamage = m_damage;
+ 
++    if (supersampleGpu && ctx.m_mode == RENDER_MODE_NORMAL && !ctx.m_data.finalDamage.empty()) {
++        // Keep finalDamage as the exact changed region in virtual pixels, and expand
++        // render damage (m_damage) by 16 src px AFTER finalDamage is finalized so mainFB
++        // always has valid neighbor taps for the 2-pass separable downscaler without
++        // reading cleared/invalidated black pixels outside the rendered region.
++        const CBox monBounds = {0, 0, pMonitor->m_transformedSize.x, pMonitor->m_transformedSize.y};
++        ctx.m_data.finalDamage.intersect(monBounds);
++        CRegion ssRenderDamage = ctx.m_data.finalDamage.copy().expand(16);
++        if (willBlur && !*PDEBUGPASS) {
++            CRegion ssBlur = origBlurRegion.copy().intersect(ssRenderDamage);
++            g_pHyprRenderer->expandBlurDamage(ssBlur, 1.5F);
++            ssRenderDamage.add(ssBlur);
++        }
++        m_damage.add(ssRenderDamage).intersect(monBounds);
++    }
++
+     if (ctx.m_data.noSimplify || willDisableSimplification) {
+         for (auto& el : m_passElements) {
+             el.elementDamage = m_damage;
+diff --git a/src/render/pass/SurfacePassElement.cpp b/src/render/pass/SurfacePassElement.cpp
+index 1e82f59..8bb8471 100644
+--- a/src/render/pass/SurfacePassElement.cpp
++++ b/src/render/pass/SurfacePassElement.cpp
+@@ -179,8 +179,22 @@ CRegion CSurfacePassElement::opaqueRegion(Render::CRenderContext& ctx) {
+     if (roundedInterior.empty())
+         return {};
+ 
++    auto clipResult = [&](CRegion result) -> CRegion {
++        if (!result.empty() && !m_data.clipBox.empty() && m_data.pMonitor && m_data.pMonitor->m_scale > 0.f) {
++            const double invScale = 1.0 / m_data.pMonitor->m_scale;
++            const double x1       = std::ceil(m_data.clipBox.x * invScale);
++            const double y1       = std::ceil(m_data.clipBox.y * invScale);
++            const double x2       = std::floor((m_data.clipBox.x + m_data.clipBox.w) * invScale);
++            const double y2       = std::floor((m_data.clipBox.y + m_data.clipBox.h) * invScale);
++            if (x2 <= x1 || y2 <= y1)
++                return {};
++            result.intersect(CBox{x1, y1, x2 - x1, y2 - y1});
++        }
++        return result;
++    };
++
+     if (auroraSurfaceIsFullyOpaque(m_data.surface, m_data.texture))
+-        return roundedInterior;
++        return clipResult(roundedInterior);
+ 
+     if (m_data.surface && m_data.surface->m_current.size.x > 0.0 && m_data.surface->m_current.size.y > 0.0 && !m_data.surface->m_current.opaque.empty()) {
+         const auto& surfSize = m_data.surface->m_current.size;
+@@ -193,7 +207,7 @@ CRegion CSurfacePassElement::opaqueRegion(Render::CRenderContext& ctx) {
+ 
+         if (texBox.x == std::floor(texBox.x) && texBox.y == std::floor(texBox.y)) {
+             opaqueSurf.translate(texBox.pos());
+-            return opaqueSurf.intersect(roundedInterior);
++            return clipResult(opaqueSurf.intersect(roundedInterior));
+         }
+ 
+         CRegion shifted;
+@@ -205,7 +219,7 @@ CRegion CSurfacePassElement::opaqueRegion(Render::CRenderContext& ctx) {
+             if (x2 > x1 && y2 > y1)
+                 shifted.add(CBox{x1, y1, x2 - x1, y2 - y1});
+         });
+-        return shifted.intersect(roundedInterior);
++        return clipResult(shifted.intersect(roundedInterior));
+     }
+ 
+     return {};
+diff --git a/src/render/shaders/glsl/cm_helpers.glsl b/src/render/shaders/glsl/cm_helpers.glsl
+index 41c24f0..50d9e3f 100644
+--- a/src/render/shaders/glsl/cm_helpers.glsl
++++ b/src/render/shaders/glsl/cm_helpers.glsl
+@@ -60,12 +60,21 @@ vec3 tfInvLinPow(vec3 color, float gamma, float thres, float scale, float alpha)
+ }
+ 
+ vec3 tfInvSRGB(vec3 color) {
+-    return tfInvLinPow(color, SRGB_POW, SRGB_CUT, SRGB_SCALE, SRGB_ALPHA);
++    // Minimax degree-6 polynomial on [SRGB_CUT * SRGB_SCALE, 1.0] (0 SFU ops vs
++    // 6 log2+exp2), max error 1.1e-5, float-exact endpoints f(0)=0 and f(1)=1.
++    // Keep exact analytic curve for extended-range FP16/glow values outside [0, 1].
++    vec3 c = clamp(color, vec3(0.0), vec3(1.0));
++    if (any(notEqual(c, color)))
++        return tfInvLinPow(color, SRGB_POW, SRGB_CUT, SRGB_SCALE, SRGB_ALPHA);
++    bvec3 isLow = lessThanEqual(c, vec3(SRGB_CUT * SRGB_SCALE));
++    vec3  lo    = c / SRGB_SCALE;
++    vec3  hi    = (((((-0.0602893271 * c + 0.244463518) * c - 0.455686361) * c + 0.728816807) * c + 0.508289218) * c + 0.0335051417) * c + 0.000900998421;
++    return mix(hi, lo, isLow);
+ }
+ 
+ vec3 tfInvExtSRGB(vec3 color) {
+-    // EXT sRGB is the sRGB transfer function mirrored around 0.
+-    return sign(color) * tfInvSRGB(abs(color));
++    // EXT sRGB can exceed [0, 1] (HDR/scRGB): keep exact analytic power.
++    return sign(color) * tfInvLinPow(abs(color), SRGB_POW, SRGB_CUT, SRGB_SCALE, SRGB_ALPHA);
+ }
+ 
+ vec3 tfInvBT1886(vec3 color) {
+@@ -107,8 +116,8 @@ vec3 tfSRGB(vec3 color) {
+ }
+ 
+ vec3 tfExtSRGB(vec3 color) {
+-    // EXT sRGB is the sRGB transfer function mirrored around 0.
+-    return sign(color) * tfSRGB(abs(color));
++    // EXT sRGB can exceed [0, 1] (HDR/scRGB): keep exact analytic power.
++    return sign(color) * tfLinPow(abs(color), SRGB_POW, SRGB_CUT, SRGB_SCALE, SRGB_ALPHA);
+ }
+ 
+ vec3 tfBT1886(vec3 color) {
+@@ -239,6 +248,26 @@ vec4
+     pixColor.rgb = applyIcc3DLut(pixColor.rgb, iccLut3D, iccLutSize);
+     pixColor.a   = finalAlpha;
+     pixColor.rgb *= pixColor.a;
++#else
++#if !USE_TONEMAP && !USE_MIRROR
++    if (srcTF != CM_TRANSFER_FUNCTION_LINEAR && dstTF != CM_TRANSFER_FUNCTION_LINEAR) {
++        // Fold uniform luminance-range rescale into convertMatrix so the GPU preamble
++        // computes it once per draw instead of paying per-pixel range ALU or nit/alpha round-trips.
++        bool  sameRange = (srcTFRange == dstTFRange);
++        float dstSpan   = dstTFRange[1] - dstTFRange[0];
++        mat3  cmMat     = sameRange ? convertMatrix : convertMatrix * ((srcTFRange[1] - srcTFRange[0]) / dstSpan);
++        float cmBias    = sameRange ? 0.0 : (srcTFRange[0] - dstTFRange[0]) / dstSpan;
++        pixColor.rgb    = cmMat * pixColor.rgb + vec3(cmBias);
++        pixColor.rgb    = fromLinearRGB(pixColor.rgb, dstTF) * finalAlpha;
++        pixColor.a      = finalAlpha;
++    } else {
++        pixColor.rgb = convertMatrix * pixColor.rgb;
++        if (srcTF != CM_TRANSFER_FUNCTION_LINEAR)
++            pixColor = toNit(pixColor, srcTFRange);
++        pixColor.a   = finalAlpha;
++        pixColor.rgb *= pixColor.a;
++        pixColor = fromLinearNit(pixColor, dstTF, dstTFRange);
++    }
+ #else
+     pixColor.rgb = convertMatrix * pixColor.rgb;
+     if (srcTF != CM_TRANSFER_FUNCTION_LINEAR)
+@@ -255,6 +284,7 @@ vec4
+                                      srcTF == CM_TRANSFER_FUNCTION_GAMMA22 || srcTF == CM_TRANSFER_FUNCTION_SRGB ? srcTFRange : vec2(SDR_MIN_LUMINANCE, SDR_MAX_LUMINANCE));
+ #endif
+     pixColor = fromLinearNit(pixColor, dstTF, dstTFRange);
++#endif
+ #if USE_SDR_MOD
+     pixColor = saturate(pixColor, dstxyz, sdrSaturation);
+     pixColor.rgb *= sdrBrightnessMultiplier;
