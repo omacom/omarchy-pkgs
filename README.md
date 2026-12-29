@@ -215,7 +215,7 @@ It also decides where each build runs (`package_runner` in
 | aarch64 | GitHub's `ubuntu-24.04-arm` (4 vCPU) |
 | aarch64 kernel (`linux-*`) | `namespace-profile-arm64-linux-apple-12x32` (Linux on Apple Silicon, 12 vCPU) |
 | chromium, both architectures | the large droplet pool (64 vCPU, 128 GB) |
-| `release-rc.yml` (`omarchy`, `omarchy-settings`, `omarchy-boot-systemd`) | GitHub's `ubuntu-latest` (x86_64) and `ubuntu-24.04-arm` (aarch64) |
+| `release-rc.yml` (`omarchy`, `omarchy-settings`, `omarchy-boot-systemd`) | `namespace-profile-linux-amd64-4x16` (x86_64) and `ubuntu-24.04-arm` (aarch64) |
 
 Chromium's aarch64 build cross-compiles on an x86_64 builder, as Google builds
 Chrome for Linux arm64: its pinned toolchain runs on x64 hosts only
@@ -817,6 +817,7 @@ docs/                          Reference
 | `sync-rebuilds.yml` | every hour, dispatch | Dependency rebuild PR |
 | `package-prs.yml` | called by the sync workflows | Opens, updates and closes their PRs, with a description from `helpers/sync-pr-body.py` |
 | `builder-images.yml` | daily, changes to the image's inputs (push and PR), dispatch | Builds and tests the builder image; publishes it from `master` |
+| `kernel-ccache.yml` | kernel pushes to `master`, dispatch | Compiles merged kernels into `ccache`'s `subdirs` layout and uploads the objects to `omarchy-ccache` R2 (served read-only at `ccache.prod.omarchy.org` for PR builds) |
 | `refresh-pgp-keys.yml` | daily, dispatch | Merges revocations and new expiry dates into the shipped source-signing keys; fails with a patch when any changed |
 
 Secrets: the `publish` environment (usable from `master` only) holds the
@@ -828,7 +829,10 @@ The `bot-sync` environment (usable from `master` only) holds
 `PKGS_SYNC_APP_KEY`, the omarchy-pkgs-sync App's private key, and
 `bot-merge` holds `PKGS_MERGE_APP_KEY`, the omarchy-pkgs-merge App's. The
 repository variables `PKGS_SYNC_APP_CLIENT_ID` and
-`PKGS_MERGE_APP_CLIENT_ID` are their client IDs.
+`PKGS_MERGE_APP_CLIENT_ID` are their client IDs. The `ccache` environment
+(usable from `master` only) holds bucket-scoped credentials for
+`omarchy-ccache`: `CCACHE_R2_ACCESS_KEY_ID`, `CCACHE_R2_SECRET_ACCESS_KEY`,
+and `CCACHE_R2_ENDPOINT`.
 Repository secret: `BASECAMP_CHATBOT_URL`.
 
 ## More

@@ -1012,3 +1012,9 @@ and sound came back each time. Sound also came back on a Samsung Galaxy Book4
 Edge 16 (X1E-84-100, WSA883x) and an ASUS Vivobook 14 X1407QA (X1-26-100,
 WSA8845).
 Not sent upstream yet.
+
+`3138` refreshes the cached battery and AC readings in `samsung-galaxybook-ec` with a 2-second TTL on dynamic `power_supply` property reads, invalidates the cache after updating the EC input budget, and forces a refresh on system resume. On the Samsung Galaxy Book4 Edge 14 (`NP940XMA-KB1US`), the EC does not raise periodic interrupts while charging or discharging, leaving `capacity`, `charge_now`, `voltage_now`, and `current_now` stuck at their boot values even while charging at 65 W USB-PD.
+
+`3139` skips binding `qcom_adsp_pwr_lmts` on machines compatible with `"samsung,galaxy-book4-edge"`. Samsung's signed `qcadsp8380.mbn` crashes fatally (`EX:kernel:0x1:ipcc_irq121:0xf7`) ~73 ms after receiving `PWR_LMTS_MODERN_STANDBY_STATE = 0` during `dpm_resume()`, resetting the SoC.
+
+`3140` adds `UFS_DEVICE_QUIRK_NO_TIMESTAMP_SUPPORT` for the KIOXIA `THGJFJT2T85BAT0A` UFS 4.0 drive in the Samsung Galaxy Book4 Edge 14 (`NP940XMA-KB1US`), stopping the `QUERY_RESULT_INVALID_IDN` (`0xfd` / `-22`) log spam on every runtime resume.

@@ -53,6 +53,8 @@ HOSTED_RUNNERS = {
     "ubuntu-24.04",
     "ubuntu-24.04-arm",
     "namespace-profile-arm64-linux-apple-12x32",
+    "namespace-profile-linux-amd64-4x16",
+    "namespace-profile-untrusted-amd64-4x16",
 }
 
 def is_hosted_label(val):
@@ -65,6 +67,10 @@ def is_hosted_only(job):
         return isinstance(uses, str) and uses.startswith("./.github/workflows/")
     if is_hosted_label(runs_on):
         return True
+    if isinstance(runs_on, str):
+        m = re.fullmatch(r"\s*\$\{\{.*?&&\s*'([^']+)'\s*\|\|\s*'([^']+)'\s*\}\}\s*", runs_on)
+        if m and is_hosted_label(m.group(1)) and is_hosted_label(m.group(2)):
+            return True
     if isinstance(runs_on, str) and re.fullmatch(r"\s*\$\{\{\s*matrix\.runner\s*\}\}\s*", runs_on):
         matrix = (job.get("strategy") or {}).get("matrix")
         if isinstance(matrix, dict) and not isinstance(matrix.get("include"), str):
@@ -92,6 +98,8 @@ for name, sample, want_hosted in (
     ("static builder", {"runs-on": ["self-hosted", "omarchy-builder"]}, False),
     ("dynamic matrix builder", {"runs-on": "${{ fromJSON(matrix.runner) }}", "strategy": {"matrix": "${{ fromJson(needs.changes.outputs.rebuild) }}"}}, False),
     ("dynamic matrix include", {"runs-on": "${{ matrix.runner }}", "strategy": {"matrix": {"runner": ["ubuntu-24.04"], "include": "${{ fromJSON(inputs.extra) }}"}}}, False),
+    ("hosted ternary expression", {"runs-on": "${{ github.event_name != 'pull_request' && 'namespace-profile-linux-amd64-4x16' || 'namespace-profile-untrusted-amd64-4x16' }}"}, True),
+    ("mixed ternary expression", {"runs-on": "${{ github.event_name != 'pull_request' && 'namespace-profile-linux-amd64-4x16' || 'omarchy-builder' }}"}, False),
     ("non-hosted expression", {"runs-on": "${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || fromJSON('[\"self-hosted\",\"omarchy-builder\"]') }}"}, False),
 ):
     if is_hosted_only(sample) != want_hosted:
