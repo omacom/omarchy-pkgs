@@ -792,11 +792,20 @@ def gate_split_pkg(world: WorldView) -> list[dict[str, Any]]:
 
 
 def gate_forward_only(before: WorldView, after: WorldView) -> list[dict[str, Any]]:
-    return [
-        {"gate": "version-downgrade", "kind": "downgrade", "package": f"omarchy/{n}", "version": ap["version"], "key": f"version-downgrade:{n}:{bp['version']}->{ap['version']}", "detail": f"omarchy/{n} downgraded from {bp['version']} to {ap['version']} (breaks pacman -Syu)"}
-        for n, ap in sorted(after.dbs["omarchy"].items())
-        if (bp := before.dbs["omarchy"].get(n)) is not None and vercmp(ap["version"], bp["version"]) < 0
-    ]
+    # Adding or retiring a shadow changes which repository pacman selects.
+    findings = []
+    for name in sorted(before.dbs["omarchy"].keys() | after.dbs["omarchy"].keys()):
+        if name not in before.effective or name not in after.effective:
+            continue
+        old_repo, old = before.effective[name]
+        new_repo, new = after.effective[name]
+        if vercmp(new["version"], old["version"]) < 0:
+            findings.append({
+                "gate": "version-downgrade", "kind": "downgrade", "package": f"{new_repo}/{name}", "version": new["version"],
+                "key": f"version-downgrade:{name}:{old['version']}->{new['version']}",
+                "detail": f"{old_repo}/{name} {old['version']} -> {new_repo}/{name} {new['version']} is a downgrade (pacman -Syu keeps the newer installed version)",
+            })
+    return findings
 
 
 def gate_dropped_sonames(
