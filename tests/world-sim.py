@@ -1324,5 +1324,39 @@ class WorldSimTests(unittest.TestCase):
             self.assertEqual(rc_sh, 0, f"retiring shadow with core fallback must PASS: rc={rc_sh} err={err_sh} res={res_sh}")
             self.assertTrue(res_sh.get("pending_rebuilds"), res_sh)
 
+            # Case 3 (Greptile P1 #2): retiring a shadow that solely provided a virtual symbol must FAIL.
+            for d in (before, after):
+                make_repo_db(d / "core.db", self._base_core() + [{"name": "shadow-lib", "version": "2.0-1"}])
+            make_repo_db(before / "omarchy.db", [
+                {"name": "shadow-lib", "version": "1.0-1.1", "provides": ["legacy-api"]},
+                {"name": "consumer-shadow", "version": "1.0-1", "depends": ["legacy-api"]},
+            ])
+            make_repo_db(after / "omarchy.db", [
+                {"name": "consumer-shadow", "version": "1.0-1", "depends": ["legacy-api"]},
+            ])
+            rc_prov, res_prov, err_prov = run_sim(
+                "--arch", "x86_64", "--before-dir", str(before), "--after-dir", str(after),
+                "--pkgbuilds-dir", str(meta), "--skip-files", "--skip-rebuild-abi", "--allow-pending-rebuilds",
+            )
+            self.assertEqual(rc_prov, 1, f"retiring shadow that drops sole virtual provides must FAIL: rc={rc_prov} err={err_prov} res={res_prov}")
+            self.assertTrue(any("consumer-shadow" in f["package"] for f in res_prov["failures"]), res_prov["failures"])
+
+            # Case 4 (Greptile P1 #3): retiring a shadow when core is still older (downgrade) must NOT defer consumer.
+            for d in (before, after):
+                make_repo_db(d / "core.db", self._base_core() + [{"name": "shadow-lib", "version": "1.0-1"}])
+            make_repo_db(before / "omarchy.db", [
+                {"name": "shadow-lib", "version": "1.0-1.1"},
+                {"name": "consumer-shadow", "version": "1.0-1", "depends": ["shadow-lib=1.0-1.1"]},
+            ])
+            make_repo_db(after / "omarchy.db", [
+                {"name": "consumer-shadow", "version": "1.0-1", "depends": ["shadow-lib=1.0-1.1"]},
+            ])
+            rc_down, res_down, err_down = run_sim(
+                "--arch", "x86_64", "--before-dir", str(before), "--after-dir", str(after),
+                "--pkgbuilds-dir", str(meta), "--skip-files", "--skip-rebuild-abi", "--allow-pending-rebuilds",
+            )
+            self.assertEqual(rc_down, 1, f"retiring shadow onto older core version must FAIL: rc={rc_down} err={err_down} res={res_down}")
+            self.assertTrue(any("consumer-shadow" in f["package"] for f in res_down["failures"]), res_down["failures"])
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

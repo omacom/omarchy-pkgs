@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tarfile
@@ -99,8 +100,15 @@ class PrBuildGroupsTests(unittest.TestCase):
             self.assertEqual(mod_proc.returncode, 0, mod_proc.stderr)
             mod_groups = sorted(e["packages"] for e in json.loads(mod_proc.stdout)["build_matrix"]["include"])
             self.assertEqual(mod_groups, ["linux-omarchy", "linux-omarchy-modules"])
+            mod_env = subprocess.run(
+                [sys.executable, str(HELPER), "plan", "--pkgbuilds", str(repo / "pkgbuilds"), "--matrix-json", json.dumps(mod_matrix)],
+                capture_output=True, text=True, check=False,
+                env={**os.environ, "OMARCHY_SIGNING_TARGETS_JSON": json.dumps(targets)},
+            )
+            self.assertEqual(mod_env.returncode, 0, mod_env.stderr)
+            self.assertEqual(sorted(e["packages"] for e in json.loads(mod_env.stdout)["build_matrix"]["include"]), ["linux-omarchy", "linux-omarchy-modules"])
 
-    def test_plan_fails_on_mismatch_or_gt4(self) -> None:
+    def test_plan_fails_on_mismatch_or_gt8(self) -> None:
         with tempfile.TemporaryDirectory(prefix="pr-groups-err-") as td:
             repo = Path(td)
             _write_pkg(repo, "a", {"source": "local"})

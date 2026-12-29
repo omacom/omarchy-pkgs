@@ -1136,7 +1136,13 @@ def run_simulation(args: argparse.Namespace) -> int:
             if before is not None and not args.audit:
                 changed = {n for n, (r, p) in after.effective.items() if n not in before.effective or before.effective[n][0] != r or before.effective[n][1]["version"] != p["version"]} | (set(before.effective) - set(after.effective))
                 changed_bases = {w.effective[n][1]["base"] for w in (after, before) for n in changed if n in w.effective}
-                after_present = set(after.effective) | {p["base"] for _, p in after.effective.values()}
+                downgraded = {
+                    n for n in changed
+                    if n in after.effective and n in before.effective
+                    and vercmp(after.effective[n][1]["version"], before.effective[n][1]["version"]) < 0
+                }
+                downgraded_keys = downgraded | {after.effective[n][1]["base"] for n in downgraded}
+                after_present = (set(after.effective) | {p["base"] for _, p in after.effective.values()}) - downgraded_keys
                 surviving_changed = (changed | changed_bases) & after_present
                 changed_lockstep = {g for g, bs in lockstep_groups.items() if set(bs) & changed_bases}
                 changed_rebuild = {n for n, p in after.dbs["omarchy"].items() if p["base"] in rebuild_on and (set(rebuild_on[p["base"]]) & (changed | changed_bases))}
@@ -1155,13 +1161,12 @@ def run_simulation(args: argparse.Namespace) -> int:
                 trig_syms_map: dict[str, set[str]] = {}
                 if args.allow_pending_rebuilds and pending_rebuild_pkgs:
                     all_trigs = {t for n in pending_rebuild_pkgs for t in rebuild_on[after.dbs["omarchy"][n]["base"]] if t in after_present}
-                    for w in (after, before):
-                        for n, (_, p) in w.effective.items():
-                            for key in (n, p["base"]):
-                                if key in all_trigs:
-                                    s = trig_syms_map.setdefault(key, {key})
-                                    s.add(n)
-                                    s.update(split_dep(pr)[0] for pr in p["provides"])
+                    for n, (_, p) in after.effective.items():
+                        for key in (n, p["base"]):
+                            if key in all_trigs:
+                                s = trig_syms_map.setdefault(key, {key})
+                                s.add(n)
+                                s.update(split_dep(pr)[0] for pr in p["provides"])
                 def _declared_trigger_syms_for(om_pkg: str) -> set[str]:
                     trigs = set(rebuild_on[after.dbs["omarchy"][om_pkg]["base"]]) & after_present
                     syms = set(trigs)

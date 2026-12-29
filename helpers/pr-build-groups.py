@@ -65,7 +65,7 @@ def _choose_runner(entries: list[dict]) -> str:
 def cmd_plan(args: argparse.Namespace) -> int:
     entries: list[dict] = list(json.loads(args.matrix_json).get("include") or [])
     reused_map: dict[str, str] = json.loads(args.reused_json)
-    targets = json.loads(args.signing_targets_json)
+    targets = json.loads(args.signing_targets_json or os.environ.get("OMARCHY_SIGNING_TARGETS_JSON") or "{}")
     module_keys = {(m["package"], m["arch"]) for m in (targets.get("modules") or []) if isinstance(m, dict) and m.get("package") and m.get("arch")}
     rebuild_edges = _load_rebuild_edges(Path(args.pkgbuilds))
 
@@ -214,7 +214,7 @@ def main(argv: list[str] | None = None) -> int:
     p_plan.add_argument("--pkgbuilds", required=True)
     p_plan.add_argument("--matrix-json", required=True)
     p_plan.add_argument("--reused-json", default="{}")
-    p_plan.add_argument("--signing-targets-json", default="{}")
+    p_plan.add_argument("--signing-targets-json", default="")
     p_plan.set_defaults(func=cmd_plan)
 
     p_stage = sub.add_parser("stage")
