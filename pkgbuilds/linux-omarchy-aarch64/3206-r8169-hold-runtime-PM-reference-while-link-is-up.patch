@@ -1,0 +1,76 @@
+From 4b1a661697a3255123ab3ab4eea882131c8b1515 Mon Sep 17 00:00:00 2001
+From: Brian Norris <briannorris@chromium.org>
+Date: Tue, 1 Dec 2026 11:59:19 -0800
+Subject: [PATCH] r8169: hold runtime PM reference while link is up
+
+Commit 8a3c76523e44 ("r8169: add support for phylink") moved link
+handling from phylib to phylink. Unlike phylib, which calls
+netif_carrier_on() before adjust_link(), phylink_link_up() calls
+.mac_link_up() before netif_carrier_on(). This can cause problems in the
+following scenario:
+
+1) phylink_link_up() -> rtl_mac_link_up() -> pm_request_resume()
+   (no runtime PM reference held)
+
+2) rpm_resume() may immediately queue an idle notification
+
+3) rtl8169_runtime_idle() observes !netif_carrier_ok() and schedules a
+   suspend for 10 seconds later
+
+4) phylink_link_up() calls netif_carrier_on(), too late
+   (note: #3 and #4 race, as the rpm_idle() behavior here is async)
+
+5) step 3 + 10 seconds: rpm_suspend() -> rtl8169_runtime_suspend()
+   suspends an active link
+
+This whole construct relies on carefully written
+.runtime_{idle,suspend}() callbacks. It's better to maintain runtime PM
+reference counts if we can manage it. Phylink guarantees balanced
+.mac_link_up()/.mac_link_down() pairing, including via phylink_stop() on
+close, so they are an appropriate place for reference counts.
+
+Use the asynchronous get/put helpers rather than the synchronous
+variants to avoid lock-ordering deadlocks with rtnl_lock() taken in
+rtl8169_runtime_suspend(). This imitates pre-commit-8a3c76523e44
+behavior, where rtl8169_runtime_suspend() was never invoked
+synchronously.
+
+This issue was noticed by inspection [1], in part because I'm looking at
+removing all .runtime_idle() support, as they tend to do one or more of:
+
+1) duplicate core runtime PM features (such as autosuspend)
+2) support strange, buggy, or fragile patterns
+
+I have only compile-tested.
+
+Fixes: 8a3c76523e44 ("r8169: add support for phylink")
+Link: https://lore.kernel.org/all/aw4WwwCvh_cbkKpu@google.com/ [1]
+Signed-off-by: Brian Norris <briannorris@chromium.org>
+Link: https://patch.msgid.link/20261201115920.net-next.1.Idb20d02896f15f4a79b68a9fee4f3bed1ea49543@changeid
+Signed-off-by: Paolo Abeni <pabeni@redhat.com>
+---
+ drivers/net/ethernet/realtek/r8169_main.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/net/ethernet/realtek/r8169_main.c b/drivers/net/ethernet/realtek/r8169_main.c
+index 1da64c6e39..87d421670b 100644
+--- a/drivers/net/ethernet/realtek/r8169_main.c
++++ b/drivers/net/ethernet/realtek/r8169_main.c
+@@ -6420,7 +6420,7 @@ static void rtl_mac_link_down(struct phylink_config *config, unsigned int mode,
+ 						  phylink_config);
+ 
+ 	tp->speed = SPEED_UNKNOWN;
+-	pm_runtime_idle(tp_to_dev(tp));
++	pm_runtime_put(tp_to_dev(tp));
+ }
+ 
+ static void rtl_mac_link_up(struct phylink_config *config,
+@@ -6446,7 +6446,7 @@ static void rtl_mac_link_up(struct phylink_config *config,
+ 	 * handles it automatically based on PHY result; if autoneg is OFF,
+ 	 * hardware forces pause to be disabled. No software override exists.
+ 	 */
+-	pm_request_resume(d);
++	pm_runtime_get(d);
+ }
+ 
+ static struct phylink_pcs *rtl_mac_select_pcs(struct phylink_config *config,

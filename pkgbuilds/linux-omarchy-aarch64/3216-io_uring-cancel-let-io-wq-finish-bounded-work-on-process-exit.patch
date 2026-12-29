@@ -1,0 +1,73 @@
+From ecb0532fecca94ad6fc2ebdf786784918b101cfa Mon Sep 17 00:00:00 2001
+From: Jens Axboe <axboe@kernel.dk>
+Date: Thu, 17 Dec 2026 10:44:17 -0700
+Subject: [PATCH] io_uring/cancel: let io-wq finish bounded work on process
+ exit
+
+When a whole thread group exits, all requests are now canceled, and that
+includes work that is queued with io-wq but hasn't been started yet.
+Before that change, io-wq workers would finish bounded work, like
+regular file writes, before they went away. A program that queued
+writes and then exited, or got killed, had them completed.
+
+Bring that back by having the workers exit before the rest of the
+requests are canceled. They finish bounded work and cancel unbound work
+on their way out, as they always have.
+
+Fixes: 044e5f30b3e0 ("io_uring/cancel: cancel and wait for all requests on process exit")
+Reported-by: Josef Bacik <josef@bacik.io>
+Link: https://lore.kernel.org/io-uring/1797523181.64276328b089fe67@bacik.io/
+Link: https://patch.msgid.link/3fb0a62f-321e-4ca6-ab84-0287c6f8ffc7@kernel.dk
+Signed-off-by: Jens Axboe <axboe@kernel.dk>
+---
+ io_uring/cancel.c | 6 ++++++
+ io_uring/io-wq.c  | 6 +++++-
+ io_uring/io-wq.h  | 1 +
+ 3 files changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/io_uring/cancel.c b/io_uring/cancel.c
+index 1b0c3942a31abf..363f912e6a7d6d 100644
+--- a/io_uring/cancel.c
++++ b/io_uring/cancel.c
+@@ -668,6 +668,12 @@ __cold void io_uring_cancel_generic(bool cancel_all, struct io_sq_data *sqd)
+ 	 * thread.
+ 	 */
+ 	group_exit = !cancel_all && io_task_group_exiting();
++	/*
++	 * Let io-wq finish bounded work first, like regular file writes that
++	 * are queued. It's gone before anything it may arm gets canceled.
++	 */
++	if (group_exit && tctx->io_wq)
++		io_wq_exit_workers(tctx->io_wq);
+ 	if (cancel_all)
+ 		flags = IO_CANCEL_ALL;
+ 	else if (group_exit)
+diff --git a/io_uring/io-wq.c b/io_uring/io-wq.c
+index aa1b4b18d43be3..9c6167e0484f18 100644
+--- a/io_uring/io-wq.c
++++ b/io_uring/io-wq.c
+@@ -1488,7 +1488,11 @@ static void io_wq_show_stuck_workers(struct io_wq *wq)
+ 	rcu_read_unlock();
+ }
+ 
+-static void io_wq_exit_workers(struct io_wq *wq)
++/*
++ * Workers finish the bounded work that is queued before they exit, and cancel
++ * the rest. May be called more than once.
++ */
++void io_wq_exit_workers(struct io_wq *wq)
+ {
+ 	unsigned long timeout, warn_timeout;
+ 
+diff --git a/io_uring/io-wq.h b/io_uring/io-wq.h
+index 42f00a47a9c9d3..4103c6b4656554 100644
+--- a/io_uring/io-wq.h
++++ b/io_uring/io-wq.h
+@@ -41,6 +41,7 @@ struct io_wq_data {
+ 
+ struct io_wq *io_wq_create(unsigned bounded, struct io_wq_data *data);
+ void io_wq_exit_start(struct io_wq *wq);
++void io_wq_exit_workers(struct io_wq *wq);
+ void io_wq_put_and_exit(struct io_wq *wq);
+ void io_wq_set_exit_on_idle(struct io_wq *wq, bool enable);
+ 

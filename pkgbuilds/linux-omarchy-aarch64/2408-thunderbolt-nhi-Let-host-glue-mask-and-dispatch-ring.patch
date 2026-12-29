@@ -32,39 +32,30 @@ No functional change for PCI host interfaces.
 
 Assisted-by: Opus 5.5
 Signed-off-by: Jim Martin <jimmartin@gmail.com>
+[omarchy: 7.4 computes interrupt_index before it masks the ring]
 ---
- drivers/thunderbolt/nhi.c   | 125 +++++++++++++++++++++++-------------
- drivers/thunderbolt/nhi.h   |  12 ++++
+ drivers/thunderbolt/nhi.c   | 122 ++++++++++++++++++++++++++++----------------
+ drivers/thunderbolt/nhi.h   |  12 +++++
  include/linux/thunderbolt.h |   5 +-
- 3 files changed, 94 insertions(+), 48 deletions(-)
+ 3 files changed, 92 insertions(+), 47 deletions(-)
 
 diff --git a/drivers/thunderbolt/nhi.c b/drivers/thunderbolt/nhi.c
-index 7dff7f41fc8..38a16134e9a 100644
+index 852ea05..489a15b 100644
 --- a/drivers/thunderbolt/nhi.c
 +++ b/drivers/thunderbolt/nhi.c
-@@ -79,7 +79,7 @@ static void ring_interrupt_active(struct tb_ring *ring, bool active)
- 	int index = ring_interrupt_index(ring) / 32 * 4;
- 	int reg = REG_RING_INTERRUPT_BASE + index;
- 	int interrupt_bit = ring_interrupt_index(ring) & 31;
--	int mask = 1 << interrupt_bit;
-+	u32 mask = BIT(interrupt_bit);
- 	u32 old, new;
- 
- 	if (ring->irq > 0) {
-@@ -129,6 +129,12 @@ static void ring_interrupt_active(struct tb_ring *ring, bool active)
+@@ -142,6 +142,11 @@ static void ring_interrupt_active(struct tb_ring *ring, bool active)
  			  ring->vector * 4);
  	}
  
 +	if (ring->nhi->ops->ring_interrupt_mask) {
-+		ring->nhi->ops->ring_interrupt_mask(ring->nhi,
-+						ring_interrupt_index(ring), !active);
++		ring->nhi->ops->ring_interrupt_mask(ring->nhi, interrupt_index, !active);
 +		return;
 +	}
 +
- 	old = ioread32(ring->nhi->iobase + reg);
+ 	old = ring->nhi->interrupt_mask[reg_index];
  	if (active)
  		new = old | mask;
-@@ -153,11 +159,19 @@ static void ring_interrupt_active(struct tb_ring *ring, bool active)
+@@ -175,11 +180,19 @@ static void ring_interrupt_active(struct tb_ring *ring, bool active)
  /*
   * nhi_disable_interrupts() - disable interrupts for all rings
   *
@@ -84,20 +75,20 @@ index 7dff7f41fc8..38a16134e9a 100644
 +
  	/* disable interrupts */
  	for (i = 0; i < RING_INTERRUPT_REG_COUNT(nhi); i++)
- 		nhi_mask_interrupt(nhi, ~0, 4 * i);
-@@ -392,6 +406,11 @@ static void __ring_interrupt_mask(struct tb_ring *ring, bool mask)
- 	int bit = idx % 32;
- 	u32 val;
+ 		nhi_mask_interrupt(nhi, ~0, i);
+@@ -480,6 +493,11 @@ static void __ring_interrupt_mask(struct tb_ring *ring, bool mask)
+ 	int reg_index = interrupt_index / 32;
+ 	int interrupt_bit = interrupt_index % 32;
  
 +	if (ring->nhi->ops->ring_interrupt_mask) {
-+		ring->nhi->ops->ring_interrupt_mask(ring->nhi, idx, mask);
++		ring->nhi->ops->ring_interrupt_mask(ring->nhi, interrupt_index, mask);
 +		return;
 +	}
 +
- 	val = ioread32(ring->nhi->iobase + reg);
  	if (mask)
- 		val &= ~BIT(bit);
-@@ -936,62 +955,76 @@ enum nhi_fw_mode nhi_mailbox_mode(struct tb_nhi *nhi)
+ 		nhi_mask_interrupt(ring->nhi, BIT(interrupt_bit), reg_index);
+ 	else
+@@ -1023,62 +1041,76 @@ enum nhi_fw_mode nhi_mailbox_mode(struct tb_nhi *nhi)
  }
  
  /**
@@ -219,7 +210,7 @@ index 7dff7f41fc8..38a16134e9a 100644
  	spin_unlock_irq(&nhi->lock);
  
 diff --git a/drivers/thunderbolt/nhi.h b/drivers/thunderbolt/nhi.h
-index dec416d774c..d083d0487ed 100644
+index 0020ed2..100c23f 100644
 --- a/drivers/thunderbolt/nhi.h
 +++ b/drivers/thunderbolt/nhi.h
 @@ -31,6 +31,7 @@ int nhi_mailbox_cmd(struct tb_nhi *nhi, enum nhi_mailbox_cmd cmd, u32 data);
@@ -230,7 +221,7 @@ index dec416d774c..d083d0487ed 100644
  void nhi_interrupt_work(struct work_struct *work);
  bool nhi_handle_interrupts(struct tb_nhi *nhi);
  irqreturn_t nhi_msi(int irq, void *data);
-@@ -62,6 +63,14 @@ extern const struct dev_pm_ops nhi_pm_ops;
+@@ -63,6 +64,14 @@ extern const struct dev_pm_ops nhi_pm_ops;
   * @pcie_tunnel_get: A PCIe tunnel was created. Keep the PCIe ports it runs
   *		     through powered if they cannot wake for a hotplug.
   * @pcie_tunnel_put: A PCIe tunnel is gone. Balances @pcie_tunnel_get.
@@ -245,7 +236,7 @@ index dec416d774c..d083d0487ed 100644
   */
  struct tb_nhi_ops {
  	int (*init)(struct tb_nhi *nhi);
-@@ -78,6 +87,9 @@ struct tb_nhi_ops {
+@@ -80,6 +89,9 @@ struct tb_nhi_ops {
  	int (*init_interrupts)(struct tb_nhi *nhi);
  	void (*pcie_tunnel_get)(struct tb_nhi *nhi);
  	void (*pcie_tunnel_put)(struct tb_nhi *nhi);
@@ -256,13 +247,13 @@ index dec416d774c..d083d0487ed 100644
  
  /*
 diff --git a/include/linux/thunderbolt.h b/include/linux/thunderbolt.h
-index b62dfa52b14..a0ad852ad5c 100644
+index 57502da..9cb6122 100644
 --- a/include/linux/thunderbolt.h
 +++ b/include/linux/thunderbolt.h
-@@ -553,8 +553,9 @@ struct tb_nhi {
-  * @work: Interrupt work structure
-  * @is_tx: Is the ring Tx or Rx
+@@ -557,8 +557,9 @@ struct tb_nhi {
   * @running: Is the ring running
+  * @notify_pending: Controller has not been notified about the posted
+  *		    descriptors yet
 - * @irq: MSI-X irq number if the ring uses MSI-X. %0 otherwise.
 - * @vector: MSI-X vector number the ring uses (only set if @irq is > 0)
 + * @irq: Linux IRQ number when the ring uses a dedicated or shared interrupt
@@ -272,5 +263,5 @@ index b62dfa52b14..a0ad852ad5c 100644
   * @e2e_tx_hop: Transmit HopID when E2E is enabled. Only applicable to
   *		RX ring. For TX ring this should be set to %0.
 -- 
-2.56.0
+2.55.0
 
