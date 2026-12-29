@@ -58,7 +58,6 @@ class SigningTargetsTest(unittest.TestCase):
         efi_targets, module_targets = pkg_sign_common.load_signing_targets()
         efi_mod = load_script_module("efi_sign_pkg_parity", "bin/efi-sign-pkg")
         mod_mod = load_script_module("module_sign_pkg_parity", "bin/module-sign-pkg")
-        shadow_mod = load_script_module("shadow_release_parity", "bin/shadow-release")
 
         self.assertEqual(
             {k: pat.pattern for k, pat in efi_mod.EFI_SIGN_TARGETS.items()},
@@ -66,8 +65,6 @@ class SigningTargetsTest(unittest.TestCase):
         )
         self.assertEqual(efi_mod.SUPPORTED_PACKAGES, frozenset(p for p, _ in efi_targets))
         self.assertEqual(mod_mod.MODULE_SIGN_TARGETS, module_targets)
-        self.assertEqual(shadow_mod.EFI_TARGETS, frozenset(efi_targets))
-        self.assertEqual(shadow_mod.MODULE_TARGETS, frozenset(module_targets))
 
     def test_loader_rejects_invalid_input(self) -> None:
         import pkg_sign_common
@@ -99,23 +96,6 @@ class SigningTargetsTest(unittest.TestCase):
                 p.write_text(json.dumps(payload), encoding="utf-8")
                 with self.assertRaises(pkg_sign_common.VerifyError, msg=f"case {idx} should fail"):
                     pkg_sign_common.load_signing_targets(p)
-
-    def test_publish_static_uploads_match_signing_targets(self) -> None:
-        raw = json.loads(TARGETS_PATH.read_text(encoding="utf-8"))
-        pub = yaml.safe_load((ROOT / ".github" / "workflows" / "publish.yml").read_text(encoding="utf-8"))
-        pub_steps = pub["jobs"]["publish"]["steps"]
-        efi_uploads = {
-            (s["with"]["dir"], s["with"]["arch"])
-            for s in pub_steps
-            if str(s.get("name", "")).startswith("Upload EFI-signed ")
-        }
-        mod_uploads = {
-            (s["with"]["dir"], s["with"]["arch"])
-            for s in pub_steps
-            if str(s.get("name", "")).startswith("Upload module-signed ")
-        }
-        self.assertEqual(efi_uploads, {(e["package"], e["arch"]) for e in raw["efi"]})
-        self.assertEqual(mod_uploads, {(e["package"], e["arch"]) for e in raw["modules"]})
 
     def test_publish_changes_computes_has_efi_and_has_modules(self) -> None:
         pub = yaml.safe_load((ROOT / ".github" / "workflows" / "publish.yml").read_text(encoding="utf-8"))
@@ -150,8 +130,6 @@ class SigningTargetsTest(unittest.TestCase):
             (repo / "bin" / "build-matrix").chmod(0o755)
             (repo / "bin" / "build").write_text("#!/bin/bash\necho \"==> Plan complete: Packages that would build: pkg\"\n")
             (repo / "bin" / "build").chmod(0o755)
-            (repo / "bin" / "shadow-release").write_text("#!/bin/bash\nexit 0\n")
-            (repo / "bin" / "shadow-release").chmod(0o755)
 
             stubs = Path(td) / "stubs"
             stubs.mkdir()

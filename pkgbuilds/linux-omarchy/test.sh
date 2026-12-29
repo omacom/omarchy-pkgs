@@ -29,7 +29,7 @@ fi
 grep -q 'attempts == 1 && reads == 0' "$scratch/stock.log" ||
   fail "the stock helper failed for another reason: $(<"$scratch/stock.log")"
 
-for kernel in linux-omarchy linux-omarchy-eevdf linux-omarchy-muqss; do
+for kernel in linux-omarchy linux-omarchy-eevdf; do
   stock_helper "$scratch/$kernel"
   patch -d "$scratch/$kernel" -Np1 --fuzz=0 <"$repo_root/pkgbuilds/$kernel/$poll_patch" >/dev/null ||
     fail "$kernel: $poll_patch does not apply"

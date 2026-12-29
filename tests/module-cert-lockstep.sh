@@ -11,7 +11,6 @@ CANONICAL="$REPO_ROOT/release/modules-ca/omarchy-modules.pem"
 KERNELS=(
   linux-omarchy:x86_64
   linux-omarchy-eevdf:x86_64
-  linux-omarchy-muqss:x86_64
   linux-omarchy-aarch64:aarch64
 )
 

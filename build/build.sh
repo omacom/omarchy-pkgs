@@ -591,39 +591,64 @@ build_package() {
   fi
 
   local use_ccache=0
-  if [[ -n "${OMARCHY_CCACHE_DIR:-}" && -d "$OMARCHY_CCACHE_DIR" && -d /usr/lib/ccache/bin ]]; then
-    if [[ "${OMARCHY_CCACHE_READONLY:-false}" == "true" ]]; then
+  if [[ -d /usr/lib/ccache/bin ]]; then
+    if [[ -n "${OMARCHY_CCACHE_REMOTE_STORAGE:-}" ]]; then
       use_ccache=1
-      mkdir -p /tmp/ccache-tmp
-      export CCACHE_DIR="$OMARCHY_CCACHE_DIR"
-      export CCACHE_COMPRESS=1
-      export CCACHE_BASEDIR="$SRC_DIR"
-      export CCACHE_NOHASHDIR=1
-      export CCACHE_SLOPPINESS="include_file_ctime,include_file_mtime"
-      export CCACHE_READONLY=1
+      mkdir -p /tmp/ccache-tmp/dir
+      export CCACHE_DIR=/tmp/ccache-tmp/dir
       export CCACHE_TEMPDIR=/tmp/ccache-tmp
-      export PATH="/usr/lib/ccache/bin:$PATH"
-      echo "    ccache enabled (read-only): $CCACHE_DIR"
-    elif [[ -w "$OMARCHY_CCACHE_DIR" ]]; then
-      use_ccache=1
-      export CCACHE_DIR="$OMARCHY_CCACHE_DIR"
-      export CCACHE_MAXSIZE="${OMARCHY_CCACHE_MAXSIZE:-2G}"
+      export CCACHE_STATSLOG=/tmp/ccache-tmp/stats.log
+      export CCACHE_REMOTE_ONLY=true
+      export CCACHE_REMOTE_STORAGE="$OMARCHY_CCACHE_REMOTE_STORAGE"
+      if [[ "${OMARCHY_CCACHE_READONLY:-false}" == "true" ]]; then
+        export CCACHE_READONLY=1
+      fi
+      local ccache_remote_display="${CCACHE_REMOTE_STORAGE%%[[:space:]|]*}"
+      ccache_remote_display="${ccache_remote_display%%[?#]*}"
+      if [[ "$ccache_remote_display" =~ ^([^:/]+://)[^/@]+@(.*)$ ]]; then
+        ccache_remote_display="${BASH_REMATCH[1]}***@${BASH_REMATCH[2]}"
+      fi
+      echo "    ccache enabled (remote): $ccache_remote_display"
+    elif [[ -n "${OMARCHY_CCACHE_DIR:-}" && -d "$OMARCHY_CCACHE_DIR" ]]; then
+      if [[ "${OMARCHY_CCACHE_READONLY:-false}" == "true" ]]; then
+        use_ccache=1
+        mkdir -p /tmp/ccache-tmp
+        export CCACHE_DIR="$OMARCHY_CCACHE_DIR"
+        export CCACHE_READONLY=1
+        export CCACHE_TEMPDIR=/tmp/ccache-tmp
+        # A read-only cache keeps no counters, so `ccache -s` would print the
+        # numbers of the run that filled it.
+        export CCACHE_STATSLOG=/tmp/ccache-tmp/stats.log
+        echo "    ccache enabled (read-only): $CCACHE_DIR"
+      elif [[ -w "$OMARCHY_CCACHE_DIR" ]]; then
+        use_ccache=1
+        export CCACHE_DIR="$OMARCHY_CCACHE_DIR"
+        export CCACHE_MAXSIZE="${OMARCHY_CCACHE_MAXSIZE:-2G}"
+        ccache -z >/dev/null 2>&1 || true
+        echo "    ccache enabled: $CCACHE_DIR (max $CCACHE_MAXSIZE)"
+      else
+        echo "    ccache directory is not writable by builder; skipping ccache: $OMARCHY_CCACHE_DIR"
+      fi
+    fi
+    if (( use_ccache )); then
       export CCACHE_COMPRESS=1
       export CCACHE_BASEDIR="$SRC_DIR"
       export CCACHE_NOHASHDIR=1
       export CCACHE_SLOPPINESS="include_file_ctime,include_file_mtime"
       export PATH="/usr/lib/ccache/bin:$PATH"
-      ccache -z >/dev/null 2>&1 || true
-      echo "    ccache enabled: $CCACHE_DIR (max $CCACHE_MAXSIZE)"
-    else
-      echo "    ccache directory is not writable by builder; skipping ccache: $OMARCHY_CCACHE_DIR"
     fi
   fi
 
   local makepkg_rc=0
   PACMAN=/usr/local/bin/pacman-for-makepkg makepkg "${makepkg_flags[@]}" || makepkg_rc=$?
   if (( use_ccache )); then
-    ccache -s || true
+    if [[ -n "${CCACHE_STATSLOG:-}" ]]; then
+      if [[ -f "$CCACHE_STATSLOG" ]]; then
+        ccache --show-log-stats || true
+      fi
+    else
+      ccache -s || true
+    fi
   fi
 
   if (( makepkg_rc == 0 )); then
