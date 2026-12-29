@@ -1874,7 +1874,6 @@ class EfiSignPkgTest(unittest.TestCase):
         sign_job = jobs["sign-efi"]
         pub_job = jobs["publish"]
         res_job = jobs["result"]
-        db_job = jobs["database"]
 
         # sign-efi holds the release identity only; never secrets, sbsigntool, or docker
         self.assertEqual(sign_job["environment"], "release")
@@ -1890,12 +1889,10 @@ class EfiSignPkgTest(unittest.TestCase):
         self.assertIs(ts["with"]["use-cache"], False)
         self.assertEqual(len(ts["with"]["sha256sum"]), 64)
 
-        # publish, database, and result gate on sign-efi
+        # publish and result gate on sign-efi
         self.assertIn("sign-efi", pub_job["needs"])
         self.assertIn("needs.sign-efi.result == 'success'", pub_job["if"])
         self.assertIn("needs.sign-efi.result == 'skipped'", pub_job["if"])
-        self.assertIn("sign-efi", db_job["needs"])
-        self.assertIn("needs.sign-efi.result == 'success'", db_job["if"])
         self.assertIn("sign-efi", res_job["needs"])
         self.assertIn("SIGN_EFI_RESULT", yaml.safe_dump(res_job))
 

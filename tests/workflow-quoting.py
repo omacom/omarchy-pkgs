@@ -226,6 +226,56 @@ def check_local_action_lockfile():
     for ref in action_uses:
         check(ref in lock["dependencies"], f"upload-packages ref {ref!r} missing from actions.lock dependencies")
 
+def check_upload_packages_action():
+    action = yaml.safe_load((ROOT / ".github/actions/upload-packages/action.yml").read_text())
+    steps = action["runs"]["steps"]
+    prep = next(s for s in steps if s.get("id") == "prep")
+    slot_steps = [s for s in steps if str(s.get("if", "")).startswith("steps.prep.outputs.f")]
+    owners = json.loads((ROOT / "release/owners.json").read_text())["dirs"]
+    max_owned = max(len(d["names"]) + 1 for d in owners)
+    check(len(slot_steps) >= max_owned, f"upload-packages has {len(slot_steps)} slots, need >= {max_owned}")
+    check(len(slot_steps) == 256, f"upload-packages slot count changed: {len(slot_steps)}")
+    index_step = steps[-1]
+    check(str(index_step["uses"]).startswith("actions/upload-artifact@"), "upload-packages last step must upload index")
+    for idx, step in enumerate(slot_steps, 1):
+        check(step["if"] == f"steps.prep.outputs.f{idx} != ''", f"slot {idx} bad if")
+        check(step["uses"] == index_step["uses"], f"slot {idx} upload-artifact ref mismatch")
+        check(step["with"]["path"] == f"${{{{ steps.prep.outputs.f{idx} }}}}", f"slot {idx} bad path")
+        check(step["with"]["archive"] is False, f"slot {idx} must set archive: false")
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        src_dir, rtmp, gh_out = root / "pkgs", root / "rtmp", root / "out"
+        src_dir.mkdir()
+        rtmp.mkdir()
+        gh_out.write_text("")
+        for i in range(255):
+            (src_dir / f"firefox-i18n-lang{i:03d}-161.0.1-2-any.pkg.tar.zst").write_bytes(b"PKG")
+        tilde_name = "firefox-i18n-beta-161.0~rc1-1-any.pkg.tar.zst"
+        (src_dir / tilde_name).write_bytes(b"PKG")
+        env = {
+            **os.environ,
+            "DIR": "firefox-i18n",
+            "ARCH": "x86_64",
+            "TREE": "a" * 40,
+            "SRC": str(src_dir),
+            "RUNNER_TEMP": str(rtmp),
+            "GITHUB_OUTPUT": str(gh_out),
+        }
+        proc = subprocess.run(["bash", "-c", prep["run"]], env=env, capture_output=True, text=True, check=False)
+        check(proc.returncode == 0, f"upload-packages prep failed at 256: {proc.stderr}")
+        out_lines = dict(line.split("=", 1) for line in gh_out.read_text().splitlines() if "=" in line)
+        check("f256" in out_lines and "f257" not in out_lines, "upload-packages prep output mismatch at 256")
+        idx_data = json.loads(Path(out_lines["index"]).read_text())
+        check(len(idx_data["packages"]) == 256, f"expected 256 indexed packages, got {len(idx_data['packages'])}")
+        check(tilde_name in [e["file"] for e in idx_data["packages"]], "tilde pkgver missing from upload-packages index")
+
+        (src_dir / "firefox-i18n-overflow-161.0.1-2-any.pkg.tar.zst").write_bytes(b"PKG")
+        gh_out.write_text("")
+        bad = subprocess.run(["bash", "-c", prep["run"]], env=env, capture_output=True, text=True, check=False)
+        check(bad.returncode != 0 and "more than 256 package files" in (bad.stdout + bad.stderr), "upload-packages must fail closed at 257")
+
+
 if __name__ == "__main__":
     check_runner_labels()
     check_basecamp_curls()
@@ -233,4 +283,5 @@ if __name__ == "__main__":
     check_rclone_pins()
     check_workflow_argv_boundaries()
     check_local_action_lockfile()
+    check_upload_packages_action()
     print("PASS: workflow quoting, Basecamp curls, rclone pins, and jactionlint runner labels")
