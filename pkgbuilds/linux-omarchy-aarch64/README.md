@@ -1012,3 +1012,15 @@ and sound came back each time. Sound also came back on a Samsung Galaxy Book4
 Edge 16 (X1E-84-100, WSA883x) and an ASUS Vivobook 14 X1407QA (X1-26-100,
 WSA8845).
 Not sent upstream yet.
+
+`3138` refreshes the cached battery and AC readings in `samsung-galaxybook-ec` with a 2-second TTL on dynamic `power_supply` property reads, invalidates the cache after updating the EC input budget, and forces a refresh on system resume. On the Samsung Galaxy Book4 Edge 14 (`NP940XMA-KB1US`), the EC does not raise periodic interrupts while charging or discharging, leaving `capacity`, `charge_now`, `voltage_now`, and `current_now` stuck at their boot values even while charging at 65 W USB-PD.
+
+`3139` skips registering the `qcom_adsp_pwr_lmts` rpmsg driver in `module_init` (returning 0 so `modprobe` succeeds without opening/closing the GLINK endpoint in an infinite ADSP re-advertisement loop) on machines compatible with `"samsung,galaxy-book4-edge"`. Samsung's signed `qcadsp8380.mbn` crashes fatally (`EX:kernel:0x1:ipcc_irq121:0xf7`) ~73 ms after receiving `PWR_LMTS_MODERN_STANDBY_STATE = 0` during `dpm_resume()`, resetting the SoC.
+
+`3140` adds `UFS_DEVICE_QUIRK_NO_TIMESTAMP_SUPPORT` for the KIOXIA `THGJFJT2T85BAT0A` UFS 4.0 drive in the Samsung Galaxy Book4 Edge 14 (`NP940XMA-KB1US`), stopping the `QUERY_RESULT_INVALID_IDN` (`0xfd` / `-22`) log spam on every runtime resume.
+
+`3141` holds the five non-lane UFS clocks (`core_clk`, `bus_aggr_clk`, `iface_clk`, `core_clk_unipro`, `ref_clk`) and dedicated `QCOM_ICC_TAG_ACTIVE_ONLY` `ufs-ddr`/`cpu-ufs` interconnect paths across `PM_SUSPEND_PREPARE..PM_POST_SUSPEND` on machines compatible with `"samsung,galaxy-book4-edge-14"`. Once `sync_state()` drops boot interconnect floors on the Samsung Galaxy Book4 Edge 14 (`NP940XMA`), gating those clocks and dropping the UFS interconnect floor across suspend causes `qcom-qmp-ufs-phy` (`1d80000.phy`) initialization to time out (`-110`), aborting UFS WLUN suspend/resume with `-16` and remounting `/` read-only; active-only tags keep sleep-set TCS votes at zero so CXSD and DDR collapse cleanly.
+
+`3142` splits `vdd-mic-bias` out of `wcd938x_supplies[]` in `sound/soc/codecs/wcd938x.c` and disables it during system suspend on `"samsung,galaxy-book4-edge-14"` (re-enabling on resume, leaving runtime PM and all other WCD938x boards untouched; from Nicola Nicodemo's `book4/7.3` commit `8c0793e1d2`) so PM8550 `vreg_bob1` can power off in `s2idle`.
+
+`3143` propagates the return value of `qcom_icc_bcm_voter_commit()` from `qcom_icc_set()` in `drivers/interconnect/qcom/icc-rpmh.c` instead of unconditionally returning `0`, so `icc_set_bw()` callers (including `3141`'s suspend notifier) observe RPMh vote commit failures and abort or retry cleanly.
