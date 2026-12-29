@@ -47,7 +47,7 @@ exception: its aarch64 build cross-compiles on a droplet too
   every region DigitalOcean lists it in stock. `REGIONS` only sets which
   regions go first. A refused create is logged with DigitalOcean's message.
 
-Signing and upload happen in the `publish` job on a GitHub-hosted runner.
+Signing and upload happen in the `publish` job on a Namespace runner (`namespace-profile-linux-amd64-4x16`).
 
 ## Operate it
 
