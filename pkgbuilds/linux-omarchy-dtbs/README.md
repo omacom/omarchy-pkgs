@@ -338,6 +338,8 @@ Historical evidence from the earlier integrated Mica branch: native-built kernel
 
 `0172` enables `&iris` on the Lenovo ThinkPad T14s Gen 7 (`mahua-lenovo-thinkpad-t14s-gen7-lcd.dts`), pointing `firmware-name` at the versioned `qcom/glymur/LENOVO/22A8/qcvss8480-rel0048.mbn` (Qualcomm production-signed `vfw-3.6:rel0048` shipped by `lenovo-thinkpad-t14s-gen7-firmware`, matching `0144` on Surface Laptop 8 so a locally extracted Jan 2026 `qcvss8480.mbn` in `updates/` cannot shadow it) with the EL2 `video-firmware` SMMU stream ID `0x19e2`. Tested on `22A7000VUS` (`7.3.8-37-omarchy`): 60 frames of 720p H.264, HEVC, and VP9 decode cleanly via V4L2 M2M and VA-API (`qcom-va-driver`) with zero kernel or SMMU errors, `aa00000.video-codec` and `video_cc_mvs{0,0c,1}_gdsc` return to `suspended`/`off-0` at idle, and all interconnects remain synced.
 
+`0173` enables `&iris` with `qcom/x1e80100/SAMSUNG/galaxy-book4-edge/qcvss8380.mbn` (matching `0161`) and drops `wakeup-event-action` from `gpio-keys/switch-lid` (matching `0156` and `0171`) on the Samsung Galaxy Book4 Edge 14 (`x1e80100-samsung-galaxy-book4-edge-14.dts`, `NP940XMA-KB1US`). Tested on `NP940XMA-KB1US` (`7.3.8-37-omarchy`): Iris VA-API + V4L2 M2M decode H.264/HEVC cleanly with all `video_cc_*_gdsc` returning to `off-0` at idle.
+
 ### Monitor sound
 
 Many Snapdragon X trees link only the speakers, headset and microphones to the sound card, so a monitor shows a picture but plays no sound. The build adds the missing links (`_monitor_sound_links` in the PKGBUILD): when a card links no monitor port, it links every DisplayPort controller the tree enables, and prints the board and its ports. A board with links of its own is left alone, and a new board needs nothing.
