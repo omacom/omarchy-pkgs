@@ -342,6 +342,8 @@ Historical evidence from the earlier integrated Mica branch: native-built kernel
 
 `0174` brings the Galaxy Book4 Edge 14 standby power and CX-collapse fixes from Nicola Nicodemo's `book4/7.3` (`x1e80100-samsung-galaxy-book4-edge-14.dts` only, leaving 15" and 16" untouched): disables CoreSight CTCU (`&{/soc@0/ctcu@10001000}` so QDSS stops blocking CXSD/DDR collapse), drops `regulator-always-on` on `vreg_misc_3p3`, `vreg_l7b_2p8`, `vreg_l12b_1p2`, and `vreg_wcn_3p3`, wires `vreg_wcn_0p95`/`vreg_wcn_1p9` into `wcn7850-pmu`, adds `post-power-on-delay-ms = <200>` to `touchscreen@5d` and `touchpad@40` plus `touchpad@40` supplies, and replaces the four permanent camera GPIO hogs (`96`, `99`, `221`, `225`) with chained `regulator-fixed` nodes under `vreg_l7b_2p8`.
 
+`0175` enables the two WSA8835 tweeters (`TweeterLeft` on `&swr0` addr 1, `TweeterRight` on `&swr3` addr 1) on the Samsung Galaxy Book4 Edge 14 (`x1e80100-samsung-galaxy-book4-edge-14.dts`), wired to SPK2/RX1 (PCM channels 3/4, `RL/RR`) and paired with the shipped `samsung-galaxy-book4-edge-14` PipeWire crossover (120 Hz LR4 woofer HPF, 2 kHz LR4 tweeter HPF) and existing UCM tweeter mixer controls.
+
 ### Monitor sound
 
 Many Snapdragon X trees link only the speakers, headset and microphones to the sound card, so a monitor shows a picture but plays no sound. The build adds the missing links (`_monitor_sound_links` in the PKGBUILD): when a card links no monitor port, it links every DisplayPort controller the tree enables, and prints the board and its ports. A board with links of its own is left alone, and a new board needs nothing.
