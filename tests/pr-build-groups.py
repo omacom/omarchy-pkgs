@@ -129,6 +129,11 @@ class PrBuildGroupsTests(unittest.TestCase):
             r9 = _run("plan", "--pkgbuilds", str(repo / "pkgbuilds"), "--matrix-json", json.dumps({"include": [_entry(p) for p in "abcdefghi"]}))
             self.assertNotEqual(r9.returncode, 0)
             self.assertIn("max 8", r9.stderr)
+            _write_pkg(repo, "cyc1", {"source": "local", "rebuild_on": ["cyc2"]})
+            _write_pkg(repo, "cyc2", {"source": "local", "rebuild_on": ["cyc1"]})
+            rcyc = _run("plan", "--pkgbuilds", str(repo / "pkgbuilds"), "--matrix-json", json.dumps({"include": [_entry("cyc1"), _entry("cyc2")]}))
+            self.assertNotEqual(rcyc.returncode, 0)
+            self.assertIn("cycle", rcyc.stderr)
 
     def test_stage_reads_by_package_manifests_and_handles_partial_skip(self) -> None:
         with tempfile.TemporaryDirectory(prefix="pr-groups-stage-") as td:

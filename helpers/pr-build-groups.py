@@ -52,7 +52,7 @@ def _topo_sort_group(comp: list[str], rebuild_edges: dict[str, list[str]]) -> li
             if indeg[nxt] == 0:
                 heapq.heappush(ready, nxt)
     if len(ordered) < len(members):
-        ordered.extend(sorted(members - set(ordered)))
+        raise SystemExit(f"pr-build-groups: rebuild_on cycle in {sorted(members - set(ordered))}")
     return ordered
 
 
