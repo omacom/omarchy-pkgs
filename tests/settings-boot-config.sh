@@ -592,6 +592,17 @@ for recipe in omarchy-settings omarchy-settings-dev; do
     check_cix "$recipe retried upgrade" "$root" 'local edit'
   done
 
+  # The first attempt stops after clearing the last .pacsave.
+  root=$scratch/$recipe-cix-retry-cleared
+  pacman_in "$root" -U "$cix_backed_up"
+  echo 'local edit' > "$root/$cix_audio"
+  cix_hook "$script" "$root" pre_upgrade
+  pacman_in "$root" -U "$cix_moved"
+  cmp "$root/$cix_audio.pacsave" "$root/$cix_saved"
+  rm "$root/$cix_audio.pacsave"
+  upgrade_cix "$script" "$root" "$cix_moved"
+  check_cix "$recipe retry after clearing the .pacsave" "$root" 'local edit'
+
   # Nothing can be saved in /var/lib.
   for from in "$cix_plain" "$cix_backed_up"; do
     root=$scratch/$recipe-cix-unwritable-$(basename "$from")
