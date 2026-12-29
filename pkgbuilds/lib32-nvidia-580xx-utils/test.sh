@@ -76,7 +76,11 @@ run_split() {
     setup_stub_tree "$srcdir" "$pkgver"
     mkdir -p "$pkgdir"
     # shellcheck disable=SC2329 # Invoked indirectly by create_links() in PKGBUILD.
-    readelf() { return 0; }
+    # Without a soname, create_links() takes the link's name from the path, and mktemp's part of that can hold "so".
+    readelf() {
+      local lib=${2##*/}
+      printf ' 0x000000000000000e (SONAME)             Library soname: [%s]\n' "${lib%.so.*}.so.1"
+    }
     cd "$srcdir"
     "package_${split}"
     # shellcheck disable=SC2154 # Set by package_*() in PKGBUILD.
