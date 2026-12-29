@@ -1018,3 +1018,7 @@ Not sent upstream yet.
 `3139` skips binding `qcom_adsp_pwr_lmts` on machines compatible with `"samsung,galaxy-book4-edge"`. Samsung's signed `qcadsp8380.mbn` crashes fatally (`EX:kernel:0x1:ipcc_irq121:0xf7`) ~73 ms after receiving `PWR_LMTS_MODERN_STANDBY_STATE = 0` during `dpm_resume()`, resetting the SoC.
 
 `3140` adds `UFS_DEVICE_QUIRK_NO_TIMESTAMP_SUPPORT` for the KIOXIA `THGJFJT2T85BAT0A` UFS 4.0 drive in the Samsung Galaxy Book4 Edge 14 (`NP940XMA-KB1US`), stopping the `QUERY_RESULT_INVALID_IDN` (`0xfd` / `-22`) log spam on every runtime resume.
+
+`3141` holds the five non-lane UFS clocks (`core_clk`, `bus_aggr_clk`, `iface_clk`, `core_clk_unipro`, `ref_clk`) and dedicated `QCOM_ICC_TAG_ACTIVE_ONLY` `ufs-ddr`/`cpu-ufs` interconnect paths across `PM_SUSPEND_PREPARE..PM_POST_SUSPEND` on machines compatible with `"samsung,galaxy-book4-edge-14"`. Once `sync_state()` drops boot interconnect floors on the Samsung Galaxy Book4 Edge 14 (`NP940XMA`), gating those clocks and dropping the UFS interconnect floor across suspend causes `qcom-qmp-ufs-phy` (`1d80000.phy`) initialization to time out (`-110`), aborting UFS WLUN suspend/resume with `-16` and remounting `/` read-only; active-only tags keep sleep-set TCS votes at zero so CXSD and DDR collapse cleanly.
+
+`3142` splits `vdd-mic-bias` out of `wcd938x_supplies[]` in `sound/soc/codecs/wcd938x.c` and disables it during system suspend (re-enabling on resume, leaving runtime PM untouched; from Nicola Nicodemo's `book4/7.3` commit `8c0793e1d2`) so PM8550 `vreg_bob1` can power off in `s2idle`.
