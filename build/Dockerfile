@@ -169,7 +169,8 @@ RUN case "${TARGETARCH}" in \
     printf '%s  /tmp/ccache-storage-http.tar.gz\n' "$sha" | sha256sum -c - && \
     tar -xzf /tmp/ccache-storage-http.tar.gz -C /tmp && \
     install -m 0755 "/tmp/ccache-storage-http-go-${CCACHE_HTTP_HELPER_VERSION}-linux-${TARGETARCH}/ccache-storage-http" /usr/local/bin/ccache-storage-http && \
-    ln -sf /usr/local/bin/ccache-storage-http /usr/local/bin/ccache-storage-https && \
+    printf '#!/bin/sh\nexec env GODEBUG="${GODEBUG:+${GODEBUG},}http2client=0" /usr/local/bin/ccache-storage-http "$@"\n' > /usr/local/bin/ccache-storage-https && \
+    chmod 0755 /usr/local/bin/ccache-storage-https && \
     rm -rf /tmp/ccache-storage-http.tar.gz "/tmp/ccache-storage-http-go-${CCACHE_HTTP_HELPER_VERSION}-linux-${TARGETARCH}"
 
 # makepkg cannot run as root
