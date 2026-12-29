@@ -1,0 +1,163 @@
+From: Syurf <googlebook@mail.syurf.com>
+Date: Tue, 22 Dec 2026 18:30:00 +0000
+Subject: [PATCH] HID: i2c-hid: Synchronize Mica reports with PM resume
+
+Keep resume_done, resume_error and the self-request guard for Mica.
+Complete both normal resume and hibernation restore through the same
+helper, clearing stale errors before reset_resume can send reports.
+
+I2C HID already enables PM-core async suspend/resume. Do not escape its
+ordering with a separate worker: returning the real resume result keeps
+HID child lifetime, userspace thaw and removal/power-down serialized.
+Panel followers and unrelated boards retain their existing behavior.
+
+Signed-off-by: Syurf <googlebook@mail.syurf.com>
+---
+--- a/drivers/hid/i2c-hid/i2c-hid-core.c
++++ b/drivers/hid/i2c-hid/i2c-hid-core.c
+@@ -29,6 +29,8 @@
+ #include <linux/pm_wakeirq.h>
+ #include <linux/device.h>
+ #include <linux/wait.h>
++#include <linux/completion.h>
++#include <linux/of.h>
+ #include <linux/err.h>
+ #include <linux/string.h>
+ #include <linux/list.h>
+@@ -113,6 +115,10 @@
+ 	struct i2chid_ops	*ops;
+ 	struct drm_panel_follower panel_follower;
+ 	struct work_struct	panel_follower_work;
++	struct completion	resume_done;
++	int			resume_error;
++	struct task_struct	*resume_task;
++	bool			sync_resume;
+ 	bool			is_panel_follower;
+ 	bool			panel_follower_work_finished;
+ };
+@@ -726,8 +732,35 @@
+ 	return ret;
+ }
+ 
++#define I2C_HID_RESUME_TIMEOUT	5000
++
++static int i2c_hid_wait_resume(struct i2c_hid *ihid)
++{
++	long ret;
++
++	if (!ihid->sync_resume || READ_ONCE(ihid->resume_task) == current)
++		return 0;
++
++	ret = wait_for_completion_interruptible_timeout(
++		&ihid->resume_done, msecs_to_jiffies(I2C_HID_RESUME_TIMEOUT));
++	if (ret < 0)
++		return ret;
++	if (!ret)
++		return -ETIMEDOUT;
++
++	return READ_ONCE(ihid->resume_error);
++}
++
+ static int i2c_hid_output_report(struct hid_device *hid, u8 *buf, size_t count)
+ {
++	struct i2c_client *client = hid->driver_data;
++	struct i2c_hid *ihid = i2c_get_clientdata(client);
++	int ret;
++
++	ret = i2c_hid_wait_resume(ihid);
++	if (ret)
++		return ret;
++
+ 	return i2c_hid_output_raw_report(hid, HID_OUTPUT_REPORT, buf, count,
+ 					 false);
+ }
+@@ -736,6 +769,14 @@
+ 			       __u8 *buf, size_t len, unsigned char rtype,
+ 			       int reqtype)
+ {
++	struct i2c_client *client = hid->driver_data;
++	struct i2c_hid *ihid = i2c_get_clientdata(client);
++	int ret;
++
++	ret = i2c_hid_wait_resume(ihid);
++	if (ret)
++		return ret;
++
+ 	switch (reqtype) {
+ 	case HID_REQ_GET_REPORT:
+ 		return i2c_hid_get_raw_report(hid, rtype, reportnum, buf, len);
+@@ -848,6 +889,11 @@
+ {
+ 	struct i2c_client *client = hid->driver_data;
+ 	struct i2c_hid *ihid = i2c_get_clientdata(client);
++	int ret;
++
++	ret = i2c_hid_wait_resume(ihid);
++	if (ret)
++		return ret;
+ 
+ 	set_bit(I2C_HID_STARTED, &ihid->flags);
+ 	return 0;
+@@ -1264,6 +1310,10 @@
+ 	mutex_init(&ihid->cmd_lock);
+ 	mutex_init(&ihid->reset_lock);
+ 	INIT_WORK(&ihid->panel_follower_work, ihid_core_panel_follower_work);
++	init_completion(&ihid->resume_done);
++	complete_all(&ihid->resume_done);
++	ihid->sync_resume = !ihid->is_panel_follower &&
++			    of_machine_is_compatible("google,mica");
+ 
+ 	/* we need to allocate the command buffer without knowing the maximum
+ 	 * size of the reports. Let's use HID_MIN_BUFFER_SIZE, then we do the
+@@ -1384,6 +1434,31 @@
+ 	return i2c_hid_core_suspend(ihid, false);
+ }
+ 
++/* Keep transport resume under the PM core's device/lifetime ordering. */
++static int i2c_hid_pm_resume_sync(struct i2c_hid *ihid, bool restore)
++{
++	int ret;
++
++	if (ihid->sync_resume) {
++		reinit_completion(&ihid->resume_done);
++		WRITE_ONCE(ihid->resume_error, 0);
++		/* reset_resume may send reports through this transport itself. */
++		WRITE_ONCE(ihid->resume_task, current);
++	}
++
++	if (restore)
++		i2c_hid_core_restore_sequence(ihid);
++	ret = i2c_hid_core_resume(ihid);
++
++	if (ihid->sync_resume) {
++		WRITE_ONCE(ihid->resume_error, ret);
++		WRITE_ONCE(ihid->resume_task, NULL);
++		complete_all(&ihid->resume_done);
++	}
++
++	return ret;
++}
++
+ static int i2c_hid_core_pm_resume(struct device *dev)
+ {
+ 	struct i2c_client *client = to_i2c_client(dev);
+@@ -1392,7 +1467,7 @@
+ 	if (ihid->is_panel_follower)
+ 		return 0;
+ 
+-	return i2c_hid_core_resume(ihid);
++	return i2c_hid_pm_resume_sync(ihid, false);
+ }
+ 
+ static int i2c_hid_core_pm_restore(struct device *dev)
+@@ -1403,9 +1478,7 @@
+ 	if (ihid->is_panel_follower)
+ 		return 0;
+ 
+-	i2c_hid_core_restore_sequence(ihid);
+-
+-	return i2c_hid_core_resume(ihid);
++	return i2c_hid_pm_resume_sync(ihid, true);
+ }
+ 
+ const struct dev_pm_ops i2c_hid_core_pm = {

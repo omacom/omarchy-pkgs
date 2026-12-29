@@ -1,0 +1,166 @@
+From: Andrew Denta <andrew@denta.io>
+Subject: [PATCH] drm/panel-edp: Pre-power only the active Mica panel on s2idle
+
+Keep the non-freezable system_dfl_wq power-on so it can overlap dpm_resume.
+Only arm it when DRM unprepares the measured Mica LGD 0x0804 panel during
+s2idle: an already-disabled internal panel must not be speculatively
+powered, fail HPD, or start a fresh two-second minimum-off interval.
+
+Flush before real panel power/mode operations; cancel for suspend and
+shutdown/remove. Complete never waits for an unused speculative resume.
+Balance successful PM gets with autosuspend. A failed resume_and_get
+already balances its reference; mark the unwound hardware suspended to
+clear runtime_error before a real prepare retries. Regenerate all hunks
+from the current source so prepare accepts the patch without recounting.
+
+
+---
+--- a/drivers/gpu/drm/panel/panel-edp.c
++++ b/drivers/gpu/drm/panel/panel-edp.c
+@@ -30,6 +30,8 @@
+ #include <linux/platform_device.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/regulator/consumer.h>
++#include <linux/suspend.h>
++#include <linux/workqueue.h>
+ 
+ #include <video/display_timing.h>
+ #include <video/of_display_timing.h>
+@@ -234,6 +236,8 @@
+ struct panel_edp {
+ 	struct drm_panel base;
+ 	bool no_hpd;
++	struct work_struct pre_power_work;
++	bool pre_power_on_resume;
+ 
+ 	ktime_t prepared_time;
+ 	ktime_t powered_on_time;
+@@ -421,10 +425,28 @@
+ 	return 0;
+ }
+ 
++static bool panel_edp_mica_pre_power(struct panel_edp *p)
++{
++	return of_machine_is_compatible("google,mica") &&
++		!IS_ERR_OR_NULL(p->detected_panel) &&
++		p->detected_panel->ident.panel_id ==
++			drm_edid_encode_panel_id('L', 'G', 'D', 0x0804);
++}
++
++static void panel_edp_arm_pre_power(struct panel_edp *p)
++{
++	p->pre_power_on_resume = pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
++				 panel_edp_mica_pre_power(p);
++}
++
+ static int panel_edp_unprepare(struct drm_panel *panel)
+ {
+ 	struct panel_edp *p = to_panel_edp(panel);
+ 	int ret;
++
++	flush_work(&p->pre_power_work);
++	/* Unprepare is called only for a prepared panel, not an idle output. */
++	panel_edp_arm_pre_power(p);
+ 
+ 	if (p->desc->delay.pre_unprepare)
+ 		msleep(p->desc->delay.pre_unprepare);
+@@ -541,9 +563,30 @@
+ 	return ret;
+ }
+ 
++static void panel_edp_pre_power_work(struct work_struct *work)
++{
++	struct panel_edp *p = container_of(work, struct panel_edp, pre_power_work);
++	struct device *dev = p->base.dev;
++	int ret;
++
++	ret = pm_runtime_resume_and_get(dev);
++	if (ret < 0) {
++		/* Runtime resume unwound power; let the real prepare retry it. */
++		ret = pm_runtime_set_suspended(dev);
++		if (ret)
++			dev_warn(dev, "Cannot reset pre-power PM error: %d\n", ret);
++		return;
++	}
++	pm_runtime_mark_last_busy(dev);
++	pm_runtime_put_autosuspend(dev);
++}
++
+ static int panel_edp_prepare(struct drm_panel *panel)
+ {
++	struct panel_edp *p = to_panel_edp(panel);
+ 	int ret;
++
++	flush_work(&p->pre_power_work);
+ 
+ 	ret = pm_runtime_get_sync(panel->dev);
+ 	if (ret < 0) {
+@@ -601,6 +644,8 @@
+ 	bool has_override_edid_mode = p->detected_panel &&
+ 				      p->detected_panel != ERR_PTR(-EINVAL) &&
+ 				      p->detected_panel->override_edid_mode;
++
++	flush_work(&p->pre_power_work);
+ 
+ 	/* probe EDID if a DDC bus is available */
+ 	if (p->ddc) {
+@@ -938,6 +983,7 @@
+ 	 * to optimize powering the panel on briefly to read the EDID before
+ 	 * fully enabling the panel.
+ 	 */
++	INIT_WORK(&panel->pre_power_work, panel_edp_pre_power_work);
+ 	pm_runtime_enable(dev);
+ 	pm_runtime_set_autosuspend_delay(dev, 1000);
+ 	pm_runtime_use_autosuspend(dev);
+@@ -984,6 +1030,8 @@
+ static void panel_edp_shutdown(struct device *dev)
+ {
+ 	struct panel_edp *panel = dev_get_drvdata(dev);
++
++	cancel_work_sync(&panel->pre_power_work);
+ 
+ 	/*
+ 	 * NOTE: the following two calls don't really belong here. It is the
+@@ -2280,10 +2328,40 @@
+ 	panel_edp_shutdown(&pdev->dev);
+ }
+ 
++static int __maybe_unused panel_edp_sys_suspend(struct device *dev)
++{
++	struct panel_edp *p = dev_get_drvdata(dev);
++
++	cancel_work_sync(&p->pre_power_work);
++	return pm_runtime_force_suspend(dev);
++}
++
++static int __maybe_unused panel_edp_sys_resume(struct device *dev)
++{
++	struct panel_edp *p = dev_get_drvdata(dev);
++	int ret;
++
++	ret = pm_runtime_force_resume(dev);
++	if (ret)
++		return ret;
++
++	if (p->pre_power_on_resume && !pm_runtime_active(dev))
++		queue_work(system_dfl_wq, &p->pre_power_work);
++	return 0;
++}
++
++static void __maybe_unused panel_edp_sys_complete(struct device *dev)
++{
++	struct panel_edp *p = dev_get_drvdata(dev);
++
++	/* Do not wait for speculative power-on when DRM leaves the panel off. */
++	p->pre_power_on_resume = false;
++}
++
+ static const struct dev_pm_ops panel_edp_pm_ops = {
+ 	SET_RUNTIME_PM_OPS(panel_edp_suspend, panel_edp_resume, NULL)
+-	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
+-				pm_runtime_force_resume)
++	SET_SYSTEM_SLEEP_PM_OPS(panel_edp_sys_suspend, panel_edp_sys_resume)
++	.complete = pm_sleep_ptr(panel_edp_sys_complete),
+ };
+ 
+ static struct platform_driver panel_edp_platform_driver = {

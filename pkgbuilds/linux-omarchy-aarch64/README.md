@@ -1012,3 +1012,27 @@ and sound came back each time. Sound also came back on a Samsung Galaxy Book4
 Edge 16 (X1E-84-100, WSA883x) and an ASUS Vivobook 14 X1407QA (X1-26-100,
 WSA8845).
 Not sent upstream yet.
+
+`3138` refreshes the cached battery and AC readings in `samsung-galaxybook-ec` with a 2-second TTL on dynamic `power_supply` property reads, invalidates the cache after updating the EC input budget, and forces a refresh on system resume. On the Samsung Galaxy Book4 Edge 14 (`NP940XMA-KB1US`), the EC does not raise periodic interrupts while charging or discharging, leaving `capacity`, `charge_now`, `voltage_now`, and `current_now` stuck at their boot values even while charging at 65 W USB-PD.
+
+`3139` skips registering the `qcom_adsp_pwr_lmts` rpmsg driver in `module_init` (returning 0 so `modprobe` succeeds without opening/closing the GLINK endpoint in an infinite ADSP re-advertisement loop) on machines compatible with `"samsung,galaxy-book4-edge"`. Samsung's signed `qcadsp8380.mbn` crashes fatally (`EX:kernel:0x1:ipcc_irq121:0xf7`) ~73 ms after receiving `PWR_LMTS_MODERN_STANDBY_STATE = 0` during `dpm_resume()`, resetting the SoC.
+
+`3140` adds `UFS_DEVICE_QUIRK_NO_TIMESTAMP_SUPPORT` for the KIOXIA `THGJFJT2T85BAT0A` UFS 4.0 drive in the Samsung Galaxy Book4 Edge 14 (`NP940XMA-KB1US`), stopping the `QUERY_RESULT_INVALID_IDN` (`0xfd` / `-22`) log spam on every runtime resume.
+
+`3141` holds the five non-lane UFS clocks (`core_clk`, `bus_aggr_clk`, `iface_clk`, `core_clk_unipro`, `ref_clk`) and dedicated `QCOM_ICC_TAG_ACTIVE_ONLY` `ufs-ddr`/`cpu-ufs` interconnect paths across `PM_SUSPEND_PREPARE..PM_POST_SUSPEND` on machines compatible with `"samsung,galaxy-book4-edge-14"`. Once `sync_state()` drops boot interconnect floors on the Samsung Galaxy Book4 Edge 14 (`NP940XMA`), gating those clocks and dropping the UFS interconnect floor across suspend causes `qcom-qmp-ufs-phy` (`1d80000.phy`) initialization to time out (`-110`), aborting UFS WLUN suspend/resume with `-16` and remounting `/` read-only; active-only tags keep sleep-set TCS votes at zero so CXSD and DDR collapse cleanly.
+
+`3142` splits `vdd-mic-bias` out of `wcd938x_supplies[]` in `sound/soc/codecs/wcd938x.c` and disables it during system suspend on `"samsung,galaxy-book4-edge-14"` (re-enabling on resume, leaving runtime PM and all other WCD938x boards untouched; from Nicola Nicodemo's `book4/7.3` commit `8c0793e1d2`) so PM8550 `vreg_bob1` can power off in `s2idle`.
+
+`3143` propagates the return value of `qcom_icc_bcm_voter_commit()` from `qcom_icc_set()` in `drivers/interconnect/qcom/icc-rpmh.c` instead of unconditionally returning `0`, so `icc_set_bw()` callers (including `3141`'s suspend notifier) observe RPMh vote commit failures and abort or retry cleanly.
+
+### Mica s2idle resume series (`3144`–`3151`)
+
+This series is scoped to `google,mica` where its ordering and timing changes were measured. `3144` allows the independent PCIe root complexes to suspend/resume in parallel through the PM core; `3145` polls their links every 10 ms without shortening the timeout budget. Other boards retain their original ordering and polling interval.
+
+`3146` reports cfg80211 resume errors while keeping reconfiguration, suspended-state updates and the error return in the PM callback. Wiphy devices already enable PM-core async resume. The previous out-of-band worker was removed because it could outlive resume, race interface open, or deadlock mac80211 restart work after thaw. `3147` likewise retains Mica I²C-HID `resume_done`/error/self-request synchronization but runs normal resume and hibernation restore in a shared PM callback helper. The original driver already opts into async PM. No extra worker survives into HID detach, transport removal or shutdown; restore clears stale errors before a driver's own reset reports. Panel followers and other boards keep their existing behavior.
+
+`3148` retains LGD `0x0804` panel timings (300 ms HPD fallback, 2000 ms unprepare, 80 ms enable). `3149` only caches successfully detected fixed-panel capabilities for that LGD panel on Mica; unrelated eDP panels and external DP retain capability refresh. `3150` memoizes TU calculations only on Mica, with initialized inputs and unchanged link programming.
+
+`3151` keeps a non-freezable `system_dfl_wq` panel pre-power worker, armed only when DRM unprepares the active Mica LGD panel during s2idle. An internal display already disabled before sleep is not powered speculatively, avoiding a new HPD timeout and minimum-off delay in external-only mode. Real panel prepare/mode/power operations synchronize with the worker; suspend and shutdown/remove cancel it. Complete does not wait for an unused speculative power-on. Successful PM references are balanced with autosuspend; failure clears the unwound runtime-PM error so real prepare can retry. Hibernation and unrelated panels do not opt into pre-power.
+
+Validation boundary: `test.sh` executes the actual added C helpers in a small mocked PM/HID harness, covering panel eligibility, disabled-output gating, reference balance and retry after HPD failure, plus I²C-HID restore after failed resume, self-requests and wait failures. Focused source patch application and repository checks do not replace native aarch64 compilation or hardware acceptance. Earlier Mica/Surface resume numbers describe older implementations, not this corrected scoped revision; no new latency, battery, Wi-Fi, touch or display hardware results are claimed. In particular, the unsafe deferred Wi-Fi/I²C-HID speedups are no longer claimed.
