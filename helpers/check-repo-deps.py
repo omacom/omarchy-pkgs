@@ -37,9 +37,17 @@ KERNEL_MODULE_UNITS: tuple[tuple[str, str], ...] = (
 
 
 def iter_db_entries(archive: Path, *, skip_nul: bool = False):
-    with tarfile.open(archive, "r|*") as tf:
+    # Arch Linux ARM puts dependency fields in a sibling depends file.
+    # Join by package directory regardless of archive order. Only desc
+    # establishes an entry, so a skipped all-NUL desc stays skipped.
+    names: dict[str, str] = {}
+    packages: dict[str, dict[str, list[str]]] = {}
+    # We keep the relevant fields, so avoid also retaining every tar header.
+    options = {"stream": True} if sys.version_info >= (3, 13) else {}
+    with tarfile.open(archive, "r|*", **options) as tf:
         for member in tf:
-            if not member.isfile() or not member.name.endswith("/desc"):
+            directory, _, part = member.name.rpartition("/")
+            if not member.isfile() or not directory or part not in ("desc", "depends"):
                 continue
             extracted = tf.extractfile(member)
             if extracted is None:
@@ -47,17 +55,23 @@ def iter_db_entries(archive: Path, *, skip_nul: bool = False):
             raw = extracted.read()
             if skip_nul and raw and not raw.strip(b"\x00"):
                 continue
-            fields: dict[str, list[str]] = {}
+            fields = packages.setdefault(directory, {})
             key = None
             for line in raw.decode("utf-8").splitlines():
                 if len(line) > 2 and line.startswith("%") and line.endswith("%"):
                     key = line[1:-1]
-                    fields[key] = []
+                    if key not in ("NAME", "VERSION", "BASE", "DEPENDS", "PROVIDES", "CONFLICTS"):
+                        key = None
+                    else:
+                        fields[key] = []
                 elif not line:
                     key = None
                 elif key:
                     fields[key].append(line)
-            yield fields["NAME"][0], fields
+            if part == "desc":
+                names[directory] = fields["NAME"][0]
+    for directory, name in names.items():
+        yield name, packages[directory]
 
 
 def read_db(archive: Path) -> dict[str, dict[str, list[str]]]:
