@@ -49,45 +49,6 @@ diff --git a/fs/btrfs/disk-io.c b/fs/btrfs/disk-io.c
  	ret = radix_tree_preload(GFP_NOFS);
  	if (ret)
  		return ret;
-@@ -4367,10 +4380,6 @@ static void warn_about_uncommitted_trans(struct btrfs_fs_info *fs_info)
- 			   trans->transid, dirty_bytes);
- 		btrfs_cleanup_one_transaction(trans);
- 
--		if (trans == fs_info->running_transaction)
--			fs_info->running_transaction = NULL;
--		list_del_init(&trans->list);
--
- 		btrfs_put_transaction(trans);
- 	}
- 	ASSERT(!found);
-@@ -5043,7 +5052,13 @@ void btrfs_cleanup_one_transaction(struct btrfs_transaction *cur_trans)
- 				     EXTENT_DIRTY);
- 	btrfs_destroy_pinned_extent(fs_info, &cur_trans->pinned_extents);
- 
--	cur_trans->state =TRANS_STATE_COMPLETED;
-+	spin_lock(&fs_info->trans_lock);
-+	if (cur_trans == fs_info->running_transaction)
-+		fs_info->running_transaction = NULL;
-+	list_del_init(&cur_trans->list);
-+	spin_unlock(&fs_info->trans_lock);
-+
-+	cur_trans->state = TRANS_STATE_COMPLETED;
- 	wake_up(&cur_trans->commit_wait);
- }
- 
-@@ -5079,12 +5094,6 @@ static int btrfs_cleanup_transaction(struct btrfs_fs_info *fs_info)
- 		}
- 		btrfs_cleanup_one_transaction(t);
- 
--		spin_lock(&fs_info->trans_lock);
--		if (t == fs_info->running_transaction)
--			fs_info->running_transaction = NULL;
--		list_del_init(&t->list);
--		spin_unlock(&fs_info->trans_lock);
--
- 		btrfs_put_transaction(t);
- 		spin_lock(&fs_info->trans_lock);
- 	}
 diff --git a/fs/btrfs/disk-io.h b/fs/btrfs/disk-io.h
 --- a/fs/btrfs/disk-io.h
 +++ b/fs/btrfs/disk-io.h
@@ -116,29 +77,10 @@ diff --git a/fs/btrfs/disk-io.h b/fs/btrfs/disk-io.h
  void btrfs_put_root(struct btrfs_root *root);
  void btrfs_mark_buffer_dirty(struct btrfs_trans_handle *trans,
  			     struct extent_buffer *buf);
-diff --git a/fs/btrfs/file.c b/fs/btrfs/file.c
---- a/fs/btrfs/file.c
-+++ b/fs/btrfs/file.c
-@@ -916,7 +916,14 @@ lock_and_cleanup_extent(struct btrfs_inode *inode, struct folio *folio,
- 				    cached_state);
- 		folio_unlock(folio);
- 		folio_put(folio);
--		btrfs_start_ordered_extent(ordered);
-+		/*
-+		 * Waiting for the ordered extent blocks uninterruptibly, which
-+		 * a nowait caller must not do.  Leave it alone and let the
-+		 * caller retry where blocking is acceptable, like
-+		 * btrfs_try_lock_ordered_range() does.
-+		 */
-+		if (!nowait)
-+			btrfs_start_ordered_extent(ordered);
- 		btrfs_put_ordered_extent(ordered);
- 		return -EAGAIN;
- 	}
 diff --git a/fs/btrfs/inode.c b/fs/btrfs/inode.c
 --- a/fs/btrfs/inode.c
 +++ b/fs/btrfs/inode.c
-@@ -4873,6 +4873,7 @@ out_undead:
+@@ -4873,6 +4873,7 @@ int btrfs_delete_subvolume(struct btrfs_inode *dir, struct dentry *dentry)
  out_up_write:
  	up_write(&fs_info->subvol_sem);
  	if (!ret) {
@@ -207,7 +149,7 @@ diff --git a/fs/btrfs/inode.c b/fs/btrfs/inode.c
 diff --git a/fs/btrfs/ioctl.c b/fs/btrfs/ioctl.c
 --- a/fs/btrfs/ioctl.c
 +++ b/fs/btrfs/ioctl.c
-@@ -5052,6 +5052,7 @@ static int btrfs_ioctl_subvol_sync(struct btrfs_fs_info *fs_info, void __user *a
+@@ -5046,6 +5046,7 @@ static int btrfs_ioctl_subvol_sync(struct btrfs_fs_info *fs_info, void __user *a
  	struct btrfs_ioctl_subvol_wait args = { 0 };
  	signed long sched_ret;
  	int refs;
@@ -215,7 +157,7 @@ diff --git a/fs/btrfs/ioctl.c b/fs/btrfs/ioctl.c
  	u64 root_flags;
  	bool wait_for_deletion = false;
  	bool found = false;
-@@ -5122,8 +5123,9 @@ static int btrfs_ioctl_subvol_sync(struct btrfs_fs_info *fs_info, void __user *a
+@@ -5116,8 +5117,9 @@ static int btrfs_ioctl_subvol_sync(struct btrfs_fs_info *fs_info, void __user *a
  	}
  
  	/* 32bit limitation: fs_roots_radix key is not wide enough. */
@@ -227,45 +169,6 @@ diff --git a/fs/btrfs/ioctl.c b/fs/btrfs/ioctl.c
  
  	while (1) {
  		/* Wait for the specific one. */
-diff --git a/fs/btrfs/transaction.c b/fs/btrfs/transaction.c
---- a/fs/btrfs/transaction.c
-+++ b/fs/btrfs/transaction.c
-@@ -2154,12 +2154,7 @@ static void cleanup_transaction(struct btrfs_trans_handle *trans, int err)
- 
- 	spin_unlock(&fs_info->trans_lock);
- 
--	btrfs_cleanup_one_transaction(trans->transaction);
--
--	spin_lock(&fs_info->trans_lock);
--	if (cur_trans == fs_info->running_transaction)
--		fs_info->running_transaction = NULL;
--	spin_unlock(&fs_info->trans_lock);
-+	btrfs_cleanup_one_transaction(cur_trans);
- 
- 	if (trans->type & TRANS_SB_INTWRITER_MASK)
- 		sb_end_intwrite(fs_info->sb);
-@@ -2677,6 +2672,10 @@ int btrfs_commit_transaction(struct btrfs_trans_handle *trans)
- 		btrfs_clear_space_info_full(fs_info);
- 
- 	btrfs_set_last_trans_committed(fs_info, cur_trans->transid);
-+
-+	spin_lock(&fs_info->trans_lock);
-+	list_del_init(&cur_trans->list);
-+	spin_unlock(&fs_info->trans_lock);
- 	/*
- 	 * We needn't acquire the lock here because there is no other task
- 	 * which can change it.
-@@ -2686,10 +2685,6 @@ int btrfs_commit_transaction(struct btrfs_trans_handle *trans)
- 	wake_up(&cur_trans->commit_wait);
- 	btrfs_trans_state_lockdep_release(fs_info, BTRFS_LOCKDEP_TRANS_COMPLETED);
- 
--	spin_lock(&fs_info->trans_lock);
--	list_del_init(&cur_trans->list);
--	spin_unlock(&fs_info->trans_lock);
--
- 	btrfs_put_transaction(cur_trans);
- 	btrfs_put_transaction(cur_trans);
- 
 diff --git a/fs/btrfs/tree-log.c b/fs/btrfs/tree-log.c
 --- a/fs/btrfs/tree-log.c
 +++ b/fs/btrfs/tree-log.c

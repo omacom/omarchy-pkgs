@@ -1,0 +1,170 @@
+#!/bin/bash
+
+# Systemd sleep hook for verified Qualcomm Snapdragon X2 (Glymur, Mahua,
+# Kalambo) laptops.
+#
+# Unblocks full SoC deep sleep (APSS + CXSD + AOSD + DDR collapse) and clean
+# Wi-Fi/USB/Bluetooth resume across s2idle without board-specific hardcoding:
+#   - Qualcomm PCIe Wi-Fi endpoints (vendor 0x17cb, class 0x028000) and their
+#     parent root ports: enforce power/wakeup=disabled before sleep so
+#     dw_pcie_suspend_noirq() power-cycles WL_EN via pci_pwrctrl across CX
+#     collapse instead of setting skip_pwrctrl_off=true.
+#   - Qualcomm DWC3 controllers (dwc3-qcom) and child xhci-hcd hosts: disable
+#     power/wakeup before sleep and restore only previously enabled paths.
+#   - Bluetooth adapters: soft-block only currently unblocked adapters before
+#     sleep, wait for Qualcomm hci_uart_qca UART controllers (qcom_geni_serial)
+#     to runtime-suspend so hci_qca releases its QUP clock, and unblock only
+#     those recorded adapter IDs on resume.
+
+set -euo pipefail
+shopt -s nullglob
+
+sysfs=${GLYMUR_SLEEP_SYSFS:-/sys}
+run_dir=${GLYMUR_SLEEP_RUN_DIR:-/run}
+rfkill_bin=${GLYMUR_SLEEP_RFKILL:-/usr/bin/rfkill}
+bt_poll_s=${GLYMUR_SLEEP_BT_POLL_S:-0.05}
+bt_max_polls=${GLYMUR_SLEEP_BT_MAX_POLLS:-60}
+bt_settle=${GLYMUR_SLEEP_BT_SETTLE:-0.5}
+bt_unblock_retry_s=${GLYMUR_SLEEP_BT_UNBLOCK_RETRY_S:-0.1}
+
+compat_file="$sysfs/firmware/devicetree/base/compatible"
+[[ -r $compat_file ]] && grep -qzaFx -e 'qcom,glymur' -e 'qcom,mahua' -e 'qcom,kalambo' "$compat_file" || exit 0
+
+case "${2:-}" in
+  suspend|hybrid-sleep|suspend-then-hibernate) ;;
+  *) exit 0 ;;
+esac
+
+state_usb="$run_dir/qualcomm-glymur-sleep-usb"
+state_bt="$run_dir/qualcomm-glymur-sleep-bt"
+
+append_unique() {
+  local file=$1 value=$2
+  [[ -f $file ]] && grep -qxF "$value" "$file" && return 0
+  printf '%s\n' "$value" >>"$file"
+}
+
+wait_for_qca_uarts() {
+  local dev cur drv status_file status poll all_suspended
+  local -a uarts=()
+
+  for dev in "$sysfs/bus/serial/drivers/hci_uart_qca"/*; do
+    [[ -L $dev && -d $dev/power ]] || continue
+    cur=$(readlink -f "$dev" 2>/dev/null) || continue
+    while [[ $cur != "/" && -n $cur ]]; do
+      if [[ -L $cur/driver ]]; then
+        drv=$(basename "$(readlink -f "$cur/driver" 2>/dev/null)" 2>/dev/null || true)
+        if [[ $drv == "qcom_geni_serial" && -r $cur/power/runtime_status ]]; then
+          uarts+=("$cur/power/runtime_status")
+          break
+        fi
+      fi
+      cur=${cur%/*}
+    done
+  done
+
+  if (( ${#uarts[@]} == 0 )); then
+    echo "qualcomm-glymur-sleep: no hci_uart_qca UART found; falling back to ${bt_settle}s settle" >&2
+    sleep "$bt_settle"
+    return 0
+  fi
+
+  for (( poll = 0; poll <= bt_max_polls; poll++ )); do
+    all_suspended=1
+    for status_file in "${uarts[@]}"; do
+      [[ -r $status_file ]] || continue
+      read -r status <"$status_file" || continue
+      if [[ $status != "suspended" ]]; then
+        all_suspended=0
+        break
+      fi
+    done
+    (( all_suspended == 1 )) && return 0
+    (( poll < bt_max_polls )) && sleep "$bt_poll_s"
+  done
+
+  echo "qualcomm-glymur-sleep: Bluetooth UART stayed active after ${bt_max_polls} polls; CXSD/AOSD/DDR may not collapse" >&2
+}
+
+pre_suspend() {
+  local dev vendor class wakeup_file current id blocked_bt=0
+  mkdir -p "$run_dir"
+
+  # Keep Qualcomm PCIe Wi-Fi endpoint and parent root port wakeup disabled.
+  for dev in "$sysfs/bus/pci/devices"/*; do
+    [[ -r $dev/vendor && -r $dev/class ]] || continue
+    read -r vendor <"$dev/vendor" || continue
+    read -r class <"$dev/class" || continue
+    if [[ $vendor == "0x17cb" && $class == "0x028000" ]]; then
+      for wakeup_file in "$dev/power/wakeup" "$dev/../power/wakeup"; do
+        [[ -w $wakeup_file ]] && printf 'disabled\n' >"$wakeup_file" 2>/dev/null || true
+      done
+    fi
+  done
+
+  for dev in "$sysfs/bus/platform/drivers/dwc3-qcom"/*; do
+    [[ -d $dev ]] || continue
+    for wakeup_file in "$dev/power/wakeup" "$dev"/xhci-hcd.*/power/wakeup; do
+      [[ -r $wakeup_file && -w $wakeup_file ]] || continue
+      read -r current <"$wakeup_file" || continue
+      if [[ $current == "enabled" ]]; then
+        if printf 'disabled\n' >"$wakeup_file" 2>/dev/null; then
+          append_unique "$state_usb" "$wakeup_file"
+        fi
+      fi
+    done
+  done
+
+  if [[ -x $rfkill_bin ]]; then
+    while IFS= read -r id; do
+      [[ -n $id ]] || continue
+      if "$rfkill_bin" block "$id" 2>/dev/null; then
+        append_unique "$state_bt" "$id"
+        blocked_bt=1
+      fi
+    done < <(LC_ALL=C "$rfkill_bin" -n -o ID,TYPE,SOFT 2>/dev/null |
+      awk '$2 == "bluetooth" && $3 == "unblocked" { print $1 }')
+  fi
+
+  if (( blocked_bt == 1 )); then
+    wait_for_qca_uarts
+  fi
+}
+
+post_resume() {
+  local wakeup_file id
+
+  if [[ -r $state_usb ]]; then
+    while IFS= read -r wakeup_file; do
+      [[ -n $wakeup_file && -w $wakeup_file ]] || continue
+      printf 'enabled\n' >"$wakeup_file" 2>/dev/null || true
+    done <"$state_usb"
+    rm -f "$state_usb"
+  fi
+
+  if [[ -r $state_bt ]]; then
+    if [[ -x $rfkill_bin ]]; then
+      local attempt unblocked
+      while IFS= read -r id; do
+        [[ -n $id ]] || continue
+        unblocked=0
+        for attempt in 1 2 3; do
+          if "$rfkill_bin" unblock "$id" 2>/dev/null; then
+            unblocked=1
+            break
+          fi
+          (( attempt < 3 )) && sleep "$bt_unblock_retry_s"
+        done
+        if (( unblocked == 0 )); then
+          echo "qualcomm-glymur-sleep: failed to unblock Bluetooth adapter $id on resume" >&2
+        fi
+      done <"$state_bt"
+    fi
+    rm -f "$state_bt"
+  fi
+}
+
+case "${1:-}" in
+  pre) pre_suspend ;;
+  post) post_resume ;;
+esac
