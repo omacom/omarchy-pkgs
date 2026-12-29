@@ -1,0 +1,541 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bill Burton <bburton@mail.com>
+Date: Tue, 8 Dec 2026 00:00:00 -0500
+Subject: [PATCH] ASoC: wcd9378-sdca: Add MBHC headset/headphone detection and cleanup
+
+The WCD9378 SDCA SimpleJack driver previously only handled mechanical
+jack insertion/removal, leaving GE 35 Detected Mode at Jack Unknown.
+As a result, ALSA never asserted Mic Jack for 4-ring TRRS headsets and
+PipeWire left the Headset Microphone input port marked not available.
+
+Add delayed work (wcd9378_sdca_jack_detect_work) that biases MICBIAS2
+(1.8 V, with a 2.75 V retry for high-impedance headsets) and samples
+IN2P through the MBHC ADC to distinguish 4-pole TRRS headsets
+(75..1700 mV -> GE 35 mode 3 Headset, asserting Headphone Jack and Mic
+Jack) from 3-pole TRS headphones (shorted to ground -> GE 35 mode 4
+Headphone, asserting Headphone Jack only), restoring all MBHC, clock,
+and MICBIAS registers afterward and invoking sdca_jack_process() to
+report the classified jack state.
+
+Also populate IT 33 usage default (0x1), program SoundWire bank-1
+BUSCLOCK_SCALE_B1 (0x72=0x02) and MICB2_TEST_CTL_2 (0x4018006f=0x01)
+in the init table, re-run jack classification on system resume when a
+plug is present, and clear static slave->sdca_data function metadata
+via a devm cleanup action so probe failures or unbinds leave no stale
+pointers.
+
+Signed-off-by: Bill Burton <bburton@mail.com>
+---
+ sound/soc/codecs/wcd9378-sdca.c | 372 ++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 359 insertions(+), 13 deletions(-)
+
+diff --git a/sound/soc/codecs/wcd9378-sdca.c b/sound/soc/codecs/wcd9378-sdca.c
+index f96eda7cf..b770c1fc2 100644
+--- a/sound/soc/codecs/wcd9378-sdca.c
++++ b/sound/soc/codecs/wcd9378-sdca.c
+@@ -6,6 +6,7 @@
+  * topology on DT platforms where no ACPI/DisCo enumeration exists.
+  */
+ 
++#include <linux/cleanup.h>
+ #include <linux/delay.h>
+ #include <linux/gpio/consumer.h>
+ #include <linux/kernel.h>
+@@ -23,12 +24,15 @@
+ #include <sound/sdca.h>
+ #include <sound/sdca_class.h>
+ #include <sound/sdca_function.h>
++#include <sound/sdca_interrupts.h>
++#include <sound/sdca_jack.h>
+ #include <sound/soc.h>
+ #include <sound/soc-dai.h>
+ #include "wcd9378-sdca.h"
+ 
+ struct wcd9378_priv {
+ 	struct sdca_class_drv class;
++	struct delayed_work jack_detect_work;
+ 	bool jack_active;
+ };
+ 
+@@ -201,6 +205,7 @@ static int ctrl_cs131_sr_vals[] = { 0x1 };
+ 
+ /* IT 33 MIC_BIAS: fixed 2.75V (SDCA MIC_BIAS index 0x5), reapplied by PDE34. */
+ static int ctrl_it33_micbias_vals[] = { 0x5 };
++static int ctrl_it33_usage_vals[] = { 0x1 };
+ static int ctrl_it33_latency_vals[] = { 0x0 };
+ static int ctrl_it33_cluster_vals[] = { 0x1 };
+ 
+@@ -472,6 +477,7 @@ static struct sdca_control entity_it33_controls[] = {
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+ 	  .label = SDCA_CTL_MIC_BIAS_NAME },
+ 	{ .sel = 0x4,  .mode = SDCA_ACCESS_MODE_RW, .layers = SDCA_ACCESS_LAYER_CLASS, .cn_list = 0x1,
++	  .values = ctrl_it33_usage_vals, .has_default = true,
+ 	  .range = { .cols = 0x7, .rows = 0x1, .data = range_it33_usage_data },
+ 	  .has_reset = true,
+ 	  .interrupt_position = SDCA_NO_INTERRUPT,
+@@ -767,7 +773,8 @@ static struct sdca_init_write wcd9378_sdca_init_table[] = {
+ 	{ .addr = 0x401804f0, .val = 0x00 }, /* DIGITAL_PLATFORM_CTL */
+ 	{ .addr = 0x4018046e, .val = 0x10 }, /* DIGITAL_INTR_MODE */
+ 	{ .addr = 0x0000004d, .val = 0x01 }, /* SWRS_SCP_BUSCLOCK_BASE */
+-	{ .addr = 0x00000062, .val = 0x02 }, /* SWRS_SCP_BUSCLOCK_SCALE_BANK */
++	{ .addr = 0x00000062, .val = 0x02 }, /* SWRS_SCP_BUSCLOCK_SCALE_B0 */
++	{ .addr = 0x00000072, .val = 0x02 }, /* SWRS_SCP_BUSCLOCK_SCALE_B1 */
+ 	{ .addr = 0x4018016a, .val = 0x80 }, /* CP_DTOP_CTRL_14 */
+ 	{ .addr = 0x40180165, .val = 0x6b }, /* CP_DTOP_CTRL_9 */
+ 	{ .addr = 0x40180103, .val = 0x1e }, /* SLEEP_CTL BG_CTL (0.9V) */
+@@ -781,6 +788,7 @@ static struct sdca_init_write wcd9378_sdca_init_table[] = {
+ 	{ .addr = 0x40180465, .val = 0x17 }, /* PDM_WD_CTL0 TIME_OUT_SEL_PCM */
+ 	{ .addr = 0x40180466, .val = 0x17 }, /* PDM_WD_CTL1 TIME_OUT_SEL_PCM */
+ 	{ .addr = 0x4018006c, .val = 0x01 }, /* MICB1_TEST_CTL_2 IBIAS_LDO_DRIVER */
++	{ .addr = 0x4018006f, .val = 0x01 }, /* MICB2_TEST_CTL_2 IBIAS_LDO_DRIVER */
+ 	{ .addr = 0x40180072, .val = 0x81 }, /* MICB3_TEST_CTL_2 IBIAS_LDO_DRIVER */
+ 	{ .addr = 0x401800ce, .val = 0x38 }, /* HPH_OCP_CTL OCP_FSM_EN */
+ 	{ .addr = 0x401800ce, .val = 0x3a }, /* HPH_OCP_CTL SCD_OP_EN */
+@@ -855,12 +863,58 @@ static struct sdca_function_data wcd9378_sdca_data = {
+ #define WCD9378_MBHC_HSL_PULLUP_COMP_EN		BIT(2)
+ 
+ #define WCD9378_ANA_MBHC_ELECT			0x40180015
++#define WCD9378_MBHC_FSM_EN			BIT(7)
++#define WCD9378_MBHC_ELECT_SCHMT_ISRC_MASK	GENMASK(2, 1)
+ #define WCD9378_ANA_MBHC_BIAS_EN		BIT(0)
+ 
++#define WCD9378_ANA_MICB2_RAMP			0x40180024
++#define WCD9378_MICB2_RAMP_EN			BIT(7)
++#define WCD9378_MICB2_RAMP_SHIFT_MASK		GENMASK(4, 2)
++#define WCD9378_MICB2_RAMP_SHIFT_DEFAULT	0x0c
++
++#define WCD9378_MICB2_TEST_CTL_2		0x4018006f
++#define WCD9378_MICB2_IBIAS_LDO_DRIVER		BIT(0)
++
++#define WCD9378_DIGITAL_CDC_ANA_CLK_CTL		0x40180408
++#define WCD9378_DIGITAL_CDC_DIG_CLK_CTL		0x40180409
++#define WCD9378_CDC_ANA_TX_CLK_CTL		0x40180417
++#define WCD9378_ANA_TXSCBIAS_CLK_EN		BIT(0)
++
++#define WCD9378_SM1_MB_SEL			0x401805b1
++#define WCD9378_SM1_MB_SEL_MASK			GENMASK(1, 0)
++#define WCD9378_SM1_MB_SEL_MB2			0x02
++
++#define WCD9378_MB_PULLUP_EN			0x401805b3
++#define WCD9378_MB_PULLUP_EN_MB2		BIT(1)
++
++/* WCD9378 MBHC_NEW_CTL_1: RCO_EN=7, ADC_MODE=6, DETECTION_DONE=5, ADC_EN=4, BTN_DBNC=3:0. */
+ #define WCD9378_MBHC_NEW_CTL_1			0x40180120
+ #define WCD9378_MBHC_CTL_RCO_EN			BIT(7)
++#define WCD9378_MBHC_ADC_MODE			BIT(6)
++#define WCD9378_MBHC_DETECTION_DONE		BIT(5)
++#define WCD9378_MBHC_ADC_EN			BIT(4)
+ 
++#define WCD9378_MBHC_NEW_CTL_2			0x40180121
++#define WCD9378_MBHC_MUX_CTL_MASK		GENMASK(6, 4)
++#define WCD9378_MBHC_MUX_CTL_IN2P		(1 << 4)
++#define WCD9378_MBHC_M_RTH_CTL_MASK		GENMASK(3, 2)
++#define WCD9378_MBHC_HS_VREF_MASK		GENMASK(1, 0)
++#define WCD9378_MBHC_HS_VREF_1P5V		0x1
++
++#define WCD9378_MBHC_NEW_ADC_RESULT		0x40180126
++
++#define WCD9378_MBHC_ADC_HPH_THR_MV		75
++#define WCD9378_MBHC_ADC_HS_THR_MV		1700
++#define WCD9378_MBHC_ADC_MICB_REF_MV		1800
++
++#define WCD9378_GE35_SELECTED_MODE		SDW_SDCA_CTL(3, 0xc, 0x1, 0)
+ #define WCD9378_GE35_DETECTED_MODE		SDW_SDCA_CTL(3, 0xc, 0x2, 0)
++#define WCD9378_IT33_MIC_BIAS			SDW_SDCA_CTL(3, 0xf, 0x3, 0)
++#define WCD9378_SMP_MIC1_IT11_MICB		SDW_SDCA_CTL(5, 0x1, 0x3, 0)
++#define WCD9378_MICB_USAGE_1P8V			0x03
++#define WCD9378_MICB_USAGE_2P75V		0x05
++#define WCD9378_GE35_MODE_HEADSET		0x3
++#define WCD9378_GE35_MODE_HEADPHONE		0x4
+ 
+ /* Slave ports 1..8, mapped to master ports via qcom,port-mapping. */
+ #define WCD9378_SDCA_MAX_PORTS			8
+@@ -1012,9 +1066,266 @@ static int wcd9378_sdca_set_mbhc_detect(struct sdca_class_drv *drv, bool enable)
+ 				  WCD9378_MBHC_CTL_RCO_EN, 0);
+ }
+ 
++static int wcd9378_mbhc_measure_in2p_mv(struct sdca_class_drv *drv, int micb_mv)
++{
++	unsigned int adc = 0;
++	int i, ret;
++
++	ret = regmap_update_bits(drv->dev_regmap, WCD9378_ANA_MBHC_ELECT,
++				 WCD9378_MBHC_FSM_EN |
++				 WCD9378_MBHC_ELECT_SCHMT_ISRC_MASK, 0);
++	if (ret)
++		return ret;
++
++	ret = regmap_update_bits(drv->dev_regmap, WCD9378_MBHC_NEW_CTL_1,
++				 WCD9378_MBHC_ADC_MODE | WCD9378_MBHC_ADC_EN |
++				 WCD9378_MBHC_DETECTION_DONE, 0);
++	if (ret)
++		return ret;
++
++	ret = regmap_update_bits(drv->dev_regmap, WCD9378_MBHC_NEW_CTL_2,
++				 WCD9378_MBHC_MUX_CTL_MASK |
++				 WCD9378_MBHC_M_RTH_CTL_MASK |
++				 WCD9378_MBHC_HS_VREF_MASK,
++				 WCD9378_MBHC_MUX_CTL_IN2P |
++				 WCD9378_MBHC_HS_VREF_1P5V);
++	if (ret)
++		return ret;
++
++	ret = regmap_update_bits(drv->dev_regmap, WCD9378_ANA_MBHC_ELECT,
++				 WCD9378_MBHC_FSM_EN, WCD9378_MBHC_FSM_EN);
++	if (ret)
++		return ret;
++
++	ret = regmap_update_bits(drv->dev_regmap, WCD9378_MBHC_NEW_CTL_1,
++				 WCD9378_MBHC_ADC_MODE | WCD9378_MBHC_ADC_EN,
++				 WCD9378_MBHC_ADC_MODE | WCD9378_MBHC_ADC_EN);
++	if (ret)
++		return ret;
++
++	for (i = 0; i < 3; i++) {
++		usleep_range(3000, 3100);
++		ret = regmap_read(drv->dev_regmap, WCD9378_MBHC_NEW_ADC_RESULT,
++				  &adc);
++		if (ret)
++			return ret;
++	}
++
++	return (adc * 125 * micb_mv) / (WCD9378_MBHC_ADC_MICB_REF_MV * 10);
++}
++
++static struct sdca_interrupt *
++wcd9378_sdca_find_jack_irq(struct sdca_class_drv *drv)
++{
++	struct sdca_interrupt_info *info = drv->irq_info;
++	int i;
++
++	if (!info)
++		return NULL;
++
++	guard(mutex)(&info->irq_lock);
++	for (i = 0; i < SDCA_MAX_INTERRUPTS; i++) {
++		struct sdca_interrupt *intr = &info->irqs[i];
++
++		if (!intr->dev || !intr->entity || !intr->control)
++			continue;
++		if (intr->entity->type == SDCA_ENTITY_TYPE_GE &&
++		    intr->control->sel == SDCA_CTL_GE_DETECTED_MODE)
++			return intr;
++	}
++
++	return NULL;
++}
++
++static void wcd9378_sdca_jack_detect_work(struct work_struct *work)
++{
++	struct wcd9378_priv *priv =
++		container_of(work, struct wcd9378_priv, jack_detect_work.work);
++	struct sdca_class_drv *drv = &priv->class;
++	struct sdca_interrupt *intr;
++	struct {
++		unsigned int reg;
++		unsigned int val;
++	} saved[] = {
++		/* Listed in restore order: MBHC ADC, MICBIAS2, then clocks. */
++		{ .reg = WCD9378_MBHC_NEW_CTL_1 },
++		{ .reg = WCD9378_MBHC_NEW_CTL_2 },
++		{ .reg = WCD9378_ANA_MBHC_ELECT },
++		{ .reg = WCD9378_SMP_MIC1_IT11_MICB },
++		{ .reg = WCD9378_IT33_MIC_BIAS },
++		{ .reg = WCD9378_SM1_MB_SEL },
++		{ .reg = WCD9378_ANA_MICB2_RAMP },
++		{ .reg = WCD9378_MB_PULLUP_EN },
++		{ .reg = WCD9378_MICB2_TEST_CTL_2 },
++		{ .reg = WCD9378_CDC_ANA_TX_CLK_CTL },
++		{ .reg = WCD9378_DIGITAL_CDC_ANA_CLK_CTL },
++		{ .reg = WCD9378_DIGITAL_CDC_DIG_CLK_CTL },
++	};
++	unsigned int mode;
++	int i, mv = 0, hs_thr = WCD9378_MBHC_ADC_HS_THR_MV, selected, ret;
++
++	if (!priv->jack_active)
++		return;
++
++	ret = regmap_read(drv->dev_regmap, WCD9378_GE35_DETECTED_MODE, &mode);
++	if (ret || mode != SDCA_DETECTED_MODE_JACK_UNKNOWN)
++		return;
++
++	/* Ensure removal edge detection is armed while plugged in (e.g. after resume). */
++	ret = regmap_update_bits(drv->dev_regmap, WCD9378_ANA_MBHC_MECH,
++				 WCD9378_MBHC_MECH_DET_TYPE, 0);
++	if (ret) {
++		dev_err(drv->dev, "failed to arm jack removal detect: %d\n", ret);
++		return;
++	}
++
++	for (i = 0; i < ARRAY_SIZE(saved); i++) {
++		ret = regmap_read(drv->dev_regmap, saved[i].reg, &saved[i].val);
++		if (ret) {
++			dev_err(drv->dev,
++				"failed to save reg 0x%x for jack detect: %d\n",
++				saved[i].reg, ret);
++			return;
++		}
++	}
++
++	/* Enable MICBIAS2 at 1.8V via SimpleMic1/IT33 MICB controls to measure IN2P. */
++	ret = regmap_update_bits(drv->dev_regmap, WCD9378_CDC_ANA_TX_CLK_CTL,
++				 WCD9378_ANA_TXSCBIAS_CLK_EN,
++				 WCD9378_ANA_TXSCBIAS_CLK_EN);
++	if (ret)
++		goto restore;
++
++	ret = regmap_update_bits(drv->dev_regmap, WCD9378_DIGITAL_CDC_DIG_CLK_CTL,
++				 0xf0, 0xf0);
++	if (ret)
++		goto restore;
++
++	ret = regmap_update_bits(drv->dev_regmap, WCD9378_DIGITAL_CDC_ANA_CLK_CTL,
++				 BIT(4), BIT(4));
++	if (ret)
++		goto restore;
++
++	ret = regmap_update_bits(drv->dev_regmap, WCD9378_MICB2_TEST_CTL_2,
++				 WCD9378_MICB2_IBIAS_LDO_DRIVER,
++				 WCD9378_MICB2_IBIAS_LDO_DRIVER);
++	if (ret)
++		goto restore;
++
++	ret = regmap_update_bits(drv->dev_regmap, WCD9378_SM1_MB_SEL,
++				 WCD9378_SM1_MB_SEL_MASK, WCD9378_SM1_MB_SEL_MB2);
++	if (ret)
++		goto restore;
++
++	ret = regmap_update_bits(drv->dev_regmap, WCD9378_MB_PULLUP_EN,
++				 WCD9378_MB_PULLUP_EN_MB2, 0);
++	if (ret)
++		goto restore;
++
++	ret = regmap_update_bits(drv->dev_regmap, WCD9378_ANA_MICB2_RAMP,
++				 WCD9378_MICB2_RAMP_EN | WCD9378_MICB2_RAMP_SHIFT_MASK,
++				 WCD9378_MICB2_RAMP_SHIFT_DEFAULT);
++	if (ret)
++		goto restore;
++
++	ret = regmap_write(drv->dev_regmap, WCD9378_SMP_MIC1_IT11_MICB,
++			   WCD9378_MICB_USAGE_1P8V);
++	if (ret)
++		goto restore;
++
++	ret = regmap_write(drv->dev_regmap, WCD9378_IT33_MIC_BIAS,
++			   WCD9378_MICB_USAGE_1P8V);
++	if (ret)
++		goto restore;
++
++	msleep(15);
++
++	mv = wcd9378_mbhc_measure_in2p_mv(drv, 1800);
++	if (mv < 0) {
++		ret = mv;
++		goto restore;
++	}
++
++	if (mv > hs_thr) {
++		/* Re-check high-impedance/special headsets at 2.75V MICBIAS2. */
++		ret = regmap_write(drv->dev_regmap, WCD9378_SMP_MIC1_IT11_MICB,
++				   WCD9378_MICB_USAGE_2P75V);
++		if (ret)
++			goto restore;
++
++		ret = regmap_write(drv->dev_regmap, WCD9378_IT33_MIC_BIAS,
++				   WCD9378_MICB_USAGE_2P75V);
++		if (ret)
++			goto restore;
++
++		msleep(15);
++
++		mv = wcd9378_mbhc_measure_in2p_mv(drv, 2750);
++		if (mv < 0) {
++			ret = mv;
++			goto restore;
++		}
++
++		hs_thr = (WCD9378_MBHC_ADC_HS_THR_MV * 2750) /
++			 WCD9378_MBHC_ADC_MICB_REF_MV;
++	}
++
++restore:
++	for (i = 0; i < ARRAY_SIZE(saved); i++) {
++		int r = regmap_write(drv->dev_regmap, saved[i].reg,
++				     saved[i].val);
++		if (r)
++			dev_warn(drv->dev,
++				 "failed to restore reg 0x%x after jack detect: %d\n",
++				 saved[i].reg, r);
++	}
++
++	if (ret) {
++		dev_err(drv->dev, "MBHC jack detection failed: %d\n", ret);
++		return;
++	}
++
++	if (mv >= WCD9378_MBHC_ADC_HPH_THR_MV && mv <= hs_thr)
++		selected = WCD9378_GE35_MODE_HEADSET;
++	else
++		selected = WCD9378_GE35_MODE_HEADPHONE;
++
++	dev_dbg(drv->dev, "MBHC detect: IN2P=%d mV -> GE 35 mode %d (%s)\n",
++		mv, selected,
++		selected == WCD9378_GE35_MODE_HEADSET ? "Headset" : "Headphone");
++
++	intr = wcd9378_sdca_find_jack_irq(drv);
++	if (!intr || !intr->function_regmap || !intr->priv)
++		return;
++
++	/* Re-check plug is still inserted before reporting. */
++	ret = regmap_read(drv->dev_regmap, WCD9378_GE35_DETECTED_MODE, &mode);
++	if (ret || mode != SDCA_DETECTED_MODE_JACK_UNKNOWN)
++		return;
++
++	ret = pm_runtime_resume_and_get(intr->dev);
++	if (ret < 0)
++		return;
++
++	ret = regmap_write(intr->function_regmap, WCD9378_GE35_SELECTED_MODE,
++			   selected);
++	if (ret) {
++		dev_err(drv->dev, "failed to write GE 35 selected mode %d: %d\n",
++			selected, ret);
++		pm_runtime_put_autosuspend(intr->dev);
++		return;
++	}
++
++	ret = sdca_jack_process(intr);
++	if (ret)
++		dev_err(drv->dev, "sdca_jack_process failed: %d\n", ret);
++	pm_runtime_put_autosuspend(intr->dev);
++}
++
+ int wcd9378_sdca_interrupt(struct sdw_slave *slave,
+ 			   struct sdw_slave_intr_status *status)
+ {
++	struct wcd9378_priv *priv = dev_get_drvdata(&slave->dev);
+ 	int ret, mode;
+ 	u8 mech_det_type;
+ 
+@@ -1039,8 +1350,15 @@ int wcd9378_sdca_interrupt(struct sdw_slave *slave,
+ 	if (mode < 0)
+ 		return mode;
+ 
+-	mech_det_type = (mode == SDCA_DETECTED_MODE_JACK_UNPLUGGED) ?
+-			WCD9378_MBHC_MECH_DET_TYPE : 0;
++	if (mode == SDCA_DETECTED_MODE_JACK_UNPLUGGED) {
++		cancel_delayed_work(&priv->jack_detect_work);
++		mech_det_type = WCD9378_MBHC_MECH_DET_TYPE;
++	} else {
++		mech_det_type = 0;
++		if (priv->jack_active)
++			mod_delayed_work(system_dfl_wq, &priv->jack_detect_work,
++					 msecs_to_jiffies(150));
++	}
+ 
+ 	return sdw_update_no_pm(slave, WCD9378_ANA_MBHC_MECH,
+ 				WCD9378_MBHC_MECH_DET_TYPE, mech_det_type);
+@@ -1069,9 +1387,12 @@ static int wcd9378_sdca_set_jack(struct sdca_class_drv *drv,
+ 		}
+ 
+ 		priv->jack_active = true;
++		mod_delayed_work(system_dfl_wq, &priv->jack_detect_work,
++				 msecs_to_jiffies(150));
+ 	} else if (!jack && priv->jack_active) {
+-		wcd9378_sdca_set_mbhc_detect(drv, false);
+ 		priv->jack_active = false;
++		cancel_delayed_work_sync(&priv->jack_detect_work);
++		wcd9378_sdca_set_mbhc_detect(drv, false);
+ 		pm_runtime_put_autosuspend(drv->dev);
+ 	}
+ 
+@@ -1083,6 +1404,17 @@ static const struct sdca_class_ops wcd9378_sdca_class_ops = {
+ 	.set_jack          = wcd9378_sdca_set_jack,
+ };
+ 
++static void wcd9378_sdca_clear_functions(void *data)
++{
++	struct sdw_slave *slave = data;
++
++	if (slave->sdca_data.num_functions == 1 &&
++	    slave->sdca_data.function[0].name == wcd9378_sdca_desc.name) {
++		slave->sdca_data.function[0].name = NULL;
++		slave->sdca_data.num_functions = 0;
++	}
++}
++
+ int wcd9378_sdca_probe(struct sdw_slave *slave,
+ 		       const struct sdw_device_id *id)
+ {
+@@ -1104,6 +1436,8 @@ int wcd9378_sdca_probe(struct sdw_slave *slave,
+ 	if (!priv)
+ 		return -ENOMEM;
+ 
++	INIT_DELAYED_WORK(&priv->jack_detect_work,
++			  wcd9378_sdca_jack_detect_work);
+ 	dev_set_drvdata(dev, priv);
+ 
+ 	/* No SPMI parent: supplies and reset live on the SoundWire DT node. */
+@@ -1150,6 +1484,11 @@ int wcd9378_sdca_probe(struct sdw_slave *slave,
+ 		data->function[0].adr  = wcd9378_sdca_desc.adr;
+ 		data->function[0].name = wcd9378_sdca_desc.name;
+ 		data->num_functions    = 1;
++
++		ret = devm_add_action_or_reset(dev, wcd9378_sdca_clear_functions,
++					       slave);
++		if (ret)
++			return ret;
+ 	}
+ 
+ 	return sdca_class_probe(slave, &priv->class, &wcd9378_sdca_class_ops);
+@@ -1160,18 +1499,15 @@ void wcd9378_sdca_remove(struct sdw_slave *slave)
+ 	struct wcd9378_priv *priv = dev_get_drvdata(&slave->dev);
+ 
+ 	if (priv->jack_active) {
+-		wcd9378_sdca_set_mbhc_detect(&priv->class, false);
+ 		priv->jack_active = false;
++		cancel_delayed_work_sync(&priv->jack_detect_work);
++		wcd9378_sdca_set_mbhc_detect(&priv->class, false);
+ 		pm_runtime_put_autosuspend(&slave->dev);
++	} else {
++		cancel_delayed_work_sync(&priv->jack_detect_work);
+ 	}
+ 
+ 	sdca_class_remove(&priv->class);
+-
+-	if (slave->sdca_data.num_functions == 1 &&
+-	    slave->sdca_data.function[0].name == wcd9378_sdca_desc.name) {
+-		slave->sdca_data.function[0].name = NULL;
+-		slave->sdca_data.num_functions = 0;
+-	}
+ }
+ 
+ int wcd9378_sdca_runtime_suspend(struct device *dev)
+@@ -1192,6 +1528,8 @@ int wcd9378_sdca_system_suspend(struct device *dev)
+ {
+ 	struct wcd9378_priv *priv = dev_get_drvdata(dev);
+ 
++	cancel_delayed_work_sync(&priv->jack_detect_work);
++
+ 	return sdca_class_system_suspend(&priv->class);
+ }
+ 
+@@ -1204,8 +1542,16 @@ int wcd9378_sdca_system_resume(struct device *dev)
+ 	if (ret)
+ 		return ret;
+ 
+-	if (priv->jack_active)
+-		wcd9378_sdca_set_mbhc_detect(&priv->class, true);
++	if (priv->jack_active) {
++		ret = wcd9378_sdca_set_mbhc_detect(&priv->class, true);
++		if (ret)
++			dev_warn(dev,
++				 "failed to re-enable MBHC detect on resume: %d\n",
++				 ret);
++		else
++			mod_delayed_work(system_dfl_wq, &priv->jack_detect_work,
++					 msecs_to_jiffies(150));
++	}
+ 
+ 	return 0;
+ }

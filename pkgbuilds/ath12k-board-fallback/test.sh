@@ -14,6 +14,7 @@ fail() {
 export ATH12K_BOARD_SYSFS="$scratch/sys"
 export ATH12K_BOARD_FIRMWARE="$scratch/fw"
 export ATH12K_BOARD_CARDS="$scratch/cards"
+export ATH12K_BOARD_FIXES="$scratch/firmware-fixes"
 export ATH12K_BOARD_STATE="$scratch/state/installed"
 tool="$package_dir/ath12k-board-fallback"
 qcc="$scratch/fw/ath12k/QCC2072/hw1.0"
@@ -24,6 +25,8 @@ record ncm820a bus=pci,vendor=17cb,device=1112,subsystem-vendor=105b,subsystem-d
 card 17cb:1112 105b:e14f ncm820a
 card 17cb:1112 105b:e15a ncm820a
 CARDS
+
+: >"$ATH12K_BOARD_FIXES"
 
 # A Wi-Fi card on the PCI bus, by its IDs.
 card() {
@@ -39,7 +42,8 @@ card() {
 board2() {
   python3 - "$@" <<'PY'
 import struct, sys
-out = bytearray(b"QCA-ATH12K-BOARD\0" + b"\0" * 3)
+import os
+out = bytearray(os.environ.get("MAGIC", "QCA-ATH12K-BOARD").encode() + b"\0" * 4)
 def ie(kind, payload):
     return struct.pack("<II", kind, len(payload)) + payload + b"\0" * (-len(payload) % 4)
 path, records = sys.argv[1], sys.argv[2:]
@@ -139,7 +143,109 @@ board2 "$qcc/board-2.bin" "$e15a=NCM820A-DATA"
 [[ ! -e $copy ]] || fail "--remove removes its copies"
 echo "ok - --check changes nothing and --remove removes its copies"
 
+# An ath11k card reads ath11k's board-2.bin, magic included, and gets its copy in ath11k's folder.
+rm -rf "$scratch/sys" "$scratch/fw" "$ATH12K_BOARD_STATE"
+wcn="$scratch/fw/ath11k/WCN6855/hw2.1"
+mkdir -p "$wcn"
+cat >>"$ATH12K_BOARD_CARDS" <<'CARDS'
+record nfa765a bus=pci,vendor=17cb,device=1103,subsystem-vendor=105b,subsystem-device=e105,qmi-chip-id=18,qmi-board-id=255
+card 17cb:1103 105b:e108 nfa765a
+CARDS
+e105="vendor=17cb,device=1103,subsystem-vendor=105b,subsystem-device=e105,qmi-chip-id=18,qmi-board-id=255"
+card 17cb 1103 105b e108
+MAGIC=QCA-ATH11K-BOARD board2 "$wcn/board-2.bin" "$e105=NFA765A-DATA"
+"$tool" >/dev/null
+[[ $(<"$scratch/fw/updates/ath11k/WCN6855/hw2.1/board.bin") == NFA765A-DATA ]] ||
+  fail "installs the family's record as board.bin for an ath11k card linux-firmware does not list"
+# An ath12k magic in ath11k's folder is not ath11k's file.
+rm -rf "$scratch/fw/updates" "$ATH12K_BOARD_STATE"
+board2 "$wcn/board-2.bin" "$e105=NFA765A-DATA"
+out=$("$tool")
+[[ ! -e $scratch/fw/updates/ath11k/WCN6855/hw2.1/board.bin && $out == *"not an ath11k board-2.bin"* ]] ||
+  fail "reads ath11k's board-2.bin only with ath11k's magic"
+echo "ok - covers ath11k cards with ath11k's board-2.bin"
+
 # The card list it ships reads, and names a record for every card.
 ATH12K_BOARD_CARDS="$package_dir/cards" ATH12K_BOARD_SYSFS="$scratch/none" "$tool" --check >/dev/null ||
   fail "reads the card list it ships"
 echo "ok - reads the card list it ships"
+
+# With the card list it ships, ASUS's WCN6855 gets the generic NFA765 record and Lenovo's the
+# nfa765a family's.
+e0ce="vendor=17cb,device=1103,subsystem-vendor=105b,subsystem-device=e0ce,qmi-chip-id=18,qmi-board-id=255"
+for want in "105b e130 NFA765-DATA" "17aa e12a NFA765A-DATA"; do
+  read -r vendor device data <<<"$want"
+  rm -rf "$scratch/sys" "$scratch/fw/updates" "$ATH12K_BOARD_STATE"
+  card 17cb 1103 "$vendor" "$device"
+  MAGIC=QCA-ATH11K-BOARD board2 "$wcn/board-2.bin" "$e105=NFA765A-DATA" "$e0ce=NFA765-DATA"
+  ATH12K_BOARD_CARDS="$package_dir/cards" "$tool" >/dev/null
+  [[ $(<"$scratch/fw/updates/ath11k/WCN6855/hw2.1/board.bin") == "$data" ]] ||
+    fail "gives the $vendor:$device card the record the card list names"
+done
+echo "ok - the card list it ships gives ASUS's and Lenovo's WCN6855 board data"
+
+# A firmware file a linux-firmware release broke is replaced by the working one, only on a machine
+# with the chip and only while linux-firmware has the broken version.
+rm -rf "$scratch/sys" "$scratch/fw" "$ATH12K_BOARD_STATE"
+amss="$scratch/fw/ath11k/WCN6855/hw2.1/amss.bin"
+fixed="$scratch/fw/updates/ath11k/WCN6855/hw2.1/amss.bin"
+real="$scratch/fw/ath11k/WCN6855/hw2.0/amss.bin"
+mkdir -p "$(dirname "$amss")" "$(dirname "$real")" "$scratch/fw/shipped"
+printf 'BROKEN' >"$real"
+ln -s ../hw2.0/amss.bin "$amss"
+printf 'WORKING' | xz >"$scratch/fw/shipped/working.bin.xz"
+echo "fix 17cb:1103 ath11k/WCN6855/hw2.1/amss.bin $(printf 'BROKEN' | sha256sum | cut -d' ' -f1) shipped/working.bin.xz" >"$ATH12K_BOARD_FIXES"
+card 17cb 1112 105b e15a
+"$tool" >/dev/null
+[[ ! -e $fixed ]] || fail "leaves the firmware alone on a machine without the chip"
+card 17cb 1103 17aa 9309
+out=$("$tool" --check)
+[[ ! -e $fixed && $out == *"installing $fixed"* && $out != *"shut this machine down"* ]] ||
+  fail "--check says it would replace broken firmware and changes nothing"
+out=$("$tool")
+[[ $(<"$fixed") == WORKING && $(<"$real") == BROKEN ]] || fail "puts the working firmware before the broken version"
+[[ $out == *"shut this machine down"* ]] || fail "says to shut the machine down"
+[[ $("$tool") != *"amss.bin"* ]] || fail "a second run leaves the working firmware alone"
+printf 'NEWER' >"$real"
+out=$("$tool" --check)
+[[ $(<"$fixed") == WORKING && $out == *"removing $fixed"* && $out != *"by hand"* ]] ||
+  fail "--check says it would remove its own copy and changes nothing"
+"$tool" >/dev/null
+[[ ! -e $fixed ]] || fail "removes the working firmware once linux-firmware has another version"
+echo "ok - replaces broken firmware until linux-firmware has another version"
+
+# x86's linux-firmware is compressed.
+printf 'BROKEN' >"$real"
+zstd -q --rm "$real"
+rm "$amss"
+ln -s ../hw2.0/amss.bin.zst "$amss.zst"
+"$tool" >/dev/null
+[[ $(<"$fixed") == WORKING ]] || fail "recognises the broken version in a compressed file"
+"$tool" --remove >/dev/null
+[[ ! -e $fixed ]] || fail "--remove removes the working firmware"
+echo "ok - recognises broken firmware in a compressed file, and --remove removes the fix"
+
+# A file put there by hand stays, and the tool says when it can go.
+mkdir -p "$(dirname "$fixed")"
+printf 'WORKING' >"$fixed"
+[[ $("$tool") != *"by hand"* && $(<"$fixed") == WORKING ]] || fail "leaves working firmware put there by hand"
+rm "$amss.zst"
+printf 'NEWER' >"$amss"
+out=$("$tool")
+[[ $(<"$fixed") == WORKING && $out == *"by hand"* ]] || fail "says when firmware put there by hand can go"
+printf 'SOMETHING-ELSE' >"$fixed"
+[[ $("$tool") != *"by hand"* && $(<"$fixed") == SOMETHING-ELSE ]] || fail "leaves other firmware put there by hand"
+echo "ok - never touches firmware put there by hand"
+
+# The fix list it ships reads, and names files the package installs.
+while read -r _ _ _ _ replacement; do
+  name=${replacement##*/}
+  grep -q "^  \"${name%.xz}::" "$package_dir/PKGBUILD" || fail "the package ships $replacement"
+done < <(grep '^fix ' "$package_dir/firmware-fixes")
+ATH12K_BOARD_FIXES="$package_dir/firmware-fixes" ATH12K_BOARD_SYSFS="$scratch/none" "$tool" --check >/dev/null ||
+  fail "reads the fix list it ships"
+for revision in hw2.0 hw2.1; do
+  grep -q "^fix 17cb:1103 ath11k/WCN6855/$revision/amss.bin " "$package_dir/firmware-fixes" ||
+    fail "covers the WCN6855 $revision"
+done
+echo "ok - reads the fix list it ships"
