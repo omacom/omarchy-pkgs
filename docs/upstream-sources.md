@@ -207,7 +207,7 @@ release each Slack `.deb` ships.
 
 Running watches locally requires Python 3.14+ (its `tarfile` reads zstd), Bash,
 curl, git, jq, Arch's `vercmp`, and `bsdtar`. `sync-upstream.yml` runs directly
-on `ubuntu-latest` after installing Ubuntu's `makepkg` and `libarchive-tools`
+on `namespace-profile-linux-amd64-4x16` (Ubuntu 26.04) after installing Ubuntu's `makepkg` and `libarchive-tools`
 packages, while `test.yml` runs `tests/run-self-tests.py` inside an Arch
 container.
 
