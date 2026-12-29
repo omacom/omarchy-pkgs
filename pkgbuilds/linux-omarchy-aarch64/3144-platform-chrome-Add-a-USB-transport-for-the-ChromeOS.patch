@@ -26,8 +26,8 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  drivers/platform/chrome/Kconfig       |  11 +
  drivers/platform/chrome/Makefile      |   1 +
- drivers/platform/chrome/cros_ec_usb.c | 448 ++++++++++++++++++++++++++
- 3 files changed, 423 insertions(+)
+ drivers/platform/chrome/cros_ec_usb.c | 501 ++++++++++++++++++++++++++
+ 3 files changed, 513 insertions(+)
  create mode 100644 drivers/platform/chrome/cros_ec_usb.c
 
 diff --git a/drivers/platform/chrome/Kconfig b/drivers/platform/chrome/Kconfig
@@ -66,10 +66,10 @@ index b981a1bb5..c5deb3c8a 100644
  ifneq ($(CONFIG_CROS_EC_TYPEC_ALTMODES),)
 diff --git a/drivers/platform/chrome/cros_ec_usb.c b/drivers/platform/chrome/cros_ec_usb.c
 new file mode 100644
-index 000000000..61ef427b8
+index 000000000..d2217b568
 --- /dev/null
 +++ b/drivers/platform/chrome/cros_ec_usb.c
-@@ -0,0 +1,449 @@
+@@ -0,0 +1,501 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * USB transport for the ChromeOS EC
@@ -124,7 +124,9 @@ index 000000000..61ef427b8
 + * @int_sync_buf: buffer for reading notifications during a command
 + * @xfer_buf: DMA-safe buffer for requests and responses
 + * @event_work: work to fetch pending events
-+ * @event_lock: serializes @probe_done and @has_pending_event handoff
++ * @event_lock: protects event handoff, command state and interrupt submission
++ * @command_active: a command owns the bulk endpoints; keep polling stopped
++ * @desynced: an incomplete response prohibits further traffic for this binding
 + * @probe_done: events are only processed once the EC is registered
 + * @has_pending_event: an event was signalled before probing finished
 + */
@@ -141,6 +143,8 @@ index 000000000..61ef427b8
 +	u8 *xfer_buf;
 +	struct work_struct event_work;
 +	spinlock_t event_lock;
++	bool command_active;
++	bool desynced;
 +	bool probe_done;
 +	bool has_pending_event;
 +};
@@ -171,14 +175,35 @@ index 000000000..61ef427b8
 +		schedule_work(&ec_usb->event_work);
 +}
 +
++/*
++ * Serialize every interrupt submission against command start and a latched
++ * transport fault, including callback and resume submissions. usb_submit_urb()
++ * is atomic here; completion callbacks are not called inline by the USB core.
++ * A skipped submission is intentional, not an error to retry in the callback.
++ */
++static int cros_ec_usb_submit_int_urb(struct cros_ec_usb *ec_usb)
++{
++	unsigned long flags;
++	int ret = 0;
++
++	spin_lock_irqsave(&ec_usb->event_lock, flags);
++	if (!ec_usb->command_active && !ec_usb->desynced)
++		ret = usb_submit_urb(ec_usb->int_urb, GFP_ATOMIC);
++	spin_unlock_irqrestore(&ec_usb->event_lock, flags);
++
++	return ret;
++}
++
 +static int cros_ec_usb_transfer(struct cros_ec_device *ec_dev,
-+				struct cros_ec_command *ec_msg)
++				struct cros_ec_command *ec_msg,
++				bool *response_pending)
 +{
 +	struct cros_ec_usb *ec_usb = ec_dev->priv;
 +	struct ec_host_response *response;
 +	int len, got, actual, total, ret, i;
 +	u8 sum;
 +
++	*response_pending = false;
 +	ec_msg->result = 0;
 +	len = cros_ec_prepare_tx(ec_dev, ec_msg);
 +	if (len < 0)
@@ -187,6 +212,8 @@ index 000000000..61ef427b8
 +		return -EMSGSIZE;
 +
 +	memcpy(ec_usb->xfer_buf, ec_dev->dout, len);
++	/* Even a failed/short OUT may have delivered part of a request. */
++	*response_pending = true;
 +	actual = 0;
 +	ret = usb_bulk_msg(ec_usb->udev, ec_usb->bulk_out, ec_usb->xfer_buf,
 +			   len, &actual, CROS_EC_USB_TIMEOUT_MS);
@@ -222,6 +249,9 @@ index 000000000..61ef427b8
 +	}
 +
 +	response = (struct ec_host_response *)ec_usb->xfer_buf;
++	if (response->struct_version != EC_HOST_RESPONSE_VERSION ||
++	    response->reserved)
++		return -EBADMSG;
 +	total = sizeof(*response) + response->data_len;
 +	if (total > CROS_EC_USB_BUF_SIZE || total > ec_dev->din_size) {
 +		dev_err(ec_dev->dev, "response too long (%d bytes)\n", total);
@@ -241,10 +271,20 @@ index 000000000..61ef427b8
 +	}
 +	memcpy(ec_dev->din, ec_usb->xfer_buf, total);
 +
-+	/* check response error code */
++	/* A corrupt header/checksum cannot establish a response boundary. */
++	sum = 0;
++	for (i = 0; i < total; i++)
++		sum += ec_dev->din[i];
++
++	if (sum) {
++		dev_err(ec_dev->dev, "bad packet checksum, calculated %x\n",
++			sum);
++		return -EBADMSG;
++	}
++
++	*response_pending = false;
 +	response = (struct ec_host_response *)ec_dev->din;
 +	ec_msg->result = response->result;
-+
 +	ret = cros_ec_check_result(ec_dev, ec_msg);
 +	if (ret)
 +		return ret;
@@ -255,19 +295,8 @@ index 000000000..61ef427b8
 +		return -EMSGSIZE;
 +	}
 +
-+	/* copy response packet payload and compute checksum */
 +	memcpy(ec_msg->data, ec_dev->din + sizeof(*response),
 +	       response->data_len);
-+
-+	sum = 0;
-+	for (i = 0; i < total; i++)
-+		sum += ec_dev->din[i];
-+
-+	if (sum) {
-+		dev_err(ec_dev->dev, "bad packet checksum, calculated %x\n",
-+			sum);
-+		return -EBADMSG;
-+	}
 +
 +	return response->data_len;
 +}
@@ -298,23 +327,46 @@ index 000000000..61ef427b8
 +				struct cros_ec_command *ec_msg)
 +{
 +	struct cros_ec_usb *ec_usb = ec_dev->priv;
-+	int ret;
++	unsigned long flags;
++	bool response_pending;
++	int ret, urb_ret;
++
++	/* The EC core serializes commands; also exclude PM/callback polling. */
++	spin_lock_irqsave(&ec_usb->event_lock, flags);
++	if (ec_usb->desynced || ec_usb->command_active) {
++		ret = ec_usb->desynced ? -EIO : -EBUSY;
++		spin_unlock_irqrestore(&ec_usb->event_lock, flags);
++		return ret;
++	}
++	ec_usb->command_active = true;
++	spin_unlock_irqrestore(&ec_usb->event_lock, flags);
 +
 +	usb_kill_urb(ec_usb->int_urb);
 +
-+	ret = cros_ec_usb_transfer(ec_dev, ec_msg);
++	ret = cros_ec_usb_transfer(ec_dev, ec_msg, &response_pending);
 +	if (ret >= 0)
 +		cros_ec_usb_collect_notifications(ec_usb);
 +
-+	{
-+		int urb_ret = usb_submit_urb(ec_usb->int_urb, GFP_KERNEL);
++	/*
++	 * Cancelling a bulk URB does not drain the MCU's response. Do not
++	 * collect RESP_READY, restart polling or send another command when
++	 * its boundary is unknown. There is no proven drain/reset recovery
++	 * here: retain this fault for the entire binding, including resume.
++	 */
++	spin_lock_irqsave(&ec_usb->event_lock, flags);
++	ec_usb->desynced = response_pending;
++	ec_usb->command_active = false;
++	spin_unlock_irqrestore(&ec_usb->event_lock, flags);
 +
-+		if (urb_ret && urb_ret != -EPERM && urb_ret != -ENODEV &&
-+		    urb_ret != -ESHUTDOWN)
-+			dev_err(ec_dev->dev,
-+				"resubmitting interrupt URB failed: %d\n",
-+				urb_ret);
-+	}
++	if (response_pending)
++		dev_err(ec_dev->dev,
++			"incomplete USB command response; transport disabled\n");
++
++	urb_ret = cros_ec_usb_submit_int_urb(ec_usb);
++	if (urb_ret && urb_ret != -EPERM && urb_ret != -ENODEV &&
++	    urb_ret != -ESHUTDOWN)
++		dev_err(ec_dev->dev,
++			"resubmitting interrupt URB failed: %d\n", urb_ret);
 +
 +	return ret;
 +}
@@ -351,7 +403,7 @@ index 000000000..61ef427b8
 +		cros_ec_usb_signal_event(ec_usb);
 +
 +resubmit:
-+	ret = usb_submit_urb(urb, GFP_ATOMIC);
++	ret = cros_ec_usb_submit_int_urb(ec_usb);
 +	if (ret && ret != -EPERM)
 +		dev_err(&ec_usb->intf->dev,
 +			"resubmitting interrupt URB failed: %d\n", ret);
@@ -409,7 +461,7 @@ index 000000000..61ef427b8
 +	ec_dev->phys_name = dev_name(dev);
 +	usb_set_intfdata(intf, ec_dev);
 +
-+	ret = usb_submit_urb(ec_usb->int_urb, GFP_KERNEL);
++	ret = cros_ec_usb_submit_int_urb(ec_usb);
 +	if (ret)
 +		goto err_free_urb;
 +
@@ -485,7 +537,7 @@ index 000000000..61ef427b8
 +	ec_dev->suspended = false;
 +	usb_unpoison_urb(ec_usb->int_urb);
 +
-+	ret = usb_submit_urb(ec_usb->int_urb, GFP_NOIO);
++	ret = cros_ec_usb_submit_int_urb(ec_usb);
 +	if (ret)
 +		dev_err(&intf->dev, "resubmitting interrupt URB failed: %d\n",
 +			ret);
@@ -521,4 +573,3 @@ index 000000000..61ef427b8
 +MODULE_DESCRIPTION("ChromeOS EC multi function device (USB)");
 -- 
 2.56.0
-
