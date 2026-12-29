@@ -130,7 +130,7 @@ an upstream watch or hook, `review` holds upstream release bumps while pure
 dependency rebuilds from `sync-rebuilds` still auto-merge once green — see
 [`docs/rebuild-triggers.md`](rebuild-triggers.md)). Outside the Asahi-derived
 table below, `facetimehd-dkms`, `intel-media-driver`, `mesa`,
-and `superwhisper-bin` also set `"review": true` (`linux-omarchy-dtbs` and `linux-omarchy-efi-signed` instead set `"rebuild_in_pr": true` and rebuild in the originating PR; see [`docs/rebuild-triggers.md`](rebuild-triggers.md)).
+`omarchy-omi-voice`, and `superwhisper-bin` also set `"review": true` (`linux-omarchy-dtbs` and `linux-omarchy-efi-signed` instead set `"rebuild_in_pr": true` and rebuild in the originating PR; see [`docs/rebuild-triggers.md`](rebuild-triggers.md)).
 
 A reviewed package can carry `.omarchy/desktop-test.sh` to prove an update on a desktop rather than only in a build. For each draft update PR, omabot installs the PR's x86_64 build on a fresh Omarchy worker, runs the test with `--setup`, reboots, runs it again with no argument, and comments its `ok -` and `not ok -` lines on the PR; any failure exits non-zero. The test is read from the base branch, never from the PR, so an update cannot change the test that judges it, and omabot never marks the PR ready. `superwhisper-bin`'s test checks that Hyprland survives login and reloads, that the shortcut bridge exits when its pipe closes and on SIGTERM, which 1.4.0's did not, and that Superwhisper's own shortcut still starts a recording.
 
@@ -207,7 +207,7 @@ release each Slack `.deb` ships.
 
 Running watches locally requires Python 3.14+ (its `tarfile` reads zstd), Bash,
 curl, git, jq, Arch's `vercmp`, and `bsdtar`. `sync-upstream.yml` runs directly
-on `ubuntu-latest` after installing Ubuntu's `makepkg` and `libarchive-tools`
+on `namespace-profile-linux-amd64-4x16` (Ubuntu 26.04) after installing Ubuntu's `makepkg` and `libarchive-tools`
 packages, while `test.yml` runs `tests/run-self-tests.py` inside an Arch
 container.
 
