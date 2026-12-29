@@ -221,22 +221,38 @@ test_unsafe_mode_and_owner_rejected (void)
   assert (!crfpmoc_keys_load_or_create_full (dir, "crfpmoc-keys", me,
                                              s, SEED_LEN, c, CTX_LEN,
                                              NULL, err, sizeof (err)));
+  assert (strstr (err, "unsafe mode") != NULL);
   read_file_exact (key_path, check, sizeof (raw));
   assert (memcmp (check, raw, sizeof (raw)) == 0);
 
-  /* Tighten mode to 0600, but require a different uid (simulates non-root file). */
+  /* Tighten mode to 0600, then verify directory-owner mismatch fails in open_keys_dir(). */
   assert (chmod (key_path, 0600) == 0);
-  assert (!crfpmoc_keys_load_or_create_full (dir, "crfpmoc-keys", me + 1,
-                                             s, SEED_LEN, c, CTX_LEN,
-                                             NULL, err, sizeof (err)));
+  err[0] = '\0';
+  assert (!crfpmoc_keys_load_or_create_for_uids (dir, "crfpmoc-keys", me + 1, me,
+                                                 s, SEED_LEN, c, CTX_LEN,
+                                                 NULL, err, sizeof (err)));
+  assert (strstr (err, "Keys directory") != NULL);
+  assert (strstr (err, "owned by uid") != NULL);
+  read_file_exact (key_path, check, sizeof (raw));
+  assert (memcmp (check, raw, sizeof (raw)) == 0);
+
+  /* Directory owner matches, file owner mismatches: must fail in load_keys_from_dirfd(). */
+  err[0] = '\0';
+  assert (!crfpmoc_keys_load_or_create_for_uids (dir, "crfpmoc-keys", me, me + 1,
+                                                 s, SEED_LEN, c, CTX_LEN,
+                                                 NULL, err, sizeof (err)));
+  assert (strstr (err, "crfpmoc-keys owned by uid") != NULL);
   read_file_exact (key_path, check, sizeof (raw));
   assert (memcmp (check, raw, sizeof (raw)) == 0);
 
   /* Group-writable directory must also fail closed. */
   assert (chmod (dir, 0770) == 0);
+  err[0] = '\0';
   assert (!crfpmoc_keys_load_or_create_full (dir, "crfpmoc-keys", me,
                                              s, SEED_LEN, c, CTX_LEN,
                                              NULL, err, sizeof (err)));
+  assert (strstr (err, "Keys directory") != NULL);
+  assert (strstr (err, "unsafe mode") != NULL);
   assert (chmod (dir, 0700) == 0);
 
   unlink (key_path);
