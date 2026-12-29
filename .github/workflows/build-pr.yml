@@ -40,7 +40,7 @@ jobs:
   # (cleared on synchronize/reopened). Untrusted PRs stop here while the
   # required `result` stays pending until a maintainer approves.
   gate:
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'namespace-profile-linux-amd64-4x16' || 'namespace-profile-untrusted-amd64-4x16' }}
     timeout-minutes: 5
     permissions:
       contents: read
@@ -104,7 +104,7 @@ jobs:
   changes:
     needs: gate
     if: needs.gate.outputs.trusted == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'namespace-profile-linux-amd64-4x16' || 'namespace-profile-untrusted-amd64-4x16' }}
     outputs:
       matrix: ${{ steps.list.outputs.matrix }}
       count: ${{ steps.list.outputs.planned }}
@@ -376,7 +376,6 @@ jobs:
     timeout-minutes: 180
     permissions:
       contents: read
-      actions: read
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.changes.outputs.matrix) }}
@@ -415,65 +414,11 @@ jobs:
       # step failed on the empty output and the required result went red.
       # The changes job drops these before a builder starts; this catches a
       # plan it could not make.
-      # Kernel ccache: PR builds only read from master's trusted cache (mounted
-      # read-only with CCACHE_READONLY=1) so earlier PR commits or other PRs can
-      # never influence signed artifacts. Prefers a Namespace cache volume
-      # ($NSC_CACHE_PATH) when present, falling back to actions/cache/restore.
+      # Kernel ccache: PR builds read on-demand over anonymous HTTPS from
+      # master's R2 cache (ccache.prod.omarchy.org, read-only) via ccache's
+      # persistent HTTP(S) helper, so PRs never write into shared compiler
+      # state and never download a monolithic archive upfront.
       # linux-aurora invokes clang by absolute path via LLVM= and is excluded.
-      - name: Select kernel ccache backend
-        id: ccache
-        if: >-
-          (github.event_name != 'pull_request' || github.event.pull_request.base.ref == 'master') &&
-          startsWith(matrix.package, 'linux-') &&
-          !startsWith(matrix.package, 'linux-firmware-') &&
-          !endsWith(matrix.package, '-shim') &&
-          !endsWith(matrix.package, '-modules') &&
-          matrix.package != 'linux-omarchy-dtbs' &&
-          matrix.package != 'linux-omarchy-efi-signed' &&
-          matrix.package != 'linux-omarchy-bore' &&
-          matrix.package != 'linux-aurora'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PACKAGE: ${{ matrix.package }}
-          MATRIX_PACKAGES: ${{ matrix.packages || '' }}
-          TARGET_ARCH: ${{ matrix.arch }}
-        run: |
-          set -euo pipefail
-          read -ra pkgs <<<"${MATRIX_PACKAGES:-$PACKAGE}"
-          if [[ -n "${NSC_CACHE_PATH:-}" && -d "$NSC_CACHE_PATH/ccache/master/$TARGET_ARCH/${pkgs[0]}" ]]; then
-            echo "use_actions_cache=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          # Resolve the newest exact cache key from refs/heads/master (using --
-          # as delimiter so linux-omarchy never matches linux-omarchy-eevdf) and
-          # verify the PR ref has no cache shadowing that key.
-          master_key=$(curl -fsS --connect-timeout 10 --max-time 30 \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/caches?ref=refs/heads/master&key=ccache-master-$TARGET_ARCH--${pkgs[0]}--&sort=created_at&direction=desc&per_page=1" \
-            | jq -r '.actions_caches[0].key // empty') || master_key=""
-          if [[ -n "$master_key" ]]; then
-            pr_shadow=""
-            if [[ "$GITHUB_REF" != "refs/heads/master" ]]; then
-              pr_shadow=$(curl -fsS --connect-timeout 10 --max-time 30 \
-                -H "Authorization: Bearer $GH_TOKEN" \
-                -H "Accept: application/vnd.github+json" \
-                "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/caches?ref=$GITHUB_REF&key=$master_key&per_page=1" \
-                | jq -r '.actions_caches[0].key // empty') || pr_shadow="error"
-            fi
-            if [[ -z "$pr_shadow" ]]; then
-              echo "use_actions_cache=true" >> "$GITHUB_OUTPUT"
-              echo "cache_key=$master_key" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-          fi
-          echo "use_actions_cache=false" >> "$GITHUB_OUTPUT"
-      - name: Restore kernel ccache
-        if: steps.ccache.outputs.use_actions_cache == 'true'
-        uses: actions/cache/restore@v6.1.0
-        with:
-          path: ${{ runner.temp }}/ccache
-          key: ${{ steps.ccache.outputs.cache_key }}
       - name: Build ${{ matrix.package }} (${{ matrix.arch }}, ships to ${{ matrix.channels }})
         id: build
         env:
@@ -483,6 +428,7 @@ jobs:
           TARGET_ARCH: ${{ matrix.arch }}
           MATRIX_BUILDER_ARCH: ${{ matrix.builder_arch || matrix.arch }}
           OMARCHY_BUILD_RESULT_DIR: ${{ runner.temp }}/build-result
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref || '' }}
         run: |
           set -euo pipefail
           [[ -n "${OMARCHY_BUILD_RESULT_DIR:-}" ]] && rm -rf "$OMARCHY_BUILD_RESULT_DIR"
@@ -520,14 +466,17 @@ jobs:
           else
             echo "==> Builder image: none published for this key, building it"
           fi
-          if [[ "$PACKAGE" == linux-* && "$PACKAGE" != linux-firmware-* && "$PACKAGE" != *-shim && "$PACKAGE" != *-modules && "$PACKAGE" != linux-omarchy-dtbs && "$PACKAGE" != linux-omarchy-efi-signed && "$PACKAGE" != linux-omarchy-bore && "$PACKAGE" != linux-aurora ]]; then
-            if [[ -n "${NSC_CACHE_PATH:-}" && -d "$NSC_CACHE_PATH/ccache/master/$TARGET_ARCH/${pkgs[0]}" ]]; then
-              export OMARCHY_CCACHE_DIR="$NSC_CACHE_PATH/ccache/master/$TARGET_ARCH/${pkgs[0]}"
-              export OMARCHY_CCACHE_READONLY=true
-            elif [[ -d "$RUNNER_TEMP/ccache" ]]; then
-              export OMARCHY_CCACHE_DIR="$RUNNER_TEMP/ccache"
-              export OMARCHY_CCACHE_READONLY=true
-            fi
+          if [[ "${GITHUB_EVENT_NAME:-}" != "pull_request" || "${PR_BASE_REF:-}" == "master" ]]; then
+            case "${pkgs[0]}" in
+              linux-firmware-* | *-shim | *-modules | *-dtbs | *-efi-signed | linux-omarchy-bore | linux-aurora) ;;
+              linux-*)
+                if code=$(curl -sS --max-time 3 -o /dev/null -w '%{http_code}' "https://ccache.prod.omarchy.org/") && [[ "$code" =~ ^[234] ]]; then
+                  export OMARCHY_CCACHE_REMOTE_STORAGE="https://ccache.prod.omarchy.org/arch/$TARGET_ARCH/${pkgs[0]}|@layout=subdirs|read-only|data-timeout=2s|request-timeout=5s"
+                else
+                  echo "Warning: ccache.prod.omarchy.org unavailable (HTTP ${code:-000}); building without remote ccache" >&2
+                fi
+                ;;
+            esac
           fi
           bin/build --mirror edge --arch "$TARGET_ARCH" --package "${pkgs[@]}"
           echo "built=true" >> "$GITHUB_OUTPUT"
@@ -855,7 +804,7 @@ jobs:
   simulate:
     needs: [gate, changes, build, build-modules]
     if: ${{ !cancelled() && needs.gate.outputs.trusted == 'true' && needs.changes.result == 'success' && needs.changes.outputs.sim_count != '0' && (needs.build.result == 'success' || needs.build.result == 'skipped') && (needs.build-modules.result == 'success' || needs.build-modules.result == 'skipped') }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'namespace-profile-linux-amd64-4x16' || 'namespace-profile-untrusted-amd64-4x16' }}
     timeout-minutes: 20
     permissions:
       contents: read
@@ -966,7 +915,7 @@ jobs:
     name: ${{ needs.gate.result == 'success' && needs.gate.outputs.trusted == 'false' && needs.gate.outputs.vouch_status == 'unknown' && needs.changes.result == 'skipped' && 'Awaiting build approval' || 'result' }}
     needs: [gate, changes, build, build-modules, simulate]
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'namespace-profile-linux-amd64-4x16' || 'namespace-profile-untrusted-amd64-4x16' }}
     steps:
       - env:
           SIM_COUNT: ${{ needs.changes.outputs.sim_count }}
