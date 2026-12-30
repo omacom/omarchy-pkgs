@@ -8,7 +8,7 @@ provider for FEX on Apple Silicon Macs running `linux-aurora`.
   `vulkan-aurora` (allowing independent `pkgrel` rebuilds), with exact runtime
   `epoch:pkgver` pinning.
 - Uses the Arch guest root layout (`x86_64` in `/usr/lib`, `i686` in
-  `/usr/lib32`, no `usr/lib64`), bundles `libdisplay-info.so.3` for both
+  `/usr/lib32`, no `usr/lib64`), bundles `libdisplay-info.so.4` for both
   architectures, and ships `graphics_provider.json` (`graphics_provider_v0`)
   so Steam's `pressure-vessel` / FEX compatibility tool and `fex-emu`'s
   `/run/fex-emu/Config.json` runtime provider mount cleanly over
