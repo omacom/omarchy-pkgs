@@ -1,9 +1,11 @@
 name: Warm kernel ccache
 
-# Populates the trusted master ccache after kernel merges (and on manual
-# dispatch) so PR builds can mount it read-only without ever letting a PR
-# write into shared compiler state. Runs outside publish.yml so it never
-# blocks signing or release.
+# Compiles each merged kernel (or those named on manual dispatch) from scratch
+# into ccache's subdirs remote layout and uploads the content-addressed objects
+# to Cloudflare R2 (omarchy-ccache, served read-only via ccache.prod.omarchy.org
+# with a 14-day bucket lifecycle). PR builds read on-demand without credentials
+# and never write into shared compiler state. Runs outside publish.yml so it
+# never blocks signing or release.
 on:
   push:
     branches: [master]
@@ -21,7 +23,7 @@ permissions:
 jobs:
   changes:
     if: github.ref == 'refs/heads/master'
-    runs-on: ubuntu-latest
+    runs-on: namespace-profile-linux-amd64-4x16
     outputs:
       matrix: ${{ steps.list.outputs.matrix }}
       count: ${{ steps.list.outputs.count }}
@@ -63,6 +65,7 @@ jobs:
     needs: changes
     if: github.ref == 'refs/heads/master' && needs.changes.outputs.count != '0'
     runs-on: ${{ fromJSON(matrix.runner) }}
+    environment: ccache
     timeout-minutes: 120
     concurrency:
       group: kernel-ccache-${{ matrix.arch }}-${{ matrix.package }}
@@ -74,22 +77,16 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - name: Select kernel ccache backend
-        id: ccache
+      - name: Check R2 credentials
+        env:
+          CCACHE_R2_ENDPOINT: ${{ secrets.CCACHE_R2_ENDPOINT }}
+          CCACHE_R2_ACCESS_KEY_ID: ${{ secrets.CCACHE_R2_ACCESS_KEY_ID }}
+          CCACHE_R2_SECRET_ACCESS_KEY: ${{ secrets.CCACHE_R2_SECRET_ACCESS_KEY }}
         run: |
-          if [[ -n "${NSC_CACHE_PATH:-}" && -d "$NSC_CACHE_PATH" ]]; then
-            echo "use_actions_cache=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "use_actions_cache=true" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Restore and save master kernel ccache
-        if: steps.ccache.outputs.use_actions_cache == 'true'
-        uses: actions/cache@v6.1.0
-        with:
-          path: ${{ runner.temp }}/ccache
-          key: ccache-master-${{ matrix.arch }}--${{ matrix.package }}--${{ github.sha }}
-          restore-keys: |
-            ccache-master-${{ matrix.arch }}--${{ matrix.package }}--
+          set -euo pipefail
+          for var in CCACHE_R2_ENDPOINT CCACHE_R2_ACCESS_KEY_ID CCACHE_R2_SECRET_ACCESS_KEY; do
+            [[ -n "${!var}" ]] || { echo "::error::missing $var in the ccache environment"; exit 1; }
+          done
       - name: Warm ccache for ${{ matrix.package }} (${{ matrix.arch }})
         env:
           CONTAINER_ENGINE: docker
@@ -104,15 +101,52 @@ jobs:
             export OMARCHY_SKIP_BUILDER_IMAGE=1
             echo "==> Builder image: pulled $published"
           fi
-          if [[ -n "${NSC_CACHE_PATH:-}" && -d "$NSC_CACHE_PATH" ]]; then
-            export OMARCHY_CCACHE_DIR="$NSC_CACHE_PATH/ccache/master/$TARGET_ARCH/$PACKAGE"
-          else
-            export OMARCHY_CCACHE_DIR="$RUNNER_TEMP/ccache"
-          fi
+          export OMARCHY_CCACHE_DIR="$RUNNER_TEMP/ccache"
           mkdir -p "$OMARCHY_CCACHE_DIR"
           # The builder container runs as uid 1000 while GitHub/Namespace runners
           # may run as uid 1001; prepare this dedicated CI cache dir for builder.
           sudo chown -R 1000:1000 "$OMARCHY_CCACHE_DIR"
-          export OMARCHY_CCACHE_MAXSIZE="2G"
+          # file:// remote storage writes the exact <2hex>/<hash> subdirs layout
+          # that ccache-storage-https reads, with no 2G local cap.
+          export OMARCHY_CCACHE_REMOTE_STORAGE="file:///var/cache/ccache|layout=subdirs"
           export OMARCHY_FORCE_BUILD=true
           bin/build --mirror edge --arch "$TARGET_ARCH" --package "$PACKAGE"
+      - name: Upload ccache to R2
+        env:
+          PACKAGE: ${{ matrix.package }}
+          TARGET_ARCH: ${{ matrix.arch }}
+          MATRIX_BUILDER_ARCH: ${{ matrix.builder_arch || matrix.arch }}
+          RCLONE_CONFIG_R2_TYPE: s3
+          RCLONE_CONFIG_R2_PROVIDER: Cloudflare
+          RCLONE_CONFIG_R2_NO_CHECK_BUCKET: "true"
+          RCLONE_CONFIG_R2_ENDPOINT: ${{ secrets.CCACHE_R2_ENDPOINT }}
+          RCLONE_CONFIG_R2_ACCESS_KEY_ID: ${{ secrets.CCACHE_R2_ACCESS_KEY_ID }}
+          RCLONE_CONFIG_R2_SECRET_ACCESS_KEY: ${{ secrets.CCACHE_R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          # Upload every object produced by this warm (--no-check-dest skips
+          # ListObjects/HeadObject and resets the 14-day R2 lifecycle clock for
+          # unchanged objects so the active kernel never develops holes).
+          docker run --rm \
+            -v "$RUNNER_TEMP/ccache:/var/cache/ccache:ro" \
+            -e RCLONE_CONFIG_R2_TYPE \
+            -e RCLONE_CONFIG_R2_PROVIDER \
+            -e RCLONE_CONFIG_R2_NO_CHECK_BUCKET \
+            -e RCLONE_CONFIG_R2_ENDPOINT \
+            -e RCLONE_CONFIG_R2_ACCESS_KEY_ID \
+            -e RCLONE_CONFIG_R2_SECRET_ACCESS_KEY \
+            "omarchy-pkg-builder:latest-$MATRIX_BUILDER_ARCH-edge" \
+            bash -euo pipefail -c '
+              count=$(find /var/cache/ccache -mindepth 2 -maxdepth 2 -type f | wc -l)
+              (( count > 0 )) || { echo "::error::ccache directory is empty"; exit 1; }
+              echo "==> Uploading $count ccache objects to r2:omarchy-ccache/arch/$1/$2"
+              rclone copy /var/cache/ccache "r2:omarchy-ccache/arch/$1/$2" \
+                --exclude CACHEDIR.TAG \
+                --no-check-dest \
+                --s3-no-head \
+                --s3-disable-checksum \
+                --transfers=256 \
+                --checkers=64 \
+                --stats-one-line \
+                --stats-log-level NOTICE
+            ' _ "$TARGET_ARCH" "$PACKAGE"
