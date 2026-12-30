@@ -84,18 +84,29 @@ grep -qx -- '--password-store=basic' <<<"$flags" ||
   fail "a backend passed as an argument reaches the application" "$flags"
 echo "ok - a backend passed as an argument is the only one that reaches the application"
 
-# A backend the user spelled with a space is two flags, and the first one is
-# the switch the launcher has to recognise. The user's own spelling reaches
-# the application untouched.
+# Chromium ignores a value that follows its switch as a separate word, so a
+# backend spelled with a space reaches the application joined, from the flags
+# file and the command line alike.
+expect_joined() {
+  local flags=$1 source=$2
+  [[ $(backend_flags <<<"$flags") == 1 ]] ||
+    fail "a backend spelled with a space in $source is the only one that reaches the application" "$flags"
+  grep -qx -- '--password-store=basic' <<<"$flags" ||
+    fail "a backend spelled with a space in $source is joined" "$flags"
+  ! grep -qx -- 'basic' <<<"$flags" ||
+    fail "a backend spelled with a space in $source leaves no stray value" "$flags"
+}
 printf -- '--password-store basic\n' >"$config/claude-desktop-flags.conf"
-flags=$(run_launcher)
-[[ $(backend_flags <<<"$flags") == 1 ]] ||
-  fail "a backend spelled with a space is the only one that reaches the application" "$flags"
-grep -qx -- '--password-store' <<<"$flags" ||
-  fail "a backend spelled with a space reaches the application" "$flags"
-grep -qx -- 'basic' <<<"$flags" ||
-  fail "the value of a backend spelled with a space reaches the application" "$flags"
-echo "ok - a backend spelled with a space is the only one that reaches the application"
+expect_joined "$(run_launcher)" "the flags file"
+rm -f "$config/claude-desktop-flags.conf"
+expect_joined "$(run_launcher --password-store basic)" "an argument"
+echo "ok - a backend spelled with a space is joined"
+
+# Everything else on the command line arrives as it was given.
+flags=$(run_launcher "claude://code/new?prompt=a b" --user-data-dir=/tmp/x)
+grep -qx -- 'claude://code/new?prompt=a b' <<<"$flags" && grep -qx -- '--user-data-dir=/tmp/x' <<<"$flags" ||
+  fail "other arguments reach the application untouched" "$flags"
+echo "ok - other arguments reach the application untouched"
 
 # A desktop Electron can detect has a backend of its own: GNOME stores in the
 # keyring, KDE in kwallet. The launcher leaves those alone, so a machine

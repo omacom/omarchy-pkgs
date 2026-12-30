@@ -41,10 +41,20 @@ case "${XDG_CURRENT_DESKTOP:-}" in
   *) password_store_flags=(--password-store=gnome-libsecret) ;;
 esac
 
-for flag in "${user_flags[@]}" "$@"; do
-  case "$flag" in
-    --password-store | --password-store=*) password_store_flags=() ;;
-  esac
+# Chromium only reads a switch's value after an equals sign, so a store given
+# as two words is joined into one.
+app_args=()
+set -- "${user_flags[@]}" "$@"
+while (($#)); do
+  if [[ "$1" == --password-store && $# -gt 1 ]]; then
+    app_args+=("$1=$2")
+    password_store_flags=()
+    shift 2
+    continue
+  fi
+  [[ "$1" != --password-store=* ]] || password_store_flags=()
+  app_args+=("$1")
+  shift
 done
 
-exec /usr/lib/claude-desktop/claude-desktop "${platform_flags[@]}" "${password_store_flags[@]}" "${user_flags[@]}" "$@"
+exec /usr/lib/claude-desktop/claude-desktop "${platform_flags[@]}" "${password_store_flags[@]}" "${app_args[@]}"
