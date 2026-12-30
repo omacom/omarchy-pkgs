@@ -34,7 +34,7 @@ on:
 
 jobs:
   changes:
-    runs-on: ubuntu-latest
+    runs-on: namespace-profile-linux-amd64-4x16
     outputs:
       matrix: ${{ steps.list.outputs.matrix }}
       count: ${{ steps.list.outputs.count }}
@@ -46,8 +46,6 @@ jobs:
       module_targets: ${{ steps.list.outputs.module_targets }}
       module_count: ${{ steps.list.outputs.module_count }}
       has_modules: ${{ steps.list.outputs.has_modules }}
-      shadow_rebuild: ${{ steps.list.outputs.shadow_rebuild }}
-      shadow_rebuild_count: ${{ steps.list.outputs.shadow_rebuild_count }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -161,55 +159,6 @@ jobs:
           rebuild_json=$(printf '%s\n' "${rebuild[@]}" | jq -sc '{include: .}')
           efi_targets_json=$(printf '%s\n' "${efi_targets[@]}" | jq -sc '.')
           module_targets_json=$(printf '%s\n' "${module_targets[@]}" | jq -sc '.')
-          # Find any package changed since shadow's previous generation that
-          # lacks a signer-valid build artifact (rebased PRs, expired artifacts,
-          # or release-rc final pins) without ever blocking live publishing.
-          # EFI-signed packages are staged by publish (efi_shadow), never rebuilt
-          # unsigned here. Per-arch matrices avoid skipping an aarch64-only
-          # arch=(any) package already published on shadow/edge/x86_64.
-          shadow_rebuild_json='{"include":[]}'
-          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
-            if shadow_out=$(
-              set -uo pipefail
-              missing=$(bin/shadow-release missing \
-                --channel edge \
-                --repo-url https://pkgs-shadow.prod.omarchy.org \
-                --repo "$GITHUB_REPOSITORY" \
-                --sha "$GITHUB_SHA" \
-                --run-id "$GITHUB_RUN_ID") || exit 1
-              if [[ -z "$missing" ]]; then
-                echo '{"include":[]}'
-                exit 0
-              fi
-              x86_pkgs=$(awk -F'\t' '$2 == "x86_64" {print $1}' <<<"$missing") || exit 1
-              arm_pkgs=$(awk -F'\t' '$2 == "aarch64" {print $1}' <<<"$missing") || exit 1
-              x86_mat='{"include":[]}'
-              arm_mat='{"include":[]}'
-              if [[ -n "$x86_pkgs" ]]; then
-                x86_mat=$(bin/build-matrix <<<"$x86_pkgs" | jq -c '{include: [.include[] | select(.arch == "x86_64")]}') || exit 1
-              fi
-              if [[ -n "$arm_pkgs" ]]; then
-                arm_mat=$(bin/build-matrix --arch aarch64 <<<"$arm_pkgs") || exit 1
-              fi
-              jq -cn \
-                --argjson x86 "$x86_mat" \
-                --argjson arm "$arm_mat" \
-                --argjson rebuilding "$rebuild_json" \
-                --slurpfile targets helpers/signing-targets.json \
-                '($targets[0].efi + $targets[0].modules) as $signed |
-                 def efi:
-                   . as $e | $signed | any(.package == $e.package and .arch == $e.arch);
-                 def covers($pkg; $arch):
-                   any(.[]; .package == $pkg and (.arch == $arch or ((.publish_arches | split(" ")) | index($arch) != null)));
-                 ($x86.include | map(. as $e | select((efi | not) and ($rebuilding.include | covers($e.package; $e.arch) | not)))) as $x |
-                 ($arm.include | map(. as $e | select((efi | not) and ($rebuilding.include | covers($e.package; $e.arch) | not) and ($x | covers($e.package; $e.arch) | not)))) as $a |
-                 {include: ($x + $a)}'
-            ); then
-              shadow_rebuild_json=$shadow_out
-            else
-              echo "::warning::shadow-rebuild discovery failed; skipping shadow rebuilds"
-            fi
-          fi
           {
             echo "rebuild=$rebuild_json"
             echo "rebuild_count=${#rebuild[@]}"
@@ -219,8 +168,6 @@ jobs:
             echo "module_targets=$module_targets_json"
             echo "module_count=${#module_targets[@]}"
             echo "has_modules=$has_modules"
-            echo "shadow_rebuild=$shadow_rebuild_json"
-            echo "shadow_rebuild_count=$(jq '.include | length' <<<"$shadow_rebuild_json")"
           } >> "$GITHUB_OUTPUT"
 
   # "Build it now when there is none". Each entry builds exactly as
@@ -289,27 +236,6 @@ jobs:
           pack_packages "build-output/edge/$TARGET_ARCH" packages.tar
           tar -tvf packages.tar
           echo "label=$PACKAGE-$TARGET_ARCH-$(git rev-parse "HEAD:pkgbuilds/$PACKAGE")" >> "$GITHUB_OUTPUT"
-      # Each package as an artifact of its own, with an index beside them
-      # (.github/actions/upload-packages). They go before packages.tar: a
-      # rerun takes that archive as proof the build is done, so it comes
-      # only once these are all uploaded. Nothing reads them yet, so a
-      # failed upload does not fail the build; the release job that reads
-      # them makes them required.
-      - name: Tree hash
-        if: steps.build.outputs.built == 'true'
-        id: tree
-        env:
-          PACKAGE: ${{ matrix.package }}
-        run: echo "hash=$(git rev-parse "HEAD:pkgbuilds/$PACKAGE")" >> "$GITHUB_OUTPUT"
-      - name: Upload each package
-        if: steps.build.outputs.built == 'true'
-        continue-on-error: true
-        uses: $/.github/actions/upload-packages
-        with:
-          dir: ${{ matrix.package }}
-          arch: ${{ matrix.arch }}
-          tree: ${{ steps.tree.outputs.hash }}
-          path: build-output/edge/${{ matrix.arch }}
       - name: Upload artifact
         if: steps.build.outputs.built == 'true'
         uses: actions/upload-artifact@v7.0.2
@@ -318,69 +244,6 @@ jobs:
           path: packages.tar
           if-no-files-found: error
           retention-days: 7
-
-  # Catches shadow edge up when live edge already serves a version (such as
-  # final pins carried by release-rc.yml) and no build artifact exists yet.
-  # Uploads only per-package shadow artifacts, never packages.tar, and never
-  # blocks or affects live publishing.
-  shadow-rebuild:
-    needs: changes
-    if: ${{ github.event_name == 'push' && !cancelled() && needs.changes.outputs.shadow_rebuild_count != '0' }}
-    continue-on-error: true
-    runs-on: ${{ fromJSON(matrix.runner) }}
-    timeout-minutes: 240
-    permissions:
-      contents: read
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJson(needs.changes.outputs.shadow_rebuild) }}
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-      - name: Build ${{ matrix.package }} (${{ matrix.arch }}) for shadow
-        id: build
-        env:
-          CONTAINER_ENGINE: docker
-          PACKAGE: ${{ matrix.package }}
-          TARGET_ARCH: ${{ matrix.arch }}
-          OMARCHY_FORCE_BUILD: "true"
-        run: |
-          set -euo pipefail
-          pkgs=("$PACKAGE")
-          if [[ "$PACKAGE" == "omarchy" ]]; then
-            pkgs=("omarchy-settings" "omarchy")
-          fi
-          bin/build --mirror edge --arch "$TARGET_ARCH" --package "${pkgs[@]}"
-          stage="$RUNNER_TEMP/shadow-rebuild/$PACKAGE/$TARGET_ARCH"
-          rm -rf "$stage"
-          mkdir -p "$stage"
-          mapfile -t owned_names < <(jq -r --arg d "$PACKAGE" '.dirs[] | select(.dir == $d) | (.names[]?, (.pkgbase + "-debug"))' release/owners.json)
-          for pkg_file in "build-output/edge/$TARGET_ARCH"/*.pkg.tar.zst; do
-            [[ -e "$pkg_file" ]] || continue
-            base=${pkg_file##*/}
-            pname=${base%-*-*-*}
-            for owned in "${owned_names[@]}"; do
-              if [[ "$pname" == "$owned" ]]; then
-                cp -- "$pkg_file" "$stage/"
-                break
-              fi
-            done
-          done
-          if compgen -G "$stage/*.pkg.tar.zst" >/dev/null; then
-            echo "built=true" >> "$GITHUB_OUTPUT"
-            echo "tree=$(git rev-parse "HEAD:pkgbuilds/$PACKAGE")" >> "$GITHUB_OUTPUT"
-          else
-            echo "built=false" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Upload each shadow package
-        if: steps.build.outputs.built == 'true'
-        uses: $/.github/actions/upload-packages
-        with:
-          dir: ${{ matrix.package }}
-          arch: ${{ matrix.arch }}
-          tree: ${{ steps.build.outputs.tree }}
-          path: ${{ runner.temp }}/shadow-rebuild/${{ matrix.package }}/${{ matrix.arch }}
 
   # Requests detached Authenticode signatures over the signing tailnet using
   # single-use GitHub OIDC tokens. Holds no publish secrets, restores no cache,
@@ -500,7 +363,7 @@ jobs:
   publish:
     needs: [changes, rebuild, sign-efi, sign-modules]
     if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.count != '0' && (needs.sign-efi.result == 'success' || needs.sign-efi.result == 'skipped') && (needs.sign-modules.result == 'success' || needs.sign-modules.result == 'skipped') }}
-    runs-on: ubuntu-latest
+    runs-on: namespace-profile-linux-amd64-4x16
     environment: publish
     timeout-minutes: 30
     # queue: max, because by default a group holds one waiting job: a third
@@ -808,105 +671,6 @@ jobs:
             echo "==> Attached and verified EFI signature for $pkg"
           done
 
-      - name: Stage EFI-signed packages for shadow
-        id: efi_shadow
-        if: ${{ github.event_name == 'push' && needs.changes.outputs.has_efi == 'true' }}
-        continue-on-error: true
-        run: |
-          set -euo pipefail
-          efi_specs=$(jq -er 'if (.efi | type == "array" and length > 0) then .efi[] | "\(.package):\(.arch)" else error("invalid efi targets") end' helpers/signing-targets.json)
-          while IFS=: read -r dir arch; do
-            repack_dir="$RUNNER_TEMP/efi-repack/$dir/$arch"
-            rm -rf "$repack_dir"
-            mkdir -p "$repack_dir"
-            mapfile -t owned_names < <(jq -r --arg d "$dir" '.dirs[] | select(.dir == $d) | (.names[]?, (.pkgbase + "-debug"))' release/owners.json)
-            for pkg_file in "build-output/edge/$arch"/*.pkg.tar.zst; do
-              [[ -e "$pkg_file" ]] || continue
-              base=${pkg_file##*/}
-              pname=${base%-*-*-*}
-              for owned in "${owned_names[@]}"; do
-                if [[ "$pname" == "$owned" ]]; then
-                  cp -- "$pkg_file" "$repack_dir/"
-                  break
-                fi
-              done
-            done
-            if compgen -G "$repack_dir/*.pkg.tar.zst" >/dev/null; then
-              out_key="tree_${dir//-/_}_${arch}"
-              echo "$out_key=$(git rev-parse "HEAD:pkgbuilds/$dir")" >> "$GITHUB_OUTPUT"
-            fi
-          done <<<"$efi_specs"
-
-      - name: Upload EFI-signed linux-omarchy (x86_64)
-        if: ${{ steps.efi_shadow.outputs.tree_linux_omarchy_x86_64 != '' }}
-        continue-on-error: true
-        uses: $/.github/actions/upload-packages
-        with:
-          dir: linux-omarchy
-          arch: x86_64
-          tree: ${{ steps.efi_shadow.outputs.tree_linux_omarchy_x86_64 }}
-          path: ${{ runner.temp }}/efi-repack/linux-omarchy/x86_64
-
-      - name: Upload EFI-signed linux-omarchy-eevdf (x86_64)
-        if: ${{ steps.efi_shadow.outputs.tree_linux_omarchy_eevdf_x86_64 != '' }}
-        continue-on-error: true
-        uses: $/.github/actions/upload-packages
-        with:
-          dir: linux-omarchy-eevdf
-          arch: x86_64
-          tree: ${{ steps.efi_shadow.outputs.tree_linux_omarchy_eevdf_x86_64 }}
-          path: ${{ runner.temp }}/efi-repack/linux-omarchy-eevdf/x86_64
-
-      - name: Upload EFI-signed linux-omarchy-efi-signed (aarch64)
-        if: ${{ steps.efi_shadow.outputs.tree_linux_omarchy_efi_signed_aarch64 != '' }}
-        continue-on-error: true
-        uses: $/.github/actions/upload-packages
-        with:
-          dir: linux-omarchy-efi-signed
-          arch: aarch64
-          tree: ${{ steps.efi_shadow.outputs.tree_linux_omarchy_efi_signed_aarch64 }}
-          path: ${{ runner.temp }}/efi-repack/linux-omarchy-efi-signed/aarch64
-
-      - name: Upload EFI-signed systemd-boot-omarchy-signed (x86_64)
-        if: ${{ steps.efi_shadow.outputs.tree_systemd_boot_omarchy_signed_x86_64 != '' }}
-        continue-on-error: true
-        uses: $/.github/actions/upload-packages
-        with:
-          dir: systemd-boot-omarchy-signed
-          arch: x86_64
-          tree: ${{ steps.efi_shadow.outputs.tree_systemd_boot_omarchy_signed_x86_64 }}
-          path: ${{ runner.temp }}/efi-repack/systemd-boot-omarchy-signed/x86_64
-
-      - name: Upload EFI-signed systemd-boot-omarchy-signed (aarch64)
-        if: ${{ steps.efi_shadow.outputs.tree_systemd_boot_omarchy_signed_aarch64 != '' }}
-        continue-on-error: true
-        uses: $/.github/actions/upload-packages
-        with:
-          dir: systemd-boot-omarchy-signed
-          arch: aarch64
-          tree: ${{ steps.efi_shadow.outputs.tree_systemd_boot_omarchy_signed_aarch64 }}
-          path: ${{ runner.temp }}/efi-repack/systemd-boot-omarchy-signed/aarch64
-
-      - name: Upload EFI-signed fwupd-efi-omarchy-signed (x86_64)
-        if: ${{ steps.efi_shadow.outputs.tree_fwupd_efi_omarchy_signed_x86_64 != '' }}
-        continue-on-error: true
-        uses: $/.github/actions/upload-packages
-        with:
-          dir: fwupd-efi-omarchy-signed
-          arch: x86_64
-          tree: ${{ steps.efi_shadow.outputs.tree_fwupd_efi_omarchy_signed_x86_64 }}
-          path: ${{ runner.temp }}/efi-repack/fwupd-efi-omarchy-signed/x86_64
-
-      - name: Upload EFI-signed fwupd-efi-omarchy-signed (aarch64)
-        if: ${{ steps.efi_shadow.outputs.tree_fwupd_efi_omarchy_signed_aarch64 != '' }}
-        continue-on-error: true
-        uses: $/.github/actions/upload-packages
-        with:
-          dir: fwupd-efi-omarchy-signed
-          arch: aarch64
-          tree: ${{ steps.efi_shadow.outputs.tree_fwupd_efi_omarchy_signed_aarch64 }}
-          path: ${{ runner.temp }}/efi-repack/fwupd-efi-omarchy-signed/aarch64
-
       - name: Attach and verify kernel module signatures
         if: needs.changes.outputs.has_modules == 'true'
         env:
@@ -929,56 +693,6 @@ jobs:
               > publish-record.json
             exit 1
           fi
-
-      - name: Stage module-signed packages for shadow release
-        id: module_shadow
-        if: ${{ github.event_name == 'push' && needs.changes.outputs.has_modules == 'true' }}
-        continue-on-error: true
-        run: |
-          set -euo pipefail
-          module_specs=$(jq -er 'if (.modules | type == "array" and length > 0) then .modules[] | "\(.package):\(.arch)" else error("invalid module targets") end' helpers/signing-targets.json)
-          while IFS=: read -r dir arch; do
-            repack_dir="$RUNNER_TEMP/module-repack/$dir/$arch"
-            rm -rf "$repack_dir"
-            mkdir -p "$repack_dir"
-            while IFS=$'\t' read -r _ _ pkg_file; do
-              [[ -n "$pkg_file" ]] && cp -- "$pkg_file" "$repack_dir/"
-            done < <(bin/module-sign-pkg find-targets --arch "$arch" --pkgbase "$dir" "build-output/edge/$arch" 2>/dev/null || true)
-            if compgen -G "$repack_dir/*.pkg.tar.zst" >/dev/null; then
-              out_key="tree_${dir//-/_}_${arch}"
-              echo "$out_key=$(git rev-parse "HEAD:pkgbuilds/$dir")" >> "$GITHUB_OUTPUT"
-            fi
-          done <<<"$module_specs"
-
-      - name: Upload module-signed linux-omarchy-modules (x86_64)
-        if: ${{ steps.module_shadow.outputs.tree_linux_omarchy_modules_x86_64 != '' }}
-        continue-on-error: true
-        uses: $/.github/actions/upload-packages
-        with:
-          dir: linux-omarchy-modules
-          arch: x86_64
-          tree: ${{ steps.module_shadow.outputs.tree_linux_omarchy_modules_x86_64 }}
-          path: ${{ runner.temp }}/module-repack/linux-omarchy-modules/x86_64
-
-      - name: Upload module-signed linux-omarchy-aarch64-modules (aarch64)
-        if: ${{ steps.module_shadow.outputs.tree_linux_omarchy_aarch64_modules_aarch64 != '' }}
-        continue-on-error: true
-        uses: $/.github/actions/upload-packages
-        with:
-          dir: linux-omarchy-aarch64-modules
-          arch: aarch64
-          tree: ${{ steps.module_shadow.outputs.tree_linux_omarchy_aarch64_modules_aarch64 }}
-          path: ${{ runner.temp }}/module-repack/linux-omarchy-aarch64-modules/aarch64
-
-      - name: Upload module-signed linux-omarchy-eevdf-modules (x86_64)
-        if: ${{ steps.module_shadow.outputs.tree_linux_omarchy_eevdf_modules_x86_64 != '' }}
-        continue-on-error: true
-        uses: $/.github/actions/upload-packages
-        with:
-          dir: linux-omarchy-eevdf-modules
-          arch: x86_64
-          tree: ${{ steps.module_shadow.outputs.tree_linux_omarchy_eevdf_modules_x86_64 }}
-          path: ${{ runner.temp }}/module-repack/linux-omarchy-eevdf-modules/x86_64
 
       - name: Publish
         env:
@@ -1240,7 +954,7 @@ jobs:
   report:
     needs: [changes, publish]
     if: always() && needs.publish.result != 'skipped'
-    runs-on: ubuntu-latest
+    runs-on: namespace-profile-linux-amd64-4x16
     permissions:
       contents: read
       pull-requests: write
@@ -1297,7 +1011,7 @@ jobs:
   result:
     needs: [changes, sign-efi, sign-modules, publish]
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: namespace-profile-linux-amd64-4x16
     steps:
       - env:
           CHANGES_RESULT: ${{ needs.changes.result }}
@@ -1311,285 +1025,3 @@ jobs:
           [[ "$SIGN_MODULES_RESULT" == "success" || "$SIGN_MODULES_RESULT" == "skipped" ]]
           [[ "$PUBLISH_RESULT" == "success" || "$PUBLISH_RESULT" == "skipped" ]]
 
-  # Prepares shadow edge databases without any environment or OIDC token so
-  # package metadata parsing (repo-add) stays outside the release identity.
-  database:
-    needs: [changes, rebuild, sign-efi, sign-modules, publish, shadow-rebuild]
-    if: ${{ github.event_name == 'push' && !cancelled() && needs.changes.result == 'success' && (needs.rebuild.result == 'success' || needs.rebuild.result == 'skipped') && (needs.sign-efi.result == 'success' || needs.sign-efi.result == 'skipped') && (needs.sign-modules.result == 'success' || needs.sign-modules.result == 'skipped') && (needs.publish.result == 'success' || needs.publish.result == 'skipped') && (needs.shadow-rebuild.result == 'success' || needs.shadow-rebuild.result == 'skipped') }}
-    continue-on-error: true
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    permissions:
-      contents: read
-      actions: read
-    env:
-      BEFORE_SHA: ${{ github.event.before }}
-      SHADOW_REPO_URL: https://pkgs-shadow.prod.omarchy.org
-      LIVE_REPO_URL: https://pkgs.omarchy.org
-      ARCH_IMAGE: ghcr.io/archlinux/archlinux@sha256:57c98d373b13de23757dd5e91e935418232b9c5e8a71617d4a28209827515489
-    outputs:
-      need_x86_64: ${{ steps.db_x86_64.outcome == 'success' && 'true' || 'false' }}
-      need_aarch64: ${{ steps.db_aarch64.outcome == 'success' && 'true' || 'false' }}
-      db_id_x86_64: ${{ steps.db_x86_64.outputs.artifact-id }}
-      db_id_aarch64: ${{ steps.db_aarch64.outputs.artifact-id }}
-      uploaded: ${{ steps.upload_prep.outcome == 'success' && 'true' || 'false' }}
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Prepare x86_64 shadow edge database
-        id: prep_x86_64
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          bin/shadow-release prepare \
-            --channel edge \
-            --arch x86_64 \
-            --repo-url "$SHADOW_REPO_URL" \
-            --live-url "$LIVE_REPO_URL" \
-            --repo "$GITHUB_REPOSITORY" \
-            --sha "$GITHUB_SHA" \
-            --before-sha "$BEFORE_SHA" \
-            --run-id "$GITHUB_RUN_ID" \
-            --arch-image "$ARCH_IMAGE" \
-            --out "$RUNNER_TEMP/shadow-prep/x86_64"
-
-      - name: Prepare aarch64 shadow edge database
-        id: prep_aarch64
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          bin/shadow-release prepare \
-            --channel edge \
-            --arch aarch64 \
-            --repo-url "$SHADOW_REPO_URL" \
-            --live-url "$LIVE_REPO_URL" \
-            --repo "$GITHUB_REPOSITORY" \
-            --sha "$GITHUB_SHA" \
-            --before-sha "$BEFORE_SHA" \
-            --run-id "$GITHUB_RUN_ID" \
-            --arch-image "$ARCH_IMAGE" \
-            --out "$RUNNER_TEMP/shadow-prep/aarch64"
-
-      - name: Upload x86_64 shadow database
-        id: db_x86_64
-        if: ${{ steps.prep_x86_64.outcome == 'success' && steps.prep_x86_64.outputs.need_x86_64 == 'true' }}
-        uses: actions/upload-artifact@v7.0.2
-        with:
-          name: database-edge-x86_64
-          path: ${{ runner.temp }}/shadow-prep/x86_64/db
-          overwrite: true
-          if-no-files-found: error
-          retention-days: 1
-
-      - name: Upload aarch64 shadow database
-        id: db_aarch64
-        if: ${{ steps.prep_aarch64.outcome == 'success' && steps.prep_aarch64.outputs.need_aarch64 == 'true' }}
-        uses: actions/upload-artifact@v7.0.2
-        with:
-          name: database-edge-aarch64
-          path: ${{ runner.temp }}/shadow-prep/aarch64/db
-          overwrite: true
-          if-no-files-found: error
-          retention-days: 1
-
-      - name: Upload shadow release requests
-        id: upload_prep
-        if: ${{ steps.db_x86_64.outcome == 'success' || steps.db_aarch64.outcome == 'success' }}
-        uses: actions/upload-artifact@v7.0.2
-        with:
-          name: shadow-prep
-          path: |
-            ${{ runner.temp }}/shadow-prep/*/request.json
-            ${{ runner.temp }}/shadow-prep/*/sources.json
-          overwrite: true
-          if-no-files-found: error
-          retention-days: 1
-
-      - name: Check shadow database preparation outcomes
-        if: ${{ !cancelled() }}
-        env:
-          X86_OUTCOME: ${{ steps.prep_x86_64.outcome }}
-          ARM_OUTCOME: ${{ steps.prep_aarch64.outcome }}
-        run: |
-          set -euo pipefail
-          [[ "$X86_OUTCOME" == "success" && "$ARM_OUTCOME" == "success" ]]
-
-  # Requests shadow signatures over the signing tailnet using GitHub OIDC.
-  # Restores no cache, parses no package files, and never fails the workflow.
-  release:
-    needs: [database]
-    if: ${{ github.event_name == 'push' && !cancelled() && needs.database.outputs.uploaded == 'true' }}
-    continue-on-error: true
-    environment: release
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    permissions:
-      contents: read
-      actions: read
-      id-token: write
-    outputs:
-      signed_x86_64: ${{ steps.sign_x86_64.outputs.signed_x86_64 }}
-      signed_aarch64: ${{ steps.sign_aarch64.outputs.signed_aarch64 }}
-      uploaded: ${{ steps.upload_release.outcome == 'success' && 'true' || 'false' }}
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Download shadow release requests
-        uses: actions/download-artifact@v8.0.2
-        with:
-          name: shadow-prep
-          path: ${{ runner.temp }}/shadow-prep
-
-      - name: Join signing tailnet
-        uses: tailscale/github-action@v4.4.0
-        with:
-          oauth-client-id: TQ9AchfCW911CNTRL-kKfcLHEQ7i11CNTRL
-          audience: api.tailscale.com/TQ9AchfCW911CNTRL-kKfcLHEQ7i11CNTRL
-          tags: tag:omarchy-release
-          use-cache: false
-          version: 1.106.3
-          sha256sum: ac5448a454988d2463aca4676ba90a930d4c810169c1fd691c20c046692435e2
-
-      - name: Request x86_64 shadow signature
-        id: sign_x86_64
-        if: ${{ needs.database.outputs.need_x86_64 == 'true' }}
-        continue-on-error: true
-        env:
-          SIGNER_URL: http://omarchy-signer.tail18baf5.ts.net/v1/release
-          DB_ID: ${{ needs.database.outputs.db_id_x86_64 }}
-        run: |
-          set -euo pipefail
-          bin/shadow-release sign \
-            --signer-url "$SIGNER_URL" \
-            --request "$RUNNER_TEMP/shadow-prep/x86_64/request.json" \
-            --database-artifact-id "$DB_ID" \
-            --out "$RUNNER_TEMP/shadow-release/x86_64"
-
-      - name: Request aarch64 shadow signature
-        id: sign_aarch64
-        if: ${{ needs.database.outputs.need_aarch64 == 'true' }}
-        continue-on-error: true
-        env:
-          SIGNER_URL: http://omarchy-signer.tail18baf5.ts.net/v1/release
-          DB_ID: ${{ needs.database.outputs.db_id_aarch64 }}
-        run: |
-          set -euo pipefail
-          bin/shadow-release sign \
-            --signer-url "$SIGNER_URL" \
-            --request "$RUNNER_TEMP/shadow-prep/aarch64/request.json" \
-            --database-artifact-id "$DB_ID" \
-            --out "$RUNNER_TEMP/shadow-release/aarch64"
-
-      - name: Upload signed shadow release
-        id: upload_release
-        if: ${{ !cancelled() && (steps.sign_x86_64.outputs.signed_x86_64 == 'true' || steps.sign_aarch64.outputs.signed_aarch64 == 'true') }}
-        uses: actions/upload-artifact@v7.0.2
-        with:
-          name: shadow-release
-          path: ${{ runner.temp }}/shadow-release
-          overwrite: true
-          if-no-files-found: error
-          retention-days: 1
-
-      - name: Check shadow signing outcomes
-        if: ${{ !cancelled() }}
-        env:
-          X86_OUTCOME: ${{ steps.sign_x86_64.outcome }}
-          ARM_OUTCOME: ${{ steps.sign_aarch64.outcome }}
-        run: |
-          set -euo pipefail
-          [[ "$X86_OUTCOME" != "failure" && "$ARM_OUTCOME" != "failure" ]]
-
-  # Delivers signed shadow releases to the shadow repository bucket using
-  # GitHub OIDC alone (no stored credentials, no tailnet access).
-  courier:
-    needs: [release]
-    if: ${{ github.event_name == 'push' && !cancelled() && needs.release.outputs.uploaded == 'true' }}
-    continue-on-error: true
-    environment: deliver
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    permissions:
-      contents: read
-      actions: read
-      id-token: write
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Download signed shadow release
-        uses: actions/download-artifact@v8.0.2
-        with:
-          name: shadow-release
-          path: ${{ runner.temp }}/shadow-release
-
-      - name: Download x86_64 shadow database
-        if: ${{ needs.release.outputs.signed_x86_64 == 'true' }}
-        uses: actions/download-artifact@v8.0.2
-        with:
-          name: database-edge-x86_64
-          path: ${{ runner.temp }}/shadow-db/x86_64
-
-      - name: Download aarch64 shadow database
-        if: ${{ needs.release.outputs.signed_aarch64 == 'true' }}
-        uses: actions/download-artifact@v8.0.2
-        with:
-          name: database-edge-aarch64
-          path: ${{ runner.temp }}/shadow-db/aarch64
-
-      - name: Deliver x86_64 shadow release
-        if: ${{ needs.release.outputs.signed_x86_64 == 'true' }}
-        continue-on-error: true
-        id: deliver_x86_64
-        env:
-          GH_TOKEN: ${{ github.token }}
-          INTAKE_URL: https://pkgs-intake.prod.omarchy.org
-          PUBLISH_URL: https://pkgs-publish.prod.omarchy.org
-          LIVE_REPO_URL: https://pkgs.omarchy.org
-        run: |
-          set -euo pipefail
-          bin/shadow-release deliver \
-            --intake-url "$INTAKE_URL" \
-            --publish-url "$PUBLISH_URL" \
-            --live-url "$LIVE_REPO_URL" \
-            --repo "$GITHUB_REPOSITORY" \
-            --release-dir "$RUNNER_TEMP/shadow-release/x86_64" \
-            --db-dir "$RUNNER_TEMP/shadow-db/x86_64"
-
-      - name: Deliver aarch64 shadow release
-        if: ${{ needs.release.outputs.signed_aarch64 == 'true' }}
-        continue-on-error: true
-        id: deliver_aarch64
-        env:
-          GH_TOKEN: ${{ github.token }}
-          INTAKE_URL: https://pkgs-intake.prod.omarchy.org
-          PUBLISH_URL: https://pkgs-publish.prod.omarchy.org
-          LIVE_REPO_URL: https://pkgs.omarchy.org
-        run: |
-          set -euo pipefail
-          bin/shadow-release deliver \
-            --intake-url "$INTAKE_URL" \
-            --publish-url "$PUBLISH_URL" \
-            --live-url "$LIVE_REPO_URL" \
-            --repo "$GITHUB_REPOSITORY" \
-            --release-dir "$RUNNER_TEMP/shadow-release/aarch64" \
-            --db-dir "$RUNNER_TEMP/shadow-db/aarch64"
-
-      - name: Check shadow delivery outcomes
-        if: ${{ !cancelled() }}
-        env:
-          X86_OUTCOME: ${{ steps.deliver_x86_64.outcome }}
-          ARM_OUTCOME: ${{ steps.deliver_aarch64.outcome }}
-        run: |
-          set -euo pipefail
-          [[ "$X86_OUTCOME" != "failure" && "$ARM_OUTCOME" != "failure" ]]
