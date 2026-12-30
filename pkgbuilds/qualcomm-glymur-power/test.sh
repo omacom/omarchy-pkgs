@@ -30,10 +30,13 @@ awk '
   in_usb && /DRIVER=="dwc3-qcom", KERNEL!="a400000\.usb",.*ATTR\{power\/control\}="auto", ATTR\{power\/autosuspend_delay_ms\}="200"/ { dwc3 = 1 }
   in_usb && /DRIVER=="xhci-hcd", DRIVERS=="dwc3-qcom", KERNELS!="a400000\.usb",.*ATTR\{power\/control\}="auto"/ { xhci = 1 }
   in_usb && /DRIVER=="qcom-qmp-combo-phy",.*ATTR\{power\/control\}="auto"/ { phy = 1 }
-  in_usb && /DRIVER=="qcom-qmp-usb-phy"/ { bad_usb_phy = 1 }
+  in_usb && /DRIVER=="dwc3-qcom", KERNEL=="a400000\.usb",.*ATTR\{power\/control\}="on"/ { usb_a_dwc3 = 1 }
+  in_usb && /DRIVER=="xhci-hcd", DRIVERS=="dwc3-qcom", KERNELS=="a400000\.usb",.*ATTR\{power\/control\}="on"/ { usb_a_xhci = 1 }
+  in_usb && /DRIVER=="qcom-qmp-usb-phy",.*ATTR\{power\/control\}="on"/ { usb_a_phy = 1 }
+  in_usb && /DRIVER=="qcom-qmp-usb-phy",.*ATTR\{power\/control\}="auto"/ { bad_usb_phy = 1 }
   in_usb && /SUBSYSTEM=="usb", ENV\{DEVTYPE\}=="usb_device", KERNEL=="usb\[0-9\]\*", KERNELS=="a400000\.usb",.*ATTR\{power\/control\}="on"/ { roothub = 1 }
   after_usb && /ATTR\{vendor\}=="0x17cb", ATTR\{class\}=="0x028000",.*ATTR\{power\/wakeup\}="disabled", ATTR\{\.\.\/power\/wakeup\}="disabled"/ { wifi = 1 }
-  END { exit !(dwc3 && xhci && phy && roothub && wifi && !bad_usb_phy) }
+  END { exit !(dwc3 && xhci && phy && usb_a_dwc3 && usb_a_xhci && usb_a_phy && roothub && wifi && !bad_usb_phy) }
 ' "$scratch/power.rules" ||
   fail "USB-C/PHY runtime PM and USB-A keep-awake rules sit inside live-ISO skip and PCIe Wi-Fi wakeup rule sits after it"
 
