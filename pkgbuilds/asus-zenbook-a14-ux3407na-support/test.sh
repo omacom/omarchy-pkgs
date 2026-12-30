@@ -18,6 +18,12 @@ grep -q 'api.libcamera.path = "/base/soc@0/cci@ac15000/i2c-bus@0/camera@24"' "$c
 grep -q 'api.libcamera.path = "/base/soc@0/cci@ac16000/i2c-bus@1/camera@36"' "$cameras" ||
   fail "pickers hide the raw OV02C10 camera owned by the relay"
 
+soft_volume="$package_dir/60-zenbook-a14-ux3407na-soft-volume.conf"
+grep -q 'api.alsa.card.longname = "ASUSTeKCOMPUTERINC.-ZenbookA14UX3407NA-1.0-UX3407NA"' "$soft_volume" ||
+  fail "soft-volume rule matches the Zenbook A14 UX3407NA sound card"
+grep -q 'api.alsa.soft-mixer = true' "$soft_volume" ||
+  fail "soft-volume rule enables api.alsa.soft-mixer"
+
 rules="$package_dir/70-zenbook-a14-ux3407na-camera.rules"
 if command -v udevadm >/dev/null 2>&1; then
   udevadm verify --no-style "$rules" >/dev/null ||
@@ -41,6 +47,8 @@ grep -qx 'qualcomm-glymur-power' "$scratch/depends" ||
   fail "package() declares dependency on qualcomm-glymur-power"
 cmp -s "$pkgdir/usr/share/wireplumber/wireplumber.conf.d/50-zenbook-a14-ux3407na-cameras.conf" "$cameras" ||
   fail "package() installs 50-zenbook-a14-ux3407na-cameras.conf"
+cmp -s "$pkgdir/usr/share/wireplumber/wireplumber.conf.d/60-zenbook-a14-ux3407na-soft-volume.conf" "$soft_volume" ||
+  fail "package() installs 60-zenbook-a14-ux3407na-soft-volume.conf"
 cmp -s "$pkgdir/usr/lib/udev/rules.d/70-zenbook-a14-ux3407na-camera.rules" "$rules" ||
   fail "package() installs 70-zenbook-a14-ux3407na-camera.rules"
 
