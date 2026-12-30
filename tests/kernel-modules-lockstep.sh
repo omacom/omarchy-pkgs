@@ -12,7 +12,6 @@ PKGBUILDS=${1:-"$REPO_ROOT/pkgbuilds"}
 PAIRS=(
   linux-omarchy:linux-omarchy-modules:x86_64
   linux-omarchy-eevdf:linux-omarchy-eevdf-modules:x86_64
-  linux-omarchy-muqss:linux-omarchy-muqss-modules:x86_64
   linux-omarchy-aarch64:linux-omarchy-aarch64-modules:aarch64
 )
 

@@ -10,7 +10,7 @@ set -euo pipefail
 REPO_ROOT=$(realpath "${BASH_SOURCE[0]%/*}/..")
 PKGBUILDS=${1:-"$REPO_ROOT/pkgbuilds"}
 DKMS="$PKGBUILDS/nvidia-open-dkms"
-KERNELS=(linux-omarchy-modules linux-omarchy-eevdf-modules linux-omarchy-muqss-modules linux-omarchy-aarch64-modules)
+KERNELS=(linux-omarchy-modules linux-omarchy-eevdf-modules linux-omarchy-aarch64-modules)
 DRIVER=(nvidia-utils nvidia-open-dkms lib32-nvidia-utils)
 
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
