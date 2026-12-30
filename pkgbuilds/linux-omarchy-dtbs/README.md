@@ -344,6 +344,8 @@ Historical evidence from the earlier integrated Mica branch: native-built kernel
 
 `0175` enables the two WSA8835 tweeters (`TweeterLeft` on `&swr0` addr 1, `TweeterRight` on `&swr3` addr 1) on the Samsung Galaxy Book4 Edge 14 (`x1e80100-samsung-galaxy-book4-edge-14.dts`), wired to SPK2/RX1 (PCM channels 3/4, `RL/RR`) and paired with the shipped `samsung-galaxy-book4-edge-14` PipeWire crossover (120 Hz LR4 woofer HPF, 2 kHz LR4 tweeter HPF) and existing UCM tweeter mixer controls.
 
+`0176` adds the Mahua (12-core Snapdragon X2 Elite X2E84100) variant of the HP OmniBook Ultra Laptop 14-kg0xxx (board `8F03`, SKU `D9KL5UA#ABA`): splits the shared board wiring out of `glymur-hp-omnibook-ultra-kg0xxx.dts` into `hp-omnibook-ultra-kg0xxx.dtsi`, builds `mahua-hp-omnibook-ultra-kg0xxx.dts` on `mahua.dtsi` with `pcie3b_phy` in place of `pcie3_phy`, and pairs it with SKU-specific HWIDs in `mahua-hp-omnibook-ultra-kg0xxx.json` (dropping the non-SKU Type 1/2 BIOS-version CHIDs from `glymur-hp-omnibook-ultra-kg0xxx.json` so SKU-specific CHIDs always win across BIOS updates). Keeps `hp,omnibook-ultra-kg0xxx` as the second root compatible so QSEECOM, audio, and sleep support match both silicon variants.
+
 ### Monitor sound
 
 Many Snapdragon X trees link only the speakers, headset and microphones to the sound card, so a monitor shows a picture but plays no sound. The build adds the missing links (`_monitor_sound_links` in the PKGBUILD): when a card links no monitor port, it links every DisplayPort controller the tree enables, and prints the board and its ports. A board with links of its own is left alone, and a new board needs nothing.
