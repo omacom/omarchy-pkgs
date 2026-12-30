@@ -1,0 +1,64 @@
+# This package kept evdi-dkms from building for its kernel, so that kernel is
+# left without evdi once it goes. Reinstall evdi-dkms's copy for that kernel
+# only, once pacman is done: if the kernel is removed in the same transaction,
+# a copy built now would be left behind in its module tree.
+_evdi_kernel=linux-omarchy
+
+# Prints the release of each installed kernel this package covered.
+_evdi_kernels() {
+  local root=$1 dir
+  for dir in "$root"/usr/lib/modules/*/; do
+    [[ -f $dir/pkgbase && $(<"$dir/pkgbase") == "$_evdi_kernel" ]] || continue
+    [[ -d $dir/build/include && -d $dir/kernel ]] || continue
+    basename "$dir"
+  done
+}
+
+# Prints each evdi-dkms version whose source is installed.
+_evdi_versions() {
+  local src ver
+  for src in "$1"/usr/src/evdi-*/dkms.conf; do
+    [[ -f $src ]] || continue
+    ver=${src%/dkms.conf}
+    echo "${ver##*/evdi-}"
+  done
+}
+
+# Waits for pacman to release its lock, then installs evdi-dkms on the
+# covered kernels that are still installed. Logs to the journal: it runs after
+# pacman has returned.
+_evdi_restore() {
+  local root=$1 lock="$1/var/lib/pacman/db.lck" tries=3600
+  while [[ -e $lock ]] && ((tries-- > 0)); do
+    sleep 1
+  done
+
+  local kver ver out status
+  for kver in $(_evdi_kernels "$root"); do
+    for ver in $(_evdi_versions "$root"); do
+      out=$(dkms install "evdi/$ver" -k "$kver" 2>&1) && continue
+      status=$?
+      # 77: this package is back and excludes the kernel again.
+      ((status == 77)) && continue
+      logger -t "$_evdi_kernel-evdi" -p user.warning \
+        "evdi-dkms $ver did not install for $kver (exit $status); DisplayLink has no evdi on this kernel until 'sudo dkms install evdi/$ver -k $kver' succeeds: $(printf '%s' "$out" | tail -n 5)"
+    done
+  done
+}
+
+post_remove() {
+  command -v dkms >/dev/null || return 0
+
+  # tests/evdi-lockstep.sh runs this against a scratch tree.
+  local root=${EVDI_INSTALL_ROOT-} kver ver queued=
+  for kver in $(_evdi_kernels "$root"); do
+    for ver in $(_evdi_versions "$root"); do
+      echo "==> evdi-dkms $ver will be reinstalled for $kver once pacman finishes. If DisplayLink stays dark, run: sudo dkms install evdi/$ver -k $kver"
+      queued=1
+    done
+  done
+  [[ -n $queued ]] || return 0
+
+  setsid -f bash -c "$(declare -f _evdi_kernels _evdi_versions _evdi_restore); _evdi_kernel=$_evdi_kernel; _evdi_restore \"\$1\"" _ "$root" \
+    </dev/null >/dev/null 2>&1
+}
