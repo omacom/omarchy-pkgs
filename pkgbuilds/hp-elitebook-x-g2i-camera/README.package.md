@@ -192,8 +192,8 @@ only one of them is genuinely out of tree:
 | Piece | Where it comes from | Why there |
 |---|---|---|
 | `intel_ipu7`, `intel_ipu7_isys`, `ipu_acpi*` | the provider of `IPU7-DRIVERS-MODULE` | Signed modules built with each Omarchy kernel (`linux-omarchy-ipu7`), or `intel-ipu7-drivers-dkms` on other kernels. Shared with `intel-ipu7-camera`. |
-| `ov05c10` sensor driver | this package, as DKMS | Intel's driver from `intel/ipu6-drivers`, taken unmodified at a pinned commit. It exists in neither mainline nor `intel-ipu7-camera`, so it overrides nothing. |
-| `OVTI05C1` link frequencies, 480 MHz to 480 + 900 MHz | `linux-omarchy`, patch `0555` | `ipu-bridge` is an in-tree file. A DKMS module rebuilding it would fork it and freeze every other sensor's entry in the table. The patch is Intel's own, carried verbatim. Without it, probing fails with `no link frequency 900000000 supported`. |
+| `ov05c10` sensor driver | this package, as DKMS | Intel's driver from `intel/ipu6-drivers` at a pinned commit, with the two patches in this package. `intel-ipu7-camera` does not have it. From 7.3.11, `linux-omarchy` also builds an in-tree `ov05c10` (patches `0580`, `0581`) that has the 480 MHz mode only. The DKMS module installs to `/updates`, so it is loaded in place of the in-tree one: it has the 900 MHz mode and the pixel-rate fix that this camera stack is tuned for. The in-tree driver is not tested on this board. |
+| `OVTI05C1` link frequencies, 480 MHz to 480 + 900 MHz | `linux-omarchy`, patch `0582` | `ipu-bridge` is an in-tree file. A DKMS module rebuilding it would fork it and freeze every other sensor's entry in the table. The patch is Intel's own, carried verbatim. Without it, probing fails with `no link frequency 900000000 supported`. |
 
 The daemon discovers the media device, sensor subdev, CSI-2 receiver and
 capture node from the live graph rather than assuming `/dev/media0`,

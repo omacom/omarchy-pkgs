@@ -16,9 +16,9 @@ Omarchy default kernel:
 
 | Patch | What it does |
 |---|---|
-| `0532-asoc-ptl-match-hp-elitebook-x-g2i` | Adds the match-table entry for the board's RT712 (link 3) + quad TAS2783A (link 2). Without it SOF falls back to a barebones machine driver and never instantiates the amps. The array lists the amps L,R,L,R by physical side, which is load-bearing for stereo. |
-| `0533-soundwire-stream-second-dai-ports` | Stops a second DAI joining a stream from overwriting the first DAI's port config. Not board-specific. |
-| `0536-sof-sdw-four-amp-two-pdis` | Gives the amp dai_link two CPU pins, which selects the `sdca-2amp` topology. |
+| `0621-asoc-ptl-match-hp-elitebook-x-g2i` | Adds the match-table entry for the board's RT712 (link 3) + quad TAS2783A (link 2). Without it SOF falls back to a barebones machine driver and never instantiates the amps. The array lists the amps L,R,L,R by physical side, which is load-bearing for stereo. |
+| `0622-soundwire-stream-second-dai-ports` | Stops a second DAI joining a stream from overwriting the first DAI's port config. Not board-specific. |
+| `0625-sof-sdw-four-amp-two-pdis` | Gives the amp dai_link two CPU pins, which selects the `sdca-2amp` topology. |
 
 On a BIOS that describes the amps (01.02.02), each amp keeps the whole
 two-channel port and takes its own side, as its firmware image selects. The
@@ -26,7 +26,7 @@ Omarchy kernel series has that guard in `0516-asoc-fixes-7`. On a BIOS that
 does not describe the amps (01.01.18), the driver gives each amp one channel
 itself; that is upstream since 7.3 (`173cb3147ba2`). The card
 reports `spk:tas2783` (the TAS2783A component name) from 7.2 on. The remaining
-tas2783 patches in `linux-omarchy` (`0534`, `0535`, `0537`-`0539`, `0541`)
+tas2783 patches in `linux-omarchy` (`0623`, `0624`, `0626`-`0629`)
 cover resume, the factory calibration and the volume controls, and are
 described in their own headers.
 
