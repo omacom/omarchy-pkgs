@@ -275,14 +275,9 @@ for wf_path in sorted(workflows_dir.glob("*.yml")):
                 if group != promote_group:
                     sys.exit(f"FAIL: promote.yml must hold {promote_group!r} for the whole run, got {group!r}")
                 group = "publish"
-            elif wf_path.name == "hotfix-glibc-cua-rc.yml":
-                hotfix_group = "${{ github.event.inputs.dry_run == 'true' && format('hotfix-glibc-rc-dry-run-{0}', github.run_id) || 'publish' }}"
-                if group != hotfix_group:
-                    sys.exit(f"FAIL: hotfix-glibc-cua-rc.yml must hold {hotfix_group!r}, got {group!r}")
-                group = "publish"
             writers.append((wf_path.name, job_id, group))
 
-expected = {("publish.yml", "publish"), ("promote.yml", "promote"), ("release-rc.yml", "publish"), ("hotfix-glibc-cua-rc.yml", "publish")}
+expected = {("publish.yml", "publish"), ("promote.yml", "promote"), ("release-rc.yml", "publish")}
 found = {(wf, job) for wf, job, _ in writers}
 if found != expected:
     sys.exit(f"FAIL: expected publish-log writers {sorted(expected)}, found {sorted(found)}")
