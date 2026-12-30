@@ -114,9 +114,9 @@ awk '
   /\\$/ { sub(/\\$/, ""); buf = buf $0; next }
   { print buf $0; buf = "" }
 ' "$usb_a_rules" >"$scratch/usb-a.rules"
-grep -q 'SUBSYSTEM=="platform", KERNEL=="a400000.usb|fa3000.phy|fa5000.phy",.*ATTR{power/control}="on"' "$scratch/usb-a.rules" ||
+grep -qE '^ACTION=="add\|bind\|change", SUBSYSTEM=="platform", KERNEL=="a400000\.usb\|fa3000\.phy\|fa5000\.phy",.*ATTR\{power/control\}="on"' "$scratch/usb-a.rules" ||
   fail "the USB-A rules keep a400000.usb and its QMP PHYs out of runtime suspend"
-grep -q 'SUBSYSTEM=="platform", DRIVER=="xhci-hcd", KERNELS=="a400000.usb",.*ATTR{power/control}="on"' "$scratch/usb-a.rules" ||
+grep -qE '^ACTION=="add\|bind\|change", SUBSYSTEM=="platform", DRIVER=="xhci-hcd", KERNELS=="a400000\.usb",.*ATTR\{power/control\}="on"' "$scratch/usb-a.rules" ||
   fail "the USB-A rules keep the child xhci-hcd host out of runtime suspend"
 
 # Board-specific SoundWire sleep hook
