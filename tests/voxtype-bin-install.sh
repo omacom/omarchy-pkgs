@@ -1,12 +1,11 @@
 #!/bin/bash
-# voxtype-bin.install: a host gets a Whisper CPU build it can run, on a fresh
-# install and on an upgrade from a release that had no baseline build.
+# voxtype-bin.install: verify unified 2.0 binary linking, 1.x legacy artifact
+# cleanup (preserving 2.0 companions), and clean symlink removal on uninstall.
 set -euo pipefail
 
 REPO_ROOT=$(realpath "${BASH_SOURCE[0]%/*}/..")
 INSTALL_SCRIPT="$REPO_ROOT/pkgbuilds/voxtype-bin/voxtype-bin.install"
 TEST_ROOT=$(realpath "$(mktemp -d)")
-SAVED="$TEST_ROOT/backend-upgrade"
 trap 'rm -rf "$TEST_ROOT"' EXIT
 
 fail() {
@@ -20,74 +19,69 @@ pass() {
 # shellcheck source=/dev/null
 source "$INSTALL_SCRIPT"
 
-# The hook keeps upgrade state in /run and restores backends from
-# /usr/lib/voxtype; move both into the test directory.
-_backend_state="$SAVED"
 _backend_root="$TEST_ROOT/lib"
+_bin_link="$TEST_ROOT/bin/voxtype"
+_backend_state="$TEST_ROOT/backend-upgrade"
+_check_cpu_floor() { :; }
 
-cpu_flags=""
-_cpu_has() { [[ " $cpu_flags " == *" $1 "* ]]; }
-_install_active_binary() { printf '%s\n' "$1" >"$TEST_ROOT/active"; }
-uname() { echo x86_64; }
+mkdir -p "$TEST_ROOT/lib" "$TEST_ROOT/bin"
+touch "$TEST_ROOT/lib/voxtype" \
+  "$TEST_ROOT/lib/voxtype-osd" \
+  "$TEST_ROOT/lib/voxtype-osd-gtk4" \
+  "$TEST_ROOT/lib/voxtype-osd-quickshell" \
+  "$TEST_ROOT/lib/voxtype-meetings-gtk4" \
+  "$TEST_ROOT/lib/meeting-speaker-host"
 
-# What an earlier release left behind: its saved backends are real files.
-mkdir -p "$TEST_ROOT/lib"
-touch "$TEST_ROOT/lib/voxtype-avx2" "$TEST_ROOT/lib/voxtype-avx512" "$TEST_ROOT/lib/voxtype-vulkan"
+# 1. Fresh install links /usr/bin/voxtype -> /usr/lib/voxtype/voxtype.
+post_install >/dev/null
+[[ -L $_bin_link && $(readlink "$_bin_link") == "$_backend_root/voxtype" ]] ||
+  fail "post_install did not link $_bin_link -> $_backend_root/voxtype"
+pass "post_install links unified binary"
 
-fresh() {
-  local flags=$1 backend=$2 description=$3 out
-  cpu_flags=$flags
-  out=$(_set_default_backend)
-  [[ $out == "$backend" && $(<"$TEST_ROOT/active") == "/usr/lib/voxtype/voxtype-$backend" ]] ||
-    fail "$description: got $out -> $(<"$TEST_ROOT/active")"
-  pass "$description"
-}
+# 2. Upgrade from 1.x symlink + ONNX/worker artifacts cleans legacy files and
+#    replaces the symlink while keeping all 2.0 companion binaries intact.
+mkdir -p "$TEST_ROOT/lib/migraphx" "$TEST_ROOT/lib/cuda-13" "$TEST_ROOT/lib/package-variants"
+touch "$TEST_ROOT/lib/voxtype-avx2" \
+  "$TEST_ROOT/lib/voxtype-vulkan" \
+  "$TEST_ROOT/lib/voxtype-onnx-migraphx" \
+  "$TEST_ROOT/lib/voxtype-gguf-worker" \
+  "$TEST_ROOT/lib/voxtype-wrapper.sh" \
+  "$TEST_ROOT/lib/migraphx/libort.so" \
+  "$TEST_ROOT/lib/cuda-13/libort.so" \
+  "$_backend_state"
+ln -sf "$TEST_ROOT/lib/voxtype-onnx-migraphx" "$_bin_link"
 
-upgrade() {
-  local flags=$1 saved=$2 backend=$3 active=$4 description=$5 out
-  cpu_flags=$flags
-  printf '%s\n' "$saved" >"$SAVED"
-  out=$(_preserve_or_set_backend)
-  [[ $out == "$backend" && $(<"$TEST_ROOT/active") == "$active" ]] ||
-    fail "$description: got $out -> $(<"$TEST_ROOT/active")"
-  pass "$description"
-}
-
-fresh "sse4_2" baseline "a fresh install without AVX2 gets the baseline build"
-fresh "sse4_2 avx2" avx2 "a fresh install with AVX2 gets the AVX2 build"
-fresh "sse4_2 avx2 avx512f" avx512 "a fresh install with AVX-512 gets the AVX-512 build"
-
-upgrade "sse4_2" "$TEST_ROOT/lib/voxtype-avx2" baseline /usr/lib/voxtype/voxtype-baseline \
-  "an upgrade without AVX2 moves off the AVX2 build an older release picked"
-upgrade "sse4_2 avx2" "$TEST_ROOT/lib/voxtype-avx512" avx2 /usr/lib/voxtype/voxtype-avx2 \
-  "an upgrade without AVX-512 moves off the AVX-512 build"
-upgrade "sse4_2 avx2" "$TEST_ROOT/lib/voxtype-avx2" avx2 "$TEST_ROOT/lib/voxtype-avx2" \
-  "an upgrade keeps a CPU build the host can run"
-upgrade "sse4_2" "$TEST_ROOT/lib/voxtype-vulkan" vulkan "$TEST_ROOT/lib/voxtype-vulkan" \
-  "an upgrade keeps a GPU build the user chose"
-
-# What another local user could have written into the state file: only a
-# binary under the backend directory may become /usr/bin/voxtype.
-touch "$TEST_ROOT/payload"
-ln -s "$TEST_ROOT/payload" "$TEST_ROOT/lib/voxtype-escape"
-upgrade "sse4_2 avx2" "$TEST_ROOT/payload" avx2 /usr/lib/voxtype/voxtype-avx2 \
-  "a saved path outside the backend directory is ignored"
-upgrade "sse4_2 avx2" "$TEST_ROOT/lib/../payload" avx2 /usr/lib/voxtype/voxtype-avx2 \
-  "a saved path that climbs out of the backend directory is ignored"
-upgrade "sse4_2 avx2" "$TEST_ROOT/lib/voxtype-escape" avx2 /usr/lib/voxtype/voxtype-avx2 \
-  "a saved symlink that leaves the backend directory is ignored"
-upgrade "sse4_2 avx2" "$TEST_ROOT/lib/voxtype-missing" avx2 /usr/lib/voxtype/voxtype-avx2 \
-  "a saved backend that is gone falls back to the default"
-[[ ! -e $SAVED ]] || fail "the state file survives post_upgrade"
-pass "post_upgrade consumes the state file"
-
-# pre_upgrade must not hand a file an interrupted upgrade left to the next one.
-printf '%s\n' "$TEST_ROOT/lib/voxtype-vulkan" >"$SAVED"
-_resolve_active_binary() { :; }
 pre_upgrade
-[[ ! -e $SAVED ]] || fail "pre_upgrade kept a stale state file when it found no launcher"
-pass "pre_upgrade drops a stale state file when it finds no launcher"
-_resolve_active_binary() { echo "$TEST_ROOT/lib/voxtype-avx2"; }
-pre_upgrade
-[[ $(<"$SAVED") == "$TEST_ROOT/lib/voxtype-avx2" ]] || fail "pre_upgrade did not save the launcher's backend"
-pass "pre_upgrade saves the launcher's backend"
+[[ ! -e $_backend_state ]] || fail "pre_upgrade did not remove stale state marker"
+pass "pre_upgrade clears stale 1.x upgrade marker"
+
+post_upgrade >/dev/null
+[[ -L $_bin_link && $(readlink "$_bin_link") == "$_backend_root/voxtype" ]] ||
+  fail "post_upgrade did not relink 1.x symlink to unified binary"
+for obsolete in voxtype-avx2 voxtype-vulkan voxtype-onnx-migraphx voxtype-gguf-worker voxtype-wrapper.sh migraphx cuda-13 package-variants; do
+  [[ ! -e "$TEST_ROOT/lib/$obsolete" ]] || fail "post_upgrade left obsolete 1.x artifact: $obsolete"
+done
+for keep in voxtype voxtype-osd voxtype-osd-gtk4 voxtype-osd-quickshell voxtype-meetings-gtk4 meeting-speaker-host; do
+  [[ -e "$TEST_ROOT/lib/$keep" ]] || fail "post_upgrade deleted 2.0 binary: $keep"
+done
+pass "post_upgrade replaces 1.x symlink, cleans 1.x artifacts, and preserves 2.0 companions"
+
+# 3. Upgrade from a 1.x shell wrapper script replaces it with the unified link.
+rm -f "$_bin_link"
+printf '#!/bin/sh\nexec /usr/lib/voxtype/voxtype-onnx-avx2 "$@"\n' >"$_bin_link"
+chmod 755 "$_bin_link"
+post_upgrade >/dev/null
+[[ -L $_bin_link && $(readlink "$_bin_link") == "$_backend_root/voxtype" ]] ||
+  fail "post_upgrade did not replace 1.x wrapper script with unified link"
+pass "post_upgrade replaces 1.x wrapper script"
+
+# 4. post_remove removes the unified link but leaves an unrelated target alone.
+post_remove
+[[ ! -L $_bin_link && ! -e $_bin_link ]] || fail "post_remove left $_bin_link behind"
+pass "post_remove removes unified symlink"
+
+ln -sf /usr/local/bin/other-voxtype "$_bin_link"
+post_remove
+[[ -L $_bin_link && $(readlink "$_bin_link") == "/usr/local/bin/other-voxtype" ]] ||
+  fail "post_remove deleted an unrelated symlink"
+pass "post_remove preserves unrelated symlink"
