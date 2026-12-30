@@ -1,16 +1,41 @@
 --- a/media/capture/video/linux/BUILD.gn
 +++ b/media/capture/video/linux/BUILD.gn
-@@ -15,6 +15,7 @@
+@@ -15,6 +15,8 @@
    ]
    defines = [ "CAPTURE_IMPLEMENTATION" ]
    sources = [
++    "packed_nv12.cc",
 +    "packed_nv12.h",
      "scoped_v4l2_device_fd.cc",
      "scoped_v4l2_device_fd.h",
      "v4l2_capture_delegate.cc",
 --- /dev/null
++++ b/media/capture/video/linux/packed_nv12.cc
+@@ -0,0 +1,21 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "media/capture/video/linux/packed_nv12.h"
++
++#include "base/feature.h"
++#include "base/feature_list.h"
++
++namespace media {
++namespace {
++
++BASE_FEATURE(kOmarchyNV12CameraStride, base::FEATURE_DISABLED_BY_DEFAULT);
++
++}  // namespace
++
++bool UseNV12CameraStride() {
++  return base::FeatureList::IsEnabled(kOmarchyNV12CameraStride);
++}
++
++}  // namespace media
+--- /dev/null
 +++ b/media/capture/video/linux/packed_nv12.h
-@@ -0,0 +1,52 @@
+@@ -0,0 +1,54 @@
 +// Compact contiguous NV12 for capture clients whose raw callback has no stride.
 +#ifndef MEDIA_CAPTURE_VIDEO_LINUX_PACKED_NV12_H_
 +#define MEDIA_CAPTURE_VIDEO_LINUX_PACKED_NV12_H_
@@ -23,6 +48,8 @@
 +#include "third_party/libyuv/include/libyuv.h"
 +
 +namespace media {
++
++bool UseNV12CameraStride();
 +
 +// The UV plane starts after height padded Y rows and has the same pitch.
 +// Reuse scratch across frames. Packed or unspecified pitches cost no copy.
@@ -73,12 +100,13 @@
  #include "media/capture/video/linux/video_capture_device_linux.h"
 
  #if BUILDFLAG(IS_LINUX)
-@@ -1131,20 +1132,29 @@
+@@ -1131,20 +1132,30 @@
  #else
      bool buf_error_flag_set = false;
  #endif
 +    auto frame = buffer_tracker->as_span();
-+    if (!buf_error_flag_set && capture_format_.pixel_format == PIXEL_FORMAT_NV12) {
++    if (!buf_error_flag_set && capture_format_.pixel_format == PIXEL_FORMAT_NV12 &&
++        UseNV12CameraStride()) {
 +      const auto& pix = video_fmt_.fmt.pix;
 +      frame = PackedNV12(frame, capture_format_.frame_size.width(),
 +                         capture_format_.frame_size.height(), pix.bytesperline,
@@ -104,7 +132,7 @@
        client_->OnFrameDropped(
            VideoCaptureFrameDropReason::kV4L2InvalidNumberOfBytesInBuffer);
      } else {
-@@ -1156,14 +1166,14 @@
+@@ -1156,14 +1167,14 @@
  #if BUILDFLAG(IS_LINUX)
        if (use_gpu_buffer_) {
          v4l2_gpu_helper_->OnIncomingCapturedData(
@@ -123,7 +151,7 @@
              /*capture_begin_timestamp=*/std::nullopt,
              /*metadata=*/std::nullopt);
        }
-@@ -1175,8 +1185,7 @@
+@@ -1175,8 +1186,7 @@
        take_photo_callbacks_.pop();
 
        mojom::BlobPtr blob =
@@ -145,7 +173,11 @@
    ScopedV4L2DeviceFD device_fd_;
 --- a/media/capture/video/linux/v4l2_capture_delegate_unittest.cc
 +++ b/media/capture/video/linux/v4l2_capture_delegate_unittest.cc
-@@ -17,6 +17,7 @@
+@@ -14,9 +14,11 @@
+ #include "base/run_loop.h"
+ #include "base/task/single_thread_task_runner.h"
+ #include "base/test/gmock_callback_support.h"
++#include "base/test/scoped_feature_list.h"
  #include "base/test/task_environment.h"
  #include "build/build_config.h"
  #include "gpu/command_buffer/client/test_shared_image_interface.h"
@@ -153,10 +185,23 @@
  #include "media/capture/video/linux/v4l2_capture_device_impl.h"
  #include "media/capture/video/mock_video_capture_device_client.h"
  #include "media/capture/video/video_capture_device.h"
-@@ -40,6 +41,18 @@
+@@ -40,6 +42,31 @@
  namespace media {
 
  namespace {
++
++TEST(PackedNV12Test, HonorsTheCameraFeatureSwitch) {
++  {
++    base::test::ScopedFeatureList flags;
++    flags.InitFromCommandLine("", "OmarchyNV12CameraStride");
++    EXPECT_FALSE(UseNV12CameraStride());
++  }
++  {
++    base::test::ScopedFeatureList flags;
++    flags.InitFromCommandLine("OmarchyNV12CameraStride", "");
++    EXPECT_TRUE(UseNV12CameraStride());
++  }
++}
 +
 +TEST(PackedNV12Test, SkipsPaddingInBothPlanes) {
 +  const uint8_t input[] = {1, 2, 0, 0, 3, 4, 0, 0, 5, 6};
@@ -184,14 +229,22 @@
  #include "media/capture/video/linux/video_capture_device_factory_webrtc.h"
  #include "third_party/webrtc/modules/video_capture/video_capture_factory.h"
  #include "third_party/webrtc/modules/video_capture/video_capture_impl.h"
-@@ -151,7 +153,18 @@
+@@ -71,6 +73,7 @@
+     return;
+   }
+
++  best_capability.use_nv12_stride = UseNV12CameraStride();
+   int32_t error = capture_module_->StartCapture(best_capability);
+   if (error < 0) {
+     client_->OnError(VideoCaptureError::kWebRtcStartCaptureFailed, FROM_HERE,
+@@ -151,7 +154,18 @@
    // colorspace is the default colorspace of the used camera but unknown here.
    // SAFETY: `video_frame` points to a raw buffer of `video_frame_length` bytes
    // provided by the WebRTC video capture module.
 -  auto frame_span = UNSAFE_BUFFERS(base::span(video_frame, video_frame_length));
 +  base::span<const uint8_t> frame_span =
 +      UNSAFE_BUFFERS(base::span(video_frame, video_frame_length));
-+  if (format.pixel_format == PIXEL_FORMAT_NV12) {
++  if (frame_info.use_nv12_stride && format.pixel_format == PIXEL_FORMAT_NV12) {
 +    frame_span = PackedNV12(frame_span, frame_info.width, frame_info.height,
 +                            frame_info.raw_stride, packed_nv12_);
 +    if (frame_span.size() < VideoFrame::AllocationSize(format.pixel_format,
@@ -224,7 +277,25 @@
    std::unique_ptr<VideoCaptureDevice::Client> client_;
 --- a/third_party/webrtc/modules/video_capture/linux/video_capture_pipewire.cc
 +++ b/third_party/webrtc/modules/video_capture/linux/video_capture_pipewire.cc
-@@ -467,15 +467,26 @@
+@@ -187,7 +187,8 @@
+   RTC_DCHECK_RUN_ON(&api_checker_);
+
+   if (initialized_) {
+-    if (capability == _requestedCapability) {
++    if (capability == _requestedCapability &&
++        capability.use_nv12_stride == _requestedCapability.use_nv12_stride) {
+       return 0;
+     } else {
+       StopCapture();
+@@ -236,6 +237,7 @@
+   uint32_t height = capability.height;
+   uint32_t frame_rate = capability.maxFPS;
+   VideoType video_type = capability.videoType;
++  configured_capability_.use_nv12_stride = capability.use_nv12_stride;
+
+   params.push_back(
+       BuildFormat(&builder, video_type, width, height, frame_rate));
+@@ -467,15 +469,29 @@
        continue;
      }
 
@@ -233,8 +304,10 @@
 -        spaBuffer->datas[0].maxsize) {
 +    const spa_data& plane = spaBuffer->datas[0];
 +    auto frame_info = configured_capability_;
-+    const bool single_nv12 =
-+        frame_info.videoType == VideoType::kNV12 && spaBuffer->n_datas == 1;
++    const bool single_nv12 = frame_info.use_nv12_stride &&
++                             frame_info.videoType == VideoType::kNV12 &&
++                             spaBuffer->n_datas == 1;
++    frame_info.use_nv12_stride = single_nv12;
 +    uint32_t offset = plane.chunk->offset;
 +    uint32_t size = plane.chunk->size;
 +    if (single_nv12 && plane.maxsize != 0) {
@@ -243,7 +316,8 @@
 +      size = std::min(size, plane.maxsize);
 +      frame_info.raw_stride = plane.chunk->stride;
 +    }
-+    if (offset >= plane.maxsize || size > plane.maxsize - offset) {
++    if (static_cast<uint64_t>(offset) + size > plane.maxsize ||
++        (single_nv12 && plane.maxsize == 0)) {
        RTC_LOG(LS_ERROR) << "Dropping frame with invalid size";
        pw_stream_queue_buffer(stream_, buffer);
        continue;
@@ -255,7 +329,7 @@
 
      struct spa_meta_videotransform* videotransform;
      videotransform =
-@@ -502,11 +513,10 @@
+@@ -502,11 +518,10 @@
          return;
        }
 
@@ -273,10 +347,13 @@
      pw_stream_queue_buffer(stream_, buffer);
 --- a/third_party/webrtc/modules/video_capture/video_capture_defines.h
 +++ b/third_party/webrtc/modules/video_capture/video_capture_defines.h
-@@ -30,6 +30,10 @@
+@@ -30,6 +30,13 @@
    VideoType videoType;
    bool interlaced;
 
++  // The raw consumer explicitly accepts a single-block NV12 layout.
++  // This option does not participate in device format selection.
++  bool use_nv12_stride = false;
 +  // Raw frame metadata, independent of the negotiated device capabilities.
 +  // Zero means the producer did not specify a pitch.
 +  int32_t raw_stride = 0;
