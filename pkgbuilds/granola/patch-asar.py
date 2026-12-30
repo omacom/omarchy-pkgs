@@ -43,6 +43,26 @@ START_HIDDEN_NEW = (
     'process.env.GRANOLA_START_WINDOW_HIDDEN === "1")'
 )
 
+SECOND_INSTANCE_ANCHOR = (
+    'q.on("second-instance", async (e, t) => {\n'
+    '\tif (fLt(t)) return;\n'
+    '\tlet n = WPt(t), r = n && lLt(n) ? n : null;\n'
+    '\tG("info", "second-instance", { has_deep_link: !!r }), await P$();\n'
+    '\tlet i = Kr();\n'
+    '\ti?.isMinimized() && i.restore(), r && NQ(r);\n'
+    '});'
+)
+
+STARTUP_DEEPLINK_OLD = "fLt(process.argv),"
+STARTUP_DEEPLINK_NEW = (
+    "(fLt(process.argv) || (() => { "
+    "let e = WPt(process.argv); "
+    "e && lLt(e) && ("
+    "yr && !yr.isDestroyed() && (yr.isVisible() ? P$() : yr.once(\"ready-to-show\", () => P$())), "
+    "NQ(e)); "
+    "})()),"
+)
+
 _ID = r"[A-Za-z_$][\w$]*"
 OAUTH_GUARD_RE = re.compile(
     rf"(case[`'\"]login-complete[`'\"]:\{{[^;\n]{{1,200}};)"
@@ -156,6 +176,7 @@ def patch_asar(asar_path: Path) -> None:
         "loopback": 0,
         "main_icon": 0,
         "start_hidden": 0,
+        "startup_deeplink": 0,
         "oauth_guard": 0,
         "nub_drag_prelude": 0,
     }
@@ -201,6 +222,16 @@ def patch_asar(asar_path: Path) -> None:
                 text, START_HIDDEN_OLD, START_HIDDEN_NEW, 1, "packaged start-hidden flag"
             )
             counts["start_hidden"] += 1
+
+            if text.count(SECOND_INSTANCE_ANCHOR) != 1:
+                raise RuntimeError(
+                    "second-instance deep-link anchor not found once; "
+                    "Granola's bundler output may have changed"
+                )
+            text = replace_exact(
+                text, STARTUP_DEEPLINK_OLD, STARTUP_DEEPLINK_NEW, 1, "startup deep-link handler"
+            )
+            counts["startup_deeplink"] += 1
 
             text = NUB_DRAG_PRELUDE + text
             counts["nub_drag_prelude"] += 1
@@ -269,6 +300,7 @@ def patch_asar(asar_path: Path) -> None:
         f"loopback={counts['loopback']}, "
         f"main_icon={counts['main_icon']}, "
         f"start_hidden={counts['start_hidden']}, "
+        f"startup_deeplink={counts['startup_deeplink']}, "
         f"oauth_guard={counts['oauth_guard']}, "
         f"nub_drag_prelude={counts['nub_drag_prelude']}"
     )

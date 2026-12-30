@@ -69,9 +69,10 @@ if [[ -z "${GRANOLA_FEATURES:-}" ]]; then
   export GRANOLA_FEATURES='{"UPDATE_CHECKS":false}'
 fi
 
-# Chromium's PipeWire loopback capture can drop the default sink's .monitor
-# source volume when recording system audio. Run a single flock-guarded watcher
-# tied to Granola's PID to keep the monitor source at unity gain (65536).
+# Chromium's PipeWire loopback capture can drop a sink's .monitor source volume
+# when Granola records system audio. Run a single flock-guarded watcher tied to
+# Granola's PID, restoring a .monitor source to unity gain (65536) only when
+# the source-output event belongs to Granola's own process tree.
 if [[ "${GRANOLA_DISABLE_PIPEWIRE_GUARD:-0}" != "1" ]] &&
   command -v pactl >/dev/null 2>&1 &&
   command -v flock >/dev/null 2>&1; then
@@ -81,6 +82,54 @@ if [[ "${GRANOLA_DISABLE_PIPEWIRE_GUARD:-0}" != "1" ]] &&
     set +e
     exec 9>"$lock_file" 2>/dev/null || exit 0
     flock -n 9 || exit 0
+
+    is_granola_pid() {
+      local pid="$1" depth=0 stat ppid
+      [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+      while (( depth < 16 )); do
+        [[ "$pid" == "$parent_pid" ]] && return 0
+        (( pid <= 1 )) && return 1
+        { IFS= read -r stat <"/proc/$pid/stat"; } 2>/dev/null || return 1
+        stat="${stat##*) }"
+        read -r _ ppid _ <<<"$stat"
+        [[ "$ppid" =~ ^[0-9]+$ ]] || return 1
+        pid="$ppid"
+        depth=$((depth + 1))
+      done
+      return 1
+    }
+
+    find_granola_monitor_source() {
+      local target_id="$1"
+      local in_block=0 so_source="" so_pid="" line src_id src_name
+      while IFS= read -r line; do
+        if [[ "$line" == "Source Output #"* ]]; then
+          if (( in_block )); then
+            break
+          fi
+          if [[ "$line" == "Source Output #${target_id}" ]]; then
+            in_block=1
+          fi
+        elif (( in_block )); then
+          if [[ "$line" =~ ^[[:space:]]*Source:[[:space:]]*([0-9]+)[[:space:]]*$ ]]; then
+            so_source="${BASH_REMATCH[1]}"
+          elif [[ "$line" =~ ^[[:space:]]*application\.process\.id[[:space:]]*=[[:space:]]*\"([0-9]+)\"[[:space:]]*$ ]]; then
+            so_pid="${BASH_REMATCH[1]}"
+          fi
+        fi
+      done < <(LC_ALL=C pactl list source-outputs 9>&- 2>/dev/null)
+
+      [[ -n "$so_source" && -n "$so_pid" ]] || return 1
+      is_granola_pid "$so_pid" || return 1
+
+      while IFS=$'\t' read -r src_id src_name _; do
+        if [[ "$src_id" == "$so_source" && "$src_name" == *.monitor ]]; then
+          printf '%s\n' "$src_name"
+          return 0
+        fi
+      done < <(LC_ALL=C pactl list short sources 9>&- 2>/dev/null)
+      return 1
+    }
 
     pactl_pid=""
     cleanup() {
@@ -108,10 +157,12 @@ if [[ "${GRANOLA_DISABLE_PIPEWIRE_GUARD:-0}" != "1" ]] &&
           break
         fi
         case "$line" in
-          "Event 'new' on source-output"* | "Event 'change' on source-output"*)
-            sink=$(LC_ALL=C pactl get-default-sink 9>&- 2>/dev/null) || continue
-            [[ -n "$sink" ]] || continue
-            monitor="${sink}.monitor"
+          "Event 'new' on source-output #"* | "Event 'change' on source-output #"*)
+            so_id="${line##*#}"
+            so_id="${so_id%"${so_id##*[![:space:]]}"}"
+            [[ "$so_id" =~ ^[0-9]+$ ]] || continue
+            monitor=$(find_granola_monitor_source "$so_id") || continue
+            [[ -n "$monitor" ]] || continue
             vol=$(LC_ALL=C pactl get-source-volume "$monitor" 9>&- 2>/dev/null) || continue
             needs_restore=0
             rest="$vol"
