@@ -118,6 +118,8 @@ grep -qE '^ACTION=="add\|bind\|change", SUBSYSTEM=="platform", KERNEL=="a400000\
   fail "the USB-A rules keep a400000.usb and its QMP PHYs out of runtime suspend"
 grep -qE '^ACTION=="add\|bind\|change", SUBSYSTEM=="platform", DRIVER=="xhci-hcd", KERNELS=="a400000\.usb",.*ATTR\{power/control\}="on"' "$scratch/usb-a.rules" ||
   fail "the USB-A rules keep the child xhci-hcd host out of runtime suspend"
+grep -qE '^ACTION=="add\|bind\|change", SUBSYSTEM=="usb", ENV\{DEVTYPE\}=="usb_device", KERNEL=="usb\[0-9\]\*", KERNELS=="a400000\.usb",.*ATTR\{power/control\}="on"' "$scratch/usb-a.rules" ||
+  fail "the USB-A rules keep the a400000.usb root hubs out of runtime suspend"
 
 # Board-specific SoundWire sleep hook
 sleep_hook="$package_dir/zenbook-a16-sleep"
