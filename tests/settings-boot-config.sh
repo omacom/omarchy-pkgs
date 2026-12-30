@@ -615,6 +615,21 @@ for recipe in omarchy-settings omarchy-settings-dev; do
       { echo "FAIL: $recipe loses the CIX audio edit when /var/lib is not writable" >&2; exit 1; }
   done
 
+  # A full disk cuts every copy short: each edit is still kept whole, once, and no
+  # part of one is left as a backup.
+  root=$scratch/$recipe-cix-full
+  pacman_in "$root" -U "$cix_backed_up"
+  echo 'local edit' > "$root/$cix_audio"
+  echo 'older edit' > "$root/$cix_audio.pacsave"
+  (
+    cp() { head -c 4 -- "${@: -2:1}" > "${@: -1}"; return 1; }
+    upgrade_cix "$script" "$root" "$cix_moved"
+  )
+  check_cix "$recipe upgrade on a full disk" "$root"
+  files=("$root/etc/${cix_audio##*/}"*)
+  [[ $(cat "${files[@]}" | sort) == $'local edit\nolder edit' ]] && (( ${#files[@]} == 2 )) ||
+    { echo "FAIL: $recipe keeps part of a CIX audio edit after a full disk:" >&2; tail -n +1 "${files[@]}" >&2; exit 1; }
+
   # Nor there across two upgrades, with a second edit and an older .pacsave: each
   # edit survives, and the last upgrade names the file that holds it.
   root=$scratch/$recipe-cix-unwritable-stepped
