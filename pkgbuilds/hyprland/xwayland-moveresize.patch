@@ -1,0 +1,96 @@
+diff --git a/src/xwayland/XWM.cpp b/src/xwayland/XWM.cpp
+index 9f081e5..47e60db 100644
+--- a/src/xwayland/XWM.cpp
++++ b/src/xwayland/XWM.cpp
+@@ -10,6 +10,7 @@
+ #include <cstring>
+ #include <algorithm>
+ #include <unordered_map>
++#include <xcb/xcb_ewmh.h>
+ #include <xcb/xcb_icccm.h>
+ 
+ #include "XWayland.hpp"
+@@ -17,12 +18,17 @@
+ #include "../protocols/core/Seat.hpp"
+ #include "../managers/eventLoop/EventLoopManager.hpp"
+ #include "../managers/SeatManager.hpp"
++#include "../managers/input/InputManager.hpp"
+ #include "../helpers/env/Env.hpp"
+ #include "../helpers/string/StringUtils.hpp"
+ #include "../protocols/XWaylandShell.hpp"
+ #include "../protocols/core/Compositor.hpp"
+ #include "../desktop/state/FocusState.hpp"
++#include "../desktop/state/WindowState.hpp"
++#include "../desktop/view/window/Window.hpp"
+ #include "../desktop/view/window/X11Backend.hpp"
++#include "../layout/LayoutManager.hpp"
++#include "../layout/supplementary/DragController.hpp"
+ using Hyprutils::Memory::CUniquePointer;
+ 
+ using namespace Hyprutils::OS;
+@@ -36,6 +42,32 @@ static int       onX11Event(int fd, uint32_t mask, void* data) {
+ 
+ static int writeDataSource(int fd, uint32_t mask, void* data);
+ 
++static std::optional<Desktop::View::eBackendResizeEdge> ewmhResizeEdge(uint32_t direction) {
++    using enum Desktop::View::eBackendResizeEdge;
++
++    switch (direction) {
++        case XCB_EWMH_WM_MOVERESIZE_SIZE_TOPLEFT: return BACKEND_RESIZE_EDGE_TOP_LEFT;
++        case XCB_EWMH_WM_MOVERESIZE_SIZE_TOP: return BACKEND_RESIZE_EDGE_TOP;
++        case XCB_EWMH_WM_MOVERESIZE_SIZE_TOPRIGHT: return BACKEND_RESIZE_EDGE_TOP_RIGHT;
++        case XCB_EWMH_WM_MOVERESIZE_SIZE_RIGHT: return BACKEND_RESIZE_EDGE_RIGHT;
++        case XCB_EWMH_WM_MOVERESIZE_SIZE_BOTTOMRIGHT: return BACKEND_RESIZE_EDGE_BOTTOM_RIGHT;
++        case XCB_EWMH_WM_MOVERESIZE_SIZE_BOTTOM: return BACKEND_RESIZE_EDGE_BOTTOM;
++        case XCB_EWMH_WM_MOVERESIZE_SIZE_BOTTOMLEFT: return BACKEND_RESIZE_EDGE_BOTTOM_LEFT;
++        case XCB_EWMH_WM_MOVERESIZE_SIZE_LEFT: return BACKEND_RESIZE_EDGE_LEFT;
++        default: return std::nullopt;
++    }
++}
++
++static PHLWINDOW windowForXSurface(const SP<CXWaylandSurface>& xsurf) {
++    const auto CLIENT_ID = Desktop::View::SBackendClientID{.type = Desktop::View::eBackendType::WINDOW_BACKEND_X11, .id = xsurf->m_xID};
++    for (const auto& WINDOW : Desktop::windowState()->windows()) {
++        if (WINDOW && WINDOW->backend().clientID() == CLIENT_ID)
++            return WINDOW;
++    }
++
++    return nullptr;
++}
++
+ struct SFreeDeleter {
+     void operator()(void* ptr) const {
+         std::free(ptr); // NOLINT(cppcoreguidelines-no-malloc)
+@@ -485,6 +517,32 @@ void CXWM::handleClientMessage(xcb_client_message_event_t* e) {
+         XSURF->m_events.stateChanged.emit();
+     } else if (e->type == HYPRATOMS["_NET_ACTIVE_WINDOW"]) {
+         XSURF->m_events.activate.emit();
++    } else if (e->type == HYPRATOMS["_NET_WM_MOVERESIZE"]) {
++        if (e->format != 32)
++            return;
++
++        const auto WINDOW = windowForXSurface(XSURF);
++        if (!WINDOW || WINDOW->backend().traits().overrideRedirect)
++            return;
++
++        const uint32_t DIRECTION = e->data.data32[2];
++        if (DIRECTION == XCB_EWMH_WM_MOVERESIZE_CANCEL) {
++            if (g_layoutManager->dragController()->exclusiveDeviceGrab() && g_layoutManager->dragController()->target() == WINDOW->layoutTarget())
++                g_layoutManager->endDragTarget();
++            return;
++        }
++
++        if (!g_pInputManager->hasHeldButtons())
++            return;
++
++        const auto SURF = XSURF->m_surface.lock();
++        if (!SURF || g_pSeatManager->m_state.pointerFocus.lock() != SURF)
++            return;
++
++        if (DIRECTION == XCB_EWMH_WM_MOVERESIZE_MOVE)
++            WINDOW->backend().m_events.moveRequest.emit();
++        else if (const auto EDGE = ewmhResizeEdge(DIRECTION))
++            WINDOW->backend().m_events.resizeRequest.emit(*EDGE);
+     } else if (e->type == HYPRATOMS["XdndStatus"]) {
+         if (m_dndDataOffers.empty() || !m_dndDataOffers.at(0)->getSource()) {
+             LOG(Log::TRACE, "[xwm] Rejecting XdndStatus message: nothing to get");
