@@ -43,28 +43,29 @@ Tested live on ASUS Zenbook 14 UX3480QA (BIOS UX3480QA.304, EC 3.0.4,
   all worked cleanly with zero kernel errors.
 
 Signed-off-by: Josh O'Rourke <28533+jpo@users.noreply.github.com>
+[omarchy: 7.4 formats the AC status handler differently; context only]
 ---
- drivers/platform/arm64/asus-glymur-ec.c | 308 ++++++++++++++++++++++--
- 1 file changed, 282 insertions(+), 26 deletions(-)
+ drivers/platform/arm64/asus-glymur-ec.c | 303 +++++++++++++++++++++++++++++---
+ 1 file changed, 280 insertions(+), 23 deletions(-)
 
 diff --git a/drivers/platform/arm64/asus-glymur-ec.c b/drivers/platform/arm64/asus-glymur-ec.c
-index 71fffe5..cb0f38e 100644
+index 53357f8..8f53744 100644
 --- a/drivers/platform/arm64/asus-glymur-ec.c
 +++ b/drivers/platform/arm64/asus-glymur-ec.c
-@@ -10,6 +10,7 @@
-  *  [0x76] is the Hamoa EC-derived interface
+@@ -11,6 +11,7 @@
   */
  
+ #include <asm/byteorder.h>
 +#include <linux/bits.h>
  #include <linux/cleanup.h>
- #include <linux/delay.h>
- #include <linux/device.h>
-@@ -23,18 +24,22 @@
+ #include <linux/compiler.h>
+ #include <linux/container_of.h>
+@@ -26,17 +27,22 @@
  #include <linux/minmax.h>
  #include <linux/module.h>
  #include <linux/mutex.h>
 +#include <linux/notifier.h>
- #include <linux/of.h>
++#include <linux/of.h>
  #include <linux/platform_profile.h>
  #include <linux/pm.h>
 +#include <linux/power_supply.h>
@@ -82,7 +83,7 @@ index 71fffe5..cb0f38e 100644
  
  #define ASUS_QCOM_EC_SUBCMD_FULL_VER	0x0f
  #define ASUS_QCOM_EC_FULL_VER_LEN	7
-@@ -57,10 +62,12 @@
+@@ -58,10 +64,12 @@
  
  #define ASUS_QCOM_EC_RAM_FAN_CPU	0x0602
  #define ASUS_QCOM_EC_RAM_AC_STATUS	0x0609
@@ -95,7 +96,7 @@ index 71fffe5..cb0f38e 100644
  
  #define ASUS_QCOM_EC_MODERN_STANDBY_CMD		0x23
  #define ASUS_QCOM_EC_MODERN_STANDBY_ENTER	0x07
-@@ -94,10 +101,25 @@
+@@ -95,10 +103,25 @@
   #define ASUS_EC_TEMP_MAX		0x7f
  
  enum asus_ec_event {
@@ -121,7 +122,7 @@ index 71fffe5..cb0f38e 100644
  	ASUS_EC_EVT_RESET = 0x3d,
  	ASUS_EC_EVT_THERMISTOR = 0x4f,
  	ASUS_EC_EVT_HOTKEY = 0xda,
-@@ -111,6 +133,7 @@ struct asus_ec_variant {
+@@ -112,6 +135,7 @@ struct asus_ec_variant {
  	u8 ms_enter;
  	u8 ms_exit;
  	u16 sleep_ram_addr;
@@ -129,7 +130,7 @@ index 71fffe5..cb0f38e 100644
  	u8 num_fans;
  	bool has_c6_temps;
  	bool has_secc_fan;
-@@ -125,10 +148,16 @@ struct asus_ec {
+@@ -126,10 +150,16 @@ struct asus_ec {
  	struct device *hwmon_dev;
  	struct thermal_cooling_device *cdev;
  	struct device *profile_dev;
@@ -146,7 +147,7 @@ index 71fffe5..cb0f38e 100644
  	bool suspended;
  };
  
-@@ -465,36 +494,153 @@ static int asus_ec_get_fan_rpm(struct asus_ec *ec, u16 base, long *rpm)
+@@ -483,36 +513,153 @@ static int asus_ec_get_fan_rpm(struct asus_ec *ec, u16 base, long *rpm)
  	return 0;
  }
  
@@ -158,7 +159,8 @@ index 71fffe5..cb0f38e 100644
 +};
 +
 +static int asus_ec_match_battery(struct power_supply *psy, void *data)
-+{
+ {
+-	struct asus_ec *ec = data;
 +	struct asus_ec_rsoc_ctx *ctx = data;
 +	union power_supply_propval val;
 +	int ret;
@@ -206,17 +208,26 @@ index 71fffe5..cb0f38e 100644
 +static void asus_ec_rsoc_work(struct work_struct *work)
 +{
 +	struct asus_ec *ec = container_of(work, struct asus_ec, rsoc_work);
-+	struct device *dev = &ec->client->dev;
+ 	struct device *dev = &ec->client->dev;
+-	int code;
 +	u8 rsoc;
 +	int ret;
-+
+ 
+-	scoped_guard(mutex, &ec->lock)
+-		code = i2c_smbus_read_byte_data(ec->client, ASUS_QCOM_EC_EVENT_CMD);
 +	if (!ec->rsoc_ram_addr)
 +		return;
-+
+ 
+-	if (code < 0) {
+-		dev_err_ratelimited(dev, "Failed to read EC event: %d\n", code);
+-		return IRQ_HANDLED;
 +	scoped_guard(mutex, &ec->lock) {
 +		if (ec->suspended)
 +			return;
-+	}
+ 	}
+-	if (code == ASUS_QCOM_EC_EVENT_NONE ||
+-	    code == ASUS_QCOM_EC_EVENT_INVALID)
+-		return IRQ_HANDLED;
 +
 +	if (!asus_ec_read_system_rsoc(&rsoc))
 +		return;
@@ -258,24 +269,13 @@ index 71fffe5..cb0f38e 100644
 +}
 +
 +static void asus_ec_rsoc_cleanup_action(void *data)
- {
- 	struct asus_ec *ec = data;
--	struct device *dev = &ec->client->dev;
--	int code;
- 
--	scoped_guard(mutex, &ec->lock)
--		code = i2c_smbus_read_byte_data(ec->client, ASUS_QCOM_EC_EVENT_CMD);
--
--	if (code < 0) {
--		dev_err_ratelimited(dev, "Failed to read EC event: %d\n", code);
--		return IRQ_HANDLED;
++{
++	struct asus_ec *ec = data;
++
 +	if (ec->psy_nb_registered) {
 +		power_supply_unreg_notifier(&ec->psy_nb);
 +		ec->psy_nb_registered = false;
- 	}
--	if (code == ASUS_QCOM_EC_EVENT_NONE ||
--	    code == ASUS_QCOM_EC_EVENT_INVALID)
--		return IRQ_HANDLED;
++	}
 +	cancel_work_sync(&ec->rsoc_work);
 +}
 +
@@ -313,17 +313,8 @@ index 71fffe5..cb0f38e 100644
  	/* ASUS_EC_TEMP_SOC climbing above 91 *C or falling below 92 *C */
  	case ASUS_EC_EVT_THERMISTOR:
  		dev_dbg_ratelimited(dev, "Thermal event %#x\n", code);
-@@ -509,16 +655,49 @@ static irqreturn_t asus_ec_irq(int irq, void *data)
- 			ret = asus_qcom_ec_read_ram(ec, ASUS_QCOM_EC_RAM_AC_STATUS, 1, &ac);
- 		if (ret < 0) {
- 			dev_warn_ratelimited(dev,
--						"Failed to read AC status: %d\n",
--						ret);
-+					     "Failed to read AC status: %d\n",
-+					     ret);
- 		} else {
- 			dev_dbg_ratelimited(dev, "AC event: 0x%x\n", ac);
- 		}
+@@ -534,9 +681,42 @@ static irqreturn_t asus_ec_irq(int irq, void *data)
+ 		dev_dbg_ratelimited(dev, "AC event: 0x%x\n", ac);
  		break;
  	}
 +
@@ -365,7 +356,7 @@ index 71fffe5..cb0f38e 100644
  		break;
  
  	case ASUS_EC_EVT_PROFILE_DONE:
-@@ -529,15 +708,47 @@ static irqreturn_t asus_ec_irq(int irq, void *data)
+@@ -547,15 +727,47 @@ static irqreturn_t asus_ec_irq(int irq, void *data)
  		dev_dbg_ratelimited(dev, "EC recovered from reset\n");
  		scoped_guard(mutex, &ec->lock) {
  			ec->fan_hw_synced = false;
@@ -413,7 +404,7 @@ index 71fffe5..cb0f38e 100644
  
  	return IRQ_HANDLED;
  }
-@@ -788,7 +999,7 @@ static void asus_ec_drain_events(struct asus_ec *ec)
+@@ -806,7 +1018,7 @@ static void asus_ec_drain_events(struct asus_ec *ec)
  
  	guard(mutex)(&ec->lock);
  
@@ -422,7 +413,7 @@ index 71fffe5..cb0f38e 100644
  		code = i2c_smbus_read_byte_data(ec->client,
  						ASUS_QCOM_EC_EVENT_CMD);
  		if (code <= 0 || code == ASUS_QCOM_EC_EVENT_INVALID)
-@@ -817,6 +1028,8 @@ static int asus_glymur_ec_probe(struct i2c_client *client)
+@@ -835,6 +1047,8 @@ static int asus_glymur_ec_probe(struct i2c_client *client)
  	if (ret)
  		return ret;
  
@@ -431,7 +422,7 @@ index 71fffe5..cb0f38e 100644
  	ec->subdev_client = devm_i2c_new_dummy_device(dev, client->adapter,
  						      ASUS_EC_SUBDEV_ADDR);
  	if (IS_ERR(ec->subdev_client)) {
-@@ -834,6 +1047,23 @@ static int asus_glymur_ec_probe(struct i2c_client *client)
+@@ -852,6 +1066,23 @@ static int asus_glymur_ec_probe(struct i2c_client *client)
  
  	dev_dbg(dev, "ASUS Zenbook EC version %u.%u.%u\n", major, minor, patch);
  
@@ -455,7 +446,7 @@ index 71fffe5..cb0f38e 100644
  	if (client->irq > 0) {
  		asus_ec_drain_events(ec);
  
-@@ -891,6 +1121,9 @@ static int asus_glymur_ec_probe(struct i2c_client *client)
+@@ -909,6 +1140,9 @@ static int asus_glymur_ec_probe(struct i2c_client *client)
  		}
  	}
  
@@ -465,7 +456,7 @@ index 71fffe5..cb0f38e 100644
  	return 0;
  }
  
-@@ -937,6 +1170,7 @@ static int asus_glymur_ec_set_sleep_state(struct asus_ec *ec, bool enter)
+@@ -955,6 +1189,7 @@ static int asus_glymur_ec_set_sleep_state(struct asus_ec *ec, bool enter)
  		}
  	} else {
  		ec->suspended = false;
@@ -473,7 +464,7 @@ index 71fffe5..cb0f38e 100644
  		asus_ec_reapply_fan_locked(ec);
  	}
  
-@@ -947,17 +1181,29 @@ static void asus_glymur_ec_shutdown(struct i2c_client *client)
+@@ -965,17 +1200,29 @@ static void asus_glymur_ec_shutdown(struct i2c_client *client)
  {
  	struct asus_ec *ec = i2c_get_clientdata(client);
  
@@ -510,7 +501,7 @@ index 71fffe5..cb0f38e 100644
  }
  
  static int asus_glymur_ec_suspend(struct device *dev)
-@@ -969,10 +1215,16 @@ static int asus_glymur_ec_suspend(struct device *dev)
+@@ -987,10 +1234,16 @@ static int asus_glymur_ec_suspend(struct device *dev)
  		disable_irq(ec->client->irq);
  
  	ret = asus_glymur_ec_set_sleep_state(ec, true);
@@ -530,7 +521,7 @@ index 71fffe5..cb0f38e 100644
  }
  
  static int asus_glymur_ec_resume(struct device *dev)
-@@ -987,6 +1239,9 @@ static int asus_glymur_ec_resume(struct device *dev)
+@@ -1005,6 +1258,9 @@ static int asus_glymur_ec_resume(struct device *dev)
  		enable_irq(ec->client->irq);
  	}
  
@@ -540,7 +531,7 @@ index 71fffe5..cb0f38e 100644
  	return ret;
  }
  
-@@ -1005,6 +1260,7 @@ static const struct asus_ec_variant asus_ux3480qa_ec_data = {
+@@ -1023,6 +1279,7 @@ static const struct asus_ec_variant asus_ux3480qa_ec_data = {
  	.ms_enter = ASUS_QCOM_EC_PURWA_MS_ENTER,
  	.ms_exit = ASUS_QCOM_EC_PURWA_MS_EXIT,
  	.sleep_ram_addr = ASUS_QCOM_EC_RAM_SLEEP_STATE,
@@ -549,5 +540,5 @@ index 71fffe5..cb0f38e 100644
  	.has_c6_temps = false,
  	.has_secc_fan = true,
 -- 
-2.56.1
+2.55.0
 

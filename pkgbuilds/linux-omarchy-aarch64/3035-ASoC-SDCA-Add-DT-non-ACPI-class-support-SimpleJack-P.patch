@@ -22,55 +22,15 @@ Link: https://github.com/Srinivas-Kandagatla/linux/tree/glymur
 Link: https://lore.kernel.org/all/20261125171831.1458954-1-srinivas.kandagatla@oss.qualcomm.com/
 Signed-off-by: Srinivas Kandagatla <srinivas.kandagatla@oss.qualcomm.com>
 Tested-by: Bill Burton <bburton@mail.com>
+[omarchy: 7.4 has the class library and the callbacks for the SDCA
+tables, what is left is the jack callback, the DAI limits and PDM]
 ---
-diff --git a/include/sound/sdca.h b/include/sound/sdca.h
-index 2bdf4e333..db2672b3a 100644
---- a/include/sound/sdca.h
-+++ b/include/sound/sdca.h
-@@ -60,20 +60,16 @@ enum sdca_quirk {
- 	SDCA_QUIRKS_SKIP_FUNC_TYPE_PATCHING,
- };
- 
--#if IS_ENABLED(CONFIG_ACPI) && IS_ENABLED(CONFIG_SND_SOC_SDCA)
-+#if IS_ENABLED(CONFIG_SND_SOC_SDCA)
- 
--void sdca_lookup_functions(struct sdw_slave *slave);
- void sdca_lookup_swft(struct sdw_slave *slave);
--void sdca_lookup_interface_revision(struct sdw_slave *slave);
- bool sdca_device_quirk_match(struct sdw_slave *slave, enum sdca_quirk quirk);
- int sdca_dev_register_functions(struct sdw_slave *slave);
- void sdca_dev_unregister_functions(struct sdw_slave *slave);
- 
- #else
- 
--static inline void sdca_lookup_functions(struct sdw_slave *slave) {}
- static inline void sdca_lookup_swft(struct sdw_slave *slave) {}
--static inline void sdca_lookup_interface_revision(struct sdw_slave *slave) {}
- static inline bool sdca_device_quirk_match(struct sdw_slave *slave, enum sdca_quirk quirk)
- {
- 	return false;
-@@ -88,4 +84,21 @@ static inline void sdca_dev_unregister_functions(struct sdw_slave *slave) {}
- 
- #endif
- 
-+/*
-+ * Called from the SoundWire bus during peripheral enumeration; gated on
-+ * ACPI to avoid a soundwire_bus <-> snd_soc_sdca module cycle on DT builds
-+ * (where the bodies are stubs anyway).
-+ */
-+#if IS_ENABLED(CONFIG_ACPI) && IS_ENABLED(CONFIG_SND_SOC_SDCA)
-+
-+void sdca_lookup_functions(struct sdw_slave *slave);
-+void sdca_lookup_interface_revision(struct sdw_slave *slave);
-+
-+#else
-+
-+static inline void sdca_lookup_functions(struct sdw_slave *slave) {}
-+static inline void sdca_lookup_interface_revision(struct sdw_slave *slave) {}
-+
-+#endif
-+
- #endif
+ include/sound/sdca_asoc.h            |  10 +-
+ include/sound/sdca_class.h           |   6 +
+ sound/soc/sdca/sdca_asoc.c           | 388 ++++++++++++++++++++++++++++-------
+ sound/soc/sdca/sdca_class_function.c |  22 +-
+ 4 files changed, 347 insertions(+), 79 deletions(-)
+
 diff --git a/include/sound/sdca_asoc.h b/include/sound/sdca_asoc.h
 index 599a72f..373f42e 100644
 --- a/include/sound/sdca_asoc.h
@@ -112,79 +72,36 @@ index 599a72f..373f42e 100644
 +			  struct snd_soc_dai *dai);
  #endif // __SDCA_ASOC_H__
 diff --git a/include/sound/sdca_class.h b/include/sound/sdca_class.h
-index 8a6a34a8d..c05d15134 100644
+index 794a756..c05d151 100644
 --- a/include/sound/sdca_class.h
 +++ b/include/sound/sdca_class.h
-@@ -17,7 +17,26 @@
+@@ -17,7 +17,9 @@
  struct device;
  struct regmap;
  struct sdw_slave;
 +struct sdca_class_drv;
  struct sdca_function_data;
 +struct snd_soc_jack;
-+
-+/**
-+ * struct sdca_class_ops - optional codec-provided class callbacks
-+ * @populate_function: fill @function (entities, clusters, init_table, ...)
-+ *           from static tables in place of sdca_parse_function() on
-+ *           DT/non-DisCo platforms.  Called once per SDCA function with
-+ *           @dev pointing at that function's device.  Pure data source;
-+ *           performs no bus I/O.  Return 0 on success or a negative errno.
+ 
+ /**
+  * struct sdca_class_ops - optional codec-provided class callbacks
+@@ -26,10 +28,14 @@ struct sdca_function_data;
+  *           DT/non-DisCo platforms.  Called once per SDCA function with
+  *           @dev pointing at that function's device.  Pure data source;
+  *           performs no bus I/O.  Return 0 on success or a negative errno.
 + * @set_jack: optional hook called after sdca_jack_set_jack() attaches or
 + *           detaches an ASoC jack on a function component.
-+ */
-+struct sdca_class_ops {
-+	int (*populate_function)(struct device *dev,
-+				 struct sdca_function_data *function);
+  */
+ struct sdca_class_ops {
+ 	int (*populate_function)(struct device *dev,
+ 				 struct sdca_function_data *function);
 +	int (*set_jack)(struct sdca_class_drv *drv,
 +			struct snd_soc_jack *jack);
-+};
- 
- struct sdca_class_drv {
- 	struct device *dev;
-@@ -26,12 +45,20 @@ struct sdca_class_drv {
- 
- 	struct sdca_interrupt_info *irq_info;
- 
-+	const struct sdca_class_ops *ops;
-+
- 	struct mutex regmap_lock;
- 	/* Serialise function initialisations */
- 	struct mutex init_lock;
- 	struct work_struct boot_work;
  };
  
-+/* Library helpers used by codec-specific SDCA SoundWire drivers. */
-+int sdca_class_probe(struct sdw_slave *sdw,
-+		     struct sdca_class_drv *drv,
-+		     const struct sdca_class_ops *ops);
-+void sdca_class_remove(struct sdca_class_drv *drv);
-+
- /*
-  * PM helpers.  Codec drivers embed sdca_class_drv in their own priv,
-  * own dev_set_drvdata(), and compose these into their own dev_pm_ops:
-diff --git a/sound/soc/sdca/Kconfig b/sound/soc/sdca/Kconfig
-index 4c0dcb9ff..c371323cc 100644
---- a/sound/soc/sdca/Kconfig
-+++ b/sound/soc/sdca/Kconfig
-@@ -3,11 +3,13 @@ menu "SoundWire (SDCA)"
- 
- config SND_SOC_SDCA
- 	tristate "SDCA core support"
--	depends on ACPI
- 	select AUXILIARY_BUS
- 	help
- 	  This option enables support for the MIPI SoundWire Device
--	  Class for Audio (SDCA).
-+	  Class for Audio (SDCA).  The ACPI-specific enumeration
-+	  helpers are only built when CONFIG_ACPI is enabled; on
-+	  non-ACPI platforms the SDCA function data is supplied
-+	  statically by the codec driver.
- 
- config SND_SOC_SDCA_HID
- 	bool "SDCA HID support"
+ struct sdca_class_drv {
 diff --git a/sound/soc/sdca/sdca_asoc.c b/sound/soc/sdca/sdca_asoc.c
-index ce2e7c2..6f1a711 100644
+index cadfa29..93abea4 100644
 --- a/sound/soc/sdca/sdca_asoc.c
 +++ b/sound/soc/sdca/sdca_asoc.c
 @@ -13,11 +13,13 @@
@@ -331,7 +248,7 @@ index ce2e7c2..6f1a711 100644
 +		nprop = hweight32(sdw->prop.source_ports);
  	}
  
--	dai->priv = constraint;
+-	snd_soc_dai_set_priv(dai, constraint);
 +	*word_mask = 0;
 +	*ch_mask = 0;
  
@@ -352,7 +269,7 @@ index ce2e7c2..6f1a711 100644
 -void sdca_asoc_free_constraints(struct snd_pcm_substream *substream,
 -				struct snd_soc_dai *dai)
 -{
--	struct snd_pcm_hw_constraint_list *constraint = dai->priv;
+-	struct snd_pcm_hw_constraint_list *constraint = snd_soc_dai_to_priv(dai);
 +		if (prop[i].num_words) {
 +			for (j = 0; j < prop[i].num_words; j++)
 +				*word_mask |= width_find_mask(prop[i].words[j]);
@@ -655,115 +572,8 @@ index ce2e7c2..6f1a711 100644
 +	}
 +}
 +EXPORT_SYMBOL_NS(sdca_asoc_dai_is_pdm, "SND_SOC_SDCA");
-diff --git a/sound/soc/sdca/sdca_class.c b/sound/soc/sdca/sdca_class.c
-index 3cabed663..ee61c983d 100644
---- a/sound/soc/sdca/sdca_class.c
-+++ b/sound/soc/sdca/sdca_class.c
-@@ -139,18 +139,35 @@ static void class_boot_work(struct work_struct *work)
- 	pm_runtime_put_sync(drv->dev);
- }
- 
--static int class_sdw_probe(struct sdw_slave *sdw, const struct sdw_device_id *id)
-+/**
-+ * sdca_class_probe - SDCA class SoundWire slave probe helper
-+ * @sdw: SoundWire slave
-+ * @drv: caller-allocated sdca_class_drv storage.  The caller (a codec
-+ *       driver, or the built-in class_sdw_driver in this file) owns the
-+ *       allocation and sets its own dev_set_drvdata() -- the framework
-+ *       does not touch drvdata.  Typically embedded in the codec's own
-+ *       priv struct so codec drivers can keep per-slave state.
-+ * @ops: optional codec-provided class callbacks (may be NULL for
-+ *       pure-generic SDCA parts that need no quirks)
-+ *
-+ * Codec-specific SoundWire drivers call this from their .probe after
-+ * allocating a struct sdca_class_drv (usually embedded in their own
-+ * priv) and setting drvdata to their priv.  The framework fills in the
-+ * sdca_class_drv fields, sets up the class regmap, and queues the
-+ * deferred boot work.
-+ */
-+int sdca_class_probe(struct sdw_slave *sdw,
-+		     struct sdca_class_drv *drv,
-+		     const struct sdca_class_ops *ops)
- {
- 	struct device *dev = &sdw->dev;
- 	struct regmap_config *dev_config;
--	struct sdca_class_drv *drv;
- 	int ret;
- 
- 	sdca_lookup_swft(sdw);
- 
--	drv = devm_kzalloc(dev, sizeof(*drv), GFP_KERNEL);
- 	if (!drv)
--		return -ENOMEM;
-+		return -EINVAL;
- 
- 	dev_config = devm_kmemdup(dev, &class_dev_regmap_config,
- 				  sizeof(*dev_config), GFP_KERNEL);
-@@ -159,11 +176,10 @@ static int class_sdw_probe(struct sdw_slave *sdw, const struct sdw_device_id *id
- 
- 	drv->dev = dev;
- 	drv->sdw = sdw;
-+	drv->ops = ops;
- 	mutex_init(&drv->regmap_lock);
- 	mutex_init(&drv->init_lock);
- 
--	dev_set_drvdata(drv->dev, drv);
--
- 	INIT_WORK(&drv->boot_work, class_boot_work);
- 
- 	dev_config->lock_arg = &drv->regmap_lock;
-@@ -190,13 +206,46 @@ static int class_sdw_probe(struct sdw_slave *sdw, const struct sdw_device_id *id
- 
- 	return 0;
- }
-+EXPORT_SYMBOL_NS_GPL(sdca_class_probe, "SND_SOC_SDCA_CLASS");
-+
-+static int class_sdw_probe(struct sdw_slave *sdw, const struct sdw_device_id *id)
-+{
-+	struct sdca_class_drv *drv;
-+
-+	/*
-+	 * Pure-generic SDCA parts: no codec priv to embed, so allocate a
-+	 * bare sdca_class_drv here and stash it in drvdata for the
-+	 * built-in PM ops to fetch.
-+	 */
-+	drv = devm_kzalloc(&sdw->dev, sizeof(*drv), GFP_KERNEL);
-+	if (!drv)
-+		return -ENOMEM;
-+
-+	dev_set_drvdata(&sdw->dev, drv);
-+
-+	return sdca_class_probe(sdw, drv, NULL);
-+}
-+
-+/**
-+ * sdca_class_remove - SDCA class SoundWire slave remove helper
-+ * @drv: caller-owned sdca_class_drv (the one handed to sdca_class_probe()).
-+ *
-+ * Cancels the deferred boot work so devres can safely free @drv and the
-+ * embedding codec priv without racing class_boot_work.  Codec-specific
-+ * SoundWire drivers that call sdca_class_probe() must call this from
-+ * their .remove with the same drv pointer they passed to probe.
-+ */
-+void sdca_class_remove(struct sdca_class_drv *drv)
-+{
-+	cancel_work_sync(&drv->boot_work);
-+}
-+EXPORT_SYMBOL_NS_GPL(sdca_class_remove, "SND_SOC_SDCA_CLASS");
- 
- static void class_sdw_remove(struct sdw_slave *sdw)
- {
--	struct device *dev = &sdw->dev;
--	struct sdca_class_drv *drv = dev_get_drvdata(dev);
-+	struct sdca_class_drv *drv = dev_get_drvdata(&sdw->dev);
- 
--	cancel_work_sync(&drv->boot_work);
-+	sdca_class_remove(drv);
- }
- 
- /**
 diff --git a/sound/soc/sdca/sdca_class_function.c b/sound/soc/sdca/sdca_class_function.c
-index 616d5f9..ada08d8 100644
+index d0b8662..4240adb 100644
 --- a/sound/soc/sdca/sdca_class_function.c
 +++ b/sound/soc/sdca/sdca_class_function.c
 @@ -122,8 +122,8 @@ static int class_function_startup(struct snd_pcm_substream *substream,
@@ -787,7 +597,7 @@ index 616d5f9..ada08d8 100644
  	/*
  	 * FIXME: As also noted in sdca_asoc_get_port(), currently only
  	 * a single unshared port is supported for each DAI.
-@@ -212,13 +215,55 @@ static int class_function_set_jack(struct snd_soc_component *component,
+@@ -212,8 +215,16 @@ static int class_function_set_jack(struct snd_soc_component *component,
  {
  	struct class_function_drv *drv = snd_soc_component_get_drvdata(component);
  	struct sdca_class_drv *core = drv->core;
@@ -796,79 +606,16 @@ index 616d5f9..ada08d8 100644
 +	ret = sdca_jack_set_jack(core->irq_info, jack);
 +	if (ret)
 +		return ret;
-+
+ 
+-	return sdca_jack_set_jack(core->irq_info, jack);
 +	if (core->ops && core->ops->set_jack)
 +		return core->ops->set_jack(core, jack);
 +
 +	return 0;
-+}
-+
-+/*
-+ * DT phandle cell is the SDCA entity index (matches dais[].id), not the
-+ * positional DAI index the default xlate assumes.
-+ */
-+static int class_function_of_xlate_dai_name(struct snd_soc_component *component,
-+					    const struct of_phandle_args *args,
-+					    const char **dai_name)
-+{
-+	struct class_function_drv *drv = snd_soc_component_get_drvdata(component);
-+	struct sdca_function_data *function = drv->function;
-+	struct sdca_entity *entity;
-+	u32 target;
- 
--	return sdca_jack_set_jack(core->irq_info, jack);
-+	if (args->args_count != 1)
-+		return -EINVAL;
-+
-+	target = args->args[0];
-+	if (target >= function->num_entities)
-+		goto err;
-+
-+	entity = &function->entities[target];
-+	if ((entity->type != SDCA_ENTITY_TYPE_IT &&
-+	     entity->type != SDCA_ENTITY_TYPE_OT) || !entity->iot.is_dataport)
-+		goto err;
-+
-+	*dai_name = entity->label;
-+	return 0;
-+err:
-+	dev_err(component->dev, "xlate: no dataport entity at index %u (num_entities=%d)\n",
-+		target, function->num_entities);
-+	return -EINVAL;
  }
  
- static const struct snd_soc_component_driver class_function_component_drv = {
- 	.fixup_controls		= class_function_component_fixup_controls,
- 	.remove			= class_function_component_remove,
-+	.of_xlate_dai_name	= class_function_of_xlate_dai_name,
- 	.endianness		= 1,
- };
- 
-@@ -329,7 +374,14 @@ static int class_function_probe(struct auxiliary_device *auxdev,
- 	drv->core = core;
- 	drv->function = &sdev->function;
- 
--	ret = sdca_parse_function(dev, drv->function);
-+	if (core->ops && core->ops->populate_function) {
-+		ret = core->ops->populate_function(dev, drv->function);
-+	} else if (drv->function->desc->node) {
-+		ret = sdca_parse_function(dev, drv->function);
-+	} else {
-+		dev_err(dev, "no firmware node and no populate_function hook\n");
-+		return -ENOENT;
-+	}
- 	if (ret)
- 		return ret;
- 
-@@ -367,6 +419,7 @@ static int class_function_probe(struct auxiliary_device *auxdev,
- 	switch (drv->function->desc->type) {
- 	case SDCA_FUNCTION_TYPE_UAJ:
- 	case SDCA_FUNCTION_TYPE_RJ:
-+	case SDCA_FUNCTION_TYPE_SIMPLE_JACK:
- 		cmp_drv->set_jack = class_function_set_jack;
- 		break;
- 	default:
-@@ -394,6 +447,11 @@ static int class_function_probe(struct auxiliary_device *auxdev,
+ /*
+@@ -436,6 +447,11 @@ static int class_function_probe(struct auxiliary_device *auxdev,
  	if (ret)
  		goto err_pm;
  
@@ -880,65 +627,3 @@ index 616d5f9..ada08d8 100644
  	ret = devm_snd_soc_register_component(dev, cmp_drv, dais, num_dais);
  	if (ret) {
  		dev_err_probe(dev, ret, "failed to register component\n");
-@@ -559,6 +617,10 @@ static const struct auxiliary_device_id class_function_id_table[] = {
- 		.name = "snd_soc_sdca." SDCA_FUNCTION_TYPE_RJ_NAME,
- 		.driver_data = SDCA_FUNCTION_TYPE_RJ,
- 	},
-+	{
-+		.name = "snd_soc_sdca." SDCA_FUNCTION_TYPE_SIMPLE_NAME,
-+		.driver_data = SDCA_FUNCTION_TYPE_SIMPLE_JACK,
-+	},
- 	{},
- };
- MODULE_DEVICE_TABLE(auxiliary, class_function_id_table);
-diff --git a/sound/soc/sdca/sdca_device.c b/sound/soc/sdca/sdca_device.c
-index 4bcd8d1fd..3f302bfa5 100644
---- a/sound/soc/sdca/sdca_device.c
-+++ b/sound/soc/sdca/sdca_device.c
-@@ -15,6 +15,7 @@
- #include <sound/sdca.h>
- #include <sound/sdca_function.h>
- 
-+#if IS_ENABLED(CONFIG_ACPI)
- void sdca_lookup_interface_revision(struct sdw_slave *slave)
- {
- 	struct fwnode_handle *fwnode = slave->dev.fwnode;
-@@ -45,6 +46,9 @@ void sdca_lookup_swft(struct sdw_slave *slave)
- 		devm_add_action_or_reset(&slave->dev, devm_acpi_table_put,
- 					 slave->sdca_data.swft);
- }
-+#else
-+void sdca_lookup_swft(struct sdw_slave *slave) { }
-+#endif
- EXPORT_SYMBOL_NS(sdca_lookup_swft, "SND_SOC_SDCA");
- 
- static bool sdca_device_quirk_rt712_vb(struct sdw_slave *slave)
-diff --git a/sound/soc/sdca/sdca_functions.c b/sound/soc/sdca/sdca_functions.c
-index 32d9b7f30..83f1f9e9b 100644
---- a/sound/soc/sdca/sdca_functions.c
-+++ b/sound/soc/sdca/sdca_functions.c
-@@ -25,6 +25,7 @@
-  */
- #define SDCA_PROPERTY_LENGTH 64
- 
-+#if IS_ENABLED(CONFIG_ACPI)
- static int patch_sdca_function_type(u32 interface_revision, u32 *function_type)
- {
- 	/*
-@@ -78,6 +79,8 @@ static const char *get_sdca_function_name(u32 function_type)
- 		return SDCA_FUNCTION_TYPE_SPEAKER_MIC_NAME;
- 	case SDCA_FUNCTION_TYPE_RJ:
- 		return SDCA_FUNCTION_TYPE_RJ_NAME;
-+	case SDCA_FUNCTION_TYPE_SIMPLE_JACK:
-+		return SDCA_FUNCTION_TYPE_SIMPLE_NAME;
- 	case SDCA_FUNCTION_TYPE_COMPANION_AMP:
- 		return SDCA_FUNCTION_TYPE_COMPANION_AMP_NAME;
- 	case SDCA_FUNCTION_TYPE_IMP_DEF:
-@@ -199,6 +202,7 @@ void sdca_lookup_functions(struct sdw_slave *slave)
- 	acpi_dev_for_each_child(adev, find_sdca_function, &slave->sdca_data);
- }
- EXPORT_SYMBOL_NS(sdca_lookup_functions, "SND_SOC_SDCA");
-+#endif
- 
- struct raw_init_write {
- 	__le32 addr;

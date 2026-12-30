@@ -490,15 +490,18 @@ Acked-by: Jamie Nguyen <jamien@nvidia.com>
 Acked-by: Carol L Soto <csoto@nvidia.com>
 Acked-by: Nirmoy Das <nirmoyd@nvidia.com>
 Signed-off-by: Brad Figg <bfigg@nvidia.com>
+[omarchy: 7.4 programs the timeout again in the resume callback this
+replaces, so sbsa_gwdt_sleep_restart() does that before it starts the
+watchdog]
 ---
- drivers/watchdog/sbsa_gwdt.c | 264 ++++++++++++++++++++++++++++++-----
- 1 file changed, 231 insertions(+), 33 deletions(-)
+ drivers/watchdog/sbsa_gwdt.c | 275 ++++++++++++++++++++++++++++++++++++-------
+ 1 file changed, 235 insertions(+), 40 deletions(-)
 
 diff --git a/drivers/watchdog/sbsa_gwdt.c b/drivers/watchdog/sbsa_gwdt.c
-index e04d42cc77..a2548822b1 100644
+index b91f4c372..f22343a90 100644
 --- a/drivers/watchdog/sbsa_gwdt.c
 +++ b/drivers/watchdog/sbsa_gwdt.c
-@@ -43,9 +43,13 @@
+@@ -43,10 +43,14 @@
  #include <linux/io.h>
  #include <linux/io-64-nonatomic-lo-hi.h>
  #include <linux/interrupt.h>
@@ -507,12 +510,13 @@ index e04d42cc77..a2548822b1 100644
  #include <linux/module.h>
  #include <linux/moduleparam.h>
  #include <linux/platform_device.h>
+ #include <linux/stringify.h>
 +#include <linux/spinlock.h>
 +#include <linux/suspend.h>
  #include <linux/uaccess.h>
  #include <linux/watchdog.h>
  #include <asm/arch_timer.h>
-@@ -87,6 +91,10 @@
+@@ -92,6 +96,10 @@
   *			indicate whether to adjust wdd->timeout to avoid a race with WS0
   * @refresh_base:	Virtual address of the watchdog refresh frame
   * @control_base:	Virtual address of the watchdog control frame
@@ -523,7 +527,7 @@ index e04d42cc77..a2548822b1 100644
   */
  struct sbsa_gwdt {
  	struct watchdog_device	wdd;
-@@ -95,8 +103,20 @@ struct sbsa_gwdt {
+@@ -100,8 +108,20 @@ struct sbsa_gwdt {
  	bool			need_ws0_race_workaround;
  	void __iomem		*refresh_base;
  	void __iomem		*control_base;
@@ -544,8 +548,8 @@ index e04d42cc77..a2548822b1 100644
  #define DEFAULT_TIMEOUT		10 /* seconds */
  
  static unsigned int timeout;
-@@ -244,12 +264,33 @@ static void sbsa_gwdt_get_version(struct watchdog_device *wdd)
- 		!action && (impl == SBSA_GWDT_IMPL_MEDIATEK);
+@@ -256,12 +276,33 @@ static void sbsa_gwdt_get_version(struct watchdog_device *wdd)
+ 		(rev == SBSA_GWDT_REV_RACE_WA);
  }
  
 +static void sbsa_gwdt_hw_start(struct sbsa_gwdt *gwdt)
@@ -580,7 +584,7 @@ index e04d42cc77..a2548822b1 100644
  
  	return 0;
  }
-@@ -257,9 +298,12 @@ static int sbsa_gwdt_start(struct watchdog_device *wdd)
+@@ -269,9 +310,12 @@ static int sbsa_gwdt_start(struct watchdog_device *wdd)
  static int sbsa_gwdt_stop(struct watchdog_device *wdd)
  {
  	struct sbsa_gwdt *gwdt = watchdog_get_drvdata(wdd);
@@ -595,7 +599,7 @@ index e04d42cc77..a2548822b1 100644
  
  	return 0;
  }
-@@ -288,12 +332,133 @@ static const struct watchdog_ops sbsa_gwdt_ops = {
+@@ -300,12 +344,137 @@ static const struct watchdog_ops sbsa_gwdt_ops = {
  	.get_timeleft	= sbsa_gwdt_get_timeleft,
  };
  
@@ -657,9 +661,13 @@ index e04d42cc77..a2548822b1 100644
 +	spin_lock_irqsave(&sbsa_gwdt_lock, flags);
 +	if (sbsa_gwdt_sleeping) {
 +		sbsa_gwdt_sleeping = false;
-+		list_for_each_entry(gwdt, &sbsa_gwdt_list, node)
++		list_for_each_entry(gwdt, &sbsa_gwdt_list, node) {
++			/* Some firmware clears WOR in system sleep. */
++			if (gwdt->wdd.timeout)
++				sbsa_gwdt_set_timeout(&gwdt->wdd, gwdt->wdd.timeout);
 +			if (gwdt->hw_armed)
 +				sbsa_gwdt_hw_start(gwdt);
++		}
 +	}
 +	spin_unlock_irqrestore(&sbsa_gwdt_lock, flags);
 +}
@@ -728,8 +736,8 @@ index e04d42cc77..a2548822b1 100644
 +	unsigned long flags;
  	int ret, irq;
  	u32 status;
- 
-@@ -318,6 +483,34 @@ static int sbsa_gwdt_probe(struct platform_device *pdev)
+ 	bool early_action;
+@@ -331,6 +500,34 @@ static int sbsa_gwdt_probe(struct platform_device *pdev)
  	gwdt->clk = arch_timer_get_cntfrq();
  	gwdt->refresh_base = rf_base;
  	gwdt->control_base = cf_base;
@@ -764,9 +772,9 @@ index e04d42cc77..a2548822b1 100644
  
  	wdd = &gwdt->wdd;
  	wdd->parent = dev;
-@@ -342,11 +535,15 @@ static int sbsa_gwdt_probe(struct platform_device *pdev)
- 		wdd->min_timeout = 3;
- 	}
+@@ -341,11 +538,15 @@ static int sbsa_gwdt_probe(struct platform_device *pdev)
+ 	watchdog_set_drvdata(wdd, gwdt);
+ 	watchdog_set_nowayout(wdd, nowayout);
  
 -	status = readl(cf_base + SBSA_GWDT_WCS);
  	if (status & SBSA_GWDT_WCS_WS1) {
@@ -781,7 +789,7 @@ index e04d42cc77..a2548822b1 100644
  	if (status & SBSA_GWDT_WCS_EN)
  		set_bit(WDOG_HW_RUNNING, &wdd->status);
  
-@@ -398,32 +595,6 @@ static int sbsa_gwdt_probe(struct platform_device *pdev)
+@@ -422,39 +623,6 @@ static int sbsa_gwdt_probe(struct platform_device *pdev)
  	return 0;
  }
  
@@ -796,10 +804,17 @@ index e04d42cc77..a2548822b1 100644
 -	return 0;
 -}
 -
--/* Enable watchdog if necessary */
+-/* Restore the timeout and enable watchdog if necessary */
 -static int __maybe_unused sbsa_gwdt_resume(struct device *dev)
 -{
 -	struct sbsa_gwdt *gwdt = dev_get_drvdata(dev);
+-
+-	/*
+-	 * Firmware is not required to preserve WOR across system sleep, and
+-	 * some clear it. Enabling the watchdog with WOR = 0 makes it expire
+-	 * at once, so program it again before it can be enabled.
+-	 */
+-	sbsa_gwdt_set_timeout(&gwdt->wdd, gwdt->wdd.timeout);
 -
 -	if (watchdog_hw_running(&gwdt->wdd))
 -		sbsa_gwdt_start(&gwdt->wdd);
@@ -814,7 +829,7 @@ index e04d42cc77..a2548822b1 100644
  static const struct of_device_id sbsa_gwdt_of_match[] = {
  	{ .compatible = "arm,sbsa-gwdt", },
  	{},
-@@ -439,14 +610,41 @@ MODULE_DEVICE_TABLE(platform, sbsa_gwdt_pdev_match);
+@@ -470,14 +638,41 @@ MODULE_DEVICE_TABLE(platform, sbsa_gwdt_pdev_match);
  static struct platform_driver sbsa_gwdt_driver = {
  	.driver = {
  		.name = DRV_NAME,
@@ -858,6 +873,9 @@ index e04d42cc77..a2548822b1 100644
  
  MODULE_DESCRIPTION("SBSA Generic Watchdog Driver");
  MODULE_AUTHOR("Fu Wei <fu.wei@linaro.org>");
+-- 
+2.55.0
+
 From e95f46e4c0e86d36c5c195e5707c4c649c90c955 Mon Sep 17 00:00:00 2001
 From: Bharat Dintakurti <bdintakurti@nvidia.com>
 Date: Sat, 6 Jun 2026 08:51:52 -0700
@@ -981,15 +999,17 @@ Acked-by: Jamie Nguyen <jamien@nvidia.com>
 Acked-by: Carol L Soto <csoto@nvidia.com>
 Acked-by: Nirmoy Das <nirmoyd@nvidia.com>
 Signed-off-by: Brad Figg <bfigg@nvidia.com>
+[omarchy: 7.4 takes the smallest device latency below the CPU wakeup
+limit, so no_constraint is cleared when a device sets one]
 ---
- drivers/pmdomain/governor.c | 11 +++++++++--
- 1 file changed, 9 insertions(+), 2 deletions(-)
+ drivers/pmdomain/governor.c | 14 +++++++++++---
+ 1 file changed, 11 insertions(+), 3 deletions(-)
 
 diff --git a/drivers/pmdomain/governor.c b/drivers/pmdomain/governor.c
-index 96737abbb4..fc86190ca8 100644
+index 38bba24ec..9512afcae 100644
 --- a/drivers/pmdomain/governor.c
 +++ b/drivers/pmdomain/governor.c
-@@ -427,8 +427,10 @@ static bool cpu_power_down_ok(struct dev_pm_domain *pd)
+@@ -460,8 +460,10 @@ static int check_device_qos_latency(struct device *dev, void *data)
  
  static bool cpu_system_power_down_ok(struct dev_pm_domain *pd)
  {
@@ -999,9 +1019,9 @@ index 96737abbb4..fc86190ca8 100644
 +	bool no_constraint;
 +	s64 constraint_ns;
  	int state_idx = genpd->state_count - 1;
- 
- 	if (!(genpd->flags & GENPD_FLAG_CPU_DOMAIN)) {
-@@ -436,12 +438,17 @@ static bool cpu_system_power_down_ok(struct dev_pm_domain *pd)
+ 	s32 min_dev_latency = PM_QOS_RESUME_LATENCY_NO_CONSTRAINT;
+ 	s64 min_dev_latency_ns;
+@@ -471,14 +473,19 @@ static bool cpu_system_power_down_ok(struct dev_pm_domain *pd)
  		return true;
  	}
  
@@ -1009,8 +1029,20 @@ index 96737abbb4..fc86190ca8 100644
 +	constraint_ns = no_constraint ? PM_QOS_RESUME_LATENCY_NO_CONSTRAINT_NS :
 +			(s64)constraint_us * NSEC_PER_USEC;
 +
+ 	genpd_for_each_child(genpd, check_device_qos_latency,
+ 			     &min_dev_latency);
+ 
+ 	/* If device latency < CPU wakeup latency, use it instead */
+ 	if (min_dev_latency != PM_QOS_RESUME_LATENCY_NO_CONSTRAINT) {
+ 		min_dev_latency_ns = (s64)min_dev_latency * NSEC_PER_USEC;
+-		if (min_dev_latency_ns < constraint_ns)
++		if (no_constraint || min_dev_latency_ns < constraint_ns)
+ 			constraint_ns = min_dev_latency_ns;
++		no_constraint = false;
+ 	}
+ 
  	/* Find the deepest state for the latency constraint. */
- 	while (state_idx >= 0) {
+@@ -486,7 +493,8 @@ static bool cpu_system_power_down_ok(struct dev_pm_domain *pd)
  		s64 latency_ns = genpd->states[state_idx].power_off_latency_ns +
  				 genpd->states[state_idx].power_on_latency_ns;
  
@@ -1020,6 +1052,9 @@ index 96737abbb4..fc86190ca8 100644
  			genpd->state_idx = state_idx;
  			return true;
  		}
+-- 
+2.55.0
+
 From e67b10d0eb72bb9885b8b6d953c12b7db7e31ec7 Mon Sep 17 00:00:00 2001
 From: Ishan Shah <ishah@nvidia.com>
 Date: Fri, 4 Sep 2026 21:11:55 +0000

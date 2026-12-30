@@ -1,0 +1,147 @@
+From: Ian Fyffe <kernel@fyffe.ca>
+Date: Tue, 22 Dec 2026 21:44:27 -0500
+Subject: [PATCH] r8169: suspend and resume phylink during system sleep
+
+I noticed SMB transfers topping out at about 12 MB/s after resume on an
+RTL8125B. With Wake-on-LAN disabled, a link that was up at 2.5Gbps
+before suspend to RAM comes back at 100Mbps, and no link change is
+logged across the resume. A 1Gbps link drops to 100Mbps the same way. I
+reproduced this on v7.4, net and net-next, and on a second machine
+running Ubuntu's 7.0 kernel, which has the phylink conversion
+backported.
+
+After resume, mii-tool shows that the PHY only advertises 10Mbps and
+100Mbps modes, although the link partner still offers 1000baseT-FD.
+mii-tool can't show 2.5Gbps, but that mode appears to be lost too, as
+the link doesn't come up at that speed. ethtool still lists the faster
+modes because it reports phylib's copy. Setting the advertisement again
+with ethtool restores 2.5Gbps without taking the interface down.
+
+Before commit 8a3c76523e44 ("r8169: add support for phylink"),
+rtl8169_down() called phy_stop() and rtl8169_up() called phy_start(),
+which makes phylib write the advertisement back to the PHY. These
+functions run during system suspend and resume also. The phylink
+conversion moved the stop and start calls to the close and open paths,
+so with WoL disabled, nothing restores the advertisement on resume. And
+since r8169 sets mac_managed_pm, phylib doesn't do it either.
+
+Call phylink_suspend() and phylink_resume() during system sleep if the
+interface is running. As in v7.3, this stops the PHY before shutting
+down the MAC.
+
+Stopping the PHY clears the link partner's advertisement, which
+phylink_speed_down() needs to reduce the link speed for WoL. Move that
+call out of rtl_prepare_power_down() so that it runs before phylink is
+stopped. Runtime suspend and shutdown still reduce the speed. Closing
+the interface no longer tries to, because phylink was already stopped
+there and the call had no effect.
+
+Pass false for mac_wol even with WoL armed. The PHY is reset on resume,
+so it needs the full restart. With mac_wol set, phylink restored the old
+link state instead, and the carrier stayed up after the cable was pulled
+during sleep. The PHY stays powered for WoL because phy_suspend() leaves
+it alone while wol_enabled is set.
+
+With this patch, the RTL8125B comes back at 2.5Gbps with WoL disabled
+and enabled, and a 1Gbps link comes back at 1Gbps. With WoL enabled, the
+link drops to 10Mbps during sleep and a magic packet still wakes the
+machine, both from sleep and from poweroff. If the cable is pulled
+before or during sleep, the link returns at 2.5Gbps once it is plugged
+back in. I also checked suspending with the interface down and bringing
+it up afterwards. A kernel with CONFIG_PROVE_LOCKING and
+CONFIG_DEBUG_ATOMIC_SLEEP enabled showed no warnings from this code. I
+did not run the networking selftests, as they don't appear to cover
+suspend.
+
+Fixes: 8a3c76523e44 ("r8169: add support for phylink")
+Cc: stable@vger.kernel.org
+Signed-off-by: Ian Fyffe <kernel@fyffe.ca>
+Link: https://lore.kernel.org/r/20261223024427.8663-1-kernel@fyffe.ca
+---
+ drivers/net/ethernet/realtek/r8169_main.c | 30 ++++++++++++++++++++---
+ 1 file changed, 26 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/net/ethernet/realtek/r8169_main.c b/drivers/net/ethernet/realtek/r8169_main.c
+index 0d51ac9123..4aa5075765 100644
+--- a/drivers/net/ethernet/realtek/r8169_main.c
++++ b/drivers/net/ethernet/realtek/r8169_main.c
+@@ -3001,10 +3001,8 @@ static void rtl_prepare_power_down(struct rtl8169_private *tp)
+ 	    tp->mac_version == RTL_GIGA_MAC_VER_33)
+ 		rtl_ephy_write(tp, 0x19, 0xff64);
+ 
+-	if (device_may_wakeup(tp_to_dev(tp))) {
+-		phylink_speed_down(tp->phylink, false);
++	if (device_may_wakeup(tp_to_dev(tp)))
+ 		rtl_wol_enable_rx(tp);
+-	}
+ }
+ 
+ static void rtl_set_tx_config_registers(struct rtl8169_private *tp)
+@@ -5923,6 +5921,16 @@ rtl8169_get_stats64(struct net_device *dev, struct rtnl_link_stats64 *stats)
+ 	pm_runtime_put_noidle(&pdev->dev);
+ }
+ 
++/*
++ * Reduce the link speed for WoL. Must run before phy_stop(), which clears
++ * the link partner's advertisement that phy_speed_down() needs.
++ */
++static void rtl_wol_speed_down(struct rtl8169_private *tp)
++{
++	if (netif_running(tp->dev) && device_may_wakeup(tp_to_dev(tp)))
++		phylink_speed_down(tp->phylink, false);
++}
++
+ static void rtl8169_net_suspend(struct rtl8169_private *tp)
+ {
+ 	netif_device_detach(tp->dev);
+@@ -5951,6 +5959,10 @@ static int rtl8169_suspend(struct device *device)
+ 	struct rtl8169_private *tp = dev_get_drvdata(device);
+ 
+ 	rtnl_lock();
++	rtl_wol_speed_down(tp);
++	/* mac_managed_pm is set, so phylib won't stop the PHY for us */
++	if (netif_running(tp->dev))
++		phylink_suspend(tp->phylink, false);
+ 	rtl8169_net_suspend(tp);
+ 	if (!device_may_wakeup(tp_to_dev(tp)))
+ 		clk_disable_unprepare(tp->clk);
+@@ -5962,6 +5974,7 @@ static int rtl8169_suspend(struct device *device)
+ static int rtl8169_resume(struct device *device)
+ {
+ 	struct rtl8169_private *tp = dev_get_drvdata(device);
++	int ret;
+ 
+ 	if (!device_may_wakeup(tp_to_dev(tp)))
+ 		clk_prepare_enable(tp->clk);
+@@ -5972,7 +5985,14 @@ static int rtl8169_resume(struct device *device)
+ 	if (rtl_is_8116af(tp))
+ 		rtl_lowpower_hidden_functions(tp->pci_dev);
+ 
+-	return rtl8169_runtime_resume(device);
++	ret = rtl8169_runtime_resume(device);
++
++	rtnl_lock();
++	if (netif_running(tp->dev))
++		phylink_resume(tp->phylink);
++	rtnl_unlock();
++
++	return ret;
+ }
+ 
+ static int rtl8169_runtime_suspend(struct device *device)
+@@ -5986,6 +6006,7 @@ static int rtl8169_runtime_suspend(struct device *device)
+ 
+ 	rtnl_lock();
+ 	__rtl8169_set_wol(tp, WAKE_PHY);
++	rtl_wol_speed_down(tp);
+ 	rtl8169_net_suspend(tp);
+ 	rtnl_unlock();
+ 
+@@ -6002,6 +6023,7 @@ static void rtl_shutdown(struct pci_dev *pdev)
+ 	struct rtl8169_private *tp = pci_get_drvdata(pdev);
+ 
+ 	rtnl_lock();
++	rtl_wol_speed_down(tp);
+ 	rtl8169_net_suspend(tp);
+ 	rtnl_unlock();
+ 

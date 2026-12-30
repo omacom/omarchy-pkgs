@@ -1,0 +1,156 @@
+From c1e03c8479e3842c653bed8af143db9bb5653a07 Mon Sep 17 00:00:00 2001
+From: Alexei Starovoitov <ast@kernel.org>
+Date: Sun, 1 Nov 2026 17:46:59 +0000
+Subject: [PATCH] bpf: A lookup in an array is not NULL when the largest key is
+ below max_entries
+
+bpf_map_lookup_elem() in an array or in a per-cpu array returns NULL only
+when the key is not below max_entries. Since commit d2102f2f5d75
+("bpf: verifier: Support eliding map lookup nullness") the verifier knows
+that, but only for a key that is a constant:
+
+  u32 key = cpu & 3;                            /* max_entries is 4 */
+  bpf_map_lookup_elem(&array, &key)->cnt++;
+        R0 invalid mem access 'map_value_or_null'
+
+The counter of a loop is not a constant either. Scalar evolution gives it
+one range for all iterations. Thus the verifier rejects the loop below.
+It accepted the loop, one iteration after the other, before commit
+6ccf49f79327 ("bpf: Use SCEV to widen bounded loops").
+
+  for (i = 0; i < 64; i++) {                    /* max_entries is 64 */
+          key = i;
+          bpf_map_lookup_elem(&array, &key)->cnt = 0;
+  }
+
+The check does not need a constant. It needs to know that the key is below
+max_entries. Use umax of the register that the prog stored to the key.
+
+The stack slot has the range of the 64-bit register. The key has only
+4 bytes, but max_entries is a u32. Thus a value below max_entries fits in
+the key, and the helper reads the same value. All other conditions stay:
+CAP_BPF, a key on the stack at a constant offset, zeros or a store of
+exactly 4 bytes, no BPF_F_INNER_MAP.
+
+The verdict now depends on the range of the key. Thus mark the key as
+precise, as for a constant, but only when it is below max_entries. In the
+other case the verifier examines the prog with NULL and with a pointer, and
+this is correct for each key.
+
+The code of the lookup does not change. It compares the key with
+max_entries at run time, as before.
+
+The verifier does not follow NULL branches that the prog cannot take, and
+removes them as dead code. In sched-ext/scx 29 of 493 progs change, with
+4.2% fewer insns in total. 4 of the 29 need more insns, because states with
+different keys are not equal.
+
+Fixes: 6ccf49f79327 ("bpf: Use SCEV to widen bounded loops")
+Signed-off-by: Alexei Starovoitov <ast@kernel.org>
+Link: https://patch.msgid.link/20261101174700.4086827-2-alexei.starovoitov@gmail.com
+---
+ include/linux/bpf_verifier.h |  2 +-
+ kernel/bpf/verifier.c        | 38 ++++++++++++++++++++++--------------
+ 2 files changed, 24 insertions(+), 16 deletions(-)
+
+diff --git a/include/linux/bpf_verifier.h b/include/linux/bpf_verifier.h
+index 03be8d5ed5..4a514f27f2 100644
+--- a/include/linux/bpf_verifier.h
++++ b/include/linux/bpf_verifier.h
+@@ -1926,7 +1926,7 @@ struct bpf_call_arg_meta {
+ 
+ 	/* Only set by helper */
+ 	u64 msize_max_value;
+-	s64 const_map_key;
++	u64 max_map_key;
+ 	struct btf *ret_btf;
+ 	struct btf_field *kptr_field;
+ };
+diff --git a/kernel/bpf/verifier.c b/kernel/bpf/verifier.c
+index 3ffcd3e84d..62f26149c3 100644
+--- a/kernel/bpf/verifier.c
++++ b/kernel/bpf/verifier.c
+@@ -9630,11 +9630,14 @@ static int check_arg_const_str(struct bpf_verifier_env *env,
+ 	return 0;
+ }
+ 
+-/* Returns constant key value in `value` if possible, else negative error */
+-static int get_constant_map_key(struct bpf_verifier_env *env,
+-				struct bpf_reg_state *key,
+-				u32 key_size,
+-				s64 *value)
++/*
++ * Returns the largest value of the key in `value` if it is below `max_entries`,
++ * else negative error
++ */
++static int get_max_map_key(struct bpf_verifier_env *env,
++			   struct bpf_reg_state *key,
++			   u32 key_size, u32 max_entries,
++			   u64 *value)
+ {
+ 	struct bpf_func_state *state = bpf_func(env, key);
+ 	struct bpf_stack_state *ss;
+@@ -9676,12 +9679,17 @@ static int get_constant_map_key(struct bpf_verifier_env *env,
+ 	if (spill_size != key_size)
+ 		return -EOPNOTSUPP;
+ 
++	/*
++	 * The slot has the range of the 64-bit register that was spilled. A value
++	 * below max_entries fits in the 4 bytes of the key.
++	 */
+ 	reg = &ss->spilled_ptr;
+-	if (!tnum_is_const(reg->var_off))
+-		/* Stack value not statically known */
++	if (reg_umax(reg) >= max_entries)
++		/* The lookup can return NULL: nothing depends on the key */
+ 		return -EOPNOTSUPP;
+ 
+-	/* We are relying on a constant value. So mark as precise
++	/*
++	 * We are relying on the range of the key. So mark as precise
+ 	 * to prevent pruning on it.
+ 	 */
+ 	bpf_bt_set_frame_slot(&env->bt, key->frameno, spi);
+@@ -9689,7 +9697,7 @@ static int get_constant_map_key(struct bpf_verifier_env *env,
+ 	if (err < 0)
+ 		return err;
+ 
+-	*value = reg->var_off.value;
++	*value = reg_umax(reg);
+ 	return 0;
+ }
+ 
+@@ -9872,9 +9880,10 @@ static int check_func_arg(struct bpf_verifier_env *env, u32 arg, u32 slot, u32 p
+ 		if (err)
+ 			return err;
+ 		if (can_elide_value_nullness(meta->map.ptr)) {
+-			err = get_constant_map_key(env, reg, key_size, &meta->const_map_key);
++			err = get_max_map_key(env, reg, key_size, meta->map.ptr->max_entries,
++					      &meta->max_map_key);
+ 			if (err < 0) {
+-				meta->const_map_key = -1;
++				meta->max_map_key = U64_MAX;
+ 				if (err == -EOPNOTSUPP)
+ 					err = 0;
+ 				else
+@@ -12536,8 +12545,8 @@ static int update_loop_inline_state(struct bpf_verifier_env *env, u32 subprogno)
+ }
+ 
+ /* Returns whether or not the given map can potentially elide
+- * lookup return value nullness check. This is possible if the key
+- * is statically known.
++ * lookup return value nullness check. This is possible if the largest
++ * value of the key is statically known.
+  */
+ static bool can_elide_value_nullness(const struct bpf_map *map)
+ {
+@@ -12915,8 +12924,7 @@ static int check_helper_call(struct bpf_verifier_env *env, struct bpf_insn *insn
+ 
+ 		if (func_id == BPF_FUNC_map_lookup_elem &&
+ 		    can_elide_value_nullness(meta.map.ptr) &&
+-		    meta.const_map_key >= 0 &&
+-		    meta.const_map_key < meta.map.ptr->max_entries)
++		    meta.max_map_key < meta.map.ptr->max_entries)
+ 			ret_flag &= ~PTR_MAYBE_NULL;
+ 
+ 		regs[BPF_REG_0].map_ptr = meta.map.ptr;

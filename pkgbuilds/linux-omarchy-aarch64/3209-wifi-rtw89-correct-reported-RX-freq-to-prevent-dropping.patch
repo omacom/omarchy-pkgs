@@ -1,0 +1,146 @@
+From 2e57a53c00d87ecfda5bb6ba4e7e62a5ac5052d0 Mon Sep 17 00:00:00 2001
+From: Ping-Ke Shih <pkshih@realtek.com>
+Date: Mon, 7 Dec 2026 15:10:06 +0800
+Subject: [PATCH] wifi: rtw89: correct reported RX freq to prevent dropping by
+ mac80211
+
+The commit 6d531b9af16e ("wifi: mac80211: rework RX packet handling")
+validates rx_status->freq as frequency of primary channel, or RX packets
+are dropped. However, the firmware of RTL8922A and RTL8922D report center
+channel instead of primary channel once firmware enter power save mode.
+
+The firmware will change to report primary channel as other chips do, but
+we need a workaround to correct the frequency before that. Save the
+code (encoded channel index) of primary and center channels, and recover
+to the code of primary channel if center channel is reported. More, for
+the MCC case, we can't simply recover it, so leave frequency to 0 and
+let mac80211 to check the information.
+
+Fixes: 6d531b9af16e ("wifi: mac80211: rework RX packet handling")
+Reported-by: Catalin Iacob <iacobcatalin@gmail.com>
+Closes: https://lore.kernel.org/linux-wireless/20261203-wifi-breakage-7-4-rc1-v1-1-c11ca35ceb89@gmail.com/
+Signed-off-by: Ping-Ke Shih <pkshih@realtek.com>
+Tested-by: Catalin Iacob <iacobcatalin@gmail.com>
+Link: https://patch.msgid.link/20261207071006.45778-1-pkshih@realtek.com
+---
+ drivers/net/wireless/realtek/rtw89/core.h     |  6 ++++++
+ drivers/net/wireless/realtek/rtw89/rtw8922a.c | 14 +++++++++++++-
+ drivers/net/wireless/realtek/rtw89/rtw8922d.c | 14 +++++++++++++-
+ 3 files changed, 32 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/net/wireless/realtek/rtw89/core.h b/drivers/net/wireless/realtek/rtw89/core.h
+index 0d893b992a..f567954ce2 100644
+--- a/drivers/net/wireless/realtek/rtw89/core.h
++++ b/drivers/net/wireless/realtek/rtw89/core.h
+@@ -6468,6 +6468,11 @@ struct rtw89_chanctx {
+ 	struct rtw89_chanctx_cfg *cfg;
+ };
+ 
++struct rtw89_chan_idx_code {
++	u8 center_ch;
++	u8 primary_ch;
++};
++
+ struct rtw89_edcca_bak {
+ 	u8 a;
+ 	u8 p;
+@@ -7779,6 +7784,7 @@ struct rtw89_dev {
+ 		struct rtw89_tx_stat_info tx_stat;
+ 		struct rtw89_diag_bb diag;
+ 		struct rtw89_phy_path_diff path_diff;
++		struct rtw89_chan_idx_code chan_idx_code;
+ 	} bbs[RTW89_PHY_NUM];
+ 
+ 	struct wiphy_delayed_work track_work;
+diff --git a/drivers/net/wireless/realtek/rtw89/rtw8922a.c b/drivers/net/wireless/realtek/rtw89/rtw8922a.c
+index e483002876..580155429c 100644
+--- a/drivers/net/wireless/realtek/rtw89/rtw8922a.c
++++ b/drivers/net/wireless/realtek/rtw89/rtw8922a.c
+@@ -1491,6 +1491,8 @@ static void rtw8922a_ctrl_ch(struct rtw89_dev *rtwdev,
+ 			     const struct rtw89_chan *chan,
+ 			     enum rtw89_phy_idx phy_idx)
+ {
++	struct rtw89_bb_ctx *bb = rtw89_get_bb_ctx(rtwdev, phy_idx);
++	struct rtw89_chan_idx_code *code = &bb->chan_idx_code;
+ 	static const u32 band_sel[2] = {0x4160, 0x4560};
+ 	u16 central_freq = chan->freq;
+ 	u8 central_ch = chan->channel;
+@@ -1521,7 +1523,10 @@ static void rtw8922a_ctrl_ch(struct rtw89_dev *rtwdev,
+ 	if (band == RTW89_BAND_2G)
+ 		rtw8922a_set_cck_parameters(rtwdev, central_ch, phy_idx);
+ 
+-	chan_idx = rtw89_encode_chan_idx(rtwdev, chan->primary_channel, band);
++	code->center_ch = rtw89_encode_chan_idx(rtwdev, chan->channel, band);
++	code->primary_ch = rtw89_encode_chan_idx(rtwdev, chan->primary_channel, band);
++
++	chan_idx = code->primary_ch;
+ 	rtw89_phy_write32_idx(rtwdev, R_MAC_PIN_SEL, B_CH_IDX_SEG0, chan_idx, phy_idx);
+ }
+ 
+@@ -3020,6 +3025,8 @@ static void rtw8922a_fill_freq_with_ppdu(struct rtw89_dev *rtwdev,
+ 					 struct rtw89_rx_phy_ppdu *phy_ppdu,
+ 					 struct ieee80211_rx_status *status)
+ {
++	struct rtw89_bb_ctx *bb = rtw89_get_bb_ctx(rtwdev, phy_ppdu->phy_idx);
++	struct rtw89_chan_idx_code *code = &bb->chan_idx_code;
+ 	u8 chan_idx = phy_ppdu->chan_idx;
+ 	enum nl80211_band band;
+ 	u8 ch;
+@@ -3027,6 +3034,11 @@ static void rtw8922a_fill_freq_with_ppdu(struct rtw89_dev *rtwdev,
+ 	if (chan_idx == 0)
+ 		return;
+ 
++	if (chan_idx == code->center_ch)
++		chan_idx = code->primary_ch;
++	else if (rtw89_get_entity_mode(rtwdev) == RTW89_ENTITY_MODE_MCC)
++		return;
++
+ 	rtw89_decode_chan_idx(rtwdev, chan_idx, &ch, &band);
+ 	status->freq = ieee80211_channel_to_frequency(ch, band);
+ 	status->band = band;
+diff --git a/drivers/net/wireless/realtek/rtw89/rtw8922d.c b/drivers/net/wireless/realtek/rtw89/rtw8922d.c
+index bdf9bcf2cf..ca180e9bf2 100644
+--- a/drivers/net/wireless/realtek/rtw89/rtw8922d.c
++++ b/drivers/net/wireless/realtek/rtw89/rtw8922d.c
+@@ -1912,6 +1912,8 @@ static void rtw8922d_ctrl_ch(struct rtw89_dev *rtwdev,
+ 			     const struct rtw89_chan *chan,
+ 			     enum rtw89_phy_idx phy_idx)
+ {
++	struct rtw89_bb_ctx *bb = rtw89_get_bb_ctx(rtwdev, phy_idx);
++	struct rtw89_chan_idx_code *code = &bb->chan_idx_code;
+ 	u16 central_freq = chan->freq;
+ 	u8 band = chan->band_type;
+ 	u8 chan_idx;
+@@ -1923,7 +1925,10 @@ static void rtw8922d_ctrl_ch(struct rtw89_dev *rtwdev,
+ 
+ 	rtw8922d_ctrl_ch_core(rtwdev, chan, phy_idx);
+ 
+-	chan_idx = rtw89_encode_chan_idx(rtwdev, chan->primary_channel, band);
++	code->center_ch = rtw89_encode_chan_idx(rtwdev, chan->channel, band);
++	code->primary_ch = rtw89_encode_chan_idx(rtwdev, chan->primary_channel, band);
++
++	chan_idx = code->primary_ch;
+ 	rtw89_phy_write32_idx(rtwdev, R_MAC_PIN_SEL_BE4, B_CH_IDX_SEG0, chan_idx, phy_idx);
+ 
+ 	rtw8922d_set_gain(rtwdev, chan, RF_PATH_A, phy_idx);
+@@ -3560,6 +3565,8 @@ static void rtw8922d_fill_freq_with_ppdu(struct rtw89_dev *rtwdev,
+ 					 struct rtw89_rx_phy_ppdu *phy_ppdu,
+ 					 struct ieee80211_rx_status *status)
+ {
++	struct rtw89_bb_ctx *bb = rtw89_get_bb_ctx(rtwdev, phy_ppdu->phy_idx);
++	struct rtw89_chan_idx_code *encoded = &bb->chan_idx_code;
+ 	u8 chan_idx = phy_ppdu->chan_idx;
+ 	enum nl80211_band band;
+ 	u8 ch;
+@@ -3567,6 +3574,11 @@ static void rtw8922d_fill_freq_with_ppdu(struct rtw89_dev *rtwdev,
+ 	if (chan_idx == 0)
+ 		return;
+ 
++	if (chan_idx == encoded->center_ch)
++		chan_idx = encoded->primary_ch;
++	else if (rtw89_get_entity_mode(rtwdev) == RTW89_ENTITY_MODE_MCC)
++		return;
++
+ 	rtw89_decode_chan_idx(rtwdev, chan_idx, &ch, &band);
+ 	status->freq = ieee80211_channel_to_frequency(ch, band);
+ 	status->band = band;

@@ -1,0 +1,63 @@
+From b915605b2d7faec9ba976cdf22dc19152647237d Mon Sep 17 00:00:00 2001
+From: Boris Burkov <boris@bur.io>
+Date: Thu, 3 Dec 2026 15:36:53 -0800
+Subject: [PATCH] btrfs: add __GFP_NOFAIL to the kvmalloc in split_item
+
+The recent patch
+b2ba99cf6f7b ("btrfs: use kvmalloc() for b-tree split_item()")
+
+improved the behavior of the split_item() allocation for allocations of
+order >= 4. However, we have observed that it seems to regress the
+allocations of order 2 that are more typical for btrfs with 4k page
+size, 16k nodesize and crc32c checksums (split_item gets called from
+btrfs_del_csums only currently)
+
+I believe that this is caused by kvmalloc having a path for failing
+allocations (regardless of order) when fatal_signal_pending() is true on
+the task as checked by vm_area_alloc_pages():
+
+if (!(gfp & __GFP_NOFAIL) && fatal_signal_pending(current))
+        break;
+
+reached by the following callchain:
+kvmalloc(item_size, GFP_NOFS)
+  __kvmalloc_node_noprof()
+    __do_kmalloc_node()
+    __vmalloc_node_range_noprof()
+      __vmalloc_area_node()
+        vm_area_alloc_pages()
+
+This results in an ENOMEM abort similar to the one fixed in the original
+patch:
+
+BTRFS error (device nvme1n1p1 state A): Transaction 35394 aborted (-ENOMEM)
+BTRFS: error (device nvme1n1p1 state A) in btrfs_del_csums:1057: errno=-12 Out of memory
+
+The affected system did not log an allocation error in this case, though, so I do
+not have a stack trace.
+
+I believe we could attempt to also fix this by having a mempool for this
+csum deletion temporary item buffer, but save that for a follow-up since
+this is a narrow fix for an immediate problem.
+
+Fixes: b2ba99cf6f7b ("btrfs: use kvmalloc() for b-tree split_item()")
+Reviewed-by: Qu Wenruo <wqu@suse.com>
+Signed-off-by: Boris Burkov <boris@bur.io>
+Signed-off-by: David Sterba <dsterba@suse.com>
+---
+ fs/btrfs/ctree.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/fs/btrfs/ctree.c b/fs/btrfs/ctree.c
+index a70860bfd1..b05fc297eb 100644
+--- a/fs/btrfs/ctree.c
++++ b/fs/btrfs/ctree.c
+@@ -3943,7 +3943,7 @@ static noinline int split_item(struct btrfs_trans_handle *trans,
+ 	orig_offset = btrfs_item_offset(leaf, path->slots[0]);
+ 	item_size = btrfs_item_size(leaf, path->slots[0]);
+ 
+-	buf = kvmalloc(item_size, GFP_NOFS);
++	buf = kvmalloc(item_size, GFP_NOFS | __GFP_NOFAIL);
+ 	if (!buf)
+ 		return -ENOMEM;
+ 

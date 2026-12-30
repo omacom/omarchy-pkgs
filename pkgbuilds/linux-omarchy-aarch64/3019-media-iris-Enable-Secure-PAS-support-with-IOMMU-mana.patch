@@ -38,14 +38,17 @@ Reviewed-by: Dmitry Baryshkov <dmitry.baryshkov@oss.qualcomm.com>
 Link: https://lore.kernel.org/lkml/20260105-kvmrprocv10-v10-0-022e96815380@oss.qualcomm.com/
 Signed-off-by: Vishnu Reddy <busanna.reddy@oss.qualcomm.com>
 Link: https://lore.kernel.org/all/20261125-glymur-v12-2-5c34dfd73fc2@oss.qualcomm.com
+[omarchy: 7.4 detects the firmware generation after the load, so the
+region stays mapped until then and qcom_mdt_pas_load() takes the place
+of qcom_mdt_load()]
 ---
- drivers/media/platform/qcom/iris/iris_core.h  |  4 ++
- .../media/platform/qcom/iris/iris_firmware.c  | 71 ++++++++++++++++---
- drivers/media/platform/qcom/iris/iris_probe.c | 12 ++++
- 3 files changed, 76 insertions(+), 11 deletions(-)
+ drivers/media/platform/qcom/iris/iris_core.h     |  4 ++
+ drivers/media/platform/qcom/iris/iris_firmware.c | 71 ++++++++++++++++++++----
+ drivers/media/platform/qcom/iris/iris_probe.c    | 12 ++++
+ 3 files changed, 75 insertions(+), 12 deletions(-)
 
 diff --git a/drivers/media/platform/qcom/iris/iris_core.h b/drivers/media/platform/qcom/iris/iris_core.h
-index a0161a064..1cddb795b 100644
+index a0161a0..1cddb79 100644
 --- a/drivers/media/platform/qcom/iris/iris_core.h
 +++ b/drivers/media/platform/qcom/iris/iris_core.h
 @@ -43,6 +43,8 @@ struct qcom_ubwc_cfg_data;
@@ -67,7 +70,7 @@ index a0161a064..1cddb795b 100644
  	int					irq;
  	struct v4l2_device			v4l2_dev;
 diff --git a/drivers/media/platform/qcom/iris/iris_firmware.c b/drivers/media/platform/qcom/iris/iris_firmware.c
-index ea9654dd6..bb3b888f6 100644
+index 21f57d3..cfaf6c1 100644
 --- a/drivers/media/platform/qcom/iris/iris_firmware.c
 +++ b/drivers/media/platform/qcom/iris/iris_firmware.c
 @@ -6,6 +6,7 @@
@@ -78,16 +81,32 @@ index ea9654dd6..bb3b888f6 100644
  #include <linux/of_address.h>
  #include <linux/of_reserved_mem.h>
  #include <linux/soc/qcom/mdt_loader.h>
-@@ -14,13 +15,16 @@
+@@ -14,6 +15,7 @@
  #include "iris_firmware.h"
  
  #define IRIS_PAS_ID				9
 +#define IRIS_FIRMWARE_START_ADDR		0
  
- #define MAX_FIRMWARE_NAME_SIZE	128
+ /* Detect Gen2 firmware by scanning the blob for:
+  *   QC_IMAGE_VERSION_STRING=<version>
+@@ -134,11 +136,11 @@ static const struct firmware *iris_load_firmware(struct iris_core *core,
  
- static int iris_load_fw_to_memory(struct iris_core *core, const char *fw_name)
+ /*
+  * Detect the firmware generation and publish the descriptor. Run only after
+- * qcom_mdt_load() has succeeded, so the driver commits to a HFI generation
++ * qcom_mdt_pas_load() has succeeded, so the driver commits to a HFI generation
+  * only for a firmware image that has actually been loaded.
+  *
+  * The generation is detected from the loaded image (@data / @size point at the
+- * reserved memory region populated by qcom_mdt_load()) rather than from the
++ * reserved memory region populated by qcom_mdt_pas_load()) rather than from the
+  * request_firmware() blob: for a split .mdt the latter holds only the ELF
+  * headers, while QC_IMAGE_VERSION_STRING lives in the .bNN data segments.
+  *
+@@ -174,8 +176,10 @@ static void iris_detect_firmware(struct iris_core *core, const char *fw_name,
+ static int iris_load_fw_to_memory(struct iris_core *core)
  {
+ 	const struct iris_firmware_desc *desc = NULL;
 +	struct device *fw_dev = core->fw_dev ? core->fw_dev : core->dev;
  	const struct firmware *firmware = NULL;
 -	struct device *dev = core->dev;
@@ -95,10 +114,10 @@ index ea9654dd6..bb3b888f6 100644
 +	struct iommu_domain *domain;
  	struct resource res;
  	phys_addr_t mem_phys;
- 	size_t res_size;
-@@ -31,14 +35,21 @@ static int iris_load_fw_to_memory(struct iris_core *core, const char *fw_name)
- 	if (strlen(fw_name) >= MAX_FIRMWARE_NAME_SIZE - 4)
- 		return -EINVAL;
+ 	const char *fw_name;
+@@ -184,13 +188,20 @@ static int iris_load_fw_to_memory(struct iris_core *core)
+ 	void *mem_virt;
+ 	int ret;
  
 -	ret = of_reserved_mem_region_to_resource(dev->of_node, 0, &res);
 +	ret = of_reserved_mem_region_to_resource(core->dev->of_node, 0, &res);
@@ -108,7 +127,6 @@ index ea9654dd6..bb3b888f6 100644
  	mem_phys = res.start;
  	res_size = resource_size(&res);
  
--	ret = request_firmware(&firmware, fw_name, dev);
 +	if (!core->pas_ctx) {
 +		ctx = devm_qcom_pas_context_alloc(core->dev, IRIS_PAS_ID, mem_phys, res_size);
 +		if (IS_ERR(ctx))
@@ -116,22 +134,22 @@ index ea9654dd6..bb3b888f6 100644
 +		core->pas_ctx = ctx;
 +	}
 +
-+	ret = request_firmware(&firmware, fw_name, core->dev);
- 	if (ret)
- 		return ret;
+ 	firmware = iris_load_firmware(core, &fw_name, &desc);
+ 	if (IS_ERR(firmware))
+ 		return PTR_ERR(firmware);
+@@ -209,19 +220,44 @@ static int iris_load_fw_to_memory(struct iris_core *core)
  
-@@ -54,16 +65,43 @@ static int iris_load_fw_to_memory(struct iris_core *core, const char *fw_name)
- 		goto err_release_fw;
- 	}
+ 	memset(mem_virt, 0, res_size);
  
 -	ret = qcom_mdt_load(dev, firmware, fw_name,
 -			    IRIS_PAS_ID, mem_virt, mem_phys, res_size, NULL);
 -
-+	memset(mem_virt, 0, res_size);
- 	memunmap(mem_virt);
-+
 +	core->pas_ctx->use_tzmem = !!core->fw_dev;
 +	ret = qcom_mdt_pas_load(core->pas_ctx, firmware, fw_name, NULL);
+ 	if (!ret)
+ 		iris_detect_firmware(core, fw_name, mem_virt, res_size, desc);
+ 
+ 	memunmap(mem_virt);
 +	if (ret)
 +		goto err_release_fw;
 +
@@ -167,8 +185,8 @@ index ea9654dd6..bb3b888f6 100644
  int iris_fw_load(struct iris_core *core)
  {
  	const struct tz_cp_config *cp_config;
-@@ -81,10 +119,10 @@ int iris_fw_load(struct iris_core *core)
- 		return -ENOMEM;
+@@ -233,10 +269,10 @@ int iris_fw_load(struct iris_core *core)
+ 		return ret;
  	}
  
 -	ret = qcom_pas_auth_and_reset(IRIS_PAS_ID);
@@ -180,7 +198,7 @@ index ea9654dd6..bb3b888f6 100644
  	}
  
  	for (i = 0; i < core->iris_platform_data->tz_cp_config_data_size; i++) {
-@@ -95,17 +133,28 @@ int iris_fw_load(struct iris_core *core)
+@@ -247,17 +283,28 @@ int iris_fw_load(struct iris_core *core)
  						     cp_config->cp_nonpixel_size);
  		if (ret) {
  			dev_err(core->dev, "qcom_scm_mem_protect_video_var failed: %d\n", ret);
@@ -190,14 +208,14 @@ index ea9654dd6..bb3b888f6 100644
  		}
  	}
  
-+	return 0;
+ 	return 0;
 +
 +err_pas_shutdown:
 +	qcom_pas_shutdown(IRIS_PAS_ID);
 +err_unmap:
 +	iris_fw_iommu_unmap(core);
 +
- 	return ret;
++	return ret;
  }
  
  int iris_fw_unload(struct iris_core *core)
@@ -213,7 +231,7 @@ index ea9654dd6..bb3b888f6 100644
  
  int iris_set_hw_state(struct iris_core *core, bool resume)
 diff --git a/drivers/media/platform/qcom/iris/iris_probe.c b/drivers/media/platform/qcom/iris/iris_probe.c
-index 54e680f6c..deac43f9a 100644
+index 3900a6b..d37f10d 100644
 --- a/drivers/media/platform/qcom/iris/iris_probe.c
 +++ b/drivers/media/platform/qcom/iris/iris_probe.c
 @@ -257,8 +257,18 @@ static int iris_init_cb_devs(struct iris_core *core)
@@ -245,5 +263,5 @@ index 54e680f6c..deac43f9a 100644
  		platform_device_unregister(to_platform_device(core->p_dev));
  	if (core->np_dev)
 -- 
-2.56.1
+2.55.0
 
