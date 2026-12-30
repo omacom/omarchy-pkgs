@@ -237,6 +237,82 @@ printf 'SOMETHING-ELSE' >"$fixed"
 [[ $("$tool") != *"by hand"* && $(<"$fixed") == SOMETHING-ELSE ]] || fail "leaves other firmware put there by hand"
 echo "ok - never touches firmware put there by hand"
 
+# On x86 a compressed file by hand comes before linux-firmware's compressed one. On ARM
+# linux-firmware's plain file comes first.
+rm "$fixed" "$amss"
+printf 'NEWER' | zstd -q >"$amss.zst"
+printf 'WORKING' | zstd -q >"$fixed.zst"
+out=$("$tool")
+[[ -e $fixed.zst && $out == *"$fixed.zst was put there by hand"* ]] ||
+  fail "says when compressed firmware put there by hand can go"
+rm "$amss.zst"
+printf 'BROKEN' >"$amss"
+"$tool" >/dev/null
+printf 'NEWER' | zstd -q >"$amss.zst"
+rm "$amss"
+out=$("$tool" --check)
+[[ $out == *"removing $fixed:"* && $out == *"$fixed.zst was put there by hand"* ]] ||
+  fail "--check sees the compressed file behind its own copy"
+out=$("$tool")
+[[ ! -e $fixed && -e $fixed.zst && $out == *"$fixed.zst was put there by hand"* ]] ||
+  fail "removes its own copy and names the compressed file by hand"
+rm "$amss.zst"
+printf 'NEWER' >"$amss"
+[[ $("$tool") != *"by hand"* ]] || fail "says nothing about a compressed file the kernel does not load"
+printf 'damaged' >"$fixed.zst"
+rm "$amss"
+printf 'NEWER' | zstd -q >"$amss.zst"
+[[ $("$tool") == *"cannot decompress $fixed.zst"* ]] || fail "names a damaged file put there by hand"
+rm "$amss.zst" "$fixed.zst"
+echo "ok - sees compressed firmware put there by hand"
+
+# A damaged linux-firmware file does not stop the tool, and it still knows its copies.
+printf 'BROKEN' >"$amss"
+printf 'damaged' >"$(dirname "$amss")/board-2.bin.zst"
+out=$("$tool") || fail "a damaged board-2.bin does not stop the tool"
+[[ $(<"$fixed") == WORKING && $out == *"cannot read ath11k/WCN6855/hw2.1/board-2.bin"* ]] ||
+  fail "installs the working firmware next to a damaged board-2.bin"
+rm "$amss" "$(dirname "$amss")/board-2.bin.zst"
+printf 'damaged' >"$amss.zst"
+out=$("$tool") || fail "a damaged amss.bin does not stop the tool"
+[[ $(<"$fixed") == WORKING && $out == *"cannot decompress $amss.zst"* ]] ||
+  fail "keeps its copy while linux-firmware's file is damaged"
+rm "$amss.zst"
+printf 'NEWER' >"$amss"
+"$tool" >/dev/null
+[[ ! -e $fixed ]] || fail "removes its copy after a damaged file is replaced"
+echo "ok - gets past damaged files and still knows its copies"
+
+# Whatever stops the tool, the copies made until then are recorded.
+printf 'BROKEN' >"$amss"
+mkdir -p "$scratch/fw/ath11k/WCN6855/hw2.2"
+printf 'BROKEN' >"$scratch/fw/ath11k/WCN6855/hw2.2/amss.bin"
+cp "$ATH12K_BOARD_FIXES" "$scratch/one-fix"
+sed 's|hw2.1/amss.bin|hw2.2/amss.bin|; s|shipped/working|shipped/missing|' "$scratch/one-fix" >>"$ATH12K_BOARD_FIXES"
+! "$tool" >/dev/null 2>&1 || fail "stops at a replacement that is missing"
+[[ $(<"$fixed") == WORKING ]] || fail "installs the first of two fixes"
+cp "$scratch/one-fix" "$ATH12K_BOARD_FIXES"
+printf 'NEWER' >"$amss"
+"$tool" >/dev/null
+[[ ! -e $fixed ]] || fail "removes a copy made by a run that stopped"
+echo "ok - records each copy as it makes it"
+
+# Dropping a fix from the list removes its copy, but not one that changed since.
+printf 'BROKEN' >"$amss"
+"$tool" >/dev/null
+[[ $(<"$fixed") == WORKING ]] || fail "installs the fix before it is dropped"
+: >"$ATH12K_BOARD_FIXES"
+[[ $("$tool" --check) == *"removing $fixed"* && -e $fixed ]] || fail "--check says a dropped fix goes"
+"$tool" >/dev/null
+[[ ! -e $fixed && ! -s $ATH12K_BOARD_STATE ]] || fail "removes the copy of a fix dropped from the list"
+cp "$scratch/one-fix" "$ATH12K_BOARD_FIXES"
+"$tool" >/dev/null
+printf 'SOMETHING-ELSE' >"$fixed"
+: >"$ATH12K_BOARD_FIXES"
+"$tool" >/dev/null
+[[ $(<"$fixed") == SOMETHING-ELSE ]] || fail "leaves a dropped fix's file that changed since"
+echo "ok - removes the copy of a fix dropped from the list"
+
 # The fix list it ships reads, and names files the package installs.
 while read -r _ _ _ _ replacement; do
   name=${replacement##*/}

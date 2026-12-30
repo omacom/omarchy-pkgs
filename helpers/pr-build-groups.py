@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Group coupled rebuild_in_pr PR builds and stage per-package outputs."""
+"""Group coupled rebuild_on PR builds and stage per-package outputs."""
 
 from __future__ import annotations
 
@@ -9,26 +9,51 @@ import os
 import shutil
 import subprocess
 import sys
+import heapq
 import tarfile
 from collections import defaultdict, deque
 from pathlib import Path
 
-MAX_GROUP_SLOTS = 4
+MAX_GROUP_SLOTS = 8
 DEFAULT_RUNNERS = {'["ubuntu-24.04-arm"]', '["ubuntu-latest"]', '["self-hosted","omarchy-builder"]'}
 
 
-def _load_in_pr_edges(pkgbuilds: Path) -> dict[str, list[str]]:
+def _load_rebuild_edges(pkgbuilds: Path) -> dict[str, list[str]]:
     edges: dict[str, list[str]] = {}
     for meta_path in sorted(pkgbuilds.glob("*/.omarchy/package.json")):
         try:
             data = json.loads(meta_path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             raise SystemExit(f"pr-build-groups: unreadable {meta_path}: {exc}") from exc
-        if isinstance(data, dict) and data.get("rebuild_in_pr") is True:
+        if isinstance(data, dict):
             triggers = [t for t in (data.get("rebuild_on") or []) if isinstance(t, str) and t]
             if triggers:
                 edges[meta_path.parent.parent.name] = triggers
     return edges
+
+
+def _topo_sort_group(comp: list[str], rebuild_edges: dict[str, list[str]]) -> list[str]:
+    members = set(comp)
+    indeg: dict[str, int] = {p: 0 for p in members}
+    dependents: dict[str, list[str]] = {p: [] for p in members}
+    for pkg in sorted(members):
+        for trig in sorted(set(rebuild_edges.get(pkg, ()))):
+            if trig in members and trig != pkg:
+                dependents[trig].append(pkg)
+                indeg[pkg] += 1
+    ready = [p for p, d in indeg.items() if d == 0]
+    heapq.heapify(ready)
+    ordered: list[str] = []
+    while ready:
+        cur = heapq.heappop(ready)
+        ordered.append(cur)
+        for nxt in dependents[cur]:
+            indeg[nxt] -= 1
+            if indeg[nxt] == 0:
+                heapq.heappush(ready, nxt)
+    if len(ordered) < len(members):
+        raise SystemExit(f"pr-build-groups: rebuild_on cycle in {sorted(members - set(ordered))}")
+    return ordered
 
 
 def _choose_runner(entries: list[dict]) -> str:
@@ -40,7 +65,9 @@ def _choose_runner(entries: list[dict]) -> str:
 def cmd_plan(args: argparse.Namespace) -> int:
     entries: list[dict] = list(json.loads(args.matrix_json).get("include") or [])
     reused_map: dict[str, str] = json.loads(args.reused_json)
-    in_pr_edges = _load_in_pr_edges(Path(args.pkgbuilds))
+    targets = json.loads(args.signing_targets_json or os.environ.get("OMARCHY_SIGNING_TARGETS_JSON") or "{}")
+    module_keys = {(m["package"], m["arch"]) for m in (targets.get("modules") or []) if isinstance(m, dict) and m.get("package") and m.get("arch")}
+    rebuild_edges = _load_rebuild_edges(Path(args.pkgbuilds))
 
     by_arch: dict[str, dict[str, dict]] = defaultdict(dict)
     for entry in entries:
@@ -52,11 +79,11 @@ def cmd_plan(args: argparse.Namespace) -> int:
 
     for arch, pkg_map in by_arch.items():
         adj: dict[str, set[str]] = {p: set() for p in pkg_map}
-        for pkg, triggers in in_pr_edges.items():
-            if pkg not in pkg_map:
+        for pkg, triggers in rebuild_edges.items():
+            if pkg not in pkg_map or (pkg, arch) in module_keys:
                 continue
             for trig in triggers:
-                if trig not in pkg_map or trig == pkg:
+                if trig not in pkg_map or trig == pkg or (trig, arch) in module_keys:
                     continue
                 for field in ("builder_arch", "channels"):
                     if pkg_map[pkg].get(field) != pkg_map[trig].get(field):
@@ -81,7 +108,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
             if len(comp) > MAX_GROUP_SLOTS:
                 raise SystemExit(f"pr-build-groups: group on {arch} has {len(comp)} packages (max {MAX_GROUP_SLOTS}): {sorted(comp)}")
             if len(comp) > 1:
-                comp.sort()
+                comp = _topo_sort_group(comp, rebuild_edges)
 
             all_reused = all(bool(reused_map.get(f"{p}:{arch}")) for p in comp)
             for p in comp:
@@ -181,12 +208,13 @@ def cmd_stage(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Plan and stage grouped rebuild_in_pr PR builds.")
+    parser = argparse.ArgumentParser(description="Plan and stage grouped rebuild_on PR builds.")
     sub = parser.add_subparsers(dest="cmd", required=True)
     p_plan = sub.add_parser("plan")
     p_plan.add_argument("--pkgbuilds", required=True)
     p_plan.add_argument("--matrix-json", required=True)
     p_plan.add_argument("--reused-json", default="{}")
+    p_plan.add_argument("--signing-targets-json", default="")
     p_plan.set_defaults(func=cmd_plan)
 
     p_stage = sub.add_parser("stage")
