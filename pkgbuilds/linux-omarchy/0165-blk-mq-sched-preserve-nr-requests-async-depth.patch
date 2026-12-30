@@ -1,0 +1,134 @@
+diff --git a/block/blk-mq-sched.c b/block/blk-mq-sched.c
+--- a/block/blk-mq-sched.c
++++ b/block/blk-mq-sched.c
+@@ -552,12 +552,12 @@
+ int blk_mq_alloc_sched_res(struct request_queue *q,
+ 		struct elevator_type *type,
+ 		struct elevator_resources *res,
+-		unsigned int nr_hw_queues)
++		unsigned int nr_hw_queues,
++		unsigned int nr_requests)
+ {
+ 	struct blk_mq_tag_set *set = q->tag_set;
+ 
+-	res->et = blk_mq_alloc_sched_tags(set, nr_hw_queues,
+-			blk_mq_default_nr_requests(set));
++	res->et = blk_mq_alloc_sched_tags(set, nr_hw_queues, nr_requests);
+ 	if (!res->et)
+ 		return -ENOMEM;
+ 
+@@ -595,7 +595,8 @@
+ 			}
+ 
+ 			ret = blk_mq_alloc_sched_res(q, q->elevator->type,
+-					&ctx->res, nr_hw_queues);
++					&ctx->res, nr_hw_queues,
++					q->nr_requests);
+ 			if (ret)
+ 				goto out_unwind;
+ 		}
+diff --git a/block/blk-mq-sched.h b/block/blk-mq-sched.h
+--- a/block/blk-mq-sched.h
++++ b/block/blk-mq-sched.h
+@@ -28,7 +28,8 @@
+ int blk_mq_alloc_sched_res(struct request_queue *q,
+ 		struct elevator_type *type,
+ 		struct elevator_resources *res,
+-		unsigned int nr_hw_queues);
++		unsigned int nr_hw_queues,
++		unsigned int nr_requests);
+ int blk_mq_alloc_sched_res_batch(struct xarray *elv_tbl,
+ 		struct blk_mq_tag_set *set, unsigned int nr_hw_queues);
+ int blk_mq_alloc_sched_ctx_batch(struct xarray *elv_tbl,
+diff --git a/block/blk-mq.c b/block/blk-mq.c
+--- a/block/blk-mq.c
++++ b/block/blk-mq.c
+@@ -5155,7 +5155,7 @@
+ 		 * taken above later.
+ 		 */
+ 		ctx->type = q->elevator->type;
+-		elevator_set_none(q);
++		ctx->async_depth = elevator_set_none(q);
+ 	}
+ 	return 0;
+ }
+diff --git a/block/blk.h b/block/blk.h
+--- a/block/blk.h
++++ b/block/blk.h
+@@ -375,7 +375,7 @@
+ void elv_update_nr_hw_queues(struct request_queue *q,
+ 		struct elv_change_ctx *ctx);
+ void elevator_set_default(struct request_queue *q);
+-void elevator_set_none(struct request_queue *q);
++unsigned int elevator_set_none(struct request_queue *q);
+ 
+ ssize_t part_size_show(struct device *dev, struct device_attribute *attr,
+ 		char *buf);
+diff --git a/block/elevator.c b/block/elevator.c
+--- a/block/elevator.c
++++ b/block/elevator.c
+@@ -578,6 +578,8 @@
+ 
+ 	if (q->elevator) {
+ 		ctx->old = q->elevator;
++		if (!new_e)
++			ctx->async_depth = q->async_depth;
+ 		elevator_exit(q);
+ 	}
+ 
+@@ -676,7 +678,8 @@
+ 
+ 	if (strncmp(ctx->name, "none", 4)) {
+ 		ret = blk_mq_alloc_sched_res(q, ctx->type, &ctx->res,
+-				set->nr_hw_queues);
++				set->nr_hw_queues,
++				blk_mq_default_nr_requests(set));
+ 		if (ret)
+ 			return ret;
+ 	}
+@@ -725,6 +728,15 @@
+ 		mutex_lock(&q->elevator_lock);
+ 		/* force to reattach elevator after nr_hw_queue is updated */
+ 		ret = elevator_switch(q, ctx);
++		if (!ret && ctx->async_depth) {
++			/*
++			 * ->init_sched() set the default async_depth for
++			 * q->nr_requests, put back what the queue had.
++			 */
++			q->async_depth = min(ctx->async_depth, q->nr_requests);
++			if (ctx->type->ops.depth_updated)
++				ctx->type->ops.depth_updated(q);
++		}
+ 		mutex_unlock(&q->elevator_lock);
+ 	}
+ 	blk_mq_unfreeze_queue_nomemrestore(q);
+@@ -781,7 +793,7 @@
+ 	elevator_put(ctx.type);
+ }
+ 
+-void elevator_set_none(struct request_queue *q)
++unsigned int elevator_set_none(struct request_queue *q)
+ {
+ 	struct elv_change_ctx ctx = {
+ 		.name	= "none",
+@@ -791,6 +803,8 @@
+ 	err = elevator_change(q, &ctx);
+ 	if (err < 0)
+ 		pr_warn("%s: set none elevator failed %d\n", __func__, err);
++
++	return ctx.async_depth;
+ }
+ 
+ static void elv_iosched_load_module(const char *elevator_name)
+diff --git a/block/elevator.h b/block/elevator.h
+--- a/block/elevator.h
++++ b/block/elevator.h
+@@ -54,6 +54,8 @@
+ 	struct elevator_type *type;
+ 	/* store elevator resources */
+ 	struct elevator_resources res;
++	/* async_depth to restore after an nr_hw_queues update */
++	unsigned int async_depth;
+ };
+ 
+ struct elevator_mq_ops {
