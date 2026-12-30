@@ -20,7 +20,11 @@ class KernelRecipeTests(unittest.TestCase):
     def test_command_line_bindgen_wins_over_kbuild_assignment_in_every_phase(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            (root / 'Makefile').write_text('BINDGEN = ignored-system-bindgen\nprobe:\n\t@echo $(BINDGEN)\n\t@echo $$RUSTUP_TOOLCHAIN\n\t@echo $$RUSTFMT\n')
+            (root / 'Makefile').write_text(
+                'BINDGEN = ignored-system-bindgen\n'
+                'RUSTFMT = rustfmt\n'
+                'export RUSTFMT\n'
+                'probe:\n\t@echo $(BINDGEN)\n\t@echo $$RUSTUP_TOOLCHAIN\n\t@echo $$RUSTFMT\n')
             recipe = ROOT / 'pkgbuilds/linux-aurora/PKGBUILD'
             result = shell('source "$1"; srcdir="$2"; rustup() { [[ "$*" == "which --toolchain 1.99.0 rustfmt" ]] && echo /qualified/rustfmt; }; _make -s -f "$2/Makefile" probe', recipe, root)
             self.assertEqual(result.returncode, 0, result.stderr)
