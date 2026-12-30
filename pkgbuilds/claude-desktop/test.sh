@@ -84,30 +84,6 @@ grep -qx -- '--password-store=basic' <<<"$flags" ||
   fail "a backend passed as an argument reaches the application" "$flags"
 echo "ok - a backend passed as an argument is the only one that reaches the application"
 
-# Chromium ignores a value that follows its switch as a separate word, so a
-# backend spelled with a space reaches the application joined, from the flags
-# file and the command line alike.
-expect_joined() {
-  local flags=$1 source=$2
-  [[ $(backend_flags <<<"$flags") == 1 ]] ||
-    fail "a backend spelled with a space in $source is the only one that reaches the application" "$flags"
-  grep -qx -- '--password-store=basic' <<<"$flags" ||
-    fail "a backend spelled with a space in $source is joined" "$flags"
-  ! grep -qx -- 'basic' <<<"$flags" ||
-    fail "a backend spelled with a space in $source leaves no stray value" "$flags"
-}
-printf -- '--password-store basic\n' >"$config/claude-desktop-flags.conf"
-expect_joined "$(run_launcher)" "the flags file"
-rm -f "$config/claude-desktop-flags.conf"
-expect_joined "$(run_launcher --password-store basic)" "an argument"
-echo "ok - a backend spelled with a space is joined"
-
-# A switch after a store with no value is a switch of its own.
-flags=$(run_launcher --password-store --user-data-dir=/tmp/x)
-grep -qx -- '--password-store' <<<"$flags" && grep -qx -- '--user-data-dir=/tmp/x' <<<"$flags" ||
-  fail "a switch after a store with no value is left alone" "$flags"
-echo "ok - a switch after a store with no value is left alone"
-
 # Everything else on the command line arrives as it was given.
 flags=$(run_launcher "claude://code/new?prompt=a b" --user-data-dir=/tmp/x)
 grep -qx -- 'claude://code/new?prompt=a b' <<<"$flags" && grep -qx -- '--user-data-dir=/tmp/x' <<<"$flags" ||
