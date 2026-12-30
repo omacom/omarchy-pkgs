@@ -189,6 +189,12 @@ chmod +x "$SIMUROOT/bin/simulate-world"
 before_u=$(entries)
 ! "$SIMUROOT/bin/unpublish-packages" --remote "$REMOTE" --simulate-world --mirror edge --arch x86_64 omega >"$T/out" 2>&1 \
   && grep -q 'Refusing upload: world simulation failed' "$T/out" \
-  && ! grep -q -- '--allow-pending-rebuilds' "$T/sim-unpub-args" \
+  && grep -q -- '--allow-pending-rebuilds' "$T/sim-unpub-args" \
   && [[ "$(entries)" == "$before_u" ]] \
-  && pass "--simulate-world failure refuses unpublish upload" || fail "unpublish --simulate-world refusal"
+  && pass "--simulate-world on edge passes --allow-pending-rebuilds and refuses on failure" || fail "unpublish edge --simulate-world refusal"
+
+"$ROOT/bin/publish-artifact" --remote "$REMOTE" --mirror rc --arch x86_64 --init "$(mkpkg omega-rc)" >/dev/null
+! "$SIMUROOT/bin/unpublish-packages" --remote "$REMOTE" --simulate-world --mirror rc --arch x86_64 omega-rc >"$T/out" 2>&1 \
+  && grep -q 'Refusing upload: world simulation failed' "$T/out" \
+  && ! grep -q -- '--allow-pending-rebuilds' "$T/sim-unpub-args" \
+  && pass "--simulate-world on rc does not pass --allow-pending-rebuilds" || fail "unpublish rc --simulate-world refusal"
