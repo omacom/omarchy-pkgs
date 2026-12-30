@@ -1,0 +1,150 @@
+--- a/src/config/lua/bindings/LuaBindingsConfigRules.cpp
++++ b/src/config/lua/bindings/LuaBindingsConfigRules.cpp
+@@ -112,7 +112,7 @@
+          }},
+         {"bitdepth", []() -> ILuaConfigValue* { return new CLuaConfigInt(8); },
+          [](ILuaConfigValue* v, CMonitorRuleParser& p) {
+-             p.rule().m_enable10bit = *sc<const Config::INTEGER*>(v->data()) == 10;
++             p.parseBitdepth(std::to_string(*sc<const Config::INTEGER*>(v->data())));
+              return true;
+          }},
+         {"cm", []() -> ILuaConfigValue* { return new CLuaConfigString("srgb"); },
+--- a/src/config/shared/monitor/MonitorRule.cpp
++++ b/src/config/shared/monitor/MonitorRule.cpp
+@@ -9,7 +9,7 @@
+     const auto SAME_RES          = m_resolution == other.m_resolution;
+     const auto SAME_REFRESH      = m_refreshRate == other.m_refreshRate;
+     const auto SAME_SCALE        = m_scale == other.m_scale; // scale is hard due to checks
+-    const auto SAME_BITNESS      = other.m_enable10bit == m_enable10bit;
++    const auto SAME_BITNESS      = other.m_bitDepth == m_bitDepth;
+     const auto SAME_DRM_MODELINE = !std::memcmp(&m_drmMode, &other.m_drmMode, sizeof(m_drmMode));
+     const auto SAME_ENABLED      = other.m_disabled == m_disabled;
+ 
+--- a/src/config/shared/monitor/MonitorRule.hpp
++++ b/src/config/shared/monitor/MonitorRule.hpp
+@@ -47,7 +47,7 @@
+         bool                         m_disabled      = false;
+         wl_output_transform          m_transform     = WL_OUTPUT_TRANSFORM_NORMAL;
+         std::string                  m_mirrorOf      = "";
+-        bool                         m_enable10bit   = false;
++        uint8_t                      m_bitDepth      = 8;
+         NCMType::eCMType             m_cmType        = NCMType::CM_SRGB;
+         NTransferFunction::eTF       m_sdrEotf       = NTransferFunction::TF_DEFAULT;
+         float                        m_sdrSaturation = 1.F; // SDR -> HDR
+--- a/src/config/shared/monitor/Parser.cpp
++++ b/src/config/shared/monitor/Parser.cpp
+@@ -229,7 +229,15 @@
+ }
+ 
+ bool CMonitorRuleParser::parseBitdepth(const std::string& value) {
+-    m_rule.m_enable10bit = value == "10";
++    int v = 8;
++    try {
++        v = std::stoi(value);
++    } catch (...) {
++        v = 8;
++    }
++    if (v != 8 && v != 10 && v != 12 && v != 16)
++        v = 8;
++    m_rule.m_bitDepth = static_cast<uint8_t>(v);
+     return true;
+ }
+ 
+--- a/src/helpers/Format.cpp
++++ b/src/helpers/Format.cpp
+@@ -173,6 +173,8 @@
+         case DRM_FORMAT_XBGR2101010: return DRM_FORMAT_ABGR2101010;
+         case DRM_FORMAT_RGBX1010102: return DRM_FORMAT_RGBA1010102;
+         case DRM_FORMAT_BGRX1010102: return DRM_FORMAT_BGRA1010102;
++        case DRM_FORMAT_XBGR16161616: return DRM_FORMAT_ABGR16161616;
++        case DRM_FORMAT_XBGR16161616F: return DRM_FORMAT_ABGR16161616F;
+         default: return 0;
+     }
+ }
+--- a/src/output/Monitor.cpp
++++ b/src/output/Monitor.cpp
+@@ -966,18 +966,26 @@
+ 
+     m_pixelSize = m_size;
+ 
+-    m_output->state->setMaxBpc(RULE->m_enable10bit ? 10 : 8);
++    m_output->state->setMaxBpc(RULE->m_bitDepth >= 12  ? RULE->m_bitDepth :
++                               RULE->m_bitDepth >= 10 ? 10 :
++                                                         8);
+ 
++    static constexpr auto formats16bit =
++        std::to_array<uint32_t>({DRM_FORMAT_XBGR16161616, DRM_FORMAT_XRGB16161616, DRM_FORMAT_ABGR16161616, DRM_FORMAT_ARGB16161616});
+     static constexpr auto formats10bit =
+         std::to_array<uint32_t>({DRM_FORMAT_XRGB2101010, DRM_FORMAT_XBGR2101010, DRM_FORMAT_ARGB2101010, DRM_FORMAT_ABGR2101010});
+     static constexpr auto formats8bit =
+         std::to_array<uint32_t>({DRM_FORMAT_XRGB8888, DRM_FORMAT_XBGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_ABGR8888});
+ 
+-    const bool            set10bit = RULE->m_enable10bit && trySetFormat(formats10bit);
+-    if (!set10bit)
++    bool setHighBit = false;
++    if (RULE->m_bitDepth >= 12)
++        setHighBit = trySetFormat(formats16bit);
++    if (!setHighBit && RULE->m_bitDepth >= 10)
++        setHighBit = trySetFormat(formats10bit);
++    if (!setHighBit)
+         trySetFormat(formats8bit);
+ 
+-    m_enabled10bit = set10bit;
++    m_enabled10bit = setHighBit;
+ 
+     if (autoScale)
+         m_scale = getDefaultScale();
+--- a/src/output/MonitorResources.cpp
++++ b/src/output/MonitorResources.cpp
+@@ -144,7 +144,10 @@
+         m_monitorMirrorFB = g_pHyprRenderer->createFB(std::format("Monitor {} mirror FB", m_monitor->m_name));
+ 
+     if (!m_monitorMirrorFB->isAllocated()) {
+-        m_monitorMirrorFB->alloc(m_size.x, m_size.y, m_monitor->m_activeMonitorRule.m_enable10bit ? DRM_FORMAT_XRGB2101010 : DRM_FORMAT_XRGB8888);
++        m_monitorMirrorFB->alloc(m_size.x, m_size.y,
++                                 m_monitor->m_activeMonitorRule.m_bitDepth >= 12     ? DRM_FORMAT_XBGR16161616 :
++                                     m_monitor->m_activeMonitorRule.m_bitDepth >= 10 ? DRM_FORMAT_XRGB2101010 :
++                                                                                       DRM_FORMAT_XRGB8888);
+         m_monitorMirrorFB->setImageDescription(getMirrorTexImageDescription());
+     }
+ 
+@@ -171,7 +174,10 @@
+     if (m_mirrorTex)
+         return;
+     m_mirrorTex = g_pHyprRenderer->createTexture();
+-    m_mirrorTex->allocate({m_size.x, m_size.y}, m_monitor->m_activeMonitorRule.m_enable10bit ? DRM_FORMAT_XRGB2101010 : DRM_FORMAT_XRGB8888);
++    m_mirrorTex->allocate({m_size.x, m_size.y},
++                          m_monitor->m_activeMonitorRule.m_bitDepth >= 12     ? DRM_FORMAT_XBGR16161616 :
++                              m_monitor->m_activeMonitorRule.m_bitDepth >= 10 ? DRM_FORMAT_XRGB2101010 :
++                                                                                DRM_FORMAT_XRGB8888);
+     m_mirrorTex->m_imageDescription = getMirrorTexImageDescription();
+     m_monitor->m_blurFBDirty        = true;
+ }
+--- a/tests/config/MonitorParser.cpp
++++ b/tests/config/MonitorParser.cpp
+@@ -177,11 +177,23 @@
+ TEST(Config, monitorParserBitdepth) {
+     CMonitorRuleParser p1("DP-1");
+     EXPECT_TRUE(p1.parseBitdepth("10"));
+-    EXPECT_TRUE(p1.rule().m_enable10bit);
++    EXPECT_EQ(p1.rule().m_bitDepth, 10);
+ 
+     CMonitorRuleParser p2("DP-1");
+     EXPECT_TRUE(p2.parseBitdepth("8"));
+-    EXPECT_FALSE(p2.rule().m_enable10bit);
++    EXPECT_EQ(p2.rule().m_bitDepth, 8);
++
++    CMonitorRuleParser p3("DP-1");
++    EXPECT_TRUE(p3.parseBitdepth("12"));
++    EXPECT_EQ(p3.rule().m_bitDepth, 12);
++
++    CMonitorRuleParser p4("DP-1");
++    EXPECT_TRUE(p4.parseBitdepth("16"));
++    EXPECT_EQ(p4.rule().m_bitDepth, 16);
++
++    CMonitorRuleParser p5("DP-1");
++    EXPECT_TRUE(p5.parseBitdepth("14"));
++    EXPECT_EQ(p5.rule().m_bitDepth, 8);
+ }
+ 
+ TEST(Config, monitorParserCM) {
