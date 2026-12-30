@@ -253,7 +253,7 @@ systemd doesn't list the laptop yet, and `surface-laptop-8-support` installs its
 
 Outside the board files they touch `glymur.dtsi` on every X2 laptop, and `pmic_glink`, `pcie-qcom`, `pci-pwrctrl-pwrseq` and EFI variable locking more widely. The A16's own DSP firmware and Wi-Fi board data are in `asus-zenbook-a16-firmware`.
 
-`2862` (Jesse Casco, [lore `20261115000021.78869-1-jesse.casco@gmail.com`](https://lore.kernel.org/r/20261115000021.78869-1-jesse.casco@gmail.com)) keeps an eDP panel lit when link training channel equalisation fails and a lane-count or rate fallback would drop below the mode's required bandwidth, retrying at the previous link settings instead (fixes black wakes from DPMS off on the ASUS Zenbook A16; external DP keeps the existing fallback).
+`2862` (Jesse Casco, [lore `20261115000021.78869-1-jesse.casco@gmail.com`](https://lore.kernel.org/r/20261115000021.78869-1-jesse.casco@gmail.com)) keeps an eDP panel lit when link training channel equalisation fails and a lane-count or rate fallback would drop below the mode's required bandwidth, retrying at the previous link settings instead (fixes black wakes from DPMS off on the ASUS Zenbook A16; external DP is covered by `3152`).
 
 ### Acer Aspire 14 AI and 16 AI
 
@@ -1026,3 +1026,7 @@ Not sent upstream yet.
 `3143` propagates the return value of `qcom_icc_bcm_voter_commit()` from `qcom_icc_set()` in `drivers/interconnect/qcom/icc-rpmh.c` instead of unconditionally returning `0`, so `icc_set_bw()` callers (including `3141`'s suspend notifier) observe RPMh vote commit failures and abort or retry cleanly.
 
 `3144` programs default PCIe LTR Max Snoop and Max No-Snoop latencies (`0x1003` = `3,145,728 ns`, matching Intel VMD's `VMD_BIOS_PM_QUIRK_LTR`) in `pci_configure_ltr()` on the HP OmniBook Ultra 14-kg0xxx (`hp,omnibook-ultra-kg0xxx`) NVMe endpoint (`PCI_CLASS_STORAGE_EXPRESS`) when firmware left both registers zero. On DT platforms (where ACPI `_DSM` never runs), NVMe drives that enforce the LTR cap (such as the Ramaxel Gen5 x4 SSD `1e81:6d14` in the HP OmniBook Ultra 14-kg0xxx) otherwise clamp every LTR message to `0 ns < LTR1.2_Threshold` and stay locked out of ASPM L1.2 (0 transitions, ~1.3–2.0 W extra idle power, +18 °C SSD temperature).
+
+### USB-C monitor black after link training falls back (`3152`)
+
+`3152` extends `2862`'s check to external DisplayPort. When link training fails, `msm_dp` lowers the rate or the lane count, and external monitors took any link that trained, even one too slow for the mode. On a ThinkPad T14s Gen 6 a 2560x1600@60 monitor on USB-C sometimes dropped from HBR x4 to RBR x4 (5.18 Gbps for a mode that needs 6.44) and stayed black while it read as connected. The driver now retries at the previous rate and lane count, within the same limit on attempts. Fallbacks that still carry the mode are kept. Not sent upstream yet.
