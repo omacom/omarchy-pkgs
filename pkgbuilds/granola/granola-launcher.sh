@@ -78,10 +78,27 @@ if [[ "${GRANOLA_DISABLE_PIPEWIRE_GUARD:-0}" != "1" ]] &&
   command -v flock >/dev/null 2>&1; then
   parent_pid=$$
   lock_file="${XDG_RUNTIME_DIR:-/tmp}/granola-pw-monitor-${UID}.lock"
+  # Double-fork so the watcher is reparented to the session reaper rather than
+  # leaving a zombie child under Electron if it exits early.
   (
-    set +e
-    exec 9>"$lock_file" 2>/dev/null || exit 0
-    flock -n 9 || exit 0
+    (
+      set +e
+      exec 9>"$lock_file" 2>/dev/null || exit 0
+
+      # On quick restart, the previous instance's watcher can hold the lock for
+      # up to one read timeout (~2s) while shutting down. Retry briefly while
+      # our Granola process is alive, then bow out if another live instance owns
+      # the lock.
+      acquired=0
+      for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+        kill -0 "$parent_pid" 2>/dev/null || exit 0
+        if flock -n 9; then
+          acquired=1
+          break
+        fi
+        sleep 0.5
+      done
+      (( acquired )) || exit 0
 
     is_granola_pid() {
       local pid="$1" depth=0 stat ppid
@@ -150,7 +167,7 @@ if [[ "${GRANOLA_DISABLE_PIPEWIRE_GUARD:-0}" != "1" ]] &&
 
       while kill -0 "$parent_pid" 2>/dev/null; do
         rc=0
-        IFS= read -r -t 5 line <&3 || rc=$?
+        IFS= read -r -t 2 line <&3 || rc=$?
         if (( rc > 128 )); then
           continue
         elif (( rc != 0 )); then
@@ -185,7 +202,8 @@ if [[ "${GRANOLA_DISABLE_PIPEWIRE_GUARD:-0}" != "1" ]] &&
       kill -0 "$parent_pid" 2>/dev/null || break
       sleep 2
     done
-  ) </dev/null >/dev/null 2>&1 &
+    ) </dev/null >/dev/null 2>&1 &
+  )
 fi
 
 exec /usr/lib/granola/granola "${platform_flags[@]}" "${password_flags[@]}" "${user_flags[@]}" "${app_args[@]}"

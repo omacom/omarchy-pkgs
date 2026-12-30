@@ -426,25 +426,47 @@ wait
 
     pw_runtime = tmp / "pw-runtime"
     pw_runtime.mkdir()
-    subprocess.run(
-        [str(pw_launcher), "granola://oauth-cold-launch"],
-        env={
-            "PATH": f"{mock_bin}:{os.environ['PATH']}",
-            "HOME": str(tmp),
-            "LC_ALL": "C.UTF-8",
-            "XDG_CONFIG_HOME": str(pw_runtime),
-            "XDG_RUNTIME_DIR": str(pw_runtime),
-        },
-        check=True,
-    )
-    # Wait for the background watcher to observe parent exit and release its lock.
     lock_path = pw_runtime / f"granola-pw-monitor-{os.getuid()}.lock"
+
+    # Simulate a quick restart: hold the flock briefly (as a previous watcher
+    # winding down would) and release it while the new Granola stub is alive.
+    import fcntl
+    lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        sleep_stub.write_text(f"""#!/bin/bash
+sleep 1.4 &
+echo $! > "{child_pid_file}"
+wait
+""", encoding="utf-8")
+        sleep_stub.chmod(0o755)
+
+        proc = subprocess.Popen(
+            [str(pw_launcher), "granola://oauth-cold-launch"],
+            env={
+                "PATH": f"{mock_bin}:{os.environ['PATH']}",
+                "HOME": str(tmp),
+                "LC_ALL": "C.UTF-8",
+                "XDG_CONFIG_HOME": str(pw_runtime),
+                "XDG_RUNTIME_DIR": str(pw_runtime),
+            },
+        )
+        time.sleep(0.35)
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
+    assert proc.wait() == 0
+
+    # Wait for the background watcher to observe parent exit and release its lock.
     subprocess.run(["flock", "-w", "8", str(lock_path), "true"], check=True)
 
     assert not check_log.exists(), f"pactl env/fd violation: {check_log.read_text('utf-8')}"
     lines = set_log.read_text("utf-8").splitlines() if set_log.exists() else []
     assert lines == ["test_sink.monitor 65536"], (
-        f"expected exactly 1 Granola monitor restore (ignoring unrelated recorder & mic), got: {lines}"
+        f"expected exactly 1 Granola monitor restore after lock handoff (ignoring unrelated recorder & mic), got: {lines}"
     )
 finally:
     unrelated_proc.terminate()
