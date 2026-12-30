@@ -21,20 +21,53 @@ parameters. The number of attempts stays bounded by
 link_train_max_retries. Fallbacks that still carry the mode are kept,
 and a PHY compliance test still picks its own link.
 
+For a DSC stream the check counted only the target bpp and left out the
+padding and the FEC overhead, so it could still accept a link that is
+slightly too slow: a 533.25 MHz stream at 8 bpp with two slices needs
+4.376 Gbps on two lanes, and HBR x2 carries 4.320. Use
+msm_dp_panel_dsc_link_rate_khz() there, as the mode validation does, and
+pass it the lane count, since the padding depends on it.
+
 Tested by forcing one training failure per modeset on HBR x4: without
 this change the link came up at RBR x4 and the monitor was black (2 of
-2), with it the link came up at HBR x4 with a picture (2 of 2).
+2), with it the link came up at HBR x4 with a picture (2 of 2). That
+was an uncompressed mode; the DSC part is only checked by calculation.
 
 Signed-off-by: Kazuhide Takahashi <kazuhide.t@linux-powered.com>
 ---
- drivers/gpu/drm/msm/dp/dp_ctrl.c | 11 ++++++-----
- 1 file changed, 6 insertions(+), 5 deletions(-)
+ drivers/gpu/drm/msm/dp/dp_ctrl.c    | 23 +++++++++++++----------
+ drivers/gpu/drm/msm/dp/dp_display.c |  3 ++-
+ drivers/gpu/drm/msm/dp/dp_panel.c   |  6 +++---
+ drivers/gpu/drm/msm/dp/dp_panel.h   |  3 ++-
+ 4 files changed, 20 insertions(+), 15 deletions(-)
 
 diff --git a/drivers/gpu/drm/msm/dp/dp_ctrl.c b/drivers/gpu/drm/msm/dp/dp_ctrl.c
-index 510be4c37..00903c3b0 100644
+index 510be4c37..6cb8c6c7c 100644
 --- a/drivers/gpu/drm/msm/dp/dp_ctrl.c
 +++ b/drivers/gpu/drm/msm/dp/dp_ctrl.c
-@@ -3149,14 +3149,15 @@ int msm_dp_ctrl_on_link(struct msm_dp_ctrl *msm_dp_ctrl,
+@@ -1807,14 +1807,16 @@ static bool msm_dp_ctrl_link_fits_mode(struct msm_dp_ctrl_private *ctrl,
+ 				       unsigned long pixel_rate)
+ {
+ 	const struct msm_dp_link_info *params = &ctrl->link->link_params;
+-	u32 bpp = panel->msm_dp_mode.bpp;
++	u64 mode_rate = (u64)pixel_rate * panel->msm_dp_mode.bpp;
+ 
+-	/* a compressed stream carries the target bpp, not the source's */
++	/* a compressed stream also carries padding and FEC */
+ 	if (panel->msm_dp_mode.dsc_en)
+-		bpp = panel->msm_dp_mode.dsc_params.tgt_bpp;
++		mode_rate = msm_dp_panel_dsc_link_rate_khz(panel,
++							   &panel->msm_dp_mode.drm_mode,
++							   &panel->msm_dp_mode.dsc_params,
++							   params->num_lanes);
+ 
+-	return (u64)pixel_rate * bpp <=
+-	       (u64)params->num_lanes * params->rate * 8;
++	return mode_rate <= (u64)params->num_lanes * params->rate * 8;
+ }
+ 
+ static int msm_dp_ctrl_link_lane_down_shift(struct msm_dp_ctrl_private *ctrl,
+@@ -3149,14 +3151,15 @@ int msm_dp_ctrl_on_link(struct msm_dp_ctrl *msm_dp_ctrl,
  		}
  
  		/*
@@ -55,3 +88,54 @@ index 510be4c37..00903c3b0 100644
  				   prev_params.rate, prev_params.num_lanes);
  		}
  
+diff --git a/drivers/gpu/drm/msm/dp/dp_display.c b/drivers/gpu/drm/msm/dp/dp_display.c
+index 5b97359ab..c77b5e3de 100644
+--- a/drivers/gpu/drm/msm/dp/dp_display.c
++++ b/drivers/gpu/drm/msm/dp/dp_display.c
+@@ -1260,7 +1260,8 @@ static enum drm_mode_status msm_dp_display_check_mode(const struct msm_dp_displa
+ 	if (msm_dp_panel_dsc_prepare(dp->panel, mode, min_slices, dsc, params))
+ 		return fits ? MODE_OK : MODE_BAD;
+ 
+-	mode_rate_khz = msm_dp_panel_dsc_link_rate_khz(dp->panel, mode, params);
++	mode_rate_khz = msm_dp_panel_dsc_link_rate_khz(dp->panel, mode, params,
++						       link_info->num_lanes);
+ 	if (mode_rate_khz > link_rate_khz) {
+ 		drm_dbg_dp(dp->drm_dev,
+ 			   "%dx%d@%d compressed needs %llu kbit/s, link %llu\n",
+diff --git a/drivers/gpu/drm/msm/dp/dp_panel.c b/drivers/gpu/drm/msm/dp/dp_panel.c
+index 35d1d6361..8a2e6f5d1 100644
+--- a/drivers/gpu/drm/msm/dp/dp_panel.c
++++ b/drivers/gpu/drm/msm/dp/dp_panel.c
+@@ -853,15 +853,15 @@ int msm_dp_panel_dsc_prepare(struct msm_dp_panel *msm_dp_panel,
+ }
+ 
+ /*
+- * Link bandwidth in kbit/s a compressed mode needs, including the FEC
++ * Link bandwidth in kbit/s a compressed mode needs on nlanes, including the FEC
+  * overhead (FEC blocks carry 97.582% payload) and the per-slice end-of-chunk
+  * and lane-padding symbols the controller inserts.
+  */
+ u64 msm_dp_panel_dsc_link_rate_khz(const struct msm_dp_panel *msm_dp_panel,
+ 				   const struct drm_display_mode *mode,
+-				   const struct msm_dp_dsc_params *params)
++				   const struct msm_dp_dsc_params *params,
++				   u32 nlanes)
+ {
+-	u32 nlanes = msm_dp_panel->link_info.num_lanes;
+ 	u32 slices = params->slice_per_pkt;
+ 	u32 hor_bytes = params->bytes_per_pkt * slices;
+ 	u32 eoc_bytes = params->bytes_per_pkt % nlanes;
+diff --git a/drivers/gpu/drm/msm/dp/dp_panel.h b/drivers/gpu/drm/msm/dp/dp_panel.h
+index a63984160..c56f45b92 100644
+--- a/drivers/gpu/drm/msm/dp/dp_panel.h
++++ b/drivers/gpu/drm/msm/dp/dp_panel.h
+@@ -96,7 +96,8 @@ int msm_dp_panel_dsc_prepare(struct msm_dp_panel *msm_dp_panel,
+ 			     struct msm_dp_dsc_params *params);
+ u64 msm_dp_panel_dsc_link_rate_khz(const struct msm_dp_panel *msm_dp_panel,
+ 				   const struct drm_display_mode *mode,
+-				   const struct msm_dp_dsc_params *params);
++				   const struct msm_dp_dsc_params *params,
++				   u32 nlanes);
+ void msm_dp_panel_dsc_config(struct msm_dp_panel *msm_dp_panel, bool enable);
+ void msm_dp_panel_dsc_link_disable(struct msm_dp_panel *msm_dp_panel);
+ void msm_dp_panel_dsc_update_pps(struct msm_dp_panel *msm_dp_panel);
