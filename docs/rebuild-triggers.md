@@ -27,7 +27,7 @@ The bump is the point of the command, and it has to land in git rather than in t
 
 Exact literal version pins (`depends` and `depends_<arch>`) for moved triggers are updated alongside `pkgrel`, and each package's `PKGBUILD` and `.omarchy/package.json` are staged and replaced together. If a shared `depends` pin disagrees across architectures or a recipe evaluates to a stale effective pin after rewriting, the package bump is refused and its files are left untouched.
 
-The bumped version is checked against the published one as well as the checked-in one, and refused when pacman would not order it higher. The checked-in version is not the floor; what a user already has is, and a checkout that has fallen behind the repository can otherwise be bumped to something that loses to the package it means to replace. The `stable` floor check is skipped with a warning when `stable` cannot be read, while an unreadable `edge` database refuses the bump.
+The bumped version is checked against the published one as well as the checked-in one, and refused when pacman would not order it higher. The checked-in version is not the floor; what a user already has is, and a checkout that has fallen behind the repository can otherwise be bumped to something that loses to the package it means to replace. For non-`--in-pr` runs, the `stable` floor check is skipped with a warning when `stable` cannot be read, while an unreadable `edge` database refuses the bump (`--in-pr` runs offline and skips both published database checks and the published floor check).
 
 x86_64 versions are read from the local pacman database, so the workflow runs
 in an Arch container pointed at `mirror.omarchy.org`, the same mirror as the
