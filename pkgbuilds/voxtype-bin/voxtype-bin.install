@@ -1,3 +1,19 @@
+# Where pre_upgrade hands the active backend to post_upgrade. /run is a
+# root-owned tmpfs that no other user can write to; a world-writable
+# directory such as /tmp let any local user pre-create the file and, with
+# fs.protected_regular set, keep root from overwriting it, so post_upgrade
+# would have installed that user's path as /usr/bin/voxtype.
+_backend_state="/run/voxtype-backend-upgrade"
+# The only directory a restored backend may come from, and where the package
+# installs every variant.
+_backend_root="/usr/lib/voxtype"
+# Present when Omarchy is installed system-wide.
+_omarchy_dir="/usr/share/omarchy"
+
+_cpu_has() {
+    grep -qw -- "$1" /proc/cpuinfo 2>/dev/null
+}
+
 # Resolve the canonical real binary that /usr/bin/voxtype dispatches to,
 # regardless of whether /usr/bin/voxtype is a symlink (CPU variant) or a
 # wrapper script (GPU/ONNX variant whose binary lives next to companion
@@ -6,7 +22,7 @@ _resolve_active_binary() {
     if [ -L /usr/bin/voxtype ]; then
         readlink -f /usr/bin/voxtype
     elif [ -f /usr/bin/voxtype ]; then
-        # Wrapper script — extract the `exec /path` line.
+        # Wrapper script - extract the `exec /path` line.
         sed -n 's/^exec \([^ ]*\).*/\1/p' /usr/bin/voxtype | head -1
     fi
 }
@@ -52,12 +68,11 @@ _install_active_binary() {
     esac
 }
 
-_cpu_has() {
-    grep -q "$1" /proc/cpuinfo 2>/dev/null
-}
-
+# Point /usr/bin/voxtype at the best CPU build this package holds and echo
+# its short name. The package always holds baseline; the avx2 and avx512
+# builds are there when the package was built on a CPU that has them.
 _set_default_backend() {
-    # aarch64 ships one generic CPU binary — no AVX2/AVX-512 split exists on
+    # aarch64 ships one generic CPU binary - no AVX2/AVX-512 split exists on
     # that architecture, so there's nothing to detect.
     if [ "$(uname -m)" = "aarch64" ]; then
         _install_active_binary /usr/lib/voxtype/voxtype-cpu
@@ -65,8 +80,8 @@ _set_default_backend() {
         return
     fi
 
-    # Set the default CPU backend based on CPU capabilities. The baseline
-    # binary supports x86-64-v2 hosts that lack AVX2.
+    # A CPU without AVX2 (Ivy Bridge and older) gets the x86-64-v2 baseline
+    # build; voxtype-avx2 would crash there on its first AVX2 instruction.
     if _cpu_has avx512f; then
         _install_active_binary /usr/lib/voxtype/voxtype-avx512
         echo "avx512"
@@ -79,33 +94,43 @@ _set_default_backend() {
     fi
 }
 
-# Where pre_upgrade hands the active backend to post_upgrade. /run is a
-# root-owned tmpfs that no other user can write to; a world-writable
-# directory such as /tmp let any local user pre-create the file and, with
-# fs.protected_regular set, keep root from overwriting it, so post_upgrade
-# would have installed that user's path as /usr/bin/voxtype.
-_backend_state="/run/voxtype-backend-upgrade"
-# The only directory a restored backend may come from.
-_backend_root="/usr/lib/voxtype"
+# Tell the user the backend they had is not in this build, and how to get it
+# back. Goes to stderr because the caller captures stdout; pacman shows both.
+_warn_lost_backend() {
+    local lost="$1" now="$2"
+    local variant="${lost#voxtype-}"
+    {
+        echo ""
+        echo "    WARNING: Your previous backend ($lost) is not in this"
+        echo "    build of voxtype-bin. Dictation now uses voxtype-$now."
+        echo "    To get it back:"
+        echo "      VOXTYPE_VARIANTS=$variant yay -S --rebuild voxtype-bin"
+        echo "    or, from a clone of the AUR repo:"
+        echo "      VOXTYPE_VARIANTS=$variant makepkg -si"
+        echo "    A clean-chroot build cannot see the backend in use, so build"
+        echo "    on the host or set VOXTYPE_VARIANTS."
+        echo ""
+    } >&2
+}
 
 _preserve_or_set_backend() {
     # Restore saved backend from pre_upgrade, or set default
-    local saved="$_backend_state"
+    local saved="$_backend_state" target="" resolved now
     if [ -f "$saved" ]; then
         target=$(cat "$saved")
         rm -f "$saved"
 
-        # Compatibility map for 0.6.x → 0.7.x binary renames. Users who
+        # Compatibility map for 0.6.x -> 0.7.x binary renames. Users who
         # had an ONNX engine selected on 0.6.x would otherwise fall back
         # to CPU Whisper after upgrade because the old binary names no
         # longer exist; the map preserves engine intent across the rename.
         case "$target" in
             */voxtype-parakeet-avx2)
-                target="/usr/lib/voxtype/voxtype-onnx-avx2" ;;
+                target="$_backend_root/voxtype-onnx-avx2" ;;
             */voxtype-parakeet-avx512)
-                target="/usr/lib/voxtype/voxtype-onnx-avx512" ;;
+                target="$_backend_root/voxtype-onnx-avx512" ;;
             */voxtype-onnx-rocm)
-                target="/usr/lib/voxtype/migraphx/voxtype-onnx-migraphx" ;;
+                target="$_backend_root/migraphx/voxtype-onnx-migraphx" ;;
             */voxtype-onnx-cuda)
                 # 0.7.0 split CUDA into 12/13. Pick the variant matching
                 # the host's libcudart soname; fall back to cuda-13 if
@@ -115,7 +140,7 @@ _preserve_or_set_backend() {
                 if [ -z "$cuda_major" ]; then
                     cuda_major=13
                 fi
-                target="/usr/lib/voxtype/cuda-${cuda_major}/voxtype-onnx-cuda-${cuda_major}" ;;
+                target="$_backend_root/cuda-${cuda_major}/voxtype-onnx-cuda-${cuda_major}" ;;
         esac
 
         # Before 1.1.0 a CPU without AVX2 was given voxtype-avx2 anyway, so a
@@ -127,30 +152,46 @@ _preserve_or_set_backend() {
 
         # Only a binary this package ships may become /usr/bin/voxtype,
         # whatever the saved file says.
+        case "$target" in
+            "$_backend_root"/*/../*|"$_backend_root"/../*) target="" ;;
+            "$_backend_root"/*) ;;
+            *) target="" ;;
+        esac
         if [ -n "$target" ]; then
-            target=$(readlink -f -- "$target" 2>/dev/null)
-            case "$target" in
-                "$_backend_root"/*) ;;
-                *) target="" ;;
+            resolved=$(readlink -f -- "$target" 2>/dev/null)
+            case "$resolved" in
+                "$_backend_root"/*)
+                    if [ -f "$resolved" ]; then
+                        _install_active_binary "$resolved"
+                        # Strip the /usr/lib/voxtype/[<subdir>/]voxtype- prefix for the echo
+                        local short=${resolved##*/voxtype-}
+                        echo "${short%/*}"
+                        return
+                    fi
+                    ;;
+                "")
+                    # readlink -f fails when a parent directory is gone, such
+                    # as migraphx/ in a build without that variant.
+                    ;;
+                *)
+                    # A symlink that leaves the backend directory.
+                    target=""
+                    ;;
             esac
-        fi
-
-        if [ -n "$target" ] && [ -f "$target" ]; then
-            _install_active_binary "$target"
-            # Strip the /usr/lib/voxtype/[<subdir>/]voxtype- prefix for the echo
-            local short=${target##*/voxtype-}
-            echo "${short%/*}"
-            return
         fi
     fi
 
-    # No saved state or target gone — set default
-    _set_default_backend
+    # No saved state, or the saved backend is gone - set default
+    now=$(_set_default_backend)
+    if [ -n "$target" ]; then
+        _warn_lost_backend "${target##*/}" "$now"
+    fi
+    echo "$now"
 }
 
 # Detect the host's CUDA runtime major version by inspecting libcudart's SONAME.
 # Echoes 12, 13, or empty string if no CUDA runtime found. Used to point the
-# unversioned voxtype-onnx-cuda symlink at the matching variant — cu12 binary
+# unversioned voxtype-onnx-cuda symlink at the matching variant - cu12 binary
 # needs libcudart.so.12, cu13 needs libcudart.so.13. Mismatched pairings
 # register the EP, then fail at first dlopen and silently fall back to CPU.
 _detect_cuda_major() {
@@ -170,42 +211,60 @@ _detect_cuda_major() {
 }
 
 _set_onnx_cuda_symlink() {
-    # Point /usr/lib/voxtype/voxtype-onnx-cuda at the variant matching the
-    # host's CUDA runtime. If no CUDA is installed, leave the unversioned
-    # symlink dangling — users running `voxtype setup gpu --enable` later
-    # will set it up after installing CUDA.
-    local cuda_major target
+    # Point /usr/lib/voxtype/voxtype-onnx-cuda at the CUDA variant matching
+    # the host's CUDA runtime, among the ones this build holds. A build
+    # without a CUDA variant gets no link, and a link an earlier
+    # all-variants install left is removed rather than left dangling.
+    local cuda_major target=""
     cuda_major=$(_detect_cuda_major)
     case "$cuda_major" in
-        13)
-            target="cuda-13/voxtype-onnx-cuda-13"
-            ;;
-        12)
-            target="cuda-12/voxtype-onnx-cuda-12"
+        13|12)
+            if [ -f "$_backend_root/cuda-$cuda_major/voxtype-onnx-cuda-$cuda_major" ]; then
+                target="cuda-$cuda_major/voxtype-onnx-cuda-$cuda_major"
+            fi
             ;;
         *)
             # No CUDA detected. Prefer cu13 if both binaries are present
             # (rolling-distro default); fall back to cu12 if only that exists.
-            if [ -f /usr/lib/voxtype/cuda-13/voxtype-onnx-cuda-13 ]; then
+            if [ -f "$_backend_root/cuda-13/voxtype-onnx-cuda-13" ]; then
                 target="cuda-13/voxtype-onnx-cuda-13"
-            elif [ -f /usr/lib/voxtype/cuda-12/voxtype-onnx-cuda-12 ]; then
+            elif [ -f "$_backend_root/cuda-12/voxtype-onnx-cuda-12" ]; then
                 target="cuda-12/voxtype-onnx-cuda-12"
-            else
-                return
             fi
             ;;
     esac
 
-    if [ -f "/usr/lib/voxtype/$target" ]; then
-        ln -sf "$target" /usr/lib/voxtype/voxtype-onnx-cuda
-        echo "$cuda_major"
+    if [ -n "$target" ]; then
+        ln -sf "$target" "$_backend_root/voxtype-onnx-cuda"
+        [ -n "$cuda_major" ] && echo "$cuda_major"
+    elif [ -L "$_backend_root/voxtype-onnx-cuda" ] && [ ! -e "$_backend_root/voxtype-onnx-cuda" ]; then
+        rm -f "$_backend_root/voxtype-onnx-cuda"
     fi
 }
 
+# Print the variants this build holds, from the record package() writes.
+_print_variants() {
+    local record="$_backend_root/package-variants" included
+    [ -f "$record" ] || return 0
+    included=$(sed -n 's/^included=//p' "$record" | head -1)
+    [ -n "$included" ] || return 0
+    echo "    Variants in this build: $included"
+    echo "    Add one with VOXTYPE_VARIANTS, for example:"
+    echo "      VOXTYPE_VARIANTS=onnx-cuda-13 yay -S --rebuild voxtype-bin"
+}
+
+# Hooks run as root and must not touch home directories, so only point at
+# the per-user command. The daemon also links the panel when it starts.
+_print_omarchy_hint() {
+    [ -d "$_omarchy_dir" ] || return 0
+    echo "    Omarchy: the Voxtype Settings panel links itself when the daemon"
+    echo "    next starts, or link it now with: voxtype setup omarchy"
+}
+
 _detect_gpu() {
-    # No GPU-accelerated binary variant ships for aarch64 yet — no mainstream
+    # No GPU-accelerated binary variant ships for aarch64 yet - no mainstream
     # ARM hardware has a supported Vulkan/CUDA/MIGraphX path (see
-    # voxtype#579) — so recommending `voxtype setup gpu --enable` here would
+    # voxtype#579) - so recommending `voxtype setup gpu --enable` here would
     # send aarch64 users after a switch that doesn't exist.
     if [ "$(uname -m)" = "aarch64" ]; then
         return
@@ -233,6 +292,17 @@ _detect_gpu() {
         fi
     fi
 
+    # The Vulkan build needs AVX2 like every build but baseline, and
+    # setup gpu --enable refuses it on a CPU without AVX2.
+    if [ -n "$GPU_DETECTED" ] && ! _cpu_has avx2; then
+        echo ""
+        echo "    GPU detected: $GPU_DETECTED"
+        echo "    This CPU has no AVX2, which the Vulkan build needs, so voxtype"
+        echo "    runs on the CPU (baseline build)."
+        echo ""
+        return
+    fi
+
     if [ -n "$GPU_DETECTED" ]; then
         echo ""
         echo "    GPU detected: $GPU_DETECTED"
@@ -243,20 +313,23 @@ _detect_gpu() {
         if [ "$GPU_VENDOR" = "nvidia" ]; then
             local cuda_major
             cuda_major=$(_detect_cuda_major)
-            if [ "$cuda_major" = "13" ]; then
-                echo "    CUDA 13 runtime detected — voxtype-onnx-cuda points to cuda-13 binary"
-            elif [ "$cuda_major" = "12" ]; then
-                echo "    CUDA 12 runtime detected — voxtype-onnx-cuda points to cuda-12 binary"
-            else
-                echo "    Whisper: requires vulkan-icd-loader"
+            if [ -z "$cuda_major" ]; then
                 echo "    ONNX engines: requires cuda (CUDA 13) or cuda12.6 (CUDA 12) package"
+                cuda_major=13
+            fi
+            if [ ! -f "$_backend_root/cuda-$cuda_major/voxtype-onnx-cuda-$cuda_major" ]; then
+                echo "    ONNX engines on CUDA $cuda_major need the onnx-cuda-$cuda_major variant:"
+                echo "      VOXTYPE_VARIANTS=onnx-cuda-$cuda_major yay -S --rebuild voxtype-bin"
             fi
         elif [ "$GPU_VENDOR" = "amd" ]; then
-            echo "    Whisper: requires vulkan-icd-loader"
             echo "    ONNX engines: requires rocm-hip-runtime (AMD GPU EP is MIGraphX as of v0.7.0)"
-        else
-            echo "    Requires: vulkan-icd-loader package"
+            if [ ! -f "$_backend_root/migraphx/voxtype-onnx-migraphx" ]; then
+                echo "    and the onnx-migraphx variant:"
+                echo "      VOXTYPE_VARIANTS=onnx-migraphx yay -S --rebuild voxtype-bin"
+            fi
         fi
+        echo "    Vulkan (Whisper and GGUF models): needs your GPU's Vulkan driver,"
+        echo "    e.g. vulkan-radeon, vulkan-intel or nvidia-utils."
     fi
 }
 
@@ -270,28 +343,29 @@ post_install() {
 
     CUDA_PICK=$(_set_onnx_cuda_symlink)
     if [ -n "$CUDA_PICK" ]; then
-        echo "    CUDA runtime: $CUDA_PICK detected, voxtype-onnx-cuda → cuda-$CUDA_PICK variant"
+        echo "    CUDA runtime: $CUDA_PICK detected, voxtype-onnx-cuda -> cuda-$CUDA_PICK variant"
     fi
 
+    _print_variants
     _detect_gpu
 
     echo ""
-    echo "    1. Add your user to the 'input' group:"
-    echo "       sudo usermod -aG input \$USER"
+    echo "    1. Bind a key in your compositor to 'voxtype record toggle', and set"
+    echo "       enabled = false under [hotkey]. Examples for Hyprland, Sway,"
+    echo "       River, niri and GNOME:"
+    echo "       https://github.com/peteonrails/voxtype/blob/main/docs/USER_MANUAL.md#compositor-keybindings"
     echo ""
-    echo "    2. Log out and back in for group changes to take effect"
-    echo ""
-    echo "    3. Download a model:"
+    echo "    2. Download a model:"
     echo "       voxtype setup model"
     echo ""
-    echo "    4. Start voxtype:"
+    echo "    3. Start voxtype:"
     echo "       systemctl --user enable --now voxtype"
     echo ""
-    echo "    Optional: Switch to an ONNX engine (Parakeet, SenseVoice, etc.):"
-    echo "       voxtype setup onnx --enable"
+    echo "    Without compositor bindings, the built-in hotkey needs the 'input'"
+    echo "    group (sudo usermod -aG input \$USER, then log in again), which lets"
+    echo "    every program read every keystroke."
     echo ""
-    echo "    The Voxtype Settings panel links itself into Omarchy when the"
-    echo "    daemon starts, or link it now with: voxtype setup omarchy"
+    _print_omarchy_hint
     echo ""
 }
 
@@ -312,11 +386,15 @@ pre_upgrade() {
 }
 
 post_upgrade() {
-    echo ""
     # pacman passes the new full version (pkgver-pkgrel) as $1; strip the
     # pkgrel. Hardcoding the number here is how an upgrade to 1.1.0 once
-    # announced itself as 1.0.0.
-    echo "==> Voxtype upgraded to ${1%%-*}"
+    # announced itself as 1.0.0. A release candidate's pkgver is 1.2.1.rc1;
+    # its tag is v1.2.1-rc1.
+    local version="${1%%-*}"
+    local tag="v${version/.rc/-rc}"
+
+    echo ""
+    echo "==> Voxtype upgraded to $version"
     echo ""
 
     BACKEND=$(_preserve_or_set_backend)
@@ -326,30 +404,30 @@ post_upgrade() {
     # runtime changed (e.g., user upgraded from CUDA 12 to CUDA 13).
     CUDA_PICK=$(_set_onnx_cuda_symlink)
     if [ -n "$CUDA_PICK" ]; then
-        echo "    CUDA runtime: $CUDA_PICK detected, voxtype-onnx-cuda → cuda-$CUDA_PICK variant"
+        echo "    CUDA runtime: $CUDA_PICK detected, voxtype-onnx-cuda -> cuda-$CUDA_PICK variant"
     fi
 
+    _print_variants
+
     echo ""
-    echo "    What's new since 1.1.1:"
-    echo "      * The Voxtype Settings panel ships with the package. It links"
-    echo "        itself when the daemon next starts, or link it now with:"
-    echo "          voxtype setup omarchy"
-    echo "      * Every binary runs GGUF models through transcribe.cpp. The"
-    echo "        Vulkan and ONNX binaries ship a Vulkan-capable worker that"
-    echo "        falls back to the CPU when no GPU is available."
-    echo "      * Parakeet Ultra GGUF models cover 25 European languages with"
-    echo "        automatic language detection."
-    echo "      * Voxtype offers model upgrades when a better model is"
-    echo "        available. Review them with voxtype setup migrate or from"
-    echo "        the tray menu. Nothing changes until you accept one."
-    echo "      * vulkan-icd-loader is now a required dependency, because the"
-    echo "        GGUF workers link the Vulkan loader."
+    echo "    What's new in 1.4.4:"
+    echo "      * Automatic language detection (language = \"auto\") for Cohere"
+    echo "        Transcribe 2.0 and 2.0 Nano."
+    echo "      * Push-to-talk standby capture now opens on demand so the mic"
+    echo "        closes and the GTK4 OSD hides immediately on hotkey release."
+    echo "      * Restored dotool typing for non-ASCII XKB layouts."
+    echo "      * Fixed voxtype keys check doubled URLs and saved custom keys."
     echo ""
+    _print_omarchy_hint
     echo "    Restart the daemon to apply updates:"
     echo "      systemctl --user restart voxtype"
+    if [ -d /usr/share/omarchy ]; then
+        echo "    On Omarchy, also restart the shell to load the updated panel:"
+        echo "      omarchy-restart-shell"
+    fi
     echo ""
     echo "    Full release notes:"
-    echo "      https://github.com/peteonrails/voxtype/releases/tag/v${1%%-*}"
+    echo "      https://github.com/peteonrails/voxtype/releases/tag/$tag"
     echo ""
 }
 
