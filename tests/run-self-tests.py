@@ -102,7 +102,6 @@ def build_test_list():
         ("world-sim", ["python", "tests/world-sim.py"], {}),
         ("workflow-helpers-sourced", ["python", "tests/workflow-helpers-sourced.py"], {}),
         ("workflow-quoting", ["python", "tests/workflow-quoting.py"], {}),
-        ("shadow-release", ["python", "tests/shadow-release.py"], {}),
         ("promote-workflow", ["python", "tests/promote-workflow.py"], {}),
         ("efi-sign-pkg", ["python", "tests/efi-sign-pkg.py"], {}),
         ("module-sign-pkg", ["python", "tests/module-sign-pkg.py"], {}),

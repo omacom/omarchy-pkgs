@@ -29,4 +29,12 @@ if [[ -n "${WAYLAND_DISPLAY:-}" || "${XDG_SESSION_TYPE:-}" == wayland ]]; then
   done
 fi
 
-exec /usr/lib/claude-desktop/claude-desktop "${platform_flags[@]}" "${user_flags[@]}" "$@"
+# Electron can't find the keyring by itself on Hyprland.
+password_store_flags=()
+[[ "${XDG_CURRENT_DESKTOP:-}" == *@(GNOME|KDE)* ]] ||
+  password_store_flags=(--password-store=gnome-libsecret)
+for flag in "${user_flags[@]}" "$@"; do
+  [[ "$flag" != --password-store=* ]] || password_store_flags=()
+done
+
+exec /usr/lib/claude-desktop/claude-desktop "${platform_flags[@]}" "${password_store_flags[@]}" "${user_flags[@]}" "$@"
