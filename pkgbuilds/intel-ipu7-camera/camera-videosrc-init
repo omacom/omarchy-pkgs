@@ -1,12 +1,19 @@
 #!/bin/bash
-# Drop the relay's 180-degree rotation on boards whose sensor is mounted upright.
+# Fit the relay's packaged pipeline to this board's camera.
 #
-# The packaged pipeline rotates because the sensor is mounted inverted on the
-# Panther Lake boards this package was first written for. On Lunar Lake it is
-# not: the sensor reports camera_sensor_rotation = 0 and camera_orientation =
-# Front, so the rotation turns an already-correct frame upside down. Keyed on
-# the bridge ACPI id; anything not positively identified as Lunar Lake keeps
-# the configured pipeline untouched:
+# Sensor: the packaged pipeline asks icamerasrc for ov08x40-uf. The Lunar Lake
+# ThinkPad X9 Gen 1 has a Sony IMX471 instead, so the relay would ask for a
+# camera the HAL does not have and never start. Only the packaged
+# "icamerasrc device-name=ov08x40-uf" is swapped for imx471-uf, and only on a
+# Lunar Lake IPU (8086:645d) where the kernel bound an imx471 and no ov08x40.
+# Any other camera named in the pipeline is the user's choice and stays.
+#
+# Rotation: the packaged pipeline rotates because the sensor is mounted
+# inverted on the Panther Lake boards this package was first written for. On
+# Lunar Lake boards with the Intel CVS bridge it is not: the sensor reports
+# camera_sensor_rotation = 0 and camera_orientation = Front, so the rotation
+# turns an already-correct frame upside down. Keyed on the bridge ACPI id;
+# anything not positively identified keeps the configured rotation:
 #
 #   INTC10DE  Lunar Lake     no rotation
 #   INTC10E1  Panther Lake   rotate-180, as packaged
@@ -20,17 +27,50 @@
 
 set -eu
 
-out=/run/v4l2-relayd-ipu7-videosrc.env
+sysfs=${IPU7_SYSFS:-/sys}
+out=${IPU7_VIDEOSRC_ENV:-/run/v4l2-relayd-ipu7-videosrc.env}
 rm -f "${out}"
-
-shopt -s nullglob
-lunar_lake=(/sys/bus/acpi/devices/INTC10DE:*)
-shopt -u nullglob
-((${#lunar_lake[@]} > 0)) || exit 0
 
 src=${VIDEOSRC:-}
 [[ -n ${src} ]] || exit 0
-src=${src/ ! videoflip method=rotate-180/}
+configured=${src}
+
+lunar_lake_ipu() {
+  local device
+  for device in "${sysfs}"/bus/pci/devices/*; do
+    [[ -r ${device}/vendor && -r ${device}/device ]] || continue
+    [[ $(<"${device}/vendor") == 0x8086 && $(<"${device}/device") == 0x645d ]] && return 0
+  done
+  return 1
+}
+
+# The kernel names a bound sensor's V4L2 subdev "<chip> <bus>-<addr>".
+bound_sensor() {
+  local name_file chip addr
+  for name_file in "${sysfs}"/class/video4linux/v4l-subdev*/name; do
+    read -r chip addr _ <"${name_file}" || continue
+    [[ ${chip} == "$1" && ${addr} =~ ^[0-9]+-[0-9a-f]{4}$ ]] && return 0
+  done
+  return 1
+}
+
+shopt -s nullglob
+
+packaged_camera="icamerasrc device-name=ov08x40-uf"
+if [[ ${src} == "${packaged_camera}" || ${src} == "${packaged_camera} "* ]] &&
+  lunar_lake_ipu && bound_sensor imx471 && ! bound_sensor ov08x40; then
+  src="icamerasrc device-name=imx471-uf${src#"${packaged_camera}"}"
+fi
+
+cvs_lunar_lake=("${sysfs}"/bus/acpi/devices/INTC10DE:*)
+if ((${#cvs_lunar_lake[@]} > 0)); then
+  src=${src/ ! videoflip method=rotate-180/}
+fi
+
+shopt -u nullglob
+
+[[ ${src} != "${configured}" ]] || exit 0
+
 # Quote for systemd's EnvironmentFile parser, which unescapes these in "...".
 src=${src//\\/\\\\}
 src=${src//\"/\\\"}

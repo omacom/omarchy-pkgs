@@ -1,0 +1,85 @@
+From d72e518c58ffa0f709b104fca98ac4188ced3289 Mon Sep 17 00:00:00 2001
+From: Vpestininkas <159783366+Vpestininkas@users.noreply.github.com>
+Date: Wed, 11 Nov 2026 10:20:36 +0200
+Subject: [PATCH] InputEventMonitor: read the privacy shutter switch bit, and
+ its sense
+
+readRawValue() tested the configured switch with
+
+    codeBits[code / 32] & (1UL << (code % 32)) != 0U
+
+and != binds tighter than &, so this is codeBits[...] & 1: it reads
+bit 0 of the word instead of the configured event code. For the
+privacy shutter on SW_CAMERA_LENS_COVER (EV_SW code 9) that is
+SW_LID's bit, which the reporting device does not have, so the initial
+value is always 0. CameraDevice::start() treats 0 as "shutter closed"
+and switches to the DummyImageSource, so the camera opens to a blank
+frame every time, whatever the shutter state. Only a later switch event
+moves it to the real sensor.
+
+With the right bit read, the value is still the wrong way round for
+CameraDevice: Linux reports SW_CAMERA_LENS_COVER as 1 when the lens is
+covered and 0 when it is not, while CameraDevice takes 0 as "shutter
+closed" both in start() and for live events. Convert the value for that
+switch in getValue() and in the event handed to listeners. mValue stays
+raw, so a repeated event is still recognised as one.
+
+Seen on a Lenovo ThinkPad X9-15 Gen 1 (Lunar Lake, IMX471), whose
+config sets privacyShutterEventType 5 / privacyShutterEventCode 9 and
+whose thinkpad_acpi input device reports SW_CAMERA_LENS_COVER.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/core/InputEventMonitor.cpp | 14 +++++++++++---
+ 1 file changed, 11 insertions(+), 3 deletions(-)
+
+diff --git a/src/core/InputEventMonitor.cpp b/src/core/InputEventMonitor.cpp
+index 7e51d17..8a63136 100644
+--- a/src/core/InputEventMonitor.cpp
++++ b/src/core/InputEventMonitor.cpp
+@@ -42,6 +42,13 @@ static const struct EventIoctlMode {
+ 
+ static const uint8_t U32_BITS = sizeof(uint32_t) * 8;
+ 
++// CameraDevice reads the privacy shutter value as 0 = closed, 1 = open. Linux
++// reports SW_CAMERA_LENS_COVER the other way round: 1 = covered, 0 = uncovered.
++static int shutterValue(int type, int code, int raw) {
++    if (type == EV_SW && code == SW_CAMERA_LENS_COVER && (raw == 0 || raw == 1)) return !raw;
++    return raw;
++}
++
+ InputEventMonitor::InputEventMonitor() : mCheckThread(nullptr),
+                                          mEventType(-1),
+                                          mEventCode(-1),
+@@ -108,7 +115,7 @@ int InputEventMonitor::configure(int eventType, int eventCode) {
+ 
+ int InputEventMonitor::getValue() {
+     AutoMutex l(mLock);
+-    return mValue;
++    return shutterValue(mEventType, mEventCode, mValue);
+ }
+ 
+ int InputEventMonitor::readRawValue() {
+@@ -123,7 +130,7 @@ int InputEventMonitor::readRawValue() {
+     memset(codeBits, 0, sizeof(codeBits));
+     status = ioctl(mFd, req, codeBits);
+     if (status >= 0) {
+-        mValue = (codeBits[mEventCode / U32_BITS] & (1UL << (mEventCode % U32_BITS)) != 0U) ? 1 : 0;
++        mValue = ((codeBits[mEventCode / U32_BITS] & (1UL << (mEventCode % U32_BITS))) != 0U) ? 1 : 0;
+     }
+ 
+     return status;
+@@ -180,7 +187,8 @@ bool InputEventMonitor::check() {
+                     EventData e;
+                     e.type = EVENT_INPUT_EVENT;
+                     e.buffer = nullptr;
+-                    e.data.inputEvent = {ev.type, ev.code, ev.value};
++                    e.data.inputEvent = {ev.type, ev.code,
++                                         shutterValue(ev.type, ev.code, ev.value)};
+                     EventSource::notifyListeners(e);
+                 }
+             }
+-- 
+2.56.1
+

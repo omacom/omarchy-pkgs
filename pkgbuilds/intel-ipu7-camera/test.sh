@@ -506,4 +506,90 @@ assert_eq "live MAINPID runs refresh" $'sleep 2\nsystemctl list-units user@*.ser
 ! grep -Eq '^[[:space:]]*Before=(.*[[:space:]])?graphical\.target([[:space:]]|$)' "$PKG_DIR/camera-init.service" \
   || { printf 'FAIL: camera-init.service must not order Before=graphical.target\n' >&2; exit 1; }
 
-echo "PASS: intel-ipu7-camera sleep hook, browser flag scriptlet, WirePlumber refresh, and unit ordering tests"
+# ==============================================================================
+# 5. camera-videosrc-init: IMX471 swap on Lunar Lake only, rotation by bridge
+# ==============================================================================
+VIDEOSRC_INIT="$PKG_DIR/camera-videosrc-init"
+PACKAGED_VIDEOSRC=$(sed -n 's/^VIDEOSRC="\(.*\)"$/\1/p' "$PKG_DIR/v4l2-relayd-ipu7.conf")
+[[ $PACKAGED_VIDEOSRC == "icamerasrc device-name=ov08x40-uf "*"videoflip method=rotate-180"* ]] ||
+  { printf 'FAIL: packaged VIDEOSRC changed shape: %s\n' "$PACKAGED_VIDEOSRC" >&2; exit 1; }
+IMX471_VIDEOSRC=${PACKAGED_VIDEOSRC/device-name=ov08x40-uf/device-name=imx471-uf}
+VIDEOSRC_SYS="$TEST_ROOT/videosrc-sys"
+VIDEOSRC_ENV="$TEST_ROOT/videosrc.env"
+
+# A board: IPU PCI ids (645d Lunar Lake, b05d Panther Lake), bridge ACPI ids,
+# and the subdevs the kernel registered.
+videosrc_board() {
+  rm -rf "$VIDEOSRC_SYS"
+  mkdir -p "$VIDEOSRC_SYS/bus/acpi/devices" "$VIDEOSRC_SYS/bus/pci/devices" "$VIDEOSRC_SYS/class/video4linux"
+  local i=0 name
+  for name in "$@"; do
+    case $name in
+      0x*)
+        mkdir -p "$VIDEOSRC_SYS/bus/pci/devices/0000:00:05.0"
+        printf '0x8086\n' >"$VIDEOSRC_SYS/bus/pci/devices/0000:00:05.0/vendor"
+        printf '%s\n' "$name" >"$VIDEOSRC_SYS/bus/pci/devices/0000:00:05.0/device"
+        ;;
+      INTC*) mkdir -p "$VIDEOSRC_SYS/bus/acpi/devices/$name:00" ;;
+      *)
+        mkdir -p "$VIDEOSRC_SYS/class/video4linux/v4l-subdev$i"
+        printf '%s\n' "$name" >"$VIDEOSRC_SYS/class/video4linux/v4l-subdev$i/name"
+        i=$((i + 1))
+        ;;
+    esac
+  done
+}
+
+# Prints the VIDEOSRC the relay will use: the override when one was written,
+# the configured one otherwise.
+videosrc_run() {
+  echo stale >"$VIDEOSRC_ENV"
+  VIDEOSRC=${1:-$PACKAGED_VIDEOSRC} IPU7_SYSFS="$VIDEOSRC_SYS" IPU7_VIDEOSRC_ENV="$VIDEOSRC_ENV" \
+    bash "$VIDEOSRC_INIT"
+  if [[ -e $VIDEOSRC_ENV ]]; then
+    (set -a; source "$VIDEOSRC_ENV"; printf '%s\n' "$VIDEOSRC")
+  else
+    printf '%s\n' "${1:-$PACKAGED_VIDEOSRC}"
+  fi
+}
+
+# ThinkPad X9 Gen 1: IMX471 on Lunar Lake without the CVS bridge, mounted
+# inverted (camera_sensor_rotation = 180), so the rotation stays.
+videosrc_board 0x645d "Intel IPU7 CSI2 0" "imx471 0-0010" INTC1069
+assert_eq "videosrc: Lunar Lake IMX471 swaps the packaged camera" "$IMX471_VIDEOSRC" "$(videosrc_run)"
+
+# Panther Lake XPS: ov08x40 behind CVS, as packaged, so nothing is written.
+videosrc_board 0xb05d "Intel IPU7 CSI2 0" "Intel CVS" "ov08x40 0-0036" INTC10E1
+assert_eq "videosrc: Panther Lake ov08x40 unchanged" "$PACKAGED_VIDEOSRC" "$(videosrc_run)"
+[[ ! -e $VIDEOSRC_ENV ]] || { echo "FAIL: videosrc: override written with nothing to change" >&2; exit 1; }
+
+# An IMX471 off Lunar Lake keeps the packaged camera: imx471-uf there is a
+# different HAL profile than the one this swap is for.
+videosrc_board 0xb05d "imx471 0-0010" INTC10E1
+assert_eq "videosrc: Panther Lake IMX471 unchanged" "$PACKAGED_VIDEOSRC" "$(videosrc_run)"
+
+# Two sensors: with an ov08x40 bound the packaged camera exists, so it stays.
+videosrc_board 0x645d "imx471 0-0010" "ov08x40 1-0036" INTC1069
+assert_eq "videosrc: two sensors keep the packaged camera" "$PACKAGED_VIDEOSRC" "$(videosrc_run)"
+
+# A custom pipeline names its own camera and is left alone.
+videosrc_board 0x645d "imx471 0-0010" INTC1069
+CUSTOM_VIDEOSRC="icamerasrc device-name=ov13b10-uf ! videoconvert"
+assert_eq "videosrc: explicit camera choice kept" "$CUSTOM_VIDEOSRC" "$(videosrc_run "$CUSTOM_VIDEOSRC")"
+CUSTOM_VIDEOSRC="videotestsrc ! icamerasrc device-name=ov08x40-uf"
+assert_eq "videosrc: custom pipeline kept" "$CUSTOM_VIDEOSRC" "$(videosrc_run "$CUSTOM_VIDEOSRC")"
+
+# No sensor bound yet keeps the packaged camera.
+videosrc_board 0x645d "Intel IPU7 CSI2 0" INTC1069
+assert_eq "videosrc: no bound sensor unchanged" "$PACKAGED_VIDEOSRC" "$(videosrc_run)"
+
+# Lunar Lake with the CVS bridge: rotation dropped, sensor kept.
+videosrc_board 0x645d "ov08x40 0-0036" INTC10DE
+assert_eq "videosrc: CVS Lunar Lake drops rotation" "${PACKAGED_VIDEOSRC/ ! videoflip method=rotate-180/}" "$(videosrc_run)"
+
+# systemd metacharacters survive the EnvironmentFile round trip.
+videosrc_board 0x645d "imx471 0-0010" INTC1069
+QUOTED_VIDEOSRC='icamerasrc device-name=ov08x40-uf ! textoverlay text="a $b `c` \d"'
+assert_eq "videosrc: quoting" "${QUOTED_VIDEOSRC/ov08x40-uf/imx471-uf}" "$(videosrc_run "$QUOTED_VIDEOSRC")"
+
+echo "PASS: intel-ipu7-camera sleep hook, browser flag scriptlet, WirePlumber refresh, unit ordering, and relay pipeline tests"
