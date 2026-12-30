@@ -1904,11 +1904,11 @@ class EfiSignPkgTest(unittest.TestCase):
         bpr = yaml.safe_load((ROOT / ".github" / "workflows" / "build-pr.yml").read_text())
         build_steps = bpr["jobs"]["build"]["steps"]
         upload_slots = [st for st in build_steps if str(st.get("uses", "")) == "./.github/actions/upload-packages"]
-        self.assertEqual(len(upload_slots), 4)
+        self.assertEqual(len(upload_slots), 8)
         for st in upload_slots:
             self.assertFalse(st.get("continue-on-error", False))
         tar_slots = [st for st in build_steps if str(st.get("name", "")).startswith("Upload artifact (slot ")]
-        self.assertEqual(len(tar_slots), 4)
+        self.assertEqual(len(tar_slots), 8)
         for st in tar_slots:
             self.assertTrue((st.get("with") or {}).get("overwrite"), st)
         # publish.yml must never rebuild co-changed aarch64 EFI chain members and must pin them to linux-omarchy-efi-signed's run ID
