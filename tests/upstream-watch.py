@@ -938,6 +938,152 @@ class P1WatchImprovementsTests(unittest.TestCase):
             self.assertIn('pkgver=4.1.13.30', (pkg / 'PKGBUILD').read_text())
             self.assertIn(w.hash_file(full_path, 'sha256'), (pkg / 'PKGBUILD').read_text())
 
+    def test_shadowed_pkgrel_lifted_above_official_and_stale_pkgver_rejected(self):
+        import io, tarfile
+
+        def make_db(dest, entries):
+            with tarfile.open(dest, 'w:gz') as tf:
+                for name, version in entries:
+                    desc = f'%NAME%\n{name}\n\n%VERSION%\n{version}\n'.encode()
+                    info = tarfile.TarInfo(f'{name}-{version}/desc')
+                    info.size = len(desc)
+                    tf.addfile(info, io.BytesIO(desc))
+
+        with tempfile.TemporaryDirectory(prefix='shadowed-watch-') as tmp:
+            td = Path(tmp)
+            (td / 'release').mkdir()
+            (td / 'release/shadowed-packages.txt').write_text('demo\nvulkan-demo\n')
+            x86_db = td / 'x86.db'
+            arm_db = td / 'arm.db'
+            empty_db = td / 'empty.db'
+            make_db(empty_db, [])
+            make_db(x86_db, [('demo', '2.0.0-2')])
+            make_db(arm_db, [('demo', '2.0.0-3'), ('vulkan-demo', '2.0.0-3')])
+            asset = td / 'demo.tar.gz'
+            asset.write_bytes(b'payload-2.0.0')
+
+            class FakeFetch:
+                def __init__(self, xdb, adb):
+                    self.xdb, self.adb = xdb, adb
+                    self.urls = []
+
+                def json(self, url):
+                    return [{'tag_name': 'v2.0.0', 'published_at': '2026-01-01T00:00:00Z'}]
+
+                def file(self, url):
+                    self.urls.append(url)
+                    if url.endswith('/extra.db') and 'x86_64' in url:
+                        return self.xdb
+                    if url.endswith('/extra.db') and 'aarch64' in url:
+                        return self.adb
+                    if url.endswith('.db'):
+                        return empty_db
+                    return asset
+
+            # 1. Integer pkgrel lifted above max official across x86_64 (2.0.0-2) and aarch64 (2.0.0-3) -> 4
+            pkg = td / 'pkgbuilds/demo'
+            (pkg / '.omarchy').mkdir(parents=True)
+            (pkg / '.omarchy/package.json').write_text(json.dumps({
+                'source': 'local',
+                'upstream': {'watch': {'github': 'owner/demo', 'pattern': r'v(?P<version>[0-9.]+)'}},
+            }))
+            (pkg / 'PKGBUILD').write_text(
+                "pkgbase=demo\npkgname=('demo' 'vulkan-demo')\npkgver=1.0.0\npkgrel=1\n"
+                "arch=('x86_64' 'aarch64')\n"
+                "source=('https://example.test/demo-$pkgver.tar.gz')\n"
+                f"sha256sums=('{'0' * 64}')\n"
+            )
+            res = w.sync(pkg, FakeFetch(x86_db, arm_db))
+            self.assertEqual(res['status'], 'updated')
+            after = w.read_recipe(pkg / 'PKGBUILD')
+            self.assertEqual(w.scalar(after, 'pkgver'), '2.0.0')
+            self.assertEqual(w.scalar(after, 'pkgrel'), '4')
+
+            # 2. Fractional pkgrel style preserved: official 2.0.0-2 -> 2.1
+            (pkg / 'PKGBUILD').write_text(
+                "pkgname=demo\npkgver=1.0.0\npkgrel=1.1\narch=('x86_64')\n"
+                "source=('https://example.test/demo-$pkgver.tar.gz')\n"
+                f"sha256sums=('{'0' * 64}')\n"
+            )
+            res = w.sync(pkg, FakeFetch(x86_db, empty_db))
+            self.assertEqual(res['status'], 'updated')
+            self.assertEqual(w.scalar(w.read_recipe(pkg / 'PKGBUILD'), 'pkgrel'), '2.1')
+
+            # 3. Official strictly newer pkgver (2.1.0-1 > 2.0.0) fails closed without touching PKGBUILD
+            stale_db = td / 'stale.db'
+            make_db(stale_db, [('demo', '2.1.0-1')])
+            orig = (
+                "pkgname=demo\npkgver=1.0.0\npkgrel=1\narch=('x86_64')\n"
+                "source=('https://example.test/demo-$pkgver.tar.gz')\n"
+                f"sha256sums=('{'0' * 64}')\n"
+            )
+            (pkg / 'PKGBUILD').write_text(orig)
+            with self.assertRaisesRegex(ValueError, 'behind official 2.1.0-1'):
+                w.sync(pkg, FakeFetch(stale_db, empty_db))
+            self.assertEqual((pkg / 'PKGBUILD').read_text(), orig)
+
+            # 4. ARM aur repo is consulted for aarch64 shadowed packages
+            aur_db = td / 'aur.db'
+            make_db(aur_db, [('demo', '2.0.0-5')])
+            (pkg / 'PKGBUILD').write_text(
+                "pkgname=demo\npkgver=1.0.0\npkgrel=1\narch=('aarch64')\n"
+                "source=('https://example.test/demo-$pkgver.tar.gz')\n"
+                f"sha256sums=('{'0' * 64}')\n"
+            )
+            class AurFetch(FakeFetch):
+                def file(self, url):
+                    self.urls.append(url)
+                    if url.endswith('/aur.db') and 'aarch64' in url:
+                        return aur_db
+                    if url.endswith('.db'):
+                        return empty_db
+                    return asset
+            res = w.sync(pkg, AurFetch(empty_db, empty_db))
+            self.assertEqual(res['status'], 'updated')
+            self.assertEqual(w.scalar(w.read_recipe(pkg / 'PKGBUILD', 'aarch64'), 'pkgrel'), '6')
+
+            # 4b. All-NUL ALARM desc record resolved from archive directory name
+            nul_db = td / 'nul.db'
+            with tarfile.open(nul_db, 'w:gz') as tf:
+                payload = b'\x00' * 64
+                info = tarfile.TarInfo('demo-2.0.0-4/desc')
+                info.size = len(payload)
+                tf.addfile(info, io.BytesIO(payload))
+            (pkg / 'PKGBUILD').write_text(
+                "pkgname=demo\npkgver=1.0.0\npkgrel=1\narch=('aarch64')\n"
+                "source=('https://example.test/demo-$pkgver.tar.gz')\n"
+                f"sha256sums=('{'0' * 64}')\n"
+            )
+            res = w.sync(pkg, FakeFetch(empty_db, nul_db))
+            self.assertEqual(res['status'], 'updated')
+            self.assertEqual(w.scalar(w.read_recipe(pkg / 'PKGBUILD', 'aarch64'), 'pkgrel'), '5')
+
+            # 5. Corrupt repo DB raises ValueError (handled cleanly by both watch and hook callers)
+            bad_db = td / 'corrupt.db'
+            bad_db.write_bytes(b'not-a-tar-archive')
+            (pkg / 'PKGBUILD').write_text(orig)
+            with self.assertRaisesRegex(ValueError, 'unreadable official repo database'):
+                w.sync(pkg, FakeFetch(bad_db, empty_db))
+            self.assertEqual((pkg / 'PKGBUILD').read_text(), orig)
+
+            # 6. Non-shadowed package never fetches official repo DBs
+            unshadowed = td / 'pkgbuilds/other'
+            (unshadowed / '.omarchy').mkdir(parents=True)
+            (unshadowed / '.omarchy/package.json').write_text(json.dumps({
+                'source': 'local',
+                'upstream': {'watch': {'github': 'owner/other', 'pattern': r'v(?P<version>[0-9.]+)'}},
+            }))
+            (unshadowed / 'PKGBUILD').write_text(
+                "pkgname=other\npkgver=1.0.0\npkgrel=1\narch=('x86_64')\n"
+                "source=('https://example.test/other-$pkgver.tar.gz')\n"
+                f"sha256sums=('{'0' * 64}')\n"
+            )
+            ff = FakeFetch(stale_db, empty_db)
+            res = w.sync(unshadowed, ff)
+            self.assertEqual(res['status'], 'updated')
+            self.assertEqual(w.scalar(w.read_recipe(unshadowed / 'PKGBUILD'), 'pkgrel'), '1')
+            self.assertFalse(any(u.endswith('.db') for u in ff.urls))
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

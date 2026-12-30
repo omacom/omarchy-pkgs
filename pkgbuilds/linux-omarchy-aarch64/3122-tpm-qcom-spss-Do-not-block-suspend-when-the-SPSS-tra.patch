@@ -1,0 +1,108 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Openanonwriter <38511943+Openanonwriter@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 13:47:00 -0800
+Subject: [PATCH] tpm: qcom-spss: Do not block suspend when the SPSS
+ transport is down
+
+After a command times out the driver marks the transport broken and
+refuses further commands, but still sends CLOSE from its suspend callback
+and waits the full 120 s for an answer that does not come. The callback
+then returns -ETIMEDOUT, the suspend is aborted, and user space tries
+again: on a Surface Pro 11 with a 15 minute idle timer this repeated 174
+times in 7.5 hours, with tasks frozen for two minutes each time, and the
+machine could not be logged into.
+
+Wait only 2 s for a CLOSE on a transport that is already down, let the
+suspend go ahead with the session left open, and skip the reopen on
+resume. The TPM stays unavailable until the next boot, as before.
+
+A CLOSE that is the first to fail, on a transport that worked until then,
+still aborts that one suspend. The next attempt goes ahead after 2 s.
+
+Signed-off-by: Openanonwriter <38511943+Openanonwriter@users.noreply.github.com>
+[birkskyum: only go ahead when the transport was down before the CLOSE]
+Signed-off-by: Birk Skyum <birk.skyum@pm.me>
+---
+ drivers/char/tpm/tpm_qcom_spss.c | 24 +++++++++++++++++++++---
+ 1 file changed, 21 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/char/tpm/tpm_qcom_spss.c b/drivers/char/tpm/tpm_qcom_spss.c
+index 820cf50..388431b 100644
+--- a/drivers/char/tpm/tpm_qcom_spss.c
++++ b/drivers/char/tpm/tpm_qcom_spss.c
+@@ -28,6 +28,7 @@
+ #define SPSS_TPM_SUBMIT		0x7003
+ #define SPSS_TPM_BUFFER_SIZE	(3 * SZ_4K)
+ #define SPSS_TPM_TIMEOUT		msecs_to_jiffies(120000)
++#define SPSS_TPM_DOWN_TIMEOUT	msecs_to_jiffies(2000)
+ #define SPSS_TPM_FRAME_SIZE	8
+ 
+ struct spss_tpm {
+@@ -92,6 +93,7 @@ static int spss_tpm_exchange(struct spss_tpm *spss, u16 command,
+ 			     const u8 *payload, size_t size)
+ {
+ 	u8 frame[SPSS_TPM_FRAME_SIZE + 18] = {};
++	unsigned long timeout = SPSS_TPM_TIMEOUT;
+ 	unsigned long flags;
+ 	unsigned long completed;
+ 	int ret;
+@@ -102,6 +104,9 @@ static int spss_tpm_exchange(struct spss_tpm *spss, u16 command,
+ 		spin_unlock_irqrestore(&spss->response_lock, flags);
+ 		return -ENOTCONN;
+ 	}
++	/* SPSS already failed to answer once: do not wait long for a close. */
++	if (spss->broken)
++		timeout = SPSS_TPM_DOWN_TIMEOUT;
+ 
+ 	reinit_completion(&spss->done);
+ 	spss->transaction++;
+@@ -113,7 +118,7 @@ static int spss_tpm_exchange(struct spss_tpm *spss, u16 command,
+ 	memcpy(frame + SPSS_TPM_FRAME_SIZE, payload, size);
+ 
+ 	ret = rpmsg_send(spss->endpoint, frame, SPSS_TPM_FRAME_SIZE + size);
+-	completed = ret ? 0 : wait_for_completion_timeout(&spss->done, SPSS_TPM_TIMEOUT);
++	completed = ret ? 0 : wait_for_completion_timeout(&spss->done, timeout);
+ 	spin_lock_irqsave(&spss->response_lock, flags);
+ 	if (!ret)
+ 		ret = completed ? spss->result : -ETIMEDOUT;
+@@ -503,6 +508,7 @@ static void spss_tpm_remove(struct auxiliary_device *adev)
+ static int spss_tpm_suspend(struct device *dev)
+ {
+ 	struct spss_tpm *spss = dev_get_drvdata(dev);
++	bool down;
+ 	int ret;
+ 
+ 	flush_work(&spss->init_work);
+@@ -514,7 +520,19 @@ static int spss_tpm_suspend(struct device *dev)
+ 		return ret;
+ 
+ 	guard(mutex)(&spss->lock);
+-	return spss_tpm_close(spss);
++	down = spss->broken;
++	ret = spss_tpm_close(spss);
++	if (ret && down) {
++		/*
++		 * The TPM was already lost until the next boot. Failing here
++		 * would abort every suspend. A CLOSE that is the first to fail
++		 * still aborts this one.
++		 */
++		dev_warn(dev, "SPSS transport is down, suspending with the session open: %d\n", ret);
++		return 0;
++	}
++
++	return ret;
+ }
+ 
+ static int spss_tpm_resume(struct device *dev)
+@@ -522,7 +540,7 @@ static int spss_tpm_resume(struct device *dev)
+ 	struct spss_tpm *spss = dev_get_drvdata(dev);
+ 	int ret;
+ 
+-	if (!spss->registered)
++	if (!spss->registered || spss->broken)
+ 		return 0;
+ 
+ 	guard(mutex)(&spss->chip->tpm_mutex);
+-- 
+2.56.1
+

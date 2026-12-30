@@ -661,5 +661,18 @@ class ModuleSignPkgTests(unittest.TestCase):
             self.assertEqual(r_ver.returncode, 0, r_ver.stderr)
 
 
+    def test_large_module_unpacked_limit_256mib(self):
+        import importlib.machinery, importlib.util
+        loader = importlib.machinery.SourceFileLoader("module_sign_pkg_mod", str(TOOL))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        self.assertEqual(mod.MAX_MODULE_UNPACKED, 256 << 20)
+        above_old = b"\x28\xb5\x2f\xfd\xa0" + ((64 << 20) + 1).to_bytes(4, "little") + b"\x01\x00\x00"
+        self.assertEqual(mod.check_zstd_single_frame_with_size(above_old), (64 << 20) + 1)
+        above_new = b"\x28\xb5\x2f\xfd\xa0" + ((256 << 20) + 1).to_bytes(4, "little")
+        with self.assertRaisesRegex(mod.VerifyError, "outside"):
+            mod.check_zstd_single_frame_with_size(above_new)
+
 if __name__ == "__main__":
     unittest.main()

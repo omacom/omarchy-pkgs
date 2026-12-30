@@ -5,7 +5,7 @@ shopt -s inherit_errexit
 # Every linux-omarchy*-modules recipe builds v4l2loopback as a prebuilt split
 # package ($kernel-v4l2loopback) providing V4L2LOOPBACK-MODULE. Keep the
 # upstream version, tarball source, checksums, split declaration, and virtual
-# provide in step across all four module recipes. Kernel pins are checked by
+# provide in step across all three module recipes. Kernel pins are checked by
 # tests/kernel-modules-lockstep.sh.
 
 REPO_ROOT=$(realpath "${BASH_SOURCE[0]%/*}/..")
@@ -13,7 +13,6 @@ PKGBUILDS=${1:-"$REPO_ROOT/pkgbuilds"}
 MODULES=(
   linux-omarchy-modules:x86_64:linux-omarchy-v4l2loopback
   linux-omarchy-eevdf-modules:x86_64:linux-omarchy-eevdf-v4l2loopback
-  linux-omarchy-muqss-modules:x86_64:linux-omarchy-muqss-v4l2loopback
   linux-omarchy-aarch64-modules:aarch64:linux-omarchy-v4l2loopback
 )
 
