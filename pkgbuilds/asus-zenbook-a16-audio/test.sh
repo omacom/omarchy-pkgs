@@ -134,4 +134,15 @@ done
 [[ $(grep -c 'session.suspend-timeout-seconds = 2' "$wp_names") -eq 5 ]] ||
   fail "the five playback node rules suspend after 2 s"
 
+# MultiMedia1 (speakers, soft-volume) and MultiMedia2 (DMICs) advertise S24_LE
+# alongside S16_LE (matching q6apm-dai); MultiMedia5 stays S16_LE because
+# WCD9378 SDCA IT 41 rejects 48000Hz, 24bits with -EINVAL.
+m4_src="$package_dir/GLYMUR-ASUS-Zenbook-A16-UX3607OA.m4"
+grep -A1 'FRONTEND_DAI_MULTIMEDIA1,' "$m4_src" | grep -qF '`S24_LE,S16_LE'"'" ||
+  fail "MultiMedia1 advertises S24_LE,S16_LE"
+grep -A1 'FRONTEND_DAI_MULTIMEDIA2,' "$m4_src" | grep -qF '```S24_LE,S16_LE'"'''" ||
+  fail "MultiMedia2 advertises S24_LE,S16_LE"
+grep -A1 'FRONTEND_DAI_MULTIMEDIA5,' "$m4_src" | grep -qF '`S16_LE'"'" ||
+  fail "MultiMedia5 keeps S16_LE for WCD9378 SDCA IT 41"
+
 echo "ok - asus-zenbook-a16-audio"

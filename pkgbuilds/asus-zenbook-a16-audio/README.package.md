@@ -13,7 +13,7 @@ so there is no ALSA card and PipeWire only offers a dummy output.
 
 The board has four WSA884x speakers on `WSA_CODEC_DMA_RX_0`, two DMICs on `VA_CODEC_DMA_TX_0`, a WCD9378 headset codec, and three DisplayPort outputs (`mdss_dp0`/`mdss_dp1` on the USB-C ports, `mdss_dp2` behind the PS185HDM bridge for onboard HDMI).
 
-- The topology, `qcom/glymur/GLYMUR-ASUS-Zenbook-A16-UX3607OA-tplg.bin`, is built from `linux-msm/audioreach-topology` `592149f1` (the A16's dedicated front ends, `31eaaac0`) and installed under `/usr/lib/firmware/updates`, so it overrides linux-firmware-qcom's CRD copy without a file conflict. Its PCM layout is `hw:,0` speakers, `hw:,1` DMICs, `hw:,2/3/6` DisplayPort, `hw:,4` headphones, `hw:,5` headset mic.
+- The topology, `qcom/glymur/GLYMUR-ASUS-Zenbook-A16-UX3607OA-tplg.bin`, is built from `linux-msm/audioreach-topology` `592149f1` (the A16's dedicated front ends, `31eaaac0`) and installed under `/usr/lib/firmware/updates`, so it overrides linux-firmware-qcom's CRD copy without a file conflict. Its PCM layout is `hw:,0` speakers, `hw:,1` DMICs, `hw:,2/3/6` DisplayPort, `hw:,4` headphones, `hw:,5` headset mic. `MultiMedia1` (speakers) and `MultiMedia2` (DMICs) advertise `S24_LE,S16_LE` (matching the formats `q6apm-dai` accepts) so ALSA front-end negotiation opens `S24_LE` on `pcm0p` and `pcm1c` instead of truncating software-attenuated speaker output and DMIC capture to 16 bits; `MultiMedia5` (headphones) stays `S16_LE` because the WCD9378 SDCA `IT 41` endpoint rejects `48000Hz, 24bits` with `-EINVAL`.
 - `/usr/share/alsa/ucm2/glymur/GLYMUR-ASUS-Zenbook-A16-UX3607OA-HiFi.conf` defines Speaker, Microphone, Headphones, Headset and HDMI0/1/2. Every optional device is behind a `ControlExists` guard, so a kernel without the DisplayPort links or a topology without the front ends keeps Speaker and Microphone working instead of failing the whole HiFi profile under ACP. The three DisplayPort routes are enabled in the verb so ACP can open the DP PCMs with nothing plugged; forcing playback to an unplugged output still times out (`-110`) and wedges the card.
 - `/usr/share/alsa/ucm2/conf.d/glymur/ASUSTeKCOMPUTERINC.-ZenbookA16UX3607OA-1.0-UX3607OA.conf` points the card at that profile and adds a `FixedBootSequence` that sets the four WSA digital volumes to `100%`, the kernel's ceiling, on every boot: 84 (0 dB) with linux-omarchy-aarch64's Zenbook A16 limit, 81 (-3 dB) on a kernel without it. The CRD profile sets them only in a `BootSequence`, which runs when the card has no saved state, so a level saved under the kernel's earlier -3 dB ceiling would otherwise stick, and with software volume nothing else moves them.
 
@@ -43,7 +43,7 @@ UCM merges the four amplifiers' `PA Volume` controls into one `Speakers Volume`,
 
 ## Retirement
 
-- Topology: drop once linux-firmware-qcom ships `31eaaac0` or newer; the packaged file then takes over.
+- Topology: drop once linux-firmware-qcom ships an A16 topology that includes `31eaaac0` plus `S24_LE,S16_LE` on `MultiMedia1`/`MultiMedia2` while keeping `MultiMedia5` at `S16_LE`; the packaged file then takes over.
 - UCM profile: drop once alsa-ucm-conf's Zenbook A16 profile matches this one (DP/headphone/headset devices with the guards and the WSA `FixedBootSequence`).
 - udev rule: drop once the Qualcomm SoundWire driver resumes v3.1.0 controllers reliably, for example by resetting and re-enumerating instead of exiting clock stop.
 - WirePlumber rules: drop once the shell names come from UCM and `PA Volume` changes the output on this board.
