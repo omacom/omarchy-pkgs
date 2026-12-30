@@ -102,6 +102,12 @@ rm -f "$config/claude-desktop-flags.conf"
 expect_joined "$(run_launcher --password-store basic)" "an argument"
 echo "ok - a backend spelled with a space is joined"
 
+# A switch after a store with no value is a switch of its own.
+flags=$(run_launcher --password-store --user-data-dir=/tmp/x)
+grep -qx -- '--password-store' <<<"$flags" && grep -qx -- '--user-data-dir=/tmp/x' <<<"$flags" ||
+  fail "a switch after a store with no value is left alone" "$flags"
+echo "ok - a switch after a store with no value is left alone"
+
 # Everything else on the command line arrives as it was given.
 flags=$(run_launcher "claude://code/new?prompt=a b" --user-data-dir=/tmp/x)
 grep -qx -- 'claude://code/new?prompt=a b' <<<"$flags" && grep -qx -- '--user-data-dir=/tmp/x' <<<"$flags" ||

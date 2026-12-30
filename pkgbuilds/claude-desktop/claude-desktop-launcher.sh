@@ -46,13 +46,15 @@ esac
 app_args=()
 set -- "${user_flags[@]}" "$@"
 while (($#)); do
-  if [[ "$1" == --password-store && $# -gt 1 ]]; then
+  if [[ "$1" == --password-store && $# -gt 1 && "$2" != -* ]]; then
     app_args+=("$1=$2")
     password_store_flags=()
     shift 2
     continue
   fi
-  [[ "$1" != --password-store=* ]] || password_store_flags=()
+  case "$1" in
+    --password-store | --password-store=*) password_store_flags=() ;;
+  esac
   app_args+=("$1")
   shift
 done
