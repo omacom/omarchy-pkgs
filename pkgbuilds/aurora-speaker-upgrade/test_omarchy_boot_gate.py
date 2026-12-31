@@ -118,9 +118,10 @@ class BootGateTest(unittest.TestCase):
     def test_real_systemd_execcondition_with_success_exit_status_1_2(self):
         if not shutil.which("systemd-run"):
             self.skipTest("systemd-run not available")
-        probe = subprocess.run(["systemctl", "--user", "is-system-running"], capture_output=True, text=True)
-        if probe.returncode not in (0, 1) or not probe.stdout.strip():
-            self.skipTest("no user systemd manager available")
+        probe = subprocess.run(["systemd-run", "--user", "--wait", "--collect", "-q", "true"],
+                               capture_output=True, text=True, timeout=30)
+        if probe.returncode != 0:
+            self.skipTest("no usable user systemd manager (e.g. CI without a user bus)")
 
         def run_under_systemd(board, off=False):
             self.set_board(f"apple,{board}")
