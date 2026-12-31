@@ -12,8 +12,8 @@
 
 ## Non-Apple aarch64 impact
 
-- Sensors without `in_colortemp_input` (including Qualcomm SSC, hwmon, and illuminance-only polled or buffered IIO sensors) report `ColorTemperature = 0.0` with no extra sysfs reads during polling.
-- Non-Apple IIO light sensors exposing `in_colortemp_input` (both polled `iio-poll-als` and buffered `iio-buffer-als` devices such as `hid-sensor-hub`) also report Kelvin colour temperature over D-Bus.
+- Sensors without processed `in_colortemp_input` (including Qualcomm SSC, hwmon, illuminance-only IIO sensors, and raw-channel drivers such as `hid-sensor-als` that expose `in_colortemp_raw` rather than `in_colortemp_input`) report `ColorTemperature = 0.0` with no extra sysfs reads during polling.
+- Any IIO light sensor exposing processed `in_colortemp_input` (polled `iio-poll-als` such as Apple Silicon AOP ALS, or buffered `iio-buffer-als` carrying a processed `in_colortemp_input` attribute) reports Kelvin colour temperature over D-Bus.
 - Existing `HasAmbientLight`, `LightLevel`, and `LightLevelUnit` D-Bus properties and `monitor-sensor` output remain unchanged (colour-only updates do not trigger `LightLevel` notifications).
 - `provides=()`, `conflicts=()`, and `replaces=()` match Arch Linux ARM `extra/iio-sensor-proxy` (all empty).
 
