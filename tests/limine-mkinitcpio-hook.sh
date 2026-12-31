@@ -42,6 +42,48 @@ sys.exit(hook.wait())
 '
 socket_feed() { python3 -c "$SOCKET_FEED" "$@"; }
 
+# Hooks without NeedsTargets inherit pacman's own stdin, which under
+# non-interactive SSH or piped runners is an open pipe, Unix socket, or PTY
+# that stays open while pacman waits for the hook to finish.
+OPEN_STDIN_FEED='
+import os, pty, socket, subprocess, sys
+kind = sys.argv[1]
+if kind == "pipe":
+    r_fd, w_fd = os.pipe()
+    stdin_fd = r_fd
+    keep, close_keep = w_fd, os.close
+elif kind == "socket":
+    parent, child = socket.socketpair()
+    stdin_fd = child.fileno()
+    keep, close_keep = parent, lambda s: s.close()
+elif kind == "pty":
+    master_fd, slave_fd = pty.openpty()
+    stdin_fd = slave_fd
+    keep, close_keep = master_fd, os.close
+else:
+    sys.exit(2)
+try:
+    hook = subprocess.Popen(sys.argv[2:], stdin=stdin_fd)
+finally:
+    if kind == "pipe":
+        os.close(r_fd)
+    elif kind == "socket":
+        child.close()
+    elif kind == "pty":
+        os.close(slave_fd)
+try:
+    rc = hook.wait(timeout=3)
+except subprocess.TimeoutExpired:
+    hook.kill()
+    hook.wait()
+    print("hook hung waiting on inherited %s stdin" % kind, file=sys.stderr)
+    sys.exit(124)
+finally:
+    close_keep(keep)
+sys.exit(rc)
+'
+open_stdin_feed() { python3 -c "$OPEN_STDIN_FEED" "$@"; }
+
 apple_tree() { printf 'apple,j316s\0apple,t6000\0apple,arm-platform\0'; }
 live_is_mac() {
   local source
@@ -285,6 +327,14 @@ diff <(grep -v '^Exec = \|^Description = ' "$RECIPE/mkinitcpio-install.hook") \
   fail "the Mac's kernel hook keeps mkinitcpio's triggers"
 [[ $(sed -n 2p "$PKG_ARM/usr/local/bin/mkinitcpio") == "$gate --mac && exec /usr/bin/mkinitcpio \"\$@\"" ]] ||
   fail "the aarch64 wrapper is plain mkinitcpio on a Mac"
+for hook_file in "$PKG_ARM"/etc/pacman.d/hooks/*.hook "$PKG_ARM"/usr/share/libalpm/hooks/*.hook; do
+  has_needs=0
+  grep -Fxq 'NeedsTargets' "$hook_file" && has_needs=1
+  has_no_targets=0
+  grep -Eq '^Exec = .*--no-targets([[:space:]]|$)' "$hook_file" && has_no_targets=1
+  ((has_needs != has_no_targets)) ||
+    fail "--no-targets does not match NeedsTargets in $hook_file"
+done
 pass "aarch64 routes Limine's hooks and the wrapper through the gate and adds the Mac's kernel hook"
 
 # ---------------------------------------------------------------------------
@@ -514,6 +564,71 @@ for m in mac-dormant mac-marker-only mac-active; do
   done
 done
 pass "a dormant Mac defers to mkinitcpio's own hook; an active Mac also writes Limine's entries after it"
+
+# Non-NeedsTargets hooks (90-limine-mkinitcpio-remove-post.hook and
+# 80-limine-efi-deploy.hook) inherit pacman's stdin. Under non-interactive SSH
+# or piped runners, that fd stays open until pacman exits. Verify neither the
+# skipped path nor the active path hangs on an open pipe, Unix socket, or PTY,
+# and that active non-NeedsTargets commands receive /dev/null on stdin.
+read_stdin=$TEST_ROOT/read-stdin
+cat > "$read_stdin" <<'STUB'
+#!/bin/bash
+data=$(cat)
+printf '%s stdin=%d
+' "$1" "${#data}" >> "$OPEN_LOG"
+STUB
+chmod +x "$read_stdin"
+for kind in pipe socket pty; do
+  for m in mac-dormant mac-marker-only mac-active generic-aarch64; do
+    OPEN_LOG=$TEST_ROOT/open-$kind-$m.log
+    : > "$OPEN_LOG"
+    OPEN_LOG=$OPEN_LOG on "$m" open_stdin_feed "$kind"       "$PKG_ARM/usr/share/libalpm/scripts/limine-apple-gate" --no-targets "$read_stdin" remove-post ||
+      fail "remove-post hung or failed on open $kind stdin ($m)"
+    OPEN_LOG=$OPEN_LOG on "$m" open_stdin_feed "$kind"       "$PKG_ARM/usr/share/libalpm/scripts/limine-apple-gate" --not-mac --no-targets "$read_stdin" efi-deploy ||
+      fail "efi-deploy hung or failed on open $kind stdin ($m)"
+    case $m in
+    mac-dormant | mac-marker-only)
+      [[ ! -s $OPEN_LOG ]] || fail "unexpected hook execution on $m ($kind): $(cat "$OPEN_LOG")"
+      ;;
+    mac-active)
+      [[ $(cat "$OPEN_LOG") == "remove-post stdin=0" ]] ||
+        fail "unexpected active mac output ($kind): $(cat "$OPEN_LOG")"
+      ;;
+    generic-aarch64)
+      [[ $(cat "$OPEN_LOG") == $'remove-post stdin=0
+efi-deploy stdin=0' ]] ||
+        fail "unexpected generic-aarch64 output ($kind): $(cat "$OPEN_LOG")"
+      ;;
+    esac
+  done
+done
+pass "non-NeedsTargets hooks never hang on open pipe, socket, or PTY stdin"
+
+# Replay a NoUpgrade-preserved 1.41.2-1 90-mkinitcpio-install.hook (NeedsTargets
+# with the unflagged Exec line). Active systems must still receive the kernel
+# target list on stdin (never /dev/null), and dormant Macs must still drain a
+# large target stream cleanly without EPIPE.
+capture_targets=$TEST_ROOT/capture-targets
+cat > "$capture_targets" <<'STUB'
+#!/bin/bash
+cat > "$TARGETS_LOG"
+STUB
+chmod +x "$capture_targets"
+for m in mac-active generic-aarch64; do
+  TARGETS_LOG=$TEST_ROOT/legacy-targets-$m.log
+  : > "$TARGETS_LOG"
+  printf 'usr/lib/modules/7.1.0-asahi/vmlinuz
+' |
+    TARGETS_LOG=$TARGETS_LOG on "$m" "$PKG_ARM/usr/share/libalpm/scripts/limine-apple-gate" "$capture_targets" ||
+    fail "unflagged 1.41.2-1 kernel hook failed on $m"
+  [[ $(cat "$TARGETS_LOG") == "usr/lib/modules/7.1.0-asahi/vmlinuz" ]] ||
+    fail "unflagged 1.41.2-1 kernel hook lost stdin targets on $m: $(cat "$TARGETS_LOG")"
+done
+TARGETS_LOG=$TEST_ROOT/legacy-targets-dormant.log
+python3 -c 'import sys; sys.stdout.write("usr/lib/modules/7.1.0-asahi/target\n" * 60000)' |
+  TARGETS_LOG=$TARGETS_LOG on mac-dormant socket_feed "$PKG_ARM/usr/share/libalpm/scripts/limine-apple-gate" "$capture_targets" ||
+  fail "unflagged 1.41.2-1 kernel hook failed to drain 60k targets on dormant Mac"
+pass "unflagged 1.41.2-1 NeedsTargets hooks preserve target streaming and dormant draining"
 
 # ---------------------------------------------------------------------------
 # Device trees, hardware IDs and synced mkinitcpio path triggers: a package
