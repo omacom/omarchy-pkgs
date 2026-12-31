@@ -1,5 +1,5 @@
 diff --git a/libavcodec/v4l2_buffers.c b/libavcodec/v4l2_buffers.c
-index 3b79152..d1c2deb 100644
+index 3b79152..b8f4388 100644
 --- a/libavcodec/v4l2_buffers.c
 +++ b/libavcodec/v4l2_buffers.c
 @@ -29,6 +29,7 @@
@@ -10,7 +10,7 @@ index 3b79152..d1c2deb 100644
  #include "libavutil/pixdesc.h"
  #include "libavutil/refstruct.h"
  #include "v4l2_context.h"
-@@ -319,6 +320,42 @@ static int v4l2_bufref_to_buf(V4L2Buffer *out, int plane, const uint8_t* data, i
+@@ -319,42 +320,105 @@ static int v4l2_bufref_to_buf(V4L2Buffer *out, int plane, const uint8_t* data, i
      return 0;
  }
  
@@ -53,7 +53,49 @@ index 3b79152..d1c2deb 100644
  static int v4l2_buffer_buf_to_swframe(AVFrame *frame, V4L2Buffer *avbuf)
  {
      int i, ret;
-@@ -334,27 +371,39 @@ static int v4l2_buffer_buf_to_swframe(AVFrame *frame, V4L2Buffer *avbuf)
++    const AVPixFmtDescriptor *desc = NULL;
++    int planes_nb = 0, bytesperline = 0, height = 0;
++
++    /*
++     * Validate single-buffer multi-plane geometry before attaching any
++     * AVBufferRef to frame->buf[], so a malformed buffer never leaves a
++     * half-populated frame in avci->buffer_frame.
++     */
++    if (avbuf->num_planes == 1) {
++        desc = av_pix_fmt_desc_get(avbuf->context->av_pix_fmt);
++        if (!desc)
++            return AVERROR(EINVAL);
++        planes_nb = v4l2_pix_fmt_planes(desc);
++        if (planes_nb > 1) {
++            size_t offset;
++            bytesperline = avbuf->plane_info[0].bytesperline;
++            height = v4l2_buffer_height(avbuf->context);
++            if (bytesperline <= 0 || height <= 0 ||
++                (size_t)bytesperline > avbuf->plane_info[0].length / (size_t)height)
++                return AVERROR(EINVAL);
++            offset = (size_t)bytesperline * (size_t)height;
++            for (i = 1; i < planes_nb; i++) {
++                int h = v4l2_plane_height(desc, i, height);
++                int ls = v4l2_plane_linesize(desc, i, bytesperline);
++                if (ls <= 0 || h < 0 ||
++                    (h > 0 && (size_t)ls > (avbuf->plane_info[0].length - offset) / (size_t)h))
++                    return AVERROR(EINVAL);
++                offset += (size_t)ls * (size_t)h;
++            }
++        }
++    }
+ 
+     frame->format = avbuf->context->av_pix_fmt;
+ 
+     for (i = 0; i < avbuf->num_planes; i++) {
+         ret = v4l2_buf_to_bufref(avbuf, i, &frame->buf[i]);
+-        if (ret)
++        if (ret) {
++            av_frame_unref(frame);
+             return ret;
++        }
+ 
+         frame->linesize[i] = avbuf->plane_info[i].bytesperline;
          frame->data[i] = frame->buf[i]->data;
      }
  
@@ -66,7 +108,14 @@ index 3b79152..d1c2deb 100644
 -        frame->linesize[1] = avbuf->plane_info[0].bytesperline;
 -        frame->data[1] = frame->buf[0]->data + avbuf->plane_info[0].bytesperline * avbuf->context->format.fmt.pix_mp.height;
 -        break;
--
++    /*
++     * A buffer with one memory plane can still carry a multi-plane pixel
++     * format: the planes follow each other, each starting where the previous
++     * one ends.
++     */
++    if (avbuf->num_planes == 1 && planes_nb > 1) {
++        size_t offset = (size_t)bytesperline * (size_t)height;
+ 
 -    case AV_PIX_FMT_YUV420P:
 -        if (avbuf->num_planes > 1)
 -            break;
@@ -75,46 +124,28 @@ index 3b79152..d1c2deb 100644
 -        frame->data[1] = frame->buf[0]->data + avbuf->plane_info[0].bytesperline * avbuf->context->format.fmt.pix_mp.height;
 -        frame->data[2] = frame->data[1] + ((avbuf->plane_info[0].bytesperline * avbuf->context->format.fmt.pix_mp.height) >> 2);
 -        break;
--
++        for (i = 1; i < planes_nb; i++) {
++            int h = v4l2_plane_height(desc, i, height);
+ 
 -    default:
 -        break;
-+    /*
-+     * A buffer with one memory plane can still carry a multi-plane pixel
-+     * format: the planes follow each other, each starting where the previous
-+     * one ends.
-+     */
-+    if (avbuf->num_planes == 1) {
-+        const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(frame->format);
-+        int planes_nb, bytesperline, height;
-+        size_t offset;
-+
-+        if (!desc)
-+            return AVERROR(EINVAL);
-+        planes_nb = v4l2_pix_fmt_planes(desc);
-+        if (planes_nb > 1) {
-+            bytesperline = avbuf->plane_info[0].bytesperline;
-+            height = v4l2_buffer_height(avbuf->context);
-+            if (bytesperline <= 0 || height <= 0 ||
-+                (size_t)bytesperline > avbuf->plane_info[0].length / (size_t)height)
-+                return AVERROR(EINVAL);
-+            offset = (size_t)bytesperline * (size_t)height;
-+
-+            for (i = 1; i < planes_nb; i++) {
-+                int h = v4l2_plane_height(desc, i, height);
-+
-+                frame->linesize[i] = v4l2_plane_linesize(desc, i, bytesperline);
-+                if (frame->linesize[i] <= 0 || h < 0 ||
-+                    (h > 0 && (size_t)frame->linesize[i] >
-+                     (avbuf->plane_info[0].length - offset) / (size_t)h))
-+                    return AVERROR(EINVAL);
-+                frame->data[i] = frame->buf[0]->data + offset;
-+                offset += (size_t)frame->linesize[i] * (size_t)h;
-+            }
++            frame->linesize[i] = v4l2_plane_linesize(desc, i, bytesperline);
++            frame->data[i] = frame->buf[0]->data + offset;
++            offset += (size_t)frame->linesize[i] * (size_t)h;
 +        }
      }
  
      return 0;
-@@ -396,22 +445,47 @@ static int v4l2_buffer_swframe_to_buf(const AVFrame *frame, V4L2Buffer *out)
+@@ -362,7 +426,7 @@ static int v4l2_buffer_buf_to_swframe(AVFrame *frame, V4L2Buffer *avbuf)
+ 
+ static int v4l2_buffer_swframe_to_buf(const AVFrame *frame, V4L2Buffer *out)
+ {
+-    int i, ret;
++    int i;
+     struct v4l2_format fmt = out->context->format;
+     int pixel_format = V4L2_TYPE_IS_MULTIPLANAR(fmt.type) ?
+                        fmt.fmt.pix_mp.pixelformat : fmt.fmt.pix.pixelformat;
+@@ -396,30 +460,85 @@ static int v4l2_buffer_swframe_to_buf(const AVFrame *frame, V4L2Buffer *out)
  
      if (!is_planar_format) {
          const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(frame->format);
@@ -177,3 +208,45 @@ index 3b79152..d1c2deb 100644
          }
          return 0;
      }
+ 
+-    for (i = 0; i < out->num_planes; i++) {
+-        ret = v4l2_bufref_to_buf(out, i, frame->buf[i]->data, frame->buf[i]->size, 0);
+-        if (ret)
+-            return ret;
++    {
++        const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(frame->format);
++        int planes_nb;
++
++        if (!desc || !V4L2_TYPE_IS_MULTIPLANAR(out->buf.type))
++            return AVERROR(EINVAL);
++        planes_nb = v4l2_pix_fmt_planes(desc);
++        if (out->num_planes < planes_nb)
++            return AVERROR(EINVAL);
++
++        /* Copy each plane from frame->data[i] rather than frame->buf[i], since
++         * av_frame_get_buffer() packs contiguous NV12/YUV420P planes into buf[0]. */
++        for (i = 0; i < planes_nb; i++) {
++            int h = v4l2_plane_height(desc, i, height);
++            int src_h = v4l2_plane_height(desc, i, frame->height);
++            int copy_h = FFMIN(h, src_h);
++            int bpl = fmt.fmt.pix_mp.plane_fmt[i].bytesperline;
++            int dst_linesize = bpl ? bpl : frame->linesize[i];
++            int bytes = av_image_get_linesize(frame->format, frame->width, i);
++            uint8_t *dst = out->plane_info[i].mm_addr;
++            size_t length = out->plane_info[i].length;
++
++            if (!dst || bytes < 0 || h < 0 || src_h < 0 || dst_linesize < 0 ||
++                bytes > dst_linesize || (copy_h > 0 && !frame->data[i]) ||
++                (h > 0 && (size_t)dst_linesize > length / (size_t)h))
++                return AVERROR(EINVAL);
++            av_image_copy_plane(dst, dst_linesize,
++                                frame->data[i], frame->linesize[i], bytes, copy_h);
++            if (copy_h < h)
++                memset(dst + (size_t)dst_linesize * (size_t)copy_h, 0,
++                       (size_t)dst_linesize * (size_t)(h - copy_h));
++            out->planes[i].bytesused = (size_t)dst_linesize * (size_t)h;
++            out->planes[i].length = length;
++        }
+     }
+ 
+     return 0;

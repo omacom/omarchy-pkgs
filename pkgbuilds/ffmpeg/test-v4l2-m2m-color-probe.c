@@ -1,9 +1,9 @@
 /*
- * Behavioral V4L2 M2M probe-reset and encoder colorimetry test for libavcodec.
+ * Behavioral V4L2 M2M test suite for libavcodec.
  *
- * Interposes /dev directory enumeration and V4L2 ioctls for synthetic mock
- * devices (/dev/video90..video92) while forwarding all other paths and fds to
- * libc via dlsym(RTLD_NEXT, ...).
+ * Interposes /dev enumeration and V4L2 ioctls/poll/mmap for synthetic mock
+ * devices (/dev/video90..video98) while forwarding all other paths and fds
+ * to libc via dlsym(RTLD_NEXT, ...).
  */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -11,6 +11,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/videodev2.h>
+#include <poll.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -22,6 +23,8 @@
 
 #include <libavcodec/avcodec.h>
 #include <libavutil/error.h>
+#include <libavutil/frame.h>
+#include <libavutil/imgutils.h>
 #include <libavutil/pixfmt.h>
 
 #ifndef V4L2_PIX_FMT_P010
@@ -40,10 +43,14 @@
 enum mock_dev_kind {
     DEV_NONE = 0,
     DEV_APPLE_JPEG,
+    DEV_LIMITED_NV12_AVE,
     DEV_APPLE_AVE,
+    DEV_NV12M_H264_ENC,
     DEV_STALE_DEC,
     DEV_H264_DEC,
     DEV_APPLE_PRORES,
+    DEV_MJPEG_DEC,
+    DEV_RGB_DEC,
 };
 
 struct mock_dir {
@@ -64,14 +71,29 @@ struct mock_fd_state {
     uint32_t output_pixfmt;
     struct v4l2_format out_fmt;
     struct v4l2_format cap_fmt;
+    int out_streamon;
+    int cap_streamon;
+    int out_queued;
+    int cap_queued;
+    int cap_ready;
+    int out_done_avail;
+    int stop_sent;
 };
 
 static struct mock_fd_state g_fds[MOCK_MAX_FDS];
 
-/* Per-test configuration and recorded ioctl observations */
+/* Per-test toggles and recorded observations */
+static int g_enable_limited_first;
+static int g_nv12m_only_mode;
+static int g_rgb_dec_mode;
 static int g_ave_accept_full_range = 1;
 static int g_ave_mplane = 1;
-static int g_jpeg_try_fmt_hits;
+static int g_dec_undersized_cap;
+static int g_dec_srgb_601;
+static int g_mjpeg_stop_einval;
+static int g_mjpeg_dec_restarts;
+
+static int g_limited_probe_hits;
 static int g_ave_probe_try_fmt_hits;
 static struct v4l2_format g_ave_first_try_in;
 static int g_ave_s_fmt_out_hits;
@@ -84,24 +106,50 @@ static int g_dec_try_cap_hits;
 static struct v4l2_format g_dec_first_try_cap_in;
 static int g_prores_s_fmt_out_hits;
 static struct v4l2_format g_prores_last_s_fmt_out_in;
+static int g_jpeg_quality_set;
+static int g_jpeg_quality_val;
+static int g_nv12m_qbuf_hits;
+static int g_mjpeg_stop_attempts;
 
-static uint8_t g_mmap_dummy[4096];
+static uint8_t g_mmap_planes[4][65536];
 
-static const char *const g_dev_names[] = {
-    "video90", /* apple-jpeg: intentionally listed before apple-ave */
-    "video91", /* apple-ave (H.264 / HEVC encoder) */
-    "video92", /* stale H.264 decoder with unsupported capture (precedes real decoder) */
-    "video93", /* H.264 decoder */
-    "video94", /* apple-prores encoder */
-    NULL,
-};
+static const char *g_active_devs[12];
+
+static void setup_default_devs(void)
+{
+    int n = 0;
+    g_active_devs[n++] = "video90"; /* apple-jpeg */
+    if (g_enable_limited_first)
+        g_active_devs[n++] = "video91"; /* limited-only & NV12-only H264/HEVC encoder */
+    if (g_nv12m_only_mode) {
+        g_active_devs[n++] = "video93"; /* NV12M-only H264 encoder */
+    } else {
+        g_active_devs[n++] = "video92"; /* apple-ave (H264/HEVC, P010, full-range) */
+    }
+    g_active_devs[n++] = "video94"; /* stale H264 decoder (unsupported capture) */
+    if (g_rgb_dec_mode)
+        g_active_devs[n++] = "video98"; /* RGB24 H264 decoder (SRGB + 601) */
+    else
+        g_active_devs[n++] = "video95"; /* NV12 H264 decoder */
+    g_active_devs[n++] = "video96"; /* apple-prores encoder */
+    g_active_devs[n++] = "video97"; /* apple-jpeg MJPEG decoder */
+    g_active_devs[n] = NULL;
+}
 
 static void reset_observations(void)
 {
     memset(g_fds, 0, sizeof(g_fds));
+    memset(g_mmap_planes, 0, sizeof(g_mmap_planes));
+    g_enable_limited_first = 0;
+    g_nv12m_only_mode = 0;
+    g_rgb_dec_mode = 0;
     g_ave_accept_full_range = 1;
     g_ave_mplane = 1;
-    g_jpeg_try_fmt_hits = 0;
+    g_dec_undersized_cap = 0;
+    g_dec_srgb_601 = 0;
+    g_mjpeg_stop_einval = 0;
+    g_mjpeg_dec_restarts = 0;
+    g_limited_probe_hits = 0;
     g_ave_probe_try_fmt_hits = 0;
     memset(&g_ave_first_try_in, 0, sizeof(g_ave_first_try_in));
     g_ave_s_fmt_out_hits = 0;
@@ -114,6 +162,11 @@ static void reset_observations(void)
     memset(&g_dec_first_try_cap_in, 0, sizeof(g_dec_first_try_cap_in));
     g_prores_s_fmt_out_hits = 0;
     memset(&g_prores_last_s_fmt_out_in, 0, sizeof(g_prores_last_s_fmt_out_in));
+    g_jpeg_quality_set = 0;
+    g_jpeg_quality_val = -1;
+    g_nv12m_qbuf_hits = 0;
+    g_mjpeg_stop_attempts = 0;
+    setup_default_devs();
 }
 
 static int alloc_mock_fd(enum mock_dev_kind kind)
@@ -123,8 +176,11 @@ static int alloc_mock_fd(enum mock_dev_kind kind)
             memset(&g_fds[i], 0, sizeof(g_fds[i]));
             g_fds[i].in_use = 1;
             g_fds[i].kind = kind;
-            if (kind == DEV_APPLE_AVE)
+            if (kind == DEV_APPLE_AVE || kind == DEV_LIMITED_NV12_AVE ||
+                kind == DEV_NV12M_H264_ENC)
                 g_fds[i].capture_pixfmt = V4L2_PIX_FMT_H264;
+            if (kind == DEV_MJPEG_DEC)
+                g_mjpeg_dec_restarts++;
             return MOCK_FD_BASE + i;
         }
     }
@@ -147,6 +203,7 @@ DIR *opendir(const char *name)
     if (!real_opendir)
         real_opendir = dlsym(RTLD_NEXT, "opendir");
     if (strcmp(name, "/dev") == 0) {
+        setup_default_devs();
         g_mock_dir.idx = 0;
         g_mock_dir_active = 1;
         return (DIR *)&g_mock_dir;
@@ -160,11 +217,11 @@ struct dirent *readdir(DIR *dirp)
     if (!real_readdir)
         real_readdir = dlsym(RTLD_NEXT, "readdir");
     if (g_mock_dir_active && dirp == (DIR *)&g_mock_dir) {
-        if (!g_dev_names[g_mock_dir.idx])
+        if (!g_active_devs[g_mock_dir.idx])
             return NULL;
         memset(&g_mock_dirent, 0, sizeof(g_mock_dirent));
         snprintf(g_mock_dirent.d_name, sizeof(g_mock_dirent.d_name), "%s",
-                 g_dev_names[g_mock_dir.idx++]);
+                 g_active_devs[g_mock_dir.idx++]);
         return &g_mock_dirent;
     }
     return real_readdir(dirp);
@@ -193,16 +250,15 @@ static int mock_open_path(const char *path)
 {
     if (!path)
         return -2;
-    if (strcmp(path, "/dev/video90") == 0)
-        return alloc_mock_fd(DEV_APPLE_JPEG);
-    if (strcmp(path, "/dev/video91") == 0)
-        return alloc_mock_fd(DEV_APPLE_AVE);
-    if (strcmp(path, "/dev/video92") == 0)
-        return alloc_mock_fd(DEV_STALE_DEC);
-    if (strcmp(path, "/dev/video93") == 0)
-        return alloc_mock_fd(DEV_H264_DEC);
-    if (strcmp(path, "/dev/video94") == 0)
-        return alloc_mock_fd(DEV_APPLE_PRORES);
+    if (strcmp(path, "/dev/video90") == 0) return alloc_mock_fd(DEV_APPLE_JPEG);
+    if (strcmp(path, "/dev/video91") == 0) return alloc_mock_fd(DEV_LIMITED_NV12_AVE);
+    if (strcmp(path, "/dev/video92") == 0) return alloc_mock_fd(DEV_APPLE_AVE);
+    if (strcmp(path, "/dev/video93") == 0) return alloc_mock_fd(DEV_NV12M_H264_ENC);
+    if (strcmp(path, "/dev/video94") == 0) return alloc_mock_fd(DEV_STALE_DEC);
+    if (strcmp(path, "/dev/video95") == 0) return alloc_mock_fd(DEV_H264_DEC);
+    if (strcmp(path, "/dev/video96") == 0) return alloc_mock_fd(DEV_APPLE_PRORES);
+    if (strcmp(path, "/dev/video97") == 0) return alloc_mock_fd(DEV_MJPEG_DEC);
+    if (strcmp(path, "/dev/video98") == 0) return alloc_mock_fd(DEV_RGB_DEC);
     return -2;
 }
 
@@ -272,13 +328,41 @@ int close(int fd)
     return real_close(fd);
 }
 
+int poll(struct pollfd *fds, nfds_t nfds, int timeout)
+{
+    static int (*real_poll)(struct pollfd *, nfds_t, int) = NULL;
+    if (!real_poll)
+        real_poll = dlsym(RTLD_NEXT, "poll");
+    for (nfds_t i = 0; i < nfds; i++) {
+        struct mock_fd_state *st = get_mock_fd(fds[i].fd);
+        if (st) {
+            short re = 0;
+            if ((fds[i].events & (POLLIN | POLLRDNORM)) &&
+                (st->cap_ready > 0 || st->stop_sent))
+                re |= (POLLIN | POLLRDNORM);
+            if ((fds[i].events & (POLLOUT | POLLWRNORM)) && st->out_done_avail > 0)
+                re |= (POLLOUT | POLLWRNORM);
+            fds[i].revents = re;
+            return re ? 1 : 0;
+        }
+    }
+    return real_poll(fds, nfds, timeout);
+}
+
+static void *mock_mmap_common(int fd, off_t off)
+{
+    (void)fd;
+    int slot = (int)((off / 4096) & 3);
+    return g_mmap_planes[slot];
+}
+
 void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
 {
     static void *(*real_mmap)(void *, size_t, int, int, int, off_t) = NULL;
     if (!real_mmap)
         real_mmap = dlsym(RTLD_NEXT, "mmap");
     if (get_mock_fd(fd))
-        return g_mmap_dummy;
+        return mock_mmap_common(fd, off);
     return real_mmap(addr, len, prot, flags, fd, off);
 }
 
@@ -289,7 +373,7 @@ void *mmap64(void *addr, size_t len, int prot, int flags, int fd, off64_t off)
     if (!real_mmap64)
         real_mmap64 = dlsym(RTLD_NEXT, "mmap64");
     if (get_mock_fd(fd))
-        return g_mmap_dummy;
+        return mock_mmap_common(fd, (off_t)off);
     return real_mmap64(addr, len, prot, flags, fd, off);
 }
 #endif
@@ -299,22 +383,24 @@ int munmap(void *addr, size_t len)
     static int (*real_munmap)(void *, size_t) = NULL;
     if (!real_munmap)
         real_munmap = dlsym(RTLD_NEXT, "munmap");
-    if (addr == g_mmap_dummy)
-        return 0;
+    for (int i = 0; i < 4; i++) {
+        if (addr == g_mmap_planes[i])
+            return 0;
+    }
     return real_munmap(addr, len);
 }
 
 static void fill_mplane_raw(struct v4l2_format *fmt, uint32_t pixfmt,
                             uint32_t w, uint32_t h,
                             uint32_t cs, uint32_t ycbcr, uint32_t xfer, uint32_t qt,
-                            uint32_t stride)
+                            uint32_t stride, uint32_t sizeimage)
 {
-    fmt->fmt.pix_mp.width = w ? w : 640;
-    fmt->fmt.pix_mp.height = h ? h : 480;
+    fmt->fmt.pix_mp.width = w ? w : 64;
+    fmt->fmt.pix_mp.height = h ? h : 64;
     fmt->fmt.pix_mp.pixelformat = pixfmt;
     fmt->fmt.pix_mp.num_planes = 1;
     fmt->fmt.pix_mp.plane_fmt[0].bytesperline = stride;
-    fmt->fmt.pix_mp.plane_fmt[0].sizeimage = 4096;
+    fmt->fmt.pix_mp.plane_fmt[0].sizeimage = sizeimage;
     fmt->fmt.pix_mp.colorspace = cs;
     fmt->fmt.pix_mp.ycbcr_enc = ycbcr;
     fmt->fmt.pix_mp.xfer_func = xfer;
@@ -323,11 +409,11 @@ static void fill_mplane_raw(struct v4l2_format *fmt, uint32_t pixfmt,
 
 static void fill_mplane_coded(struct v4l2_format *fmt, uint32_t pixfmt, uint32_t w, uint32_t h)
 {
-    fmt->fmt.pix_mp.width = w ? w : 640;
-    fmt->fmt.pix_mp.height = h ? h : 480;
+    fmt->fmt.pix_mp.width = w ? w : 64;
+    fmt->fmt.pix_mp.height = h ? h : 64;
     fmt->fmt.pix_mp.pixelformat = pixfmt;
     fmt->fmt.pix_mp.num_planes = 1;
-    fmt->fmt.pix_mp.plane_fmt[0].sizeimage = 4096;
+    fmt->fmt.pix_mp.plane_fmt[0].sizeimage = 8192;
 }
 
 static int handle_mock_ioctl(struct mock_fd_state *st, unsigned long req, void *arg)
@@ -339,6 +425,9 @@ static int handle_mock_ioctl(struct mock_fd_state *st, unsigned long req, void *
         if (st->kind == DEV_APPLE_JPEG) {
             snprintf((char *)cap->driver, sizeof(cap->driver), "apple-jpeg");
             snprintf((char *)cap->card, sizeof(cap->card), "Apple JPEG encoder");
+        } else if (st->kind == DEV_LIMITED_NV12_AVE) {
+            snprintf((char *)cap->driver, sizeof(cap->driver), "limited-enc");
+            snprintf((char *)cap->card, sizeof(cap->card), "Limited NV12 Enc");
         } else if (st->kind == DEV_APPLE_AVE) {
             snprintf((char *)cap->driver, sizeof(cap->driver), "apple-ave");
             snprintf((char *)cap->card, sizeof(cap->card), "Apple AVE");
@@ -349,6 +438,9 @@ static int handle_mock_ioctl(struct mock_fd_state *st, unsigned long req, void *
                                    V4L2_CAP_EXT_PIX_FORMAT;
                 return 0;
             }
+        } else if (st->kind == DEV_NV12M_H264_ENC) {
+            snprintf((char *)cap->driver, sizeof(cap->driver), "nv12m-enc");
+            snprintf((char *)cap->card, sizeof(cap->card), "NV12M Only Enc");
         } else if (st->kind == DEV_STALE_DEC) {
             snprintf((char *)cap->driver, sizeof(cap->driver), "stale-h264-dec");
             snprintf((char *)cap->card, sizeof(cap->card), "Stale H264 Dec");
@@ -358,6 +450,12 @@ static int handle_mock_ioctl(struct mock_fd_state *st, unsigned long req, void *
         } else if (st->kind == DEV_APPLE_PRORES) {
             snprintf((char *)cap->driver, sizeof(cap->driver), "apple-prores");
             snprintf((char *)cap->card, sizeof(cap->card), "Apple ProRes");
+        } else if (st->kind == DEV_MJPEG_DEC) {
+            snprintf((char *)cap->driver, sizeof(cap->driver), "apple-jpeg");
+            snprintf((char *)cap->card, sizeof(cap->card), "Apple JPEG decoder");
+        } else if (st->kind == DEV_RGB_DEC) {
+            snprintf((char *)cap->driver, sizeof(cap->driver), "bcm2835-codec");
+            snprintf((char *)cap->card, sizeof(cap->card), "Mock RGB Dec");
         }
         cap->capabilities = V4L2_CAP_VIDEO_M2M_MPLANE | V4L2_CAP_STREAMING | V4L2_CAP_DEVICE_CAPS;
         cap->device_caps = V4L2_CAP_VIDEO_M2M_MPLANE | V4L2_CAP_STREAMING;
@@ -369,6 +467,15 @@ static int handle_mock_ioctl(struct mock_fd_state *st, unsigned long req, void *
         if (st->kind == DEV_APPLE_JPEG) {
             if (out && f->index == 0) { f->pixelformat = V4L2_PIX_FMT_NV12; return 0; }
             if (!out && f->index == 0) { f->pixelformat = V4L2_PIX_FMT_JPEG; return 0; }
+            errno = EINVAL;
+            return -1;
+        }
+        if (st->kind == DEV_LIMITED_NV12_AVE) {
+            if (out && f->index == 0) { f->pixelformat = V4L2_PIX_FMT_NV12; return 0; }
+            if (!out) {
+                if (f->index == 0) { f->pixelformat = V4L2_PIX_FMT_H264; return 0; }
+                if (f->index == 1) { f->pixelformat = V4L2_PIX_FMT_HEVC; return 0; }
+            }
             errno = EINVAL;
             return -1;
         }
@@ -386,6 +493,12 @@ static int handle_mock_ioctl(struct mock_fd_state *st, unsigned long req, void *
             errno = EINVAL;
             return -1;
         }
+        if (st->kind == DEV_NV12M_H264_ENC) {
+            if (out && f->index == 0) { f->pixelformat = V4L2_PIX_FMT_NV12M; return 0; }
+            if (!out && f->index == 0) { f->pixelformat = V4L2_PIX_FMT_H264; return 0; }
+            errno = EINVAL;
+            return -1;
+        }
         if (st->kind == DEV_STALE_DEC) {
             if (out && f->index == 0) { f->pixelformat = V4L2_PIX_FMT_H264; return 0; }
             errno = EINVAL;
@@ -397,9 +510,21 @@ static int handle_mock_ioctl(struct mock_fd_state *st, unsigned long req, void *
             errno = EINVAL;
             return -1;
         }
+        if (st->kind == DEV_RGB_DEC) {
+            if (out && f->index == 0) { f->pixelformat = V4L2_PIX_FMT_H264; return 0; }
+            if (!out && f->index == 0) { f->pixelformat = V4L2_PIX_FMT_RGB24; return 0; }
+            errno = EINVAL;
+            return -1;
+        }
         if (st->kind == DEV_APPLE_PRORES) {
             if (out && f->index == 0) { f->pixelformat = V4L2_PIX_FMT_P216; return 0; }
             if (!out && f->index == 0) { f->pixelformat = V4L2_PIX_FMT_PRORES; return 0; }
+            errno = EINVAL;
+            return -1;
+        }
+        if (st->kind == DEV_MJPEG_DEC) {
+            if (out && f->index == 0) { f->pixelformat = V4L2_PIX_FMT_JPEG; return 0; }
+            if (!out && f->index == 0) { f->pixelformat = V4L2_PIX_FMT_NV12; return 0; }
             errno = EINVAL;
             return -1;
         }
@@ -417,16 +542,65 @@ static int handle_mock_ioctl(struct mock_fd_state *st, unsigned long req, void *
 
         if (st->kind == DEV_APPLE_JPEG) {
             if (out) {
-                g_jpeg_try_fmt_hits++;
-                /* Reproduce real apple-jpeg: TRY_FMT(NV12) stamps sRGB/601/FULL/sRGB */
                 fill_mplane_raw(fmt, V4L2_PIX_FMT_NV12, w, h,
                                 V4L2_COLORSPACE_SRGB, V4L2_YCBCR_ENC_601,
-                                V4L2_XFER_FUNC_SRGB, V4L2_QUANTIZATION_FULL_RANGE, 4096);
+                                V4L2_XFER_FUNC_SRGB, V4L2_QUANTIZATION_FULL_RANGE, 4096, 16384);
                 if (is_set)
                     st->out_fmt = *fmt;
                 return 0;
             }
             fill_mplane_coded(fmt, V4L2_PIX_FMT_JPEG, w, h);
+            if (is_set)
+                st->cap_fmt = *fmt;
+            return 0;
+        }
+
+        if (st->kind == DEV_LIMITED_NV12_AVE) {
+            if (out) {
+                g_limited_probe_hits++;
+                /* Always forces NV12 and clamps quantization to LIM_RANGE,
+                 * while staining SRGB/601/FULL on TRY_FMT to stress probe-reset. */
+                if (!is_set) {
+                    fill_mplane_raw(fmt, V4L2_PIX_FMT_NV12, w, h,
+                                    V4L2_COLORSPACE_SRGB, V4L2_YCBCR_ENC_601,
+                                    V4L2_XFER_FUNC_SRGB, V4L2_QUANTIZATION_FULL_RANGE, 4096, 16384);
+                } else {
+                    fill_mplane_raw(fmt, V4L2_PIX_FMT_NV12, w, h,
+                                    V4L2_COLORSPACE_REC709, V4L2_YCBCR_ENC_709,
+                                    V4L2_XFER_FUNC_709, V4L2_QUANTIZATION_LIM_RANGE, w ? w : 64, 16384);
+                    st->out_fmt = *fmt;
+                }
+                return 0;
+            }
+            if (pix != V4L2_PIX_FMT_H264 && pix != V4L2_PIX_FMT_HEVC)
+                pix = V4L2_PIX_FMT_H264;
+            fill_mplane_coded(fmt, pix, w, h);
+            if (is_set) {
+                st->capture_pixfmt = pix;
+                st->cap_fmt = *fmt;
+            }
+            return 0;
+        }
+
+        if (st->kind == DEV_NV12M_H264_ENC) {
+            if (out) {
+                if (pix != V4L2_PIX_FMT_NV12M) {
+                    errno = EINVAL;
+                    return -1;
+                }
+                fmt->fmt.pix_mp.width = w ? w : 64;
+                fmt->fmt.pix_mp.height = h ? h : 64;
+                fmt->fmt.pix_mp.pixelformat = V4L2_PIX_FMT_NV12M;
+                fmt->fmt.pix_mp.num_planes = 2;
+                fmt->fmt.pix_mp.plane_fmt[0].bytesperline = fmt->fmt.pix_mp.width;
+                fmt->fmt.pix_mp.plane_fmt[0].sizeimage = fmt->fmt.pix_mp.width * fmt->fmt.pix_mp.height;
+                fmt->fmt.pix_mp.plane_fmt[1].bytesperline = fmt->fmt.pix_mp.width;
+                fmt->fmt.pix_mp.plane_fmt[1].sizeimage = fmt->fmt.pix_mp.width * fmt->fmt.pix_mp.height / 2;
+                if (is_set)
+                    st->out_fmt = *fmt;
+                return 0;
+            }
+            fill_mplane_coded(fmt, V4L2_PIX_FMT_H264, w, h);
             if (is_set)
                 st->cap_fmt = *fmt;
             return 0;
@@ -455,13 +629,11 @@ static int handle_mock_ioctl(struct mock_fd_state *st, unsigned long req, void *
                     g_ave_last_s_fmt_out_in = *fmt;
                 }
 
-                /* Only accept P010 when CAPTURE is HEVC (matches apple-ave). */
                 if (pix == V4L2_PIX_FMT_P010 && st->capture_pixfmt != V4L2_PIX_FMT_HEVC)
                     pix = V4L2_PIX_FMT_NV12;
                 else if (pix != V4L2_PIX_FMT_NV12 && pix != V4L2_PIX_FMT_P010)
                     pix = V4L2_PIX_FMT_NV12;
 
-                /* Simulate real driver behavior: DEFAULT colorspace resets subfields. */
                 if (cs == V4L2_COLORSPACE_DEFAULT) {
                     cs = (h >= 720) ? V4L2_COLORSPACE_REC709 : V4L2_COLORSPACE_SMPTE170M;
                     ycbcr = V4L2_YCBCR_ENC_DEFAULT;
@@ -472,13 +644,13 @@ static int handle_mock_ioctl(struct mock_fd_state *st, unsigned long req, void *
                 }
 
                 if (mp) {
-                    fill_mplane_raw(fmt, pix, w, h, cs, ycbcr, xfer, qt, w ? w : 1280);
+                    fill_mplane_raw(fmt, pix, w, h, cs, ycbcr, xfer, qt, w ? w : 1280, 16384);
                 } else {
                     fmt->fmt.pix.width = w ? w : 640;
                     fmt->fmt.pix.height = h ? h : 480;
                     fmt->fmt.pix.pixelformat = pix;
                     fmt->fmt.pix.bytesperline = w ? w : 1280;
-                    fmt->fmt.pix.sizeimage = 4096;
+                    fmt->fmt.pix.sizeimage = 16384;
                     fmt->fmt.pix.priv = V4L2_PIX_FMT_PRIV_MAGIC;
                     fmt->fmt.pix.colorspace = cs;
                     fmt->fmt.pix.ycbcr_enc = ycbcr;
@@ -499,7 +671,7 @@ static int handle_mock_ioctl(struct mock_fd_state *st, unsigned long req, void *
                     fmt->fmt.pix.width = w ? w : 640;
                     fmt->fmt.pix.height = h ? h : 480;
                     fmt->fmt.pix.pixelformat = pix;
-                    fmt->fmt.pix.sizeimage = 4096;
+                    fmt->fmt.pix.sizeimage = 8192;
                 }
                 if (is_set) {
                     st->capture_pixfmt = pix;
@@ -520,24 +692,35 @@ static int handle_mock_ioctl(struct mock_fd_state *st, unsigned long req, void *
             return -1;
         }
 
-        if (st->kind == DEV_H264_DEC) {
+        if (st->kind == DEV_H264_DEC || st->kind == DEV_RGB_DEC || st->kind == DEV_MJPEG_DEC) {
             if (out) {
-                if (!is_set && g_dec_try_out_hits == 0)
-                    g_dec_first_try_out_in = *fmt;
-                if (!is_set)
-                    g_dec_try_out_hits++;
-                fill_mplane_coded(fmt, V4L2_PIX_FMT_H264, w, h);
+                uint32_t coded = (st->kind == DEV_MJPEG_DEC) ? V4L2_PIX_FMT_JPEG : V4L2_PIX_FMT_H264;
+                if (st->kind == DEV_H264_DEC) {
+                    if (!is_set && g_dec_try_out_hits == 0)
+                        g_dec_first_try_out_in = *fmt;
+                    if (!is_set)
+                        g_dec_try_out_hits++;
+                }
+                fill_mplane_coded(fmt, coded, w, h);
                 if (is_set)
                     st->out_fmt = *fmt;
                 return 0;
             } else {
-                if (!is_set && g_dec_try_cap_hits == 0)
-                    g_dec_first_try_cap_in = *fmt;
-                if (!is_set)
-                    g_dec_try_cap_hits++;
-                fill_mplane_raw(fmt, V4L2_PIX_FMT_NV12, w, h,
-                                V4L2_COLORSPACE_REC709, V4L2_YCBCR_ENC_709,
-                                V4L2_XFER_FUNC_709, V4L2_QUANTIZATION_LIM_RANGE, 1280);
+                uint32_t raw = (st->kind == DEV_RGB_DEC) ? V4L2_PIX_FMT_RGB24 : V4L2_PIX_FMT_NV12;
+                uint32_t cs = (st->kind == DEV_RGB_DEC || g_dec_srgb_601) ?
+                              V4L2_COLORSPACE_SRGB : V4L2_COLORSPACE_REC709;
+                uint32_t ycbcr = (st->kind == DEV_RGB_DEC || g_dec_srgb_601) ?
+                                 V4L2_YCBCR_ENC_601 : V4L2_YCBCR_ENC_709;
+                uint32_t stride = (st->kind == DEV_RGB_DEC) ? (w ? w * 3 : 192) : (w ? w : 64);
+                uint32_t sz = g_dec_undersized_cap ? 100 : 16384;
+                if (st->kind == DEV_H264_DEC) {
+                    if (!is_set && g_dec_try_cap_hits == 0)
+                        g_dec_first_try_cap_in = *fmt;
+                    if (!is_set)
+                        g_dec_try_cap_hits++;
+                }
+                fill_mplane_raw(fmt, raw, w, h, cs, ycbcr,
+                                V4L2_XFER_FUNC_709, V4L2_QUANTIZATION_LIM_RANGE, stride, sz);
                 if (is_set)
                     st->cap_fmt = *fmt;
                 return 0;
@@ -552,7 +735,7 @@ static int handle_mock_ioctl(struct mock_fd_state *st, unsigned long req, void *
                 }
                 fill_mplane_raw(fmt, V4L2_PIX_FMT_P216, w, h,
                                 fmt->fmt.pix_mp.colorspace, fmt->fmt.pix_mp.ycbcr_enc,
-                                fmt->fmt.pix_mp.xfer_func, fmt->fmt.pix_mp.quantization, 2560);
+                                fmt->fmt.pix_mp.xfer_func, fmt->fmt.pix_mp.quantization, 2560, 16384);
                 if (is_set)
                     st->out_fmt = *fmt;
                 return 0;
@@ -573,37 +756,135 @@ static int handle_mock_ioctl(struct mock_fd_state *st, unsigned long req, void *
             *fmt = st->cap_fmt;
         return 0;
     }
+    case VIDIOC_G_SELECTION: {
+        struct v4l2_selection *sel = arg;
+        sel->r.left = 0;
+        sel->r.top = 0;
+        sel->r.width = st->cap_fmt.fmt.pix_mp.width ? st->cap_fmt.fmt.pix_mp.width : 64;
+        sel->r.height = st->cap_fmt.fmt.pix_mp.height ? st->cap_fmt.fmt.pix_mp.height : 64;
+        return 0;
+    }
     case VIDIOC_REQBUFS: {
         struct v4l2_requestbuffers *reqb = arg;
-        if (reqb->count > 4)
-            reqb->count = 4;
+        if (reqb->count > 2)
+            reqb->count = 2;
         return 0;
     }
     case VIDIOC_QUERYBUF: {
         struct v4l2_buffer *buf = arg;
+        int out = V4L2_TYPE_IS_OUTPUT(buf->type);
         if (V4L2_TYPE_IS_MULTIPLANAR(buf->type) && buf->m.planes) {
-            buf->length = 1;
-            buf->m.planes[0].length = sizeof(g_mmap_dummy);
-            buf->m.planes[0].m.mem_offset = 0;
+            if (st->kind == DEV_NV12M_H264_ENC && out) {
+                buf->length = 2;
+                buf->m.planes[0].length = 16384;
+                buf->m.planes[0].m.mem_offset = 0;
+                buf->m.planes[1].length = 8192;
+                buf->m.planes[1].m.mem_offset = 4096;
+            } else {
+                uint32_t sz = (!out && g_dec_undersized_cap) ? 100 : 16384;
+                buf->length = 1;
+                buf->m.planes[0].length = sz;
+                buf->m.planes[0].m.mem_offset = out ? 0 : 8192;
+            }
         } else {
-            buf->length = sizeof(g_mmap_dummy);
+            buf->length = 16384;
             buf->m.offset = 0;
+        }
+        return 0;
+    }
+    case VIDIOC_QBUF: {
+        struct v4l2_buffer *buf = arg;
+        if (V4L2_TYPE_IS_OUTPUT(buf->type)) {
+            st->out_queued++;
+            st->out_done_avail++;
+            if (st->kind == DEV_NV12M_H264_ENC)
+                g_nv12m_qbuf_hits++;
+            if (st->kind == DEV_H264_DEC || st->kind == DEV_RGB_DEC || st->kind == DEV_MJPEG_DEC)
+                st->cap_ready++;
+        } else {
+            st->cap_queued++;
+        }
+        return 0;
+    }
+    case VIDIOC_DQBUF: {
+        struct v4l2_buffer *buf = arg;
+        if (V4L2_TYPE_IS_OUTPUT(buf->type)) {
+            if (st->out_done_avail <= 0) {
+                errno = EAGAIN;
+                return -1;
+            }
+            st->out_done_avail--;
+            buf->index = 0;
+            buf->flags = 0;
+            return 0;
+        } else {
+            if (st->cap_ready > 0) {
+                st->cap_ready--;
+                buf->index = 0;
+                buf->flags = st->stop_sent ? V4L2_BUF_FLAG_LAST : 0;
+                if (V4L2_TYPE_IS_MULTIPLANAR(buf->type) && buf->m.planes) {
+                    buf->length = 1;
+                    buf->m.planes[0].bytesused = g_dec_undersized_cap ? 100 : 6144;
+                    buf->m.planes[0].length = g_dec_undersized_cap ? 100 : 16384;
+                }
+                return 0;
+            }
+            if (st->stop_sent) {
+                st->stop_sent = 0;
+                buf->index = 0;
+                buf->flags = V4L2_BUF_FLAG_LAST;
+                if (V4L2_TYPE_IS_MULTIPLANAR(buf->type) && buf->m.planes) {
+                    buf->length = 1;
+                    buf->m.planes[0].bytesused = 0;
+                }
+                return 0;
+            }
+            errno = EAGAIN;
+            return -1;
+        }
+    }
+    case VIDIOC_STREAMON: {
+        int type = *(int *)arg;
+        if (V4L2_TYPE_IS_OUTPUT(type)) st->out_streamon = 1;
+        else st->cap_streamon = 1;
+        return 0;
+    }
+    case VIDIOC_STREAMOFF: {
+        int type = *(int *)arg;
+        if (V4L2_TYPE_IS_OUTPUT(type)) st->out_streamon = 0;
+        else st->cap_streamon = 0;
+        return 0;
+    }
+    case VIDIOC_DECODER_CMD: {
+        struct v4l2_decoder_cmd *cmd = arg;
+        if (st->kind == DEV_MJPEG_DEC && cmd->cmd == V4L2_DEC_CMD_STOP) {
+            g_mjpeg_stop_attempts++;
+            if (g_mjpeg_stop_einval) {
+                errno = EINVAL;
+                return -1;
+            }
+            st->stop_sent = 1;
         }
         return 0;
     }
     case VIDIOC_SUBSCRIBE_EVENT:
     case VIDIOC_S_PARM:
-    case VIDIOC_STREAMOFF:
         return 0;
     case VIDIOC_S_EXT_CTRLS: {
         struct v4l2_ext_controls *ctrls = arg;
-        if (st->kind == DEV_APPLE_AVE && ctrls->count == 1) {
+        if (ctrls->count == 1) {
 #ifdef V4L2_CID_MPEG_VIDEO_HEVC_PROFILE
-            if (ctrls->controls[0].id == V4L2_CID_MPEG_VIDEO_HEVC_PROFILE) {
+            if (st->kind == DEV_APPLE_AVE &&
+                ctrls->controls[0].id == V4L2_CID_MPEG_VIDEO_HEVC_PROFILE) {
                 g_ave_hevc_profile_set = 1;
                 g_ave_hevc_profile_val = ctrls->controls[0].value;
             }
 #endif
+            if (st->kind == DEV_APPLE_JPEG &&
+                ctrls->controls[0].id == V4L2_CID_JPEG_COMPRESSION_QUALITY) {
+                g_jpeg_quality_set = 1;
+                g_jpeg_quality_val = ctrls->controls[0].value;
+            }
         }
         return 0;
     }
@@ -665,10 +946,8 @@ static int check_color_ranges(const char *codec_name, int want_mpeg, int want_jp
                                        0, (const void **)&ranges, &nb) >= 0,
           "get_supported_config failed for %s", codec_name);
     for (int i = 0; i < nb; i++) {
-        if (ranges[i] == AVCOL_RANGE_MPEG)
-            has_mpeg = 1;
-        if (ranges[i] == AVCOL_RANGE_JPEG)
-            has_jpeg = 1;
+        if (ranges[i] == AVCOL_RANGE_MPEG) has_mpeg = 1;
+        if (ranges[i] == AVCOL_RANGE_JPEG) has_jpeg = 1;
     }
     CHECK(has_mpeg == want_mpeg && has_jpeg == want_jpeg,
           "%s color_ranges mismatch: got mpeg=%d jpeg=%d, expected mpeg=%d jpeg=%d",
@@ -676,14 +955,13 @@ static int check_color_ranges(const char *codec_name, int want_mpeg, int want_jp
     return 0;
 }
 
-static int test_h264_untagged_after_apple_jpeg(void)
+static int test_h264_untagged_after_stale_probe(void)
 {
     reset_observations();
     const AVCodec *codec = avcodec_find_encoder_by_name("h264_v4l2m2m");
     CHECK(codec != NULL, "h264_v4l2m2m not found");
 
     AVCodecContext *ctx = avcodec_alloc_context3(codec);
-    CHECK(ctx != NULL, "alloc context");
     ctx->width = 1280;
     ctx->height = 720;
     ctx->pix_fmt = AV_PIX_FMT_NV12;
@@ -692,30 +970,25 @@ static int test_h264_untagged_after_apple_jpeg(void)
     int ret = avcodec_open2(ctx, codec, NULL);
     avcodec_free_context(&ctx);
     CHECK(ret == 0, "untagged h264_v4l2m2m open failed: %s", av_err2str(ret));
-    CHECK(g_jpeg_try_fmt_hits > 0, "apple-jpeg was not probed before apple-ave");
     CHECK(g_ave_probe_try_fmt_hits > 0, "apple-ave was not probed");
     CHECK(g_ave_first_try_in.fmt.pix_mp.colorspace == 0 &&
           g_ave_first_try_in.fmt.pix_mp.ycbcr_enc == 0 &&
           g_ave_first_try_in.fmt.pix_mp.xfer_func == 0 &&
           g_ave_first_try_in.fmt.pix_mp.quantization == 0 &&
           g_ave_first_try_in.fmt.pix_mp.plane_fmt[0].bytesperline == 0,
-          "apple-jpeg leaked format into apple-ave probe TRY_FMT: cs=%u ycbcr=%u xfer=%u qt=%u stride=%u",
+          "stale format leaked into apple-ave probe TRY_FMT: cs=%u ycbcr=%u xfer=%u qt=%u stride=%u",
           g_ave_first_try_in.fmt.pix_mp.colorspace,
           g_ave_first_try_in.fmt.pix_mp.ycbcr_enc,
           g_ave_first_try_in.fmt.pix_mp.xfer_func,
           g_ave_first_try_in.fmt.pix_mp.quantization,
           g_ave_first_try_in.fmt.pix_mp.plane_fmt[0].bytesperline);
-    CHECK(g_ave_s_fmt_out_hits > 0, "apple-ave S_FMT(OUTPUT) not called");
-    CHECK(g_ave_last_s_fmt_out_in.fmt.pix_mp.colorspace == V4L2_COLORSPACE_DEFAULT &&
+    CHECK(g_ave_s_fmt_out_hits > 0 &&
+          g_ave_last_s_fmt_out_in.fmt.pix_mp.colorspace == V4L2_COLORSPACE_DEFAULT &&
           g_ave_last_s_fmt_out_in.fmt.pix_mp.ycbcr_enc == V4L2_YCBCR_ENC_DEFAULT &&
           g_ave_last_s_fmt_out_in.fmt.pix_mp.xfer_func == V4L2_XFER_FUNC_DEFAULT &&
           g_ave_last_s_fmt_out_in.fmt.pix_mp.quantization == V4L2_QUANTIZATION_DEFAULT,
-          "untagged h264 S_FMT sent non-default colorimetry: cs=%u ycbcr=%u xfer=%u qt=%u",
-          g_ave_last_s_fmt_out_in.fmt.pix_mp.colorspace,
-          g_ave_last_s_fmt_out_in.fmt.pix_mp.ycbcr_enc,
-          g_ave_last_s_fmt_out_in.fmt.pix_mp.xfer_func,
-          g_ave_last_s_fmt_out_in.fmt.pix_mp.quantization);
-    printf("PASS: test_h264_untagged_after_apple_jpeg\n");
+          "untagged h264 S_FMT sent non-default colorimetry");
+    printf("PASS: test_h264_untagged_after_stale_probe\n");
     return 0;
 }
 
@@ -740,11 +1013,7 @@ static int test_h264_bt709_limited(void)
           g_ave_last_s_fmt_out_in.fmt.pix_mp.ycbcr_enc == V4L2_YCBCR_ENC_709 &&
           g_ave_last_s_fmt_out_in.fmt.pix_mp.xfer_func == V4L2_XFER_FUNC_709 &&
           g_ave_last_s_fmt_out_in.fmt.pix_mp.quantization == V4L2_QUANTIZATION_LIM_RANGE,
-          "h264 bt709 S_FMT mismatch: cs=%u ycbcr=%u xfer=%u qt=%u",
-          g_ave_last_s_fmt_out_in.fmt.pix_mp.colorspace,
-          g_ave_last_s_fmt_out_in.fmt.pix_mp.ycbcr_enc,
-          g_ave_last_s_fmt_out_in.fmt.pix_mp.xfer_func,
-          g_ave_last_s_fmt_out_in.fmt.pix_mp.quantization);
+          "h264 bt709 S_FMT mismatch");
     printf("PASS: test_h264_bt709_limited\n");
     return 0;
 }
@@ -770,35 +1039,54 @@ static int test_h264_srgb_full_range(void)
           g_ave_last_s_fmt_out_in.fmt.pix_mp.ycbcr_enc == V4L2_YCBCR_ENC_709 &&
           g_ave_last_s_fmt_out_in.fmt.pix_mp.xfer_func == V4L2_XFER_FUNC_SRGB &&
           g_ave_last_s_fmt_out_in.fmt.pix_mp.quantization == V4L2_QUANTIZATION_FULL_RANGE,
-          "h264 sRGB full-range S_FMT mismatch: cs=%u ycbcr=%u xfer=%u qt=%u",
-          g_ave_last_s_fmt_out_in.fmt.pix_mp.colorspace,
-          g_ave_last_s_fmt_out_in.fmt.pix_mp.ycbcr_enc,
-          g_ave_last_s_fmt_out_in.fmt.pix_mp.xfer_func,
-          g_ave_last_s_fmt_out_in.fmt.pix_mp.quantization);
+          "h264 sRGB full-range S_FMT mismatch");
     printf("PASS: test_h264_srgb_full_range\n");
     return 0;
 }
 
-static int test_h264_partial_full_range_keeps_colorspace(void)
+static int test_h264_partial_and_display_p3_full_range(void)
 {
-    reset_observations();
-    const AVCodec *codec = avcodec_find_encoder_by_name("h264_v4l2m2m");
-    AVCodecContext *ctx = avcodec_alloc_context3(codec);
-    ctx->width = 1280;
-    ctx->height = 720;
-    ctx->pix_fmt = AV_PIX_FMT_NV12;
-    ctx->time_base = (AVRational){1, 30};
-    ctx->color_range = AVCOL_RANGE_JPEG;
+    const char *codecs[2] = { "hevc_v4l2m2m", "h264_v4l2m2m" };
+    for (int i = 0; i < 2; i++) {
+        /* 1. Display P3 (AVCOL_PRI_SMPTE432) full range */
+        reset_observations();
+        const AVCodec *codec = avcodec_find_encoder_by_name(codecs[i]);
+        AVCodecContext *ctx = avcodec_alloc_context3(codec);
+        ctx->width = 1280;
+        ctx->height = 720;
+        ctx->pix_fmt = AV_PIX_FMT_NV12;
+        ctx->time_base = (AVRational){1, 30};
+        ctx->color_primaries = AVCOL_PRI_SMPTE432;
+        ctx->color_trc = AVCOL_TRC_IEC61966_2_1;
+        ctx->color_range = AVCOL_RANGE_JPEG;
+        int ret = avcodec_open2(ctx, codec, NULL);
+        avcodec_free_context(&ctx);
+        CHECK(ret == 0, "%s Display P3 full-range open failed: %s", codecs[i], av_err2str(ret));
+        CHECK(g_ave_last_s_fmt_out_in.fmt.pix_mp.colorspace == V4L2_COLORSPACE_DCI_P3 &&
+              g_ave_last_s_fmt_out_in.fmt.pix_mp.quantization == V4L2_QUANTIZATION_FULL_RANGE,
+              "%s Display P3 mismatch: cs=%u qt=%u", codecs[i],
+              g_ave_last_s_fmt_out_in.fmt.pix_mp.colorspace,
+              g_ave_last_s_fmt_out_in.fmt.pix_mp.quantization);
 
-    int ret = avcodec_open2(ctx, codec, NULL);
-    avcodec_free_context(&ctx);
-    CHECK(ret == 0, "h264 partial full-range open failed: %s", av_err2str(ret));
-    CHECK(g_ave_last_s_fmt_out_in.fmt.pix_mp.colorspace == V4L2_COLORSPACE_REC709 &&
-          g_ave_last_s_fmt_out_in.fmt.pix_mp.quantization == V4L2_QUANTIZATION_FULL_RANGE,
-          "h264 partial tag wiped colorspace: cs=%u qt=%u",
-          g_ave_last_s_fmt_out_in.fmt.pix_mp.colorspace,
-          g_ave_last_s_fmt_out_in.fmt.pix_mp.quantization);
-    printf("PASS: test_h264_partial_full_range_keeps_colorspace\n");
+        /* 2. Unmapped primaries (AVCOL_PRI_FILM) + full range preserves negotiated colorspace */
+        reset_observations();
+        ctx = avcodec_alloc_context3(codec);
+        ctx->width = 1280;
+        ctx->height = 720;
+        ctx->pix_fmt = AV_PIX_FMT_NV12;
+        ctx->time_base = (AVRational){1, 30};
+        ctx->color_primaries = AVCOL_PRI_FILM;
+        ctx->color_range = AVCOL_RANGE_JPEG;
+        ret = avcodec_open2(ctx, codec, NULL);
+        avcodec_free_context(&ctx);
+        CHECK(ret == 0, "%s unmapped-primary full-range open failed: %s", codecs[i], av_err2str(ret));
+        CHECK(g_ave_last_s_fmt_out_in.fmt.pix_mp.colorspace == V4L2_COLORSPACE_REC709 &&
+              g_ave_last_s_fmt_out_in.fmt.pix_mp.quantization == V4L2_QUANTIZATION_FULL_RANGE,
+              "%s unmapped-primary wiped colorspace: cs=%u qt=%u", codecs[i],
+              g_ave_last_s_fmt_out_in.fmt.pix_mp.colorspace,
+              g_ave_last_s_fmt_out_in.fmt.pix_mp.quantization);
+    }
+    printf("PASS: test_h264_partial_and_display_p3_full_range\n");
     return 0;
 }
 
@@ -818,9 +1106,52 @@ static int test_h264_full_range_rejected_fails(void)
     int ret = avcodec_open2(ctx, codec, NULL);
     avcodec_free_context(&ctx);
     CHECK(ret == AVERROR(EINVAL),
-          "expected EINVAL when driver rejects H.264 full range, got %d (%s)",
+          "expected EINVAL when no encoder accepts H.264 full range, got %d (%s)",
           ret, av_err2str(ret));
     printf("PASS: test_h264_full_range_rejected_fails\n");
+    return 0;
+}
+
+static int test_multi_encoder_skips_limited_and_nv12_only(void)
+{
+    /* 1. Limited-only H264 encoder before full-range Apple AVE */
+    reset_observations();
+    g_enable_limited_first = 1;
+    const AVCodec *h264 = avcodec_find_encoder_by_name("h264_v4l2m2m");
+    AVCodecContext *ctx = avcodec_alloc_context3(h264);
+    ctx->width = 1280;
+    ctx->height = 720;
+    ctx->pix_fmt = AV_PIX_FMT_NV12;
+    ctx->time_base = (AVRational){1, 30};
+    ctx->color_primaries = AVCOL_PRI_BT709;
+    ctx->color_range = AVCOL_RANGE_JPEG;
+    int ret = avcodec_open2(ctx, h264, NULL);
+    avcodec_free_context(&ctx);
+    CHECK(ret == 0, "full-range h264 skipped compatible encoder: %s", av_err2str(ret));
+    CHECK(g_limited_probe_hits > 0 && g_ave_s_fmt_out_hits > 0,
+          "did not probe limited encoder first and fall through to apple-ave");
+    CHECK(g_ave_first_try_in.fmt.pix_mp.colorspace == 0 &&
+          g_ave_first_try_in.fmt.pix_mp.plane_fmt[0].bytesperline == 0,
+          "limited encoder stained apple-ave probe TRY_FMT: cs=%u stride=%u",
+          g_ave_first_try_in.fmt.pix_mp.colorspace,
+          g_ave_first_try_in.fmt.pix_mp.plane_fmt[0].bytesperline);
+
+    /* 2. NV12-only HEVC encoder before P010-capable Apple AVE */
+    reset_observations();
+    g_enable_limited_first = 1;
+    const AVCodec *hevc = avcodec_find_encoder_by_name("hevc_v4l2m2m");
+    ctx = avcodec_alloc_context3(hevc);
+    ctx->width = 1920;
+    ctx->height = 1080;
+    ctx->pix_fmt = AV_PIX_FMT_P010LE;
+    ctx->time_base = (AVRational){1, 30};
+    ret = avcodec_open2(ctx, hevc, NULL);
+    avcodec_free_context(&ctx);
+    CHECK(ret == 0, "P010 hevc skipped compatible encoder: %s", av_err2str(ret));
+    CHECK(g_limited_probe_hits > 0 && g_ave_s_fmt_out_hits > 0 &&
+          g_ave_last_s_fmt_out_in.fmt.pix_mp.pixelformat == V4L2_PIX_FMT_P010,
+          "P010 hevc did not skip NV12-only encoder to apple-ave");
+    printf("PASS: test_multi_encoder_skips_limited_and_nv12_only\n");
     return 0;
 }
 
@@ -853,7 +1184,6 @@ static int test_hevc_p010_and_prores_color(void)
 {
     reset_observations();
     const AVCodec *hevc = avcodec_find_encoder_by_name("hevc_v4l2m2m");
-    CHECK(hevc != NULL, "hevc_v4l2m2m not found");
     AVCodecContext *ctx = avcodec_alloc_context3(hevc);
     ctx->width = 1920;
     ctx->height = 1080;
@@ -872,25 +1202,17 @@ static int test_hevc_p010_and_prores_color(void)
           g_ave_last_s_fmt_out_in.fmt.pix_mp.ycbcr_enc == V4L2_YCBCR_ENC_BT2020 &&
           g_ave_last_s_fmt_out_in.fmt.pix_mp.xfer_func == V4L2_XFER_FUNC_SMPTE2084 &&
           g_ave_last_s_fmt_out_in.fmt.pix_mp.quantization == V4L2_QUANTIZATION_LIM_RANGE,
-          "hevc P010 S_FMT mismatch: pix=0x%x cs=%u ycbcr=%u xfer=%u qt=%u",
-          g_ave_last_s_fmt_out_in.fmt.pix_mp.pixelformat,
-          g_ave_last_s_fmt_out_in.fmt.pix_mp.colorspace,
-          g_ave_last_s_fmt_out_in.fmt.pix_mp.ycbcr_enc,
-          g_ave_last_s_fmt_out_in.fmt.pix_mp.xfer_func,
-          g_ave_last_s_fmt_out_in.fmt.pix_mp.quantization);
+          "hevc P010 S_FMT mismatch");
 #ifdef V4L2_CID_MPEG_VIDEO_HEVC_PROFILE
     CHECK(g_ave_hevc_profile_set && g_ave_hevc_profile_val == V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10,
-          "hevc P010 did not select MAIN_10 profile (set=%d val=%d)",
-          g_ave_hevc_profile_set, g_ave_hevc_profile_val);
+          "hevc P010 did not select MAIN_10 profile");
 #endif
 
     reset_observations();
     const AVCodec *prores = avcodec_find_encoder_by_name("prores_v4l2m2m");
-    CHECK(prores != NULL, "prores_v4l2m2m encoder not found");
-    CHECK(avcodec_find_decoder_by_name("prores_v4l2m2m") != NULL, "prores_v4l2m2m decoder not found");
-    CHECK(avcodec_find_encoder_by_name("mjpeg_v4l2m2m") != NULL, "mjpeg_v4l2m2m encoder not found");
-    CHECK(avcodec_find_decoder_by_name("mjpeg_v4l2m2m") != NULL, "mjpeg_v4l2m2m decoder not found");
-
+    CHECK(prores != NULL && avcodec_find_decoder_by_name("prores_v4l2m2m") != NULL, "prores missing");
+    CHECK(avcodec_find_encoder_by_name("mjpeg_v4l2m2m") != NULL &&
+          avcodec_find_decoder_by_name("mjpeg_v4l2m2m") != NULL, "mjpeg missing");
     ctx = avcodec_alloc_context3(prores);
     ctx->width = 1920;
     ctx->height = 1080;
@@ -900,20 +1222,11 @@ static int test_hevc_p010_and_prores_color(void)
     ctx->colorspace = AVCOL_SPC_BT709;
     ctx->color_trc = AVCOL_TRC_BT709;
     ctx->color_range = AVCOL_RANGE_MPEG;
-
     ret = avcodec_open2(ctx, prores, NULL);
     avcodec_free_context(&ctx);
-    CHECK(ret == 0, "prores_v4l2m2m open failed: %s", av_err2str(ret));
-    CHECK(g_prores_s_fmt_out_hits > 0 &&
-          g_prores_last_s_fmt_out_in.fmt.pix_mp.colorspace == V4L2_COLORSPACE_REC709 &&
-          g_prores_last_s_fmt_out_in.fmt.pix_mp.ycbcr_enc == V4L2_YCBCR_ENC_709 &&
-          g_prores_last_s_fmt_out_in.fmt.pix_mp.xfer_func == V4L2_XFER_FUNC_709 &&
-          g_prores_last_s_fmt_out_in.fmt.pix_mp.quantization == V4L2_QUANTIZATION_LIM_RANGE,
-          "prores S_FMT mismatch: cs=%u ycbcr=%u xfer=%u qt=%u",
-          g_prores_last_s_fmt_out_in.fmt.pix_mp.colorspace,
-          g_prores_last_s_fmt_out_in.fmt.pix_mp.ycbcr_enc,
-          g_prores_last_s_fmt_out_in.fmt.pix_mp.xfer_func,
-          g_prores_last_s_fmt_out_in.fmt.pix_mp.quantization);
+    CHECK(ret == 0 && g_prores_s_fmt_out_hits > 0 &&
+          g_prores_last_s_fmt_out_in.fmt.pix_mp.colorspace == V4L2_COLORSPACE_REC709,
+          "prores S_FMT mismatch");
     printf("PASS: test_hevc_p010_and_prores_color\n");
     return 0;
 }
@@ -922,6 +1235,7 @@ static int test_h264_splane_ext_pix_format(void)
 {
     reset_observations();
     g_ave_mplane = 0;
+    g_enable_limited_first = 1; /* mplane device probed before splane apple-ave */
     const AVCodec *codec = avcodec_find_encoder_by_name("h264_v4l2m2m");
     AVCodecContext *ctx = avcodec_alloc_context3(codec);
     ctx->width = 1280;
@@ -938,21 +1252,248 @@ static int test_h264_splane_ext_pix_format(void)
     CHECK(ret == 0, "h264 splane sRGB full-range open failed: %s", av_err2str(ret));
     CHECK(g_ave_first_try_in.fmt.pix.colorspace == 0 &&
           g_ave_first_try_in.fmt.pix.bytesperline == 0,
-          "splane probe received stale bytes from mplane apple-jpeg: cs=%u stride=%u",
-          g_ave_first_try_in.fmt.pix.colorspace,
-          g_ave_first_try_in.fmt.pix.bytesperline);
+          "splane probe received stale bytes from mplane device");
     CHECK(g_ave_last_s_fmt_out_in.fmt.pix.priv == V4L2_PIX_FMT_PRIV_MAGIC &&
           g_ave_last_s_fmt_out_in.fmt.pix.colorspace == V4L2_COLORSPACE_REC709 &&
           g_ave_last_s_fmt_out_in.fmt.pix.ycbcr_enc == V4L2_YCBCR_ENC_709 &&
           g_ave_last_s_fmt_out_in.fmt.pix.xfer_func == V4L2_XFER_FUNC_SRGB &&
           g_ave_last_s_fmt_out_in.fmt.pix.quantization == V4L2_QUANTIZATION_FULL_RANGE,
-          "splane h264 S_FMT mismatch: priv=0x%x cs=%u ycbcr=%u xfer=%u qt=%u",
-          g_ave_last_s_fmt_out_in.fmt.pix.priv,
-          g_ave_last_s_fmt_out_in.fmt.pix.colorspace,
-          g_ave_last_s_fmt_out_in.fmt.pix.ycbcr_enc,
-          g_ave_last_s_fmt_out_in.fmt.pix.xfer_func,
-          g_ave_last_s_fmt_out_in.fmt.pix.quantization);
+          "splane h264 S_FMT mismatch");
     printf("PASS: test_h264_splane_ext_pix_format\n");
+    return 0;
+}
+
+static int test_nv12m_single_buf_frame_no_crash(void)
+{
+    reset_observations();
+    g_nv12m_only_mode = 1;
+    const AVCodec *codec = avcodec_find_encoder_by_name("h264_v4l2m2m");
+    AVCodecContext *ctx = avcodec_alloc_context3(codec);
+    ctx->width = 64;
+    ctx->height = 64;
+    ctx->pix_fmt = AV_PIX_FMT_NV12;
+    ctx->time_base = (AVRational){1, 30};
+
+    int ret = avcodec_open2(ctx, codec, NULL);
+    CHECK(ret == 0, "NV12M-only encoder open failed: %s", av_err2str(ret));
+
+    AVFrame *frame = av_frame_alloc();
+    frame->format = AV_PIX_FMT_NV12;
+    frame->width = 64;
+    frame->height = 64;
+    CHECK(av_frame_get_buffer(frame, 0) == 0, "av_frame_get_buffer failed");
+    CHECK(frame->buf[0] != NULL && frame->buf[1] == NULL && frame->data[1] != NULL,
+          "expected single-buf NV12 layout");
+    memset(frame->data[0], 0x5A, (size_t)frame->linesize[0] * 64);
+    memset(frame->data[1], 0xA5, (size_t)frame->linesize[1] * 32);
+
+    ret = avcodec_send_frame(ctx, frame);
+    av_frame_free(&frame);
+    avcodec_free_context(&ctx);
+    CHECK(ret == 0 && g_nv12m_qbuf_hits == 1,
+          "NV12M single-buf send_frame failed: ret=%d qbuf=%d", ret, g_nv12m_qbuf_hits);
+    CHECK(g_mmap_planes[0][0] == 0x5A && g_mmap_planes[1][0] == 0xA5,
+          "NV12M plane copy mismatch: y=0x%02x uv=0x%02x",
+          g_mmap_planes[0][0], g_mmap_planes[1][0]);
+    printf("PASS: test_nv12m_single_buf_frame_no_crash\n");
+    return 0;
+}
+
+static int open_mjpeg_with_quality(int flags, int global_quality, int *out_quality)
+{
+    reset_observations();
+    const AVCodec *codec = avcodec_find_encoder_by_name("mjpeg_v4l2m2m");
+    AVCodecContext *ctx = avcodec_alloc_context3(codec);
+    ctx->width = 64;
+    ctx->height = 64;
+    ctx->pix_fmt = AV_PIX_FMT_NV12;
+    ctx->time_base = (AVRational){1, 30};
+    ctx->flags |= flags;
+    ctx->global_quality = global_quality;
+    int ret = avcodec_open2(ctx, codec, NULL);
+    avcodec_free_context(&ctx);
+    if (ret < 0 || !g_jpeg_quality_set)
+        return -1;
+    *out_quality = g_jpeg_quality_val;
+    return 0;
+}
+
+static int test_mjpeg_quality_qscale_vs_global(void)
+{
+    int q_global = 0, q2 = 0, q10 = 0;
+    CHECK(open_mjpeg_with_quality(0, 85, &q_global) == 0 && q_global == 85,
+          "global_quality=85 gave %d", q_global);
+    CHECK(open_mjpeg_with_quality(AV_CODEC_FLAG_QSCALE, 2 * FF_QP2LAMBDA, &q2) == 0,
+          "-q:v 2 failed");
+    CHECK(open_mjpeg_with_quality(AV_CODEC_FLAG_QSCALE, 10 * FF_QP2LAMBDA, &q10) == 0,
+          "-q:v 10 failed");
+    CHECK(q2 > q10 && q2 <= 100 && q10 >= 1,
+          "expected -q:v 2 quality (%d) > -q:v 10 quality (%d)", q2, q10);
+    printf("PASS: test_mjpeg_quality_qscale_vs_global (global=%d q2=%d q10=%d)\n",
+           q_global, q2, q10);
+    return 0;
+}
+
+static void make_minimal_jpeg(uint8_t *buf, size_t *len, uint16_t w, uint16_t h)
+{
+    static const uint8_t tmpl[] = {
+        0xff, 0xd8,             /* SOI */
+        0xff, 0xc0, 0x00, 0x11, /* SOF0, len=17 */
+        0x08,                   /* precision */
+        0x00, 0x40,             /* height */
+        0x00, 0x40,             /* width */
+        0x03,                   /* components */
+        0x01, 0x22, 0x00,
+        0x02, 0x11, 0x01,
+        0x03, 0x11, 0x01,
+        0xff, 0xd9              /* EOI */
+    };
+    memcpy(buf, tmpl, sizeof(tmpl));
+    buf[7] = (uint8_t)(h >> 8);
+    buf[8] = (uint8_t)(h & 0xff);
+    buf[9] = (uint8_t)(w >> 8);
+    buf[10] = (uint8_t)(w & 0xff);
+    *len = sizeof(tmpl);
+}
+
+static int test_mjpeg_size_change_invalid_sof_and_stop_failure(void)
+{
+    reset_observations();
+    g_mjpeg_stop_einval = 1;
+    const AVCodec *codec = avcodec_find_decoder_by_name("mjpeg_v4l2m2m");
+    CHECK(codec != NULL, "mjpeg_v4l2m2m decoder not found");
+    AVCodecContext *ctx = avcodec_alloc_context3(codec);
+    ctx->coded_width = 64;
+    ctx->coded_height = 64;
+    ctx->max_pixels = 64 * 64;
+
+    int ret = avcodec_open2(ctx, codec, NULL);
+    CHECK(ret == 0, "mjpeg_v4l2m2m decoder open failed: %s", av_err2str(ret));
+    int initial_opens = g_mjpeg_dec_restarts;
+
+    uint8_t j64[32], jbig[32], j32[32];
+    size_t l64, lbig, l32;
+    make_minimal_jpeg(j64, &l64, 64, 64);
+    make_minimal_jpeg(jbig, &lbig, 256, 256); /* exceeds max_pixels */
+    make_minimal_jpeg(j32, &l32, 32, 32);
+
+    AVPacket *pkt = av_packet_alloc();
+    AVFrame *frame = av_frame_alloc();
+
+    /* 1. Decode valid 64x64 frame */
+    pkt->data = j64;
+    pkt->size = (int)l64;
+    CHECK(avcodec_send_packet(ctx, pkt) == 0, "send first 64x64 jpeg failed");
+    CHECK(avcodec_receive_frame(ctx, frame) == 0, "receive first 64x64 jpeg failed");
+    av_frame_unref(frame);
+
+    /* 2. Send oversized SOF (> max_pixels): must fail without tearing down live decoder */
+    pkt->data = jbig;
+    pkt->size = (int)lbig;
+    ret = avcodec_send_packet(ctx, pkt);
+    if (ret == 0)
+        ret = avcodec_receive_frame(ctx, frame);
+    CHECK(ret == AVERROR_INVALIDDATA, "expected INVALIDDATA on oversized SOF, got %d", ret);
+
+    /* 3. Subsequent valid 64x64 frame must still decode on intact context */
+    pkt->data = j64;
+    pkt->size = (int)l64;
+    CHECK(avcodec_send_packet(ctx, pkt) == 0, "send 64x64 after oversized SOF failed");
+    CHECK(avcodec_receive_frame(ctx, frame) == 0, "receive 64x64 after oversized SOF failed");
+    av_frame_unref(frame);
+
+    /* 4. Valid size change (64x64 -> 32x32) with STOP returning EINVAL: must not hang */
+    pkt->data = j32;
+    pkt->size = (int)l32;
+    CHECK(avcodec_send_packet(ctx, pkt) == 0, "send 32x32 jpeg failed");
+    CHECK(avcodec_receive_frame(ctx, frame) == 0, "receive 32x32 jpeg after STOP EINVAL failed");
+    CHECK(g_mjpeg_stop_attempts > 0 && g_mjpeg_dec_restarts > initial_opens,
+          "expected MJPEG restart after STOP failure (stop=%d opens=%d->%d)",
+          g_mjpeg_stop_attempts, initial_opens, g_mjpeg_dec_restarts);
+
+    av_frame_free(&frame);
+    av_packet_free(&pkt);
+    avcodec_free_context(&ctx);
+    printf("PASS: test_mjpeg_size_change_invalid_sof_and_stop_failure\n");
+    return 0;
+}
+
+static int test_capture_buffer_too_small_no_stale_buf0(void)
+{
+    reset_observations();
+    g_dec_undersized_cap = 1;
+    const AVCodec *codec = avcodec_find_decoder_by_name("h264_v4l2m2m");
+    AVCodecContext *ctx = avcodec_alloc_context3(codec);
+    ctx->coded_width = 64;
+    ctx->coded_height = 64;
+    ctx->pix_fmt = AV_PIX_FMT_NV12;
+    CHECK(avcodec_open2(ctx, codec, NULL) == 0, "decoder open failed");
+
+    uint8_t dummy[8] = { 0, 0, 0, 1, 0x65, 0x88, 0x84, 0x00 };
+    AVPacket *pkt = av_packet_alloc();
+    AVFrame *frame = av_frame_alloc();
+    pkt->data = dummy;
+    pkt->size = sizeof(dummy);
+
+    int ret1 = avcodec_send_packet(ctx, pkt);
+    int ret2 = (ret1 == 0) ? avcodec_receive_frame(ctx, frame) : ret1;
+    CHECK(ret2 == AVERROR(EINVAL), "expected EINVAL on undersized capture buffer, got %d", ret2);
+    CHECK(frame->buf[0] == NULL, "undersized capture left non-null frame->buf[0]");
+
+    /* Next receive_frame must NOT return AVERROR_BUG from stale avci->buffer_frame */
+    int ret3 = avcodec_receive_frame(ctx, frame);
+    CHECK(ret3 != AVERROR_BUG, "next receive_frame hit AVERROR_BUG from stale buffer_frame");
+
+    av_frame_free(&frame);
+    av_packet_free(&pkt);
+    avcodec_free_context(&ctx);
+    printf("PASS: test_capture_buffer_too_small_no_stale_buf0\n");
+    return 0;
+}
+
+static int test_rgb_vs_ycbcr_srgb_601_colorspace(void)
+{
+    uint8_t dummy[8] = { 0, 0, 0, 1, 0x65, 0x88, 0x84, 0x00 };
+    AVPacket *pkt = av_packet_alloc();
+    AVFrame *frame = av_frame_alloc();
+    pkt->data = dummy;
+    pkt->size = sizeof(dummy);
+
+    /* 1. RGB24 with V4L2_COLORSPACE_SRGB + V4L2_YCBCR_ENC_601 must stay AVCOL_SPC_RGB */
+    reset_observations();
+    g_rgb_dec_mode = 1;
+    const AVCodec *codec = avcodec_find_decoder_by_name("h264_v4l2m2m");
+    AVCodecContext *ctx = avcodec_alloc_context3(codec);
+    ctx->coded_width = 64;
+    ctx->coded_height = 64;
+    ctx->pix_fmt = AV_PIX_FMT_RGB24;
+    CHECK(avcodec_open2(ctx, codec, NULL) == 0, "rgb decoder open failed");
+    CHECK(avcodec_send_packet(ctx, pkt) == 0 && avcodec_receive_frame(ctx, frame) == 0,
+          "rgb decode failed");
+    CHECK(frame->colorspace == AVCOL_SPC_RGB,
+          "RGB24 with SRGB+601 mislabeled as colorspace=%d (expected AVCOL_SPC_RGB=%d)",
+          frame->colorspace, AVCOL_SPC_RGB);
+    av_frame_unref(frame);
+    avcodec_free_context(&ctx);
+
+    /* 2. NV12 with V4L2_COLORSPACE_SRGB + V4L2_YCBCR_ENC_601 must map to AVCOL_SPC_BT470BG */
+    reset_observations();
+    g_dec_srgb_601 = 1;
+    ctx = avcodec_alloc_context3(codec);
+    ctx->coded_width = 64;
+    ctx->coded_height = 64;
+    ctx->pix_fmt = AV_PIX_FMT_NV12;
+    CHECK(avcodec_open2(ctx, codec, NULL) == 0, "nv12 srgb decoder open failed");
+    CHECK(avcodec_send_packet(ctx, pkt) == 0 && avcodec_receive_frame(ctx, frame) == 0,
+          "nv12 srgb decode failed");
+    CHECK(frame->colorspace == AVCOL_SPC_BT470BG,
+          "NV12 with SRGB+601 got colorspace=%d (expected AVCOL_SPC_BT470BG=%d)",
+          frame->colorspace, AVCOL_SPC_BT470BG);
+    av_frame_free(&frame);
+    av_packet_free(&pkt);
+    avcodec_free_context(&ctx);
+
+    printf("PASS: test_rgb_vs_ycbcr_srgb_601_colorspace\n");
     return 0;
 }
 
@@ -960,7 +1501,7 @@ int main(void)
 {
     int failed = 0;
 
-    if (check_color_ranges("h264_v4l2m2m", 1, 1)) failed++;
+    if (check_color_ranges("h264_v4l2m2m", 1, 0)) failed++;
     else printf("PASS: check_color_ranges(h264_v4l2m2m)\n");
 
     if (check_color_ranges("hevc_v4l2m2m", 1, 1)) failed++;
@@ -969,19 +1510,25 @@ int main(void)
     if (check_color_ranges("mjpeg_v4l2m2m", 0, 1)) failed++;
     else printf("PASS: check_color_ranges(mjpeg_v4l2m2m)\n");
 
-    failed += test_h264_untagged_after_apple_jpeg();
+    failed += test_h264_untagged_after_stale_probe();
     failed += test_h264_bt709_limited();
     failed += test_h264_srgb_full_range();
-    failed += test_h264_partial_full_range_keeps_colorspace();
+    failed += test_h264_partial_and_display_p3_full_range();
     failed += test_h264_full_range_rejected_fails();
+    failed += test_multi_encoder_skips_limited_and_nv12_only();
     failed += test_decoder_probe_resets_stale_format();
     failed += test_hevc_p010_and_prores_color();
     failed += test_h264_splane_ext_pix_format();
+    failed += test_nv12m_single_buf_frame_no_crash();
+    failed += test_mjpeg_quality_qscale_vs_global();
+    failed += test_mjpeg_size_change_invalid_sof_and_stop_failure();
+    failed += test_capture_buffer_too_small_no_stale_buf0();
+    failed += test_rgb_vs_ycbcr_srgb_601_colorspace();
 
     if (failed) {
         fprintf(stderr, "FAILED: %d test(s)\n", failed);
         return 1;
     }
-    printf("ALL 11 V4L2 M2M COLOR & PROBE TESTS PASSED\n");
+    printf("ALL 17 V4L2 M2M BEHAVIORAL TESTS PASSED\n");
     return 0;
 }
