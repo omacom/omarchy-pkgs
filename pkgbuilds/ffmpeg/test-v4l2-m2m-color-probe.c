@@ -91,6 +91,7 @@ static int g_nv12m_only_mode;
 static int g_rgb_dec_mode;
 static int g_ave_accept_full_range = 1;
 static int g_ave_mplane = 1;
+static int g_ave_driver_bcm2835;
 static int g_dec_undersized_cap;
 static int g_dec_srgb_601;
 static int g_mjpeg_stop_einval;
@@ -152,6 +153,7 @@ static void reset_observations(void)
     g_rgb_dec_mode = 0;
     g_ave_accept_full_range = 1;
     g_ave_mplane = 1;
+    g_ave_driver_bcm2835 = 0;
     g_dec_undersized_cap = 0;
     g_dec_srgb_601 = 0;
     g_mjpeg_stop_einval = 0;
@@ -448,8 +450,10 @@ static int handle_mock_ioctl(struct mock_fd_state *st, unsigned long req, void *
             snprintf((char *)cap->driver, sizeof(cap->driver), "limited-enc");
             snprintf((char *)cap->card, sizeof(cap->card), "Limited NV12 Enc");
         } else if (st->kind == DEV_APPLE_AVE) {
-            snprintf((char *)cap->driver, sizeof(cap->driver), "apple-ave");
-            snprintf((char *)cap->card, sizeof(cap->card), "Apple AVE");
+            snprintf((char *)cap->driver, sizeof(cap->driver), "%s",
+                     g_ave_driver_bcm2835 ? "bcm2835-codec" : "apple-ave");
+            snprintf((char *)cap->card, sizeof(cap->card), "%s",
+                     g_ave_driver_bcm2835 ? "bcm2835-codec-encode" : "Apple AVE");
             if (!g_ave_mplane) {
                 cap->capabilities = V4L2_CAP_VIDEO_M2M | V4L2_CAP_STREAMING |
                                     V4L2_CAP_EXT_PIX_FORMAT | V4L2_CAP_DEVICE_CAPS;
@@ -1050,11 +1054,11 @@ static int test_h264_bt709_limited(void)
     return 0;
 }
 
-static int test_h264_full_range_rejected_upfront(void)
+static int test_h264_full_range_rejected_on_apple_ave(void)
 {
     /* Even when apple-ave echoes V4L2_QUANTIZATION_FULL_RANGE on S_FMT,
-     * h264_v4l2m2m must reject AVCOL_RANGE_JPEG up front so pre-VUI kernels
-     * cannot emit unsignaled full-range H.264 bitstreams. */
+     * h264_v4l2m2m must reject AVCOL_RANGE_JPEG on cap.driver == "apple-ave"
+     * so pre-VUI kernels cannot emit unsignaled full-range H.264 bitstreams. */
     reset_observations();
     g_ave_accept_full_range = 1;
     const AVCodec *codec = avcodec_find_encoder_by_name("h264_v4l2m2m");
@@ -1071,12 +1075,45 @@ static int test_h264_full_range_rejected_upfront(void)
     int ret = avcodec_open2(ctx, codec, NULL);
     avcodec_free_context(&ctx);
     CHECK(ret == AVERROR(EINVAL),
-          "expected EINVAL for full-range h264_v4l2m2m, got %d (%s)",
+          "expected EINVAL for full-range h264_v4l2m2m on apple-ave, got %d (%s)",
           ret, av_err2str(ret));
     CHECK(g_ave_s_fmt_out_hits == 0,
-          "full-range h264_v4l2m2m opened/configured apple-ave (%d S_FMT hits)",
+          "full-range h264_v4l2m2m configured apple-ave (%d S_FMT hits)",
           g_ave_s_fmt_out_hits);
-    printf("PASS: test_h264_full_range_rejected_upfront\n");
+    printf("PASS: test_h264_full_range_rejected_on_apple_ave\n");
+    return 0;
+}
+
+static int test_h264_full_range_allowed_on_bcm2835(void)
+{
+    /* Non-Apple drivers that signal full-range H.264 (such as Raspberry Pi's
+     * bcm2835-codec) must NOT be blocked by the apple-ave guard. */
+    reset_observations();
+    g_ave_driver_bcm2835 = 1;
+    g_ave_mplane = 0;
+    g_ave_accept_full_range = 1;
+    g_enable_limited_first = 1; /* limited-only encoder skipped before bcm2835-codec */
+    const AVCodec *codec = avcodec_find_encoder_by_name("h264_v4l2m2m");
+    AVCodecContext *ctx = avcodec_alloc_context3(codec);
+    ctx->width = 1280;
+    ctx->height = 720;
+    ctx->pix_fmt = AV_PIX_FMT_NV12;
+    ctx->time_base = (AVRational){1, 30};
+    ctx->color_primaries = AVCOL_PRI_BT709;
+    ctx->colorspace = AVCOL_SPC_BT709;
+    ctx->color_trc = AVCOL_TRC_IEC61966_2_1;
+    ctx->color_range = AVCOL_RANGE_JPEG;
+
+    int ret = avcodec_open2(ctx, codec, NULL);
+    avcodec_free_context(&ctx);
+    CHECK(ret == 0,
+          "full-range h264_v4l2m2m on bcm2835-codec failed: %s", av_err2str(ret));
+    CHECK(g_limited_probe_hits > 0 && g_ave_s_fmt_out_hits > 0,
+          "did not skip limited encoder to bcm2835-codec");
+    CHECK(g_ave_last_s_fmt_out_in.fmt.pix.priv == V4L2_PIX_FMT_PRIV_MAGIC &&
+          g_ave_last_s_fmt_out_in.fmt.pix.quantization == V4L2_QUANTIZATION_FULL_RANGE,
+          "bcm2835-codec full-range h264 S_FMT mismatch");
+    printf("PASS: test_h264_full_range_allowed_on_bcm2835\n");
     return 0;
 }
 
@@ -1142,7 +1179,8 @@ static int test_hevc_and_h264_partial_and_display_p3(void)
           "bare Display P3 HEVC sent cs=%u (expected DEFAULT)",
           g_ave_last_s_fmt_out_in.fmt.pix_mp.colorspace);
 
-    /* 4. Unspecified primaries + full range on HEVC preserves negotiated colorspace */
+    /* 4. Unspecified primaries + full range AND unmapped FILM primaries + full range
+     * (without transfer/matrix tags) on HEVC both preserve negotiated colorspace. */
     reset_observations();
     ctx = avcodec_alloc_context3(hevc);
     ctx->width = 1280;
@@ -1157,6 +1195,23 @@ static int test_hevc_and_h264_partial_and_display_p3(void)
           g_ave_last_s_fmt_out_in.fmt.pix_mp.quantization == V4L2_QUANTIZATION_FULL_RANGE,
           "hevc partial full-range mismatch: cs=%u qt=%u",
           g_ave_last_s_fmt_out_in.fmt.pix_mp.colorspace,
+          g_ave_last_s_fmt_out_in.fmt.pix_mp.quantization);
+
+    reset_observations();
+    ctx = avcodec_alloc_context3(hevc);
+    ctx->width = 1280;
+    ctx->height = 720;
+    ctx->pix_fmt = AV_PIX_FMT_NV12;
+    ctx->time_base = (AVRational){1, 30};
+    ctx->color_primaries = AVCOL_PRI_FILM;
+    ctx->color_range = AVCOL_RANGE_JPEG;
+    ret = avcodec_open2(ctx, hevc, NULL);
+    avcodec_free_context(&ctx);
+    CHECK(ret == 0 &&
+          g_ave_last_s_fmt_out_in.fmt.pix_mp.colorspace == V4L2_COLORSPACE_REC709 &&
+          g_ave_last_s_fmt_out_in.fmt.pix_mp.quantization == V4L2_QUANTIZATION_FULL_RANGE,
+          "hevc FILM full-range without trc/matrix failed: ret=%d cs=%u qt=%u",
+          ret, g_ave_last_s_fmt_out_in.fmt.pix_mp.colorspace,
           g_ave_last_s_fmt_out_in.fmt.pix_mp.quantization);
 
     /* 5. Display P3 + explicit transfer + matrix + limited range on H.264 -> V4L2_COLORSPACE_RAW */
@@ -1769,7 +1824,8 @@ int main(void)
 
     failed += test_h264_untagged_after_stale_probe();
     failed += test_h264_bt709_limited();
-    failed += test_h264_full_range_rejected_upfront();
+    failed += test_h264_full_range_rejected_on_apple_ave();
+    failed += test_h264_full_range_allowed_on_bcm2835();
     failed += test_hevc_and_h264_partial_and_display_p3();
     failed += test_hevc_full_range_rejected_fails();
     failed += test_multi_encoder_skips_limited_and_nv12_only();
@@ -1788,6 +1844,6 @@ int main(void)
         fprintf(stderr, "FAILED: %d test(s)\n", failed);
         return 1;
     }
-    printf("ALL 19 V4L2 M2M BEHAVIORAL TESTS PASSED\n");
+    printf("ALL 20 V4L2 M2M BEHAVIORAL TESTS PASSED\n");
     return 0;
 }
