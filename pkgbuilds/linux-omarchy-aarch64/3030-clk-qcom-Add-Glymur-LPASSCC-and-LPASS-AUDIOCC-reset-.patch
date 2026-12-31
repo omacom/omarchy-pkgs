@@ -1,0 +1,201 @@
+From: Srinivas Kandagatla <srinivas.kandagatla@oss.qualcomm.com>
+Subject: [PATCH] clk: qcom: Add Glymur LPASSCC and LPASS AUDIOCC reset drivers
+
+Add the Qualcomm Glymur LPASS clock controller (lpasscc) and LPASS audio
+clock controller (lpassaudiocc) reset driver (`SC_LPASSCC_GLYMUR`) and
+DT bindings so the SoundWire RX (`swr1`) and TX (`swr2`) controllers can
+deassert their `swr_audio_cgcr` resets.
+
+Backported from Srinivas Kandagatla's `glymur` tree (commits 08797cb644,
+117fcb4290, 06ae6079b9) onto 7.3.6.
+Link: https://github.com/Srinivas-Kandagatla/linux/tree/glymur
+Link: https://lore.kernel.org/all/20260925161049.758913-1-srinivas.kandagatla@oss.qualcomm.com/
+Signed-off-by: Srinivas Kandagatla <srinivas.kandagatla@oss.qualcomm.com>
+Tested-by: Bill Burton <bburton@mail.com>
+---
+diff --git a/Documentation/devicetree/bindings/clock/qcom,sc8280xp-lpasscc.yaml b/Documentation/devicetree/bindings/clock/qcom,sc8280xp-lpasscc.yaml
+index f235b4e24..b611f1a8b 100644
+--- a/Documentation/devicetree/bindings/clock/qcom,sc8280xp-lpasscc.yaml
++++ b/Documentation/devicetree/bindings/clock/qcom,sc8280xp-lpasscc.yaml
+@@ -4,22 +4,25 @@
+ $id: http://devicetree.org/schemas/clock/qcom,sc8280xp-lpasscc.yaml#
+ $schema: http://devicetree.org/meta-schemas/core.yaml#
+ 
+-title: Qualcomm LPASS Core & Audio Clock Controller on SC8280XP
++title: Qualcomm LPASS Core & Audio Clock Controller on SC8280XP and Glymur
+ 
+ maintainers:
+   - Srinivas Kandagatla <srinivas.kandagatla@linaro.org>
+ 
+ description: |
+   Qualcomm LPASS core and audio clock control module provides the clocks,
+-  and reset on SC8280XP.
++  and reset on SC8280XP and Glymur.
+ 
+   See also:
+     include/dt-bindings/clock/qcom,lpasscc-sc8280xp.h
++    include/dt-bindings/clock/qcom,glymur-lpasscc.h
+ 
+ properties:
+   compatible:
+     oneOf:
+       - enum:
++          - qcom,glymur-lpassaudiocc
++          - qcom,glymur-lpasscc
+           - qcom,sc8280xp-lpassaudiocc
+           - qcom,sc8280xp-lpasscc
+       - items:
+diff --git a/drivers/clk/qcom/Kconfig b/drivers/clk/qcom/Kconfig
+index 283cca5ac..92ffdba8b 100644
+--- a/drivers/clk/qcom/Kconfig
++++ b/drivers/clk/qcom/Kconfig
+@@ -1177,6 +1177,17 @@ config SC_LPASSCC_8280XP
+ 	  Say Y if you want to use the LPASS branch clocks of the LPASS clock
+ 	  controller to reset the LPASS subsystem.
+ 
++config SC_LPASSCC_GLYMUR
++	tristate "GLYMUR Low Power Audio Subsystem (LPASS) Clock Controller"
++	depends on ARM64 || COMPILE_TEST
++	default m if ARCH_QCOM
++	help
++	  Support for the LPASS clock controller on Glymur devices.
++	  Say Y if you want to use the LPASS branch clocks of the LPASS clock
++	  controller to reset the LPASS subsystem.  Required for the LPASS
++	  audio macros and the SoundWire compute-mode controller to leave
++	  reset on Glymur.
++
+ config SC_LPASS_CORECC_7180
+ 	tristate "SC7180 LPASS Core Clock Controller"
+ 	depends on ARM64 || COMPILE_TEST
+diff --git a/drivers/clk/qcom/Makefile b/drivers/clk/qcom/Makefile
+index daf25d583..bd17f2ae8 100644
+--- a/drivers/clk/qcom/Makefile
++++ b/drivers/clk/qcom/Makefile
+@@ -142,6 +142,7 @@ obj-$(CONFIG_SC_LPASSCC_7280) += lpasscc-sc7280.o
+ obj-$(CONFIG_SC_LPASSCC_8280XP) += lpasscc-sc8280xp.o
+ obj-$(CONFIG_SC_LPASS_CORECC_7180) += lpasscorecc-sc7180.o
+ obj-$(CONFIG_SC_LPASS_CORECC_7280) += lpasscorecc-sc7280.o lpassaudiocc-sc7280.o
++obj-$(CONFIG_SC_LPASSCC_GLYMUR) += lpasscc-glymur.o
+ obj-$(CONFIG_SC_VIDEOCC_7180) += videocc-sc7180.o
+ obj-$(CONFIG_SC_VIDEOCC_7280) += videocc-sc7280.o
+ obj-$(CONFIG_SDM_CAMCC_845) += camcc-sdm845.o
+diff --git a/drivers/clk/qcom/lpasscc-glymur.c b/drivers/clk/qcom/lpasscc-glymur.c
+new file mode 100644
+index 000000000..742a88ed3
+--- /dev/null
++++ b/drivers/clk/qcom/lpasscc-glymur.c
+@@ -0,0 +1,89 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
++ */
++
++#include <linux/clk-provider.h>
++#include <linux/err.h>
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/platform_device.h>
++#include <linux/regmap.h>
++
++#include <dt-bindings/clock/qcom,glymur-lpasscc.h>
++
++#include "common.h"
++#include "reset.h"
++
++static const struct qcom_reset_map lpass_audiocc_glymur_resets[] = {
++	[LPASS_AUDIO_SWR_RX_CGCR] = { 0xa0, 1 },
++	[LPASS_AUDIO_SWR_WSA1_CGCR] = { 0xb0, 1 },
++	[LPASS_AUDIO_SWR_WSA2_CGCR] = { 0xd8, 1 },
++	[LPASS_AUDIO_SWR_WSA3_CGCR] = { 0x300c, 1 },
++	[LPASS_AUDIO_SWR_WSA4_CGCR] = { 0x301c, 1 },
++};
++
++static const struct regmap_config lpass_audiocc_glymur_regmap_config = {
++	.reg_bits = 32,
++	.reg_stride = 4,
++	.val_bits = 32,
++	.name = "lpass-audio-csr",
++	.max_register = 0x3020,
++};
++
++static const struct qcom_cc_desc lpass_audiocc_glymur_reset_desc = {
++	.config = &lpass_audiocc_glymur_regmap_config,
++	.resets = lpass_audiocc_glymur_resets,
++	.num_resets = ARRAY_SIZE(lpass_audiocc_glymur_resets),
++};
++
++static const struct qcom_reset_map lpasscc_glymur_resets[] = {
++	[LPASS_AUDIO_SWR_TX_CGCR] = { 0xa028, 1 },
++};
++
++static const struct regmap_config lpasscc_glymur_regmap_config = {
++	.reg_bits = 32,
++	.reg_stride = 4,
++	.val_bits = 32,
++	.name = "lpass-tcsr",
++	.max_register = 0x12000,
++};
++
++static const struct qcom_cc_desc lpasscc_glymur_reset_desc = {
++	.config = &lpasscc_glymur_regmap_config,
++	.resets = lpasscc_glymur_resets,
++	.num_resets = ARRAY_SIZE(lpasscc_glymur_resets),
++};
++
++static const struct of_device_id lpasscc_glymur_match_table[] = {
++	{
++		.compatible = "qcom,glymur-lpassaudiocc",
++		.data = &lpass_audiocc_glymur_reset_desc,
++	}, {
++		.compatible = "qcom,glymur-lpasscc",
++		.data = &lpasscc_glymur_reset_desc,
++	},
++	{ }
++};
++MODULE_DEVICE_TABLE(of, lpasscc_glymur_match_table);
++
++static int lpasscc_glymur_probe(struct platform_device *pdev)
++{
++	const struct qcom_cc_desc *desc = device_get_match_data(&pdev->dev);
++
++	return qcom_cc_probe_by_index(pdev, 0, desc);
++}
++
++static struct platform_driver lpasscc_glymur_driver = {
++	.probe = lpasscc_glymur_probe,
++	.driver = {
++		.name = "lpasscc-glymur",
++		.of_match_table = lpasscc_glymur_match_table,
++	},
++};
++
++module_platform_driver(lpasscc_glymur_driver);
++
++MODULE_AUTHOR("Srinivas Kandagatla <srinivas.kandagatla@oss.qualcomm.com>");
++MODULE_DESCRIPTION("QTI LPASSCC Glymur Driver");
++MODULE_LICENSE("GPL");
+diff --git a/include/dt-bindings/clock/qcom,glymur-lpasscc.h b/include/dt-bindings/clock/qcom,glymur-lpasscc.h
+new file mode 100644
+index 000000000..3fc8e7313
+--- /dev/null
++++ b/include/dt-bindings/clock/qcom,glymur-lpasscc.h
+@@ -0,0 +1,19 @@
++/* SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause) */
++/*
++ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
++ */
++
++#ifndef _DT_BINDINGS_CLK_QCOM_LPASSCC_GLYMUR_H
++#define _DT_BINDINGS_CLK_QCOM_LPASSCC_GLYMUR_H
++
++/* LPASS AUDIO CC CSR */
++#define LPASS_AUDIO_SWR_RX_CGCR				0
++#define LPASS_AUDIO_SWR_WSA1_CGCR			1
++#define LPASS_AUDIO_SWR_WSA2_CGCR			2
++#define LPASS_AUDIO_SWR_WSA3_CGCR			3
++#define LPASS_AUDIO_SWR_WSA4_CGCR			4
++
++/* LPASS CC CSR */
++#define LPASS_AUDIO_SWR_TX_CGCR				0
++
++#endif

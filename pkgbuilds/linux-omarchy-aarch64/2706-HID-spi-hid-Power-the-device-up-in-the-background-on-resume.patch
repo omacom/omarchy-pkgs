@@ -1,0 +1,401 @@
+From d354ded65919719a28bbf3c8b8836904fb69ce4b Mon Sep 17 00:00:00 2001
+From: "Caleb E." <158400752+FoxesRCool1@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 19:49:50 +0100
+Subject: [PATCH] HID: spi-hid: Power the device up in the background on resume
+
+On system resume spi_hid_core_pm_resume() calls spi_hid_resume()
+synchronously. Powering the device back up holds reset for 100 ms,
+switches the supply on and sleeps the 1000 ms post-power-on delay, and
+then calls hid_driver_reset_resume() before the device has answered its
+reset with its descriptors. Two HID-over-SPI devices on the Surface
+Laptop 7 (touchpad and touchscreen) resumed in series and added more
+than four seconds to kernel resume, with SET_REPORT timeouts and
+spontaneous reset warnings on every wake.
+
+Queue spi_hid_resume() from a work item so the resume callback returns
+at once, as the panel follower path already does. In spi_hid_resume(),
+wait for reset_work to finish its descriptor handshake (at most 2 s)
+before hid_driver_reset_resume(), completing reset_done only after
+spi_hid_refresh_device()/spi_hid_create_device() succeeds (or when
+recovery aborts) so reset_resume never races ahead of an error retry.
+Clear SPI_HID_READY when powered down for suspend so the expected
+power-up reset is not logged or counted as spontaneous. Wait on
+resume_done in spi_hid_ll_open(), spi_hid_ll_raw_request() and
+spi_hid_ll_output_report() for external callers so userspace daemons
+such as iptsd on Surface Pro 11 / Surface Laptop 7 wait until power-up,
+descriptor exchange and reset_resume have completed instead of racing a
+fixed sleep delay. Suspend flushes resume_work first, and remove cancels
+it and completes resume_done.
+
+Co-Authored-By: Birk Skyum <birk@omacom.io>
+---
+ drivers/hid/spi-hid/spi-hid-core.c | 167 +++++++++++++++++++++++++----
+ drivers/hid/spi-hid/spi-hid-core.h |  11 ++
+ 2 files changed, 158 insertions(+), 20 deletions(-)
+
+diff --git a/drivers/hid/spi-hid/spi-hid-core.c b/drivers/hid/spi-hid/spi-hid-core.c
+index e04810d..5363ca0 100644
+--- a/drivers/hid/spi-hid/spi-hid-core.c
++++ b/drivers/hid/spi-hid/spi-hid-core.c
+@@ -70,6 +70,8 @@
+ 
+ #define SPI_HID_MAX_RESET_ATTEMPTS	3
+ #define SPI_HID_RESP_TIMEOUT		1000
++#define SPI_HID_RESET_TIMEOUT		2000
++#define SPI_HID_RESUME_TIMEOUT		5000
+ 
+ /* Protocol message size constants */
+ #define SPI_HID_OUTPUT_HEADER_LEN		8
+@@ -422,6 +424,8 @@ static int spi_hid_suspend(struct spi_hid *shid)
+ 
+ 	if (!device_may_wakeup(dev)) {
+ 		set_bit(SPI_HID_RESET_PENDING, &shid->flags);
++		/* The device resets on power up, it is not spontaneous. */
++		clear_bit(SPI_HID_READY, &shid->flags);
+ 
+ 		shid->ops->assert_reset(shid->ops);
+ 
+@@ -448,11 +452,10 @@ static int spi_hid_resume(struct spi_hid *shid)
+ {
+ 	int error;
+ 	struct device *dev = &shid->spi->dev;
++	bool powered_up = false;
+ 
+-	guard(mutex)(&shid->power_lock);
+-
+-	if (!device_may_wakeup(dev)) {
+-		if (shid->power_state == HIDSPI_OFF) {
++	scoped_guard(mutex, &shid->power_lock) {
++		if (!device_may_wakeup(dev) && shid->power_state == HIDSPI_OFF) {
+ 			shid->ops->assert_reset(shid->ops);
+ 
+ 			shid->ops->sleep_minimal_reset_delay(shid->ops);
+@@ -465,11 +468,38 @@ static int spi_hid_resume(struct spi_hid *shid)
+ 				return error;
+ 			}
+ 			shid->power_state = HIDSPI_ON;
++			WRITE_ONCE(shid->reset_error, -ETIMEDOUT);
++			reinit_completion(&shid->reset_done);
++			powered_up = true;
+ 			shid->ops->deassert_reset(shid->ops);
+ 		}
++
++		enable_irq(shid->spi->irq);
+ 	}
+ 
+-	enable_irq(shid->spi->irq);
++	/*
++	 * After a power cycle the device answers the reset with its device
++	 * and report descriptors. Requests sent before that are lost, so let
++	 * the reset work finish before the HID driver restores its state.
++	 * The power lock is not held here because the reset work takes it.
++	 */
++	if (powered_up) {
++		if (!wait_for_completion_timeout(&shid->reset_done,
++						 msecs_to_jiffies(SPI_HID_RESET_TIMEOUT))) {
++			dev_warn(dev, "no reset response after power up\n");
++			return -ETIMEDOUT;
++		}
++		error = READ_ONCE(shid->reset_error);
++		if (error) {
++			dev_warn(dev, "reset after power up failed: %d\n", error);
++			return error;
++		}
++	}
++
++	guard(mutex)(&shid->power_lock);
++
++	if (shid->power_state == HIDSPI_OFF)
++		return -ENODEV;
+ 
+ 	if (shid->hid) {
+ 		error = hid_driver_reset_resume(shid->hid);
+@@ -480,6 +510,7 @@ static int spi_hid_resume(struct spi_hid *shid)
+ 			disable_irq(shid->spi->irq);
+ 			if (!device_may_wakeup(dev)) {
+ 				set_bit(SPI_HID_RESET_PENDING, &shid->flags);
++				clear_bit(SPI_HID_READY, &shid->flags);
+ 				shid->ops->assert_reset(shid->ops);
+ 				shid->ops->power_down(shid->ops);
+ 				shid->power_state = HIDSPI_OFF;
+@@ -519,6 +550,11 @@ static void spi_hid_error_handler(struct spi_hid *shid)
+ 
+ 	if (shid->reset_attempts++ >= SPI_HID_MAX_RESET_ATTEMPTS) {
+ 		dev_err(dev, "unresponsive device, aborting\n");
++		shid->power_state = HIDSPI_OFF;
++		WRITE_ONCE(shid->reset_error, -EIO);
++		WRITE_ONCE(shid->resume_error, -EIO);
++		complete_all(&shid->reset_done);
++		complete_all(&shid->resume_done);
+ 		spi_hid_stop_hid(shid);
+ 		shid->ops->assert_reset(shid->ops);
+ 		error = shid->ops->power_down(shid->ops);
+@@ -786,7 +822,7 @@ static int spi_hid_create_device(struct spi_hid *shid)
+ 	return 0;
+ }
+ 
+-static void spi_hid_refresh_device(struct spi_hid *shid)
++static int spi_hid_refresh_device(struct spi_hid *shid)
+ {
+ 	struct device *dev = &shid->spi->dev;
+ 	u32 new_crc32 = 0;
+@@ -799,7 +835,7 @@ static void spi_hid_refresh_device(struct spi_hid *shid)
+ 		dev_err(dev,
+ 			"%s: failed report descriptor request: %d\n",
+ 			__func__, error);
+-		return;
++		return error;
+ 	}
+ 	new_crc32 = crc32_le(0, (unsigned char const *)shid->response->content,
+ 			     (size_t)error);
+@@ -807,22 +843,25 @@ static void spi_hid_refresh_device(struct spi_hid *shid)
+ 	/* Same report descriptor, so no need to create a new hid device. */
+ 	if (new_crc32 == shid->report_descriptor_crc32) {
+ 		set_bit(SPI_HID_READY, &shid->flags);
+-		return;
++		return 0;
+ 	}
+ 
+ 	shid->report_descriptor_crc32 = new_crc32;
+ 
+ 	set_bit(SPI_HID_REFRESH_IN_PROGRESS, &shid->flags);
++	complete_all(&shid->resume_done);
+ 
+ 	spi_hid_stop_hid(shid);
+ 
+ 	error = spi_hid_create_device(shid);
+ 	if (error) {
+ 		dev_err(dev, "%s: Failed to create hid device: %d\n", __func__, error);
+-		return;
++		clear_bit(SPI_HID_REFRESH_IN_PROGRESS, &shid->flags);
++		return error;
+ 	}
+ 
+ 	clear_bit(SPI_HID_REFRESH_IN_PROGRESS, &shid->flags);
++	return 0;
+ }
+ 
+ static void spi_hid_reset_work(struct work_struct *work)
+@@ -837,20 +876,29 @@ static void spi_hid_reset_work(struct work_struct *work)
+ 		spi_hid_reset_response(shid);
+ 		resched = true;
+ 	} else if (test_and_clear_bit(SPI_HID_CREATE_DEVICE, &shid->flags)) {
+-		guard(mutex)(&shid->power_lock);
+-		if (shid->power_state != HIDSPI_OFF) {
+-			if (!shid->hid) {
+-				error = spi_hid_create_device(shid);
+-				if (error) {
+-					dev_err(dev, "%s: Failed to create hid device: %d\n",
+-						__func__, error);
++		WRITE_ONCE(shid->reset_task, current);
++		scoped_guard(mutex, &shid->power_lock) {
++			if (shid->power_state != HIDSPI_OFF) {
++				if (!shid->hid) {
++					error = spi_hid_create_device(shid);
++					if (error) {
++						dev_err(dev, "%s: Failed to create hid device: %d\n",
++							__func__, error);
++					}
++				} else {
++					error = spi_hid_refresh_device(shid);
++				}
++				if (!error || !test_bit(SPI_HID_ERROR, &shid->flags)) {
++					WRITE_ONCE(shid->reset_error, error);
++					complete_all(&shid->reset_done);
+ 				}
+ 			} else {
+-				spi_hid_refresh_device(shid);
++				dev_err(dev, "%s: Powered off, returning\n", __func__);
++				WRITE_ONCE(shid->reset_error, -ENODEV);
++				complete_all(&shid->reset_done);
+ 			}
+-		} else {
+-			dev_err(dev, "%s: Powered off, returning\n", __func__);
+ 		}
++		WRITE_ONCE(shid->reset_task, NULL);
+ 		resched = true;
+ 	} else if (test_and_clear_bit(SPI_HID_ERROR, &shid->flags)) {
+ 		spi_hid_error_handler(shid);
+@@ -1224,10 +1272,46 @@ static void spi_hid_ll_stop(struct hid_device *hid)
+ 	hid->claimed = 0;
+ }
+ 
++/*
++ * Wait for an in-flight asynchronous system resume to finish powering the
++ * device up, completing its descriptor handshake and running reset_resume.
++ * The resume worker itself and reset_work (which may recreate the HID device
++ * while resume is waiting on reset_done) must not wait here.
++ */
++static int spi_hid_wait_resume(struct spi_hid *shid)
++{
++	long ret;
++	int error;
++
++	if (READ_ONCE(shid->resume_task) == current ||
++	    READ_ONCE(shid->reset_task) == current)
++		return 0;
++
++	ret = wait_for_completion_interruptible_timeout(
++		&shid->resume_done, msecs_to_jiffies(SPI_HID_RESUME_TIMEOUT));
++	if (ret < 0)
++		return ret;
++	if (!ret)
++		return -ETIMEDOUT;
++	if (test_bit(SPI_HID_REFRESH_IN_PROGRESS, &shid->flags) ||
++	    (!shid->is_panel_follower && READ_ONCE(shid->power_state) == HIDSPI_OFF))
++		return -ENODEV;
++	error = READ_ONCE(shid->resume_error);
++	if (error)
++		return error;
++
++	return 0;
++}
++
+ static int spi_hid_ll_open(struct hid_device *hid)
+ {
+ 	struct spi_device *spi = hid->driver_data;
+ 	struct spi_hid *shid = spi_get_drvdata(spi);
++	int error;
++
++	error = spi_hid_wait_resume(shid);
++	if (error)
++		return error;
+ 
+ 	set_bit(SPI_HID_READY, &shid->flags);
+ 	return 0;
+@@ -1313,6 +1397,10 @@ static int spi_hid_ll_raw_request(struct hid_device *hid,
+ 	if (!len)
+ 		return -EINVAL;
+ 
++	ret = spi_hid_wait_resume(shid);
++	if (ret)
++		return ret;
++
+ 	switch (reqtype) {
+ 	case HID_REQ_SET_REPORT:
+ 		if (buf[0] != reportnum) {
+@@ -1371,6 +1459,10 @@ static int spi_hid_ll_output_report(struct hid_device *hid, __u8 *buf,
+ 	};
+ 	int error;
+ 
++	error = spi_hid_wait_resume(shid);
++	if (error)
++		return error;
++
+ 	if (!test_bit(SPI_HID_READY, &shid->flags)) {
+ 		dev_err(dev, "%s called in unready state\n", __func__);
+ 		return -ENODEV;
+@@ -1485,6 +1577,20 @@ static int spi_hid_dev_init(struct spi_hid *shid)
+ 	return 0;
+ }
+ 
++static void spi_hid_resume_work(struct work_struct *work)
++{
++	struct spi_hid *shid = container_of(work, struct spi_hid, resume_work);
++	int error;
++
++	WRITE_ONCE(shid->resume_task, current);
++	error = spi_hid_resume(shid);
++	if (error)
++		dev_warn(&shid->spi->dev, "Resume failed: %d\n", error);
++	WRITE_ONCE(shid->resume_error, error);
++	WRITE_ONCE(shid->resume_task, NULL);
++	complete_all(&shid->resume_done);
++}
++
+ static void spi_hid_panel_follower_work(struct work_struct *work)
+ {
+ 	struct spi_hid *shid = container_of(work, struct spi_hid,
+@@ -1588,9 +1694,13 @@ int spi_hid_core_probe(struct spi_device *spi, struct spihid_ops *ops,
+ 	mutex_init(&shid->power_lock);
+ 	mutex_init(&shid->io_lock);
+ 	init_completion(&shid->output_done);
++	init_completion(&shid->reset_done);
++	init_completion(&shid->resume_done);
++	complete_all(&shid->resume_done);
+ 
+ 	INIT_WORK(&shid->reset_work, spi_hid_reset_work);
+ 	INIT_WORK(&shid->panel_follower_work, spi_hid_panel_follower_work);
++	INIT_WORK(&shid->resume_work, spi_hid_resume_work);
+ 
+ 	/*
+ 	 * We need to allocate the buffer without knowing the maximum
+@@ -1646,6 +1756,10 @@ void spi_hid_core_remove(struct spi_device *spi)
+ 	struct device *dev = &spi->dev;
+ 	int error;
+ 
++	cancel_work_sync(&shid->resume_work);
++	WRITE_ONCE(shid->resume_error, -ENODEV);
++	complete_all(&shid->resume_done);
++
+ 	if (shid->is_panel_follower)
+ 		drm_panel_remove_follower(&shid->panel_follower);
+ 	else
+@@ -1674,6 +1788,9 @@ static int spi_hid_core_pm_suspend(struct device *dev)
+ 	if (shid->is_panel_follower)
+ 		return 0;
+ 
++	/* Let a resume that is still powering the device up finish first. */
++	flush_work(&shid->resume_work);
++
+ 	return spi_hid_suspend(shid);
+ }
+ 
+@@ -1684,7 +1801,17 @@ static int spi_hid_core_pm_resume(struct device *dev)
+ 	if (shid->is_panel_follower)
+ 		return 0;
+ 
+-	return spi_hid_resume(shid);
++	WRITE_ONCE(shid->resume_error, 0);
++	reinit_completion(&shid->resume_done);
++
++	/*
++	 * Powering the device up takes more than a second (power-on delay,
++	 * reset and descriptor handshake). Do it in the background so the
++	 * rest of the system, and the user, don't wait for it.
++	 */
++	schedule_work(&shid->resume_work);
++
++	return 0;
+ }
+ 
+ const struct dev_pm_ops spi_hid_core_pm = {
+diff --git a/drivers/hid/spi-hid/spi-hid-core.h b/drivers/hid/spi-hid/spi-hid-core.h
+index ffe3e4b..c8a5e70 100644
+--- a/drivers/hid/spi-hid/spi-hid-core.h
++++ b/drivers/hid/spi-hid/spi-hid-core.h
+@@ -10,6 +10,8 @@
+ #include <linux/hid-over-spi.h>
+ #include <linux/spi/spi.h>
+ 
++struct task_struct;
++
+ #include <drm/drm_panel.h>
+ 
+ /* Protocol message size constants */
+@@ -77,6 +79,7 @@ struct spi_hid {
+ 
+ 	struct work_struct reset_work;
+ 	struct work_struct panel_follower_work;
++	struct work_struct resume_work;
+ 
+ 	/* Control lock to ensure complete output transaction. */
+ 	struct mutex output_lock;
+@@ -86,6 +89,14 @@ struct spi_hid {
+ 	struct mutex io_lock;
+ 
+ 	struct completion output_done;
++	/* Completed when the device has answered a reset with its descriptors. */
++	struct completion reset_done;
++	int reset_error;
++	/* Completed when an asynchronous system resume finishes (or is cancelled). */
++	struct completion resume_done;
++	int resume_error;
++	struct task_struct *resume_task;
++	struct task_struct *reset_task;
+ 
+ 	u8 read_approval_header[SPI_HID_READ_APPROVAL_MAX_LEN];
+ 	u8 read_approval_body[SPI_HID_READ_APPROVAL_MAX_LEN];
+-- 
+2.56.0
+
