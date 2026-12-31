@@ -26,36 +26,53 @@ no event sources left behind by activate and deactivate cycles.
 
 Signed-off-by: Ryan Murray <ryan@aurorasilicon.org>
 ---
- spa/plugins/filter-graph/filter-graph.c | 205 +++++++++++++++++-------
- test/meson.build                        |  16 ++
- test/test-filter-graph-latency-plugin.c |  77 +++++++++
- test/test-filter-graph-latency.c        | 183 +++++++++++++++++++++
- 4 files changed, 421 insertions(+), 60 deletions(-)
- create mode 100644 test/test-filter-graph-latency-plugin.c
- create mode 100644 test/test-filter-graph-latency.c
 
 diff --git a/spa/plugins/filter-graph/filter-graph.c b/spa/plugins/filter-graph/filter-graph.c
-index 17f9f89..f111618 100644
+index 17f9f89..4c98273 100644
 --- a/spa/plugins/filter-graph/filter-graph.c
 +++ b/spa/plugins/filter-graph/filter-graph.c
-@@ -20,6 +20,7 @@
+@@ -20,6 +20,8 @@
  #include <spa/utils/json.h>
  #include <spa/support/cpu.h>
  #include <spa/support/plugin-loader.h>
 +#include <spa/support/loop.h>
++#include <spa/utils/atomic.h>
  #include <spa/param/latency-utils.h>
  #include <spa/param/tag-utils.h>
  #include <spa/param/audio/raw.h>
-@@ -120,6 +121,8 @@ struct node {
+@@ -120,6 +122,10 @@ struct node {
  
  	unsigned int n_deps;
  	uint32_t latency_index;
-+	/* value of the latency notify port last seen by impl_process() */
-+	float latency_seen;
++	/* value of the latency notify port last seen by impl_process() (RT thread only) */
++	uint32_t rt_latency_bits;
++	/* latest latency notify port value published atomically for the main loop */
++	uint32_t published_latency_bits;
  
  	float min_latency;
  	float max_latency;
-@@ -221,6 +224,13 @@ struct impl {
+@@ -212,6 +218,20 @@ struct graph {
+ 	unsigned setup:1;
+ };
+ 
++static inline uint32_t float_to_bits(float v)
++{
++	uint32_t bits;
++	memcpy(&bits, &v, sizeof(bits));
++	return bits;
++}
++
++static inline float bits_to_float(uint32_t bits)
++{
++	float v;
++	memcpy(&v, &bits, sizeof(v));
++	return v;
++}
++
+ struct impl {
+ 	struct spa_handle handle;
+ 	struct spa_filter_graph filter_graph;
+@@ -221,6 +241,13 @@ struct impl {
  	struct spa_cpu *cpu;
  	struct spa_fga_dsp *dsp;
  	struct spa_plugin_loader *loader;
@@ -69,7 +86,7 @@ index 17f9f89..f111618 100644
  
  	uint64_t info_all;
  	struct spa_filter_graph_info info;
-@@ -349,6 +359,23 @@ static int impl_process(void *object,
+@@ -349,6 +376,24 @@ static int impl_process(void *object,
  		struct graph_hndl *hndl = &graph->hndl[i];
  		hndl->desc->run(*hndl->hndl, n_samples);
  	}
@@ -78,12 +95,13 @@ index 17f9f89..f111618 100644
 +		bool changed = false;
 +
 +		spa_list_for_each(node, &graph->node_list, link) {
-+			float latency;
++			uint32_t bits;
 +			if (node->latency_index == SPA_IDX_INVALID)
 +				continue;
-+			latency = node->notify_port[node->latency_index].control_data[0];
-+			if (latency != node->latency_seen) {
-+				node->latency_seen = latency;
++			bits = float_to_bits(node->notify_port[node->latency_index].control_data[0]);
++			if (bits != node->rt_latency_bits) {
++				node->rt_latency_bits = bits;
++				SPA_ATOMIC_STORE(node->published_latency_bits, bits);
 +				changed = true;
 +			}
 +		}
@@ -93,7 +111,7 @@ index 17f9f89..f111618 100644
  	return 0;
  }
  
-@@ -1547,6 +1574,12 @@ static int impl_deactivate(void *object)
+@@ -1547,6 +1592,12 @@ static int impl_deactivate(void *object)
  		return 0;
  
  	graph->activated = false;
@@ -106,7 +124,7 @@ index 17f9f89..f111618 100644
  	spa_list_for_each(node, &graph->node_list, link)
  		node_cleanup(node);
  	return 0;
-@@ -1582,6 +1615,107 @@ static struct node *sort_next_node(struct graph *graph)
+@@ -1582,6 +1633,113 @@ static struct node *sort_next_node(struct graph *graph)
  	return NULL;
  }
  
@@ -147,11 +165,17 @@ index 17f9f89..f111618 100644
 +		min_latency = min_latency == FLT_MAX ? 0.0f : min_latency;
 +
 +		if (node->latency_index != SPA_IDX_INVALID) {
-+			port = &node->notify_port[node->latency_index];
-+			node->latency_seen = port->control_data[0];
-+			min_latency += node->latency_seen;
-+			max_latency += node->latency_seen;
-+
++			float latency;
++			if (log_all) {
++				port = &node->notify_port[node->latency_index];
++				latency = port->control_data[0];
++				node->rt_latency_bits = float_to_bits(latency);
++				SPA_ATOMIC_STORE(node->published_latency_bits, node->rt_latency_bits);
++			} else {
++				latency = bits_to_float(SPA_ATOMIC_LOAD(node->published_latency_bits));
++			}
++			min_latency += latency;
++			max_latency += latency;
 +		}
 +		node->min_latency = min_latency;
 +		node->max_latency = max_latency;
@@ -214,7 +238,7 @@ index 17f9f89..f111618 100644
  static int setup_graph(struct graph *graph);
  
  static int impl_activate(void *object, const struct spa_dict *props)
-@@ -1596,7 +1730,7 @@ static int impl_activate(void *object, const struct spa_dict *props)
+@@ -1596,7 +1754,7 @@ static int impl_activate(void *object, const struct spa_dict *props)
  	const struct spa_fga_plugin *p;
  	uint32_t i, j, max_samples = impl->quantum_limit, n_ports;
  	int res;
@@ -223,7 +247,7 @@ index 17f9f89..f111618 100644
  	const char *rate, *str;
  
  	if (graph->activated)
-@@ -1726,66 +1860,12 @@ static int impl_activate(void *object, const struct spa_dict *props)
+@@ -1726,66 +1884,12 @@ static int impl_activate(void *object, const struct spa_dict *props)
  				d->control_changed(node->hndl[i]);
  		}
  	}
@@ -295,7 +319,7 @@ index 17f9f89..f111618 100644
  	spa_filter_graph_emit_props_changed(&impl->hooks, SPA_DIRECTION_INPUT);
  	return 0;
  error:
-@@ -2365,6 +2445,9 @@ static int impl_clear(struct spa_handle *handle)
+@@ -2365,6 +2469,9 @@ static int impl_clear(struct spa_handle *handle)
  {
  	struct impl *impl = (struct impl *) handle;
  
@@ -305,7 +329,7 @@ index 17f9f89..f111618 100644
  	graph_free(&impl->graph);
  
  	if (impl->dsp)
-@@ -2409,6 +2492,8 @@ impl_init(const struct spa_handle_factory *factory,
+@@ -2409,6 +2516,8 @@ impl_init(const struct spa_handle_factory *factory,
  
  	impl->loader = spa_support_find(support, n_support, SPA_TYPE_INTERFACE_PluginLoader);
  
@@ -426,10 +450,10 @@ index 0000000..2f8c981
 +}
 diff --git a/test/test-filter-graph-latency.c b/test/test-filter-graph-latency.c
 new file mode 100644
-index 0000000..0b2b44b
+index 0000000..f6c9ddc
 --- /dev/null
 +++ b/test/test-filter-graph-latency.c
-@@ -0,0 +1,183 @@
+@@ -0,0 +1,263 @@
 +/* PipeWire */
 +/* SPDX-FileCopyrightText: Copyright © 2026 Aurora Silicon */
 +/* SPDX-License-Identifier: MIT */
@@ -442,6 +466,7 @@ index 0000000..0b2b44b
 +#include <stdlib.h>
 +#include <time.h>
 +#include <dirent.h>
++#include <pthread.h>
 +
 +#include "pwtest.h"
 +
@@ -607,9 +632,88 @@ index 0000000..0b2b44b
 +	return PWTEST_PASS;
 +}
 +
++struct rt_worker {
++	struct spa_filter_graph *graph;
++	int runs;
++};
++
++static void *rt_process_thread(void *arg)
++{
++	struct rt_worker *w = arg;
++	float in[256] = { 0 }, out[256];
++	const void *ins[1] = { in };
++	void *outs[1] = { out };
++	struct timespec ts = { 0, 1000000 };
++
++	for (int i = 0; i < w->runs; i++) {
++		spa_filter_graph_process(w->graph, ins, outs, 256);
++		nanosleep(&ts, NULL);
++	}
++	return NULL;
++}
++
++PWTEST(filter_graph_latency_concurrent_process)
++{
++	struct pw_main_loop *ml;
++	struct pw_loop *loop;
++	struct pw_context *context;
++	struct pw_properties *props;
++	struct spa_handle *handle;
++	struct spa_filter_graph *graph = NULL;
++	struct spa_hook listener;
++	struct data d = { 0 };
++	struct rt_worker worker;
++	pthread_t tid;
++
++	pw_init(0, NULL);
++	ml = pw_main_loop_new(NULL);
++	pwtest_ptr_notnull(ml);
++	loop = pw_main_loop_get_loop(ml);
++	context = pw_context_new(loop, pw_properties_new(PW_KEY_CONFIG_NAME, "null", NULL), 0);
++	pwtest_ptr_notnull(context);
++
++	props = pw_properties_new(
++			SPA_KEY_LIBRARY_NAME, "filter-graph/libspa-filter-graph",
++			"clock.quantum-limit", "256",
++			"filter-graph.n_inputs", "1",
++			"filter-graph.n_outputs", "1",
++			NULL);
++	pw_properties_set(props, "filter.graph",
++			"{ nodes = [ { type = ladspa name = step label = latency_step "
++			"plugin = \"" LATENCY_STEP_PLUGIN "\" } ] }");
++	handle = pw_context_load_spa_handle(context, "filter.graph", &props->dict);
++	pw_properties_free(props);
++	pwtest_ptr_notnull(handle);
++	pwtest_neg_errno_ok(spa_handle_get_interface(handle,
++				SPA_TYPE_INTERFACE_FilterGraph, (void **)&graph));
++	spa_filter_graph_add_listener(graph, &listener, &graph_events, &d);
++
++	props = pw_properties_new(SPA_KEY_AUDIO_RATE, "48000", NULL);
++	pwtest_neg_errno_ok(spa_filter_graph_activate(graph, &props->dict));
++	pw_properties_free(props);
++
++	worker.graph = graph;
++	worker.runs = 40;
++	pwtest_int_eq(pthread_create(&tid, NULL, rt_process_thread, &worker), 0);
++	run_loop(loop, 150);
++	pwtest_int_eq(pthread_join(tid, NULL), 0);
++	run_loop(loop, 100);
++	pwtest_double_eq(d.latency, 128.0);
++
++	pwtest_neg_errno_ok(spa_filter_graph_deactivate(graph));
++	spa_hook_remove(&listener);
++	pw_unload_spa_handle(handle);
++	pw_context_destroy(context);
++	pw_main_loop_destroy(ml);
++	pw_deinit();
++
++	return PWTEST_PASS;
++}
++
 +PWTEST_SUITE(filter_graph_latency)
 +{
 +	pwtest_add(filter_graph_latency_follows_plugin, PWTEST_NOARG);
++	pwtest_add(filter_graph_latency_concurrent_process, PWTEST_NOARG);
 +
 +	return PWTEST_PASS;
 +}
