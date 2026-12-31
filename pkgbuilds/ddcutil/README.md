@@ -24,4 +24,4 @@ Updates are reviewed (`"review": true`): a new upstream release opens a draft PR
 
 ## Retiring the carry
 
-Drop this recipe once Arch Linux ARM ships an upstream `ddcutil` release that ignores `PA Semi SMBus` adapters. Remember to unpublish the shadowed package from each channel via `unpublish.yml` and remove `ddcutil` from `release/shadowed-packages.txt` and `release/owners.json`.
+Drop this recipe once upstream `ddcutil` includes `"PA Semi SMBus"` and Arch Linux ARM's mirror carries that release. Deleting the directory is not enough: the published package keeps shadowing Arch Linux ARM's until a maintainer unpublishes it from each channel via `unpublish.yml` (see *Retire a package* in the repository README). Because the `edge`, `rc`, and `stable` Arch Linux ARM mirrors are promoted independently, unpublish `ddcutil` from a channel only after that channel's ARM mirror snapshot carries the fixed upstream release—do not run `unpublish.yml` across `edge rc stable` at once while `rc` or `stable` still snapshots `3.0.2-1`. Once retired from all channels, remove `ddcutil` from `release/shadowed-packages.txt` and `release/owners.json`.
