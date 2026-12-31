@@ -1,0 +1,158 @@
+diff --git a/libavcodec/v4l2_m2m.h b/libavcodec/v4l2_m2m.h
+index 36eb23b..eedf1f7 100644
+--- a/libavcodec/v4l2_m2m.h
++++ b/libavcodec/v4l2_m2m.h
+@@ -67,6 +67,9 @@ typedef struct V4L2m2mContext {
+     /* Reference to self; only valid while codec is active. */
+     struct V4L2m2mContext *self_ref;
+ 
++    /* MJPEG decoding: frame header of the current stream, without its length */
++    uint8_t jpeg_sof[15];
++
+     /* reference back to V4L2m2mPriv */
+     void *priv;
+ } V4L2m2mContext;
+diff --git a/libavcodec/v4l2_m2m_dec.c b/libavcodec/v4l2_m2m_dec.c
+index a5a2a15..34c1d8d 100644
+--- a/libavcodec/v4l2_m2m_dec.c
++++ b/libavcodec/v4l2_m2m_dec.c
+@@ -23,6 +23,7 @@
+ 
+ #include <linux/videodev2.h>
+ #include <sys/ioctl.h>
++#include "libavutil/intreadwrite.h"
+ #include "libavutil/pixfmt.h"
+ #include "libavutil/pixdesc.h"
+ #include "libavutil/opt.h"
+@@ -160,13 +161,96 @@ static int v4l2_wait_frame(V4L2m2mContext *s, AVFrame *frame)
+     return ret;
+ }
+ 
++/* Read the size, components and sampling factors of a JPEG image. */
++static int v4l2_mjpeg_read_sof(const AVPacket *pkt, uint8_t sof[15])
++{
++    const uint8_t *p, *end;
++
++    if (!pkt->data || pkt->size < 4 || pkt->data[0] != 0xff || pkt->data[1] != 0xd8)
++        return 0;
++
++    p = pkt->data + 2;
++    end = pkt->data + pkt->size;
++
++    while (p < end && *p == 0xff) {
++        uint8_t marker;
++        int len;
++
++        while (p < end && *p == 0xff)
++            p++;
++        if (p >= end)
++            break;
++        marker = *p++;
++        if ((marker >= 0xd0 && marker <= 0xd8) || marker == 0x01)
++            continue;
++        if (marker == 0x00 || marker == 0xd9 || marker == 0xda)
++            break;
++        if (end - p < 2)
++            break;
++        len = AV_RB16(p);
++        if (len < 2 || len > end - p)
++            break;
++        if (marker >= 0xc0 && marker <= 0xcf &&
++            marker != 0xc4 && marker != 0xc8 && marker != 0xcc) {
++            if (len < 8)
++                break;
++            memset(sof, 0, 15);
++            memcpy(sof, p + 2, FFMIN(len - 2, 15));
++            return 1;
++        }
++        p += len;
++    }
++
++    return 0;
++}
++
++static av_cold int v4l2_decode_init(AVCodecContext *avctx);
++
++/*
++ * JPEG images are independent, and each can have another size. The driver
++ * needs new buffers for that. Open a new context instead of replacing the
++ * buffers in this one: frames that are still in use keep the old one.
++ */
++static int v4l2_mjpeg_restart(AVCodecContext *avctx, const uint8_t sof[15])
++{
++    V4L2m2mPriv *priv = avctx->priv_data;
++    AVPacket pkt;
++    int ret;
++
++    av_packet_move_ref(&pkt, &priv->context->buf_pkt);
++    ff_v4l2_m2m_codec_end(priv);
++
++    /* only a hint for the buffer size: the driver refuses what it can't decode */
++    ret = ff_set_dimensions(avctx, AV_RB16(sof + 3), AV_RB16(sof + 1));
++    if (ret < 0) {
++        av_packet_unref(&pkt);
++        return ret;
++    }
++    ret = v4l2_decode_init(avctx);
++    if (ret < 0) {
++        av_packet_unref(&pkt);
++        ff_v4l2_m2m_codec_end(priv);
++        return ret;
++    }
++
++    av_packet_move_ref(&priv->context->buf_pkt, &pkt);
++    return 0;
++}
++
+ static int v4l2_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+ {
+     V4L2m2mContext *s = ((V4L2m2mPriv*)avctx->priv_data)->context;
+-    V4L2Context *const capture = &s->capture;
+-    V4L2Context *const output = &s->output;
++    V4L2Context *capture;
++    V4L2Context *output;
+     int ret;
+ 
++    /* a restart failed */
++    if (!s || s->fd < 0)
++        return AVERROR_EXTERNAL;
++
++    capture = &s->capture;
++    output = &s->output;
++
+     if (s->refused) {
+         s->refused--;
+         return AVERROR_INVALIDDATA;
+@@ -182,6 +266,32 @@ static int v4l2_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+         }
+     }
+ 
++    if (avctx->codec_id == AV_CODEC_ID_MJPEG && s->buf_pkt.size) {
++        uint8_t sof[15];
++
++        if (v4l2_mjpeg_read_sof(&s->buf_pkt, sof) && memcmp(sof, s->jpeg_sof, sizeof(sof))) {
++            if (output->streamon) {
++                if (capture->streamon) {
++                    AVPacket stop = { 0 };
++
++                    /* hand out the images before this one first */
++                    if (!s->draining)
++                        ff_v4l2_context_enqueue_packet(output, &stop);
++                    ret = v4l2_wait_frame(s, frame);
++                    if (ret == AVERROR(EAGAIN) && capture->streamon)
++                        ret = v4l2_wait_frame(s, frame);
++                    if (ret != AVERROR_EOF && ret != AVERROR(EAGAIN))
++                        return ret;
++                }
++                ret = v4l2_mjpeg_restart(avctx, sof);
++                if (ret < 0)
++                    return ret;
++                return v4l2_receive_frame(avctx, frame);
++            }
++            memcpy(s->jpeg_sof, sof, sizeof(sof));
++        }
++    }
++
+     if (s->draining)
+         goto dequeue;
+ 

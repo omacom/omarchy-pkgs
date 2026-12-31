@@ -1,0 +1,149 @@
+diff --git a/libavcodec/v4l2_fmt.c b/libavcodec/v4l2_fmt.c
+index ae60b1a..c6c125d 100644
+--- a/libavcodec/v4l2_fmt.c
++++ b/libavcodec/v4l2_fmt.c
+@@ -26,6 +26,9 @@
+ #include "v4l2_fmt.h"
+ 
+ /* Fallbacks for kernel headers that predate these formats. */
++#ifndef V4L2_PIX_FMT_P010
++#define V4L2_PIX_FMT_P010 v4l2_fourcc('P', '0', '1', '0')
++#endif
+ #ifndef V4L2_PIX_FMT_P216
+ #define V4L2_PIX_FMT_P216 v4l2_fourcc('P', '2', '1', '6')
+ #endif
+@@ -84,6 +87,7 @@ static const struct fmt_conversion {
+ #endif
+     { AV_FMT(NV16),        AV_CODEC(RAWVIDEO),    V4L2_FMT(NV16) },
+     { AV_FMT(NV24),        AV_CODEC(RAWVIDEO),    V4L2_FMT(NV24) },
++    { AV_FMT(P010LE),      AV_CODEC(RAWVIDEO),    V4L2_FMT(P010) },
+     { AV_FMT(P216LE),      AV_CODEC(RAWVIDEO),    V4L2_FMT(P216) },
+     { AV_FMT(P416LE),      AV_CODEC(RAWVIDEO),    V4L2_FMT(P416) },
+ #ifdef V4L2_PIX_FMT_H263
+diff --git a/libavcodec/v4l2_m2m.c b/libavcodec/v4l2_m2m.c
+index c8ee68f..557c2b5 100644
+--- a/libavcodec/v4l2_m2m.c
++++ b/libavcodec/v4l2_m2m.c
+@@ -232,6 +232,41 @@ static av_cold int v4l2_configure_contexts(V4L2m2mContext *s)
+     if (ret < 0)
+         goto error;
+ 
++    if (s->avctx && av_codec_is_encoder(s->avctx->codec)) {
++        /*
++         * Stateful V4L2 encoders tie raw OUTPUT formats (such as 10-bit P010
++         * for HEVC Main 10) to the coded CAPTURE format. Select the coded
++         * format first, reset OUTPUT to the requested pixel format and
++         * dimensions (clearing any stale probe-time format from earlier
++         * devices or a different default codec), re-negotiate OUTPUT, and
++         * restore the requested CAPTURE format for the post-OUTPUT S_FMT.
++         */
++        cfmt = s->capture.format;
++        ret = ff_v4l2_context_set_format(&s->capture);
++        if (ret) {
++            av_log(log_ctx, AV_LOG_ERROR, "can't set v4l2 capture format\n");
++            goto error;
++        }
++        s->capture.format = cfmt;
++
++        s->output.av_pix_fmt = s->avctx->pix_fmt;
++        memset(&s->output.format, 0, sizeof(s->output.format));
++        s->output.format.type = s->output.type;
++        if (V4L2_TYPE_IS_MULTIPLANAR(s->output.type)) {
++            s->output.format.fmt.pix_mp.width  = s->output.width;
++            s->output.format.fmt.pix_mp.height = s->output.height;
++        } else {
++            s->output.format.fmt.pix.width  = s->output.width;
++            s->output.format.fmt.pix.height = s->output.height;
++        }
++
++        ret = ff_v4l2_context_get_format(&s->output, 1);
++        if (ret) {
++            av_log(log_ctx, AV_LOG_ERROR, "can't get v4l2 output format\n");
++            goto error;
++        }
++    }
++
+     ofmt = s->output.format;
+     cfmt = s->capture.format;
+     av_log(log_ctx, AV_LOG_INFO, "requesting formats: output=%s/%s capture=%s/%s\n",
+diff --git a/libavcodec/v4l2_m2m_enc.c b/libavcodec/v4l2_m2m_enc.c
+index 97d9e9a..e1a604b 100644
+--- a/libavcodec/v4l2_m2m_enc.c
++++ b/libavcodec/v4l2_m2m_enc.c
+@@ -124,6 +124,27 @@ static inline unsigned int v4l2_h264_profile_from_ff(int p)
+     return AVERROR(ENOENT);
+ }
+ 
++#ifdef V4L2_CID_MPEG_VIDEO_HEVC_PROFILE
++static inline int v4l2_hevc_profile_from_ff(int p)
++{
++    static const struct hevc_profile {
++        unsigned int ffmpeg_val;
++        unsigned int v4l2_val;
++    } profile[] = {
++        { AV_PROFILE_HEVC_MAIN,               MPEG_VIDEO(HEVC_PROFILE_MAIN) },
++        { AV_PROFILE_HEVC_MAIN_10,            MPEG_VIDEO(HEVC_PROFILE_MAIN_10) },
++        { AV_PROFILE_HEVC_MAIN_STILL_PICTURE, MPEG_VIDEO(HEVC_PROFILE_MAIN_STILL_PICTURE) },
++    };
++    int i;
++
++    for (i = 0; i < FF_ARRAY_ELEMS(profile); i++) {
++        if (profile[i].ffmpeg_val == p)
++            return profile[i].v4l2_val;
++    }
++    return AVERROR(ENOENT);
++}
++#endif
++
+ static inline int v4l2_mpeg4_profile_from_ff(int p)
+ {
+     static const struct mpeg4_profile {
+@@ -277,6 +298,24 @@ static int v4l2_prepare_encoder(V4L2m2mContext *s)
+         qmin = 0;
+         qmax = 51;
+         break;
++#ifdef V4L2_CID_MPEG_VIDEO_HEVC_PROFILE
++    case AV_CODEC_ID_HEVC:
++        if (avctx->profile != AV_PROFILE_UNKNOWN) {
++            val = v4l2_hevc_profile_from_ff(avctx->profile);
++            if (val < 0)
++                av_log(avctx, AV_LOG_WARNING, "hevc profile not found\n");
++            else
++                v4l2_set_ext_ctrl(s, MPEG_CID(HEVC_PROFILE), val, "hevc profile", 1);
++        } else if (avctx->pix_fmt == AV_PIX_FMT_P010LE) {
++            v4l2_set_ext_ctrl(s, MPEG_CID(HEVC_PROFILE),
++                              MPEG_VIDEO(HEVC_PROFILE_MAIN_10), "hevc profile", 0);
++        }
++        qmin_cid = MPEG_CID(HEVC_MIN_QP);
++        qmax_cid = MPEG_CID(HEVC_MAX_QP);
++        qmin = 0;
++        qmax = 51;
++        break;
++#endif
+     case AV_CODEC_ID_MPEG4:
+         if (avctx->profile != AV_PROFILE_UNKNOWN) {
+             val = v4l2_mpeg4_profile_from_ff(avctx->profile);
+@@ -468,6 +507,14 @@ static const AVOption options[] = {
+     { NULL },
+ };
+ 
++static const AVOption hevc_options[] = {
++    V4L_M2M_CAPTURE_OPTS,
++    FF_AVCTX_PROFILE_OPTION("main",             NULL, VIDEO, AV_PROFILE_HEVC_MAIN)
++    FF_AVCTX_PROFILE_OPTION("main10",           NULL, VIDEO, AV_PROFILE_HEVC_MAIN_10)
++    FF_AVCTX_PROFILE_OPTION("mainstillpicture", NULL, VIDEO, AV_PROFILE_HEVC_MAIN_STILL_PICTURE)
++    { NULL },
++};
++
+ static const AVOption prores_options[] = {
+     V4L_M2M_CAPTURE_OPTS,
+     FF_AVCTX_PROFILE_OPTION("proxy",    NULL, VIDEO, AV_PROFILE_PRORES_PROXY)
+@@ -518,7 +565,7 @@ static const FFCodecDefault v4l2_m2m_defaults[] = {
+ M2MENC(mpeg4,"MPEG4", mpeg4_options, AV_CODEC_ID_MPEG4);
+ M2MENC(h263, "H.263", options,       AV_CODEC_ID_H263);
+ M2MENC(h264, "H.264", options,       AV_CODEC_ID_H264);
+-M2MENC(hevc, "HEVC",  options,       AV_CODEC_ID_HEVC);
++M2MENC(hevc, "HEVC",  hevc_options,  AV_CODEC_ID_HEVC);
+ M2MENC(vp8,  "VP8",   options,       AV_CODEC_ID_VP8);
+ M2MENC(mjpeg, "MJPEG", options,      AV_CODEC_ID_MJPEG);
+ M2MENC(prores, "ProRes", prores_options, AV_CODEC_ID_PRORES);

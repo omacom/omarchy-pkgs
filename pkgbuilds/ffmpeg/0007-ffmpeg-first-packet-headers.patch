@@ -1,0 +1,136 @@
+diff --git a/fftools/ffmpeg_enc.c b/fftools/ffmpeg_enc.c
+index 37e67b7..7cc0796 100644
+--- a/fftools/ffmpeg_enc.c
++++ b/fftools/ffmpeg_enc.c
+@@ -38,6 +38,7 @@
+ #include "libavutil/timestamp.h"
+ 
+ #include "libavcodec/avcodec.h"
++#include "libavcodec/bsf.h"
+ 
+ typedef struct EncoderPriv {
+     Encoder        e;
+@@ -53,6 +54,7 @@ typedef struct EncoderPriv {
+     int got_first_packet;
+ 
+     int opened;
++    int defer_stream_init;
+     int attach_par;
+ 
+     Scheduler      *sch;
+@@ -430,9 +432,17 @@ int enc_open(void *opaque, const AVFrame *frame)
+     if (enc_ctx->frame_size)
+         frame_samples = enc_ctx->frame_size;
+ 
+-    ret = of_stream_init(of, ost, enc_ctx);
+-    if (ret < 0)
+-        return ret;
++    /* Some encoders return AVC or HEVC parameter sets with their first
++     * packet. A global-header muxer needs them before stream initialization. */
++    ep->defer_stream_init = (enc_ctx->flags & AV_CODEC_FLAG_GLOBAL_HEADER) &&
++                            !enc_ctx->extradata_size &&
++                            (enc_ctx->codec_id == AV_CODEC_ID_H264 ||
++                             enc_ctx->codec_id == AV_CODEC_ID_HEVC);
++    if (!ep->defer_stream_init) {
++        ret = of_stream_init(of, ost, enc_ctx);
++        if (ret < 0)
++            return ret;
++    }
+ 
+     return frame_samples;
+ }
+@@ -680,6 +690,65 @@ static int update_video_stats(OutputStream *ost, const AVPacket *pkt, int write_
+     return 0;
+ }
+ 
++static int encoder_packet_headers(AVCodecContext *enc, const AVPacket *pkt)
++{
++    const AVBitStreamFilter *extract = av_bsf_get_by_name("extract_extradata");
++    const uint8_t *data;
++    size_t size;
++    AVBSFContext *bsf = NULL;
++    AVPacket *copy = NULL;
++    int ret = 0;
++
++    if (enc->extradata_size)
++        return 0;
++
++    data = av_packet_get_side_data(pkt, AV_PKT_DATA_NEW_EXTRADATA, &size);
++    if (!data) {
++        if (!extract)
++            return AVERROR_BSF_NOT_FOUND;
++        ret = av_bsf_alloc(extract, &bsf);
++        if (ret < 0)
++            goto out;
++        ret = avcodec_parameters_from_context(bsf->par_in, enc);
++        if (ret < 0)
++            goto out;
++        bsf->time_base_in = enc->time_base;
++        ret = av_bsf_init(bsf);
++        if (ret < 0)
++            goto out;
++        copy = av_packet_clone(pkt);
++        if (!copy) {
++            ret = AVERROR(ENOMEM);
++            goto out;
++        }
++        ret = av_bsf_send_packet(bsf, copy);
++        if (ret < 0)
++            goto out;
++        ret = av_bsf_receive_packet(bsf, copy);
++        if (ret < 0)
++            goto out;
++        data = av_packet_get_side_data(copy, AV_PKT_DATA_NEW_EXTRADATA, &size);
++    }
++
++    if (!data || !size || size > INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE) {
++        ret = AVERROR_INVALIDDATA;
++        goto out;
++    }
++    av_freep(&enc->extradata);
++    enc->extradata = av_mallocz(size + AV_INPUT_BUFFER_PADDING_SIZE);
++    if (!enc->extradata) {
++        ret = AVERROR(ENOMEM);
++        goto out;
++    }
++    memcpy(enc->extradata, data, size);
++    enc->extradata_size = size;
++
++out:
++    av_packet_free(&copy);
++    av_bsf_free(&bsf);
++    return ret;
++}
++
+ static int encode_frame(OutputFile *of, OutputStream *ost, AVFrame *frame,
+                         AVPacket *pkt)
+ {
+@@ -745,11 +814,28 @@ static int encode_frame(OutputFile *of, OutputStream *ost, AVFrame *frame,
+             av_assert0(frame); // should never happen during flushing
+             return 0;
+         } else if (ret < 0) {
++            if (ret == AVERROR_EOF && ep->defer_stream_init) {
++                av_log(e, AV_LOG_ERROR, "Encoder ended before producing global headers\n");
++                return AVERROR_INVALIDDATA;
++            }
+             if (ret != AVERROR_EOF)
+                 av_log(e, AV_LOG_ERROR, "%s encoding failed\n", type_desc);
+             return ret;
+         }
+ 
++        if (ep->defer_stream_init) {
++            ret = encoder_packet_headers(enc, pkt);
++            if (ret < 0) {
++                av_log(e, AV_LOG_ERROR, "Could not obtain global headers from the first packet: %s\n",
++                       av_err2str(ret));
++                return ret;
++            }
++            ret = of_stream_init(of, ost, enc);
++            if (ret < 0)
++                return ret;
++            ep->defer_stream_init = 0;
++        }
++
+         fd = packet_data(pkt);
+         if (!fd)
+             return AVERROR(ENOMEM);
