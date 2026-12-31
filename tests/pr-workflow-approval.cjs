@@ -12,7 +12,8 @@ const SHADOWED = '.github/workflows/check-shadowed.yml';
 const time = '2026-09-19T02:47:52Z';
 const earlier = '2026-09-19T02:36:04Z';
 const pr = {
-  number: 390, state: 'open', updated_at: time,
+  number: 390, state: 'open', updated_at: time, changed_files: 1,
+  base: { ref: 'master' },
   head: { sha: 'reviewed-sha', ref: 'ghost', repo: { id: 42 } },
   labels: [{ name: 'build-approved' }],
 };
@@ -25,8 +26,12 @@ const run = (id, path, overrides = {}) => ({
 });
 
 function fixture(initial = [run(1, TESTS, { created_at: earlier }), run(2, SHADOWED, { created_at: earlier }), run(3, BUILD, { created_at: earlier })], options = {}) {
+  const files = 'files' in options ? clone(options.files) : [{ filename: 'pkgbuilds/foo/PKGBUILD', status: 'modified' }];
+  const prState = clone(pr);
+  if ('changed_files' in options) prState.changed_files = options.changed_files;
+  else prState.changed_files = Array.isArray(files) ? files.length : 1;
   const state = {
-    pr: clone(pr), runs: clone(initial), jobs: clone(options.jobs ?? {}),
+    pr: prState, files, runs: clone(initial), jobs: clone(options.jobs ?? {}),
     approved: [], reran: [], reads: 0, tick: 0,
   };
   const repo = { owner: 'omacom', repo: 'omarchy-pkgs' };
@@ -38,6 +43,13 @@ function fixture(initial = [run(1, TESTS, { created_at: earlier }), run(2, SHADO
         options.onRead?.(state);
         return { data: clone(state.pr) };
       } },
+      repos: {
+        compareCommitsWithBasehead: async args => {
+          assert.deepEqual(args, { ...repo, basehead: `${state.pr.base.ref}...${pr.head.sha}` });
+          if (options.failCompare) throw new Error('compare failed');
+          return { data: { files: clone(state.files) } };
+        },
+      },
       actions: {
         listWorkflowRunsForRepo() {},
         listJobsForWorkflowRun() {},
@@ -264,6 +276,7 @@ for (const status of ['bot', 'collaborator', 'vouched']) {
 for (const [name, change] of [
   ['removed label', pr => { pr.labels = []; }],
   ['changed head', pr => { pr.head.sha = 'new-sha'; }],
+  ['changed base', pr => { pr.base.ref = 'other-branch'; }],
   ['closed PR', pr => { pr.state = 'closed'; }],
 ]) {
   test(`${name} stops approval, including changes immediately before a write`, async () => {
@@ -367,6 +380,49 @@ test('API failure is reported rather than silently treated as approval', async (
   const { state, invoke } = fixture(undefined, { onApprove() { throw new Error('Forbidden'); } });
   await assert.rejects(invoke(), /Forbidden/);
   assert.deepEqual(state.approved, []);
+});
+
+test('skips workflow auto-approval when PR modifies .github files or diff is incomplete', async () => {
+  const atLimit = Array.from({ length: 300 }, (_, i) => ({ filename: `pkgbuilds/pkg-${i}/PKGBUILD` }));
+  for (const [desc, opts] of [
+    ['workflow edit', { files: [{ filename: 'pkgbuilds/foo/PKGBUILD' }, { filename: '.github/workflows/test.yml' }] }],
+    ['script edit', { files: [{ filename: '.github/scripts/approve-pr-workflows.cjs' }] }],
+    ['vouched file edit', { files: [{ filename: '.github/VOUCHED.td' }] }],
+    ['.github entry', { files: [{ filename: '.github' }] }],
+    ['rename out of .github', { files: [{ filename: 'foo.yml', previous_filename: '.github/workflows/test.yml' }] }],
+    ['compare limit reached', { files: atLimit, changed_files: 300 }],
+    ['truncated file list', { files: [{ filename: 'pkgbuilds/foo/PKGBUILD' }], changed_files: 2 }],
+    ['missing changed_files', { files: [{ filename: 'pkgbuilds/foo/PKGBUILD' }], changed_files: undefined }],
+    ['missing files array', { files: undefined, changed_files: 1 }],
+  ]) {
+    const { state, invoke } = fixture(undefined, opts);
+    await invoke();
+    assert.deepEqual(state.approved, [], desc);
+  }
+
+  // Also skips rerunning a completed build-pr run when .github/ is touched.
+  const rerun = fixture([
+    run(1, TESTS, { created_at: earlier, conclusion: 'success' }),
+    run(2, SHADOWED, { created_at: earlier, conclusion: 'success' }),
+    run(3, BUILD, { created_at: earlier, status: 'completed', conclusion: 'success' }),
+  ], {
+    files: [{ filename: '.github/workflows/build-pr.yml' }],
+    jobs: { 3: [{ name: 'gate', conclusion: 'success' }, { name: 'Awaiting build approval', conclusion: 'success' }] },
+  });
+  await rerun.invoke();
+  assert.deepEqual(rerun.state.reran, []);
+
+  // API error reading PR diff rejects without approving.
+  const failed = fixture(undefined, { failCompare: true });
+  await assert.rejects(failed.invoke(), /compare failed/);
+  assert.deepEqual(failed.state.approved, []);
+
+  // Paths outside .github/ (including similar prefixes) still approve.
+  const clean = fixture(undefined, {
+    files: [{ filename: 'pkgbuilds/foo/PKGBUILD' }, { filename: '.github-notes/README.md' }],
+  });
+  await clean.invoke();
+  assert.deepEqual(clean.state.approved, [1, 2, 3]);
 });
 
 // Execute the actual build workflow's vouch/approval script and shell gate.
