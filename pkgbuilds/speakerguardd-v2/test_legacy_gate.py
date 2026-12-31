@@ -202,6 +202,13 @@ class Command(Scratch):
                 self.check(*self.run_gate(self.mac(), self.setting(), gate), starts=True)
                 self.check(*self.run_gate(self.mac(), self.setting("v2\n"), gate, off_switch=self.off_switch(True)), starts=True)
 
+    def test_broken_symlink_off_switch_does_not_start_legacy_beside_v2(self):
+        broken = self.root / "etc" / "no-speakerguardd-v2"
+        broken.unlink(missing_ok=True)
+        broken.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(str(self.root / "does-not-exist"), str(broken))
+        self.check(*self.run_gate(self.mac(iface="dual"), self.setting("v2\n"), off_switch=broken), starts=False)
+
     def test_user_off_switch_wins_on_dual_and_legacy_but_not_v2_only(self):
         off = self.off_switch(True)
         for iface, card in (("dual", "AppleJ414"), ("legacy", "AppleJ414"), (None, None)):
@@ -337,6 +344,13 @@ class Recipe(unittest.TestCase):
         self.assertNotIn("/usr/lib/systemd/user/pipewire.service.d/50-speakerguardd-rt.conf", text)
         self.assertNotIn("/usr/lib/systemd/user/wireplumber.service.d/50-speakerguardd-rt.conf", text)
         self.assertIn("  conflicts=('omarchy-mac<0.2.14-6')\n", text)
+        # speakerguardd-v2-sleep.service must NOT carry 50-omarchy-speaker-v2-off.conf
+        # so creating the off file and suspending before reboot still unlinks live amps.
+        off_loop = "\n".join(
+            l for l in text.split("# Persistent user off file", 1)[1].split("done", 1)[0].splitlines()
+            if not l.lstrip().startswith("#")
+        )
+        self.assertNotIn("speakerguardd-v2-sleep.service", off_loop)
         install_text = (PACKAGE / "speakerguardd-v2.install").read_text()
         self.assertIn("/etc/omarchy-mac/no-speakerguardd-v2", install_text)
         self.assertNotIn("sudo rm /var/lib/aurora-speaker-upgrade/interface", install_text)

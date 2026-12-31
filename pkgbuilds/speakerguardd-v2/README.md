@@ -23,7 +23,9 @@ Omarchy keeps both stacks separated:
   `asahi-audio` microphone graph untouched so v2 never fights
   `omarchy-audio-asahi-mic-map`.
 - All `speakerguardd-v2` system and user units (including
-  `speakerguardd-v2-mic.service` and `speakerguardd-v2-ready.service`) carry
+  `speakerguardd-v2-mic.service` and `speakerguardd-v2-ready.service`, but
+  excluding `speakerguardd-v2-sleep.service` so an already-running v2 still
+  cleans up speaker PCMs if the Mac suspends before reboot) carry
   `50-omarchy-speaker-v2-off.conf`
   (`ConditionPathExists=!/etc/omarchy-mac/no-speakerguardd-v2`). Creating that
   file survives updates and restarts and disables all v2 units.
@@ -32,7 +34,12 @@ Omarchy keeps both stacks separated:
   templates under `/usr/share/speakerguardd/systemd/` and emitted into `/run`
   by `speakerguardd-v2-rt-generator` **only** on Macs switched to v2
   (`/var/lib/aurora-speaker-upgrade/interface == "v2"`) when the off file is
-  absent. Unswitched M1–M4 and `j700` Neo Macs get no RT drop-in changes.
+  absent. Unswitched M1–M4 and `j700` Neo Macs get no RT drop-in changes. On a
+  post-login first switch, reloading PID 1 does not alter the already-running
+  `user@<uid>.service` `RLIMIT_RTPRIO`/`RLIMIT_NICE` ceiling (and the user
+  manager is intentionally not reloaded), so PipeWire uses `rtkit` for the
+  remainder of that login and direct RT limits take effect automatically at the
+  next login or reboot.
 - `speakerguardd-legacy-gate` reads the off file and interface setting directly
   first so that if `speakerguardd-gate` ever fails to load, unswitched Macs
   keep their current sound working.
@@ -112,4 +119,9 @@ Then reboot. Notes:
 - Because `50-omarchy-speaker-v2-off.conf` skips `speakerguardd-v2-graph.service`
   after reboot, harmless dangling symlinks pointing at `/run/speakerguardd-graph`
   may remain under `~/.config/{pipewire,wireplumber}` until removed or v2 is
-  re-enabled.
+  re-enabled. Before reboot, `/run/systemd/user/pipewire.service.d/10-speakerguardd-graph.conf`
+  remains in `/run`, so restarting PipeWire before reboot does not complete the
+  opt-out; reboot to clear `/run` and switch cleanly.
+- `speakerguardd-v2-sleep.service` intentionally omits `50-omarchy-speaker-v2-off.conf`
+  (it is already a no-op when `speakerguardd-v2.service` is stopped) so a Mac
+  that suspends before rebooting still tears down live speaker PCMs safely.
