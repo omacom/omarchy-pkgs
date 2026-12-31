@@ -86,10 +86,14 @@ def check_workflow_argv_boundaries():
 
         p_in = step_run("promote.yml", lambda s: s.get("id") == "inputs")
         for pkgs, want in (("foo\nbar", "::error::Packages must be a single space-separated line\n"), ("b*  ??", "::error::Not a package name: b*\n")):
-            r = run_step(p_in, repo, {**env, "DIRECTION": "edge -> rc", "PACKAGES": pkgs})
+            r = run_step(p_in, repo, {**env, "DIRECTION": "edge -> rc", "PACKAGES": pkgs, "RETIRE": ""})
             check(r.returncode != 0 and r.stdout == want, f"promote inputs ({pkgs!r}): {r.stdout!r}")
-        r = run_step(step_run("promote.yml", lambda s: s.get("id") == "plan"), repo, {**env, "FROM": "edge", "TO": "rc", "PACKAGES": "b*  ??"})
-        check(r.returncode == 0 and len(calls()) == 2 and all(c[-3:] == ["--dry-run", "b*", "??"] for c in calls()), f"promote plan argv: {r.stderr} {calls()!r}")
+        for ret, want in (("foo\nbar", "::error::Retire list must be a single space-separated line\n"), ("-bad", "::error::Not a package name: -bad\n"), ("b*  ??", "::error::Not a package name: b*\n")):
+            r = run_step(p_in, repo, {**env, "DIRECTION": "edge -> rc", "PACKAGES": "", "RETIRE": ret})
+            check(r.returncode != 0 and r.stdout == want, f"promote retire inputs ({ret!r}): {r.stdout!r}")
+        r = run_step(step_run("promote.yml", lambda s: s.get("id") == "plan"), repo, {**env, "FROM": "edge", "TO": "rc", "PACKAGES": "b*  ??", "RETIRE_RC_X86_64": "b*  ??"})
+        plan_calls = calls()
+        check(r.returncode == 0 and len(plan_calls) == 2 and plan_calls[0][-7:] == ["--dry-run", "--retire", "b*", "--retire", "??", "b*", "??"] and plan_calls[1][-3:] == ["--dry-run", "b*", "??"], f"promote plan argv: {r.stderr} {plan_calls!r}")
         log.write_text("")
         p_run = step_run("promote.yml", lambda s: s.get("id") == "promote")
         for label, extra in (
@@ -104,7 +108,8 @@ def check_workflow_argv_boundaries():
         rec_text = (root / "runner-tmp/promote/record.jsonl").read_text()
         check(r.returncode != 0 and not calls() and '"type":"plan"' in rec_text, f"promote dest db drift must refuse and keep plan: rc={r.returncode} calls={calls()!r} rec={rec_text!r}")
         r = run_step(p_run, repo, {**env, "FROM": "edge", "TO": "rc", "DRY_RUN": "false", "PLAN_RESULT": "success", "CHECK_RESULT": "success", "PROOF_RUN": "false", "PACKAGES": "b*  ??"})
-        check(r.returncode == 0 and len(calls()) == 4 and all(c[-2:] == ["b*", "??"] for c in calls()), f"promote publish argv: {r.stderr} {calls()!r}")
+        pub_calls = calls()
+        check(r.returncode == 0 and len(pub_calls) == 4 and all(c[-2:] == ["b*", "??"] for c in pub_calls) and "--retire" in pub_calls[0] and "b*" in pub_calls[0] and "??" in pub_calls[0] and "--retire" not in pub_calls[1], f"promote publish argv: {r.stderr} {pub_calls!r}")
 
         log.write_text("")
         u_plan = step_run("unpublish.yml", lambda s: "bin/unpublish-plan" in s["run"])

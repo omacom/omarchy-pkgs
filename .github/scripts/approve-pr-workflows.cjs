@@ -2,6 +2,10 @@ const BUILD = '.github/workflows/build-pr.yml';
 const TESTS = '.github/workflows/test.yml';
 const SHADOWED = '.github/workflows/check-shadowed.yml';
 const WORKFLOWS = [BUILD, TESTS, SHADOWED];
+const COMPARE_LIMIT = 300;
+
+const touchesGitHub = file => [file.filename, file.previous_filename]
+  .some(name => typeof name === 'string' && (name === '.github' || name.startsWith('.github/')));
 
 // pullRequest/action/since default to the pull_request_target event.
 async function approve({ github, context, core, vouchStatus,
@@ -29,14 +33,31 @@ async function approve({ github, context, core, vouchStatus,
       ...context.repo, pull_number: expected.number,
     });
     return pr.state === 'open' && pr.head.sha === expected.head.sha &&
-      pr.labels.some(label => label.name === 'build-approved');
+      Boolean(pr.base?.ref) && pr.base.ref === expected.base?.ref &&
+      pr.labels.some(label => label.name === 'build-approved') ? pr : null;
   };
 
   for (let attempt = 0; attempt < attempts; attempt++) {
     if (attempt) await sleep(5000);
-    if (!await stillApproved()) {
-      core.info('PR closed, head changed, or build-approved removed; stopping.');
+    const pr = await stillApproved();
+    if (!pr) {
+      core.info('PR closed, head or base changed, or build-approved removed; stopping.');
       return;
+    }
+    if (attempt === 0) {
+      const { data: diff } = await github.rest.repos.compareCommitsWithBasehead({
+        ...context.repo, basehead: `${pr.base.ref}...${expected.head.sha}`,
+      });
+      const files = diff.files;
+      if (!Array.isArray(files) || files.length >= COMPARE_LIMIT ||
+          typeof pr.changed_files !== 'number' || pr.changed_files > files.length) {
+        core.info(`Skipping workflow approval for PR #${expected.number}: file list incomplete (${Array.isArray(files) ? files.length : 'missing'}/${pr.changed_files ?? 'unknown'}); approve held workflows or rerun any completed build manually after reviewing the diff.`);
+        return;
+      }
+      if (files.some(touchesGitHub)) {
+        core.info(`Skipping workflow approval for PR #${expected.number}: changes files under .github/; approve held workflows or rerun any completed build manually after reviewing the diff.`);
+        return;
+      }
     }
 
     const all = await github.paginate(github.rest.actions.listWorkflowRunsForRepo, {
