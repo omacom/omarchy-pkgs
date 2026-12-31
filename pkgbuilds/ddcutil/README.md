@@ -24,4 +24,7 @@ Updates are reviewed (`"review": true`): a new upstream release opens a draft PR
 
 ## Retiring the carry
 
-Drop this recipe once upstream `ddcutil` includes `"PA Semi SMBus"` and Arch Linux ARM's mirror carries that release. Deleting the directory is not enough: the published package keeps shadowing Arch Linux ARM's until a maintainer unpublishes it from each channel via `unpublish.yml` (see *Retire a package* in the repository README). Because the `edge`, `rc`, and `stable` Arch Linux ARM mirrors are promoted independently, unpublish `ddcutil` from a channel only after that channel's ARM mirror snapshot carries the fixed upstream release—do not run `unpublish.yml` across `edge rc stable` at once while `rc` or `stable` still snapshots `3.0.2-1`. Once retired from all channels, remove `ddcutil` from `release/shadowed-packages.txt` and `release/owners.json`.
+Once upstream `ddcutil` includes `"PA Semi SMBus"` and the `edge` Arch Linux ARM mirror carries that release:
+
+1. In one PR to `master`, delete `pkgbuilds/ddcutil/`, remove `ddcutil` from `release/shadowed-packages.txt`, and run `bin/release-owners` to remove its entry from `release/owners.json`, then merge (`unpublish.yml` refuses packages still on `master`, and `bin/release-owners --check` requires `release/owners.json` to match the deleted recipe).
+2. Unpublish `ddcutil` from each channel (`edge`, `rc`, `stable`) via `unpublish.yml` with `-f channels="<channel>"` only after that channel's own frozen Arch Linux ARM mirror snapshot carries the fixed upstream release—do not pass `edge rc stable` at once while `rc` or `stable` still snapshots `3.0.2-1`, or fresh installs on those channels will fall back to the unpatched package (see *Retire a package* in the repository README).
