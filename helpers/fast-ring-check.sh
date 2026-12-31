@@ -29,7 +29,7 @@
 # A promotion copies an edge build into rc or stable in the same way, so
 # promote.yml runs this check too, through bin/check-promotion:
 #
-#   fast-ring-check.sh prepare-view <channel> <from> <arch> <name>...
+#   fast-ring-check.sh prepare-view <channel> <from> <arch> [--retire <name>...] <name>...
 #   fast-ring-check.sh check-plan <results> <name>=<file>...
 #
 # `prepare-view` makes the channel look as the promotion would leave it: the
@@ -92,20 +92,8 @@ rebuild_sonames() {
   grep -E '^(libQt[0-9]|libpython3)' || true
 }
 
-prepare() {
-  local channel=$1 arch=$2 mode=${3:-} server
-  local base=${OMARCHY_PKGS_BASE:-https://pkgs.omarchy.org}
-  local conf=${PACMAN_CONF:-/etc/pacman.conf}
+sync_installed_to_channel() {
   local -a foreign=()
-  server=$(channel_mirror "$channel" "$arch") || { echo "unknown channel $channel for $arch" >&2; exit 2; }
-  printf 'Server = %s\n' "$server" > "${PACMAN_MIRRORLIST:-/etc/pacman.d/mirrorlist}" || return 1
-  sed -i '/^\[omarchy\]/,/^$/d' "$conf" || return 1
-  if [[ $mode != --no-omarchy ]]; then
-    sed -i "/^\[core\]$/i [omarchy]\nSigLevel = Required DatabaseOptional\nServer = $base/$channel/$arch\n" "$conf" || return 1
-  fi
-  # -yy: the image's databases are edge's and newer than the channel's, so
-  # a plain -y would call them current and keep them.
-  pacman -Syy --noconfirm || return 1
   # A package edge added and the channel does not have yet would otherwise
   # stay installed and satisfy a dependency no machine on the channel can.
   # Removed first: its dependencies could hold back the downgrade.
@@ -115,6 +103,23 @@ prepare() {
   fi
   # -uu: a channel's snapshot is older than the image's, so this downgrades.
   pacman -Suu --noconfirm || return 1
+}
+
+prepare() {
+  local channel=$1 arch=$2 mode=${3:-} server
+  local base=${OMARCHY_PKGS_BASE:-https://pkgs.omarchy.org}
+  local conf=${PACMAN_CONF:-/etc/pacman.conf}
+  server=$(channel_mirror "$channel" "$arch") || { echo "unknown channel $channel for $arch" >&2; exit 2; }
+  printf 'Server = %s\n' "$server" > "${PACMAN_MIRRORLIST:-/etc/pacman.d/mirrorlist}" || return 1
+  sed -i '/^\[omarchy\]/,/^$/d' "$conf" || return 1
+  if [[ $mode != --no-omarchy ]]; then
+    sed -i "/^\[core\]$/i [omarchy]\nSigLevel = Required DatabaseOptional\nServer = $base/$channel/$arch\n" "$conf" || return 1
+  fi
+  # -yy: the image's databases are edge's and newer than the channel's, so
+  # a plain -y would call them current and keep them.
+  pacman -Syy --noconfirm || return 1
+  [[ $mode == --sync-only ]] && return 0
+  sync_installed_to_channel
 }
 
 # db_entry_name <desc>: set REPLY to the package's %NAME% without forking.
@@ -132,15 +137,21 @@ db_entry_name() {
   return 1
 }
 
-# split_db <channel db> <from db> <promoted db> <name>...: the channel as a
-# promotion of the named packages would leave it, in two databases. The
-# named packages' entries leave <channel db>, and <promoted db> holds their
-# entries from <from db>, so no dependency can resolve to a version the
-# promotion replaces.
+# split_db <channel db> <from db> <promoted db> [--retire <name>...] <name>...:
+# the channel as a promotion of the named packages (and optional removal of
+# retired entries) would leave it, in two databases. The named packages'
+# entries leave <channel db>, and <promoted db> holds their entries from
+# <from db>, so no dependency can resolve to a version the promotion replaces.
 split_db() {
   local channel=$1 from=$2 promoted=$3 t name dir REPLY
   shift 3
-  local -A in_channel=() in_from=()
+  local -a retire=()
+  while [[ ${1:-} == --retire ]]; do
+    [[ $# -ge 2 && -n $2 ]] || { echo "--retire requires a package name" >&2; return 1; }
+    retire+=("$2")
+    shift 2
+  done
+  local -A in_channel=() in_from=() promoted_set=()
   t=$(mktemp -d)
   mkdir "$t/channel" "$t/from" "$t/promoted"
   if ! bsdtar -xf "$channel" -C "$t/channel" || ! bsdtar -xf "$from" -C "$t/from"; then
@@ -160,13 +171,22 @@ split_db() {
   for name in "$@"; do
     [[ -n ${in_from[$name]:-} ]] || { echo "$name is not in the source database" >&2; rm -rf "$t"; return 1; }
     cp -R "${in_from[$name]}" "$t/promoted/" || { rm -rf "$t"; return 1; }
+    promoted_set[$name]=1
+    if [[ -n ${in_channel[$name]:-} ]]; then
+      rm -rf "${in_channel[$name]}" || { rm -rf "$t"; return 1; }
+    fi
+  done
+  for name in "${retire[@]}"; do
+    if [[ -n ${promoted_set[$name]:-} ]]; then
+      echo "$name cannot be both promoted and retired" >&2; rm -rf "$t"; return 1
+    fi
     if [[ -n ${in_channel[$name]:-} ]]; then
       rm -rf "${in_channel[$name]}" || { rm -rf "$t"; return 1; }
     fi
   done
   # Entries at the top level, as repo-add writes them: no ./ prefix. An
   # empty database is a valid one.
-  if ! (cd "$t/promoted" && bsdtar -czf "$promoted" -- *) ||
+  if ! (cd "$t/promoted" && shopt -s nullglob && entries=(*) && bsdtar -czf "$promoted" -T /dev/null -- "${entries[@]}") ||
     ! (cd "$t/channel" && shopt -s nullglob && entries=(*) && bsdtar -czf "$channel" -T /dev/null -- "${entries[@]}"); then
     rm -rf "$t"
     return 1
@@ -174,7 +194,7 @@ split_db() {
   rm -rf "$t"
 }
 
-# prepare_view <channel> <from> <arch> <name>...: prepare <channel>, then
+# prepare_view <channel> <from> <arch> [--retire <name>...] <name>...: prepare <channel>, then
 # make it look as a promotion of the named packages from <from> would
 # leave it: their entries move from its [omarchy] repository to a
 # [promoted] one served from <from>. One server per repository: libalpm
@@ -187,12 +207,26 @@ prepare_view() {
   local conf=${PACMAN_CONF:-/etc/pacman.conf}
   local sync=${PACMAN_SYNC:-/var/lib/pacman/sync}
   shift 3
+  local -a split_args=()
+  while [[ ${1:-} == --retire ]]; do
+    [[ $# -ge 2 && -n $2 ]] || { echo "--retire requires a package name" >&2; return 1; }
+    split_args+=(--retire "$2")
+    shift 2
+  done
   t=$(mktemp -d)
   # The CDN can serve a database a minute old; a query string skips it.
   rc=0
   code=$(curl -sSL --retry 3 -o "$t/channel.db" -w '%{http_code}' "$base/$channel/$arch/omarchy.db?$RANDOM") || rc=$?
+  local deferred_sync=0
   if (( rc == 0 )) && [[ $code == 200 ]]; then
-    prepare "$channel" "$arch" || { rm -rf "$t"; return 1; }
+    if (( ${#split_args[@]} )); then
+      # Sync databases first; run pacman -Suu after split_db exposes [promoted]
+      # and strips retired shadows so interdependent upgrades resolve in one transaction.
+      prepare "$channel" "$arch" --sync-only || { rm -rf "$t"; return 1; }
+      deferred_sync=1
+    else
+      prepare "$channel" "$arch" || { rm -rf "$t"; return 1; }
+    fi
     mv "$t/channel.db" "$sync/omarchy.db"
   elif (( rc == 0 )) && [[ $code == 404 && $channel != "$from" && $channel != edge ]]; then
     prepare "$channel" "$arch" --no-omarchy || { rm -rf "$t"; return 1; }
@@ -206,7 +240,7 @@ prepare_view() {
     rm -rf "$t"
     return 1
   fi
-  if ! split_db "$sync/omarchy.db" "$t/from.db" "$sync/promoted.db" "$@"; then
+  if ! split_db "$sync/omarchy.db" "$t/from.db" "$sync/promoted.db" "${split_args[@]}" "$@"; then
     rm -rf "$t"
     return 1
   fi
@@ -217,6 +251,9 @@ prepare_view() {
   else
     rm -f "$sync/omarchy.db"
     sed -i "/^\[core\]$/i [promoted]\nSigLevel = Required DatabaseOptional\nServer = $base/$from/$arch\n" "$conf"
+  fi
+  if (( deferred_sync )); then
+    sync_installed_to_channel || return 1
   fi
   local cache=${PKG_CACHE_DIR:-/pkg-cache}
   cache=${cache%/}
@@ -510,6 +547,6 @@ if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
     prepare-view) prepare_view "$@" ;;
     warm-cache) warm_cache "$@" ;;
     check-plan) check_plan "$@" ;;
-    *) echo "usage: $0 prepare <channel> <arch> | check <results> <package file>... | prepare-view <channel> <from> <arch> <name>... | warm-cache <dir> <name>... | check-plan <results> <name>=<file>..." >&2; exit 2 ;;
+    *) echo "usage: $0 prepare <channel> <arch> | check <results> <package file>... | prepare-view <channel> <from> <arch> [--retire <name>...] <name>... | warm-cache <dir> <name>... | check-plan <results> <name>=<file>..." >&2; exit 2 ;;
   esac
 fi
