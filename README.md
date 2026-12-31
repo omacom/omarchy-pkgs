@@ -278,9 +278,10 @@ gh workflow run publish.yml -R omacom/omarchy-pkgs -f packages="<package> ..."
 ```
 
 It publishes `master`'s version of each named package, reusing a build
-artifact when one exists and building otherwise. With no artifact, it skips a
-package that `edge` already holds at that version for that architecture; bump
-`pkgrel` to publish that one again. Spell the names as the directories under
+artifact when one has more than 7 hours of retention left and building
+otherwise. With no reusable artifact, it skips a package that `edge` already
+holds at that version for that architecture; bump `pkgrel` to publish that one
+again. Spell the names as the directories under
 `pkgbuilds/`: an unknown name is ignored and the run still passes.
 
 A fast-ring package `edge` already holds is not skipped everywhere: every
