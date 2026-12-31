@@ -1,0 +1,1041 @@
+From: Omarchy <omarchy@omacom.io>
+Subject: [PATCH 6/7] linux: add Aurora DRM fdinfo collector and Apple MCC DRAM bandwidth PMU
+
+Port the Aurora DRM client collector and Apple MCC unified memory bandwidth
+telemetry from aurora-silicon/alarm-aurora:
+- Read DRM fdinfo for drm_aurora/aurora cards when agx_stats is absent,
+  reporting engine busy percentage, shared memory residency, clock, and
+  macsmc_hwmon/apple_pmp die temperatures.
+- Open the system-wide apple_mcc perf PMU early in main() via
+  Shared::open_privileged() and immediately drop CAP_PERFMON if held. No file
+  capabilities are required; when unprivileged (Mem::has_bandwidth == false),
+  the DRAM BW meter row and MEM border indicator remain hidden.
+- Add aurora_test covering AuroraDrm parsing/monitoring and AppleBandwidth
+  PMU discovery, rate calculation, row layout, and SoC ratings.
+
+diff --git a/src/btop.cpp b/src/btop.cpp
+index 9b81fb2..36a3a31 100644
+--- a/src/btop.cpp
++++ b/src/btop.cpp
+@@ -833,6 +833,10 @@ static auto configure_tty_mode(std::optional<bool> force_tty) {
+ 
+ 	Global::start_time = time_s();
+ 
++#if defined(__linux__) && defined(__aarch64__)
++	Shared::open_privileged();
++#endif
++
+ 	//? Save real and effective userid's and drop privileges until needed if running with SUID bit set
+ 	Global::real_uid = getuid();
+ 	Global::set_uid = geteuid();
+diff --git a/src/btop_draw.cpp b/src/btop_draw.cpp
+index 44ab323..ee764fc 100644
+--- a/src/btop_draw.cpp
++++ b/src/btop_draw.cpp
+@@ -30,6 +30,7 @@ tab-size = 4
+ 
+ #include "btop_config.hpp"
+ #include "btop_draw.hpp"
++#include "linux/apple_bandwidth.hpp"
+ #include "btop_input.hpp"
+ #include "btop_log.hpp"
+ #include "btop_menu.hpp"
+@@ -559,6 +560,9 @@ namespace Cpu {
+ 	vector<Draw::Graph> graphs_lower;
+ 	Draw::Meter cpu_meter;
+ 	vector<Draw::Meter> gpu_meters;
++	Draw::Meter dram_bw_meter;
++	AppleBandwidth::Row dram_bw_row;
++	AppleBandwidth::Scale dram_bw_scale;
+ 	vector<Draw::Graph> core_graphs;
+ 	vector<Draw::Graph> temp_graphs;
+ 	vector<Draw::Graph> gpu_temp_graphs;
+@@ -730,6 +734,11 @@ namespace Cpu {
+ 			}
+ 			#endif
+ 
++			if (Mem::has_bandwidth) {
++				dram_bw_row = AppleBandwidth::row_layout(b_width - 2);
++				dram_bw_meter = Draw::Meter{dram_bw_row.meter, "cpu"};
++			}
++
+ 			int cpu_meter_width = b_width - (show_temps ? 23 - (b_column_size <= 1 and b_columns == 1 ? 6 : 0) : 11);
+ 			if (show_watts) {
+ 				cpu_meter_width -= 6;
+@@ -910,7 +919,9 @@ namespace Cpu {
+ 	#ifdef GPU_SUPPORT
+ 		n_gpus_to_show = show_gpu ? (gpus.size() - (gpu_always ? 0 : Gpu::shown)) : 0;
+ 	#endif
+-		max_row -= n_gpus_to_show;
++		//? The DRAM traffic row sits below the GPU rows
++		const int dram_bw_rows = Mem::has_bandwidth;
++		max_row -= n_gpus_to_show + dram_bw_rows;
+ 
+ 		auto is_cpu_enabled = [&cpu](const std::int32_t num) -> bool {
+ 			return !cpu.active_cpus.has_value() || std::ranges::find(cpu.active_cpus.value(), num) != cpu.active_cpus.value().end();
+@@ -967,7 +978,7 @@ namespace Cpu {
+ 
+ 		//? Load average
+ 		if (cy < b_height - 1 and cc <= b_columns) {
+-			cy = b_height - 2 - n_gpus_to_show;
++			cy = b_height - 2 - n_gpus_to_show - dram_bw_rows;
+ 
+ 			string load_avg_pre = "Load avg:";
+ 			string load_avg;
+@@ -1028,6 +1039,24 @@ namespace Cpu {
+ 		}
+ 	#endif
+ 
++		//? DRAM traffic
++		if (dram_bw_rows and b_height > 3) {
++			const int room = b_width - 2;
++			out += Mv::to(b_y + b_height - 2, b_x + 1) + Theme::c("main_fg") + Fx::b + string{AppleBandwidth::row_label} + Fx::ub;
++			if (cpu.dram_bw_gbs) {
++				const auto& gbs = *cpu.dram_bw_gbs;
++				const int percent = dram_bw_scale.percent(gbs[0] + gbs[1], Mem::bandwidth_rated_gbs);
++				const string text = AppleBandwidth::row_text(gbs, dram_bw_row, room);
++				if (dram_bw_row.meter) {
++					//? The total takes the meter's colour, like the GPU load
++					out += ' ' + dram_bw_meter(percent) + Theme::g("cpu").at(percent) + text.substr(0, 6)
++						+ Theme::c("main_fg") + text.substr(6);
++				}
++				else out += text;
++			}
++			else out += Theme::c("inactive_fg") + ljust(" N/A", max(0, room - (int)AppleBandwidth::row_label.size()));
++		}
++
+ 		redraw = false;
+ 		return out + Fx::reset;
+ 	}
+@@ -1499,6 +1528,23 @@ namespace Mem {
+ 			if (cy < height - 2) out += Mv::to(y+1+cy, x+1+cx) + divider;
+ 		}
+ 
++		// Keep the RAM and swap rows intact, even beside the disk panel.
++		if (mem.show_bandwidth && mem_width >= 15) {
++			const auto room = static_cast<size_t>(mem_width - 4);
++			string label = "DRAM BW N/A";
++			if (mem.bandwidth_gbs) {
++				const auto [rd, wr] = *mem.bandwidth_gbs;
++				label = fmt::format("DRAM ~{:.1f} GB/s  R {:.1f}  W {:.1f}", rd + wr, rd, wr);
++				if (label.size() > room) label = fmt::format("~{:.1f} GB/s R{:.1f} W{:.1f}", rd + wr, rd, wr);
++				if (label.size() > room) label = fmt::format("BW ~{:.1f} GB/s", rd + wr);
++				if (label.size() > room) label = fmt::format("~{:.1f} GB/s", rd + wr);
++			}
++			if (label.size() > room) label = "DRAM BW N/A";
++			out += Mv::to(y + height - 1, x + 2) + Theme::c("mem_box") + Symbols::title_left_down
++				+ Theme::c(mem.bandwidth_gbs ? "title" : "inactive_fg") + Fx::b + label + Fx::ub
++				+ Theme::c("mem_box") + Symbols::title_right_down + Symbols::h_line * (room - label.size());
++		}
++
+ 		redraw = false;
+ 		return out + Fx::reset;
+ 	}
+@@ -2332,6 +2378,10 @@ namespace Draw {
+ 				Config::getS("show_gpu_info") == "On" ? Gpu::count
+ 				: Config::getS("show_gpu_info") == "Auto" ? Gpu::count - Gpu::shown
+ 				: 0;
++			// and the DRAM traffic row below them
++			gpus_extra_height += Mem::has_bandwidth;
++		#else
++			const int dram_bw_rows = Mem::has_bandwidth;
+ 		#endif
+             const bool show_temp = (Config::getB("check_temp") and got_sensors);
+ 			width = round((double)Term::width * width_p / 100);
+@@ -2344,6 +2394,7 @@ namespace Draw {
+ 			if (height <= Term::height-gpus_extra_height) height += gpus_extra_height;
+ 		#else
+ 			height = max(8, (int)ceil((double)Term::height * (trim(boxes) == "cpu" ? 100 : height_p) / 100));
++			if (height <= Term::height - dram_bw_rows) height += dram_bw_rows;
+ 		#endif
+ 			x = 1;
+ 			y = cpu_bottom ? Term::height - height + 1 : 1;
+@@ -2351,7 +2402,7 @@ namespace Draw {
+ 		#ifdef GPU_SUPPORT
+ 			b_columns = max(2, (int)ceil((double)(Shared::coreCount + 1) / (height - gpus_extra_height - 5)));
+ 		#else
+-			b_columns = max(1, (int)ceil((double)(Shared::coreCount + 1) / (height - 5)));
++			b_columns = max(1, (int)ceil((double)(Shared::coreCount + 1) / (height - dram_bw_rows - 5)));
+ 		#endif
+ 			if (b_columns * (21 + 12 * show_temp) < width - (width / 3)) {
+ 				b_column_size = 2;
+@@ -2374,7 +2425,7 @@ namespace Draw {
+ 			//gpus_extra_height = max(0, gpus_extra_height - 1);
+ 			b_height = min(height - 2, (int)ceil((double)Shared::coreCount / b_columns) + 4 + gpus_extra_height);
+ 		#else
+-			b_height = min(height - 2, (int)ceil((double)Shared::coreCount / b_columns) + 4);
++			b_height = min(height - 2, (int)ceil((double)Shared::coreCount / b_columns) + 4 + dram_bw_rows);
+ 		#endif
+ 
+ 			b_x = x + width - b_width - 1;
+diff --git a/src/btop_shared.hpp b/src/btop_shared.hpp
+index 82e9968..68ecb4d 100644
+--- a/src/btop_shared.hpp
++++ b/src/btop_shared.hpp
+@@ -96,6 +96,12 @@ namespace Shared {
+ 	//* Initialize platform specific needed variables and check for errors
+ 	void init();
+ 
++#if defined(__linux__) && defined(__aarch64__)
++	//* Open the counters that need CAP_PERFMON, then give the capability up.
++	//* The first thing main does, before it reads any argument, variable or file.
++	void open_privileged();
++#endif
++
+ 	extern long coreCount, page_size, clk_tck;
+ 
+ #if defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+@@ -252,6 +258,7 @@ namespace Cpu {
+ 		array<double, 3> load_avg;
+ 		float usage_watts = 0;
+ 		std::optional<std::vector<std::int32_t>> active_cpus;
++		std::optional<std::array<double, 2>> dram_bw_gbs; // DRAM reads and writes, decimal GB/s
+ 	};
+ 
+ 	//* Collect cpu stats and temperatures
+@@ -292,6 +299,12 @@ namespace Mem {
+ 	const array swap_names { "swap_used"s, "swap_free"s };
+ 	extern int disk_ios;
+ 
++	//* The kernel offers DRAM traffic samples. The CPU box shows them as a meter
++	//* row. The memory box shows them on its border when the CPU box is hidden.
++	inline bool has_bandwidth = false;
++	//* The full scale of that meter in decimal GB/s, for chips with a known rating.
++	inline std::optional<double> bandwidth_rated_gbs;
++
+ 	struct disk_info {
+ 		std::filesystem::path dev;
+ 		string name;
+@@ -310,6 +323,8 @@ namespace Mem {
+ 	};
+ 
+ 	struct mem_info {
++		bool show_bandwidth = false;
++		std::optional<std::array<double, 2>> bandwidth_gbs; // DRAM reads and writes, decimal GB/s
+ 		std::unordered_map<string, uint64_t> stats =
+ 			{{"used", 0}, {"available", 0}, {"cached", 0}, {"free", 0},
+ 			{"swap_total", 0}, {"swap_used", 0}, {"swap_free", 0}};
+diff --git a/src/linux/apple_bandwidth.hpp b/src/linux/apple_bandwidth.hpp
+new file mode 100644
+index 0000000..71d706f
+--- /dev/null
++++ b/src/linux/apple_bandwidth.hpp
+@@ -0,0 +1,301 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <charconv>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <filesystem>
++#include <fstream>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <utility>
++
++#if defined(__linux__)
++#include <linux/capability.h>
++#include <linux/perf_event.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++#endif
++
++namespace AppleBandwidth {
++
++// The kernel's apple_mcc PMU counts the bytes read from and written to DRAM,
++// system-wide. Opening system-wide perf events requires CAP_PERFMON, root, or
++// kernel.perf_event_paranoid <= 0; otherwise btop hides the DRAM BW row.
++inline constexpr std::string_view pmu_path = "/sys/bus/event_source/devices/apple_mcc";
++
++struct Pmu {
++	uint32_t type;
++	uint64_t read_config, write_config;
++	int cpu;
++};
++
++// An event description such as "event=0x1".
++inline std::optional<uint64_t> parse_event(std::string_view text) {
++	if (!text.starts_with("event=0x")) return {};
++	text.remove_prefix(8);
++	while (!text.empty() && (text.back() == '\n' || text.back() == ' ')) text.remove_suffix(1);
++	uint64_t config = 0;
++	const auto [last, error] = std::from_chars(text.data(), text.data() + text.size(), config, 16);
++	if (error != std::errc{} || last != text.data() + text.size()) return {};
++	return config;
++}
++
++// The first number of a type file or of a CPU list such as "4-7".
++inline std::optional<uint32_t> parse_first(std::string_view text) {
++	uint32_t value = 0;
++	const auto [last, error] = std::from_chars(text.data(), text.data() + text.size(), value);
++	if (error != std::errc{} || last == text.data()) return {};
++	return value;
++}
++
++inline std::optional<Pmu> find_pmu(const std::filesystem::path& root) {
++	const auto text = [&root](const char* name) {
++		std::ifstream input(root / name);
++		std::string line;
++		std::getline(input, line);
++		return line;
++	};
++	const auto type = parse_first(text("type"));
++	const auto cpu = parse_first(text("cpumask"));
++	const auto read = parse_event(text("events/read_bytes"));
++	const auto write = parse_event(text("events/write_bytes"));
++	if (!type || !cpu || !read || !write) return {};
++	return Pmu{*type, *read, *write, static_cast<int>(*cpu)};
++}
++
++struct Counters {
++	uint64_t time_ns, read_bytes, write_bytes;
++};
++
++// What a read of the event group returns: the number of events, the time
++// they have been counting, then one count each.
++inline std::optional<Counters> parse_group(const std::array<uint64_t, 4>& group, size_t bytes) {
++	if (bytes != sizeof group || group[0] != 2) return {};
++	return Counters{group[1], group[2], group[3]};
++}
++
++#if defined(__linux__)
++// The two counters as one group, so that a read takes them at the same time.
++class Reader {
++	int leader = -1, member = -1;
++
++	static int open_event(const Pmu& pmu, uint64_t config, int group) {
++		perf_event_attr attr{};
++		attr.size = sizeof attr;
++		attr.type = pmu.type;
++		attr.config = config;
++		attr.read_format = PERF_FORMAT_GROUP | PERF_FORMAT_TOTAL_TIME_ENABLED;
++		return syscall(SYS_perf_event_open, &attr, -1, pmu.cpu, group, PERF_FLAG_FD_CLOEXEC);
++	}
++
++public:
++	Reader() = default;
++	Reader(const Reader&) = delete;
++	Reader& operator=(const Reader&) = delete;
++	~Reader() { close(); }
++
++	void close() {
++		if (member >= 0) ::close(member);
++		if (leader >= 0) ::close(leader);
++		leader = member = -1;
++	}
++
++	// False without the PMU or without CAP_PERFMON.
++	bool open(const std::filesystem::path& root) {
++		close();
++		const auto pmu = find_pmu(root);
++		if (!pmu) return false;
++		leader = open_event(*pmu, pmu->read_config, -1);
++		if (leader >= 0) member = open_event(*pmu, pmu->write_config, leader);
++		if (member < 0) close();
++		return leader >= 0;
++	}
++
++	std::optional<Counters> read() const {
++		std::array<uint64_t, 4> group{};
++		if (leader < 0) return {};
++		return parse_group(group, std::max<ssize_t>(0, ::read(leader, group.data(), sizeof group)));
++	}
++};
++
++// Opening the counters is all the capability is for. Give it up afterwards,
++// before any other thread starts. False if it is still held.
++inline bool drop_perfmon() {
++	__user_cap_header_struct header{_LINUX_CAPABILITY_VERSION_3, 0};
++	__user_cap_data_struct data[_LINUX_CAPABILITY_U32S_3]{};
++	const uint32_t bit = 1u << (CAP_PERFMON % 32);
++	auto& word = data[CAP_PERFMON / 32];
++	const auto held = [&] { return ((word.effective | word.permitted | word.inheritable) & bit) != 0; };
++	if (syscall(SYS_capget, &header, data)) return false;
++	if (!held()) return true;
++	word.effective &= ~bit;
++	word.permitted &= ~bit;
++	word.inheritable &= ~bit;
++	if (syscall(SYS_capset, &header, data)) return false;
++	return syscall(SYS_capget, &header, data) == 0 && !held();
++}
++#endif
++
++class Monitor {
++	// Counts over less than this are too noisy to show.
++	static constexpr uint64_t min_interval_ns = 50'000'000;
++
++	std::optional<Counters> previous;
++	std::optional<std::array<double, 2>> rate;
++	unsigned failed = 0;
++
++public:
++	// There is a first sample but no rate yet. One follows after a short wait.
++	bool starting() const { return previous && !rate && !failed; }
++
++	// One byte/ns is one decimal GB/s. The kernel's count of the time the
++	// events have run accounts for irregular refreshes and for suspend. A
++	// refresh that comes too soon after the last keeps its rate. So do up to
++	// two failed reads.
++	std::optional<std::array<double, 2>> update(std::optional<Counters> now) {
++		if (!now) {
++			if (++failed > 2) rate = {};
++			return rate;
++		}
++		failed = 0;
++		if (!previous || now->time_ns < previous->time_ns ||
++		    now->read_bytes < previous->read_bytes || now->write_bytes < previous->write_bytes) {
++			previous = now;
++			return rate = {};
++		}
++		const uint64_t elapsed = now->time_ns - previous->time_ns;
++		if (elapsed < min_interval_ns) return rate;
++		const auto old = std::exchange(previous, now);
++		return rate = std::array{static_cast<double>(now->read_bytes - old->read_bytes) / elapsed,
++		                         static_cast<double>(now->write_bytes - old->write_bytes) / elapsed};
++	}
++};
++
++// The DRAM row of the CPU box: the label, a meter and the total rate, with
++// reads and writes split out when they fit. Field widths are fixed so the
++// meter stays put while the rates change.
++inline constexpr std::string_view row_label = "DRAM BW";
++
++struct Row {
++	int meter = 0;      // meter cells, 0 for none
++	bool split = false; // separate read and write rates
++};
++
++inline Row row_layout(int room) {
++	const int label = row_label.size();
++	if (room >= label + 1 + 5 + 28) return {room - label - 1 - 28, true};
++	if (room >= label + 1 + 3 + 11) return {room - label - 1 - 11, false};
++	return {};
++}
++
++// Everything after the label and the meter, as wide as the room that is left.
++inline std::string row_text(const std::array<double, 2>& gbs, Row row, int room) {
++	const auto rate = [](double value, bool left = false) {
++		char text[16];
++		std::snprintf(text, sizeof text, value < 999.95 ? (left ? "%-5.1f" : "%5.1f") : (left ? "%-5.0f" : "%5.0f"),
++		              std::min(value, 99999.));
++		return std::string(text);
++	};
++	const double total = gbs[0] + gbs[1];
++	std::string text = ' ' + rate(total) + " GB/s";
++	if (row.split) text += "  R " + rate(gbs[0], true) + " W " + rate(gbs[1], true);
++	if (row.meter) return text;
++
++	const size_t width = std::max<int>(0, room - row_label.size());
++	if (text.size() > width) {
++		char compact[16];
++		std::snprintf(compact, sizeof compact, " %.0fG", std::min(total, 99999.));
++		text = compact;
++	}
++	if (text.size() > width) return std::string(width, ' ');
++	return std::string(width - text.size(), ' ') + text;
++}
++
++// The unified memory bandwidth Apple publishes for each chip, in decimal GB/s.
++// The kernel reports no ceiling, so this is the meter's full scale. A row
++// applies when its name is in the machine's devicetree compatible list and
++// the installed memory is within its limit. The first such row wins. Apple
++// rates some chips lower in their smallest memory configuration, and the M5
++// Pro, Max and Ultra share one chip name, so those go by board.
++struct Rating {
++	std::string_view compatible;
++	unsigned max_mem_gib; // 0 for any installed memory
++	double gbs;
++};
++
++inline constexpr Rating ratings[] = {
++	// Apple gives no figure for M1. This is LPDDR4X-4266 on a 128-bit bus,
++	// which fits the ratios Apple quotes for later chips.
++	{"apple,t8103", 0, 68},   // M1
++	{"apple,t6000", 0, 200},  // M1 Pro
++	{"apple,t6001", 0, 400},  // M1 Max
++	{"apple,t6002", 0, 800},  // M1 Ultra
++	{"apple,t8112", 0, 100},  // M2
++	{"apple,t6020", 0, 200},  // M2 Pro
++	{"apple,t6021", 0, 400},  // M2 Max
++	{"apple,t6022", 0, 800},  // M2 Ultra
++	{"apple,t8122", 0, 100},  // M3
++	{"apple,t6030", 0, 150},  // M3 Pro
++	{"apple,t6034", 0, 300},  // M3 Max, 14-core CPU
++	{"apple,t6031", 0, 400},  // M3 Max, 16-core CPU
++	{"apple,t6032", 0, 819},  // M3 Ultra
++	{"apple,t8132", 0, 120},  // M4
++	{"apple,t6040", 0, 273},  // M4 Pro
++	{"apple,t6041", 40, 410}, // M4 Max, 36 GB
++	{"apple,t6041", 0, 546},  // M4 Max
++	{"apple,t8140", 0, 60},   // A18 Pro
++	{"apple,t8142", 0, 153},  // M5
++	{"apple,j714s", 0, 307},  // M5 Pro
++	{"apple,j716s", 0, 307},
++	{"apple,j873s", 0, 307},
++	{"apple,k114s", 0, 307},
++	{"apple,k116s", 0, 307},
++	{"apple,j714c", 40, 460}, // M5 Max, 36 GB
++	{"apple,j716c", 40, 460},
++	{"apple,j775c", 40, 460},
++	{"apple,k114c", 40, 460},
++	{"apple,k116c", 40, 460},
++	{"apple,j714c", 0, 614},  // M5 Max
++	{"apple,j716c", 0, 614},
++	{"apple,j775c", 0, 614},
++	{"apple,k114c", 0, 614},
++	{"apple,k116c", 0, 614},
++	{"apple,j775d", 0, 1200}, // M5 Ultra
++	{"apple,t8152", 20, 153}, // M6, 16 GB
++	{"apple,t8152", 0, 170},  // M6
++};
++
++// compatible is the content of /proc/device-tree/compatible: names that each
++// end in a NUL.
++inline std::optional<double> rated_gbs(std::string_view compatible, uint64_t mem_bytes) {
++	for (const auto& rating : ratings) {
++		if (rating.max_mem_gib && mem_bytes > uint64_t{rating.max_mem_gib} << 30) continue;
++		for (size_t start = 0; start < compatible.size();) {
++			const size_t end = std::min(compatible.find('\0', start), compatible.size());
++			if (compatible.substr(start, end - start) == rating.compatible) return rating.gbs;
++			start = end + 1;
++		}
++	}
++	return {};
++}
++
++// The meter's full scale is the chip's rating. The sampled estimate can
++// briefly exceed it, so the meter clamps. A machine without a rating gets the
++// highest rate seen so far, and the floor keeps idle traffic from filling it.
++class Scale {
++	double peak = 50;
++
++public:
++	int percent(double gbs, std::optional<double> rated = {}) {
++		if (rated) return std::clamp<long>(std::lround(gbs * 100 / *rated), 0, 100);
++		peak = std::max(peak, gbs);
++		return std::clamp<long>(std::lround(gbs * 100 / peak), 0, 100);
++	}
++};
++
++} // namespace AppleBandwidth
+diff --git a/src/linux/aurora_drm.hpp b/src/linux/aurora_drm.hpp
+new file mode 100644
+index 0000000..00482a8
+--- /dev/null
++++ b/src/linux/aurora_drm.hpp
+@@ -0,0 +1,111 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <charconv>
++#include <chrono>
++#include <cmath>
++#include <cstdint>
++#include <istream>
++#include <limits>
++#include <optional>
++#include <sstream>
++#include <string>
++#include <unordered_map>
++
++namespace AuroraDrm {
++
++struct Client {
++	uint64_t id = 0;
++	std::array<std::optional<uint64_t>, 3> busy_ns;
++	std::optional<long long> resident;
++	std::optional<unsigned> clock_mhz;
++};
++
++inline std::optional<Client> parse(std::istream& input) {
++	Client client;
++	bool driver = false, id = false;
++	std::string line;
++	while (std::getline(input, line)) {
++		if (!line.starts_with("drm-")) continue;
++		std::istringstream fields(line);
++		std::string key, value, unit, extra;
++		if (!(fields >> key >> value)) continue;
++		if (key == "drm-driver:") {
++			if (driver || (value != "aurora-agx" && value != "aurora") || fields >> extra) return {};
++			driver = true;
++			continue;
++		}
++		uint64_t number;
++		const auto end = value.data() + value.size();
++		auto [last, error] = std::from_chars(value.data(), end, number);
++		if (error != std::errc{} || last != end) continue;
++		fields >> unit;
++		if (fields >> extra) continue;
++		if (key == "drm-client-id:" && unit.empty()) {
++			if (id) return {};
++			id = true;
++			client.id = number;
++		} else if (key == "drm-resident-system:") {
++			// DRM prints exact multiples in KiB/MiB and zero without a unit.
++			const int shift = unit.empty() || unit == "B" ? 0 : unit == "KiB" ? 10 :
++				unit == "MiB" ? 20 : unit == "GiB" ? 30 : -1;
++			if (shift >= 0 && number <= (uint64_t(std::numeric_limits<long long>::max()) >> shift))
++				client.resident = number << shift;
++		} else if (unit == "ns") {
++			if (key == "drm-engine-render:" || key == "drm-engine-fragment:") client.busy_ns[0] = number;
++			if (key == "drm-engine-compute:") client.busy_ns[1] = number;
++			if (key == "drm-engine-tiling:" || key == "drm-engine-vertex:") client.busy_ns[2] = number;
++		} else if (unit == "Hz" && (key == "drm-curfreq-render:" || key == "drm-curfreq-fragment:") && number <= 100'000'000'000ULL) {
++			// All engines share a clock. A gated GPU reports 0 Hz.
++			client.clock_mhz = (number + 500'000) / 1'000'000;
++		}
++	}
++	if (input.bad() || !driver || !id) return {};
++	return client;
++}
++
++using Clients = std::unordered_map<uint64_t, Client>;
++using Clock = std::chrono::steady_clock;
++
++struct Sample {
++	std::optional<long long> resident, percent;
++	std::optional<unsigned> clock_mhz;
++};
++
++class Monitor {
++	Clients previous;
++	Clock::time_point last{};
++public:
++	Sample update(Clients current, Clock::time_point now) {
++		Sample result;
++		const auto elapsed = std::chrono::duration<double, std::nano>(now - last).count();
++		std::array<double, 3> busy{};
++		bool measured = false, have_memory = !current.empty();
++		long long bytes = 0;
++		for (const auto& [id, client] : current) {
++			if (client.resident && *client.resident <= std::numeric_limits<long long>::max() - bytes)
++				bytes += *client.resident;
++			else have_memory = false;
++			result.clock_mhz = std::max(result.clock_mhz, client.clock_mhz);
++			auto old = previous.find(id);
++			if (old == previous.end()) continue;
++			for (size_t i = 0; i < busy.size(); ++i) {
++				auto a = old->second.busy_ns[i], b = client.busy_ns[i];
++				if (!a || !b || *b < *a) continue;
++				busy[i] += *b - *a;
++				measured = true;
++			}
++		}
++		// Engines may overlap. Report the busiest engine over visible clients.
++		if (measured && elapsed > 0)
++			result.percent = std::llround(std::min(100., *std::max_element(busy.begin(), busy.end()) * 100 / elapsed));
++		if (have_memory) result.resident = bytes;
++		previous = std::move(current);
++		last = now;
++		return result;
++	}
++};
++
++} // namespace AuroraDrm
+diff --git a/src/linux/btop_collect.cpp b/src/linux/btop_collect.cpp
+index 5279c9c..e1f382c 100644
+--- a/src/linux/btop_collect.cpp
++++ b/src/linux/btop_collect.cpp
+@@ -55,10 +55,12 @@ tab-size = 4
+ #include "../btop_log.hpp"
+ #include "../btop_shared.hpp"
+ #include "../btop_tools.hpp"
++#include "apple_bandwidth.hpp"
+ #include "cpu_sensors.hpp"
+ 
+ #if defined(GPU_SUPPORT)
+ 	#include "agx_stats.hpp"
++	#include "aurora_drm.hpp"
+ #endif
+ 
+ #if defined(GPU_SUPPORT) && defined(INTEL_GPU_SUPPORT)
+@@ -344,11 +346,38 @@ namespace Mem {
+ 	double old_uptime;
+ }
+ 
++namespace AppleBandwidth {
++	Reader reader;
++
++	//? One monitor serves the CPU box or, when that is hidden, the memory box
++	auto sample() -> std::optional<std::array<double, 2>> {
++		static Monitor monitor;
++		auto rate = monitor.update(reader.read());
++		// A rate needs two samples some time apart. Wait for the second at
++		// startup, so that the first frame already shows one.
++		if (monitor.starting()) {
++			sleep_ms(60);
++			rate = monitor.update(reader.read());
++		}
++		return rate;
++	}
++}
++
+ namespace Shared {
+ 
+ 	fs::path procPath, passwd_path;
+ 	long pageSize, clkTck, coreCount;
+ 
++#if defined(__aarch64__)
++	void open_privileged() {
++		Mem::has_bandwidth = AppleBandwidth::reader.open(AppleBandwidth::pmu_path);
++		if (not AppleBandwidth::drop_perfmon()) {
++			AppleBandwidth::reader.close();
++			Mem::has_bandwidth = false;
++		}
++	}
++#endif
++
+ 	void init() {
+ 
+ 		//? Shared global variables init
+@@ -381,6 +410,10 @@ namespace Shared {
+ 			Logger::warning("Could not get system clock ticks per second. Defaulting to 100, processes cpu usage might be incorrect.");
+ 		}
+ 
++		//? DRAM traffic on Apple unified memory, shown in the CPU or the memory box
++		if (Mem::has_bandwidth)
++			Mem::bandwidth_rated_gbs = AppleBandwidth::rated_gbs(readfile("/proc/device-tree/compatible", ""), Mem::get_totalMem());
++
+ 		//? Init for namespace Cpu
+ 		Cpu::current_cpu.core_percent.insert(Cpu::current_cpu.core_percent.begin(), Shared::coreCount, {});
+ 		Cpu::current_cpu.temp.insert(Cpu::current_cpu.temp.begin(), Shared::coreCount + 1, {});
+@@ -1170,6 +1203,9 @@ namespace Cpu {
+ 			Logger::error("failed to get load averages");
+ 		}
+ 
++		if (Mem::has_bandwidth and Cpu::shown)
++			cpu.dram_bw_gbs = AppleBandwidth::sample();
++
+ 		ifstream cread;
+ 
+ 		try {
+@@ -2272,9 +2308,85 @@ namespace Gpu {
+ 	}
+ 
+ 	namespace Agx {
++		struct drm_device {
++			size_t index;
++			vector<string> nodes;
++			AuroraDrm::Monitor monitor;
++			HwmonTempSensors sensors;
++		};
++		vector<drm_device> drm_devices;
++
++		static void collect_drm(drm_device& device) {
++			AuroraDrm::Clients clients;
++			// Only read fdinfo for this card's primary and render nodes. A DRM
++			// file can have many descriptors, even across process boundaries.
++			std::error_code ec;
++			fs::directory_iterator pid(Shared::procPath, ec), end;
++			for (; !ec && pid != end; pid.increment(ec)) {
++				if (!std::isdigit(static_cast<unsigned char>(pid->path().filename().native()[0]))) continue;
++				std::error_code fd_error;
++				fs::directory_iterator fd(pid->path() / "fd", fd_error);
++				for (; !fd_error && fd != end; fd.increment(fd_error)) {
++					char target[64];
++					const auto n = readlink(fd->path().c_str(), target, sizeof(target));
++					if (n <= 0 || rng::find(device.nodes, std::string_view(target, n)) == device.nodes.end()) continue;
++					ifstream info(pid->path() / "fdinfo" / fd->path().filename());
++					if (auto client = AuroraDrm::parse(info)) clients.try_emplace(client->id, *client);
++				}
++			}
++			auto sample = device.monitor.update(std::move(clients), AuroraDrm::Clock::now());
++			auto& gpu = gpus[device.index];
++			if (sample.percent.has_value() != gpu.gpu_utilization_valid) {
++				for (size_t i = 0; i < Gpu::redraw.size(); ++i) Gpu::redraw[i] = true;
++				Cpu::redraw = true;
++			}
++			gpu.gpu_utilization_valid = sample.percent.has_value();
++			if (sample.percent) gpu.gpu_percent.at("gpu-totals").push_back(*sample.percent);
++			gpu.mem_used = sample.resident.value_or(-1);
++			if (sample.clock_mhz) gpu.supported_functions.gpu_clock = true;
++			gpu.gpu_clock_speed = sample.clock_mhz.value_or(0);
++			gpu.gpu_clock_valid = gpu.gpu_clock_speed > 0;
++			if (gpu.supported_functions.temp_info) {
++				if (auto temp = device.sensors.read_max_celsius()) gpu.temp.push_back(*temp);
++			}
++		}
++
++		static void init_drm(const fs::path& path, const string& card) {
++			if (gpus.size() >= 6) return; // gpu0 through gpu5
++			drm_device device{gpus.size(), {"/dev/dri/" + card}, {}, HwmonTempSensors::discover()};
++			std::error_code ec;
++			fs::directory_iterator node(path / "drm", ec), end;
++			for (; !ec && node != end; node.increment(ec)) {
++				const auto name = node->path().filename().string();
++				if (name.starts_with("renderD")) device.nodes.push_back("/dev/dri/" + name);
++			}
++			auto& gpu = gpus.emplace_back();
++			gpu_names.resize(gpus.size());
++			gpu_names[device.index] = "Apple AGX (Aurora)";
++			gpu.supported_functions = {
++				.gpu_utilization = true, .mem_utilization = false,
++				.gpu_clock = false, .mem_clock = false,
++				.pwr_usage = false, .pwr_state = false, .temp_info = false,
++				.mem_total = false, .mem_used = true,
++				.pcie_txrx = false, .encoder_utilization = false, .decoder_utilization = false,
++			};
++			if (auto temp = device.sensors.read_max_celsius()) {
++				gpu.supported_functions.temp_info = true;
++				gpu.temp_max = 100;
++				gpu.temp = {*temp};
++			}
++			gpu.mem_is_shared = true;
++			gpu.gpu_utilization_valid = false;
++			gpu.gpu_percent.at("gpu-totals").push_back(0);
++			collect_drm(device);
++			drm_devices.push_back(std::move(device));
++			Logger::info("Aurora DRM client accounting: {}", card);
++		}
++
+ 		bool init() {
+ 			if (initialized) return false;
+ 			devices.clear();
++			drm_devices.clear();
+ 
+ 			const std::filesystem::path drm_root("/sys/class/drm");
+ 			std::error_code ec;
+@@ -2288,8 +2400,14 @@ namespace Gpu {
+ 				if (ec) break;
+ 				if (not Asysfs::is_card_node(entry.path().filename().string())) continue;
+ 				const auto dev = entry.path() / "device";
+-				if (std::filesystem::exists(dev / "agx_stats", ec)) {
++				std::error_code agx_ec;
++				if (std::filesystem::exists(dev / "agx_stats", agx_ec)) {
+ 					card_devices.push_back(dev);
++				} else {
++					std::error_code error;
++					const auto driver = fs::read_symlink(dev / "driver", error).filename();
++					if (!error && (driver == "drm_aurora" || driver == "aurora"))
++						init_drm(dev, entry.path().filename().string());
+ 				}
+ 			}
+ 			std::sort(card_devices.begin(), card_devices.end());
+@@ -2316,10 +2434,7 @@ namespace Gpu {
+ 			}
+ 
+ 			device_count = static_cast<uint32_t>(devices.size());
+-			if (device_count == 0) {
+-				Logger::debug("apple agx: no agx_stats found in /sys/class/drm");
+-				return false;
+-			}
++			if (device_count == 0 && drm_devices.empty()) return false;
+ 
+ 			const auto dt_compat = slurp_file("/proc/device-tree/compatible").value_or("");
+ 			slice_offset = gpus.size();
+@@ -2331,7 +2446,7 @@ namespace Gpu {
+ 			}
+ 
+ 			initialized = true;
+-			Logger::info("Using drm/asahi agx_stats for {} Apple GPU(s)", device_count);
++			if (device_count) Logger::info("Using drm/asahi agx_stats for {} Apple GPU(s)", device_count);
+ 			Agx::collect<1>(gpus.data() + slice_offset);
+ 			return true;
+ 		}
+@@ -2339,6 +2454,7 @@ namespace Gpu {
+ 		bool shutdown() {
+ 			if (not initialized) return false;
+ 			devices.clear();
++			drm_devices.clear();
+ 			device_count = 0;
+ 			slice_offset = 0;
+ 			initialized = false;
+@@ -2347,6 +2463,7 @@ namespace Gpu {
+ 
+ 		template <bool is_init> bool collect(gpu_info* gpus_slice) {
+ 			if (not initialized) return false;
++			if (!is_init) for (auto& drm : drm_devices) collect_drm(drm);
+ 			for (uint32_t i = 0; i < device_count; ++i) {
+ 				const bool valid = gpus_slice[i].gpu_utilization_valid;
+ 				devices[i].collect_into(gpus_slice[i], gpu_pwr_total_max, is_init);
+@@ -2498,6 +2615,11 @@ namespace Mem {
+ 		auto totalMem = get_totalMem();
+ 		auto& mem = current_mem;
+ 
++		//? The CPU box shows the DRAM traffic when it can; hide when unprivileged/absent
++		mem.show_bandwidth = Mem::has_bandwidth and not Cpu::shown;
++		if (mem.show_bandwidth)
++			mem.bandwidth_gbs = AppleBandwidth::sample();
++
+ 		mem.stats.at("swap_total") = 0;
+ 
+ 		//? Read ZFS ARC info from /proc/spl/kstat/zfs/arcstats
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index b92a95c..1028eff 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -18,3 +18,8 @@ target_link_libraries(btop_test libbtop_test)
+ 
+ include(GoogleTest)
+ gtest_discover_tests(btop_test)
++
++if(LINUX)
++  add_executable(aurora_test aurora.cpp)
++  add_test(NAME aurora COMMAND aurora_test)
++endif()
+diff --git a/tests/aurora.cpp b/tests/aurora.cpp
+new file mode 100644
+index 0000000..210c50a
+--- /dev/null
++++ b/tests/aurora.cpp
+@@ -0,0 +1,153 @@
++// SPDX-License-Identifier: Apache-2.0
++#undef NDEBUG
++#include "../src/linux/apple_bandwidth.hpp"
++#include "../src/linux/aurora_drm.hpp"
++#include <cassert>
++#include <cstdlib>
++#include <fstream>
++#include <string_view>
++
++int main() {
++	using namespace AuroraDrm;
++	using namespace std::chrono_literals;
++	auto read_client = [](const char* data) {
++		std::istringstream input(data);
++		return AuroraDrm::parse(input);
++	};
++	auto a = read_client("pos: 0\ndrm-driver: aurora-agx\ndrm-client-id: 7\n"
++		"drm-engine-render: 500 ns\ndrm-engine-tiling: 100 ns\ndrm-engine-compute: 0 ns\n"
++		"drm-curfreq-render: 1620000000 Hz\ndrm-resident-system: 241104 KiB\n");
++	assert(a && a->clock_mhz == 1620 && a->resident == 241104 * 1024);
++	auto b = read_client("drm-driver: aurora\ndrm-client-id: 8\ndrm-engine-fragment: 900 ns\n"
++		"drm-engine-vertex: 200 ns\ndrm-resident-system: 49449600\n");
++	assert(b && !b->clock_mhz && b->resident == 49449600);
++	assert(!read_client("drm-driver: apple-drm\ndrm-client-id: 4\n"));
++	assert(!read_client("drm-driver: aurora-agx\ndrm-client-id: -1\n"));
++	assert(!read_client("drm-driver: aurora-agx\ndrm-client-id: 1\ndrm-client-id: 2\n"));
++	auto bad = read_client("drm-driver: aurora-agx\ndrm-client-id: 4\ndrm-engine-render: 3 ms\n"
++		"drm-resident-system: 9223372036854775807 MiB\ndrm-curfreq-render: 15 kHz\n");
++	assert(bad && !bad->resident && !bad->busy_ns[0] && !bad->clock_mhz);
++	Monitor monitor;
++	auto t = Clock::time_point{};
++	Clients clients;
++	for (auto c : {*a, *a, *b}) clients.try_emplace(c.id, c);
++	auto first = monitor.update(clients, t);
++	assert(!first.percent && first.resident == *a->resident + *b->resident);
++	*clients.at(7).busy_ns[0] += 250'000'000;
++	*clients.at(8).busy_ns[0] += 50'000'000;
++	*clients.at(7).busy_ns[2] += 200'000'000;
++	assert(monitor.update(clients, t += 500ms).percent == 60);
++	clients.erase(7);
++	assert(monitor.update(clients, t += 1s).percent == 0);
++	assert(!monitor.update({}, t += 1s).resident);
++	assert(!monitor.update(clients, t += 1s).percent);
++	clients.at(8).busy_ns = {0, {}, 0};
++	assert(!monitor.update(clients, t += 1s).percent);
++	clients.at(8).busy_ns[1] = 100;
++	clients.at(8).busy_ns[0] = 2'000'000'000;
++	assert(monitor.update(clients, t += 1s).percent == 100);
++
++	namespace fs = std::filesystem;
++	auto temp = (fs::temp_directory_path() / "btop-pmu-XXXXXX").string();
++	assert(mkdtemp(temp.data()));
++	const fs::path root(temp);
++	assert(!AppleBandwidth::find_pmu(root));
++	fs::create_directories(root / "events");
++	std::ofstream(root / "type") << "12\n";
++	std::ofstream(root / "cpumask") << "4-7\n";
++	std::ofstream(root / "events/read_bytes") << "event=0x0\n";
++	assert(!AppleBandwidth::find_pmu(root)); // no write event
++	std::ofstream(root / "events/write_bytes") << "event=0x1\n";
++	const auto pmu = AppleBandwidth::find_pmu(root);
++	assert(pmu && pmu->type == 12 && pmu->cpu == 4 && pmu->read_config == 0 && pmu->write_config == 1);
++	AppleBandwidth::Reader reader;
++	assert(!reader.open(root / "missing") && !reader.read());
++	fs::remove_all(root);
++	assert(AppleBandwidth::parse_event("event=0x1f\n") == 0x1fu);
++	assert(!AppleBandwidth::parse_event("event=1") && !AppleBandwidth::parse_event("event=0x"));
++	assert(!AppleBandwidth::parse_event("event=0x1,umask=2") && !AppleBandwidth::parse_event(""));
++	assert(AppleBandwidth::parse_first("0\n") == 0u && AppleBandwidth::parse_first("12") == 12u);
++	assert(!AppleBandwidth::parse_first("") && !AppleBandwidth::parse_first("x"));
++
++	// A group read is the event count, the time counted and one count each.
++	assert(!AppleBandwidth::parse_group({2, 10, 100, 0}, 24));
++	assert(!AppleBandwidth::parse_group({1, 10, 100, 0}, 32));
++	AppleBandwidth::Monitor bandwidth;
++	auto sample = [&bandwidth](uint64_t time_ns, uint64_t read, uint64_t written) {
++		return bandwidth.update(AppleBandwidth::parse_group({2, time_ns, read, written}, 32));
++	};
++	const auto failed = [&bandwidth] { return bandwidth.update({}); };
++	assert(!bandwidth.starting() && !sample(10, 100, 0) && bandwidth.starting());
++	assert(!sample(10'000'010, 4000, 0) && bandwidth.starting()); // too soon for a rate
++	auto rates = sample(500'000'010, 125'000'000'100, 6'250'000'000);
++	assert(rates && (*rates)[0] == 250. && (*rates)[1] == 12.5 && !bandwidth.starting());
++	rates = sample(510'000'010, 135'000'000'100, 6'250'000'000); // too soon: keep the rate
++	assert(rates && (*rates)[0] == 250. && (*rates)[1] == 12.5);
++	rates = sample(1'000'000'010, 135'000'000'100, 6'250'000'000); // counted from the last rate
++	assert(rates && (*rates)[0] == 20. && !(*rates)[1]);
++	rates = failed(); // unreadable
++	assert(rates && (*rates)[0] == 20. && !bandwidth.starting());
++	assert(failed() && !failed() && !bandwidth.starting()); // gone after two
++	rates = sample(2'000'000'010, 135'000'000'100, 7'250'000'000); // same counts after failed reads
++	assert(rates && !(*rates)[0] && (*rates)[1] == 1.);
++	assert(!sample(2'100'000'010, 0, 0) && bandwidth.starting()); // counts restarted
++	rates = sample(2'200'000'010, 100'000'000, 0);
++	assert(rates && (*rates)[0] == 1. && !(*rates)[1]);
++
++	// The CPU box row: label, meter and rates always fill the room exactly.
++	const std::array rates_gbs{540.04, 2.56};
++	for (int room = 15; room <= 120; ++room) {
++		const auto row = AppleBandwidth::row_layout(room);
++		const auto text = AppleBandwidth::row_text(rates_gbs, row, room);
++		const size_t used = AppleBandwidth::row_label.size() + (row.meter ? 1 + row.meter : 0) + text.size();
++		assert(used == static_cast<size_t>(room));
++		assert(row.meter == 0 || row.meter >= 3);
++	}
++	auto row = AppleBandwidth::row_layout(63);
++	assert(row.split && row.meter == 27);
++	assert(AppleBandwidth::row_text(rates_gbs, row, 63) == " 542.6 GB/s  R 540.0 W 2.6  ");
++	row = AppleBandwidth::row_layout(27);
++	assert(!row.split && row.meter == 8);
++	assert(AppleBandwidth::row_text(rates_gbs, row, 27) == " 542.6 GB/s");
++	assert(AppleBandwidth::row_text({1234.5, 0.}, row, 27) == "  1234 GB/s");
++	row = AppleBandwidth::row_layout(18);
++	assert(!row.meter && AppleBandwidth::row_text(rates_gbs, row, 18) == " 542.6 GB/s");
++	row = AppleBandwidth::row_layout(15);
++	assert(!row.meter && AppleBandwidth::row_text(rates_gbs, row, 15) == "    543G");
++
++	// Without a rating the meter is full at the highest rate seen, and idle
++	// traffic stays low.
++	AppleBandwidth::Scale scale;
++	assert(scale.percent(1.) == 2 && scale.percent(25.) == 50);
++	assert(scale.percent(500.) == 100 && scale.percent(125.) == 25 && scale.percent(0.) == 0);
++
++	// A rating fixes the full scale. Estimates above it clamp and do not
++	// change the scale used without a rating.
++	assert(scale.percent(153.5, 614.) == 25 && scale.percent(700., 614.) == 100);
++	assert(scale.percent(0., 614.) == 0 && scale.percent(250.) == 50);
++
++	// Ratings go by chip, by board where chips share a name, and by installed
++	// memory where Apple rates the smallest configuration lower. The kernel
++	// reports a little less memory than is installed.
++	using namespace std::string_view_literals;
++	const uint64_t gib = 1ull << 30;
++	const auto rated = AppleBandwidth::rated_gbs;
++	assert(rated("apple,j313\0apple,t8103\0apple,arm-platform\0"sv, 15 * gib) == 68.);
++	assert(rated("apple,j713\0apple,t8132\0apple,arm-platform\0"sv, 23 * gib) == 120.);
++	assert(rated("apple,j716c\0apple,t6050\0apple,arm-platform\0"sv, 125 * gib) == 614.);
++	assert(rated("apple,j716c\0apple,t6050\0apple,arm-platform\0"sv, 35 * gib) == 460.);
++	assert(rated("apple,j716s\0apple,t6050\0apple,arm-platform\0"sv, 47 * gib) == 307.);
++	assert(rated("apple,j714s\0apple,t6050\0apple,arm-platform\0"sv, 23 * gib) == 307.);
++	assert(rated("apple,j775d\0apple,t6050\0apple,arm-platform\0"sv, 250 * gib) == 1200.);
++	assert(rated("apple,j616c\0apple,t6041\0apple,arm-platform\0"sv, 35 * gib) == 410.);
++	assert(rated("apple,j616c\0apple,t6041\0apple,arm-platform\0"sv, 47 * gib) == 546.);
++	assert(rated("apple,j804\0apple,t8152\0apple,arm-platform\0"sv, 15 * gib) == 153.);
++	assert(rated("apple,j804\0apple,t8152\0apple,arm-platform\0"sv, 23 * gib) == 170.);
++	assert(rated("apple,j514m\0apple,t6034\0apple,arm-platform\0"sv, 94 * gib) == 300.);
++	assert(rated("apple,j516c\0apple,t6031\0apple,arm-platform\0"sv, 47 * gib) == 400.);
++	assert(rated("apple,t8103"sv, 15 * gib) == 68.);
++	// Unknown boards and chips, and names that only share a prefix, have none.
++	assert(!rated("apple,j999c\0apple,t6050\0apple,arm-platform\0"sv, 125 * gib));
++	assert(!rated("apple,j999\0apple,t81320\0apple,arm-platform\0"sv, 23 * gib));
++	assert(!rated("apple,j999\0apple,t810\0"sv, 23 * gib) && !rated(""sv, 0));
++}
