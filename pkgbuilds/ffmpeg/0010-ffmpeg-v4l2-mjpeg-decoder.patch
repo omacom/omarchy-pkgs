@@ -64,23 +64,159 @@ index 88c4463..84b7f87 100644
      case V4L2_COLORSPACE_470_SYSTEM_M: return AVCOL_SPC_FCC;
      case V4L2_COLORSPACE_470_SYSTEM_BG: return AVCOL_SPC_BT470BG;
 diff --git a/libavcodec/v4l2_context.c b/libavcodec/v4l2_context.c
-index 5c2693b..847f82e 100644
+index 5c2693b..59ae091 100644
 --- a/libavcodec/v4l2_context.c
 +++ b/libavcodec/v4l2_context.c
-@@ -409,6 +409,12 @@ dequeue:
- #endif
+@@ -188,6 +188,13 @@ static int v4l2_handle_event(V4L2Context *ctx)
+     }
+ 
+     if (evt.type == V4L2_EVENT_EOS) {
++        if (s->output.av_codec_id == AV_CODEC_ID_MJPEG && s->mjpeg_in_flight > 0) {
++            /* Drivers such as apple-jpeg and mxc-jpeg queue V4L2_EVENT_EOS before
++             * the final CAPTURE buffer becomes readable; finish delivering
++             * in-flight frames before marking capture done. */
++            s->mjpeg_eos = 1;
++            return 0;
++        }
+         ctx->done = 1;
+         return 0;
+     }
+@@ -307,21 +314,31 @@ static V4L2Buffer* v4l2_dequeue_v4l2buf(V4L2Context *ctx, int timeout)
+     }
+ 
+ start:
+-    if (V4L2_TYPE_IS_OUTPUT(ctx->type))
+-        pfd.events =  POLLOUT | POLLWRNORM;
+-    else {
+-        /* no need to listen to requests for more input while draining */
+-        if (ctx_to_m2mctx(ctx)->draining)
+-            pfd.events =  POLLIN | POLLRDNORM | POLLPRI;
+-    }
++    {
++        V4L2m2mContext *s = ctx_to_m2mctx(ctx);
++        int eff_timeout = (!V4L2_TYPE_IS_OUTPUT(ctx->type) && s->mjpeg_eos && timeout < 0) ?
++                          1000 : timeout;
++
++        if (V4L2_TYPE_IS_OUTPUT(ctx->type))
++            pfd.events = POLLOUT | POLLWRNORM;
++        else if (s->draining || s->mjpeg_eos)
++            /* no need to listen to requests for more input while draining */
++            pfd.events = POLLIN | POLLRDNORM | POLLPRI;
++        else
++            pfd.events = POLLIN | POLLRDNORM | POLLPRI | POLLOUT | POLLWRNORM;
+ 
+-    for (;;) {
+-        ret = poll(&pfd, 1, timeout);
+-        if (ret > 0)
+-            break;
+-        if (errno == EINTR)
+-            continue;
+-        return NULL;
++        for (;;) {
++            ret = poll(&pfd, 1, eff_timeout);
++            if (ret > 0)
++                break;
++            if (ret < 0 && errno == EINTR)
++                continue;
++            if (ret == 0 && !V4L2_TYPE_IS_OUTPUT(ctx->type) && s->mjpeg_eos) {
++                ctx->done = 1;
++                s->mjpeg_in_flight = 0;
++            }
++            return NULL;
++        }
+     }
+ 
+     /* 0. handle errors */
+@@ -371,7 +388,7 @@ start:
+             /* the driver is ready to accept more input; instead of waiting for the capture
+              * buffer to complete we return NULL so input can proceed (we are single threaded)
+              */
+-            if (pfd.revents & (POLLOUT | POLLWRNORM))
++            if (!ctx_to_m2mctx(ctx)->mjpeg_eos && (pfd.revents & (POLLOUT | POLLWRNORM)))
+                 return NULL;
          }
  
+@@ -396,17 +413,61 @@ dequeue:
+             return NULL;
+         }
+ 
+-        if (ctx_to_m2mctx(ctx)->draining && !V4L2_TYPE_IS_OUTPUT(ctx->type)) {
++        if (!V4L2_TYPE_IS_OUTPUT(ctx->type)) {
++            V4L2m2mContext *s = ctx_to_m2mctx(ctx);
+             int bytesused = V4L2_TYPE_IS_MULTIPLANAR(buf.type) ?
+                             buf.m.planes[0].bytesused : buf.bytesused;
+-            if (bytesused == 0) {
+-                ctx->done = 1;
++            int is_mjpeg = s->output.av_codec_id == AV_CODEC_ID_MJPEG;
++
++            if (is_mjpeg && (buf.flags & V4L2_BUF_FLAG_ERROR) && bytesused == 0 &&
++                s->mjpeg_in_flight > 0) {
++                /* Failed MJPEG job (e.g. apple-jpeg aj_finish): no pixel payload.
++                 * Requeue this CAPTURE buffer and keep draining subsequent JPEGs;
++                 * only mark capture done if LAST is set or EOS already arrived. */
++                avbuf = &ctx->buffers[buf.index];
++                avbuf->status = V4L2BUF_AVAILABLE;
++                avbuf->buf = buf;
++                if (V4L2_TYPE_IS_MULTIPLANAR(ctx->type)) {
++                    memcpy(avbuf->planes, planes, sizeof(planes));
++                    avbuf->buf.m.planes = avbuf->planes;
++                }
++                s->mjpeg_in_flight--;
++#ifdef V4L2_BUF_FLAG_LAST
++                if (buf.flags & V4L2_BUF_FLAG_LAST)
++                    ctx->done = 1;
++#endif
++                if (s->mjpeg_eos && s->mjpeg_in_flight == 0)
++                    ctx->done = 1;
++                if (!ctx->done && !s->reinit && ctx->streamon)
++                    ff_v4l2_buffer_enqueue(avbuf);
++                if (!ctx->done && timeout != 0 && (s->mjpeg_in_flight > 0 || s->draining))
++                    goto start;
+                 return NULL;
+             }
++
++            if (s->draining) {
++                if (bytesused == 0) {
++                    ctx->done = 1;
++                    return NULL;
++                }
+ #ifdef V4L2_BUF_FLAG_LAST
+-            if (buf.flags & V4L2_BUF_FLAG_LAST)
+-                ctx->done = 1;
++                if (buf.flags & V4L2_BUF_FLAG_LAST)
++                    ctx->done = 1;
+ #endif
++            }
++
++            if (is_mjpeg) {
++                if (s->mjpeg_in_flight > 0)
++                    s->mjpeg_in_flight--;
++                if (s->mjpeg_eos && s->mjpeg_in_flight == 0)
++                    ctx->done = 1;
++            }
++        }
++
 +        if (V4L2_TYPE_IS_OUTPUT(ctx->type) && (buf.flags & V4L2_BUF_FLAG_ERROR) &&
 +            ctx->av_codec_id == AV_CODEC_ID_MJPEG) {
 +            av_log(logger(ctx), AV_LOG_ERROR, "the driver could not decode an image\n");
 +            ctx_to_m2mctx(ctx)->refused++;
-+        }
-+
+         }
+ 
          avbuf = &ctx->buffers[buf.index];
-         avbuf->status = V4L2BUF_AVAILABLE;
-         avbuf->buf = buf;
-@@ -562,10 +568,14 @@ static int v4l2_get_coded_format(V4L2Context* ctx, uint32_t *p)
+@@ -419,6 +480,12 @@ dequeue:
+         return avbuf;
+     }
+ 
++    if (!V4L2_TYPE_IS_OUTPUT(ctx->type) &&
++        ctx_to_m2mctx(ctx)->mjpeg_eos &&
++        ctx_to_m2mctx(ctx)->mjpeg_in_flight > 0 &&
++        !ctx->done && timeout != 0)
++        goto start;
++
+     return NULL;
+ }
+ 
+@@ -562,10 +629,14 @@ static int v4l2_get_coded_format(V4L2Context* ctx, uint32_t *p)
          if (fdesc.pixelformat == v4l2_fmt)
              break;
  
@@ -96,7 +232,21 @@ index 5c2693b..847f82e 100644
  
      return 0;
  }
-@@ -651,8 +661,12 @@ int ff_v4l2_context_dequeue_frame(V4L2Context* ctx, AVFrame* frame, int timeout)
+@@ -644,6 +715,13 @@ int ff_v4l2_context_dequeue_frame(V4L2Context* ctx, AVFrame* frame, int timeout)
+ {
+     V4L2Buffer *avbuf;
+ 
++    if (ctx->done) {
++        /* collect the last packets, some may have been refused */
++        while (v4l2_dequeue_v4l2buf(&ctx_to_m2mctx(ctx)->output, 0))
++            ;
++        return AVERROR_EOF;
++    }
++
+     /*
+      * timeout=-1 blocks until:
+      *  1. decoded frame available
+@@ -651,8 +729,12 @@ int ff_v4l2_context_dequeue_frame(V4L2Context* ctx, AVFrame* frame, int timeout)
       */
      avbuf = v4l2_dequeue_v4l2buf(ctx, timeout);
      if (!avbuf) {
@@ -111,21 +261,25 @@ index 5c2693b..847f82e 100644
          return AVERROR(EAGAIN);
      }
 diff --git a/libavcodec/v4l2_m2m.h b/libavcodec/v4l2_m2m.h
-index 4ba33dc..36eb23b 100644
+index 4ba33dc..672949e 100644
 --- a/libavcodec/v4l2_m2m.h
 +++ b/libavcodec/v4l2_m2m.h
-@@ -58,6 +58,9 @@ typedef struct V4L2m2mContext {
+@@ -58,6 +58,13 @@ typedef struct V4L2m2mContext {
      int draining;
      AVPacket buf_pkt;
  
 +    /* MJPEG decoding: images the driver refused, not reported to the caller yet */
 +    int refused;
++    /* MJPEG decoding: packets queued to OUTPUT whose CAPTURE buffer is still pending */
++    int mjpeg_in_flight;
++    /* MJPEG decoding: V4L2_EVENT_EOS received while CAPTURE buffers were still in flight */
++    int mjpeg_eos;
 +
      /* Reference to a frame. Only used during encoding */
      AVFrame *frame;
  
 diff --git a/libavcodec/v4l2_m2m_dec.c b/libavcodec/v4l2_m2m_dec.c
-index 829ebea..94c000d 100644
+index 829ebea..3af1b64 100644
 --- a/libavcodec/v4l2_m2m_dec.c
 +++ b/libavcodec/v4l2_m2m_dec.c
 @@ -81,6 +81,13 @@ static int v4l2_try_start(AVCodecContext *avctx)
@@ -142,26 +296,7 @@ index 829ebea..94c000d 100644
      }
  
      /* 4. init the capture context now that we have the capture format */
-@@ -123,6 +130,18 @@ static int v4l2_prepare_decoder(V4L2m2mContext *s)
-         }
-     }
- 
-+    /*
-+     * apple-jpeg marks the last buffer with V4L2_BUF_FLAG_LAST; its EOS event
-+     * can arrive just before that buffer and end the stream one image early.
-+     * Keep V4L2_EVENT_EOS subscribed for all other MJPEG V4L2 drivers.
-+     */
-+    if (s->avctx->codec_id == AV_CODEC_ID_MJPEG) {
-+        struct v4l2_capability cap = { 0 };
-+        if (!ioctl(s->fd, VIDIOC_QUERYCAP, &cap) &&
-+            !strcmp((const char *)cap.driver, "apple-jpeg"))
-+            return 0;
-+    }
-+
-     memset(&sub, 0, sizeof(sub));
-     sub.type = V4L2_EVENT_EOS;
-     ret = ioctl(s->fd, VIDIOC_SUBSCRIBE_EVENT, &sub);
-@@ -133,6 +152,19 @@ static int v4l2_prepare_decoder(V4L2m2mContext *s)
+@@ -133,6 +140,19 @@ static int v4l2_prepare_decoder(V4L2m2mContext *s)
      return 0;
  }
  
@@ -181,7 +316,7 @@ index 829ebea..94c000d 100644
  static int v4l2_receive_frame(AVCodecContext *avctx, AVFrame *frame)
  {
      V4L2m2mContext *s = ((V4L2m2mPriv*)avctx->priv_data)->context;
-@@ -140,6 +172,11 @@ static int v4l2_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+@@ -140,6 +160,11 @@ static int v4l2_receive_frame(AVCodecContext *avctx, AVFrame *frame)
      V4L2Context *const output = &s->output;
      int ret;
  
@@ -193,7 +328,16 @@ index 829ebea..94c000d 100644
      if (!s->buf_pkt.size) {
          ret = ff_decode_get_packet(avctx, &s->buf_pkt);
          if (ret < 0) {
-@@ -172,7 +209,7 @@ static int v4l2_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+@@ -154,6 +179,8 @@ static int v4l2_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+         goto dequeue;
+ 
+     ret = ff_v4l2_context_enqueue_packet(output, &s->buf_pkt);
++    if (ret == 0 && avctx->codec_id == AV_CODEC_ID_MJPEG && s->buf_pkt.size)
++        s->mjpeg_in_flight++;
+     if (ret < 0 && ret != AVERROR(EAGAIN))
+         goto fail;
+ 
+@@ -172,7 +199,7 @@ static int v4l2_receive_frame(AVCodecContext *avctx, AVFrame *frame)
      }
  
  dequeue:
@@ -202,7 +346,7 @@ index 829ebea..94c000d 100644
  fail:
      av_packet_unref(&s->buf_pkt);
      return ret;
-@@ -282,4 +319,5 @@ M2MDEC(h263,  "H.263", AV_CODEC_ID_H263,       NULL);
+@@ -282,4 +309,5 @@ M2MDEC(h263,  "H.263", AV_CODEC_ID_H263,       NULL);
  M2MDEC(vc1 ,  "VC1",   AV_CODEC_ID_VC1,        NULL);
  M2MDEC(vp8,   "VP8",   AV_CODEC_ID_VP8,        NULL);
  M2MDEC(vp9,   "VP9",   AV_CODEC_ID_VP9,        NULL);

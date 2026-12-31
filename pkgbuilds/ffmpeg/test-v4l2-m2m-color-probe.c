@@ -79,6 +79,9 @@ struct mock_fd_state {
     int cap_ready;
     int async_pending;
     int out_done_avail;
+    int out_err_pending;
+    int cap_err_pending;
+    int eos_event_pending;
     int stop_sent;
     int cap_next_idx;
 };
@@ -97,6 +100,11 @@ static int g_dec_srgb_601;
 static int g_mjpeg_stop_einval;
 static int g_mjpeg_async_delay;
 static int g_mjpeg_other_driver;
+static int g_mjpeg_eos_before_frame;
+static int g_mjpeg_eos_only_no_last;
+static int g_mjpeg_next_pkt_error;
+static int g_mjpeg_poll_stale_eintr;
+static int g_mjpeg_poll_timeout_hits;
 static int g_mjpeg_dec_restarts;
 static int g_mjpeg_eos_sub_hits;
 static int g_dec_cap_qbuf_hits;
@@ -159,6 +167,11 @@ static void reset_observations(void)
     g_mjpeg_stop_einval = 0;
     g_mjpeg_async_delay = 0;
     g_mjpeg_other_driver = 0;
+    g_mjpeg_eos_before_frame = 0;
+    g_mjpeg_eos_only_no_last = 0;
+    g_mjpeg_next_pkt_error = 0;
+    g_mjpeg_poll_stale_eintr = 0;
+    g_mjpeg_poll_timeout_hits = 0;
     g_mjpeg_dec_restarts = 0;
     g_mjpeg_eos_sub_hits = 0;
     g_dec_cap_qbuf_hits = 0;
@@ -350,6 +363,22 @@ int poll(struct pollfd *fds, nfds_t nfds, int timeout)
         struct mock_fd_state *st = get_mock_fd(fds[i].fd);
         if (st) {
             short re = 0;
+            /* Simulate stale errno == EINTR on a poll() == 0 timeout. */
+            if (st->kind == DEV_MJPEG_DEC && g_mjpeg_poll_stale_eintr &&
+                timeout > 0 && (fds[i].events & (POLLIN | POLLRDNORM)) &&
+                !(fds[i].events & (POLLOUT | POLLWRNORM))) {
+                g_mjpeg_poll_timeout_hits++;
+                fds[i].revents = 0;
+                errno = EINTR;
+                return 0;
+            }
+            /* Deliver POLLPRI (V4L2_EVENT_EOS) alone first before async frame
+             * completes (NXP mxc-jpeg / apple-jpeg ordering). */
+            if (st->kind == DEV_MJPEG_DEC && st->eos_event_pending &&
+                (fds[i].events & POLLPRI)) {
+                fds[i].revents = POLLPRI;
+                return 1;
+            }
             /* Simulate async MJPEG decode completing only on a non-zero
              * CAPTURE-only wait (not on timeout==0 or POLLOUT-inclusive poll). */
             if (st->kind == DEV_MJPEG_DEC && st->async_pending > 0 &&
@@ -359,7 +388,8 @@ int poll(struct pollfd *fds, nfds_t nfds, int timeout)
                 st->cap_ready++;
             }
             if ((fds[i].events & (POLLIN | POLLRDNORM)) &&
-                ((st->cap_ready > 0 && st->cap_in_driver > 0) || st->stop_sent))
+                (((st->cap_ready > 0 || st->cap_err_pending > 0) && st->cap_in_driver > 0) ||
+                 (st->stop_sent && !g_mjpeg_eos_only_no_last)))
                 re |= (POLLIN | POLLRDNORM);
             if ((fds[i].events & (POLLOUT | POLLWRNORM)) && st->out_done_avail > 0)
                 re |= (POLLOUT | POLLWRNORM);
@@ -475,9 +505,9 @@ static int handle_mock_ioctl(struct mock_fd_state *st, unsigned long req, void *
             snprintf((char *)cap->card, sizeof(cap->card), "Apple ProRes");
         } else if (st->kind == DEV_MJPEG_DEC) {
             snprintf((char *)cap->driver, sizeof(cap->driver), "%s",
-                     g_mjpeg_other_driver ? "other-mjpeg" : "apple-jpeg");
+                     g_mjpeg_other_driver ? "mxc-jpeg" : "apple-jpeg");
             snprintf((char *)cap->card, sizeof(cap->card), "%s",
-                     g_mjpeg_other_driver ? "Other MJPEG decoder" : "Apple JPEG decoder");
+                     g_mjpeg_other_driver ? "NXP MXC JPEG decoder" : "Apple JPEG decoder");
         } else if (st->kind == DEV_RGB_DEC) {
             snprintf((char *)cap->driver, sizeof(cap->driver), "bcm2835-codec");
             snprintf((char *)cap->card, sizeof(cap->card), "Mock RGB Dec");
@@ -824,7 +854,13 @@ static int handle_mock_ioctl(struct mock_fd_state *st, unsigned long req, void *
             st->out_done_avail++;
             if (st->kind == DEV_NV12M_H264_ENC)
                 g_nv12m_qbuf_hits++;
-            if (st->kind == DEV_MJPEG_DEC && g_mjpeg_async_delay)
+            if (st->kind == DEV_MJPEG_DEC && g_mjpeg_next_pkt_error) {
+                /* Failed MJPEG job (apple-jpeg aj_finish contract): both OUTPUT
+                 * and CAPTURE carry V4L2_BUF_FLAG_ERROR, CAPTURE bytesused==0. */
+                g_mjpeg_next_pkt_error = 0;
+                st->out_err_pending++;
+                st->cap_err_pending++;
+            } else if (st->kind == DEV_MJPEG_DEC && g_mjpeg_async_delay)
                 st->async_pending++;
             else if (st->kind == DEV_H264_DEC || st->kind == DEV_RGB_DEC || st->kind == DEV_MJPEG_DEC)
                 st->cap_ready++;
@@ -846,13 +882,29 @@ static int handle_mock_ioctl(struct mock_fd_state *st, unsigned long req, void *
             st->out_done_avail--;
             buf->index = 0;
             buf->flags = 0;
+            if (st->out_err_pending > 0) {
+                st->out_err_pending--;
+                buf->flags = V4L2_BUF_FLAG_ERROR;
+            }
             return 0;
         } else {
+            if (st->cap_err_pending > 0 && st->cap_in_driver > 0) {
+                st->cap_err_pending--;
+                st->cap_in_driver--;
+                buf->index = (uint32_t)(st->cap_next_idx++ & 1);
+                buf->flags = V4L2_BUF_FLAG_ERROR;
+                if (V4L2_TYPE_IS_MULTIPLANAR(buf->type) && buf->m.planes) {
+                    buf->length = 1;
+                    buf->m.planes[0].bytesused = 0;
+                    buf->m.planes[0].length = 16384;
+                }
+                return 0;
+            }
             if (st->cap_ready > 0 && st->cap_in_driver > 0) {
                 st->cap_ready--;
                 st->cap_in_driver--;
                 buf->index = (uint32_t)(st->cap_next_idx++ & 1);
-                buf->flags = st->stop_sent ? V4L2_BUF_FLAG_LAST : 0;
+                buf->flags = (st->stop_sent && !g_mjpeg_eos_only_no_last) ? V4L2_BUF_FLAG_LAST : 0;
                 if (V4L2_TYPE_IS_MULTIPLANAR(buf->type) && buf->m.planes) {
                     buf->length = 1;
                     buf->m.planes[0].bytesused = g_dec_undersized_cap ? 100 : 6144;
@@ -860,7 +912,7 @@ static int handle_mock_ioctl(struct mock_fd_state *st, unsigned long req, void *
                 }
                 return 0;
             }
-            if (st->stop_sent) {
+            if (st->stop_sent && !g_mjpeg_eos_only_no_last) {
                 st->stop_sent = 0;
                 buf->index = 0;
                 buf->flags = V4L2_BUF_FLAG_LAST;
@@ -895,6 +947,8 @@ static int handle_mock_ioctl(struct mock_fd_state *st, unsigned long req, void *
                 return -1;
             }
             st->stop_sent = 1;
+            if (g_mjpeg_eos_before_frame || g_mjpeg_eos_only_no_last)
+                st->eos_event_pending = 1;
         }
         return 0;
     }
@@ -903,6 +957,17 @@ static int handle_mock_ioctl(struct mock_fd_state *st, unsigned long req, void *
         if (st->kind == DEV_MJPEG_DEC && sub && sub->type == V4L2_EVENT_EOS)
             g_mjpeg_eos_sub_hits++;
         return 0;
+    }
+    case VIDIOC_DQEVENT: {
+        struct v4l2_event *ev = arg;
+        memset(ev, 0, sizeof(*ev));
+        if (st->eos_event_pending) {
+            st->eos_event_pending = 0;
+            ev->type = V4L2_EVENT_EOS;
+            return 0;
+        }
+        errno = ENOENT;
+        return -1;
     }
     case VIDIOC_S_PARM:
         return 0;
@@ -1054,11 +1119,13 @@ static int test_h264_bt709_limited(void)
     return 0;
 }
 
-static int test_h264_full_range_rejected_on_apple_ave(void)
+static int test_h264_full_range_preserves_stock_sfmt(void)
 {
-    /* Even when apple-ave echoes V4L2_QUANTIZATION_FULL_RANGE on S_FMT,
-     * h264_v4l2m2m must reject AVCOL_RANGE_JPEG on cap.driver == "apple-ave"
-     * so pre-VUI kernels cannot emit unsignaled full-range H.264 bitstreams. */
+    /* Direct API callers opening h264_v4l2m2m with AVCOL_RANGE_JPEG must remain
+     * identical to upstream FFmpeg 9.1: open succeeds (no regression for callers)
+     * and S_FMT(OUTPUT) does NOT inject V4L2_QUANTIZATION_FULL_RANGE (avoiding
+     * unsignaled full-range bitstreams on apple-ave and affected bcm2835-codec
+     * firmware) while still clearing stale apple-jpeg probe colorimetry. */
     reset_observations();
     g_ave_accept_full_range = 1;
     const AVCodec *codec = avcodec_find_encoder_by_name("h264_v4l2m2m");
@@ -1074,27 +1141,19 @@ static int test_h264_full_range_rejected_on_apple_ave(void)
 
     int ret = avcodec_open2(ctx, codec, NULL);
     avcodec_free_context(&ctx);
-    CHECK(ret == AVERROR(EINVAL),
-          "expected EINVAL for full-range h264_v4l2m2m on apple-ave, got %d (%s)",
-          ret, av_err2str(ret));
-    CHECK(g_ave_s_fmt_out_hits == 0,
-          "full-range h264_v4l2m2m configured apple-ave (%d S_FMT hits)",
-          g_ave_s_fmt_out_hits);
-    printf("PASS: test_h264_full_range_rejected_on_apple_ave\n");
-    return 0;
-}
+    CHECK(ret == 0, "full-range h264_v4l2m2m on apple-ave unexpectedly failed: %s",
+          av_err2str(ret));
+    CHECK(g_ave_s_fmt_out_hits > 0 &&
+          g_ave_last_s_fmt_out_in.fmt.pix_mp.quantization != V4L2_QUANTIZATION_FULL_RANGE,
+          "full-range h264_v4l2m2m injected FULL_RANGE on apple-ave S_FMT (qt=%u)",
+          g_ave_last_s_fmt_out_in.fmt.pix_mp.quantization);
 
-static int test_h264_full_range_allowed_on_bcm2835(void)
-{
-    /* Non-Apple drivers that signal full-range H.264 (such as Raspberry Pi's
-     * bcm2835-codec) must NOT be blocked by the apple-ave guard. */
+    /* Same invariant on single-planar bcm2835-codec (no unverified full-range H.264). */
     reset_observations();
     g_ave_driver_bcm2835 = 1;
     g_ave_mplane = 0;
     g_ave_accept_full_range = 1;
-    g_enable_limited_first = 1; /* limited-only encoder skipped before bcm2835-codec */
-    const AVCodec *codec = avcodec_find_encoder_by_name("h264_v4l2m2m");
-    AVCodecContext *ctx = avcodec_alloc_context3(codec);
+    ctx = avcodec_alloc_context3(codec);
     ctx->width = 1280;
     ctx->height = 720;
     ctx->pix_fmt = AV_PIX_FMT_NV12;
@@ -1104,16 +1163,15 @@ static int test_h264_full_range_allowed_on_bcm2835(void)
     ctx->color_trc = AVCOL_TRC_IEC61966_2_1;
     ctx->color_range = AVCOL_RANGE_JPEG;
 
-    int ret = avcodec_open2(ctx, codec, NULL);
+    ret = avcodec_open2(ctx, codec, NULL);
     avcodec_free_context(&ctx);
-    CHECK(ret == 0,
-          "full-range h264_v4l2m2m on bcm2835-codec failed: %s", av_err2str(ret));
-    CHECK(g_limited_probe_hits > 0 && g_ave_s_fmt_out_hits > 0,
-          "did not skip limited encoder to bcm2835-codec");
-    CHECK(g_ave_last_s_fmt_out_in.fmt.pix.priv == V4L2_PIX_FMT_PRIV_MAGIC &&
-          g_ave_last_s_fmt_out_in.fmt.pix.quantization == V4L2_QUANTIZATION_FULL_RANGE,
-          "bcm2835-codec full-range h264 S_FMT mismatch");
-    printf("PASS: test_h264_full_range_allowed_on_bcm2835\n");
+    CHECK(ret == 0, "full-range h264_v4l2m2m on bcm2835-codec unexpectedly failed: %s",
+          av_err2str(ret));
+    CHECK(g_ave_s_fmt_out_hits > 0 &&
+          g_ave_last_s_fmt_out_in.fmt.pix.quantization != V4L2_QUANTIZATION_FULL_RANGE,
+          "full-range h264_v4l2m2m injected FULL_RANGE on bcm2835-codec S_FMT (qt=%u)",
+          g_ave_last_s_fmt_out_in.fmt.pix.quantization);
+    printf("PASS: test_h264_full_range_preserves_stock_sfmt\n");
     return 0;
 }
 
@@ -1688,34 +1746,186 @@ static int test_mjpeg_normal_eof_stop_failure(void)
     return 0;
 }
 
-static int test_mjpeg_eos_subscription_driver_gated(void)
+static int test_mjpeg_eos_before_last_frame_and_eos_only(void)
 {
-    /* 1. apple-jpeg must skip V4L2_EVENT_EOS subscription */
+    uint8_t j64[32];
+    size_t l64;
+    make_minimal_jpeg(j64, &l64, 64, 64);
+
+    /* 1. NXP mxc-jpeg / apple-jpeg ordering: V4L2_EVENT_EOS (POLLPRI) arrives
+     * BEFORE the final CAPTURE buffer becomes readable (POLLIN). Both drivers
+     * subscribe to V4L2_EVENT_EOS, defer EOF while mjpeg_in_flight > 0, deliver
+     * the final frame, and return AVERROR_EOF immediately afterward. */
+    for (int other = 0; other <= 1; other++) {
+        reset_observations();
+        g_mjpeg_other_driver = other;
+        g_mjpeg_async_delay = 1;
+        g_mjpeg_eos_before_frame = 1;
+        g_mjpeg_eos_only_no_last = 1;
+
+        const AVCodec *codec = avcodec_find_decoder_by_name("mjpeg_v4l2m2m");
+        CHECK(codec != NULL, "mjpeg_v4l2m2m decoder not found");
+        AVCodecContext *ctx = avcodec_alloc_context3(codec);
+        ctx->coded_width = 64;
+        ctx->coded_height = 64;
+        CHECK(avcodec_open2(ctx, codec, NULL) == 0, "mjpeg open failed (other=%d)", other);
+        CHECK(g_mjpeg_eos_sub_hits == 1,
+              "driver (other=%d) did not subscribe to V4L2_EVENT_EOS (hits=%d)",
+              other, g_mjpeg_eos_sub_hits);
+
+        AVPacket *pkt = av_packet_alloc();
+        AVFrame *frame = av_frame_alloc();
+        pkt->data = j64;
+        pkt->size = (int)l64;
+
+        CHECK(avcodec_send_packet(ctx, pkt) == 0, "send async jpeg failed (other=%d)", other);
+        CHECK(avcodec_send_packet(ctx, NULL) == 0, "send EOF failed (other=%d)", other);
+        CHECK(avcodec_receive_frame(ctx, frame) == 0,
+              "early V4L2_EVENT_EOS dropped final MJPEG frame (other=%d)", other);
+        av_frame_unref(frame);
+        CHECK(avcodec_receive_frame(ctx, frame) == AVERROR_EOF,
+              "expected AVERROR_EOF after final MJPEG frame (other=%d)", other);
+
+        av_frame_free(&frame);
+        av_packet_free(&pkt);
+        avcodec_free_context(&ctx);
+    }
+
+    /* 2. EOS-only MJPEG driver with 0 frames in flight when V4L2_EVENT_EOS arrives
+     * (no V4L2_BUF_FLAG_LAST): still terminates cleanly with AVERROR_EOF. */
     reset_observations();
-    g_mjpeg_other_driver = 0;
+    g_mjpeg_other_driver = 1;
+    g_mjpeg_eos_only_no_last = 1;
     const AVCodec *codec = avcodec_find_decoder_by_name("mjpeg_v4l2m2m");
-    CHECK(codec != NULL, "mjpeg_v4l2m2m decoder not found");
     AVCodecContext *ctx = avcodec_alloc_context3(codec);
     ctx->coded_width = 64;
     ctx->coded_height = 64;
-    CHECK(avcodec_open2(ctx, codec, NULL) == 0, "apple-jpeg mjpeg open failed");
+    CHECK(avcodec_open2(ctx, codec, NULL) == 0, "eos-only mjpeg open failed");
+    AVPacket *pkt = av_packet_alloc();
+    AVFrame *frame = av_frame_alloc();
+    pkt->data = j64;
+    pkt->size = (int)l64;
+    CHECK(avcodec_send_packet(ctx, pkt) == 0, "eos-only send frame failed");
+    CHECK(avcodec_receive_frame(ctx, frame) == 0, "eos-only receive frame failed");
+    av_frame_unref(frame);
+    CHECK(avcodec_send_packet(ctx, NULL) == 0, "eos-only send EOF failed");
+    CHECK(avcodec_receive_frame(ctx, frame) == AVERROR_EOF,
+          "eos-only driver with 0 in-flight frames did not return AVERROR_EOF");
+    av_frame_free(&frame);
+    av_packet_free(&pkt);
     avcodec_free_context(&ctx);
-    CHECK(g_mjpeg_eos_sub_hits == 0,
-          "apple-jpeg subscribed to V4L2_EVENT_EOS (%d times)", g_mjpeg_eos_sub_hits);
 
-    /* 2. Non-Apple MJPEG V4L2 driver must still subscribe to V4L2_EVENT_EOS */
+    printf("PASS: test_mjpeg_eos_before_last_frame_and_eos_only\n");
+    return 0;
+}
+
+static int test_mjpeg_poll_eintr_timeout_no_hang(void)
+{
+    /* Stale errno == EINTR before poll() == 0 timeout must NOT loop forever. */
     reset_observations();
-    g_mjpeg_other_driver = 1;
-    ctx = avcodec_alloc_context3(codec);
+    g_mjpeg_stop_einval = 1;
+    g_mjpeg_async_delay = 1;
+    g_mjpeg_poll_stale_eintr = 1;
+    const AVCodec *codec = avcodec_find_decoder_by_name("mjpeg_v4l2m2m");
+    AVCodecContext *ctx = avcodec_alloc_context3(codec);
     ctx->coded_width = 64;
     ctx->coded_height = 64;
-    CHECK(avcodec_open2(ctx, codec, NULL) == 0, "other-mjpeg open failed");
-    avcodec_free_context(&ctx);
-    CHECK(g_mjpeg_eos_sub_hits == 1,
-          "non-Apple MJPEG driver did not subscribe to V4L2_EVENT_EOS (hits=%d)",
-          g_mjpeg_eos_sub_hits);
+    CHECK(avcodec_open2(ctx, codec, NULL) == 0, "mjpeg open failed");
 
-    printf("PASS: test_mjpeg_eos_subscription_driver_gated\n");
+    uint8_t j64[32];
+    size_t l64;
+    make_minimal_jpeg(j64, &l64, 64, 64);
+    AVPacket *pkt = av_packet_alloc();
+    AVFrame *frame = av_frame_alloc();
+    pkt->data = j64;
+    pkt->size = (int)l64;
+
+    CHECK(avcodec_send_packet(ctx, pkt) == 0, "send async jpeg failed");
+    CHECK(avcodec_send_packet(ctx, NULL) == 0, "send EOF failed");
+    int ret = avcodec_receive_frame(ctx, frame);
+    CHECK(ret == AVERROR_EOF,
+          "expected AVERROR_EOF on stale-EINTR poll timeout, got %d (%s)",
+          ret, av_err2str(ret));
+    CHECK(g_mjpeg_poll_timeout_hits == 1,
+          "expected exactly 1 bounded poll timeout, got %d",
+          g_mjpeg_poll_timeout_hits);
+
+    av_frame_free(&frame);
+    av_packet_free(&pkt);
+    avcodec_free_context(&ctx);
+    printf("PASS: test_mjpeg_poll_eintr_timeout_no_hang\n");
+    return 0;
+}
+
+static int test_mjpeg_error_empty_cap_does_not_drop_next_frame(void)
+{
+    /* Failed JPEG #1 produces V4L2_BUF_FLAG_ERROR on BOTH OUTPUT and CAPTURE
+     * (CAPTURE bytesused == 0, no V4L2_BUF_FLAG_LAST), followed by valid async
+     * JPEG #2. Must NOT double-decrement mjpeg_in_flight or end drain early on
+     * bytesused == 0: valid JPEG #2 must be delivered, followed by INVALIDDATA
+     * and EOF. Verify both STOP-failure (capture_only_poll) and normal STOP. */
+    uint8_t j64[32];
+    size_t l64;
+    make_minimal_jpeg(j64, &l64, 64, 64);
+
+    for (int stop_fails = 0; stop_fails <= 1; stop_fails++) {
+        reset_observations();
+        g_mjpeg_stop_einval = stop_fails;
+        g_mjpeg_async_delay = 1;
+
+        const AVCodec *codec = avcodec_find_decoder_by_name("mjpeg_v4l2m2m");
+        AVCodecContext *ctx = avcodec_alloc_context3(codec);
+        ctx->coded_width = 64;
+        ctx->coded_height = 64;
+        CHECK(avcodec_open2(ctx, codec, NULL) == 0,
+              "mjpeg open failed (stop_fails=%d)", stop_fails);
+
+        AVPacket *pkt = av_packet_alloc();
+        AVFrame *frame = av_frame_alloc();
+        pkt->data = j64;
+        pkt->size = (int)l64;
+
+        /* Prime queues with a sync frame first, then queue Bad #1 + Async Valid #2 + EOF. */
+        g_mjpeg_async_delay = 0;
+        CHECK(avcodec_send_packet(ctx, pkt) == 0, "send prime frame failed");
+        CHECK(avcodec_receive_frame(ctx, frame) == 0, "receive prime frame failed");
+        av_frame_unref(frame);
+
+        g_mjpeg_async_delay = 1;
+        g_mjpeg_next_pkt_error = 1;
+        CHECK(avcodec_send_packet(ctx, pkt) == 0,
+              "send bad jpeg #1 failed (stop_fails=%d)", stop_fails);
+        CHECK(avcodec_send_packet(ctx, pkt) == 0,
+              "send valid async jpeg #2 failed (stop_fails=%d)", stop_fails);
+        CHECK(avcodec_send_packet(ctx, NULL) == 0,
+              "send EOF failed (stop_fails=%d)", stop_fails);
+
+        int got_valid = 0, got_invalid = 0, got_eof = 0;
+        for (int i = 0; i < 6; i++) {
+            int r = avcodec_receive_frame(ctx, frame);
+            if (r == 0) {
+                got_valid++;
+                av_frame_unref(frame);
+            } else if (r == AVERROR_INVALIDDATA) {
+                got_invalid++;
+            } else if (r == AVERROR_EOF) {
+                got_eof = 1;
+                break;
+            } else {
+                CHECK(0, "unexpected receive_frame=%d (%s) (stop_fails=%d)",
+                      r, av_err2str(r), stop_fails);
+            }
+        }
+        CHECK(got_valid == 1 && got_invalid == 1 && got_eof == 1,
+              "bad+valid drain mismatch (stop_fails=%d): valid=%d invalid=%d eof=%d",
+              stop_fails, got_valid, got_invalid, got_eof);
+
+        av_frame_free(&frame);
+        av_packet_free(&pkt);
+        avcodec_free_context(&ctx);
+    }
+
+    printf("PASS: test_mjpeg_error_empty_cap_does_not_drop_next_frame\n");
     return 0;
 }
 
@@ -1824,8 +2034,7 @@ int main(void)
 
     failed += test_h264_untagged_after_stale_probe();
     failed += test_h264_bt709_limited();
-    failed += test_h264_full_range_rejected_on_apple_ave();
-    failed += test_h264_full_range_allowed_on_bcm2835();
+    failed += test_h264_full_range_preserves_stock_sfmt();
     failed += test_hevc_and_h264_partial_and_display_p3();
     failed += test_hevc_full_range_rejected_fails();
     failed += test_multi_encoder_skips_limited_and_nv12_only();
@@ -1836,7 +2045,9 @@ int main(void)
     failed += test_mjpeg_quality_qscale_vs_global();
     failed += test_mjpeg_size_change_invalid_sof_and_stop_failure();
     failed += test_mjpeg_normal_eof_stop_failure();
-    failed += test_mjpeg_eos_subscription_driver_gated();
+    failed += test_mjpeg_eos_before_last_frame_and_eos_only();
+    failed += test_mjpeg_poll_eintr_timeout_no_hang();
+    failed += test_mjpeg_error_empty_cap_does_not_drop_next_frame();
     failed += test_capture_buffer_too_small_no_stale_buf0();
     failed += test_rgb_vs_ycbcr_srgb_601_colorspace();
 
@@ -1844,6 +2055,6 @@ int main(void)
         fprintf(stderr, "FAILED: %d test(s)\n", failed);
         return 1;
     }
-    printf("ALL 20 V4L2 M2M BEHAVIORAL TESTS PASSED\n");
+    printf("ALL 21 V4L2 M2M BEHAVIORAL TESTS PASSED\n");
     return 0;
 }
