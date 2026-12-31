@@ -343,6 +343,11 @@ a local checkout.
    still published by a recipe on `master` is refused. Package files stay in
    the bucket: nothing references them once the entries are gone.
 
+   When retiring a shadowed dependency from `rc` or `stable` requires
+   promoting rebuilt consumers in the same database write, pass
+   `-f retire="<pkgbase-or-split-pkgname> ..."` to `promote.yml` instead of
+   running `unpublish.yml` separately.
+
 ### Promote a channel
 
 Edge collects every merge; rc and stable move only when someone promotes
@@ -352,6 +357,7 @@ them. Run **Promote channel** from the Actions tab, or:
 gh workflow run promote.yml -R omacom/omarchy-pkgs -f direction="edge -> rc"
 gh workflow run promote.yml -R omacom/omarchy-pkgs -f direction="edge -> rc" -f dry_run=true   # plan only
 gh workflow run promote.yml -R omacom/omarchy-pkgs -f direction="rc -> stable" -f packages="<pkgbase> ..."
+gh workflow run promote.yml -R omacom/omarchy-pkgs -f direction="edge -> rc" -f retire="<pkgbase> ..."
 ```
 
 For each architecture, `bin/promote-channel` moves every pkgbase the source
@@ -372,9 +378,11 @@ files server-side inside R2, splices the verified source metadata entries into
 the destination databases, and publishes each architecture in one slot. A publishing run holds the publish lock from start to end, so
 a merge's publish job waits for it. A dry run does not take that lock, so a
 channel can move while it runs. Existing packages are not removed from the
-destination, except that publishing a newer pkgbase without a debug package
-removes its older `<pkgbase>-debug` database entry while leaving package files
-in the bucket. A rerun of the whole run after
+destination unless named in `retire` (`bin/promote-channel --retire`), which
+checks eligibility through `bin/unpublish-plan` and removes matching retired
+entries in the same database write as the promoted packages. Publishing a
+newer pkgbase without a debug package also removes its older `<pkgbase>-debug`
+database entry. Package files stay in the bucket in both cases. A rerun of the whole run after
 a failure picks up where it stopped.
 
 Every file was built against edge's Arch packages, and the destination's Arch
@@ -388,7 +396,8 @@ source channel and edge lack it too (`ldd -r`), when a Python module needs a Pyt
 destination lacks, when a visible package on the destination pins a different
 version of a promoted package, or when the package cannot be installed. Each architecture
 is checked on a runner of its own, in parallel. Before either architecture
-publishes, both must still plan exactly the files that were checked. A
+publishes, both must still plan the exact promoted files and retired packages
+that were checked. A
 refused package waits until the destination's snapshot catches up; leave it
 out with `packages`.
 
@@ -476,7 +485,8 @@ for a cancelled one, [check the channel](#check-that-a-version-is-live).
 | `built`, `native-rebuild`, `native-build-failed` | Written by earlier versions of the workflow: built during the run, or failed to |
 
 `slots[].status` is `published` or `failed`. An empty `slots` means the run
-wrote no channel. The fast-ring step's copies into `rc` and `stable` are
+wrote no channel. When a promotion retires packages in a slot, that slot also
+lists `retired`. The fast-ring step's copies into `rc` and `stable` are
 slots of the same run.
 
 A [promotion](#promote-a-channel) appends a line with `"kind": "promote"`
@@ -488,8 +498,9 @@ A [promotion](#promote-a-channel) appends a line with `"kind": "promote"`
 | `from`, `to` | The channels: `edge` → `rc`, or `rc` → `stable` |
 | `actor` | Who started the run |
 | `packages` | The pkgbases it was limited to; empty for everything eligible |
+| `retire` | The retired pkgbases or split pkgnames requested; empty when none |
 | `result` | `success` or `failed` |
-| `plan` | Each package promoted: `arch`, `base`, `name`, `from_version`, `to_version` (`null` when new to the destination), `file`, `size` |
+| `plan` | Each package promoted or retired: `arch`, `base`, `name`, `action` (`promote` or `retire`), `from_version` (`null` on retire), `to_version` (`null` when new to the destination), `file`, `size` |
 | `held` | Per architecture, how many packages stayed back, by reason |
 
 A [release candidate](#releases) appends a line with `"kind": "release-rc"`
@@ -611,6 +622,12 @@ Builds cost machines, so `build-pr.yml` runs them only for trusted authors:
 An unknown author's PR shows **Awaiting build approval** and stays blocked
 until one of those applies. An author denounced in `VOUCHED.td` cannot be
 overridden by the label.
+
+When a `build-approved` PR modifies files under `.github/` or its compare file
+list is incomplete (300 or more changed files), `approve-pr.yml` skips
+auto-approval: after reviewing the diff, a maintainer must click **Approve and
+run** for any runs GitHub holds, or manually rerun a build stopped at **Awaiting
+build approval**.
 
 Human and vouched PRs never auto-merge on their own; a maintainer merges them
 by hand once checks pass. Only automated bot PRs qualify for auto-merge:
@@ -812,7 +829,7 @@ docs/                          Reference
 | `release-rc.yml` | dispatch | Build release candidate: the `rc` branch's pins into `rc`, then `edge` |
 | `unpublish.yml` | dispatch | Removes retired packages from channel databases |
 | `auto-merge-pr.yml` | PR events, dispatch | Enables auto-merge on eligible bot package PRs and withdraws it when a PR stops qualifying |
-| `approve-pr.yml` | PR events | Releases or reruns a `build-approved` PR's runs and clears the label after new commits or reopen |
+| `approve-pr.yml` | PR events | Releases or reruns a `build-approved` PR's runs (except PRs modifying `.github/` or with 300+ / incomplete file lists) and clears the label after new commits or reopen |
 | `sync-upstream.yml` | every 5 minutes, hourly and every 6 hours, dispatch | Upstream release and branch-tip PRs, with a result notification for either package group |
 | `sync-rebuilds.yml` | every hour, dispatch | Dependency rebuild PR |
 | `package-prs.yml` | called by the sync workflows | Opens, updates and closes their PRs, with a description from `helpers/sync-pr-body.py` |

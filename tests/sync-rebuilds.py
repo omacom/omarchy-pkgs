@@ -76,8 +76,7 @@ class SyncRebuildsTest(unittest.TestCase):
         self, root: Path, *, published: dict[str, str] | None = None,
         channels: dict[tuple[str, str], dict[str, str]] | None = None, alarm: dict[str, str] | None = None,
     ) -> None:
-        if published is not None:
-            self._build_db(root / "stub" / "omarchy.db.tar.zst", published, zstd=True)
+        self._build_db(root / "stub" / "omarchy.db.tar.zst", published or {}, zstd=True)
         for (chan, arch), entries in (channels or {}).items():
             self._build_db(root / "stub" / f"omarchy-{chan}-{arch}.db.tar.zst", entries, zstd=True)
         if alarm is not None:
@@ -587,6 +586,43 @@ class SyncRebuildsTest(unittest.TestCase):
             self.assertEqual(self.pkgrel_of(pkg), "1")
             self.assertNotIn("rebuilt_against", self.meta_of(pkg))
 
+
+    def test_retired_shadow_still_on_edge_waits_for_unpublish(self) -> None:
+        root = self.make_root("retired-shadow-edge")
+        cua = self.add_pkg(
+            root,
+            "t-cua",
+            "48",
+            {
+                "source": "local",
+                "rebuild_on": ["glibc"],
+                "rebuilt_against": {"x86_64": {"glibc": "2.44+r95-1.1"}},
+            },
+        )
+        # glibc recipe was removed from pkgbuilds/, official repo already moved to r118,
+        # but edge/x86_64 omarchy.db still carries the retired shadow 2.44+r95-1.1.
+        self.stub_pacman(root, {"glibc": "2.44+r118-1"})
+        self.stub_curl(root, channels={("edge", "x86_64"): {"glibc": "2.44+r95-1.1"}})
+        res = self.run_sync(root)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("still published on edge/x86_64", res.stdout + res.stderr)
+        self.assertEqual(self.pkgrel_of(cua), "48")
+        self.assertEqual(self.meta_of(cua)["rebuilt_against"]["x86_64"]["glibc"], "2.44+r95-1.1")
+
+        # Unreadable edge DB fails closed instead of falling through to official repos.
+        (root / "stub" / "omarchy-edge-x86_64.db.tar.zst").write_text("corrupt\n", encoding="utf-8")
+        res_corrupt = self.run_sync(root)
+        self.assertEqual(res_corrupt.returncode, 1, res_corrupt.stdout + res_corrupt.stderr)
+        self.assertIn("Could not read the published edge/x86_64 database", res_corrupt.stdout + res_corrupt.stderr)
+        self.assertEqual(self.pkgrel_of(cua), "48")
+
+        # Once unpublish removes glibc from edge/x86_64, the rebuild proceeds against r118
+        # even while stable/x86_64 still keeps the retired shadow.
+        self.stub_curl(root, channels={("edge", "x86_64"): {}, ("stable", "x86_64"): {"glibc": "2.44+r95-1.1"}})
+        res2 = self.run_sync(root)
+        self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
+        self.assertEqual(self.pkgrel_of(cua), "49")
+        self.assertEqual(self.meta_of(cua)["rebuilt_against"]["x86_64"]["glibc"], "2.44+r118-1")
 
 if __name__ == "__main__":
     unittest.main()

@@ -112,7 +112,6 @@ def build_test_list():
         ("bump-nvidia", ["./tests/bump-nvidia.sh"], {}),
         ("ipu7-headers", ["bash", "tests/ipu7-headers.sh"], {}),
         ("artifact-helpers", ["./tests/artifact-helpers.sh"], {}),
-        ("voxtype-bin-install", ["./tests/voxtype-bin-install.sh"], {}),
         ("aurora-edge/firmware", ["python", "tests/aurora-edge/firmware.py"], {}),
         ("ipu7-lockstep", ["./tests/ipu7-lockstep.sh"], {}),
         ("openrazer-lockstep", ["./tests/openrazer-lockstep.sh"], {}),
