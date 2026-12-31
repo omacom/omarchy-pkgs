@@ -24,7 +24,9 @@ Updates are reviewed (`"review": true`): a new upstream release opens a draft PR
 
 ## Retiring the carry
 
-Once upstream `ddcutil` includes `"PA Semi SMBus"` and the `edge` Arch Linux ARM mirror carries that release:
+Before deleting the recipe, ensure `rc` and `stable` will not be left without the fix: either promote this patched build to `rc` and `stable` first, or wait until the `edge`, `rc`, and `stable` Arch Linux ARM mirror snapshots all carry the fixed upstream release (`bin/promote-channel` skips any package whose recipe is missing from `master` with `no recipe on this checkout`).
 
-1. In one PR to `master`, delete `pkgbuilds/ddcutil/`, remove `ddcutil` from `release/shadowed-packages.txt`, and run `bin/release-owners` to remove its entry from `release/owners.json`, then merge (`unpublish.yml` refuses packages still on `master`, and `bin/release-owners --check` requires `release/owners.json` to match the deleted recipe).
-2. Unpublish `ddcutil` from each channel (`edge`, `rc`, `stable`) via `unpublish.yml` with `-f channels="<channel>"` only after that channel's own frozen Arch Linux ARM mirror snapshot carries the fixed upstream release—do not pass `edge rc stable` at once while `rc` or `stable` still snapshots `3.0.2-1`, or fresh installs on those channels will fall back to the unpatched package (see *Retire a package* in the repository README).
+Once `edge`'s Arch Linux ARM mirror carries the fixed upstream release and `rc`/`stable` already carry either this patched build or the upstream fix on their own mirrors:
+
+1. In one PR to `master`, delete `pkgbuilds/ddcutil/`, remove `ddcutil` from `release/shadowed-packages.txt`, run `bin/release-owners` to remove its entry from `release/owners.json`, and remove `pkgbuilds/ddcutil/README.md` from `.greptile/files.json`, then merge (`unpublish.yml` refuses packages still on `master`, and `bin/release-owners --check` requires `release/owners.json` to match the deleted recipe).
+2. Unpublish `ddcutil` from each channel (`edge`, `rc`, `stable`) via `unpublish.yml` with `-f channels="<channel>"` only after that channel's own frozen Arch Linux ARM mirror snapshot carries the fixed upstream release (or pass `edge rc stable` together once all three mirrors carry it)—do not unpublish a channel while its mirror still snapshots `3.0.2-1`, or fresh installs on that channel will fall back to the unpatched package (see *Retire a package* in the repository README).
