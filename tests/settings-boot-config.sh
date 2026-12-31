@@ -153,6 +153,8 @@ effective_hooks() {
   )
 }
 
+# The 94-omarchy-mac-vconsole.conf fixture was updated separately from
+# omacom/omarchy-mac-pkgs 45e3afc to match the Serbian Latin guard.
 # machine NAME MKINITCPIO_HOOKS PACKAGED_ETC [mac-boot]
 machine() {
   local root=$scratch/machines/$1
@@ -160,7 +162,11 @@ machine() {
   mkdir -p "$root/mkinitcpio.conf.d"
   printf 'HOOKS=(%s)\n' "$2" > "$root/mkinitcpio.conf"
   [[ -z $3 ]] || cp "$3"/*.conf "$root/mkinitcpio.conf.d/"
-  [[ ${4:-} != mac-boot ]] || cp "$fixtures"/omarchy-mac-boot/*.conf "$root/mkinitcpio.conf.d/"
+  if [[ ${4:-} == mac-boot ]]; then
+    cp "$fixtures"/omarchy-mac-boot/*.conf "$root/mkinitcpio.conf.d/"
+    sed -i -e "s|/etc/vconsole.conf|$root/vconsole.conf|g" \
+      -e "s|/usr/share/kbd/keymaps/i386|$root/keymaps|g" "$root"/mkinitcpio.conf.d/*.conf
+  fi
   printf '%s\n' "$root"
 }
 
@@ -306,6 +312,12 @@ done
 for hook in udev encrypt; do
   [[ $hooks != *" $hook "* ]] || { echo "FAIL: $layout: an Aurora Mac keeps $hook:$hooks" >&2; exit 1; }
 done
+aurora_rs=$(machine aurora-rs "$arch_default" "$packaged" mac-boot)
+printf 'KEYMAP=sr-latin\nXKBLAYOUT=rs\nXKBVARIANT=latin\n' > "$aurora_rs/vconsole.conf"
+expect "$layout" "a Mac using Serbian Latin" " $(effective_hooks "$aurora_rs" apple-silicon) " "$hooks"
+printf 'KEYMAP=sr-cy\nXKBLAYOUT=rs\n' > "$aurora_rs/vconsole.conf"
+expect "$layout" "a Mac using Serbian Cyrillic" " $(effective_hooks "$aurora_rs" apple-silicon) " "${hooks/ sd-vconsole / }"
+echo "PASS: $layout: Macs keep sd-vconsole for Serbian Latin and omit it for Serbian Cyrillic"
 # Even when omarchy-mac-boot drops its own 93-omarchy-mac-plymouth.conf
 # (omacom/omarchy-mac#544), 00-omarchy-hooks.conf keeps plymouth right after
 # systemd in an Aurora Mac's initramfs.
