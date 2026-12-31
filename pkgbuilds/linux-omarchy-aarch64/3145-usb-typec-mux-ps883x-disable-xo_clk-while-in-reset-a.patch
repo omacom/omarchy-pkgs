@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nicola Nicodemo <nicola084@gmail.com>
+Date: Tue, 29 Dec 2026 10:18:04 +0100
+Subject: [PATCH] usb: typec: mux: ps883x: disable xo_clk while in reset and
+ balance cleanup
+
+ps883x_reset() disables all six regulators when holding the retimer in
+reset but left retimer->xo_clk enabled, keeping the two 38.4 MHz PMIC
+XO buffers (clk3/clk4 on Galaxy Book4 Edge 14") enabled 24/7 and inside
+s2idle when both USB-C ports are unplugged.
+
+Disable xo_clk in ps883x_reset() and re-enable it in ps883x_configure()
+when coming out of reset (rolling back the regulators on failure). Since
+probe() calls ps883x_reset() before registering the switch and retimer,
+skip the clock/regulator unwind on post-reset registration failures, and
+reuse ps883x_reset() in ps883x_retimer_remove() so remove() does not
+double-disable xo_clk or regulators when the retimer is already reset.
+
+Verified live on Galaxy Book4 Edge 14" (7.3.4-book4 #13): clk3 and clk4
+stay at enable_count=0 prepare_count=0 when unplugged and after charger
+plug/unplug, with zero errors across an 18 h overnight s2idle run.
+
+Signed-off-by: Nicola Nicodemo <nicola084@gmail.com>
+---
+diff --git a/drivers/usb/typec/mux/ps883x.c b/drivers/usb/typec/mux/ps883x.c
+--- a/drivers/usb/typec/mux/ps883x.c
++++ b/drivers/usb/typec/mux/ps883x.c
+@@ -170,6 +170,7 @@
+ 		return;
+ 
+ 	gpiod_set_value(retimer->reset_gpio, 1);
++	clk_disable_unprepare(retimer->xo_clk);
+ 	ps883x_disable_vregs(retimer);
+ 	retimer->in_reset = true;
+ }
+@@ -201,6 +202,13 @@
+ 		ret = ps883x_enable_vregs(retimer);
+ 		if (ret)
+ 			return ret;
++
++		ret = clk_prepare_enable(retimer->xo_clk);
++		if (ret) {
++			dev_err(dev, "failed to enable XO: %d\n", ret);
++			ps883x_disable_vregs(retimer);
++			return ret;
++		}
+ 
+ 		ps883x_release_reset(retimer);
+ 
+@@ -514,7 +522,7 @@
+ 	if (IS_ERR(retimer->sw)) {
+ 		ret = PTR_ERR(retimer->sw);
+ 		dev_err(dev, "failed to register typec switch: %d\n", ret);
+-		goto err_clk_disable;
++		goto err_mux_put;
+ 	}
+ 
+ 	rtmr_desc.drvdata = retimer;
+@@ -531,13 +539,14 @@
+ 	i2c_set_clientdata(client, retimer);
+ 	return 0;
+ 
+-err_switch_unregister:
+-	typec_switch_unregister(retimer->sw);
+ err_clk_disable:
+ 	clk_disable_unprepare(retimer->xo_clk);
+ err_vregs_disable:
+ 	gpiod_set_value(retimer->reset_gpio, 1);
+ 	ps883x_disable_vregs(retimer);
++	goto err_mux_put;
++err_switch_unregister:
++	typec_switch_unregister(retimer->sw);
+ err_mux_put:
+ 	typec_mux_put(retimer->typec_mux);
+ err_switch_put:
+@@ -553,11 +562,7 @@
+ 	typec_retimer_unregister(retimer->retimer);
+ 	typec_switch_unregister(retimer->sw);
+ 
+-	gpiod_set_value(retimer->reset_gpio, 1);
+-
+-	clk_disable_unprepare(retimer->xo_clk);
+-
+-	ps883x_disable_vregs(retimer);
++	ps883x_reset(retimer);
+ 
+ 	typec_mux_put(retimer->typec_mux);
+ 	typec_switch_put(retimer->typec_switch);
