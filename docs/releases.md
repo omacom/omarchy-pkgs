@@ -180,7 +180,10 @@ Ship the tested rc channel to stable, the release packages included:
 gh workflow run promote.yml -R omacom/omarchy-pkgs -f direction="rc -> stable"
 ```
 
-Add `-f dry_run=true` to see the plan first.
+Add `-f dry_run=true` to see the plan first. When retiring a shadowed package
+from `rc` or `stable` alongside rebuilt consumers, pass
+`-f retire="<pkgbase-or-split-pkgname> ..."` so the retirement and promotion
+pass link checks, world simulation, and database upload in one atomic write.
 
 ## The pin engine
 
