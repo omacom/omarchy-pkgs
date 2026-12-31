@@ -1,0 +1,117 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Uriah Welcome <uriah@uriah.dev>
+Date: Thu, 31 Dec 2026 11:30:00 -0500
+Subject: [PATCH] rpmsg: glink: Use a dedicated high-priority unbound workqueue
+
+qcom_glink_rx_done() and qcom_glink_rx_defer() schedule channel->intent_work
+and glink->rx_work onto the shared per-CPU system_wq.
+
+Because GLINK edge interrupts (such as 1885008.spss-glink on Snapdragon X)
+are pinned to CPU0 by default, both work items are queued on CPU0's
+system_wq worker pool. When another driver queues CPU-bound work onto
+system_wq on CPU0 -- for example request_firmware_nowait() decompressing
+large .mbn.xz DSP images (qccdsp8380.mbn.xz ~130 ms, qcadsp8380.mbn.xz
+~890 ms) during qcom_q6v5_pas auto-boot -- the concurrency-managed per-CPU
+worker stays TASK_RUNNING and does not spawn a replacement worker.
+
+As a result, GLINK_CMD_RX_DONE_W_REUSE replies are starved for 100-900 ms
+while the foreground client (for example spss_tpm_exchange() woken directly
+from the IRQ callback on another CPU) continues issuing new requests. For
+stpm_lite_msft, which uses a 5-intent RX pool, exhausting the pool while
+RX_DONE is delayed causes SPSS to latch CRB status=0x1 (fatal error)
+permanently until reboot.
+
+Give each GLINK edge a dedicated WQ_HIGHPRI | WQ_UNBOUND workqueue
+("glink_%s", max_active = 0) so rx_done and deferred control work are
+isolated from normal-priority CPU-bound system_wq work and can migrate to
+any idle CPU. WQ_MEM_RECLAIM is intentionally omitted to match system_wq
+and avoid lockdep flush-dependency warnings when deferred open/close work
+interacts with non-reclaim workqueues, and max_active = 0 ensures
+qcom_glink_rx_close() on rx_work can safely cancel_work_sync()
+channel->intent_work without deadlocking.
+
+Validated bare-metal on Microsoft Surface Laptop 7 13.8"
+(x1e80100-microsoft-romulus13, UEFI 175.361.235, 7.3.8-42-omarchy-test)
+with tpm_qcom_spss.gap_ms=0 and full adsp/cdsp auto-boot:
+- system_wq: failed with stpm_lite_msft RX_DONE stalled 121-133 ms on CPU0
+  during qccdsp8380.mbn.xz decompression, latching CRB status=0x1.
+- WQ_HIGHPRI | WQ_UNBOUND: 8/8 consecutive cold boots passed with zero TPM
+  errors, migrating intent_work off busy CPU0 onto idle CPUs in <=4 ms.
+
+Signed-off-by: Uriah Welcome <uriah@uriah.dev>
+---
+ drivers/rpmsg/qcom_glink_native.c | 17 +++++++++++++++--
+ 1 file changed, 15 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/rpmsg/qcom_glink_native.c b/drivers/rpmsg/qcom_glink_native.c
+--- a/drivers/rpmsg/qcom_glink_native.c
++++ b/drivers/rpmsg/qcom_glink_native.c
+@@ -89,6 +89,7 @@ struct glink_core_rx_intent {
+  * @label:	identifier of the glink edge
+  * @rx_pipe:	pipe object for receive FIFO
+  * @tx_pipe:	pipe object for transmit FIFO
++ * @wq:		dedicated workqueue for deferred rx and intent_work
+  * @rx_work:	worker for handling received control messages
+  * @rx_lock:	protects the @rx_queue
+  * @rx_queue:	queue of received control messages to be processed in @rx_work
+@@ -110,6 +111,7 @@ struct qcom_glink {
+ 	struct qcom_glink_pipe *rx_pipe;
+ 	struct qcom_glink_pipe *tx_pipe;
+ 
++	struct workqueue_struct *wq;
+ 	struct work_struct rx_work;
+ 	spinlock_t rx_lock;
+ 	struct list_head rx_queue;
+@@ -615,7 +617,7 @@ static void qcom_glink_rx_done(struct qcom_glink *glink,
+ 	list_add_tail(&intent->node, &channel->done_intents);
+ 	spin_unlock(&channel->intent_lock);
+ 
+-	schedule_work(&channel->intent_work);
++	queue_work(glink->wq, &channel->intent_work);
+ }
+ 
+ /**
+@@ -889,7 +891,7 @@ static int qcom_glink_rx_defer(struct qcom_glink *glink, size_t extra)
+ 	list_add_tail(&dcmd->node, &glink->rx_queue);
+ 	spin_unlock(&glink->rx_lock);
+ 
+-	schedule_work(&glink->rx_work);
++	queue_work(glink->wq, &glink->rx_work);
+ 	qcom_glink_rx_advance(glink, sizeof(dcmd->msg) + extra);
+ 
+ 	return 0;
+@@ -1919,15 +1921,22 @@ struct qcom_glink *qcom_glink_native_probe(struct device *dev,
+ 	if (ret < 0)
+ 		glink->label = dev->of_node->name;
+ 
++	glink->wq = alloc_workqueue("glink_%s", WQ_HIGHPRI | WQ_UNBOUND, 0,
++				    glink->label ?: "edge");
++	if (!glink->wq)
++		return ERR_PTR(-ENOMEM);
++
+ 	glink->dev->groups = qcom_glink_groups;
+ 
+ 	ret = device_add_groups(dev, qcom_glink_groups);
+ 	if (ret)
+ 		dev_err(dev, "failed to add groups\n");
+ 
+ 	ret = qcom_glink_send_version(glink);
+-	if (ret)
++	if (ret) {
++		destroy_workqueue(glink->wq);
+ 		return ERR_PTR(ret);
++	}
+ 
+ 	ret = qcom_glink_create_chrdev(glink);
+ 	if (ret)
+@@ -1979,6 +1988,8 @@ void qcom_glink_native_remove(struct qcom_glink *glink)
+ 
+ 	idr_destroy(&glink->lcids);
+ 	idr_destroy(&glink->rcids);
++
++	destroy_workqueue(glink->wq);
+ }
+ EXPORT_SYMBOL_GPL(qcom_glink_native_remove);
+ 
+-- 
+2.56.1
