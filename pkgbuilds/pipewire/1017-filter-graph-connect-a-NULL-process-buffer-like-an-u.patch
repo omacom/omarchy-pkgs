@@ -1,0 +1,349 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jonathan Goyvaerts <jonathan.goyvaerts@gmail.com>
+Date: Wed, 16 Dec 2026 12:58:27 -0300
+Subject: [PATCH] filter-graph: connect a NULL process buffer like an unlinked
+ port
+
+impl_process() skipped connect_port() for a NULL input or output, so the
+plugin kept the previous cycle's buffer. module-filter-chain passes NULL
+when a stream has no buffer, and that buffer may have been freed by then:
+pipewire crashed in an LV2 plugin's run() reading a freed capture buffer.
+
+- connect a NULL input to silence and a NULL output to the discard buffer,
+  or to NULL when the plugin accepts NULL data, as impl_activate() does
+  for unlinked ports
+- share that choice in unconnected_data()
+- add test-filter-graph-process
+
+Signed-off-by: Jonathan Goyvaerts <jonathan.goyvaerts@gmail.com>
+---
+ spa/plugins/filter-graph/filter-graph.c |  43 +++++----
+ test/meson.build                        |  16 ++++
+ test/test-filter-graph-process-plugin.c |  69 +++++++++++++++
+ test/test-filter-graph-process.c        | 111 ++++++++++++++++++++++++
+ 4 files changed, 217 insertions(+), 22 deletions(-)
+ create mode 100644 test/test-filter-graph-process-plugin.c
+ create mode 100644 test/test-filter-graph-process.c
+
+diff --git a/spa/plugins/filter-graph/filter-graph.c b/spa/plugins/filter-graph/filter-graph.c
+index 0f8fe76c0..ee24636f5 100644
+--- a/spa/plugins/filter-graph/filter-graph.c
++++ b/spa/plugins/filter-graph/filter-graph.c
+@@ -331,6 +331,16 @@ impl_add_listener(void *object,
+ 	return 0;
+ }
+ 
++/* the buffer for a port that has no data: NULL when the plugin accepts that,
++ * else the silence or discard buffer */
++static float *unconnected_data(const struct spa_fga_descriptor *d, unsigned long p, float *data)
++{
++	if ((d->flags & SPA_FGA_DESCRIPTOR_SUPPORTS_NULL_DATA) ||
++	    SPA_FGA_SUPPORTS_NULL_DATA(d->ports[p].flags))
++		return NULL;
++	return data;
++}
++
+ static int impl_process(void *object,
+ 		const void *in[], void *out[], uint32_t n_samples)
+ {
+@@ -339,23 +349,24 @@ static int impl_process(void *object,
+ 	uint32_t i, j, n_hndl = graph->n_hndl;
+ 	struct graph_port *port;
+ 
++	/* a missing buffer is connected like an unlinked port, so the plugin
++	 * doesn't keep the previous cycle's buffer, which may be gone */
+ 	for (i = 0, j = 0; i < graph->n_inputs; i++) {
+ 		while (j < graph->n_input) {
+ 			port = &graph->input[j++];
+-			if (port->desc && in[i])
+-				port->desc->connect_port(*port->hndl, port->port, (float*)in[i]);
++			if (port->desc)
++				port->desc->connect_port(*port->hndl, port->port, in[i] ? (float*)in[i] :
++						unconnected_data(port->desc, port->port, impl->silence_data));
+ 			if (!port->next)
+ 				break;
+ 		}
+ 	}
+ 	for (i = 0; i < graph->n_outputs; i++) {
+-		if (out[i] == NULL)
+-			continue;
+-
+ 		port = &graph->output[i];
+ 		if (port->desc)
+-			port->desc->connect_port(*port->hndl, port->port, out[i]);
+-		else
++			port->desc->connect_port(*port->hndl, port->port, out[i] ? out[i] :
++					unconnected_data(port->desc, port->port, impl->discard_data));
++		else if (out[i])
+ 			memset(out[i], 0, n_samples * sizeof(float));
+ 	}
+ 	for (i = 0; i < n_hndl; i++) {
+@@ -1762,7 +1773,7 @@ static int impl_activate(void *object, const struct spa_dict *props)
+ 	const struct spa_fga_plugin *p;
+ 	uint32_t i, j, max_samples = impl->quantum_limit, n_ports;
+ 	int res;
+-	float *sd, *dd, *data;
++	float *data;
+ 	const char *rate, *str;
+ 
+ 	if (graph->activated)
+@@ -1821,13 +1832,6 @@ static int impl_activate(void *object, const struct spa_dict *props)
+ 	spa_list_for_each(node, &graph->node_list, link) {
+ 		desc = node->desc;
+ 		d = desc->desc;
+-		if (d->flags & SPA_FGA_DESCRIPTOR_SUPPORTS_NULL_DATA) {
+-			sd = dd = NULL;
+-		}
+-		else {
+-			sd = impl->silence_data;
+-			dd = impl->discard_data;
+-		}
+ 		for (i = 0; i < node->n_hndl; i++) {
+ 			for (j = 0; j < desc->n_input; j++) {
+ 				port = &node->input_port[j];
+@@ -1836,10 +1840,8 @@ static int impl_activate(void *object, const struct spa_dict *props)
+ 					if ((res = port_ensure_data(link->output, i, max_samples)) < 0)
+ 						goto error;
+ 					data = link->output->audio_data[i];
+-				} else if (SPA_FGA_SUPPORTS_NULL_DATA(d->ports[port->p].flags)) {
+-					data = NULL;
+ 				} else {
+-					data = sd;
++					data = unconnected_data(d, port->p, impl->silence_data);
+ 				}
+ 				spa_log_info(impl->log, "connect input port %s[%d]:%s %p",
+ 						node->name, i, d->ports[port->p].name, data);
+@@ -1848,10 +1850,7 @@ static int impl_activate(void *object, const struct spa_dict *props)
+ 			for (j = 0; j < desc->n_output; j++) {
+ 				port = &node->output_port[j];
+ 				if (port->audio_data[i] == NULL) {
+-					if (SPA_FGA_SUPPORTS_NULL_DATA(d->ports[port->p].flags))
+-						data = NULL;
+-					else
+-						data = dd;
++					data = unconnected_data(d, port->p, impl->discard_data);
+ 					spa_log_info(impl->log, "connect output port %s[%d]:%s %p",
+ 						node->name, i, d->ports[port->p].name, data);
+ 					d->connect_port(node->hndl[i], port->p, data);
+diff --git a/test/meson.build b/test/meson.build
+index 38a6a854c..dd9402239 100644
+--- a/test/meson.build
++++ b/test/meson.build
+@@ -147,6 +147,22 @@ test('test-spa',
+                link_with: pwtest_lib)
+ )
+ 
++filter_graph_process_plugin = shared_module('test-filter-graph-process-plugin',
++    'test-filter-graph-process-plugin.c',
++    include_directories: [configinc, include_directories('../spa/plugins/filter-graph')],
++    name_prefix: '',
++    install: false)
++
++test('test-filter-graph-process',
++    executable('test-filter-graph-process',
++               'test-filter-graph-process.c',
++               include_directories: pwtest_inc,
++               dependencies: [spa_dep],
++               c_args: ['-DPROCESS_PLUGIN="@0@"'.format(filter_graph_process_plugin.full_path())],
++               link_with: [pwtest_lib]),
++    depends: filter_graph_process_plugin
++)
++
+ openal_info = find_program('openal-info', required: false)
+ if openal_info.found()
+     cdata.set_quoted('OPENAL_INFO_PATH', openal_info.full_path())
+diff --git a/test/test-filter-graph-process-plugin.c b/test/test-filter-graph-process-plugin.c
+new file mode 100644
+index 000000000..ac6f368a7
+--- /dev/null
++++ b/test/test-filter-graph-process-plugin.c
+@@ -0,0 +1,69 @@
++/* PipeWire */
++/* SPDX-FileCopyrightText: Copyright © 2026 Aurora Silicon */
++/* SPDX-License-Identifier: MIT */
++
++/* A LADSPA plugin for test-filter-graph-process: copies In to Out and, like
++ * most plugins, does not accept NULL ports. */
++
++#include <stdlib.h>
++#include <string.h>
++
++#include "ladspa.h"
++
++struct copy {
++	LADSPA_Data *in, *out;
++};
++
++static LADSPA_Handle copy_instantiate(const LADSPA_Descriptor *d, unsigned long rate)
++{
++	return calloc(1, sizeof(struct copy));
++}
++
++static void copy_connect(LADSPA_Handle h, unsigned long port, LADSPA_Data *data)
++{
++	struct copy *c = h;
++	if (port == 0)
++		c->in = data;
++	else
++		c->out = data;
++}
++
++static void copy_run(LADSPA_Handle h, unsigned long n_samples)
++{
++	struct copy *c = h;
++	memcpy(c->out, c->in, n_samples * sizeof(LADSPA_Data));
++}
++
++static void copy_cleanup(LADSPA_Handle h)
++{
++	free(h);
++}
++
++static const LADSPA_PortDescriptor copy_port_desc[] = {
++	LADSPA_PORT_INPUT | LADSPA_PORT_AUDIO,
++	LADSPA_PORT_OUTPUT | LADSPA_PORT_AUDIO,
++};
++static const char * const copy_port_names[] = { "In", "Out" };
++static const LADSPA_PortRangeHint copy_port_hints[] = { { 0, 0, 0 }, { 0, 0, 0 } };
++
++static const LADSPA_Descriptor copy_desc = {
++	.UniqueID = 0x7e58,
++	.Label = "copy",
++	.Name = "Copy In to Out",
++	.Maker = "PipeWire test",
++	.Copyright = "MIT",
++	.PortCount = 2,
++	.PortDescriptors = copy_port_desc,
++	.PortNames = copy_port_names,
++	.PortRangeHints = copy_port_hints,
++	.instantiate = copy_instantiate,
++	.connect_port = copy_connect,
++	.run = copy_run,
++	.cleanup = copy_cleanup,
++};
++
++__attribute__((visibility("default")))
++const LADSPA_Descriptor *ladspa_descriptor(unsigned long index)
++{
++	return index == 0 ? &copy_desc : NULL;
++}
+diff --git a/test/test-filter-graph-process.c b/test/test-filter-graph-process.c
+new file mode 100644
+index 000000000..780217741
+--- /dev/null
++++ b/test/test-filter-graph-process.c
+@@ -0,0 +1,111 @@
++/* PipeWire */
++/* SPDX-FileCopyrightText: Copyright © 2026 Aurora Silicon */
++/* SPDX-License-Identifier: MIT */
++
++/* A NULL buffer passed to spa_filter_graph_process() must not leave the plugin
++ * connected to the previous cycle's buffer: module-filter-chain passes NULL
++ * when a stream has no buffer, and the old one may have been freed. */
++
++#include "pwtest.h"
++
++#include <pipewire/pipewire.h>
++#include <spa/filter-graph/filter-graph.h>
++#include <spa/param/audio/raw.h>
++#include <spa/utils/dict.h>
++
++#define N_SAMPLES 256
++
++static void fill(float *buf, float v)
++{
++	for (int i = 0; i < N_SAMPLES; i++)
++		buf[i] = v;
++}
++
++static void check_all(const float *buf, float v)
++{
++	for (int i = 0; i < N_SAMPLES; i++)
++		pwtest_double_eq(buf[i], v);
++}
++
++static void process(struct spa_filter_graph *graph, const float *in, float *out)
++{
++	const void *ins[1] = { in };
++	void *outs[1] = { out };
++	pwtest_int_eq(spa_filter_graph_process(graph, ins, outs, N_SAMPLES), 0);
++}
++
++static void check_null_buffers(const char *graph_json)
++{
++	struct pw_main_loop *ml;
++	struct pw_context *context;
++	struct pw_properties *props;
++	struct spa_handle *handle;
++	struct spa_filter_graph *graph = NULL;
++	static float a[N_SAMPLES], b[N_SAMPLES], out1[N_SAMPLES], out2[N_SAMPLES];
++
++	pw_init(0, NULL);
++	ml = pw_main_loop_new(NULL);
++	pwtest_ptr_notnull(ml);
++	context = pw_context_new(pw_main_loop_get_loop(ml),
++			pw_properties_new(PW_KEY_CONFIG_NAME, "null", NULL), 0);
++	pwtest_ptr_notnull(context);
++
++	props = pw_properties_new(
++			SPA_KEY_LIBRARY_NAME, "filter-graph/libspa-filter-graph",
++			"clock.quantum-limit", "256",
++			"filter-graph.n_inputs", "1",
++			"filter-graph.n_outputs", "1",
++			"filter.graph", graph_json,
++			NULL);
++	handle = pw_context_load_spa_handle(context, "filter.graph", &props->dict);
++	pw_properties_free(props);
++	pwtest_ptr_notnull(handle);
++	pwtest_neg_errno_ok(spa_handle_get_interface(handle,
++				SPA_TYPE_INTERFACE_FilterGraph, (void **)&graph));
++	pwtest_neg_errno_ok(spa_filter_graph_activate(graph,
++				&SPA_DICT_ITEMS(SPA_DICT_ITEM(SPA_KEY_AUDIO_RATE, "48000"))));
++
++	fill(a, 1.0f);
++	fill(b, 2.0f);
++	process(graph, a, out1);
++	check_all(out1, 1.0f);
++
++	/* no input buffer: the plugin reads silence, not a */
++	fill(out2, -1.0f);
++	process(graph, NULL, out2);
++	check_all(out2, 0.0f);
++
++	/* no output buffer: the plugin does not write to out2 */
++	process(graph, b, NULL);
++	check_all(out2, 0.0f);
++
++	pwtest_neg_errno_ok(spa_filter_graph_deactivate(graph));
++	pw_unload_spa_handle(handle);
++	pw_context_destroy(context);
++	pw_main_loop_destroy(ml);
++	pw_deinit();
++}
++
++/* a plugin without NULL support gets the silence and discard buffers */
++PWTEST(filter_graph_null_buffers_silence)
++{
++	check_null_buffers("{ nodes = [ { type = ladspa name = copy label = copy "
++			"plugin = \"" PROCESS_PLUGIN "\" } ] }");
++	return PWTEST_PASS;
++}
++
++/* a plugin with NULL support gets NULL */
++PWTEST(filter_graph_null_buffers_null)
++{
++	check_null_buffers("{ nodes = [ { type = builtin name = mix label = mixer } ] "
++			"inputs = [ \"mix:In 1\" ] outputs = [ \"mix:Out\" ] }");
++	return PWTEST_PASS;
++}
++
++PWTEST_SUITE(filter_graph_process)
++{
++	pwtest_add(filter_graph_null_buffers_silence, PWTEST_NOARG);
++	pwtest_add(filter_graph_null_buffers_null, PWTEST_NOARG);
++
++	return PWTEST_PASS;
++}
+-- 
+2.56.1
+

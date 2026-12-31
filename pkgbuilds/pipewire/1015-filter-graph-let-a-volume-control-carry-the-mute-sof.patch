@@ -1,0 +1,235 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ryan Murray <ryan@aurorasilicon.org>
+Date: Wed, 9 Dec 2026 10:25:11 +1100
+Subject: [PATCH] filter-graph: let a volume control carry the mute (soft-mute
+ = false)
+
+When the graph carries the volume on a control (capture.volumes or
+playback.volumes), a mute or a volume of 0 sets the control to its min
+value and also sets softMute and softVolumes to 0 for the converter.
+For a sink, that converter runs ahead of the graph, so the graph input
+drops to silence within one cycle. A graph with filters that ring (an
+equaliser with a strong treble shelf, a crossover) turns that step
+into a burst of a few milliseconds before the output goes quiet, and
+again when the input comes back on unmute. A plugin that ramps its own
+output on the control cannot hide it: the burst comes from its input.
+
+Add a soft-mute key to the volume controls. With soft-mute = false the
+control alone carries the mute and the zero volume: the software volume
+stays at unity and softMute stays false, so the input keeps flowing
+and the plugin can ramp its output. The default (true) keeps the
+current behaviour for graphs whose min value does not silence them.
+
+Measured on a speaker graph whose plugin fades its output over 20 ms on
+the control: with the input cut, mute and unmute each leave a burst
+about 1900 times the steady high-band level; driven by the control
+alone, 5 and 3 times.
+
+Signed-off-by: Ryan Murray <ryan@aurorasilicon.org>
+---
+ spa/plugins/filter-graph/filter-graph.c | 29 ++++++++--
+ src/modules/module-filter-chain.c       | 11 +++-
+ test/test-filter-graph-volume.c         | 76 ++++++++++++++++++++++++-
+ 3 files changed, 108 insertions(+), 8 deletions(-)
+
+diff --git a/spa/plugins/filter-graph/filter-graph.c b/spa/plugins/filter-graph/filter-graph.c
+index 88f26d3..0f8fe76 100644
+--- a/spa/plugins/filter-graph/filter-graph.c
++++ b/spa/plugins/filter-graph/filter-graph.c
+@@ -159,6 +159,9 @@ struct graph_hndl {
+ 
+ struct volume {
+ 	bool mute;
++	/* false when a volume control set soft-mute = false: the control
++	 * also carries the mute, the software volume stays at unity */
++	bool soft_mute;
+ 	uint32_t n_volumes;
+ 	float volumes[MAX_CHANNELS];
+ 
+@@ -862,12 +865,15 @@ static int impl_set_props(void *object, enum spa_direction direction, const stru
+ 		 * second time in software. */
+ 		uint32_t i, n = vol->n_volumes > 0 ? vol->n_volumes : n_soft_vols;
+ 
++		/* With soft-mute = false the control silences the graph
++		 * itself, so the input keeps flowing into it and a plugin can
++		 * ramp the mute instead of having its input cut. */
+ 		for (i = 0; i < n; i++)
+-			soft_vols[i] = (vol->mute ||
+-					(i < vol->n_volumes && vol->volumes[i] == 0.0f)) ?
++			soft_vols[i] = (vol->soft_mute && (vol->mute ||
++					(i < vol->n_volumes && vol->volumes[i] == 0.0f))) ?
+ 				0.0f : 1.0f;
+ 		n_soft_vols = n;
+-		soft_mute = vol->mute;
++		soft_mute = vol->soft_mute && vol->mute;
+ 		have_soft_mute = true;
+ 
+ 		if (do_volume)
+@@ -1299,6 +1305,7 @@ static int parse_volume(struct graph *graph, struct spa_json *json, enum spa_dir
+ 	char control[256] = "";
+ 	char scale[64] = "linear";
+ 	float min = 0.0f, max = 1.0f;
++	bool soft_mute = true;
+ 	const char *val;
+ 	struct node *def_control;
+ 	struct port *port;
+@@ -1334,6 +1341,12 @@ static int parse_volume(struct graph *graph, struct spa_json *json, enum spa_dir
+ 				return -EINVAL;
+ 			}
+ 		}
++		else if (spa_streq(key, "soft-mute")) {
++			if (spa_json_parse_bool(val, len, &soft_mute) <= 0) {
++				spa_log_error(impl->log, "soft-mute expects a boolean");
++				return -EINVAL;
++			}
++		}
+ 		else {
+ 			spa_log_error(impl->log, "unexpected volume key '%s'", key);
+ 		}
+@@ -1360,8 +1373,14 @@ static int parse_volume(struct graph *graph, struct spa_json *json, enum spa_dir
+ 		spa_log_error(impl->log, "Invalid scale value '%s', use one of linear or cubic", scale);
+ 		return -EINVAL;
+ 	}
+-	spa_log_info(impl->log, "volume %d: \"%s:%s\" min:%f max:%f scale:%s", vol->n_ports, port->node->name,
+-			port->node->desc->desc->ports[port->p].name, min, max, scale);
++	spa_log_info(impl->log, "volume %d: \"%s:%s\" min:%f max:%f scale:%s soft-mute:%s",
++			vol->n_ports, port->node->name,
++			port->node->desc->desc->ports[port->p].name, min, max, scale,
++			soft_mute ? "true" : "false");
++	if (vol->n_ports == 0)
++		vol->soft_mute = true;
++	if (!soft_mute)
++		vol->soft_mute = false;
+ 
+ 	vol->ports[vol->n_ports] = port;
+ 	vol->min[vol->n_ports] = min;
+diff --git a/src/modules/module-filter-chain.c b/src/modules/module-filter-chain.c
+index 17002ce..947de1a 100644
+--- a/src/modules/module-filter-chain.c
++++ b/src/modules/module-filter-chain.c
+@@ -82,10 +82,10 @@ extern struct spa_handle_factory spa_filter_graph_factory;
+  *         inputs = [ <portname> ... ]
+  *         outputs = [ <portname> ... ]
+  *         capture.volumes = [
+- *             { control = <portname>  min = <value>  max = <value>  scale = <scale> } ...
++ *             { control = <portname>  min = <value>  max = <value>  scale = <scale>  soft-mute = <bool> } ...
+  *         ]
+  *         playback.volumes = [
+- *             { control = <portname>  min = <value>  max = <value>  scale = <scale> } ...
++ *             { control = <portname>  min = <value>  max = <value>  scale = <scale>  soft-mute = <bool> } ...
+  *         ]
+  *    }
+  *\endcode
+@@ -213,6 +213,13 @@ extern struct spa_handle_factory spa_filter_graph_factory;
+  * default this is linear but it can be set to cubic when the control applies a
+  * cubic transformation.
+  *
++ * A mute, or a volume of 0, sets the control to its min value and also silences
++ * the stream software volume ahead of the graph, so the graph input stops at once.
++ * Set soft-mute = false when the min value of the control silences the graph by
++ * itself: the input then keeps flowing during a mute and a plugin can ramp its
++ * output down and back up instead of the graph filtering a step to silence.
++ * soft-mute = false on any control of a direction applies to that direction.
++ *
+  * ## Builtin filters
+  *
+  * There are some useful builtin filters available. The type should be `builtin` and
+diff --git a/test/test-filter-graph-volume.c b/test/test-filter-graph-volume.c
+index 8abe4eb..2824247 100644
+--- a/test/test-filter-graph-volume.c
++++ b/test/test-filter-graph-volume.c
+@@ -6,7 +6,9 @@
+  * the software volume after it must stay at unity for every Props update that
+  * mentions a volume or mute, also when nothing changed. Otherwise the
+  * converter applies the channel volumes a second time. A graph without
+- * volume controls passes softVolumes on unmodified. */
++ * volume controls passes softVolumes on unmodified. With soft-mute = false
++ * a mute (or a volume of 0) leaves the software volume at unity too and the
++ * control alone silences the graph, so the graph input is never cut. */
+ 
+ #include "pwtest.h"
+ 
+@@ -186,8 +188,80 @@ PWTEST(filter_graph_volume_applied_once)
+ 	return PWTEST_PASS;
+ }
+ 
++static float run_graph(struct spa_filter_graph *graph)
++{
++	float in[64], out[64];
++	const void *ins[1] = { in };
++	void *outs[1] = { out };
++	uint32_t i;
++
++	for (i = 0; i < SPA_N_ELEMENTS(in); i++)
++		in[i] = 1.0f;
++	spa_zero(out);
++	pwtest_neg_errno_ok(spa_filter_graph_process(graph, ins, outs, SPA_N_ELEMENTS(in)));
++	return out[SPA_N_ELEMENTS(out) - 1];
++}
++
++PWTEST(filter_graph_volume_control_mute)
++{
++	struct pw_main_loop *ml;
++	struct pw_context *context;
++	struct spa_handle *handle;
++	struct spa_filter_graph *graph = NULL;
++	struct spa_hook listener;
++	struct data d = { 0 };
++
++	pw_init(0, NULL);
++	ml = pw_main_loop_new(NULL);
++	pwtest_ptr_notnull(ml);
++	context = pw_context_new(pw_main_loop_get_loop(ml),
++			pw_properties_new(PW_KEY_CONFIG_NAME, "null", NULL), 0);
++	pwtest_ptr_notnull(context);
++
++	handle = load_graph(context,
++			"{ nodes = [ { type = builtin name = vol label = linear } ] "
++			"capture.volumes = [ { control = \"vol:Mult\" min = 0.0 max = 1.0 "
++			"scale = cubic soft-mute = false } ] }",
++			&graph);
++	spa_filter_graph_add_listener(graph, &listener, &graph_events, &d);
++
++	set_props(graph, 0.027f, 0.027f, 0);
++	pwtest_double_eq(d.soft[0], 1.0);
++	pwtest_bool_false(d.soft_mute);
++	pwtest_double_eq(run_graph(graph), 0.3);
++
++	/* mute: the control goes to 0, the converter stays at unity */
++	set_props(graph, -1.0f, -1.0f, 1);
++	pwtest_int_eq(d.n_soft, 1u);
++	pwtest_double_eq(d.soft[0], 1.0);
++	pwtest_bool_true(d.have_soft_mute);
++	pwtest_bool_false(d.soft_mute);
++	pwtest_double_eq(run_graph(graph), 0.0);
++
++	/* unmute */
++	set_props(graph, -1.0f, -1.0f, 0);
++	pwtest_double_eq(d.soft[0], 1.0);
++	pwtest_bool_false(d.soft_mute);
++	pwtest_double_eq(run_graph(graph), 0.3);
++
++	/* a volume of 0 */
++	set_props(graph, 0.0f, 0.0f, -1);
++	pwtest_double_eq(d.soft[0], 1.0);
++	pwtest_bool_false(d.soft_mute);
++	pwtest_double_eq(run_graph(graph), 0.0);
++
++	spa_hook_remove(&listener);
++	pw_unload_spa_handle(handle);
++	pw_context_destroy(context);
++	pw_main_loop_destroy(ml);
++	pw_deinit();
++
++	return PWTEST_PASS;
++}
++
+ PWTEST_SUITE(filter_graph_volume)
+ {
+ 	pwtest_add(filter_graph_volume_applied_once, PWTEST_NOARG);
++	pwtest_add(filter_graph_volume_control_mute, PWTEST_NOARG);
+ 	return PWTEST_PASS;
+ }
+-- 
+2.54.0
+

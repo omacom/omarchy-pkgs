@@ -1,0 +1,178 @@
+From: Ryan Murray <ryan@aurorasilicon.org>
+Date: Wed, 16 Dec 2026 15:30:00 +1100
+Subject: [PATCH] impl-node: preserve async buffer slot parity on driver change
+
+An asynchronous link uses spa_io_async_buffers with two buffer slots
+indexed by the driver's clock.cycle parity: output ports write to slot
+(cycle + 1) & 1 and input ports read from slot cycle & 1.
+
+When pw_impl_node_set_driver() moves an async node from one driver to
+another (for example when a filter-chain graph moves from Dummy-Driver
+to a newly linked sink driver, or from one active driver to another),
+the old and new drivers have independent clock.cycle counters. Whenever
+((old_cycle ^ new_cycle) & 1) != 0, the first cycle under the new driver
+reads the already-consumed slot (injecting one quantum of silence) while
+the producer writes into the slot still holding the unread pending
+buffer (dropping one quantum of audio and risking buffer exhaustion on
+2-buffer ports).
+
+Fix this in pw_impl_node_set_driver() when moving an async node to a
+different driver:
+
+- Read the old driver's clock.cycle under old->data_loop immediately
+  after detaching node->from_driver_peer.
+- Before attaching node->from_driver_peer to the new driver, check
+  parity under driver->data_loop:
+  - If the new driver is not yet prepared (!driver->rt.prepared), bump
+    driver->rt.target.activation->position.clock.cycle by 1 so its first
+    cycle matches (old_cycle + 1) & 1 cleanly, even if a remote async
+    client is still finishing its last old-driver callback.
+  - If the new driver is already prepared/running, leave its clock.cycle
+    untouched for existing followers and swap l->io[0] and l->io[1] on
+    active SPA_IO_AsyncBuffers links attached to the moved node when
+    SPA_STATUS_HAVE_DATA sits in the next write slot rather than the
+    next read slot.
+
+Signed-off-by: Ryan Murray <ryan@aurorasilicon.org>
+---
+ src/pipewire/impl-node.c | 103 +++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 103 insertions(+)
+
+--- a/src/pipewire/impl-node.c
++++ b/src/pipewire/impl-node.c
+@@ -1035,16 +1035,113 @@
+ 	SPA_ATOMIC_CAS(a->segment_owner[1], node_id, 0);
+ }
+ 
++struct async_driver_align {
++	struct pw_impl_node *node;
++	struct pw_impl_node *old;
++	struct pw_impl_node *driver;
++	uint32_t old_cycle;
++	bool have_old_cycle;
++};
++
++static int do_read_driver_cycle(struct spa_loop *loop, bool async, uint32_t seq,
++		const void *data, size_t size, void *user_data)
++{
++	struct async_driver_align *d = user_data;
++	struct pw_node_activation *a = d->old->rt.target.activation;
++	if (a != NULL) {
++		d->old_cycle = a->position.clock.cycle;
++		d->have_old_cycle = true;
++	}
++	return 0;
++}
++
++static void swap_async_links(struct spa_list *ports, struct pw_impl_node *old,
++		struct pw_impl_node *driver, uint32_t driver_cycle, bool is_output)
++{
++	struct pw_impl_port *p;
++	struct pw_impl_link *l;
++	uint32_t read_slot = (driver_cycle + 1) & 1;
++	uint32_t write_slot = driver_cycle & 1;
++
++	spa_list_for_each(p, ports, link) {
++		spa_list_for_each(l, &p->links, output_link) {
++			if (!is_output)
++				break;
++			if (!l->async || l->io == NULL || l->info.state != PW_LINK_STATE_ACTIVE)
++				continue;
++			if ((l->output->node == old && old->reliable) ||
++			    (l->output->node == driver && driver->reliable))
++				continue;
++			if (l->io[read_slot].status != SPA_STATUS_HAVE_DATA &&
++			    l->io[write_slot].status == SPA_STATUS_HAVE_DATA) {
++				struct spa_io_buffers tmp = l->io[0];
++				l->io[0] = l->io[1];
++				l->io[1] = tmp;
++			}
++		}
++		spa_list_for_each(l, &p->links, input_link) {
++			if (is_output)
++				break;
++			if (!l->async || l->io == NULL || l->info.state != PW_LINK_STATE_ACTIVE)
++				continue;
++			if ((l->output->node == old && old->reliable) ||
++			    (l->output->node == driver && driver->reliable))
++				continue;
++			if (l->io[read_slot].status != SPA_STATUS_HAVE_DATA &&
++			    l->io[write_slot].status == SPA_STATUS_HAVE_DATA) {
++				struct spa_io_buffers tmp = l->io[0];
++				l->io[0] = l->io[1];
++				l->io[1] = tmp;
++			}
++		}
++	}
++}
++
++static int do_align_async_driver(struct spa_loop *loop, bool async, uint32_t seq,
++		const void *data, size_t size, void *user_data)
++{
++	struct async_driver_align *d = user_data;
++	struct pw_node_activation *a = d->driver->rt.target.activation;
++	uint32_t driver_cycle;
++
++	if (!d->have_old_cycle || a == NULL)
++		return 0;
++
++	driver_cycle = a->position.clock.cycle;
++	if (((d->old_cycle ^ driver_cycle) & 1) == 0)
++		return 0;
++
++	if (!d->driver->rt.prepared) {
++		a->position.clock.cycle++;
++		pw_log_debug("%p: align idle driver %s cycle %u -> %u for async %s (old %s cycle %u)",
++				d->driver, d->driver->name, driver_cycle,
++				a->position.clock.cycle, d->node->name,
++				d->old->name, d->old_cycle);
++	} else {
++		swap_async_links(&d->node->output_ports, d->old, d->driver, driver_cycle, true);
++		swap_async_links(&d->node->input_ports, d->old, d->driver, driver_cycle, false);
++		pw_log_debug("%p: swapped async link slots for %s moving %s(%u) -> running %s(%u)",
++				d->driver, d->node->name, d->old->name, d->old_cycle,
++				d->driver->name, driver_cycle);
++	}
++	return 0;
++}
++
+ SPA_EXPORT
+ int pw_impl_node_set_driver(struct pw_impl_node *node, struct pw_impl_node *driver)
+ {
+ 	struct impl *impl = SPA_CONTAINER_OF(node, struct impl, this);
+ 	struct pw_impl_node *old = node->driver_node;
+ 	bool was_driving, no_driver = (driver == NULL);
++	struct async_driver_align align = { .node = node, .old = old, .driver = driver };
++	bool align_async;
+ 
+ 	if (no_driver)
+ 		driver = node;
+ 
++	align.driver = driver;
++	align_async = node->async && !no_driver && old != NULL && old != node && old != driver;
++
+ 	spa_list_remove(&node->follower_link);
+ 	spa_list_append(&driver->follower_list, &node->follower_link);
+ 
+@@ -1063,6 +1160,9 @@
+ 	/* make sure the node doesn't trigger the old driver anymore */
+ 	pw_node_peer_unref(spa_steal_ptr(node->to_driver_peer));
+ 
++	if (align_async)
++		pw_loop_locked(old->data_loop, do_read_driver_cycle, SPA_ID_INVALID, NULL, 0, &align);
++
+ 	node->driver_node = driver;
+ 	node->moved = true;
+ 
+@@ -1084,6 +1184,9 @@
+ 	if (was_driving && !node->driving)
+ 		impl->pending_state = node->info.state;
+ 
++	if (align_async)
++		pw_loop_locked(driver->data_loop, do_align_async_driver, SPA_ID_INVALID, NULL, 0, &align);
++
+ 	/* and then make the driver trigger the node */
+ 	node->from_driver_peer = pw_node_peer_ref(driver, node);
+ 
+-- 
+2.47.0
