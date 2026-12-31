@@ -34,8 +34,17 @@ class BootGateTest(unittest.TestCase):
         self.profiles = os.path.join(self.root, "profiles")
         self.setting = os.path.join(self.root, "interface")
         self.off_switch = os.path.join(self.root, "no-speakerguardd-v2")
+        self.v2_libexec = os.path.join(self.root, "v2-libexec")
+        self.lzfse = os.path.join(self.root, "lzfse")
         os.makedirs(self.dt)
         os.makedirs(os.path.join(self.profiles, "apple"))
+        os.makedirs(self.v2_libexec)
+        for binary in ("speakerguardd", "speakerguardd-provision", "speakerguardd-selfcheck"):
+            p = os.path.join(self.v2_libexec, binary)
+            open(p, "w", encoding="utf-8").close()
+            os.chmod(p, 0o755)
+        open(self.lzfse, "w", encoding="utf-8").close()
+        os.chmod(self.lzfse, 0o755)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -56,6 +65,8 @@ class BootGateTest(unittest.TestCase):
                 "--setting", self.setting,
                 "--off-switch", self.off_switch,
                 "--profiles", self.profiles,
+                "--v2-libexec", self.v2_libexec,
+                "--lzfse", self.lzfse,
             ],
             capture_output=True,
             text=True,
@@ -112,6 +123,31 @@ class BootGateTest(unittest.TestCase):
         r = self.run_gate()
         self.assertEqual(r.returncode, SKIP_EXIT, r.stderr)
 
+    def test_missing_v2_daemon_or_lzfse_skips_with_exit_77(self):
+        self.set_board("apple,j815")
+        self.assertEqual(self.run_gate().returncode, 0)
+        for binary in ("speakerguardd", "speakerguardd-provision", "speakerguardd-selfcheck"):
+            p = os.path.join(self.v2_libexec, binary)
+            os.unlink(p)
+            r = self.run_gate()
+            self.assertEqual(r.returncode, SKIP_EXIT, f"missing {binary} must skip: {r.stderr}")
+            open(p, "w", encoding="utf-8").close()
+            os.chmod(p, 0o755)
+        os.unlink(self.lzfse)
+        r = self.run_gate()
+        self.assertEqual(r.returncode, SKIP_EXIT, f"missing lzfse must skip: {r.stderr}")
+
+        policy = os.path.join(HERE, "50-omarchy-boot-policy.conf")
+        with open(policy, encoding="utf-8") as f:
+            ptext = f.read()
+        for needed in (
+            "ConditionFileIsExecutable=/usr/lib/speakerguardd-v2/speakerguardd",
+            "ConditionFileIsExecutable=/usr/lib/speakerguardd-v2/speakerguardd-provision",
+            "ConditionFileIsExecutable=/usr/lib/speakerguardd-v2/speakerguardd-selfcheck",
+            "ConditionFileIsExecutable=/usr/bin/lzfse",
+        ):
+            self.assertIn(needed, ptext)
+
     def test_non_apple_machine_is_skipped_with_exit_77(self):
         r = self.run_gate()
         self.assertEqual(r.returncode, SKIP_EXIT, r.stderr)
@@ -146,7 +182,10 @@ class BootGateTest(unittest.TestCase):
             sentinel = os.path.join(self.root, f"ran-{board}-{int(off)}")
             if os.path.exists(sentinel):
                 os.unlink(sentinel)
-            exec_cond = f"{GATE} --dt {self.dt} --setting {self.setting} --off-switch {self.off_switch} --profiles {self.profiles}"
+            exec_cond = (
+                f"{GATE} --dt {self.dt} --setting {self.setting} --off-switch {self.off_switch} "
+                f"--profiles {self.profiles} --v2-libexec {self.v2_libexec} --lzfse {self.lzfse}"
+            )
             r = subprocess.run(
                 [
                     "systemd-run", "--user", "--wait", "--collect",
@@ -197,6 +236,15 @@ class UpgradePatchTest(unittest.TestCase):
             profs = os.path.join(td, "profiles")
             os.makedirs(dt)
             os.makedirs(os.path.join(profs, "apple"))
+            v2_libexec = os.path.join(td, "v2-libexec")
+            lzfse = os.path.join(td, "lzfse")
+            os.makedirs(v2_libexec)
+            for binary in ("speakerguardd", "speakerguardd-provision", "speakerguardd-selfcheck"):
+                p = os.path.join(v2_libexec, binary)
+                open(p, "w", encoding="utf-8").close()
+                os.chmod(p, 0o755)
+            open(lzfse, "w", encoding="utf-8").close()
+            os.chmod(lzfse, 0o755)
             for board in ("j616s", "j604", "j614s", "j414c", "j700"):
                 with open(os.path.join(dt, "compatible"), "wb") as f:
                     f.write(f"apple,{board}\0apple,arm-platform\0".encode("ascii"))
@@ -205,6 +253,8 @@ class UpgradePatchTest(unittest.TestCase):
                     boot_gate=GATE,
                     dt=dt,
                     profiles=profs,
+                    v2_libexec=v2_libexec,
+                    lzfse=lzfse,
                     store=os.path.join(td, "store"),
                     off_switch=os.path.join(td, "no-off"),
                     adt=os.path.join(td, "should-not-be-read"),
@@ -522,7 +572,7 @@ class UpgradePatchTest(unittest.TestCase):
             pconf = os.path.join(td, "provision.conf")
             prep_lock = os.path.join(td, "prepare.lock")
             a = types.SimpleNamespace(
-                store=store, adt=None, at_boot=False, force=False, ipsw=None, no_switch=False,
+                store=store, adt=None, at_boot=True, force=False, ipsw=None, no_switch=False,
                 chosen=collect.CHOSEN_SPID, installer_dirs=[], scratch=os.path.join(td, "s"),
                 seat_pending=os.path.join(td, "seat-pending"), notice=os.path.join(td, "notice"),
                 graph_dir=td, off_switch=off,
@@ -538,6 +588,8 @@ class UpgradePatchTest(unittest.TestCase):
             patches = [
                 mock.patch.object(up, "PROVISION_CONF", pconf),
                 mock.patch.object(up, "PREPARE_LOCK", prep_lock),
+                mock.patch.object(up, "check_boot_policy", lambda _a: None),
+                mock.patch.object(up, "refusal_key", lambda *args, **kw: "k-r5"),
                 mock.patch.object(collect, "Identity", lambda _=None: types.SimpleNamespace(
                     unit="u1", acoustic="43", board="j815", matches_dt=lambda: True)),
                 mock.patch.object(up, "wait_interface_mode", return_value=("dual", "1")),
@@ -556,10 +608,16 @@ class UpgradePatchTest(unittest.TestCase):
             with contextlib.ExitStack() as stack:
                 for p in patches:
                     stack.enter_context(p)
-                with self.assertRaises(up.Refused):
-                    up._cmd_run(a)
+                with self.assertRaises(up.OffSwitchRefused):
+                    up.cmd_run(a)
             self.assertEqual(touched, [], "off switch created during download must abort before touching daemons")
             self.assertFalse(os.path.exists(pconf))
+            self.assertFalse(os.path.exists(os.path.join(store, "refused.json")),
+                             "mid-download off-switch refusal must NEVER poison refused.json")
+            # Broken symlink at off_switch must not be treated as active opt-out (matches systemd ConditionPathExists)
+            os.unlink(off)
+            os.symlink(os.path.join(td, "missing-target"), off)
+            up.check_off_switch(off)
 
     def test_loginctl_unknown_retries_then_defers_to_next_boot(self):
         up = self.up
@@ -714,6 +772,116 @@ class UpgradePatchTest(unittest.TestCase):
                         up.selfcheck(a, mode="dual", need_session_uid=uid, sleep=lambda _s: None)
             self.assertEqual(session_calls, [], "must not call _session(session-stop) when screen locked before retry")
 
+    def test_mid_flight_sched_other_session_deferred_schedules_retry_without_restarting_audio(self):
+        """End-to-end dual-interface --at-boot run where need_session_uid skips
+        initial session_stop(), IF_V2 is selected, and selfcheck()'s SCHED_OTHER
+        retry hits mid-flight SessionDeferred ('locked' or transient 'unknown').
+        Does NOT mock graph_deactivate: asserts schedule_retry() is armed, runtime
+        graph drop-ins are cleared with state=result=off, and zero deactivate or
+        PipeWire/WirePlumber user-systemctl restarts occur."""
+        up = self.up
+        from aurora_speaker_upgrade import collect
+
+        for mid_state in ("locked", "unknown"):
+            with self.subTest(mid_state=mid_state), tempfile.TemporaryDirectory() as td:
+                store = os.path.join(td, "store")
+                pconf = os.path.join(td, "provision.conf")
+                v2conf = os.path.join(td, "speakerguardd.conf")
+                with open(v2conf, "w", encoding="utf-8") as f:
+                    f.write(f"SGV2_USER=scott\nSGV2_UID={os.getuid()}\n")
+                gdir = os.path.join(td, "graph")
+                for sub, fname in (
+                    ("pipewire", "sgv2-j815.conf"),
+                    ("wireplumber", "60-sgv2-j815.conf"),
+                    ("raw", "50-raw.conf"),
+                ):
+                    os.makedirs(os.path.join(gdir, sub), exist_ok=True)
+                    with open(os.path.join(gdir, sub, fname), "w", encoding="utf-8") as f:
+                        f.write("# drop-in\n")
+                with open(os.path.join(gdir, "speakerguardd-owns-speakers"), "w", encoding="utf-8") as f:
+                    f.write("")
+                with open(os.path.join(gdir, "state"), "w", encoding="utf-8") as f:
+                    f.write("result=pass\n")
+
+                prep_lock = os.path.join(td, "prepare.lock")
+                lock_file = os.path.join(td, "upgrade.lock")
+                uid, gid = os.getuid(), os.getgid()
+                fake_bundle = {up.audio_tuning.MANIFEST: b'{"unit_id":"u1","aid":"AID43","macos_build":"26B123"}'}
+                fake_prov = {"source": "ipsw", "macos_build": "26B123", "aid": "AID43"}
+                lock_states = iter(["unlocked", mid_state])
+                scheduled = []
+                deactivate_calls = []
+
+                def fake_run(argv, **kw):
+                    if "deactivate" in argv:
+                        deactivate_calls.append(list(argv))
+                    if "--help" in argv:
+                        return subprocess.CompletedProcess(argv, 0, "verify --before-start --switch-interface deactivate", "")
+                    if "verify" in argv:
+                        js = argv[argv.index("--json") + 1]
+                        with open(js, "w", encoding="utf-8") as f:
+                            json.dump({"steps": [{"name": "graph", "result": "refused",
+                                                  "detail": "PipeWire sgv2-speakers runs with SCHED_OTHER"}]}, f)
+                        return subprocess.CompletedProcess(argv, 1, "", "")
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+
+                a = types.SimpleNamespace(
+                    cmd="run", store=store, adt=None, at_boot=True, force=False, ipsw=None,
+                    no_switch=False, chosen=collect.CHOSEN_SPID, installer_dirs=[],
+                    scratch=os.path.join(td, "scratch"),
+                    seat_pending=os.path.join(td, "seat-pending"),
+                    notice=os.path.join(td, "notice"),
+                    graph_dir=gdir, off_switch=os.path.join(td, "no-off"),
+                )
+                patches = [
+                    mock.patch.object(up, "PROVISION_CONF", pconf),
+                    mock.patch.object(up, "V2_CONF", v2conf),
+                    mock.patch.object(up, "PREPARE_LOCK", prep_lock),
+                    mock.patch.object(up, "GRAPH_RUN_DIR", gdir),
+                    mock.patch.object(up, "LOCK", lock_file),
+                    mock.patch.object(up, "check_boot_policy", lambda _a: None),
+                    mock.patch.object(collect, "Identity", lambda _=None: types.SimpleNamespace(
+                        unit="u1", acoustic="43", board="j815", matches_dt=lambda: True)),
+                    mock.patch.object(up, "wait_interface_mode", return_value=("dual", "1")),
+                    mock.patch.object(up, "playback_proof", return_value=[{"covers": ["x"]}]),
+                    mock.patch.object(up, "card_identity", return_value="AppleJ815"),
+                    mock.patch.object(up, "collect_key", return_value="k1"),
+                    mock.patch.object(up, "acquire_waiting", return_value=(fake_bundle, fake_prov)),
+                    mock.patch.object(up, "same_speaker_card"),
+                    mock.patch.object(up, "older_stop"),
+                    mock.patch.object(up, "provision"),
+                    mock.patch.object(up, "session_pipewire_waiting", return_value=True),
+                    mock.patch.object(up, "interface_set"),
+                    mock.patch.object(up, "tool", return_value="/usr/lib/speakerguardd-v2/speakerguardd-selfcheck"),
+                    mock.patch.object(up, "run", side_effect=fake_run),
+                    mock.patch.object(up, "run_v2", side_effect=fake_run),
+                    mock.patch.object(up, "graph_activate"),
+                    mock.patch.object(up, "wait_session_pipewire", return_value=True),
+                    mock.patch.object(up, "rtkit_ready", return_value=True),
+                    mock.patch.object(up, "_sleep_watching_seat"),
+                    mock.patch.object(up, "seat0_session", return_value=("c1", "scott", "user")),
+                    mock.patch.object(up, "seat0_host", return_value="scott"),
+                    mock.patch.object(up, "preparing_sink_off"),
+                    mock.patch.object(up, "omarchy_active_graphical_session", return_value=(uid, False)),
+                    mock.patch.object(up, "omarchy_lock_state", side_effect=lambda *args, **kw: next(lock_states)),
+                    mock.patch.object(up, "_omarchy_seat_user_info", return_value=("user", gid, td, td)),
+                    mock.patch.object(up, "_session", side_effect=AssertionError("must not call _session(session-stop/start)")),
+                    mock.patch.object(up, "schedule_retry", side_effect=lambda d: scheduled.append(d) or True),
+                ]
+                with contextlib.ExitStack() as stack:
+                    for p in patches:
+                        stack.enter_context(p)
+                    with self.assertRaises(up.SessionDeferred) as ctx:
+                        up.cmd_run(a)
+                    self.assertIsNotNone(getattr(ctx.exception, "retry_delay", None),
+                                         f"mid-flight {mid_state} must arm retry_delay so speakers recover")
+                self.assertEqual(deactivate_calls, [], "must never call speakerguardd-provision deactivate on SessionDeferred")
+                self.assertFalse(os.path.exists(os.path.join(gdir, "pipewire", "sgv2-j815.conf")))
+                self.assertFalse(os.path.exists(os.path.join(gdir, "raw", "50-raw.conf")))
+                self.assertFalse(os.path.exists(os.path.join(gdir, "speakerguardd-owns-speakers")))
+                with open(os.path.join(gdir, "state"), encoding="utf-8") as f:
+                    self.assertEqual(f.read(), "result=off\n")
+
     def test_repair_lock_held_across_post_restart_rollback_and_prepare_lock_released(self):
         up = self.up
         from aurora_speaker_upgrade import collect
@@ -749,6 +917,8 @@ class UpgradePatchTest(unittest.TestCase):
                 if args and args[0] == "restart":
                     observations["prepare_locked_at_restart"] = is_locked(prep_lock)
                     observations["repair_locked_at_restart"] = is_locked(lock_path)
+                if args and args[0] == "daemon-reload":
+                    observations["daemon_reloads"] = observations.get("daemon_reloads", 0) + 1
                 return types.SimpleNamespace(returncode=0, stdout="")
 
             orig_back = up.back_to_floor
@@ -800,6 +970,8 @@ class UpgradePatchTest(unittest.TestCase):
                             "omarchy-audio-repair.lock MUST remain held across restart")
             self.assertTrue(observations.get("repair_locked_at_rollback"),
                             "omarchy-audio-repair.lock MUST remain held during post-restart back_to_floor()")
+            self.assertEqual(observations.get("daemon_reloads"), 2,
+                             "post-restart rollback must daemon-reload to clear /run/speakerguardd-v2/switched")
             self.assertFalse(is_locked(lock_path),
                              "omarchy-audio-repair.lock MUST be released after _cmd_run exits")
 
@@ -874,6 +1046,153 @@ class UpgradePatchTest(unittest.TestCase):
             self.assertFalse(os.path.exists(os.path.join(gdir, "speakerguardd-owns-speakers")))
             with open(os.path.join(gdir, "state"), encoding="utf-8") as f:
                 self.assertEqual(f.read(), "result=off\n")
+
+    def test_waiting_session_rechecks_pipewire_before_graph_activate_and_guards_handover(self):
+        up = self.up
+        with tempfile.TemporaryDirectory() as td:
+            a = types.SimpleNamespace(scratch=td, at_boot=True, store=td, graph_dir=td,
+                                      seat_pending=os.path.join(td, "seat-pending"))
+            uid, gid = os.getuid(), os.getgid()
+            events = []
+
+            def fake_run(argv, **kw):
+                if "--help" in argv:
+                    return subprocess.CompletedProcess(argv, 0, "verify --before-start --switch-interface", "")
+                if "verify" in argv:
+                    js = argv[argv.index("--json") + 1]
+                    with open(js, "w", encoding="utf-8") as f:
+                        json.dump({"steps": [{"name": "graph", "result": "pass"}]}, f)
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            # PipeWire started during selfcheck run (session_pipewire_waiting becomes False):
+            # selfcheck MUST fall back to guarded session_stop -> graph_activate -> session_start.
+            with mock.patch.object(up, "omarchy_active_graphical_session", return_value=(uid, False)), \
+                    mock.patch.object(up, "omarchy_lock_state", return_value="unlocked"), \
+                    mock.patch.object(up, "_omarchy_seat_user_info", return_value=("user", gid, td, td)), \
+                    mock.patch.object(up, "tool", return_value="/fake/tool"), \
+                    mock.patch.object(up, "run", fake_run), \
+                    mock.patch.object(up, "run_v2", fake_run), \
+                    mock.patch.object(up, "session_pipewire_waiting", return_value=False), \
+                    mock.patch.object(up, "session_stop", side_effect=lambda: events.append("session_stop")), \
+                    mock.patch.object(up, "graph_activate", side_effect=lambda: events.append("graph_activate")), \
+                    mock.patch.object(up, "session_start", side_effect=lambda: events.append("session_start")):
+                with up.omarchy_audio_repair_guard(a):
+                    up.selfcheck(a, mode="dual", need_session_uid=uid, sleep=lambda _s: None)
+            self.assertEqual(events, ["session_stop", "graph_activate", "session_start"])
+
+            # Direct graph_activate() (e.g. v2-only check_rc=0) and hand_over_if_seat_moved()
+            # stop and restore Quickshell when PipeWire is not waiting.
+            events.clear()
+            with mock.patch.object(up, "omarchy_active_graphical_session", return_value=(uid, False)), \
+                    mock.patch.object(up, "omarchy_lock_state", return_value="unlocked"), \
+                    mock.patch.object(up, "_omarchy_seat_user_info", return_value=("user", gid, td, td)), \
+                    mock.patch.object(up, "_omarchy_user_systemd_env", return_value={"OMARCHY_PATH": td, "LC_ALL": "C.UTF-8"}), \
+                    mock.patch.object(up, "_omarchy_stop_shell", side_effect=lambda *args: events.append("stop_shell") or "stopped"), \
+                    mock.patch.object(up, "_omarchy_bring_back_shell", side_effect=lambda *args: events.append("start_shell")), \
+                    mock.patch.object(up, "read_v2_uid", return_value=uid), \
+                    mock.patch.object(up, "session_pipewire_waiting", return_value=False), \
+                    mock.patch.object(up, "tool", return_value="/usr/lib/speakerguardd-v2/speakerguardd-provision"), \
+                    mock.patch.object(up, "run_v2", side_effect=lambda argv, **kw: events.append(argv[1]) or subprocess.CompletedProcess(argv, 0, "", "")):
+                with up.omarchy_audio_repair_guard(a):
+                    up.graph_activate()
+                    up.hand_over_if_seat_moved("speakerguardd-v2.service")
+            self.assertEqual(events, ["stop_shell", "activate", "start_shell", "stop_shell", "seat", "start_shell"])
+
+    def test_cmd_check_guards_check_hardware_and_rechecks_off_switch(self):
+        up = self.up
+        from aurora_speaker_upgrade import collect
+
+        with tempfile.TemporaryDirectory() as td:
+            out_json = os.path.join(td, "check.json")
+            off = os.path.join(td, "no-off")
+            a = types.SimpleNamespace(
+                adt=None, store=os.path.join(td, "store"), scratch=os.path.join(td, "scratch"),
+                json=out_json, ipsw=None, chosen=collect.CHOSEN_SPID, installer_dirs=[],
+                off_switch=off, at_boot=False,
+            )
+            fake_bundle = {up.audio_tuning.MANIFEST: b'{"unit_id":"u1","aid":"AID43","macos_build":"26B123"}'}
+            fake_prov = {"source": "ipsw", "macos_build": "26B123", "aid": "AID43"}
+
+            def fake_run(argv, **kw):
+                if "--help" in argv:
+                    return subprocess.CompletedProcess(argv, 0, "--switch-interface verify", "")
+                if "speakerguardd-provision" in argv[0]:
+                    root = argv[argv.index("--root") + 1]
+                    params = os.path.join(root, up.PARAMS.lstrip("/"))
+                    os.makedirs(os.path.dirname(params), exist_ok=True)
+                    with open(params, "wb") as f:
+                        f.write(b"blob")
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            # 1. Locked session -> cmd_check returns EXIT_RETRY (cannot-run) without calling check_hardware.
+            patches = [
+                mock.patch.object(collect, "Identity", lambda _=None: types.SimpleNamespace(
+                    unit="u1", acoustic="43", board="j815", matches_dt=lambda: True)),
+                mock.patch.object(up, "interface_mode", return_value=("dual", "1")),
+                mock.patch.object(up, "acquire", return_value=(fake_bundle, fake_prov)),
+                mock.patch.object(up, "tool", lambda n: f"/usr/lib/speakerguardd-v2/{n}"),
+                mock.patch.object(up, "run", side_effect=fake_run),
+                mock.patch.object(up, "interface_get", return_value=up.IF_UNLOCK),
+                mock.patch.object(up, "omarchy_active_graphical_session", return_value=(1000, True)),
+                mock.patch.object(up, "check_hardware", side_effect=AssertionError("must not run check_hardware while locked")),
+            ]
+            with contextlib.ExitStack() as stack:
+                for p in patches:
+                    stack.enter_context(p)
+                rc = up.cmd_check(a)
+            self.assertEqual(rc, up.EXIT_RETRY)
+            with open(out_json, encoding="utf-8") as f:
+                data = json.loads(f.read())
+            self.assertEqual(data["result"], "cannot-run")
+
+            # 2. Off switch created during download -> cmd_check returns EXIT_REFUSED without calling check_hardware.
+            def acquire_creates_off(*args, **kw):
+                open(off, "w").close()
+                return fake_bundle, fake_prov
+
+            patches[2] = mock.patch.object(up, "acquire", side_effect=acquire_creates_off)
+            patches[6] = mock.patch.object(up, "omarchy_active_graphical_session", return_value=None)
+            with contextlib.ExitStack() as stack:
+                for p in patches:
+                    stack.enter_context(p)
+                rc = up.cmd_check(a)
+            self.assertEqual(rc, up.EXIT_REFUSED)
+            with open(out_json, encoding="utf-8") as f:
+                data = json.loads(f.read())
+            self.assertEqual(data["result"], "refused")
+
+    def test_suspend_relock_polls_while_requested_until_secure(self):
+        up = self.up
+        statuses = iter([
+            '{"secure":false,"requested":false}',
+            '{"secure":false,"requested":true}',
+            '{"secure":true,"requested":false}',
+        ])
+        calls = []
+        now = [0.0]
+
+        def fake_probe(uid, gid, env, cmd, timeout=5):
+            calls.append(list(cmd))
+            if cmd[1:] == ["lock", "status"]:
+                return subprocess.CompletedProcess(cmd, 0, next(statuses), "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        def fake_sleep(dt):
+            now[0] += dt
+
+        ok = up._omarchy_lock_screen(
+            1000, 1000, {"LC_ALL": "C.UTF-8"},
+            probe=fake_probe,
+            find_helper=lambda name, env: f"/usr/share/omarchy/bin/{name}",
+            monotonic=lambda: now[0],
+            sleep=fake_sleep,
+        )
+        self.assertTrue(ok)
+        # Should request lock once (when idle), NOT re-request while requested=true, and finish only on secure=true.
+        lock_cmds = [c for c in calls if c[1:] == ["lock", "lock"]]
+        status_cmds = [c for c in calls if c[1:] == ["lock", "status"]]
+        self.assertEqual(len(lock_cmds), 1)
+        self.assertEqual(len(status_cmds), 3)
 
     def test_lock_safe_session_guard_defers_when_locked_unknown_or_contended(self):
         up = self.up

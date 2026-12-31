@@ -16,7 +16,7 @@
  import shutil
  import signal
  import subprocess
-@@ -874,7 +876,7 @@
+@@ -883,7 +885,7 @@
  
  def reset_retry_count(a):
      d = run_dir_of(a)
@@ -25,14 +25,103 @@
          with contextlib.suppress(OSError):
              os.unlink(os.path.join(d, name))
  
-@@ -1601,10 +1603,590 @@
+@@ -1056,8 +1058,17 @@
+     p = tool("speakerguardd-provision")
+     if not p:
+         return
+-    with contextlib.suppress(OSError, subprocess.SubprocessError):
+-        run_v2([p, "seat", "--unit", v2_unit_name, "--graph-unit", graph_unit()], timeout=30)
++    guard = _active_omarchy_guard
++    paused_here = False
++    if guard is not None and not guard.shell_stopped:
++        guard.prepare_session_stop()
++        paused_here = True
++    try:
++        with contextlib.suppress(OSError, subprocess.SubprocessError):
++            run_v2([p, "seat", "--unit", v2_unit_name, "--graph-unit", graph_unit()], timeout=30)
++    finally:
++        if paused_here and guard is not None:
++            guard.finish_session_start()
+ 
+ 
+ def read_v2_user(conf=None):
+@@ -1281,6 +1292,14 @@
+         # generate it from the record just made and bring the session onto
+         # it (as speakerguardd-selfcheck.service's ExecStartPost does at
+         # boot), so verify's graph step sees it.
++        if (_active_omarchy_guard is not None and need_session_uid is not None
++                and not session_pipewire_waiting(need_session_uid)):
++            # PipeWire started (e.g. wait_preparing hit its 3 s cap) while
++            # selfcheck run ran: stop it under the Omarchy guard before
++            # graph_activate() so activate's refresh_session() never restarts
++            # PipeWire directly underneath Quickshell.
++            session_stop()
++            need_session_uid = None
+         graph_activate()
+         if need_session_uid is not None:
+             # Release speakerguardd-graph.service so PipeWire starts once on
+@@ -1306,10 +1325,18 @@
+                 if r.returncode != 0:
+                     raise Refused(f"the silent hardware self-check failed on this kernel (exit {r.returncode}): "
+                                   f"{NO_SWITCH}")
+-                graph_activate()
+-                mark_preparing(a, "need-session", uid=need_session_uid)
+-                wait_session_pipewire(need_session_uid, sleep=sleep)
+-                mark_preparing(a, "verify-user", uid=need_session_uid)
++                if _active_omarchy_guard is not None and not session_pipewire_waiting(need_session_uid):
++                    try:
++                        session_stop()
++                        graph_activate()
++                    finally:
++                        session_start()
++                    need_session_uid = None
++                else:
++                    graph_activate()
++                    mark_preparing(a, "need-session", uid=need_session_uid)
++                    wait_session_pipewire(need_session_uid, sleep=sleep)
++                    mark_preparing(a, "verify-user", uid=need_session_uid)
+             else:
+                 try:
+                     session_stop()
+@@ -1580,10 +1607,24 @@
+     p = tool("speakerguardd-provision")
+     if not p:
+         return
+-    r = run_v2([p, "activate", "--graph-unit", graph_unit()])
+-    sys.stderr.write(r.stderr[-1000:])
+-    if r.returncode != 0:
+-        raise Refused(f"speakerguardd v2 could not generate this Mac's speaker graph (exit {r.returncode})")
++    guard = _active_omarchy_guard
++    paused_here = False
++    if guard is not None and not guard.shell_stopped:
++        # speakerguardd-provision activate's refresh_session() restarts an
++        # already-running PipeWire directly. Guard it whenever PipeWire is not
++        # waiting to start so lock state, repair lock, and Quickshell are kept.
++        uid = read_v2_uid()
++        if uid is None or not session_pipewire_waiting(uid):
++            guard.prepare_session_stop()
++            paused_here = True
++    try:
++        r = run_v2([p, "activate", "--graph-unit", graph_unit()])
++        sys.stderr.write(r.stderr[-1000:])
++        if r.returncode != 0:
++            raise Refused(f"speakerguardd v2 could not generate this Mac's speaker graph (exit {r.returncode})")
++    finally:
++        if paused_here and guard is not None:
++            guard.finish_session_start()
+ 
+ 
+ def graph_deactivate():
+@@ -1610,10 +1651,602 @@
      return r.returncode == 0
  
  
 +class SessionDeferred(Retry):
-+    """Live audio restart deferred (active graphical session is locked/unknown,
-+    Quickshell could not be stopped, or omarchy-audio-repair.lock is held or
-+    unavailable); nothing was written or stopped."""
++    """Live audio restart deferred because the active graphical session is
++    locked or indeterminate, Quickshell could not be stopped, or
++    omarchy-audio-repair.lock is held or unavailable. On entry nothing has
++    changed; mid-flight, runtime graph drop-ins are cleared without restarting
++    PipeWire and a retry is scheduled when locked or transiently indeterminate."""
 +
 +
 +UNKNOWN_LOCK_RETRIES = 3
@@ -316,9 +405,10 @@
 +            lock = json.loads(status)
 +        except ValueError:
 +            lock = None
-+        if isinstance(lock, dict) and (lock.get("secure") or lock.get("requested")):
++        if isinstance(lock, dict) and lock.get("secure"):
 +            return True
-+        probe(uid, gid, env, [shell_cli, "lock", "lock"], timeout=5)
++        if not (isinstance(lock, dict) and lock.get("requested")):
++            probe(uid, gid, env, [shell_cli, "lock", "lock"], timeout=5)
 +        sleep(0.5)
 +    return False
 +
@@ -429,11 +519,20 @@
 +
 +    def release_lock(self):
 +        if self.lock_fd is not None:
-+            with contextlib.suppress(OSError):
-+                fcntl.flock(self.lock_fd, fcntl.LOCK_UN)
-+                os.close(self.lock_fd)
++            fd = self.lock_fd
 +            self.lock_fd = None
 +            self.lock_uid = None
++            try:
++                with contextlib.suppress(OSError):
++                    fcntl.flock(fd, fcntl.LOCK_UN)
++            finally:
++                with contextlib.suppress(OSError):
++                    os.close(fd)
++
++    def _defer_mid_flight(self, msg):
++        if self.lock_fd is not None:
++            return _omarchy_defer_locked(self.a, msg)
++        return _omarchy_defer_next_boot(self.a, msg)
 +
 +    def prepare_session_stop(self):
 +        """Re-check lock state, ensure repair lock is held, and stop Quickshell
@@ -444,8 +543,8 @@
 +        if sess == "unknown":
 +            if not _omarchy_has_systemd_or_omarchy():
 +                return
-+            raise _omarchy_defer_next_boot(
-+                self.a, "active graphical session state is unknown; deferring live audio restart"
++            raise self._defer_mid_flight(
++                "active graphical session state is unknown; deferring live audio restart"
 +            )
 +        if sess is None:
 +            return
@@ -456,21 +555,21 @@
 +                raise _omarchy_defer_locked(
 +                    self.a, "active graphical session is locked; deferring live audio restart until unlocked or next boot"
 +                )
-+            raise _omarchy_defer_next_boot(
-+                self.a, "active graphical session lock state could not be confirmed; deferring until next boot"
++            raise self._defer_mid_flight(
++                "active graphical session lock state could not be confirmed; deferring live audio restart"
 +            )
 +        self.acquire_lock(uid)
 +        info = _omarchy_seat_user_info(uid)
 +        if info is None:
-+            raise _omarchy_defer_next_boot(
-+                self.a, "seat user runtime directory unavailable; deferring live audio restart"
++            raise self._defer_mid_flight(
++                "seat user runtime directory unavailable; deferring live audio restart"
 +            )
 +        user, gid, home, rdir = info
 +        env = _omarchy_user_systemd_env(uid, gid, user, home, rdir)
 +        if env is None:
 +            if _omarchy_find_helper("omarchy-hyprland-session-locked", {"OMARCHY_PATH": "/usr/share/omarchy"}):
-+                raise _omarchy_defer_next_boot(
-+                    self.a, "user systemd environment unavailable before live audio restart; deferring until next boot"
++                raise self._defer_mid_flight(
++                    "user systemd environment unavailable before live audio restart; deferring live audio restart"
 +                )
 +            return
 +        suspended_from = _omarchy_boottime() - _omarchy_monotonic()
@@ -616,7 +715,7 @@
      if _session("session-stop", SESSION_STOP_LIMIT_S) is False:
          raise Refused(f"the seat user's audio session did not stop: {NO_SWITCH}")
  
-@@ -1613,7 +2195,12 @@
+@@ -1622,7 +2255,12 @@
      """The session session_stop stopped starts again (on whatever graph is
      in place now). Never fails: a session that does not come back only
      means no sound until the user logs in again."""
@@ -630,7 +729,26 @@
  
  
  def older_stop():
-@@ -2008,104 +2595,113 @@
+@@ -1787,7 +2425,17 @@
+             # one in the private root, the way 'run' does. The silent switch
+             # test needs the speakers for a few seconds (the interface is lent
+             # to it); nothing is stored outside /run.
+-            res, detail = check_hardware(sc_tool, card, params, state, conf)
++            try:
++                check_off_switch(getattr(a, "off_switch", None))
++            except Refused as e:
++                step("off-switch", "refused", str(e))
++                return finish("refused", EXIT_REFUSED, str(e))
++            try:
++                with omarchy_audio_repair_guard(a):
++                    res, detail = check_hardware(sc_tool, card, params, state, conf)
++            except SessionDeferred as e:
++                step("hardware switch test", "cannot-run", str(e))
++                return finish("cannot-run", EXIT_RETRY, str(e))
+             step("hardware switch test", res, detail)
+             if res != "pass":
+                 code = EXIT_RETRY if res == "cannot-run" else EXIT_REFUSED
+@@ -2017,104 +2665,120 @@
              note_switching(a)  # the login may have come during the download
              mark_preparing(a, "compile")
              retrying_loop = False
@@ -826,6 +944,13 @@
 +                        if not retrying_seat:
 +                            clear_preparing(a)
 +                        with prepare_locked(a):
++                            # Remove store.interface and reload PID 1 before
++                            # back_to_floor() so speakerguardd-v2-rt-generator
++                            # clears /run/speakerguardd-v2/switched and the
++                            # user@.service RT drop-in immediately.
++                            with contextlib.suppress(FileNotFoundError):
++                                os.unlink(store.interface)
++                            systemctl("daemon-reload")
 +                            back_to_floor(store, state, mode, card)
 +                            if retrying_seat:
 +                                say("seat0 changed during the live check; repeating immediately in the new session")
@@ -841,7 +966,20 @@
              if retrying_loop:
                  continue
          state["switched"] = True
-@@ -2279,11 +2875,17 @@
+@@ -2132,7 +2796,11 @@
+             now_host = seat0_host() if prov_user else None
+             if prov_user and now_host and now_host != prov_user:
+                 say(f"seat0 moved from {prov_user} to {now_host} during switch; handing over now")
+-                hand_over_if_seat_moved(v2_unit())
++                try:
++                    with omarchy_audio_repair_guard(a):
++                        hand_over_if_seat_moved(v2_unit())
++                except SessionDeferred as e:
++                    say(f"deferring live seat handover: {e}")
+         say(f"done: speakerguardd v2 owns the speakers ({prov.get('aid')}, macOS {prov.get('macos_build')}, "
+             f"{prov.get('source')})")
+         return EXIT_OK
+@@ -2294,11 +2962,17 @@
          # releases it), then v2; the session starts again on the
          # distribution's graph. After a session_stop on the way up this
          # stops nothing and starts what ran before.
