@@ -1,0 +1,103 @@
+From cd583c71bb15fda4387642cbd3c7c8f790bdf164 Mon Sep 17 00:00:00 2001
+From: David Heinemeier Hansson <david@hey.com>
+Date: Thu, 31 Dec 2026 07:48:51 -0800
+Subject: [PATCH] HID: ite: fix Logical Maximum on Lenovo ITE 048D:83DB
+ keyboard
+
+The ITE 048D:83DB I2C-HID keyboard controller used in Lenovo Snapdragon
+laptops (IdeaPad Slim 5 15Q8Y11, Yoga Slim 7x Gen 11) declares a 138-byte
+HID report descriptor whose 6-key keyboard array field has Usage Minimum
+0x00 and Usage Maximum 0xDD, but Logical Maximum 0x65 (101):
+
+  95 06 75 08 15 00 25 65 05 07 19 00 29 dd 81 00
+
+Because hid_array_value_is_valid() rejects incoming usages above
+field->logical_maximum, hid-core silently drops F13-F24 (0x68-0x73),
+including F23 (0x72) emitted as part of the Copilot key chord
+(Left Meta + Left Shift + F23).
+
+Bind 048D:83DB (HID_GROUP_GENERIC over I2C) in hid-ite and fix up the
+descriptor in ite_report_fixup() by replacing Logical Maximum 0x65
+(25 65) with 16-bit Logical Maximum 0x00DD (26 dd 00) to match Usage
+Maximum 0xDD. Skip the ITE8595 rfkill workaround in ite_event() for this
+device so its wireless radio control report keeps standard hid-input
+handling.
+---
+ drivers/hid/hid-ite.c | 38 ++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 38 insertions(+)
+
+diff --git a/drivers/hid/hid-ite.c b/drivers/hid/hid-ite.c
+index 63908f2..c7202b7 100644
+--- a/drivers/hid/hid-ite.c
++++ b/drivers/hid/hid-ite.c
+@@ -12,6 +12,7 @@
+ #include "hid-ids.h"
+ 
+ #define QUIRK_TOUCHPAD_ON_OFF_REPORT		BIT(0)
++#define QUIRK_KEYBOARD_LOGICAL_MAX		BIT(1)
+ 
+ static const __u8 *ite_report_fixup(struct hid_device *hdev, __u8 *rdesc, unsigned int *rsize)
+ {
+@@ -37,6 +38,33 @@ static const __u8 *ite_report_fixup(struct hid_device *hdev, __u8 *rdesc, unsign
+ 		}
+ 	}
+ 
++	if (quirks & QUIRK_KEYBOARD_LOGICAL_MAX) {
++		/*
++		 * Lenovo ITE 048D:83DB I2C keyboard declares Usage Maximum 0xDD
++		 * with Logical Maximum 0x65, causing hid-core to drop F13-F24
++		 * (including F23 / 0x72 used by the Copilot key).
++		 */
++		if (*rsize == 138 &&
++		    rdesc[54] == 0x25 && rdesc[55] == 0x65 &&
++		    rdesc[56] == 0x05 && rdesc[57] == 0x07 &&
++		    rdesc[58] == 0x19 && rdesc[59] == 0x00 &&
++		    rdesc[60] == 0x29 && rdesc[61] == 0xdd) {
++			__u8 *new_rdesc = devm_kmalloc(&hdev->dev, *rsize + 1,
++						       GFP_KERNEL);
++
++			if (new_rdesc) {
++				hid_info(hdev, "Fixing up Lenovo ITE 048D:83DB keyboard report descriptor\n");
++				memcpy(new_rdesc, rdesc, 54);
++				new_rdesc[54] = 0x26;
++				new_rdesc[55] = 0xdd;
++				new_rdesc[56] = 0x00;
++				memcpy(new_rdesc + 57, rdesc + 56, *rsize - 56);
++				*rsize += 1;
++				return new_rdesc;
++			}
++		}
++	}
++
+ 	return rdesc;
+ }
+ 
+@@ -70,8 +98,13 @@ static int ite_input_mapping(struct hid_device *hdev,
+ static int ite_event(struct hid_device *hdev, struct hid_field *field,
+ 		     struct hid_usage *usage, __s32 value)
+ {
++	const struct hid_device_id *id = hid_get_drvdata(hdev);
++	unsigned long quirks = id->driver_data;
+ 	struct input_dev *input;
+ 
++	if (quirks & QUIRK_KEYBOARD_LOGICAL_MAX)
++		return 0;
++
+ 	if (!(hdev->claimed & HID_CLAIMED_INPUT) || !field->hidinput)
+ 		return 0;
+ 
+@@ -129,6 +162,11 @@ static const struct hid_device_id ite_devices[] = {
+ 		     USB_VENDOR_ID_SYNAPTICS,
+ 		     USB_DEVICE_ID_SYNAPTICS_ACER_SWITCH5_017),
+ 	  .driver_data = QUIRK_TOUCHPAD_ON_OFF_REPORT },
++	/* Lenovo IdeaPad Slim 5 15Q8Y11 / Yoga Slim 7x Gen 11 I2C keyboard. */
++	{ HID_DEVICE(BUS_I2C, HID_GROUP_GENERIC,
++		     USB_VENDOR_ID_ITE,
++		     I2C_DEVICE_ID_ITE_LENOVO_YOGA_SLIM_7X_G11_KEYBOARD),
++	  .driver_data = QUIRK_KEYBOARD_LOGICAL_MAX },
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(hid, ite_devices);
+-- 
+2.98.0
+
