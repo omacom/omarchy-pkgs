@@ -51,11 +51,11 @@ async function approve({ github, context, core, vouchStatus,
       const files = diff.files;
       if (!Array.isArray(files) || files.length >= COMPARE_LIMIT ||
           typeof pr.changed_files !== 'number' || pr.changed_files > files.length) {
-        core.info(`Skipping workflow approval for PR #${expected.number}: file list incomplete (${Array.isArray(files) ? files.length : 'missing'}/${pr.changed_files ?? 'unknown'}).`);
+        core.info(`Skipping workflow approval for PR #${expected.number}: file list incomplete (${Array.isArray(files) ? files.length : 'missing'}/${pr.changed_files ?? 'unknown'}); approve held workflows or rerun any completed build manually after reviewing the diff.`);
         return;
       }
       if (files.some(touchesGitHub)) {
-        core.info(`Skipping workflow approval for PR #${expected.number}: changes files under .github/; approve workflows manually after reviewing the diff.`);
+        core.info(`Skipping workflow approval for PR #${expected.number}: changes files under .github/; approve held workflows or rerun any completed build manually after reviewing the diff.`);
         return;
       }
     }
