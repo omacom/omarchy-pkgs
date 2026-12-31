@@ -48,9 +48,12 @@ envconf="$pkgdir/usr/lib/environment.d/60-hexagon-npu-ideapad-slim-5-15q8y11.con
 grep -qx 'DSPQUEUE_QUEUE_MONITOR=2' "$envconf" || fail "sets DSPQUEUE_QUEUE_MONITOR=2 for dspqueue clients"
 
 list="$pkgdir/usr/share/qcom-firmware-extract/provided.d/lenovo,ideapad-slim5x-15q8y11.list"
-[[ -f $list ]] || fail "tells qcom-firmware-extract which firmware the board does not need from Windows"
-for f in qcadsp8480.mbn adsp_dtbs.elf adspr.jsn adsps.jsn adspua.jsn qccdsp8480.mbn cdsp_dtbs.elf qcvss8480-rel0048.mbn soccp.mbn soccp_dtb.mbn; do
+[[ -f $list ]] || fail "tells qcom-firmware-extract which firmware UEFI boots before Linux"
+for f in soccp.mbn soccp_dtb.mbn; do
   grep -qx "qcom/glymur/LENOVO/83RL/$f" "$list" || fail "lists $f as provided"
+done
+for f in qcadsp8480.mbn adsp_dtbs.elf qccdsp8480.mbn cdsp_dtbs.elf qcvss8480-rel0048.mbn; do
+  ! grep -qx "qcom/glymur/LENOVO/83RL/$f" "$list" || fail "leaves $f out of provided.d so --retire cleans up Windows updates"
 done
 
 echo "ok - lenovo-ideapad-slim-5-15q8y11-firmware"

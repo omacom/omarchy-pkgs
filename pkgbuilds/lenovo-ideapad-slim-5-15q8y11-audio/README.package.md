@@ -2,7 +2,7 @@
 
 Builds and installs the 4-FE AudioReach topology for the Lenovo IdeaPad Slim 5
 15Q8Y11 (`83RL`, Snapdragon X2 Plus / Kalambo) under
-`/usr/lib/firmware/updates/qcom/glymur/Lenovo-IdeaPad-Slim-5x-Gen-11-tplg.bin`:
+`/usr/lib/firmware/updates/qcom/glymur/Lenovo-IdeaPad-Slim-5-15Q8Y11-tplg.bin`:
 
 - `MultiMedia1` → `WSA_CODEC_DMA_RX_0` (2× WSA8845 speakers),
   `DISPLAY_PORT_RX_0` and `DISPLAY_PORT_RX_1` (USB-C DisplayPort audio)
