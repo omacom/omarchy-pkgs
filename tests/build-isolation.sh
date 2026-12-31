@@ -421,6 +421,39 @@ EOF
     exit 1
   }
   printf 'PASS: rebuilt artifacts supersede cached packages with the same filename\n'
+
+  # A pre-installed base package shadowed in [omarchy] must upgrade inside a
+  # later consumer container before makepkg resolves dependencies (e.g. glibc -> cua).
+  local ws_pub="$TEST_ROOT/w-shadow-pub"
+  init_workspace "$ws_pub"
+  fixture "$ws_pub" licenses ""
+  cat > "$ws_pub/pkgbuilds/licenses/PKGBUILD" <<'EOF'
+pkgname=licenses
+epoch=99
+pkgver=1
+pkgrel=1
+arch=(any)
+package() {
+  install -Dm644 /dev/null "$pkgdir/usr/share/build-isolation/shadow-licenses"
+}
+EOF
+  run_build "$ws_pub" licenses > "$ws_pub/build.log" 2>&1 || {
+    cat "$ws_pub/build.log"
+    exit 1
+  }
+  mkdir -p "$ws/pkgs.omarchy.org/edge/$TEST_ARCH"
+  cp "$ws_pub/build-output/edge/$TEST_ARCH"/licenses-*.pkg.tar.* "$ws/pkgs.omarchy.org/edge/$TEST_ARCH/"
+  cp "$ws_pub/build-output/edge/$TEST_ARCH/omarchy-build.db.tar.zst" "$ws/pkgs.omarchy.org/edge/$TEST_ARCH/omarchy.db.tar.zst"
+  ln -sf omarchy.db.tar.zst "$ws/pkgs.omarchy.org/edge/$TEST_ARCH/omarchy.db"
+  fixture "$ws" shadow-consumer "depends=('licenses')"
+  cat >> "$ws/pkgbuilds/shadow-consumer/PKGBUILD" <<'EOF'
+check() { [[ -f /usr/share/build-isolation/shadow-licenses ]]; }
+EOF
+  run_build "$ws" shadow-consumer > "$ws/shadow-upgrade.log" 2>&1 || {
+    cat "$ws/shadow-upgrade.log"
+    exit 1
+  }
+  printf 'PASS: pre-installed base package shadowed in omarchy upgrades for consumers\n'
 }
 
 # Worker 4: deferred pair mode and non-root file ownership rejection.
