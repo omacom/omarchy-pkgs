@@ -308,6 +308,21 @@ class UpgradePatchTest(unittest.TestCase):
         self.assertEqual(up.omarchy_lock_state(1000, False, probe=make_probe(2), user_info=uinfo, find_helper=finder), "unknown")
         self.assertEqual(up.omarchy_lock_state(1000, False, probe=make_probe(1, env_rc=1), user_info=uinfo, find_helper=finder), "unknown")
 
+    def test_run_as_user_drops_supplementary_groups_when_root(self):
+        up = self.up
+        captured = {}
+
+        def fake_subproc_run(cmd, **kw):
+            captured.update(kw)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch.object(os, "geteuid", return_value=0), \
+                mock.patch.object(subprocess, "run", side_effect=fake_subproc_run):
+            up._omarchy_run_as_user(1000, 1000, {"PATH": "/usr/bin"}, ["true"])
+        self.assertEqual(captured.get("user"), 1000)
+        self.assertEqual(captured.get("group"), 1000)
+        self.assertEqual(captured.get("extra_groups"), [])
+
     def test_lock_safe_session_guard_defers_when_locked_unknown_or_contended(self):
         up = self.up
         with tempfile.TemporaryDirectory() as td:
@@ -332,16 +347,32 @@ class UpgradePatchTest(unittest.TestCase):
             self.assertFalse(entered)
             self.assertEqual(ctx.exception.retry_delay, 30)
 
-            # 2. Indeterminate/error (exit 2) -> SessionDeferred WITHOUT retry_delay (next boot only)
+            # 2a. Early-login "unknown" clears during bounded 3x10s retry -> proceeds without deferring
+            sleeps = []
+            uid = os.getuid()
+            gid = os.getgid()
+            entered = False
+            with mock.patch.object(up, "omarchy_active_graphical_session", return_value=(uid, False)), \
+                    mock.patch.object(up, "session_pipewire_waiting", return_value=False), \
+                    mock.patch.object(up, "omarchy_lock_state", side_effect=["unknown", "unknown", "unlocked"]), \
+                    mock.patch.object(up, "_omarchy_seat_user_info", return_value=("user", gid, td, td)):
+                with up.omarchy_audio_repair_guard(a, sleep=sleeps.append):
+                    entered = True
+            self.assertTrue(entered)
+            self.assertEqual(sleeps, [10.0, 10.0])
+
+            # 2b. Persistent "unknown" retries 3x10s then raises SessionDeferred WITHOUT retry_delay (next boot only)
+            sleeps = []
             entered = False
             with mock.patch.object(up, "omarchy_active_graphical_session", return_value=(1000, False)), \
                     mock.patch.object(up, "session_pipewire_waiting", return_value=False), \
                     mock.patch.object(up, "omarchy_lock_state", return_value="unknown"), \
                     mock.patch.object(up, "clear_retry_pending") as clear_mock:
                 with self.assertRaises(up.SessionDeferred) as ctx:
-                    with up.omarchy_audio_repair_guard(a):
+                    with up.omarchy_audio_repair_guard(a, sleep=sleeps.append):
                         entered = True
             self.assertFalse(entered)
+            self.assertEqual(sleeps, [10.0, 10.0, 10.0])
             self.assertIsNone(getattr(ctx.exception, "retry_delay", None))
             clear_mock.assert_called_once()
 

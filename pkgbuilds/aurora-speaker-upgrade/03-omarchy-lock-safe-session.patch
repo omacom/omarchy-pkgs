@@ -8,7 +8,7 @@
  import shutil
  import signal
  import subprocess
-@@ -1601,6 +1602,235 @@
+@@ -1601,6 +1602,248 @@
      return r.returncode == 0
  
  
@@ -43,6 +43,7 @@
 +    if os.geteuid() == 0:
 +        kw["user"] = uid
 +        kw["group"] = gid
++        kw["extra_groups"] = []
 +    try:
 +        return subprocess.run(cmd, **kw)
 +    except (OSError, subprocess.SubprocessError):
@@ -117,7 +118,7 @@
 +
 +def _omarchy_find_helper(name, env):
 +    omarchy_path = env.get("OMARCHY_PATH") or "/usr/share/omarchy"
-+    for d in (os.path.join(omarchy_path, "bin"), "/usr/share/omarchy/bin"):
++    for d in ("/usr/share/omarchy/bin", os.path.join(omarchy_path, "bin")):
 +        cand = os.path.join(d, name)
 +        if os.access(cand, os.X_OK):
 +            return cand
@@ -167,29 +168,41 @@
 +    return "unlocked"
 +
 +
++UNKNOWN_LOCK_RETRIES = 3
++UNKNOWN_LOCK_WAIT_S = 10.0
++
++
 +@contextlib.contextmanager
-+def omarchy_audio_repair_guard(a):
++def omarchy_audio_repair_guard(a, unknown_retries=UNKNOWN_LOCK_RETRIES,
++                               unknown_wait_s=UNKNOWN_LOCK_WAIT_S, sleep=time.sleep):
 +    """Coordinate live PipeWire restarts with Omarchy's locker and
 +    omarchy-audio-watchdog BEFORE writing PROVISION_CONF, stopping older
 +    daemons, or provisioning:
 +    - No active graphical session (early boot before desktop, TTY): switch now.
 +    - Active graphical session whose PipeWire has not started yet
 +      (session_pipewire_waiting): switch now without stopping PipeWire.
-+    - Active graphical session locked ("locked") or indeterminate ("unknown"):
-+      raise SessionDeferred with no state left behind. On "locked" arm the
-+      progressive retry timer (and next boot before the session also resolves
-+      it); on "unknown" defer cleanly until the next boot (no endless timer).
++    - Active graphical session locked ("locked"): raise SessionDeferred with
++      progressive retry timer and zero state left behind.
++    - Indeterminate ("unknown", e.g. early login before Hyprland exports its
++      environment): retry up to 3 x 10 s; if still unknown, defer cleanly until
++      the next boot (no endless timer).
 +    - Active unlocked graphical session: acquire and hold
 +      /run/user/<uid>/omarchy-audio-repair.lock across the switch."""
-+    sess = omarchy_active_graphical_session()
-+    if sess is None:
-+        yield
-+        return
-+    uid, locked_hint_yes = sess
-+    if getattr(a, "at_boot", False) and session_pipewire_waiting(uid):
-+        yield
-+        return
-+    lstate = omarchy_lock_state(uid, locked_hint_yes=locked_hint_yes)
++    uid = None
++    lstate = "unknown"
++    for attempt in range(max(1, unknown_retries + 1)):
++        sess = omarchy_active_graphical_session()
++        if sess is None:
++            yield
++            return
++        uid, locked_hint_yes = sess
++        if getattr(a, "at_boot", False) and session_pipewire_waiting(uid):
++            yield
++            return
++        lstate = omarchy_lock_state(uid, locked_hint_yes=locked_hint_yes)
++        if lstate != "unknown" or attempt >= unknown_retries:
++            break
++        sleep(unknown_wait_s)
 +    if lstate != "unlocked":
 +        if lstate == "locked":
 +            e = SessionDeferred("active graphical session is locked; deferring live audio restart until unlocked or next boot")
@@ -244,7 +257,7 @@
  def session_stop():
      """The seat user's PipeWire, WirePlumber and pipewire-pulse stop before
      the speaker interface switches. A unit that will not stop even after
-@@ -2010,28 +2240,29 @@
+@@ -2010,28 +2253,29 @@
              retrying_loop = False
              with prepare_locked(a):
                  try:
@@ -296,7 +309,7 @@
                  except NoSeatUser:
                      back_to_floor(store, state, mode, card)
                      if getattr(a, "at_boot", False):
-@@ -2047,6 +2278,9 @@
+@@ -2047,6 +2291,9 @@
                              clear_retry_pending(a)
                      if not retrying_loop:
                          raise
