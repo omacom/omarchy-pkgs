@@ -2,45 +2,21 @@
 """speakerguardd-legacy-gate: whether Omarchy's older speaker protection
 daemons start on this Mac.
 
-    speakerguardd-legacy-gate [--dt DIR] [--setting FILE] [--wait S]
+    speakerguardd-legacy-gate [--dt DIR] [--setting FILE] [--off-switch FILE] [--wait S]
 
-Omarchy ships two speaker stacks. The older daemons (speakersafetyd,
-speakerguardd 0.1, speakerguardd-k114) are the default; speakerguardd v2 is a
-per-Mac opt-in (aurora-speaker-upgrade). Upstream's gate no longer answers for
-the older daemons: where Aurora ships, v2 is the only stack, and
-`speakerguardd-gate legacy` is a constant no. This program is that answer
-here: the ExecCondition of the older daemons' units (the package's drop-in)
-and the gate omarchy-mac's speaker-protection-select runs before it selects
-"Speaker Volume Unlock". Upstream's gate stays as upstream ships it.
+Omarchy ships two speaker stacks. The older daemons (speakersafetyd on its 24
+profile names, speakerguardd 0.1 on MacBook Neo, speakerguardd-k114) keep every
+Mac they already own in 4.7; speakerguardd v2 runs where aurora-speaker-upgrade
+switched this Mac (and neither /etc/omarchy-mac/no-speakerguardd-v2 nor a
+legacy-only kernel holds it back).
 
-The kernel and the upgrade's persistent switch decide, never v2's records of
-the moment: provisioning and the silent switch test run after boot, and an
-answer that followed them would race them.
+The switch file and user off switch are read directly first, without depending
+on speakerguardd-gate, so if speakerguardd-gate cannot load (missing or broken)
+an unswitched Mac's current sound keeps working instead of muting the fleet.
+A switched Mac (without the off switch), or a switch file that cannot be read,
+still fails closed (exit 1) so the older daemons never run beside v2.
 
-- a kernel without the v2 interface ("Speaker Protection" absent): the older
-  daemons start, switched or not. v2 cannot run there.
-- a kernel that serves only v2: they never start. They have nothing to own;
-  v2 holds the speakers, or the kernel's own limit does.
-- a kernel that serves both ("Speaker Protection Interface"): they start
-  until aurora-speaker-upgrade switches this Mac (their switch file says
-  "v2"), and never after. A switched Mac is v2's or the kernel's: when v2
-  cannot run on a boot, nothing runs and the kernel's own limit holds the
-  speakers. Going back is stopping speakerguardd-v2, removing that file
-  (upstream's --revert is gone) and rebooting.
-- not an Apple Silicon Mac: they start, as before this package.
-- an Apple Silicon Mac with no speaker card in the wait, or one whose
-  controls could not be read: the same as above by its switch, except that a
-  switched Mac does not start them without an answer: never beside a v2 that
-  may run.
-
-Exit 0: start the unit. Exit 1: skip it (systemd logs the condition). This
-program exits 0 or 1 only: any failure is one of them, never a status systemd
-would take for a failed unit. The reason goes to stderr, so the journal says
-why.
-
-The kernel's interface and the upgrade's switch are read with
-speakerguardd-gate's own functions from this directory: one card lookup and
-one control probe for both stacks.
+Exit 0: start the unit. Exit 1: skip it (systemd logs the condition).
 """
 import argparse
 import importlib.machinery
@@ -52,6 +28,7 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 GATE = os.path.join(HERE, "speakerguardd-gate")
 DT = "/proc/device-tree"
 SETTING = "/var/lib/aurora-speaker-upgrade/interface"
+OFF_SWITCH = "/etc/omarchy-mac/no-speakerguardd-v2"
 SWITCHED = "v2"
 
 
@@ -69,20 +46,42 @@ def load_gate(path):
     return gate
 
 
-def look(path, wait, dt, setting_path):
+def read_setting_direct(path):
+    """Read the upgrade switch directly without requiring speakerguardd-gate.
+    Returns 'v2', None (not switched), or 'unreadable'."""
+    try:
+        with open(path) as f:
+            v = f.read().strip()
+    except FileNotFoundError:
+        return None
+    except PermissionError:
+        return "unreadable"
+    except OSError:
+        return "unreadable" if os.path.lexists(os.path.dirname(str(path))) else None
+    return v if v == SWITCHED else None
+
+
+def look(path, wait, dt, setting_path, off_switch=OFF_SWITCH):
     """(Apple Silicon Mac, interface, card, switched, error): what the gate's
-    own functions say; switched is None when the gate could not be loaded or
-    the switch could not be read, and the question cannot be answered."""
+    own functions say; switched is None only when the switch itself cannot be
+    read. If speakerguardd-gate fails to load, switched is still known from
+    read_setting_direct(), so unswitched Macs keep their current sound."""
     dt, setting_path = str(dt), str(setting_path)
+    user_off = bool(off_switch) and os.path.lexists(str(off_switch))
+    direct_setting = None if user_off else read_setting_direct(setting_path)
+    if direct_setting == "unreadable":
+        return None, None, None, None, (f"cannot read the upgrade's switch {setting_path} as uid {os.geteuid()} "
+                                        "(the gate must run as root, ExecCondition=+...)")
+    on = (not user_off) and (direct_setting == SWITCHED)
     try:
         gate = load_gate(path)
-        setting = gate.upgrade_setting(setting_path)
-    except Exception as e:  # noqa: BLE001 - unanswerable below
-        return None, None, None, None, f"{type(e).__name__}: {e}"
+        setting = None if user_off else gate.upgrade_setting(setting_path)
+    except Exception as e:  # noqa: BLE001 - unswitched Macs keep working when helper cannot load
+        return None, None, None, on, f"helper {path} could not load ({type(e).__name__}: {e})"
     if setting == "unreadable":
         return None, None, None, None, (f"cannot read the upgrade's switch {setting_path} as uid {os.geteuid()} "
                                         "(the gate must run as root, ExecCondition=+...)")
-    on = setting == SWITCHED
+    on = (not user_off) and (setting == SWITCHED)
     try:
         if gate.board_of(dt) is None:
             return False, None, None, on, ""
@@ -92,13 +91,16 @@ def look(path, wait, dt, setting_path):
         return None, None, None, on, f"{type(e).__name__}: {e}"
 
 
-def decide(apple, iface, card, on, error=""):
+def decide(apple, iface, card, on, error="", user_off=False):
     """(start the older daemons, reason)."""
     if apple is False:
         return True, "no Apple device tree: not an Apple Silicon Mac, the older daemons start as before"
     if iface == "v2":
         return False, f"the kernel serves only the v2 interface on {card}: the older daemons have nothing to own"
     if iface == "dual":
+        if user_off:
+            return True, (f"the kernel serves both interfaces on {card} and /etc/omarchy-mac/no-speakerguardd-v2 "
+                          "turned speakerguardd v2 off: the older daemons may protect the speakers")
         if on:
             return False, (f"the kernel serves both interfaces on {card} and aurora-speaker-upgrade switched this "
                            "Mac to v2: speakerguardd v2 protects the speakers, or the kernel's own limit does")
@@ -106,9 +108,10 @@ def decide(apple, iface, card, on, error=""):
                       "this Mac: the older daemons protect the speakers")
     if iface == "legacy":
         return True, f"the kernel has no v2 interface on {card}: the older daemons protect the speakers"
-    # No usable answer from the speaker card.
+    # No usable answer from the speaker card (or helper failed to load).
     if on:
-        why = "no speaker card in the wait" if card is None else f"the controls of speaker card {card} could not be read"
+        why = (f"the helper failed ({error})" if error else
+               ("no speaker card in the wait" if card is None else f"the controls of speaker card {card} could not be read"))
         return False, (f"switched to v2, and {why}: the older daemons do not start without an answer from the "
                        "kernel; speakerguardd v2 protects the speakers, or the kernel's own limit does")
     if card is not None:
@@ -124,15 +127,17 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog="speakerguardd-legacy-gate")
     ap.add_argument("--dt", default=DT)
     ap.add_argument("--setting", default=SETTING, help="the upgrade's persistent interface choice")
+    ap.add_argument("--off-switch", default=OFF_SWITCH, help="persistent user off switch for speakerguardd v2")
     ap.add_argument("--wait", type=float, default=15.0, help="seconds to wait for the speaker card")
     ap.add_argument("--gate", default=GATE, help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
     try:
-        apple, iface, card, on, error = look(args.gate, args.wait, args.dt, args.setting)
+        user_off = bool(args.off_switch) and os.path.lexists(str(args.off_switch))
+        apple, iface, card, on, error = look(args.gate, args.wait, args.dt, args.setting, args.off_switch)
         if on is None:
             start, why = False, (f"{error}: the older daemons do not start beside a v2 that may run")
         else:
-            start, why = decide(apple, iface, card, on, error)
+            start, why = decide(apple, iface, card, on, error, user_off=user_off)
     except Exception as e:  # noqa: BLE001 - exit 1 only, whatever went wrong
         start, why = False, f"the gate failed ({type(e).__name__}: {e}): the older daemons do not start beside a v2 that may run"
     log(("starting the older daemons: " if start else "not starting the older daemons: ") + why)

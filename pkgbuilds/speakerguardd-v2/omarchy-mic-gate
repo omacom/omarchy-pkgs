@@ -1,0 +1,166 @@
+#!/usr/bin/python3 -I
+"""omarchy-mic-gate: Omarchy ExecCondition for speakerguardd-v2-mic.service.
+
+    omarchy-mic-gate [--dt DIR] [--setting FILE] [--off-switch FILE] [--profiles DIR] [--wp-conf-dir DIR]
+
+Skip speakerguardd-v2-mic.service when:
+- /etc/omarchy-mac/no-speakerguardd-v2 is present (always wins).
+- Not an Apple Silicon Mac.
+- aurora-audio / asahi-audio WirePlumber rules already own this board's built-in
+  microphone (e.g. J704, J713, J714, J715, and M1-M4/Neo), so v2 never fights
+  omarchy-audio-asahi-mic-map.
+- The board uses one of the 24 speakersafetyd profiles or MacBook Neo (j700)
+  and has not been switched to v2.
+
+Exit 0: allow speakerguardd-v2-mic.service to run.
+Exit 1: skip speakerguardd-v2-mic.service cleanly.
+"""
+import argparse
+import os
+import re
+import string
+import sys
+
+DT = "/proc/device-tree"
+SETTING = "/var/lib/aurora-speaker-upgrade/interface"
+OFF_SWITCH = "/etc/omarchy-mac/no-speakerguardd-v2"
+PROFILES = "/usr/share/speakersafetyd"
+WP_CONF_DIR = "/usr/share/wireplumber/wireplumber.conf.d"
+
+KNOWN_SPEAKERSAFETYD_FAMILIES = frozenset((
+    "j180", "j274", "j293", "j313", "j314", "j316", "j375", "j413", "j414",
+    "j415", "j416", "j473", "j474", "j475", "j493", "j504", "j514", "j516",
+    "j575", "j604", "j613", "j614", "j615", "j616",
+))
+
+
+def log(*a):
+    print("omarchy-mic-gate:", *a, file=sys.stderr, flush=True)
+
+
+def read_board(dt):
+    try:
+        with open(os.path.join(dt, "compatible"), "rb") as f:
+            first = f.read().split(b"\0", 1)[0].decode("ascii", errors="strict")
+    except (OSError, UnicodeDecodeError):
+        return None
+    if not first.startswith("apple,") or len(first) <= 6:
+        return None
+    return first[6:]
+
+
+def profile_has_visense_pcm(path):
+    """Mirrors omarchy-mac's speaker-safety-profile [Globals]/visense_pcm rule."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            lines = f.readlines()
+    except OSError:
+        return False
+    section = ""
+    found = False
+    for raw in lines:
+        line = raw.rstrip("\r\n")
+        for mark in ("#", ";"):
+            if mark in line:
+                line = line.split(mark, 1)[0]
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip()
+            continue
+        if section != "Globals":
+            continue
+        m = re.match(r"^([^=:]+)[=:](.*)$", line)
+        if m:
+            key, val = m.group(1).strip(), m.group(2).strip()
+            if key == "visense_pcm":
+                found = bool(re.fullmatch(r"[0-9]+", val))
+        elif line == "visense_pcm":
+            found = False
+    return found
+
+
+def speakersafetyd_owns(board, profiles_dir):
+    model = board.rstrip(string.ascii_letters)
+    if not model:
+        return False
+    if model in KNOWN_SPEAKERSAFETYD_FAMILIES:
+        return True
+    prof = os.path.join(profiles_dir, "apple", f"{model}.conf")
+    return os.path.isfile(prof) and profile_has_visense_pcm(prof)
+
+
+def asahi_owns_mic(board, wp_conf_dir):
+    """Mirrors omarchy-audio-asahi-mic-map's array() check against
+    /usr/share/wireplumber/wireplumber.conf.d/*.conf."""
+    if not board or not wp_conf_dir or not os.path.isdir(wp_conf_dir):
+        return False
+    m = re.match(r"^([a-z]+[0-9]+)", board)
+    if not m:
+        return False
+    card_prefix = f"Apple{m.group(1).capitalize()}"
+    pat = re.compile(r'"hw:' + re.escape(card_prefix) + r'(?:Mic|HPAI|AOP),')
+    try:
+        names = sorted(os.listdir(wp_conf_dir))
+    except OSError:
+        return False
+    for name in names:
+        if not name.endswith(".conf"):
+            continue
+        try:
+            text = open(os.path.join(wp_conf_dir, name), encoding="utf-8", errors="replace").read()
+        except OSError:
+            continue
+        if pat.search(text):
+            return True
+    return False
+
+
+def already_switched(setting_path):
+    try:
+        with open(setting_path, encoding="utf-8") as f:
+            return f.read().strip() == "v2"
+    except OSError:
+        return False
+
+
+def decide(args):
+    if args.off_switch and os.path.lexists(args.off_switch):
+        return False, f"user off switch present ({args.off_switch})"
+    board = read_board(args.dt)
+    if board is None:
+        return False, "not an Apple Silicon Mac"
+    if asahi_owns_mic(board, args.wp_conf_dir):
+        return False, f"{board} microphone is owned by asahi-audio ({args.wp_conf_dir}); skipping v2 mic"
+    if already_switched(args.setting):
+        return True, f"{board} is already switched to v2 ({args.setting})"
+    apple_dir = os.path.join(args.profiles, "apple")
+    if not os.path.isdir(apple_dir) or not os.access(apple_dir, os.R_OK | os.X_OK):
+        return False, f"speakersafetyd profile directory missing or unreadable ({apple_dir}); skipping fail-closed"
+    if speakersafetyd_owns(board, args.profiles):
+        return False, f"{board} uses speakersafetyd in Omarchy; keeping current microphone"
+    if board == "j700":
+        return False, "j700 (MacBook Neo) keeps its current microphone in Omarchy"
+    return True, f"{board} is eligible for speakerguardd v2 microphone provisioning"
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="omarchy-mic-gate")
+    ap.add_argument("--dt", default=DT)
+    ap.add_argument("--setting", default=SETTING)
+    ap.add_argument("--off-switch", default=OFF_SWITCH)
+    ap.add_argument("--profiles", default=PROFILES)
+    ap.add_argument("--wp-conf-dir", default=WP_CONF_DIR)
+    args = ap.parse_args(argv)
+    try:
+        allow, why = decide(args)
+    except Exception as e:  # noqa: BLE001 - fail closed (skip mic unit)
+        log(f"skipping: gate error ({type(e).__name__}: {e})")
+        return 1
+    log(("allowing: " if allow else "skipping: ") + why)
+    return 0 if allow else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
