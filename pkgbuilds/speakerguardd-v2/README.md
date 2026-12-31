@@ -95,11 +95,21 @@ graph files.
 
 ## Turning v2 off
 
-To disable `speakerguardd-v2` immediately and across updates and restarts:
+`/etc/omarchy-mac/no-speakerguardd-v2` is a persistent opt-out that survives
+updates and restarts and takes effect for the active stack after a reboot:
 
 ```bash
 sudo install -Dm644 /dev/null /etc/omarchy-mac/no-speakerguardd-v2
 sudo systemctl stop aurora-speaker-upgrade-retry.timer aurora-speaker-upgrade.service speakerguardd-v2.service speakerguardd-v2-mic.service
 ```
 
-Then reboot. Remove `/etc/omarchy-mac/no-speakerguardd-v2` to allow v2 again.
+Then reboot. Notes:
+- `/var/lib/aurora-speaker-upgrade/interface` stays `v2`, so removing
+  `/etc/omarchy-mac/no-speakerguardd-v2` and rebooting re-enables v2.
+- Legacy speaker playback only returns on dual kernels for boards with a legacy
+  profile (`speakersafetyd`, `speakerguardd` 0.1, or `speakerguardd-k114`);
+  otherwise only the kernel's own volume limit holds the speakers.
+- Because `50-omarchy-speaker-v2-off.conf` skips `speakerguardd-v2-graph.service`
+  after reboot, harmless dangling symlinks pointing at `/run/speakerguardd-graph`
+  may remain under `~/.config/{pipewire,wireplumber}` until removed or v2 is
+  re-enabled.
