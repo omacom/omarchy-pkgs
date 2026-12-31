@@ -20,7 +20,7 @@ Updates are reviewed (`"review": true`): a new upstream release opens a draft PR
 - Check whether upstream `rockowitz/ddcutil` includes `"PA Semi SMBus"` in `src/sysfs/sysfs_simple.c` (`ignorable_i2c_device_sysfs_name()`). Because the patch applies with `--fuzz=0`, surrounding context changes fail loudly in `prepare()`.
 - `bin/check-shadowed` goes red when Arch Linux ARM's version passes this one; update the carry or retire it.
 - Compare Arch's [PKGBUILD](https://gitlab.archlinux.org/archlinux/packaging/packages/ddcutil) for changed dependencies or configure flags.
-- Set `pkgrel` to Arch Linux ARM's current `pkgrel` with `.1` after it (`1.1`), so this build outranks the Arch build it replaces and yields cleanly to Arch's next build.
+- Set `pkgrel` to Arch Linux ARM's current `pkgrel` with `.1` after it (`1.1`), so `vercmp` stays ahead of the shadowed Arch Linux ARM build (`3.0.2-1`) while remaining below Arch's next build (`3.0.2-2`) for a forward-only upgrade once retired. Note that while published in `[omarchy]`, `pacman` still prefers `[omarchy]` over `[extra]` by repository order regardless of `pkgrel`.
 
 ## Retiring the carry
 
