@@ -695,45 +695,28 @@ cp "$T/chan-before.db" "$T/chan-ret-dup.db"
   && cmp -s "$T/chan-ret-dup.db" "$T/chan-before.db" \
   && pass "split_db refuses promoting and retiring the same package" || fail "split_db promote+retire overlap: $(cat "$T/ret-dup.err")"
 
-# prepare --retire prunes retired shadows from [omarchy] right after pacman -Syy and before pacman -Suu.
+# prepare --sync-only stops after pacman -Syy so prepare_view can expose [promoted] and strip retired shadows before pacman -Suu.
 (
   source "$ROOT/helpers/fast-ring-check.sh"
-  mkdir -p "$T/prepret/sync" "$T/prepret/src/keep-1-1" "$T/prepret/src/stay-1-1"
-  printf '%%NAME%%\nkeep\n' > "$T/prepret/src/keep-1-1/desc"
-  printf '%%NAME%%\nstay\n' > "$T/prepret/src/stay-1-1/desc"
-  (cd "$T/prepret/src" && bsdtar -czf "$T/prepret/omarchy.db" -- *)
-  printf '[core]\n' > "$T/prepret/pacman.conf"
-  : > "$T/prepret/pacman.log"
-  pacman() {
-    case $1 in
-      -Syy)
-        cp "$T/prepret/omarchy.db" "$PACMAN_SYNC/omarchy.db"
-        printf 'sig' > "$PACMAN_SYNC/omarchy.db.sig"
-        echo "Syy" >> "$T/prepret/pacman.log"
-        ;;
-      -Qmq) echo "Qmq" >> "$T/prepret/pacman.log" ;;
-      -Suu)
-        bsdtar -tf "$PACMAN_SYNC/omarchy.db" | grep '/$' | sort | tr '\n' ' ' > "$T/prepret/db-at-suu"
-        [[ ! -e "$PACMAN_SYNC/omarchy.db.sig" ]] || return 1
-        echo "Suu" >> "$T/prepret/pacman.log"
-        ;;
-    esac
-  }
-  PACMAN_CONF="$T/prepret/pacman.conf" PACMAN_MIRRORLIST="$T/prepret/mirrorlist" PACMAN_SYNC="$T/prepret/sync" \
-    prepare rc x86_64 --retire keep
-) && [[ $(< "$T/prepret/db-at-suu") == "stay-1-1/ " ]] \
-  && [[ $(tr '\n' ';' < "$T/prepret/pacman.log") == "Syy;Qmq;Suu;" ]] \
-  && pass "prepare --retire strips retired shadows before pacman -Suu in one pass" || fail "prepare --retire"
+  mkdir -p "$T/prepsync"
+  printf '[core]\n' > "$T/prepsync/pacman.conf"
+  : > "$T/prepsync/pacman.log"
+  pacman() { echo "$1" >> "$T/prepsync/pacman.log"; }
+  PACMAN_CONF="$T/prepsync/pacman.conf" PACMAN_MIRRORLIST="$T/prepsync/mirrorlist" \
+    prepare rc x86_64 --sync-only
+) && [[ $(tr '\n' ';' < "$T/prepsync/pacman.log") == "-Syy;" ]] \
+  && pass "prepare --sync-only runs pacman -Syy without upgrading early" || fail "prepare --sync-only"
 
-# prepare_view --retire forwards --retire to prepare and splits retired entries out of [omarchy] without a second pacman -Suu.
+# prepare_view --retire exposes [promoted] and strips retired shadows from [omarchy] BEFORE running pacman -Suu in one transaction.
 (
   printf '[core]\n' > "$T/view/pacman.conf"
-  rm -f "$T/view/sync"/* "$T/view/pacman.log" "$T/view/prepare.args"
+  rm -f "$T/view/sync"/* "$T/view/pacman.log" "$T/view/prepare.args" "$T/view/repos-at-suu" "$T/view/prom-at-suu"
   prepare() {
     echo "$*" > "$T/view/prepare.args"
     if [[ ${3:-} != --no-omarchy ]]; then
       sed -i '/^\[core\]$/i [omarchy]\nServer = stub\n' "$PACMAN_CONF"
     fi
+    printf 'sig' > "$PACMAN_SYNC/omarchy.db.sig"
   }
   curl() {
     local out="" write="" url=""
@@ -750,14 +733,22 @@ cp "$T/chan-before.db" "$T/chan-ret-dup.db"
       */edge/x86_64/omarchy.db*) cp "$T/from.db" "$out"; [[ -n $write ]] && printf '200'; return 0 ;;
     esac
   }
-  pacman() { echo "$*" >> "$T/view/pacman.log"; }
+  pacman() {
+    echo "$*" >> "$T/view/pacman.log"
+    if [[ $1 == -Suu ]]; then
+      [[ ! -e "$PACMAN_SYNC/omarchy.db.sig" ]] || return 1
+      [[ -z $(bsdtar -tf "$PACMAN_SYNC/omarchy.db") ]] || return 1
+      awk '/^\[(promoted|omarchy|core)\]$/ { print }' "$PACMAN_CONF" | tr '\n' ' ' > "$T/view/repos-at-suu"
+      bsdtar -tf "$PACMAN_SYNC/promoted.db" | grep '/$' | sort | tr '\n' ' ' > "$T/view/prom-at-suu"
+    fi
+  }
   PACMAN_CONF="$T/view/pacman.conf" PACMAN_SYNC="$T/view/sync" \
     prepare_view rc edge x86_64 --retire keep moved new
-) && [[ $(< "$T/view/prepare.args") == "rc x86_64 --retire keep" ]] \
-  && [[ -z $(bsdtar -tf "$T/view/sync/omarchy.db") ]] \
-  && [[ $(bsdtar -tf "$T/view/sync/promoted.db" | grep '/$' | sort | tr '\n' ' ') == "moved-1-2/ new-1-1/ " ]] \
-  && [[ ! -s "$T/view/pacman.log" ]] \
-  && pass "prepare_view --retire forwards --retire to prepare without a second pacman -Suu" || fail "prepare_view --retire"
+) && [[ $(< "$T/view/prepare.args") == "rc x86_64 --sync-only" ]] \
+  && [[ $(< "$T/view/repos-at-suu") == "[promoted] [omarchy] [core] " ]] \
+  && [[ $(< "$T/view/prom-at-suu") == "moved-1-2/ new-1-1/ " ]] \
+  && grep -qxF -- "-Suu --noconfirm" "$T/view/pacman.log" \
+  && pass "prepare_view --retire exposes [promoted] and strips retired shadows before pacman -Suu" || fail "prepare_view --retire"
 
 # bin/check-promotion --retire passes --retire to prepare-view for TO only (not FROM/edge baselines),
 # and refuses unreadable or malformed retire files.

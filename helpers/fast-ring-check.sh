@@ -92,38 +92,8 @@ rebuild_sonames() {
   grep -E '^(libQt[0-9]|libpython3)' || true
 }
 
-prepare() {
-  local channel=$1 arch=$2 mode="" server
-  shift 2
-  local -a retire=()
-  while [[ $# -gt 0 ]]; do
-    case $1 in
-      --no-omarchy) mode=--no-omarchy; shift ;;
-      --retire)
-        [[ $# -ge 2 && -n $2 ]] || { echo "--retire requires a package name" >&2; return 1; }
-        retire+=("$2"); shift 2 ;;
-      *) echo "unknown prepare option: $1" >&2; return 1 ;;
-    esac
-  done
-  local base=${OMARCHY_PKGS_BASE:-https://pkgs.omarchy.org}
-  local conf=${PACMAN_CONF:-/etc/pacman.conf}
-  local sync=${PACMAN_SYNC:-/var/lib/pacman/sync}
+sync_installed_to_channel() {
   local -a foreign=()
-  server=$(channel_mirror "$channel" "$arch") || { echo "unknown channel $channel for $arch" >&2; exit 2; }
-  printf 'Server = %s\n' "$server" > "${PACMAN_MIRRORLIST:-/etc/pacman.d/mirrorlist}" || return 1
-  sed -i '/^\[omarchy\]/,/^$/d' "$conf" || return 1
-  if [[ $mode != --no-omarchy ]]; then
-    sed -i "/^\[core\]$/i [omarchy]\nSigLevel = Required DatabaseOptional\nServer = $base/$channel/$arch\n" "$conf" || return 1
-  fi
-  # -yy: the image's databases are edge's and newer than the channel's, so
-  # a plain -y would call them current and keep them.
-  pacman -Syy --noconfirm || return 1
-  if (( ${#retire[@]} )) && [[ $mode != --no-omarchy ]]; then
-    # Strip retired shadows from [omarchy] before pacman -Suu so installed
-    # system libraries resolve against the underlying channel repos in one pass.
-    prune_db "$sync/omarchy.db" "${retire[@]}" || return 1
-    rm -f "$sync/omarchy.db.sig"
-  fi
   # A package edge added and the channel does not have yet would otherwise
   # stay installed and satisfy a dependency no machine on the channel can.
   # Removed first: its dependencies could hold back the downgrade.
@@ -133,6 +103,23 @@ prepare() {
   fi
   # -uu: a channel's snapshot is older than the image's, so this downgrades.
   pacman -Suu --noconfirm || return 1
+}
+
+prepare() {
+  local channel=$1 arch=$2 mode=${3:-} server
+  local base=${OMARCHY_PKGS_BASE:-https://pkgs.omarchy.org}
+  local conf=${PACMAN_CONF:-/etc/pacman.conf}
+  server=$(channel_mirror "$channel" "$arch") || { echo "unknown channel $channel for $arch" >&2; exit 2; }
+  printf 'Server = %s\n' "$server" > "${PACMAN_MIRRORLIST:-/etc/pacman.d/mirrorlist}" || return 1
+  sed -i '/^\[omarchy\]/,/^$/d' "$conf" || return 1
+  if [[ $mode != --no-omarchy ]]; then
+    sed -i "/^\[core\]$/i [omarchy]\nSigLevel = Required DatabaseOptional\nServer = $base/$channel/$arch\n" "$conf" || return 1
+  fi
+  # -yy: the image's databases are edge's and newer than the channel's, so
+  # a plain -y would call them current and keep them.
+  pacman -Syy --noconfirm || return 1
+  [[ $mode == --sync-only ]] && return 0
+  sync_installed_to_channel
 }
 
 # db_entry_name <desc>: set REPLY to the package's %NAME% without forking.
@@ -148,29 +135,6 @@ db_entry_name() {
     fi
   done < "$1"
   return 1
-}
-
-# prune_db <db> <name>...: remove any matching package entries from <db>.
-prune_db() {
-  local db=$1 t dir name REPLY
-  shift
-  local -A drop=()
-  for name in "$@"; do drop[$name]=1; done
-  t=$(mktemp -d)
-  if ! bsdtar -xf "$db" -C "$t"; then
-    rm -rf "$t"; return 1
-  fi
-  for dir in "$t"/*/; do
-    [[ -d $dir ]] || continue
-    db_entry_name "$dir/desc" || { echo "missing %NAME% in $dir" >&2; rm -rf "$t"; return 1; }
-    if [[ -n ${drop[$REPLY]:-} ]]; then
-      rm -rf "$dir" || { rm -rf "$t"; return 1; }
-    fi
-  done
-  if ! (cd "$t" && shopt -s nullglob && entries=(*) && bsdtar -czf "$db" -T /dev/null -- "${entries[@]}"); then
-    rm -rf "$t"; return 1
-  fi
-  rm -rf "$t"
 }
 
 # split_db <channel db> <from db> <promoted db> [--retire <name>...] <name>...:
@@ -253,8 +217,16 @@ prepare_view() {
   # The CDN can serve a database a minute old; a query string skips it.
   rc=0
   code=$(curl -sSL --retry 3 -o "$t/channel.db" -w '%{http_code}' "$base/$channel/$arch/omarchy.db?$RANDOM") || rc=$?
+  local deferred_sync=0
   if (( rc == 0 )) && [[ $code == 200 ]]; then
-    prepare "$channel" "$arch" "${split_args[@]}" || { rm -rf "$t"; return 1; }
+    if (( ${#split_args[@]} )); then
+      # Sync databases first; run pacman -Suu after split_db exposes [promoted]
+      # and strips retired shadows so interdependent upgrades resolve in one transaction.
+      prepare "$channel" "$arch" --sync-only || { rm -rf "$t"; return 1; }
+      deferred_sync=1
+    else
+      prepare "$channel" "$arch" || { rm -rf "$t"; return 1; }
+    fi
     mv "$t/channel.db" "$sync/omarchy.db"
   elif (( rc == 0 )) && [[ $code == 404 && $channel != "$from" && $channel != edge ]]; then
     prepare "$channel" "$arch" --no-omarchy || { rm -rf "$t"; return 1; }
@@ -279,6 +251,9 @@ prepare_view() {
   else
     rm -f "$sync/omarchy.db"
     sed -i "/^\[core\]$/i [promoted]\nSigLevel = Required DatabaseOptional\nServer = $base/$from/$arch\n" "$conf"
+  fi
+  if (( deferred_sync )); then
+    sync_installed_to_channel || return 1
   fi
   local cache=${PKG_CACHE_DIR:-/pkg-cache}
   cache=${cache%/}
