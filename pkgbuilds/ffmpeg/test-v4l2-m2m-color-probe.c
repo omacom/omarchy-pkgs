@@ -1018,9 +1018,13 @@ static int test_h264_bt709_limited(void)
     return 0;
 }
 
-static int test_h264_srgb_full_range(void)
+static int test_h264_full_range_rejected_upfront(void)
 {
+    /* Even when apple-ave echoes V4L2_QUANTIZATION_FULL_RANGE on S_FMT,
+     * h264_v4l2m2m must reject AVCOL_RANGE_JPEG up front so pre-VUI kernels
+     * cannot emit unsignaled full-range H.264 bitstreams. */
     reset_observations();
+    g_ave_accept_full_range = 1;
     const AVCodec *codec = avcodec_find_encoder_by_name("h264_v4l2m2m");
     AVCodecContext *ctx = avcodec_alloc_context3(codec);
     ctx->width = 1280;
@@ -1034,67 +1038,106 @@ static int test_h264_srgb_full_range(void)
 
     int ret = avcodec_open2(ctx, codec, NULL);
     avcodec_free_context(&ctx);
-    CHECK(ret == 0, "h264 sRGB full-range open failed: %s", av_err2str(ret));
+    CHECK(ret == AVERROR(EINVAL),
+          "expected EINVAL for full-range h264_v4l2m2m, got %d (%s)",
+          ret, av_err2str(ret));
+    CHECK(g_ave_s_fmt_out_hits == 0,
+          "full-range h264_v4l2m2m opened/configured apple-ave (%d S_FMT hits)",
+          g_ave_s_fmt_out_hits);
+    printf("PASS: test_h264_full_range_rejected_upfront\n");
+    return 0;
+}
+
+static int test_hevc_and_h264_partial_and_display_p3(void)
+{
+    /* 1. Display P3 (AVCOL_PRI_SMPTE432) full range on HEVC */
+    reset_observations();
+    const AVCodec *hevc = avcodec_find_encoder_by_name("hevc_v4l2m2m");
+    AVCodecContext *ctx = avcodec_alloc_context3(hevc);
+    ctx->width = 1280;
+    ctx->height = 720;
+    ctx->pix_fmt = AV_PIX_FMT_NV12;
+    ctx->time_base = (AVRational){1, 30};
+    ctx->color_primaries = AVCOL_PRI_SMPTE432;
+    ctx->color_trc = AVCOL_TRC_IEC61966_2_1;
+    ctx->color_range = AVCOL_RANGE_JPEG;
+    int ret = avcodec_open2(ctx, hevc, NULL);
+    avcodec_free_context(&ctx);
+    CHECK(ret == 0, "hevc_v4l2m2m Display P3 full-range open failed: %s", av_err2str(ret));
+    CHECK(g_ave_last_s_fmt_out_in.fmt.pix_mp.colorspace == V4L2_COLORSPACE_DCI_P3 &&
+          g_ave_last_s_fmt_out_in.fmt.pix_mp.quantization == V4L2_QUANTIZATION_FULL_RANGE,
+          "hevc_v4l2m2m Display P3 mismatch: cs=%u qt=%u",
+          g_ave_last_s_fmt_out_in.fmt.pix_mp.colorspace,
+          g_ave_last_s_fmt_out_in.fmt.pix_mp.quantization);
+
+    /* 2. Unmapped primaries (AVCOL_PRI_FILM) + full range preserves negotiated colorspace on HEVC */
+    reset_observations();
+    ctx = avcodec_alloc_context3(hevc);
+    ctx->width = 1280;
+    ctx->height = 720;
+    ctx->pix_fmt = AV_PIX_FMT_NV12;
+    ctx->time_base = (AVRational){1, 30};
+    ctx->color_primaries = AVCOL_PRI_FILM;
+    ctx->color_range = AVCOL_RANGE_JPEG;
+    ret = avcodec_open2(ctx, hevc, NULL);
+    avcodec_free_context(&ctx);
+    CHECK(ret == 0, "hevc_v4l2m2m unmapped-primary full-range open failed: %s", av_err2str(ret));
+    CHECK(g_ave_last_s_fmt_out_in.fmt.pix_mp.colorspace == V4L2_COLORSPACE_REC709 &&
+          g_ave_last_s_fmt_out_in.fmt.pix_mp.quantization == V4L2_QUANTIZATION_FULL_RANGE,
+          "hevc_v4l2m2m unmapped-primary wiped colorspace: cs=%u qt=%u",
+          g_ave_last_s_fmt_out_in.fmt.pix_mp.colorspace,
+          g_ave_last_s_fmt_out_in.fmt.pix_mp.quantization);
+
+    /* 3. Display P3 + limited range and partial tags on H.264 */
+    reset_observations();
+    const AVCodec *h264 = avcodec_find_encoder_by_name("h264_v4l2m2m");
+    ctx = avcodec_alloc_context3(h264);
+    ctx->width = 1280;
+    ctx->height = 720;
+    ctx->pix_fmt = AV_PIX_FMT_NV12;
+    ctx->time_base = (AVRational){1, 30};
+    ctx->color_primaries = AVCOL_PRI_SMPTE432;
+    ctx->color_trc = AVCOL_TRC_IEC61966_2_1;
+    ctx->color_range = AVCOL_RANGE_MPEG;
+    ret = avcodec_open2(ctx, h264, NULL);
+    avcodec_free_context(&ctx);
+    CHECK(ret == 0, "h264_v4l2m2m Display P3 limited open failed: %s", av_err2str(ret));
+    CHECK(g_ave_last_s_fmt_out_in.fmt.pix_mp.colorspace == V4L2_COLORSPACE_DCI_P3 &&
+          g_ave_last_s_fmt_out_in.fmt.pix_mp.xfer_func == V4L2_XFER_FUNC_SRGB &&
+          g_ave_last_s_fmt_out_in.fmt.pix_mp.quantization == V4L2_QUANTIZATION_LIM_RANGE,
+          "h264_v4l2m2m Display P3 mismatch: cs=%u xfer=%u qt=%u",
+          g_ave_last_s_fmt_out_in.fmt.pix_mp.colorspace,
+          g_ave_last_s_fmt_out_in.fmt.pix_mp.xfer_func,
+          g_ave_last_s_fmt_out_in.fmt.pix_mp.quantization);
+
+    reset_observations();
+    ctx = avcodec_alloc_context3(h264);
+    ctx->width = 1280;
+    ctx->height = 720;
+    ctx->pix_fmt = AV_PIX_FMT_NV12;
+    ctx->time_base = (AVRational){1, 30};
+    ctx->color_primaries = AVCOL_PRI_FILM;
+    ctx->colorspace = AVCOL_SPC_BT709;
+    ctx->color_range = AVCOL_RANGE_MPEG;
+    ret = avcodec_open2(ctx, h264, NULL);
+    avcodec_free_context(&ctx);
+    CHECK(ret == 0, "h264_v4l2m2m unmapped-primary limited open failed: %s", av_err2str(ret));
     CHECK(g_ave_last_s_fmt_out_in.fmt.pix_mp.colorspace == V4L2_COLORSPACE_REC709 &&
           g_ave_last_s_fmt_out_in.fmt.pix_mp.ycbcr_enc == V4L2_YCBCR_ENC_709 &&
-          g_ave_last_s_fmt_out_in.fmt.pix_mp.xfer_func == V4L2_XFER_FUNC_SRGB &&
-          g_ave_last_s_fmt_out_in.fmt.pix_mp.quantization == V4L2_QUANTIZATION_FULL_RANGE,
-          "h264 sRGB full-range S_FMT mismatch");
-    printf("PASS: test_h264_srgb_full_range\n");
+          g_ave_last_s_fmt_out_in.fmt.pix_mp.quantization == V4L2_QUANTIZATION_LIM_RANGE,
+          "h264_v4l2m2m unmapped-primary wiped colorspace: cs=%u ycbcr=%u qt=%u",
+          g_ave_last_s_fmt_out_in.fmt.pix_mp.colorspace,
+          g_ave_last_s_fmt_out_in.fmt.pix_mp.ycbcr_enc,
+          g_ave_last_s_fmt_out_in.fmt.pix_mp.quantization);
+    printf("PASS: test_hevc_and_h264_partial_and_display_p3\n");
     return 0;
 }
 
-static int test_h264_partial_and_display_p3_full_range(void)
-{
-    const char *codecs[2] = { "hevc_v4l2m2m", "h264_v4l2m2m" };
-    for (int i = 0; i < 2; i++) {
-        /* 1. Display P3 (AVCOL_PRI_SMPTE432) full range */
-        reset_observations();
-        const AVCodec *codec = avcodec_find_encoder_by_name(codecs[i]);
-        AVCodecContext *ctx = avcodec_alloc_context3(codec);
-        ctx->width = 1280;
-        ctx->height = 720;
-        ctx->pix_fmt = AV_PIX_FMT_NV12;
-        ctx->time_base = (AVRational){1, 30};
-        ctx->color_primaries = AVCOL_PRI_SMPTE432;
-        ctx->color_trc = AVCOL_TRC_IEC61966_2_1;
-        ctx->color_range = AVCOL_RANGE_JPEG;
-        int ret = avcodec_open2(ctx, codec, NULL);
-        avcodec_free_context(&ctx);
-        CHECK(ret == 0, "%s Display P3 full-range open failed: %s", codecs[i], av_err2str(ret));
-        CHECK(g_ave_last_s_fmt_out_in.fmt.pix_mp.colorspace == V4L2_COLORSPACE_DCI_P3 &&
-              g_ave_last_s_fmt_out_in.fmt.pix_mp.quantization == V4L2_QUANTIZATION_FULL_RANGE,
-              "%s Display P3 mismatch: cs=%u qt=%u", codecs[i],
-              g_ave_last_s_fmt_out_in.fmt.pix_mp.colorspace,
-              g_ave_last_s_fmt_out_in.fmt.pix_mp.quantization);
-
-        /* 2. Unmapped primaries (AVCOL_PRI_FILM) + full range preserves negotiated colorspace */
-        reset_observations();
-        ctx = avcodec_alloc_context3(codec);
-        ctx->width = 1280;
-        ctx->height = 720;
-        ctx->pix_fmt = AV_PIX_FMT_NV12;
-        ctx->time_base = (AVRational){1, 30};
-        ctx->color_primaries = AVCOL_PRI_FILM;
-        ctx->color_range = AVCOL_RANGE_JPEG;
-        ret = avcodec_open2(ctx, codec, NULL);
-        avcodec_free_context(&ctx);
-        CHECK(ret == 0, "%s unmapped-primary full-range open failed: %s", codecs[i], av_err2str(ret));
-        CHECK(g_ave_last_s_fmt_out_in.fmt.pix_mp.colorspace == V4L2_COLORSPACE_REC709 &&
-              g_ave_last_s_fmt_out_in.fmt.pix_mp.quantization == V4L2_QUANTIZATION_FULL_RANGE,
-              "%s unmapped-primary wiped colorspace: cs=%u qt=%u", codecs[i],
-              g_ave_last_s_fmt_out_in.fmt.pix_mp.colorspace,
-              g_ave_last_s_fmt_out_in.fmt.pix_mp.quantization);
-    }
-    printf("PASS: test_h264_partial_and_display_p3_full_range\n");
-    return 0;
-}
-
-static int test_h264_full_range_rejected_fails(void)
+static int test_hevc_full_range_rejected_fails(void)
 {
     reset_observations();
     g_ave_accept_full_range = 0;
-    const AVCodec *codec = avcodec_find_encoder_by_name("h264_v4l2m2m");
+    const AVCodec *codec = avcodec_find_encoder_by_name("hevc_v4l2m2m");
     AVCodecContext *ctx = avcodec_alloc_context3(codec);
     ctx->width = 1280;
     ctx->height = 720;
@@ -1106,28 +1149,28 @@ static int test_h264_full_range_rejected_fails(void)
     int ret = avcodec_open2(ctx, codec, NULL);
     avcodec_free_context(&ctx);
     CHECK(ret == AVERROR(EINVAL),
-          "expected EINVAL when no encoder accepts H.264 full range, got %d (%s)",
+          "expected EINVAL when no encoder accepts HEVC full range, got %d (%s)",
           ret, av_err2str(ret));
-    printf("PASS: test_h264_full_range_rejected_fails\n");
+    printf("PASS: test_hevc_full_range_rejected_fails\n");
     return 0;
 }
 
 static int test_multi_encoder_skips_limited_and_nv12_only(void)
 {
-    /* 1. Limited-only H264 encoder before full-range Apple AVE */
+    /* 1. Limited-only HEVC encoder before full-range Apple AVE */
     reset_observations();
     g_enable_limited_first = 1;
-    const AVCodec *h264 = avcodec_find_encoder_by_name("h264_v4l2m2m");
-    AVCodecContext *ctx = avcodec_alloc_context3(h264);
+    const AVCodec *hevc = avcodec_find_encoder_by_name("hevc_v4l2m2m");
+    AVCodecContext *ctx = avcodec_alloc_context3(hevc);
     ctx->width = 1280;
     ctx->height = 720;
     ctx->pix_fmt = AV_PIX_FMT_NV12;
     ctx->time_base = (AVRational){1, 30};
     ctx->color_primaries = AVCOL_PRI_BT709;
     ctx->color_range = AVCOL_RANGE_JPEG;
-    int ret = avcodec_open2(ctx, h264, NULL);
+    int ret = avcodec_open2(ctx, hevc, NULL);
     avcodec_free_context(&ctx);
-    CHECK(ret == 0, "full-range h264 skipped compatible encoder: %s", av_err2str(ret));
+    CHECK(ret == 0, "full-range hevc skipped compatible encoder: %s", av_err2str(ret));
     CHECK(g_limited_probe_hits > 0 && g_ave_s_fmt_out_hits > 0,
           "did not probe limited encoder first and fall through to apple-ave");
     CHECK(g_ave_first_try_in.fmt.pix_mp.colorspace == 0 &&
@@ -1139,7 +1182,6 @@ static int test_multi_encoder_skips_limited_and_nv12_only(void)
     /* 2. NV12-only HEVC encoder before P010-capable Apple AVE */
     reset_observations();
     g_enable_limited_first = 1;
-    const AVCodec *hevc = avcodec_find_encoder_by_name("hevc_v4l2m2m");
     ctx = avcodec_alloc_context3(hevc);
     ctx->width = 1920;
     ctx->height = 1080;
@@ -1231,13 +1273,41 @@ static int test_hevc_p010_and_prores_color(void)
     return 0;
 }
 
-static int test_h264_splane_ext_pix_format(void)
+static int test_splane_ext_pix_format(void)
 {
+    /* 1. Single-planar H.264 limited range after mplane probe */
     reset_observations();
     g_ave_mplane = 0;
-    g_enable_limited_first = 1; /* mplane device probed before splane apple-ave */
-    const AVCodec *codec = avcodec_find_encoder_by_name("h264_v4l2m2m");
-    AVCodecContext *ctx = avcodec_alloc_context3(codec);
+    const AVCodec *h264 = avcodec_find_encoder_by_name("h264_v4l2m2m");
+    AVCodecContext *ctx = avcodec_alloc_context3(h264);
+    ctx->width = 1280;
+    ctx->height = 720;
+    ctx->pix_fmt = AV_PIX_FMT_NV12;
+    ctx->time_base = (AVRational){1, 30};
+    ctx->color_primaries = AVCOL_PRI_BT709;
+    ctx->colorspace = AVCOL_SPC_BT709;
+    ctx->color_trc = AVCOL_TRC_IEC61966_2_1;
+    ctx->color_range = AVCOL_RANGE_MPEG;
+
+    int ret = avcodec_open2(ctx, h264, NULL);
+    avcodec_free_context(&ctx);
+    CHECK(ret == 0, "h264 splane sRGB limited open failed: %s", av_err2str(ret));
+    CHECK(g_ave_first_try_in.fmt.pix.colorspace == 0 &&
+          g_ave_first_try_in.fmt.pix.bytesperline == 0,
+          "splane h264 probe received stale bytes from mplane device");
+    CHECK(g_ave_last_s_fmt_out_in.fmt.pix.priv == V4L2_PIX_FMT_PRIV_MAGIC &&
+          g_ave_last_s_fmt_out_in.fmt.pix.colorspace == V4L2_COLORSPACE_REC709 &&
+          g_ave_last_s_fmt_out_in.fmt.pix.ycbcr_enc == V4L2_YCBCR_ENC_709 &&
+          g_ave_last_s_fmt_out_in.fmt.pix.xfer_func == V4L2_XFER_FUNC_SRGB &&
+          g_ave_last_s_fmt_out_in.fmt.pix.quantization == V4L2_QUANTIZATION_LIM_RANGE,
+          "splane h264 S_FMT mismatch");
+
+    /* 2. Single-planar HEVC full range after limited-only mplane probe */
+    reset_observations();
+    g_ave_mplane = 0;
+    g_enable_limited_first = 1;
+    const AVCodec *hevc = avcodec_find_encoder_by_name("hevc_v4l2m2m");
+    ctx = avcodec_alloc_context3(hevc);
     ctx->width = 1280;
     ctx->height = 720;
     ctx->pix_fmt = AV_PIX_FMT_NV12;
@@ -1247,19 +1317,19 @@ static int test_h264_splane_ext_pix_format(void)
     ctx->color_trc = AVCOL_TRC_IEC61966_2_1;
     ctx->color_range = AVCOL_RANGE_JPEG;
 
-    int ret = avcodec_open2(ctx, codec, NULL);
+    ret = avcodec_open2(ctx, hevc, NULL);
     avcodec_free_context(&ctx);
-    CHECK(ret == 0, "h264 splane sRGB full-range open failed: %s", av_err2str(ret));
+    CHECK(ret == 0, "hevc splane sRGB full-range open failed: %s", av_err2str(ret));
     CHECK(g_ave_first_try_in.fmt.pix.colorspace == 0 &&
           g_ave_first_try_in.fmt.pix.bytesperline == 0,
-          "splane probe received stale bytes from mplane device");
+          "splane hevc probe received stale bytes from mplane device");
     CHECK(g_ave_last_s_fmt_out_in.fmt.pix.priv == V4L2_PIX_FMT_PRIV_MAGIC &&
           g_ave_last_s_fmt_out_in.fmt.pix.colorspace == V4L2_COLORSPACE_REC709 &&
           g_ave_last_s_fmt_out_in.fmt.pix.ycbcr_enc == V4L2_YCBCR_ENC_709 &&
           g_ave_last_s_fmt_out_in.fmt.pix.xfer_func == V4L2_XFER_FUNC_SRGB &&
           g_ave_last_s_fmt_out_in.fmt.pix.quantization == V4L2_QUANTIZATION_FULL_RANGE,
-          "splane h264 S_FMT mismatch");
-    printf("PASS: test_h264_splane_ext_pix_format\n");
+          "splane hevc S_FMT mismatch");
+    printf("PASS: test_splane_ext_pix_format\n");
     return 0;
 }
 
@@ -1418,6 +1488,61 @@ static int test_mjpeg_size_change_invalid_sof_and_stop_failure(void)
     return 0;
 }
 
+static int test_mjpeg_normal_eof_stop_failure(void)
+{
+    reset_observations();
+    g_mjpeg_stop_einval = 1;
+    const AVCodec *codec = avcodec_find_decoder_by_name("mjpeg_v4l2m2m");
+    CHECK(codec != NULL, "mjpeg_v4l2m2m decoder not found");
+    AVCodecContext *ctx = avcodec_alloc_context3(codec);
+    ctx->coded_width = 64;
+    ctx->coded_height = 64;
+    CHECK(avcodec_open2(ctx, codec, NULL) == 0, "mjpeg decoder open failed");
+
+    uint8_t j64[32];
+    size_t l64;
+    make_minimal_jpeg(j64, &l64, 64, 64);
+
+    AVPacket *pkt = av_packet_alloc();
+    AVFrame *frame = av_frame_alloc();
+    pkt->data = j64;
+    pkt->size = (int)l64;
+
+    /* 1. Fixed-size MJPEG stream: send two frames, flush with NULL while STOP returns EINVAL */
+    CHECK(avcodec_send_packet(ctx, pkt) == 0, "send frame 1 failed");
+    CHECK(avcodec_receive_frame(ctx, frame) == 0, "receive frame 1 failed");
+    av_frame_unref(frame);
+
+    CHECK(avcodec_send_packet(ctx, pkt) == 0, "send frame 2 failed");
+    CHECK(avcodec_send_packet(ctx, NULL) == 0, "send EOF failed");
+
+    int got_frame2 = 0;
+    int eof_ret = 0;
+    for (int i = 0; i < 4; i++) {
+        int r = avcodec_receive_frame(ctx, frame);
+        if (r == 0) {
+            got_frame2++;
+            av_frame_unref(frame);
+            continue;
+        }
+        eof_ret = r;
+        break;
+    }
+    CHECK(got_frame2 == 1, "expected 1 drained frame before EOF, got %d", got_frame2);
+    CHECK(eof_ret == AVERROR_EOF,
+          "expected AVERROR_EOF at fixed-size MJPEG stream end when STOP returns EINVAL, got %d (%s)",
+          eof_ret, av_err2str(eof_ret));
+    CHECK(g_mjpeg_stop_attempts > 0, "STOP was not attempted on normal EOF");
+    CHECK(avcodec_receive_frame(ctx, frame) == AVERROR_EOF,
+          "subsequent receive_frame after EOF did not return AVERROR_EOF");
+
+    av_frame_free(&frame);
+    av_packet_free(&pkt);
+    avcodec_free_context(&ctx);
+    printf("PASS: test_mjpeg_normal_eof_stop_failure\n");
+    return 0;
+}
+
 static int test_capture_buffer_too_small_no_stale_buf0(void)
 {
     reset_observations();
@@ -1512,16 +1637,17 @@ int main(void)
 
     failed += test_h264_untagged_after_stale_probe();
     failed += test_h264_bt709_limited();
-    failed += test_h264_srgb_full_range();
-    failed += test_h264_partial_and_display_p3_full_range();
-    failed += test_h264_full_range_rejected_fails();
+    failed += test_h264_full_range_rejected_upfront();
+    failed += test_hevc_and_h264_partial_and_display_p3();
+    failed += test_hevc_full_range_rejected_fails();
     failed += test_multi_encoder_skips_limited_and_nv12_only();
     failed += test_decoder_probe_resets_stale_format();
     failed += test_hevc_p010_and_prores_color();
-    failed += test_h264_splane_ext_pix_format();
+    failed += test_splane_ext_pix_format();
     failed += test_nv12m_single_buf_frame_no_crash();
     failed += test_mjpeg_quality_qscale_vs_global();
     failed += test_mjpeg_size_change_invalid_sof_and_stop_failure();
+    failed += test_mjpeg_normal_eof_stop_failure();
     failed += test_capture_buffer_too_small_no_stale_buf0();
     failed += test_rgb_vs_ycbcr_srgb_601_colorspace();
 
@@ -1529,6 +1655,6 @@ int main(void)
         fprintf(stderr, "FAILED: %d test(s)\n", failed);
         return 1;
     }
-    printf("ALL 17 V4L2 M2M BEHAVIORAL TESTS PASSED\n");
+    printf("ALL 18 V4L2 M2M BEHAVIORAL TESTS PASSED\n");
     return 0;
 }
