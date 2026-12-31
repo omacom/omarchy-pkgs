@@ -1,0 +1,803 @@
+--- a/src/apple-landing.h
++++ b/src/apple-landing.h
+@@ -74,25 +74,15 @@
+ #define APPLE_TYPING_WINDOW_US 120000
+ #define APPLE_TYPING_STROKE_MM 2.5
+ 
+-struct apple_typing {
+-	bool blocked;
++struct apple_stroke {
+ 	uint64_t start_us;
+ 	double x0, y0, last_x, last_y, travel, credited;
+ };
+ 
+ static inline bool
+-apple_typing_stroke(struct apple_typing *s, bool begin, uint64_t now_us,
+-		    double x, double y, int tool_width, int touch_size, bool palm)
++apple_directed_stroke(struct apple_stroke *s, bool begin, uint64_t now_us,
++		      double x, double y)
+ {
+-	if (begin)
+-		*s = (struct apple_typing){0};
+-
+-	/* A broad contact rolling onto its edge must not become a finger. */
+-	if (palm || tool_width >= APPLE_BROAD_WIDTH || touch_size >= APPLE_BROAD_TOUCH)
+-		s->blocked = true;
+-	if (s->blocked)
+-		return false;
+-
+ 	if (begin || now_us - s->start_us > APPLE_TYPING_WINDOW_US) {
+ 		s->start_us = now_us;
+ 		s->x0 = s->last_x = x;
+@@ -112,3 +102,24 @@
+ 	       distance >= APPLE_TYPING_STROKE_MM &&
+ 	       distance >= APPLE_MIN_STRAIGHTNESS * s->travel;
+ }
++
++struct apple_typing {
++	bool blocked;
++	struct apple_stroke motion;
++};
++
++static inline bool
++apple_typing_stroke(struct apple_typing *s, bool begin, uint64_t now_us,
++		    double x, double y, int tool_width, int touch_size, bool palm)
++{
++	if (begin)
++		*s = (struct apple_typing){0};
++
++	/* A broad contact rolling onto its edge must not become a finger. */
++	if (palm || tool_width >= APPLE_BROAD_WIDTH || touch_size >= APPLE_BROAD_TOUCH)
++		s->blocked = true;
++	if (s->blocked)
++		return false;
++
++	return apple_directed_stroke(&s->motion, begin, now_us, x, y);
++}
+--- a/src/evdev-mt-touchpad.h
++++ b/src/evdev-mt-touchpad.h
+@@ -196,6 +196,12 @@
+ 	JUMP_STATE_EXPECT_DELAY,
+ };
+ 
++enum apple_contact_role {
++	APPLE_ACTIVE,
++	APPLE_RESTING,
++	APPLE_SCROLL_TAIL,
++};
++
+ struct tp_touch {
+ 	struct tp_dispatch *tp;
+ 	unsigned int index;
+@@ -210,6 +216,12 @@
+ 	int width_major;
+ 	struct apple_landing landing;
+ 	struct apple_typing typing;
++	struct {
++		enum apple_contact_role role;
++		struct device_coords anchor;
++		usec_t quiet_since;
++		struct apple_stroke motion;
++	} apple;
+ 
+ 	bool was_down; /* if distance == 0, false for pure hovering
+ 			  touches */
+--- a/src/evdev-mt-touchpad.c
++++ b/src/evdev-mt-touchpad.c
+@@ -364,6 +364,11 @@
+ 	t->dirty = true;
+ 	t->state = TOUCH_BEGIN;
+ 	t->initial_time = time;
++	if (tp->palm.check_apple_landing) {
++		t->apple.role = APPLE_ACTIVE;
++		t->apple.quiet_since = time;
++		t->apple.anchor = t->point;
++	}
+ 	t->was_down = true;
+ 	tp->nfingers_down++;
+ 	t->palm.time = time;
+@@ -991,7 +996,8 @@
+ 
+ 	if (t->palm.state == PALM_NONE && t->is_tool_palm)
+ 		t->palm.state = PALM_TOOL_PALM;
+-	else if (t->palm.state == PALM_TOOL_PALM && !t->is_tool_palm)
++	else if (t->palm.state == PALM_TOOL_PALM && !t->is_tool_palm &&
++		 !tp->palm.check_apple_landing)
+ 		t->palm.state = PALM_NONE;
+ 
+ 	return t->palm.state == PALM_TOOL_PALM;
+@@ -1766,6 +1772,136 @@
+ 	}
+ }
+ 
++/* Longer than the standard 180 ms tap timeout. Only promote a stationary
++ * contact to a rest when another contact actually lands. */
++#define APPLE_REST_QUIET_MS 200
++
++/* Keep this separate from palm detection. A resting finger remains a
++ * valid contact and can start a new stroke without another touchdown. */
++static void
++tp_apple_rest(struct tp_dispatch *tp, struct tp_touch *t, usec_t time)
++{
++	if (tp->gesture.finger_count == 1 && tp->gesture.touches[0] == t)
++		tp_gesture_cancel(tp, time);
++
++	t->apple.role = APPLE_RESTING;
++	apple_directed_stroke(&t->apple.motion, true, usec_as_uint64_t(time),
++			      (double)t->point.x / tp->device->abs.absinfo_x->resolution,
++			      (double)t->point.y / tp->device->abs.absinfo_y->resolution);
++}
++
++/* This finger already scrolled. Let it resume even very slow pointing.
++ * Require two samples outside the lift-off radius to ignore a single jump. */
++static bool
++tp_apple_moved_after_scroll(struct tp_dispatch *tp, struct tp_touch *t)
++{
++	if (!t->dirty || t->history.count < 2)
++		return false;
++
++	for (int i = 0; i < 2; i++) {
++		struct device_coords pos = tp_motion_history_offset(t, i)->point;
++		struct device_float_coords d = device_delta(pos, t->apple.anchor);
++		if (length_in_mm(tp_phys_delta(tp, d)) < APPLE_STROKE_MM)
++			return false;
++	}
++	return true;
++}
++
++static void
++tp_apple_update_contacts(struct tp_dispatch *tp, usec_t time, bool have_new_touch)
++{
++	struct tp_touch *t;
++	bool scrolling = tp->gesture.state == GESTURE_STATE_SCROLL ||
++			 tp->gesture.state == GESTURE_STATE_SCROLL_START;
++	bool dragging = tp->buttons.state || tp_tap_dragging(tp);
++	bool new_finger = false;
++	bool active_drag = false;
++	unsigned int continuing = 0;
++
++	if (have_new_touch || dragging) {
++		tp_for_each_touch(tp, t) {
++			if ((t->state != TOUCH_BEGIN && t->state != TOUCH_UPDATE) ||
++			    t->palm.state != PALM_NONE || t->is_tool_palm)
++				continue;
++
++			if (dragging && t->apple.role == APPLE_ACTIVE)
++				active_drag = true;
++			if (t->state == TOUCH_BEGIN)
++				new_finger = true;
++			else if (scrolling && tp_touch_active_for_gesture(tp, t))
++				continuing++;
++		}
++	}
++
++	tp_for_each_touch(tp, t) {
++		if (t->state != TOUCH_BEGIN && t->state != TOUCH_UPDATE)
++			continue;
++
++		if (t->palm.state != PALM_NONE || t->is_tool_palm)
++			continue;
++
++		bool lower = tp->thumb.detect_thumbs &&
++			     t->point.y > tp->thumb.upper_thumb_line;
++		bool broad = t->width_major >= APPLE_BROAD_WIDTH ||
++			     max(t->major, t->minor) >= APPLE_BROAD_TOUCH;
++		bool begin = t->state == TOUCH_BEGIN;
++
++		if (t->apple.role == APPLE_ACTIVE) {
++			/* Measure from the last significant movement so that many
++			 * small samples in a slow drag do not count as stillness. */
++			struct device_float_coords d =
++				device_delta(t->point, t->apple.anchor);
++			if (t->dirty &&
++			    length_in_mm(tp_phys_delta(tp, d)) >= APPLE_STROKE_MM) {
++				t->apple.anchor = t->point;
++				t->apple.quiet_since = time;
++			}
++
++			/* Don't let a brushing thumb change an established scroll
++			 * into a swipe. A quick replacement can still join the pair. */
++			if (begin && continuing >= 2 && (broad || lower) && !dragging) {
++				tp_apple_rest(tp, t, time);
++			} else if (!begin && new_finger && (lower || broad) &&
++				   !dragging &&
++				   !tp_gesture_is_active(tp) &&
++				   usec_cmp(usec_delta(time, t->apple.quiet_since),
++					    usec_from_millis(APPLE_REST_QUIET_MS)) >= 0) {
++				/* A wide or low contact resting on the pad can
++				 * sit close enough to be mistaken for a scroll. */
++				tp_apple_rest(tp, t, time);
++			}
++			continue;
++		}
++
++		/* Rejoining a pair or clicking ends the post-scroll guard.
++		 * A parked thumb must establish independent motion instead. */
++		if (t->apple.role == APPLE_SCROLL_TAIL) {
++			if (!new_finger && !dragging && !tp_apple_moved_after_scroll(tp, t))
++				continue;
++		} else {
++			if (!t->dirty)
++				continue;
++
++			/* Width alone cannot distinguish a flat finger from
++			 * a thumb. Allow a stroke, including a solo drag, once
++			 * no other finger owns the scroll or drag. */
++			bool wait = scrolling || active_drag;
++			bool stroke = apple_directed_stroke(
++				&t->apple.motion, wait, usec_as_uint64_t(time),
++				(double)t->point.x / tp->device->abs.absinfo_x->resolution,
++				(double)t->point.y / tp->device->abs.absinfo_y->resolution);
++			if (!stroke)
++				continue;
++		}
++
++		t->apple.role = APPLE_ACTIVE;
++		t->apple.anchor = t->point;
++		t->apple.quiet_since = time;
++		tp_motion_history_reset(t);
++		tp_motion_history_push(t, time);
++	}
++}
++
+ static void
+ tp_process_state(struct tp_dispatch *tp, usec_t time)
+ {
+@@ -1867,6 +2003,10 @@
+ 			restart_filter = true;
+ 		}
+ 	}
++
++	if (tp->palm.check_apple_landing &&
++	    tp->scroll.method == LIBINPUT_CONFIG_SCROLL_2FG)
++		tp_apple_update_contacts(tp, time, have_new_touch);
+ 
+ 	if (tp->thumb.detect_thumbs && have_new_touch && tp->nfingers_down >= 2)
+ 		tp_thumb_update_multifinger(tp);
+@@ -3325,6 +3465,11 @@
+ 	tp_circular_scroll_stop_events(tp, time);
+ 	tp_gesture_stop_twofinger_scroll(tp, time);
+ 
++	if (tp->palm.check_apple_landing) {
++		struct tp_touch *t;
++		tp_for_each_touch(tp, t)
++			t->apple.role = APPLE_ACTIVE;
++	}
+ 	tp->scroll.method = method;
+ 
+ 	return LIBINPUT_CONFIG_STATUS_SUCCESS;
+--- a/src/evdev-mt-touchpad-thumb.c
++++ b/src/evdev-mt-touchpad-thumb.c
+@@ -128,6 +128,9 @@
+ bool
+ tp_thumb_ignored(const struct tp_dispatch *tp, const struct tp_touch *t)
+ {
++	if (t->apple.role == APPLE_RESTING && tp->palm.check_apple_landing)
++		return true;
++
+ 	return (tp->thumb.detect_thumbs && tp->thumb.index == t->index &&
+ 		(tp->thumb.state == THUMB_STATE_JAILED ||
+ 		 tp->thumb.state == THUMB_STATE_PINCH ||
+@@ -139,6 +142,9 @@
+ bool
+ tp_thumb_ignored_for_tap(const struct tp_dispatch *tp, const struct tp_touch *t)
+ {
++	if (t->apple.role == APPLE_RESTING && tp->palm.check_apple_landing)
++		return true;
++
+ 	return (tp->thumb.detect_thumbs && tp->thumb.index == t->index &&
+ 		(tp->thumb.state == THUMB_STATE_PINCH ||
+ 		 tp->thumb.state == THUMB_STATE_SUPPRESSED ||
+@@ -148,6 +154,9 @@
+ bool
+ tp_thumb_ignored_for_gesture(const struct tp_dispatch *tp, const struct tp_touch *t)
+ {
++	if (t->apple.role == APPLE_RESTING && tp->palm.check_apple_landing)
++		return true;
++
+ 	return (tp->thumb.detect_thumbs && tp->thumb.index == t->index &&
+ 		(tp->thumb.state == THUMB_STATE_JAILED ||
+ 		 tp->thumb.state == THUMB_STATE_SUPPRESSED ||
+@@ -268,6 +277,11 @@
+ 		if (t->state == TOUCH_NONE || t->state == TOUCH_HOVERING)
+ 			continue;
+ 
++		if (tp->palm.check_apple_landing &&
++		    (t->apple.role == APPLE_RESTING || t->palm.state != PALM_NONE ||
++		     t->state == TOUCH_END))
++			continue;
++
+ 		if (t->state == TOUCH_BEGIN)
+ 			newest = t;
+ 
+--- a/src/evdev-mt-touchpad-gestures.c
++++ b/src/evdev-mt-touchpad-gestures.c
+@@ -131,6 +131,11 @@
+ 		if (!tp_touch_active_for_gesture(tp, t))
+ 			continue;
+ 
++		/* Keep the survivor eligible for hold notifications while
++		 * filtering the small motion of a finger lifting off. */
++		if (t->apple.role == APPLE_SCROLL_TAIL && tp->palm.check_apple_landing)
++			continue;
++
+ 		nactive++;
+ 
+ 		if (t->dirty) {
+@@ -2201,6 +2206,24 @@
+ 
+ 	if (!tp->gesture.finger_count_pending)
+ 		return;
++
++	/* Only guard a finger left over from a scroll once the normal
++	 * replacement timeout expires. A new contact in the same slot
++	 * must be able to start pointing immediately. */
++	if (tp->palm.check_apple_landing &&
++	    tp->scroll.method == LIBINPUT_CONFIG_SCROLL_2FG &&
++	    tp->gesture.state == GESTURE_STATE_SCROLL &&
++	    tp->gesture.finger_count_pending == 1) {
++		struct tp_touch *t;
++		tp_for_each_touch(tp, t) {
++			if (tp_touch_active_for_gesture(tp, t) &&
++			    usec_cmp(t->initial_time, tp->gesture.initial_time) <= 0) {
++				t->apple.role = APPLE_SCROLL_TAIL;
++				t->apple.anchor = t->point;
++				break;
++			}
++		}
++	}
+ 
+ 	tp_gesture_handle_event(tp, GESTURE_EVENT_FINGER_SWITCH_TIMEOUT, now);
+ 	tp->gesture.finger_count = tp->gesture.finger_count_pending;
+--- a/src/evdev-mt-touchpad-tap.c
++++ b/src/evdev-mt-touchpad-tap.c
+@@ -1225,6 +1225,19 @@
+ 	if (!tp_tap_enabled(tp))
+ 		return 0;
+ 
++	/* Retire the held contact before processing any new tap, even if
++	 * the stationary slot sent no event or follows the new slot. */
++	if (tp->palm.check_apple_landing && tp->tap.state == TAP_STATE_HOLD) {
++		tp_for_each_touch(tp, t) {
++			if (t->state == TOUCH_UPDATE &&
++			    t->apple.role == APPLE_RESTING &&
++			    !t->tap.is_thumb && !t->tap.is_palm) {
++				tp_tap_handle_event(tp, t, TAP_EVENT_THUMB, time);
++				break;
++			}
++		}
++	}
++
+ 	/* Handle queued button pressed events from clickpads. For touchpads
+ 	 * with separate physical buttons, ignore button pressed events so they
+ 	 * don't interfere with tapping. */
+--- a/test/test-touchpad.c
++++ b/test/test-touchpad.c
+@@ -5648,6 +5648,407 @@
+ 	litest_disable_hold_gestures(pad->libinput_device);
+ 	return pad;
+ }
++
++START_TEST(touchpad_apple_rest_resume)
++{
++	struct litest_device *pad = apple_typing_pad(true);
++	struct libinput *li = pad->libinput;
++
++	litest_enable_clickfinger(pad);
++	litest_drain_events(li);
++	/* A thumb has been parked just above the bottom strip for a
++	 * while. A nearby index finger should point, not start a scroll. */
++	litest_touch_down(pad, 0, 45, 89);
++	litest_dispatch(li);
++	litest_timeout_tap(li);
++	litest_touch_down(pad, 1, 52, 68);
++	litest_touch_move_to(pad, 1, 52, 68, 70, 68, 20);
++	litest_assert_only_typed_events(li, LIBINPUT_EVENT_POINTER_MOTION);
++
++	/* A click from the pad is still a single physical click. */
++	litest_button_click(pad, BTN_LEFT, true);
++	litest_button_click(pad, BTN_LEFT, false);
++	litest_assert_button_event(li, BTN_LEFT, LIBINPUT_BUTTON_STATE_PRESSED);
++	litest_assert_button_event(li, BTN_LEFT, LIBINPUT_BUTTON_STATE_RELEASED);
++	litest_touch_up(pad, 1);
++	litest_dispatch(li);
++	litest_timeout_gesture(li);
++	litest_touch_move_to(pad, 0, 45, 89, 46, 89, 8);
++	litest_assert_empty_queue(li);
++
++	/* The same contact can become a pointer without lifting. */
++	litest_touch_move_to(pad, 0, 46, 89, 46, 55, 24);
++	litest_touch_up(pad, 0);
++	litest_assert_only_typed_events(li, LIBINPUT_EVENT_POINTER_MOTION);
++	litest_device_destroy(pad);
++}
++END_TEST
++
++START_TEST(touchpad_apple_rest_scroll_tail)
++{
++	struct litest_device *pad = apple_typing_pad(false);
++	struct libinput *li = pad->libinput;
++
++	litest_disable_tap(pad->libinput_device);
++	litest_drain_events(li);
++	litest_touch_down(pad, 0, 45, 25);
++	litest_touch_down(pad, 1, 55, 25);
++	litest_touch_move_two_touches(pad, 45, 25, 55, 25, 0, 25, 15);
++	litest_touch_up(pad, 1);
++	litest_dispatch(li);
++	litest_timeout_gesture_scroll(li);
++	litest_assert_scroll(li,
++			     LIBINPUT_EVENT_POINTER_SCROLL_FINGER,
++			     LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL,
++			     2);
++	litest_touch_move_to(pad, 0, 45, 50, 46, 50, 8);
++	litest_assert_empty_queue(li);
++	litest_touch_move_to(pad, 0, 46, 50, 60, 50, 15);
++	litest_assert_only_typed_events(li, LIBINPUT_EVENT_POINTER_MOTION);
++	litest_touch_up(pad, 0);
++	litest_assert_empty_queue(li);
++	litest_device_destroy(pad);
++}
++END_TEST
++
++START_TEST(touchpad_apple_rest_scroll_brush)
++{
++	struct litest_device *pad = apple_typing_pad(true);
++	struct libinput *li = pad->libinput;
++
++	litest_drain_events(li);
++	litest_touch_down(pad, 0, 45, 25);
++	litest_touch_down(pad, 1, 55, 25);
++	litest_touch_move_two_touches(pad, 45, 25, 55, 25, 0, 20, 15);
++	litest_dispatch(li);
++	litest_wait_for_event_of_type(li, LIBINPUT_EVENT_POINTER_SCROLL_FINGER);
++	litest_drain_events(li);
++
++	/* A light, broad contact close to the scrolling pair outlives the
++	 * finger-count debounce. It must not cancel the existing scroll. */
++	litest_push_event_frame(pad);
++	litest_touch_down(pad, 2, 65, 55);
++	litest_event(pad, EV_ABS, ABS_MT_WIDTH_MAJOR, 2800);
++	litest_pop_event_frame(pad);
++	litest_dispatch(li);
++	litest_timeout_gesture_scroll(li);
++	litest_assert_empty_queue(li);
++	litest_touch_move_two_touches(pad, 45, 45, 55, 45, 0, 25, 15);
++	litest_touch_up(pad, 2);
++	litest_touch_up(pad, 1);
++	litest_touch_up(pad, 0);
++	litest_dispatch(li);
++	litest_assert_scroll(li,
++			     LIBINPUT_EVENT_POINTER_SCROLL_FINGER,
++			     LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL,
++			     2);
++	litest_device_destroy(pad);
++}
++END_TEST
++
++START_TEST(touchpad_apple_rest_palm_latch)
++{
++	struct litest_device *pad = apple_typing_pad(false);
++	struct libinput *li = pad->libinput;
++
++	litest_drain_events(li);
++	litest_touch_down(pad, 0, 50, 60);
++	litest_event(pad, EV_ABS, ABS_MT_TOOL_TYPE, MT_TOOL_PALM);
++	litest_event(pad, EV_SYN, SYN_REPORT, 0);
++	litest_event(pad, EV_ABS, ABS_MT_TOOL_TYPE, MT_TOOL_FINGER);
++	litest_event(pad, EV_SYN, SYN_REPORT, 0);
++	litest_touch_move_to(pad, 0, 50, 60, 70, 60, 20);
++	litest_touch_up(pad, 0);
++	litest_assert_empty_queue(li);
++	litest_touch_down(pad, 0, 50, 60);
++	litest_touch_move_to(pad, 0, 50, 60, 70, 60, 20);
++	litest_touch_up(pad, 0);
++	litest_assert_only_typed_events(li, LIBINPUT_EVENT_POINTER_MOTION);
++	litest_device_destroy(pad);
++}
++END_TEST
++
++START_TEST(touchpad_apple_rest_rejoin)
++{
++	struct litest_device *pad = apple_typing_pad(false);
++	struct libinput *li = pad->libinput;
++
++	litest_disable_tap(pad->libinput_device);
++	litest_drain_events(li);
++	litest_touch_down(pad, 0, 45, 25);
++	litest_touch_down(pad, 1, 55, 25);
++	litest_touch_move_two_touches(pad, 45, 25, 55, 25, 0, 20, 15);
++	litest_touch_up(pad, 1);
++	litest_dispatch(li);
++	litest_timeout_gesture_scroll(li);
++	litest_assert_scroll(li,
++			     LIBINPUT_EVENT_POINTER_SCROLL_FINGER,
++			     LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL,
++			     2);
++	/* Leave one finger in place, then add a second to scroll again. */
++	litest_touch_down(pad, 1, 55, 45);
++	litest_touch_move_two_touches(pad, 45, 45, 55, 45, 0, 20, 15);
++	litest_touch_up(pad, 1);
++	litest_touch_up(pad, 0);
++	litest_dispatch(li);
++	litest_assert_scroll(li,
++			     LIBINPUT_EVENT_POINTER_SCROLL_FINGER,
++			     LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL,
++			     2);
++
++	/* Reusing a slot must not suppress a short, precise stroke. */
++	litest_touch_down(pad, 0, 50, 50);
++	litest_touch_move_to(pad, 0, 50, 50, 51, 50, 8);
++	litest_touch_up(pad, 0);
++	litest_dispatch(li);
++	struct libinput_event *event = libinput_get_event(li);
++	litest_assert_notnull(event);
++	do {
++		struct libinput_event_pointer *p = litest_is_motion_event(event);
++		litest_assert_double_gt(libinput_event_pointer_get_dx(p), 0);
++		litest_assert_double_gt(libinput_event_pointer_get_dx_unaccelerated(p), 0);
++		libinput_event_destroy(event);
++	} while ((event = libinput_get_event(li)));
++	litest_device_destroy(pad);
++}
++END_TEST
++
++START_TEST(touchpad_apple_rest_drag)
++{
++	struct litest_device *pad = apple_typing_pad(true);
++	struct libinput *li = pad->libinput;
++
++	litest_enable_clickfinger(pad);
++	litest_drain_events(li);
++	litest_touch_down(pad, 0, 45, 89);
++	litest_dispatch(li);
++	litest_timeout_tap(li);
++	litest_touch_down(pad, 1, 52, 68);
++	litest_button_click(pad, BTN_LEFT, true);
++	litest_assert_button_event(li, BTN_LEFT, LIBINPUT_BUTTON_STATE_PRESSED);
++
++	/* Keep moving through the thumb lift and a late palm. */
++	litest_touch_move_to(pad, 1, 52, 68, 62, 68, 12);
++	litest_assert_only_typed_events(li, LIBINPUT_EVENT_POINTER_MOTION);
++	litest_touch_up(pad, 0);
++	litest_touch_move_to(pad, 1, 62, 68, 72, 68, 12);
++	litest_assert_only_typed_events(li, LIBINPUT_EVENT_POINTER_MOTION);
++	litest_push_event_frame(pad);
++	litest_touch_down(pad, 0, 35, 80);
++	litest_event(pad, EV_ABS, ABS_MT_TOOL_TYPE, MT_TOOL_PALM);
++	litest_pop_event_frame(pad);
++	litest_touch_move_to(pad, 1, 72, 68, 82, 68, 12);
++	litest_assert_only_typed_events(li, LIBINPUT_EVENT_POINTER_MOTION);
++	litest_button_click(pad, BTN_LEFT, false);
++	litest_assert_button_event(li, BTN_LEFT, LIBINPUT_BUTTON_STATE_RELEASED);
++	litest_touch_up(pad, 1);
++	litest_touch_up(pad, 0);
++	litest_assert_empty_queue(li);
++	litest_device_destroy(pad);
++}
++END_TEST
++
++START_TEST(touchpad_apple_rest_hold)
++{
++	struct litest_device *pad = apple_typing_pad(true);
++	struct libinput *li = pad->libinput;
++
++	litest_enable_hold_gestures(pad->libinput_device);
++	litest_drain_events(li);
++	/* A stationary, wide contact outside the usual thumb strip. */
++	litest_push_event_frame(pad);
++	litest_touch_down(pad, 0, 45, 72);
++	litest_event(pad, EV_ABS, ABS_MT_WIDTH_MAJOR, 2600);
++	litest_pop_event_frame(pad);
++	litest_dispatch(li);
++	litest_timeout_gesture_hold(li);
++	litest_assert_gesture_event(li, LIBINPUT_EVENT_GESTURE_HOLD_BEGIN, 1);
++	litest_touch_down(pad, 1, 55, 68);
++	litest_touch_move_to(pad, 1, 55, 68, 75, 68, 20);
++	litest_dispatch(li);
++	litest_assert_gesture_event(li, LIBINPUT_EVENT_GESTURE_HOLD_END, 1);
++	litest_assert_only_typed_events(li, LIBINPUT_EVENT_POINTER_MOTION);
++	litest_touch_up(pad, 1);
++	litest_touch_up(pad, 0);
++	litest_assert_empty_queue(li);
++	litest_device_destroy(pad);
++}
++END_TEST
++
++START_TEST(touchpad_apple_rest_tap)
++{
++	struct litest_device *pad = apple_typing_pad(true);
++	struct libinput *li = pad->libinput;
++
++	litest_drain_events(li);
++	for (int rest = 0; rest < 2; rest++) {
++		litest_push_event_frame(pad);
++		litest_touch_down(pad, rest, 45, 72);
++		litest_event(pad, EV_ABS, ABS_MT_WIDTH_MAJOR, 2600);
++		litest_pop_event_frame(pad);
++		litest_dispatch(li);
++		litest_timeout_tap(li);
++		litest_touch_down(pad, 1 - rest, 55, 68);
++		litest_touch_up(pad, 1 - rest);
++		litest_dispatch(li);
++		litest_timeout_tap(li);
++		litest_assert_button_event(li, BTN_LEFT, LIBINPUT_BUTTON_STATE_PRESSED);
++		litest_assert_button_event(li, BTN_LEFT, LIBINPUT_BUTTON_STATE_RELEASED);
++		litest_touch_up(pad, rest);
++		litest_assert_empty_queue(li);
++	}
++	litest_device_destroy(pad);
++}
++END_TEST
++
++START_TEST(touchpad_apple_rest_slow_pointer)
++{
++	struct litest_device *pad = apple_typing_pad(false);
++	struct libinput *li = pad->libinput;
++
++	litest_disable_tap(pad->libinput_device);
++	litest_drain_events(li);
++	litest_touch_down(pad, 0, 45, 25);
++	litest_touch_down(pad, 1, 55, 25);
++	litest_touch_move_two_touches(pad, 45, 25, 55, 25, 0, 20, 15);
++	litest_touch_up(pad, 1);
++	litest_dispatch(li);
++	litest_timeout_gesture_scroll(li);
++	litest_assert_scroll(li,
++			     LIBINPUT_EVENT_POINTER_SCROLL_FINGER,
++			     LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL,
++			     2);
++	/* Fine positioning can take longer than the typing stroke window. */
++	for (int i = 1; i <= 8; i++) {
++		litest_touch_move(pad, 0, 45 + i * 0.5, 45);
++		litest_dispatch(li);
++		litest_timeout_finger_switch(li);
++	}
++	litest_touch_up(pad, 0);
++	litest_assert_only_typed_events(li, LIBINPUT_EVENT_POINTER_MOTION);
++	litest_device_destroy(pad);
++}
++END_TEST
++
++START_TEST(touchpad_apple_rest_quick_replacement)
++{
++	struct litest_device *pad = apple_typing_pad(true);
++	struct libinput *li = pad->libinput;
++
++	litest_disable_tap(pad->libinput_device);
++	litest_drain_events(li);
++	litest_touch_down(pad, 0, 45, 25);
++	litest_touch_down(pad, 1, 55, 25);
++	litest_touch_move_two_touches(pad, 45, 25, 55, 25, 0, 20, 15);
++	litest_dispatch(li);
++	litest_wait_for_event_of_type(li, LIBINPUT_EVENT_POINTER_SCROLL_FINGER);
++	litest_drain_events(li);
++	litest_touch_up(pad, 1);
++	litest_dispatch(li);
++	/* A wide replacement finger arriving during debounce is part of
++	 * the pair. It must not be treated as a third contact. */
++	litest_push_event_frame(pad);
++	litest_touch_down(pad, 1, 55, 45);
++	litest_event(pad, EV_ABS, ABS_MT_WIDTH_MAJOR, 2600);
++	litest_pop_event_frame(pad);
++	litest_dispatch(li);
++	litest_timeout_gesture_scroll(li);
++	litest_assert_empty_queue(li);
++	litest_touch_move_two_touches(pad, 45, 45, 55, 45, 0, 20, 15);
++	litest_touch_up(pad, 1);
++	litest_touch_up(pad, 0);
++	litest_dispatch(li);
++	litest_assert_scroll(li,
++			     LIBINPUT_EVENT_POINTER_SCROLL_FINGER,
++			     LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL,
++			     2);
++	litest_device_destroy(pad);
++}
++END_TEST
++
++START_TEST(touchpad_apple_rest_flat_finger)
++{
++	struct litest_device *pad = apple_typing_pad(true);
++	struct libinput *li = pad->libinput;
++
++	litest_drain_events(li);
++	litest_push_event_frame(pad);
++	litest_touch_down(pad, 0, 45, 55);
++	litest_event(pad, EV_ABS, ABS_MT_TOUCH_MAJOR, 1450);
++	litest_pop_event_frame(pad);
++	litest_dispatch(li);
++	litest_timeout_tap(li);
++	litest_touch_down(pad, 1, 55, 55);
++	litest_touch_move_to(pad, 1, 55, 55, 70, 55, 12);
++	litest_touch_up(pad, 1);
++	litest_assert_only_typed_events(li, LIBINPUT_EVENT_POINTER_MOTION);
++	/* Broad but below the palm threshold throughout the stroke. */
++	for (int x = 46; x <= 65; x++) {
++		litest_push_event_frame(pad);
++		litest_touch_move(pad, 0, x, 55);
++		litest_event(pad, EV_ABS, ABS_MT_TOUCH_MAJOR, 1450);
++		litest_pop_event_frame(pad);
++	}
++	litest_touch_up(pad, 0);
++	litest_assert_only_typed_events(li, LIBINPUT_EVENT_POINTER_MOTION);
++	litest_device_destroy(pad);
++}
++END_TEST
++
++START_TEST(touchpad_apple_rest_solo_drag)
++{
++	struct litest_device *pad = apple_typing_pad(true);
++	struct libinput *li = pad->libinput;
++
++	litest_enable_clickfinger(pad);
++	litest_drain_events(li);
++	litest_touch_down(pad, 0, 45, 89);
++	litest_dispatch(li);
++	litest_timeout_tap(li);
++	litest_touch_down(pad, 1, 52, 68);
++	litest_touch_move_to(pad, 1, 52, 68, 65, 68, 12);
++	litest_touch_up(pad, 1);
++	litest_assert_only_typed_events(li, LIBINPUT_EVENT_POINTER_MOTION);
++	litest_button_click(pad, BTN_LEFT, true);
++	litest_assert_button_event(li, BTN_LEFT, LIBINPUT_BUTTON_STATE_PRESSED);
++	litest_touch_move_to(pad, 0, 45, 89, 45, 55, 24);
++	litest_assert_only_typed_events(li, LIBINPUT_EVENT_POINTER_MOTION);
++	litest_button_click(pad, BTN_LEFT, false);
++	litest_assert_button_event(li, BTN_LEFT, LIBINPUT_BUTTON_STATE_RELEASED);
++	litest_touch_up(pad, 0);
++	litest_assert_empty_queue(li);
++	litest_device_destroy(pad);
++}
++END_TEST
++
++START_TEST(touchpad_apple_rest_scroll_hold)
++{
++	struct litest_device *pad = apple_typing_pad(true);
++	struct libinput *li = pad->libinput;
++
++	litest_enable_hold_gestures(pad->libinput_device);
++	litest_drain_events(li);
++	litest_touch_down(pad, 0, 45, 25);
++	litest_touch_down(pad, 1, 55, 25);
++	litest_touch_move_two_touches(pad, 45, 25, 55, 25, 0, 20, 15);
++	litest_touch_up(pad, 1);
++	litest_dispatch(li);
++	litest_timeout_gesture_scroll(li);
++	litest_assert_scroll(li,
++			     LIBINPUT_EVENT_POINTER_SCROLL_FINGER,
++			     LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL,
++			     2);
++	/* The compositor still needs a hold to interrupt momentum. */
++	litest_touch_move(pad, 0, 45.5, 45);
++	litest_dispatch(li);
++	litest_timeout_gesture_hold(li);
++	litest_assert_gesture_event(li, LIBINPUT_EVENT_GESTURE_HOLD_BEGIN, 1);
++	litest_touch_up(pad, 0);
++	litest_assert_gesture_event(li, LIBINPUT_EVENT_GESTURE_HOLD_END, 1);
++	litest_assert_empty_queue(li);
++	litest_device_destroy(pad);
++}
++END_TEST
+ 
+ START_TEST(touchpad_apple_typing_motion)
+ {
+@@ -8182,6 +8583,19 @@
+ 	litest_add(touchpad_dwtp_config_default_timeout, LITEST_TOUCHPAD, LITEST_ANY);
+ 	litest_add(touchpad_dwtp_config_default_on, LITEST_TOUCHPAD, LITEST_ANY);
+ 	litest_add(touchpad_dwtp_config_default_off, LITEST_ANY, LITEST_TOUCHPAD);
++	litest_add_no_device(touchpad_apple_rest_resume);
++	litest_add_no_device(touchpad_apple_rest_scroll_tail);
++	litest_add_no_device(touchpad_apple_rest_scroll_brush);
++	litest_add_no_device(touchpad_apple_rest_palm_latch);
++	litest_add_no_device(touchpad_apple_rest_rejoin);
++	litest_add_no_device(touchpad_apple_rest_drag);
++	litest_add_no_device(touchpad_apple_rest_hold);
++	litest_add_no_device(touchpad_apple_rest_tap);
++	litest_add_no_device(touchpad_apple_rest_slow_pointer);
++	litest_add_no_device(touchpad_apple_rest_quick_replacement);
++	litest_add_no_device(touchpad_apple_rest_flat_finger);
++	litest_add_no_device(touchpad_apple_rest_solo_drag);
++	litest_add_no_device(touchpad_apple_rest_scroll_hold);
+ 	litest_add_no_device(touchpad_apple_typing_motion);
+ 	litest_add_no_device(touchpad_apple_typing_scroll);
+ 	litest_add_no_device(touchpad_apple_typing_timeout);
