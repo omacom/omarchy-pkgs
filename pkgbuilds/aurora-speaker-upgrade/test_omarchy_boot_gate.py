@@ -336,26 +336,52 @@ class UpgradePatchTest(unittest.TestCase):
         self.assertEqual(up.omarchy_lock_state(1000, False, probe=make_probe(2), user_info=uinfo, find_helper=finder), "unknown")
         self.assertEqual(up.omarchy_lock_state(1000, False, probe=make_probe(1, env_rc=1), user_info=uinfo, find_helper=finder), "unknown")
 
-        # Failed, timed-out, or empty omarchy-shell lock status -> "unknown" (never "unlocked")
-        def make_shell_fail_probe(shell_result):
-            def _probe(uid, gid, env, cmd, timeout=5):
-                if cmd[:3] == ["systemctl", "--user", "show-environment"]:
-                    return subprocess.CompletedProcess(cmd, 0, "HYPRLAND_INSTANCE_SIGNATURE=s\nOMARCHY_PATH=/usr/share/omarchy\nWAYLAND_DISPLAY=wayland-1\n", "")
-                if cmd[0].endswith("omarchy-hyprland-session-locked"):
-                    return subprocess.CompletedProcess(cmd, 1, "", "")
-                if cmd[0].endswith("omarchy-shell"):
-                    return shell_result
-                return subprocess.CompletedProcess(cmd, 1, "", "")
-            return _probe
+        # Failed, timed-out, or empty omarchy-shell lock status -> "unknown" while
+        # Quickshell is running or indeterminate (never "unlocked"), and "unlocked"
+        # once Hyprland says unlocked and Quickshell confirms 0 running instances
+        # (e.g. Omarchy Tiny / no-Quickshell session).
+        with tempfile.TemporaryDirectory() as td:
+            omarchy_dir = os.path.join(td, "omarchy")
+            os.makedirs(os.path.join(omarchy_dir, "shell"))
+            open(os.path.join(omarchy_dir, "shell", "shell.qml"), "w").close()
 
-        for bad_sr in (
-            None,
-            subprocess.CompletedProcess(["omarchy-shell", "lock", "status"], 1, "", "busy"),
-            subprocess.CompletedProcess(["omarchy-shell", "lock", "status"], 0, "   \n", ""),
-        ):
+            def make_shell_fail_probe(shell_result, qs_result):
+                def _probe(uid, gid, env, cmd, timeout=5):
+                    if cmd[:3] == ["systemctl", "--user", "show-environment"]:
+                        return subprocess.CompletedProcess(
+                            cmd, 0,
+                            f"HYPRLAND_INSTANCE_SIGNATURE=s\nOMARCHY_PATH={omarchy_dir}\nWAYLAND_DISPLAY=wayland-1\n",
+                            "",
+                        )
+                    if cmd[0].endswith("omarchy-hyprland-session-locked"):
+                        return subprocess.CompletedProcess(cmd, 1, "", "")
+                    if cmd[0].endswith("omarchy-shell"):
+                        return shell_result
+                    if os.path.basename(cmd[0]) == "quickshell":
+                        return qs_result
+                    return subprocess.CompletedProcess(cmd, 1, "", "")
+                return _probe
+
+            for qs_res in (
+                subprocess.CompletedProcess(["quickshell", "list"], 0, '[{"pid":123}]', ""),
+                subprocess.CompletedProcess(["quickshell", "list"], 1, "", "error"),
+            ):
+                for bad_sr in (
+                    None,
+                    subprocess.CompletedProcess(["omarchy-shell", "lock", "status"], 1, "", "busy"),
+                    subprocess.CompletedProcess(["omarchy-shell", "lock", "status"], 0, "   \n", ""),
+                ):
+                    self.assertEqual(
+                        up.omarchy_lock_state(1000, False, probe=make_shell_fail_probe(bad_sr, qs_res), user_info=uinfo, find_helper=finder),
+                        "unknown",
+                    )
+
+            # No running Quickshell instances (Omarchy Tiny) + Hyprland unlocked -> "unlocked"
+            no_qs = subprocess.CompletedProcess(["quickshell", "list"], 0, "No running instances for config", "")
+            shell_missing = subprocess.CompletedProcess(["omarchy-shell", "lock", "status"], 1, "", "omarchy-shell is not running")
             self.assertEqual(
-                up.omarchy_lock_state(1000, False, probe=make_shell_fail_probe(bad_sr), user_info=uinfo, find_helper=finder),
-                "unknown",
+                up.omarchy_lock_state(1000, False, probe=make_shell_fail_probe(shell_missing, no_qs), user_info=uinfo, find_helper=finder),
+                "unlocked",
             )
 
     def test_run_as_user_drops_supplementary_groups_when_root(self):
@@ -777,18 +803,77 @@ class UpgradePatchTest(unittest.TestCase):
             self.assertFalse(is_locked(lock_path),
                              "omarchy-audio-repair.lock MUST be released after _cmd_run exits")
 
-            # Also verify back_to_floor skips session_stop/session_start if locked,
-            # while still stopping v2 and deactivating the graph.
+            # Also verify back_to_floor and _omarchy_undo_before_switch on SessionDeferred
+            # WITHOUT mocking graph_deactivate: must clear runtime graph drop-ins/raw/UCM
+            # and set state=result=off without ever invoking speakerguardd-provision
+            # deactivate or systemctl --user stop/start of pipewire/wireplumber.
+            gdir = os.path.join(td, "graph-no-restart")
+            for sub, fname in (
+                ("pipewire", "sgv2-j815.conf"),
+                ("wireplumber", "60-sgv2-j815.conf"),
+                ("wireplumber", "speaker-target.lua"),
+                ("raw", "50-raw.conf"),
+            ):
+                os.makedirs(os.path.join(gdir, sub), exist_ok=True)
+                with open(os.path.join(gdir, sub, fname), "w", encoding="utf-8") as f:
+                    f.write("# drop-in\n")
+            with open(os.path.join(gdir, "speakerguardd-owns-speakers"), "w", encoding="utf-8") as f:
+                f.write("")
+            with open(os.path.join(gdir, "state"), "w", encoding="utf-8") as f:
+                f.write("result=pass\n")
+
             calls = []
+            cmd_log = []
             st_obj = types.SimpleNamespace(interface=os.path.join(td, "iface"), save=lambda _s: None)
             with mock.patch.object(up, "PROVISION_CONF", pconf), \
+                    mock.patch.object(up, "GRAPH_RUN_DIR", gdir), \
+                    mock.patch.object(up, "tool", return_value="/usr/lib/speakerguardd-v2/speakerguardd-provision"), \
+                    mock.patch.object(up, "run", side_effect=lambda argv, **kw: cmd_log.append(list(argv)) or subprocess.CompletedProcess(argv, 0, "deactivate", "")), \
+                    mock.patch.object(up, "run_v2", side_effect=lambda argv, **kw: cmd_log.append(list(argv)) or subprocess.CompletedProcess(argv, 0, "", "")), \
                     mock.patch.object(up, "session_stop", side_effect=up.SessionDeferred("locked")), \
                     mock.patch.object(up, "session_start", side_effect=lambda: calls.append("session_start")), \
                     mock.patch.object(up, "systemctl", side_effect=lambda *args: calls.append(("systemctl",) + args)), \
-                    mock.patch.object(up, "graph_deactivate", side_effect=lambda: calls.append("graph_deactivate")), \
                     mock.patch.object(up, "v2_unit", return_value="speakerguardd-v2.service"):
                 up.back_to_floor(st_obj, {}, "dual", "1")
-            self.assertEqual(calls, [("systemctl", "stop", "speakerguardd-v2.service"), "graph_deactivate"])
+            self.assertEqual(calls, [("systemctl", "stop", "speakerguardd-v2.service")])
+            self.assertEqual(cmd_log, [], "SessionDeferred rollback must NOT invoke speakerguardd-provision deactivate or systemctl --user")
+            for rel in (
+                "pipewire/sgv2-j815.conf",
+                "wireplumber/60-sgv2-j815.conf",
+                "wireplumber/speaker-target.lua",
+                "raw/50-raw.conf",
+                "speakerguardd-owns-speakers",
+            ):
+                self.assertFalse(os.path.exists(os.path.join(gdir, rel)), f"{rel} should be removed")
+            with open(os.path.join(gdir, "state"), encoding="utf-8") as f:
+                self.assertEqual(f.read(), "result=off\n")
+            self.assertEqual(os.stat(os.path.join(gdir, "state")).st_mode & 0o777, 0o644)
+
+            # Same check for _omarchy_undo_before_switch (mid-flight SessionDeferred during switch)
+            for sub, fname in (
+                ("pipewire", "sgv2-j815.conf"),
+                ("wireplumber", "60-sgv2-j815.conf"),
+                ("raw", "50-raw.conf"),
+            ):
+                with open(os.path.join(gdir, sub, fname), "w", encoding="utf-8") as f:
+                    f.write("# drop-in\n")
+            with open(os.path.join(gdir, "speakerguardd-owns-speakers"), "w", encoding="utf-8") as f:
+                f.write("")
+            with open(os.path.join(gdir, "state"), "w", encoding="utf-8") as f:
+                f.write("result=pass\n")
+            cmd_log.clear()
+            undo_a = types.SimpleNamespace(graph_dir=gdir)
+            with mock.patch.object(up, "PROVISION_CONF", pconf), \
+                    mock.patch.object(up, "tool", return_value="/usr/lib/speakerguardd-v2/speakerguardd-provision"), \
+                    mock.patch.object(up, "run", side_effect=lambda argv, **kw: cmd_log.append(list(argv)) or subprocess.CompletedProcess(argv, 0, "deactivate", "")), \
+                    mock.patch.object(up, "run_v2", side_effect=lambda argv, **kw: cmd_log.append(list(argv)) or subprocess.CompletedProcess(argv, 0, "", "")):
+                up._omarchy_undo_before_switch(st_obj, {}, undo_a)
+            self.assertEqual(cmd_log, [], "_omarchy_undo_before_switch must NOT invoke deactivate or restart PipeWire")
+            self.assertFalse(os.path.exists(os.path.join(gdir, "pipewire", "sgv2-j815.conf")))
+            self.assertFalse(os.path.exists(os.path.join(gdir, "raw", "50-raw.conf")))
+            self.assertFalse(os.path.exists(os.path.join(gdir, "speakerguardd-owns-speakers")))
+            with open(os.path.join(gdir, "state"), encoding="utf-8") as f:
+                self.assertEqual(f.read(), "result=off\n")
 
     def test_lock_safe_session_guard_defers_when_locked_unknown_or_contended(self):
         up = self.up

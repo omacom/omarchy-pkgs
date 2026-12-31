@@ -1,6 +1,14 @@
 --- a/packaging/upgrade/aurora_speaker_upgrade/upgrade.py
 +++ b/packaging/upgrade/aurora_speaker_upgrade/upgrade.py
-@@ -42,6 +42,7 @@
+@@ -35,6 +35,7 @@
+ import contextlib
+ import errno
+ import fcntl
++import glob
+ import hashlib
+ import json
+ import logging
+@@ -42,6 +43,7 @@
  import pwd
  import re
  import shlex
@@ -8,7 +16,7 @@
  import shutil
  import signal
  import subprocess
-@@ -874,7 +875,7 @@
+@@ -874,7 +876,7 @@
  
  def reset_retry_count(a):
      d = run_dir_of(a)
@@ -17,7 +25,7 @@
          with contextlib.suppress(OSError):
              os.unlink(os.path.join(d, name))
  
-@@ -1601,10 +1602,555 @@
+@@ -1601,10 +1603,590 @@
      return r.returncode == 0
  
  
@@ -213,6 +221,8 @@
 +    if shell_cli:
 +        sr = probe(uid, gid, env, [shell_cli, "lock", "status"], timeout=3)
 +        if sr is None or sr.returncode != 0 or not (sr.stdout or "").strip():
++            if _omarchy_shell_instances(uid, gid, env, probe=probe, find_helper=find_helper) == 0:
++                return "unlocked"
 +            return "unknown"
 +        try:
 +            lock = json.loads(sr.stdout)
@@ -490,9 +500,42 @@
 +            _omarchy_bring_back_shell(uid, gid, env, suspended_from)
 +
 +
-+def _omarchy_undo_before_switch(store, state):
++def _omarchy_deactivate_graph_no_restart(graph_dir=None):
++    """Clear v2's runtime graph drop-ins, raw-PCM rules, and UCM marker and
++    mark graph state off without restarting the seat user's PipeWire/WirePlumber
++    (used on SessionDeferred when audio must not be restarted under a locked or
++    contended session). The change takes effect at the next audio restart or boot."""
++    gd = graph_dir or GRAPH_RUN_DIR
++    if not gd or not os.path.isdir(gd):
++        return
++    for pat in (
++        os.path.join(gd, "pipewire", "*.conf"),
++        os.path.join(gd, "wireplumber", "*.conf"),
++        os.path.join(gd, "wireplumber", "*.lua"),
++        os.path.join(gd, "raw", "*.conf"),
++    ):
++        for path in glob.glob(pat):
++            with contextlib.suppress(OSError):
++                os.unlink(path)
++    with contextlib.suppress(OSError):
++        os.unlink(os.path.join(gd, "speakerguardd-owns-speakers"))
++    state_path = os.path.join(gd, "state")
++    tmp = state_path + ".new"
++    try:
++        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
++        with os.fdopen(fd, "w") as f:
++            f.write("result=off\n")
++        os.chmod(tmp, 0o644)
++        os.replace(tmp, state_path)
++    except OSError:
++        with contextlib.suppress(OSError):
++            os.unlink(tmp)
++
++
++def _omarchy_undo_before_switch(store, state, a=None):
 +    """Undo partial switch configuration on a mid-flight SessionDeferred
-+    without calling session_stop() while the session is locked or busy."""
++    without calling session_stop() or speakerguardd-provision deactivate
++    (which would restart PipeWire under a locked or contended session)."""
 +    with contextlib.suppress(FileNotFoundError):
 +        os.unlink(store.interface)
 +    before = state.get("provision_conf_before")
@@ -503,7 +546,7 @@
 +        write_file(PROVISION_CONF, before)
 +    state["switched"] = False
 +    store.save(state)
-+    graph_deactivate()
++    _omarchy_deactivate_graph_no_restart(graph_dir_of(a) if a is not None else GRAPH_RUN_DIR)
 +
 +
 +@contextlib.contextmanager
@@ -573,7 +616,7 @@
      if _session("session-stop", SESSION_STOP_LIMIT_S) is False:
          raise Refused(f"the seat user's audio session did not stop: {NO_SWITCH}")
  
-@@ -1613,7 +2159,12 @@
+@@ -1613,7 +2195,12 @@
      """The session session_stop stopped starts again (on whatever graph is
      in place now). Never fails: a session that does not come back only
      means no sound until the user logs in again."""
@@ -587,7 +630,7 @@
  
  
  def older_stop():
-@@ -2008,104 +2559,113 @@
+@@ -2008,104 +2595,113 @@
              note_switching(a)  # the login may have come during the download
              mark_preparing(a, "compile")
              retrying_loop = False
@@ -716,7 +759,7 @@
 +                            # it for `systemctl restart v2_unit()`.
 +                            write_file(store.interface, "v2\n", 0o600)
 +                        except SessionDeferred:
-+                            _omarchy_undo_before_switch(store, state)
++                            _omarchy_undo_before_switch(store, state, a)
 +                            raise
 +                        except NoSeatUser:
 +                            back_to_floor(store, state, mode, card)
@@ -798,7 +841,7 @@
              if retrying_loop:
                  continue
          state["switched"] = True
-@@ -2279,11 +2839,17 @@
+@@ -2279,11 +2875,17 @@
          # releases it), then v2; the session starts again on the
          # distribution's graph. After a session_stop on the way up this
          # stops nothing and starts what ran before.
@@ -813,7 +856,7 @@
 +        except SessionDeferred:
 +            say("rollback: skipping live audio restart while graphical session is locked or busy")
 +            systemctl("stop", v2_unit())
-+            graph_deactivate()
++            _omarchy_deactivate_graph_no_restart()
 +        else:
 +            systemctl("stop", v2_unit())
 +            graph_deactivate()
