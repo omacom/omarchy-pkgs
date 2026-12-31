@@ -304,6 +304,7 @@ case "$cmd" in
       shift
     done
     printf '%s %s\n' "$sub" "$ch" >> "$FAKE_LOG"
+    [[ -n ${FAKE_ARGS_LOG:-} ]] && printf '%s\n' "$*" >> "$FAKE_ARGS_LOG"
     printf 'cid-%s\n' "$ch"
     ;;
   start)
@@ -679,3 +680,95 @@ FAKE_REV_LOG="$T/rev.log" run_promo_case excused-erc edge rc "$T/plan-one" \
   && [[ $(tr '\n' ';' < "$T/rev.log") == "rev rc 1;rev edge 0;" ]] \
   && { : > "$T/rev.log"; FAKE_REV_LOG="$T/rev.log" run_promo_case edge-err-rs rc stable "$T/plan-one" || true; [[ $(tr '\n' ';' < "$T/rev.log") == "rev stable 1;rev rc 0;rev edge 0;" ]]; } \
   && pass "check-promotion checks reverse pins on TO and skips them on baselines" || fail "promo rev env: $(cat "$T/rev.log")"
+
+# split_db --retire drops retired entries from the destination channel without promoting them,
+# and refuses when a package is both promoted and retired.
+cp "$T/chan-before.db" "$T/chan-ret.db"
+split_db "$T/chan-ret.db" "$T/from.db" "$T/promoted-ret.db" --retire keep --retire absent moved new \
+  && [[ -z $(bsdtar -tf "$T/chan-ret.db") ]] \
+  && [[ $(bsdtar -tf "$T/promoted-ret.db" | grep '/$' | sort | tr '\n' ' ') == "moved-1-2/ new-1-1/ " ]] \
+  && pass "split_db --retire removes retired entries from destination without promoting them" || fail "split_db --retire"
+
+cp "$T/chan-before.db" "$T/chan-ret-dup.db"
+! split_db "$T/chan-ret-dup.db" "$T/from.db" "$T/promoted-ret-dup.db" --retire moved moved >"$T/ret-dup.err" 2>&1 \
+  && grep -q "moved cannot be both promoted and retired" "$T/ret-dup.err" \
+  && cmp -s "$T/chan-ret-dup.db" "$T/chan-before.db" \
+  && pass "split_db refuses promoting and retiring the same package" || fail "split_db promote+retire overlap: $(cat "$T/ret-dup.err")"
+
+# prepare --sync-only stops after pacman -Syy so prepare_view can expose [promoted] and strip retired shadows before pacman -Suu.
+(
+  source "$ROOT/helpers/fast-ring-check.sh"
+  mkdir -p "$T/prepsync"
+  printf '[core]\n' > "$T/prepsync/pacman.conf"
+  : > "$T/prepsync/pacman.log"
+  pacman() { echo "$1" >> "$T/prepsync/pacman.log"; }
+  PACMAN_CONF="$T/prepsync/pacman.conf" PACMAN_MIRRORLIST="$T/prepsync/mirrorlist" \
+    prepare rc x86_64 --sync-only
+) && [[ $(tr '\n' ';' < "$T/prepsync/pacman.log") == "-Syy;" ]] \
+  && pass "prepare --sync-only runs pacman -Syy without upgrading early" || fail "prepare --sync-only"
+
+# prepare_view --retire exposes [promoted] and strips retired shadows from [omarchy] BEFORE running pacman -Suu in one transaction.
+(
+  printf '[core]\n' > "$T/view/pacman.conf"
+  rm -f "$T/view/sync"/* "$T/view/pacman.log" "$T/view/prepare.args" "$T/view/repos-at-suu" "$T/view/prom-at-suu"
+  prepare() {
+    echo "$*" > "$T/view/prepare.args"
+    if [[ ${3:-} != --no-omarchy ]]; then
+      sed -i '/^\[core\]$/i [omarchy]\nServer = stub\n' "$PACMAN_CONF"
+    fi
+    printf 'sig' > "$PACMAN_SYNC/omarchy.db.sig"
+  }
+  curl() {
+    local out="" write="" url=""
+    while [[ $# -gt 0 ]]; do
+      case $1 in
+        -o) out=$2; shift 2 ;;
+        -w) write=$2; shift 2 ;;
+        -*) shift ;;
+        *) url=$1; shift ;;
+      esac
+    done
+    case $url in
+      */rc/x86_64/omarchy.db*) cp "$T/chan-before.db" "$out"; [[ -n $write ]] && printf '200'; return 0 ;;
+      */edge/x86_64/omarchy.db*) cp "$T/from.db" "$out"; [[ -n $write ]] && printf '200'; return 0 ;;
+    esac
+  }
+  pacman() {
+    echo "$*" >> "$T/view/pacman.log"
+    if [[ $1 == -Suu ]]; then
+      [[ ! -e "$PACMAN_SYNC/omarchy.db.sig" ]] || return 1
+      [[ -z $(bsdtar -tf "$PACMAN_SYNC/omarchy.db") ]] || return 1
+      awk '/^\[(promoted|omarchy|core)\]$/ { print }' "$PACMAN_CONF" | tr '\n' ' ' > "$T/view/repos-at-suu"
+      bsdtar -tf "$PACMAN_SYNC/promoted.db" | grep '/$' | sort | tr '\n' ' ' > "$T/view/prom-at-suu"
+    fi
+  }
+  PACMAN_CONF="$T/view/pacman.conf" PACMAN_SYNC="$T/view/sync" \
+    prepare_view rc edge x86_64 --retire keep moved new
+) && [[ $(< "$T/view/prepare.args") == "rc x86_64 --sync-only" ]] \
+  && [[ $(< "$T/view/repos-at-suu") == "[promoted] [omarchy] [core] " ]] \
+  && [[ $(< "$T/view/prom-at-suu") == "moved-1-2/ new-1-1/ " ]] \
+  && grep -qxF -- "-Suu --noconfirm" "$T/view/pacman.log" \
+  && pass "prepare_view --retire exposes [promoted] and strips retired shadows before pacman -Suu" || fail "prepare_view --retire"
+
+# bin/check-promotion --retire passes --retire to prepare-view for TO only (not FROM/edge baselines),
+# and refuses unreadable or malformed retire files.
+# Deliberately omit trailing newline on the last entry.
+printf 'glibc\nglibc-locales' > "$T/retire.list"
+: > "$T/fake.log"; : > "$T/args.log"
+PATH="$T/fakebin:$PATH" CONTAINER_ENGINE=docker CHECK_PROMOTION_JOBS=2 \
+  FAKE_CASE=excused-erc FAKE_LOG="$T/fake.log" FAKE_ARGS_LOG="$T/args.log" \
+  "$ROOT/bin/check-promotion" --arch aarch64 --from edge --to rc --retire "$T/retire.list" "$T/plan-one" > "$T/promo.out" 2>&1 \
+  && grep -q -- "prepare-view rc edge aarch64 --retire glibc --retire glibc-locales alpha" "$T/args.log" \
+  && grep -q -- "prepare-view edge edge aarch64 alpha" "$T/args.log" \
+  && ! grep -E "prepare-view edge .*--retire" "$T/args.log" \
+  && pass "check-promotion --retire applies retired packages to destination only" || fail "check-promotion --retire: $(cat "$T/args.log" "$T/promo.out")"
+
+rc_miss=0
+PATH="$T/fakebin:$PATH" CONTAINER_ENGINE=docker "$ROOT/bin/check-promotion" --arch aarch64 --from edge --to rc --retire "$T/missing.list" "$T/plan-one" >"$T/promo.out" 2>&1 || rc_miss=$?
+(( rc_miss == 2 )) && grep -q "Cannot read retire file $T/missing.list" "$T/promo.out" \
+  || fail "check-promotion missing retire file (rc=$rc_miss): $(cat "$T/promo.out")"
+printf '%s\n' '--bad-flag' > "$T/bad-retire.list"
+rc_bad=0
+PATH="$T/fakebin:$PATH" CONTAINER_ENGINE=docker "$ROOT/bin/check-promotion" --arch aarch64 --from edge --to rc --retire "$T/bad-retire.list" "$T/plan-one" >"$T/promo.out" 2>&1 || rc_bad=$?
+(( rc_bad == 2 )) && grep -q "Bad package name in $T/bad-retire.list: --bad-flag" "$T/promo.out" \
+  && pass "check-promotion refuses missing or malformed --retire files" || fail "check-promotion bad retire file (rc=$rc_bad): $(cat "$T/promo.out")"
