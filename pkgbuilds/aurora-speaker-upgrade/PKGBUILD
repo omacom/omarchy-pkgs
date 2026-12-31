@@ -1,40 +1,78 @@
 pkgname=aurora-speaker-upgrade
 pkgver=0.1
-pkgrel=1
-pkgdesc='Move the speakers to speakerguardd v2 with this Mac'"'"'s own tuning (ships disabled: run it by hand, or enable its boot unit; a refused Mac stays on the older daemons)'
+pkgrel=2
+pkgdesc='Move the speakers to speakerguardd v2 with this Mac'"'"'s own tuning (enabled behind omarchy-boot-gate; M1-M4 speakersafetyd and j700 Neo stay untouched)'
 arch=('any')
 groups=('omarchy-platform-apple-silicon')
 url='https://github.com/aurora-silicon/speakerguardd/tree/v2/packaging/upgrade'
 license=('MIT')
 # The pin of pkgbuilds/speakerguardd-v2: the two packages move together.
-_commit=2be6c1831cd503a1f8ff9d3e816c35935c02aeaa
+_commit=1d67bd0f2d058dbb8a077c2c6c84677863eaa1fc
 makedepends=('git' 'make' 'python' 'python-cryptography')
 depends=('python' 'python-cryptography' 'util-linux' 'alsa-utils' 'systemd')
-# The switch needs speakerguardd v2, and the restore image lzfse: without
-# either the tool refuses, nothing changes and the older daemons keep the
-# speakers.
+conflicts=('speakerguardd-v2<1.0.0alpha.2-2')
 optdepends=('speakerguardd-v2: the protection it switches to'
             'lzfse: reading the pinned macOS restore image (required for a switch)')
-# Omarchy opts in per Mac: the boot unit installs disabled (no preset and no
-# install scriptlet, unlike Aurora's recipe).
-source=("speakerguardd::git+https://github.com/aurora-silicon/speakerguardd.git#commit=$_commit")
-sha256sums=('SKIP')
+source=("speakerguardd::git+https://github.com/aurora-silicon/speakerguardd.git#commit=$_commit"
+        01-omarchy-aid43-j815.patch
+        02-omarchy-off-switch-refuse.patch
+        03-omarchy-lock-safe-session.patch
+        omarchy-boot-gate
+        50-omarchy-boot-policy.conf
+        test.sh
+        test_omarchy_boot_gate.py)
+sha256sums=('SKIP'
+            '726bc5ca736336e22e6086b740fdc993e626456dd2de1efe5c78b37a86d7def6'
+            'e36542d8bca52d4a07fadffd4cfff7d6d3cfac767e8674ccb9d36af60f8c5a47'
+            'edb9c2549cc369b4b1a12fad947260fef29a5c40c052cb0c42f2169fa6155920'
+            '6b1145c2f02d3907d2ddc25773d60994646f94a15b4fe22c863666859c736309'
+            '5222506c80934439fd693c49421d05dfb291d99df08a26fe97b0c2d9409a6a06'
+            '89c0acfd72a15fc09bc5856cfba29e06ce476c8fa2fa13ef60408d93a2649a15'
+            '232652bf3c3b2c3ad70df09c3cd1833b650d93a1da497bf2276d24aba3816172')
+
+prepare() {
+  cd speakerguardd
+  # Add J815 (AID43) measured playback row until aurora-silicon/speakerguardd#530 merges.
+  patch -p1 -s --fuzz=0 --no-backup-if-mismatch -f < "$srcdir/01-omarchy-aid43-j815.patch"
+  # Honor /etc/omarchy-mac/no-speakerguardd-v2 in manual runs and --check --json.
+  patch -p1 -s --fuzz=0 --no-backup-if-mismatch -f < "$srcdir/02-omarchy-off-switch-refuse.patch"
+  # Never restart PipeWire under a locked Omarchy session and hold omarchy-audio-repair.lock.
+  patch -p1 -s --fuzz=0 --no-backup-if-mismatch -f < "$srcdir/03-omarchy-lock-safe-session.patch"
+}
+
 check() {
   cd speakerguardd
   local out
-  out=$(python3 -I -m unittest discover -s packaging/upgrade/tests 2>&1) || { printf '%s\n' "$out"; return 1; }
+  # Upstream unit tests call cmd_run(at_boot=True) without Omarchy's installed
+  # omarchy-boot-gate; Omarchy's fail-closed gate tests run unmocked in test.sh.
+  out=$(python3 -I - <<'PY' 2>&1
+import sys, unittest
+from unittest import mock
+sys.path.insert(0, "packaging/upgrade")
+from aurora_speaker_upgrade import upgrade as up
+with mock.patch.object(up, "check_boot_policy", lambda _a: None), \
+        mock.patch.object(up, "omarchy_active_graphical_session", lambda run_fn=None: None):
+    suite = unittest.defaultTestLoader.discover("packaging/upgrade/tests")
+    res = unittest.TextTestRunner(stream=sys.stderr, verbosity=1).run(suite)
+sys.exit(0 if res.wasSuccessful() else 1)
+PY
+  ) || { printf '%s\n' "$out"; return 1; }
   printf '%s\n' "$out"
-  # A suite that ran no test checked nothing.
   grep -Eq '^Ran [1-9][0-9]* tests? in' <<<"$out"
+  AURORA_UPGRADE_DIR="$PWD/packaging/upgrade" AURORA_GATE_JSON="$PWD/packaging/session/gate.json"     bash "$srcdir/test.sh"
 }
+
 package() {
   cd speakerguardd
   make -C packaging/upgrade install DESTDIR="$pkgdir" PREFIX=/usr UNITDIR=/usr/lib/systemd/system V2UNIT=speakerguardd-v2.service
-  # speakerguardd-v2 installs its helpers in /usr/lib/speakerguardd-v2 on Arch
-  # (Fedora: /usr/libexec/speakerguardd-v2); without this the tool reports v2
-  # as not installed and never switches.
+  # speakerguardd-v2 installs its helpers in /usr/lib/speakerguardd-v2 on Arch.
   local up="$pkgdir/usr/lib/aurora-speaker-upgrade/aurora_speaker_upgrade/upgrade.py"
   sed -i 's#^LIBEXEC = ("/usr/libexec/speakerguardd-v2",#LIBEXEC = ("/usr/lib/speakerguardd-v2", "/usr/libexec/speakerguardd-v2",#' "$up"
   grep -q '^LIBEXEC = ("/usr/lib/speakerguardd-v2",' "$up"
+  # Enable the boot unit behind omarchy-boot-gate and the persistent off file.
+  install -Dm755 "$srcdir/omarchy-boot-gate" "$pkgdir/usr/lib/aurora-speaker-upgrade/omarchy-boot-gate"
+  install -Dm644 "$srcdir/50-omarchy-boot-policy.conf"     "$pkgdir/usr/lib/systemd/system/aurora-speaker-upgrade.service.d/50-omarchy-boot-policy.conf"
+  install -d "$pkgdir/usr/lib/systemd/system/multi-user.target.wants"
+  ln -s ../aurora-speaker-upgrade.service "$pkgdir/usr/lib/systemd/system/multi-user.target.wants/aurora-speaker-upgrade.service"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }
