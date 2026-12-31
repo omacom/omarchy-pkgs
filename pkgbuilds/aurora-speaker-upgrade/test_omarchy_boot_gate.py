@@ -336,6 +336,28 @@ class UpgradePatchTest(unittest.TestCase):
         self.assertEqual(up.omarchy_lock_state(1000, False, probe=make_probe(2), user_info=uinfo, find_helper=finder), "unknown")
         self.assertEqual(up.omarchy_lock_state(1000, False, probe=make_probe(1, env_rc=1), user_info=uinfo, find_helper=finder), "unknown")
 
+        # Failed, timed-out, or empty omarchy-shell lock status -> "unknown" (never "unlocked")
+        def make_shell_fail_probe(shell_result):
+            def _probe(uid, gid, env, cmd, timeout=5):
+                if cmd[:3] == ["systemctl", "--user", "show-environment"]:
+                    return subprocess.CompletedProcess(cmd, 0, "HYPRLAND_INSTANCE_SIGNATURE=s\nOMARCHY_PATH=/usr/share/omarchy\nWAYLAND_DISPLAY=wayland-1\n", "")
+                if cmd[0].endswith("omarchy-hyprland-session-locked"):
+                    return subprocess.CompletedProcess(cmd, 1, "", "")
+                if cmd[0].endswith("omarchy-shell"):
+                    return shell_result
+                return subprocess.CompletedProcess(cmd, 1, "", "")
+            return _probe
+
+        for bad_sr in (
+            None,
+            subprocess.CompletedProcess(["omarchy-shell", "lock", "status"], 1, "", "busy"),
+            subprocess.CompletedProcess(["omarchy-shell", "lock", "status"], 0, "   \n", ""),
+        ):
+            self.assertEqual(
+                up.omarchy_lock_state(1000, False, probe=make_shell_fail_probe(bad_sr), user_info=uinfo, find_helper=finder),
+                "unknown",
+            )
+
     def test_run_as_user_drops_supplementary_groups_when_root(self):
         up = self.up
         captured = {}
@@ -449,6 +471,69 @@ class UpgradePatchTest(unittest.TestCase):
                     with up.omarchy_audio_repair_guard(a):
                         self.fail("must fail closed when seat user runtime dir is unavailable")
                 clear_mock.assert_called_once()
+
+            # Non-regular lock entry (e.g. FIFO in user-writable runtime dir) must fail closed
+            # without blocking or calling fchown/flock.
+            fifo_path = os.path.join(td, "omarchy-audio-repair.lock")
+            os.mkfifo(fifo_path, 0o600)
+            with mock.patch.object(up, "omarchy_active_graphical_session", return_value=(uid, False)), \
+                    mock.patch.object(up, "omarchy_lock_state", return_value="unlocked"), \
+                    mock.patch.object(up, "_omarchy_seat_user_info", return_value=("user", gid, td, td)), \
+                    mock.patch.object(os, "fchown", side_effect=AssertionError("must not fchown non-regular file")), \
+                    mock.patch.object(up, "clear_retry_pending") as clear_mock:
+                with self.assertRaises(up.SessionDeferred):
+                    with up.omarchy_audio_repair_guard(a):
+                        self.fail("must fail closed on FIFO at lock path")
+                clear_mock.assert_called_once()
+
+    def test_off_switch_created_during_download_aborts_before_stopping_audio(self):
+        up = self.up
+        from aurora_speaker_upgrade import collect
+
+        with tempfile.TemporaryDirectory() as td:
+            off = os.path.join(td, "no-speakerguardd-v2")
+            store = os.path.join(td, "store")
+            pconf = os.path.join(td, "provision.conf")
+            prep_lock = os.path.join(td, "prepare.lock")
+            a = types.SimpleNamespace(
+                store=store, adt=None, at_boot=False, force=False, ipsw=None, no_switch=False,
+                chosen=collect.CHOSEN_SPID, installer_dirs=[], scratch=os.path.join(td, "s"),
+                seat_pending=os.path.join(td, "seat-pending"), notice=os.path.join(td, "notice"),
+                graph_dir=td, off_switch=off,
+            )
+            fake_bundle = {up.audio_tuning.MANIFEST: b'{"unit_id":"u1","aid":"AID43","macos_build":"26B123"}'}
+            fake_prov = {"source": "ipsw", "macos_build": "26B123", "aid": "AID43"}
+            touched = []
+
+            def acquire_and_create_off(*args, **kw):
+                open(off, "w").close()
+                return fake_bundle, fake_prov
+
+            patches = [
+                mock.patch.object(up, "PROVISION_CONF", pconf),
+                mock.patch.object(up, "PREPARE_LOCK", prep_lock),
+                mock.patch.object(collect, "Identity", lambda _=None: types.SimpleNamespace(
+                    unit="u1", acoustic="43", board="j815", matches_dt=lambda: True)),
+                mock.patch.object(up, "wait_interface_mode", return_value=("dual", "1")),
+                mock.patch.object(up, "playback_proof", return_value=[{"covers": ["x"]}]),
+                mock.patch.object(up, "card_identity", return_value="AppleJ815"),
+                mock.patch.object(up, "collect_key", return_value="k1"),
+                mock.patch.object(up, "acquire_waiting", side_effect=acquire_and_create_off),
+                mock.patch.object(up, "same_speaker_card"),
+                mock.patch.object(up, "older_stop", side_effect=lambda: touched.append("older_stop")),
+                mock.patch.object(up, "provision", side_effect=lambda *args: touched.append("provision")),
+                mock.patch.object(up, "session_stop", side_effect=lambda: touched.append("session_stop")),
+                mock.patch.object(up, "seat0_session", return_value=("c1", "scott", "user")),
+                mock.patch.object(up, "preparing_sink_off"),
+                mock.patch.object(up, "omarchy_active_graphical_session", return_value=None),
+            ]
+            with contextlib.ExitStack() as stack:
+                for p in patches:
+                    stack.enter_context(p)
+                with self.assertRaises(up.Refused):
+                    up._cmd_run(a)
+            self.assertEqual(touched, [], "off switch created during download must abort before touching daemons")
+            self.assertFalse(os.path.exists(pconf))
 
     def test_loginctl_unknown_retries_then_defers_to_next_boot(self):
         up = self.up
