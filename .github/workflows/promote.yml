@@ -45,6 +45,10 @@ on:
         description: "Only these pkgbases (space-separated); empty means everything eligible"
         required: false
         default: ""
+      retire:
+        description: "Retired pkgbases or split pkgnames to remove atomically (space-separated); empty means none"
+        required: false
+        default: ""
       dry_run:
         description: "Plan only: show what would move and publish nothing"
         type: boolean
@@ -63,7 +67,7 @@ concurrency:
 
 jobs:
   plan:
-    runs-on: ubuntu-latest
+    runs-on: namespace-profile-linux-amd64-4x16
     environment: publish
     timeout-minutes: 30
     outputs:
@@ -81,13 +85,16 @@ jobs:
         env:
           DIRECTION: ${{ github.event.inputs.direction }}
           PACKAGES: ${{ github.event.inputs.packages }}
+          RETIRE: ${{ github.event.inputs.retire }}
         run: |
           set -euo pipefail
           case $DIRECTION in
-          "edge -> rc") echo "from=edge" >> "$GITHUB_OUTPUT"; echo "to=rc" >> "$GITHUB_OUTPUT" ;;
-          "rc -> stable") echo "from=rc" >> "$GITHUB_OUTPUT"; echo "to=stable" >> "$GITHUB_OUTPUT" ;;
+          "edge -> rc") from=edge; to=rc ;;
+          "rc -> stable") from=rc; to=stable ;;
           *) echo "::error::Unknown direction: $DIRECTION"; exit 1 ;;
           esac
+          echo "from=$from" >> "$GITHUB_OUTPUT"
+          echo "to=$to" >> "$GITHUB_OUTPUT"
           [[ "$PACKAGES" != *$'\n'* && "$PACKAGES" != *$'\r'* ]] || { echo "::error::Packages must be a single space-separated line"; exit 1; }
           # Literal spaces only, matching the workflow input and Write the record's split(" ").
           IFS=' ' read -r -a packages <<< "$PACKAGES"
@@ -95,6 +102,14 @@ jobs:
             # A leading - would reach promote-channel as an option.
             [[ $p =~ ^[a-z0-9@._+][a-z0-9@._+-]*$ ]] || { echo "::error::Not a package name: $p"; exit 1; }
           done
+          [[ "$RETIRE" != *$'\n'* && "$RETIRE" != *$'\r'* ]] || { echo "::error::Retire list must be a single space-separated line"; exit 1; }
+          IFS=' ' read -r -a retire <<< "$RETIRE"
+          for r in "${retire[@]}"; do
+            [[ $r =~ ^[a-z0-9@._+][a-z0-9@._+-]*$ ]] || { echo "::error::Not a package name: $r"; exit 1; }
+          done
+          if (( ${#retire[@]} )); then
+            bin/unpublish-plan --channels "$to" "${retire[@]}" >> "$GITHUB_ENV"
+          fi
 
       - name: Plan promotion
         id: plan
@@ -130,13 +145,22 @@ jobs:
           prefix=${prefix%/}
           IFS=' ' read -r -a packages <<< "$PACKAGES"
           for arch in x86_64 aarch64; do
+            retire_var="RETIRE_${TO^^}_${arch^^}"
+            IFS=' ' read -r -a retire_bases <<< "${!retire_var:-}"
+            : > "$RUNNER_TEMP/promote/retire-bases-$arch.list"
+            retire_flags=()
+            for r in "${retire_bases[@]}"; do
+              [[ -n $r ]] || continue
+              printf '%s\n' "$r" >> "$RUNNER_TEMP/promote/retire-bases-$arch.list"
+              retire_flags+=(--retire "$r")
+            done
             docker run --rm \
               -e OMARCHY_PUBLISH_PREFIX \
               -e RCLONE_CONFIG_R2_TYPE -e RCLONE_CONFIG_R2_PROVIDER -e RCLONE_CONFIG_R2_ENDPOINT -e RCLONE_CONFIG_R2_NO_CHECK_BUCKET \
               -e RCLONE_CONFIG_R2_ACCESS_KEY_ID -e RCLONE_CONFIG_R2_SECRET_ACCESS_KEY \
               -v "$PWD:/w:ro" -v "$RUNNER_TEMP/promote:/out" -w /w "$builder" \
               bin/promote-channel --remote R2:omarchy-pkgs --from "$FROM" --to "$TO" --arch "$arch" \
-                --record /out/plan.jsonl --dry-run "${packages[@]}"
+                --record /out/plan.jsonl --dry-run "${retire_flags[@]}" "${packages[@]}"
             # Snapshot the destination database checked against so promote can
             # refuse if another writer changed any library in $TO during check.
             db_hash=$(docker run --rm \
@@ -150,8 +174,9 @@ jobs:
           for arch in x86_64 aarch64; do
             dir=$RUNNER_TEMP/promote/check-$arch
             jq -r --arg a "$arch" 'select(.type == "plan" and .arch == $a and .action == "promote") | [.base, .name, .file] | @tsv' "$plan" > "$dir.plan"
-            # The publishing job must move exactly these files.
+            # The publishing job must move exactly these files and retire exactly these packages.
             cut -f3 "$dir.plan" > "$RUNNER_TEMP/promote/expect-$arch.list"
+            jq -r --arg a "$arch" 'select(.type == "plan" and .arch == $a and .action == "retire") | .name' "$plan" | sort > "$RUNNER_TEMP/promote/retire-$arch.list"
           done
 
       - name: Upload plan
@@ -175,7 +200,7 @@ jobs:
       matrix:
         include:
           - arch: x86_64
-            runner: ubuntu-latest
+            runner: namespace-profile-linux-amd64-4x16
             platform: linux/amd64
           - arch: aarch64
             runner: ubuntu-24.04-arm
@@ -212,7 +237,12 @@ jobs:
           log=$RUNNER_TEMP/promote/check-$ARCH.log
           mkdir -p "$RUNNER_TEMP/links"
           status=0
-          CONTAINER_ENGINE=docker bin/check-promotion --arch "$ARCH" --from "$FROM" --to "$TO" "$plan" 2>&1 | tee "$log" || status=1
+          retire_list=$RUNNER_TEMP/promote/retire-$ARCH.list
+          retire_opt=()
+          if [[ -s $retire_list ]]; then
+            retire_opt=(--retire "$retire_list")
+          fi
+          CONTAINER_ENGINE=docker bin/check-promotion --arch "$ARCH" --from "$FROM" --to "$TO" "${retire_opt[@]}" "$plan" 2>&1 | tee "$log" || status=1
           result=pass
           (( status )) && result=refused
           # The problems bin/check-promotion names, one "  path: detail" per line.
@@ -233,7 +263,7 @@ jobs:
   promote:
     needs: [plan, check]
     if: ${{ always() && !cancelled() && needs.plan.outputs.inputs_ok == 'true' }}
-    runs-on: ubuntu-latest
+    runs-on: namespace-profile-linux-amd64-4x16
     environment: publish
     # A first promotion into a sparse channel moves gigabytes.
     timeout-minutes: 180
@@ -308,14 +338,20 @@ jobs:
           docker pull --quiet "$builder" || docker buildx build --load -t "$builder" --build-arg MIRROR=edge build
           IFS=' ' read -r -a packages <<< "$PACKAGES"
           run() { # run <arch> <record> [flags...]
-            local arch=$1 record=$2; shift 2
+            local arch=$1 record=$2 r; shift 2
+            local -a retire_flags=()
+            if [[ -r "$RUNNER_TEMP/promote/retire-bases-$arch.list" ]]; then
+              while IFS= read -r r || [[ -n $r ]]; do
+                [[ -n $r ]] && retire_flags+=(--retire "$r")
+              done < "$RUNNER_TEMP/promote/retire-bases-$arch.list"
+            fi
             docker run --rm \
               -e OMARCHY_PUBLISH_PREFIX \
               -e RCLONE_CONFIG_R2_TYPE -e RCLONE_CONFIG_R2_PROVIDER -e RCLONE_CONFIG_R2_ENDPOINT -e RCLONE_CONFIG_R2_NO_CHECK_BUCKET \
               -e RCLONE_CONFIG_R2_ACCESS_KEY_ID -e RCLONE_CONFIG_R2_SECRET_ACCESS_KEY \
               -v "$PWD:/w:ro" -v "$RUNNER_TEMP/promote:/out" -w /w "$builder" \
               bin/promote-channel --remote R2:omarchy-pkgs --from "$FROM" --to "$TO" --arch "$arch" \
-                --record "/out/$record" "$@" "${packages[@]}"
+                --record "/out/$record" "${retire_flags[@]}" "$@" "${packages[@]}"
           }
           # Both architectures must still see the exact destination database
           # and plan that were checked before either publishes. Inside one run
@@ -340,7 +376,7 @@ jobs:
           : > "$RUNNER_TEMP/promote/recheck.jsonl"
           chmod 0666 "$RUNNER_TEMP/promote/recheck.jsonl"
           for arch in x86_64 aarch64; do
-            if ! run "$arch" recheck.jsonl --dry-run --simulate-world --expect "/out/expect-$arch.list"; then
+            if ! run "$arch" recheck.jsonl --dry-run --simulate-world --expect "/out/expect-$arch.list" --expect-retire "/out/retire-$arch.list"; then
               grep '"type":"plan"' "$plan" >> "$RUNNER_TEMP/promote/record.jsonl" || true
               echo "::error::The $arch preflight check or world simulation failed; nothing published"
               exit 1
@@ -350,7 +386,7 @@ jobs:
           # one, so a channel never moves for one architecture alone without
           # the record saying so.
           for arch in x86_64 aarch64; do
-            run "$arch" record.jsonl --expect "/out/expect-$arch.list"
+            run "$arch" record.jsonl --expect "/out/expect-$arch.list" --expect-retire "/out/retire-$arch.list"
           done
 
       - name: Write the record
@@ -360,6 +396,7 @@ jobs:
           TO: ${{ needs.plan.outputs.to }}
           DRY_RUN: ${{ github.event.inputs.dry_run }}
           PACKAGES: ${{ github.event.inputs.packages }}
+          RETIRE: ${{ github.event.inputs.retire }}
           OUTCOME: ${{ steps.promote.outcome }}
           ACTOR: ${{ github.triggering_actor }}
           OMARCHY_PUBLISH_PREFIX: ${{ vars.OMARCHY_PUBLISH_PREFIX }}
@@ -370,12 +407,13 @@ jobs:
           # publish log's queries read both kinds of line.
           jq -s --arg sha "${{ github.sha }}" --arg run "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
             --arg prefix "${OMARCHY_PUBLISH_PREFIX:-}" --arg event "${{ github.event_name }}" \
-            --arg from "$FROM" --arg to "$TO" --arg actor "$ACTOR" --arg packages "$PACKAGES" \
+            --arg from "$FROM" --arg to "$TO" --arg actor "$ACTOR" --arg packages "$PACKAGES" --arg retire "$RETIRE" \
             --argjson dry_run "$DRY_RUN" --arg outcome "$OUTCOME" '
             {time: (now|todate), kind: "promote", from: $from, to: $to, actor: $actor,
              commit: $sha, run: $run, event: $event,
              target: (if $prefix == "" then "live" else $prefix end),
              dry_run: $dry_run, packages: ($packages | split(" ") | map(select(length > 0))),
+             retire: ($retire | split(" ") | map(select(length > 0))),
              result: (if $outcome == "success" then "success" else "failed" end),
              sources: [],
              plan: [.[] | select(.type == "plan") | del(.type)],
@@ -390,17 +428,23 @@ jobs:
             "### " + (if .dry_run then "Plan" else "Promotion " + (if .result == "success" then "succeeded" else "FAILED" end) end)
               + ": `" + .from + "` → `" + .to + "` on **" + .target + "**" + (if .target != "live" then " (proof prefix, not live)" else "" end),
             "",
-            "Run by @" + .actor + " from " + .commit[0:7] + (if (.packages | length) > 0 then ", limited to " + (.packages | join(", ")) else "" end) + ".",
+            "Run by @" + .actor + " from " + .commit[0:7] + (if (.packages | length) > 0 then ", limited to " + (.packages | join(", ")) else "" end) + (if (.retire | length) > 0 then ", retiring " + (.retire | join(", ")) else "" end) + ".",
             "",
             (.plan | group_by(.arch)[] |
               "#### " + .[0].arch + ": " + ([.[] | select(.action == "promote")] | length | tostring) + " to promote ("
                 + ([.[] | select(.action == "promote") | .size] | add // 0 | mib) + "), "
+                + (if any(.[]; .action == "retire") then ([.[] | select(.action == "retire")] | length | tostring) + " to retire, " else "" end)
                 + ([.[] | select(.action == "hold")] | length | tostring) + " held back, "
                 + ([.[] | select(.action == "current")] | length | tostring) + " already current",
               "",
               (if any(.[]; .action == "promote") then
                 "| package | " + $ARGS.named.to + " now | promoted to | size |", "| --- | --- | --- | --- |",
                 (.[] | select(.action == "promote") | "| " + .name + " | " + (.to_version // "—") + " | " + .from_version + " | " + (.size | mib) + " |")
+              else empty end),
+              "",
+              (if any(.[]; .action == "retire") then
+                "| package | " + $ARGS.named.to + " now | action |", "| --- | --- | --- |",
+                (.[] | select(.action == "retire") | "| " + .name + " | " + (.to_version // "—") + " | retire |")
               else empty end),
               "",
               (if any(.[]; .action == "hold") then
@@ -417,7 +461,8 @@ jobs:
             (if (.slots | length) > 0 then
               "#### Publishes", "",
               (.slots[] | "- `" + .mirror + "/" + .arch + "`: " + (if .status == "published" then "" else "**" + .status + "** " end)
-                + ([.packages[] | select(test("-debug-") | not)] | join(", ")))
+                + ([(([.packages[] | select(test("-debug-") | not)] | join(", ")) | select(length > 0)),
+                    (if (.retired // [] | length) > 0 then "retired: " + (.retired | join(", ")) else empty end)] | join("; ")))
             else empty end)
           ' --arg from "$FROM" --arg to "$TO" promote-record.json >> "$GITHUB_STEP_SUMMARY"
 
@@ -455,7 +500,7 @@ jobs:
           chmod +x "$rclone_dir/rclone"
           # The log keeps what moved and how much stayed back; the artifact
           # keeps every package the plan looked at.
-          jq -c '.plan as $plan | .plan = [$plan[] | select(.action == "promote")]
+          jq -c '.plan as $plan | .plan = [$plan[] | select(.action == "promote" or .action == "retire")]
             | .held = ([$plan[] | select(.action == "hold")] | group_by(.arch)
                 | map({arch: .[0].arch, count: length, reasons: (group_by(.reason | sub(" \\(.*"; "")) | map({(.[0].reason | sub(" \\(.*"; "")): length}) | add)}))' \
             promote-record.json | bin/append-publish-log --rclone "$rclone_dir/rclone" --remote R2:omarchy-pkgs -

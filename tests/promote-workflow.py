@@ -124,6 +124,73 @@ class PromoteWorkflowTest(unittest.TestCase):
         for name in ("Append to the publish log in the bucket", "Notify omarchy-mac-installer (release)"):
             self.assertIn("github.event.inputs.dry_run != 'true'", str(steps[name].get("if", "")))
 
+    def test_retire_input_wiring_and_guards(self):
+        wf = load_workflow()
+        inputs = wf[True]["workflow_dispatch"]["inputs"]
+        self.assertIn("retire", inputs)
+        self.assertFalse(inputs["retire"].get("required", True))
+        self.assertEqual(inputs["retire"].get("default"), "")
+
+        plan_steps = {s.get("name"): s for s in wf["jobs"]["plan"]["steps"]}
+        check_inputs = plan_steps["Check inputs"]["run"]
+        self.assertIn('bin/unpublish-plan --channels "$to"', check_inputs)
+
+        plan_run = plan_steps["Plan promotion"]["run"]
+        self.assertIn("retire-bases-$arch.list", plan_run)
+        self.assertIn('.action == "retire"', plan_run)
+        self.assertIn("retire-$arch.list", plan_run)
+
+        check_steps = {s.get("name"): s for s in wf["jobs"]["check"]["steps"]}
+        check_run = check_steps["Check promoted packages"]["run"]
+        self.assertIn("--retire", check_run)
+        self.assertIn("retire-$ARCH.list", check_run)
+
+        promote_run = promote_step_script(wf)
+        self.assertIn("retire-bases-$arch.list", promote_run)
+        self.assertEqual(promote_run.count('--expect-retire "/out/retire-$arch.list"'), 2)
+
+    def test_write_record_and_publish_log_handle_retire_entries(self):
+        wf = load_workflow()
+        steps = {s.get("name"): s for s in wf["jobs"]["promote"]["steps"]}
+        write_run = steps["Write the record"]["run"]
+        write_run = write_run.replace("${{ github.sha }}", "0123456789abcdef")
+        write_run = write_run.replace("${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}", "https://example/run/1")
+        write_run = write_run.replace("${{ github.event_name }}", "workflow_dispatch")
+        with tempfile.TemporaryDirectory() as tmp:
+            plan_dir = Path(tmp) / "promote"
+            plan_dir.mkdir()
+            (plan_dir / "record.jsonl").write_text(
+                "\n".join([
+                    '{"type":"plan","arch":"x86_64","base":"cua","name":"cua","from_version":"1-2","to_version":"1-1","file":"cua-1-2.pkg.tar.zst","size":2048,"action":"promote","reason":null}',
+                    '{"type":"plan","arch":"x86_64","base":"glibc","name":"glibc","from_version":null,"to_version":"2.44-1.1","file":"glibc-2.44-1.1.pkg.tar.zst","size":0,"action":"retire","reason":null}',
+                    '{"type":"slot","mirror":"rc","arch":"x86_64","status":"published","packages":["cua-1-2"],"retired":["glibc"]}',
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            summary = Path(tmp) / "summary.md"
+            env = {
+                "PATH": "/usr/bin:/bin",
+                "RUNNER_TEMP": tmp,
+                "GITHUB_STEP_SUMMARY": str(summary),
+                "FROM": "edge",
+                "TO": "rc",
+                "DRY_RUN": "false",
+                "PACKAGES": "cua",
+                "RETIRE": "glibc",
+                "OUTCOME": "success",
+                "ACTOR": "emirb",
+                "OMARCHY_PUBLISH_PREFIX": "",
+            }
+            proc = subprocess.run(["bash", "-c", write_run], cwd=tmp, env=env, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            md = summary.read_text(encoding="utf-8")
+            self.assertIn("retiring glibc", md)
+            self.assertIn("1 to retire", md)
+            self.assertIn("| glibc | 2.44-1.1 | retire |", md)
+            self.assertIn("retired: glibc", md)
+            append_run = steps["Append to the publish log in the bucket"]["run"]
+            self.assertIn('.action == "promote" or .action == "retire"', append_run)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
