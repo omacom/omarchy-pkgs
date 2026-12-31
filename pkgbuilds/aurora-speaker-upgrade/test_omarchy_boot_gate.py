@@ -1,5 +1,6 @@
 #!/usr/bin/python3 -I
 """Unit and systemd integration tests for omarchy-boot-gate and aurora-speaker-upgrade patches."""
+import contextlib
 import fcntl
 import json
 import os
@@ -114,6 +115,19 @@ class BootGateTest(unittest.TestCase):
     def test_non_apple_machine_is_skipped_with_exit_77(self):
         r = self.run_gate()
         self.assertEqual(r.returncode, SKIP_EXIT, r.stderr)
+
+    def test_recipe_version_pins_and_conflicts(self):
+        pkgbuild = os.path.join(HERE, "PKGBUILD")
+        if os.path.isfile(pkgbuild):
+            with open(pkgbuild, encoding="utf-8") as f:
+                text = f.read()
+            self.assertIn("conflicts=('speakerguardd-v2<1.0.0alpha.2-2')", text)
+        mac_pkgbuild = os.path.normpath(os.path.join(HERE, "..", "omarchy-mac", "PKGBUILD"))
+        if os.path.isfile(mac_pkgbuild):
+            with open(mac_pkgbuild, encoding="utf-8") as f:
+                text = f.read()
+            self.assertIn("'speakerguardd-v2>=1.0.0alpha.2-2'", text)
+            self.assertIn("'aurora-speaker-upgrade>=0.1-2'", text)
 
     def test_real_systemd_execcondition_with_success_exit_status_1_2(self):
         if not shutil.which("systemd-run"):
@@ -268,7 +282,18 @@ class UpgradePatchTest(unittest.TestCase):
         )
         def failing_run(cmd, timeout=5):
             raise FileNotFoundError("loginctl")
-        self.assertIsNone(up.omarchy_active_graphical_session(run_fn=failing_run))
+        self.assertEqual(up.omarchy_active_graphical_session(run_fn=failing_run), "unknown")
+        self.assertEqual(
+            up.omarchy_active_graphical_session(
+                run_fn=lambda cmd, timeout=5: subprocess.CompletedProcess(cmd, 1, "", "bus error")
+            ),
+            "unknown",
+        )
+        def failing_show(cmd, timeout=5):
+            if cmd[:2] == ["loginctl", "list-sessions"]:
+                return subprocess.CompletedProcess(cmd, 0, "1 1000 scott seat0 100 user tty1 no -\n", "")
+            return subprocess.CompletedProcess(cmd, 1, "", "timeout")
+        self.assertEqual(up.omarchy_active_graphical_session(run_fn=failing_show), "unknown")
 
     def test_omarchy_lock_state_uses_user_systemd_env_and_omarchy_locker(self):
         up = self.up
@@ -295,11 +320,13 @@ class UpgradePatchTest(unittest.TestCase):
         uinfo = lambda uid: ("scott", 1000, "/home/scott", "/run/user/1000")
         finder = lambda name, env: f"/usr/share/omarchy/bin/{name}"
 
-        # Unlocked: Hyprland returns 1 and omarchy-shell reports unlocked; HYPRLAND_INSTANCE_SIGNATURE passed
+        # Unlocked: Hyprland returns 1 and omarchy-shell reports unlocked;
+        # HYPRLAND_INSTANCE_SIGNATURE and LC_ALL=C.UTF-8 are passed
         self.assertEqual(up.omarchy_lock_state(1000, False, probe=make_probe(1), user_info=uinfo, find_helper=finder), "unlocked")
         self.assertEqual(seen_envs[-1].get("HYPRLAND_INSTANCE_SIGNATURE"), "sig123")
         self.assertEqual(seen_envs[-1].get("WAYLAND_DISPLAY"), "wayland-1")
         self.assertEqual(seen_envs[-1].get("OMARCHY_PATH"), "/usr/share/omarchy")
+        self.assertEqual(seen_envs[-1].get("LC_ALL"), "C.UTF-8")
 
         # Locked via Hyprland (rc=0) even when logind LockedHint=no!
         self.assertEqual(up.omarchy_lock_state(1000, False, probe=make_probe(0), user_info=uinfo, find_helper=finder), "locked")
@@ -323,6 +350,360 @@ class UpgradePatchTest(unittest.TestCase):
         self.assertEqual(captured.get("user"), 1000)
         self.assertEqual(captured.get("group"), 1000)
         self.assertEqual(captured.get("extra_groups"), [])
+
+    def test_user_systemd_env_sets_lc_all_utf8(self):
+        up = self.up
+        seen = []
+
+        def fake_probe(uid, gid, env, cmd, timeout=5):
+            seen.append((list(cmd), dict(env)))
+            return subprocess.CompletedProcess(
+                cmd, 0,
+                "HYPRLAND_INSTANCE_SIGNATURE=sig1\n"
+                "OMARCHY_PATH=/usr/share/omarchy\n"
+                "WAYLAND_DISPLAY=wayland-1\n"
+                "LC_ALL=C\n"
+                "PATH=/usr/bin:/bin\n",
+                "",
+            )
+
+        env = up._omarchy_user_systemd_env(1000, 1000, "scott", "/home/scott", "/run/user/1000", probe=fake_probe)
+        self.assertEqual(seen[0][1].get("LC_ALL"), "C.UTF-8")
+        self.assertEqual(env.get("LC_ALL"), "C.UTF-8")
+        self.assertIn("/usr/share/omarchy/bin", env["PATH"].split(":"))
+
+    def test_check_boot_policy_fails_closed_when_gate_missing(self):
+        up = self.up
+        with tempfile.TemporaryDirectory() as td:
+            ns = types.SimpleNamespace(
+                at_boot=True,
+                boot_gate=os.path.join(td, "missing-gate"),
+                store=os.path.join(td, "store"),
+                off_switch=os.path.join(td, "no-off"),
+                adt=os.path.join(td, "no-adt"),
+            )
+            with self.assertRaises(up.Refused):
+                up.check_boot_policy(ns)
+
+    def test_reset_retry_count_clears_session_tries(self):
+        up = self.up
+        with tempfile.TemporaryDirectory() as td:
+            a = types.SimpleNamespace(store=td, graph_dir=td, seat_pending=os.path.join(td, "seat-pending"))
+            run_dir = up.run_dir_of(a)
+            os.makedirs(run_dir, exist_ok=True)
+            for name in ("unsteady-tries", "network-tries", "session-tries"):
+                with open(os.path.join(run_dir, name), "w", encoding="utf-8") as f:
+                    f.write("2\n")
+            up.reset_retry_count(a)
+            for name in ("unsteady-tries", "network-tries", "session-tries"):
+                self.assertFalse(os.path.exists(os.path.join(run_dir, name)), f"{name} should be removed")
+
+    def test_session_pipewire_waiting_never_bypasses_lock_or_repair_lock(self):
+        up = self.up
+        with tempfile.TemporaryDirectory() as td:
+            a = types.SimpleNamespace(at_boot=True, store=td, graph_dir=td)
+            uid, gid = os.getuid(), os.getgid()
+            # LockedHint=yes must defer even when session_pipewire_waiting is True.
+            with mock.patch.object(up, "omarchy_active_graphical_session", return_value=(uid, True)), \
+                    mock.patch.object(up, "session_pipewire_waiting", return_value=True), \
+                    mock.patch.object(up, "next_retry_delay", return_value=30), \
+                    mock.patch.object(up, "mark_retry_pending"):
+                with self.assertRaises(up.SessionDeferred):
+                    with up.omarchy_audio_repair_guard(a):
+                        self.fail("must not enter guard while locked even if pipewire is waiting")
+
+            # Unlocked + session_pipewire_waiting=True must STILL hold omarchy-audio-repair.lock.
+            lock_path = os.path.join(td, "omarchy-audio-repair.lock")
+            with mock.patch.object(up, "omarchy_active_graphical_session", return_value=(uid, False)), \
+                    mock.patch.object(up, "session_pipewire_waiting", return_value=True), \
+                    mock.patch.object(up, "omarchy_lock_state", return_value="unlocked"), \
+                    mock.patch.object(up, "_omarchy_seat_user_info", return_value=("user", gid, td, td)):
+                with up.omarchy_audio_repair_guard(a):
+                    probe = open(lock_path, "r+")
+                    try:
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    finally:
+                        probe.close()
+
+    def test_lock_open_error_and_missing_user_info_fail_closed(self):
+        up = self.up
+        with tempfile.TemporaryDirectory() as td:
+            a = types.SimpleNamespace(at_boot=True, store=td, graph_dir=td)
+            uid, gid = os.getuid(), os.getgid()
+            with mock.patch.object(up, "omarchy_active_graphical_session", return_value=(uid, False)), \
+                    mock.patch.object(up, "omarchy_lock_state", return_value="unlocked"), \
+                    mock.patch.object(up, "_omarchy_seat_user_info", return_value=("user", gid, td, td)), \
+                    mock.patch.object(os, "open", side_effect=PermissionError("denied")), \
+                    mock.patch.object(up, "clear_retry_pending") as clear_mock:
+                with self.assertRaises(up.SessionDeferred):
+                    with up.omarchy_audio_repair_guard(a):
+                        self.fail("must fail closed on lock open OSError")
+                clear_mock.assert_called_once()
+
+            with mock.patch.object(up, "omarchy_active_graphical_session", return_value=(uid, False)), \
+                    mock.patch.object(up, "omarchy_lock_state", return_value="unlocked"), \
+                    mock.patch.object(up, "_omarchy_seat_user_info", return_value=None), \
+                    mock.patch.object(up, "clear_retry_pending") as clear_mock:
+                with self.assertRaises(up.SessionDeferred):
+                    with up.omarchy_audio_repair_guard(a):
+                        self.fail("must fail closed when seat user runtime dir is unavailable")
+                clear_mock.assert_called_once()
+
+    def test_loginctl_unknown_retries_then_defers_to_next_boot(self):
+        up = self.up
+        with tempfile.TemporaryDirectory() as td:
+            a = types.SimpleNamespace(at_boot=True, store=td, graph_dir=td)
+            sleeps = []
+            with mock.patch.object(up, "omarchy_active_graphical_session", return_value="unknown"), \
+                    mock.patch.object(up, "_omarchy_has_systemd_or_omarchy", return_value=True), \
+                    mock.patch.object(up, "clear_retry_pending") as clear_mock:
+                with self.assertRaises(up.SessionDeferred) as ctx:
+                    with up.omarchy_audio_repair_guard(a, sleep=sleeps.append):
+                        self.fail("must defer on persistent loginctl unknown")
+            self.assertEqual(sleeps, [10.0, 10.0, 10.0])
+            self.assertIsNone(getattr(ctx.exception, "retry_delay", None))
+            clear_mock.assert_called_once()
+
+    def test_live_session_stop_stops_and_restores_quickshell_in_watchdog_order(self):
+        up = self.up
+        with tempfile.TemporaryDirectory() as td:
+            omarchy_dir = os.path.join(td, "omarchy")
+            os.makedirs(os.path.join(omarchy_dir, "shell"))
+            open(os.path.join(omarchy_dir, "shell", "shell.qml"), "w").close()
+            a = types.SimpleNamespace(at_boot=True, store=td, graph_dir=td)
+            uid, gid = os.getuid(), os.getgid()
+            events = []
+            shell_alive = [True]
+
+            def fake_probe(u, g, env, cmd, timeout=5):
+                self.assertEqual(env.get("LC_ALL"), "C.UTF-8")
+                base = os.path.basename(cmd[0])
+                if base == "systemctl":
+                    out = (
+                        f"HYPRLAND_INSTANCE_SIGNATURE=sig1\n"
+                        f"OMARCHY_PATH={omarchy_dir}\n"
+                        f"WAYLAND_DISPLAY=wayland-1\n"
+                        f"PATH=/usr/share/omarchy/bin:/usr/bin\n"
+                    )
+                    return subprocess.CompletedProcess(cmd, 0, out, "")
+                if base == "quickshell" and len(cmd) > 1 and cmd[1] == "list":
+                    events.append("quickshell-list")
+                    out = '[{"pid":123}]' if shell_alive[0] else "No running instances for config"
+                    return subprocess.CompletedProcess(cmd, 0, out, "")
+                if base == "quickshell" and len(cmd) > 1 and cmd[1] == "kill":
+                    events.append("quickshell-kill")
+                    shell_alive[0] = False
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                if base == "omarchy-restart-shell":
+                    events.append("omarchy-restart-shell")
+                    shell_alive[0] = True
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                if base == "omarchy-shell" and cmd[1:] == ["lock", "status"]:
+                    events.append("lock-status")
+                    return subprocess.CompletedProcess(cmd, 0, '{"secure":true}', "")
+                return subprocess.CompletedProcess(cmd, 1, "", "")
+
+            def fake_session(verb, limit):
+                events.append(verb)
+                return True
+
+            finder = lambda name, env: f"/usr/share/omarchy/bin/{name}" if name != "quickshell" else "/usr/bin/quickshell"
+            with mock.patch.object(up, "omarchy_active_graphical_session", return_value=(uid, False)), \
+                    mock.patch.object(up, "omarchy_lock_state", return_value="unlocked"), \
+                    mock.patch.object(up, "_omarchy_seat_user_info", return_value=("user", gid, td, td)), \
+                    mock.patch.object(up, "_omarchy_run_as_user", side_effect=fake_probe), \
+                    mock.patch.object(up, "_omarchy_find_helper", side_effect=finder), \
+                    mock.patch.object(up, "_session", side_effect=fake_session), \
+                    mock.patch.object(up, "_omarchy_boottime", return_value=100.0), \
+                    mock.patch.object(up, "_omarchy_monotonic", return_value=100.0):
+                with up.omarchy_audio_repair_guard(a):
+                    up.session_stop()
+                    up.session_start()
+
+            self.assertEqual(events, [
+                "quickshell-list", "quickshell-kill", "quickshell-list",
+                "session-stop", "session-start", "omarchy-restart-shell",
+            ])
+
+            # Abort between session_stop and session_start still restores shell via finally,
+            # and a suspend jump (> 5 s) triggers relock.
+            events.clear()
+            shell_alive[0] = True
+            boot_vals = iter([100.0, 120.0])  # +20 s suspend jump while shell was down
+            with mock.patch.object(up, "omarchy_active_graphical_session", return_value=(uid, False)), \
+                    mock.patch.object(up, "omarchy_lock_state", return_value="unlocked"), \
+                    mock.patch.object(up, "_omarchy_seat_user_info", return_value=("user", gid, td, td)), \
+                    mock.patch.object(up, "_omarchy_run_as_user", side_effect=fake_probe), \
+                    mock.patch.object(up, "_omarchy_find_helper", side_effect=finder), \
+                    mock.patch.object(up, "_session", side_effect=fake_session), \
+                    mock.patch.object(up, "_omarchy_boottime", side_effect=lambda: next(boot_vals)), \
+                    mock.patch.object(up, "_omarchy_monotonic", return_value=100.0):
+                with self.assertRaises(RuntimeError):
+                    with up.omarchy_audio_repair_guard(a):
+                        up.session_stop()
+                        raise RuntimeError("boom before session_start")
+            self.assertIn("omarchy-restart-shell", events)
+            self.assertIn("lock-status", events)
+
+            # Shell stop unknown / failed defers without stopping audio.
+            for shell_state in ("unknown", "failed"):
+                events.clear()
+                brought_back = []
+                with mock.patch.object(up, "omarchy_active_graphical_session", return_value=(uid, False)), \
+                        mock.patch.object(up, "omarchy_lock_state", return_value="unlocked"), \
+                        mock.patch.object(up, "_omarchy_seat_user_info", return_value=("user", gid, td, td)), \
+                        mock.patch.object(up, "_omarchy_user_systemd_env", return_value={"OMARCHY_PATH": omarchy_dir, "LC_ALL": "C.UTF-8"}), \
+                        mock.patch.object(up, "_omarchy_stop_shell", return_value=shell_state), \
+                        mock.patch.object(up, "_omarchy_bring_back_shell", side_effect=lambda *args: brought_back.append(1)), \
+                        mock.patch.object(up, "_session", side_effect=fake_session), \
+                        mock.patch.object(up, "next_retry_delay", return_value=30), \
+                        mock.patch.object(up, "mark_retry_pending"):
+                    with self.assertRaises(up.SessionDeferred):
+                        with up.omarchy_audio_repair_guard(a):
+                            up.session_stop()
+                self.assertEqual(events, [])
+                self.assertEqual(bool(brought_back), shell_state == "failed")
+
+    def test_selfcheck_sched_other_retry_rechecks_lock_before_session_stop(self):
+        up = self.up
+        with tempfile.TemporaryDirectory() as td:
+            a = types.SimpleNamespace(scratch=td, at_boot=True, store=td, graph_dir=td,
+                                      seat_pending=os.path.join(td, "seat-pending"))
+            uid, gid = os.getuid(), os.getgid()
+            session_calls = []
+            lock_states = iter(["unlocked", "locked"])  # locks during the 22 s wait
+
+            def fake_run(argv, **kw):
+                if "--help" in argv:
+                    return subprocess.CompletedProcess(argv, 0, "verify --before-start --switch-interface", "")
+                if "verify" in argv:
+                    js = argv[argv.index("--json") + 1]
+                    with open(js, "w", encoding="utf-8") as f:
+                        json.dump({"steps": [{"name": "graph", "result": "refused",
+                                              "detail": "PipeWire sgv2-speakers runs with SCHED_OTHER"}]}, f)
+                    return subprocess.CompletedProcess(argv, 1, "", "")
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            with mock.patch.object(up, "omarchy_active_graphical_session", return_value=(uid, False)), \
+                    mock.patch.object(up, "omarchy_lock_state", side_effect=lambda *args, **kw: next(lock_states)), \
+                    mock.patch.object(up, "_omarchy_seat_user_info", return_value=("user", gid, td, td)), \
+                    mock.patch.object(up, "tool", return_value="/fake/selfcheck"), \
+                    mock.patch.object(up, "run", fake_run), \
+                    mock.patch.object(up, "run_v2", fake_run), \
+                    mock.patch.object(up, "graph_activate"), \
+                    mock.patch.object(up, "mark_preparing"), \
+                    mock.patch.object(up, "wait_session_pipewire", return_value=True), \
+                    mock.patch.object(up, "rtkit_ready", return_value=True), \
+                    mock.patch.object(up, "_session", side_effect=lambda verb, lim: session_calls.append(verb) or True), \
+                    mock.patch.object(up, "next_retry_delay", return_value=30), \
+                    mock.patch.object(up, "mark_retry_pending"):
+                with self.assertRaises(up.SessionDeferred):
+                    with up.omarchy_audio_repair_guard(a):
+                        up.selfcheck(a, mode="dual", need_session_uid=uid, sleep=lambda _s: None)
+            self.assertEqual(session_calls, [], "must not call _session(session-stop) when screen locked before retry")
+
+    def test_repair_lock_held_across_post_restart_rollback_and_prepare_lock_released(self):
+        up = self.up
+        from aurora_speaker_upgrade import collect
+
+        with tempfile.TemporaryDirectory() as td:
+            store = os.path.join(td, "store")
+            pconf = os.path.join(td, "provision.conf")
+            lock_path = os.path.join(td, "omarchy-audio-repair.lock")
+            prep_lock = os.path.join(td, "prepare.lock")
+            uid, gid = os.getuid(), os.getgid()
+            a = types.SimpleNamespace(
+                store=store, adt=None, at_boot=False, force=False, ipsw=None, no_switch=False,
+                chosen=collect.CHOSEN_SPID, installer_dirs=[], scratch=os.path.join(td, "s"),
+                seat_pending=os.path.join(td, "seat-pending"), notice=os.path.join(td, "notice"),
+                graph_dir=td, off_switch=os.path.join(td, "no-off"),
+            )
+            fake_bundle = {up.audio_tuning.MANIFEST: b'{"unit_id":"u1","aid":"AID43","macos_build":"26B123"}'}
+            fake_prov = {"source": "ipsw", "macos_build": "26B123", "aid": "AID43"}
+            observations = {}
+
+            def is_locked(path):
+                f = open(path, "r+")
+                try:
+                    fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+                    return False
+                except BlockingIOError:
+                    return True
+                finally:
+                    f.close()
+
+            def fake_systemctl(*args):
+                if args and args[0] == "restart":
+                    observations["prepare_locked_at_restart"] = is_locked(prep_lock)
+                    observations["repair_locked_at_restart"] = is_locked(lock_path)
+                return types.SimpleNamespace(returncode=0, stdout="")
+
+            orig_back = up.back_to_floor
+            def spy_back(*args, **kw):
+                observations["repair_locked_at_rollback"] = is_locked(lock_path)
+                return orig_back(*args, **kw)
+
+            patches = [
+                mock.patch.object(up, "PROVISION_CONF", pconf),
+                mock.patch.object(up, "PREPARE_LOCK", prep_lock),
+                mock.patch.object(collect, "Identity", lambda _=None: types.SimpleNamespace(
+                    unit="u1", acoustic="43", board="j815", matches_dt=lambda: True)),
+                mock.patch.object(up, "wait_interface_mode", return_value=("dual", "1")),
+                mock.patch.object(up, "playback_proof", return_value=[{"covers": ["x"]}]),
+                mock.patch.object(up, "card_identity", return_value="AppleJ815"),
+                mock.patch.object(up, "collect_key", return_value="k1"),
+                mock.patch.object(up, "acquire_waiting", return_value=(fake_bundle, fake_prov)),
+                mock.patch.object(up, "same_speaker_card"),
+                mock.patch.object(up, "older_stop"),
+                mock.patch.object(up, "provision"),
+                mock.patch.object(up, "interface_set"),
+                mock.patch.object(up, "selfcheck", return_value=True),
+                mock.patch.object(up, "selfcheck_live", side_effect=up.Refused("live failed")),
+                mock.patch.object(up, "systemctl", side_effect=fake_systemctl),
+                mock.patch.object(up, "wait_v2", return_value=True),
+                mock.patch.object(up, "v2_unit", return_value="speakerguardd-v2.service"),
+                mock.patch.object(up, "v2_log", return_value=""),
+                mock.patch.object(up, "seat0_session", return_value=("c1", "scott", "user")),
+                mock.patch.object(up, "seat0_host", return_value="scott"),
+                mock.patch.object(up, "preparing_sink_off"),
+                mock.patch.object(up, "graph_deactivate"),
+                mock.patch.object(up, "omarchy_active_graphical_session", return_value=(uid, False)),
+                mock.patch.object(up, "omarchy_lock_state", return_value="unlocked"),
+                mock.patch.object(up, "_omarchy_seat_user_info", return_value=("user", gid, td, td)),
+                mock.patch.object(up, "_omarchy_user_systemd_env", return_value={"OMARCHY_PATH": td, "LC_ALL": "C.UTF-8"}),
+                mock.patch.object(up, "_omarchy_stop_shell", return_value="none"),
+                mock.patch.object(up, "_session", return_value=True),
+                mock.patch.object(up, "back_to_floor", side_effect=spy_back),
+            ]
+            with contextlib.ExitStack() as stack:
+                for p in patches:
+                    stack.enter_context(p)
+                with self.assertRaises(up.Refused):
+                    up._cmd_run(a)
+
+            self.assertFalse(observations.get("prepare_locked_at_restart"),
+                             "prepare.lock MUST be released around systemctl restart v2_unit()")
+            self.assertTrue(observations.get("repair_locked_at_restart"),
+                            "omarchy-audio-repair.lock MUST remain held across restart")
+            self.assertTrue(observations.get("repair_locked_at_rollback"),
+                            "omarchy-audio-repair.lock MUST remain held during post-restart back_to_floor()")
+            self.assertFalse(is_locked(lock_path),
+                             "omarchy-audio-repair.lock MUST be released after _cmd_run exits")
+
+            # Also verify back_to_floor skips session_stop/session_start if locked,
+            # while still stopping v2 and deactivating the graph.
+            calls = []
+            st_obj = types.SimpleNamespace(interface=os.path.join(td, "iface"), save=lambda _s: None)
+            with mock.patch.object(up, "PROVISION_CONF", pconf), \
+                    mock.patch.object(up, "session_stop", side_effect=up.SessionDeferred("locked")), \
+                    mock.patch.object(up, "session_start", side_effect=lambda: calls.append("session_start")), \
+                    mock.patch.object(up, "systemctl", side_effect=lambda *args: calls.append(("systemctl",) + args)), \
+                    mock.patch.object(up, "graph_deactivate", side_effect=lambda: calls.append("graph_deactivate")), \
+                    mock.patch.object(up, "v2_unit", return_value="speakerguardd-v2.service"):
+                up.back_to_floor(st_obj, {}, "dual", "1")
+            self.assertEqual(calls, [("systemctl", "stop", "speakerguardd-v2.service"), "graph_deactivate"])
 
     def test_lock_safe_session_guard_defers_when_locked_unknown_or_contended(self):
         up = self.up
