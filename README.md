@@ -612,10 +612,11 @@ An unknown author's PR shows **Awaiting build approval** and stays blocked
 until one of those applies. An author denounced in `VOUCHED.td` cannot be
 overridden by the label.
 
-When a PR modifies files under `.github/` or its compare file list is incomplete
-(300 or more changed files), `approve-pr.yml` skips auto-approval; a maintainer
-must review the diff and click **Approve and run** (or rerun any completed build)
-in GitHub Actions manually.
+When a `build-approved` PR modifies files under `.github/` or its compare file
+list is incomplete (300 or more changed files), `approve-pr.yml` skips
+auto-approval: after reviewing the diff, a maintainer must click **Approve and
+run** for any runs GitHub holds, or manually rerun a build stopped at **Awaiting
+build approval**.
 
 Human and vouched PRs never auto-merge on their own; a maintainer merges them
 by hand once checks pass. Only automated bot PRs qualify for auto-merge:
