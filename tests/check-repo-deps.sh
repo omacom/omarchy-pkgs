@@ -182,3 +182,16 @@ make_db "$T/km-legacy-dest.db" \
 python3 "$CHECK" --plan "$T/km-src.db" "$T/km-legacy-dest.db" rc/x86_64 linux-omarchy >"$T/out" 2>&1 \
   && grep -q $'^linux-omarchy\tlinux-omarchy-nvidia-open in rc/x86_64 pins linux-omarchy=7.3.6-18' "$T/out" \
   && pass "plan holds back kernel during first-promotion transition from monolithic base" || fail "plan transition holdback"
+
+# --plan --prune removes retired destination shadows before checking version pins.
+make_db "$T/ret-dest.db" "glibc 2.44+r95-1.1" "consumer 1-1 glibc=2.44+r95-1.1"
+make_db "$T/ret-src.db" "consumer 1-2 glibc>=2.44+r118-1"
+python3 "$CHECK" --plan "$T/ret-src.db" "$T/ret-dest.db" rc/x86_64 consumer >"$T/out" 2>&1 \
+  && grep -q $'^consumer\tconsumer pins glibc>=2.44+r118-1, which rc/x86_64 would serve as 2.44+r95-1.1$' "$T/out" \
+  && python3 "$CHECK" --plan --prune glibc "$T/ret-src.db" "$T/ret-dest.db" rc/x86_64 consumer >"$T/out" 2>&1 \
+  && [[ ! -s "$T/out" ]] \
+  && pass "plan --prune drops retired destination entries before checking pins" || fail "plan --prune"
+
+status=0; python3 "$CHECK" --plan --prune >"$T/out" 2>&1 || status=$?
+(( status == 2 )) && grep -q -- "--prune requires a package name" "$T/out" \
+  && pass "plan --prune without a package name exits 2" || fail "plan --prune missing arg exit $status"
