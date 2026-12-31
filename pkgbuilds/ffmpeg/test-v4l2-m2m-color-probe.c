@@ -97,6 +97,7 @@ static int g_ave_mplane = 1;
 static int g_ave_driver_bcm2835;
 static int g_dec_undersized_cap;
 static int g_dec_srgb_601;
+static int g_dec_eos_with_backlog;
 static int g_mjpeg_stop_einval;
 static int g_mjpeg_async_delay;
 static int g_mjpeg_other_driver;
@@ -164,6 +165,7 @@ static void reset_observations(void)
     g_ave_driver_bcm2835 = 0;
     g_dec_undersized_cap = 0;
     g_dec_srgb_601 = 0;
+    g_dec_eos_with_backlog = 0;
     g_mjpeg_stop_einval = 0;
     g_mjpeg_async_delay = 0;
     g_mjpeg_other_driver = 0;
@@ -379,6 +381,11 @@ int poll(struct pollfd *fds, nfds_t nfds, int timeout)
                 fds[i].revents = POLLPRI;
                 return 1;
             }
+            /* Raspberry Pi bcm2835-codec H.264 draining: report POLLPRI | POLLIN
+             * together while completed CAPTURE frames remain queued. */
+            if (st->kind == DEV_H264_DEC && st->eos_event_pending &&
+                (fds[i].events & POLLPRI))
+                re |= POLLPRI;
             /* Simulate async MJPEG decode completing only on a non-zero
              * CAPTURE-only wait (not on timeout==0 or POLLOUT-inclusive poll). */
             if (st->kind == DEV_MJPEG_DEC && st->async_pending > 0 &&
@@ -904,7 +911,8 @@ static int handle_mock_ioctl(struct mock_fd_state *st, unsigned long req, void *
                 st->cap_ready--;
                 st->cap_in_driver--;
                 buf->index = (uint32_t)(st->cap_next_idx++ & 1);
-                buf->flags = (st->stop_sent && !g_mjpeg_eos_only_no_last) ? V4L2_BUF_FLAG_LAST : 0;
+                buf->flags = (st->stop_sent && !g_mjpeg_eos_only_no_last &&
+                              st->cap_ready == 0) ? V4L2_BUF_FLAG_LAST : 0;
                 if (V4L2_TYPE_IS_MULTIPLANAR(buf->type) && buf->m.planes) {
                     buf->length = 1;
                     buf->m.planes[0].bytesused = g_dec_undersized_cap ? 100 : 6144;
@@ -914,6 +922,10 @@ static int handle_mock_ioctl(struct mock_fd_state *st, unsigned long req, void *
             }
             if (st->stop_sent && !g_mjpeg_eos_only_no_last) {
                 st->stop_sent = 0;
+                if (st->kind == DEV_H264_DEC && g_dec_eos_with_backlog) {
+                    errno = EPIPE;
+                    return -1;
+                }
                 buf->index = 0;
                 buf->flags = V4L2_BUF_FLAG_LAST;
                 if (V4L2_TYPE_IS_MULTIPLANAR(buf->type) && buf->m.planes) {
@@ -949,6 +961,10 @@ static int handle_mock_ioctl(struct mock_fd_state *st, unsigned long req, void *
             st->stop_sent = 1;
             if (g_mjpeg_eos_before_frame || g_mjpeg_eos_only_no_last)
                 st->eos_event_pending = 1;
+        } else if (st->kind == DEV_H264_DEC && cmd->cmd == V4L2_DEC_CMD_STOP &&
+                   g_dec_eos_with_backlog) {
+            st->stop_sent = 1;
+            st->eos_event_pending = 1;
         }
         return 0;
     }
@@ -2019,6 +2035,70 @@ static int test_rgb_vs_ycbcr_srgb_601_colorspace(void)
     return 0;
 }
 
+static int test_h264_drain_eos_with_backlog_frames(void)
+{
+    /* Simulates Raspberry Pi bcm2835-codec H.264 draining: STOP emits
+     * V4L2_EVENT_EOS (POLLPRI | POLLIN together) while 2 completed CAPTURE
+     * frames remain queued. First dequeue sets ctx->done on EOS and returns
+     * frame 1; next receive MUST still dequeue frame 2 before returning EOF. */
+    reset_observations();
+    g_dec_eos_with_backlog = 1;
+    const AVCodec *codec = avcodec_find_decoder_by_name("h264_v4l2m2m");
+    CHECK(codec != NULL, "h264_v4l2m2m decoder not found");
+    AVCodecContext *ctx = avcodec_alloc_context3(codec);
+    ctx->coded_width = 64;
+    ctx->coded_height = 64;
+    ctx->pix_fmt = AV_PIX_FMT_NV12;
+    CHECK(avcodec_open2(ctx, codec, NULL) == 0, "h264 decoder open failed");
+
+    uint8_t dummy[8] = { 0, 0, 0, 1, 0x65, 0x88, 0x84, 0x00 };
+    AVPacket *pkt = av_packet_alloc();
+    AVFrame *frame = av_frame_alloc();
+    pkt->data = dummy;
+    pkt->size = sizeof(dummy);
+
+    /* Prime decoder so output + capture are streaming, then build a 2-frame backlog. */
+    CHECK(avcodec_send_packet(ctx, pkt) == 0, "prime H264 send failed");
+    CHECK(avcodec_receive_frame(ctx, frame) == 0, "prime H264 receive failed");
+    av_frame_unref(frame);
+
+    /* Enqueue 2 more frames into the mock's capture backlog, then send EOF. */
+    struct mock_fd_state *h264_st = NULL;
+    for (int i = 0; i < MOCK_MAX_FDS; i++) {
+        if (g_fds[i].in_use && g_fds[i].kind == DEV_H264_DEC) {
+            h264_st = &g_fds[i];
+            break;
+        }
+    }
+    CHECK(h264_st != NULL, "active H264 mock fd not found");
+    h264_st->cap_ready = 2;
+
+    CHECK(avcodec_send_packet(ctx, NULL) == 0, "H264 send EOF failed");
+
+    int got_frames = 0, got_eof = 0;
+    for (int i = 0; i < 4; i++) {
+        int r = avcodec_receive_frame(ctx, frame);
+        if (r == 0) {
+            got_frames++;
+            av_frame_unref(frame);
+        } else if (r == AVERROR_EOF) {
+            got_eof = 1;
+            break;
+        } else {
+            CHECK(0, "unexpected H264 drain receive_frame=%d (%s)", r, av_err2str(r));
+        }
+    }
+    CHECK(got_frames == 2 && got_eof == 1,
+          "H264 EOS+backlog drain dropped frames: got_frames=%d got_eof=%d",
+          got_frames, got_eof);
+
+    av_frame_free(&frame);
+    av_packet_free(&pkt);
+    avcodec_free_context(&ctx);
+    printf("PASS: test_h264_drain_eos_with_backlog_frames\n");
+    return 0;
+}
+
 int main(void)
 {
     int failed = 0;
@@ -2050,11 +2130,12 @@ int main(void)
     failed += test_mjpeg_error_empty_cap_does_not_drop_next_frame();
     failed += test_capture_buffer_too_small_no_stale_buf0();
     failed += test_rgb_vs_ycbcr_srgb_601_colorspace();
+    failed += test_h264_drain_eos_with_backlog_frames();
 
     if (failed) {
         fprintf(stderr, "FAILED: %d test(s)\n", failed);
         return 1;
     }
-    printf("ALL 21 V4L2 M2M BEHAVIORAL TESTS PASSED\n");
+    printf("ALL 22 V4L2 M2M BEHAVIORAL TESTS PASSED\n");
     return 0;
 }
