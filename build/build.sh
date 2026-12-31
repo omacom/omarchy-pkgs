@@ -106,14 +106,6 @@ if [[ "$DRY_RUN" != true ]]; then
   # container-local key to sign newly trusted keys.
   sudo pacman-key --init || exit 1
 
-  # Bring the container up to date before any makedepends are installed. The
-  # image is layer-cached, so its glibc drifts behind the mirror while makepkg
-  # -s pulls makedepends from the freshly synced database -- a partial upgrade
-  # that breaks the new packages (imagemagick wanting GLIBC_2.44, etc).
-  # Done before the Omarchy repos are added so only core/extra participate.
-  echo "==> Updating build container packages..."
-  sudo pacman -Syu --noconfirm || exit 1
-
   # Configure Omarchy repositories for dependency resolution
   echo "==> Configuring Omarchy repositories for dependency resolution..."
 
@@ -189,8 +181,11 @@ if [[ "$DRY_RUN" != true ]]; then
     echo "  -> omarchy (priority 2): $PUBLISHED_REPO_SERVER"
   fi
 
-  # Sync pacman database
-  sudo pacman -Sy || exit 1
+  # Bring the container up to date after [omarchy-build] and [omarchy] are
+  # configured so shadowed base packages (e.g. glibc) and omarchy-keyring
+  # upgrade alongside core/extra before makepkg resolves dependencies.
+  echo "==> Updating build container packages..."
+  sudo pacman -Syu --noconfirm || exit 1
 
   # A cross build: makepkg names and checks packages for ARCH. Its strip
   # step runs this image's GNU strip, which reads only $BUILDER_ARCH objects,
