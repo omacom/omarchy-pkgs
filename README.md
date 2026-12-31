@@ -612,6 +612,11 @@ An unknown author's PR shows **Awaiting build approval** and stays blocked
 until one of those applies. An author denounced in `VOUCHED.td` cannot be
 overridden by the label.
 
+When a PR modifies files under `.github/` or its compare file list is incomplete
+(300 or more changed files), `approve-pr.yml` skips auto-approval; a maintainer
+must review the diff and click **Approve and run** (or rerun any completed build)
+in GitHub Actions manually.
+
 Human and vouched PRs never auto-merge on their own; a maintainer merges them
 by hand once checks pass. Only automated bot PRs qualify for auto-merge:
 `package-prs.yml` and `auto-merge-pr.yml` enable auto-merge (through
@@ -812,7 +817,7 @@ docs/                          Reference
 | `release-rc.yml` | dispatch | Build release candidate: the `rc` branch's pins into `rc`, then `edge` |
 | `unpublish.yml` | dispatch | Removes retired packages from channel databases |
 | `auto-merge-pr.yml` | PR events, dispatch | Enables auto-merge on eligible bot package PRs and withdraws it when a PR stops qualifying |
-| `approve-pr.yml` | PR events | Releases or reruns a `build-approved` PR's runs (except PRs modifying `.github/`) and clears the label after new commits or reopen |
+| `approve-pr.yml` | PR events | Releases or reruns a `build-approved` PR's runs (except PRs modifying `.github/` or with 300+ / incomplete file lists) and clears the label after new commits or reopen |
 | `sync-upstream.yml` | every 5 minutes, hourly and every 6 hours, dispatch | Upstream release and branch-tip PRs, with a result notification for either package group |
 | `sync-rebuilds.yml` | every hour, dispatch | Dependency rebuild PR |
 | `package-prs.yml` | called by the sync workflows | Opens, updates and closes their PRs, with a description from `helpers/sync-pr-body.py` |
