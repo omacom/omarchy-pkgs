@@ -75,9 +75,12 @@ struct mock_fd_state {
     int cap_streamon;
     int out_queued;
     int cap_queued;
+    int cap_in_driver;
     int cap_ready;
+    int async_pending;
     int out_done_avail;
     int stop_sent;
+    int cap_next_idx;
 };
 
 static struct mock_fd_state g_fds[MOCK_MAX_FDS];
@@ -91,7 +94,11 @@ static int g_ave_mplane = 1;
 static int g_dec_undersized_cap;
 static int g_dec_srgb_601;
 static int g_mjpeg_stop_einval;
+static int g_mjpeg_async_delay;
+static int g_mjpeg_other_driver;
 static int g_mjpeg_dec_restarts;
+static int g_mjpeg_eos_sub_hits;
+static int g_dec_cap_qbuf_hits;
 
 static int g_limited_probe_hits;
 static int g_ave_probe_try_fmt_hits;
@@ -148,7 +155,11 @@ static void reset_observations(void)
     g_dec_undersized_cap = 0;
     g_dec_srgb_601 = 0;
     g_mjpeg_stop_einval = 0;
+    g_mjpeg_async_delay = 0;
+    g_mjpeg_other_driver = 0;
     g_mjpeg_dec_restarts = 0;
+    g_mjpeg_eos_sub_hits = 0;
+    g_dec_cap_qbuf_hits = 0;
     g_limited_probe_hits = 0;
     g_ave_probe_try_fmt_hits = 0;
     memset(&g_ave_first_try_in, 0, sizeof(g_ave_first_try_in));
@@ -337,8 +348,16 @@ int poll(struct pollfd *fds, nfds_t nfds, int timeout)
         struct mock_fd_state *st = get_mock_fd(fds[i].fd);
         if (st) {
             short re = 0;
+            /* Simulate async MJPEG decode completing only on a non-zero
+             * CAPTURE-only wait (not on timeout==0 or POLLOUT-inclusive poll). */
+            if (st->kind == DEV_MJPEG_DEC && st->async_pending > 0 &&
+                timeout != 0 && (fds[i].events & (POLLIN | POLLRDNORM)) &&
+                !(fds[i].events & (POLLOUT | POLLWRNORM))) {
+                st->async_pending--;
+                st->cap_ready++;
+            }
             if ((fds[i].events & (POLLIN | POLLRDNORM)) &&
-                (st->cap_ready > 0 || st->stop_sent))
+                ((st->cap_ready > 0 && st->cap_in_driver > 0) || st->stop_sent))
                 re |= (POLLIN | POLLRDNORM);
             if ((fds[i].events & (POLLOUT | POLLWRNORM)) && st->out_done_avail > 0)
                 re |= (POLLOUT | POLLWRNORM);
@@ -451,8 +470,10 @@ static int handle_mock_ioctl(struct mock_fd_state *st, unsigned long req, void *
             snprintf((char *)cap->driver, sizeof(cap->driver), "apple-prores");
             snprintf((char *)cap->card, sizeof(cap->card), "Apple ProRes");
         } else if (st->kind == DEV_MJPEG_DEC) {
-            snprintf((char *)cap->driver, sizeof(cap->driver), "apple-jpeg");
-            snprintf((char *)cap->card, sizeof(cap->card), "Apple JPEG decoder");
+            snprintf((char *)cap->driver, sizeof(cap->driver), "%s",
+                     g_mjpeg_other_driver ? "other-mjpeg" : "apple-jpeg");
+            snprintf((char *)cap->card, sizeof(cap->card), "%s",
+                     g_mjpeg_other_driver ? "Other MJPEG decoder" : "Apple JPEG decoder");
         } else if (st->kind == DEV_RGB_DEC) {
             snprintf((char *)cap->driver, sizeof(cap->driver), "bcm2835-codec");
             snprintf((char *)cap->card, sizeof(cap->card), "Mock RGB Dec");
@@ -799,10 +820,15 @@ static int handle_mock_ioctl(struct mock_fd_state *st, unsigned long req, void *
             st->out_done_avail++;
             if (st->kind == DEV_NV12M_H264_ENC)
                 g_nv12m_qbuf_hits++;
-            if (st->kind == DEV_H264_DEC || st->kind == DEV_RGB_DEC || st->kind == DEV_MJPEG_DEC)
+            if (st->kind == DEV_MJPEG_DEC && g_mjpeg_async_delay)
+                st->async_pending++;
+            else if (st->kind == DEV_H264_DEC || st->kind == DEV_RGB_DEC || st->kind == DEV_MJPEG_DEC)
                 st->cap_ready++;
         } else {
             st->cap_queued++;
+            st->cap_in_driver++;
+            if (st->kind == DEV_H264_DEC)
+                g_dec_cap_qbuf_hits++;
         }
         return 0;
     }
@@ -818,9 +844,10 @@ static int handle_mock_ioctl(struct mock_fd_state *st, unsigned long req, void *
             buf->flags = 0;
             return 0;
         } else {
-            if (st->cap_ready > 0) {
+            if (st->cap_ready > 0 && st->cap_in_driver > 0) {
                 st->cap_ready--;
-                buf->index = 0;
+                st->cap_in_driver--;
+                buf->index = (uint32_t)(st->cap_next_idx++ & 1);
                 buf->flags = st->stop_sent ? V4L2_BUF_FLAG_LAST : 0;
                 if (V4L2_TYPE_IS_MULTIPLANAR(buf->type) && buf->m.planes) {
                     buf->length = 1;
@@ -867,7 +894,12 @@ static int handle_mock_ioctl(struct mock_fd_state *st, unsigned long req, void *
         }
         return 0;
     }
-    case VIDIOC_SUBSCRIBE_EVENT:
+    case VIDIOC_SUBSCRIBE_EVENT: {
+        struct v4l2_event_subscription *sub = arg;
+        if (st->kind == DEV_MJPEG_DEC && sub && sub->type == V4L2_EVENT_EOS)
+            g_mjpeg_eos_sub_hits++;
+        return 0;
+    }
     case VIDIOC_S_PARM:
         return 0;
     case VIDIOC_S_EXT_CTRLS: {
@@ -1050,7 +1082,7 @@ static int test_h264_full_range_rejected_upfront(void)
 
 static int test_hevc_and_h264_partial_and_display_p3(void)
 {
-    /* 1. Display P3 (AVCOL_PRI_SMPTE432) full range on HEVC */
+    /* 1. True DCI-P3 (AVCOL_PRI_SMPTE431) maps to V4L2_COLORSPACE_DCI_P3 */
     reset_observations();
     const AVCodec *hevc = avcodec_find_encoder_by_name("hevc_v4l2m2m");
     AVCodecContext *ctx = avcodec_alloc_context3(hevc);
@@ -1058,37 +1090,76 @@ static int test_hevc_and_h264_partial_and_display_p3(void)
     ctx->height = 720;
     ctx->pix_fmt = AV_PIX_FMT_NV12;
     ctx->time_base = (AVRational){1, 30};
-    ctx->color_primaries = AVCOL_PRI_SMPTE432;
-    ctx->color_trc = AVCOL_TRC_IEC61966_2_1;
+    ctx->color_primaries = AVCOL_PRI_SMPTE431;
     ctx->color_range = AVCOL_RANGE_JPEG;
     int ret = avcodec_open2(ctx, hevc, NULL);
     avcodec_free_context(&ctx);
-    CHECK(ret == 0, "hevc_v4l2m2m Display P3 full-range open failed: %s", av_err2str(ret));
+    CHECK(ret == 0, "hevc_v4l2m2m DCI-P3 full-range open failed: %s", av_err2str(ret));
     CHECK(g_ave_last_s_fmt_out_in.fmt.pix_mp.colorspace == V4L2_COLORSPACE_DCI_P3 &&
           g_ave_last_s_fmt_out_in.fmt.pix_mp.quantization == V4L2_QUANTIZATION_FULL_RANGE,
-          "hevc_v4l2m2m Display P3 mismatch: cs=%u qt=%u",
+          "hevc_v4l2m2m DCI-P3 mismatch: cs=%u qt=%u",
           g_ave_last_s_fmt_out_in.fmt.pix_mp.colorspace,
           g_ave_last_s_fmt_out_in.fmt.pix_mp.quantization);
 
-    /* 2. Unmapped primaries (AVCOL_PRI_FILM) + full range preserves negotiated colorspace on HEVC */
+    /* 2. Display P3 (AVCOL_PRI_SMPTE432) + explicit transfer + matrix + full range on HEVC:
+     * must send V4L2_COLORSPACE_RAW (unspecified primaries=2) rather than V4L2_COLORSPACE_DCI_P3
+     * (which would falsely stamp DCI theater white point code 11) or REC709 (code 1). */
     reset_observations();
     ctx = avcodec_alloc_context3(hevc);
     ctx->width = 1280;
     ctx->height = 720;
     ctx->pix_fmt = AV_PIX_FMT_NV12;
     ctx->time_base = (AVRational){1, 30};
-    ctx->color_primaries = AVCOL_PRI_FILM;
+    ctx->color_primaries = AVCOL_PRI_SMPTE432;
+    ctx->color_trc = AVCOL_TRC_IEC61966_2_1;
+    ctx->colorspace = AVCOL_SPC_BT709;
     ctx->color_range = AVCOL_RANGE_JPEG;
     ret = avcodec_open2(ctx, hevc, NULL);
     avcodec_free_context(&ctx);
-    CHECK(ret == 0, "hevc_v4l2m2m unmapped-primary full-range open failed: %s", av_err2str(ret));
-    CHECK(g_ave_last_s_fmt_out_in.fmt.pix_mp.colorspace == V4L2_COLORSPACE_REC709 &&
+    CHECK(ret == 0, "hevc_v4l2m2m Display P3 full-range open failed: %s", av_err2str(ret));
+    CHECK(g_ave_last_s_fmt_out_in.fmt.pix_mp.colorspace == V4L2_COLORSPACE_RAW &&
+          g_ave_last_s_fmt_out_in.fmt.pix_mp.xfer_func == V4L2_XFER_FUNC_SRGB &&
+          g_ave_last_s_fmt_out_in.fmt.pix_mp.ycbcr_enc == V4L2_YCBCR_ENC_709 &&
           g_ave_last_s_fmt_out_in.fmt.pix_mp.quantization == V4L2_QUANTIZATION_FULL_RANGE,
-          "hevc_v4l2m2m unmapped-primary wiped colorspace: cs=%u qt=%u",
+          "hevc_v4l2m2m Display P3 mismatch: cs=%u xfer=%u ycbcr=%u qt=%u",
+          g_ave_last_s_fmt_out_in.fmt.pix_mp.colorspace,
+          g_ave_last_s_fmt_out_in.fmt.pix_mp.xfer_func,
+          g_ave_last_s_fmt_out_in.fmt.pix_mp.ycbcr_enc,
+          g_ave_last_s_fmt_out_in.fmt.pix_mp.quantization);
+
+    /* 3. Bare Display P3 (-color_primaries smpte432 alone) must NOT stamp DCI-P3 white point */
+    reset_observations();
+    ctx = avcodec_alloc_context3(hevc);
+    ctx->width = 1280;
+    ctx->height = 720;
+    ctx->pix_fmt = AV_PIX_FMT_NV12;
+    ctx->time_base = (AVRational){1, 30};
+    ctx->color_primaries = AVCOL_PRI_SMPTE432;
+    ret = avcodec_open2(ctx, hevc, NULL);
+    avcodec_free_context(&ctx);
+    CHECK(ret == 0 &&
+          g_ave_last_s_fmt_out_in.fmt.pix_mp.colorspace == V4L2_COLORSPACE_DEFAULT,
+          "bare Display P3 HEVC sent cs=%u (expected DEFAULT)",
+          g_ave_last_s_fmt_out_in.fmt.pix_mp.colorspace);
+
+    /* 4. Unspecified primaries + full range on HEVC preserves negotiated colorspace */
+    reset_observations();
+    ctx = avcodec_alloc_context3(hevc);
+    ctx->width = 1280;
+    ctx->height = 720;
+    ctx->pix_fmt = AV_PIX_FMT_NV12;
+    ctx->time_base = (AVRational){1, 30};
+    ctx->color_range = AVCOL_RANGE_JPEG;
+    ret = avcodec_open2(ctx, hevc, NULL);
+    avcodec_free_context(&ctx);
+    CHECK(ret == 0 &&
+          g_ave_last_s_fmt_out_in.fmt.pix_mp.colorspace == V4L2_COLORSPACE_REC709 &&
+          g_ave_last_s_fmt_out_in.fmt.pix_mp.quantization == V4L2_QUANTIZATION_FULL_RANGE,
+          "hevc partial full-range mismatch: cs=%u qt=%u",
           g_ave_last_s_fmt_out_in.fmt.pix_mp.colorspace,
           g_ave_last_s_fmt_out_in.fmt.pix_mp.quantization);
 
-    /* 3. Display P3 + limited range and partial tags on H.264 */
+    /* 5. Display P3 + explicit transfer + matrix + limited range on H.264 -> V4L2_COLORSPACE_RAW */
     reset_observations();
     const AVCodec *h264 = avcodec_find_encoder_by_name("h264_v4l2m2m");
     ctx = avcodec_alloc_context3(h264);
@@ -1098,34 +1169,37 @@ static int test_hevc_and_h264_partial_and_display_p3(void)
     ctx->time_base = (AVRational){1, 30};
     ctx->color_primaries = AVCOL_PRI_SMPTE432;
     ctx->color_trc = AVCOL_TRC_IEC61966_2_1;
+    ctx->colorspace = AVCOL_SPC_BT709;
     ctx->color_range = AVCOL_RANGE_MPEG;
     ret = avcodec_open2(ctx, h264, NULL);
     avcodec_free_context(&ctx);
     CHECK(ret == 0, "h264_v4l2m2m Display P3 limited open failed: %s", av_err2str(ret));
-    CHECK(g_ave_last_s_fmt_out_in.fmt.pix_mp.colorspace == V4L2_COLORSPACE_DCI_P3 &&
+    CHECK(g_ave_last_s_fmt_out_in.fmt.pix_mp.colorspace == V4L2_COLORSPACE_RAW &&
           g_ave_last_s_fmt_out_in.fmt.pix_mp.xfer_func == V4L2_XFER_FUNC_SRGB &&
+          g_ave_last_s_fmt_out_in.fmt.pix_mp.ycbcr_enc == V4L2_YCBCR_ENC_709 &&
           g_ave_last_s_fmt_out_in.fmt.pix_mp.quantization == V4L2_QUANTIZATION_LIM_RANGE,
-          "h264_v4l2m2m Display P3 mismatch: cs=%u xfer=%u qt=%u",
+          "h264_v4l2m2m Display P3 mismatch: cs=%u xfer=%u ycbcr=%u qt=%u",
           g_ave_last_s_fmt_out_in.fmt.pix_mp.colorspace,
           g_ave_last_s_fmt_out_in.fmt.pix_mp.xfer_func,
+          g_ave_last_s_fmt_out_in.fmt.pix_mp.ycbcr_enc,
           g_ave_last_s_fmt_out_in.fmt.pix_mp.quantization);
 
+    /* 6. Unspecified primaries + partial tags on H.264 preserves negotiated colorspace */
     reset_observations();
     ctx = avcodec_alloc_context3(h264);
     ctx->width = 1280;
     ctx->height = 720;
     ctx->pix_fmt = AV_PIX_FMT_NV12;
     ctx->time_base = (AVRational){1, 30};
-    ctx->color_primaries = AVCOL_PRI_FILM;
     ctx->colorspace = AVCOL_SPC_BT709;
     ctx->color_range = AVCOL_RANGE_MPEG;
     ret = avcodec_open2(ctx, h264, NULL);
     avcodec_free_context(&ctx);
-    CHECK(ret == 0, "h264_v4l2m2m unmapped-primary limited open failed: %s", av_err2str(ret));
-    CHECK(g_ave_last_s_fmt_out_in.fmt.pix_mp.colorspace == V4L2_COLORSPACE_REC709 &&
+    CHECK(ret == 0 &&
+          g_ave_last_s_fmt_out_in.fmt.pix_mp.colorspace == V4L2_COLORSPACE_REC709 &&
           g_ave_last_s_fmt_out_in.fmt.pix_mp.ycbcr_enc == V4L2_YCBCR_ENC_709 &&
           g_ave_last_s_fmt_out_in.fmt.pix_mp.quantization == V4L2_QUANTIZATION_LIM_RANGE,
-          "h264_v4l2m2m unmapped-primary wiped colorspace: cs=%u ycbcr=%u qt=%u",
+          "h264_v4l2m2m partial limited mismatch: cs=%u ycbcr=%u qt=%u",
           g_ave_last_s_fmt_out_in.fmt.pix_mp.colorspace,
           g_ave_last_s_fmt_out_in.fmt.pix_mp.ycbcr_enc,
           g_ave_last_s_fmt_out_in.fmt.pix_mp.quantization);
@@ -1472,10 +1546,25 @@ static int test_mjpeg_size_change_invalid_sof_and_stop_failure(void)
     CHECK(avcodec_receive_frame(ctx, frame) == 0, "receive 64x64 after oversized SOF failed");
     av_frame_unref(frame);
 
-    /* 4. Valid size change (64x64 -> 32x32) with STOP returning EINVAL: must not hang */
+    /* 4. Valid size change (64x64 -> 32x32) with STOP returning EINVAL while the
+     * last 64x64 frame is still decoding asynchronously: must deliver BOTH frames
+     * (no dropped 64x64 frame) and restart cleanly without hanging. */
+    g_mjpeg_async_delay = 1;
+    pkt->data = j64;
+    pkt->size = (int)l64;
+    CHECK(avcodec_send_packet(ctx, pkt) == 0, "send async 64x64 before size change failed");
+    /* 64x64 frame is still async_pending (not ready on timeout=0); now send 32x32 */
     pkt->data = j32;
     pkt->size = (int)l32;
     CHECK(avcodec_send_packet(ctx, pkt) == 0, "send 32x32 jpeg failed");
+    CHECK(avcodec_receive_frame(ctx, frame) == 0, "dropped async 64x64 frame before size change");
+    CHECK(frame->width == 64 && frame->height == 64,
+          "expected drained 64x64 frame before size change, got %dx%d",
+          frame->width, frame->height);
+    av_frame_unref(frame);
+
+    /* Now receive the 32x32 frame after restart */
+    g_mjpeg_async_delay = 0;
     CHECK(avcodec_receive_frame(ctx, frame) == 0, "receive 32x32 jpeg after STOP EINVAL failed");
     CHECK(g_mjpeg_stop_attempts > 0 && g_mjpeg_dec_restarts > initial_opens,
           "expected MJPEG restart after STOP failure (stop=%d opens=%d->%d)",
@@ -1508,12 +1597,13 @@ static int test_mjpeg_normal_eof_stop_failure(void)
     pkt->data = j64;
     pkt->size = (int)l64;
 
-    /* 1. Fixed-size MJPEG stream: send two frames, flush with NULL while STOP returns EINVAL */
+    /* 1. Send sync frame 1, then send async-delayed frame 2 + immediate EOF while STOP fails */
     CHECK(avcodec_send_packet(ctx, pkt) == 0, "send frame 1 failed");
     CHECK(avcodec_receive_frame(ctx, frame) == 0, "receive frame 1 failed");
     av_frame_unref(frame);
 
-    CHECK(avcodec_send_packet(ctx, pkt) == 0, "send frame 2 failed");
+    g_mjpeg_async_delay = 1;
+    CHECK(avcodec_send_packet(ctx, pkt) == 0, "send async frame 2 failed");
     CHECK(avcodec_send_packet(ctx, NULL) == 0, "send EOF failed");
 
     int got_frame2 = 0;
@@ -1528,7 +1618,7 @@ static int test_mjpeg_normal_eof_stop_failure(void)
         eof_ret = r;
         break;
     }
-    CHECK(got_frame2 == 1, "expected 1 drained frame before EOF, got %d", got_frame2);
+    CHECK(got_frame2 == 1, "lost last async MJPEG frame at EOF when STOP returned EINVAL (got=%d)", got_frame2);
     CHECK(eof_ret == AVERROR_EOF,
           "expected AVERROR_EOF at fixed-size MJPEG stream end when STOP returns EINVAL, got %d (%s)",
           eof_ret, av_err2str(eof_ret));
@@ -1540,6 +1630,37 @@ static int test_mjpeg_normal_eof_stop_failure(void)
     av_packet_free(&pkt);
     avcodec_free_context(&ctx);
     printf("PASS: test_mjpeg_normal_eof_stop_failure\n");
+    return 0;
+}
+
+static int test_mjpeg_eos_subscription_driver_gated(void)
+{
+    /* 1. apple-jpeg must skip V4L2_EVENT_EOS subscription */
+    reset_observations();
+    g_mjpeg_other_driver = 0;
+    const AVCodec *codec = avcodec_find_decoder_by_name("mjpeg_v4l2m2m");
+    CHECK(codec != NULL, "mjpeg_v4l2m2m decoder not found");
+    AVCodecContext *ctx = avcodec_alloc_context3(codec);
+    ctx->coded_width = 64;
+    ctx->coded_height = 64;
+    CHECK(avcodec_open2(ctx, codec, NULL) == 0, "apple-jpeg mjpeg open failed");
+    avcodec_free_context(&ctx);
+    CHECK(g_mjpeg_eos_sub_hits == 0,
+          "apple-jpeg subscribed to V4L2_EVENT_EOS (%d times)", g_mjpeg_eos_sub_hits);
+
+    /* 2. Non-Apple MJPEG V4L2 driver must still subscribe to V4L2_EVENT_EOS */
+    reset_observations();
+    g_mjpeg_other_driver = 1;
+    ctx = avcodec_alloc_context3(codec);
+    ctx->coded_width = 64;
+    ctx->coded_height = 64;
+    CHECK(avcodec_open2(ctx, codec, NULL) == 0, "other-mjpeg open failed");
+    avcodec_free_context(&ctx);
+    CHECK(g_mjpeg_eos_sub_hits == 1,
+          "non-Apple MJPEG driver did not subscribe to V4L2_EVENT_EOS (hits=%d)",
+          g_mjpeg_eos_sub_hits);
+
+    printf("PASS: test_mjpeg_eos_subscription_driver_gated\n");
     return 0;
 }
 
@@ -1560,19 +1681,30 @@ static int test_capture_buffer_too_small_no_stale_buf0(void)
     pkt->data = dummy;
     pkt->size = sizeof(dummy);
 
-    int ret1 = avcodec_send_packet(ctx, pkt);
-    int ret2 = (ret1 == 0) ? avcodec_receive_frame(ctx, frame) : ret1;
-    CHECK(ret2 == AVERROR(EINVAL), "expected EINVAL on undersized capture buffer, got %d", ret2);
-    CHECK(frame->buf[0] == NULL, "undersized capture left non-null frame->buf[0]");
-
-    /* Next receive_frame must NOT return AVERROR_BUG from stale avci->buffer_frame */
-    int ret3 = avcodec_receive_frame(ctx, frame);
-    CHECK(ret3 != AVERROR_BUG, "next receive_frame hit AVERROR_BUG from stale buffer_frame");
+    /* Send 6 undersized frames (> 2 REQBUFS capture slots): every rejected buffer
+     * must be requeued immediately so CAPTURE never exhausts or stalls. */
+    int qbuf_before = g_dec_cap_qbuf_hits;
+    for (int i = 0; i < 6; i++) {
+        int r1 = avcodec_send_packet(ctx, pkt);
+        int r2 = (r1 == 0) ? avcodec_receive_frame(ctx, frame) : r1;
+        CHECK(r2 == AVERROR(EINVAL),
+              "iter %d: expected EINVAL on undersized capture buffer, got %d", i, r2);
+        CHECK(frame->buf[0] == NULL,
+              "iter %d: undersized capture left non-null frame->buf[0]", i);
+        int r3 = avcodec_receive_frame(ctx, frame);
+        CHECK(r3 != AVERROR_BUG,
+              "iter %d: next receive_frame hit AVERROR_BUG from stale buffer_frame", i);
+    }
+    /* Initial 2 capture buffers + 6 requeues = >= 8 total capture QBUFs */
+    CHECK(g_dec_cap_qbuf_hits >= qbuf_before + 8,
+          "rejected capture buffers were not requeued (qbuf hits %d -> %d)",
+          qbuf_before, g_dec_cap_qbuf_hits);
 
     av_frame_free(&frame);
     av_packet_free(&pkt);
     avcodec_free_context(&ctx);
-    printf("PASS: test_capture_buffer_too_small_no_stale_buf0\n");
+    printf("PASS: test_capture_buffer_too_small_no_stale_buf0 (requeued=%d)\n",
+           g_dec_cap_qbuf_hits - qbuf_before);
     return 0;
 }
 
@@ -1648,6 +1780,7 @@ int main(void)
     failed += test_mjpeg_quality_qscale_vs_global();
     failed += test_mjpeg_size_change_invalid_sof_and_stop_failure();
     failed += test_mjpeg_normal_eof_stop_failure();
+    failed += test_mjpeg_eos_subscription_driver_gated();
     failed += test_capture_buffer_too_small_no_stale_buf0();
     failed += test_rgb_vs_ycbcr_srgb_601_colorspace();
 
@@ -1655,6 +1788,6 @@ int main(void)
         fprintf(stderr, "FAILED: %d test(s)\n", failed);
         return 1;
     }
-    printf("ALL 18 V4L2 M2M BEHAVIORAL TESTS PASSED\n");
+    printf("ALL 19 V4L2 M2M BEHAVIORAL TESTS PASSED\n");
     return 0;
 }
