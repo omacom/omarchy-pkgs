@@ -92,7 +92,8 @@ graph files.
 | Path | What |
 |---|---|
 | `/usr/lib/speakerguardd-v2/` | Supervisor, `speakerguardd-provision`, `speakerguardd-gate`, `speakerguardd-legacy-gate`, `omarchy-mic-gate`, `speakerguardd-selfcheck`, `speakerguardd-session` |
-| `speakerguardd-v2{,-provision,-selfcheck,-switchtest,-seat,-sleep,-mic}.service`, `speakerguardd-v2-seat.path` | Upstream system units, renamed and gated with `50-omarchy-speaker-v2-off.conf` (`mic` also gated with `50-omarchy-mic-policy.conf`) |
+| `speakerguardd-v2{,-provision,-selfcheck,-switchtest,-seat,-mic}.service`, `speakerguardd-v2-seat.path` | Upstream system units, renamed and gated with `50-omarchy-speaker-v2-off.conf` (`mic` also gated with `50-omarchy-mic-policy.conf`) |
+| `speakerguardd-v2-sleep.service` | Suspend/wake speaker PCM teardown unit (no-op when v2 is stopped; omits `50-omarchy-speaker-v2-off.conf` so suspend before reboot still unlinks live amps) |
 | `speakerguardd-v2-{session,graph,ready}.service` (user units) | Session helper, seat-user graph linker, and 3 s first-boot pre-desktop wait, each gated with `50-omarchy-speaker-v2-off.conf` |
 | `/usr/lib/systemd/{system,user}-generators/speakerguardd-v2-rt-generator` | Emits the three `50-speakerguardd-rt.conf` templates from `/usr/share/speakerguardd/systemd/` only on switched v2 Macs without the off file |
 | `60-speakerguardd-v2-gate.conf` in `speakersafetyd.service.d`, `speakerguardd.service.d`, `speakerguardd-k114.service.d` | Fail-open legacy daemon gate (`speakerguardd-legacy-gate`) |
@@ -119,9 +120,12 @@ Then reboot. Notes:
 - Because `50-omarchy-speaker-v2-off.conf` skips `speakerguardd-v2-graph.service`
   after reboot, harmless dangling symlinks pointing at `/run/speakerguardd-graph`
   may remain under `~/.config/{pipewire,wireplumber}` until removed or v2 is
-  re-enabled. Before reboot, `/run/systemd/user/pipewire.service.d/10-speakerguardd-graph.conf`
-  remains in `/run`, so restarting PipeWire before reboot does not complete the
-  opt-out; reboot to clear `/run` and switch cleanly.
+  re-enabled. If PipeWire is restarted before reboot (via
+  `/run/systemd/user/pipewire.service.d/10-speakerguardd-graph.conf`),
+  `speakerguardd-provision graph-user` also honors
+  `/etc/omarchy-mac/no-speakerguardd-v2` and removes its managed v2 links
+  without re-linking v2 routing or raw-PCM rules; reboot to clear `/run` and
+  switch the active stack cleanly.
 - `speakerguardd-v2-sleep.service` intentionally omits `50-omarchy-speaker-v2-off.conf`
   (it is already a no-op when `speakerguardd-v2.service` is stopped) so a Mac
   that suspends before rebooting still tears down live speaker PCMs safely.

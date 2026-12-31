@@ -337,6 +337,7 @@ class Recipe(unittest.TestCase):
         self.assertIn("50-omarchy-speaker-v2-off.conf", text)
         self.assertIn("01-omarchy-aid43-j815.patch", text)
         self.assertIn("02-omarchy-keep-asahi-mic.patch", text)
+        self.assertIn("03-omarchy-graph-user-opt-out.patch", text)
         self.assertIn("speakerguardd-v2-rt-system-generator", text)
         self.assertIn("speakerguardd-v2-rt-user-generator", text)
         # RT drop-ins must be templates emitted by generators, never unconditional in /usr/lib/systemd/*/*.d
@@ -461,6 +462,54 @@ class AsInstalled(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("speakerguardd-legacy-gate: starting the older daemons: no Apple device tree", r.stderr)
 
+
+    def test_graph_user_honors_off_switch_and_removes_v2_links(self):
+        import types
+        from unittest import mock
+
+        prov_path = self.installed / "speakerguardd-provision"
+        shutil.copy(self.session / "speakerguardd-provision", prov_path)
+        sys.path.insert(0, str(self.installed))
+        try:
+            prov = load(prov_path, "upstream_provision")
+        finally:
+            sys.path.remove(str(self.installed))
+
+        root = Path(self.tmp.name) / "gu-root"
+        p = prov.Paths(str(root))
+        for d in (os.path.join(p.graph, "pipewire"), os.path.join(p.graph, "wireplumber"), p.raw, os.path.join(p.mic_graph, "pipewire")):
+            os.makedirs(d, exist_ok=True)
+        spk_target = os.path.join(p.graph, "pipewire", "sgv2-j815.conf")
+        raw_target = os.path.join(p.raw, "60-sgv2-raw.conf")
+        mic_target = os.path.join(p.mic_graph, "pipewire", "sgv2-mic-j815.conf")
+        for f in (spk_target, raw_target, mic_target):
+            Path(f).write_text("# v2\n", encoding="utf-8")
+        os.makedirs(os.path.dirname(p.conf), exist_ok=True)
+        prov.write_atomic(p.conf, f"SGV2_UID={os.getuid()}\n")
+        prov.write_atomic(p.graph_state, "result=pass\n")
+
+        user_pw = Path(self.tmp.name) / "user-pw"
+        user_wp = Path(self.tmp.name) / "user-wp"
+        user_pw.mkdir()
+        user_wp.mkdir()
+        os.symlink(spk_target, user_pw / "sgv2-j815.conf")
+        os.symlink(mic_target, user_pw / "sgv2-mic-j815.conf")
+        os.symlink(raw_target, user_wp / "60-sgv2-raw.conf")
+        unmanaged = user_pw / "99-user-custom.conf"
+        unmanaged.write_text("# keep me\n", encoding="utf-8")
+
+        off_file = root / "etc" / "omarchy-mac" / "no-speakerguardd-v2"
+        off_file.parent.mkdir(parents=True, exist_ok=True)
+        off_file.write_text("", encoding="utf-8")
+
+        args = types.SimpleNamespace(switch_test_wait=0, etc=str(root / "etc"))
+        with mock.patch.object(prov, "user_conf_dirs", return_value={"pipewire": str(user_pw), "wireplumber": str(user_wp)}):
+            rc = prov.cmd_graph_user(args, p)
+        self.assertEqual(rc, 0)
+        self.assertFalse((user_pw / "sgv2-j815.conf").exists())
+        self.assertFalse((user_pw / "sgv2-mic-j815.conf").exists())
+        self.assertFalse((user_wp / "60-sgv2-raw.conf").exists())
+        self.assertTrue(unmanaged.exists(), "unmanaged user PipeWire config must stay untouched")
 
     def test_aid43_row_shipped_and_aid38_absent(self):
         import json
