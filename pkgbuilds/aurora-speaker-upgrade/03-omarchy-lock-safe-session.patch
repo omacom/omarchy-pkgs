@@ -1,0 +1,308 @@
+--- a/packaging/upgrade/aurora_speaker_upgrade/upgrade.py
++++ b/packaging/upgrade/aurora_speaker_upgrade/upgrade.py
+@@ -42,6 +42,7 @@
+ import pwd
+ import re
+ import shlex
++import stat
+ import shutil
+ import signal
+ import subprocess
+@@ -1601,6 +1602,235 @@
+     return r.returncode == 0
+ 
+ 
++class SessionDeferred(Retry):
++    """Live audio restart deferred (active graphical session is locked/unknown
++    or omarchy-audio-repair.lock is held); nothing was written or stopped."""
++
++
++def _omarchy_seat_user_info(uid):
++    """Return (user, gid, home, runtime_dir) for uid when /run/user/<uid>
++    exists and is owned by uid, else None."""
++    if uid is None:
++        return None
++    try:
++        pw = pwd.getpwuid(int(uid))
++    except (KeyError, ValueError, TypeError):
++        return None
++    rdir = f"/run/user/{pw.pw_uid}"
++    try:
++        st = os.lstat(rdir)
++    except OSError:
++        return None
++    if not stat.S_ISDIR(st.st_mode) or st.st_uid != pw.pw_uid:
++        return None
++    return pw.pw_name, pw.pw_gid, pw.pw_dir, rdir
++
++
++def _omarchy_run_as_user(uid, gid, env, cmd, timeout=5):
++    """Run a user-session probe as (uid, gid) with the provided environment."""
++    kw = {"env": env, "stdin": subprocess.DEVNULL, "capture_output": True,
++          "text": True, "timeout": timeout}
++    if os.geteuid() == 0:
++        kw["user"] = uid
++        kw["group"] = gid
++    try:
++        return subprocess.run(cmd, **kw)
++    except (OSError, subprocess.SubprocessError):
++        return None
++
++
++def omarchy_active_graphical_session(run_fn=run):
++    """Query logind for an active graphical user session on seat0. Returns
++    (uid, locked_hint_yes), or None when no active graphical session exists
++    (early boot before desktop, TTY, or no loginctl)."""
++    try:
++        listed = run_fn(["loginctl", "list-sessions", "--no-legend"], timeout=5)
++    except (OSError, subprocess.SubprocessError):
++        return None
++    if not listed or listed.returncode != 0:
++        return None
++    for line in (listed.stdout or "").splitlines():
++        parts = line.split()
++        if not parts:
++            continue
++        sid = parts[0]
++        try:
++            r = run_fn(["loginctl", "show-session", sid,
++                        "-p", "Seat", "-p", "Class", "-p", "Type",
++                        "-p", "Active", "-p", "LockedHint", "-p", "User"], timeout=5)
++        except (OSError, subprocess.SubprocessError):
++            continue
++        if not r or r.returncode != 0:
++            continue
++        kv = {}
++        for row in (r.stdout or "").splitlines():
++            if "=" in row:
++                k, v = row.split("=", 1)
++                kv[k.strip()] = v.strip()
++        if kv.get("Class") != "user" or kv.get("Active") != "yes":
++            continue
++        if kv.get("Type") not in ("wayland", "x11"):
++            continue
++        if kv.get("Seat") and kv.get("Seat") != "seat0":
++            continue
++        try:
++            uid = int(kv["User"])
++        except (KeyError, ValueError):
++            continue
++        return uid, (kv.get("LockedHint") == "yes")
++    return None
++
++
++def _omarchy_user_systemd_env(uid, gid, user, home, rdir, probe=_omarchy_run_as_user):
++    """Read HYPRLAND_INSTANCE_SIGNATURE, OMARCHY_PATH, WAYLAND_DISPLAY, and
++    PATH from the user's systemd manager (`systemctl --user show-environment`)."""
++    base = {
++        "PATH": "/usr/share/omarchy/bin:/usr/local/bin:/usr/bin:/bin",
++        "HOME": home,
++        "USER": user,
++        "LOGNAME": user,
++        "XDG_RUNTIME_DIR": rdir,
++        "DBUS_SESSION_BUS_ADDRESS": f"unix:path={rdir}/bus",
++    }
++    r = probe(uid, gid, base, ["systemctl", "--user", "show-environment"], timeout=5)
++    if r is None or r.returncode != 0:
++        return None
++    env = dict(base)
++    for line in (r.stdout or "").splitlines():
++        if "=" not in line:
++            continue
++        k, v = line.split("=", 1)
++        if k in ("HYPRLAND_INSTANCE_SIGNATURE", "OMARCHY_PATH", "WAYLAND_DISPLAY", "PATH"):
++            env[k] = v
++    return env
++
++
++def _omarchy_find_helper(name, env):
++    omarchy_path = env.get("OMARCHY_PATH") or "/usr/share/omarchy"
++    for d in (os.path.join(omarchy_path, "bin"), "/usr/share/omarchy/bin"):
++        cand = os.path.join(d, name)
++        if os.access(cand, os.X_OK):
++            return cand
++    return shutil.which(name, path=env.get("PATH"))
++
++
++def omarchy_lock_state(uid, locked_hint_yes=False, probe=_omarchy_run_as_user,
++                       user_info=_omarchy_seat_user_info, find_helper=_omarchy_find_helper):
++    """Check whether an active graphical Omarchy session is locked, mirroring
++    omarchy-audio-watchdog:
++    - Returns "unlocked" when confirmed unlocked (or no Omarchy lock helper is
++      installed and LockedHint != yes).
++    - Returns "locked" on explicit lock (LockedHint=yes, omarchy-hyprland-session-locked
++      exit 0, or omarchy-shell lock status reporting locked/secure/requested).
++    - Returns "unknown" on exit 2 or any probe/environment error while Omarchy's
++      lock helper is present (treated as locked and deferred until next boot)."""
++    if locked_hint_yes:
++        return "locked"
++    info = user_info(uid)
++    if info is None:
++        return "unknown"
++    user, gid, home, rdir = info
++    env = _omarchy_user_systemd_env(uid, gid, user, home, rdir, probe=probe)
++    if env is None:
++        # Only treat as unknown when Omarchy's lock helper is installed on host.
++        if find_helper("omarchy-hyprland-session-locked", {"OMARCHY_PATH": "/usr/share/omarchy"}):
++            return "unknown"
++        return "unlocked"
++    checker = find_helper("omarchy-hyprland-session-locked", env)
++    if not checker:
++        return "unlocked"
++    r = probe(uid, gid, env, [checker], timeout=5)
++    if r is None or r.returncode not in (0, 1):
++        return "unknown"
++    if r.returncode == 0:
++        return "locked"
++    shell_cli = find_helper("omarchy-shell", env)
++    if shell_cli:
++        sr = probe(uid, gid, env, [shell_cli, "lock", "status"], timeout=3)
++        if sr is not None and sr.returncode == 0 and sr.stdout.strip():
++            try:
++                lock = json.loads(sr.stdout)
++            except ValueError:
++                return "unknown"
++            if not isinstance(lock, dict) or lock.get("secure") or lock.get("requested") or lock.get("locked") or lock.get("sessionLocked"):
++                return "locked"
++    return "unlocked"
++
++
++@contextlib.contextmanager
++def omarchy_audio_repair_guard(a):
++    """Coordinate live PipeWire restarts with Omarchy's locker and
++    omarchy-audio-watchdog BEFORE writing PROVISION_CONF, stopping older
++    daemons, or provisioning:
++    - No active graphical session (early boot before desktop, TTY): switch now.
++    - Active graphical session whose PipeWire has not started yet
++      (session_pipewire_waiting): switch now without stopping PipeWire.
++    - Active graphical session locked ("locked") or indeterminate ("unknown"):
++      raise SessionDeferred with no state left behind. On "locked" arm the
++      progressive retry timer (and next boot before the session also resolves
++      it); on "unknown" defer cleanly until the next boot (no endless timer).
++    - Active unlocked graphical session: acquire and hold
++      /run/user/<uid>/omarchy-audio-repair.lock across the switch."""
++    sess = omarchy_active_graphical_session()
++    if sess is None:
++        yield
++        return
++    uid, locked_hint_yes = sess
++    if getattr(a, "at_boot", False) and session_pipewire_waiting(uid):
++        yield
++        return
++    lstate = omarchy_lock_state(uid, locked_hint_yes=locked_hint_yes)
++    if lstate != "unlocked":
++        if lstate == "locked":
++            e = SessionDeferred("active graphical session is locked; deferring live audio restart until unlocked or next boot")
++            if getattr(a, "at_boot", False):
++                delay = next_retry_delay(a, endless=True, kind="session")
++                e.retry_delay = delay
++                mark_retry_pending(a, delay or RETRY_DELAYS_S[0], "session")
++        else:
++            e = SessionDeferred("active graphical session lock state could not be confirmed; deferring until next boot")
++            clear_retry_pending(a)
++        raise e
++    info = _omarchy_seat_user_info(uid)
++    if info is None:
++        yield
++        return
++    _, gid, _, rdir = info
++    lock_path = os.path.join(rdir, "omarchy-audio-repair.lock")
++    fd = None
++    try:
++        flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW
++        fd = os.open(lock_path, flags, 0o600)
++        st = os.fstat(fd)
++        if st.st_uid != uid:
++            os.fchown(fd, uid, gid)
++        try:
++            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
++        except BlockingIOError:
++            os.close(fd)
++            fd = None
++            e = SessionDeferred("another Omarchy audio repair holds omarchy-audio-repair.lock; deferring switch")
++            if getattr(a, "at_boot", False):
++                delay = next_retry_delay(a, endless=True, kind="session")
++                e.retry_delay = delay
++                mark_retry_pending(a, delay or RETRY_DELAYS_S[0], "session")
++            raise e
++    except SessionDeferred:
++        raise
++    except OSError:
++        if fd is not None:
++            with contextlib.suppress(OSError):
++                os.close(fd)
++            fd = None
++    try:
++        yield
++    finally:
++        if fd is not None:
++            with contextlib.suppress(OSError):
++                fcntl.flock(fd, fcntl.LOCK_UN)
++                os.close(fd)
++
++
+ def session_stop():
+     """The seat user's PipeWire, WirePlumber and pipewire-pulse stop before
+     the speaker interface switches. A unit that will not stop even after
+@@ -2010,28 +2240,29 @@
+             retrying_loop = False
+             with prepare_locked(a):
+                 try:
+-                    write_file(PROVISION_CONF, provision_conf_with(read_text(PROVISION_CONF), store.bundle))
+-                    if mode == "dual":
+-                        older_stop()
+-                    provision(store, a)
+-                    target_uid = read_v2_uid() if getattr(a, "at_boot", False) else None
+-                    need_session_uid = (target_uid if target_uid is not None
+-                                        and session_pipewire_waiting(target_uid) else None)
+-                    if mode == "dual":
+-                        # Only skip session_stop when a freshly logged-in user's
+-                        # speakerguardd-graph.service is waiting on us (their
+-                        # PipeWire has not started yet), so it starts ONCE with
+-                        # the finished graph.
+-                        if need_session_uid is None:
+-                            session_stop()
+-                        interface_set(card, IF_V2)
+-                    with _watching_seat(seat):
+-                        live_owed = selfcheck(a, mode) if need_session_uid is None else selfcheck(a, mode, need_session_uid=need_session_uid)
+-                    # v2's gate reads this when v2 starts. The switch itself is on
+-                    # record only after the live check: a run cut short before that
+-                    # is done again. Written under prepare_locked before releasing
+-                    # it for `systemctl restart v2_unit()`.
+-                    write_file(store.interface, "v2\n", 0o600)
++                    with omarchy_audio_repair_guard(a):
++                        write_file(PROVISION_CONF, provision_conf_with(read_text(PROVISION_CONF), store.bundle))
++                        if mode == "dual":
++                            older_stop()
++                        provision(store, a)
++                        target_uid = read_v2_uid() if getattr(a, "at_boot", False) else None
++                        need_session_uid = (target_uid if target_uid is not None
++                                            and session_pipewire_waiting(target_uid) else None)
++                        if mode == "dual":
++                            # Only skip session_stop when a freshly logged-in user's
++                            # speakerguardd-graph.service is waiting on us (their
++                            # PipeWire has not started yet), so it starts ONCE with
++                            # the finished graph.
++                            if need_session_uid is None:
++                                session_stop()
++                            interface_set(card, IF_V2)
++                        with _watching_seat(seat):
++                            live_owed = selfcheck(a, mode) if need_session_uid is None else selfcheck(a, mode, need_session_uid=need_session_uid)
++                        # v2's gate reads this when v2 starts. The switch itself is on
++                        # record only after the live check: a run cut short before that
++                        # is done again. Written under prepare_locked before releasing
++                        # it for `systemctl restart v2_unit()`.
++                        write_file(store.interface, "v2\n", 0o600)
+                 except NoSeatUser:
+                     back_to_floor(store, state, mode, card)
+                     if getattr(a, "at_boot", False):
+@@ -2047,6 +2278,9 @@
+                             clear_retry_pending(a)
+                     if not retrying_loop:
+                         raise
++                except SessionDeferred:
++                    clear_preparing(a)
++                    raise
+                 except (Refused, Retry) as e:
+                     retrying_seat = (
+                         attempt == 0 and getattr(a, "at_boot", False)

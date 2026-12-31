@@ -1,0 +1,401 @@
+#!/usr/bin/python3 -I
+"""Unit and systemd integration tests for omarchy-boot-gate and aurora-speaker-upgrade patches."""
+import fcntl
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import types
+import unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+GATE = os.path.join(HERE, "omarchy-boot-gate")
+UPGRADE_DIR = os.environ.get("AURORA_UPGRADE_DIR")
+GATE_JSON = os.environ.get("AURORA_GATE_JSON")
+SKIP_EXIT = 77
+
+PROFILES_WITH_VISENSE = (
+    "j180", "j274", "j293", "j313", "j314", "j316", "j375", "j413", "j414",
+    "j415", "j416", "j473", "j474", "j475", "j493", "j504", "j514", "j516",
+    "j575", "j604", "j613", "j614", "j615", "j616",
+)
+
+
+class BootGateTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = self.tmp.name
+        self.dt = os.path.join(self.root, "dt")
+        self.profiles = os.path.join(self.root, "profiles")
+        self.setting = os.path.join(self.root, "interface")
+        self.off_switch = os.path.join(self.root, "no-speakerguardd-v2")
+        os.makedirs(self.dt)
+        os.makedirs(os.path.join(self.profiles, "apple"))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def set_board(self, compat):
+        with open(os.path.join(self.dt, "compatible"), "wb") as f:
+            f.write(compat.encode("ascii") + b"\0apple,arm-platform\0")
+
+    def add_profile(self, model, content="[Globals]\nvisense_pcm = 1\n"):
+        with open(os.path.join(self.profiles, "apple", f"{model}.conf"), "w", encoding="utf-8") as f:
+            f.write(content)
+
+    def run_gate(self):
+        return subprocess.run(
+            [
+                sys.executable, "-I", GATE,
+                "--dt", self.dt,
+                "--setting", self.setting,
+                "--off-switch", self.off_switch,
+                "--profiles", self.profiles,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def test_all_24_speakersafetyd_profiles_are_skipped_with_exit_77(self):
+        for model in PROFILES_WITH_VISENSE:
+            for suffix in ("", "s", "c", "d", "m"):
+                self.set_board(f"apple,{model}{suffix}")
+                r = self.run_gate()
+                self.assertEqual(r.returncode, SKIP_EXIT, f"{model}{suffix} should skip with exit {SKIP_EXIT}: {r.stderr}")
+        self.add_profile("j999")
+        self.set_board("apple,j999s")
+        r = self.run_gate()
+        self.assertEqual(r.returncode, SKIP_EXIT, r.stderr)
+
+    def test_j700_neo_is_skipped_with_exit_77(self):
+        self.set_board("apple,j700")
+        r = self.run_gate()
+        self.assertEqual(r.returncode, SKIP_EXIT, r.stderr)
+
+    def test_cleared_silent_boards_are_allowed(self):
+        for model in PROFILES_WITH_VISENSE:
+            self.add_profile(model)
+        for imac in ("j456", "j457"):
+            self.add_profile(imac, "[Globals]\n# no visense_pcm\n")
+        for board in ("j713", "j704", "j714s", "j714c", "j716s", "j716c",
+                      "j813", "j815", "j873g", "j873s", "k114s", "k114c"):
+            self.set_board(f"apple,{board}")
+            r = self.run_gate()
+            self.assertEqual(r.returncode, 0, f"{board} should be allowed: {r.stderr}")
+
+    def test_off_switch_always_skips_with_exit_77_even_when_already_switched(self):
+        self.set_board("apple,j815")
+        with open(self.setting, "w", encoding="utf-8") as f:
+            f.write("v2\n")
+        with open(self.off_switch, "w", encoding="utf-8") as f:
+            f.write("")
+        r = self.run_gate()
+        self.assertEqual(r.returncode, SKIP_EXIT, r.stderr)
+
+    def test_already_switched_v1_board_passes_through_without_off_switch(self):
+        self.add_profile("j414")
+        self.set_board("apple,j414c")
+        with open(self.setting, "w", encoding="utf-8") as f:
+            f.write("v2\n")
+        r = self.run_gate()
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_missing_profiles_dir_fails_closed_with_exit_77(self):
+        os.rmdir(os.path.join(self.profiles, "apple"))
+        self.set_board("apple,j815")
+        r = self.run_gate()
+        self.assertEqual(r.returncode, SKIP_EXIT, r.stderr)
+
+    def test_non_apple_machine_is_skipped_with_exit_77(self):
+        r = self.run_gate()
+        self.assertEqual(r.returncode, SKIP_EXIT, r.stderr)
+
+    def test_real_systemd_execcondition_with_success_exit_status_1_2(self):
+        if not shutil.which("systemd-run"):
+            self.skipTest("systemd-run not available")
+        probe = subprocess.run(["systemctl", "--user", "is-system-running"], capture_output=True, text=True)
+        if probe.returncode not in (0, 1) or not probe.stdout.strip():
+            self.skipTest("no user systemd manager available")
+
+        def run_under_systemd(board, off=False):
+            self.set_board(f"apple,{board}")
+            if os.path.exists(self.off_switch):
+                os.unlink(self.off_switch)
+            if off:
+                open(self.off_switch, "w").close()
+            sentinel = os.path.join(self.root, f"ran-{board}-{int(off)}")
+            if os.path.exists(sentinel):
+                os.unlink(sentinel)
+            exec_cond = f"{GATE} --dt {self.dt} --setting {self.setting} --off-switch {self.off_switch} --profiles {self.profiles}"
+            r = subprocess.run(
+                [
+                    "systemd-run", "--user", "--wait", "--collect",
+                    "-p", "Type=oneshot",
+                    "-p", "SuccessExitStatus=1 2",
+                    "-p", "RestartForceExitStatus=4",
+                    "-p", f"ExecCondition={exec_cond}",
+                    "/bin/sh", "-c", f"touch {sentinel}",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            return r, os.path.exists(sentinel)
+
+        for board, off in (("j616s", False), ("j414c", False), ("j700", False), ("j815", True)):
+            r, ran = run_under_systemd(board, off=off)
+            self.assertFalse(ran, f"ExecStart MUST NOT run on {board} (off={off}): {r.stdout} {r.stderr}")
+            self.assertIn("exec-condition", (r.stdout + r.stderr).lower(), f"expected exec-condition skip on {board}: {r.stdout} {r.stderr}")
+
+        r, ran = run_under_systemd("j815", off=False)
+        self.assertTrue(ran, f"ExecStart SHOULD run on cleared j815: {r.stdout} {r.stderr}")
+
+
+@unittest.skipUnless(UPGRADE_DIR and os.path.isdir(UPGRADE_DIR), "AURORA_UPGRADE_DIR not set")
+class UpgradePatchTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if UPGRADE_DIR not in sys.path:
+            sys.path.insert(0, UPGRADE_DIR)
+        from aurora_speaker_upgrade import upgrade as up
+        cls.up = up
+
+    def test_unit_success_exit_status_never_contains_gate_skip_exit(self):
+        unit_path = os.path.join(UPGRADE_DIR, "systemd", "aurora-speaker-upgrade.service")
+        self.assertTrue(os.path.isfile(unit_path), unit_path)
+        with open(unit_path, encoding="utf-8") as _f:
+            text = _f.read()
+        for key in ("SuccessExitStatus", "RestartForceExitStatus"):
+            for m in re.finditer(rf"^{key}=(.+)$", text, re.M):
+                codes = {int(tok) for tok in m.group(1).split() if tok.isdigit()}
+                self.assertNotIn(SKIP_EXIT, codes, f"{key}={m.group(1)} collides with omarchy-boot-gate exit {SKIP_EXIT}")
+
+    def test_in_process_boot_policy_blocks_speakersafetyd_and_neo_even_without_systemd(self):
+        up = self.up
+        with tempfile.TemporaryDirectory() as td:
+            dt = os.path.join(td, "dt")
+            profs = os.path.join(td, "profiles")
+            os.makedirs(dt)
+            os.makedirs(os.path.join(profs, "apple"))
+            for board in ("j616s", "j604", "j614s", "j414c", "j700"):
+                with open(os.path.join(dt, "compatible"), "wb") as f:
+                    f.write(f"apple,{board}\0apple,arm-platform\0".encode("ascii"))
+                ns = types.SimpleNamespace(
+                    at_boot=True,
+                    boot_gate=GATE,
+                    dt=dt,
+                    profiles=profs,
+                    store=os.path.join(td, "store"),
+                    off_switch=os.path.join(td, "no-off"),
+                    adt=os.path.join(td, "should-not-be-read"),
+                )
+                with self.assertRaises(up.Refused, msg=f"cmd_run(--at-boot) must refuse {board}"):
+                    up.cmd_run(ns)
+
+    def test_off_switch_refuses_check_run_interface_apply_and_cli_check_json(self):
+        with tempfile.TemporaryDirectory() as td:
+            off = os.path.join(td, "no-speakerguardd-v2")
+            with open(off, "w", encoding="utf-8") as f:
+                f.write("")
+            with self.assertRaises(self.up.Refused):
+                self.up.check_off_switch(off)
+            out_json = os.path.join(td, "check.json")
+            lock_file = os.path.join(td, "upgrade.lock")
+            scratch = os.path.join(td, "scratch")
+            with mock.patch.object(self.up, "LOCK", lock_file), \
+                    mock.patch.object(os, "geteuid", return_value=0):
+                rc = self.up.main([
+                    "check", "--json", out_json, "--off-switch", off,
+                    "--store", os.path.join(td, "store"), "--scratch", scratch,
+                ])
+            self.assertEqual(rc, self.up.EXIT_REFUSED)
+            self.assertTrue(os.path.isfile(out_json), "main(['check', '--json', ...]) must write refusal JSON")
+            with open(out_json, encoding="utf-8") as _f:
+                data = json.loads(_f.read())
+            self.assertEqual(data["result"], "refused")
+            self.assertEqual(data["steps"][0]["name"], "off-switch")
+            self.assertEqual(data["steps"][0]["result"], "refused")
+
+            ns = types.SimpleNamespace(
+                at_boot=False,
+                adt=os.path.join(td, "missing-adt"),
+                store=os.path.join(td, "store"),
+                off_switch=off,
+            )
+            with self.assertRaises(self.up.Refused):
+                self.up.cmd_run(ns)
+            with self.assertRaises(self.up.Refused):
+                self.up.cmd_interface_apply(ns)
+
+    def test_logind_session_detection_only_defers_on_explicit_locked_hint_yes(self):
+        up = self.up
+
+        def fake_run(props_by_sid):
+            def _run(cmd, timeout=5):
+                if cmd[:2] == ["loginctl", "list-sessions"]:
+                    out = "\n".join(f"{sid} 1000 scott seat0 100 user tty1 no -" for sid in props_by_sid)
+                    return subprocess.CompletedProcess(cmd, 0, out, "")
+                if cmd[:2] == ["loginctl", "show-session"]:
+                    sid = cmd[2]
+                    out = "\n".join(f"{k}={v}" for k, v in props_by_sid[sid].items())
+                    return subprocess.CompletedProcess(cmd, 0, out, "")
+                return subprocess.CompletedProcess(cmd, 1, "", "")
+            return _run
+
+        self.assertEqual(
+            up.omarchy_active_graphical_session(run_fn=fake_run({
+                "1": {"Seat": "seat0", "Class": "user", "Type": "wayland", "Active": "yes", "LockedHint": "no", "User": "1000"},
+            })),
+            (1000, False),
+        )
+        self.assertEqual(
+            up.omarchy_active_graphical_session(run_fn=fake_run({
+                "1": {"Seat": "seat0", "Class": "user", "Type": "wayland", "Active": "yes", "LockedHint": "yes", "User": "1000"},
+            })),
+            (1000, True),
+        )
+        self.assertIsNone(
+            up.omarchy_active_graphical_session(run_fn=fake_run({
+                "1": {"Seat": "seat0", "Class": "user", "Type": "tty", "Active": "yes", "LockedHint": "yes", "User": "1000"},
+                "2": {"Seat": "", "Class": "manager", "Type": "unspecified", "Active": "yes", "LockedHint": "no", "User": "1000"},
+            }))
+        )
+        def failing_run(cmd, timeout=5):
+            raise FileNotFoundError("loginctl")
+        self.assertIsNone(up.omarchy_active_graphical_session(run_fn=failing_run))
+
+    def test_omarchy_lock_state_uses_user_systemd_env_and_omarchy_locker(self):
+        up = self.up
+        seen_envs = []
+
+        def make_probe(locked_rc, shell_json='{"locked":false,"secure":false,"requested":false}', env_rc=0):
+            def _probe(uid, gid, env, cmd, timeout=5):
+                if cmd[:3] == ["systemctl", "--user", "show-environment"]:
+                    out = (
+                        "HYPRLAND_INSTANCE_SIGNATURE=sig123\n"
+                        "OMARCHY_PATH=/usr/share/omarchy\n"
+                        "WAYLAND_DISPLAY=wayland-1\n"
+                        "PATH=/usr/share/omarchy/bin:/usr/bin\n"
+                    )
+                    return subprocess.CompletedProcess(cmd, env_rc, out if env_rc == 0 else "", "")
+                if cmd[0].endswith("omarchy-hyprland-session-locked"):
+                    seen_envs.append(dict(env))
+                    return subprocess.CompletedProcess(cmd, locked_rc, "", "")
+                if cmd[0].endswith("omarchy-shell"):
+                    return subprocess.CompletedProcess(cmd, 0, shell_json, "")
+                return subprocess.CompletedProcess(cmd, 1, "", "")
+            return _probe
+
+        uinfo = lambda uid: ("scott", 1000, "/home/scott", "/run/user/1000")
+        finder = lambda name, env: f"/usr/share/omarchy/bin/{name}"
+
+        # Unlocked: Hyprland returns 1 and omarchy-shell reports unlocked; HYPRLAND_INSTANCE_SIGNATURE passed
+        self.assertEqual(up.omarchy_lock_state(1000, False, probe=make_probe(1), user_info=uinfo, find_helper=finder), "unlocked")
+        self.assertEqual(seen_envs[-1].get("HYPRLAND_INSTANCE_SIGNATURE"), "sig123")
+        self.assertEqual(seen_envs[-1].get("WAYLAND_DISPLAY"), "wayland-1")
+        self.assertEqual(seen_envs[-1].get("OMARCHY_PATH"), "/usr/share/omarchy")
+
+        # Locked via Hyprland (rc=0) even when logind LockedHint=no!
+        self.assertEqual(up.omarchy_lock_state(1000, False, probe=make_probe(0), user_info=uinfo, find_helper=finder), "locked")
+        # Locked via omarchy-shell lock status (secure=true) even when Hyprland returns 1
+        self.assertEqual(up.omarchy_lock_state(1000, False, probe=make_probe(1, '{"secure":true}'), user_info=uinfo, find_helper=finder), "locked")
+        # Exit 2 or systemctl show-environment error -> "unknown" (defers until next boot)
+        self.assertEqual(up.omarchy_lock_state(1000, False, probe=make_probe(2), user_info=uinfo, find_helper=finder), "unknown")
+        self.assertEqual(up.omarchy_lock_state(1000, False, probe=make_probe(1, env_rc=1), user_info=uinfo, find_helper=finder), "unknown")
+
+    def test_lock_safe_session_guard_defers_when_locked_unknown_or_contended(self):
+        up = self.up
+        with tempfile.TemporaryDirectory() as td:
+            a = types.SimpleNamespace(at_boot=True, store=td, graph_dir=td)
+            # 0. No graphical session (early boot) -> switches now, never defers
+            entered = False
+            with mock.patch.object(up, "omarchy_active_graphical_session", return_value=None):
+                with up.omarchy_audio_repair_guard(a):
+                    entered = True
+            self.assertTrue(entered)
+
+            # 1. Locked Omarchy session (even with LockedHint=no) -> SessionDeferred with retry_delay
+            entered = False
+            with mock.patch.object(up, "omarchy_active_graphical_session", return_value=(1000, False)), \
+                    mock.patch.object(up, "session_pipewire_waiting", return_value=False), \
+                    mock.patch.object(up, "omarchy_lock_state", return_value="locked"), \
+                    mock.patch.object(up, "next_retry_delay", return_value=30), \
+                    mock.patch.object(up, "mark_retry_pending"):
+                with self.assertRaises(up.SessionDeferred) as ctx:
+                    with up.omarchy_audio_repair_guard(a):
+                        entered = True
+            self.assertFalse(entered)
+            self.assertEqual(ctx.exception.retry_delay, 30)
+
+            # 2. Indeterminate/error (exit 2) -> SessionDeferred WITHOUT retry_delay (next boot only)
+            entered = False
+            with mock.patch.object(up, "omarchy_active_graphical_session", return_value=(1000, False)), \
+                    mock.patch.object(up, "session_pipewire_waiting", return_value=False), \
+                    mock.patch.object(up, "omarchy_lock_state", return_value="unknown"), \
+                    mock.patch.object(up, "clear_retry_pending") as clear_mock:
+                with self.assertRaises(up.SessionDeferred) as ctx:
+                    with up.omarchy_audio_repair_guard(a):
+                        entered = True
+            self.assertFalse(entered)
+            self.assertIsNone(getattr(ctx.exception, "retry_delay", None))
+            clear_mock.assert_called_once()
+
+            # 3. Contended omarchy-audio-repair.lock -> SessionDeferred; never enters block
+            lock_path = os.path.join(td, "omarchy-audio-repair.lock")
+            holder = open(lock_path, "w")
+            try:
+                fcntl.flock(holder.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                uid = os.getuid()
+                gid = os.getgid()
+                entered = False
+                with mock.patch.object(up, "omarchy_active_graphical_session", return_value=(uid, False)), \
+                        mock.patch.object(up, "session_pipewire_waiting", return_value=False), \
+                        mock.patch.object(up, "omarchy_lock_state", return_value="unlocked"), \
+                        mock.patch.object(up, "_omarchy_seat_user_info", return_value=("user", gid, td, td)), \
+                        mock.patch.object(up, "next_retry_delay", return_value=60), \
+                        mock.patch.object(up, "mark_retry_pending"):
+                    with self.assertRaises(up.SessionDeferred) as ctx:
+                        with up.omarchy_audio_repair_guard(a):
+                            entered = True
+                self.assertFalse(entered)
+                self.assertEqual(ctx.exception.retry_delay, 60)
+            finally:
+                fcntl.flock(holder.fileno(), fcntl.LOCK_UN)
+                holder.close()
+
+            # 4. Unlocked + uncontended -> acquires lock while inside block, releases after
+            uid = os.getuid()
+            gid = os.getgid()
+            with mock.patch.object(up, "omarchy_active_graphical_session", return_value=(uid, False)), \
+                    mock.patch.object(up, "session_pipewire_waiting", return_value=False), \
+                    mock.patch.object(up, "omarchy_lock_state", return_value="unlocked"), \
+                    mock.patch.object(up, "_omarchy_seat_user_info", return_value=("user", gid, td, td)):
+                with up.omarchy_audio_repair_guard(a):
+                    probe = open(lock_path, "r+")
+                    try:
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    finally:
+                        probe.close()
+                probe = open(lock_path, "r+")
+                try:
+                    fcntl.flock(probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(probe.fileno(), fcntl.LOCK_UN)
+                finally:
+                    probe.close()
+
+    @unittest.skipUnless(GATE_JSON and os.path.isfile(GATE_JSON), "AURORA_GATE_JSON not set")
+    def test_aid43_has_playback_proof_and_aid38_does_not(self):
+        self.assertTrue(self.up.playback_proof(43, paths=(GATE_JSON,)),
+                        "AID43 (J815) must have playback_proof after 01-omarchy-aid43-j815.patch")
+        self.assertFalse(self.up.playback_proof(38, paths=(GATE_JSON,)),
+                         "AID38 (J715) must not be added by 01-omarchy-aid43-j815.patch")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,143 @@
+#!/usr/bin/python3 -I
+"""omarchy-boot-gate: Omarchy ExecCondition for aurora-speaker-upgrade.service.
+
+    omarchy-boot-gate [--dt DIR] [--setting FILE] [--off-switch FILE] [--profiles DIR]
+
+Automatic boot switching to speakerguardd v2 runs only on Apple Silicon Macs
+that do not stay on their existing speaker stack:
+- /etc/omarchy-mac/no-speakerguardd-v2 always wins (skip).
+- A Mac already switched to v2 (/var/lib/aurora-speaker-upgrade/interface == "v2")
+  passes through unless the off switch is present.
+- All 24 speakersafetyd profile families (checked both dynamically under
+  /usr/share/speakersafetyd/apple for numeric [Globals] visense_pcm AND via a
+  built-in floor so older/partial aurora-audio installs still cannot switch)
+  stay on speakersafetyd.
+- MacBook Neo (j700) stays on legacy speakerguardd 0.1.
+
+Exit 0:  allow aurora-speaker-upgrade.service to run.
+Exit 77: skip aurora-speaker-upgrade.service cleanly (must stay outside
+         SuccessExitStatus=1 2 and RestartForceExitStatus=4, because systemd
+         treats any ExecCondition exit listed in SuccessExitStatus as pass).
+"""
+import argparse
+import os
+import re
+import string
+import sys
+
+DT = "/proc/device-tree"
+SETTING = "/var/lib/aurora-speaker-upgrade/interface"
+OFF_SWITCH = "/etc/omarchy-mac/no-speakerguardd-v2"
+PROFILES = "/usr/share/speakersafetyd"
+SKIP_EXIT = 77
+
+# Built-in floor of all 24 speakersafetyd v1 model families (21 shipped by
+# speakersafetyd 3.0.0 + 3 shipped by aurora-audio: j604, j614, j616).
+KNOWN_SPEAKERSAFETYD_FAMILIES = frozenset((
+    "j180", "j274", "j293", "j313", "j314", "j316", "j375", "j413", "j414",
+    "j415", "j416", "j473", "j474", "j475", "j493", "j504", "j514", "j516",
+    "j575", "j604", "j613", "j614", "j615", "j616",
+))
+
+
+def log(*a):
+    print("omarchy-boot-gate:", *a, file=sys.stderr, flush=True)
+
+
+def read_board(dt):
+    try:
+        with open(os.path.join(dt, "compatible"), "rb") as f:
+            first = f.read().split(b"\0", 1)[0].decode("ascii", errors="strict")
+    except (OSError, UnicodeDecodeError):
+        return None
+    if not first.startswith("apple,") or len(first) <= 6:
+        return None
+    return first[6:]
+
+
+def profile_has_visense_pcm(path):
+    """Mirrors omarchy-mac's speaker-safety-profile [Globals]/visense_pcm rule."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            lines = f.readlines()
+    except OSError:
+        return False
+    section = ""
+    found = False
+    for raw in lines:
+        line = raw.rstrip("\r\n")
+        for mark in ("#", ";"):
+            if mark in line:
+                line = line.split(mark, 1)[0]
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip()
+            continue
+        if section != "Globals":
+            continue
+        m = re.match(r"^([^=:]+)[=:](.*)$", line)
+        if m:
+            key, val = m.group(1).strip(), m.group(2).strip()
+            if key == "visense_pcm":
+                found = bool(re.fullmatch(r"[0-9]+", val))
+        elif line == "visense_pcm":
+            found = False
+    return found
+
+
+def speakersafetyd_owns(board, profiles_dir):
+    model = board.rstrip(string.ascii_letters)
+    if not model:
+        return False
+    if model in KNOWN_SPEAKERSAFETYD_FAMILIES:
+        return True
+    prof = os.path.join(profiles_dir, "apple", f"{model}.conf")
+    return os.path.isfile(prof) and profile_has_visense_pcm(prof)
+
+
+def already_switched(setting_path):
+    try:
+        with open(setting_path, encoding="utf-8") as f:
+            return f.read().strip() == "v2"
+    except OSError:
+        return False
+
+
+def decide(args):
+    if args.off_switch and os.path.lexists(args.off_switch):
+        return False, f"user off switch present ({args.off_switch})"
+    board = read_board(args.dt)
+    if board is None:
+        return False, "not an Apple Silicon Mac"
+    if already_switched(args.setting):
+        return True, f"{board} is already switched to v2 ({args.setting})"
+    if board == "j700":
+        return False, "j700 (MacBook Neo) stays on its current speaker stack in Omarchy; skipping automatic v2 switch"
+    if speakersafetyd_owns(board, args.profiles):
+        return False, f"{board} uses speakersafetyd in Omarchy; skipping automatic v2 switch"
+    apple_dir = os.path.join(args.profiles, "apple")
+    if not os.path.isdir(apple_dir) or not os.access(apple_dir, os.R_OK | os.X_OK):
+        return False, f"speakersafetyd profile directory missing or unreadable ({apple_dir}); skipping fail-closed"
+    return True, f"{board} is eligible for automatic v2 boot switch"
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="omarchy-boot-gate")
+    ap.add_argument("--dt", default=DT)
+    ap.add_argument("--setting", default=SETTING)
+    ap.add_argument("--off-switch", default=OFF_SWITCH)
+    ap.add_argument("--profiles", default=PROFILES)
+    args = ap.parse_args(argv)
+    try:
+        allow, why = decide(args)
+    except Exception as e:  # noqa: BLE001 - fail closed (skip boot switch)
+        log(f"skipping: gate error ({type(e).__name__}: {e})")
+        return SKIP_EXIT
+    log(("allowing: " if allow else "skipping: ") + why)
+    return 0 if allow else SKIP_EXIT
+
+
+if __name__ == "__main__":
+    sys.exit(main())
