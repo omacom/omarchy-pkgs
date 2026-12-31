@@ -603,6 +603,23 @@ for recipe in omarchy-settings omarchy-settings-dev; do
   upgrade_cix "$script" "$root" "$cix_moved"
   check_cix "$recipe retry after clearing the .pacsave" "$root" 'local edit'
 
+  # Bash takes these options from pacman's environment, and they change what the
+  # cleanup's pattern for pacman's copies finds.
+  for option in 'shopt -s failglob' 'set -f' 'GLOBIGNORE=*'; do
+    for edits in 'local edit' $'local edit\nolder edit'; do
+      root=$scratch/$recipe-cix-glob
+      rm -rf "$root"
+      pacman_in "$root" -U "$cix_backed_up"
+      echo 'local edit' > "$root/$cix_audio"
+      [[ $edits == 'local edit' ]] || echo 'older edit' > "$root/$cix_audio.pacsave"
+      (
+        eval "$option"
+        upgrade_cix "$script" "$root" "$cix_moved"
+      )
+      check_cix "$recipe upgrade under $option" "$root" "$edits"
+    done
+  done
+
   # Nothing can be saved in /var/lib.
   for from in "$cix_plain" "$cix_backed_up"; do
     root=$scratch/$recipe-cix-unwritable-$(basename "$from")
