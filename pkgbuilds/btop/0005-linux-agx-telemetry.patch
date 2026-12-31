@@ -189,7 +189,7 @@ index 1c3b1bc..44ab323 100644
  
  				//? Main statistics box
 diff --git a/src/btop_shared.hpp b/src/btop_shared.hpp
-index d520ece..82e9968 100644
+index d520ece..7f27ad4 100644
 --- a/src/btop_shared.hpp
 +++ b/src/btop_shared.hpp
 @@ -166,6 +166,11 @@ namespace Gpu {
@@ -197,29 +197,26 @@ index d520ece..82e9968 100644
  		long long mem_total = 0;
  		long long mem_used = 0;
 +		bool gpu_utilization_valid = true; // Qualified telemetry can become stale.
-+		bool gpu_clock_valid = true; // Otherwise the clock reads "idle" at 0% load.
++		bool gpu_clock_valid = true; // Invalid clocks show "idle" only when clock-gated, else "-- MHz".
 +		bool gpu_clock_gated = false; // Instantaneous state can differ from interval load.
 +		bool mem_is_shared = false;
 +		bool mem_total_is_limit = false;
  		deque<long long> mem_utilization_percent = {0}; // TODO: properly handle GPUs that can't report some stats
  		long long mem_clock_speed = 0; // MHz
  
-@@ -177,6 +182,13 @@ namespace Gpu {
+@@ -177,6 +182,10 @@ namespace Gpu {
  
  		gpu_info_supported supported_functions;
  
 +		bool is_idle() const {
-+			if (gpu_clock_gated) return true;
-+			const auto& usage = gpu_percent.at("gpu-totals");
-+			return supported_functions.gpu_utilization and gpu_utilization_valid
-+				and not usage.empty() and usage.back() == 0;
++			return gpu_clock_gated;
 +		}
 +
  		// vector<proc_info> graphics_processes = {}; // TODO
  		// vector<proc_info> compute_processes = {};
  	};
 diff --git a/src/linux/agx_stats.hpp b/src/linux/agx_stats.hpp
-index 16ef4e2..4ba61af 100644
+index 16ef4e2..b48fdec 100644
 --- a/src/linux/agx_stats.hpp
 +++ b/src/linux/agx_stats.hpp
 @@ -21,11 +21,14 @@ tab-size = 4
@@ -416,7 +413,7 @@ index 16ef4e2..4ba61af 100644
  				has_power = stats.power_mw.has_value();
  				sampled_temp = temp_sensors.has_sensors() ? temp_sensors.read_max_celsius() : std::nullopt;
  				has_temp = sampled_temp.has_value();
-@@ -512,13 +556,31 @@ namespace Gpu::Agx {
+@@ -512,13 +556,33 @@ namespace Gpu::Agx {
  				}
  			}
  
@@ -438,18 +435,20 @@ index 16ef4e2..4ba61af 100644
  			}
  
  			if (has_clock) {
-+				gpu.gpu_clock_gated = stats.pstate_status == "valid" and stats.achieved_frequency_hz == 0;
++				gpu.gpu_clock_gated = (stats.pstate_status == "valid" and stats.achieved_frequency_hz == 0)
++					or (stats.pstate_status.empty() and (stats.achieved_frequency_hz == 0
++						or (not stats.achieved_frequency_hz and stats.requested_frequency_hz == 0)));
  				if (const auto hz = stats.frequency_hz()) {
 +					missing_clock = 0;
  					gpu.gpu_clock_speed = static_cast<unsigned int>((*hz + 500'000ULL) / 1'000'000ULL);
 +					gpu.gpu_clock_valid = true;
-+				} else if (gpu.gpu_clock_valid and (percent == 0 or stats.pstate_status != "stale"
-+					or ++missing_clock > hold_ticks)) {
++				} else if (gpu.gpu_clock_valid and (gpu.gpu_clock_gated or percent == 0
++					or stats.pstate_status != "stale" or ++missing_clock > hold_ticks)) {
 +					gpu.gpu_clock_valid = false;
  				}
  			}
  
-@@ -544,7 +606,7 @@ namespace Gpu::Agx {
+@@ -544,7 +608,7 @@ namespace Gpu::Agx {
  				}
  			}
  
@@ -531,7 +530,7 @@ index 7e15b47..5279c9c 100644
  			shared_gpu_percent.at("gpu-vram-total").push_back(static_cast<long long>(round(mem_usage_total * 100.0 / mem_total)));
  		if (gpu_pwr_total_max != 0)
 diff --git a/tests/agx_gpu.cpp b/tests/agx_gpu.cpp
-index f3f4502..a29f507 100644
+index f3f4502..088eed2 100644
 --- a/tests/agx_gpu.cpp
 +++ b/tests/agx_gpu.cpp
 @@ -112,7 +112,7 @@ TEST(agx_gpu, parse_bare_unsupported_and_stale) {
@@ -670,20 +669,50 @@ index f3f4502..a29f507 100644
  TEST(agx_gpu, device_state_legacy_and_limit_zero_invariants) {
  	TempDir tmp;
  	tmp.write("gpu/agx_stats",
-@@ -667,4 +753,16 @@ TEST(agx_gpu, device_state_m4_j713_init_with_soc_die_enodata_and_recovery) {
+@@ -667,4 +753,46 @@ TEST(agx_gpu, device_state_m4_j713_init_with_soc_die_enodata_and_recovery) {
  	ASSERT_EQ(gpu.temp.size(), 3U);
  	EXPECT_EQ(gpu.temp.back(), 38LL);
  }
 +
-+TEST(agx_gpu, clock_without_engine_samples_does_not_imply_idle) {
++TEST(agx_gpu, unavailable_clock_at_zero_load_does_not_report_idle) {
++	TempDir tmp;
++	Gpu::Agx::DeviceState state{};
++	state.device_dir = tmp.path / "gpu";
 +	Gpu::gpu_info gpu{};
-+	gpu.supported_functions.gpu_utilization = false;
++	long long power = 0;
++
++	//? pstate_status unavailable with 0% utilization must report unavailable ("-- MHz"), not "idle".
++	tmp.write("gpu/agx_stats",
++		"utilisation_status valid\n"
++		"util_device_percent 0\n"
++		"pstate_status unavailable\n");
++	state.collect_into(gpu, power, true, 1'000'000'000LL);
++	EXPECT_TRUE(gpu.supported_functions.gpu_clock);
++	EXPECT_FALSE(gpu.gpu_clock_valid);
++	EXPECT_TRUE(gpu.gpu_utilization_valid);
++	EXPECT_EQ(gpu.gpu_percent.at("gpu-totals").back(), 0LL);
 +	EXPECT_FALSE(gpu.is_idle());
-+	gpu.supported_functions.gpu_utilization = true;
++
++	//? Interval busy_ns rounding to 0% with unavailable clock must also stay non-idle.
++	tmp.write("gpu/agx_stats",
++		"busy_ns 1000\n"
++		"pstate_status unavailable\n");
++	state.collect_into(gpu, power, false, 2'000'000'000LL);
++	tmp.write("gpu/agx_stats",
++		"busy_ns 2000\n"
++		"pstate_status unavailable\n");
++	state.collect_into(gpu, power, false, 3'000'000'000LL);
++	EXPECT_EQ(gpu.gpu_percent.at("gpu-totals").back(), 0LL);
++	EXPECT_FALSE(gpu.gpu_clock_valid);
 +	EXPECT_FALSE(gpu.is_idle());
-+	gpu.gpu_percent.at("gpu-totals").push_back(0);
++
++	//? Only an explicitly clock-gated reading (pstate_status valid + 0 Hz) reports idle.
++	tmp.write("gpu/agx_stats",
++		"busy_ns 2000\n"
++		"pstate_status valid\n"
++		"achieved_frequency_hz 0\n");
++	state.collect_into(gpu, power, false, 4'000'000'000LL);
++	EXPECT_FALSE(gpu.gpu_clock_valid);
 +	EXPECT_TRUE(gpu.is_idle());
-+	gpu.gpu_utilization_valid = false;
-+	EXPECT_FALSE(gpu.is_idle());
 +}
  #endif

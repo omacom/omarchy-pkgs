@@ -11,7 +11,7 @@ Port Apple Neural Engine (ANE) telemetry from aurora-silicon/alarm-aurora:
   sysfs discovery.
 
 diff --git a/src/btop_draw.cpp b/src/btop_draw.cpp
-index ee764fc..f4a4135 100644
+index ee764fc..5db45b7 100644
 --- a/src/btop_draw.cpp
 +++ b/src/btop_draw.cpp
 @@ -837,8 +837,8 @@ namespace Cpu {
@@ -91,7 +91,7 @@ index ee764fc..f4a4135 100644
  
 +		if (gpu.ane) {
 +			const string rate = gpu.gpu_utilization_valid ? fmt::format("{:.1f}", gpu.ane->jobs_per_second) : "N/A";
-+			const string jobs = gpu.gpu_utilization_valid ? to_string(gpu.ane->jobs) : "N/A";
++			const string jobs = gpu.ane->jobs ? to_string(*gpu.ane->jobs) : "N/A";
 +			out += Mv::to(b_y + rows_used++, b_x + 1) + Theme::c("main_fg") + Fx::ub
 +				+ "Jobs/s" + rjust(rate, max(0, b_width - 8));
 +			out += Mv::to(b_y + rows_used++, b_x + 1) + "Completed" + rjust(jobs, max(0, b_width - 11));
@@ -132,7 +132,7 @@ index bcb64bf..4588660 100644
  				"",
  				"A restart is required to apply changes."},
 diff --git a/src/btop_shared.hpp b/src/btop_shared.hpp
-index 68ecb4d..5a3dc8a 100644
+index e304f6b..6124011 100644
 --- a/src/btop_shared.hpp
 +++ b/src/btop_shared.hpp
 @@ -154,6 +154,12 @@ namespace Gpu {
@@ -141,7 +141,7 @@ index 68ecb4d..5a3dc8a 100644
  
 +	// ANEs share the numbered accelerator panels, but have no GPU memory or clock.
 +	struct ane_info {
-+		uint64_t jobs = 0;
++		std::optional<uint64_t> jobs;
 +		double jobs_per_second = 0;
 +	};
 +
@@ -155,8 +155,8 @@ index 68ecb4d..5a3dc8a 100644
 +		std::optional<ane_info> ane;
  
  		bool is_idle() const {
- 			if (gpu_clock_gated) return true;
-@@ -199,6 +206,8 @@ namespace Gpu {
+ 			return gpu_clock_gated;
+@@ -196,6 +203,8 @@ namespace Gpu {
  		// vector<proc_info> compute_processes = {};
  	};
  
@@ -204,10 +204,10 @@ index f0e0de6..bd1898a 100644
  		return { width, height };
 diff --git a/src/linux/apple_ane.hpp b/src/linux/apple_ane.hpp
 new file mode 100644
-index 0000000..f75b4c8
+index 0000000..7d95768
 --- /dev/null
 +++ b/src/linux/apple_ane.hpp
-@@ -0,0 +1,83 @@
+@@ -0,0 +1,93 @@
 +// SPDX-License-Identifier: Apache-2.0
 +#pragma once
 +
@@ -272,27 +272,37 @@ index 0000000..f75b4c8
 +	double jobs_per_second;
 +};
 +
++struct Sample {
++	std::optional<uint64_t> jobs;
++	std::optional<Rates> rates;
++};
++
 +class Monitor {
 +	std::optional<Counters> previous;
 +	Clock::time_point last{};
 +
 +public:
 +	// busy_ns already accounts for overlapping jobs and work still in flight.
-+	std::optional<Rates> update(std::optional<Counters> now, Clock::time_point time) {
++	// Completed jobs remain available on the first valid read and after a reset,
++	// even when no rate delta can be computed yet.
++	Sample update(std::optional<Counters> now, Clock::time_point time) {
 +		const auto old = previous;
 +		const auto elapsed = std::chrono::duration<double>(time - last).count();
 +		previous = now;
 +		last = time;
++		Sample sample;
++		if (now) sample.jobs = now->jobs;
 +		if (!old || !now || elapsed <= 0 || now->busy_ns < old->busy_ns || now->jobs < old->jobs)
-+			return {};
++			return sample;
 +		const auto busy = (now->busy_ns - old->busy_ns) / 1e9;
-+		return Rates{std::llround(std::min(100.0, 100.0 * busy / elapsed)),
-+		             (now->jobs - old->jobs) / elapsed};
++		sample.rates = Rates{std::llround(std::min(100.0, 100.0 * busy / elapsed)),
++		                     (now->jobs - old->jobs) / elapsed};
++		return sample;
 +	}
 +};
 +} // namespace AppleAne
 diff --git a/src/linux/btop_collect.cpp b/src/linux/btop_collect.cpp
-index e1f382c..5ad9889 100644
+index 2cef227..2e057ea 100644
 --- a/src/linux/btop_collect.cpp
 +++ b/src/linux/btop_collect.cpp
 @@ -55,6 +55,7 @@ tab-size = 4
@@ -303,7 +313,7 @@ index e1f382c..5ad9889 100644
  #include "apple_bandwidth.hpp"
  #include "cpu_sensors.hpp"
  
-@@ -182,6 +183,55 @@ namespace Cpu {
+@@ -182,6 +183,59 @@ namespace Cpu {
  
  namespace Gpu {
  	vector<gpu_info> gpus;
@@ -324,6 +334,10 @@ index e1f382c..5ad9889 100644
 +				gpu_names.resize(gpus.size());
 +				gpu_names.back() = "Apple Neural Engine";
 +				gpu.ane.emplace();
++				ifstream init_input(stats);
++				if (const auto counters = AppleAne::parse(init_input)) {
++					gpu.ane->jobs = counters->jobs;
++				}
 +				gpu.supported_functions = {
 +					.gpu_utilization = true, .mem_utilization = false,
 +					.gpu_clock = false, .mem_clock = false,
@@ -340,17 +354,17 @@ index e1f382c..5ad9889 100644
 +			for (auto& device : devices) {
 +				ifstream input(device.stats);
 +				const auto counters = AppleAne::parse(input);
-+				const auto rates = device.monitor.update(counters, AppleAne::Clock::now());
++				const auto sample = device.monitor.update(counters, AppleAne::Clock::now());
 +				auto& gpu = gpus[device.index];
-+				if (rates.has_value() != gpu.gpu_utilization_valid) {
++				if (sample.rates.has_value() != gpu.gpu_utilization_valid) {
 +					for (size_t i = 0; i < Gpu::redraw.size(); ++i) Gpu::redraw[i] = true;
 +					Cpu::redraw = true;
 +				}
-+				gpu.gpu_utilization_valid = rates.has_value();
-+				if (rates) {
-+					gpu.gpu_percent.at("gpu-totals").push_back(rates->percent);
-+					gpu.ane->jobs_per_second = rates->jobs_per_second;
-+					gpu.ane->jobs = counters->jobs;
++				gpu.gpu_utilization_valid = sample.rates.has_value();
++				gpu.ane->jobs = sample.jobs;
++				if (sample.rates) {
++					gpu.gpu_percent.at("gpu-totals").push_back(sample.rates->percent);
++					gpu.ane->jobs_per_second = sample.rates->jobs_per_second;
 +				}
 +			}
 +		}
@@ -359,7 +373,7 @@ index e1f382c..5ad9889 100644
  	//? NVIDIA data collection
  	namespace Nvml {
  		//? NVML defines, structs & typedefs
-@@ -461,6 +511,7 @@ namespace Shared {
+@@ -461,6 +515,7 @@ namespace Shared {
  
  		if (shown_gpus.contains("apple")) {
  			Gpu::Agx::init();
@@ -367,7 +381,7 @@ index e1f382c..5ad9889 100644
  		}
  
  		if (not Gpu::gpu_names.empty()) {
-@@ -474,6 +525,7 @@ namespace Shared {
+@@ -474,6 +529,7 @@ namespace Shared {
  			gpu_b_height_offsets.resize(gpus.size());
  			for (size_t i = 0; i < gpu_b_height_offsets.size(); ++i)
  				gpu_b_height_offsets[i] = gpus[i].supported_functions.gpu_utilization
@@ -375,7 +389,7 @@ index e1f382c..5ad9889 100644
  					   + gpus[i].supported_functions.pwr_usage
  					   + (gpus[i].supported_functions.encoder_utilization or gpus[i].supported_functions.decoder_utilization)
  					   + (gpus[i].supported_functions.mem_total or gpus[i].supported_functions.mem_used)
-@@ -2496,6 +2548,8 @@ namespace Gpu {
+@@ -2497,6 +2553,8 @@ namespace Gpu {
  	#endif
  		Agx::collect<0>(gpus.data() + Agx::slice_offset); // size = Agx::device_count
  
@@ -384,7 +398,7 @@ index e1f382c..5ad9889 100644
  		//* Calculate average usage
  		long long avg = 0;
  		size_t utilization_count = 0;
-@@ -2503,7 +2557,7 @@ namespace Gpu {
+@@ -2504,7 +2562,7 @@ namespace Gpu {
  		long long mem_total = 0;
  		long long pwr_total = 0;
  		for (auto& gpu : gpus) {
@@ -406,10 +420,10 @@ index 1028eff..b84e7a4 100644
  endif()
 diff --git a/tests/ane.cpp b/tests/ane.cpp
 new file mode 100644
-index 0000000..47137b3
+index 0000000..97fa68c
 --- /dev/null
 +++ b/tests/ane.cpp
-@@ -0,0 +1,51 @@
+@@ -0,0 +1,62 @@
 +// SPDX-License-Identifier: Apache-2.0
 +#undef NDEBUG
 +#include "../src/linux/apple_ane.hpp"
@@ -432,18 +446,29 @@ index 0000000..47137b3
 +
 +	Monitor monitor;
 +	auto t = Clock::time_point{};
-+	assert(!monitor.update(idle, t));
-+	auto rates = monitor.update(Counters{250'000'000, 3}, t += 500ms);
-+	assert(rates && rates->percent == 50 && rates->jobs_per_second == 0);
-+	rates = monitor.update(Counters{250'000'000, 6}, t += 2s);
-+	assert(rates && rates->percent == 0 && rates->jobs_per_second == 1.5);
-+	assert(monitor.update(Counters{750'000'000, 8}, t += 400ms)->percent == 100);
-+	assert(!monitor.update(Counters{750'000'000, 1}, t += 1s));
-+	assert(!monitor.update(Counters{0, 2}, t += 1s));
-+	assert(!monitor.update(idle, t));
-+	assert(!monitor.update({}, t += 1s));
-+	assert(!monitor.update(idle, t += 1s));
-+	assert(monitor.update(idle, t += 1s)->percent == 0);
++	// First valid read exposes completed jobs immediately even before a rate delta exists.
++	auto sample = monitor.update(idle, t);
++	assert(!sample.rates && sample.jobs == 3u);
++	sample = monitor.update(Counters{250'000'000, 3}, t += 500ms);
++	assert(sample.rates && sample.rates->percent == 50 && sample.rates->jobs_per_second == 0 && sample.jobs == 3u);
++	sample = monitor.update(Counters{250'000'000, 6}, t += 2s);
++	assert(sample.rates && sample.rates->percent == 0 && sample.rates->jobs_per_second == 1.5 && sample.jobs == 6u);
++	sample = monitor.update(Counters{750'000'000, 8}, t += 400ms);
++	assert(sample.rates && sample.rates->percent == 100 && sample.jobs == 8u);
++	// Counter resets clear rates while still surfacing the new completed-jobs count.
++	sample = monitor.update(Counters{750'000'000, 1}, t += 1s);
++	assert(!sample.rates && sample.jobs == 1u);
++	sample = monitor.update(Counters{0, 2}, t += 1s);
++	assert(!sample.rates && sample.jobs == 2u);
++	sample = monitor.update(idle, t);
++	assert(!sample.rates && sample.jobs == 3u);
++	// Unreadable stats clear both rates and completed-jobs count.
++	sample = monitor.update({}, t += 1s);
++	assert(!sample.rates && !sample.jobs);
++	sample = monitor.update(idle, t += 1s);
++	assert(!sample.rates && sample.jobs == 3u);
++	sample = monitor.update(idle, t += 1s);
++	assert(sample.rates && sample.rates->percent == 0 && sample.jobs == 3u);
 +
 +	namespace fs = std::filesystem;
 +	auto temp = (fs::temp_directory_path() / "btop-ane-XXXXXX").string();
