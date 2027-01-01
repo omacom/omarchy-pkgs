@@ -1,0 +1,175 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kazuhide Takahashi <kazuhide.t@linux-powered.com>
+Date: Fri, 1 Jan 2027 17:00:00 +0900
+Subject: [PATCH] ALSA: hda: cix-ipbloq: release the ACPI DMA pool on unbind
+
+The pool allocated for the ACPI RSVL entry was never given back: unbinding
+the driver, or failing the probe after the pool was declared, kept its pages
+and dev->dma_mem for good.
+
+Allocate the pages with dmam_alloc_attrs() and register a devres action that
+drops the coherent pool declaration before they are freed. Export
+dma_release_coherent_memory() for that, as its counterpart
+dma_declare_coherent_memory() already is.
+
+Freeing the pool is only safe once the controller has stopped using it, and
+remove() and the probe error path did not ensure that. They freed the
+controller device (CORB/RIRB rings, streams) before the card's codecs. Codec
+teardown can then runtime-resume the controller, and azx_init_chip() restarts
+CORB/RIRB DMA on the freed rings with nothing left to stop it. Let
+snd_card_free() do the whole teardown, as hda_tegra and hda_acpi do: it frees
+the codecs first and the controller, which stops the DMA, last.
+
+The dma_range_map allocation failure also jumped to a label that used the
+card before it was created. Return directly.
+---
+
+diff --git a/kernel/dma/coherent.c b/kernel/dma/coherent.c
+index 59e0c60..9077de9 100644
+--- a/kernel/dma/coherent.c
++++ b/kernel/dma/coherent.c
+@@ -145,6 +145,7 @@ void dma_release_coherent_memory(struct device *dev)
+ 		dev->dma_mem = NULL;
+ 	}
+ }
++EXPORT_SYMBOL_GPL(dma_release_coherent_memory);
+ 
+ static void *__dma_alloc_from_coherent(struct device *dev,
+ 				       struct dma_coherent_mem *mem,
+diff --git a/sound/hda/controllers/cix-ipbloq.c b/sound/hda/controllers/cix-ipbloq.c
+index 9f089da..d85004d 100644
+--- a/sound/hda/controllers/cix-ipbloq.c
++++ b/sound/hda/controllers/cix-ipbloq.c
+@@ -273,6 +273,11 @@ static int cix_ipbloq_hda_create(struct cix_ipbloq_hda *hda,
+  *   Package { Package { base_addr, size, flags_str, consumer_ref }, ... }
+  */
+ #ifdef CONFIG_ACPI
++static void cix_ipbloq_hda_release_pool(void *data)
++{
++	dma_release_coherent_memory(data);
++}
++
+ static int cix_ipbloq_hda_setup_acpi_rsvmem(struct device *dev)
+ {
+ 	struct acpi_device *rest_adev;
+@@ -334,10 +339,12 @@ static int cix_ipbloq_hda_setup_acpi_rsvmem(struct device *dev)
+ 		 * page allocator hands its pages out to anyone. Take the pool
+ 		 * from memory this device owns instead: one contiguous
+ 		 * allocation (from CMA) inside the controller's DMA window,
+-		 * guaranteed by the dma_range_map set up in probe.
++		 * guaranteed by the dma_range_map set up in probe. The pages
++		 * are devres-managed, so they outlive the card and go back
++		 * once the driver is unbound or its probe fails.
+ 		 */
+-		pool = dma_alloc_attrs(dev, size, &bus_addr, GFP_KERNEL,
+-				       DMA_ATTR_NO_KERNEL_MAPPING);
++		pool = dmam_alloc_attrs(dev, size, &bus_addr, GFP_KERNEL,
++					DMA_ATTR_NO_KERNEL_MAPPING);
+ 		if (!pool) {
+ 			dev_err(dev, "RSVL: no %lluMB DMA pool in the DMA window\n",
+ 				(u64)size >> 20);
+@@ -348,8 +355,6 @@ static int cix_ipbloq_hda_setup_acpi_rsvmem(struct device *dev)
+ 		    bus_addr + size > CIX_HDA_DMA_DEV_START + CIX_HDA_DMA_SIZE) {
+ 			dev_err(dev, "RSVL: pool bus 0x%llx+0x%llx outside DMA window\n",
+ 				(u64)bus_addr, (u64)size);
+-			dma_free_attrs(dev, size, pool, bus_addr,
+-				       DMA_ATTR_NO_KERNEL_MAPPING);
+ 			ret = -ENOMEM;
+ 			break;
+ 		}
+@@ -358,10 +363,15 @@ static int cix_ipbloq_hda_setup_acpi_rsvmem(struct device *dev)
+ 		ret = dma_declare_coherent_memory(dev, phys, bus_addr, size);
+ 		if (ret) {
+ 			dev_warn(dev, "RSVL: failed to declare coherent mem: %d\n", ret);
+-			dma_free_attrs(dev, size, pool, bus_addr,
+-				       DMA_ATTR_NO_KERNEL_MAPPING);
+ 			break;
+ 		}
++
++		/* Runs before the pages above are freed: devres is LIFO */
++		ret = devm_add_action_or_reset(dev, cix_ipbloq_hda_release_pool,
++					       dev);
++		if (ret)
++			break;
++
+ 		dev_info(dev, "RSVL: %lluMB DMA pool at 0x%llx (bus 0x%llx; firmware suggested 0x%llx)\n",
+ 			 (u64)size >> 20, (u64)phys, (u64)bus_addr, (u64)base);
+ 		ret = 0;
+@@ -429,10 +439,8 @@ static int cix_ipbloq_hda_probe(struct platform_device *pdev)
+ 		 * allocation.
+ 		 */
+ 		map = kcalloc(2, sizeof(*map), GFP_KERNEL);
+-		if (!map) {
+-			err = -ENOMEM;
+-			goto out_free_device;
+-		}
++		if (!map)
++			return -ENOMEM;
+ 		map[0].cpu_start = CIX_HDA_DMA_CPU_START;
+ 		map[0].dma_start = CIX_HDA_DMA_DEV_START;
+ 		map[0].size = CIX_HDA_DMA_SIZE;
+@@ -467,7 +475,7 @@ static int cix_ipbloq_hda_probe(struct platform_device *pdev)
+ 		if (err && err != -ENODEV) {
+ 			dev_err(&pdev->dev,
+ 				"failed to init ACPI reserved mem for DMA, err = %d\n", err);
+-			goto out_free_device;
++			goto out_free_card;
+ 		}
+ 	}
+ 
+@@ -485,7 +493,7 @@ static int cix_ipbloq_hda_probe(struct platform_device *pdev)
+ 		if (IS_ERR(hda->pdb_gpiod)) {
+ 			err = PTR_ERR(hda->pdb_gpiod);
+ 			dev_err(&pdev->dev, "failed to get pdb gpio, err: %d\n", err);
+-			goto out_free_device;
++			goto out_free_card;
+ 		}
+ 
+ 		msleep(20);
+@@ -498,24 +506,27 @@ static int cix_ipbloq_hda_probe(struct platform_device *pdev)
+ 	err = pm_runtime_resume_and_get(hda->dev);
+ 	if (err < 0) {
+ 		dev_err(hda->dev, "runtime resume and get failed, err = %d\n", err);
+-		goto out_free_device;
++		goto out_free_card;
+ 	}
+ 
+ 	err = cix_ipbloq_hda_init(hda, chip, pdev);
+ 	if (err < 0)
+-		goto out_free_device;
++		goto out_free_card;
+ 
+ 	err = cix_ipbloq_hda_probe_codec(hda);
+ 	if (err < 0)
+-		goto out_free_device;
++		goto out_free_card;
+ 
+ 	pm_runtime_put(hda->dev);
+ 
+ 	return 0;
+ 
+-out_free_device:
+-	snd_device_free(card, chip);
+ out_free_card:
++	/*
++	 * Frees the codecs first and the controller last. Codec teardown can
++	 * resume the controller and restart its CORB/RIRB DMA, so the rings
++	 * must stay allocated until then and the DMA be stopped after it.
++	 */
+ 	snd_card_free(card);
+ 
+ 	return err;
+@@ -523,11 +534,8 @@ out_free_card:
+ 
+ static void cix_ipbloq_hda_remove(struct platform_device *pdev)
+ {
+-	struct snd_card *card = dev_get_drvdata(&pdev->dev);
+-	struct azx *chip = card->private_data;
+-
+-	snd_device_free(card, chip);
+-	snd_card_free(card);
++	/* Codecs first, controller last: see the error path in probe */
++	snd_card_free(dev_get_drvdata(&pdev->dev));
+ 
+ 	pm_runtime_disable(&pdev->dev);
+ }
