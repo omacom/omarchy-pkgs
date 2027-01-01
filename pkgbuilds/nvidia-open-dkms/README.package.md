@@ -81,6 +81,9 @@ frees the allocated GSP/host TSG in the `kchangrpapiConstruct_IMPL()` failure pa
 And `0018-nvidia-drm-check-state-before-put-in-revoke-modeset-permission.patch` ([NVIDIA/open-gpu-kernel-modules#1280](https://github.com/NVIDIA/open-gpu-kernel-modules/pull/1280)):
 guards `nv_drm_atomic_state_base_put(state)` with `if (state)` at the `done:` label of `nv_drm_revoke_modeset_permission()` so an allocation failure in `nv_drm_atomic_state_base_alloc()` under memory pressure releases modeset locks without dereferencing NULL in `kref_put()`. Carried on both architectures (`source`).
 
+And `0020-nvkms-read-the-dp-dual-mode-adaptor-directly-when-reported-as-dvi.patch` ([NVIDIA/open-gpu-kernel-modules#1760](https://github.com/NVIDIA/open-gpu-kernel-modules/pull/1760)):
+some passive DP->HDMI adaptors do not reliably answer the GPU firmware's combined I2C read, so they are reported as DVI and the monitor is capped at 165 MHz (60 Hz at 1920x1080 on a 100 Hz monitor). When that happens with an HDMI display, nvkms reads the adaptor's registers itself and uses the maximum TMDS clock a type 2 DP->HDMI adaptor declares. `nvidia-modeset.dp_dongle_direct_read=0` turns it off. Carried on both architectures (`source`); keep it until NVIDIA reads these adaptors itself.
+
 Patches `0003`–`0010` are carried for ARM only (`source_aarch64`).
 
 Requires `[omarchy]` before `[extra]` and the matching `nvidia-utils` version. Omarchy carries the driver on both architectures; `nvidia-utils`'s README says why and what a driver update changes. The `linux-omarchy` recipes (x86_64 and aarch64) and `linux-omarchy-eevdf` build the same driver into their prebuilt modules, copying the shared patches (and, for `linux-omarchy-aarch64`, the ARM patches) with an `nvidia-` prefix: update them in the same change (`tests/nvidia-open-lockstep.sh` checks them).
