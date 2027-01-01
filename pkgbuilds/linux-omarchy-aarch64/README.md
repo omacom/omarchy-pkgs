@@ -1042,3 +1042,19 @@ Not sent upstream yet.
 `3152` (folded from [#6400](https://github.com/omacom/omarchy-pkgs/pull/6400) and rebased onto `3145`) resolves the DT `"iface"` / `"fsgen"` clock supplier platform device before `devm_clk_get()` and adds an explicit `DL_FLAG_AUTOREMOVE_CONSUMER` device link from `qcom-soundwire` to its `iface` supplier and from `lpass-{rx,tx,wsa}-macro` (via `lpass_macro_link_clock_supplier()` in `lpass-macro-common`) to `va-macro`, deferring probe if the supplier is not bound. On encrypted-root Qualcomm laptops where `deferred_probe_timeout` drops `fw_devlink` links during passphrase entry, this restores system sleep/resume ordering and eliminates the `WARNING: drivers/base/regmap/regcache.c:530 at regcache_sync_region` on every `s2idle` resume ([#6383](https://github.com/omacom/omarchy-pkgs/issues/6383)).
 
 All 12 modified kernel `.c` files compile cleanly with `-Werror` against `7.3.8-42-omarchy` headers.
+
+### Qualcomm USB-only QMP PHY clocks during DWC3 reset (`3153`)
+
+Patch `2356` registers the pipe clock before enabling runtime PM. The clock
+no longer holds the PHY active, so the PHY can gate its clocks between
+`phy_init()` and `phy_power_on()` while DWC3 still needs them for core reset.
+Apply the combo PHY guard from `2354` to USB-only QMP PHYs. Once DWC3 calls
+`phy_power_on()`, the PHY can still enter autonomous mode during host
+runtime suspend.
+
+The Surface Laptop 7 no longer enables USB runtime PM; the Surface Laptop 8,
+Surface Pro 12th Edition and `qualcomm-glymur-power` packages do.
+
+Compile-tested against `7.3.8-26-omarchy` arm64 headers with `-Werror`.
+Hardware testing is pending. Drop `3153` together with `2356`. Mainline
+does not have the pipe clock registration change that causes this race.

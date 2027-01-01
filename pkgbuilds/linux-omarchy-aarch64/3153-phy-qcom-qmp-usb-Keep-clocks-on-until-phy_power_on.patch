@@ -1,0 +1,77 @@
+Subject: [PATCH] phy: qcom: qmp-usb: Keep clocks on until phy_power_on()
+
+qmp_usb_enable() starts the PHY during phy_init(). Once phy_init()
+drops its runtime PM reference, the PHY can enter autonomous mode and
+gate its clocks while DWC3 still needs them for its core reset. This
+can happen with runtime PM allowed since the pipe clock no longer
+holds a reference to the PHY device.
+
+Adapt Jim Martin's QMP combo PHY fix (Omarchy patch 2354) to the
+USB-only PHY. Track the consumer's first phy_power_on() and last
+phy_power_off() separately from hardware initialization. Refuse
+runtime suspend while initialized without a powered consumer. DWC3
+can still enter autonomous mode by dropping its PHY PM reference
+during host runtime suspend.
+
+Compile-tested against 7.3.8-26-omarchy arm64 headers with -Werror.
+No hardware boot test yet.
+
+Assisted-by: LLM
+---
+diff --git a/drivers/phy/qualcomm/phy-qcom-qmp-usb.c b/drivers/phy/qualcomm/phy-qcom-qmp-usb.c
+index d783461..bf669cd 100644
+--- a/drivers/phy/qualcomm/phy-qcom-qmp-usb.c
++++ b/drivers/phy/qualcomm/phy-qcom-qmp-usb.c
+@@ -1435,6 +1435,7 @@ struct qmp_usb {
+ 	enum phy_mode mode;
+ 
+ 	bool phy_initialized;
++	bool phy_powered_on;
+ 
+ 	struct phy *phy;
+ 
+@@ -2049,9 +2050,33 @@ static int qmp_usb_set_mode(struct phy *phy, enum phy_mode mode, int submode)
+ 	return 0;
+ }
+ 
++/*
++ * qmp_usb_enable() already starts the PHY. Track when the controller
++ * takes it into use separately from the hardware power sequence.
++ */
++static int qmp_usb_phy_power_on(struct phy *phy)
++{
++	struct qmp_usb *qmp = phy_get_drvdata(phy);
++
++	WRITE_ONCE(qmp->phy_powered_on, true);
++
++	return 0;
++}
++
++static int qmp_usb_phy_power_off(struct phy *phy)
++{
++	struct qmp_usb *qmp = phy_get_drvdata(phy);
++
++	WRITE_ONCE(qmp->phy_powered_on, false);
++
++	return 0;
++}
++
+ static const struct phy_ops qmp_usb_phy_ops = {
+ 	.init		= qmp_usb_enable,
+ 	.exit		= qmp_usb_disable,
++	.power_on	= qmp_usb_phy_power_on,
++	.power_off	= qmp_usb_phy_power_off,
+ 	.set_mode	= qmp_usb_set_mode,
+ 	.owner		= THIS_MODULE,
+ };
+@@ -2114,6 +2139,10 @@ static int __maybe_unused qmp_usb_runtime_suspend(struct device *dev)
+ 		return 0;
+ 	}
+ 
++	/* DWC3 needs the PHY clocks for core reset after phy_init(). */
++	if (!READ_ONCE(qmp->phy_powered_on))
++		return -EBUSY;
++
+ 	qmp_usb_enable_autonomous_mode(qmp);
+ 
+ 	clk_disable_unprepare(qmp->pipe_clk);
