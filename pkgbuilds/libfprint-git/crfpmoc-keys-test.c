@@ -158,20 +158,20 @@ test_corrupt_size_fails_closed_and_preserves (void)
   char dir[] = "/tmp/crfpmoc-test-XXXXXX";
   char key_path[512];
   char err[256] = { 0 };
-  const uint8_t corrupt[17] = "corrupted-payload";
-  uint8_t check[17], s[SEED_LEN], c[CTX_LEN];
+  static const char corrupt[] = "corrupted-payload";
+  uint8_t check[sizeof (corrupt) - 1], s[SEED_LEN], c[CTX_LEN];
   uid_t me = geteuid ();
 
   make_temp_dir (dir);
   snprintf (key_path, sizeof (key_path), "%s/crfpmoc-keys", dir);
-  write_file_raw (key_path, corrupt, sizeof (corrupt), 0600);
+  write_file_raw (key_path, (const uint8_t *) corrupt, sizeof (check), 0600);
 
   assert (!crfpmoc_keys_load_or_create_full (dir, "crfpmoc-keys", me,
                                              s, SEED_LEN, c, CTX_LEN,
                                              NULL, err, sizeof (err)));
   assert (err[0] != '\0');
-  read_file_exact (key_path, check, sizeof (corrupt));
-  assert (memcmp (check, corrupt, sizeof (corrupt)) == 0);
+  read_file_exact (key_path, check, sizeof (check));
+  assert (memcmp (check, corrupt, sizeof (check)) == 0);
 
   unlink (key_path);
   rmdir (dir);
