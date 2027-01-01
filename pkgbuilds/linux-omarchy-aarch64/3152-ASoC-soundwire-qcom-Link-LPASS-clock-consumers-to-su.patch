@@ -21,16 +21,26 @@ its regmap cache-only:
    swrm_runtime_resume [soundwire_qcom]
    pm_runtime_force_resume
 
-Add a managed device link from each clock consumer to the device behind
-its fsgen or iface clock. The driver core unbinds the consumer before
-its supplier. DL_FLAG_AUTOREMOVE_CONSUMER lets the core drop a new link
-on probe failure or consumer unbind. When device_link_add() upgrades a
-relaxed firmware link, it can keep the longer lifetime of the existing
-link without adding that flag.
+Establish and validate a managed device link from each clock consumer to
+the platform device referenced by its DT "fsgen" or "iface" clock entry
+before calling devm_clk_get(). Resolving the clock supplier via
+of_parse_phandle_with_args() and of_find_device_by_node() holds a device
+reference through device_link_add() without dereferencing the provider's
+clk_hw (which can be freed if the provider unbinds while the firmware
+link is relaxed). Linking before devm_clk_get() also prevents acquiring
+a clock handle from a provider binding that unbinds and rebinds before
+the link is established.
 
-The clock framework already resumes the supplier, so these links need
-no runtime PM flag. If a link cannot be added, warn and keep audio
-working.
+After adding the link, verify that the link entered
+DL_STATE_CONSUMER_PROBE and the supplier is still DL_DEV_DRIVER_BOUND,
+deferring probe otherwise. Self, parent (such as WCD934x), and
+non-platform clock providers (such as CLK_OF_DECLARE fixed clocks) are
+skipped cleanly and rely on devm_clk_get() afterward. Fail probe instead
+of continuing unordered if device_link_add() fails for a platform
+supplier.
+
+Share lpass_macro_link_clock_supplier() in lpass-macro-common across the
+RX, TX, and WSA macros, and use the same lookup in qcom_swrm_probe().
 
 Rebased onto 3145-soundwire-qcom-check-clk_prepare_enable-errors.patch,
 which already checks clk_prepare_enable(ctrl->hclk) in qcom_swrm_probe()
@@ -40,127 +50,185 @@ Link: https://github.com/omacom/omarchy-pkgs/issues/6383
 Link: https://github.com/omacom/omarchy-pkgs/pull/6400
 ---
 diff --git i/drivers/soundwire/qcom.c w/drivers/soundwire/qcom.c
-index 6d3bc36..8c12b3b 100644
+index 6d3bc36..c4fce79 100644
 --- i/drivers/soundwire/qcom.c
 +++ w/drivers/soundwire/qcom.c
-@@ -2,6 +2,7 @@
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0
  // Copyright (c) 2019, Linaro Limited
  
++#include <linux/cleanup.h>
  #include <linux/clk.h>
-+#include <linux/clk-provider.h>
  #include <linux/completion.h>
  #include <linux/interrupt.h>
- #include <linux/io.h>
-@@ -1913,6 +1914,7 @@ static int qcom_swrm_probe(struct platform_device *pdev)
- 	struct sdw_bus_params *params;
- 	struct qcom_swrm_ctrl *ctrl;
- 	const struct qcom_swrm_data *data;
-+	struct device *hclk_dev;
- 	int ret;
- 	u32 val;
+@@ -1906,6 +1907,44 @@ out_unlock:
+ 	return ret;
+ }
  
-@@ -1970,6 +1972,17 @@ static int qcom_swrm_probe(struct platform_device *pdev)
++static int qcom_swrm_link_clock_supplier(struct device *dev, const char *clk_name)
++{
++	struct of_phandle_args clkspec;
++	struct device_link *link;
++	int index, ret;
++
++	if (!dev->of_node)
++		return 0;
++
++	index = of_property_match_string(dev->of_node, "clock-names", clk_name);
++	if (index < 0)
++		return 0;
++
++	ret = of_parse_phandle_with_args(dev->of_node, "clocks", "#clock-cells",
++					 index, &clkspec);
++	if (ret)
++		return 0;
++
++	struct device_node *sup_np __free(device_node) = clkspec.np;
++	struct platform_device *sup_pdev __free(platform_device_put) =
++		of_find_device_by_node(sup_np);
++	if (!sup_pdev || &sup_pdev->dev == dev || &sup_pdev->dev == dev->parent)
++		return 0;
++
++	link = device_link_add(dev, &sup_pdev->dev, DL_FLAG_AUTOREMOVE_CONSUMER);
++	if (!link) {
++		dev_err(dev, "failed to link to %s supplier %s\n",
++			clk_name, dev_name(&sup_pdev->dev));
++		return -EINVAL;
++	}
++
++	if (READ_ONCE(link->status) != DL_STATE_CONSUMER_PROBE ||
++	    READ_ONCE(sup_pdev->dev.links.status) != DL_DEV_DRIVER_BOUND)
++		return -EPROBE_DEFER;
++
++	return 0;
++}
++
+ static int qcom_swrm_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -1964,6 +2003,10 @@ static int qcom_swrm_probe(struct platform_device *pdev)
  		goto err_init;
  	}
  
-+	/*
-+	 * fw_devlink may have relaxed and dropped its link to the macro that
-+	 * supplies hclk. Suspend before it and resume after it. A parent
-+	 * supplier (WCD934x) is already ordered by the PM core.
-+	 */
-+	hclk_dev = clk_hw_get_dev(__clk_get_hw(ctrl->hclk));
-+	if (hclk_dev && hclk_dev != dev && hclk_dev != dev->parent &&
-+	    !device_link_add(dev, hclk_dev, DL_FLAG_AUTOREMOVE_CONSUMER))
-+		dev_warn(dev, "failed to link to iface supplier %s\n",
-+			 dev_name(hclk_dev));
++	ret = qcom_swrm_link_clock_supplier(dev, "iface");
++	if (ret)
++		goto err_init;
 +
- 	ret = clk_prepare_enable(ctrl->hclk);
- 	if (ret) {
- 		dev_err(dev, "unable to enable iface clock: %d\n", ret);
+ 	ctrl->hclk = devm_clk_get(dev, "iface");
+ 	if (IS_ERR(ctrl->hclk)) {
+ 		ret = dev_err_probe(dev, PTR_ERR(ctrl->hclk), "unable to get iface clock\n");
+diff --git i/sound/soc/codecs/lpass-macro-common.c w/sound/soc/codecs/lpass-macro-common.c
+index 7e59616..60a90f6 100644
+--- i/sound/soc/codecs/lpass-macro-common.c
++++ w/sound/soc/codecs/lpass-macro-common.c
+@@ -6,6 +6,7 @@
+ #include <linux/module.h>
+ #include <linux/init.h>
+ #include <linux/of.h>
++#include <linux/of_platform.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_domain.h>
+ #include <linux/pm_runtime.h>
+@@ -70,6 +71,45 @@ void lpass_macro_pds_exit(struct lpass_macro *pds)
+ }
+ EXPORT_SYMBOL_GPL(lpass_macro_pds_exit);
+ 
++int lpass_macro_link_clock_supplier(struct device *dev, const char *clk_name)
++{
++	struct of_phandle_args clkspec;
++	struct device_link *link;
++	int index, ret;
++
++	if (!dev->of_node)
++		return 0;
++
++	index = of_property_match_string(dev->of_node, "clock-names", clk_name);
++	if (index < 0)
++		return 0;
++
++	ret = of_parse_phandle_with_args(dev->of_node, "clocks", "#clock-cells",
++					 index, &clkspec);
++	if (ret)
++		return 0;
++
++	struct device_node *sup_np __free(device_node) = clkspec.np;
++	struct platform_device *sup_pdev __free(platform_device_put) =
++		of_find_device_by_node(sup_np);
++	if (!sup_pdev || &sup_pdev->dev == dev || &sup_pdev->dev == dev->parent)
++		return 0;
++
++	link = device_link_add(dev, &sup_pdev->dev, DL_FLAG_AUTOREMOVE_CONSUMER);
++	if (!link) {
++		dev_err(dev, "failed to link to %s supplier %s\n",
++			clk_name, dev_name(&sup_pdev->dev));
++		return -EINVAL;
++	}
++
++	if (READ_ONCE(link->status) != DL_STATE_CONSUMER_PROBE ||
++	    READ_ONCE(sup_pdev->dev.links.status) != DL_DEV_DRIVER_BOUND)
++		return -EPROBE_DEFER;
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(lpass_macro_link_clock_supplier);
++
+ void lpass_macro_set_codec_version(enum lpass_codec_version version)
+ {
+ 	guard(mutex)(&lpass_codec_mutex);
+diff --git i/sound/soc/codecs/lpass-macro-common.h w/sound/soc/codecs/lpass-macro-common.h
+index 10ad682..67c9abc 100644
+--- i/sound/soc/codecs/lpass-macro-common.h
++++ w/sound/soc/codecs/lpass-macro-common.h
+@@ -39,6 +39,7 @@ struct lpass_macro {
+ 
+ struct lpass_macro *lpass_macro_pds_init(struct device *dev);
+ void lpass_macro_pds_exit(struct lpass_macro *pds);
++int lpass_macro_link_clock_supplier(struct device *dev, const char *clk_name);
+ void lpass_macro_set_codec_version(enum lpass_codec_version version);
+ enum lpass_codec_version lpass_macro_get_codec_version(void);
+ 
 diff --git i/sound/soc/codecs/lpass-rx-macro.c w/sound/soc/codecs/lpass-rx-macro.c
-index 859b84c..ea904e4 100644
+index 859b84c..8f1eee9 100644
 --- i/sound/soc/codecs/lpass-rx-macro.c
 +++ w/sound/soc/codecs/lpass-rx-macro.c
-@@ -3773,6 +3773,7 @@ static int rx_macro_probe(struct platform_device *pdev)
- 	struct device *dev = &pdev->dev;
- 	kernel_ulong_t flags;
- 	struct rx_macro *rx;
-+	struct device *fsgen_dev;
- 	void __iomem *base;
- 	int ret, def_count;
+@@ -3800,6 +3800,10 @@ static int rx_macro_probe(struct platform_device *pdev)
+ 			return dev_err_probe(dev, PTR_ERR(rx->npl), "unable to get npl clock\n");
+ 	}
  
-@@ -3804,6 +3805,16 @@ static int rx_macro_probe(struct platform_device *pdev)
++	ret = lpass_macro_link_clock_supplier(dev, "fsgen");
++	if (ret)
++		return ret;
++
+ 	rx->fsgen = devm_clk_get(dev, "fsgen");
  	if (IS_ERR(rx->fsgen))
  		return dev_err_probe(dev, PTR_ERR(rx->fsgen), "unable to get fsgen clock\n");
- 
-+	/*
-+	 * fw_devlink may have relaxed and dropped its link to the VA macro.
-+	 * Suspend before it and resume after it.
-+	 */
-+	fsgen_dev = clk_hw_get_dev(__clk_get_hw(rx->fsgen));
-+	if (fsgen_dev && fsgen_dev != dev &&
-+	    !device_link_add(dev, fsgen_dev, DL_FLAG_AUTOREMOVE_CONSUMER))
-+		dev_warn(dev, "failed to link to fsgen supplier %s\n",
-+			 dev_name(fsgen_dev));
-+
- 	rx->pds = lpass_macro_pds_init(dev);
- 	if (IS_ERR(rx->pds))
- 		return PTR_ERR(rx->pds);
 diff --git i/sound/soc/codecs/lpass-tx-macro.c w/sound/soc/codecs/lpass-tx-macro.c
-index 601ff41..dcdfe63 100644
+index 601ff41..e2128a7 100644
 --- i/sound/soc/codecs/lpass-tx-macro.c
 +++ w/sound/soc/codecs/lpass-tx-macro.c
-@@ -2305,6 +2305,7 @@ static int tx_macro_probe(struct platform_device *pdev)
- 	struct device *dev = &pdev->dev;
- 	struct device_node *np = dev->of_node;
- 	struct tx_macro *tx;
-+	struct device *fsgen_dev;
- 	void __iomem *base;
- 	int ret, reg;
+@@ -2332,6 +2332,10 @@ static int tx_macro_probe(struct platform_device *pdev)
+ 			return dev_err_probe(dev, PTR_ERR(tx->npl), "unable to get npl clock\n");
+ 	}
  
-@@ -2336,6 +2337,16 @@ static int tx_macro_probe(struct platform_device *pdev)
++	ret = lpass_macro_link_clock_supplier(dev, "fsgen");
++	if (ret)
++		return ret;
++
+ 	tx->fsgen = devm_clk_get(dev, "fsgen");
  	if (IS_ERR(tx->fsgen))
  		return dev_err_probe(dev, PTR_ERR(tx->fsgen), "unable to get fsgen clock\n");
- 
-+	/*
-+	 * fw_devlink may have relaxed and dropped its link to the VA macro.
-+	 * Suspend before it and resume after it.
-+	 */
-+	fsgen_dev = clk_hw_get_dev(__clk_get_hw(tx->fsgen));
-+	if (fsgen_dev && fsgen_dev != dev &&
-+	    !device_link_add(dev, fsgen_dev, DL_FLAG_AUTOREMOVE_CONSUMER))
-+		dev_warn(dev, "failed to link to fsgen supplier %s\n",
-+			 dev_name(fsgen_dev));
-+
- 	tx->pds = lpass_macro_pds_init(dev);
- 	if (IS_ERR(tx->pds))
- 		return PTR_ERR(tx->pds);
 diff --git i/sound/soc/codecs/lpass-wsa-macro.c w/sound/soc/codecs/lpass-wsa-macro.c
-index 6688133..ea0379d 100644
+index 6688133..6b05022 100644
 --- i/sound/soc/codecs/lpass-wsa-macro.c
 +++ w/sound/soc/codecs/lpass-wsa-macro.c
-@@ -2693,6 +2693,7 @@ static int wsa_macro_probe(struct platform_device *pdev)
- 	struct device *dev = &pdev->dev;
- 	struct wsa_macro *wsa;
- 	kernel_ulong_t flags;
-+	struct device *fsgen_dev;
- 	void __iomem *base;
- 	int ret, def_count;
+@@ -2720,6 +2720,10 @@ static int wsa_macro_probe(struct platform_device *pdev)
+ 			return dev_err_probe(dev, PTR_ERR(wsa->npl), "unable to get npl clock\n");
+ 	}
  
-@@ -2724,6 +2725,16 @@ static int wsa_macro_probe(struct platform_device *pdev)
++	ret = lpass_macro_link_clock_supplier(dev, "fsgen");
++	if (ret)
++		return ret;
++
+ 	wsa->fsgen = devm_clk_get(dev, "fsgen");
  	if (IS_ERR(wsa->fsgen))
  		return dev_err_probe(dev, PTR_ERR(wsa->fsgen), "unable to get fsgen clock\n");
- 
-+	/*
-+	 * fw_devlink may have relaxed and dropped its link to the VA macro.
-+	 * Suspend before it and resume after it.
-+	 */
-+	fsgen_dev = clk_hw_get_dev(__clk_get_hw(wsa->fsgen));
-+	if (fsgen_dev && fsgen_dev != dev &&
-+	    !device_link_add(dev, fsgen_dev, DL_FLAG_AUTOREMOVE_CONSUMER))
-+		dev_warn(dev, "failed to link to fsgen supplier %s\n",
-+			 dev_name(fsgen_dev));
-+
- 	base = devm_platform_ioremap_resource(pdev, 0);
- 	if (IS_ERR(base))
- 		return PTR_ERR(base);
