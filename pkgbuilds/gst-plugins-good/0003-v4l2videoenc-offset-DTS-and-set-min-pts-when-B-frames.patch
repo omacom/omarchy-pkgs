@@ -1,12 +1,10 @@
 diff --git a/sys/v4l2/gstv4l2videoenc.c b/sys/v4l2/gstv4l2videoenc.c
-index 5487e8d..70df6f3 100644
 --- a/sys/v4l2/gstv4l2videoenc.c
 +++ b/sys/v4l2/gstv4l2videoenc.c
-@@ -189,6 +189,272 @@ gst_v4l2_video_enc_close (GstVideoEncoder * encoder)
-   return TRUE;
+@@ -190,12 +190,293 @@
  }
  
-+static gboolean
+ static gboolean
 +gst_v4l2_video_enc_supports_b_frames (GstV4l2VideoEnc * self)
 +{
 +  struct v4l2_queryctrl qctrl = { 0, };
@@ -272,10 +270,10 @@ index 5487e8d..70df6f3 100644
 +  GST_OBJECT_UNLOCK (self);
 +}
 +
- static gboolean
++static gboolean
  gst_v4l2_video_enc_start (GstVideoEncoder * encoder)
  {
-@@ -196,6 +462,21 @@ gst_v4l2_video_enc_start (GstVideoEncoder * encoder)
+   GstV4l2VideoEnc *self = GST_V4L2_VIDEO_ENC (encoder);
  
    GST_DEBUG_OBJECT (self, "Starting");
  
@@ -297,7 +295,7 @@ index 5487e8d..70df6f3 100644
    gst_v4l2_object_unlock (self->v4l2output);
    g_atomic_int_set (&self->active, TRUE);
    self->output_flow = GST_FLOW_OK;
-@@ -226,6 +507,12 @@ gst_v4l2_video_enc_stop (GstVideoEncoder * encoder)
+@@ -226,6 +507,12 @@
    gst_v4l2_object_stop (self->v4l2output);
    gst_v4l2_object_stop (self->v4l2capture);
  
@@ -310,7 +308,77 @@ index 5487e8d..70df6f3 100644
    if (self->input_state) {
      gst_video_codec_state_unref (self->input_state);
      self->input_state = NULL;
-@@ -317,6 +604,7 @@ gst_v4l2_video_enc_flush (GstVideoEncoder * encoder)
+@@ -310,6 +597,69 @@
+ }
+ 
+ static gboolean
++gst_v4l2_video_enc_drain_for_segment (GstVideoEncoder * encoder)
++{
++  GstV4l2VideoEnc *self = GST_V4L2_VIDEO_ENC (encoder);
++
++  if (gst_pad_get_task_state (encoder->srcpad) != GST_TASK_STARTED)
++    return TRUE;
++
++  /* Drop the stream lock while draining so the srcpad task can push
++   * remaining frames from the previous segment. */
++  GST_VIDEO_ENCODER_STREAM_UNLOCK (encoder);
++
++  if (!gst_v4l2_encoder_cmd (self->v4l2capture, V4L2_ENC_CMD_STOP, 0)) {
++    /* Driver does not support V4L2_ENC_CMD_STOP (e.g. ENOTTY): leave the
++     * output task and buffer pools running so queued frames are not dropped. */
++    GST_VIDEO_ENCODER_STREAM_LOCK (encoder);
++    return FALSE;
++  }
++
++  {
++    GstTask *task = encoder->srcpad->task;
++
++    GST_DEBUG_OBJECT (self, "Waiting for encoder stop on segment boundary");
++    GST_OBJECT_LOCK (task);
++    while (GST_TASK_STATE (task) == GST_TASK_STARTED)
++      GST_TASK_WAIT (task);
++    GST_OBJECT_UNLOCK (task);
++  }
++
++  gst_v4l2_object_unlock (self->v4l2capture);
++  gst_pad_stop_task (encoder->srcpad);
++  GST_VIDEO_ENCODER_STREAM_LOCK (encoder);
++
++  /* Preserve an active flush/teardown or fatal downstream flow error. */
++  if ((self->output_flow != GST_V4L2_FLOW_LAST_BUFFER &&
++          self->output_flow != GST_FLOW_EOS &&
++          self->output_flow != GST_FLOW_OK) ||
++      !g_atomic_int_get (&self->active))
++    return TRUE;
++
++  self->output_flow = GST_FLOW_OK;
++  gst_v4l2_object_unlock_stop (self->v4l2output);
++  gst_v4l2_object_unlock_stop (self->v4l2capture);
++
++  if (!gst_v4l2_encoder_cmd (self->v4l2capture, V4L2_ENC_CMD_START, 0)) {
++    GstBufferPool *opool =
++        gst_v4l2_object_get_buffer_pool (self->v4l2output);
++    GstBufferPool *cpool =
++        gst_v4l2_object_get_buffer_pool (self->v4l2capture);
++
++    if (opool) {
++      gst_buffer_pool_set_active (opool, FALSE);
++      gst_object_unref (opool);
++    }
++    if (cpool) {
++      gst_buffer_pool_set_active (cpool, FALSE);
++      gst_object_unref (cpool);
++    }
++  }
++
++  return TRUE;
++}
++
++static gboolean
+ gst_v4l2_video_enc_flush (GstVideoEncoder * encoder)
+ {
+   GstV4l2VideoEnc *self = GST_V4L2_VIDEO_ENC (encoder);
+@@ -317,6 +667,7 @@
    GST_DEBUG_OBJECT (self, "Flushing");
  
    self->output_flow = GST_FLOW_OK;
@@ -318,7 +386,7 @@ index 5487e8d..70df6f3 100644
  
    gst_v4l2_object_unlock_stop (self->v4l2output);
    gst_v4l2_object_unlock_stop (self->v4l2capture);
-@@ -343,7 +631,10 @@ gst_v4l2_video_enc_set_format (GstVideoEncoder * encoder,
+@@ -343,7 +694,10 @@
      }
  
      gst_v4l2_video_enc_finish (encoder);
@@ -330,7 +398,7 @@ index 5487e8d..70df6f3 100644
  
      gst_v4l2_object_stop (self->v4l2output);
      gst_v4l2_object_stop (self->v4l2capture);
-@@ -368,6 +659,19 @@ gst_v4l2_video_enc_set_format (GstVideoEncoder * encoder,
+@@ -368,6 +722,19 @@
    /* best effort */
    gst_v4l2_object_setup_padding (self->v4l2output);
  
@@ -350,7 +418,7 @@ index 5487e8d..70df6f3 100644
    self->input_state = gst_video_codec_state_ref (state);
  
    GST_DEBUG_OBJECT (self, "output caps: %" GST_PTR_FORMAT, state->caps);
-@@ -692,10 +996,19 @@ gst_v4l2_video_enc_loop (GstVideoEncoder * encoder)
+@@ -692,10 +1059,19 @@
      GstVideoCodecFrame *oldest_frame;
      gboolean warned = FALSE;
  
@@ -370,7 +438,7 @@ index 5487e8d..70df6f3 100644
        gst_video_encoder_finish_frame (encoder, oldest_frame);
        oldest_frame = NULL;
  
-@@ -719,6 +1032,19 @@ gst_v4l2_video_enc_loop (GstVideoEncoder * encoder)
+@@ -719,6 +1095,19 @@
        GST_VIDEO_CODEC_FRAME_SET_SYNC_POINT (frame);
      frame->output_buffer = buffer;
      buffer = NULL;
@@ -390,7 +458,7 @@ index 5487e8d..70df6f3 100644
      ret = gst_video_encoder_finish_frame (encoder, frame);
  
      if (ret != GST_FLOW_OK)
-@@ -836,6 +1162,38 @@ gst_v4l2_video_enc_handle_frame (GstVideoEncoder * encoder,
+@@ -836,6 +1225,38 @@
    }
  
    if (frame->input_buffer) {
@@ -429,7 +497,7 @@ index 5487e8d..70df6f3 100644
      /* Process force keyframe event if it was passed */
      if (GST_VIDEO_CODEC_FRAME_IS_FORCE_KEYFRAME (frame)) {
        struct v4l2_control ctrl = { V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME, 1 };
-@@ -847,6 +1205,10 @@ gst_v4l2_video_enc_handle_frame (GstVideoEncoder * encoder,
+@@ -847,6 +1268,10 @@
                  g_strerror (errno), errno));
      }
  
@@ -440,7 +508,7 @@ index 5487e8d..70df6f3 100644
      GST_VIDEO_ENCODER_STREAM_UNLOCK (encoder);
      GST_LOG_OBJECT (encoder, "Passing buffer with frame number %u",
          frame->system_frame_number);
-@@ -861,10 +1223,12 @@ gst_v4l2_video_enc_handle_frame (GstVideoEncoder * encoder,
+@@ -861,10 +1286,12 @@
      GST_VIDEO_ENCODER_STREAM_LOCK (encoder);
  
      if (ret == GST_FLOW_FLUSHING) {
@@ -453,7 +521,7 @@ index 5487e8d..70df6f3 100644
        goto process_failed;
      }
    }
-@@ -1035,6 +1399,58 @@ gst_v4l2_video_enc_sink_event (GstVideoEncoder * encoder, GstEvent * event)
+@@ -1035,6 +1462,50 @@
        gst_v4l2_object_unlock (self->v4l2output);
        gst_v4l2_object_unlock (self->v4l2capture);
        break;
@@ -463,34 +531,26 @@ index 5487e8d..70df6f3 100644
 +
 +      gst_event_parse_segment (event, &segment);
 +      if (segment && segment->format == GST_FORMAT_TIME) {
-+        GST_VIDEO_ENCODER_STREAM_LOCK (encoder);
-+        if (gst_pad_get_task_state (encoder->srcpad) == GST_TASK_STARTED) {
-+          gst_v4l2_video_enc_finish (encoder);
-+          self->output_flow = GST_FLOW_OK;
-+          gst_v4l2_object_unlock_stop (self->v4l2output);
-+          gst_v4l2_object_unlock_stop (self->v4l2capture);
-+          if (!gst_v4l2_encoder_cmd (self->v4l2capture,
-+                  V4L2_ENC_CMD_START, 0)) {
-+            GstBufferPool *opool =
-+                gst_v4l2_object_get_buffer_pool (self->v4l2output);
-+            GstBufferPool *cpool =
-+                gst_v4l2_object_get_buffer_pool (self->v4l2capture);
++        guint max_reorder_frames;
 +
-+            if (opool) {
-+              gst_buffer_pool_set_active (opool, FALSE);
-+              gst_object_unref (opool);
-+            }
-+            if (cpool) {
-+              gst_buffer_pool_set_active (cpool, FALSE);
-+              gst_object_unref (cpool);
-+            }
-+          }
-+        }
 +        GST_OBJECT_LOCK (self);
-+        self->pending_segment_reset = TRUE;
++        max_reorder_frames = self->max_reorder_frames;
++        if (max_reorder_frames == 0)
++          self->pending_segment_reset = TRUE;
 +        GST_OBJECT_UNLOCK (self);
-+        gst_v4l2_video_enc_reset_dts (self, FALSE);
-+        GST_VIDEO_ENCODER_STREAM_UNLOCK (encoder);
++
++        if (max_reorder_frames > 0) {
++          gboolean drained;
++
++          GST_VIDEO_ENCODER_STREAM_LOCK (encoder);
++          drained = gst_v4l2_video_enc_drain_for_segment (encoder);
++          GST_OBJECT_LOCK (self);
++          self->pending_segment_reset = TRUE;
++          GST_OBJECT_UNLOCK (self);
++          if (drained)
++            gst_v4l2_video_enc_reset_dts (self, FALSE);
++          GST_VIDEO_ENCODER_STREAM_UNLOCK (encoder);
++        }
 +      }
 +      break;
 +    }
@@ -512,7 +572,7 @@ index 5487e8d..70df6f3 100644
      default:
        break;
    }
-@@ -1084,6 +1500,7 @@ gst_v4l2_video_enc_finalize (GObject * object)
+@@ -1084,6 +1555,7 @@
  {
    GstV4l2VideoEnc *self = GST_V4L2_VIDEO_ENC (object);
  
@@ -520,7 +580,7 @@ index 5487e8d..70df6f3 100644
    gst_v4l2_object_destroy (self->v4l2capture);
    gst_v4l2_object_destroy (self->v4l2output);
  
-@@ -1095,6 +1512,8 @@ static void
+@@ -1095,6 +1567,8 @@
  gst_v4l2_video_enc_init (GstV4l2VideoEnc * self)
  {
    /* V4L2 object are created in subinstance_init */
@@ -530,10 +590,9 @@ index 5487e8d..70df6f3 100644
  
  static void
 diff --git a/sys/v4l2/gstv4l2videoenc.h b/sys/v4l2/gstv4l2videoenc.h
-index e06c528..364d89c 100644
 --- a/sys/v4l2/gstv4l2videoenc.h
 +++ b/sys/v4l2/gstv4l2videoenc.h
-@@ -65,6 +65,16 @@ struct _GstV4l2VideoEnc
+@@ -65,6 +65,16 @@
    gboolean active;
    GstFlowReturn output_flow;
  

@@ -788,6 +788,280 @@ test_bufferpool_streamoff_blocks_group_released (void)
   return 0;
 }
 
+/* -------------------------------------------------------------------------
+ * 6. Patch 0003: Non-flushing TIME SEGMENT must not drop queued frames
+ *    on non-reordering encoders or drivers without VIDIOC_ENCODER_CMD
+ * ------------------------------------------------------------------------- */
+typedef struct
+{
+  GstV4l2VideoEnc *enc;
+  GMutex lock;
+  GCond cond;
+  gboolean started;
+  gboolean stop_requested;
+  gboolean allow_stop;
+  gboolean allow_start;
+  GstFlowReturn stop_flow;
+  guint stop_calls;
+  guint start_calls;
+} MockSegmentCtx;
+
+static MockSegmentCtx *g_seg_ctx;
+
+static gint
+mock_seg_ioctl (gint fd, ioctl_req_t req, ...)
+{
+  va_list ap;
+  void *arg;
+  (void) fd;
+
+  va_start (ap, req);
+  arg = va_arg (ap, void *);
+  va_end (ap);
+
+  if (req == VIDIOC_ENCODER_CMD) {
+    struct v4l2_encoder_cmd *cmd = arg;
+    if (cmd->cmd == V4L2_ENC_CMD_STOP) {
+      g_seg_ctx->stop_calls++;
+      if (!g_seg_ctx->allow_stop) {
+        errno = ENOTTY;
+        return -1;
+      }
+      g_mutex_lock (&g_seg_ctx->lock);
+      g_seg_ctx->stop_requested = TRUE;
+      g_cond_broadcast (&g_seg_ctx->cond);
+      g_mutex_unlock (&g_seg_ctx->lock);
+      return 0;
+    }
+    if (cmd->cmd == V4L2_ENC_CMD_START) {
+      g_seg_ctx->start_calls++;
+      if (!g_seg_ctx->allow_start) {
+        errno = ENOTTY;
+        return -1;
+      }
+      return 0;
+    }
+  }
+
+  errno = ENOTTY;
+  return -1;
+}
+
+static void
+mock_enc_srcpad_loop (gpointer data)
+{
+  MockSegmentCtx *ctx = data;
+  GstVideoEncoder *encoder = GST_VIDEO_ENCODER (ctx->enc);
+
+  g_mutex_lock (&ctx->lock);
+  ctx->started = TRUE;
+  g_cond_broadcast (&ctx->cond);
+  while (!ctx->stop_requested)
+    g_cond_wait (&ctx->cond, &ctx->lock);
+  g_mutex_unlock (&ctx->lock);
+
+  ctx->enc->output_flow = ctx->stop_flow;
+  gst_pad_pause_task (encoder->srcpad);
+}
+
+static void
+start_mock_enc_task (MockSegmentCtx * ctx)
+{
+  GstVideoEncoder *encoder = GST_VIDEO_ENCODER (ctx->enc);
+
+  g_mutex_lock (&ctx->lock);
+  ctx->started = FALSE;
+  ctx->stop_requested = FALSE;
+  g_mutex_unlock (&ctx->lock);
+
+  gst_pad_start_task (encoder->srcpad, mock_enc_srcpad_loop, ctx, NULL);
+
+  g_mutex_lock (&ctx->lock);
+  while (!ctx->started)
+    g_cond_wait (&ctx->cond, &ctx->lock);
+  g_mutex_unlock (&ctx->lock);
+}
+
+static void
+stop_mock_enc_task (MockSegmentCtx * ctx)
+{
+  GstVideoEncoder *encoder = GST_VIDEO_ENCODER (ctx->enc);
+
+  g_mutex_lock (&ctx->lock);
+  ctx->stop_requested = TRUE;
+  g_cond_broadcast (&ctx->cond);
+  g_mutex_unlock (&ctx->lock);
+  gst_pad_stop_task (encoder->srcpad);
+}
+
+static GstBufferPool *
+make_active_mock_pool (void)
+{
+  GstBufferPool *pool = gst_buffer_pool_new ();
+  GstStructure *cfg = gst_buffer_pool_get_config (pool);
+  GstCaps *caps = gst_caps_from_string ("video/x-raw, format=NV12, width=64, height=64");
+
+  gst_buffer_pool_config_set_params (cfg, caps, 64 * 64 * 3 / 2, 1, 2);
+  gst_buffer_pool_set_config (pool, cfg);
+  gst_buffer_pool_set_active (pool, TRUE);
+  gst_caps_unref (caps);
+  return pool;
+}
+
+static int
+test_segment_event_no_frame_drop (void)
+{
+  GstV4l2VideoEnc *self;
+  GstVideoEncoder *encoder;
+  GstV4l2Object *orig_out, *orig_cap;
+  GstV4l2Object out_obj = { 0, };
+  GstV4l2Object cap_obj = { 0, };
+  GstBufferPool *opool, *cpool;
+  MockSegmentCtx ctx = { 0, };
+  GstSegment seg;
+  GstEvent *ev;
+  GstV4l2EncDtsPushState push_state;
+  const GstClockTime base = GST_SECOND * 60 * 60 * 1000;
+  const GstClockTime dur = GST_SECOND / 30;
+
+  g_mutex_init (&ctx.lock);
+  g_cond_init (&ctx.cond);
+  g_seg_ctx = &ctx;
+
+  self = g_object_new (test_v4l2_video_enc_get_type (), NULL);
+  encoder = GST_VIDEO_ENCODER (self);
+  ctx.enc = self;
+  orig_out = self->v4l2output;
+  orig_cap = self->v4l2capture;
+
+  opool = make_active_mock_pool ();
+  cpool = make_active_mock_pool ();
+
+  out_obj.element = GST_ELEMENT (self);
+  out_obj.dbg_obj = GST_OBJECT (self);
+  out_obj.video_fd = 11;
+  out_obj.ioctl = mock_seg_ioctl;
+  out_obj.poll = gst_poll_new (TRUE);
+  out_obj.pool = opool;
+
+  cap_obj.element = GST_ELEMENT (self);
+  cap_obj.dbg_obj = GST_OBJECT (self);
+  cap_obj.video_fd = 11;
+  cap_obj.ioctl = mock_seg_ioctl;
+  cap_obj.poll = gst_poll_new (TRUE);
+  cap_obj.pool = cpool;
+  cap_obj.duration = dur;
+
+  self->v4l2output = &out_obj;
+  self->v4l2capture = &cap_obj;
+  g_atomic_int_set (&self->active, TRUE);
+  self->output_flow = GST_FLOW_OK;
+
+  gst_segment_init (&seg, GST_FORMAT_TIME);
+
+  /* Case A: non-reordering encoder (e.g. JPEG / ProRes, max_reorder_frames == 0)
+   * without VIDIOC_ENCODER_CMD must never stop the task or deactivate pools. */
+  self->max_reorder_frames = 0;
+  self->pending_segment_reset = FALSE;
+  ctx.allow_stop = FALSE;
+  ctx.allow_start = FALSE;
+  ctx.stop_calls = 0;
+  ctx.start_calls = 0;
+  ctx.stop_flow = GST_V4L2_FLOW_LAST_BUFFER;
+  start_mock_enc_task (&ctx);
+
+  ev = gst_event_new_segment (&seg);
+  ASSERT_TRUE (gst_v4l2_video_enc_sink_event (encoder, ev));
+  ASSERT_EQ_U64 (ctx.stop_calls, 0);
+  ASSERT_EQ_U64 (ctx.start_calls, 0);
+  ASSERT_EQ_INT (gst_pad_get_task_state (encoder->srcpad), GST_TASK_STARTED);
+  ASSERT_TRUE (gst_buffer_pool_is_active (opool));
+  ASSERT_TRUE (gst_buffer_pool_is_active (cpool));
+  ASSERT_TRUE (self->pending_segment_reset);
+
+  /* Case B: reordering encoder (max_reorder_frames > 0) whose driver returns
+   * ENOTTY for VIDIOC_ENCODER_CMD must preserve task, pools, and queued DTS. */
+  gst_v4l2_video_enc_reset_dts (self, TRUE);
+  self->max_reorder_frames = 3;
+  {
+    GstVideoCodecFrame f = { 0, };
+    f.system_frame_number = 0;
+    f.pts = base;
+    f.duration = dur;
+    gst_v4l2_video_enc_push_dts (self, &f, &push_state);
+    f.system_frame_number = 1;
+    f.pts = base + dur;
+    gst_v4l2_video_enc_push_dts (self, &f, &push_state);
+  }
+  ASSERT_EQ_U64 (g_queue_get_length (&self->dts_segments), 1);
+
+  ctx.allow_stop = FALSE;
+  ctx.allow_start = FALSE;
+  ctx.stop_calls = 0;
+  ctx.start_calls = 0;
+  ev = gst_event_new_segment (&seg);
+  ASSERT_TRUE (gst_v4l2_video_enc_sink_event (encoder, ev));
+  ASSERT_EQ_U64 (ctx.stop_calls, 1);
+  ASSERT_EQ_U64 (ctx.start_calls, 0);
+  ASSERT_EQ_INT (gst_pad_get_task_state (encoder->srcpad), GST_TASK_STARTED);
+  ASSERT_TRUE (gst_buffer_pool_is_active (opool));
+  ASSERT_TRUE (gst_buffer_pool_is_active (cpool));
+  ASSERT_TRUE (self->pending_segment_reset);
+  ASSERT_EQ_U64 (g_queue_get_length (&self->dts_segments), 1);
+
+  /* First frame of the new segment opens a second DTS segment while queued
+   * frames from segment 1 still pop their original DTS cleanly. */
+  {
+    GstVideoCodecFrame f = { 0, };
+    GstClockTime dts_old, dts_new;
+    f.system_frame_number = 2;
+    f.pts = base;
+    f.duration = dur;
+    gst_v4l2_video_enc_push_dts (self, &f, &push_state);
+    ASSERT_EQ_U64 (g_queue_get_length (&self->dts_segments), 2);
+    dts_old = gst_v4l2_video_enc_pop_dts (self, 0, base, TRUE);
+    ASSERT_EQ_U64 (dts_old, base - dur * 3);
+    dts_new = gst_v4l2_video_enc_pop_dts (self, 2, base, TRUE);
+    ASSERT_EQ_U64 (dts_new, base - dur * 3);
+  }
+
+  /* Case C: reordering encoder with working V4L2_ENC_CMD_STOP/START drains,
+   * restarts cleanly, keeps pools active, and resets DTS state. */
+  ctx.allow_stop = TRUE;
+  ctx.allow_start = TRUE;
+  ctx.stop_calls = 0;
+  ctx.start_calls = 0;
+  ctx.stop_flow = GST_V4L2_FLOW_LAST_BUFFER;
+  ev = gst_event_new_segment (&seg);
+  ASSERT_TRUE (gst_v4l2_video_enc_sink_event (encoder, ev));
+  ASSERT_EQ_U64 (ctx.stop_calls, 1);
+  ASSERT_EQ_U64 (ctx.start_calls, 1);
+  ASSERT_EQ_INT (gst_pad_get_task_state (encoder->srcpad), GST_TASK_STOPPED);
+  ASSERT_EQ_INT (self->output_flow, GST_FLOW_OK);
+  ASSERT_TRUE (gst_buffer_pool_is_active (opool));
+  ASSERT_TRUE (gst_buffer_pool_is_active (cpool));
+  ASSERT_TRUE (g_queue_is_empty (&self->dts_segments));
+  ASSERT_EQ_U64 (self->last_dts, GST_CLOCK_TIME_NONE);
+
+  stop_mock_enc_task (&ctx);
+  gst_v4l2_video_enc_reset_dts (self, TRUE);
+  gst_buffer_pool_set_active (opool, FALSE);
+  gst_buffer_pool_set_active (cpool, FALSE);
+  gst_object_unref (opool);
+  gst_object_unref (cpool);
+  gst_poll_free (out_obj.poll);
+  gst_poll_free (cap_obj.poll);
+  self->v4l2output = orig_out;
+  self->v4l2capture = orig_cap;
+  gst_object_unref (self);
+  g_cond_clear (&ctx.cond);
+  g_mutex_clear (&ctx.lock);
+  g_seg_ctx = NULL;
+
+  printf ("PASS: test_segment_event_no_frame_drop\n");
+  return 0;
+}
+
 int
 main (int argc, char **argv)
 {
@@ -803,7 +1077,9 @@ main (int argc, char **argv)
     return 1;
   if (test_bufferpool_streamoff_blocks_group_released () != 0)
     return 1;
+  if (test_segment_event_no_frame_drop () != 0)
+    return 1;
 
-  printf ("ALL 5 GST-PLUGINS-GOOD AURORA V4L2 REGRESSION TESTS PASSED\n");
+  printf ("ALL 6 GST-PLUGINS-GOOD AURORA V4L2 REGRESSION TESTS PASSED\n");
   return 0;
 }
