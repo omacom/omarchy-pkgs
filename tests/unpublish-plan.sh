@@ -28,6 +28,9 @@ out=$(plan --channels "stable" arm-only gone) || fail "arm-only refused: $(cat "
 
 plan --channels "edge rc stable" everywhere >/dev/null && fail "a package published everywhere was not refused"
 grep -q "still published to every channel" "$T/err" && pass "a package still published everywhere asked for is refused" || fail "message: $(cat "$T/err")"
+out=$(plan --keep-live --channels "stable" everywhere arm-only gone) || fail "--keep-live refused: $(cat "$T/err")"
+[[ $(line RETIRE_STABLE_X86_64) == "arm-only gone" && $(line RETIRE_STABLE_AARCH64) == gone ]] &&
+  pass "--keep-live keeps a package published everywhere and plans the rest" || fail "--keep-live plan: $out"
 plan --channels "edge rc stable" icons >/dev/null && fail "a pkgbase built under another directory name was retired: $(cat "$T/err")"
 pass "a pkgbase is matched to the recipe that builds it, whatever its directory is called"
 plan --channels "edge rc stable" icons-light >"$T/out" && fail "a live split pkgname was retired: $(cat "$T/err")"
