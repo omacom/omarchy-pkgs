@@ -1,0 +1,190 @@
+From 39ecb506e11477038bcf90e56cbbf4c7dd7056bc Mon Sep 17 00:00:00 2001
+From: CyberZenSec <217651867+CyberZenSec@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 14:35:22 -0600
+Subject: [PATCH] fix(linux): guard battery time remaining against zero power
+ and Not charging
+
+---
+ src/btop_shared.hpp        |  5 +++++
+ src/linux/btop_collect.cpp | 45 ++++++++++++++++++++++++++++---------
+ tests/CMakeLists.txt       |  2 +-
+ tests/battery.cpp          | 46 ++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 86 insertions(+), 12 deletions(-)
+ create mode 100644 tests/battery.cpp
+
+diff --git a/src/btop_shared.hpp b/src/btop_shared.hpp
+index f243cef..d520ece 100644
+--- a/src/btop_shared.hpp
++++ b/src/btop_shared.hpp
+@@ -264,6 +264,11 @@ namespace Cpu {
+ 	//* Get battery info from /sys
+ 	auto get_battery() -> tuple<int, float, long, string>;
+ 
++#if defined(__linux__)
++	//* Compute battery seconds to empty/full safely (returns -1 when unavailable/invalid)
++	auto compute_battery_seconds(std::string_view status, double level_now, double level_full, double rate_now) -> long;
++#endif
++
+ 	string trim_name(string);
+ }
+ 
+diff --git a/src/linux/btop_collect.cpp b/src/linux/btop_collect.cpp
+index e96514c..7e15b47 100644
+--- a/src/linux/btop_collect.cpp
++++ b/src/linux/btop_collect.cpp
+@@ -867,6 +867,28 @@ namespace Cpu {
+ 		bool use_power = true;
+ 	};
+ 
++	auto compute_battery_seconds(std::string_view status, double level_now, double level_full, double rate_now) -> long {
++		if (is_in(status, "full", "not charging")) return -1;
++		const double rate = abs(rate_now);
++		if (not std::isfinite(level_now) or not std::isfinite(level_full) or not std::isfinite(rate) or rate <= 0.0) {
++			return -1;
++		}
++		double raw_seconds = -1.0;
++		if (status == "charging") {
++			const double remaining = round(level_full - level_now);
++			if (remaining <= 0.0) return -1;
++			raw_seconds = round(remaining / rate * 3600.0);
++		}
++		else {
++			if (level_now <= 0.0) return -1;
++			raw_seconds = round(level_now / rate * 3600.0);
++		}
++		if (not std::isfinite(raw_seconds) or raw_seconds < 0.0 or raw_seconds >= static_cast<double>(numeric_limits<long>::max())) {
++			return -1;
++		}
++		return static_cast<long>(raw_seconds);
++	}
++
+ 	auto get_battery() -> tuple<int, float, long, string> {
+ 		if (not has_battery) return {0, 0, 0, ""};
+ 		static string auto_sel;
+@@ -994,18 +1016,18 @@ namespace Cpu {
+ 		}
+ 
+ 		//? Get seconds to empty
+-		if (not is_in(status, "charging", "full")) {
+-			if (b.use_energy_or_charge ) {
++		if (not is_in(status, "charging", "full", "not charging")) {
++			if (b.use_energy_or_charge) {
+ 				if (not b.power_now.empty()) {
+ 					try {
+-						seconds = abs(round(stod(readfile(b.energy_now, "0")) / stod(readfile(b.power_now, "1")) * 3600));
++						seconds = compute_battery_seconds(status, stod(readfile(b.energy_now, "0")), 0.0, stod(readfile(b.power_now, "0")));
+ 					}
+ 					catch (const std::invalid_argument&) { }
+ 					catch (const std::out_of_range&) { }
+ 				}
+ 				else if (not b.current_now.empty()) {
+ 					try {
+-						seconds = abs(round(stod(readfile(b.charge_now, "0")) / stod(readfile(b.current_now, "1")) * 3600));
++						seconds = compute_battery_seconds(status, stod(readfile(b.charge_now, "0")), 0.0, stod(readfile(b.current_now, "0")));
+ 					}
+ 					catch (const std::invalid_argument&) { }
+ 					catch (const std::out_of_range&) { }
+@@ -1014,27 +1036,28 @@ namespace Cpu {
+ 
+ 			if (seconds < 0 and fs::exists(b.base_dir / "time_to_empty")) {
+ 				try {
+-					seconds = stoll(readfile(b.base_dir / "time_to_empty", "0")) * 60;
++					const long long mins = stoll(readfile(b.base_dir / "time_to_empty", "0"));
++					if (mins > 0 and mins < numeric_limits<long>::max() / 60) {
++						seconds = static_cast<long>(mins * 60);
++					}
+ 				}
+ 				catch (const std::invalid_argument&) { }
+ 				catch (const std::out_of_range&) { }
+ 			}
+ 		}
+ 		//? Or get seconds to full
+-		else if(is_in(status, "charging")) {
+-			if (b.use_energy_or_charge ) {
++		else if (is_in(status, "charging")) {
++			if (b.use_energy_or_charge) {
+ 				if (not b.power_now.empty()) {
+ 					try {
+-						seconds = (round(stod(readfile(b.energy_full , "0")) - round(stod(readfile(b.energy_now, "0"))))
+-									/ abs(stod(readfile(b.power_now, "1"))) * 3600);
++						seconds = compute_battery_seconds(status, stod(readfile(b.energy_now, "0")), stod(readfile(b.energy_full, "0")), stod(readfile(b.power_now, "0")));
+ 					}
+ 					catch (const std::invalid_argument&) { }
+ 					catch (const std::out_of_range&) { }
+ 				}
+ 				else if (not b.current_now.empty()) {
+ 					try {
+-						seconds = (round(stod(readfile(b.charge_full , "0")) - stod(readfile(b.charge_now, "0")))
+-									/ std::abs(stod(readfile(b.current_now, "1"))) * 3600);
++						seconds = compute_battery_seconds(status, stod(readfile(b.charge_now, "0")), stod(readfile(b.charge_full, "0")), stod(readfile(b.current_now, "0")));
+ 					}
+ 					catch (const std::invalid_argument&) { }
+ 					catch (const std::out_of_range&) { }
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 7749948..b92a95c 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -13,7 +13,7 @@ add_library(libbtop_test)
+ target_include_directories(libbtop_test PUBLIC ${PROJECT_SOURCE_DIR}/src)
+ target_link_libraries(libbtop_test libbtop GTest::gtest_main)
+ 
+-add_executable(btop_test cpu_names.cpp tools.cpp agx_gpu.cpp cpu_sensors.cpp)
++add_executable(btop_test cpu_names.cpp tools.cpp agx_gpu.cpp cpu_sensors.cpp battery.cpp)
+ target_link_libraries(btop_test libbtop_test)
+ 
+ include(GoogleTest)
+diff --git a/tests/battery.cpp b/tests/battery.cpp
+new file mode 100644
+index 0000000..1ac184b
+--- /dev/null
++++ b/tests/battery.cpp
+@@ -0,0 +1,46 @@
++// SPDX-License-Identifier: Apache-2.0
++
++#include "btop_shared.hpp"
++
++#include <limits>
++
++#include <gtest/gtest.h>
++
++#if defined(__linux__)
++
++TEST(battery, not_charging_and_full_return_unavailable) {
++	EXPECT_EQ(Cpu::compute_battery_seconds("not charging", 47640000.0, 60070000.0, 0.0), -1);
++	EXPECT_EQ(Cpu::compute_battery_seconds("not charging", 47640000.0, 60070000.0, 5000000.0), -1);
++	EXPECT_EQ(Cpu::compute_battery_seconds("full", 60070000.0, 60070000.0, 0.0), -1);
++	EXPECT_EQ(Cpu::compute_battery_seconds("full", 60070000.0, 60070000.0, 5000000.0), -1);
++}
++
++TEST(battery, zero_and_non_finite_rate_do_not_overflow) {
++	constexpr double inf = std::numeric_limits<double>::infinity();
++	constexpr double nan = std::numeric_limits<double>::quiet_NaN();
++
++	EXPECT_EQ(Cpu::compute_battery_seconds("discharging", 47640000.0, 60070000.0, 0.0), -1);
++	EXPECT_EQ(Cpu::compute_battery_seconds("discharging", 47640000.0, 60070000.0, -0.0), -1);
++	EXPECT_EQ(Cpu::compute_battery_seconds("unknown", 47640000.0, 60070000.0, 0.0), -1);
++	EXPECT_EQ(Cpu::compute_battery_seconds("charging", 47640000.0, 60070000.0, 0.0), -1);
++	EXPECT_EQ(Cpu::compute_battery_seconds("discharging", 47640000.0, 60070000.0, 1e-300), -1);
++	EXPECT_EQ(Cpu::compute_battery_seconds("discharging", 1e20, 1e20, 1.0), -1);
++	EXPECT_EQ(Cpu::compute_battery_seconds("discharging", nan, 60070000.0, 5000000.0), -1);
++	EXPECT_EQ(Cpu::compute_battery_seconds("discharging", 47640000.0, 60070000.0, inf), -1);
++}
++
++TEST(battery, discharging_and_charging_compute_expected_seconds) {
++	// 47.64 Wh / 9.528 W = 5.0 h = 18000 s
++	EXPECT_EQ(Cpu::compute_battery_seconds("discharging", 47640000.0, 0.0, 9528000.0), 18000);
++	// Negative discharging current/power uses magnitude
++	EXPECT_EQ(Cpu::compute_battery_seconds("discharging", 47640000.0, 0.0, -9528000.0), 18000);
++	// Unknown status with live draw still reports time to empty
++	EXPECT_EQ(Cpu::compute_battery_seconds("unknown", 47640000.0, 0.0, 9528000.0), 18000);
++	// Charging: (60.07 - 47.64) Wh / 24.86 W = 0.5 h = 1800 s
++	EXPECT_EQ(Cpu::compute_battery_seconds("charging", 47640000.0, 60070000.0, 24860000.0), 1800);
++	// Already at or above full
++	EXPECT_EQ(Cpu::compute_battery_seconds("charging", 60070000.0, 60070000.0, 24860000.0), -1);
++	EXPECT_EQ(Cpu::compute_battery_seconds("charging", 61000000.0, 60070000.0, 24860000.0), -1);
++}
++
++#endif
+-- 
+2.98.0
+

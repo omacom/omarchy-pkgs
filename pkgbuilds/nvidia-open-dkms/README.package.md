@@ -1,6 +1,6 @@
 # NVIDIA open kernel modules (DKMS)
 
-NVIDIA's open kernel modules as DKMS sources, for aarch64 and x86_64, with N1x display fixes on ARM. Machines on `linux-omarchy`, `linux-omarchy-eevdf` or `linux-omarchy-muqss` get these modules prebuilt from their kernel recipe as `linux-omarchy-nvidia-open`, `linux-omarchy-eevdf-nvidia-open` or `linux-omarchy-muqss-nvidia-open` instead; this package is for any other kernel. Based on
+NVIDIA's open kernel modules as DKMS sources, for aarch64 and x86_64, with N1x display fixes on ARM. Machines on `linux-omarchy` or `linux-omarchy-eevdf` get these modules prebuilt from their kernel recipe as `linux-omarchy-nvidia-open` or `linux-omarchy-eevdf-nvidia-open` instead; this package is for any other kernel. Based on
 [Arch's DKMS recipe](https://gitlab.archlinux.org/archlinux/packaging/packages/nvidia-utils/-/commit/f9ae10b379f8b1d0832ec92bca1c12072aa123e9).
 It used to carry Martin Stark's
 [NVIDIA PR #1359](https://github.com/NVIDIA/open-gpu-kernel-modules/pull/1359)
@@ -60,6 +60,27 @@ resume on N1x laptops. Keep it until NVIDIA excludes GB20B upstream.
 And `0011-publish-display-events-without-waiting-for-drm-locks.patch` ([NVIDIA/open-gpu-kernel-modules#1572](https://github.com/NVIDIA/open-gpu-kernel-modules/pull/1572), fixing [#1361](https://github.com/NVIDIA/open-gpu-kernel-modules/issues/1361)):
 in 620.73.04+ (still present in 620.85.02) a blocking atomic commit (DPMS off/on, suspend resume, hotplug) holds `mode_config.connection_mutex` while waiting up to 3 seconds for `NVKMS_EVENT_TYPE_FLIP_OCCURRED` from the `nvidia-modeset/` event thread, while `nv_drm_handle_content_protection_event_work` takes `mode_config.mutex` and waits on `connection_mutex`, and the event thread itself takes `mode_config.mutex` in its display/CP handlers — deadlocking the event thread until the 3-second flip timeout expires and fires the `nv_flip == NULL` warning. Moving connector content-protection state onto a dedicated `cp_lock` (`connection_mutex -> cp_lock`) keeps the event thread free of DRM locks. Carried on both architectures (`source`); keep it until NVIDIA merges the fix upstream.
 
+And `0012-fix-dsc-correct-rc-parameter-tables-vesa-dsc-1.1.patch`:
+corrects `minqp444_8b`, `maxqp444_8b`, and `ofs_und8` RC parameter table entries at 8 bpc / 8.0 bpp in `src/common/modeset/timing/nvt_dsc_pps.c` to match VESA DSC 1.1 Table E-5, fixing block/tile artifacts on strict VESA-compliant DSC sinks. Carried on both architectures (`source`).
+
+And `0013-fix-dp-add-bigscreen-beyond-vr-headset-war.patch`:
+adds the Bigscreen Beyond VR headset (`0x2709:0x1234`) to `src/common/displayport/src/dp_wardatabase.cpp`, forcing 4-lane HBR2 to avoid intermittent link-training failures at 3840x1920@90Hz DSC. Carried on both architectures (`source`).
+
+And `0014-fix-rmapi-insert-dma-mapping-before-devmemorytable.patch` ([NVIDIA/open-gpu-kernel-modules#1542](https://github.com/NVIDIA/open-gpu-kernel-modules/pull/1542), fixing [#1540](https://github.com/NVIDIA/open-gpu-kernel-modules/issues/1540), via CachyOS `3fb943321130`):
+inserts the DMA mapping into `pDmaMappingList` before `DevMemoryTable` in `intermapRegisterDmaMapping()`, preventing a failed `btreeInsert()` from unlinking a live `VirtualMemory` entry (`btreeUnlink` NULL dereference or tree-cycle deadlock on the RM API lock). Carried on both architectures (`source`).
+
+And `0015-nvidia-drm-check-sync-file-create-for-null.patch` ([NVIDIA/open-gpu-kernel-modules#1711](https://github.com/NVIDIA/open-gpu-kernel-modules/pull/1711), fixing [#1601](https://github.com/NVIDIA/open-gpu-kernel-modules/issues/1601)):
+checks `sync == NULL` instead of `IS_ERR(sync)` after `sync_file_create()` in `nv_drm_create_sync_file()`, releasing the reserved file descriptor and returning `-ENOMEM` instead of dereferencing NULL on file allocation failure. Carried on both architectures (`source`).
+
+And `0016-nvidia-drm-allow-vmalloc-fallback-atomic-state.patch` ([NVIDIA/open-gpu-kernel-modules#1525](https://github.com/NVIDIA/open-gpu-kernel-modules/pull/1525), `ac3d0691c20d`):
+allocates and frees `struct nv_drm_atomic_state` with `kvzalloc()`/`kvfree()` so high-order modeset allocations fall back to vmalloc under fragmentation instead of triggering false OOM kills. Carried on both architectures (`source`).
+
+And `0017-nvidia-free-gsp-tsg-when-channel-group-construction-fails.patch` ([NVIDIA/open-gpu-kernel-modules#1398](https://github.com/NVIDIA/open-gpu-kernel-modules/pull/1398), fixing [#1379](https://github.com/NVIDIA/open-gpu-kernel-modules/issues/1379) and [#1408](https://github.com/NVIDIA/open-gpu-kernel-modules/issues/1408)):
+frees the allocated GSP/host TSG in the `kchangrpapiConstruct_IMPL()` failure path when a later step such as `ctxBufPoolReserve()` fails on VRAM exhaustion, preventing `NV_ERR_STATE_IN_USE` and `NV_ERR_INSERT_DUPLICATE_NAME` lockouts. Carried on both architectures (`source`).
+
+And `0018-nvidia-drm-check-state-before-put-in-revoke-modeset-permission.patch` ([NVIDIA/open-gpu-kernel-modules#1280](https://github.com/NVIDIA/open-gpu-kernel-modules/pull/1280)):
+guards `nv_drm_atomic_state_base_put(state)` with `if (state)` at the `done:` label of `nv_drm_revoke_modeset_permission()` so an allocation failure in `nv_drm_atomic_state_base_alloc()` under memory pressure releases modeset locks without dereferencing NULL in `kref_put()`. Carried on both architectures (`source`).
+
 Patches `0003`–`0010` are carried for ARM only (`source_aarch64`).
 
-Requires `[omarchy]` before `[extra]` and the matching `nvidia-utils` version. Omarchy carries the driver on both architectures; `nvidia-utils`'s README says why and what a driver update changes. The `linux-omarchy` recipes (x86_64 and aarch64), `linux-omarchy-eevdf` and `linux-omarchy-muqss` build the same driver into their prebuilt modules, copying the shared patches (and, for `linux-omarchy-aarch64`, the ARM patches) with an `nvidia-` prefix: update them in the same change (`tests/nvidia-open-lockstep.sh` checks them).
+Requires `[omarchy]` before `[extra]` and the matching `nvidia-utils` version. Omarchy carries the driver on both architectures; `nvidia-utils`'s README says why and what a driver update changes. The `linux-omarchy` recipes (x86_64 and aarch64) and `linux-omarchy-eevdf` build the same driver into their prebuilt modules, copying the shared patches (and, for `linux-omarchy-aarch64`, the ARM patches) with an `nvidia-` prefix: update them in the same change (`tests/nvidia-open-lockstep.sh` checks them).

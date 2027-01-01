@@ -1245,5 +1245,118 @@ class WorldSimTests(unittest.TestCase):
                 f"expected leaf-c undeclared-missing failure: {res_alpm_bad['failures']}",
             )
 
+
+    def test_rebuild_in_pr_never_deferred_on_edge(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ws-in-pr-") as td:
+            root = Path(td)
+            before, after, meta, pool = root / "before", root / "after", root / "pkgbuilds", root / "pool"
+            for d in (before, after, meta, pool):
+                d.mkdir()
+            make_metadata(meta, "linux-omarchy-aarch64", {"source": "local"})
+            make_metadata(meta, "linux-omarchy-dtbs", {"source": "local", "rebuild_on": ["linux-omarchy-aarch64"], "rebuild_in_pr": True})
+            make_metadata(meta, "linux-omarchy-efi-signed", {"source": "local", "rebuild_on": ["linux-omarchy-aarch64", "linux-omarchy-dtbs"], "rebuild_in_pr": True})
+            make_pkg_archive(pool / "linux-omarchy-dtbs-7.3-176-aarch64.pkg.tar.zst", "linux-omarchy-dtbs", "7.3-176", installed={"linux-omarchy": "7.3.8-18"})
+            make_pkg_archive(pool / "linux-omarchy-efi-signed-7.3-24-aarch64.pkg.tar.zst", "linux-omarchy-efi-signed", "7.3-24",
+                             installed={"linux-omarchy": "7.3.8-18", "linux-omarchy-dtbs": "7.3-176"})
+            for d, kver in ((before, "7.3.8-18"), (after, "7.3.8-19")):
+                for db in ("core.db", "extra.db", "alarm.db"):
+                    make_repo_db(d / db, [])
+                make_repo_db(d / "omarchy.db", [
+                    {"name": "linux-omarchy", "base": "linux-omarchy-aarch64", "version": kver, "arch": "aarch64"},
+                    {"name": "linux-omarchy-dtbs", "base": "linux-omarchy-dtbs", "version": "7.3-176", "arch": "aarch64", "depends": ["linux-omarchy>=7.3.8-18"]},
+                    {"name": "linux-omarchy-efi-signed", "base": "linux-omarchy-efi-signed", "version": "7.3-24", "arch": "aarch64", "depends": ["linux-omarchy=7.3.8-18"]},
+                ])
+            rc, res, err = run_sim("--arch", "aarch64", "--before-dir", str(before), "--after-dir", str(after),
+                                   "--pkgbuilds-dir", str(meta), "--pkg-dir", str(pool), "--skip-files", "--allow-pending-rebuilds")
+            self.assertEqual(rc, 1, f"rebuild_in_pr skew must FAIL: rc={rc} err={err} res={res}")
+            self.assertEqual(res.get("pending_rebuilds", []), [])
+            fail_keys = {f["key"] for f in res.get("failures", [])}
+            self.assertTrue(any(k.startswith("alpm-install:linux-omarchy-efi-signed:") for k in fail_keys), fail_keys)
+            self.assertIn("rebuild-abi:linux-omarchy-efi-signed:linux-omarchy:7.3.8-18->7.3.8-19", fail_keys)
+            self.assertIn("rebuild-abi:linux-omarchy-dtbs:linux-omarchy:7.3.8-18->7.3.8-19", fail_keys)
+
+
+    def test_allow_pending_rebuilds_requires_trigger_in_after(self) -> None:
+        """Unpublishing a shadowed trigger defers rebuild_on consumers, but removing the last provider fails closed."""
+        with tempfile.TemporaryDirectory(prefix="ws-unpub-trig-") as td:
+            root = Path(td)
+            before, after, meta = root / "before", root / "after", root / "pkgbuilds"
+            for d in (before, after, meta):
+                d.mkdir()
+            make_metadata(meta, "only-omarchy", {"source": "local"})
+            make_metadata(meta, "consumer-only", {"source": "local", "rebuild_on": ["only-omarchy"]})
+            make_metadata(meta, "shadow-lib", {"source": "local"})
+            make_metadata(meta, "consumer-shadow", {"source": "local", "rebuild_on": ["shadow-lib"]})
+
+            # Case 1: removing the last provider of only-omarchy must FAIL even with --allow-pending-rebuilds.
+            for d in (before, after):
+                make_repo_db(d / "core.db", self._base_core())
+                make_repo_db(d / "extra.db", [])
+                make_repo_db(d / "multilib.db", [])
+            make_repo_db(before / "omarchy.db", [
+                {"name": "only-omarchy", "version": "1.0-1"},
+                {"name": "consumer-only", "version": "1.0-1", "depends": ["only-omarchy"]},
+            ])
+            make_repo_db(after / "omarchy.db", [
+                {"name": "consumer-only", "version": "1.0-1", "depends": ["only-omarchy"]},
+            ])
+            rc_gone, res_gone, err_gone = run_sim(
+                "--arch", "x86_64", "--before-dir", str(before), "--after-dir", str(after),
+                "--pkgbuilds-dir", str(meta), "--skip-files", "--skip-rebuild-abi", "--allow-pending-rebuilds",
+            )
+            self.assertEqual(rc_gone, 1, f"removing last provider must FAIL: rc={rc_gone} err={err_gone} res={res_gone}")
+            self.assertTrue(any("consumer-only" in f["package"] for f in res_gone["failures"]), res_gone["failures"])
+
+            # Case 2: retiring a shadow that still exists in [core] defers its rebuild_on consumer on edge.
+            for d in (before, after):
+                make_repo_db(d / "core.db", self._base_core() + [{"name": "shadow-lib", "version": "2.0-1"}])
+            make_repo_db(before / "omarchy.db", [
+                {"name": "shadow-lib", "version": "1.0-1.1"},
+                {"name": "consumer-shadow", "version": "1.0-1", "depends": ["shadow-lib=1.0-1.1"]},
+            ])
+            make_repo_db(after / "omarchy.db", [
+                {"name": "consumer-shadow", "version": "1.0-1", "depends": ["shadow-lib=1.0-1.1"]},
+            ])
+            rc_sh, res_sh, err_sh = run_sim(
+                "--arch", "x86_64", "--before-dir", str(before), "--after-dir", str(after),
+                "--pkgbuilds-dir", str(meta), "--skip-files", "--skip-rebuild-abi", "--allow-pending-rebuilds",
+            )
+            self.assertEqual(rc_sh, 0, f"retiring shadow with core fallback must PASS: rc={rc_sh} err={err_sh} res={res_sh}")
+            self.assertTrue(res_sh.get("pending_rebuilds"), res_sh)
+
+            # Case 3: retiring a shadow that solely provided a virtual symbol must FAIL.
+            for d in (before, after):
+                make_repo_db(d / "core.db", self._base_core() + [{"name": "shadow-lib", "version": "2.0-1"}])
+            make_repo_db(before / "omarchy.db", [
+                {"name": "shadow-lib", "version": "1.0-1.1", "provides": ["legacy-api"]},
+                {"name": "consumer-shadow", "version": "1.0-1", "depends": ["legacy-api"]},
+            ])
+            make_repo_db(after / "omarchy.db", [
+                {"name": "consumer-shadow", "version": "1.0-1", "depends": ["legacy-api"]},
+            ])
+            rc_prov, res_prov, err_prov = run_sim(
+                "--arch", "x86_64", "--before-dir", str(before), "--after-dir", str(after),
+                "--pkgbuilds-dir", str(meta), "--skip-files", "--skip-rebuild-abi", "--allow-pending-rebuilds",
+            )
+            self.assertEqual(rc_prov, 1, f"retiring shadow that drops sole virtual provides must FAIL: rc={rc_prov} err={err_prov} res={res_prov}")
+            self.assertTrue(any("consumer-shadow" in f["package"] for f in res_prov["failures"]), res_prov["failures"])
+
+            # Case 4: retiring a shadow when core is still older (downgrade) must NOT defer consumer.
+            for d in (before, after):
+                make_repo_db(d / "core.db", self._base_core() + [{"name": "shadow-lib", "version": "1.0-1"}])
+            make_repo_db(before / "omarchy.db", [
+                {"name": "shadow-lib", "version": "1.0-1.1"},
+                {"name": "consumer-shadow", "version": "1.0-1", "depends": ["shadow-lib=1.0-1.1"]},
+            ])
+            make_repo_db(after / "omarchy.db", [
+                {"name": "consumer-shadow", "version": "1.0-1", "depends": ["shadow-lib=1.0-1.1"]},
+            ])
+            rc_down, res_down, err_down = run_sim(
+                "--arch", "x86_64", "--before-dir", str(before), "--after-dir", str(after),
+                "--pkgbuilds-dir", str(meta), "--skip-files", "--skip-rebuild-abi", "--allow-pending-rebuilds",
+            )
+            self.assertEqual(rc_down, 1, f"retiring shadow onto older core version must FAIL: rc={rc_down} err={err_down} res={res_down}")
+            self.assertTrue(any("consumer-shadow" in f["package"] for f in res_down["failures"]), res_down["failures"])
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

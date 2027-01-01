@@ -127,3 +127,23 @@ rc=0
 out=$(PKGBUILDS_DIR="$lane_root" packages_for_upstream_sync bogus 2>&1) || rc=$?
 [[ $rc -eq 2 && $out == *"invalid lane: bogus"* ]] &&
   pass "packages_for_upstream_sync rejects invalid lane" || fail "unexpected invalid lane result (rc=$rc): $out"
+
+# rebuild_in_pr validation
+review in-pr-ok '{"source": "local", "rebuild_on": ["linux-omarchy-aarch64"], "rebuild_in_pr": true}' >/dev/null &&
+  pass "rebuild_in_pr with rebuild_on is fine" || fail "rebuild_in_pr with rebuild_on refused"
+out=$(review in-pr-string '{"source": "local", "rebuild_on": ["linux-omarchy-aarch64"], "rebuild_in_pr": "yes"}') && fail "string rebuild_in_pr accepted"
+[[ $out == *"rebuild_in_pr"*"must be boolean"* ]] && pass "rebuild_in_pr must be boolean" || fail "unexpected message: $out"
+out=$(review in-pr-notriggers '{"source": "local", "rebuild_in_pr": true}') && fail "rebuild_in_pr without rebuild_on accepted"
+[[ $out == *"rebuild_in_pr"*"requires rebuild_on"* ]] && pass "rebuild_in_pr requires rebuild_on" || fail "unexpected message: $out"
+out=$(review in-pr-review '{"source": "local", "rebuild_on": ["linux-omarchy-aarch64"], "rebuild_in_pr": true, "review": true}') && fail "rebuild_in_pr with review accepted"
+[[ $out == *"rebuild_in_pr"*"cannot also set review"* ]] && pass "rebuild_in_pr with review is refused" || fail "unexpected message: $out"
+
+# Scoped container user-namespace allowlist
+package_needs_userns aurora-flatpak-gl && pass "aurora-flatpak-gl is allowlisted for container user namespaces" ||
+  fail "aurora-flatpak-gl was not allowlisted for container user namespaces"
+for pkg in hyprland mesa-aurora aurora-flatpak-gl-extra ""; do
+  if package_needs_userns "$pkg"; then
+    fail "unexpected package allowlisted for container user namespaces: '$pkg'"
+  fi
+done
+pass "ordinary packages are excluded from container user namespaces"

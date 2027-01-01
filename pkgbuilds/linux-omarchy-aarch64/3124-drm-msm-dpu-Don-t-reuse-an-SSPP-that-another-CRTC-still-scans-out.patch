@@ -1,0 +1,363 @@
+From d793074f251964e8c57aed4f32f736da3b88695d Mon Sep 17 00:00:00 2001
+From: Birk Skyum <birk.skyum@pm.me>
+Date: Thu, 24 Dec 2026 00:22:25 +0100
+Subject: [PATCH] drm/msm/dpu: Don't reuse an SSPP that another CRTC still
+ scans out
+
+With virtual planes an SSPP is free for any CRTC as soon as the commit
+that lets go of it has been checked. CRTCs flip independently though, so
+the CRTC that had it keeps scanning it out until its own next vblank, and
+reprogramming it for another CRTC in the meantime corrupts that frame.
+
+Moving the cursor between two displays does this: both cursor planes are
+visible while the cursor overlaps the edge, and when the first display
+drops its plane, the second takes the lower SSPP that has just come free.
+On a Samsung Galaxy Book4 Edge 16 with a 60 Hz monitor on HDMI and the
+120 Hz panel, the panel took the monitor's cursor SSPP 1.5 to 6.7 ms after
+its release in all 8 recorded crossings. A band of the monitor flashed
+dark. It doesn't with a software cursor.
+
+Keep the commit that released each SSPP in the global state, prefer SSPPs
+whose release has flipped, and if there is none wait for the flip before
+programming the hardware, like vc4 does for its HVS channels.
+
+Fixes: 774bcfb73176 ("drm/msm/dpu: add support for virtual planes")
+---
+ drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c | 105 ++++++++++++++++++++++++
+ drivers/gpu/drm/msm/disp/dpu1/dpu_kms.h |   5 ++
+ drivers/gpu/drm/msm/disp/dpu1/dpu_rm.c  |  48 +++++++++--
+ drivers/gpu/drm/msm/msm_atomic.c        |  14 ++++
+ drivers/gpu/drm/msm/msm_drv.h           |   1 +
+ drivers/gpu/drm/msm/msm_kms.c           |   1 +
+ drivers/gpu/drm/msm/msm_kms.h           |  17 ++++
+ 7 files changed, 184 insertions(+), 7 deletions(-)
+
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
+index d4cc2c001..7601510fa 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
+@@ -349,11 +349,16 @@ static struct drm_private_state *
+ dpu_kms_global_duplicate_state(struct drm_private_obj *obj)
+ {
+ 	struct dpu_global_state *state;
++	int i;
+ 
+ 	state = kmemdup(obj->state, sizeof(*state), GFP_KERNEL);
+ 	if (!state)
+ 		return NULL;
+ 
++	for (i = 0; i < ARRAY_SIZE(state->sspp_release); i++)
++		if (state->sspp_release[i])
++			drm_crtc_commit_get(state->sspp_release[i]);
++
+ 	__drm_atomic_helper_private_obj_duplicate_state(obj, &state->base);
+ 
+ 	return &state->base;
+@@ -363,6 +368,11 @@ static void dpu_kms_global_destroy_state(struct drm_private_obj *obj,
+ 				      struct drm_private_state *state)
+ {
+ 	struct dpu_global_state *dpu_state = to_dpu_global_state(state);
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(dpu_state->sspp_release); i++)
++		if (dpu_state->sspp_release[i])
++			drm_crtc_commit_put(dpu_state->sspp_release[i]);
+ 
+ 	kfree(dpu_state);
+ }
+@@ -405,6 +415,99 @@ static void dpu_kms_global_obj_fini(struct dpu_kms *dpu_kms)
+ 	drm_atomic_private_obj_fini(&dpu_kms->global_state);
+ }
+ 
++/*
++ * CRTCs flip independently, so an SSPP that one of them has let go of is still
++ * scanned out until that commit reaches its vblank. Remember the commit, for
++ * whichever CRTC takes the SSPP next.
++ */
++static void dpu_kms_setup_commit(struct msm_kms *kms, struct drm_atomic_commit *state)
++{
++	struct dpu_kms *dpu_kms = to_dpu_kms(kms);
++	struct drm_private_state *old_priv, *new_priv;
++	struct dpu_global_state *old_state, *new_state;
++	struct drm_crtc_state *crtc_state;
++	struct drm_crtc *crtc;
++	int i, j;
++
++	old_priv = drm_atomic_get_old_private_obj_state(state, &dpu_kms->global_state);
++	new_priv = drm_atomic_get_new_private_obj_state(state, &dpu_kms->global_state);
++	if (!old_priv || !new_priv)
++		return;
++
++	old_state = to_dpu_global_state(old_priv);
++	new_state = to_dpu_global_state(new_priv);
++
++	for (i = 0; i < ARRAY_SIZE(new_state->sspp_release); i++) {
++		uint32_t old_id = old_state->sspp_to_crtc_id[i];
++
++		if (old_id == new_state->sspp_to_crtc_id[i])
++			continue;
++
++		if (new_state->sspp_release[i]) {
++			drm_crtc_commit_put(new_state->sspp_release[i]);
++			new_state->sspp_release[i] = NULL;
++		}
++
++		if (!old_id || new_state->sspp_to_crtc_id[i])
++			continue;
++
++		for_each_new_crtc_in_state(state, crtc, crtc_state, j) {
++			if (crtc->base.id != old_id || !crtc_state->commit)
++				continue;
++
++			new_state->sspp_release[i] = drm_crtc_commit_get(crtc_state->commit);
++			break;
++		}
++	}
++}
++
++/*
++ * dpu_rm_reserve_sspp() avoids SSPPs that another CRTC may still scan out. When
++ * it had to take one anyway, wait for that CRTC to flip away from it.
++ *
++ * Commits on other CRTCs can overtake this one, and the next one to change the
++ * global state frees the state this one swapped in. Only the old state is this
++ * commit's own by now, so take the new assignment from the planes.
++ */
++static void dpu_kms_wait_dependencies(struct msm_kms *kms, struct drm_atomic_commit *state)
++{
++	struct dpu_kms *dpu_kms = to_dpu_kms(kms);
++	struct drm_private_state *old_priv;
++	struct dpu_global_state *old_state;
++	struct drm_plane_state *plane_state;
++	struct drm_plane *plane;
++	int i, j;
++
++	old_priv = drm_atomic_get_old_private_obj_state(state, &dpu_kms->global_state);
++	if (!old_priv)
++		return;
++
++	old_state = to_dpu_global_state(old_priv);
++
++	for_each_new_plane_in_state(state, plane, plane_state, i) {
++		struct dpu_plane_state *pstate = to_dpu_plane_state(plane_state);
++
++		if (!plane_state->crtc || !plane_state->visible)
++			continue;
++
++		for (j = 0; j < PIPES_PER_PLANE; j++) {
++			struct dpu_hw_sspp *sspp = pstate->pipe[j].sspp;
++			struct drm_crtc_commit *commit;
++
++			if (!sspp)
++				continue;
++
++			commit = old_state->sspp_release[sspp->idx - SSPP_NONE];
++			if (!commit || commit->crtc == plane_state->crtc)
++				continue;
++
++			if (drm_crtc_commit_wait(commit))
++				DPU_ERROR("timed out waiting for SSPP %d\n",
++					  sspp->idx - SSPP_NONE);
++		}
++	}
++}
++
+ static int dpu_kms_parse_data_bus_icc_path(struct dpu_kms *dpu_kms)
+ {
+ 	struct icc_path *path0;
+@@ -1125,6 +1228,8 @@ static const struct msm_kms_funcs kms_funcs = {
+ 	.enable_commit   = dpu_kms_enable_commit,
+ 	.disable_commit  = dpu_kms_disable_commit,
+ 	.check_mode_changed = dpu_kms_check_mode_changed,
++	.setup_commit    = dpu_kms_setup_commit,
++	.wait_dependencies = dpu_kms_wait_dependencies,
+ 	.flush_commit    = dpu_kms_flush_commit,
+ 	.wait_flush      = dpu_kms_wait_flush,
+ 	.complete_commit = dpu_kms_complete_commit,
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.h b/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.h
+index fcfd78b01..039f49708 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.h
+@@ -140,6 +140,11 @@ struct dpu_global_state {
+ 	uint32_t cdm_to_crtc_id;
+ 
+ 	uint32_t sspp_to_crtc_id[SSPP_MAX - SSPP_NONE];
++	/*
++	 * The commit with which the last CRTC to use an SSPP let go of it. Its
++	 * hardware may scan the SSPP out until that commit has flipped.
++	 */
++	struct drm_crtc_commit *sspp_release[SSPP_MAX - SSPP_NONE];
+ 	uint32_t cwb_to_crtc_id[CWB_MAX - CWB_0];
+ };
+ 
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_rm.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_rm.c
+index f021cdf54..6aa55fee1 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_rm.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_rm.c
+@@ -785,11 +785,33 @@ int dpu_rm_reserve(
+ 	return ret;
+ }
+ 
++/* Whether another CRTC may still scan out an SSPP that is free in this state */
++static bool dpu_rm_sspp_is_busy(struct dpu_global_state *global_state,
++				struct drm_crtc *crtc, int i)
++{
++	struct drm_crtc_commit *commit = global_state->sspp_release[i];
++	struct drm_private_state *old_priv;
++	uint32_t old_id;
++
++	if (commit && commit->crtc != crtc && !completion_done(&commit->flip_done))
++		return true;
++
++	/* Let go of by another CRTC in this very commit */
++	old_priv = drm_atomic_get_old_private_obj_state(global_state->base.state,
++							global_state->base.obj);
++	if (!old_priv)
++		return false;
++
++	old_id = to_dpu_global_state(old_priv)->sspp_to_crtc_id[i];
++
++	return old_id && old_id != crtc->base.id;
++}
++
+ static struct dpu_hw_sspp *dpu_rm_try_sspp(struct dpu_rm *rm,
+ 					   struct dpu_global_state *global_state,
+ 					   struct drm_crtc *crtc,
+ 					   struct dpu_rm_sspp_requirements *reqs,
+-					   unsigned int type)
++					   unsigned int type, bool allow_busy)
+ {
+ 	uint32_t crtc_id = crtc->base.id;
+ 	struct dpu_hw_sspp *hw_sspp;
+@@ -802,6 +824,9 @@ static struct dpu_hw_sspp *dpu_rm_try_sspp(struct dpu_rm *rm,
+ 		if (global_state->sspp_to_crtc_id[i])
+ 			continue;
+ 
++		if (!allow_busy && dpu_rm_sspp_is_busy(global_state, crtc, i))
++			continue;
++
+ 		hw_sspp = rm->hw_sspp[i];
+ 
+ 		if (hw_sspp->cap->type != type)
+@@ -834,6 +859,9 @@ static struct dpu_hw_sspp *dpu_rm_try_sspp(struct dpu_rm *rm,
+  * @global_state: private global state
+  * @crtc: DRM CRTC handle
+  * @reqs: SSPP required features
++ *
++ * Prefer an SSPP that no other CRTC may still scan out, so that the commit does
++ * not have to wait for that CRTC's vblank. See dpu_kms_wait_dependencies().
+  */
+ struct dpu_hw_sspp *dpu_rm_reserve_sspp(struct dpu_rm *rm,
+ 					struct dpu_global_state *global_state,
+@@ -841,13 +869,19 @@ struct dpu_hw_sspp *dpu_rm_reserve_sspp(struct dpu_rm *rm,
+ 					struct dpu_rm_sspp_requirements *reqs)
+ {
+ 	struct dpu_hw_sspp *hw_sspp = NULL;
++	int busy;
+ 
+-	if (!reqs->scale && !reqs->yuv)
+-		hw_sspp = dpu_rm_try_sspp(rm, global_state, crtc, reqs, SSPP_TYPE_DMA);
+-	if (!hw_sspp && !reqs->yuv)
+-		hw_sspp = dpu_rm_try_sspp(rm, global_state, crtc, reqs, SSPP_TYPE_RGB);
+-	if (!hw_sspp)
+-		hw_sspp = dpu_rm_try_sspp(rm, global_state, crtc, reqs, SSPP_TYPE_VIG);
++	for (busy = 0; busy <= 1 && !hw_sspp; busy++) {
++		if (!reqs->scale && !reqs->yuv)
++			hw_sspp = dpu_rm_try_sspp(rm, global_state, crtc, reqs,
++						  SSPP_TYPE_DMA, busy);
++		if (!hw_sspp && !reqs->yuv)
++			hw_sspp = dpu_rm_try_sspp(rm, global_state, crtc, reqs,
++						  SSPP_TYPE_RGB, busy);
++		if (!hw_sspp)
++			hw_sspp = dpu_rm_try_sspp(rm, global_state, crtc, reqs,
++						  SSPP_TYPE_VIG, busy);
++	}
+ 
+ 	return hw_sspp;
+ }
+diff --git a/drivers/gpu/drm/msm/msm_atomic.c b/drivers/gpu/drm/msm/msm_atomic.c
+index e88ab6c70..d93696a52 100644
+--- a/drivers/gpu/drm/msm/msm_atomic.c
++++ b/drivers/gpu/drm/msm/msm_atomic.c
+@@ -198,6 +198,17 @@ int msm_atomic_check(struct drm_device *dev, struct drm_atomic_commit *state)
+ 	return drm_atomic_helper_check(dev, state);
+ }
+ 
++int msm_atomic_commit_setup(struct drm_atomic_commit *state)
++{
++	struct msm_drm_private *priv = state->dev->dev_private;
++	struct msm_kms *kms = priv->kms;
++
++	if (kms->funcs->setup_commit)
++		kms->funcs->setup_commit(kms, state);
++
++	return 0;
++}
++
+ void msm_atomic_commit_tail(struct drm_atomic_commit *state)
+ {
+ 	struct drm_device *dev = state->dev;
+@@ -209,6 +220,9 @@ void msm_atomic_commit_tail(struct drm_atomic_commit *state)
+ 
+ 	trace_msm_atomic_commit_tail_start(async, crtc_mask);
+ 
++	if (kms->funcs->wait_dependencies)
++		kms->funcs->wait_dependencies(kms, state);
++
+ 	kms->funcs->enable_commit(kms);
+ 
+ 	/*
+diff --git a/drivers/gpu/drm/msm/msm_drv.h b/drivers/gpu/drm/msm/msm_drv.h
+index 4e3ab66a3..9ecbeb1a5 100644
+--- a/drivers/gpu/drm/msm/msm_drv.h
++++ b/drivers/gpu/drm/msm/msm_drv.h
+@@ -210,6 +210,7 @@ struct msm_pending_timer;
+ int msm_atomic_init_pending_timer(struct msm_pending_timer *timer,
+ 		struct msm_kms *kms, int crtc_idx);
+ void msm_atomic_destroy_pending_timer(struct msm_pending_timer *timer);
++int msm_atomic_commit_setup(struct drm_atomic_commit *state);
+ void msm_atomic_commit_tail(struct drm_atomic_commit *state);
+ int msm_atomic_check(struct drm_device *dev, struct drm_atomic_commit *state);
+ struct drm_atomic_commit *msm_atomic_state_alloc(struct drm_device *dev);
+diff --git a/drivers/gpu/drm/msm/msm_kms.c b/drivers/gpu/drm/msm/msm_kms.c
+index c0a10f63d..0c8276c9c 100644
+--- a/drivers/gpu/drm/msm/msm_kms.c
++++ b/drivers/gpu/drm/msm/msm_kms.c
+@@ -28,6 +28,7 @@ static const struct drm_mode_config_funcs mode_config_funcs = {
+ };
+ 
+ static const struct drm_mode_config_helper_funcs mode_config_helper_funcs = {
++	.atomic_commit_setup = msm_atomic_commit_setup,
+ 	.atomic_commit_tail = msm_atomic_commit_tail,
+ };
+ 
+diff --git a/drivers/gpu/drm/msm/msm_kms.h b/drivers/gpu/drm/msm/msm_kms.h
+index dd91b052a..a19c9b222 100644
+--- a/drivers/gpu/drm/msm/msm_kms.h
++++ b/drivers/gpu/drm/msm/msm_kms.h
+@@ -71,6 +71,23 @@ struct msm_kms_funcs {
+ 	 */
+ 	int (*check_mode_changed)(struct msm_kms *kms, struct drm_atomic_commit *state);
+ 
++	/**
++	 * @setup_commit:
++	 *
++	 * Optional. Called with the commit's per-CRTC &drm_crtc_commit set up
++	 * and before its state is swapped in, to track resources that move
++	 * between CRTCs.
++	 */
++	void (*setup_commit)(struct msm_kms *kms, struct drm_atomic_commit *state);
++
++	/**
++	 * @wait_dependencies:
++	 *
++	 * Optional. Wait for other CRTCs' commits that this one depends on.
++	 * Called without the CRTC locks, before any hardware access.
++	 */
++	void (*wait_dependencies)(struct msm_kms *kms, struct drm_atomic_commit *state);
++
+ 	/**
+ 	 * Prepare for atomic commit.  This is called after any previous
+ 	 * (async or otherwise) commit has completed.
+-- 
+2.98.0
