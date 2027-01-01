@@ -100,8 +100,27 @@ printf 'PASS: an unscoped aarch64 plan builds chromium only in the x86_64 builde
 cat > "$TEST_ROOT/server.py" <<'PY'
 import functools, http.server, os, sys, time
 
+recovering = set()
+
 class Handler(http.server.SimpleHTTPRequestHandler):
+    def unavailable(self):
+        # /down/ always answers 503, /recovers/ only the first time.
+        if self.path.startswith("/recovers/") and self.path not in recovering:
+            recovering.add(self.path)
+        elif not self.path.startswith("/down/"):
+            return False
+        self.send_response(503)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+        return True
+
+    def do_GET(self):
+        if not self.unavailable():
+            super().do_GET()
+
     def do_HEAD(self):
+        if self.unavailable():
+            return
         if "/broken-response-" in self.path:
             self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: nonsense\r\nConnection: close\r\n\r\n")
             return
@@ -153,6 +172,65 @@ for pid in "${http_pids[@]}"; do wait "$pid"; done
 for arch in x86_64 aarch64; do
   printf 'PASS: %s plans against the public channel skip archives it retains\n' "$arch"
 done
+
+# Only a 404 means the channel has no database yet. A server error is not an
+# empty channel: curl retries it, then the run stops. A cross build finds
+# [omarchy] for the builder's architecture the same way. The retries wait in
+# real time (curl's own 1, 2 and 4 seconds), so the cases run together.
+CHANNEL_ROOT="$TEST_ROOT/channel-db"
+mkdir -p "$CHANNEL_ROOT/bin" "$TEST_ROOT/pkgs.omarchy.org/recovers"
+cp -r "$TEST_ROOT/pkgs.omarchy.org/edge" "$TEST_ROOT/pkgs.omarchy.org/recovers/"
+printf '#!/bin/bash\necho "sudo $*"\n' > "$CHANNEL_ROOT/bin/sudo"
+printf '#!/bin/bash\necho "makepkg $*"\nexit 1\n' > "$CHANNEL_ROOT/bin/makepkg"
+# An empty archive is a valid empty database where repo-add is missing.
+printf '#!/bin/bash\ntar --zstd -cf "$1" -T /dev/null\n' > "$CHANNEL_ROOT/bin/repo-add"
+chmod +x "$CHANNEL_ROOT/bin/"*
+channel_run() { # channel_run <case> <dry run> <arch> <published url path>
+  local dir="$CHANNEL_ROOT/$1" rc=0
+  mkdir -p "$dir/plan" "$dir/src" "$dir/final/$3"
+  # A cross build plans against a local aarch64 tree, so that only the
+  # builder's own channel is read over HTTP.
+  if [[ $3 == aarch64 ]]; then
+    cp "$TEST_ROOT/pkgs.omarchy.org/edge/aarch64/omarchy.db.tar.zst" "$dir/final/aarch64/"
+  fi
+  printf 'new-package\n' > "$dir/plan/packages"
+  : > "$dir/plan/dependencies"
+  PATH="$CHANNEL_ROOT/bin:$PATH" ARCH="$3" BUILDER_ARCH=x86_64 MIRROR=edge DRY_RUN="$2" \
+    PACKAGES=new-package BUILD_PACKAGE=new-package BUILD_PLAN_DIR="$dir/plan" \
+    PKGBUILDS_DIR="$TEST_ROOT/pkgbuilds" HELPERS_DIR="$TEST_ROOT/helpers" \
+    SRC_DIR="$dir/src" BUILD_OUTPUT_DIR="$dir/out" FINAL_OUTPUT_DIR="$dir/final/$3" \
+    OMARCHY_PUBLISHED_REPO_URL="http://127.0.0.1:$port/$4" \
+    timeout 60 "$TEST_ROOT/build/build.sh" > "$dir/log" 2>&1 || rc=$?
+  echo "$rc" > "$dir/rc"
+}
+channel_pids=()
+for run in "plan-down true x86_64 down" "plan-none true x86_64 none" "plan-recovers true x86_64 recovers" \
+  "build-down false x86_64 down" "build-none false x86_64 none" \
+  "cross-down false aarch64 down" "cross-none false aarch64 none" "cross-recovers false aarch64 recovers"; do
+  # shellcheck disable=SC2086 # four words
+  channel_run $run &
+  channel_pids+=($!)
+done
+for pid in "${channel_pids[@]}"; do wait "$pid"; done
+
+channel_fail() { echo "FAIL: $1" >&2; cat "$CHANNEL_ROOT/$2/log" >&2; exit 1; }
+channel_log() { grep -q -- "$2" "$CHANNEL_ROOT/$1/log"; }
+for run in plan-down build-down cross-down; do
+  [[ $(<"$CHANNEL_ROOT/$run/rc") == 1 ]] && channel_log "$run" 'cannot read http.*HTTP 503' ||
+    channel_fail "HTTP 503 on the channel database did not stop the run" "$run"
+  if channel_log "$run" 'pacman -Syu\|^makepkg'; then channel_fail "the build went on after HTTP 503" "$run"; fi
+done
+[[ $(<"$CHANNEL_ROOT/plan-none/rc") == 0 ]] && channel_log plan-none 'treating the channel as empty' ||
+  channel_fail "a channel without a database did not plan as empty" plan-none
+for run in build-none cross-none; do
+  channel_log "$run" '^makepkg' || channel_fail "a channel without a database did not build" "$run"
+  if channel_log "$run" '-> omarchy (priority 2)'; then channel_fail "[omarchy] was configured without a database" "$run"; fi
+done
+[[ $(<"$CHANNEL_ROOT/plan-recovers/rc") == 0 ]] && channel_log plan-recovers 'planning against' ||
+  channel_fail "one HTTP 503 was not retried" plan-recovers
+channel_log cross-recovers '-> omarchy (priority 2): http.*/recovers/edge/x86_64' ||
+  channel_fail "one HTTP 503 was not retried for the builder's channel" cross-recovers
+printf 'PASS: only HTTP 404 reads as an empty channel; a lasting 503 stops planning, builds and cross builds\n'
 
 # Regression cases for PKGBUILD sourcing (CARCH, OMARCHY_SRC, ./PKGBUILD,
 # broken PKGBUILDs, epoch=0), split-package retained archives (including VCS),
