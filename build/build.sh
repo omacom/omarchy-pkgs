@@ -35,12 +35,12 @@ source "$HELPERS_DIR/package-owners.sh"
 # channel_has_db <url> <curl option...>: whether a channel has published its
 # database. Only a 404 means it has not. Any other failure stops the run: a
 # channel read as empty would be planned from scratch and built without
-# [omarchy].
+# [omarchy]. curl reports 000 for a file:// mirror, which has no HTTP status.
 channel_has_db() {
   local url=$1 code rc=0
   shift
   code=$(curl -sSL --retry 3 -w '%{http_code}' "$@" "$url") || rc=$?
-  if (( rc == 0 )) && [[ $code == 200 ]]; then return 0; fi
+  if (( rc == 0 )) && [[ $code == 200 || ( $code == 000 && $url == file://* ) ]]; then return 0; fi
   if (( rc == 0 )) && [[ $code == 404 ]]; then return 1; fi
   echo "==> ERROR: cannot read $url (curl exit $rc, HTTP ${code:-000})" >&2
   exit 1
@@ -56,6 +56,7 @@ PUBLISHED_REPO_SERVER=""
 if [[ ! -f "$FINAL_OUTPUT_DIR/omarchy.db.tar.zst" && ! -f "$FINAL_OUTPUT_DIR/omarchy.db" && -n "$PUBLISHED_REPO_URL" ]]; then
   remote_channel="$PUBLISHED_REPO_URL/$MIRROR/$ARCH"
   remote_db_dir=$(mktemp -d /tmp/omarchy-published.XXXXXX) || exit 1
+  trap 'rm -rf "$remote_db_dir"' EXIT
   # Cache-bust: the channel sits behind a CDN that serves a stale database
   # for a while after a sync.
   if channel_has_db "$remote_channel/omarchy.db.tar.zst?$(date +%s)" -o "$remote_db_dir/omarchy.db.tar.zst"; then
@@ -63,7 +64,6 @@ if [[ ! -f "$FINAL_OUTPUT_DIR/omarchy.db.tar.zst" && ! -f "$FINAL_OUTPUT_DIR/oma
     PUBLISHED_REPO_SERVER="$remote_channel"
     echo "==> No local published tree; planning against $remote_channel"
   else
-    rm -rf "$remote_db_dir"
     echo "==> No local published tree and $remote_channel has no database; treating the channel as empty"
   fi
 fi
@@ -183,7 +183,7 @@ if [[ "$DRY_RUN" != true ]]; then
     if [[ -f "$builder_tree/omarchy.db.tar.zst" ]] || [[ -f "$builder_tree/omarchy.db" ]]; then
       sudo sed -i "/^\[core\]$/i [omarchy]\nSigLevel = Optional TrustAll\nServer = file://$builder_tree\n" /etc/pacman.conf
       echo "  -> omarchy (priority 2): $builder_tree"
-    elif [[ -n "$PUBLISHED_REPO_URL" ]] && channel_has_db "$builder_channel/omarchy.db.tar.zst" -I --max-time 30 -o /dev/null; then
+    elif [[ -n "$PUBLISHED_REPO_URL" ]] && channel_has_db "$builder_channel/omarchy.db.tar.zst" --max-time 30 -o /dev/null; then
       sudo sed -i "/^\[core\]$/i [omarchy]\nSigLevel = Required DatabaseOptional\nServer = $builder_channel\n" /etc/pacman.conf
       echo "  -> omarchy (priority 2): $builder_channel"
     fi
