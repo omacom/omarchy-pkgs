@@ -20,4 +20,4 @@ Version `1.2.8` is intentionally held (`"sync": false`) because Arch Linux ARM's
 Retire this shadow once upstream `nqptp` and Arch Linux ARM's `extra/nqptp` ship an equivalent idle-wakeup fix (and `shairport-sync` matches the corresponding shared memory interface):
 
 1. Verify `extra/nqptp` on `edge`, `rc`, and `stable` `aarch64` snapshots carries the blocking `select()` idle fix and strictly outranks the highest `nqptp` version published by Omarchy across all channels (`(( $(vercmp "$alarm_ver" "$omarchy_highest_ver") > 0 ))`).
-2. Remove `pkgbuilds/nqptp`, its `release/shadowed-packages.txt`, `release/owners.json`, and `.greptile/files.json` entries, and unpublish `nqptp` from the Omarchy `aarch64` channels.
+2. Remove `pkgbuilds/nqptp`, its `release/shadowed-packages.txt`, `release/owners.json`, `.greptile/files.json`, and `docs/upstream-sources.md` entries, and unpublish `nqptp` from the Omarchy `aarch64` channels.
