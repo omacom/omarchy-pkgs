@@ -1,0 +1,70 @@
+From: David Heinemeier Hansson <david@hey.com>
+Subject: [PATCH] soundwire: qcom: check clk_prepare_enable() in probe and runtime resume
+
+qcom_swrm_probe() and swrm_runtime_resume() ignore the return value of
+clk_prepare_enable(ctrl->hclk). On Qualcomm Glymur/X1E systems,
+ctrl->hclk is backed by Q6PRM clocks over APR/GPR to the ADSP, so a
+transient ADSP command timeout causes clk_prepare_enable() to fail with
+-ETIMEDOUT while leaving the clock's prepare and enable counts at zero.
+
+When swrm_runtime_resume() ignores that failure, it proceeds to touch
+unclocked SoundWire registers (triggering FIFO underflows and -EIO
+transfer errors on WSA884x amplifiers) and returns 0 so runtime PM marks
+the controller active anyway. The subsequent autosuspend then calls
+clk_disable_unprepare(ctrl->hclk), hitting clk_core_disable() ("mclk
+already disabled") and clk_core_unprepare() ("mclk already unprepared")
+kernel WARNINGs.
+
+Check clk_prepare_enable(ctrl->hclk) in qcom_swrm_probe() (jumping to
+err_init) and swrm_runtime_resume() (re-enabling ctrl->wake_irq only if
+this resume disabled it, skipping enable_irq(ctrl->irq) and register
+access, and propagating the error so runtime PM keeps the controller
+suspended until the clock recovers). Once probe and runtime resume both
+refuse to enable ctrl->irq without an enabled hclk, qcom_swrm_irq_handler()
+always runs with prepare_count >= 1 / enable_count >= 1 already held.
+---
+--- a/drivers/soundwire/qcom.c
++++ b/drivers/soundwire/qcom.c
+@@ -1970,7 +1970,11 @@
+ 		goto err_init;
+ 	}
+ 
+-	clk_prepare_enable(ctrl->hclk);
++	ret = clk_prepare_enable(ctrl->hclk);
++	if (ret) {
++		dev_err(dev, "unable to enable iface clock: %d\n", ret);
++		goto err_init;
++	}
+ 
+ 	ctrl->dev = dev;
+ 	dev_set_drvdata(&pdev->dev, ctrl);
+@@ -2177,6 +2181,7 @@
+ static int __maybe_unused swrm_runtime_resume(struct device *dev)
+ {
+ 	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(dev);
++	bool wake_irq_disabled = false;
+ 	int ret;
+ 
+ 	/* no bus of its own; the primary restarts the link */
+@@ -2184,11 +2189,19 @@
+ 		return clk_prepare_enable(ctrl->hclk);
+ 
+ 	if (ctrl->wake_irq > 0) {
+-		if (!irqd_irq_disabled(irq_get_irq_data(ctrl->wake_irq)))
++		if (!irqd_irq_disabled(irq_get_irq_data(ctrl->wake_irq))) {
+ 			disable_irq_nosync(ctrl->wake_irq);
++			wake_irq_disabled = true;
++		}
+ 	}
+ 
+-	clk_prepare_enable(ctrl->hclk);
++	ret = clk_prepare_enable(ctrl->hclk);
++	if (ret) {
++		dev_err(dev, "failed to enable hclk: %d\n", ret);
++		if (wake_irq_disabled)
++			enable_irq(ctrl->wake_irq);
++		return ret;
++	}
+ 	enable_irq(ctrl->irq);
+ 
+ 	if (ctrl->clock_stop_not_supported) {
