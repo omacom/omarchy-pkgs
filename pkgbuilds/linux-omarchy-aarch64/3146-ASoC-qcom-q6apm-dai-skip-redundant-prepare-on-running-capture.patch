@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Felix K <BelixRogner@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 15:03:15 +0100
+Subject: [PATCH] ASoC: qcom: q6apm-dai: skip redundant prepare on
+ already-prepared capture stream
+
+q6apm_dai_prepare() starts the ADSP graph and queues capture buffers before SNDRV_PCM_TRIGGER_START, setting prtd->state = Q6APM_STREAM_RUNNING. Because alsa-lib's snd_pcm_hw_params() invokes SNDRV_PCM_IOCTL_PREPARE and userspace (such as PipeWire's spa_alsa_start()) immediately calls snd_pcm_prepare() again while the stream is still SNDRV_PCM_STATE_PREPARED, q6apm_dai_prepare() runs twice back-to-back.
+
+On the second call, ALSA DPCM skips q6apm_lpass_dai_prepare() because the back-end DAI is already in SND_SOC_DPCM_STATE_PREPARE, while q6apm_dai_prepare() sees prtd->state != 0 and calls q6apm_graph_stop(), frees and reallocates fragments, re-prepares and restarts the front-end graph without re-preparing the back-end, and queues another round of q6apm_read() packets.
+
+On Snapdragon X1E (verified on ASUS Vivobook S 15 S5507QAD / X1E80100 with qcadsp8380.mbn), this uncoordinated double-prepare wedges the VA_CODEC_DMA_TX_0 capture graph so that closing before data flows times out on APM_CMD_GRAPH_STOP (0x1001003, 5 s) and any further prepare fails with timeouts on APM_CMD_GRAPH_STOP (0x1001003), APM_CMD_SET_CFG (0x1001006 / CMD Format block failed, -ETIMEDOUT), and APM_CMD_GRAPH_CLOSE (0x1001004).
+
+Return 0 in q6apm_dai_prepare() when a capture substream is already in Q6APM_STREAM_RUNNING (still SNDRV_PCM_STATE_PREPARED and never stopped). If hw_params are re-applied to a prepared stream, demote Q6APM_STREAM_RUNNING to Q6APM_STREAM_STOPPED in q6apm_dai_hw_params() so the next prepare() reconfigures the graph with the new parameters while close() still sees a non-zero state and stops it cleanly. Playback streams and XRUN/STOP/SUSPEND recovery (which transition through Q6APM_STREAM_STOPPED) are unchanged.
+
+Assisted-by: LLM
+---
+ sound/soc/qcom/qdsp6/q6apm-dai.c | 22 ++++++++++++++++++++++
+ 1 file changed, 22 insertions(+)
+
+diff --git a/sound/soc/qcom/qdsp6/q6apm-dai.c b/sound/soc/qcom/qdsp6/q6apm-dai.c
+index 84cd076..3cf4541 100644
+--- a/sound/soc/qcom/qdsp6/q6apm-dai.c
++++ b/sound/soc/qcom/qdsp6/q6apm-dai.c
+@@ -228,6 +228,20 @@ static int q6apm_dai_prepare(struct snd_soc_component *component,
+ 		return -EINVAL;
+ 	}
+ 
++	/*
++	 * snd_pcm_hw_params() invokes prepare before userspace (e.g. PipeWire's
++	 * spa_alsa_start()) calls snd_pcm_prepare() again while the stream is
++	 * still SNDRV_PCM_STATE_PREPARED. ALSA DPCM skips re-preparing the BE
++	 * when it is already prepared, so stopping and restarting the FE
++	 * capture graph here desynchronizes FE/BE state and wedges the ADSP
++	 * capture graph (subsequent APM_CMD_GRAPH_STOP/SET_CFG/CLOSE time out).
++	 * Skip the redundant teardown/restart for an already-prepared capture
++	 * stream whose hw_params have not changed.
++	 */
++	if (substream->stream == SNDRV_PCM_STREAM_CAPTURE &&
++	    prtd->state == Q6APM_STREAM_RUNNING)
++		return 0;
++
+ 	cfg.direction = substream->stream;
+ 	cfg.sample_rate = runtime->rate;
+ 	cfg.num_channels = runtime->channels;
+@@ -534,6 +548,14 @@ static int q6apm_dai_hw_params(struct snd_soc_component *component,
+ 		return -EINVAL;
+ 	}
+ 
++	/*
++	 * Re-applying hw_params on a prepared stream requires the next
++	 * prepare() to tear down and reconfigure the graph with the new
++	 * parameters; keeping state non-zero ensures close() still stops it.
++	 */
++	if (prtd->state == Q6APM_STREAM_RUNNING)
++		prtd->state = Q6APM_STREAM_STOPPED;
++
+ 	return 0;
+ }
+ 
+-- 
+2.98.0
+
