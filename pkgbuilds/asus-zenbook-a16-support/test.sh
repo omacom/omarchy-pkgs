@@ -72,4 +72,113 @@ grep -qx 'ExecStart=/usr/lib/asus-zenbook-a16-support/zenbook-a16-camera-guard' 
 grep -qx 'ExecCondition=/usr/lib/asus-zenbook-a16-support/zenbook-a16-camera-guard --needed' "$unit" ||
   fail "the camera guard stands down once libcamera 0.8.0 is installed"
 
-echo "ok - ASUS Zenbook A16 front camera relay, tuning, WirePlumber rules and guard"
+# Board-specific power management udev rules (devfreq + Realtek SD reader)
+power_rules="$package_dir/90-asus-zenbook-a16-power.rules"
+if command -v udevadm >/dev/null 2>&1; then
+  udevadm verify --no-style "$power_rules" >/dev/null ||
+    fail "the power rules pass udevadm verify"
+fi
+grep -qx 'ATTR{\[dmi/id\]board_name}=="UX3607OA", GOTO="zenbook_a16_power_start"' "$power_rules" ||
+  fail "the power rules use a positive DMI guard for the ASUS Zenbook A16"
+grep -qx 'GOTO="zenbook_a16_power_end"' "$power_rules" ||
+  fail "the power rules skip non-matching machines"
+awk '
+  /\\$/ { sub(/\\$/, ""); buf = buf $0; next }
+  { print buf $0; buf = "" }
+' "$power_rules" >"$scratch/power.rules"
+grep -q 'SUBSYSTEM=="devfreq", KERNEL=="ddr|ddr-qos|llcc",.*ATTR{polling_interval}="0"' "$scratch/power.rules" ||
+  fail "the devfreq rule sets polling_interval=0"
+awk '
+  /^TEST=="\/run\/archiso\/bootmnt", GOTO="zenbook_a16_power_end"$/ { in_sd = 1; next }
+  /^LABEL="zenbook_a16_power_end"$/ { in_sd = 0; next }
+  in_sd && /SUBSYSTEM=="usb", ATTR\{idVendor\}=="0bda", ATTR\{idProduct\}=="0329",.*ATTR\{power\/control\}="auto", ATTR\{power\/autosuspend_delay_ms\}="200"/ { usb_reader = 1 }
+  in_sd && /SUBSYSTEM=="scsi", ENV\{DEVTYPE\}=="scsi_device",.*ATTRS\{idVendor\}=="0bda", ATTRS\{idProduct\}=="0329",.*ATTR\{power\/control\}="auto", ATTR\{power\/autosuspend_delay_ms\}="200"/ { scsi_reader = 1 }
+  in_sd && /SUBSYSTEM=="block", ENV\{DEVTYPE\}=="disk",.*ATTRS\{idVendor\}=="0bda", ATTRS\{idProduct\}=="0329",.*ATTR\{events_poll_msecs\}="15000"/ { block_reader = 1 }
+  END { exit !(usb_reader && scsi_reader && block_reader) }
+' "$scratch/power.rules" ||
+  fail "the Realtek SD reader runtime PM rules sit inside the live-ISO skip"
+
+# Board-specific SoundWire sleep hook
+sleep_hook="$package_dir/zenbook-a16-sleep"
+bash -n "$sleep_hook" || fail "the sleep hook has valid syntax"
+
+make_sleep_fixture() {
+  local dir=$1 board=$2 sdw1_ctrl=${3:-on} sdw0_status=${4:-suspended}
+  mkdir -p \
+    "$dir/sys/class/dmi/id" \
+    "$dir/sys/bus/platform/devices/6c80000.soundwire/power" \
+    "$dir/sys/bus/platform/devices/6ca0000.soundwire/power" \
+    "$dir/run"
+  printf '%s\n' "$board" >"$dir/sys/class/dmi/id/board_name"
+  printf 'on\n' >"$dir/sys/bus/platform/devices/6c80000.soundwire/power/control"
+  printf '%s\n' "$sdw0_status" >"$dir/sys/bus/platform/devices/6c80000.soundwire/power/runtime_status"
+  printf '%s\n' "$sdw1_ctrl" >"$dir/sys/bus/platform/devices/6ca0000.soundwire/power/control"
+  printf 'suspended\n' >"$dir/sys/bus/platform/devices/6ca0000.soundwire/power/runtime_status"
+}
+
+run_sleep_hook() {
+  local dir=$1
+  shift
+  ZA16_SLEEP_SYSFS="$dir/sys" \
+    ZA16_SLEEP_RUN_DIR="$dir/run" \
+    ZA16_SLEEP_SDW_POLL_S=0.01 \
+    ZA16_SLEEP_SDW_MAX_POLLS=3 \
+    bash "$sleep_hook" "$@"
+}
+
+# UX3607OA pre/post suspend with mixed SoundWire controls (6c80000 on, 6ca0000 auto)
+f_a16="$scratch/sleep-a16"
+make_sleep_fixture "$f_a16" UX3607OA auto suspended
+run_sleep_hook "$f_a16" pre suspend
+[[ $(<"$f_a16/sys/bus/platform/devices/6c80000.soundwire/power/control") == "auto" &&
+   $(<"$f_a16/sys/bus/platform/devices/6ca0000.soundwire/power/control") == "auto" ]] ||
+  fail "pre suspend sets 6c80000.soundwire to auto and preserves 6ca0000.soundwire auto"
+
+# Repeated pre before post preserves saved SoundWire state
+run_sleep_hook "$f_a16" pre suspend
+run_sleep_hook "$f_a16" post suspend
+[[ $(<"$f_a16/sys/bus/platform/devices/6c80000.soundwire/power/control") == "on" &&
+   $(<"$f_a16/sys/bus/platform/devices/6ca0000.soundwire/power/control") == "auto" ]] ||
+  fail "post resume restores only 6c80000.soundwire to on"
+
+# SoundWire active timeout logs a warning and still completes cleanly
+f_sdw_busy="$scratch/sleep-sdw-busy"
+make_sleep_fixture "$f_sdw_busy" UX3607OA on active
+sdw_warn=$(run_sleep_hook "$f_sdw_busy" pre hybrid-sleep 2>&1)
+[[ $sdw_warn == *"SoundWire stayed active"* ]] ||
+  fail "SoundWire timeout logs a warning to stderr"
+
+# Post without prior pre is a safe no-op
+f_post_only="$scratch/sleep-post-only"
+make_sleep_fixture "$f_post_only" UX3607OA auto suspended
+run_sleep_hook "$f_post_only" post suspend-then-hibernate
+[[ $(<"$f_post_only/sys/bus/platform/devices/6ca0000.soundwire/power/control") == "auto" ]] ||
+  fail "post without prior pre leaves SoundWire unchanged"
+
+# No-op on hibernate and on other machines
+f_other="$scratch/sleep-other"
+make_sleep_fixture "$f_other" OTHER_BOARD
+run_sleep_hook "$f_other" pre suspend
+[[ $(<"$f_other/sys/bus/platform/devices/6c80000.soundwire/power/control") == "on" &&
+   -z $(ls -A "$f_other/run") ]] ||
+  fail "other machines are not modified by the sleep hook"
+
+f_hib="$scratch/sleep-hib"
+make_sleep_fixture "$f_hib" UX3607OA
+run_sleep_hook "$f_hib" pre hibernate
+[[ $(<"$f_hib/sys/bus/platform/devices/6c80000.soundwire/power/control") == "on" ]] ||
+  fail "hibernate skips s2idle sleep hook"
+
+# package() smoke test & shared Glymur power dependency
+pkgdir="$scratch/pkg"
+(
+  cd "$package_dir"
+  # shellcheck source=/dev/null
+  source ./PKGBUILD
+  package
+  printf '%s\n' "${depends[@]}" >"$scratch/depends"
+)
+grep -qx 'qualcomm-glymur-power' "$scratch/depends" ||
+  fail "package() declares dependency on qualcomm-glymur-power"
+
+echo "ok - ASUS Zenbook A16 camera, SD/devfreq/SoundWire plumbing, and shared Glymur power dependency"

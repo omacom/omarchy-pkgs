@@ -1,27 +1,287 @@
-_add_pipewire_camera() {
-    local conf="$1"
-    local user="${2:-$(_target_user)}"
+_edit_pipewire_camera() {
+    local mode="$1"
+    local conf="$2"
+    local user="${3:-$(_target_user)}"
     [ -n "$user" ] && id -u "$user" >/dev/null 2>&1 || return 0
-    /usr/bin/runuser --user "$user" -- /bin/sh -c '
-        conf="$1"
-        if [ -f "$conf" ] && [ ! -L "$conf" ] && ! grep -q "WebRtcPipeWireCamera" "$conf"; then
-            if grep -q "enable-features=" "$conf"; then
-                sed -i "s/--enable-features=\([^ ]*\)/--enable-features=\1,WebRtcPipeWireCamera/" "$conf"
-            else
-                echo "--enable-features=WebRtcPipeWireCamera" >> "$conf"
-            fi
-        fi
-    ' sh "$conf" 2>/dev/null || true
+    /usr/bin/runuser --user "$user" -- /bin/sh -s -- "$mode" "$conf" <<'EOF' 2>/dev/null || true
+mode="$1"
+conf="$2"
+[ -f "$conf" ] && [ ! -L "$conf" ] || exit 0
+
+case "$conf" in
+    */brave-flags.conf|brave-flags.conf) flavor=line ;;
+    */chrome-flags.conf|chrome-flags.conf) flavor=words ;;
+    *) flavor=xargs ;;
+esac
+
+awk_prog='
+function has_feat(list, target, is_disable,    n, a, i, f) {
+    n = split(list, a, ",")
+    for (i = 1; i <= n; i++) {
+        f = a[i]
+        gsub(/^[ \t\f\v\r]+|[ \t\f\v\r]+$/, "", f)
+        if (is_disable) {
+            sub(/<.*/, "", f)
+        } else {
+            sub(/[:<.].*/, "", f)
+            sub(/[ \t\f\v\r]+$/, "", f)
+        }
+        sub(/^\*/, "", f)
+        if (f == target) return 1
+    }
+    return 0
+}
+function add_feat(raw,    eq) {
+    eq = index(raw, "=")
+    return substr(raw, 1, eq) "WebRtcPipeWireCamera," substr(raw, eq + 1)
+}
+function strip_feats(raw,    eq, pre, rest, len, i, c, q, n, start, item_raw, item_val, q_in, q_out, bare, need_open, k, kept, nonempty, out) {
+    eq = index(raw, "=")
+    pre = substr(raw, 1, eq)
+    rest = substr(raw, eq + 1)
+    q = ""
+    if (flavor == "xargs") {
+        for (i = 1; i <= eq; i++) {
+            c = substr(pre, i, 1)
+            if (q == "") {
+                if (c == "\"" || c == "\047") q = c
+                else if (c == "\\" && i < eq) i++
+            } else if (c == q) q = ""
+        }
+    }
+    len = length(rest); n = 1; start = 1; q_in[1] = q; item_val[1] = ""
+    for (i = 1; i <= len; i++) {
+        c = substr(rest, i, 1)
+        if (flavor == "xargs") {
+            if (q == "") {
+                if (c == ",") {
+                    item_raw[n] = substr(rest, start, i - start); q_out[n] = q
+                    n++; start = i + 1; q_in[n] = q; item_val[n] = ""; continue
+                }
+                if (c == "\"" || c == "\047") { q = c; continue }
+                if (c == "\\") {
+                    if (i == len) continue
+                    c = substr(rest, i + 1, 1)
+                    if (c == ",") {
+                        item_raw[n] = substr(rest, start, i - start); q_out[n] = q
+                        n++; start = i + 2; q_in[n] = q; item_val[n] = ""; i++; continue
+                    }
+                    i++; item_val[n] = item_val[n] c; continue
+                }
+                item_val[n] = item_val[n] c
+            } else if (c == q) {
+                q = ""
+            } else {
+                if (c == ",") {
+                    item_raw[n] = substr(rest, start, i - start); q_out[n] = q
+                    n++; start = i + 1; q_in[n] = q; item_val[n] = ""; continue
+                }
+                item_val[n] = item_val[n] c
+            }
+        } else if (c == ",") {
+            item_raw[n] = substr(rest, start, i - start); q_out[n] = ""
+            n++; start = i + 1; q_in[n] = ""; item_val[n] = ""
+        } else {
+            item_val[n] = item_val[n] c
+        }
+    }
+    item_raw[n] = substr(rest, start); q_out[n] = q
+
+    removed = 0; k = 0; nonempty = 0; need_open = ""
+    for (i = 1; i <= n; i++) {
+        bare = item_val[i]
+        gsub(/^[ \t\f\v\r]+|[ \t\f\v\r]+$/, "", bare)
+        if (bare == "WebRtcPipeWireCamera" || bare == "PipeWireCamera") {
+            removed = 1
+            if (flavor == "xargs" && q_in[i] != q_out[i]) {
+                if (q_in[i] != "") {
+                    if (need_open == q_in[i]) need_open = ""
+                    else if (k > 0) kept[k] = kept[k] q_in[i]
+                    else pre = pre q_in[i]
+                }
+                if (q_out[i] != "") need_open = q_out[i]
+            }
+            continue
+        }
+        if (bare != "") nonempty = 1
+        c = item_raw[i]
+        if (k == 0) sub(/^[ \t]+/, "", c)
+        if (need_open != "") { c = need_open c; need_open = "" }
+        kept[++k] = c
+    }
+    if (!removed) return raw
+    if (k == 0 || !nonempty) return ""
+    out = kept[1]
+    for (i = 2; i <= k; i++) out = out "," kept[i]
+    return pre out
+}
+{
+    lines[++nlines] = $0
+    if (bail || stop_switches) next
+    if (flavor == "xargs") gsub(/\r/, ""); else sub(/\r$/, "")
+    if (flavor == "words" ? /^#/ : /^[[:space:]]*($|#)/) next
+    if (pending_cont) { bail = 1; next }
+    len = length($0); p = 1; ntok = 0; tail = ""; broken_tail = 0
+    delete t_pre; delete t_raw; delete t_val; delete t_drop
+    if (flavor == "line") {
+        ntok = 1; t_pre[1] = ""; t_raw[1] = $0; t_val[1] = $0; t_drop[1] = 0
+    } else {
+        ws_re = (flavor == "xargs") ? "[ \t\f\v]" : "[ \t]"
+        while (p <= len) {
+            ws_start = p
+            while (p <= len && substr($0, p, 1) ~ ws_re) p++
+            if (p > len) { tail = substr($0, ws_start); break }
+            ntok++
+            t_pre[ntok] = substr($0, ws_start, p - ws_start)
+            tok_start = p; val = ""; q = ""
+            while (p <= len) {
+                c = substr($0, p, 1)
+                if (flavor == "words") {
+                    if (c ~ /[ \t]/) break
+                    val = val c; p++
+                } else if (q == "") {
+                    if (c ~ /[ \t]/) break
+                    if (c == "\"" || c == "\047") { q = c; p++; continue }
+                    if (c == "\\") {
+                        if (p == len) { if (val != "") pending_cont = 1; p++; continue }
+                        p++; val = val substr($0, p, 1); p++; continue
+                    }
+                    val = val c; p++
+                } else if (c == q) {
+                    q = ""; p++
+                } else {
+                    val = val c; p++
+                }
+            }
+            if (q != "") {
+                broken_tail = 1
+                if (mode == "add" && !stop_switches) { stop_switches = 1; stop_line = nlines }
+                tail = t_pre[ntok] substr($0, tok_start)
+                ntok--; break
+            }
+            t_raw[ntok] = substr($0, tok_start, p - tok_start)
+            t_val[ntok] = val
+            t_drop[ntok] = 0
+            if (!pending_cont && val ~ /^[ \t\f\v\r]*--[ \t\f\v\r]*$/) { tail = substr($0, p); break }
+        }
+    }
+    if (ntok == 0) next
+    line_changed = 0
+    for (t = 1; t <= ntok; t++) {
+        v = t_val[t]; gsub(/^[ \t\f\v\r]+|[ \t\f\v\r]+$/, "", v)
+        if (!pending_cont && v == "--") {
+            if (mode == "add" && !saw_enable && empty_line == nlines && t > 1) {
+                t_raw[t - 1] = t_raw[t - 1] " --enable-features=WebRtcPipeWireCamera"
+                line_changed = 1; changed = 1; saw_enable = 1
+            }
+            stop_switches = 1; stop_line = nlines; break
+        }
+        if (mode == "add" && v ~ /^--?disable-features$/) {
+            disabled = 0
+        } else if (mode == "add" && v ~ /^--?disable-features=/) {
+            disabled = has_feat(substr(v, index(v, "=") + 1), "WebRtcPipeWireCamera", 1)
+        } else if (v ~ /^--?enable-features$/) {
+            if (mode == "add") { saw_enable = 0; empty_line = nlines }
+            else saw_nonempty_enable = 0
+        } else if (v ~ /^--?enable-features=/) {
+            if (gsub(/,,WebRtcPipeWireCamera /, ", ", t_raw[t]) > 0) {
+                gsub(/,,WebRtcPipeWireCamera /, ", ", v)
+                line_changed = 1; changed = 1
+            }
+            flist = substr(v, index(v, "=") + 1)
+            if (mode == "add") {
+                if (flist ~ /^[ \t\f\v\r,]*$/) {
+                    saw_enable = 0; empty_line = nlines
+                } else {
+                    saw_enable = 1
+                    if (!has_feat(flist, "WebRtcPipeWireCamera", 0)) {
+                        t_raw[t] = add_feat(t_raw[t])
+                        line_changed = 1; changed = 1
+                    }
+                }
+            } else {
+                new_raw = strip_feats(t_raw[t])
+                if (removed) {
+                    line_changed = 1; changed = 1
+                    if (new_raw == "") {
+                        if (saw_nonempty_enable) { t_raw[t] = "--enable-features="; saw_nonempty_enable = 0 }
+                        else t_drop[t] = 1
+                    } else {
+                        t_raw[t] = new_raw
+                        saw_nonempty_enable = 1
+                    }
+                } else {
+                    saw_nonempty_enable = (flist !~ /^[ \t\f\v\r,]*$/)
+                }
+            }
+        }
+    }
+    if (mode == "add" && broken_tail && !saw_enable && empty_line == nlines) {
+        tail = " --enable-features=WebRtcPipeWireCamera" tail
+        line_changed = 1; changed = 1; saw_enable = 1
+    }
+    if (!line_changed) next
+    out = ""; first = 1
+    for (t = 1; t <= ntok; t++) {
+        if (t_drop[t]) continue
+        out = out (first ? t_pre[1] : t_pre[t]) t_raw[t]
+        first = 0
+    }
+    if (first) {
+        if (tail ~ /[^ \t]/) {
+            sub(/^[ \t]+/, "", tail)
+            if (flavor == "words" && tail ~ /^#/) tail = " " tail
+            else if (flavor == "xargs" && tail ~ /^[^!-~]*#/) sub(/#/, "\"\"#", tail)
+            lines[nlines] = t_pre[1] tail
+        }
+        else drop_line[nlines] = 1
+    } else {
+        if (t_drop[ntok] && tail ~ /^[ \t]*$/) tail = ""
+        if (flavor == "words" && out ~ /^#/) out = " " out
+        else if (flavor == "xargs" && t_drop[1] && out ~ /^[^!-~]*#/) sub(/#/, "\"\"#", out)
+        lines[nlines] = out tail
+    }
+}
+END {
+    if (bail || (mode == "add" && disabled)) exit 0
+    if (mode == "add" && !saw_enable) {
+        if (stop_line > 0) insert_before = stop_line
+        else if (pending_cont) exit 0
+        else lines[++nlines] = "--enable-features=WebRtcPipeWireCamera"
+        changed = 1
+    }
+    if (!changed) exit 0
+    if (check) exit 10
+    for (i = 1; i <= nlines; i++) {
+        if (i == insert_before) print "--enable-features=WebRtcPipeWireCamera"
+        if (!drop_line[i]) print lines[i]
+    }
+    if (fflush() != 0) exit 1
+    exit 10
+}
+'
+
+rc=0
+awk -v mode="$mode" -v flavor="$flavor" -v check=1 -- "$awk_prog" "$conf" || rc=$?
+[ "$rc" -eq 10 ] || exit 0
+
+out=$(mktemp "${conf}.XXXXXX") || exit 0
+trap 'rm -f -- "$out"' EXIT
+rc=0
+awk -v mode="$mode" -v flavor="$flavor" -v check=0 -- "$awk_prog" "$conf" > "$out" || rc=$?
+[ "$rc" -eq 10 ] || exit 0
+cp --attributes-only --preserve=mode -- "$conf" "$out" || exit 0
+chgrp --reference="$conf" "$out" 2>/dev/null || true
+mv -f -- "$out" "$conf"
+EOF
+}
+
+_add_pipewire_camera() {
+    _edit_pipewire_camera add "$1" "${2:-}"
 }
 
 _remove_pipewire_camera() {
-    local conf="$1"
-    local user="${2:-$(_target_user)}"
-    [ -n "$user" ] && id -u "$user" >/dev/null 2>&1 || return 0
-    /usr/bin/runuser --user "$user" -- /bin/sh -c '
-        conf="$1"
-        [ -f "$conf" ] && [ ! -L "$conf" ] && sed -i -e "s/,WebRtcPipeWireCamera//g" -e "s/,PipeWireCamera//g" "$conf"
-    ' sh "$conf" 2>/dev/null || true
+    _edit_pipewire_camera remove "$1" "${2:-}"
 }
 
 _install_sleep_hook() {

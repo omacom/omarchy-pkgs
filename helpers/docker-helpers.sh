@@ -169,3 +169,86 @@ make_dir_writable() {
     chmod -R 777 "$dir"
   fi
 }
+
+USERNS_APPARMOR_PROFILE="omarchy-builder-userns"
+
+apparmor_enabled() {
+  [[ -r /sys/module/apparmor/parameters/enabled && "$(cat /sys/module/apparmor/parameters/enabled 2>/dev/null || true)" == Y ]]
+}
+
+load_userns_apparmor_profile() {
+  local profile_file="$1"
+  if [[ ! -f "$profile_file" ]]; then
+    print_error "Missing AppArmor profile for userns builds: $profile_file"
+    return 1
+  fi
+
+  local -a parser_cmd=()
+  if (( EUID == 0 )); then
+    parser_cmd=(apparmor_parser -r -K)
+  elif sudo -n apparmor_parser --version >/dev/null 2>&1; then
+    parser_cmd=(sudo -n apparmor_parser -r -K)
+  elif [[ -t 0 ]] && command -v apparmor_parser >/dev/null 2>&1; then
+    parser_cmd=(sudo apparmor_parser -r -K)
+  elif [[ -r /sys/kernel/security/apparmor/profiles ]] && grep -q "^${USERNS_APPARMOR_PROFILE} (" /sys/kernel/security/apparmor/profiles; then
+    return 0
+  else
+    print_error "AppArmor is enabled and $USERNS_APPARMOR_PROFILE must be loaded before building allowlisted userns packages"
+    print_info "Load it once with: sudo apparmor_parser -r -K $profile_file"
+    return 1
+  fi
+
+  if [[ -f /etc/apparmor.d/abi/4.0 ]]; then
+    "${parser_cmd[@]}" "$profile_file" >/dev/null
+  else
+    # AppArmor 3.x does not support abi/4.0 or userns rules (and does not
+    # restrict unprivileged user namespaces by default).
+    grep -vE '^(abi <abi/4\.0>,|[[:space:]]*userns,)$' "$profile_file" | "${parser_cmd[@]}" >/dev/null
+  fi
+}
+
+# Populate USERNS_SECURITY_ARGS for allowlisted packages whose build runs
+# bubblewrap (flatpak-builder). On AppArmor hosts (including Ubuntu 24.04 CI
+# runners), loads omarchy-builder-userns so user namespaces work while host
+# /proc/sys and /sys remain write-protected despite systempaths=unconfined.
+prepare_userns_security_args() {
+  local profile_file="$1"
+  USERNS_SECURITY_ARGS=()
+
+  if [[ "$CONTAINER_ENGINE" == "docker" ]]; then
+    if apparmor_enabled; then
+      load_userns_apparmor_profile "$profile_file" || return 1
+      USERNS_SECURITY_ARGS=(
+        --security-opt seccomp=unconfined
+        --security-opt "apparmor=${USERNS_APPARMOR_PROFILE}"
+        --security-opt systempaths=unconfined
+      )
+      return 0
+    fi
+
+    local sec_opts
+    sec_opts=$("$CONTAINER_ENGINE" info --format '{{.SecurityOptions}}' 2>/dev/null || true)
+    if [[ "$sec_opts" == *"name=userns"* || "$sec_opts" == *"name=rootless"* || "${OMARCHY_ALLOW_UNCONFINED_USERNS:-0}" == "1" ]]; then
+      USERNS_SECURITY_ARGS=(
+        --security-opt seccomp=unconfined
+        --security-opt systempaths=unconfined
+      )
+      return 0
+    fi
+
+    print_error "Refusing to unmask /proc for a rootful Docker build without AppArmor or user-namespace remapping"
+    print_info "Without AppArmor or userns isolation, systempaths=unconfined exposes host /proc/sys to container sudo."
+    print_info "Use rootless Podman (CONTAINER_ENGINE=podman), enable AppArmor or Docker userns-remap, or set OMARCHY_ALLOW_UNCONFINED_USERNS=1 for a trusted local build."
+    return 1
+  fi
+
+  USERNS_SECURITY_ARGS=(
+    --security-opt seccomp=unconfined
+    --security-opt unmask=ALL
+    --security-opt label=disable
+  )
+  if apparmor_enabled; then
+    load_userns_apparmor_profile "$profile_file" || return 1
+    USERNS_SECURITY_ARGS+=(--security-opt "apparmor=${USERNS_APPARMOR_PROFILE}")
+  fi
+}

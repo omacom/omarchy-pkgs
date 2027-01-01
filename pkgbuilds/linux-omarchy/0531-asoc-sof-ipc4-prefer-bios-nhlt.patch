@@ -1,0 +1,159 @@
+diff --git a/sound/soc/sof/ipc4-topology.c b/sound/soc/sof/ipc4-topology.c
+--- a/sound/soc/sof/ipc4-topology.c
++++ b/sound/soc/sof/ipc4-topology.c
+@@ -1851,6 +1851,7 @@ snd_sof_get_nhlt_endpoint_data(struct snd_sof_dev *sdev, struct snd_sof_dai *dai
+ 	struct snd_ipc4_nhlt *entry = NULL;
+ 	int sample_rate, channel_count;
+ 	bool format_change = false;
++	bool ssp_found = false;
+ 	int bit_depth, ret;
+ 	u32 nhlt_type;
+ 	int dev_type = -EINVAL;
+@@ -1876,92 +1877,70 @@ snd_sof_get_nhlt_endpoint_data(struct snd_sof_dev *sdev, struct snd_sof_dai *dai
+ 						   &bit_depth);
+ 		if (ret < 0)
+ 			return ret;
+-
+-		/*
+-		 * We need to know the type of the external device attached to a SSP
+-		 * port to retrieve the blob from NHLT. However, device type is not
+-		 * specified in topology.
+-		 * Query the type for the port and then pass that information back
+-		 * to the blob lookup function.
+-		 */
+-		list_for_each_entry(entry, &ipc4_data->nhlt_list, list) {
+-			dev_type = intel_nhlt_ssp_device_type(sdev->dev, entry->nhlt,
+-							      dai_index);
+-			if (dev_type >= 0)
+-				break;
+-		}
+-		if (dev_type < 0) {
+-			dev_err(sdev->dev, "%s: No match for SSP%d in NHLT table\n",
+-				__func__, dai_index);
+-			return dev_type;
+-		}
+ 		break;
+ 	default:
+ 		return 0;
+ 	}
+ 
+-	dev_dbg(sdev->dev, "dai index %d nhlt type %d direction %d dev type %d\n",
+-		dai_index, nhlt_type, dir, dev_type);
+-
+-	/* find NHLT blob with matching params */
++	/*
++	 * Find the NHLT blob with matching params. The BIOS NHLT sits at the
++	 * head of the list, so search each table completely (including the
++	 * DMIC bit-depth fallback) before moving on to the next one.
++	 *
++	 * The BIOS NHLT is authoritative for the links it describes. If it
++	 * has the DMIC link or the SSP port but no blob for the requested
++	 * params, do not fall back to a generic blob from a topology NHLT.
++	 */
+ 	list_for_each_entry(entry, &ipc4_data->nhlt_list, list) {
++		if (linktype == SOF_DAI_INTEL_SSP) {
++			dev_type = intel_nhlt_ssp_device_type(sdev->dev, entry->nhlt,
++							      dai_index);
++			if (dev_type < 0)
++				continue;
++			ssp_found = true;
++		}
++
++		dev_dbg(sdev->dev,
++			"dai index %d nhlt type %d direction %d dev type %d (%s NHLT)\n",
++			dai_index, nhlt_type, dir, dev_type,
++			entry->from_acpi ? "BIOS" : "topology");
++
+ 		cfg = intel_nhlt_get_endpoint_blob(sdev->dev, entry->nhlt, dai_index,
+ 						   nhlt_type, bit_depth, bit_depth,
+ 						   channel_count, sample_rate, dir,
+ 						   dev_type);
+ 		if (cfg)
+-			break;
+-	}
+-
+-	if (!cfg) {
+-		bool get_new_blob = false;
++			goto out;
+ 
+-		if (format_change) {
+-			/*
+-			 * The 32-bit blob was not found in NHLT table, try to
+-			 * look for 16-bit for DMIC or based on the params for
+-			 * SSP
+-			 */
+-			if (linktype == SOF_DAI_INTEL_DMIC) {
++		if (linktype == SOF_DAI_INTEL_DMIC && !single_bitdepth) {
++			cfg = intel_nhlt_get_endpoint_blob(sdev->dev, entry->nhlt,
++							   dai_index, nhlt_type,
++							   16, 16, channel_count,
++							   sample_rate, dir, dev_type);
++			if (cfg) {
+ 				bit_depth = 16;
+-				if (params_width(params) == 16)
+-					format_change = false;
+-			} else {
+-				bit_depth = params_width(params);
+-				format_change = false;
++				format_change = params_width(params) != 16;
++				goto out;
+ 			}
+-
+-			get_new_blob = true;
+-		} else if (linktype == SOF_DAI_INTEL_DMIC && !single_bitdepth) {
+-			/*
+-			 * The requested 32-bit blob (no format change for the
+-			 * blob request) was not found in NHLT table, try to
+-			 * look for 16-bit blob if the copier supports multiple
+-			 * formats
+-			 */
+-			bit_depth = 16;
+-			format_change = true;
+-			get_new_blob = true;
+ 		}
+ 
+-		if (get_new_blob) {
+-			list_for_each_entry(entry, &ipc4_data->nhlt_list, list) {
+-				cfg = intel_nhlt_get_endpoint_blob(sdev->dev, entry->nhlt,
+-								   dai_index, nhlt_type,
+-								   bit_depth, bit_depth,
+-								   channel_count, sample_rate,
+-								   dir, dev_type);
+-				if (cfg)
+-					goto out;
+-			}
+-		}
++		if (entry->from_acpi &&
++		    (linktype == SOF_DAI_INTEL_SSP ||
++		     intel_nhlt_has_endpoint_type(entry->nhlt, nhlt_type)))
++			break;
++	}
+ 
+-		dev_err(sdev->dev,
+-			"no matching blob for sample rate: %d sample width: %d channels: %d\n",
+-			sample_rate, bit_depth, channel_count);
+-		return -EINVAL;
++	if (linktype == SOF_DAI_INTEL_SSP && !ssp_found) {
++		dev_err(sdev->dev, "%s: No match for SSP%d in NHLT table\n",
++			__func__, dai_index);
++		return dev_type;
+ 	}
+ 
++	dev_err(sdev->dev,
++		"no matching blob for sample rate: %d sample width: %d channels: %d\n",
++		sample_rate, bit_depth, channel_count);
++	return -EINVAL;
++
+ out:
+ 	/* config length should be in dwords */
+ 	*len = cfg->size >> 2;
+@@ -4173,7 +4152,8 @@ static int sof_ipc4_parse_manifest(struct snd_soc_component *scomp, int index,
+ 
+ 			tplg_nhlt->from_acpi = false;
+ 
+-			list_add(&tplg_nhlt->list, &ipc4_data->nhlt_list);
++			/* Keep the BIOS NHLT at the head of the list */
++			list_add_tail(&tplg_nhlt->list, &ipc4_data->nhlt_list);
+ 
+ 			break;
+ 		default:

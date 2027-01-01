@@ -1,14 +1,14 @@
 #!/bin/bash
 set -euo pipefail
 
-# Every x86_64 linux-omarchy recipe ships Intel IPU7 modules prebuilt as $kernel-ipu7 from the
+# Every x86_64 linux-omarchy-modules recipe ships Intel IPU7 modules prebuilt as $kernel-ipu7 from the
 # same commit and patches that intel-ipu7-camera ships in intel-ipu7-drivers-dkms.
 # Keep both in step so a security or hardware patch cannot land in only one.
 
 REPO_ROOT=$(realpath "${BASH_SOURCE[0]%/*}/..")
 PKGBUILDS=${1:-"$REPO_ROOT/pkgbuilds"}
 CAMERA="$PKGBUILDS/intel-ipu7-camera"
-KERNELS=(linux-omarchy linux-omarchy-eevdf linux-omarchy-muqss)
+KERNELS=(linux-omarchy-modules linux-omarchy-eevdf-modules)
 
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 
@@ -33,13 +33,13 @@ for kernel in "${KERNELS[@]}"; do
 
   for patch in "${camera_patches[@]}"; do
     copy="ipu7-$patch"
-    printf '%s\n' "${kernel_sources[@]}" | grep -qxF "$copy" || fail "$kernel does not build with $copy"
+    printf '%s\n' "${kernel_sources[@]}" | grep -xF "$copy" >/dev/null || fail "$kernel does not build with $copy"
     cmp -s "$CAMERA/$patch" "$KERNEL/$copy" || fail "$KERNEL/$copy differs from intel-ipu7-camera's $patch"
   done
 
   for src in "${kernel_sources[@]}"; do
     [[ $src == ipu7-*.patch ]] || continue
-    printf '%s\n' "${camera_patches[@]}" | grep -qxF "${src#ipu7-}" || fail "$kernel carries $src, which intel-ipu7-camera dropped"
+    printf '%s\n' "${camera_patches[@]}" | grep -xF "${src#ipu7-}" >/dev/null || fail "$kernel carries $src, which intel-ipu7-camera dropped"
   done
 done
 
