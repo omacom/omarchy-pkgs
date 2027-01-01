@@ -571,18 +571,22 @@ for recipe in omarchy-settings omarchy-settings-dev; do
   upgrade_cix "$script" "$root" "$cix_moved"
   check_cix "$recipe stepped upgrade" "$root" 'local edit' 'later edit'
 
-  # A full disk left only a hard link and part of a copy at the first attempt.
-  root=$scratch/$recipe-cix-linked
-  pacman_in "$root" -U "$cix_plain"
-  echo 'local edit' > "$root/$cix_audio"
-  ln "$root/$cix_audio" "$root/$cix_fallback"
-  echo 'loc' > "$root/$cix_fallback.new"
-  upgrade_cix "$script" "$root" "$cix_backed_up"
-  echo 'later edit' > "$root/$cix_audio"
-  upgrade_cix "$script" "$root" "$cix_moved"
-  check_cix "$recipe retry after a full disk" "$root" 'local edit' 'later edit'
-  [[ -z $(ls "$root/etc" | grep -F "${cix_audio##*/}") ]] ||
-    { echo "FAIL: $recipe leaves what a full disk left in /etc" >&2; exit 1; }
+  # A full disk left only a hard link and part of a copy at the first attempt. A
+  # second attempt may have stopped after copying the edit to /var/lib.
+  for copied in no yes; do
+    root=$scratch/$recipe-cix-linked-$copied
+    pacman_in "$root" -U "$cix_plain"
+    echo 'local edit' > "$root/$cix_audio"
+    ln "$root/$cix_audio" "$root/$cix_fallback"
+    echo 'loc' > "$root/$cix_fallback.new"
+    [[ $copied == no ]] || install -D "$root/$cix_audio" "$root/$cix_saved"
+    upgrade_cix "$script" "$root" "$cix_backed_up"
+    echo 'later edit' > "$root/$cix_audio"
+    upgrade_cix "$script" "$root" "$cix_moved"
+    check_cix "$recipe retry after a full disk" "$root" 'local edit' 'later edit'
+    [[ -z $(ls "$root/etc" | grep -F "${cix_audio##*/}") ]] ||
+      { echo "FAIL: $recipe leaves what a full disk left in /etc" >&2; exit 1; }
+  done
 
   # The first attempt stops after pacman removes the old file or renames it.
   for from in "$cix_plain" "$cix_backed_up"; do
@@ -634,16 +638,19 @@ for recipe in omarchy-settings omarchy-settings-dev; do
     done
   done
 
-  # Nothing can be saved in /var/lib.
+  # Nothing can be saved in /var/lib, also after a full disk left a hard link.
   for from in "$cix_plain" "$cix_backed_up"; do
-    root=$scratch/$recipe-cix-unwritable-$(basename "$from")
-    pacman_in "$root" -U "$from"
-    : > "$root/${cix_saved%/*}"
-    echo 'local edit' > "$root/$cix_audio"
-    upgrade_cix "$script" "$root" "$cix_moved" 2> /dev/null
-    check_cix "$recipe upgrade without /var/lib" "$root"
-    [[ $(cat "$root/$cix_fallback"*) == 'local edit' ]] ||
-      { echo "FAIL: $recipe loses the CIX audio edit when /var/lib is not writable" >&2; exit 1; }
+    for linked in no yes; do
+      root=$scratch/$recipe-cix-unwritable-$linked-$(basename "$from")
+      pacman_in "$root" -U "$from"
+      : > "$root/${cix_saved%/*}"
+      echo 'local edit' > "$root/$cix_audio"
+      [[ $linked == no ]] || ln "$root/$cix_audio" "$root/$cix_fallback"
+      upgrade_cix "$script" "$root" "$cix_moved" 2> /dev/null
+      check_cix "$recipe upgrade without /var/lib" "$root"
+      [[ $(cat "$root/$cix_fallback"*) == 'local edit' ]] ||
+        { echo "FAIL: $recipe does not keep the CIX audio edit once when /var/lib is not writable" >&2; exit 1; }
+    done
   done
 
   # A full disk cuts every copy short, at a retry too: each edit is still kept
@@ -662,8 +669,23 @@ for recipe in omarchy-settings omarchy-settings-dev; do
   [[ $(cat "${files[@]}" | sort) == $'local edit\nolder edit' ]] && (( ${#files[@]} == 2 )) ||
     { echo "FAIL: $recipe keeps part of a CIX audio edit after a full disk:" >&2; tail -n +1 "${files[@]}" >&2; exit 1; }
 
-  # Nor there across two upgrades, with a second edit and an older .pacsave: each
-  # edit survives, and the last upgrade names the file that holds it.
+  # A retry without room for a link either keeps the link from the first attempt,
+  # because pacman then removes the only other copy.
+  root=$scratch/$recipe-cix-full-retry
+  pacman_in "$root" -U "$cix_plain"
+  echo 'local edit' > "$root/$cix_audio"
+  (
+    cp() { return 1; }
+    cix_hook "$script" "$root" pre_upgrade
+    ln() { return 1; }
+    upgrade_cix "$script" "$root" "$cix_moved"
+  )
+  [[ $(cat "$root/$cix_fallback"*) == 'local edit' ]] ||
+    { echo "FAIL: $recipe loses the CIX audio edit when a retry cannot save it again" >&2; exit 1; }
+
+  # Nothing can be saved in /var/lib across two upgrades, with a second edit and
+  # an older .pacsave: each edit survives, and the last upgrade names the file that
+  # holds it.
   root=$scratch/$recipe-cix-unwritable-stepped
   pacman_in "$root" -U "$cix_plain"
   : > "$root/${cix_saved%/*}"
