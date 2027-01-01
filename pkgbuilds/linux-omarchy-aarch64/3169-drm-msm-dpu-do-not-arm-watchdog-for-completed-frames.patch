@@ -1,0 +1,74 @@
+Subject: [PATCH] drm/msm/dpu: Do not arm the watchdog for a completed frame
+
+Start the frame-done timer after kickoff as before, so a slow kickoff
+does not eat into the timeout. However, an IRQ can already have cleared
+the last busy bit and cancelled the timer by the time we get there.
+Rearming it then leaves frame_done_timeout_ms set: the expiry callback
+sees no busy encoder and returns, and atomic disable reports a pending
+timeout for a frame which finished.
+
+Check the mask under the same lock as kickoff and serialize the final
+busy-bit clear and timer cancellation with the check and arm. Notify
+the CRTC and release resources outside the lock. A partially completed
+frame still gets the normal watchdog.
+
+The race was found by code inspection and reproduced in a mock test.
+A link to Omarchy issue #24693 is unconfirmed.
+
+Fixes: 95bbde1d0d07 ("drm/msm/dpu: Start frame done timer after encoder kickoff")
+---
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+index b507866..911cbd2 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+@@ -1687,6 +1687,7 @@ void dpu_encoder_frame_done_callback(
+ 	if (event & (DPU_ENCODER_FRAME_EVENT_DONE
+ 			| DPU_ENCODER_FRAME_EVENT_ERROR
+ 			| DPU_ENCODER_FRAME_EVENT_PANEL_DEAD)) {
++		guard(spinlock_irqsave)(&dpu_enc->enc_spinlock);
+ 
+ 		if (!dpu_enc->frame_busy_mask[0]) {
+ 			/**
+@@ -1709,20 +1710,21 @@ void dpu_encoder_frame_done_callback(
+ 			}
+ 		}
+ 
+-		if (!dpu_enc->frame_busy_mask[0]) {
+-			atomic_set(&dpu_enc->frame_done_timeout_ms, 0);
+-			timer_delete(&dpu_enc->frame_done_timer);
+-
+-			dpu_encoder_resource_control(drm_enc,
+-					DPU_ENC_RC_EVENT_FRAME_DONE);
++		if (dpu_enc->frame_busy_mask[0])
++			return;
+ 
+-			if (dpu_enc->crtc)
+-				dpu_crtc_frame_event_cb(dpu_enc->crtc, event);
+-		}
++		atomic_set(&dpu_enc->frame_done_timeout_ms, 0);
++		timer_delete(&dpu_enc->frame_done_timer);
+ 	} else {
+ 		if (dpu_enc->crtc)
+ 			dpu_crtc_frame_event_cb(dpu_enc->crtc, event);
++		return;
+ 	}
++
++	dpu_encoder_resource_control(drm_enc, DPU_ENC_RC_EVENT_FRAME_DONE);
++
++	if (dpu_enc->crtc)
++		dpu_crtc_frame_event_cb(dpu_enc->crtc, event);
+ }
+ 
+ static void dpu_encoder_off_work(struct work_struct *work)
+@@ -2401,6 +2403,11 @@ void dpu_encoder_start_frame_done_timer(struct drm_encoder *drm_enc)
+ 	timeout_ms = DPU_ENCODER_FRAME_DONE_TIMEOUT_FRAMES * 1000 /
+ 			drm_mode_vrefresh(&drm_enc->crtc->state->adjusted_mode);
+ 
++	/* The last frame-done IRQ may have run before kickoff returned. */
++	guard(spinlock_irqsave)(&dpu_enc->enc_spinlock);
++	if (!dpu_enc->frame_busy_mask[0])
++		return;
++
+ 	atomic_set(&dpu_enc->frame_done_timeout_ms, timeout_ms);
+ 	mod_timer(&dpu_enc->frame_done_timer,
+ 			jiffies + msecs_to_jiffies(timeout_ms));
