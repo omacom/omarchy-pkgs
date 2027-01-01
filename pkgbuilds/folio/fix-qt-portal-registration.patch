@@ -1,0 +1,191 @@
+diff --git i/src/main.cpp w/src/main.cpp
+index 7b111bc..74ba49e 100644
+--- i/src/main.cpp
++++ w/src/main.cpp
+@@ -305,6 +305,16 @@ int main(int argc, char *argv[]) {
+     if (preQt.helpExit >= 0)
+         return preQt.helpExit;
+ 
++    // Folio uses GIO and D-Bus directly and never uses Qt's portal client
++    // (QDesktopUnixServices), which otherwise probes org.freedesktop.portal.Desktop
++    // on startup and can race two org.freedesktop.host.portal.Registry.Register
++    // calls on the same session bus connection while xdg-desktop-portal starts.
++    const bool sessionPortalSet = qEnvironmentVariableIsSet("QT_NO_XDG_DESKTOP_PORTAL");
++    const QByteArray sessionPortal = qgetenv("QT_NO_XDG_DESKTOP_PORTAL");
++    qputenv("QT_NO_XDG_DESKTOP_PORTAL", "1");
++
++    const bool sessionThemeSet = qEnvironmentVariableIsSet("QT_QPA_PLATFORMTHEME");
++    const QByteArray sessionTheme = qgetenv("QT_QPA_PLATFORMTHEME");
+     int appArgc = argc;
+     char **appArgv = argv;
+     if (preQt.chooser) {
+@@ -314,6 +324,16 @@ int main(int argc, char *argv[]) {
+         appArgv = preQt.chooserArgv.data();
+     }
+     QGuiApplication app(appArgc, appArgv);
++    if (sessionPortalSet)
++        qputenv("QT_NO_XDG_DESKTOP_PORTAL", sessionPortal);
++    else
++        qunsetenv("QT_NO_XDG_DESKTOP_PORTAL");
++    if (preQt.chooser) {
++        if (sessionThemeSet)
++            qputenv("QT_QPA_PLATFORMTHEME", sessionTheme);
++        else
++            qunsetenv("QT_QPA_PLATFORMTHEME");
++    }
+ 
+     // Inspect arguments after QGuiApplication has stripped Qt's own flags
+     // (`-platform`, `-reverse`, etc.).
+diff --git i/tests/test_theme_chooser.cpp w/tests/test_theme_chooser.cpp
+index 78d06f2..db94d1b 100644
+--- i/tests/test_theme_chooser.cpp
++++ w/tests/test_theme_chooser.cpp
+@@ -1,6 +1,8 @@
+ #include "test_helpers.h"
+ 
++#include <QDBusAbstractAdaptor>
+ #include <QDBusConnection>
++#include <QDBusConnectionInterface>
+ #include <QDBusMetaType>
+ #include <QDBusServer>
+ #include <QFontDatabase>
+@@ -12,6 +14,8 @@
+ #include <QLocalSocket>
+ #include <QQmlPropertyMap>
+ #include <QSignalSpy>
++#include <QStandardPaths>
++#include <QTemporaryDir>
+ 
+ #include <cmath>
+ 
+@@ -41,6 +45,31 @@ public slots:
+     void Take(const QVariantMap &options) { received << options; }
+ };
+ 
++class HostPortalRegistryMock : public QDBusAbstractAdaptor {
++    Q_OBJECT
++    Q_CLASSINFO("D-Bus Interface", "org.freedesktop.host.portal.Registry")
++
++public:
++    explicit HostPortalRegistryMock(QObject *parent) : QDBusAbstractAdaptor(parent) {}
++    QStringList registeredApps;
++    QSet<QString> seenSenders;
++    QDBusConnection bus = QDBusConnection::sessionBus();
++
++public slots:
++    void Register(const QString &appId, const QVariantMap &, const QDBusMessage &message)
++    {
++        registeredApps << appId;
++        if (seenSenders.contains(message.service())) {
++            message.setDelayedReply(true);
++            bus.send(message.createErrorReply(
++                QStringLiteral("org.freedesktop.portal.Error.Failed"),
++                QStringLiteral("Could not register app ID: Connection already associated with an application ID")));
++            return;
++        }
++        seenSenders.insert(message.service());
++    }
++};
++
+ // Options as an app's call brings them to the chooser: sent over a D-Bus
+ // connection of their own, so compound values arrive still marshalled.
+ static QVariantMap overDBus(const QVariantMap &options)
+@@ -3318,6 +3347,98 @@ private slots:
+         singleWin->close();
+         QTRY_VERIFY(!closingSingle);
+     }
++
++    void portalClientStartupSkippedAcrossModes()
++    {
++        const QString waylandDisplay = qEnvironmentVariable("WAYLAND_DISPLAY");
++        if (waylandDisplay.isEmpty())
++            QSKIP("no Wayland compositor is available");
++        const QString runtimeDir = qEnvironmentVariable("XDG_RUNTIME_DIR");
++        const QString waylandSocket = QDir::isAbsolutePath(waylandDisplay)
++            ? waylandDisplay
++            : runtimeDir + QLatin1Char('/') + waylandDisplay;
++        if ((!QDir::isAbsolutePath(waylandDisplay) && runtimeDir.isEmpty()) || !QFileInfo::exists(waylandSocket))
++            QSKIP("Wayland compositor socket is not available");
++
++        const QString dbusDaemon = QStandardPaths::findExecutable(QStringLiteral("dbus-daemon"));
++        if (dbusDaemon.isEmpty())
++            QSKIP("dbus-daemon is not installed");
++
++        const QString folio = QCoreApplication::applicationDirPath() + "/folio";
++        QVERIFY2(QFileInfo::exists(folio), qPrintable("missing binary: " + folio));
++
++        QTemporaryDir emptyDataDir;
++        QVERIFY(emptyDataDir.isValid());
++        QProcessEnvironment daemonEnv = QProcessEnvironment::systemEnvironment();
++        daemonEnv.insert(QStringLiteral("XDG_DATA_DIRS"), emptyDataDir.path());
++
++        QProcess daemon;
++        daemon.setProcessEnvironment(daemonEnv);
++        daemon.start(dbusDaemon, {QStringLiteral("--session"), QStringLiteral("--print-address=1"), QStringLiteral("--nofork")});
++        QVERIFY2(daemon.waitForStarted(5000), "dbus-daemon failed to start");
++        auto stop = [](QProcess &process) {
++            if (process.state() == QProcess::NotRunning)
++                return;
++            process.terminate();
++            if (!process.waitForFinished(2000)) {
++                process.kill();
++                process.waitForFinished(1000);
++            }
++        };
++        const auto stopDaemon = qScopeGuard([&] { stop(daemon); });
++
++        QByteArray addressBuf;
++        QTRY_VERIFY_WITH_TIMEOUT([&] {
++            addressBuf += daemon.readAllStandardOutput();
++            return addressBuf.contains('\n');
++        }(), 5000);
++        const QString busAddress = QString::fromUtf8(addressBuf.split('\n').first().trimmed());
++        QVERIFY2(!busAddress.isEmpty(), "dbus-daemon printed an empty session bus address");
++
++        const QString connName = QStringLiteral("folio-portal-registry-test");
++        const auto disconnectBus = qScopeGuard([&] { QDBusConnection::disconnectFromBus(connName); });
++        QDBusConnection bus = QDBusConnection::connectToBus(busAddress, connName);
++        QVERIFY2(bus.isConnected(), qPrintable(bus.lastError().message()));
++
++        QObject portalRoot;
++        auto *registry = new HostPortalRegistryMock(&portalRoot);
++        registry->bus = bus;
++        QVERIFY(bus.registerObject(QStringLiteral("/org/freedesktop/portal/desktop"), &portalRoot));
++
++        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
++        env.remove(QStringLiteral("QT_QPA_PLATFORM"));
++        env.remove(QStringLiteral("QT_NO_XDG_DESKTOP_PORTAL"));
++        env.insert(QStringLiteral("XDG_CURRENT_DESKTOP"), QStringLiteral("Hyprland"));
++        env.insert(QStringLiteral("DBUS_SESSION_BUS_ADDRESS"), busAddress);
++        env.insert(QStringLiteral("QT_FORCE_STDERR_LOGGING"), QStringLiteral("1"));
++
++        const QString portal = QStringLiteral("org.freedesktop.portal.Desktop");
++        const struct { QString argument, service; } modes[] = {
++            {QStringLiteral("chooser"), QStringLiteral("org.freedesktop.impl.portal.desktop.folio")},
++            {QStringLiteral("--file-manager-service"), QStringLiteral("org.freedesktop.FileManager1")},
++        };
++        for (const auto &mode : modes) {
++            QProcess proc;
++            const auto stopFolio = qScopeGuard([&] { stop(proc); });
++            proc.setProcessEnvironment(env);
++            proc.start(folio, {QStringLiteral("-platform"), QStringLiteral("wayland"), mode.argument});
++            QVERIFY(proc.waitForStarted(5000));
++            QTRY_VERIFY_WITH_TIMEOUT(proc.state() == QProcess::NotRunning
++                                     || bus.interface()->isServiceRegistered(mode.service), 5000);
++            if (proc.state() == QProcess::NotRunning)
++                QFAIL(proc.readAllStandardError().constData());
++
++            QVERIFY(bus.registerService(portal));
++            QTest::qWait(200);
++            proc.terminate();
++            QVERIFY(proc.waitForFinished(3000));
++            const QByteArray err = proc.readAllStandardError();
++            QVERIFY2(!err.contains("Failed to register with host portal"), err.constData());
++            QVERIFY2(!err.contains("Cannot set badge number"), err.constData());
++            QCOMPARE(registry->registeredApps, QStringList());
++            QVERIFY(bus.unregisterService(portal));
++        }
++    }
+ };
+ 
+ QTEST_MAIN(ThemeChooserTests)
