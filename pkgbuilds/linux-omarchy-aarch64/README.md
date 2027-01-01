@@ -1042,3 +1042,28 @@ Not sent upstream yet.
 `3152` (folded from [#6400](https://github.com/omacom/omarchy-pkgs/pull/6400) and rebased onto `3145`) resolves the DT `"iface"` / `"fsgen"` clock supplier platform device before `devm_clk_get()` and adds an explicit `DL_FLAG_AUTOREMOVE_CONSUMER` device link from `qcom-soundwire` to its `iface` supplier and from `lpass-{rx,tx,wsa}-macro` (via `lpass_macro_link_clock_supplier()` in `lpass-macro-common`) to `va-macro`, deferring probe if the supplier is not bound. On encrypted-root Qualcomm laptops where `deferred_probe_timeout` drops `fw_devlink` links during passphrase entry, this restores system sleep/resume ordering and eliminates the `WARNING: drivers/base/regmap/regcache.c:530 at regcache_sync_region` on every `s2idle` resume ([#6383](https://github.com/omacom/omarchy-pkgs/issues/6383)).
 
 All 12 modified kernel `.c` files compile cleanly with `-Werror` against `7.3.8-42-omarchy` headers.
+
+### System sleep after a platform xHCI host dies (`3153`)
+
+The [Surface Laptop 7 log](https://github.com/omacom/omarchy/issues/18970#issuecomment-6991208684)
+shows `platform_pm_suspend` returning `-22` after a stop endpoint timeout.
+A dead host's root hubs can still appear to be running, so `xhci_suspend()`
+rejects every sleep attempt. Skip the dead controller's suspend and resume
+callbacks while keeping its platform clocks paired. Resume a runtime-suspended
+host first so its DWC3 parent has power when it reads registers during
+system suspend. The USB controller still needs separate recovery.
+
+Three cases keep their normal system and runtime PM paths.
+
+- MediaTek v2 can leave a dead host inaccessible after a failed low-power
+  exit. Suspend must still check for that state and resume must still try
+  to power the host back up.
+- An active USB debug port (DbC) can keep polling registers after the host
+  dies. Suspend must drain that work or fail before power is cut. A port
+  stopped for suspend still needs its matching resume. A disabled port
+  with no pending restart can safely take the shortcut.
+- Platform PM quirks may need to undo work from suspend. On Renesas RZ/G3E,
+  resume must release the shared reset even if the host died during sleep.
+
+Hardware testing is pending. Drop `3153` when upstream handles dead
+platform hosts in `xhci-plat.c`.
