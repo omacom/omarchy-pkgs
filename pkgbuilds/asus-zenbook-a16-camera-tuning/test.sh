@@ -135,8 +135,9 @@ source "$package_dir/PKGBUILD"
 [[ ${source[0]} == *::https://dlcdnets.asus.com/*.exe\?model=UX3607OA ]] || fail "the tuning comes from ASUS's download"
 [[ " ${license[*]} " == *" LicenseRef-proprietary "* ]] || fail "the license names ASUS's data"
 
-# package() on stand-ins for what the build makes: the tuning lands where
-# Omarchy's camera relay looks for it, one file per soft ISP name.
+# package() on stand-ins for what the build makes: the tuning lands in the
+# package-private directory (inactive until the planned camera relay update
+# selects it via LIBCAMERA_IPA_CONFIG_PATH), one file per soft ISP name.
 srcdir="$scratch/src"
 pkgdir="$scratch/pkg"
 mkdir -p "$srcdir"
