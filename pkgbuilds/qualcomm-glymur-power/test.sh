@@ -18,8 +18,8 @@ if command -v udevadm >/dev/null 2>&1; then
   udevadm verify --no-style "$power_rules" >/dev/null ||
     fail "power udev rules pass udevadm verify"
 fi
-grep -qx 'PROGRAM!="/usr/bin/grep -qzaFx qcom,glymur /sys/firmware/devicetree/base/compatible", GOTO="qualcomm_glymur_power_end"' "$power_rules" ||
-  fail "power rules guard execution on qcom,glymur compatible"
+grep -qx 'PROGRAM!="/usr/bin/grep -qzaFx -e qcom,glymur -e qcom,mahua -e qcom,kalambo /sys/firmware/devicetree/base/compatible", GOTO="qualcomm_glymur_power_end"' "$power_rules" ||
+  fail "power rules guard execution on qcom,glymur/mahua/kalambo compatible"
 awk '
   /\\$/ { sub(/\\$/, ""); buf = buf $0; next }
   { print buf $0; buf = "" }
@@ -27,13 +27,18 @@ awk '
 awk '
   /^TEST=="\/run\/archiso\/bootmnt", GOTO="qualcomm_glymur_power_usb_end"$/ { in_usb = 1; next }
   /^LABEL="qualcomm_glymur_power_usb_end"$/ { in_usb = 0; after_usb = 1; next }
-  in_usb && /DRIVER=="dwc3-qcom",.*ATTR\{power\/control\}="auto", ATTR\{power\/autosuspend_delay_ms\}="200"/ { dwc3 = 1 }
-  in_usb && /DRIVER=="xhci-hcd", DRIVERS=="dwc3-qcom",.*ATTR\{power\/control\}="auto"/ { xhci = 1 }
-  in_usb && /DRIVER=="qcom-qmp-combo-phy\|qcom-qmp-usb-phy",.*ATTR\{power\/control\}="auto"/ { phy = 1 }
+  in_usb && /DRIVER=="dwc3-qcom", KERNEL!="a400000\.usb",.*ATTR\{power\/control\}="auto", ATTR\{power\/autosuspend_delay_ms\}="200"/ { dwc3 = 1 }
+  in_usb && /DRIVER=="xhci-hcd", DRIVERS=="dwc3-qcom", KERNELS!="a400000\.usb",.*ATTR\{power\/control\}="auto"/ { xhci = 1 }
+  in_usb && /DRIVER=="qcom-qmp-combo-phy",.*ATTR\{power\/control\}="auto"/ { phy = 1 }
+  in_usb && /DRIVER=="dwc3-qcom", KERNEL=="a400000\.usb",.*ATTR\{power\/control\}="on"/ { usb_a_dwc3 = 1 }
+  in_usb && /DRIVER=="xhci-hcd", DRIVERS=="dwc3-qcom", KERNELS=="a400000\.usb",.*ATTR\{power\/control\}="on"/ { usb_a_xhci = 1 }
+  in_usb && /DRIVER=="qcom-qmp-usb-phy",.*ATTR\{power\/control\}="on"/ { usb_a_phy = 1 }
+  in_usb && /DRIVER=="qcom-qmp-usb-phy",.*ATTR\{power\/control\}="auto"/ { bad_usb_phy = 1 }
+  in_usb && /SUBSYSTEM=="usb", ENV\{DEVTYPE\}=="usb_device", KERNEL=="usb\[0-9\]\*", KERNELS=="a400000\.usb",.*ATTR\{power\/control\}="on"/ { roothub = 1 }
   after_usb && /ATTR\{vendor\}=="0x17cb", ATTR\{class\}=="0x028000",.*ATTR\{power\/wakeup\}="disabled", ATTR\{\.\.\/power\/wakeup\}="disabled"/ { wifi = 1 }
-  END { exit !(dwc3 && xhci && phy && wifi) }
+  END { exit !(dwc3 && xhci && phy && usb_a_dwc3 && usb_a_xhci && usb_a_phy && roothub && wifi && !bad_usb_phy) }
 ' "$scratch/power.rules" ||
-  fail "USB/PHY runtime PM rules sit inside live-ISO skip and PCIe Wi-Fi wakeup rule sits after it"
+  fail "USB-C/PHY runtime PM and USB-A keep-awake rules sit inside live-ISO skip and PCIe Wi-Fi wakeup rule sits after it"
 
 # Sleep config
 grep -qx 'MemorySleepMode=s2idle' "$package_dir/60-qualcomm-glymur-sleep.conf" ||
@@ -244,6 +249,21 @@ run_sleep_hook "$f_bt_off" pre hybrid-sleep
 run_sleep_hook "$f_bt_off" post suspend-then-hibernate
 [[ $(<"$f_bt_off/bt_0") == "blocked" && ! -e $f_bt_off/rfkill.log ]] ||
   fail "already-blocked Bluetooth is untouched across hybrid-sleep / suspend-then-hibernate"
+
+# Mahua and Kalambo compatibles also run the sleep hook cleanly
+for x2_compat in qcom,mahua qcom,kalambo; do
+  f_x2="$scratch/sleep-${x2_compat//,/-}"
+  make_sleep_fixture "$f_x2" "$x2_compat" unblocked
+  run_sleep_hook "$f_x2" pre suspend
+  [[ $(<"$f_x2/sys/devices/pci0004:00/0004:00:00.0/power/wakeup") == "disabled" &&
+     $(<"$f_x2/sys/devices/platform/soc@0/a400000.usb/power/wakeup") == "disabled" &&
+     $(<"$f_x2/bt_0") == "blocked" ]] ||
+    fail "pre suspend runs on $x2_compat"
+  run_sleep_hook "$f_x2" post suspend
+  [[ $(<"$f_x2/sys/devices/platform/soc@0/a400000.usb/power/wakeup") == "enabled" &&
+     $(<"$f_x2/bt_0") == "unblocked" && -z $(ls -A "$f_x2/run") ]] ||
+    fail "post resume restores state on $x2_compat"
+done
 
 # Non-Glymur boards, missing DT, and hibernate are safe no-ops
 for case_spec in "qcom,x1e80100:suspend" ":suspend" "qcom,glymur:hibernate"; do

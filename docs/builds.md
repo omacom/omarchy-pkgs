@@ -7,8 +7,8 @@ all call it.
 
 Within one `bin/build` run, the build system handles dependencies between the
 packages it was asked to build. CI normally builds each package in its own job
-against `edge`, with two exceptions: packages coupled via `"rebuild_in_pr": true`
-(`helpers/pr-build-groups.py`) run together in one ordered `bin/build` job so
+against `edge`, with two exceptions: non-module packages coupled via `rebuild_on`
+when both change in the same PR (`helpers/pr-build-groups.py`) run together in one ordered `bin/build` job so
 downstream packages build against the PR's freshly built prerequisites and
 publish together atomically, and out-of-tree kernel modules
 (`linux-omarchy*-modules`) run in `build-modules` after `build`, downloading
@@ -139,8 +139,10 @@ confined:
   `helpers/apparmor-userns` (`omarchy-builder-userns`) and passes
   `--security-opt apparmor=omarchy-builder-userns`. That profile grants
   `userns,`, `mount,`, `remount,`, `umount,`, and `pivot_root,` without
-  changing host-wide sysctls while continuing to deny writes to `/proc/sys/**`,
-  `/sys/**`, and sensitive `/proc` controls despite `systempaths=unconfined`.
+  changing host-wide sysctls while continuing to deny writes to `/proc/sys/**`
+  (except `/proc/sys/user/max_user_namespaces`, which `bwrap --disable-userns`
+  writes inside its child user namespace), `/sys/**`, and sensitive `/proc`
+  controls despite `systempaths=unconfined`.
 - On rootless Podman (`--userns=keep-id`) or user-namespace-remapped Docker,
   host `/proc/sys` is already isolated by the outer user namespace, so
   `bin/build` passes `seccomp=unconfined` and `unmask=ALL` /
