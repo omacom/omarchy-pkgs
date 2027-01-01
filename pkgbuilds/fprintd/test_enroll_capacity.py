@@ -35,7 +35,7 @@ typedef int gboolean;
 typedef int gint;
 typedef struct { int domain, code; const char *message; } GError;
 typedef struct { const char *driver; unsigned features; } FpDevice;
-typedef struct { int unused; } FpPrint;
+typedef struct { gboolean device_stored; } FpPrint;
 typedef struct { int unused; } GAsyncResult;
 typedef struct { int unused; } GObject;
 typedef struct { int fd; } FpiDeviceAurora;
@@ -74,22 +74,37 @@ enum {
 #define SIGNAL_ENROLL_STATUS 0
 static const int signals[] = {42};
 static GError injected_error;
+static GError rollback_error = {FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO, "rollback failed"};
 static GError *finish_error;
-static FpPrint successful_print;
+static FpPrint successful_print = {TRUE};
 static FpPrint *finish_print;
 static unsigned device_prints, host_prints;
-static unsigned list_calls, delete_calls, retry_calls, completed, saved, emitted;
-static int save_result, terminal;
+static unsigned list_calls, delete_calls, rollback_delete_calls, retry_calls, completed, saved, emitted;
+static int save_result, rollback_fail, terminal;
 static const char *status;
 static const char *fp_device_get_driver(FpDevice *dev) { return dev->driver; }
 static gboolean fp_device_has_feature(FpDevice *dev, unsigned feature)
 { return (dev->features & feature) != 0; }
+static gboolean fp_print_get_device_stored(FpPrint *print)
+{ return print && print->device_stored; }
 static gboolean g_error_matches(GError *e, int domain, int code)
 { return e && e->domain == domain && e->code == code; }
 static FprintDevicePrivate *fprint_device_get_instance_private(FprintDevice *rdev)
 { return &rdev->priv; }
 static FpPrint *fp_device_enroll_finish(FpDevice *dev, GAsyncResult *res, GError **error)
 { (void)dev; (void)res; *error = finish_error; return finish_print; }
+static gboolean fp_device_delete_print_sync(FpDevice *dev, FpPrint *print,
+                                            void *cancel, GError **error)
+{
+  (void)dev; (void)cancel;
+  assert(print == &successful_print);
+  rollback_delete_calls++;
+  if (rollback_fail) {
+    if (error) *error = &rollback_error;
+    return FALSE;
+  }
+  return TRUE;
+}
 /* Model the dangerous operation: collect a device print missing from the host.
  * The callback must not even enter it for apple-sep. The control driver does. */
 static gboolean try_delete_print(FprintDevice *rdev)
@@ -132,8 +147,8 @@ static void reset(int code)
   finish_error = &injected_error;
   finish_print = NULL;
   device_prints = 7; host_prints = 0;
-  list_calls = delete_calls = retry_calls = completed = saved = emitted = 0;
-  save_result = terminal = 0; status = NULL;
+  list_calls = delete_calls = rollback_delete_calls = retry_calls = completed = saved = emitted = 0;
+  save_result = rollback_fail = terminal = 0; status = NULL;
 }
 int main(void)
 {
@@ -149,7 +164,7 @@ int main(void)
       @INJECT_ENOSPC@
       enroll_cb(&dev, NULL, &rdev);
       assert(device_prints == 7 && host_prints == known);
-      assert(list_calls == 0 && delete_calls == 0 && retry_calls == 0);
+      assert(list_calls == 0 && delete_calls == 0 && rollback_delete_calls == 0 && retry_calls == 0);
       assert(saved == 0 && emitted == 1 && terminal && completed == 1);
       assert(strcmp(status, "enroll-data-full") == 0);
     }
@@ -173,20 +188,34 @@ int main(void)
     }
   }
   dev.driver = "apple-sep";
+  dev.features = FP_DEVICE_FEATURE_STORAGE_LIST | FP_DEVICE_FEATURE_STORAGE_DELETE;
   reset(FP_DEVICE_ERROR_GENERAL);
   enroll_cb(&dev, NULL, &rdev);
   assert(strcmp(status, "enroll-unknown-error") == 0 && completed == 1);
   reset(FP_DEVICE_ERROR_GENERAL);
   finish_error = NULL; finish_print = &successful_print;
   enroll_cb(&dev, NULL, &rdev);
-  assert(strcmp(status, "enroll-completed") == 0 && saved == 1 && terminal);
+  assert(strcmp(status, "enroll-completed") == 0 && saved == 1 && terminal && rollback_delete_calls == 0);
+
+  /* When saving to /var/lib/fprint fails (e.g. ENOSPC), apple-sep must roll back
+   * the newly created SEP identity instead of orphaning the slot, without touching
+   * any other print in SEP. */
   reset(FP_DEVICE_ERROR_GENERAL);
   finish_error = NULL; finish_print = &successful_print; save_result = -ENOSPC;
   enroll_cb(&dev, NULL, &rdev);
-  assert(strcmp(status, "enroll-failed") == 0 && saved == 1 && terminal);
-  assert(delete_calls == 0 && retry_calls == 0);
+  assert(strcmp(status, "enroll-failed") == 0 && saved == 1 && terminal && completed == 1);
+  assert(list_calls == 0 && delete_calls == 0 && retry_calls == 0);
+  assert(rollback_delete_calls == 1);
+
+  /* Even if rollback fails, enroll-failed still completes cleanly */
+  reset(FP_DEVICE_ERROR_GENERAL);
+  finish_error = NULL; finish_print = &successful_print; save_result = -ENOSPC; rollback_fail = 1;
+  enroll_cb(&dev, NULL, &rdev);
+  assert(strcmp(status, "enroll-failed") == 0 && saved == 1 && terminal && completed == 1);
+  assert(rollback_delete_calls == 1);
+
   @TEST_UTILS@
-  puts("PASS: capacity status, 32 SEP storage cases, other-driver controls, host save failure");
+  puts("PASS: capacity status, 32 SEP storage cases, other-driver controls, host save failure rollback");
   return 0;
 }
 '''
