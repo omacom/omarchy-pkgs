@@ -571,15 +571,18 @@ for recipe in omarchy-settings omarchy-settings-dev; do
   upgrade_cix "$script" "$root" "$cix_moved"
   check_cix "$recipe stepped upgrade" "$root" 'local edit' 'later edit'
 
-  # A full disk left only a hard link at the first attempt.
+  # A full disk left only a hard link and part of a copy at the first attempt.
   root=$scratch/$recipe-cix-linked
   pacman_in "$root" -U "$cix_plain"
   echo 'local edit' > "$root/$cix_audio"
   ln "$root/$cix_audio" "$root/$cix_fallback"
+  echo 'loc' > "$root/$cix_fallback.new"
   upgrade_cix "$script" "$root" "$cix_backed_up"
   echo 'later edit' > "$root/$cix_audio"
   upgrade_cix "$script" "$root" "$cix_moved"
   check_cix "$recipe retry after a full disk" "$root" 'local edit' 'later edit'
+  [[ -z $(ls "$root/etc" | grep -F "${cix_audio##*/}") ]] ||
+    { echo "FAIL: $recipe leaves what a full disk left in /etc" >&2; exit 1; }
 
   # The first attempt stops after pacman removes the old file or renames it.
   for from in "$cix_plain" "$cix_backed_up"; do
@@ -602,6 +605,17 @@ for recipe in omarchy-settings omarchy-settings-dev; do
   rm "$root/$cix_audio.pacsave"
   upgrade_cix "$script" "$root" "$cix_moved"
   check_cix "$recipe retry after clearing the .pacsave" "$root" 'local edit'
+
+  # The first attempt stops between copying an older .pacsave and removing it.
+  root=$scratch/$recipe-cix-retry-copied
+  pacman_in "$root" -U "$cix_backed_up"
+  echo 'local edit' > "$root/$cix_audio"
+  echo 'older edit' > "$root/$cix_audio.pacsave"
+  cix_hook "$script" "$root" pre_upgrade
+  pacman_in "$root" -U "$cix_moved"
+  cp "$root/$cix_audio.pacsave.1" "$root/${cix_saved%/*}/"
+  upgrade_cix "$script" "$root" "$cix_moved"
+  check_cix "$recipe retry after copying an older .pacsave" "$root" 'local edit' 'older edit'
 
   # Bash takes these options from pacman's environment, and they change what the
   # cleanup's pattern for pacman's copies finds.
@@ -632,14 +646,15 @@ for recipe in omarchy-settings omarchy-settings-dev; do
       { echo "FAIL: $recipe loses the CIX audio edit when /var/lib is not writable" >&2; exit 1; }
   done
 
-  # A full disk cuts every copy short: each edit is still kept whole, once, and no
-  # part of one is left as a backup.
+  # A full disk cuts every copy short, at a retry too: each edit is still kept
+  # whole, once, and no part of one is left as a backup.
   root=$scratch/$recipe-cix-full
   pacman_in "$root" -U "$cix_backed_up"
   echo 'local edit' > "$root/$cix_audio"
   echo 'older edit' > "$root/$cix_audio.pacsave"
   (
     cp() { head -c 4 -- "${@: -2:1}" > "${@: -1}"; return 1; }
+    cix_hook "$script" "$root" pre_upgrade
     upgrade_cix "$script" "$root" "$cix_moved"
   )
   check_cix "$recipe upgrade on a full disk" "$root"
