@@ -7,8 +7,8 @@ all call it.
 
 Within one `bin/build` run, the build system handles dependencies between the
 packages it was asked to build. CI normally builds each package in its own job
-against `edge`, with two exceptions: packages coupled via `"rebuild_in_pr": true`
-(`helpers/pr-build-groups.py`) run together in one ordered `bin/build` job so
+against `edge`, with two exceptions: non-module packages coupled via `rebuild_on`
+when both change in the same PR (`helpers/pr-build-groups.py`) run together in one ordered `bin/build` job so
 downstream packages build against the PR's freshly built prerequisites and
 publish together atomically, and out-of-tree kernel modules
 (`linux-omarchy*-modules`) run in `build-modules` after `build`, downloading

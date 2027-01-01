@@ -1,0 +1,2131 @@
+Some displays take one stream per tile and describe their tiles with a
+DisplayID tile block, such as the LG UltraFine 5K with its two 2560x2880
+tiles on two DisplayPort connectors. Each tile was an output of its own.
+
+A group whose tiles make up one display's grid, and which share a timing,
+is now one output: its (0,0) tile's. Its tiled modes come first, the
+preferred one among them, and the first tile's own modes follow. A
+tiled commit drives every tile's CRTC in one atomic commit, each tile
+scanning out its part of one framebuffer, and a frame is presented once
+every tile has flipped, with the first tile's timestamp.
+
+The other tiles' CRTCs are the output's commits' to take and give up: a
+commit into a tiled mode takes them, as the tiles hold them or from free
+ones, and one leaving it turns them off, as do disabling the output and
+its group changing, e.g. by an unplug. A tiled mode no CRTC is free for
+fails, for the consumer to fall back to the first tile's modes.
+
+The cursor shows on every tile's cursor plane, also as queued commits'
+late cursor. A picture adopted with AQ_SPLASH_ADOPT stays only while
+every tile keeps its own, or while the first tile shows its own alone,
+untiled, as a splash that couldn't light every tile leaves it; handoff()
+leaves every tile lit. Tearing commits on a tiled output wait for
+vblank, as each tile would tear at a height of its own. VRR stays off in
+a tiled mode, as nothing makes the tiles' CRTCs stretch a refresh
+together, and a commit asking for it leaves it off in the output's
+state.
+
+A group that can't be joined, e.g. one without a timing every tile has,
+stays as it was, and AQ_NO_TILED_OUTPUTS=1 keeps every group apart.
+
+No exported symbol or existing struct member moves: the new members
+go at the ends of SDRMCRTC, SDRMConnector and SDRMConnectorCommitData,
+which only aquamarine creates, and CDRMAtomicRequest's planeProps() and
+commit() gain overloads rather than parameters.
+
+Ported to 0.16.0 with Omarchy's patches: a successful test runs apply()
+there, so what tiles take and give up is applied apart, by real commits
+only; an adoption ends as its commit is built; a tiled modeset clears
+all-zero HDR metadata rather than sending it; and the VT restore's drift
+check from hyprwm's 166ce91 counts a tile's CRTC as expected, so
+returning to a tiled display doesn't reset KMS.
+---
+ CMakeLists.txt                            |   9 +
+ docs/env.md                               |   1 +
+ include/aquamarine/backend/DRM.hpp        |  62 ++-
+ include/aquamarine/backend/drm/Atomic.hpp |  13 +
+ src/backend/drm/AsyncCommit.cpp           |  13 +-
+ src/backend/drm/AsyncCommit.hpp           |  16 +-
+ src/backend/drm/DRM.cpp                   | 539 +++++++++++++++++++---
+ src/backend/drm/Tiles.cpp                 | 118 +++++
+ src/backend/drm/Tiles.hpp                 |  44 ++
+ src/backend/drm/impl/Atomic.cpp           | 475 ++++++++++++++-----
+ tests/Tiles.cpp                           | 131 ++++++
+ 11 files changed, 1215 insertions(+), 206 deletions(-)
+ create mode 100644 src/backend/drm/Tiles.cpp
+ create mode 100644 src/backend/drm/Tiles.hpp
+ create mode 100644 tests/Tiles.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 8558e2e..2c990b7 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -167,6 +167,15 @@ add_test(
+   COMMAND commitThread "commitThread")
+ add_dependencies(tests commitThread)
+ 
++add_executable(tiles "tests/Tiles.cpp")
++target_include_directories(tiles PRIVATE "./src/backend/drm")
++target_link_libraries(tiles PRIVATE PkgConfig::deps aquamarine)
++add_test(
++  NAME "tiles"
++  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}/tests
++  COMMAND tiles "tiles")
++add_dependencies(tests tiles)
++
+ # Installation
+ install(TARGETS aquamarine)
+ install(DIRECTORY "include/aquamarine" DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+diff --git a/docs/env.md b/docs/env.md
+index e6d8483..7165cdd 100644
+--- a/docs/env.md
++++ b/docs/env.md
+@@ -9,6 +9,7 @@ Unless specified otherwise, a variable is enabled if and only if it's set to `1`
+ `AQ_NO_ATOMIC` -> Disables drm atomic modesetting
+ `AQ_MGPU_NO_EXPLICIT` -> Disables explicit syncing on mgpu buffers
+ `AQ_NO_MODIFIERS` -> Disables modifiers for DRM buffers
++`AQ_NO_TILED_OUTPUTS` -> Shows each tile of a display that takes one stream per tile (e.g. the LG UltraFine 5K) as an output of its own, instead of joining them into one
+ `AQ_SPLASH_ADOPT` -> An output found lit at startup, e.g. by a boot splash, keeps its picture until the first rendered frame if configured in the mode it was found in. Setting it vouches that whatever is lit at startup may stay on screen, a console included. Atomic modesetting only
+ 
+ ### Input
+diff --git a/include/aquamarine/backend/DRM.hpp b/include/aquamarine/backend/DRM.hpp
+index f1cfa92..3fd351d 100644
+--- a/include/aquamarine/backend/DRM.hpp
++++ b/include/aquamarine/backend/DRM.hpp
+@@ -167,6 +167,14 @@ namespace Aquamarine {
+     };
+ 
+     struct SDRMCRTC {
++        // a page-flip event's vblank
++        struct SFlipEvent {
++            bool         valid = false;
++            unsigned int seq   = 0;
++            unsigned int sec   = 0;
++            unsigned int usec  = 0;
++        };
++
+         uint32_t               id = 0;
+         std::vector<SDRMLayer> layers;
+         int32_t                refresh = 0; // unused
+@@ -178,12 +186,7 @@ namespace Aquamarine {
+             uint64_t                                       commitID    = 0;
+             bool                                           resultReady = true;
+ 
+-            struct {
+-                bool         valid = false;
+-                unsigned int seq   = 0;
+-                unsigned int sec   = 0;
+-                unsigned int usec  = 0;
+-            } early;
++            SFlipEvent                                     early; // arrived before the commit's result
+         } pendingFlip;
+ 
+         uintptr_t armPageFlip(Hyprutils::Memory::CWeakPointer<SDRMConnector> connector, bool async, std::optional<uintptr_t> id = std::nullopt, uint64_t commitID = 0,
+@@ -228,6 +231,9 @@ namespace Aquamarine {
+             uint32_t props[9] = {0};
+         };
+         UDRMCRTCProps props;
++
++        // a tiled output's own flip, held until its tiles' CRTCs have flipped too, cleared with pendingFlip
++        SFlipEvent heldFlip;
+     };
+ 
+     class CDRMOutput : public IOutput {
+@@ -267,6 +273,7 @@ namespace Aquamarine {
+         CDRMOutput(const std::string& name_, Hyprutils::Memory::CWeakPointer<CDRMBackend> backend_, Hyprutils::Memory::CSharedPointer<SDRMConnector> connector_);
+ 
+         bool commitState(bool onlyTest = false);
++        bool cursorOnEveryTile() const;
+         bool prepareAsyncCommitData(const COutputState::CSnapshot& snapshot, SDRMConnectorCommitData& data, Hyprutils::OS::CFileDescriptor& mgpuFence, bool& mgpuAcquired,
+                                     bool& requiresSync);
+ 
+@@ -322,6 +329,12 @@ namespace Aquamarine {
+             bool     ctmd       = false;
+             bool     hdrd       = false; // true if hdr blob needs updating or clearing
+ 
++            // the primary planes keep an adopted picture
++            bool keptPicture = false;
++
++            // tiles took CRTCs or gave theirs up, for others to have
++            bool tilesMoved = false;
++
+             // staged connector property values for this commit. on a successful non-test
+             // commit these are copied into SDRMConnector::atomic so subsequent page-flips
+             // can skip re-emitting unchanged values (some displays, notably samsung TVs,
+@@ -332,13 +345,33 @@ namespace Aquamarine {
+             uint16_t contentType = 0;
+             uint32_t crtcID      = 0;
+ 
+-            // true if the max_bpc property was actually added to the atomic request
++            // true if the max_bpc property was actually added to the atomic request, for any tile
+             // (i.e. not skipped as an unchanged cached value on a page-flip). only when
+             // this is set may a commit failure be attributed to max_bpc and trigger the
+             // max_bpc-less retry / maxBpcFailed workaround (see amdgpu eDP handling).
+             bool maxBpcEmitted = false;
+         } atomic;
+ 
++        // a tile connector's values as atomic stages them for the output's own above
++        struct SStagedProps {
++            uint64_t maxBpc      = 0;
++            uint64_t colorspace  = 0;
++            uint16_t contentType = 0;
++            uint32_t crtcID      = 0;
++        };
++
++        // a tiled mode's tiles (see SDRMConnector::tiles) and the CRTCs that drive them, atomic only
++        struct STile {
++            Hyprutils::Memory::CSharedPointer<SDRMConnector> connector;
++            Hyprutils::Memory::CSharedPointer<SDRMCRTC>      crtc;
++            SStagedProps                                     staged;
++            int32_t                                          outFence = -1;
++        };
++
++        std::vector<STile>                                            tiles;
++        Hyprutils::Math::Vector2D                                     tileSize;      // zero unless the mode is tiled
++        std::vector<Hyprutils::Memory::CSharedPointer<SDRMConnector>> releasedTiles; // those a modeset turns off, atomic only
++
+         void calculateMode(Hyprutils::Memory::CSharedPointer<SDRMConnector> connector);
+     };
+ 
+@@ -369,6 +402,11 @@ namespace Aquamarine {
+         void                                           invalidateFrame();
+         void                                           setCRTC(Hyprutils::Memory::CSharedPointer<SDRMCRTC> newCRTC);
+         void                                           adoptPicture();
++        void                                           endAdoption();
++        bool                                           isTiledMode(const Hyprutils::Memory::CWeakPointer<SOutputMode>& mode) const;
++        bool                                           releasesCRTC(const Hyprutils::Memory::CSharedPointer<SDRMCRTC>& crtc, bool flipEvents) const;
++        bool                                           assignTiles(std::vector<SDRMConnectorCommitData::STile>& assigned) const;
++        bool                                           tilesChange(const std::vector<SDRMConnectorCommitData::STile>& assigned, bool flipEvents) const;
+ 
+         Hyprutils::Memory::CSharedPointer<CDRMOutput>  output;
+         Hyprutils::Memory::CWeakPointer<CDRMBackend>   backend;
+@@ -451,6 +489,14 @@ namespace Aquamarine {
+             uint32_t props[3] = {0};
+         };
+         UDRMConnectorColorspace colorspace;
++
++        // A tile group with one stream per tile is one output, its (0,0) tile's, the leader. The leader holds its
++        // other tiles, which have no output. Their CRTCs are set only by the leader's commits, which take them for a
++        // tiled mode and turn them off otherwise.
++        std::vector<Hyprutils::Memory::CSharedPointer<SDRMConnector>> tiles;
++        Hyprutils::Memory::CWeakPointer<SDRMConnector>                tileLeader;
++        std::vector<drmModeModeInfo>                                  tileTimings; // the timings every tile has, the preferred first
++        std::vector<Hyprutils::Memory::CWeakPointer<SOutputMode>>     tiledModes;  // the output's modes in those
+     };
+ 
+     class IDRMImplementation {
+@@ -515,8 +561,10 @@ namespace Aquamarine {
+         void     scanLeases();
+         void     restoreAfterVT();
+         void     recheckOutputs();
++        void     recheckOutputsWhenIdle();
+         void     recheckCRTCs();
+         void     markRedundantTiles();
++        void     joinTiles();
+         void     buildGlFormats(const std::vector<SGLFormat>& fmts);
+         bool     initCommitThread();
+         void     stopCommitThread();
+diff --git a/include/aquamarine/backend/drm/Atomic.hpp b/include/aquamarine/backend/drm/Atomic.hpp
+index 735f95d..3150e17 100644
+--- a/include/aquamarine/backend/drm/Atomic.hpp
++++ b/include/aquamarine/backend/drm/Atomic.hpp
+@@ -40,11 +40,14 @@ namespace Aquamarine {
+         void         addConnectorModeset(Hyprutils::Memory::CSharedPointer<SDRMConnector> connector, SDRMConnectorCommitData& data);
+         void         addConnectorCursor(Hyprutils::Memory::CSharedPointer<SDRMConnector> connector, SDRMConnectorCommitData& data);
+         bool         commit(uint32_t flagssss);
++        bool         commit(uint32_t flagssss, const std::vector<SDRMConnectorCommitData::STile>& tiles); // whose CRTCs flip with conn's
+         void         add(uint32_t id, uint32_t prop, uint64_t val);
+         bool         addRaw(uint32_t id, uint32_t prop, uint64_t val) noexcept;
+         SAsyncResult submitAsync(int drmFD, uint32_t flags, uint64_t commitID) noexcept;
+         void         planeProps(Hyprutils::Memory::CSharedPointer<SDRMPlane> plane, Hyprutils::Memory::CSharedPointer<CDRMFB> fb, uint32_t crtc, Hyprutils::Math::Vector2D pos,
+                                 eOutputColorRange colorRange = AQ_OUTPUT_COLOR_RANGE_AUTO);
++        void         planeProps(Hyprutils::Memory::CSharedPointer<SDRMPlane> plane, Hyprutils::Memory::CSharedPointer<CDRMFB> fb, uint32_t crtc, Hyprutils::Math::Vector2D pos,
++                                eOutputColorRange colorRange, const Hyprutils::Math::CBox& src);
+         void         planePropsPos(Hyprutils::Memory::CSharedPointer<SDRMPlane> plane, Hyprutils::Math::Vector2D pos);
+ 
+         void         rollback(SDRMConnectorCommitData& data);
+@@ -63,5 +66,15 @@ namespace Aquamarine {
+ 
+         // mode blobs minted by restateConnectors, owned by this request
+         std::vector<uint32_t> borrowedModeBlobs;
++
++        // a head is one of the output's connectors on its CRTC: the output's own, or a tile's
++        SDRMConnectorCommitData::SStagedProps addHead(Hyprutils::Memory::CSharedPointer<SDRMConnector> head, Hyprutils::Memory::CSharedPointer<SDRMCRTC> crtc,
++                                                      SDRMConnectorCommitData& data, int32_t* outFence);
++        void addHeadModeset(Hyprutils::Memory::CSharedPointer<SDRMConnector> head, Hyprutils::Memory::CSharedPointer<SDRMCRTC> crtc, SDRMConnectorCommitData& data);
++        void addHeadCursor(Hyprutils::Memory::CSharedPointer<SDRMCRTC> crtc, Hyprutils::Math::Vector2D origin, SDRMConnectorCommitData& data, bool restate);
++        bool restateHead(Hyprutils::Memory::CSharedPointer<SDRMConnector> head, Hyprutils::Memory::CSharedPointer<CDRMFB> fb,
++                         Hyprutils::Memory::CSharedPointer<SDRMConnector> output, const Hyprutils::Math::CBox& src);
++        void releaseTiles(SDRMConnectorCommitData& data);
++        void applyTiles(SDRMConnectorCommitData& data);
+     };
+ };
+diff --git a/src/backend/drm/AsyncCommit.cpp b/src/backend/drm/AsyncCommit.cpp
+index 567effe..ebfaa5c 100644
+--- a/src/backend/drm/AsyncCommit.cpp
++++ b/src/backend/drm/AsyncCommit.cpp
+@@ -74,11 +74,16 @@ IDRMCommitSubmitter::SResult Aquamarine::CDRMAsyncCommitData::submit(int drmFD,
+     if (!request || !commitID || !flipID)
+         return {.submitted = false, .error = EINVAL};
+ 
+-    if (lateCursor && cursorMailbox && cursorPlaneID && cursorXProp && cursorYProp) {
++    if (lateCursor && cursorMailbox) {
+         const auto POSITION = cursorMailbox->load() - cursorHotspot;
+-        if (!request->addRaw(cursorPlaneID, cursorXProp, sc<uint64_t>(sc<int64_t>(POSITION.x))) ||
+-            !request->addRaw(cursorPlaneID, cursorYProp, sc<uint64_t>(sc<int64_t>(POSITION.y))))
+-            return {.submitted = false, .error = EINVAL};
++        for (const auto& plane : cursorPlanes) {
++            if (!plane.id || !plane.xProp || !plane.yProp)
++                continue;
++
++            const auto ON_PLANE = POSITION - plane.origin;
++            if (!request->addRaw(plane.id, plane.xProp, sc<uint64_t>(sc<int64_t>(ON_PLANE.x))) || !request->addRaw(plane.id, plane.yProp, sc<uint64_t>(sc<int64_t>(ON_PLANE.y))))
++                return {.submitted = false, .error = EINVAL};
++        }
+     }
+ 
+     const auto RESULT = request->submitAsync(drmFD, flags, flipID);
+diff --git a/src/backend/drm/AsyncCommit.hpp b/src/backend/drm/AsyncCommit.hpp
+index 94cf352..097388c 100644
+--- a/src/backend/drm/AsyncCommit.hpp
++++ b/src/backend/drm/AsyncCommit.hpp
+@@ -21,6 +21,14 @@ namespace Aquamarine {
+ 
+     class CDRMAsyncCommitData : public IDRMCommitThreadData {
+       public:
++        // a plane the late cursor goes on, placed relative to origin: a tiled output's tiles have one each
++        struct SCursorPlane {
++            uint32_t                  id    = 0;
++            uint32_t                  xProp = 0;
++            uint32_t                  yProp = 0;
++            Hyprutils::Math::Vector2D origin;
++        };
++
+         CDRMAsyncCommitData(COutputState::CSnapshot&& snapshot_);
+         virtual ~CDRMAsyncCommitData();
+ 
+@@ -39,11 +47,9 @@ namespace Aquamarine {
+         Hyprutils::Memory::CSharedPointer<CSwapchain>                      mgpuSwapchain;
+         Hyprutils::OS::CFileDescriptor                                     mgpuFence;
+         Hyprutils::Memory::CAtomicSharedPointer<CDRMCursorPositionMailbox> cursorMailbox;
+-        uint32_t                                                           flags         = 0;
+-        uintptr_t                                                          flipID        = 0;
+-        uint32_t                                                           cursorPlaneID = 0;
+-        uint32_t                                                           cursorXProp   = 0;
+-        uint32_t                                                           cursorYProp   = 0;
++        uint32_t                                                           flags  = 0;
++        uintptr_t                                                          flipID = 0;
++        std::vector<SCursorPlane>                                          cursorPlanes;
+         Hyprutils::Math::Vector2D                                          cursorHotspot;
+         bool                                                               lateCursor   = false;
+         bool                                                               tearing      = false;
+diff --git a/src/backend/drm/DRM.cpp b/src/backend/drm/DRM.cpp
+index 2f692ba..ec6b02d 100644
+--- a/src/backend/drm/DRM.cpp
++++ b/src/backend/drm/DRM.cpp
+@@ -42,6 +42,7 @@ extern "C" {
+ #include "Renderer.hpp"
+ #include "OutputTiming.hpp"
+ #include "AsyncCommit.hpp"
++#include "Tiles.hpp"
+ 
+ #include <hyprutils/utils/ScopeGuard.hpp>
+ using Hyprutils::Utils::CScopeGuard;
+@@ -584,14 +585,26 @@ void Aquamarine::CDRMBackend::finishCommitResults(bool stop) {
+             data->rollbackMgpu();
+         data->releasePins();
+ 
++        // the commit's flip, on every tile's CRTC of a tiled output
++        std::vector<SP<SDRMCRTC>> flipping;
++        for (const auto& crtc : crtcs) {
++            if (crtc->pendingFlip.commitID == result.request->id)
++                flipping.emplace_back(crtc);
++        }
++
++        const auto disarm = [&flipping] {
++            for (const auto& crtc : flipping) {
++                crtc->disarmPageFlip();
++            }
++        };
++
+         const bool CURRENT = OUTPUT && result.request->ownerID == OUTPUT->asyncOwnerID && OUTPUT->pendingAsyncCommit == result.request->id;
+         if (!CURRENT) {
+-            if (!SUBMITTED && CRTC) {
++            if (!SUBMITTED) {
+                 // a listener's handoff can have stopped the worker
+-                if (commitThread)
++                if (CRTC && commitThread)
+                     commitThread->releaseQueue(CRTC->id, result.request->id);
+-                if (CRTC->pendingFlip.commitID == result.request->id)
+-                    CRTC->disarmPageFlip();
++                disarm();
+             }
+             continue;
+         }
+@@ -608,12 +621,9 @@ void Aquamarine::CDRMBackend::finishCommitResults(bool stop) {
+             OUTPUT->pendingAsyncCommit = 0;
+             if (data->snapshot)
+                 OUTPUT->state->rearm(*data->snapshot);
+-            if (CRTC) {
+-                if (commitThread)
+-                    commitThread->releaseQueue(CRTC->id, result.request->id);
+-                if (CRTC->pendingFlip.commitID == result.request->id)
+-                    CRTC->disarmPageFlip();
+-            }
++            if (CRTC && commitThread)
++                commitThread->releaseQueue(CRTC->id, result.request->id);
++            disarm();
+             if (CONNECTOR)
+                 CONNECTOR->sched.onFrameComplete();
+             OUTPUT->events.commitResult.emit(commitResult);
+@@ -627,13 +637,19 @@ void Aquamarine::CDRMBackend::finishCommitResults(bool stop) {
+             continue;
+         }
+ 
+-        CRTC->pendingFlip.resultReady = true;
+-        const auto EARLY              = CRTC->pendingFlip.early;
+-        const auto FLIP_ID            = *CRTC->pendingFlip.id;
++        std::vector<std::pair<uint32_t, SDRMCRTC::SFlipEvent>> early;
++        for (const auto& crtc : flipping) {
++            crtc->pendingFlip.resultReady = true;
++            if (crtc->pendingFlip.early.valid)
++                early.emplace_back(crtc->id, crtc->pendingFlip.early);
++        }
++
++        const auto FLIP_ID = *CRTC->pendingFlip.id;
+         OUTPUT->events.commitResult.emit(commitResult);
+ 
+-        if (EARLY.valid)
+-            handlePageFlip(FLIP_ID, EARLY.seq, EARLY.sec, EARLY.usec, CRTC->id);
++        for (const auto& [crtcID, event] : early) {
++            handlePageFlip(FLIP_ID, event.seq, event.sec, event.usec, crtcID);
++        }
+     }
+ }
+ 
+@@ -682,7 +698,8 @@ void Aquamarine::CDRMBackend::restoreAfterVT() {
+         if (c->tilingRedundant)
+             return false;
+ 
+-        const uint32_t EXPECTED = c->crtc && c->output && c->output->enabledState ? c->crtc->id : 0;
++        // a tile has a CRTC while its leader's tiled mode drives it
++        const uint32_t EXPECTED = c->crtc && (c->output ? c->output->enabledState : !c->tileLeader.expired()) ? c->crtc->id : 0;
+         const auto     ACTUAL   = kmsCRTCID(gpu->fd, c);
+         return ACTUAL && *ACTUAL != EXPECTED;
+     });
+@@ -699,6 +716,7 @@ void Aquamarine::CDRMBackend::restoreAfterVT() {
+     }
+ 
+     std::vector<SP<SDRMConnector>> noMode;
++    bool                           tilesMoved = false;
+ 
+     for (auto const& c : connectors) {
+         // a listener of the rescan's events can have handed off: nothing is restored then
+@@ -765,6 +783,17 @@ void Aquamarine::CDRMBackend::restoreAfterVT() {
+             data.mainFB = drmFB;
+         }
+ 
++        // a tiled mode's tiles come back on the CRTCs they hold
++        if (data.enabled && data.mainFB && c->isTiledMode(MODE)) {
++            if (data.mainFB->buffer->size != MODE->pixelSize || !c->assignTiles(data.tiles)) {
++                backend->log(AQ_LOG_ERROR, std::format("drm: Can't restore {}'s tiles, requesting a new state", c->szName));
++                noMode.emplace_back(c);
++                continue;
++            }
++
++            data.tileSize = Tiles::size(c->tileInfo);
++        }
++
+         if (c->crtc->pendingCursor)
+             data.cursorFB = c->crtc->pendingCursor;
+         else if (c->crtc->cursor)
+@@ -781,8 +810,14 @@ void Aquamarine::CDRMBackend::restoreAfterVT() {
+             backend->log(AQ_LOG_ERROR, std::format("drm: crtc {} failed restore, will send a reset state event later", c->crtc->id));
+             noMode.emplace_back(c);
+         }
++
++        tilesMoved = tilesMoved || data.atomic.tilesMoved;
+     }
+ 
++    // what tiles took or gave up may be other outputs' CRTCs, before a new state is asked for
++    if (tilesMoved && !handedOff())
++        recheckOutputs();
++
+     for (auto const& c : noMode) {
+         if (!c->output)
+             continue;
+@@ -1061,6 +1096,12 @@ void Aquamarine::CDRMBackend::recheckCRTCs() {
+             continue;
+         }
+ 
++        // a tile's CRTC is its leader's to give and take
++        if (c->tileLeader) {
++            backend->log(AQ_LOG_DEBUG, std::format("drm: Skipping {} from CRTC assignment, a tile of {}", c->szName, c->tileLeader->szName));
++            continue;
++        }
++
+         // disabled outputs release their CRTCs so active outputs get priority
+         if (c->crtc && c->status == DRM_MODE_CONNECTED && c->output && !c->output->enabledState) {
+             backend->log(AQ_LOG_DEBUG, std::format("drm: {} is disabled, releasing crtc {}", c->szName, c->crtc->id));
+@@ -1299,9 +1340,135 @@ void Aquamarine::CDRMBackend::markRedundantTiles() {
+     }
+ }
+ 
++// Joins each tile group with one stream per tile into one output: its leader's, the (0,0)
++// tile's. An output whose group changes goes down, to come up with its new group's modes, or its own.
++void Aquamarine::CDRMBackend::joinTiles() {
++    static const bool DISABLED = envEnabled("AQ_NO_TILED_OUTPUTS");
++
++    struct SJoined {
++        SP<SDRMConnector>              leader;
++        std::vector<SP<SDRMConnector>> tiles;
++        std::vector<drmModeModeInfo>   timings;
++    };
++
++    std::vector<SJoined>                                         joined;
++
++    std::unordered_map<uint32_t, std::vector<SP<SDRMConnector>>> groups;
++    for (const auto& c : connectors) {
++        if (c->status == DRM_MODE_CONNECTED && c->tileInfo.groupId && !c->tilingRedundant)
++            groups[c->tileInfo.groupId].emplace_back(c);
++    }
++
++    const auto member = [this](const SP<SDRMConnector>& c) {
++        Tiles::SMember member     = {.tile = c->tileInfo};
++        uint64_t       nonDesktop = 0;
++        member.nonDesktop         = getDRMProp(gpu->fd, c->id, c->props.values.non_desktop, &nonDesktop) && nonDesktop;
++        if (const auto DRM_CONN = drmModeGetConnectorCurrent(gpu->fd, c->id)) {
++            member.modes.assign(DRM_CONN->modes, DRM_CONN->modes + DRM_CONN->count_modes);
++            drmModeFreeConnector(DRM_CONN);
++        }
++        return member;
++    };
++
++    for (const auto& [groupID, members] : groups) {
++        if (members.size() < 2)
++            continue;
++
++        if (!atomic || DISABLED) {
++            backend->log(AQ_LOG_DEBUG, std::format("drm: Not joining tile group {}: {}", groupID, DISABLED ? "AQ_NO_TILED_OUTPUTS" : "legacy KMS"));
++            continue;
++        }
++
++        std::vector<Tiles::SMember> info;
++        for (const auto& c : members) {
++            info.emplace_back(member(c));
++        }
++
++        const auto GROUP = Tiles::join(info);
++        if (!GROUP) {
++            backend->log(AQ_LOG_DEBUG, std::format("drm: Not joining tile group {}: its tiles don't make up one display with a timing they share", groupID));
++            continue;
++        }
++
++        auto& group = joined.emplace_back(SJoined{.leader = members.at(GROUP->order.front()), .timings = GROUP->timings});
++        for (size_t i = 1; i < GROUP->order.size(); ++i) {
++            group.tiles.emplace_back(members.at(GROUP->order.at(i)));
++        }
++
++        backend->log(AQ_LOG_DEBUG, std::format("drm: Joining tile group {} into {}, with {} timings", groupID, group.leader->szName, group.timings.size()));
++    }
++
++    // keeps the connector's status for its next connect
++    const auto takeDown = [](const SP<SDRMConnector>& c) {
++        if (!c->output)
++            return;
++
++        const auto STATUS = c->status;
++        c->disconnect();
++        c->status = STATUS;
++    };
++
++    const SJoined NONE;
++    for (const auto& c : connectors) {
++        const auto  IT  = std::ranges::find(joined, c, &SJoined::leader);
++        const auto& NEW = IT == joined.end() ? NONE : *IT;
++        if (c->tiles == NEW.tiles && std::ranges::equal(c->tileTimings, NEW.timings, Tiles::sameTiming))
++            continue;
++
++        // the output's commit turns its old tiles off
++        backend->log(AQ_LOG_DEBUG, std::format("drm: {}'s tiles change from {} to {}", c->szName, c->tiles.size(), NEW.tiles.size()));
++        takeDown(c);
++        c->tiles       = NEW.tiles;
++        c->tileTimings = NEW.timings;
++
++        // A new tile's output of its own goes, and with it a CRTC the kernel doesn't drive it with. One that would
++        // keep its leader from a CRTC, or that the kernel clones with another connector's, goes too: the leader's
++        // modesets unbind it.
++        for (const auto& tile : c->tiles) {
++            takeDown(tile);
++            uint64_t   crtcID = 0;
++            const bool CLONED = std::ranges::any_of(connectors, [&tile](const auto& other) { return other != tile && other->crtc == tile->crtc; });
++            if (tile->crtc && (!c->crtc || CLONED || (getDRMProp(gpu->fd, tile->id, tile->props.values.crtc_id, &crtcID) && !crtcID)))
++                tile->setCRTC(nullptr);
++        }
++
++        // A picture to adopt is the whole display's, in a tiled mode, or the leader's alone, as a splash that couldn't
++        // light the tiles shows it. Commits keep the latter only in that mode, untiled (see CDRMAtomicRequest::addConnector).
++        const auto sameTiming = [&c](const auto& timing) { return Tiles::sameTiming(timing, *c->adoptedMode); };
++        const auto whole      = [&] {
++            return std::ranges::any_of(c->tileTimings, sameTiming) &&
++                std::ranges::all_of(c->tiles, [&](const auto& tile) { return tile->adoptedMode && sameTiming(*tile->adoptedMode); });
++        };
++        if (c->adoptedMode && (std::ranges::none_of(c->tiles, [](const auto& tile) { return tile->adoptedMode.has_value(); }) || whole()))
++            continue;
++
++        c->endAdoption();
++    }
++
++    for (const auto& c : connectors) {
++        c->tileLeader.reset();
++    }
++
++    for (const auto& group : joined) {
++        for (const auto& tile : group.tiles) {
++            tile->tileLeader = group.leader;
++        }
++    }
++}
++
++void Aquamarine::CDRMBackend::recheckOutputsWhenIdle() {
++    backend->addIdleEvent(makeShared<std::function<void(void)>>([weak = self] {
++        auto b = weak.lock();
++        // the outputs are the next master's after a handoff, as they are
++        if (b && !b->handedOff())
++            b->recheckOutputs();
++    }));
++}
++
+ void Aquamarine::CDRMBackend::recheckOutputs() {
+     scanConnectors();
+     markRedundantTiles();
++    joinTiles();
+ 
+     // disconnect now to possibly free up crtcs
+     for (const auto& conn : connectors) {
+@@ -1330,7 +1497,7 @@ void Aquamarine::CDRMBackend::recheckOutputs() {
+ 
+     // now that crtcs are assigned, connect outputs
+     for (const auto& conn : connectors) {
+-        if (conn->status == DRM_MODE_CONNECTED && !conn->output && !conn->tilingRedundant) {
++        if (conn->status == DRM_MODE_CONNECTED && !conn->output && !conn->tilingRedundant && !conn->tileLeader) {
+             if (!conn->crtc) {
+                 backend->log(AQ_LOG_DEBUG, std::format("drm: {} has no CRTC, deferring connection", conn->szName));
+                 continue;
+@@ -1518,7 +1685,8 @@ uintptr_t Aquamarine::SDRMCRTC::armPageFlip(CWeakPointer<SDRMConnector> connecto
+     pendingFlip.async       = async;
+     pendingFlip.commitID    = commitID;
+     pendingFlip.resultReady = resultReady;
+-    pendingFlip.early.valid = false;
++    pendingFlip.early       = {};
++    heldFlip                = {};
+ 
+     return pendingFlip.id.value();
+ }
+@@ -1529,7 +1697,13 @@ void Aquamarine::SDRMCRTC::disarmPageFlip() {
+     pendingFlip.async       = false;
+     pendingFlip.commitID    = 0;
+     pendingFlip.resultReady = true;
+-    pendingFlip.early.valid = false;
++    pendingFlip.early       = {};
++    heldFlip                = {};
++}
++
++// Whether a tiled frame still waits for one of its tiles' CRTCs to flip
++static bool tilesFlipping(const std::vector<SP<SDRMCRTC>>& crtcs, const SP<SDRMConnector>& connector, uintptr_t flipID) {
++    return std::ranges::any_of(crtcs, [&](const auto& crtc) { return crtc != connector->crtc && crtc->pendingFlip.id == flipID && crtc->pendingFlip.connector == connector; });
+ }
+ 
+ static CWeakPointer<CDRMBackend> gDispatchingBackend;
+@@ -1560,6 +1734,29 @@ void Aquamarine::CDRMBackend::handlePageFlip(uintptr_t flipID, unsigned int seq,
+     }
+ 
+     const auto CONNECTOR = CRTC->pendingFlip.connector.lock();
++    const bool TILED     = CONNECTOR && CONNECTOR->crtc && !CONNECTOR->tiles.empty();
++
++    // A tiled output's frame is presented once every tile's CRTC has flipped, at its own CRTC's flip, which keeps
++    // presentation times and nextVBlank() on one CRTC's clock
++    if (TILED && CRTC != CONNECTOR->crtc) {
++        CRTC->disarmPageFlip();
++
++        const auto OWN = CONNECTOR->crtc;
++        if (OWN->pendingFlip.id == flipID && OWN->heldFlip.valid && !tilesFlipping(crtcs, CONNECTOR, flipID))
++            handlePageFlip(flipID, OWN->heldFlip.seq, OWN->heldFlip.sec, OWN->heldFlip.usec, OWN->id);
++        return;
++    }
++
++    if (TILED && tilesFlipping(crtcs, CONNECTOR, flipID)) {
++        CRTC->heldFlip = {
++            .valid = true,
++            .seq   = seq,
++            .sec   = sec,
++            .usec  = usec,
++        };
++        return;
++    }
++
+     const auto ASYNC     = CRTC->pendingFlip.async;
+     const auto COMMIT_ID = CRTC->pendingFlip.commitID;
+     CRTC->disarmPageFlip();
+@@ -1800,6 +1997,18 @@ void Aquamarine::CDRMBackend::handOffCRTC(SP<SDRMCRTC> crtc) {
+     if (atomic) {
+         CDRMAtomicRequest request(self);
+         request.planeProps(crtc->cursor, nullptr, 0, {});
++
++        // a tiled output shows its cursor on its tiles' CRTCs too, whose planes don't hold the buffer
++        for (const auto& c : connectors) {
++            if (c->crtc != crtc)
++                continue;
++
++            for (const auto& tile : c->tiles) {
++                if (tile->crtc && tile->crtc->cursor)
++                    request.planeProps(tile->crtc->cursor, nullptr, 0, {});
++            }
++        }
++
+         off = request.commit(0);
+     } else
+         off = drmModeSetCursor(gpu->fd, crtc->id, 0, 0, 0) == 0;
+@@ -2118,6 +2327,14 @@ void Aquamarine::SDRMConnector::adoptPicture() {
+     backend->backend->log(AQ_LOG_DEBUG, std::format("drm: {} adopts the picture on crtc {} ({}x{})", szName, crtc->id, adoptedMode->hdisplay, adoptedMode->vdisplay));
+ }
+ 
++// a tiled output's tiles show their part of the picture, so theirs ends with it
++void Aquamarine::SDRMConnector::endAdoption() {
++    adoptedMode.reset();
++    for (const auto& tile : tiles) {
++        tile->adoptedMode.reset();
++    }
++}
++
+ IOutput::SParsedEDID Aquamarine::SDRMConnector::parseEDID(std::vector<uint8_t> data) {
+     auto                 info   = di_info_parse_edid(data.data(), data.size());
+     IOutput::SParsedEDID parsed = {};
+@@ -2267,6 +2484,29 @@ void Aquamarine::SDRMConnector::connect(drmModeConnector* connector) {
+     if (currentModeInfo)
+         free(currentModeInfo);
+ 
++    // a joined tile group's modes show all of the display, so they come first, and are preferred
++    tiledModes.clear();
++    if (!tiles.empty()) {
++        for (const auto& mode : output->modes) {
++            mode->preferred = false;
++        }
++
++        const auto SIZE = Tiles::size(tileInfo) * Vector2D{sc<double>(tileInfo.numHTile), sc<double>(tileInfo.numVTile)};
++        for (const auto& timing : tileTimings) {
++            auto aqMode         = makeShared<SOutputMode>();
++            aqMode->pixelSize   = SIZE;
++            aqMode->refreshRate = calculateRefresh(timing);
++            aqMode->preferred   = tiledModes.empty();
++            aqMode->modeInfo    = timing;
++            tiledModes.emplace_back(aqMode);
++            output->modes.insert(output->modes.begin() + (tiledModes.size() - 1), aqMode);
++
++            backend->backend->log(AQ_LOG_DEBUG,
++                                  std::format("drm: Tiled mode {}x{}@{:.2f}Hz on {} tiles{}", sc<int>(SIZE.x), sc<int>(SIZE.y), aqMode->refreshRate / 1000.0, tiles.size() + 1,
++                                              aqMode->preferred ? " (preferred)" : ""));
++        }
++    }
++
+     output->physicalSize = {(double)connector->mmWidth, (double)connector->mmHeight};
+ 
+     backend->backend->log(AQ_LOG_DEBUG, std::format("drm: Physical size {} (mm)", output->physicalSize));
+@@ -2288,10 +2528,17 @@ void Aquamarine::SDRMConnector::connect(drmModeConnector* connector) {
+         output->nonDesktop = prop;
+     }
+ 
+-    maxBpcBounds.fill(0);
++    // the tiles' too, as the output's commits set theirs
++    const auto readMaxBpcBounds = [this](SDRMConnector& c) {
++        c.maxBpcBounds.fill(0);
++        if (c.props.values.max_bpc && !introspectDRMPropRange(backend->gpu->fd, c.props.values.max_bpc, c.maxBpcBounds.data(), &c.maxBpcBounds[1]))
++            backend->backend->log(AQ_LOG_ERROR, std::format("drm: Failed to check max_bpc of {}", c.szName));
++    };
+ 
+-    if (props.values.max_bpc && !introspectDRMPropRange(backend->gpu->fd, props.values.max_bpc, maxBpcBounds.data(), &maxBpcBounds[1]))
+-        backend->backend->log(AQ_LOG_ERROR, "drm: Failed to check max_bpc");
++    readMaxBpcBounds(*this);
++    for (const auto& tile : tiles) {
++        readMaxBpcBounds(*tile);
++    }
+ 
+     size_t               edidLen  = 0;
+     uint8_t*             edidData = (uint8_t*)getDRMPropBlob(backend->gpu->fd, id, props.values.edid, &edidLen);
+@@ -2381,7 +2628,8 @@ bool Aquamarine::SDRMConnector::commitState(SDRMConnectorCommitData& data) {
+     const bool ok = backend->impl->commit(self.lock(), data);
+ 
+     if (ok && !data.test) {
+-        output->state->internalState.drmFormat = data.outputState.drmFormat;
++        output->state->internalState.drmFormat    = data.outputState.drmFormat;
++        output->state->internalState.adaptiveSync = data.outputState.adaptiveSync; // off in a tiled mode, see addHead()
+         if (data.committed & COutputState::AQ_OUTPUT_STATE_EXPLICIT_OUT_FENCE)
+             output->state->internalState.explicitOutFence = data.outputState.explicitOutFence;
+ 
+@@ -2465,13 +2713,7 @@ void Aquamarine::SDRMConnector::applyCommit(SDRMConnectorCommitData& data) {
+         auto bk = backend.lock();
+         if (bk) {
+             bk->backend->log(AQ_LOG_DEBUG, std::format("drm: Connector {} enabledState changed {} -> {}", szName, wasEnabled, output->enabledState));
+-            auto weak = bk->self;
+-            bk->backend->addIdleEvent(makeShared<std::function<void(void)>>([weak] {
+-                auto b = weak.lock();
+-                // the outputs are the next master's after a handoff, as they are
+-                if (b && !b->handedOff())
+-                    b->recheckOutputs();
+-            }));
++            bk->recheckOutputsWhenIdle();
+         }
+     }
+ 
+@@ -2484,6 +2726,14 @@ void Aquamarine::SDRMConnector::applyCommit(SDRMConnectorCommitData& data) {
+ void Aquamarine::SDRMConnector::invalidateFrame() {
+     sched.invalidate();
+ 
++    // a tiled frame flips on the tiles' CRTCs too
++    if (const auto BACKEND = backend.lock(); BACKEND && !tiles.empty()) {
++        for (const auto& c : BACKEND->crtcs) {
++            if (c != crtc && c->pendingFlip.connector == self)
++                c->disarmPageFlip();
++        }
++    }
++
+     if (crtc && crtc->pendingFlip.connector == self) {
+         const auto COMMIT_ID = crtc->pendingFlip.commitID;
+         if (backend->commitThread && COMMIT_ID)
+@@ -2516,6 +2766,77 @@ void Aquamarine::SDRMConnector::setCRTC(SP<SDRMCRTC> newCRTC) {
+     adoptedMode.reset();
+ }
+ 
++bool Aquamarine::SDRMConnector::isTiledMode(const CWeakPointer<SOutputMode>& mode) const {
++    return mode && std::ranges::any_of(tiledModes, [&mode](const auto& tiled) { return tiled == mode; });
++}
++
++// Whether a commit not driving a tile releases it from a CRTC, turning that off or only unbinding the tile. Either brings
++// the CRTC into the commit, and the kernel refuses flip events for a CRTC that is off and stays off, so one left on but
++// inactive, e.g. by a compositor before us, waits for a commit without them.
++bool Aquamarine::SDRMConnector::releasesCRTC(const SP<SDRMCRTC>& tileCRTC, bool flipEvents) const {
++    uint64_t active = 0;
++    return !flipEvents || (getDRMProp(backend->gpu->fd, tileCRTC->id, tileCRTC->props.values.active, &active) && active);
++}
++
++static bool holdsCRTC(const SP<SDRMConnector>& c);
++
++// The CRTCs a tiled mode drives the tiles with: each the one it holds where that still fits, else free ones, with a
++// cursor plane where ours has one. What the tiles hold, in our bookkeeping or the kernel's, is ours to hand out among
++// them, and a disabled output's spare CRTC is free, as the kernel drives nothing with it. False if no choice leaves
++// every tile one.
++bool Aquamarine::SDRMConnector::assignTiles(std::vector<SDRMConnectorCommitData::STile>& assigned) const {
++    assigned.clear();
++    const auto& CRTCS = backend->crtcs;
++    const auto  index = [&CRTCS](const SP<SDRMCRTC>& c) -> std::optional<size_t> {
++        const auto IT = std::ranges::find(CRTCS, c);
++        return IT == CRTCS.end() ? std::nullopt : std::optional{sc<size_t>(IT - CRTCS.begin())};
++    };
++
++    std::vector<Tiles::SCRTC> crtcs;
++    for (const auto& c : CRTCS) {
++        crtcs.push_back({.primary = !!c->primary, .cursor = !!c->cursor});
++    }
++
++    const auto take = [&](const SP<SDRMCRTC>& c) {
++        if (const auto I = index(c))
++            crtcs.at(*I).taken = true;
++    };
++
++    take(crtc);
++    for (const auto& conn : backend->connectors) {
++        if (std::ranges::contains(tiles, conn))
++            continue;
++
++        if (holdsCRTC(conn))
++            take(conn->crtc);
++        if (const auto KERNEL = kmsCRTCID(backend->gpu->fd, conn))
++            take(backend->crtcByID(*KERNEL));
++    }
++
++    std::vector<Tiles::STile> group;
++    for (const auto& tile : tiles) {
++        group.push_back({.possible = tile->possibleCrtcs, .held = index(tile->crtc)});
++    }
++
++    const auto PICKED = Tiles::assign(Tiles::candidates(group, crtcs, !!crtc->cursor));
++    if (!PICKED)
++        return false;
++
++    for (size_t i = 0; i < tiles.size(); ++i) {
++        assigned.push_back({.connector = tiles.at(i), .crtc = CRTCS.at(PICKED->at(i))});
++    }
++
++    return true;
++}
++
++// Whether a commit with these tiles changes which CRTCs drive them
++bool Aquamarine::SDRMConnector::tilesChange(const std::vector<SDRMConnectorCommitData::STile>& assigned, bool flipEvents) const {
++    return std::ranges::any_of(tiles, [&](const auto& tile) {
++        const auto IT = std::ranges::find(assigned, tile, &SDRMConnectorCommitData::STile::connector);
++        return IT == assigned.end() ? tile->crtc && releasesCRTC(tile->crtc, flipEvents) : IT->crtc != tile->crtc;
++    });
++}
++
+ void Aquamarine::SDRMConnector::onPresent(bool primary, bool cursor, DRMFBList* deferred) {
+     DRMFBList  retired;
+     const auto presentPlane = [&retired](const SP<SDRMPlane>& plane) {
+@@ -2564,6 +2885,13 @@ void Aquamarine::CDRMOutput::releaseMgpuResources() {
+     }
+ }
+ 
++// An enabled or leased output keeps its CRTC, whether it scans out yet or not, and so do a tile and a connector
++// recheckOutputs() hasn't connected yet, which may come after another output's commits. A tiling-redundant connector
++// never connects.
++static bool holdsCRTC(const SP<SDRMConnector>& c) {
++    return c->status == DRM_MODE_CONNECTED && !c->tilingRedundant && c->crtc && (!c->output || c->output->enabledState || (c->output->lease && c->output->lease->active));
++}
++
+ bool Aquamarine::CDRMOutput::commit() {
+     if (!connector->crtc)
+         return commitState();
+@@ -2704,6 +3032,31 @@ bool Aquamarine::CDRMOutput::prepareAsyncCommitData(const COutputState::CSnapsho
+     if (!MODE)
+         return false;
+ 
++    // the tiles keep the CRTCs the last modeset gave them, and crop the one buffer
++    if (connector->isTiledMode(MODE)) {
++        if (data.mainFB->buffer->size != MODE->pixelSize)
++            return false;
++
++        const auto& CRTCS = backend->crtcs;
++        for (const auto& tile : connector->tiles) {
++            // which takes it one, or another where its connector can't take this one any more, e.g. after a Type-C reroute
++            if (!tile->crtc || !(tile->possibleCrtcs & (1U << (std::ranges::find(CRTCS, tile->crtc) - CRTCS.begin())))) {
++                requiresSync = true;
++                return false;
++            }
++
++            data.tiles.push_back({.connector = tile, .crtc = tile->crtc});
++        }
++
++        data.tileSize = Tiles::size(connector->tileInfo);
++    }
++
++    // taking or giving up a CRTC is a modeset
++    if (connector->tilesChange(data.tiles, true)) {
++        requiresSync = true;
++        return false;
++    }
++
+     data.blocking  = false;
+     data.modeset   = false;
+     data.test      = false;
+@@ -2712,7 +3065,7 @@ bool Aquamarine::CDRMOutput::prepareAsyncCommitData(const COutputState::CSnapsho
+     if (mgpuFence.isValid())
+         data.committed |= COutputState::AQ_OUTPUT_STATE_EXPLICIT_IN_FENCE;
+     data.flags = DRM_MODE_PAGE_FLIP_EVENT;
+-    if (STATE.presentationMode == AQ_OUTPUT_PRESENTATION_IMMEDIATE)
++    if (STATE.presentationMode == AQ_OUTPUT_PRESENTATION_IMMEDIATE && data.tiles.empty())
+         data.flags |= DRM_MODE_PAGE_FLIP_ASYNC;
+     if (STATE.committed & COutputState::AQ_OUTPUT_STATE_DAMAGE)
+         data.damage = STATE.damage.copy();
+@@ -2812,21 +3165,32 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
+     // HDR metadata the connector keeps isn't sent, so it needs no modeset either
+     const bool SENDS_HDR = (COMMITTED & COutputState::eOutputStateProperties::AQ_OUTPUT_STATE_HDR) && !keepsNoHDRMetadata(connector, STATE.hdrMetadata);
+ 
+-    // If we are changing the rendering format, we may need to reconfigure the output (aka modeset)
+-    // which may result in some glitches. needsReconfig() without HDR, which SENDS_HDR covers.
+-    const bool NEEDS_RECONFIG = SENDS_HDR ||
+-        (COMMITTED &
+-         (COutputState::AQ_OUTPUT_STATE_ENABLED | COutputState::AQ_OUTPUT_STATE_FORMAT | COutputState::AQ_OUTPUT_STATE_MODE | COutputState::AQ_OUTPUT_STATE_WCG |
+-          COutputState::AQ_OUTPUT_STATE_MAX_BPC));
+-
+-    const bool BLOCKING = NEEDS_RECONFIG || !(COMMITTED & COutputState::eOutputStateProperties::AQ_OUTPUT_STATE_BUFFER);
+-
+     const auto MODE = STATE.mode ? STATE.mode : STATE.customMode;
+ 
+     if (!MODE) // modeless commits are invalid
+         return false;
+ 
+-    uint32_t flags = 0;
++    // a tiled mode drives every tile, each from a CRTC of its own
++    const bool                                  TILED = STATE.enabled && STATE.buffer && connector->isTiledMode(MODE);
++    std::vector<SDRMConnectorCommitData::STile> tiles;
++    if (TILED && !connector->assignTiles(tiles)) {
++        backend->backend->log(AQ_LOG_ERROR, std::format("drm: No free CRTC for every tile of {}", name));
++        return false;
++    }
++
++    // If we are changing the rendering format, we may need to reconfigure the output (aka modeset)
++    // which may result in some glitches. needsReconfig() without HDR, which SENDS_HDR covers.
++    // A tile taking or leaving a CRTC needs a modeset too.
++    const bool FLIP_EVENTS    = !onlyTest && STATE.enabled && (COMMITTED & COutputState::eOutputStateProperties::AQ_OUTPUT_STATE_BUFFER);
++    const bool NEEDS_RECONFIG = SENDS_HDR ||
++        (COMMITTED &
++         (COutputState::AQ_OUTPUT_STATE_ENABLED | COutputState::AQ_OUTPUT_STATE_FORMAT | COutputState::AQ_OUTPUT_STATE_MODE | COutputState::AQ_OUTPUT_STATE_WCG |
++          COutputState::AQ_OUTPUT_STATE_MAX_BPC)) ||
++        connector->tilesChange(tiles, FLIP_EVENTS);
++
++    const bool BLOCKING = NEEDS_RECONFIG || !(COMMITTED & COutputState::eOutputStateProperties::AQ_OUTPUT_STATE_BUFFER);
++
++    uint32_t   flags = 0;
+ 
+     if (!onlyTest) {
+         if (NEEDS_RECONFIG) {
+@@ -2850,9 +3214,10 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
+             return false;
+         }
+ 
+-        if (STATE.enabled && (COMMITTED & COutputState::eOutputStateProperties::AQ_OUTPUT_STATE_BUFFER))
++        if (FLIP_EVENTS)
+             flags |= DRM_MODE_PAGE_FLIP_EVENT;
+-        if (STATE.presentationMode == AQ_OUTPUT_PRESENTATION_IMMEDIATE && (COMMITTED & COutputState::eOutputStateProperties::AQ_OUTPUT_STATE_BUFFER))
++        // tiles would tear at heights of their own
++        if (STATE.presentationMode == AQ_OUTPUT_PRESENTATION_IMMEDIATE && (COMMITTED & COutputState::eOutputStateProperties::AQ_OUTPUT_STATE_BUFFER) && !TILED)
+             flags |= DRM_MODE_PAGE_FLIP_ASYNC;
+     }
+ 
+@@ -3026,11 +3391,15 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
+         }
+     }
+ 
+-    if (SENDS_HDR)
++    data.blocking = BLOCKING || formatMismatch;
++    data.modeset  = NEEDS_RECONFIG || lastCommitNoBuffer || formatMismatch;
++    data.tiles    = std::move(tiles);
++    data.tileSize = TILED ? Tiles::size(connector->tileInfo) : Vector2D{};
++
++    // a tile's connector may come with another's metadata
++    if (SENDS_HDR || (TILED && data.modeset && connector->props.values.hdr_output_metadata))
+         data.hdrMetadata = STATE.hdrMetadata;
+ 
+-    data.blocking  = BLOCKING || formatMismatch;
+-    data.modeset   = NEEDS_RECONFIG || lastCommitNoBuffer || formatMismatch;
+     data.flags     = flags;
+     data.test      = onlyTest;
+     data.enabled   = STATE.enabled;
+@@ -3058,12 +3427,27 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
+         }
+     }
+ 
++    // the tiles crop the one framebuffer
++    if (TILED && data.mainFB->buffer->size != MODE->pixelSize) {
++        backend->backend->log(AQ_LOG_ERROR, std::format("drm: {}'s buffer is {}, not its tiled mode's {}", name, data.mainFB->buffer->size, MODE->pixelSize));
++        return false;
++    }
++
+     // Re-send CTM when it changes, when preserving a non-identity CTM over a modeset,
+     // or when we need one identity blob to clear unknown kernel state from before us.
+     // Once a real CTM commit succeeds, ordinary identity modesets can skip the blob.
+     if (shouldSubmitCTM(connector, STATE, data.modeset))
+         data.ctm = STATE.ctm;
+ 
++    // a modeset sets the tiles' CTMs too, which are the output's
++    const auto retryAsModeset = [&] {
++        data.modeset  = true;
++        data.blocking = true;
++        if (TILED && shouldSubmitCTM(connector, STATE, true))
++            data.ctm = STATE.ctm;
++        return connector->commitState(data);
++    };
++
+     bool ok = connector->commitState(data);
+ 
+     // A commit that keeps an adopted picture leaves out the primary plane, which a test of the same
+@@ -3071,11 +3455,9 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
+     // without one, as a modeset.
+     if (!ok && !onlyTest && connector->adoptedMode) {
+         backend->backend->log(AQ_LOG_DEBUG, std::format("drm: {} could not keep its adopted picture, committing without it", name));
+-        connector->adoptedMode.reset();
+-        data.modeset  = true;
+-        data.blocking = true;
++        connector->endAdoption();
+         data.flags &= ~DRM_MODE_PAGE_FLIP_ASYNC;
+-        ok = connector->commitState(data);
++        ok = retryAsModeset();
+     }
+ 
+     // a buffer acquired only to validate/attempt the modeset isn't consumed by the
+@@ -3086,10 +3468,8 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
+     if (!ok && !data.modeset && !connector->commitTainted) {
+         // attempt to re-modeset, however, flip a tainted flag if the modesetting fails
+         // to avoid doing this over and over.
+-        data.modeset  = true;
+-        data.blocking = true;
+-        data.flags    = onlyTest ? 0 : DRM_MODE_PAGE_FLIP_EVENT;
+-        ok            = connector->commitState(data);
++        data.flags = onlyTest ? 0 : DRM_MODE_PAGE_FLIP_EVENT;
++        ok         = retryAsModeset();
+ 
+         if (!ok)
+             connector->commitTainted = true;
+@@ -3129,6 +3509,10 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
+         connector->onPresent();
+     }
+ 
++    // what tiles took or gave up may be other outputs' CRTCs
++    if (data.atomic.tilesMoved && backend->sessionActive())
++        backend->recheckOutputsWhenIdle();
++
+     return ok;
+ }
+ 
+@@ -3314,7 +3698,12 @@ bool Aquamarine::CDRMOutput::hasCursorPlane() const {
+     if (!backend || (backend->primary && !backend->usesPrimaryBuffers()))
+         return false;
+ 
+-    return connector->status == DRM_MODE_CONNECTED && connector->crtc && connector->crtc->cursor && !connector->crtc->cursor->formats.empty();
++    return connector->status == DRM_MODE_CONNECTED && connector->crtc && connector->crtc->cursor && !connector->crtc->cursor->formats.empty() && cursorOnEveryTile();
++}
++
++// A tiled output's tiles show its cursor on CRTCs of their own
++bool Aquamarine::CDRMOutput::cursorOnEveryTile() const {
++    return std::ranges::all_of(connector->tiles, [](const auto& tile) { return !tile->crtc || (tile->crtc->cursor && !tile->crtc->cursor->formats.empty()); });
+ }
+ 
+ std::optional<std::chrono::steady_clock::time_point> Aquamarine::CDRMOutput::nextVBlank() const {
+@@ -3324,9 +3713,10 @@ std::optional<std::chrono::steady_clock::time_point> Aquamarine::CDRMOutput::nex
+         return std::nullopt;
+ 
+     const auto& STATE = state->state();
++    const bool  VRR   = STATE.adaptiveSync && !connector->isTiledMode(STATE.mode ? STATE.mode : STATE.customMode); // tiled commits drop it
+ 
+     if (state->needsReconfig() || (STATE.committed & (COutputState::AQ_OUTPUT_STATE_ADAPTIVE_SYNC | COutputState::AQ_OUTPUT_STATE_PRESENTATION_MODE)) || !STATE.enabled ||
+-        STATE.adaptiveSync || STATE.presentationMode != AQ_OUTPUT_PRESENTATION_VSYNC)
++        VRR || STATE.presentationMode != AQ_OUTPUT_PRESENTATION_VSYNC)
+         return std::nullopt;
+ 
+     const auto REFRESH_PERIOD = std::chrono::nanoseconds{1'000'000'000'000LL / connector->refresh};
+@@ -3373,12 +3763,16 @@ uint32_t Aquamarine::CDRMOutput::commitCapabilities() const {
+     if (backend->cpuCopyFallback)
+         return 0;
+ 
+-    uint32_t capabilities = AQ_OUTPUT_COMMIT_CAPABILITY_QUEUED | AQ_OUTPUT_COMMIT_CAPABILITY_TIMED;
+-    if (connector->canDoVrr)
++    // tiles would tear at heights of their own, and keep no VRR (see CDRMAtomicRequest::addHead())
++    const auto& STATE = state->state();
++    const bool  TILED = connector->isTiledMode(STATE.mode ? STATE.mode : STATE.customMode);
++
++    uint32_t    capabilities = AQ_OUTPUT_COMMIT_CAPABILITY_QUEUED | AQ_OUTPUT_COMMIT_CAPABILITY_TIMED;
++    if (connector->canDoVrr && !TILED)
+         capabilities |= AQ_OUTPUT_COMMIT_CAPABILITY_VRR;
+-    if (backend->drmProps.supportsAsyncCommit)
++    if (backend->drmProps.supportsAsyncCommit && !TILED)
+         capabilities |= AQ_OUTPUT_COMMIT_CAPABILITY_TEARING;
+-    if (connector->crtc && connector->crtc->cursor)
++    if (connector->crtc && connector->crtc->cursor && cursorOnEveryTile())
+         capabilities |= AQ_OUTPUT_COMMIT_CAPABILITY_LATE_CURSOR;
+     return capabilities;
+ }
+@@ -3461,11 +3855,21 @@ Aquamarine::IOutput::SCommitSubmission Aquamarine::CDRMOutput::commitAsync(const
+     asyncData->pinBuffers();
+ 
+     if (options.lateCursor && cursorVisible && connector->crtc->cursor) {
++        const auto cursorPlane = [](const SP<SDRMCRTC>& crtc, Vector2D origin) {
++            return CDRMAsyncCommitData::SCursorPlane{
++                .id     = crtc->cursor->id,
++                .xProp  = crtc->cursor->props.values.crtc_x,
++                .yProp  = crtc->cursor->props.values.crtc_y,
++                .origin = origin,
++            };
++        };
++
+         asyncData->cursorMailbox = cursorMailbox;
+-        asyncData->cursorPlaneID = connector->crtc->cursor->id;
+-        asyncData->cursorXProp   = connector->crtc->cursor->props.values.crtc_x;
+-        asyncData->cursorYProp   = connector->crtc->cursor->props.values.crtc_y;
+         asyncData->cursorHotspot = cursorHotspot;
++        asyncData->cursorPlanes.emplace_back(cursorPlane(connector->crtc, {}));
++        for (const auto& tile : asyncData->commitData.tiles) {
++            asyncData->cursorPlanes.emplace_back(cursorPlane(tile.crtc, Tiles::origin(tile.connector->tileInfo)));
++        }
+     }
+ 
+     auto* asyncDataPtr          = asyncData.get();
+@@ -3489,6 +3893,9 @@ Aquamarine::IOutput::SCommitSubmission Aquamarine::CDRMOutput::commitAsync(const
+     }
+     const bool TEARING = asyncDataPtr->commitData.flags & DRM_MODE_PAGE_FLIP_ASYNC;
+     connector->crtc->armPageFlip(connector, TEARING, asyncDataPtr->flipID, *COMMIT_ID, false);
++    for (const auto& tile : asyncDataPtr->commitData.tiles) {
++        tile.crtc->armPageFlip(connector, TEARING, asyncDataPtr->flipID, *COMMIT_ID, false);
++    }
+     pendingAsyncCommit = *COMMIT_ID;
+     connector->sched.onFrameSubmitted();
+     state->consume(*asyncDataPtr->snapshot);
+@@ -3851,6 +4258,12 @@ SP<CDRMLease> Aquamarine::CDRMLease::create(std::vector<SP<IOutput>> outputs) {
+             return nullptr;
+         }
+ 
++        // a joined tile group is never non-desktop, which is what leases are for
++        if (!drmo->connector->tiles.empty()) {
++            backend->log(AQ_LOG_ERROR, std::format("drm lease: output {} is tiled", drmo->name));
++            return nullptr;
++        }
++
+         backend->log(AQ_LOG_DEBUG, std::format("drm lease: crtc {}, primary {}", drmo->connector->crtc->id, drmo->connector->crtc->primary->id));
+ 
+         objects.push_back(drmo->connector->id);
+diff --git a/src/backend/drm/Tiles.cpp b/src/backend/drm/Tiles.cpp
+new file mode 100644
+index 0000000..8adb7ec
+--- /dev/null
++++ b/src/backend/drm/Tiles.cpp
+@@ -0,0 +1,118 @@
++#include "Tiles.hpp"
++
++#include <algorithm>
++
++using namespace Aquamarine;
++using namespace Hyprutils::Memory;
++
++// Tiles sync only in identical timings (amdgpu's timing sync, i915's port sync), and a mode blob serves them all
++bool Aquamarine::Tiles::sameTiming(const drmModeModeInfo& a, const drmModeModeInfo& b) {
++    return a.clock == b.clock && a.hdisplay == b.hdisplay && a.hsync_start == b.hsync_start && a.hsync_end == b.hsync_end && a.htotal == b.htotal && a.hskew == b.hskew &&
++        a.vdisplay == b.vdisplay && a.vsync_start == b.vsync_start && a.vsync_end == b.vsync_end && a.vtotal == b.vtotal && a.vscan == b.vscan && a.flags == b.flags;
++}
++
++// A group joins when its members make up one monitor's grid exactly, and share a timing for their tile size
++std::optional<Tiles::SGroup> Aquamarine::Tiles::join(const std::vector<SMember>& members) {
++    if (members.size() < 2)
++        return std::nullopt;
++
++    const auto& FIRST = members.front().tile;
++    const int   H = FIRST.numHTile, V = FIRST.numVTile;
++    if (H < 1 || V < 1 || sc<size_t>(H) * V != members.size() || FIRST.tileHSize < 1 || FIRST.tileVSize < 1)
++        return std::nullopt;
++
++    SGroup group;
++    group.order.assign(members.size(), members.size());
++    for (size_t i = 0; i < members.size(); ++i) {
++        const auto& TILE = members.at(i).tile;
++        if (members.at(i).nonDesktop || !TILE.isSingleMonitor || TILE.numHTile != H || TILE.numVTile != V || TILE.tileHSize != FIRST.tileHSize || TILE.tileVSize != FIRST.tileVSize)
++            return std::nullopt;
++
++        if (TILE.tileHLoc < 0 || TILE.tileHLoc >= H || TILE.tileVLoc < 0 || TILE.tileVLoc >= V)
++            return std::nullopt;
++
++        // as many members as places, so none left empty unless two share one
++        auto& place = group.order.at(sc<size_t>(TILE.tileVLoc) * H + TILE.tileHLoc);
++        if (place != members.size())
++            return std::nullopt;
++        place = i;
++    }
++
++    const auto hasTiming = [](const SMember& member, const drmModeModeInfo& timing) {
++        return std::ranges::any_of(member.modes, [&timing](const auto& mode) { return sameTiming(mode, timing); });
++    };
++
++    for (const auto& mode : members.at(group.order.front()).modes) {
++        if (mode.hdisplay != FIRST.tileHSize || mode.vdisplay != FIRST.tileVSize || (mode.flags & DRM_MODE_FLAG_INTERLACE))
++            continue;
++
++        if (std::ranges::any_of(group.timings, [&mode](const auto& timing) { return sameTiming(timing, mode); }))
++            continue;
++
++        if (std::ranges::all_of(members, [&](const auto& member) { return hasTiming(member, mode); }))
++            group.timings.push_back(mode);
++    }
++
++    if (group.timings.empty())
++        return std::nullopt;
++
++    const auto refresh = [](const drmModeModeInfo& mode) { return sc<double>(mode.clock) / (sc<double>(mode.htotal) * mode.vtotal); };
++    auto       best    = std::ranges::find_if(group.timings, [](const auto& timing) { return timing.type & DRM_MODE_TYPE_PREFERRED; });
++    if (best == group.timings.end())
++        best = std::ranges::max_element(group.timings, {}, refresh);
++    std::rotate(group.timings.begin(), best, best + 1);
++
++    return group;
++}
++
++Hyprutils::Math::Vector2D Aquamarine::Tiles::origin(const SDRMConnector::STileInfo& tile) {
++    return {sc<double>(tile.tileHLoc) * tile.tileHSize, sc<double>(tile.tileVLoc) * tile.tileVSize};
++}
++
++Hyprutils::Math::Vector2D Aquamarine::Tiles::size(const SDRMConnector::STileInfo& tile) {
++    return {sc<double>(tile.tileHSize), sc<double>(tile.tileVSize)};
++}
++
++std::vector<std::vector<size_t>> Aquamarine::Tiles::candidates(const std::vector<STile>& tiles, const std::vector<SCRTC>& crtcs, bool cursor) {
++    std::vector<std::vector<size_t>> candidates;
++    for (const auto& tile : tiles) {
++        auto& choices = candidates.emplace_back();
++        for (size_t i = 0; i < crtcs.size(); ++i) {
++            if ((tile.possible & (1U << i)) && crtcs.at(i).primary && !crtcs.at(i).taken)
++                choices.push_back(i);
++        }
++
++        if (cursor)
++            std::ranges::stable_partition(choices, [&crtcs](size_t i) { return crtcs.at(i).cursor; });
++
++        // first, so it stays where it can; not alone, so it can make room for another tile it's the only fit of
++        if (const auto HELD = std::ranges::find(choices, tile.held); HELD != choices.end())
++            std::rotate(choices.begin(), HELD, HELD + 1);
++    }
++
++    return candidates;
++}
++
++static bool assignFrom(const std::vector<std::vector<size_t>>& candidates, std::vector<size_t>& picked) {
++    if (picked.size() == candidates.size())
++        return true;
++
++    for (const auto CANDIDATE : candidates.at(picked.size())) {
++        if (std::ranges::contains(picked, CANDIDATE))
++            continue;
++
++        picked.push_back(CANDIDATE);
++        if (assignFrom(candidates, picked))
++            return true;
++        picked.pop_back();
++    }
++
++    return false;
++}
++
++// depth first, so the first fit whenever it works
++std::optional<std::vector<size_t>> Aquamarine::Tiles::assign(const std::vector<std::vector<size_t>>& candidates) {
++    std::vector<size_t> picked;
++    picked.reserve(candidates.size());
++    return assignFrom(candidates, picked) ? std::optional{std::move(picked)} : std::nullopt;
++}
+diff --git a/src/backend/drm/Tiles.hpp b/src/backend/drm/Tiles.hpp
+new file mode 100644
+index 0000000..83c0622
+--- /dev/null
++++ b/src/backend/drm/Tiles.hpp
+@@ -0,0 +1,44 @@
++#pragma once
++
++#include <aquamarine/backend/DRM.hpp>
++#include <optional>
++#include <vector>
++
++// DisplayID tile groups with one stream per tile, which a leader drives as one output (see CDRMBackend::joinTiles())
++namespace Aquamarine::Tiles {
++    struct SMember {
++        SDRMConnector::STileInfo     tile;
++        bool                         nonDesktop = false;
++        std::vector<drmModeModeInfo> modes;
++    };
++
++    struct SGroup {
++        std::vector<size_t>          order;   // the members by their place in the grid, row by row, so the leader first
++        std::vector<drmModeModeInfo> timings; // the leader's that every tile has, the one to prefer first
++    };
++
++    bool                      sameTiming(const drmModeModeInfo& a, const drmModeModeInfo& b);
++    std::optional<SGroup>     join(const std::vector<SMember>& members);
++    Hyprutils::Math::Vector2D origin(const SDRMConnector::STileInfo& tile);
++    Hyprutils::Math::Vector2D size(const SDRMConnector::STileInfo& tile);
++
++    // A CRTC, by its index in the backend's list
++    struct SCRTC {
++        bool primary = false;
++        bool cursor  = false;
++        bool taken   = false; // by the leader or a connector outside the group, in our bookkeeping or the kernel's
++    };
++
++    struct STile {
++        uint32_t              possible = 0; // the CRTCs its connector can take, a bit per index
++        std::optional<size_t> held;         // the one it holds
++    };
++
++    // Each tile's candidates for assign(): the CRTCs it can take that have a primary plane and aren't taken, so also its
++    // siblings', those with a cursor plane first where cursor, and the one it holds first of all
++    std::vector<std::vector<size_t>> candidates(const std::vector<STile>& tiles, const std::vector<SCRTC>& crtcs, bool cursor);
++
++    // For each tile, one of its candidates, given best first, that no other tile has: each tile its best that leaves the
++    // later ones one too. Nothing if there's no such choice.
++    std::optional<std::vector<size_t>> assign(const std::vector<std::vector<size_t>>& candidates);
++}
+diff --git a/src/backend/drm/impl/Atomic.cpp b/src/backend/drm/impl/Atomic.cpp
+index d7182f0..50dde54 100644
+--- a/src/backend/drm/impl/Atomic.cpp
++++ b/src/backend/drm/impl/Atomic.cpp
+@@ -1,14 +1,21 @@
+ #include <aquamarine/backend/drm/Atomic.hpp>
++#include <algorithm>
+ #include <cerrno>
+ #include <cstdint>
+ #include <cstring>
+ #include <drm_mode.h>
+ #include <xf86drm.h>
+ #include <xf86drmMode.h>
++#include <linux/sync_file.h>
++#include <sys/ioctl.h>
+ #include <sys/mman.h>
++#include <unistd.h>
+ #include <sstream>
+ #include <optional>
++#include <hyprutils/os/FileDescriptor.hpp>
+ #include "Shared.hpp"
++#include "../Props.hpp"
++#include "../Tiles.hpp"
+ #include "aquamarine/output/Output.hpp"
+ 
+ using namespace Aquamarine;
+@@ -46,7 +53,8 @@ bool Aquamarine::CDRMAtomicRequest::restateConnectors(SP<SDRMConnector> self) {
+     if (failed)
+         return false;
+ 
+-    bool any = false;
++    bool      any = false;
++    const int FD  = backend->gpu->fd;
+ 
+     for (const auto& c : backend->connectors) {
+         if (c == self || !c->crtc || !c->output)
+@@ -55,39 +63,23 @@ bool Aquamarine::CDRMAtomicRequest::restateConnectors(SP<SDRMConnector> self) {
+         if (!c->output->enabledState)
+             continue;
+ 
+-        drmModeModeInfo* current = c->getCurrentMode();
+-        if (!current)
+-            continue;
+-
+-        // getCurrentMode hands back a malloc'd copy. Take it by value and release
+-        // it right away, so the early exits below don't each need their own free.
+-        const drmModeModeInfo mode = *current;
+-        free(current); // I know this and other will fail lint
+-
+-        uint32_t blob = 0;
+-        if (drmModeCreatePropertyBlob(backend->gpu->fd, &mode, sizeof(mode), &blob)) {
+-            backend->log(AQ_LOG_ERROR, std::format("atomic drm request: failed to blob mode for {} while restating heads", c->szName));
+-            continue;
++        // a tiled mode's tiles are on, each showing its part of the framebuffer
++        std::vector<SP<SDRMConnector>> tiles;
++        for (const auto& tile : c->tiles) {
++            uint64_t active = 0;
++            if (tile->crtc && getDRMProp(FD, tile->crtc->id, tile->crtc->props.values.active, &active) && active)
++                tiles.emplace_back(tile);
+         }
+ 
+-        borrowedModeBlobs.emplace_back(blob);
++        // what the kernel shows is a tiled output's last commit, into or out of a tiled mode even, whose flip may not be done
++        const auto& PRIMARY   = c->crtc->primary;
++        const auto& FB        = PRIMARY && !c->tiles.empty() && PRIMARY->backSet ? PRIMARY->back : (PRIMARY ? PRIMARY->front : nullptr);
++        const auto  TILE_SIZE = Tiles::size(c->tileInfo);
++        if (!restateHead(c, FB, c, tiles.empty() ? CBox{} : CBox{{}, TILE_SIZE}))
++            continue;
+ 
+-        TRACE(backend->log(AQ_LOG_TRACE, std::format("atomic drm request: restating head {} with blob {}", c->szName, blob)));
+-
+-        add(c->crtc->id, c->crtc->props.values.mode_id, blob);
+-        add(c->crtc->id, c->crtc->props.values.active, 1);
+-        add(c->id, c->props.values.crtc_id, c->crtc->id);
+-
+-        // A head that has not scanned out yet, or still shows an adopted picture,
+-        // has no buffer to restate; its existing plane state carries over untouched,
+-        // which is what we want.
+-        if (c->crtc->primary && c->crtc->primary->front && !c->adoptedMode) {
+-            // planeProps reads per-connector state off `conn`, so point it at the
+-            // head we are restating rather than ours.
+-            const auto saved = conn;
+-            conn             = c;
+-            planeProps(c->crtc->primary, c->crtc->primary->front, c->crtc->id, {}, c->atomic.colorRange);
+-            conn = saved;
++        for (const auto& tile : tiles) {
++            restateHead(tile, FB, c, {Tiles::origin(tile->tileInfo), TILE_SIZE});
+         }
+ 
+         any = true;
+@@ -96,6 +88,40 @@ bool Aquamarine::CDRMAtomicRequest::restateConnectors(SP<SDRMConnector> self) {
+     return any && !failed;
+ }
+ 
++// Restates one connector of output, the output's own or one of its tiles', with src of fb
++bool Aquamarine::CDRMAtomicRequest::restateHead(SP<SDRMConnector> head, SP<CDRMFB> fb, SP<SDRMConnector> output, const CBox& src) {
++    drmModeModeInfo* current = head->getCurrentMode();
++    if (!current)
++        return false;
++
++    // getCurrentMode hands back a malloc'd copy. Take it by value and release
++    // it right away, so the early exits below don't each need their own free.
++    const drmModeModeInfo mode = *current;
++    free(current); // I know this and other will fail lint
++
++    uint32_t blob = 0;
++    if (drmModeCreatePropertyBlob(backend->gpu->fd, &mode, sizeof(mode), &blob)) {
++        backend->log(AQ_LOG_ERROR, std::format("atomic drm request: failed to blob mode for {} while restating heads", head->szName));
++        return false;
++    }
++
++    borrowedModeBlobs.emplace_back(blob);
++
++    TRACE(backend->log(AQ_LOG_TRACE, std::format("atomic drm request: restating head {} with blob {}", head->szName, blob)));
++
++    add(head->crtc->id, head->crtc->props.values.mode_id, blob);
++    add(head->crtc->id, head->crtc->props.values.active, 1);
++    add(head->id, head->props.values.crtc_id, head->crtc->id);
++
++    // A head that has not scanned out yet, or still shows an adopted picture,
++    // has no buffer to restate; its existing plane state carries over untouched,
++    // which is what we want.
++    if (head->crtc->primary && fb && !output->adoptedMode)
++        planeProps(head->crtc->primary, fb, head->crtc->id, {}, output->atomic.colorRange, src);
++
++    return true;
++}
++
+ void Aquamarine::CDRMAtomicRequest::add(uint32_t id, uint32_t prop, uint64_t val) {
+     if (failed)
+         return;
+@@ -133,6 +159,12 @@ CDRMAtomicRequest::SAsyncResult Aquamarine::CDRMAtomicRequest::submitAsync(int d
+ 
+ void Aquamarine::CDRMAtomicRequest::planeProps(Hyprutils::Memory::CSharedPointer<SDRMPlane> plane, Hyprutils::Memory::CSharedPointer<CDRMFB> fb, uint32_t crtc,
+                                                Hyprutils::Math::Vector2D pos, eOutputColorRange colorRange) {
++    planeProps(plane, fb, crtc, pos, colorRange, {});
++}
++
++// Shows src of fb at pos on crtc, all of fb if src is empty
++void Aquamarine::CDRMAtomicRequest::planeProps(Hyprutils::Memory::CSharedPointer<SDRMPlane> plane, Hyprutils::Memory::CSharedPointer<CDRMFB> fb, uint32_t crtc,
++                                               Hyprutils::Math::Vector2D pos, eOutputColorRange colorRange, const CBox& src) {
+ 
+     if (failed)
+         return;
+@@ -152,13 +184,15 @@ void Aquamarine::CDRMAtomicRequest::planeProps(Hyprutils::Memory::CSharedPointer
+                                    plane->props.values.src_y, plane->props.values.src_w, plane->props.values.src_h, plane->props.values.crtc_w, plane->props.values.crtc_h,
+                                    plane->props.values.fb_id, plane->props.values.crtc_id)));
+ 
++    const auto SRC = src.empty() ? CBox{{}, fb->buffer->size} : src;
++
+     // src_ are 16.16 fixed point (lol)
+-    add(plane->id, plane->props.values.src_x, 0);
+-    add(plane->id, plane->props.values.src_y, 0);
+-    add(plane->id, plane->props.values.src_w, ((uint64_t)fb->buffer->size.x) << 16);
+-    add(plane->id, plane->props.values.src_h, ((uint64_t)fb->buffer->size.y) << 16);
+-    add(plane->id, plane->props.values.crtc_w, (uint32_t)fb->buffer->size.x);
+-    add(plane->id, plane->props.values.crtc_h, (uint32_t)fb->buffer->size.y);
++    add(plane->id, plane->props.values.src_x, sc<uint64_t>(SRC.x) << 16);
++    add(plane->id, plane->props.values.src_y, sc<uint64_t>(SRC.y) << 16);
++    add(plane->id, plane->props.values.src_w, sc<uint64_t>(SRC.w) << 16);
++    add(plane->id, plane->props.values.src_h, sc<uint64_t>(SRC.h) << 16);
++    add(plane->id, plane->props.values.crtc_w, sc<uint32_t>(SRC.w));
++    add(plane->id, plane->props.values.crtc_h, sc<uint32_t>(SRC.h));
+     add(plane->id, plane->props.values.fb_id, fb->id);
+     add(plane->id, plane->props.values.crtc_id, crtc);
+ 
+@@ -196,8 +230,7 @@ void Aquamarine::CDRMAtomicRequest::setConnector(Hyprutils::Memory::CSharedPoint
+ }
+ 
+ void Aquamarine::CDRMAtomicRequest::addConnector(Hyprutils::Memory::CSharedPointer<SDRMConnector> connector, SDRMConnectorCommitData& data) {
+-    const auto& STATE  = data.outputState;
+-    const bool  enable = data.enabled && data.mainFB;
++    const bool enable = data.enabled && data.mainFB;
+ 
+     TRACE(backend->log(AQ_LOG_TRACE,
+                        std::format("atomic addConnector blobs: mode_id {}, active {}, crtc_id {}, link_status {}, content_type {}", connector->crtc->props.values.mode_id,
+@@ -208,19 +241,62 @@ void Aquamarine::CDRMAtomicRequest::addConnector(Hyprutils::Memory::CSharedPoint
+ 
+     conn = connector;
+ 
++    // an adopted picture stays while commits keep its mode and tiles and bring no rendered frame
++    bool keepPicture = false;
++    if (connector->adoptedMode && !data.test) {
++        const bool RENDERED   = (data.committed & COutputState::AQ_OUTPUT_STATE_BUFFER) && !data.modeset;
++        const bool SAME_TILES = std::ranges::all_of(connector->tiles, [&data](const auto& tile) {
++            const auto IT = std::ranges::find(data.tiles, tile, &SDRMConnectorCommitData::STile::connector);
++            if (IT == data.tiles.end())
++                return !tile->adoptedMode;
++
++            return tile->adoptedMode && IT->crtc == tile->crtc && Tiles::sameTiming(*tile->adoptedMode, data.modeInfo);
++        });
++
++        keepPicture = enable && !RENDERED && SAME_TILES && !memcmp(&data.modeInfo, &*connector->adoptedMode, sizeof(drmModeModeInfo));
++        if (!keepPicture) {
++            connector->endAdoption();
++            const auto WHY = !enable ? "disabled" : (RENDERED ? "a rendered frame" : (SAME_TILES ? "another mode" : "other tiles"));
++            backend->log(AQ_LOG_DEBUG, std::format("atomic drm: {} replaces its adopted picture: {}", connector->szName, WHY));
++        }
++    }
++    data.atomic.keptPicture   = keepPicture;
++    data.atomic.maxBpcEmitted = false;
++
++    const auto STAGED       = addHead(connector, connector->crtc, data, &data.outputState.explicitOutFence);
++    data.atomic.maxBpc      = STAGED.maxBpc;
++    data.atomic.colorspace  = STAGED.colorspace;
++    data.atomic.contentType = STAGED.contentType;
++    data.atomic.crtcID      = STAGED.crtcID;
++
++    for (auto& tile : data.tiles) {
++        tile.staged = addHead(tile.connector, tile.crtc, data, &tile.outFence);
++    }
++
++    releaseTiles(data);
++}
++
++// Sets one connector of the output up on crtc: the output's own, or one of its tiles', which shows its part of the
++// framebuffer with the output's state and blobs.
++SDRMConnectorCommitData::SStagedProps Aquamarine::CDRMAtomicRequest::addHead(SP<SDRMConnector> head, SP<SDRMCRTC> crtc, SDRMConnectorCommitData& data, int32_t* outFence) {
++    const auto& STATE  = data.outputState;
++    const bool  enable = data.enabled && data.mainFB;
++    const bool  TILE   = head != conn;
++    const auto  ORIGIN = data.tileSize.x > 0 ? Tiles::origin(head->tileInfo) : Vector2D{};
++
+     // page-flips that don't change connector state must avoid touching connector_state
+     // entirely, otherwise the kernel runs drm_atomic_helper_check_modeset every frame and
+     // some displays (samsung HDMI TVs in particular) renegotiate the avi infoframe,
+     // causing per-frame blanking. cache the last-applied values and only emit on a
+     // modeset, on the first commit, or when a value actually changes. (see #265)
+-    const bool     forceConnProps = data.modeset || !connector->atomic.propsCached;
+-    const uint32_t newCrtcID      = enable ? connector->crtc->id : 0;
++    const bool     forceConnProps = data.modeset || !head->atomic.propsCached;
++    const uint32_t newCrtcID      = enable ? crtc->id : 0;
+     uint64_t       newMaxBpc = 0, newColorspace = 0;
+     uint16_t       newContentType = 0;
+-    bool           maxBpcEmitted  = false;
+ 
+     if (enable) {
+-        drmModeModeInfo* currentMode = connector->getCurrentMode();
++        // a tile that changes CRTCs sets its mode there, whatever the CRTC showed before
++        drmModeModeInfo* currentMode = crtc != head->crtc ? nullptr : head->getCurrentMode();
+         bool             modeDiffers = true;
+         if (currentMode) {
+             modeDiffers = memcmp(currentMode, &data.modeInfo, sizeof(drmModeModeInfo)) != 0;
+@@ -228,130 +304,192 @@ void Aquamarine::CDRMAtomicRequest::addConnector(Hyprutils::Memory::CSharedPoint
+         }
+ 
+         if (modeDiffers)
+-            addConnectorModeset(connector, data);
++            addHeadModeset(head, crtc, data);
+ 
+         // Setup HDR
+-        if (connector->props.values.max_bpc && connector->maxBpcBounds.at(0) && connector->maxBpcBounds.at(1) && !connector->maxBpcFailed) {
++        if (head->props.values.max_bpc && head->maxBpcBounds.at(0) && head->maxBpcBounds.at(1) && !conn->maxBpcFailed) {
+             // max_bpc should not follow the scanout buffer format, and should instead always follow what we set in monitor specific configs.
+             // even when in DS, we should not change the max_bpc to 8, as this will cause a modeset / flicker when going in / out of DS.
+-            const uint64_t WANTED = STATE.maxBpc ? STATE.maxBpc : connector->maxBpcBounds.at(1);
+-            newMaxBpc             = std::clamp<uint64_t>(WANTED, connector->maxBpcBounds.at(0), connector->maxBpcBounds.at(1));
+-            if (forceConnProps || connector->atomic.maxBpc != newMaxBpc) {
+-                add(connector->id, connector->props.values.max_bpc, newMaxBpc);
+-                maxBpcEmitted = true;
++            const uint64_t WANTED = STATE.maxBpc ? STATE.maxBpc : head->maxBpcBounds.at(1);
++            newMaxBpc             = std::clamp<uint64_t>(WANTED, head->maxBpcBounds.at(0), head->maxBpcBounds.at(1));
++            if (forceConnProps || head->atomic.maxBpc != newMaxBpc) {
++                add(head->id, head->props.values.max_bpc, newMaxBpc);
++                data.atomic.maxBpcEmitted = true;
+             }
+         }
+ 
+-        if (connector->props.values.Colorspace && connector->colorspace.values.BT2020_RGB) {
+-            newColorspace = STATE.wideColorGamut ? connector->colorspace.values.BT2020_RGB : connector->colorspace.values.Default;
+-            if (forceConnProps || connector->atomic.colorspace != newColorspace)
+-                add(connector->id, connector->props.values.Colorspace, newColorspace);
++        if (head->props.values.Colorspace && head->colorspace.values.BT2020_RGB) {
++            newColorspace = STATE.wideColorGamut ? head->colorspace.values.BT2020_RGB : head->colorspace.values.Default;
++            if (forceConnProps || head->atomic.colorspace != newColorspace)
++                add(head->id, head->props.values.Colorspace, newColorspace);
+         }
+ 
+-        if (connector->props.values.hdr_output_metadata && data.atomic.hdrd)
+-            add(connector->id, connector->props.values.hdr_output_metadata, data.atomic.hdrBlob);
++        if (head->props.values.hdr_output_metadata && data.atomic.hdrd)
++            add(head->id, head->props.values.hdr_output_metadata, data.atomic.hdrBlob);
+     } else
+-        addConnectorModeset(connector, data);
++        addHeadModeset(head, crtc, data);
+ 
+-    addConnectorCursor(connector, data);
++    // a tile's CRTC may come with another's cursor
++    addHeadCursor(crtc, ORIGIN, data, TILE && data.modeset);
+ 
+-    if (forceConnProps || connector->atomic.crtcID != newCrtcID)
+-        add(connector->id, connector->props.values.crtc_id, newCrtcID);
++    if (forceConnProps || head->atomic.crtcID != newCrtcID)
++        add(head->id, head->props.values.crtc_id, newCrtcID);
+ 
+-    if (enable && connector->props.values.content_type) {
++    if (enable && head->props.values.content_type) {
+         newContentType = STATE.contentType;
+-        if (forceConnProps || connector->atomic.contentType != newContentType)
+-            add(connector->id, connector->props.values.content_type, newContentType);
++        if (forceConnProps || head->atomic.contentType != newContentType)
++            add(head->id, head->props.values.content_type, newContentType);
+     }
+ 
+-    data.atomic.maxBpc        = newMaxBpc;
+-    data.atomic.maxBpcEmitted = maxBpcEmitted;
+-    data.atomic.colorspace    = newColorspace;
+-    data.atomic.contentType   = newContentType;
+-    data.atomic.crtcID        = newCrtcID;
++    const SDRMConnectorCommitData::SStagedProps STAGED = {
++        .maxBpc      = newMaxBpc,
++        .colorspace  = newColorspace,
++        .contentType = newContentType,
++        .crtcID      = newCrtcID,
++    };
+ 
+-    add(connector->crtc->id, connector->crtc->props.values.active, enable);
++    add(crtc->id, crtc->props.values.active, enable);
+ 
+-    // an adopted picture stays while commits keep its mode and bring no rendered frame
+-    bool keepPicture = false;
+-    if (connector->adoptedMode && !data.test) {
+-        const bool RENDERED = (data.committed & COutputState::AQ_OUTPUT_STATE_BUFFER) && !data.modeset;
+-        keepPicture         = enable && !RENDERED && !memcmp(&data.modeInfo, &*connector->adoptedMode, sizeof(drmModeModeInfo));
+-        if (!keepPicture) {
+-            connector->adoptedMode.reset();
+-            const auto WHY = !enable ? "disabled" : (RENDERED ? "a rendered frame" : "another mode");
+-            backend->log(AQ_LOG_DEBUG, std::format("atomic drm: {} replaces its adopted picture: {}", connector->szName, WHY));
+-        }
++    if (!enable) {
++        planeProps(crtc->primary, nullptr, 0, {});
++        return STAGED;
+     }
+ 
+-    if (enable) {
+-        if (connector->output->supportsExplicit && data.committed & COutputState::AQ_OUTPUT_STATE_EXPLICIT_OUT_FENCE)
+-            add(connector->crtc->id, connector->crtc->props.values.out_fence_ptr, (uintptr_t)&data.outputState.explicitOutFence);
++    if (conn->output->supportsExplicit && data.committed & COutputState::AQ_OUTPUT_STATE_EXPLICIT_OUT_FENCE)
++        add(crtc->id, crtc->props.values.out_fence_ptr, rc<uintptr_t>(outFence));
+ 
+-        if (connector->crtc->props.values.gamma_lut && data.atomic.gammad)
+-            add(connector->crtc->id, connector->crtc->props.values.gamma_lut, data.atomic.gammaLut);
++    if (crtc->props.values.gamma_lut && data.atomic.gammad)
++        add(crtc->id, crtc->props.values.gamma_lut, data.atomic.gammaLut);
+ 
+-        if (connector->crtc->props.values.degamma_lut && data.atomic.degammad)
+-            add(connector->crtc->id, connector->crtc->props.values.degamma_lut, data.atomic.degammaLut);
++    if (crtc->props.values.degamma_lut && data.atomic.degammad)
++        add(crtc->id, crtc->props.values.degamma_lut, data.atomic.degammaLut);
+ 
+-        if (connector->crtc->props.values.ctm && data.atomic.ctmd)
+-            add(connector->crtc->id, connector->crtc->props.values.ctm, data.atomic.ctmBlob);
++    // a tile's CRTC takes the output's CTM on a modeset, as it may come with another's; none is the identity
++    if (crtc->props.values.ctm && (data.atomic.ctmd || (TILE && data.modeset)))
++        add(crtc->id, crtc->props.values.ctm, data.atomic.ctmd ? data.atomic.ctmBlob : 0);
+ 
+-        if (connector->crtc->props.values.vrr_enabled)
+-            add(connector->crtc->id, connector->crtc->props.values.vrr_enabled, (uint64_t)STATE.adaptiveSync);
++    if (crtc->props.values.vrr_enabled) {
++        // No VRR in a tiled mode: nothing makes the tiles' CRTCs stretch a refresh together. On xe (Linux 7.3, Studio
++        // Display XDR) one tile stayed at its fixed refresh, and the vblank times of the other, which time our frames,
++        // jumped by up to vmax - vmin. Dropped rather than refused, as a consumer may switch to the mode with VRR on;
++        // SDRMConnector::commitState() then turns it off in the output's state too.
++        if (data.tileSize.x > 0)
++            data.outputState.adaptiveSync = false;
+ 
+-        if (!keepPicture) {
+-            planeProps(connector->crtc->primary, data.mainFB, connector->crtc->id, {}, STATE.colorRange);
+-
+-            if (connector->output->supportsExplicit && (data.committed & COutputState::AQ_OUTPUT_STATE_EXPLICIT_IN_FENCE) && STATE.explicitInFence >= 0)
+-                add(connector->crtc->primary->id, connector->crtc->primary->props.values.in_fence_fd, STATE.explicitInFence);
+-
+-            if (connector->crtc->primary->props.values.fb_damage_clips)
+-                add(connector->crtc->primary->id, connector->crtc->primary->props.values.fb_damage_clips, data.atomic.fbDamage);
+-        }
+-    } else {
+-        planeProps(connector->crtc->primary, nullptr, 0, {});
++        add(crtc->id, crtc->props.values.vrr_enabled, (uint64_t)STATE.adaptiveSync);
+     }
++
++    if (data.atomic.keptPicture)
++        return STAGED;
++
++    planeProps(crtc->primary, data.mainFB, crtc->id, {}, STATE.colorRange, data.tileSize.x > 0 ? CBox{ORIGIN, data.tileSize} : CBox{});
++
++    if (conn->output->supportsExplicit && (data.committed & COutputState::AQ_OUTPUT_STATE_EXPLICIT_IN_FENCE) && STATE.explicitInFence >= 0)
++        add(crtc->primary->id, crtc->primary->props.values.in_fence_fd, STATE.explicitInFence);
++
++    if (crtc->primary->props.values.fb_damage_clips)
++        add(crtc->primary->id, crtc->primary->props.values.fb_damage_clips, data.atomic.fbDamage);
++
++    return STAGED;
+ }
+ 
+ void Aquamarine::CDRMAtomicRequest::addConnectorModeset(Hyprutils::Memory::CSharedPointer<SDRMConnector> connector, SDRMConnectorCommitData& data) {
++    addHeadModeset(connector, connector->crtc, data);
++}
++
++void Aquamarine::CDRMAtomicRequest::addHeadModeset(SP<SDRMConnector> head, SP<SDRMCRTC> crtc, SDRMConnectorCommitData& data) {
+     if (!data.modeset)
+         return;
+ 
+-    const bool enable = data.enabled && data.mainFB;
+-
+     data.atomic.blobbed = true;
+ 
+-    if (enable) {
+-        add(connector->crtc->id, connector->crtc->props.values.mode_id, data.atomic.modeBlob);
+-        if (connector->props.values.link_status)
+-            add(connector->id, connector->props.values.link_status, DRM_MODE_LINK_STATUS_GOOD);
+-    } else
+-        add(connector->crtc->id, connector->crtc->props.values.mode_id, data.atomic.modeBlob);
++    add(crtc->id, crtc->props.values.mode_id, data.atomic.modeBlob);
++    if (data.enabled && data.mainFB && head->props.values.link_status)
++        add(head->id, head->props.values.link_status, DRM_MODE_LINK_STATUS_GOOD);
+ }
+ 
+ void Aquamarine::CDRMAtomicRequest::addConnectorCursor(Hyprutils::Memory::CSharedPointer<SDRMConnector> connector, SDRMConnectorCommitData& data) {
+-    if (!connector->crtc->cursor)
++    addHeadCursor(connector->crtc, {}, data, false);
++}
++
++// The cursor on crtc's plane, placed relative to origin in the output. restate sets it whether it changed or not.
++void Aquamarine::CDRMAtomicRequest::addHeadCursor(SP<SDRMCRTC> crtc, Vector2D origin, SDRMConnectorCommitData& data, bool restate) {
++    if (!crtc->cursor)
+         return;
+ 
+-    const bool enable = data.enabled && data.mainFB;
++    if (!data.enabled || !data.mainFB) {
++        planeProps(crtc->cursor, nullptr, 0, {});
++        return;
++    }
+ 
+-    if (enable) {
+-        if (data.committed & COutputState::AQ_OUTPUT_STATE_CURSOR_SHAPE || data.committed & COutputState::AQ_OUTPUT_STATE_CURSOR_POS) {
+-            TRACE(backend->log(AQ_LOG_TRACE, data.committed & COutputState::AQ_OUTPUT_STATE_CURSOR_SHAPE ? "atomic addConnector cursor shape" : "atomic addConnector cursor pos"));
+-            if (data.committed & COutputState::AQ_OUTPUT_STATE_CURSOR_SHAPE) {
+-                if (!data.cursorVisible)
+-                    planeProps(connector->crtc->cursor, nullptr, 0, {});
+-                else
+-                    planeProps(connector->crtc->cursor, data.cursorFB, connector->crtc->id, data.cursorPos - data.cursorHotspot);
+-            } else if (data.cursorVisible)
+-                planePropsPos(connector->crtc->cursor, data.cursorPos - data.cursorHotspot);
++    const auto POS = data.cursorPos - data.cursorHotspot - origin;
++    if (restate || data.committed & COutputState::AQ_OUTPUT_STATE_CURSOR_SHAPE) {
++        TRACE(backend->log(AQ_LOG_TRACE, "atomic addConnector cursor shape"));
++        if (!data.cursorVisible)
++            planeProps(crtc->cursor, nullptr, 0, {});
++        else
++            planeProps(crtc->cursor, data.cursorFB, crtc->id, POS);
++    } else if (data.committed & COutputState::AQ_OUTPUT_STATE_CURSOR_POS && data.cursorVisible) {
++        TRACE(backend->log(AQ_LOG_TRACE, "atomic addConnector cursor pos"));
++        planePropsPos(crtc->cursor, POS);
++    }
++}
++
++// A modeset turns off the CRTCs conn's tiles leave: those of tiles it doesn't drive, or of one it drives elsewhere, e.g.
++// as the tile's possible CRTCs changed. That is our bookkeeping's CRTC, or one the kernel drives a tile with that we
++// don't know of, e.g. as another VT left it. A CRTC the commit or the kernel drives something else with only loses it.
++void Aquamarine::CDRMAtomicRequest::releaseTiles(SDRMConnectorCommitData& data) {
++    // a retry builds another request from the same data
++    data.releasedTiles.clear();
++    if (!data.modeset)
++        return;
++
++    // nothing for a connector gone from the kernel, e.g. an unplugged MST one, which no CRTC drives anymore
++    const int  FD      = backend->gpu->fd;
++    const auto boundTo = [FD](const SP<SDRMConnector>& c) -> std::optional<uint64_t> {
++        uint64_t id = 0;
++        return getDRMProp(FD, c->id, c->props.values.crtc_id, &id) ? std::optional{id} : std::nullopt;
++    };
++
++    for (const auto& tile : conn->tiles) {
++        const auto DRIVEN = std::ranges::find(data.tiles, tile, &SDRMConnectorCommitData::STile::connector);
++        const auto BOUND  = boundTo(tile);
++        auto       crtc   = tile->crtc;
++        if (!crtc && BOUND && *BOUND)
++            crtc = backend->crtcByID(*BOUND);
++
++        // our own CRTC is in the commit anyway
++        if (!crtc || (DRIVEN != data.tiles.end() && DRIVEN->crtc == crtc) || (crtc != conn->crtc && !conn->releasesCRTC(crtc, data.flags & DRM_MODE_PAGE_FLIP_EVENT)))
++            continue;
++
++        // a tile the commit drives is bound to its new CRTC already, the others to none
++        if (DRIVEN == data.tiles.end()) {
++            if (BOUND)
++                add(tile->id, tile->props.values.crtc_id, 0);
++            if (tile->crtc)
++                data.releasedTiles.emplace_back(tile);
+         }
+-    } else
+-        planeProps(connector->crtc->cursor, nullptr, 0, {});
++
++        // left on for whatever else the commit or the kernel drives with it; ~CDRMBackend() leaves the connectors it has
++        // disconnected null
++        if (crtc == conn->crtc || std::ranges::contains(data.tiles, crtc, &SDRMConnectorCommitData::STile::crtc) ||
++            std::ranges::any_of(backend->connectors, [&](const auto& c) { return c && c != tile && boundTo(c) == crtc->id; }))
++            continue;
++
++        add(crtc->id, crtc->props.values.mode_id, 0);
++        add(crtc->id, crtc->props.values.active, 0);
++        if (crtc->primary)
++            planeProps(crtc->primary, nullptr, 0, {});
++        if (crtc->cursor)
++            planeProps(crtc->cursor, nullptr, 0, {});
++    }
+ }
+ 
+ bool Aquamarine::CDRMAtomicRequest::commit(uint32_t flagssss) {
++    return commit(flagssss, {});
++}
++
++bool Aquamarine::CDRMAtomicRequest::commit(uint32_t flagssss, const std::vector<SDRMConnectorCommitData::STile>& tiles) {
+     static auto flagsToStr = [](uint32_t flags) {
+         std::ostringstream result;
+         if (flags & DRM_MODE_ATOMIC_ALLOW_MODESET)
+@@ -378,12 +516,23 @@ bool Aquamarine::CDRMAtomicRequest::commit(uint32_t flagssss) {
+     const bool WANTSFLIP = conn && conn->crtc && (flagssss & DRM_MODE_PAGE_FLIP_EVENT) && !(flagssss & DRM_MODE_ATOMIC_TEST_ONLY);
+     const auto FLIPID    = WANTSFLIP ? conn->crtc->armPageFlip(conn, flagssss & DRM_MODE_PAGE_FLIP_ASYNC) : uintptr_t{0};
+ 
++    // a tiled frame completes once every tile's CRTC has flipped too (see CDRMBackend::handlePageFlip())
++    if (WANTSFLIP) {
++        for (const auto& tile : tiles) {
++            tile.crtc->armPageFlip(conn, flagssss & DRM_MODE_PAGE_FLIP_ASYNC, FLIPID);
++        }
++    }
++
+     if (auto ret = drmModeAtomicCommit(backend->gpu->fd, req, flagssss, rc<void*>(FLIPID)); ret) {
+         backend->log((flagssss & DRM_MODE_ATOMIC_TEST_ONLY) ? AQ_LOG_DEBUG : AQ_LOG_ERROR,
+                      std::format("atomic drm request: failed to commit: {}, flags: {}", strerror(ret == -1 ? errno : -ret), flagsToStr(flagssss)));
+ 
+-        if (WANTSFLIP)
++        if (WANTSFLIP) {
+             conn->crtc->disarmPageFlip();
++            for (const auto& tile : tiles) {
++                tile.crtc->disarmPageFlip();
++            }
++        }
+ 
+         return false;
+     }
+@@ -442,6 +591,76 @@ void Aquamarine::CDRMAtomicRequest::apply(SDRMConnectorCommitData& data) {
+     commitBlob(&conn->crtc->atomic.ctm, data.atomic.ctmBlob);
+     commitBlob(&conn->crtc->atomic.hdr, data.atomic.hdrBlob);
+     destroyBlob(data.atomic.fbDamage);
++
++    // a test leaves the CRTCs as they were
++    if (!data.test)
++        applyTiles(data);
++}
++
++// The bookkeeping of a tiled commit the kernel took: whose CRTC is whose, and one fence for the frame
++void Aquamarine::CDRMAtomicRequest::applyTiles(SDRMConnectorCommitData& data) {
++    // the tiles take the CRTCs the commit drove them with, which no longer show what their previous users left, and
++    // which a disabled output may have kept as a spare
++    for (auto& tile : data.tiles) {
++        auto& cached       = tile.connector->atomic;
++        cached.maxBpc      = tile.staged.maxBpc;
++        cached.colorspace  = tile.staged.colorspace;
++        cached.contentType = tile.staged.contentType;
++        cached.crtcID      = tile.staged.crtcID;
++        cached.propsCached = true;
++        cached.colorRange  = data.outputState.colorRange;
++
++        if (tile.connector->crtc == tile.crtc)
++            continue;
++
++        // one taken from is a disabled output or a tile this commit moves, so it has nothing in flight that setCRTC() would
++        // cancel, dispatching mid-apply
++        for (const auto& c : backend->connectors) {
++            if (c == tile.connector || c->crtc != tile.crtc)
++                continue;
++
++            c->crtc.reset();
++            c->adoptedMode.reset();
++        }
++
++        if (tile.crtc->atomic.ownModeID)
++            destroyBlob(tile.crtc->atomic.modeID);
++        destroyBlob(tile.crtc->atomic.gammaLut);
++        destroyBlob(tile.crtc->atomic.ctm);
++        destroyBlob(tile.crtc->atomic.hdr);
++        tile.crtc->atomic = {};
++        tile.connector->setCRTC(tile.crtc);
++        data.atomic.tilesMoved = true;
++    }
++
++    for (const auto& tile : data.releasedTiles) {
++        tile->setCRTC(nullptr);
++        tile->atomic.crtcID    = 0;
++        data.atomic.tilesMoved = true;
++    }
++
++    // the frame is on screen once every tile has flipped
++    auto& outFence = data.outputState.explicitOutFence;
++    for (auto& tile : data.tiles) {
++        if (tile.outFence < 0)
++            continue;
++
++        const Hyprutils::OS::CFileDescriptor TILE_FENCE{std::exchange(tile.outFence, -1)};
++        if (outFence < 0)
++            continue;
++
++        // none rather than one that may signal before this tile has flipped, e.g. out of fds
++        sync_merge_data merge = {.fd2 = TILE_FENCE.get()};
++        if (ioctl(outFence, SYNC_IOC_MERGE, &merge) < 0) {
++            backend->log(AQ_LOG_ERROR, std::format("atomic drm: failed to merge the out fences of {}'s tiles: {}", conn->szName, strerror(errno)));
++            close(outFence);
++            outFence = -1;
++            continue;
++        }
++
++        close(outFence);
++        outFence = merge.fence;
++    }
+ }
+ 
+ Aquamarine::CDRMAtomicImpl::CDRMAtomicImpl(Hyprutils::Memory::CSharedPointer<CDRMBackend> backend_) : backend(backend_) {
+@@ -568,6 +787,8 @@ bool Aquamarine::CDRMAtomicImpl::prepareConnector(Hyprutils::Memory::CSharedPoin
+     if ((data.modeset || (data.committed & COutputState::AQ_OUTPUT_STATE_HDR)) && data.hdrMetadata.has_value()) {
+         if (!connector->props.values.hdr_output_metadata)
+             connector->backend->backend->log(AQ_LOG_ERROR, "atomic drm: failed to commit hdr metadata: no HDR_OUTPUT_METADATA prop support");
++        else if (!data.tiles.empty() && !data.hdrMetadata->hdmi_metadata_type1.eotf && !data.hdrMetadata->hdmi_metadata_type1.max_display_mastering_luminance)
++            data.atomic.hdrd = true; // clears what a tile's connector came with: all-zero metadata would turn an infoframe on
+         else {
+             if (drmModeCreatePropertyBlob(connector->backend->gpu->fd, &data.hdrMetadata.value(), sizeof(hdr_output_metadata), &data.atomic.hdrBlob)) {
+                 connector->backend->backend->log(AQ_LOG_ERROR, "atomic drm: failed to create a hdr metadata blob");
+@@ -621,7 +842,7 @@ bool Aquamarine::CDRMAtomicImpl::commit(Hyprutils::Memory::CSharedPointer<SDRMCo
+     if (!data.blocking && !data.test)
+         flags |= DRM_MODE_ATOMIC_NONBLOCK;
+ 
+-    bool ok = request.commit(flags);
++    bool ok = request.commit(flags, data.tiles);
+ 
+     // If the commit failed and max_bpc was actually emitted in this request, retry
+     // without it. Some drivers (notably amdgpu on eDP panels) reject atomic commits
+@@ -646,7 +867,7 @@ bool Aquamarine::CDRMAtomicImpl::commit(Hyprutils::Memory::CSharedPointer<SDRMCo
+         CDRMAtomicRequest request2(backend);
+         request2.addConnector(connector, data);
+ 
+-        ok = request2.commit(flags);
++        ok = request2.commit(flags, data.tiles);
+ 
+         if (ok) {
+             request2.apply(data);
+@@ -680,7 +901,7 @@ bool Aquamarine::CDRMAtomicImpl::commit(Hyprutils::Memory::CSharedPointer<SDRMCo
+         retry.emplace(backend);
+         retry->addConnector(connector, data);
+         if (retry->restateConnectors(connector)) {
+-            ok = retry->commit(flags);
++            ok = retry->commit(flags, data.tiles);
+             if (ok)
+                 backend->log(AQ_LOG_DEBUG,
+                              std::format("atomic drm: {} modeset only passed with every head restated; the driver would not "
+diff --git a/tests/Tiles.cpp b/tests/Tiles.cpp
+new file mode 100644
+index 0000000..95979d1
+--- /dev/null
++++ b/tests/Tiles.cpp
+@@ -0,0 +1,131 @@
++#include "Tiles.hpp"
++#include "shared.hpp"
++
++using namespace Aquamarine;
++using namespace Hyprutils::Memory;
++
++static drmModeModeInfo timing(uint16_t w, uint16_t h, uint32_t clock, bool preferred = false) {
++    return {
++        .clock       = clock,
++        .hdisplay    = w,
++        .hsync_start = sc<uint16_t>(w + 48),
++        .hsync_end   = sc<uint16_t>(w + 80),
++        .htotal      = sc<uint16_t>(w + 160),
++        .vdisplay    = h,
++        .vsync_start = sc<uint16_t>(h + 3),
++        .vsync_end   = sc<uint16_t>(h + 8),
++        .vtotal      = sc<uint16_t>(h + 60),
++        .type        = preferred ? sc<uint32_t>(DRM_MODE_TYPE_PREFERRED) : 0U,
++    };
++}
++
++// the LG UltraFine 5K's: two 2560x2880 tiles side by side, or a grid of them
++static Tiles::SMember tile(int hLoc, std::vector<drmModeModeInfo> modes, int vLoc = 0, int numV = 1) {
++    return {
++        .tile =
++            {
++                .groupId         = 1,
++                .isSingleMonitor = true,
++                .numHTile        = 2,
++                .numVTile        = numV,
++                .tileHLoc        = hLoc,
++                .tileVLoc        = vLoc,
++                .tileHSize       = 2560,
++                .tileVSize       = 2880,
++            },
++        .modes = std::move(modes),
++    };
++}
++
++int main() {
++    int        ret = 0;
++
++    const auto T60  = timing(2560, 2880, 483000);
++    const auto T30  = timing(2560, 2880, 241500);
++    const auto SOLO = timing(3840, 2160, 533250, true); // a mode of one stream alone
++
++    // the leader is the (0,0) tile wherever it's listed, and only timings every tile has join
++    auto group = Tiles::join({tile(1, {T60}), tile(0, {SOLO, T60, T30})});
++    EXPECT(group.has_value(), true);
++    EXPECT(group->order.front(), 1U);
++    EXPECT(group->timings.size(), 1U);
++    EXPECT(Tiles::sameTiming(group->timings.front(), T60), true);
++
++    // the leader's preferred timing first, else the highest refresh
++    auto preferred = T30;
++    preferred.type = DRM_MODE_TYPE_PREFERRED;
++    group          = Tiles::join({tile(0, {T60, preferred}), tile(1, {T60, T30})});
++    EXPECT(group.has_value(), true);
++    EXPECT(group->timings.front().clock, T30.clock);
++    group = Tiles::join({tile(0, {T30, T60}), tile(1, {T60, T30})});
++    EXPECT(group.has_value(), true);
++    EXPECT(group->timings.front().clock, T60.clock);
++    EXPECT(group->timings.size(), 2U);
++
++    // a timing that differs in anything but its name and type doesn't match: no tiles at 60 and 59.94Hz together
++    auto other = T60;
++    other.clock -= 483;
++    EXPECT(Tiles::join({tile(0, {T60}), tile(1, {other})}).has_value(), false);
++    other = T60;
++    other.vtotal += 1;
++    EXPECT(Tiles::join({tile(0, {T60}), tile(1, {other})}).has_value(), false);
++    other      = T60;
++    other.type = DRM_MODE_TYPE_DRIVER;
++    std::ranges::copy("other", other.name);
++    EXPECT(Tiles::join({tile(0, {T60}), tile(1, {other})}).has_value(), true);
++
++    // nor do tiles that don't make up one display's grid exactly
++    EXPECT(Tiles::join({tile(0, {T60})}).has_value(), false);
++    EXPECT(Tiles::join({tile(0, {T60}), tile(0, {T60})}).has_value(), false);
++    EXPECT(Tiles::join({tile(0, {T60}), tile(1, {T60}), tile(1, {T60})}).has_value(), false);
++
++    auto outside          = tile(1, {T60});
++    outside.tile.tileHLoc = 2;
++    EXPECT(Tiles::join({tile(0, {T60}), outside}).has_value(), false);
++
++    auto mismatched           = tile(1, {T60});
++    mismatched.tile.tileVSize = 1440;
++    EXPECT(Tiles::join({tile(0, {T60}), mismatched}).has_value(), false);
++
++    auto separate                 = tile(1, {T60});
++    separate.tile.isSingleMonitor = false;
++    EXPECT(Tiles::join({tile(0, {T60}), separate}).has_value(), false);
++
++    // a VR headset's tiles are for leasing as they are
++    auto headset       = tile(1, {T60});
++    headset.nonDesktop = true;
++    EXPECT(Tiles::join({tile(0, {T60}), headset}).has_value(), false);
++
++    // interlaced timings don't join
++    auto interlaced = T60;
++    interlaced.flags |= DRM_MODE_FLAG_INTERLACE;
++    EXPECT(Tiles::join({tile(0, {interlaced}), tile(1, {interlaced})}).has_value(), false);
++
++    // a 2x2 grid, listed out of order: the leader first, then row by row
++    group = Tiles::join({tile(1, {T60}, 1, 2), tile(0, {T60}, 1, 2), tile(1, {T60}, 0, 2), tile(0, {T60}, 0, 2)});
++    EXPECT(group.has_value(), true);
++    EXPECT(group->order == std::vector<size_t>({3, 2, 1, 0}), true);
++    EXPECT(Tiles::join({tile(1, {T60}, 1, 2), tile(0, {T60}, 1, 2), tile(1, {T60}, 0, 2)}).has_value(), false);
++
++    const auto ORIGIN = Tiles::origin(tile(1, {}, 1, 2).tile);
++    EXPECT(ORIGIN.x, 2560);
++    EXPECT(ORIGIN.y, 2880);
++
++    // every tile gets a CRTC of its own where some choice allows it, each its best one where first fit works
++    EXPECT(Tiles::assign({{1, 2}, {1}, {3}}) == std::vector<size_t>({2, 1, 3}), true);
++    EXPECT(Tiles::assign({{1, 2}, {2, 3}}) == std::vector<size_t>({1, 2}), true);
++    EXPECT(Tiles::assign({{1}, {1}}).has_value(), false);
++
++    // a tile's candidates: what it can take with a primary plane, untaken, those with a cursor plane first, its own first
++    const std::vector<Tiles::SCRTC> CRTCS = {{}, {.primary = true, .cursor = true}, {.primary = true}, {.primary = true, .taken = true}};
++    EXPECT(Tiles::candidates({{.possible = 0b1111, .held = 2}}, CRTCS, true) == std::vector<std::vector<size_t>>({{2, 1}}), true);
++    EXPECT(Tiles::candidates({{.possible = 0b1111}}, CRTCS, false) == std::vector<std::vector<size_t>>({{1, 2}}), true);
++
++    // the CRTC a tile holds is still the group's to hand out: CRTC 1 is the first tile's, the second's only fit
++    const std::vector<Tiles::SCRTC> FREE(3, {.primary = true});
++    const auto                      HELD_BY_SIBLING = Tiles::candidates({{.possible = 0b110, .held = 1}, {.possible = 0b010}}, FREE, false);
++    EXPECT(HELD_BY_SIBLING == std::vector<std::vector<size_t>>({{1, 2}, {1}}), true);
++    EXPECT(Tiles::assign(HELD_BY_SIBLING) == std::vector<size_t>({2, 1}), true);
++
++    return ret;
++}
+-- 
+2.98.0
+

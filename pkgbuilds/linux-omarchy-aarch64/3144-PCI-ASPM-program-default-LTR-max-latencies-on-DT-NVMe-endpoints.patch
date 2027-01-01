@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: David Heinemeier Hansson <david@hey.com>
+Date: Tue, 29 Dec 2026 20:30:00 -0800
+Subject: [PATCH] PCI/ASPM: program default LTR max latencies on HP OmniBook Ultra 14 NVMe
+
+On ACPI platforms, firmware (or ACPI _DSM) programs PCI_LTR_MAX_SNOOP_LAT
+and PCI_LTR_MAX_NOSNOOP_LAT so endpoints with LTR enabled can advertise
+idle latency tolerances above the link's LTR1.2_Threshold and enter
+ASPM L1.2. On Device Tree platforms nothing writes these registers, so
+they stay at their reset value of 0 ns.
+
+On the HP OmniBook Ultra 14-kg0xxx, the Ramaxel PCIe Gen5 x4 NVMe SSD
+(1e81:6d14) strictly enforces the LTR capability cap and clamps every
+LTR message to 0 ns (< LTR1.2_Threshold = 166,912 ns), blocking ASPM
+L1.2 completely (0 transitions), adding ~1.3-2.0 W of idle battery
+drain, and raising idle SSD temperature by ~18 C.
+
+When pci_configure_ltr() sees an NVMe endpoint (PCI_CLASS_STORAGE_EXPRESS)
+behind a Device Tree host bridge on "hp,omnibook-ultra-kg0xxx" with LTR
+active and both Max Snoop and Max No-Snoop Latency registers left at zero,
+program 0x1003 (3,145,728 ns, matching Intel VMD's VMD_BIOS_PM_QUIRK_LTR
+default) using a single DWORD config write. Firmware-programmed non-zero
+values are left untouched, and pci_save_ltr_state()/pci_restore_ltr_state()
+preserve the setting across suspend/resume.
+
+Signed-off-by: David Heinemeier Hansson <david@hey.com>
+---
+--- a/drivers/pci/pcie/aspm.c	2026-12-29 20:40:02.343403998 -0800
++++ b/drivers/pci/pcie/aspm.c	2026-12-29 20:40:02.358755627 -0800
+@@ -1295,6 +1295,38 @@
+ 	}
+ }
+ 
++/* Default Max Snoop/No-Snoop LTR latency (3,145,728 ns, matching VMD) */
++#define PCI_DT_DEFAULT_LTR_MAX_LAT	0x1003u
++
++static void pci_configure_dt_ltr_max_lat(struct pci_dev *pdev,
++					 struct pci_host_bridge *host)
++{
++	u32 ltr_reg;
++	int pos;
++
++	if (!pdev->ltr_path || pdev->class != PCI_CLASS_STORAGE_EXPRESS)
++		return;
++	if (!host->dev.parent || !dev_of_node(host->dev.parent))
++		return;
++	if (!of_machine_is_compatible("hp,omnibook-ultra-kg0xxx"))
++		return;
++
++	pos = pci_find_ext_capability(pdev, PCI_EXT_CAP_ID_LTR);
++	if (!pos)
++		return;
++
++	/* Some devices only support DWORD access to the LTR registers. */
++	pci_read_config_dword(pdev, pos + PCI_LTR_MAX_SNOOP_LAT, &ltr_reg);
++	if (ltr_reg & (PCI_LTR_VALUE_MASK | PCI_LTR_SCALE_MASK |
++		       PCI_LTR_NOSNOOP_VALUE | PCI_LTR_NOSNOOP_SCALE))
++		return;
++
++	ltr_reg = (PCI_DT_DEFAULT_LTR_MAX_LAT << 16) |
++		  PCI_DT_DEFAULT_LTR_MAX_LAT;
++	if (!pci_write_config_dword(pdev, pos + PCI_LTR_MAX_SNOOP_LAT, ltr_reg))
++		pci_info(pdev, "DT: programmed default LTR max latency (3145728 ns)\n");
++}
++
+ void pci_configure_ltr(struct pci_dev *pdev)
+ {
+ 	struct pci_host_bridge *host = pci_find_host_bridge(pdev->bus);
+@@ -1319,7 +1351,7 @@
+ 		if (bridge && bridge->ltr_path)
+ 			pdev->ltr_path = 1;
+ 
+-		return;
++		goto out_dt_max_lat;
+ 	}
+ 
+ 	if (!host->native_ltr)
+@@ -1349,6 +1381,9 @@
+ 					 PCI_EXP_DEVCTL2_LTR_EN);
+ 		pdev->ltr_path = 1;
+ 	}
++
++out_dt_max_lat:
++	pci_configure_dt_ltr_max_lat(pdev, host);
+ }
+ 
+ /* Recheck latencies and update aspm_capable for links under the root */
