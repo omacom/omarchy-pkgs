@@ -1,12 +1,11 @@
 From: David Heinemeier Hansson <david@hey.com>
-Subject: [PATCH] soundwire: qcom: check clk_prepare_enable() return values
+Subject: [PATCH] soundwire: qcom: check clk_prepare_enable() in probe and runtime resume
 
-qcom_swrm_irq_handler(), qcom_swrm_probe(), and swrm_runtime_resume() all
-ignore the return value of clk_prepare_enable(ctrl->hclk). On Qualcomm
-Glymur/X1E systems, ctrl->hclk is backed by Q6PRM clocks over APR/GPR to
-the ADSP, so a transient ADSP command timeout causes clk_prepare_enable()
-to fail with -ETIMEDOUT while leaving the clock's prepare and enable
-counts at zero.
+qcom_swrm_probe() and swrm_runtime_resume() ignore the return value of
+clk_prepare_enable(ctrl->hclk). On Qualcomm Glymur/X1E systems,
+ctrl->hclk is backed by Q6PRM clocks over APR/GPR to the ADSP, so a
+transient ADSP command timeout causes clk_prepare_enable() to fail with
+-ETIMEDOUT while leaving the clock's prepare and enable counts at zero.
 
 When swrm_runtime_resume() ignores that failure, it proceeds to touch
 unclocked SoundWire registers (triggering FIFO underflows and -EIO
@@ -16,26 +15,17 @@ clk_disable_unprepare(ctrl->hclk), hitting clk_core_disable() ("mclk
 already disabled") and clk_core_unprepare() ("mclk already unprepared")
 kernel WARNINGs.
 
-Check clk_prepare_enable(ctrl->hclk) in all three callers: bail out of
-qcom_swrm_irq_handler() with IRQ_NONE, fail qcom_swrm_probe() via
-err_init, and propagate the error from swrm_runtime_resume() (re-enabling
-wake_irq if disabled, before enable_irq(ctrl->irq)) so runtime PM keeps
-the controller suspended until the clock comes back.
+Check clk_prepare_enable(ctrl->hclk) in qcom_swrm_probe() (jumping to
+err_init) and swrm_runtime_resume() (re-enabling ctrl->wake_irq only if
+this resume disabled it, skipping enable_irq(ctrl->irq) and register
+access, and propagating the error so runtime PM keeps the controller
+suspended until the clock recovers). Once probe and runtime resume both
+refuse to enable ctrl->irq without an enabled hclk, qcom_swrm_irq_handler()
+always runs with prepare_count >= 1 / enable_count >= 1 already held.
 ---
 --- a/drivers/soundwire/qcom.c
 +++ b/drivers/soundwire/qcom.c
-@@ -767,7 +767,9 @@
- 	u32 i;
- 	int devnum;
- 	int ret = IRQ_HANDLED;
--	clk_prepare_enable(ctrl->hclk);
-+
-+	if (clk_prepare_enable(ctrl->hclk))
-+		return IRQ_NONE;
- 
- 	ctrl->reg_read(ctrl, ctrl->reg_layout[SWRM_REG_INTERRUPT_STATUS],
- 		       &intr_sts);
-@@ -1970,7 +1972,11 @@
+@@ -1970,7 +1970,11 @@
  		goto err_init;
  	}
  
@@ -48,16 +38,30 @@ the controller suspended until the clock comes back.
  
  	ctrl->dev = dev;
  	dev_set_drvdata(&pdev->dev, ctrl);
-@@ -2188,7 +2194,14 @@
+@@ -2177,6 +2181,7 @@
+ static int __maybe_unused swrm_runtime_resume(struct device *dev)
+ {
+ 	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(dev);
++	bool wake_irq_disabled = false;
+ 	int ret;
+ 
+ 	/* no bus of its own; the primary restarts the link */
+@@ -2184,11 +2189,19 @@
+ 		return clk_prepare_enable(ctrl->hclk);
+ 
+ 	if (ctrl->wake_irq > 0) {
+-		if (!irqd_irq_disabled(irq_get_irq_data(ctrl->wake_irq)))
++		if (!irqd_irq_disabled(irq_get_irq_data(ctrl->wake_irq))) {
  			disable_irq_nosync(ctrl->wake_irq);
++			wake_irq_disabled = true;
++		}
  	}
  
 -	clk_prepare_enable(ctrl->hclk);
 +	ret = clk_prepare_enable(ctrl->hclk);
 +	if (ret) {
 +		dev_err(dev, "failed to enable hclk: %d\n", ret);
-+		if (ctrl->wake_irq > 0 &&
-+		    irqd_irq_disabled(irq_get_irq_data(ctrl->wake_irq)))
++		if (wake_irq_disabled)
 +			enable_irq(ctrl->wake_irq);
 +		return ret;
 +	}
