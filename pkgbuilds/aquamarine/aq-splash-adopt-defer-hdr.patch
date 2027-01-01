@@ -1,0 +1,330 @@
+drm: defer Colorspace and HDR_OUTPUT_METADATA while keeping an adopted picture
+
+With AQ_SPLASH_ADOPT=1, keeping an adopted boot splash frame skips the
+primary plane until the compositor brings its first rendered frame, so the
+splash's SDR framebuffer stays on screen. However, CDRMAtomicRequest::addConnector()
+previously emitted Colorspace (e.g. BT2020_RGB) and HDR_OUTPUT_METADATA (PQ
+ST.2084) before deciding to keep the adopted picture.
+
+On display drivers that honor connector-only live EOTF/colorspace updates
+(such as Apple Silicon apple-drm with live EDR re-presentation in
+aurora-silicon/linux#7650) or modeset on connector colorimetry changes (i915,
+amdgpu), committing PQ/BT.2020 ahead of the first rendered frame re-tags the
+still-standing 8-bit sRGB splash framebuffer as PQ BT.2020 (~60-80 ms green
+color flash) or blanks the splash with an early modeset.
+
+Hold Colorspace and HDR_OUTPUT_METADATA back alongside the primary plane
+whenever a commit keeps an adopted picture, route the first post-adoption
+rendered frame through synchronous commitState() so drivers requiring
+ALLOW_MODESET for the HDR transition can still retry atomically with the
+first rendered frame, and clear deferred state on adoption exit, disable,
+CRTC reassignment, or session deactivation.
+
+Not yet upstream.
+
+--- a/include/aquamarine/backend/DRM.hpp
++++ b/include/aquamarine/backend/DRM.hpp
+@@ -336,7 +336,9 @@
+             // (i.e. not skipped as an unchanged cached value on a page-flip). only when
+             // this is set may a commit failure be attributed to max_bpc and trigger the
+             // max_bpc-less retry / maxBpcFailed workaround (see amdgpu eDP handling).
+-            bool maxBpcEmitted = false;
++            bool maxBpcEmitted      = false;
++            bool colorspaceDeferred = false;
++            bool hdrDeferred        = false;
+         } atomic;
+ 
+         void calculateMode(Hyprutils::Memory::CSharedPointer<SDRMConnector> connector);
+@@ -369,6 +371,8 @@
+         void                                           invalidateFrame();
+         void                                           setCRTC(Hyprutils::Memory::CSharedPointer<SDRMCRTC> newCRTC);
+         void                                           adoptPicture();
++        void                                           clearAdoptedPicture();
++        bool                                           keepsAdoptedPicture(const SDRMConnectorCommitData& data) const;
+ 
+         Hyprutils::Memory::CSharedPointer<CDRMOutput>  output;
+         Hyprutils::Memory::CWeakPointer<CDRMBackend>   backend;
+@@ -403,7 +407,11 @@
+ 
+         // AQ_SPLASH_ADOPT: the mode our CRTC was found showing a picture in, e.g. a boot splash's.
+         // Commits in that mode keep the picture until one brings a rendered frame; any other ends it.
+-        std::optional<drmModeModeInfo> adoptedMode;
++        // Colorimetry and HDR metadata changes are held back alongside the primary plane so the
++        // adopted SDR picture is not reinterpreted as PQ/BT.2020 before our first rendered frame.
++        std::optional<drmModeModeInfo>     adoptedMode;
++        bool                               adoptedDeferredColorspace = false;
++        std::optional<hdr_output_metadata> adoptedDeferredHDRMetadata;
+ 
+         struct {
+             bool vrrEnabled = false;
+--- a/src/backend/drm/DRM.cpp
++++ b/src/backend/drm/DRM.cpp
+@@ -86,7 +86,7 @@
+                 if (connector->output)
+                     cancelAsyncOutput(connector->output.get(), true);
+                 connector->invalidateFrame();
+-                connector->adoptedMode.reset();
++                connector->clearAdoptedPicture();
+             }
+     });
+ }
+@@ -2085,6 +2085,21 @@
+     backend->backend->log(AQ_LOG_DEBUG, std::format("drm: {} adopts the picture on crtc {} ({}x{})", szName, crtc->id, adoptedMode->hdisplay, adoptedMode->vdisplay));
+ }
+ 
++void Aquamarine::SDRMConnector::clearAdoptedPicture() {
++    adoptedMode.reset();
++    adoptedDeferredColorspace = false;
++    adoptedDeferredHDRMetadata.reset();
++}
++
++bool Aquamarine::SDRMConnector::keepsAdoptedPicture(const SDRMConnectorCommitData& data) const {
++    if (!adoptedMode || data.test)
++        return false;
++
++    const bool ENABLE   = data.enabled && data.mainFB;
++    const bool RENDERED = (data.committed & COutputState::AQ_OUTPUT_STATE_BUFFER) && !data.modeset;
++    return ENABLE && !RENDERED && !memcmp(&data.modeInfo, &*adoptedMode, sizeof(drmModeModeInfo));
++}
++
+ IOutput::SParsedEDID Aquamarine::SDRMConnector::parseEDID(std::vector<uint8_t> data) {
+     auto                 info   = di_info_parse_edid(data.data(), data.size());
+     IOutput::SParsedEDID parsed = {};
+@@ -2480,7 +2495,7 @@
+     invalidateFrame();
+ 
+     crtc = newCRTC;
+-    adoptedMode.reset();
++    clearAdoptedPicture();
+ }
+ 
+ void Aquamarine::SDRMConnector::onPresent(bool primary, bool cursor, DRMFBList* deferred) {
+@@ -3371,7 +3386,8 @@
+     constexpr uint32_t ASYNC_PROPERTIES =
+         COutputState::AQ_OUTPUT_STATE_BUFFER | COutputState::AQ_OUTPUT_STATE_DAMAGE | COutputState::AQ_OUTPUT_STATE_EXPLICIT_IN_FENCE | COutputState::AQ_OUTPUT_STATE_CURSOR_POS;
+ 
+-    if (!(COMMITTED & COutputState::AQ_OUTPUT_STATE_BUFFER) || (COMMITTED & ~ASYNC_PROPERTIES) || SNAPSHOT.needsReconfig() || lastCommitNoBuffer)
++    if (!(COMMITTED & COutputState::AQ_OUTPUT_STATE_BUFFER) || (COMMITTED & ~ASYNC_PROPERTIES) || SNAPSHOT.needsReconfig() || lastCommitNoBuffer ||
++        connector->adoptedMode.has_value() || connector->adoptedDeferredColorspace || connector->adoptedDeferredHDRMetadata.has_value())
+         return {.error = ENOTSUP};
+     if (!STATE.buffer || !STATE.enabled || STATE.drmFormat == DRM_FORMAT_INVALID)
+         return {.error = EINVAL};
+--- a/src/backend/drm/impl/Atomic.cpp
++++ b/src/backend/drm/impl/Atomic.cpp
+@@ -196,8 +196,9 @@
+ }
+ 
+ void Aquamarine::CDRMAtomicRequest::addConnector(Hyprutils::Memory::CSharedPointer<SDRMConnector> connector, SDRMConnectorCommitData& data) {
+-    const auto& STATE  = data.outputState;
+-    const bool  enable = data.enabled && data.mainFB;
++    const auto& STATE       = data.outputState;
++    const bool  enable      = data.enabled && data.mainFB;
++    const bool  keepPicture = connector->keepsAdoptedPicture(data);
+ 
+     TRACE(backend->log(AQ_LOG_TRACE,
+                        std::format("atomic addConnector blobs: mode_id {}, active {}, crtc_id {}, link_status {}, content_type {}", connector->crtc->props.values.mode_id,
+@@ -216,8 +217,9 @@
+     const bool     forceConnProps = data.modeset || !connector->atomic.propsCached;
+     const uint32_t newCrtcID      = enable ? connector->crtc->id : 0;
+     uint64_t       newMaxBpc = 0, newColorspace = 0;
+-    uint16_t       newContentType = 0;
+-    bool           maxBpcEmitted  = false;
++    uint16_t       newContentType     = 0;
++    bool           maxBpcEmitted      = false;
++    bool           colorspaceDeferred = false;
+ 
+     if (enable) {
+         drmModeModeInfo* currentMode = connector->getCurrentMode();
+@@ -244,11 +246,13 @@
+ 
+         if (connector->props.values.Colorspace && connector->colorspace.values.BT2020_RGB) {
+             newColorspace = STATE.wideColorGamut ? connector->colorspace.values.BT2020_RGB : connector->colorspace.values.Default;
+-            if (forceConnProps || connector->atomic.colorspace != newColorspace)
++            if (keepPicture)
++                colorspaceDeferred = true;
++            else if (forceConnProps || connector->adoptedDeferredColorspace || connector->atomic.colorspace != newColorspace)
+                 add(connector->id, connector->props.values.Colorspace, newColorspace);
+         }
+ 
+-        if (connector->props.values.hdr_output_metadata && data.atomic.hdrd)
++        if (!keepPicture && connector->props.values.hdr_output_metadata && data.atomic.hdrd)
+             add(connector->id, connector->props.values.hdr_output_metadata, data.atomic.hdrBlob);
+     } else
+         addConnectorModeset(connector, data);
+@@ -264,26 +268,15 @@
+             add(connector->id, connector->props.values.content_type, newContentType);
+     }
+ 
+-    data.atomic.maxBpc        = newMaxBpc;
+-    data.atomic.maxBpcEmitted = maxBpcEmitted;
+-    data.atomic.colorspace    = newColorspace;
+-    data.atomic.contentType   = newContentType;
+-    data.atomic.crtcID        = newCrtcID;
++    data.atomic.maxBpc             = newMaxBpc;
++    data.atomic.maxBpcEmitted      = maxBpcEmitted;
++    data.atomic.colorspace         = newColorspace;
++    data.atomic.colorspaceDeferred = colorspaceDeferred;
++    data.atomic.contentType        = newContentType;
++    data.atomic.crtcID             = newCrtcID;
+ 
+     add(connector->crtc->id, connector->crtc->props.values.active, enable);
+ 
+-    // an adopted picture stays while commits keep its mode and bring no rendered frame
+-    bool keepPicture = false;
+-    if (connector->adoptedMode && !data.test) {
+-        const bool RENDERED = (data.committed & COutputState::AQ_OUTPUT_STATE_BUFFER) && !data.modeset;
+-        keepPicture         = enable && !RENDERED && !memcmp(&data.modeInfo, &*connector->adoptedMode, sizeof(drmModeModeInfo));
+-        if (!keepPicture) {
+-            connector->adoptedMode.reset();
+-            const auto WHY = !enable ? "disabled" : (RENDERED ? "a rendered frame" : "another mode");
+-            backend->log(AQ_LOG_DEBUG, std::format("atomic drm: {} replaces its adopted picture: {}", connector->szName, WHY));
+-        }
+-    }
+-
+     if (enable) {
+         if (connector->output->supportsExplicit && data.committed & COutputState::AQ_OUTPUT_STATE_EXPLICIT_OUT_FENCE)
+             add(connector->crtc->id, connector->crtc->props.values.out_fence_ptr, (uintptr_t)&data.outputState.explicitOutFence);
+@@ -464,6 +457,37 @@
+     return request;
+ }
+ 
++static void recordAtomicCommit(Hyprutils::Memory::CWeakPointer<CDRMBackend> backend, SP<SDRMConnector> connector, const SDRMConnectorCommitData& data) {
++    const bool enable      = data.enabled && data.mainFB;
++    const bool keepPicture = connector->keepsAdoptedPicture(data);
++
++    connector->atomic.maxBpc = data.atomic.maxBpc;
++    if (!data.atomic.colorspaceDeferred)
++        connector->atomic.colorspace = data.atomic.colorspace;
++    connector->atomic.contentType = data.atomic.contentType;
++    connector->atomic.crtcID      = data.atomic.crtcID;
++    connector->atomic.propsCached = true;
++    connector->atomic.colorRange  = data.outputState.colorRange;
++    if (data.atomic.ctmd)
++        connector->crtc->atomic.ctmStateKnown = true;
++
++    if (keepPicture) {
++        if (data.atomic.colorspaceDeferred)
++            connector->adoptedDeferredColorspace = true;
++        if (data.atomic.hdrDeferred)
++            connector->adoptedDeferredHDRMetadata = data.hdrMetadata;
++        else if (data.committed & COutputState::AQ_OUTPUT_STATE_HDR)
++            connector->adoptedDeferredHDRMetadata.reset();
++    } else {
++        if (connector->adoptedMode) {
++            const bool RENDERED = (data.committed & COutputState::AQ_OUTPUT_STATE_BUFFER) && !data.modeset;
++            const auto WHY      = !enable ? "disabled" : (RENDERED ? "a rendered frame" : "another mode");
++            backend->log(AQ_LOG_DEBUG, std::format("atomic drm: {} replaces its adopted picture: {}", connector->szName, WHY));
++        }
++        connector->clearAdoptedPicture();
++    }
++}
++
+ void Aquamarine::CDRMAtomicImpl::finalizeAsync(CDRMAtomicRequest& request, SP<SDRMConnector> connector, SDRMConnectorCommitData& data, bool success) {
+     if (!success) {
+         request.rollback(data);
+@@ -471,16 +495,9 @@
+     }
+ 
+     request.apply(data);
+-    connector->atomic.maxBpc      = data.atomic.maxBpc;
+-    connector->atomic.colorspace  = data.atomic.colorspace;
+-    connector->atomic.contentType = data.atomic.contentType;
+-    connector->atomic.crtcID      = data.atomic.crtcID;
+-    connector->atomic.propsCached = true;
+-    connector->atomic.colorRange  = data.outputState.colorRange;
+-    connector->atomic.vrrEnabled  = data.outputState.adaptiveSync;
+-    connector->output->vrrActive  = data.outputState.adaptiveSync;
+-    if (data.atomic.ctmd)
+-        connector->crtc->atomic.ctmStateKnown = true;
++    recordAtomicCommit(backend, connector, data);
++    connector->atomic.vrrEnabled = data.outputState.adaptiveSync;
++    connector->output->vrrActive = data.outputState.adaptiveSync;
+ }
+ 
+ bool Aquamarine::CDRMAtomicImpl::prepareConnector(Hyprutils::Memory::CSharedPointer<SDRMConnector> connector, SDRMConnectorCommitData& data) {
+@@ -565,11 +582,30 @@
+         }
+     }
+ 
+-    if ((data.modeset || (data.committed & COutputState::AQ_OUTPUT_STATE_HDR)) && data.hdrMetadata.has_value()) {
++    const bool keepPicture  = connector->keepsAdoptedPicture(data);
++    const bool hasPicture   = data.enabled && data.mainFB;
++    data.atomic.hdrBlob     = 0;
++    data.atomic.hdrd        = false;
++    data.atomic.hdrDeferred = false;
++
++    std::optional<hdr_output_metadata> hdrToCommit;
++    if (hasPicture) {
++        const bool wantsHDR = (data.modeset || (data.committed & COutputState::AQ_OUTPUT_STATE_HDR)) && data.hdrMetadata.has_value();
++        if (keepPicture) {
++            if (wantsHDR)
++                data.atomic.hdrDeferred = true;
++        } else if (wantsHDR) {
++            hdrToCommit = data.hdrMetadata;
++        } else if (connector->adoptedDeferredHDRMetadata.has_value()) {
++            hdrToCommit = connector->adoptedDeferredHDRMetadata;
++        }
++    }
++
++    if (hdrToCommit.has_value()) {
+         if (!connector->props.values.hdr_output_metadata)
+             connector->backend->backend->log(AQ_LOG_ERROR, "atomic drm: failed to commit hdr metadata: no HDR_OUTPUT_METADATA prop support");
+         else {
+-            if (drmModeCreatePropertyBlob(connector->backend->gpu->fd, &data.hdrMetadata.value(), sizeof(hdr_output_metadata), &data.atomic.hdrBlob)) {
++            if (drmModeCreatePropertyBlob(connector->backend->gpu->fd, &hdrToCommit.value(), sizeof(hdr_output_metadata), &data.atomic.hdrBlob)) {
+                 connector->backend->backend->log(AQ_LOG_ERROR, "atomic drm: failed to create a hdr metadata blob");
+                 data.atomic.hdrBlob = 0;
+                 data.atomic.hdrd    = false;
+@@ -578,13 +614,13 @@
+                 TRACE(connector->backend->backend->log(
+                     AQ_LOG_TRACE,
+                     std::format("atomic drm: setting hdr min {}, max {}, avg {}, content {}, primaries {},{} {},{} {},{} {},{}",
+-                                data.hdrMetadata->hdmi_metadata_type1.min_display_mastering_luminance, data.hdrMetadata->hdmi_metadata_type1.max_display_mastering_luminance,
+-                                data.hdrMetadata->hdmi_metadata_type1.max_fall, data.hdrMetadata->hdmi_metadata_type1.max_cll,
+-                                data.hdrMetadata->hdmi_metadata_type1.display_primaries[0].x, data.hdrMetadata->hdmi_metadata_type1.display_primaries[0].y,
+-                                data.hdrMetadata->hdmi_metadata_type1.display_primaries[1].x, data.hdrMetadata->hdmi_metadata_type1.display_primaries[1].y,
+-                                data.hdrMetadata->hdmi_metadata_type1.display_primaries[2].x, data.hdrMetadata->hdmi_metadata_type1.display_primaries[2].y,
+-                                data.hdrMetadata->hdmi_metadata_type1.display_primaries[0].x, data.hdrMetadata->hdmi_metadata_type1.white_point.x,
+-                                data.hdrMetadata->hdmi_metadata_type1.white_point.y)));
++                                hdrToCommit->hdmi_metadata_type1.min_display_mastering_luminance, hdrToCommit->hdmi_metadata_type1.max_display_mastering_luminance,
++                                hdrToCommit->hdmi_metadata_type1.max_fall, hdrToCommit->hdmi_metadata_type1.max_cll,
++                                hdrToCommit->hdmi_metadata_type1.display_primaries[0].x, hdrToCommit->hdmi_metadata_type1.display_primaries[0].y,
++                                hdrToCommit->hdmi_metadata_type1.display_primaries[1].x, hdrToCommit->hdmi_metadata_type1.display_primaries[1].y,
++                                hdrToCommit->hdmi_metadata_type1.display_primaries[2].x, hdrToCommit->hdmi_metadata_type1.display_primaries[2].y,
++                                hdrToCommit->hdmi_metadata_type1.display_primaries[0].x, hdrToCommit->hdmi_metadata_type1.white_point.x,
++                                hdrToCommit->hdmi_metadata_type1.white_point.y)));
+             }
+         }
+     }
+@@ -651,14 +687,7 @@
+         if (ok) {
+             request2.apply(data);
+             if (!data.test) {
+-                connector->atomic.maxBpc      = data.atomic.maxBpc;
+-                connector->atomic.colorspace  = data.atomic.colorspace;
+-                connector->atomic.contentType = data.atomic.contentType;
+-                connector->atomic.crtcID      = data.atomic.crtcID;
+-                connector->atomic.propsCached = true;
+-                connector->atomic.colorRange  = data.outputState.colorRange;
+-                if (data.atomic.ctmd)
+-                    connector->crtc->atomic.ctmStateKnown = true;
++                recordAtomicCommit(backend, connector, data);
+ 
+                 if (data.mainFB && data.enabled && (flags & DRM_MODE_PAGE_FLIP_EVENT))
+                     connector->sched.onFrameSubmitted();
+@@ -700,14 +729,7 @@
+         if (!data.test) {
+             // remember which connector_state values the kernel last accepted so the
+             // next page-flip can skip emitting unchanged ones (see #265).
+-            connector->atomic.maxBpc      = data.atomic.maxBpc;
+-            connector->atomic.colorspace  = data.atomic.colorspace;
+-            connector->atomic.contentType = data.atomic.contentType;
+-            connector->atomic.crtcID      = data.atomic.crtcID;
+-            connector->atomic.propsCached = true;
+-            connector->atomic.colorRange  = data.outputState.colorRange;
+-            if (data.atomic.ctmd)
+-                connector->crtc->atomic.ctmStateKnown = true;
++            recordAtomicCommit(backend, connector, data);
+         }
+     } else
+         applied.rollback(data);
