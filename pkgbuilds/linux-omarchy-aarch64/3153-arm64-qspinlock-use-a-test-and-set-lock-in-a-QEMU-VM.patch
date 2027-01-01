@@ -1,0 +1,113 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Dominic Rubas <1042243+rubas@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 23:50:00 +0100
+Subject: [PATCH] arm64: qspinlock: Use test-and-set in QEMU guests with ACPI
+
+Queued spinlocks hand the lock to the next vCPU in line. If the host
+schedules that vCPU out, every vCPU behind it spins until it runs
+again. The lock can sit free the whole time.
+
+Add virt_spin_lock() so the first running vCPU to claim a contended
+lock gets it. Use WFE to wait until the lock word changes.
+
+With CONFIG_PARAVIRT, enable the static key only if the Hypervisor
+Vendor Identity field in the ACPI FADT starts with QEMU. Bare metal and
+guests that boot with a device tree keep queued spinlocks.
+
+Pass nopvspin on the kernel command line to keep queued spinlocks
+in QEMU.
+---
+--- a/arch/arm64/include/asm/Kbuild
++++ b/arch/arm64/include/asm/Kbuild
+@@ -11,7 +11,6 @@ generic-y += early_ioremap.h
+ generic-y += mcs_spinlock.h
+ generic-y += mmzone.h
+ generic-y += qrwlock.h
+-generic-y += qspinlock.h
+ generic-y += parport.h
+ generic-y += user.h
+ 
+--- /dev/null
++++ b/arch/arm64/include/asm/qspinlock.h
+@@ -0,0 +1,36 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __ASM_QSPINLOCK_H
++#define __ASM_QSPINLOCK_H
++
++#ifdef CONFIG_PARAVIRT
++
++#include <linux/atomic.h>
++#include <linux/jump_label.h>
++#include <asm-generic/qspinlock_types.h>
++
++DECLARE_STATIC_KEY_FALSE(virt_spin_lock_key);
++
++/*
++ * In a VM the vCPU that is next in the queue may not be running, and then
++ * every vCPU behind it waits until it is. So whoever runs takes the lock.
++ */
++#define virt_spin_lock virt_spin_lock
++static inline bool virt_spin_lock(struct qspinlock *lock)
++{
++	int val;
++
++	if (!static_branch_unlikely(&virt_spin_lock_key))
++		return false;
++
++	do {
++		val = atomic_cond_read_relaxed(&lock->val, !VAL);
++	} while (!atomic_try_cmpxchg_acquire(&lock->val, &val, _Q_LOCKED_VAL));
++
++	return true;
++}
++
++#endif /* CONFIG_PARAVIRT */
++
++#include <asm-generic/qspinlock.h>
++
++#endif /* __ASM_QSPINLOCK_H */
+--- a/arch/arm64/kernel/paravirt.c
++++ b/arch/arm64/kernel/paravirt.c
+@@ -8,6 +8,7 @@
+ 
+ #define pr_fmt(fmt) "arm-pv: " fmt
+ 
++#include <linux/acpi.h>
+ #include <linux/arm-smccc.h>
+ #include <linux/cpuhotplug.h>
+ #include <linux/export.h>
+@@ -40,6 +41,34 @@ static int __init parse_no_stealacc(char *arg)
+ 
+ early_param("no-steal-acc", parse_no_stealacc);
+ 
++DEFINE_STATIC_KEY_FALSE(virt_spin_lock_key);
++
++static bool nopvspin __initdata;
++static int __init parse_nopvspin(char *arg)
++{
++	nopvspin = true;
++	return 0;
++}
++
++early_param("nopvspin", parse_nopvspin);
++
++/*
++ * Before the other CPUs start. QEMU names itself in the ACPI tables. The
++ * exception level doesn't tell a guest: laptops with a hypervisor of their
++ * own start Linux at EL1 too, and nested virtualization starts it at EL2.
++ */
++static int __init virt_spin_lock_init(void)
++{
++	if (nopvspin || acpi_disabled ||
++	    memcmp(&acpi_gbl_FADT.hypervisor_id, "QEMU", 4))
++		return 0;
++
++	static_branch_enable(&virt_spin_lock_key);
++	pr_info("test-and-set spinlocks (nopvspin turns them off)\n");
++	return 0;
++}
++early_initcall(virt_spin_lock_init);
++
+ /* return stolen time in ns by asking the hypervisor */
+ static u64 para_steal_clock(int cpu)
+ {
