@@ -111,8 +111,23 @@ grep -qx 'ATTR{\[dmi/id\]board_name}=="UX3607OA", GOTO="zenbook_a16_usb_a_start"
 grep -qx 'GOTO="zenbook_a16_usb_a_end"' "$usb_a_rules" ||
   fail "the USB-A rules skip non-matching machines"
 awk '
+  /^[[:space:]]*#/ { next }
   /\\$/ { sub(/\\$/, ""); buf = buf $0; next }
-  { print buf $0; buf = "" }
+  {
+    line = buf $0
+    buf = ""
+    sub(/^[[:space:]]+/, "", line)
+    if (line ~ /^LABEL[[:space:]]*=[[:space:]]*"zenbook_a16_usb_a_start"[[:space:]]*$/) {
+      in_guard = 1
+      next
+    }
+    if (in_guard && line ~ /(^|[[:space:],])(LABEL|GOTO)[[:space:]]*=[[:space:]]*e?"zenbook_a16_usb_a_end"([[:space:],]|$)/) {
+      exit
+    }
+    if (in_guard) {
+      print line
+    }
+  }
 ' "$usb_a_rules" >"$scratch/usb-a.rules"
 grep -qE '^ACTION=="add\|bind\|change", SUBSYSTEM=="platform", KERNEL=="a400000\.usb\|fa3000\.phy\|fa5000\.phy",.*ATTR\{power/control\}="on"' "$scratch/usb-a.rules" ||
   fail "the USB-A rules keep a400000.usb and its QMP PHYs out of runtime suspend"
