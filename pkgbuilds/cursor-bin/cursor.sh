@@ -7,10 +7,10 @@ if [[ -f $flags_file ]]; then
   mapfile -t flags < <(grep -vE '^[[:space:]]*(#|$)' "$flags_file")
 fi
 
-# Cursor's own launcher only recognises a subcommand as the first argument.
+# Cursor's own launcher picks the agent, tunnel or editor by the first argument.
 case "${1:-}" in
-  agent | tunnel) flags=() ;;
+  agent | tunnel) exec /usr/share/cursor/bin/cursor "$@" ;;
   editor) shift ;;
 esac
 
-exec /usr/share/cursor/bin/cursor "${flags[@]}" "$@"
+exec /usr/share/cursor/bin/cursor editor "${flags[@]}" "$@"
