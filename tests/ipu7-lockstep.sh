@@ -8,7 +8,7 @@ set -euo pipefail
 REPO_ROOT=$(realpath "${BASH_SOURCE[0]%/*}/..")
 PKGBUILDS=${1:-"$REPO_ROOT/pkgbuilds"}
 CAMERA="$PKGBUILDS/intel-ipu7-camera"
-KERNELS=(linux-omarchy-modules linux-omarchy-eevdf-modules linux-omarchy-muqss-modules)
+KERNELS=(linux-omarchy-modules linux-omarchy-eevdf-modules)
 
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 

@@ -1013,7 +1013,37 @@ Edge 16 (X1E-84-100, WSA883x) and an ASUS Vivobook 14 X1407QA (X1-26-100,
 WSA8845).
 Not sent upstream yet.
 
-### System sleep after a platform xHCI host dies (`3138`)
+`3138` refreshes the cached battery and AC readings in `samsung-galaxybook-ec` with a 2-second TTL on dynamic `power_supply` property reads, invalidates the cache after updating the EC input budget, and forces a refresh on system resume. On the Samsung Galaxy Book4 Edge 14 (`NP940XMA-KB1US`), the EC does not raise periodic interrupts while charging or discharging, leaving `capacity`, `charge_now`, `voltage_now`, and `current_now` stuck at their boot values even while charging at 65 W USB-PD.
+
+`3139` skips registering the `qcom_adsp_pwr_lmts` rpmsg driver in `module_init` (returning 0 so `modprobe` succeeds without opening/closing the GLINK endpoint in an infinite ADSP re-advertisement loop) on machines compatible with `"samsung,galaxy-book4-edge"`. Samsung's signed `qcadsp8380.mbn` crashes fatally (`EX:kernel:0x1:ipcc_irq121:0xf7`) ~73 ms after receiving `PWR_LMTS_MODERN_STANDBY_STATE = 0` during `dpm_resume()`, resetting the SoC.
+
+`3140` adds `UFS_DEVICE_QUIRK_NO_TIMESTAMP_SUPPORT` for the KIOXIA `THGJFJT2T85BAT0A` UFS 4.0 drive in the Samsung Galaxy Book4 Edge 14 (`NP940XMA-KB1US`), stopping the `QUERY_RESULT_INVALID_IDN` (`0xfd` / `-22`) log spam on every runtime resume.
+
+`3141` holds the five non-lane UFS clocks (`core_clk`, `bus_aggr_clk`, `iface_clk`, `core_clk_unipro`, `ref_clk`) and dedicated `QCOM_ICC_TAG_ACTIVE_ONLY` `ufs-ddr`/`cpu-ufs` interconnect paths across `PM_SUSPEND_PREPARE..PM_POST_SUSPEND` on machines compatible with `"samsung,galaxy-book4-edge-14"`. Once `sync_state()` drops boot interconnect floors on the Samsung Galaxy Book4 Edge 14 (`NP940XMA`), gating those clocks and dropping the UFS interconnect floor across suspend causes `qcom-qmp-ufs-phy` (`1d80000.phy`) initialization to time out (`-110`), aborting UFS WLUN suspend/resume with `-16` and remounting `/` read-only; active-only tags keep sleep-set TCS votes at zero so CXSD and DDR collapse cleanly.
+
+`3142` splits `vdd-mic-bias` out of `wcd938x_supplies[]` in `sound/soc/codecs/wcd938x.c` and disables it during system suspend on `"samsung,galaxy-book4-edge-14"` (re-enabling on resume, leaving runtime PM and all other WCD938x boards untouched; from Nicola Nicodemo's `book4/7.3` commit `8c0793e1d2`) so PM8550 `vreg_bob1` can power off in `s2idle`.
+
+`3143` propagates the return value of `qcom_icc_bcm_voter_commit()` from `qcom_icc_set()` in `drivers/interconnect/qcom/icc-rpmh.c` instead of unconditionally returning `0`, so `icc_set_bw()` callers (including `3141`'s suspend notifier) observe RPMh vote commit failures and abort or retry cleanly.
+
+`3144` programs default PCIe LTR Max Snoop and Max No-Snoop latencies (`0x1003` = `3,145,728 ns`, matching Intel VMD's `VMD_BIOS_PM_QUIRK_LTR`) in `pci_configure_ltr()` on the HP OmniBook Ultra 14-kg0xxx (`hp,omnibook-ultra-kg0xxx`) NVMe endpoint (`PCI_CLASS_STORAGE_EXPRESS`) when firmware left both registers zero. On DT platforms (where ACPI `_DSM` never runs), NVMe drives that enforce the LTR cap (such as the Ramaxel Gen5 x4 SSD `1e81:6d14` in the HP OmniBook Ultra 14-kg0xxx) otherwise clamp every LTR message to `0 ns < LTR1.2_Threshold` and stay locked out of ASPM L1.2 (0 transitions, ~1.3–2.0 W extra idle power, +18 °C SSD temperature).
+
+`3145` checks the return value of `clk_prepare_enable(ctrl->hclk)` in `qcom_swrm_probe()` and `swrm_runtime_resume()` in `drivers/soundwire/qcom.c`. On Qualcomm Glymur/X1E laptops, `ctrl->hclk` is backed by Q6PRM clocks over APR/GPR to the ADSP; when a transient `qcom-apm` command timeout makes `clk_prepare_enable()` fail with `-ETIMEDOUT`, `swrm_runtime_resume()` previously ignored the error, accessed unclocked SoundWire registers (causing FIFO underflows and `-EIO` transfers on WSA884x amplifiers), and returned `0` so runtime PM marked the controller active. The next autosuspend then called `clk_disable_unprepare(ctrl->hclk)` on a clock with zero prepare/enable count, triggering `clk_core_disable()` ("mclk already disabled") and `clk_core_unprepare()` ("mclk already unprepared") kernel `WARNING`s. Re-enabling `wake_irq` only when this resume disabled it and returning the error keeps the controller runtime-suspended until the clock recovers (and guarantees `hclk` is already refcounted whenever `ctrl->irq` is enabled). Compile-tested with `W=1` against `7.3.8-41-omarchy` headers.
+
+`3146` backports upstream Linux commit `d793f534` (`irqchip/qcom-pdc: Handle ESPIs in qcom,pdc-ranges`, Konrad Dybcio). On Qualcomm Glymur systems, PDC ranges include GICv3 Extended SPIs (`>= 4096`); hardcoding `GIC_SPI` caused `GICv3: SPI 4115 out of range (use ESPI?)` on every boot.
+
+`3147` adds the Innolux `N140JCA-ELP` (`CMN 0x14a2`) eDP panel found in the LCD Lenovo ThinkPad T14s Gen 7 (`lenovo,thinkpad-t14s-gen7`) to `edp_panels[]` with `delay_200_500_e80` (matching existing `CMN 0x14a8` `N140JCA-ELP`), eliminating the `panel-edp.c:829` boot `WARNING` and conservative timing fallback.
+
+`3148` adds `ath12k_debugfs_pdev_destroy()` (guarding both create and destroy against `IS_ERR_OR_NULL(ab->debugfs_soc)`), calls it from `ath12k_core_pdev_destroy()`, and reuses `ath12k_core_pdev_destroy()` in `ath12k_core_reconfigure_on_crash()` to remove `"simulate_fw_crash"` and `"device_dp_stats"` before `ath12k_core_pdev_create()` recreates them. Without this, every `s2idle` resume and firmware crash recovery on WCN7850 logs `debugfs: 'simulate_fw_crash' already exists`.
+
+`3149` sets the 32-bit DMA mask on `rdev` via `dma_coerce_mask_and_coherent()` (dropping the redundant `dma_mask` field from `struct fastrpc_channel_ctx` and checking the return value) before calling `of_reserved_mem_device_init_by_idx()` in `fastrpc_rpmsg_probe()` (after `-EPROBE_DEFER` and `kzalloc_obj()`, releasing on `err_free_data`), eliminating the spurious `reserved memory is beyond device's set DMA address range` warning for `adsp-rpc-remote-heap` on every boot.
+
+`3150` and `3151` (folded from [#6001](https://github.com/omacom/omarchy-pkgs/pull/6001)) bring aarch64 to parity with x86 (`0713` and the former x86 `0717`, now upstream in 7.4): `3150` backports upstream `a0aa8306adbb` (`iommu/dma: restore flush queue use in dma_iova_destroy()`), restoring deferred IOTLB invalidation for translated DMA-FQ domains (such as Qualcomm laptops booted with `iommu.passthrough=0` and default lazy invalidation, where raw NVMe reads on ThinkPad T14s Gen 7 were throttled to 992 MB/s and Zenbook A16 throughput rose to 7354 MiB/s with `3150`+`3151`; [omacom/omarchy#23963](https://github.com/omacom/omarchy/issues/23963)), and `3151` switches `nvme` `max_hw_sectors` from `dma_opt_mapping_size()` to `dma_max_mapping_size()` (matching v7.4) so drives can issue MDTS-sized (512 KiB) requests instead of clamping at 128 KiB.
+
+`3152` (folded from [#6400](https://github.com/omacom/omarchy-pkgs/pull/6400) and rebased onto `3145`) resolves the DT `"iface"` / `"fsgen"` clock supplier platform device before `devm_clk_get()` and adds an explicit `DL_FLAG_AUTOREMOVE_CONSUMER` device link from `qcom-soundwire` to its `iface` supplier and from `lpass-{rx,tx,wsa}-macro` (via `lpass_macro_link_clock_supplier()` in `lpass-macro-common`) to `va-macro`, deferring probe if the supplier is not bound. On encrypted-root Qualcomm laptops where `deferred_probe_timeout` drops `fw_devlink` links during passphrase entry, this restores system sleep/resume ordering and eliminates the `WARNING: drivers/base/regmap/regcache.c:530 at regcache_sync_region` on every `s2idle` resume ([#6383](https://github.com/omacom/omarchy-pkgs/issues/6383)).
+
+All 12 modified kernel `.c` files compile cleanly with `-Werror` against `7.3.8-42-omarchy` headers.
+
+### System sleep after a platform xHCI host dies (`3153`)
 
 The [Surface Laptop 7 log](https://github.com/omacom/omarchy/issues/18970#issuecomment-6991208684)
 shows `platform_pm_suspend` returning `-22` after a stop endpoint timeout.
@@ -1035,5 +1065,5 @@ Three cases keep their normal system and runtime PM paths.
 - Platform PM quirks may need to undo work from suspend. On Renesas RZ/G3E,
   resume must release the shared reset even if the host died during sleep.
 
-Hardware testing is pending. Drop `3138` when upstream handles dead
+Hardware testing is pending. Drop `3153` when upstream handles dead
 platform hosts in `xhci-plat.c`.

@@ -3,9 +3,10 @@
 
     check-repo-deps.py <db> <channel> <pkgname>...
         exit 1 when a named package in <db> has such a pin
-    check-repo-deps.py --plan <source db> <destination db> <channel> <pkgbase>...
+    check-repo-deps.py --plan [--prune <pkgname>...] <source db> <destination db> <channel> <pkgbase>...
         print "<pkgbase> TAB <reason>" for each base to hold back so that
-        promoting the rest leaves no such pin; a missing destination is empty
+        promoting the rest (with any --prune entries removed from the
+        destination) leaves no such pin; a missing destination is empty
     check-repo-deps.py --reverse <pacman.conf> <sync dir> <package file>...
         print "<repo>/<pkgname> TAB <detail>" for each visible package in the
         channel's pacman.conf repository stack whose versioned dependency on a
@@ -33,7 +34,6 @@ KERNEL_MODULE_UNITS: tuple[tuple[str, str], ...] = (
     ("linux-omarchy", "linux-omarchy-modules"),
     ("linux-omarchy-aarch64", "linux-omarchy-aarch64-modules"),
     ("linux-omarchy-eevdf", "linux-omarchy-eevdf-modules"),
-    ("linux-omarchy-muqss", "linux-omarchy-muqss-modules"),
 )
 
 
@@ -178,10 +178,13 @@ def check(db: Path, channel: str, names: list[str]) -> int:
     return 1 if broken else 0
 
 
-def plan(source: Path, destination: Path, channel: str, bases: list[str]) -> int:
+def plan(source: Path, destination: Path, channel: str, bases: list[str], prune: set[str] | None = None) -> int:
     if not source.exists():
         raise OSError(f"no database at {source}")
     src, dest = read_db(source), read_db(destination)
+    if prune:
+        for name in prune:
+            dest.pop(name, None)
     # A base the destination already serves as it is adds nothing to check.
     moving = {base(n, e) for n, e in src.items() if version(e) != version(dest.get(n, {"VERSION": [""]}))}
     moving &= set(bases)
@@ -236,8 +239,21 @@ def reverse(pacman_conf: Path, sync_dir: Path, pkg_files: list[str]) -> int:
 def main() -> int:
     args = sys.argv[1:]
     try:
-        if len(args) >= 4 and args[0] == "--plan":
-            return plan(Path(args[1]), Path(args[2]), args[3], args[4:])
+        if args and args[0] == "--plan":
+            prune: set[str] = set()
+            rest: list[str] = []
+            i = 1
+            while i < len(args):
+                if args[i] == "--prune":
+                    if i + 1 >= len(args):
+                        raise ValueError("--prune requires a package name")
+                    prune.add(args[i + 1])
+                    i += 2
+                else:
+                    rest.append(args[i])
+                    i += 1
+            if len(rest) >= 3:
+                return plan(Path(rest[0]), Path(rest[1]), rest[2], rest[3:], prune)
         if len(args) >= 4 and args[0] == "--reverse":
             return reverse(Path(args[1]), Path(args[2]), args[3:])
         if len(args) >= 2 and args[0] not in ("--plan", "--reverse"):
