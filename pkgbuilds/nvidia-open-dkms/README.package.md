@@ -81,6 +81,9 @@ frees the allocated GSP/host TSG in the `kchangrpapiConstruct_IMPL()` failure pa
 And `0018-nvidia-drm-check-state-before-put-in-revoke-modeset-permission.patch` ([NVIDIA/open-gpu-kernel-modules#1280](https://github.com/NVIDIA/open-gpu-kernel-modules/pull/1280)):
 guards `nv_drm_atomic_state_base_put(state)` with `if (state)` at the `done:` label of `nv_drm_revoke_modeset_permission()` so an allocation failure in `nv_drm_atomic_state_base_alloc()` under memory pressure releases modeset locks without dereferencing NULL in `kref_put()`. Carried on both architectures (`source`).
 
+And `0019-nvkms-dpy-dont-clamp-dp-sinks-to-6bpc-undefined-edid.patch` ([NVIDIA/open-gpu-kernel-modules#1275](https://github.com/NVIDIA/open-gpu-kernel-modules/pull/1275)):
+only clamps DisplayPort sinks to 6 bpc in `nvDpyGetOutputColorFormatInfo()` when `info->input.u.digital.bpc != 0 && info->input.u.digital.bpc < 8`, matching the DSI branch so EDID 1.4 sinks that leave color depth undefined (`000`) fall through to `GetMaxOutputColorBpc()` (8 bpc) instead of getting a black screen at native 4320x2160@90Hz on HP Reverb G2 VR headsets. Carried on both architectures (`source`).
+
 Patches `0003`–`0010` are carried for ARM only (`source_aarch64`).
 
 Requires `[omarchy]` before `[extra]` and the matching `nvidia-utils` version. Omarchy carries the driver on both architectures; `nvidia-utils`'s README says why and what a driver update changes. The `linux-omarchy` recipes (x86_64 and aarch64) and `linux-omarchy-eevdf` build the same driver into their prebuilt modules, copying the shared patches (and, for `linux-omarchy-aarch64`, the ARM patches) with an `nvidia-` prefix: update them in the same change (`tests/nvidia-open-lockstep.sh` checks them).
