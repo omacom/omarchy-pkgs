@@ -1,0 +1,274 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kazuhide Takahashi <kazuhide.t@linux-powered.com>
+Date: Wed, 30 Dec 2026 12:09:53 +0900
+Subject: [PATCH] efi/libstub: arm64: hide memory above 36 bits on X1E at EL1
+
+On most retail Snapdragon X Elite laptops, the hypervisor in the firmware
+only lets devices reach the first 36 bits of the physical address space. The
+64 GB models have their upper 32 GB at 0x8800000000, above that limit, and
+the machine resets as soon as a device does DMA to it. Since commit
+b38dd256e11a ("arm64: dts: qcom: x1e: bus is 40-bits (fix 64GB models)")
+this happens early in boot.
+
+GRUB can hide the memory with cutmem, but Limine and systemd-boot have no
+such command. Do it in the EFI stub, so it covers any boot loader that
+starts the kernel or a UKI as an EFI application: keep the kernel image, the initrd and the FDT below 36 bits, and turn
+the RAM above into unusable memory in the memory map the kernel gets.
+
+Allocating the free memory above the limit is not enough. Limine leaves the
+image it starts at the top of the RAM, and the kernel would reuse that.
+
+Changing the type is not enough either. The kernel counts anything that can
+be mapped cacheable as memory, and would allocate 512 MiB of struct pages
+for the hidden 32 GB. Clear those attributes too.
+
+Do it only if the device tree is for X1E and leaves the PCIe SMMU to the
+hypervisor. With an EL2 device tree all of the memory stays usable. Machines
+with 32 GB or less have no memory above the limit and are unaffected.
+efi=x1e_highmem turns it off.
+
+Based on "HACK: efi-stub: Exclude 40-bit memory" by Stephan Gerhold.
+
+Link: https://lkml.iu.edu/2511.3/05327.html
+Link: https://bugs.launchpad.net/bugs/2145771
+Signed-off-by: Kazuhide Takahashi <kazuhide.t@linux-powered.com>
+---
+diff --git a/Documentation/admin-guide/kernel-parameters.txt b/Documentation/admin-guide/kernel-parameters.txt
+index 650af4d..a992259 100644
+--- a/Documentation/admin-guide/kernel-parameters.txt
++++ b/Documentation/admin-guide/kernel-parameters.txt
+@@ -1610,7 +1610,8 @@ Kernel parameters
+ 	efi=		[EFI,EARLY]
+ 			Format: { "debug", "disable_early_pci_dma",
+ 				  "nochunk", "noruntime", "nosoftreserve",
+-				  "novamap", "no_disable_early_pci_dma" }
++				  "novamap", "no_disable_early_pci_dma",
++				  "x1e_highmem" }
+ 			debug: enable misc debug output.
+ 			disable_early_pci_dma: disable the busmaster bit on all
+ 			PCI bridges while in the EFI boot stub.
+@@ -1627,6 +1628,10 @@ Kernel parameters
+ 			novamap: do not call SetVirtualAddressMap().
+ 			no_disable_early_pci_dma: Leave the busmaster bit set
+ 			on all PCI bridges while in the EFI boot stub
++			x1e_highmem: [ARM64] keep using memory above 36 bits on
++			Snapdragon X Elite machines booted at EL1. By default it
++			is hidden, as the firmware of most of them resets the
++			machine on DMA to it.
+ 
+ 	efi_no_storage_paranoia [EFI,X86,EARLY]
+ 			The kernel reserves 5KB of EFI variable storage for
+diff --git a/arch/arm64/include/asm/efi.h b/arch/arm64/include/asm/efi.h
+index e8a9783..5491423 100644
+--- a/arch/arm64/include/asm/efi.h
++++ b/arch/arm64/include/asm/efi.h
+@@ -101,7 +101,9 @@ static inline unsigned long efi_get_kimg_min_align(void)
+ }
+ 
+ #define EFI_ALLOC_ALIGN		SZ_64K
+-#define EFI_ALLOC_LIMIT		((1UL << 48) - 1)
++/* The highest address the stub allocates, lowered on some X1E machines */
++extern unsigned long efi_alloc_limit;
++#define EFI_ALLOC_LIMIT		efi_alloc_limit
+ 
+ extern unsigned long primary_entry_offset(void);
+ 
+diff --git a/drivers/firmware/efi/libstub/arm64.c b/drivers/firmware/efi/libstub/arm64.c
+index e57cd3d..df7f992 100644
+--- a/drivers/firmware/efi/libstub/arm64.c
++++ b/drivers/firmware/efi/libstub/arm64.c
+@@ -8,6 +8,7 @@
+ 
+ 
+ #include <linux/efi.h>
++#include <linux/libfdt.h>
+ #include <asm/efi.h>
+ #include <asm/image.h>
+ #include <asm/memory.h>
+@@ -82,6 +83,114 @@ efi_status_t check_platform_features(void)
+ 	return EFI_SUCCESS;
+ }
+ 
++/*
++ * On most retail Snapdragon X Elite laptops the hypervisor in the firmware
++ * (Gunyah) lets devices reach only the first 36 bits of the physical address
++ * space. The models with 64 GB have half of their RAM above that, and DMA to
++ * it resets the machine.
++ *
++ * The hypervisor is gone when the kernel is started at EL2 (slbounce), and all
++ * of the RAM works. CurrentEL can't tell: the switch to EL2 is made in
++ * ExitBootServices(), after this runs. The device tree can. The PCIe SMMU
++ * belongs to the hypervisor, so it is "reserved" in the trees for EL1, and
++ * x1-el2.dtso enables it.
++ */
++#define X1E_DMA_LIMIT	BIT_ULL(36)
++
++unsigned long efi_alloc_limit = BIT(48) - 1;
++
++static bool x1e_dma_is_limited(void)
++{
++	unsigned long fdt_size;
++	const void *fdt = get_fdt(&fdt_size);
++	int node;
++
++	if (!fdt || fdt_node_check_compatible(fdt, 0, "qcom,x1e80100"))
++		return false;
++
++	for (node = fdt_node_offset_by_compatible(fdt, -1, "arm,smmu-v3"); node >= 0;
++	     node = fdt_node_offset_by_compatible(fdt, node, "arm,smmu-v3")) {
++		const char *status = fdt_getprop(fdt, node, "status", NULL);
++
++		if (status && !strcmp(status, "reserved"))
++			return true;
++	}
++	return false;
++}
++
++/* Turn the RAM above X1E_DMA_LIMIT into unusable memory, and return its size */
++static u64 x1e_hide_highmem(struct efi_boot_memmap *map)
++{
++	u64 hidden = 0;
++
++	for (unsigned long off = 0; off < map->map_size; off += map->desc_size) {
++		efi_memory_desc_t *md = (void *)map->map + off;
++		u64 end = md->phys_addr + md->num_pages * EFI_PAGE_SIZE;
++
++		if (end <= X1E_DMA_LIMIT)
++			continue;
++
++		switch (md->type) {
++		case EFI_LOADER_CODE:
++		case EFI_LOADER_DATA:
++		case EFI_BOOT_SERVICES_CODE:
++		case EFI_BOOT_SERVICES_DATA:
++		case EFI_CONVENTIONAL_MEMORY:
++			if (md->phys_addr < X1E_DMA_LIMIT) {
++				/* Leave the part above the limit out of the map */
++				md->num_pages = (X1E_DMA_LIMIT - md->phys_addr) / EFI_PAGE_SIZE;
++				hidden += end - X1E_DMA_LIMIT;
++			} else {
++				md->type = EFI_UNUSABLE_MEMORY;
++				/*
++				 * The kernel takes anything cacheable for memory
++				 * and would allocate a struct page for all of it
++				 */
++				md->attribute &= ~(EFI_MEMORY_WB | EFI_MEMORY_WT |
++						   EFI_MEMORY_WC);
++				hidden += end - md->phys_addr;
++			}
++			break;
++		}
++	}
++	return hidden;
++}
++
++/*
++ * Keep the kernel image, the initrd and the FDT out of the RAM that devices
++ * can't reach, as efi_x1e_hide_highmem() will take it away from the kernel.
++ */
++void efi_x1e_limit_memory(void)
++{
++	struct efi_boot_memmap *map __free(efi_pool) = NULL;
++	u64 hidden;
++
++	if (efi_x1e_highmem || !x1e_dma_is_limited())
++		return;
++
++	efi_alloc_limit = X1E_DMA_LIMIT - 1;
++
++	/* Only to report the size: this copy of the map is thrown away */
++	if (efi_get_memory_map(&map, false) != EFI_SUCCESS)
++		return;
++
++	hidden = x1e_hide_highmem(map);
++	if (hidden)
++		efi_info("Hiding %llu MiB of memory above 36 bits: firmware blocks DMA to it\n",
++			 hidden >> 20);
++}
++
++/*
++ * Hide the RAM in the final memory map, the one the kernel gets. Allocating it
++ * instead would miss what is in use. Boot loaders and firmware leave data
++ * there, 150 MiB and more with Limine, and the kernel would use it as RAM.
++ */
++void efi_x1e_hide_highmem(struct efi_boot_memmap *map)
++{
++	if (efi_alloc_limit < X1E_DMA_LIMIT)
++		x1e_hide_highmem(map);
++}
++
+ #ifdef CONFIG_ARM64_WORKAROUND_CLEAN_CACHE
+ #define DCTYPE	"civac"
+ #else
+diff --git a/drivers/firmware/efi/libstub/efi-stub-helper.c b/drivers/firmware/efi/libstub/efi-stub-helper.c
+index 48f93f7..2fbe911 100644
+--- a/drivers/firmware/efi/libstub/efi-stub-helper.c
++++ b/drivers/firmware/efi/libstub/efi-stub-helper.c
+@@ -20,6 +20,7 @@
+ bool efi_nochunk;
+ bool efi_nokaslr = !IS_ENABLED(CONFIG_RANDOMIZE_BASE);
+ bool efi_novamap;
++bool efi_x1e_highmem;
+ 
+ static bool efi_noinitrd;
+ static bool efi_nosoftreserve;
+@@ -92,6 +93,8 @@ efi_status_t efi_parse_options(char const *cmdline)
+ 		} else if (!strcmp(param, "efi") && val) {
+ 			efi_nochunk = parse_option_str(val, "nochunk");
+ 			efi_novamap |= parse_option_str(val, "novamap");
++			if (IS_ENABLED(CONFIG_ARM64))
++				efi_x1e_highmem |= parse_option_str(val, "x1e_highmem");
+ 
+ 			efi_nosoftreserve = IS_ENABLED(CONFIG_EFI_SOFT_RESERVE) &&
+ 					    parse_option_str(val, "nosoftreserve");
+diff --git a/drivers/firmware/efi/libstub/efi-stub.c b/drivers/firmware/efi/libstub/efi-stub.c
+index f3f6f37..bdf8bb6 100644
+--- a/drivers/firmware/efi/libstub/efi-stub.c
++++ b/drivers/firmware/efi/libstub/efi-stub.c
+@@ -154,6 +154,10 @@ efi_status_t efi_handle_cmdline(efi_loaded_image_t *image, char **cmdline_ptr)
+ 		}
+ 	}
+ 
++	/* Before the kernel image, the initrd or the FDT are allocated */
++	if (IS_ENABLED(CONFIG_ARM64))
++		efi_x1e_limit_memory();
++
+ 	*cmdline_ptr = no_free_ptr(cmdline);
+ 	return EFI_SUCCESS;
+ }
+diff --git a/drivers/firmware/efi/libstub/efistub.h b/drivers/firmware/efi/libstub/efistub.h
+index 049263a..adca74a 100644
+--- a/drivers/firmware/efi/libstub/efistub.h
++++ b/drivers/firmware/efi/libstub/efistub.h
+@@ -44,6 +44,7 @@ extern bool efi_nokaslr;
+ extern int efi_loglevel;
+ extern int efi_mem_encrypt;
+ extern bool efi_novamap;
++extern bool efi_x1e_highmem;
+ extern const efi_system_table_t *efi_system_table;
+ 
+ typedef union efi_dxe_services_table efi_dxe_services_table_t;
+@@ -1076,6 +1077,9 @@ efi_status_t efi_random_get_seed(void);
+ 
+ efi_status_t check_platform_features(void);
+ 
++void efi_x1e_limit_memory(void);
++void efi_x1e_hide_highmem(struct efi_boot_memmap *map);
++
+ void *get_efi_config_table(efi_guid_t guid);
+ 
+ /* NOTE: These functions do not print a trailing newline after the string */
+diff --git a/drivers/firmware/efi/libstub/fdt.c b/drivers/firmware/efi/libstub/fdt.c
+index db12fcc..3f6394a 100644
+--- a/drivers/firmware/efi/libstub/fdt.c
++++ b/drivers/firmware/efi/libstub/fdt.c
+@@ -199,6 +199,9 @@ static efi_status_t exit_boot_func(struct efi_boot_memmap *map, void *priv)
+ 
+ 	p->boot_memmap = map;
+ 
++	if (IS_ENABLED(CONFIG_ARM64))
++		efi_x1e_hide_highmem(map);
++
+ 	/*
+ 	 * Update the memory map with virtual addresses. The function will also
+ 	 * populate @runtime_map with copies of just the EFI_MEMORY_RUNTIME
