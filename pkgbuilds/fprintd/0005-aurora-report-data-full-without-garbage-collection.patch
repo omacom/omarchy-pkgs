@@ -5,7 +5,9 @@ host database must not be assumed stale. Do not list, delete or retry on
 DATA_FULL from apple-sep, even though the driver supports storage listing
 and deletion. Leave other drivers' garbage collection unchanged. If saving
 a freshly enrolled apple-sep print to host storage fails, roll back that
-newly created SEP identity instead of orphaning the slot.
+newly created SEP identity asynchronously via fp_device_delete_print() so
+the slot is not orphaned and client disconnect or Release() during rollback
+cannot deadlock waiting for stoppable_action_completed().
 
 Keep the standard enroll-data-full status for GNOME's translated no-space
 message, and give command-line users an explicit removal instruction.
@@ -13,7 +15,30 @@ message, and give command-line users an explicit removal instruction.
 diff --git a/src/device.c b/src/device.c
 --- a/src/device.c
 +++ b/src/device.c
-@@ -2069,7 +2069,11 @@
+@@ -2049,6 +2049,22 @@
+ }
+ 
+ static void
++enroll_rollback_delete_cb (FpDevice     *dev,
++                           GAsyncResult *res,
++                           void         *user_data)
++{
++  g_autoptr(GError) rollback_err = NULL;
++  g_autoptr(FprintDevice) rdev = user_data;
++
++  if (!fp_device_delete_print_finish (dev, res, &rollback_err))
++    g_warning ("Failed to roll back unsaved SEP print: %s",
++               rollback_err ? rollback_err->message : "unknown error");
++
++  g_signal_emit (rdev, signals[SIGNAL_ENROLL_STATUS], 0, "enroll-failed", TRUE);
++  stoppable_action_completed (rdev);
++}
++
++static void
+ enroll_cb (FpDevice *dev, GAsyncResult *res, void *user_data)
+ {
+   g_autoptr(GError) error = NULL;
+@@ -2069,7 +2085,11 @@
    if (g_error_matches (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_DATA_FULL))
      {
        g_debug ("Device storage is full");
@@ -26,23 +51,26 @@ diff --git a/src/device.c b/src/device.c
            try_delete_print (rdev))
          {
            /* Success? Then restart the operation */
-@@ -2094,7 +2098,20 @@
+@@ -2094,7 +2114,23 @@
        int r;
        r = store.print_data_save (print);
        if (r != 0)
 -        name = "enroll-failed";
 +        {
 +          name = "enroll-failed";
-+          /* Do not orphan a freshly enrolled SEP slot when host storage fails. */
++          /* Do not orphan a freshly enrolled SEP slot when host storage fails.
++           * Run the rollback asynchronously so client disconnect or Release()
++           * cannot deadlock waiting for stoppable_action_completed(). */
 +          if (g_strcmp0 (fp_device_get_driver (priv->dev), "apple-sep") == 0 &&
 +              fp_device_has_feature (priv->dev, FP_DEVICE_FEATURE_STORAGE_DELETE) &&
 +              fp_print_get_device_stored (print))
 +            {
-+              g_autoptr(GError) rollback_err = NULL;
-+
-+              if (!fp_device_delete_print_sync (priv->dev, print, NULL, &rollback_err))
-+                g_warning ("Failed to roll back unsaved SEP print: %s",
-+                           rollback_err->message);
++              fp_device_delete_print (priv->dev,
++                                      print,
++                                      NULL,
++                                      (GAsyncReadyCallback) enroll_rollback_delete_cb,
++                                      g_object_ref (rdev));
++              return;
 +            }
 +        }
      }
