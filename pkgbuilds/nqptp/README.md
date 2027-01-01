@@ -13,7 +13,7 @@ Version `1.2.8` is intentionally held (`"sync": false`) because Arch Linux ARM's
 ## Non-Apple aarch64 impact
 
 - Reduces idle real-time timer wakeups from ~100/s to 0/s on every `aarch64` host running `nqptp` without changing PTP packet handling or `smi10` shared-memory compatibility.
-- Installed binary, `nqptp.service`, `sysusers.d/nqptp.conf`, and package metadata match Arch Linux ARM `extra/nqptp`.
+- Installed paths, `nqptp.service`, and `sysusers.d/nqptp.conf` match Arch Linux ARM `extra/nqptp`; the `/usr/bin/nqptp` binary carries the idle-wakeup patch, `pkgrel` is `1.1`, and `glibc` is declared explicitly in `depends`.
 
 ## Retirement
 

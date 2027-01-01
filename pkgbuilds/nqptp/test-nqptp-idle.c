@@ -1,7 +1,7 @@
 /* Behavioral regression test for nqptp 1.2.8 idle-wakeup patch.
  * Compiles against the real nqptp.c (with main renamed) and verifies
- * clock_awaiting_awakening() across idle, silent-clock, active-followup,
- * and parked-clock states.
+ * clock_awaiting_awakening() and compute_select_timeout() across idle,
+ * silent-clock, active-followup, parked-clock, and sub-microsecond wait cases.
  */
 #include <assert.h>
 #include <stdio.h>
@@ -41,17 +41,34 @@ int main(void) {
   clocks_private[MAX_CLOCKS - 1].follow_up_number = 0;
   assert(clock_awaiting_awakening() == 1);
 
-  /* 7. Sub-microsecond wait_ns rounding avoids a zero-timeout spin */
+  /* 7. Daemon timeout helper rounds sub-microsecond remainders up */
   {
-    uint64_t wait_ns = 500;
-    uint64_t wait_us = (wait_ns + 999) / 1000;
-    assert(wait_us == 1);
-    wait_ns = 0;
-    wait_us = (wait_ns + 999) / 1000;
-    assert(wait_us == 0);
-    wait_ns = 50000000ULL;
-    wait_us = (wait_ns + 999) / 1000;
-    assert(wait_us / 1000000 == 0 && wait_us % 1000000 == 50000);
+    struct timeval tv;
+    struct timeval *res;
+
+    res = compute_select_timeout(1000000ULL, 1000500ULL, &tv);
+    assert(res == &tv && tv.tv_sec == 0 && tv.tv_usec == 1);
+
+    res = compute_select_timeout(1000000ULL, 1000001ULL, &tv);
+    assert(res == &tv && tv.tv_sec == 0 && tv.tv_usec == 1);
+
+    res = compute_select_timeout(1000000ULL, 1001000ULL, &tv);
+    assert(res == &tv && tv.tv_sec == 0 && tv.tv_usec == 1);
+
+    res = compute_select_timeout(1000000ULL, 1001001ULL, &tv);
+    assert(res == &tv && tv.tv_sec == 0 && tv.tv_usec == 2);
+
+    res = compute_select_timeout(1000000ULL, 1000000ULL, &tv);
+    assert(res == &tv && tv.tv_sec == 0 && tv.tv_usec == 0);
+
+    res = compute_select_timeout(1000500ULL, 1000000ULL, &tv);
+    assert(res == &tv && tv.tv_sec == 0 && tv.tv_usec == 0);
+
+    res = compute_select_timeout(1000000ULL, 51000000ULL, &tv);
+    assert(res == &tv && tv.tv_sec == 0 && tv.tv_usec == 50000);
+
+    res = compute_select_timeout(1000000ULL, 1501000500ULL, &tv);
+    assert(res == &tv && tv.tv_sec == 1 && tv.tv_usec == 500001);
   }
 
   puts("ALL NQPTP IDLE WAKEUP REGRESSION TESTS PASSED");
