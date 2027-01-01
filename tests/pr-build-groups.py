@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tarfile
@@ -52,7 +53,7 @@ class PrBuildGroupsTests(unittest.TestCase):
 
             self.assertEqual(len(out["build_matrix"]["include"]), 1)
             grp = out["build_matrix"]["include"][0]
-            self.assertEqual(grp["packages"], "linux-omarchy-aarch64 linux-omarchy-dtbs linux-omarchy-efi-signed systemd-stub-omarchy")
+            self.assertEqual(grp["packages"], "linux-omarchy-aarch64 linux-omarchy-dtbs systemd-stub-omarchy linux-omarchy-efi-signed")
             self.assertEqual(grp["runner"], NS_RUNNER)
             self.assertEqual(out["reused"], ["unrelated:aarch64"])
             sim_by_pkg = {e["package"]: e for e in out["sim_matrix"]["include"]}
@@ -69,7 +70,45 @@ class PrBuildGroupsTests(unittest.TestCase):
             for e in out2["sim_matrix"]["include"]:
                 self.assertEqual(e.get("download_url"), f"https://example.invalid/{e['package']}.zip")
 
-    def test_plan_fails_on_mismatch_or_gt4(self) -> None:
+    def test_plan_groups_co_changed_rebuild_on_without_rebuild_in_pr(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="pr-groups-co-") as td:
+            repo = Path(td)
+            _write_pkg(repo, "glibc", {"source": "local"})
+            _write_pkg(repo, "cua-hyprland-plugin", {"source": "local", "rebuild_on": ["glibc"]})
+            _write_pkg(repo, "other", {"source": "local"})
+
+            # Both changed in the same PR: grouped together so consumer builds against PR trigger.
+            matrix = {"include": [_entry("glibc", UB_RUNNER), _entry("cua-hyprland-plugin", UB_RUNNER), _entry("other", UB_RUNNER)]}
+            proc = _run("plan", "--pkgbuilds", str(repo / "pkgbuilds"), "--matrix-json", json.dumps(matrix))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            out = json.loads(proc.stdout)
+            groups = sorted(e["packages"] for e in out["build_matrix"]["include"])
+            self.assertEqual(groups, ["glibc cua-hyprland-plugin", "other"])
+
+            # Only trigger changed: stays standalone (deferred to sync-rebuilds).
+            solo = _run("plan", "--pkgbuilds", str(repo / "pkgbuilds"), "--matrix-json", json.dumps({"include": [_entry("glibc", UB_RUNNER)]}))
+            self.assertEqual(solo.returncode, 0, solo.stderr)
+            self.assertEqual([e["packages"] for e in json.loads(solo.stdout)["build_matrix"]["include"]], ["glibc"])
+
+            # Out-of-tree module recipes listed in signing_targets.modules stay ungrouped
+            # so build-pr.yml can split them into the post-build build-modules job.
+            _write_pkg(repo, "linux-omarchy", {"source": "local"})
+            _write_pkg(repo, "linux-omarchy-modules", {"source": "local", "rebuild_on": ["linux-omarchy"]})
+            mod_matrix = {"include": [_entry("linux-omarchy", UB_RUNNER), _entry("linux-omarchy-modules", UB_RUNNER)]}
+            targets = {"modules": [{"package": "linux-omarchy-modules", "arch": "aarch64", "kernel_dir": "linux-omarchy"}]}
+            mod_proc = _run("plan", "--pkgbuilds", str(repo / "pkgbuilds"), "--matrix-json", json.dumps(mod_matrix), "--signing-targets-json", json.dumps(targets))
+            self.assertEqual(mod_proc.returncode, 0, mod_proc.stderr)
+            mod_groups = sorted(e["packages"] for e in json.loads(mod_proc.stdout)["build_matrix"]["include"])
+            self.assertEqual(mod_groups, ["linux-omarchy", "linux-omarchy-modules"])
+            mod_env = subprocess.run(
+                [sys.executable, str(HELPER), "plan", "--pkgbuilds", str(repo / "pkgbuilds"), "--matrix-json", json.dumps(mod_matrix)],
+                capture_output=True, text=True, check=False,
+                env={**os.environ, "OMARCHY_SIGNING_TARGETS_JSON": json.dumps(targets)},
+            )
+            self.assertEqual(mod_env.returncode, 0, mod_env.stderr)
+            self.assertEqual(sorted(e["packages"] for e in json.loads(mod_env.stdout)["build_matrix"]["include"]), ["linux-omarchy", "linux-omarchy-modules"])
+
+    def test_plan_fails_on_mismatch_or_gt8(self) -> None:
         with tempfile.TemporaryDirectory(prefix="pr-groups-err-") as td:
             repo = Path(td)
             _write_pkg(repo, "a", {"source": "local"})
@@ -80,11 +119,21 @@ class PrBuildGroupsTests(unittest.TestCase):
             r2 = _run("plan", "--pkgbuilds", str(repo / "pkgbuilds"), "--matrix-json", json.dumps({"include": [_entry("a"), _entry("b", channels="edge stable")]}))
             self.assertNotEqual(r2.returncode, 0)
             self.assertIn("channels", r2.stderr)
-            for name, prev in [("c", "b"), ("d", "c"), ("e", "d")]:
+            for name, prev in [("c", "b"), ("d", "c"), ("e", "d"), ("f", "e")]:
+                _write_pkg(repo, name, {"source": "local", "rebuild_on": [prev]})
+            r6 = _run("plan", "--pkgbuilds", str(repo / "pkgbuilds"), "--matrix-json", json.dumps({"include": [_entry(p) for p in "abcdef"]}))
+            self.assertEqual(r6.returncode, 0, r6.stderr)
+            self.assertEqual(json.loads(r6.stdout)["build_matrix"]["include"][0]["packages"], "a b c d e f")
+            for name, prev in [("g", "f"), ("h", "g"), ("i", "h")]:
                 _write_pkg(repo, name, {"source": "local", "rebuild_on": [prev], "rebuild_in_pr": True})
-            r3 = _run("plan", "--pkgbuilds", str(repo / "pkgbuilds"), "--matrix-json", json.dumps({"include": [_entry(p) for p in "abcde"]}))
-            self.assertNotEqual(r3.returncode, 0)
-            self.assertIn("max 4", r3.stderr)
+            r9 = _run("plan", "--pkgbuilds", str(repo / "pkgbuilds"), "--matrix-json", json.dumps({"include": [_entry(p) for p in "abcdefghi"]}))
+            self.assertNotEqual(r9.returncode, 0)
+            self.assertIn("max 8", r9.stderr)
+            _write_pkg(repo, "cyc1", {"source": "local", "rebuild_on": ["cyc2"]})
+            _write_pkg(repo, "cyc2", {"source": "local", "rebuild_on": ["cyc1"]})
+            rcyc = _run("plan", "--pkgbuilds", str(repo / "pkgbuilds"), "--matrix-json", json.dumps({"include": [_entry("cyc1"), _entry("cyc2")]}))
+            self.assertNotEqual(rcyc.returncode, 0)
+            self.assertIn("cycle", rcyc.stderr)
 
     def test_stage_reads_by_package_manifests_and_handles_partial_skip(self) -> None:
         with tempfile.TemporaryDirectory(prefix="pr-groups-stage-") as td:

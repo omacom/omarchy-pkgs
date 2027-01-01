@@ -18,7 +18,7 @@ BIN="$T/root/bin"
 mkdir -p "$BIN"
 cp -r "$ROOT/helpers" "$T/root/"
 cp -r "$ROOT/release" "$T/root/"
-cp "$ROOT/bin/promote-channel" "$ROOT/bin/publish-artifact" "$BIN/"
+cp "$ROOT/bin/promote-channel" "$ROOT/bin/publish-artifact" "$ROOT/bin/unpublish-plan" "$BIN/"
 PKGBUILDS_DIR="$T/root/pkgbuilds"
 recipe() { # recipe <dir> <metadata json> [pkgbase] [arch]
   mkdir -p "$PKGBUILDS_DIR/$1/.omarchy"
@@ -546,3 +546,187 @@ before_rc=$(entries rc)
   && grep -q 'Refusing promotion: world simulation failed' "$T/out" \
   && [[ "$(entries rc)" == "$before_rc" ]] \
   && pass "--simulate-world failure refuses dry-run and live promotion, probing source before dest" || fail "promote --simulate-world refusal"
+
+# Atomic --retire: remove a retired shadow (with split + debug outputs) and promote
+# a rebuilt consumer pinning a newer version in one atomic database write.
+recipe oldshadow '{"source": "local"}'
+recipe consumer '{"source": "local"}'
+d_sh="$T/src/oldshadow-1"; mkdir -p "$d_sh"
+cat > "$d_sh/PKGBUILD" <<'EOF'
+pkgbase=oldshadow
+pkgname=(oldshadow oldshadow-lib oldshadow-debug)
+pkgver=1.0
+pkgrel=1
+arch=(x86_64)
+package_oldshadow() { install -Dm644 /dev/null "$pkgdir/usr/share/oldshadow"; }
+package_oldshadow-lib() { install -Dm644 /dev/null "$pkgdir/usr/share/oldshadow-lib"; }
+package_oldshadow-debug() { install -Dm644 /dev/null "$pkgdir/usr/share/oldshadow-debug"; }
+EOF
+(
+  cd "$d_sh"
+  if (( EUID == 0 )); then
+    chown -R fixture "$d_sh"
+    runuser -u fixture -- env CARCH=x86_64 PKGEXT=.pkg.tar.zst makepkg -f --nodeps --ignorearch >/dev/null 2>&1
+  else
+    CARCH=x86_64 PKGEXT=.pkg.tar.zst makepkg -f --nodeps --ignorearch >/dev/null 2>&1
+  fi
+)
+pub edge "$d_sh"/*.pkg.tar.zst $(DEPENDS="'oldshadow=1.0-1'" mkpkg consumer 1)
+promote oldshadow consumer \
+  && [[ "$(entries rc)" == *"oldshadow-1.0-1 "* && "$(entries rc)" == *"oldshadow-lib-1.0-1 "* && "$(entries rc)" == *"oldshadow-debug-1.0-1 "* && "$(entries rc)" == *"consumer-1.0-1 "* ]] \
+  || fail "seed oldshadow + consumer in rc"
+
+# Now retire oldshadow's recipe, unpublish it from edge (Phase 1), and publish rebuilt consumer 1.0-2 pinning oldshadow>=2.0.
+rm -rf "$PKGBUILDS_DIR/oldshadow"
+python3 "$ROOT/helpers/splice-repo-db.py" \
+  --src-db "$REMOTE/edge/x86_64/omarchy.db.tar.zst" --src-files "$REMOTE/edge/x86_64/omarchy.files.tar.zst" \
+  --dst-db "$REMOTE/edge/x86_64/omarchy.db.tar.zst" --dst-files "$REMOTE/edge/x86_64/omarchy.files.tar.zst" \
+  --prune oldshadow --prune oldshadow-lib --prune oldshadow-debug \
+  --out-db "$REMOTE/edge/x86_64/omarchy.db.tar.zst" --out-files "$REMOTE/edge/x86_64/omarchy.files.tar.zst" \
+  --manifest "$T/unused.tsv" >/dev/null
+cp "$REMOTE/edge/x86_64/omarchy.db.tar.zst" "$REMOTE/edge/x86_64/omarchy.db"
+cp "$REMOTE/edge/x86_64/omarchy.files.tar.zst" "$REMOTE/edge/x86_64/omarchy.files"
+pub edge $(DEPENDS="'oldshadow>=2.0'" mkpkg consumer 2)
+
+# Without --retire, consumer 1.0-2 is held back because rc still serves oldshadow 1.0-1.
+: > "$T/record"
+promote --dry-run consumer \
+  && [[ $(plan_action consumer) == hold ]] \
+  || fail "consumer should be held without --retire: $(cat "$T/record")"
+
+# Refusing --retire on a live recipe (alpha) or with --fast-ring.
+! promote --retire alpha consumer && grep -q 'still publishes it there' "$T/out" \
+  && ! "$BIN/promote-channel" --remote "$REMOTE" --fast-ring --from edge --to rc --arch x86_64 --retire oldshadow >"$T/out" 2>&1 \
+  && grep -q -- '--retire cannot be used with --fast-ring' "$T/out" \
+  && pass "--retire refuses live recipes and --fast-ring" || fail "--retire guards"
+
+# --expect-retire mismatch refuses before publishing.
+printf 'oldshadow\n' > "$T/wrong-retire.list"
+before_rc=$(entries rc)
+! promote --retire oldshadow --expect-retire "$T/wrong-retire.list" consumer \
+  && grep -q 'This retire plan is not the one that was checked' "$T/out" \
+  && [[ "$(entries rc)" == "$before_rc" ]] \
+  && pass "--expect-retire mismatch refuses without publishing" || fail "--expect-retire mismatch"
+
+# Atomic promote + retire with matching --expect-retire removes all 3 entries from
+# both omarchy.db and omarchy.files while promoting consumer 1.0-2 in one slot.
+printf 'oldshadow\noldshadow-debug\noldshadow-lib\n' > "$T/right-retire.list"
+: > "$T/record"
+promote --retire oldshadow --expect-retire "$T/right-retire.list" consumer \
+  && [[ "$(entries rc)" == *"consumer-1.0-2 "* ]] \
+  && [[ "$(entries rc)" != *"oldshadow-"* ]] \
+  && [[ "$(tar -tf "$REMOTE/rc/x86_64/omarchy.files.tar.zst" | grep '/$' | tr -d / | sort | tr '\n' ' ')" != *"oldshadow-"* ]] \
+  && [[ -f "$REMOTE/rc/x86_64/oldshadow-1.0-1-x86_64.pkg.tar.zst" ]] \
+  && jq -e -s '[.[] | select(.type=="plan" and .action=="retire") | .name] | sort == ["oldshadow","oldshadow-debug","oldshadow-lib"]' "$T/record" >/dev/null \
+  && jq -e -s '[.[] | select(.type=="slot")] | length == 1 and .[0].status == "published" and (.[0].retired | sort == ["oldshadow","oldshadow-debug","oldshadow-lib"])' "$T/record" >/dev/null \
+  && pass "atomic --retire removes all split/debug entries while promoting rebuilt consumer in one slot" || fail "atomic --retire: $(cat "$T/out" "$T/record")"
+
+# Repeating --retire after oldshadow is gone is an idempotent no-op.
+: > "$T/record"
+promote --retire oldshadow consumer \
+  && grep -q 'already absent from rc/x86_64' "$T/out" \
+  && grep -q 'already up to date' "$T/out" \
+  && pass "repeating --retire when already absent is idempotent" || fail "idempotent --retire"
+
+# Pure retire (0 promoted packages) works in both --dry-run --simulate-world and live publish.
+recipe pureret '{"source": "local"}'
+pub edge $(mkpkg pureret 1)
+promote pureret && [[ "$(entries rc)" == *"pureret-1.0-1 "* ]] || fail "seed pureret"
+rm -rf "$PKGBUILDS_DIR/pureret"
+SIMRET="$T/sim-ret-root"; cp -r "$T/root" "$SIMRET"
+cat > "$SIMRET/bin/simulate-world" <<EOF
+#!/bin/bash
+before="" after=""
+while [[ \$# -gt 0 ]]; do
+  case \$1 in
+    --before-omarchy) before=\$2; shift 2 ;;
+    --after-omarchy) after=\$2; shift 2 ;;
+    *) shift ;;
+  esac
+done
+tar -tf "\$before/omarchy.db.tar.zst" | grep -q '^pureret-1.0-1/' || exit 1
+! tar -tf "\$after/omarchy.db.tar.zst" | grep -q '^pureret-1.0-1/' || exit 1
+echo "sim-ok" > "$T/sim-ret-ran"
+EOF
+chmod +x "$SIMRET/bin/simulate-world"
+rm -f "$T/sim-ret-ran"
+"$SIMRET/bin/promote-channel" --remote "$REMOTE" --from edge --to rc --arch x86_64 --dry-run --simulate-world --retire pureret consumer >"$T/out" 2>&1 \
+  && [[ -f "$T/sim-ret-ran" && "$(entries rc)" == *"pureret-1.0-1 "* ]] \
+  && "$SIMRET/bin/promote-channel" --remote "$REMOTE" --from edge --to rc --arch x86_64 --simulate-world --retire pureret --record "$T/record" consumer >"$T/out" 2>&1 \
+  && [[ "$(entries rc)" != *"pureret-"* ]] \
+  && pass "pure --retire (0 promoted) runs world-sim in dry-run and publishes cleanly" || fail "pure --retire: $(cat "$T/out")"
+
+# Promote + retire collision on a retired split pkgname whose live base has not been rebuilt yet.
+recipe splitlive '{"source": "local"}'
+d_sl="$T/src/splitlive-1"; mkdir -p "$d_sl"
+cat > "$d_sl/PKGBUILD" <<'EOF'
+pkgbase=splitlive
+pkgname=(splitlive splitlive-drop)
+pkgver=1.0
+pkgrel=1
+arch=(x86_64)
+package_splitlive() { install -Dm644 /dev/null "$pkgdir/usr/share/splitlive"; }
+package_splitlive-drop() { install -Dm644 /dev/null "$pkgdir/usr/share/splitlive-drop"; }
+EOF
+(
+  cd "$d_sl"
+  if (( EUID == 0 )); then
+    chown -R fixture "$d_sl"
+    runuser -u fixture -- env CARCH=x86_64 PKGEXT=.pkg.tar.zst makepkg -f --nodeps --ignorearch >/dev/null 2>&1
+  else
+    CARCH=x86_64 PKGEXT=.pkg.tar.zst makepkg -f --nodeps --ignorearch >/dev/null 2>&1
+  fi
+)
+pub edge "$d_sl"/*.pkg.tar.zst
+promote splitlive && [[ "$(entries rc)" == *"splitlive-drop-1.0-1 "* ]] || fail "seed splitlive"
+sed -i 's/pkgname=splitlive/pkgname=(splitlive)/' "$PKGBUILDS_DIR/splitlive/PKGBUILD"
+d_sl2="$T/src/splitlive-2"; mkdir -p "$d_sl2"
+sed 's/pkgrel=1/pkgrel=2/' "$d_sl/PKGBUILD" > "$d_sl2/PKGBUILD"
+(
+  cd "$d_sl2"
+  if (( EUID == 0 )); then
+    chown -R fixture "$d_sl2"
+    runuser -u fixture -- env CARCH=x86_64 PKGEXT=.pkg.tar.zst makepkg -f --nodeps --ignorearch >/dev/null 2>&1
+  else
+    CARCH=x86_64 PKGEXT=.pkg.tar.zst makepkg -f --nodeps --ignorearch >/dev/null 2>&1
+  fi
+)
+pub edge "$d_sl2"/*.pkg.tar.zst
+# Refuses retiring splitlive-drop while edge still serves it under active base splitlive,
+# both when splitlive is promoted and when splitlive is excluded by packages filter.
+! promote --retire splitlive-drop splitlive \
+  && grep -q 'Refusing to retire splitlive-drop in rc/x86_64 while edge/x86_64 still serves it under active base splitlive' "$T/out" \
+  && ! promote --retire splitlive-drop consumer \
+  && grep -q 'Refusing to retire splitlive-drop in rc/x86_64 while edge/x86_64 still serves it under active base splitlive' "$T/out" \
+  && pass "refuses retiring a split output while source still serves it under an active base" || fail "promote+retire split collision"
+
+# Post-expansion eligibility: retiring oldbase is refused if another live recipe took over one of its destination split outputs.
+recipe handover '{"source": "local"}'
+d_ho="$T/src/handover-1"; mkdir -p "$d_ho"
+cat > "$d_ho/PKGBUILD" <<'EOF'
+pkgbase=handover
+pkgname=(handover handover-taken)
+pkgver=1.0
+pkgrel=1
+arch=(x86_64)
+package_handover() { install -Dm644 /dev/null "$pkgdir/usr/share/handover"; }
+package_handover-taken() { install -Dm644 /dev/null "$pkgdir/usr/share/handover-taken"; }
+EOF
+(
+  cd "$d_ho"
+  if (( EUID == 0 )); then
+    chown -R fixture "$d_ho"
+    runuser -u fixture -- env CARCH=x86_64 PKGEXT=.pkg.tar.zst makepkg -f --nodeps --ignorearch >/dev/null 2>&1
+  else
+    CARCH=x86_64 PKGEXT=.pkg.tar.zst makepkg -f --nodeps --ignorearch >/dev/null 2>&1
+  fi
+)
+pub edge "$d_ho"/*.pkg.tar.zst
+promote handover && [[ "$(entries rc)" == *"handover-taken-1.0-1 "* ]] || fail "seed handover"
+rm -rf "$PKGBUILDS_DIR/handover"
+recipe newowner '{"source": "local"}' newowner x86_64
+printf 'pkgbase=newowner\npkgname=(newowner handover-taken)\narch=(x86_64)\n' > "$PKGBUILDS_DIR/newowner/PKGBUILD"
+! promote --retire handover consumer \
+  && grep -q 'Refusing to retire handover-taken from rc/x86_64: a recipe on this checkout still publishes it there' "$T/out" \
+  && [[ "$(entries rc)" == *"handover-taken-1.0-1 "* ]] \
+  && pass "post-expansion eligibility refuses retiring a split output taken over by a live recipe" || fail "handover eligibility: $(cat "$T/out")"

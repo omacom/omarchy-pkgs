@@ -76,8 +76,7 @@ class SyncRebuildsTest(unittest.TestCase):
         self, root: Path, *, published: dict[str, str] | None = None,
         channels: dict[tuple[str, str], dict[str, str]] | None = None, alarm: dict[str, str] | None = None,
     ) -> None:
-        if published is not None:
-            self._build_db(root / "stub" / "omarchy.db.tar.zst", published, zstd=True)
+        self._build_db(root / "stub" / "omarchy.db.tar.zst", published or {}, zstd=True)
         for (chan, arch), entries in (channels or {}).items():
             self._build_db(root / "stub" / f"omarchy-{chan}-{arch}.db.tar.zst", entries, zstd=True)
         if alarm is not None:
@@ -465,6 +464,165 @@ class SyncRebuildsTest(unittest.TestCase):
         self.assertEqual(self.pkgrel_of(p_aur_lift), "4.1")
         self.assertEqual(self.meta_of(p_aur_lift)["pkgrel"], {"suffix": 1, "offset": 3})
 
+    def test_split_depends_clear_still_bumps_and_rewrites_pins(self) -> None:
+        root = self.make_root("split-clear")
+        pinned = self.add_pkg(
+            root, "t-split", "1",
+            {"source": "local", "rebuild_on": ["libtsm"], "rebuilt_against": {"x86_64": {"libtsm": "4.8.0-1"}}},
+        )
+        (pinned / "PKGBUILD").write_text(
+            "pkgbase=t-split\n"
+            "pkgname=(t-split t-split-data)\n"
+            "pkgver=1.0\n"
+            "pkgrel=1\n"
+            "arch=(x86_64)\n"
+            "depends=('libtsm=4.8.0-1')\n"
+            "package_t-split() {\n"
+            "  depends+=(t-split-data)\n"
+            "}\n"
+            "package_t-split-data() {\n"
+            "  depends=()\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        arch_clear = self.add_pkg(
+            root, "t-arch", "1",
+            {"source": "local", "rebuild_on": ["libtsm"], "rebuilt_against": {"x86_64": {"libtsm": "4.8.0-1"}}},
+        )
+        (arch_clear / "PKGBUILD").write_text(
+            "pkgbase=t-arch\n"
+            "pkgname=(t-arch t-arch-data)\n"
+            "pkgver=1.0\n"
+            "pkgrel=1\n"
+            "arch=(x86_64)\n"
+            "depends=(libtsm)\n"
+            "package_t-arch() {\n"
+            "  depends_x86_64=('libtsm=4.8.0-1')\n"
+            "}\n"
+            "package_t-arch-data() {\n"
+            "  depends_x86_64=()\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        self.stub_pacman(root, {"libtsm": "4.8.1-1"})
+        self.stub_curl(root)
+        res = self.run_sync(root)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        pinned_text = (pinned / "PKGBUILD").read_text(encoding="utf-8")
+        self.assertEqual(self.pkgrel_of(pinned), "2")
+        self.assertIn("depends=('libtsm=4.8.1-1')", pinned_text)
+        self.assertIn("depends=()", pinned_text)
+        self.assertEqual(self.meta_of(pinned)["rebuilt_against"]["x86_64"]["libtsm"], "4.8.1-1")
+        arch_text = (arch_clear / "PKGBUILD").read_text(encoding="utf-8")
+        self.assertEqual(self.pkgrel_of(arch_clear), "2")
+        self.assertIn("depends_x86_64=('libtsm=4.8.1-1')", arch_text)
+        self.assertIn("depends_x86_64=()", arch_text)
+        self.assertEqual(self.meta_of(arch_clear)["rebuilt_against"]["x86_64"]["libtsm"], "4.8.1-1")
+
+    def test_blank_depends_beside_a_real_entry_still_fails(self) -> None:
+        root = self.make_root("empty-dep")
+        pkgbase_blank = self.add_pkg(root, "t-base-blank", "1", {"source": "local", "rebuild_on": ["libtsm"]})
+        (pkgbase_blank / "PKGBUILD").write_text(
+            "pkgname=t-base-blank\npkgver=1.0\npkgrel=1\narch=(x86_64)\ndepends=('libtsm' '')\n",
+            encoding="utf-8",
+        )
+        split_blank = self.add_pkg(root, "t-split-blank", "1", {"source": "local", "rebuild_on": ["libtsm"]})
+        (split_blank / "PKGBUILD").write_text(
+            "pkgbase=t-split-blank\n"
+            "pkgname=(t-split-blank t-split-blank-data)\n"
+            "pkgver=1.0\n"
+            "pkgrel=1\n"
+            "arch=(x86_64)\n"
+            "depends=(libtsm)\n"
+            "package_t-split-blank-data() {\n"
+            "  depends=('foo' '')\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        self.stub_pacman(root, {"libtsm": "4.8.1-1"})
+        self.stub_curl(root)
+        res = self.run_sync(root)
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn("Empty dependency entry in depends", res.stdout + res.stderr)
+        for pkg in (pkgbase_blank, split_blank):
+            self.assertEqual(self.pkgrel_of(pkg), "1")
+            self.assertNotIn("rebuilt_against", self.meta_of(pkg))
+
+    def test_split_lone_empty_depends_string_fails(self) -> None:
+        root = self.make_root("split-empty-str")
+        split_empty = self.add_pkg(root, "t-split-empty", "1", {"source": "local", "rebuild_on": ["libtsm"]})
+        (split_empty / "PKGBUILD").write_text(
+            "pkgbase=t-split-empty\n"
+            "pkgname=(t-split-empty t-split-empty-data)\n"
+            "pkgver=1.0\n"
+            "pkgrel=1\n"
+            "arch=(x86_64)\n"
+            "depends=(libtsm)\n"
+            "package_t-split-empty-data() {\n"
+            "  depends=('')\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        arch_empty = self.add_pkg(root, "t-arch-empty", "1", {"source": "local", "rebuild_on": ["libtsm"]})
+        (arch_empty / "PKGBUILD").write_text(
+            "pkgbase=t-arch-empty\n"
+            "pkgname=(t-arch-empty t-arch-empty-data)\n"
+            "pkgver=1.0\n"
+            "pkgrel=1\n"
+            "arch=(x86_64)\n"
+            "depends=(libtsm)\n"
+            "package_t-arch-empty-data() {\n"
+            "  depends_x86_64=('')\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        self.stub_pacman(root, {"libtsm": "4.8.1-1"})
+        self.stub_curl(root)
+        res = self.run_sync(root)
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn("Empty dependency entry in depends", res.stdout + res.stderr)
+        self.assertIn("Empty dependency entry in depends_x86_64", res.stdout + res.stderr)
+        for pkg in (split_empty, arch_empty):
+            self.assertEqual(self.pkgrel_of(pkg), "1")
+            self.assertNotIn("rebuilt_against", self.meta_of(pkg))
+
+
+    def test_retired_shadow_still_on_edge_waits_for_unpublish(self) -> None:
+        root = self.make_root("retired-shadow-edge")
+        cua = self.add_pkg(
+            root,
+            "t-cua",
+            "48",
+            {
+                "source": "local",
+                "rebuild_on": ["glibc"],
+                "rebuilt_against": {"x86_64": {"glibc": "2.44+r95-1.1"}},
+            },
+        )
+        # glibc recipe was removed from pkgbuilds/, official repo already moved to r118,
+        # but edge/x86_64 omarchy.db still carries the retired shadow 2.44+r95-1.1.
+        self.stub_pacman(root, {"glibc": "2.44+r118-1"})
+        self.stub_curl(root, channels={("edge", "x86_64"): {"glibc": "2.44+r95-1.1"}})
+        res = self.run_sync(root)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("still published on edge/x86_64", res.stdout + res.stderr)
+        self.assertEqual(self.pkgrel_of(cua), "48")
+        self.assertEqual(self.meta_of(cua)["rebuilt_against"]["x86_64"]["glibc"], "2.44+r95-1.1")
+
+        # Unreadable edge DB fails closed instead of falling through to official repos.
+        (root / "stub" / "omarchy-edge-x86_64.db.tar.zst").write_text("corrupt\n", encoding="utf-8")
+        res_corrupt = self.run_sync(root)
+        self.assertEqual(res_corrupt.returncode, 1, res_corrupt.stdout + res_corrupt.stderr)
+        self.assertIn("Could not read the published edge/x86_64 database", res_corrupt.stdout + res_corrupt.stderr)
+        self.assertEqual(self.pkgrel_of(cua), "48")
+
+        # Once unpublish removes glibc from edge/x86_64, the rebuild proceeds against r118
+        # even while stable/x86_64 still keeps the retired shadow.
+        self.stub_curl(root, channels={("edge", "x86_64"): {}, ("stable", "x86_64"): {"glibc": "2.44+r95-1.1"}})
+        res2 = self.run_sync(root)
+        self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
+        self.assertEqual(self.pkgrel_of(cua), "49")
+        self.assertEqual(self.meta_of(cua)["rebuilt_against"]["x86_64"]["glibc"], "2.44+r118-1")
 
 if __name__ == "__main__":
     unittest.main()

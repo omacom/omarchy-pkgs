@@ -10,8 +10,12 @@
 # board.bin under /usr/lib/firmware/updates. It removes that copy again once linux-firmware
 # lists the card or a package installs its own board.bin for the chip.
 #
+# The firmware-fixes file lists firmware a linux-firmware release broke. While the installed
+# linux-firmware has the broken version, a machine with the chip gets the last working one, which
+# this package ships, in the same place.
+#
 # Usage: ath12k-board-fallback [--check | --remove]
-#   (none)    install or remove the copy for each Wi-Fi chip in this machine
+#   (none)    install or remove the copies for each Wi-Fi chip in this machine
 #   --check   say what it would do and change nothing
 #   --remove  remove every copy this tool installed
 
@@ -27,6 +31,7 @@ import tempfile
 SYSFS = os.environ.get("ATH12K_BOARD_SYSFS", "/sys/bus/pci/devices")
 FIRMWARE = os.environ.get("ATH12K_BOARD_FIRMWARE", "/usr/lib/firmware")
 CARDS = os.environ.get("ATH12K_BOARD_CARDS", "/usr/share/ath12k-board-fallback/cards")
+FIXES = os.environ.get("ATH12K_BOARD_FIXES", "/usr/share/ath12k-board-fallback/firmware-fixes")
 STATE = os.environ.get("ATH12K_BOARD_STATE", "/var/lib/ath12k-board-fallback/installed")
 
 # The firmware folder the driver loads each chip's board data from. ath11k's WCN6855 has two
@@ -65,6 +70,21 @@ def read_cards(path):
     return records, cards
 
 
+def read_fixes(path):
+    """{(chip, file): {sha256 of a broken version: the replacement}}, files relative to FIRMWARE."""
+    fixes = {}
+    with open(path) as f:
+        for n, line in enumerate(f, 1):
+            words = line.split("#", 1)[0].split()
+            if not words:
+                continue
+            if words[0] != "fix" or len(words) != 5 or words[1] not in CHIPS or not re.fullmatch(r"[0-9a-f]{64}", words[3]):
+                sys.exit(f"ath12k-board-fallback: {path}:{n}: cannot read {line.strip()!r}")
+            _, chip, rel, broken, replacement = words
+            fixes.setdefault((chip, rel), {})[broken] = os.path.join(FIRMWARE, replacement)
+    return fixes
+
+
 def machine_cards():
     """(chip, subsystem) for each Qualcomm Wi-Fi card on the PCI bus."""
     found = []
@@ -86,24 +106,36 @@ def machine_cards():
     return found
 
 
-def read_firmware(rel):
+def read_unpacked(path):
+    """A firmware file's contents, decompressed by its suffix. ValueError when it is damaged."""
+    with open(path, "rb") as f:
+        raw = f.read()
+    if path.endswith(".xz"):
+        try:
+            return lzma.decompress(raw)
+        except lzma.LZMAError as e:
+            raise ValueError(f"cannot decompress {path}: {e}")
+    if path.endswith(".zst"):
+        result = subprocess.run(["zstd", "-dcq"], input=raw, capture_output=True)
+        if result.returncode:
+            raise ValueError(f"cannot decompress {path}")
+        return result.stdout
+    return raw
+
+
+def find_firmware(rel, folders=("updates", ""), skip=None):
     """The file the kernel would load for rel: plain before compressed, updates first."""
     for suffix in ("", ".zst", ".xz"):
-        for base in (os.path.join(FIRMWARE, "updates"), FIRMWARE):
-            path = os.path.join(base, rel + suffix)
-            if not os.path.isfile(path):
-                continue
-            raw = open(path, "rb").read()
-            if suffix == ".xz":
-                return lzma.decompress(raw)
-            if suffix == ".zst":
-                try:
-                    from compression import zstd
-                    return zstd.decompress(raw)
-                except ImportError:
-                    return subprocess.run(["zstd", "-dcq"], input=raw, capture_output=True, check=True).stdout
-            return raw
+        for folder in folders:
+            path = os.path.join(FIRMWARE, folder, rel + suffix)
+            if path != skip and os.path.isfile(path):
+                return path
     return None
+
+
+def read_firmware(rel, folders=("updates", "")):
+    path = find_firmware(rel, folders)
+    return read_unpacked(path) if path else None
 
 
 def board_records(container, driver):
@@ -190,9 +222,11 @@ def remove_copy(rel, state, check, why):
         except OSError:
             pass
     del state[rel]
+    write_state(state, check)
 
 
 def install_copy(rel, data, state, check, why):
+    """Returns whether it installed the copy, or would with --check."""
     path = os.path.join(FIRMWARE, "updates", rel)
     digest = sha256(data)
     if os.path.isfile(path):
@@ -202,9 +236,9 @@ def install_copy(rel, data, state, check, why):
             state.pop(rel, None)
             if current != digest:
                 log(f"leaving {path} in place: this tool did not install it")
-            return
+            return False
         if current == digest:
-            return
+            return False
     log(f"installing {path}: {why}")
     if not check:
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -213,6 +247,45 @@ def install_copy(rel, data, state, check, why):
         os.chmod(f.name, 0o644)
         os.replace(f.name, path)
     state[rel] = digest
+    # Now, not at the end: a copy that is not recorded counts as put there by hand and stays.
+    write_state(state, check)
+    return True
+
+
+def fix_firmware(fixes, here, state, check):
+    """Stand in for the firmware files the installed linux-firmware has a broken version of."""
+    chips = {chip for chip, _ in here}
+    installed = False
+    for (chip, rel), replacements in sorted(fixes.items()):
+        if chip not in chips:
+            remove_copy(rel, state, check, "no card with this chip is in this machine")
+            continue
+        try:
+            packaged = read_firmware(rel, folders=("",))
+        except ValueError as e:
+            log(f"leaving {rel} as it is: {e}")
+            continue
+        source = replacements.get(sha256(packaged)) if packaged is not None else None
+        if source is not None:
+            # Uncompressed, as the kernel tries every folder for that before a compressed file.
+            installed |= install_copy(rel, read_unpacked(source), state, check,
+                                      f"the version in the installed linux-firmware fails to start on {chip} cards")
+            continue
+        ours = os.path.join(FIRMWARE, "updates", rel) if rel in state else None
+        remove_copy(rel, state, check, "linux-firmware no longer has the broken version")
+        # The same file put there by hand, compressed or not, would hold back every later version.
+        used = find_firmware(rel, skip=ours)
+        if packaged is None or used == find_firmware(rel, folders=("",)):
+            continue
+        try:
+            current = sha256(read_unpacked(used))
+        except ValueError as e:
+            log(e)
+            continue
+        if any(current == sha256(read_unpacked(source)) for source in replacements.values()):
+            log(f"{used} was put there by hand and is no longer needed: delete it to use linux-firmware's version")
+    if installed and not check:
+        log("if Wi-Fi does not work, shut this machine down and start it again: a restart may not be enough")
 
 
 def main():
@@ -230,6 +303,11 @@ def main():
 
     families, card_family = read_cards(CARDS)
     here = machine_cards()
+    fixes = read_fixes(FIXES)
+    known = {rel for _, rel in fixes} | {f"{folder}/board.bin" for folder in CHIPS.values()}
+    for rel in sorted(set(state) - known):
+        remove_copy(rel, state, check, "this package no longer covers it")
+    fix_firmware(fixes, here, state, check)
     for chip, folder in sorted(CHIPS.items()):
         rel = f"{folder}/board.bin"
         cards = [card for c, card in here if c == chip]
@@ -239,8 +317,8 @@ def main():
         if any(os.path.isfile(os.path.join(FIRMWARE, rel + s)) for s in ("", ".zst", ".xz")):
             remove_copy(rel, state, check, "a package installs board.bin for this chip")
             continue
-        container = read_firmware(f"{folder}/board-2.bin")
         try:
+            container = read_firmware(f"{folder}/board-2.bin")
             records = board_records(container, folder.split("/")[0]) if container else {}
         except ValueError as e:
             log(f"cannot read {folder}/board-2.bin: {e}")
