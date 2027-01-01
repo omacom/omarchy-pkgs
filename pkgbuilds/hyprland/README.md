@@ -12,7 +12,7 @@ Automatic upstream version bumps are held (`sync: false`) because `omarchy-hyprl
 
 ## Mirrored displays
 
-`mirror-release-every-display.patch` releases every display that mirrors the one that goes off or away. Without it, Hyprland skips every second one, because each display takes itself off the list that is being walked through. With a laptop mirrored to two displays, closing the lid then leaves the second one with a frozen picture. When the mirrored display is unplugged, the second one has no workspace, and Hyprland crashes once something focuses it. This is not upstream yet.
+`mirror-release-every-display.patch` releases every display that mirrors the one that goes off or away. Without it, Hyprland skips every second one, because each display takes itself off the list that is being walked through. With a laptop mirrored to two displays, closing the lid then leaves the second one with a frozen picture. When the mirrored display is unplugged, the second one has no workspace, and Hyprland crashes once something focuses it. This is not upstream yet. `mirror-skip-dead-refs.patch` skips a display that is gone when the mirrored one draws a frame. Without it, unplugging a display whose rule both mirrors it and turns it off crashes Hyprland (upstream in hyprwm/Hyprland#17205, after 0.57.2).
 
 ## Pointer focus through a press
 
