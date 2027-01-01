@@ -1,0 +1,69 @@
+From: David Heinemeier Hansson <david@hey.com>
+Subject: [PATCH] misc: fastrpc: set DMA mask before of_reserved_mem_device_init
+
+fastrpc_rpmsg_probe() calls of_reserved_mem_device_init_by_idx() before
+setting rdev->dma_mask and calling dma_set_mask_and_coherent(rdev,
+DMA_BIT_MASK(32)). Because an rpmsg device has coherent_dma_mask == 0 and
+bus_dma_limit == 0 at probe entry, rmem_dma_device_init() compares the
+reserved memory end address against min_not_zero(0, 0) == 0 and warns on
+every boot even when the region sits inside the 32-bit DMA range (such as
+adsp-rpc-remote-heap in [0x80000000, 0xffffffff] on Qualcomm Glymur):
+
+  qcom,fastrpc 6800000.remoteproc:glink-edge.fastrpcglink-apps-dsp.-1.-1: reserved memory is beyond device's set DMA address range
+
+In addition, calling of_reserved_mem_device_init_by_idx() before the
+qcom_scm_is_available() -EPROBE_DEFER check and kzalloc_obj() leaves
+rdev->dma_mem assigned if probe defers or fails early.
+
+Initialize rdev->dma_mask and the 32-bit coherent DMA mask immediately
+after allocating data, then call of_reserved_mem_device_init_by_idx().
+Release the reserved memory assignment and clear rdev->dma_mask on the
+err_free_data error path (before any misc device is registered).
+
+Signed-off-by: David Heinemeier Hansson <david@hey.com>
+---
+diff --git i/drivers/misc/fastrpc.c w/drivers/misc/fastrpc.c
+index 3802b13..b99389f 100644
+--- i/drivers/misc/fastrpc.c
++++ w/drivers/misc/fastrpc.c
+@@ -2713,9 +2713,6 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
+ 		return -EINVAL;
+ 	}
+ 
+-	if (of_reserved_mem_device_init_by_idx(rdev, rdev->of_node, 0))
+-		dev_info(rdev, "no reserved DMA memory for FASTRPC\n");
+-
+ 	vmcount = of_property_read_variable_u32_array(rdev->of_node,
+ 				"qcom,vmids", &vmids[0], 0, FASTRPC_MAX_VMIDS);
+ 	if (vmcount < 0)
+@@ -2727,6 +2724,12 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
+ 	if (!data)
+ 		return -ENOMEM;
+ 
++	rdev->dma_mask = &data->dma_mask;
++	dma_set_mask_and_coherent(rdev, DMA_BIT_MASK(32));
++
++	if (of_reserved_mem_device_init_by_idx(rdev, rdev->of_node, 0))
++		dev_info(rdev, "no reserved DMA memory for FASTRPC\n");
++
+ 	if (vmcount) {
+ 		data->vmcount = vmcount;
+ 		for (i = 0; i < data->vmcount; i++) {
+@@ -2748,8 +2751,6 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
+ 	kref_init(&data->refcount);
+ 	atomic_set(&data->ctx_seq, 0);
+ 
+-	rdev->dma_mask = &data->dma_mask;
+-	dma_set_mask_and_coherent(rdev, DMA_BIT_MASK(32));
+ 	INIT_LIST_HEAD(&data->users);
+ 	spin_lock_init(&data->lock);
+ 	idr_init(&data->ctx_idr);
+@@ -2813,6 +2814,8 @@ err_depopulate:
+ 	return err;
+ 
+ err_free_data:
++	of_reserved_mem_device_release(rdev);
++	rdev->dma_mask = NULL;
+ 	kfree(data);
+ 	return err;
+ }

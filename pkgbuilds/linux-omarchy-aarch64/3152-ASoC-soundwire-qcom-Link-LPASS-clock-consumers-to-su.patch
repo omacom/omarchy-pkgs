@@ -1,0 +1,166 @@
+From: Ben Dataforxyz <dataforxyz@users.noreply.github.com>
+Subject: [PATCH] ASoC/soundwire: qcom: Link LPASS clock consumers to suppliers
+
+The LPASS macros and SoundWire controllers now suspend and resume with
+pm_runtime_force_suspend() and pm_runtime_force_resume(). That is only
+safe in clock order: SoundWire, then the WSA/RX/TX macro, then the VA
+macro on suspend, and the reverse on resume.
+
+fw_devlink normally provides that order. If deferred_probe_timeout
+expires before the VA and WSA/RX/TX drivers load, it relaxes the links
+to them to SYNC_STATE_ONLY, and device_links_driver_bound() drops them.
+On encrypted-root Qualcomm laptops (Surface Laptop 7, ThinkPad T14s Gen 7),
+SoundWire then resumes while the VA macro is still force-suspended and
+its regmap cache-only:
+
+  WARNING: drivers/base/regmap/regcache.c:530 at regcache_sync_region
+   fsgen_gate_enable [snd_soc_lpass_va_macro]
+   pm_clk_resume
+   wsa_macro_runtime_resume [snd_soc_lpass_wsa_macro]
+   clk_prepare
+   swrm_runtime_resume [soundwire_qcom]
+   pm_runtime_force_resume
+
+Add a managed device link from each clock consumer to the device behind
+its fsgen or iface clock. The driver core unbinds the consumer before
+its supplier. DL_FLAG_AUTOREMOVE_CONSUMER lets the core drop a new link
+on probe failure or consumer unbind. When device_link_add() upgrades a
+relaxed firmware link, it can keep the longer lifetime of the existing
+link without adding that flag.
+
+The clock framework already resumes the supplier, so these links need
+no runtime PM flag. If a link cannot be added, warn and keep audio
+working.
+
+Rebased onto 3145-soundwire-qcom-check-clk_prepare_enable-errors.patch,
+which already checks clk_prepare_enable(ctrl->hclk) in qcom_swrm_probe()
+and swrm_runtime_resume().
+
+Link: https://github.com/omacom/omarchy-pkgs/issues/6383
+Link: https://github.com/omacom/omarchy-pkgs/pull/6400
+---
+diff --git i/drivers/soundwire/qcom.c w/drivers/soundwire/qcom.c
+index 6d3bc36..8c12b3b 100644
+--- i/drivers/soundwire/qcom.c
++++ w/drivers/soundwire/qcom.c
+@@ -2,6 +2,7 @@
+ // Copyright (c) 2019, Linaro Limited
+ 
+ #include <linux/clk.h>
++#include <linux/clk-provider.h>
+ #include <linux/completion.h>
+ #include <linux/interrupt.h>
+ #include <linux/io.h>
+@@ -1913,6 +1914,7 @@ static int qcom_swrm_probe(struct platform_device *pdev)
+ 	struct sdw_bus_params *params;
+ 	struct qcom_swrm_ctrl *ctrl;
+ 	const struct qcom_swrm_data *data;
++	struct device *hclk_dev;
+ 	int ret;
+ 	u32 val;
+ 
+@@ -1970,6 +1972,17 @@ static int qcom_swrm_probe(struct platform_device *pdev)
+ 		goto err_init;
+ 	}
+ 
++	/*
++	 * fw_devlink may have relaxed and dropped its link to the macro that
++	 * supplies hclk. Suspend before it and resume after it. A parent
++	 * supplier (WCD934x) is already ordered by the PM core.
++	 */
++	hclk_dev = clk_hw_get_dev(__clk_get_hw(ctrl->hclk));
++	if (hclk_dev && hclk_dev != dev && hclk_dev != dev->parent &&
++	    !device_link_add(dev, hclk_dev, DL_FLAG_AUTOREMOVE_CONSUMER))
++		dev_warn(dev, "failed to link to iface supplier %s\n",
++			 dev_name(hclk_dev));
++
+ 	ret = clk_prepare_enable(ctrl->hclk);
+ 	if (ret) {
+ 		dev_err(dev, "unable to enable iface clock: %d\n", ret);
+diff --git i/sound/soc/codecs/lpass-rx-macro.c w/sound/soc/codecs/lpass-rx-macro.c
+index 859b84c..ea904e4 100644
+--- i/sound/soc/codecs/lpass-rx-macro.c
++++ w/sound/soc/codecs/lpass-rx-macro.c
+@@ -3773,6 +3773,7 @@ static int rx_macro_probe(struct platform_device *pdev)
+ 	struct device *dev = &pdev->dev;
+ 	kernel_ulong_t flags;
+ 	struct rx_macro *rx;
++	struct device *fsgen_dev;
+ 	void __iomem *base;
+ 	int ret, def_count;
+ 
+@@ -3804,6 +3805,16 @@ static int rx_macro_probe(struct platform_device *pdev)
+ 	if (IS_ERR(rx->fsgen))
+ 		return dev_err_probe(dev, PTR_ERR(rx->fsgen), "unable to get fsgen clock\n");
+ 
++	/*
++	 * fw_devlink may have relaxed and dropped its link to the VA macro.
++	 * Suspend before it and resume after it.
++	 */
++	fsgen_dev = clk_hw_get_dev(__clk_get_hw(rx->fsgen));
++	if (fsgen_dev && fsgen_dev != dev &&
++	    !device_link_add(dev, fsgen_dev, DL_FLAG_AUTOREMOVE_CONSUMER))
++		dev_warn(dev, "failed to link to fsgen supplier %s\n",
++			 dev_name(fsgen_dev));
++
+ 	rx->pds = lpass_macro_pds_init(dev);
+ 	if (IS_ERR(rx->pds))
+ 		return PTR_ERR(rx->pds);
+diff --git i/sound/soc/codecs/lpass-tx-macro.c w/sound/soc/codecs/lpass-tx-macro.c
+index 601ff41..dcdfe63 100644
+--- i/sound/soc/codecs/lpass-tx-macro.c
++++ w/sound/soc/codecs/lpass-tx-macro.c
+@@ -2305,6 +2305,7 @@ static int tx_macro_probe(struct platform_device *pdev)
+ 	struct device *dev = &pdev->dev;
+ 	struct device_node *np = dev->of_node;
+ 	struct tx_macro *tx;
++	struct device *fsgen_dev;
+ 	void __iomem *base;
+ 	int ret, reg;
+ 
+@@ -2336,6 +2337,16 @@ static int tx_macro_probe(struct platform_device *pdev)
+ 	if (IS_ERR(tx->fsgen))
+ 		return dev_err_probe(dev, PTR_ERR(tx->fsgen), "unable to get fsgen clock\n");
+ 
++	/*
++	 * fw_devlink may have relaxed and dropped its link to the VA macro.
++	 * Suspend before it and resume after it.
++	 */
++	fsgen_dev = clk_hw_get_dev(__clk_get_hw(tx->fsgen));
++	if (fsgen_dev && fsgen_dev != dev &&
++	    !device_link_add(dev, fsgen_dev, DL_FLAG_AUTOREMOVE_CONSUMER))
++		dev_warn(dev, "failed to link to fsgen supplier %s\n",
++			 dev_name(fsgen_dev));
++
+ 	tx->pds = lpass_macro_pds_init(dev);
+ 	if (IS_ERR(tx->pds))
+ 		return PTR_ERR(tx->pds);
+diff --git i/sound/soc/codecs/lpass-wsa-macro.c w/sound/soc/codecs/lpass-wsa-macro.c
+index 6688133..ea0379d 100644
+--- i/sound/soc/codecs/lpass-wsa-macro.c
++++ w/sound/soc/codecs/lpass-wsa-macro.c
+@@ -2693,6 +2693,7 @@ static int wsa_macro_probe(struct platform_device *pdev)
+ 	struct device *dev = &pdev->dev;
+ 	struct wsa_macro *wsa;
+ 	kernel_ulong_t flags;
++	struct device *fsgen_dev;
+ 	void __iomem *base;
+ 	int ret, def_count;
+ 
+@@ -2724,6 +2725,16 @@ static int wsa_macro_probe(struct platform_device *pdev)
+ 	if (IS_ERR(wsa->fsgen))
+ 		return dev_err_probe(dev, PTR_ERR(wsa->fsgen), "unable to get fsgen clock\n");
+ 
++	/*
++	 * fw_devlink may have relaxed and dropped its link to the VA macro.
++	 * Suspend before it and resume after it.
++	 */
++	fsgen_dev = clk_hw_get_dev(__clk_get_hw(wsa->fsgen));
++	if (fsgen_dev && fsgen_dev != dev &&
++	    !device_link_add(dev, fsgen_dev, DL_FLAG_AUTOREMOVE_CONSUMER))
++		dev_warn(dev, "failed to link to fsgen supplier %s\n",
++			 dev_name(fsgen_dev));
++
+ 	base = devm_platform_ioremap_resource(pdev, 0);
+ 	if (IS_ERR(base))
+ 		return PTR_ERR(base);
