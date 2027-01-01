@@ -1042,3 +1042,11 @@ Not sent upstream yet.
 `3152` (folded from [#6400](https://github.com/omacom/omarchy-pkgs/pull/6400) and rebased onto `3145`) resolves the DT `"iface"` / `"fsgen"` clock supplier platform device before `devm_clk_get()` and adds an explicit `DL_FLAG_AUTOREMOVE_CONSUMER` device link from `qcom-soundwire` to its `iface` supplier and from `lpass-{rx,tx,wsa}-macro` (via `lpass_macro_link_clock_supplier()` in `lpass-macro-common`) to `va-macro`, deferring probe if the supplier is not bound. On encrypted-root Qualcomm laptops where `deferred_probe_timeout` drops `fw_devlink` links during passphrase entry, this restores system sleep/resume ordering and eliminates the `WARNING: drivers/base/regmap/regcache.c:530 at regcache_sync_region` on every `s2idle` resume ([#6383](https://github.com/omacom/omarchy-pkgs/issues/6383)).
 
 All 12 modified kernel `.c` files compile cleanly with `-Werror` against `7.3.8-42-omarchy` headers.
+
+### Surface Laptop 7 13.8-inch panel (`3153`)
+
+`7.3.8-44` adds the 13.8-inch Surface Laptop 7's LG Display LP138WTA_MP17
+(`LGD 0x0780`) to `panel-edp`. Without the entry the driver warns at every
+boot and falls back to conservative timings. The panel's EDID lists
+2304x1536 at 120 Hz and 60 Hz. With no datasheet available, `3153` uses
+`delay_200_500_e200_d200` like the LG panels in `2160` and `3062`.
