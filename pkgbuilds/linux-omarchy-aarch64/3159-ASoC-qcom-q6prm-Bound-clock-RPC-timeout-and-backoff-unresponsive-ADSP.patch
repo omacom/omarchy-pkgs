@@ -1,0 +1,105 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Omarchy Maintainers <maintainers@omarchy.org>
+Date: Fri, 1 Jan 2027 21:05:00 -0800
+Subject: [PATCH] ASoC: qcom: q6prm: Bound clock RPC timeout and backoff unresponsive ADSP
+
+q6prm_send_cmd_sync() is invoked from q6dsp-lpass-clocks' .prepare and
+.unprepare callbacks while the Common Clock Framework holds its single
+global prepare_lock mutex. Delegating to audioreach_send_cmd_sync()
+uses a hardcoded 5-second wait, so whenever the ADSP stops responding
+every LPASS clock prepare/unprepare stalls every other clock consumer
+on the SoC (msm GPU/display, i2c_qcom_geni touchpad/keyboard, USB,
+Wi-Fi) for 5 full seconds at a time, causing multi-second whole-desktop
+freezes.
+
+prm_probe() already defers until q6apm_is_adsp_ready() confirms the
+ADSP is up, and healthy PRM RPCs complete in under a millisecond. Wait
+up to 500 ms in q6prm_send_cmd_sync(), enter a 5-second fail-fast
+backoff on timeout so back-to-back codec and SoundWire clock requests
+do not chain prepare_lock stalls, and clear the backoff immediately in
+prm_callback() if the ADSP resumes responding.
+
+Assisted-by: LLM
+---
+diff --git i/sound/soc/qcom/qdsp6/q6prm.c w/sound/soc/qcom/qdsp6/q6prm.c
+index bcc7312..7ce8ae3 100644
+--- i/sound/soc/qcom/qdsp6/q6prm.c
++++ w/sound/soc/qcom/qdsp6/q6prm.c
+@@ -22,8 +22,12 @@ struct q6prm {
+ 	wait_queue_head_t wait;
+ 	struct gpr_ibasic_rsp_result_t result;
+ 	struct mutex lock;
++	unsigned long backoff_until;
+ };
+ 
++#define Q6PRM_CMD_TIMEOUT_MS		500
++#define Q6PRM_BACKOFF_MS		5000
++
+ #define PRM_CMD_REQUEST_HW_RSC		0x0100100F
+ #define PRM_CMD_RSP_REQUEST_HW_RSC	0x02001002
+ #define PRM_CMD_RELEASE_HW_RSC		0x01001010
+@@ -57,8 +61,54 @@ struct prm_cmd_release_rsc {
+ 
+ static int q6prm_send_cmd_sync(struct q6prm *prm, struct gpr_pkt *pkt, uint32_t rsp_opcode)
+ {
+-	return audioreach_send_cmd_sync(prm->dev, prm->gdev, &prm->result, &prm->lock,
+-					NULL, &prm->wait, pkt, rsp_opcode);
++	const struct gpr_hdr *hdr = &pkt->hdr;
++	unsigned long backoff;
++	int rc;
++
++	mutex_lock(&prm->lock);
++
++	backoff = READ_ONCE(prm->backoff_until);
++	if (backoff && time_before(jiffies, backoff)) {
++		rc = -ETIMEDOUT;
++		goto out;
++	}
++
++	prm->result.opcode = 0;
++	prm->result.status = 0;
++
++	rc = gpr_send_pkt(prm->gdev, pkt);
++	if (rc < 0)
++		goto out;
++
++	if (rsp_opcode)
++		rc = wait_event_timeout(prm->wait,
++					(prm->result.opcode == hdr->opcode) ||
++					(prm->result.opcode == rsp_opcode),
++					msecs_to_jiffies(Q6PRM_CMD_TIMEOUT_MS));
++	else
++		rc = wait_event_timeout(prm->wait,
++					(prm->result.opcode == hdr->opcode),
++					msecs_to_jiffies(Q6PRM_CMD_TIMEOUT_MS));
++
++	if (!rc) {
++		unsigned long until = jiffies + msecs_to_jiffies(Q6PRM_BACKOFF_MS);
++
++		dev_err_ratelimited(prm->dev, "CMD timeout for [%x] opcode\n", hdr->opcode);
++		WRITE_ONCE(prm->backoff_until, until ? until : 1);
++		rc = -ETIMEDOUT;
++	} else if (prm->result.status > 0) {
++		WRITE_ONCE(prm->backoff_until, 0);
++		dev_err(prm->dev, "DSP returned error[%x] %x\n",
++			hdr->opcode, prm->result.status);
++		rc = -EINVAL;
++	} else {
++		WRITE_ONCE(prm->backoff_until, 0);
++		rc = 0;
++	}
++
++out:
++	mutex_unlock(&prm->lock);
++	return rc;
+ }
+ 
+ static int q6prm_set_hw_core_req(struct device *dev, uint32_t hw_block_id, bool enable)
+@@ -201,6 +251,7 @@ static int prm_callback(const struct gpr_resp_pkt *data, void *priv, int op)
+ 		result = data->payload;
+ 		prm->result.opcode = hdr->opcode;
+ 		prm->result.status = result->status;
++		WRITE_ONCE(prm->backoff_until, 0);
+ 		wake_up(&prm->wait);
+ 		break;
+ 	default:

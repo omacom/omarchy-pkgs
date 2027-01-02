@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Omarchy Maintainers <maintainers@omarchy.org>
+Date: Fri, 1 Jan 2027 21:05:00 -0800
+Subject: [PATCH] ASoC: qcom: q6apm-dai: Stop FE graph in hw_free before BE teardown
+
+q6apm_dai_prepare() starts the frontend AudioReach graph immediately
+(and queues capture buffers for capture streams), even when userspace
+never triggers SNDRV_PCM_TRIGGER_START — such as during WirePlumber/ACP
+UCM profile probing (open -> hw_params -> prepare -> hw_free -> close).
+
+In ALSA DPCM, dpcm_fe_dai_hw_free() tears down the frontend before the
+backends, whereas dpcm_fe_dai_shutdown() shuts down the backends before
+closing the frontend. Because q6apm_fe_dai_component has no .hw_free
+callback, closing a prepared PCM disables and deprepares the backend
+SoundWire stream (x1e80100_snd_hw_free) and sends APM_CMD_GRAPH_CLOSE
+(0x01001004) on the backend graph (q6apm_lpass_dai_shutdown) while the
+connected frontend graph is still started in the ADSP.
+
+On Qualcomm Glymur laptops (ThinkPad T14s Gen 7), repeated WirePlumber
+ALSA UCM probes across multi-user VT switches hit this sequence and
+wedge the ADSP on APM_CMD_GRAPH_CLOSE (0x01001004), followed by
+APM_CMD_GRAPH_STOP (0x01001003) and PRM_CMD_RELEASE_HW_RSC (0x01001010)
+timeouts.
+
+Implement q6apm_dai_hw_free() to stop the frontend graph and free
+fragments before backend hw_free and shutdown run, and transition
+prtd->state to Q6APM_STREAM_IDLE before calling q6apm_graph_stop() so
+an in-flight capture DATA_READ_DONE callback cannot re-queue q6apm_read()
+while the graph is stopping.
+
+Assisted-by: LLM
+---
+diff --git i/sound/soc/qcom/qdsp6/q6apm-dai.c w/sound/soc/qcom/qdsp6/q6apm-dai.c
+index 84cd076..8502c80 100644
+--- i/sound/soc/qcom/qdsp6/q6apm-dai.c
++++ w/sound/soc/qcom/qdsp6/q6apm-dai.c
+@@ -236,6 +236,7 @@ static int q6apm_dai_prepare(struct snd_soc_component *component,
+ 	audioreach_set_default_channel_mapping(cfg.channel_map, runtime->channels);
+ 	if (prtd->state) {
+ 		/* clear the previous setup if any  */
++		prtd->state = Q6APM_STREAM_IDLE;
+ 		q6apm_graph_stop(prtd->graph);
+ 		q6apm_free_fragments(prtd->graph, substream->stream);
+ 	}
+@@ -456,6 +457,23 @@ err:
+ 	return ret;
+ }
+ 
++static int q6apm_dai_hw_free(struct snd_soc_component *component,
++			     struct snd_pcm_substream *substream)
++{
++	struct snd_pcm_runtime *runtime = substream->runtime;
++	struct q6apm_dai_rtd *prtd = runtime->private_data;
++
++	if (prtd && prtd->graph && prtd->state) {
++		prtd->state = Q6APM_STREAM_IDLE;
++		q6apm_graph_stop(prtd->graph);
++		q6apm_free_fragments(prtd->graph, substream->stream);
++		prtd->queue_ptr = 0;
++		prtd->last_pos_index = 0;
++	}
++
++	return 0;
++}
++
+ static int q6apm_dai_close(struct snd_soc_component *component,
+ 			   struct snd_pcm_substream *substream)
+ {
+@@ -464,6 +482,7 @@ static int q6apm_dai_close(struct snd_soc_component *component,
+ 
+ 	if (prtd->state) {
+ 		/* only stop graph that is started */
++		prtd->state = Q6APM_STREAM_IDLE;
+ 		q6apm_graph_stop(prtd->graph);
+ 		q6apm_free_fragments(prtd->graph, substream->stream);
+ 	}
+@@ -1020,6 +1039,7 @@ static const struct snd_soc_component_driver q6apm_fe_dai_component = {
+ 	.pcm_new	= q6apm_dai_pcm_new,
+ 	.pcm_free	= q6apm_dai_pcm_free,
+ 	.hw_params	= q6apm_dai_hw_params,
++	.hw_free	= q6apm_dai_hw_free,
+ 	.pointer	= q6apm_dai_pointer,
+ 	.trigger	= q6apm_dai_trigger,
+ 	.ack		= q6apm_dai_ack,
