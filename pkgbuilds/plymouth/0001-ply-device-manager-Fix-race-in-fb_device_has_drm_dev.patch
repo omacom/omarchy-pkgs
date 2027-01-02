@@ -13,35 +13,224 @@ to return false and opening the same display a second time via fbdev.
 Check whether the fbdev sysfs name ends in "drmfb" first so DRM-emulated
 framebuffers (appledrmfb, simpledrmdrmfb, etc.) are recognized without
 racing udev DRM enumeration, while keeping the existing udev parent and
-ID_PATH lookup as a fallback for DRM fbdev drivers whose 16-byte
-fb_fix_screeninfo.id truncates the "drmfb" suffix (e.g. panel-mipi-dbid).
+ID_PATH lookup for both truncated 16-byte fb_fix_screeninfo.id names
+(e.g. panel-mipi-dbid) and /dev/fb0 fallback when ply_renderer_open()
+already failed on that exact sibling DRM card.
 
 Signed-off-by: Hans de Goede <johannes.goede@oss.qualcomm.com>
 ---
 diff --git a/src/libply-splash-core/ply-device-manager.c b/src/libply-splash-core/ply-device-manager.c
-index 016ac33..7e9eec0 100644
+index 016ac33..b975af0 100644
 --- a/src/libply-splash-core/ply-device-manager.c
 +++ b/src/libply-splash-core/ply-device-manager.c
-@@ -298,11 +298,20 @@ fb_device_has_drm_device (ply_device_manager_t *manager,
+@@ -65,6 +65,7 @@ struct _ply_device_manager
+         ply_event_loop_t                   *loop;
+         ply_hashtable_t                    *terminals;
+         ply_hashtable_t                    *renderers;
++        ply_hashtable_t                    *failed_drm_devices;
+         ply_hashtable_t                    *input_devices;
+         ply_terminal_t                     *local_console_terminal;
+         const char                         *keymap;
+@@ -177,6 +178,42 @@ free_keyboards_for_renderer (ply_device_manager_t *manager,
+         }
+ }
+ 
++static void
++clear_drm_device_failed (ply_device_manager_t *manager,
++                         const char           *device_path)
++{
++        char *copy;
++
++        if (manager->failed_drm_devices == NULL || device_path == NULL)
++                return;
++
++        copy = ply_hashtable_remove (manager->failed_drm_devices, (void *) device_path);
++        free (copy);
++}
++
++static void
++on_each_failed_drm_device_free (void *key,
++                                void *data,
++                                void *user_data)
++{
++        (void) key;
++        (void) user_data;
++        free (data);
++}
++
++static void
++free_failed_drm_devices (ply_device_manager_t *manager)
++{
++        if (manager->failed_drm_devices == NULL)
++                return;
++
++        ply_hashtable_foreach (manager->failed_drm_devices,
++                               on_each_failed_drm_device_free,
++                               NULL);
++        ply_hashtable_free (manager->failed_drm_devices);
++        manager->failed_drm_devices = NULL;
++}
++
+ static void
+ free_devices_from_device_path (ply_device_manager_t *manager,
+                                const char           *device_path,
+@@ -185,6 +222,8 @@ free_devices_from_device_path (ply_device_manager_t *manager,
+         void *key = NULL;
+         void *renderer = NULL;
+ 
++        clear_drm_device_failed (manager, device_path);
++
+         ply_hashtable_lookup_full (manager->renderers,
+                                    (void *) device_path,
+                                    &key,
+@@ -292,33 +331,73 @@ drm_device_in_use (ply_device_manager_t *manager,
+         return renderer != NULL;
+ }
+ 
++static void
++mark_drm_device_failed (ply_device_manager_t *manager,
++                        const char           *device_path)
++{
++        char *copy;
++
++        if (manager->failed_drm_devices == NULL || device_path == NULL)
++                return;
++
++        if (ply_hashtable_lookup (manager->failed_drm_devices, (void *) device_path) != NULL)
++                return;
++
++        copy = strdup (device_path);
++        if (copy != NULL)
++                ply_hashtable_insert (manager->failed_drm_devices, copy, copy);
++}
++
++static bool
++drm_device_failed (ply_device_manager_t *manager,
++                   const char           *device_path)
++{
++        if (manager->failed_drm_devices == NULL || device_path == NULL)
++                return false;
++
++        return ply_hashtable_lookup (manager->failed_drm_devices, (void *) device_path) != NULL;
++}
++
+ static bool
+ fb_device_has_drm_device (ply_device_manager_t *manager,
+                           struct udev_device   *fb_device)
  {
          struct udev_enumerate *card_matches;
          struct udev_list_entry *card_entry;
 +        const char *name;
          const char *id_path;
++        bool is_drmfb;
          bool has_drm_device = false;
++        bool card_failed = false;
++
++        /* Recognize DRM-emulated fbdev devices by their *drmfb name without
++         * racing udev DRM enumeration during initramfs-to-root or
++         * simpledrm-to-driver handover, unless a DRM renderer open already
++         * failed and we need to check whether this fbdev's sibling DRM card
++         * is the one that failed so /dev/fb0 fallback still works. */
++        name = udev_device_get_sysattr_value (fb_device, "name");
++        is_drmfb = ply_string_has_suffix (name, "drmfb");
++        if (is_drmfb &&
++            (manager->failed_drm_devices == NULL ||
++             ply_hashtable_get_size (manager->failed_drm_devices) == 0))
++                return true;
  
 -        /* We want to see if the framebuffer is associated with a DRM-capable
 -         * graphics card, if it is, we'll use the DRM device */
-+        /* Recognize DRM-emulated fbdev devices by their *drmfb name without
-+         * racing udev DRM enumeration during initramfs-to-root or
-+         * simpledrm-to-driver handover. */
-+        name = udev_device_get_sysattr_value (fb_device, "name");
-+        if (ply_string_has_suffix (name, "drmfb"))
-+                return true;
-+
-+        /* Fall back to udev parent/ID_PATH lookup for DRM fbdev drivers whose
-+         * 16-byte fb_fix_screeninfo.id truncates the "drmfb" suffix (for
-+         * example, panel-mipi-dbid). */
++        /* Look up the sibling DRM node in udev for both truncated 16-byte
++         * fb_fix_screeninfo.id names (e.g. panel-mipi-dbid) and *drmfb
++         * fallback when ply_renderer_open() already failed for that card. */
          card_matches = udev_enumerate_new (manager->udev_context);
          udev_enumerate_add_match_is_initialized (card_matches);
          udev_enumerate_add_match_parent (card_matches, udev_device_get_parent (fb_device));
+         udev_enumerate_add_match_subsystem (card_matches, "drm");
+         id_path = udev_device_get_property_value (fb_device, "ID_PATH");
+-        udev_enumerate_add_match_property (card_matches, "ID_PATH", id_path);
++        if (id_path != NULL)
++                udev_enumerate_add_match_property (card_matches, "ID_PATH", id_path);
+ 
+         ply_trace ("trying to find associated drm node for fb device (path: %s)", id_path);
+ 
+         udev_enumerate_scan_devices (card_matches);
+ 
+-        /* there should only ever be at most one match so we don't iterate through
+-         * the list, but just look at the first entry */
+-        card_entry = udev_enumerate_get_list_entry (card_matches);
+-
+-        if (card_entry != NULL) {
++        udev_list_entry_foreach (card_entry, udev_enumerate_get_list_entry (card_matches)) {
+                 struct udev_device *card_device = NULL;
+                 const char *card_node;
+                 const char *card_path;
+@@ -326,16 +405,28 @@ fb_device_has_drm_device (ply_device_manager_t *manager,
+                 card_path = udev_list_entry_get_name (card_entry);
+                 card_device = udev_device_new_from_syspath (manager->udev_context, card_path);
+                 card_node = udev_device_get_devnode (card_device);
+-                if (card_node != NULL && drm_device_in_use (manager, card_node))
++                if (card_node == NULL || ply_string_has_prefix (card_node, "/dev/dri/render")) {
++                        udev_device_unref (card_device);
++                        continue;
++                }
++
++                if (drm_device_in_use (manager, card_node)) {
+                         has_drm_device = true;
+-                else
+-                        ply_trace ("no card node!");
++                        udev_device_unref (card_device);
++                        break;
++                }
++
++                if (drm_device_failed (manager, card_node)) {
++                        card_failed = true;
++                        ply_trace ("associated drm node %s failed to open, allowing fb fallback", card_node);
++                }
+ 
+                 udev_device_unref (card_device);
+-        } else {
+-                ply_trace ("no card entry!");
+         }
+ 
++        if (!has_drm_device && is_drmfb && !card_failed)
++                has_drm_device = true;
++
+         udev_enumerate_unref (card_matches);
+         return has_drm_device;
+ }
+@@ -429,10 +520,16 @@ create_devices_for_udev_device (ply_device_manager_t *manager,
+                                                                                  renderer_type);
+                         if (created) {
+                                 if (renderer_type == PLY_RENDERER_TYPE_DRM ||
+-                                    renderer_type == PLY_RENDERER_TYPE_SIMPLEDRM)
++                                    renderer_type == PLY_RENDERER_TYPE_SIMPLEDRM) {
++                                        clear_drm_device_failed (manager, device_path);
+                                         manager->found_drm_device = 1;
++                                }
+                                 if (renderer_type == PLY_RENDERER_TYPE_FRAME_BUFFER)
+                                         manager->found_fb_device = 1;
++                        } else if ((renderer_type == PLY_RENDERER_TYPE_DRM ||
++                                    renderer_type == PLY_RENDERER_TYPE_SIMPLEDRM) &&
++                                   !drm_device_in_use (manager, device_path)) {
++                                mark_drm_device_failed (manager, device_path);
+                         }
+                 }
+         }
+@@ -873,6 +970,7 @@ ply_device_manager_new (const char                *default_tty,
+ 
+         manager->terminals = ply_hashtable_new (ply_hashtable_string_hash, ply_hashtable_string_compare);
+         manager->renderers = ply_hashtable_new (ply_hashtable_string_hash, ply_hashtable_string_compare);
++        manager->failed_drm_devices = ply_hashtable_new (ply_hashtable_string_hash, ply_hashtable_string_compare);
+ 
+         manager->local_console_terminal = ply_terminal_new (default_tty, manager->keymap);
+         ply_terminal_open (manager->local_console_terminal);
+@@ -915,6 +1013,8 @@ ply_device_manager_free (ply_device_manager_t *manager)
+         free_renderers (manager);
+         ply_hashtable_free (manager->renderers);
+ 
++        free_failed_drm_devices (manager);
++
+         free_input_devices (manager);
+         ply_hashtable_free (manager->input_devices);
+ 
