@@ -154,18 +154,34 @@ fi
 grep -q -- 'omarchy source sha256 mismatch' "$T/err" || fail "unexpected error: $(cat "$T/err")"
 pass "fetch-omarchy-src refuses wrong archive sha256sum"
 
-# 4c. Zero or multiple sha256sums prints a clear diagnostic and fails closed.
+# 4c. The pinned git archive checksum remains first when a local source follows.
 cat > "$T/fetch-ws/pkgbuilds/pkg-a/PKGBUILD" <<PB
 _commit='$c2'
+source=("omarchy::git+https://example.test/omarchy.git#commit=\$_commit" "10-omarchy-build-load.conf")
 sha256sums=('$sum2' '$bad_sum')
 PB
-if (cd "$T/fetch-ws" && OMARCHY_UPSTREAM_URL="file://$T/upstream" "$ROOT/helpers/fetch-omarchy-src" "$T/out-multichecksum" pkg-a) >"$T/err" 2>&1; then
-  fail "multiple sha256sums were accepted"
-fi
-grep -q -- 'expected 1 checksum, got 2' "$T/err" || fail "unexpected error: $(cat "$T/err")"
-pass "fetch-omarchy-src reports PKGBUILD with wrong sha256sums count"
+cat > "$T/fetch-ws/pkgbuilds/pkg-b/PKGBUILD" <<PB
+_commit='$c2'
+source=("omarchy::git+https://example.test/omarchy.git#commit=\$_commit" "10-omarchy-build-load.conf")
+sha256sums=('$sum2' '$(printf '1%.0s' {1..64})')
+PB
+(cd "$T/fetch-ws" && OMARCHY_UPSTREAM_URL="file://$T/upstream" "$ROOT/helpers/fetch-omarchy-src" "$T/out-multichecksum" pkg-a pkg-b) \
+  || fail "additional local source checksums hid the pinned git archive checksum"
+[[ $(git -C "$T/out-multichecksum" rev-parse HEAD) == "$c2" ]] || fail "wrong checkout with additional source checksums"
+pass "fetch-omarchy-src verifies the pinned git checksum with extra local sources"
 
-# 4d. Mismatched _commit across lockstep packages fails closed.
+# 4d. Empty sha256sums fails closed.
+cat > "$T/fetch-ws/pkgbuilds/pkg-a/PKGBUILD" <<PB
+_commit='$c2'
+sha256sums=()
+PB
+if (cd "$T/fetch-ws" && OMARCHY_UPSTREAM_URL="file://$T/upstream" "$ROOT/helpers/fetch-omarchy-src" "$T/out-empty-checksum" pkg-a) >"$T/err" 2>&1; then
+  fail "an empty sha256sums array was accepted"
+fi
+grep -q -- 'expected at least 1 checksum, got 0' "$T/err" || fail "unexpected error: $(cat "$T/err")"
+pass "fetch-omarchy-src rejects an empty sha256sums array"
+
+# 4e. Mismatched _commit across lockstep packages fails closed.
 cat > "$T/fetch-ws/pkgbuilds/pkg-a/PKGBUILD" <<PB
 _commit='$c2'
 sha256sums=('$sum2')
@@ -180,7 +196,7 @@ fi
 grep -q -- 'lockstep mismatch' "$T/err" || fail "unexpected error: $(cat "$T/err")"
 pass "fetch-omarchy-src refuses mismatched lockstep pins"
 
-# 4e. Under umask 0002 with a 0775 destination, strip group/world write bits.
+# 4f. Under umask 0002 with a 0775 destination, strip group/world write bits.
 cat > "$T/fetch-ws/pkgbuilds/pkg-a/PKGBUILD" <<PB
 _commit='$c2'
 sha256sums=('$sum2')
