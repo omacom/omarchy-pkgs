@@ -22,4 +22,4 @@
 Retire this shadow once upstream Xwayland and Arch Linux ARM's `extra/xorg-xwayland` carry the fix:
 
 1. Verify `extra/xorg-xwayland` on `edge`, `rc`, and `stable` `aarch64` snapshots carries the upstream fix and strictly outranks the highest `xorg-xwayland` version published by Omarchy across all channels (`(( $(vercmp "$alarm_ver" "$omarchy_highest_ver") > 0 ))`, accounting for any `sync-rebuilds` bumps).
-2. Remove `pkgbuilds/xorg-xwayland`, its `release/shadowed-packages.txt`, `release/owners.json`, and `.greptile/files.json` entries, and unpublish `xorg-xwayland` from the Omarchy `aarch64` channels.
+2. Remove `pkgbuilds/xorg-xwayland`, its `docs/upstream-sources.md`, `release/shadowed-packages.txt`, `release/owners.json`, and `.greptile/files.json` entries, and unpublish `xorg-xwayland` from the Omarchy `aarch64` channels.
