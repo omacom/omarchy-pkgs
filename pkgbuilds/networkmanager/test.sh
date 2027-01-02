@@ -339,6 +339,12 @@ get_ordered_networks_cb(GObject *source, GAsyncResult *res, gpointer user_data)
 }
 
 static void
+update_aps(NMDeviceIwd *self)
+{
+    (void) self;
+}
+
+static void
 cleanup_association_attempt(NMDeviceIwd *self, gboolean disconnect)
 {
     NMDeviceIwdPrivate *priv = NM_DEVICE_IWD_GET_PRIVATE(self);
@@ -357,6 +363,7 @@ deactivate(NMDevice *device)
     NMDeviceIwd        *self = NM_DEVICE_IWD(device);
     NMDeviceIwdPrivate *priv = NM_DEVICE_IWD_GET_PRIVATE(self);
 
+    /* Don't cause IWD to break the connection being assumed */
     if (priv->assuming)
         return;
 
@@ -496,6 +503,7 @@ static void
 initial_check_assume(NMDeviceIwd *self)
 {
     NMWifiAP *ap = NULL;
+    _LOGD(LOGD_DEVICE | LOGD_WIFI, "assuming connection in initial_check_assume");
     assume_connection(self, ap);
 }
 
@@ -591,9 +599,16 @@ device_state_changed(NMDevice           *device,
     switch (new_state) {
     case NM_DEVICE_STATE_UNMANAGED:
         break;
-    case NM_DEVICE_STATE_FAILED:
-        if (0) {
-            /* placeholder matching upstream context */
+    case NM_DEVICE_STATE_UNAVAILABLE:
+        /*
+         * If the device is enabled and the IWD manager is ready,
+         * transition to DISCONNECTED because the device is now
+         * ready to use.
+         */
+        if (priv->enabled && priv->dbus_station_proxy) {
+            nm_device_queue_recheck_available(device,
+                                              NM_DEVICE_STATE_REASON_SUPPLICANT_AVAILABLE,
+                                              NM_DEVICE_STATE_REASON_SUPPLICANT_FAILED);
         }
         break;
     case NM_DEVICE_STATE_DISCONNECTED:
@@ -618,6 +633,8 @@ static void
 state_changed(NMDeviceIwd *self, const char *new_state)
 {
     NMDeviceIwdPrivate *priv          = NM_DEVICE_IWD_GET_PRIVATE(self);
+    NMDevice           *device        = NM_DEVICE(self);
+    NMDeviceState       dev_state     = nm_device_get_state(device);
     gboolean            nm_connection = priv->current_ap != NULL;
     NMWifiAP           *ap            = &dummy_ap;
 
@@ -641,7 +658,9 @@ state_changed(NMDeviceIwd *self, const char *new_state)
     /* Don't allow new connection until iwd exits disconnecting and no
      * Connect callback is pending.
      */
-    (void) new_state;
+    if (!priv->iwd_autoconnect && NM_IN_STRSET(new_state, "disconnected")) {
+        priv->nm_autoconnect = TRUE;
+    }
 }
 
 static void
@@ -1170,6 +1189,7 @@ cat >"$scratch/test_0102_0103.c" <<'__TEST_0102_0103__'
 #define gs_free
 #define gs_unref_variant
 #define G_VARIANT_TYPE_STRING 1
+#define G_VARIANT_TYPE_OBJECT_PATH 2
 
 static bool nm_in_strset_impl(const char *s, const char *const *list) {
     if (!s) return false;
@@ -1208,6 +1228,7 @@ typedef struct {
 typedef struct {
     GVariant *last_connected;
     GVariant *station_state;
+    GVariant *connected_network;
 } GDBusProxy;
 
 typedef struct {
@@ -1256,6 +1277,8 @@ static GVariant *g_dbus_proxy_get_cached_property(GDBusProxy *p, const char *pro
         return p->last_connected;
     if (strcmp(prop, "State") == 0)
         return p->station_state;
+    if (strcmp(prop, "ConnectedNetwork") == 0)
+        return p->connected_network;
     return NULL;
 }
 static const char *get_variant_state(const GVariant *v) {
@@ -1274,6 +1297,7 @@ typedef enum {
     NM_DEVICE_STATE_PREPARE = 40,
     NM_DEVICE_STATE_CONFIG = 50,
     NM_DEVICE_STATE_IP_CONFIG = 70,
+    NM_DEVICE_STATE_DEACTIVATING = 110,
     NM_DEVICE_STATE_FAILED = 120,
 } NMDeviceState;
 
@@ -1281,7 +1305,11 @@ typedef enum {
     NM_DEVICE_STATE_REASON_NONE = 0,
     NM_DEVICE_STATE_REASON_NO_SECRETS = 7,
     NM_DEVICE_STATE_REASON_SUPPLICANT_FAILED = 10,
+    NM_DEVICE_STATE_REASON_SUPPLICANT_TIMEOUT = 11,
+    NM_DEVICE_STATE_REASON_SUPPLICANT_AVAILABLE = 42,
     NM_DEVICE_STATE_REASON_SSID_NOT_FOUND = 53,
+    NM_DEVICE_STATE_REASON_USER_REQUESTED = 39,
+    NM_DEVICE_STATE_REASON_NEW_ACTIVATION = 60,
 } NMDeviceStateReason;
 
 typedef enum {
@@ -1337,12 +1365,15 @@ static gint64 mock_now_msec = 1000;
 static guint  next_timer_id = 1;
 static guint  wait_timer_id = 0;
 static guint  scan_retry_timer_id = 0;
+static guint  assume_idle_id = 0;
 static guint  last_timeout_ms = 0;
 static guint  last_retry_sec = 0;
 static gboolean (*wait_timer_cb)(gpointer) = NULL;
 static gpointer wait_timer_ud = NULL;
 static gboolean (*scan_retry_cb)(gpointer) = NULL;
 static gpointer scan_retry_ud = NULL;
+static gboolean (*assume_idle_cb)(gpointer) = NULL;
+static gpointer assume_idle_ud = NULL;
 static guint32 mock_retries = 4;
 static int mock_scan_error = 0;
 static const char *test_dbus_error = NULL;
@@ -1355,15 +1386,27 @@ static gboolean nm_streq0(const char *a, const char *b) {
     if (!a || !b) return a == b;
     return strcmp(a, b) == 0;
 }
+static const char *nm_ref_string_get_str(const char *s) { return s; }
+static const char *nm_wifi_ap_get_supplicant_path(NMWifiAP *ap) { return ap ? ap->path : NULL; }
 static void nm_clear_g_source(guint *id) {
     if (*id) {
         if (*id == wait_timer_id) { wait_timer_id = 0; wait_timer_cb = NULL; }
         if (*id == scan_retry_timer_id) { scan_retry_timer_id = 0; scan_retry_cb = NULL; }
+        if (*id == assume_idle_id) { assume_idle_id = 0; assume_idle_cb = NULL; }
         *id = 0;
     }
 }
 static void nm_clear_g_cancellable(GCancellable **c) { *c = NULL; }
 static GCancellable *g_cancellable_new(void) { return &dummy_cancellable; }
+static guint g_idle_add(gboolean (*cb)(gpointer), gpointer ud) {
+    assume_idle_id = next_timer_id++;
+    assume_idle_cb = cb;
+    assume_idle_ud = ud;
+    return assume_idle_id;
+}
+static void nm_device_queue_recheck_available(NMDevice *d, NMDeviceStateReason a, NMDeviceStateReason b) {
+    (void) d; (void) a; (void) b;
+}
 static guint g_timeout_add(guint ms, gboolean (*cb)(gpointer), gpointer ud) {
     last_timeout_ms = ms;
     wait_timer_id = next_timer_id++;
@@ -1441,7 +1484,6 @@ static gboolean nm_wifi_ap_get_fake(NMWifiAP *ap) { return ap ? ap->fake : FALSE
 static void set_current_ap(NMDeviceIwd *s, NMWifiAP *ap, gboolean f) { (void) s; (void) ap; (void) f; }
 static void send_disconnect(NMDeviceIwd *s) { NM_DEVICE(s)->disconnects_sent++; }
 static void assume_connection(NMDeviceIwd *s, NMWifiAP *ap) { (void) ap; NM_DEVICE(s)->assumed_calls++; }
-static void update_aps(NMDeviceIwd *s) { (void) s; }
 static void nm_device_recheck_auto_activate_schedule(NMDevice *d) { (void) d; }
 static void nm_device_recheck_available_connections(NMDevice *d) { (void) d; }
 static void nm_device_activate_schedule_stage1_device_prepare(NMDevice *d, gboolean sync) {
@@ -1560,8 +1602,11 @@ int main(void) {
     GVariant v_st_disconnecting = { .type = G_VARIANT_TYPE_STRING, .str = "disconnecting" };
     GVariant v_st_connected = { .type = G_VARIANT_TYPE_STRING, .str = "connected" };
     GVariant v_st_disconnected = { .type = G_VARIANT_TYPE_STRING, .str = "disconnected" };
+    GVariant v_cn_target = { .type = G_VARIANT_TYPE_OBJECT_PATH, .str = "/ap/1" };
+    GVariant v_cn_other = { .type = G_VARIANT_TYPE_OBJECT_PATH, .str = "/ap/other" };
 
     dummy_station.station_state = &v_st_connecting;
+    dummy_station.connected_network = &v_cn_target;
     state_changed(&dev, "connecting");
     assert(dev.parent.disconnects_sent == 0);
     assert(dev.parent.assumed_calls == 0);
@@ -1578,22 +1623,47 @@ int main(void) {
     assert(dev.parent.stage1_scheduled == 0);
     assert(act_stage1_prepare(NM_DEVICE(&dev), &fail_reason) == NM_ACT_STAGE_RETURN_POSTPONE);
 
-    /* While Station.State is "connecting" (including stalled iwd DHCP /
-     * STATION_STATE_NETCONFIG), finding the requested AP advances immediately
-     * so iwd's station_disconnect_onconnect() switches directly to it. */
+    /* While Station.State is "connecting" to the SAME target AP (/ap/1),
+     * finding the AP must keep waiting so Network.Connect() is not called
+     * mid-authentication (iwd 3.12 returns immediate success before auth
+     * completes). Once iwd reaches "connected", stage 1 wakes cleanly. */
     dummy_station.station_state = &v_st_connecting;
+    dummy_station.connected_network = &v_cn_target;
+    get_ordered_networks_cb(NULL, NULL, &dev);
+    assert(dev.priv.ap_wait_id != 0);
+    assert(dev.parent.stage1_scheduled == 0);
+    assert(act_stage1_prepare(NM_DEVICE(&dev), &fail_reason) == NM_ACT_STAGE_RETURN_POSTPONE);
+    dummy_station.station_state = &v_st_connected;
+    state_changed(&dev, "connected");
+    assert(dev.parent.disconnects_sent == 0);
+    assert(dev.parent.assumed_calls == 0);
+    assert(dev.priv.ap_wait_id == 0);
+    assert(dev.parent.stage1_scheduled == 1);
+    assert(act_stage1_prepare(NM_DEVICE(&dev), &fail_reason) == NM_ACT_STAGE_RETURN_SUCCESS);
+    assert(dev.priv.ap_wait_deadline_msec == 0);
+    assert(dev.priv.ap_wait_active == 0);
+    assert(dev.priv.ap_wait_deferred_assume == 0);
+
+    /* While Station.State is "connecting" to a DIFFERENT network (/ap/other,
+     * e.g. stalled iwd DHCP), finding the requested AP (/ap/1) advances
+     * immediately so iwd's station_disconnect_onconnect() switches to it. */
+    dev.parent.stage1_scheduled = 0;
+    mock_found_ap = NULL;
+    mock_now_msec = 13000;
+    dummy_station.station_state = &v_st_connecting;
+    dummy_station.connected_network = &v_cn_other;
+    assert(act_stage1_prepare(NM_DEVICE(&dev), &fail_reason) == NM_ACT_STAGE_RETURN_POSTPONE);
+    mock_found_ap = &dummy_ap;
     get_ordered_networks_cb(NULL, NULL, &dev);
     assert(dev.parent.disconnects_sent == 0);
     assert(dev.parent.assumed_calls == 0);
     assert(dev.priv.ap_wait_id == 0);
     assert(dev.priv.ap_wait_scan_id == 0);
     assert(dev.parent.stage1_scheduled == 1);
-    /* Still guarded during the 1-tick gap before act_stage1_prepare runs. */
     assert(dev.priv.ap_wait_active == 1);
     state_changed(&dev, "connected");
     assert(dev.parent.disconnects_sent == 0);
     assert(dev.parent.assumed_calls == 0);
-
     assert(act_stage1_prepare(NM_DEVICE(&dev), &fail_reason) == NM_ACT_STAGE_RETURN_SUCCESS);
     assert(dev.priv.ap_wait_deadline_msec == 0);
     assert(dev.priv.ap_wait_active == 0);
@@ -1621,67 +1691,147 @@ int main(void) {
     dev.priv.assumed_ac = NULL;
     dummy_station.station_state = &v_st_disconnected;
 
-    /* Timeout regression under wifi.iwd.autoconnect=true: after 15 s timeout clears
-     * ap_wait_id and ap_wait_deadline_msec, BOTH deactivate() and deactivate_async()
-     * still see ap_wait_active and skip Station.Disconnect() (leaving iwd autoconnect
-     * intact whether iwd connected to a fallback or stayed disconnected), and
-     * DISCONNECTED assumes any deferred fallback connection. */
+    /* Timeout regression under wifi.iwd.autoconnect=true: after 15 s SSID_NOT_FOUND
+     * timeout, FAILED -> deactivate() skips Station.Disconnect() so iwd fallback
+     * stays connected, and DISCONNECTED schedules idle assume (which runs when
+     * no manual activation takes over). */
     dev.priv.iwd_autoconnect = 1;
     dev.parent.autoconnect_blocked = 0;
     dev.parent.disconnects_sent = 0;
     dev.parent.assumed_calls = 0;
-    mock_idle_callbacks = 0;
     mock_found_ap = NULL;
     mock_now_msec = 20000;
+    dev.parent.state = NM_DEVICE_STATE_PREPARE;
     assert(act_stage1_prepare(NM_DEVICE(&dev), &fail_reason) == NM_ACT_STAGE_RETURN_POSTPONE);
     dummy_station.station_state = &v_st_connected;
+    dummy_station.connected_network = &v_cn_other;
     state_changed(&dev, "connected");
     assert(dev.priv.ap_wait_deferred_assume == 1);
     assert(dev.parent.disconnects_sent == 0);
-    /* Expire the 15 s timer -> returns FAILURE, clearing wait timer & deadline! */
     mock_now_msec = 35000;
     assert(wait_timer_cb(wait_timer_ud) == G_SOURCE_REMOVE);
     assert(act_stage1_prepare(NM_DEVICE(&dev), &fail_reason) == NM_ACT_STAGE_RETURN_FAILURE);
     assert(fail_reason == NM_DEVICE_STATE_REASON_SSID_NOT_FOUND);
     assert(dev.priv.ap_wait_id == 0 && dev.priv.ap_wait_deadline_msec == 0);
     assert(dev.priv.ap_wait_active == 1);
-    /* FAILED -> deactivate() / deactivate_async() must NOT call Station.Disconnect()! */
+    dev.parent.state = NM_DEVICE_STATE_FAILED;
     device_state_changed(NM_DEVICE(&dev), NM_DEVICE_STATE_FAILED,
                          NM_DEVICE_STATE_PREPARE, NM_DEVICE_STATE_REASON_SSID_NOT_FOUND);
+    assert(dev.priv.ap_wait_failed == 1);
+    /* During FAILED -> DISCONNECTED cleanup, deactivate() skips send_disconnect(). */
+    dev.parent.state = NM_DEVICE_STATE_DISCONNECTED;
+    dev.parent.req = NULL;
     deactivate(NM_DEVICE(&dev));
-    deactivate_async(NM_DEVICE(&dev), &dummy_cancellable, &dev);
     assert(dev.parent.disconnects_sent == 0);
-    assert(mock_idle_callbacks == 1);
     device_state_changed(NM_DEVICE(&dev), NM_DEVICE_STATE_DISCONNECTED,
-                         NM_DEVICE_STATE_FAILED, NM_DEVICE_STATE_REASON_SSID_NOT_FOUND);
+                         NM_DEVICE_STATE_FAILED, NM_DEVICE_STATE_REASON_NONE);
+    assert(dev.priv.ap_wait_assume_id != 0);
+    assert(dev.parent.assumed_calls == 0);
+    assert(assume_idle_cb(assume_idle_ud) == G_SOURCE_REMOVE);
     assert(dev.parent.assumed_calls == 1);
-    assert(dev.priv.ap_wait_active == 0 && dev.priv.ap_wait_deferred_assume == 0);
+    assert(dev.priv.ap_wait_active == 0 && dev.priv.ap_wait_failed == 0 && dev.priv.ap_wait_deferred_assume == 0);
 
-    /* Explicit user disconnect (autoconnect blocked) DOES call Station.Disconnect()
-     * in both deactivate() and deactivate_async() and skips assume. */
-    dev.parent.autoconnect_blocked = NM_DEVICE_AUTOCONNECT_BLOCKED_ALL;
+    /* Queued manual activation C arriving in the FAILED -> DISCONNECTED window
+     * enters PREPARE synchronously inside _set_state_full(DISCONNECTED) and
+     * cancels the idle fallback assume so fallback B never overrides C. */
+    dev.parent.req = &req;
+    dev.parent.state = NM_DEVICE_STATE_PREPARE;
+    dev.parent.assumed_calls = 0;
+    dev.parent.disconnects_sent = 0;
+    mock_now_msec = 36000;
+    assert(act_stage1_prepare(NM_DEVICE(&dev), &fail_reason) == NM_ACT_STAGE_RETURN_POSTPONE);
+    state_changed(&dev, "connected");
+    mock_now_msec = 51000;
+    assert(act_stage1_prepare(NM_DEVICE(&dev), &fail_reason) == NM_ACT_STAGE_RETURN_FAILURE);
+    dev.parent.state = NM_DEVICE_STATE_FAILED;
+    device_state_changed(NM_DEVICE(&dev), NM_DEVICE_STATE_FAILED,
+                         NM_DEVICE_STATE_PREPARE, NM_DEVICE_STATE_REASON_SSID_NOT_FOUND);
+    dev.parent.state = NM_DEVICE_STATE_DISCONNECTED;
+    device_state_changed(NM_DEVICE(&dev), NM_DEVICE_STATE_DISCONNECTED,
+                         NM_DEVICE_STATE_FAILED, NM_DEVICE_STATE_REASON_NONE);
+    assert(dev.priv.ap_wait_assume_id != 0);
+    dev.parent.state = NM_DEVICE_STATE_PREPARE;
+    device_state_changed(NM_DEVICE(&dev), NM_DEVICE_STATE_PREPARE,
+                         NM_DEVICE_STATE_DISCONNECTED, NM_DEVICE_STATE_REASON_NEW_ACTIVATION);
+    assert(dev.priv.ap_wait_assume_id == 0);
+    assert(dev.parent.assumed_calls == 0);
+
+    /* Superseding manual activation C during A's PREPARE wait goes through
+     * DEACTIVATING (NEW_ACTIVATION): clears wait state, deactivate_async()
+     * calls Station.Disconnect() to drop fallback B, unsolicited connects
+     * during DEACTIVATING are ignored, and DISCONNECTED does NOT assume B. */
+    dev.parent.state = NM_DEVICE_STATE_PREPARE;
     dev.parent.disconnects_sent = 0;
     dev.parent.assumed_calls = 0;
-    mock_now_msec = 40000;
+    mock_now_msec = 55000;
     assert(act_stage1_prepare(NM_DEVICE(&dev), &fail_reason) == NM_ACT_STAGE_RETURN_POSTPONE);
     state_changed(&dev, "connected");
     assert(dev.priv.ap_wait_deferred_assume == 1);
-    deactivate(NM_DEVICE(&dev));
-    assert(dev.parent.disconnects_sent == 1);
-    deactivate_async(NM_DEVICE(&dev), &dummy_cancellable, &dev);
-    assert(dev.parent.disconnects_sent == 2);
-    device_state_changed(NM_DEVICE(&dev), NM_DEVICE_STATE_DISCONNECTED,
-                         NM_DEVICE_STATE_PREPARE, NM_DEVICE_STATE_REASON_NONE);
+    dev.parent.state = NM_DEVICE_STATE_DEACTIVATING;
+    device_state_changed(NM_DEVICE(&dev), NM_DEVICE_STATE_DEACTIVATING,
+                         NM_DEVICE_STATE_PREPARE, NM_DEVICE_STATE_REASON_NEW_ACTIVATION);
+    assert(dev.priv.ap_wait_active == 0 && dev.priv.ap_wait_failed == 0 && dev.priv.ap_wait_deferred_assume == 0);
+    state_changed(&dev, "connected");
     assert(dev.parent.assumed_calls == 0);
-    assert(dev.priv.ap_wait_active == 0 && dev.priv.ap_wait_deferred_assume == 0);
+    deactivate_async(NM_DEVICE(&dev), &dummy_cancellable, &dev);
+    assert(dev.parent.disconnects_sent == 1);
+    dev.parent.state = NM_DEVICE_STATE_DISCONNECTED;
+    device_state_changed(NM_DEVICE(&dev), NM_DEVICE_STATE_DISCONNECTED,
+                         NM_DEVICE_STATE_DEACTIVATING, NM_DEVICE_STATE_REASON_NEW_ACTIVATION);
+    assert(dev.priv.ap_wait_assume_id == 0 && dev.parent.assumed_calls == 0);
+
+    /* User canceling profile A via `nmcli connection down` (USER_REQUESTED,
+     * device-level autoconnect NOT blocked) also goes through DEACTIVATING ->
+     * deactivate_async(), calling Station.Disconnect() so iwd does not restart
+     * the canceled join from ap_wait_request_scan(). */
+    dev.parent.state = NM_DEVICE_STATE_PREPARE;
     dev.parent.autoconnect_blocked = 0;
+    dev.parent.disconnects_sent = 0;
+    dev.parent.assumed_calls = 0;
+    mock_now_msec = 60000;
+    assert(act_stage1_prepare(NM_DEVICE(&dev), &fail_reason) == NM_ACT_STAGE_RETURN_POSTPONE);
+    dev.parent.state = NM_DEVICE_STATE_DEACTIVATING;
+    device_state_changed(NM_DEVICE(&dev), NM_DEVICE_STATE_DEACTIVATING,
+                         NM_DEVICE_STATE_PREPARE, NM_DEVICE_STATE_REASON_USER_REQUESTED);
+    deactivate_async(NM_DEVICE(&dev), &dummy_cancellable, &dev);
+    assert(dev.parent.disconnects_sent == 1);
+    dev.parent.state = NM_DEVICE_STATE_DISCONNECTED;
+    device_state_changed(NM_DEVICE(&dev), NM_DEVICE_STATE_DISCONNECTED,
+                         NM_DEVICE_STATE_DEACTIVATING, NM_DEVICE_STATE_REASON_USER_REQUESTED);
+    assert(dev.priv.ap_wait_assume_id == 0 && dev.parent.assumed_calls == 0);
     dummy_station.station_state = &v_st_disconnected;
 
-    /* Once not waiting, unsolicited iwd connect assumes normally. */
+    /* Once not waiting in DISCONNECTED, unsolicited iwd connect assumes normally. */
     state_changed(&dev, "connecting");
     assert(dev.parent.assumed_calls == 1);
 
+    /* Stalled same-AP connecting timeout -> SUPPLICANT_TIMEOUT (NOT SSID_NOT_FOUND),
+     * so deactivate() DOES send Station.Disconnect() instead of assuming a stalled link. */
+    dev.parent.state = NM_DEVICE_STATE_PREPARE;
+    dev.parent.disconnects_sent = 0;
+    dev.parent.assumed_calls = 0;
+    mock_found_ap = &dummy_ap;
+    dummy_station.station_state = &v_st_connecting;
+    dummy_station.connected_network = &v_cn_target;
+    mock_now_msec = 65000;
+    assert(act_stage1_prepare(NM_DEVICE(&dev), &fail_reason) == NM_ACT_STAGE_RETURN_POSTPONE);
+    mock_now_msec = 80000;
+    assert(act_stage1_prepare(NM_DEVICE(&dev), &fail_reason) == NM_ACT_STAGE_RETURN_FAILURE);
+    assert(fail_reason == NM_DEVICE_STATE_REASON_SUPPLICANT_TIMEOUT);
+    dev.parent.state = NM_DEVICE_STATE_FAILED;
+    device_state_changed(NM_DEVICE(&dev), NM_DEVICE_STATE_FAILED,
+                         NM_DEVICE_STATE_PREPARE, NM_DEVICE_STATE_REASON_SUPPLICANT_TIMEOUT);
+    assert(dev.priv.ap_wait_failed == 0);
+    dev.parent.state = NM_DEVICE_STATE_DISCONNECTED;
+    deactivate(NM_DEVICE(&dev));
+    assert(dev.parent.disconnects_sent == 1);
+    device_state_changed(NM_DEVICE(&dev), NM_DEVICE_STATE_DISCONNECTED,
+                         NM_DEVICE_STATE_FAILED, NM_DEVICE_STATE_REASON_NONE);
+    assert(dev.priv.ap_wait_assume_id == 0 && dev.parent.assumed_calls == 0);
+    dummy_station.station_state = &v_st_disconnected;
+
     /* Timeout expiry -> fails with SSID_NOT_FOUND and clears deadline. */
+    dev.parent.state = NM_DEVICE_STATE_PREPARE;
     dev.priv.iwd_autoconnect = 0;
     mock_found_ap = NULL;
     dev.priv.scan_requested = 0;
