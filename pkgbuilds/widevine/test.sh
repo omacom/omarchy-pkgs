@@ -47,6 +47,8 @@ done
 grep -qF "\"version\": \"$pkgver\"" "$pkgdir/opt/WidevineCdm/chromium/manifest.json" || fail "the manifest names pkgver"
 [[ -L $pkgdir/opt/WidevineCdm/firefox/gmp-widevinecdm/system-installed/manifest.json ]] || fail "Firefox's GMP manifest"
 grep -qF 'media.gmp-widevinecdm.enabled", true' "$pkgdir/usr/lib/firefox/browser/defaults/preferences/widevine.js" || fail "Firefox prefs"
+cmp -s "$pkgdir/usr/lib/firefox/browser/defaults/preferences/widevine.js" \
+  "$pkgdir/opt/zen-browser-bin/browser/defaults/preferences/omarchy-widevine.js" || fail "Zen gets the same prefs"
 [[ -f $pkgdir/etc/profile.d/firefox_widevine.sh ]] || fail "Firefox's MOZ_GMP_PATH"
 [[ -f $pkgdir/usr/share/licenses/widevine/LICENSE.widevine ]] || fail "Google's licence from the image"
 [[ ! -e $pkgdir/usr/bin/widevine-fetch && ! -e $pkgdir/usr/lib/systemd ]] || fail "no fetch command or units"
