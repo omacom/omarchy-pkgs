@@ -1,0 +1,116 @@
+#!/usr/bin/python3 -I
+"""Make the camera privacy switch of the Lenovo Yoga Slim 7 14Q8Y11 (83QR) work.
+
+The switch is electronic and does nothing to the camera itself. The kernel
+reports it (gpio-keys, SW_CAMERA_LENS_COVER). While it is engaged, set the
+OV08X40 to its first test pattern: colour bars replace its live output, also in
+the middle of a stream. The camera relay can still show an image it cached
+before: the first frame an app gets can be an old one from the previous use.
+
+This is a software block, for ordinary apps. Any program of the logged-in user
+can reset the control, and one that keeps doing so gets the picture. The camera
+light still follows the stream.
+"""
+
+import fcntl
+import glob
+import os
+import select
+import struct
+import sys
+import time
+
+EVIOCGSW = 0x8008451B  # 8 bytes of switch states
+SW_CAMERA_LENS_COVER = 9
+VIDIOC_G_CTRL = 0xC008561B
+VIDIOC_S_CTRL = 0xC008561C
+V4L2_CID_TEST_PATTERN = 0x009F0903
+OFF, BARS = 0, 1
+
+
+def find_switch():
+    for event in sorted(glob.glob("/sys/class/input/event*")):
+        with open(event + "/device/capabilities/sw", encoding="ascii") as caps:
+            if int(caps.read().split()[-1], 16) >> SW_CAMERA_LENS_COVER & 1:
+                return "/dev/input/" + os.path.basename(event)
+    sys.exit("no camera privacy switch found")
+
+
+def find_sensor():
+    for name in glob.glob("/sys/class/video4linux/v4l-subdev*/name"):
+        with open(name, encoding="ascii") as sensor:
+            if sensor.read().startswith("ov08x40 "):
+                return "/dev/" + name.split("/")[-2]
+    sys.exit("no OV08X40 camera found")
+
+
+def engaged(switch):
+    state = bytearray(8)
+    fcntl.ioctl(switch, EVIOCGSW, state)
+    return bool(int.from_bytes(state, "little") >> SW_CAMERA_LENS_COVER & 1)
+
+
+def pattern(sensor, value=None):
+    request = VIDIOC_G_CTRL if value is None else VIDIOC_S_CTRL
+    data = struct.pack("Ii", V4L2_CID_TEST_PATTERN, value or 0)
+    return struct.unpack("Ii", fcntl.ioctl(sensor, request, data))[1]
+
+
+def follow(blocked, last, get, put):
+    """Bring the sensor in line with the switch; return the pattern now set.
+
+    Opening the switch clears the bars once. After that only an engaged switch
+    is enforced, so a test pattern set on purpose is left alone.
+    """
+    want = BARS if blocked else OFF
+    if want != last or (blocked and get() != want):
+        put(want)
+    return want
+
+
+def watch(switch, sensor, report):
+    """Follow the switch until a device fails."""
+    last = None
+    while True:
+        now = follow(
+            engaged(switch), last, lambda: pattern(sensor), lambda v: pattern(sensor, v)
+        )
+        report("camera " + ("blocked" if now else "open"))
+        last = now
+        # Wake on the switch. While it is engaged, also look once a second
+        # whether a program has reset the control.
+        if select.select([switch], [], [], 1 if now else None)[0]:
+            try:
+                os.read(switch, 4096)
+            except BlockingIOError:
+                pass
+
+
+def main():
+    said = None
+
+    def report(state):
+        nonlocal said
+        if state != said:
+            print(state, flush=True)
+        said = state
+
+    while True:
+        # An error must not leave the camera open: start again at once.
+        try:
+            switch = os.open(find_switch(), os.O_RDONLY | os.O_NONBLOCK)
+            try:
+                sensor = os.open(find_sensor(), os.O_RDWR)
+                try:
+                    watch(switch, sensor, report)
+                finally:
+                    os.close(sensor)
+            finally:
+                os.close(switch)
+        except OSError as error:
+            report(f"trying again: {error}")
+            time.sleep(0.1)
+
+
+if __name__ == "__main__":
+    main()
