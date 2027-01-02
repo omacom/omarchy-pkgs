@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Omarchy Maintainers <maintainers@omarchy.org>
 Date: Fri, 1 Jan 2027 21:05:00 -0800
-Subject: [PATCH] ASoC: qcom: q6apm: Propagate APM_CMD_GRAPH_OPEN errors
+Subject: [PATCH] ASoC: qcom: q6apm: Serialize graph open/close and propagate GRAPH_OPEN errors
 
 q6apm_get_audioreach_graph() inserts the new audioreach_graph into
 apm->graph_idr before sending APM_CMD_GRAPH_OPEN and ignores the return
@@ -11,17 +11,20 @@ to issue SET_MEDIA_FORMAT, GRAPH_PREPARE, and GRAPH_CLOSE commands
 against a graph that never opened, multiplying every 5-second ADSP
 timeout by 3-4x during ALSA probing.
 
-Send APM_CMD_GRAPH_OPEN before publishing the graph in apm->graph_idr,
-free and return ERR_PTR(ret) on failure, and use kref_get_unless_zero()
-under apm->lock so lookups cannot race with teardown in
-q6apm_put_audioreach_graph().
+Serialize the full graph open/close lifecycle with a dedicated
+apm->graph_lock mutex (paired with kref_put_mutex() in
+q6apm_graph_open()/q6apm_graph_close(), preserving the strict
+graph_lock -> apm->lock ordering) so concurrent callers cannot issue
+duplicate APM_CMD_GRAPH_OPEN commands or race open against a closing
+zero-refcount graph, and propagate APM_CMD_GRAPH_OPEN errors cleanly
+before publishing into apm->graph_idr.
 
 Assisted-by: LLM
 ---
-diff --git i/sound/soc/qcom/qdsp6/q6apm.c w/sound/soc/qcom/qdsp6/q6apm.c
-index 080390c..c502141 100644
---- i/sound/soc/qcom/qdsp6/q6apm.c
-+++ w/sound/soc/qcom/qdsp6/q6apm.c
+diff --git a/sound/soc/qcom/qdsp6/q6apm.c b/sound/soc/qcom/qdsp6/q6apm.c
+index dfce9b4..32b386b 100644
+--- a/sound/soc/qcom/qdsp6/q6apm.c
++++ b/sound/soc/qcom/qdsp6/q6apm.c
 @@ -29,6 +29,8 @@ struct apm_graph_mgmt_cmd {
  
  static struct q6apm *g_apm;
@@ -31,30 +34,47 @@ index 080390c..c502141 100644
  int q6apm_send_cmd_sync(struct q6apm *apm, const struct gpr_pkt *pkt,
  			uint32_t rsp_opcode)
  {
-@@ -41,17 +43,17 @@ int q6apm_send_cmd_sync(struct q6apm *apm, const struct gpr_pkt *pkt,
- static struct audioreach_graph *q6apm_get_audioreach_graph(struct q6apm *apm, uint32_t graph_id)
+@@ -42,7 +44,9 @@ static struct audioreach_graph *q6apm_get_audioreach_graph(struct q6apm *apm, ui
  {
  	struct audioreach_graph_info *info;
--	struct audioreach_graph *graph;
+ 	struct audioreach_graph *graph;
 -	int id;
-+	struct audioreach_graph *graph, *existing;
 +	int id, ret;
++
++	mutex_lock(&apm->graph_lock);
  
  	mutex_lock(&apm->lock);
  	graph = idr_find(&apm->graph_idr, graph_id);
-+	if (graph && !kref_get_unless_zero(&graph->refcount))
-+		graph = NULL;
- 	mutex_unlock(&apm->lock);
+@@ -50,17 +54,22 @@ static struct audioreach_graph *q6apm_get_audioreach_graph(struct q6apm *apm, ui
  
--	if (graph) {
--		kref_get(&graph->refcount);
-+	if (graph)
+ 	if (graph) {
+ 		kref_get(&graph->refcount);
++		mutex_unlock(&apm->graph_lock);
  		return graph;
--	}
+ 	}
  
  	info = idr_find(&apm->graph_info_idr, graph_id);
  
-@@ -74,20 +76,33 @@ static struct audioreach_graph *q6apm_get_audioreach_graph(struct q6apm *apm, ui
+-	if (!info)
++	if (!info) {
++		mutex_unlock(&apm->graph_lock);
+ 		return ERR_PTR(-ENODEV);
++	}
+ 
+ 	graph = kzalloc_obj(*graph);
+-	if (!graph)
++	if (!graph) {
++		mutex_unlock(&apm->graph_lock);
+ 		return ERR_PTR(-ENOMEM);
++	}
+ 
+ 	graph->apm = apm;
+ 	graph->info = info;
+@@ -71,23 +80,33 @@ static struct audioreach_graph *q6apm_get_audioreach_graph(struct q6apm *apm, ui
+ 		void *err = graph->graph;
+ 
+ 		kfree(graph);
++		mutex_unlock(&apm->graph_lock);
  		return ERR_CAST(err);
  	}
  
@@ -68,6 +88,7 @@ index 080390c..c502141 100644
  		kfree(graph);
 -		mutex_unlock(&apm->lock);
 -		return ERR_PTR(id);
++		mutex_unlock(&apm->graph_lock);
 +		return ERR_PTR(ret);
  	}
 -	mutex_unlock(&apm->lock);
@@ -76,23 +97,65 @@ index 080390c..c502141 100644
  
 -	q6apm_send_cmd_sync(apm, graph->graph, 0);
 +	mutex_lock(&apm->lock);
-+	existing = idr_find(&apm->graph_idr, graph_id);
-+	if (existing && kref_get_unless_zero(&existing->refcount)) {
-+		mutex_unlock(&apm->lock);
-+		kfree(graph->graph);
-+		kfree(graph);
-+		return existing;
-+	}
 +	id = idr_alloc(&apm->graph_idr, graph, graph_id, graph_id + 1, GFP_KERNEL);
++	mutex_unlock(&apm->lock);
 +	if (id < 0) {
 +		dev_err(apm->dev, "Unable to allocate graph id (%d)\n", graph_id);
-+		mutex_unlock(&apm->lock);
 +		audioreach_graph_mgmt_cmd(graph, APM_CMD_GRAPH_CLOSE);
 +		kfree(graph->graph);
 +		kfree(graph);
++		mutex_unlock(&apm->graph_lock);
 +		return ERR_PTR(id);
 +	}
-+	mutex_unlock(&apm->lock);
++
++	mutex_unlock(&apm->graph_lock);
  
  	return graph;
  }
+@@ -137,6 +156,8 @@ static void q6apm_put_audioreach_graph(struct kref *ref)
+ 
+ 	kfree(graph->graph);
+ 	kfree(graph);
++
++	mutex_unlock(&apm->graph_lock);
+ }
+ 
+ 
+@@ -786,7 +807,7 @@ struct q6apm_graph *q6apm_graph_open(struct device *dev, q6apm_cb cb,
+ free_graph:
+ 	kfree(graph);
+ put_ar_graph:
+-	kref_put(&ar_graph->refcount, q6apm_put_audioreach_graph);
++	kref_put_mutex(&ar_graph->refcount, q6apm_put_audioreach_graph, &apm->graph_lock);
+ 	return ERR_PTR(ret);
+ }
+ EXPORT_SYMBOL_GPL(q6apm_graph_open);
+@@ -796,7 +817,7 @@ int q6apm_graph_close(struct q6apm_graph *graph)
+ 	struct audioreach_graph *ar_graph = graph->ar_graph;
+ 
+ 	graph->ar_graph = NULL;
+-	kref_put(&ar_graph->refcount, q6apm_put_audioreach_graph);
++	kref_put_mutex(&ar_graph->refcount, q6apm_put_audioreach_graph, &ar_graph->apm->graph_lock);
+ 	gpr_free_port(graph->port);
+ 	kfree(graph);
+ 
+@@ -935,6 +956,7 @@ static int apm_probe(gpr_device_t *gdev)
+ 		return -ENOMEM;
+ 
+ 	mutex_init(&apm->lock);
++	mutex_init(&apm->graph_lock);
+ 	apm->dev = dev;
+ 	apm->gdev = gdev;
+ 	init_waitqueue_head(&apm->wait);
+diff --git a/sound/soc/qcom/qdsp6/q6apm.h b/sound/soc/qcom/qdsp6/q6apm.h
+index f706377..92a6542 100644
+--- a/sound/soc/qcom/qdsp6/q6apm.h
++++ b/sound/soc/qcom/qdsp6/q6apm.h
+@@ -60,6 +60,7 @@ struct q6apm {
+ 
+ 	struct mutex cmd_lock;
+ 	struct mutex lock;
++	struct mutex graph_lock;
+ 	uint32_t state;
+ 
+ 	struct list_head widget_list;
