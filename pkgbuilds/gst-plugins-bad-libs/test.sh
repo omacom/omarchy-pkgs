@@ -10,6 +10,8 @@ bash -n "$pkg_dir/PKGBUILD"
 
 (
   pkgbase=""
+  pkgver=""
+  pkgrel=""
   arch=()
   pkgname=()
   # shellcheck disable=SC1091
@@ -19,6 +21,17 @@ bash -n "$pkg_dir/PKGBUILD"
   [[ "${#pkgname[@]}" -eq 6 ]]
   for p in gst-plugins-bad-libs gst-plugins-bad gst-plugin-gtk gst-plugin-hip gst-plugin-va gst-devtools; do
     grep -Fxq "$p" < <(printf '%s\n' "${pkgname[@]}")
+  done
+  mkdir -p "$scratch/root"
+  for p in gst-plugins-bad gst-plugin-gtk gst-plugin-hip gst-plugin-va gst-devtools; do
+    (
+      cd "$scratch"
+      # shellcheck disable=SC2329
+      _install() { :; }
+      depends=()
+      "package_$p"
+      grep -Fxq "gst-plugins-bad-libs=$pkgver-$pkgrel" < <(printf '%s\n' "${depends[@]}")
+    )
   done
   grep -Fq 'patch -Np1 --fuzz=0' "$pkg_dir/PKGBUILD"
   ! grep -Eq 'meson compile -C build -j[0-9]+' "$pkg_dir/PKGBUILD"
@@ -108,6 +121,8 @@ typedef struct {
   int drain_reset_wait_kf;
   int codec_change_checked;
   int element_errors;
+  const char *last_error_domain;
+  const char *last_error_code;
   const char *last_error_msg;
   GstFlowReturn drain_ret;
 } GstVp9Decoder;
@@ -145,6 +160,8 @@ static GstFlowReturn gst_vp9_decoder_drain_internal (GstVp9Decoder * self, gbool
 #define GST_ELEMENT_ERROR(self, dom, code, text_tuple, dbg_tuple) do { \
   (void)dbg_tuple; \
   (self)->element_errors++; \
+  (self)->last_error_domain = #dom; \
+  (self)->last_error_code = #code; \
   (self)->last_error_msg = (const char *) text_tuple; \
 } while (0)
 
@@ -166,6 +183,8 @@ int main (void) {
   assert (self.released == 1);
   assert (self.drained == 1 && self.drain_reset_wait_kf == TRUE);
   assert (self.element_errors == 1);
+  assert (strcmp (self.last_error_domain, "STREAM") == 0);
+  assert (strcmp (self.last_error_code, "FORMAT") == 0);
   assert (strcmp (self.last_error_msg, "VP9 format change requires a keyframe") == 0);
 
   /* 2. Drain returning GST_FLOW_FLUSHING propagates immediately without spurious element error */
