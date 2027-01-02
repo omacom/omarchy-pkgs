@@ -1,0 +1,307 @@
+From: Mac <22130+theontho@users.noreply.github.com>
+Subject: [PATCH 2/3] phy: qcom: qmp-combo: Leave the USB PCS alone in DP-only mode
+
+When a Type-C partner negotiates a four-lane DisplayPort alternate mode
+(pin assignment C or E), qmp_combo_com_init() configures DP_MODE and
+holds the USB3 PCS in reset (SW_USB3PHY_RESET), leaving no SuperSpeed
+PIPE clock available for USB.
+
+However:
+1. qmp_combo_com_init(), qmp_combo_usb_init(), qmp_combo_usb_exit(), and
+   qmp_combo_reconfigure_phy() still accessed or polled the reset-held
+   USB3 PCS in QMPPHY_MODE_DP_ONLY, failing qmp_combo_usb_power_on() with
+   -ETIMEDOUT (-110) and preventing DWC3 from bringing up USB 2.0.
+2. When a Type-C mode switch (e.g. 4-lane DP-only to 2-lane DP+USB3 or
+   USB-only) arrived while dp_powered_on was true, qmp_combo_typec_mux_set()
+   and qmp_combo_usb4_exit() returned early without preserving
+   typec_mode_pending, and qmp_combo_dp_power_off() never replayed the
+   deferred switch when DP powered down.
+3. qmp_combo_usb_power_off() cleared SW_PWRDN while qmp_combo_com_init()
+   only set SW_PWRDN when powering up the common block, so fresh USB3
+   initialization after usb_exit() or DP-only mode while DP kept
+   com_powered_on == true timed out polling PHYSTATUS (-110).
+
+Fix these and coordinate PIPE-clock availability with USB consumers:
+- Skip USB3 PCS SW_PWRDN, power-on, and power-off while in
+  QMPPHY_MODE_DP_ONLY (and avoid powering off the reset-held USB3 PCS
+  when reconfiguring out of QMPPHY_MODE_USB4 without usb4_init_count),
+  preserving init_count and usb_init_count so SuperSpeed powers back up
+  when leaving DP-only mode.
+- Set SW_PWRDN in qmp_combo_usb_power_on() before configuring and
+  starting the USB3/USB4 PCS (mirroring qmp_combo_usb_power_off()), so
+  fresh USB3 initialization after usb_exit() or a DP-only boot while DP
+  keeps com_powered_on == true (dp_init_count > 0) does not time out
+  polling PHYSTATUS on a powered-down PCS (-ETIMEDOUT / -110).
+- Preserve typec_mode/typec_mode_pending when dp_powered_on delays a
+  switch in qmp_combo_typec_mux_set() or qmp_combo_usb4_exit(), and
+  replay the pending mode in qmp_combo_dp_power_off() once DP powers off.
+- Track PIPE-clock unavailability in qmp->usb_pipe_clk_off and notify
+  usb_phy consumers via phy_notify_event(): emit PHY_EVENT_PIPE_CLK_OFF
+  before entering QMPPHY_MODE_DP_ONLY and PHY_EVENT_PIPE_CLK_ON only
+  after QMP has left QMPPHY_MODE_DP_ONLY and powered up the USB3/USB4
+  PCS (or switched mode while uninitialized via qmp_combo_set_idle_mode()).
+  If a PCS power-on timeout leaves qmpphy_mode in a non-DP-only mode with
+  usb_pipe_clk_off still set, repeating that same Type-C mode retries
+  reconfiguration and a subsequent usb_exit()/usb_init() recovery emits
+  PHY_EVENT_PIPE_CLK_ON once the PCS comes up.
+- Implement .validate on qmp_combo_usb_phy_ops returning -EBUSY for
+  SuperSpeed USB modes whenever qmpphy_mode == QMPPHY_MODE_DP_ONLY or
+  usb_pipe_clk_off is set so consumers can query initial state at probe.
+
+Signed-off-by: Mac <22130+theontho@users.noreply.github.com>
+---
+diff --git a/drivers/phy/qualcomm/phy-qcom-qmp-combo.c b/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
+index 7ce0e7c..fdf7191 100644
+--- a/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
++++ b/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
+@@ -2683,6 +2683,7 @@ struct qmp_combo {
+ 	unsigned int usb_init_count;
+ 	/* The USB controller has powered the USB PHY on. */
+ 	bool usb_powered_on;
++	bool usb_pipe_clk_off;
+ 
+ 	struct phy *dp_phy;
+ 	unsigned int dp_aux_cfg;
+@@ -4412,8 +4413,9 @@ static int qmp_combo_com_init(struct qmp_combo *qmp, bool force)
+ 	qphy_clrbits(com, QPHY_V3_DP_COM_SWI_CTRL, 0x03);
+ 	qphy_clrbits(com, QPHY_V3_DP_COM_SW_RESET, SW_RESET);
+ 
+-	qphy_setbits(pcs, cfg->regs[QPHY_PCS_POWER_DOWN_CONTROL],
+-			SW_PWRDN);
++	if (qmp->qmpphy_mode != QMPPHY_MODE_DP_ONLY)
++		qphy_setbits(pcs, cfg->regs[QPHY_PCS_POWER_DOWN_CONTROL],
++			     SW_PWRDN);
+ 
+ 	qmp->com_powered_on = true;
+ 	return 0;
+@@ -4565,6 +4567,32 @@ out_unlock:
+ 	return ret;
+ }
+ 
++static int qmp_combo_reconfigure_phy(struct qmp_combo *qmp,
++				     enum qmpphy_mode new_mode);
++
++static void qmp_combo_notify_usb_pipe(struct qmp_combo *qmp, bool available)
++{
++	bool pipe_off = !available;
++
++	if (qmp->usb_pipe_clk_off == pipe_off)
++		return;
++
++	qmp->usb_pipe_clk_off = pipe_off;
++	if (!qmp->usb_phy)
++		return;
++
++	phy_notify_event(qmp->usb_phy,
++			 available ? PHY_EVENT_PIPE_CLK_ON : PHY_EVENT_PIPE_CLK_OFF,
++			 NULL);
++}
++
++static void qmp_combo_set_idle_mode(struct qmp_combo *qmp,
++				    enum qmpphy_mode new_mode)
++{
++	qmp->qmpphy_mode = new_mode;
++	qmp_combo_notify_usb_pipe(qmp, new_mode != QMPPHY_MODE_DP_ONLY);
++}
++
+ static int qmp_combo_dp_power_off(struct phy *phy)
+ {
+ 	struct qmp_combo *qmp = phy_get_drvdata(phy);
+@@ -4581,6 +4609,26 @@ static int qmp_combo_dp_power_off(struct phy *phy)
+ 
+ 	qmp->dp_powered_on = false;
+ 
++	if (qmp->typec_mode_pending && !qmp->usb4_init_count) {
++		enum qmpphy_mode pending_mode = qmp->typec_mode;
++
++		qmp->typec_mode_pending = false;
++		if (pending_mode != qmp->qmpphy_mode ||
++		    (pending_mode != QMPPHY_MODE_DP_ONLY &&
++		     qmp->usb_pipe_clk_off)) {
++			if (!qmp->init_count) {
++				qmp_combo_set_idle_mode(qmp, pending_mode);
++			} else {
++				int ret = qmp_combo_reconfigure_phy(qmp,
++								    pending_mode);
++				if (ret)
++					dev_err(qmp->dev,
++						"failed to restore Type-C mode %d: %d\n",
++						pending_mode, ret);
++			}
++		}
++	}
++
+ 	mutex_unlock(&qmp->phy_mutex);
+ 
+ 	return 0;
+@@ -4768,6 +4816,14 @@ static int qmp_combo_usb_power_on(struct phy *phy)
+ 		tx_tbl_num = cfg->tx_tbl_num;
+ 	}
+ 
++	/*
++	 * Ensure the PCS is powered up before configuring and starting it:
++	 * qmp_combo_usb_power_off() clears SW_PWRDN, and qmp_combo_com_init()
++	 * skips setting it in DP-only mode or when another consumer (such as
++	 * DP) kept the common block powered on.
++	 */
++	qphy_setbits(pcs, cfg->regs[QPHY_PCS_POWER_DOWN_CONTROL], SW_PWRDN);
++
+ 	qmp_configure(qmp->dev, serdes, serdes_tbl, serdes_tbl_num);
+ 
+ 	/* Tx, Rx, and PCS configurations */
+@@ -4851,10 +4907,13 @@ static int qmp_combo_usb_init(struct phy *phy)
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = qmp_combo_usb_power_on(phy);
+-	if (ret) {
+-		qmp_combo_com_exit(qmp, false);
+-		return ret;
++	if (qmp->qmpphy_mode != QMPPHY_MODE_DP_ONLY) {
++		ret = qmp_combo_usb_power_on(phy);
++		if (ret) {
++			qmp_combo_com_exit(qmp, false);
++			return ret;
++		}
++		qmp_combo_notify_usb_pipe(qmp, true);
+ 	}
+ 
+ 	qmp->usb_init_count++;
+@@ -4876,9 +4935,11 @@ static int qmp_combo_usb_exit(struct phy *phy)
+ 		return 0;
+ 	}
+ 
+-	ret = qmp_combo_usb_power_off(phy);
+-	if (ret)
+-		return ret;
++	if (qmp->qmpphy_mode != QMPPHY_MODE_DP_ONLY) {
++		ret = qmp_combo_usb_power_off(phy);
++		if (ret)
++			return ret;
++	}
+ 
+ 	ret = qmp_combo_com_exit(qmp, false);
+ 	if (ret)
+@@ -4900,6 +4961,7 @@ static int qmp_combo_usb_set_mode(struct phy *phy, enum phy_mode mode, int submo
+ 
+ static int qmp_combo_reconfigure_phy(struct qmp_combo *qmp, enum qmpphy_mode new_mode)
+ {
++	enum qmpphy_mode old_mode = qmp->qmpphy_mode;
+ 	int ret;
+ 
+ 	ret = pm_runtime_resume_and_get(qmp->dev);
+@@ -4907,9 +4969,15 @@ static int qmp_combo_reconfigure_phy(struct qmp_combo *qmp, enum qmpphy_mode new
+ 		return ret;
+ 
+ 	dev_dbg(qmp->dev, "qmp_combo_reconfigure_phy: switching from qmpphy mode %d to %d\n",
+-		qmp->qmpphy_mode, new_mode);
++		old_mode, new_mode);
+ 
+-	if (qmp->usb_init_count || qmp->usb4_init_count)
++	if (new_mode == QMPPHY_MODE_DP_ONLY)
++		qmp_combo_notify_usb_pipe(qmp, false);
++
++	if ((qmp->usb_init_count &&
++	     old_mode != QMPPHY_MODE_DP_ONLY &&
++	     old_mode != QMPPHY_MODE_USB4) ||
++	    qmp->usb4_init_count)
+ 		qmp_combo_usb_power_off(qmp->usb_phy);
+ 
+ 	if (qmp->dp_init_count && qmp->com_powered_on)
+@@ -4941,6 +5009,10 @@ static int qmp_combo_reconfigure_phy(struct qmp_combo *qmp, enum qmpphy_mode new
+ 	    qmp->dp_init_count)
+ 		qmp->cfg->dp_aux_init(qmp);
+ 
++	if (!ret && new_mode != QMPPHY_MODE_DP_ONLY &&
++	    (new_mode != QMPPHY_MODE_USB4 || qmp->usb4_init_count))
++		qmp_combo_notify_usb_pipe(qmp, true);
++
+ out_put:
+ 	pm_runtime_put(qmp->dev);
+ 
+@@ -4993,6 +5065,8 @@ static int qmp_combo_usb4_init(struct phy *phy)
+ 	 */
+ 	WARN_ON(qmp->usb4_init_count++);
+ 
++	qmp_combo_notify_usb_pipe(qmp, true);
++
+ 	return 0;
+ 
+ err_restore:
+@@ -5047,10 +5121,10 @@ static int qmp_combo_usb4_exit(struct phy *phy)
+ 
+ 	if (!qmp->typec_mode_pending)
+ 		return 0;
+-	qmp->typec_mode_pending = false;
+ 
+ 	if (!qmp->init_count) {
+-		qmp->qmpphy_mode = qmp->typec_mode;
++		qmp->typec_mode_pending = false;
++		qmp_combo_set_idle_mode(qmp, qmp->typec_mode);
+ 		return 0;
+ 	}
+ 
+@@ -5059,6 +5133,7 @@ static int qmp_combo_usb4_exit(struct phy *phy)
+ 		return 0;
+ 	}
+ 
++	qmp->typec_mode_pending = false;
+ 	ret = qmp_combo_reconfigure_phy(qmp, qmp->typec_mode);
+ 	if (ret)
+ 		dev_err(qmp->dev, "failed to restore Type-C mode %d: %d\n",
+@@ -5106,12 +5181,28 @@ static int qmp_combo_usb_phy_power_off(struct phy *phy)
+ 	return 0;
+ }
+ 
++static int qmp_combo_usb_validate(struct phy *phy, enum phy_mode mode,
++				  int submode, union phy_configure_opts *opts)
++{
++	struct qmp_combo *qmp = phy_get_drvdata(phy);
++
++	if (mode != PHY_MODE_USB_HOST_SS && mode != PHY_MODE_USB_DEVICE_SS)
++		return 0;
++
++	guard(mutex)(&qmp->phy_mutex);
++	if (qmp->qmpphy_mode == QMPPHY_MODE_DP_ONLY || qmp->usb_pipe_clk_off)
++		return -EBUSY;
++
++	return 0;
++}
++
+ static const struct phy_ops qmp_combo_usb_phy_ops = {
+ 	.init		= qmp_combo_usb_init,
+ 	.exit		= qmp_combo_usb_exit,
+ 	.power_on	= qmp_combo_usb_phy_power_on,
+ 	.power_off	= qmp_combo_usb_phy_power_off,
+ 	.set_mode	= qmp_combo_usb_set_mode,
++	.validate	= qmp_combo_usb_validate,
+ 	.owner		= THIS_MODULE,
+ };
+ 
+@@ -5680,13 +5771,16 @@ static int qmp_combo_typec_mux_set(struct typec_mux_dev *mux, struct typec_mux_s
+ 	}
+ 	qmp->typec_mode_pending = false;
+ 
+-	if (new_mode == qmp->qmpphy_mode && qmp->com_powered_on) {
++	if (new_mode == qmp->qmpphy_mode && qmp->com_powered_on &&
++	    !(new_mode != QMPPHY_MODE_DP_ONLY && qmp->usb_pipe_clk_off)) {
+ 		dev_dbg(qmp->dev, "typec_mux_set: same qmpphy mode, bail out\n");
+ 		return 0;
+ 	}
+ 
+ 	if (qmp->qmpphy_mode != QMPPHY_MODE_USB3_ONLY && qmp->dp_powered_on) {
+ 		dev_dbg(qmp->dev, "typec_mux_set: DP PHY is still in use, delaying switch\n");
++		qmp->typec_mode = new_mode;
++		qmp->typec_mode_pending = true;
+ 		return 0;
+ 	}
+ 
+@@ -5696,7 +5790,7 @@ static int qmp_combo_typec_mux_set(struct typec_mux_dev *mux, struct typec_mux_s
+ 	 * would otherwise program a stale one, e.g. USB3-only for a DP sink.
+ 	 */
+ 	if (!qmp->init_count) {
+-		qmp->qmpphy_mode = new_mode;
++		qmp_combo_set_idle_mode(qmp, new_mode);
+ 		return 0;
+ 	}
+ 
