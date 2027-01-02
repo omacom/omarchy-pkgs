@@ -65,9 +65,13 @@ fi
 mkdir -p "$HOME/.steam"
 ln -sfn "$steamroot" "$HOME/.steam/steam"
 ln -sfn "$steamroot" "$HOME/.steam/root"
-# The arm64 counterpart of the sdk32/sdk64 links steam.sh makes for games
-# that load the Steam API from ~/.steam.
-ln -sfn "$steamroot/linuxarm64" "$HOME/.steam/sdkarm64"
+# Proton and x86 games load steamclient.so through sdk32 and sdk64 even on ARM.
+for arch in 32 64 arm64; do
+  sdk=$HOME/.steam/sdk$arch
+  if [[ ! -e $sdk || -L $sdk ]]; then
+    ln -sfn "$steamroot/linux$arch" "$sdk"
+  fi
+done
 
 # Valve's arm64 client is linked for 4K pages and a 16K-page kernel (Apple
 # Silicon) cannot exec it. There, ask linux-aurora for 4K user pages, which
