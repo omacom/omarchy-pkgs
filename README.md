@@ -344,7 +344,9 @@ a local checkout.
    Passing a retired `pkgbase` removes every entry built from it, split and
    `-debug` packages included, from any architecture no recipe publishes it
    to. Passing a retired split `pkgname` removes only that output while
-   leaving its active sibling untouched. Any `pkgbase` or split `pkgname`
+   leaving its active sibling untouched. A split package that another recipe
+   builds now stays until that recipe's build replaces it. Any `pkgbase` or
+   split `pkgname`
    still published by a recipe on `master` is refused. Package files stay in
    the bucket: nothing references them once the entries are gone.
 

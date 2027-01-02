@@ -14,6 +14,14 @@ gpg --batch --quiet --passphrase "" --quick-gen-key 'Test <t@t>' ed25519 sign 0 
 export GPG_PRIVATE_KEY=$(gpg --batch --armor --export-secret-keys 'Test <t@t>') GPG_PASSPHRASE=""
 unset GNUPGHOME
 
+# The recipes bin/unpublish-plan reads: bar has taken foo-cli over from foo,
+# whose own recipe is gone, and arm-tool only for aarch64.
+export OMARCHY_PKGBUILDS="$T/pkgbuilds"
+mkdir -p "$OMARCHY_PKGBUILDS"/{bar,arm}/.omarchy
+printf 'pkgbase=bar\npkgname=(bar foo-cli)\npkgver=1\npkgrel=1\narch=(x86_64 aarch64)\n' > "$OMARCHY_PKGBUILDS/bar/PKGBUILD"
+printf 'pkgname=arm-tool\npkgver=1\npkgrel=1\narch=(aarch64)\n' > "$OMARCHY_PKGBUILDS/arm/PKGBUILD"
+for r in bar arm; do echo '{"source": "local"}' > "$OMARCHY_PKGBUILDS/$r/.omarchy/package.json"; done
+
 mkpkg() { # mkpkg <base> [second pkgname]
   local d="$T/src/$1"; mkdir -p "$d"; cd "$d"
   {
@@ -66,6 +74,27 @@ fi
 exec "$REAL_RCLONE" "\$@"
 RCLONE_EOF
 chmod +x "$FAKEBIN/rclone"
+
+# A split package another recipe has taken over stays when its old pkgbase is
+# retired, on a channel the new recipe's build has not reached. Also when it is
+# all that is left of that pkgbase.
+mkpkg foo foo-cli >/dev/null
+mkpkg old arm-tool >/dev/null
+stable_entries() { tar -tf "$REMOTE/stable/x86_64/omarchy.db.tar.zst" | grep '/$' | tr -d / | sort | tr '\n' ' '; }
+"$ROOT/bin/publish-artifact" --init --remote "$REMOTE" --mirror stable --arch x86_64 \
+  "$T/src/foo"/*.pkg.tar.zst "$T/src/old"/*.pkg.tar.zst >"$T/out" 2>&1 || fail "stable bootstrap"
+unpub --mirror stable foo && [[ "$(stable_entries)" == "arm-tool-1.0-1 foo-cli-1.0-1 old-1.0-1 " ]] \
+  && pass "retiring a pkgbase keeps a split package another recipe builds now" || fail "taken-over split: $(stable_entries)"
+unpub --mirror stable foo && grep -q 'nothing to remove' "$T/out" && [[ "$(stable_entries)" == "arm-tool-1.0-1 foo-cli-1.0-1 old-1.0-1 " ]] \
+  && pass "re-running with only the taken-over split package left is a no-op" || fail "taken-over re-run: $(stable_entries)"
+unpub --mirror stable old && [[ "$(stable_entries)" == "foo-cli-1.0-1 " ]] \
+  && pass "a split package taken over only for another architecture is removed" || fail "other-arch split: $(stable_entries)"
+printf 'return 1\n' > "$OMARCHY_PKGBUILDS/arm/PKGBUILD"
+"$ROOT/bin/publish-artifact" --remote "$REMOTE" --mirror stable --arch x86_64 "$T/src/foo"/foo-1*.pkg.tar.zst >"$T/out" 2>&1 || fail "stable republish"
+unpub --mirror stable foo && fail "an unreadable recipe should fail closed"
+grep -q 'nothing removed' "$T/out" && [[ "$(stable_entries)" == "foo-1.0-1 foo-cli-1.0-1 " ]] \
+  && pass "an unreadable recipe stops the removal" || fail "unreadable recipe: $(stable_entries)"
+rm -r "$OMARCHY_PKGBUILDS/arm"
 
 # Missing channel directory (rclone lsf rc=3) fails closed.
 if unpub alpha; then
