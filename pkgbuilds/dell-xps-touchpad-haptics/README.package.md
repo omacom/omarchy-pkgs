@@ -26,6 +26,7 @@ dell-xps-touchpad-haptics get
 dell-xps-touchpad-haptics set low
 dell-xps-touchpad-haptics set mid
 dell-xps-touchpad-haptics set high
+dell-xps-touchpad-haptics reset
 ```
 
 Preset levels:
@@ -34,8 +35,11 @@ Preset levels:
 - `mid` = `50`
 - `high` = `100`
 
-Debugging:
+Debugging and recovery:
 
+- if touchpad haptics feel dead after boot (for example after an `i2c_hid_acpi`
+  initialization error such as `-121`), run `dell-xps-touchpad-haptics reset`
+  to unbind and rebind the Synaptics `i2c_hid_acpi` touchpad device
 - level changes are logged by the service when it notices the config change and
   attempts HID gain readback
 - set `DELL_XPS_TOUCHPAD_HAPTICS_DEBUG=1` in `/etc/dell-xps-touchpad-haptics.env`

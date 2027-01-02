@@ -8,9 +8,15 @@ LOW_INTENSITY=10
 MID_INTENSITY=50
 HIGH_INTENSITY=100
 SERVICE_NAME="dell-xps-touchpad-haptics.service"
+I2C_HID_DRIVER_PATH="${DELL_XPS_I2C_HID_DRIVER_PATH:-/sys/bus/i2c/drivers/i2c_hid_acpi}"
+I2C_BUS_DEVICES_PATH="${DELL_XPS_I2C_BUS_DEVICES_PATH:-/sys/bus/i2c/devices}"
+RESET_DELAY="${DELL_XPS_RESET_DELAY:-1}"
+VENDOR_ID="06CB"
+SYNAPTICS_TOKEN="SYNA"
+HID_VENDOR_TOKEN="000006CB"
 
 usage() {
-  printf 'Usage: %s get | set <low|mid|high>\n' "$(basename -- "$0")"
+  printf 'Usage: %s get | set <low|mid|high> | reset\n' "$(basename -- "$0")"
 }
 
 clamp_intensity() {
@@ -91,6 +97,175 @@ service_active() {
   systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null
 }
 
+device_bound_to_other_driver() {
+  local dev=$1
+  local driver_link="$dev/driver"
+  local driver_target=""
+  local expected_driver_dir=""
+  local driver_name=""
+
+  [[ -L $driver_link || -e $driver_link ]] || return 1
+
+  driver_target=$(cd -P -- "$driver_link" 2>/dev/null && printf '%s\n' "$PWD") || return 0
+  expected_driver_dir=$(cd -P -- "$I2C_HID_DRIVER_PATH" 2>/dev/null && printf '%s\n' "$PWD") || expected_driver_dir=""
+  driver_name=${driver_target##*/}
+
+  if [[ -n $expected_driver_dir && $driver_target == "$expected_driver_dir" ]]; then
+    return 1
+  fi
+  if [[ $driver_name == "i2c_hid_acpi" ]]; then
+    return 1
+  fi
+
+  return 0
+}
+
+is_synaptics_i2c_device() {
+  local dev=$1
+  local dev_name meta uevent
+  local -a meta_files=()
+  local -a uevents=()
+
+  dev_name=$(basename -- "$dev")
+  if [[ $dev_name =~ ^i2c-[0-9]+$ ]]; then
+    return 1
+  fi
+  if [[ -f $dev/uevent ]] && grep -Fq "DEVTYPE=i2c_adapter" "$dev/uevent" 2>/dev/null; then
+    return 1
+  fi
+
+  if [[ ${dev_name^^} == *"$VENDOR_ID"* || ${dev_name^^} == *"$SYNAPTICS_TOKEN"* ]]; then
+    return 0
+  fi
+
+  meta_files=(
+    "$dev/name"
+    "$dev/modalias"
+    "$dev/uevent"
+    "$dev/firmware_node/hid"
+    "$dev/firmware_node/modalias"
+    "$dev/firmware_node/uevent"
+  )
+
+  for meta in "${meta_files[@]}"; do
+    if [[ -f $meta ]] && grep -iFq -e "$VENDOR_ID" -e "$SYNAPTICS_TOKEN" "$meta" 2>/dev/null; then
+      return 0
+    fi
+  done
+
+  shopt -s nullglob
+  uevents=(
+    "$dev"/uevent
+    "$dev"/*/uevent
+    "$dev"/*/hidraw/hidraw*/uevent
+    "$dev"/*/hidraw/hidraw*/device/uevent
+    "$dev"/*/input/input*/uevent
+    "$dev"/*/input/input*/device/uevent
+    "$dev"/hidraw/hidraw*/uevent
+    "$dev"/hidraw/hidraw*/device/uevent
+    "$dev"/input/input*/uevent
+    "$dev"/input/input*/device/uevent
+  )
+  shopt -u nullglob
+
+  for uevent in "${uevents[@]}"; do
+    if [[ -f $uevent ]] && grep -iFq "$HID_VENDOR_TOKEN" "$uevent" 2>/dev/null; then
+      return 0
+    fi
+  done
+
+  return 1
+}
+
+write_sysfs() {
+  local path=$1
+  local value=$2
+
+  if (( EUID == 0 )) || [[ -w $path ]]; then
+    printf '%s\n' "$value" >"$path"
+  else
+    sudo tee "$path" >/dev/null <<<"$value"
+  fi
+}
+
+reset_touchpad() {
+  local dev dev_name level
+  local unbind_path="$I2C_HID_DRIVER_PATH/unbind"
+  local bind_path="$I2C_HID_DRIVER_PATH/bind"
+  local -a devices=()
+  local -A seen=()
+  local need_unbind=0
+
+  shopt -s nullglob
+  for dev in "$I2C_HID_DRIVER_PATH"/i2c-*; do
+    [[ -d $dev ]] || continue
+    dev_name=$(basename -- "$dev")
+    if is_synaptics_i2c_device "$dev"; then
+      devices+=("$dev_name")
+      seen[$dev_name]=1
+      need_unbind=1
+    fi
+  done
+
+  for dev in "$I2C_BUS_DEVICES_PATH"/i2c-*; do
+    [[ -d $dev ]] || continue
+    dev_name=$(basename -- "$dev")
+    [[ -n ${seen[$dev_name]:-} ]] && continue
+    if device_bound_to_other_driver "$dev"; then
+      continue
+    fi
+    if is_synaptics_i2c_device "$dev"; then
+      devices+=("$dev_name")
+      seen[$dev_name]=1
+      if [[ -e $I2C_HID_DRIVER_PATH/$dev_name ]]; then
+        need_unbind=1
+      fi
+    fi
+  done
+  shopt -u nullglob
+
+  if (( ${#devices[@]} == 0 )); then
+    printf 'No Synaptics (%s) touchpad found under %s or %s.\n' "$VENDOR_ID" "$I2C_HID_DRIVER_PATH" "$I2C_BUS_DEVICES_PATH" >&2
+    exit 1
+  fi
+
+  if [[ ! -e $bind_path ]] || { (( need_unbind )) && [[ ! -e $unbind_path ]]; }; then
+    printf 'Missing i2c_hid_acpi bind/unbind controls under %s.\n' "$I2C_HID_DRIVER_PATH" >&2
+    exit 1
+  fi
+
+  if (( EUID != 0 )) && { [[ ! -w $bind_path ]] || { (( need_unbind )) && [[ ! -w $unbind_path ]]; }; } && ! command -v sudo >/dev/null 2>&1; then
+    printf 'Root privileges (or sudo) are required to reset %s.\n' "$I2C_HID_DRIVER_PATH" >&2
+    exit 1
+  fi
+
+  for dev_name in "${devices[@]}"; do
+    if [[ -e $I2C_HID_DRIVER_PATH/$dev_name ]]; then
+      printf 'Resetting %s via i2c_hid_acpi unbind/rebind...\n' "$dev_name"
+      if ! write_sysfs "$unbind_path" "$dev_name"; then
+        printf 'Failed to unbind %s via %s.\n' "$dev_name" "$unbind_path" >&2
+        exit 1
+      fi
+      sleep "$RESET_DELAY"
+    else
+      printf 'Binding unbound %s via i2c_hid_acpi...\n' "$dev_name"
+    fi
+    if ! write_sysfs "$bind_path" "$dev_name"; then
+      printf 'Failed to rebind %s via %s.\n' "$dev_name" "$bind_path" >&2
+      exit 1
+    fi
+  done
+
+  level=$(level_for_intensity "$(read_intensity)")
+  if service_active; then
+    printf 'Reset Dell XPS touchpad. %s will reconnect and reapply the %s haptic level; check journalctl -u %s to verify.\n' \
+      "$SERVICE_NAME" "$level" "$SERVICE_NAME"
+  else
+    printf 'Reset Dell XPS touchpad. Start %s to apply the %s haptic level.\n' \
+      "$SERVICE_NAME" "$level"
+  fi
+}
+
 case "${1:-}" in
 get)
   if (( $# != 1 )); then
@@ -115,6 +290,14 @@ set)
   else
     printf 'Set Dell XPS touchpad haptics from %s to %s. Start %s to apply it.\n' "$previous_level" "$(level_for_intensity "$intensity")" "$SERVICE_NAME"
   fi
+  ;;
+reset)
+  if (( $# != 1 )); then
+    usage >&2
+    exit 1
+  fi
+
+  reset_touchpad
   ;;
 --help | -h)
   usage
