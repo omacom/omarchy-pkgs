@@ -1,6 +1,6 @@
 pkgname=aurora-audio
 pkgver=4.1.aurora5
-pkgrel=1
+pkgrel=2
 pkgdesc='Aurora Apple Silicon PipeWire/WirePlumber DSP profiles including M3/M4/M5 and J700'
 arch=('aarch64')
 groups=('omarchy-platform-apple-silicon')
@@ -17,6 +17,9 @@ replaces=('asahi-audio' 'asahi-audio-aurora')
 # - gate-unprotected-j713-j714-speakers.patch: keeps J704/J713/J714 microphone
 #   DSP graphs while gating their speaker routes and disabling their raw speaker
 #   PCMs until matched speaker protection profiles ship.
+# - j456-mic.patch and j456-mic.json: select AUX2 on the four-port M1 iMac.
+#   The 100 Hz high-pass and 40 dB gain come from omacom/omarchy discussion
+#   17887. Limit the mono output and leave other iMac arrays untouched.
 # - j604-mic-low-shelf.patch: aurora-silicon/asahi-audio#51 (5f3564b74536),
 #   adds the 490 Hz +4.5 dB (Q 0.6) low-shelf before the -1 dBFS limiter in
 #   firs/j604/mic.json.
@@ -41,6 +44,8 @@ replaces=('asahi-audio' 'asahi-audio-aurora')
 source=("asahi-audio::git+$url.git#commit=$_commit"
         keep-v1-speaker-graphs.patch
         gate-unprotected-j713-j714-speakers.patch
+        j456-mic.patch
+        j456-mic.json
         j604-mic-low-shelf.patch
         j604-v1-speakers.patch
         j614-v1-speakers.patch
@@ -50,6 +55,8 @@ source=("asahi-audio::git+$url.git#commit=$_commit"
 sha256sums=('SKIP'
             '0ae1f023c01860917be51de7bfc8bb3349a57d9ed6de579d934821de2460eab7'
             'b95f23f72c091be5e112f8fe0e6960f9252684d34b80f9eaa970f8bc02bbed18'
+            'f36eb9059f7b9bac3ed670e5b86d6d59d98932e6b098576065accebb7e69f7df'
+            '4a5608bbbf5093558ee570405fe9ab647a643774ce3f41e01cf09e77e01ea179'
             '4124c9485966db63b3bd5636d98c53a18da9168c87c64c6477d73afa882f92ea'
             '59f22bde90a4673861f1e82afb52a8618887a49fe28a1ee199b1cee39f05539f'
             '7a318b3bb50c1843b296bd1759edd0cc31ed2f47b47368e6bb3c4961a92742b3'
@@ -63,6 +70,7 @@ prepare() {
   patch -p1 -s --fuzz=0 --no-backup-if-mismatch -f < ../j604-mic-low-shelf.patch
   patch -p1 -s --fuzz=0 --no-backup-if-mismatch -f < ../j604-v1-speakers.patch
   patch -p1 -s --fuzz=0 --no-backup-if-mismatch -f < ../j614-v1-speakers.patch
+  patch -p1 -s --fuzz=0 --no-backup-if-mismatch -f < ../j456-mic.patch
 }
 package() {
   # The profile files can be packaged without installing the target audio stack.
@@ -71,6 +79,7 @@ package() {
            'lsp-plugins-lv2' 'triforce-lv2>=0.2.0' 'speakersafetyd' 'speakerguardd')
   # Upstream's Makefile aliases target races j% board installs under parallel make.
   make -j1 -C asahi-audio install DESTDIR="$pkgdir" PREFIX=/usr
+  install -Dm644 j456-mic.json "$pkgdir/usr/share/asahi-audio/j456/mic.json"
   install -Dm644 asahi-audio/LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -Dm644 speakersafetyd-j616.conf "$pkgdir/usr/share/speakersafetyd/apple/j616.conf"
   install -Dm644 speakersafetyd-j604.conf "$pkgdir/usr/share/speakersafetyd/apple/j604.conf"
@@ -461,6 +470,51 @@ for alsa_path, card, dev, expected, label in (
     require(mic_eff.get("node.name") == mic_target == "alsa_input.platform-sound.RawMics",
             f"{label} raw node.name ({mic_eff.get('node.name')!r}) != graph target.object ({mic_target!r})")
 
+# The J456 profile requires three raw channels and publishes one limited mono source.
+j456_path = "/usr/share/asahi-audio/j456/mic.json"
+j456 = json.loads((root / j456_path.lstrip("/")).read_text())
+capture, playback, graph = j456["capture.props"], j456["playback.props"], j456["filter.graph"]
+for route in (
+    {"api.alsa.path": "hw:AppleJ456Mic,0"},
+    {"api.alsa.path": "hw:AppleJ456HPAI,0"},
+    {"api.alsa.path": "hw:2", "alsa.id": "AppleJ456HPAI"},
+    {"api.alsa.path": "hw:12,0", "api.alsa.card.id": "AppleJ456Mic"},
+):
+    raw = {"media.class": "Audio/Source", "audio.channels": 3,
+           "node.name": "alsa_input.platform-audio.2.auto.multichannel-input", **route}
+    eff = require_active_route(raw, j456_path, f"J456 {route}")
+    require(eff.get("node.name") == capture.get("target.object") == "alsa_input.platform-sound.RawMics",
+            f"J456 {route} must target the renamed microphone array")
+    for other in (
+        {**raw, "audio.channels": 2}, {**raw, "media.class": "Audio/Sink"},
+        {**raw, "api.alsa.path": raw["api.alsa.path"].split(",")[0] + ",1"},
+        {k: v.replace("456", "457") if isinstance(v, str) else v for k, v in raw.items()},
+        {"api.alsa.path": "hw:2", "media.class": "Audio/Source", "audio.channels": 3},
+    ):
+        other = effective_alsa_props(alsa_rules, other)
+        require(not any(r["actions"].get("create-filter", {}).get("filter-path") == j456_path
+                        and rule_matches(r, other) for r in dsp_rules), f"unexpected J456 DSP match for {other}")
+require(capture["audio.channels"] == 3 and capture["audio.position"] == ["AUX0", "AUX1", "AUX2"]
+        and is_wp_true(capture["stream.dont-remix"]) and is_wp_true(capture["node.dont-fallback"]),
+        "J456 must preserve the raw channel map")
+require(playback["node.name"] == "effect_output.j456-mic" and playback["media.class"] == "Audio/Source"
+        and playback["audio.channels"] == 1 and playback["audio.position"] == ["MONO"],
+        "J456 must publish a mono microphone")
+nodes = {n["name"]: n for n in graph["nodes"]}
+# PipeWire caps the linear multiplier at 10. Split the 40 dB gain across two stages.
+require(graph["inputs"] == ["select:In 1", "select:In 2", "select:In 3"]
+        and nodes["select"]["control"] == {"Gain 1": 0, "Gain 2": 0, "Gain 3": 10} and nodes["gain"]["control"]["Mult"] == 10,
+        "J456 must apply two 10x gain stages to AUX2 only")
+require(nodes["hpf"]["label"] == "bq_highpass" and nodes["hpf"]["control"]["Freq"] == 100
+        and {link["input"]: link["output"] for link in graph["links"]}
+        == {"hpf:In": "select:Out", "gain:In": "hpf:Out", "lim:in": "gain:Out"},
+        "J456 must high-pass the selected channel before the final gain and limiter")
+lim_ctrl = nodes["lim"]["control"]
+require(graph["outputs"] == ["lim:out"] and nodes["lim"]["plugin"] == "http://lsp-plug.in/plugins/lv2/limiter_mono"
+        and lim_ctrl.get("enabled", 1) == 1 and lim_ctrl["th"] <= 0.892 and lim_ctrl["lk"] > 0
+        and lim_ctrl["boost"] == 0 and lim_ctrl["alr"] == 0 and lim_ctrl.get("g_out", 1) <= 1,
+        "J456 must terminate on the mono limiter")
+
 # Low-power microphones (lpai) stay disabled on both standard Apple*Mic and legacy cards.
 for lp_props, label in (
     ({"alsa.id": "AppleJ314Mic", "alsa.device": 1, "api.alsa.pcm.id": "lpai", "media.class": "Audio/Source"}, "J314 Mic lpai"),
@@ -473,7 +527,7 @@ for lp_props, label in (
     require(not [r for r in dsp_rules if rule_matches(r, lp_eff)], f"{label} must have 0 DSP rules")
 
 # Both standard ("Mac... Microphones") and legacy ("Mac... HPAI" / "Mac... AOP")
-# MacBook mic cards with DSP filters are hidden; iMac cards (no mic DSP graph upstream) stay unhidden.
+# MacBook mic cards with DSP filters are hidden. Leave unrelated iMac cards visible.
 for card_name in ("MacBook Pro J314 Microphones", "MacBook Pro J314 HPAI", "MacBook Neo J700 AOP"):
     dev_eff = effective_alsa_props(alsa_rules, {"device.name": "alsa_card.platform-audio", "api.alsa.card.name": card_name})
     require(is_wp_true(dev_eff.get("asahi.hide-device")), f"mic card {card_name!r} must set asahi.hide-device=true: {dev_eff}")
