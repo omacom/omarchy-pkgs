@@ -102,6 +102,8 @@ for model in romulus13 romulus15; do
 done
 (( $(grep -c '^ConditionFirmware=' "$dropin") == 2 )) || fail "the relay runs on no other machine"
 grep -qx 'DeviceAllow=char-dma_heap rw' "$dropin" || fail "the software ISP can allocate its buffers"
+grep -Fxq 'InaccessiblePaths=-/dev/dma_heap/linux,cma -/dev/dma_heap/reserved' "$dropin" ||
+  fail "the relay skips both CMA heap names"
 ! grep -q '^DeviceAllow=$' "$dropin" || fail "the relay keeps its own device list"
 
 relay="$package_dir/v4l2-relayd-surface-laptop-7.conf"
@@ -156,6 +158,19 @@ grep -q '^unit=v4l2-relayd@surface-laptop-7.service$' "$guard" || fail "the guar
 for error in 'Failed to start streaming' 'allocation failure'; do
   grep -qF "*\"$error\"*" "$guard" || fail "the guard restarts the relay on \"$error\""
 done
+# Exercise the counter without starting the journal reader or restarting the relay.
+(
+  source <(sed -n '/^read_frames() {$/,/^}$/p' "$guard")
+  bufinfo="$scratch/bufinfo"
+  cat >"$bufinfo" <<'EOF_BUFS'
+8294400 02 02 1 system 101 frame-0
+8294400 02 02 1 linux,cma 102 frame-1
+8294400 02 02 1 system 103 display
+8294400 02 02 1 other 104 frame-2
+EOF_BUFS
+  read_frames
+  (( FRAMES == 2 )) || fail "the guard counts only camera frames on the system and CMA heaps"
+)
 unit="$package_dir/surface-laptop-7-camera-guard.service"
 for model in romulus13 romulus15; do
   grep -qx "ConditionFirmware=|device-tree-compatible(microsoft,$model)" "$unit" ||
