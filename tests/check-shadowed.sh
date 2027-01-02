@@ -312,6 +312,8 @@ grep -qF "ghcr.io/archlinux/archlinux:base-devel" "$wf" ||
   fail "check-shadowed.yml must use ghcr.io/archlinux/archlinux:base-devel"
 ! grep -Eq "(^|[[:space:]])archlinux:base-devel" "$wf" ||
   fail "check-shadowed.yml must not reference Docker Hub archlinux:base-devel"
+grep -qF "helpers/upstream-watch.py" "$wf" ||
+  fail "check-shadowed.yml must check the whole tree when helpers/upstream-watch.py changes"
 grep -qF "./bin/check-shadowed -- " "$wf" ||
   fail "check-shadowed.yml must pass -- before package names"
 ! grep -Eq "./bin/check-shadowed.*--arch[[:space:]]+x86_64" "$wf" ||

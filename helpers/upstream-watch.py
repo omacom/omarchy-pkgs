@@ -681,14 +681,14 @@ def follows_upstream_release(package_dir):
 
     Fast-ring recipes in the hourly auto_merge group follow upstream releases,
     so an official rebuild of the same release does not concern them. A held
-    ("sync": false), untracked or unreadable recipe keeps the full comparison.
+    ("sync": false) or untracked recipe keeps the full comparison.
     bin/check-shadowed asks this same question through the CLI.
     """
     meta_dir = package_dir / ".omarchy"
-    try:
-        metadata = json.loads((meta_dir / "package.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    meta_path = meta_dir / "package.json"
+    if not meta_path.is_file():
         return False
+    metadata = json.loads(meta_path.read_text(encoding="utf-8"))
     if not isinstance(metadata, dict):
         return False
     if metadata.get("release_ring") != "fast" or metadata.get("auto_merge") is not True or metadata.get("sync") is False:
