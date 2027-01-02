@@ -1,0 +1,70 @@
+Subject: [PATCH] wifi: mac80211: track late 5 GHz EHT puncturing on 80 MHz links
+
+Some APs add a disabled subchannel bitmap while still advertising the
+full 80 MHz to legacy stations. This violates 802.11be 35.15.1. An EHT
+STA was observed disconnecting on a beacon because this looked like a
+mode downgrade. The same check also runs on (re)association and ML
+reconfiguration responses after link selection.
+
+Accept only valid puncturing on an otherwise unchanged 5 GHz 80 MHz
+EHT link. Pass the advertised bitmap through the normal channel
+request path. Keep scan-time mode selection and generic channel
+compatibility unchanged.
+
+---
+--- a/net/mac80211/mlme.c
++++ b/net/mac80211/mlme.c
+@@ -177,7 +177,42 @@
+ 	/* target chandef is filled in */
+ 	struct cfg80211_chan_def *chandef;
+ };
++
++/*
++ * Some 5 GHz APs start puncturing without narrowing the channel for
++ * non-EHT stations as required by 802.11be 35.15.1. Once we've selected
++ * EHT, follow the valid bitmap rather than dropping the link, but only
++ * if the legacy, EHT and current channels otherwise agree.
++ */
++static bool
++ieee80211_accept_eht_puncturing(struct ieee80211_sub_if_data *sdata,
++				const struct ieee80211_determine_ap_chan_data *data,
++				const struct cfg80211_chan_def *eht)
++{
++	const struct ieee80211_eht_operation_info *info;
++	struct cfg80211_chan_def def = *eht;
++
++	if (!data->cur_chandef ||
++	    data->conn->mode != IEEE80211_CONN_MODE_EHT ||
++	    eht->chan->band != NL80211_BAND_5GHZ || !eht->punctured ||
++	    ieee80211_hw_check(&sdata->local->hw, STRICT) ||
++	    ieee80211_hw_check(&sdata->local->hw, DISALLOW_PUNCTURING))
++		return false;
+ 
++	/* Unknown width encodings can leave the legacy width in place. */
++	info = ieee80211_eht_oper_info(data->elems->eht_operation);
++	if (u8_get_bits(info->control, IEEE80211_EHT_OPER_CHAN_WIDTH) !=
++	    IEEE80211_EHT_OPER_CHAN_WIDTH_80MHZ || info->ccfs1)
++		return false;
++
++	def.punctured = data->cur_chandef->punctured;
++	if (!cfg80211_chandef_identical(&def, data->cur_chandef))
++		return false;
++
++	def.punctured = 0;
++	return cfg80211_chandef_identical(&def, data->chandef);
++}
++
+ struct ieee80211_determine_ap_chan_output {
+ 	/* filled to indicate UHR DBE was used */
+ 	bool dbe_used;
+@@ -391,7 +426,9 @@
+ 			return IEEE80211_CONN_MODE_HE;
+ 		}
+ 
+-		if (!cfg80211_chandef_compatible(chandef, &eht_chandef)) {
++		if (!cfg80211_chandef_compatible(chandef, &eht_chandef) &&
++		    (channel->center_freq != ht_cfreq ||
++		     !ieee80211_accept_eht_puncturing(sdata, data, &eht_chandef))) {
+ 			sdata_info(sdata,
+ 				   "AP EHT information doesn't match HT/VHT/HE, disabling EHT\n");
+ 			return IEEE80211_CONN_MODE_HE;
