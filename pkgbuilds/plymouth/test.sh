@@ -15,6 +15,14 @@ mkdir -p \
   "$scratch/src/plugins/renderers/frame-buffer"
 
 cat >"$scratch/src/libply-splash-core/ply-device-manager.c" <<'__PLY_DM__'
+#define SUBSYSTEM_INPUT "input"
+
+#ifdef HAVE_UDEV
+static void create_devices_from_udev (ply_device_manager_t *manager);
+#endif
+
+static bool create_devices_for_terminal_and_renderer_type (ply_device_manager_t *manager,
+
 struct _ply_device_manager
 {
         ply_event_loop_t                   *loop;
@@ -23,6 +31,11 @@ struct _ply_device_manager
         ply_hashtable_t                    *input_devices;
         ply_terminal_t                     *local_console_terminal;
         const char                         *keymap;
+        ply_list_t                         *keyboards;
+        ply_list_t                         *text_displays;
+        uint32_t                            device_timeout_elapsed : 1;
+        uint32_t                            found_drm_device : 1;
+        uint32_t                            found_fb_device : 1;
 };
 
 static void
@@ -46,6 +59,16 @@ free_devices_from_device_path (ply_device_manager_t *manager,
                                    (void *) device_path,
                                    &key,
                                    &renderer);
+
+        if (renderer == NULL)
+                return;
+
+        free_displays_for_renderer (manager, renderer);
+        free_keyboards_for_renderer (manager, renderer);
+
+        ply_hashtable_remove (manager->renderers, (void *) device_path);
+        free (key);
+
         (void) close;
 }
 
@@ -229,6 +252,29 @@ create_devices_for_terminal_and_renderer_type (ply_device_manager_t *manager,
         if (renderer != NULL) {
                 keyboard = ply_keyboard_new_for_renderer (renderer);
         }
+
+        if (terminal != NULL) {
+                create_text_displays_for_terminal (manager, terminal);
+
+                if (terminal == manager->local_console_terminal) {
+                        manager->local_console_is_text = renderer == NULL;
+                        manager->local_console_managed = true;
+                }
+        }
+
+        if (keyboard != NULL && manager->keyboards_activated) {
+
+static void
+create_devices_from_udev (ply_device_manager_t *manager)
+{
+        ply_trace ("Timeout elapsed, looking for devices from udev");
+
+        create_devices_for_subsystem (manager, SUBSYSTEM_INPUT);
+        create_devices_for_subsystem (manager, SUBSYSTEM_DRM);
+        create_devices_for_subsystem (manager, SUBSYSTEM_FRAME_BUFFER);
+
+        if (manager->found_drm_device || manager->found_fb_device)
+                return;
 }
 __PLY_DM__
 
@@ -414,10 +460,10 @@ udev_device_get_devnode (struct udev_device *dev)
 static struct udev_device *udev_device_unref (struct udev_device *d) { (void) d; return NULL; }
 static struct udev_enumerate *udev_enumerate_unref (struct udev_enumerate *e) { (void) e; return NULL; }
 
-/* Pull in only the patched #ifdef HAVE_UDEV block. */
+/* Pull in only the second #ifdef HAVE_UDEV block (DRM/fbdev helpers). */
 __TEST_FB__
 
-sed -n '/^#ifdef HAVE_UDEV$/,/^#endif$/p' \
+awk '/^#ifdef HAVE_UDEV$/ { block++ } block == 2 { print } block == 2 && /^#endif$/ { exit }' \
   "$scratch/src/libply-splash-core/ply-device-manager.c" >>"$scratch/test_fb_drm.c"
 
 cat >>"$scratch/test_fb_drm.c" <<'__TEST_FB_MAIN__'

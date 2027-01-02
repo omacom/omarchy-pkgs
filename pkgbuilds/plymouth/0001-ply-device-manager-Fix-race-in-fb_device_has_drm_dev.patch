@@ -14,27 +14,50 @@ Check whether the fbdev sysfs name ends in "drmfb" first so DRM-emulated
 framebuffers (appledrmfb, simpledrmdrmfb, etc.) are recognized without
 racing udev DRM enumeration, while keeping udev parent lookup for both
 truncated 16-byte fb_fix_screeninfo.id names (e.g. panel-mipi-dbid) and
-/dev/fb0 fallback when ply_renderer_open() already failed on that exact
-sibling DRM card (including uninitialized DRM cards). If that failed DRM
-card later recovers on a change event, retire its sibling fallback fbdev
-renderer once the DRM renderer opens and transfer local_console_terminal
-so Plymouth does not draw through both renderers.
+fbdev fallback when ply_renderer_open() already failed on that exact
+sibling DRM card (including uninitialized DRM cards). If a DRM card
+fails to open after DeviceTimeout elapsed (outside the timeout DRM pass),
+rescan SUBSYSTEM_FRAME_BUFFER so any sibling *drmfb device that arrived
+before the DRM card is retried immediately. Track which renderer owns
+local_console_terminal so that when a failed DRM card later recovers,
+retiring its sibling fallback fbdev transfers local_console_terminal even
+when another renderer is already open.
 
 Signed-off-by: Hans de Goede <johannes.goede@oss.qualcomm.com>
 ---
 diff --git a/src/libply-splash-core/ply-device-manager.c b/src/libply-splash-core/ply-device-manager.c
-index 016ac33..8acbc4e 100644
+index 016ac33..fe4d521 100644
 --- a/src/libply-splash-core/ply-device-manager.c
 +++ b/src/libply-splash-core/ply-device-manager.c
-@@ -65,6 +65,7 @@ struct _ply_device_manager
+@@ -50,6 +50,8 @@
+ 
+ #ifdef HAVE_UDEV
+ static void create_devices_from_udev (ply_device_manager_t *manager);
++static void create_devices_for_subsystem (ply_device_manager_t *manager,
++                                          const char           *subsystem);
+ #endif
+ 
+ static bool create_devices_for_terminal_and_renderer_type (ply_device_manager_t *manager,
+@@ -65,8 +67,10 @@ struct _ply_device_manager
          ply_event_loop_t                   *loop;
          ply_hashtable_t                    *terminals;
          ply_hashtable_t                    *renderers;
 +        ply_hashtable_t                    *failed_drm_devices;
          ply_hashtable_t                    *input_devices;
          ply_terminal_t                     *local_console_terminal;
++        ply_renderer_t                     *local_console_renderer;
          const char                         *keymap;
-@@ -177,6 +178,78 @@ free_keyboards_for_renderer (ply_device_manager_t *manager,
+         ply_list_t                         *keyboards;
+         ply_list_t                         *text_displays;
+@@ -97,6 +101,7 @@ struct _ply_device_manager
+         uint32_t                            device_timeout_elapsed : 1;
+         uint32_t                            found_drm_device : 1;
+         uint32_t                            found_fb_device : 1;
++        uint32_t                            in_timeout_drm_scan : 1;
+ };
+ 
+ static void
+@@ -177,6 +182,78 @@ free_keyboards_for_renderer (ply_device_manager_t *manager,
          }
  }
  
@@ -113,7 +136,7 @@ index 016ac33..8acbc4e 100644
  static void
  free_devices_from_device_path (ply_device_manager_t *manager,
                                 const char           *device_path,
-@@ -185,6 +258,8 @@ free_devices_from_device_path (ply_device_manager_t *manager,
+@@ -185,6 +262,8 @@ free_devices_from_device_path (ply_device_manager_t *manager,
          void *key = NULL;
          void *renderer = NULL;
  
@@ -122,7 +145,19 @@ index 016ac33..8acbc4e 100644
          ply_hashtable_lookup_full (manager->renderers,
                                     (void *) device_path,
                                     &key,
-@@ -292,33 +367,115 @@ drm_device_in_use (ply_device_manager_t *manager,
+@@ -196,6 +275,11 @@ free_devices_from_device_path (ply_device_manager_t *manager,
+         free_displays_for_renderer (manager, renderer);
+         free_keyboards_for_renderer (manager, renderer);
+ 
++        if (manager->local_console_renderer == renderer) {
++                manager->local_console_renderer = NULL;
++                manager->local_console_managed = false;
++        }
++
+         ply_hashtable_remove (manager->renderers, (void *) device_path);
+         free (key);
+ 
+@@ -292,33 +376,115 @@ drm_device_in_use (ply_device_manager_t *manager,
          return renderer != NULL;
  }
  
@@ -211,13 +246,13 @@ index 016ac33..8acbc4e 100644
 +            (manager->failed_drm_devices == NULL ||
 +             ply_hashtable_get_size (manager->failed_drm_devices) == 0))
 +                return true;
-+
-+        parent = udev_device_get_parent (fb_device);
-+        if (parent == NULL)
-+                return is_drmfb;
  
 -        /* We want to see if the framebuffer is associated with a DRM-capable
 -         * graphics card, if it is, we'll use the DRM device */
++        parent = udev_device_get_parent (fb_device);
++        if (parent == NULL)
++                return is_drmfb;
++
 +        /* Look up the sibling DRM node in udev for both truncated 16-byte
 +         * fb_fix_screeninfo.id names (e.g. panel-mipi-dbid) and *drmfb
 +         * fallback when ply_renderer_open() already failed for that card.
@@ -248,7 +283,7 @@ index 016ac33..8acbc4e 100644
                  struct udev_device *card_device = NULL;
                  const char *card_node;
                  const char *card_path;
-@@ -326,16 +483,30 @@ fb_device_has_drm_device (ply_device_manager_t *manager,
+@@ -326,16 +492,30 @@ fb_device_has_drm_device (ply_device_manager_t *manager,
                  card_path = udev_list_entry_get_name (card_entry);
                  card_device = udev_device_new_from_syspath (manager->udev_context, card_path);
                  card_node = udev_device_get_devnode (card_device);
@@ -284,7 +319,7 @@ index 016ac33..8acbc4e 100644
          udev_enumerate_unref (card_matches);
          return has_drm_device;
  }
-@@ -429,10 +600,16 @@ create_devices_for_udev_device (ply_device_manager_t *manager,
+@@ -429,10 +609,22 @@ create_devices_for_udev_device (ply_device_manager_t *manager,
                                                                                   renderer_type);
                          if (created) {
                                  if (renderer_type == PLY_RENDERER_TYPE_DRM ||
@@ -298,11 +333,17 @@ index 016ac33..8acbc4e 100644
 +                        } else if ((renderer_type == PLY_RENDERER_TYPE_DRM ||
 +                                    renderer_type == PLY_RENDERER_TYPE_SIMPLEDRM) &&
 +                                   !drm_device_in_use (manager, device_path)) {
++                                bool newly_failed = !drm_device_failed (manager, device_path);
++
 +                                mark_drm_device_failed (manager, device_path);
++                                if (newly_failed &&
++                                    manager->device_timeout_elapsed &&
++                                    !manager->in_timeout_drm_scan)
++                                        create_devices_for_subsystem (manager, SUBSYSTEM_FRAME_BUFFER);
                          }
                  }
          }
-@@ -873,6 +1050,7 @@ ply_device_manager_new (const char                *default_tty,
+@@ -873,6 +1065,7 @@ ply_device_manager_new (const char                *default_tty,
  
          manager->terminals = ply_hashtable_new (ply_hashtable_string_hash, ply_hashtable_string_compare);
          manager->renderers = ply_hashtable_new (ply_hashtable_string_hash, ply_hashtable_string_compare);
@@ -310,7 +351,7 @@ index 016ac33..8acbc4e 100644
  
          manager->local_console_terminal = ply_terminal_new (default_tty, manager->keymap);
          ply_terminal_open (manager->local_console_terminal);
-@@ -915,6 +1093,8 @@ ply_device_manager_free (ply_device_manager_t *manager)
+@@ -915,6 +1108,8 @@ ply_device_manager_free (ply_device_manager_t *manager)
          free_renderers (manager);
          ply_hashtable_free (manager->renderers);
  
@@ -319,7 +360,7 @@ index 016ac33..8acbc4e 100644
          free_input_devices (manager);
          ply_hashtable_free (manager->input_devices);
  
-@@ -1085,6 +1265,8 @@ create_devices_for_terminal_and_renderer_type (ply_device_manager_t *manager,
+@@ -1085,6 +1280,8 @@ create_devices_for_terminal_and_renderer_type (ply_device_manager_t *manager,
  {
          ply_renderer_t *renderer = NULL;
          ply_keyboard_t *keyboard = NULL;
@@ -328,7 +369,7 @@ index 016ac33..8acbc4e 100644
  
          if (device_path != NULL)
                  renderer = ply_hashtable_lookup (manager->renderers, (void *) device_path);
-@@ -1106,7 +1288,20 @@ create_devices_for_terminal_and_renderer_type (ply_device_manager_t *manager,
+@@ -1106,7 +1303,24 @@ create_devices_for_terminal_and_renderer_type (ply_device_manager_t *manager,
                                         manager);
          }
  
@@ -338,10 +379,14 @@ index 016ac33..8acbc4e 100644
 +            device_path != NULL) {
 +                const char *fallback_fb = get_failed_drm_fb_device (manager, device_path);
 +                if (fallback_fb != NULL) {
++                        ply_renderer_t *fallback_fb_renderer;
++
 +                        replacing_fallback_fb = strdup (fallback_fb);
++                        fallback_fb_renderer = ply_hashtable_lookup (manager->renderers,
++                                                                     (void *) fallback_fb);
 +                        will_release_local_console = replacing_fallback_fb != NULL &&
-+                                                     ply_hashtable_get_size (manager->renderers) == 1 &&
-+                                                     !manager->local_console_is_text;
++                                                     fallback_fb_renderer != NULL &&
++                                                     fallback_fb_renderer == manager->local_console_renderer;
 +                }
 +        }
 +
@@ -350,7 +395,7 @@ index 016ac33..8acbc4e 100644
              manager->local_console_terminal != NULL &&
              ply_terminal_is_vt (manager->local_console_terminal))
                  terminal = manager->local_console_terminal;
-@@ -1127,8 +1322,10 @@ create_devices_for_terminal_and_renderer_type (ply_device_manager_t *manager,
+@@ -1127,8 +1341,10 @@ create_devices_for_terminal_and_renderer_type (ply_device_manager_t *manager,
                          ply_renderer_free (renderer);
                          renderer = NULL;
  
@@ -362,7 +407,7 @@ index 016ac33..8acbc4e 100644
                  }
  
                  if (renderer != NULL) {
-@@ -1141,12 +1338,25 @@ create_devices_for_terminal_and_renderer_type (ply_device_manager_t *manager,
+@@ -1141,12 +1357,25 @@ create_devices_for_terminal_and_renderer_type (ply_device_manager_t *manager,
                                  ply_renderer_free (renderer);
  
                                  renderer = NULL;
@@ -388,3 +433,21 @@ index 016ac33..8acbc4e 100644
  
          if (renderer != NULL) {
                  keyboard = ply_keyboard_new_for_renderer (renderer);
+@@ -1179,6 +1408,7 @@ create_devices_for_terminal_and_renderer_type (ply_device_manager_t *manager,
+                 if (terminal == manager->local_console_terminal) {
+                         manager->local_console_is_text = renderer == NULL;
+                         manager->local_console_managed = true;
++                        manager->local_console_renderer = renderer;
+                 }
+         }
+ 
+@@ -1251,7 +1481,9 @@ create_devices_from_udev (ply_device_manager_t *manager)
+         ply_trace ("Timeout elapsed, looking for devices from udev");
+ 
+         create_devices_for_subsystem (manager, SUBSYSTEM_INPUT);
++        manager->in_timeout_drm_scan = true;
+         create_devices_for_subsystem (manager, SUBSYSTEM_DRM);
++        manager->in_timeout_drm_scan = false;
+         create_devices_for_subsystem (manager, SUBSYSTEM_FRAME_BUFFER);
+ 
+         if (manager->found_drm_device || manager->found_fb_device)

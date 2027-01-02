@@ -1,9 +1,14 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Regression test:
  * - fb_device_has_drm_device() matches *drmfb without racing udev enumeration,
- *   falls back to /dev/fb0 when a sibling DRM card (even if uninitialized)
- *   failed ply_renderer_open() without affecting unrelated cards, and retires
+ *   falls back to fbdev when a sibling DRM card (even if uninitialized)
+ *   failed ply_renderer_open() without affecting unrelated cards, rescans
+ *   SUBSYSTEM_FRAME_BUFFER if a DRM card fails after DeviceTimeout so a
+ *   previously skipped sibling *drmfb is retried immediately, and retires
  *   that sibling fallback fbdev once the DRM card recovers on a later open.
+ * - local_console_renderer tracks VT ownership so retiring a console-owning
+ *   simpledrm or fallback fbdev renderer transfers local_console_terminal to
+ *   its replacement even when another renderer is already open.
  * - create_devices_for_terminal_and_renderer_type() defers freeing simpledrm
  *   until a replacement DRM renderer succeeds ply_renderer_open(). */
 #include "config.h"
@@ -25,6 +30,9 @@
 #define udev_device_get_parent mock_udev_device_get_parent
 #define udev_device_get_driver mock_udev_device_get_driver
 #define udev_device_get_syspath mock_udev_device_get_syspath
+#define udev_device_get_sysname mock_udev_device_get_sysname
+#define udev_device_get_subsystem mock_udev_device_get_subsystem
+#define udev_device_get_is_initialized mock_udev_device_get_is_initialized
 #define udev_device_get_property_value mock_udev_device_get_property_value
 #define udev_device_new_from_syspath mock_udev_device_new_from_syspath
 #define udev_device_get_devnode mock_udev_device_get_devnode
@@ -84,11 +92,14 @@ static const char *mock_drm_syspath;
 static const char *mock_drm_devnode;
 static const char *mock_drm1_syspath;
 static const char *mock_drm1_devnode;
+static const char *mock_fb1_syspath;
 static const char *mock_render_syspath;
 static const char *mock_render_devnode;
 static const char *mock_dev_syspath;
 static const char *mock_parent_driver;
+static const char *mock_enum_subsystem;
 static int mock_udev_scans;
+static int mock_fb_subsystem_scans;
 static int mock_init_match_calls;
 static int mock_id_path_match_calls;
 static struct udev_device *mock_enum_parent;
@@ -104,6 +115,7 @@ static struct udev_enumerate *mock_enum_obj = (struct udev_enumerate *) (uintptr
 static struct udev_list_entry *mock_render_entry_obj = (struct udev_list_entry *) (uintptr_t) 0x4443;
 static struct udev_list_entry *mock_card0_entry_obj = (struct udev_list_entry *) (uintptr_t) 0x4444;
 static struct udev_list_entry *mock_card1_entry_obj = (struct udev_list_entry *) (uintptr_t) 0x4445;
+static struct udev_list_entry *mock_fb1_entry_obj = (struct udev_list_entry *) (uintptr_t) 0x4446;
 
 static mock_renderer_t *mock_simpledrm_slot;
 static mock_renderer_t *mock_fb0_slot;
@@ -125,7 +137,7 @@ mock_udev_device_get_sysattr_value (struct udev_device *dev, const char *attr)
 static struct udev_device *
 mock_udev_device_get_parent (struct udev_device *dev)
 {
-        if (dev == mock_fb1_dev)
+        if (dev == mock_fb1_dev || dev == mock_card1_dev)
                 return mock_parent1_dev;
         return mock_parent0_dev;
 }
@@ -133,6 +145,8 @@ mock_udev_device_get_parent (struct udev_device *dev)
 static const char *
 mock_udev_device_get_driver (struct udev_device *dev)
 {
+        if (dev == mock_parent1_dev)
+                return "apple-drm";
         assert (dev == mock_parent0_dev);
         return mock_parent_driver;
 }
@@ -140,8 +154,40 @@ mock_udev_device_get_driver (struct udev_device *dev)
 static const char *
 mock_udev_device_get_syspath (struct udev_device *dev)
 {
-        (void) dev;
+        if (dev == mock_card1_dev && mock_drm1_syspath != NULL)
+                return mock_drm1_syspath;
+        if (dev == mock_fb1_dev && mock_fb1_syspath != NULL)
+                return mock_fb1_syspath;
         return mock_dev_syspath;
+}
+
+static const char *
+mock_udev_device_get_sysname (struct udev_device *dev)
+{
+        if (dev == mock_fb0_dev)
+                return "fb0";
+        if (dev == mock_fb1_dev)
+                return "fb1";
+        if (dev == mock_card1_dev)
+                return "card1";
+        if (dev == mock_render_dev)
+                return "renderD128";
+        return "card0";
+}
+
+static const char *
+mock_udev_device_get_subsystem (struct udev_device *dev)
+{
+        if (dev == mock_fb0_dev || dev == mock_fb1_dev)
+                return "graphics";
+        return "drm";
+}
+
+static int
+mock_udev_device_get_is_initialized (struct udev_device *dev)
+{
+        (void) dev;
+        return 1;
 }
 
 static const char *
@@ -157,6 +203,8 @@ static struct udev_device *
 mock_udev_device_new_from_syspath (struct udev *udev, const char *syspath)
 {
         (void) udev;
+        if (mock_fb1_syspath != NULL && strcmp (syspath, mock_fb1_syspath) == 0)
+                return mock_fb1_dev;
         if (mock_render_syspath != NULL && strcmp (syspath, mock_render_syspath) == 0)
                 return mock_render_dev;
         if (mock_drm1_syspath != NULL && strcmp (syspath, mock_drm1_syspath) == 0)
@@ -192,6 +240,7 @@ mock_udev_enumerate_new (struct udev *udev)
 {
         (void) udev;
         mock_enum_parent = NULL;
+        mock_enum_subsystem = NULL;
         return mock_enum_obj;
 }
 
@@ -214,7 +263,8 @@ mock_udev_enumerate_add_match_parent (struct udev_enumerate *e, struct udev_devi
 static int
 mock_udev_enumerate_add_match_subsystem (struct udev_enumerate *e, const char *s)
 {
-        (void) e; (void) s;
+        (void) e;
+        mock_enum_subsystem = s;
         return 0;
 }
 
@@ -232,6 +282,8 @@ mock_udev_enumerate_scan_devices (struct udev_enumerate *e)
 {
         (void) e;
         mock_udev_scans++;
+        if (mock_enum_subsystem != NULL && strcmp (mock_enum_subsystem, "graphics") == 0)
+                mock_fb_subsystem_scans++;
         return 0;
 }
 
@@ -239,6 +291,8 @@ static struct udev_list_entry *
 mock_udev_enumerate_get_list_entry (struct udev_enumerate *e)
 {
         (void) e;
+        if (mock_enum_subsystem != NULL && strcmp (mock_enum_subsystem, "graphics") == 0)
+                return mock_fb1_syspath != NULL ? mock_fb1_entry_obj : NULL;
         if (mock_enum_parent == mock_parent1_dev)
                 return mock_drm1_syspath != NULL ? mock_card1_entry_obj : NULL;
         if (mock_render_syspath != NULL)
@@ -256,6 +310,8 @@ mock_udev_enumerate_unref (struct udev_enumerate *e)
 static const char *
 mock_udev_list_entry_get_name (struct udev_list_entry *entry)
 {
+        if (entry == mock_fb1_entry_obj)
+                return mock_fb1_syspath;
         if (entry == mock_render_entry_obj)
                 return mock_render_syspath;
         if (entry == mock_card1_entry_obj)
@@ -661,6 +717,139 @@ int main (void)
         free_devices_from_device_path (&manager, "/dev/dri/card3", true);
         free (mock_fb0_slot);
         mock_fb0_slot = NULL;
+        assert (manager.local_console_renderer == NULL);
+        assert (manager.local_console_managed == false);
+
+        /* 9. Multi-card legacy-input VT ownership: card3 fails -> /dev/fb0 takes
+         * fake_vt -> a second working DRM card (/dev/dri/card4) opens without a
+         * terminal -> card3 recovers, retires /dev/fb0, and inherits fake_vt even
+         * while card4 stays open. Conversely, if card4 already owns fake_vt,
+         * retiring /dev/fb0 does not steal fake_vt from card4. */
+        mark_drm_device_failed (&manager, "/dev/dri/card3");
+        mock_fb_name = "appledrmfb";
+        mock_drm_syspath = "/sys/devices/platform/soc0/drm/card3";
+        mock_drm_devnode = "/dev/dri/card3";
+        assert (fb_device_has_drm_device (&manager, mock_fb0_dev) == false);
+        assert (create_devices_for_terminal_and_renderer_type (&manager,
+                                                               "/dev/fb0",
+                                                               NULL,
+                                                               PLY_RENDERER_TYPE_FRAME_BUFFER) == true);
+        assert (mock_fb0_slot != NULL && mock_fb0_slot->terminal == fake_vt);
+        assert (manager.local_console_renderer == (ply_renderer_t *) mock_fb0_slot);
+
+        assert (create_devices_for_terminal_and_renderer_type (&manager,
+                                                               "/dev/dri/card4",
+                                                               NULL,
+                                                               PLY_RENDERER_TYPE_DRM) == true);
+        {
+                mock_renderer_t *card4 = ply_hashtable_lookup (manager.renderers, (void *) "/dev/dri/card4");
+                assert (card4 != NULL && card4->terminal == NULL);
+                assert (manager.local_console_renderer == (ply_renderer_t *) mock_fb0_slot);
+                assert (ply_hashtable_get_size (manager.renderers) == 2);
+
+                mock_card3_should_open = true;
+                assert (create_devices_for_terminal_and_renderer_type (&manager,
+                                                                       "/dev/dri/card3",
+                                                                       NULL,
+                                                                       PLY_RENDERER_TYPE_DRM) == true);
+                assert (mock_fb0_slot->deactivated && mock_fb0_slot->closed && mock_fb0_slot->freed);
+                assert (ply_hashtable_lookup (manager.renderers, (void *) "/dev/fb0") == NULL);
+                card3 = ply_hashtable_lookup (manager.renderers, (void *) "/dev/dri/card3");
+                assert (card3 != NULL && card3->terminal == fake_vt);
+                assert (card4->terminal == NULL);
+                assert (manager.local_console_renderer == (ply_renderer_t *) card3);
+                assert (manager.local_console_managed == true);
+                assert (ply_hashtable_get_size (manager.renderers) == 2);
+
+                /* Removing the console owner clears local_console_managed even with card4 alive. */
+                free_devices_from_device_path (&manager, "/dev/dri/card3", true);
+                free (mock_fb0_slot);
+                mock_fb0_slot = NULL;
+                assert (manager.local_console_renderer == NULL);
+                assert (manager.local_console_managed == false);
+                assert (ply_hashtable_get_size (manager.renderers) == 1);
+
+                free_devices_from_device_path (&manager, "/dev/dri/card4", true);
+                assert (ply_hashtable_get_size (manager.renderers) == 0);
+
+                /* Converse: card4 owns fake_vt first; card3 fails -> fb0 gets no VT ->
+                 * card3 recovers and retires fb0 without stealing fake_vt from card4. */
+                assert (create_devices_for_terminal_and_renderer_type (&manager,
+                                                                       "/dev/dri/card4",
+                                                                       NULL,
+                                                                       PLY_RENDERER_TYPE_DRM) == true);
+                card4 = ply_hashtable_lookup (manager.renderers, (void *) "/dev/dri/card4");
+                assert (card4 != NULL && card4->terminal == fake_vt);
+                assert (manager.local_console_renderer == (ply_renderer_t *) card4);
+
+                mark_drm_device_failed (&manager, "/dev/dri/card3");
+                assert (fb_device_has_drm_device (&manager, mock_fb0_dev) == false);
+                assert (create_devices_for_terminal_and_renderer_type (&manager,
+                                                                       "/dev/fb0",
+                                                                       NULL,
+                                                                       PLY_RENDERER_TYPE_FRAME_BUFFER) == true);
+                assert (mock_fb0_slot != NULL && mock_fb0_slot->terminal == NULL);
+                assert (manager.local_console_renderer == (ply_renderer_t *) card4);
+
+                assert (create_devices_for_terminal_and_renderer_type (&manager,
+                                                                       "/dev/dri/card3",
+                                                                       NULL,
+                                                                       PLY_RENDERER_TYPE_DRM) == true);
+                assert (mock_fb0_slot->deactivated && mock_fb0_slot->closed && mock_fb0_slot->freed);
+                card3 = ply_hashtable_lookup (manager.renderers, (void *) "/dev/dri/card3");
+                assert (card3 != NULL && card3->terminal == NULL);
+                assert (manager.local_console_renderer == (ply_renderer_t *) card4);
+
+                free_devices_from_device_path (&manager, "/dev/dri/card3", true);
+                free_devices_from_device_path (&manager, "/dev/dri/card4", true);
+                free (mock_fb0_slot);
+                mock_fb0_slot = NULL;
+        }
+
+        /* 10. Post-DeviceTimeout arrival order: /dev/fb1 (*drmfb) arrives before
+         * /dev/dri/card1 and is initially skipped; when /dev/dri/card1 then fails
+         * ply_renderer_open(), Plymouth rescans SUBSYSTEM_FRAME_BUFFER and opens
+         * /dev/fb1 immediately. Repeated failures do not rescan, and in_timeout_drm_scan
+         * suppresses mid-scan framebuffer rescans. */
+        manager.device_timeout_elapsed = true;
+        manager.in_timeout_drm_scan = false;
+        manager.found_fb_device = 0;
+        mock_fb_name = "appledrmfb";
+        mock_fb1_syspath = "/sys/devices/platform/soc1/graphics/fb1";
+        mock_drm1_syspath = "/sys/devices/platform/soc1/drm/card1";
+        mock_drm1_devnode = "/dev/dri/card1";
+        mock_fb_subsystem_scans = 0;
+
+        /* fb1 arrives first while card1 has not failed yet -> skipped. */
+        assert (create_devices_for_udev_device (&manager, mock_fb1_dev) == false);
+        assert (ply_hashtable_lookup (manager.renderers, (void *) "/dev/fb1") == NULL);
+
+        /* card1 arrives and fails -> records failure and rescans SUBSYSTEM_FRAME_BUFFER -> opens fb1. */
+        assert (create_devices_for_udev_device (&manager, mock_card1_dev) == false);
+        assert (mock_fb_subsystem_scans == 1);
+        assert (manager.found_fb_device == 1);
+        {
+                mock_renderer_t *fb1 = ply_hashtable_lookup (manager.renderers, (void *) "/dev/fb1");
+                assert (fb1 != NULL && fb1->opened && fb1->terminal == fake_vt);
+                assert (manager.local_console_renderer == (ply_renderer_t *) fb1);
+        }
+
+        /* Repeated failure on already-failed card1 does not rescan SUBSYSTEM_FRAME_BUFFER. */
+        assert (create_devices_for_udev_device (&manager, mock_card1_dev) == false);
+        assert (mock_fb_subsystem_scans == 1);
+
+        free_devices_from_device_path (&manager, "/dev/fb1", true);
+        free_devices_from_device_path (&manager, "/dev/dri/card1", true);
+        assert (ply_hashtable_get_size (manager.renderers) == 0);
+        assert (ply_hashtable_get_size (manager.failed_drm_devices) == 0);
+
+        /* During create_devices_from_udev()'s DRM scan, in_timeout_drm_scan avoids mid-scan rescan. */
+        manager.in_timeout_drm_scan = true;
+        assert (create_devices_for_udev_device (&manager, mock_card1_dev) == false);
+        assert (mock_fb_subsystem_scans == 1);
+        assert (ply_hashtable_lookup (manager.renderers, (void *) "/dev/fb1") == NULL);
+        manager.in_timeout_drm_scan = false;
+
         free_failed_drm_devices (&manager);
         ply_hashtable_free (manager.renderers);
         ply_hashtable_free (manager.input_devices);
@@ -668,6 +857,6 @@ int main (void)
         ply_list_free (manager.pixel_displays);
         ply_list_free (manager.text_displays);
 
-        puts ("PASS: fb_device_has_drm_device matches *drmfb without udev race, preserves fbdev fallback on DRM open failure, retires fallback fbdev on DRM recovery, and keeps simpledrm alive across render-only card failures");
+        puts ("PASS: fb_device_has_drm_device matches *drmfb without udev race, rescans fbdev on post-timeout DRM failure, tracks local_console_renderer across multi-card recovery, and keeps simpledrm alive across render-only card failures");
         return 0;
 }
