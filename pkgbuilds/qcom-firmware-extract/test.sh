@@ -904,6 +904,55 @@ printf '%s 0 test\n%s 0 test\n' "$cdsp" "$cdsp_dtb" >"$cdsp_stage/manifest"
   echo "ok - --retire keeps a node's copies unless all of them can go, and repairs the zap shader entry without a manifest"
 )
 
+# The IdeaCentre Mini 01Q8X10's Snapdragon X Plus model ran the Snapdragon X
+# model's tree, and its boot image is built before it first runs its own.
+(
+  mini="$scratch/ideacentre-mini"
+  hamoa=qcom/x1e80100/LENOVO/91B6/qcdxkmsuc8380.mbn
+  purwa=qcom/x1p42100/LENOVO/91B6/qcdxkmsucpurwa.mbn
+  mini_config="$mini/root/etc/mkinitcpio.conf.d/qcom-firmware.conf"
+  # shellcheck disable=SC2329 # Exported callback in the extractor child.
+  omarchy-boot-rebuild() { echo rebuilt >>"$QCOM_FW_ROOT/rebuilds"; }
+  export -f omarchy-boot-rebuild
+  mini_retire() {
+    QCOM_FW_DT_ROOT="$mini/dt" QCOM_FW_FIRMWARE_ROOT="$mini/fw" \
+      QCOM_FW_ROOT="$mini/root" QCOM_FW_TEST_EUID=0 bash "$extractor" --retire >/dev/null
+  }
+  mini_files() { bash -uc 'FILES=(); . "$1" || exit 1; printf "%s\n" "${FILES[@]}"' _ "$mini_config"; }
+  # Sets the tree's root compatibles and its zap shader.
+  mini_tree() {
+    rm -rf "$mini/dt"
+    mkdir -p "$mini/dt/gpu@0/zap-shader"
+    printf '%s\0' "$1" "$2" >"$mini/dt/compatible"
+    printf '%s\0' "$3" >"$mini/dt/gpu@0/zap-shader/firmware-name"
+  }
+  mkdir -p "$mini/root" "$mini/fw/${hamoa%/*}" "$mini/fw/${purwa%/*}"
+  printf 'hamoa' | xz -c >"$mini/fw/$hamoa.xz"
+  printf 'purwa' | xz -c >"$mini/fw/$purwa.xz"
+  both=$(printf '%s\n' "$mini/fw/$hamoa.xz" "$mini/fw/$purwa.xz" | sort)
+
+  mini_tree lenovo,purwa-ideacentre-mini-01q8x10 lenovo,ideacentre-mini-01q8x10 "$purwa"
+  mini_retire
+  [[ $(mini_files | sort) == "$both" && $(wc -l <"$mini/root/rebuilds") -eq 1 ]]
+  # Nothing changes on a second run, so nothing is rebuilt.
+  mini_retire
+  [[ $(wc -l <"$mini/root/rebuilds") -eq 1 ]]
+
+  mini_tree lenovo,hamoa-ideacentre-mini-01q8x10 lenovo,ideacentre-mini-01q8x10 "$hamoa"
+  mini_retire
+  [[ $(mini_files | sort) == "$both" ]]
+
+  # A shader that is not installed is left out, and no other board gets both.
+  rm "$mini/fw/$purwa.xz"
+  mini_retire
+  [[ $(mini_files) == "$mini/fw/$hamoa.xz" ]]
+  printf 'purwa' | xz -c >"$mini/fw/$purwa.xz"
+  mini_tree lenovo,thinkcentre-neo-50q-qc qcom,x1p42100 "$purwa"
+  mini_retire
+  [[ $(mini_files) == "$mini/fw/$purwa.xz" ]]
+  echo "ok - the IdeaCentre Mini's initramfs gets both models' zap shaders, whichever tree runs"
+)
+
 # Minimal ELF32 fixtures with loadable split segments at their actual indices.
 # No real vendor firmware is included. Sizes, not signatures, are under test.
 mdt_u32() {

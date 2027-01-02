@@ -29,7 +29,9 @@ installed under `/usr/lib/firmware/updates/<name>`. The GPU zap shader is
 added to the initramfs through `/etc/mkinitcpio.conf.d/qcom-firmware.conf`.
 If that file has gone when the image is built, for example a copy moved away
 by hand, the image takes the file the kernel would load instead, or leaves the
-shader out, so the build still succeeds. The DSP images are loaded from the root filesystem. What was installed, from
+shader out, so the build still succeeds. On the Lenovo IdeaCentre Mini
+01Q8X10 both models' shaders are added, since its Snapdragon X Plus model ran
+the Snapdragon X model's tree until `linux-omarchy-dtbs` 7.3-231. The DSP images are loaded from the root filesystem. What was installed, from
 where, and its checksum is recorded in
 `/var/lib/omarchy/qcom-firmware/manifest`.
 
