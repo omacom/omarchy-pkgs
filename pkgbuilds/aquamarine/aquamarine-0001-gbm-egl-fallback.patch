@@ -1,0 +1,82 @@
+diff --git a/src/backend/drm/Renderer.cpp b/src/backend/drm/Renderer.cpp
+index 718d79c..2ddfeb2 100644
+--- a/src/backend/drm/Renderer.cpp
++++ b/src/backend/drm/Renderer.cpp
+@@ -387,11 +387,19 @@ Aquamarine::CDRMRenderer::~CDRMRenderer() {
+ 
+     // without EGL_KHR_display_reference, eglTerminate destroys a display that may be shared
+     // with other users of the same device in this process (e.g. the compositor's own EGL state),
+-    // invalidating their contexts. Only terminate when reference tracking is in effect.
+-    if (egl.display && exts.KHR_display_reference)
++    // invalidating their contexts. Only terminate when reference tracking is in effect,
++    // or when this renderer owns a private GBM device that is about to be destroyed.
++    if (egl.display && (exts.KHR_display_reference || gbmDevice))
+         eglTerminate(egl.display);
+ 
+     eglReleaseThread();
++
++    if (gbmDevice) {
++        int fd = gbm_device_get_fd(gbmDevice);
++        gbm_device_destroy(gbmDevice);
++        if (fd >= 0)
++            close(fd);
++    }
+ }
+ 
+ void CDRMRenderer::loadEGLAPI() {
+@@ -578,16 +586,7 @@ SP<CDRMRenderer> CDRMRenderer::attempt(SP<CBackend> backend_, int drmFD) {
+ 
+     renderer->loadEGLAPI();
+ 
+-    if (!renderer->exts.EXT_platform_device) {
+-        backend_->log(AQ_LOG_ERROR, "CDRMRenderer(drm): Can't create renderer, EGL doesn't support EXT_platform_device");
+-        return nullptr;
+-    }
+-
+-    EGLDeviceEXT device = renderer->eglDeviceFromDRMFD(drmFD);
+-    if (device == EGL_NO_DEVICE_EXT) {
+-        backend_->log(AQ_LOG_ERROR, "CDRMRenderer(drm): Can't create renderer, no matching devices found");
+-        return nullptr;
+-    }
++    EGLDeviceEXT device = renderer->exts.EXT_platform_device ? renderer->eglDeviceFromDRMFD(drmFD) : EGL_NO_DEVICE_EXT;
+ 
+     std::vector<EGLint> attrs;
+     if (renderer->exts.KHR_display_reference) {
+@@ -597,7 +596,24 @@ SP<CDRMRenderer> CDRMRenderer::attempt(SP<CBackend> backend_, int drmFD) {
+ 
+     attrs.push_back(EGL_NONE);
+ 
+-    renderer->egl.display = renderer->proc.eglGetPlatformDisplayEXT(EGL_PLATFORM_DEVICE_EXT, device, attrs.data());
++    if (device != EGL_NO_DEVICE_EXT)
++        renderer->egl.display = renderer->proc.eglGetPlatformDisplayEXT(EGL_PLATFORM_DEVICE_EXT, device, attrs.data());
++    else if (renderer->exts.KHR_platform_gbm) {
++        int fd = backend_->reopenDRMNode(drmFD);
++        if (fd < 0)
++            return nullptr;
++
++        renderer->gbmDevice = gbm_create_device(fd);
++        if (!renderer->gbmDevice) {
++            close(fd);
++            return nullptr;
++        }
++
++        renderer->egl.display = renderer->proc.eglGetPlatformDisplayEXT(EGL_PLATFORM_GBM_KHR, renderer->gbmDevice, attrs.data());
++    } else {
++        backend_->log(AQ_LOG_ERROR, "CDRMRenderer(drm): Can't create renderer, no matching devices found");
++        return nullptr;
++    }
+     if (renderer->egl.display == EGL_NO_DISPLAY) {
+         backend_->log(AQ_LOG_ERROR, "CDRMRenderer: fail, eglGetPlatformDisplayEXT failed");
+         return nullptr;
+diff --git a/src/backend/drm/Renderer.hpp b/src/backend/drm/Renderer.hpp
+index 89a01c7..090122a 100644
+--- a/src/backend/drm/Renderer.hpp
++++ b/src/backend/drm/Renderer.hpp
+@@ -160,6 +160,7 @@ namespace Aquamarine {
+             EGLSync    lastBlitSync   = nullptr;
+             int        lastBlitSyncFD = -1;
+         } egl;
++        gbm_device* gbmDevice = nullptr;
+ 
+         CGLTex                                        glTex(Hyprutils::Memory::CSharedPointer<IBuffer> buf);
+         bool readBuffer(Hyprutils::Memory::CSharedPointer<IBuffer> buf, std::span<uint8_t> out, GLenum format = GL_RGBA, uint32_t stride = 0);

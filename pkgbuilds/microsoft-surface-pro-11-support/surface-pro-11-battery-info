@@ -1,0 +1,56 @@
+#!/usr/bin/python3 -I
+"""Publish the Surface Pro 11 EC's battery cycle count for omarchy-battery-status."""
+
+import ctypes
+import fcntl
+from pathlib import Path
+import struct
+import sys
+import tempfile
+
+# linux/surface_aggregator/cdev.h, _IOWR(0xA5, 1, struct ssam_cdev_request)
+SSAM_CDEV_REQUEST = 0xC028A501
+REQUEST = struct.Struct("<BBBBHhQH6xQH6x")
+# drivers/power/supply/surface_battery.c, struct spwr_bix. After the revision
+# and seven u32 fields comes cycle_count. Ignore the remaining fields and strings.
+BIX = struct.Struct("<B28xI86x")
+UNKNOWN = 0xFFFFFFFF
+
+
+def read_cycles(device):
+    reply = ctypes.create_string_buffer(BIX.size)
+    # BAT, target 1, _BIX, main battery, has response, no payload.
+    request = bytearray(REQUEST.pack(2, 1, 2, 1, 1, 0, 0, 0, ctypes.addressof(reply), BIX.size))
+    with open(device, "rb", buffering=0) as dev:
+        fcntl.ioctl(dev.fileno(), SSAM_CDEV_REQUEST, request)
+    status, _, _, _, length = REQUEST.unpack(request)[5:]
+    if status:
+        raise OSError(f"Surface EC returned status {status}")
+    if length != BIX.size:
+        raise ValueError(f"expected {BIX.size} bytes from the EC, got {length}")
+    revision, cycles = BIX.unpack(reply.raw)
+    if revision != 0:
+        raise ValueError(f"unsupported _BIX revision {revision}")
+    return cycles
+
+
+def refresh(device, output):
+    # Keep the last good reading on a transport error. Explicitly unknown
+    # means the old count no longer applies, whereas zero is a valid count.
+    cycles = read_cycles(device)
+    if cycles == UNKNOWN:
+        output.unlink(missing_ok=True)
+        return
+
+    with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
+        path = Path(tmp) / output.name
+        path.write_text(f"{cycles}\n")
+        path.chmod(0o644)
+        path.replace(output)
+
+
+if __name__ == "__main__":
+    try:
+        refresh("/dev/surface/aggregator", Path("/run/surface-pro-11-battery/cycle-count"))
+    except (OSError, ValueError) as error:
+        sys.exit(f"surface-pro-11-battery-info: {error}")

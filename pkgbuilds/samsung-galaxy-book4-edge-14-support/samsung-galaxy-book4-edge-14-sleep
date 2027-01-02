@@ -1,0 +1,87 @@
+#!/bin/bash
+
+# Board-specific systemd sleep hook for the Samsung Galaxy Book4 Edge 14
+# (NP940XMA, X1E-80-100).
+#
+# 1. Unbind the internal USB2 fingerprint controller (a200000.usb, dwc3-qcom)
+#    across suspend and rebind it on resume: leaving it bound across s2idle
+#    triggers xHCI command-ring timeouts ("HC died", ~17 s resume stall) that
+#    drop the EgisTec 1c7a:05a1 reader and break subsequent suspends, and also
+#    keeps vreg_l13b_3p0 / vreg_bob1 active during sleep.
+# 2. Disable power/wakeup on the external USB-C dwc3-qcom controllers
+#    (a600000.usb, a800000.usb) during suspend so dwc3_suspend_common() powers
+#    down their PHYs and drops the XO vote, then restore exact prior wakeup
+#    state on resume.
+
+set -euo pipefail
+
+dt_compat=${GB4_14_SLEEP_DT_COMPAT:-/proc/device-tree/compatible}
+sysfs=${GB4_14_SLEEP_SYSFS:-/sys}
+run_dir=${GB4_14_SLEEP_RUN_DIR:-/run}
+
+[[ -r $dt_compat ]] && grep -qzFx samsung,galaxy-book4-edge-14 "$dt_compat" || exit 0
+
+case "${2:-}" in
+  suspend|hybrid-sleep|suspend-then-hibernate) ;;
+  *) exit 0 ;;
+esac
+
+usb2_dev=a200000.usb
+dwc3_drv="$sysfs/bus/platform/drivers/dwc3-qcom"
+usb_wake_devs=(a600000.usb a800000.usb)
+
+state_usb2="$run_dir/samsung-galaxy-book4-edge-14-sleep-usb2"
+state_wake="$run_dir/samsung-galaxy-book4-edge-14-sleep-usb-wake"
+
+append_unique() {
+  local file=$1 value=$2
+  [[ -f $file ]] && grep -qxF "$value" "$file" && return 0
+  printf '%s\n' "$value" >>"$file"
+}
+
+write_sysfs() {
+  local path=$1 value=$2
+  [[ -w $path ]] && printf '%s\n' "$value" >"$path" 2>/dev/null
+}
+
+pre_suspend() {
+  local dev wake_file current
+  mkdir -p "$run_dir"
+
+  if [[ -e $dwc3_drv/$usb2_dev ]] && write_sysfs "$dwc3_drv/unbind" "$usb2_dev"; then
+    printf '%s\n' "$usb2_dev" >"$state_usb2"
+  fi
+
+  for dev in "${usb_wake_devs[@]}"; do
+    wake_file="$sysfs/bus/platform/devices/$dev/power/wakeup"
+    [[ -r $wake_file && -w $wake_file ]] || continue
+    read -r current <"$wake_file" || continue
+    if [[ $current == "enabled" ]] && write_sysfs "$wake_file" disabled; then
+      append_unique "$state_wake" "$dev"
+    fi
+  done
+}
+
+post_resume() {
+  local dev
+
+  if [[ -r $state_wake ]]; then
+    while IFS= read -r dev; do
+      [[ -n $dev ]] || continue
+      write_sysfs "$sysfs/bus/platform/devices/$dev/power/wakeup" enabled || true
+    done <"$state_wake"
+    rm -f "$state_wake"
+  fi
+
+  if [[ -f $state_usb2 ]]; then
+    if [[ ! -e $dwc3_drv/$usb2_dev ]]; then
+      write_sysfs "$dwc3_drv/bind" "$usb2_dev" || true
+    fi
+    rm -f "$state_usb2"
+  fi
+}
+
+case "${1:-}" in
+  pre) pre_suspend ;;
+  post) post_resume ;;
+esac

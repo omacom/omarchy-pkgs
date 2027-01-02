@@ -1,0 +1,229 @@
+From: Marcelo Alcantara <maralc@gmail.com>
+Subject: [PATCH] drm: ignore connectors flagged non-desktop
+
+DRM connectors whose "non-desktop" property is non-zero (such as VR
+headsets and MacBook Pro Touch Bars exposed by adpdrm/panel-summit or
+appletbdrm) are not desktop console outputs. Binding them in clone/scaled
+mode shrinks the terminal grid to the auxiliary panel's width (e.g. 4
+columns for a 60x2008 Touch Bar) and scans out terminal text onto it.
+
+Skip connected connectors where the DRM "non-desktop" property is
+non-zero during hotplug enumeration so the device drops DRM master when
+it has no desktop connectors. Fail closed (with bounded retry via
+vt_timer without forcing redundant modesets on healthy displays) if
+reading connector properties fails, and reacquire DRM master in
+drm_video_hotplug() before probing/modesetting if a desktop monitor is
+later plugged into a card that previously dropped master.
+
+--- a/src/video/drm_shared.c
++++ b/src/video/drm_shared.c
+@@ -825,6 +825,36 @@
+ 	log_warn("display does not support DPMS");
+ 	/* For drm, DPMS_UNKNOWN means unsupported */
+ 	return DPMS_UNKNOWN;
++}
++
++static int drm_is_non_desktop(int fd, drmModeConnector *conn)
++{
++	int i;
++	int err = 0;
++	drmModePropertyRes *prop;
++
++	if (conn->count_props <= 0)
++		return 0;
++	if (!conn->props || !conn->prop_values)
++		return -EINVAL;
++
++	for (i = 0; i < conn->count_props; ++i) {
++		prop = drmModeGetProperty(fd, conn->props[i]);
++		if (!prop) {
++			if (!err)
++				err = errno ? -errno : -EIO;
++			log_error("cannot get DRM property (%d): %m", errno);
++			continue;
++		}
++
++		if (!strcmp(prop->name, "non-desktop")) {
++			int non_desktop = conn->prop_values[i] != 0;
++			drmModeFreeProperty(prop);
++			return non_desktop;
++		}
++		drmModeFreeProperty(prop);
++	}
++	return err;
+ }
+ 
+ int drm_display_set_dpms(struct display *disp, enum display_dpms dpms)
+@@ -1232,14 +1262,18 @@
+ 	}
+ }
+ 
++static int drm_video_wake_up_internal(struct video *video, bool arm_retry_on_prop_err,
++				      bool force_modeset);
++
+ static void vt_timeout(struct ev_timer *timer, uint64_t exp, void *data)
+ {
+ 	struct video *video = data;
+ 	struct drm_video *vdrm = video->data;
+ 	struct display *disp;
+ 	int r;
++	bool force_modeset = !vdrm->master || dlist_empty(&video->displays);
+ 
+-	r = drm_video_wake_up(video);
++	r = drm_video_wake_up_internal(video, false, force_modeset);
+ 	if (!r) {
+ 		ev_timer_update(vdrm->vt_timer, NULL);
+ 		dlist_for_each_entry(disp, &video->displays, list)
+@@ -1499,7 +1533,8 @@
+ 	return;
+ }
+ 
+-int drm_video_hotplug(struct video *video, bool read_dpms, bool modeset)
++static int drm_video_hotplug_internal(struct video *video, bool read_dpms, bool modeset,
++				      int *prop_err_out)
+ {
+ 	struct drm_video *vdrm = video->data;
+ 	drmModeRes *res;
+@@ -1507,17 +1542,27 @@
+ 	struct display *disp;
+ 	struct drm_display *ddrm;
+ 	int ret, i, dpms;
++	int prop_err = 0;
+ 	struct dlist *tmp;
+ 	bool needs_modeset = modeset;
+ 
++	if (prop_err_out)
++		*prop_err_out = 0;
++
+ 	if (!video_is_awake(video) || !video_need_hotplug(video))
+ 		return 0;
+ 
+ 	log_debug("DRM hotplug for device %s", vdrm->name);
+ 
++	ret = set_drm_master(vdrm);
++	if (ret)
++		return ret;
++
+ 	res = drmModeGetResources(vdrm->fd);
+ 	if (!res) {
+ 		log_err("cannot retrieve drm resources");
++		if (dlist_empty(&video->displays))
++			drop_drm_master(vdrm);
+ 		return -EACCES;
+ 	}
+ 
+@@ -1528,6 +1573,7 @@
+ 
+ 	for (i = 0; i < res->count_connectors; ++i) {
+ 		bool found = false;
++		int non_desktop;
+ 
+ 		conn = drmModeGetConnector(vdrm->fd, res->connectors[i]);
+ 		if (!conn)
+@@ -1536,6 +1582,18 @@
+ 			drmModeFreeConnector(conn);
+ 			continue;
+ 		}
++		non_desktop = drm_is_non_desktop(vdrm->fd, conn);
++		if (non_desktop > 0) {
++			log_debug("ignoring non-desktop connector %u", conn->connector_id);
++			drmModeFreeConnector(conn);
++			continue;
++		}
++		if (non_desktop < 0) {
++			log_warn("cannot read non-desktop property for connector %u (%d); retrying",
++				 conn->connector_id, non_desktop);
++			if (!prop_err)
++				prop_err = non_desktop;
++		}
+ 
+ 		dlist_for_each_entry(disp, &video->displays, list)
+ 		{
+@@ -1552,7 +1610,7 @@
+ 				break;
+ 			}
+ 
+-			if (read_dpms) {
++			if (read_dpms && non_desktop == 0) {
+ 				dpms = drm_get_dpms(vdrm->fd, conn);
+ 				if (dpms != disp->dpms) {
+ 					log_debug("DPMS state for display %p changed", disp);
+@@ -1563,7 +1621,7 @@
+ 			break;
+ 		}
+ 
+-		if (!found) {
++		if (!found && non_desktop == 0) {
+ 			needs_modeset = true;
+ 			bind_display(video, res, conn);
+ 		}
+@@ -1580,6 +1638,11 @@
+ 	if (dlist_empty(&video->displays)) {
+ 		// If there are no display available, drop drm master
+ 		drop_drm_master(vdrm);
++		if (prop_err) {
++			if (prop_err_out)
++				*prop_err_out = prop_err;
++			return prop_err;
++		}
+ 		goto finish_hotplug;
+ 	}
+ 
+@@ -1592,15 +1655,26 @@
+ 	{
+ 		display_ready(disp);
+ 	}
++	if (prop_err) {
++		if (prop_err_out)
++			*prop_err_out = prop_err;
++		return prop_err;
++	}
+ 
+ finish_hotplug:
+ 	video->flags &= ~VIDEO_HOTPLUG;
+ 	return 0;
+ }
+ 
+-int drm_video_wake_up(struct video *video)
++int drm_video_hotplug(struct video *video, bool read_dpms, bool modeset)
+ {
+-	int ret;
++	return drm_video_hotplug_internal(video, read_dpms, modeset, NULL);
++}
++
++static int drm_video_wake_up_internal(struct video *video, bool arm_retry_on_prop_err,
++				      bool force_modeset)
++{
++	int ret, prop_err = 0;
+ 	struct drm_video *vdrm = video->data;
+ 
+ 	ret = set_drm_master(vdrm);
+@@ -1608,13 +1682,26 @@
+ 		return ret;
+ 
+ 	video->flags |= VIDEO_AWAKE | VIDEO_HOTPLUG;
+-	ret = drm_video_hotplug(video, true, true);
+-	if (ret)
++	ret = drm_video_hotplug_internal(video, true, force_modeset, &prop_err);
++	if (ret) {
++		if (prop_err && ret == prop_err) {
++			if (arm_retry_on_prop_err) {
++				drm_video_arm_vt_timer(video);
++				return 0;
++			}
++			return ret;
++		}
+ 		drop_drm_master(vdrm);
++	}
+ 
+ 	return ret;
+ }
+ 
++int drm_video_wake_up(struct video *video)
++{
++	return drm_video_wake_up_internal(video, true, true);
++}
++
+ void drm_video_sleep(struct video *video)
+ {
+ 	struct drm_video *vdrm = video->data;

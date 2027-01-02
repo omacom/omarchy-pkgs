@@ -1,0 +1,385 @@
+From 21016a33b07b798dd2bbcbe4740843bd53e18182 Mon Sep 17 00:00:00 2001
+From: Dylan Ironside <ironside.dylan26@gmail.com>
+Date: Fri, 18 Dec 2026 00:12:04 -0600
+Subject: [PATCH] Linux: filter hwmon temp inputs and select Apple Silicon CPU
+ sensor
+
+---
+ src/linux/btop_collect.cpp |  33 ++++++---
+ src/linux/cpu_sensors.hpp  | 136 +++++++++++++++++++++++++++++++++++++
+ tests/CMakeLists.txt       |   2 +-
+ tests/cpu_sensors.cpp      | 114 +++++++++++++++++++++++++++++++
+ 4 files changed, 273 insertions(+), 12 deletions(-)
+ create mode 100644 src/linux/cpu_sensors.hpp
+ create mode 100644 tests/cpu_sensors.cpp
+
+diff --git a/src/linux/btop_collect.cpp b/src/linux/btop_collect.cpp
+index cf16e74..e96514c 100644
+--- a/src/linux/btop_collect.cpp
++++ b/src/linux/btop_collect.cpp
+@@ -55,6 +55,7 @@ tab-size = 4
+ #include "../btop_log.hpp"
+ #include "../btop_shared.hpp"
+ #include "../btop_tools.hpp"
++#include "cpu_sensors.hpp"
+ 
+ #if defined(GPU_SUPPORT)
+ 	#include "agx_stats.hpp"
+@@ -564,19 +565,19 @@ namespace Cpu {
+ 				for (const auto& path : search_paths) {
+ 					const string pname = readfile(path / "name", path.filename());
+ 					for (const auto & file : fs::directory_iterator(path)) {
+-						const string file_suffix = "input";
+-						const int file_id = atoi(file.path().filename().c_str() + 4); // skip "temp" prefix
+-						string file_path = file.path();
++						const string fname = file.path().filename();
++						const string file_path = file.path();
+ 
+-						if (!file_path.contains(file_suffix) or file_path.contains("nvme")) {
++						if (not Cpu::Sensors::is_hwmon_temp_input(fname) or file_path.contains("nvme")) {
+ 							continue;
+ 						}
+ 
+-						const string basepath = file_path.erase(file_path.find(file_suffix), file_suffix.length());
++						const int file_id = atoi(fname.c_str() + 4); // skip "temp" prefix
++						const string basepath = file_path.substr(0, file_path.size() - 5); // strip trailing "input"
+ 						const string label = readfile(fs::path(basepath + "label"), "temp" + to_string(file_id));
+ 						const string sensor_name = pname + "/" + label;
+-						const int64_t temp = stol(readfile(fs::path(basepath + "input"), "0")) / 1000;
+-						const int64_t crit = stol(readfile(fs::path(basepath + "crit"), "95000")) / 1000;
++						const int64_t temp = Cpu::Sensors::parse_millidegree_celsius(readfile(fs::path(basepath + "input"), "")).value_or(0);
++						const int64_t crit = Cpu::Sensors::parse_millidegree_celsius(readfile(fs::path(basepath + "crit"), "")).value_or(95);
+ 
+ 						found_sensors[sensor_name] = Sensor { fs::path(basepath + "input"), temp, crit };
+ 
+@@ -599,7 +600,7 @@ namespace Cpu {
+ 					if (not fs::exists(basepath / "temp")) continue;
+ 					const string label = readfile(basepath / "type", "temp" + to_string(i));
+ 					const string sensor_name = "thermal" + to_string(i) + "/" + label;
+-					const int64_t temp = stol(readfile(basepath / "temp", "0")) / 1000;
++					const int64_t temp = Cpu::Sensors::parse_millidegree_celsius(readfile(basepath / "temp", "")).value_or(0);
+ 
+ 					int64_t high = 0;
+ 					int64_t crit = 0;
+@@ -607,7 +608,7 @@ namespace Cpu {
+ 						const string trip_type = readfile(basepath / fmt::format("trip_point_{}_type", ii));
+ 						if (not is_in(trip_type, "high", "critical")) continue;
+ 						auto& val = (trip_type == "high" ? high : crit);
+-						val = stol(readfile(basepath / fmt::format("trip_point_{}_temp", ii), "0")) / 1000;
++						val = Cpu::Sensors::parse_millidegree_celsius(readfile(basepath / fmt::format("trip_point_{}_temp", ii), "")).value_or(0);
+ 					}
+ 					if (high < 1) high = 80;
+ 					if (crit < 1) crit = 95;
+@@ -629,6 +630,12 @@ namespace Cpu {
+ 			});
+ 		}
+ 
++		if (cpu_sensor.empty() and not found_sensors.empty()) {
++			if (const auto apple_sensor = Cpu::Sensors::select_apple_silicon_cpu_sensor(found_sensors)) {
++				cpu_sensor = *apple_sensor;
++			}
++		}
++
+ 		if (cpu_sensor.empty() and not found_sensors.empty()) {
+ 			for (const auto& [name, sensor] : found_sensors) {
+ 				if (str_to_lower(name).contains("cpu") or str_to_lower(name).contains("k10temp")) {
+@@ -650,7 +657,9 @@ namespace Cpu {
+ 
+ 		const auto& cpu_sensor = (not Config::getS("cpu_sensor").empty() and found_sensors.contains(Config::getS("cpu_sensor")) ? Config::getS("cpu_sensor") : Cpu::cpu_sensor);
+ 
+-		found_sensors.at(cpu_sensor).temp = stol(readfile(found_sensors.at(cpu_sensor).path, "0")) / 1000;
++		if (const auto temp = Cpu::Sensors::parse_millidegree_celsius(readfile(found_sensors.at(cpu_sensor).path, ""))) {
++			found_sensors.at(cpu_sensor).temp = *temp;
++		}
+ 		current_cpu.temp.at(0).push_back(found_sensors.at(cpu_sensor).temp);
+ 		current_cpu.temp_max = found_sensors.at(cpu_sensor).crit;
+ 		if (current_cpu.temp.at(0).size() > 20) current_cpu.temp.at(0).pop_front();
+@@ -658,7 +667,9 @@ namespace Cpu {
+ 		if (Config::getB("show_coretemp") and not cpu_temp_only) {
+ 			for (vector<string_view> done; const auto& sensor : core_sensors) {
+ 				if (v_contains(done, sensor)) continue;
+-				found_sensors.at(sensor).temp = stol(readfile(found_sensors.at(sensor).path, "0")) / 1000;
++				if (const auto temp = Cpu::Sensors::parse_millidegree_celsius(readfile(found_sensors.at(sensor).path, ""))) {
++					found_sensors.at(sensor).temp = *temp;
++				}
+ 				done.push_back(sensor);
+ 			}
+ 			for (const auto& [core, temp] : core_mapping) {
+diff --git a/src/linux/cpu_sensors.hpp b/src/linux/cpu_sensors.hpp
+new file mode 100644
+index 0000000..dee68db
+--- /dev/null
++++ b/src/linux/cpu_sensors.hpp
+@@ -0,0 +1,136 @@
++/* Copyright 2021 Aristocratos (jakob@qvantnet.com)
++
++   Licensed under the Apache License, Version 2.0 (the "License");
++   you may not use this file except in compliance with the License.
++   You may obtain a copy of the License at
++
++	   http://www.apache.org/licenses/LICENSE-2.0
++
++   Unless required by applicable law or agreed to in writing, software
++   distributed under the License is distributed on an "AS IS" BASIS,
++   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++   See the License for the specific language governing permissions and
++   limitations under the License.
++
++indent = tab
++tab-size = 4
++*/
++
++#pragma once
++
++#include <array>
++#include <charconv>
++#include <cstdint>
++#include <limits>
++#include <optional>
++#include <string>
++#include <string_view>
++
++namespace Cpu::Sensors {
++
++	//? Matches strict Linux hwmon temperature input filenames: "temp<digits>_input".
++	//? Rejects non-temperature channels (in*_input, curr*_input, power*_input, fan*_input)
++	//? and short filenames so skipping the 4-byte "temp" prefix is always safe.
++	[[nodiscard]] inline auto is_hwmon_temp_input(std::string_view filename) -> bool {
++		constexpr std::string_view prefix = "temp";
++		constexpr std::string_view suffix = "_input";
++		if (filename.size() <= prefix.size() + suffix.size()) return false;
++		if (not filename.starts_with(prefix) or not filename.ends_with(suffix)) return false;
++
++		const auto digits = filename.substr(prefix.size(), filename.size() - prefix.size() - suffix.size());
++		for (const char ch : digits) {
++			if (ch < '0' or ch > '9') return false;
++		}
++		return true;
++	}
++
++	//? Parses a sysfs millidegree Celsius reading (e.g. "65436\n") into whole degrees Celsius.
++	//? Returns nullopt on empty/unreadable (-ENODATA) or non-numeric content without throwing.
++	[[nodiscard]] inline auto parse_millidegree_celsius(std::string_view raw) -> std::optional<std::int64_t> {
++		while (not raw.empty() and (raw.front() == ' ' or raw.front() == '\t' or raw.front() == '\n' or raw.front() == '\r')) {
++			raw.remove_prefix(1);
++		}
++		while (not raw.empty() and (raw.back() == ' ' or raw.back() == '\t' or raw.back() == '\n' or raw.back() == '\r')) {
++			raw.remove_suffix(1);
++		}
++		if (raw.empty()) return std::nullopt;
++
++		std::int64_t milli = 0;
++		const char* const begin = raw.data();
++		const char* const end = begin + raw.size();
++		const auto [ptr, ec] = std::from_chars(begin, end, milli);
++		if (ec != std::errc{} or ptr != end) return std::nullopt;
++		return milli / 1000;
++	}
++
++	[[nodiscard]] inline auto parse_thermal_zone_index(std::string_view sensor_name, std::string_view expected_type) -> std::optional<int> {
++		constexpr std::string_view prefix = "thermal";
++		if (not sensor_name.starts_with(prefix)) return std::nullopt;
++		const auto slash = sensor_name.find('/');
++		if (slash == std::string_view::npos or slash <= prefix.size()) return std::nullopt;
++		if (sensor_name.substr(slash + 1) != expected_type) return std::nullopt;
++
++		const auto idx_sv = sensor_name.substr(prefix.size(), slash - prefix.size());
++		int idx = 0;
++		const auto [ptr, ec] = std::from_chars(idx_sv.data(), idx_sv.data() + idx_sv.size(), idx);
++		if (ec != std::errc{} or ptr != idx_sv.data() + idx_sv.size() or idx < 0) return std::nullopt;
++		return idx;
++	}
++
++	//? Deterministically selects the best Apple Silicon CPU / SoC die temperature sensor from
++	//? Cpu::found_sensors, preferring SMC-filtered die channels over raw unsmoothed apple_pmp
++	//? peak hotspot readings (which oscillate sharply and intermittently return -ENODATA on M4).
++	//? Returns nullopt on non-Apple hardware so generic CPU sensor detection is untouched.
++	template <typename SensorMap>
++	[[nodiscard]] inline auto select_apple_silicon_cpu_sensor(const SensorMap& found_sensors) -> std::optional<std::string> {
++		constexpr auto is_plausible = [](std::int64_t c) { return c >= 5 and c < 200; };
++
++		enum class MatchKind { Exact, ThermalType };
++		struct Candidate {
++			MatchKind kind;
++			std::string_view pattern;
++		};
++
++		constexpr std::array<Candidate, 10> priority = {{
++			{ MatchKind::Exact,       "macsmc_hwmon/SoC Die Temperature" },
++			{ MatchKind::Exact,       "macsmc_hwmon/CPU Die Max" },
++			{ MatchKind::Exact,       "macsmc_hwmon/CPU Die Hottest" },
++			{ MatchKind::Exact,       "macsmc_soc_die/temp1" },
++			{ MatchKind::ThermalType, "macsmc_soc_die" },
++			{ MatchKind::Exact,       "macsmc_hwmon/SoC Die TCMb" },
++			{ MatchKind::Exact,       "macsmc_hwmon/SMC TCMb" },
++			{ MatchKind::Exact,       "macsmc_hwmon/CPU TCMb" },
++			{ MatchKind::Exact,       "apple_pmp/PMP aggregate die hotspot" },
++			{ MatchKind::ThermalType, "apple-pmp-die" },
++		}};
++
++		auto find_candidate = [&](bool require_plausible) -> std::optional<std::string> {
++			for (const auto& cand : priority) {
++				if (cand.kind == MatchKind::Exact) {
++					const auto it = found_sensors.find(std::string(cand.pattern));
++					if (it != found_sensors.end() and (not require_plausible or is_plausible(it->second.temp))) {
++						return it->first;
++					}
++				} else {
++					std::optional<std::string> best_name;
++					int best_idx = std::numeric_limits<int>::max();
++					for (const auto& [name, sensor] : found_sensors) {
++						const auto idx = parse_thermal_zone_index(name, cand.pattern);
++						if (not idx.has_value()) continue;
++						if (require_plausible and not is_plausible(sensor.temp)) continue;
++						if (*idx < best_idx) {
++							best_idx = *idx;
++							best_name = name;
++						}
++					}
++					if (best_name.has_value()) return best_name;
++				}
++			}
++			return std::nullopt;
++		};
++
++		if (auto readable = find_candidate(true)) return readable;
++		return find_candidate(false);
++	}
++
++} // namespace Cpu::Sensors
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 5a53dfd..7749948 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -13,7 +13,7 @@ add_library(libbtop_test)
+ target_include_directories(libbtop_test PUBLIC ${PROJECT_SOURCE_DIR}/src)
+ target_link_libraries(libbtop_test libbtop GTest::gtest_main)
+ 
+-add_executable(btop_test cpu_names.cpp tools.cpp agx_gpu.cpp)
++add_executable(btop_test cpu_names.cpp tools.cpp agx_gpu.cpp cpu_sensors.cpp)
+ target_link_libraries(btop_test libbtop_test)
+ 
+ include(GoogleTest)
+diff --git a/tests/cpu_sensors.cpp b/tests/cpu_sensors.cpp
+new file mode 100644
+index 0000000..9f2af6f
+--- /dev/null
++++ b/tests/cpu_sensors.cpp
+@@ -0,0 +1,114 @@
++// SPDX-License-Identifier: Apache-2.0
++
++#include <cstdint>
++#include <optional>
++#include <string>
++#include <unordered_map>
++
++#include <gtest/gtest.h>
++
++#include "linux/cpu_sensors.hpp"
++
++namespace {
++	struct FakeSensor {
++		std::int64_t temp = 0;
++	};
++}
++
++TEST(cpu_sensors, hwmon_temp_input_filter_rejects_non_temp_channels) {
++	EXPECT_TRUE(Cpu::Sensors::is_hwmon_temp_input("temp1_input"));
++	EXPECT_TRUE(Cpu::Sensors::is_hwmon_temp_input("temp169_input"));
++
++	EXPECT_FALSE(Cpu::Sensors::is_hwmon_temp_input("in21_input"));
++	EXPECT_FALSE(Cpu::Sensors::is_hwmon_temp_input("curr23_input"));
++	EXPECT_FALSE(Cpu::Sensors::is_hwmon_temp_input("power6_input"));
++	EXPECT_FALSE(Cpu::Sensors::is_hwmon_temp_input("fan1_input"));
++	EXPECT_FALSE(Cpu::Sensors::is_hwmon_temp_input("temp1_label"));
++	EXPECT_FALSE(Cpu::Sensors::is_hwmon_temp_input("temp_input"));
++	EXPECT_FALSE(Cpu::Sensors::is_hwmon_temp_input("temp1a_input"));
++	EXPECT_FALSE(Cpu::Sensors::is_hwmon_temp_input("name"));
++	EXPECT_FALSE(Cpu::Sensors::is_hwmon_temp_input(""));
++}
++
++TEST(cpu_sensors, parse_millidegree_celsius_handles_valid_and_enodata) {
++	EXPECT_EQ(Cpu::Sensors::parse_millidegree_celsius("65436\n"), std::optional<std::int64_t>(65));
++	EXPECT_EQ(Cpu::Sensors::parse_millidegree_celsius("  72337 \r\n"), std::optional<std::int64_t>(72));
++	EXPECT_EQ(Cpu::Sensors::parse_millidegree_celsius("-4500\n"), std::optional<std::int64_t>(-4));
++
++	EXPECT_EQ(Cpu::Sensors::parse_millidegree_celsius(""), std::nullopt);
++	EXPECT_EQ(Cpu::Sensors::parse_millidegree_celsius("   \n"), std::nullopt);
++	EXPECT_EQ(Cpu::Sensors::parse_millidegree_celsius("unsupported\n"), std::nullopt);
++	EXPECT_EQ(Cpu::Sensors::parse_millidegree_celsius("65000abc"), std::nullopt);
++}
++
++TEST(cpu_sensors, apple_m4_prefers_macsmc_soc_die_over_noisy_apple_pmp) {
++	std::unordered_map<std::string, FakeSensor> sensors = {
++		{ "apple_pmp/PMP aggregate die hotspot", { 79 } },
++		{ "thermal2/apple-pmp-die",              { 79 } },
++		{ "macsmc_soc_die/temp1",                { 67 } },
++		{ "thermal1/macsmc_soc_die",             { 67 } },
++		{ "macsmc_hwmon/SMC TCMb",               { 67 } },
++		{ "macsmc_hwmon/SoC die Tp1B",           { 67 } },
++		{ "tas2764/temp1",                       { 33 } },
++		{ "macsmc_battery/temp",                 { 32 } },
++	};
++
++	EXPECT_EQ(
++		Cpu::Sensors::select_apple_silicon_cpu_sensor(sensors),
++		std::optional<std::string>("macsmc_soc_die/temp1")
++	);
++
++	//? Without hwmon macsmc_soc_die, thermal zone macsmc_soc_die still beats SMC TCMb and apple_pmp.
++	sensors.erase("macsmc_soc_die/temp1");
++	EXPECT_EQ(
++		Cpu::Sensors::select_apple_silicon_cpu_sensor(sensors),
++		std::optional<std::string>("thermal1/macsmc_soc_die")
++	);
++
++	//? Without macsmc_soc_die, SMC TCMb beats raw apple_pmp hotspot.
++	sensors.erase("thermal1/macsmc_soc_die");
++	EXPECT_EQ(
++		Cpu::Sensors::select_apple_silicon_cpu_sensor(sensors),
++		std::optional<std::string>("macsmc_hwmon/SMC TCMb")
++	);
++
++	//? When all SMC die sensors are absent, falls back to apple_pmp rather than tas2764 / battery.
++	sensors.erase("macsmc_hwmon/SMC TCMb");
++	EXPECT_EQ(
++		Cpu::Sensors::select_apple_silicon_cpu_sensor(sensors),
++		std::optional<std::string>("apple_pmp/PMP aggregate die hotspot")
++	);
++}
++
++TEST(cpu_sensors, apple_skips_unreadable_higher_priority_sensor_at_init) {
++	std::unordered_map<std::string, FakeSensor> sensors = {
++		{ "macsmc_soc_die/temp1",                { 0 } }, //? simulated init -ENODATA
++		{ "macsmc_hwmon/SMC TCMb",               { 64 } },
++		{ "apple_pmp/PMP aggregate die hotspot", { 76 } },
++	};
++
++	EXPECT_EQ(
++		Cpu::Sensors::select_apple_silicon_cpu_sensor(sensors),
++		std::optional<std::string>("macsmc_hwmon/SMC TCMb")
++	);
++
++	//? If all Apple Silicon sensors returned 0 at init, still returns the highest-priority Apple sensor
++	//? rather than leaving selection to a random unrelated sensor.
++	sensors["macsmc_hwmon/SMC TCMb"].temp = 0;
++	sensors["apple_pmp/PMP aggregate die hotspot"].temp = 0;
++	sensors["tas2764/temp1"] = { 33 };
++	EXPECT_EQ(
++		Cpu::Sensors::select_apple_silicon_cpu_sensor(sensors),
++		std::optional<std::string>("macsmc_soc_die/temp1")
++	);
++}
++
++TEST(cpu_sensors, apple_selector_returns_nullopt_on_non_apple_hardware) {
++	std::unordered_map<std::string, FakeSensor> sensors = {
++		{ "k10temp/Tctl",         { 55 } },
++		{ "acpitz/temp1",         { 42 } },
++		{ "thermal0/x86_pkg_temp", { 51 } },
++	};
++
++	EXPECT_EQ(Cpu::Sensors::select_apple_silicon_cpu_sensor(sensors), std::nullopt);
++}
+-- 
+2.56.1
+
