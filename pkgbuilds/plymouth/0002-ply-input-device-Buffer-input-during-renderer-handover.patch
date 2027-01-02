@@ -1,0 +1,737 @@
+From: Dmitrii Semenenko <116227467+Sedmio@users.noreply.github.com>
+Subject: [PATCH] ply-input-device: Buffer active evdev input across renderer handover
+
+During simpledrm-to-native DRM handover (such as simpledrm -> apple-drm
+while an early LUKS prompt is active), removing the old renderer frees
+its keyboard and calls ply_input_device_stop_watching_for_input(),
+leaving the evdev device's input_trigger with zero watchers until the
+replacement DRM renderer opens and attaches.
+
+Because ply_input_device_open() keeps its epoll fd_watch active on
+/dev/input/eventX, on_input() continues draining EV_KEY events during
+that handover window, pulls an empty input_trigger, and silently frees
+the translated characters with no error logged.
+
+Track active watchers on ply_input_device_t and queue unwatched UTF-8
+per-read chunks (exact-sized allocations, capped at 4096 total bytes,
+wiped on flush/clear/free) in a shared FIFO queue only while the device
+manager has keyboards activated. Replaying each evdev read as a discrete
+ply_trigger_pull() delivery in global arrival order preserves both
+single-read boundaries (preventing separate ESC, '[', and 'a' reads from
+merging into a CSI escape sequence in ply-keyboard.c) and cross-device
+ordering (preventing Enter on a USB keypad from jumping ahead of
+characters typed on the built-in keyboard when
+add_input_devices_to_renderer() attaches devices in hash-table order).
+Deactivating keyboards or freeing a device clears and wipes its queued
+chunks immediately.
+
+Also strip the terminating NUL included in xkb_keysym_to_utf8()'s return
+value in apply_compose_sequence_to_input_buffer() so composed characters
+(e.g. dead-key sequences on US-International) do not embed a NUL byte
+that truncates subsequent keystrokes.
+
+Finally, recognize Device Tree simple-framebuffer parents when
+classifying PLY_RENDERER_TYPE_SIMPLEDRM in
+create_devices_for_udev_device() (without changing verify_drm_device()
+policy), and defer free_simpledrm_renderer() until the replacement DRM
+renderer succeeds ply_renderer_open() so render-only cards with zero
+connectors (e.g. Apple GPU render nodes or vgem) cannot tear down an
+active simpledrm splash, passing local_console_terminal to the
+replacement only when a retired simpledrm or fallback fbdev renderer
+actually owns it.
+---
+diff --git a/src/libply-splash-core/ply-device-manager.c b/src/libply-splash-core/ply-device-manager.c
+index 991e7b6..499e658 100644
+--- a/src/libply-splash-core/ply-device-manager.c
++++ b/src/libply-splash-core/ply-device-manager.c
+@@ -340,6 +340,15 @@ on_each_renderer_add_input_device (const char         *key,
+         ply_renderer_add_input_device (renderer, input_device);
+ }
+ 
++static void
++on_each_input_device_set_buffering (const char         *key,
++                                    ply_input_device_t *input_device,
++                                    void               *user_data)
++{
++        (void) key;
++        ply_input_device_set_buffering (input_device, user_data != NULL);
++}
++
+ static void
+ add_input_device_to_renderers (ply_device_manager_t *manager,
+                                ply_input_device_t   *input_device)
+@@ -350,6 +359,7 @@ add_input_device_to_renderers (ply_device_manager_t *manager,
+                 ply_input_device_free (input_device);
+                 return;
+         }
++        ply_input_device_set_buffering (input_device, manager->keyboards_activated);
+         ply_hashtable_insert (manager->input_devices, (void *) device_path, input_device);
+         ply_hashtable_foreach (manager->renderers,
+                                (ply_hashtable_foreach_func_t *)
+@@ -557,6 +567,23 @@ syspath_is_simpledrm (const char *syspath)
+         return ply_string_has_suffix (syspath, "simple-framebuffer.0/drm/card0");
+ }
+ 
++static bool
++udev_device_is_simpledrm (struct udev_device *device)
++{
++        struct udev_device *parent;
++        const char *driver;
++
++        if (syspath_is_simpledrm (udev_device_get_syspath (device)))
++                return true;
++
++        parent = udev_device_get_parent (device);
++        if (parent == NULL)
++                return false;
++
++        driver = udev_device_get_driver (parent);
++        return driver != NULL && strcmp (driver, "simple-framebuffer") == 0;
++}
++
+ /* Only use SimpleDRM devices if requested to do so */
+ static bool
+ verify_drm_device (ply_device_manager_t *manager,
+@@ -572,7 +599,7 @@ static bool
+ create_devices_for_udev_device (ply_device_manager_t *manager,
+                                 struct udev_device   *device)
+ {
+-        const char *device_path, *device_sysname, *device_syspath;
++        const char *device_path, *device_sysname;
+         bool created = false;
+         bool force_fb = false;
+ 
+@@ -581,7 +608,6 @@ create_devices_for_udev_device (ply_device_manager_t *manager,
+ 
+         device_path = udev_device_get_devnode (device);
+         device_sysname = udev_device_get_sysname (device);
+-        device_syspath = udev_device_get_syspath (device);
+ 
+         if (device_path != NULL) {
+                 const char *subsystem;
+@@ -601,7 +627,7 @@ create_devices_for_udev_device (ply_device_manager_t *manager,
+                                 return false;
+                         }
+                         ply_trace ("found DRM device %s", device_path);
+-                        if (syspath_is_simpledrm (device_syspath))
++                        if (udev_device_is_simpledrm (device))
+                                 renderer_type = PLY_RENDERER_TYPE_SIMPLEDRM;
+                         else
+                                 renderer_type = PLY_RENDERER_TYPE_DRM;
+@@ -1301,6 +1327,17 @@ create_text_displays_for_terminal (ply_device_manager_t *manager,
+                 manager->text_display_added_handler (manager->event_handler_data, display);
+ }
+ 
++static void
++check_for_simpledrm_renderer (const char     *device_path,
++                              ply_renderer_t *renderer,
++                              bool           *has_simpledrm)
++{
++        (void) device_path;
++
++        if (ply_renderer_get_type (renderer) == PLY_RENDERER_TYPE_SIMPLEDRM)
++                *has_simpledrm = true;
++}
++
+ static void
+ free_simpledrm_renderer (char                 *device_path,
+                          ply_renderer_t       *renderer,
+@@ -1322,6 +1359,7 @@ create_devices_for_terminal_and_renderer_type (ply_device_manager_t *manager,
+         ply_renderer_t *renderer = NULL;
+         ply_keyboard_t *keyboard = NULL;
+         char *replacing_fallback_fb = NULL;
++        bool replacing_simpledrm = false;
+         bool will_release_local_console = false;
+ 
+         if (device_path != NULL)
+@@ -1335,13 +1373,15 @@ create_devices_for_terminal_and_renderer_type (ply_device_manager_t *manager,
+         /*
+          * simpledrm udev remove events may arrive after normal drm device add
+          * events, leaving the local_console unmanaged breaking legacy input.
+-         * Remove simpledrm renderers before adding drm renderers to avoid this.
++         * Defer freeing simpledrm (and any sibling fallback fbdev) until the
++         * replacement DRM renderer opens so render-only cards (zero connectors,
++         * e.g. GPU render nodes or vgem) cannot tear down an active splash.
+          */
+         if (renderer_type == PLY_RENDERER_TYPE_DRM) {
+                 ply_hashtable_foreach (manager->renderers,
+                                        (ply_hashtable_foreach_func_t *)
+-                                       free_simpledrm_renderer,
+-                                       manager);
++                                       check_for_simpledrm_renderer,
++                                       &replacing_simpledrm);
+         }
+ 
+         if ((renderer_type == PLY_RENDERER_TYPE_DRM ||
+@@ -1360,6 +1400,11 @@ create_devices_for_terminal_and_renderer_type (ply_device_manager_t *manager,
+                 }
+         }
+ 
++        if (replacing_simpledrm &&
++            manager->local_console_renderer != NULL &&
++            ply_renderer_get_type (manager->local_console_renderer) == PLY_RENDERER_TYPE_SIMPLEDRM)
++                will_release_local_console = true;
++
+         if (!terminal &&
+             (!manager->local_console_managed || will_release_local_console) &&
+             manager->local_console_terminal != NULL &&
+@@ -1402,6 +1447,12 @@ create_devices_for_terminal_and_renderer_type (ply_device_manager_t *manager,
+                                 return true;
+                         }
+ 
++                        if (replacing_simpledrm) {
++                                ply_hashtable_foreach (manager->renderers,
++                                                       (ply_hashtable_foreach_func_t *)
++                                                       free_simpledrm_renderer,
++                                                       manager);
++                        }
+                         if (replacing_fallback_fb != NULL) {
+                                 ply_trace ("removing fallback framebuffer renderer %s after DRM device %s opened",
+                                            replacing_fallback_fb, device_path);
+@@ -1677,6 +1728,12 @@ ply_device_manager_activate_keyboards (ply_device_manager_t *manager)
+         ply_list_node_t *node;
+ 
+         ply_trace ("activating keyboards");
++        manager->keyboards_activated = true;
++        ply_hashtable_foreach (manager->input_devices,
++                               (ply_hashtable_foreach_func_t *)
++                               on_each_input_device_set_buffering,
++                               (void *) 1);
++
+         node = ply_list_get_first_node (manager->keyboards);
+         while (node != NULL) {
+                 ply_keyboard_t *keyboard;
+@@ -1689,8 +1746,6 @@ ply_device_manager_activate_keyboards (ply_device_manager_t *manager)
+ 
+                 node = next_node;
+         }
+-
+-        manager->keyboards_activated = true;
+ }
+ 
+ void
+@@ -1699,6 +1754,12 @@ ply_device_manager_deactivate_keyboards (ply_device_manager_t *manager)
+         ply_list_node_t *node;
+ 
+         ply_trace ("deactivating keyboards");
++        manager->keyboards_activated = false;
++        ply_hashtable_foreach (manager->input_devices,
++                               (ply_hashtable_foreach_func_t *)
++                               on_each_input_device_set_buffering,
++                               NULL);
++
+         node = ply_list_get_first_node (manager->keyboards);
+         while (node != NULL) {
+                 ply_keyboard_t *keyboard;
+@@ -1711,8 +1772,6 @@ ply_device_manager_deactivate_keyboards (ply_device_manager_t *manager)
+ 
+                 node = next_node;
+         }
+-
+-        manager->keyboards_activated = false;
+ }
+ 
+ void
+diff --git a/src/libply-splash-core/ply-input-device.c b/src/libply-splash-core/ply-input-device.c
+index 9602368..faab521 100644
+--- a/src/libply-splash-core/ply-input-device.c
++++ b/src/libply-splash-core/ply-input-device.c
+@@ -44,6 +44,30 @@
+  * than 5. We'll just do 7.
+  */
+ #define PLY_XKB_KEYSYM_TO_UTF8_BUFFER_SIZE 7
++#define PLY_INPUT_DEVICE_MAX_PENDING_BYTES 4096
++#define PLY_INPUT_DEVICE_FLUSH_DELAY 0.001
++
++typedef struct
++{
++        ply_input_device_input_handler_t input_callback;
++        void                            *user_data;
++} ply_input_device_watcher_t;
++
++typedef struct
++{
++        ply_input_device_t *device;
++        char               *bytes;
++        size_t              size;
++} ply_input_device_pending_chunk_t;
++
++typedef struct
++{
++        ply_list_t       *chunks;
++        size_t            total_bytes;
++        ply_event_loop_t *loop;
++        bool              flush_scheduled;
++        bool              flushing;
++} ply_input_device_pending_queue_t;
+ 
+ struct _ply_input_device
+ {
+@@ -54,6 +78,7 @@ struct _ply_input_device
+         ply_trigger_t            *leds_changed_trigger;
+         ply_trigger_t            *disconnect_trigger;
+         ply_fd_watch_t           *fd_watch;
++        ply_list_t               *watchers;
+ 
+         struct xkb_context       *xkb_context;
+         struct xkb_keymap        *keymap;
+@@ -66,8 +91,286 @@ struct _ply_input_device
+ 
+         uint32_t                  kernel_has_vts : 1;
+         uint32_t                  leds_state_invalid : 1;
++        uint32_t                  buffer_unwatched_input : 1;
+ };
+ 
++/* Shared FIFO queue of per-read chunks across all input devices so buffered
++ * keystrokes preserve both single-read boundaries (preventing ESC + '[' + 'a'
++ * from merging into a CSI sequence) and global arrival order across multiple
++ * keyboards regardless of renderer attachment hash order. */
++static ply_input_device_pending_queue_t pending_input_queue;
++
++static void flush_pending_input_queue (void);
++static void on_flush_pending_timeout (void             *user_data,
++                                      ply_event_loop_t *loop);
++
++static void
++wipe_bytes (void  *data,
++            size_t size)
++{
++        volatile unsigned char *p = data;
++
++        while (size-- > 0)
++                *p++ = 0;
++}
++
++static void
++wipe_and_clear_buffer (ply_buffer_t *buffer)
++{
++        char *bytes;
++        size_t size;
++        size_t capacity;
++
++        if (buffer == NULL)
++                return;
++
++        ply_buffer_borrow_bytes (buffer, &bytes, &size, &capacity) {
++                if (size > 0)
++                        wipe_bytes (bytes, size);
++        }
++        ply_buffer_clear (buffer);
++}
++
++static bool
++has_active_watchers (ply_input_device_t *input_device)
++{
++        return input_device != NULL &&
++               input_device->watchers != NULL &&
++               ply_list_get_length (input_device->watchers) > 0;
++}
++
++static void
++free_pending_chunk (ply_input_device_pending_chunk_t *chunk)
++{
++        if (chunk == NULL)
++                return;
++
++        if (chunk->bytes != NULL) {
++                wipe_bytes (chunk->bytes, chunk->size);
++                free (chunk->bytes);
++        }
++        free (chunk);
++}
++
++static void
++cancel_pending_queue_flush (void)
++{
++        if (!pending_input_queue.flush_scheduled)
++                return;
++
++        if (pending_input_queue.loop != NULL)
++                ply_event_loop_stop_watching_for_timeout (pending_input_queue.loop,
++                                                          on_flush_pending_timeout,
++                                                          &pending_input_queue);
++        pending_input_queue.flush_scheduled = false;
++}
++
++static void
++on_pending_queue_loop_exit (void             *user_data,
++                            int               exit_code,
++                            ply_event_loop_t *loop)
++{
++        (void) user_data;
++        (void) exit_code;
++        (void) loop;
++        pending_input_queue.loop = NULL;
++        pending_input_queue.flush_scheduled = false;
++}
++
++static void
++cleanup_empty_pending_queue (void)
++{
++        if (pending_input_queue.chunks == NULL ||
++            ply_list_get_length (pending_input_queue.chunks) > 0)
++                return;
++
++        cancel_pending_queue_flush ();
++
++        if (pending_input_queue.loop != NULL) {
++                ply_event_loop_stop_watching_for_exit (pending_input_queue.loop,
++                                                       on_pending_queue_loop_exit,
++                                                       &pending_input_queue);
++                pending_input_queue.loop = NULL;
++        }
++
++        ply_list_free (pending_input_queue.chunks);
++        pending_input_queue.chunks = NULL;
++        pending_input_queue.total_bytes = 0;
++}
++
++static void
++schedule_pending_queue_flush (void)
++{
++        ply_list_node_t *head_node;
++        ply_input_device_pending_chunk_t *head;
++
++        if (pending_input_queue.flushing ||
++            pending_input_queue.flush_scheduled ||
++            pending_input_queue.chunks == NULL)
++                return;
++
++        head_node = ply_list_get_first_node (pending_input_queue.chunks);
++        if (head_node == NULL)
++                return;
++
++        head = ply_list_node_get_data (head_node);
++        if (!has_active_watchers (head->device) || head->device->loop == NULL)
++                return;
++
++        if (pending_input_queue.loop != head->device->loop) {
++                if (pending_input_queue.loop != NULL)
++                        ply_event_loop_stop_watching_for_exit (pending_input_queue.loop,
++                                                               on_pending_queue_loop_exit,
++                                                               &pending_input_queue);
++                pending_input_queue.loop = head->device->loop;
++                ply_event_loop_watch_for_exit (pending_input_queue.loop,
++                                               on_pending_queue_loop_exit,
++                                               &pending_input_queue);
++        }
++
++        ply_event_loop_watch_for_timeout (pending_input_queue.loop,
++                                          PLY_INPUT_DEVICE_FLUSH_DELAY,
++                                          on_flush_pending_timeout,
++                                          &pending_input_queue);
++        pending_input_queue.flush_scheduled = true;
++}
++
++static void
++clear_pending_input_for_device (ply_input_device_t *input_device)
++{
++        ply_list_node_t *node;
++
++        if (pending_input_queue.chunks == NULL)
++                return;
++
++        node = ply_list_get_first_node (pending_input_queue.chunks);
++        while (node != NULL) {
++                ply_list_node_t *next_node = ply_list_get_next_node (pending_input_queue.chunks, node);
++                ply_input_device_pending_chunk_t *chunk = ply_list_node_get_data (node);
++
++                if (chunk->device == input_device) {
++                        ply_list_remove_node (pending_input_queue.chunks, node);
++                        pending_input_queue.total_bytes -= chunk->size;
++                        free_pending_chunk (chunk);
++                }
++
++                node = next_node;
++        }
++
++        cleanup_empty_pending_queue ();
++
++        if (pending_input_queue.chunks != NULL) {
++                ply_list_node_t *head_node = ply_list_get_first_node (pending_input_queue.chunks);
++                ply_input_device_pending_chunk_t *head = ply_list_node_get_data (head_node);
++
++                if (has_active_watchers (head->device))
++                        schedule_pending_queue_flush ();
++                else
++                        cancel_pending_queue_flush ();
++        }
++}
++
++static void
++append_pending_input (ply_input_device_t *input_device,
++                      ply_buffer_t       *input_buffer)
++{
++        size_t size;
++        char *bytes;
++        ply_input_device_pending_chunk_t *chunk;
++
++        size = ply_buffer_get_size (input_buffer);
++        if (size == 0)
++                return;
++
++        if (size > PLY_INPUT_DEVICE_MAX_PENDING_BYTES ||
++            pending_input_queue.total_bytes > PLY_INPUT_DEVICE_MAX_PENDING_BYTES - size)
++                return;
++
++        bytes = malloc (size + 1);
++        if (bytes == NULL)
++                return;
++        memcpy (bytes, ply_buffer_get_bytes (input_buffer), size);
++        bytes[size] = '\0';
++
++        chunk = calloc (1, sizeof(*chunk));
++        if (chunk == NULL) {
++                wipe_bytes (bytes, size);
++                free (bytes);
++                return;
++        }
++
++        if (pending_input_queue.chunks == NULL)
++                pending_input_queue.chunks = ply_list_new ();
++
++        chunk->device = input_device;
++        chunk->bytes = bytes;
++        chunk->size = size;
++        ply_list_append_data (pending_input_queue.chunks, chunk);
++        pending_input_queue.total_bytes += size;
++}
++
++static void
++flush_pending_input_queue (void)
++{
++        if (pending_input_queue.flushing)
++                return;
++
++        pending_input_queue.flushing = true;
++        cancel_pending_queue_flush ();
++
++        while (pending_input_queue.chunks != NULL) {
++                ply_list_node_t *node = ply_list_get_first_node (pending_input_queue.chunks);
++                ply_input_device_pending_chunk_t *chunk;
++                ply_input_device_t *device;
++                char *bytes;
++                size_t size;
++
++                if (node == NULL)
++                        break;
++
++                chunk = ply_list_node_get_data (node);
++                device = chunk->device;
++                if (!has_active_watchers (device))
++                        break;
++
++                ply_list_remove_node (pending_input_queue.chunks, node);
++                pending_input_queue.total_bytes -= chunk->size;
++                bytes = chunk->bytes;
++                size = chunk->size;
++                free (chunk);
++
++                ply_trigger_pull (device->input_trigger, bytes);
++                wipe_bytes (bytes, size);
++                free (bytes);
++        }
++
++        pending_input_queue.flushing = false;
++        cleanup_empty_pending_queue ();
++        schedule_pending_queue_flush ();
++}
++
++static void
++on_flush_pending_timeout (void             *user_data,
++                          ply_event_loop_t *loop)
++{
++        (void) user_data;
++        (void) loop;
++        flush_pending_input_queue ();
++}
++
++static void
++detach_from_event_loop (void             *user_data,
++                        int               exit_code,
++                        ply_event_loop_t *loop)
++{
++        ply_input_device_t *input_device = user_data;
++
++        (void) exit_code;
++        (void) loop;
++        input_device->loop = NULL;
++        input_device->fd_watch = NULL;
++}
++
+ static bool
+ apply_compose_sequence_to_input_buffer (ply_input_device_t *input_device,
+                                         xkb_keysym_t        input_symbol,
+@@ -102,8 +405,9 @@ apply_compose_sequence_to_input_buffer (ply_input_device_t *input_device,
+                 output_symbol = xkb_compose_state_get_one_sym (input_device->compose_state);
+                 character_size = xkb_keysym_to_utf8 (output_symbol, character_buf, sizeof(character_buf));
+ 
+-                if (character_size > 0)
+-                        ply_buffer_append_bytes (input_buffer, character_buf, character_size);
++                /* xkb_keysym_to_utf8() includes the terminating NUL in its return value. */
++                if (character_size > 1)
++                        ply_buffer_append_bytes (input_buffer, character_buf, character_size - 1);
+         } else {
+                 /* Either we're mid compose sequence (XKB_COMPOSE_COMPOSING) or the compose sequence has
+                  * been aborted (XKB_COMPOSE_CANCELLED). Either way, we shouldn't append anything to the
+@@ -288,10 +592,22 @@ on_input (ply_input_device_t *input_device)
+                 goto error;
+         }
+         if (ply_buffer_get_size (input_buffer) != 0) {
+-                ply_trigger_pull (input_device->input_trigger, ply_buffer_get_bytes (input_buffer));
++                if (pending_input_queue.chunks != NULL &&
++                    ply_list_get_length (pending_input_queue.chunks) > 0)
++                        flush_pending_input_queue ();
++
++                if (has_active_watchers (input_device) &&
++                    (pending_input_queue.chunks == NULL ||
++                     ply_list_get_length (pending_input_queue.chunks) == 0)) {
++                        ply_trigger_pull (input_device->input_trigger,
++                                          ply_buffer_get_bytes (input_buffer));
++                } else if (input_device->buffer_unwatched_input) {
++                        append_pending_input (input_device, input_buffer);
++                }
+         }
+ 
+ error:
++        wipe_and_clear_buffer (input_buffer);
+         ply_buffer_free (input_buffer);
+ }
+ 
+@@ -335,13 +651,18 @@ ply_input_device_open (struct xkb_context *xkb_context,
+                 return NULL;
+         }
+ 
++        input_device->fd = -1;
+         input_device->disconnect_trigger = ply_trigger_new (NULL);
+         input_device->path = strdup (path);
+         input_device->input_trigger = ply_trigger_new (NULL);
+         ply_trigger_set_instance (input_device->input_trigger, input_device);
+ 
+         input_device->leds_changed_trigger = ply_trigger_new (NULL);
++        input_device->watchers = ply_list_new ();
+         input_device->loop = ply_event_loop_get_default ();
++        ply_event_loop_watch_for_exit (input_device->loop,
++                                       detach_from_event_loop,
++                                       input_device);
+         input_device->extra_esc_key = extra_esc_key;
+ 
+         input_device->fd = open (path, O_RDWR | O_NONBLOCK);
+@@ -387,8 +708,17 @@ ply_input_device_watch_for_input (ply_input_device_t                     *input_
+                                   ply_input_device_leds_changed_handler_t leds_changed_callback,
+                                   void                                   *user_data)
+ {
++        ply_input_device_watcher_t *watcher;
++
++        watcher = calloc (1, sizeof(ply_input_device_watcher_t));
++        watcher->input_callback = input_callback;
++        watcher->user_data = user_data;
++        ply_list_append_data (input_device->watchers, watcher);
++
+         ply_trigger_add_instance_handler (input_device->input_trigger, (ply_trigger_instance_handler_t) input_callback, user_data);
+         ply_trigger_add_handler (input_device->leds_changed_trigger, (ply_trigger_handler_t) leds_changed_callback, user_data);
++
++        schedule_pending_queue_flush ();
+ }
+ 
+ void
+@@ -397,8 +727,43 @@ ply_input_device_stop_watching_for_input (ply_input_device_t
+                                           ply_input_device_leds_changed_handler_t leds_changed_callback,
+                                           void                                   *user_data)
+ {
++        ply_list_node_t *node;
++
++        for (node = ply_list_get_first_node (input_device->watchers);
++             node != NULL;
++             node = ply_list_get_next_node (input_device->watchers, node)) {
++                ply_input_device_watcher_t *watcher = ply_list_node_get_data (node);
++
++                if (watcher->input_callback == input_callback &&
++                    watcher->user_data == user_data) {
++                        free (watcher);
++                        ply_list_remove_node (input_device->watchers, node);
++                        break;
++                }
++        }
++
+         ply_trigger_remove_instance_handler (input_device->input_trigger, (ply_trigger_instance_handler_t) input_callback, user_data);
+         ply_trigger_remove_handler (input_device->leds_changed_trigger, (ply_trigger_handler_t) leds_changed_callback, user_data);
++
++        if (pending_input_queue.chunks != NULL) {
++                ply_list_node_t *head_node = ply_list_get_first_node (pending_input_queue.chunks);
++                if (head_node != NULL) {
++                        ply_input_device_pending_chunk_t *head = ply_list_node_get_data (head_node);
++                        if (!has_active_watchers (head->device))
++                                cancel_pending_queue_flush ();
++                }
++        }
++}
++
++void
++ply_input_device_set_buffering (ply_input_device_t *input_device,
++                                bool                should_buffer)
++{
++        assert (input_device != NULL);
++
++        input_device->buffer_unwatched_input = should_buffer;
++        if (!should_buffer)
++                clear_pending_input_for_device (input_device);
+ }
+ 
+ int
+@@ -572,16 +937,38 @@ ply_input_device_free (ply_input_device_t *input_device)
+         if (input_device->dev)
+                 libevdev_free (input_device->dev);
+ 
++        clear_pending_input_for_device (input_device);
++
++        if (input_device->watchers != NULL) {
++                ply_list_node_t *node;
++
++                node = ply_list_get_first_node (input_device->watchers);
++                while (node != NULL) {
++                        ply_list_node_t *next_node = ply_list_get_next_node (input_device->watchers, node);
++
++                        free (ply_list_node_get_data (node));
++                        ply_list_remove_node (input_device->watchers, node);
++                        node = next_node;
++                }
++                ply_list_free (input_device->watchers);
++        }
++
+         ply_trigger_free (input_device->input_trigger);
+         ply_trigger_free (input_device->leds_changed_trigger);
+         ply_trigger_free (input_device->disconnect_trigger);
+ 
+         free (input_device->path);
+ 
+-        if (input_device->fd_watch != NULL)
+-                ply_event_loop_stop_watching_fd (input_device->loop, input_device->fd_watch);
++        if (input_device->loop != NULL) {
++                ply_event_loop_stop_watching_for_exit (input_device->loop,
++                                                       detach_from_event_loop,
++                                                       input_device);
++                if (input_device->fd_watch != NULL)
++                        ply_event_loop_stop_watching_fd (input_device->loop, input_device->fd_watch);
++        }
+ 
+-        close (input_device->fd);
++        if (input_device->fd >= 0)
++                close (input_device->fd);
+ 
+         free (input_device);
+ }
+diff --git a/src/libply-splash-core/ply-input-device.h b/src/libply-splash-core/ply-input-device.h
+index 5e9f0e9..6c7c5a8 100644
+--- a/src/libply-splash-core/ply-input-device.h
++++ b/src/libply-splash-core/ply-input-device.h
+@@ -77,6 +77,9 @@ void ply_input_device_stop_watching_for_input (ply_input_device_t
+                                                ply_input_device_leds_changed_handler_t led_callback,
+                                                void                                   *user_data);
+ 
++void ply_input_device_set_buffering (ply_input_device_t *input_device,
++                                     bool                should_buffer);
++
+ 
+ ply_xkb_keyboard_state_t *ply_input_device_get_state (ply_input_device_t *input_device);
+ void ply_input_device_set_state (ply_input_device_t       *input_device,
