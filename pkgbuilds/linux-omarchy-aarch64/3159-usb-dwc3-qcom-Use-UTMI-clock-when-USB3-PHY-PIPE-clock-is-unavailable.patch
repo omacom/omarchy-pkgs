@@ -1,0 +1,284 @@
+From: Mac <22130+theontho@users.noreply.github.com>
+Subject: [PATCH 3/3] usb: dwc3: qcom: Use UTMI clock when USB3 PHY PIPE clock is unavailable
+
+When a USB-C monitor negotiates a four-lane DisplayPort alternate mode
+(pin assignment C or E), the Qualcomm QMP USB3-DP combo PHY holds its
+USB3 PCS in reset and produces no SuperSpeed PIPE clock, while the USB
+2.0 data lines remain wired for the monitor's downstream hub.
+
+If dwc3-qcom leaves QSCRATCH_GENERAL_CFG configured for the QMP PIPE
+clock, DWC3 soft resets (DCTL.CSFTRST) and xHCI halt/port resets time out
+with -ETIMEDOUT (-110), breaking USB 2.0 devices behind the monitor.
+
+Subscribe to the USB3 PHY's blocking notifier (phy_register_notifier() on
+devm_phy_optional_get(dev, "usb3-phy")) before dwc3_core_probe(), and
+sync the initial state with phy_validate() guarded by a sequence counter
+so there is no probe-time TOCTOU race or lock-order inversion:
+- On PHY_EVENT_PIPE_CLK_OFF (or initial phy_validate() == -EBUSY), switch
+  QSCRATCH_GENERAL_CFG to use the UTMI clock and software PHYSTATUS
+  (PIPE_UTMI_CLK_SEL | PIPE3_PHYSTATUS_SW) under vbus_lock.
+- On PHY_EVENT_PIPE_CLK_ON (emitted by QMP only after leaving DP-only
+  mode and restoring the USB3 PCS, including after deferred
+  qmp_combo_dp_power_off() reconfigurations), switch back to the PIPE
+  clock unless qcom,select-utmi-as-pipe-clk is statically set.
+- Re-apply the selected clock mode in dwc3_qcom_resume() before the DWC3
+  core initializes.
+- Unregister the notifier on probe error unwind and at the top of
+  dwc3_qcom_remove() (blocking_notifier_chain_unregister() drains any
+  in-flight callbacks synchronously before clocks are gated under
+  vbus_lock or devm frees struct dwc3_qcom).
+
+This requires no board-specific Device Tree changes and works across all
+Qualcomm platforms using the QMP USB3-DP combo PHY.
+
+Signed-off-by: Mac <22130+theontho@users.noreply.github.com>
+---
+diff --git a/drivers/usb/dwc3/dwc3-qcom.c b/drivers/usb/dwc3/dwc3-qcom.c
+index d3bb5b4..6c6711a 100644
+--- a/drivers/usb/dwc3/dwc3-qcom.c
++++ b/drivers/usb/dwc3/dwc3-qcom.c
+@@ -11,6 +11,7 @@
+ #include <linux/of_clk.h>
+ #include <linux/module.h>
+ #include <linux/kernel.h>
++#include <linux/notifier.h>
+ #include <linux/interconnect.h>
+ #include <linux/platform_device.h>
+ #include <linux/phy/phy.h>
+@@ -89,12 +90,18 @@ struct dwc3_qcom {
+ 	enum usb_role		current_role;
+ 
+ 	/*
+-	 * Serialises the role-switch QSCRATCH update with clock gating. A role
+-	 * change while the glue is suspended is applied when it resumes.
++	 * Serialises QSCRATCH updates (role-switch VBUS override and USB3 PHY
++	 * PIPE/UTMI clock selection) with clock gating. Updates arriving while
++	 * the glue is suspended are applied when it resumes.
+ 	 */
+ 	struct mutex		vbus_lock;
+ 	bool			vbus_override_pending;
+ 	bool			vbus_override;
++	bool			ignore_pipe_clk;
++	bool			select_utmi_clk;
++	struct phy		*usb3_phy;
++	struct notifier_block	phy_nb;
++	unsigned int		phy_event_seq;
+ };
+ 
+ #define to_dwc3_qcom(d) container_of((d), struct dwc3_qcom, dwc)
+@@ -388,6 +395,32 @@ static int dwc3_qcom_suspend(struct dwc3_qcom *qcom, bool wakeup)
+ 	return 0;
+ }
+ 
++static void dwc3_qcom_select_pipe_clk(struct dwc3_qcom *qcom, bool use_utmi)
++{
++	u32 mask = PIPE_UTMI_CLK_SEL | PIPE3_PHYSTATUS_SW;
++	u32 reg;
++
++	reg = readl(qcom->qscratch_base + QSCRATCH_GENERAL_CFG);
++	if (use_utmi ? ((reg & mask) == mask) : !(reg & mask))
++		return;
++
++	/* Configure dwc3 to use UTMI clock or QMP PIPE clock */
++	dwc3_qcom_setbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
++			  PIPE_UTMI_CLK_DIS);
++
++	usleep_range(100, 1000);
++
++	if (use_utmi)
++		dwc3_qcom_setbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG, mask);
++	else
++		dwc3_qcom_clrbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG, mask);
++
++	usleep_range(100, 1000);
++
++	dwc3_qcom_clrbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
++			  PIPE_UTMI_CLK_DIS);
++}
++
+ static int dwc3_qcom_resume(struct dwc3_qcom *qcom, bool wakeup)
+ {
+ 	int ret;
+@@ -410,6 +443,8 @@ static int dwc3_qcom_resume(struct dwc3_qcom *qcom, bool wakeup)
+ 	if (ret)
+ 		dev_warn(qcom->dev, "failed to enable interconnect: %d\n", ret);
+ 
++	dwc3_qcom_select_pipe_clk(qcom, qcom->ignore_pipe_clk || qcom->select_utmi_clk);
++
+ 	if (qcom->vbus_override_pending) {
+ 		dwc3_qcom_vbus_override_enable(qcom, qcom->vbus_override);
+ 		qcom->vbus_override_pending = false;
+@@ -487,21 +522,87 @@ static irqreturn_t qcom_dwc3_resume_irq(int irq, void *data)
+ 	return IRQ_HANDLED;
+ }
+ 
+-static void dwc3_qcom_select_utmi_clk(struct dwc3_qcom *qcom)
++static int dwc3_qcom_phy_notify(struct notifier_block *nb,
++				unsigned long event, void *data)
+ {
+-	/* Configure dwc3 to use UTMI clock as PIPE clock not present */
+-	dwc3_qcom_setbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
+-			  PIPE_UTMI_CLK_DIS);
++	struct dwc3_qcom *qcom = container_of(nb, struct dwc3_qcom, phy_nb);
++	bool use_utmi;
+ 
+-	usleep_range(100, 1000);
++	switch (event) {
++	case PHY_EVENT_PIPE_CLK_OFF:
++		use_utmi = true;
++		break;
++	case PHY_EVENT_PIPE_CLK_ON:
++		use_utmi = false;
++		break;
++	default:
++		return NOTIFY_DONE;
++	}
+ 
+-	dwc3_qcom_setbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
+-			  PIPE_UTMI_CLK_SEL | PIPE3_PHYSTATUS_SW);
++	mutex_lock(&qcom->vbus_lock);
++	qcom->phy_event_seq++;
++	qcom->select_utmi_clk = use_utmi;
++	if (!qcom->is_suspended)
++		dwc3_qcom_select_pipe_clk(qcom,
++					  qcom->ignore_pipe_clk || use_utmi);
++	mutex_unlock(&qcom->vbus_lock);
+ 
+-	usleep_range(100, 1000);
++	return NOTIFY_OK;
++}
+ 
+-	dwc3_qcom_clrbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
+-			  PIPE_UTMI_CLK_DIS);
++static int dwc3_qcom_phy_register(struct dwc3_qcom *qcom)
++{
++	struct device *dev = qcom->dev;
++	unsigned int seq;
++	bool use_utmi;
++	int ret;
++
++	qcom->usb3_phy = devm_phy_optional_get(dev, "usb3-phy");
++	if (IS_ERR(qcom->usb3_phy))
++		return dev_err_probe(dev, PTR_ERR(qcom->usb3_phy),
++				     "failed to get usb3 phy\n");
++	if (!qcom->usb3_phy)
++		return 0;
++
++	qcom->phy_nb.notifier_call = dwc3_qcom_phy_notify;
++	ret = phy_register_notifier(qcom->usb3_phy, &qcom->phy_nb);
++	if (ret) {
++		qcom->usb3_phy = NULL;
++		return ret;
++	}
++
++	/*
++	 * Sync initial state if the PHY is already in DP-only mode before
++	 * dwc3_core_probe() runs dwc3_core_soft_reset(). Query phy_validate()
++	 * outside vbus_lock to preserve lock ordering (phy_mutex -> rwsem ->
++	 * vbus_lock) and discard the snapshot if a newer event raced in.
++	 */
++	mutex_lock(&qcom->vbus_lock);
++	seq = qcom->phy_event_seq;
++	mutex_unlock(&qcom->vbus_lock);
++
++	use_utmi = phy_validate(qcom->usb3_phy, PHY_MODE_USB_HOST_SS,
++				0, NULL) == -EBUSY;
++
++	mutex_lock(&qcom->vbus_lock);
++	if (qcom->phy_event_seq == seq) {
++		qcom->select_utmi_clk = use_utmi;
++		if (!qcom->is_suspended)
++			dwc3_qcom_select_pipe_clk(qcom,
++						  qcom->ignore_pipe_clk || use_utmi);
++	}
++	mutex_unlock(&qcom->vbus_lock);
++
++	return 0;
++}
++
++static void dwc3_qcom_phy_unregister(struct dwc3_qcom *qcom)
++{
++	if (!qcom->usb3_phy)
++		return;
++
++	phy_unregister_notifier(qcom->usb3_phy, &qcom->phy_nb);
++	qcom->usb3_phy = NULL;
+ }
+ 
+ static int dwc3_qcom_request_irq(struct dwc3_qcom *qcom, int irq,
+@@ -745,7 +846,6 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
+ 	struct resource		res;
+ 	struct resource		*r;
+ 	int			ret;
+-	bool			ignore_pipe_clk;
+ 	bool			wakeup_source;
+ 
+ 	qcom = devm_kzalloc(&pdev->dev, sizeof(*qcom), GFP_KERNEL);
+@@ -809,10 +909,15 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
+ 	 * Disable pipe_clk requirement if specified. Used when dwc3
+ 	 * operates without SSPHY and only HS/FS/LS modes are supported.
+ 	 */
+-	ignore_pipe_clk = device_property_read_bool(dev,
++	qcom->ignore_pipe_clk = device_property_read_bool(dev,
+ 				"qcom,select-utmi-as-pipe-clk");
+-	if (ignore_pipe_clk)
+-		dwc3_qcom_select_utmi_clk(qcom);
++	if (qcom->ignore_pipe_clk)
++		dwc3_qcom_select_pipe_clk(qcom, true);
++
++	qcom->is_suspended = false;
++	ret = dwc3_qcom_phy_register(qcom);
++	if (ret)
++		goto clk_disable;
+ 
+ 	qcom->mode = usb_get_dr_mode(dev);
+ 
+@@ -840,7 +945,7 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
+ 	ret = dwc3_core_probe(&probe_data);
+ 	if (ret)  {
+ 		ret = dev_err_probe(dev, ret, "failed to register DWC3 Core\n");
+-		goto clk_disable;
++		goto unreg_phy;
+ 	}
+ 
+ 	ret = dwc3_qcom_interconnect_init(qcom);
+@@ -850,15 +955,19 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
+ 	wakeup_source = of_property_read_bool(dev->of_node, "wakeup-source");
+ 	device_init_wakeup(&pdev->dev, wakeup_source);
+ 
+-	qcom->is_suspended = false;
+ 	WRITE_ONCE(qcom->probe_completed, true);
+ 
+ 	return 0;
+ 
+ remove_core:
+ 	dwc3_core_remove(&qcom->dwc);
++unreg_phy:
++	dwc3_qcom_phy_unregister(qcom);
+ clk_disable:
++	mutex_lock(&qcom->vbus_lock);
+ 	clk_bulk_disable_unprepare(qcom->num_clocks, qcom->clks);
++	qcom->is_suspended = true;
++	mutex_unlock(&qcom->vbus_lock);
+ 
+ 	return ret;
+ }
+@@ -868,11 +977,18 @@ static void dwc3_qcom_remove(struct platform_device *pdev)
+ 	struct dwc3 *dwc = platform_get_drvdata(pdev);
+ 	struct dwc3_qcom *qcom = to_dwc3_qcom(dwc);
+ 
++	dwc3_qcom_phy_unregister(qcom);
++
+ 	if (pm_runtime_resume_and_get(qcom->dev) < 0)
+ 		return;
+ 
+ 	dwc3_core_remove(&qcom->dwc);
++
++	mutex_lock(&qcom->vbus_lock);
+ 	clk_bulk_disable_unprepare(qcom->num_clocks, qcom->clks);
++	qcom->is_suspended = true;
++	mutex_unlock(&qcom->vbus_lock);
++
+ 	dwc3_qcom_interconnect_exit(qcom);
+ 
+ 	pm_runtime_put_noidle(qcom->dev);
