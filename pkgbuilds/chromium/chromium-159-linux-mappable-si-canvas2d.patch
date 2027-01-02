@@ -1,0 +1,96 @@
+--- a/third_party/blink/renderer/platform/graphics/gpu/canvas_utils.cc
++++ b/third_party/blink/renderer/platform/graphics/gpu/canvas_utils.cc
+@@ -6,6 +6,9 @@
+ 
+ #include "base/command_line.h"
+ #include "build/build_config.h"
++#if BUILDFLAG(IS_LINUX)
++#include "base/process/process_metrics.h"
++#endif
+ #include "gpu/command_buffer/client/shared_image_interface.h"
+ #include "gpu/command_buffer/common/shared_image_capabilities.h"
+ #include "gpu/config/gpu_driver_bug_workaround_type.h"
+@@ -116,6 +119,24 @@ bool UseMappableSharedImagesForCanvas2D() {
+   // this case they will have SCANOUT usage added as well (see the method
+   // below).
+   return IsDelegatedCompositingEnabled();
++#elif BUILDFLAG(IS_LINUX)
++  // Only opt HTML Canvas2D into mappable SharedImages for CPU raster when
++  // Skia Graphite is active and the process has enough file descriptors.
++  // Each mappable Canvas2D buffer holds a DMA-BUF FD in the renderer for
++  // its lifetime, and a busy canvas can own several recycled buffers.
++  // Without a raised FD limit, keep the software surface, which holds no
++  // FDs. Other paths (such as a transferred OffscreenCanvas) bypass this
++  // check; see OffscreenCanvasRenderingContext2D::InitializeBacking().
++  constexpr size_t kMinFdsForMappableCanvas2D = 65536;
++  if (base::GetMaxFds() < kMinFdsForMappableCanvas2D) {
++    return false;
++  }
++  auto context_provider_wrapper = SharedGpuContext::ContextProviderWrapper();
++  return context_provider_wrapper &&
++         context_provider_wrapper->ContextProvider()
++                 .GetGpuFeatureInfo()
++                 .status_values[gpu::GPU_FEATURE_TYPE_SKIA_GRAPHITE] ==
++             gpu::kGpuFeatureStatusEnabled;
+ #else
+   return false;
+ #endif
+--- a/third_party/blink/renderer/platform/graphics/gpu/DEPS
++++ b/third_party/blink/renderer/platform/graphics/gpu/DEPS
+@@ -16,6 +16,9 @@ include_rules = [
+ ]
+ 
+ specific_include_rules = {
++  "canvas_utils.cc": [
++    "+base/process/process_metrics.h",
++  ],
+   "drawing_buffer.h": [
+     "+base/containers/flat_set.h",
+   ],
+--- a/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
++++ b/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
+@@ -395,6 +395,20 @@ void BaseRenderingContext2D::CreateSharedImageProvider(
+     return;
+   }
+ 
++#if BUILDFLAG(IS_LINUX)
++  // gbm_wrapper.cc checks both dimensions against kMaxGbmBufferDimension
++  // even when the GPU supports 32768px textures. Guard CPU allocations on
++  // both Ganesh and Graphite. For a transferred OffscreenCanvas, the software
++  // surface fallback supports readback but cannot display the frame on the
++  // placeholder canvas.
++  constexpr int kMaxLinuxMappableCanvas2DDimension = 16384;
++  if (raster_mode == RasterMode::kCPU &&
++      (size.width() > kMaxLinuxMappableCanvas2DDimension ||
++       size.height() > kMaxLinuxMappableCanvas2DDimension)) {
++    return;
++  }
++#endif
++
+   // If we cannot use overlay, we have to remove the scanout flag and the
+   // concurrent read write flag.
+   const auto& shared_image_caps = context_provider_wrapper->ContextProvider()
+--- a/content/renderer/renderer_main_platform_delegate_linux.cc
++++ b/content/renderer/renderer_main_platform_delegate_linux.cc
+@@ -35,7 +35,9 @@ bool RendererMainPlatformDelegate::EnableSandbox() {
+   // process, which can exhaust the default 2048 FD limit on ChromeOS when many
+   // video decoders are active. So increasing the limit to 4096.
+   // See https://crbug.com/404365358 and https://crbug.com/563801582.
+-  base::IncreaseFdLimitTo(4096);
++  // Mappable Canvas2D on Linux can keep thousands of DMA-BUF descriptors
++  // alive across active and recycled canvas buffers.
++  base::IncreaseFdLimitTo(65536);
+ 
+   // The setuid sandbox is started in the zygote process: zygote_main_linux.cc
+   // https://chromium.googlesource.com/chromium/src/+/main/docs/linux/suid_sandbox.md
+--- a/content/gpu/gpu_main.cc
++++ b/content/gpu/gpu_main.cc
+@@ -584,7 +584,7 @@ bool StartSandboxLinux(gpu::GpuWatchdogThread* watchdog_thread,
+   // See https://crbug.com/404365358
+   const auto current_max_fds =
+       base::saturated_cast<unsigned int>(base::GetMaxFds());
+-  constexpr unsigned int kMaxFDsDelta = 1u << 14;
++  constexpr unsigned int kMaxFDsDelta = 1u << 16;
+   const auto new_max_fds =
+       static_cast<unsigned int>(base::ClampMax(current_max_fds, kMaxFDsDelta));
+   base::IncreaseFdLimitTo(new_max_fds);
