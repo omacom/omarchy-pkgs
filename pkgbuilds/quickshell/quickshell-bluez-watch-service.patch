@@ -1,0 +1,291 @@
+diff --git a/src/bluetooth/adapter.cpp b/src/bluetooth/adapter.cpp
+index 7f70a27..03d96dc 100644
+--- a/src/bluetooth/adapter.cpp
++++ b/src/bluetooth/adapter.cpp
+@@ -38,6 +38,7 @@ BluetoothAdapter::BluetoothAdapter(const QString& path, QObject* parent): QObjec
+ 
+ 	if (!this->mInterface->isValid()) {
+ 		qCWarning(logAdapter) << "Could not create DBus interface for adapter at" << path;
++		delete this->mInterface;
+ 		this->mInterface = nullptr;
+ 		return;
+ 	}
+diff --git a/src/bluetooth/adapter.hpp b/src/bluetooth/adapter.hpp
+index 62ff161..0ecfdd3 100644
+--- a/src/bluetooth/adapter.hpp
++++ b/src/bluetooth/adapter.hpp
+@@ -92,8 +92,10 @@ class BluetoothAdapter: public QObject {
+ public:
+ 	explicit BluetoothAdapter(const QString& path, QObject* parent = nullptr);
+ 
+-	[[nodiscard]] bool isValid() const { return this->mInterface->isValid(); }
+-	[[nodiscard]] QString path() const { return this->mInterface->path(); }
++	[[nodiscard]] bool isValid() const { return this->mInterface && this->mInterface->isValid(); }
++	[[nodiscard]] QString path() const {
++		return this->mInterface ? this->mInterface->path() : QString();
++	}
+ 	[[nodiscard]] QString adapterId() const;
+ 
+ 	[[nodiscard]] bool enabled() const { return this->bEnabled; }
+diff --git a/src/bluetooth/bluez.cpp b/src/bluetooth/bluez.cpp
+index f2c4300..f217e42 100644
+--- a/src/bluetooth/bluez.cpp
++++ b/src/bluetooth/bluez.cpp
+@@ -2,10 +2,15 @@
+ 
+ #include <qcontainerfwd.h>
+ #include <qdbusconnection.h>
++#include <qdbusconnectioninterface.h>
+ #include <qdbusextratypes.h>
++#include <qdbusreply.h>
++#include <qdbusservicewatcher.h>
++#include <qlist.h>
+ #include <qlogging.h>
+ #include <qloggingcategory.h>
+ #include <qobject.h>
++#include <qstring.h>
+ #include <qtmetamacros.h>
+ 
+ #include "../core/logcat.hpp"
+@@ -58,10 +63,99 @@ void Bluez::init() {
+ 	    &Bluez::onInterfacesRemoved
+ 	);
+ 
+-	if (!this->objectManager->setInterface("org.bluez", "/", bus)) {
+-		qCDebug(logBluetooth) << "BlueZ is not running. Bluetooth integration will not work.";
++	this->serviceWatcher = new QDBusServiceWatcher(
++	    QStringLiteral("org.bluez"),
++	    bus,
++	    QDBusServiceWatcher::WatchForOwnerChange,
++	    this
++	);
++
++	QObject::connect(
++	    this->serviceWatcher,
++	    &QDBusServiceWatcher::serviceOwnerChanged,
++	    this,
++	    &Bluez::onServiceOwnerChanged
++	);
++
++	if (auto* busInterface = bus.interface()) {
++		const auto ownerReply = busInterface->serviceOwner(QStringLiteral("org.bluez"));
++		if (ownerReply.isValid() && !ownerReply.value().isEmpty()) {
++			this->connectToService(ownerReply.value());
++			return;
++		}
++	}
++
++	qCDebug(logBluetooth) << "BlueZ is not currently running; waiting for org.bluez on system bus.";
++}
++
++void Bluez::connectToService(const QString& owner) {
++	auto bus = QDBusConnection::systemBus();
++	if (!this->objectManager->setInterface(QStringLiteral("org.bluez"), QStringLiteral("/"), bus)) {
++		qCWarning(logBluetooth)
++		    << "Could not connect to BlueZ; waiting for org.bluez to reappear on system bus.";
++		this->mServiceOwner.clear();
+ 		return;
+ 	}
++
++	this->mServiceOwner = owner;
++}
++
++void Bluez::disconnectFromService() {
++	this->mServiceOwner.clear();
++	if (this->objectManager != nullptr) {
++		this->objectManager->resetInterface();
++	}
++	this->clearObjects();
++}
++
++void Bluez::clearObjects() {
++	while (!this->mDeviceMap.isEmpty()) {
++		auto it = this->mDeviceMap.begin();
++		auto* device = it.value();
++		this->mDeviceMap.erase(it);
++
++		if (auto* adapter = device->adapter()) {
++			adapter->devices()->removeObject(device);
++		}
++
++		this->mDevices.removeObject(device);
++		delete device;
++	}
++
++	if (this->mAdapterMap.isEmpty()) return;
++
++	QList<BluetoothAdapter*> removedAdapters;
++	removedAdapters.reserve(this->mAdapterMap.size());
++	while (!this->mAdapterMap.isEmpty()) {
++		auto it = this->mAdapterMap.begin();
++		auto* adapter = it.value();
++		this->mAdapterMap.erase(it);
++		this->mAdapters.removeObject(adapter);
++		removedAdapters.append(adapter);
++	}
++
++	this->updateDefaultAdapter();
++
++	for (auto* adapter: removedAdapters) {
++		delete adapter;
++	}
++}
++
++void Bluez::onServiceOwnerChanged(
++    const QString& /*service*/,
++    const QString& /*oldOwner*/,
++    const QString& newOwner
++) {
++	if (newOwner == this->mServiceOwner) return;
++
++	this->disconnectFromService();
++
++	if (!newOwner.isEmpty()) {
++		qCDebug(logBluetooth) << "BlueZ appeared on system bus with owner" << newOwner;
++		this->connectToService(newOwner);
++	} else {
++		qCDebug(logBluetooth) << "BlueZ left system bus.";
++	}
+ }
+ 
+ void Bluez::onInterfacesAdded(
+@@ -80,7 +174,7 @@ void Bluez::onInterfacesAdded(
+ 		auto* adapter = new BluetoothAdapter(path.path(), this);
+ 
+ 		if (!adapter->isValid()) {
+-			qCWarning(logBluetooth) << "Adapter path is not valid, cannot track: " << device;
++			qCWarning(logBluetooth) << "Adapter path is not valid, cannot track:" << path.path();
+ 			delete adapter;
+ 			return;
+ 		}
+diff --git a/src/bluetooth/bluez.hpp b/src/bluetooth/bluez.hpp
+index 0a30b15..baa4682 100644
+--- a/src/bluetooth/bluez.hpp
++++ b/src/bluetooth/bluez.hpp
+@@ -1,10 +1,12 @@
+ #pragma once
+ 
+ #include <qcontainerfwd.h>
++#include <qdbusservicewatcher.h>
+ #include <qhash.h>
+ #include <qobject.h>
+ #include <qproperty.h>
+ #include <qqmlintegration.h>
++#include <qstring.h>
+ #include <qtmetamacros.h>
+ 
+ #include "../core/doc.hpp"
+@@ -37,13 +39,23 @@ private slots:
+ 	void
+ 	onInterfacesAdded(const QDBusObjectPath& path, const DBusObjectManagerInterfaces& interfaces);
+ 	void onInterfacesRemoved(const QDBusObjectPath& path, const QStringList& interfaces);
++	void onServiceOwnerChanged(
++	    const QString& service,
++	    const QString& oldOwner,
++	    const QString& newOwner
++	);
+ 	void updateDefaultAdapter();
+ 
+ private:
+ 	explicit Bluez();
+ 	void init();
++	void connectToService(const QString& owner);
++	void disconnectFromService();
++	void clearObjects();
+ 
+ 	qs::dbus::DBusObjectManager* objectManager = nullptr;
++	QDBusServiceWatcher* serviceWatcher = nullptr;
++	QString mServiceOwner;
+ 	QHash<QString, BluetoothAdapter*> mAdapterMap;
+ 	QHash<QString, BluetoothDevice*> mDeviceMap;
+ 	ObjectModel<BluetoothAdapter> mAdapters {this};
+diff --git a/src/dbus/objectmanager.cpp b/src/dbus/objectmanager.cpp
+index 258f6fe..6315115 100644
+--- a/src/dbus/objectmanager.cpp
++++ b/src/dbus/objectmanager.cpp
+@@ -24,19 +24,24 @@ DBusObjectManager::DBusObjectManager(QObject* parent): QObject(parent) {
+ 	qDBusRegisterMetaType<DBusObjectManagerObjects>();
+ }
+ 
++void DBusObjectManager::resetInterface() {
++	++this->mGeneration;
++	delete this->mInterface;
++	this->mInterface = nullptr;
++}
++
+ bool DBusObjectManager::setInterface(
+     const QString& service,
+     const QString& path,
+     const QDBusConnection& connection
+ ) {
+-	delete this->mInterface;
++	this->resetInterface();
+ 	this->mInterface = new DBusObjectManagerInterface(service, path, connection, this);
+ 
+ 	if (!this->mInterface->isValid()) {
+ 		qCWarning(logDbusObjectManager) << "Failed to create DBusObjectManagerInterface for" << service
+ 		                                << path << ":" << this->mInterface->lastError();
+-		delete this->mInterface;
+-		this->mInterface = nullptr;
++		this->resetInterface();
+ 		return false;
+ 	}
+ 
+@@ -61,6 +66,7 @@ bool DBusObjectManager::setInterface(
+ void DBusObjectManager::fetchInitialObjects() {
+ 	if (!this->mInterface) return;
+ 
++	const auto generation = this->mGeneration;
+ 	auto reply = this->mInterface->GetManagedObjects();
+ 	auto* watcher = new QDBusPendingCallWatcher(reply, this);
+ 
+@@ -68,16 +74,19 @@ void DBusObjectManager::fetchInitialObjects() {
+ 	    watcher,
+ 	    &QDBusPendingCallWatcher::finished,
+ 	    this,
+-	    [this](QDBusPendingCallWatcher* watcher) {
++	    [this, generation](QDBusPendingCallWatcher* watcher) {
+ 		    const QDBusPendingReply<DBusObjectManagerObjects> reply = *watcher;
+ 		    watcher->deleteLater();
+ 
++		    if (generation != this->mGeneration) return;
++
+ 		    if (reply.isError()) {
+ 			    qCWarning(logDbusObjectManager) << "Failed to get managed objects:" << reply.error();
+ 			    return;
+ 		    }
+ 
+ 		    for (const auto& [path, interfaces]: reply.value().asKeyValueRange()) {
++			    if (generation != this->mGeneration) return;
+ 			    emit this->interfacesAdded(path, interfaces);
+ 		    }
+ 	    }
+diff --git a/src/dbus/objectmanager.hpp b/src/dbus/objectmanager.hpp
+index 4246ea2..49b4ab0 100644
+--- a/src/dbus/objectmanager.hpp
++++ b/src/dbus/objectmanager.hpp
+@@ -4,6 +4,7 @@
+ #include <qobject.h>
+ #include <qstring.h>
+ #include <qtmetamacros.h>
++#include <qtypes.h>
+ 
+ #include "dbus_objectmanager_types.hpp"
+ 
+@@ -22,6 +23,7 @@ public:
+ 	    const QString& path,
+ 	    const QDBusConnection& connection = QDBusConnection::sessionBus()
+ 	);
++	void resetInterface();
+ 
+ signals:
+ 	void
+@@ -32,6 +34,7 @@ private:
+ 	void fetchInitialObjects();
+ 
+ 	DBusObjectManagerInterface* mInterface = nullptr;
++	quint64 mGeneration = 0;
+ };
+ 
+ } // namespace qs::dbus
+\ No newline at end of file
