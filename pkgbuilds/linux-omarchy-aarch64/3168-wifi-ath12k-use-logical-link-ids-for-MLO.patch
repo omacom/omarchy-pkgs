@@ -1,0 +1,1205 @@
+Subject: [PATCH] wifi: ath12k: backport logical link IDs for MLO RX
+
+Backport Baochen Qiang's ath12k logical link ID v5 series. QCC2072 and
+WCN7850 report a logical link ID in peer metadata, not the hardware
+link ID used by QCN9274. Preserve the hardware link ID path on devices
+that provide it.
+
+For 7.3.8, set link_id and link_valid in ieee80211_rx_status instead
+of passing a link station to mac80211. Keep missing MLO mappings
+distinct from link zero so early RX can use address lookup. Release
+only assigned slots and keep them stable across repeated association.
+Keep the existing WBM drop paths and hardware table: this tree does
+not have QCN6432.
+
+Link: https://github.com/torvalds/linux/compare/d0fbb39d65dc9dcb4175fa6b23e473dec3670f4d...9347a4fc49f3cba3e458e4a9a3fb26e364af2b54
+Link: https://patch.msgid.link/20261110-ath12k-logical-link-id-v5-11-26a3ed38db09@oss.qualcomm.com
+---
+diff --git a/drivers/net/wireless/ath/ath12k/core.c b/drivers/net/wireless/ath/ath12k/core.c
+index 4b631cc..0475c6c 100644
+--- a/drivers/net/wireless/ath/ath12k/core.c
++++ b/drivers/net/wireless/ath/ath12k/core.c
+@@ -1510,6 +1510,7 @@ static void ath12k_core_pre_reconfigure_recovery(struct ath12k_base *ab)
+ 			complete_all(&ar->scan.completed);
+ 			complete(&ar->scan.on_channel);
+ 			complete(&ar->peer_assoc_done);
++			complete(&ar->peer_ext_event_done);
+ 			ath12k_peer_delete_wait_flush(ar);
+ 			complete(&ar->install_key_done);
+ 			complete(&ar->vdev_setup_done);
+diff --git a/drivers/net/wireless/ath/ath12k/core.h b/drivers/net/wireless/ath/ath12k/core.h
+index fef0d67..f0699dc 100644
+--- a/drivers/net/wireless/ath/ath12k/core.h
++++ b/drivers/net/wireless/ath/ath12k/core.h
+@@ -143,7 +143,7 @@ struct ath12k_skb_rxcb {
+ 	struct hal_rx_desc *rx_desc;
+ 	u8 err_rel_src;
+ 	u8 err_code;
+-	u8 hw_link_id;
++	u8 drv_link_id;
+ 	u8 unmapped;
+ 	u8 is_frag;
+ 	u8 tid;
+@@ -681,6 +681,7 @@ struct ath12k {
+ 	u8 radio_idx;
+ 
+ 	struct completion peer_assoc_done;
++	struct completion peer_ext_event_done;
+ 	struct list_head peer_delete_waits;
+ 
+ 	int install_key_status;
+diff --git a/drivers/net/wireless/ath/ath12k/dp.c b/drivers/net/wireless/ath/ath12k/dp.c
+index eee9ab7..cbec7f3 100644
+--- a/drivers/net/wireless/ath/ath12k/dp.c
++++ b/drivers/net/wireless/ath/ath12k/dp.c
+@@ -934,6 +934,24 @@ static void ath12k_dp_update_vdev_search(struct ath12k_link_vif *arvif)
+ 	}
+ }
+ 
++u8 ath12k_dp_drv_link_id_to_device_id(struct ath12k_hw_group *ag, u8 drv_link_id)
++{
++	/*
++	 * For a single device group there is only one device, so its
++	 * device id is returned directly without consulting the drv_link_id.
++	 * Otherwise, derive the device id from the drv_link_id.
++	 *
++	 * This is general and works for all chips, but particularly useful for
++	 * WCN7850/QCC2072, which cannot rely on the drv_link_id to look up the
++	 * device id.
++	 */
++	if (ag->num_devices == 1)
++		return ag->ab[0]->device_id;
++
++	return ag->hw_links[drv_link_id].device_id;
++}
++EXPORT_SYMBOL(ath12k_dp_drv_link_id_to_device_id);
++
+ void ath12k_dp_vdev_tx_attach(struct ath12k *ar, struct ath12k_link_vif *arvif)
+ {
+ 	struct ath12k_base *ab = ar->ab;
+diff --git a/drivers/net/wireless/ath/ath12k/dp.h b/drivers/net/wireless/ath/ath12k/dp.h
+index 842d8cd..e9901b9 100644
+--- a/drivers/net/wireless/ath/ath12k/dp.h
++++ b/drivers/net/wireless/ath/ath12k/dp.h
+@@ -726,6 +726,7 @@ ath12k_dp_rxdma_buf_ring_size(const struct ath12k_dp_profile_params *p)
+ 	return p->rxdma_buf_ring_size;
+ }
+ 
++u8 ath12k_dp_drv_link_id_to_device_id(struct ath12k_hw_group *ag, u8 drv_link_id);
+ void ath12k_dp_vdev_tx_attach(struct ath12k *ar, struct ath12k_link_vif *arvif);
+ void ath12k_dp_partner_cc_init(struct ath12k_base *ab);
+ int ath12k_dp_pdev_alloc(struct ath12k_base *ab);
+diff --git a/drivers/net/wireless/ath/ath12k/dp_cmn.h b/drivers/net/wireless/ath/ath12k/dp_cmn.h
+index e17f044..88abe90 100644
+--- a/drivers/net/wireless/ath/ath12k/dp_cmn.h
++++ b/drivers/net/wireless/ath/ath12k/dp_cmn.h
+@@ -9,6 +9,7 @@
+ #include "cmn_defs.h"
+ 
+ struct ath12k_hw_group;
++struct ath12k_dp_link_peer;
+ 
+ /*
+  * ML Peer IDs start from 8192, assuming max SLO clients count 1536,
+@@ -97,6 +98,8 @@ void ath12k_dp_cmn_hw_group_assign(struct ath12k_dp *dp,
+ int ath12k_dp_link_peer_assign(struct ath12k_dp *dp, struct ath12k_dp_hw *dp_hw,
+ 			       u8 vdev_id, struct ieee80211_sta *sta, u8 *addr,
+ 			       u8 link_id, u32 hw_link_id);
++int ath12k_dp_peer_alloc_logical_link_id(struct ath12k_dp *dp,
++					 struct ath12k_dp_link_peer *peer);
+ void ath12k_dp_link_peer_unassign(struct ath12k_dp *dp, struct ath12k_dp_hw *dp_hw,
+ 				  u8 vdev_id, u8 *addr, u32 hw_link_id);
+ void
+diff --git a/drivers/net/wireless/ath/ath12k/dp_htt.c b/drivers/net/wireless/ath/ath12k/dp_htt.c
+index 68968f9..7f5a493 100644
+--- a/drivers/net/wireless/ath/ath12k/dp_htt.c
++++ b/drivers/net/wireless/ath/ath12k/dp_htt.c
+@@ -627,6 +627,7 @@ void ath12k_dp_htt_htc_t2h_msg_handler(struct ath12k_base *ab,
+ 	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
+ 	struct htt_resp_msg *resp = (struct htt_resp_msg *)skb->data;
+ 	enum htt_t2h_msg_type type;
++	u8 logical_link_id, valid;
+ 	u16 peer_id;
+ 	u8 vdev_id;
+ 	u8 mac_addr[ETH_ALEN];
+@@ -708,6 +709,22 @@ void ath12k_dp_htt_htc_t2h_msg_handler(struct ath12k_base *ab,
+ 	case HTT_T2H_MSG_TYPE_MLO_RX_PEER_MAP:
+ 		ath12k_dp_htt_mlo_peer_map_handler(ab, skb);
+ 		break;
++	case HTT_T2H_MSG_TYPE_PEER_EXTENDED:
++		peer_id = le32_get_bits(resp->peer_extended_ev.info,
++					HTT_T2H_PEER_EXT_INFO_PEER_ID);
++		vdev_id = le32_get_bits(resp->peer_extended_ev.info,
++					HTT_T2H_PEER_EXT_INFO_VDEV_ID);
++		peer_mac_h16 = le32_get_bits(resp->peer_extended_ev.info1,
++					     HTT_T2H_PEER_EXT_INFO1_MAC_ADDR_H16);
++		ath12k_dp_get_mac_addr(le32_to_cpu(resp->peer_extended_ev.mac_addr_l32),
++				       peer_mac_h16, mac_addr);
++		logical_link_id = le32_get_bits(resp->peer_extended_ev.info1,
++						HTT_T2H_PEER_EXT_INFO1_LOGICAL_LINK_ID);
++		valid = le32_get_bits(resp->peer_extended_ev.info1,
++				      HTT_T2H_PEER_EXT_INFO1_LOGICAL_LINK_ID_VALID);
++		ath12k_dp_link_peer_extended_event(ab, vdev_id, peer_id, mac_addr,
++						   logical_link_id, valid);
++		break;
+ 	default:
+ 		ath12k_dbg(ab, ATH12K_DBG_DP_HTT, "dp_htt event %d not handled\n",
+ 			   type);
+diff --git a/drivers/net/wireless/ath/ath12k/dp_htt.h b/drivers/net/wireless/ath/ath12k/dp_htt.h
+index 2db7fb2..1d192bd 100644
+--- a/drivers/net/wireless/ath/ath12k/dp_htt.h
++++ b/drivers/net/wireless/ath/ath12k/dp_htt.h
+@@ -933,6 +933,7 @@ enum htt_t2h_msg_type {
+ 	HTT_T2H_MSG_TYPE_MLO_RX_PEER_MAP = 0x29,
+ 	HTT_T2H_MSG_TYPE_PEER_MAP3	= 0x2b,
+ 	HTT_T2H_MSG_TYPE_VDEV_TXRX_STATS_PERIODIC_IND = 0x2c,
++	HTT_T2H_MSG_TYPE_PEER_EXTENDED	= 0x39,
+ };
+ 
+ #define HTT_TARGET_VERSION_MAJOR 3
+@@ -985,12 +986,26 @@ struct htt_t2h_mlo_peer_map_event {
+ 	__le32 reserved[5];
+ } __packed;
+ 
++#define HTT_T2H_PEER_EXT_INFO_PEER_ID		GENMASK(23, 8)
++#define HTT_T2H_PEER_EXT_INFO_VDEV_ID		GENMASK(31, 24)
++#define HTT_T2H_PEER_EXT_INFO1_MAC_ADDR_H16	GENMASK(15, 0)
++#define HTT_T2H_PEER_EXT_INFO1_LOGICAL_LINK_ID	GENMASK(18, 16)
++#define HTT_T2H_PEER_EXT_INFO1_LOGICAL_LINK_ID_VALID	BIT(19)
++
++struct htt_t2h_peer_extended_event {
++	__le32 info;
++	__le32 mac_addr_l32;
++	__le32 info1;
++	__le32 info2;
++} __packed;
++
+ struct htt_resp_msg {
+ 	union {
+ 		struct htt_t2h_version_conf_msg version_msg;
+ 		struct htt_t2h_peer_map_event peer_map_ev;
+ 		struct htt_t2h_peer_unmap_event peer_unmap_ev;
+ 		struct htt_t2h_mlo_peer_map_event mlo_peer_map_ev;
++		struct htt_t2h_peer_extended_event peer_extended_ev;
+ 	};
+ } __packed;
+ 
+diff --git a/drivers/net/wireless/ath/ath12k/dp_peer.c b/drivers/net/wireless/ath/ath12k/dp_peer.c
+index bb5341b..30b35b6 100644
+--- a/drivers/net/wireless/ath/ath12k/dp_peer.c
++++ b/drivers/net/wireless/ath/ath12k/dp_peer.c
+@@ -8,6 +8,7 @@
+ #include "dp_peer.h"
+ #include "debug.h"
+ #include "debugfs.h"
++#include "mac.h"
+ 
+ void ath12k_dp_link_peer_free(struct ath12k_dp_link_peer *peer)
+ {
+@@ -224,6 +225,62 @@ struct ath12k_link_sta *ath12k_dp_link_peer_to_link_sta(struct ath12k_base *ab,
+ 	return arsta;
+ }
+ 
++void ath12k_dp_link_peer_extended_event(struct ath12k_base *ab, u8 vdev_id,
++					u16 peer_id, u8 *mac_addr,
++					u8 logical_link_id, u8 valid)
++{
++	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
++	struct ath12k_dp_link_peer *peer;
++	struct ath12k_dp_peer *dp_peer;
++	struct ath12k *ar;
++
++	if (!valid || logical_link_id >= ATH12K_GROUP_MAX_RADIO) {
++		ath12k_warn(ab, "invalid logical link id %u valid %u\n",
++			    logical_link_id, valid);
++		goto exit;
++	}
++
++	spin_lock_bh(&dp->dp_lock);
++
++	peer = ath12k_dp_link_peer_find_by_vdev_and_addr(dp, vdev_id, mac_addr);
++	if (!peer) {
++		ath12k_warn(ab, "failed to find link peer with vdev id %u addr %pM\n",
++			    vdev_id, mac_addr);
++		goto unlock;
++	}
++
++	if (peer->peer_id != peer_id) {
++		ath12k_warn(ab, "link peer id mismatch, expected %u got %u\n",
++			    peer->peer_id, peer_id);
++		goto unlock;
++	}
++
++	dp_peer = peer->dp_peer;
++	if (!dp_peer)
++		goto unlock;
++
++	peer->drv_link_id = logical_link_id;
++	WRITE_ONCE(dp_peer->link_id_map[logical_link_id], peer->link_id);
++
++	ath12k_dbg(ab, ATH12K_DBG_DP_HTT,
++		   "htt peer extended vdev %d peer %pM id %d logical_link_id %u link_id %u\n",
++		   vdev_id, mac_addr, peer_id, logical_link_id, peer->link_id);
++
++unlock:
++	spin_unlock_bh(&dp->dp_lock);
++
++exit:
++	rcu_read_lock();
++
++	ar = ath12k_mac_get_ar_by_vdev_id(ab, vdev_id);
++	if (ar)
++		complete(&ar->peer_ext_event_done);
++	else
++		ath12k_warn(ab, "failed to get ar with vdev id %u\n", vdev_id);
++
++	rcu_read_unlock();
++}
++
+ static int ath12k_dp_link_peer_rhash_addr_tbl_init(struct ath12k_dp *dp)
+ {
+ 	struct ath12k_base *ab = dp->ab;
+@@ -447,7 +504,9 @@ ath12k_dp_link_peer_find_by_peerid(struct ath12k_pdev_dp *dp_pdev, u16 peer_id)
+ 	if (!dp_peer)
+ 		return NULL;
+ 
+-	link_id = dp_peer->hw_links[dp_pdev->hw_link_id];
++	link_id = READ_ONCE(dp_peer->link_id_map[dp_pdev->hw_link_id]);
++	if (link_id >= ARRAY_SIZE(dp_peer->link_peers))
++		return NULL;
+ 
+ 	return rcu_dereference(dp_peer->link_peers[link_id]);
+ }
+@@ -486,6 +545,10 @@ int ath12k_dp_peer_create(struct ath12k_dp_hw *dp_hw, u8 *addr,
+ 
+ 	dp_peer->sec_type = HAL_ENCRYPT_TYPE_OPEN;
+ 	dp_peer->sec_type_grp = HAL_ENCRYPT_TYPE_OPEN;
++	dp_peer->free_slot_map = U16_MAX;
++	if (dp_peer->is_mlo)
++		memset(dp_peer->link_id_map, ATH12K_INVALID_LINK_ID,
++		       sizeof(dp_peer->link_id_map));
+ 	dp_peer->ucast_ra_only = params->ucast_ra_only;
+ 
+ 	spin_lock_bh(&dp_hw->peer_lock);
+@@ -536,6 +599,52 @@ void ath12k_dp_peer_delete(struct ath12k_dp_hw *dp_hw, u8 *addr,
+ 	kfree(dp_peer);
+ }
+ 
++int ath12k_dp_peer_alloc_logical_link_id(struct ath12k_dp *dp,
++					 struct ath12k_dp_link_peer *peer)
++{
++	struct ath12k_dp_peer *dp_peer = peer->dp_peer;
++	u8 slot;
++
++	lockdep_assert_held(&dp->dp_lock);
++
++	if (dp->hw_params->support_hw_link_id)
++		return 0;
++
++	if (test_bit(WMI_TLV_SERVICE_PER_LINK_STATS_SUPPORT,
++		     dp->ab->wmi_ab.svc_map))
++		return 0;
++
++	if (peer->drv_link_id < ARRAY_SIZE(dp_peer->link_id_map))
++		return 0;
++
++	slot = __ffs(dp_peer->free_slot_map);
++	if (slot >= ARRAY_SIZE(dp_peer->link_id_map))
++		return -ENOSPC;
++
++	dp_peer->free_slot_map &= ~BIT(slot);
++	peer->drv_link_id = slot;
++	WRITE_ONCE(dp_peer->link_id_map[slot], peer->link_id);
++
++	return 0;
++}
++
++static void ath12k_dp_peer_free_logical_link_id(struct ath12k_dp *dp,
++						struct ath12k_dp_link_peer *peer)
++{
++	struct ath12k_dp_peer *dp_peer = peer->dp_peer;
++
++	lockdep_assert_held(&dp->dp_lock);
++
++	if (dp->hw_params->support_hw_link_id)
++		return;
++
++	if (test_bit(WMI_TLV_SERVICE_PER_LINK_STATS_SUPPORT,
++		     dp->ab->wmi_ab.svc_map))
++		return;
++
++	dp_peer->free_slot_map |= BIT(peer->drv_link_id);
++}
++
+ int ath12k_dp_link_peer_assign(struct ath12k_dp *dp, struct ath12k_dp_hw *dp_hw,
+ 			       u8 vdev_id, struct ieee80211_sta *sta, u8 *addr,
+ 			       u8 link_id, u32 hw_link_id)
+@@ -573,39 +682,51 @@ int ath12k_dp_link_peer_assign(struct ath12k_dp *dp, struct ath12k_dp_hw *dp_hw,
+ 		dp_peer->peer_id = peer->peer_id;
+ 
+ 	peer->dp_peer = dp_peer;
+-	peer->hw_link_id = hw_link_id;
+ 
+-	dp_peer->hw_links[peer->hw_link_id] = link_id;
++	/*
++	 * Only devices that use hw_link_id can map it to the IEEE80211
++	 * link id here. Devices that do not support hw_link_id fill
++	 * link_id_map later, either from the PEER_EXTENDED HTT event or
++	 * from the logical link id allocated at peer assoc.
++	 */
++	if (dp->hw_params->support_hw_link_id) {
++		peer->drv_link_id = hw_link_id;
++		WRITE_ONCE(dp_peer->link_id_map[peer->drv_link_id], link_id);
++	} else {
++		peer->drv_link_id = ATH12K_INVALID_LINK_ID;
++	}
+ 
+ 	peerid_index = ath12k_dp_peer_get_peerid_index(dp, peer->peer_id);
+ 
+ 	rcu_assign_pointer(dp_peer->link_peers[peer->link_id], peer);
+-	WRITE_ONCE(dp_peer->link_peers_map,
+-		   READ_ONCE(dp_peer->link_peers_map) | BIT(peer->link_id));
+ 
+ 	rcu_assign_pointer(dp_hw->dp_peers[peerid_index], dp_peer);
+ 
+ 	spin_unlock_bh(&dp_hw->peer_lock);
+ 
+-	/*
+-	 * In case of Split PHY and roaming scenario, pdev idx
+-	 * might differ but both the pdev will share same rhash
+-	 * table. In that case update the rhash table if link_peer is
+-	 * already present
+-	 */
+-	temp_peer = ath12k_dp_link_peer_find_by_addr(dp, addr);
+-	if (temp_peer && temp_peer->hw_link_id != hw_link_id)
+-		ath12k_dp_link_peer_rhash_delete(dp, temp_peer);
+-
+-	ret = ath12k_dp_link_peer_rhash_add(dp, peer);
+-	if (ret) {
++	if (dp->hw_params->support_hw_link_id) {
+ 		/*
+-		 * If new entry addition failed, add back old entry
+-		 * If old entry addition also fails, then nothing
+-		 * can be done, simply proceed
++		 * In case of Split PHY and roaming scenario, pdev idx
++		 * might differ but both the pdev will share same rhash
++		 * table. In that case update the rhash table if link_peer is
++		 * already present
+ 		 */
+-		if (temp_peer)
+-			ath12k_dp_link_peer_rhash_add(dp, temp_peer);
++		temp_peer = ath12k_dp_link_peer_find_by_addr(dp, addr);
++		if (temp_peer && temp_peer->drv_link_id != hw_link_id)
++			ath12k_dp_link_peer_rhash_delete(dp, temp_peer);
++
++		ret = ath12k_dp_link_peer_rhash_add(dp, peer);
++		if (ret) {
++			/*
++			 * If new entry addition failed, add back old entry
++			 * If old entry addition also fails, then nothing
++			 * can be done, simply proceed
++			 */
++			if (temp_peer)
++				ath12k_dp_link_peer_rhash_add(dp, temp_peer);
++		}
++	} else {
++		ret = ath12k_dp_link_peer_rhash_add(dp, peer);
+ 	}
+ 
+ 	spin_unlock_bh(&dp->dp_lock);
+@@ -639,22 +760,29 @@ void ath12k_dp_link_peer_unassign(struct ath12k_dp *dp, struct ath12k_dp_hw *dp_
+ 	spin_lock_bh(&dp_hw->peer_lock);
+ 
+ 	dp_peer = peer->dp_peer;
+-	dp_peer->hw_links[peer->hw_link_id] = 0;
++	if (peer->drv_link_id < ARRAY_SIZE(dp_peer->link_id_map)) {
++		WRITE_ONCE(dp_peer->link_id_map[peer->drv_link_id],
++			   ATH12K_INVALID_LINK_ID);
++		ath12k_dp_peer_free_logical_link_id(dp, peer);
++	}
+ 
+ 	peerid_index = ath12k_dp_peer_get_peerid_index(dp, peer->peer_id);
+ 
+ 	rcu_assign_pointer(dp_peer->link_peers[peer->link_id], NULL);
+-	WRITE_ONCE(dp_peer->link_peers_map,
+-		   READ_ONCE(dp_peer->link_peers_map) & ~BIT(peer->link_id));
+ 
+ 	rcu_assign_pointer(dp_hw->dp_peers[peerid_index], NULL);
+ 
+ 	spin_unlock_bh(&dp_hw->peer_lock);
+ 
+-	/* To handle roaming and split phy scenario */
+-	temp_peer = ath12k_dp_link_peer_find_by_addr(dp, addr);
+-	if (temp_peer && temp_peer->hw_link_id == hw_link_id)
++	if (dp->hw_params->support_hw_link_id) {
++		/* To handle roaming and split phy scenario */
++		temp_peer = ath12k_dp_link_peer_find_by_addr(dp, addr);
++		if (temp_peer && temp_peer->drv_link_id == hw_link_id)
++			ath12k_dp_link_peer_rhash_delete(dp, peer);
++	} else {
+ 		ath12k_dp_link_peer_rhash_delete(dp, peer);
++	}
++	peer->drv_link_id = ATH12K_INVALID_LINK_ID;
+ 
+ 	spin_unlock_bh(&dp->dp_lock);
+ 
+diff --git a/drivers/net/wireless/ath/ath12k/dp_peer.h b/drivers/net/wireless/ath/ath12k/dp_peer.h
+index 3503840..e88e2bc 100644
+--- a/drivers/net/wireless/ath/ath12k/dp_peer.h
++++ b/drivers/net/wireless/ath/ath12k/dp_peer.h
+@@ -101,7 +101,12 @@ struct ath12k_dp_link_peer {
+ 	/* peer addr based rhashtable list pointer */
+ 	struct rhash_head rhash_addr;
+ 
+-	u8 hw_link_id;
++	/*
++	 * Driver link id of this link peer. It is the hw_link_id for
++	 * QCN9274 and the logical_link_id for WCN7850/QCC2072. Only one
++	 * of them is used at a time.
++	 */
++	u8 drv_link_id;
+ 	u32 rx_tid_active_bitmask;
+ 
+ 	/* link stats */
+@@ -119,6 +124,9 @@ struct ath12k_dp_link_peer {
+ void ath12k_dp_link_peer_unmap_event(struct ath12k_base *ab, u16 peer_id);
+ void ath12k_dp_link_peer_map_event(struct ath12k_base *ab, u8 vdev_id, u16 peer_id,
+ 				   u8 *mac_addr, u16 ast_hash, u16 hw_peer_id);
++void ath12k_dp_link_peer_extended_event(struct ath12k_base *ab, u8 vdev_id,
++					u16 peer_id, u8 *mac_addr,
++					u8 logical_link_id, u8 valid);
+ 
+ struct ath12k_dp_peer {
+ 	struct list_head list;
+@@ -133,14 +141,26 @@ struct ath12k_dp_peer {
+ 	int peer_id;
+ 	struct ieee80211_sta *sta;
+ 
+-	u8 hw_links[ATH12K_GROUP_MAX_RADIO];
++	/*
++	 * Maps a driver link index to the IEEE80211 link id. The index is
++	 * the hw_link_id for QCN9274 and the logical_link_id for
++	 * WCN7850/QCC2072.
++	 */
++	u8 link_id_map[ATH12K_GROUP_MAX_RADIO];
++	/*
++	 * Tracks which link_id_map slots are free for devices that do not
++	 * support hw_link_id and do not report per-link stats. A set bit
++	 * means the slot is free. Mirrors the firmware logical link id
++	 * allocation: the lowest free slot is assigned at peer assoc and
++	 * released when the link peer is removed.
++	 */
++	u16 free_slot_map;
+ 
+ 	u16 sec_type_grp;
+ 	u16 sec_type;
+ 
+ 	/* Info used in MMIC verification of * RX fragments */
+ 	struct ieee80211_key_conf *keys[WMI_MAX_KEY_INDEX + 1];
+-	unsigned long link_peers_map;
+ 	struct ath12k_dp_link_peer __rcu *link_peers[ATH12K_NUM_MAX_LINKS];
+ 	struct ath12k_reoq_buf reoq_bufs[IEEE80211_NUM_TIDS + 1];
+ 	struct ath12k_dp_rx_tid rx_tid[IEEE80211_NUM_TIDS + 1];
+diff --git a/drivers/net/wireless/ath/ath12k/dp_rx.c b/drivers/net/wireless/ath/ath12k/dp_rx.c
+index 7ff15d8..a93e883 100644
+--- a/drivers/net/wireless/ath/ath12k/dp_rx.c
++++ b/drivers/net/wireless/ath/ath12k/dp_rx.c
+@@ -1388,8 +1388,18 @@ void ath12k_dp_rx_deliver_msdu(struct ath12k_pdev_dp *dp_pdev, struct napi_struc
+ 	pubsta = peer ? peer->sta : NULL;
+ 
+ 	status->link_valid = 0;
+-	if (pubsta && pubsta->valid_links)
+-		ath12k_hw_set_rx_link_id(dp->hw_params, peer, rxcb, status);
++	if (pubsta && pubsta->valid_links) {
++		u8 link_id = READ_ONCE(peer->link_id_map[rxcb->drv_link_id]);
++
++		/* Let mac80211 resolve early frames by address until association
++		 * supplies a mapping. Link zero is a valid negotiated link.
++		 */
++		if (link_id < IEEE80211_MLD_MAX_NUM_LINKS &&
++		    (pubsta->valid_links & BIT(link_id))) {
++			status->link_id = link_id;
++			status->link_valid = 1;
++		}
++	}
+ 
+ 	ath12k_dbg(dp->ab, ATH12K_DBG_DATA,
+ 		   "rx skb %p len %u peer %pM %d %s sn %u %s%s%s%s%s%s%s%s%s%s rate_idx %u vht_nss %u freq %u band %u flag 0x%x fcs-err %i mic-err %i amsdu-more %i\n",
+diff --git a/drivers/net/wireless/ath/ath12k/dp_rx.h b/drivers/net/wireless/ath/ath12k/dp_rx.h
+index 0660db0..fa09177 100644
+--- a/drivers/net/wireless/ath/ath12k/dp_rx.h
++++ b/drivers/net/wireless/ath/ath12k/dp_rx.h
+@@ -164,10 +164,20 @@ static inline void ath12k_dp_rx_desc_get_crypto_header(struct ath12k_hal *hal,
+ 	hal->ops->rx_desc_get_crypto_header(desc, crypto_hdr, enctype);
+ }
+ 
+-static inline u8 ath12k_dp_rx_get_msdu_src_link(struct ath12k_hal *hal,
+-						struct hal_rx_desc *desc)
++static inline u8
++ath12k_dp_rx_reo_get_drv_link_id(struct ath12k_dp *dp,
++				 struct hal_reo_dest_ring *reo_desc)
+ {
+-	return hal->ops->rx_desc_get_msdu_src_link_id(desc);
++	return dp->hal->ops->rx_reo_desc_get_drv_link_id(dp, reo_desc);
++}
++
++static inline u8
++ath12k_dp_rx_wbm_get_drv_link_id(struct ath12k_dp *dp,
++				 struct hal_rx_desc *rx_desc,
++				 __le32 peer_metadata)
++{
++	return dp->hal->ops->rx_msdu_desc_get_drv_link_id(dp, rx_desc,
++							  peer_metadata);
+ }
+ 
+ static inline void ath12k_dp_clean_up_skb_list(struct sk_buff_head *skb_list)
+diff --git a/drivers/net/wireless/ath/ath12k/hal.h b/drivers/net/wireless/ath/ath12k/hal.h
+index 3a874db..343e163 100644
+--- a/drivers/net/wireless/ath/ath12k/hal.h
++++ b/drivers/net/wireless/ath/ath12k/hal.h
+@@ -1378,7 +1378,11 @@ struct hal_ops {
+ 					  enum hal_encrypt_type enctype);
+ 	void (*rx_desc_copy_end_tlv)(struct hal_rx_desc *fdesc,
+ 				     struct hal_rx_desc *ldesc);
+-	u8 (*rx_desc_get_msdu_src_link_id)(struct hal_rx_desc *desc);
++	u8 (*rx_reo_desc_get_drv_link_id)(struct ath12k_dp *dp,
++					  struct hal_reo_dest_ring *reo_desc);
++	u8 (*rx_msdu_desc_get_drv_link_id)(struct ath12k_dp *dp,
++					   struct hal_rx_desc *rx_desc,
++					   __le32 peer_metadata);
+ 	void (*extract_rx_desc_data)(struct hal_rx_desc_data *rx_desc_data,
+ 				     struct hal_rx_desc *rx_desc,
+ 				     struct hal_rx_desc *ldesc);
+diff --git a/drivers/net/wireless/ath/ath12k/hw.h b/drivers/net/wireless/ath/ath12k/hw.h
+index 011bb22..fe2ecf1 100644
+--- a/drivers/net/wireless/ath/ath12k/hw.h
++++ b/drivers/net/wireless/ath/ath12k/hw.h
+@@ -13,10 +13,6 @@
+ #include "wmi.h"
+ #include "hal.h"
+ 
+-struct ath12k_dp_peer;
+-struct ath12k_skb_rxcb;
+-struct ieee80211_rx_status;
+-
+ /* Target configuration defines */
+ 
+ /* Num VDEVS per radio */
+@@ -130,6 +126,8 @@ enum ath12k_bus {
+ #define ATH12K_EXT_IRQ_GRP_NUM_MAX 11
+ 
+ struct hal_rx_desc;
++struct hal_reo_dest_ring;
++struct ath12k_dp;
+ struct hal_tcl_data_cmd;
+ struct htt_rx_ring_tlv_filter;
+ enum hal_encrypt_type;
+@@ -238,6 +236,7 @@ struct ath12k_hw_params {
+ 	} client;
+ 
+ 	bool host_alloc_ml_id;
++	bool support_hw_link_id;
+ };
+ 
+ struct ath12k_hw_ops {
+@@ -249,9 +248,6 @@ struct ath12k_hw_ops {
+ 	bool (*dp_srng_is_tx_comp_ring)(int ring_num);
+ 	bool (*is_frame_link_agnostic)(struct ath12k_link_vif *arvif,
+ 				       struct ieee80211_mgmt *mgmt);
+-	void (*set_rx_link_id)(struct ath12k_dp_peer *dp_peer,
+-			       struct ath12k_skb_rxcb *rxcb,
+-			       struct ieee80211_rx_status *status);
+ };
+ 
+ static inline
+@@ -282,15 +278,6 @@ static inline int ath12k_hw_mac_id_to_srng_id(const struct ath12k_hw_params *hw,
+ 	return 0;
+ }
+ 
+-static inline void ath12k_hw_set_rx_link_id(const struct ath12k_hw_params *hw,
+-					    struct ath12k_dp_peer *dp_peer,
+-					    struct ath12k_skb_rxcb *rxcb,
+-					    struct ieee80211_rx_status *status)
+-{
+-	if (hw->hw_ops->set_rx_link_id)
+-		hw->hw_ops->set_rx_link_id(dp_peer, rxcb, status);
+-}
+-
+ struct ath12k_fw_ie {
+ 	__le32 id;
+ 	__le32 len;
+diff --git a/drivers/net/wireless/ath/ath12k/mac.c b/drivers/net/wireless/ath/ath12k/mac.c
+index 73a8c93..eec44bb 100644
+--- a/drivers/net/wireless/ath/ath12k/mac.c
++++ b/drivers/net/wireless/ath/ath12k/mac.c
+@@ -1241,8 +1241,6 @@ void ath12k_mac_peer_cleanup_all(struct ath12k *ar)
+ 		if (dp_peer) {
+ 			peerid_index = ath12k_dp_peer_get_peerid_index(dp, peer->peer_id);
+ 			rcu_assign_pointer(dp_peer->link_peers[peer->link_id], NULL);
+-			WRITE_ONCE(dp_peer->link_peers_map,
+-				   READ_ONCE(dp_peer->link_peers_map) & ~BIT(peer->link_id));
+ 			rcu_assign_pointer(dp_hw->dp_peers[peerid_index], NULL);
+ 		}
+ 		spin_unlock_bh(&dp_hw->peer_lock);
+@@ -3897,6 +3895,7 @@ static int ath12k_mac_peer_assoc(struct ath12k *ar,
+ 	int ret;
+ 
+ 	reinit_completion(&ar->peer_assoc_done);
++	reinit_completion(&ar->peer_ext_event_done);
+ 	reinit_completion(&ah->peer_ml_id_done);
+ 
+ 	ret = ath12k_wmi_send_peer_assoc_cmd(ar, peer_arg);
+@@ -3912,6 +3911,55 @@ static int ath12k_mac_peer_assoc(struct ath12k *ar,
+ 		return -ETIMEDOUT;
+ 	}
+ 
++	if (!ar->ab->hw_params->support_hw_link_id &&
++	    peer_arg->ml.enabled &&
++	    peer_arg->is_assoc) {
++		const u8 *addr = peer_arg->peer_mac;
++		u32 vdev_id = peer_arg->vdev_id;
++
++		if (test_bit(WMI_TLV_SERVICE_PER_LINK_STATS_SUPPORT,
++			     ar->ab->wmi_ab.svc_map)) {
++			/*
++			 * The firmware reports the logical link id of this peer
++			 * in the PEER_EXTENDED event, which fills link_id_map.
++			 * Wait for it before returning.
++			 */
++			if (!wait_for_completion_timeout(&ar->peer_ext_event_done,
++							 1 * HZ)) {
++				ath12k_warn(ar->ab,
++					    "failed to get peer extended event for %pM vdev %u\n",
++					    addr, vdev_id);
++				return -ETIMEDOUT;
++			}
++		} else {
++			/*
++			 * The firmware does not report the logical link id, so
++			 * allocate it on the host by mirroring the firmware
++			 * scheme: assign the lowest free slot.
++			 */
++			struct ath12k_dp *dp = ath12k_ab_to_dp(ar->ab);
++			struct ath12k_dp_link_peer *peer;
++
++			guard(spinlock_bh)(&dp->dp_lock);
++
++			peer = ath12k_dp_link_peer_find_by_vdev_and_addr(dp, vdev_id,
++									 addr);
++			if (!peer) {
++				ath12k_warn(ar->ab, "failed to find dp_link_peer with mac %pM vdev %u\n",
++					    addr, vdev_id);
++				return -ENOENT;
++			}
++
++			ret = ath12k_dp_peer_alloc_logical_link_id(dp, peer);
++			if (ret) {
++				ath12k_warn(ar->ab,
++					    "failed to allocate logical link id for %pM: %d\n",
++					    addr, ret);
++				return ret;
++			}
++		}
++	}
++
+ 	/*
+ 	 * For devices where the firmware allocates the MLD peer ID, the host
+ 	 * learns the real ID only from the MLO_RX_PEER_MAP HTT event, which is
+@@ -15201,6 +15249,7 @@ static void ath12k_mac_setup(struct ath12k *ar)
+ 	init_completion(&ar->vdev_setup_done);
+ 	init_completion(&ar->vdev_delete_done);
+ 	init_completion(&ar->peer_assoc_done);
++	init_completion(&ar->peer_ext_event_done);
+ 	init_completion(&ar->install_key_done);
+ 	init_completion(&ar->bss_survey_done);
+ 	init_completion(&ar->scan.started);
+diff --git a/drivers/net/wireless/ath/ath12k/wifi7/dp_rx.c b/drivers/net/wireless/ath/ath12k/wifi7/dp_rx.c
+index 95d87dd..99907a9 100644
+--- a/drivers/net/wireless/ath/ath12k/wifi7/dp_rx.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/dp_rx.c
+@@ -35,6 +35,21 @@ static u16 ath12k_wifi7_dp_rx_get_peer_id(struct ath12k_dp *dp,
+ 	}
+ }
+ 
++u8 ath12k_wifi7_dp_rx_get_logical_link_id(struct ath12k_dp *dp,
++					  __le32 peer_metadata)
++{
++	switch (dp->peer_metadata_ver) {
++	case ATH12K_PEER_METADATA_V1:
++		return le32_get_bits(peer_metadata,
++				     RX_MPDU_DESC_META_DATA_V1_LOGICAL_LINK_ID);
++	case ATH12K_PEER_METADATA_V1A:
++		return le32_get_bits(peer_metadata,
++				     RX_MPDU_DESC_META_DATA_V1A_LOGICAL_LINK_ID);
++	default:
++		return ATH12K_GROUP_MAX_RADIO;
++	}
++}
++
+ void ath12k_wifi7_peer_rx_tid_qref_setup(struct ath12k_base *ab, u16 peer_id, u16 tid,
+ 					 dma_addr_t paddr)
+ {
+@@ -599,7 +614,7 @@ ath12k_wifi7_dp_rx_process_received_packets(struct ath12k_dp *dp,
+ 	struct ath12k_base *partner_ab;
+ 	struct hal_rx_desc_data rx_info;
+ 	struct ath12k_dp *partner_dp;
+-	u8 hw_link_id, pdev_idx;
++	u8 drv_link_id, pdev_idx, device_id;
+ 	int ret;
+ 
+ 	if (skb_queue_empty(msdu_list))
+@@ -612,11 +627,11 @@ ath12k_wifi7_dp_rx_process_received_packets(struct ath12k_dp *dp,
+ 
+ 	while ((msdu = __skb_dequeue(msdu_list))) {
+ 		rxcb = ATH12K_SKB_RXCB(msdu);
+-		hw_link_id = rxcb->hw_link_id;
+-		partner_dp = ath12k_dp_hw_grp_to_dp(dp_hw_grp,
+-						    hw_links[hw_link_id].device_id);
++		drv_link_id = rxcb->drv_link_id;
++		device_id = ath12k_dp_drv_link_id_to_device_id(ag, drv_link_id);
++		partner_dp = ath12k_dp_hw_grp_to_dp(dp_hw_grp, device_id);
+ 		pdev_idx = ath12k_hw_mac_id_to_pdev_id(partner_dp->hw_params,
+-						       hw_links[hw_link_id].pdev_idx);
++						       hw_links[drv_link_id].pdev_idx);
+ 		partner_ab = partner_dp->ab;
+ 		ar = partner_ab->pdevs[pdev_idx].ar;
+ 		if (!rcu_dereference(partner_ab->pdevs_active[pdev_idx])) {
+@@ -657,7 +672,6 @@ int ath12k_wifi7_dp_rx_process(struct ath12k_dp *dp, int ring_id,
+ 	struct ath12k_hal *hal = dp->hal;
+ 	struct ath12k_dp_hw_group *dp_hw_grp = &ag->dp_hw_grp;
+ 	struct list_head rx_desc_used_list[ATH12K_MAX_DEVICES];
+-	struct ath12k_hw_link *hw_links = ag->hw_links;
+ 	int num_buffs_reaped[ATH12K_MAX_DEVICES] = {};
+ 	struct ath12k_rx_desc_info *desc_info;
+ 	struct dp_rxdma_ring *rx_ring = &dp->rx_refill_buf_ring;
+@@ -666,7 +680,7 @@ int ath12k_wifi7_dp_rx_process(struct ath12k_dp *dp, int ring_id,
+ 	struct sk_buff_head msdu_list;
+ 	struct ath12k_skb_rxcb *rxcb;
+ 	int total_msdu_reaped = 0;
+-	u8 hw_link_id, device_id;
++	u8 drv_link_id, device_id;
+ 	struct hal_srng *srng;
+ 	struct sk_buff *msdu;
+ 	bool done = false;
+@@ -693,14 +707,22 @@ try_again:
+ 		cookie = le32_get_bits(desc->buf_addr_info.info1,
+ 				       BUFFER_ADDR_INFO1_SW_COOKIE);
+ 
+-		hw_link_id = le32_get_bits(desc->info0,
+-					   HAL_REO_DEST_RING_INFO0_SRC_LINK_ID);
+-
+ 		desc_va = ((u64)le32_to_cpu(desc->buf_va_hi) << 32 |
+ 			   le32_to_cpu(desc->buf_va_lo));
+ 		desc_info = (struct ath12k_rx_desc_info *)((unsigned long)desc_va);
+ 
+-		device_id = hw_links[hw_link_id].device_id;
++		drv_link_id = ath12k_dp_rx_reo_get_drv_link_id(dp, desc);
++		if (unlikely(drv_link_id >= ATH12K_GROUP_MAX_RADIO)) {
++			if (desc_info && desc_info->skb) {
++				dev_kfree_skb_any(desc_info->skb);
++				desc_info->skb = NULL;
++			}
++
++			ath12k_warn(ab, "invalid drv link id %u\n", drv_link_id);
++			continue;
++		}
++
++		device_id = ath12k_dp_drv_link_id_to_device_id(ag, drv_link_id);
+ 		partner_dp = ath12k_dp_hw_grp_to_dp(dp_hw_grp, device_id);
+ 		if (unlikely(!partner_dp)) {
+ 			if (desc_info->skb) {
+@@ -755,7 +777,7 @@ try_again:
+ 					RX_MSDU_DESC_INFO0_LAST_MSDU_IN_MPDU);
+ 		rxcb->is_continuation = !!(le32_to_cpu(msdu_info->info0) &
+ 					   RX_MSDU_DESC_INFO0_MSDU_CONTINUATION);
+-		rxcb->hw_link_id = hw_link_id;
++		rxcb->drv_link_id = drv_link_id;
+ 		rxcb->peer_id = ath12k_wifi7_dp_rx_get_peer_id(dp, dp->peer_metadata_ver,
+ 							       mpdu_info->peer_meta_data);
+ 		rxcb->tid = le32_get_bits(mpdu_info->info0,
+@@ -1426,7 +1448,7 @@ int ath12k_wifi7_dp_rx_process_err(struct ath12k_dp *dp, struct napi_struct *nap
+ 	struct dp_srng *reo_except;
+ 	struct ath12k_hw_link *hw_links = ag->hw_links;
+ 	struct ath12k_pdev_dp *dp_pdev;
+-	u8 hw_link_id, device_id;
++	u8 drv_link_id, device_id;
+ 	u32 desc_bank, num_msdus;
+ 	struct hal_srng *srng;
+ 	dma_addr_t paddr;
+@@ -1455,9 +1477,13 @@ int ath12k_wifi7_dp_rx_process_err(struct ath12k_dp *dp, struct napi_struct *nap
+ 		drop = false;
+ 		dp->device_stats.err_ring_pkts++;
+ 
+-		hw_link_id = le32_get_bits(reo_desc->info0,
+-					   HAL_REO_DEST_RING_INFO0_SRC_LINK_ID);
+-		device_id = hw_links[hw_link_id].device_id;
++		drv_link_id = ath12k_dp_rx_reo_get_drv_link_id(dp, reo_desc);
++		if (unlikely(drv_link_id >= ATH12K_GROUP_MAX_RADIO)) {
++			ath12k_warn(ab, "invalid drv link id %u\n", drv_link_id);
++			continue;
++		}
++
++		device_id = ath12k_dp_drv_link_id_to_device_id(ag, drv_link_id);
+ 		partner_dp = ath12k_dp_hw_grp_to_dp(dp_hw_grp, device_id);
+ 
+ 		/* Below case is added to handle data packet from un-associated clients.
+@@ -1484,7 +1510,7 @@ int ath12k_wifi7_dp_rx_process_err(struct ath12k_dp *dp, struct napi_struct *nap
+ 		}
+ 
+ 		pdev_idx = ath12k_hw_mac_id_to_pdev_id(partner_dp->hw_params,
+-						       hw_links[hw_link_id].pdev_idx);
++						       hw_links[drv_link_id].pdev_idx);
+ 
+ 		link_desc_banks = partner_dp->link_desc_banks;
+ 		link_desc_va = link_desc_banks[desc_bank].vaddr +
+@@ -1912,7 +1938,7 @@ int ath12k_wifi7_dp_rx_process_wbm_err(struct ath12k_dp *dp,
+ 	struct ath12k_rx_desc_info *desc_info;
+ 	struct ath12k_device_dp_stats *device_stats = &dp->device_stats;
+ 	struct ath12k_hw_link *hw_links = ag->hw_links;
+-	u8 hw_link_id, device_id;
++	u8 drv_link_id, device_id;
+ 	int ret, pdev_idx;
+ 	struct hal_rx_desc *msdu_data;
+ 
+@@ -2004,9 +2030,9 @@ int ath12k_wifi7_dp_rx_process_wbm_err(struct ath12k_dp *dp,
+ 			continue;
+ 		}
+ 
+-		hw_link_id = ath12k_dp_rx_get_msdu_src_link(partner_dp->hal,
+-							    msdu_data);
+-		if (hw_link_id >= ATH12K_GROUP_MAX_RADIO) {
++		drv_link_id = ath12k_dp_rx_wbm_get_drv_link_id(partner_dp, msdu_data,
++							       err_info.peer_metadata);
++		if (drv_link_id >= ATH12K_GROUP_MAX_RADIO) {
+ 			dev_kfree_skb_any(msdu);
+ 
+ 			/* In any case continuation bit is set
+@@ -2021,7 +2047,7 @@ int ath12k_wifi7_dp_rx_process_wbm_err(struct ath12k_dp *dp,
+ 
+ 			skb_queue_walk(&scatter_msdu_list, msdu) {
+ 				rxcb = ATH12K_SKB_RXCB(msdu);
+-				rxcb->hw_link_id = hw_link_id;
++				rxcb->drv_link_id = drv_link_id;
+ 			}
+ 
+ 			skb_queue_splice_tail_init(&scatter_msdu_list,
+@@ -2029,7 +2055,7 @@ int ath12k_wifi7_dp_rx_process_wbm_err(struct ath12k_dp *dp,
+ 		}
+ 
+ 		rxcb = ATH12K_SKB_RXCB(msdu);
+-		rxcb->hw_link_id = hw_link_id;
++		rxcb->drv_link_id = drv_link_id;
+ 		__skb_queue_tail(&msdu_list, msdu);
+ 	}
+ 
+@@ -2060,20 +2086,20 @@ int ath12k_wifi7_dp_rx_process_wbm_err(struct ath12k_dp *dp,
+ 	rcu_read_lock();
+ 	while ((msdu = __skb_dequeue(&msdu_list))) {
+ 		rxcb = ATH12K_SKB_RXCB(msdu);
+-		hw_link_id = rxcb->hw_link_id;
++		drv_link_id = rxcb->drv_link_id;
+ 
+-		device_id = hw_links[hw_link_id].device_id;
++		device_id = ath12k_dp_drv_link_id_to_device_id(ag, drv_link_id);
+ 		partner_dp = ath12k_dp_hw_grp_to_dp(dp_hw_grp, device_id);
+ 		if (unlikely(!partner_dp)) {
+ 			ath12k_dbg(ab, ATH12K_DBG_DATA,
+-				   "Unable to process WBM error msdu due to invalid hw link id %d device id %d\n",
+-				   hw_link_id, device_id);
++				   "Unable to process WBM error msdu due to invalid drv link id %d device id %d\n",
++				   drv_link_id, device_id);
+ 			dev_kfree_skb_any(msdu);
+ 			continue;
+ 		}
+ 
+ 		pdev_idx = ath12k_hw_mac_id_to_pdev_id(partner_dp->hw_params,
+-						       hw_links[hw_link_id].pdev_idx);
++						       hw_links[drv_link_id].pdev_idx);
+ 
+ 		dp_pdev = ath12k_dp_to_pdev_dp(partner_dp, pdev_idx);
+ 		if (!dp_pdev) {
+@@ -2316,35 +2342,3 @@ ath12k_wifi7_dp_rxdesc_mpdu_valid(struct ath12k_base *ab,
+ 
+ 	return tlv_tag == HAL_RX_MPDU_START;
+ }
+-
+-void
+-ath12k_wifi7_dp_rx_set_link_id_qcn9274(struct ath12k_dp_peer *dp_peer,
+-				       struct ath12k_skb_rxcb *rxcb,
+-				       struct ieee80211_rx_status *status)
+-{
+-	status->link_valid = 1;
+-	status->link_id = dp_peer->hw_links[rxcb->hw_link_id];
+-}
+-
+-void
+-ath12k_wifi7_dp_rx_set_link_id_wcn7850(struct ath12k_dp_peer *dp_peer,
+-				       struct ath12k_skb_rxcb *rxcb,
+-				       struct ieee80211_rx_status *status)
+-{
+-	struct ath12k_dp_link_peer *link_peer;
+-	unsigned long links_map;
+-	int i;
+-
+-	RCU_LOCKDEP_WARN(!rcu_read_lock_held(),
+-			 "ath12k set rx link id called without rcu lock");
+-
+-	links_map = READ_ONCE(dp_peer->link_peers_map);
+-	for_each_set_bit(i, &links_map, ATH12K_NUM_MAX_LINKS) {
+-		link_peer = rcu_dereference(dp_peer->link_peers[i]);
+-		if (link_peer && link_peer->peer_id == rxcb->peer_id) {
+-			status->link_valid = 1;
+-			status->link_id = link_peer->link_id;
+-			return;
+-		}
+-	}
+-}
+diff --git a/drivers/net/wireless/ath/ath12k/wifi7/dp_rx.h b/drivers/net/wireless/ath/ath12k/wifi7/dp_rx.h
+index 1d3a478..3da80da 100644
+--- a/drivers/net/wireless/ath/ath12k/wifi7/dp_rx.h
++++ b/drivers/net/wireless/ath/ath12k/wifi7/dp_rx.h
+@@ -12,6 +12,8 @@
+ 
+ struct ath12k_hal_reo_cmd;
+ 
++u8 ath12k_wifi7_dp_rx_get_logical_link_id(struct ath12k_dp *dp,
++					  __le32 peer_metadata);
+ int ath12k_wifi7_dp_rx_process_wbm_err(struct ath12k_dp *dp,
+ 				       struct napi_struct *napi, int budget);
+ int ath12k_wifi7_dp_rx_process_err(struct ath12k_dp *dp, struct napi_struct *napi,
+@@ -57,10 +59,4 @@ ath12k_wifi7_dp_rxdesc_mpdu_valid(struct ath12k_base *ab,
+ 				  struct hal_rx_desc *rx_desc);
+ int ath12k_wifi7_dp_rx_tid_delete_handler(struct ath12k_base *ab,
+ 					  struct ath12k_dp_rx_tid_rxq *rx_tid);
+-void ath12k_wifi7_dp_rx_set_link_id_qcn9274(struct ath12k_dp_peer *dp_peer,
+-					    struct ath12k_skb_rxcb *rxcb,
+-					    struct ieee80211_rx_status *status);
+-void ath12k_wifi7_dp_rx_set_link_id_wcn7850(struct ath12k_dp_peer *dp_peer,
+-					    struct ath12k_skb_rxcb *rxcb,
+-					    struct ieee80211_rx_status *status);
+ #endif
+diff --git a/drivers/net/wireless/ath/ath12k/wifi7/hal_qcc2072.c b/drivers/net/wireless/ath/ath12k/wifi7/hal_qcc2072.c
+index 7ea7559..bad2b60 100644
+--- a/drivers/net/wireless/ath/ath12k/wifi7/hal_qcc2072.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/hal_qcc2072.c
+@@ -173,11 +173,6 @@ static void ath12k_hal_rx_desc_copy_end_tlv_qcc2072(struct hal_rx_desc *fdesc,
+ 	       sizeof(struct rx_msdu_end_qcn9274));
+ }
+ 
+-static u8 ath12k_hal_rx_desc_get_msdu_src_link_qcc2072(struct hal_rx_desc *desc)
+-{
+-	return 0;
+-}
+-
+ static u8 ath12k_hal_rx_desc_get_l3_pad_bytes_qcc2072(struct hal_rx_desc *desc)
+ {
+ 	return le16_get_bits(desc->u.qcc2072.msdu_end.info5,
+@@ -471,7 +466,8 @@ const struct hal_ops hal_qcc2072_ops = {
+ 	.rx_desc_get_dot11_hdr = ath12k_hal_rx_desc_get_dot11_hdr_qcc2072,
+ 	.rx_desc_get_crypto_header = ath12k_hal_rx_desc_get_crypto_hdr_qcc2072,
+ 	.rx_desc_copy_end_tlv = ath12k_hal_rx_desc_copy_end_tlv_qcc2072,
+-	.rx_desc_get_msdu_src_link_id = ath12k_hal_rx_desc_get_msdu_src_link_qcc2072,
++	.rx_reo_desc_get_drv_link_id = ath12k_hal_rx_reo_desc_get_drv_link_id_wcn7850,
++	.rx_msdu_desc_get_drv_link_id = ath12k_hal_rx_msdu_desc_get_drv_link_id_wcn7850,
+ 	.extract_rx_desc_data = ath12k_hal_extract_rx_desc_data_qcc2072,
+ 	.rx_desc_get_l3_pad_bytes = ath12k_hal_rx_desc_get_l3_pad_bytes_qcc2072,
+ 	.rx_desc_get_mpdu_start_tag = ath12k_hal_rx_desc_get_mpdu_start_tag_qcc2072,
+diff --git a/drivers/net/wireless/ath/ath12k/wifi7/hal_qcn9274.c b/drivers/net/wireless/ath/ath12k/wifi7/hal_qcn9274.c
+index 355cf50..a5be431 100644
+--- a/drivers/net/wireless/ath/ath12k/wifi7/hal_qcn9274.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/hal_qcn9274.c
+@@ -807,12 +807,23 @@ u32 ath12k_hal_get_rx_desc_size_qcn9274(void)
+ 	return sizeof(struct hal_rx_desc_qcn9274_compact);
+ }
+ 
+-u8 ath12k_hal_rx_desc_get_msdu_src_link_qcn9274(struct hal_rx_desc *desc)
++static u8
++ath12k_hal_rx_msdu_desc_get_drv_link_id_qcn9274(struct ath12k_dp *dp,
++						struct hal_rx_desc *desc,
++						__le32 peer_metadata)
+ {
+ 	return le64_get_bits(desc->u.qcn9274_compact.msdu_end.msdu_end_tag,
+ 			     RX_MSDU_END_64_TLV_SRC_LINK_ID);
+ }
+ 
++static u8
++ath12k_hal_rx_reo_desc_get_drv_link_id_qcn9274(struct ath12k_dp *dp,
++					       struct hal_reo_dest_ring *reo_desc)
++{
++	return le32_get_bits(reo_desc->info0,
++			     HAL_REO_DEST_RING_INFO0_SRC_LINK_ID);
++}
++
+ u16 ath12k_hal_rx_mpdu_start_wmask_get_qcn9274(void)
+ {
+ 	return QCN9274_MPDU_START_WMASK;
+@@ -1113,7 +1124,8 @@ const struct hal_ops hal_qcn9274_ops = {
+ 	.rx_desc_get_dot11_hdr = ath12k_hal_rx_desc_get_dot11_hdr_qcn9274,
+ 	.rx_desc_get_crypto_header = ath12k_hal_rx_desc_get_crypto_hdr_qcn9274,
+ 	.rx_desc_copy_end_tlv = ath12k_hal_rx_desc_copy_end_tlv_qcn9274,
+-	.rx_desc_get_msdu_src_link_id = ath12k_hal_rx_desc_get_msdu_src_link_qcn9274,
++	.rx_reo_desc_get_drv_link_id = ath12k_hal_rx_reo_desc_get_drv_link_id_qcn9274,
++	.rx_msdu_desc_get_drv_link_id = ath12k_hal_rx_msdu_desc_get_drv_link_id_qcn9274,
+ 	.extract_rx_desc_data = ath12k_hal_extract_rx_desc_data_qcn9274,
+ 	.rx_desc_get_l3_pad_bytes = ath12k_hal_rx_desc_get_l3_pad_bytes_qcn9274,
+ 	.rx_desc_get_mpdu_ppdu_id = ath12k_hal_rx_desc_get_mpdu_ppdu_id_qcn9274,
+diff --git a/drivers/net/wireless/ath/ath12k/wifi7/hal_qcn9274.h b/drivers/net/wireless/ath/ath12k/wifi7/hal_qcn9274.h
+index 03cf379..c5d1e43 100644
+--- a/drivers/net/wireless/ath/ath12k/wifi7/hal_qcn9274.h
++++ b/drivers/net/wireless/ath/ath12k/wifi7/hal_qcn9274.h
+@@ -32,7 +32,6 @@ u8 *ath12k_hal_rx_desc_get_msdu_payload_qcn9274(struct hal_rx_desc *desc);
+ u32 ath12k_hal_rx_desc_get_mpdu_start_offset_qcn9274(void);
+ u32 ath12k_hal_rx_desc_get_msdu_end_offset_qcn9274(void);
+ u32 ath12k_hal_get_rx_desc_size_qcn9274(void);
+-u8 ath12k_hal_rx_desc_get_msdu_src_link_qcn9274(struct hal_rx_desc *desc);
+ u16 ath12k_hal_rx_mpdu_start_wmask_get_qcn9274(void);
+ u32 ath12k_hal_rx_msdu_end_wmask_get_qcn9274(void);
+ void ath12k_hal_rx_desc_get_crypto_hdr_qcn9274(struct hal_rx_desc *desc,
+diff --git a/drivers/net/wireless/ath/ath12k/wifi7/hal_wcn7850.c b/drivers/net/wireless/ath/ath12k/wifi7/hal_wcn7850.c
+index abe982f..2d66d71 100644
+--- a/drivers/net/wireless/ath/ath12k/wifi7/hal_wcn7850.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/hal_wcn7850.c
+@@ -4,6 +4,7 @@
+  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+  */
+ 
++#include "dp_rx.h"
+ #include "hal_desc.h"
+ #include "hal_wcn7850.h"
+ #include "hw.h"
+@@ -504,9 +505,18 @@ u32 ath12k_hal_get_rx_desc_size_wcn7850(void)
+ 	return sizeof(struct hal_rx_desc_wcn7850);
+ }
+ 
+-u8 ath12k_hal_rx_desc_get_msdu_src_link_wcn7850(struct hal_rx_desc *desc)
++u8 ath12k_hal_rx_msdu_desc_get_drv_link_id_wcn7850(struct ath12k_dp *dp,
++						   struct hal_rx_desc *desc,
++						   __le32 peer_metadata)
+ {
+-	return 0;
++	return ath12k_wifi7_dp_rx_get_logical_link_id(dp, peer_metadata);
++}
++
++u8 ath12k_hal_rx_reo_desc_get_drv_link_id_wcn7850(struct ath12k_dp *dp,
++						  struct hal_reo_dest_ring *reo_desc)
++{
++	return ath12k_wifi7_dp_rx_get_logical_link_id(dp,
++						      reo_desc->rx_mpdu_info.peer_meta_data);
+ }
+ 
+ static u32 ath12k_hal_rx_h_mpdu_err_wcn7850(struct hal_rx_desc *desc)
+@@ -795,7 +805,8 @@ const struct hal_ops hal_wcn7850_ops = {
+ 	.rx_desc_get_dot11_hdr = ath12k_hal_rx_desc_get_dot11_hdr_wcn7850,
+ 	.rx_desc_get_crypto_header = ath12k_hal_rx_desc_get_crypto_hdr_wcn7850,
+ 	.rx_desc_copy_end_tlv = ath12k_hal_rx_desc_copy_end_tlv_wcn7850,
+-	.rx_desc_get_msdu_src_link_id = ath12k_hal_rx_desc_get_msdu_src_link_wcn7850,
++	.rx_reo_desc_get_drv_link_id = ath12k_hal_rx_reo_desc_get_drv_link_id_wcn7850,
++	.rx_msdu_desc_get_drv_link_id = ath12k_hal_rx_msdu_desc_get_drv_link_id_wcn7850,
+ 	.extract_rx_desc_data = ath12k_hal_extract_rx_desc_data_wcn7850,
+ 	.rx_desc_get_l3_pad_bytes = ath12k_hal_rx_desc_get_l3_pad_bytes_wcn7850,
+ 	.rx_desc_get_mpdu_start_tag = ath12k_hal_rx_desc_get_mpdu_start_tag_wcn7850,
+diff --git a/drivers/net/wireless/ath/ath12k/wifi7/hal_wcn7850.h b/drivers/net/wireless/ath/ath12k/wifi7/hal_wcn7850.h
+index a56ca9f..3fa9193 100644
+--- a/drivers/net/wireless/ath/ath12k/wifi7/hal_wcn7850.h
++++ b/drivers/net/wireless/ath/ath12k/wifi7/hal_wcn7850.h
+@@ -27,7 +27,11 @@ u8 *ath12k_hal_rx_desc_get_msdu_payload_wcn7850(struct hal_rx_desc *desc);
+ u32 ath12k_hal_rx_desc_get_mpdu_start_offset_wcn7850(void);
+ u32 ath12k_hal_rx_desc_get_msdu_end_offset_wcn7850(void);
+ u32 ath12k_hal_get_rx_desc_size_wcn7850(void);
+-u8 ath12k_hal_rx_desc_get_msdu_src_link_wcn7850(struct hal_rx_desc *desc);
++u8 ath12k_hal_rx_reo_desc_get_drv_link_id_wcn7850(struct ath12k_dp *dp,
++						  struct hal_reo_dest_ring *reo_desc);
++u8 ath12k_hal_rx_msdu_desc_get_drv_link_id_wcn7850(struct ath12k_dp *dp,
++						   struct hal_rx_desc *desc,
++						   __le32 peer_metadata);
+ void ath12k_hal_rx_desc_get_crypto_hdr_wcn7850(struct hal_rx_desc *desc,
+ 					       u8 *crypto_hdr,
+ 					       enum hal_encrypt_type enctype);
+diff --git a/drivers/net/wireless/ath/ath12k/wifi7/hw.c b/drivers/net/wireless/ath/ath12k/wifi7/hw.c
+index 7b86f32..0e895bd 100644
+--- a/drivers/net/wireless/ath/ath12k/wifi7/hw.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/hw.c
+@@ -158,7 +158,6 @@ static const struct ath12k_hw_ops qcn9274_ops = {
+ 	.get_ring_selector = ath12k_wifi7_hw_get_ring_selector_qcn9274,
+ 	.dp_srng_is_tx_comp_ring = ath12k_wifi7_dp_srng_is_comp_ring_qcn9274,
+ 	.is_frame_link_agnostic = ath12k_wifi7_is_frame_link_agnostic_qcn9274,
+-	.set_rx_link_id = ath12k_wifi7_dp_rx_set_link_id_qcn9274,
+ };
+ 
+ static const struct ath12k_hw_ops wcn7850_ops = {
+@@ -169,7 +168,6 @@ static const struct ath12k_hw_ops wcn7850_ops = {
+ 	.get_ring_selector = ath12k_wifi7_hw_get_ring_selector_wcn7850,
+ 	.dp_srng_is_tx_comp_ring = ath12k_wifi7_dp_srng_is_comp_ring_wcn7850,
+ 	.is_frame_link_agnostic = ath12k_wifi7_is_frame_link_agnostic_wcn7850,
+-	.set_rx_link_id = ath12k_wifi7_dp_rx_set_link_id_wcn7850,
+ };
+ 
+ static const struct ath12k_hw_ops qcc2072_ops = {
+@@ -180,7 +178,6 @@ static const struct ath12k_hw_ops qcc2072_ops = {
+ 	.get_ring_selector = ath12k_wifi7_hw_get_ring_selector_wcn7850,
+ 	.dp_srng_is_tx_comp_ring = ath12k_wifi7_dp_srng_is_comp_ring_wcn7850,
+ 	.is_frame_link_agnostic = ath12k_wifi7_is_frame_link_agnostic_wcn7850,
+-	.set_rx_link_id = ath12k_wifi7_dp_rx_set_link_id_wcn7850,
+ };
+ 
+ #define ATH12K_TX_RING_MASK_0 0x1
+@@ -445,6 +442,7 @@ static const struct ath12k_hw_params ath12k_wifi7_hw_params[] = {
+ 		},
+ 
+ 		.host_alloc_ml_id = true,
++		.support_hw_link_id = true,
+ 	},
+ 	{
+ 		.name = "wcn7850 hw2.0",
+@@ -539,6 +537,7 @@ static const struct ath12k_hw_params ath12k_wifi7_hw_params[] = {
+ 		},
+ 
+ 		.host_alloc_ml_id = false,
++		.support_hw_link_id = false,
+ 	},
+ 	{
+ 		.name = "qcn9274 hw2.0",
+@@ -629,6 +628,7 @@ static const struct ath12k_hw_params ath12k_wifi7_hw_params[] = {
+ 		},
+ 
+ 		.host_alloc_ml_id = true,
++		.support_hw_link_id = true,
+ 	},
+ 	{
+ 		.name = "ipq5332 hw1.0",
+@@ -712,6 +712,7 @@ static const struct ath12k_hw_params ath12k_wifi7_hw_params[] = {
+ 		},
+ 
+ 		.host_alloc_ml_id = true,
++		.support_hw_link_id = true,
+ 	},
+ 	{
+ 		.name = "qcc2072 hw1.0",
+@@ -807,6 +808,7 @@ static const struct ath12k_hw_params ath12k_wifi7_hw_params[] = {
+ 		},
+ 
+ 		.host_alloc_ml_id = false,
++		.support_hw_link_id = false,
+ 	},
+ 	{
+ 		.name = "ipq5424 hw1.0",
+@@ -894,6 +896,7 @@ static const struct ath12k_hw_params ath12k_wifi7_hw_params[] = {
+ 		},
+ 
+ 		.host_alloc_ml_id = true,
++		.support_hw_link_id = true,
+ 	},
+ };
+ 
+diff --git a/drivers/net/wireless/ath/ath12k/wmi.h b/drivers/net/wireless/ath/ath12k/wmi.h
+index b508aa7..5506f2c 100644
+--- a/drivers/net/wireless/ath/ath12k/wmi.h
++++ b/drivers/net/wireless/ath/ath12k/wmi.h
+@@ -2278,6 +2278,7 @@ enum wmi_tlv_service {
+ 	WMI_TLV_SERVICE_WMSK_COMPACTION_RX_TLVS = 361,
+ 
+ 	WMI_TLV_SERVICE_PEER_METADATA_V1A_V1B_SUPPORT = 365,
++	WMI_TLV_SERVICE_PER_LINK_STATS_SUPPORT = 380,
+ 	WMI_TLV_SERVICE_THERM_THROT_POUT_REDUCTION = 410,
+ 	WMI_TLV_SERVICE_WDS_NULL_FRAME_SUPPORT = 421,
+ 	WMI_TLV_SERVICE_IS_TARGET_IPA = 425,
