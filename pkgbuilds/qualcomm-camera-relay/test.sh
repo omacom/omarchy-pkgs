@@ -27,15 +27,16 @@ fi
   fail "udev grants uaccess on the system dma_heap only"
 
 wp="$package_dir/50-qualcomm-camera-relay.conf"
-grep -q '^monitor\.v4l2\.rules = \[' "$wp" &&
-  grep -q 'device.bus-path = "platform-acb6000.isp"' "$wp" &&
-  grep -q 'device.disabled = true' "$wp" ||
+if ! grep -q '^monitor\.v4l2\.rules = \[' "$wp" ||
+  ! grep -q 'device.bus-path = "platform-acb6000.isp"' "$wp" ||
+  ! grep -q 'device.disabled = true' "$wp"; then
   fail "WirePlumber monitor.v4l2.rules disables the raw Glymur CAMSS nodes"
+fi
 
 pkgdir="$scratch/pkg"
 (
   cd "$package_dir"
-  # shellcheck source=/dev/null
+  # shellcheck source=PKGBUILD
   source ./PKGBUILD
   [[ " ${arch[*]} " == " aarch64 " && " ${groups[*]} " == *" omarchy-platform-qualcomm "* ]] ||
     fail "package is tagged Qualcomm-only for aarch64"
@@ -53,6 +54,12 @@ cmp -s "$pkgdir/usr/lib/udev/rules.d/70-qualcomm-camera-relay.rules" "$rules" ||
   fail "package() installs 70-qualcomm-camera-relay.rules"
 cmp -s "$pkgdir/usr/share/wireplumber/wireplumber.conf.d/50-qualcomm-camera-relay.conf" "$wp" ||
   fail "package() installs 50-qualcomm-camera-relay.conf"
+cmp -s "$pkgdir/usr/share/wireplumber/scripts/monitors/v4l2/omarchy-camera-relay.lua" \
+  "$package_dir/omarchy-camera-relay.lua" || fail "package() installs the loopback discovery hook"
+if command -v lua >/dev/null; then
+  XDG_RUNTIME_DIR="$scratch" lua "$package_dir/tests/relay.lua" \
+    "$pkgdir/usr/share/wireplumber/scripts/monitors/v4l2/omarchy-camera-relay.lua"
+fi
 cmp -s "$pkgdir/usr/share/doc/qualcomm-camera-relay/README.md" \
   "$package_dir/README.package.md" ||
   fail "package() installs README.md"
