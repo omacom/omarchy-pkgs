@@ -130,7 +130,7 @@ an upstream watch or hook, `review` holds upstream release bumps while pure
 dependency rebuilds from `sync-rebuilds` still auto-merge once green — see
 [`docs/rebuild-triggers.md`](rebuild-triggers.md)). Outside the Asahi-derived
 table below, `facetimehd-dkms`, `intel-media-driver`, `mesa`,
-`omarchy-voice`, and `superwhisper-bin` also set `"review": true` (`linux-omarchy-dtbs` and `linux-omarchy-efi-signed` instead set `"rebuild_in_pr": true` and rebuild in the originating PR; see [`docs/rebuild-triggers.md`](rebuild-triggers.md)).
+`omarchy-voice`, `superwhisper-bin`, and `sweep` also set `"review": true` (`linux-omarchy-dtbs` and `linux-omarchy-efi-signed` instead set `"rebuild_in_pr": true` and rebuild in the originating PR; see [`docs/rebuild-triggers.md`](rebuild-triggers.md)).
 
 A reviewed package can carry `.omarchy/desktop-test.sh` to prove an update on a desktop rather than only in a build. For each draft update PR, omabot installs the PR's x86_64 build on a fresh Omarchy worker, runs the test with `--setup`, reboots, runs it again with no argument, and comments its `ok -` and `not ok -` lines on the PR; any failure exits non-zero. The test is read from the base branch, never from the PR, so an update cannot change the test that judges it, and omabot never marks the PR ready. `superwhisper-bin`'s test checks that Hyprland survives login and reloads, that the shortcut bridge exits when its pipe closes and on SIGTERM, which 1.4.0's did not, and that Superwhisper's own shortcut still starts a recording.
 
@@ -228,8 +228,8 @@ fails. The failing recipe stays unchanged and the run still reports failure.
 
 ## Tracked upstream watches
 
-Across `pkgbuilds/`, **219** active packages track upstream directly (**207** via
-`upstream.watch` and **12** via `.omarchy/upstream.sh`), plus **7** held
+Across `pkgbuilds/`, **232** active packages track upstream directly (**218** via
+`upstream.watch` and **14** via `.omarchy/upstream.sh`), plus **7** held
 (`"sync": false`) packages below. Each package's `.omarchy/package.json` is the source of
 truth for the full inventory; the tables below record the **50** active `upstream.watch`
 recipes carrying historical `origin.aur` provenance (a 51st `origin.aur`
