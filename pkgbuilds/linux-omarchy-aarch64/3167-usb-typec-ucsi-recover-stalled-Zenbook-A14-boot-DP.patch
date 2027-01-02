@@ -1,5 +1,5 @@
 diff --git a/drivers/usb/typec/ucsi/ucsi.c b/drivers/usb/typec/ucsi/ucsi.c
-index 3c8b852..f2aba2c 100644
+index 3c8b852..806886c 100644
 --- a/drivers/usb/typec/ucsi/ucsi.c
 +++ b/drivers/usb/typec/ucsi/ucsi.c
 @@ -12,6 +12,7 @@
@@ -65,7 +65,7 @@ index 3c8b852..f2aba2c 100644
  }
  
  static int ucsi_check_connection(struct ucsi_connector *con)
-@@ -1614,6 +1635,69 @@ static int ucsi_reset_connector(struct ucsi_connector *con, bool hard)
+@@ -1614,6 +1635,96 @@ static int ucsi_reset_connector(struct ucsi_connector *con, bool hard)
  	return ucsi_send_command(con->ucsi, command, NULL, 0);
  }
  
@@ -86,6 +86,15 @@ index 3c8b852..f2aba2c 100644
 +	return len >= (int)sizeof(alt[0]) && alt[0].svid == USB_TYPEC_DP_SID;
 +}
 +
++static void ucsi_sync_boot_dp_status(struct ucsi_connector *con)
++{
++	typec_set_pwr_role(con->port, UCSI_CONSTAT(con, PWR_DIR));
++	ucsi_pwr_opmode_change(con);
++	ucsi_port_psy_changed(con);
++	ucsi_orientation(con);
++	ucsi_partner_change(con);
++}
++
 +static int ucsi_recover_boot_dp(struct ucsi_connector *con)
 +{
 +	u64 command = UCSI_GET_CURRENT_CAM | UCSI_CONNECTOR_NUMBER(con->num);
@@ -96,27 +105,45 @@ index 3c8b852..f2aba2c 100644
 +		return 0;
 +	con->boot_dp_pending = false;
 +
++	if (work_busy(&con->work))
++		goto retry_discovery;
++
 +	ret = ucsi_check_connection(con);
 +	if (!con->partner)
 +		return 0;
 +	if (ret)
 +		goto retry_discovery;
 +	if (!ucsi_stalled_boot_dp(con)) {
-+		typec_set_pwr_role(con->port, UCSI_CONSTAT(con, PWR_DIR));
-+		ucsi_pwr_opmode_change(con);
-+		ucsi_port_psy_changed(con);
-+		ucsi_orientation(con);
-+		ucsi_partner_change(con);
-+		return ucsi_check_altmodes(con);
++		ucsi_sync_boot_dp_status(con);
++		goto retry_discovery;
 +	}
 +	if (!ucsi_boot_dp_partner(con))
-+		return ucsi_check_altmodes(con);
++		goto retry_discovery;
 +
 +	/* Never reset a port with an active or unknown alternate mode. */
 +	ret = ucsi_send_command(con->ucsi, command, &cam, sizeof(cam));
 +	if (ret != sizeof(cam) || cam != 0xff ||
 +	    ktime_get_boottime_seconds() >= UCSI_BOOT_DP_WINDOW_SEC)
-+		return ucsi_check_altmodes(con);
++		goto retry_discovery;
++
++	/*
++	 * Revalidate connector status immediately before resetting in case
++	 * firmware transitioned to host or queued a connector-change event
++	 * while con->lock was held across GET_ALTERNATE_MODES and
++	 * GET_CURRENT_CAM.
++	 */
++	if (work_busy(&con->work))
++		goto retry_discovery;
++	ret = ucsi_check_connection(con);
++	if (!con->partner)
++		return 0;
++	if (ret || work_busy(&con->work) ||
++	    ktime_get_boottime_seconds() >= UCSI_BOOT_DP_WINDOW_SEC)
++		goto retry_discovery;
++	if (!ucsi_stalled_boot_dp(con)) {
++		ucsi_sync_boot_dp_status(con);
++		goto retry_discovery;
++	}
 +
 +	dev_info(con->ucsi->dev, "con%d: resetting stalled boot DP link\n", con->num);
 +	ret = ucsi_reset_connector(con, true);
@@ -135,7 +162,7 @@ index 3c8b852..f2aba2c 100644
  static int ucsi_reset_ppm(struct ucsi *ucsi)
  {
  	u64 command;
-@@ -1985,6 +2069,8 @@ static int ucsi_register_port(struct ucsi *ucsi, struct ucsi_connector *con)
+@@ -1985,6 +2096,8 @@ static int ucsi_register_port(struct ucsi *ucsi, struct ucsi_connector *con)
  	if (con->partner && UCSI_CONSTAT(con, PWR_OPMODE) == UCSI_CONSTAT_PWR_OPMODE_PD) {
  		ucsi_register_device_pdos(con);
  		ucsi_get_src_pdos(con);
@@ -144,9 +171,9 @@ index 3c8b852..f2aba2c 100644
  		ucsi_check_altmodes(con);
  		ucsi_check_connector_capability(con);
  	}
-@@ -2167,6 +2253,21 @@ static int ucsi_init(struct ucsi *ucsi)
- 	if (UCSI_CCI_CONNECTOR(cci))
- 		ucsi_connector_change(ucsi, UCSI_CCI_CONNECTOR(cci));
+@@ -2159,6 +2272,21 @@ static int ucsi_init(struct ucsi *ucsi)
+ 
+ 	ucsi->ntfy = ntfy;
  
 +	if (ucsi->quirks & UCSI_RECOVER_BOOT_DP) {
 +		/* GLINK may register the same PPM again after a firmware restart. */
@@ -163,9 +190,9 @@ index 3c8b852..f2aba2c 100644
 +		}
 +	}
 +
- 	return 0;
- 
- err_unregister:
+ 	mutex_lock(&ucsi->ppm_lock);
+ 	ret = ucsi->ops->read_cci(ucsi, &cci);
+ 	mutex_unlock(&ucsi->ppm_lock);
 diff --git a/drivers/usb/typec/ucsi/ucsi.h b/drivers/usb/typec/ucsi/ucsi.h
 index 1996f04..d4a44e5 100644
 --- a/drivers/usb/typec/ucsi/ucsi.h
