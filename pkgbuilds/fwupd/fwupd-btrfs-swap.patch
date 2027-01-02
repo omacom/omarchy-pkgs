@@ -1,23 +1,78 @@
-linux-swap: resolve the block device for btrfs swap files
-
-Apply after fwupd-arm-hsi.patch. Subvolume st_dev does not identify a
-block device. Use the filesystem ID returned on the file itself and
-require a single backing device before checking its dm chain.
-
+diff --git a/plugins/linux-swap/fu-linux-swap.c b/plugins/linux-swap/fu-linux-swap.c
+index c778b8c..1ca3140 100644
 --- a/plugins/linux-swap/fu-linux-swap.c
 +++ b/plugins/linux-swap/fu-linux-swap.c
-@@ -8,6 +8,10 @@
+@@ -8,7 +8,13 @@
  
  #include <fwupdplugin.h>
  
 +#include <fcntl.h>
 +#include <glib/gstdio.h>
 +#include <linux/btrfs.h>
++#include <linux/magic.h>
 +#include <sys/ioctl.h>
  #include <sys/sysmacros.h>
++#include <sys/vfs.h>
  
  #include "fu-linux-swap.h"
-@@ -219,6 +223,44 @@
+ 
+@@ -57,9 +63,11 @@ fu_linux_swap_unescape_path(const gchar *raw)
+ 	return g_string_free(str, FALSE);
+ }
+ 
+-/* walk device-mapper dependencies and report encrypted if any layer has a
+- * dm/uuid prefix of CRYPT-; udisks only sees the topmost layer. missing
+- * sysfs paths are treated as "no encryption found" */
++/* walk device-mapper and block-stack dependencies and report encrypted only
++ * when this node itself has a dm/uuid prefix of CRYPT- or every underlying
++ * slave resolves to one (so a RAID1 mirror with a plaintext member cannot
++ * pass). missing sysfs paths or empty slaves dirs are treated as "no
++ * encryption found". */
+ gboolean
+ fu_linux_swap_block_has_crypt_below(FuPathStore *pstore,
+ 				    const gchar *name,
+@@ -68,6 +76,8 @@ fu_linux_swap_block_has_crypt_below(FuPathStore *pstore,
+ 				    GError **error)
+ {
+ 	const gchar *child;
++	gboolean saw_slave = FALSE;
++	gboolean all_encrypted = TRUE;
+ 	g_autofree gchar *slaves_path = NULL;
+ 	g_autofree gchar *uuid = NULL;
+ 	g_autofree gchar *uuid_path = NULL;
+@@ -78,6 +88,7 @@ fu_linux_swap_block_has_crypt_below(FuPathStore *pstore,
+ 	g_return_val_if_fail(name != NULL, FALSE);
+ 	g_return_val_if_fail(encrypted != NULL, FALSE);
+ 
++	*encrypted = FALSE;
+ 	if (depth > FU_LINUX_SWAP_DM_MAX_DEPTH) {
+ 		g_debug("sysfs slaves walk hit max depth at %s", name);
+ 		return TRUE;
+@@ -128,15 +139,20 @@ fu_linux_swap_block_has_crypt_below(FuPathStore *pstore,
+ 		return FALSE;
+ 	}
+ 	while ((child = g_dir_read_name(dir)) != NULL) {
++		gboolean child_encrypted = FALSE;
++		saw_slave = TRUE;
+ 		if (!fu_linux_swap_block_has_crypt_below(pstore,
+ 							 child,
+ 							 depth + 1,
+-							 encrypted,
++							 &child_encrypted,
+ 							 error))
+ 			return FALSE;
+-		if (*encrypted)
+-			return TRUE;
++		if (!child_encrypted) {
++			all_encrypted = FALSE;
++			break;
++		}
+ 	}
++	*encrypted = saw_slave && all_encrypted;
+ 	return TRUE;
+ }
+ 
+@@ -257,6 +273,67 @@ fu_linux_swap_verify_partition(FuLinuxSwap *self,
  	return TRUE;
  }
  
@@ -48,21 +103,44 @@ require a single backing device before checking its dm chain.
 +	return g_steal_pointer(&name);
 +}
 +
-+static gchar *
-+fu_linux_swap_btrfs_device_for_file(FuPathStore *pstore, const gchar *fn)
++gboolean
++fu_linux_swap_btrfs_device_for_file(FuPathStore *pstore,
++				    const gchar *fn,
++				    gchar **device_name,
++				    gboolean *is_btrfs)
 +{
 +	struct btrfs_ioctl_fs_info_args fs = {0};
++	struct statfs sfs = {0};
 +	g_autofd gint fd = g_open(fn, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0);
 +
-+	if (fd < 0 || ioctl(fd, BTRFS_IOC_FS_INFO, &fs) < 0)
-+		return NULL;
-+	return fu_linux_swap_btrfs_device(pstore, &fs.fsid, fs.num_devices);
++	g_return_val_if_fail(pstore != NULL, FALSE);
++	g_return_val_if_fail(fn != NULL, FALSE);
++	g_return_val_if_fail(device_name != NULL, FALSE);
++	g_return_val_if_fail(is_btrfs != NULL, FALSE);
++
++	*device_name = NULL;
++	*is_btrfs = FALSE;
++	if (fd < 0) {
++		/* root_squash NFS swapfiles may deny O_RDONLY; statfs still identifies non-Btrfs. */
++		if (statfs(fn, &sfs) == 0 && (guint64)sfs.f_type != BTRFS_SUPER_MAGIC)
++			return TRUE;
++		return FALSE;
++	}
++	if (fstatfs(fd, &sfs) != 0)
++		return FALSE;
++	if ((guint64)sfs.f_type != BTRFS_SUPER_MAGIC)
++		return TRUE;
++	*is_btrfs = TRUE;
++	if (ioctl(fd, BTRFS_IOC_FS_INFO, &fs) < 0)
++		return FALSE;
++	*device_name = fu_linux_swap_btrfs_device(pstore, &fs.fsid, fs.num_devices);
++	return TRUE;
 +}
 +
  static gboolean
  fu_linux_swap_verify_file(FuLinuxSwap *self, FuPathStore *pstore, const gchar *fn, GError **error)
  {
-@@ -243,18 +285,27 @@
+@@ -281,18 +358,36 @@ fu_linux_swap_verify_file(FuLinuxSwap *self, FuPathStore *pstore, const gchar *f
  		return FALSE;
  	devnum = g_file_info_get_attribute_uint32(info, G_FILE_ATTRIBUTE_UNIX_DEVICE);
  
@@ -75,7 +153,16 @@ require a single backing device before checking its dm chain.
 -		self->encrypted_cnt++;
 -		return TRUE;
 +	if (major(devnum) == 0) {
-+		name = fu_linux_swap_btrfs_device_for_file(pstore, fn);
++		gboolean is_btrfs = FALSE;
++		if (!fu_linux_swap_btrfs_device_for_file(pstore, fn, &name, &is_btrfs)) {
++			g_debug("cannot inspect anonymous fs for %s", fn);
++			self->unknown_cnt++;
++			return TRUE;
++		}
++		if (!is_btrfs) {
++			g_debug("%s is on non-btrfs anonymous fs; treating as unencrypted", fn);
++			return TRUE;
++		}
 +		if (name == NULL) {
 +			g_debug("cannot identify a single backing device for %s", fn);
 +			self->unknown_cnt++;
@@ -99,28 +186,41 @@ require a single backing device before checking its dm chain.
  	if (name == NULL) {
  		g_debug("no kernel block name resolved for %s: %s; skipping dm walk",
  			fn,
+diff --git a/plugins/linux-swap/fu-linux-swap.h b/plugins/linux-swap/fu-linux-swap.h
+index 72a0c04..61cc829 100644
 --- a/plugins/linux-swap/fu-linux-swap.h
 +++ b/plugins/linux-swap/fu-linux-swap.h
-@@ -27,3 +27,5 @@
+@@ -27,3 +27,10 @@ gboolean
  fu_linux_swap_get_ram_only(FuLinuxSwap *self);
  gboolean
  fu_linux_swap_get_unknown(FuLinuxSwap *self);
 +gchar *
 +fu_linux_swap_btrfs_device(FuPathStore *pstore, const fwupd_guid_t *fsid, guint64 num_devices);
++gboolean
++fu_linux_swap_btrfs_device_for_file(FuPathStore *pstore,
++				    const gchar *fn,
++				    gchar **device_name,
++				    gboolean *is_btrfs);
+diff --git a/plugins/linux-swap/fu-self-test.c b/plugins/linux-swap/fu-self-test.c
+index 1c8be47..a08472b 100644
 --- a/plugins/linux-swap/fu-self-test.c
 +++ b/plugins/linux-swap/fu-self-test.c
-@@ -7,6 +7,7 @@
- #include "config.h"
+@@ -8,6 +8,10 @@
  
  #include <fwupd.h>
-+#include <glib/gstdio.h>
+ #include <glib/gstdio.h>
++#include <linux/magic.h>
++#include <sys/stat.h>
++#include <sys/sysmacros.h>
++#include <sys/vfs.h>
  
  #include "fu-linux-swap.h"
  
-@@ -194,6 +195,57 @@
+@@ -194,6 +198,57 @@ fu_linux_swap_dm_walker_plain_func(void)
+ 	g_assert_false(encrypted);
  }
  
- static void
++static void
 +fu_linux_swap_btrfs_func(void)
 +{
 +	const fwupd_guid_t fsid = {0x12, 0x34};
@@ -171,15 +271,131 @@ require a single backing device before checking its dm chain.
 +	g_assert_false(encrypted);
 +}
 +
-+static void
+ static void
  fu_linux_swap_mixed_func(void)
  {
- 	g_autofree gchar *testdir = NULL;
-@@ -230,6 +282,7 @@
+@@ -333,15 +388,117 @@ fu_linux_swap_escaped_path_func(void)
+ 	}
+ }
+ 
++static void
++fu_linux_swap_dm_walker_raid1_func(void)
++{
++	gboolean encrypted = FALSE;
++	gboolean ret;
++	g_autoptr(FuPathStore) pstore = fu_path_store_new();
++	g_autoptr(FuTemporaryDirectory) tmp = NULL;
++	g_autoptr(GError) error = NULL;
++	g_autofree gchar *slaves = NULL;
++	g_autofree gchar *slave_dm0 = NULL;
++	g_autofree gchar *slave_dm1 = NULL;
++	g_autofree gchar *slave_plain = NULL;
++	g_autofree gchar *dm0_dir = NULL;
++	g_autofree gchar *dm1_dir = NULL;
++	g_autofree gchar *plain_dir = NULL;
++	g_autofree gchar *dm0_uuid = NULL;
++	g_autofree gchar *dm1_uuid = NULL;
++
++	tmp = fu_temporary_directory_new("linux-swap-raid1", &error);
++	g_assert_no_error(error);
++	fu_path_store_set_tmpdir(pstore, FU_PATH_KIND_SYSFSDIR, tmp);
++
++	slaves = fu_temporary_directory_build(tmp, "class", "block", "md0", "slaves", NULL);
++	slave_dm0 = g_build_filename(slaves, "dm-0", NULL);
++	slave_dm1 = g_build_filename(slaves, "dm-1", NULL);
++	slave_plain = g_build_filename(slaves, "sda1", NULL);
++	dm0_dir = fu_temporary_directory_build(tmp, "class", "block", "dm-0", "dm", NULL);
++	dm1_dir = fu_temporary_directory_build(tmp, "class", "block", "dm-1", "dm", NULL);
++	plain_dir = fu_temporary_directory_build(tmp, "class", "block", "sda1", NULL);
++	dm0_uuid = g_build_filename(dm0_dir, "uuid", NULL);
++	dm1_uuid = g_build_filename(dm1_dir, "uuid", NULL);
++
++	g_assert_cmpint(g_mkdir_with_parents(slave_dm0, 0700), ==, 0);
++	g_assert_cmpint(g_mkdir_with_parents(slave_plain, 0700), ==, 0);
++	g_assert_cmpint(g_mkdir_with_parents(dm0_dir, 0700), ==, 0);
++	g_assert_cmpint(g_mkdir_with_parents(plain_dir, 0700), ==, 0);
++	g_assert_true(g_file_set_contents(dm0_uuid, "CRYPT-LUKS2-raid0\n", -1, &error));
++	g_assert_no_error(error);
++
++	/* mixed RAID1 (one dm-crypt slave + one raw slave) must NOT report encrypted */
++	ret = fu_linux_swap_block_has_crypt_below(pstore, "md0", 0, &encrypted, &error);
++	g_assert_no_error(error);
++	g_assert_true(ret);
++	g_assert_false(encrypted);
++
++	/* all-LUKS RAID1 (both slaves CRYPT-) reports encrypted */
++	g_assert_cmpint(g_rmdir(slave_plain), ==, 0);
++	g_assert_cmpint(g_mkdir_with_parents(slave_dm1, 0700), ==, 0);
++	g_assert_cmpint(g_mkdir_with_parents(dm1_dir, 0700), ==, 0);
++	g_assert_true(g_file_set_contents(dm1_uuid, "CRYPT-LUKS2-raid1\n", -1, &error));
++	g_assert_no_error(error);
++	ret = fu_linux_swap_block_has_crypt_below(pstore, "md0", 0, &encrypted, &error);
++	g_assert_no_error(error);
++	g_assert_true(ret);
++	g_assert_true(encrypted);
++}
++
++static void
++fu_linux_swap_non_btrfs_anonymous_func(void)
++{
++	g_autoptr(FuPathStore) pstore = fu_path_store_new();
++	g_autoptr(FuTemporaryDirectory) tmp = NULL;
++	g_autoptr(GError) error = NULL;
++	g_autofree gchar *file = NULL;
++	g_autofree gchar *device = NULL;
++	gboolean is_btrfs = TRUE;
++	struct statfs sfs = {0};
++	struct stat st = {0};
++
++	tmp = fu_temporary_directory_new("linux-swap-anon", &error);
++	g_assert_no_error(error);
++	fu_path_store_set_tmpdir(pstore, FU_PATH_KIND_HOSTFS_ROOT, tmp);
++	fu_path_store_set_tmpdir(pstore, FU_PATH_KIND_SYSFSDIR, tmp);
++	file = fu_temporary_directory_build(tmp, "swapfile", NULL);
++	g_assert_true(g_file_set_contents(file, "swap", -1, &error));
++	g_assert_no_error(error);
++
++	if (statfs(file, &sfs) != 0 || (guint64)sfs.f_type == BTRFS_SUPER_MAGIC) {
++		g_test_skip("temporary directory is on btrfs");
++		return;
++	}
++
++	g_assert_true(fu_linux_swap_btrfs_device_for_file(pstore, file, &device, &is_btrfs));
++	g_assert_false(is_btrfs);
++	g_assert_null(device);
++
++	/* when tmp lives on an anonymous fs (tmpfs/overlayfs/nfs), fu_linux_swap_new
++	 * must report unencrypted (not unknown / MISSING_DATA) */
++	if (stat(file, &st) == 0 && major(st.st_dev) == 0) {
++		const gchar *swaps = "Filename\t\t\t\tType\t\tSize\tUsed\tPriority\n"
++				     "/swapfile                               file\t4096\t0\t-2\n";
++		g_autoptr(FuLinuxSwap) swap = fu_linux_swap_new(pstore, swaps, 0, &error);
++		g_assert_no_error(error);
++		g_assert_nonnull(swap);
++		g_assert_true(fu_linux_swap_get_enabled(swap));
++		g_assert_false(fu_linux_swap_get_encrypted(swap));
++		g_assert_false(fu_linux_swap_get_unknown(swap));
++	}
++}
++
+ int
+ main(int argc, char **argv)
+ {
  	(void)g_setenv("G_TEST_SRCDIR", SRCDIR, FALSE);
  	g_test_init(&argc, &argv, NULL);
  	g_test_add_func("/linux-swap/none", fu_linux_swap_none_func);
 +	g_test_add_func("/linux-swap/btrfs", fu_linux_swap_btrfs_func);
  	g_test_add_func("/linux-swap/mixed", fu_linux_swap_mixed_func);
+ 	g_test_add_func("/linux-swap/zram-no-writeback", fu_linux_swap_zram_no_writeback_func);
+ 	g_test_add_func("/linux-swap/escaped-path", fu_linux_swap_escaped_path_func);
++	g_test_add_func("/linux-swap/non-btrfs-anonymous", fu_linux_swap_non_btrfs_anonymous_func);
  	g_test_add_func("/linux-swap/plain", fu_linux_swap_plain_func);
  	g_test_add_func("/linux-swap/long-path", fu_linux_swap_long_path_func);
+ 	g_test_add_func("/linux-swap/encrypted", fu_linux_swap_encrypted_func);
+@@ -350,5 +507,6 @@ main(int argc, char **argv)
+ 			fu_linux_swap_dm_walker_lvm_on_luks_func);
+ 	g_test_add_func("/linux-swap/dm-walker/direct", fu_linux_swap_dm_walker_direct_func);
+ 	g_test_add_func("/linux-swap/dm-walker/plain", fu_linux_swap_dm_walker_plain_func);
++	g_test_add_func("/linux-swap/dm-walker/raid1", fu_linux_swap_dm_walker_raid1_func);
+ 	return g_test_run();
+ }

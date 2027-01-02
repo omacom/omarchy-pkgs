@@ -50,9 +50,17 @@ grep -qF 'HSI:INVALID:arch[%s]' "$DIR/fwupd-arm-hsi.patch" ||
   fail "fwupd-arm-hsi.patch missing aarch64 aggregate HSI profile marker"
 grep -qF 'fu_iommu_plugin_get_domain_result' "$DIR/fwupd-arm-hsi.patch" ||
   fail "fwupd-arm-hsi.patch missing non-x86 IOMMU domain check"
+grep -qF 'fu_security_attrs_remove_all(self->host_security_attrs)' "$DIR/fwupd-arm-hsi.patch" ||
+  fail "fwupd-arm-hsi.patch missing on-demand IOMMU cache invalidation"
+grep -qF 'fu_apple_silicon_plugin_btrfs_root_luks' "$DIR/fwupd-arm-hsi.patch" ||
+  fail "fwupd-arm-hsi.patch missing multi-device Btrfs root LUKS verification"
+grep -qF 'fu_linux_swap_unescape_path' "$DIR/fwupd-arm-hsi.patch" ||
+  fail "fwupd-arm-hsi.patch missing /proc/swaps octal unescaping"
 grep -qF 'BTRFS_IOC_FS_INFO' "$DIR/fwupd-btrfs-swap.patch" &&
+  grep -qF 'BTRFS_SUPER_MAGIC' "$DIR/fwupd-btrfs-swap.patch" &&
+  grep -qF 'saw_slave && all_encrypted' "$DIR/fwupd-btrfs-swap.patch" &&
   grep -qF 'if (num_devices != 1)' "$DIR/fwupd-btrfs-swap.patch" ||
-  fail "fwupd-btrfs-swap.patch missing single-device Btrfs guard"
+  fail "fwupd-btrfs-swap.patch missing Btrfs magic / single-device / all-slaves guards"
 pass "carried patch safety invariants"
 
 # 4. Verify build() enables HSI and meson self-tests while keeping ALARM flags
