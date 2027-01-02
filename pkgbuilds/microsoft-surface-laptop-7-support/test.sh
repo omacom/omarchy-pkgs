@@ -109,7 +109,13 @@ relay="$package_dir/v4l2-relayd-surface-laptop-7.conf"
   source "$relay"
   [[ $VIDEOSRC == 'libcamerasrc camera-name=/base/soc@0/cci@ac16000/i2c-bus@1/camera@36 '* ]] ||
     fail "the relay opens the front camera by its device tree path"
-  [[ $VIDEOSRC == *"width=${WIDTH},height=${HEIGHT}"* ]] || fail "the relay's source and output sizes agree"
+  [[ $FORMAT == 'NV12' && $WIDTH == 1280 && $HEIGHT == 720 ]] || fail "the relay outputs 720p NV12"
+  [[ $VIDEOSRC == *' contrast=1.25 saturation=1.4 ! '* ]] ||
+    fail "the relay keeps the front camera's contrast and saturation settings"
+  [[ $VIDEOSRC == *'! video/x-raw,width=1920,height=1080 ! videoconvert ! video/x-raw,format=I420 ! videoscale method=lanczos ! '* ]] ||
+    fail "the relay converts the full 1080p frame to I420 before scaling with Lanczos"
+  [[ $VIDEOSRC == *"video/x-raw,width=${WIDTH},height=${HEIGHT} ! videomedian filtersize=5 lum-only=false ! videoconvert" ]] ||
+    fail "the relay filters luma and chroma at the output size before converting to NV12"
   [[ $CARD_LABEL == 'Front Camera' ]] || fail "the relay fills the Front Camera device"
 )
 grep -q 'card_label="Front Camera"' "$package_dir/surface-laptop-7-camera-modprobe.conf" ||
