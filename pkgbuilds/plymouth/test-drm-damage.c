@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Regression test: flush_head() dirties only the areas it copied. */
 #include <assert.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <xf86drm.h>
@@ -27,6 +28,7 @@ int mock_set_crtc (int, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t *, int,
 static drmModeClip last_clips[MAX_FLUSH_CLIPS + 1];
 static uint32_t last_num_clips;
 static int dirty_calls;
+static int mock_dirty_ret;
 static drmModeCrtc crtc = { .crtc_id = 20, .buffer_id = 30 };
 
 int mock_dirty_fb (int fd, uint32_t buffer_id, drmModeClipPtr clips, uint32_t num_clips)
@@ -36,7 +38,7 @@ int mock_dirty_fb (int fd, uint32_t buffer_id, drmModeClipPtr clips, uint32_t nu
         memcpy (last_clips, clips, num_clips * sizeof (*clips));
         last_num_clips = num_clips;
         dirty_calls++;
-        return 0;
+        return mock_dirty_ret;
 }
 
 drmModeCrtcPtr mock_get_crtc (int fd, uint32_t id)
@@ -166,10 +168,49 @@ int main (void)
         assert (last_clips[0].x1 == 0 && last_clips[0].y1 == 0 &&
                 last_clips[0].x2 == W && last_clips[0].y2 == H);
 
+        /* Failed partial drmModeDirtyFB (-ENOMEM): keep updated_region so the
+         * next redraw repairs both the missed area and the newly drawn one. */
+        mock_dirty_ret = -ENOMEM;
+        fill (&head, 40, 50, 24, 16);
+        flush_head (&backend, &head);
+        assert (dirty_calls == 5);
+        assert (ply_list_get_length (ply_region_get_rectangle_list (ply_pixel_buffer_get_updated_areas (head.pixel_buffer))) > 0);
+
+        mock_dirty_ret = 0;
+        fill (&head, 420, 260, 18, 22);
+        flush_head (&backend, &head);
+        assert (dirty_calls == 6);
+        assert (clips_cover (40, 50, 24, 16) && clips_cover (420, 260, 18, 22));
+        assert (ply_list_get_length (ply_region_get_rectangle_list (ply_pixel_buffer_get_updated_areas (head.pixel_buffer))) == 0);
+
+        /* Failed whole-buffer flush after scan-out reset: next flush_head()
+         * retries the whole-buffer flush without repeating SetCrtc. */
+        mock_dirty_ret = -ENOMEM;
+        crtc.buffer_id = 31;
+        fill (&head, 100, 100, 8, 8);
+        flush_head (&backend, &head);
+        crtc.buffer_id = 30;
+        assert (scanouts == 2 && dirty_calls == 7 && head.flush_whole_buffer);
+
+        mock_dirty_ret = 0;
+        flush_head (&backend, &head);
+        assert (scanouts == 2 && dirty_calls == 8 && !head.flush_whole_buffer);
+        assert (last_num_clips == 1 &&
+                last_clips[0].x1 == 0 && last_clips[0].y1 == 0 &&
+                last_clips[0].x2 == W && last_clips[0].y2 == H);
+        assert (ply_list_get_length (ply_region_get_rectangle_list (ply_pixel_buffer_get_updated_areas (head.pixel_buffer))) == 0);
+
+        /* -ENOSYS disables explicit flushing and still clears updated_region. */
+        mock_dirty_ret = -ENOSYS;
+        fill (&head, 12, 14, 10, 10);
+        flush_head (&backend, &head);
+        assert (dirty_calls == 9 && !backend.requires_explicit_flushing);
+        assert (ply_list_get_length (ply_region_get_rectangle_list (ply_pixel_buffer_get_updated_areas (head.pixel_buffer))) == 0);
+
         ply_array_free (head.connector_ids);
         ply_pixel_buffer_free (head.pixel_buffer);
         ply_hashtable_free (backend.output_buffers);
         free (buffer.map_address);
-        puts ("PASS: dirty clips cover exactly the copied areas, merge past the limit, full buffer after a reset");
+        puts ("PASS: dirty clips cover exactly the copied areas, merge past the limit, retry after failure, full buffer after a reset");
         return 0;
 }

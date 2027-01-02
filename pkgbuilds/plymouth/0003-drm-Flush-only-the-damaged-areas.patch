@@ -13,23 +13,34 @@ plymouthd's thread.
 Pass the rectangles that flush_head() copied as the dirty clips (merged
 into a bounding box past 16), and the whole buffer only when the scan
 out buffer was reset or the mode is set on every redraw.
----
- src/plugins/renderers/drm/plugin.c | 55 ++++++++++++++++++++++++++++++++------
- 1 file changed, 47 insertions(+), 8 deletions(-)
 
+If drmModeDirtyFB() fails with an error other than -ENOSYS (for example
+-ENOMEM on a shadow-plane atomic update), preserve updated_region (and
+pending whole-buffer flush state) instead of clearing it so the missed
+areas are retried on the next redraw.
+---
 diff --git a/src/plugins/renderers/drm/plugin.c b/src/plugins/renderers/drm/plugin.c
-index a6c141c6..6460c4da 100644
+index a6c141c..9fe35ed 100644
 --- a/src/plugins/renderers/drm/plugin.c
 +++ b/src/plugins/renderers/drm/plugin.c
-@@ -365,9 +365,15 @@ begin_flush (ply_renderer_backend_t *backend,
+@@ -84,6 +84,7 @@ struct _ply_renderer_head
+         uint32_t                console_buffer_id;
+         uint32_t                scan_out_buffer_id;
+         bool                    scan_out_buffer_needs_reset;
++        bool                    flush_whole_buffer;
+         bool                    uses_hw_rotation;
+ 
+         int                     gamma_size;
+@@ -365,9 +366,15 @@ begin_flush (ply_renderer_backend_t *backend,
          return buffer->map_address;
  }
  
+-static void
 +/* Clip rectangles passed to one dirty-framebuffer call; more areas are
 + * merged into their bounding box. */
 +#define MAX_FLUSH_CLIPS 16
 +
- static void
++static bool
  end_flush (ply_renderer_backend_t *backend,
 -           uint32_t                buffer_id)
 +           uint32_t                buffer_id,
@@ -38,7 +49,7 @@ index a6c141c6..6460c4da 100644
  {
          ply_renderer_buffer_t *buffer;
  
-@@ -379,12 +385,17 @@ end_flush (ply_renderer_backend_t *backend,
+@@ -379,16 +386,25 @@ end_flush (ply_renderer_backend_t *backend,
                  struct drm_clip_rect flush_area;
                  int ret;
  
@@ -61,16 +72,25 @@ index a6c141c6..6460c4da 100644
  
                  if (ret == -ENOSYS)
                          backend->requires_explicit_flushing = false;
-@@ -1815,6 +1826,8 @@ flush_head (ply_renderer_backend_t *backend,
++                else if (ret < 0)
++                        return false;
+         }
++
++        return true;
+ }
+ 
+ static void
+@@ -1815,6 +1831,9 @@ flush_head (ply_renderer_backend_t *backend,
          ply_pixel_buffer_t *pixel_buffer;
          char *map_address;
          bool dirty = false;
++        bool flushed = true;
 +        struct drm_clip_rect clips[MAX_FLUSH_CLIPS];
 +        unsigned int num_clips = 0;
          static enum { PLY_SET_MODE_ON_REDRAWS_UNKNOWN = -1,
                        PLY_SET_MODE_ON_REDRAWS_DISABLED,
                        PLY_SET_MODE_ON_REDRAWS_ENABLED } set_mode_on_redraws = PLY_SET_MODE_ON_REDRAWS_UNKNOWN;
-@@ -1861,6 +1874,26 @@ flush_head (ply_renderer_backend_t *backend,
+@@ -1861,6 +1880,26 @@ flush_head (ply_renderer_backend_t *backend,
                  ply_renderer_head_flush_area (head, area_to_flush, map_address);
                  dirty = true;
  
@@ -97,9 +117,15 @@ index a6c141c6..6460c4da 100644
                  node = ply_list_get_next_node (areas_to_flush, node);
          }
  
-@@ -1870,11 +1903,17 @@ flush_head (ply_renderer_backend_t *backend,
+@@ -1869,15 +1908,31 @@ flush_head (ply_renderer_backend_t *backend,
+                 head->scan_out_buffer_needs_reset = true;
          }
  
++        if (head->flush_whole_buffer) {
++                dirty = true;
++                num_clips = 0;
++        }
++
          if (dirty) {
 -                if (reset_scan_out_buffer_if_needed (backend, head))
 +                /* A new scan-out buffer, or a mode set on every redraw,
@@ -113,7 +139,16 @@ index a6c141c6..6460c4da 100644
 +                        num_clips = 0;
  
 -                end_flush (backend, head->scan_out_buffer_id);
-+                end_flush (backend, head->scan_out_buffer_id, clips, num_clips);
++                flushed = end_flush (backend, head->scan_out_buffer_id, clips, num_clips);
++                if (flushed)
++                        head->flush_whole_buffer = false;
++                else if (num_clips == 0)
++                        head->flush_whole_buffer = true;
          }
  
-         ply_region_clear (updated_region);
+-        ply_region_clear (updated_region);
++        if (flushed)
++                ply_region_clear (updated_region);
+ }
+ 
+ static ply_list_t *
