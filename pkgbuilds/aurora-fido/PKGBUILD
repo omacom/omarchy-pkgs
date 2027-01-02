@@ -1,0 +1,119 @@
+# Maintainer: Lucas Goossen <lucas.goossen@hey.com>
+# Touch ID security key (FIDO2/U2F) backed by Apple Silicon's Secure Enclave.
+# aurora-fidod creates a virtual FIDO HID device through /dev/uhid and speaks
+# CTAP 2.1 and CTAP1/U2F over CTAPHID, using enclave-generated P-256 keys
+# (/dev/sep-key) whose signatures require a Touch ID match verified inside the
+# Secure Enclave. The service ships disabled by default (opt in via
+# `sudo aurora-fido enable`); omarchy-mac adds the Touch ID consent drop-in.
+#
+# From aurora-silicon/aurora-sep-userspace fido/, with packaging additions for
+# Omarchy Macs: touchid-notification-resident.patch drops --app-name=Touch ID
+# so bare critical notify-send prompts pass Omarchy's DND/fullscreen quiet mode
+# while keeping transient=1 and adding resident=true so CloseNotification
+# dismisses the toast; aurora-fido-unit-ordering.patch drops Fedora's
+# Wants=aurora-sep.service, orders after Omarchy's Touch ID loader/wait/activate
+# units, and gates on /dev/sep-key so cold boot works even before omarchy-mac's
+# drop-in lands; aurora-fido.modules-load.conf and aurora-fido.install ensure
+# uhid is loaded at boot and immediately after package installation.
+pkgname=aurora-fido
+# The pinned commit's UTC date.
+pkgver=20261229
+pkgrel=1
+pkgdesc='Apple Silicon Secure Enclave and Touch ID as a FIDO2/U2F security key'
+arch=('aarch64')
+groups=('omarchy-platform-apple-silicon')
+url='https://github.com/aurora-silicon/aurora-sep-userspace'
+license=('MIT')
+install=aurora-fido.install
+depends=(
+  'glib2'
+  'json-c'
+  'kmod'
+  'libnotify'
+  'python'
+  'python-cryptography'
+  'python-jeepney'
+  'systemd'
+  'util-linux'
+)
+optdepends=(
+  'libfido2: fido2-token, fido2-cred, and fido2-assert tools'
+)
+makedepends=('git')
+checkdepends=('dbus')
+backup=('etc/aurora-fido/aurora-fido.conf')
+_commit=19584090c46e9486b71bf6558e972f67a027f985
+source=(
+  "aurora-sep-userspace::git+$url.git#commit=$_commit"
+  touchid-notification-resident.patch
+  aurora-fido-unit-ordering.patch
+  aurora-fido.modules-load.conf
+)
+sha256sums=(
+  'SKIP'
+  '88a204b20463398e86390b91fe2ea5d605274039e5d37cd86ab3f143375a6de8'
+  '7bea7042afb76e223a8c7f6b1735358d31b48112314c2587156898fcd2f49813'
+  '0d328038322f62ff1f3319666df5f8f58c0a028415a917ad247b0446c1ff90f5'
+)
+
+prepare() {
+  [[ $(git -C aurora-sep-userspace rev-parse HEAD) == "$_commit" ]]
+  cd aurora-sep-userspace
+  patch -p1 < "$srcdir/touchid-notification-resident.patch"
+  patch -p1 < "$srcdir/aurora-fido-unit-ordering.patch"
+}
+
+build() {
+  make -C aurora-sep-userspace/fido LIBEXECDIR=/usr/lib/aurora-fido
+}
+
+check() {
+  make -C aurora-sep-userspace/fido check
+  python3 aurora-sep-userspace/fido/tests/test_cli_preflight.py
+  python3 - <<'PY'
+import configparser, os, sys, types
+sys.path.insert(0, "aurora-sep-userspace/fido")
+import jeepney  # noqa: F401
+from aurora_fido import dbus_provider, touchid  # noqa: F401
+
+calls = []
+n = touchid.Notifier(True)
+n._as_user = lambda uid, argv: (calls.append((uid, argv)), types.SimpleNamespace(returncode=0, stdout="11\n", stderr=""))[1]
+real_stat = os.stat
+os.stat = lambda p, *a, **k: None if str(p).startswith("/run/user/") else real_stat(p, *a, **k)
+try:
+    handle = n.show(1000, "Touch ID", "Touch sensor", 30)
+finally:
+    os.stat = real_stat
+assert handle == (1000, 11), f"unexpected handle: {handle!r}"
+argv = calls[0][1]
+assert not any(a == "--app-name" or a.startswith("--app-name=") for a in argv), argv
+assert "--urgency=critical" in argv, argv
+assert "--hint=int:transient:1" in argv, argv
+assert "--hint=boolean:resident:true" in argv, argv
+n.close(handle)
+assert calls[1][1][:2] == ["gdbus", "call"] and calls[1][1][-1] == "11", calls[1][1]
+
+unit = configparser.ConfigParser(strict=False, interpolation=None)
+unit.optionxform = str
+unit.read("aurora-sep-userspace/fido/aurora-fido.service.out")
+assert unit.get("Unit", "ConditionPathExists") == "/dev/sep-key"
+after = unit.get("Unit", "After").split()
+for dep in ("omarchy-mac-touchid-load.service",
+            "omarchy-mac-touchid-wait.service",
+            "omarchy-mac-touchid-activate.service"):
+    assert dep in after, after
+wants = unit.get("Unit", "Wants").split()
+assert "aurora-sep.service" not in wants, wants
+assert "omarchy-mac-touchid-wait.service" in wants, wants
+assert "omarchy-mac-touchid-activate.service" in wants, wants
+PY
+}
+
+package() {
+  make -C aurora-sep-userspace/fido DESTDIR="$pkgdir" LIBEXECDIR=/usr/lib/aurora-fido install
+  install -Dm644 "$srcdir/aurora-fido.modules-load.conf" \
+    "$pkgdir/usr/lib/modules-load.d/aurora-fido.conf"
+  install -Dm644 aurora-sep-userspace/LICENSES/MIT.txt \
+    "$pkgdir/usr/share/licenses/$pkgname/MIT.txt"
+}
