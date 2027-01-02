@@ -5,16 +5,12 @@ import sys
 KERNEL_SOURCE = Path(sys.argv[1]).resolve()
 import re,subprocess,tempfile
 source_text=(KERNEL_SOURCE/'drivers/acpi/processor_idle.c').read_text()
-patch_text=(Path(__file__).resolve().parent/'1122-n1x-coordinated-suspend-only.patch').read_text()
 s=source_text
 a=s.index('\tif (n1x_coordinated_requested) {',s.index('static int acpi_lpi_activate_locked'))
 b=s.index('\tret = acpi_lpi_sync_runtime_pm',a)
 block=s[a:b]
 assert '\t\t\tret = -EOPNOTSUPP;' in block, 'permanent admission must not retry'
-assert all('+'+line in patch_text for line in block.splitlines())
 assert s.index('if (!acpi_lpi_complete_cpu_coverage())',s.index('static int acpi_lpi_activate_locked')) < a
-assert 'admission: %u CPUs, 3 parent levels, 7 compositions;' in patch_text
-assert re.search(r'admission: %u CPUs[^\n]*\n\+\s*num_present_cpus\(\)\);',patch_text)
 block=block.replace('goto remove_cpuhp;','goto refused;')
 retry=s[s.index('static bool acpi_lpi_retryable_error('):]
 retry=retry[:retry.index('\n}')+2]

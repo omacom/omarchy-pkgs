@@ -1,0 +1,343 @@
+From 760419b83f681fc1e1e94f0387e594c470c7312f Mon Sep 17 00:00:00 2001
+From: Vishnu Reddy <busanna.reddy@oss.qualcomm.com>
+Date: Thu, 19 Nov 2026 17:15:32 +0530
+Subject: [PATCH] media: iris: Fix use-after-free on unbind with open sessions
+
+The driver can be unbound through sysfs while a client has a video
+session open. The core is devm allocated and freed when remove()
+returns, so the open sessions then use freed memory.
+
+Only the core structure needs to outlive remove(), because it is the
+only thing the file operations of an open session still use. Allocate
+it with kzalloc and tie it to the reference count of its v4l2_device,
+which every registered video device holds. It is freed when the last
+file descriptor is closed. The other devm resources (register mapping,
+response packet, clocks, power domains, interconnects) are only used by
+the power on/off sequence, the clock and bandwidth votes and the
+interrupt handler. All of them are released with the unbind, after the
+core is shut down.
+
+To make sure nothing uses them afterwards, set a removing flag at the
+start of iris_remove(). It makes core init, new sessions, command
+writes and the clock and interconnect votes fail with -ENODEV, so a
+client still holding a file descriptor cannot power the hardware on or
+vote for resources that are gone. A client waiting for the firmware
+only times out and returns an error without touching them. Runtime PM
+is also disabled explicitly in iris_remove() instead of with devm,
+because its callbacks use the core.
+
+Callers that hold a runtime PM reference, such as iris_open(),
+iris_hfi_queue_cmd_write() and iris_scale_power(), can still be running
+when remove() starts, as video_unregister_device() does not wait for
+them. Take an rw_semaphore for read around the reference and wait for
+it in iris_remove(), so that the references are dropped before runtime
+PM is disabled and the unbind releases the resources of the device.
+
+Fixes: 38506cb7e8d2 ("media: iris: add platform driver for iris video device")
+Reported-by: sashiko-bot <sashiko-bot@kernel.org>
+Closes: https://lore.kernel.org/all/20260926064921.976721F000FF@smtp.kernel.org
+Cc: stable@vger.kernel.org
+Signed-off-by: Vishnu Reddy <busanna.reddy@oss.qualcomm.com>
+Link: https://lore.kernel.org/all/20261119-iris-handle-unbind-v3-3-52d467a13907@oss.qualcomm.com
+---
+ drivers/media/platform/qcom/iris/iris_core.c  |  5 ++
+ drivers/media/platform/qcom/iris/iris_core.h  |  4 ++
+ .../media/platform/qcom/iris/iris_hfi_queue.c | 18 ++++++-
+ drivers/media/platform/qcom/iris/iris_power.c | 24 ++++++++-
+ drivers/media/platform/qcom/iris/iris_probe.c | 50 +++++++++++++++----
+ drivers/media/platform/qcom/iris/iris_vidc.c  | 15 +++++-
+ 6 files changed, 103 insertions(+), 13 deletions(-)
+
+diff --git a/drivers/media/platform/qcom/iris/iris_core.c b/drivers/media/platform/qcom/iris/iris_core.c
+index 56832df34..891923ef4 100644
+--- a/drivers/media/platform/qcom/iris/iris_core.c
++++ b/drivers/media/platform/qcom/iris/iris_core.c
+@@ -54,6 +54,11 @@ int iris_core_init(struct iris_core *core)
+ 	int ret;
+ 
+ 	iris_acquire_core_lock(core);
++	if (core->removing) {
++		ret = -ENODEV;
++		goto exit;
++	}
++
+ 	if (core->state == IRIS_CORE_INIT) {
+ 		ret = 0;
+ 		goto exit;
+diff --git a/drivers/media/platform/qcom/iris/iris_core.h b/drivers/media/platform/qcom/iris/iris_core.h
+index 0b1b9721e..9dfab8597 100644
+--- a/drivers/media/platform/qcom/iris/iris_core.h
++++ b/drivers/media/platform/qcom/iris/iris_core.h
+@@ -63,6 +63,8 @@ struct qcom_ubwc_cfg_data;
+  * @iris_firmware_desc: a pointer to the firmware-specific descriptive data
+  * @ubwc_cfg: UBWC configuration for the platform
+  * @state: current state of core
++ * @removing: set when removal starts, blocks new opens, commands and votes
++ * @pm_ref_rwsem: ensures runtime PM references are released before removal
+  * @iface_q_table_daddr: device address for interface queue table memory
+  * @sfr_daddr: device address for SFR (Sub System Failure Reason) register memory
+  * @iface_q_table_vaddr: virtual address for interface queue table memory
+@@ -111,6 +113,8 @@ struct iris_core {
+ 	const struct iris_firmware_desc		*iris_firmware_desc;
+ 	const struct qcom_ubwc_cfg_data		*ubwc_cfg;
+ 	enum iris_core_state			state;
++	bool					removing;
++	struct rw_semaphore			pm_ref_rwsem;
+ 	dma_addr_t				iface_q_table_daddr;
+ 	dma_addr_t				sfr_daddr;
+ 	void					*iface_q_table_vaddr;
+diff --git a/drivers/media/platform/qcom/iris/iris_hfi_queue.c b/drivers/media/platform/qcom/iris/iris_hfi_queue.c
+index 545bbe75e..482369f5f 100644
+--- a/drivers/media/platform/qcom/iris/iris_hfi_queue.c
++++ b/drivers/media/platform/qcom/iris/iris_hfi_queue.c
+@@ -130,11 +130,25 @@ int iris_hfi_queue_cmd_write(struct iris_core *core, void *pkt, u32 pkt_size)
+ {
+ 	int ret;
+ 
++	down_read(&core->pm_ref_rwsem);
++	if (core->removing) {
++		up_read(&core->pm_ref_rwsem);
++		return -ENODEV;
++	}
++
+ 	ret = pm_runtime_resume_and_get(core->dev);
+-	if (ret < 0)
++	if (ret < 0) {
++		up_read(&core->pm_ref_rwsem);
+ 		return ret;
++	}
+ 
+ 	mutex_lock(&core->lock);
++	if (core->removing) {
++		mutex_unlock(&core->lock);
++		ret = -ENODEV;
++		goto exit;
++	}
++
+ 	ret = iris_hfi_queue_cmd_write_locked(core, pkt, pkt_size);
+ 	if (ret) {
+ 		mutex_unlock(&core->lock);
+@@ -143,11 +157,13 @@ int iris_hfi_queue_cmd_write(struct iris_core *core, void *pkt, u32 pkt_size)
+ 	mutex_unlock(&core->lock);
+ 
+ 	pm_runtime_put_autosuspend(core->dev);
++	up_read(&core->pm_ref_rwsem);
+ 
+ 	return 0;
+ 
+ exit:
+ 	pm_runtime_put_sync(core->dev);
++	up_read(&core->pm_ref_rwsem);
+ 
+ 	return ret;
+ }
+diff --git a/drivers/media/platform/qcom/iris/iris_power.c b/drivers/media/platform/qcom/iris/iris_power.c
+index 91aa21d40..77395754a 100644
+--- a/drivers/media/platform/qcom/iris/iris_power.c
++++ b/drivers/media/platform/qcom/iris/iris_power.c
+@@ -47,6 +47,11 @@ static int iris_set_interconnects(struct iris_inst *inst)
+ 	int ret;
+ 
+ 	mutex_lock(&core->lock);
++	if (core->removing) {
++		ret = -ENODEV;
++		goto exit;
++	}
++
+ 	list_for_each_entry(instance, &core->instances, list) {
+ 		if (!instance->max_input_data_size)
+ 			continue;
+@@ -56,6 +61,7 @@ static int iris_set_interconnects(struct iris_inst *inst)
+ 
+ 	ret = iris_set_icc_bw(core, total_bw_ddr);
+ 
++exit:
+ 	mutex_unlock(&core->lock);
+ 
+ 	return ret;
+@@ -83,6 +89,11 @@ static int iris_set_clocks(struct iris_inst *inst)
+ 	int ret;
+ 
+ 	mutex_lock(&core->lock);
++	if (core->removing) {
++		ret = -ENODEV;
++		goto exit;
++	}
++
+ 	list_for_each_entry(instance, &core->instances, list) {
+ 		if (!instance->max_input_data_size)
+ 			continue;
+@@ -92,6 +103,8 @@ static int iris_set_clocks(struct iris_inst *inst)
+ 
+ 	core->power.clk_freq = freq;
+ 	ret = iris_opp_set_rate(core->dev, freq);
++
++exit:
+ 	mutex_unlock(&core->lock);
+ 
+ 	return ret;
+@@ -125,11 +138,20 @@ int iris_scale_power(struct iris_inst *inst)
+ 	int ret;
+ 
+ 	if (pm_runtime_suspended(core->dev)) {
++		down_read(&core->pm_ref_rwsem);
++		if (core->removing) {
++			up_read(&core->pm_ref_rwsem);
++			return -ENODEV;
++		}
++
+ 		ret = pm_runtime_resume_and_get(core->dev);
+-		if (ret < 0)
++		if (ret < 0) {
++			up_read(&core->pm_ref_rwsem);
+ 			return ret;
++		}
+ 
+ 		pm_runtime_put_autosuspend(core->dev);
++		up_read(&core->pm_ref_rwsem);
+ 	}
+ 
+ 	ret = iris_scale_clocks(inst);
+diff --git a/drivers/media/platform/qcom/iris/iris_probe.c b/drivers/media/platform/qcom/iris/iris_probe.c
+index 2b5209f14..99c0fc520 100644
+--- a/drivers/media/platform/qcom/iris/iris_probe.c
++++ b/drivers/media/platform/qcom/iris/iris_probe.c
+@@ -243,6 +243,22 @@ static int iris_register_video_device(struct iris_core *core, enum domain_type t
+ 	return ret;
+ }
+ 
++static void iris_core_release(struct v4l2_device *v4l2_dev)
++{
++	struct iris_core *core = container_of(v4l2_dev, struct iris_core, v4l2_dev);
++
++	mutex_destroy(&core->lock);
++	put_device(core->dev);
++	kfree(core);
++}
++
++static void iris_core_put(void *data)
++{
++	struct iris_core *core = data;
++
++	v4l2_device_put(&core->v4l2_dev);
++}
++
+ static void iris_remove(struct platform_device *pdev)
+ {
+ 	struct iris_core *core;
+@@ -251,18 +267,26 @@ static void iris_remove(struct platform_device *pdev)
+ 	if (!core)
+ 		return;
+ 
+-	disable_delayed_work_sync(&core->sys_error_handler);
+-
+-	iris_core_deinit(core);
++	mutex_lock(&core->lock);
++	core->removing = true;
++	mutex_unlock(&core->lock);
+ 
+ 	video_unregister_device(core->vdev_dec);
+ 	video_unregister_device(core->vdev_enc);
+ 
++	down_write(&core->pm_ref_rwsem);
++	up_write(&core->pm_ref_rwsem);
++
++	disable_delayed_work_sync(&core->sys_error_handler);
++
++	iris_core_deinit(core);
++
++	pm_runtime_dont_use_autosuspend(core->dev);
++	pm_runtime_disable(core->dev);
++
+ 	v4l2_device_unregister(&core->v4l2_dev);
+ 
+ 	iris_unreserve_iova_region(core->dev, core->iova_state);
+-
+-	mutex_destroy(&core->lock);
+ }
+ 
+ static void iris_sys_error_handler(struct work_struct *work)
+@@ -281,15 +305,23 @@ static int iris_probe(struct platform_device *pdev)
+ 	u64 dma_mask;
+ 	int ret;
+ 
+-	core = devm_kzalloc(&pdev->dev, sizeof(*core), GFP_KERNEL);
++	core = kzalloc(sizeof(*core), GFP_KERNEL);
+ 	if (!core)
+ 		return -ENOMEM;
+-	core->dev = dev;
++	core->dev = get_device(dev);
++
++	core->v4l2_dev.release = iris_core_release;
++	kref_init(&core->v4l2_dev.ref);
+ 
+ 	core->state = IRIS_CORE_DEINIT;
+ 	mutex_init(&core->lock);
+ 	init_waitqueue_head(&core->irq_disable_waitqueue);
+ 	init_completion(&core->core_init_done);
++	init_rwsem(&core->pm_ref_rwsem);
++
++	ret = devm_add_action_or_reset(dev, iris_core_put, core);
++	if (ret)
++		return ret;
+ 
+ 	core->response_packet = devm_kzalloc(core->dev, IFACEQ_CORE_PKT_SIZE, GFP_KERNEL);
+ 	if (!core->response_packet)
+@@ -359,9 +391,7 @@ static int iris_probe(struct platform_device *pdev)
+ 
+ 	pm_runtime_set_autosuspend_delay(core->dev, AUTOSUSPEND_DELAY_VALUE);
+ 	pm_runtime_use_autosuspend(core->dev);
+-	ret = devm_pm_runtime_enable(core->dev);
+-	if (ret)
+-		goto err_vdev_unreg_enc;
++	pm_runtime_enable(core->dev);
+ 
+ 	return 0;
+ 
+diff --git a/drivers/media/platform/qcom/iris/iris_vidc.c b/drivers/media/platform/qcom/iris/iris_vidc.c
+index 63c1611af..8c9f660bd 100644
+--- a/drivers/media/platform/qcom/iris/iris_vidc.c
++++ b/drivers/media/platform/qcom/iris/iris_vidc.c
+@@ -63,6 +63,9 @@ static int iris_add_session(struct iris_inst *inst)
+ 
+ 	guard(mutex)(&core->lock);
+ 
++	if (core->removing)
++		return -ENODEV;
++
+ 	list_for_each_entry(iter, &core->instances, list)
+ 		count++;
+ 
+@@ -161,18 +164,28 @@ int iris_open(struct file *filp)
+ 	else
+ 		return -EINVAL;
+ 
++	down_read(&core->pm_ref_rwsem);
++	if (core->removing) {
++		up_read(&core->pm_ref_rwsem);
++		return -ENODEV;
++	}
++
+ 	ret = pm_runtime_resume_and_get(core->dev);
+-	if (ret < 0)
++	if (ret < 0) {
++		up_read(&core->pm_ref_rwsem);
+ 		return ret;
++	}
+ 
+ 	ret = iris_core_init(core);
+ 	if (ret) {
+ 		dev_err(core->dev, "core init failed\n");
+ 		pm_runtime_put_sync(core->dev);
++		up_read(&core->pm_ref_rwsem);
+ 		return ret;
+ 	}
+ 
+ 	pm_runtime_put_sync(core->dev);
++	up_read(&core->pm_ref_rwsem);
+ 
+ 	inst = core->hfi_sys_ops->sys_get_instance();
+ 	if (!inst)
+-- 
+2.56.1
+
