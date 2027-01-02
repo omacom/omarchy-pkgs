@@ -19,31 +19,35 @@ or fail with SSID_NOT_FOUND after 15 seconds.
 - Retry Station.Scan on a 1 s timer when an activation scan returns a
   transient error, finishes without finding the AP, or can_scan becomes
   true after a disconnect, even when iwd owns autoconnect.
-- Wait until iwd Station.State is neither "connecting" nor "disconnecting"
-  before advancing non-assumed stage 1 activations to Network.Connect(),
-  avoiding iwd's netdev_disconnect() -EALREADY / NO_SECRETS race.
-- Under wifi.iwd.autoconnect=true, defer unsolicited iwd autoconnects
-  during PREPARE wait without calling Station.Disconnect() (which would
-  disable iwd's station-wide autoconnect), skip Station.Disconnect() in
-  deactivate() if the wait ends without a user disconnect, and assume any
-  deferred iwd fallback connection on return to DISCONNECTED.
+- Wait while iwd Station.State is "disconnecting" before advancing
+  non-assumed stage 1 activations to Network.Connect(), avoiding iwd's
+  netdev_disconnect() -EINPROGRESS / NO_SECRETS race while still
+  allowing immediate switching out of "connecting" (including stalled
+  iwd DHCP / STATION_STATE_NETCONFIG).
+- Under wifi.iwd.autoconnect=true, track the active scan-wait via
+  ap_wait_active, defer unsolicited iwd autoconnects during the wait
+  without calling Station.Disconnect(), skip Station.Disconnect() in
+  both deactivate() and deactivate_async() when a wait ends without
+  autoconnect being blocked (including timeout or cancel), and assume
+  any deferred fallback connection on return to DISCONNECTED.
 ---
 diff --git a/src/core/devices/wifi/nm-device-iwd.c b/src/core/devices/wifi/nm-device-iwd.c
-index 94b9a7d..2e06c87 100644
+index 94b9a7d..ea49296 100644
 --- a/src/core/devices/wifi/nm-device-iwd.c
 +++ b/src/core/devices/wifi/nm-device-iwd.c
-@@ -62,6 +62,10 @@ typedef struct {
+@@ -62,6 +62,11 @@ typedef struct {
      NMActRequestGetSecretsCallId *wifi_secrets_id;
      guint                         periodic_scan_id;
      guint                         periodic_update_id;
 +    guint                         ap_wait_id;
 +    guint                         ap_wait_scan_id;
 +    gint64                        ap_wait_deadline_msec;
++    bool                          ap_wait_active : 1;
 +    bool                          ap_wait_deferred_assume : 1;
      bool                          enabled : 1;
      bool                          can_scan : 1;
      bool                          nm_autoconnect : 1;
-@@ -111,6 +115,15 @@ G_DEFINE_TYPE(NMDeviceIwd, nm_device_iwd, NM_TYPE_DEVICE)
+@@ -111,6 +116,15 @@ G_DEFINE_TYPE(NMDeviceIwd, nm_device_iwd, NM_TYPE_DEVICE)
  /*****************************************************************************/
  
  static void schedule_periodic_scan(NMDeviceIwd *self, gboolean initial_scan);
@@ -59,7 +63,7 @@ index 94b9a7d..2e06c87 100644
  
  static gboolean check_scanning_prohibited(NMDeviceIwd *self, gboolean periodic);
  
-@@ -405,6 +418,8 @@ get_ordered_networks_cb(GObject *source, GAsyncResult *res, gpointer user_data)
+@@ -405,6 +419,8 @@ get_ordered_networks_cb(GObject *source, GAsyncResult *res, gpointer user_data)
  
          nm_device_recheck_available_connections(NM_DEVICE(self));
      }
@@ -68,7 +72,7 @@ index 94b9a7d..2e06c87 100644
  }
  
  static void
-@@ -536,6 +551,7 @@ cleanup_association_attempt(NMDeviceIwd *self, gboolean disconnect)
+@@ -536,6 +552,7 @@ cleanup_association_attempt(NMDeviceIwd *self, gboolean disconnect)
      set_current_ap(self, NULL, TRUE);
      nm_clear_g_source(&priv->periodic_update_id);
      nm_clear_g_source(&priv->assumed_ac_timeout);
@@ -76,7 +80,7 @@ index 94b9a7d..2e06c87 100644
  
      if (disconnect && priv->dbus_station_proxy)
          send_disconnect(self);
-@@ -602,6 +618,17 @@ deactivate(NMDevice *device)
+@@ -602,6 +619,16 @@ deactivate(NMDevice *device)
      if (priv->assuming)
          return;
  
@@ -84,8 +88,7 @@ index 94b9a7d..2e06c87 100644
 +     * leave any unrelated iwd station connection/autoconnect intact unless
 +     * autoconnect is blocked on the device (e.g. explicit user disconnect).
 +     */
-+    if (priv->iwd_autoconnect && !priv->current_ap && !priv->assumed_ac
-+        && (priv->ap_wait_id || priv->ap_wait_deadline_msec)
++    if (priv->iwd_autoconnect && !priv->current_ap && !priv->assumed_ac && priv->ap_wait_active
 +        && !nm_device_autoconnect_blocked_get(device, NM_DEVICE_AUTOCONNECT_BLOCKED_ALL)) {
 +        ap_wait_clear(self);
 +        return;
@@ -94,7 +97,26 @@ index 94b9a7d..2e06c87 100644
      if (priv->dbus_station_proxy) {
          gs_unref_variant GVariant *value =
              g_dbus_proxy_get_cached_property(priv->dbus_station_proxy, "State");
-@@ -1164,6 +1191,8 @@ _nm_device_iwd_get_aps(NMDeviceIwd *self)
+@@ -672,6 +699,18 @@ deactivate_async(NMDevice                  *device,
+         return;
+     }
+ 
++    /* Do not call Station.Disconnect() when ending a PREPARE scan wait under
++     * iwd autoconnect unless device autoconnect is blocked (explicit user
++     * disconnect): Station.Disconnect() disables iwd's station-wide autoconnect
++     * even when Station.State is already "disconnected".
++     */
++    if (priv->iwd_autoconnect && !priv->current_ap && !priv->assumed_ac && priv->ap_wait_active
++        && !nm_device_autoconnect_blocked_get(device, NM_DEVICE_AUTOCONNECT_BLOCKED_ALL)) {
++        ap_wait_clear(self);
++        nm_utils_invoke_on_idle(cancellable, disconnect_cb_on_idle, user_data);
++        return;
++    }
++
+     cleanup_association_attempt(self, FALSE);
+     priv->act_mode_switch = FALSE;
+ 
+@@ -1164,6 +1203,8 @@ _nm_device_iwd_get_aps(NMDeviceIwd *self)
      return &NM_DEVICE_IWD_GET_PRIVATE(self)->aps_lst_head;
  }
  
@@ -103,7 +125,7 @@ index 94b9a7d..2e06c87 100644
  static void
  scan_cb(GObject *source, GAsyncResult *res, gpointer user_data)
  {
-@@ -1186,8 +1215,10 @@ scan_cb(GObject *source, GAsyncResult *res, gpointer user_data)
+@@ -1186,8 +1227,10 @@ scan_cb(GObject *source, GAsyncResult *res, gpointer user_data)
       * scheduled when priv->scanning goes back to false.  On error,
       * schedule a retry now.
       */
@@ -115,7 +137,7 @@ index 94b9a7d..2e06c87 100644
  }
  
  static void
-@@ -2197,6 +2228,153 @@ initial_check_assume(NMDeviceIwd *self)
+@@ -2197,6 +2240,154 @@ initial_check_assume(NMDeviceIwd *self)
      assume_connection(self, ap);
  }
  
@@ -205,7 +227,7 @@ index 94b9a7d..2e06c87 100644
 +        return FALSE;
 +
 +    value = g_dbus_proxy_get_cached_property(priv->dbus_station_proxy, "State");
-+    return NM_IN_STRSET(get_variant_state(value), "connecting", "disconnecting");
++    return nm_streq0(get_variant_state(value), "disconnecting");
 +}
 +
 +static void
@@ -253,6 +275,7 @@ index 94b9a7d..2e06c87 100644
 +        return NM_ACT_STAGE_RETURN_FAILURE;
 +    }
 +
++    priv->ap_wait_active = TRUE;
 +    nm_clear_g_source(&priv->ap_wait_id);
 +    priv->ap_wait_id = g_timeout_add((guint) NM_MAX(priv->ap_wait_deadline_msec - now, (gint64) 1),
 +                                     ap_wait_timeout_cb,
@@ -269,13 +292,14 @@ index 94b9a7d..2e06c87 100644
  static NMActStageReturn
  act_stage1_prepare(NMDevice *device, NMDeviceStateReason *out_failure_reason)
  {
-@@ -2227,12 +2405,20 @@ act_stage1_prepare(NMDevice *device, NMDeviceStateReason *out_failure_reason)
+@@ -2227,12 +2418,22 @@ act_stage1_prepare(NMDevice *device, NMDeviceStateReason *out_failure_reason)
      ap_path = nm_active_connection_get_specific_object(NM_ACTIVE_CONNECTION(req));
      ap      = ap_path ? nm_wifi_ap_lookup_for_device(NM_DEVICE(self), ap_path) : NULL;
      if (ap) {
 +        if (!priv->assumed_ac && ap_wait_station_busy(self))
 +            return ap_wait_postpone(self, out_failure_reason);
 +        ap_wait_clear(self);
++        priv->ap_wait_active          = FALSE;
 +        priv->ap_wait_deferred_assume = FALSE;
          set_current_ap(self, ap, TRUE);
          return NM_ACT_STAGE_RETURN_SUCCESS;
@@ -286,11 +310,12 @@ index 94b9a7d..2e06c87 100644
 +        if (!priv->assumed_ac && ap_wait_station_busy(self))
 +            return ap_wait_postpone(self, out_failure_reason);
 +        ap_wait_clear(self);
++        priv->ap_wait_active          = FALSE;
 +        priv->ap_wait_deferred_assume = FALSE;
          nm_active_connection_set_specific_object(NM_ACTIVE_CONNECTION(req),
                                                   nm_dbus_object_get_path(NM_DBUS_OBJECT(ap)));
          set_current_ap(self, ap, TRUE);
-@@ -2241,13 +2427,16 @@ act_stage1_prepare(NMDevice *device, NMDeviceStateReason *out_failure_reason)
+@@ -2241,13 +2442,18 @@ act_stage1_prepare(NMDevice *device, NMDeviceStateReason *out_failure_reason)
  
      /* In infrastructure mode the specific object should be set by now except
       * for a first-time connection to a hidden network.  If a hidden network is
@@ -305,11 +330,13 @@ index 94b9a7d..2e06c87 100644
  
  add_new:
 +    ap_wait_clear(self);
++    priv->ap_wait_active          = FALSE;
++    priv->ap_wait_deferred_assume = FALSE;
 +
      /* If the user is trying to connect to an AP that NM doesn't yet know about
       * (hidden network or something) or starting a Hotspot, create a fake AP
       * from the security settings in the connection.  This "fake" AP gets used
-@@ -2607,6 +2796,8 @@ set_can_scan(NMDeviceIwd *self, gboolean can_scan)
+@@ -2607,6 +2813,8 @@ set_can_scan(NMDeviceIwd *self, gboolean can_scan)
  
      if (!priv->iwd_autoconnect)
          schedule_periodic_scan(self, TRUE);
@@ -318,7 +345,7 @@ index 94b9a7d..2e06c87 100644
  }
  
  static void
-@@ -2620,6 +2811,9 @@ device_state_changed(NMDevice           *device,
+@@ -2620,6 +2828,9 @@ device_state_changed(NMDevice           *device,
      NMSettingWireless  *s_wireless;
      const char         *mode;
  
@@ -328,11 +355,12 @@ index 94b9a7d..2e06c87 100644
      switch (new_state) {
      case NM_DEVICE_STATE_UNMANAGED:
          break;
-@@ -2636,8 +2830,14 @@ device_state_changed(NMDevice           *device,
+@@ -2636,8 +2847,15 @@ device_state_changed(NMDevice           *device,
          }
          break;
      case NM_DEVICE_STATE_DISCONNECTED:
 -        if (old_state == NM_DEVICE_STATE_UNAVAILABLE)
++        priv->ap_wait_active = FALSE;
 +        if (old_state == NM_DEVICE_STATE_UNAVAILABLE
 +            || (priv->iwd_autoconnect && priv->ap_wait_deferred_assume
 +                && !nm_device_autoconnect_blocked_get(device, NM_DEVICE_AUTOCONNECT_BLOCKED_ALL))) {
@@ -344,11 +372,11 @@ index 94b9a7d..2e06c87 100644
          break;
      case NM_DEVICE_STATE_IP_CONFIG:
          s_wireless =
-@@ -2872,6 +3072,14 @@ state_changed(NMDeviceIwd *self, const char *new_state)
+@@ -2872,6 +3090,14 @@ state_changed(NMDeviceIwd *self, const char *new_state)
           * the secrets -- we record this fact and remain in NEED_AUTH.
           */
          if (!nm_connection) {
-+            if (priv->ap_wait_id || priv->ap_wait_deadline_msec) {
++            if (priv->ap_wait_active) {
 +                _LOGD(LOGD_DEVICE | LOGD_WIFI,
 +                      "Deferring unsolicited IWD connection while waiting for scan");
 +                priv->ap_wait_deferred_assume = TRUE;
@@ -359,7 +387,7 @@ index 94b9a7d..2e06c87 100644
              _LOGD(LOGD_DEVICE | LOGD_WIFI, "This is a new connection, 'assuming' it");
              assume_connection(self, ap);
              return;
-@@ -2938,6 +3146,9 @@ state_changed(NMDeviceIwd *self, const char *new_state)
+@@ -2938,6 +3164,9 @@ state_changed(NMDeviceIwd *self, const char *new_state)
          return;
      }
  
@@ -369,7 +397,7 @@ index 94b9a7d..2e06c87 100644
      /* Don't allow new connection until iwd exits disconnecting and no
       * Connect callback is pending.
       */
-@@ -2963,8 +3174,11 @@ scanning_changed(NMDeviceIwd *self, gboolean new_scanning)
+@@ -2963,8 +3192,11 @@ scanning_changed(NMDeviceIwd *self, gboolean new_scanning)
      if (!priv->scanning) {
          update_aps(self);
  
@@ -383,7 +411,7 @@ index 94b9a7d..2e06c87 100644
      }
  }
  
-@@ -3479,6 +3693,7 @@ nm_device_iwd_network_add_remove(NMDeviceIwd *self, GDBusProxy *network, bool ad
+@@ -3479,6 +3711,7 @@ nm_device_iwd_network_add_remove(NMDeviceIwd *self, GDBusProxy *network, bool ad
          ap_add_remove(self, TRUE, ap, recheck);
          g_object_unref(ap);
          priv->networks_changed |= !recheck;
@@ -391,11 +419,12 @@ index 94b9a7d..2e06c87 100644
          return;
      }
  }
-@@ -3886,6 +4101,8 @@ dispose(GObject *object)
+@@ -3886,6 +4119,9 @@ dispose(GObject *object)
      NMDeviceIwdPrivate *priv = NM_DEVICE_IWD_GET_PRIVATE(self);
  
      nm_clear_g_cancellable(&priv->cancellable);
 +    ap_wait_clear(self);
++    priv->ap_wait_active          = FALSE;
 +    priv->ap_wait_deferred_assume = FALSE;
  
      g_signal_handlers_disconnect_by_func(self, autoconnect_changed, self);
