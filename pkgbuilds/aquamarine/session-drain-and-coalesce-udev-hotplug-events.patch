@@ -1,0 +1,512 @@
+session: drain and coalesce queued udev hotplug events
+
+CSession::dispatchUdevEvents() read a single udev_device per event-loop
+wakeup and immediately emitted a DRM change event for it. When a display
+or driver triggers a hotplug burst (for example on Qualcomm msm/dp during
+DPMS-off, omacom/omarchy#25146), tens of thousands of identical HOTPLUG=1
+events accumulate in the netlink receive buffer. Even after the storm
+stops, Aquamarine then runs one synchronous connector rescan per queued
+message, blocking compositor input for tens of minutes.
+
+Drain all queued messages from the non-blocking udev monitor socket in a
+loop (matching dispatchLibinputEvents()) and coalesce consecutive change
+events of the same type (HOTPLUG or LEASE) per DRM device before
+emitting them. Flush pending changes whenever a card switches between
+LEASE and HOTPLUG so per-card ordering is preserved (for example LEASE
+before HOTPLUG when a leased connector disconnects), keep exact
+connectorID/propID when all coalesced hotplugs match, widen to a
+card-wide rescan (0, 0) when they differ, hold backend.lock() across the
+drain and final flush, and preserve ordering around add/remove events.
+
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -176,6 +176,15 @@
+   COMMAND tiles "tiles")
+ add_dependencies(tests tiles)
+ 
++add_executable(udevCoalesce "tests/UdevCoalesce.cpp")
++target_link_libraries(udevCoalesce PRIVATE PkgConfig::deps aquamarine)
++set_target_properties(udevCoalesce PROPERTIES ENABLE_EXPORTS ON)
++add_test(
++  NAME "udevCoalesce"
++  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}/tests
++  COMMAND udevCoalesce "udevCoalesce")
++add_dependencies(tests udevCoalesce)
++
+ # Installation
+ install(TARGETS aquamarine)
+ install(DIRECTORY "include/aquamarine" DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+--- a/src/backend/Session.cpp
++++ b/src/backend/Session.cpp
+@@ -1,6 +1,10 @@
+ #include <aquamarine/backend/Backend.hpp>
++#include <algorithm>
+ #include <cerrno>
++#include <charconv>
+ #include <fcntl.h>
++#include <memory>
++#include <string_view>
+ #include "Shared.hpp"
+ 
+ extern "C" {
+@@ -447,75 +451,158 @@
+     if (!udevHandle || !udevMonitor)
+         return;
+ 
+-    auto device = udev_monitor_receive_device(udevMonitor);
+-
+-    if (!device)
++    auto selfGuard    = self.lock();
++    auto backendGuard = backend.lock();
++    if (!backendGuard)
+         return;
+ 
+-    auto sysname = udev_device_get_sysname(device);
+-    auto devnode = udev_device_get_devnode(device);
+-    auto action  = udev_device_get_action(device);
++    struct SPendingChange {
++        SP<CSessionDevice>           device;
++        std::string                  sysname;
++        CSessionDevice::SChangeEvent event;
++        size_t                       count = 0;
++    };
+ 
+-    backend->log(AQ_LOG_DEBUG, std::format("udev: new udev {} event for {}", action ? action : "unknown", sysname ? sysname : "unknown"));
++    std::vector<SPendingChange> pendingChanges;
+ 
+-    if (!isDRMCard(sysname) || !action || !devnode) {
+-        udev_device_unref(device);
+-        return;
+-    }
++    auto                        findPending = [&](const SP<CSessionDevice>& dev) -> SPendingChange* {
++        for (auto& pending : pendingChanges) {
++            if (pending.device == dev)
++                return &pending;
++        }
++        return nullptr;
++    };
++
++    auto parseU32 = [](const char* prop) -> uint32_t {
++        uint32_t val = 0;
++        if (prop)
++            std::from_chars(prop, prop + std::strlen(prop), val);
++        return val;
++    };
++
++    auto flushPending = [&]() {
++        auto batch = std::move(pendingChanges);
++        pendingChanges.clear();
+ 
+-    dev_t              deviceNum = udev_device_get_devnum(device);
+-    SP<CSessionDevice> sessionDevice;
+-    for (auto const& sDev : sessionDevices) {
+-        if (sDev->dev == deviceNum) {
+-            sessionDevice = sDev;
++        for (auto& pending : batch) {
++            if (!std::ranges::contains(sessionDevices, pending.device))
++                continue;
++
++            const bool isLease = pending.event.type == CSessionDevice::AQ_SESSION_EVENT_CHANGE_LEASE;
++            if (pending.count > 1)
++                backendGuard->log(AQ_LOG_DEBUG,
++                                  std::format("udev: DRM device {} changed ({} {} events coalesced)", pending.sysname, pending.count, isLease ? "lease" : "hotplug"));
++            else
++                backendGuard->log(AQ_LOG_DEBUG, std::format("udev: DRM device {} changed", pending.sysname));
++
++            pending.device->events.change.emit(pending.event);
++        }
++    };
++
++    // Drain all queued udev events in one wakeup, coalescing consecutive
++    // change events of the same type per DRM device so a hotplug storm cannot
++    // leave a backlog of synchronous connector rescans in the netlink buffer.
++    constexpr size_t MAX_DRAIN = 65536;
++    for (size_t drained = 0; drained < MAX_DRAIN && udevHandle && udevMonitor; ++drained) {
++        std::unique_ptr<udev_device, decltype(&udev_device_unref)> device{udev_monitor_receive_device(udevMonitor), &udev_device_unref};
++        if (!device)
+             break;
++
++        const char* sysnamePtr = udev_device_get_sysname(device.get());
++        const char* devnodePtr = udev_device_get_devnode(device.get());
++        const char* actionPtr  = udev_device_get_action(device.get());
++
++        if (!sysnamePtr || !isDRMCard(sysnamePtr) || !actionPtr || !devnodePtr) {
++            backendGuard->log(AQ_LOG_DEBUG, std::format("udev: new udev {} event for {}", actionPtr ? actionPtr : "unknown", sysnamePtr ? sysnamePtr : "unknown"));
++            continue;
+         }
+-    }
+ 
+-    if (!sessionDevice && action == std::string{"add"}) {
+-        backend->onNewGpu(devnode);
+-        udev_device_unref(device);
+-        return;
+-    }
++        const std::string_view sysname{sysnamePtr};
++        const std::string_view action{actionPtr};
+ 
+-    if (!sessionDevice) {
+-        udev_device_unref(device);
+-        return;
+-    }
++        dev_t                  deviceNum = udev_device_get_devnum(device.get());
++        SP<CSessionDevice>     sessionDevice;
++        for (auto const& sDev : sessionDevices) {
++            if (sDev->dev == deviceNum) {
++                sessionDevice = sDev;
++                break;
++            }
++        }
+ 
+-    if (action == std::string{"add"})
+-        events.addDrmCard.emit(SAddDrmCardEvent{.path = devnode});
+-    else if (action == std::string{"change"}) {
+-        backend->log(AQ_LOG_DEBUG, std::format("udev: DRM device {} changed", sysname ? sysname : "unknown"));
++        if (!sessionDevice) {
++            backendGuard->log(AQ_LOG_DEBUG, std::format("udev: new udev {} event for {}", action, sysname));
++            if (action == "add") {
++                flushPending();
++                backendGuard->onNewGpu(devnodePtr);
++            }
++            continue;
++        }
+ 
+-        CSessionDevice::SChangeEvent event;
++        if (action == "change") {
++            const char*                  hotplugProp = udev_device_get_property_value(device.get(), "HOTPLUG");
++            const char*                  leaseProp   = udev_device_get_property_value(device.get(), "LEASE");
++            CSessionDevice::SChangeEvent event;
++            bool                         unrecognized = false;
++
++            if (hotplugProp && std::string_view{hotplugProp} == "1") {
++                event.type                = CSessionDevice::AQ_SESSION_EVENT_CHANGE_HOTPLUG;
++                event.hotplug.connectorID = parseU32(udev_device_get_property_value(device.get(), "CONNECTOR"));
++                event.hotplug.propID      = parseU32(udev_device_get_property_value(device.get(), "PROPERTY"));
++            } else if (leaseProp && std::string_view{leaseProp} == "1") {
++                event.type = CSessionDevice::AQ_SESSION_EVENT_CHANGE_LEASE;
++            } else {
++                unrecognized = true;
++            }
+ 
+-        //
+-        auto prop = udev_device_get_property_value(device, "HOTPLUG");
+-        if (prop && prop == std::string{"1"}) {
+-            event.type = CSessionDevice::AQ_SESSION_EVENT_CHANGE_HOTPLUG;
+-
+-            prop = udev_device_get_property_value(device, "CONNECTOR");
+-            if (prop)
+-                event.hotplug.connectorID = std::stoull(prop);
+-
+-            prop = udev_device_get_property_value(device, "PROPERTY");
+-            if (prop)
+-                event.hotplug.propID = std::stoull(prop);
+-        } else if (prop = udev_device_get_property_value(device, "LEASE"); prop && prop == std::string{"1"}) {
+-            event.type = CSessionDevice::AQ_SESSION_EVENT_CHANGE_LEASE;
+-        } else {
+-            backend->log(AQ_LOG_DEBUG, std::format("udev: DRM device {} change event unrecognized", sysname ? sysname : "unknown"));
+-        }
+-
+-        sessionDevice->events.change.emit(event);
+-    } else if (action == std::string{"remove"}) {
+-        backend->log(AQ_LOG_DEBUG, std::format("udev: DRM device {} removed", sysname ? sysname : "unknown"));
+-        sessionDevice->events.remove.emit();
+-        std::erase_if(sessionDevices, [sessionDevice](const auto& sd) { return sd == sessionDevice; });
++            // Preserve per-card ordering across different change types (e.g. LEASE before HOTPLUG):
++            // flush earlier pending changes if this card's change type switched.
++            auto* existing = findPending(sessionDevice);
++            if (existing && existing->event.type != event.type) {
++                flushPending();
++                existing = nullptr;
++                if (!std::ranges::contains(sessionDevices, sessionDevice))
++                    continue;
++            }
++
++            if (!existing) {
++                backendGuard->log(AQ_LOG_DEBUG, std::format("udev: new udev change event for {}", sysname));
++                if (unrecognized)
++                    backendGuard->log(AQ_LOG_DEBUG, std::format("udev: DRM device {} change event unrecognized", sysname));
++                pendingChanges.emplace_back(SPendingChange{
++                    .device  = sessionDevice,
++                    .sysname = std::string{sysname},
++                    .event   = event,
++                    .count   = 1,
++                });
++            } else {
++                if (event.type == CSessionDevice::AQ_SESSION_EVENT_CHANGE_HOTPLUG &&
++                    (existing->event.hotplug.connectorID != event.hotplug.connectorID ||
++                     existing->event.hotplug.propID != event.hotplug.propID)) {
++                    // Coalesced events targeted different connectors or properties: widen to a card-wide rescan.
++                    existing->event.hotplug.connectorID = 0;
++                    existing->event.hotplug.propID      = 0;
++                }
++                ++existing->count;
++            }
++            continue;
++        }
++
++        backendGuard->log(AQ_LOG_DEBUG, std::format("udev: new udev {} event for {}", action, sysname));
++
++        if (action == "add") {
++            flushPending();
++            events.addDrmCard.emit(SAddDrmCardEvent{.path = devnodePtr});
++        } else if (action == "remove") {
++            // Drop any queued change events for this device before removing it.
++            std::erase_if(pendingChanges, [&](const auto& p) { return p.device == sessionDevice; });
++            flushPending();
++            backendGuard->log(AQ_LOG_DEBUG, std::format("udev: DRM device {} removed", sysname));
++            sessionDevice->events.remove.emit();
++            std::erase_if(sessionDevices, [&](const auto& sd) { return sd == sessionDevice; });
++        }
+     }
+ 
+-    udev_device_unref(device);
++    flushPending();
+ }
+ 
+ void Aquamarine::CSession::dispatchLibinputEvents() {
+--- /dev/null
++++ b/tests/UdevCoalesce.cpp
+@@ -0,0 +1,244 @@
++#include <cstring>
++#include <deque>
++#include <fcntl.h>
++#include <map>
++#include <string>
++#include <vector>
++#include <hyprutils/signal/Signal.hpp>
++#include <hyprutils/memory/SharedPtr.hpp>
++#include <hyprutils/memory/WeakPtr.hpp>
++#define private public
++#include <aquamarine/backend/Session.hpp>
++#undef private
++#include <aquamarine/backend/Backend.hpp>
++#include "shared.hpp"
++
++using namespace Aquamarine;
++using namespace Hyprutils::Memory;
++
++struct udev_device {
++    std::string                        sysname;
++    std::string                        devnode;
++    std::string                        action;
++    dev_t                              devnum = 0;
++    std::map<std::string, std::string> props;
++};
++
++static std::deque<udev_device*> g_queue;
++static int                      g_unrefs     = 0;
++static int                      g_nextFakeFd = 1000;
++
++extern "C" {
++struct udev_device* udev_monitor_receive_device(struct udev_monitor*) {
++    if (g_queue.empty())
++        return nullptr;
++    auto* d = g_queue.front();
++    g_queue.pop_front();
++    return d;
++}
++
++const char* udev_device_get_sysname(struct udev_device* d) {
++    return d->sysname.empty() ? nullptr : d->sysname.c_str();
++}
++
++const char* udev_device_get_devnode(struct udev_device* d) {
++    return d->devnode.empty() ? nullptr : d->devnode.c_str();
++}
++
++const char* udev_device_get_action(struct udev_device* d) {
++    return d->action.empty() ? nullptr : d->action.c_str();
++}
++
++dev_t udev_device_get_devnum(struct udev_device* d) {
++    return d->devnum;
++}
++
++const char* udev_device_get_property_value(struct udev_device* d, const char* key) {
++    auto it = d->props.find(key);
++    return it == d->props.end() ? nullptr : it->second.c_str();
++}
++
++struct udev_device* udev_device_unref(struct udev_device* d) {
++    ++g_unrefs;
++    delete d;
++    return nullptr;
++}
++
++int libseat_open_device(struct libseat*, const char*, int* fd) {
++    *fd = open("/dev/null", O_RDONLY);
++    return ++g_nextFakeFd;
++}
++
++int libseat_close_device(struct libseat*, int) {
++    return 0;
++}
++}
++
++static udev_device* makeDev(std::string sysname, std::string devnode, std::string action, dev_t devnum, std::map<std::string, std::string> props = {}) {
++    auto* d    = new udev_device;
++    d->sysname = std::move(sysname);
++    d->devnode = std::move(devnode);
++    d->action  = std::move(action);
++    d->devnum  = devnum;
++    d->props   = std::move(props);
++    return d;
++}
++
++int main() {
++    int                      ret = 0;
++    std::vector<std::string> logs;
++
++    SBackendOptions          opts;
++    opts.logFunction = [&](eBackendLogLevel, std::string msg) { logs.push_back(std::move(msg)); };
++
++    SBackendImplementationOptions implOpt;
++    implOpt.backendType        = AQ_BACKEND_NULL;
++    implOpt.backendRequestMode = AQ_BACKEND_REQUEST_MANDATORY;
++
++    auto backend = CBackend::create({implOpt}, opts);
++    EXPECT(!!backend, true);
++
++    auto session         = makeShared<CSession>();
++    session->backend     = backend;
++    session->self        = session;
++    session->udevHandle  = reinterpret_cast<udev*>(0x1);
++    session->udevMonitor = reinterpret_cast<udev_monitor*>(0x1);
++
++    auto dev0 = makeShared<CSessionDevice>(session, "/dev/dri/card0");
++    dev0->dev = 100;
++    auto dev1 = makeShared<CSessionDevice>(session, "/dev/dri/card1");
++    dev1->dev = 101;
++    session->sessionDevices = {dev0, dev1};
++
++    std::vector<CSessionDevice::SChangeEvent> c0Events, c1Events;
++    int                                       c1Removes = 0;
++    auto                                      l0  = dev0->events.change.listen([&](const CSessionDevice::SChangeEvent& e) { c0Events.push_back(e); });
++    auto                                      l1  = dev1->events.change.listen([&](const CSessionDevice::SChangeEvent& e) { c1Events.push_back(e); });
++    auto                                      l1r = dev1->events.remove.listen([&]() { ++c1Removes; });
++
++    // 1. Single normal HOTPLUG=1 CONNECTOR=36
++    logs.clear();
++    g_queue.push_back(makeDev("card1", "/dev/dri/card1", "change", 101, {{"HOTPLUG", "1"}, {"CONNECTOR", "36"}}));
++    session->dispatchUdevEvents();
++    EXPECT(c1Events.size(), size_t{1});
++    EXPECT(c1Events[0].type, CSessionDevice::AQ_SESSION_EVENT_CHANGE_HOTPLUG);
++    EXPECT(c1Events[0].hotplug.connectorID, uint32_t{36});
++    EXPECT(c1Events[0].hotplug.propID, uint32_t{0});
++    c1Events.clear();
++
++    // 2. 28,000-event alternating CONNECTOR=36 / CONNECTOR=None hotplug storm
++    logs.clear();
++    g_unrefs = 0;
++    for (int i = 0; i < 14000; ++i) {
++        g_queue.push_back(makeDev("card1", "/dev/dri/card1", "change", 101, {{"HOTPLUG", "1"}, {"CONNECTOR", "36"}}));
++        g_queue.push_back(makeDev("card1", "/dev/dri/card1", "change", 101, {{"HOTPLUG", "1"}}));
++    }
++    session->dispatchUdevEvents();
++    EXPECT(g_queue.empty(), true);
++    EXPECT(g_unrefs, 28000);
++    EXPECT(c1Events.size(), size_t{1});
++    EXPECT(c1Events[0].type, CSessionDevice::AQ_SESSION_EVENT_CHANGE_HOTPLUG);
++    EXPECT(c1Events[0].hotplug.connectorID, uint32_t{0});
++    EXPECT(c1Events[0].hotplug.propID, uint32_t{0});
++    EXPECT(logs.size(), size_t{2});
++    c1Events.clear();
++
++    // 3. Identical (CONNECTOR=36, PROPERTY=7) events preserve both IDs
++    for (int i = 0; i < 500; ++i)
++        g_queue.push_back(makeDev("card1", "/dev/dri/card1", "change", 101, {{"HOTPLUG", "1"}, {"CONNECTOR", "36"}, {"PROPERTY", "7"}}));
++    session->dispatchUdevEvents();
++    EXPECT(c1Events.size(), size_t{1});
++    EXPECT(c1Events[0].hotplug.connectorID, uint32_t{36});
++    EXPECT(c1Events[0].hotplug.propID, uint32_t{7});
++    c1Events.clear();
++
++    // 4. Malformed CONNECTOR/PROPERTY values do not throw or leak
++    g_unrefs = 0;
++    g_queue.push_back(makeDev("card1", "/dev/dri/card1", "change", 101, {{"HOTPLUG", "1"}, {"CONNECTOR", "bogus"}, {"PROPERTY", "999999999999999999999"}}));
++    session->dispatchUdevEvents();
++    EXPECT(g_unrefs, 1);
++    EXPECT(c1Events.size(), size_t{1});
++    EXPECT(c1Events[0].hotplug.connectorID, uint32_t{0});
++    EXPECT(c1Events[0].hotplug.propID, uint32_t{0});
++    c1Events.clear();
++
++    // 5. HOTPLUG followed by unrecognized change widens to card-wide (0, 0)
++    g_queue.push_back(makeDev("card1", "/dev/dri/card1", "change", 101, {{"HOTPLUG", "1"}, {"CONNECTOR", "36"}}));
++    g_queue.push_back(makeDev("card1", "/dev/dri/card1", "change", 101, {}));
++    session->dispatchUdevEvents();
++    EXPECT(c1Events.size(), size_t{1});
++    EXPECT(c1Events[0].type, CSessionDevice::AQ_SESSION_EVENT_CHANGE_HOTPLUG);
++    EXPECT(c1Events[0].hotplug.connectorID, uint32_t{0});
++    EXPECT(c1Events[0].hotplug.propID, uint32_t{0});
++    c1Events.clear();
++
++    // 6. LEASE then HOTPLUG on one card preserves strict LEASE -> HOTPLUG ordering
++    g_queue.push_back(makeDev("card1", "/dev/dri/card1", "change", 101, {{"LEASE", "1"}}));
++    g_queue.push_back(makeDev("card1", "/dev/dri/card1", "change", 101, {{"LEASE", "1"}}));
++    g_queue.push_back(makeDev("card1", "/dev/dri/card1", "change", 101, {{"HOTPLUG", "1"}, {"CONNECTOR", "36"}}));
++    g_queue.push_back(makeDev("card1", "/dev/dri/card1", "change", 101, {{"HOTPLUG", "1"}}));
++    session->dispatchUdevEvents();
++    EXPECT(c1Events.size(), size_t{2});
++    EXPECT(c1Events[0].type, CSessionDevice::AQ_SESSION_EVENT_CHANGE_LEASE);
++    EXPECT(c1Events[1].type, CSessionDevice::AQ_SESSION_EVENT_CHANGE_HOTPLUG);
++    EXPECT(c1Events[1].hotplug.connectorID, uint32_t{0});
++    c1Events.clear();
++
++    // 7. HOTPLUG then LEASE on one card preserves strict HOTPLUG -> LEASE ordering
++    g_queue.push_back(makeDev("card1", "/dev/dri/card1", "change", 101, {{"HOTPLUG", "1"}, {"CONNECTOR", "36"}}));
++    g_queue.push_back(makeDev("card1", "/dev/dri/card1", "change", 101, {{"LEASE", "1"}}));
++    session->dispatchUdevEvents();
++    EXPECT(c1Events.size(), size_t{2});
++    EXPECT(c1Events[0].type, CSessionDevice::AQ_SESSION_EVENT_CHANGE_HOTPLUG);
++    EXPECT(c1Events[0].hotplug.connectorID, uint32_t{36});
++    EXPECT(c1Events[1].type, CSessionDevice::AQ_SESSION_EVENT_CHANGE_LEASE);
++    c1Events.clear();
++
++    // 8. Non-card events mixed in do not interrupt drain
++    g_queue.push_back(makeDev("card1", "/dev/dri/card1", "change", 101, {{"HOTPLUG", "1"}}));
++    g_queue.push_back(makeDev("card1-DP-1", "/dev/dri/card1", "change", 101, {{"HOTPLUG", "1"}}));
++    g_queue.push_back(makeDev("renderD128", "/dev/dri/renderD128", "change", 128, {}));
++    g_queue.push_back(makeDev("card1", "/dev/dri/card1", "change", 101, {{"HOTPLUG", "1"}}));
++    session->dispatchUdevEvents();
++    EXPECT(c1Events.size(), size_t{1});
++    c1Events.clear();
++
++    // 9. HOTPLUG on card0 + HOTPLUG on card1 + remove on card1
++    g_queue.push_back(makeDev("card0", "/dev/dri/card0", "change", 100, {{"HOTPLUG", "1"}, {"CONNECTOR", "12"}}));
++    g_queue.push_back(makeDev("card1", "/dev/dri/card1", "change", 101, {{"HOTPLUG", "1"}, {"CONNECTOR", "36"}}));
++    g_queue.push_back(makeDev("card1", "/dev/dri/card1", "remove", 101, {}));
++    session->dispatchUdevEvents();
++    EXPECT(c0Events.size(), size_t{1});
++    EXPECT(c0Events[0].hotplug.connectorID, uint32_t{12});
++    EXPECT(c1Events.empty(), true);
++    EXPECT(c1Removes, 1);
++    EXPECT(session->sessionDevices.size(), size_t{1});
++    c0Events.clear();
++
++    // 10. Listener dropping the last external CBackend ref mid-flush keeps backend alive for subsequent cards
++    auto dev2 = makeShared<CSessionDevice>(session, "/dev/dri/card2");
++    dev2->dev = 102;
++    session->sessionDevices.push_back(dev2);
++    int  c2Count = 0;
++    auto l2      = dev2->events.change.listen([&](const CSessionDevice::SChangeEvent&) { ++c2Count; });
++    auto dropRef = dev0->events.change.listen([&](const CSessionDevice::SChangeEvent&) { backend.reset(); });
++
++    g_queue.push_back(makeDev("card0", "/dev/dri/card0", "change", 100, {{"HOTPLUG", "1"}}));
++    g_queue.push_back(makeDev("card2", "/dev/dri/card2", "change", 102, {{"HOTPLUG", "1"}}));
++    session->dispatchUdevEvents();
++    EXPECT(c0Events.size(), size_t{1});
++    EXPECT(c2Count, 1);
++    EXPECT(backend.get() == nullptr, true);
++
++    // 11. Dispatching after backend has already expired is a safe no-op
++    g_queue.push_back(makeDev("card0", "/dev/dri/card0", "change", 100, {{"HOTPLUG", "1"}}));
++    session->dispatchUdevEvents();
++    EXPECT(c0Events.size(), size_t{1});
++    while (!g_queue.empty())
++        udev_device_unref(udev_monitor_receive_device(nullptr));
++
++    session->udevHandle  = nullptr;
++    session->udevMonitor = nullptr;
++    session->sessionDevices.clear();
++    return ret;
++}
