@@ -19,6 +19,18 @@ def step_run(wf_name, match):
 def run_step(script, cwd, env):
     return subprocess.run(["bash", "--noprofile", "--norc", "-e", "-c", script], cwd=cwd, env=env, text=True, capture_output=True)
 
+def check_self_test_range():
+    steps = yaml.safe_load((ROOT / ".github/workflows/test.yml").read_text())["jobs"]["self-tests"]["steps"]
+    checkout = next(s for s in steps if s.get("uses", "").startswith("actions/checkout@"))
+    run = next(s for s in steps if s.get("name") == "Run self-tests")
+    depth = checkout["with"]["fetch-depth"]
+    check(depth == "${{ github.event_name == 'push' && '0' || '2' }}", "self-tests need the full push history")
+    check(run["env"].get("PUSH_BEFORE") == "${{ github.event.before }}", "pass the previous push tip")
+    check(run["env"].get("BASE") == "${{ github.event_name == 'pull_request' && 'HEAD^1' || '' }}",
+          "only pull requests use the first parent")
+    for key in ("BASE", "PUSH_BEFORE"):
+        check(f"-e {key}" in run["run"].split("-v ", 1)[0], f"forward {key} into the self-test container")
+
 def check_runner_labels():
     declared = set(yaml.safe_load((ROOT / ".github/jactionlint.yaml").read_text())["self-hosted-runner"]["labels"])
     script = 'set -euo pipefail; shopt -s nullglob; source helpers/package-metadata.sh; for d in pkgbuilds/*/; do p=${d#pkgbuilds/}; p=${p%/}; package_runner "$p" x86_64; package_runner "$p" aarch64; done'
@@ -282,6 +294,7 @@ def check_upload_packages_action():
 
 
 if __name__ == "__main__":
+    check_self_test_range()
     check_runner_labels()
     check_basecamp_curls()
     check_artifact_curls()
