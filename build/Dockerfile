@@ -18,7 +18,6 @@ RUN apk add --no-cache \
     pacman-makepkg \
     curl \
     bash \
-    zstd \
     gnupg
 
 # Map Docker TARGETARCH (amd64/arm64) to Arch naming (x86_64/aarch64)
@@ -60,17 +59,25 @@ RUN if [ "${TARGETARCH}" = "amd64" ]; then \
 # Bootstrap keyrings (required before pacstrap can verify packages)
 RUN mkdir -p /usr/share/pacman/keyrings && \
     if [ "${TARGETARCH}" = "arm64" ]; then \
-        KEYRING_URL="https://raw.githubusercontent.com/archlinuxarm/PKGBUILDs/master/core/archlinuxarm-keyring/" && \
+        KEYRING_URL="https://raw.githubusercontent.com/archlinuxarm/PKGBUILDs/29432c01130efc4ad297dfe8f487d5b79cbaf8e9/core/archlinuxarm-keyring/" && \
         for file in archlinuxarm-revoked archlinuxarm-trusted archlinuxarm.gpg; do \
-            curl -fsSL "${KEYRING_URL}${file}" -o /usr/share/pacman/keyrings/${file} || exit 1; \
+            curl -fsSL "${KEYRING_URL}${file}" -o "/usr/share/pacman/keyrings/${file}" || exit 1; \
         done && \
-        BOOTSTRAP_EXTRA="archlinuxarm-keyring"; \
+        printf "%s\n" \
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  /usr/share/pacman/keyrings/archlinuxarm-revoked" \
+            "f2a7250f2a2b77542f82f4219b2bae7895f27b3dcfdf350b497e2be306af776d  /usr/share/pacman/keyrings/archlinuxarm-trusted" \
+            "6ce771e853f04a38a5b533cb33e61f877b9b06b58b6db051eb8a15d737a2332f  /usr/share/pacman/keyrings/archlinuxarm.gpg" \
+            | sha256sum -c -; \
     else \
+        curl -fsSL "https://archive.archlinux.org/packages/a/archlinux-keyring/archlinux-keyring-20261204-1-any.pkg.tar.zst" \
+            -o /tmp/archlinux-keyring.pkg.tar.zst && \
+        printf "%s\n" \
+            "adddf1ca7b3f89731c9821b6dad9f69c438a407bc977ff43c16f7d0cfc1d3303  /tmp/archlinux-keyring.pkg.tar.zst" \
+            | sha256sum -c - && \
         mkdir /tmp/archlinux-keyring && \
-        curl -fsSL https://archlinux.org/packages/core/any/archlinux-keyring/download | \
-            unzstd | tar -C /tmp/archlinux-keyring -xv && \
+        bsdtar -C /tmp/archlinux-keyring -xf /tmp/archlinux-keyring.pkg.tar.zst usr/share/pacman/keyrings && \
         mv /tmp/archlinux-keyring/usr/share/pacman/keyrings/* /usr/share/pacman/keyrings/ && \
-        BOOTSTRAP_EXTRA=""; \
+        rm -rf /tmp/archlinux-keyring /tmp/archlinux-keyring.pkg.tar.zst; \
     fi && \
     pacman-key --init && \
     pacman-key --populate
@@ -107,7 +114,7 @@ RUN ln -sf /usr/lib/os-release /etc/os-release && \
     pacman-key --init && \
     if pacman -Q archlinuxarm-keyring >/dev/null 2>&1; then \
         pacman-key --populate archlinux archlinuxarm && \
-        pacman-key --lsign-key 77193F152BDBE6A6; \
+        pacman-key --lsign-key 68B3537F39A313B3E574D06777193F152BDBE6A6; \
     else \
         pacman-key --populate archlinux; \
     fi
