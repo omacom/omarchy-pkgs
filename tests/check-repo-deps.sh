@@ -123,8 +123,30 @@ python3 "$CHECK" --reverse "$T/rev/pacman.conf" "$T/rev/sync" "$T/rev/pkgs/foo.p
   && [[ ! -s "$T/out" ]] \
   && pass "reverse skips co-updated candidates while catching left-behind dependants" || fail "reverse co-updated"
 
+# Arch Linux ARM stores dependencies separately. Match each package directory
+# even when the archive orders its depends file before or after desc.
+mkdir -p "$T/rev/arm/libglade-2.6.4-1" "$T/rev/arm/other-1-1"
+printf '%%NAME%%\nlibglade\n\n%%VERSION%%\n2.6.4-1\n\n' >"$T/rev/arm/libglade-2.6.4-1/desc"
+printf '%%DEPENDS%%\ngtk2>=2.16.0\n\n%%PROVIDES%%\nglade-provider=2\n\n' >"$T/rev/arm/libglade-2.6.4-1/depends"
+printf '%%NAME%%\nother\n\n%%VERSION%%\n1-1\n\n' >"$T/rev/arm/other-1-1/desc"
+printf '%%DEPENDS%%\ngtk2>=2.20\n\n%%CONFLICTS%%\ngtk2<2.16\n\n' >"$T/rev/arm/other-1-1/depends"
+(cd "$T/rev/arm" && bsdtar -czf "$T/rev/sync/arm.db" libglade-*/depends other-*/desc libglade-*/desc other-*/depends)
+printf '[arm]\nServer = stub\n' >"$T/rev/arm.conf"
+make_pkg "$T/rev/pkgs/gtk2.pkg.tar.zst" gtk2 2.15.0-1
+make_pkg "$T/rev/pkgs/gtk2-new.pkg.tar.zst" gtk2 2.18.0-1
+python3 "$CHECK" --reverse "$T/rev/arm.conf" "$T/rev/sync" "$T/rev/pkgs/gtk2.pkg.tar.zst" >"$T/out" 2>&1 \
+  && [[ $(cat "$T/out") == $'arm/libglade\t2.6.4-1 depends on gtk2>=2.16.0, broken by gtk2 2.15.0-1' ]] \
+  && python3 "$CHECK" --reverse "$T/rev/arm.conf" "$T/rev/sync" "$T/rev/pkgs/gtk2-new.pkg.tar.zst" >"$T/out" 2>&1 \
+  && [[ $(cat "$T/out") == $'arm/other\t1-1 depends on gtk2>=2.20, broken by gtk2 2.18.0-1' ]] \
+  && pass "reverse reads separate ARM dependencies and conflicts" || fail "reverse split ARM entries"
+make_pkg "$T/rev/pkgs/gtk2-conflict.pkg.tar.zst" gtk2 2.15.0-1 "conflict = glade-provider=2"
+python3 "$CHECK" --reverse "$T/rev/arm.conf" "$T/rev/sync" "$T/rev/pkgs/gtk2-conflict.pkg.tar.zst" >"$T/out" 2>&1 \
+  && [[ ! -s "$T/out" ]] \
+  && pass "reverse reads versioned providers from an ARM depends file" || fail "reverse split ARM provides"
+
 # All-NUL ALARM desc records are skipped; truncated archives and invalid UTF-8 exit 2.
 mkdir -p "$T/rev/nul/broken-1-1" "$T/rev/nul/ok-1-1"
+printf '%%DEPENDS%%\nfoo=1.0\n\n' >"$T/rev/nul/broken-1-1/depends"
 dd if=/dev/zero of="$T/rev/nul/broken-1-1/desc" bs=64 count=1 status=none
 printf '%%NAME%%\nok\n\n%%VERSION%%\n1-1\n\n' >"$T/rev/nul/ok-1-1/desc"
 (cd "$T/rev/nul" && bsdtar -czf "$T/rev/sync/nul.db" -- *)
