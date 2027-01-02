@@ -506,4 +506,58 @@ assert_eq "live MAINPID runs refresh" $'sleep 2\nsystemctl list-units user@*.ser
 ! grep -Eq '^[[:space:]]*Before=(.*[[:space:]])?graphical\.target([[:space:]]|$)' "$PKG_DIR/camera-init.service" \
   || { printf 'FAIL: camera-init.service must not order Before=graphical.target\n' >&2; exit 1; }
 
-echo "PASS: intel-ipu7-camera sleep hook, browser flag scriptlet, WirePlumber refresh, and unit ordering tests"
+# ==============================================================================
+# 5. camera-init.sh: rebind unbound ACPI OVTI08F4 I2C client after resume
+# ==============================================================================
+CAMERA_INIT="$PKG_DIR/camera-init.sh"
+[[ -x "$CAMERA_INIT" ]] \
+  || { printf 'FAIL: camera-init.sh missing or not executable\n' >&2; exit 1; }
+grep -qx 'ExecStart=/usr/lib/intel-ipu7-camera/camera-init.sh' "$PKG_DIR/camera-init.service" \
+  || { printf 'FAIL: camera-init.service must ExecStart camera-init.sh\n' >&2; exit 1; }
+! grep -Eq 'rmmod|modprobe -r' "$CAMERA_INIT" \
+  || { printf 'FAIL: camera-init.sh must not unload modules\n' >&2; exit 1; }
+
+setup_camera_sysfs() {
+  local sysfs=$1 mode=$2
+  local acpi_dev="$sysfs/devices/pci0000:00/i2c-17/i2c-OVTI08F4:00"
+  rm -rf "$sysfs"
+  mkdir -p "$sysfs/bus/i2c/devices" "$sysfs/bus/i2c/drivers/ov08x40"
+  [[ "$mode" != "no-bind" ]] && : >"$sysfs/bus/i2c/drivers/ov08x40/bind"
+  case "$mode" in
+    unbound|no-bind)
+      mkdir -p "$acpi_dev"
+      ln -s "../../../devices/pci0000:00/i2c-17/i2c-OVTI08F4:00" "$sysfs/bus/i2c/devices/i2c-OVTI08F4:00"
+      ;;
+    bound)
+      mkdir -p "$acpi_dev"
+      ln -s "../../../devices/pci0000:00/i2c-17/i2c-OVTI08F4:00" "$sysfs/bus/i2c/devices/i2c-OVTI08F4:00"
+      ln -s "$sysfs/bus/i2c/drivers/ov08x40" "$acpi_dev/driver"
+      ;;
+    missing)
+      ;;
+  esac
+}
+
+SYSFS_ROOT="$TEST_ROOT/sysfs"
+
+# 5a. Unbound ACPI I2C client writes exact device name i2c-OVTI08F4:00 to bind
+setup_camera_sysfs "$SYSFS_ROOT" unbound
+CAMERA_INIT_SYSFS="$SYSFS_ROOT" CAMERA_INIT_SKIP_MODPROBE=1 bash "$CAMERA_INIT"
+assert_eq "unbound OVTI08F4 writes ACPI i2c device name" "i2c-OVTI08F4:00" "$(cat "$SYSFS_ROOT/bus/i2c/drivers/ov08x40/bind")"
+
+# 5b. Already-bound sensor is a no-op
+setup_camera_sysfs "$SYSFS_ROOT" bound
+CAMERA_INIT_SYSFS="$SYSFS_ROOT" CAMERA_INIT_SKIP_MODPROBE=1 bash "$CAMERA_INIT"
+assert_eq "bound OVTI08F4 is a no-op" "" "$(cat "$SYSFS_ROOT/bus/i2c/drivers/ov08x40/bind")"
+
+# 5c. Missing HID or missing bind file fails open without creating bind
+setup_camera_sysfs "$SYSFS_ROOT" missing
+CAMERA_INIT_SYSFS="$SYSFS_ROOT" CAMERA_INIT_SKIP_MODPROBE=1 bash "$CAMERA_INIT"
+assert_eq "missing HID is a no-op" "" "$(cat "$SYSFS_ROOT/bus/i2c/drivers/ov08x40/bind")"
+
+setup_camera_sysfs "$SYSFS_ROOT" no-bind
+CAMERA_INIT_SYSFS="$SYSFS_ROOT" CAMERA_INIT_SKIP_MODPROBE=1 bash "$CAMERA_INIT"
+[[ ! -e "$SYSFS_ROOT/bus/i2c/drivers/ov08x40/bind" ]] \
+  || { printf 'FAIL: missing bind file should not be created\n' >&2; exit 1; }
+
+echo "PASS: intel-ipu7-camera sleep hook, browser flag scriptlet, WirePlumber refresh, unit ordering, and sensor bind tests"
