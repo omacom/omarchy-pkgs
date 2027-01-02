@@ -1,0 +1,125 @@
+#!/bin/bash
+# Select "Speaker Volume Unlock" on macaudio's "Speaker Protection Interface"
+# switch before speakersafetyd locks the volume controls. Works standalone
+# without omarchy-mac and stays idempotent alongside 60-omarchy-mac-speaker-interface.conf.
+set -euo pipefail
+
+if (( $# > 0 )); then
+  echo "Usage: select-protection-interface" >&2
+  exit 2
+fi
+
+sys_root=/sys
+dev_root=/dev
+usr_root=/usr
+if (( EUID != 0 )); then
+  sys_root=${OMARCHY_SYS_ROOT:-/sys}
+  dev_root=${OMARCHY_DEV_ROOT:-/dev}
+  usr_root=${OMARCHY_USR_ROOT:-/usr}
+fi
+
+# Upstream same-name speakerguardd v2 has no legacy fallback; skip ALSA.
+if [[ -x $usr_root/libexec/speakerguardd/speakerguardd-gate ||
+  -x $usr_root/lib/speakerguardd/speakerguardd-gate ]]; then
+  exit 0
+fi
+
+# Split speakerguardd-v2 packages may still authorize legacy on unswitched Macs.
+legacy_gate=""
+if [[ -x $usr_root/libexec/speakerguardd-v2/speakerguardd-legacy-gate ]]; then
+  legacy_gate="$usr_root/libexec/speakerguardd-v2/speakerguardd-legacy-gate"
+elif [[ -x $usr_root/lib/speakerguardd-v2/speakerguardd-legacy-gate ]]; then
+  legacy_gate="$usr_root/lib/speakerguardd-v2/speakerguardd-legacy-gate"
+fi
+
+split_gate=""
+if [[ -x $usr_root/libexec/speakerguardd-v2/speakerguardd-gate ]]; then
+  split_gate="$usr_root/libexec/speakerguardd-v2/speakerguardd-gate"
+elif [[ -x $usr_root/lib/speakerguardd-v2/speakerguardd-gate ]]; then
+  split_gate="$usr_root/lib/speakerguardd-v2/speakerguardd-gate"
+fi
+
+if [[ -n $legacy_gate ]]; then
+  if ! "$legacy_gate" >/dev/null 2>&1; then
+    exit 0
+  fi
+elif [[ -n $split_gate ]]; then
+  if ! "$split_gate" legacy >/dev/null 2>&1; then
+    exit 0
+  fi
+elif [[ -x $usr_root/libexec/speakerguardd-v2/speakerguardd-provision ||
+  -x $usr_root/lib/speakerguardd-v2/speakerguardd-provision ]]; then
+  exit 0
+fi
+
+if ! command -v amixer >/dev/null 2>&1; then
+  echo "select-protection-interface: amixer not found; skipping Speaker Protection Interface selection" >&2
+  exit 0
+fi
+
+active_enum_item() {
+  local output=$1
+  local line index label current_index=""
+  while IFS= read -r line; do
+    if [[ $line =~ ^[[:space:]]*:[[:space:]]*values=([0-9]+)$ ]]; then
+      current_index=${BASH_REMATCH[1]}
+    fi
+  done <<<"$output"
+  if [[ -z $current_index ]]; then
+    return 1
+  fi
+  while IFS= read -r line; do
+    if [[ $line =~ Item[[:space:]]+#([0-9]+)[[:space:]]+\'([^\']*)\' ]]; then
+      index=${BASH_REMATCH[1]}
+      label=${BASH_REMATCH[2]}
+      if [[ $index == "$current_index" ]]; then
+        printf '%s\n' "$label"
+        return 0
+      fi
+    fi
+  done <<<"$output"
+  return 1
+}
+
+control_name="Speaker Protection Interface"
+target_interface="Speaker Volume Unlock"
+lease_interface="Speaker Protection"
+status=0
+
+for card in "$sys_root"/bus/platform/devices/sound/sound/card[0-9]*; do
+  if [[ ! -d $card || ! -r $card/id ]]; then
+    continue
+  fi
+  card_number=${card##*/card}
+  if [[ ! $card_number =~ ^[0-9]+$ || ! -e $dev_root/snd/controlC$card_number ]]; then
+    continue
+  fi
+  card_id=""
+  IFS= read -r card_id <"$card/id" || true
+  if [[ -z $card_id ]]; then
+    continue
+  fi
+
+  # macaudio marks the switch INACTIVE, so probe with cget rather than controls.
+  if probe_output=$(LC_ALL=C amixer -c "$card_number" cget "name=$control_name" 2>&1); then
+    active_item=$(active_enum_item "$probe_output") || active_item=""
+    if [[ $active_item == "$target_interface" ]]; then
+      if ! set_error=$(LC_ALL=C amixer -c "$card_number" -q cset "name=$control_name" "$target_interface" 2>&1); then
+        echo "select-protection-interface: card $card_number ($card_id): $set_error" >&2
+        status=1
+      fi
+    elif [[ $active_item == "$lease_interface" ]]; then
+      echo "select-protection-interface: card $card_number ($card_id): $lease_interface lease is active; leaving interface unchanged" >&2
+    else
+      echo "select-protection-interface: card $card_number ($card_id): unexpected $control_name value" >&2
+      status=1
+    fi
+  else
+    if [[ $probe_output != *"Cannot find the given element"* ]]; then
+      echo "select-protection-interface: card $card_number ($card_id): $probe_output" >&2
+      status=1
+    fi
+  fi
+done
+
+exit "$status"
