@@ -358,12 +358,16 @@ rm "$T/pkgbuilds/foo/.omarchy/upstream.sh"
 for strict in \
   "{\"source\": \"local\", \"release_ring\": \"fast\", $watch}" \
   "{\"source\": \"local\", \"auto_merge\": true, $watch}" \
-  "{\"source\": \"local\", \"release_ring\": \"fast\", \"auto_merge\": true, \"sync\": false, $watch}" \
-  'not json'; do
+  "{\"source\": \"local\", \"release_ring\": \"fast\", \"auto_merge\": true, \"sync\": false, $watch}"; do
   metadata foo "$strict"
   expect_rc 1 "strict comparison for $strict" -- foo
   assert_has "[x86_64] foo shadows extra/foo with an older build: ours 2.0-1, extra 2.0-2" "strict msg for $strict"
 done
+
+metadata foo 'not json'
+expect_rc 1 "unreadable metadata stays strict" -- foo
+assert_has "[x86_64] foo: could not tell whether it follows the upstream release" "unreadable metadata msg"
+assert_has "[x86_64] foo shadows extra/foo with an older build: ours 2.0-1, extra 2.0-2" "unreadable metadata strict msg"
 
 recipe foo foo 1.9 5 "x86_64 aarch64"
 metadata foo "$fast"
