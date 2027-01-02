@@ -1,0 +1,185 @@
+# shellcheck shell=bash
+
+_PLUGIN_SHARE="/usr/share/soundthis/plugin"
+
+_get_target_users() {
+  declare -A seen_uids
+
+  # Active user systemd managers
+  if command -v systemctl >/dev/null 2>&1 && systemd-notify --booted 2>/dev/null; then
+    while read -r unit _; do
+      if [[ $unit =~ ^user@([0-9]+)\.service$ ]]; then
+        seen_uids["${BASH_REMATCH[1]}"]=1
+      fi
+    done < <(systemctl list-units 'user@*.service' --state=running --no-legend --plain 2>/dev/null || true)
+  fi
+
+  # SUDO_USER if valid non-root UID
+  if [[ -n "${SUDO_USER:-}" && "$SUDO_USER" != "root" ]]; then
+    local sudo_uid
+    sudo_uid=$(id -u "$SUDO_USER" 2>/dev/null || true)
+    if [[ -n "$sudo_uid" && "$sudo_uid" -ge 1000 ]]; then
+      seen_uids["$sudo_uid"]=1
+    fi
+  fi
+
+  for uid in "${!seen_uids[@]}"; do
+    echo "$uid"
+  done
+}
+
+_resolve_runtime_dir() {
+  local uid="$1"
+  local runtime_dir="/run/user/${uid}"
+  if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "$XDG_RUNTIME_DIR" && "$(stat -c '%u' "$XDG_RUNTIME_DIR" 2>/dev/null || true)" == "$uid" ]]; then
+    runtime_dir="$XDG_RUNTIME_DIR"
+  fi
+  printf '%s\n' "$runtime_dir"
+}
+
+_find_wayland_display() {
+  local runtime_dir="$1"
+  local newest=""
+  local sock
+  for sock in "$runtime_dir"/wayland-[0-9]*; do
+    [[ -S "$sock" ]] || continue
+    [[ "$sock" == *.lock ]] && continue
+    if [[ -z "$newest" || "$sock" -nt "$newest" ]]; then
+      newest="$sock"
+    fi
+  done
+  if [[ -n "$newest" ]]; then
+    printf '%s\n' "${newest##*/}"
+  fi
+}
+
+_run_omarchy_shell_ipc() {
+  local user_name="$1"
+  local runtime_dir="$2"
+  shift 2
+  [[ -n "$user_name" && -d "$runtime_dir" ]] || return 1
+  local wayland_display
+  wayland_display=$(_find_wayland_display "$runtime_dir")
+  [[ -n "$wayland_display" ]] || return 1
+  sudo -u "$user_name" env OMARCHY_PATH=/usr/share/omarchy XDG_RUNTIME_DIR="$runtime_dir" WAYLAND_DISPLAY="$wayland_display" omarchy-shell shell "$@" 2>/dev/null
+}
+
+_link_user_plugin() {
+  local user_name="$1"
+  local home_dir="$2"
+  [[ -n "$user_name" && -n "$home_dir" && -d "$home_dir" ]] || return 0
+  local plugins_dir="$home_dir/.config/omarchy/plugins"
+  local plugin_link="$plugins_dir/soundthis"
+  sudo -u "$user_name" bash -c '
+    set -e
+    mkdir -p "$1"
+    if [[ ! -e "$2" && ! -L "$2" ]]; then
+      ln -s "$3" "$2"
+    fi
+  ' _ "$plugins_dir" "$plugin_link" "$_PLUGIN_SHARE" 2>/dev/null || true
+}
+
+_unlink_user_plugin() {
+  local user_name="$1"
+  local home_dir="$2"
+  [[ -n "$user_name" && -n "$home_dir" && -d "$home_dir" ]] || return 0
+  local plugin_link="$home_dir/.config/omarchy/plugins/soundthis"
+  sudo -u "$user_name" bash -c '
+    if [[ -L "$1" && "$(readlink "$1" 2>/dev/null || true)" == "$2" ]]; then
+      rm -f "$1"
+    fi
+  ' _ "$plugin_link" "$_PLUGIN_SHARE" 2>/dev/null || true
+}
+
+_enable_omarchy_plugin() {
+  local user_name="$1"
+  local runtime_dir="$2"
+  _run_omarchy_shell_ipc "$user_name" "$runtime_dir" rescanPlugins >/dev/null || return 0
+
+  # rescanPlugins starts discovery asynchronously; poll briefly until soundthis is registered.
+  local attempt=0 out=""
+  while (( attempt < 20 )); do
+    out=$(_run_omarchy_shell_ipc "$user_name" "$runtime_dir" enablePlugin soundthis "{}") || break
+    if [[ "$out" == "ok" ]]; then
+      break
+    fi
+    sleep 0.1
+    attempt=$(( attempt + 1 ))
+  done
+}
+
+post_install() {
+  echo ":: Registering SoundThis desktop app and Omarchy bar widget..."
+
+  for uid in $(_get_target_users); do
+    local user_name home_dir runtime_dir
+    user_name=$(id -nu "$uid" 2>/dev/null || true)
+    home_dir=$(getent passwd "$uid" 2>/dev/null | cut -d: -f6)
+    runtime_dir=$(_resolve_runtime_dir "$uid")
+
+    # 1. Reload user systemd manager for optional on-demand service
+    if command -v systemctl >/dev/null 2>&1; then
+      systemctl --user --machine="${uid}@.host" daemon-reload 2>/dev/null || true
+    fi
+
+    # 2. Link third-party Omarchy shell plugin and enable in active graphical session
+    _link_user_plugin "$user_name" "$home_dir"
+    _enable_omarchy_plugin "$user_name" "$runtime_dir"
+  done
+
+  echo ":: SoundThis is ready! Launch from app menu or click the widget on the bar."
+}
+
+post_upgrade() {
+  for uid in $(_get_target_users); do
+    local user_name home_dir runtime_dir
+    user_name=$(id -nu "$uid" 2>/dev/null || true)
+    home_dir=$(getent passwd "$uid" 2>/dev/null | cut -d: -f6)
+    runtime_dir=$(_resolve_runtime_dir "$uid")
+
+    if command -v systemctl >/dev/null 2>&1; then
+      systemctl --user --machine="${uid}@.host" daemon-reload 2>/dev/null || true
+      systemctl --user --machine="${uid}@.host" try-restart soundthis.service 2>/dev/null || true
+    fi
+
+    _link_user_plugin "$user_name" "$home_dir"
+    _run_omarchy_shell_ipc "$user_name" "$runtime_dir" rescanPlugins >/dev/null || true
+  done
+}
+
+pre_remove() {
+  echo ":: Stopping SoundThis daemon and removing Omarchy bar widget..."
+
+  for uid in $(_get_target_users); do
+    local user_name runtime_dir
+    user_name=$(id -nu "$uid" 2>/dev/null || true)
+    runtime_dir=$(_resolve_runtime_dir "$uid")
+
+    # 1. Stop and disable systemd service
+    if command -v systemctl >/dev/null 2>&1; then
+      systemctl --user --machine="${uid}@.host" stop soundthis.service 2>/dev/null || true
+      systemctl --user --machine="${uid}@.host" disable soundthis.service 2>/dev/null || true
+    fi
+
+    # 2. Tell running omarchy-shell to disable the plugin via user IPC
+    _run_omarchy_shell_ipc "$user_name" "$runtime_dir" setPluginEnabled soundthis false >/dev/null || true
+  done
+}
+
+post_remove() {
+  for uid in $(_get_target_users); do
+    local user_name home_dir runtime_dir
+    user_name=$(id -nu "$uid" 2>/dev/null || true)
+    home_dir=$(getent passwd "$uid" 2>/dev/null | cut -d: -f6)
+    runtime_dir=$(_resolve_runtime_dir "$uid")
+
+    if command -v systemctl >/dev/null 2>&1; then
+      systemctl --user --machine="${uid}@.host" daemon-reload 2>/dev/null || true
+    fi
+
+    _unlink_user_plugin "$user_name" "$home_dir"
+    _run_omarchy_shell_ipc "$user_name" "$runtime_dir" rescanPlugins >/dev/null || true
+  done
+
+  echo ":: SoundThis has been cleanly uninstalled and removed."
+}
