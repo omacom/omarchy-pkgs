@@ -154,6 +154,82 @@ dummy_new_and_free (void)
         ply_hashtable_free (manager->input_devices);
 
 }
+
+static bool
+create_devices_for_terminal_and_renderer_type (ply_device_manager_t *manager,
+                                               const char           *device_path,
+                                               ply_terminal_t       *terminal,
+                                               ply_renderer_type_t   renderer_type)
+{
+        ply_renderer_t *renderer = NULL;
+        ply_keyboard_t *keyboard = NULL;
+
+        if (device_path != NULL)
+                renderer = ply_hashtable_lookup (manager->renderers, (void *) device_path);
+
+        if (renderer != NULL) {
+                ply_trace ("ignoring device %s since it's already managed", device_path);
+                return true;
+        }
+
+        /*
+         * simpledrm udev remove events may arrive after normal drm device add
+         * events, leaving the local_console unmanaged breaking legacy input.
+         * Remove simpledrm renderers before adding drm renderers to avoid this.
+         */
+        if (renderer_type == PLY_RENDERER_TYPE_DRM) {
+                ply_hashtable_foreach (manager->renderers,
+                                       (ply_hashtable_foreach_func_t *)
+                                       free_simpledrm_renderer,
+                                       manager);
+        }
+
+        if (!terminal && !manager->local_console_managed &&
+            manager->local_console_terminal != NULL &&
+            ply_terminal_is_vt (manager->local_console_terminal))
+                terminal = manager->local_console_terminal;
+
+        ply_trace ("creating devices for %s (renderer type: %u) (terminal: %s)",
+                   device_path ? : "", renderer_type, terminal ? ply_terminal_get_name (terminal) : "none");
+
+        if (renderer_type != PLY_RENDERER_TYPE_NONE) {
+                ply_renderer_t *old_renderer = NULL;
+                bool force = manager->device_timeout_elapsed ||
+                             (manager->flags & PLY_DEVICE_MANAGER_FLAGS_FORCE_OPEN);
+
+                renderer = ply_renderer_new (renderer_type, device_path,
+                                             terminal, manager->local_console_terminal);
+
+                if (renderer != NULL && !ply_renderer_open (renderer, force)) {
+                        ply_trace ("could not open renderer for %s", device_path);
+                        ply_renderer_free (renderer);
+                        renderer = NULL;
+
+                        if (renderer_type != PLY_RENDERER_TYPE_AUTO)
+                                return false;
+                }
+
+                if (renderer != NULL) {
+                        old_renderer = ply_hashtable_lookup (manager->renderers,
+                                                             (void *) ply_renderer_get_device_name (renderer));
+
+                        if (old_renderer != NULL) {
+                                ply_trace ("ignoring device %s since it's already managed",
+                                           ply_renderer_get_device_name (renderer));
+                                ply_renderer_free (renderer);
+
+                                renderer = NULL;
+                                return true;
+                        }
+
+                        add_input_devices_to_renderer (manager, renderer);
+                }
+        }
+
+        if (renderer != NULL) {
+                keyboard = ply_keyboard_new_for_renderer (renderer);
+        }
+}
 __PLY_DM__
 
 patch_out=$(patch -d "$scratch" -Np1 --fuzz=0 --no-backup-if-mismatch \
@@ -177,10 +253,11 @@ cat >"$scratch/test_fb_drm.c" <<'__TEST_FB__'
 #define udev_list_entry_foreach(entry, first) for ((entry) = (first); (entry) != NULL; (entry) = udev_list_entry_get_next (entry))
 
 struct udev { int dummy; };
-struct udev_device { const char *name; const char *devnode; };
+struct udev_device { const char *name; const char *devnode; const char *parent_tag; };
 struct udev_enumerate { int dummy; };
 struct udev_list_entry { const char *syspath; struct udev_list_entry *next; };
-typedef struct { char *active_node; } ply_hashtable_t;
+typedef struct { const char *key; void *val; } ply_hashtable_t;
+typedef struct { char *drm_path; char *fb_path; } ply_failed_drm_device_t;
 typedef void ply_renderer_t;
 
 typedef struct {
@@ -190,12 +267,18 @@ typedef struct {
 } ply_device_manager_t;
 
 static int g_udev_scans = 0;
-static struct udev_device g_parent_dev = { 0 };
+static int g_init_matches = 0;
+static int g_id_path_matches = 0;
+static struct udev_device g_parent0_dev = { 0 };
+static struct udev_device g_parent1_dev = { 0 };
+static struct udev_device *g_enum_parent = NULL;
 static struct udev_device g_render_dev = { .devnode = "/dev/dri/renderD128" };
-static struct udev_device g_card_dev = { .devnode = "/dev/dri/card0" };
+static struct udev_device g_card0_dev = { .devnode = "/dev/dri/card0" };
+static struct udev_device g_card1_dev = { .devnode = "/dev/dri/card1" };
 static struct udev_enumerate g_enum_obj = { 0 };
-static struct udev_list_entry g_card_entry = { .syspath = "/sys/devices/platform/spi0/drm/card0", .next = NULL };
-static struct udev_list_entry g_render_entry = { .syspath = "/sys/devices/platform/spi0/drm/renderD128", .next = &g_card_entry };
+static struct udev_list_entry g_card0_entry = { .syspath = "/sys/devices/platform/spi0/drm/card0", .next = NULL };
+static struct udev_list_entry g_card1_entry = { .syspath = "/sys/devices/platform/gpu1/drm/card1", .next = NULL };
+static struct udev_list_entry g_render_entry = { .syspath = "/sys/devices/platform/spi0/drm/renderD128", .next = &g_card0_entry };
 static bool g_has_udev_card = false;
 static bool g_with_render_node = false;
 
@@ -225,22 +308,22 @@ ply_string_has_suffix (const char *str, const char *suffix)
 static void *
 ply_hashtable_lookup (ply_hashtable_t *ht, void *key)
 {
-        if (ht && ht->active_node && key && strcmp (ht->active_node, (const char *) key) == 0)
-                return ht->active_node;
+        if (ht && ht->key && key && strcmp (ht->key, (const char *) key) == 0)
+                return ht->val;
         return NULL;
 }
 
 static void
 ply_hashtable_insert (ply_hashtable_t *ht, void *key, void *data)
 {
-        (void) key;
-        ht->active_node = (char *) data;
+        ht->key = (const char *) key;
+        ht->val = data;
 }
 
 static int
 ply_hashtable_get_size (ply_hashtable_t *ht)
 {
-        return (ht && ht->active_node) ? 1 : 0;
+        return (ht && ht->key) ? 1 : 0;
 }
 
 static const char *
@@ -253,8 +336,9 @@ udev_device_get_sysattr_value (struct udev_device *dev, const char *attr)
 static struct udev_device *
 udev_device_get_parent (struct udev_device *dev)
 {
-        (void) dev;
-        return &g_parent_dev;
+        if (dev->parent_tag != NULL && strcmp (dev->parent_tag, "parent1") == 0)
+                return &g_parent1_dev;
+        return &g_parent0_dev;
 }
 
 static const char *
@@ -269,13 +353,14 @@ static struct udev_enumerate *
 udev_enumerate_new (struct udev *u)
 {
         (void) u;
+        g_enum_parent = NULL;
         return &g_enum_obj;
 }
 
-static int udev_enumerate_add_match_is_initialized (struct udev_enumerate *e) { (void) e; return 0; }
-static int udev_enumerate_add_match_parent (struct udev_enumerate *e, struct udev_device *p) { (void) e; (void) p; return 0; }
+static int udev_enumerate_add_match_is_initialized (struct udev_enumerate *e) { (void) e; g_init_matches++; return 0; }
+static int udev_enumerate_add_match_parent (struct udev_enumerate *e, struct udev_device *p) { (void) e; g_enum_parent = p; return 0; }
 static int udev_enumerate_add_match_subsystem (struct udev_enumerate *e, const char *s) { (void) e; (void) s; return 0; }
-static int udev_enumerate_add_match_property (struct udev_enumerate *e, const char *k, const char *v) { (void) e; (void) k; (void) v; return 0; }
+static int udev_enumerate_add_match_property (struct udev_enumerate *e, const char *k, const char *v) { (void) e; (void) v; if (strcmp (k, "ID_PATH") == 0) g_id_path_matches++; return 0; }
 
 static int
 udev_enumerate_scan_devices (struct udev_enumerate *e)
@@ -291,7 +376,9 @@ udev_enumerate_get_list_entry (struct udev_enumerate *e)
         (void) e;
         if (!g_has_udev_card)
                 return NULL;
-        return g_with_render_node ? &g_render_entry : &g_card_entry;
+        if (g_enum_parent == &g_parent1_dev)
+                return &g_card1_entry;
+        return g_with_render_node ? &g_render_entry : &g_card0_entry;
 }
 
 static struct udev_list_entry *
@@ -312,8 +399,10 @@ udev_device_new_from_syspath (struct udev *u, const char *syspath)
         (void) u;
         if (strcmp (syspath, g_render_entry.syspath) == 0)
                 return &g_render_dev;
-        assert (strcmp (syspath, g_card_entry.syspath) == 0);
-        return &g_card_dev;
+        if (strcmp (syspath, g_card1_entry.syspath) == 0)
+                return &g_card1_dev;
+        assert (strcmp (syspath, g_card0_entry.syspath) == 0);
+        return &g_card0_dev;
 }
 
 static const char *
@@ -336,19 +425,20 @@ cat >>"$scratch/test_fb_drm.c" <<'__TEST_FB_MAIN__'
 int main (void)
 {
         struct udev udev_ctx = { 0 };
-        ply_hashtable_t renderers = { .active_node = NULL };
-        ply_hashtable_t failed = { .active_node = NULL };
+        ply_hashtable_t renderers = { 0 };
+        ply_hashtable_t failed = { 0 };
         ply_device_manager_t mgr = {
                 .udev_context = &udev_ctx,
                 .renderers = &renderers,
                 .failed_drm_devices = &failed,
         };
-        struct udev_device apple = { .name = "appledrmfb" };
-        struct udev_device simple = { .name = "simpledrmdrmfb" };
-        struct udev_device i915 = { .name = "i915drmfb" };
-        struct udev_device bare = { .name = "drmfb" };
-        struct udev_device truncated = { .name = "panel-mipi-dbid" };
-        struct udev_device efifb = { .name = "efifb" };
+        struct udev_device apple = { .name = "appledrmfb", .devnode = "/dev/fb0" };
+        struct udev_device apple_other = { .name = "appledrmfb", .devnode = "/dev/fb1", .parent_tag = "parent1" };
+        struct udev_device simple = { .name = "simpledrmdrmfb", .devnode = "/dev/fb0" };
+        struct udev_device i915 = { .name = "i915drmfb", .devnode = "/dev/fb0" };
+        struct udev_device bare = { .name = "drmfb", .devnode = "/dev/fb0" };
+        struct udev_device truncated = { .name = "panel-mipi-dbid", .devnode = "/dev/fb0" };
+        struct udev_device efifb = { .name = "efifb", .devnode = "/dev/fb0" };
         struct udev_device missing = { .name = NULL };
 
         /* 1. *drmfb fast-path matches without racing udev enumeration. */
@@ -358,25 +448,53 @@ int main (void)
         assert (fb_device_has_drm_device (&mgr, &bare) == true);
         assert (g_udev_scans == 0);
 
-        /* 2. Truncated 16-byte fb_fix_screeninfo.id falls back to udev DRM lookup. */
+        /* 2. Truncated 16-byte fb_fix_screeninfo.id falls back to initialized + ID_PATH udev lookup. */
         g_has_udev_card = true;
-        renderers.active_node = (char *) "/dev/dri/card0";
+        renderers.key = "/dev/dri/card0";
+        renderers.val = (void *) "/dev/dri/card0";
         assert (fb_device_has_drm_device (&mgr, &truncated) == true);
         assert (g_udev_scans == 1);
+        assert (g_init_matches == 1);
+        assert (g_id_path_matches == 1);
 
         /* 3. Truncated name without an active DRM renderer returns false. */
-        renderers.active_node = NULL;
+        renderers.key = NULL;
+        renderers.val = NULL;
         assert (fb_device_has_drm_device (&mgr, &truncated) == false);
         assert (g_udev_scans == 2);
+        assert (g_init_matches == 2);
+        assert (g_id_path_matches == 2);
 
         /* 4. *drmfb falls back to /dev/fb0 when its sibling DRM card failed
-         * ply_renderer_open(), skipping /dev/dri/renderD* nodes first. */
+         * ply_renderer_open() (without requiring initialized/ID_PATH match and
+         * skipping /dev/dri/renderD* nodes), records /dev/fb0 for later
+         * retirement, and leaves an unrelated active card1 unaffected. */
         mark_drm_device_failed (&mgr, "/dev/dri/card0");
+        renderers.key = "/dev/dri/card1";
+        renderers.val = (void *) "/dev/dri/card1";
         g_with_render_node = true;
         assert (fb_device_has_drm_device (&mgr, &apple) == false);
         assert (g_udev_scans == 3);
-        free (failed.active_node);
-        failed.active_node = NULL;
+        assert (g_init_matches == 2);
+        assert (g_id_path_matches == 2);
+        {
+                ply_failed_drm_device_t *fe = failed.val;
+                assert (fe != NULL && fe->fb_path != NULL && strcmp (fe->fb_path, "/dev/fb0") == 0);
+        }
+        assert (fb_device_has_drm_device (&mgr, &apple_other) == true);
+        assert (g_udev_scans == 4);
+        assert (g_init_matches == 2);
+        assert (g_id_path_matches == 2);
+        renderers.key = NULL;
+        renderers.val = NULL;
+        {
+                ply_failed_drm_device_t *fe = failed.val;
+                free (fe->fb_path);
+                free (fe->drm_path);
+                free (fe);
+                failed.key = NULL;
+                failed.val = NULL;
+        }
         g_with_render_node = false;
 
         /* 5. Plain fbdev and NULL sysfs name return false without a DRM match. */
