@@ -67,6 +67,7 @@
 #define ply_terminal_is_open mock_ply_terminal_is_open
 #define ply_terminal_refresh_geometry mock_ply_terminal_refresh_geometry
 #define ply_text_display_new mock_ply_text_display_new
+#define ply_text_display_get_terminal mock_ply_text_display_get_terminal
 
 typedef struct
 {
@@ -500,6 +501,12 @@ mock_ply_text_display_new (ply_terminal_t *terminal)
         return (ply_text_display_t *) terminal;
 }
 
+static ply_terminal_t *
+mock_ply_text_display_get_terminal (ply_text_display_t *display)
+{
+        return (ply_terminal_t *) display;
+}
+
 #include "src/libply-splash-core/ply-device-manager.c"
 
 int main (void)
@@ -713,12 +720,72 @@ int main (void)
         card3 = ply_hashtable_lookup (manager.renderers, (void *) "/dev/dri/card3");
         assert (card3 != NULL && card3->terminal == fake_vt && card3->activated);
         assert (manager.local_console_managed == true);
+        /* Handover to card3 must NOT duplicate the text display for fake_vt. */
+        assert (ply_list_get_length (manager.text_displays) == 1);
 
         free_devices_from_device_path (&manager, "/dev/dri/card3", true);
         free (mock_fb0_slot);
         mock_fb0_slot = NULL;
         assert (manager.local_console_renderer == NULL);
         assert (manager.local_console_managed == false);
+
+        /* 8b. Removing /dev/fb0 clears its stale fb_path association on failed card3
+         * so a later unrelated framebuffer reusing /dev/fb0 is NOT closed when card3 recovers. */
+        mark_drm_device_failed (&manager, "/dev/dri/card3");
+        mock_fb_name = "appledrmfb";
+        mock_drm_syspath = "/sys/devices/platform/soc0/drm/card3";
+        mock_drm_devnode = "/dev/dri/card3";
+        assert (fb_device_has_drm_device (&manager, mock_fb0_dev) == false);
+        assert (create_devices_for_terminal_and_renderer_type (&manager,
+                                                               "/dev/fb0",
+                                                               NULL,
+                                                               PLY_RENDERER_TYPE_FRAME_BUFFER) == true);
+        free_devices_from_device_path (&manager, "/dev/fb0", true);
+        free (mock_fb0_slot);
+        mock_fb0_slot = NULL;
+        assert (get_failed_drm_fb_device (&manager, "/dev/dri/card3") == NULL);
+
+        /* Unrelated framebuffer opens at /dev/fb0 -> card3 recovery must leave it alive. */
+        assert (create_devices_for_terminal_and_renderer_type (&manager,
+                                                               "/dev/fb0",
+                                                               NULL,
+                                                               PLY_RENDERER_TYPE_FRAME_BUFFER) == true);
+        assert (mock_fb0_slot != NULL);
+        mock_card3_should_open = true;
+        assert (create_devices_for_terminal_and_renderer_type (&manager,
+                                                               "/dev/dri/card3",
+                                                               NULL,
+                                                               PLY_RENDERER_TYPE_DRM) == true);
+        assert (!mock_fb0_slot->deactivated && !mock_fb0_slot->closed && !mock_fb0_slot->freed);
+        assert (ply_hashtable_lookup (manager.renderers, (void *) "/dev/fb0") == mock_fb0_slot);
+        assert (ply_list_get_length (manager.text_displays) == 1);
+        free_devices_from_device_path (&manager, "/dev/dri/card3", true);
+        free_devices_from_device_path (&manager, "/dev/fb0", true);
+        free (mock_fb0_slot);
+        mock_fb0_slot = NULL;
+
+        /* 8c. Forced framebuffer (PLY_DEVICE_MANAGER_FLAGS_FORCE_FRAME_BUFFER) must
+         * NEVER be retired when a previously failed DRM card later recovers. */
+        manager.flags |= PLY_DEVICE_MANAGER_FLAGS_FORCE_FRAME_BUFFER;
+        mark_drm_device_failed (&manager, "/dev/dri/card3");
+        record_failed_drm_fb_device (&manager, "/dev/dri/card3", "/dev/fb0");
+        assert (create_devices_for_terminal_and_renderer_type (&manager,
+                                                               "/dev/fb0",
+                                                               NULL,
+                                                               PLY_RENDERER_TYPE_FRAME_BUFFER) == true);
+        assert (get_failed_drm_fb_device (&manager, "/dev/dri/card3") == NULL);
+        mock_card3_should_open = true;
+        assert (create_devices_for_terminal_and_renderer_type (&manager,
+                                                               "/dev/dri/card3",
+                                                               NULL,
+                                                               PLY_RENDERER_TYPE_DRM) == true);
+        assert (!mock_fb0_slot->deactivated && !mock_fb0_slot->closed && !mock_fb0_slot->freed);
+        assert (ply_hashtable_lookup (manager.renderers, (void *) "/dev/fb0") == mock_fb0_slot);
+        free_devices_from_device_path (&manager, "/dev/dri/card3", true);
+        free_devices_from_device_path (&manager, "/dev/fb0", true);
+        free (mock_fb0_slot);
+        mock_fb0_slot = NULL;
+        manager.flags &= ~PLY_DEVICE_MANAGER_FLAGS_FORCE_FRAME_BUFFER;
 
         /* 9. Multi-card legacy-input VT ownership: card3 fails -> /dev/fb0 takes
          * fake_vt -> a second working DRM card (/dev/dri/card4) opens without a

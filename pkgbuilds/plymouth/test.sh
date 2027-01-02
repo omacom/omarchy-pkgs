@@ -145,6 +145,16 @@ syspath_is_simpledrm (const char *syspath)
 static bool
 dummy_create_tail (void)
 {
+                                renderer_type = PLY_RENDERER_TYPE_DRM;
+                } else if (strcmp (subsystem, SUBSYSTEM_FRAME_BUFFER) == 0) {
+                        ply_trace ("found frame buffer device %s", device_path);
+                        if (!fb_device_has_drm_device (manager, device))
+                                renderer_type = PLY_RENDERER_TYPE_FRAME_BUFFER;
+                        else if (force_fb)
+                                renderer_type = PLY_RENDERER_TYPE_FRAME_BUFFER;
+                        else
+                                ply_trace ("ignoring, since there's a DRM device associated with it");
+                } else if (strcmp (subsystem, SUBSYSTEM_INPUT) == 0) {
                                                                                  renderer_type);
                         if (created) {
                                 if (renderer_type == PLY_RENDERER_TYPE_DRM ||
@@ -176,6 +186,21 @@ dummy_new_and_free (void)
         free_input_devices (manager);
         ply_hashtable_free (manager->input_devices);
 
+}
+
+static void
+create_text_displays_for_terminal (ply_device_manager_t *manager,
+                                   ply_terminal_t       *terminal)
+{
+        ply_text_display_t *display;
+
+        if (!ply_terminal_is_open (terminal)) {
+                if (!ply_terminal_open (terminal)) {
+                        ply_trace ("could not add terminal %s: %m",
+                                   ply_terminal_get_name (terminal));
+                        return;
+                }
+        }
 }
 
 static bool
