@@ -98,6 +98,44 @@ awk '
 ' "$scratch/power.rules" ||
   fail "the Realtek SD reader runtime PM rules sit inside the live-ISO skip"
 
+# Board-specific USB-A runtime PM override (must sort after 90-qualcomm-glymur-power.rules)
+usb_a_rules="$package_dir/95-asus-zenbook-a16-usb-a.rules"
+[[ $(basename "$usb_a_rules") > "90-qualcomm-glymur-power.rules" ]] ||
+  fail "the USB-A runtime PM override sorts after 90-qualcomm-glymur-power.rules"
+if command -v udevadm >/dev/null 2>&1; then
+  udevadm verify --no-style "$usb_a_rules" >/dev/null ||
+    fail "the USB-A rules pass udevadm verify"
+fi
+grep -qx 'ATTR{\[dmi/id\]board_name}=="UX3607OA", GOTO="zenbook_a16_usb_a_start"' "$usb_a_rules" ||
+  fail "the USB-A rules use a positive DMI guard for the ASUS Zenbook A16"
+grep -qx 'GOTO="zenbook_a16_usb_a_end"' "$usb_a_rules" ||
+  fail "the USB-A rules skip non-matching machines"
+awk '
+  /^[[:space:]]*#/ { next }
+  /\\$/ { sub(/\\$/, ""); buf = buf $0; next }
+  {
+    line = buf $0
+    buf = ""
+    sub(/^[[:space:]]+/, "", line)
+    if (line ~ /^LABEL[[:space:]]*=[[:space:]]*"zenbook_a16_usb_a_start"[[:space:]]*$/) {
+      in_guard = 1
+      next
+    }
+    if (in_guard && line ~ /(^|[[:space:],])(LABEL|GOTO)[[:space:]]*=[[:space:]]*e?"zenbook_a16_usb_a_end"([[:space:],]|$)/) {
+      exit
+    }
+    if (in_guard) {
+      print line
+    }
+  }
+' "$usb_a_rules" >"$scratch/usb-a.rules"
+grep -qE '^ACTION=="add\|bind\|change", SUBSYSTEM=="platform", KERNEL=="a400000\.usb\|fa3000\.phy\|fa5000\.phy",.*ATTR\{power/control\}="on"' "$scratch/usb-a.rules" ||
+  fail "the USB-A rules keep a400000.usb and its QMP PHYs out of runtime suspend"
+grep -qE '^ACTION=="add\|bind\|change", SUBSYSTEM=="platform", DRIVER=="xhci-hcd", KERNELS=="a400000\.usb",.*ATTR\{power/control\}="on"' "$scratch/usb-a.rules" ||
+  fail "the USB-A rules keep the child xhci-hcd host out of runtime suspend"
+grep -qE '^ACTION=="add\|bind\|change", SUBSYSTEM=="usb", ENV\{DEVTYPE\}=="usb_device", KERNEL=="usb\[0-9\]\*", KERNELS=="a400000\.usb",.*ATTR\{power/control\}="on"' "$scratch/usb-a.rules" ||
+  fail "the USB-A rules keep the a400000.usb root hubs out of runtime suspend"
+
 # Board-specific SoundWire sleep hook
 sleep_hook="$package_dir/zenbook-a16-sleep"
 bash -n "$sleep_hook" || fail "the sleep hook has valid syntax"
@@ -180,5 +218,7 @@ pkgdir="$scratch/pkg"
 )
 grep -qx 'qualcomm-glymur-power' "$scratch/depends" ||
   fail "package() declares dependency on qualcomm-glymur-power"
+[[ -f "$pkgdir/usr/lib/udev/rules.d/95-asus-zenbook-a16-usb-a.rules" ]] ||
+  fail "package() installs 95-asus-zenbook-a16-usb-a.rules"
 
-echo "ok - ASUS Zenbook A16 camera, SD/devfreq/SoundWire plumbing, and shared Glymur power dependency"
+echo "ok - ASUS Zenbook A16 camera, SD/devfreq/USB-A/SoundWire plumbing, and shared Glymur power dependency"
