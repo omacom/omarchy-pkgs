@@ -1,0 +1,166 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniil Gentili <daniil@daniil.it>
+Date: Sat, 2 Jan 2027 15:09:59 +0100
+Subject: [PATCH 2/4] url: add click-to-open option
+
+---
+ config.c           |  4 ++++
+ config.h           |  1 +
+ doc/foot.ini.5.scd |  7 ++++++
+ input.c            | 53 +++++++++++++++++++++++++++++++++++++++++++++-
+ wayland.h          |  5 +++++
+ 5 files changed, 69 insertions(+), 1 deletion(-)
+
+diff --git a/config.c b/config.c
+index d9bbee2..487538c 100644
+--- a/config.c
++++ b/config.c
+@@ -1333,6 +1333,9 @@ parse_section_url(struct context *ctx)
+             (int *)&conf->url.style);
+     }
+ 
++    else if (streq(key, "click-to-open"))
++        return value_to_bool(ctx, &conf->url.click_to_open);
++
+     else if (streq(key, "osc8-underline")) {
+         _Static_assert(sizeof(conf->url.osc8_underline) == sizeof(int),
+                        "enum is not 32-bit");
+@@ -3577,6 +3580,7 @@ config_load(struct config *conf, const char *conf_path,
+         .url = {
+             .label_letters = xc32dup(U"sadfjklewcmpgh"),
+             .osc8_underline = OSC8_UNDERLINE_URL_MODE,
++            .click_to_open = false,
+             .style = UNDERLINE_DOTTED,
+         },
+         .custom_regexes = tll_init(),
+diff --git a/config.h b/config.h
+index f8e99df..a95d750 100644
+--- a/config.h
++++ b/config.h
+@@ -337,6 +337,7 @@ struct config {
+             OSC8_UNDERLINE_ALWAYS,
+         } osc8_underline;
+         enum underline_style style;
++        bool click_to_open;
+ 
+         char *regex;
+         regex_t preg;
+diff --git a/doc/foot.ini.5.scd b/doc/foot.ini.5.scd
+index 62bfe93..acaebd7 100644
+--- a/doc/foot.ini.5.scd
++++ b/doc/foot.ini.5.scd
+@@ -872,6 +872,13 @@ section.
+ 	Command to execute when opening URLs. _${url}_ will be replaced
+ 	with the actual URL. Default: _xdg-open ${url}_.
+ 
++*click-to-open*
++	Boolean. When enabled, a plain left click (press and release on
++	the same cell, without modifiers) on a URL opens it, using
++	*launch*. Both auto-detected URLs (see *regex*) and OSC-8 URLs are
++	recognized. Dragging still selects text, and clicks are still
++	sent to applications that grab the mouse. Default: _no_.
++
+ *osc8-underline*
+ 	When to underline OSC-8 URLs. Possible values are *url-mode* and
+ 	*always*.
+diff --git a/input.c b/input.c
+index 165d992..41bc13b 100644
+--- a/input.c
++++ b/input.c
+@@ -2868,6 +2868,25 @@ fdm_csd_move(struct fdm *fdm, int fd, int events, void *data)
+     return true;
+ }
+ 
++/*
++ * True if a modifier other than the selection override ones is held,
++ * in which case a click is not a plain click (see url.click-to-open).
++ */
++static bool
++url_click_modifiers_held(const struct seat *seat, const struct terminal *term)
++{
++    if (seat->wl_keyboard == NULL || seat->kbd.xkb_state == NULL)
++        return false;
++
++    const struct key_binding_set *bindings =
++        key_binding_for(term->wl->key_binding_manager, term->conf, seat);
++    xassert(bindings != NULL);
++
++    xkb_mod_mask_t mods;
++    get_current_modifiers(seat, &mods, NULL, 0, true);
++    return (mods & ~bindings->selection_overrides) != 0;
++}
++
+ static const struct key_binding *
+ match_mouse_binding(const struct seat *seat, const struct terminal *term,
+                     int button)
+@@ -3257,6 +3276,16 @@ wl_pointer_button(void *data, struct wl_pointer *wl_pointer,
+         case WL_POINTER_BUTTON_STATE_PRESSED: {
+             bool consumed = false;
+ 
++            seat->mouse.url_click =
++                term->conf->url.click_to_open &&
++                button == BTN_LEFT &&
++                seat->mouse.count == 1 &&
++                cursor_is_on_grid &&
++                term_mouse_grabbed(term, seat) &&
++                !url_click_modifiers_held(seat, term);
++            seat->mouse.url_click_col = seat->mouse.col;
++            seat->mouse.url_click_row = seat->mouse.row;
++
+             if (cursor_is_on_grid && term_mouse_grabbed(term, seat)) {
+                 const struct key_binding *match =
+                     match_mouse_binding(seat, term, button);
+@@ -3283,7 +3312,28 @@ wl_pointer_button(void *data, struct wl_pointer *wl_pointer,
+             break;
+         }
+ 
+-        case WL_POINTER_BUTTON_STATE_RELEASED:
++        case WL_POINTER_BUTTON_STATE_RELEASED: {
++            /*
++             * A plain click (press and release on the same cell, so
++             * not a drag) on a URL opens it, instead of leaving a
++             * selection behind.
++             */
++            const bool url_click =
++                button == BTN_LEFT &&
++                seat->mouse.url_click &&
++                seat->mouse.col == seat->mouse.url_click_col &&
++                seat->mouse.row == seat->mouse.url_click_row;
++
++            if (button == BTN_LEFT)
++                seat->mouse.url_click = false;
++
++            if (url_click &&
++                urls_open_at(seat, term, seat->mouse.col, seat->mouse.row, serial))
++            {
++                selection_cancel(term);
++                break;
++            }
++
+             selection_finalize(seat, term, serial);
+ 
+             if (send_to_client && !term_mouse_grabbed(term, seat)) {
+@@ -3295,6 +3345,7 @@ wl_pointer_button(void *data, struct wl_pointer *wl_pointer,
+             }
+             break;
+         }
++        }
+         break;
+     }
+ 
+diff --git a/wayland.h b/wayland.h
+index 05be8eb..9a095e7 100644
+--- a/wayland.h
++++ b/wayland.h
+@@ -213,6 +213,11 @@ struct seat {
+         int last_released_button;
+         struct timespec last_time;
+ 
++        /* Plain left click that may open a URL on release (url.click-to-open) */
++        bool url_click;
++        int url_click_col;
++        int url_click_row;
++
+         /* We used a discrete axis event in the current pointer frame */
+         double aggregated[2];
+         double aggregated_120[2];
