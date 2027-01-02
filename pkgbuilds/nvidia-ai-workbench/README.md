@@ -13,9 +13,7 @@ skips GPU and NVIDIA Container Toolkit detection and tries to start Docker
 Desktop, and the desktop app refuses to start. The adapters work around this
 without changing the host:
 
-- The backend runs as `nvwb-spark@<username>.service` and the desktop app runs
-  through bubblewrap. Each sees Ubuntu metadata at `/etc/os-release` in its own
-  mount namespace; the host file is untouched.
+- The backend runs as the user service `nvwb-spark.service`. It and the desktop app use bubblewrap to see Ubuntu metadata at `/etc/os-release` and the user's Docker configuration at `/etc/docker/daemon.json`. Host files are untouched.
 - A private `PATH` supplies a `dpkg-query` that answers only the toolkit query
   from `pacman -Q`, and an `nvidia-smi` wrapper that strips driver 610's
   deprecation notes from two version fields. There is no apt.
@@ -24,46 +22,25 @@ without changing the host:
 - The app's self-updater and helper repair pass are disabled. Update Workbench
   with pacman.
 
-## Privileges
+## Setup
 
-Installing the package grants nothing. On first launch a terminal explains the
-access needed and asks for confirmation and your password. It then:
+New setups need an initialized Omarchy rootless Docker account, an active `systemctl --user` Docker service, and a GB10 driver with NVML and GPU devices accessible to that user. If Docker setup is pending, complete `omarchy-migrate` first. Workbench pins `unix:///run/user/<uid>/docker.sock`, not your current Docker context. It won't fall back to the system engine.
 
-- registers NVIDIA's runtime in `/etc/docker/daemon.json` with
-  `nvidia-ctk runtime configure --runtime=docker`, restarting Docker if it is
-  running without that runtime;
-- adds your account to the `docker` group, which is equivalent to root access;
-- installs `/etc/sudoers.d/nvwb-spark-<username>`, allowing only:
+On first launch, stop your containers and confirm setup. If the NVIDIA runtime is missing, setup uses `nvidia-ctk` to register it in `~/.config/docker/daemon.json` and restarts **only your user Docker service**. It refuses to restart with running or paused containers. NVIDIA Container Toolkit 1.20.3 or newer with [automatic JIT-CDI on NVML](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/cdi-support.html#jit-cdi-mode) is required. Setup checks user CDI discovery; it does not enable a privileged refresh service or change system-wide cgroup settings.
 
-```
-<username> ALL=(root) NOPASSWD: /usr/bin/systemctl enable nvwb-spark@<username>.service, \
-    /usr/bin/systemctl start nvwb-spark@<username>.service, \
-    /usr/bin/systemctl stop nvwb-spark@<username>.service
-```
+Setup backs up changed files under `~/.nvwb/spark-backups/` and enables the user service after checking the backend and its Docker and GPU reports. Retry with `nvwb-spark-setup` (`--configure-runtime` permits registration and restart). Inspect `journalctl --user -u nvwb-spark.service` on failure.
 
-Setup then configures `~/.nvwb`, backing up existing files to
-`~/.nvwb/spark-backups/`, and enables and starts the service. To repeat it,
-run `nvwb-spark-setup` as your user.
+## Existing installations and removal
 
-## Revoking access and uninstalling
+Previously configured accounts keep their existing system instance and socket until migration. This package grants no Docker group membership or sudoers access. Before switching, stop the old instance with `sudo systemctl disable --now nvwb-spark@<username>.service`. Relaunch Workbench after Docker migration to set up the user service. Workbench does not transfer projects, images or volumes between engines.
 
-Removing the package does not undo setup. The sudoers rule, docker group
-membership, the enabled service link and the links in `~/.nvwb/bin` stay
-behind, as does the NVIDIA runtime entry in Docker's configuration, which other
-GPU containers can use. To revoke access, run these before removing the package:
+To remove the user service, run `systemctl --user disable --now nvwb-spark.service` before uninstalling. Remove `~/.nvwb/bin/{nvwb-cli,wb-svc,credential-manager}` if still linked to this package. Keep `~/.nvwb` for your projects and backups. Docker runtime registrations remain available to other GPU containers.
 
-```sh
-sudo systemctl disable --now nvwb-spark@<username>.service
-sudo rm /etc/sudoers.d/nvwb-spark-<username>
-sudo gpasswd -d <username> docker
-rm ~/.nvwb/bin/{nvwb-cli,wb-svc,credential-manager}
-```
-
-Log out and back in to drop the docker group from your session.
-`~/.nvwb` also holds your projects and configuration; remove it only if you no
-longer need them.
+On legacy installations, also disable the old instance as above, remove `/etc/sudoers.d/nvwb-spark-<username>` and revoke any old Workbench Docker membership with `sudo gpasswd -d <username> docker`, then log out and back in.
 
 ## Limitations
+
+- The [Workbench runtime guide](https://docs.nvidia.com/ai-workbench/reference/workbench-application/runtimes) explicitly documents rootless Podman, not rootless Docker. GB10 hardware validation is still required: verify the pinned backend honors `DOCKER_HOST` and build and run a GPU project. Host discovery alone does not prove GPU access inside containers.
 
 - One user per machine: the backend uses fixed loopback port 10001, and the
   home directory must be `/home/<username>`.
