@@ -1,0 +1,104 @@
+From: Ryan Murray <81541646+RyanTheTide@users.noreply.github.com>
+Subject: [PATCH] manager: keep Wake-on-LAN devices that are still activated after wake
+
+NetworkManager skips Wake-on-LAN/WLAN devices when the system goes to sleep
+so they stay armed, but then takes every such device down when the system
+wakes up and activates it again. A Wi-Fi device whose driver keeps the
+association across suspend (or an Ethernet device that keeps its carrier)
+therefore loses the link right after resume and needs a full reconnect.
+
+When such a device is still activated and managed at wake, keep it, refresh
+its dynamic IP configuration (including sending fresh IPv6 Router
+Solicitations via nm_ndisc_solicit()), and restart its connectivity check
+immediately. Devices that lost their link or became unmanaged during sleep
+are handled as before.
+
+Signed-off-by: Ryan Murray <81541646+RyanTheTide@users.noreply.github.com>
+---
+diff --git a/src/core/devices/nm-device.c b/src/core/devices/nm-device.c
+index 1645297..0c3dc34 100644
+--- a/src/core/devices/nm-device.c
++++ b/src/core/devices/nm-device.c
+@@ -7397,9 +7397,8 @@ nm_device_update_dynamic_ip_setup(NMDevice *self, const char *reason)
+     if (priv->ipdhcp_data_6.state != NM_DEVICE_IP_STATE_NONE)
+         _dev_ipdhcpx_restart(self, AF_INET6, FALSE);
+ 
+-    if (priv->ipac6_data.ndisc) {
+-        /* FIXME: todo */
+-    }
++    if (priv->ipac6_data.ndisc)
++        nm_ndisc_solicit(priv->ipac6_data.ndisc);
+     if (priv->ipshared_data_4.v4.dnsmasq_manager) {
+         /* FIXME: todo */
+     }
+diff --git a/src/core/ndisc/nm-ndisc.c b/src/core/ndisc/nm-ndisc.c
+index 4cc6c34..eeeaa8f 100644
+--- a/src/core/ndisc/nm-ndisc.c
++++ b/src/core/ndisc/nm-ndisc.c
+@@ -1312,6 +1312,20 @@ nm_ndisc_start(NMNDisc *ndisc)
+     announce_router_initial(ndisc);
+ }
+ 
++void
++nm_ndisc_solicit(NMNDisc *ndisc)
++{
++    NMNDiscPrivate *priv;
++
++    g_return_if_fail(NM_IS_NDISC(ndisc));
++
++    priv = NM_NDISC_GET_PRIVATE(ndisc);
++    if (priv->config.node_type != NM_NDISC_NODE_TYPE_HOST)
++        return;
++
++    solicit_timer_start(ndisc);
++}
++
+ void
+ nm_ndisc_stop(NMNDisc *ndisc)
+ {
+diff --git a/src/core/ndisc/nm-ndisc.h b/src/core/ndisc/nm-ndisc.h
+index cdd9a67..2edcc75 100644
+--- a/src/core/ndisc/nm-ndisc.h
++++ b/src/core/ndisc/nm-ndisc.h
+@@ -230,6 +230,7 @@ NMNDiscNodeType nm_ndisc_get_node_type(NMNDisc *self);
+ gboolean nm_ndisc_set_iid(NMNDisc *ndisc, const NMUtilsIPv6IfaceId iid, gboolean is_token);
+ void     nm_ndisc_start(NMNDisc *ndisc);
+ void     nm_ndisc_stop(NMNDisc *ndisc);
++void     nm_ndisc_solicit(NMNDisc *ndisc);
+ void     nm_ndisc_set_config(NMNDisc *ndisc, const NML3ConfigData *l3cd);
+ NMNDiscConfigMap
+ nm_ndisc_dad_failed(NMNDisc *ndisc, GArray *addresses, gboolean emit_changed_signal);
+diff --git a/src/core/nm-manager.c b/src/core/nm-manager.c
+index 7099cb8..a99d512 100644
+--- a/src/core/nm-manager.c
++++ b/src/core/nm-manager.c
+@@ -7370,8 +7370,27 @@ do_sleep_wake(NMManager *self, gboolean sleeping_changed)
+                 if (nm_device_is_software(device))
+                     continue;
+ 
+-                /* Belatedly take down Wake-on-LAN devices; ideally we wouldn't have to do this
+-                 * but for now it's the only way to make sure we re-check their connectivity.
++                if (device_is_wake_on_lan(priv->platform, device)
++                    && nm_device_get_state(device) == NM_DEVICE_STATE_ACTIVATED
++                    && nm_device_get_managed(device, FALSE)) {
++                    /* The device was armed for wake and is still activated and managed:
++                     * its link (Wi-Fi association or carrier) survived the sleep. Keep
++                     * it, refresh dynamic IP configuration (DHCPv4/DHCPv6 and IPv6
++                     * router solicitation), and trigger an immediate connectivity check.
++                     * Devices that lost their link or became unmanaged during sleep are
++                     * handled as before.
++                     */
++                    _LOGD(LOGD_SUSPEND,
++                          "sleep: device %s has wake-on-lan and is still activated, keeping it",
++                          nm_device_get_ip_iface(device));
++                    nm_device_update_dynamic_ip_setup(device, "wake up");
++                    nm_device_check_connectivity_update_interval(device);
++                    continue;
++                }
++
++                /* Belatedly take down other Wake-on-LAN devices; ideally we wouldn't have
++                 * to do this but for now it's the only way to make sure we re-check their
++                 * connectivity.
+                  */
+                 if (device_is_wake_on_lan(priv->platform, device))
+                     nm_device_set_unmanaged_by_flags(device,

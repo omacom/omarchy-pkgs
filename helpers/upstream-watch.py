@@ -744,7 +744,8 @@ def source_url(source):
 
 def git_source_file(url, cache):
     base, fragment = url.removeprefix("git+").split("#", 1)
-    kind, ref = fragment.split("=", 1)
+    base = base.removesuffix("?signed")
+    kind, ref = fragment.removesuffix("?signed").split("=", 1)
     https(base)
     if kind not in {"tag", "commit"} or (kind == "commit" and not re.fullmatch(r"[0-9a-f]{40}", ref)):
         raise ValueError("VCS sources must name an immutable commit or a checksummed tag")

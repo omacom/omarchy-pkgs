@@ -214,8 +214,15 @@ b2sums=('old' 'local-b2')
             return command(args, **kwargs)
         with patch.object(w.subprocess, 'run', side_effect=redirect):
             archive = w.git_source_file('git+https://example.test/tool.git#tag=v1.0', self.fetch.cache)
+            signed_pre = w.git_source_file('git+https://example.test/tool.git?signed#tag=v1.0', self.fetch.cache)
+            signed_post = w.git_source_file('git+https://example.test/tool.git#tag=v1.0?signed', self.fetch.cache)
+            with self.assertRaises(subprocess.CalledProcessError) as bogus_err:
+                w.git_source_file('git+https://example.test/tool.git#tag=v1.0?bogus', self.fetch.cache)
         expected = subprocess.check_output(['git', '-c', 'core.abbrev=no', '-C', str(repo), 'archive', '--format', 'tar', 'v1.0'])
         self.assertEqual(archive.read_bytes(), expected)
+        self.assertEqual(signed_pre.read_bytes(), expected)
+        self.assertEqual(signed_post.read_bytes(), expected)
+        self.assertEqual(bogus_err.exception.cmd[:2], ['git', 'check-ref-format'])
 
     def branch_fixture(self, fresh_tip=False):
         """An upstream with two release tags and commits past the newest one,
