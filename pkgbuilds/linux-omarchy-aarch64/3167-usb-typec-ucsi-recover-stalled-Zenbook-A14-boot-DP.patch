@@ -1,0 +1,288 @@
+diff --git a/drivers/usb/typec/ucsi/ucsi.c b/drivers/usb/typec/ucsi/ucsi.c
+index 3c8b852..9932d0a 100644
+--- a/drivers/usb/typec/ucsi/ucsi.c
++++ b/drivers/usb/typec/ucsi/ucsi.c
+@@ -12,6 +12,7 @@
+ #include <linux/module.h>
+ #include <linux/delay.h>
+ #include <linux/slab.h>
++#include <linux/timekeeping.h>
+ #include <linux/usb/typec_dp.h>
+ #include <linux/usb/typec_tbt.h>
+ 
+@@ -734,6 +735,15 @@ ucsi_register_altmodes_nvidia(struct ucsi_connector *con, u8 recipient)
+ 	return 0;
+ }
+ 
++static bool ucsi_stalled_boot_dp(struct ucsi_connector *con)
++{
++	return (con->ucsi->quirks & UCSI_RECOVER_BOOT_DP) &&
++		UCSI_CONSTAT(con, CONNECTED) && !UCSI_CONSTAT(con, PWR_DIR) &&
++		UCSI_CONSTAT(con, PWR_OPMODE) == UCSI_CONSTAT_PWR_OPMODE_PD &&
++		UCSI_CONSTAT(con, PARTNER_TYPE) == UCSI_CONSTAT_PARTNER_TYPE_DFP &&
++		!UCSI_CONSTAT(con, PARTNER_FLAGS);
++}
++
+ static int ucsi_register_altmodes(struct ucsi_connector *con, u8 recipient)
+ {
+ 	int max_altmodes = UCSI_MAX_ALTMODES;
+@@ -1014,6 +1024,9 @@ static int ucsi_check_altmodes(struct ucsi_connector *con)
+ {
+ 	int ret, num_partner_am;
+ 
++	if (con->boot_dp_pending && ucsi_stalled_boot_dp(con))
++		return 0;
++
+ 	ret = ucsi_register_altmodes(con, UCSI_RECIPIENT_SOP);
+ 	if (ret && ret != -ETIMEDOUT)
+ 		dev_err(con->ucsi->dev,
+@@ -1310,6 +1323,7 @@ static int ucsi_register_partner(struct ucsi_connector *con)
+ 
+ static void ucsi_unregister_partner(struct ucsi_connector *con)
+ {
++	con->boot_dp_pending = false;
+ 	if (!con->partner)
+ 		return;
+ 
+@@ -1385,6 +1399,11 @@ static void ucsi_partner_change(struct ucsi_connector *con)
+ 	if (ret)
+ 		dev_err(con->ucsi->dev, "con:%d: failed to set usb role:%d\n",
+ 			con->num, u_role);
++
++	if (con->boot_dp_pending && u_role == USB_ROLE_HOST) {
++		con->boot_dp_pending = false;
++		ucsi_partner_task(con, ucsi_check_altmodes, 1, 0);
++	}
+ }
+ 
+ static int ucsi_check_connection(struct ucsi_connector *con)
+@@ -1614,6 +1633,129 @@ static int ucsi_reset_connector(struct ucsi_connector *con, bool hard)
+ 	return ucsi_send_command(con->ucsi, command, NULL, 0);
+ }
+ 
++static bool ucsi_boot_dp_partner(struct ucsi_connector *con)
++{
++	struct ucsi_altmode alt[2] = {};
++	u64 command = UCSI_GET_ALTERNATE_MODES |
++		      UCSI_GET_ALTMODE_RECIPIENT(UCSI_RECIPIENT_SOP) |
++		      UCSI_GET_ALTMODE_CONNECTOR_NUMBER(con->num);
++	int len;
++
++	if (!(con->ucsi->cap.features & UCSI_CAP_ALT_MODE_DETAILS) ||
++	    !ucsi_stalled_boot_dp(con) ||
++	    ktime_get_boottime_seconds() >= UCSI_BOOT_DP_WINDOW_SEC)
++		return false;
++
++	len = ucsi_send_command(con->ucsi, command, alt, sizeof(alt));
++	return len >= (int)sizeof(alt[0]) && alt[0].svid == USB_TYPEC_DP_SID;
++}
++
++static void ucsi_sync_boot_dp_status(struct ucsi_connector *con)
++{
++	typec_set_pwr_role(con->port, UCSI_CONSTAT(con, PWR_DIR));
++	ucsi_pwr_opmode_change(con);
++	ucsi_port_psy_changed(con);
++	ucsi_orientation(con);
++	ucsi_partner_change(con);
++}
++
++static int ucsi_reset_boot_dp_connector(struct ucsi_connector *con)
++{
++	struct ucsi *ucsi = con->ucsi;
++	u8 connector_num = ucsi->version > UCSI_VERSION_1_2 ? con->num : 0;
++	u64 command = UCSI_CONNECTOR_RESET | UCSI_CONNECTOR_NUMBER(con->num);
++	u32 cci = 0;
++	int ret;
++
++	if (ucsi->version < UCSI_VERSION_1_1)
++		command |= UCSI_CONNECTOR_RESET_HARD_VER_1_0;
++
++	mutex_lock(&ucsi->ppm_lock);
++	if (work_busy(&con->work) ||
++	    ktime_get_boottime_seconds() >= UCSI_BOOT_DP_WINDOW_SEC) {
++		mutex_unlock(&ucsi->ppm_lock);
++		return -ECANCELED;
++	}
++
++	ucsi->boot_dp_reset_con = con;
++	ret = ucsi_run_command(ucsi, command, &cci, NULL, 0, NULL, 0, false);
++	ucsi->boot_dp_reset_con = NULL;
++	if (ret != -ECANCELED && (cci & UCSI_CCI_ERROR))
++		ret = ucsi_read_error(ucsi, connector_num);
++
++	if (ret != -ECANCELED)
++		trace_ucsi_run_command(command, ret);
++	mutex_unlock(&ucsi->ppm_lock);
++
++	if (ret >= 0)
++		dev_info(ucsi->dev, "con%d: resetting stalled boot DP link\n", con->num);
++	else if (ret != -ECANCELED)
++		dev_warn(ucsi->dev, "con%d: DP reset failed: %d\n", con->num, ret);
++
++	return ret;
++}
++
++static int ucsi_recover_boot_dp(struct ucsi_connector *con)
++{
++	u64 command = UCSI_GET_CURRENT_CAM | UCSI_CONNECTOR_NUMBER(con->num);
++	u8 cam = 0;
++	int ret;
++
++	if (!con->boot_dp_pending)
++		return 0;
++	con->boot_dp_pending = false;
++
++	if (work_busy(&con->work))
++		goto retry_discovery;
++
++	ret = ucsi_check_connection(con);
++	if (!con->partner)
++		return 0;
++	if (ret)
++		goto retry_discovery;
++	if (!ucsi_stalled_boot_dp(con)) {
++		ucsi_sync_boot_dp_status(con);
++		goto retry_discovery;
++	}
++	if (!ucsi_boot_dp_partner(con))
++		goto retry_discovery;
++
++	/* Never reset a port with an active or unknown alternate mode. */
++	ret = ucsi_send_command(con->ucsi, command, &cam, sizeof(cam));
++	if (ret != sizeof(cam) || cam != 0xff ||
++	    ktime_get_boottime_seconds() >= UCSI_BOOT_DP_WINDOW_SEC)
++		goto retry_discovery;
++
++	/*
++	 * Revalidate connector status immediately before resetting in case
++	 * firmware transitioned to host or queued a connector-change event
++	 * while con->lock was held across GET_ALTERNATE_MODES and
++	 * GET_CURRENT_CAM.
++	 */
++	if (work_busy(&con->work))
++		goto retry_discovery;
++	ret = ucsi_check_connection(con);
++	if (!con->partner)
++		return 0;
++	if (ret || work_busy(&con->work) ||
++	    ktime_get_boottime_seconds() >= UCSI_BOOT_DP_WINDOW_SEC)
++		goto retry_discovery;
++	if (!ucsi_stalled_boot_dp(con)) {
++		ucsi_sync_boot_dp_status(con);
++		goto retry_discovery;
++	}
++
++	ret = ucsi_reset_boot_dp_connector(con);
++	if (ret >= 0)
++		return 0;
++
++retry_discovery:
++	/* Resume ordinary discovery, never retry the connector reset. */
++	if (ucsi_partner_task(con, ucsi_check_altmodes, 30, HZ))
++		return ucsi_check_altmodes(con);
++	return 0;
++}
++
+ static int ucsi_reset_ppm(struct ucsi *ucsi)
+ {
+ 	u64 command;
+@@ -1985,6 +2127,8 @@ static int ucsi_register_port(struct ucsi *ucsi, struct ucsi_connector *con)
+ 	if (con->partner && UCSI_CONSTAT(con, PWR_OPMODE) == UCSI_CONSTAT_PWR_OPMODE_PD) {
+ 		ucsi_register_device_pdos(con);
+ 		ucsi_get_src_pdos(con);
++		if (!ucsi->boot_dp_checked)
++			con->boot_dp_pending = ucsi_boot_dp_partner(con);
+ 		ucsi_check_altmodes(con);
+ 		ucsi_check_connector_capability(con);
+ 	}
+@@ -2159,6 +2303,21 @@ static int ucsi_init(struct ucsi *ucsi)
+ 
+ 	ucsi->ntfy = ntfy;
+ 
++	if (ucsi->quirks & UCSI_RECOVER_BOOT_DP) {
++		/* GLINK may register the same PPM again after a firmware restart. */
++		ucsi->boot_dp_checked = true;
++		for (con = connector; con->port; con++) {
++			mutex_lock(&con->lock);
++			/* Let the boot display handoff finish before renegotiating PD. */
++			if (con->boot_dp_pending &&
++			    ucsi_partner_task(con, ucsi_recover_boot_dp, 0, 8 * HZ)) {
++				con->boot_dp_pending = false;
++				ucsi_check_altmodes(con);
++			}
++			mutex_unlock(&con->lock);
++		}
++	}
++
+ 	mutex_lock(&ucsi->ppm_lock);
+ 	ret = ucsi->ops->read_cci(ucsi, &cci);
+ 	mutex_unlock(&ucsi->ppm_lock);
+diff --git a/drivers/usb/typec/ucsi/ucsi.h b/drivers/usb/typec/ucsi/ucsi.h
+index 1996f04..4ae8369 100644
+--- a/drivers/usb/typec/ucsi/ucsi.h
++++ b/drivers/usb/typec/ucsi/ucsi.h
+@@ -505,12 +505,16 @@ struct ucsi {
+ #define ACK_PENDING	2
+ 	struct completion complete;
+ 
++	bool boot_dp_checked;
++	struct ucsi_connector *boot_dp_reset_con;
+ 	unsigned long quirks;
+ #define UCSI_NO_PARTNER_PDOS	BIT(0)	/* Don't read partner's PDOs */
+ #define UCSI_DELAY_DEVICE_PDOS	BIT(1)	/* Reading PDOs fails until the parter is in PD mode */
+ 
+ /* USB4 connection can imply that USB communcation is supported */
+ #define UCSI_USB4_IMPLIES_USB	BIT(2)
++#define UCSI_RECOVER_BOOT_DP	BIT(3)
++#define UCSI_BOOT_DP_WINDOW_SEC	30
+ };
+ 
+ #define UCSI_MAX_DATA_LENGTH(u) (((u)->version < UCSI_VERSION_2_0) ? 0x10 : 0xff)
+@@ -536,6 +540,7 @@ struct ucsi_connector {
+ 	struct completion complete;
+ 	struct workqueue_struct *wq;
+ 	struct list_head partner_tasks;
++	bool boot_dp_pending;
+ 
+ 	struct typec_port *port;
+ 	struct typec_partner *partner;
+diff --git a/drivers/usb/typec/ucsi/ucsi_glink.c b/drivers/usb/typec/ucsi/ucsi_glink.c
+index 1db0c88..20f0773 100644
+--- a/drivers/usb/typec/ucsi/ucsi_glink.c
++++ b/drivers/usb/typec/ucsi/ucsi_glink.c
+@@ -6,9 +6,11 @@
+ #include <linux/auxiliary_bus.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
++#include <linux/of.h>
+ #include <linux/of_device.h>
+ #include <linux/property.h>
+ #include <linux/soc/qcom/pdr.h>
++#include <linux/timekeeping.h>
+ #include <linux/usb/typec_mux.h>
+ #include <linux/gpio/consumer.h>
+ #include <linux/soc/qcom/pmic_glink.h>
+@@ -187,6 +189,14 @@ static int pmic_glink_ucsi_async_control(struct ucsi *__ucsi, u64 command)
+ 	int ret;
+ 
+ 	mutex_lock(&ucsi->lock);
++	if (__ucsi->boot_dp_reset_con &&
++	    UCSI_COMMAND(command) == UCSI_CONNECTOR_RESET &&
++	    (work_busy(&__ucsi->boot_dp_reset_con->work) ||
++	     work_busy(&ucsi->notify_work) ||
++	     ktime_get_boottime_seconds() >= UCSI_BOOT_DP_WINDOW_SEC)) {
++		mutex_unlock(&ucsi->lock);
++		return -ECANCELED;
++	}
+ 	ret = pmic_glink_ucsi_locked_write(ucsi, UCSI_CONTROL, &command, sizeof(command));
+ 	mutex_unlock(&ucsi->lock);
+ 
+@@ -424,6 +434,8 @@ static int pmic_glink_ucsi_probe(struct auxiliary_device *adev,
+ 	match = of_match_device(pmic_glink_ucsi_of_quirks, dev->parent);
+ 	if (match)
+ 		ucsi->ucsi->quirks = *(unsigned long *)match->data;
++	if (of_machine_is_compatible("asus,zenbook-a14-ux3407na"))
++		ucsi->ucsi->quirks |= UCSI_RECOVER_BOOT_DP;
+ 
+ 	ucsi_set_drvdata(ucsi->ucsi, ucsi);
+ 
