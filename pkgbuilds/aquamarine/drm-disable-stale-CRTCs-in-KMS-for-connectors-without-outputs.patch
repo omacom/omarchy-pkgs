@@ -1,0 +1,102 @@
+From c3621e3329648b14e908cb537dc7364cb78ff65d Mon Sep 17 00:00:00 2001
+From: Vaxry <vaxry@vaxry.net>
+Date: Sun, 13 Dec 2026 15:48:16 +0100
+Subject: [PATCH] drm: disable stale CRTCs in KMS for connectors without outputs
+
+(cherry picked from commit c3621e3329648b14e908cb537dc7364cb78ff65d)
+
+Ported to 0.16.0 with Omarchy's patches: kmsHoldsCRTC() uses the
+kmsCRTCID() helper the VT restore backport adds, as hyprwm's main does,
+and disableKMS() keeps the splash series' check for a handoff after the
+commit queue is paused. disconnect() is left as it is rather than
+rewritten on top of disableKMS().
+
+A compositor that starts while KMS still has an unplugged monitor's
+connector bound to a CRTC, for example after a logout with the monitor
+swapped at the login screen, dropped that CRTC only in its own
+bookkeeping. It then handed the CRTC to the next monitor, and every
+modeset failed the kernel's atomic check (-EINVAL), as the CRTC would
+drive two connectors. The new monitor stayed dark until a VT switch.
+---
+ include/aquamarine/backend/DRM.hpp |  1 +
+ src/backend/drm/DRM.cpp            | 39 +++++++++++++++++++++++++++++-
+ 2 files changed, 39 insertions(+), 1 deletion(-)
+diff --git a/include/aquamarine/backend/DRM.hpp b/include/aquamarine/backend/DRM.hpp
+index 3fd351d..4cdb9cc 100644
+--- a/include/aquamarine/backend/DRM.hpp
++++ b/include/aquamarine/backend/DRM.hpp
+@@ -389,6 +389,7 @@ namespace Aquamarine {
+         bool                                           init(drmModeConnector* connector);
+         void                                           connect(drmModeConnector* connector);
+         void                                           disconnect();
++        bool                                           disableKMS(); // commits a KMS disable directly, bypassing output commits
+         Hyprutils::Memory::CSharedPointer<SDRMCRTC>    getCurrentCRTC(const drmModeConnector* connector);
+         drmModeModeInfo*                               getCurrentMode();
+         IOutput::SParsedEDID                           parseEDID(std::vector<uint8_t> data);
+diff --git a/src/backend/drm/DRM.cpp b/src/backend/drm/DRM.cpp
+index ec6b02d..6b3c756 100644
+--- a/src/backend/drm/DRM.cpp
++++ b/src/backend/drm/DRM.cpp
+@@ -1083,6 +1083,11 @@ void Aquamarine::CDRMBackend::buildGlFormats(const std::vector<SGLFormat>& fmts)
+     glFormats = result;
+ }
+ 
++// whether KMS still has the connector bound to its CRTC
++static bool kmsHoldsCRTC(int fd, SP<SDRMConnector> conn) {
++    return conn->crtc && kmsCRTCID(fd, conn) == conn->crtc->id;
++}
++
+ void Aquamarine::CDRMBackend::recheckCRTCs() {
+     if (connectors.empty() || crtcs.empty())
+         return;
+@@ -1202,8 +1207,14 @@ void Aquamarine::CDRMBackend::recheckCRTCs() {
+         if (c->status == DRM_MODE_CONNECTED || c->tilingRedundant)
+             continue;
+ 
+-        if (c->crtc)
++        if (c->crtc) {
+             backend->log(AQ_LOG_DEBUG, std::format("drm: {} is not connected, clearing stale crtc {}", c->szName, c->crtc->id));
++
++            // without an output nothing else releases it in KMS (e.g. a former redundant tile, or firmware's binding)
++            if (!c->output && sessionActive() && kmsHoldsCRTC(gpu->fd, c) && !c->disableKMS())
++                backend->log(AQ_LOG_ERROR, std::format("drm: Failed to disable stale crtc {} of {} in KMS", c->crtc->id, c->szName));
++        }
++
+         c->setCRTC(nullptr);
+     }
+ 
+@@ -2621,6 +2632,32 @@ void Aquamarine::SDRMConnector::disconnect() {
+     output.reset();
+ }
+ 
++bool Aquamarine::SDRMConnector::disableKMS() {
++    if (!crtc)
++        return false;
++
++    const auto QUEUE_KEY = crtc->id;
++    if (!backend->pauseCommitQueue(QUEUE_KEY)) {
++        backend->log(AQ_LOG_ERROR, std::format("drm: Failed to pause commit queue to disable {}", szName));
++        return false;
++    }
++
++    CScopeGuard resume([this, QUEUE_KEY] { backend->resumeCommitQueue(QUEUE_KEY); });
++
++    // pausing dispatched the queue's results, and a listener can have handed off
++    if (!backend->sessionActive()) {
++        backend->log(AQ_LOG_DEBUG, std::format("drm: Not disabling {} in KMS: session inactive or handed off", szName));
++        return true;
++    }
++
++    SDRMConnectorCommitData data = {};
++    data.modeset                 = true;
++    data.blocking                = true;
++    data.committed               = COutputState::AQ_OUTPUT_STATE_ENABLED;
++
++    return backend->impl->commit(self.lock(), data);
++}
++
+ bool Aquamarine::SDRMConnector::commitState(SDRMConnectorCommitData& data) {
+     if (status != DRM_MODE_CONNECTED || !output)
+         return false;
+-- 
+2.98.0
