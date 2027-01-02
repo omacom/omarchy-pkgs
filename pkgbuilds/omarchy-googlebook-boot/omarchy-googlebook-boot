@@ -458,6 +458,113 @@ with_lock() {
 }
 
 # ---------------------------------------------------------------------------
+# Omarchy's input-digest lifecycle
+
+# A compatibility build is deliberately untracked, even when its bytes happen
+# to match an old record. Retain a typed pending marker so installing the new
+# runtime must consume inputs under its own boundary. Only our legacy marker
+# permits legacy retries; modern/unknown pending states never do.
+legacy_inputs_safe() {
+  local marker=$GB_ROOT/var/lib/omarchy/initcpio.sha256.pending
+  if [[ ! -e $marker && ! -L $marker ]]; then
+    return 0
+  fi
+  [[ ! -L $marker && -f $marker && $(<"$marker") == legacy-untracked-v1 ]]
+}
+
+# Standalone image tooling may precede Omarchy. Once its runtime helpers or
+# digest state exist, however, do not bypass a missing or untrusted helper.
+# Root uses fixed installed files in its cleared environment; only unprivileged
+# fixtures use GB_ROOT. Never accept a PATH-selected replacement here.
+runtime_inputs_available() {
+  RUNTIME_INPUT_MODE=standalone
+  local dir=$GB_ROOT/usr/bin state=$GB_ROOT/var/lib/omarchy/initcpio.sha256 tool path top owner mode
+  if [[ ! -e $dir/omarchy-boot-rebuild && ! -L $dir/omarchy-boot-rebuild &&
+        ! -e $dir/omarchy-boot-sync-initcpio && ! -L $dir/omarchy-boot-sync-initcpio &&
+        ! -e $state && ! -L $state && ! -e $state.pending && ! -L $state.pending ]]; then
+    return 1
+  fi
+  for tool in omarchy-boot-rebuild omarchy-boot-sync-initcpio; do
+    path=$dir/$tool
+    top=${GB_ROOT:-/}
+    [[ -f $path && -x $path ]] || die "Omarchy input tracking needs $path"
+    while true; do
+      [[ ! -L $path ]] || die "untrusted Omarchy runtime path: $path"
+      read -r owner mode < <(stat -c '%u %a' -- "$path") || die "cannot inspect $path"
+      if ((owner != 0)); then
+        if [[ -z $GB_ROOT ]] || ((EUID == 0 || owner != EUID)); then
+          die "untrusted owner: $path"
+        fi
+      fi
+      (( (8#$mode & 8#022) == 0 )) || die "writable Omarchy runtime path: $path"
+      [[ $path != "$top" ]] || break
+      [[ $path != / ]] || die "runtime path is outside the fixture root"
+      path=$(dirname -- "$path")
+    done
+  done
+  # Query both halves of the ABI, before any build or state mutation. The
+  # rebuild probe uses an otherwise invalid --initramfs operand so released
+  # runtimes reject it before backend discovery or their permissive recording.
+  local sync_abi rebuild_abi sync_status=0 rebuild_status=0 check_status=0 check_output digest
+  sync_abi=$("$dir/omarchy-boot-sync-initcpio" --capabilities 2>/dev/null) || sync_status=$?
+  rebuild_abi=$("$dir/omarchy-boot-rebuild" --initramfs --capabilities 2>/dev/null) || rebuild_status=$?
+  if ((sync_status == 0 && rebuild_status == 0)) &&
+    [[ $sync_abi == mica-input-tracking-v1 && $rebuild_abi == mica-input-tracking-v1 ]]; then
+    RUNTIME_INPUT_MODE=tracked
+    return 0
+  fi
+  # Only the old usage-error protocol is legacy. A failed modern --check
+  # (including a missing record) is NOT an unsupported operation. Likewise,
+  # mixed versions, unknown capabilities and ordinary runtime errors fail shut.
+  if ((sync_status == 2 && rebuild_status == 2)) && [[ -z $sync_abi && -z $rebuild_abi ]]; then
+    check_output=$("$dir/omarchy-boot-sync-initcpio" --check 2>/dev/null) || check_status=$?
+    if ((check_status == 2)) && [[ -z $check_output ]] && legacy_inputs_safe; then
+      digest=$("$dir/omarchy-boot-sync-initcpio" --print-hash) || die "cannot inspect legacy runtime inputs"
+      [[ $digest =~ ^[0-9a-f]{64}$ ]] || die "invalid legacy runtime digest"
+      RUNTIME_INPUT_MODE=legacy
+      return 0
+    fi
+  fi
+  die "incompatible Omarchy input-tracking helpers; install a matching runtime before rebuilding"
+}
+
+# Use the runtime's lock order even with released helpers. Recheck pending
+# under that lock so a concurrent tracked build cannot fail between the ABI
+# preflight and a compatibility rebuild. No digest is written or cleared here.
+rebuild_legacy_inputs() (
+  local state=$GB_ROOT/var/lib/omarchy/initcpio.sha256 lock=$GB_ROOT/run/omarchy-boot-rebuild.lock tmp
+  mkdir -p "$(dirname "$lock")" || return 1
+  exec 8>"$lock" || return 1
+  flock -w 300 8 || die "another Omarchy boot rebuild is still running"
+  legacy_inputs_safe || die "a tracked Omarchy rebuild is pending; install a matching runtime"
+  mkdir -p "$(dirname "$state")" || return 1
+  tmp=$(mktemp "${state%/*}/.initcpio-pending.XXXXXX") || return 1
+  if ! { printf '%s\n' legacy-untracked-v1 >"$tmp" && chmod 0644 "$tmp" && mv -f "$tmp" "$state.pending"; }; then
+    rm -f "$tmp"
+    return 1
+  fi
+  "$SELF" rebuild
+)
+
+# Provisioning changes a tracked drop-in before building. Let the runtime
+# capture those post-removal inputs BEFORE its board rebuild, verify, and
+# record them under its rebuild lock. A direct --record here would bless inputs
+# whose consumption we did not establish. Standalone use keeps its old path.
+rebuild_for_lifecycle() {
+  if runtime_inputs_available && [[ $RUNTIME_INPUT_MODE == tracked ]]; then
+    "$GB_ROOT/usr/bin/omarchy-boot-rebuild"
+  else
+    # Released runtimes cannot rebuild Mica. Consume the inputs with the board
+    # tool itself, without calling their post-hoc --record or clearing state.
+    if [[ ${RUNTIME_INPUT_MODE:-} == legacy ]]; then
+      rebuild_legacy_inputs
+    else
+      "$SELF" rebuild
+    fi
+  fi
+}
+
+# ---------------------------------------------------------------------------
 # Commands
 
 cmd_build() {
@@ -492,8 +599,24 @@ cmd_update() {
       note "the kernel command line has no root= yet; boot images not written (setup-boot writes them)"
       return 0
     fi
+    board >/dev/null || die "this machine is not a supported Googlebook"
   fi
   require_writer
+  if ((hook)) && runtime_inputs_available; then
+    # A boot-package-only upgrade can change initcpio inputs without a
+    # settings transaction. Reconcile before taking the board lock: the
+    # runtime rebuild takes that lock itself, with mkinitcpio --nopost, and
+    # cmd_rebuild's cmd_update does not re-enter this --hook branch.
+    if [[ $RUNTIME_INPUT_MODE == tracked ]]; then
+      "$GB_ROOT/usr/bin/omarchy-boot-sync-initcpio" --pacman-hook || return 1
+      "$GB_ROOT/usr/bin/omarchy-boot-sync-initcpio" --check || return 1
+    else
+      # Legacy helpers neither understand Mica nor enforce pre-build records.
+      # Rebuild, not just repack: boot-package-only upgrades can change config.
+      # Do not manufacture a digest record for this compatibility build.
+      rebuild_legacy_inputs || return 1
+    fi
+  fi
   with_lock
   resolve_partitions
 
@@ -659,8 +782,13 @@ cmd_provision_commit() {
   require_writer
   # Refuse the wrong board/disk/kernel before deleting any staged unlock.
   cmd_provision_prepare
+  # Validate an installed runtime before removing any staged unlock. A partial
+  # or untrusted runtime is an error, not standalone mode.
+  if runtime_inputs_available; then
+    :
+  fi
   rm -f "${PROVISIONING_FILES[@]/#/$GB_ROOT}"
-  if "$SELF" rebuild && staged_unlock_absent; then
+  if rebuild_for_lifecycle && staged_unlock_absent; then
     return 0
   fi
   # Put the staged unlock back while the staged key still exists, so the
@@ -672,7 +800,7 @@ cmd_provision_commit() {
     echo 'KERNEL_CMDLINE[default]+=" cryptkey=rootfs:/etc/omarchy/provisioning.key"' \
       >"$GB_ROOT/etc/limine-entry-tool.d/99-omarchy-provisioning-unlock.conf"
     echo 'FILES+=(/etc/omarchy/provisioning.key)' >"$GB_ROOT/etc/mkinitcpio.conf.d/99-omarchy-provisioning-key.conf"
-    "$SELF" rebuild || true
+    rebuild_for_lifecycle || true
   fi
   return 1
 }
