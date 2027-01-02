@@ -16,11 +16,32 @@ bash -n "$package_dir/zenbook-a16-camera-gain" || fail "the camera gain helper h
 mkdir -p "$scratch/v4l/v4l-subdev3" "$scratch/v4l/v4l-subdev7"
 echo 'ov02c10 27-0036' >"$scratch/v4l/v4l-subdev3/name"
 echo 'hm1092 24-0024' >"$scratch/v4l/v4l-subdev7/name"
-printf '#!/bin/sh\necho "$@" >>"%s/ctl.log"\n' "$scratch" >"$scratch/v4l2-ctl"
+cat >"$scratch/v4l2-ctl" <<'SH'
+#!/bin/sh
+[ "$1" = -d ] && [ "$2" = /dev/v4l-subdev3 ] || { echo "unexpected device" >>"$LOG"; exit 1; }
+if [ "$3" = -C ] && [ "$4" = exposure,analogue_gain ]; then
+  printf '%s\n' "$CONTROLS"
+  exit "$READ_STATUS"
+fi
+echo "$@" >>"$LOG"
+SH
 chmod +x "$scratch/v4l2-ctl"
-ZA16_CAMERA_SYSFS="$scratch/v4l" ZA16_CAMERA_V4L2_CTL="$scratch/v4l2-ctl" sh "$package_dir/zenbook-a16-camera-gain" 2048
-[[ $(<"$scratch/ctl.log") == '-d /dev/v4l-subdev3 -c digital_gain=2048' ]] ||
-  fail "only the OV02C10 gets the digital gain"
+check_gain() {
+  local expected='-d /dev/v4l-subdev3 -c digital_gain=2048'
+  if [[ $3 == seed ]]; then
+    expected+=$'\n-d /dev/v4l-subdev3 -c analogue_gain=128'
+  fi
+  : >"$scratch/ctl.log"
+  LOG="$scratch/ctl.log" CONTROLS="$1" READ_STATUS="$2" \
+    ZA16_CAMERA_SYSFS="$scratch/v4l" ZA16_CAMERA_V4L2_CTL="$scratch/v4l2-ctl" \
+    sh "$package_dir/zenbook-a16-camera-gain" 2048
+  [[ $(<"$scratch/ctl.log") == "$expected" ]] || fail "$4"
+}
+check_gain $'exposure: 2320\nanalogue_gain: 16' 0 seed "seed only the OV02C10 at power-on"
+check_gain $'exposure: 1200\nanalogue_gain: 16' 0 leave "preserve a shorter exposure"
+check_gain $'exposure: 2320\nanalogue_gain: 64' 0 leave "preserve settled analogue gain"
+check_gain $'exposure: 2320\nanalogue_gain: 16' 1 leave "ignore failed reads even with output"
+check_gain 'analogue_gain: 16' 0 leave "ignore incomplete controls"
 mkdir -p "$scratch/none"
 ZA16_CAMERA_SYSFS="$scratch/none" ZA16_CAMERA_V4L2_CTL=false sh "$package_dir/zenbook-a16-camera-gain" ||
   fail "the gain helper leaves a machine without the sensor alone"
