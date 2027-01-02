@@ -1,0 +1,170 @@
+From aec1e1e20cd66f7a742e39c24d7b7a63c8b462e5 Mon Sep 17 00:00:00 2001
+From: Ahmed Bedair <abedair81@gmail.com>
+Date: Sat, 26 Dec 2026 10:50:00 +0000
+Subject: [PATCH] linux: up-device-supply-battery: Fix enabling a limit below
+ the current start
+
+Since commit 09d30b7630cf, the end threshold is only written once it is
+above the start threshold currently in sysfs. On Apple Silicon
+(macsmc-power), the start threshold follows the end threshold and can't be
+set on its own. It reads 100 while the limit is off, so enabling a 70-80
+limit never wrote the end threshold and failed with "requested charge
+threshold conflicts with the current thresholds".
+
+Choose the write order once, from the current end threshold, and then
+attempt both writes. The new start is always below the new end, so this
+order never conflicts on drivers where both thresholds can be set.
+
+Resolves: #380
+
+Assisted-by: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Ahmed Bedair <abedair81@gmail.com>
+---
+ src/linux/integration-test.py        | 22 +++++++++-
+ src/linux/up-device-supply-battery.c | 62 +++++++---------------------
+ 2 files changed, 35 insertions(+), 49 deletions(-)
+
+diff --git a/src/linux/integration-test.py b/src/linux/integration-test.py
+index 7b515053..d423f988 100755
+--- a/src/linux/integration-test.py
++++ b/src/linux/integration-test.py
+@@ -2751,6 +2751,8 @@ class Tests(dbusmock.DBusTestCase):
+         requested thresholds, and the daemon must emit its per-write debug lines
+         in expected_order, a list of ("start"|"end", value) tuples in the order
+         the two thresholds are expected to be written.
++
++        A limit_start of "_" leaves the start threshold at initial_start.
+         """
+ 
+         self.polkit_obj.SetAllowed(["org.freedesktop.UPower.enable-charging-limit"])
+@@ -2795,8 +2797,13 @@ class Tests(dbusmock.DBusTestCase):
+         self.assertEqual(
+             self.get_dbus_dev_property(bat0_up, "ChargeThresholdSupported"), True
+         )
++        if limit_start == "_":
++            # G_MAXUINT means the daemon doesn't write the start threshold
++            dbus_start, final_start = 0xFFFFFFFF, initial_start
++        else:
++            dbus_start = final_start = limit_start
+         self.assertEqual(
+-            self.get_dbus_dev_property(bat0_up, "ChargeStartThreshold"), limit_start
++            self.get_dbus_dev_property(bat0_up, "ChargeStartThreshold"), dbus_start
+         )
+         self.assertEqual(
+             self.get_dbus_dev_property(bat0_up, "ChargeEndThreshold"), limit_end
+@@ -2807,7 +2814,7 @@ class Tests(dbusmock.DBusTestCase):
+             self.get_dbus_dev_property(bat0_up, "ChargeThresholdEnabled"), True
+         )
+         with open("/sys/class/power_supply/BAT0/charge_control_start_threshold") as fp:
+-            self.assertEqual(fp.read(), str(limit_start))
++            self.assertEqual(fp.read(), str(final_start))
+         with open("/sys/class/power_supply/BAT0/charge_control_end_threshold") as fp:
+             self.assertEqual(fp.read(), str(limit_end))
+ 
+@@ -2846,6 +2853,17 @@ class Tests(dbusmock.DBusTestCase):
+             90, 100, 10, 20, expected_order=[("start", 10), ("end", 20)]
+         )
+ 
++    def test_battery_charge_limit_end_below_current_start(self):
++        """The current start threshold is above the new end threshold and stays there.
++
++        On some hardware the start threshold follows the end threshold and can't
++        be changed on its own (e.g. Apple Silicon reports 100/100 while the limit
++        is off). The end threshold must be written regardless.
++        """
++        self._check_charge_limit_write_order(
++            100, 100, "_", 80, expected_order=[("end", 80)]
++        )
++
+     def test_battery_charge_limit_supported_polkit_not_allowed(self):
+         """Battery with charge_control_start/end_threshold supported"""
+ 
+diff --git a/src/linux/up-device-supply-battery.c b/src/linux/up-device-supply-battery.c
+index 9cfbb227..b40c29ea 100644
+--- a/src/linux/up-device-supply-battery.c
++++ b/src/linux/up-device-supply-battery.c
+@@ -691,8 +691,8 @@ up_device_supply_battery_set_battery_charge_thresholds(UpDevice *device, guint s
+ 	UpDeviceChargeStrategies charge_type_enum;
+ 	UpChargeThresholdWrite start_write;
+ 	UpChargeThresholdWrite end_write;
+-	GList *writes = NULL, *lp;
+-	gint cur_start, cur_end;
++	UpChargeThresholdWrite *writes[2];
++	guint cur_end;
+ 
+ 	native = G_UDEV_DEVICE (up_device_get_native (device));
+ 	native_path = up_device_supply_device_path (native);
+@@ -726,57 +726,25 @@ up_device_supply_battery_set_battery_charge_thresholds(UpDevice *device, guint s
+ 
+ 	start_write = (UpChargeThresholdWrite) { "start", start_filename, start };
+ 	end_write = (UpChargeThresholdWrite) { "end", end_filename, end };
+-	writes = g_list_append (writes, &start_write);
+-	writes = g_list_append (writes, &end_write);
+ 
+-	lp = writes;
+-	while (lp != NULL) {
+-		UpChargeThresholdWrite *tdata = lp->data;
+-
+-		if (tdata->value == G_MAXUINT) {
+-			writes = g_list_remove (writes, lp->data);
+-			lp = writes;
+-			g_debug ("Skipping charge threshold write for type=%s, value=%u", tdata->type, tdata->value);
++	/* Some drivers refuse a write that conflicts with the other threshold, so write
++	 * start first if it is below the current end threshold, and end first otherwise.
++	 * Don't skip a write based on the current start threshold: on some hardware it
++	 * follows the end threshold and can't be changed on its own. */
++	cur_end = g_udev_device_get_sysfs_attr_as_int_uncached (native, "charge_control_end_threshold");
++	writes[0] = start < cur_end ? &start_write : &end_write;
++	writes[1] = start < cur_end ? &end_write : &start_write;
++
++	for (guint i = 0; i < G_N_ELEMENTS (writes); i++) {
++		if (writes[i]->value == G_MAXUINT) {
++			g_debug ("Skipping charge threshold write for type=%s", writes[i]->type);
+ 			continue;
+ 		}
+ 
+-		cur_start = g_udev_device_get_sysfs_attr_as_int_uncached (native, "charge_control_start_threshold");
+-		cur_end =  g_udev_device_get_sysfs_attr_as_int_uncached (native, "charge_control_end_threshold");
+-
+-		if (g_strcmp0 (tdata->type, "start") == 0)
+-		{
+-			if (start < cur_end) {
+-				if (!up_device_supply_battery_write_charge_threshold(device, tdata, NULL))
+-					err_count++;
+-				writes = g_list_remove (writes, lp->data);
+-				lp = writes;
+-				continue;
+-			}
+-		}
+-		if (g_strcmp0 (tdata->type, "end") == 0)
+-		{
+-			if (end > cur_start) {
+-				if (!up_device_supply_battery_write_charge_threshold(device, tdata, NULL))
+-					err_count++;
+-				writes = g_list_remove (writes, lp->data);
+-				lp = writes;
+-				continue;
+-			}
+-		}
+-		lp = lp->next;
++		if (!up_device_supply_battery_write_charge_threshold (device, writes[i], NULL))
++			err_count++;
+ 	}
+ 
+-	/* After writing all possible thresholds, the list should be empty. */
+-	if (writes != NULL) {
+-		g_set_error_literal (error, G_IO_ERROR,
+-				     G_IO_ERROR_INVALID_ARGUMENT,
+-				     "requested charge threshold conflicts with the current thresholds");
+-		g_list_free (writes);
+-		return FALSE;
+-	}
+-
+-	g_list_free (writes);
+-
+ 	if (attempted > 0 && err_count == attempted) {
+ 		g_set_error_literal (error, G_IO_ERROR,
+ 				     G_IO_ERROR_FAILED, "Failed to set charge control thresholds");
+-- 
+GitLab
+
