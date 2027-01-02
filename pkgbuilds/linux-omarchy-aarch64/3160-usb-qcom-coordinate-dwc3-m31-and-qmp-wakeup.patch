@@ -1,0 +1,853 @@
+Subject: [PATCH] usb: qcom: coordinate DWC3 wake detection with M31 and QMP PHYs
+
+Use the eUSB2 PHY type to select wake lines and pass SuperSpeed link
+state to the PHY. Reset after a sustained SE0 and mask HS disconnect
+during transmit. Update Glymur PLL and PCS settings. Acquire runtime PM
+before the combo PHY mutex and keep the USB4 noirq clamp path.
+
+Use the 4500 MB/s peak DDR request from Qualcomm for the SuperSpeed
+path. This changes the vote for other Qualcomm DWC3 hosts too.
+
+Based on work by Swapnil Jakhade, Krishna Kurapati, Tapas Rana, Prashanth K.
+Link: https://github.com/qualcomm-linux/kernel/pull/1356
+Link: https://github.com/qualcomm-linux/kernel/pull/1358
+Link: https://github.com/qualcomm-linux/kernel/pull/1446
+Link: https://github.com/qualcomm-linux/kernel/pull/1683
+Link: https://github.com/FixItFoundry/zenbook-a16-linux/blob/957ce7c3ad1afd9d9b814adb32a821afa3a37d78/patches/stable/0284-phy-qcom-qmp-combo-tune-glymur-USB3-PLL-bias-and-PCS.patch
+Link: https://github.com/qualcomm-linux/kernel/pull/1365
+Link: https://github.com/qualcomm-linux/kernel/commit/be4142c43735
+Link: https://github.com/qualcomm-linux/kernel/commit/4170fc7d4a8e
+---
+--- a/include/dt-bindings/phy/phy.h
++++ b/include/dt-bindings/phy/phy.h
+@@ -23,8 +23,9 @@
+ #define PHY_TYPE_DPHY		10
+ #define PHY_TYPE_CPHY		11
+ #define PHY_TYPE_USXGMII	12
+ #define PHY_TYPE_XAUI		13
++#define PHY_TYPE_EUSB2		14
+ 
+ #define PHY_POL_NORMAL		0
+ #define PHY_POL_INVERT		1
+ #define PHY_POL_AUTO		2
+--- a/include/linux/phy/phy.h
++++ b/include/linux/phy/phy.h
+@@ -153,13 +153,15 @@
+  * struct phy_attrs - represents phy attributes
+  * @bus_width: Data path width implemented by PHY
+  * @max_link_rate: Maximum link rate supported by PHY (units to be decided by producer and consumer)
+  * @mode: PHY mode
++ * @type: PHY type
+  */
+ struct phy_attrs {
+ 	u32			bus_width;
+ 	u32			max_link_rate;
+ 	enum phy_mode		mode;
++	int			type;
+ };
+ 
+ /**
+  * struct phy - represents the phy device
+@@ -263,8 +265,22 @@
+ static inline enum phy_mode phy_get_mode(struct phy *phy)
+ {
+ 	return phy->attrs.mode;
+ }
++
++static inline int phy_get_type(struct phy *phy)
++{
++	if (phy)
++		return phy->attrs.type;
++
++	return 0; /* PHY_NONE */
++}
++
++static inline void phy_set_type(struct phy *phy, int type)
++{
++	phy->attrs.type = type;
++}
++
+ int phy_reset(struct phy *phy);
+ int phy_calibrate(struct phy *phy);
+ int phy_notify_connect(struct phy *phy, int port);
+ int phy_notify_disconnect(struct phy *phy, int port);
+@@ -396,8 +412,17 @@
+ {
+ 	return PHY_MODE_INVALID;
+ }
+ 
++static inline int phy_get_type(struct phy *phy)
++{
++	return 0; /* PHY_NONE */
++}
++
++static inline void phy_set_type(struct phy *phy, int type)
++{
++}
++
+ static inline int phy_reset(struct phy *phy)
+ {
+ 	if (!phy)
+ 		return 0;
+--- /dev/null
++++ b/include/linux/phy/phy-qcom-qmp-usb-ss.h
+@@ -0,0 +1,17 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Shared submode contract between dwc3-qcom glue and the Qualcomm QMP
++ * USB3/combo PHY driver for communicating live SuperSpeed link presence
++ * at suspend-entry, via phy_set_mode_ext()'s submode argument.
++ */
++
++#ifndef _PHY_QCOM_QMP_USB_SS_H_
++#define _PHY_QCOM_QMP_USB_SS_H_
++
++enum qcom_usb_ss_state {
++	QCOM_USB_SS_UNKNOWN = 0,
++	QCOM_USB_SS_PRESENT,
++	QCOM_USB_SS_ABSENT,
++};
++
++#endif /* _PHY_QCOM_QMP_USB_SS_H_ */
+--- a/drivers/phy/qualcomm/phy-qcom-m31-eusb2.c
++++ b/drivers/phy/qualcomm/phy-qcom-m31-eusb2.c
+@@ -11,8 +11,9 @@
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/phy/phy.h>
++#include <dt-bindings/phy/phy.h>
+ #include <linux/platform_device.h>
+ #include <linux/reset.h>
+ #include <linux/slab.h>
+ 
+@@ -55,8 +56,13 @@
+ 
+ #define USB_PHY_XCFGI_7_0		(0x15c)
+ #define PLL_LOCK_TIME			GENMASK(1, 0)
+ 
++#define USB_PHY_XCFGI_159_152		(0x1a8)
++#define SE0_TIMEOUT_EN			BIT(7)
++#define USB_PHY_XCFGI_199_192		(0x1bc)
++#define HS_DISCONNECT_EN_TX		BIT(4)
++
+ #define M31_EUSB_PHY_INIT_CFG(o, b, v)	\
+ {				\
+ 	.off = o,		\
+ 	.mask = b,		\
+@@ -87,8 +93,15 @@
+ 	M31_EUSB_PHY_INIT_CFG(USB_PHY_FSEL_SEL, FSEL_SEL, 1),
+ };
+ 
+ static const struct m31_phy_tbl_entry m31_eusb_phy_override_tbl[] = {
++	/*
++	 * Set XCFGI[159] to enable SE0 timeout mechanism in M31.
++	 * This enables a counter which will assume bus inactive if
++	 * SE0 is more than 2.5ms and reset the state machine to default
++	 * state.
++	 */
++	M31_EUSB_PHY_INIT_CFG(USB_PHY_XCFGI_159_152, SE0_TIMEOUT_EN, 1),
+ 	M31_EUSB_PHY_INIT_CFG(USB_PHY_XCFGI_39_32, HSTX_PE, 0),
+ 	M31_EUSB_PHY_INIT_CFG(USB_PHY_XCFGI_71_64, HSTX_SWING, 7),
+ 	M31_EUSB_PHY_INIT_CFG(USB_PHY_XCFGI_31_24, HSTX_SLEW, 0),
+ 	M31_EUSB_PHY_INIT_CFG(USB_PHY_XCFGI_7_0, PLL_LOCK_TIME, 0),
+@@ -99,8 +112,17 @@
+ 	M31_EUSB_PHY_INIT_CFG(USB_PHY_HS_PHY_CTRL2, USB2_SUSPEND_N, 1),
+ 	M31_EUSB_PHY_INIT_CFG(USB_PHY_UTMI_CTRL0, SLEEPM, 1),
+ 	M31_EUSB_PHY_INIT_CFG(USB_PHY_HS_PHY_CTRL_COMMON0, SIDDQ_SEL, 1),
+ 	M31_EUSB_PHY_INIT_CFG(USB_PHY_HS_PHY_CTRL_COMMON0, SIDDQ, 0),
++	/*
++	 * Set XCFGI[196] to make M31 ignore the HS disconnect status
++	 * while the host is transmitting. This prevents trace reflections
++	 * and signal-integrity overshoot during TX from being latched as a
++	 * spurious HS disconnect. Disconnect detection stays active while
++	 * the host is not transmitting, which is when a real disconnect
++	 * must be observed.
++	 */
++	M31_EUSB_PHY_INIT_CFG(USB_PHY_XCFGI_199_192, HS_DISCONNECT_EN_TX, 1),
+ 	M31_EUSB_PHY_INIT_CFG(USB_PHY_UTMI_CTRL5, POR, 0),
+ 	M31_EUSB_PHY_INIT_CFG(USB_PHY_HS_PHY_CTRL2, USB2_SUSPEND_N_SEL, 0),
+ 	M31_EUSB_PHY_INIT_CFG(USB_PHY_CFG0, UTMI_PHY_CMN_CTRL_OVERRIDE_EN, 0),
+ };
+@@ -276,8 +298,10 @@
+ 	if (IS_ERR(phy->phy))
+ 		return dev_err_probe(dev, PTR_ERR(phy->phy),
+ 				     "failed to create phy\n");
+ 
++	phy_set_type(phy->phy, PHY_TYPE_EUSB2);
++
+ 	ret = devm_regulator_bulk_get_const(dev, M31_EUSB_NUM_VREGS,
+ 					    m31_eusb_phy_vregs, &phy->vregs);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret,
+--- /dev/null
++++ b/drivers/phy/qualcomm/phy-qcom-qmp-pcs-aon-v7.h
+@@ -0,0 +1,12 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Copyright (c) 2025, Qualcomm Innovation Center, Inc. All rights reserved.
++ */
++
++#ifndef QCOM_PHY_QMP_PCS_AON_V7_H_
++#define QCOM_PHY_QMP_PCS_AON_V7_H_
++
++/* Only for QMP V7 PHY - PCS_AON registers */
++#define QPHY_V7_PCS_AON_CLAMP_ENABLE			0x00
++
++#endif
+--- a/drivers/phy/qualcomm/phy-qcom-qmp-usb.c
++++ b/drivers/phy/qualcomm/phy-qcom-qmp-usb.c
+@@ -13,16 +13,18 @@
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/of_address.h>
+ #include <linux/phy/phy.h>
++#include <linux/phy/phy-qcom-qmp-usb-ss.h>
+ #include <linux/platform_device.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/reset.h>
+ #include <linux/slab.h>
+ 
+ #include "phy-qcom-qmp-common.h"
+ 
+ #include "phy-qcom-qmp.h"
++#include "phy-qcom-qmp-pcs-aon-v7.h"
+ #include "phy-qcom-qmp-pcs-misc-v3.h"
+ #include "phy-qcom-qmp-pcs-misc-v4.h"
+ #include "phy-qcom-qmp-pcs-usb-v4.h"
+ #include "phy-qcom-qmp-pcs-usb-v5.h"
+@@ -41,8 +43,9 @@
+ 	QPHY_PCS_AUTONOMOUS_MODE_CTRL,
+ 	QPHY_PCS_LFPS_RXTERM_IRQ_CLEAR,
+ 	QPHY_PCS_POWER_DOWN_CONTROL,
+ 	QPHY_PCS_MISC_CLAMP_ENABLE,
++	QPHY_PCS_AON_CLAMP_ENABLE,
+ 	/* Keep last to ensure regs_layout arrays are properly initialized */
+ 	QPHY_LAYOUT_SIZE
+ };
+ 
+@@ -107,8 +110,9 @@
+ 
+ 	/* In PCS_USB */
+ 	[QPHY_PCS_AUTONOMOUS_MODE_CTRL]	= QPHY_V7_PCS_USB3_AUTONOMOUS_MODE_CTRL,
+ 	[QPHY_PCS_LFPS_RXTERM_IRQ_CLEAR] = QPHY_V7_PCS_USB3_LFPS_RXTERM_IRQ_CLEAR,
++	[QPHY_PCS_AON_CLAMP_ENABLE]	= QPHY_V7_PCS_AON_CLAMP_ENABLE,
+ };
+ 
+ static const struct qmp_phy_init_tbl glymur_usb3_uniphy_serdes_tbl[] = {
+ 	QMP_PHY_INIT_CFG(QSERDES_V8_COM_SSC_STEP_SIZE1_MODE1, 0xc0),
+@@ -1378,8 +1382,9 @@
+ 	u16 serdes;
+ 	u16 pcs;
+ 	u16 pcs_misc;
+ 	u16 pcs_usb;
++	u16 pcs_aon;
+ 	u16 tx;
+ 	u16 rx;
+ };
+ 
+@@ -1421,8 +1426,9 @@
+ 	void __iomem *serdes;
+ 	void __iomem *pcs;
+ 	void __iomem *pcs_misc;
+ 	void __iomem *pcs_usb;
++	void __iomem *pcs_aon;
+ 	void __iomem *tx;
+ 	void __iomem *rx;
+ 
+ 	struct clk *pipe_clk;
+@@ -1432,8 +1438,9 @@
+ 	struct reset_control_bulk_data *resets;
+ 	struct regulator_bulk_data *vregs;
+ 
+ 	enum phy_mode mode;
++	enum qcom_usb_ss_state ss_state;
+ 
+ 	bool phy_initialized;
+ 
+ 	struct phy *phy;
+@@ -1535,8 +1542,9 @@
+ static const struct qmp_usb_offsets qmp_usb_offsets_v7 = {
+ 	.serdes		= 0,
+ 	.pcs		= 0x0200,
+ 	.pcs_usb	= 0x1200,
++	.pcs_aon	= 0x1400,
+ 	.tx		= 0x0e00,
+ 	.rx		= 0x1000,
+ };
+ 
+@@ -2045,8 +2053,18 @@
+ 	struct qmp_usb *qmp = phy_get_drvdata(phy);
+ 
+ 	qmp->mode = mode;
+ 
++	switch (submode) {
++	case QCOM_USB_SS_PRESENT:
++	case QCOM_USB_SS_ABSENT:
++		qmp->ss_state = submode;
++		break;
++	default:
++		qmp->ss_state = QCOM_USB_SS_UNKNOWN;
++		break;
++	}
++
+ 	return 0;
+ }
+ 
+ static const struct phy_ops qmp_usb_phy_ops = {
+@@ -2060,15 +2078,25 @@
+ {
+ 	const struct qmp_phy_cfg *cfg = qmp->cfg;
+ 	void __iomem *pcs_usb = qmp->pcs_usb ?: qmp->pcs;
+ 	void __iomem *pcs_misc = qmp->pcs_misc;
++	void __iomem *pcs_aon = qmp->pcs_aon;
+ 	u32 intr_mask;
+ 
+-	if (qmp->mode == PHY_MODE_USB_HOST_SS ||
+-	    qmp->mode == PHY_MODE_USB_DEVICE_SS)
++	/*
++	 * Use LFPS detection only when a SuperSpeed device is known to be
++	 * present. For absent or unknown state, use receiver detection.
++	 */
++	switch (qmp->ss_state) {
++	case QCOM_USB_SS_PRESENT:
+ 		intr_mask = ARCVR_DTCT_EN | ALFPS_DTCT_EN;
+-	else
++		break;
++	case QCOM_USB_SS_ABSENT:
++	case QCOM_USB_SS_UNKNOWN:
++	default:
+ 		intr_mask = ARCVR_DTCT_EN | ARCVR_DTCT_EVENT_SEL;
++		break;
++	}
+ 
+ 	/* Clear any pending interrupts status */
+ 	qphy_setbits(pcs_usb, cfg->regs[QPHY_PCS_LFPS_RXTERM_IRQ_CLEAR], IRQ_CLEAR);
+ 	/* Writing 1 followed by 0 clears the interrupt */
+@@ -2079,21 +2107,29 @@
+ 
+ 	/* Enable required PHY autonomous mode interrupts */
+ 	qphy_setbits(pcs_usb, cfg->regs[QPHY_PCS_AUTONOMOUS_MODE_CTRL], intr_mask);
+ 
+-	/* Enable i/o clamp_n for autonomous mode */
+-	if (pcs_misc && cfg->regs[QPHY_PCS_MISC_CLAMP_ENABLE])
++	/*
++	 * Enable i/o clamp_n for autonomous mode.
++	 * PHYs with a PCS_AON region use the AON clamp register.
++	 */
++	if (pcs_aon)
++		qphy_clrbits(pcs_aon, cfg->regs[QPHY_PCS_AON_CLAMP_ENABLE], CLAMP_EN);
++	else if (pcs_misc && cfg->regs[QPHY_PCS_MISC_CLAMP_ENABLE])
+ 		qphy_clrbits(pcs_misc, cfg->regs[QPHY_PCS_MISC_CLAMP_ENABLE], CLAMP_EN);
+ }
+ 
+ static void qmp_usb_disable_autonomous_mode(struct qmp_usb *qmp)
+ {
+ 	const struct qmp_phy_cfg *cfg = qmp->cfg;
+ 	void __iomem *pcs_usb = qmp->pcs_usb ?: qmp->pcs;
+ 	void __iomem *pcs_misc = qmp->pcs_misc;
++	void __iomem *pcs_aon = qmp->pcs_aon;
+ 
+ 	/* Disable i/o clamp_n on resume for normal mode */
+-	if (pcs_misc && cfg->regs[QPHY_PCS_MISC_CLAMP_ENABLE])
++	if (pcs_aon)
++		qphy_setbits(pcs_aon, cfg->regs[QPHY_PCS_AON_CLAMP_ENABLE], CLAMP_EN);
++	else if (pcs_misc && cfg->regs[QPHY_PCS_MISC_CLAMP_ENABLE])
+ 		qphy_setbits(pcs_misc, cfg->regs[QPHY_PCS_MISC_CLAMP_ENABLE], CLAMP_EN);
+ 
+ 	qphy_clrbits(pcs_usb, cfg->regs[QPHY_PCS_AUTONOMOUS_MODE_CTRL],
+ 		     ARCVR_DTCT_EN | ARCVR_DTCT_EVENT_SEL | ALFPS_DTCT_EN);
+@@ -2149,12 +2185,11 @@
+ 
+ 	return 0;
+ }
+ 
+-static const struct dev_pm_ops qmp_usb_pm_ops = {
+-	SET_RUNTIME_PM_OPS(qmp_usb_runtime_suspend,
+-			   qmp_usb_runtime_resume, NULL)
+-};
++static DEFINE_RUNTIME_DEV_PM_OPS(qmp_usb_pm_ops,
++				 qmp_usb_runtime_suspend,
++				 qmp_usb_runtime_resume, NULL);
+ 
+ static int qmp_usb_reset_init(struct qmp_usb *qmp,
+ 			      const char *const *reset_list,
+ 			      int num_resets)
+@@ -2362,8 +2397,10 @@
+ 	if (offs->pcs_usb)
+ 		qmp->pcs_usb = base + offs->pcs_usb;
+ 	if (offs->pcs_misc)
+ 		qmp->pcs_misc = base + offs->pcs_misc;
++	if (offs->pcs_aon)
++		qmp->pcs_aon = base + offs->pcs_aon;
+ 	qmp->tx = base + offs->tx;
+ 	qmp->rx = base + offs->rx;
+ 
+ 	ret = qmp_usb_clk_init(qmp);
+@@ -2540,9 +2577,9 @@
+ static struct platform_driver qmp_usb_driver = {
+ 	.probe		= qmp_usb_probe,
+ 	.driver = {
+ 		.name	= "qcom-qmp-usb-phy",
+-		.pm	= &qmp_usb_pm_ops,
++		.pm	= pm_ptr(&qmp_usb_pm_ops),
+ 		.of_match_table = qmp_usb_of_match_table,
+ 	},
+ };
+ 
+--- a/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
++++ b/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
+@@ -26,8 +26,9 @@
+ 
+ #include <drm/bridge/aux-bridge.h>
+ 
+ #include <dt-bindings/phy/phy-qcom-qmp.h>
++#include <linux/phy/phy-qcom-qmp-usb-ss.h>
+ 
+ #include "phy-qcom-qmp-common.h"
+ 
+ #include "phy-qcom-qmp.h"
+@@ -388,8 +389,9 @@
+ 	QMP_PHY_INIT_CFG(QSERDES_V8_USB43_COM_SSC_PER2, 0x02),
+ 	QMP_PHY_INIT_CFG(QSERDES_V8_USB43_COM_SYSCLK_BUF_ENABLE, 0x0a),
+ 	QMP_PHY_INIT_CFG(QSERDES_V8_USB43_COM_PLL_IVCO, 0x0f),
+ 	QMP_PHY_INIT_CFG(QSERDES_V8_USB43_COM_PLL_IVCO_MODE1, 0x0f),
++	QMP_PHY_INIT_CFG(QSERDES_V8_USB43_COM_CMN_IETRIM, 0x0a),
+ 	QMP_PHY_INIT_CFG(QSERDES_V8_USB43_COM_SYSCLK_EN_SEL, 0x1a),
+ 	QMP_PHY_INIT_CFG(QSERDES_V8_USB43_COM_LOCK_CMP_EN, 0x04),
+ 	QMP_PHY_INIT_CFG(QSERDES_V8_USB43_COM_LOCK_CMP_CFG, 0x04),
+ 	QMP_PHY_INIT_CFG(QSERDES_V8_USB43_COM_VCO_TUNE_CTRL, 0x00),
+@@ -432,8 +434,9 @@
+ 
+ static const struct qmp_phy_init_tbl glymur_usb43dp_pcs_usb_tbl[] = {
+ 	QMP_PHY_INIT_CFG(QPHY_V8_PCS_USB_LFPS_DET_HIGH_COUNT_VAL, 0xf8),
+ 	QMP_PHY_INIT_CFG(QPHY_V8_PCS_USB_RXEQTRAINING_DFE_TIME_S2, 0x07),
++	QMP_PHY_INIT_CFG(QPHY_V8_PCS_USB_POWER_STATE_CONFIG2, 0x3d),
+ };
+ 
+ static const struct qmp_phy_init_tbl glymur_usb43dp_lalb_tbl[] = {
+ 	QMP_PHY_INIT_CFG(QSERDES_V8_LALB_CLKBUF_ENABLE, 0x85),
+@@ -2679,8 +2682,10 @@
+ 	enum qmpphy_mode qmpphy_mode;
+ 
+ 	struct phy *usb_phy;
+ 	enum phy_mode phy_mode;
++	enum qcom_usb_ss_state ss_state;
++	bool sleep_usb4;
+ 	unsigned int usb_init_count;
+ 	/* The USB controller has powered the USB PHY on. */
+ 	bool usb_powered_on;
+ 
+@@ -4894,18 +4899,26 @@
+ 	struct qmp_combo *qmp = phy_get_drvdata(phy);
+ 
+ 	qmp->phy_mode = mode;
+ 
++	switch (submode) {
++	case QCOM_USB_SS_PRESENT:
++	case QCOM_USB_SS_ABSENT:
++		qmp->ss_state = submode;
++		break;
++	default:
++		qmp->ss_state = QCOM_USB_SS_UNKNOWN;
++		break;
++	}
++
+ 	return 0;
+ }
+ 
+ static int qmp_combo_reconfigure_phy(struct qmp_combo *qmp, enum qmpphy_mode new_mode)
+ {
+ 	int ret;
+ 
+-	ret = pm_runtime_resume_and_get(qmp->dev);
+-	if (ret)
+-		return ret;
++	lockdep_assert_held(&qmp->phy_mutex);
+ 
+ 	dev_dbg(qmp->dev, "qmp_combo_reconfigure_phy: switching from qmpphy mode %d to %d\n",
+ 		qmp->qmpphy_mode, new_mode);
+ 
+@@ -4941,9 +4954,8 @@
+ 	    qmp->dp_init_count)
+ 		qmp->cfg->dp_aux_init(qmp);
+ 
+ out_put:
+-	pm_runtime_put(qmp->dev);
+ 
+ 	return ret;
+ }
+ 
+@@ -4952,8 +4964,13 @@
+ 	struct qmp_combo *qmp = phy_get_drvdata(phy);
+ 	enum qmpphy_mode old_mode;
+ 	int restore_ret, ret;
+ 
++	/* Runtime resume takes phy_mutex. Take the PM reference first. */
++	PM_RUNTIME_ACQUIRE_IF_ENABLED(qmp->dev, pm);
++	if (PM_RUNTIME_ACQUIRE_ERR(&pm))
++		return PM_RUNTIME_ACQUIRE_ERR(&pm);
++
+ 	guard(mutex)(&qmp->phy_mutex);
+ 	old_mode = qmp->qmpphy_mode;
+ 
+ 	if (qmp->cfg->configure_usb4_phy && qmp->usb4_rx_eq > 0xff)
+@@ -5012,8 +5029,13 @@
+ {
+ 	struct qmp_combo *qmp = phy_get_drvdata(phy);
+ 	int ret;
+ 
++	/* Runtime resume takes phy_mutex. Take the PM reference first. */
++	PM_RUNTIME_ACQUIRE_IF_ENABLED(qmp->dev, pm);
++	if (PM_RUNTIME_ACQUIRE_ERR(&pm))
++		return PM_RUNTIME_ACQUIRE_ERR(&pm);
++
+ 	guard(mutex)(&qmp->phy_mutex);
+ 
+ 	ret = qmp_combo_usb_power_off(qmp->usb_phy);
+ 	if (ret)
+@@ -5139,13 +5161,22 @@
+ 	void __iomem *pcs_misc = qmp->pcs_misc;
+ 	void __iomem *pcs_aon = qmp->pcs_aon;
+ 	u32 intr_mask;
+ 
+-	if (qmp->phy_mode == PHY_MODE_USB_HOST_SS ||
+-	    qmp->phy_mode == PHY_MODE_USB_DEVICE_SS)
++	/*
++	 * Use LFPS detection only when a SuperSpeed device is known to be
++	 * present. For absent or unknown state, use receiver detection.
++	 */
++	switch (qmp->ss_state) {
++	case QCOM_USB_SS_PRESENT:
+ 		intr_mask = ARCVR_DTCT_EN | ALFPS_DTCT_EN;
+-	else
++		break;
++	case QCOM_USB_SS_ABSENT:
++	case QCOM_USB_SS_UNKNOWN:
++	default:
+ 		intr_mask = ARCVR_DTCT_EN | ARCVR_DTCT_EVENT_SEL;
++		break;
++	}
+ 
+ 	/* Clear any pending interrupts status */
+ 	qphy_setbits(pcs_usb, cfg->regs[QPHY_PCS_LFPS_RXTERM_IRQ_CLEAR], IRQ_CLEAR);
+ 	/* Writing 1 followed by 0 clears the interrupt */
+@@ -5197,8 +5228,9 @@
+ static int __maybe_unused qmp_combo_runtime_suspend(struct device *dev)
+ {
+ 	struct qmp_combo *qmp = dev_get_drvdata(dev);
+ 
++	guard(mutex)(&qmp->phy_mutex);
+ 	dev_vdbg(dev, "Suspending QMP phy, mode:%d\n", qmp->phy_mode);
+ 
+ 	if (!qmp->init_count || !qmp->com_powered_on) {
+ 		dev_vdbg(dev, "PHY not initialized, bailing out\n");
+@@ -5227,8 +5259,9 @@
+ {
+ 	struct qmp_combo *qmp = dev_get_drvdata(dev);
+ 	int ret = 0;
+ 
++	guard(mutex)(&qmp->phy_mutex);
+ 	dev_vdbg(dev, "Resuming QMP phy, mode:%d\n", qmp->phy_mode);
+ 
+ 	if (!qmp->init_count || !qmp->com_powered_on) {
+ 		dev_vdbg(dev, "PHY not initialized, bailing out\n");
+@@ -5281,9 +5314,26 @@
+ 			     CLAMP_EN);
+ 	return 0;
+ }
+ 
++/* A retained USB4 router owns its clocks until the noirq clamp. */
++static int __maybe_unused qmp_combo_sleep(struct device *dev)
++{
++	struct qmp_combo *qmp = dev_get_drvdata(dev);
++
++	qmp->sleep_usb4 = READ_ONCE(qmp->usb4_init_count) != 0;
++	return qmp->sleep_usb4 ? 0 : pm_runtime_force_suspend(dev);
++}
++
++static int __maybe_unused qmp_combo_wake(struct device *dev)
++{
++	struct qmp_combo *qmp = dev_get_drvdata(dev);
++
++	return qmp->sleep_usb4 ? 0 : pm_runtime_force_resume(dev);
++}
++
+ static const struct dev_pm_ops qmp_combo_pm_ops = {
++	SET_SYSTEM_SLEEP_PM_OPS(qmp_combo_sleep, qmp_combo_wake)
+ 	SET_NOIRQ_SYSTEM_SLEEP_PM_OPS(qmp_combo_suspend_noirq, qmp_combo_resume_noirq)
+ 	SET_RUNTIME_PM_OPS(qmp_combo_runtime_suspend,
+ 			   qmp_combo_runtime_resume, NULL)
+ };
+@@ -5600,8 +5650,13 @@
+ 
+ 	if (orientation == qmp->orientation || orientation == TYPEC_ORIENTATION_NONE)
+ 		return 0;
+ 
++	/* Runtime resume takes phy_mutex. Take the PM reference first. */
++	PM_RUNTIME_ACQUIRE_IF_ENABLED(qmp->dev, pm);
++	if (PM_RUNTIME_ACQUIRE_ERR(&pm))
++		return PM_RUNTIME_ACQUIRE_ERR(&pm);
++
+ 	guard(mutex)(&qmp->phy_mutex);
+ 	qmp->orientation = orientation;
+ 
+ 	/*
+@@ -5623,8 +5678,13 @@
+ 	struct qmp_combo *qmp = typec_mux_get_drvdata(mux);
+ 	enum qmpphy_mode new_mode;
+ 	unsigned int svid;
+ 
++	/* Runtime resume takes phy_mutex. Take the PM reference first. */
++	PM_RUNTIME_ACQUIRE_IF_ENABLED(qmp->dev, pm);
++	if (PM_RUNTIME_ACQUIRE_ERR(&pm))
++		return PM_RUNTIME_ACQUIRE_ERR(&pm);
++
+ 	guard(mutex)(&qmp->phy_mutex);
+ 
+ 	if (state->alt)
+ 		svid = state->alt->svid;
+@@ -6309,9 +6369,9 @@
+ static struct platform_driver qmp_combo_driver = {
+ 	.probe		= qmp_combo_probe,
+ 	.driver = {
+ 		.name	= "qcom-qmp-combo-phy",
+-		.pm	= &qmp_combo_pm_ops,
++		.pm	= pm_ptr(&qmp_combo_pm_ops),
+ 		.of_match_table = qmp_combo_of_match_table,
+ 	},
+ };
+ 
+--- a/drivers/usb/dwc3/dwc3-qcom.c
++++ b/drivers/usb/dwc3/dwc3-qcom.c
+@@ -13,13 +13,15 @@
+ #include <linux/kernel.h>
+ #include <linux/interconnect.h>
+ #include <linux/platform_device.h>
+ #include <linux/phy/phy.h>
++#include <dt-bindings/phy/phy.h>
+ #include <linux/usb/of.h>
+ #include <linux/reset.h>
+ #include <linux/iopoll.h>
+ #include <linux/usb/hcd.h>
+ #include <linux/usb.h>
++#include <linux/phy/phy-qcom-qmp-usb-ss.h>
+ #include "core.h"
+ #include "glue.h"
+ 
+ /* USB QSCRATCH Hardware registers */
+@@ -45,9 +47,9 @@
+ /* Interconnect path bandwidths in MBps */
+ #define USB_MEMORY_AVG_HS_BW MBps_to_icc(240)
+ #define USB_MEMORY_PEAK_HS_BW MBps_to_icc(700)
+ #define USB_MEMORY_AVG_SS_BW  MBps_to_icc(1000)
+-#define USB_MEMORY_PEAK_SS_BW MBps_to_icc(2500)
++#define USB_MEMORY_PEAK_SS_BW MBps_to_icc(4500)
+ #define APPS_USB_AVG_BW 0
+ #define APPS_USB_PEAK_BW MBps_to_icc(40)
+ 
+ /* Qualcomm SoCs with multiport support has up to 4 ports */
+@@ -65,8 +67,9 @@
+ 	int			dp_hs_phy_irq;
+ 	int			dm_hs_phy_irq;
+ 	int			ss_phy_irq;
+ 	enum usb_device_speed	usb2_speed;
++	enum qcom_usb_ss_state  ss_state;
+ };
+ 
+ struct dwc3_qcom {
+ 	struct device		*dev;
+@@ -86,8 +89,9 @@
+ 	struct icc_path		*icc_path_ddr;
+ 	struct icc_path		*icc_path_apps;
+ 
+ 	enum usb_role		current_role;
++	bool			has_eusb2_phy;
+ 
+ 	/*
+ 	 * Serialises the role-switch QSCRATCH update with clock gating. A role
+ 	 * change while the glue is suspended is applied when it resumes.
+@@ -262,8 +266,36 @@
+ 
+ 	return udev->speed;
+ }
+ 
++static enum qcom_usb_ss_state dwc3_qcom_read_ss_state(struct dwc3_qcom *qcom, int port_index)
++{
++	struct usb_device *udev;
++	struct usb_hcd __maybe_unused *hcd, *usb3_hcd;
++	struct dwc3 *dwc = &qcom->dwc;
++
++	/*
++	 * FIXME: Fix this layering violation.
++	 */
++	hcd = platform_get_drvdata(dwc->xhci);
++	if (!hcd)
++		return QCOM_USB_SS_ABSENT;
++
++#ifdef CONFIG_USB
++	usb3_hcd = hcd->shared_hcd ? hcd->shared_hcd : hcd;
++	if (!usb3_hcd->self.root_hub)
++		return QCOM_USB_SS_ABSENT;
++
++	udev = usb_hub_find_child(usb3_hcd->self.root_hub, port_index + 1);
++#else
++	udev = NULL;
++#endif
++	if (!udev)
++		return QCOM_USB_SS_ABSENT;
++
++	return udev->speed >= USB_SPEED_SUPER ? QCOM_USB_SS_PRESENT : QCOM_USB_SS_ABSENT;
++}
++
+ static void dwc3_qcom_enable_wakeup_irq(int irq, unsigned int polarity)
+ {
+ 	int ret;
+ 
+@@ -288,45 +320,65 @@
+ 	disable_irq_wake(irq);
+ 	disable_irq_nosync(irq);
+ }
+ 
+-static void dwc3_qcom_disable_port_interrupts(struct dwc3_qcom_port *port)
++static void dwc3_qcom_disable_port_interrupts(struct dwc3_qcom *qcom, int port_index)
+ {
++	struct dwc3_qcom_port *port = &qcom->ports[port_index];
++
+ 	dwc3_qcom_disable_wakeup_irq(port->qusb2_phy_irq);
+ 
+ 	if (port->usb2_speed == USB_SPEED_LOW) {
+-		dwc3_qcom_disable_wakeup_irq(port->dm_hs_phy_irq);
++		if (qcom->has_eusb2_phy)
++			dwc3_qcom_disable_wakeup_irq(port->dp_hs_phy_irq);
++		else
++			dwc3_qcom_disable_wakeup_irq(port->dm_hs_phy_irq);
+ 	} else if ((port->usb2_speed == USB_SPEED_HIGH) ||
+ 			(port->usb2_speed == USB_SPEED_FULL)) {
+-		dwc3_qcom_disable_wakeup_irq(port->dp_hs_phy_irq);
++		if (qcom->has_eusb2_phy)
++			dwc3_qcom_disable_wakeup_irq(port->dm_hs_phy_irq);
++		else
++			dwc3_qcom_disable_wakeup_irq(port->dp_hs_phy_irq);
+ 	} else {
+ 		dwc3_qcom_disable_wakeup_irq(port->dp_hs_phy_irq);
+ 		dwc3_qcom_disable_wakeup_irq(port->dm_hs_phy_irq);
+ 	}
+ 
+ 	dwc3_qcom_disable_wakeup_irq(port->ss_phy_irq);
+ }
+ 
+-static void dwc3_qcom_enable_port_interrupts(struct dwc3_qcom_port *port)
++static void dwc3_qcom_enable_port_interrupts(struct dwc3_qcom *qcom, int port_index)
+ {
++	struct dwc3_qcom_port *port = &qcom->ports[port_index];
++
+ 	dwc3_qcom_enable_wakeup_irq(port->qusb2_phy_irq, 0);
+ 
+ 	/*
+ 	 * Configure DP/DM line interrupts based on the USB2 device attached to
+-	 * the root hub port. When HS/FS device is connected, configure the DP line
+-	 * as falling edge to detect both disconnect and remote wakeup scenarios. When
+-	 * LS device is connected, configure DM line as falling edge to detect both
+-	 * disconnect and remote wakeup. When no device is connected, configure both
+-	 * DP and DM lines as rising edge to detect HS/HS/LS device connect scenario.
++	 * the root hub port. For non-eUSB2 targets, when HS/FS device is connected,
++	 * configure the DP line as falling edge to detect disconnect and remote
++	 * wakeup. When LS device is connected, configure the DM line as falling edge
++	 * for the same. For eUSB2 targets, the lines are swapped and rising edge is
++	 * used: DP line for LS and DM line for HS/FS device detection. When no
++	 * device is connected, configure both DP and DM lines as rising edge to
++	 * detect HS/FS/LS device connect scenario.
+ 	 */
+ 
+ 	if (port->usb2_speed == USB_SPEED_LOW) {
+-		dwc3_qcom_enable_wakeup_irq(port->dm_hs_phy_irq,
+-					    IRQ_TYPE_EDGE_FALLING);
++		if (qcom->has_eusb2_phy)
++			dwc3_qcom_enable_wakeup_irq(port->dp_hs_phy_irq,
++						    IRQ_TYPE_EDGE_RISING);
++		else
++			dwc3_qcom_enable_wakeup_irq(port->dm_hs_phy_irq,
++						    IRQ_TYPE_EDGE_FALLING);
+ 	} else if ((port->usb2_speed == USB_SPEED_HIGH) ||
+ 			(port->usb2_speed == USB_SPEED_FULL)) {
+-		dwc3_qcom_enable_wakeup_irq(port->dp_hs_phy_irq,
+-					    IRQ_TYPE_EDGE_FALLING);
++		if (qcom->has_eusb2_phy)
++			dwc3_qcom_enable_wakeup_irq(port->dm_hs_phy_irq,
++						    IRQ_TYPE_EDGE_RISING);
++		else
++			dwc3_qcom_enable_wakeup_irq(port->dp_hs_phy_irq,
++						    IRQ_TYPE_EDGE_FALLING);
+ 	} else {
+ 		dwc3_qcom_enable_wakeup_irq(port->dp_hs_phy_irq,
+ 					    IRQ_TYPE_EDGE_RISING);
+ 		dwc3_qcom_enable_wakeup_irq(port->dm_hs_phy_irq,
+@@ -340,17 +392,17 @@
+ {
+ 	int i;
+ 
+ 	for (i = 0; i < qcom->num_ports; i++)
+-		dwc3_qcom_disable_port_interrupts(&qcom->ports[i]);
++		dwc3_qcom_disable_port_interrupts(qcom, i);
+ }
+ 
+ static void dwc3_qcom_enable_interrupts(struct dwc3_qcom *qcom)
+ {
+ 	int i;
+ 
+ 	for (i = 0; i < qcom->num_ports; i++)
+-		dwc3_qcom_enable_port_interrupts(&qcom->ports[i]);
++		dwc3_qcom_enable_port_interrupts(qcom, i);
+ }
+ 
+ static int dwc3_qcom_suspend(struct dwc3_qcom *qcom, bool wakeup)
+ {
+@@ -376,10 +428,16 @@
+ 	 * The role is stable during suspend as role switching is done from a
+ 	 * freezable workqueue.
+ 	 */
+ 	if (dwc3_qcom_is_host(qcom) && wakeup) {
+-		for (i = 0; i < qcom->num_ports; i++)
++		for (i = 0; i < qcom->num_ports; i++) {
+ 			qcom->ports[i].usb2_speed = dwc3_qcom_read_usb2_speed(qcom, i);
++			if (i >= DWC3_USB3_MAX_PORTS || !qcom->dwc.usb3_generic_phy[i])
++				continue;
++			qcom->ports[i].ss_state = dwc3_qcom_read_ss_state(qcom, i);
++			phy_set_mode_ext(qcom->dwc.usb3_generic_phy[i], PHY_MODE_USB_HOST,
++					 qcom->ports[i].ss_state);
++		}
+ 		dwc3_qcom_enable_interrupts(qcom);
+ 	}
+ 
+ 	qcom->is_suspended = true;
+@@ -746,8 +804,9 @@
+ 	struct resource		*r;
+ 	int			ret;
+ 	bool			ignore_pipe_clk;
+ 	bool			wakeup_source;
++	struct phy		*phy;
+ 
+ 	qcom = devm_kzalloc(&pdev->dev, sizeof(*qcom), GFP_KERNEL);
+ 	if (!qcom)
+ 		return -ENOMEM;
+@@ -813,8 +872,19 @@
+ 				"qcom,select-utmi-as-pipe-clk");
+ 	if (ignore_pipe_clk)
+ 		dwc3_qcom_select_utmi_clk(qcom);
+ 
++	phy = devm_of_phy_get_by_index(dev, dev->of_node, 0);
++	if (IS_ERR(phy)) {
++		if (PTR_ERR(phy) != -ENODEV) {
++			ret = dev_err_probe(dev, PTR_ERR(phy),
++					    "failed to get usb2 phy\n");
++			goto clk_disable;
++		}
++		phy = NULL;
++	}
++	qcom->has_eusb2_phy = (phy_get_type(phy) == PHY_TYPE_EUSB2);
++
+ 	qcom->mode = usb_get_dr_mode(dev);
+ 
+ 	if (qcom->mode == USB_DR_MODE_HOST) {
+ 		qcom->current_role = USB_ROLE_HOST;
