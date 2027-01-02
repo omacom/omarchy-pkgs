@@ -565,6 +565,34 @@ class WorldSimTests(unittest.TestCase):
             self.assertEqual(down, {"omarchy/alpha", "omarchy/beta"}, f"got: {res['failures']}")
 
 
+    def test_forward_only_shadow_transitions(self) -> None:
+        """Changing repository priority must not move the selected package backwards."""
+        before, after = self.tmp / "before", self.tmp / "after"
+
+        def pkg(name, version):
+            return {"name": name, "version": version, "arch": "aarch64"}
+
+        for d in (before, after):
+            make_repo_db(d / "core.db", [])
+            make_repo_db(d / "alarm.db", [])
+            make_repo_db(d / "extra.db", [
+                pkg("btop", "1.4.8-1"), pkg("new-shadow", "1:1.0-1"),
+                pkg("caught-up", "1.0-1"), pkg("ahead", "2.0-1"),
+                pkg("official-only", "2.0-1" if d == before else "1.0-1"),
+            ])
+        make_repo_db(before / "omarchy.db", [
+            pkg("btop", "1.4.8-1.4"), pkg("retired", "1.0-1"),
+            pkg("caught-up", "1.0-1"), pkg("ahead", "1.0-1"),
+        ])
+        make_repo_db(after / "omarchy.db", [pkg("new-shadow", "2.0-1")])
+        rc, res, err = run_sim("--arch", "aarch64", "--before-dir", str(before), "--after-dir", str(after),
+                               "--pkgbuilds-dir", str(self.meta_dir), "--skip-files")
+        self.assertEqual(rc, 1, f"expected effective downgrades: err={err} res={res}")
+        self.assertEqual({f["key"] for f in res["failures"]}, {
+            "version-downgrade:btop:1.4.8-1.4->1.4.8-1",
+            "version-downgrade:new-shadow:1:1.0-1->2.0-1",
+        })
+
     def test_14_soname_patch_bump_passes_and_lib32_cannot_mask_lib64(self) -> None:
         """Backing patch-version bumps with surviving SONAME prefix pass; lib32 cannot mask a dropped usr/lib SONAME."""
         with tempfile.TemporaryDirectory() as td:
