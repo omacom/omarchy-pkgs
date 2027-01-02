@@ -1,0 +1,277 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Kevin McCarthy <me@kevinmccarthy.org>
+Date: Wed, 30 Dec 2026 17:10:00 -0500
+Subject: [PATCH] thunderbolt: qcom: fix USB4 v2 DP autonomous link training
+
+On Thunderbolt 5 / USB4 v2 docks (Intel JHL9480 Barlow Ridge, tested on a
+CalDigit TS5 Plus), DisplayPort tunneling link training timed out with
+-110 ("DP FIFO stopped after error -110") after receiving a single
+8b10b_STATUS_CR_DONE (0x1d) packet.
+
+Two protocol issues in the Glymur DP IN driver caused this deadlock:
+
+1. qcom_usb4_dp_negotiate_caps() sent the 0-based revision index (0x03,
+   reserved in USB4 DP tunneling) instead of the raw DPCD revision byte
+   caps[DP_DPCD_REV] (0x14) in SET_CMN_DPRX (0x13).
+2. During autonomous SET_LINK (0x01) training, Barlow Ridge sends
+   8b10b_STATUS_CR_DONE (0x1d) once clock recovery succeeds on all lanes
+   and waits for DP IN clock synchronization before completing channel
+   equalization and replying with SET_LINK (0x01) (USB4 2.0 section
+   10.4.10.2.1-2). The driver previously requested clock sync only after
+   receiving SET_LINK (0x01).
+
+Fix SET_CMN_DPRX to transmit caps[DP_DPCD_REV], program the new link
+rate and lane count into 0x84074 before the training SET_LINK control
+request, start clock sync immediately upon receiving a valid 0x1d
+STATUS_CR_DONE (keeping a fallback clock-sync trigger on direct SET_LINK
+completion for older DP OUT adapters that do not emit 0x1d), enforce the
+USB4 tDPSetConfigGap (>= 50 us) in dp_control(), allow up to 2 s for
+autonomous SET_LINK training while keeping the 100 ms timeout for other
+control packets, and clear stale receiver DP_DSC_ENABLE (propagating any
+write error) when preparing an uncompressed stream.
+
+Tested on ASUS Zenbook A14 (UX3407NA, Glymur) with CalDigit TS5 Plus
+(Barlow Ridge, NVM 64.c1) on both USB-C ports: 0x1d arrives at +5-6 ms
+and SET_LINK completion (00 01 f9 f4) returns in 22-23 ms.
+
+Signed-off-by: Kevin McCarthy <me@kevinmccarthy.org>
+---
+--- a/drivers/thunderbolt/qcom-usb4-dp-link.c
++++ b/drivers/thunderbolt/qcom-usb4-dp-link.c
+@@ -76,12 +76,13 @@
+ 			      qcom_usb4_dp_control_fn control, void *ctx)
+ {
+ 	u8 caps[DP_RECEIVER_CAP_SIZE], tx[4] = {};
+-	u32 local, common, revision, lanes;
++	u32 local, remote, init_common, common, revision, lanes;
+ 	int rate, ret;
+ 
+ 	local = readl(router + DP_LOCAL);
+-	common = intersect(local, readl(router + DP_REMOTE),
+-			   readl(router + DP_COMMON));
++	remote = readl(router + DP_REMOTE);
++	init_common = readl(router + DP_COMMON);
++	common = intersect(local, remote, init_common);
+ 	writel(common, router + DP_COMMON_WRITE);
+ 	ret = drm_dp_dpcd_read(aux, DP_DPCD_REV, caps, sizeof(caps));
+ 	if (ret != sizeof(caps))
+@@ -111,7 +112,7 @@
+ 	writel(common, router + DP_COMMON_WRITE);
+ 
+ 	/* Tell the far adapter the receiver revision. This has TX completion only. */
+-	tx[0] = revision;
++	tx[0] = caps[DP_DPCD_REV];
+ 	tx[1] = 0x13;
+ 	tx[2] = link_byte(common, field(common, GENMASK(11, 8)),
+ 			  1U << field(common, GENMASK(14, 12)));
+@@ -119,6 +120,8 @@
+ 	if (ret)
+ 		return ret;
+ 	writel(common | BIT(31), router + DP_COMMON_WRITE);
++	pr_debug("qcom-usb4-dp: caps local=%#x remote=%#x init_common=%#x final_common=%#x dpcd_rev=%#x\n",
++		 local, remote, init_common, (u32)(common | BIT(31)), caps[0]);
+ 	return 0;
+ }
+ 
+@@ -215,15 +218,17 @@
+ 
+ 	/*
+ 	 * Request link down before startup training. With LC=LR=0 there is
+-	 * no training result; control() waits for control completion.
++	 * no training result; control() waits for control completion and
++	 * enforces tDPSetConfigGap before the next request.
+ 	 */
+ 	tx[1] = 1;
+ 	tx[2] = link_byte(common, 0, 0);
+ 	ret = control(ctx, tx, NULL);
+ 	if (ret)
+ 		return ret;
+-	/* Respect the SET_CONFIG minimum gap before the next request. */
+-	usleep_range(50, 100);
++
++	/* Program the new link rate and lane count before clock sync can start. */
++	update(router, 0x84074, 0xf07, (rate << 8) | lanes);
+ 
+ 	/* Mode zero: the DP OUT adapter trains its physical link itself.
+ 	 * Its matching SET_LINK response reports completed receiver training.
+@@ -233,13 +238,18 @@
+ 	ret = control(ctx, tx, rx);
+ 	if (ret)
+ 		return ret;
+-	if (rx[1] != tx[1] || rx[0] || ((rx[2] ^ tx[2]) & 0x2f))
++	if (rx[1] != tx[1] || rx[0] || ((rx[2] ^ tx[2]) & 0x2f)) {
++		pr_err("qcom-usb4-dp: unexpected SET_LINK reply %*ph for tx %*ph\n",
++		       4, rx, 4, tx);
+ 		return -EREMOTEIO;
+-	update(router, 0x84074, 0xf07, (rate << 8) | lanes);
++	}
++	pr_debug("qcom-usb4-dp: SET_LINK completed rx=%*ph (tx=%*ph), polling clock sync\n",
++		 4, rx, 4, tx);
+ 
+-	/* Request clock sync, wait for status bit 3, acknowledge. */
+-	writel(BIT(3), router + DP_ACK);
+-	update(router, 0x8400c, BIT(0), BIT(0));
++	/*
++	 * Clock sync was started on STATUS_CR_DONE (0x1d), or on SET_LINK
++	 * completion if the DP OUT adapter did not send 0x1d.
++	 */
+ 	ret = readl_poll_timeout(router + DP_STATUS, value, value & BIT(3), 100, 36000);
+ 	if (ret) {
+ 		pr_err("qcom-usb4-dp: clock-sync ACK timed out (%#x)\n", value);
+--- a/drivers/thunderbolt/qcom-usb4-dp.c
++++ b/drivers/thunderbolt/qcom-usb4-dp.c
+@@ -62,7 +62,8 @@
+ #define DP_PACKET_AUX		0
+ #define DP_PACKET_CONTROL	2
+ #define DP_FIFO_TIMEOUT_US	100000
+-#define DP_FIFO_MAX_PACKETS	32
++#define DP_CONTROL_TIMEOUT_US	2000000
++#define DP_FIFO_MAX_PACKETS	64
+ #define DP_MAILBOX_POLL_MS	2
+ #define DP_CAPS_POLL_MS		20
+ #define DP_CAPS_MAX_POLLS	500
+@@ -162,6 +163,11 @@
+ 	mb();
+ 	writel(1, base + DP_FIFO_RX_CONSUME);
+ 	writel(DP_IRQ_RX_READY, base + DP_IRQ_CLEAR);
++	if (!ret && *type == DP_PACKET_CONTROL)
++		dev_dbg(dp->dev, "DP CTRL RX %*ph hdr=%#x fifo=%#x->%#x irq=%#x\n",
++			4, payload, header, status,
++			readl(base + DP_FIFO_RX_STATUS),
++			readl(base + DP_IRQ_STATUS));
+ 	return ret;
+ }
+ 
+@@ -206,30 +212,76 @@
+ 				  status & DP_IRQ_TX_DONE, 100, DP_FIFO_TIMEOUT_US);
+ }
+ 
++static void dp_start_clock_sync(void __iomem *router)
++{
++	writel(BIT(3), router + 0x83158);
++	writel(readl(router + 0x8400c) | BIT(0), router + 0x8400c);
++}
++
+ static int dp_fifo_wait(struct qcom_usb4_dp *dp, unsigned int wanted_type,
+-			int wanted_opcode, u8 payload[20], unsigned int *count)
++			const u8 *tx, u8 p[20], unsigned int *count)
+ {
+-	unsigned long deadline = jiffies + usecs_to_jiffies(DP_FIFO_TIMEOUT_US);
++	void __iomem *r = dp->router;
++	bool train = tx && tx[1] == 1;
++	bool cr = false;
++	unsigned long start = jiffies;
++	unsigned long timeout_us = train ? DP_CONTROL_TIMEOUT_US : DP_FIFO_TIMEOUT_US;
++	unsigned long end = start + usecs_to_jiffies(timeout_us);
+ 	unsigned int type, packets = 0;
+ 	int ret;
+ 
+ 	do {
+-		ret = dp_fifo_rx(dp, &type, payload, count);
++		ret = dp_fifo_rx(dp, &type, p, count);
+ 		if (ret == -EAGAIN) {
+ 			usleep_range(100, 200);
+ 			continue;
+ 		}
+ 		if (ret)
+ 			return ret;
+-		if (type == wanted_type &&
+-		    (wanted_type == DP_PACKET_AUX || payload[1] == wanted_opcode))
++		if (type == DP_PACKET_AUX)
++			return type == wanted_type ? 0 : -EPROTO;
++		if (train && (p[1] == 2 || p[1] == 3)) {
++			dev_err(dp->dev, "DP training failure packet %*ph (+%u ms)\n",
++				4, p, jiffies_to_msecs(jiffies - start));
++			return -EREMOTEIO;
++		}
++		if (train && p[1] == 0x1d) {
++			u32 mask = BIT((tx[2] >> 1) & 7) - 1;
++
++			if (((p[2] ^ tx[2]) & 0x2f) ||
++			    (p[0] & (BIT(7) | mask)) != mask) {
++				dev_err(dp->dev, "DP CR_DONE failed/mismatch %*ph (tx=%*ph)\n",
++					4, p, 4, tx);
++				return -EREMOTEIO;
++			}
++			if (!cr) {
++				dev_dbg(dp->dev, "DP CR_DONE %*ph (+%u ms); starting clock sync\n",
++					4, p, jiffies_to_msecs(jiffies - start));
++				dp_start_clock_sync(r);
++				cr = true;
++			}
++		}
++		if (tx && p[1] == tx[1]) {
++			if (train && !cr && !p[0] && !((p[2] ^ tx[2]) & 0x2f)) {
++				/*
++				 * Fallback for DP OUT adapters that report SET_LINK
++				 * completion without an intermediate STATUS_CR_DONE.
++				 */
++				dp_start_clock_sync(r);
++			}
++			dev_dbg(dp->dev, "DP CTRL matched op=%#x rx=%*ph in %u ms (cr=%d)\n",
++				tx[1], 4, p, jiffies_to_msecs(jiffies - start), cr);
+ 			return 0;
+-		if (type != DP_PACKET_CONTROL || !dp_known_control(payload))
++		}
++		if (!dp_known_control(p))
+ 			return -EPROTO;
+-		dev_dbg(dp->dev, "DP control while waiting: %*ph\n", 4, payload);
+ 		if (++packets >= DP_FIFO_MAX_PACKETS)
+ 			return -EOVERFLOW;
+-	} while (time_before(jiffies, deadline));
++	} while (time_before(jiffies, end));
++
++	dev_err(dp->dev, "DP CTRL timeout op=%#x cr=%d irq=%#x fifo=%#x (%u ms)\n",
++		tx ? tx[1] : 0, cr, readl(r + 0x83154), readl(r + 0x83044),
++		jiffies_to_msecs(jiffies - start));
+ 	return -ETIMEDOUT;
+ }
+ 
+@@ -267,15 +319,18 @@
+ 	/*
+ 	 * Control completion is cleared and waited for separately from TX.
+ 	 * Clear the prior completion before submission; AUX keeps its own path.
++	 * Respect USB4 tDPSetConfigGap (>= 50 us) between consecutive control packets.
+ 	 */
++	usleep_range(60, 100);
+ 	writel(DP_IRQ_CONTROL_DONE, base + DP_IRQ_CLEAR);
++	dev_dbg(dp->dev, "DP CTRL TX %*ph (expect_rx=%d)\n", 4, tx, !!rx);
+ 	ret = dp_fifo_tx(dp, DP_PACKET_CONTROL, tx, 4);
+ 	if (!ret)
+ 		ret = readl_poll_timeout(base + DP_IRQ_STATUS, status,
+ 					 status & DP_IRQ_CONTROL_DONE,
+ 					 100, DP_FIFO_TIMEOUT_US);
+ 	if (!ret && rx) {
+-		ret = dp_fifo_wait(dp, DP_PACKET_CONTROL, tx[1], payload, &count);
++		ret = dp_fifo_wait(dp, DP_PACKET_CONTROL, tx, payload, &count);
+ 		if (!ret)
+ 			memcpy(rx, payload, 4);
+ 	}
+@@ -331,7 +386,7 @@
+ 	ret = dp_fifo_tx(dp, DP_PACKET_AUX, tx, tx_count);
+ 	if (ret)
+ 		goto fault;
+-	ret = dp_fifo_wait(dp, DP_PACKET_AUX, 0, rx, &count);
++	ret = dp_fifo_wait(dp, DP_PACKET_AUX, NULL, rx, &count);
+ 	if (ret)
+ 		goto fault;
+ 	/* This FIFO carries the raw AUX reply byte, whose reply code is the
+@@ -436,6 +491,18 @@
+ 	int ret;
+ 
+ 	/* Receiver readiness may survive a previous stream or a host reset. */
++	if (!enable) {
++		u8 dsc = 0;
++
++		if (!drm_dp_dpcd_read_byte(&dp->aux, DP_DSC_ENABLE, &dsc) &&
++		    (dsc & DP_DECOMPRESSION_EN)) {
++			dev_dbg(dp->dev, "DP clearing stale DP_DSC_ENABLE (%#x)\n", dsc);
++			ret = drm_dp_dpcd_write_byte(&dp->aux, DP_DSC_ENABLE,
++						     dsc & ~DP_DECOMPRESSION_EN);
++			if (ret)
++				return ret;
++		}
++	}
+ 	ret = drm_dp_dpcd_read_byte(&dp->aux, DP_FEC_CONFIGURATION, &ready);
+ 	if (ret)
+ 		return ret;
