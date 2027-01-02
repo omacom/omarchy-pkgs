@@ -10,6 +10,10 @@ Automatic upstream version bumps are held (`sync: false`) because `omarchy-hyprl
 
 `dpms-release-sampled-buffers.patch` fences and releases the client buffers that a snapshot (`FULL_FAKE`) or aborted render sampled right away, instead of parking them for the next presented frame. Since 0.57.0 nothing else releases them, and with every output DPMS-off on the DRM backend no frame comes, so clients don't get those buffers back until wake. Locking a laptop with its lid closed for a day kept about 6 GB of dmabufs in Hyprland (omacom/omarchy#10612). It isn't upstream yet; drop it once the selected release releases these buffers without a presented frame.
 
+## Rotation without a modeset
+
+`notify-soft-output-change.patch` sends updated output geometry to existing Wayland clients when a monitor rule rotates the screen without a modeset. Otherwise an on-screen keyboard started in portrait can keep reserving its portrait height in landscape until the keyboard process restarts. Drop the patch when the packaged release includes the [upstream change](https://github.com/hyprwm/Hyprland/commit/49b566a9780413a2498b7e8b925337ddb41a41a7).
+
 ## Pointer focus through a press
 
 `held-pointer-without-keyboard-focus.patch` keeps a pressed surface's pointer focus until the button is released, whether or not anything holds keyboard focus. Upstream keeps it only while some surface has keyboard focus, so on an empty workspace a drag that starts on a layer surface ends the moment the pointer leaves it: Hyprland hit-tests every motion afresh and hands the pointer to whatever is underneath. Omarchy's bar needs its drags to leave its strip (a widget pulled off the bar is removed, and the bar is dragged to another edge), and without this it had to keep a transparent surface over its whole screen, about 155 MiB of VRAM per 4K screen. The requirement arrived as an incidental check in the 2024 wl-data-device rewrite; drop the patch once upstream holds an implicit grab without keyboard focus.
