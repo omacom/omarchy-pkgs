@@ -376,6 +376,58 @@ class OrchestrationTests(unittest.TestCase):
         self.assertEqual(nu_pb.read_text(encoding="utf-8"), nu_orig)
         self.assertEqual(lib32_pb.read_text(encoding="utf-8"), lib32_orig)
 
+    def test_hourly_fast_ring_shadowed_hook_ignores_official_pkgrel(self):
+        root = self.root / "fast-shadow"
+        pkgbuilds = root / "pkgbuilds"
+        (root / "release").mkdir(parents=True)
+        (root / "release/shadowed-packages.txt").write_text("browser\nselfwriter\n", encoding="utf-8")
+
+        def make_db(dest: Path, version: str) -> Path:
+            with tarfile.open(dest, "w:gz") as tf:
+                for name in ("browser", "selfwriter"):
+                    desc = f"%NAME%\n{name}\n\n%VERSION%\n{version}\n".encode()
+                    info = tarfile.TarInfo(f"{name}-{version}/desc")
+                    info.size = len(desc)
+                    tf.addfile(info, io.BytesIO(desc))
+            return dest
+
+        class FakeFetcher:
+            def __init__(self, db_path: Path) -> None:
+                self.db_path = db_path
+
+            def file(self, url: str) -> Path:
+                return self.db_path
+
+        def run(name: str, db: Path) -> tuple[int, str]:
+            err = io.StringIO()
+            runner = su.SyncRunner(pkgbuilds, "all", FakeFetcher(db), dict(os.environ))
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                runner.sync_package(name)
+            return runner.failed, err.getvalue()
+
+        meta = {"source": "local", "release_ring": "fast", "auto_merge": True}
+        recipe = "pkgname={}\npkgver=1.0\npkgrel=3\narch=('x86_64')\nsha256sums=('" + "a" * 64 + "')\n"
+        release = json.dumps({"pkgver": "2.0", "sha256sums": {"any": ["b" * 64]}})
+        hooks = {
+            "browser": f"#!/bin/bash\necho '{release}'\n",
+            "selfwriter": "#!/bin/bash\nsed -i -e 's/^pkgver=.*/pkgver=2.0/' -e 's/^pkgrel=.*/pkgrel=1/' PKGBUILD\necho '{}'\n",
+        }
+        same_db = make_db(root / "same.db", "2.0-2")
+        newer_db = make_db(root / "newer.db", "2.1-1")
+        for name, hook in hooks.items():
+            with self.subTest(name=name):
+                orig = recipe.format(name)
+                pb = write_pkg(pkgbuilds, name, orig, meta, hook=hook) / "PKGBUILD"
+                self.assertEqual(run(name, same_db), (0, ""))
+                self.assertEqual(su.read_pkgbuild_scalar(pb, "pkgver"), "2.0")
+                self.assertEqual(su.read_pkgbuild_scalar(pb, "pkgrel"), "1")
+
+                pb.write_text(orig, encoding="utf-8")
+                failed, err = run(name, newer_db)
+                self.assertEqual(failed, 1)
+                self.assertIn("behind official 2.1-1", err)
+                self.assertEqual(pb.read_text(encoding="utf-8"), orig)
+
 
 class NetrcTests(unittest.TestCase):
     def setUp(self):

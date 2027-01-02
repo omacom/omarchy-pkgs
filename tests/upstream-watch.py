@@ -1084,6 +1084,28 @@ class P1WatchImprovementsTests(unittest.TestCase):
             self.assertEqual(w.scalar(w.read_recipe(unshadowed / 'PKGBUILD'), 'pkgrel'), '1')
             self.assertFalse(any(u.endswith('.db') for u in ff.urls))
 
+            # 7. Hourly fast-ring recipes ignore the official pkgrel but still reject a newer official pkgver
+            watch = {'watch': {'github': 'owner/demo', 'pattern': r'v(?P<version>[0-9.]+)'}}
+            fast = {'source': 'local', 'release_ring': 'fast', 'auto_merge': True, 'upstream': watch}
+            meta = pkg / '.omarchy/package.json'
+            meta.write_text(json.dumps(fast))
+            (pkg / 'PKGBUILD').write_text(orig.replace('pkgrel=1', 'pkgrel=3'))
+            res = w.sync(pkg, FakeFetch(x86_db, empty_db))
+            self.assertEqual(res['status'], 'updated')
+            after = w.read_recipe(pkg / 'PKGBUILD')
+            self.assertEqual((w.scalar(after, 'pkgver'), w.scalar(after, 'pkgrel')), ('2.0.0', '1'))
+            (pkg / 'PKGBUILD').write_text(orig)
+            with self.assertRaisesRegex(ValueError, 'behind official 2.1.0-1'):
+                w.sync(pkg, FakeFetch(stale_db, empty_db))
+            self.assertEqual((pkg / 'PKGBUILD').read_text(), orig)
+
+            # 8. Every other combination keeps lifting pkgrel
+            for partial in ({**fast, 'auto_merge': False}, {k: v for k, v in fast.items() if k != 'release_ring'}):
+                meta.write_text(json.dumps(partial))
+                (pkg / 'PKGBUILD').write_text(orig)
+                self.assertEqual(w.sync(pkg, FakeFetch(x86_db, empty_db))['status'], 'updated')
+                self.assertEqual(w.scalar(w.read_recipe(pkg / 'PKGBUILD'), 'pkgrel'), '3')
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
