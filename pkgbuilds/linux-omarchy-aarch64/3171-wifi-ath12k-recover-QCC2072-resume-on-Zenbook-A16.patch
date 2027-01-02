@@ -1,0 +1,171 @@
+Subject: [PATCH] wifi: ath12k: recover a failed QCC2072 resume on the Zenbook A16
+
+Limit the firmware startup wait during system resume to ten seconds
+on this combination of board and radio. Skip waiting for a restart
+when power-up failed. Queue a PCI rescan after thaw on a failed
+resume. Keep the normal timeout for initial probe and other boards.
+
+---
+--- a/drivers/net/wireless/ath/ath12k/pci.h
++++ b/drivers/net/wireless/ath/ath12k/pci.h
+@@ -136,8 +136,10 @@
+ 	const struct ath12k_pci_device_family_ops *device_family_ops;
+ 	const struct ath12k_pci_reg_base *reg_base;
+ 
+ 	u32 window_reg_addr;
++	int a16_resume_error;
++	bool a16_resuming;
+ };
+ 
+ struct ath12k_pci_driver {
+ 	const char *name;
+--- a/drivers/net/wireless/ath/ath12k/mhi.c
++++ b/drivers/net/wireless/ath/ath12k/mhi.c
+@@ -13,8 +13,9 @@
+ #include "mhi.h"
+ #include "pci.h"
+ 
+ #define MHI_TIMEOUT_DEFAULT_MS	90000
++#define MHI_TIMEOUT_A16_RESUME_MS	10000
+ #define OTP_INVALID_BOARD_ID	0xFFFF
+ #define OTP_VALID_DUALMAC_BOARD_ID_MASK		0x1000
+ #define MHI_CB_INVALID	0xff
+ 
+@@ -482,21 +483,18 @@
+ int ath12k_mhi_start(struct ath12k_pci *ab_pci)
+ {
+ 	int ret;
+ 
+-	ab_pci->mhi_ctrl->timeout_ms = MHI_TIMEOUT_DEFAULT_MS;
++	ab_pci->mhi_ctrl->timeout_ms = ab_pci->a16_resuming ?
++		MHI_TIMEOUT_A16_RESUME_MS : MHI_TIMEOUT_DEFAULT_MS;
+ 
+ 	ret = ath12k_mhi_set_state(ab_pci, ATH12K_MHI_INIT);
+ 	if (ret)
+ 		goto out;
+ 
+ 	ret = ath12k_mhi_set_state(ab_pci, ATH12K_MHI_POWER_ON);
+-	if (ret)
+-		goto out;
+-
+-	return 0;
+-
+ out:
++	ab_pci->mhi_ctrl->timeout_ms = MHI_TIMEOUT_DEFAULT_MS;
+ 	return ret;
+ }
+ 
+ void ath12k_mhi_stop(struct ath12k_pci *ab_pci, bool is_suspend)
+--- a/drivers/net/wireless/ath/ath12k/pci.c
++++ b/drivers/net/wireless/ath/ath12k/pci.c
+@@ -6,8 +6,9 @@
+ 
+ #include <linux/module.h>
+ #include <linux/interrupt.h>
+ #include <linux/msi.h>
++#include <linux/of.h>
+ #include <linux/pci.h>
+ #include <linux/time.h>
+ #include <linux/vmalloc.h>
+ 
+@@ -1774,16 +1775,80 @@
+ 
+ 	return ret;
+ }
+ 
++static bool ath12k_pci_is_zenbook_a16(struct ath12k_base *ab)
++{
++	return ab->hw_rev == ATH12K_HW_QCC2072_HW10 &&
++	       of_machine_is_compatible("asus,zenbook-a16-ux3607oa");
++}
++
++struct ath12k_pci_rescan {
++	struct pci_dev *pdev;
++	struct work_struct work;
++};
++
++static void ath12k_pci_rescan_work(struct work_struct *work)
++{
++	struct ath12k_pci_rescan *rescan =
++		container_of(work, struct ath12k_pci_rescan, work);
++	struct pci_dev *pdev = rescan->pdev;
++	struct pci_bus *bus;
++
++	pci_lock_rescan_remove();
++
++	/* The endpoint might already have been removed. */
++	if (device_is_registered(&pdev->dev) && !pci_dev_is_disconnected(pdev)) {
++		bus = pdev->bus;
++		pci_info(pdev, "re-enumerating after failed resume\n");
++		pci_stop_and_remove_bus_device(pdev);
++		pci_rescan_bus(bus);
++	}
++
++	pci_unlock_rescan_remove();
++
++	pci_dev_put(pdev);
++	kfree(rescan);
++	module_put(THIS_MODULE);
++}
++
++/* Defer endpoint removal until the freezable queue thaws. A driver
++ * rebind alone can leave a failed firmware transfer stuck.
++ */
++static void ath12k_pci_schedule_rescan(struct pci_dev *pdev)
++{
++	struct ath12k_pci_rescan *rescan;
++
++	if (!try_module_get(THIS_MODULE))
++		return;
++
++	rescan = kzalloc_obj(*rescan);
++	if (!rescan) {
++		module_put(THIS_MODULE);
++		return;
++	}
++
++	rescan->pdev = pci_dev_get(pdev);
++	INIT_WORK(&rescan->work, ath12k_pci_rescan_work);
++	queue_work(system_freezable_wq, &rescan->work);
++}
++
+ static __maybe_unused int ath12k_pci_pm_resume(struct device *dev)
+ {
+ 	struct ath12k_base *ab = dev_get_drvdata(dev);
++	struct ath12k_pci *ab_pci = ath12k_pci_priv(ab);
+ 	int ret;
+ 
+-	ret = ath12k_core_resume(ab);
+-	if (ret)
++	/* No restart completion can arrive after a failed power-up. */
++	ret = ab_pci->a16_resume_error;
++	ab_pci->a16_resume_error = 0;
++	if (!ret)
++		ret = ath12k_core_resume(ab);
++	if (ret) {
+ 		ath12k_warn(ab, "failed to resume core: %d\n", ret);
++		if (ath12k_pci_is_zenbook_a16(ab))
++			ath12k_pci_schedule_rescan(to_pci_dev(dev));
++	}
+ 
+ 	return ret;
+ }
+ 
+@@ -1801,11 +1866,17 @@
+ 
+ static __maybe_unused int ath12k_pci_pm_resume_early(struct device *dev)
+ {
+ 	struct ath12k_base *ab = dev_get_drvdata(dev);
++	struct ath12k_pci *ab_pci = ath12k_pci_priv(ab);
+ 	int ret;
+ 
++	ab_pci->a16_resuming = ath12k_pci_is_zenbook_a16(ab);
+ 	ret = ath12k_core_resume_early(ab);
++	if (ab_pci->a16_resuming) {
++		ab_pci->a16_resume_error = ret;
++		ab_pci->a16_resuming = false;
++	}
+ 	if (ret)
+ 		ath12k_warn(ab, "failed to early resume core: %d\n", ret);
+ 
+ 	return ret;
