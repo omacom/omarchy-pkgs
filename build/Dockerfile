@@ -23,11 +23,14 @@ RUN apk add --no-cache \
 
 # Map Docker TARGETARCH (amd64/arm64) to Arch naming (x86_64/aarch64)
 # Create pacman.conf from scratch so we control it entirely
+# x86_64 also gets [multilib]: recipes that ship 32-bit x86 code (lib32-*
+# packages, and x86 guest drivers for FEX on Apple Silicon) build against it.
+# It is listed after [extra], so [core] and [extra] still win any provider tie.
 RUN mkdir -p /etc/pacman.d && \
     case "${TARGETARCH}" in \
     amd64) \
         echo "x86_64" > /tmp/arch && \
-        REPOS="[core]\nInclude = /etc/pacman.d/mirrorlist\n\n[extra]\nInclude = /etc/pacman.d/mirrorlist\n" ;; \
+        REPOS="[core]\nInclude = /etc/pacman.d/mirrorlist\n\n[extra]\nInclude = /etc/pacman.d/mirrorlist\n\n[multilib]\nInclude = /etc/pacman.d/mirrorlist\n" ;; \
     arm64) \
         echo "aarch64" > /tmp/arch && \
         REPOS="[core]\nInclude = /etc/pacman.d/mirrorlist\n\n[extra]\nInclude = /etc/pacman.d/mirrorlist\n\n[alarm]\nInclude = /etc/pacman.d/mirrorlist\n\n[aur]\nInclude = /etc/pacman.d/mirrorlist\n" ;; \
@@ -140,15 +143,35 @@ RUN export GNUPGHOME="$(mktemp -d)" && \
 RUN pacman -Syu --noconfirm && \
     pacman -S --noconfirm \
         base-devel \
+        ccache \
         git \
         sudo \
         wget \
         curl \
         jq \
         rclone \
+        python \
         gnupg && \
     pacman -Scc --noconfirm && \
     rm -rf /var/cache/pacman/pkg/*
+
+# Long-lived HTTP(S) storage helper for ccache (pools TLS keep-alive connections
+# across all compiler invocations via Unix socket). Pinned by version and SHA-256.
+ARG CCACHE_HTTP_HELPER_VERSION=1.0
+RUN case "${TARGETARCH}" in \
+    amd64) sha="d53bdfe61cc9690dbcc123947600d1dca8bbcae117a4dafeaa688cf8850df8cf" ;; \
+    arm64) sha="daa8a79eb44a7b8a22ed9a417e4c5758d973db704eb27780160ec51b578ce3b2" ;; \
+    *) echo "Unsupported architecture: ${TARGETARCH}" && exit 1 ;; \
+    esac && \
+    curl -fsSL --connect-timeout 15 --max-time 60 --retry 3 \
+        "https://github.com/ccache/ccache-storage-http-go/releases/download/v${CCACHE_HTTP_HELPER_VERSION}/ccache-storage-http-go-${CCACHE_HTTP_HELPER_VERSION}-linux-${TARGETARCH}.tar.gz" \
+        -o /tmp/ccache-storage-http.tar.gz && \
+    printf '%s  /tmp/ccache-storage-http.tar.gz\n' "$sha" | sha256sum -c - && \
+    tar -xzf /tmp/ccache-storage-http.tar.gz -C /tmp && \
+    install -m 0755 "/tmp/ccache-storage-http-go-${CCACHE_HTTP_HELPER_VERSION}-linux-${TARGETARCH}/ccache-storage-http" /usr/local/bin/ccache-storage-http && \
+    printf '#!/bin/sh\nexec env GODEBUG="${GODEBUG:+${GODEBUG},}http2client=0" /usr/local/bin/ccache-storage-http "$@"\n' > /usr/local/bin/ccache-storage-https && \
+    chmod 0755 /usr/local/bin/ccache-storage-https && \
+    rm -rf /tmp/ccache-storage-http.tar.gz "/tmp/ccache-storage-http-go-${CCACHE_HTTP_HELPER_VERSION}-linux-${TARGETARCH}"
 
 # makepkg cannot run as root
 RUN useradd -m -G wheel -s /bin/bash builder && \

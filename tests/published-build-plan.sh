@@ -8,7 +8,7 @@ TEST_ROOT=$(mktemp -d)
 trap 'rm -rf "$TEST_ROOT"' EXIT
 mkdir -p "$TEST_ROOT/pkgbuilds"
 cp -r "$BUILD_ROOT/helpers" "$BUILD_ROOT/build" "$TEST_ROOT/"
-unset OMARCHY_RC_PINS OMARCHY_DEFER_RUNTIME_DEPS
+unset OMARCHY_RC_PINS OMARCHY_DEFER_RUNTIME_DEPS OMARCHY_FORCE_BUILD
 
 fixture() {
   local name=$1 version=$2 release=$3
@@ -97,9 +97,8 @@ printf 'PASS: an unscoped aarch64 plan builds chromium only in the x86_64 builde
 # which must not count as published. stalled's archive exists, but its "any"
 # name never answers: the archive must still count as published, and the plan
 # must not hang on it.
-port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
 cat > "$TEST_ROOT/server.py" <<'PY'
-import functools, http.server, sys, time
+import functools, http.server, os, sys, time
 
 class Handler(http.server.SimpleHTTPRequestHandler):
     def do_HEAD(self):
@@ -115,15 +114,25 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         pass
 
 handler = functools.partial(Handler, directory=sys.argv[2])
-http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), handler).serve_forever()
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+port_tmp = sys.argv[1] + ".tmp"
+with open(port_tmp, "w", encoding="utf-8") as f:
+    f.write(f"{server.server_address[1]}\n")
+os.replace(port_tmp, sys.argv[1])
+server.timeout = 0.2
+while os.path.exists(sys.argv[1]):
+    server.handle_request()
+server.server_close()
 PY
-python3 -I "$TEST_ROOT/server.py" "$port" "$TEST_ROOT/pkgs.omarchy.org" >/dev/null 2>&1 &
+python3 -I "$TEST_ROOT/server.py" "$TEST_ROOT/port" "$TEST_ROOT/pkgs.omarchy.org" </dev/null >/dev/null 2>&1 &
 server=$!
-trap 'kill "$server" 2>/dev/null; rm -rf "$TEST_ROOT"' EXIT
-for _ in {1..50}; do
-  curl -fsS -o /dev/null "http://127.0.0.1:$port/" 2>/dev/null && break
-  sleep 0.1
+trap 'kill "$server" 2>/dev/null || true; rm -rf "$TEST_ROOT"' EXIT
+for _ in {1..100}; do
+  [[ -s "$TEST_ROOT/port" ]] && break
+  sleep 0.05
 done
+[[ -s "$TEST_ROOT/port" ]] || { echo "FAIL: local HTTP test server failed to start" >&2; exit 1; }
+port=$(<"$TEST_ROOT/port")
 http_pids=()
 for arch in x86_64 aarch64; do
   (
@@ -1006,3 +1015,58 @@ diff -u <(printf '%s\n' vcs-inline-g vcs-rel-bump) <(sort "$EDGE_ROOT/plan-p14/p
 grep -q '+ vcs-date-only - already up to date' "$EDGE_ROOT/plan-p14.log"
 grep -q '+ vcs-abbrev-pin - already up to date' "$EDGE_ROOT/plan-p14.log"
 printf 'PASS: build-matrix fails closed on broken-early/exit0; VCS bump, inline g-hash, date-only, and abbrev pin handled\n'
+
+# OMARCHY_FORCE_BUILD=true rebuilds explicitly named --package targets even when
+# the published database or retained archives already hold master's version, and
+# rejects unscoped or malformed invocations.
+rm -rf "$TEST_ROOT/plan-force"
+ARCH=x86_64 MIRROR=edge DRY_RUN=true PACKAGES="current omarchy" OMARCHY_FORCE_BUILD=true \
+  PKGBUILDS_DIR="$TEST_ROOT/pkgbuilds" HELPERS_DIR="$TEST_ROOT/helpers" \
+  FINAL_OUTPUT_DIR="$TEST_ROOT/pkgs.omarchy.org/edge/x86_64" BUILD_PLAN_DIR="$TEST_ROOT/plan-force" \
+  "$TEST_ROOT/build/build.sh" > "$TEST_ROOT/plan-force.log" 2>&1
+diff -u <(printf 'current\nomarchy\n') <(sort "$TEST_ROOT/plan-force/packages")
+
+if err=$(ARCH=x86_64 MIRROR=edge DRY_RUN=true PACKAGES='' OMARCHY_FORCE_BUILD=true \
+  PKGBUILDS_DIR="$TEST_ROOT/pkgbuilds" HELPERS_DIR="$TEST_ROOT/helpers" \
+  FINAL_OUTPUT_DIR="$TEST_ROOT/pkgs.omarchy.org/edge/x86_64" BUILD_PLAN_DIR="$TEST_ROOT/plan-force-empty" \
+  "$TEST_ROOT/build/build.sh" 2>&1); then
+  echo "FAIL: OMARCHY_FORCE_BUILD=true without PACKAGES must fail" >&2
+  exit 1
+fi
+grep -q "OMARCHY_FORCE_BUILD requires PACKAGES" <<<"$err"
+
+if err=$(ARCH=x86_64 MIRROR=edge DRY_RUN=true PACKAGES=current OMARCHY_FORCE_BUILD=bogus \
+  PKGBUILDS_DIR="$TEST_ROOT/pkgbuilds" HELPERS_DIR="$TEST_ROOT/helpers" \
+  FINAL_OUTPUT_DIR="$TEST_ROOT/pkgs.omarchy.org/edge/x86_64" BUILD_PLAN_DIR="$TEST_ROOT/plan-force-bogus" \
+  "$TEST_ROOT/build/build.sh" 2>&1); then
+  echo "FAIL: OMARCHY_FORCE_BUILD=bogus must fail" >&2
+  exit 1
+fi
+grep -q "OMARCHY_FORCE_BUILD must be true or false" <<<"$err"
+if err=$(ARCH=x86_64 MIRROR=edge DRY_RUN=true PACKAGES="   " OMARCHY_FORCE_BUILD=true \
+  PKGBUILDS_DIR="$TEST_ROOT/pkgbuilds" HELPERS_DIR="$TEST_ROOT/helpers" \
+  FINAL_OUTPUT_DIR="$TEST_ROOT/pkgs.omarchy.org/edge/x86_64" BUILD_PLAN_DIR="$TEST_ROOT/plan-force-ws" \
+  "$TEST_ROOT/build/build.sh" 2>&1); then
+  echo "FAIL: OMARCHY_FORCE_BUILD=true with whitespace-only PACKAGES must fail" >&2
+  exit 1
+fi
+grep -q "OMARCHY_FORCE_BUILD requires PACKAGES" <<<"$err"
+
+if err=$(PACKAGES=omarchy OMARCHY_FORCE_BUILD=true "$BUILD_ROOT/bin/build" --dry-run 2>&1); then
+  echo "FAIL: bin/build with OMARCHY_FORCE_BUILD=true and ambient PACKAGES without --package must fail" >&2
+  exit 1
+fi
+grep -q "OMARCHY_FORCE_BUILD requires --package" <<<"$err"
+
+if err=$(OMARCHY_FORCE_BUILD=true "$BUILD_ROOT/bin/build" --dry-run 2>&1); then
+  echo "FAIL: bin/build with OMARCHY_FORCE_BUILD=true and no --package must fail" >&2
+  exit 1
+fi
+grep -q "OMARCHY_FORCE_BUILD requires --package" <<<"$err"
+
+if err=$(OMARCHY_FORCE_BUILD=bogus "$BUILD_ROOT/bin/build" --dry-run --package omarchy 2>&1); then
+  echo "FAIL: bin/build with OMARCHY_FORCE_BUILD=bogus must fail" >&2
+  exit 1
+fi
+grep -q "OMARCHY_FORCE_BUILD must be true or false" <<<"$err"
+printf 'PASS: OMARCHY_FORCE_BUILD forces explicit packages and rejects unscoped or invalid values\n'

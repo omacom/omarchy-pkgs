@@ -1,0 +1,94 @@
+From 85e45a48984034f53a88b90b56787f61cd72c150 Mon Sep 17 00:00:00 2001
+From: Birk Skyum <birk.skyum@pm.me>
+Date: Wed, 2 Dec 2026 16:16:27 +0100
+Subject: [PATCH 1/2] drm/msm: fix GEM BO refcount and pin leaks in
+ msm_vma_job_free()
+
+When a VM_BIND job is freed without msm_vma_job_run() having executed
+(either on an error unwind after vm_bind_job_prepare() or when a queued
+job is killed via drm_sched_entity_kill()), msm_vma_job_free() has three
+issues:
+
+  1. Unexecuted entries in job->vm_ops hold a GEM object reference taken
+     by vm_op_enqueue(), but msm_vma_job_free() freed them without
+     calling drm_gem_object_put(op->obj), permanently leaking the BOs.
+  2. Pushed jobs killed before msm_vma_job_run() still have
+     job->bos_pinned set from vm_bind_job_pin_objects(), leaking their
+     pin count because msm_vma_job_run() never cleared job->bos_pinned
+     and msm_vma_job_free() never unpinned them.
+  3. msm_submitqueue_put(job->queue) was called before waking
+     vm->prealloc_throttle.wait, even though job->queue may hold the
+     last reference keeping ctx->vm alive.
+
+Clear job->bos_pinned in msm_vma_job_run() once unpinned, unpin any
+still-pinned BOs and drop op->obj references in msm_vma_job_free(), and
+move wake_up(&vm->prealloc_throttle.wait) before
+msm_submitqueue_put(job->queue).
+
+Fixes: 2e6a8a1fe2b2 ("drm/msm: Add VM_BIND ioctl")
+Cc: stable@vger.kernel.org
+Signed-off-by: Birk Skyum <birk.skyum@pm.me>
+---
+ drivers/gpu/drm/msm/msm_gem_vma.c | 20 ++++++++++++++++----
+ 1 file changed, 16 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/gpu/drm/msm/msm_gem_vma.c b/drivers/gpu/drm/msm/msm_gem_vma.c
+index 1badec3ca..2ffe678ca 100644
+--- a/drivers/gpu/drm/msm/msm_gem_vma.c
++++ b/drivers/gpu/drm/msm/msm_gem_vma.c
+@@ -753,6 +753,8 @@ msm_vma_job_run(struct drm_sched_job *_job)
+ 		msm_gem_unpin_active(obj);
+ 	}
+ 
++	job->bos_pinned = false;
++
+ 	mutex_unlock(&dev->gem_lru_mutex);
+ 
+ 	/* VM_BIND ops are synchronous, so no fence to wait on: */
+@@ -764,6 +766,7 @@ msm_vma_job_free(struct drm_sched_job *_job)
+ {
+ 	struct msm_vm_bind_job *job = to_msm_vm_bind_job(_job);
+ 	struct msm_gem_vm *vm = to_msm_vm(job->vm);
++	struct drm_device *dev = job->vm->drm;
+ 	struct drm_gem_object *obj;
+ 
+ 	vm->mmu->funcs->prealloc_cleanup(vm->mmu, &job->prealloc);
+@@ -772,22 +775,31 @@ msm_vma_job_free(struct drm_sched_job *_job)
+ 
+ 	drm_sched_job_cleanup(_job);
+ 
++	if (job->bos_pinned) {
++		mutex_lock(&dev->gem_lru_mutex);
++		job_foreach_bo (obj, job)
++			msm_gem_unpin_active(obj);
++		job->bos_pinned = false;
++		mutex_unlock(&dev->gem_lru_mutex);
++	}
++
+ 	job_foreach_bo (obj, job)
+ 		drm_gem_object_put(obj);
+ 
+-	msm_submitqueue_put(job->queue);
+-	dma_fence_put(job->fence);
+-
+-	/* In error paths, we could have unexecuted ops: */
++	/* In error paths or when killed before running, we could have unexecuted ops: */
+ 	while (!list_empty(&job->vm_ops)) {
+ 		struct msm_vm_op *op =
+ 			list_first_entry(&job->vm_ops, struct msm_vm_op, node);
++		drm_gem_object_put(op->obj);
+ 		list_del(&op->node);
+ 		kfree(op);
+ 	}
+ 
+ 	wake_up(&vm->prealloc_throttle.wait);
+ 
++	dma_fence_put(job->fence);
++	msm_submitqueue_put(job->queue);
++
+ 	kfree(job);
+ }
+ 
+-- 
+2.56.1
+
