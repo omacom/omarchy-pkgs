@@ -97,6 +97,13 @@ if grep -qE "cset \"name='(RX_CODEC_DMA_RX_0 Audio Mixer|MultiMedia6 Mixer)" <<<
   fail "the base verb enables the WCD route unconditionally"
 fi
 
+# DisableSequence also clears these switches, so check only headphone activation.
+headphones=$(sed -n '/SectionDevice\."Headphones" {/,/DisableSequence/p' "$hifi")
+for switch in RX_COMP1 RX_COMP2; do
+  values=$(sed -nE "s/^[[:space:]]*cset \"name='$switch Switch' (.*)\"$/\1/p" <<<"$headphones")
+  [[ $values == "0" ]] || fail "Headphones must leave $switch off to keep both channels balanced"
+done
+
 # A14 parity: the headphone amp is at full scale and both decimators feed the
 # two-channel headset capture. The headset mic is at 84 (0 dB), like the A14.
 grep -qF "name='FU 6 Channel Volume' 100%" "$hifi" || fail "the headphone amp is not muted"
