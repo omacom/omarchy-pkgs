@@ -1,0 +1,177 @@
+Subject: [PATCH] egismoc: check SDCP response lengths, keep keys out of the log
+
+Follow-up to egismoc-sdcp.patch, for Omarchy.
+
+libfprint commit 0ca3470 made egismoc check the length of what the reader
+sends before reading from it. Do the same for the enrolment, identify and
+connect responses that SDCP adds, including the certificate length, which
+comes from the reader.
+
+Do not print the key agreement, master secret, application keys and
+application secret in debug output, and only use the documented test keys
+when fpi_device_emulation_mode_enabled() says so.
+
+---
+diff --git a/libfprint/drivers/egismoc/egismoc.c b/libfprint/drivers/egismoc/egismoc.c
+index cf036bf..1c1669f 100644
+--- a/libfprint/drivers/egismoc/egismoc.c
++++ b/libfprint/drivers/egismoc/egismoc.c
+@@ -1013,6 +1013,14 @@ egismoc_enroll_starting_cb (FpDevice *device,
+       return;
+     }
+ 
++  if (length_in < EGISMOC_ENROLL_STARTING_RESPONSE_PREFIX_SIZE + SDCP_NONCE_SIZE)
++    {
++      fpi_ssm_mark_failed (self->task_ssm,
++                           fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
++                                                     "Enroll starting response too short"));
++      return;
++    }
++
+   /* clear and fetch SDCP device enrollment nonce from response */
+   g_clear_pointer (&self->enrollment_nonce, g_bytes_unref);
+   self->enrollment_nonce = g_bytes_new (buffer_in
+@@ -1334,7 +1342,17 @@ egismoc_identify_check_cb (FpDevice *device,
+   if (egismoc_validate_response_suffix (buffer_in,
+                                         length_in,
+                                         rsp_identify_match_suffix,
+-                                        G_N_ELEMENTS (rsp_identify_match_suffix)))
++                                        G_N_ELEMENTS (rsp_identify_match_suffix)) &&
++      length_in < EGISMOC_IDENTIFY_RESPONSE_PREFIX_SIZE + SDCP_MAC_SIZE + SDCP_ENROLLMENT_ID_SIZE)
++    {
++      g_propagate_error (&identify_print->error,
++                         fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
++                                                   "Identify response too short"));
++    }
++  else if (egismoc_validate_response_suffix (buffer_in,
++                                             length_in,
++                                             rsp_identify_match_suffix,
++                                             G_N_ELEMENTS (rsp_identify_match_suffix)))
+     {
+       /*
+        * egismoc devices always use 00s for the identify nonce, so we should set
+@@ -1457,7 +1475,16 @@ egismoc_connect_cb (FpDevice *device,
+   gsize model_certificate_len = 0;
+   g_autoptr(FpiSdcpClaim) claim = NULL;
+   g_autoptr(GBytes) mac = NULL;
+-  int pos = EGISMOC_CONNECT_RESPONSE_PREFIX_SIZE;
++  gsize pos = EGISMOC_CONNECT_RESPONSE_PREFIX_SIZE;
++  const gsize required_length = EGISMOC_CONNECT_RESPONSE_PREFIX_SIZE
++                                + SDCP_RANDOM_SIZE
++                                + 2
++                                + SDCP_PUBLIC_KEY_SIZE
++                                + SDCP_PUBLIC_KEY_SIZE
++                                + SDCP_MAC_SIZE
++                                + SDCP_SIGNATURE_SIZE
++                                + SDCP_SIGNATURE_SIZE
++                                + SDCP_MAC_SIZE;
+ 
+   if (error)
+     {
+@@ -1479,13 +1506,7 @@ egismoc_connect_cb (FpDevice *device,
+     }
+ 
+   /* buf len should be at least larger than all required parts (plus a cert) */
+-  if (length_in <= SDCP_RANDOM_SIZE
+-      + SDCP_PUBLIC_KEY_SIZE
+-      + SDCP_PUBLIC_KEY_SIZE
+-      + SDCP_RANDOM_SIZE
+-      + SDCP_SIGNATURE_SIZE
+-      + SDCP_SIGNATURE_SIZE
+-      + SDCP_MAC_SIZE)
++  if (length_in <= required_length)
+     {
+       fpi_sdcp_device_connect_complete (sdcp_device, NULL, NULL, NULL,
+                                         fpi_device_error_new_msg (FP_DEVICE_ERROR_DATA_INVALID,
+@@ -1510,6 +1531,16 @@ egismoc_connect_cb (FpDevice *device,
+   model_certificate_len = buffer_in[pos] << 8 | buffer_in[pos + 1];
+   pos += 2;
+ 
++  /* the length comes from the device, so make sure that everything fits */
++  if (model_certificate_len > length_in - required_length)
++    {
++      fpi_sdcp_device_connect_complete (sdcp_device, NULL, NULL, NULL,
++                                        fpi_device_error_new_msg (FP_DEVICE_ERROR_DATA_INVALID,
++                                                                  "Device SDCP ConnectResponse has an "
++                                                                  "invalid certificate length"));
++      return;
++    }
++
+   /* cert_m bytes based on length fetched above */
+   claim->model_certificate = g_bytes_new (buffer_in + pos, model_certificate_len);
+   pos += model_certificate_len;
+diff --git a/libfprint/fpi-sdcp-device.c b/libfprint/fpi-sdcp-device.c
+index 82384dc..338ef65 100644
+--- a/libfprint/fpi-sdcp-device.c
++++ b/libfprint/fpi-sdcp-device.c
+@@ -194,7 +194,7 @@ fpi_sdcp_device_connect (FpSdcpDevice *self)
+   g_clear_pointer (&priv->host_public_key, g_bytes_unref);
+   g_clear_pointer (&priv->host_random, g_bytes_unref);
+ 
+-  if (g_strcmp0 (g_getenv ("FP_DEVICE_EMULATION"), "1") != 0)
++  if (!fpi_device_emulation_mode_enabled (FP_DEVICE (self)))
+     {
+       /* SDCP Connect: 3.i. Generate host ephemeral ECDH key pair */
+       fpi_sdcp_generate_host_key (&priv->host_private_key, &priv->host_public_key, &error);
+@@ -239,7 +239,7 @@ fpi_sdcp_device_reconnect (FpSdcpDevice *self)
+ 
+   g_clear_pointer (&priv->reconnect_random, g_bytes_unref);
+ 
+-  if (g_strcmp0 (g_getenv ("FP_DEVICE_EMULATION"), "1") != 0)
++  if (!fpi_device_emulation_mode_enabled (FP_DEVICE (self)))
+     {
+       /* SDCP Reconnect: 2.i. Generate host random */
+       priv->reconnect_random = fpi_sdcp_generate_random (&error);
+@@ -312,7 +312,7 @@ fpi_sdcp_device_identify (FpSdcpDevice *self)
+ 
+   g_clear_pointer (&priv->identify_nonce, g_bytes_unref);
+ 
+-  if (g_strcmp0 (g_getenv ("FP_DEVICE_EMULATION"), "1") != 0)
++  if (!fpi_device_emulation_mode_enabled (FP_DEVICE (self)))
+     {
+       /* Generate a new nonce. */
+       priv->identify_nonce = fpi_sdcp_generate_random (&error);
+diff --git a/libfprint/fpi-sdcp.c b/libfprint/fpi-sdcp.c
+index e5bf1ef..56a33bb 100644
+--- a/libfprint/fpi-sdcp.c
++++ b/libfprint/fpi-sdcp.c
+@@ -808,9 +808,6 @@ fpi_sdcp_verify_connect (GBytes       *host_private_key,
+   if (*error)
+     goto out_error;
+ 
+-  fp_dbg ("key_agreement:");
+-  fp_dbg_hex_dump_bytes (key_agreement);
+-
+   /* SDCP Connect: 5.ii. Derive master secret */
+ 
+   master_secret = fpi_sdcp_kdf (key_agreement, "master secret", host_random, device_random,
+@@ -818,9 +815,6 @@ fpi_sdcp_verify_connect (GBytes       *host_private_key,
+   if (*error)
+     goto out_error;
+ 
+-  fp_dbg ("master_secret:");
+-  fp_dbg_hex_dump_bytes (master_secret);
+-
+   /* SDCP Connect: 5.iii. Derive MAC secret and symetric key */
+ 
+   application_keys = fpi_sdcp_kdf (master_secret, "application keys", NULL, NULL,
+@@ -828,9 +822,6 @@ fpi_sdcp_verify_connect (GBytes       *host_private_key,
+   if (*error)
+     goto out_error;
+ 
+-  fp_dbg ("application_keys:");
+-  fp_dbg_hex_dump_bytes (application_keys);
+-
+   /* slice first half of application_keys as application_secret */
+   g_assert (g_bytes_get_size (application_keys) >= SDCP_APPLICATION_SECRET_SIZE);
+   app_secret_buf = g_malloc0 (SDCP_APPLICATION_SECRET_SIZE);
+@@ -840,9 +831,6 @@ fpi_sdcp_verify_connect (GBytes       *host_private_key,
+ 
+   out_app_secret = g_bytes_new_take (app_secret_buf, SDCP_APPLICATION_SECRET_SIZE);
+ 
+-  fp_dbg ("application_secret:");
+-  fp_dbg_hex_dump_bytes (out_app_secret);
+-
+   /* SDCP Connect: 5.iv. Validate the MAC over H(claim) */
+ 
+   claim_hash = fpi_sdcp_hash_claim (claim, error);
