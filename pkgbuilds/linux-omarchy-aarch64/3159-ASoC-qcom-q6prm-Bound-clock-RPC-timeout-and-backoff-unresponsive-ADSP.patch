@@ -1,34 +1,31 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Omarchy Maintainers <maintainers@omarchy.org>
-Date: Fri, 1 Jan 2027 21:05:00 -0800
+From: Omarchy <dev@omarchy.org>
 Subject: [PATCH] ASoC: qcom: q6prm: Bound clock RPC timeout and backoff unresponsive ADSP
 
-q6prm_send_cmd_sync() is invoked from q6dsp-lpass-clocks' .prepare and
-.unprepare callbacks while the Common Clock Framework holds its single
-global prepare_lock mutex. Delegating to audioreach_send_cmd_sync()
-uses a hardcoded 5-second wait, so whenever the ADSP stops responding
-every LPASS clock prepare/unprepare stalls every other clock consumer
-on the SoC (msm GPU/display, i2c_qcom_geni touchpad/keyboard, USB,
-Wi-Fi) for 5 full seconds at a time, causing multi-second whole-desktop
-freezes.
+q6prm_send_cmd_sync() is called from clk_q6dsp_prepare()/unprepare() while
+holding the Common Clock Framework's global prepare_lock mutex. A 5-second
+timeout on an unresponsive ADSP stalls every clock consumer across the
+system (GPU, display, I2C touchpad/keyboard, USB, Wi-Fi).
 
-prm_probe() already defers until q6apm_is_adsp_ready() confirms the
-ADSP is up, and healthy PRM RPCs complete in under a millisecond.
-Correlate PRM requests and responses by monotonic GPR hdr->token with
-proper memory barriers so delayed replies from timed-out RPCs cannot
-satisfy subsequent requests, bound waits to 500 ms with a 5-second
-fail-fast backoff cleared in prm_callback() on recovery, and queue any
-skipped/timed-out RELEASE requests for lock-serialized asynchronous
-replay outside prepare_lock once the ADSP responds again (cancelling
-stale releases if a new REQUEST for the same resource arrives first).
+Bound foreground q6prm_send_cmd_sync() end-to-end to 500 ms (covering both
+mutex wait and GPR response wait), match responses strictly by monotonic
+GPR token and opcode under prm->rsp_lock so stale replies cannot overwrite
+active responses or clear backoff prematurely, enter a 5-second fail-fast
+backoff on timeout, and defer failed/backoff RELEASE votes onto a bounded
+delayed_work replay queue (yielding to foreground callers, replaying on
+recovery or backoff expiry, and cancelling a pending release only after a
+replacement REQUEST succeeds).
 
-Assisted-by: LLM
+Signed-off-by: Omarchy <dev@omarchy.org>
 ---
 diff --git a/sound/soc/qcom/qdsp6/q6prm.c b/sound/soc/qcom/qdsp6/q6prm.c
-index bcc7312..40103b3 100644
+index bcc7312..249a66c 100644
 --- a/sound/soc/qcom/qdsp6/q6prm.c
 +++ b/sound/soc/qcom/qdsp6/q6prm.c
-@@ -4,11 +4,14 @@
+@@ -1,14 +1,18 @@
+ // SPDX-License-Identifier: GPL-2.0
+ // Copyright (c) 2021, Linaro Limited
+ 
++#include <linux/atomic.h>
  #include <linux/slab.h>
  #include <linux/wait.h>
  #include <linux/kernel.h>
@@ -43,7 +40,7 @@ index bcc7312..40103b3 100644
  #include <linux/soc/qcom/apr.h>
  #include <dt-bindings/soc/qcom,gpr.h>
  #include <dt-bindings/sound/qcom,q6dsp-lpass-ports.h>
-@@ -16,14 +19,32 @@
+@@ -16,14 +20,42 @@
  #include "q6prm.h"
  #include "audioreach.h"
  
@@ -52,6 +49,7 @@ index bcc7312..40103b3 100644
 +	uint32_t param_id;
 +	uint32_t rsc_id;
 +	uint32_t rsp_opcode;
++	unsigned int retries;
 +	struct gpr_pkt *pkt;
 +};
 +
@@ -59,24 +57,34 @@ index bcc7312..40103b3 100644
  	struct device *dev;
  	gpr_device_t *gdev;
  	wait_queue_head_t wait;
- 	struct gpr_ibasic_rsp_result_t result;
-+	uint32_t result_token;
+-	struct gpr_ibasic_rsp_result_t result;
++	spinlock_t rsp_lock;
++	uint32_t pending_token;
++	uint32_t pending_opcode;
++	uint32_t pending_rsp_opcode;
++	uint32_t rsp_status;
++	bool cmd_pending;
++	bool rsp_received;
 +	uint32_t token;
  	struct mutex lock;
++	atomic_t fg_waiters;
 +	unsigned long backoff_until;
 +	spinlock_t pending_lock;
 +	struct list_head pending_releases;
-+	struct work_struct replay_work;
++	struct delayed_work replay_work;
 +	bool shutting_down;
  };
  
 +#define Q6PRM_CMD_TIMEOUT_MS		500
 +#define Q6PRM_BACKOFF_MS		5000
++#define Q6PRM_REPLAY_RETRY_MS		1000
++#define Q6PRM_REPLAY_YIELD_MS		50
++#define Q6PRM_MAX_REPLAY_RETRIES	12
 +
  #define PRM_CMD_REQUEST_HW_RSC		0x0100100F
  #define PRM_CMD_RSP_REQUEST_HW_RSC	0x02001002
  #define PRM_CMD_RELEASE_HW_RSC		0x01001010
-@@ -55,10 +76,206 @@ struct prm_cmd_release_rsc {
+@@ -55,10 +87,253 @@ struct prm_cmd_release_rsc {
  	struct audio_hw_clk_rel_cfg clock_id;
  } __packed;
  
@@ -99,11 +107,33 @@ index bcc7312..40103b3 100644
 +	spin_unlock_irqrestore(&prm->pending_lock, flags);
 +}
 +
++static void q6prm_schedule_replay(struct q6prm *prm, unsigned long delay)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&prm->pending_lock, flags);
++	if (!prm->shutting_down && !list_empty(&prm->pending_releases)) {
++		if (!delay)
++			mod_delayed_work(system_wq, &prm->replay_work, 0);
++		else
++			queue_delayed_work(system_wq, &prm->replay_work, delay);
++	}
++	spin_unlock_irqrestore(&prm->pending_lock, flags);
++}
++
 +static void q6prm_queue_pending_release(struct q6prm *prm, uint32_t param_id, uint32_t rsc_id,
-+					const struct gpr_pkt *pkt, uint32_t rsp_opcode)
++					const struct gpr_pkt *pkt, uint32_t rsp_opcode,
++					unsigned int retries)
 +{
 +	struct q6prm_pending_release *entry, *cur, *tmp;
-+	unsigned long flags;
++	unsigned long flags, backoff, delay;
++
++	if (retries >= Q6PRM_MAX_REPLAY_RETRIES) {
++		dev_err_ratelimited(prm->dev,
++				    "Dropping PRM release param 0x%x rsc %u after %u retries\n",
++				    param_id, rsc_id, retries);
++		return;
++	}
 +
 +	entry = kzalloc_obj(*entry);
 +	if (!entry)
@@ -118,6 +148,7 @@ index bcc7312..40103b3 100644
 +	entry->param_id = param_id;
 +	entry->rsc_id = rsc_id;
 +	entry->rsp_opcode = rsp_opcode;
++	entry->retries = retries;
 +
 +	spin_lock_irqsave(&prm->pending_lock, flags);
 +	if (prm->shutting_down) {
@@ -134,84 +165,99 @@ index bcc7312..40103b3 100644
 +		}
 +	}
 +	list_add_tail(&entry->node, &prm->pending_releases);
++
++	backoff = READ_ONCE(prm->backoff_until);
++	if (backoff && time_before(jiffies, backoff))
++		delay = backoff - jiffies;
++	else
++		delay = msecs_to_jiffies(Q6PRM_REPLAY_RETRY_MS);
++	queue_delayed_work(system_wq, &prm->replay_work, delay);
 +	spin_unlock_irqrestore(&prm->pending_lock, flags);
-+}
-+
-+static void q6prm_schedule_replay(struct q6prm *prm)
-+{
-+	unsigned long flags;
-+
-+	spin_lock_irqsave(&prm->pending_lock, flags);
-+	if (!prm->shutting_down && !list_empty(&prm->pending_releases))
-+		schedule_work(&prm->replay_work);
-+	spin_unlock_irqrestore(&prm->pending_lock, flags);
-+}
-+
-+static bool q6prm_rsp_ready(struct q6prm *prm, uint32_t opcode,
-+			    uint32_t rsp_opcode, uint32_t token)
-+{
-+	uint32_t got = READ_ONCE(prm->result.opcode);
-+
-+	if (got != opcode && (!rsp_opcode || got != rsp_opcode))
-+		return false;
-+	smp_rmb();
-+	return prm->result_token == token;
 +}
 +
 +static int q6prm_send_cmd_sync_locked(struct q6prm *prm, struct gpr_pkt *pkt,
 +				      uint32_t rsp_opcode, uint32_t param_id,
-+				      uint32_t rsc_id, bool is_release)
++				      uint32_t rsc_id, bool is_release,
++				      unsigned long deadline, unsigned int retries)
 +{
 +	const struct gpr_hdr *hdr = &pkt->hdr;
-+	unsigned long backoff;
-+	uint32_t token;
++	unsigned long backoff, flags, rem_jiffies;
++	uint32_t token, status;
++	bool got_rsp;
 +	int rc;
-+
-+	if (!is_release)
-+		q6prm_cancel_pending_release(prm, param_id, rsc_id);
 +
 +	backoff = READ_ONCE(prm->backoff_until);
 +	if (backoff && time_before(jiffies, backoff)) {
 +		if (is_release)
-+			q6prm_queue_pending_release(prm, param_id, rsc_id, pkt, rsp_opcode);
++			q6prm_queue_pending_release(prm, param_id, rsc_id, pkt, rsp_opcode,
++						    retries);
 +		return -ETIMEDOUT;
 +	}
 +
++	if (!time_before(jiffies, deadline)) {
++		if (is_release)
++			q6prm_queue_pending_release(prm, param_id, rsc_id, pkt, rsp_opcode,
++						    retries);
++		return -ETIMEDOUT;
++	}
++	rem_jiffies = deadline - jiffies;
++
++	spin_lock_irqsave(&prm->rsp_lock, flags);
 +	token = ++prm->token;
 +	if (!token)
 +		token = ++prm->token;
 +	pkt->hdr.token = token;
-+
-+	WRITE_ONCE(prm->result.opcode, 0);
-+	prm->result.status = 0;
-+	prm->result_token = 0;
++	prm->pending_token = token;
++	prm->pending_opcode = hdr->opcode;
++	prm->pending_rsp_opcode = rsp_opcode;
++	prm->rsp_status = 0;
++	prm->rsp_received = false;
++	prm->cmd_pending = true;
++	spin_unlock_irqrestore(&prm->rsp_lock, flags);
 +
 +	rc = gpr_send_pkt(prm->gdev, pkt);
-+	if (rc < 0)
++	if (rc < 0) {
++		spin_lock_irqsave(&prm->rsp_lock, flags);
++		prm->cmd_pending = false;
++		prm->rsp_received = false;
++		spin_unlock_irqrestore(&prm->rsp_lock, flags);
++		if (is_release)
++			q6prm_queue_pending_release(prm, param_id, rsc_id, pkt, rsp_opcode,
++						    retries + 1);
 +		return rc;
++	}
 +
-+	rc = wait_event_timeout(prm->wait,
-+				q6prm_rsp_ready(prm, hdr->opcode, rsp_opcode, token),
-+				msecs_to_jiffies(Q6PRM_CMD_TIMEOUT_MS));
++	wait_event_timeout(prm->wait, READ_ONCE(prm->rsp_received), rem_jiffies);
 +
-+	if (!rc) {
++	spin_lock_irqsave(&prm->rsp_lock, flags);
++	got_rsp = prm->rsp_received;
++	status = prm->rsp_status;
++	prm->cmd_pending = false;
++	prm->rsp_received = false;
++	spin_unlock_irqrestore(&prm->rsp_lock, flags);
++
++	if (!got_rsp) {
 +		unsigned long until = jiffies + msecs_to_jiffies(Q6PRM_BACKOFF_MS);
 +
 +		dev_err_ratelimited(prm->dev, "CMD timeout for [%x] opcode\n", hdr->opcode);
 +		WRITE_ONCE(prm->backoff_until, until ? until : 1);
 +		if (is_release)
-+			q6prm_queue_pending_release(prm, param_id, rsc_id, pkt, rsp_opcode);
++			q6prm_queue_pending_release(prm, param_id, rsc_id, pkt, rsp_opcode,
++						    retries + 1);
 +		return -ETIMEDOUT;
 +	}
 +
 +	WRITE_ONCE(prm->backoff_until, 0);
-+	q6prm_schedule_replay(prm);
++	q6prm_schedule_replay(prm, 0);
 +
-+	if (prm->result.status > 0) {
++	if (status > 0) {
 +		dev_err(prm->dev, "DSP returned error[%x] %x\n",
-+			hdr->opcode, prm->result.status);
++			hdr->opcode, status);
 +		return -EINVAL;
 +	}
++
++	if (!is_release)
++		q6prm_cancel_pending_release(prm, param_id, rsc_id);
 +
 +	return 0;
 +}
@@ -219,23 +265,30 @@ index bcc7312..40103b3 100644
 +static int q6prm_send_cmd_sync(struct q6prm *prm, struct gpr_pkt *pkt, uint32_t rsp_opcode,
 +			       uint32_t param_id, uint32_t rsc_id, bool is_release)
 +{
++	unsigned long deadline = jiffies + msecs_to_jiffies(Q6PRM_CMD_TIMEOUT_MS);
 +	int rc;
 +
++	atomic_inc(&prm->fg_waiters);
 +	mutex_lock(&prm->lock);
-+	rc = q6prm_send_cmd_sync_locked(prm, pkt, rsp_opcode, param_id, rsc_id, is_release);
++	atomic_dec(&prm->fg_waiters);
++	rc = q6prm_send_cmd_sync_locked(prm, pkt, rsp_opcode, param_id, rsc_id,
++					is_release, deadline, 0);
 +	mutex_unlock(&prm->lock);
 +	return rc;
 +}
 +
 +static void q6prm_replay_work(struct work_struct *work)
 +{
-+	struct q6prm *prm = container_of(work, struct q6prm, replay_work);
++	struct q6prm *prm = container_of(to_delayed_work(work), struct q6prm, replay_work);
 +	struct q6prm_pending_release *entry;
 +	unsigned long flags;
 +	int rc;
 +
 +	for (;;) {
-+		mutex_lock(&prm->lock);
++		if (atomic_read(&prm->fg_waiters) || !mutex_trylock(&prm->lock)) {
++			q6prm_schedule_replay(prm, msecs_to_jiffies(Q6PRM_REPLAY_YIELD_MS));
++			return;
++		}
 +		spin_lock_irqsave(&prm->pending_lock, flags);
 +		if (prm->shutting_down) {
 +			spin_unlock_irqrestore(&prm->pending_lock, flags);
@@ -254,12 +307,14 @@ index bcc7312..40103b3 100644
 +		}
 +
 +		rc = q6prm_send_cmd_sync_locked(prm, entry->pkt, entry->rsp_opcode,
-+						entry->param_id, entry->rsc_id, true);
++						entry->param_id, entry->rsc_id, true,
++						jiffies + msecs_to_jiffies(Q6PRM_CMD_TIMEOUT_MS),
++						entry->retries);
 +		mutex_unlock(&prm->lock);
 +
 +		kfree(entry->pkt);
 +		kfree(entry);
-+		if (rc == -ETIMEDOUT)
++		if (rc < 0 && rc != -EINVAL)
 +			return;
 +	}
 +}
@@ -274,7 +329,7 @@ index bcc7312..40103b3 100644
 +	prm->shutting_down = true;
 +	spin_unlock_irqrestore(&prm->pending_lock, flags);
 +
-+	cancel_work_sync(&prm->replay_work);
++	cancel_delayed_work_sync(&prm->replay_work);
 +
 +	spin_lock_irqsave(&prm->pending_lock, flags);
 +	list_for_each_entry_safe(entry, tmp, &prm->pending_releases, node) {
@@ -286,7 +341,7 @@ index bcc7312..40103b3 100644
  }
  
  static int q6prm_set_hw_core_req(struct device *dev, uint32_t hw_block_id, bool enable)
-@@ -97,7 +314,7 @@ static int q6prm_set_hw_core_req(struct device *dev, uint32_t hw_block_id, bool
+@@ -97,7 +372,7 @@ static int q6prm_set_hw_core_req(struct device *dev, uint32_t hw_block_id, bool
  	else
  		req->hw_clk_id = hw_block_id;
  
@@ -295,7 +350,7 @@ index bcc7312..40103b3 100644
  }
  
  int q6prm_vote_lpass_core_hw(struct device *dev, uint32_t hw_block_id,
-@@ -143,7 +360,8 @@ static int q6prm_request_lpass_clock(struct device *dev, int clk_id, int clk_att
+@@ -143,7 +418,8 @@ static int q6prm_request_lpass_clock(struct device *dev, int clk_id, int clk_att
  	req->clock_id.clock_attri = clk_attr;
  	req->clock_id.clock_root = clk_root;
  
@@ -305,7 +360,7 @@ index bcc7312..40103b3 100644
  }
  
  static int q6prm_release_lpass_clock(struct device *dev, int clk_id, int clk_attr, int clk_root,
-@@ -172,7 +390,8 @@ static int q6prm_release_lpass_clock(struct device *dev, int clk_id, int clk_att
+@@ -172,7 +448,8 @@ static int q6prm_release_lpass_clock(struct device *dev, int clk_id, int clk_att
  	rel->num_clk_id = 1;
  	rel->clock_id.clock_id = clk_id;
  
@@ -315,28 +370,50 @@ index bcc7312..40103b3 100644
  }
  
  int q6prm_set_lpass_clock(struct device *dev, int clk_id, int clk_attr, int clk_root,
-@@ -199,9 +418,13 @@ static int prm_callback(const struct gpr_resp_pkt *data, void *priv, int op)
+@@ -197,12 +474,29 @@ static int prm_callback(const struct gpr_resp_pkt *data, void *priv, int op)
+ 
+ 	switch (hdr->opcode) {
  	case PRM_CMD_RSP_REQUEST_HW_RSC:
- 	case PRM_CMD_RSP_RELEASE_HW_RSC:
+-	case PRM_CMD_RSP_RELEASE_HW_RSC:
++	case PRM_CMD_RSP_RELEASE_HW_RSC: {
++		unsigned long flags;
++		bool matched = false;
++
  		result = data->payload;
 -		prm->result.opcode = hdr->opcode;
- 		prm->result.status = result->status;
-+		prm->result_token = hdr->token;
-+		smp_wmb();
-+		WRITE_ONCE(prm->result.opcode, hdr->opcode);
-+		WRITE_ONCE(prm->backoff_until, 0);
- 		wake_up(&prm->wait);
-+		q6prm_schedule_replay(prm);
+-		prm->result.status = result->status;
+-		wake_up(&prm->wait);
++		spin_lock_irqsave(&prm->rsp_lock, flags);
++		if (prm->cmd_pending && !prm->rsp_received &&
++		    hdr->token == prm->pending_token &&
++		    (hdr->opcode == prm->pending_opcode ||
++		     (prm->pending_rsp_opcode && hdr->opcode == prm->pending_rsp_opcode))) {
++			prm->rsp_status = result->status;
++			prm->rsp_received = true;
++			matched = true;
++		}
++		spin_unlock_irqrestore(&prm->rsp_lock, flags);
++
++		if (matched) {
++			WRITE_ONCE(prm->backoff_until, 0);
++			wake_up(&prm->wait);
++			q6prm_schedule_replay(prm, 0);
++		}
  		break;
++	}
  	default:
  		break;
-@@ -223,6 +446,11 @@ static int prm_probe(gpr_device_t *gdev)
+ 	}
+@@ -222,7 +516,14 @@ static int prm_probe(gpr_device_t *gdev)
+ 	cc->dev = dev;
  	cc->gdev = gdev;
  	mutex_init(&cc->lock);
++	atomic_set(&cc->fg_waiters, 0);
  	init_waitqueue_head(&cc->wait);
++	spin_lock_init(&cc->rsp_lock);
 +	spin_lock_init(&cc->pending_lock);
 +	INIT_LIST_HEAD(&cc->pending_releases);
-+	INIT_WORK(&cc->replay_work, q6prm_replay_work);
++	INIT_DELAYED_WORK(&cc->replay_work, q6prm_replay_work);
 +	if (devm_add_action_or_reset(dev, q6prm_cleanup_pending, cc))
 +		return -ENOMEM;
  	dev_set_drvdata(dev, cc);
