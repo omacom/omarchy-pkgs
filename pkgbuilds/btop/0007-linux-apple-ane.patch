@@ -1,0 +1,488 @@
+From: Omarchy <omarchy@omacom.io>
+Subject: [PATCH 7/7] linux: add Apple Neural Engine (ANE) accelerator monitoring
+
+Port Apple Neural Engine (ANE) telemetry from aurora-silicon/alarm-aurora:
+- Discover world-readable /sys/class/accel/accel*/device/ane_stats nodes and
+  compute busy utilization percentage, jobs/sec rate, and completed job counts.
+- Expose ANE as a numbered accelerator panel ("ane") and CPU summary row while
+  excluding it from GPU utilization averages, and compute minimum terminal
+  height from the actual visible accelerator panels.
+- Add ane_test covering ane_stats parsing, rate/reset handling, and accel
+  sysfs discovery.
+
+diff --git a/src/btop_draw.cpp b/src/btop_draw.cpp
+index ee764fc..5db45b7 100644
+--- a/src/btop_draw.cpp
++++ b/src/btop_draw.cpp
+@@ -837,8 +837,8 @@ namespace Cpu {
+ 								continue;
+ 							}
+ 							if (Gpu::count - (gpu_auto ? Gpu::shown : 0) > 1) {
+-								auto i_str = to_string(i);
+-								out += Mv::l(max(0, graph_width-1)) + Mv::u(graph_height/2) + (graph_width > 5 ? "GPU" : "") + i_str
++								auto i_str = gpus[i].ane and graph_width > 5 ? ""s : to_string(i);
++								out += Mv::l(max(0, graph_width-1)) + Mv::u(graph_height/2) + (graph_width > 5 ? (gpus[i].ane ? "ANE" : "GPU") : "") + i_str
+ 									+ Mv::d(graph_height/2) + Mv::r(max(0, (int)(graph_width - 1 - (graph_width > 5)*3 - i_str.size())));
+ 							}
+ 
+@@ -847,7 +847,7 @@ namespace Cpu {
+ 						}
+ 					}
+ 					else if (graph_field == "gpu-average" and not rng::any_of(gpus, [](const auto& gpu) {
+-						return gpu.supported_functions.gpu_utilization and gpu.gpu_utilization_valid;
++						return not gpu.ane and gpu.supported_functions.gpu_utilization and gpu.gpu_utilization_valid;
+ 					}))
+ 						out += Theme::c("inactive_fg") + "N/A";
+ 					else
+@@ -997,8 +997,8 @@ namespace Cpu {
+ 			for (unsigned long i = 0; i < gpus.size(); ++i) {
+ 				if (gpu_auto and v_contains(Gpu::shown_panels, i))
+ 					continue;
+-				out += Mv::to(b_y + ++cy, b_x + 1) + Theme::c("main_fg") + Fx::b + "GPU";
+-				if (gpus.size() > 1) out += rjust(to_string(i), 1 + (gpus.size() > 9));
++				out += Mv::to(b_y + ++cy, b_x + 1) + Theme::c("main_fg") + Fx::b + (gpus[i].ane ? "ANE" : "GPU");
++				if (not gpus[i].ane and gpus.size() > 1) out += rjust(to_string(i), 1 + (gpus.size() > 9));
+ 				if (gpus[i].supported_functions.gpu_utilization and gpus[i].gpu_utilization_valid) {
+ 					out += ' ';
+ 					if (b_columns > 1) {
+@@ -1009,6 +1009,7 @@ namespace Cpu {
+ 					if (b_columns == 1)
+ 						out += ' ';
+ 				}
++				else if (gpus[i].ane) out += Theme::c("inactive_fg") + " N/A";
+ 				if (gpus[i].supported_functions.mem_used and gpus[i].supported_functions.mem_total and b_columns > 1) {
+ 					out += ' ' + Theme::c("inactive_fg") + graph_bg * 5 + Mv::l(5) + Theme::g("used").at(safeVal(gpus[i].gpu_percent, "gpu-vram-totals"s).back())
+ 						+ gpu_mem_graphs[i](safeVal(gpus[i].gpu_percent, "gpu-vram-totals"s), data_same or redraw);
+@@ -1110,6 +1111,7 @@ namespace Gpu {
+ 		string out;
+ 		const int height = gpu_b_height_offsets[shown_panels[index]] + 4;
+ 		const int graph_up_height = single_graph ? b_height_vec[index] : (b_height_vec[index] + 1) / 2;
++		const string label = gpu.ane ? "ANE" : "GPU";
+ 		out.reserve(width * height);
+ 
+ 		//* Redraw elements not needed to be updated every cycle
+@@ -1152,7 +1154,7 @@ namespace Gpu {
+ 			if (not single_graph)
+ 				out += Mv::to(y + rows_used + graph_up_height, x + 1) + graph_lower(safeVal(gpu.gpu_percent, "gpu-totals"s), (data_same or redraw[index]));
+ 
+-			out += Mv::to(b_y + rows_used, b_x + 1) + Theme::c("main_fg") + Fx::b + "GPU " + gpu_meter(safeVal(gpu.gpu_percent, "gpu-totals"s).back())
++			out += Mv::to(b_y + rows_used, b_x + 1) + Theme::c("main_fg") + Fx::b + label + ' ' + gpu_meter(safeVal(gpu.gpu_percent, "gpu-totals"s).back())
+ 				+ Theme::g("cpu").at(clamp(safeVal(gpu.gpu_percent, "gpu-totals"s).back(), 0ll, 100ll)) + rjust(to_string(safeVal(gpu.gpu_percent, "gpu-totals"s).back()), 5) + Theme::c("main_fg") + '%';
+ 
+ 			//? Temperature graph, I assume the device supports utilization if it supports temperature
+@@ -1167,7 +1169,7 @@ namespace Gpu {
+ 		}
+ 
+ 		if (gpu.supported_functions.gpu_utilization and not gpu.gpu_utilization_valid) {
+-			out += Mv::to(b_y + rows_used, b_x + 1) + Theme::c("inactive_fg") + "GPU N/A";
++			out += Mv::to(b_y + rows_used, b_x + 1) + Theme::c("inactive_fg") + label + " N/A";
+ 			rows_used++;
+ 		}
+ 
+@@ -1180,11 +1182,19 @@ namespace Gpu {
+ 		if (not gpu.supported_functions.gpu_utilization or not gpu.gpu_utilization_valid) {
+ 			const int text_width = max(0, b_x - x - 3);
+ 			out += Mv::to(y + 2, x + 2) + Theme::c("inactive_fg")
+-				+ string("GPU load unavailable").substr(0, text_width);
++				+ (label + " load unavailable").substr(0, text_width);
+ 			if (gpu.mem_is_shared and gpu.supported_functions.mem_used and height > 4)
+ 				out += Mv::to(y + 3, x + 2) + string("Shared memory allocations").substr(0, text_width);
+ 		}
+ 
++		if (gpu.ane) {
++			const string rate = gpu.gpu_utilization_valid ? fmt::format("{:.1f}", gpu.ane->jobs_per_second) : "N/A";
++			const string jobs = gpu.ane->jobs ? to_string(*gpu.ane->jobs) : "N/A";
++			out += Mv::to(b_y + rows_used++, b_x + 1) + Theme::c("main_fg") + Fx::ub
++				+ "Jobs/s" + rjust(rate, max(0, b_width - 8));
++			out += Mv::to(b_y + rows_used++, b_x + 1) + "Completed" + rjust(jobs, max(0, b_width - 11));
++		}
++
+ 		//? Power usage meter, power state
+ 		if (gpu.supported_functions.pwr_usage) {
+ 			out += Mv::to(b_y + rows_used, b_x + 1) + Theme::c("main_fg") + Fx::b + "PWR " + pwr_meter(safeVal(gpu.gpu_percent, "gpu-pwr-totals"s).back())
+@@ -2481,7 +2491,7 @@ namespace Draw {
+ 				height += (height+Cpu::height == Term::height-1);
+ 				height = max(height, b_height_vec[i] + 2);
+ 				x_vec[i] = 1; y_vec[i] = 1 + total_height + (not Config::getB("cpu_bottom"))*Cpu::shown*Cpu::height;
+-				box[i] = createBox(x_vec[i], y_vec[i], width, height, Theme::c("cpu_box"), true, std::string("gpu") + (char)(shown_panels[i]+'0'), "", (shown_panels[i]+5)%10); // TODO gpu_box
++				box[i] = createBox(x_vec[i], y_vec[i], width, height, Theme::c("cpu_box"), true, gpus[shown_panels[i]].ane ? "ane"s : "gpu"s + char(shown_panels[i] + '0'), "", (shown_panels[i]+5)%10); // TODO gpu_box
+ 				b_width = min(width - 5, clamp(width/2, min_width, 65));
+ 				total_height += height;
+ 
+diff --git a/src/btop_menu.cpp b/src/btop_menu.cpp
+index bcb64bf..4588660 100644
+--- a/src/btop_menu.cpp
++++ b/src/btop_menu.cpp
+@@ -181,7 +181,7 @@ namespace Menu {
+ 		{"2", "Toggle MEM box."},
+ 		{"3", "Toggle NET box."},
+ 		{"4", "Toggle PROC box."},
+-		{"5", "Toggle GPU box."},
++		{"5-0", "Toggle GPU or Apple Neural Engine boxes."},
+ 		{"d", "Toggle disks view in MEM box."},
+ 		{"F2, o", "Shows options."},
+ 		{"F1, ?, h", "Shows this window."},
+@@ -603,7 +603,7 @@ namespace Menu {
+ 				"",
+ 				"Available values are",
+ 				"\"nvidia\", \"amd\", \"intel\",",
+-				"and \"apple\".",
++				"and \"apple\" (GPU and ANE).",
+ 				"Separate values with whitespace.",
+ 				"",
+ 				"A restart is required to apply changes."},
+diff --git a/src/btop_shared.hpp b/src/btop_shared.hpp
+index e304f6b..6124011 100644
+--- a/src/btop_shared.hpp
++++ b/src/btop_shared.hpp
+@@ -154,6 +154,12 @@ namespace Gpu {
+ 				 decoder_utilization = true;
+ 	};
+ 
++	// ANEs share the numbered accelerator panels, but have no GPU memory or clock.
++	struct ane_info {
++		std::optional<uint64_t> jobs;
++		double jobs_per_second = 0;
++	};
++
+ 	//* Per-device container for GPU info
+ 	struct gpu_info {
+ 		std::unordered_map<string, deque<long long>> gpu_percent = {
+@@ -187,6 +193,7 @@ namespace Gpu {
+ 		long long decoder_utilization = 0;
+ 
+ 		gpu_info_supported supported_functions;
++		std::optional<ane_info> ane;
+ 
+ 		bool is_idle() const {
+ 			return gpu_clock_gated;
+@@ -196,6 +203,8 @@ namespace Gpu {
+ 		// vector<proc_info> compute_processes = {};
+ 	};
+ 
++	extern vector<gpu_info> gpus;
++
+ 	namespace Nvml {
+ 		extern bool shutdown();
+ 	}
+diff --git a/src/btop_tools.cpp b/src/btop_tools.cpp
+index f0e0de6..bd1898a 100644
+--- a/src/btop_tools.cpp
++++ b/src/btop_tools.cpp
+@@ -122,10 +122,10 @@ namespace Term {
+         bool net = boxes.find("net") != string::npos;
+         bool proc = boxes.find("proc") != string::npos;
+ 	#ifdef GPU_SUPPORT
+-		int gpu = 0;
+-        if (Gpu::count > 0)
+-        	for (char i = '0'; i <= '5'; i++)
+-        		gpu += (boxes.contains("gpu"s + i) ? 1 : 0);
++		int accelerator_height = 0;
++		for (size_t i = 0; i < Gpu::gpu_b_height_offsets.size() and i < 6; ++i)
++			if (boxes.contains("gpu"s + std::to_string(i)))
++				accelerator_height += Gpu::gpu_b_height_offsets[i] + 4;
+ 	#endif
+         int width = 0;
+ 		if (mem) width = Mem::min_width;
+@@ -133,15 +133,14 @@ namespace Term {
+ 		width += (proc ? Proc::min_width : 0);
+ 		if (cpu and width < Cpu::min_width) width = Cpu::min_width;
+ 	#ifdef GPU_SUPPORT
+-		if (gpu != 0 and width < Gpu::min_width) width = Gpu::min_width;
++		if (accelerator_height != 0 and width < Gpu::min_width) width = Gpu::min_width;
+ 	#endif
+ 
+ 		int height = (cpu ? Cpu::min_height : 0);
+ 		if (proc) height += Proc::min_height;
+ 		else height += (mem ? Mem::min_height : 0) + (net ? Net::min_height : 0);
+ 	#ifdef GPU_SUPPORT
+-		for (int i = 0; i < gpu; i++)
+-			height += Gpu::gpu_b_height_offsets[i] + 4;
++		height += accelerator_height;
+ 	#endif
+ 
+ 		return { width, height };
+diff --git a/src/linux/apple_ane.hpp b/src/linux/apple_ane.hpp
+new file mode 100644
+index 0000000..7d95768
+--- /dev/null
++++ b/src/linux/apple_ane.hpp
+@@ -0,0 +1,93 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++
++#include <algorithm>
++#include <charconv>
++#include <chrono>
++#include <cmath>
++#include <cstdint>
++#include <filesystem>
++#include <fstream>
++#include <optional>
++#include <sstream>
++#include <string>
++#include <vector>
++
++namespace AppleAne {
++using Clock = std::chrono::steady_clock;
++
++struct Counters {
++	uint64_t busy_ns, jobs;
++};
++
++inline std::optional<Counters> parse(std::istream& input) {
++	std::optional<uint64_t> busy, jobs;
++	std::string line;
++	while (std::getline(input, line)) {
++		std::istringstream fields(line);
++		std::string key, value, extra;
++		if (!(fields >> key)) continue;
++		auto* field = key == "busy_ns" ? &busy : key == "jobs" ? &jobs : nullptr;
++		if (!field) continue;
++		if (*field || !(fields >> value) || fields >> extra) return {};
++		uint64_t number;
++		const auto end = value.data() + value.size();
++		const auto [last, error] = std::from_chars(value.data(), end, number);
++		if (error != std::errc{} || last != end) return {};
++		*field = number;
++	}
++	if (input.bad() || !busy || !jobs) return {};
++	return Counters{*busy, *jobs};
++}
++
++inline std::vector<std::filesystem::path> discover(const std::filesystem::path& root) {
++	namespace fs = std::filesystem;
++	std::vector<fs::path> files;
++	std::error_code ec;
++	fs::directory_iterator it(root, ec), end;
++	for (; !ec && it != end; it.increment(ec)) {
++		const auto name = it->path().filename().string();
++		if (!name.starts_with("accel") || name.size() == 5 ||
++		    name.find_first_not_of("0123456789", 5) != std::string::npos) continue;
++		const auto file = it->path() / "device/ane_stats";
++		std::ifstream input(file);
++		if (parse(input)) files.push_back(file);
++	}
++	std::sort(files.begin(), files.end());
++	return files;
++}
++
++struct Rates {
++	long long percent;
++	double jobs_per_second;
++};
++
++struct Sample {
++	std::optional<uint64_t> jobs;
++	std::optional<Rates> rates;
++};
++
++class Monitor {
++	std::optional<Counters> previous;
++	Clock::time_point last{};
++
++public:
++	// busy_ns already accounts for overlapping jobs and work still in flight.
++	// Completed jobs remain available on the first valid read and after a reset,
++	// even when no rate delta can be computed yet.
++	Sample update(std::optional<Counters> now, Clock::time_point time) {
++		const auto old = previous;
++		const auto elapsed = std::chrono::duration<double>(time - last).count();
++		previous = now;
++		last = time;
++		Sample sample;
++		if (now) sample.jobs = now->jobs;
++		if (!old || !now || elapsed <= 0 || now->busy_ns < old->busy_ns || now->jobs < old->jobs)
++			return sample;
++		const auto busy = (now->busy_ns - old->busy_ns) / 1e9;
++		sample.rates = Rates{std::llround(std::min(100.0, 100.0 * busy / elapsed)),
++		                     (now->jobs - old->jobs) / elapsed};
++		return sample;
++	}
++};
++} // namespace AppleAne
+diff --git a/src/linux/btop_collect.cpp b/src/linux/btop_collect.cpp
+index 2cef227..2e057ea 100644
+--- a/src/linux/btop_collect.cpp
++++ b/src/linux/btop_collect.cpp
+@@ -55,6 +55,7 @@ tab-size = 4
+ #include "../btop_log.hpp"
+ #include "../btop_shared.hpp"
+ #include "../btop_tools.hpp"
++#include "apple_ane.hpp"
+ #include "apple_bandwidth.hpp"
+ #include "cpu_sensors.hpp"
+ 
+@@ -182,6 +183,59 @@ namespace Cpu {
+ 
+ namespace Gpu {
+ 	vector<gpu_info> gpus;
++
++	namespace Ane {
++		struct Device {
++			size_t index;
++			fs::path stats;
++			AppleAne::Monitor monitor;
++		};
++		static vector<Device> devices;
++
++		static void init() {
++			for (const auto& stats : AppleAne::discover("/sys/class/accel")) {
++				if (gpus.size() >= 6) break; // gpu0 through gpu5
++				devices.push_back({gpus.size(), stats, {}});
++				auto& gpu = gpus.emplace_back();
++				gpu_names.resize(gpus.size());
++				gpu_names.back() = "Apple Neural Engine";
++				gpu.ane.emplace();
++				ifstream init_input(stats);
++				if (const auto counters = AppleAne::parse(init_input)) {
++					gpu.ane->jobs = counters->jobs;
++				}
++				gpu.supported_functions = {
++					.gpu_utilization = true, .mem_utilization = false,
++					.gpu_clock = false, .mem_clock = false,
++					.pwr_usage = false, .pwr_state = false, .temp_info = false,
++					.mem_total = false, .mem_used = false,
++					.pcie_txrx = false, .encoder_utilization = false, .decoder_utilization = false,
++				};
++				gpu.gpu_utilization_valid = false;
++				gpu.gpu_percent.at("gpu-totals").push_back(0);
++			}
++		}
++
++		static void collect() {
++			for (auto& device : devices) {
++				ifstream input(device.stats);
++				const auto counters = AppleAne::parse(input);
++				const auto sample = device.monitor.update(counters, AppleAne::Clock::now());
++				auto& gpu = gpus[device.index];
++				if (sample.rates.has_value() != gpu.gpu_utilization_valid) {
++					for (size_t i = 0; i < Gpu::redraw.size(); ++i) Gpu::redraw[i] = true;
++					Cpu::redraw = true;
++				}
++				gpu.gpu_utilization_valid = sample.rates.has_value();
++				gpu.ane->jobs = sample.jobs;
++				if (sample.rates) {
++					gpu.gpu_percent.at("gpu-totals").push_back(sample.rates->percent);
++					gpu.ane->jobs_per_second = sample.rates->jobs_per_second;
++				}
++			}
++		}
++	}
++
+ 	//? NVIDIA data collection
+ 	namespace Nvml {
+ 		//? NVML defines, structs & typedefs
+@@ -461,6 +515,7 @@ namespace Shared {
+ 
+ 		if (shown_gpus.contains("apple")) {
+ 			Gpu::Agx::init();
++			Gpu::Ane::init();
+ 		}
+ 
+ 		if (not Gpu::gpu_names.empty()) {
+@@ -474,6 +529,7 @@ namespace Shared {
+ 			gpu_b_height_offsets.resize(gpus.size());
+ 			for (size_t i = 0; i < gpu_b_height_offsets.size(); ++i)
+ 				gpu_b_height_offsets[i] = gpus[i].supported_functions.gpu_utilization
++					   + 2 * gpus[i].ane.has_value()
+ 					   + gpus[i].supported_functions.pwr_usage
+ 					   + (gpus[i].supported_functions.encoder_utilization or gpus[i].supported_functions.decoder_utilization)
+ 					   + (gpus[i].supported_functions.mem_total or gpus[i].supported_functions.mem_used)
+@@ -2497,6 +2553,8 @@ namespace Gpu {
+ 	#endif
+ 		Agx::collect<0>(gpus.data() + Agx::slice_offset); // size = Agx::device_count
+ 
++		Ane::collect();
++
+ 		//* Calculate average usage
+ 		long long avg = 0;
+ 		size_t utilization_count = 0;
+@@ -2504,7 +2562,7 @@ namespace Gpu {
+ 		long long mem_total = 0;
+ 		long long pwr_total = 0;
+ 		for (auto& gpu : gpus) {
+-			if (gpu.supported_functions.gpu_utilization and gpu.gpu_utilization_valid) {
++			if (not gpu.ane and gpu.supported_functions.gpu_utilization and gpu.gpu_utilization_valid) {
+ 				avg += gpu.gpu_percent.at("gpu-totals").back();
+ 				++utilization_count;
+ 			}
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 1028eff..b84e7a4 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -22,4 +22,6 @@ gtest_discover_tests(btop_test)
+ if(LINUX)
+   add_executable(aurora_test aurora.cpp)
+   add_test(NAME aurora COMMAND aurora_test)
++  add_executable(ane_test ane.cpp)
++  add_test(NAME ane COMMAND ane_test)
+ endif()
+diff --git a/tests/ane.cpp b/tests/ane.cpp
+new file mode 100644
+index 0000000..97fa68c
+--- /dev/null
++++ b/tests/ane.cpp
+@@ -0,0 +1,62 @@
++// SPDX-License-Identifier: Apache-2.0
++#undef NDEBUG
++#include "../src/linux/apple_ane.hpp"
++#include <cassert>
++#include <cstdlib>
++
++int main() {
++	using namespace AppleAne;
++	using namespace std::chrono_literals;
++	auto read = [](const char* text) {
++		std::istringstream input(text);
++		return parse(input);
++	};
++	const auto idle = read("jobs 3\nother future field\nbusy_ns 0\n");
++	assert(idle && idle->jobs == 3 && !idle->busy_ns);
++	for (auto text : {"busy_ns 1\n", "busy_ns 1\njobs -1\n", "busy_ns 2ms\njobs 2\n",
++	                  "busy_ns 0\njobs 0\njobs 1\n", "busy_ns 1 2\njobs 0\n",
++	                  "jobs 18446744073709551616\nbusy_ns 0\n"})
++		assert(!read(text));
++
++	Monitor monitor;
++	auto t = Clock::time_point{};
++	// First valid read exposes completed jobs immediately even before a rate delta exists.
++	auto sample = monitor.update(idle, t);
++	assert(!sample.rates && sample.jobs == 3u);
++	sample = monitor.update(Counters{250'000'000, 3}, t += 500ms);
++	assert(sample.rates && sample.rates->percent == 50 && sample.rates->jobs_per_second == 0 && sample.jobs == 3u);
++	sample = monitor.update(Counters{250'000'000, 6}, t += 2s);
++	assert(sample.rates && sample.rates->percent == 0 && sample.rates->jobs_per_second == 1.5 && sample.jobs == 6u);
++	sample = monitor.update(Counters{750'000'000, 8}, t += 400ms);
++	assert(sample.rates && sample.rates->percent == 100 && sample.jobs == 8u);
++	// Counter resets clear rates while still surfacing the new completed-jobs count.
++	sample = monitor.update(Counters{750'000'000, 1}, t += 1s);
++	assert(!sample.rates && sample.jobs == 1u);
++	sample = monitor.update(Counters{0, 2}, t += 1s);
++	assert(!sample.rates && sample.jobs == 2u);
++	sample = monitor.update(idle, t);
++	assert(!sample.rates && sample.jobs == 3u);
++	// Unreadable stats clear both rates and completed-jobs count.
++	sample = monitor.update({}, t += 1s);
++	assert(!sample.rates && !sample.jobs);
++	sample = monitor.update(idle, t += 1s);
++	assert(!sample.rates && sample.jobs == 3u);
++	sample = monitor.update(idle, t += 1s);
++	assert(sample.rates && sample.rates->percent == 0 && sample.jobs == 3u);
++
++	namespace fs = std::filesystem;
++	auto temp = (fs::temp_directory_path() / "btop-ane-XXXXXX").string();
++	assert(mkdtemp(temp.data()));
++	const fs::path root(temp);
++	assert(discover(root / "absent").empty());
++	for (auto name : {"accel", "accel0", "accel2", "accel12", "accel1x", "card0"}) {
++		const auto path = root / name / "device";
++		fs::create_directories(path);
++		if (path.parent_path().filename() != "accel0")
++			std::ofstream(path / "ane_stats") << "busy_ns 0\njobs 0\n";
++	}
++	std::ofstream(root / "accel2/device/ane_stats") << "busy_ns 0\n";
++	auto devices = discover(root);
++	assert(devices.size() == 1 && devices.front() == root / "accel12/device/ane_stats");
++	fs::remove_all(root);
++}
