@@ -156,6 +156,23 @@ class PolicyAndRewriteTests(unittest.TestCase):
         su.apply_release(rpkg, good_rel, "7.45.2", "2")
         self.assertEqual(su.read_pkgbuild_scalar(rpkg / "PKGBUILD", "pkgrel"), "2")
 
+    def test_version_bump_preserves_local_pkgrel_offset(self):
+        # A package-side rebuild bump (pkgrel=2) must survive upstream version
+        # bumps, so PR branches carrying one merge cleanly through pin syncs
+        # instead of re-conflicting on the version header.
+        new_sum = "d" * 64
+        opkg = write_pkg(
+            self.root, "offsetpkg",
+            f"pkgver=1.0.0\npkgrel=2\nsha256sums=('{'a' * 64}')\n",
+            {"source": "local", "auto_merge": True, "sync_cadence": "five-minute"},
+            hook=f'#!/bin/bash\nprintf \'{{"pkgver":"1.1.0","sha256sums":{{"any":["{new_sum}"]}}}}\'\n',
+        )
+        runner = su.SyncRunner(self.root, "five-minute", None, {**os.environ, "BYPASS_MIN_RELEASE_AGE": ""})
+        runner.sync_in_lane("offsetpkg")
+        self.assertEqual(runner.failed, 0)
+        self.assertEqual(su.read_pkgbuild_scalar(opkg / "PKGBUILD", "pkgver"), "1.1.0")
+        self.assertEqual(su.read_pkgbuild_scalar(opkg / "PKGBUILD", "pkgrel"), "2")
+
 
 class OrchestrationTests(unittest.TestCase):
     def setUp(self):
