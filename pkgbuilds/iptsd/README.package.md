@@ -24,6 +24,8 @@ Slow movements on that touchpad jittered and looked coarse. The position iptsd c
 
 Writing with the pen on the Surface Pro 11 means resting the hand on the screen, and iptsd's defaults pass every touch through, so the palm drew, scrolled and selected like a finger while the pen wrote. `surface-pro-11.conf`, installed to `/usr/share/iptsd`, sets `DisableOnStylus` and `DisableOnPalm` for its touchscreen only (HID `045E:0C80`): touch is ignored while the pen is in range, as on Windows, and so are contacts iptsd takes for a palm. Fingers work again as soon as the pen leaves the screen. iptsd reads `/etc/iptsd.conf` after these presets, so a user who wants touch alongside the pen can turn either back off there.
 
+When the finger iptsd follows for `BTN_TOUCH` lifted before the other finger of a scroll, or was unstable for a frame, the touchpad reported no fingers for one frame. libinput then took the finger that was left for a new touch, and its lift for a tap: in a 13.8" session's libinput log, 6 of 68 two-finger scrolls ended in such a click. `0004-daemon-Dont-report-zero-fingers-while-a-finger-is-down.patch` (linux-surface/iptsd#240) and `0005-touch-preserve-button-state-across-contact-lifts.patch` (linux-surface/iptsd#225, one press became several clicks) are upstream commits made after 3.1.2; drop both with the next release. `check()` runs `test-singletouch.cpp` against them.
+
 ## Retirement
 
 Drop once Arch Linux ARM packages iptsd, or once the Surface Pro 11's pen and the Surface Laptop 7's touchpad work through the kernel alone.
