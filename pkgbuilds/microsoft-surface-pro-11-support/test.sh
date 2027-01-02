@@ -589,4 +589,67 @@ for unit in service timer; do
     fail "the battery $unit runs only on the Surface Pro 11"
 done
 
+# USB runtime PM helper: only allow on booted Denali DTs with the fixed
+# usb_1_ss0 AggreNoC AXI clocks (0, 1) and never on live/Try ISOs.
+usb_dt="$scratch/usb-dt"
+make_usb_dt() {
+  local dir=$1 compat=$2 north=$3 south=$4
+  rm -rf "$dir"
+  mkdir -p "$dir/soc@0/usb@a600000"
+  printf '%s' "$compat" | tr ';' '\0' >"$dir/compatible"
+  printf 'cfg_noc\0core\0iface\0sleep\0mock_utmi\0noc_aggr\0noc_aggr_north\0noc_aggr_south\0noc_sys\0' \
+    >"$dir/soc@0/usb@a600000/clock-names"
+  python3 - "$dir/soc@0/usb@a600000/clocks" "$north" "$south" <<'PY'
+import struct, sys
+path, north, south = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+pairs = [(0x3b, 0x19), (0x3b, 0x105), (0x3b, 0x05), (0x3b, 0x10a),
+         (0x3b, 0x107), (0x3b, 0x0b), (0x3b, north), (0x3b, south), (0x3b, 0xec)]
+with open(path, "wb") as f:
+    for phandle, clk_id in pairs:
+        f.write(struct.pack(">II", phandle, clk_id))
+PY
+}
+
+usb_ready() {
+  SP11_USB_PM_DT_ROOT="$1" SP11_USB_PM_ARCHISO="$2" \
+    python3 "$package_dir/surface-pro-11-usb-pm-ready"
+}
+
+make_usb_dt "$usb_dt" 'microsoft,denali-lcd;microsoft,denali;qcom,x1p64100;qcom,x1e80100;' 0 1
+usb_ready "$usb_dt" "$scratch/no-archiso" ||
+  fail "USB runtime PM helper allows fixed Surface Pro 11 LCD DT"
+
+make_usb_dt "$usb_dt" 'microsoft,denali-oled;microsoft,denali;qcom,x1e80100;' 0 1
+usb_ready "$usb_dt" "$scratch/no-archiso" ||
+  fail "USB runtime PM helper allows fixed Surface Pro 11 OLED DT"
+
+make_usb_dt "$usb_dt" 'microsoft,denali-lcd;microsoft,denali;qcom,x1p64100;qcom,x1e80100;' 29 30
+if usb_ready "$usb_dt" "$scratch/no-archiso"; then
+  fail "USB runtime PM helper rejects unfixed stock usb_1_ss0 AHB clocks (29, 30)"
+fi
+
+make_usb_dt "$usb_dt" 'lenovo,yoga-slim7x;qcom,x1e80100;' 0 1
+if usb_ready "$usb_dt" "$scratch/no-archiso"; then
+  fail "USB runtime PM helper rejects non-Denali DT"
+fi
+
+make_usb_dt "$usb_dt" 'microsoft,denali-lcd;microsoft,denali;qcom,x1p64100;qcom,x1e80100;' 0 1
+mkdir -p "$scratch/archiso-present"
+if usb_ready "$usb_dt" "$scratch/archiso-present"; then
+  fail "USB runtime PM helper refuses live/Try ISO sessions"
+fi
+
+if command -v udevadm >/dev/null 2>&1; then
+  udevadm verify --no-style "$package_dir/60-surface-pro-11-usb-runtime-pm.rules" >/dev/null ||
+    fail "USB runtime PM udev rule passes udevadm verify"
+fi
+
+grep -qx 'ACTION!="add|bind|change", GOTO="surface_pro_11_usb_pm_end"' \
+  "$package_dir/60-surface-pro-11-usb-runtime-pm.rules" ||
+  fail "USB runtime PM udev rule handles add, bind, and change events"
+
+grep -Fq 'PROGRAM!="/usr/lib/surface-pro-11-support/surface-pro-11-usb-pm-ready"' \
+  "$package_dir/60-surface-pro-11-usb-runtime-pm.rules" ||
+  fail "USB runtime PM udev rule guards on surface-pro-11-usb-pm-ready"
+
 echo "ok - microsoft-surface-pro-11-support verifies its hardware setup"
