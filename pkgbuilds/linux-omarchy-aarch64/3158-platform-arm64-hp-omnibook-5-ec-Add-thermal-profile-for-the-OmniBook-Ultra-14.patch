@@ -1,0 +1,271 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Birk Skyum <birk.skyum@pm.me>
+Date: Sat, 2 Jan 2027 16:10:00 +0100
+Subject: [PATCH] platform: arm64: hp-omnibook-5-ec: Add the thermal profile of
+ the OmniBook Ultra 14
+
+The EC of the HP OmniBook Ultra Laptop 14-kg0xxx (board 8F03) starts in
+HP's default thermal profile. HP's Windows software switches it with WMI
+command type 0x4c, which ends in EC command 0x0e. Nothing did that on
+Linux, so the laptop stayed in the default profile whatever power profile
+was chosen.
+
+Register a platform profile that reads and sets it: performance (0x00),
+balanced (0x05, the EC's default) and low-power (0x04). The command takes
+its argument in the buffer the reply comes from, written before the
+command as HP's ACPI does.
+
+With 18 busy threads the cores averaged 1.83 GHz over three minutes in the
+default profile and 2.76 GHz over four minutes in the performance profile.
+
+The same WMI call does nothing in HP's ACPI tables for the OmniBook 3, the
+OmniBook 5 14 and the OmniBook X 14, and the OmniBook 5 16 is not checked,
+so give this laptop its own compatible, with hp,omnibook-5-16-bf1xxx-ec as
+the fallback.
+
+The EC also sends event 0x20 when the board gets too warm and it slows the
+CPU down, and 0x21 when it stops. Ignore both instead of logging them as
+unknown.
+---
+ .../hp,omnibook-5-16-bf1xxx-ec.yaml                |  10 +-
+ drivers/platform/arm64/Kconfig                     |   4 +-
+ drivers/platform/arm64/hp-omnibook-5-ec.c          | 111 ++++++++++++++++++++-
+ 3 files changed, 120 insertions(+), 5 deletions(-)
+
+diff --git a/Documentation/devicetree/bindings/embedded-controller/hp,omnibook-5-16-bf1xxx-ec.yaml b/Documentation/devicetree/bindings/embedded-controller/hp,omnibook-5-16-bf1xxx-ec.yaml
+index a09c74d..78880de 100644
+--- a/Documentation/devicetree/bindings/embedded-controller/hp,omnibook-5-16-bf1xxx-ec.yaml
++++ b/Documentation/devicetree/bindings/embedded-controller/hp,omnibook-5-16-bf1xxx-ec.yaml
+@@ -17,9 +17,13 @@ description:
+ 
+ properties:
+   compatible:
+-    enum:
+-      - hp,omnibook-5-14-he0-ec
+-      - hp,omnibook-5-16-bf1xxx-ec
++    oneOf:
++      - enum:
++          - hp,omnibook-5-14-he0-ec
++          - hp,omnibook-5-16-bf1xxx-ec
++      - items:
++          - const: hp,omnibook-ultra-14-kg0xxx-ec
++          - const: hp,omnibook-5-16-bf1xxx-ec
+ 
+   reg:
+     const: 0x76
+diff --git a/drivers/platform/arm64/Kconfig b/drivers/platform/arm64/Kconfig
+index 217193d..3a68940 100644
+--- a/drivers/platform/arm64/Kconfig
++++ b/drivers/platform/arm64/Kconfig
+@@ -83,6 +83,7 @@ config EC_HP_OMNIBOOK5
+ 	depends on I2C
+ 	depends on HWMON
+ 	depends on INPUT
++	select ACPI_PLATFORM_PROFILE if ACPI
+ 	select INPUT_SPARSEKMAP
+ 	select LEDS_CLASS
+ 	select NEW_LEDS
+@@ -90,7 +91,8 @@ config EC_HP_OMNIBOOK5
+ 	  Driver for the Embedded Controller in the Snapdragon X2-based HP
+ 	  OmniBook 5 16, which reports the fan speed, thermistor
+ 	  temperatures and hotkeys, and drives the mute LEDs and the
+-	  keyboard backlight timeout.
++	  keyboard backlight timeout. On the OmniBook Ultra 14 it also
++	  switches the EC's thermal profile.
+ 
+ 	  Say M or Y here to include this support.
+ 
+diff --git a/drivers/platform/arm64/hp-omnibook-5-ec.c b/drivers/platform/arm64/hp-omnibook-5-ec.c
+index a4d0be0..aa77111 100644
+--- a/drivers/platform/arm64/hp-omnibook-5-ec.c
++++ b/drivers/platform/arm64/hp-omnibook-5-ec.c
+@@ -18,6 +18,7 @@
+ #include <linux/leds.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
++#include <linux/platform_profile.h>
+ #include <linux/pm.h>
+ #include <linux/property.h>
+ #include <linux/string.h>
+@@ -54,6 +55,14 @@
+ #define HPEC_LED_ON		0x80
+ /* LED states in byte 1 of the HPEC_LED_GET reply, one bit per EC LED from LED 8 */
+ #define HPEC_LED_STATE(n)	BIT((n) - 0x08)
++/* Thermal profile, which HP's software sets through WMI command type 0x4c */
++#define HPEC_PROFILE		0x0e
++#define HPEC_PROFILE_GET	0x00
++#define HPEC_PROFILE_SET	0x01
++#define HPEC_PROFILE_PERFORMANCE	0x00
++#define HPEC_PROFILE_BALANCED	0x01
++#define HPEC_PROFILE_POWER_SAVER	0x04
++#define HPEC_PROFILE_SMART	0x05	/* the EC's default */
+ #define HPEC_THERMISTOR		0x26
+ #define HPEC_THERMISTOR_INVALID	0xff
+ #define HPEC_FAN		0xbc
+@@ -68,6 +77,7 @@
+ struct hpec_config {
+ 	u8 thermistors[HPEC_THERMISTOR_COUNT];
+ 	bool has_fn_lock;
++	bool has_profile;
+ };
+ 
+ /* The four thermistors HP's thermal zones enable, in their order */
+@@ -76,6 +86,12 @@ static const struct hpec_config hpec_bf1xxx_cfg = {
+ 	.has_fn_lock = true,
+ };
+ 
++static const struct hpec_config hpec_ultra_14_kg0_cfg = {
++	.thermistors = { 0x00, 0x07, 0x04, 0x0a },
++	.has_fn_lock = true,
++	.has_profile = true,
++};
++
+ static const struct hpec_config hpec_14_he0_cfg = {
+ 	.thermistors = { 0x00, 0x01, 0x05, 0x06 },
+ 	.has_fn_lock = false,
+@@ -96,6 +112,8 @@ static const struct key_entry hpec_keymap[] = {
+ 	{ KE_KEY, 0x11, { KEY_MICMUTE } },	/* F9, WMI 0x270 */
+ 	{ KE_IGNORE, 0x1d, },			/* backlight key, run by the EC */
+ 	{ KE_KEY, 0x1e, { KEY_PROG2 } },	/* F11, WMI 0x21a8 */
++	{ KE_IGNORE, 0x20, },			/* the EC slows the CPU down, board too warm */
++	{ KE_IGNORE, 0x21, },			/* and releases it again */
+ 	{ KE_IGNORE, 0x30, },			/* fan and thermistor notices */
+ 	{ KE_IGNORE, 0x31, },
+ 	{ KE_IGNORE, 0x32, },
+@@ -160,7 +178,12 @@ static int hpec_wait(struct hpec *ec, u8 status)
+ 	return -ETIMEDOUT;
+ }
+ 
+-static int hpec_command(struct hpec *ec, u8 cmd, u8 sub, u8 reply[HPEC_REPLY_LEN])
++/*
++ * Run a command. @data, if any, is its argument and goes to the buffer that
++ * the reply comes from.
++ */
++static int hpec_command_data(struct hpec *ec, u8 cmd, u8 sub,
++			     const u8 data[HPEC_REPLY_LEN], u8 reply[HPEC_REPLY_LEN])
+ {
+ 	u8 request[] = { cmd, sub };
+ 	int ret;
+@@ -171,6 +194,13 @@ static int hpec_command(struct hpec *ec, u8 cmd, u8 sub, u8 reply[HPEC_REPLY_LEN
+ 	if (ret)
+ 		return ret;
+ 
++	if (data) {
++		ret = i2c_smbus_write_i2c_block_data(ec->client, HPEC_REPLY,
++						     HPEC_REPLY_LEN, data);
++		if (ret)
++			return ret;
++	}
++
+ 	ret = i2c_smbus_write_i2c_block_data(ec->client, HPEC_REQUEST,
+ 					     sizeof(request), request);
+ 	if (ret)
+@@ -192,6 +222,11 @@ static int hpec_command(struct hpec *ec, u8 cmd, u8 sub, u8 reply[HPEC_REPLY_LEN
+ 	return ret == HPEC_REPLY_LEN ? 0 : -EIO;
+ }
+ 
++static int hpec_command(struct hpec *ec, u8 cmd, u8 sub, u8 reply[HPEC_REPLY_LEN])
++{
++	return hpec_command_data(ec, cmd, sub, NULL, reply);
++}
++
+ static int hpec_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
+ 			   u32 attr, int channel, long *val)
+ {
+@@ -410,6 +445,69 @@ static const struct attribute_group hpec_group = {
+ };
+ __ATTRIBUTE_GROUPS(hpec);
+ 
++static int hpec_profile_get(struct device *dev, enum platform_profile_option *profile)
++{
++	struct hpec *ec = dev_get_drvdata(dev);
++	u8 reply[HPEC_REPLY_LEN];
++	int ret;
++
++	ret = hpec_command(ec, HPEC_PROFILE, HPEC_PROFILE_GET, reply);
++	if (ret)
++		return ret;
++
++	switch (reply[0]) {
++	case HPEC_PROFILE_PERFORMANCE:
++		*profile = PLATFORM_PROFILE_PERFORMANCE;
++		return 0;
++	case HPEC_PROFILE_POWER_SAVER:
++		*profile = PLATFORM_PROFILE_LOW_POWER;
++		return 0;
++	case HPEC_PROFILE_BALANCED:
++	case HPEC_PROFILE_SMART:
++		*profile = PLATFORM_PROFILE_BALANCED;
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++static int hpec_profile_set(struct device *dev, enum platform_profile_option profile)
++{
++	struct hpec *ec = dev_get_drvdata(dev);
++	u8 data[HPEC_REPLY_LEN] = { };
++
++	switch (profile) {
++	case PLATFORM_PROFILE_PERFORMANCE:
++		data[0] = HPEC_PROFILE_PERFORMANCE;
++		break;
++	case PLATFORM_PROFILE_BALANCED:
++		data[0] = HPEC_PROFILE_SMART;
++		break;
++	case PLATFORM_PROFILE_LOW_POWER:
++		data[0] = HPEC_PROFILE_POWER_SAVER;
++		break;
++	default:
++		return -EOPNOTSUPP;
++	}
++
++	return hpec_command_data(ec, HPEC_PROFILE, HPEC_PROFILE_SET, data, NULL);
++}
++
++static int hpec_profile_probe(void *drvdata, unsigned long *choices)
++{
++	__set_bit(PLATFORM_PROFILE_LOW_POWER, choices);
++	__set_bit(PLATFORM_PROFILE_BALANCED, choices);
++	__set_bit(PLATFORM_PROFILE_PERFORMANCE, choices);
++
++	return 0;
++}
++
++static const struct platform_profile_ops hpec_profile_ops = {
++	.probe = hpec_profile_probe,
++	.profile_get = hpec_profile_get,
++	.profile_set = hpec_profile_set,
++};
++
+ static int hpec_probe(struct i2c_client *client)
+ {
+ 	struct device *dev = &client->dev;
+@@ -483,6 +581,16 @@ static int hpec_probe(struct i2c_client *client)
+ 	if (ret)
+ 		return ret;
+ 
++	if (ec->cfg->has_profile && IS_REACHABLE(CONFIG_ACPI_PLATFORM_PROFILE)) {
++		struct device *profile;
++
++		profile = devm_platform_profile_register(dev, "hp-omnibook-ec", ec,
++							 &hpec_profile_ops);
++		if (IS_ERR(profile))
++			return dev_err_probe(dev, PTR_ERR(profile),
++					     "cannot register the platform profile\n");
++	}
++
+ 	if (client->irq > 0) {
+ 		ret = devm_request_threaded_irq(dev, client->irq, NULL, hpec_irq,
+ 						IRQF_ONESHOT, "hp-omnibook-5-ec", ec);
+@@ -558,6 +666,7 @@ static DEFINE_SIMPLE_DEV_PM_OPS(hpec_pm_ops, hpec_suspend, hpec_resume);
+ static const struct of_device_id hpec_of_match[] = {
+ 	{ .compatible = "hp,omnibook-5-14-he0-ec", .data = &hpec_14_he0_cfg },
+ 	{ .compatible = "hp,omnibook-5-16-bf1xxx-ec", .data = &hpec_bf1xxx_cfg },
++	{ .compatible = "hp,omnibook-ultra-14-kg0xxx-ec", .data = &hpec_ultra_14_kg0_cfg },
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(of, hpec_of_match);
+-- 
+2.56.0
