@@ -1,0 +1,139 @@
+diff --git a/data/autosuspend.hwdb b/data/autosuspend.hwdb
+index 9717421..cdfebbf 100644
+--- a/data/autosuspend.hwdb
++++ b/data/autosuspend.hwdb
+@@ -359,6 +359,7 @@ usb:v138Ap00AB*
+ usb:v06CBp00CB*
+ usb:v06CBp00B7*
+ usb:v06CBp00D2*
++usb:v06CBp00C3*
+  ID_AUTOSUSPEND=1
+  ID_PERSIST=0
+ 
+diff --git a/libfprint/drivers/validity/validity.c b/libfprint/drivers/validity/validity.c
+index 4a87b23..789f173 100644
+--- a/libfprint/drivers/validity/validity.c
++++ b/libfprint/drivers/validity/validity.c
+@@ -40,6 +40,7 @@ static const FpIdEntry id_table[] = {
+   { .vid = 0x06CB, .pid = 0x00CB, .driver_data = VALIDITY_DEV_CB },
+   { .vid = 0x06CB, .pid = 0x00B7, .driver_data = VALIDITY_DEV_B7 },
+   { .vid = 0x06CB, .pid = 0x00D2, .driver_data = VALIDITY_DEV_D2 },
++  { .vid = 0x06CB, .pid = 0x00C3, .driver_data = VALIDITY_DEV_C3 },
+   { .vid = 0,      .pid = 0,      .driver_data = 0 },
+ };
+ 
+@@ -1655,6 +1656,17 @@ dev_open (FpDevice *device)
+   if (g_strcmp0 (g_getenv ("FP_DEVICE_EMULATION"), "1") == 0)
+     self->emulation_prints = g_ptr_array_new_with_free_func (g_object_unref);
+ 
++  /* Reset the sensor before every open.  Without this, a second open after
++   * close reuses the sensor state left by the previous session (an open TLS
++   * session on fw 6.7 sensors like 06cb:00c3), and the first capture of the
++   * new session makes the firmware reset and drop off the bus. */
++  if (!g_usb_device_reset (fpi_device_get_usb_device (device), &error))
++    {
++      validity_release_state (self);
++      fpi_device_open_complete (device, validity_map_removed_error (error));
++      return;
++    }
++
+   if (!g_usb_device_claim_interface (fpi_device_get_usb_device (device), 0, 0, &error))
+     {
+       validity_release_state (self);
+diff --git a/libfprint/drivers/validity/validity.h b/libfprint/drivers/validity/validity.h
+index d0388f9..730a496 100644
+--- a/libfprint/drivers/validity/validity.h
++++ b/libfprint/drivers/validity/validity.h
+@@ -64,6 +64,7 @@ typedef enum {
+   VALIDITY_DEV_CB,      /* 06cb:00cb (HP Pavilion x360 14-dh) */
+   VALIDITY_DEV_B7,      /* 06cb:00b7 (HP EliteBook 840 G6, 0xd51) -- hw-validated (@gfiguero) */
+   VALIDITY_DEV_D2,      /* 06cb:00d2 (HP ENVY 13-aq / ProBook 450 G10, 0x969) -- hw-validated (@david.escob.rodr) */
++  VALIDITY_DEV_C3,      /* 06cb:00c3 (HP USB Fingerprint Mouse, 57K0 0x199) */
+ } ValidityDeviceType;
+ 
+ /* Firmware version info from GET_VERSION (cmd 0x01) */
+diff --git a/libfprint/drivers/validity/validity_enroll.c b/libfprint/drivers/validity/validity_enroll.c
+index 624a704..78480fe 100644
+--- a/libfprint/drivers/validity/validity_enroll.c
++++ b/libfprint/drivers/validity/validity_enroll.c
+@@ -189,11 +189,9 @@ interrupt_cb (FpiUsbTransfer *transfer,
+    * scan-complete, because a single type-3 can carry both -- advancing to
+    * ENROLL_WAIT_SCAN_COMPLETE (which issues a fresh read) would lose it and
+    * hang. */
+-  if (target_state == VALIDITY_INT_FINGER_DOWN && int_type == 3 &&
+-      self->sensor.device_info &&
+-      validity_sensor_skips_finger_down (self->sensor.real_sensor_type))
++  if (target_state == VALIDITY_INT_FINGER_DOWN && int_type == 3)
+     {
+-      fp_info ("Finger detected on sensor (type-3; this silicon omits type-2)");
++      fp_info ("Finger detected on sensor (type-3 capture event)");
+       fpi_device_report_finger_status_changes (
+         FP_DEVICE (self), FP_FINGER_STATUS_PRESENT, FP_FINGER_STATUS_NEEDED);
+ 
+diff --git a/libfprint/drivers/validity/validity_fwext.c b/libfprint/drivers/validity/validity_fwext.c
+index 1a0ffaf..c2bff01 100644
+--- a/libfprint/drivers/validity/validity_fwext.c
++++ b/libfprint/drivers/validity/validity_fwext.c
+@@ -200,6 +200,8 @@ static const struct
+   /* NOT verified: same 0x969 silicon as 00cb, but sp138431 does not list
+    * 00d2 and no upload has been seen on it. */
+   { 0x06cb, 0x00d2, &fwext_hp_mis_qm },
++  /* HP USB Fingerprint Mouse (57K0, 0x199) - HP firmware package. */
++  { 0x06cb, 0x00c3, &fwext_hp_mis_qm },
+ };
+ 
+ const gchar *
+diff --git a/libfprint/drivers/validity/validity_hal.c b/libfprint/drivers/validity/validity_hal.c
+index e8d456c..8456dc6 100644
+--- a/libfprint/drivers/validity/validity_hal.c
++++ b/libfprint/drivers/validity/validity_hal.c
+@@ -120,6 +120,12 @@ static const ValidityDeviceDesc device_table[] = {
+     .pid = 0x00d2,
+     .flash_layout = &flash_layout_standard,
+   },
++
++  [VALIDITY_HAL_DEV_C3] = {
++    .vid = 0x06cb,
++    .pid = 0x00c3,
++    .flash_layout = &flash_layout_standard,
++  },
+ };
+ 
+ /* ================================================================
+diff --git a/libfprint/drivers/validity/validity_hal.h b/libfprint/drivers/validity/validity_hal.h
+index e6d2d30..5031632 100644
+--- a/libfprint/drivers/validity/validity_hal.h
++++ b/libfprint/drivers/validity/validity_hal.h
+@@ -34,6 +34,7 @@ typedef enum {
+   VALIDITY_HAL_DEV_CB,
+   VALIDITY_HAL_DEV_B7,
+   VALIDITY_HAL_DEV_D2,
++  VALIDITY_HAL_DEV_C3,
+ } ValidityHalDeviceType;
+ 
+ /* Flash partition entry — matches python-validity PartitionInfo:
+diff --git a/libfprint/drivers/validity/validity_verify.c b/libfprint/drivers/validity/validity_verify.c
+index f013258..7f90a12 100644
+--- a/libfprint/drivers/validity/validity_verify.c
++++ b/libfprint/drivers/validity/validity_verify.c
+@@ -121,13 +121,13 @@ verify_interrupt_cb (FpiUsbTransfer *transfer,
+           fpi_ssm_next_state (ssm);
+           return;
+         }
+-      /* 0x969/0xd51 silicon omits the type-2 finger-down and signals the
+-       * finger with a type-3 capture event. Accept it as finger-down; if it
+-       * already carries the scan-complete bit, skip VERIFY_WAIT_SCAN_COMPLETE
+-       * (a fresh read there would hang waiting for a type-3 that already
+-       * arrived). */
+-      if (int_type == 3 && self->sensor.device_info &&
+-          validity_sensor_skips_finger_down (self->sensor.real_sensor_type))
++      /* Some silicon (0x969/0xd51) omits the type-2 finger-down, and on a
++       * re-arm after an empty capture any sensor can see the finger already
++       * on the sensor and jump straight to a type-3 capture event. Accept
++       * type-3 as finger-down for every sensor; if it already carries the
++       * scan-complete bit, skip VERIFY_WAIT_SCAN_COMPLETE (a fresh read there
++       * would hang waiting for a type-3 that already arrived). */
++      if (int_type == 3)
+         {
+           if (transfer->actual_length >= 3 &&
+               (transfer->buffer[2] & VALIDITY_INT_SCAN_COMPLETE))
