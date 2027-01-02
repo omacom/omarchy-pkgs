@@ -1,0 +1,1523 @@
+diff --git a/data/tests/fwupdtool.sh b/data/tests/fwupdtool.sh
+index 1d67e8b..486e5bb 100755
+--- a/data/tests/fwupdtool.sh
++++ b/data/tests/fwupdtool.sh
+@@ -59,7 +59,7 @@ run export-hwids ${TMPDIR}/hwids.ini
+ expect_rc 0
+ 
+ UNAME=$(uname -m)
+-if [ "${UNAME}" = "x86_64" ] || [ "${UNAME}" = "i686" ]; then
++if [ "${UNAME}" = "x86_64" ] || [ "${UNAME}" = "i686" ] || [ "${UNAME}" = "aarch64" ]; then
+     EXPECTED=0
+ else
+     EXPECTED=1
+diff --git a/meson.build b/meson.build
+index 87540af..1441aee 100644
+--- a/meson.build
++++ b/meson.build
+@@ -296,9 +296,10 @@ if build_standalone
+   endif
+   host_cpu = host_machine.cpu_family()
+   hsi = get_option('hsi').require(host_machine.system() == 'linux').require(
+-    host_cpu in ['x86', 'x86_64']
++    host_cpu in ['x86', 'x86_64', 'aarch64']
+   ).allowed()
+   if hsi
++    conf.set_quoted('HOST_CPU_FAMILY', host_cpu)
+     conf.set('HAVE_HSI', '1')
+   endif
+   libxmlb = dependency(
+diff --git a/plugins/apple-silicon/README.md b/plugins/apple-silicon/README.md
+new file mode 100644
+index 0000000..dfcfcfb
+--- /dev/null
++++ b/plugins/apple-silicon/README.md
+@@ -0,0 +1,26 @@
++# Apple Silicon
++
++This Linux plugin reads the [Aura v1 boot record](https://github.com/aurora-silicon/aura/blob/main/docs/secure-boot.md)
++and the [LocalPolicy fields](https://support.apple.com/guide/security/secc745a0845/web)
++that iBoot passes through the device tree. An unverified loader can alter the
++record. Its claims are advisory. A manifest hash alone cannot establish the
++signature status of Stage 1. Missing policy bits leave the mode unknown.
++
++Stage 2 verification comes from the first Stage 1 next-stage measurement.
++A rollback or malformed signature record is a verification failure. An
++unsigned verdict accompanied by signing metadata is ambiguous and is
++omitted. Reporting an enforced chain requires both a verified first link
++under enforcement and a verified, enforcing handoff.
++
++The SEP check reports a bound driver. The root check identifies a direct LUKS
++mapping, and skips unfamiliar block stacks. Neither proves that user data is
++protected by the Secure Enclave. The plugin does not update firmware.
++
++## External Interface Access
++
++Read-only access to the Linux device tree, platform driver bindings, root mount
++source and block device metadata.
++
++## Version Considerations
++
++This plugin is built in to fwupd on Linux.
+diff --git a/plugins/apple-silicon/fu-apple-silicon-plugin.c b/plugins/apple-silicon/fu-apple-silicon-plugin.c
+new file mode 100644
+index 0000000..7b9dee9
+--- /dev/null
++++ b/plugins/apple-silicon/fu-apple-silicon-plugin.c
+@@ -0,0 +1,332 @@
++/*
++ * Copyright 2026 Ryan Murray <ryan@aurorasilicon.org>
++ *
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++
++#include "config.h"
++
++#include <gio/gunixmounts.h>
++#include <sys/stat.h>
++#include <sys/sysmacros.h>
++
++#include "fu-apple-silicon-plugin.h"
++
++struct _FuAppleSiliconPlugin {
++	FuPlugin parent_instance;
++};
++
++G_DEFINE_TYPE(FuAppleSiliconPlugin, fu_apple_silicon_plugin, FU_TYPE_PLUGIN)
++
++static void
++fu_apple_silicon_plugin_add_attr(FuPlugin *plugin,
++				 FuSecurityAttrs *attrs,
++				 const gchar *id,
++				 const gchar *title,
++				 const gchar *description,
++				 FwupdSecurityAttrResult result,
++				 FwupdSecurityAttrResult expected)
++{
++	g_autoptr(FwupdSecurityAttr) attr = fu_plugin_security_attr_new(plugin, id);
++	fwupd_security_attr_set_name(attr, title);
++	fwupd_security_attr_set_title(attr, title);
++	fwupd_security_attr_set_description(attr, description);
++	fwupd_security_attr_add_flag(attr, FWUPD_SECURITY_ATTR_FLAG_RUNTIME_ISSUE);
++	fwupd_security_attr_set_result_success(attr, expected);
++	fwupd_security_attr_set_result(attr, result);
++	if (result == expected)
++		fwupd_security_attr_add_flag(attr, FWUPD_SECURITY_ATTR_FLAG_SUCCESS);
++	fu_security_attrs_append(attrs, attr);
++}
++
++/* DT strings include their NUL. Reject truncated values and trailing data. */
++static gchar *
++fu_apple_silicon_plugin_read_string(const gchar *dir, const gchar *name)
++{
++	g_autofree gchar *fn = g_build_filename(dir, name, NULL);
++	g_autofree gchar *buf = NULL;
++	gsize len = 0;
++	if (!g_file_get_contents(fn, &buf, &len, NULL) || strlen(buf) + 1 != len)
++		return NULL;
++	return g_steal_pointer(&buf);
++}
++
++static gboolean
++fu_apple_silicon_plugin_matches(const gchar *dir, const gchar *name, const gchar *expected)
++{
++	g_autofree gchar *value = fu_apple_silicon_plugin_read_string(dir, name);
++	return g_strcmp0(value, expected) == 0;
++}
++
++/* A device can advertise a more specific binding before the generic one. */
++static gboolean
++fu_apple_silicon_plugin_is_compatible(const gchar *dir, const gchar *value)
++{
++	g_autofree gchar *fn = g_build_filename(dir, "compatible", NULL);
++	g_autofree gchar *buf = NULL;
++	gsize len = 0;
++	if (!g_file_get_contents(fn, &buf, &len, NULL) || len == 0 || buf[len - 1] != '\0')
++		return FALSE;
++	for (gsize pos = 0; pos < len; pos += strlen(buf + pos) + 1) {
++		if (g_str_equal(buf + pos, value))
++			return TRUE;
++	}
++	return FALSE;
++}
++
++/* These are unmodified ADT properties, little endian unlike FDT cells. */
++static gint
++fu_apple_silicon_plugin_read_bool(const gchar *dir, const gchar *name)
++{
++	g_autofree gchar *fn = g_build_filename(dir, name, NULL);
++	g_autofree gchar *buf = NULL;
++	gsize len = 0;
++	if (!g_file_get_contents(fn, &buf, &len, NULL) || len != 4 || buf[1] || buf[2] || buf[3] ||
++	    (buf[0] != 0 && buf[0] != 1))
++		return -1;
++	return buf[0];
++}
++
++static void
++fu_apple_silicon_plugin_add_policy(FuPlugin *plugin, FuSecurityAttrs *attrs, const gchar *dir)
++{
++	/* https://support.apple.com/guide/security/secc745a0845/web */
++	gint reduced = fu_apple_silicon_plugin_read_bool(dir, "apple,lp-smb0");
++	gint custom = fu_apple_silicon_plugin_read_bool(dir, "apple,lp-smb1");
++	gint unlocked = fu_apple_silicon_plugin_read_bool(dir, "apple,lp-sip2");
++	const gchar *mode = NULL;
++
++	/* an incomplete handoff cannot establish Full Security */
++	if (reduced == 1 && custom == 1)
++		mode = "Full Security (Permissive policy)";
++	else if (reduced == 1 && custom == 0)
++		mode = "Full Security (Reduced policy)";
++	else if (reduced == 0 && custom == 0)
++		mode = "Full Security (Full policy)";
++	if (mode != NULL)
++		fu_apple_silicon_plugin_add_attr(
++		    plugin,
++		    attrs,
++		    "org.fwupd.hsi.Apple.FullSecurity",
++		    mode,
++		    "Whether the reported LocalPolicy requires Full Security.",
++		    reduced ? FWUPD_SECURITY_ATTR_RESULT_NOT_ENABLED
++			    : FWUPD_SECURITY_ATTR_RESULT_ENABLED,
++		    FWUPD_SECURITY_ATTR_RESULT_ENABLED);
++	if (unlocked >= 0)
++		fu_apple_silicon_plugin_add_attr(
++		    plugin,
++		    attrs,
++		    "org.fwupd.hsi.Apple.CtrrPolicy",
++		    "iBoot kernel text lock policy",
++		    "Whether LocalPolicy requires iBoot to lock the kernel text region.",
++		    unlocked ? FWUPD_SECURITY_ATTR_RESULT_NOT_ENABLED
++			     : FWUPD_SECURITY_ATTR_RESULT_ENABLED,
++		    FWUPD_SECURITY_ATTR_RESULT_ENABLED);
++}
++
++/* A signature can be valid even when the stage did not enforce verification. */
++static gboolean
++fu_apple_silicon_plugin_add_stage2(FuPlugin *plugin, FuSecurityAttrs *attrs, const gchar *first)
++{
++	g_autofree gchar *verdict = NULL;
++	FwupdSecurityAttrResult result = FWUPD_SECURITY_ATTR_RESULT_NOT_VALID;
++	const gchar *title = "Stage 2 verification";
++	const gchar *description = NULL;
++
++	if (!fu_apple_silicon_plugin_matches(first, "stage", "stage1") ||
++	    !fu_apple_silicon_plugin_matches(first, "component", "next-stage"))
++		return FALSE;
++	verdict = fu_apple_silicon_plugin_read_string(first, "verdict");
++	if (verdict == NULL)
++		return FALSE;
++	if (g_str_equal(verdict, "verified")) {
++		title = "Stage 2 signature";
++		description = "Stage 1 reports a verified signature for Stage 2.";
++		result = FWUPD_SECURITY_ATTR_RESULT_VALID;
++	} else if (g_str_equal(verdict, "unsigned")) {
++		g_autofree gchar *key = g_build_filename(first, "key-id", NULL);
++		g_autofree gchar *version = g_build_filename(first, "security-version", NULL);
++		/* an imported verdict may lose its original reason */
++		if (g_file_test(key, G_FILE_TEST_EXISTS) ||
++		    g_file_test(version, G_FILE_TEST_EXISTS))
++			return FALSE;
++		title = "Stage 2 signature";
++		description = "Stage 1 reports no signature for Stage 2.";
++		result = FWUPD_SECURITY_ATTR_RESULT_NOT_FOUND;
++	} else if (g_str_equal(verdict, "bad-signature")) {
++		title = "Stage 2 signature";
++		description = "Stage 1 reports an invalid signature for Stage 2.";
++	} else if (g_str_equal(verdict, "rollback")) {
++		description = "Stage 2 is below the required security version.";
++	} else if (g_str_equal(verdict, "bad-format")) {
++		description = "Stage 1 could not parse the Stage 2 signature record.";
++	} else if (g_str_equal(verdict, "test-key")) {
++		description = "Stage 2 was signed with a public test key.";
++	} else if (g_str_equal(verdict, "unknown-key")) {
++		description = "Stage 1 did not recognize the signing key for Stage 2.";
++	} else {
++		/* omit measurements and unknown verdicts */
++		return FALSE;
++	}
++	fu_apple_silicon_plugin_add_attr(plugin,
++					 attrs,
++					 "org.fwupd.hsi.Apple.Stage2",
++					 title,
++					 description,
++					 result,
++					 FWUPD_SECURITY_ATTR_RESULT_VALID);
++	return result == FWUPD_SECURITY_ATTR_RESULT_VALID &&
++	       fu_apple_silicon_plugin_matches(first, "policy", "enforce");
++}
++
++static void
++fu_apple_silicon_plugin_add_boot(FuPlugin *plugin, FuSecurityAttrs *attrs, const gchar *dir)
++{
++	g_autofree gchar *first = g_build_filename(dir, "measurement@0", NULL);
++	g_autofree gchar *state = fu_apple_silicon_plugin_read_string(dir, "state");
++	gboolean first_enforced;
++	gboolean verified;
++	g_autofree gchar *coih_path = g_build_filename(dir, "apple,lp-coih", NULL);
++	g_autofree gchar *coih = NULL;
++	gsize len = 0;
++
++	/* coih is a SHA-384 digest, not a signature verdict. */
++	if (g_file_get_contents(coih_path, &coih, &len, NULL) && len == 48 &&
++	    memcmp(coih, (guint8[48]){0}, 48) != 0)
++		fu_apple_silicon_plugin_add_attr(
++		    plugin,
++		    attrs,
++		    "org.fwupd.hsi.Apple.Stage1Manifest",
++		    "Stage 1 manifest hash",
++		    "LocalPolicy reports a hash for the custom boot object. This "
++		    "does not verify its signature.",
++		    FWUPD_SECURITY_ATTR_RESULT_FOUND,
++		    FWUPD_SECURITY_ATTR_RESULT_FOUND);
++
++	first_enforced = fu_apple_silicon_plugin_add_stage2(plugin, attrs, first);
++	verified = first_enforced && g_strcmp0(state, "verified") == 0 &&
++		   fu_apple_silicon_plugin_matches(dir, "policy", "enforce");
++	if (verified || g_strcmp0(state, "partial") == 0 || g_strcmp0(state, "unverified") == 0)
++		fu_apple_silicon_plugin_add_attr(
++		    plugin,
++		    attrs,
++		    "org.fwupd.hsi.Apple.BootChain",
++		    "Bootloader verification",
++		    "Whether the bootloader reports enforced verification across "
++		    "its payload chain. This is not hardware attestation.",
++		    verified ? FWUPD_SECURITY_ATTR_RESULT_ENABLED
++			     : FWUPD_SECURITY_ATTR_RESULT_NOT_ENABLED,
++		    FWUPD_SECURITY_ATTR_RESULT_ENABLED);
++}
++
++/* Only describe the root mount's immediate block device. In particular, neither a
++ * swap device nor a different volume with a LUKS header tells us about root. */
++static void
++fu_apple_silicon_plugin_add_root(FuPlugin *plugin, FuSecurityAttrs *attrs, const gchar *sysfs)
++{
++	g_autoptr(GUnixMountEntry) mount = NULL;
++	const gchar *source;
++	struct stat st;
++	g_autofree gchar *dev = NULL;
++	g_autofree gchar *uuid_path = NULL;
++	g_autofree gchar *partition = NULL;
++	g_autofree gchar *uuid = NULL;
++	gboolean luks = FALSE;
++#if GLIB_CHECK_VERSION(2, 84, 0)
++	mount = g_unix_mount_entry_at("/", NULL);
++	if (mount == NULL)
++		return;
++	source = g_unix_mount_entry_get_device_path(mount);
++#else
++	mount = g_unix_mount_at("/", NULL);
++	if (mount == NULL)
++		return;
++	source = g_unix_mount_get_device_path(mount);
++#endif
++	if (source == NULL || !g_str_has_prefix(source, "/dev/") || stat(source, &st) != 0 ||
++	    !S_ISBLK(st.st_mode))
++		return;
++	dev = g_strdup_printf("%u:%u", major(st.st_rdev), minor(st.st_rdev));
++	uuid_path = g_build_filename(sysfs, "dev", "block", dev, "dm", "uuid", NULL);
++	partition = g_build_filename(sysfs, "dev", "block", dev, "partition", NULL);
++	if (g_file_get_contents(uuid_path, &uuid, NULL, NULL))
++		luks = g_str_has_prefix(uuid, "CRYPT-LUKS1-") ||
++		       g_str_has_prefix(uuid, "CRYPT-LUKS2-");
++	if (!luks && !g_file_test(partition, G_FILE_TEST_EXISTS))
++		return;
++	fu_apple_silicon_plugin_add_attr(
++	    plugin,
++	    attrs,
++	    "org.fwupd.hsi.Linux.RootLuks",
++	    "Root mount on LUKS",
++	    "Checks only for a direct LUKS mapping under the root mount, not "
++	    "other disks or forms of encryption.",
++	    luks ? FWUPD_SECURITY_ATTR_RESULT_ENABLED : FWUPD_SECURITY_ATTR_RESULT_NOT_ENABLED,
++	    FWUPD_SECURITY_ATTR_RESULT_ENABLED);
++}
++
++static gboolean
++fu_apple_silicon_plugin_has_sep(const gchar *sysfs)
++{
++	g_autofree gchar *drivers =
++	    g_build_filename(sysfs, "bus", "platform", "drivers", "apple_sep", NULL);
++	g_autoptr(GDir) dir = g_dir_open(drivers, 0, NULL);
++	const gchar *name;
++	if (dir == NULL)
++		return FALSE;
++	while ((name = g_dir_read_name(dir)) != NULL) {
++		g_autofree gchar *node = g_build_filename(drivers, name, "of_node", NULL);
++		if (fu_apple_silicon_plugin_is_compatible(node, "apple,sep"))
++			return TRUE;
++	}
++	return FALSE;
++}
++
++static void
++fu_apple_silicon_plugin_add_security_attrs(FuPlugin *plugin, FuSecurityAttrs *attrs)
++{
++	FuContext *ctx = fu_plugin_get_context(plugin);
++	const gchar *sysfs = fu_context_get_path(ctx, FU_PATH_KIND_SYSFSDIR, NULL);
++	g_autofree gchar *dir = fu_context_build_filename(ctx,
++							  NULL,
++							  FU_PATH_KIND_SYSFSDIR_FW,
++							  "devicetree",
++							  "base",
++							  "chosen",
++							  "aurora,boot-security",
++							  NULL);
++	gboolean sep = sysfs != NULL && fu_apple_silicon_plugin_has_sep(sysfs);
++	gboolean record =
++	    dir != NULL && fu_apple_silicon_plugin_is_compatible(dir, "aurora,boot-security-v1");
++	if (!record && !sep)
++		return;
++	if (sep)
++		fu_apple_silicon_plugin_add_attr(
++		    plugin,
++		    attrs,
++		    "org.fwupd.hsi.Apple.Sep",
++		    "Secure Enclave driver",
++		    "A Secure Enclave device is bound to the kernel driver. This "
++		    "does not imply key protection.",
++		    FWUPD_SECURITY_ATTR_RESULT_FOUND,
++		    FWUPD_SECURITY_ATTR_RESULT_FOUND);
++	if (record) {
++		fu_apple_silicon_plugin_add_policy(plugin, attrs, dir);
++		fu_apple_silicon_plugin_add_boot(plugin, attrs, dir);
++	}
++	if (sysfs != NULL)
++		fu_apple_silicon_plugin_add_root(plugin, attrs, sysfs);
++}
++
++static void
++fu_apple_silicon_plugin_init(FuAppleSiliconPlugin *self)
++{
++}
++
++static void
++fu_apple_silicon_plugin_class_init(FuAppleSiliconPluginClass *klass)
++{
++	FuPluginClass *plugin_class = FU_PLUGIN_CLASS(klass);
++	plugin_class->add_security_attrs = fu_apple_silicon_plugin_add_security_attrs;
++}
+diff --git a/plugins/apple-silicon/fu-apple-silicon-plugin.h b/plugins/apple-silicon/fu-apple-silicon-plugin.h
+new file mode 100644
+index 0000000..d947681
+--- /dev/null
++++ b/plugins/apple-silicon/fu-apple-silicon-plugin.h
+@@ -0,0 +1,15 @@
++/*
++ * Copyright 2026 Ryan Murray <ryan@aurorasilicon.org>
++ *
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++
++#pragma once
++
++#include <fwupdplugin.h>
++
++G_DECLARE_FINAL_TYPE(FuAppleSiliconPlugin,
++		     fu_apple_silicon_plugin,
++		     FU,
++		     APPLE_SILICON_PLUGIN,
++		     FuPlugin)
+diff --git a/plugins/apple-silicon/fu-self-test.c b/plugins/apple-silicon/fu-self-test.c
+new file mode 100644
+index 0000000..c5c7e7b
+--- /dev/null
++++ b/plugins/apple-silicon/fu-self-test.c
+@@ -0,0 +1,266 @@
++/*
++ * Copyright 2026 Ryan Murray <ryan@aurorasilicon.org>
++ *
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++
++#include "config.h"
++
++#include "fu-apple-silicon-plugin.h"
++#include "fu-context-private.h"
++#include "fu-plugin-private.h"
++#include "fu-security-attrs-private.h"
++
++static void
++fu_apple_silicon_policy_func(void)
++{
++	g_autoptr(FuContext) ctx = fu_context_new_full(FU_CONTEXT_FLAG_NO_QUIRKS);
++	g_autoptr(FuPlugin) plugin =
++	    fu_plugin_new_from_gtype(fu_apple_silicon_plugin_get_type(), ctx);
++	g_autoptr(GError) error = NULL;
++	g_autoptr(FuTemporaryDirectory) tmp = fu_temporary_directory_new("apple-policy", &error);
++	g_autofree gchar *dir = NULL;
++	g_autofree gchar *compatible = NULL;
++	g_autofree gchar *smb0 = NULL;
++	g_autofree gchar *smb1 = NULL;
++	const gchar *id = "org.fwupd.hsi.Apple.FullSecurity";
++	struct {
++		guint8 reduced;
++		guint8 custom;
++		gssize len;
++		const gchar *expected;
++	} cases[] = {
++	    {0, 0, 4, "Full Security (Full policy)"},
++	    {1, 0, 4, "Full Security (Reduced policy)"},
++	    {1, 1, 4, "Full Security (Permissive policy)"},
++	    {0, 1, 4, NULL},
++	    {0, 0, 1, NULL},
++	    {1, 2, 4, NULL},
++	    {1, 0, 0, NULL},
++	};
++	g_assert_no_error(error);
++	fu_path_store_set_tmpdir(fu_context_get_path_store(ctx), FU_PATH_KIND_SYSFSDIR_FW, tmp);
++	fu_path_store_set_tmpdir(fu_context_get_path_store(ctx), FU_PATH_KIND_SYSFSDIR, tmp);
++	dir = fu_temporary_directory_build(tmp,
++					   "devicetree",
++					   "base",
++					   "chosen",
++					   "aurora,boot-security",
++					   NULL);
++	g_assert_cmpint(g_mkdir_with_parents(dir, 0700), ==, 0);
++	compatible = g_build_filename(dir, "compatible", NULL);
++	smb0 = g_build_filename(dir, "apple,lp-smb0", NULL);
++	smb1 = g_build_filename(dir, "apple,lp-smb1", NULL);
++	g_assert_true(g_file_set_contents(compatible,
++					  "aurora,boot-security-v1",
++					  sizeof("aurora,boot-security-v1"),
++					  NULL));
++	for (guint i = 0; i < G_N_ELEMENTS(cases); i++) {
++		g_autoptr(FuSecurityAttrs) attrs = fu_security_attrs_new();
++		g_autoptr(FwupdSecurityAttr) attr = NULL;
++		const gchar a[4] = {cases[i].reduced};
++		const gchar b[4] = {cases[i].custom};
++		g_assert_true(g_file_set_contents(smb0, a, sizeof(a), NULL));
++		g_assert_true(g_file_set_contents(smb1, b, cases[i].len, NULL));
++		fu_plugin_runner_add_security_attrs(plugin, attrs);
++		attr = fu_security_attrs_get_by_appstream_id(attrs, id, NULL);
++		if (cases[i].expected == NULL) {
++			g_assert_null(attr);
++			continue;
++		}
++		g_assert_nonnull(attr);
++		g_assert_cmpstr(fwupd_security_attr_get_title(attr), ==, cases[i].expected);
++		g_assert_cmpint(
++		    fwupd_security_attr_has_flag(attr, FWUPD_SECURITY_ATTR_FLAG_SUCCESS),
++		    ==,
++		    cases[i].reduced == 0);
++	}
++}
++
++static void
++fu_apple_silicon_sep_func(void)
++{
++	g_autoptr(FuContext) ctx = fu_context_new_full(FU_CONTEXT_FLAG_NO_QUIRKS);
++	g_autoptr(FuPlugin) plugin =
++	    fu_plugin_new_from_gtype(fu_apple_silicon_plugin_get_type(), ctx);
++	g_autoptr(GError) error = NULL;
++	g_autoptr(FuTemporaryDirectory) tmp = fu_temporary_directory_new("apple-sep", &error);
++	g_autofree gchar *dir = NULL;
++	g_autofree gchar *fn = NULL;
++	const gchar compatible[] = "apple,specific-sep\0apple,sep";
++	g_assert_no_error(error);
++	fu_path_store_set_tmpdir(fu_context_get_path_store(ctx), FU_PATH_KIND_SYSFSDIR, tmp);
++	fu_path_store_set_tmpdir(fu_context_get_path_store(ctx), FU_PATH_KIND_SYSFSDIR_FW, tmp);
++	dir = fu_temporary_directory_build(tmp,
++					   "bus",
++					   "platform",
++					   "drivers",
++					   "apple_sep",
++					   "device",
++					   "of_node",
++					   NULL);
++	g_assert_cmpint(g_mkdir_with_parents(dir, 0700), ==, 0);
++	fn = g_build_filename(dir, "compatible", NULL);
++	for (guint i = 0; i < 2; i++) {
++		g_autoptr(FuSecurityAttrs) attrs = fu_security_attrs_new();
++		g_autoptr(FwupdSecurityAttr) attr = NULL;
++		g_assert_true(g_file_set_contents(fn, compatible, sizeof(compatible) - i, NULL));
++		fu_plugin_runner_add_security_attrs(plugin, attrs);
++		attr =
++		    fu_security_attrs_get_by_appstream_id(attrs, "org.fwupd.hsi.Apple.Sep", NULL);
++		g_assert_cmpint(attr != NULL, ==, i == 0);
++	}
++}
++
++static void
++fu_apple_silicon_write_string(const gchar *dir, const gchar *name, const gchar *value)
++{
++	g_autofree gchar *fn = g_build_filename(dir, name, NULL);
++	g_assert_true(g_file_set_contents(fn, value, strlen(value) + 1, NULL));
++}
++
++static void
++fu_apple_silicon_boot_func(void)
++{
++	g_autoptr(FuContext) ctx = fu_context_new_full(FU_CONTEXT_FLAG_NO_QUIRKS);
++	g_autoptr(FuPlugin) plugin =
++	    fu_plugin_new_from_gtype(fu_apple_silicon_plugin_get_type(), ctx);
++	g_autoptr(GError) error = NULL;
++	g_autoptr(FuTemporaryDirectory) tmp = fu_temporary_directory_new("apple-boot", &error);
++	g_autofree gchar *dir = NULL;
++	g_autofree gchar *first = NULL;
++	g_autofree gchar *verdict = NULL;
++	const gchar *stage_id = "org.fwupd.hsi.Apple.Stage2";
++	const gchar *chain_id = "org.fwupd.hsi.Apple.BootChain";
++	const struct {
++		const gchar *value;
++		FwupdSecurityAttrResult result;
++		const gchar *title;
++	} cases[] = {
++	    {"verified", FWUPD_SECURITY_ATTR_RESULT_VALID, "Stage 2 signature"},
++	    {"unsigned", FWUPD_SECURITY_ATTR_RESULT_NOT_FOUND, "Stage 2 signature"},
++	    {"bad-signature", FWUPD_SECURITY_ATTR_RESULT_NOT_VALID, "Stage 2 signature"},
++	    {"test-key", FWUPD_SECURITY_ATTR_RESULT_NOT_VALID, "Stage 2 verification"},
++	    {"unknown-key", FWUPD_SECURITY_ATTR_RESULT_NOT_VALID, "Stage 2 verification"},
++	    {"rollback", FWUPD_SECURITY_ATTR_RESULT_NOT_VALID, "Stage 2 verification"},
++	    {"bad-format", FWUPD_SECURITY_ATTR_RESULT_NOT_VALID, "Stage 2 verification"},
++	    {"measured", FWUPD_SECURITY_ATTR_RESULT_UNKNOWN, NULL},
++	    {"future", FWUPD_SECURITY_ATTR_RESULT_UNKNOWN, NULL},
++	};
++	g_assert_no_error(error);
++	fu_path_store_set_tmpdir(fu_context_get_path_store(ctx), FU_PATH_KIND_SYSFSDIR_FW, tmp);
++	fu_path_store_set_tmpdir(fu_context_get_path_store(ctx), FU_PATH_KIND_SYSFSDIR, tmp);
++	dir = fu_temporary_directory_build(tmp,
++					   "devicetree",
++					   "base",
++					   "chosen",
++					   "aurora,boot-security",
++					   NULL);
++	first = g_build_filename(dir, "measurement@0", NULL);
++	verdict = g_build_filename(first, "verdict", NULL);
++	g_assert_cmpint(g_mkdir_with_parents(first, 0700), ==, 0);
++	fu_apple_silicon_write_string(dir, "compatible", "aurora,boot-security-v1");
++	fu_apple_silicon_write_string(dir, "state", "verified");
++	fu_apple_silicon_write_string(dir, "policy", "enforce");
++	/* the manifest is a nonzero SHA-384 digest and says nothing about a signature */
++	{
++		g_autofree gchar *hash = g_build_filename(dir, "apple,lp-coih", NULL);
++		gchar digest[48] = {0};
++		for (guint i = 0; i < 3; i++) {
++			g_autoptr(FuSecurityAttrs) attrs = fu_security_attrs_new();
++			g_autoptr(FwupdSecurityAttr) manifest = NULL;
++			digest[0] = i;
++			g_assert_true(
++			    g_file_set_contents(hash, digest, sizeof(digest) - (i == 1), NULL));
++			fu_plugin_runner_add_security_attrs(plugin, attrs);
++			manifest = fu_security_attrs_get_by_appstream_id(
++			    attrs,
++			    "org.fwupd.hsi.Apple.Stage1Manifest",
++			    NULL);
++			g_assert_cmpint(manifest != NULL, ==, i == 2);
++			if (manifest != NULL)
++				g_assert_cmpint(fwupd_security_attr_get_result(manifest),
++						==,
++						FWUPD_SECURITY_ATTR_RESULT_FOUND);
++			g_assert_null(fu_security_attrs_get_by_appstream_id(attrs, stage_id, NULL));
++			g_assert_null(fu_security_attrs_get_by_appstream_id(attrs, chain_id, NULL));
++		}
++	}
++	fu_apple_silicon_write_string(first, "stage", "stage1");
++	fu_apple_silicon_write_string(first, "component", "next-stage");
++	fu_apple_silicon_write_string(first, "policy", "enforce");
++	for (guint i = 0; i < G_N_ELEMENTS(cases); i++) {
++		g_autoptr(FuSecurityAttrs) attrs = fu_security_attrs_new();
++		g_autoptr(FwupdSecurityAttr) stage = NULL;
++		g_autoptr(FwupdSecurityAttr) chain = NULL;
++		gboolean valid = cases[i].result == FWUPD_SECURITY_ATTR_RESULT_VALID;
++		fu_apple_silicon_write_string(first, "verdict", cases[i].value);
++		fu_plugin_runner_add_security_attrs(plugin, attrs);
++		stage = fu_security_attrs_get_by_appstream_id(attrs, stage_id, NULL);
++		chain = fu_security_attrs_get_by_appstream_id(attrs, chain_id, NULL);
++		g_assert_cmpint(chain != NULL, ==, valid);
++		if (valid)
++			g_assert_true(
++			    fwupd_security_attr_has_flag(chain, FWUPD_SECURITY_ATTR_FLAG_SUCCESS));
++		if (cases[i].title == NULL) {
++			g_assert_null(stage);
++			continue;
++		}
++		g_assert_nonnull(stage);
++		g_assert_cmpstr(fwupd_security_attr_get_title(stage), ==, cases[i].title);
++		g_assert_cmpint(fwupd_security_attr_get_result(stage), ==, cases[i].result);
++		g_assert_cmpint(
++		    fwupd_security_attr_has_flag(stage, FWUPD_SECURITY_ATTR_FLAG_SUCCESS),
++		    ==,
++		    valid);
++	}
++
++	/* reject missing terminators and additional strings */
++	for (guint i = 0; i < 2; i++) {
++		g_autoptr(FuSecurityAttrs) attrs = fu_security_attrs_new();
++		const gchar data[] = "verified\0extra";
++		g_assert_true(
++		    g_file_set_contents(verdict, data, i == 0 ? strlen(data) : sizeof(data), NULL));
++		fu_plugin_runner_add_security_attrs(plugin, attrs);
++		g_assert_null(fu_security_attrs_get_by_appstream_id(attrs, stage_id, NULL));
++		g_assert_null(fu_security_attrs_get_by_appstream_id(attrs, chain_id, NULL));
++	}
++
++	/* a verified signature alone does not establish enforcement */
++	fu_apple_silicon_write_string(first, "verdict", "verified");
++	fu_apple_silicon_write_string(first, "policy", "off");
++	{
++		g_autoptr(FuSecurityAttrs) attrs = fu_security_attrs_new();
++		g_autoptr(FwupdSecurityAttr) stage = NULL;
++		fu_plugin_runner_add_security_attrs(plugin, attrs);
++		stage = fu_security_attrs_get_by_appstream_id(attrs, stage_id, NULL);
++		g_assert_nonnull(stage);
++		g_assert_null(fu_security_attrs_get_by_appstream_id(attrs, chain_id, NULL));
++	}
++
++	/* an imported unsigned verdict with a key ID is ambiguous */
++	fu_apple_silicon_write_string(first, "verdict", "unsigned");
++	fu_apple_silicon_write_string(first, "key-id", "1234567");
++	fu_apple_silicon_write_string(dir, "state", "partial");
++	{
++		g_autoptr(FuSecurityAttrs) attrs = fu_security_attrs_new();
++		g_autoptr(FwupdSecurityAttr) chain = NULL;
++		fu_plugin_runner_add_security_attrs(plugin, attrs);
++		g_assert_null(fu_security_attrs_get_by_appstream_id(attrs, stage_id, NULL));
++		chain = fu_security_attrs_get_by_appstream_id(attrs, chain_id, NULL);
++		g_assert_nonnull(chain);
++		g_assert_cmpint(fwupd_security_attr_get_result(chain),
++				==,
++				FWUPD_SECURITY_ATTR_RESULT_NOT_ENABLED);
++	}
++}
++
++int
++main(int argc, char **argv)
++{
++	g_test_init(&argc, &argv, NULL);
++	g_test_add_func("/apple-silicon/sep", fu_apple_silicon_sep_func);
++	g_test_add_func("/apple-silicon/policy", fu_apple_silicon_policy_func);
++	g_test_add_func("/apple-silicon/boot", fu_apple_silicon_boot_func);
++	return g_test_run();
++}
+diff --git a/plugins/apple-silicon/meson.build b/plugins/apple-silicon/meson.build
+new file mode 100644
+index 0000000..e3eddf8
+--- /dev/null
++++ b/plugins/apple-silicon/meson.build
+@@ -0,0 +1,49 @@
++host_machine.system() == 'linux' or subdir_done()
++hsi or subdir_done()
++
++cargs = ['-DG_LOG_DOMAIN="FuPluginAppleSilicon"']
++plugins += {
++  meson.current_source_dir().split('/')[-1]: true,
++}
++
++plugin_builtin_apple_silicon = static_library(
++  'fu_plugin_apple_silicon',
++  sources: [
++    'fu-apple-silicon-plugin.c',
++  ],
++  include_directories: plugin_incdirs,
++  link_with: plugin_libs,
++  c_args: cargs,
++  dependencies: plugin_deps,
++)
++plugin_builtins += plugin_builtin_apple_silicon
++
++if get_option('tests')
++  e = executable(
++    'apple-silicon-self-test',
++    sources: [
++      'fu-self-test.c',
++    ],
++    include_directories: plugin_incdirs,
++    dependencies: plugin_deps,
++    link_with: [
++      plugin_libs,
++      plugin_builtin_apple_silicon,
++    ],
++    install: true,
++    install_rpath: libdir_pkg,
++    install_tag: 'tests',
++    install_dir: installed_test_bindir,
++    c_args: [
++      '-DSRCDIR="' + meson.current_source_dir() + '"',
++    ],
++  )
++  test(
++    'apple-silicon-self-test',
++    e,
++    env: {
++      'G_TEST_BUILDDIR': meson.current_build_dir(),
++      'G_TEST_SRCDIR': meson.current_source_dir(),
++    },
++  )
++endif
+diff --git a/plugins/cpu/meson.build b/plugins/cpu/meson.build
+index 2a435f9..7d3b386 100644
+--- a/plugins/cpu/meson.build
++++ b/plugins/cpu/meson.build
+@@ -1,4 +1,5 @@
+ hsi or subdir_done()
++host_cpu in ['x86', 'x86_64'] or subdir_done()
+ 
+ cargs = ['-DG_LOG_DOMAIN="FuPluginCpu"']
+ plugins += {meson.current_source_dir().split('/')[-1]: true}
+diff --git a/plugins/intel-me-pci/meson.build b/plugins/intel-me-pci/meson.build
+index 903c321..c5cffc1 100644
+--- a/plugins/intel-me-pci/meson.build
++++ b/plugins/intel-me-pci/meson.build
+@@ -1,4 +1,5 @@
+ hsi or subdir_done()
++host_cpu in ['x86', 'x86_64'] or subdir_done()
+ 
+ cargs = ['-DG_LOG_DOMAIN="FuPluginIntelMePci"']
+ plugins += {meson.current_source_dir().split('/')[-1]: true}
+diff --git a/plugins/intel-me-smbios/meson.build b/plugins/intel-me-smbios/meson.build
+index 1c47b2f..5cae14e 100644
+--- a/plugins/intel-me-smbios/meson.build
++++ b/plugins/intel-me-smbios/meson.build
+@@ -1,4 +1,5 @@
+ hsi or subdir_done()
++host_cpu in ['x86', 'x86_64'] or subdir_done()
+ 
+ cargs = ['-DG_LOG_DOMAIN="FuPluginIntelMeSmbios"']
+ 
+diff --git a/plugins/iommu/README.md b/plugins/iommu/README.md
+index 300f342..f946d49 100644
+--- a/plugins/iommu/README.md
++++ b/plugins/iommu/README.md
+@@ -8,7 +8,11 @@ This plugin checks if an IOMMU is available on the system.
+ 
+ ## External Interface Access
+ 
+-This plugin requires no extra access.
++On non-x86 systems the plugin also reads the Linux default domain type in
++`/sys/kernel/iommu_groups/*/type`. It reports enabled for DMA and DMA-FQ
++domains, disabled for identity-only groups, and unknown for mixed,
++missing or unrecognized types. Default domains do not establish isolation
++of every peripheral.
+ 
+ ## Version Considerations
+ 
+diff --git a/plugins/iommu/fu-iommu-plugin.c b/plugins/iommu/fu-iommu-plugin.c
+index dc193b2..b61994b 100644
+--- a/plugins/iommu/fu-iommu-plugin.c
++++ b/plugins/iommu/fu-iommu-plugin.c
+@@ -32,6 +32,62 @@ fu_iommu_plugin_backend_device_added(FuPlugin *plugin,
+ 	return TRUE;
+ }
+ 
++static gboolean
++fu_iommu_plugin_is_x86(void)
++{
++	return g_strcmp0(HOST_CPU_FAMILY, "x86_64") == 0 || g_strcmp0(HOST_CPU_FAMILY, "x86") == 0;
++}
++
++/* Linux exposes the default domain of each group since v5.11. A registered
++ * IOMMU may still have only identity mappings. Do not generalize a single
++ * group's policy to the system when the defaults disagree. */
++FwupdSecurityAttrResult
++fu_iommu_plugin_get_domain_result(FuIommuPlugin *self)
++{
++	FuContext *ctx = fu_plugin_get_context(FU_PLUGIN(self));
++	g_autofree gchar *path = fu_context_build_filename(ctx,
++							   NULL,
++							   FU_PATH_KIND_SYSFSDIR,
++							   "kernel",
++							   "iommu_groups",
++							   NULL);
++	g_autoptr(GDir) dir = NULL;
++	const gchar *name;
++	gboolean translated = FALSE;
++	gboolean identity = FALSE;
++
++	if (path == NULL)
++		return FWUPD_SECURITY_ATTR_RESULT_UNKNOWN;
++	dir = g_dir_open(path, 0, NULL);
++	if (dir == NULL)
++		return FWUPD_SECURITY_ATTR_RESULT_UNKNOWN;
++	while ((name = g_dir_read_name(dir)) != NULL) {
++		g_autofree gchar *fn = NULL;
++		g_autofree gchar *value = NULL;
++		gsize len = 0;
++
++		if (strspn(name, "0123456789") != strlen(name))
++			continue;
++		fn = g_build_filename(path, name, "type", NULL);
++		if (!g_file_get_contents(fn, &value, &len, NULL) || strlen(value) != len)
++			return FWUPD_SECURITY_ATTR_RESULT_UNKNOWN;
++		g_strchomp(value);
++		if (g_str_equal(value, "DMA") || g_str_equal(value, "DMA-FQ"))
++			translated = TRUE;
++		else if (g_str_equal(value, "identity"))
++			identity = TRUE;
++		else
++			return FWUPD_SECURITY_ATTR_RESULT_UNKNOWN;
++		if (translated && identity)
++			return FWUPD_SECURITY_ATTR_RESULT_UNKNOWN;
++	}
++	if (translated)
++		return FWUPD_SECURITY_ATTR_RESULT_ENABLED;
++	if (identity)
++		return FWUPD_SECURITY_ATTR_RESULT_NOT_ENABLED;
++	return FWUPD_SECURITY_ATTR_RESULT_UNKNOWN;
++}
++
+ static void
+ fu_iommu_plugin_add_security_attrs(FuPlugin *plugin, FuSecurityAttrs *attrs)
+ {
+@@ -46,6 +102,24 @@ fu_iommu_plugin_add_security_attrs(FuPlugin *plugin, FuSecurityAttrs *attrs)
+ 	fwupd_security_attr_set_result_success(attr, FWUPD_SECURITY_ATTR_RESULT_ENABLED);
+ 	fu_security_attrs_append(attrs, attr);
+ 
++	/* skip x86 firmware settings and command line fixes on other platforms */
++	if (!fu_iommu_plugin_is_x86()) {
++		FwupdSecurityAttrResult result;
++		if (!fu_plugin_has_private_flag(plugin, FU_IOMMU_PLUGIN_FLAG_HAS_IOMMU)) {
++			fwupd_security_attr_set_result(attr, FWUPD_SECURITY_ATTR_RESULT_NOT_FOUND);
++			return;
++		}
++		result = fu_iommu_plugin_get_domain_result(FU_IOMMU_PLUGIN(plugin));
++		if (result == FWUPD_SECURITY_ATTR_RESULT_UNKNOWN) {
++			fwupd_security_attr_add_flag(attr, FWUPD_SECURITY_ATTR_FLAG_MISSING_DATA);
++			return;
++		}
++		fwupd_security_attr_set_result(attr, result);
++		if (result == FWUPD_SECURITY_ATTR_RESULT_ENABLED)
++			fwupd_security_attr_add_flag(attr, FWUPD_SECURITY_ATTR_FLAG_SUCCESS);
++		return;
++	}
++
+ 	/* we might be able to fix this */
+ 	cmdline = fu_kernel_get_cmdline(&error_local);
+ 	if (cmdline == NULL) {
+@@ -129,7 +203,9 @@ fu_iommu_plugin_class_init(FuIommuPluginClass *klass)
+ 	plugin_class->constructed = fu_iommu_plugin_constructed;
+ 	plugin_class->backend_device_added = fu_iommu_plugin_backend_device_added;
+ 	plugin_class->add_security_attrs = fu_iommu_plugin_add_security_attrs;
+-	plugin_class->fix_host_security_attr = fu_iommu_plugin_fix_host_security_attr;
+-	plugin_class->undo_host_security_attr = fu_iommu_plugin_undo_host_security_attr;
++	if (fu_iommu_plugin_is_x86()) {
++		plugin_class->fix_host_security_attr = fu_iommu_plugin_fix_host_security_attr;
++		plugin_class->undo_host_security_attr = fu_iommu_plugin_undo_host_security_attr;
++	}
+ 	fu_plugin_register_private_flag(plugin_class, FU_IOMMU_PLUGIN_FLAG_HAS_IOMMU);
+ }
+diff --git a/plugins/iommu/fu-iommu-plugin.h b/plugins/iommu/fu-iommu-plugin.h
+index 90fb15c..c7883fb 100644
+--- a/plugins/iommu/fu-iommu-plugin.h
++++ b/plugins/iommu/fu-iommu-plugin.h
+@@ -9,3 +9,6 @@
+ #include <fwupdplugin.h>
+ 
+ G_DECLARE_FINAL_TYPE(FuIommuPlugin, fu_iommu_plugin, FU, IOMMU_PLUGIN, FuPlugin)
++
++FwupdSecurityAttrResult
++fu_iommu_plugin_get_domain_result(FuIommuPlugin *self) G_GNUC_NON_NULL(1);
+diff --git a/plugins/iommu/fu-self-test.c b/plugins/iommu/fu-self-test.c
+new file mode 100644
+index 0000000..666b438
+--- /dev/null
++++ b/plugins/iommu/fu-self-test.c
+@@ -0,0 +1,68 @@
++/*
++ * Copyright 2026 Ryan Murray <ryan@aurorasilicon.org>
++ *
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++
++#include "config.h"
++
++#include "fu-context-private.h"
++#include "fu-iommu-plugin.h"
++#include "fu-plugin-private.h"
++
++static void
++fu_iommu_plugin_domains_func(void)
++{
++	g_autoptr(FuContext) ctx = fu_context_new_full(FU_CONTEXT_FLAG_NO_QUIRKS);
++	g_autoptr(FuPlugin) plugin = fu_plugin_new_from_gtype(fu_iommu_plugin_get_type(), ctx);
++	g_autoptr(GError) error = NULL;
++	g_autoptr(FuTemporaryDirectory) tmp = fu_temporary_directory_new("iommu-domains", &error);
++	g_autofree gchar *dir = NULL;
++	const struct {
++		const gchar *first;
++		const gchar *second;
++		FwupdSecurityAttrResult expected;
++	} cases[] = {
++	    {"DMA\n", "DMA-FQ\n", FWUPD_SECURITY_ATTR_RESULT_ENABLED},
++	    {"DMA-FQ\n", "DMA-FQ\n", FWUPD_SECURITY_ATTR_RESULT_ENABLED},
++	    {"identity\n", "identity\n", FWUPD_SECURITY_ATTR_RESULT_NOT_ENABLED},
++	    {"DMA\n", "identity\n", FWUPD_SECURITY_ATTR_RESULT_UNKNOWN},
++	    {"identity\n", "DMA-FQ\n", FWUPD_SECURITY_ATTR_RESULT_UNKNOWN},
++	    {"DMA\n", "unmanaged\n", FWUPD_SECURITY_ATTR_RESULT_UNKNOWN},
++	    {"blocked\n", "DMA\n", FWUPD_SECURITY_ATTR_RESULT_UNKNOWN},
++	    {"DMA\n", "DMA-bad\n", FWUPD_SECURITY_ATTR_RESULT_UNKNOWN},
++	    {"DMA\n", "", FWUPD_SECURITY_ATTR_RESULT_UNKNOWN},
++	};
++
++	g_assert_no_error(error);
++	fu_path_store_set_tmpdir(fu_context_get_path_store(ctx), FU_PATH_KIND_SYSFSDIR, tmp);
++	dir = fu_temporary_directory_build(tmp, "kernel", "iommu_groups", NULL);
++	g_assert_cmpint(fu_iommu_plugin_get_domain_result(FU_IOMMU_PLUGIN(plugin)),
++			==,
++			FWUPD_SECURITY_ATTR_RESULT_UNKNOWN);
++	for (guint i = 0; i < 2; i++) {
++		g_autofree gchar *group = g_build_filename(dir, i == 0 ? "1" : "42", NULL);
++		g_assert_cmpint(g_mkdir_with_parents(group, 0700), ==, 0);
++	}
++	for (guint i = 0; i < G_N_ELEMENTS(cases); i++) {
++		g_autofree gchar *first = g_build_filename(dir, "1", "type", NULL);
++		g_autofree gchar *second = g_build_filename(dir, "42", "type", NULL);
++		g_assert_true(g_file_set_contents(first, cases[i].first, -1, NULL));
++		if (i == 0)
++			g_assert_cmpint(fu_iommu_plugin_get_domain_result(FU_IOMMU_PLUGIN(plugin)),
++					==,
++					FWUPD_SECURITY_ATTR_RESULT_UNKNOWN);
++		g_assert_true(g_file_set_contents(second, cases[i].second, -1, NULL));
++		g_assert_cmpint(fu_iommu_plugin_get_domain_result(FU_IOMMU_PLUGIN(plugin)),
++				==,
++				cases[i].expected);
++	}
++}
++
++int
++main(int argc, char **argv)
++{
++	g_test_init(&argc, &argv, NULL);
++	g_test_add_func("/iommu/domains", fu_iommu_plugin_domains_func);
++	return g_test_run();
++}
+diff --git a/plugins/iommu/meson.build b/plugins/iommu/meson.build
+index 5e7ffed..2d47912 100644
+--- a/plugins/iommu/meson.build
++++ b/plugins/iommu/meson.build
+@@ -1,18 +1,49 @@
++host_machine.system() == 'linux' or subdir_done()
+ hsi or subdir_done()
+-host_cpu in ['x86', 'x86_64'] or subdir_done()
+ 
+ cargs = ['-DG_LOG_DOMAIN="FuPluginIommu"']
+-plugins += {meson.current_source_dir().split('/')[-1]: true}
++plugins += {
++  meson.current_source_dir().split('/')[-1]: true,
++}
+ 
+-plugin_builtins += static_library('fu_plugin_iommu',
++plugin_builtin_iommu = static_library(
++  'fu_plugin_iommu',
+   sources: [
+     'fu-iommu-plugin.c',
+   ],
+   include_directories: plugin_incdirs,
+-  link_with: [
+-    fwupdplugin,
+-    fwupd,
+-  ],
++  link_with: plugin_libs,
+   c_args: cargs,
+   dependencies: plugin_deps,
+ )
++plugin_builtins += plugin_builtin_iommu
++
++if get_option('tests')
++  e = executable(
++    'iommu-self-test',
++    sources: [
++      'fu-self-test.c',
++    ],
++    include_directories: plugin_incdirs,
++    dependencies: plugin_deps,
++    link_with: [
++      plugin_libs,
++      plugin_builtin_iommu,
++    ],
++    install: true,
++    install_rpath: libdir_pkg,
++    install_tag: 'tests',
++    install_dir: installed_test_bindir,
++    c_args: [
++      '-DSRCDIR="' + meson.current_source_dir() + '"',
++    ],
++  )
++  test(
++    'iommu-self-test',
++    e,
++    env: {
++      'G_TEST_BUILDDIR': meson.current_build_dir(),
++      'G_TEST_SRCDIR': meson.current_source_dir(),
++    },
++  )
++endif
+diff --git a/plugins/linux-swap/fu-linux-swap-plugin.c b/plugins/linux-swap/fu-linux-swap-plugin.c
+index 8f85ff2..5c02e06 100644
+--- a/plugins/linux-swap/fu-linux-swap-plugin.c
++++ b/plugins/linux-swap/fu-linux-swap-plugin.c
+@@ -93,6 +93,18 @@ fu_linux_swap_plugin_add_security_attrs(FuPlugin *plugin, FuSecurityAttrs *attrs
+ 		return;
+ 	}
+ 
++	if (fu_linux_swap_get_unknown(swap)) {
++		fwupd_security_attr_add_flag(attr, FWUPD_SECURITY_ATTR_FLAG_MISSING_DATA);
++		return;
++	}
++	if (fu_linux_swap_get_ram_only(swap)) {
++		fwupd_security_attr_set_title(attr, "Linux swap (zram only)");
++		fwupd_security_attr_set_name(attr, "Linux swap (zram only)");
++		fwupd_security_attr_set_result_success(attr, FWUPD_SECURITY_ATTR_RESULT_ENABLED);
++		fwupd_security_attr_add_flag(attr, FWUPD_SECURITY_ATTR_FLAG_SUCCESS);
++		return;
++	}
++
+ 	/* none configured */
+ 	if (!fu_linux_swap_get_enabled(swap)) {
+ 		fwupd_security_attr_set_result(attr, FWUPD_SECURITY_ATTR_RESULT_NOT_ENABLED);
+diff --git a/plugins/linux-swap/fu-linux-swap.c b/plugins/linux-swap/fu-linux-swap.c
+index 8425668..d0274bf 100644
+--- a/plugins/linux-swap/fu-linux-swap.c
++++ b/plugins/linux-swap/fu-linux-swap.c
+@@ -17,6 +17,8 @@
+ struct _FuLinuxSwap {
+ 	GObject parent_instance;
+ 	guint encrypted_cnt;
++	guint ram_cnt;
++	guint unknown_cnt;
+ 	guint enabled_cnt;
+ };
+ 
+@@ -154,10 +156,18 @@ fu_linux_swap_verify_partition(FuLinuxSwap *self,
+ 	g_autoptr(GError) error_name = NULL;
+ 	g_autoptr(GError) error_walk = NULL;
+ 
+-	/* this isn't technically encrypted, but isn't on disk in plaintext */
+-	if (g_str_has_prefix(fn, "/dev/zram")) {
+-		g_debug("%s is zram, assuming encrypted", fn);
+-		self->encrypted_cnt++;
++	/* zram may have a writeback device. Do not call compressed memory encrypted. */
++	if (g_str_has_prefix(fn, "/dev/zram") && fn[9] != '\0' &&
++	    strspn(fn + 9, "0123456789") == strlen(fn + 9)) {
++		g_autofree gchar *path = fu_path_store_build_filename(
++		    pstore, error, FU_PATH_KIND_SYSFSDIR, "class", "block", fn + 5, "backing_dev", NULL);
++		g_autofree gchar *buf = NULL;
++		if (path == NULL)
++			return FALSE;
++		if (g_file_get_contents(path, &buf, NULL, NULL) && g_str_equal(g_strchomp(buf), "none"))
++			self->ram_cnt++;
++		else
++			self->unknown_cnt++;
+ 		return TRUE;
+ 	}
+ 
+@@ -319,7 +329,24 @@ gboolean
+ fu_linux_swap_get_encrypted(FuLinuxSwap *self)
+ {
+ 	g_return_val_if_fail(FU_IS_LINUX_SWAP(self), FALSE);
+-	return self->enabled_cnt > 0 && self->enabled_cnt == self->encrypted_cnt;
++	return self->encrypted_cnt > 0 && self->enabled_cnt == self->encrypted_cnt + self->ram_cnt;
++}
++
++gboolean
++fu_linux_swap_get_ram_only(FuLinuxSwap *self)
++{
++	g_return_val_if_fail(FU_IS_LINUX_SWAP(self), FALSE);
++	return self->ram_cnt > 0 && self->ram_cnt == self->enabled_cnt;
++}
++
++gboolean
++fu_linux_swap_get_unknown(FuLinuxSwap *self)
++{
++	g_return_val_if_fail(FU_IS_LINUX_SWAP(self), FALSE);
++	/* A plaintext member already settles the result, even when a different
++	 * device has an unknown backing store. */
++	return self->unknown_cnt > 0 &&
++	       self->enabled_cnt == self->encrypted_cnt + self->ram_cnt + self->unknown_cnt;
+ }
+ 
+ gboolean
+diff --git a/plugins/linux-swap/fu-linux-swap.h b/plugins/linux-swap/fu-linux-swap.h
+index 134ce57..72a0c04 100644
+--- a/plugins/linux-swap/fu-linux-swap.h
++++ b/plugins/linux-swap/fu-linux-swap.h
+@@ -23,3 +23,7 @@ fu_linux_swap_block_has_crypt_below(FuPathStore *pstore,
+ 				    guint depth,
+ 				    gboolean *encrypted,
+ 				    GError **error);
++gboolean
++fu_linux_swap_get_ram_only(FuLinuxSwap *self);
++gboolean
++fu_linux_swap_get_unknown(FuLinuxSwap *self);
+diff --git a/plugins/linux-swap/fu-self-test.c b/plugins/linux-swap/fu-self-test.c
+index da60743..3396b0e 100644
+--- a/plugins/linux-swap/fu-self-test.c
++++ b/plugins/linux-swap/fu-self-test.c
+@@ -174,12 +174,44 @@ fu_linux_swap_dm_walker_plain_func(void)
+ 	g_assert_false(encrypted);
+ }
+ 
++static void
++fu_linux_swap_mixed_func(void)
++{
++	g_autofree gchar *testdir = NULL;
++	g_autoptr(FuPathStore) pstore = fu_path_store_new();
++	g_autoptr(GError) error = NULL;
++	const gchar *header = "Filename\t\t\t\tType\t\tSize\tUsed\tPriority\n";
++	const gchar *zram = "/dev/zram1                              partition\t512\t0\t100\n";
++	const gchar *plain = "/dev/sda1                               partition\t512\t0\t-2\n";
++	g_autofree gchar *unknown = g_strconcat(header, zram, NULL);
++	g_autofree gchar *mixed = g_strconcat(header, zram, plain, NULL);
++	g_autofree gchar *reversed = g_strconcat(header, plain, zram, NULL);
++	const gchar *cases[] = {unknown, mixed, reversed};
++
++	testdir = g_test_build_filename(G_TEST_DIST, "tests", "plain", "sys", NULL);
++	if (!g_file_test(testdir, G_FILE_TEST_IS_DIR)) {
++		g_test_skip("missing fake-sysfs fixture");
++		return;
++	}
++	fu_path_store_set_path(pstore, FU_PATH_KIND_SYSFSDIR, testdir);
++	for (guint i = 0; i < G_N_ELEMENTS(cases); i++) {
++		g_autoptr(FuLinuxSwap) swap = fu_linux_swap_new(pstore, cases[i], 0, &error);
++		g_assert_no_error(error);
++		g_assert_nonnull(swap);
++		g_assert_true(fu_linux_swap_get_enabled(swap));
++		g_assert_false(fu_linux_swap_get_encrypted(swap));
++		g_assert_false(fu_linux_swap_get_ram_only(swap));
++		g_assert_cmpint(fu_linux_swap_get_unknown(swap), ==, i == 0);
++	}
++}
++
+ int
+ main(int argc, char **argv)
+ {
+ 	(void)g_setenv("G_TEST_SRCDIR", SRCDIR, FALSE);
+ 	g_test_init(&argc, &argv, NULL);
+ 	g_test_add_func("/linux-swap/none", fu_linux_swap_none_func);
++	g_test_add_func("/linux-swap/mixed", fu_linux_swap_mixed_func);
+ 	g_test_add_func("/linux-swap/plain", fu_linux_swap_plain_func);
+ 	g_test_add_func("/linux-swap/encrypted", fu_linux_swap_encrypted_func);
+ 	g_test_add_func("/linux-swap/dm-mapper-partition", fu_linux_swap_dm_mapper_partition_func);
+diff --git a/plugins/linux-swap/tests/lvm-on-luks/sys/class/block/zram0/backing_dev b/plugins/linux-swap/tests/lvm-on-luks/sys/class/block/zram0/backing_dev
+new file mode 100644
+index 0000000..621e94f
+--- /dev/null
++++ b/plugins/linux-swap/tests/lvm-on-luks/sys/class/block/zram0/backing_dev
+@@ -0,0 +1 @@
++none
+diff --git a/plugins/linux-swap/tests/plain/sys/class/block/zram1/backing_dev b/plugins/linux-swap/tests/plain/sys/class/block/zram1/backing_dev
+new file mode 100644
+index 0000000..5a03f8b
+--- /dev/null
++++ b/plugins/linux-swap/tests/plain/sys/class/block/zram1/backing_dev
+@@ -0,0 +1 @@
++/dev/sdb1
+diff --git a/plugins/meson.build b/plugins/meson.build
+index e7fc980..eb8e14a 100644
+--- a/plugins/meson.build
++++ b/plugins/meson.build
+@@ -24,6 +24,7 @@ plugins = {
+   'amd-gpu': false,
+   'analogix': false,
+   'android-boot': false,
++  'apple-silicon': false,
+   'asus-hid': false,
+   'ata': false,
+   'aver-hid': false,
+diff --git a/plugins/pci-bcr/meson.build b/plugins/pci-bcr/meson.build
+index 9f50a8f..c524102 100644
+--- a/plugins/pci-bcr/meson.build
++++ b/plugins/pci-bcr/meson.build
+@@ -1,4 +1,5 @@
+ hsi or subdir_done()
++host_cpu in ['x86', 'x86_64'] or subdir_done()
+ 
+ cargs = ['-DG_LOG_DOMAIN="FuPluginPciBcr"']
+ plugins += {meson.current_source_dir().split('/')[-1]: true}
+diff --git a/src/fu-engine.c b/src/fu-engine.c
+index e9bee0d..b8ff53a 100644
+--- a/src/fu-engine.c
++++ b/src/fu-engine.c
+@@ -7345,6 +7345,14 @@ fu_engine_get_host_security_id(FuEngine *self, const gchar *fwupd_version)
+ 
+ 	fu_engine_ensure_security_attrs(self);
+ 
++	/* The individual checks are useful even without an architecture profile. */
++	if (g_strcmp0(HOST_CPU_FAMILY, "aarch64") == 0)
++		return g_strdup_printf("HSI:INVALID:arch[%s] (v%d.%d.%d)",
++				       HOST_CPU_FAMILY,
++				       FWUPD_MAJOR_VERSION,
++				       FWUPD_MINOR_VERSION,
++				       FWUPD_MICRO_VERSION);
++
+ 	/* if emulating, force the chassis type to be valid */
+ 	chassis_kind = fu_context_get_chassis_kind(self->ctx);
+ 	if (self->host_emulation && (chassis_kind == FU_SMBIOS_CHASSIS_KIND_OTHER ||
+@@ -7789,7 +7797,9 @@ fu_engine_ensure_security_attrs(FuEngine *self)
+ 		return;
+ 
+ 	/* built in */
+-	fu_engine_ensure_security_attrs_supported_cpu(self);
++	if (g_strcmp0(HOST_CPU_FAMILY, "x86_64") == 0 ||
++	    g_strcmp0(HOST_CPU_FAMILY, "x86") == 0)
++		fu_engine_ensure_security_attrs_supported_cpu(self);
+ 	fu_engine_ensure_security_attrs_tainted(self);
+ 
+ 	/* call into devices */
+diff --git a/libfwupdplugin/fu-security-attrs.c b/libfwupdplugin/fu-security-attrs.c
+--- a/libfwupdplugin/fu-security-attrs.c
++++ b/libfwupdplugin/fu-security-attrs.c
+@@ -797,12 +797,11 @@
+ 		/* result of specific attr differed */
+ 		if (fwupd_security_attr_get_result(attr1) !=
+ 		    fwupd_security_attr_get_result(attr2)) {
+-			g_autoptr(FwupdSecurityAttr) attr = fwupd_security_attr_copy(attr1);
+-			fwupd_security_attr_set_result(attr, fwupd_security_attr_get_result(attr2));
++			/* Keep the timestamp and metadata of the new measurement. */
++			g_autoptr(FwupdSecurityAttr) attr = fwupd_security_attr_copy(attr2);
+ 			fwupd_security_attr_set_result_fallback(
+ 			    attr,
+ 			    fwupd_security_attr_get_result(attr1));
+-			fwupd_security_attr_set_flags(attr, fwupd_security_attr_get_flags(attr2));
+ 			g_ptr_array_add(results, g_steal_pointer(&attr));
+ 		}
+ 	}
+diff --git a/libfwupdplugin/fu-security-attrs-test.c b/libfwupdplugin/fu-security-attrs-test.c
+--- a/libfwupdplugin/fu-security-attrs-test.c
++++ b/libfwupdplugin/fu-security-attrs-test.c
+@@ -10,6 +10,44 @@
+ 
+ #include "fu-security-attrs-private.h"
+ #include "fu-test.h"
++
++static void
++fu_security_attrs_compare_func(void)
++{
++	g_autoptr(FuSecurityAttrs) before = fu_security_attrs_new();
++	g_autoptr(FuSecurityAttrs) after = fu_security_attrs_new();
++	g_autoptr(FwupdSecurityAttr) attr1 = fwupd_security_attr_new( "org.fwupd.hsi.foo");
++	g_autoptr(FwupdSecurityAttr) attr2 = fwupd_security_attr_new( "org.fwupd.hsi.foo");
++	g_autoptr(GPtrArray) changes = NULL;
++	FwupdSecurityAttr *change;
++
++	fwupd_security_attr_set_created(attr1, 100);
++	fwupd_security_attr_set_title(attr1, "Old policy");
++	fwupd_security_attr_set_result(attr1, FWUPD_SECURITY_ATTR_RESULT_NOT_ENABLED);
++	fu_security_attrs_append_internal(before, attr1);
++
++	fwupd_security_attr_set_created(attr2, 200);
++	fwupd_security_attr_set_title(attr2, "New policy");
++	fwupd_security_attr_set_result(attr2, FWUPD_SECURITY_ATTR_RESULT_ENABLED);
++	fwupd_security_attr_add_flag(attr2, FWUPD_SECURITY_ATTR_FLAG_SUCCESS);
++	fu_security_attrs_append_internal(after, attr2);
++
++	changes = fu_security_attrs_compare(before, after);
++	g_assert_cmpuint(changes->len, ==, 1);
++	change = g_ptr_array_index(changes, 0);
++	g_assert_cmpstr(fwupd_security_attr_get_title(change), ==, "New policy");
++	g_assert_cmpuint(fwupd_security_attr_get_created(change), ==, 200);
++	g_assert_true(fwupd_security_attr_has_flag(change, FWUPD_SECURITY_ATTR_FLAG_SUCCESS));
++	g_assert_cmpint(fwupd_security_attr_get_result(change),
++			==,
++			FWUPD_SECURITY_ATTR_RESULT_ENABLED);
++	g_assert_cmpint(fwupd_security_attr_get_result_fallback(change),
++			==,
++			FWUPD_SECURITY_ATTR_RESULT_NOT_ENABLED);
++	g_assert_cmpint(fwupd_security_attr_get_result_fallback(attr2),
++			==,
++			FWUPD_SECURITY_ATTR_RESULT_UNKNOWN);
++}
+ 
+ static void
+ fu_security_attrs_func(void)
+@@ -329,6 +367,7 @@
+ {
+ 	g_test_init(&argc, &argv, NULL);
+ 	g_test_add_func("/fwupd/security-attrs", fu_security_attrs_func);
++	g_test_add_func("/fwupd/security-attrs/compare", fu_security_attrs_compare_func);
+ 	g_test_add_func("/fwupd/security-attrs/hsi", fu_security_attrs_hsi_func);
+ 	g_test_add_func("/fwupd/security-attrs/hsi-suspend-to-ram",
+ 			fu_security_attrs_hsi_suspend_to_ram_func);
+--- a/plugins/uefi-capsule/fu-uefi-capsule-plugin.c
++++ b/plugins/uefi-capsule/fu-uefi-capsule-plugin.c
+@@ -249,17 +249,23 @@
+ 	FuEfivars *efivars = fu_context_get_efivars(fu_plugin_get_context(plugin));
+ 	g_autoptr(FwupdSecurityAttr) attr = NULL;
+ 	const gchar *guids[] = {FU_EFIVARS_GUID_SECURITY_DATABASE, FU_EFIVARS_GUID_EFI_GLOBAL};
++	gboolean checked = FALSE;
++	gboolean incomplete = FALSE;
+ 
+ 	/* create attr */
+ 	attr = fu_plugin_security_attr_new(plugin, FWUPD_SECURITY_ATTR_ID_UEFI_BOOTSERVICE_VARS);
+ 	fwupd_security_attr_set_result_success(attr, FWUPD_SECURITY_ATTR_RESULT_LOCKED);
+ 	fu_security_attrs_append(attrs, attr);
+ 	for (guint j = 0; j < G_N_ELEMENTS(guids); j++) {
+-		g_autoptr(GPtrArray) names = fu_efivars_get_names(efivars, guids[j], NULL);
+-
+-		/* sanity check */
+-		if (names == NULL)
++		g_autoptr(GError) error = NULL;
++		g_autoptr(GPtrArray) names = fu_efivars_get_names(efivars, guids[j], &error);
++
++		/* A namespace can legitimately be empty, e.g. without an enrolled db. */
++		if (names == NULL) {
++			if (!g_error_matches(error, FWUPD_ERROR, FWUPD_ERROR_NOT_FOUND))
++				incomplete = TRUE;
+ 			continue;
++		}
+ 		for (guint i = 0; i < names->len; i++) {
+ 			const gchar *name = g_ptr_array_index(names, i);
+ 			g_autoptr(GError) error_local = NULL;
+@@ -277,8 +283,10 @@
+ 					  name,
+ 					  guids[j],
+ 					  error_local->message);
++				incomplete = TRUE;
+ 				continue;
+ 			}
++			checked = TRUE;
+ 			if ((data_attr & FU_EFI_VARIABLE_ATTR_BOOTSERVICE_ACCESS) > 0 &&
+ 			    (data_attr & FU_EFI_VARIABLE_ATTR_RUNTIME_ACCESS) == 0) {
+ 				g_autofree gchar *flags =
+@@ -301,7 +309,11 @@
+ 		}
+ 	}
+ 
+-	/* success */
++	/* A readable boot-only variable is conclusive even if other reads failed. */
++	if (!checked || incomplete) {
++		fwupd_security_attr_add_flag(attr, FWUPD_SECURITY_ATTR_FLAG_MISSING_DATA);
++		return;
++	}
+ 	fwupd_security_attr_add_flag(attr, FWUPD_SECURITY_ATTR_FLAG_SUCCESS);
+ }
+ 
+--- a/plugins/uefi-capsule/fu-self-test.c
++++ b/plugins/uefi-capsule/fu-self-test.c
+@@ -10,6 +10,7 @@
+ #include "fu-context-private.h"
+ #include "fu-efivars-private.h"
+ #include "fu-plugin-private.h"
++#include "fu-security-attrs-private.h"
+ #include "fu-uefi-bgrt.h"
+ #include "fu-uefi-capsule-backend.h"
+ #include "fu-uefi-capsule-plugin.h"
+@@ -18,6 +19,58 @@
+ #include "fu-uefi-grub-device.h"
+ #include "fu-uefi-nvram-device.h"
+ #include "fu-volume-private.h"
++
++static void
++fu_uefi_capsule_bootservices_func(void)
++{
++	g_autoptr(FuContext) ctx = fu_context_new_full(FU_CONTEXT_FLAG_DUMMY_EFIVARS);
++	g_autoptr(FuPlugin) plugin = fu_plugin_new_from_gtype(FU_TYPE_UEFI_CAPSULE_PLUGIN, ctx);
++	FuEfivars *efivars = fu_context_get_efivars(ctx);
++	const gchar *id = FWUPD_SECURITY_ATTR_ID_UEFI_BOOTSERVICE_VARS;
++	const guint8 buf[] = {0x1};
++	const struct {
++		const gchar *name;
++		FuEfiVariableAttrs flags;
++		FwupdSecurityAttrResult result;
++	} cases[] = {
++	    {NULL, 0, FWUPD_SECURITY_ATTR_RESULT_UNKNOWN},
++	    {"Runtime",
++	     FU_EFI_VARIABLE_ATTR_BOOTSERVICE_ACCESS | FU_EFI_VARIABLE_ATTR_RUNTIME_ACCESS,
++	     FWUPD_SECURITY_ATTR_RESULT_LOCKED},
++	    {"BootOnly",
++	     FU_EFI_VARIABLE_ATTR_BOOTSERVICE_ACCESS,
++	     FWUPD_SECURITY_ATTR_RESULT_NOT_LOCKED},
++	};
++
++	for (guint i = 0; i < G_N_ELEMENTS(cases); i++) {
++		g_autoptr(FuSecurityAttrs) attrs = fu_security_attrs_new();
++		g_autoptr(FwupdSecurityAttr) attr = NULL;
++
++		if (cases[i].name != NULL) {
++			g_autoptr(GError) error = NULL;
++			gboolean ret = fu_efivars_set_data(efivars,
++							   FU_EFIVARS_GUID_EFI_GLOBAL,
++							   cases[i].name,
++							   buf,
++							   sizeof(buf),
++							   cases[i].flags,
++							   &error);
++			g_assert_no_error(error);
++			g_assert_true(ret);
++		}
++		fu_plugin_runner_add_security_attrs(plugin, attrs);
++		attr = fu_security_attrs_get_by_appstream_id(attrs, id, NULL);
++		g_assert_nonnull(attr);
++		g_assert_cmpint(fwupd_security_attr_get_result(attr), ==, cases[i].result);
++		g_assert_cmpint(
++		    fwupd_security_attr_has_flag(attr, FWUPD_SECURITY_ATTR_FLAG_MISSING_DATA),
++		    ==,
++		    cases[i].result == FWUPD_SECURITY_ATTR_RESULT_UNKNOWN);
++		g_assert_cmpint(fwupd_security_attr_has_flag(attr, FWUPD_SECURITY_ATTR_FLAG_SUCCESS),
++				==,
++				cases[i].result == FWUPD_SECURITY_ATTR_RESULT_LOCKED);
++	}
++}
+ 
+ static void
+ fu_uefi_update_esp_valid_func(void)
+@@ -1110,6 +1163,7 @@
+ 	g_test_add_func("/uefi-capsule/update-esp/valid", fu_uefi_update_esp_valid_func);
+ 	g_test_add_func("/uefi-capsule/update-esp/invalid", fu_uefi_update_esp_invalid_func);
+ 	g_test_add_func("/uefi-capsule/update-esp/no-backup", fu_uefi_update_esp_no_backup_func);
++	g_test_add_func("/uefi-capsule/bootservices", fu_uefi_capsule_bootservices_func);
+ 	g_test_add_func("/uefi-capsule/bgrt", fu_uefi_bgrt_func);
+ 	g_test_add_func("/uefi-capsule/framebuffer", fu_uefi_framebuffer_func);
+ 	g_test_add_func("/uefi-capsule/bitmap", fu_uefi_bitmap_func);
+diff --git a/plugins/linux-swap/fu-linux-swap.c b/plugins/linux-swap/fu-linux-swap.c
+--- a/plugins/linux-swap/fu-linux-swap.c
++++ b/plugins/linux-swap/fu-linux-swap.c
+@@ -289,12 +289,16 @@
+ 		for (guint i = 1; lines[i] != NULL && lines[i][0] != '\0'; i++) {
+ 			g_autofree gchar *fn = NULL;
+ 			g_autofree gchar *ty = NULL;
+-
+-			/* split */
+-			if (g_utf8_strlen(lines[i], -1) < 45)
++			const gchar *type;
++
++			/* the kernel pads short names, but always adds at least one space */
++			fn = fu_linux_swap_strip_spaces(lines[i]);
++			type = lines[i] + strlen(fn);
++			while (g_ascii_isspace(*type))
++				type++;
++			if (*type == '\0')
+ 				continue;
+-			fn = fu_linux_swap_strip_spaces(lines[i]);
+-			ty = fu_linux_swap_strip_spaces(lines[i] + 40);
++			ty = fu_linux_swap_strip_spaces(type);
+ 
+ 			/* partition, so use UDisks to see if backed by crypto */
+ 			if (g_strcmp0(ty, "partition") == 0) {
+diff --git a/plugins/linux-swap/fu-self-test.c b/plugins/linux-swap/fu-self-test.c
+--- a/plugins/linux-swap/fu-self-test.c
++++ b/plugins/linux-swap/fu-self-test.c
+@@ -54,6 +54,25 @@
+ }
+ 
+ static void
++fu_linux_swap_long_path_func(void)
++{
++	g_autoptr(FuLinuxSwap) swap = NULL;
++	g_autoptr(FuPathStore) pstore = fu_path_store_new();
++	g_autoptr(GError) error = NULL;
++
++	/* a 40-byte device name followed by one space */
++	swap =
++	    fu_linux_swap_new(pstore,
++			      "Filename\t\t\t\tType\t\tSize\tUsed\tPriority\n"
++			      "/dev/mapper/very-long-volume-group-swap0 partition\t4096\t0\t-2\n",
++			      0,
++			      &error);
++	g_assert_no_error(error);
++	g_assert_nonnull(swap);
++	g_assert_true(fu_linux_swap_get_enabled(swap));
++}
++
++static void
+ fu_linux_swap_encrypted_func(void)
+ {
+ 	g_autoptr(FuLinuxSwap) swap = NULL;
+@@ -213,6 +232,7 @@
+ 	g_test_add_func("/linux-swap/none", fu_linux_swap_none_func);
+ 	g_test_add_func("/linux-swap/mixed", fu_linux_swap_mixed_func);
+ 	g_test_add_func("/linux-swap/plain", fu_linux_swap_plain_func);
++	g_test_add_func("/linux-swap/long-path", fu_linux_swap_long_path_func);
+ 	g_test_add_func("/linux-swap/encrypted", fu_linux_swap_encrypted_func);
+ 	g_test_add_func("/linux-swap/dm-mapper-partition", fu_linux_swap_dm_mapper_partition_func);
+ 	g_test_add_func("/linux-swap/dm-walker/lvm-on-luks",
