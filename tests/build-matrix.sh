@@ -133,7 +133,7 @@ case "${1:-}" in
   *) exit 0 ;;
 esac
 
-dry_run="" build_pkg="" workdir="" plan_host="" pkg_ro="" dep_ro="" out_host="" log_host="" cache_host="" ccache_host="" ccache_ro="" ccache_env="" ccache_max="" ccache_ro_env="" src_tmpfs=""
+dry_run="" build_pkg="" workdir="" plan_host="" pkg_ro="" dep_ro="" out_host="" log_host="" cache_host="" ccache_host="" ccache_ro="" ccache_env="" ccache_max="" ccache_ro_env="" ccache_remote="" src_tmpfs=""
 bad_mount=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -144,6 +144,7 @@ while [[ $# -gt 0 ]]; do
         OMARCHY_CCACHE_DIR=*) ccache_env="${2#OMARCHY_CCACHE_DIR=}" ;;
         OMARCHY_CCACHE_MAXSIZE=*) ccache_max="${2#OMARCHY_CCACHE_MAXSIZE=}" ;;
         OMARCHY_CCACHE_READONLY=*) ccache_ro_env="${2#OMARCHY_CCACHE_READONLY=}" ;;
+        OMARCHY_CCACHE_REMOTE_STORAGE=*) ccache_remote="${2#OMARCHY_CCACHE_REMOTE_STORAGE=}" ;;
       esac
       shift 2
       ;;
@@ -178,7 +179,7 @@ fail_call() { echo "ASSERTION_FAIL: $1" >> "$FAKE_DOCKER_LOG"; exit 9; }
 if [[ "$dry_run" == "true" ]]; then
   [[ "$workdir" == "/tmp" ]] || fail_call "planning workdir was '$workdir', expected /tmp"
   [[ -n "$plan_host" && "$plan_host" != "$FAKE_BT/src/"* ]] || fail_call "bad planning dir: $plan_host"
-  [[ -z "$out_host" && -z "$log_host" && -z "$cache_host" && -z "$ccache_host" && -z "$src_tmpfs" ]] || fail_call "planning mounted output, cache, ccache, src-export, or /src tmpfs"
+  [[ -z "$out_host" && -z "$log_host" && -z "$cache_host" && -z "$ccache_host" && -z "$ccache_remote" && -z "$src_tmpfs" ]] || fail_call "planning mounted output, cache, ccache, src-export, or /src tmpfs"
   printf '%s\n' "$plan_host" > "$FAKE_BT/plan-dir"
   printf 'alpha\nbeta\n' > "$plan_host/packages"
   : > "$plan_host/dependencies"
@@ -202,6 +203,15 @@ if [[ -n "${EXPECT_CCACHE_HOST:-}" ]]; then
   fi
 else
   [[ -z "$ccache_host" && -z "$ccache_env" ]] || fail_call "unexpected ccache mount for $build_pkg: $ccache_host"
+fi
+if [[ -n "${EXPECT_CCACHE_REMOTE:-}" ]]; then
+  [[ "$ccache_remote" == "$EXPECT_CCACHE_REMOTE" ]] \
+    || fail_call "wrong remote ccache env for $build_pkg: got='$ccache_remote' want='$EXPECT_CCACHE_REMOTE'"
+  if [[ "${EXPECT_CCACHE_RO:-}" == "1" ]]; then
+    [[ "$ccache_ro_env" == "true" ]] || fail_call "missing OMARCHY_CCACHE_READONLY=true for remote $build_pkg"
+  fi
+else
+  [[ -z "$ccache_remote" ]] || fail_call "unexpected remote ccache env for $build_pkg: $ccache_remote"
 fi
 [[ "$*" == *meson-logs* ]] || fail_call "missing meson-logs export wrapper for $build_pkg"
 
@@ -296,6 +306,70 @@ if [[ "$bt_rc" != 2 ]] || grep -q '^ASSERTION_FAIL:' "$BT/docker.log" \
   fail "bin/build read-only ccache mount check failed (rc=$bt_rc)"
 fi
 pass "bin/build mounts OMARCHY_CCACHE_DIR read-only when OMARCHY_CCACHE_READONLY=true"
+
+: > "$BT/docker.log"
+bt_rc=0
+PATH="$BT/fake-bin:$PATH" \
+  CONTAINER_ENGINE=docker \
+  OMARCHY_SKIP_BUILDER_IMAGE=1 \
+  OMARCHY_CCACHE_REMOTE_STORAGE="https://ccache.prod.omarchy.org/arch/x86_64/linux-omarchy|@layout=subdirs|read-only" \
+  EXPECT_CCACHE_REMOTE="https://ccache.prod.omarchy.org/arch/x86_64/linux-omarchy|@layout=subdirs|read-only" \
+  FAKE_DOCKER_LOG="$BT/docker.log" \
+  FAKE_BT="$BT" \
+  FAKE_ARCH="$native_arch" \
+  "$BT/bin/build" --arch "$native_arch" --mirror edge --package alpha beta > "$BT/build-ccache-remote.log" 2>&1 || bt_rc=$?
+if [[ "$bt_rc" != 2 ]] || grep -q '^ASSERTION_FAIL:' "$BT/docker.log" \
+  || ! grep -qx 'PLAN_OK' "$BT/docker.log" \
+  || ! grep -qx 'ALPHA_OK' "$BT/docker.log"; then
+  cat "$BT/build-ccache-remote.log"
+  cat "$BT/docker.log" 2>/dev/null || true
+  fail "bin/build remote ccache env check failed (rc=$bt_rc)"
+fi
+pass "bin/build passes OMARCHY_CCACHE_REMOTE_STORAGE to package containers only"
+
+: > "$BT/docker.log"
+bt_rc=0
+PATH="$BT/fake-bin:$PATH" \
+  CONTAINER_ENGINE=docker \
+  OMARCHY_SKIP_BUILDER_IMAGE=1 \
+  OMARCHY_CCACHE_DIR="$BT/ccache" \
+  OMARCHY_CCACHE_REMOTE_STORAGE="file:///var/cache/ccache|layout=subdirs" \
+  EXPECT_CCACHE_HOST="$BT/ccache" \
+  EXPECT_CCACHE_REMOTE="file:///var/cache/ccache|layout=subdirs" \
+  FAKE_DOCKER_LOG="$BT/docker.log" \
+  FAKE_BT="$BT" \
+  FAKE_ARCH="$native_arch" \
+  "$BT/bin/build" --arch "$native_arch" --mirror edge --package alpha beta > "$BT/build-ccache-warm.log" 2>&1 || bt_rc=$?
+if [[ "$bt_rc" != 2 ]] || grep -q '^ASSERTION_FAIL:' "$BT/docker.log" \
+  || ! grep -qx 'PLAN_OK' "$BT/docker.log" \
+  || ! grep -qx 'ALPHA_OK' "$BT/docker.log"; then
+  cat "$BT/build-ccache-warm.log"
+  cat "$BT/docker.log" 2>/dev/null || true
+  fail "bin/build combined ccache dir + remote storage check failed (rc=$bt_rc)"
+fi
+pass "bin/build passes OMARCHY_CCACHE_DIR and OMARCHY_CCACHE_REMOTE_STORAGE together for warming"
+
+: > "$BT/docker.log"
+bt_rc=0
+PATH="$BT/fake-bin:$PATH" \
+  CONTAINER_ENGINE=docker \
+  OMARCHY_SKIP_BUILDER_IMAGE=1 \
+  OMARCHY_CCACHE_READONLY=true \
+  OMARCHY_CCACHE_REMOTE_STORAGE="https://ccache.prod.omarchy.org/arch/x86_64/linux-omarchy|@layout=subdirs" \
+  EXPECT_CCACHE_REMOTE="https://ccache.prod.omarchy.org/arch/x86_64/linux-omarchy|@layout=subdirs" \
+  EXPECT_CCACHE_RO="1" \
+  FAKE_DOCKER_LOG="$BT/docker.log" \
+  FAKE_BT="$BT" \
+  FAKE_ARCH="$native_arch" \
+  "$BT/bin/build" --arch "$native_arch" --mirror edge --package alpha beta > "$BT/build-ccache-remote-ro.log" 2>&1 || bt_rc=$?
+if [[ "$bt_rc" != 2 ]] || grep -q '^ASSERTION_FAIL:' "$BT/docker.log" \
+  || ! grep -qx 'PLAN_OK' "$BT/docker.log" \
+  || ! grep -qx 'ALPHA_OK' "$BT/docker.log"; then
+  cat "$BT/build-ccache-remote-ro.log"
+  cat "$BT/docker.log" 2>/dev/null || true
+  fail "bin/build read-only remote ccache check failed (rc=$bt_rc)"
+fi
+pass "bin/build forwards OMARCHY_CCACHE_READONLY=true with OMARCHY_CCACHE_REMOTE_STORAGE"
 
 # Package-name validation: accept valid recipe directory names and blank stdin;
 # reject path traversal, leading dashes/dots, whitespace, and shell syntax.
