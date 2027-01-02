@@ -76,7 +76,11 @@ run_split() {
     setup_stub_tree "$srcdir" "$pkgver"
     mkdir -p "$pkgdir"
     # shellcheck disable=SC2329 # Invoked indirectly by create_links() in PKGBUILD.
-    readelf() { return 0; }
+    readelf() {
+      local base
+      base=$(basename "${@: -1}")
+      printf ' 0x000000000000000e (SONAME) Library soname: [%s.so.1]\n' "${base%%.so*}"
+    }
     cd "$srcdir"
     "package_${split}"
     # shellcheck disable=SC2154 # Set by package_*() in PKGBUILD.
@@ -90,9 +94,13 @@ nvidia_pkgver=$(bash -c 'source "$1"; printf "%s" "$pkgver"' _ "$nvidia_dir/PKGB
   fail "lib32-nvidia-580xx-utils ($pkgver) must stay in lockstep with nvidia-580xx-utils ($nvidia_pkgver)"
 
 # 1. lib32-nvidia-580xx-utils: depends on nvidia-580xx-utils=$pkgver and symlinks to its license dir.
-utils_pkgdir="$scratch/pkg-utils"
+# Put "so" in a parent directory so an empty readelf SONAME deterministically
+# triggers create_links()'s sed truncation inside $scratch instead of flaking /tmp.
+utils_pkgdir="$scratch/case/so-dir/pkg-utils"
 utils_deps="$scratch/deps-utils"
 run_split "lib32-nvidia-580xx-utils" "$utils_pkgdir" "$utils_deps"
+[[ ! -e "$scratch/case.so" && ! -L "$scratch/case.so" ]] ||
+  fail "create_links escaped pkgdir into $scratch/case.so"
 
 grep -qxF "nvidia-580xx-utils=${pkgver}" "$utils_deps" ||
   fail "lib32-nvidia-580xx-utils depends must pin nvidia-580xx-utils=${pkgver}"
@@ -115,9 +123,11 @@ cp -a "$utils_pkgdir/usr/share/licenses/." "$utils_root/usr/share/licenses/"
   fail "lib32-nvidia-580xx-utils license symlink does not resolve to LICENSE"
 
 # 2. lib32-opencl-nvidia-580xx: does not depend on nvidia-580xx-utils, so it must ship its own LICENSE.
-opencl_pkgdir="$scratch/pkg-opencl"
+opencl_pkgdir="$scratch/opencl/so-dir/pkg-opencl"
 opencl_deps="$scratch/deps-opencl"
 run_split "lib32-opencl-nvidia-580xx" "$opencl_pkgdir" "$opencl_deps"
+[[ ! -e "$scratch/opencl.so" && ! -L "$scratch/opencl.so" ]] ||
+  fail "create_links escaped pkgdir into $scratch/opencl.so"
 
 for dep in lib32-zlib lib32-gcc-libs; do
   grep -qxF "$dep" "$opencl_deps" ||
