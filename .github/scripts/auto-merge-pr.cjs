@@ -31,24 +31,43 @@
 // v1.5.0, gh-check-user and check-user), read here from GitHub and the default
 // branch's .github/VOUCHED.td. The vouch action installs an unpinned Nushell,
 // which must not run next to credentialed workflows.
+const { readFileSync } = require('fs');
+const path = require('path');
+
 const PACKAGES = 'pkgbuilds/';
 const TESTS = 'tests/';
 const OWNERS = 'release/owners.json';
-// EFI-signed kernel and bootloader recipes require a non-author maintainer
-// approval on the merged PR head before the EFI signing service will sign them.
-const EFI_PACKAGES = new Set([
-  'linux-omarchy',
-  'linux-omarchy-aarch64',
-  'linux-omarchy-dtbs',
-  'systemd-stub-omarchy',
-  'linux-omarchy-efi-signed',
-  'systemd-boot-omarchy-signed',
-  'fwupd-efi-omarchy-signed',
-  'linux-omarchy-modules',
-  'linux-omarchy-aarch64-modules',
-  'linux-omarchy-eevdf-modules',
-  'linux-omarchy-muqss-modules',
-]);
+const SIGNING_TARGETS_PATH = path.resolve(__dirname, '../../helpers/signing-targets.json');
+
+// EFI-signed kernel, bootloader, and module recipes require a non-author
+// maintainer approval on the merged PR head before the signing service will
+// sign them. Loaded lazily so build-pr.yml's gate job (sparse-checkout: .github)
+// can import authorStatus without checking out helpers/.
+let cachedEfiPackages;
+function loadEfiPackages() {
+  if (cachedEfiPackages) return cachedEfiPackages;
+  const raw = JSON.parse(readFileSync(SIGNING_TARGETS_PATH, 'utf8'));
+  if (!raw || !Array.isArray(raw.efi) || !raw.efi.length ||
+      !Array.isArray(raw.aarch64_efi_chain) || !raw.aarch64_efi_chain.length ||
+      !Array.isArray(raw.modules) || !raw.modules.length) {
+    throw new Error(`Invalid signing targets file: ${SIGNING_TARGETS_PATH}`);
+  }
+  const pkgs = new Set();
+  for (const entry of [...raw.efi, ...raw.modules]) {
+    if (!entry || typeof entry.package !== 'string' || !entry.package) {
+      throw new Error(`Invalid signing target entry in ${SIGNING_TARGETS_PATH}`);
+    }
+    pkgs.add(entry.package);
+  }
+  for (const pkg of raw.aarch64_efi_chain) {
+    if (typeof pkg !== 'string' || !pkg) {
+      throw new Error(`Invalid aarch64_efi_chain entry in ${SIGNING_TARGETS_PATH}`);
+    }
+    pkgs.add(pkg);
+  }
+  cachedEfiPackages = pkgs;
+  return pkgs;
+}
 
 // Whether two texts of release/owners.json have the same version and the
 // same approvals. Anything that does not parse does not qualify.
@@ -91,9 +110,10 @@ function decide({ pr, files, vouchStatus, repository, owners }) {
   if (typeof pr.changed_files === 'number' && pr.changed_files > files.length) {
     return { enable: false, reason: `PR changes ${pr.changed_files} files and the API listed ${files.length}` };
   }
+  const efiPackages = loadEfiPackages();
   const efi = files.filter(file => {
     for (const name of [file.filename, file.previous_filename]) {
-      if (name && name.startsWith(PACKAGES) && EFI_PACKAGES.has(name.slice(PACKAGES.length).split('/')[0])) {
+      if (name && name.startsWith(PACKAGES) && efiPackages.has(name.slice(PACKAGES.length).split('/')[0])) {
         return true;
       }
     }
@@ -274,4 +294,7 @@ module.exports.vouchedStatus = vouchedStatus;
 module.exports.authorStatus = authorStatus;
 module.exports.prNumber = prNumber;
 module.exports.planArms = planArms;
-module.exports.EFI_PACKAGES = EFI_PACKAGES;
+Object.defineProperty(module.exports, 'EFI_PACKAGES', {
+  enumerable: true,
+  get: loadEfiPackages,
+});
