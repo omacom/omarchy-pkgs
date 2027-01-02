@@ -1,0 +1,68 @@
+From: Mac <22130+theontho@users.noreply.github.com>
+Subject: [PATCH 6/6] drm/msm/dp: retry AUX detect when the HPD source reports connected
+
+A failed detect clears plugged. With Type-C HPD the local register can
+still read low even though the source reported a connection. Allow a
+new AUX probe in that case instead of requiring another HPD event.
+Keep the shortcut for unknown HPD and leave USB4 HPD independent.
+
+On this path only, require a one-byte native ACK before entering the
+normal capability reads. Give a waking sink 50 ms for quick retries:
+there may be no further HPD event after an initial miss. Do not start
+another transfer after a controller timeout uses up the window. The
+usual DPCD helpers can wait for up to 32 such timeouts.
+
+Signed-off-by: Mac <22130+theontho@users.noreply.github.com>
+---
+diff --git a/drivers/gpu/drm/msm/dp/dp_display.c b/drivers/gpu/drm/msm/dp/dp_display.c
+--- a/drivers/gpu/drm/msm/dp/dp_display.c
++++ b/drivers/gpu/drm/msm/dp/dp_display.c
+@@ -1872,4 +1872,35 @@
+ }
+
++/* Give a waking sink time to respond, but bound retries under plugged_lock. */
++static bool msm_dp_display_aux_responds(struct drm_dp_aux *aux)
++{
++	u8 rev;
++	struct drm_dp_aux_msg msg = {
++		.address = DP_DPCD_REV,
++		.request = DP_AUX_NATIVE_READ,
++		.buffer = &rev,
++		.size = 1,
++	};
++	ktime_t deadline;
++	ssize_t ret;
++
++	guard(mutex)(&aux->hw_mutex);
++	if (aux->powered_down)
++		return false;
++
++	deadline = ktime_add_ms(ktime_get(), 50);
++	do {
++		ret = aux->transfer(aux, &msg);
++		if (ret == 1 && (msg.reply & DP_AUX_NATIVE_REPLY_MASK) == DP_AUX_NATIVE_REPLY_ACK)
++			return true;
++		if (ret == -ENXIO || !ktime_before(ktime_get(), deadline))
++			break;
++
++		usleep_range(500, 600);
++	} while (ktime_before(ktime_get(), deadline));
++
++	return false;
++}
++
+ /**
+  * msm_dp_bridge_detect - callback to determine if connector is connected
+@@ -1944,7 +1975,11 @@
+ 
+ 	ret = msm_dp_aux_is_link_connected(priv->aux);
+ 	DRM_DEBUG_DP("aux link status: %x\n", ret);
+-	if (!priv->plugged && !ret) {
++	/* Type-C HPD need not be reflected in the controller register. */
++	if (!priv->plugged && !ret &&
++	    (msm_dp_aux_usb4_attached(priv->aux) ||
++	     READ_ONCE(priv->hpd_status) != connector_status_connected ||
++	     !msm_dp_display_aux_responds(priv->aux))) {
+ 		DRM_DEBUG_DP("aux not connected\n");
+ 		priv->plugged = false;
+ 		goto end;
