@@ -1046,3 +1046,28 @@ All 12 modified kernel `.c` files compile cleanly with `-Werror` against `7.3.8-
 `3153`–`3155` backport Stanley Jhu's complete upstream Linux RPMB series (`e0696bf65006` `scsi: rpmb: core: Guard frame requests and teardown with mutex`, `7bc9b854cd68` `scsi: ufs: rpmb: Decouple device lifecycle from devres to avoid UAF`, and `b1de2bd5a4d6` `scsi: ufs: rpmb: Drop the unregistered ufs_rpmb bus`, `Cc: stable@vger.kernel.org`). `3153` serializes `rpmb_route_frames()` and `rpmb_dev_unregister()` with a mutex in `struct rpmb_dev` and clears `descr.route_frames` before `device_del()` so in-flight requests drain before parent teardown. `3154` switches `struct ufs_rpmb_dev` from `devm_kzalloc()` to `kzalloc_obj()` freed in `ufs_rpmb_device_release()`, holds a `get_device()` reference on `hba->ufs_rpmb_wlun`, checks `scsi_device_online()`, and explicitly calls `rpmb_dev_unregister()` on removal and probe unwind. `3155` drops the never-registered `ufs_rpmb_bus_type` that caused `device_register()` to fail with `-EINVAL` (`bus_add_device: cannot add device 'ufs_rpmb0' to unregistered bus 'ufs_rpmb'` / `Failed to register UFS RPMB device 0`) since driver-core commit `36f35b8df697`, allowing UFS RPMB regions on laptops such as the Samsung Galaxy Book4 Edge 14 to register cleanly under `/sys/class/rpmb`.
 
 `3156` relaxes `drm_atomic_helper_commit_crtc_disable()` in `drivers/gpu/drm/drm_atomic_helper.c` to enforce the vblank-off check only on true CRTC disables (`!new_crtc_state->self_refresh_active`). Commit `9d0e3cac3517` added `WARN_ONCE("driver disabled vblank in self-refresh")` when Rockchip VOP (which stays clocked during PSR) was the only user; Qualcomm `drm/msm/dpu` powers down the DPU via `pm_runtime_put_sync()` during eDP PSR (`msm.psr_enabled=1`) and must call `drm_crtc_vblank_off()` to avoid unclocked MMIO accesses in `vblank_ctrl_worker()` and `get_vblank_counter()`. This eliminates the `WARNING: drivers/gpu/drm/drm_atomic_helper.c:1302 at drm_atomic_helper_commit_crtc_disable` on every boot of PSR-enabled Snapdragon laptops (Galaxy Book4 Edge 14, ASUS Zenbook A14 UX3407NA [omacom/omarchy#24693](https://github.com/omacom/omarchy/issues/24693), etc.). `rpmb-core.o`, `ufs-rpmb.o`, and `drm_atomic_helper.o` all compile cleanly with `W=1 KCFLAGS=-Werror` against `7.3.8-44-omarchy` headers.
+
+### Spurious `dwc3-qcom` HS-PHY L2 errors on idle USB-C device-mode ports (`3166`)
+
+`dwc3_qcom_suspend()` logs `port-%d HS-PHY not in L2` whenever QSCRATCH's
+`PWR_EVNT_LPM_IN_L2_MASK` bit is clear. In device mode and during ordinary non-wakeup
+host system suspend, `dwc3_suspend_common()` powers off and exits the PHYs via
+`dwc3_core_exit()` instead of putting the HS-PHY into L2, so idle USB-C
+dual-role controllers (`a600000.usb`, `a800000.usb`) log this error on boot,
+after `s2idle` resume, and on every USB-C PD charger event or debugfs read that
+briefly wakes them.
+
+`3166` checks L2 in host mode when wakeup is enabled or when `2431` keeps
+the core alive for an active USB4 tunnel. Only the wakeup case arms wake
+interrupts. The tunnel exception has not been hardware-tested on the A14.
+
+Reproduced on an ASUS Zenbook A14 UX3407NA (Snapdragon X2 / Glymur): reading
+`a600000.usb` and `a800000.usb` debugfs (`device` mode) reliably triggers
+`port-1 HS-PHY not in L2` on runtime suspend, while `a400000.usb` (`host` mode)
+suspends silently. Compile-tested out of tree with `W=1` against
+`7.3.8-42-omarchy` headers and boot-verified live on `7.3.8-42-omarchy` with
+`dwc3-qcom.ko` staged in the UKI: zero spurious `port-1 HS-PHY not in L2`
+errors on boot across idle device-mode `a600000.usb`/`a800000.usb`, while a
+genuine host-mode `usb3-port1` enumeration failure on `a800000.usb` still
+logs `port-1 HS-PHY not in L2`. Clean `--fuzz=0` check against `7.3.8`. Not sent
+upstream yet.
