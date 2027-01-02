@@ -1,0 +1,179 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DjDeveloperr <43033058+DjDeveloperr@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 20:10:43 -0500
+Subject: [PATCH] gst: report incompatible source caps as a format error
+
+A PipeWire format can fall outside the downstream caps, for example
+when an odd-width screencast meets a stepped encoder range. Returning
+on an assertion leaves the stream negotiating and the caller waiting.
+
+Reject empty or unfixed intersections through the existing unhandled
+format path. It resets negotiation, sets a stream error and wakes the
+waiter so the application can try the next pipeline. Drop the retained
+caps reference on connect failure. Test rejection and a compatible
+fallback with the same odd frame.
+
+Signed-off-by: DjDeveloperr <43033058+DjDeveloperr@users.noreply.github.com>
+---
+ src/gst/gstpipewireformat.c      | 21 +++++++++++++++++++--
+ src/gst/gstpipewireformat.h      |  2 +-
+ src/gst/gstpipewiresrc.c         | 23 ++---------------------
+ src/gst/meson.build              |  1 +
+ src/gst/test-gstpipewireformat.c | 25 +++++++++++++++++++++++--
+ 5 files changed, 46 insertions(+), 26 deletions(-)
+
+diff --git a/src/gst/gstpipewireformat.c b/src/gst/gstpipewireformat.c
+index d67297c..e04e0cc 100644
+--- a/src/gst/gstpipewireformat.c
++++ b/src/gst/gstpipewireformat.c
+@@ -1502,7 +1502,7 @@ gst_caps_sanitize (GstCaps **caps)
+   gst_caps_filter_and_map_in_place (*caps, filter_dmabuf_caps, NULL);
+ }
+
+-void
++static void
+ gst_caps_maybe_fixate_dma_format (GstCaps *caps)
+ {
+ #ifdef HAVE_GSTREAMER_DMA_DRM
+@@ -1553,6 +1553,23 @@ gst_caps_maybe_fixate_dma_format (GstCaps *caps)
+   }
+
+   gst_caps_set_simple (caps, "format", G_TYPE_STRING, "DMA_DRM", NULL);
+-  g_warn_if_fail (gst_caps_is_fixed (caps));
+ #endif
+ }
++
++/* The peer supplies a format, but downstream can still contribute ranges
++ * (e.g. audioconvert followed by a rate filter). Only publish a fixed
++ * intersection. NULL takes the source's normal format error path, which
++ * sets the stream error and wakes the thread waiting for negotiation. */
++GstCaps *
++gst_pipewire_fixate_src_caps (GstCaps *peer, GstCaps *possible)
++{
++  g_autoptr (GstCaps) caps = gst_caps_intersect_full (peer, possible,
++      GST_CAPS_INTERSECT_FIRST);
++
++  if (gst_caps_is_empty (caps) || gst_caps_is_any (caps))
++    return NULL;
++
++  caps = gst_caps_fixate (caps);
++  gst_caps_maybe_fixate_dma_format (caps);
++  return gst_caps_is_fixed (caps) ? g_steal_pointer (&caps) : NULL;
++}
+diff --git a/src/gst/gstpipewireformat.h b/src/gst/gstpipewireformat.h
+index 2ecfedd..ca0f681 100644
+--- a/src/gst/gstpipewireformat.h
++++ b/src/gst/gstpipewireformat.h
+@@ -17,7 +17,7 @@ GstCaps *        gst_caps_from_format    (const struct spa_pod *format);
+
+ void             gst_caps_sanitize       (GstCaps **caps);
+
+-void             gst_caps_maybe_fixate_dma_format (GstCaps *caps);
++GstCaps *        gst_pipewire_fixate_src_caps (GstCaps *peer, GstCaps *possible);
+
+ G_END_DECLS
+
+diff --git a/src/gst/gstpipewiresrc.c b/src/gst/gstpipewiresrc.c
+index 5c05ed2..aee6191 100644
+--- a/src/gst/gstpipewiresrc.c
++++ b/src/gst/gstpipewiresrc.c
+@@ -1268,7 +1268,7 @@ no_common_caps:
+ connect_error:
+   {
+     g_clear_pointer (&pwsrc->caps, gst_caps_unref);
+-    pwsrc->possible_caps = NULL;
++    g_clear_pointer (&pwsrc->possible_caps, gst_caps_unref);
+     GST_DEBUG_OBJECT (basesrc, "connect error");
+     pw_thread_loop_unlock (pwsrc->stream->core->loop);
+     return FALSE;
+@@ -1296,29 +1296,10 @@ handle_format_change (GstPipeWireSrc *pwsrc,
+     GST_DEBUG_OBJECT (pwsrc, "peer caps %" GST_PTR_FORMAT, pw_peer_caps);
+     GST_DEBUG_OBJECT (pwsrc, "possible caps %" GST_PTR_FORMAT, pwsrc->possible_caps);
+
+-    pwsrc->caps = gst_caps_intersect_full (pw_peer_caps,
+-                                           pwsrc->possible_caps,
+-                                           GST_CAPS_INTERSECT_FIRST);
+-
+-  /*
+-   * We expect pw_peer_caps to be fixed caps as we receive that from
+-   * PipeWire. See pw_context_find_format() and SPA_PARAM_Format.
+-   * possible_caps can be non-fixated caps based on what is downstream
+-   * in the pipeline.
+-   *
+-   * The intersection result above might give us non-fixated caps. A
+-   * possible scenario for this is the below pipeline.
+-   * pipewiresrc ! audioconvert ! audio/x-raw,rate=44100,channels=2 ! ..
+-   *
+-   * So we fixate the caps explicitly here.
+-   */
+-    pwsrc->caps = gst_caps_fixate (pwsrc->caps);
+-    gst_caps_maybe_fixate_dma_format (pwsrc->caps);
++    pwsrc->caps = gst_pipewire_fixate_src_caps (pw_peer_caps, pwsrc->possible_caps);
+   }
+
+   if (pwsrc->caps) {
+-    g_return_if_fail (gst_caps_is_fixed (pwsrc->caps));
+-
+     pwsrc->negotiated = TRUE;
+
+     structure = gst_caps_get_structure (pwsrc->caps, 0);
+diff --git a/src/gst/meson.build b/src/gst/meson.build
+index 158cc59..c6c3876 100644
+--- a/src/gst/meson.build
++++ b/src/gst/meson.build
+@@ -45,6 +45,7 @@ if get_option('tests').allowed()
+     'enumeration-dmabuf',
+     'enumeration-forward',
+     'enumeration-roundtrip',
++    'src-caps',
+     'empty',
+     'jpeg-preferred',
+     'audio-rate-list',
+diff --git a/src/gst/test-gstpipewireformat.c b/src/gst/test-gstpipewireformat.c
+index e305209..9d1e639 100644
+--- a/src/gst/test-gstpipewireformat.c
++++ b/src/gst/test-gstpipewireformat.c
+@@ -12,8 +12,7 @@
+ #include <spa/pod/iter.h>
+ #include <stdio.h>
+ #include <string.h>
+-extern GPtrArray *gst_caps_to_format_all (GstCaps *caps);
+-extern GstCaps *gst_caps_from_format (const struct spa_pod *format);
++#include "gstpipewireformat.h"
+ struct test
+ {
+   const char *name, *caps;
+@@ -212,11 +211,33 @@ check_dmabuf (const struct test *t, GPtrArray *formats)
+     }
+   g_assert_cmpuint (seen, ==, 3);
+ }
++static void
++check_src_caps (void)
++{
++  g_autoptr (GstCaps) peer = gst_caps_from_string (
++      "video/x-raw,format=BGRx,width=883,height=622,framerate=30/1");
++  g_autoptr (GstCaps) encoder = gst_caps_from_string (
++      "video/x-raw,width=(int)[320,4096,2],height=(int)[240,4096,2]");
++  g_autoptr (GstCaps) fallback = gst_caps_from_string (
++      "video/x-raw,width=(int)[1,4096],height=(int)[1,4096]");
++  g_autoptr (GstCaps) fixed = NULL;
++
++  g_assert_null (gst_pipewire_fixate_src_caps (peer, encoder));
++  fixed = gst_pipewire_fixate_src_caps (peer, fallback);
++  g_assert_nonnull (fixed);
++  g_assert_true (gst_caps_is_equal (fixed, peer));
++}
++
+ int
+ main (int argc, char **argv)
+ {
+   gst_init (NULL, NULL);
+   g_assert_cmpint (argc, ==, 2);
++  if (!strcmp (argv[1], "src-caps"))
++    {
++      check_src_caps ();
++      return 0;
++    }
+   if (!strncmp (argv[1], "enumeration-", 12))
+     return enumeration (argv[1]);
+   const struct test *t = NULL;
