@@ -1,0 +1,207 @@
+diff --git a/include/aquamarine/backend/DRM.hpp b/include/aquamarine/backend/DRM.hpp
+index 99ae984..a6f8bc3 100644
+--- a/include/aquamarine/backend/DRM.hpp
++++ b/include/aquamarine/backend/DRM.hpp
+@@ -129,7 +129,8 @@ namespace Aquamarine {
+         Hyprutils::Memory::CSharedPointer<CDRMFB>    front /* currently displaying */, back /* submitted */, last /* keep just in case */;
+         Hyprutils::Memory::CWeakPointer<CDRMBackend> backend;
+         Hyprutils::Memory::CWeakPointer<SDRMPlane>   self;
+-        bool                                         backSet = false;
++        bool                                         backSet       = false;
++        bool                                         scalingFailed = false;
+         std::vector<SDRMFormat>                      formats;
+ 
+         union UDRMPlaneProps {
+@@ -373,6 +374,10 @@ namespace Aquamarine {
+             // this is set may a commit failure be attributed to max_bpc and trigger the
+             // max_bpc-less retry / maxBpcFailed workaround (see amdgpu eDP handling).
+             bool maxBpcEmitted = false;
++
++            // true if defaultPrimaryDstBox() supplied an implicit upscale destination box on the
++            // primary plane, so drivers without plane scaling (e.g. VKMS) can retry at 1:1.
++            bool implicitPrimaryScaled = false;
+         } atomic;
+ 
+         // a tile connector's values as atomic stages them for the output's own above
+@@ -480,7 +485,8 @@ namespace Aquamarine {
+             eOutputColorEncoding                 colorEncoding = AQ_OUTPUT_COLOR_ENCODING_AUTO;
+             std::optional<Hyprutils::Math::CBox> scanoutSrcBox;
+             std::optional<Hyprutils::Math::CBox> scanoutDstBox;
+-            eOutputColorRange                    overlayColorRange    = AQ_OUTPUT_COLOR_RANGE_AUTO;
++            bool                                 implicitPrimaryScaled = false;
++            eOutputColorRange                    overlayColorRange     = AQ_OUTPUT_COLOR_RANGE_AUTO;
+             eOutputColorEncoding                 overlayColorEncoding = AQ_OUTPUT_COLOR_ENCODING_AUTO;
+             std::optional<Hyprutils::Math::CBox> overlaySrcBox;
+             std::optional<Hyprutils::Math::CBox> overlayDstBox;
+diff --git a/src/backend/drm/impl/Atomic.cpp b/src/backend/drm/impl/Atomic.cpp
+index 179b26b..97b27ad 100644
+--- a/src/backend/drm/impl/Atomic.cpp
++++ b/src/backend/drm/impl/Atomic.cpp
+@@ -108,6 +108,18 @@ Aquamarine::CDRMAtomicRequest::~CDRMAtomicRequest() {
+     }
+ }
+ 
++static std::optional<CBox> defaultPrimaryDstBox(const SP<CDRMFB>& fb, double modeW, double modeH) {
++    if (modeW <= 0.0 || modeH <= 0.0 || !fb || !fb->buffer)
++        return std::nullopt;
++    const auto fbSize = fb->buffer->size;
++    // Scale up smaller buffers to cover the CRTC; oversized buffers keep 1:1 crop unless the
++    // caller opts into hardware downscaling via COutputState::setScanoutGeometry(), so
++    // DRM_PLANE_NO_SCALING drivers never reject larger-to-smaller mode switches.
++    if (fbSize.x <= modeW && fbSize.y <= modeH && (fbSize.x < modeW || fbSize.y < modeH))
++        return CBox{0.0, 0.0, modeW, modeH};
++    return std::nullopt;
++}
++
+ // Restates every other enabled head at its current mode, so the kernel re-runs
+ // its global modeset check across all of them instead of only ours.
+ //
+@@ -190,8 +202,10 @@ bool Aquamarine::CDRMAtomicRequest::restateHead(SP<SDRMConnector> head, SP<CDRMF
+     // which is what we want.
+     if (head->crtc->primary && fb && !output->adoptedMode) {
+         if (src.empty()) {
+-            planeProps(head->crtc->primary, fb, head->crtc->id, {}, output->atomic.colorRange, output->atomic.scanoutSrcBox, output->atomic.scanoutDstBox,
+-                       output->atomic.colorEncoding);
++            const auto primaryDst = output->atomic.scanoutDstBox.has_value()
++                ? output->atomic.scanoutDstBox
++                : (output->atomic.implicitPrimaryScaled ? defaultPrimaryDstBox(fb, (double)mode.hdisplay, (double)mode.vdisplay) : std::nullopt);
++            planeProps(head->crtc->primary, fb, head->crtc->id, {}, output->atomic.colorRange, output->atomic.scanoutSrcBox, primaryDst, output->atomic.colorEncoding);
+             if (head == output && head->crtc->overlay) {
+                 const auto& OVERLAY    = head->crtc->overlay;
+                 const auto& OVERLAY_FB = OVERLAY->backSet ? OVERLAY->back : OVERLAY->front;
+@@ -428,8 +442,9 @@ void Aquamarine::CDRMAtomicRequest::addConnector(Hyprutils::Memory::CSharedPoint
+             backend->log(AQ_LOG_DEBUG, std::format("atomic drm: {} replaces its adopted picture: {}", connector->szName, WHY));
+         }
+     }
+-    data.atomic.keptPicture   = keepPicture;
+-    data.atomic.maxBpcEmitted = false;
++    data.atomic.keptPicture           = keepPicture;
++    data.atomic.maxBpcEmitted         = false;
++    data.atomic.implicitPrimaryScaled = false;
+ 
+     const auto STAGED       = addHead(connector, connector->crtc, data, &data.outputState.explicitOutFence);
+     data.atomic.maxBpc      = STAGED.maxBpc;
+@@ -557,7 +572,14 @@ SDRMConnectorCommitData::SStagedProps Aquamarine::CDRMAtomicRequest::addHead(SP<
+         const CBox tileDst{0.0, 0.0, data.tileSize.x, data.tileSize.y};
+         planeProps(crtc->primary, data.mainFB, crtc->id, {}, STATE.colorRange, tileSrc, tileDst, STATE.colorEncoding);
+     } else {
+-        planeProps(crtc->primary, data.mainFB, crtc->id, {}, STATE.colorRange, STATE.scanoutSrcBox, STATE.scanoutDstBox, STATE.colorEncoding);
++        const auto&         MODE       = STATE.mode ? STATE.mode : STATE.customMode;
++        std::optional<CBox> primaryDst = STATE.scanoutDstBox;
++        if (!primaryDst.has_value() && MODE && !crtc->primary->scalingFailed) {
++            primaryDst = defaultPrimaryDstBox(data.mainFB, MODE->pixelSize.x, MODE->pixelSize.y);
++            if (primaryDst.has_value())
++                data.atomic.implicitPrimaryScaled = true;
++        }
++        planeProps(crtc->primary, data.mainFB, crtc->id, {}, STATE.colorRange, STATE.scanoutSrcBox, primaryDst, STATE.colorEncoding);
+     }
+ 
+     if (conn->output->supportsExplicit && (data.committed & COutputState::AQ_OUTPUT_STATE_EXPLICIT_IN_FENCE) && STATE.explicitInFence >= 0)
+@@ -908,9 +930,10 @@ void Aquamarine::CDRMAtomicImpl::finalizeAsync(CDRMAtomicRequest& request, SP<SD
+     connector->atomic.propsCached   = true;
+     connector->atomic.colorRange    = data.outputState.colorRange;
+     connector->atomic.colorEncoding = data.outputState.colorEncoding;
+-    connector->atomic.scanoutSrcBox = data.outputState.scanoutSrcBox;
+-    connector->atomic.scanoutDstBox = data.outputState.scanoutDstBox;
+-    connector->atomic.vrrEnabled    = data.outputState.adaptiveSync;
++    connector->atomic.scanoutSrcBox         = data.outputState.scanoutSrcBox;
++    connector->atomic.scanoutDstBox         = data.outputState.scanoutDstBox;
++    connector->atomic.implicitPrimaryScaled = data.atomic.implicitPrimaryScaled;
++    connector->atomic.vrrEnabled            = data.outputState.adaptiveSync;
+     connector->output->vrrActive  = data.outputState.adaptiveSync;
+     if (data.atomic.ctmd)
+         connector->crtc->atomic.ctmStateKnown = true;
+@@ -1025,12 +1048,16 @@ bool Aquamarine::CDRMAtomicImpl::prepareConnector(Hyprutils::Memory::CSharedPoin
+     }
+ 
+     if (!data.overlayOnly && (data.committed & COutputState::AQ_OUTPUT_STATE_DAMAGE) && connector->crtc->primary->props.values.fb_damage_clips && MODE) {
+-        if (data.damage.empty() || STATE.scanoutSrcBox.has_value() || STATE.scanoutDstBox.has_value())
++        const bool primaryScaled = data.mainFB && data.mainFB->buffer && data.mainFB->buffer->size != MODE->pixelSize;
++        if (data.damage.empty() || STATE.scanoutSrcBox.has_value() || STATE.scanoutDstBox.has_value() || primaryScaled)
+             data.atomic.fbDamage = 0;
+         else {
+-            TRACE(connector->backend->backend->log(AQ_LOG_TRACE, std::format("atomic drm: clipping damage to pixel size {}", MODE->pixelSize)));
+-            std::vector<pixman_box32_t> rects = data.damage.copy().intersect(CBox{{}, MODE->pixelSize}).getRects();
+-            if (drmModeCreatePropertyBlob(connector->backend->gpu->fd, rects.data(), sizeof(pixman_box32_t) * rects.size(), &data.atomic.fbDamage)) {
++            const auto DAMAGE_EXTENT = data.mainFB ? data.mainFB->buffer->size : MODE->pixelSize;
++            TRACE(connector->backend->backend->log(AQ_LOG_TRACE, std::format("atomic drm: clipping damage to fb size {}", DAMAGE_EXTENT)));
++            std::vector<pixman_box32_t> rects = data.damage.copy().intersect(CBox{{}, DAMAGE_EXTENT}).getRects();
++            if (rects.empty())
++                data.atomic.fbDamage = 0;
++            else if (drmModeCreatePropertyBlob(connector->backend->gpu->fd, rects.data(), sizeof(pixman_box32_t) * rects.size(), &data.atomic.fbDamage)) {
+                 connector->backend->backend->log(AQ_LOG_ERROR, "atomic drm: failed to create a damage blob");
+                 return false;
+             }
+@@ -1058,6 +1085,31 @@ bool Aquamarine::CDRMAtomicImpl::commit(Hyprutils::Memory::CSharedPointer<SDRMCo
+ 
+     bool ok = request.commit(flags, data.tiles);
+ 
++    // If implicit primary-plane upscaling failed (e.g. VKMS or another DRM_PLANE_NO_SCALING
++    // driver that accepts smaller primary planes at 1:1), retry once at 1:1. Only latch
++    // primary->scalingFailed on a clean non-test commit without an active overlay or caller
++    // crop so transient scaler contention (e.g. a 1-scaler pipe with an active scaled overlay)
++    // or a speculative TEST_ONLY check does not permanently disable primary scaling.
++    std::optional<CDRMAtomicRequest> unscaledRetry;
++    if (!ok && data.atomic.implicitPrimaryScaled && connector->crtc && connector->crtc->primary && !connector->crtc->primary->scalingFailed) {
++        connector->backend->backend->log(AQ_LOG_DEBUG, "drm: atomic commit failed with implicit primary scaling, retrying at 1:1");
++        const bool overlayActive =
++            data.outputState.overlay.enabled || (connector->crtc->overlay && (connector->crtc->overlay->front || connector->crtc->overlay->back));
++        const bool canLatchScalingFailed = !data.test && !overlayActive && !data.outputState.scanoutSrcBox.has_value();
++
++        connector->crtc->primary->scalingFailed = true;
++        data.atomic.implicitPrimaryScaled       = false;
++
++        unscaledRetry.emplace(backend);
++        unscaledRetry->addConnector(connector, data);
++
++        ok = unscaledRetry->commit(flags, data.tiles);
++        if (!ok || !canLatchScalingFailed)
++            connector->crtc->primary->scalingFailed = false;
++        if (!ok)
++            unscaledRetry.reset();
++    }
++
+     // If the commit failed and max_bpc was actually emitted in this request, retry
+     // without it. Some drivers (notably amdgpu on eDP panels) reject atomic commits
+     // that touch max_bpc. Gate on maxBpcEmitted rather than the staged maxBpc value:
+@@ -1092,10 +1144,11 @@ bool Aquamarine::CDRMAtomicImpl::commit(Hyprutils::Memory::CSharedPointer<SDRMCo
+                 connector->atomic.crtcID      = data.atomic.crtcID;
+                 connector->atomic.propsCached = true;
+                 if (!data.overlayOnly) {
+-                    connector->atomic.colorRange    = data.outputState.colorRange;
+-                    connector->atomic.colorEncoding = data.outputState.colorEncoding;
+-                    connector->atomic.scanoutSrcBox = data.outputState.scanoutSrcBox;
+-                    connector->atomic.scanoutDstBox = data.outputState.scanoutDstBox;
++                    connector->atomic.colorRange            = data.outputState.colorRange;
++                    connector->atomic.colorEncoding         = data.outputState.colorEncoding;
++                    connector->atomic.scanoutSrcBox         = data.outputState.scanoutSrcBox;
++                    connector->atomic.scanoutDstBox         = data.outputState.scanoutDstBox;
++                    connector->atomic.implicitPrimaryScaled = data.atomic.implicitPrimaryScaled;
+                 }
+                 if ((data.committed & COutputState::AQ_OUTPUT_STATE_OVERLAY) || data.modeset || !data.enabled) {
+                     if (data.enabled && data.outputState.overlay.enabled && data.overlayFB) {
+@@ -1146,7 +1199,7 @@ bool Aquamarine::CDRMAtomicImpl::commit(Hyprutils::Memory::CSharedPointer<SDRMCo
+     }
+ 
+     // whichever request the kernel accepted owns the blob bookkeeping
+-    CDRMAtomicRequest& applied = retry.has_value() ? *retry : request;
++    CDRMAtomicRequest& applied = retry.has_value() ? *retry : (unscaledRetry.has_value() ? *unscaledRetry : request);
+ 
+     if (ok) {
+         applied.apply(data);
+@@ -1159,10 +1212,11 @@ bool Aquamarine::CDRMAtomicImpl::commit(Hyprutils::Memory::CSharedPointer<SDRMCo
+             connector->atomic.crtcID      = data.atomic.crtcID;
+             connector->atomic.propsCached = true;
+             if (!data.overlayOnly) {
+-                connector->atomic.colorRange    = data.outputState.colorRange;
+-                connector->atomic.colorEncoding = data.outputState.colorEncoding;
+-                connector->atomic.scanoutSrcBox = data.outputState.scanoutSrcBox;
+-                connector->atomic.scanoutDstBox = data.outputState.scanoutDstBox;
++                connector->atomic.colorRange            = data.outputState.colorRange;
++                connector->atomic.colorEncoding         = data.outputState.colorEncoding;
++                connector->atomic.scanoutSrcBox         = data.outputState.scanoutSrcBox;
++                connector->atomic.scanoutDstBox         = data.outputState.scanoutDstBox;
++                connector->atomic.implicitPrimaryScaled = data.atomic.implicitPrimaryScaled;
+             }
+             if ((data.committed & COutputState::AQ_OUTPUT_STATE_OVERLAY) || data.modeset || !data.enabled) {
+                 if (data.enabled && data.outputState.overlay.enabled && data.overlayFB) {

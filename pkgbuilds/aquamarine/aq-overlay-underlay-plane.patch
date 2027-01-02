@@ -1,0 +1,1256 @@
+diff --git a/include/aquamarine/backend/DRM.hpp b/include/aquamarine/backend/DRM.hpp
+index 69dee9c..9961059 100644
+--- a/include/aquamarine/backend/DRM.hpp
++++ b/include/aquamarine/backend/DRM.hpp
+@@ -117,9 +117,13 @@ namespace Aquamarine {
+     struct SDRMPlane {
+         bool                                         init(drmModePlane* plane);
+ 
+-        uint64_t                                     type      = 0;
+-        uint32_t                                     id        = 0;
+-        uint32_t                                     initialID = 0;
++        uint64_t                                     type          = 0;
++        uint32_t                                     id            = 0;
++        uint32_t                                     initialID     = 0;
++        uint32_t                                     possibleCrtcs = 0;
++        std::optional<uint64_t>                      zpos;
++        std::optional<uint64_t>                      defaultColorRange;
++        std::optional<uint64_t>                      defaultColorEncoding;
+ 
+         Hyprutils::Memory::CSharedPointer<CDRMFB>    front /* currently displaying */, back /* submitted */, last /* keep just in case */;
+         Hyprutils::Memory::CWeakPointer<CDRMBackend> backend;
+@@ -151,18 +155,19 @@ namespace Aquamarine {
+                 uint32_t in_fence_fd;
+                 uint32_t color_range;
+                 uint32_t color_encoding;
++                uint32_t zpos; // Not guaranteed to exist
+             } values;
+-            uint32_t props[19] = {0};
++            uint32_t props[20] = {0};
+         };
+         UDRMPlaneProps props;
+ 
+-        // only valid when color_range != 0
++        // only valid when color_range != 0; 0xFFFFFFFFu means unsupported by plane
+         union UDRMPlaneColorRange {
+             struct {
+                 uint32_t Full_YCbCr;
+                 uint32_t Limited_YCbCr;
+             } values;
+-            uint32_t props[2] = {0};
++            uint32_t props[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
+         };
+         UDRMPlaneColorRange colorRange;
+ 
+@@ -221,6 +226,7 @@ namespace Aquamarine {
+ 
+         Hyprutils::Memory::CSharedPointer<SDRMPlane> primary;
+         Hyprutils::Memory::CSharedPointer<SDRMPlane> cursor;
++        Hyprutils::Memory::CSharedPointer<SDRMPlane> overlay;
+         Hyprutils::Memory::CWeakPointer<CDRMBackend> backend;
+         Hyprutils::Memory::CSharedPointer<CDRMFB>    pendingCursor;
+ 
+@@ -269,6 +275,9 @@ namespace Aquamarine {
+         virtual uint32_t                                                  commitCapabilities() const;
+         virtual SCommitSubmission                                         commitAsync(const SCommitOptions& options);
+         virtual bool                                                      showsAdoptedPicture() const;
++        virtual bool                                                      hasOverlayPlane() const;
++        virtual const std::vector<SDRMFormat>&                            getOverlayFormats() const;
++        virtual bool                                                      overlayIsUnderlay() const;
+         void                                                              releaseMgpuResources();
+ 
+         int                                                               getConnectorID();
+@@ -311,7 +320,7 @@ namespace Aquamarine {
+     };
+ 
+     struct SDRMConnectorCommitData {
+-        Hyprutils::Memory::CSharedPointer<CDRMFB> mainFB, cursorFB;
++        Hyprutils::Memory::CSharedPointer<CDRMFB> mainFB, cursorFB, overlayFB;
+         COutputState::SInternalState              outputState;
+         Hyprutils::Math::Vector2D                 cursorPos, cursorHotspot;
+         bool                                      cursorVisible    = false;
+@@ -321,7 +330,8 @@ namespace Aquamarine {
+         bool                                      test             = false;
+         bool                                      enabled          = false;
+         uint32_t                                  committed        = 0;
+-        bool                                      primaryFBChanged = false, cursorFBChanged = false;
++        bool                                      primaryFBChanged = false, cursorFBChanged = false, overlayFBChanged = false;
++        bool                                      overlayOnly      = false;
+         DRMFBList                                 retiredFBs;
+         Hyprutils::Math::CRegion                  damage;
+         drmModeModeInfo                           modeInfo;
+@@ -406,7 +416,7 @@ namespace Aquamarine {
+         IOutput::SParsedEDID                           parseEDID(std::vector<uint8_t> data);
+         bool                                           commitState(SDRMConnectorCommitData& data);
+         void                                           applyCommit(SDRMConnectorCommitData& data);
+-        void                                           onPresent(bool primary = true, bool cursor = true, DRMFBList* retired = nullptr);
++        void                                           onPresent(bool primary = true, bool cursor = true, bool overlay = true, DRMFBList* retired = nullptr);
+         void                                           recheckCRTCProps();
+         void                                           parseTileInfo();
+         void                                           releaseFBBuffer(const Hyprutils::Memory::CSharedPointer<CDRMFB> fb);
+@@ -469,6 +479,10 @@ namespace Aquamarine {
+             eOutputColorEncoding                 colorEncoding = AQ_OUTPUT_COLOR_ENCODING_AUTO;
+             std::optional<Hyprutils::Math::CBox> scanoutSrcBox;
+             std::optional<Hyprutils::Math::CBox> scanoutDstBox;
++            eOutputColorRange                    overlayColorRange    = AQ_OUTPUT_COLOR_RANGE_AUTO;
++            eOutputColorEncoding                 overlayColorEncoding = AQ_OUTPUT_COLOR_ENCODING_AUTO;
++            std::optional<Hyprutils::Math::CBox> overlaySrcBox;
++            std::optional<Hyprutils::Math::CBox> overlayDstBox;
+         } atomic;
+ 
+         union UDRMConnectorProps {
+diff --git a/include/aquamarine/backend/drm/Atomic.hpp b/include/aquamarine/backend/drm/Atomic.hpp
+index 6c55081..bff796b 100644
+--- a/include/aquamarine/backend/drm/Atomic.hpp
++++ b/include/aquamarine/backend/drm/Atomic.hpp
+@@ -39,6 +39,7 @@ namespace Aquamarine {
+         bool         restateConnectors(Hyprutils::Memory::CSharedPointer<SDRMConnector> self);
+         void         addConnectorModeset(Hyprutils::Memory::CSharedPointer<SDRMConnector> connector, SDRMConnectorCommitData& data);
+         void         addConnectorCursor(Hyprutils::Memory::CSharedPointer<SDRMConnector> connector, SDRMConnectorCommitData& data);
++        void         addConnectorOverlay(Hyprutils::Memory::CSharedPointer<SDRMConnector> connector, SDRMConnectorCommitData& data);
+         bool         commit(uint32_t flagssss);
+         bool         commit(uint32_t flagssss, const std::vector<SDRMConnectorCommitData::STile>& tiles); // whose CRTCs flip with conn's
+         void         add(uint32_t id, uint32_t prop, uint64_t val);
+diff --git a/include/aquamarine/output/Output.hpp b/include/aquamarine/output/Output.hpp
+index 40f6b83..7283859 100644
+--- a/include/aquamarine/output/Output.hpp
++++ b/include/aquamarine/output/Output.hpp
+@@ -76,6 +76,17 @@ namespace Aquamarine {
+             AQ_OUTPUT_STATE_CURSOR_SHAPE       = (1 << 14),
+             AQ_OUTPUT_STATE_CURSOR_POS         = (1 << 15),
+             AQ_OUTPUT_STATE_MAX_BPC            = (1 << 16),
++            AQ_OUTPUT_STATE_OVERLAY            = (1 << 17),
++        };
++
++        struct SOverlayState {
++            bool                                       enabled         = false;
++            Hyprutils::Memory::CSharedPointer<IBuffer> buffer;
++            Hyprutils::Math::CBox                      srcBox;
++            Hyprutils::Math::CBox                      dstBox;
++            eOutputColorEncoding                       colorEncoding   = AQ_OUTPUT_COLOR_ENCODING_AUTO;
++            eOutputColorRange                          colorRange      = AQ_OUTPUT_COLOR_RANGE_AUTO;
++            int32_t                                    explicitInFence = -1;
+         };
+ 
+         struct SInternalState {
+@@ -102,6 +113,7 @@ namespace Aquamarine {
+             eOutputColorEncoding                           colorEncoding  = AQ_OUTPUT_COLOR_ENCODING_AUTO;
+             std::optional<Hyprutils::Math::CBox>           scanoutSrcBox; // buffer-pixel space (may be fractional)
+             std::optional<Hyprutils::Math::CBox>           scanoutDstBox; // CRTC-pixel space (integer)
++            SOverlayState                                  overlay;
+         };
+ 
+         class CSnapshot {
+@@ -113,12 +125,13 @@ namespace Aquamarine {
+             int                   error() const;
+ 
+           private:
+-            CSnapshot(const COutputState* owner, const SInternalState& state, const std::array<uint64_t, 17>& generations);
++            CSnapshot(const COutputState* owner, const SInternalState& state, const std::array<uint64_t, 18>& generations);
+ 
+             const COutputState*            m_owner = nullptr;
+             SInternalState                 m_state;
+-            std::array<uint64_t, 17>       m_generations = {};
++            std::array<uint64_t, 18>       m_generations = {};
+             Hyprutils::OS::CFileDescriptor m_explicitInFence;
++            Hyprutils::OS::CFileDescriptor m_overlayExplicitInFence;
+             int                            m_error = 0;
+ 
+             friend class COutputState;
+@@ -152,11 +165,15 @@ namespace Aquamarine {
+         void                  setColorRange(eOutputColorRange range);
+         void                  setColorEncoding(eOutputColorEncoding encoding);
+         void                  setScanoutGeometry(std::optional<Hyprutils::Math::CBox> srcBox, std::optional<Hyprutils::Math::CBox> dstBox);
+-        void                  setMaxBpc(uint8_t maxBpc); 
++        void                  setMaxBpc(uint8_t maxBpc);
++        void                  setOverlay(Hyprutils::Memory::CSharedPointer<IBuffer> buffer, const Hyprutils::Math::CBox& srcBox, const Hyprutils::Math::CBox& dstBox,
++                                         eOutputColorEncoding colorEncoding = AQ_OUTPUT_COLOR_ENCODING_AUTO, eOutputColorRange colorRange = AQ_OUTPUT_COLOR_RANGE_AUTO,
++                                         int32_t explicitInFence = -1);
++        void                  clearOverlay();
+ 
+       private:
+         SInternalState           internalState;
+-        std::array<uint64_t, 17> propertyGenerations = {};
++        std::array<uint64_t, 18> propertyGenerations = {};
+         uint64_t                 nextGeneration      = 0;
+ 
+         void                     markCommitted(uint32_t properties);
+@@ -271,6 +288,9 @@ namespace Aquamarine {
+         virtual uint32_t                                                  commitCapabilities() const;
+         virtual SCommitSubmission                                         commitAsync(const SCommitOptions& options);
+         virtual bool                                                      showsAdoptedPicture() const; // still shows a picture from before us (AQ_SPLASH_ADOPT)
++        virtual bool                                                      hasOverlayPlane() const;
++        virtual const std::vector<SDRMFormat>&                            getOverlayFormats() const;
++        virtual bool                                                      overlayIsUnderlay() const;
+ 
+         std::string                                                       name, description, make, model, serial;
+         SParsedEDID                                                       parsedEDID;
+diff --git a/src/backend/drm/DRM.cpp b/src/backend/drm/DRM.cpp
+index 119b050..e5a42c2 100644
+--- a/src/backend/drm/DRM.cpp
++++ b/src/backend/drm/DRM.cpp
+@@ -704,13 +704,38 @@ void Aquamarine::CDRMBackend::restoreAfterVT() {
+         return ACTUAL && *ACTUAL != EXPECTED;
+     });
+ 
++    const auto clearOverlayPlane = [](const SP<SDRMConnector>& c) {
++        if (c->crtc && c->crtc->overlay) {
++            const bool SAME_OVERLAY = c->crtc->overlay->front == c->crtc->overlay->back;
++            if (c->crtc->overlay->front)
++                c->releaseFBBuffer(c->crtc->overlay->front);
++            if (c->crtc->overlay->back && !SAME_OVERLAY)
++                c->releaseFBBuffer(c->crtc->overlay->back);
++            c->crtc->overlay->front.reset();
++            c->crtc->overlay->back.reset();
++            c->crtc->overlay->last.reset();
++            c->crtc->overlay->backSet = false;
++        }
++        c->atomic.overlayColorRange    = AQ_OUTPUT_COLOR_RANGE_AUTO;
++        c->atomic.overlayColorEncoding = AQ_OUTPUT_COLOR_ENCODING_AUTO;
++        c->atomic.overlaySrcBox.reset();
++        c->atomic.overlayDstBox.reset();
++        if (c->output) {
++            c->output->state->internalState.overlay = {};
++            c->output->state->internalState.committed &= ~COutputState::AQ_OUTPUT_STATE_OVERLAY;
++        }
++    };
++
+     if (DRIFTED && !handedOff()) {
+         const bool LEASED = std::ranges::any_of(connectors, [](const auto& c) { return c->output && c->output->lease; });
+         if (LEASED)
+             backend->log(AQ_LOG_WARNING, "drm: KMS bindings changed while away, but outputs are leased, not resetting");
+         else {
+             backend->log(AQ_LOG_DEBUG, "drm: KMS bindings changed while away, resetting");
+-            if (!impl->reset())
++            if (impl->reset()) {
++                for (auto const& c : connectors)
++                    clearOverlayPlane(c);
++            } else
+                 backend->log(AQ_LOG_ERROR, "drm: failed reset");
+         }
+     }
+@@ -742,6 +767,7 @@ void Aquamarine::CDRMBackend::restoreAfterVT() {
+             .committed     = STATE.committed,
+             .hdrMetadata   = STATE.hdrMetadata,
+         };
++        data.outputState.overlay = {};
+ 
+         auto& MODE = STATE.customMode ? STATE.customMode : STATE.mode;
+ 
+@@ -809,6 +835,9 @@ void Aquamarine::CDRMBackend::restoreAfterVT() {
+         if (!impl->commit(c, data)) {
+             backend->log(AQ_LOG_ERROR, std::format("drm: crtc {} failed restore, will send a reset state event later", c->crtc->id));
+             noMode.emplace_back(c);
++        } else {
++            // The blocking restore modeset has turned the overlay plane off in KMS; safe to unpin its buffers now.
++            clearOverlayPlane(c);
+         }
+ 
+         tilesMoved = tilesMoved || data.atomic.tilesMoved;
+@@ -969,6 +998,57 @@ bool Aquamarine::CDRMBackend::initResources() {
+         planes.emplace_back(aqPlane);
+     }
+ 
++    // Bind the best exclusive DRM_PLANE_TYPE_OVERLAY plane per CRTC.
++    // Prefer planes that support YUV (NV12/P010) and expose the most format+modifier pairs
++    // (on Apple DCP this selects Plane 1 with INTERCHANGE+LINEAR over any LINEAR-only reserved plane),
++    // breaking ties by lowest enumeration order / plane ID.
++    std::vector<uint32_t> claimedPlanes;
++    claimedPlanes.reserve(crtcs.size() * 3);
++    for (const auto& c : crtcs) {
++        if (c->primary)
++            claimedPlanes.emplace_back(c->primary->id);
++        if (c->cursor)
++            claimedPlanes.emplace_back(c->cursor->id);
++    }
++
++    for (size_t i = 0; i < crtcs.size(); ++i) {
++        const uint32_t crtcBit = (1U << i);
++        SP<SDRMPlane>  bestPlane;
++        bool           bestHasYUV     = false;
++        size_t         bestModFormats = 0;
++
++        for (const auto& p : planes) {
++            if (p->type != DRM_PLANE_TYPE_OVERLAY || !(p->possibleCrtcs & crtcBit) || p->formats.empty())
++                continue;
++
++            if (std::ranges::find(claimedPlanes, p->id) != claimedPlanes.end())
++                continue;
++
++            bool   hasYUV     = false;
++            size_t modFormats = 0;
++            for (const auto& fmt : p->formats) {
++                if (fmt.drmFormat == DRM_FORMAT_NV12 || fmt.drmFormat == DRM_FORMAT_P010)
++                    hasYUV = true;
++                modFormats += std::max<size_t>(1, fmt.modifiers.size());
++            }
++
++            if (!bestPlane || (hasYUV && !bestHasYUV) || (hasYUV == bestHasYUV && modFormats > bestModFormats)) {
++                bestPlane      = p;
++                bestHasYUV     = hasYUV;
++                bestModFormats = modFormats;
++            }
++        }
++
++        if (bestPlane) {
++            crtcs.at(i)->overlay = bestPlane;
++            claimedPlanes.emplace_back(bestPlane->id);
++            const bool isUnderlay = crtcs.at(i)->primary && crtcs.at(i)->primary->zpos && bestPlane->zpos && *bestPlane->zpos < *crtcs.at(i)->primary->zpos;
++            backend->log(AQ_LOG_DEBUG,
++                         std::format("drm: CRTC {} bound overlay plane {} ({} formats, yuv={}, zpos={}, underlay={})", crtcs.at(i)->id, bestPlane->id,
++                                     bestPlane->formats.size(), bestHasYUV, bestPlane->zpos ? std::to_string(*bestPlane->zpos) : "none", isUnderlay));
++        }
++    }
++
+     success = true;
+     return true;
+ }
+@@ -1988,45 +2068,59 @@ void Aquamarine::CDRMBackend::handOffCRTC(SP<SDRMCRTC> crtc) {
+             fb->drop();
+     }
+ 
+-    // a cursor isn't part of the picture handed off, and would outlive the device as well: a plane keeps a closed
+-    // framebuffer, and a legacy cursor's is the kernel's. Turning it off takes DRM master.
+-    if (!crtc->cursor || (!crtc->cursor->front && !crtc->cursor->back) || !backend->session->active)
++    // Cursors and overlay planes aren't part of the picture handed off, and would outlive the device as well:
++    // a plane keeps a closed framebuffer, and a legacy cursor's is the kernel's. Turning them off takes DRM master.
++    const bool DISABLE_CURSOR  = crtc->cursor && (crtc->cursor->front || crtc->cursor->back);
++    const bool DISABLE_OVERLAY = atomic && crtc->overlay && (crtc->overlay->front || crtc->overlay->back);
++    if ((!DISABLE_CURSOR && !DISABLE_OVERLAY) || !backend->session->active)
+         return;
+ 
+     bool off = false;
+     if (atomic) {
+         CDRMAtomicRequest request(self);
+-        request.planeProps(crtc->cursor, nullptr, 0, {});
++        if (DISABLE_CURSOR) {
++            request.planeProps(crtc->cursor, nullptr, 0, {});
+ 
+-        // a tiled output shows its cursor on its tiles' CRTCs too, whose planes don't hold the buffer
+-        for (const auto& c : connectors) {
+-            if (c->crtc != crtc)
+-                continue;
++            // a tiled output shows its cursor on its tiles' CRTCs too, whose planes don't hold the buffer
++            for (const auto& c : connectors) {
++                if (c->crtc != crtc)
++                    continue;
+ 
+-            for (const auto& tile : c->tiles) {
+-                if (tile->crtc && tile->crtc->cursor)
+-                    request.planeProps(tile->crtc->cursor, nullptr, 0, {});
++                for (const auto& tile : c->tiles) {
++                    if (tile->crtc && tile->crtc->cursor)
++                        request.planeProps(tile->crtc->cursor, nullptr, 0, {});
++                }
+             }
+         }
+ 
++        if (DISABLE_OVERLAY)
++            request.planeProps(crtc->overlay, nullptr, 0, {});
++
+         off = request.commit(0);
+-    } else
++    } else if (DISABLE_CURSOR)
+         off = drmModeSetCursor(gpu->fd, crtc->id, 0, 0, 0) == 0;
+ 
+     if (!off)
+-        log(AQ_LOG_ERROR, std::format("drm: Failed to turn the cursor off on crtc {}", crtc->id));
++        log(AQ_LOG_ERROR, std::format("drm: Failed to turn off cursor/overlay planes on crtc {}", crtc->id));
+ 
+-    // the plane's buffers are released as SDRMConnector::releaseFBReferences() does
+-    const bool SAME_BUFFER = crtc->cursor->front == crtc->cursor->back;
+-    for (auto const& fb : {crtc->cursor->front, SAME_BUFFER ? nullptr : crtc->cursor->back}) {
+-        if (auto buffer = fb ? fb->buffer.lock() : nullptr)
+-            buffer->backendUnpin();
+-    }
++    const auto releasePlane = [](const SP<SDRMPlane>& plane) {
++        // the plane's buffers are released as SDRMConnector::releaseFBReferences() does
++        const bool SAME_BUFFER = plane->front == plane->back;
++        for (auto const& fb : {plane->front, SAME_BUFFER ? nullptr : plane->back}) {
++            if (auto buffer = fb ? fb->buffer.lock() : nullptr)
++                buffer->backendUnpin();
++        }
+ 
+-    crtc->cursor->front.reset();
+-    crtc->cursor->back.reset();
+-    crtc->cursor->last.reset();
+-    crtc->cursor->backSet = false;
++        plane->front.reset();
++        plane->back.reset();
++        plane->last.reset();
++        plane->backSet = false;
++    };
++
++    if (DISABLE_CURSOR)
++        releasePlane(crtc->cursor);
++    if (DISABLE_OVERLAY && off)
++        releasePlane(crtc->overlay);
+ }
+ 
+ std::vector<SP<IAllocator>> Aquamarine::CDRMBackend::getAllocators() {
+@@ -2040,23 +2134,38 @@ Hyprutils::Memory::CWeakPointer<IBackendImplementation> Aquamarine::CDRMBackend:
+ }
+ 
+ bool Aquamarine::SDRMPlane::init(drmModePlane* plane) {
+-    id = plane->plane_id;
++    id            = plane->plane_id;
++    possibleCrtcs = plane->possible_crtcs;
+ 
+     if (!getDRMPlaneProps(backend->gpu->fd, id, &props))
+         return false;
+ 
+-    if (props.values.color_range)
++    if (props.values.color_range) {
+         getDRMPlaneColorRange(backend->gpu->fd, props.values.color_range, &colorRange);
++        uint64_t val = 0;
++        if (getDRMProp(backend->gpu->fd, id, props.values.color_range, &val))
++            defaultColorRange = val;
++    }
+ 
+-    if (props.values.color_encoding)
++    if (props.values.color_encoding) {
+         getDRMPlaneColorEncoding(backend->gpu->fd, props.values.color_encoding, &colorEncoding);
++        uint64_t val = 0;
++        if (getDRMProp(backend->gpu->fd, id, props.values.color_encoding, &val))
++            defaultColorEncoding = val;
++    }
+ 
+     if (!getDRMProp(backend->gpu->fd, id, props.values.type, &type))
+         return false;
+ 
++    if (props.values.zpos) {
++        uint64_t z = 0;
++        if (getDRMProp(backend->gpu->fd, id, props.values.zpos, &z))
++            zpos = z;
++    }
++
+     initialID = id;
+ 
+-    backend->backend->log(AQ_LOG_DEBUG, std::format("drm: Plane {} has type {}", id, (int)type));
++    backend->backend->log(AQ_LOG_DEBUG, std::format("drm: Plane {} has type {} (zpos={})", id, (int)type, zpos ? std::to_string(*zpos) : "none"));
+ 
+     backend->backend->log(AQ_LOG_DEBUG, std::format("drm: Plane {} has {} formats", id, plane->count_formats));
+ 
+@@ -2243,6 +2352,7 @@ void Aquamarine::SDRMConnector::releaseFBReferences(DRMFBList* deferred) {
+     if (crtc) {
+         clearPlane(crtc->primary);
+         clearPlane(crtc->cursor);
++        clearPlane(crtc->overlay);
+         crtc->pendingCursor.reset();
+     }
+ 
+@@ -2638,7 +2748,7 @@ bool Aquamarine::SDRMConnector::commitState(SDRMConnectorCommitData& data) {
+ 
+         applyCommit(data);
+         if (!(data.flags & DRM_MODE_PAGE_FLIP_EVENT))
+-            onPresent(data.primaryFBChanged, data.cursorFBChanged, &data.retiredFBs);
++            onPresent(data.primaryFBChanged, data.cursorFBChanged, data.overlayFBChanged, &data.retiredFBs);
+ 
+         for (const auto& fb : data.retiredFBs)
+             releaseFBBuffer(fb);
+@@ -2700,6 +2810,31 @@ void Aquamarine::SDRMConnector::applyCommit(SDRMConnectorCommitData& data) {
+             crtc->pendingCursor.reset();
+     }
+ 
++    if (enable && crtc->overlay) {
++        if ((data.committed & COutputState::AQ_OUTPUT_STATE_OVERLAY) || data.modeset) {
++            const auto desired = data.outputState.overlay.enabled ? data.overlayFB : nullptr;
++
++            if (desired == crtc->overlay->front) {
++                if (crtc->overlay->back != crtc->overlay->front)
++                    retireBack(crtc->overlay);
++            } else {
++                if (crtc->overlay->back != crtc->overlay->front && crtc->overlay->back != desired)
++                    data.retiredFBs.emplace_back(std::move(crtc->overlay->back));
++
++                if (crtc->overlay->back != desired) {
++                    crtc->overlay->back = desired;
++                    if (desired) {
++                        if (auto buf = desired->buffer.lock())
++                            buf->backendPin();
++                    }
++                }
++
++                crtc->overlay->backSet = true;
++                data.overlayFBChanged  = true;
++            }
++        }
++    }
++
+     if (data.committed & COutputState::AQ_OUTPUT_STATE_MODE)
+         refresh = calculateRefresh(data.modeInfo);
+ 
+@@ -2840,7 +2975,7 @@ bool Aquamarine::SDRMConnector::tilesChange(const std::vector<SDRMConnectorCommi
+     });
+ }
+ 
+-void Aquamarine::SDRMConnector::onPresent(bool primary, bool cursor, DRMFBList* deferred) {
++void Aquamarine::SDRMConnector::onPresent(bool primary, bool cursor, bool overlay, DRMFBList* deferred) {
+     DRMFBList  retired;
+     const auto presentPlane = [&retired](const SP<SDRMPlane>& plane) {
+         if (!plane || !plane->backSet)
+@@ -2857,6 +2992,8 @@ void Aquamarine::SDRMConnector::onPresent(bool primary, bool cursor, DRMFBList*
+         presentPlane(crtc->primary);
+     if (cursor)
+         presentPlane(crtc->cursor);
++    if (overlay)
++        presentPlane(crtc->overlay);
+ 
+     if (deferred) {
+         for (auto& fb : retired)
+@@ -3180,24 +3317,49 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
+     }
+ 
+     // a tiled mode drives every tile, each from a CRTC of its own
+-    const bool                                  TILED = STATE.enabled && STATE.buffer && connector->isTiledMode(MODE);
++    const bool                                  IS_TILED_MODE = connector->isTiledMode(MODE);
++    const bool                                  TILED         = STATE.enabled && STATE.buffer && IS_TILED_MODE;
+     std::vector<SDRMConnectorCommitData::STile> tiles;
+     if (TILED && !connector->assignTiles(tiles)) {
+         backend->backend->log(AQ_LOG_ERROR, std::format("drm: No free CRTC for every tile of {}", name));
+         return false;
+     }
+ 
++    const bool HAS_PRIMARY_BUF = (COMMITTED & COutputState::eOutputStateProperties::AQ_OUTPUT_STATE_BUFFER) != 0;
++    const bool HAS_OVERLAY_CHG = (COMMITTED & COutputState::eOutputStateProperties::AQ_OUTPUT_STATE_OVERLAY) != 0;
++    const bool BASE_RECONFIG   = SENDS_HDR ||
++        (COMMITTED &
++         (COutputState::AQ_OUTPUT_STATE_ENABLED | COutputState::AQ_OUTPUT_STATE_FORMAT | COutputState::AQ_OUTPUT_STATE_MODE | COutputState::AQ_OUTPUT_STATE_WCG |
++          COutputState::AQ_OUTPUT_STATE_MAX_BPC));
++
++    const bool OVERLAY_ONLY_CANDIDATE = !IS_TILED_MODE && !HAS_PRIMARY_BUF && HAS_OVERLAY_CHG && STATE.overlay.enabled && !BASE_RECONFIG && !lastCommitNoBuffer && STATE.enabled &&
++        connector->crtc->overlay && connector->crtc->primary && connector->crtc->primary->front && !connector->crtc->primary->front->dead;
++    const bool FLIP_EVENTS_CANDIDATE = !onlyTest && STATE.enabled && (HAS_PRIMARY_BUF || OVERLAY_ONLY_CANDIDATE);
++    const bool TILES_CHANGE          = connector->tilesChange(tiles, FLIP_EVENTS_CANDIDATE);
++
+     // If we are changing the rendering format, we may need to reconfigure the output (aka modeset)
+     // which may result in some glitches. needsReconfig() without HDR, which SENDS_HDR covers.
+     // A tile taking or leaving a CRTC needs a modeset too.
+-    const bool FLIP_EVENTS    = !onlyTest && STATE.enabled && (COMMITTED & COutputState::eOutputStateProperties::AQ_OUTPUT_STATE_BUFFER);
+-    const bool NEEDS_RECONFIG = SENDS_HDR ||
+-        (COMMITTED &
+-         (COutputState::AQ_OUTPUT_STATE_ENABLED | COutputState::AQ_OUTPUT_STATE_FORMAT | COutputState::AQ_OUTPUT_STATE_MODE | COutputState::AQ_OUTPUT_STATE_WCG |
+-          COutputState::AQ_OUTPUT_STATE_MAX_BPC)) ||
+-        connector->tilesChange(tiles, FLIP_EVENTS);
++    const bool NEEDS_RECONFIG    = BASE_RECONFIG || TILES_CHANGE;
++    const bool OVERLAY_ONLY_FLIP = OVERLAY_ONLY_CANDIDATE && !TILES_CHANGE;
++    const bool FLIP_EVENTS       = !onlyTest && STATE.enabled && (HAS_PRIMARY_BUF || OVERLAY_ONLY_FLIP);
+ 
+-    const bool BLOCKING = NEEDS_RECONFIG || !(COMMITTED & COutputState::eOutputStateProperties::AQ_OUTPUT_STATE_BUFFER);
++    if (STATE.enabled && STATE.overlay.enabled && HAS_OVERLAY_CHG) {
++        if (TILED || !hasOverlayPlane()) {
++            backend->backend->log(AQ_LOG_ERROR, "drm: Overlay requested on output without usable overlay plane");
++            return false;
++        }
++        if (!STATE.overlay.buffer) {
++            backend->backend->log(AQ_LOG_ERROR, "drm: Overlay enabled without buffer");
++            return false;
++        }
++        if (STATE.overlay.buffer->attachments.has<CDRMBufferUnimportable>()) {
++            TRACE(backend->backend->log(AQ_LOG_TRACE, "drm: Cannot commit a KMS-unimportable overlay buffer."));
++            return false;
++        }
++    }
++
++    const bool BLOCKING = NEEDS_RECONFIG || (!HAS_PRIMARY_BUF && !OVERLAY_ONLY_FLIP);
+ 
+     uint32_t   flags = 0;
+ 
+@@ -3218,7 +3380,7 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
+             connector->invalidateFrame();
+         }
+ 
+-        if (STATE.enabled && (COMMITTED & COutputState::eOutputStateProperties::AQ_OUTPUT_STATE_BUFFER) && connector->sched.frameInFlight()) {
++        if (STATE.enabled && (HAS_PRIMARY_BUF || OVERLAY_ONLY_FLIP) && connector->sched.frameInFlight()) {
+             backend->backend->log(AQ_LOG_ERROR, "drm: Cannot commit when a page-flip is awaiting");
+             return false;
+         }
+@@ -3226,7 +3388,7 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
+         if (FLIP_EVENTS)
+             flags |= DRM_MODE_PAGE_FLIP_EVENT;
+         // tiles would tear at heights of their own
+-        if (STATE.presentationMode == AQ_OUTPUT_PRESENTATION_IMMEDIATE && (COMMITTED & COutputState::eOutputStateProperties::AQ_OUTPUT_STATE_BUFFER) && !TILED)
++        if (STATE.presentationMode == AQ_OUTPUT_PRESENTATION_IMMEDIATE && HAS_PRIMARY_BUF && !HAS_OVERLAY_CHG && !TILED)
+             flags |= DRM_MODE_PAGE_FLIP_ASYNC;
+     }
+ 
+@@ -3275,7 +3437,10 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
+         return buf;
+     };
+ 
+-    if (STATE.buffer && STATE.enabled) {
++    if (OVERLAY_ONLY_FLIP) {
++        data.mainFB      = connector->crtc->primary->front;
++        data.overlayOnly = true;
++    } else if (STATE.buffer && STATE.enabled) {
+         TRACE(backend->backend->log(AQ_LOG_TRACE, "drm: Committed a buffer, updating state"));
+ 
+         SP<CDRMFB> drmFB;
+@@ -3371,7 +3536,7 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
+ 
+     // sometimes, our consumer could f up the swapchain format and change it without the state changing
+     bool formatMismatch = false;
+-    if (data.mainFB) {
++    if (data.mainFB && !OVERLAY_ONLY_FLIP) {
+         if (const auto params = data.mainFB->buffer->dmabuf(); params.success && params.format != STATE.drmFormat) {
+             const bool planeSupportsFormat =
+                 connector->crtc->primary && std::ranges::any_of(connector->crtc->primary->formats, [&](const auto& f) { return f.drmFormat == params.format; });
+@@ -3392,6 +3557,35 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
+         }
+     }
+ 
++    const auto resolvePersistedOverlayFB = [&]() {
++        if (TILED || !hasOverlayPlane() || !data.mainFB || !STATE.overlay.buffer || STATE.overlay.buffer->attachments.has<CDRMBufferUnimportable>())
++            return;
++
++        auto overlayFB = CDRMFB::create(STATE.overlay.buffer, backend, nullptr);
++        if (overlayFB && !overlayFB->dead)
++            data.overlayFB = overlayFB;
++        else
++            backend->backend->log(AQ_LOG_WARNING, "drm: Persisted overlay buffer is dead during modeset, disabling overlay plane");
++    };
++
++    const bool WILL_MODESET = NEEDS_RECONFIG || lastCommitNoBuffer || formatMismatch;
++    if (STATE.enabled && STATE.overlay.enabled && (HAS_OVERLAY_CHG || WILL_MODESET)) {
++        if (HAS_OVERLAY_CHG) {
++            if (!data.mainFB) {
++                backend->backend->log(AQ_LOG_ERROR, "drm: Cannot enable overlay plane without an active primary framebuffer");
++                return false;
++            }
++            auto overlayFB = CDRMFB::create(STATE.overlay.buffer, backend, nullptr);
++            if (!overlayFB || overlayFB->dead) {
++                backend->backend->log(AQ_LOG_ERROR, "drm: Overlay buffer failed to import to KMS");
++                return false;
++            }
++            data.overlayFB = overlayFB;
++        } else {
++            resolvePersistedOverlayFB();
++        }
++    }
++
+     if (connector->crtc->pendingCursor)
+         data.cursorFB = connector->crtc->pendingCursor;
+     else if (connector->crtc->cursor)
+@@ -3409,7 +3603,7 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
+     }
+ 
+     data.blocking = BLOCKING || formatMismatch;
+-    data.modeset  = NEEDS_RECONFIG || lastCommitNoBuffer || formatMismatch;
++    data.modeset  = WILL_MODESET;
+     data.tiles    = std::move(tiles);
+     data.tileSize = TILED ? Tiles::size(connector->tileInfo) : Vector2D{};
+ 
+@@ -3421,7 +3615,7 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
+     data.test      = onlyTest;
+     data.enabled   = STATE.enabled;
+     data.committed = COMMITTED;
+-    if (COMMITTED & COutputState::eOutputStateProperties::AQ_OUTPUT_STATE_DAMAGE)
++    if (!OVERLAY_ONLY_FLIP && (COMMITTED & COutputState::eOutputStateProperties::AQ_OUTPUT_STATE_DAMAGE))
+         data.damage = STATE.damage.copy();
+     if (MODE->modeInfo.has_value())
+         data.modeInfo = *MODE->modeInfo;
+@@ -3461,6 +3655,8 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
+     const auto retryAsModeset = [&] {
+         data.modeset  = true;
+         data.blocking = true;
++        if (STATE.enabled && STATE.overlay.enabled && !HAS_OVERLAY_CHG && !data.overlayFB)
++            resolvePersistedOverlayFB();
+         if (TILED && shouldSubmitCTM(connector, STATE, true))
+             data.ctm = STATE.ctm;
+         return connector->commitState(data);
+@@ -3483,7 +3679,7 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
+     if (acquiredModesetBuffer && (onlyTest || !ok))
+         swapchain->rollback();
+ 
+-    if (!ok && !data.modeset && !connector->commitTainted) {
++    if (!ok && !data.modeset && !connector->commitTainted && !data.overlayOnly && !(onlyTest && HAS_OVERLAY_CHG && STATE.overlay.enabled)) {
+         // attempt to re-modeset, however, flip a tainted flag if the modesetting fails
+         // to avoid doing this over and over.
+         data.flags = onlyTest ? 0 : DRM_MODE_PAGE_FLIP_EVENT;
+@@ -3497,8 +3693,33 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
+         return ok;
+ 
+     events.commit.emit();
++
++    CRegion savedPrimaryDamage;
++    bool    preservePrimaryDamage  = false;
++    bool    preservePrimaryInFence = false;
++    if (OVERLAY_ONLY_FLIP) {
++        if ((COMMITTED & COutputState::AQ_OUTPUT_STATE_DAMAGE) && (state->internalState.committed & COutputState::AQ_OUTPUT_STATE_DAMAGE)) {
++            savedPrimaryDamage    = state->internalState.damage.copy();
++            preservePrimaryDamage = true;
++        }
++        if ((COMMITTED & COutputState::AQ_OUTPUT_STATE_EXPLICIT_IN_FENCE) && (state->internalState.committed & COutputState::AQ_OUTPUT_STATE_EXPLICIT_IN_FENCE))
++            preservePrimaryInFence = true;
++    }
++
+     state->consume(SNAPSHOT);
+ 
++    if (preservePrimaryDamage && !(state->internalState.committed & COutputState::AQ_OUTPUT_STATE_DAMAGE)) {
++        state->internalState.damage = savedPrimaryDamage;
++        state->internalState.committed |= COutputState::AQ_OUTPUT_STATE_DAMAGE;
++    }
++    if (preservePrimaryInFence && !(state->internalState.committed & COutputState::AQ_OUTPUT_STATE_EXPLICIT_IN_FENCE))
++        state->internalState.committed |= COutputState::AQ_OUTPUT_STATE_EXPLICIT_IN_FENCE;
++
++    if (!(state->internalState.committed & COutputState::AQ_OUTPUT_STATE_OVERLAY) && (!STATE.enabled || (data.modeset && STATE.overlay.enabled && !data.overlayFB)))
++        state->internalState.overlay = {};
++    else if ((COMMITTED & COutputState::AQ_OUTPUT_STATE_OVERLAY) && !(state->internalState.committed & COutputState::AQ_OUTPUT_STATE_OVERLAY))
++        state->internalState.overlay.explicitInFence = -1;
++
+     lastCommitNoBuffer = !data.mainFB;
+     needsFrame         = false;
+ 
+@@ -3773,6 +3994,38 @@ bool Aquamarine::CDRMOutput::showsAdoptedPicture() const {
+     return connector->adoptedMode.has_value();
+ }
+ 
++bool Aquamarine::CDRMOutput::hasOverlayPlane() const {
++    static const bool NO_OVERLAY = envEnabled("AQ_NO_OVERLAY");
++    if (NO_OVERLAY)
++        return false;
++
++    const auto& STATE = state->state();
++    if (connector->isTiledMode(STATE.mode ? STATE.mode : STATE.customMode))
++        return false;
++
++    return backend && backend->atomic && !backend->shouldBlit() && connector->status == DRM_MODE_CONNECTED && connector->crtc && connector->crtc->overlay &&
++        !connector->crtc->overlay->formats.empty();
++}
++
++const std::vector<SDRMFormat>& Aquamarine::CDRMOutput::getOverlayFormats() const {
++    static const std::vector<SDRMFormat> EMPTY;
++    if (!hasOverlayPlane())
++        return EMPTY;
++    return connector->crtc->overlay->formats;
++}
++
++bool Aquamarine::CDRMOutput::overlayIsUnderlay() const {
++    if (!hasOverlayPlane())
++        return false;
++
++    const auto& primary = connector->crtc->primary;
++    const auto& overlay = connector->crtc->overlay;
++    if (!primary || !overlay || !primary->zpos.has_value() || !overlay->zpos.has_value())
++        return false;
++
++    return *overlay->zpos < *primary->zpos;
++}
++
+ uint32_t Aquamarine::CDRMOutput::commitCapabilities() const {
+     if (!backend || !backend->commitThread || !backend->atomic)
+         return 0;
+diff --git a/src/backend/drm/Props.cpp b/src/backend/drm/Props.cpp
+index 9aa8ddd..b6eac4e 100644
+--- a/src/backend/drm/Props.cpp
++++ b/src/backend/drm/Props.cpp
+@@ -76,6 +76,7 @@ static const struct prop_info plane_info[] = {
+     {.name = "SRC_Y", .index = INDEX(src_y)},
+     {.name = "rotation", .index = INDEX(rotation)},
+     {.name = "type", .index = INDEX(type)},
++    {.name = "zpos", .index = INDEX(zpos)},
+ #undef INDEX
+ };
+ 
+diff --git a/src/backend/drm/impl/Atomic.cpp b/src/backend/drm/impl/Atomic.cpp
+index a80099c..179b26b 100644
+--- a/src/backend/drm/impl/Atomic.cpp
++++ b/src/backend/drm/impl/Atomic.cpp
+@@ -4,6 +4,7 @@
+ #include <cmath>
+ #include <cstdint>
+ #include <cstring>
++#include <drm_fourcc.h>
+ #include <drm_mode.h>
+ #include <xf86drm.h>
+ #include <xf86drmMode.h>
+@@ -24,6 +25,76 @@ using namespace Hyprutils::Memory;
+ using namespace Hyprutils::Math;
+ #define SP CSharedPointer
+ 
++namespace {
++    bool isYUVFourcc(uint32_t fmt) {
++        switch (fmt) {
++            case DRM_FORMAT_NV12:
++            case DRM_FORMAT_NV21:
++            case DRM_FORMAT_NV16:
++            case DRM_FORMAT_NV61:
++            case DRM_FORMAT_NV24:
++            case DRM_FORMAT_NV42:
++            case DRM_FORMAT_YUV420:
++            case DRM_FORMAT_YVU420:
++            case DRM_FORMAT_YUV422:
++            case DRM_FORMAT_YVU422:
++            case DRM_FORMAT_YUV444:
++            case DRM_FORMAT_YVU444:
++            case DRM_FORMAT_YUYV:
++            case DRM_FORMAT_YVYU:
++            case DRM_FORMAT_UYVY:
++            case DRM_FORMAT_VYUY:
++#ifdef DRM_FORMAT_P010
++            case DRM_FORMAT_P010:
++#endif
++#ifdef DRM_FORMAT_P012
++            case DRM_FORMAT_P012:
++#endif
++#ifdef DRM_FORMAT_P016
++            case DRM_FORMAT_P016:
++#endif
++#ifdef DRM_FORMAT_P210
++            case DRM_FORMAT_P210:
++#endif
++#ifdef DRM_FORMAT_NV15
++            case DRM_FORMAT_NV15:
++#endif
++#ifdef DRM_FORMAT_NV20
++            case DRM_FORMAT_NV20:
++#endif
++#ifdef DRM_FORMAT_NV30
++            case DRM_FORMAT_NV30:
++#endif
++#ifdef DRM_FORMAT_XYUV8888
++            case DRM_FORMAT_XYUV8888:
++#endif
++#ifdef DRM_FORMAT_XVUY8888
++            case DRM_FORMAT_XVUY8888:
++#endif
++#ifdef DRM_FORMAT_Y210
++            case DRM_FORMAT_Y210:
++#endif
++#ifdef DRM_FORMAT_Y212
++            case DRM_FORMAT_Y212:
++#endif
++#ifdef DRM_FORMAT_Y216
++            case DRM_FORMAT_Y216:
++#endif
++#ifdef DRM_FORMAT_Y410
++            case DRM_FORMAT_Y410:
++#endif
++#ifdef DRM_FORMAT_Y412
++            case DRM_FORMAT_Y412:
++#endif
++#ifdef DRM_FORMAT_Y416
++            case DRM_FORMAT_Y416:
++#endif
++                return true;
++            default: return false;
++        }
++    }
++}
++
+ Aquamarine::CDRMAtomicRequest::CDRMAtomicRequest(Hyprutils::Memory::CWeakPointer<CDRMBackend> backend_) : backend(backend_), req(drmModeAtomicAlloc()) {
+     if (!req)
+         failed = true;
+@@ -118,11 +189,21 @@ bool Aquamarine::CDRMAtomicRequest::restateHead(SP<SDRMConnector> head, SP<CDRMF
+     // has no buffer to restate; its existing plane state carries over untouched,
+     // which is what we want.
+     if (head->crtc->primary && fb && !output->adoptedMode) {
+-        if (src.empty())
++        if (src.empty()) {
+             planeProps(head->crtc->primary, fb, head->crtc->id, {}, output->atomic.colorRange, output->atomic.scanoutSrcBox, output->atomic.scanoutDstBox,
+                        output->atomic.colorEncoding);
+-        else
++            if (head == output && head->crtc->overlay) {
++                const auto& OVERLAY    = head->crtc->overlay;
++                const auto& OVERLAY_FB = OVERLAY->backSet ? OVERLAY->back : OVERLAY->front;
++                if (OVERLAY_FB && !OVERLAY_FB->dead && OVERLAY_FB->id)
++                    planeProps(OVERLAY, OVERLAY_FB, head->crtc->id, {}, output->atomic.overlayColorRange, output->atomic.overlaySrcBox, output->atomic.overlayDstBox,
++                               output->atomic.overlayColorEncoding);
++                else if (OVERLAY->front || OVERLAY->backSet)
++                    planeProps(OVERLAY, nullptr, 0, {});
++            }
++        } else {
+             planeProps(head->crtc->primary, fb, head->crtc->id, {}, output->atomic.colorRange, src, CBox{0.0, 0.0, src.w, src.h}, output->atomic.colorEncoding);
++        }
+     }
+ 
+     return true;
+@@ -189,8 +270,19 @@ void Aquamarine::CDRMAtomicRequest::planeProps(Hyprutils::Memory::CSharedPointer
+         TRACE(backend->log(AQ_LOG_TRACE, std::format("atomic planeProps: disabling plane {}", plane->id)));
+         add(plane->id, plane->props.values.fb_id, 0);
+         add(plane->id, plane->props.values.crtc_id, 0);
+-        add(plane->id, plane->props.values.crtc_x, (uint64_t)(int64_t)pos.x);
+-        add(plane->id, plane->props.values.crtc_y, (uint64_t)(int64_t)pos.y);
++        if (plane->type == DRM_PLANE_TYPE_OVERLAY) {
++            add(plane->id, plane->props.values.src_x, 0);
++            add(plane->id, plane->props.values.src_y, 0);
++            add(plane->id, plane->props.values.src_w, 0);
++            add(plane->id, plane->props.values.src_h, 0);
++            add(plane->id, plane->props.values.crtc_x, 0);
++            add(plane->id, plane->props.values.crtc_y, 0);
++            add(plane->id, plane->props.values.crtc_w, 0);
++            add(plane->id, plane->props.values.crtc_h, 0);
++        } else {
++            add(plane->id, plane->props.values.crtc_x, (uint64_t)(int64_t)pos.x);
++            add(plane->id, plane->props.values.crtc_y, (uint64_t)(int64_t)pos.y);
++        }
+         return;
+     }
+ 
+@@ -218,31 +310,73 @@ void Aquamarine::CDRMAtomicRequest::planeProps(Hyprutils::Memory::CSharedPointer
+     add(plane->id, plane->props.values.fb_id, fb->id);
+     add(plane->id, plane->props.values.crtc_id, crtc);
+ 
+-    if (plane->props.values.color_range) {
+-        std::optional<uint32_t> rangeVal;
+-        switch (colorRange) {
+-            case AQ_OUTPUT_COLOR_RANGE_FULL: rangeVal = plane->colorRange.values.Full_YCbCr; break;
+-            case AQ_OUTPUT_COLOR_RANGE_LIMITED: rangeVal = plane->colorRange.values.Limited_YCbCr; break;
+-            case AQ_OUTPUT_COLOR_RANGE_AUTO:
+-                // https://github.com/NVIDIA/open-gpu-kernel-modules/discussions/1105
+-                if (backend->gpuDriver() == AQ_BACKEND_GPU_DRIVER_NVIDIA)
+-                    rangeVal = plane->colorRange.values.Full_YCbCr;
+-                break;
++    const auto fbDma     = fb->buffer ? fb->buffer->dmabuf() : SDMABUFAttrs{};
++    const bool isYUV     = fbDma.success && isYUVFourcc(fbDma.format);
++    const bool isOverlay = plane->type == DRM_PLANE_TYPE_OVERLAY;
++
++    if (colorRange != AQ_OUTPUT_COLOR_RANGE_AUTO) {
++        if (!plane->props.values.color_range) {
++            if (isOverlay || isYUV) {
++                backend->log(AQ_LOG_DEBUG, std::format("atomic planeProps: plane {} does not support COLOR_RANGE", plane->id));
++                failed = true;
++                return;
++            }
++        } else {
++            uint32_t rangeVal = 0xFFFFFFFFu;
++            switch (colorRange) {
++                case AQ_OUTPUT_COLOR_RANGE_FULL: rangeVal = plane->colorRange.values.Full_YCbCr; break;
++                case AQ_OUTPUT_COLOR_RANGE_LIMITED: rangeVal = plane->colorRange.values.Limited_YCbCr; break;
++                case AQ_OUTPUT_COLOR_RANGE_AUTO: break;
++            }
++            if (rangeVal == 0xFFFFFFFFu) {
++                if (isOverlay || isYUV) {
++                    backend->log(AQ_LOG_DEBUG, std::format("atomic planeProps: plane {} does not support requested COLOR_RANGE {}", plane->id, (uint32_t)colorRange));
++                    failed = true;
++                    return;
++                }
++            } else {
++                add(plane->id, plane->props.values.color_range, rangeVal);
++            }
++        }
++    } else if (plane->props.values.color_range) {
++        if (isYUV) {
++            // Restore the plane's initial driver default on AUTO so prior explicit overrides cannot carry over.
++            if (plane->defaultColorRange.has_value())
++                add(plane->id, plane->props.values.color_range, *plane->defaultColorRange);
++        } else if (backend->gpuDriver() == AQ_BACKEND_GPU_DRIVER_NVIDIA && plane->colorRange.values.Full_YCbCr != 0xFFFFFFFFu) {
++            // https://github.com/NVIDIA/open-gpu-kernel-modules/discussions/1105
++            add(plane->id, plane->props.values.color_range, plane->colorRange.values.Full_YCbCr);
+         }
+-        if (rangeVal)
+-            add(plane->id, plane->props.values.color_range, *rangeVal);
+     }
+ 
+-    if (plane->props.values.color_encoding && colorEncoding != AQ_OUTPUT_COLOR_ENCODING_AUTO) {
+-        uint32_t encVal = 0xFFFFFFFFu;
+-        switch (colorEncoding) {
+-            case AQ_OUTPUT_COLOR_ENCODING_BT601: encVal = plane->colorEncoding.values.BT601; break;
+-            case AQ_OUTPUT_COLOR_ENCODING_BT709: encVal = plane->colorEncoding.values.BT709; break;
+-            case AQ_OUTPUT_COLOR_ENCODING_BT2020: encVal = plane->colorEncoding.values.BT2020; break;
+-            case AQ_OUTPUT_COLOR_ENCODING_AUTO: break;
++    if (colorEncoding != AQ_OUTPUT_COLOR_ENCODING_AUTO) {
++        if (!plane->props.values.color_encoding) {
++            if (isOverlay || isYUV) {
++                backend->log(AQ_LOG_DEBUG, std::format("atomic planeProps: plane {} does not support COLOR_ENCODING", plane->id));
++                failed = true;
++                return;
++            }
++        } else {
++            uint32_t encVal = 0xFFFFFFFFu;
++            switch (colorEncoding) {
++                case AQ_OUTPUT_COLOR_ENCODING_BT601: encVal = plane->colorEncoding.values.BT601; break;
++                case AQ_OUTPUT_COLOR_ENCODING_BT709: encVal = plane->colorEncoding.values.BT709; break;
++                case AQ_OUTPUT_COLOR_ENCODING_BT2020: encVal = plane->colorEncoding.values.BT2020; break;
++                case AQ_OUTPUT_COLOR_ENCODING_AUTO: break;
++            }
++            if (encVal == 0xFFFFFFFFu) {
++                if (isOverlay || isYUV) {
++                    backend->log(AQ_LOG_DEBUG, std::format("atomic planeProps: plane {} does not support requested COLOR_ENCODING {}", plane->id, (uint32_t)colorEncoding));
++                    failed = true;
++                    return;
++                }
++            } else {
++                add(plane->id, plane->props.values.color_encoding, encVal);
++            }
+         }
+-        if (encVal != 0xFFFFFFFFu)
+-            add(plane->id, plane->props.values.color_encoding, encVal);
++    } else if (isYUV && plane->props.values.color_encoding && plane->defaultColorEncoding.has_value()) {
++        // Restore the plane's initial driver default on AUTO so prior explicit overrides cannot carry over.
++        add(plane->id, plane->props.values.color_encoding, *plane->defaultColorEncoding);
+     }
+ 
+     planePropsPos(plane, {(double)dx, (double)dy});
+@@ -307,6 +441,8 @@ void Aquamarine::CDRMAtomicRequest::addConnector(Hyprutils::Memory::CSharedPoint
+         tile.staged = addHead(tile.connector, tile.crtc, data, &tile.outFence);
+     }
+ 
++    addConnectorOverlay(connector, data);
++
+     releaseTiles(data);
+ }
+ 
+@@ -413,7 +549,7 @@ SDRMConnectorCommitData::SStagedProps Aquamarine::CDRMAtomicRequest::addHead(SP<
+         add(crtc->id, crtc->props.values.vrr_enabled, (uint64_t)STATE.adaptiveSync);
+     }
+ 
+-    if (data.atomic.keptPicture)
++    if (data.atomic.keptPicture || data.overlayOnly)
+         return STAGED;
+ 
+     if (data.tileSize.x > 0) {
+@@ -452,6 +588,38 @@ void Aquamarine::CDRMAtomicRequest::addConnectorCursor(Hyprutils::Memory::CShare
+     addHeadCursor(connector->crtc, {}, data, false);
+ }
+ 
++void Aquamarine::CDRMAtomicRequest::addConnectorOverlay(Hyprutils::Memory::CSharedPointer<SDRMConnector> connector, SDRMConnectorCommitData& data) {
++    if (!connector->crtc || !connector->crtc->overlay)
++        return;
++
++    const auto& STATE  = data.outputState;
++    const bool  enable = data.enabled && data.mainFB && data.tiles.empty();
++    auto        plane  = connector->crtc->overlay;
++
++    if (!enable) {
++        if (data.modeset || plane->front || plane->back || (data.committed & COutputState::AQ_OUTPUT_STATE_OVERLAY))
++            planeProps(plane, nullptr, 0, {});
++        return;
++    }
++
++    if ((data.committed & COutputState::AQ_OUTPUT_STATE_OVERLAY) || data.modeset) {
++        if (STATE.overlay.enabled && data.overlayFB) {
++            planeProps(plane, data.overlayFB, connector->crtc->id, {}, STATE.overlay.colorRange, STATE.overlay.srcBox, STATE.overlay.dstBox, STATE.overlay.colorEncoding);
++            if (STATE.overlay.explicitInFence >= 0) {
++                if (connector->output->supportsExplicit && plane->props.values.in_fence_fd) {
++                    add(plane->id, plane->props.values.in_fence_fd, STATE.overlay.explicitInFence);
++                } else {
++                    backend->log(AQ_LOG_DEBUG, std::format("atomic overlay: plane {} cannot accept explicit IN_FENCE_FD", plane->id));
++                    failed = true;
++                    return;
++                }
++            }
++        } else if (data.modeset || plane->front || plane->back || (data.committed & COutputState::AQ_OUTPUT_STATE_OVERLAY)) {
++            planeProps(plane, nullptr, 0, {});
++        }
++    }
++}
++
+ // The cursor on crtc's plane, placed relative to origin in the output. restate sets it whether it changed or not.
+ void Aquamarine::CDRMAtomicRequest::addHeadCursor(SP<SDRMCRTC> crtc, Vector2D origin, SDRMConnectorCommitData& data, bool restate) {
+     if (!crtc->cursor)
+@@ -522,6 +690,8 @@ void Aquamarine::CDRMAtomicRequest::releaseTiles(SDRMConnectorCommitData& data)
+             planeProps(crtc->primary, nullptr, 0, {});
+         if (crtc->cursor)
+             planeProps(crtc->cursor, nullptr, 0, {});
++        if (crtc->overlay)
++            planeProps(crtc->overlay, nullptr, 0, {});
+     }
+ }
+ 
+@@ -854,7 +1024,7 @@ bool Aquamarine::CDRMAtomicImpl::prepareConnector(Hyprutils::Memory::CSharedPoin
+         }
+     }
+ 
+-    if ((data.committed & COutputState::AQ_OUTPUT_STATE_DAMAGE) && connector->crtc->primary->props.values.fb_damage_clips && MODE) {
++    if (!data.overlayOnly && (data.committed & COutputState::AQ_OUTPUT_STATE_DAMAGE) && connector->crtc->primary->props.values.fb_damage_clips && MODE) {
+         if (data.damage.empty() || STATE.scanoutSrcBox.has_value() || STATE.scanoutDstBox.has_value())
+             data.atomic.fbDamage = 0;
+         else {
+@@ -918,13 +1088,28 @@ bool Aquamarine::CDRMAtomicImpl::commit(Hyprutils::Memory::CSharedPointer<SDRMCo
+             if (!data.test) {
+                 connector->atomic.maxBpc      = data.atomic.maxBpc;
+                 connector->atomic.colorspace  = data.atomic.colorspace;
+-                connector->atomic.contentType   = data.atomic.contentType;
+-                connector->atomic.crtcID        = data.atomic.crtcID;
+-                connector->atomic.propsCached   = true;
+-                connector->atomic.colorRange    = data.outputState.colorRange;
+-                connector->atomic.colorEncoding = data.outputState.colorEncoding;
+-                connector->atomic.scanoutSrcBox = data.outputState.scanoutSrcBox;
+-                connector->atomic.scanoutDstBox = data.outputState.scanoutDstBox;
++                connector->atomic.contentType = data.atomic.contentType;
++                connector->atomic.crtcID      = data.atomic.crtcID;
++                connector->atomic.propsCached = true;
++                if (!data.overlayOnly) {
++                    connector->atomic.colorRange    = data.outputState.colorRange;
++                    connector->atomic.colorEncoding = data.outputState.colorEncoding;
++                    connector->atomic.scanoutSrcBox = data.outputState.scanoutSrcBox;
++                    connector->atomic.scanoutDstBox = data.outputState.scanoutDstBox;
++                }
++                if ((data.committed & COutputState::AQ_OUTPUT_STATE_OVERLAY) || data.modeset || !data.enabled) {
++                    if (data.enabled && data.outputState.overlay.enabled && data.overlayFB) {
++                        connector->atomic.overlayColorRange    = data.outputState.overlay.colorRange;
++                        connector->atomic.overlayColorEncoding = data.outputState.overlay.colorEncoding;
++                        connector->atomic.overlaySrcBox        = data.outputState.overlay.srcBox;
++                        connector->atomic.overlayDstBox        = data.outputState.overlay.dstBox;
++                    } else {
++                        connector->atomic.overlayColorRange    = AQ_OUTPUT_COLOR_RANGE_AUTO;
++                        connector->atomic.overlayColorEncoding = AQ_OUTPUT_COLOR_ENCODING_AUTO;
++                        connector->atomic.overlaySrcBox.reset();
++                        connector->atomic.overlayDstBox.reset();
++                    }
++                }
+                 if (data.atomic.ctmd)
+                     connector->crtc->atomic.ctmStateKnown = true;
+ 
+@@ -970,13 +1155,28 @@ bool Aquamarine::CDRMAtomicImpl::commit(Hyprutils::Memory::CSharedPointer<SDRMCo
+             // next page-flip can skip emitting unchanged ones (see #265).
+             connector->atomic.maxBpc      = data.atomic.maxBpc;
+             connector->atomic.colorspace  = data.atomic.colorspace;
+-            connector->atomic.contentType   = data.atomic.contentType;
+-            connector->atomic.crtcID        = data.atomic.crtcID;
+-            connector->atomic.propsCached   = true;
+-            connector->atomic.colorRange    = data.outputState.colorRange;
+-            connector->atomic.colorEncoding = data.outputState.colorEncoding;
+-            connector->atomic.scanoutSrcBox = data.outputState.scanoutSrcBox;
+-            connector->atomic.scanoutDstBox = data.outputState.scanoutDstBox;
++            connector->atomic.contentType = data.atomic.contentType;
++            connector->atomic.crtcID      = data.atomic.crtcID;
++            connector->atomic.propsCached = true;
++            if (!data.overlayOnly) {
++                connector->atomic.colorRange    = data.outputState.colorRange;
++                connector->atomic.colorEncoding = data.outputState.colorEncoding;
++                connector->atomic.scanoutSrcBox = data.outputState.scanoutSrcBox;
++                connector->atomic.scanoutDstBox = data.outputState.scanoutDstBox;
++            }
++            if ((data.committed & COutputState::AQ_OUTPUT_STATE_OVERLAY) || data.modeset || !data.enabled) {
++                if (data.enabled && data.outputState.overlay.enabled && data.overlayFB) {
++                    connector->atomic.overlayColorRange    = data.outputState.overlay.colorRange;
++                    connector->atomic.overlayColorEncoding = data.outputState.overlay.colorEncoding;
++                    connector->atomic.overlaySrcBox        = data.outputState.overlay.srcBox;
++                    connector->atomic.overlayDstBox        = data.outputState.overlay.dstBox;
++                } else {
++                    connector->atomic.overlayColorRange    = AQ_OUTPUT_COLOR_RANGE_AUTO;
++                    connector->atomic.overlayColorEncoding = AQ_OUTPUT_COLOR_ENCODING_AUTO;
++                    connector->atomic.overlaySrcBox.reset();
++                    connector->atomic.overlayDstBox.reset();
++                }
++            }
+             if (data.atomic.ctmd)
+                 connector->crtc->atomic.ctmStateKnown = true;
+         }
+diff --git a/src/output/Output.cpp b/src/output/Output.cpp
+index 684c85a..44b135b 100644
+--- a/src/output/Output.cpp
++++ b/src/output/Output.cpp
+@@ -28,6 +28,19 @@ bool Aquamarine::IOutput::showsAdoptedPicture() const {
+     return false;
+ }
+ 
++bool Aquamarine::IOutput::hasOverlayPlane() const {
++    return false;
++}
++
++const std::vector<SDRMFormat>& Aquamarine::IOutput::getOverlayFormats() const {
++    static const std::vector<SDRMFormat> EMPTY;
++    return EMPTY;
++}
++
++bool Aquamarine::IOutput::overlayIsUnderlay() const {
++    return false;
++}
++
+ Aquamarine::IOutput::SCommitSubmission Aquamarine::IOutput::commitAsync(const SCommitOptions& options) {
+     return {
+         .error = ENOTSUP,
+@@ -74,20 +87,31 @@ bool Aquamarine::IOutput::destroy() {
+     return false;
+ }
+ 
+-Aquamarine::COutputState::CSnapshot::CSnapshot(const COutputState* owner, const SInternalState& state, const std::array<uint64_t, 17>& generations) :
++Aquamarine::COutputState::CSnapshot::CSnapshot(const COutputState* owner, const SInternalState& state, const std::array<uint64_t, 18>& generations) :
+     m_owner(owner), m_state(state), m_generations(generations) {
+-    if (!(m_state.committed & AQ_OUTPUT_STATE_EXPLICIT_IN_FENCE) || m_state.explicitInFence < 0)
+-        return;
+-
+-    const int DUPLICATED_FD = fcntl(m_state.explicitInFence, F_DUPFD_CLOEXEC, 0);
+-    if (DUPLICATED_FD < 0) {
+-        m_error                 = errno;
+-        m_state.explicitInFence = -1;
+-        return;
++    if ((m_state.committed & AQ_OUTPUT_STATE_EXPLICIT_IN_FENCE) && m_state.explicitInFence >= 0) {
++        const int DUPLICATED_FD = fcntl(m_state.explicitInFence, F_DUPFD_CLOEXEC, 0);
++        if (DUPLICATED_FD < 0) {
++            m_error                 = errno;
++            m_state.explicitInFence = -1;
++            return;
++        }
++
++        m_explicitInFence       = Hyprutils::OS::CFileDescriptor{DUPLICATED_FD};
++        m_state.explicitInFence = m_explicitInFence.get();
+     }
+ 
+-    m_explicitInFence       = Hyprutils::OS::CFileDescriptor{DUPLICATED_FD};
+-    m_state.explicitInFence = m_explicitInFence.get();
++    if ((m_state.committed & AQ_OUTPUT_STATE_OVERLAY) && m_state.overlay.enabled && m_state.overlay.explicitInFence >= 0) {
++        const int DUPLICATED_FD = fcntl(m_state.overlay.explicitInFence, F_DUPFD_CLOEXEC, 0);
++        if (DUPLICATED_FD < 0) {
++            m_error                         = errno;
++            m_state.overlay.explicitInFence = -1;
++            return;
++        }
++
++        m_overlayExplicitInFence        = Hyprutils::OS::CFileDescriptor{DUPLICATED_FD};
++        m_state.overlay.explicitInFence = m_overlayExplicitInFence.get();
++    }
+ }
+ 
+ const Aquamarine::COutputState::SInternalState& Aquamarine::COutputState::CSnapshot::state() const {
+@@ -152,6 +176,8 @@ void Aquamarine::COutputState::rearm(const CSnapshot& snapshot) {
+         internalState.committed |= property;
+         if (property == AQ_OUTPUT_STATE_DAMAGE)
+             internalState.damage.add(snapshot.m_state.damage);
++        if (property == AQ_OUTPUT_STATE_OVERLAY)
++            internalState.overlay.explicitInFence = -1;
+     }
+ }
+ 
+@@ -227,8 +253,9 @@ void Aquamarine::COutputState::enableExplicitOutFenceForNextCommit() {
+ 
+ void Aquamarine::COutputState::resetExplicitFences() {
+     // fences are now used, let's reset them to not confuse ourselves later.
+-    internalState.explicitInFence  = -1;
+-    internalState.explicitOutFence = -1;
++    internalState.explicitInFence         = -1;
++    internalState.explicitOutFence        = -1;
++    internalState.overlay.explicitInFence = -1;
+ }
+ 
+ void Aquamarine::COutputState::setCTM(const Hyprutils::Math::Mat3x3& ctm) {
+@@ -268,6 +295,36 @@ void Aquamarine::COutputState::setMaxBpc(uint8_t maxBpc) {
+     markCommitted(AQ_OUTPUT_STATE_MAX_BPC);
+ }
+ 
++void Aquamarine::COutputState::setOverlay(Hyprutils::Memory::CSharedPointer<IBuffer> buffer, const Hyprutils::Math::CBox& srcBox, const Hyprutils::Math::CBox& dstBox,
++                                          eOutputColorEncoding colorEncoding, eOutputColorRange colorRange, int32_t explicitInFence) {
++    if (!buffer) {
++        clearOverlay();
++        return;
++    }
++
++    internalState.overlay.enabled         = true;
++    internalState.overlay.buffer          = std::move(buffer);
++    internalState.overlay.srcBox          = srcBox;
++    internalState.overlay.dstBox          = dstBox;
++    internalState.overlay.colorEncoding   = colorEncoding;
++    internalState.overlay.colorRange      = colorRange;
++    internalState.overlay.explicitInFence = explicitInFence;
++    markCommitted(AQ_OUTPUT_STATE_OVERLAY);
++}
++
++void Aquamarine::COutputState::clearOverlay() {
++    const bool wasEnabled                 = internalState.overlay.enabled;
++    internalState.overlay.enabled         = false;
++    internalState.overlay.buffer.reset();
++    internalState.overlay.srcBox          = {};
++    internalState.overlay.dstBox          = {};
++    internalState.overlay.colorEncoding   = AQ_OUTPUT_COLOR_ENCODING_AUTO;
++    internalState.overlay.colorRange      = AQ_OUTPUT_COLOR_RANGE_AUTO;
++    internalState.overlay.explicitInFence = -1;
++    if (wasEnabled)
++        markCommitted(AQ_OUTPUT_STATE_OVERLAY);
++}
++
+ void Aquamarine::COutputState::markCommitted(uint32_t properties) {
+     internalState.committed |= properties;
+ 
