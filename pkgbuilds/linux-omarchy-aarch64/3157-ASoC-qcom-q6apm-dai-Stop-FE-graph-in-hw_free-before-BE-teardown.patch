@@ -16,9 +16,10 @@ Add q6apm_dai_hw_free() to transition stream state to IDLE under prtd->lock,
 drain any in-flight capture DATA_READ_DONE callback via prtd->rx_lock, stop
 the started frontend graph, and free fragments before BE teardown. Track
 graph_started independently from stream state, unwind fragments on prepare
-errors, preserve ar_graph->start_count if APM_CMD_GRAPH_STOP fails, and
-bounds-check q6apm_read(), q6apm_write_async(), and graph_callback() buffer
-accesses under graph->lock.
+errors, serialize ar_graph->start_count transitions under ar_graph->start_lock
+while preserving start_count if APM_CMD_GRAPH_STOP fails, and bounds-check
+q6apm_read(), q6apm_write_async(), and graph_callback() buffer accesses under
+graph->lock.
 
 Signed-off-by: Omarchy <dev@omarchy.org>
 ---
@@ -286,10 +287,18 @@ index 84cd076..8b6a148 100644
  	.trigger	= q6apm_dai_trigger,
  	.ack		= q6apm_dai_ack,
 diff --git a/sound/soc/qcom/qdsp6/q6apm.c b/sound/soc/qcom/qdsp6/q6apm.c
-index 080390c..f7141b0 100644
+index 080390c..97d95ce 100644
 --- a/sound/soc/qcom/qdsp6/q6apm.c
 +++ b/sound/soc/qcom/qdsp6/q6apm.c
-@@ -370,6 +370,10 @@ EXPORT_SYMBOL_GPL(q6apm_unmap_pos_buffer);
+@@ -65,6 +65,7 @@ static struct audioreach_graph *q6apm_get_audioreach_graph(struct q6apm *apm, ui
+ 	graph->apm = apm;
+ 	graph->info = info;
+ 	graph->id = graph_id;
++	mutex_init(&graph->start_lock);
+ 
+ 	graph->graph = audioreach_alloc_graph_pkt(apm, info);
+ 	if (IS_ERR(graph->graph)) {
+@@ -370,6 +371,10 @@ EXPORT_SYMBOL_GPL(q6apm_unmap_pos_buffer);
  int q6apm_free_fragments(struct q6apm_graph *graph, unsigned int dir)
  {
  	audioreach_graph_free_buf(graph);
@@ -300,7 +309,7 @@ index 080390c..f7141b0 100644
  
  	return 0;
  }
-@@ -480,14 +484,18 @@ int q6apm_write_async(struct q6apm_graph *graph, uint32_t len, uint32_t msw_ts,
+@@ -480,14 +485,18 @@ int q6apm_write_async(struct q6apm_graph *graph, uint32_t len, uint32_t msw_ts,
  
  	struct gpr_pkt *pkt __free(kfree) = audioreach_alloc_pkt(sizeof(*write_buffer),
  					DATA_CMD_WR_SH_MEM_EP_DATA_BUFFER_V2,
@@ -321,7 +330,7 @@ index 080390c..f7141b0 100644
  	ab = &graph->rx_data.buf[graph->rx_data.dsp_buf];
  
  	write_buffer->buf_addr_lsw = lower_32_bits(ab->phys);
-@@ -517,7 +525,7 @@ int q6apm_read(struct q6apm_graph *graph)
+@@ -517,7 +526,7 @@ int q6apm_read(struct q6apm_graph *graph)
  
  	struct gpr_pkt *pkt __free(kfree) = audioreach_alloc_pkt(sizeof(*read_buffer),
  					DATA_CMD_RD_SH_MEM_EP_DATA_BUFFER_V2,
@@ -330,7 +339,7 @@ index 080390c..f7141b0 100644
  	if (IS_ERR(pkt))
  		return PTR_ERR(pkt);
  
-@@ -525,6 +533,11 @@ int q6apm_read(struct q6apm_graph *graph)
+@@ -525,6 +534,11 @@ int q6apm_read(struct q6apm_graph *graph)
  
  	mutex_lock(&graph->lock);
  	port = &graph->tx_data;
@@ -342,7 +351,7 @@ index 080390c..f7141b0 100644
  	ab = &port->buf[port->dsp_buf];
  
  	read_buffer->buf_addr_lsw = lower_32_bits(ab->phys);
-@@ -590,16 +603,16 @@ static int graph_callback(const struct gpr_resp_pkt *data, void *priv, int op)
+@@ -590,16 +604,16 @@ static int graph_callback(const struct gpr_resp_pkt *data, void *priv, int op)
  		token = hdr->token & APM_WRITE_TOKEN_MASK;
  
  		done = data->payload;
@@ -362,7 +371,7 @@ index 080390c..f7141b0 100644
  			graph->result.opcode = hdr->opcode;
  			graph->result.status = done->status;
  			if (graph->cb)
-@@ -616,17 +629,17 @@ static int graph_callback(const struct gpr_resp_pkt *data, void *priv, int op)
+@@ -616,17 +630,17 @@ static int graph_callback(const struct gpr_resp_pkt *data, void *priv, int op)
  		client_event = APM_CLIENT_EVENT_DATA_READ_DONE;
  		mutex_lock(&graph->lock);
  		rd_done = data->payload;
@@ -383,18 +392,45 @@ index 080390c..f7141b0 100644
  			graph->result.opcode = hdr->opcode;
  			graph->result.status = rd_done->status;
  			if (graph->cb)
-@@ -822,14 +835,21 @@ EXPORT_SYMBOL_GPL(q6apm_graph_start);
+@@ -805,15 +819,19 @@ EXPORT_SYMBOL_GPL(q6apm_graph_prepare);
+ int q6apm_graph_start(struct q6apm_graph *graph)
+ {
+ 	struct audioreach_graph *ar_graph = graph->ar_graph;
+-	int ret;
++	int ret = 0;
+ 
++	mutex_lock(&ar_graph->start_lock);
+ 	if (ar_graph->start_count == 0) {
+ 		ret = audioreach_graph_mgmt_cmd(ar_graph, APM_CMD_GRAPH_START);
+-		if (ret)
++		if (ret) {
++			mutex_unlock(&ar_graph->start_lock);
+ 			return ret;
++		}
+ 	}
+ 
+ 	ar_graph->start_count++;
++	mutex_unlock(&ar_graph->start_lock);
+ 
+ 	return 0;
+ }
+@@ -822,14 +840,26 @@ EXPORT_SYMBOL_GPL(q6apm_graph_start);
  int q6apm_graph_stop(struct q6apm_graph *graph)
  {
  	struct audioreach_graph *ar_graph = graph->ar_graph;
 +	int ret;
  
- 	if (ar_graph->start_count == 0)
+-	if (ar_graph->start_count == 0)
++	mutex_lock(&ar_graph->start_lock);
++	if (ar_graph->start_count == 0) {
++		mutex_unlock(&ar_graph->start_lock);
  		return 0;
++	}
  
 -	if (--ar_graph->start_count > 0)
 +	if (ar_graph->start_count > 1) {
 +		ar_graph->start_count--;
++		mutex_unlock(&ar_graph->start_lock);
  		return 0;
 +	}
  
@@ -402,8 +438,45 @@ index 080390c..f7141b0 100644
 +	ret = audioreach_graph_mgmt_cmd(ar_graph, APM_CMD_GRAPH_STOP);
 +	if (!ret)
 +		ar_graph->start_count = 0;
++	mutex_unlock(&ar_graph->start_lock);
 +
 +	return ret;
  }
  EXPORT_SYMBOL_GPL(q6apm_graph_stop);
  
+@@ -860,17 +890,22 @@ void q6apm_stop_graphs(void)
+ 		if (!ar_graph)
+ 			break;
+ 
+-		if (ar_graph->start_count == 0)
++		mutex_lock(&ar_graph->start_lock);
++		if (ar_graph->start_count == 0) {
++			mutex_unlock(&ar_graph->start_lock);
+ 			continue;
++		}
+ 
+ 		ret = audioreach_graph_mgmt_cmd(ar_graph, APM_CMD_GRAPH_STOP);
+ 		if (ret) {
+ 			/* It counts as running, so that the next suspend tries again */
+ 			dev_err(apm->dev, "Failed to stop graph %d: %d\n", ar_graph->id, ret);
++			mutex_unlock(&ar_graph->start_lock);
+ 			continue;
+ 		}
+ 
+ 		ar_graph->start_count = 0;
++		mutex_unlock(&ar_graph->start_lock);
+ 	}
+ }
+ EXPORT_SYMBOL_GPL(q6apm_stop_graphs);
+diff --git a/sound/soc/qcom/qdsp6/q6apm.h b/sound/soc/qcom/qdsp6/q6apm.h
+index f706377..fce4684 100644
+--- a/sound/soc/qcom/qdsp6/q6apm.h
++++ b/sound/soc/qcom/qdsp6/q6apm.h
+@@ -87,6 +87,7 @@ struct audioreach_graph {
+ 	uint32_t id;
+ 	int state;
+ 	int start_count;
++	struct mutex start_lock;
+ 	/* Cached Graph data */
+ 	void *graph;
+ 	struct kref refcount;
