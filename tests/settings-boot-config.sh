@@ -57,10 +57,12 @@ for recipe in omarchy-settings omarchy-settings-dev; do
         echo "FAIL: $recipe $CARCH provides omarchy-mkinitcpio-hooks-baseline without 00-omarchy-hooks.conf" >&2
         exit 1
       fi
-      if printf '%s\n' "${backup[@]}" | grep -Fx etc/sysctl.d/90-omarchy-arp.conf >/dev/null; then
-        echo 'FAIL: backup names a 90-omarchy-arp.conf the source does not ship' >&2
-        exit 1
-      fi
+      for path in etc/sysctl.d/90-omarchy-arp.conf etc/wireplumber/wireplumber.conf.d/50-cix-sky1-audio.conf; do
+        if printf '%s\n' "${backup[@]}" | grep -Fx "$path" >/dev/null; then
+          echo "FAIL: backup names a ${path##*/} the source does not ship" >&2
+          exit 1
+        fi
+      done
       # The installer owns the machine-specific live configuration.
       [[ ! -e $pkgdir/etc/default/limine ]]
       if printf '%s\n' "${backup[@]}" | grep -Fx 'etc/default/limine' >/dev/null; then
@@ -108,6 +110,27 @@ for recipe in omarchy-settings omarchy-settings-dev; do
   done
 done
 rm "$fixture/etc/sysctl.d/90-omarchy-arp.conf"
+
+# Likewise a source from before the CIX Sky1 audio rules moved out of /etc.
+cix_audio=etc/wireplumber/wireplumber.conf.d/50-cix-sky1-audio.conf
+mkdir -p "$fixture/${cix_audio%/*}"
+printf 'monitor.alsa.rules = []\n' > "$fixture/$cix_audio"
+for recipe in omarchy-settings omarchy-settings-dev; do
+  for target_arch in aarch64 x86_64; do
+    (
+      export CARCH=$target_arch OMARCHY_SRC=$fixture
+      export srcdir=$scratch/src pkgdir=$scratch/cix-$recipe-$target_arch
+      backup=()
+      # shellcheck disable=SC1090 # Exercise each recipe's actual package function.
+      source "$BUILD_ROOT/pkgbuilds/$recipe/PKGBUILD"
+      package
+      cmp "$fixture/$cix_audio" "$pkgdir/$cix_audio"
+      printf '%s\n' "${backup[@]}" | grep -Fx "$cix_audio" >/dev/null
+      echo "PASS: $recipe $CARCH backs up the CIX audio rules while they ship in /etc"
+    )
+  done
+done
+rm -r "$fixture/etc/wireplumber"
 
 # The aarch64 packages also reach Apple Silicon Macs, whose initramfs needs the
 # asahi hook. Source mkinitcpio.conf and the drop-ins in mkinitcpio's order and
@@ -464,3 +487,239 @@ for upgrade in unchanged absent; do
   check_macs "$upgrade upgrade" "$etc"
 done
 echo "PASS: pacman upgrades install the guarded hooks file and keep local changes"
+
+# The CIX Sky1 audio rules move from /etc to WirePlumber's vendor directory. The
+# scriptlet keeps local edits in /var/lib, whether or not the old package listed
+# the rules in backup=(), so that steamdeck-dsp can still replace /etc/wireplumber.
+cix_vendor=usr/share/wireplumber/wireplumber.conf.d/50-cix-sky1-audio.conf
+cix_saved=var/lib/omarchy-settings/50-cix-sky1-audio.conf
+cix_fallback=etc/50-cix-sky1-audio.conf.pacsave
+make_cix_pkg() {
+  local ver=$1 path=$2 backup_line=${3:-} name=${4:-cix-audio-upgrade-test} dir
+  dir=$scratch/$name-pkg-$ver
+  mkdir -p "$dir/${path%/*}"
+  if [[ $path == etc/wireplumber ]]; then
+    ln -s ../usr/share/deck "$dir/$path"
+  else
+    printf 'shipped rules\n' > "$dir/$path"
+  fi
+  printf '%s\n' "pkgname = $name" "pkgbase = $name" "pkgver = $ver" \
+    'pkgdesc = CIX audio rules upgrade test' 'arch = any' 'size = 1' ${backup_line:+"backup = $backup_line"} > "$dir/.PKGINFO"
+  (cd "$dir" && bsdtar -cf "$scratch/$name-$ver-any.pkg.tar" .PKGINFO "${path%%/*}")
+  printf '%s\n' "$scratch/$name-$ver-any.pkg.tar"
+}
+cix_plain=$(make_cix_pkg 1-1 "$cix_audio")
+cix_backed_up=$(make_cix_pkg 2-1 "$cix_audio" "$cix_audio")
+cix_moved=$(make_cix_pkg 3-1 "$cix_vendor")
+cix_deck=$(make_cix_pkg 1-1 etc/wireplumber '' cix-deck-test)
+
+# cix_hook INSTALL_SCRIPT ROOT HOOK: a pacman callback with its paths in ROOT.
+cix_hook() (
+  # shellcheck disable=SC1090 # Exercise each package's actual scriptlet.
+  source "$1"
+  _passwordless_package_transition() { :; }
+  _etc_overrides_apply() { :; }
+  _package_dir_modes_repair() { :; }
+  _cix_audio=$2/$cix_audio
+  _cix_audio_vendor=$2/$cix_vendor
+  _cix_audio_saved=$2/$cix_saved
+  _cix_audio_fallback=$2/$cix_fallback
+  _cix_audio_shipped=$(sha256sum < "$scratch/cix-audio-upgrade-test-pkg-1-1/$cix_audio" | cut -d' ' -f1)
+  "$3" >> "$2/notices"
+)
+
+upgrade_cix() {
+  cix_hook "$1" "$2" pre_upgrade
+  pacman_in "$2" -U "$3"
+  cix_hook "$1" "$2" post_upgrade
+}
+
+# check_cix LABEL ROOT [EDIT...]: the edits are all in /var/lib, once each, and
+# steamdeck-dsp installs over whatever is left of /etc/wireplumber.
+check_cix() {
+  local label=$1 root=$2 saved
+  shift 2
+  saved=$(cat "$root/${cix_saved%/*}"/* 2>/dev/null | sort || true)
+  [[ $saved == "$(printf '%s\n' "$@" | sort)" ]] ||
+    { echo "FAIL: $label keeps these CIX audio edits: ${saved:-none}" >&2; exit 1; }
+  [[ -f $root/$cix_vendor && ! -e $root/etc/wireplumber ]] ||
+    { echo "FAIL: $label leaves files in /etc/wireplumber" >&2; exit 1; }
+  pacman_in "$root" -U "$cix_deck"
+  [[ -L $root/etc/wireplumber ]]
+}
+
+for recipe in omarchy-settings omarchy-settings-dev; do
+  script=$BUILD_ROOT/pkgbuilds/$recipe/$recipe.install
+
+  root=$scratch/$recipe-cix-unedited
+  pacman_in "$root" -U "$cix_plain"
+  upgrade_cix "$script" "$root" "$cix_moved"
+  check_cix "$recipe unedited upgrade" "$root"
+
+  root=$scratch/$recipe-cix-direct
+  pacman_in "$root" -U "$cix_plain"
+  echo 'local edit' > "$root/$cix_audio"
+  upgrade_cix "$script" "$root" "$cix_moved"
+  check_cix "$recipe direct upgrade" "$root" 'local edit'
+
+  root=$scratch/$recipe-cix-stepped
+  pacman_in "$root" -U "$cix_plain"
+  echo 'local edit' > "$root/$cix_audio"
+  upgrade_cix "$script" "$root" "$cix_backed_up"
+  grep -Fxq 'local edit' "$root/$cix_audio"
+  echo 'later edit' > "$root/$cix_audio"
+  upgrade_cix "$script" "$root" "$cix_moved"
+  check_cix "$recipe stepped upgrade" "$root" 'local edit' 'later edit'
+
+  # A full disk left only a hard link and part of a copy at the first attempt. A
+  # second attempt may have stopped after copying the edit to /var/lib.
+  for copied in no yes; do
+    root=$scratch/$recipe-cix-linked-$copied
+    pacman_in "$root" -U "$cix_plain"
+    echo 'local edit' > "$root/$cix_audio"
+    ln "$root/$cix_audio" "$root/$cix_fallback"
+    echo 'loc' > "$root/$cix_fallback.new"
+    [[ $copied == no ]] || install -D "$root/$cix_audio" "$root/$cix_saved"
+    upgrade_cix "$script" "$root" "$cix_backed_up"
+    echo 'later edit' > "$root/$cix_audio"
+    upgrade_cix "$script" "$root" "$cix_moved"
+    check_cix "$recipe retry after a full disk" "$root" 'local edit' 'later edit'
+    [[ -z $(ls "$root/etc" | grep -F "${cix_audio##*/}") ]] ||
+      { echo "FAIL: $recipe leaves what a full disk left in /etc" >&2; exit 1; }
+  done
+
+  # The first attempt stops after pacman removes the old file or renames it.
+  for from in "$cix_plain" "$cix_backed_up"; do
+    root=$scratch/$recipe-cix-retry-$(basename "$from")
+    pacman_in "$root" -U "$from"
+    echo 'local edit' > "$root/$cix_audio"
+    cix_hook "$script" "$root" pre_upgrade
+    pacman_in "$root" -U "$cix_moved"
+    upgrade_cix "$script" "$root" "$cix_moved"
+    check_cix "$recipe retried upgrade" "$root" 'local edit'
+  done
+
+  # The first attempt stops after clearing the last .pacsave.
+  root=$scratch/$recipe-cix-retry-cleared
+  pacman_in "$root" -U "$cix_backed_up"
+  echo 'local edit' > "$root/$cix_audio"
+  cix_hook "$script" "$root" pre_upgrade
+  pacman_in "$root" -U "$cix_moved"
+  cmp "$root/$cix_audio.pacsave" "$root/$cix_saved"
+  rm "$root/$cix_audio.pacsave"
+  upgrade_cix "$script" "$root" "$cix_moved"
+  check_cix "$recipe retry after clearing the .pacsave" "$root" 'local edit'
+
+  # The first attempt stops between copying an older .pacsave and removing it.
+  root=$scratch/$recipe-cix-retry-copied
+  pacman_in "$root" -U "$cix_backed_up"
+  echo 'local edit' > "$root/$cix_audio"
+  echo 'older edit' > "$root/$cix_audio.pacsave"
+  cix_hook "$script" "$root" pre_upgrade
+  pacman_in "$root" -U "$cix_moved"
+  cp "$root/$cix_audio.pacsave.1" "$root/${cix_saved%/*}/"
+  upgrade_cix "$script" "$root" "$cix_moved"
+  check_cix "$recipe retry after copying an older .pacsave" "$root" 'local edit' 'older edit'
+
+  # Bash takes these options from pacman's environment, and they change what the
+  # cleanup's pattern for pacman's copies finds.
+  for option in 'shopt -s failglob' 'set -f' 'GLOBIGNORE=*'; do
+    for edits in 'local edit' $'local edit\nolder edit'; do
+      root=$scratch/$recipe-cix-glob
+      rm -rf "$root"
+      pacman_in "$root" -U "$cix_backed_up"
+      echo 'local edit' > "$root/$cix_audio"
+      [[ $edits == 'local edit' ]] || echo 'older edit' > "$root/$cix_audio.pacsave"
+      (
+        eval "$option"
+        upgrade_cix "$script" "$root" "$cix_moved"
+      )
+      check_cix "$recipe upgrade under $option" "$root" "$edits"
+    done
+  done
+
+  # Nothing can be saved in /var/lib, also after a full disk left a hard link.
+  for from in "$cix_plain" "$cix_backed_up"; do
+    for linked in no yes; do
+      root=$scratch/$recipe-cix-unwritable-$linked-$(basename "$from")
+      pacman_in "$root" -U "$from"
+      : > "$root/${cix_saved%/*}"
+      echo 'local edit' > "$root/$cix_audio"
+      [[ $linked == no ]] || ln "$root/$cix_audio" "$root/$cix_fallback"
+      upgrade_cix "$script" "$root" "$cix_moved" 2> /dev/null
+      check_cix "$recipe upgrade without /var/lib" "$root"
+      [[ $(cat "$root/$cix_fallback"*) == 'local edit' ]] ||
+        { echo "FAIL: $recipe does not keep the CIX audio edit once when /var/lib is not writable" >&2; exit 1; }
+    done
+  done
+
+  # A full disk cuts every copy short, at a retry too: each edit is still kept
+  # whole, once, and no part of one is left as a backup.
+  root=$scratch/$recipe-cix-full
+  pacman_in "$root" -U "$cix_backed_up"
+  echo 'local edit' > "$root/$cix_audio"
+  echo 'older edit' > "$root/$cix_audio.pacsave"
+  (
+    cp() { head -c 4 -- "${@: -2:1}" > "${@: -1}"; return 1; }
+    cix_hook "$script" "$root" pre_upgrade
+    upgrade_cix "$script" "$root" "$cix_moved"
+  )
+  check_cix "$recipe upgrade on a full disk" "$root"
+  files=("$root/etc/${cix_audio##*/}"*)
+  [[ $(cat "${files[@]}" | sort) == $'local edit\nolder edit' ]] && (( ${#files[@]} == 2 )) ||
+    { echo "FAIL: $recipe keeps part of a CIX audio edit after a full disk:" >&2; tail -n +1 "${files[@]}" >&2; exit 1; }
+
+  # A retry without room for a link either keeps the link from the first attempt,
+  # because pacman then removes the only other copy.
+  root=$scratch/$recipe-cix-full-retry
+  pacman_in "$root" -U "$cix_plain"
+  echo 'local edit' > "$root/$cix_audio"
+  (
+    cp() { return 1; }
+    cix_hook "$script" "$root" pre_upgrade
+    ln() { return 1; }
+    upgrade_cix "$script" "$root" "$cix_moved"
+  )
+  [[ $(cat "$root/$cix_fallback"*) == 'local edit' ]] ||
+    { echo "FAIL: $recipe loses the CIX audio edit when a retry cannot save it again" >&2; exit 1; }
+
+  # Nothing can be saved in /var/lib across two upgrades, with a second edit and
+  # an older .pacsave: each edit survives, and the last upgrade names the file that
+  # holds it.
+  root=$scratch/$recipe-cix-unwritable-stepped
+  pacman_in "$root" -U "$cix_plain"
+  : > "$root/${cix_saved%/*}"
+  echo 'first edit' > "$root/$cix_audio"
+  upgrade_cix "$script" "$root" "$cix_backed_up" 2> /dev/null
+  echo 'second edit' > "$root/$cix_audio"
+  echo 'older edit' > "$root/$cix_audio.pacsave"
+  : > "$root/notices"
+  upgrade_cix "$script" "$root" "$cix_moved" 2> /dev/null
+  check_cix "$recipe stepped upgrade without /var/lib" "$root"
+  [[ $(cat "$root/etc/${cix_audio##*/}"* | sort) == $'first edit\nolder edit\nsecond edit' ]] ||
+    { echo "FAIL: $recipe loses one of several CIX audio edits when /var/lib is not writable" >&2; exit 1; }
+  named=$(sed -n 's/.* are saved as \(.*\)\. The packaged rules .*/\1/p' "$root/notices" | xargs cat | sort -u)
+  [[ $named == $'older edit\nsecond edit' ]] ||
+    { echo "FAIL: $recipe names the wrong files for the saved CIX audio edits: $named" >&2; exit 1; }
+
+  # WirePlumber still reads the user's own .conf files next to pacman's copies.
+  root=$scratch/$recipe-cix-override
+  pacman_in "$root" -U "$cix_backed_up"
+  echo 'local edit' > "$root/$cix_audio"
+  echo 'own rules' > "$root/$cix_audio.pacsave-local.conf"
+  echo 'own rules' > "$root/$cix_audio.pacsave.local.conf"
+  upgrade_cix "$script" "$root" "$cix_moved"
+  [[ -f $root/$cix_audio.pacsave-local.conf && -f $root/$cix_audio.pacsave.local.conf ]] ||
+    { echo "FAIL: $recipe moves the user's own WirePlumber rules" >&2; exit 1; }
+
+  # steamdeck-dsp's /etc/wireplumber is a symlink to its own configuration.
+  root=$scratch/$recipe-cix-deck
+  mkdir -p "$root/etc" "$root/deck/wireplumber.conf.d"
+  echo 'deck rules' > "$root/deck/wireplumber.conf.d/${cix_audio##*/}"
+  echo 'deck rules' > "$root/deck/wireplumber.conf.d/${cix_audio##*/}.pacsave"
+  ln -s ../deck "$root/etc/wireplumber"
+  upgrade_cix "$script" "$root" "$cix_moved"
+  [[ -L $root/etc/wireplumber && ! -e $root/$cix_saved ]]
+  [[ $(cat "$root/deck/wireplumber.conf.d"/*) == $'deck rules\ndeck rules' ]]
+  echo "PASS: $recipe keeps local CIX audio edits through the move and leaves /etc/wireplumber to steamdeck-dsp"
+done

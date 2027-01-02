@@ -105,6 +105,7 @@ nvpcr_dropins=(
 )
 camera_dropin=default/systemd/user/wireplumber.service.d/10-omarchy-camera-access.conf
 soundwire_dropin=default/systemd/user/wireplumber.service.d/20-omarchy-soundwire.conf
+cix_audio=default/wireplumber/wireplumber.conf.d/50-cix-sky1-audio.conf
 platform_guard=(
   usr/share/libalpm/hooks/00-omarchy-platform-guard.hook
   usr/share/libalpm/scripts/omarchy-hw-platform
@@ -152,7 +153,7 @@ in_list() {
 fixtures=$BUILD_ROOT/tests/fixtures/settings-boot
 make_source "$scratch/legacy"
 cp "$fixtures/omarchy_hooks-v4.0.4.conf" "$scratch/legacy/etc/mkinitcpio.conf.d/omarchy_hooks.conf"
-make_source "$scratch/profile" default/settings-runtime-profile "$keyboard_unit" "${nvpcr_dropins[@]}" "$camera_dropin" "$soundwire_dropin"
+make_source "$scratch/profile" default/settings-runtime-profile "$keyboard_unit" "${nvpcr_dropins[@]}" "$camera_dropin" "$soundwire_dropin" "$cix_audio"
 cp "$fixtures"/omarchy-13362/*.conf "$scratch/profile/etc/mkinitcpio.conf.d/"
 
 for recipe in omarchy-settings omarchy-settings-dev; do
@@ -192,6 +193,8 @@ for recipe in omarchy-settings omarchy-settings-dev; do
     fail 'a source without the WirePlumber camera drop-in ships none'
   ! in_list "usr/lib/${soundwire_dropin#default/}" "$scratch/legacy-x86_64.files" ||
     fail 'a source without the WirePlumber SoundWire drop-in ships none'
+  ! in_list "usr/share/${cix_audio#default/}" "$scratch/legacy-x86_64.files" ||
+    fail 'a source without the CIX WirePlumber rules ships none'
   echo "PASS: $recipe: an older source keeps its per-architecture package"
 
   # A runtime-profile source ships the same tree and metadata on both.
@@ -232,12 +235,17 @@ for recipe in omarchy-settings omarchy-settings-dev; do
   soundwire_installed=$scratch/profile-aarch64/usr/lib/${soundwire_dropin#default/}
   cmp -s "$scratch/profile/$soundwire_dropin" "$soundwire_installed" && [[ $(stat -c %a "$soundwire_installed") == 644 ]] ||
     fail 'the WirePlumber SoundWire drop-in ships as it is, mode 644, when the source has it'
+  cix_installed=$scratch/profile-aarch64/usr/share/${cix_audio#default/}
+  cmp -s "$scratch/profile/$cix_audio" "$cix_installed" && [[ $(stat -c %a "$cix_installed") == 644 ]] ||
+    fail 'the CIX WirePlumber rules ship as they are, mode 644, when the source has them'
+  ! grep -q '^etc/wireplumber' "$scratch/profile-x86_64.files" ||
+    fail "the package leaves /etc/wireplumber to steamdeck-dsp"
   comm -13 "$scratch/legacy-x86_64.files" "$scratch/profile-x86_64.files" >"$scratch/added"
   for conf in 00-omarchy-hooks.conf omarchy_hooks.conf; do
     cmp -s "$fixtures/omarchy-13362/$conf" "$scratch/profile-aarch64/etc/mkinitcpio.conf.d/$conf" ||
       fail "runtime-profile source ships its $conf as it is on aarch64"
   done
-  [[ $(cat "$scratch/added") == "$(printf '%s\n' usr/lib/systemd/user/omarchy-brightness-keyboard-auto.service usr/share/omarchy/default/settings-runtime-profile "usr/share/omarchy/$keyboard_unit" etc/mkinitcpio.conf.d/00-omarchy-hooks.conf "${nvpcr_dropins[@]/#default/usr/lib}" "${nvpcr_dropins[@]/#/usr/share/omarchy/}" "usr/lib/${camera_dropin#default/}" "usr/share/omarchy/$camera_dropin" "usr/lib/${soundwire_dropin#default/}" "usr/share/omarchy/$soundwire_dropin" | sort)" ]] ||
+  [[ $(cat "$scratch/added") == "$(printf '%s\n' usr/lib/systemd/user/omarchy-brightness-keyboard-auto.service usr/share/omarchy/default/settings-runtime-profile "usr/share/omarchy/$keyboard_unit" etc/mkinitcpio.conf.d/00-omarchy-hooks.conf "${nvpcr_dropins[@]/#default/usr/lib}" "${nvpcr_dropins[@]/#/usr/share/omarchy/}" "usr/lib/${camera_dropin#default/}" "usr/share/omarchy/$camera_dropin" "usr/lib/${soundwire_dropin#default/}" "usr/share/omarchy/$soundwire_dropin" "usr/share/${cix_audio#default/}" "usr/share/omarchy/$cix_audio" | sort)" ]] ||
     fail 'x86_64 gains only the new source files from a runtime-profile source' "$(cat "$scratch/added")"
   echo "PASS: $recipe: a runtime-profile source ships the full set on aarch64"
 done
