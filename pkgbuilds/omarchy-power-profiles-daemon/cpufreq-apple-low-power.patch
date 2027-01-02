@@ -1,0 +1,1500 @@
+From 61b9e4d67806f796d5e4db253b2f19bbca4273ef Mon Sep 17 00:00:00 2001
+From: Clayton Faria <claytonfaria@gmail.com>
+Date: Tue, 29 Dec 2026 10:33:28 -0300
+Subject: [PATCH] cpufreq: Cap only the fastest cluster at 47% in power-saver
+ on Apple Silicon
+
+Apply macOS Low Power Mode's 47% fastest-cluster cap (leaving efficiency clusters uncapped) on apple-cpufreq whenever policies expose scaling_available_frequencies, including machines with scaling_boost_frequencies such as the MacBook Pro M4 (J604, 2088 of 4464 MHz on P-cores and uncapped 2892 MHz on E-cores). Adapted from Dylan Ironside's PR #2758 measurements and 47% fastest-cluster cap.
+
+Use each policy's peak frequency (top_freq, including boost) for both the fastest-cluster selection and the 47% target so boost-capable M4 tables round to 2088 MHz rather than 1800 MHz (47% of the 4104 MHz non-boost top). Snapshot heterogeneous cluster peaks before iterating and retain the learned P-cluster peak if a slower cluster disappears, requiring a slower cluster before capping so unavailable P-clusters at startup cannot leave one or more E-clusters capped.
+
+When any policy lists scaling_boost_frequencies and the global boost switch is writable, turn boost off in power-saver and back on before lifting scaling_max_freq in balanced, performance, and on daemon shutdown so the kernel does not keep the cluster clamped at the cap. Propagate non-EBUSY, non-ENOENT write failures on Apple policies (and defer governor writes until all caps succeed) so a succeeding cluster cannot mask a failed cap or uncap, including after a restart with an inherited cap, and restore boost and the previous scaling_max_freq limits if initial profile activation fails. Upgrade from the boost fallback to caps if transiently unreadable frequency tables become readable later.
+---
+ README.md                 |  61 +--
+ src/ppd-driver-cpufreq.c  | 343 +++++++++++++---
+ tests/integration_test.py | 836 +++++++++++++++++++++++++++++++++++++-
+ 3 files changed, 1141 insertions(+), 99 deletions(-)
+
+diff --git a/README.md b/README.md
+index a995970..8f70221 100644
+--- a/README.md
++++ b/README.md
+@@ -232,47 +232,50 @@ powerprofilesctl configure-action amdgpu_dpm --enable
+ ## Operations on other machines
+ 
+ On Apple Silicon machines, which use the `apple-cpufreq` scaling driver, the
+-"driver" for making the CPU act on the user-selected power profile is based on
+-the [frequency boost switch](https://docs.kernel.org/admin-guide/pm/cpufreq.html#frequency-boost-support)
+-of the CPU frequency scaling subsystem.
+-
+-It is only used if every CPU frequency policy uses a scaling driver where
+-turning boost off is known to cap the CPU at its sustainable frequency,
+-currently only `apple-cpufreq`, the boost switch has something to turn on (a
+-policy lists boost frequencies, or boost is already on), and the switch can be
+-written:
++driver acts on every CPU frequency policy when all readable policies run
++`apple-cpufreq`:
+ 
+ ```sh
+ $ cat /sys/devices/system/cpu/cpufreq/policy*/scaling_driver
+ apple-cpufreq
+ apple-cpufreq
+ apple-cpufreq
+-$ cat /sys/devices/system/cpu/cpufreq/boost
+-1
+ ```
+ 
+ Any other machine, including every x86 machine, keeps the driver it uses
+ today.
+ 
+-The "power-saver" profile turns boost off, which keeps the CPU at or below its
+-highest sustainable frequency. The "balanced" and "performance" profiles turn
+-it on. The scaling governor follows the profile: `performance` in
+-"performance", and `schedutil` otherwise, set back to `schedutil` when the
+-daemon stops. The boost switch has no setting that
+-depends on the power source, so it follows the selected profile on battery and
+-on AC alike.
++When every readable `apple-cpufreq` policy exposes a
++`scaling_available_frequencies` table (with or without
++`scaling_boost_frequencies`), "power-saver" caps `scaling_max_freq` only on
++the cluster(s) tied at the highest peak frequency (including boost), at 47%
++of peak frequency rounded to the nearest supported frequency, as macOS's Low
++Power mode does (on a MacBook Pro M4 it holds the performance cluster at 2088
++of 4464 MHz and leaves the efficiency cluster uncapped at 2892 MHz). At least
++two policies with distinct peak frequencies must be seen before capping, so an
++unreadable performance cluster at startup cannot leave efficiency clusters
++capped; once learned, that fastest tier is retained if a slower cluster later
++disappears. "balanced" and "performance" are uncapped.
+ 
+-Some Apple Silicon machines, such as the M3 Max, have no boost frequencies:
+-`scaling_boost_frequencies` is empty or missing, and `boost` reads 0, where
+-the kernel refuses to turn it on, or does not exist. There the driver caps
+-`scaling_max_freq` like on the machines below, but only in "power-saver", at
+-60% of each policy's highest frequency. "balanced" and "performance" are
+-uncapped, the same split as with the boost switch. The boost switch is left
+-alone, so it need not be writable, but every policy needs a
+-`scaling_available_frequencies` table, as with the caps below. The scaling
+-governor follows the profile as with the boost switch: on a MacBook Neo (A18
+-Pro), Speedometer 3.1 scored 28.8 under `schedutil` and 34.4 under
+-`performance`.
++When any policy lists `scaling_boost_frequencies` and the global
++[frequency boost switch](https://docs.kernel.org/admin-guide/pm/cpufreq.html#frequency-boost-support)
++(`/sys/devices/system/cpu/cpufreq/boost`) is writable, "power-saver" also
++turns boost off, and "balanced", "performance", and daemon shutdown turn it
++back on (`1`, matching the kernel default — even if the daemon started with
++boost off in a persisted "power-saver" profile, see [Conflicts](#conflicts))
++before lifting `scaling_max_freq` to the peak frequency. When no policy lists
++boost frequencies, the boost switch is left alone and need not be writable.
++
++If policies lack `scaling_available_frequencies` tables, the driver falls back
++to toggling the global boost switch alone when boost can be enabled (a policy
++lists boost frequencies, or boost is already on) and the switch is writable;
++if frequency tables appear later, the next profile change upgrades to the
++caps path. In all cases, the scaling governor follows the profile
++(`performance` in "performance", `schedutil` otherwise, set back to
++`schedutil` when the daemon stops; on a MacBook Neo A18 Pro, Speedometer 3.1
++scored 28.8 under `schedutil` and 34.4 under `performance`). None of these
++settings depend on the power source, so they follow the selected profile on
++battery and on AC alike.
+ 
+ On machines whose CPU frequency is managed by Arm SCMI or Qualcomm firmware,
+ such as the Qualcomm Snapdragon X series, the same driver caps each policy's
+diff --git a/src/ppd-driver-cpufreq.c b/src/ppd-driver-cpufreq.c
+index 6112d41..0976d5d 100644
+--- a/src/ppd-driver-cpufreq.c
++++ b/src/ppd-driver-cpufreq.c
+@@ -19,12 +19,15 @@
+  *   frequency. The governor follows the profile as with the caps below.
+  *
+  * - caps: each policy's scaling_max_freq, capped in power-saver at a share
+- *   of the policy's highest non-boost frequency, the way Windows' processor
+- *   power management caps maximum performance per power mode. Used where
+- *   boost is off by default or absent, so it can't tell the profiles apart.
+- *   Balanced and performance, which are uncapped, allow the boost
+- *   frequencies. The boost switch is left alone, except on Snapdragon X,
+- *   below.
++ *   of the policy's maximum frequency (highest non-boost frequency on
++ *   Snapdragon X, peak frequency including boost on Apple Silicon), the way
++ *   Windows' processor power management and macOS's Low Power mode cap
++ *   maximum performance per power mode. Balanced and performance, which are
++ *   uncapped, allow the boost frequencies. When a policy lists boost
++ *   frequencies and the global boost switch is writable, Snapdragon X turns
++ *   boost on in performance and off elsewhere, while Apple Silicon turns
++ *   boost off in power-saver and on in balanced, performance, and on daemon
++ *   shutdown. Anywhere else the boost switch is left alone.
+  *
+  *   Snapdragon X stays on schedutil in every profile. schedutil raises the
+  *   frequency only as a task's tracked utilisation grows, over tens of
+@@ -49,14 +52,22 @@
+  *   frequency handling" series (linux-omarchy 7.3.6-40 and later); without
+  *   it the switch is on but an X1E stays at its non-boost maximum.
+  *
+- * An apple-cpufreq machine whose frequency table has no boost frequencies,
+- * such as the M3 Max, has a boost switch the kernel refuses to turn on, or
+- * none, so it uses the caps method instead. Only power-saver is capped there, which
+- * keeps the boost method's split: balanced and performance run uncapped. Its
+- * governor follows the profile as with any caps: on a MacBook Neo (A18 Pro),
+- * Speedometer 3.1 scored 28.8 under schedutil and 34.4 under performance,
+- * so the performance governor stays in performance there, as with the boost
+- * method.
++ * An apple-cpufreq machine whose policies expose frequency tables uses the
++ * caps method in power-saver even when scaling_boost_frequencies is present.
++ * Only power-saver is capped there, which keeps the boost method's split:
++ * balanced and performance run uncapped. As macOS's Low Power mode does,
++ * power-saver caps only the fastest cluster, at 47% of its peak frequency
++ * (including boost), and leaves the efficiency clusters uncapped (on a
++ * MacBook Pro M4, 2088 of 4464 MHz on the performance cluster and uncapped
++ * 2892 MHz on the efficiency cluster). When a policy lists boost frequencies
++ * and the global boost switch is writable, power-saver also turns boost off,
++ * and balanced, performance, and daemon shutdown turn it back on before
++ * lifting scaling_max_freq to the peak frequency. Without boost frequencies
++ * the boost switch is left alone. If the policies lack frequency tables, it
++ * falls back to the boost method alone. Its governor follows the profile as
++ * with the boost method: on a MacBook Neo (A18 Pro), Speedometer 3.1 scored
++ * 28.8 under schedutil and 34.4 under performance, so the performance
++ * governor stays in performance there.
+  *
+  * It is only used when every cpufreq policy runs one of the scaling drivers
+  * in the table below. Any other system keeps its current driver.
+@@ -84,6 +95,12 @@
+  * caps method. Measured on a Snapdragon X Elite, 60% costs ~37% of sustained
+  * throughput for ~50% less energy. */
+ #define POWER_SAVER_PERCENT        60
++/* Apple Silicon on the caps method, in power-saver: the share of peak
++ * frequency (including boost) left to the fastest cluster, with other
++ * clusters uncapped. macOS's Low Power mode on a MacBook Pro M4 (J604) holds
++ * the performance cluster at 2088 of 4464 MHz and leaves the efficiency
++ * cluster at its 2892 MHz top. */
++#define APPLE_POWER_SAVER_PERCENT  47
+ #define UNCAPPED_PERCENT           100
+ 
+ #define PERFORMANCE_GOVERNOR       "performance"
+@@ -109,10 +126,11 @@ static const struct {
+ 
+ typedef struct {
+   char *dir;
+-  guint64 max_freq; /* highest non-boost frequency, the base for the caps */
+-  guint64 top_freq; /* highest frequency including boost, for no cap */
++  guint64 max_freq; /* highest non-boost frequency, the base for Snapdragon caps */
++  guint64 top_freq; /* highest frequency including boost, for no cap and Apple caps */
+   guint64 *freqs; /* ascending non-boost frequencies */
+   guint n_freqs;
++  guint64 prev_max_freq; /* scaling_max_freq before the initial activation, 0 if unreadable */
+ } Policy;
+ 
+ struct _PpdDriverCpufreq
+@@ -122,7 +140,10 @@ struct _PpdDriverCpufreq
+   PpdProfile activated_profile;
+   CpufreqMethod method;
+   gboolean performance_governor; /* in the performance profile */
+-  char *boost_path; /* with the caps method: set if performance boosts */
++  gboolean apple_caps; /* apple-cpufreq on the caps method */
++  guint64 apple_fastest_freq; /* highest top_freq seen across heterogeneous Apple clusters */
++  char *boost_path; /* with the caps method: set if boost is toggled */
++  char *pending_boost_restore_path; /* boost switch to restore to 1 after leaving boost-only mode */
+   GPtrArray *policies; /* of Policy, with the caps method */
+ };
+ 
+@@ -451,20 +472,24 @@ probe_caps (PpdDriverCpufreq *cpufreq,
+ }
+ 
+ /* With the caps method the boost switch is only used where the scaling
+- * driver is listed for it, a policy lists boost frequencies and the switch
+- * can be written. Anywhere else it is left alone. */
++ * driver uses it (apple-cpufreq, or a driver listed for performance boost),
++ * a policy lists boost frequencies, and the switch can be written. Anywhere
++ * else it is left alone. */
+ static void
+-probe_performance_boost (PpdDriverCpufreq *cpufreq,
+-                         GPtrArray        *policy_dirs)
++probe_caps_boost (PpdDriverCpufreq *cpufreq,
++                  GPtrArray        *policy_dirs)
+ {
+-  g_autofree char *driver = NULL;
+-
+   if (policy_dirs->len == 0)
+     return;
+ 
+-  driver = read_attr (g_ptr_array_index (policy_dirs, 0), "scaling_driver");
+-  if (!driver || !scaling_driver_boosts_performance (driver))
+-    return;
++  if (!cpufreq->apple_caps) {
++    g_autofree char *driver = NULL;
++
++    for (guint i = 0; i < policy_dirs->len && !driver; i++)
++      driver = read_attr (g_ptr_array_index (policy_dirs, i), "scaling_driver");
++    if (!driver || !scaling_driver_boosts_performance (driver))
++      return;
++  }
+   if (!lists_boost_frequencies (policy_dirs)) {
+     g_debug ("No boost frequencies, leaving the boost switch alone");
+     return;
+@@ -472,7 +497,8 @@ probe_performance_boost (PpdDriverCpufreq *cpufreq,
+ 
+   cpufreq->boost_path = find_boost_switch ();
+   if (cpufreq->boost_path)
+-    g_debug ("Performance turns boost on");
++    g_debug ("%s", cpufreq->apple_caps ?
++             "Power-saver turns boost off" : "Performance turns boost on");
+ }
+ 
+ static PpdProbeResult
+@@ -489,18 +515,22 @@ ppd_driver_cpufreq_probe (PpdDriver *driver)
+     return PPD_PROBE_RESULT_FAIL;
+   case CPUFREQ_METHOD_BOOST:
+     cpufreq->performance_governor = TRUE;
++    if (probe_caps (cpufreq, policy_dirs)) {
++      cpufreq->method = CPUFREQ_METHOD_CAPS;
++      cpufreq->apple_caps = TRUE;
++      probe_caps_boost (cpufreq, policy_dirs);
++      ret = TRUE;
++      break;
++    }
+     if (boost_can_be_enabled (policy_dirs)) {
+       ret = probe_boost (cpufreq);
+       break;
+     }
+-    g_debug ("No boost frequencies to switch, capping power-saver instead");
+-    cpufreq->method = CPUFREQ_METHOD_CAPS;
+-    ret = probe_caps (cpufreq, policy_dirs);
+     break;
+   case CPUFREQ_METHOD_CAPS:
+     ret = probe_caps (cpufreq, policy_dirs);
+     if (ret)
+-      probe_performance_boost (cpufreq, policy_dirs);
++      probe_caps_boost (cpufreq, policy_dirs);
+     break;
+   }
+ 
+@@ -539,8 +569,9 @@ profile_to_percent (PpdProfile profile)
+  * the one below it, so sparse frequency tables don't collapse to their
+  * minimum. A tie goes to the lower one. */
+ static guint64
+-policy_cap (Policy *policy,
+-            guint   percent)
++policy_cap (Policy  *policy,
++            guint64  base_freq,
++            guint    percent)
+ {
+   guint64 target;
+   guint64 cap = policy->freqs[0];
+@@ -548,7 +579,7 @@ policy_cap (Policy *policy,
+   if (percent >= 100)
+     return policy->top_freq;
+ 
+-  target = policy->max_freq * percent / 100;
++  target = base_freq * percent / 100;
+ 
+   for (guint i = 1; i < policy->n_freqs; i++) {
+     guint64 freq = policy->freqs[i];
+@@ -677,52 +708,188 @@ pick_up_new_policies (PpdDriverCpufreq *cpufreq)
+ 
+   /* The cluster that lists boost frequencies may have been offline at probe */
+   if (!cpufreq->boost_path)
+-    probe_performance_boost (cpufreq, dirs);
++    probe_caps_boost (cpufreq, dirs);
+ }
+ 
+-/* A failure is reported but doesn't fail the profile change: the caps are
+- * what tells power-saver apart, and boost only adds to performance. */
+-static void
+-write_performance_boost (PpdDriverCpufreq *cpufreq,
+-                         const char       *value)
++/* On Snapdragon X a boost write failure is reported without failing the
++ * profile change: the caps are what tells power-saver apart. On Apple Silicon,
++ * when the driver owns a writable boost switch, passing a non-NULL error fails
++ * the transition so leaving power-saver cannot report success while the kernel
++ * clamps scaling_max_freq below boost frequencies. */
++static gboolean
++write_caps_boost (PpdDriverCpufreq  *cpufreq,
++                  const char        *value,
++                  GError           **error)
+ {
+-  g_autoptr(GError) error = NULL;
++  g_autoptr(GError) local_error = NULL;
+ 
+   if (!cpufreq->boost_path)
+-    return;
++    return FALSE;
+ 
+-  if (!ppd_utils_write (cpufreq->boost_path, value, &error))
++  if (!ppd_utils_write (cpufreq->boost_path, value, &local_error)) {
+     g_warning ("Could not write %s to %s: %s", value, cpufreq->boost_path,
+-               error ? error->message : "unknown error");
++               local_error ? local_error->message : "unknown error");
++    if (error) {
++      if (!local_error)
++        g_set_error (&local_error, G_IO_ERROR, G_IO_ERROR_FAILED,
++                     "Could not write %s to %s", value, cpufreq->boost_path);
++      g_propagate_error (error, g_steal_pointer (&local_error));
++    }
++    return FALSE;
++  }
++
++  return TRUE;
++}
++
++static void
++refresh_policy_top_freq (Policy *policy)
++{
++  g_autofree guint64 *boost_freqs = NULL;
++  guint n_boost_freqs;
++  guint64 freq;
++
++  if (read_freq (policy->dir, "cpuinfo_max_freq", &freq))
++    policy->top_freq = MAX (policy->top_freq, freq);
++  boost_freqs = read_freqs (policy->dir, "scaling_boost_frequencies", &n_boost_freqs);
++  if (n_boost_freqs)
++    policy->top_freq = MAX (policy->top_freq, boost_freqs[n_boost_freqs - 1]);
++}
++
++static gboolean
++retry_pending_boost_restore (PpdDriverCpufreq  *cpufreq,
++                             GError           **error)
++{
++  g_autoptr(GError) local_error = NULL;
++
++  if (!cpufreq->pending_boost_restore_path)
++    return TRUE;
++
++  if (cpufreq->boost_path) {
++    g_clear_pointer (&cpufreq->pending_boost_restore_path, g_free);
++    return TRUE;
++  }
++
++  if (ppd_utils_write (cpufreq->pending_boost_restore_path, "1", &local_error)) {
++    g_clear_pointer (&cpufreq->pending_boost_restore_path, g_free);
++    return TRUE;
++  }
++
++  g_warning ("Could not restore %s before leaving boost method: %s",
++             cpufreq->pending_boost_restore_path,
++             local_error ? local_error->message : "unknown error");
++  if (error) {
++    if (!local_error)
++      g_set_error (&local_error, G_IO_ERROR, G_IO_ERROR_FAILED,
++                   "Could not restore %s", cpufreq->pending_boost_restore_path);
++    g_propagate_error (error, g_steal_pointer (&local_error));
++  }
++  return FALSE;
++}
++
++/* Snapshot heterogeneous Apple cluster speeds before iterating, so a policy
++ * vanishing mid-loop cannot make capping depend on directory order, and
++ * retain the learned P-cluster peak if the E-cluster later disappears. */
++static void
++update_apple_fastest_freq (PpdDriverCpufreq *cpufreq)
++{
++  GPtrArray *policies = cpufreq->policies;
++  guint64 fastest = 0;
++  guint64 slowest = G_MAXUINT64;
++
++  for (guint i = 0; i < policies->len; i++) {
++    Policy *policy = g_ptr_array_index (policies, i);
++
++    refresh_policy_top_freq (policy);
++    fastest = MAX (fastest, policy->top_freq);
++    slowest = MIN (slowest, policy->top_freq);
++  }
++  if ((policies->len > 1 && slowest < fastest) || cpufreq->apple_fastest_freq > 0)
++    cpufreq->apple_fastest_freq = MAX (cpufreq->apple_fastest_freq, fastest);
+ }
+ 
+ /* A policy whose CPUs are all offline returns EBUSY; cap the others. Other
+- * failures are reported, and the change only fails if nothing was capped. */
++ * failures are reported. On Snapdragon X, the change only fails if nothing
++ * was capped; on Apple Silicon, any non-EBUSY, non-ENOENT write failure fails
++ * the transition so a succeeding cluster cannot mask a failed cap or uncap
++ * (including after a restart with an inherited cap). */
+ static gboolean
+ apply_caps (PpdDriverCpufreq  *cpufreq,
+             PpdProfile         profile,
+             GError           **error)
+ {
+   GPtrArray *policies = cpufreq->policies;
++  g_autoptr(GPtrArray) written_policies = g_ptr_array_new ();
+   g_autoptr(GError) last_error = NULL;
++  g_autoptr(GError) required_error = NULL;
++  g_autofree char *prev_boost = NULL;
++  gboolean boost_changed = FALSE;
+   guint percent;
+-  guint written = 0;
+ 
+   pick_up_new_policies (cpufreq);
++  if (!retry_pending_boost_restore (cpufreq,
++                                    profile == PPD_PROFILE_POWER_SAVER ? NULL : error) &&
++      profile != PPD_PROFILE_POWER_SAVER)
++    return FALSE;
+ 
+-  /* Before the caps, so that performance lifts them with boost already on */
+-  write_performance_boost (cpufreq,
+-                           profile == PPD_PROFILE_PERFORMANCE ? "1" : "0");
++  /* Until a profile has been applied there is none to roll back to, so keep
++   * what was set, such as the cap a killed daemon left behind. Read the limits
++   * before changing boost, which can move them. */
++  if (cpufreq->activated_profile == PPD_PROFILE_UNSET) {
++    if (cpufreq->boost_path) {
++      g_autofree char *boost_dir = g_path_get_dirname (cpufreq->boost_path);
++      g_autofree char *boost_name = g_path_get_basename (cpufreq->boost_path);
++
++      prev_boost = read_attr (boost_dir, boost_name);
++    }
++    for (guint i = 0; i < policies->len; i++) {
++      Policy *policy = g_ptr_array_index (policies, i);
++
++      policy->prev_max_freq = 0;
++      read_freq (policy->dir, "scaling_max_freq", &policy->prev_max_freq);
++    }
++  }
++
++  /* Before the caps, so lifting them happens with boost already on */
++  if (cpufreq->apple_caps) {
++    if (cpufreq->boost_path) {
++      if (!write_caps_boost (cpufreq, profile_to_boost (profile), error))
++        return FALSE;
++      boost_changed = TRUE;
++    }
++  } else {
++    boost_changed = write_caps_boost (cpufreq,
++                                      profile == PPD_PROFILE_PERFORMANCE ? "1" : "0",
++                                      NULL);
++  }
+ 
+   percent = profile_to_percent (profile);
++
++  if (cpufreq->apple_caps)
++    update_apple_fastest_freq (cpufreq);
++
+   for (guint i = 0; i < policies->len;) {
+     Policy *policy = g_ptr_array_index (policies, i);
+-    guint64 cap = policy_cap (policy, percent);
++    guint policy_percent = percent;
++    guint64 base_freq = policy->max_freq;
++    gboolean required = cpufreq->apple_caps;
++    guint64 cap;
++
++    /* Apple Silicon: only the fastest cluster tier is held back, at 47% of
++     * its peak frequency (including boost), as macOS Low Power mode does.
++     * Requiring a slower cluster prevents an unreadable P-cluster at startup
++     * from leaving one or more E-clusters winning the fastest scan. */
++    if (cpufreq->apple_caps && percent < 100) {
++      policy_percent = cpufreq->apple_fastest_freq > 0 &&
++                       policy->top_freq == cpufreq->apple_fastest_freq ?
++                       APPLE_POWER_SAVER_PERCENT : UNCAPPED_PERCENT;
++      base_freq = policy->top_freq;
++    }
++    cap = policy_cap (policy, base_freq, policy_percent);
+ 
+     /* Kernels without scaling_boost_frequencies only reveal the boost
+      * frequencies in cpuinfo_max_freq once boost is on. Allowing them
+      * leaves the choice to the boost switch. */
+-    if (percent >= 100) {
++    if (policy_percent >= 100) {
+       guint64 freq;
+ 
+       if (read_freq (policy->dir, "cpuinfo_max_freq", &freq))
+@@ -737,25 +904,50 @@ apply_caps (PpdDriverCpufreq  *cpufreq,
+         g_ptr_array_remove_index (policies, i);
+         continue;
+       }
+-      if (g_error_matches (last_error, G_IO_ERROR, G_IO_ERROR_BUSY))
++      if (g_error_matches (last_error, G_IO_ERROR, G_IO_ERROR_BUSY)) {
+         g_debug ("Skipping inactive %s", policy->dir);
+-      else
++      } else {
+         g_warning ("Could not cap %s: %s", policy->dir, last_error->message);
++        if (required && !required_error)
++          required_error = g_error_copy (last_error);
++      }
+       i++;
+       continue;
+     }
+-    write_governor (policy->dir, profile_to_governor (cpufreq, profile));
+-    written++;
++    g_ptr_array_add (written_policies, policy);
+     i++;
+   }
+ 
+-  if (written == 0) {
+-    if (!last_error)
+-      g_set_error (&last_error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "No cpufreq policy to cap");
+-    g_propagate_error (error, g_steal_pointer (&last_error));
++  if (required_error || written_policies->len == 0) {
++    if (cpufreq->activated_profile == PPD_PROFILE_UNSET) {
++      if (boost_changed && prev_boost)
++        write_caps_boost (cpufreq, prev_boost, NULL);
++      for (guint i = 0; i < written_policies->len; i++) {
++        Policy *policy = g_ptr_array_index (written_policies, i);
++        guint64 limit = policy->prev_max_freq ? policy->prev_max_freq : policy->top_freq;
++        g_autoptr(GError) restore_error = NULL;
++
++        if (!write_cap (policy, limit, &restore_error))
++          g_warning ("Could not restore the limit on %s: %s", policy->dir,
++                     restore_error->message);
++      }
++    }
++    if (required_error) {
++      g_propagate_error (error, g_steal_pointer (&required_error));
++    } else {
++      if (!last_error)
++        g_set_error (&last_error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "No cpufreq policy to cap");
++      g_propagate_error (error, g_steal_pointer (&last_error));
++    }
+     return FALSE;
+   }
+ 
++  for (guint i = 0; i < written_policies->len; i++) {
++    Policy *policy = g_ptr_array_index (written_policies, i);
++
++    write_governor (policy->dir, profile_to_governor (cpufreq, profile));
++  }
++
+   return TRUE;
+ }
+ 
+@@ -775,6 +967,24 @@ apply_boost (PpdDriverCpufreq  *cpufreq,
+              PpdProfile         profile,
+              GError           **error)
+ {
++  g_autoptr(GPtrArray) policy_dirs = g_ptr_array_new_with_free_func (g_free);
++
++  /* If frequency tables were transiently unreadable at probe, upgrade to the
++   * Apple caps method once every readable policy exposes them. Restore boost
++   * if the boost-only fallback had turned it off and caps will not own it. */
++  if (probe_scaling_driver (policy_dirs) == CPUFREQ_METHOD_BOOST &&
++      probe_caps (cpufreq, policy_dirs)) {
++    g_autofree char *old_boost_path = g_steal_pointer (&cpufreq->boost_path);
++
++    cpufreq->method = CPUFREQ_METHOD_CAPS;
++    cpufreq->apple_caps = TRUE;
++    probe_caps_boost (cpufreq, policy_dirs);
++    if (!cpufreq->boost_path && old_boost_path &&
++        cpufreq->activated_profile == PPD_PROFILE_POWER_SAVER)
++      cpufreq->pending_boost_restore_path = g_steal_pointer (&old_boost_path);
++    return apply_caps (cpufreq, profile, error);
++  }
++
+   if (!ppd_utils_write (cpufreq->boost_path, profile_to_boost (profile), error))
+     return FALSE;
+ 
+@@ -863,14 +1073,22 @@ ppd_driver_cpufreq_dispose (GObject *object)
+       cpufreq->policies &&
+       cpufreq->activated_profile != PPD_PROFILE_UNSET) {
+     g_debug ("Lifting cpufreq caps");
+-    /* Off, as these scaling drivers start */
+-    write_performance_boost (cpufreq, "0");
++    /* Restore boost before lifting caps: Apple Silicon starts with boost on
++     * and clamps scaling_max_freq below boost frequencies while boost is off,
++     * while Snapdragon starts with boost off. */
++    retry_pending_boost_restore (cpufreq, NULL);
++    write_caps_boost (cpufreq, cpufreq->apple_caps ? "1" : "0", NULL);
+     for (guint i = 0; i < cpufreq->policies->len; i++) {
+       Policy *policy = g_ptr_array_index (cpufreq->policies, i);
+       g_autoptr(GError) error = NULL;
++      guint64 cap = policy->top_freq;
++      guint64 freq;
++
++      if (read_freq (policy->dir, "cpuinfo_max_freq", &freq))
++        cap = MAX (cap, freq);
+ 
+       write_governor (policy->dir, DEFAULT_GOVERNOR);
+-      if (write_cap (policy, policy->top_freq, &error))
++      if (write_cap (policy, cap, &error))
+         continue;
+       /* The kernel keeps an offline policy's limit until it is written again */
+       if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_BUSY))
+@@ -898,6 +1116,7 @@ ppd_driver_cpufreq_finalize (GObject *object)
+   PpdDriverCpufreq *cpufreq = PPD_DRIVER_CPUFREQ (object);
+ 
+   g_clear_pointer (&cpufreq->boost_path, g_free);
++  g_clear_pointer (&cpufreq->pending_boost_restore_path, g_free);
+   g_clear_pointer (&cpufreq->policies, g_ptr_array_unref);
+   G_OBJECT_CLASS (ppd_driver_cpufreq_parent_class)->finalize (object);
+ }
+diff --git a/tests/integration_test.py b/tests/integration_test.py
+index 3e17da4..c4c71cd 100644
+--- a/tests/integration_test.py
++++ b/tests/integration_test.py
+@@ -1757,6 +1757,39 @@ class Tests(dbusmock.DBusTestCase):
+         "3780000 3864000 3960000 4056000"
+     )
+     M3_MAX_E_FREQS = "1020000 1320000 1704000 2088000 2484000 2568000"
++    M4_P_FREQS = (
++        "912000 1260000 1512000 1800000 2088000 2352000 2616000 2868000 "
++        "3096000 3300000 3468000 3624000 3756000 3876000 3936000 3984000 "
++        "4044000 4104000"
++    )
++    M4_P_BOOST_FREQS = "4416000 4464000"
++    M4_E_FREQS = "900000 1080000 1476000 1860000 2172000 2496000 2808000 2892000"
++
++    def create_apple_with_boost(self, boost_value="1", p_cpuinfo_max="4464000"):
++        """A MacBook Pro M4 (J604): P-cluster with boost frequencies, E-cluster without"""
++        max0 = self.create_cpufreq_policy(
++            "policy0",
++            "apple-cpufreq",
++            self.M4_P_FREQS,
++            boost_freqs=self.M4_P_BOOST_FREQS,
++            cpuinfo_max=p_cpuinfo_max,
++            governors="performance schedutil",
++        )
++        max1 = self.create_cpufreq_policy(
++            "policy1",
++            "apple-cpufreq",
++            self.M4_E_FREQS,
++            governors="performance schedutil",
++        )
++        self.write_file_contents(
++            os.path.join(os.path.dirname(max1), "scaling_boost_frequencies"),
++            "\n",
++        )
++        boost = os.path.join(
++            self.testbed.get_root_dir(), "sys/devices/system/cpu/cpufreq/boost"
++        )
++        self.write_file_contents(boost, boost_value + "\n")
++        return max0, max1, boost
+ 
+     def create_apple_without_boost(self):
+         """An M3 Max: no boost frequencies, and a boost switch stuck off"""
+@@ -1790,11 +1823,11 @@ class Tests(dbusmock.DBusTestCase):
+         self.assert_file_eventually_contains(max0, "4056000")
+         self.assert_file_eventually_contains(max1, "2568000")
+ 
+-        # 60% of 4056000 is 2433600, and of 2568000 is 1540800
++        # Only the fastest cluster is capped: 47% of 4056000 is 1906320
+         self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
+         self.assertEqual(self.get_dbus_property("ActiveProfile"), "power-saver")
+-        self.assert_file_eventually_contains(max0, "2424000")
+-        self.assert_file_eventually_contains(max1, "1704000")
++        self.assert_file_eventually_contains(max0, "1884000")
++        self.assert_file_eventually_contains(max1, "2568000")
+ 
+         self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("performance"))
+         self.assertEqual(self.get_dbus_property("ActiveProfile"), "performance")
+@@ -1802,7 +1835,7 @@ class Tests(dbusmock.DBusTestCase):
+         self.assert_file_eventually_contains(max1, "2568000")
+ 
+         self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
+-        self.assert_file_eventually_contains(max0, "2424000")
++        self.assert_file_eventually_contains(max0, "1884000")
+         self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("balanced"))
+         self.assertEqual(self.get_dbus_property("ActiveProfile"), "balanced")
+         self.assert_file_eventually_contains(max0, "4056000")
+@@ -1834,14 +1867,800 @@ class Tests(dbusmock.DBusTestCase):
+ 
+         self.start_daemon()
+         self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
+-        self.assert_file_eventually_contains(max0, "2424000")
++        self.assert_file_eventually_contains(max0, "1884000")
+         self.stop_daemon()
+         self.assertEqual(self.read_file_contents(max0), b"4056000")
+         self.assertEqual(self.read_file_contents(max1), b"2568000")
+ 
++    def read_log_from(self, offset=0):
++        with open(self.log.name, encoding="utf-8") as tmpf:
++            tmpf.seek(offset)
++            return tmpf.read()
++
++    def log_offset(self):
++        return os.path.getsize(self.log.name)
++
++    def assert_write_order(self, offset, first, second):
++        log = self.read_log_from(offset)
++        pos1 = log.find(first)
++        pos2 = log.find(second)
++        self.assertNotEqual(pos1, -1, f"Missing log entry: {first!r}")
++        self.assertNotEqual(pos2, -1, f"Missing log entry: {second!r}")
++        self.assertLess(
++            pos1, pos2, f"Expected {first!r} before {second!r} in:\n{log}"
++        )
++
++    def test_cpufreq_apple_with_boost(self):
++        """Apple Silicon with boost frequencies caps only the fastest cluster
++        at 47% of peak frequency in power-saver and restores boost before
++        lifting the cap on profile change and daemon exit"""
++        max0, max1, boost = self.create_apple_with_boost()
++        gov0 = self.cpufreq_governor_path(max0)
++        gov1 = self.cpufreq_governor_path(max1)
++
++        self.start_daemon()
++        self.assertEqual(self.get_dbus_property("ActiveProfile"), "balanced")
++        self.assert_file_eventually_contains(boost, "1")
++        self.assert_file_eventually_contains(max0, "4464000")
++        self.assert_file_eventually_contains(max1, "2892000")
++
++        # 47% of peak 4464000 is 2098080 -> 2088000 (not 47% of non-boost 4104000 -> 1800000)
++        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
++        self.assertEqual(self.get_dbus_property("ActiveProfile"), "power-saver")
++        self.assert_file_eventually_contains(boost, "0")
++        self.assert_file_eventually_contains(max0, "2088000")
++        self.assert_file_eventually_contains(max1, "2892000")
++        self.assertEqual(self.read_file_contents(gov0), b"schedutil\n")
++
++        # Leaving power-saver to balanced must enable boost BEFORE lifting scaling_max_freq
++        offset = self.log_offset()
++        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("balanced"))
++        self.assertEqual(self.get_dbus_property("ActiveProfile"), "balanced")
++        self.assert_file_eventually_contains(boost, "1")
++        self.assert_file_eventually_contains(max0, "4464000")
++        self.assert_file_eventually_contains(max1, "2892000")
++        self.assert_write_order(
++            offset,
++            f"Writing '1' to '{boost}'",
++            f"Writing '4464000' to '{max0}'",
++        )
++
++        # Direct transition power-saver -> performance also enables boost BEFORE lifting cap
++        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
++        self.assert_file_eventually_contains(max0, "2088000")
++        offset = self.log_offset()
++        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("performance"))
++        self.assertEqual(self.get_dbus_property("ActiveProfile"), "performance")
++        self.assert_file_eventually_contains(boost, "1")
++        self.assert_file_eventually_contains(max0, "4464000")
++        self.assert_file_eventually_contains(max1, "2892000")
++        self.assert_file_eventually_contains(gov0, "performance")
++        self.assert_file_eventually_contains(gov1, "performance")
++        self.assert_write_order(
++            offset,
++            f"Writing '1' to '{boost}'",
++            f"Writing '4464000' to '{max0}'",
++        )
++
++        # Stopping from power-saver restores boost BEFORE lifting cap, and resets governor
++        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
++        self.assert_file_eventually_contains(boost, "0")
++        self.assert_file_eventually_contains(max0, "2088000")
++        offset = self.log_offset()
++        self.stop_daemon()
++        self.assertEqual(self.read_file_contents(boost), b"1")
++        self.assertEqual(self.read_file_contents(max0), b"4464000")
++        self.assertEqual(self.read_file_contents(max1), b"2892000")
++        self.assertEqual(self.read_file_contents(gov0), b"schedutil")
++        self.assertEqual(self.read_file_contents(gov1), b"schedutil")
++        self.assert_write_order(
++            offset,
++            f"Writing '1' to '{boost}'",
++            f"Writing '4464000' to '{max0}'",
++        )
++
++    def test_cpufreq_apple_with_boost_starts_off(self):
++        """Starting with boost off still computes 47% from scaling_boost_frequencies"""
++        max0, max1, boost = self.create_apple_with_boost(
++            boost_value="0", p_cpuinfo_max="4104000"
++        )
++
++        self.start_daemon()
++        self.assertEqual(self.get_dbus_property("ActiveProfile"), "balanced")
++        self.assert_file_eventually_contains(boost, "1")
++        self.assert_file_eventually_contains(max0, "4464000")
++
++        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
++        self.assert_file_eventually_contains(boost, "0")
++        self.assert_file_eventually_contains(max0, "2088000")
++        self.assert_file_eventually_contains(max1, "2892000")
++
++        self.stop_daemon()
++        self.assertEqual(self.read_file_contents(boost), b"1")
++        self.assertEqual(self.read_file_contents(max0), b"4464000")
++        self.assertEqual(self.read_file_contents(max1), b"2892000")
++
++    def test_cpufreq_apple_persisted_power_saver_restores_on_exit(self):
++        """Starting directly in persisted power-saver with boost=0 still
++        restores boost=1 and peak scaling_max_freq on daemon exit"""
++        max0, max1, boost = self.create_apple_with_boost()
++
++        self.start_daemon()
++        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
++        self.assert_file_eventually_contains(max0, "2088000")
++        self.stop_daemon()
++
++        # Simulate reboot/restart with boost=0 and saved power-saver profile
++        self.write_file_contents(boost, "0\n")
++        self.write_file_contents(
++            os.path.join(os.path.dirname(max0), "cpuinfo_max_freq"), "4104000\n"
++        )
++        self.start_daemon()
++        self.assertEqual(self.get_dbus_property("ActiveProfile"), "power-saver")
++        self.assert_file_eventually_contains(boost, "0")
++        self.assert_file_eventually_contains(max0, "2088000")
++        self.assert_file_eventually_contains(max1, "2892000")
++
++        offset = self.log_offset()
++        self.stop_daemon(delete_profile=True)
++        self.assertEqual(self.read_file_contents(boost), b"1")
++        self.assertEqual(self.read_file_contents(max0), b"4464000")
++        self.assertEqual(self.read_file_contents(max1), b"2892000")
++        self.assert_write_order(
++            offset,
++            f"Writing '1' to '{boost}'",
++            f"Writing '4464000' to '{max0}'",
++        )
++
++    def test_cpufreq_apple_p_cluster_write_failure_not_masked(self):
++        """A hard write failure on the P-cluster fails activation and triggers
++        rollback in both directions rather than being masked by the E-cluster"""
++        max0, max1, boost = self.create_apple_with_boost()
++
++        self.start_daemon()
++        self.assertEqual(self.get_dbus_property("ActiveProfile"), "balanced")
++        self.assert_file_eventually_contains(max0, "4464000")
++
++        # balanced -> power-saver: P-cluster cap fails -> error + rollback to balanced
++        self.change_immutable(max0, True)
++        try:
++            with self.assertRaises(GLib.Error):
++                self.set_dbus_property(
++                    "ActiveProfile", GLib.Variant.new_string("power-saver")
++                )
++            self.assertEqual(self.get_dbus_property("ActiveProfile"), "balanced")
++            self.assert_file_eventually_contains(boost, "1")
++            self.assertEqual(self.read_file_contents(max0), b"4464000")
++        finally:
++            self.change_immutable(max0, False)
++
++        # Enter power-saver cleanly
++        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
++        self.assertEqual(self.get_dbus_property("ActiveProfile"), "power-saver")
++        self.assert_file_eventually_contains(boost, "0")
++        self.assert_file_eventually_contains(max0, "2088000")
++
++        # power-saver -> balanced: P-cluster uncap fails -> error + stays power-saver
++        self.change_immutable(max0, True)
++        try:
++            with self.assertRaises(GLib.Error):
++                self.set_dbus_property(
++                    "ActiveProfile", GLib.Variant.new_string("balanced")
++                )
++            self.assertEqual(self.get_dbus_property("ActiveProfile"), "power-saver")
++            self.assert_file_eventually_contains(boost, "0")
++            self.assertEqual(self.read_file_contents(max0), b"2088000")
++        finally:
++            self.change_immutable(max0, False)
++
++        # Retrying balanced once writable succeeds and restores peak frequency
++        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("balanced"))
++        self.assertEqual(self.get_dbus_property("ActiveProfile"), "balanced")
++        self.assert_file_eventually_contains(boost, "1")
++        self.assert_file_eventually_contains(max0, "4464000")
++        self.assert_file_eventually_contains(max1, "2892000")
++
++    def test_cpufreq_apple_two_p_clusters_and_rollback(self):
++        """Two equal P-clusters are both capped while E-cluster stays uncapped,
++        and a write failure on one P-cluster rolls back the other"""
++        max0 = self.create_cpufreq_policy(
++            "policy0",
++            "apple-cpufreq",
++            self.M4_P_FREQS,
++            boost_freqs=self.M4_P_BOOST_FREQS,
++            cpuinfo_max="4464000",
++        )
++        max1 = self.create_cpufreq_policy(
++            "policy1",
++            "apple-cpufreq",
++            self.M4_P_FREQS,
++            boost_freqs=self.M4_P_BOOST_FREQS,
++            cpuinfo_max="4464000",
++        )
++        max2 = self.create_cpufreq_policy(
++            "policy2", "apple-cpufreq", self.M4_E_FREQS
++        )
++        boost = os.path.join(
++            self.testbed.get_root_dir(), "sys/devices/system/cpu/cpufreq/boost"
++        )
++        self.write_file_contents(boost, "1\n")
++
++        self.start_daemon()
++        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
++        self.assert_file_eventually_contains(boost, "0")
++        self.assert_file_eventually_contains(max0, "2088000")
++        self.assert_file_eventually_contains(max1, "2088000")
++        self.assert_file_eventually_contains(max2, "2892000")
++
++        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("balanced"))
++        self.assert_file_eventually_contains(max0, "4464000")
++        self.assert_file_eventually_contains(max1, "4464000")
++
++        # Make the second P-cluster immutable: failure must roll back policy0 and boost
++        self.change_immutable(max1, True)
++        try:
++            with self.assertRaises(GLib.Error):
++                self.set_dbus_property(
++                    "ActiveProfile", GLib.Variant.new_string("power-saver")
++                )
++            self.assertEqual(self.get_dbus_property("ActiveProfile"), "balanced")
++            self.assert_file_eventually_contains(boost, "1")
++            self.assert_file_eventually_contains(max0, "4464000")
++            self.assertEqual(self.read_file_contents(max1), b"4464000")
++        finally:
++            self.change_immutable(max1, False)
++
++    def test_cpufreq_apple_failed_initial_activation_restores_boost(self):
++        """A failed initial power-saver activation restores boost to its prior value"""
++        max0, max1, boost = self.create_apple_with_boost()
++
++        # Persist power-saver as saved profile
++        self.start_daemon()
++        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
++        self.stop_daemon()
++
++        self.write_file_contents(boost, "1\n")
++        self.change_immutable(max0, True)
++        try:
++            self.start_daemon()
++            self.assert_eventually(
++                lambda: self.have_text_in_log("Failed to activate initial profile")
++            )
++            self.assert_file_eventually_contains(boost, "1", keep_checking=100)
++            self.assert_write_order(
++                0,
++                f"Writing '0' to '{boost}'",
++                f"Writing '1' to '{boost}'",
++            )
++            self.stop_daemon(delete_profile=True)
++        finally:
++            self.change_immutable(max0, False)
++
++    def test_cpufreq_apple_vanished_e_cluster_deterministic(self):
++        """An E-cluster disappearing keeps the P-cluster capped on resume
++        regardless of policy directory enumeration order"""
++        cpufreq_dir = os.path.join(
++            self.testbed.get_root_dir(), "sys/devices/system/cpu/cpufreq/"
++        )
++        _, obj_logind, _ = self.start_dbus_template("logind", {})
++        for p_name, e_name in (("policy0", "policy1"), ("policy1", "policy0")):
++            with self.subTest(p_name=p_name, e_name=e_name):
++                shutil.rmtree(cpufreq_dir, ignore_errors=True)
++                p_max = self.create_cpufreq_policy(
++                    p_name,
++                    "apple-cpufreq",
++                    self.M4_P_FREQS,
++                    boost_freqs=self.M4_P_BOOST_FREQS,
++                    cpuinfo_max="4464000",
++                )
++                e_max = self.create_cpufreq_policy(
++                    e_name, "apple-cpufreq", self.M4_E_FREQS
++                )
++                boost = os.path.join(cpufreq_dir, "boost")
++                self.write_file_contents(boost, "1\n")
++
++                self.start_daemon()
++                self.wait_for_sleep_monitor()
++                self.set_dbus_property(
++                    "ActiveProfile", GLib.Variant.new_string("power-saver")
++                )
++                self.assert_file_eventually_contains(p_max, "2088000")
++
++                # E-cluster vanishes and external tool changes boost + cap before resume
++                shutil.rmtree(os.path.dirname(e_max))
++                self.write_file_contents(boost, "1\n")
++                self.write_file_contents(p_max, "4464000\n")
++                obj_logind.EmitSignal(
++                    "org.freedesktop.login1.Manager", "PrepareForSleep", "b", [True]
++                )
++                obj_logind.EmitSignal(
++                    "org.freedesktop.login1.Manager", "PrepareForSleep", "b", [False]
++                )
++                self.assert_file_eventually_contains(boost, "0", timeout=3000)
++                self.assert_file_eventually_contains(p_max, "2088000", timeout=3000)
++                self.stop_daemon(delete_profile=True)
++
++    def test_cpufreq_apple_two_equal_e_clusters_uncapped(self):
++        """Two equal E-clusters with all P-clusters unavailable are not capped"""
++        cpufreq_dir = os.path.join(
++            self.testbed.get_root_dir(), "sys/devices/system/cpu/cpufreq/"
++        )
++        os.makedirs(os.path.join(cpufreq_dir, "policy0", "scaling_driver"))
++        max1 = self.create_cpufreq_policy("policy1", "apple-cpufreq", self.M4_E_FREQS)
++        max2 = self.create_cpufreq_policy("policy2", "apple-cpufreq", self.M4_E_FREQS)
++
++        self.start_daemon()
++        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
++        self.assert_file_eventually_contains(max1, "2892000", keep_checking=200)
++        self.assert_file_eventually_contains(max2, "2892000", keep_checking=200)
++
++    def test_cpufreq_apple_read_only_boost_still_caps(self):
++        """Apple Silicon with frequency tables and a read-only boost switch still caps"""
++        max0, max1, boost = self.create_apple_with_boost()
++        self.change_immutable(boost, True)
++        try:
++            self.start_daemon()
++            self.set_dbus_property(
++                "ActiveProfile", GLib.Variant.new_string("power-saver")
++            )
++            self.assert_file_eventually_contains(max0, "2088000")
++            self.assert_file_eventually_contains(max1, "2892000")
++            self.assertEqual(self.read_file_contents(boost), b"1\n")
++            self.stop_daemon()
++        finally:
++            self.change_immutable(boost, False)
++
++    def test_cpufreq_apple_transient_table_failure_upgrades_from_boost(self):
++        """If a frequency table is temporarily unreadable at probe while boost
++        works, the driver upgrades to caps once the table becomes readable"""
++        cpufreq_dir = os.path.join(
++            self.testbed.get_root_dir(), "sys/devices/system/cpu/cpufreq/"
++        )
++        max0 = self.create_cpufreq_policy(
++            "policy0",
++            "apple-cpufreq",
++            self.M4_P_FREQS,
++            boost_freqs=self.M4_P_BOOST_FREQS,
++            cpuinfo_max="4464000",
++        )
++        max1 = self.create_cpufreq_policy("policy1", "apple-cpufreq", self.M4_E_FREQS)
++        boost = os.path.join(cpufreq_dir, "boost")
++        self.write_file_contents(boost, "1\n")
++
++        # Make policy0's scaling_available_frequencies unreadable at startup
++        avail0 = os.path.join(os.path.dirname(max0), "scaling_available_frequencies")
++        os.remove(avail0)
++        os.makedirs(avail0)
++
++        self.start_daemon()
++        self.assertEqual(self.get_dbus_property("ActiveProfile"), "balanced")
++        self.assert_file_eventually_contains(boost, "1")
++
++        # Restore policy0's frequency table; next profile change upgrades to caps
++        os.rmdir(avail0)
++        self.write_file_contents(avail0, self.M4_P_FREQS + " \n")
++
++        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
++        self.assert_file_eventually_contains(boost, "0")
++        self.assert_file_eventually_contains(max0, "2088000")
++        self.assert_file_eventually_contains(max1, "2892000")
++
++    def test_cpufreq_apple_upgrade_from_boost_does_not_strand_boost_off(self):
++        """Promoting from boost-only mode to caps without listed boost
++        frequencies restores boost=1 if the fallback had turned it off"""
++        cpufreq_dir = os.path.join(
++            self.testbed.get_root_dir(), "sys/devices/system/cpu/cpufreq/"
++        )
++        boost = self.create_cpufreq_boost("apple-cpufreq", "apple-cpufreq")
++
++        self.start_daemon()
++        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
++        self.assert_file_eventually_contains(boost, "0")
++
++        # Frequency tables appear (without scaling_boost_frequencies)
++        shutil.rmtree(os.path.join(cpufreq_dir, "policy0"))
++        shutil.rmtree(os.path.join(cpufreq_dir, "policy1"))
++        max0 = self.create_cpufreq_policy(
++            "policy0", "apple-cpufreq", self.M3_MAX_P_FREQS
++        )
++        max1 = self.create_cpufreq_policy(
++            "policy1", "apple-cpufreq", self.M3_MAX_E_FREQS
++        )
++
++        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("balanced"))
++        self.assert_file_eventually_contains(boost, "1")
++        self.assert_file_eventually_contains(max0, "4056000")
++        self.assert_file_eventually_contains(max1, "2568000")
++
++        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
++        self.assert_file_eventually_contains(max0, "1884000")
++        self.assert_file_eventually_contains(max1, "2568000")
++        self.assertEqual(self.read_file_contents(boost), b"1")
++
++    def test_cpufreq_apple_late_boost_freq_table_refreshes_peak(self):
++        """A scaling_boost_frequencies file that becomes readable after probe
++        refreshes the P-cluster peak so power-saver computes 2088 MHz"""
++        max0 = self.create_cpufreq_policy(
++            "policy0",
++            "apple-cpufreq",
++            self.M4_P_FREQS,
++            cpuinfo_max="4104000",
++        )
++        max1 = self.create_cpufreq_policy("policy1", "apple-cpufreq", self.M4_E_FREQS)
++        boost = os.path.join(
++            self.testbed.get_root_dir(), "sys/devices/system/cpu/cpufreq/boost"
++        )
++        self.write_file_contents(boost, "0\n")
++
++        # scaling_boost_frequencies is transiently unreadable at probe
++        boost_freqs_path = os.path.join(
++            os.path.dirname(max0), "scaling_boost_frequencies"
++        )
++        os.makedirs(boost_freqs_path)
++
++        self.start_daemon()
++        self.assert_file_eventually_contains(max0, "4104000")
++
++        # Restore scaling_boost_frequencies before entering power-saver
++        os.rmdir(boost_freqs_path)
++        self.write_file_contents(boost_freqs_path, self.M4_P_BOOST_FREQS + " \n")
++
++        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
++        self.assert_file_eventually_contains(boost, "0")
++        self.assert_file_eventually_contains(max0, "2088000")
++        self.assert_file_eventually_contains(max1, "2892000")
++
++        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("balanced"))
++        self.assert_file_eventually_contains(boost, "1")
++        self.assert_file_eventually_contains(max0, "4464000")
++
++    def test_cpufreq_apple_late_boost_after_e_cluster_vanishes(self):
++        """If the E-cluster vanishes before scaling_boost_frequencies appears,
++        the learned P-cluster peak still updates to 4464000 and caps at 2088000"""
++        max0 = self.create_cpufreq_policy(
++            "policy0",
++            "apple-cpufreq",
++            self.M4_P_FREQS,
++            cpuinfo_max="4104000",
++        )
++        max1 = self.create_cpufreq_policy("policy1", "apple-cpufreq", self.M4_E_FREQS)
++        boost = os.path.join(
++            self.testbed.get_root_dir(), "sys/devices/system/cpu/cpufreq/boost"
++        )
++        self.write_file_contents(boost, "0\n")
++
++        boost_freqs_path = os.path.join(
++            os.path.dirname(max0), "scaling_boost_frequencies"
++        )
++        os.makedirs(boost_freqs_path)
++
++        self.start_daemon()
++        self.assert_file_eventually_contains(max0, "4104000")
++
++        # E-cluster vanishes and is pruned from cached policies first
++        shutil.rmtree(os.path.dirname(max1))
++        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("performance"))
++        self.assert_eventually(lambda: self.have_text_in_log("disappeared"))
++
++        # Then scaling_boost_frequencies becomes readable with only P-cluster cached
++        os.rmdir(boost_freqs_path)
++        self.write_file_contents(boost_freqs_path, self.M4_P_BOOST_FREQS + " \n")
++
++        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
++        self.assert_file_eventually_contains(boost, "0")
++        self.assert_file_eventually_contains(max0, "2088000")
++
++    def test_cpufreq_apple_upgrade_from_boost_retries_boost_restore(self):
++        """A transient boost restore failure on upgrade from boost-only mode is
++        retried on the next profile change once boost is writable again"""
++        cpufreq_dir = os.path.join(
++            self.testbed.get_root_dir(), "sys/devices/system/cpu/cpufreq/"
++        )
++        boost = self.create_cpufreq_boost("apple-cpufreq", "apple-cpufreq")
++
++        self.start_daemon()
++        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
++        self.assert_file_eventually_contains(boost, "0")
++
++        shutil.rmtree(os.path.join(cpufreq_dir, "policy0"))
++        shutil.rmtree(os.path.join(cpufreq_dir, "policy1"))
++        max0 = self.create_cpufreq_policy(
++            "policy0", "apple-cpufreq", self.M3_MAX_P_FREQS
++        )
++        self.create_cpufreq_policy("policy1", "apple-cpufreq", self.M3_MAX_E_FREQS)
++
++        # Transiently fail boost restoration during promotion to caps:
++        # balanced must fail instead of reporting success with boost still off
++        self.change_immutable(boost, True)
++        try:
++            with self.assertRaises(GLib.Error):
++                self.set_dbus_property(
++                    "ActiveProfile", GLib.Variant.new_string("balanced")
++                )
++            self.assertEqual(self.get_dbus_property("ActiveProfile"), "power-saver")
++            self.assert_file_eventually_contains(max0, "1884000")
++            self.assertEqual(self.read_file_contents(boost), b"0")
++        finally:
++            self.change_immutable(boost, False)
++
++        # Retrying once writable restores boost=1 and lifts the cap
++        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("balanced"))
++        self.assertEqual(self.get_dbus_property("ActiveProfile"), "balanced")
++        self.assert_file_eventually_contains(boost, "1")
++        self.assert_file_eventually_contains(max0, "4056000")
++
++    def test_cpufreq_apple_boost_write_failure_fails_activation(self):
++        """On Apple Silicon with an owned boost switch, a failed boost write
++        fails activation so leaving power-saver cannot report success while the
++        kernel keeps clamping scaling_max_freq below boost"""
++        max0, max1, boost = self.create_apple_with_boost()
++
++        self.start_daemon()
++        self.assertEqual(self.get_dbus_property("ActiveProfile"), "balanced")
++        self.assert_file_eventually_contains(boost, "1")
++        self.assert_file_eventually_contains(max0, "4464000")
++
++        # balanced -> power-saver fails if boost=0 cannot be written
++        self.change_immutable(boost, True)
++        try:
++            with self.assertRaises(GLib.Error):
++                self.set_dbus_property(
++                    "ActiveProfile", GLib.Variant.new_string("power-saver")
++                )
++            self.assertEqual(self.get_dbus_property("ActiveProfile"), "balanced")
++            self.assertEqual(self.read_file_contents(boost), b"1")
++            self.assertEqual(self.read_file_contents(max0), b"4464000")
++        finally:
++            self.change_immutable(boost, False)
++
++        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
++        self.assert_file_eventually_contains(boost, "0")
++        self.assert_file_eventually_contains(max0, "2088000")
++
++        # Leaving power-saver fails if boost=1 cannot be written
++        self.change_immutable(boost, True)
++        try:
++            for target in ("balanced", "performance"):
++                with self.assertRaises(GLib.Error):
++                    self.set_dbus_property(
++                        "ActiveProfile", GLib.Variant.new_string(target)
++                    )
++                self.assertEqual(self.get_dbus_property("ActiveProfile"), "power-saver")
++                self.assertEqual(self.read_file_contents(boost), b"0")
++                self.assertEqual(self.read_file_contents(max0), b"2088000")
++        finally:
++            self.change_immutable(boost, False)
++
++        # Retrying balanced once boost is writable succeeds cleanly
++        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("balanced"))
++        self.assertEqual(self.get_dbus_property("ActiveProfile"), "balanced")
++        self.assert_file_eventually_contains(boost, "1")
++        self.assert_file_eventually_contains(max0, "4464000")
++        self.assert_file_eventually_contains(max1, "2892000")
++
++    def test_cpufreq_apple_restart_inherited_cap_failure(self):
++        """After an unclean kill in power-saver, a restarted daemon whose
++        P-cluster scaling_max_freq is unwritable must fail switching to
++        performance rather than masking it with the E-cluster write"""
++        max0, max1, boost = self.create_apple_with_boost()
++        gov1 = self.cpufreq_governor_path(max1)
++
++        self.start_daemon()
++        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
++        self.assert_file_eventually_contains(boost, "0")
++        self.assert_file_eventually_contains(max0, "2088000")
++        self.assert_file_eventually_contains(max1, "2892000")
++
++        # Kill without graceful shutdown so the 2088 MHz cap and boost=0 remain
++        self.daemon.kill()
++        self.daemon.wait(timeout=5)
++        self.daemon = None
++        self.proxy = None
++        self.assertEqual(self.read_file_contents(boost), b"0")
++        self.assertEqual(self.read_file_contents(max0), b"2088000")
++
++        # Restart with policy0/scaling_max_freq unwritable: the new process
++        # starts with policy->capped == False, yet performance must still fail
++        self.change_immutable(max0, True)
++        try:
++            self.start_daemon()
++            self.assert_eventually(
++                lambda: self.have_text_in_log("Failed to activate initial profile")
++            )
++            self.assertEqual(self.get_dbus_property("ActiveProfile"), "power-saver")
++            with self.assertRaises(GLib.Error):
++                self.set_dbus_property(
++                    "ActiveProfile", GLib.Variant.new_string("performance")
++                )
++            self.assertEqual(self.get_dbus_property("ActiveProfile"), "power-saver")
++            self.assertEqual(self.read_file_contents(boost), b"0")
++            self.assertEqual(self.read_file_contents(max0), b"2088000")
++            self.assertEqual(self.read_file_contents(gov1).strip(), b"schedutil")
++        finally:
++            self.change_immutable(max0, False)
++
++        # Once policy0 is writable again, performance succeeds and lifts the cap
++        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("performance"))
++        self.assertEqual(self.get_dbus_property("ActiveProfile"), "performance")
++        self.assert_file_eventually_contains(boost, "1")
++        self.assert_file_eventually_contains(max0, "4464000")
++        self.assert_file_eventually_contains(max1, "2892000")
++        self.assert_file_eventually_contains(gov1, "performance")
++        self.stop_daemon(delete_profile=True)
++
++    def test_cpufreq_apple_restart_inherited_cap_e_cluster_failure(self):
++        """After an unclean kill in power-saver, a restarted daemon whose
++        E-cluster scaling_max_freq is unwritable must keep the P-cluster cap it
++        inherited when it rolls back a failed activation"""
++        max0, max1, boost = self.create_apple_with_boost()
++        gov0 = self.cpufreq_governor_path(max0)
++
++        self.start_daemon()
++        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
++        self.assert_file_eventually_contains(boost, "0")
++        self.assert_file_eventually_contains(max0, "2088000")
++        self.assert_file_eventually_contains(max1, "2892000")
++
++        self.daemon.kill()
++        self.daemon.wait(timeout=5)
++        self.daemon = None
++        self.proxy = None
++
++        self.change_immutable(max1, True)
++        try:
++            self.start_daemon()
++            self.assert_eventually(
++                lambda: self.have_text_in_log("Failed to activate initial profile")
++            )
++            self.assertEqual(self.get_dbus_property("ActiveProfile"), "power-saver")
++            self.assertEqual(self.read_file_contents(boost), b"0")
++            self.assertEqual(self.read_file_contents(max0), b"2088000")
++
++            with self.assertRaises(GLib.Error):
++                self.set_dbus_property(
++                    "ActiveProfile", GLib.Variant.new_string("performance")
++                )
++            self.assertEqual(self.get_dbus_property("ActiveProfile"), "power-saver")
++            self.assertEqual(self.read_file_contents(boost), b"0")
++            self.assertEqual(self.read_file_contents(max0), b"2088000")
++            self.assertEqual(self.read_file_contents(max1), b"2892000")
++            self.assertEqual(self.read_file_contents(gov0).strip(), b"schedutil")
++        finally:
++            self.change_immutable(max1, False)
++
++        # Once policy1 is writable again, performance succeeds and lifts the cap
++        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("performance"))
++        self.assertEqual(self.get_dbus_property("ActiveProfile"), "performance")
++        self.assert_file_eventually_contains(boost, "1")
++        self.assert_file_eventually_contains(max0, "4464000")
++        self.assert_file_eventually_contains(max1, "2892000")
++        self.stop_daemon(delete_profile=True)
++
++    def test_cpufreq_apple_failed_initial_activation_restores_limit(self):
++        """A failed initial activation puts back the limit it found, whatever it
++        was, after restoring boost"""
++        max0, max1, boost = self.create_apple_with_boost()
++
++        # Persist power-saver as saved profile
++        self.start_daemon()
++        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
++        self.stop_daemon()
++
++        self.write_file_contents(boost, "1\n")
++        self.write_file_contents(max0, "4104000")
++        self.change_immutable(max1, True)
++        try:
++            self.start_daemon()
++            self.assert_eventually(
++                lambda: self.have_text_in_log("Failed to activate initial profile")
++            )
++            self.assert_file_eventually_contains(boost, "1")
++            self.assert_file_eventually_contains(max0, "4104000", keep_checking=100)
++            self.assert_write_order(
++                0,
++                f"Writing '1' to '{boost}'",
++                f"Writing '4104000' to '{max0}'",
++            )
++            self.stop_daemon(delete_profile=True)
++        finally:
++            self.change_immutable(max1, False)
++
++    def test_cpufreq_apple_with_boost_unreadable_p_cluster(self):
++        """An unreadable P-cluster at startup leaves a lone E-cluster uncapped,
++        and once the boost-capable P-cluster returns only it is capped and boost toggles"""
++        cpufreq_dir = os.path.join(
++            self.testbed.get_root_dir(), "sys/devices/system/cpu/cpufreq/"
++        )
++        os.makedirs(os.path.join(cpufreq_dir, "policy0", "scaling_driver"))
++        max1 = self.create_cpufreq_policy(
++            "policy1", "apple-cpufreq", self.M4_E_FREQS
++        )
++        self.write_file_contents(
++            os.path.join(os.path.dirname(max1), "scaling_boost_frequencies"), "\n"
++        )
++        boost = os.path.join(cpufreq_dir, "boost")
++        self.write_file_contents(boost, "1\n")
++
++        self.start_daemon()
++        self.assert_eventually(
++            lambda: self.have_text_in_log("Capping 1 cpufreq policies")
++        )
++        self.assert_file_eventually_contains(max1, "2892000")
++
++        # Only the E-cluster is known, so power-saver defers capping it
++        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
++        self.assert_file_eventually_contains(max1, "2892000", keep_checking=200)
++        self.assertEqual(self.read_file_contents(boost), b"1\n")
++
++        # Once the P-cluster becomes readable, the next profile change picks it
++        # and its boost frequencies up, and power-saver caps only it
++        shutil.rmtree(os.path.join(cpufreq_dir, "policy0"))
++        max0 = self.create_cpufreq_policy(
++            "policy0",
++            "apple-cpufreq",
++            self.M4_P_FREQS,
++            boost_freqs=self.M4_P_BOOST_FREQS,
++            cpuinfo_max="4464000",
++        )
++
++        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("balanced"))
++        self.assert_file_eventually_contains(boost, "1")
++        self.assert_file_eventually_contains(max0, "4464000")
++        self.assert_file_eventually_contains(max1, "2892000")
++
++        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
++        self.assert_file_eventually_contains(boost, "0")
++        self.assert_file_eventually_contains(max0, "2088000")
++        self.assert_file_eventually_contains(max1, "2892000")
++
++    def test_cpufreq_apple_without_boost_unreadable_p_cluster(self):
++        """An unreadable P-cluster at startup leaves a lone E-cluster uncapped,
++        and once the P-cluster returns only it is capped"""
++        cpufreq_dir = os.path.join(
++            self.testbed.get_root_dir(), "sys/devices/system/cpu/cpufreq/"
++        )
++        os.makedirs(os.path.join(cpufreq_dir, "policy0", "scaling_driver"))
++        max1 = self.create_cpufreq_policy(
++            "policy1", "apple-cpufreq", self.M3_MAX_E_FREQS
++        )
++        self.write_file_contents(
++            os.path.join(os.path.dirname(max1), "scaling_boost_frequencies"), "\n"
++        )
++        self.write_file_contents(os.path.join(cpufreq_dir, "boost"), "0\n")
++
++        self.start_daemon()
++        self.assert_eventually(
++            lambda: self.have_text_in_log("Capping 1 cpufreq policies")
++        )
++        self.assert_file_eventually_contains(max1, "2568000")
++
++        # Missing P-cluster comes online before entering power-saver
++        shutil.rmtree(os.path.join(cpufreq_dir, "policy0"))
++        max0 = self.create_cpufreq_policy(
++            "policy0", "apple-cpufreq", self.M3_MAX_P_FREQS
++        )
++        self.write_file_contents(
++            os.path.join(os.path.dirname(max0), "scaling_boost_frequencies"), "\n"
++        )
++
++        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
++        self.assert_file_eventually_contains(max0, "1884000")
++        self.assert_file_eventually_contains(max1, "2568000")
++
++    def test_cpufreq_apple_without_boost_global_boost_on(self):
++        """Apple Silicon with no boost frequencies leaves global boost=1 alone"""
++        max0, max1, boost = self.create_apple_without_boost()
++        self.write_file_contents(boost, "1\n")
++
++        self.start_daemon()
++        self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
++        self.assert_file_eventually_contains(max0, "1884000")
++        self.assert_file_eventually_contains(max1, "2568000")
++        self.assertEqual(self.read_file_contents(boost), b"1\n")
++
+     def test_cpufreq_apple_boost_frequencies_keep_boost(self):
+-        """Apple Silicon that lists boost frequencies keeps the boost switch,
+-        even when the daemon starts with boost off"""
++        """Apple Silicon that lists boost frequencies toggles the boost switch
++        even when the daemon starts with boost off, without capping a lone policy"""
+         max0 = self.create_cpufreq_policy(
+             "policy0",
+             "apple-cpufreq",
+@@ -1856,9 +2675,10 @@ class Tests(dbusmock.DBusTestCase):
+         self.start_daemon()
+         self.assertEqual(self.get_dbus_property("ActiveProfile"), "balanced")
+         self.assert_file_eventually_contains(boost, "1")
++        self.assert_file_eventually_contains(max0, "3228000")
+         self.set_dbus_property("ActiveProfile", GLib.Variant.new_string("power-saver"))
+         self.assert_file_eventually_contains(boost, "0")
+-        self.assertEqual(self.read_file_contents(max0), b"3036000\n")
++        self.assert_file_eventually_contains(max0, "3228000")
+ 
+     def start_upower(self, on_battery):
+         _, upowerd, _ = self.start_dbus_template(
+-- 
+2.98.0
+
