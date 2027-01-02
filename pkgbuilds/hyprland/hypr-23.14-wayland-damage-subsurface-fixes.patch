@@ -1,0 +1,1518 @@
+diff --git a/src/desktop/view/WLSurface.cpp b/src/desktop/view/WLSurface.cpp
+index f9d51ca..01748c7 100644
+--- a/src/desktop/view/WLSurface.cpp
++++ b/src/desktop/view/WLSurface.cpp
+@@ -92,8 +92,9 @@ CRegion CWLSurface::computeDamage(const std::optional<CBox>& box) const {
+     if (BUFSIZE.x <= 0 || BUFSIZE.y <= 0)
+         return {};
+ 
+-    const auto SCALEDSRCSIZE =
+-        m_resource->m_current.viewport.hasSource ? m_resource->m_current.viewport.source.size() * m_resource->m_current.scale : m_resource->m_current.bufferSize;
++    const auto TRC = m_resource->m_current.transform % 2 == 1 ? Vector2D{BUFSIZE.y, BUFSIZE.x} : BUFSIZE;
++
++    const auto SCALEDSRCSIZE = m_resource->m_current.viewport.hasSource ? m_resource->m_current.viewport.source.size() * m_resource->m_current.scale : TRC;
+     if (SCALEDSRCSIZE.x <= 0 || SCALEDSRCSIZE.y <= 0)
+         return {};
+ 
+@@ -105,7 +106,7 @@ CRegion CWLSurface::computeDamage(const std::optional<CBox>& box) const {
+     if (box.has_value()) {
+         boxSize = box->size();
+ 
+-        if (m_view->type() == VIEW_TYPE_WINDOW) {
++        if (m_view && m_view->type() == VIEW_TYPE_WINDOW) {
+             const auto WINDOW = dynamicPointerCast<CWindow>(m_view.lock());
+             if (!WINDOW)
+                 return {};
+@@ -120,16 +121,58 @@ CRegion CWLSurface::computeDamage(const std::optional<CBox>& box) const {
+     const auto CORRECTVEC = correctSmallVecBuf();
+ 
+     CRegion    damage = m_resource->m_current.accumulateBufferDamage();
++    if (damage.empty())
++        return {};
++
+     damage.transform(Math::wlTransformToHyprutils(m_resource->m_current.transform), BUFSIZE.x, BUFSIZE.y);
+ 
+-    if (m_resource->m_current.viewport.hasSource)
+-        damage.intersect(m_resource->m_current.viewport.source);
++    if (m_resource->m_current.viewport.hasSource) {
++        // wp_viewport source rect is in post-transform, post-buffer-scale logical surface coords;
++        // scale into post-transform buffer pixels before intersecting and translating to source origin.
++        const CBox   scaledSource = m_resource->m_current.viewport.source.copy().scale(m_resource->m_current.scale);
++        const double sx1          = std::floor(scaledSource.x);
++        const double sy1          = std::floor(scaledSource.y);
++        const double sx2          = std::ceil(scaledSource.x + scaledSource.w);
++        const double sy2          = std::ceil(scaledSource.y + scaledSource.h);
+ 
+-    damage.scale({BUFSIZE.x / SCALEDSRCSIZE.x, BUFSIZE.y / SCALEDSRCSIZE.y});
+-    damage.translate(CORRECTVEC);
++        if (sx2 <= sx1 || sy2 <= sy1)
++            return {};
++
++        damage.intersect(CBox{sx1, sy1, sx2 - sx1, sy2 - sy1});
++        if (damage.empty())
++            return {};
+ 
+-    // go from buffer coords in the damage to hl logical
+-    damage.scale(SURFSIZE / BUFSIZE);
++        if (scaledSource.x == sx1 && scaledSource.y == sy1) {
++            damage.translate({-sx1, -sy1});
++        } else {
++            const double cx   = std::ceil(scaledSource.x);
++            const double cy   = std::ceil(scaledSource.y);
++            const double maxW = std::ceil(scaledSource.w);
++            const double maxH = std::ceil(scaledSource.h);
++            CRegion      shifted;
++            damage.forEachRect([&](const auto& rect) {
++                const double x1 = std::max(0.0, sc<double>(rect.x1) - cx);
++                const double y1 = std::max(0.0, sc<double>(rect.y1) - cy);
++                const double x2 = std::min(maxW, sc<double>(rect.x2) - sx1);
++                const double y2 = std::min(maxH, sc<double>(rect.y2) - sy1);
++                if (x2 > x1 && y2 > y1)
++                    shifted.add(CBox{x1, y1, x2 - x1, y2 - y1});
++            });
++            damage = std::move(shifted);
++            if (damage.empty())
++                return {};
++        }
++    }
++
++    if (CORRECTVEC != Vector2D{}) {
++        damage.scale({BUFSIZE.x / SCALEDSRCSIZE.x, BUFSIZE.y / SCALEDSRCSIZE.y});
++        damage.translate(CORRECTVEC);
++        // go from buffer coords in the damage to hl logical
++        damage.scale(SURFSIZE / BUFSIZE);
++    } else {
++        // go directly from source-local buffer pixels to hl logical surface coords
++        damage.scale(SURFSIZE / SCALEDSRCSIZE);
++    }
+ 
+     if (boxSize)
+         damage.intersect(CBox{{}, boxSize.value()});
+diff --git a/src/protocols/Fifo.cpp b/src/protocols/Fifo.cpp
+index dfda0ef..abdec42 100644
+--- a/src/protocols/Fifo.cpp
++++ b/src/protocols/Fifo.cpp
+@@ -1,4 +1,6 @@
+ #include "Fifo.hpp"
++
++bool auroraIsEffectivelySynced(const CWLSurfaceResource* surf);
+ #include "Compositor.hpp"
+ #include "core/Compositor.hpp"
+ #include "core/Subcompositor.hpp"
+@@ -66,15 +68,9 @@ CFifoResource::CFifoResource(UP<CWpFifoV1>&& resource_, SP<CWLSurfaceResource> s
+         if (!state->barrierSet && !state->barrierWait)
+             return;
+ 
+-        // the barrier constraint must be ignored for a subsurface in synchronized mode.
+-        if (m_surface->m_role->role() == SURFACE_ROLE_SUBSURFACE) {
+-            const auto sub = dynamicPointerCast<CSubsurfaceRole>(m_surface->m_role);
+-            if (sub) {
+-                const auto subsurface = sub->m_subsurface.lock();
+-                if (subsurface && subsurface->m_sync)
+-                    return;
+-            }
+-        }
++        // the barrier constraint must be ignored for a subsurface in effectively synchronized mode.
++        if (auroraIsEffectivelySynced(m_surface.get()))
++            return;
+ 
+         // check if entered outputs yet, and they are not tearing.
+         if (!checkMonitors())
+diff --git a/src/protocols/SinglePixel.cpp b/src/protocols/SinglePixel.cpp
+index e855de8..7a7d46b 100644
+--- a/src/protocols/SinglePixel.cpp
++++ b/src/protocols/SinglePixel.cpp
+@@ -15,6 +15,8 @@ CSinglePixelBuffer::CSinglePixelBuffer(uint32_t id, wl_client* client, CHyprColo
+ 
+     m_texture = g_pHyprRenderer->createTexture(DRM_FORMAT_ARGB8888, rc<uint8_t*>(&m_color), 4, Vector2D{1, 1}, false, m_opaque);
+     if (m_texture) {
++        // Immutable single-pixel texture: never reuse it for in-place SHM glTexSubImage2D writes.
++        m_texture->m_isSynchronous = false;
+         auroraSetTextureOpaqueBlack(m_texture.get(), m_opaque && (m_color & 0x00FFFFFF) == 0);
+         auroraSetTextureFullyTransparent(m_texture.get(), !m_opaque && m_color == 0 && col_.a <= 0.F);
+     }
+diff --git a/src/protocols/core/Compositor.cpp b/src/protocols/core/Compositor.cpp
+index 1baaf7d..86b7d57 100644
+--- a/src/protocols/core/Compositor.cpp
++++ b/src/protocols/core/Compositor.cpp
+@@ -33,6 +33,7 @@
+ #include <cstring>
+ #include <unordered_map>
+ #include <unordered_set>
++#include <hyprutils/utils/ScopeGuard.hpp>
+ #include "../../workspace/HLWorkspace.hpp"
+ 
+ using namespace NColorManagement;
+@@ -46,6 +47,20 @@ bool    auroraEnsureDMABufferYUVEncoding(CDMABuffer& dmaBuf, uint8_t encoding);
+ uint8_t auroraGetSurfaceYUVColorEncoding(CWLSurfaceResource& surf);
+ void    auroraUpdateSurfaceYUVTextureEncoding(CWLSurfaceResource& surf);
+ 
++static constexpr eLockReason AURORA_LOCK_REASON_SUBSURFACE_SYNC = sc<eLockReason>(1 << 3);
++static constexpr eLockReason AURORA_LOCK_REASON_CHILD_FENCE     = sc<eLockReason>(1 << 4);
++
++bool        auroraIsEffectivelySynced(const CWLSurfaceResource* surf);
++static void auroraMarkAncestorsSubsurfacePending(CWLSurfaceResource& surf);
++static void auroraCapturePendingPlacement(CWLSurfaceResource& parent, const SSurfaceState& state);
++static void auroraAttachParentCommitTx(CWLSurfaceResource& parent, WP<SSurfaceState> state, bool isEffectivelySynced);
++static void auroraRegisterSyncedState(CWLSurfaceResource& surf, WP<SSurfaceState> state);
++static void auroraForgetSurfaceSubsurfaceState(CWLSurfaceResource* surf);
++void        auroraOnSurfaceStateDestroyed(const SSurfaceState* state);
++void        auroraOnSurfaceStateMerged(const SSurfaceState* dst, const SSurfaceState* src);
++void        auroraOnSurfaceQueueFenceUnlocked();
++void        auroraOnSurfaceQueueMutated();
++
+ static bool addSafeDamage(CRegion& damage, int32_t x, int32_t y, int32_t w, int32_t h) {
+     if (w <= 0 || h <= 0)
+         return false;
+@@ -194,22 +209,23 @@ CWLSurfaceResource::CWLSurfaceResource(SP<CWlSurface> resource_) : m_resource(re
+             return;
+         }
+ 
+-        // a synced subsurface caches its state until the parent commits, so make sure that
+-        // commit isnt dropped as empty. mark the t1 parent.
+-        if (m_role->role() == SURFACE_ROLE_SUBSURFACE) {
+-            const auto SUB = sc<CSubsurfaceRole*>(m_role.get())->m_subsurface.lock();
+-            if (SUB && SUB->m_sync && SUB->m_parent) {
+-                if (const auto PARENT = SUB->t1Parent())
+-                    PARENT->m_pending.updated.bits.subsurface = true;
+-            }
+-        }
++        const bool isEffectivelySynced = auroraIsEffectivelySynced(this);
+ 
+-        // null buffer attached
+-        if (!m_pending.buffer && m_pending.updated.bits.buffer) {
+-            commitState(m_pending);
++        // a synced subsurface caches its state until its parent commits, so make sure that
++        // commit isnt dropped as empty. mark synced ancestors up to the nearest desync/root owner.
++        if (isEffectivelySynced)
++            auroraMarkAncestorsSubsurfacePending(*this);
+ 
+-            // remove any pending states.
++        // null buffer attached (synced subsurfaces cache null-buffer unmaps until parent commit)
++        if (!m_pending.buffer && m_pending.updated.bits.buffer && !isEffectivelySynced) {
++            // Clear any queued parent states first so unapplied synced child states are unclaimed
++            // and unapplied placement/z-ops are folded ahead of m_pending's placement.
+             m_stateQueue.clear();
++
++            auroraCapturePendingPlacement(*this, m_pending);
++            commitState(m_pending);
++            auroraOnSurfaceStateDestroyed(&m_pending);
++
+             m_pending.reset();
+ 
+             // A destroyed role can leave the wl_surface mapped, suppressing a new role's
+@@ -249,6 +265,13 @@ CWLSurfaceResource::CWLSurfaceResource(SP<CWlSurface> resource_) : m_resource(re
+             return;
+         }
+ 
++        auroraAttachParentCommitTx(*this, state, isEffectivelySynced);
++
++        if (isEffectivelySynced) {
++            m_stateQueue.lock(state, AURORA_LOCK_REASON_SUBSURFACE_SYNC);
++            auroraRegisterSyncedState(*this, state);
++        }
++
+         scheduleState(state);
+     });
+ 
+@@ -440,6 +463,8 @@ bool auroraSurfaceIsActivelyUpdating(const CWLSurfaceResource* surf, const Time:
+ void auroraForgetSurfaceRendererState(const void* surf);
+ 
+ CWLSurfaceResource::~CWLSurfaceResource() {
++    m_stateQueue.clear();
++    auroraForgetSurfaceSubsurfaceState(this);
+     auto& states = auroraSurfaceFrameStates();
+     if (auto it = states.find(this); it != states.end()) {
+         if (it->second.timer && g_pEventLoopManager) {
+@@ -461,6 +486,8 @@ void CWLSurfaceResource::discardPresentationFeedbacks() {
+ }
+ 
+ void CWLSurfaceResource::destroy() {
++    m_stateQueue.clear();
++    auroraForgetSurfaceSubsurfaceState(this);
+     discardPresentationFeedbacks();
+ 
+     if (m_mapped) {
+@@ -1267,10 +1294,812 @@ void CWLSurfaceResource::drainSyncFds(WP<SSurfaceState> state, eLockReason reaso
+     m_stateQueue.unlockFence(state);
+ }
+ 
++struct SAuroraPendingPos {
++    WP<CWLSubsurfaceResource> sub;
++    Vector2D                  pos;
++};
++
++struct SAuroraPendingZOp {
++    WP<CWLSubsurfaceResource> sub;
++    WP<CWLSurfaceResource>    target;
++    bool                      above = true;
++};
++
++struct SAuroraCapturedChildState {
++    WP<CWLSurfaceResource> surface;
++    WP<SSurfaceState>      state;
++};
++
++struct SAuroraParentCommitTx {
++    WP<CWLSurfaceResource>                 parent;
++    std::vector<SAuroraPendingPos>         positions;
++    std::vector<SAuroraPendingZOp>         zOps;
++    std::vector<SAuroraCapturedChildState> childStates;
++
++    bool                                   empty() const {
++        return positions.empty() && zOps.empty() && childStates.empty();
++    }
++};
++
++struct SAuroraSyncedStateEntry {
++    WP<SSurfaceState> state;
++    bool              claimed = false;
++};
++
++struct SAuroraParentFenceBarrier {
++    WP<CWLSurfaceResource>         parent;
++    WP<SSurfaceState>              parentState;
++    std::vector<WP<SSurfaceState>> childStates;
++};
++
++static auto& auroraPendingSubsurfacePositions() {
++    static auto* map = new std::unordered_map<const CWLSubsurfaceResource*, Vector2D>();
++    return *map;
++}
++
++static auto& auroraParentPendingZOps() {
++    static auto* map = new std::unordered_map<const CWLSurfaceResource*, std::vector<SAuroraPendingZOp>>();
++    return *map;
++}
++
++static auto& auroraParentCommitTxs() {
++    static auto* map = new std::unordered_map<const SSurfaceState*, SAuroraParentCommitTx>();
++    return *map;
++}
++
++static auto& auroraSyncedStates() {
++    static auto* map = new std::unordered_map<const CWLSurfaceResource*, std::vector<SAuroraSyncedStateEntry>>();
++    return *map;
++}
++
++static auto& auroraParentFenceBarriers() {
++    static auto* vec = new std::vector<SAuroraParentFenceBarrier>();
++    return *vec;
++}
++
++static auto& auroraApplyingFromParent() {
++    static auto* map = new std::unordered_map<const CWLSurfaceResource*, int>();
++    return *map;
++}
++
++static bool auroraIsEffectivelySyncedImpl(const CWLSurfaceResource* surf, const CWLSubsurfaceResource* ignoreSub) {
++    if (!surf)
++        return false;
++
++    std::vector<const CWLSurfaceResource*> visited;
++    const CWLSurfaceResource*              cur = surf;
++    while (cur && cur->m_role && cur->m_role->role() == SURFACE_ROLE_SUBSURFACE) {
++        if (std::ranges::find(visited, cur) != visited.end())
++            break;
++        visited.emplace_back(cur);
++
++        const auto sub = sc<CSubsurfaceRole*>(cur->m_role.get())->m_subsurface.lock();
++        if (!sub || sub.get() == ignoreSub)
++            break;
++        const auto parent = sub->m_parent.lock();
++        if (!parent)
++            break;
++        if (sub->m_sync)
++            return true;
++
++        cur = parent.get();
++    }
++    return false;
++}
++
++bool auroraIsEffectivelySynced(const CWLSurfaceResource* surf) {
++    return auroraIsEffectivelySyncedImpl(surf, nullptr);
++}
++
++static void auroraMarkAncestorsSubsurfacePending(CWLSurfaceResource& surf) {
++    std::vector<const CWLSurfaceResource*> visited;
++    visited.emplace_back(&surf);
++
++    SP<CWLSurfaceResource> cur;
++    if (surf.m_role && surf.m_role->role() == SURFACE_ROLE_SUBSURFACE) {
++        if (const auto sub = sc<CSubsurfaceRole*>(surf.m_role.get())->m_subsurface.lock())
++            cur = sub->m_parent.lock();
++    }
++
++    while (cur && std::ranges::find(visited, cur.get()) == visited.end()) {
++        visited.emplace_back(cur.get());
++        cur->m_pending.updated.bits.subsurface = true;
++
++        if (!auroraIsEffectivelySynced(cur.get()))
++            break;
++
++        if (cur->m_role && cur->m_role->role() == SURFACE_ROLE_SUBSURFACE) {
++            if (const auto sub = sc<CSubsurfaceRole*>(cur->m_role.get())->m_subsurface.lock()) {
++                cur = sub->m_parent.lock();
++                continue;
++            }
++        }
++        break;
++    }
++}
++
++void auroraSubsurfaceMarkAncestorsPlacementPending(CWLSurfaceResource* parent) {
++    if (!parent)
++        return;
++    if (auroraIsEffectivelySynced(parent))
++        auroraMarkAncestorsSubsurfacePending(*parent);
++}
++
++void auroraSubsurfaceSetPendingPosition(CWLSubsurfaceResource* sub, const Vector2D& pos) {
++    if (!sub)
++        return;
++    auroraPendingSubsurfacePositions()[sub] = pos;
++}
++
++void auroraSubsurfaceQueueZOrder(CWLSurfaceResource* parent, SP<CWLSubsurfaceResource> sub, SP<CWLSurfaceResource> target, bool above) {
++    if (!parent || !sub || !target)
++        return;
++    auroraParentPendingZOps()[parent].push_back({.sub = sub, .target = target, .above = above});
++}
++
++static void auroraRecheckParentFenceBarriers() {
++    auto&                                                          barriers = auroraParentFenceBarriers();
++    std::vector<std::pair<SP<CWLSurfaceResource>, WP<SSurfaceState>>> ready;
++
++    std::erase_if(barriers, [&ready](SAuroraParentFenceBarrier& b) {
++        const auto parent = b.parent.lock();
++        if (!parent || b.parentState.expired())
++            return true;
++
++        std::erase_if(b.childStates, [](const WP<SSurfaceState>& cs) {
++            return cs.expired() || (cs->lockMask & (LOCK_REASON_FENCE | LOCK_REASON_TIMER)) == LOCK_REASON_NONE;
++        });
++
++        if (b.childStates.empty()) {
++            ready.emplace_back(parent, b.parentState);
++            return true;
++        }
++        return false;
++    });
++
++    for (auto& [parent, parentState] : ready) {
++        if (parent && !parentState.expired())
++            parent->m_stateQueue.unlock(parentState, AURORA_LOCK_REASON_CHILD_FENCE);
++    }
++}
++
++static void auroraDetachStatesFromBarriers(const std::vector<WP<SSurfaceState>>& states) {
++    if (states.empty())
++        return;
++
++    std::unordered_set<const SSurfaceState*> rawSet;
++    for (const auto& s : states) {
++        if (!s.expired())
++            rawSet.insert(s.get());
++    }
++    if (rawSet.empty())
++        return;
++
++    for (auto& b : auroraParentFenceBarriers()) {
++        std::erase_if(b.childStates, [&rawSet](const WP<SSurfaceState>& cs) { return cs.expired() || rawSet.contains(cs.get()); });
++    }
++}
++
++static void auroraCollectDesyncedSubtree(CWLSurfaceResource& root, std::vector<SP<CWLSurfaceResource>>& out, std::unordered_set<const CWLSurfaceResource*>& visited,
++                                         const CWLSubsurfaceResource* ignoreSub = nullptr) {
++    if (!visited.insert(&root).second)
++        return;
++
++    if (auroraIsEffectivelySyncedImpl(&root, ignoreSub))
++        return;
++
++    if (const auto self = root.m_self.lock())
++        out.emplace_back(self);
++
++    std::erase_if(root.m_subsurfaces, [](const auto& e) { return e.expired(); });
++    for (const auto& subRef : root.m_subsurfaces) {
++        const auto sub = subRef.lock();
++        if (!sub || sub->m_sync)
++            continue;
++        if (const auto child = sub->m_surface.lock())
++            auroraCollectDesyncedSubtree(*child, out, visited, ignoreSub);
++    }
++}
++
++static void auroraFlushDesyncedSurfaces(const std::vector<SP<CWLSurfaceResource>>& surfaces, std::vector<WP<SSurfaceState>>& detached) {
++    auto&                               syncedMap = auroraSyncedStates();
++    std::vector<SP<CWLSurfaceResource>> toProcess;
++
++    for (const auto& s : surfaces) {
++        auto it = syncedMap.find(s.get());
++        if (it == syncedMap.end())
++            continue;
++
++        auto entries = std::move(it->second);
++        syncedMap.erase(it);
++
++        bool unlockedAny = false;
++        for (const auto& entry : entries) {
++            if (!entry.state.expired()) {
++                detached.emplace_back(entry.state);
++                entry.state->lockMask &= ~AURORA_LOCK_REASON_SUBSURFACE_SYNC;
++                unlockedAny = true;
++            }
++        }
++        if (unlockedAny)
++            toProcess.emplace_back(s);
++    }
++
++    for (const auto& s : toProcess)
++        s->m_stateQueue.tryProcess();
++}
++
++void auroraSubsurfaceOnDesync(CWLSubsurfaceResource* sub) {
++    if (!sub)
++        return;
++
++    const auto surf = sub->m_surface.lock();
++    if (!surf || auroraIsEffectivelySynced(surf.get()))
++        return;
++
++    std::vector<SP<CWLSurfaceResource>>           newlyDesynced;
++    std::unordered_set<const CWLSurfaceResource*> visited;
++    auroraCollectDesyncedSubtree(*surf, newlyDesynced, visited);
++
++    std::vector<WP<SSurfaceState>> detached;
++    auroraFlushDesyncedSurfaces(newlyDesynced, detached);
++    auroraDetachStatesFromBarriers(detached);
++    auroraRecheckParentFenceBarriers();
++}
++
++static void auroraDetachStatesFromTxsAndBarriers(const std::vector<WP<SSurfaceState>>& states) {
++    if (states.empty())
++        return;
++
++    std::unordered_set<const SSurfaceState*> rawSet;
++    for (const auto& s : states) {
++        if (!s.expired())
++            rawSet.insert(s.get());
++    }
++    if (rawSet.empty())
++        return;
++
++    for (auto& [_, tx] : auroraParentCommitTxs()) {
++        std::erase_if(tx.childStates, [&rawSet](const SAuroraCapturedChildState& cs) { return cs.state.expired() || rawSet.contains(cs.state.get()); });
++    }
++
++    for (auto& b : auroraParentFenceBarriers()) {
++        std::erase_if(b.childStates, [&rawSet](const WP<SSurfaceState>& cs) { return cs.expired() || rawSet.contains(cs.get()); });
++    }
++}
++
++void auroraSubsurfaceOnDestroy(CWLSubsurfaceResource* sub) {
++    if (!sub)
++        return;
++
++    sub->m_sync = false;
++    auroraPendingSubsurfacePositions().erase(sub);
++
++    if (const auto parent = sub->m_parent.lock()) {
++        auto& zMap = auroraParentPendingZOps();
++        if (auto it = zMap.find(parent.get()); it != zMap.end()) {
++            std::erase_if(it->second, [sub](const SAuroraPendingZOp& op) { return op.sub.expired() || op.sub.get() == sub; });
++            if (it->second.empty())
++                zMap.erase(it);
++        }
++    }
++
++    if (const auto surf = sub->m_surface.lock()) {
++        std::vector<WP<SSurfaceState>> detached;
++        auto&                          syncedMap = auroraSyncedStates();
++        if (auto it = syncedMap.find(surf.get()); it != syncedMap.end()) {
++            auto entries = std::move(it->second);
++            syncedMap.erase(it);
++            for (const auto& entry : entries) {
++                if (!entry.state.expired())
++                    detached.emplace_back(entry.state);
++            }
++            // Detach all cached states from parent transactions/barriers BEFORE dropping any so
++            // dropping the first state cannot trigger a parent commit that applies the second.
++            auroraDetachStatesFromTxsAndBarriers(detached);
++            for (const auto& entry : entries) {
++                if (!entry.state.expired())
++                    surf->m_stateQueue.dropState(entry.state);
++            }
++        }
++
++        // Release cached SUBSURFACE_SYNC states on descendants that became effectively desynced
++        // when this subsurface detached from its parent.
++        std::erase_if(surf->m_subsurfaces, [](const auto& e) { return e.expired(); });
++        std::vector<SP<CWLSurfaceResource>>           newlyDesynced;
++        std::unordered_set<const CWLSurfaceResource*> visited;
++        visited.insert(surf.get());
++        for (const auto& childSubRef : surf->m_subsurfaces) {
++            const auto childSub = childSubRef.lock();
++            if (!childSub || childSub->m_sync)
++                continue;
++            if (const auto childSurf = childSub->m_surface.lock())
++                auroraCollectDesyncedSubtree(*childSurf, newlyDesynced, visited, sub);
++        }
++
++        std::vector<WP<SSurfaceState>> flushedDetached;
++        auroraFlushDesyncedSurfaces(newlyDesynced, flushedDetached);
++        auroraDetachStatesFromBarriers(flushedDetached);
++    }
++
++    auroraRecheckParentFenceBarriers();
++}
++
++static void auroraForgetSurfaceSubsurfaceState(CWLSurfaceResource* surf) {
++    if (!surf)
++        return;
++
++    auroraParentPendingZOps().erase(surf);
++
++    auto&                               posMap = auroraPendingSubsurfacePositions();
++    std::vector<SP<CWLSurfaceResource>> orphanedChildren;
++    for (const auto& subRef : surf->m_subsurfaces) {
++        if (const auto sub = subRef.lock()) {
++            posMap.erase(sub.get());
++            if (const auto childSurf = sub->m_surface.lock())
++                orphanedChildren.emplace_back(childSurf);
++        }
++    }
++
++    auto&                          syncedMap = auroraSyncedStates();
++    std::vector<WP<SSurfaceState>> detached;
++    if (auto it = syncedMap.find(surf); it != syncedMap.end()) {
++        for (const auto& entry : it->second) {
++            if (!entry.state.expired())
++                detached.emplace_back(entry.state);
++        }
++        syncedMap.erase(it);
++    }
++
++    // Drop cached SUBSURFACE_SYNC states on direct children now orphaned by this parent's destruction
++    // so their queues cannot stall waiting for a dead parent commit.
++    std::vector<std::pair<SP<CWLSurfaceResource>, std::vector<SAuroraSyncedStateEntry>>> orphanedEntries;
++    for (const auto& childSurf : orphanedChildren) {
++        if (auto it = syncedMap.find(childSurf.get()); it != syncedMap.end()) {
++            auto entries = std::move(it->second);
++            syncedMap.erase(it);
++            for (const auto& entry : entries) {
++                if (!entry.state.expired())
++                    detached.emplace_back(entry.state);
++            }
++            orphanedEntries.emplace_back(childSurf, std::move(entries));
++        }
++    }
++
++    auroraDetachStatesFromTxsAndBarriers(detached);
++    for (const auto& [childSurf, entries] : orphanedEntries) {
++        for (const auto& entry : entries) {
++            if (!entry.state.expired())
++                childSurf->m_stateQueue.dropState(entry.state);
++        }
++    }
++
++    auroraRecheckParentFenceBarriers();
++}
++
++void auroraOnSurfaceStateDestroyed(const SSurfaceState* state) {
++    if (!state)
++        return;
++
++    auto& txMap = auroraParentCommitTxs();
++    auto  it    = txMap.find(state);
++    if (it == txMap.end())
++        return;
++
++    SAuroraParentCommitTx tx = std::move(it->second);
++    txMap.erase(it);
++
++    // If a queued parent state is destroyed before commitState() applies it (e.g. parent
++    // null-buffer unmap or rejected state), unclaim its synced child states so they are never
++    // permanently stranded, and preserve its pending placement/z-ops for a still-alive parent.
++    auto& syncedMap = auroraSyncedStates();
++    for (const auto& cs : tx.childStates) {
++        const auto surf = cs.surface.lock();
++        if (!surf || cs.state.expired())
++            continue;
++        if (auto sit = syncedMap.find(surf.get()); sit != syncedMap.end()) {
++            const auto* raw = cs.state.get();
++            for (auto& entry : sit->second) {
++                if (!entry.state.expired() && entry.state.get() == raw)
++                    entry.claimed = false;
++            }
++        }
++    }
++
++    if (const auto parent = tx.parent.lock()) {
++        auto& posMap = auroraPendingSubsurfacePositions();
++        for (auto itPos = tx.positions.rbegin(); itPos != tx.positions.rend(); ++itPos) {
++            if (const auto sub = itPos->sub.lock(); sub && sub->m_parent.lock() == parent)
++                posMap.try_emplace(sub.get(), itPos->pos);
++        }
++
++        if (!tx.zOps.empty()) {
++            auto& zVec = auroraParentPendingZOps()[parent.get()];
++            zVec.insert(zVec.begin(), std::make_move_iterator(tx.zOps.begin()), std::make_move_iterator(tx.zOps.end()));
++        }
++    }
++}
++
++void auroraOnSurfaceStateMerged(const SSurfaceState* dst, const SSurfaceState* src) {
++    if (!dst || !src || dst == src)
++        return;
++
++    auto& txMap = auroraParentCommitTxs();
++    auto  srcIt = txMap.find(src);
++    if (srcIt == txMap.end())
++        return;
++
++    // Move out and erase before operator[] on dst so a map rehash cannot invalidate srcIt.
++    SAuroraParentCommitTx srcTx = std::move(srcIt->second);
++    txMap.erase(srcIt);
++
++    auto& dstTx = txMap[dst];
++    if (dstTx.parent.expired())
++        dstTx.parent = srcTx.parent;
++    dstTx.positions.insert(dstTx.positions.end(), std::make_move_iterator(srcTx.positions.begin()), std::make_move_iterator(srcTx.positions.end()));
++    dstTx.zOps.insert(dstTx.zOps.end(), std::make_move_iterator(srcTx.zOps.begin()), std::make_move_iterator(srcTx.zOps.end()));
++    dstTx.childStates.insert(dstTx.childStates.end(), std::make_move_iterator(srcTx.childStates.begin()), std::make_move_iterator(srcTx.childStates.end()));
++}
++
++void auroraOnSurfaceQueueFenceUnlocked() {
++    auroraRecheckParentFenceBarriers();
++}
++
++void auroraOnSurfaceQueueMutated() {
++    auroraRecheckParentFenceBarriers();
++}
++
++static void auroraRegisterSyncedState(CWLSurfaceResource& surf, WP<SSurfaceState> state) {
++    auto& entries = auroraSyncedStates()[&surf];
++    std::erase_if(entries, [](const SAuroraSyncedStateEntry& e) { return e.state.expired(); });
++    entries.push_back({.state = state, .claimed = false});
++}
++
++static void auroraCaptureUnclaimedStates(CWLSurfaceResource& surf, SAuroraParentCommitTx& tx) {
++    auto& syncedMap = auroraSyncedStates();
++    auto  it        = syncedMap.find(&surf);
++    if (it == syncedMap.end())
++        return;
++
++    std::erase_if(it->second, [](const SAuroraSyncedStateEntry& e) { return e.state.expired(); });
++    for (auto& entry : it->second) {
++        if (entry.claimed)
++            continue;
++        entry.claimed = true;
++        tx.childStates.push_back({.surface = surf.m_self, .state = entry.state});
++    }
++    if (it->second.empty())
++        syncedMap.erase(it);
++}
++
++static void auroraCaptureSyncedChildrenIntoTx(CWLSurfaceResource& parent, SAuroraParentCommitTx& tx, bool isEffectivelySynced) {
++    std::unordered_set<const CWLSurfaceResource*> visited;
++    visited.insert(&parent);
++    std::erase_if(parent.m_subsurfaces, [](const auto& e) { return e.expired(); });
++    for (const auto& subRef : parent.m_subsurfaces) {
++        const auto sub = subRef.lock();
++        if (!sub || (!sub->m_sync && !isEffectivelySynced))
++            continue;
++        const auto child = sub->m_surface.lock();
++        if (!child || !visited.insert(child.get()).second)
++            continue;
++        auroraCaptureUnclaimedStates(*child, tx);
++    }
++}
++
++static void auroraCollectPendingChildFences(const SAuroraParentCommitTx& tx, std::vector<WP<SSurfaceState>>& out, std::unordered_set<const SSurfaceState*>& visited) {
++    const auto& txMap = auroraParentCommitTxs();
++    for (const auto& cs : tx.childStates) {
++        if (cs.state.expired())
++            continue;
++        const auto* raw = cs.state.get();
++        if (!visited.insert(raw).second)
++            continue;
++        if ((raw->lockMask & (LOCK_REASON_FENCE | LOCK_REASON_TIMER)) != LOCK_REASON_NONE)
++            out.emplace_back(cs.state);
++        if (auto it = txMap.find(raw); it != txMap.end())
++            auroraCollectPendingChildFences(it->second, out, visited);
++    }
++}
++
++static void auroraCapturePendingPlacementIntoTx(CWLSurfaceResource& parent, SAuroraParentCommitTx& tx) {
++    std::erase_if(parent.m_subsurfaces, [](const auto& e) { return e.expired(); });
++
++    auto& posMap = auroraPendingSubsurfacePositions();
++    for (const auto& subRef : parent.m_subsurfaces) {
++        const auto sub = subRef.lock();
++        if (!sub)
++            continue;
++        if (auto it = posMap.find(sub.get()); it != posMap.end()) {
++            tx.positions.push_back({.sub = sub, .pos = it->second});
++            posMap.erase(it);
++        }
++    }
++
++    auto& zMap = auroraParentPendingZOps();
++    if (auto it = zMap.find(&parent); it != zMap.end()) {
++        tx.zOps = std::move(it->second);
++        zMap.erase(it);
++    }
++}
++
++static void auroraCapturePendingPlacement(CWLSurfaceResource& parent, const SSurfaceState& state) {
++    SAuroraParentCommitTx tx;
++    tx.parent = parent.m_self;
++    auroraCapturePendingPlacementIntoTx(parent, tx);
++    auroraCaptureSyncedChildrenIntoTx(parent, tx, false);
++    if (!tx.empty())
++        auroraParentCommitTxs()[&state] = std::move(tx);
++}
++
++static void auroraAttachParentCommitTx(CWLSurfaceResource& parent, WP<SSurfaceState> state, bool isEffectivelySynced) {
++    if (state.expired())
++        return;
++
++    SAuroraParentCommitTx tx;
++    tx.parent = parent.m_self;
++    auroraCapturePendingPlacementIntoTx(parent, tx);
++    auroraCaptureSyncedChildrenIntoTx(parent, tx, isEffectivelySynced);
++
++    if (tx.empty())
++        return;
++
++    if (!isEffectivelySynced && !tx.childStates.empty()) {
++        std::vector<WP<SSurfaceState>>           fenceLocked;
++        std::unordered_set<const SSurfaceState*> visitedStates;
++        auroraCollectPendingChildFences(tx, fenceLocked, visitedStates);
++        if (!fenceLocked.empty()) {
++            parent.m_stateQueue.lock(state, AURORA_LOCK_REASON_CHILD_FENCE);
++            auroraParentFenceBarriers().push_back({.parent = parent.m_self, .parentState = state, .childStates = std::move(fenceLocked)});
++        }
++    }
++
++    auroraParentCommitTxs()[state.get()] = std::move(tx);
++}
++
++static bool auroraHasParentCommitTx(const SSurfaceState* state) {
++    return state && auroraParentCommitTxs().contains(state);
++}
++
++static std::optional<SAuroraParentCommitTx> auroraTakeParentCommitTx(const SSurfaceState* state) {
++    if (!state)
++        return std::nullopt;
++    auto& txMap = auroraParentCommitTxs();
++    auto  it    = txMap.find(state);
++    if (it == txMap.end())
++        return std::nullopt;
++    SAuroraParentCommitTx tx = std::move(it->second);
++    txMap.erase(it);
++    return tx;
++}
++
++static void auroraApplyPendingZOp(CWLSurfaceResource& parent, const SAuroraPendingZOp& op) {
++    const auto sub    = op.sub.lock();
++    const auto target = op.target.lock();
++    if (!sub || !target || sub->m_parent.lock().get() != &parent)
++        return;
++
++    const auto subSurf = sub->m_surface.lock();
++    if (!subSurf || target == subSurf)
++        return;
++
++    std::erase_if(parent.m_subsurfaces, [](const auto& e) { return e.expired(); });
++
++    const bool targetIsParent = (target.get() == &parent);
++    const bool targetInSubs   = !targetIsParent &&
++        std::ranges::any_of(parent.m_subsurfaces, [&target](const auto& s) { return s && s->m_surface.lock() == target; });
++    if (!targetIsParent && !targetInSubs)
++        return;
++
++    std::erase_if(parent.m_subsurfaces, [&sub](const auto& e) { return e.lock() == sub; });
++    std::ranges::for_each(parent.m_subsurfaces, [](const auto& e) { e->m_zIndex *= 2; });
++
++    if (targetIsParent) {
++        sub->m_zIndex = op.above ? 1 : -1;
++        parent.m_subsurfaces.emplace_back(sub);
++    } else {
++        auto it = std::ranges::find_if(parent.m_subsurfaces, [&target](const auto& s) { return s && s->m_surface.lock() == target; });
++        if (it == parent.m_subsurfaces.end()) {
++            parent.m_subsurfaces.emplace_back(sub);
++            return;
++        }
++        sub->m_zIndex = (*it)->m_zIndex + (op.above ? 1 : -1);
++        parent.m_subsurfaces.emplace_back(sub);
++    }
++
++    parent.sortSubsurfaces();
++}
++
++static void auroraDamageSubsurfaceTreeGlobal(CWLSurfaceResource& surf) {
++    if (!g_pHyprRenderer || !surf.m_self)
++        return;
++
++    surf.breadthfirst(
++        [](SP<CWLSurfaceResource> s, const Vector2D&, void*) {
++            if (!s || !s->m_mapped)
++                return;
++            if (const auto hl = Desktop::View::CWLSurface::fromResource(s); hl) {
++                if (const auto box = hl->getSurfaceBoxGlobal(); box)
++                    g_pHyprRenderer->damageBox(box->copy().expand(4));
++            }
++        },
++        nullptr);
++}
++
++static void auroraApplyParentCommitTx(CWLSurfaceResource& parent, SAuroraParentCommitTx& tx) {
++    for (const auto& posEntry : tx.positions) {
++        const auto sub = posEntry.sub.lock();
++        if (!sub || sub->m_parent.lock().get() != &parent)
++            continue;
++        if (sub->m_position == posEntry.pos)
++            continue;
++
++        const auto subSurf = sub->m_surface.lock();
++        if (subSurf)
++            auroraDamageSubsurfaceTreeGlobal(*subSurf);
++
++        sub->m_position = posEntry.pos;
++
++        if (subSurf)
++            auroraDamageSubsurfaceTreeGlobal(*subSurf);
++    }
++
++    std::vector<WP<CWLSubsurfaceResource>> zChangedSubs;
++    if (!tx.zOps.empty()) {
++        std::unordered_map<const CWLSubsurfaceResource*, int> prevZ;
++        std::erase_if(parent.m_subsurfaces, [](const auto& e) { return e.expired(); });
++        for (const auto& subRef : parent.m_subsurfaces) {
++            if (const auto sub = subRef.lock())
++                prevZ[sub.get()] = sub->m_zIndex;
++        }
++
++        for (const auto& op : tx.zOps)
++            auroraApplyPendingZOp(parent, op);
++
++        for (const auto& subRef : parent.m_subsurfaces) {
++            const auto sub = subRef.lock();
++            if (!sub)
++                continue;
++            const auto it = prevZ.find(sub.get());
++            if (it == prevZ.end() || it->second != sub->m_zIndex)
++                zChangedSubs.emplace_back(sub);
++        }
++    }
++
++    if (!tx.childStates.empty()) {
++        std::vector<const CWLSurfaceResource*> guardedSurfaces;
++        guardedSurfaces.reserve(tx.childStates.size());
++        auto& applyingMap = auroraApplyingFromParent();
++        for (const auto& cs : tx.childStates) {
++            if (const auto surf = cs.surface.lock(); surf && auroraIsEffectivelySynced(surf.get())) {
++                applyingMap[surf.get()]++;
++                guardedSurfaces.emplace_back(surf.get());
++            }
++        }
++
++        Hyprutils::Utils::CScopeGuard applyingGuard([&guardedSurfaces] {
++            auto& map = auroraApplyingFromParent();
++            for (const auto* surf : guardedSurfaces) {
++                if (auto it = map.find(surf); it != map.end()) {
++                    if (--it->second <= 0)
++                        map.erase(it);
++                }
++            }
++        });
++
++        // Clear SUBSURFACE_SYNC on all captured child states before calling tryProcess() once per
++        // child surface so multiple commits before one parent commit coalesce via mergeFrom()
++        // instead of overwriting earlier SHM damage.
++        auto&                               syncedMap = auroraSyncedStates();
++        std::vector<SP<CWLSurfaceResource>> surfacesToProcess;
++        std::unordered_set<const CWLSurfaceResource*> queuedSurfaces;
++
++        for (const auto& cs : tx.childStates) {
++            const auto surf = cs.surface.lock();
++            if (!surf || cs.state.expired())
++                continue;
++
++            if (auto it = syncedMap.find(surf.get()); it != syncedMap.end()) {
++                const auto* raw = cs.state.get();
++                std::erase_if(it->second, [raw](const SAuroraSyncedStateEntry& e) { return e.state.expired() || e.state.get() == raw; });
++                if (it->second.empty())
++                    syncedMap.erase(it);
++            }
++
++            cs.state->lockMask &= ~AURORA_LOCK_REASON_SUBSURFACE_SYNC;
++            if (queuedSurfaces.insert(surf.get()).second)
++                surfacesToProcess.emplace_back(surf);
++        }
++
++        for (const auto& surf : surfacesToProcess)
++            surf->m_stateQueue.tryProcess();
++    }
++
++    // Apply restack damage after child commits so SHM updateFrom() cannot wipe it,
++    // and damage the entire moved/restacked subtree.
++    for (const auto& subRef : zChangedSubs) {
++        const auto sub = subRef.lock();
++        if (!sub)
++            continue;
++        const auto subSurf = sub->m_surface.lock();
++        if (!subSurf)
++            continue;
++
++        auroraDamageSubsurfaceTreeGlobal(*subSurf);
++        if (subSurf->m_mapped && auroraIsEffectivelySynced(subSurf.get()) && subSurf->m_current.bufferSize.x > 0 && subSurf->m_current.bufferSize.y > 0)
++            subSurf->m_current.bufferDamage.add(CBox{{}, subSurf->m_current.bufferSize});
++    }
++}
++
++static void auroraCollectEffectivelySyncedSubtree(CWLSurfaceResource& node, std::vector<SP<CWLSurfaceResource>>& out,
++                                                  std::unordered_set<const CWLSurfaceResource*>& visited, bool inSyncedSubtree) {
++    if (!visited.insert(&node).second)
++        return;
++
++    std::erase_if(node.m_subsurfaces, [](const auto& e) { return e.expired(); });
++
++    std::vector<SP<CWLSurfaceResource>> below;
++    std::vector<SP<CWLSurfaceResource>> above;
++    for (const auto& subRef : node.m_subsurfaces) {
++        const auto sub = subRef.lock();
++        if (!sub)
++            continue;
++        if (!inSyncedSubtree && !sub->m_sync)
++            continue;
++        const auto child = sub->m_surface.lock();
++        if (!child)
++            continue;
++        if (sub->m_zIndex < 0)
++            below.emplace_back(child);
++        else
++            above.emplace_back(child);
++    }
++
++    for (const auto& child : below)
++        auroraCollectEffectivelySyncedSubtree(*child, out, visited, true);
++
++    if (const auto self = node.m_self.lock())
++        out.emplace_back(self);
++
++    for (const auto& child : above)
++        auroraCollectEffectivelySyncedSubtree(*child, out, visited, true);
++}
++
++static void auroraUpdateOpaqueUnderlayMemory(CWLSurfaceResource& surf) {
++    if (!surf.m_current.texture || surf.m_current.size.x <= 0.0 || surf.m_current.size.y <= 0.0)
++        return;
++
++    bool fullyOpaque = surf.m_current.texture->m_opaque;
++    if (!fullyOpaque && !surf.m_current.opaque.empty()) {
++        CRegion uncovered{CBox{{0.0, 0.0}, surf.m_current.size}};
++        uncovered.subtract(surf.m_current.opaque);
++        fullyOpaque = uncovered.empty();
++    }
++    if (fullyOpaque) {
++        auroraLastNonUnderlayOpaqueSurfaces().insert(&surf);
++    } else if (auroraLastNonUnderlayOpaqueSurfaces().contains(&surf)) {
++        bool       hasYUVInTree = false;
++        const auto root         = auroraRootSurface(surf);
++        if (root) {
++            root->breadthfirst(
++                [&](SP<CWLSurfaceResource> s, const Vector2D&, void*) {
++                    if (!hasYUVInTree && s && s.get() != &surf && s->m_current.size.x > 0.0 && s->m_current.size.y > 0.0 && auroraSurfaceHasYUVBuffer(s.get()))
++                        hasYUVInTree = true;
++                },
++                nullptr);
++        }
++        if (!hasYUVInTree)
++            auroraLastNonUnderlayOpaqueSurfaces().erase(&surf);
++    }
++}
++
+ void CWLSurfaceResource::commitState(SSurfaceState& state) {
+-    if (!state.updated.all && m_mapped)
++    const bool hasAuroraTx = auroraHasParentCommitTx(&state);
++    if (!state.updated.all && m_mapped && !hasAuroraTx)
+         return;
+ 
++    auto auroraTx = auroraTakeParentCommitTx(&state);
++
+     auto       lastTexture    = m_current.texture;
+     const auto prevBufferSize = m_current.bufferSize;
+     const auto prevScale      = m_current.scale;
+@@ -1343,51 +2172,23 @@ void CWLSurfaceResource::commitState(SSurfaceState& state) {
+             auroraSetTextureOpaqueBlack(m_current.texture.get(), m_current.buffer->m_texture && auroraIsTextureOpaqueBlack(m_current.buffer->m_texture.get()));
+             auroraSetTextureFullyTransparent(m_current.texture.get(), m_current.buffer->m_texture && auroraIsTextureFullyTransparent(m_current.buffer->m_texture.get()));
+         }
+-
+-        if (m_current.size.x > 0.0 && m_current.size.y > 0.0) {
+-            bool fullyOpaque = m_current.texture->m_opaque;
+-            if (!fullyOpaque && !m_current.opaque.empty()) {
+-                CRegion uncovered{CBox{{0.0, 0.0}, m_current.size}};
+-                uncovered.subtract(m_current.opaque);
+-                fullyOpaque = uncovered.empty();
+-            }
+-            if (fullyOpaque) {
+-                auroraLastNonUnderlayOpaqueSurfaces().insert(this);
+-            } else if (auroraLastNonUnderlayOpaqueSurfaces().contains(this)) {
+-                bool       hasYUVInTree = false;
+-                const auto root         = auroraRootSurface(*this);
+-                if (root) {
+-                    root->breadthfirst(
+-                        [&](SP<CWLSurfaceResource> s, const Vector2D&, void*) {
+-                            if (!hasYUVInTree && s && s.get() != this && s->m_current.size.x > 0.0 && s->m_current.size.y > 0.0 && auroraSurfaceHasYUVBuffer(s.get()))
+-                                hasYUVInTree = true;
+-                        },
+-                        nullptr);
+-                }
+-                if (!hasYUVInTree)
+-                    auroraLastNonUnderlayOpaqueSurfaces().erase(this);
+-            }
+-        }
+     }
+ 
+-    if (m_role->role() == SURFACE_ROLE_SUBSURFACE) {
+-        auto subsurface = sc<CSubsurfaceRole*>(m_role.get())->m_subsurface.lock();
+-        if (subsurface->m_sync)
+-            return;
+-
+-        m_events.commit.emit();
+-    } else {
+-        // send commit to all synced surfaces in this tree.
+-        breadthfirst(
+-            [](SP<CWLSurfaceResource> surf, const Vector2D& offset, void* data) {
+-                if (surf->m_role->role() == SURFACE_ROLE_SUBSURFACE) {
+-                    auto subsurface = sc<CSubsurfaceRole*>(surf->m_role.get())->m_subsurface.lock();
+-                    if (!subsurface->m_sync)
+-                        return;
+-                }
+-                surf->m_events.commit.emit();
+-            },
+-            nullptr);
++    if (auroraTx.has_value())
++        auroraApplyParentCommitTx(*this, *auroraTx);
++
++    const bool applyingFromParent = auroraApplyingFromParent().contains(this);
++    if (!applyingFromParent) {
++        // Emit commit for this surface and all effectively-synced descendants in z-order.
++        // Note: if a synced subsurface commits outside parent apply (e.g. a delayed FIFO/timer
++        // unlock after parent already committed), emitting here prevents silently lost damage.
++        std::vector<SP<CWLSurfaceResource>>           toEmit;
++        std::unordered_set<const CWLSurfaceResource*> visited;
++        auroraCollectEffectivelySyncedSubtree(*this, toEmit, visited, auroraIsEffectivelySynced(this));
++        for (const auto& surf : toEmit)
++            auroraUpdateOpaqueUnderlayMemory(*surf);
++        for (const auto& surf : toEmit)
++            surf->m_events.commit.emit();
+     }
+ 
+     // release the buffer if it's synchronous (SHM) as updateSynchronousTexture() has copied the buffer data to a GPU tex
+@@ -1472,7 +2273,7 @@ void CWLSurfaceResource::sortSubsurfaces() {
+         firstNonNegative = m_subsurfaces.size();
+ 
+     for (size_t i = firstNonNegative; i < m_subsurfaces.size(); ++i) {
+-        m_subsurfaces.at(i)->m_zIndex = i - firstNonNegative;
++        m_subsurfaces.at(i)->m_zIndex = sc<int>(i - firstNonNegative) + 1;
+     }
+ 
+     for (int i = 0; i < firstNonNegative; ++i) {
+diff --git a/src/protocols/core/Subcompositor.cpp b/src/protocols/core/Subcompositor.cpp
+index 1eaa528..5626976 100644
+--- a/src/protocols/core/Subcompositor.cpp
++++ b/src/protocols/core/Subcompositor.cpp
+@@ -2,6 +2,12 @@
+ #include "Compositor.hpp"
+ #include <algorithm>
+ 
++void auroraSubsurfaceSetPendingPosition(CWLSubsurfaceResource* sub, const Vector2D& pos);
++void auroraSubsurfaceQueueZOrder(CWLSurfaceResource* parent, SP<CWLSubsurfaceResource> sub, SP<CWLSurfaceResource> target, bool above);
++void auroraSubsurfaceOnDesync(CWLSubsurfaceResource* sub);
++void auroraSubsurfaceOnDestroy(CWLSubsurfaceResource* sub);
++void auroraSubsurfaceMarkAncestorsPlacementPending(CWLSurfaceResource* parent);
++
+ CWLSubsurfaceResource::CWLSubsurfaceResource(SP<CWlSubsurface> resource_, SP<CWLSurfaceResource> surface_, SP<CWLSurfaceResource> parent_) :
+     m_surface(surface_), m_parent(parent_), m_resource(resource_) {
+     if UNLIKELY (!good())
+@@ -11,74 +17,40 @@ CWLSubsurfaceResource::CWLSubsurfaceResource(SP<CWlSubsurface> resource_, SP<CWL
+     m_resource->setDestroy([this](CWlSubsurface* r) { destroy(); });
+ 
+     m_resource->setSetPosition([this](CWlSubsurface* r, int32_t x, int32_t y) {
+-        m_position = {x, y};
++        auroraSubsurfaceSetPendingPosition(this, Vector2D{x, y});
+         markPlacementPending();
+     });
+ 
+-    m_resource->setSetDesync([this](CWlSubsurface* r) { m_sync = false; });
++    m_resource->setSetDesync([this](CWlSubsurface* r) {
++        m_sync = false;
++        auroraSubsurfaceOnDesync(this);
++    });
+     m_resource->setSetSync([this](CWlSubsurface* r) { m_sync = true; });
+ 
+-    m_resource->setPlaceAbove([this](CWlSubsurface* r, wl_resource* surf) {
+-        auto SURF = CWLSurfaceResource::fromResource(surf);
++    auto queueZOrder = [this](CWlSubsurface* r, wl_resource* surf, bool above) {
++        auto SURF   = surf ? CWLSurfaceResource::fromResource(surf) : nullptr;
++        auto PARENT = m_parent.lock();
+ 
+-        if (!m_parent)
++        if (!PARENT)
+             return;
+ 
+-        std::erase_if(m_parent->m_subsurfaces, [this](const auto& e) { return e == m_self || !e; });
+-
+-        std::ranges::for_each(m_parent->m_subsurfaces, [](const auto& e) { e->m_zIndex *= 2; });
++        std::erase_if(PARENT->m_subsurfaces, [](const auto& e) { return e.expired(); });
+ 
+-        auto it = std::ranges::find_if(m_parent->m_subsurfaces, [SURF](const auto& s) { return s->m_surface == SURF; });
++        const bool isSibling = SURF && std::ranges::any_of(PARENT->m_subsurfaces, [&SURF](const auto& s) { return s && s->m_surface == SURF; });
+ 
+-        if ((it == m_parent->m_subsurfaces.end() && m_parent != SURF) || SURF == m_surface) {
++        if (!SURF || (!isSibling && PARENT != SURF) || SURF == m_surface.lock()) {
+             // protocol error, this is not a valid surface
+-            r->error(WL_SUBSURFACE_ERROR_BAD_SURFACE, "Invalid surface in placeAbove");
++            r->error(WL_SUBSURFACE_ERROR_BAD_SURFACE, above ? "Invalid surface in placeAbove" : "Invalid surface in placeBelow");
+             return;
+         }
+ 
+-        if (it == m_parent->m_subsurfaces.end()) {
+-            // parent surface
+-            m_parent->m_subsurfaces.emplace_back(m_self);
+-            m_zIndex = 1;
+-        } else {
+-            m_zIndex = (*it)->m_zIndex + 1;
+-            m_parent->m_subsurfaces.emplace_back(m_self);
+-        }
+-
+-        m_parent->sortSubsurfaces();
++        if (auto self = m_self.lock())
++            auroraSubsurfaceQueueZOrder(PARENT.get(), self, SURF, above);
+         markPlacementPending();
+-    });
+-
+-    m_resource->setPlaceBelow([this](CWlSubsurface* r, wl_resource* surf) {
+-        auto SURF = CWLSurfaceResource::fromResource(surf);
+-
+-        if (!m_parent)
+-            return;
+-
+-        std::erase_if(m_parent->m_subsurfaces, [this](const auto& e) { return e == m_self || !e; });
+-
+-        std::ranges::for_each(m_parent->m_subsurfaces, [](const auto& e) { e->m_zIndex *= 2; });
++    };
+ 
+-        auto it = std::ranges::find_if(m_parent->m_subsurfaces, [SURF](const auto& s) { return s->m_surface == SURF; });
+-
+-        if ((it == m_parent->m_subsurfaces.end() && m_parent != SURF) || SURF == m_surface) {
+-            // protocol error, this is not a valid surface
+-            r->error(WL_SUBSURFACE_ERROR_BAD_SURFACE, "Invalid surface in placeBelow");
+-            return;
+-        }
+-
+-        if (it == m_parent->m_subsurfaces.end()) {
+-            // parent
+-            m_parent->m_subsurfaces.emplace_back(m_self);
+-            m_zIndex = -1;
+-        } else {
+-            m_zIndex = (*it)->m_zIndex - 1;
+-            m_parent->m_subsurfaces.emplace_back(m_self);
+-        }
+-
+-        m_parent->sortSubsurfaces();
+-        markPlacementPending();
+-    });
++    m_resource->setPlaceAbove([queueZOrder](CWlSubsurface* r, wl_resource* surf) { queueZOrder(r, surf, true); });
++    m_resource->setPlaceBelow([queueZOrder](CWlSubsurface* r, wl_resource* surf) { queueZOrder(r, surf, false); });
+ 
+     m_listeners.commitSurface = m_surface->m_events.commit.listen([this] {
+         if (m_surface->m_current.texture && !m_surface->m_mapped) {
+@@ -96,6 +68,7 @@ CWLSubsurfaceResource::CWLSubsurfaceResource(SP<CWlSubsurface> resource_, SP<CWL
+ }
+ 
+ CWLSubsurfaceResource::~CWLSubsurfaceResource() {
++    auroraSubsurfaceOnDestroy(this);
+     unlinkFromParent();
+     m_events.destroy.emit();
+     if (m_surface)
+@@ -103,6 +76,7 @@ CWLSubsurfaceResource::~CWLSubsurfaceResource() {
+ }
+ 
+ void CWLSubsurfaceResource::destroy() {
++    auroraSubsurfaceOnDestroy(this);
+     unlinkFromParent();
+ 
+     if (m_surface && m_surface->m_mapped) {
+@@ -114,8 +88,10 @@ void CWLSubsurfaceResource::destroy() {
+ }
+ 
+ void CWLSubsurfaceResource::markPlacementPending() {
+-    if (m_parent)
+-        m_parent->m_pending.updated.bits.subsurfacePlacement = true;
++    if (auto parent = m_parent.lock()) {
++        parent->m_pending.updated.bits.subsurfacePlacement = true;
++        auroraSubsurfaceMarkAncestorsPlacementPending(parent.get());
++    }
+ }
+ 
+ void CWLSubsurfaceResource::unlinkFromParent() {
+@@ -224,6 +200,12 @@ CWLSubcompositorResource::CWLSubcompositorResource(SP<CWlSubcompositor> resource
+ 
+         RESOURCE->m_self = RESOURCE;
+         SURF->m_role     = makeShared<CSubsurfaceRole>(RESOURCE);
++        int maxZ         = 0;
++        for (const auto& existingRef : PARENT->m_subsurfaces) {
++            if (const auto existing = existingRef.lock())
++                maxZ = std::max(maxZ, existing->m_zIndex);
++        }
++        RESOURCE->m_zIndex = maxZ + 1;
+         PARENT->m_subsurfaces.emplace_back(RESOURCE);
+ 
+         LOG(Log::DEBUG, "New wl_subsurface with id {} at {:x}", id, (uintptr_t)RESOURCE.get());
+diff --git a/src/protocols/types/SurfaceState.cpp b/src/protocols/types/SurfaceState.cpp
+index 4605a64..1160535 100644
+--- a/src/protocols/types/SurfaceState.cpp
++++ b/src/protocols/types/SurfaceState.cpp
+@@ -56,15 +56,27 @@ CRegion SSurfaceState::effectiveInputRegion() const {
+ }
+ 
+ void SSurfaceState::updateSynchronousTexture(SP<Render::ITexture> lastTexture) {
++    if (buffer && buffer->m_texture) {
++        // Immutable synchronous buffers (e.g. CSinglePixelBuffer) own an exact 1x1 GPU texture
++        // with accurate m_opaque and Aurora solid/transparent metadata. Reuse it directly so
++        // empty or viewport-rounded damage never leaves stale pixels or opacity on a reused texture.
++        texture = buffer->m_texture;
++        return;
++    }
++
+     auto [dataPtr, fmt, size] = buffer->beginDataPtr(0);
+     if (dataPtr) {
+         auto drmFmt = NFormatUtils::shmToDRM(fmt);
+         auto stride = bufferSize.y ? size / bufferSize.y : 0;
+-        if (lastTexture && lastTexture->m_isSynchronous && lastTexture->m_size == bufferSize) {
+-            texture = lastTexture;
+-            texture->update(drmFmt, dataPtr, stride, accumulateBufferDamage());
++        if (lastTexture && lastTexture->m_isSynchronous && lastTexture->m_size == bufferSize && lastTexture->m_opaque == buffer->m_opaque &&
++            (lastTexture->m_drmFormat == 0 || lastTexture->m_drmFormat == drmFmt)) {
++            texture     = lastTexture;
++            CRegion dmg = accumulateBufferDamage();
++            if (dmg.empty() && bufferSize.x == 1 && bufferSize.y == 1)
++                dmg = CBox{{}, bufferSize};
++            texture->update(drmFmt, dataPtr, stride, dmg);
+         } else
+-            texture = g_pHyprRenderer->createTexture(drmFmt, dataPtr, stride, bufferSize);
++            texture = g_pHyprRenderer->createTexture(drmFmt, dataPtr, stride, bufferSize, false, buffer->m_opaque);
+     }
+     buffer->endDataPtr();
+ }
+diff --git a/src/protocols/types/SurfaceStateQueue.cpp b/src/protocols/types/SurfaceStateQueue.cpp
+index efb3e98..54e8c0c 100644
+--- a/src/protocols/types/SurfaceStateQueue.cpp
++++ b/src/protocols/types/SurfaceStateQueue.cpp
+@@ -3,15 +3,25 @@
+ #include "../PresentationTime.hpp"
+ #include "SurfaceState.hpp"
+ 
++void auroraOnSurfaceStateDestroyed(const SSurfaceState* state);
++void auroraOnSurfaceStateMerged(const SSurfaceState* dst, const SSurfaceState* src);
++void auroraOnSurfaceQueueFenceUnlocked();
++void auroraOnSurfaceQueueMutated();
++
+ CSurfaceStateQueue::CSurfaceStateQueue(WP<CWLSurfaceResource> surf) : m_surface(std::move(surf)) {}
+ 
+ void CSurfaceStateQueue::clear() {
+-    for (const auto& state : m_queue) {
+-        state->cancelFenceWaiter();
+-        PROTO::presentation->discardFeedbacks(state->presentationFeedbacks);
++    auto oldQueue = std::move(m_queue);
++    m_queue.clear();
++
++    for (auto it = oldQueue.rbegin(); it != oldQueue.rend(); ++it) {
++        (*it)->cancelFenceWaiter();
++        PROTO::presentation->discardFeedbacks((*it)->presentationFeedbacks);
++        auroraOnSurfaceStateDestroyed(it->get());
+     }
+ 
+-    m_queue.clear();
++    oldQueue.clear();
++    auroraOnSurfaceQueueMutated();
+ }
+ 
+ WP<SSurfaceState> CSurfaceStateQueue::enqueue(UP<SSurfaceState>&& state) {
+@@ -23,10 +33,15 @@ void CSurfaceStateQueue::dropState(const WP<SSurfaceState>& state) {
+     if (it == m_queue.end())
+         return;
+ 
+-    (*it)->cancelFenceWaiter();
+-    PROTO::presentation->discardFeedbacks((*it)->presentationFeedbacks);
+-
++    auto dropped = std::move(*it);
+     m_queue.erase(it);
++
++    dropped->cancelFenceWaiter();
++    PROTO::presentation->discardFeedbacks(dropped->presentationFeedbacks);
++    auroraOnSurfaceStateDestroyed(dropped.get());
++    dropped.reset();
++
++    auroraOnSurfaceQueueMutated();
+ }
+ 
+ void CSurfaceStateQueue::lock(const WP<SSurfaceState>& weakState, eLockReason reason) {
+@@ -46,6 +61,8 @@ void CSurfaceStateQueue::unlock(const WP<SSurfaceState>& state, eLockReason reas
+ 
+     it->get()->lockMask &= ~reason;
+     tryProcess();
++    if ((reason & (LOCK_REASON_FENCE | LOCK_REASON_TIMER)) != LOCK_REASON_NONE)
++        auroraOnSurfaceQueueFenceUnlocked();
+ }
+ 
+ void CSurfaceStateQueue::unlockFence(const WP<SSurfaceState>& state) {
+@@ -62,6 +79,7 @@ void CSurfaceStateQueue::unlockFence(const WP<SSurfaceState>& state) {
+     }
+ 
+     tryProcess();
++    auroraOnSurfaceQueueFenceUnlocked();
+ }
+ 
+ void CSurfaceStateQueue::unlockFirst(eLockReason reason) {
+@@ -92,6 +110,10 @@ auto CSurfaceStateQueue::find(const WP<SSurfaceState>& state) -> std::deque<UP<S
+ 
+ void CSurfaceStateQueue::tryProcess() {
+     while (!m_queue.empty()) {
++        auto surf = m_surface.lock();
++        if (!surf)
++            break;
++
+         auto& front = m_queue.front();
+ 
+         if (front->isLocked())
+@@ -99,13 +121,16 @@ void CSurfaceStateQueue::tryProcess() {
+ 
+         auto next = std::next(m_queue.begin());
+         if (next != m_queue.end() && !(*next)->isLocked()) {
++            auroraOnSurfaceStateMerged(front.get(), next->get());
+             front->mergeFrom(**next);
+             (*next)->cancelFenceWaiter();
+             m_queue.erase(next);
+             continue;
+         }
+ 
+-        m_surface->commitState(*front);
++        auto current = std::move(m_queue.front());
+         m_queue.pop_front();
++        surf->commitState(*current);
++        auroraOnSurfaceStateDestroyed(current.get());
+     }
+ }
+diff --git a/src/render/ElementRenderer.cpp b/src/render/ElementRenderer.cpp
+index f7e0e39..a343db0 100644
+--- a/src/render/ElementRenderer.cpp
++++ b/src/render/ElementRenderer.cpp
+@@ -117,14 +117,14 @@ void IElementRenderer::calculateUVForSurface(CRenderContext& ctx, PHLWINDOW pWin
+             if (!SCALE_UNAWARE || MONITOR_WL_SCALE == 1) {
+                 if (*PEXPANDEDGES && !SCALE_UNAWARE && (RATIO.x > 1 || RATIO.y > 1)) {
+                     const auto FIX = RATIO.clamp(Vector2D{1, 1}, Vector2D{1000000, 1000000});
+-                    uvBR           = uvBR * FIX;
++                    uvBR           = uvTL + (uvBR - uvTL) * FIX;
+                 }
+ 
+                 // FIXME: probably do this for in anims on all views...
+                 const auto SHOULD_SKIP = !pWindow || pWindow->presentation().animatingIn();
+                 if (!SHOULD_SKIP && (RATIO.x < 1 || RATIO.y < 1)) {
+                     const auto FIX = RATIO.clamp(Vector2D{0.0001, 0.0001}, Vector2D{1, 1});
+-                    uvBR           = uvBR * FIX;
++                    uvBR           = uvTL + (uvBR - uvTL) * FIX;
+                 }
+             }
+         }
+diff --git a/src/render/Renderer.cpp b/src/render/Renderer.cpp
+index 15ae474..98005f4 100644
+--- a/src/render/Renderer.cpp
++++ b/src/render/Renderer.cpp
+@@ -321,7 +321,7 @@ IHyprRenderer::IHyprRenderer() {
+ 
+                 w->wlSurface()->resource()->breadthfirst(
+                     [](SP<CWLSurfaceResource> surf, const Vector2D& offset, void* data) {
+-                        surf->m_stateQueue.unlockFirst(LOCK_REASON_FENCE | LOCK_REASON_FIFO | LOCK_REASON_TIMER);
++                        surf->m_stateQueue.unlockFirst(LOCK_REASON_FIFO | LOCK_REASON_TIMER);
+                         surf->presentFeedback(Time::steadyNow(), Desktop::focusState()->monitor(), true);
+                     },
+                     nullptr);
+@@ -969,9 +969,12 @@ void IHyprRenderer::renderWindow(CRenderContext& ctx, PHLWINDOW pWindow, PHLMONI
+             renderdata.blur = false;
+         }
+ 
++        const int  windowRounding  = renderdata.rounding;
++        const bool windowDontRound = renderdata.dontRound;
++
+         renderdata.surfaceCounter = 0;
+         pWindow->wlSurface()->resource()->breadthfirst(
+-            [this, &ctx, &renderdata, &pWindow, &pMonitor](SP<CWLSurfaceResource> s, const Vector2D& offset, void* data) {
++            [&ctx, &renderdata, &pWindow, &pMonitor, windowRounding, windowDontRound](SP<CWLSurfaceResource> s, const Vector2D& offset, void* data) {
+                 if (!s->m_current.texture)
+                     return;
+ 
+@@ -1000,15 +1003,56 @@ void IHyprRenderer::renderWindow(CRenderContext& ctx, PHLWINDOW pWindow, PHLMONI
+                     return;
+                 }
+ 
++                const bool isMain      = s == pWindow->wlSurface()->resource();
+                 renderdata.localPos    = offset;
+                 renderdata.texture     = s->m_current.texture;
+                 renderdata.surface     = s;
+-                renderdata.mainSurface = s == pWindow->wlSurface()->resource();
++                renderdata.mainSurface = isMain;
++                renderdata.rounding    = windowRounding;
++                renderdata.dontRound   = windowDontRound;
++
++                if (!isMain && !windowDontRound && windowRounding > 0 && pMonitor && pMonitor->m_scale > 0.f) {
++                    double subW = std::max(sc<double>(s->m_current.size.x), 2.0);
++                    double subH = std::max(sc<double>(s->m_current.size.y), 2.0);
++                    if (pWindow->sizeAnimation()->isBeingAnimated() && renderdata.squishOversized) {
++                        const auto REPORTED = pWindow->backend().reportedSize();
++                        if (REPORTED.x != 0 && REPORTED.y != 0) {
++                            const auto REALSIZE = pWindow->size(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
++                            subW                = (subW / REPORTED.x) * REALSIZE.x;
++                            subH                = (subH / REPORTED.y) * REALSIZE.y;
++                        }
++                    }
++                    if (renderdata.squishOversized) {
++                        if (offset.x + subW > renderdata.w)
++                            subW = renderdata.w - offset.x;
++                        if (offset.y + subH > renderdata.h)
++                            subH = renderdata.h - offset.y;
++                    }
++
++                    const double r  = sc<double>(windowRounding) / pMonitor->m_scale;
++                    const double x1 = offset.x;
++                    const double y1 = offset.y;
++                    const double x2 = offset.x + subW;
++                    const double y2 = offset.y + subH;
++
++                    const bool hitsLeft   = x1 < r && x2 > 0.0;
++                    const bool hitsRight  = x2 > renderdata.w - r && x1 < renderdata.w;
++                    const bool hitsTop    = y1 < r && y2 > 0.0;
++                    const bool hitsBottom = y2 > renderdata.h - r && y1 < renderdata.h;
++
++                    if (!((hitsLeft || hitsRight) && (hitsTop || hitsBottom))) {
++                        renderdata.rounding  = 0;
++                        renderdata.dontRound = true;
++                    }
++                }
++
+                 addPassElement(ctx, makeUnique<CSurfacePassElement>(renderdata));
+                 renderdata.surfaceCounter++;
+             },
+             nullptr);
+ 
++        renderdata.rounding           = windowRounding;
++        renderdata.dontRound          = windowDontRound;
+         renderdata.useNearestNeighbor = false;
+ 
+         if (renderdata.decorate) {

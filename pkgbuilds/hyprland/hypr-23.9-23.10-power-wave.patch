@@ -1,0 +1,3159 @@
+diff --git a/src/animation/AnimationManager.cpp b/src/animation/AnimationManager.cpp
+index 321c074..7967083 100644
+--- a/src/animation/AnimationManager.cpp
++++ b/src/animation/AnimationManager.cpp
+@@ -17,7 +17,9 @@
+ #include <hyprgraphics/color/Color.hpp>
+ #include <hyprutils/animation/AnimatedVariable.hpp>
+ #include <hyprutils/animation/AnimationManager.hpp>
++#include <algorithm>
+ #include <cmath>
++#include <cstdint>
+ 
+ using namespace Animation;
+ 
+@@ -33,8 +35,27 @@ static int wlTick(SP<CEventLoopTimer> self, void* data) {
+     return 0;
+ }
+ 
++static int64_t auroraAnimationFramePeriodUs() {
++    float maxHz = 0.f;
++    if (State::monitorState()) {
++        for (const auto& mon : State::monitorState()->monitors()) {
++            if (!mon || !mon->m_enabled || !mon->m_output)
++                continue;
++            if (mon->m_refreshRate > maxHz)
++                maxHz = mon->m_refreshRate;
++        }
++    }
++
++    if (maxHz < 30.f)
++        maxHz = 60.f;
++    else if (maxHz > 500.f)
++        maxHz = 500.f;
++
++    return std::max<int64_t>(2000, sc<int64_t>(std::floor(1000000.0 / sc<double>(maxHz))));
++}
++
+ CHyprAnimationManager::CHyprAnimationManager() {
+-    m_animationTimer = makeShared<CEventLoopTimer>(std::chrono::microseconds(500), wlTick, nullptr);
++    m_animationTimer = makeShared<CEventLoopTimer>(std::nullopt, wlTick, nullptr);
+     if (g_pEventLoopManager) // null in --verify-config mode
+         g_pEventLoopManager->addTimer(m_animationTimer);
+ 
+@@ -342,13 +363,26 @@ void CHyprAnimationManager::frameTick() {
+     const bool MANUALTICK = m_manualTickRequested;
+     m_manualTickRequested = false;
+ 
+-    if (!MANUALTICK && !shouldTickForNext())
++    const auto disarmTimer = [this] {
++        m_tickScheduled = false;
++        if (m_animationTimer && g_pEventLoopManager && m_animationTimer->armed())
++            m_animationTimer->updateTimeout(std::nullopt);
++    };
++
++    if (!MANUALTICK && !shouldTickForNext()) {
++        disarmTimer();
+         return;
++    }
+ 
+-    if UNLIKELY (!g_pCompositor->m_sessionActive || !std::ranges::any_of(State::monitorState()->monitors(), [](const auto& mon) { return mon->m_enabled && mon->m_output; }))
++    if UNLIKELY (!g_pCompositor->m_sessionActive || !std::ranges::any_of(State::monitorState()->monitors(), [](const auto& mon) { return mon->m_enabled && mon->m_output; })) {
++        disarmTimer();
+         return;
++    }
+ 
+-    if (!m_lastTickValid || m_lastTickTimer.getMillis() >= 1.0f) {
++    const int64_t periodUs  = auroraAnimationFramePeriodUs();
++    const float   minTickMs = std::max(1.0f, (sc<float>(periodUs) / 1000.0f) * 0.65f);
++
++    if (!m_lastTickValid || m_lastTickTimer.getMillis() >= minTickMs) {
+         m_lastTickTimer.reset();
+         m_lastTickValid = true;
+ 
+@@ -359,6 +393,8 @@ void CHyprAnimationManager::frameTick() {
+ 
+     if (m_manualTickRequested || shouldTickForNext())
+         scheduleTick();
++    else
++        disarmTimer();
+ }
+ 
+ void CHyprAnimationManager::requestTick() {
+@@ -377,7 +413,18 @@ void CHyprAnimationManager::scheduleTick() {
+         return;
+     }
+ 
+-    m_animationTimer->updateTimeout(std::chrono::milliseconds(1));
++    const int64_t periodUs = auroraAnimationFramePeriodUs();
++    int64_t       targetUs = 1000;
++    if (m_lastTickValid) {
++        const auto    elapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(Time::steadyNow() - m_lastTickTimer.chrono()).count();
++        const int64_t remUs     = periodUs + 500 - elapsedUs;
++        targetUs                = remUs <= 1000 ? 1000 : remUs;
++    }
++
++    if (m_animationTimer->armed() && std::abs(m_animationTimer->leftUs() - sc<float>(targetUs)) <= 500.f)
++        return;
++
++    m_animationTimer->updateTimeout(std::chrono::microseconds(targetUs));
+ }
+ 
+ void CHyprAnimationManager::onTicked() {
+@@ -387,6 +434,8 @@ void CHyprAnimationManager::onTicked() {
+ void CHyprAnimationManager::resetTickState() {
+     m_lastTickValid = false;
+     m_tickScheduled = false;
++    if (m_animationTimer && g_pEventLoopManager && m_animationTimer->armed())
++        m_animationTimer->updateTimeout(std::nullopt);
+ }
+ 
+ std::string CHyprAnimationManager::styleValidInConfigVar(const std::string& config, const std::string& style) {
+diff --git a/src/config/shared/actions/ConfigActions.cpp b/src/config/shared/actions/ConfigActions.cpp
+index 69adc22..f35d115 100644
+--- a/src/config/shared/actions/ConfigActions.cpp
++++ b/src/config/shared/actions/ConfigActions.cpp
+@@ -322,6 +322,7 @@ ActionResult Actions::pinWindow(eTogglableAction action, std::optional<PHLWINDOW
+     window->stateTracker().scheduleUpdate();
+     window->updateFullscreenInputState();
+     *window->presentation().alpha(Desktop::View::WINDOW_ALPHA_FULLSCREEN) = window->isBlockedByFullscreen() ? 0.F : 1.F;
++    Desktop::globalWindowController()->updateSuspendedStates();
+ 
+     LAYOUTTARGET->assignToSpace(TARGETWORKSPACE->space());
+     window->m_ruleApplicator->propertiesChanged(Desktop::Rule::RULE_PROP_PINNED);
+diff --git a/src/desktop/state/FocusState.cpp b/src/desktop/state/FocusState.cpp
+index b3a2070..056a3a1 100644
+--- a/src/desktop/state/FocusState.cpp
++++ b/src/desktop/state/FocusState.cpp
+@@ -1,4 +1,5 @@
+ #include "FocusState.hpp"
++#include "GlobalWindowController.hpp"
+ #include "../view/window/WindowFullscreenPolicy.hpp"
+ #include "../view/window/WindowGroupMembership.hpp"
+ #include "../view/window/Window.hpp"
+@@ -42,6 +43,7 @@ static SFullscreenWorkspaceFocusResult onFullscreenWorkspaceFocusWindow(PHLWINDO
+         // if the window is floating, just bring it to the top
+         pWindow->fullscreenPolicy().setAllowedOverFullscreen(true);
+         pWindow->updateFullscreenInputState();
++        Desktop::globalWindowController()->updateSuspendedStates();
+         Animation::Workspace::setFullscreenFloatingFade(pWindow, 1.F);
+         g_pHyprRenderer->damageWindow(pWindow);
+         return {};
+@@ -151,6 +153,7 @@ void CFocusState::rawWindowFocus(PHLWINDOW pWindow, eFocusReason reason, SP<CWLS
+         m_focusSurface.reset();
+ 
+         g_pInputManager->recheckIdleInhibitorStatus();
++        Desktop::globalWindowController()->updateSuspendedStates();
+         return;
+     }
+ 
+@@ -226,6 +229,8 @@ void CFocusState::rawWindowFocus(PHLWINDOW pWindow, eFocusReason reason, SP<CWLS
+ 
+     if (pWindow->grouping().group())
+         pWindow->deactivateGroupMembers();
++
++    Desktop::globalWindowController()->updateSuspendedStates();
+ }
+ 
+ void CFocusState::rawSurfaceFocus(SP<CWLSurfaceResource> pSurface, PHLWINDOW pWindowOwner) {
+diff --git a/src/desktop/state/GlobalWindowController.cpp b/src/desktop/state/GlobalWindowController.cpp
+index 27e4d54..34dc45b 100644
+--- a/src/desktop/state/GlobalWindowController.cpp
++++ b/src/desktop/state/GlobalWindowController.cpp
+@@ -1,7 +1,9 @@
+ #include "GlobalWindowController.hpp"
+ 
++#include "FocusState.hpp"
+ #include "WindowState.hpp"
+ #include "../view/window/Window.hpp"
++#include "../view/window/WindowFullscreenPolicy.hpp"
+ #include "../view/window/WindowGroupMembership.hpp"
+ #include "../view/window/WindowPresentation.hpp"
+ #include "../view/Group.hpp"
+@@ -10,6 +12,30 @@
+ #include "../../layout/target/Target.hpp"
+ #include "../../managers/fullscreen/FullscreenController.hpp"
+ 
++bool auroraIsWindowScreenshared(const PHLWINDOW& w);
++void auroraSyncANRTimer();
++
++bool auroraIsWindowSuspended(const PHLWINDOW& w) {
++    if (!w || !w->mapped())
++        return true;
++
++    if (w->isHidden() || !w->m_workspace || !w->m_workspace->visible())
++        return true;
++
++    const auto focusedWindow = Desktop::focusState() ? Desktop::focusState()->window() : nullptr;
++
++    if (!(w->m_state & Desktop::View::WINDOW_STATE_PINNED) && !w->isAllowedOverFullscreen() &&
++        (!focusedWindow || w != focusedWindow) && (!w->m_ruleApplicator || !w->m_ruleApplicator->renderUnfocused().valueOrDefault()) &&
++        !auroraIsWindowScreenshared(w)) {
++        const auto fsWin = Fullscreen::controller()->getFullscreenWindow(w->m_workspace, true);
++        if (fsWin && fsWin != w && fsWin->mapped() && !fsWin->isHidden() &&
++            Fullscreen::controller()->getFullscreenModes(fsWin).internal == Fullscreen::FSMODE_FULLSCREEN)
++            return true;
++    }
++
++    return false;
++}
++
+ using namespace Desktop;
+ 
+ UP<CGlobalWindowController>& Desktop::globalWindowController() {
+@@ -31,8 +57,9 @@ void CGlobalWindowController::updateSuspendedStates() const {
+         if (!w->mapped())
+             continue;
+ 
+-        w->setSuspended(w->isHidden() || !w->m_workspace || !w->m_workspace->visible());
++        w->setSuspended(auroraIsWindowSuspended(w));
+     }
++    auroraSyncANRTimer();
+ }
+ 
+ void CGlobalWindowController::moveWindowToWorkspace(PHLWINDOW pWindow, PHLWORKSPACE pWorkspace) const {
+diff --git a/src/desktop/state/WindowState.cpp b/src/desktop/state/WindowState.cpp
+index b99c124..63d7feb 100644
+--- a/src/desktop/state/WindowState.cpp
++++ b/src/desktop/state/WindowState.cpp
+@@ -1,4 +1,5 @@
+ #include "WindowState.hpp"
++#include "GlobalWindowController.hpp"
+ #include "../../event/EventBus.hpp"
+ #include "../../render/Renderer.hpp"
+ #include "../view/window/Window.hpp"
+@@ -55,6 +56,7 @@ void CWindowState::moveToZ(PHLWINDOW w, bool top) {
+     w->fullscreenPolicy().setAllowedOverFullscreen(top);
+     w->updateFullscreenInputState();
+     *w->presentation().alpha(View::WINDOW_ALPHA_FULLSCREEN) = w->isBlockedByFullscreen() ? 0.F : 1.F;
++    Desktop::globalWindowController()->updateSuspendedStates();
+ 
+     if (w == (top ? m_windows.back() : m_windows.front()))
+         return;
+diff --git a/src/desktop/view/window/Window.cpp b/src/desktop/view/window/Window.cpp
+index 3a9a249..eaaa306 100644
+--- a/src/desktop/view/window/Window.cpp
++++ b/src/desktop/view/window/Window.cpp
+@@ -1705,6 +1705,7 @@ void CWindow::mapWindow() {
+ 
+     if (m_workspace)
+         m_workspace->updateWindows();
++    Desktop::globalWindowController()->updateSuspendedStates();
+ 
+     m_stateTracker->start();
+     Event::bus()->m_events.window.openLate.emit(m_self.lock());
+diff --git a/src/layout/algorithm/tiled/scrolling/ScrollingFullscreenHandler.cpp b/src/layout/algorithm/tiled/scrolling/ScrollingFullscreenHandler.cpp
+index d90b5a9..b0fe3db 100644
+--- a/src/layout/algorithm/tiled/scrolling/ScrollingFullscreenHandler.cpp
++++ b/src/layout/algorithm/tiled/scrolling/ScrollingFullscreenHandler.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include "../../../../animation/WorkspaceAnimationController.hpp"
+ 
++#include "../../../../desktop/state/GlobalWindowController.hpp"
+ #include "../../../../desktop/state/LayerState.hpp"
+ #include "../../../../desktop/state/WindowState.hpp"
+ #include "../../../../desktop/view/window/WindowFullscreenPolicy.hpp"
+@@ -210,6 +211,7 @@ eFullscreenRequestResult CScrollingFullscreenHandler::requestFullscreen(const SF
+         m_scrollingAlgorithm->m_scrollingData->centerOrFitCol(currentCol);
+ 
+         setTargetFullscreenModeInternal(TARGET, FSMODE_FULLSCREEN);
++        Desktop::globalWindowController()->updateSuspendedStates();
+ 
+         return FULLSCREEN_REQUEST_LAYOUT_HANDLED;
+ 
+@@ -243,6 +245,7 @@ eFullscreenRequestResult CScrollingFullscreenHandler::requestFullscreen(const SF
+         m_scrollingAlgorithm->m_scrollingData->centerOrFitCol(currentCol);
+ 
+         setTargetFullscreenModeInternal(TARGET, FSMODE_MAXIMIZED);
++        Desktop::globalWindowController()->updateSuspendedStates();
+ 
+         return FULLSCREEN_REQUEST_LAYOUT_HANDLED;
+     }
+@@ -254,6 +257,7 @@ eFullscreenRequestResult CScrollingFullscreenHandler::requestFullscreen(const SF
+     // UnFS target
+     setTargetFullscreenModeInternal(TARGET, FSMODE_NONE);
+     m_scrollingAlgorithm->m_scrollingData->centerOrFitCol(currentCol);
++    Desktop::globalWindowController()->updateSuspendedStates();
+     return (REQUESTED_MODE == FSMODE_NONE && !isFullscreen(TARGET, std::nullopt, std::nullopt)) ? FULLSCREEN_REQUEST_LAYOUT_HANDLED : FULLSCREEN_REQUEST_FAILED;
+ }
+ 
+@@ -667,6 +671,7 @@ void CScrollingFullscreenHandler::sScrollingDataRecalculateHelper(const SP<Layou
+         }
+     }
+     Config::monitorRuleMgr()->ensureVRR(MONITOR);
++    Desktop::globalWindowController()->updateSuspendedStates();
+ 
+     /*
+         Updating window visibility states, animation, prev covering FS window info
+diff --git a/src/managers/ANRManager.cpp b/src/managers/ANRManager.cpp
+index f23e9d6..bccd332 100644
+--- a/src/managers/ANRManager.cpp
++++ b/src/managers/ANRManager.cpp
+@@ -1,20 +1,55 @@
+ #include "ANRManager.hpp"
+ 
++#include "../Compositor.hpp"
+ #include "../helpers/fs/FsUtils.hpp"
+ #include "../debug/log/Logger.hpp"
+ #include "../macros.hpp"
++#include "../desktop/state/FocusState.hpp"
+ #include "../desktop/state/WindowState.hpp"
+ #include "../desktop/view/window/Window.hpp"
+ #include "../desktop/view/window/WindowPresentation.hpp"
++#include "../workspace/HLWorkspace.hpp"
+ #include "./eventLoop/EventLoopManager.hpp"
+ #include "../config/ConfigValue.hpp"
+ #include "../i18n/Engine.hpp"
+ #include "../event/EventBus.hpp"
++#include "../output/Monitor.hpp"
+ #include "../workspace/query/Query.hpp"
+ 
++#include <functional>
++#include <utility>
++
+ using namespace Hyprutils::OS;
+ 
+-static constexpr auto TIMER_TIMEOUT = std::chrono::milliseconds(1500);
++static constexpr auto                                       TIMER_TIMEOUT = std::chrono::milliseconds(1500);
++static std::pair<const CANRManager*, std::function<void()>> s_auroraANRSync;
++static std::vector<CHyprSignalListener>                     s_auroraANRListeners;
++
++extern bool auroraIsWindowSuspended(const PHLWINDOW& w);
++
++static bool auroraWindowEligibleForANR(const PHLWINDOW& w, const PHLWINDOW& focusedWindow) {
++    if (!w || !w->mapped())
++        return false;
++
++    if (auroraIsWindowSuspended(w))
++        return false;
++
++    if (!((w->m_workspace && w->m_workspace->visible()) || (focusedWindow && w == focusedWindow)))
++        return false;
++
++    if (const auto mon = w->m_monitor.lock(); mon && !mon->m_dpmsStatus)
++        return false;
++
++    return true;
++}
++
++void auroraSyncANRTimer() {
++    if (!g_pCompositor || g_pCompositor->m_isShuttingDown)
++        return;
++
++    if (g_pANRManager && s_auroraANRSync.first == g_pANRManager.get() && s_auroraANRSync.second)
++        s_auroraANRSync.second();
++}
+ 
+ CANRManager::CANRManager() {
+     if (!NFsUtils::executableExistsInPath("hyprland-dialog")) {
+@@ -22,12 +57,64 @@ CANRManager::CANRManager() {
+         return;
+     }
+ 
+-    m_timer = makeShared<CEventLoopTimer>(TIMER_TIMEOUT, [this](SP<CEventLoopTimer> self, void* data) { onTick(); }, this);
++    m_timer = makeShared<CEventLoopTimer>(std::nullopt, [this](SP<CEventLoopTimer> self, void* data) { onTick(); }, this);
+     g_pEventLoopManager->addTimer(m_timer);
+ 
+     m_active = true;
+ 
+-    static auto P = Event::bus()->m_events.window.open.listen([this](PHLWINDOW window) {
++    auto syncTimer = [this] {
++        if (!m_active || !m_timer || !g_pEventLoopManager)
++            return;
++
++        if (!g_pCompositor || g_pCompositor->m_isShuttingDown) {
++            if (m_timer->armed())
++                m_timer->updateTimeout(std::nullopt);
++            return;
++        }
++
++        static auto PENABLEANR = CConfigValue<Config::INTEGER>("misc:enable_anr_dialog");
++        if (!*PENABLEANR || m_data.empty() || !Desktop::windowState()) {
++            if (m_timer->armed())
++                m_timer->updateTimeout(std::nullopt);
++            return;
++        }
++
++        const auto focusedWindow = Desktop::focusState() ? Desktop::focusState()->window() : nullptr;
++        bool       anyEligible   = false;
++        for (const auto& data : m_data) {
++            if (!data)
++                continue;
++            if (data->isRunning()) {
++                anyEligible = true;
++                break;
++            }
++            for (const auto& w : Desktop::windowState()->windows()) {
++                if (!data->fitsWindow(w))
++                    continue;
++                if (auroraWindowEligibleForANR(w, focusedWindow)) {
++                    anyEligible = true;
++                    break;
++                }
++            }
++            if (anyEligible)
++                break;
++        }
++
++        if (anyEligible) {
++            if (!m_timer->armed())
++                m_timer->updateTimeout(TIMER_TIMEOUT);
++        } else if (m_timer->armed()) {
++            m_timer->updateTimeout(std::nullopt);
++        }
++    };
++
++    s_auroraANRSync = {this, syncTimer};
++    s_auroraANRListeners.clear();
++
++    s_auroraANRListeners.emplace_back(Event::bus()->m_events.window.open.listen([this](PHLWINDOW window) {
++        if (!g_pANRManager || g_pANRManager.get() != this || !g_pCompositor || g_pCompositor->m_isShuttingDown)
++            return;
++
+         for (const auto& d : m_data) {
+             // Window is ANR dialog
+             if (d->isRunning() && d->dialogBox->getPID() == window->backend().pid())
+@@ -40,8 +127,15 @@ CANRManager::CANRManager() {
+ 
+         data->windows.emplace_back(SANRData::SWindowData{
+             .window  = window,
+-            .pong    = window->backend().m_events.pong.listen([this, clientID = data->clientID] { onResponse(clientID); }),
++            .pong    = window->backend().m_events.pong.listen([this, clientID = data->clientID] {
++                if (!g_pANRManager || g_pANRManager.get() != this || !g_pCompositor || g_pCompositor->m_isShuttingDown)
++                    return;
++                onResponse(clientID);
++            }),
+             .destroy = window->m_events.destroy.listen([this, clientID = data->clientID] {
++                if (!g_pANRManager || g_pANRManager.get() != this || !g_pCompositor || g_pCompositor->m_isShuttingDown)
++                    return;
++
+                 const auto DATA = dataFor(clientID);
+                 if (!DATA)
+                     return;
+@@ -49,11 +143,18 @@ CANRManager::CANRManager() {
+                 std::erase_if(DATA->windows, [](const auto& data) { return !data.window; });
+                 if (DATA->windows.empty())
+                     std::erase(m_data, DATA);
++
++                auroraSyncANRTimer();
+             }),
+         });
+-    });
+ 
+-    static auto P1 = Event::bus()->m_events.window.close.listen([this](PHLWINDOW window) {
++        auroraSyncANRTimer();
++    }));
++
++    s_auroraANRListeners.emplace_back(Event::bus()->m_events.window.close.listen([this](PHLWINDOW window) {
++        if (!g_pANRManager || g_pANRManager.get() != this || !g_pCompositor || g_pCompositor->m_isShuttingDown)
++            return;
++
+         const auto DATA = dataFor(window);
+         if (!DATA)
+             return;
+@@ -67,23 +168,46 @@ CANRManager::CANRManager() {
+ 
+         if (DATA->windows.empty())
+             std::erase(m_data, DATA);
+-    });
+ 
+-    m_timer->updateTimeout(TIMER_TIMEOUT);
++        auroraSyncANRTimer();
++    }));
++
++    s_auroraANRListeners.emplace_back(Event::bus()->m_events.window.openLate.listen([](PHLWINDOW) { auroraSyncANRTimer(); }));
++    s_auroraANRListeners.emplace_back(Event::bus()->m_events.window.active.listen([](PHLWINDOW, Desktop::eFocusReason) { auroraSyncANRTimer(); }));
++    s_auroraANRListeners.emplace_back(Event::bus()->m_events.window.fullscreen.listen([](PHLWINDOW) { auroraSyncANRTimer(); }));
++    s_auroraANRListeners.emplace_back(Event::bus()->m_events.window.minimize.listen([](PHLWINDOW, bool) { auroraSyncANRTimer(); }));
++    s_auroraANRListeners.emplace_back(Event::bus()->m_events.window.pin.listen([](PHLWINDOW) { auroraSyncANRTimer(); }));
++    s_auroraANRListeners.emplace_back(Event::bus()->m_events.window.moveToWorkspace.listen([](PHLWINDOW, PHLWORKSPACE) { auroraSyncANRTimer(); }));
++    s_auroraANRListeners.emplace_back(Event::bus()->m_events.workspace.active.listen([](PHLWORKSPACE) { auroraSyncANRTimer(); }));
++    s_auroraANRListeners.emplace_back(Event::bus()->m_events.workspace.specialActive.listen([](PHLWORKSPACE, PHLMONITOR) { auroraSyncANRTimer(); }));
++    s_auroraANRListeners.emplace_back(Event::bus()->m_events.config.props_refreshed.listen([](const bool) { auroraSyncANRTimer(); }));
++
++    syncTimer();
+ }
+ 
+ void CANRManager::onTick() {
++    if (!g_pCompositor || g_pCompositor->m_isShuttingDown) {
++        if (m_timer && g_pEventLoopManager && m_timer->armed())
++            m_timer->updateTimeout(std::nullopt);
++        return;
++    }
++
+     static auto PENABLEANR    = CConfigValue<Config::INTEGER>("misc:enable_anr_dialog");
+     static auto PANRTHRESHOLD = CConfigValue<Config::INTEGER>("misc:anr_missed_pings");
+ 
+     if (!*PENABLEANR) {
+-        m_timer->updateTimeout(TIMER_TIMEOUT * 10);
++        if (m_timer && g_pEventLoopManager && m_timer->armed())
++            m_timer->updateTimeout(std::nullopt);
+         return;
+     }
+ 
++    const auto focusedWindow = Desktop::focusState() ? Desktop::focusState()->window() : nullptr;
++    bool       anyEligible   = false;
++
+     for (auto& data : m_data) {
+         PHLWINDOW firstWindow;
+-        int       count = 0;
++        int       count       = 0;
++        int       activeCount = 0;
+         for (const auto& w : Desktop::windowState()->windows()) {
+             if (!w->mapped())
+                 continue;
+@@ -92,12 +216,28 @@ void CANRManager::onTick() {
+                 continue;
+ 
+             count++;
+-            if (!firstWindow)
+-                firstWindow = w;
++            if (auroraWindowEligibleForANR(w, focusedWindow)) {
++                activeCount++;
++                if (!firstWindow)
++                    firstWindow = w;
++            }
+         }
+ 
+-        if (count == 0)
++        if (count == 0) {
++            if (data->isRunning())
++                anyEligible = true;
+             continue;
++        }
++
++        if (activeCount == 0) {
++            if (!data->isRunning())
++                data->missedResponses = 0;
++            else
++                anyEligible = true;
++            continue;
++        }
++
++        anyEligible = true;
+ 
+         if (data->missedResponses >= *PANRTHRESHOLD) {
+             if (!data->isRunning() && !data->dialogSaidWait) {
+@@ -124,7 +264,12 @@ void CANRManager::onTick() {
+         data->ping();
+     }
+ 
+-    m_timer->updateTimeout(TIMER_TIMEOUT);
++    if (m_timer && g_pEventLoopManager) {
++        if (anyEligible)
++            m_timer->updateTimeout(TIMER_TIMEOUT);
++        else if (m_timer->armed())
++            m_timer->updateTimeout(std::nullopt);
++    }
+ }
+ 
+ void CANRManager::onResponse(Desktop::View::SBackendClientID clientID) {
+@@ -138,8 +283,10 @@ void CANRManager::onResponse(Desktop::View::SBackendClientID clientID) {
+ 
+ void CANRManager::onResponse(SP<CANRManager::SANRData> data) {
+     data->missedResponses = 0;
+-    if (data->isRunning())
++    if (data->isRunning()) {
+         data->killDialog();
++        auroraSyncANRTimer();
++    }
+ }
+ 
+ bool CANRManager::isNotResponding(PHLWINDOW pWindow) {
+@@ -234,12 +381,22 @@ bool CANRManager::SANRData::fitsWindow(PHLWINDOW pWindow) const {
+ }
+ 
+ void CANRManager::SANRData::ping() {
++    PHLWINDOW fallbackWindow;
+     for (const auto& data : windows) {
+         const auto WINDOW = data.window.lock();
+         if (!WINDOW || !WINDOW->backend().valid() || !WINDOW->mapped())
+             continue;
+ 
+-        WINDOW->backend().ping();
+-        return;
++        extern bool auroraIsWindowSuspended(const PHLWINDOW& w);
++        if (!auroraIsWindowSuspended(WINDOW) && WINDOW->m_workspace && WINDOW->m_workspace->visible()) {
++            WINDOW->backend().ping();
++            return;
++        }
++
++        if (!fallbackWindow)
++            fallbackWindow = WINDOW;
+     }
++
++    if (fallbackWindow)
++        fallbackWindow->backend().ping();
+ }
+diff --git a/src/managers/eventLoop/EventLoopManager.cpp b/src/managers/eventLoop/EventLoopManager.cpp
+index c79d3aa..687dc65 100644
+--- a/src/managers/eventLoop/EventLoopManager.cpp
++++ b/src/managers/eventLoop/EventLoopManager.cpp
+@@ -4,6 +4,7 @@
+ #include "../../config/shared/inotify/ConfigWatcher.hpp"
+ 
+ #include <algorithm>
++#include <cmath>
+ #include <cstring>
+ #include <limits>
+ #include <ranges>
+@@ -194,18 +195,32 @@ void CEventLoopManager::nudgeTimers() {
+     // remove timers that have gone missing
+     std::erase_if(m_timers.timers, [](const auto& t) { return t.strongRef() <= 1; });
+ 
+-    long nextTimerUs = 10L * 1000 * 1000; // 10s
++    constexpr int64_t MAX_TIMER_US = 24LL * 60 * 60 * 1000 * 1000;
++    bool              hasArmed     = false;
++    int64_t           nextTimerUs  = MAX_TIMER_US;
+ 
+     for (auto const& t : m_timers.timers) {
+-        if (auto const& µs = t->leftUs(); µs < nextTimerUs)
+-            nextTimerUs = µs;
++        if (!t || t->cancelled() || !t->armed())
++            continue;
++
++        hasArmed            = true;
++        const float   rawUs = t->leftUs();
++        const int64_t us    = rawUs <= 0.f ? 0 : (rawUs >= sc<float>(MAX_TIMER_US) ? MAX_TIMER_US : sc<int64_t>(std::ceil(rawUs)));
++        if (us < nextTimerUs)
++            nextTimerUs = us;
+     }
+ 
+-    nextTimerUs = std::clamp(nextTimerUs + 1, 1L, std::numeric_limits<long>::max());
++    if (!hasArmed) {
++        itimerspec ts = {};
++        timerfd_settime(m_timers.timerfd.get(), 0, &ts, nullptr);
++        return;
++    }
++
++    nextTimerUs = std::clamp<int64_t>(nextTimerUs + 1, 1, MAX_TIMER_US);
+ 
+     timespec now;
+     clock_gettime(CLOCK_MONOTONIC, &now);
+-    timespecAddNs(&now, nextTimerUs * 1000L);
++    timespecAddNs(&now, nextTimerUs * 1000LL);
+ 
+     itimerspec ts = {.it_value = now};
+ 
+diff --git a/src/managers/fullscreen/FullscreenController.cpp b/src/managers/fullscreen/FullscreenController.cpp
+index 9988c64..f4d718c 100644
+--- a/src/managers/fullscreen/FullscreenController.cpp
++++ b/src/managers/fullscreen/FullscreenController.cpp
+@@ -11,6 +11,7 @@
+ #include "../../layout/target/WindowTarget.hpp"
+ 
+ #include "../../desktop/DesktopTypes.hpp"
++#include "../../desktop/state/GlobalWindowController.hpp"
+ #include "../../desktop/view/window/Window.hpp"
+ #include "../../desktop/view/window/WindowFullscreenPolicy.hpp"
+ #include "../../desktop/view/window/WindowPresentation.hpp"
+@@ -503,6 +504,7 @@ void CFullscreenController::setWindowFullscreenModeInternal(const PHLWINDOW wind
+     WORKSPACE->forceReportSizesToWindows();
+ 
+     g_pInputManager->recheckIdleInhibitorStatus();
++    Desktop::globalWindowController()->updateSuspendedStates();
+ }
+ 
+ void CFullscreenController::setWindowFullscreenModeClient(const PHLWINDOW window, const eFullscreenMode mode, bool layoutAware) {
+diff --git a/src/managers/fullscreen/handler/FullscreenHandler.cpp b/src/managers/fullscreen/handler/FullscreenHandler.cpp
+index 2248fb7..294b81b 100644
+--- a/src/managers/fullscreen/handler/FullscreenHandler.cpp
++++ b/src/managers/fullscreen/handler/FullscreenHandler.cpp
+@@ -10,6 +10,7 @@
+ #include "../../../desktop/view/LayerSurface.hpp"
+ #include "../../../desktop/view/window/Window.hpp"
+ #include "../../../desktop/view/window/WindowGroupMembership.hpp"
++#include "../../../desktop/state/GlobalWindowController.hpp"
+ #include "../../../desktop/state/LayerState.hpp"
+ #include "../../../desktop/state/WindowState.hpp"
+ 
+@@ -127,6 +128,7 @@ eFullscreenRequestResult IFullscreenHandler::requestFullscreen(const SFullscreen
+         WINDOW->wlSurface()->resource()->breadthfirst([](SP<CWLSurfaceResource> s, const Vector2D&, void*) { g_pHyprRenderer->setSurfaceScanoutMode(s, nullptr); }, nullptr);
+     }
+     Config::monitorRuleMgr()->ensureVRR(MONITOR);
++    Desktop::globalWindowController()->updateSuspendedStates();
+ 
+     return FULLSCREEN_REQUEST_DEFAULT_HANDLED;
+ }
+diff --git a/src/managers/input/InputManager.cpp b/src/managers/input/InputManager.cpp
+index e90d8f7..042e382 100644
+--- a/src/managers/input/InputManager.cpp
++++ b/src/managers/input/InputManager.cpp
+@@ -38,6 +38,8 @@
+ #include "../../devices/TouchDevice.hpp"
+ 
+ #include "../../pointer/PointerManager.hpp"
++
++void auroraNotifyCursorActivity();
+ #include "../../pointer/PointerController.hpp"
+ #include "../../managers/SeatManager.hpp"
+ #include "../../keybinds/Manager.hpp"
+@@ -169,6 +171,7 @@ void CInputManager::onMouseMoved(IPointer::SMotionEvent e) {
+ 
+     m_lastInputTouch  = false;
+     m_lastInputTablet = false;
++    auroraNotifyCursorActivity();
+ 
+     if (e.mouse)
+         m_lastMousePos = Pointer::mgr()->untransformedPosition();
+@@ -189,6 +192,7 @@ void CInputManager::onMouseWarp(IPointer::SMotionAbsoluteEvent e) {
+ 
+     m_lastInputTouch  = false;
+     m_lastInputTablet = false;
++    auroraNotifyCursorActivity();
+ 
+     if (e.mouse)
+         m_lastMousePos = Pointer::mgr()->untransformedPosition();
+@@ -747,6 +751,7 @@ void CInputManager::onMouseButton(IPointer::SButtonEvent e, SP<IPointer> mouse)
+     }
+ 
+     m_lastCursorMovement.reset();
++    auroraNotifyCursorActivity();
+ 
+     if (e.state == WL_POINTER_BUTTON_STATE_PRESSED) {
+         m_currentlyHeldButtons.emplace_back(e.button, mouse);
+@@ -1355,6 +1360,7 @@ void CInputManager::setupMouse(SP<IPointer> mauz) {
+     g_pSeatManager->setMouse(mauz);
+ 
+     m_lastCursorMovement.reset();
++    auroraNotifyCursorActivity();
+ }
+ 
+ void CInputManager::setPointerConfigs() {
+diff --git a/src/managers/input/Tablets.cpp b/src/managers/input/Tablets.cpp
+index 4fac0fe..99d83f7 100644
+--- a/src/managers/input/Tablets.cpp
++++ b/src/managers/input/Tablets.cpp
+@@ -8,6 +8,8 @@
+ #include "../../protocols/core/DataDevice.hpp"
+ #include "../../event/EventBus.hpp"
+ 
++void auroraNotifyCursorActivity();
++
+ static void unfocusTool(SP<CTabletTool> tool) {
+     if (!tool->getSurface())
+         return;
+@@ -153,6 +155,7 @@ void CInputManager::onTabletAxis(CTablet::SAxisEvent e) {
+             simulateMouseMovement();
+         refocusTablet(PTAB, PTOOL, true);
+         m_lastCursorMovement.reset();
++        auroraNotifyCursorActivity();
+     }
+ 
+     if (e.updatedAxes & CTablet::eTabletToolAxes::HID_TABLET_TOOL_AXIS_PRESSURE)
+diff --git a/src/managers/input/Touch.cpp b/src/managers/input/Touch.cpp
+index 92c1fe9..ae8d854 100644
+--- a/src/managers/input/Touch.cpp
++++ b/src/managers/input/Touch.cpp
+@@ -14,6 +14,8 @@
+ #include "debug/log/Logger.hpp"
+ #include "UnifiedWorkspaceSwipeGesture.hpp"
+ 
++void auroraNotifyCursorActivity();
++
+ void CInputManager::onTouchDown(ITouch::SDownEvent e) {
+     m_lastInputTouch = true;
+ 
+@@ -198,6 +200,7 @@ void CInputManager::onTouchMove(ITouch::SMotionEvent e, SP<ITouch> device) {
+     m_lastInputTouch = true;
+ 
+     m_lastCursorMovement.reset();
++    auroraNotifyCursorActivity();
+ 
+     // Cache the global touch position so listeners (in particular the dnd
+     // touchMove listener emitted just below) and renderers can resolve where
+diff --git a/src/managers/screenshare/ScreenshareSession.cpp b/src/managers/screenshare/ScreenshareSession.cpp
+index dc33233..0edb285 100644
+--- a/src/managers/screenshare/ScreenshareSession.cpp
++++ b/src/managers/screenshare/ScreenshareSession.cpp
+@@ -6,9 +6,38 @@
+ #include "../../ipc/s2/S2.hpp"
+ #include "../eventLoop/EventLoopManager.hpp"
+ #include "../../event/EventBus.hpp"
++#include "../../desktop/state/GlobalWindowController.hpp"
++#include <unordered_map>
+ 
+ using namespace Screenshare;
+ 
++namespace {
++    auto& auroraWindowShareSessions() {
++        static auto* map = new std::unordered_map<const CScreenshareSession*, PHLWINDOWREF>();
++        return *map;
++    }
++}
++
++bool auroraIsWindowScreenshared(const PHLWINDOW& w) {
++    if (!w)
++        return false;
++    if (Screenshare::mgr() && Screenshare::mgr()->needsWorkspaceCaptureSnapshot(w))
++        return true;
++
++    auto& sessions = auroraWindowShareSessions();
++    for (auto it = sessions.begin(); it != sessions.end();) {
++        const auto sharedWin = it->second.lock();
++        if (!sharedWin) {
++            it = sessions.erase(it);
++            continue;
++        }
++        if (sharedWin == w)
++            return true;
++        ++it;
++    }
++    return false;
++}
++
+ CScreenshareSession::CScreenshareSession(PHLMONITOR monitor, wl_client* client) : m_type(SHARE_MONITOR), m_monitor(monitor), m_client(client) {
+     if UNLIKELY (!m_monitor)
+         return;
+@@ -43,6 +72,12 @@ CScreenshareSession::CScreenshareSession(PHLWINDOW window, wl_client* client) :
+     });
+ 
+     init();
++
++    if (!m_stopped && !m_window.expired()) {
++        auroraWindowShareSessions()[this] = m_window;
++        if (g_pCompositor && !g_pCompositor->m_isShuttingDown)
++            Desktop::globalWindowController()->updateSuspendedStates();
++    }
+ }
+ 
+ CScreenshareSession::CScreenshareSession(PHLMONITOR monitor, CBox captureRegion, wl_client* client) :
+@@ -88,8 +123,13 @@ void CScreenshareSession::stop() {
+         return;
+     m_stopped = true;
+ 
++    const bool hadWindowShare = auroraWindowShareSessions().erase(this) > 0;
++
+     screenshareEvents(false);
+     m_events.stopped.emit();
++
++    if (hadWindowShare && g_pCompositor && !g_pCompositor->m_isShuttingDown)
++        Desktop::globalWindowController()->updateSuspendedStates();
+ }
+ 
+ bool CScreenshareSession::isActive() {
+@@ -213,6 +253,8 @@ void CScreenshareSession::screenshareEvents(bool startSharing) {
+         LOG(Log::INFO, "Started screenshare session for ({}): {}", m_type, m_name);
+ 
+         Event::bus()->m_events.screenshare.state.emit(true, m_type, m_name);
++        if ((m_type == SHARE_WINDOW || m_type == SHARE_WORKSPACE) && g_pCompositor && !g_pCompositor->m_isShuttingDown)
++            Desktop::globalWindowController()->updateSuspendedStates();
+     } else if (!startSharing && m_sharing) {
+         m_sharing = false;
+         IPC::Socket2::sock()->postEvent({.event = "screencast", .data = std::format("0,{}", m_type)});
+@@ -220,6 +262,8 @@ void CScreenshareSession::screenshareEvents(bool startSharing) {
+         LOG(Log::INFO, "Stopped screenshare session for ({}): {}", m_type, m_name);
+ 
+         Event::bus()->m_events.screenshare.state.emit(false, m_type, m_name);
++        if ((m_type == SHARE_WINDOW || m_type == SHARE_WORKSPACE) && g_pCompositor && !g_pCompositor->m_isShuttingDown)
++            Desktop::globalWindowController()->updateSuspendedStates();
+     }
+ }
+ 
+diff --git a/src/output/Monitor.cpp b/src/output/Monitor.cpp
+index 138803e..bf1e86a 100644
+--- a/src/output/Monitor.cpp
++++ b/src/output/Monitor.cpp
+@@ -2570,6 +2570,8 @@ bool CMonitor::shouldUseSoftwareCursors() {
+     return true;
+ }
+ 
++void auroraSyncANRTimer();
++
+ void CMonitor::setDPMS(bool on) {
+     // Don't trigger animation if the target state is the same
+     if (m_dpmsStatus == on)
+@@ -2577,6 +2579,7 @@ void CMonitor::setDPMS(bool on) {
+ 
+     m_dpmsStatus = on;
+     m_events.dpmsChanged.emit();
++    auroraSyncANRTimer();
+ 
+     if (on) {
+         // enable the monitor. Wait for the frame to be presented, then begin animation
+@@ -3057,18 +3060,13 @@ bool CMonitor::needsUnmodifiedCopy() {
+ bool CMonitor::useFP16() {
+     static const auto PFP16 = CConfigValue<Hyprlang::INT>("render:use_fp16");
+ 
+-    auto              isSRGB = [this] {
+-        if (m_imageDescription->value().transferFunction != CM_TRANSFER_FUNCTION_SRGB && m_imageDescription->value().transferFunction != CM_TRANSFER_FUNCTION_GAMMA22)
+-            return false;
+-
+-        if (m_imageDescription->value().primariesNamed != CM_PRIMARIES_SRGB)
+-            return false;
+-
+-        return true;
+-    };
++    const auto&       value = m_imageDescription->value();
++    const bool        isHDRLikeTF =
++        value.transferFunction == CM_TRANSFER_FUNCTION_ST2084_PQ || value.transferFunction == CM_TRANSFER_FUNCTION_HLG || value.transferFunction == CM_TRANSFER_FUNCTION_EXT_LINEAR;
+ 
+-    // Auto: use FP16 if the monitor is not sRGB or is 10 bit
+-    return g_pHyprRenderer->fp16Supported() && (*PFP16 == 1 || (*PFP16 == 2 && (!isSRGB() || m_enabled10bit)));
++    // Auto: use FP16 only for 10-bit, HDR-like transfer functions, or ICC profiles
++    // so 8-bit SDR wide-gamut displays keep direct-to-outFB compositing.
++    return g_pHyprRenderer->fp16Supported() && (*PFP16 == 1 || (*PFP16 == 2 && (m_enabled10bit || isHDRLikeTF || value.icc.present)));
+ }
+ 
+ PImageDescription CMonitor::workBufferImageDescription() {
+diff --git a/src/protocols/LinuxDMABUF.cpp b/src/protocols/LinuxDMABUF.cpp
+index 591bbd8..7b87e26 100644
+--- a/src/protocols/LinuxDMABUF.cpp
++++ b/src/protocols/LinuxDMABUF.cpp
+@@ -20,12 +20,15 @@
+ #include "../event/EventBus.hpp"
+ #include "../managers/fullscreen/FullscreenController.hpp"
+ #include "../state/MonitorState.hpp"
++#include <aquamarine/output/Output.hpp>
++#include <hyprutils/utils/ScopeGuard.hpp>
+ 
+ using namespace Hyprutils::OS;
+ 
+ struct SAuroraFeedbackScanoutState {
+     PHLMONITORREF monitor;
+-    bool          isScRGB = false;
++    bool          isScRGB  = false;
++    bool          underlay = false;
+ };
+ 
+ static auto& auroraLinearScanoutTranches() {
+@@ -33,6 +36,28 @@ static auto& auroraLinearScanoutTranches() {
+     return *map;
+ }
+ 
++static auto& auroraUnderlayScanoutTranches() {
++    static auto* map = new std::unordered_map<const CDMABUFFormatTable*, std::vector<SDMABUFTranche>>();
++    return *map;
++}
++
++static auto& auroraActiveUnderlayFeedbackTargets() {
++    static auto* map = new std::unordered_map<const Monitor::CMonitor*, WP<CWLSurfaceResource>>();
++    return *map;
++}
++
++static bool s_auroraUnderlayFeedbackRequest = false;
++
++static bool auroraFormatIsUnderlayRGB(uint32_t fmt) {
++    switch (fmt) {
++        case DRM_FORMAT_XRGB8888:
++        case DRM_FORMAT_ARGB8888:
++        case DRM_FORMAT_XBGR8888:
++        case DRM_FORMAT_ABGR8888: return true;
++        default: return false;
++    }
++}
++
+ static auto& auroraFeedbackScanoutStates() {
+     static auto* map = new std::unordered_map<const CLinuxDMABUFFeedbackResource*, SAuroraFeedbackScanoutState>();
+     return *map;
+@@ -42,6 +67,38 @@ static bool auroraSurfaceIsScRGB(const SP<CWLSurfaceResource>& surface) {
+     return surface && surface->m_colorManagement.valid() && surface->m_colorManagement->isHDR() && surface->m_colorManagement->isWindowsScRGB();
+ }
+ 
++static bool auroraMonitorHasUnderlayScanoutTranche(const CDMABUFFormatTable& formatTable, const PHLMONITOR& mon) {
++    if (!mon)
++        return false;
++
++    const auto it = std::ranges::find_if(formatTable.m_monitorTranches, [&mon](const std::pair<PHLMONITORREF, SDMABUFTranche>& pair) { return pair.first == mon; });
++    if (it == formatTable.m_monitorTranches.end())
++        return false;
++
++    if (auto tblIt = auroraUnderlayScanoutTranches().find(&formatTable); tblIt != auroraUnderlayScanoutTranches().end()) {
++        const size_t monitorIdx = sc<size_t>(std::distance(formatTable.m_monitorTranches.begin(), it));
++        if (monitorIdx < tblIt->second.size() && !tblIt->second[monitorIdx].indices.empty())
++            return true;
++    }
++
++    return false;
++}
++
++static PHLMONITOR auroraUnderlayFeedbackMonitorForSurface(const SP<CWLSurfaceResource>& surface) {
++    if (!surface || !State::monitorState())
++        return nullptr;
++
++    auto& targets = auroraActiveUnderlayFeedbackTargets();
++    for (auto const& mon : State::monitorState()->monitors()) {
++        if (!mon)
++            continue;
++        if (auto it = targets.find(mon.get()); it != targets.end() && it->second.lock() == surface)
++            return mon;
++    }
++
++    return nullptr;
++}
++
+ static bool auroraMonitorHasScanoutTranche(const CDMABUFFormatTable& formatTable, const PHLMONITOR& mon, const SP<CWLSurfaceResource>& surface) {
+     if (!mon)
+         return false;
+@@ -144,6 +201,10 @@ CDMABUFFormatTable::CDMABUFFormatTable(SDMABUFTranche _rendererTranche, std::vec
+     linearTranches.clear();
+     linearTranches.reserve(m_monitorTranches.size());
+ 
++    auto& underlayTranches = auroraUnderlayScanoutTranches()[this];
++    underlayTranches.clear();
++    underlayTranches.reserve(m_monitorTranches.size());
++
+     for (auto& [monitor, tranche] : m_monitorTranches) {
+         tranche.indices.clear();
+         const bool hasNonLinearRGB = std::ranges::any_of(tranche.formats, [](const SDRMFormat& fmt) {
+@@ -157,6 +218,11 @@ CDMABUFFormatTable::CDMABUFFormatTable(SDMABUFTranche _rendererTranche, std::vec
+             .flags  = ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SCANOUT,
+         };
+ 
++        SDMABUFTranche underlayTranche = {
++            .device = tranche.device,
++            .flags  = ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SCANOUT,
++        };
++
+         for (auto const& fmt : tranche.formats) {
+             const bool isYUV = NFormatUtils::isFormatYUV(fmt.drmFormat);
+             // Scanout feedback only advertises supported YUV formats (NV12/P010).
+@@ -196,7 +262,56 @@ CDMABUFFormatTable::CDMABUFFormatTable(SDMABUFTranche _rendererTranche, std::vec
+             }
+         }
+ 
++        if (const auto mon = monitor.lock(); mon && mon->m_output && mon->m_output->hasOverlayPlane() && mon->m_output->overlayIsUnderlay()) {
++            const auto& overlayFormats = mon->m_output->getOverlayFormats();
++            auto        addUnderlayMod = [&](uint32_t drmFormat, uint64_t mod) {
++                const bool rendererSupports = std::ranges::any_of(m_rendererTranche.formats, [drmFormat, mod](const SDRMFormat& rf) {
++                    return rf.drmFormat == drmFormat && std::ranges::any_of(rf.modifiers, [mod](uint64_t rm) { return rm == mod; });
++                });
++                if (!rendererSupports)
++                    return;
++
++                uint16_t entryIdx = 0;
++                auto [_, inserted] = formats.emplace(drmFormat, mod);
++                if (inserted) {
++                    entryIdx = sc<uint16_t>(i++);
++                    formatsVec.push_back(SDMABUFFormatTableEntry{
++                        .fmt      = drmFormat,
++                        .modifier = mod,
++                    });
++                } else {
++                    auto it  = std::ranges::find_if(formatsVec, [drmFormat, mod](const SDMABUFFormatTableEntry& oth) { return oth.fmt == drmFormat && oth.modifier == mod; });
++                    entryIdx = sc<uint16_t>(it - formatsVec.begin());
++                }
++
++                if (std::ranges::find(underlayTranche.indices, entryIdx) == underlayTranche.indices.end())
++                    underlayTranche.indices.push_back(entryIdx);
++            };
++
++            // Prefer non-linear underlay scanout modifiers first (if supported by hardware),
++            // then explicit LINEAR (required by linear-only underlay planes such as Apple DCP surface 2).
++            for (auto const& fmt : overlayFormats) {
++                if (!auroraFormatIsUnderlayRGB(fmt.drmFormat))
++                    continue;
++                for (auto const& mod : fmt.modifiers) {
++                    if (mod == DRM_FORMAT_MOD_INVALID || mod == DRM_FORMAT_MOD_LINEAR)
++                        continue;
++                    addUnderlayMod(fmt.drmFormat, mod);
++                }
++            }
++            for (auto const& fmt : overlayFormats) {
++                if (!auroraFormatIsUnderlayRGB(fmt.drmFormat))
++                    continue;
++                for (auto const& mod : fmt.modifiers) {
++                    if (mod != DRM_FORMAT_MOD_LINEAR)
++                        continue;
++                    addUnderlayMod(fmt.drmFormat, mod);
++                }
++            }
++        }
++
+         linearTranches.emplace_back(std::move(linearTranche));
++        underlayTranches.emplace_back(std::move(underlayTranche));
+     }
+ 
+     m_tableSize = formatsVec.size() * sizeof(SDMABUFFormatTableEntry);
+@@ -448,7 +563,11 @@ CLinuxDMABUFFeedbackResource::CLinuxDMABUFFeedbackResource(UP<CZwpLinuxDmabufFee
+     m_resource->sendFormatTable(formatTable->m_tableFD.get(), formatTable->m_tableSize);
+     if (auto mon = auroraScanoutMonitorForSurface(m_surface); mon && auroraMonitorHasScanoutTranche(*formatTable, mon, m_surface))
+         sendScanoutFeedback(mon);
+-    else
++    else if (auto uMon = auroraUnderlayFeedbackMonitorForSurface(m_surface); uMon && auroraMonitorHasUnderlayScanoutTranche(*formatTable, uMon)) {
++        s_auroraUnderlayFeedbackRequest = true;
++        const Hyprutils::Utils::CScopeGuard guard([] { s_auroraUnderlayFeedbackRequest = false; });
++        sendScanoutFeedback(uMon);
++    } else
+         sendDefaultFeedback();
+ }
+ 
+@@ -613,6 +732,7 @@ CLinuxDMABufV1Protocol::CLinuxDMABufV1Protocol(const wl_interface* iface, const
+             });
+ 
+             static auto monitorRemoved = Event::bus()->m_events.monitor.removed.listen([this](PHLMONITOR mon) {
++                auroraActiveUnderlayFeedbackTargets().erase(mon.get());
+                 std::erase_if(m_formatTable->m_monitorTranches, [mon](std::pair<PHLMONITORREF, SDMABUFTranche> pair) { return pair.first == mon; });
+                 resetFormatTable();
+             });
+@@ -667,12 +787,29 @@ void CLinuxDMABufV1Protocol::resetFormatTable() {
+ 
+     // Feedback helpers must use indices from the table being sent. Keep the old
+     // table alive until all replacement feedback has been queued.
++    const auto prevStates = auroraFeedbackScanoutStates();
+     std::swap(m_formatTable, newFormatTable);
+     auroraFeedbackScanoutStates().clear();
+ 
+     for (auto const& feedback : m_feedbacks) {
+         feedback->m_resource->sendFormatTable(m_formatTable->m_tableFD.get(), m_formatTable->m_tableSize);
+         if (feedback->m_lastFeedbackWasScanout) {
++            const auto prevIt      = prevStates.find(feedback.get());
++            const bool wasUnderlay = prevIt != prevStates.end() && prevIt->second.underlay;
++            if (wasUnderlay) {
++                PHLMONITOR uMon = prevIt->second.monitor.lock();
++                if (!uMon)
++                    uMon = auroraUnderlayFeedbackMonitorForSurface(feedback->m_surface);
++                if (uMon && !auroraScanoutMonitorForSurface(feedback->m_surface) && auroraMonitorHasUnderlayScanoutTranche(*m_formatTable, uMon)) {
++                    s_auroraUnderlayFeedbackRequest = true;
++                    const Hyprutils::Utils::CScopeGuard guard([] { s_auroraUnderlayFeedbackRequest = false; });
++                    feedback->sendScanoutFeedback(uMon);
++                } else {
++                    feedback->sendDefaultFeedback();
++                }
++                continue;
++            }
++
+             PHLMONITOR mon;
+             auto       HLSurface = Desktop::View::CWLSurface::fromResource(feedback->m_surface);
+             if (!HLSurface) {
+@@ -700,6 +837,7 @@ void CLinuxDMABufV1Protocol::resetFormatTable() {
+     }
+ 
+     auroraLinearScanoutTranches().erase(newFormatTable.get());
++    auroraUnderlayScanoutTranches().erase(newFormatTable.get());
+ }
+ 
+ void CLinuxDMABufV1Protocol::bindManager(wl_client* client, void* data, uint32_t ver, uint32_t id) {
+@@ -730,7 +868,16 @@ void CLinuxDMABufV1Protocol::destroyResource(CLinuxDMABuffer* resource) {
+ }
+ 
+ void CLinuxDMABufV1Protocol::updateScanoutTranche(SP<CWLSurfaceResource> surface, PHLMONITOR pMonitor) {
+-    auto& sentStates = auroraFeedbackScanoutStates();
++    auto&      sentStates      = auroraFeedbackScanoutStates();
++    const bool underlayRequest = s_auroraUnderlayFeedbackRequest;
++
++    if (underlayRequest && pMonitor && auroraScanoutMonitorForSurface(surface))
++        return;
++
++    if (!underlayRequest && pMonitor && surface) {
++        std::erase_if(auroraActiveUnderlayFeedbackTargets(), [&surface](const auto& kv) { return kv.second.expired() || kv.second.lock() == surface; });
++    }
++
+     for (auto const& f : m_feedbacks) {
+         if (f->m_surface != surface)
+             continue;
+@@ -738,13 +885,21 @@ void CLinuxDMABufV1Protocol::updateScanoutTranche(SP<CWLSurfaceResource> surface
+         if (!pMonitor) {
+             if (!f->m_lastFeedbackWasScanout)
+                 continue;
++            auto it = sentStates.find(f.get());
++            if (underlayRequest) {
++                if (it == sentStates.end() || !it->second.underlay)
++                    continue;
++            } else if (it != sentStates.end() && it->second.underlay) {
++                continue;
++            }
+             f->sendScanoutFeedback(nullptr);
+             continue;
+         }
+ 
+         const bool isScRGB = auroraSurfaceIsScRGB(f->m_surface);
+         if (f->m_lastFeedbackWasScanout) {
+-            if (auto it = sentStates.find(f.get()); it != sentStates.end() && it->second.monitor.lock() == pMonitor && it->second.isScRGB == isScRGB)
++            if (auto it = sentStates.find(f.get());
++                it != sentStates.end() && it->second.monitor.lock() == pMonitor && it->second.isScRGB == isScRGB && it->second.underlay == underlayRequest)
+                 continue;
+         }
+ 
+@@ -770,8 +925,44 @@ void CLinuxDMABUFFeedbackResource::sendScanoutFeedback(PHLMONITOR pMonitor) {
+         return;
+     }
+ 
++    const bool isScRGB = auroraSurfaceIsScRGB(m_surface);
++
++    if (s_auroraUnderlayFeedbackRequest) {
++        SDMABUFTranche* underlayTranche = nullptr;
++        if (auto tblIt = auroraUnderlayScanoutTranches().find(formatTable.get()); tblIt != auroraUnderlayScanoutTranches().end()) {
++            const size_t monitorIdx = sc<size_t>(std::distance(formatTable->m_monitorTranches.begin(), monitorTranchePair));
++            if (monitorIdx < tblIt->second.size() && !tblIt->second[monitorIdx].indices.empty())
++                underlayTranche = &tblIt->second[monitorIdx];
++        }
++
++        if (!underlayTranche) {
++            auto& sentStates = auroraFeedbackScanoutStates();
++            if (m_lastFeedbackWasScanout) {
++                if (auto it = sentStates.find(this); it != sentStates.end() && it->second.underlay)
++                    sendDefaultFeedback();
++            }
++            return;
++        }
++
++        LOG(Log::DEBUG, "updateScanoutTranche: sending an underlay scanout tranche");
++
++        auto            mainDevice = PROTO::linuxDma->m_mainDevice;
++        struct wl_array deviceArr  = {
++            .size = sizeof(mainDevice),
++            .data = sc<void*>(&mainDevice),
++        };
++        m_resource->sendMainDevice(&deviceArr);
++
++        sendTranche(*underlayTranche);
++        sendTranche(formatTable->m_rendererTranche);
++        m_resource->sendDone();
++
++        m_lastFeedbackWasScanout            = true;
++        auroraFeedbackScanoutStates()[this] = {.monitor = pMonitor, .isScRGB = isScRGB, .underlay = true};
++        return;
++    }
++
+     auto&           monitorTranche = (*monitorTranchePair).second;
+-    const bool      isScRGB        = auroraSurfaceIsScRGB(m_surface);
+     SDMABUFTranche* linearTranche  = nullptr;
+ 
+     if (!isScRGB) {
+@@ -811,7 +1002,26 @@ void CLinuxDMABUFFeedbackResource::sendScanoutFeedback(PHLMONITOR pMonitor) {
+     m_resource->sendDone();
+ 
+     m_lastFeedbackWasScanout            = true;
+-    auroraFeedbackScanoutStates()[this] = {.monitor = pMonitor, .isScRGB = isScRGB};
++    auroraFeedbackScanoutStates()[this] = {.monitor = pMonitor, .isScRGB = isScRGB, .underlay = false};
++}
++
++void auroraUpdateUnderlayScanoutTranche(SP<CWLSurfaceResource> surface, PHLMONITOR pMonitor) {
++    auto& targets = auroraActiveUnderlayFeedbackTargets();
++    if (pMonitor) {
++        if (surface && !auroraScanoutMonitorForSurface(surface))
++            targets[pMonitor.get()] = surface;
++        else
++            targets.erase(pMonitor.get());
++    } else if (surface) {
++        std::erase_if(targets, [&surface](const auto& kv) { return kv.second.expired() || kv.second.lock() == surface; });
++    }
++
++    if (!PROTO::linuxDma || !surface)
++        return;
++
++    s_auroraUnderlayFeedbackRequest = true;
++    const Hyprutils::Utils::CScopeGuard guard([] { s_auroraUnderlayFeedbackRequest = false; });
++    PROTO::linuxDma->updateScanoutTranche(surface, pMonitor);
+ }
+ 
+ dev_t CLinuxDMABufV1Protocol::getMainDevice() {
+diff --git a/src/protocols/core/Compositor.cpp b/src/protocols/core/Compositor.cpp
+index 514d7bd..04d7e29 100644
+--- a/src/protocols/core/Compositor.cpp
++++ b/src/protocols/core/Compositor.cpp
+@@ -328,30 +328,103 @@ CWLSurfaceResource::CWLSurfaceResource(SP<CWlSurface> resource_) : m_resource(re
+ }
+ 
+ struct SAuroraSurfaceFrameState {
+-    Time::steady_tp         lastFrame;
+-    Time::steady_tp         lastDeadline;
+-    Time::steady_tp         pendingDeadline;
+-    int64_t                 pendingIntervalUs       = 0;
+-    bool                    pendingCanProbe         = false;
+-    SP<CEventLoopTimer>     timer;
+-    Time::steady_tp         lastDamageCommit;
+-    std::array<int64_t, 10> damageIntervalsUs{};
+-    uint8_t                 intervalCount           = 0;
+-    uint8_t                 intervalIdx             = 0;
+-    bool                    skipNextInterval        = false;
+-    bool                    gotDamageSinceLastFrame = false;
+-    int64_t                 lastIntervalUs          = 0;
+-    bool                    canProbeUpward          = false;
+-    uint8_t                 consecutiveHitCallbacks = 0;
+-    uint8_t                 probeFramesRemaining    = 0;
+-    Time::steady_tp         probeCooldownUntil;
++    struct SDamageSample {
++        Time::steady_tp ts;
++        float           fraction = 0.F;
++    };
++
++    Time::steady_tp              lastFrame;
++    Time::steady_tp              lastDeadline;
++    Time::steady_tp              pendingDeadline;
++    int64_t                      pendingIntervalUs       = 0;
++    bool                         pendingCanProbe         = false;
++    SP<CEventLoopTimer>          timer;
++    Time::steady_tp              lastDamageCommit;
++    Time::steady_tp              lastSubstantialDamageCommit;
++    std::array<SDamageSample, 3> recentDamageSamples{};
++    uint8_t                      recentDamageIdx         = 0;
++    std::array<int64_t, 10>      damageIntervalsUs{};
++    uint8_t                      intervalCount           = 0;
++    uint8_t                      intervalIdx             = 0;
++    bool                         skipNextInterval        = false;
++    bool                         gotDamageSinceLastFrame = false;
++    int64_t                      lastIntervalUs          = 0;
++    bool                         canProbeUpward          = false;
++    uint8_t                      consecutiveHitCallbacks = 0;
++    uint8_t                      probeFramesRemaining    = 0;
++    Time::steady_tp              lastProbeStart;
+ };
+ 
++static float auroraComputeCommitDamageFraction(const SSurfaceState& state, const SSurfaceState& current) {
++    auto regionArea = [](const CRegion& reg, const Vector2D& bounds) -> double {
++        if (reg.empty() || bounds.x <= 0.0 || bounds.y <= 0.0)
++            return 0.0;
++        CRegion clamped = reg.copy().intersect(CBox{{}, bounds});
++        double  area    = 0.0;
++        clamped.forEachRect([&area](const auto& rect) {
++            const double w = sc<double>(rect.x2) - sc<double>(rect.x1);
++            const double h = sc<double>(rect.y2) - sc<double>(rect.y1);
++            if (w > 0.0 && h > 0.0)
++                area += w * h;
++        });
++        return area;
++    };
++
++    float frac = 0.F;
++    if (!state.damage.empty() && current.size.x > 0.0 && current.size.y > 0.0)
++        frac = std::max(frac, sc<float>(regionArea(state.damage, current.size) / (current.size.x * current.size.y)));
++    if (!state.bufferDamage.empty() && current.bufferSize.x > 0.0 && current.bufferSize.y > 0.0)
++        frac = std::max(frac, sc<float>(regionArea(state.bufferDamage, current.bufferSize) / (current.bufferSize.x * current.bufferSize.y)));
++    return std::clamp(frac, 0.F, 1.F);
++}
++
+ static auto& auroraSurfaceFrameStates() {
+     static auto* map = new std::unordered_map<const CWLSurfaceResource*, SAuroraSurfaceFrameState>();
+     return *map;
+ }
+ 
++Time::steady_tp auroraSurfaceLastDamageCommit(const CWLSurfaceResource* surf) {
++    if (!surf)
++        return {};
++    const auto& states = auroraSurfaceFrameStates();
++    if (auto it = states.find(surf); it != states.end())
++        return it->second.lastDamageCommit;
++    return {};
++}
++
++Time::steady_tp auroraSurfaceLastSubstantialDamageCommit(const CWLSurfaceResource* surf) {
++    if (!surf)
++        return {};
++    const auto& states = auroraSurfaceFrameStates();
++    if (auto it = states.find(surf); it != states.end())
++        return it->second.lastSubstantialDamageCommit;
++    return {};
++}
++
++bool auroraSurfaceIsActivelyUpdating(const CWLSurfaceResource* surf, const Time::steady_tp& now) {
++    if (!surf)
++        return false;
++    const auto& states = auroraSurfaceFrameStates();
++    const auto  it     = states.find(surf);
++    if (it == states.end() || it->second.lastDamageCommit == Time::steady_tp{})
++        return false;
++    if (it->second.intervalCount < 3 || now - it->second.lastDamageCommit > std::chrono::milliseconds(300))
++        return false;
++
++    int   freshSamples = 0;
++    int   largeSamples = 0;
++    float fracSum      = 0.F;
++    for (const auto& sample : it->second.recentDamageSamples) {
++        if (sample.ts == Time::steady_tp{} || now - sample.ts > std::chrono::milliseconds(300))
++            continue;
++        ++freshSamples;
++        fracSum += sample.fraction;
++        if (sample.fraction >= 0.25F)
++            ++largeSamples;
++    }
++    return freshSamples >= 3 && largeSamples >= 2 && (fracSum / sc<float>(freshSamples)) >= 0.25F;
++}
++
+ void auroraForgetSurfaceRendererState(const void* surf);
+ 
+ CWLSurfaceResource::~CWLSurfaceResource() {
+@@ -556,6 +629,34 @@ static bool auroraSurfaceIsVideo(CWLSurfaceResource& surf, NContentType::eConten
+     return found;
+ }
+ 
++static bool auroraSurfaceItselfIsVideo(CWLSurfaceResource& surf, NContentType::eContentType ct) {
++    if (auroraSurfaceHasYUVBuffer(&surf))
++        return true;
++
++    if (surf.m_contentType.valid() && surf.m_contentType->m_value == NContentType::CONTENT_TYPE_VIDEO)
++        return true;
++
++    // If video content type is inherited from window/root (e.g. single-surface player),
++    // only treat the root surface itself as video when no child subsurface is a video surface.
++    if (ct == NContentType::CONTENT_TYPE_VIDEO) {
++        const auto root = auroraRootSurface(surf);
++        if (root && root.get() == &surf) {
++            bool hasVideoSubsurface = false;
++            root->breadthfirst(
++                [&](SP<CWLSurfaceResource> s, const Vector2D&, void*) {
++                    if (hasVideoSubsurface || !s || s.get() == &surf || !s->m_mapped || s->m_current.size.x <= 0 || s->m_current.size.y <= 0)
++                        return;
++                    if (auroraSurfaceHasYUVBuffer(s.get()) || (s->m_contentType.valid() && s->m_contentType->m_value == NContentType::CONTENT_TYPE_VIDEO))
++                        hasVideoSubsurface = true;
++                },
++                nullptr);
++            return !hasVideoSubsurface;
++        }
++    }
++
++    return false;
++}
++
+ static int64_t auroraRawSurfaceMeanUs(const CWLSurfaceResource* s, const Time::steady_tp& now) {
+     if (!s)
+         return 0;
+@@ -672,7 +773,20 @@ static void auroraResetSurfaceTreeCadenceForProbe(CWLSurfaceResource& surf) {
+     }
+ }
+ 
+-static int64_t auroraSnapVideoCadenceUs(int64_t meanUs, int idleFps) {
++static bool auroraSurfaceOnActiveVRR(CWLSurfaceResource& surf, const PHLWINDOW& win) {
++    PHLMONITOR mon;
++    if (win && win->m_monitor)
++        mon = win->m_monitor.lock();
++    if (!mon && !surf.m_enteredOutputs.empty())
++        mon = surf.m_enteredOutputs.front().lock();
++    if (!mon) {
++        if (const auto root = auroraRootSurface(surf); root && !root->m_enteredOutputs.empty())
++            mon = root->m_enteredOutputs.front().lock();
++    }
++    return mon && mon->m_vrrActive && mon->m_output && mon->m_output->state && mon->m_output->state->state().adaptiveSync;
++}
++
++static int64_t auroraSnapVideoCadenceUs(int64_t meanUs, int idleFps, bool vrrActive) {
+     if (meanUs < 15400)
+         return 0; // >65 fps (e.g. 120fps video): unthrottled
+     if (meanUs <= 18500)
+@@ -681,12 +795,14 @@ static int64_t auroraSnapVideoCadenceUs(int64_t meanUs, int idleFps) {
+         return 20000; // 49..54 fps (50fps PAL): 50 Hz
+     if (meanUs <= 22000)
+         return 20833; // 45.5..49 fps (48fps HFR): 48 Hz
++    if (meanUs <= 28999)
++        return 16667; // 34.5..45.5 fps: 60 Hz
+     if (meanUs <= 36999)
+-        return 16667; // 27..45.5 fps (29.97/30fps video): 60 Hz (2:2; never 30 Hz so 30->60 never locks)
++        return vrrActive ? 33333 : 16667; // 27..34.5 fps (29.97/30fps video): 30 Hz on VRR, 60 Hz (2:2) otherwise
+     if (meanUs <= 40833)
+         return 20000; // 24.5..27 fps (25fps PAL): 50 Hz (2:2)
+     if (meanUs <= 45000)
+-        return 20833; // 22.2..24.5 fps (23.976/24fps cinema): 48 Hz (2:2)
++        return vrrActive ? 41667 : 20833; // 22.2..24.5 fps (23.976/24fps cinema): 24 Hz on VRR, 48 Hz (2:2) otherwise
+     return idleFps > 0 ? 1000000 / idleFps : 0;
+ }
+ 
+@@ -723,7 +839,8 @@ static int64_t auroraFrameIntervalUs(CWLSurfaceResource& surf, const Time::stead
+         const auto meanUs = auroraSurfaceMeanIntervalUs(surf, now);
+         if (meanUs <= 0)
+             return auroraSurfaceActivelyDamaging(surf, now) ? 0 : (1000000 / FPS);
+-        return auroraSnapVideoCadenceUs(meanUs, FPS);
++        const bool allowVrrLowSnap = auroraSurfaceItselfIsVideo(surf, ct) && auroraSurfaceOnActiveVRR(surf, win);
++        return auroraSnapVideoCadenceUs(meanUs, FPS, allowVrrLowSnap);
+     }
+ 
+     if (win && g_pInputManager && g_pInputManager->isWindowInhibiting(win, false))
+@@ -801,14 +918,19 @@ static void auroraSendFrameCallbacks(CWLSurfaceResource& surf, const Time::stead
+         if (st.gotDamageSinceLastFrame && sinceLastUs <= st.lastIntervalUs * 125 / 100) {
+             if (st.consecutiveHitCallbacks < 255)
+                 ++st.consecutiveHitCallbacks;
+-            if (st.consecutiveHitCallbacks >= 12 && (st.probeCooldownUntil == Time::steady_tp{} || now >= st.probeCooldownUntil)) {
++            if (st.consecutiveHitCallbacks >= 12) {
+                 const auto win       = auroraWindowForSurface(surf);
+                 const bool isFocused = win && Desktop::focusState() && Desktop::focusState()->window() == win;
+-                const bool isVideo   = auroraSurfaceIsVideo(surf, auroraSurfaceContentType(surf, win));
+-                st.probeFramesRemaining    = 7;
+-                st.consecutiveHitCallbacks = 0;
+-                st.probeCooldownUntil      = now + std::chrono::seconds((isVideo && !isFocused) ? 10 : 3);
+-                auroraResetSurfaceTreeCadenceForProbe(surf);
++                const auto ct        = auroraSurfaceContentType(surf, win);
++                const bool isVideo   = auroraSurfaceIsVideo(surf, ct);
++                const bool isVrrSnap = (st.lastIntervalUs == 33333 || st.lastIntervalUs == 41667) && auroraSurfaceItselfIsVideo(surf, ct) && auroraSurfaceOnActiveVRR(surf, win);
++                const auto cooldown  = std::chrono::seconds(isVrrSnap ? 1 : ((isVideo && !isFocused) ? 10 : 3));
++                if (st.lastProbeStart == Time::steady_tp{} || now - st.lastProbeStart >= cooldown) {
++                    st.probeFramesRemaining    = 7;
++                    st.consecutiveHitCallbacks = 0;
++                    st.lastProbeStart          = now;
++                    auroraResetSurfaceTreeCadenceForProbe(surf);
++                }
+             }
+         } else {
+             st.consecutiveHitCallbacks = 0;
+@@ -1152,19 +1274,27 @@ void CWLSurfaceResource::commitState(SSurfaceState& state) {
+     if (viewportChanged || scaleChanged || bufferSizeChanged) {
+         auto& states = auroraSurfaceFrameStates();
+         if (auto it = states.find(this); it != states.end()) {
+-            it->second.intervalCount    = 0;
+-            it->second.intervalIdx      = 0;
+-            it->second.skipNextInterval = false;
++            it->second.intervalCount       = 0;
++            it->second.intervalIdx         = 0;
++            it->second.skipNextInterval    = false;
++            it->second.recentDamageSamples = {};
++            it->second.recentDamageIdx     = 0;
+         }
+     }
+ 
+     if (state.updated.bits.damage && (!state.damage.empty() || !state.bufferDamage.empty())) {
+-        const auto NOW             = Time::steadyNow();
+-        auto&      st              = auroraSurfaceFrameStates()[this];
++        const auto  NOW         = Time::steadyNow();
++        auto&       st          = auroraSurfaceFrameStates()[this];
++        const float dmgFraction = auroraComputeCommitDamageFraction(state, m_current);
+         st.gotDamageSinceLastFrame = true;
+         if (const auto root = auroraRootSurface(*this); root && root.get() != this)
+             auroraSurfaceFrameStates()[root.get()].gotDamageSinceLastFrame = true;
+ 
++        st.recentDamageSamples[st.recentDamageIdx] = {.ts = NOW, .fraction = dmgFraction};
++        st.recentDamageIdx                         = (st.recentDamageIdx + 1) % st.recentDamageSamples.size();
++        if (dmgFraction >= 0.10F)
++            st.lastSubstantialDamageCommit = NOW;
++
+         if (st.skipNextInterval) {
+             st.skipNextInterval = false;
+         } else if (st.lastDamageCommit != Time::steady_tp{}) {
+diff --git a/src/render/ElementRenderer.cpp b/src/render/ElementRenderer.cpp
+index 4f91e96..90dcd4d 100644
+--- a/src/render/ElementRenderer.cpp
++++ b/src/render/ElementRenderer.cpp
+@@ -12,11 +12,13 @@
+ #include <hyprutils/utils/ScopeGuard.hpp>
+ 
+ #include <algorithm>
++#include <cmath>
+ #include <cstdint>
+ 
+ using namespace Render;
+ 
+ bool auroraSurfaceIsFullyOpaque(const SP<CWLSurfaceResource>& surface, const SP<Render::ITexture>& texture);
++void auroraSetForceOpaqueSurface(bool active);
+ 
+ void IElementRenderer::drawElement(CRenderContext& ctx, WP<IPassElement> element, const CRegion& damage) {
+     if (!element)
+@@ -322,7 +324,12 @@ void IElementRenderer::drawSurface(CRenderContext& ctx, WP<CSurfacePassElement>
+ 
+     const bool WINDOWOPAQUE =
+         m_data.pWindow && m_data.pWindow->wlSurface()->resource() == m_data.surface ? m_data.pWindow->presentation().opaque(m_data.workspacePresentation) : false;
+-    const bool CANDISABLEBLEND = ALPHA >= 1.f && OVERALL_ALPHA >= 1.f && rounding <= 0 && WINDOWOPAQUE;
++    const int  roundInt          = sc<int>(rounding);
++    const bool FULLY_OPAQUE_SURF = ALPHA >= 1.f && OVERALL_ALPHA >= 1.f && !BLUR && auroraSurfaceIsFullyOpaque(m_data.surface, TEXTURE);
++    const bool CANDISABLEBLEND   = (ALPHA >= 1.f && OVERALL_ALPHA >= 1.f && rounding <= 0 && WINDOWOPAQUE) || (FULLY_OPAQUE_SURF && roundInt <= 0);
++
++    const Hyprutils::Utils::CScopeGuard forceOpaqueGuard([] { auroraSetForceOpaqueSurface(false); });
++    auroraSetForceOpaqueSurface(FULLY_OPAQUE_SURF);
+ 
+     if (CANDISABLEBLEND)
+         g_pHyprRenderer->blend(false);
+@@ -344,7 +351,7 @@ void IElementRenderer::drawSurface(CRenderContext& ctx, WP<CSurfacePassElement>
+                             .a                     = ALPHA,
+                             .blurA                 = m_data.fadeAlpha,
+                             .overallA              = OVERALL_ALPHA,
+-                            .round                 = rounding,
++                            .round                 = roundInt,
+                             .roundingPower         = roundingPower,
+                             .blur                  = true,
+                             .blurPatternBox        = blurPatternBox,
+@@ -362,26 +369,100 @@ void IElementRenderer::drawSurface(CRenderContext& ctx, WP<CSurfacePassElement>
+                         }),
+ 
+                         surfaceDamage());
+-        } else
+-            drawElement(ctx,
+-                        makeShared<CTexPassElement>(CTexPassElement::SRenderData{
+-                            .tex                   = TEXTURE,
+-                            .box                   = windowBox,
+-                            .a                     = ALPHA * OVERALL_ALPHA,
+-                            .round                 = rounding,
+-                            .roundingPower         = roundingPower,
+-                            .discardActive         = false,
+-                            .allowCustomUV         = true,
+-                            .surface               = m_data.surface,
+-                            .wrapX                 = m_data.wrapX,
+-                            .wrapY                 = m_data.wrapY,
+-                            .discardMode           = m_data.discardMode,
+-                            .discardOpacity        = m_data.discardOpacity,
+-                            .clipRegion            = clipRegion,
+-                            .currentLS             = m_data.pLS,
+-                            .workspacePresentation = m_data.workspacePresentation,
+-                        }),
+-                        surfaceDamage());
++        } else {
++            const auto emitSurfaceTex = [&](int texRound, float texRoundPower, const CRegion& texDamage) {
++                drawElement(ctx,
++                            makeShared<CTexPassElement>(CTexPassElement::SRenderData{
++                                .tex                   = TEXTURE,
++                                .box                   = windowBox,
++                                .a                     = ALPHA * OVERALL_ALPHA,
++                                .round                 = texRound,
++                                .roundingPower         = texRoundPower,
++                                .discardActive         = false,
++                                .allowCustomUV         = true,
++                                .surface               = m_data.surface,
++                                .wrapX                 = m_data.wrapX,
++                                .wrapY                 = m_data.wrapY,
++                                .discardMode           = m_data.discardMode,
++                                .discardOpacity        = m_data.discardOpacity,
++                                .clipRegion            = clipRegion,
++                                .currentLS             = m_data.pLS,
++                                .workspacePresentation = m_data.workspacePresentation,
++                            }),
++                            texDamage);
++            };
++
++            const CRegion surfDmg                  = surfaceDamage();
++            const bool    CAN_SPLIT_ROUNDED_OPAQUE = FULLY_OPAQUE_SURF && roundInt > 0 && !m_renderData.renderingTransformedSource && !m_renderData.renderModif.enabled &&
++                std::abs(windowBox.rot) < 0.0001F && ctx.m_data.projectionType == RPT_MONITOR && !ctx.m_data.transformDamage && m_data.pMonitor &&
++                m_data.pMonitor->m_transform == WL_OUTPUT_TRANSFORM_NORMAL;
++
++            bool handledRoundedSplit = false;
++            if (CAN_SPLIT_ROUNDED_OPAQUE && !surfDmg.empty()) {
++                const double x1 = std::floor(windowBox.x);
++                const double y1 = std::floor(windowBox.y);
++                const double x2 = std::ceil(windowBox.x + windowBox.w);
++                const double y2 = std::ceil(windowBox.y + windowBox.h);
++                const double r  = std::ceil(sc<double>(roundInt) + 2.0);
++                if (x2 - x1 > r * 2.0 && y2 - y1 > r * 2.0) {
++                    CRegion cornerRegion;
++                    cornerRegion.add(CBox{x1, y1, r, r});
++                    cornerRegion.add(CBox{x2 - r, y1, r, r});
++                    cornerRegion.add(CBox{x1, y2 - r, r, r});
++                    cornerRegion.add(CBox{x2 - r, y2 - r, r, r});
++
++                    CRegion interiorDmg = surfDmg.copy();
++                    interiorDmg.subtract(cornerRegion);
++                    CRegion cornerDmg = surfDmg.copy();
++                    cornerDmg.intersect(cornerRegion);
++
++                    if (cornerDmg.empty() && !interiorDmg.empty()) {
++                        g_pHyprRenderer->blend(false);
++                        emitSurfaceTex(0, 2.0f, interiorDmg);
++                        handledRoundedSplit = true;
++                    } else if (!interiorDmg.empty() && !cornerDmg.empty()) {
++                        CRegion effInterior = interiorDmg.copy();
++                        if (!m_renderData.clipBox.empty())
++                            effInterior.intersect(m_renderData.clipBox);
++                        if (!clipRegion.empty())
++                            effInterior.intersect(clipRegion);
++
++                        CRegion effCorner = cornerDmg.copy();
++                        if (!m_renderData.clipBox.empty())
++                            effCorner.intersect(m_renderData.clipBox);
++                        if (!clipRegion.empty())
++                            effCorner.intersect(clipRegion);
++
++                        const auto regionArea = [](const CRegion& reg) {
++                            int64_t area = 0;
++                            reg.forEachRect([&area](const auto& RECT) {
++                                const int64_t rw = sc<int64_t>(RECT.x2) - sc<int64_t>(RECT.x1);
++                                const int64_t rh = sc<int64_t>(RECT.y2) - sc<int64_t>(RECT.y1);
++                                if (rw > 0 && rh > 0)
++                                    area += rw * rh;
++                            });
++                            return area;
++                        };
++
++                        const int64_t interiorArea = regionArea(effInterior);
++                        const int64_t cornerArea   = regionArea(effCorner);
++
++                        if (interiorArea >= 256 * 256 && interiorArea >= cornerArea * 4) {
++                            const CBox savedClipBox = m_renderData.clipBox;
++                            g_pHyprRenderer->blend(false);
++                            emitSurfaceTex(0, 2.0f, interiorDmg);
++                            m_renderData.clipBox = savedClipBox;
++                            g_pHyprRenderer->blend(true);
++                            emitSurfaceTex(roundInt, roundingPower, cornerDmg);
++                            handledRoundedSplit = true;
++                        }
++                    }
++                }
++            }
++
++            if (!handledRoundedSplit)
++                emitSurfaceTex(roundInt, roundingPower, surfDmg);
++        }
+     } else {
+         if (BLUR && m_data.popup)
+             drawElement(ctx,
+diff --git a/src/render/GLRenderer.cpp b/src/render/GLRenderer.cpp
+index 2eb7765..435cc70 100644
+--- a/src/render/GLRenderer.cpp
++++ b/src/render/GLRenderer.cpp
+@@ -467,7 +467,12 @@ void CHyprGLRenderer::preRender(PHLMONITOR pMonitor) {
+     if (!hasWindows) {
+         for (const auto& m : State::monitorState()->monitors()) {
+             for (const auto& layer : m->m_layerSurfaceLayers) {
+-                if (std::ranges::any_of(layer, [](const auto& ls) { return ls->m_layerSurface && ls->m_ruleApplicator->xray().valueOrDefault() == 1; })) {
++                if (std::ranges::any_of(layer, [](const auto& ls) {
++                        if (!ls->m_layerSurface || !ls->shouldBlur())
++                            return false;
++                        const auto& XRAY_RULE = ls->m_ruleApplicator->xray();
++                        return XRAY_RULE.hasValue() ? XRAY_RULE.valueOrDefault() : (*PBLURXRAY != 0);
++                    })) {
+                     hasWindows = true;
+                     break;
+                 }
+diff --git a/src/render/OpenGL.cpp b/src/render/OpenGL.cpp
+index f216ad3..3b8d1e2 100644
+--- a/src/render/OpenGL.cpp
++++ b/src/render/OpenGL.cpp
+@@ -742,11 +742,16 @@ static bool   s_auroraOutFBHasStencil         = false;
+ static GLuint s_auroraOutFBStencilFBO         = 0;
+ static bool   s_auroraPassTouchedWorkBuffer   = false;
+ static bool   s_auroraFrameHasUnderlayHole    = false;
++static bool   s_auroraForceOpaqueSurface      = false;
+ 
+ void auroraSetFrameHasUnderlayHole(bool active) {
+     s_auroraFrameHasUnderlayHole = active;
+ }
+ 
++void auroraSetForceOpaqueSurface(bool active) {
++    s_auroraForceOpaqueSurface = active;
++}
++
+ static auto&  auroraOutFBStencilCache() {
+     static auto* map = new std::unordered_map<GLuint, std::pair<GLuint, bool>>();
+     return *map;
+@@ -842,6 +847,81 @@ void auroraPunchUnderlayHole(Render::CRenderContext& ctx, const CBox& holeBoxPx,
+     g_pHyprOpenGL->blend(wasBlend);
+ }
+ 
++void auroraSnapOutFBDamage(Render::CRenderContext& ctx, CRegion& damage, const CRegion& avoidRegion) {
++    if (ctx.m_mode != RENDER_MODE_NORMAL || ctx.m_gl.offloadedFramebuffer || ctx.m_gl.fakeFrame || ctx.readOnlyEffects() || !ctx.m_data.pMonitor || !ctx.m_data.outFB)
++        return;
++
++    const auto PMONITOR = ctx.m_data.pMonitor;
++    if (PMONITOR->m_transform != WL_OUTPUT_TRANSFORM_NORMAL || ctx.m_data.mouseZoomFactor != 1.0F)
++        return;
++
++    const int monW = sc<int>(std::round(PMONITOR->m_transformedSize.x));
++    const int monH = sc<int>(std::round(PMONITOR->m_transformedSize.y));
++    if (monW <= 0 || monH <= 0 || ctx.m_data.outFB->m_size != PMONITOR->m_transformedSize)
++        return;
++
++    CRegion clipped = damage.copy().intersect(CBox{0.0, 0.0, sc<double>(monW), sc<double>(monH)});
++    if (clipped.empty())
++        return;
++
++    int64_t       damageArea = 0;
++    const int64_t monArea    = sc<int64_t>(monW) * sc<int64_t>(monH);
++    clipped.forEachRect([&damageArea](const auto& RECT) {
++        const int64_t rw = sc<int64_t>(RECT.x2) - sc<int64_t>(RECT.x1);
++        const int64_t rh = sc<int64_t>(RECT.y2) - sc<int64_t>(RECT.y1);
++        if (rw > 0 && rh > 0)
++            damageArea += rw * rh;
++    });
++
++    if (damageArea * 4 < monArea || damageArea >= monArea)
++        return;
++
++    const bool hasAvoid = !avoidRegion.empty();
++    auto       stripClear = [&avoidRegion, hasAvoid](int sx, int sy, int sw, int sh) {
++        if (!hasAvoid || sw <= 0 || sh <= 0)
++            return true;
++        return avoidRegion.copy().intersect(CBox{sc<double>(sx), sc<double>(sy), sc<double>(sw), sc<double>(sh)}).empty();
++    };
++
++    CRegion snapped;
++    clipped.forEachRect([&snapped, &stripClear, monW, monH](const auto& RECT) {
++        int x1 = RECT.x1;
++        int y1 = RECT.y1;
++        int x2 = RECT.x2;
++        int y2 = RECT.y2;
++        if (x2 <= x1 || y2 <= y1)
++            return;
++
++        const int candX1 = std::max(0, x1 & ~31);
++        if (candX1 < x1 && stripClear(candX1, y1, x1 - candX1, y2 - y1))
++            x1 = candX1;
++
++        const int candX2 = std::min(monW, (x2 + 31) & ~31);
++        if (candX2 > x2 && stripClear(x2, y1, candX2 - x2, y2 - y1))
++            x2 = candX2;
++
++        const int candY1 = std::max(0, y1 & ~31);
++        if (candY1 < y1 && stripClear(x1, candY1, x2 - x1, y1 - candY1))
++            y1 = candY1;
++
++        const int candY2 = std::min(monH, (y2 + 31) & ~31);
++        if (candY2 > y2 && stripClear(x1, y2, x2 - x1, candY2 - y2))
++            y2 = candY2;
++
++        snapped.add(CBox{sc<double>(x1), sc<double>(y1), sc<double>(x2 - x1), sc<double>(y2 - y1)});
++    });
++
++    CRegion strip = snapped.copy();
++    strip.subtract(clipped);
++    if (strip.empty())
++        return;
++
++    if (hasAvoid && !strip.copy().intersect(avoidRegion).empty())
++        return;
++
++    damage = snapped;
++}
++
+ void auroraPrepareMainFBForPass(Render::CRenderContext& ctx, const CRegion& passDamage, bool anyActiveLiveBlur, bool anyActivePrecomputeBlur, bool anyActivePreBlur,
+                                 bool anyActiveBackdropScope, bool anySafeCustom, bool anyUnsafeCustom, bool anyTransformedOrFB) {
+     if (ctx.m_mode != RENDER_MODE_NORMAL || ctx.m_gl.fakeFrame || ctx.readOnlyEffects() || !ctx.m_data.pMonitor)
+@@ -1754,7 +1834,7 @@ WP<CShader> CHyprOpenGLImpl::renderToFBInternal(CRenderContext& ctx, SP<ITexture
+         default: RASSERT(false, "tex->m_iTarget unsupported!");
+     }
+ 
+-    if ((data.finalMonitorCM && !s_auroraFrameHasUnderlayHole) ||
++    if ((data.finalMonitorCM && !s_auroraFrameHasUnderlayHole) || s_auroraForceOpaqueSurface ||
+         (ctx.m_data.currentWindow && ctx.m_data.currentWindow->m_ruleApplicator->RGBX().valueOrDefault()))
+         shaderFeatures &= ~SH_FEAT_RGBA;
+ 
+diff --git a/src/render/Renderer.cpp b/src/render/Renderer.cpp
+index c9a8af3..934933c 100644
+--- a/src/render/Renderer.cpp
++++ b/src/render/Renderer.cpp
+@@ -97,12 +97,86 @@ using namespace Desktop::View;
+ using namespace Render;
+ 
+ extern "C" {
++#include <sys/stat.h>
+ #include <xf86drm.h>
+ }
+ 
++static bool auroraIsAppleDRMOutput(const PHLMONITOR& pMonitor) {
++    if (!pMonitor || !pMonitor->m_output || !pMonitor->m_output->getBackend())
++        return false;
++    const int fd = pMonitor->m_output->getBackend()->drmFD();
++    if (fd < 0)
++        return false;
++    struct stat st{};
++    if (fstat(fd, &st) != 0)
++        return false;
++    static std::unordered_map<dev_t, bool> cache;
++    if (const auto it = cache.find(st.st_rdev); it != cache.end())
++        return it->second;
++    bool isApple = false;
++    if (auto* v = drmGetVersion(fd)) {
++        if (v->name && std::string_view{v->name, sc<size_t>(v->name_len)} == "apple")
++            isApple = true;
++        drmFreeVersion(v);
++    }
++    cache.emplace(st.st_rdev, isApple);
++    return isApple;
++}
++
++static bool  s_auroraCursorTickerArmed     = false;
++static float s_auroraCursorTickerTimeout   = 0.F;
++static bool  s_auroraCursorRecheckPending  = false;
++static bool  s_auroraCursorHiddenOnTimeout = false;
++
++void auroraNotifyCursorActivity() {
++    if UNLIKELY (s_auroraCursorHiddenOnTimeout && g_pHyprRenderer)
++        g_pHyprRenderer->ensureCursorRenderingMode();
++}
++
++static void auroraScheduleCursorRecheck() {
++    if (s_auroraCursorRecheckPending || !g_pEventLoopManager)
++        return;
++
++    s_auroraCursorRecheckPending = true;
++    g_pEventLoopManager->doLater([]() {
++        s_auroraCursorRecheckPending = false;
++        if (g_pHyprRenderer)
++            g_pHyprRenderer->ensureCursorRenderingMode();
++    });
++}
++
++static void auroraSyncCursorTicker(IHyprRenderer* renderer, bool hidden) {
++    if (!renderer || !renderer->m_cursorTicker)
++        return;
++
++    static auto PCURSORTIMEOUT = CConfigValue<Config::FLOAT>("cursor:inactive_timeout");
++    const float timeout        = *PCURSORTIMEOUT;
++
++    if (hidden || timeout <= 0.F) {
++        if (s_auroraCursorTickerArmed) {
++            wl_event_source_timer_update(renderer->m_cursorTicker, 0);
++            s_auroraCursorTickerArmed = false;
++        }
++        s_auroraCursorTickerTimeout = timeout;
++        return;
++    }
++
++    const bool timeoutChanged = timeout != s_auroraCursorTickerTimeout;
++    if (s_auroraCursorTickerArmed && !timeoutChanged)
++        return;
++
++    const float elapsedSec = g_pInputManager ? g_pInputManager->m_lastCursorMovement.getSeconds() : 0.F;
++    const float remSec     = std::max(0.01F, timeout - elapsedSec);
++    const int   delayMs    = std::max(10, sc<int>(std::ceil(remSec * 1000.F)) + 10);
++
++    wl_event_source_timer_update(renderer->m_cursorTicker, delayMs);
++    s_auroraCursorTickerArmed   = true;
++    s_auroraCursorTickerTimeout = timeout;
++}
++
+ static int cursorTicker(void* data) {
++    s_auroraCursorTickerArmed = false;
+     g_pHyprRenderer->ensureCursorRenderingMode();
+-    wl_event_source_timer_update(g_pHyprRenderer->m_cursorTicker, 500);
+     return 0;
+ }
+ 
+@@ -171,14 +245,24 @@ IHyprRenderer::IHyprRenderer() {
+ 
+     static auto P2 = Event::bus()->m_events.input.mouse.move.listen([&](Vector2D pos, Event::SCallbackInfo&) {
+         if (!m_cursorHiddenConditions.hiddenOnKeyboard && m_cursorHiddenConditions.hiddenOnTouch == g_pInputManager->m_lastInputTouch &&
+-            m_cursorHiddenConditions.hiddenOnTablet == g_pInputManager->m_lastInputTablet && !m_cursorHiddenConditions.hiddenOnTimeout)
++            m_cursorHiddenConditions.hiddenOnTablet == g_pInputManager->m_lastInputTablet && !m_cursorHiddenConditions.hiddenOnTimeout) {
++            if (!m_cursorHidden && !s_auroraCursorTickerArmed)
++                auroraSyncCursorTicker(this, false);
+             return;
++        }
+ 
+         m_cursorHiddenConditions.hiddenOnKeyboard = false;
+         m_cursorHiddenConditions.hiddenOnTimeout  = false;
+         m_cursorHiddenConditions.hiddenOnTouch    = g_pInputManager->m_lastInputTouch;
+         m_cursorHiddenConditions.hiddenOnTablet   = g_pInputManager->m_lastInputTablet;
+         ensureCursorRenderingMode();
++        if (m_cursorHiddenConditions.hiddenOnTimeout)
++            auroraScheduleCursorRecheck();
++    });
++
++    static auto P6 = Event::bus()->m_events.input.mouse.button.listen([&](IPointer::SButtonEvent e, Event::SCallbackInfo&) {
++        if (m_cursorHiddenConditions.hiddenOnTimeout)
++            auroraScheduleCursorRecheck();
+     });
+ 
+     static auto P3 = Event::bus()->m_events.monitor.focused.listen([&](PHLMONITOR mon) {
+@@ -196,8 +280,11 @@ IHyprRenderer::IHyprRenderer() {
+             addWindowToRenderUnfocused(window);
+     });
+ 
++    static auto P5 = Event::bus()->m_events.config.reloaded.listen([this]() { ensureCursorRenderingMode(); });
++    static auto P7 = Event::bus()->m_events.config.props_refreshed.listen([this](const bool) { ensureCursorRenderingMode(); });
++
+     m_cursorTicker = wl_event_loop_add_timer(g_pCompositor->m_wlEventLoop, cursorTicker, nullptr);
+-    wl_event_source_timer_update(m_cursorTicker, 500);
++    auroraSyncCursorTicker(this, m_cursorHidden);
+ 
+     m_renderUnfocusedTimer = makeShared<CEventLoopTimer>(
+         std::nullopt,
+@@ -237,6 +324,7 @@ IHyprRenderer::IHyprRenderer() {
+ }
+ 
+ IHyprRenderer::~IHyprRenderer() {
++    s_auroraCursorTickerArmed = false;
+     if (m_cursorTicker)
+         wl_event_source_remove(m_cursorTicker);
+ }
+@@ -1775,7 +1863,7 @@ bool IHyprRenderer::shouldUseNewBlurOptimizations(CRenderContext& ctx, PHLLS pLa
+     if (pWindow && pWindow->m_ruleApplicator->xray().hasValue() && !pWindow->m_ruleApplicator->xray().valueOrDefault())
+         return false;
+ 
+-    if (pLayer && pLayer->m_ruleApplicator->xray().valueOrDefault() == 0)
++    if (pLayer && pLayer->m_ruleApplicator->xray().hasValue() && !pLayer->m_ruleApplicator->xray().valueOrDefault())
+         return false;
+ 
+     if ((*PBLURNEWOPTIMIZE && pWindow && !pWindow->isFloating() && !pWindow->onSpecialWorkspace()) || *PBLURXRAY)
+@@ -2377,9 +2465,18 @@ void IHyprRenderer::renderMirrored(CRenderContext& ctx) {
+     addPassElement(ctx, makeUnique<CTexPassElement>(std::move(data)));
+ }
+ 
+-uint8_t auroraGetSurfaceYUVColorEncoding(CWLSurfaceResource& surf);
++uint8_t         auroraGetSurfaceYUVColorEncoding(CWLSurfaceResource& surf);
++Time::steady_tp auroraSurfaceLastDamageCommit(const CWLSurfaceResource* surf);
++Time::steady_tp auroraSurfaceLastSubstantialDamageCommit(const CWLSurfaceResource* surf);
++bool            auroraSurfaceIsActivelyUpdating(const CWLSurfaceResource* surf, const Time::steady_tp& now);
++void            auroraUpdateUnderlayScanoutTranche(SP<CWLSurfaceResource> surface, PHLMONITOR pMonitor);
+ 
+ namespace {
++    static constexpr auto AURORA_UNDERLAY_PAUSE_TIMEOUT           = std::chrono::milliseconds(1500);
++    static constexpr auto AURORA_UNDERLAY_FEEDBACK_STICKY_TIMEOUT = std::chrono::seconds(5);
++
++    bool                  auroraBoxEqual(const CBox& a, const CBox& b);
++
+     struct SAuroraOverlayCandidate {
+         SP<CWLSurfaceResource>           surface;
+         PHLWINDOW                        window;
+@@ -2391,6 +2488,7 @@ namespace {
+         float                            roundingPx    = 0.F;
+         float                            roundingPower = 2.F;
+         bool                             isUnderlay    = false;
++        bool                             isRGB         = false;
+         Aquamarine::eOutputColorEncoding colorEncoding = Aquamarine::AQ_OUTPUT_COLOR_ENCODING_AUTO;
+         Aquamarine::eOutputColorRange    colorRange    = Aquamarine::AQ_OUTPUT_COLOR_RANGE_AUTO;
+         uint32_t                         drmFormat     = DRM_FORMAT_INVALID;
+@@ -2401,6 +2499,7 @@ namespace {
+         bool                             active        = false;
+         bool                             primaryClean  = false;
+         bool                             isUnderlay    = false;
++        bool                             isRGB         = false;
+         WP<CWLSurfaceResource>           surface;
+         const void*                      surfaceRaw    = nullptr;
+         WP<IHLBuffer>                    lastBuffer;
+@@ -2411,26 +2510,69 @@ namespace {
+         float                            roundingPower = 2.F;
+         Aquamarine::eOutputColorEncoding colorEncoding = Aquamarine::AQ_OUTPUT_COLOR_ENCODING_AUTO;
+         Aquamarine::eOutputColorRange    colorRange    = Aquamarine::AQ_OUTPUT_COLOR_RANGE_AUTO;
+-        uint32_t                         drmFormat     = DRM_FORMAT_INVALID;
+-        uint64_t                         drmModifier   = DRM_FORMAT_MOD_INVALID;
+-        Time::steady_tp                  backoffUntil  = {};
++        struct SRGBFailureKey {
++            const void* surfaceRaw  = nullptr;
++            CBox        srcBox      = {};
++            CBox        dstBox      = {};
++            uint32_t    drmFormat   = DRM_FORMAT_INVALID;
++            uint64_t    drmModifier = DRM_FORMAT_MOD_INVALID;
++        };
++
++        uint32_t                         drmFormat                       = DRM_FORMAT_INVALID;
++        uint64_t                         drmModifier                     = DRM_FORMAT_MOD_INVALID;
++        Time::steady_tp                  backoffUntil                    = {};
++        Time::steady_tp                  lastBufferChange                = {};
++        WP<CWLSurfaceResource>           pausedDemotedSurface;
++        const void*                      pausedDemotedSurfRaw            = nullptr;
++        WP<IHLBuffer>                    pausedDemotedBuffer;
++        Time::steady_tp                  pausedDemotedDamageTs           = {};
++        WP<CWLSurfaceResource>           underlayFeedbackSurface;
++        const void*                      underlayFeedbackSurfRaw         = nullptr;
++        Time::steady_tp                  underlayFeedbackIneligibleSince = {};
++        SRGBFailureKey                   rgbFailedKey                    = {};
++        WP<CWLSurfaceResource>           rgbFailedSurface;
++        Time::steady_tp                  rgbBackoffUntil                 = {};
++        uint8_t                          rgbFailCount                    = 0;
++        SP<CEventLoopTimer>              pauseTimer;
++
++        void                             disarmPauseTimer() {
++            if (pauseTimer && pauseTimer->armed())
++                pauseTimer->updateTimeout(std::nullopt);
++        }
++
++        void                             clearPausedDemotion() {
++            pausedDemotedSurface.reset();
++            pausedDemotedSurfRaw  = nullptr;
++            pausedDemotedBuffer.reset();
++            pausedDemotedDamageTs = {};
++        }
++
++        void                             clearRGBFailure() {
++            rgbFailedKey = {};
++            rgbFailedSurface.reset();
++            rgbBackoffUntil = {};
++            rgbFailCount    = 0;
++        }
+ 
+         void                             resetActive() {
+-            active        = false;
+-            primaryClean  = false;
+-            isUnderlay    = false;
++            active           = false;
++            primaryClean     = false;
++            isUnderlay       = false;
++            isRGB            = false;
+             surface.reset();
+-            surfaceRaw    = nullptr;
++            surfaceRaw       = nullptr;
+             lastBuffer.reset();
+-            srcBox        = {};
+-            dstBox        = {};
+-            roundBoxPx    = {};
+-            roundingPx    = 0.F;
+-            roundingPower = 2.F;
+-            colorEncoding = Aquamarine::AQ_OUTPUT_COLOR_ENCODING_AUTO;
+-            colorRange    = Aquamarine::AQ_OUTPUT_COLOR_RANGE_AUTO;
+-            drmFormat     = DRM_FORMAT_INVALID;
+-            drmModifier   = DRM_FORMAT_MOD_INVALID;
++            srcBox           = {};
++            dstBox           = {};
++            roundBoxPx       = {};
++            roundingPx       = 0.F;
++            roundingPower    = 2.F;
++            colorEncoding    = Aquamarine::AQ_OUTPUT_COLOR_ENCODING_AUTO;
++            colorRange       = Aquamarine::AQ_OUTPUT_COLOR_RANGE_AUTO;
++            drmFormat        = DRM_FORMAT_INVALID;
++            drmModifier      = DRM_FORMAT_MOD_INVALID;
++            lastBufferChange = {};
++            disarmPauseTimer();
+         }
+     };
+ 
+@@ -2439,6 +2581,46 @@ namespace {
+         return *map;
+     }
+ 
++    void auroraArmOverlayPauseTimer(SAuroraOverlayState& st, const PHLMONITOR& pMonitor) {
++        if (!pMonitor || !g_pEventLoopManager)
++            return;
++        if (!st.pauseTimer) {
++            st.pauseTimer = makeShared<CEventLoopTimer>(
++                std::nullopt,
++                [weakMon = PHLMONITORREF{pMonitor}](SP<CEventLoopTimer> self, void*) {
++                    const auto mon = weakMon.lock();
++                    if (!mon) {
++                        if (g_pEventLoopManager)
++                            g_pEventLoopManager->removeTimer(self);
++                        return;
++                    }
++                    auto& states = auroraOverlayStates();
++                    auto  it     = states.find(mon.get());
++                    if (it == states.end() || !it->second.active || !it->second.isUnderlay || !mon->m_dpmsStatus)
++                        return;
++                    if (const auto surf = it->second.surface.lock()) {
++                        const auto dmg = it->second.isRGB ? auroraSurfaceLastSubstantialDamageCommit(surf.get()) : auroraSurfaceLastDamageCommit(surf.get());
++                        if (dmg != Time::steady_tp{} && dmg > it->second.lastBufferChange)
++                            it->second.lastBufferChange = dmg;
++                    }
++                    if (it->second.lastBufferChange == Time::steady_tp{})
++                        return;
++                    const auto now     = Time::steadyNow();
++                    const auto elapsed = now - it->second.lastBufferChange;
++                    if (elapsed < AURORA_UNDERLAY_PAUSE_TIMEOUT) {
++                        const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(AURORA_UNDERLAY_PAUSE_TIMEOUT - elapsed) + std::chrono::milliseconds(10);
++                        self->updateTimeout(rem);
++                        return;
++                    }
++                    mon->scheduleFrame(Aquamarine::IOutput::AQ_SCHEDULE_DAMAGE);
++                },
++                nullptr);
++            g_pEventLoopManager->addTimer(st.pauseTimer);
++        }
++        if (!st.pauseTimer->armed())
++            st.pauseTimer->updateTimeout(AURORA_UNDERLAY_PAUSE_TIMEOUT);
++    }
++
+     bool auroraOverlayDisabledByEnv() {
+         static const bool disabled = [] {
+             const char* env = std::getenv("HYPRLAND_NO_OVERLAY");
+@@ -2447,6 +2629,12 @@ namespace {
+         return disabled;
+     }
+ 
++    bool auroraRendererPrimariesApproxEqual(const NColorManagement::SPCPRimaries& a, const NColorManagement::SPCPRimaries& b) {
++        constexpr double EPS = 1e-5;
++        return std::abs(a.red.x - b.red.x) <= EPS && std::abs(a.red.y - b.red.y) <= EPS && std::abs(a.green.x - b.green.x) <= EPS && std::abs(a.green.y - b.green.y) <= EPS &&
++            std::abs(a.blue.x - b.blue.x) <= EPS && std::abs(a.blue.y - b.blue.y) <= EPS && std::abs(a.white.x - b.white.x) <= EPS && std::abs(a.white.y - b.white.y) <= EPS;
++    }
++
+     bool auroraUnderlayDisabledByEnv() {
+         static const bool disabled = [] {
+             const char* env = std::getenv("HYPRLAND_NO_UNDERLAY");
+@@ -2455,6 +2643,121 @@ namespace {
+         return disabled;
+     }
+ 
++    bool auroraRGBUnderlayDisabledByEnv() {
++        static const bool disabled = [] {
++            const char* env = std::getenv("HYPRLAND_NO_RGB_UNDERLAY");
++            return env && std::strcmp(env, "1") == 0;
++        }();
++        return disabled;
++    }
++
++    bool auroraFormatIsUnderlayRGB(uint32_t fmt) {
++        switch (fmt) {
++            case DRM_FORMAT_XRGB8888:
++            case DRM_FORMAT_ARGB8888:
++            case DRM_FORMAT_XBGR8888:
++            case DRM_FORMAT_ABGR8888: return true;
++            default: return false;
++        }
++    }
++
++    bool auroraShouldResetUnderlayFeedbackImmediately(const SP<CWLSurfaceResource>& surf, const PHLMONITOR& pMonitor) {
++        if (!surf || !surf->good() || !surf->m_mapped || !pMonitor)
++            return true;
++        if (pMonitor->m_directScanoutIsActive || !pMonitor->m_lastScanout.expired())
++            return true;
++        if (pMonitor->m_activeWorkspace && Fullscreen::controller() && Fullscreen::controller()->hasFullscreen(pMonitor->m_activeWorkspace))
++            return true;
++        const auto wlSurf = Desktop::View::CWLSurface::fromResource(surf);
++        const auto win    = (wlSurf && wlSurf->view()) ? Desktop::View::CWindow::fromView(wlSurf->view()) : nullptr;
++        if (!win || !win->mapped())
++            return true;
++        if (Fullscreen::controller() &&
++            (Fullscreen::controller()->getFullscreenModes(win).internal == Fullscreen::FSMODE_FULLSCREEN || Fullscreen::controller()->isFullscreen(win)))
++            return true;
++        if (win->m_monitor.lock() != pMonitor)
++            return true;
++        return false;
++    }
++
++    void auroraSyncUnderlayFeedback(SAuroraOverlayState& st, const PHLMONITOR& pMonitor, const SP<CWLSurfaceResource>& desiredSurf, const Time::steady_tp& now,
++                                    bool forceImmediateReset = false) {
++        const auto prevSurf = st.underlayFeedbackSurface.lock();
++        if (desiredSurf) {
++            st.underlayFeedbackIneligibleSince = {};
++            if (prevSurf == desiredSurf) {
++                if (pMonitor)
++                    auroraUpdateUnderlayScanoutTranche(desiredSurf, pMonitor);
++                return;
++            }
++
++            if (prevSurf)
++                auroraUpdateUnderlayScanoutTranche(prevSurf, nullptr);
++
++            st.underlayFeedbackSurface = desiredSurf;
++            st.underlayFeedbackSurfRaw = desiredSurf.get();
++            if (pMonitor)
++                auroraUpdateUnderlayScanoutTranche(desiredSurf, pMonitor);
++            return;
++        }
++
++        if (!prevSurf) {
++            const bool hadRaw = st.underlayFeedbackSurfRaw != nullptr;
++            st.underlayFeedbackSurface.reset();
++            st.underlayFeedbackSurfRaw         = nullptr;
++            st.underlayFeedbackIneligibleSince = {};
++            if (hadRaw && pMonitor)
++                auroraUpdateUnderlayScanoutTranche(nullptr, pMonitor);
++            return;
++        }
++
++        const bool resetNow = forceImmediateReset || auroraShouldResetUnderlayFeedbackImmediately(prevSurf, pMonitor);
++        if (!resetNow) {
++            if (st.underlayFeedbackIneligibleSince == Time::steady_tp{})
++                st.underlayFeedbackIneligibleSince = now;
++            if (now - st.underlayFeedbackIneligibleSince < AURORA_UNDERLAY_FEEDBACK_STICKY_TIMEOUT)
++                return;
++        }
++
++        auroraUpdateUnderlayScanoutTranche(prevSurf, nullptr);
++        st.underlayFeedbackSurface.reset();
++        st.underlayFeedbackSurfRaw         = nullptr;
++        st.underlayFeedbackIneligibleSince = {};
++        if (pMonitor)
++            auroraUpdateUnderlayScanoutTranche(nullptr, pMonitor);
++    }
++
++    void auroraClearUnderlayFeedback(SAuroraOverlayState& st, Monitor::CMonitor* monitor = nullptr) {
++        if (const auto prevSurf = st.underlayFeedbackSurface.lock())
++            auroraUpdateUnderlayScanoutTranche(prevSurf, nullptr);
++        st.underlayFeedbackSurface.reset();
++        st.underlayFeedbackSurfRaw         = nullptr;
++        st.underlayFeedbackIneligibleSince = {};
++        if (monitor && State::monitorState()) {
++            for (const auto& m : State::monitorState()->monitors()) {
++                if (m.get() == monitor) {
++                    auroraUpdateUnderlayScanoutTranche(nullptr, m);
++                    break;
++                }
++            }
++        }
++    }
++
++    void auroraRecordRGBFailure(SAuroraOverlayState& st, const SAuroraOverlayCandidate& cand, const Time::steady_tp& now, Monitor::CMonitor* monitor) {
++        st.rgbFailCount     = std::min<uint8_t>(st.rgbFailCount + 1, 6);
++        st.rgbFailedSurface = cand.surface;
++        st.rgbFailedKey     = {
++                .surfaceRaw  = cand.surface.get(),
++                .srcBox      = cand.srcBox,
++                .dstBox      = cand.dstBox,
++                .drmFormat   = cand.drmFormat,
++                .drmModifier = cand.drmModifier,
++        };
++        const int backoffSec = std::min(60, 2 << std::min<uint8_t>(st.rgbFailCount > 0 ? st.rgbFailCount - 1 : 0, 5));
++        st.rgbBackoffUntil   = now + std::chrono::seconds(backoffSec);
++        auroraClearUnderlayFeedback(st, monitor);
++    }
++
+     bool auroraFormatHasFullAlpha(uint32_t fmt) {
+         switch (fmt) {
+             case DRM_FORMAT_ARGB8888:
+@@ -2645,7 +2948,11 @@ namespace {
+     };
+ 
+     std::optional<SAuroraOverlayCandidate> auroraFindOverlayCandidate(IHyprRenderer& renderer, PHLMONITOR pMonitor,
+-                                                                      const std::vector<SAuroraVisibleIMEPopup>& visibleIMEPopups, const Time::steady_tp& now) {
++                                                                      const std::vector<SAuroraVisibleIMEPopup>& visibleIMEPopups, const Time::steady_tp& now,
++                                                                      SP<CWLSurfaceResource>* outUnderlayFeedbackSurface = nullptr) {
++        if (outUnderlayFeedbackSurface)
++            outUnderlayFeedbackSurface->reset();
++
+         if (auroraOverlayDisabledByEnv())
+             return std::nullopt;
+ 
+@@ -2666,8 +2973,9 @@ namespace {
+         if (pMonitor->m_output->state->needsReconfig())
+             return std::nullopt;
+ 
+-        if (auto it = auroraOverlayStates().find(pMonitor.get());
+-            it != auroraOverlayStates().end() && it->second.backoffUntil != Time::steady_tp{} && now < it->second.backoffUntil)
++        const auto& overlayStatesMap = auroraOverlayStates();
++        const auto  curStateIt       = overlayStatesMap.find(pMonitor.get());
++        if (curStateIt != overlayStatesMap.end() && curStateIt->second.backoffUntil != Time::steady_tp{} && now < curStateIt->second.backoffUntil)
+             return std::nullopt;
+ 
+         const auto& overlayFormats = pMonitor->m_output->getOverlayFormats();
+@@ -2728,6 +3036,7 @@ namespace {
+         static auto PDEBUGOVERLAY = CConfigValue<Config::INTEGER>("debug:overlay");
+         static auto PDIMAROUND    = CConfigValue<Config::FLOAT>("decoration:dim_around");
+         static auto PNONSHADER    = CConfigValue<Config::INTEGER>("render:non_shader_cm");
++        static auto PENABLECM     = CConfigValue<Config::INTEGER>("render:cm_enabled");
+         static auto PSCREENSHADER = CConfigValue<std::string>("decoration:screen_shader");
+         static auto PBLUR         = CConfigValue<Config::INTEGER>("decoration:blur:enabled");
+         static auto PBLURIMES     = CConfigValue<Config::INTEGER>("decoration:blur:input_methods");
+@@ -2739,27 +3048,30 @@ namespace {
+         if (!screenShader.empty() && screenShader != STRVAL_EMPTY)
+             return std::nullopt;
+ 
+-        if (!isUnderlay && pMonitor == Desktop::focusState()->monitor()) {
+-            if (Notification::overlay() && Notification::overlay()->hasAny())
+-                return std::nullopt;
+-            if (ErrorOverlay::overlay() && ErrorOverlay::overlay()->active())
+-                return std::nullopt;
+-        }
++        const bool hasOverlayUIOnMonitor = pMonitor == Desktop::focusState()->monitor() &&
++            ((Notification::overlay() && Notification::overlay()->hasAny()) || (ErrorOverlay::overlay() && ErrorOverlay::overlay()->active()));
++        if (!isUnderlay && hasOverlayUIOnMonitor)
++            return std::nullopt;
+ 
+         // Debug overlay draws translucent live-blurred rects over the primary monitor; never bypass it.
+         if (*PDEBUGOVERLAY == 1 && !State::monitorState()->monitors().empty() && pMonitor == State::monitorState()->monitors().front())
+             return std::nullopt;
+ 
++        bool allowRGBUnderlay = isUnderlay && !auroraRGBUnderlayDisabledByEnv() && !hasOverlayUIOnMonitor && pMonitor->m_scale > 0.F &&
++            std::abs(pMonitor->m_scale - std::round(pMonitor->m_scale)) <= 0.001F && (!PROTO::data || !PROTO::data->dndActive()) &&
++            (!g_layoutManager || !g_layoutManager->dragController()->target());
++
+         // Check layer dimAround on any layer surface (top-overlay cannot sit below Primary dim rect,
+-        // and 2-bit-alpha AR30/AB30 would band translucent dim rects over the video hole).
+-        if (!isUnderlay || isBinaryAlphaUnderlay) {
+-            for (const auto& lsl : pMonitor->m_layerSurfaceLayers) {
+-                for (const auto& lsRef : lsl) {
+-                    const auto ls = lsRef.lock();
+-                    if (!Desktop::View::validMapped(ls) || !ls->alphaNonZero() || ls->isHiddenByFullscreen(pMonitor))
+-                        continue;
+-                    if (*PDIMAROUND && ls->m_ruleApplicator->dimAround().valueOrDefault())
++        // and RGB underlay falls back immediately when any layer dims around).
++        for (const auto& lsl : pMonitor->m_layerSurfaceLayers) {
++            for (const auto& lsRef : lsl) {
++                const auto ls = lsRef.lock();
++                if (!Desktop::View::validMapped(ls) || !ls->alphaNonZero() || ls->isHiddenByFullscreen(pMonitor))
++                    continue;
++                if (*PDIMAROUND && ls->m_ruleApplicator->dimAround().valueOrDefault()) {
++                    if (!isUnderlay || isBinaryAlphaUnderlay)
+                         return std::nullopt;
++                    allowRGBUnderlay = false;
+                 }
+             }
+         }
+@@ -2778,8 +3090,11 @@ namespace {
+                 continue;
+             if (!renderer.shouldRenderWindow(w, pMonitor))
+                 continue;
+-            if ((!isUnderlay || isBinaryAlphaUnderlay) && *PDIMAROUND && w->m_ruleApplicator->dimAround().valueOrDefault())
+-                return std::nullopt;
++            if (*PDIMAROUND && w->m_ruleApplicator->dimAround().valueOrDefault()) {
++                if (!isUnderlay || isBinaryAlphaUnderlay)
++                    return std::nullopt;
++                allowRGBUnderlay = false;
++            }
+             if (w->isFloating())
+                 continue;
+             if (w->onSpecialWorkspace())
+@@ -2845,8 +3160,8 @@ namespace {
+                 swCursorBox.expand(2);
+         }
+ 
+-        auto occludedByLayersOrCursor = [&](const CBox& localLogicalBox) -> bool {
+-            if ((!isUnderlay || isBinaryAlphaUnderlay) && hasSoftwareCursor && swCursorBox.w > 0 && swCursorBox.h > 0 && swCursorBox.overlaps(localLogicalBox))
++        auto occludedByLayersOrCursor = [&](const CBox& localLogicalBox, bool strictRGB) -> bool {
++            if ((!isUnderlay || isBinaryAlphaUnderlay || strictRGB) && hasSoftwareCursor && swCursorBox.w > 0 && swCursorBox.h > 0 && swCursorBox.overlaps(localLogicalBox))
+                 return true;
+ 
+             for (const uint32_t layerIdx : {ZWLR_LAYER_SHELL_V1_LAYER_TOP, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY}) {
+@@ -2857,7 +3172,7 @@ namespace {
+ 
+                     const bool  lsLiveBlur = auroraUsesLiveBlur(renderer, pMonitor, ls, nullptr);
+                     const float lsAlpha    = ls->alpha().getTotal();
+-                    if (isUnderlay && !lsLiveBlur && !isBinaryAlphaUnderlay)
++                    if (isUnderlay && !strictRGB && !lsLiveBlur && !isBinaryAlphaUnderlay)
+                         continue;
+ 
+                     const Vector2D lsPos = ls->position(Desktop::View::IGeometric::GEOMETRIC_CURRENT) - pMonitor->m_position;
+@@ -2869,10 +3184,10 @@ namespace {
+ 
+                             const bool surfOpaque = auroraSurfaceOpaqueAtFullAlpha(s, lsAlpha);
+                             const bool activeBlur = lsLiveBlur && !surfOpaque;
+-                            if (isUnderlay && !activeBlur)
++                            if (isUnderlay && !strictRGB && !activeBlur)
+                                 return;
+ 
+-                            const double pad = (activeBlur || (!isUnderlay && ls->shouldBlur())) ? std::max(1.0, blurExpandLogical) : 1.0;
++                            const double pad = (activeBlur || ((!isUnderlay || strictRGB) && ls->shouldBlur())) ? std::max(1.0, blurExpandLogical) : 1.0;
+                             CBox         box = {lsPos.x + off.x, lsPos.y + off.y, s->m_current.size.x, s->m_current.size.y};
+                             if (box.expand(pad).overlaps(localLogicalBox))
+                                 hit = true;
+@@ -2891,13 +3206,13 @@ namespace {
+                         continue;
+                     const Vector2D lsPos        = ls->position(Desktop::View::IGeometric::GEOMETRIC_CURRENT) - pMonitor->m_position;
+                     const bool     lsBlurPopups = ls->m_ruleApplicator->blurPopups().valueOrDefault();
+-                    if (auroraPopupsOverlapBox(ls->popupHead().get(), lsPos, localLogicalBox, blurExpandLogical, isUnderlay, lsBlurPopups, isBinaryAlphaUnderlay,
++                    if (auroraPopupsOverlapBox(ls->popupHead().get(), lsPos, localLogicalBox, blurExpandLogical, isUnderlay && !strictRGB, lsBlurPopups, isBinaryAlphaUnderlay,
+                                                ls->alpha().getTotal()))
+                         return true;
+                 }
+             }
+ 
+-            // IME popups render above overlays; check live blur (blur:input_methods) and non-opaque AR30 overlap
++            // IME popups render above overlays; check live blur (blur:input_methods) for YUV underlay, or any overlap for RGB underlay.
+             if (isUnderlay && !visibleIMEPopups.empty()) {
+                 const bool imeBlurs = *PBLUR && *PBLURIMES;
+                 for (const auto& imep : visibleIMEPopups) {
+@@ -2913,7 +3228,7 @@ namespace {
+ 
+                             const bool surfOpaque = auroraSurfaceOpaqueAtFullAlpha(s);
+                             const bool activeBlur = imeBlurs && !surfOpaque;
+-                            if (!activeBlur && !(isBinaryAlphaUnderlay && !surfOpaque))
++                            if (!strictRGB && !activeBlur && !(isBinaryAlphaUnderlay && !surfOpaque))
+                                 return;
+ 
+                             const double pad = activeBlur ? std::max(1.0, blurExpandLogical) : 1.0;
+@@ -2930,8 +3245,12 @@ namespace {
+             return false;
+         };
+ 
++        const auto curActiveSurf = (curStateIt != overlayStatesMap.end() && curStateIt->second.active && curStateIt->second.isUnderlay) ? curStateIt->second.surface.lock() : nullptr;
++
++        const bool                             isAppleDRM = auroraIsAppleDRMOutput(pMonitor);
+         std::optional<SAuroraOverlayCandidate> best;
+-        double                                 bestArea = 0.0;
++        double                                 bestArea         = 0.0;
++        double                                 bestFeedbackArea = 0.0;
+ 
+         for (size_t wi = 0; wi < ordered.size(); ++wi) {
+             const auto& w = ordered[wi];
+@@ -2958,6 +3277,9 @@ namespace {
+             if (isUnderlay && auroraUsesLiveBlur(renderer, pMonitor, nullptr, w))
+                 continue;
+ 
++            const auto winRenderPres      = w->presentation().renderPresentation();
++            const bool canConsiderRGBRoot = allowRGBUnderlay && !isFS && !w->shouldBlur(winRenderPres) && w->presentation().opaque(winRenderPres);
++
+             // For top-overlay, reject if any over/overlay window decoration could draw inside the client surface.
+             // For underlay, decorations (borders, hyprbars / titlebars) draw on Primary above the underlay cleanly.
+             if (!isUnderlay && !w->backend().traits().suggestsNoBorder && !isFS) {
+@@ -3025,9 +3347,55 @@ namespace {
+                     continue;
+ 
+                 const auto params = s->m_current.buffer->dmabuf();
+-                if (!params.success || !NFormatUtils::isFormatYUV(params.format))
++                if (!params.success)
++                    continue;
++
++                const bool isYUV = NFormatUtils::isFormatYUV(params.format);
++                const bool isRGB = !isYUV && isRoot && canConsiderRGBRoot && auroraFormatIsUnderlayRGB(params.format);
++                if (!isYUV && !isRGB)
++                    continue;
++
++                // Always prioritize YUV video underlay over RGB window underlay.
++                if (isRGB && best.has_value() && !best->isRGB)
++                    continue;
++
++                const auto curDmgTs        = isRGB ? auroraSurfaceLastSubstantialDamageCommit(s.get()) : auroraSurfaceLastDamageCommit(s.get());
++                const bool isPausedDemoted = isUnderlay && curStateIt != overlayStatesMap.end() && curStateIt->second.pausedDemotedSurfRaw == s.get() &&
++                    curStateIt->second.pausedDemotedSurface.lock() == s &&
++                    (isRGB || curStateIt->second.pausedDemotedBuffer.lock() == s->m_current.buffer.m_buffer) &&
++                    curDmgTs == curStateIt->second.pausedDemotedDamageTs;
++                if (!isRGB && isPausedDemoted)
+                     continue;
+ 
++                if (isRGB) {
++                    if (params.planes != 1 || params.strides[0] == 0)
++                        continue;
++                    if (!auroraSurfaceIsFullyOpaque(s, s->m_current.texture))
++                        continue;
++                    if (std::abs(surfSize.x - winSize.x) > 0.01 || std::abs(surfSize.y - winSize.y) > 0.01)
++                        continue;
++                    if (!w->backend().isX11() &&
++                        (std::abs(w->backend().reportedSize().x - surfSize.x) > 0.01 || std::abs(w->backend().reportedSize().y - surfSize.y) > 0.01))
++                        continue;
++
++                    // Reject RGB root underlay if this window has any visible subsurfaces (tooltips/hover/video overlays).
++                    bool hasOtherSubsurface = false;
++                    for (size_t sj = 0; sj < surfs.size(); ++sj) {
++                        if (sj == si)
++                            continue;
++                        const auto& other = surfs[sj].first;
++                        if (other && other->m_current.texture && other->m_current.size.x >= 1.0 && other->m_current.size.y >= 1.0) {
++                            hasOtherSubsurface = true;
++                            break;
++                        }
++                    }
++                    if (hasOtherSubsurface)
++                        continue;
++                }
++
++                const bool clientFormatHasUnderlayMod = std::ranges::any_of(overlayFormats, [&params](const auto& rf) {
++                    return rf.drmFormat == params.format && std::ranges::any_of(rf.modifiers, [](uint64_t m) { return m != DRM_FORMAT_MOD_INVALID; });
++                });
+                 const bool formatSupported = std::ranges::any_of(overlayFormats, [&params](const auto& rf) {
+                     if (rf.drmFormat != params.format)
+                         return false;
+@@ -3035,7 +3403,9 @@ namespace {
+                         return std::ranges::any_of(rf.modifiers, [](uint64_t m) { return m == DRM_FORMAT_MOD_LINEAR || m == DRM_FORMAT_MOD_INVALID; });
+                     return std::ranges::any_of(rf.modifiers, [mod = params.modifier](uint64_t m) { return m == mod; });
+                 });
+-                if (!formatSupported)
++                if (!isRGB && !formatSupported)
++                    continue;
++                if (isRGB && !formatSupported && !clientFormatHasUnderlayMod)
+                     continue;
+ 
+                 // Reject if subsurface extends past window bounds (would be squished/clipped by CSurfacePassElement)
+@@ -3064,21 +3434,32 @@ namespace {
+                 double     dw        = std::round(dstScaled.w);
+                 double     dh        = std::round(dstScaled.h);
+ 
+-                if (dx == -1.0) {
+-                    dx = 0.0;
+-                    dw -= 1.0;
+-                }
+-                if (dy == -1.0) {
+-                    dy = 0.0;
+-                    dh -= 1.0;
++                if (isRGB) {
++                    // Require exact integer pixel alignment and 1:1 unscaled mapping for crisp UI/text parity.
++                    if (std::abs(dstScaled.x - dx) > 0.01 || std::abs(dstScaled.y - dy) > 0.01 || std::abs(dstScaled.w - dw) > 0.01 || std::abs(dstScaled.h - dh) > 0.01)
++                        continue;
++                    if (std::abs(srcBox.x - std::round(srcBox.x)) > 0.01 || std::abs(srcBox.y - std::round(srcBox.y)) > 0.01 ||
++                        std::abs(srcBox.w - dw) > 0.01 || std::abs(srcBox.h - dh) > 0.01)
++                        continue;
++                } else {
++                    if (dx == -1.0) {
++                        dx = 0.0;
++                        dw -= 1.0;
++                    }
++                    if (dy == -1.0) {
++                        dy = 0.0;
++                        dh -= 1.0;
++                    }
++                    if (dx + dw == pMonitor->m_pixelSize.x + 1.0)
++                        dw = pMonitor->m_pixelSize.x - dx;
++                    if (dy + dh == pMonitor->m_pixelSize.y + 1.0)
++                        dh = pMonitor->m_pixelSize.y - dy;
+                 }
+-                if (dx + dw == pMonitor->m_pixelSize.x + 1.0)
+-                    dw = pMonitor->m_pixelSize.x - dx;
+-                if (dy + dh == pMonitor->m_pixelSize.y + 1.0)
+-                    dh = pMonitor->m_pixelSize.y - dy;
+ 
+-                // Apple DCP requires dstBox strictly inside screen space and >= 32x32
+-                if (dx < 0.0 || dy < 0.0 || dw < 32.0 || dh < 32.0 || dx + dw > pMonitor->m_pixelSize.x || dy + dh > pMonitor->m_pixelSize.y)
++                // Require dstBox strictly inside screen space; Apple DCP also requires >= 32x32.
++                if (dx < 0.0 || dy < 0.0 || dw <= 0.0 || dh <= 0.0 || dx + dw > pMonitor->m_pixelSize.x || dy + dh > pMonitor->m_pixelSize.y)
++                    continue;
++                if (isAppleDRM && (dw < 32.0 || dh < 32.0))
+                     continue;
+ 
+                 if (isBinaryAlphaUnderlay && roundingPx > 0.F && auroraRoundedCornersOverlap(winBoxPx, sc<double>(roundingPx) + 2.0, CBox{dx, dy, dw, dh}))
+@@ -3086,30 +3467,65 @@ namespace {
+ 
+                 // Apple DCP plane scaling limits: upscaling up to 4x (src/dst >= 0.25), downscaling up to 2x (src/dst <= 2.0),
+                 // mirroring apple-drm/plane.c integer check on truncated source dimensions (dst <= src * 4 && src <= dst * 2).
+-                const int64_t srcWInt = sc<int64_t>(std::max<long long>(0, std::llround(srcBox.w * 65536.0)) >> 16);
+-                const int64_t srcHInt = sc<int64_t>(std::max<long long>(0, std::llround(srcBox.h * 65536.0)) >> 16);
+-                const int64_t dstWInt = sc<int64_t>(dw);
+-                const int64_t dstHInt = sc<int64_t>(dh);
+-                const double  hscale  = srcBox.w / dw;
+-                const double  vscale  = srcBox.h / dh;
+-                if (srcWInt <= 0 || srcHInt <= 0 || dstWInt > srcWInt * 4 || srcWInt > dstWInt * 2 || dstHInt > srcHInt * 4 || srcHInt > dstHInt * 2 ||
+-                    hscale < 0.25 || hscale > 2.0 || vscale < 0.25 || vscale > 2.0)
+-                    continue;
++                // Non-Apple GPUs rely on Aquamarine's atomic test() for hardware-specific plane scaling limits.
++                if (isAppleDRM) {
++                    const int64_t srcWInt = sc<int64_t>(std::max<long long>(0, std::llround(srcBox.w * 65536.0)) >> 16);
++                    const int64_t srcHInt = sc<int64_t>(std::max<long long>(0, std::llround(srcBox.h * 65536.0)) >> 16);
++                    const int64_t dstWInt = sc<int64_t>(dw);
++                    const int64_t dstHInt = sc<int64_t>(dh);
++                    const double  hscale  = srcBox.w / dw;
++                    const double  vscale  = srcBox.h / dh;
++                    if (srcWInt <= 0 || srcHInt <= 0 || dstWInt > srcWInt * 4 || srcWInt > dstWInt * 2 || dstHInt > srcHInt * 4 || srcHInt > dstHInt * 2 ||
++                        hscale < 0.25 || hscale > 2.0 || vscale < 0.25 || vscale > 2.0)
++                        continue;
++                }
+ 
+-                // Color management check matching attemptDirectScanout + SDR/HDR parity
++                // Color management check matching attemptDirectScanout + SDR/HDR parity.
++                // For RGB underlay, verify full surface-vs-monitor image description parity so cm=edid / P3 / ICC
++                // surfaces that require per-surface shader CM are never color-shifted on the underlay plane.
++                // For SDR YUV underlay, reject ICC profiles, unsupported transfer functions, and mismatched
++                // wide-gamut source primaries (e.g. BT.2020/P3 on an sRGB display) so those stay on shader CM,
++                // while allowing standard BT.709/BT.1886 SDR video.
+                 const bool surfaceIsHDR   = s->m_colorManagement.valid() && s->m_colorManagement->isHDR();
+                 const bool surfaceIsScRGB = surfaceIsHDR && s->m_colorManagement->isWindowsScRGB();
+                 if (surfaceIsScRGB || surfaceIsHDR != pMonitor->inHDR())
+                     continue;
+                 if (*PNONSHADER != CM_NS_IGNORE && !surfaceIsHDR && pMonitor->needsCM() && !pMonitor->canNoShaderCM(true))
+                     continue;
++                if (*PENABLECM && !pMonitor->doesNoShaderCM()) {
++                    const auto srcDesc = (s->m_current.texture && s->m_current.texture->m_imageDescription) ?
++                        s->m_current.texture->m_imageDescription :
++                        (s->m_colorManagement.valid() ? NColorManagement::CImageDescription::from(s->m_colorManagement->imageDescription()) :
++                                                        NColorManagement::getDefaultImageDescription());
++                    if (isRGB) {
++                        if (srcDesc->needsCM(pMonitor->m_imageDescription))
++                            continue;
++                    } else {
++                        const auto& srcVal = srcDesc->value();
++                        const auto& monVal = pMonitor->m_imageDescription->value();
++                        if (srcVal.icc.present || monVal.icc.present)
++                            continue;
++                        if (!surfaceIsHDR) {
++                            const bool monIsSDR =
++                                monVal.transferFunction == CM_TRANSFER_FUNCTION_SRGB || monVal.transferFunction == CM_TRANSFER_FUNCTION_GAMMA22;
++                            const bool srcIsSDRVideo = srcVal.transferFunction == CM_TRANSFER_FUNCTION_BT1886 ||
++                                srcVal.transferFunction == CM_TRANSFER_FUNCTION_SRGB || srcVal.transferFunction == CM_TRANSFER_FUNCTION_GAMMA22;
++                            if (srcVal.transferFunction != monVal.transferFunction && !(monIsSDR && srcIsSDRVideo))
++                                continue;
++                            if (!auroraRendererPrimariesApproxEqual(srcVal.getPrimaries(), monVal.getPrimaries()) &&
++                                !auroraRendererPrimariesApproxEqual(srcVal.getPrimaries(), NColorManagement::NColorPrimaries::BT709))
++                                continue;
++                        }
++                    }
++                }
+ 
+-                const double area = dw * dh;
+-                if (area <= bestArea)
++                const double area            = dw * dh;
++                const bool   beatsBestByType = !isRGB && best.has_value() && best->isRGB;
++                if (!beatsBestByType && area <= bestArea && !(isRGB && outUnderlayFeedbackSurface && area > bestFeedbackArea))
+                     continue;
+ 
+                 // Occlusion check #0 (underlay): own OVER/OVERLAY decorations that live-blur within radius
+-                // (e.g. group bar blur or plugin titlebar), or non-opaque decorations overlapping dstBox on AR30/AB30.
++                // (e.g. group bar blur or plugin titlebar), or any overlapping/non-reserved decoration for RGB underlay.
+                 bool occluded = false;
+                 if (isUnderlay && !w->backend().traits().suggestsNoBorder && !isFS) {
+                     for (const auto& wd : w->presentation().decorations()) {
+@@ -3125,7 +3541,7 @@ namespace {
+                                 break;
+                             }
+                         }
+-                        if (isBinaryAlphaUnderlay) {
++                        if (isBinaryAlphaUnderlay || isRGB) {
+                             const auto type = wd->getDecorationType();
+                             if (type == DECORATION_BORDER)
+                                 continue;
+@@ -3156,10 +3572,8 @@ namespace {
+                 }
+ 
+                 // Occlusion check #1: for top-overlay, any surface above si within the same window blocks promotion.
+-                // For full-alpha underlay, controls/subtitles/OSC sit above si on Primary and blend cleanly.
+-                // For 2-bit-alpha (AR30/AB30) underlay, allow the client's own root surface above a z<0 video
+-                // subsurface (Chromium WaylandOverlayDelegation punches an alpha=0 hole in rootSurf over video),
+-                // while rejecting any other non-opaque overlay subsurface overlapping dstBox.
++                // For full-alpha YUV underlay, controls/subtitles/OSC sit above si on Primary and blend cleanly.
++                // (RGB underlay already rejected all visible subsurfaces above.)
+                 if (!isUnderlay || isBinaryAlphaUnderlay) {
+                     for (size_t sj = si + 1; sj < surfs.size(); ++sj) {
+                         const auto& [other, otherOff] = surfs[sj];
+@@ -3180,11 +3594,11 @@ namespace {
+                 }
+ 
+                 // Occlusion check #2: popups of this window, and all tiled windows' popups if this window is tiled.
+-                // For full-alpha underlay, only live-blur popups overlapping the video require fallback.
+-                // For 2-bit-alpha (AR30/AB30) underlay, non-opaque popups overlapping the video also require fallback.
++                // For full-alpha YUV underlay, only live-blur popups overlapping the video require fallback.
++                // For RGB underlay, any overlapping popup immediately triggers atomic fallback.
+                 if (!w->backend().isX11()) {
+                     const Vector2D basePop = winLocalPos - w->backend().geometry().box.pos();
+-                    if (auroraPopupsOverlapBox(w->popupHead().get(), basePop, localLogicalBox, blurExpandLogical, isUnderlay, std::nullopt, isBinaryAlphaUnderlay,
++                    if (auroraPopupsOverlapBox(w->popupHead().get(), basePop, localLogicalBox, blurExpandLogical, isUnderlay && !isRGB, std::nullopt, isBinaryAlphaUnderlay,
+                                                w->presentation().alphaTotal()))
+                         continue;
+                 }
+@@ -3194,8 +3608,8 @@ namespace {
+                             continue;
+                         const Vector2D oBase = ordered[wj]->position(Desktop::View::IGeometric::GEOMETRIC_CURRENT) - pMonitor->m_position -
+                             ordered[wj]->backend().geometry().box.pos();
+-                        if (auroraPopupsOverlapBox(ordered[wj]->popupHead().get(), oBase, localLogicalBox, blurExpandLogical, isUnderlay, std::nullopt, isBinaryAlphaUnderlay,
+-                                                   ordered[wj]->presentation().alphaTotal())) {
++                        if (auroraPopupsOverlapBox(ordered[wj]->popupHead().get(), oBase, localLogicalBox, blurExpandLogical, isUnderlay && !isRGB, std::nullopt,
++                                                   isBinaryAlphaUnderlay, ordered[wj]->presentation().alphaTotal())) {
+                             occluded = true;
+                             break;
+                         }
+@@ -3205,12 +3619,10 @@ namespace {
+                 }
+ 
+                 // Occlusion check #3: any window (or its popups / decorations) stacked above w.
+-                // For underlay, non-blurring windows above blend cleanly on full-alpha Primary; reject if a live-blur
+-                // window/decoration/popup samples the video pixels, an opaque window completely hides the video,
+-                // or (on 2-bit-alpha AR30/AB30) any non-opaque surface/shadow/decoration/corner intersects dstBox.
++                // For RGB underlay (and top-overlay), any overlapping window or popup above blocks promotion.
+                 for (size_t wj = wi + 1; wj < ordered.size(); ++wj) {
+                     const auto& above = ordered[wj];
+-                    if (isUnderlay) {
++                    if (isUnderlay && !isRGB) {
+                         const CBox aFullBox      = above->getFullWindowBoundingBox().translate(-pMonitor->m_position);
+                         const bool aboveLiveBlur = auroraUsesLiveBlur(renderer, pMonitor, nullptr, above);
+                         const bool aboveFS       = Fullscreen::controller()->getFullscreenModes(above).internal == Fullscreen::FSMODE_FULLSCREEN;
+@@ -3341,7 +3753,64 @@ namespace {
+                     continue;
+ 
+                 // Occlusion check #4 & #5: TOP/OVERLAY layers, layer popups, IME popups, and software cursor
+-                if (occludedByLayersOrCursor(localLogicalBox))
++                if (occludedByLayersOrCursor(localLogicalBox, isRGB))
++                    continue;
++
++                if (isRGB) {
++                    const CBox candDst = {dx, dy, dw, dh};
++                    if (curStateIt != overlayStatesMap.end()) {
++                        const auto& st = curStateIt->second;
++                        if (st.rgbBackoffUntil != Time::steady_tp{} && now < st.rgbBackoffUntil)
++                            continue;
++                        if (st.rgbFailedSurface.lock() == s && st.rgbFailedKey.surfaceRaw == s.get() && st.rgbFailedKey.drmFormat == params.format &&
++                            auroraBoxEqual(st.rgbFailedKey.srcBox, srcBox) && auroraBoxEqual(st.rgbFailedKey.dstBox, candDst)) {
++                            if (formatSupported && st.rgbFailedKey.drmModifier == params.modifier)
++                                continue;
++                            if (!formatSupported) {
++                                const bool hasOtherOverlayMod = std::ranges::any_of(overlayFormats, [&](const auto& rf) {
++                                    if (rf.drmFormat != params.format)
++                                        return false;
++                                    return std::ranges::any_of(rf.modifiers, [&](uint64_t m) { return m != DRM_FORMAT_MOD_INVALID && m != st.rgbFailedKey.drmModifier; });
++                                });
++                                if (!hasOtherOverlayMod)
++                                    continue;
++                            }
++                        }
++                    }
++
++                    const auto lastSubstDmg      = auroraSurfaceLastSubstantialDamageCommit(s.get());
++                    const bool isCurrentlyActive = (curActiveSurf == s);
++                    const bool stayActive        = isCurrentlyActive && lastSubstDmg != Time::steady_tp{} && now - lastSubstDmg < AURORA_UNDERLAY_PAUSE_TIMEOUT;
++                    const bool activelyUpdating  = !isPausedDemoted && (stayActive || auroraSurfaceIsActivelyUpdating(s.get(), now));
++                    if (outUnderlayFeedbackSurface && (!best || best->isRGB) && activelyUpdating && area > bestFeedbackArea) {
++                        bestFeedbackArea            = area;
++                        *outUnderlayFeedbackSurface = s;
++                    }
++                    if (!activelyUpdating || !formatSupported || area <= bestArea)
++                        continue;
++
++                    bestArea = area;
++                    best     = SAuroraOverlayCandidate{
++                            .surface         = s,
++                            .window          = w,
++                            .buffer          = s->m_current.buffer.m_buffer,
++                            .srcBox          = srcBox,
++                            .dstBox          = candDst,
++                            .localLogicalBox = localLogicalBox,
++                            .roundBoxPx      = winBoxPx,
++                            .roundingPx      = isBinaryAlphaUnderlay ? 0.F : roundingPx,
++                            .roundingPower   = roundingPower,
++                            .isUnderlay      = isUnderlay,
++                            .isRGB           = true,
++                            .colorEncoding   = Aquamarine::AQ_OUTPUT_COLOR_ENCODING_AUTO,
++                            .colorRange      = Aquamarine::AQ_OUTPUT_COLOR_RANGE_AUTO,
++                            .drmFormat       = params.format,
++                            .drmModifier     = params.modifier,
++                    };
++                    continue;
++                }
++
++                if (!beatsBestByType && area <= bestArea)
+                     continue;
+ 
+                 Aquamarine::eOutputColorEncoding targetEncoding = Aquamarine::AQ_OUTPUT_COLOR_ENCODING_BT709;
+@@ -3364,6 +3833,7 @@ namespace {
+                         .roundingPx      = isBinaryAlphaUnderlay ? 0.F : roundingPx,
+                         .roundingPower   = roundingPower,
+                         .isUnderlay      = isUnderlay,
++                        .isRGB           = false,
+                         .colorEncoding   = targetEncoding,
+                         .colorRange      = Aquamarine::AQ_OUTPUT_COLOR_RANGE_LIMITED,
+                         .drmFormat       = params.format,
+@@ -3372,6 +3842,13 @@ namespace {
+             }
+         }
+ 
++        if (outUnderlayFeedbackSurface) {
++            if (best.has_value() && !best->isRGB)
++                outUnderlayFeedbackSurface->reset();
++            else if (best.has_value() && best->isRGB)
++                *outUnderlayFeedbackSurface = best->surface;
++        }
++
+         return best;
+     }
+ }
+@@ -3388,8 +3865,10 @@ void auroraClearOverlayForMonitor(Monitor::CMonitor* monitor, bool damageDst, bo
+         const bool wasActive = it->second.active;
+         const CBox prevDst   = it->second.dstBox;
+         it->second.resetActive();
+-        if (setBackoff && (wasActive || hadOutputOverlay))
++        if (setBackoff && (wasActive || hadOutputOverlay)) {
+             it->second.backoffUntil = Time::steadyNow() + std::chrono::seconds(2);
++            auroraClearUnderlayFeedback(it->second, monitor);
++        }
+         if (damageDst && wasActive && monitor && prevDst.w > 0 && prevDst.h > 0)
+             monitor->addDamage(prevDst.copy().expand(2));
+     } else if (setBackoff && hadOutputOverlay && monitor) {
+@@ -3399,8 +3878,12 @@ void auroraClearOverlayForMonitor(Monitor::CMonitor* monitor, bool damageDst, bo
+ 
+ void auroraResetOverlayTracking(const Monitor::CMonitor* monitor) {
+     auto& states = auroraOverlayStates();
+-    if (auto it = states.find(monitor); it != states.end())
++    if (auto it = states.find(monitor); it != states.end()) {
+         it->second.resetActive();
++        it->second.clearPausedDemotion();
++        it->second.clearRGBFailure();
++        auroraClearUnderlayFeedback(it->second);
++    }
+ }
+ 
+ void IHyprRenderer::renderMonitor(PHLMONITOR pMonitor, bool commit) {
+@@ -3487,6 +3970,8 @@ void IHyprRenderer::renderMonitor(PHLMONITOR pMonitor, bool commit) {
+     if (canAttemptDirectScanout) {
+         handleFullscreenSettings(pMonitor);
+         if (pMonitor->attemptDirectScanout()) {
++            if (auto it = auroraOverlayStates().find(pMonitor.get()); it != auroraOverlayStates().end())
++                auroraSyncUnderlayFeedback(it->second, pMonitor, nullptr, Time::steadyNow(), true);
+             return;
+         } else if (!pMonitor->m_lastScanout.expired() || pMonitor->m_directScanoutIsActive)
+             pMonitor->handleDSleave();
+@@ -3539,6 +4024,7 @@ void IHyprRenderer::renderMonitor(PHLMONITOR pMonitor, bool commit) {
+     const bool ZOOM_DAMAGE_ENTIRE = pMonitor->m_zoomController.shouldDamageEntire(renderOptions.mouseZoomFactor);
+ 
+     std::optional<SAuroraOverlayCandidate> overlayCandidate;
++    SP<CWLSurfaceResource>                 desiredUnderlayFeedback;
+     if (commit && damageBlinkCleanup == 0 && *PDAMAGEBLINK == 0 && !ZOOM_DAMAGE_ENTIRE) {
+         std::vector<SAuroraVisibleIMEPopup> visibleIMEPopups;
+         if (g_pInputManager) {
+@@ -3548,7 +4034,7 @@ void IHyprRenderer::renderMonitor(PHLMONITOR pMonitor, bool commit) {
+                 }
+             }
+         }
+-        overlayCandidate = auroraFindOverlayCandidate(*this, pMonitor, visibleIMEPopups, NOW);
++        overlayCandidate = auroraFindOverlayCandidate(*this, pMonitor, visibleIMEPopups, NOW, &desiredUnderlayFeedback);
+     }
+ 
+     {
+@@ -3559,6 +4045,9 @@ void IHyprRenderer::renderMonitor(PHLMONITOR pMonitor, bool commit) {
+         auto&       overlayState     = auroraOverlayStates()[pMonitor.get()];
+         const auto& curOutOverlay    = pMonitor->m_output->state->state().overlay;
+ 
++        if (commit)
++            auroraSyncUnderlayFeedback(overlayState, pMonitor, desiredUnderlayFeedback, NOW);
++
+         // Sync tracking against backend state (catches restoreAfterVT() or any reconfig clear)
+         if (overlayState.active && (!curOutOverlay.enabled || !curOutOverlay.buffer || curOutOverlay.buffer != overlayState.lastBuffer.lock())) {
+             const CBox prevDst  = overlayState.dstBox;
+@@ -3569,6 +4058,26 @@ void IHyprRenderer::renderMonitor(PHLMONITOR pMonitor, bool commit) {
+             auroraDamageSurfaceOnMonitor(pMonitor, prevSurf);
+         }
+ 
++        // Demote a paused video underlay after >=1500 ms without a new buffer/damage commit
++        // so Hyprland composites one static frame onto the primary plane and clears the underlay
++        // plane (FB_ID=0), unlocking panel idle cache (1 Hz) and backlight settle.
++        if (overlayCandidate.has_value() && overlayState.active && overlayState.isUnderlay && overlayCandidate->isUnderlay &&
++            overlayState.surface.lock() == overlayCandidate->surface) {
++            const auto surfDmgTs = overlayCandidate->isRGB ? auroraSurfaceLastSubstantialDamageCommit(overlayCandidate->surface.get()) :
++                                                             auroraSurfaceLastDamageCommit(overlayCandidate->surface.get());
++            if (!overlayCandidate->isRGB && overlayCandidate->buffer != overlayState.lastBuffer.lock()) {
++                overlayState.lastBufferChange = NOW;
++            } else if (surfDmgTs != Time::steady_tp{} && surfDmgTs > overlayState.lastBufferChange) {
++                overlayState.lastBufferChange = surfDmgTs;
++            } else if (overlayState.lastBufferChange != Time::steady_tp{} && NOW - overlayState.lastBufferChange >= AURORA_UNDERLAY_PAUSE_TIMEOUT) {
++                overlayState.pausedDemotedSurface  = overlayCandidate->surface;
++                overlayState.pausedDemotedSurfRaw  = overlayCandidate->surface.get();
++                overlayState.pausedDemotedBuffer   = overlayCandidate->buffer;
++                overlayState.pausedDemotedDamageTs = surfDmgTs;
++                overlayCandidate.reset();
++            }
++        }
++
+         // Seamless exit if overlay was active and is no longer eligible
+         if (!overlayCandidate.has_value() && overlayState.active) {
+             const CBox prevDst  = overlayState.dstBox;
+@@ -3602,6 +4111,8 @@ void IHyprRenderer::renderMonitor(PHLMONITOR pMonitor, bool commit) {
+                     overlayCandidate->colorRange == overlayState.colorRange;
+ 
+                 if (sameFrame) {
++                    if (overlayState.isUnderlay)
++                        auroraArmOverlayPauseTimer(overlayState, pMonitor);
+                     pMonitor->m_output->needsFrame = false;
+                     if (overlayCandidate->surface->m_fifo)
+                         overlayCandidate->surface->m_stateQueue.unlockFirst(LOCK_REASON_FIFO);
+@@ -3656,14 +4167,32 @@ void IHyprRenderer::renderMonitor(PHLMONITOR pMonitor, bool commit) {
+ 
+                 if (ok) {
+                     auroraLockOverlayBuffer(overlayCandidate->buffer);
+-                    auto& st         = auroraOverlayStates()[pMonitor.get()];
+-                    st.lastBuffer    = overlayCandidate->buffer;
+-                    st.srcBox        = overlayCandidate->srcBox;
+-                    st.dstBox        = overlayCandidate->dstBox;
+-                    st.colorEncoding = overlayCandidate->colorEncoding;
+-                    st.colorRange    = overlayCandidate->colorRange;
+-                    st.drmFormat     = overlayCandidate->drmFormat;
+-                    st.drmModifier   = overlayCandidate->drmModifier;
++                    auto&      st            = auroraOverlayStates()[pMonitor.get()];
++                    const bool bufferChanged = st.lastBuffer.lock() != overlayCandidate->buffer;
++                    st.lastBuffer            = overlayCandidate->buffer;
++                    st.isRGB                 = overlayCandidate->isRGB;
++                    st.srcBox                = overlayCandidate->srcBox;
++                    st.dstBox                = overlayCandidate->dstBox;
++                    st.colorEncoding         = overlayCandidate->colorEncoding;
++                    st.colorRange            = overlayCandidate->colorRange;
++                    st.drmFormat             = overlayCandidate->drmFormat;
++                    st.drmModifier           = overlayCandidate->drmModifier;
++                    if (st.isRGB)
++                        st.clearRGBFailure();
++                    if (st.pausedDemotedSurfRaw == overlayCandidate->surface.get())
++                        st.clearPausedDemotion();
++                    if (st.isRGB) {
++                        const auto substDmg = auroraSurfaceLastSubstantialDamageCommit(overlayCandidate->surface.get());
++                        if (substDmg != Time::steady_tp{} && (st.lastBufferChange == Time::steady_tp{} || substDmg > st.lastBufferChange))
++                            st.lastBufferChange = substDmg;
++                        else if (st.lastBufferChange == Time::steady_tp{})
++                            st.lastBufferChange = NOW;
++                    } else if (bufferChanged || st.lastBufferChange == Time::steady_tp{})
++                        st.lastBufferChange = NOW;
++                    if (st.isUnderlay)
++                        auroraArmOverlayPauseTimer(st, pMonitor);
++                    else
++                        st.disarmPauseTimer();
+ 
+                     if (pMonitor->m_activeWorkspace)
+                         sendFrameEventsToWorkspace(pMonitor, pMonitor->m_activeWorkspace, NOW);
+@@ -3677,9 +4206,14 @@ void IHyprRenderer::renderMonitor(PHLMONITOR pMonitor, bool commit) {
+                 auto&      st      = auroraOverlayStates()[pMonitor.get()];
+                 const CBox prevDst = st.dstBox;
+                 const CBox candDst = overlayCandidate->dstBox;
++                const bool wasRGB  = overlayCandidate->isRGB;
+                 st.resetActive();
+-                if (commitFailed)
++                if (wasRGB) {
++                    auroraRecordRGBFailure(st, *overlayCandidate, NOW, pMonitor.get());
++                } else if (commitFailed) {
+                     st.backoffUntil = NOW + std::chrono::seconds(2);
++                    auroraClearUnderlayFeedback(st, pMonitor.get());
++                }
+                 overlayCandidate.reset();
+                 outState->clearOverlay();
+                 if (prevDst.w > 0 && prevDst.h > 0)
+@@ -3697,6 +4231,7 @@ void IHyprRenderer::renderMonitor(PHLMONITOR pMonitor, bool commit) {
+                 overlayCandidate->colorRange != overlayState.colorRange;
+ 
+             if (needsTest && !auroraTestOverlayCandidate(pMonitor, *overlayCandidate)) {
++                const bool wasRGB = overlayCandidate->isRGB;
+                 if (overlayState.active) {
+                     const CBox prevDst = overlayState.dstBox;
+                     const CBox candDst = overlayCandidate->dstBox;
+@@ -3707,6 +4242,8 @@ void IHyprRenderer::renderMonitor(PHLMONITOR pMonitor, bool commit) {
+                     if (candDst.w > 0 && candDst.h > 0 && !auroraBoxEqual(candDst, prevDst))
+                         pMonitor->addDamage(candDst.copy().expand(2));
+                 }
++                if (wasRGB)
++                    auroraRecordRGBFailure(overlayState, *overlayCandidate, NOW, pMonitor.get());
+                 overlayCandidate.reset();
+             }
+         }
+@@ -3876,22 +4413,44 @@ void IHyprRenderer::renderMonitor(PHLMONITOR pMonitor, bool commit) {
+         const auto& postOverlay = pMonitor->m_output->state->state().overlay;
+         if (submitted && postOverlay.enabled && postOverlay.buffer == overlayCandidate->buffer) {
+             auroraLockOverlayBuffer(overlayCandidate->buffer);
+-            auto& st         = auroraOverlayStates()[pMonitor.get()];
+-            st.active        = true;
+-            st.primaryClean  = true;
+-            st.isUnderlay    = overlayCandidate->isUnderlay;
+-            st.surface       = overlayCandidate->surface;
+-            st.surfaceRaw    = overlayCandidate->surface.get();
+-            st.lastBuffer    = overlayCandidate->buffer;
+-            st.srcBox        = overlayCandidate->srcBox;
+-            st.dstBox        = overlayCandidate->dstBox;
+-            st.roundBoxPx    = overlayCandidate->roundBoxPx;
+-            st.roundingPx    = overlayCandidate->roundingPx;
+-            st.roundingPower = overlayCandidate->roundingPower;
+-            st.colorEncoding = overlayCandidate->colorEncoding;
+-            st.colorRange    = overlayCandidate->colorRange;
+-            st.drmFormat     = overlayCandidate->drmFormat;
+-            st.drmModifier   = overlayCandidate->drmModifier;
++            auto&      st             = auroraOverlayStates()[pMonitor.get()];
++            const bool surfaceChanged = !st.active || st.surfaceRaw != overlayCandidate->surface.get();
++            const bool bufferChanged  = surfaceChanged || st.lastBuffer.lock() != overlayCandidate->buffer;
++            st.active                 = true;
++            st.primaryClean           = true;
++            st.isUnderlay             = overlayCandidate->isUnderlay;
++            st.isRGB                  = overlayCandidate->isRGB;
++            st.surface                = overlayCandidate->surface;
++            st.surfaceRaw             = overlayCandidate->surface.get();
++            st.lastBuffer             = overlayCandidate->buffer;
++            st.srcBox                 = overlayCandidate->srcBox;
++            st.dstBox                 = overlayCandidate->dstBox;
++            st.roundBoxPx             = overlayCandidate->roundBoxPx;
++            st.roundingPx             = overlayCandidate->roundingPx;
++            st.roundingPower          = overlayCandidate->roundingPower;
++            st.colorEncoding          = overlayCandidate->colorEncoding;
++            st.colorRange             = overlayCandidate->colorRange;
++            st.drmFormat              = overlayCandidate->drmFormat;
++            st.drmModifier            = overlayCandidate->drmModifier;
++            if (st.isRGB)
++                st.clearRGBFailure();
++            if (st.pausedDemotedSurfRaw == overlayCandidate->surface.get())
++                st.clearPausedDemotion();
++            if (st.isRGB) {
++                const auto substDmg = auroraSurfaceLastSubstantialDamageCommit(overlayCandidate->surface.get());
++                if (surfaceChanged || st.lastBufferChange == Time::steady_tp{})
++                    st.lastBufferChange = (substDmg != Time::steady_tp{}) ? substDmg : NOW;
++                else if (substDmg != Time::steady_tp{} && substDmg > st.lastBufferChange)
++                    st.lastBufferChange = substDmg;
++            } else if (bufferChanged || st.lastBufferChange == Time::steady_tp{}) {
++                st.lastBufferChange = NOW;
++            } else if (const auto dmg = auroraSurfaceLastDamageCommit(overlayCandidate->surface.get()); dmg != Time::steady_tp{} && dmg > st.lastBufferChange) {
++                st.lastBufferChange = dmg;
++            }
++            if (st.isUnderlay)
++                auroraArmOverlayPauseTimer(st, pMonitor);
++            else
++                st.disarmPauseTimer();
+         } else if (submitted) {
+             // Commit succeeded, but ensureBufferPresent() / reconfig cleared or replaced the overlay
+             // after we drew the black hole on the primary plane: drop tracking and repaint dstBox.
+@@ -3900,8 +4459,12 @@ void IHyprRenderer::renderMonitor(PHLMONITOR pMonitor, bool commit) {
+                 pMonitor->addDamage(overlayCandidate->dstBox.copy().expand(2));
+             pMonitor->scheduleFrame(Aquamarine::IOutput::AQ_SCHEDULE_DAMAGE);
+         } else {
+-            auroraClearOverlayForMonitor(pMonitor.get(), false, true);
+-            auroraOverlayStates()[pMonitor.get()].backoffUntil = NOW + std::chrono::seconds(2);
++            const bool wasRGB = overlayCandidate->isRGB;
++            auroraClearOverlayForMonitor(pMonitor.get(), false, !wasRGB);
++            if (wasRGB)
++                auroraRecordRGBFailure(auroraOverlayStates()[pMonitor.get()], *overlayCandidate, NOW, pMonitor.get());
++            else
++                auroraOverlayStates()[pMonitor.get()].backoffUntil = NOW + std::chrono::seconds(2);
+         }
+     }
+ 
+@@ -3998,7 +4561,11 @@ static auto& auroraOccludedSurfaceStates() {
+ 
+ void auroraForgetMonitorRendererState(const void* monitor) {
+     auroraPrevDSActive().erase(monitor);
+-    auroraOverlayStates().erase(monitor);
++    auto& states = auroraOverlayStates();
++    if (auto it = states.find(monitor); it != states.end()) {
++        auroraClearUnderlayFeedback(it->second);
++        states.erase(it);
++    }
+ }
+ 
+ static void auroraForgetOccludedSurfaceState(const void* surf) {
+@@ -4019,6 +4586,15 @@ void auroraForgetSurfaceRendererState(const void* surf) {
+ 
+     auto& states = auroraOverlayStates();
+     for (auto& [monPtr, st] : states) {
++        if (st.pausedDemotedSurfRaw == surf)
++            st.clearPausedDemotion();
++        if (st.underlayFeedbackSurfRaw == surf) {
++            st.underlayFeedbackSurface.reset();
++            st.underlayFeedbackSurfRaw         = nullptr;
++            st.underlayFeedbackIneligibleSince = {};
++        }
++        if (st.rgbFailedKey.surfaceRaw == surf)
++            st.clearRGBFailure();
+         if (!st.active || st.surfaceRaw != surf)
+             continue;
+         for (const auto& m : State::monitorState()->monitors()) {
+@@ -4939,11 +5515,15 @@ void IHyprRenderer::ensureCursorRenderingMode() {
+     if (*PCURSORTIMEOUT > 0)
+         m_cursorHiddenConditions.hiddenOnTimeout = *PCURSORTIMEOUT < g_pInputManager->m_lastCursorMovement.getSeconds();
+ 
++    s_auroraCursorHiddenOnTimeout = m_cursorHiddenConditions.hiddenOnTimeout;
++
+     m_cursorHiddenByCondition =
+         m_cursorHiddenConditions.hiddenOnTimeout || m_cursorHiddenConditions.hiddenOnTouch || m_cursorHiddenConditions.hiddenOnTablet || m_cursorHiddenConditions.hiddenOnKeyboard;
+ 
+     const bool HIDE = m_cursorHiddenByCondition || (*PINVISIBLE != 0) || PROTO::inputCapture->isCaptured() || StartupCursor::hidden();
+ 
++    auroraSyncCursorTicker(this, HIDE);
++
+     if (HIDE == m_cursorHidden)
+         return;
+ 
+diff --git a/src/render/pass/Pass.cpp b/src/render/pass/Pass.cpp
+index c901a76..106c073 100644
+--- a/src/render/pass/Pass.cpp
++++ b/src/render/pass/Pass.cpp
+@@ -2,6 +2,7 @@
+ #include "../SceneResources.hpp"
+ #include "../OpenGL.hpp"
+ #include <algorithm>
++#include <cmath>
+ #include <ranges>
+ #include <string_view>
+ #include "../../Compositor.hpp"
+@@ -19,6 +20,7 @@
+ 
+ using namespace Render;
+ 
++void auroraSnapOutFBDamage(Render::CRenderContext& ctx, CRegion& damage, const CRegion& blurAvoidRegion);
+ void auroraPrepareMainFBForPass(Render::CRenderContext& ctx, const CRegion& passDamage, bool anyActiveLiveBlur, bool anyActivePrecomputeBlur, bool anyActivePreBlur,
+                                 bool anyActiveBackdropScope, bool anySafeCustom, bool anyUnsafeCustom, bool anyTransformedOrFB);
+ 
+@@ -151,7 +153,7 @@ CRegion CRenderPass::render(CRenderContext& ctx, const CRegion& damage_) {
+ 
+     // single pass: cache blur results and gather aggregate info
+     bool    willBlur = false, willDisableSimplification = false, willPrecomputeBlur = false, requiresFullDamage = false, conditionalPreBlur = false;
+-    CRegion blurRegion;
++    CRegion blurRegion, precomputeBlurRegion;
+     for (auto& el : m_passElements) {
+         el.element->needsLiveBlurCached       = el.element->needsLiveBlur(ctx);
+         el.element->needsPrecomputeBlurCached = el.element->needsPrecomputeBlur(ctx);
+@@ -163,8 +165,13 @@ CRegion CRenderPass::render(CRenderContext& ctx, const CRegion& damage_) {
+             blurRegion.add(*BB);
+         }
+ 
+-        if (el.element->needsPrecomputeBlurCached)
++        if (el.element->needsPrecomputeBlurCached) {
+             willPrecomputeBlur = true;
++            if (const auto BB = el.element->boundingBox(ctx); BB)
++                precomputeBlurRegion.add(*BB);
++            else
++                precomputeBlurRegion.add(CBox{{}, pMonitor->m_transformedSize});
++        }
+ 
+         if (ctx.readOnlyEffects() && el.element->type() == EK_PRE_BLUR) {
+             conditionalPreBlur = true;
+@@ -212,7 +219,49 @@ CRegion CRenderPass::render(CRenderContext& ctx, const CRegion& damage_) {
+         // save a copy for simplify's occlusion test before we mutate for damage expansion
+         liveBlurRegion = blurRegion.copy();
+         g_pHyprRenderer->expandBlurDamage(liveBlurRegion, 2.F);
++    }
+ 
++    if (this == &ctx.m_pass && !*PDEBUGPASS) {
++        CRegion snapAvoidRegion = liveBlurRegion.copy();
++        if (willPrecomputeBlur && !precomputeBlurRegion.empty()) {
++            CRegion scaledPre = precomputeBlurRegion.copy();
++            scaledPre.scale(pMonitor->m_scale);
++            snapAvoidRegion.add(scaledPre);
++        }
++        // Never let 32 px tile snapping expand window scroll damage into undamaged
++        // custom elements (e.g. hyprbars titlebars, which attach/detach outFB stencil)
++        // or transformed/framebuffer passes.
++        for (const auto& el : m_passElements) {
++            const auto elType = el.element->type();
++            if (elType == EK_CUSTOM) {
++                const char*            rawName = el.element->passName();
++                const std::string_view name    = rawName ? std::string_view{rawName} : std::string_view{};
++                if (name == "CAuroraUnderlayHolePassElement")
++                    continue;
++            } else if (elType != EK_TRANSFORMED_WINDOW && elType != EK_FRAMEBUFFER) {
++                continue;
++            }
++
++            const auto BB = el.element->boundingBox(ctx);
++            if (!BB)
++                continue;
++
++            auto         scaled = BB->copy().scale(pMonitor->m_scale);
++            const double x1     = std::floor(scaled.x);
++            const double y1     = std::floor(scaled.y);
++            const double x2     = std::ceil(scaled.x + scaled.w);
++            const double y2     = std::ceil(scaled.y + scaled.h);
++            if (x2 <= x1 || y2 <= y1)
++                continue;
++
++            const CBox elBox{x1, y1, x2 - x1, y2 - y1};
++            if (m_damage.copy().intersect(elBox).empty())
++                snapAvoidRegion.add(elBox);
++        }
++        auroraSnapOutFBDamage(ctx, m_damage, snapAvoidRegion);
++    }
++
++    if (willBlur && !*PDEBUGPASS) {
+         blurRegion.intersect(m_damage);
+         g_pHyprRenderer->expandBlurDamage(blurRegion);
+ 
