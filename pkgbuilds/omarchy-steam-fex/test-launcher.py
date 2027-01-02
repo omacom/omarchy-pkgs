@@ -15,6 +15,7 @@ LAUNCHER = Path(os.environ.get(
     'STEAM_LAUNCHER_TEST_SCRIPT',
     Path(__file__).with_name('omarchy-launch-steam'),
 ))
+LAUNCH_SHELL = '/usr/lib/omarchy-steam-fex/omarchy-steam-launch-shell'
 
 # A representative minified Steam network initialization block, including
 # surrounding code that must survive the patch. Deliberately not a regex.
@@ -44,6 +45,7 @@ if name == 'userpages':
         log.write(json.dumps({
             'argv': [name, *sys.argv[1:]],
             'graphics_provider': os.environ.get('STEAM_COMPAT_GRAPHICS_PROVIDER'),
+            'launch_shell': os.environ.get('STEAM_GAME_LAUNCH_SHELL'),
         }) + '\\n')
     assert sys.argv[1] == '4k'
     target = shutil.which(sys.argv[2])
@@ -57,6 +59,7 @@ with open(os.environ['TEST_CALLS'], 'a') as log:
     log.write(json.dumps({
         'argv': [name, *sys.argv[1:]],
         'graphics_provider': os.environ.get('STEAM_COMPAT_GRAPHICS_PROVIDER'),
+        'launch_shell': os.environ.get('STEAM_GAME_LAUNCH_SHELL'),
     }) + '\\n')
 if name == 'muvm':
     assert sys.argv[1:3] == ['--', 'FEXBash']
@@ -89,6 +92,8 @@ class SteamLauncherTests(unittest.TestCase):
                 'AURORA_USERPAGES_LAUNCHER',
                 'OMARCHY_STEAM_FORCE_MUVM',
                 'OMARCHY_STEAM_4K_HELPER',
+                'OMARCHY_STEAM_USE_VALVE_FEX',
+                'STEAM_GAME_LAUNCH_SHELL',
             )
         }
         self.env.update(
@@ -119,6 +124,7 @@ class SteamLauncherTests(unittest.TestCase):
         path.chmod(0o755)
 
     def run_launcher_result(self, *args, expected=0):
+        self.calls_path.unlink(missing_ok=True)
         result = subprocess.run(['/bin/bash', str(LAUNCHER), *args], env=self.env,
                                 capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, expected, result.stderr)
@@ -165,8 +171,20 @@ class SteamLauncherTests(unittest.TestCase):
             ['steam', *args],
         ])
         self.assertEqual(records[-1]['graphics_provider'], str(self.provider))
+        self.assertEqual(records[-1]['launch_shell'], LAUNCH_SHELL)
         self.assertEqual(stderr, '')
         self.assertFalse(self.desktop.exists())
+
+    def test_launch_shell_opt_out_and_caller_override(self):
+        self.env['TEST_USERPAGES_RC'] = '0'
+        self.env['OMARCHY_STEAM_USE_VALVE_FEX'] = '1'
+        records, _ = self.run_launcher_result()
+        self.assertIsNone(records[-1]['launch_shell'])
+
+        del self.env['OMARCHY_STEAM_USE_VALVE_FEX']
+        self.env['STEAM_GAME_LAUNCH_SHELL'] = '/custom/launch-shell'
+        records, _ = self.run_launcher_result()
+        self.assertEqual(records[-1]['launch_shell'], '/custom/launch-shell')
 
     def test_already_4k_pages_launches_native_steam_directly_without_rewrapping(self):
         self.env['TEST_PAGESIZE'] = '4096'
@@ -174,6 +192,7 @@ class SteamLauncherTests(unittest.TestCase):
         records, stderr = self.run_launcher_result('steam://open/main')
         self.assertEqual([r['argv'] for r in records], [['steam', 'steam://open/main']])
         self.assertEqual(records[0]['graphics_provider'], str(self.provider))
+        self.assertEqual(records[0]['launch_shell'], LAUNCH_SHELL)
         self.assertEqual(stderr, '')
 
     def test_steam_4k_helper_prefers_native_steam_when_userpages_absent(self):
@@ -183,6 +202,7 @@ class SteamLauncherTests(unittest.TestCase):
         records, stderr = self.run_launcher_result('steam://open/main')
         self.assertEqual([r['argv'] for r in records], [['steam', 'steam://open/main']])
         self.assertEqual(records[0]['graphics_provider'], str(self.provider))
+        self.assertEqual(records[0]['launch_shell'], LAUNCH_SHELL)
         self.assertEqual(stderr, '')
 
     def test_caller_graphics_provider_override_is_preserved(self):
@@ -214,6 +234,7 @@ class SteamLauncherTests(unittest.TestCase):
         self.assert_fex([r['argv'] for r in records], ['-cef-force-occlusion'], ['steam://open/main'])
         self.assertIn('legacy muvm path is deprecated', stderr)
         self.assertEqual(records[-1]['graphics_provider'], str(self.provider))
+        self.assertIsNone(records[-1]['launch_shell'])
 
     def test_user4k_exit_status_is_preserved(self):
         self.env['TEST_USERPAGES_RC'] = '0'
@@ -341,7 +362,6 @@ class SteamLauncherTests(unittest.TestCase):
                 self.assertEqual(records[0]['graphics_provider'], str(self.provider))
                 self.assertIn('4 KiB user pages are unavailable', stderr)
                 self.assertFalse(self.desktop.exists())
-                self.calls_path.unlink()
                 self.mock(missing)
 
     def test_x86_prepare_is_noop_and_launch_falls_back(self):

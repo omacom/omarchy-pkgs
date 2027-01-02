@@ -1,0 +1,71 @@
+#!/bin/bash
+
+# Steam invokes STEAM_GAME_LAUNCH_SHELL as: <shell> "<command>"
+#
+# For an x86 Steam Linux Runtime game, <command> is one line:
+#   [NAME=value ...] <dir>/steam-launch-wrapper [--oom-score-adjust <n>] --
+#   <dir>/reaper SteamLaunch AppId=<id> [Install=1] --
+#   '<Valve FEX>'/fex-compat-tool <verb> --
+#   '<runtime>'/_v2-entry-point --verb=<verb> -- <game>
+#
+# Only that shape is redirected to Aurora FEX. Anything else runs unchanged.
+
+set -euo pipefail
+
+# $bare is one unquoted literal character. $word is one shell word that contains no
+# operator, $ expansion, or backtick expansion.
+bare="[^[:space:]'\"\\\$\`;&|<>()]"
+word="($bare|\\\\.|'[^']*'|\"([^\"\\\$\`]|\\\\.)*\")+"
+assignment="^[[:blank:]]*([a-zA-Z_][a-zA-Z_0-9]*)=($word)?[[:blank:]]"
+
+# Both parts are optional, so this always matches.
+steam_prefix="^[[:blank:]]*($bare+/steam-launch-wrapper (--oom-score-adjust [0-9]+ )?-- )?"
+steam_prefix+="($bare+/reaper SteamLaunch AppId=[0-9]+( Install=1)? -- )?"
+valve_chain="^'(/[^']*/steamapps/common/FEX-Emu)'/fex-compat-tool (run|waitforexitandrun) -- "
+valve_chain+="'/[^']*/steamapps/common/SteamLinuxRuntime[^']*'/_v2-entry-point --verb=(run|waitforexitandrun) -- "
+# x86 Proton builds are untested with Aurora, so they stay on Valve's FEX.
+proton_game="^[[:blank:]]*$word/proton[[:blank:]]"
+
+aurora="${AURORA_FEX_STEAM_TOOL:-/usr/share/steam/compatibilitytools.d/fex-aurora}"
+
+# If $launch_command starts an x86 runtime game with Valve's FEX, point it and
+# STEAM_COMPAT_TOOL_PATHS at Aurora.
+redirect_to_aurora() {
+  local rest="$launch_command" tool_paths=":${STEAM_COMPAT_TOOL_PATHS:-}:" valve game
+  [[ $aurora == /* && $aurora != *[:\']* && -x $aurora/fex-compat-tool ]] || return 0
+  [[ -n ${STEAM_COMPAT_DATA_PATH:-} ]] || return 0
+
+  while [[ $rest =~ $assignment ]]; do
+    case "${BASH_REMATCH[1]}" in
+      STEAM_COMPAT_DATA_PATH|STEAM_COMPAT_TOOL_PATHS) return 0 ;;
+    esac
+    rest=${rest:${#BASH_REMATCH[0]}}
+  done
+
+  [[ $rest =~ $steam_prefix ]]
+  rest=${rest:${#BASH_REMATCH[0]}}
+  [[ $rest =~ $valve_chain ]] || return 0
+  valve=${BASH_REMATCH[1]}
+  game=${rest:${#BASH_REMATCH[0]}}
+  [[ $tool_paths == *":$valve:"* ]] || return 0
+  [[ ! $game =~ $proton_game ]] || return 0
+
+  launch_command="${launch_command%"$rest"}'$aurora'${rest#"'$valve'"}"
+  tool_paths=${tool_paths//":$valve:"/":$aurora:"}
+  tool_paths=${tool_paths#:}
+  STEAM_COMPAT_TOOL_PATHS=${tool_paths%:}
+
+  # When this is set, GenerateSteamAppConfig in Aurora's FEXCompatTool discards the
+  # game's STEAM_FEX_TSOENABLED and STEAM_FEX_MULTIBLOCK defaults, even for options
+  # it does not name. Steam sets it to an empty string when the user has set no FEX
+  # options. Delete this once Aurora overrides only the options it names.
+  [[ -n ${STEAM_COMPAT_FEX_CONFIG:-} ]] || unset STEAM_COMPAT_FEX_CONFIG
+}
+
+unset STEAM_GAME_LAUNCH_SHELL
+if (( $# != 1 )); then
+  exec /bin/sh "$@"
+fi
+launch_command=$1
+redirect_to_aurora
+exec /bin/sh -c "$launch_command"
