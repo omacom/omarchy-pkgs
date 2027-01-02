@@ -41,6 +41,7 @@ ordered = [
     '3165-acpi-n1x-preserve-drips-fallback-latency.patch',
     '3166-acpi-n1x-p16-bios305-lpi-profiles.patch',
     '3167-acpi-n1x-saturate-drips-fallback-latency.patch',
+    '3168-acpi-n1x-keep-direct-idle-and-defer-stale-suspend.patch',
 ]
 sources = arrays[0]
 assert [name for name in sources if name in ordered] == ordered

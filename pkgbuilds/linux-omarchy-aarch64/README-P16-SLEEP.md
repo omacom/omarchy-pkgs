@@ -14,6 +14,7 @@ Boot the kernel normally with `s2idle`. `acpi.n1x_coordinated_s2idle=0` disables
 | 3163 (1123) | Move the MT8901 LPS0 notifications into late suspend and early resume only on the admitted P16, avoiding the early EC wake. |
 | 3164 (1124) | Admit compatible P16 firmware automatically, with a disable override. |
 | 3165-3167 (1125-1127) | Retain and saturate the stock DRIPS fallback latency adjustment and admit the complete known BIOS 305 profiles. |
+| 3168 | Retain the direct idle rules, keep working CPUs' idle drivers if another CPU lacks usable `_LPI`, and abort a coordinated suspend if the hierarchy needs rebuilding during LPS0 preparation. |
 
 Apply the series after existing `2873`. DT `system-state` excludes a state from runtime selection but permits system sleep; the separate `disable` mask also excludes it from system sleep. The existing N1x/PSCI groundwork (including `1023`) and MT8901 LPS0 support remain in place. The existing `1119` NVMe simple-suspend quirk is required for sustained low-power sleep on 7.3.6 and later, not for lid wake itself. No additional NVMe quirk, peripheral USB wake patch, other platform driver or NVIDIA driver change is included here.
 

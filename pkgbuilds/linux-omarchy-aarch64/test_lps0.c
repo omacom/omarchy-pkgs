@@ -32,14 +32,20 @@ struct dev_pm_ops {
  int (*resume_noirq)(struct device *);
 };
 static int pm_suspend_target_state;
-static bool gate;
+static bool gate, ready, stale_on_settle;
 static unsigned int calls[512], count, sleeps, fail_function;
 static unsigned int fail_count;
 static unsigned int fail_second_function, fail_second_count;
 static u64 advertised;
 static void *dev_get_drvdata(struct device *dev) { return dev->priv; }
 static bool acpi_processor_n1x_s2idle_active(void) { return gate; }
-static void msleep(unsigned int ms) { assert(ms == 3000); sleeps++; }
+static bool acpi_processor_n1x_s2idle_ready(void) { return ready; }
+static void msleep(unsigned int ms)
+{
+ assert(ms == 3000);
+ sleeps++;
+ if (stale_on_settle) ready = false;
+}
 static void *devm_kzalloc(struct device *dev, size_t size, int flags)
 { (void)dev; (void)flags; return calloc(1, size); }
 static bool acpi_check_dsm(struct device *dev, const guid_t *guid, int rev, u64 mask)
@@ -69,7 +75,8 @@ static void reset(void)
  advertised = 0x3f8;
  count = sleeps = fail_function = fail_count = 0;
  fail_second_function = fail_second_count = 0;
- gate = true;
+ gate = ready = true;
+ stale_on_settle = false;
  pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
  assert(pwrap_lps0_init(&priv) == 0);
  assert(priv.lps0);
@@ -144,6 +151,17 @@ int main(void)
  pwrap_lps0_pm_ops.complete(&dev); clean();
  /* Abort after late, before early, is balanced by complete. */
  reset(); assert(pwrap_lps0_pm_ops.suspend_late(&dev) == 0);
+ pwrap_lps0_pm_ops.complete(&dev); EXPECT(3,7,5,6,9,8,4); clean();
+ /* Reject a stale hierarchy before entry, after the settle, and at noirq. */
+ reset(); ready = false;
+ assert(pwrap_lps0_pm_ops.suspend_late(&dev) == -EBUSY);
+ assert(count == 0 && !sleeps); clean();
+ reset(); stale_on_settle = true;
+ assert(pwrap_lps0_pm_ops.suspend_late(&dev) == -EBUSY);
+ pwrap_lps0_pm_ops.complete(&dev); EXPECT(3,7,5,6,9,8,4); clean();
+ reset(); assert(pwrap_lps0_pm_ops.suspend_late(&dev) == 0);
+ ready = false;
+ assert(pwrap_lps0_pm_ops.suspend_noirq(&dev) == -EBUSY);
  pwrap_lps0_pm_ops.complete(&dev); EXPECT(3,7,5,6,9,8,4); clean();
  /* No opt-in/active coordination, deep, or partial mask retains stock timing. */
  for (unsigned int i = 0; i < 4; ++i) {

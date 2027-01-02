@@ -34,6 +34,11 @@ typedef uint64_t u64;
 #define CPUIDLE_NAME_LEN 16
 #define CPUIDLE_DESC_LEN 32
 #define ACPI_CSTATE_FFH 1
+#define ACPI_CSTATE_INTEGER 2
+#define ACPI_CX_DESC_LEN CPUIDLE_DESC_LEN
+#define max(a, b) ((a) > (b) ? (a) : (b))
+#define check_add_overflow(a, b, out) __builtin_add_overflow(a, b, out)
+#define scnprintf(...) ((void)0)
 #define CPUIDLE_FLAG_RCU_IDLE 1U
 #define CONFIG_PREEMPT_RT 0
 #define IS_ENABLED(x) (x)
@@ -42,8 +47,10 @@ struct cpuidle_device;
 struct cpuidle_driver;
 typedef int (*enter_fn)(struct cpuidle_device *, struct cpuidle_driver *, int);
 struct acpi_lpi_state {
-    u32 wake_latency, min_residency, arch_flags;
-    int entry_method;
+    u32 wake_latency, min_residency, arch_flags, flags, res_cnt_freq;
+    u32 enable_parent_state, index;
+    u64 address, level_id;
+    unsigned int entry_method, bit_width, bit_offset, access_size;
     char desc[CPUIDLE_DESC_LEN];
 };
 struct cpuidle_state {
@@ -69,12 +76,12 @@ struct acpi_lpi_runtime_state {
     struct acpi_lpi_runtime_state *next;
 };
 struct acpi_idle_data {
-    bool base_map_entry;
+    bool base_map_entry, n1x_private;
     unsigned int leaf_lpi_count;
     struct acpi_lpi_runtime_state *runtime_states;
 };
 static struct acpi_idle_data *acpi_idle_data;
-static bool n1x_present;
+static bool n1x_present, osc_pc_lpi_support_confirmed;
 #define list_for_each_entry(pos, head, member) \
     for ((pos) = *(head); (pos); (pos) = (pos)->next)
 static bool acpi_dev_present(const char *hid, const char *uid, long long hrv)
@@ -153,8 +160,39 @@ static void run_case(const char *name, bool coordinated, bool present,
               drv.states[2].enter_s2idle == acpi_idle_lpi_enter_direct &&
               drv.states[2].enter == acpi_idle_lpi_enter_direct);
 }
+static void test_direct_composition(void)
+{
+    struct acpi_lpi_state leaf = { .address = 0x10000, .min_residency = 3482,
+                                  .wake_latency = 200, .entry_method = ACPI_CSTATE_FFH };
+    struct acpi_lpi_state cluster = { .address = 0x1010011, .min_residency = 2334,
+                                     .wake_latency = 404, .entry_method = ACPI_CSTATE_FFH };
+    struct acpi_lpi_state package_state = { .address = 0x1010013, .min_residency = 1490,
+                                           .wake_latency = 393, .entry_method = ACPI_CSTATE_FFH };
+    struct acpi_lpi_state middle, result;
+    bool ok = acpi_combine_direct_lpi_states(&leaf, &cluster, &middle) &&
+              acpi_combine_direct_lpi_states(&middle, &package_state, &result);
+    check("BIOS305 direct idle keeps the maximum across levels",
+          ok && result.min_residency == 3482 && result.wake_latency == 997);
+    package_state.entry_method = ACPI_CSTATE_INTEGER;
+    package_state.address = 0;
+    check("direct idle skips the autopromotable Integer(0) parent",
+          !acpi_combine_direct_lpi_states(&middle, &package_state, &result));
+    check("coordinated composition remains distinct",
+          acpi_processor_combine_lpi_states(&middle, &package_state, &result) &&
+          result.min_residency == 1490);
+}
 int main(void)
 {
+    test_direct_composition();
+    struct acpi_processor pr = { .flags.has_lpi = true, .power.count = 3 };
+    struct acpi_idle_data data = { .base_map_entry = true, .n1x_private = true, .leaf_lpi_count = 2 };
+    struct cpuidle_driver drv = { 0 };
+    acpi_idle_data = &data;
+    acpi_processor_setup_lpi_states(&pr, &drv, false);
+    check("only WFI before OSI when PCLPI was not acknowledged", drv.state_count == 1);
+    osc_pc_lpi_support_confirmed = true;
+    acpi_processor_setup_lpi_states(&pr, &drv, false);
+    check("normal direct table with PCLPI", drv.state_count == 3);
     run_case("N1x fallback sentinel selects DRIPS", false, true, U32_MAX, 966, 7576, 2);
     run_case("N1x coordinated sentinel unchanged", true, true, U32_MAX, 966, 966, 2);
     run_case("non-N1x fallback unchanged", false, false, U32_MAX, 966, 966, 1);
@@ -185,10 +223,14 @@ def main():
         if line.startswith("#define ACPI_N1X_DRIPS_WAKE_LATENCY_US"):
             constant = line + "\n"
     deepest = extract_function(args.cpuidle.read_text(), "static int find_deepest_state(")
+    header = args.processor_idle.parents[2] / "include/acpi/processor.h"
+    combiner = extract_function(header.read_text(), "static inline bool\nacpi_processor_combine_lpi_states(")
+    parser_source = args.processor_idle.with_name("acpi_processor.c").read_text()
+    direct = extract_function(parser_source, "static bool acpi_combine_direct_lpi_states(")
     with tempfile.TemporaryDirectory(prefix="n1x-fallback-") as temporary:
         root = pathlib.Path(temporary)
         generated = root / "test.c"
-        generated.write_text(MOCKS + constant + setup + "\n" + deepest + TESTS)
+        generated.write_text("\n".join((MOCKS, constant, setup, deepest, combiner, direct, TESTS)))
         command = ["cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
                    "-Wno-unused-function", "-g", "-o", str(root / "test"), str(generated)]
         if args.sanitize:
