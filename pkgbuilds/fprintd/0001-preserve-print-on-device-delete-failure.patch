@@ -1,0 +1,166 @@
+Subject: [PATCH] fprintd: guard Aurora enrol and retain failed SEP deletes
+
+Resolve the Unix account before apple-sep enrolment can touch the SEP,
+skip clear-storage and unknown-print deletion during pre-enroll identify
+while preserving IDENTIFY stage accounting, and retain host records
+per-finger on apple-sep only when SEP deletion fails with a non-ENOENT
+error (leaving non-Apple readers on standard upstream revocation).
+
+---
+diff --git a/src/device.c b/src/device.c
+--- a/src/device.c
++++ b/src/device.c
+@@ -28,6 +28,8 @@
+ #include <sys/types.h>
+ #include <pwd.h>
+ #include <errno.h>
++#include <stdbool.h>
++#include <string.h>
+ 
+ #include "fprintd-dbus.h"
+ #include "fprintd.h"
+@@ -2139,7 +2141,11 @@
+       return;
+     }
+ 
+-  if (found_print && fp_device_has_feature (priv->dev, FP_DEVICE_FEATURE_STORAGE))
++  /* The Apple SEP is shared with other operating systems: never delete an
++   * on-device print absent from the host database during pre-enroll identify. */
++  if (found_print &&
++      g_strcmp0 (fp_device_get_driver (priv->dev), "apple-sep") != 0 &&
++      fp_device_has_feature (priv->dev, FP_DEVICE_FEATURE_STORAGE))
+     {
+       if (!fp_print_get_device_stored (found_print))
+         g_critical ("libfprint driver bug: Returned device print not marked as stored on device.");
+@@ -2175,6 +2181,21 @@
+ }
+ 
+ static gboolean
++aurora_account_resolves (const char *username)
++{
++  struct passwd account;
++  struct passwd *found = NULL;
++  char buffer[16384];
++
++  if (!username || !*username)
++    return false;
++
++  return getpwnam_r (username, &account, buffer, sizeof (buffer), &found) == 0 &&
++         found && found->pw_name && strcmp (found->pw_name, username) == 0 &&
++         found->pw_uid != (uid_t) -1;
++}
++
++static gboolean
+ fprint_device_enroll_start (FprintDBusDevice      *dbus_dev,
+                             GDBusMethodInvocation *invocation,
+                             const char            *finger_name)
+@@ -2185,6 +2206,7 @@
+   FprintDevice *rdev = FPRINT_DEVICE (dbus_dev);
+   FprintDevicePrivate *priv = fprint_device_get_instance_private (rdev);
+   FpFinger finger = finger_name_to_fp_finger (finger_name);
++  gboolean aurora = g_strcmp0 (fp_device_get_driver (priv->dev), "apple-sep") == 0;
+ 
+   if (!_fprint_device_check_claimed (rdev, invocation, &error))
+     {
+@@ -2201,6 +2223,19 @@
+     }
+ 
+   session = session_data_get (priv);
++  if (aurora)
++    {
++      /* Resolve the Unix account before fprintd can delete, identify, or enrol
++       * any SEP print so an invalid target causes no biometric operation. */
++      if (!aurora_account_resolves (session->username))
++        {
++          g_set_error (&error, FPRINT_ERROR, FPRINT_ERROR_INTERNAL,
++                       "Unix account '%s' has no passwd entry or uid; no biometric operation was started",
++                       session->username ? session->username : "");
++          g_dbus_method_invocation_return_gerror (invocation, error);
++          return TRUE;
++        }
++    }
+   store.print_data_load (priv->dev, finger,
+                          session->username, &existing_print);
+ 
+@@ -2225,7 +2260,7 @@
+   priv->enroll_data = finger;
+   priv->current_action = ACTION_ENROLL;
+ 
+-  if (fp_device_has_feature (priv->dev, FP_DEVICE_FEATURE_STORAGE) &&
++  if (!aurora && fp_device_has_feature (priv->dev, FP_DEVICE_FEATURE_STORAGE) &&
+       !fp_device_has_feature (priv->dev, FP_DEVICE_FEATURE_STORAGE_LIST) &&
+       is_first_enrollment (rdev))
+     {
+@@ -2368,6 +2403,8 @@
+ {
+   g_autoptr(GError) device_error = NULL;
+   FprintDevicePrivate *priv = fprint_device_get_instance_private (rdev);
++  gboolean aurora = g_strcmp0 (fp_device_get_driver (priv->dev), "apple-sep") == 0;
++  gboolean retain_host[FP_FINGER_LAST + 1] = { FALSE, };
+   guint i;
+   int r;
+ 
+@@ -2402,9 +2439,10 @@
+       for (l = prints; l != NULL; l = l->next)
+         {
+           g_autoptr(FpPrint) print = NULL;
++          FpFinger print_finger = GPOINTER_TO_UINT (l->data);
+ 
+           store.print_data_load (priv->dev,
+-                                 GPOINTER_TO_UINT (l->data),
++                                 print_finger,
+                                  user,
+                                  &print);
+ 
+@@ -2417,9 +2455,29 @@
+ 
+               if (!fp_device_delete_print_sync (priv->dev, print, NULL, &local_error))
+                 {
++                  /* On apple-sep, ENOENT maps to DATA_NOT_FOUND when the SEP
++                   * identity is already gone: let the stale host record be
++                   * cleaned up so deletion and re-enrolment can succeed. */
++                  if (aurora &&
++                      g_error_matches (local_error, FP_DEVICE_ERROR,
++                                       FP_DEVICE_ERROR_DATA_NOT_FOUND))
++                    {
++                      g_warning ("SEP print for finger %s already absent; removing stale host record: %s",
++                                 fp_finger_to_name (print_finger),
++                                 local_error->message);
++                      continue;
++                    }
++
+                   g_warning ("Error deleting print from device: %s", local_error->message);
+                   g_warning ("This might indicate an issue in the libfprint driver or in the fingerprint device.");
+ 
++                  /* Keep only the specific apple-sep host record whose enclave
++                   * deletion failed; non-Apple readers retain upstream revocation. */
++                  if (aurora &&
++                      print_finger >= FP_FINGER_FIRST &&
++                      print_finger <= FP_FINGER_LAST)
++                    retain_host[print_finger] = TRUE;
++
+                   if (!device_error)
+                     {
+                       g_set_error (&device_error, FPRINT_ERROR,
+@@ -2434,6 +2492,12 @@
+ 
+   if (finger != FP_FINGER_UNKNOWN)
+     {
++      if (finger >= FP_FINGER_FIRST && finger <= FP_FINGER_LAST &&
++          retain_host[finger])
++        {
++          g_propagate_error (error, g_steal_pointer (&device_error));
++          return FALSE;
++        }
+       if ((r = store.print_data_delete (priv->dev, finger, user)) != 0)
+         {
+           if (user_has_print_enrolled (rdev, user, finger))
+@@ -2451,6 +2515,8 @@
+ 
+       for (i = FP_FINGER_FIRST; i <= FP_FINGER_LAST; i++)
+         {
++          if (retain_host[i])
++            continue;
+           if ((r = store.print_data_delete (priv->dev, i, user)) != 0)
+             {
+               if (local_error)
