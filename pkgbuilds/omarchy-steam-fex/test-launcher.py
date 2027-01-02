@@ -84,6 +84,7 @@ class SteamLauncherTests(unittest.TestCase):
         self.env = {
             k: v for k, v in os.environ.items()
             if k not in (
+                'XDG_DATA_HOME',
                 'STEAM_COMPAT_GRAPHICS_PROVIDER',
                 'AURORA_FEX_GRAPHICS_PROVIDER',
                 'AURORA_USERPAGES_LAUNCHER',
@@ -230,6 +231,24 @@ class SteamLauncherTests(unittest.TestCase):
         self.assertEqual(self.run_launcher('--prepare'), [])
         self.assert_desktop()
         self.assertFalse(self.steam_root.exists())
+
+    def test_prepare_uses_the_desktop_search_path(self):
+        old_desktop = self.desktop
+        data_home = self.root / 'custom data'
+        self.env['XDG_DATA_HOME'] = str(data_home)
+        self.desktop = data_home / 'applications/steam.desktop'
+        self.assertEqual(self.run_launcher('--prepare'), [])
+        self.assert_desktop()
+        self.assertIn('\nX-Omarchy-Steam-FEX=true\n', self.desktop.read_text())
+        self.assertFalse(old_desktop.exists())
+        self.desktop.write_text('[Desktop Entry]\nExec=custom %U\n')
+        self.run_launcher('--prepare')
+        self.assertEqual(self.desktop.read_text(), '[Desktop Entry]\nExec=custom %U\n')
+
+    def test_relative_data_home_uses_the_default_desktop_path(self):
+        self.env['XDG_DATA_HOME'] = 'relative'
+        self.assertEqual(self.run_launcher('--prepare'), [])
+        self.assert_desktop()
 
     def test_prepare_patches_matching_chunks_and_preserves_original(self):
         for identifier in ['Ab.cd', '_A2.x9']:

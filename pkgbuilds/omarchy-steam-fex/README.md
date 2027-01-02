@@ -29,9 +29,7 @@
      initialization chunk patch (`-noverifyfiles` after initial bootstrap).
 4. **Fallback**: execs `steam "$@"` without modifying user files.
 
-`omarchy-launch-steam --prepare` creates the current user's desktop override
-with `Exec=omarchy-launch-steam %U` if missing, and applies the UI patch when a
-legacy client UI chunk matches. Existing overrides and symlinks are preserved.
+`omarchy-launch-steam --prepare` creates `applications/steam.desktop` under an absolute `XDG_DATA_HOME` or the default `~/.local/share`. It marks new entries with `X-Omarchy-Steam-FEX=true` so removal can recognize the generated launcher. Existing overrides and symlinks are preserved. Preparation also applies the UI patch when a legacy client UI chunk matches.
 
 Runtime dependencies are declared in `package()` so assembling and testing the
 scripts does not require the Apple Silicon gaming stack in the build container.
