@@ -1,0 +1,496 @@
+#!/usr/bin/python3
+"""Unprivileged user-session controller for ASUS DialPad on Omarchy/Hyprland.
+
+Connects to /run/asus-dialpad/events.sock (owned by asus-dialpad-daemon),
+tracks active Hyprland windows for per-app profiles, executes desktop actions
+using Omarchy helpers and Wayland tools, and drives the omarchy.dialpad
+Quickshell overlay (falling back to omarchy-osd).
+"""
+
+import argparse
+import json
+import os
+import select
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+DEFAULT_SOCKET_PATH = "/run/asus-dialpad/events.sock"
+DEFAULT_CONFIG_PATH = Path.home() / ".config" / "asus-dialpad" / "config.json"
+
+# Built-in mode definitions.
+# Supported action kinds (all executed with argv lists, never shell=True):
+#   - volume: delta percent via omarchy-audio-output-volume
+#   - brightness: delta percent via omarchy-brightness-display
+#   - scroll: vertical/horizontal hi-res wheel via daemon virtual wheel
+#   - workspace: Hyprland relative workspace switch
+#   - zoom: Hyprland cursor:zoom_factor adjustment
+#   - key: Wayland key tap via wtype (allowlisted key/modifier tokens)
+DEFAULT_MODES: dict[str, dict[str, Any]] = {
+    "volume": {
+        "label": "Volume",
+        "icon": "󰕾",
+        "kind": "volume",
+        "step": 2,
+    },
+    "brightness": {
+        "label": "Brightness",
+        "icon": "󰃠",
+        "kind": "brightness",
+        "step": 3,
+    },
+    "scroll": {
+        "label": "Scroll",
+        "icon": "󰹺",
+        "kind": "scroll",
+        "v_step": 120,
+        "h_step": 0,
+    },
+    "workspaces": {
+        "label": "Workspaces",
+        "icon": "󱂬",
+        "kind": "workspace",
+    },
+    "zoom": {
+        "label": "Zoom",
+        "icon": "󰍉",
+        "kind": "zoom",
+        "step": 0.15,
+    },
+    "tabs": {
+        "label": "Tabs",
+        "icon": "󰓩",
+        "kind": "key",
+        "cw": {"mods": ["ctrl"], "key": "Tab"},
+        "ccw": {"mods": ["ctrl", "shift"], "key": "Tab"},
+    },
+    "brush": {
+        "label": "Brush Size",
+        "icon": "󰃣",
+        "kind": "key",
+        "cw": {"mods": [], "key": "bracketright"},
+        "ccw": {"mods": [], "key": "bracketleft"},
+    },
+    "undo": {
+        "label": "Undo / Redo",
+        "icon": "󰕌",
+        "kind": "key",
+        "cw": {"mods": ["ctrl", "shift"], "key": "z"},
+        "ccw": {"mods": ["ctrl"], "key": "z"},
+    },
+    "timeline": {
+        "label": "Timeline",
+        "icon": "󰕧",
+        "kind": "key",
+        "cw": {"mods": [], "key": "Right"},
+        "ccw": {"mods": [], "key": "Left"},
+    },
+}
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "default_profile": ["volume", "brightness", "scroll", "workspaces", "zoom"],
+    "app_profiles": {
+        "chromium": ["tabs", "scroll", "volume", "zoom"],
+        "google-chrome": ["tabs", "scroll", "volume", "zoom"],
+        "firefox": ["tabs", "scroll", "volume", "zoom"],
+        "brave-browser": ["tabs", "scroll", "volume", "zoom"],
+        "zen": ["tabs", "scroll", "volume", "zoom"],
+        "krita": ["brush", "undo", "zoom", "volume"],
+        "gimp": ["brush", "undo", "zoom", "volume"],
+        "inkscape": ["zoom", "undo", "scroll", "volume"],
+        "blender": ["timeline", "undo", "zoom", "volume"],
+        "kdenlive": ["timeline", "undo", "zoom", "volume"],
+        "resolve": ["timeline", "undo", "zoom", "volume"],
+    },
+}
+
+ALLOWED_MODS = frozenset({"ctrl", "alt", "shift", "logo"})
+
+
+def load_config(path: Path) -> dict[str, Any]:
+    cfg = {
+        "modes": dict(DEFAULT_MODES),
+        "default_profile": list(DEFAULT_CONFIG["default_profile"]),
+        "app_profiles": dict(DEFAULT_CONFIG["app_profiles"]),
+    }
+    if not path.is_file():
+        return cfg
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return cfg
+        if isinstance(raw.get("modes"), dict):
+            for k, v in raw["modes"].items():
+                if isinstance(k, str) and isinstance(v, dict):
+                    cfg["modes"][k] = v
+        if isinstance(raw.get("default_profile"), list):
+            valid = [m for m in raw["default_profile"] if isinstance(m, str) and m in cfg["modes"]]
+            if valid:
+                cfg["default_profile"] = valid
+        if isinstance(raw.get("app_profiles"), dict):
+            for app, modes in raw["app_profiles"].items():
+                if isinstance(app, str) and isinstance(modes, list):
+                    valid = [m for m in modes if isinstance(m, str) and m in cfg["modes"]]
+                    if valid:
+                        cfg["app_profiles"][app.lower()] = valid
+    except (OSError, ValueError):
+        pass
+    return cfg
+
+
+def resolve_profile(cfg: dict[str, Any], window_class: str) -> list[str]:
+    wc = window_class.strip().lower()
+    if wc:
+        if wc in cfg["app_profiles"]:
+            return cfg["app_profiles"][wc]
+        for pattern, modes in cfg["app_profiles"].items():
+            if pattern in wc:
+                return modes
+    return cfg["default_profile"]
+
+
+def build_wtype_argv(spec: dict[str, Any]) -> list[str] | None:
+    key = spec.get("key")
+    mods = spec.get("mods", [])
+    if not isinstance(key, str) or not key or len(key) > 32:
+        return None
+    if not all(c.isalnum() or c in "_-" for c in key):
+        return None
+    argv = ["wtype"]
+    valid_mods = [m for m in mods if isinstance(m, str) and m in ALLOWED_MODS]
+    for m in valid_mods:
+        argv += ["-M", m]
+    argv += ["-k", key]
+    for m in reversed(valid_mods):
+        argv += ["-m", m]
+    return argv
+
+
+class DialSessionController:
+    def __init__(self, cfg: dict[str, Any], send_daemon_cmd=None, run_cmd=None):
+        self.cfg = cfg
+        self.send_daemon_cmd = send_daemon_cmd or (lambda _obj: None)
+        self.run_cmd = run_cmd or self._default_run_cmd
+        self.active = False
+        self.window_class = ""
+        self.mode_indices: dict[str, int] = {}
+        self.menu_open = False
+        self.menu_highlight = 0
+        self.zoom_factor = 1.0
+        self.has_shell_plugin = self._probe_shell_plugin()
+
+    def _probe_shell_plugin(self) -> bool:
+        if not shutil.which("omarchy-shell"):
+            return False
+        try:
+            res = subprocess.run(
+                ["omarchy-shell", "-q", "dialpad", "ping"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=0.5,
+                check=False,
+                text=True,
+            )
+            return res.returncode == 0 and "ok" in res.stdout
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    def _default_run_cmd(self, argv: list[str]) -> None:
+        if not argv or not shutil.which(argv[0]):
+            return
+        try:
+            subprocess.Popen(
+                argv,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except OSError:
+            pass
+
+    def current_profile(self) -> list[str]:
+        return resolve_profile(self.cfg, self.window_class)
+
+    def current_profile_key(self) -> str:
+        return ",".join(self.current_profile())
+
+    def current_mode_index(self) -> int:
+        prof = self.current_profile()
+        idx = self.mode_indices.get(self.current_profile_key(), 0)
+        return idx % len(prof)
+
+    def current_mode_id(self) -> str:
+        prof = self.current_profile()
+        return prof[self.current_mode_index()]
+
+    def set_active_window(self, window_class: str) -> None:
+        self.window_class = window_class.strip()
+        if self.menu_open:
+            self.menu_highlight = self.current_mode_index()
+
+    def _show_overlay(self, event_name: str, step_delta: int = 0) -> None:
+        prof = self.current_profile()
+        idx = self.menu_highlight if self.menu_open else self.current_mode_index()
+        idx = idx % len(prof)
+        mode_id = prof[idx]
+        mode = self.cfg["modes"][mode_id]
+
+        items = [
+            {
+                "id": m_id,
+                "label": self.cfg["modes"][m_id].get("label", m_id),
+                "icon": self.cfg["modes"][m_id].get("icon", "󰓅"),
+            }
+            for m_id in prof
+        ]
+        payload = {
+            "active": self.active,
+            "menuOpen": self.menu_open,
+            "selectedIndex": idx,
+            "modeId": mode_id,
+            "modeLabel": mode.get("label", mode_id),
+            "modeIcon": mode.get("icon", "󰓅"),
+            "appClass": self.window_class,
+            "delta": step_delta,
+            "event": event_name,
+            "modes": items,
+            "duration": 0 if self.menu_open else 1400,
+        }
+        if self.has_shell_plugin:
+            self.run_cmd(["omarchy-shell", "-q", "dialpad", "show", json.dumps(payload)])
+        else:
+            # Fallback to standard omarchy-osd when omarchy.dialpad plugin is not loaded
+            if event_name == "toggle":
+                msg = f"DialPad: {mode.get('label', mode_id)}" if self.active else "DialPad Off"
+                self.run_cmd(["omarchy-osd", "-i", "default", "-m", msg])
+            elif event_name in ("mode", "menu"):
+                self.run_cmd(["omarchy-osd", "-i", "default", "-m", mode.get("label", mode_id)])
+
+    def handle_event(self, ev: dict[str, Any]) -> None:
+        etype = ev.get("event")
+        if etype in ("state", "toggle"):
+            self.active = bool(ev.get("active", False))
+            if not self.active:
+                self.menu_open = False
+            if etype == "toggle":
+                self._show_overlay("toggle")
+        elif etype == "long_press":
+            if not self.active:
+                return
+            self.menu_open = not self.menu_open
+            self.menu_highlight = self.current_mode_index()
+            self._show_overlay("menu")
+        elif etype == "press":
+            if not self.active:
+                return
+            prof = self.current_profile()
+            key = self.current_profile_key()
+            if self.menu_open:
+                self.mode_indices[key] = self.menu_highlight % len(prof)
+                self.menu_open = False
+                self._show_overlay("mode")
+            else:
+                self.mode_indices[key] = (self.current_mode_index() + 1) % len(prof)
+                self._show_overlay("mode")
+        elif etype == "rotate":
+            if not self.active:
+                return
+            steps = int(ev.get("steps", 0))
+            if steps == 0:
+                return
+            if self.menu_open:
+                prof = self.current_profile()
+                self.menu_highlight = (self.menu_highlight + steps) % len(prof)
+                self._show_overlay("menu", steps)
+                return
+            self._dispatch_rotation(steps)
+
+    def _dispatch_rotation(self, steps: int) -> None:
+        mode_id = self.current_mode_id()
+        mode = self.cfg["modes"][mode_id]
+        kind = mode.get("kind")
+
+        if kind == "volume":
+            delta = steps * int(mode.get("step", 2))
+            arg = f"+{delta}" if delta > 0 else str(delta)
+            self.run_cmd(["omarchy-audio-output-volume", arg])
+        elif kind == "brightness":
+            step = abs(steps) * int(mode.get("step", 3))
+            arg = f"+{step}%" if steps > 0 else f"{step}%-"
+            self.run_cmd(["omarchy-brightness-display", arg])
+        elif kind == "scroll":
+            # Clockwise scrolls down (negative REL_WHEEL_HI_RES), CCW scrolls up
+            v = -steps * int(mode.get("v_step", 120))
+            h = steps * int(mode.get("h_step", 0))
+            self.send_daemon_cmd({"cmd": "scroll", "v": v, "h": h})
+        elif kind == "workspace":
+            target = "r+1" if steps > 0 else "r-1"
+            for _ in range(min(abs(steps), 5)):
+                self.run_cmd(["hyprctl", "dispatch", "workspace", target])
+        elif kind == "zoom":
+            step = float(mode.get("step", 0.15))
+            self.zoom_factor = max(1.0, min(4.0, round(self.zoom_factor + steps * step, 2)))
+            self.run_cmd(["hyprctl", "keyword", "cursor:zoom_factor", f"{self.zoom_factor:.2f}"])
+            self._show_overlay("rotate", steps)
+        elif kind == "key":
+            spec = mode.get("cw") if steps > 0 else mode.get("ccw")
+            if isinstance(spec, dict):
+                argv = build_wtype_argv(spec)
+                if argv:
+                    for _ in range(min(abs(steps), 8)):
+                        self.run_cmd(argv)
+            self._show_overlay("rotate", steps)
+
+
+def hyprland_socket2_path() -> str | None:
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+    xdg = os.environ.get("XDG_RUNTIME_DIR")
+    if not sig or not xdg:
+        return None
+    p = Path(xdg) / "hypr" / sig / ".socket2.sock"
+    return str(p) if p.exists() else None
+
+
+def query_initial_window_class() -> str:
+    if not shutil.which("hyprctl"):
+        return ""
+    try:
+        res = subprocess.run(
+            ["hyprctl", "activewindow", "-j"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=1.0,
+            check=False,
+            text=True,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            data = json.loads(res.stdout)
+            return str(data.get("class") or "")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return ""
+
+
+def run_loop(socket_path: str, config_path: Path) -> int:
+    running = True
+
+    def handle_sig(_signum, _frame):
+        nonlocal running
+        running = False
+
+    signal.signal(signal.SIGINT, handle_sig)
+    signal.signal(signal.SIGTERM, handle_sig)
+
+    cfg = load_config(config_path)
+    daemon_sock: socket.socket | None = None
+    hypr_sock: socket.socket | None = None
+
+    def send_cmd(obj: dict[str, Any]) -> None:
+        nonlocal daemon_sock
+        if daemon_sock is None:
+            return
+        try:
+            daemon_sock.sendall((json.dumps(obj, separators=(",", ":")) + "\n").encode("utf-8"))
+        except OSError:
+            pass
+
+    ctrl = DialSessionController(cfg, send_daemon_cmd=send_cmd)
+    ctrl.set_active_window(query_initial_window_class())
+
+    daemon_buf = ""
+    hypr_buf = ""
+
+    while running:
+        if daemon_sock is None:
+            try:
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                s.connect(socket_path)
+                s.setblocking(False)
+                daemon_sock = s
+                daemon_buf = ""
+            except OSError:
+                time.sleep(1.0)
+                continue
+
+        if hypr_sock is None:
+            hp = hyprland_socket2_path()
+            if hp:
+                try:
+                    hs = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    hs.connect(hp)
+                    hs.setblocking(False)
+                    hypr_sock = hs
+                    hypr_buf = ""
+                except OSError:
+                    hypr_sock = None
+
+        watch = [daemon_sock]
+        if hypr_sock is not None:
+            watch.append(hypr_sock)
+
+        try:
+            readable, _, _ = select.select(watch, [], [], 1.0)
+        except InterruptedError:
+            continue
+
+        for sock in readable:
+            if sock is daemon_sock:
+                try:
+                    chunk = daemon_sock.recv(4096)
+                except OSError:
+                    chunk = b""
+                if not chunk:
+                    daemon_sock.close()
+                    daemon_sock = None
+                    continue
+                daemon_buf += chunk.decode("utf-8", errors="replace")
+                while "\n" in daemon_buf:
+                    line, daemon_buf = daemon_buf.split("\n", 1)
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        ev = json.loads(line)
+                        if isinstance(ev, dict):
+                            ctrl.handle_event(ev)
+                    except ValueError:
+                        pass
+            elif sock is hypr_sock:
+                try:
+                    chunk = hypr_sock.recv(4096)
+                except OSError:
+                    chunk = b""
+                if not chunk:
+                    hypr_sock.close()
+                    hypr_sock = None
+                    continue
+                hypr_buf += chunk.decode("utf-8", errors="replace")
+                while "\n" in hypr_buf:
+                    line, hypr_buf = hypr_buf.split("\n", 1)
+                    if line.startswith("activewindow>>"):
+                        rest = line[len("activewindow>>"):]
+                        win_class = rest.split(",", 1)[0]
+                        ctrl.set_active_window(win_class)
+
+    if daemon_sock is not None:
+        daemon_sock.close()
+    if hypr_sock is not None:
+        hypr_sock.close()
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="ASUS DialPad Omarchy session controller")
+    parser.add_argument("--socket-path", default=DEFAULT_SOCKET_PATH)
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH)
+    args = parser.parse_args()
+    return run_loop(args.socket_path, args.config)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
