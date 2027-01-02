@@ -11,6 +11,7 @@ CALLS="$TEST_ROOT/calls"
 script=$(<"$REPO_ROOT/pkgbuilds/intel-ipu7-camera/intel-ipu7-camera.install")
 script=${script//\/usr\/bin\/systemd-tmpfiles/fixture_tmpfiles}
 script=${script//\/usr\/bin\/udevadm/fixture_udevadm}
+script=${script//\/sys\/bus\/pci\/drivers\/intel-ipu6/$TEST_ROOT\/ipu6}
 source /dev/stdin <<<"$script"
 
 fixture_tmpfiles() {
@@ -76,6 +77,23 @@ for hook in post_install post_upgrade; do
   done
 done
 
+# intel_ipu6 holding an IPU7 device needs a reboot; holding an IPU6 one does not.
+loaded=no
+scenario=success
+mkdir -p "$TEST_ROOT/ipu6/0000:00:05.0"
+for hook in post_install post_upgrade; do
+  for id in 0x645d 0xb05d 0x7d19; do
+    echo "$id" >"$TEST_ROOT/ipu6/0000:00:05.0/device"
+    output=$(set +e; "$hook" 2>&1) || fail "scriptlet failed with $id"
+    if [[ $id == "0x7d19" ]]; then
+      [[ $output != *"Reboot required"* ]] || fail "unexpected intel_ipu6 warning for $id"
+    else
+      [[ $output == *"Reboot required"* ]] || fail "missing intel_ipu6 warning for $id"
+    fi
+  done
+done
+echo 0xb05d >"$TEST_ROOT/ipu6/0000:00:05.0/device"
+
 # In a chroot ISO install, SUDO_USER is unset and OMARCHY_INSTALL_USER names the
 # target user. Runtime daemon/udev/tmpfiles operations must be skipped while
 # enabling the unit and configuring the target user still run.
@@ -95,4 +113,4 @@ grep -qx 'systemctl enable intel-ipu7-camera.service' "$CALLS" || fail "service 
 grep -qx 'usermod -aG video chroot-user' "$CALLS" || fail "video group grant skipped for OMARCHY_INSTALL_USER"
 grep -qx 'browser /home/chroot-user/.config/chromium-flags.conf' "$CALLS" || fail "browser flags skipped for OMARCHY_INSTALL_USER"
 
-echo 'PASS: 21 IPU7 install/upgrade warning, chroot, and lifecycle cases'
+echo 'PASS: 27 IPU7 install/upgrade warning, chroot, and lifecycle cases'
