@@ -230,7 +230,7 @@ fails. The failing recipe stays unchanged and the run still reports failure.
 
 Across `pkgbuilds/`, **219** active packages track upstream directly (**207** via
 `upstream.watch` and **12** via `.omarchy/upstream.sh`), plus **7** held
-(`"sync": false`) packages below. Each package's `.omarchy/package.json` is the source of
+(`"sync": false`) packages carrying declared watches or hooks below. Each package's `.omarchy/package.json` is the source of
 truth for the full inventory; the tables below record the **50** active `upstream.watch`
 recipes carrying historical `origin.aur` provenance (a 51st `origin.aur`
 recipe, `grok-bot`, uses an `.omarchy/upstream.sh` hook), the **9**
@@ -339,7 +339,7 @@ excluded from automatic AUR updates and retain manual maintenance holds.
 - `linuxqq`, `spark-hwmon-dkms`, and `yt6801-dkms`: retain their watch
   declarations while held for manual verification.
 
-**Hardware, boot, firmware, and pinned local holds without upstream watches (22):**
+**Hardware, boot, firmware, and pinned local holds without upstream watches (23):**
 - Apple Silicon / Aurora boot, kernel, audio, and graphics: `alsa-ucm-conf-aurora`,
   `aurora-audio`, `aurora-bless`, `linux-aurora`, `m1n1-aurora`, `mesa-aurora`,
   `omarchy-aurora-firmware`, `uboot-asahi`, `uboot-aurora`. (`m1n1-aurora` and
@@ -349,8 +349,10 @@ excluded from automatic AUR updates and retain manual maintenance holds.
 - Apple T2 Mac support: `apple-bcm-firmware-fetcher`, `apple-t2-audio-config`,
   `linux-t2`, `t2fanrd`.
 - Platform audio, firmware, and hardware daemons: `alsa-ucm-conf`,
-  `linux-firmware-cirrus-dx13260`,
-  `raspberry-pi-4-bluetooth-firmware`, `speakerguardd`.
+  `linux-firmware-cirrus-dx13260`, `nqptp`,
+  `raspberry-pi-4-bluetooth-firmware`, `speakerguardd`. (`nqptp` is an
+  `aarch64` shadow held at `1.2.8` for `smi10` compatibility with Arch Linux
+  ARM's `shairport-sync 5.0.4`; see `pkgbuilds/nqptp/README.md`.)
 - Benchmarks, toolkits, and local apps: `aura`, `geekbench`, `geekbench6`,
   `omarchy-amiga-screensaver`, `openvino-genai`.
 
