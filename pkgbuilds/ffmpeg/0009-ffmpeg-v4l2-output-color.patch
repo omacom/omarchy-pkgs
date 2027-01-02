@@ -1,0 +1,146 @@
+diff --git a/libavcodec/v4l2_m2m.c b/libavcodec/v4l2_m2m.c
+index 02ed519..1038e11 100644
+--- a/libavcodec/v4l2_m2m.c
++++ b/libavcodec/v4l2_m2m.c
+@@ -61,7 +61,7 @@ static inline int v4l2_mplane_video(struct v4l2_capability *cap)
+     return 0;
+ }
+ 
+-static int v4l2_prepare_contexts(V4L2m2mContext *s, int probe)
++static int v4l2_prepare_contexts(V4L2m2mContext *s, int probe, uint32_t *device_caps)
+ {
+     struct v4l2_capability cap;
+     void *log_ctx = s->avctx;
+@@ -78,6 +78,10 @@ static int v4l2_prepare_contexts(V4L2m2mContext *s, int probe)
+     if (ret < 0)
+         return ret;
+ 
++    if (device_caps)
++        *device_caps = cap.capabilities & V4L2_CAP_DEVICE_CAPS ?
++                       cap.device_caps : cap.capabilities;
++
+     av_log(log_ctx, probe ? AV_LOG_DEBUG : AV_LOG_INFO,
+                      "driver '%s' on card '%s' in %s mode\n", cap.driver, cap.card,
+                      v4l2_mplane_video(&cap) ? "mplane" :
+@@ -107,7 +111,7 @@ static int v4l2_probe_driver(V4L2m2mContext *s)
+     if (s->fd < 0)
+         return AVERROR(errno);
+ 
+-    ret = v4l2_prepare_contexts(s, 1);
++    ret = v4l2_prepare_contexts(s, 1, NULL);
+     if (ret < 0)
+         goto done;
+ 
+@@ -134,7 +138,7 @@ done:
+     return ret;
+ }
+ 
+-static void v4l2_set_prores_output_color(V4L2m2mContext *s)
++static void v4l2_set_encoder_output_color(V4L2m2mContext *s, uint32_t device_caps)
+ {
+     const AVCodecContext *avctx = s->avctx;
+     struct v4l2_format *format = &s->output.format;
+@@ -181,15 +185,38 @@ static void v4l2_set_prores_output_color(V4L2m2mContext *s)
+     else if (avctx->color_range == AVCOL_RANGE_MPEG)
+         quantization = V4L2_QUANTIZATION_LIM_RANGE;
+ 
+-    /* TRY_FMT may have resolved defaults. Let S_FMT resolve them again. */
++    /* Some drivers reset all fields on COLORSPACE_DEFAULT. Keep the
++     * negotiated colorspace for partial HEVC tags, but let S_FMT choose
++     * defaults again for a completely untagged input. */
++    if (avctx->codec_id == AV_CODEC_ID_HEVC &&
++        colorspace == V4L2_COLORSPACE_DEFAULT &&
++        (quantization != V4L2_QUANTIZATION_DEFAULT ||
++         ycbcr != V4L2_YCBCR_ENC_DEFAULT || xfer != V4L2_XFER_FUNC_DEFAULT)) {
++        if (avctx->color_primaries != AVCOL_PRI_UNSPECIFIED &&
++            xfer != V4L2_XFER_FUNC_DEFAULT &&
++            ycbcr != V4L2_YCBCR_ENC_DEFAULT)
++            colorspace = V4L2_COLORSPACE_RAW;
++        else
++            colorspace = V4L2_TYPE_IS_MULTIPLANAR(format->type) ?
++                         format->fmt.pix_mp.colorspace : format->fmt.pix.colorspace;
++    }
++
+     if (V4L2_TYPE_IS_MULTIPLANAR(format->type)) {
+         format->fmt.pix_mp.colorspace = colorspace;
+         format->fmt.pix_mp.ycbcr_enc = ycbcr;
+         format->fmt.pix_mp.xfer_func = xfer;
+         format->fmt.pix_mp.quantization = quantization;
+     } else {
+-        format->fmt.pix.priv = V4L2_PIX_FMT_PRIV_MAGIC;
+         format->fmt.pix.colorspace = colorspace;
++        if (!(device_caps & V4L2_CAP_EXT_PIX_FORMAT))
++            return;
++
++        /* Single-planar extended fields require the private marker and zero padding. */
++        memset(format->fmt.raw_data + sizeof(format->fmt.pix), 0,
++               sizeof(format->fmt.raw_data) - sizeof(format->fmt.pix));
++        if (format->fmt.pix.priv != V4L2_PIX_FMT_PRIV_MAGIC)
++            format->fmt.pix.flags = 0;
++        format->fmt.pix.priv = V4L2_PIX_FMT_PRIV_MAGIC;
+         format->fmt.pix.ycbcr_enc = ycbcr;
+         format->fmt.pix.xfer_func = xfer;
+         format->fmt.pix.quantization = quantization;
+@@ -201,12 +228,13 @@ static av_cold int v4l2_configure_contexts(V4L2m2mContext *s)
+     void *log_ctx = s->avctx;
+     int ret;
+     struct v4l2_format ofmt, cfmt;
++    uint32_t device_caps;
+ 
+     s->fd = open(s->devname, O_RDWR | O_NONBLOCK, 0);
+     if (s->fd < 0)
+         return AVERROR(errno);
+ 
+-    ret = v4l2_prepare_contexts(s, 0);
++    ret = v4l2_prepare_contexts(s, 0, &device_caps);
+     if (ret < 0)
+         goto error;
+ 
+@@ -222,8 +250,9 @@ static av_cold int v4l2_configure_contexts(V4L2m2mContext *s)
+                                                cfmt.fmt.pix.pixelformat),
+                                  av_get_pix_fmt_name(s->capture.av_pix_fmt) ?: "none");
+ 
+-    if (s->avctx->codec_id == AV_CODEC_ID_PRORES && av_codec_is_encoder(s->avctx->codec))
+-        v4l2_set_prores_output_color(s);
++    if (av_codec_is_encoder(s->avctx->codec) &&
++        (s->avctx->codec_id == AV_CODEC_ID_PRORES || s->avctx->codec_id == AV_CODEC_ID_HEVC))
++        v4l2_set_encoder_output_color(s, device_caps);
+ 
+     ret = ff_v4l2_context_set_format(&s->output);
+     if (ret) {
+@@ -231,6 +260,21 @@ static av_cold int v4l2_configure_contexts(V4L2m2mContext *s)
+         goto error;
+     }
+ 
++    if (av_codec_is_encoder(s->avctx->codec) && s->avctx->codec_id == AV_CODEC_ID_HEVC &&
++        s->avctx->color_range == AVCOL_RANGE_JPEG) {
++        const struct v4l2_format *fmt = &s->output.format;
++        int full_range = V4L2_TYPE_IS_MULTIPLANAR(fmt->type) ?
++                         fmt->fmt.pix_mp.quantization == V4L2_QUANTIZATION_FULL_RANGE :
++                         (device_caps & V4L2_CAP_EXT_PIX_FORMAT) &&
++                         fmt->fmt.pix.priv == V4L2_PIX_FMT_PRIV_MAGIC &&
++                         fmt->fmt.pix.quantization == V4L2_QUANTIZATION_FULL_RANGE;
++        if (!full_range) {
++            av_log(log_ctx, AV_LOG_ERROR, "Driver did not accept full-range HEVC input\n");
++            ret = AVERROR(EINVAL);
++            goto error;
++        }
++    }
++
+     ret = ff_v4l2_context_set_format(&s->capture);
+     if (ret) {
+         av_log(log_ctx, AV_LOG_ERROR, "can't to set v4l2 capture format\n");
+diff --git a/libavcodec/v4l2_m2m_enc.c b/libavcodec/v4l2_m2m_enc.c
+index 8a0e3f1..6adbd44 100644
+--- a/libavcodec/v4l2_m2m_enc.c
++++ b/libavcodec/v4l2_m2m_enc.c
+@@ -496,7 +496,8 @@ static const FFCodecDefault v4l2_m2m_defaults[] = {
+         .close          = v4l2_encode_close, \
+         .defaults       = v4l2_m2m_defaults, \
+         .p.capabilities = AV_CODEC_CAP_HARDWARE | AV_CODEC_CAP_DELAY, \
+-        .color_ranges   = AVCOL_RANGE_MPEG, \
++        .color_ranges   = AVCOL_RANGE_MPEG | \
++                          ((CODEC) == AV_CODEC_ID_HEVC ? AVCOL_RANGE_JPEG : 0), \
+         .caps_internal  = FF_CODEC_CAP_NOT_INIT_THREADSAFE | \
+                           FF_CODEC_CAP_INIT_CLEANUP, \
+         .p.wrapper_name = "v4l2m2m", \

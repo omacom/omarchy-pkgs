@@ -1,0 +1,283 @@
+diff --git a/libavcodec/v4l2_context.c b/libavcodec/v4l2_context.c
+index b57e770..37fda74 100644
+--- a/libavcodec/v4l2_context.c
++++ b/libavcodec/v4l2_context.c
+@@ -321,7 +321,7 @@ start:
+ 
+         if (V4L2_TYPE_IS_OUTPUT(ctx->type))
+             pfd.events = POLLOUT | POLLWRNORM;
+-        else if (s->draining || s->mjpeg_eos)
++        else if (s->draining || s->mjpeg_eos || s->capture_only_poll)
+             /* no need to listen to requests for more input while draining */
+             pfd.events = POLLIN | POLLRDNORM | POLLPRI;
+         else
+@@ -694,8 +694,11 @@ int ff_v4l2_context_enqueue_packet(V4L2Context* ctx, const AVPacket* pkt)
+ 
+     if (!pkt->size) {
+         ret = v4l2_stop_decode(ctx);
+-        if (ret)
++        if (ret) {
+             av_log(logger(ctx), AV_LOG_ERROR, "%s stop_decode\n", ctx->name);
++            if (ctx->av_codec_id == AV_CODEC_ID_MJPEG)
++                return ret;
++        }
+         s->draining = 1;
+         return 0;
+     }
+@@ -745,6 +748,47 @@ int ff_v4l2_context_dequeue_frame(V4L2Context* ctx, AVFrame* frame, int timeout)
+     return ff_v4l2_buffer_buf_to_avframe(frame, avbuf);
+ }
+ 
++int ff_v4l2_context_drain_mjpeg(V4L2Context* ctx, AVFrame* frame)
++{
++    V4L2m2mContext *s = ctx_to_m2mctx(ctx);
++    int ret;
++
++    /* Reap any OUTPUT buffers already returned with V4L2_BUF_FLAG_ERROR. */
++    while (v4l2_dequeue_v4l2buf(&s->output, 0))
++        ;
++
++    if (ctx->streamon) {
++        if (s->mjpeg_in_flight > 0) {
++            /* Poll CAPTURE only without setting s->draining, so empty error
++             * buffers are requeued and never prematurely end the drain. */
++            s->capture_only_poll = 1;
++            ret = ff_v4l2_context_dequeue_frame(ctx, frame, 1000);
++            s->capture_only_poll = 0;
++            if (ret == 0)
++                return 0;
++            if (ret != AVERROR_EOF && ret != AVERROR(EAGAIN))
++                return ret;
++            if (ret == AVERROR(EAGAIN))
++                s->mjpeg_in_flight = 0;
++            while (v4l2_dequeue_v4l2buf(&s->output, 0))
++                ;
++        } else {
++            ret = ff_v4l2_context_dequeue_frame(ctx, frame, 0);
++            if (ret == 0)
++                return 0;
++            if (ret != AVERROR_EOF && ret != AVERROR(EAGAIN))
++                return ret;
++        }
++    }
++
++    if (s->refused) {
++        s->refused--;
++        return AVERROR_INVALIDDATA;
++    }
++
++    return AVERROR_EOF;
++}
++
+ int ff_v4l2_context_dequeue_packet(V4L2Context* ctx, AVPacket* pkt)
+ {
+     V4L2Buffer *avbuf;
+diff --git a/libavcodec/v4l2_context.h b/libavcodec/v4l2_context.h
+index fdd5cf5..3cd5f1e 100644
+--- a/libavcodec/v4l2_context.h
++++ b/libavcodec/v4l2_context.h
+@@ -161,6 +161,11 @@ int ff_v4l2_context_dequeue_packet(V4L2Context* ctx, AVPacket* pkt);
+  */
+ int ff_v4l2_context_dequeue_frame(V4L2Context* ctx, AVFrame* f, int timeout);
+ 
++/**
++ * Drains pending MJPEG capture frames when VIDIOC_DECODER_CMD(STOP) fails.
++ */
++int ff_v4l2_context_drain_mjpeg(V4L2Context* ctx, AVFrame* f);
++
+ /**
+  * Enqueues a buffer to a V4L2Context from an AVPacket
+  *
+diff --git a/libavcodec/v4l2_m2m.h b/libavcodec/v4l2_m2m.h
+index 672949e..f5dac35 100644
+--- a/libavcodec/v4l2_m2m.h
++++ b/libavcodec/v4l2_m2m.h
+@@ -71,6 +71,11 @@ typedef struct V4L2m2mContext {
+     /* Reference to self; only valid while codec is active. */
+     struct V4L2m2mContext *self_ref;
+ 
++    /* MJPEG decoding: frame header of the current stream, without its length */
++    uint8_t jpeg_sof[15];
++    /* Poll CAPTURE only (suppress POLLOUT) during MJPEG STOP-failure drain without setting draining */
++    int capture_only_poll;
++
+     /* reference back to V4L2m2mPriv */
+     void *priv;
+ } V4L2m2mContext;
+diff --git a/libavcodec/v4l2_m2m_dec.c b/libavcodec/v4l2_m2m_dec.c
+index 3af1b64..618796a 100644
+--- a/libavcodec/v4l2_m2m_dec.c
++++ b/libavcodec/v4l2_m2m_dec.c
+@@ -23,6 +23,8 @@
+ 
+ #include <linux/videodev2.h>
+ #include <sys/ioctl.h>
++#include "libavutil/imgutils.h"
++#include "libavutil/intreadwrite.h"
+ #include "libavutil/pixfmt.h"
+ #include "libavutil/pixdesc.h"
+ #include "libavutil/opt.h"
+@@ -153,13 +155,96 @@ static int v4l2_wait_frame(V4L2m2mContext *s, AVFrame *frame)
+     return ret;
+ }
+ 
++/* Read the size, components and sampling factors of a JPEG image. */
++static int v4l2_mjpeg_read_sof(const AVPacket *pkt, uint8_t sof[15])
++{
++    const uint8_t *p, *end;
++
++    if (!pkt->data || pkt->size < 4 || pkt->data[0] != 0xff || pkt->data[1] != 0xd8)
++        return 0;
++
++    p = pkt->data + 2;
++    end = pkt->data + pkt->size;
++
++    while (p < end && *p == 0xff) {
++        uint8_t marker;
++        int len;
++
++        while (p < end && *p == 0xff)
++            p++;
++        if (p >= end)
++            break;
++        marker = *p++;
++        if ((marker >= 0xd0 && marker <= 0xd8) || marker == 0x01)
++            continue;
++        if (marker == 0x00 || marker == 0xd9 || marker == 0xda)
++            break;
++        if (end - p < 2)
++            break;
++        len = AV_RB16(p);
++        if (len < 2 || len > end - p)
++            break;
++        if (marker >= 0xc0 && marker <= 0xcf &&
++            marker != 0xc4 && marker != 0xc8 && marker != 0xcc) {
++            if (len < 8)
++                break;
++            memset(sof, 0, 15);
++            memcpy(sof, p + 2, FFMIN(len - 2, 15));
++            return 1;
++        }
++        p += len;
++    }
++
++    return 0;
++}
++
++static av_cold int v4l2_decode_init(AVCodecContext *avctx);
++
++/*
++ * JPEG images are independent, and each can have another size. The driver
++ * needs new buffers for that. Open a new context instead of replacing the
++ * buffers in this one: frames that are still in use keep the old one.
++ */
++static int v4l2_mjpeg_restart(AVCodecContext *avctx, const uint8_t sof[15])
++{
++    V4L2m2mPriv *priv = avctx->priv_data;
++    AVPacket pkt;
++    int ret;
++
++    av_packet_move_ref(&pkt, &priv->context->buf_pkt);
++    ff_v4l2_m2m_codec_end(priv);
++
++    /* only a hint for the buffer size: the driver refuses what it can't decode */
++    ret = ff_set_dimensions(avctx, AV_RB16(sof + 3), AV_RB16(sof + 1));
++    if (ret < 0) {
++        av_packet_unref(&pkt);
++        return ret;
++    }
++    ret = v4l2_decode_init(avctx);
++    if (ret < 0) {
++        av_packet_unref(&pkt);
++        ff_v4l2_m2m_codec_end(priv);
++        return ret;
++    }
++
++    av_packet_move_ref(&priv->context->buf_pkt, &pkt);
++    return 0;
++}
++
+ static int v4l2_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+ {
+     V4L2m2mContext *s = ((V4L2m2mPriv*)avctx->priv_data)->context;
+-    V4L2Context *const capture = &s->capture;
+-    V4L2Context *const output = &s->output;
++    V4L2Context *capture;
++    V4L2Context *output;
+     int ret;
+ 
++    /* a restart failed */
++    if (!s || s->fd < 0)
++        return AVERROR_EXTERNAL;
++
++    capture = &s->capture;
++    output = &s->output;
++
+     if (s->refused) {
+         s->refused--;
+         return AVERROR_INVALIDDATA;
+@@ -175,12 +260,64 @@ static int v4l2_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+         }
+     }
+ 
++    if (avctx->codec_id == AV_CODEC_ID_MJPEG && s->buf_pkt.size) {
++        uint8_t sof[15];
++
++        if (v4l2_mjpeg_read_sof(&s->buf_pkt, sof) && memcmp(sof, s->jpeg_sof, sizeof(sof))) {
++            int new_w = AV_RB16(sof + 3);
++            int new_h = AV_RB16(sof + 1);
++
++            /* Validate new dimensions before draining or tearing down the live context. */
++            ret = av_image_check_size2(new_w, new_h, avctx->max_pixels,
++                                       AV_PIX_FMT_NONE, 0, avctx);
++            if (ret < 0) {
++                av_packet_unref(&s->buf_pkt);
++                return AVERROR_INVALIDDATA;
++            }
++            if (output->streamon) {
++                if (capture->streamon) {
++                    AVPacket stop = { 0 };
++
++                    /* hand out the images before this one first */
++                    if (!s->draining) {
++                        ret = ff_v4l2_context_enqueue_packet(output, &stop);
++                        if (ret < 0) {
++                            ret = ff_v4l2_context_drain_mjpeg(capture, frame);
++                            if (ret != AVERROR_EOF)
++                                return ret;
++                            goto mjpeg_restart;
++                        }
++                    }
++                    ret = v4l2_wait_frame(s, frame);
++                    if (ret == AVERROR(EAGAIN) && capture->streamon)
++                        ret = v4l2_wait_frame(s, frame);
++                    if (ret != AVERROR_EOF && ret != AVERROR(EAGAIN))
++                        return ret;
++                }
++mjpeg_restart:
++                ret = v4l2_mjpeg_restart(avctx, sof);
++                if (ret < 0)
++                    return ret;
++                return v4l2_receive_frame(avctx, frame);
++            }
++            memcpy(s->jpeg_sof, sof, sizeof(sof));
++        }
++    }
++
+     if (s->draining)
+         goto dequeue;
+ 
+     ret = ff_v4l2_context_enqueue_packet(output, &s->buf_pkt);
+     if (ret == 0 && avctx->codec_id == AV_CODEC_ID_MJPEG && s->buf_pkt.size)
+         s->mjpeg_in_flight++;
++    if (ret < 0 && avctx->codec_id == AV_CODEC_ID_MJPEG && !s->buf_pkt.size) {
++        ret = ff_v4l2_context_drain_mjpeg(capture, frame);
++        if (ret == AVERROR_EOF) {
++            s->draining = 1;
++            capture->done = 1;
++        }
++        return ret;
++    }
+     if (ret < 0 && ret != AVERROR(EAGAIN))
+         goto fail;
+ 
