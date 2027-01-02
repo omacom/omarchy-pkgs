@@ -1,0 +1,310 @@
+--- a/test/test-touchpad.c
++++ b/test/test-touchpad.c
+@@ -5624,8 +5624,13 @@
+ }
+ END_TEST
+ 
++struct apple_axes {
++	int bus, xmin, xmax, xres, ymin, ymax, yres, tool_res;
++};
++
+ static struct litest_device *
+-apple_test_pad(unsigned int bus, bool force, int size_res)
++apple_pad_with_axes(unsigned int bus, bool force, int size_res,
++		    const struct apple_axes *profile)
+ {
+ 	struct input_id id = { .bustype = bus, .vendor = VENDOR_ID_APPLE,
+ 			       .product = 0x249 };
+@@ -5636,11 +5641,22 @@
+ 	int xmin = metric ? -8000 : -7456, xmax = metric ? 8000 : 7976;
+ 	int ymin = metric ? -10000 : -9283, ymax = metric ? 0 : 163;
+ 	int xres = metric ? 100 : 99, yres = metric ? 100 : 98;
++	int tool_res = size_res;
++
++	if (profile) {
++		xmin = profile->xmin;
++		xmax = profile->xmax;
++		xres = profile->xres;
++		ymin = profile->ymin;
++		ymax = profile->ymax;
++		yres = profile->yres;
++		tool_res = profile->tool_res;
++	}
+ 	struct input_absinfo axes[] = {
+ 		{ ABS_MT_TOOL_TYPE, 0, MT_TOOL_MAX, 0, 0, 0 },
+-		{ ABS_MT_WIDTH_MAJOR, 0, max_size, 0, 0, size_res },
++		{ ABS_MT_WIDTH_MAJOR, 0, max_size, 0, 0, tool_res },
+ 		{ ABS_MT_TOUCH_MAJOR, 0, max_size, 0, 0, size_res },
+-		{ ABS_MT_WIDTH_MINOR, 0, max_size, 0, 0, size_res },
++		{ ABS_MT_WIDTH_MINOR, 0, max_size, 0, 0, tool_res },
+ 		{ ABS_MT_TOUCH_MINOR, 0, max_size, 0, 0, size_res },
+ 		{ ABS_MT_PRESSURE, 0, 6000, 0, 0, 1 },
+ 		{ ABS_X, xmin, xmax, 0, 0, xres },
+@@ -5653,7 +5669,7 @@
+ 	/* Keep the small SPI and pressureless fixtures on the size hint. */
+ 	if (!force)
+ 		axes[5].value = -1;
+-	else if (bus == BUS_SPI)
++	else if (bus == BUS_SPI && !profile)
+ 		axes[6].value = -1;
+ 
+ 	const char *name = bus == BUS_SPI ? "Apple SPI Trackpad" : "Apple MTP Trackpad";
+@@ -5661,7 +5677,7 @@
+ 		LITEST_BCM5974, name, &id, axes, NULL);
+ 	litest_assert(has_disable_while_typing(pad));
+ 	litest_assert(quirks_has_quirk(pad->quirks, QUIRK_MODEL_APPLE_TOUCHPAD));
+-	if (bus == BUS_HOST && force) {
++	if (bus == BUS_HOST && force && !profile) {
+ 		double w, h;
+ 
+ 		litest_assert_int_eq(libinput_device_get_size(pad->libinput_device, &w, &h), 0);
+@@ -5675,6 +5691,235 @@
+ }
+ 
+ static struct litest_device *
++apple_test_pad(unsigned int bus, bool force, int size_res)
++{
++	return apple_pad_with_axes(bus, force, size_res, NULL);
++}
++
++/* Reproduce the reported axes, including an independent tool scale.
++ * Run each sequence on SPI, scaled MTP and unscaled large MTP. */
++static const struct apple_axes replacement_axes[] = {
++	{ BUS_SPI, -5318, 5787, 93, -7102, 157, 90, 0 },
++	{ BUS_HOST, -5787, 6256, 99, -7102, 157, 98, 200 },
++	{ BUS_HOST, -7456, 7976, 99, -9283, 163, 98, 0 },
++};
++
++static struct litest_device *
++apple_replacement_pad(int profile)
++{
++	const struct apple_axes *axes = &replacement_axes[profile];
++	struct litest_device *pad = apple_pad_with_axes(axes->bus, true, 0, axes);
++
++	double w, h;
++
++	litest_assert_int_eq(libinput_device_get_size(pad->libinput_device, &w, &h), 0);
++	litest_assert_double_eq_epsilon(w, (double)(axes->xmax - axes->xmin) / axes->xres, 0.1);
++	litest_assert_double_eq_epsilon(h, (double)(axes->ymax - axes->ymin) / axes->yres, 0.1);
++	litest_disable_tap(pad->libinput_device);
++	litest_drain_events(pad->libinput);
++	return pad;
++}
++
++static void
++apple_wide_down(struct litest_device *pad, int slot, int x, int y)
++{
++	litest_push_event_frame(pad);
++	litest_touch_down(pad, slot, x, y);
++	litest_event(pad, EV_ABS, ABS_MT_WIDTH_MAJOR, 2800);
++	litest_pop_event_frame(pad);
++}
++
++static void
++apple_gesture_end(struct libinput *li, enum libinput_event_type type,
++		  int fingers, bool cancelled)
++{
++	struct libinput_event *event = libinput_get_event(li);
++	struct libinput_event_gesture *gesture;
++
++	litest_assert_msg(event, "Missing %d-finger %s (cancelled=%d)",
++			  fingers, litest_event_type_str(type), cancelled);
++	gesture = litest_is_gesture_event(event, type, fingers);
++
++	litest_assert_int_eq(libinput_event_gesture_get_cancelled(gesture), cancelled);
++	libinput_event_destroy(event);
++	litest_assert_empty_queue(li);
++}
++
++static void
++apple_lift_together(struct litest_device *pad, int first, int last)
++{
++	litest_push_event_frame(pad);
++	for (int i = first; i <= last; i++)
++		litest_touch_up(pad, i);
++	litest_pop_event_frame(pad);
++	litest_dispatch(pad->libinput);
++}
++
++/* Keep slot 0 in contact. When slot n lands after 200 ms of stillness,
++ * slot 0 should retire and slots 1..n should define the gesture. The
++ * controls move the very same slots without the parked contact. */
++static void
++apple_replacement_motion(int profile, bool swipe, bool replace)
++{
++	struct litest_device *pad = apple_replacement_pad(profile);
++	struct libinput *li = pad->libinput;
++	struct libinput_event *event;
++	int n = swipe ? 3 : 2;
++	double scale = 1.0, dy = 0;
++
++	if (replace)
++		apple_wide_down(pad, 0, swipe ? 50 : 56, swipe ? 30 : 50);
++	litest_touch_down(pad, 1, swipe ? 40 : 68, 50);
++	if (swipe)
++		litest_touch_down(pad, 2, 50, 50);
++	if (!replace)
++		litest_touch_down(pad, n, swipe ? 60 : 32, 50);
++	litest_dispatch(li);
++	litest_timeout_gesture_hold(li);
++	litest_assert_empty_queue(li);
++	if (replace) {
++		litest_touch_down(pad, n, swipe ? 60 : 32, 50);
++		litest_dispatch(li);
++		litest_assert_empty_queue(li);
++	}
++
++	for (int i = 1; i <= 15; i++) {
++		litest_push_event_frame(pad);
++		if (swipe) {
++			for (int slot = 1; slot <= 3; slot++)
++				litest_touch_move(pad, slot, 30 + slot * 10, 50 - i);
++		} else {
++			litest_touch_move(pad, 1, 68 + i, 50);
++			litest_touch_move(pad, 2, 32 - i, 50);
++		}
++		litest_pop_event_frame(pad);
++		litest_dispatch(li);
++	}
++
++	litest_assert_msg(libinput_next_event_type(li) != LIBINPUT_EVENT_NONE,
++			  "No event after %d-finger %s", n, swipe ? "swipe" : "pinch");
++	litest_assert_gesture_event(li, swipe ? LIBINPUT_EVENT_GESTURE_SWIPE_BEGIN
++					      : LIBINPUT_EVENT_GESTURE_PINCH_BEGIN, n);
++	while ((event = libinput_get_event(li))) {
++		struct libinput_event_gesture *gesture = litest_is_gesture_event(
++			event, swipe ? LIBINPUT_EVENT_GESTURE_SWIPE_UPDATE
++				     : LIBINPUT_EVENT_GESTURE_PINCH_UPDATE, n);
++		if (swipe)
++			dy += libinput_event_gesture_get_dy(gesture);
++		else
++			scale = libinput_event_gesture_get_scale(gesture);
++		libinput_event_destroy(event);
++	}
++	if (swipe)
++		litest_assert_double_lt(dy, 0.0);
++	else
++		litest_assert_double_gt(scale, 1.0);
++	apple_lift_together(pad, replace ? 0 : 1, n);
++	apple_gesture_end(li, swipe ? LIBINPUT_EVENT_GESTURE_SWIPE_END
++				    : LIBINPUT_EVENT_GESTURE_PINCH_END, n, false);
++	litest_device_destroy(pad);
++}
++
++START_TEST(touchpad_apple_replace_swipe_control)
++{
++	apple_replacement_motion(_i, true, false);
++}
++END_TEST
++
++START_TEST(touchpad_apple_replace_swipe)
++{
++	apple_replacement_motion(_i, true, true);
++}
++END_TEST
++
++START_TEST(touchpad_apple_replace_pinch_control)
++{
++	apple_replacement_motion(_i, false, false);
++}
++END_TEST
++
++START_TEST(touchpad_apple_replace_pinch)
++{
++	apple_replacement_motion(_i, false, true);
++}
++END_TEST
++
++START_TEST(touchpad_apple_replace_hold)
++{
++	struct litest_device *pad = apple_replacement_pad(_i);
++	struct libinput *li = pad->libinput;
++
++	litest_enable_hold_gestures(pad->libinput_device);
++	/* Exercise retirement of the second tracked contact too. */
++	litest_touch_down(pad, 0, 68, 50);
++	apple_wide_down(pad, 1, 56, 50);
++	litest_dispatch(li);
++	litest_timeout_gesture_hold(li);
++	litest_dispatch(li);
++	litest_assert_gesture_event(li, LIBINPUT_EVENT_GESTURE_HOLD_BEGIN, 2);
++	litest_assert_empty_queue(li);
++
++	/* The count stays at two, but the original pair no longer exists. */
++	litest_touch_down(pad, 2, 32, 50);
++	litest_dispatch(li);
++	apple_gesture_end(li, LIBINPUT_EVENT_GESTURE_HOLD_END, 2, true);
++	litest_timeout_gesture_hold(li);
++	litest_dispatch(li);
++	litest_assert_gesture_event(li, LIBINPUT_EVENT_GESTURE_HOLD_BEGIN, 2);
++	apple_lift_together(pad, 0, 2);
++	apple_gesture_end(li, LIBINPUT_EVENT_GESTURE_HOLD_END, 2, false);
++	litest_device_destroy(pad);
++}
++END_TEST
++
++static void
++apple_scroll_progress(struct libinput *li)
++{
++	struct libinput_event *event;
++	bool moved = false;
++
++	litest_dispatch(li);
++	while ((event = libinput_get_event(li))) {
++		struct libinput_event_pointer *p = litest_is_axis_event(
++			event, LIBINPUT_EVENT_POINTER_SCROLL_FINGER,
++			LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL, 0);
++		litest_assert_double_gt(litest_event_pointer_get_value(
++			p, LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL), 0.0);
++		moved |= litest_is_high_res_axis_event(event);
++		libinput_event_destroy(event);
++	}
++	litest_assert(moved);
++}
++
++START_TEST(touchpad_apple_replace_scroll)
++{
++	struct litest_device *pad = apple_replacement_pad(_i);
++	struct libinput *li = pad->libinput;
++
++	litest_touch_down(pad, 0, 45, 25);
++	litest_touch_down(pad, 1, 55, 25);
++	litest_touch_move_two_touches(pad, 45, 25, 55, 25, 0, 20, 15);
++	apple_scroll_progress(li);
++
++	/* A late brush must not interrupt a scroll with two active fingers. */
++	apple_wide_down(pad, 2, 65, 55);
++	litest_dispatch(li);
++	litest_timeout_gesture_scroll(li);
++	litest_assert_empty_queue(li);
++	litest_touch_move_two_touches(pad, 45, 45, 55, 45, 0, 20, 15);
++	apple_scroll_progress(li);
++	litest_touch_up(pad, 2);
++	litest_dispatch(li);
++	litest_assert_empty_queue(li);
++	litest_touch_move_two_touches(pad, 45, 65, 55, 65, 0, 15, 10);
++	apple_lift_together(pad, 0, 1);
++	litest_assert_scroll(li, LIBINPUT_EVENT_POINTER_SCROLL_FINGER,
++			     LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL, 1);
++	litest_device_destroy(pad);
++}
++END_TEST
++
++static struct litest_device *
+ apple_typing_pad(bool force)
+ {
+ 	return apple_test_pad(BUS_SPI, force, 0);
+@@ -8894,6 +9139,13 @@
+ 	litest_add_no_device(touchpad_apple_palm_button);
+ 	litest_add_no_device(touchpad_apple_rest_resume);
+ 	litest_add_no_device(touchpad_apple_rest_scroll_tail);
++	struct range profiles = range_init_exclusive(0, ARRAY_LENGTH(replacement_axes));
++	litest_add_ranged_no_device(touchpad_apple_replace_swipe_control, &profiles);
++	litest_add_ranged_no_device(touchpad_apple_replace_swipe, &profiles);
++	litest_add_ranged_no_device(touchpad_apple_replace_pinch_control, &profiles);
++	litest_add_ranged_no_device(touchpad_apple_replace_pinch, &profiles);
++	litest_add_ranged_no_device(touchpad_apple_replace_hold, &profiles);
++	litest_add_ranged_no_device(touchpad_apple_replace_scroll, &profiles);
+ 	litest_add_no_device(touchpad_apple_rest_scroll_brush);
+ 	litest_add_no_device(touchpad_apple_rest_palm_latch);
+ 	litest_add_no_device(touchpad_apple_rest_rejoin);

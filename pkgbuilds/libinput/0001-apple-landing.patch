@@ -1,0 +1,330 @@
+--- /dev/null
++++ b/src/apple-landing.h
+@@ -0,0 +1,70 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++
++#include <math.h>
++#include <stdbool.h>
++#include <stdint.h>
++
++/* Starting values for validation on SPI. Use physical distance for
++ * motion and finger spacing, and fractions of the pad for the edges.
++ * The light-force cutoff separates low-force palm landings (0-2)
++ * from deliberate wide edge touches (21 or more) in the initial trials. */
++#define APPLE_LIGHT_FORCE_LIMIT 10
++#define APPLE_EDGE_FRACTION 0.12
++#define APPLE_BROAD_WIDTH 2040
++/* Trackpad26 repeats touch size in the width field. The other 0x5a
++ * format omits tool width. Use 85% of the existing Apple touch-size
++ * threshold (1600) independently of the approach width. */
++#define APPLE_BROAD_TOUCH 1360
++#define APPLE_PEER_MM 38.0
++#define APPLE_STROKE_MM 1.25
++#define APPLE_MIN_STRAIGHTNESS 0.8
++#define APPLE_SETTLE_US 32000
++
++struct apple_landing {
++	bool pending;
++	uint64_t start_us;
++	double x0, y0, last_x, last_y, travel;
++};
++
++/* Coordinates in mm from the top left. Only consider a broad, light
++ * landing at the perimeter. Standard MTP doubles the controller width;
++ * the lower bound is 85% of the kernel's 1200-unit class threshold.
++ * This is a delay, never a palm verdict. */
++static inline bool
++apple_hold_landing(struct apple_landing *s,
++		   uint64_t now_us,
++		   double x, double y, double width, double height,
++		   int tool_width, int touch_size, int pressure, bool bypass)
++{
++	if (bypass || pressure >= APPLE_LIGHT_FORCE_LIMIT) {
++		s->pending = false;
++		return false;
++	}
++
++	if (!s->pending) {
++		if ((tool_width < APPLE_BROAD_WIDTH && touch_size < APPLE_BROAD_TOUCH) ||
++		    (fmin(x, width - x) > width * APPLE_EDGE_FRACTION &&
++		     fmin(y, height - y) > height * APPLE_EDGE_FRACTION))
++			return false;
++
++		*s = (struct apple_landing) {
++			.pending = true,
++			.start_us = now_us,
++			.x0 = x, .y0 = y, .last_x = x, .last_y = y,
++		};
++		return true;
++	}
++
++	s->travel += hypot(x - s->last_x, y - s->last_y);
++	s->last_x = x;
++	s->last_y = y;
++	double distance = hypot(x - s->x0, y - s->y0);
++
++	/* Allow a few reports for MT_TOOL_PALM to arrive. Let a
++	 * deliberate stroke through as soon as its direction is clear. */
++	s->pending = now_us - s->start_us < APPLE_SETTLE_US &&
++		     !(distance >= APPLE_STROKE_MM &&
++		       distance >= APPLE_MIN_STRAIGHTNESS * s->travel);
++	return s->pending;
++}
+--- a/src/evdev-frame.h
++++ b/src/evdev-frame.h
+@@ -130,6 +130,7 @@
+ 	EVDEV_ABS_MT_POSITION_Y = _evbit(EV_ABS, ABS_MT_POSITION_Y),
+ 	EVDEV_ABS_MT_TOOL_TYPE = _evbit(EV_ABS, ABS_MT_TOOL_TYPE),
+ 	EVDEV_ABS_MT_TRACKING_ID = _evbit(EV_ABS, ABS_MT_TRACKING_ID),
++	EVDEV_ABS_MT_WIDTH_MAJOR = _evbit(EV_ABS, ABS_MT_WIDTH_MAJOR),
+ 	EVDEV_ABS_MT_TOUCH_MAJOR = _evbit(EV_ABS, ABS_MT_TOUCH_MAJOR),
+ 	EVDEV_ABS_MT_TOUCH_MINOR = _evbit(EV_ABS, ABS_MT_TOUCH_MINOR),
+ 	EVDEV_ABS_MT_ORIENTATION = _evbit(EV_ABS, ABS_MT_ORIENTATION),
+@@ -240,6 +241,7 @@
+ 	CASE_RETURN_STRING(EVDEV_ABS_MT_POSITION_Y);
+ 	CASE_RETURN_STRING(EVDEV_ABS_MT_TOOL_TYPE);
+ 	CASE_RETURN_STRING(EVDEV_ABS_MT_TRACKING_ID);
++	CASE_RETURN_STRING(EVDEV_ABS_MT_WIDTH_MAJOR);
+ 	CASE_RETURN_STRING(EVDEV_ABS_MT_TOUCH_MAJOR);
+ 	CASE_RETURN_STRING(EVDEV_ABS_MT_TOUCH_MINOR);
+ 	CASE_RETURN_STRING(EVDEV_ABS_MT_ORIENTATION);
+--- a/src/evdev-mt-touchpad.h
++++ b/src/evdev-mt-touchpad.h
+@@ -26,6 +26,7 @@
+ 
+ #include <stdbool.h>
+ 
++#include "apple-landing.h"
+ #include "evdev.h"
+ #include "timer.h"
+ 
+@@ -206,6 +207,8 @@
+ 	int pressure;
+ 	bool is_tool_palm; /* MT_TOOL_PALM */
+ 	int major, minor;
++	int width_major;
++	struct apple_landing landing;
+ 
+ 	bool was_down; /* if distance == 0, false for pure hovering
+ 			  touches */
+@@ -314,6 +317,7 @@
+ 	unsigned int old_nfingers_down; /* previous no fingers down */
+ 	unsigned int slot;              /* current slot */
+ 	bool has_mt;
++	bool apple_force; /* physical force, never contact size */
+ 	bool semi_mt;
+ 
+ 	uint32_t suspend_reason;
+@@ -505,6 +509,7 @@
+ 		bool monitor_trackpoint;
+ 
+ 		bool use_mt_tool;
++		bool check_apple_landing;
+ 
+ 		bool use_pressure;
+ 		int pressure_threshold;
+--- a/src/evdev-mt-touchpad-thumb.c
++++ b/src/evdev-mt-touchpad-thumb.c
+@@ -398,7 +398,8 @@
+ 	tp->thumb.lower_thumb_line = edges.y;
+ 
+ 	_unref_(quirks) *q = libinput_device_get_quirks(&device->base);
+-	if (libevdev_has_event_code(device->evdev, EV_ABS, ABS_MT_PRESSURE)) {
++	if (!tp->apple_force &&
++	    libevdev_has_event_code(device->evdev, EV_ABS, ABS_MT_PRESSURE)) {
+ 		if (quirks_get_uint32(q,
+ 				      QUIRK_ATTR_THUMB_PRESSURE_THRESHOLD,
+ 				      &threshold)) {
+--- a/src/evdev-mt-touchpad.c
++++ b/src/evdev-mt-touchpad.c
+@@ -348,6 +348,7 @@
+ 	t->dirty = true;
+ 	t->has_ended = false;
+ 	t->was_down = false;
++	t->landing.pending = false;
+ 	t->palm.state = PALM_NONE;
+ 	t->state = TOUCH_HOVERING;
+ 	t->pinned.is_pinned = false;
+@@ -539,6 +540,8 @@
+ 		break;
+ 	case EVDEV_ABS_MT_PRESSURE:
+ 		t->pressure = e->value;
++		if (tp->apple_force)
++			break;
+ 		t->dirty = true;
+ 		tp->queued |= TOUCHPAD_EVENT_OTHERAXIS;
+ 		break;
+@@ -546,6 +549,10 @@
+ 		t->is_tool_palm = e->value == MT_TOOL_PALM;
+ 		t->dirty = true;
+ 		tp->queued |= TOUCHPAD_EVENT_OTHERAXIS;
++		break;
++	case EVDEV_ABS_MT_WIDTH_MAJOR:
++		if (tp->palm.check_apple_landing)
++			t->width_major = e->value;
+ 		break;
+ 	case EVDEV_ABS_MT_TOUCH_MAJOR:
+ 		t->major = e->value;
+@@ -1224,6 +1231,47 @@
+ 	}
+ }
+ 
++/* Only an established finger may vouch for a second contact. Do not
++ * depend on which of two new contacts has the lower slot number. */
++static bool
++tp_apple_near_finger(struct tp_dispatch *tp, struct tp_touch *t)
++{
++	struct tp_touch *other;
++
++	tp_for_each_touch(tp, other) {
++		if (other->state != TOUCH_UPDATE || other->is_tool_palm ||
++		    !tp_touch_active_for_gesture(tp, other))
++			continue;
++
++		struct device_float_coords delta = {
++			.x = (double)t->point.x - other->point.x,
++			.y = (double)t->point.y - other->point.y,
++		};
++		if (length_in_mm(tp_phys_delta(tp, delta)) <= APPLE_PEER_MM)
++			return true;
++	}
++	return false;
++}
++
++static bool
++tp_hold_apple_landing(struct tp_dispatch *tp, struct tp_touch *t, usec_t time)
++{
++	const struct input_absinfo *x = tp->device->abs.absinfo_x;
++	const struct input_absinfo *y = tp->device->abs.absinfo_y;
++	bool bypass = t->is_tool_palm || tp->buttons.state ||
++		      tp->dwt.keyboard_active || tp->palm.trackpoint_active ||
++		      tp_apple_near_finger(tp, t);
++
++	return apple_hold_landing(&t->landing,
++				  usec_as_uint64_t(time),
++				  ((double)t->point.x - x->minimum) / x->resolution,
++				  ((double)t->point.y - y->minimum) / y->resolution,
++				  ((double)x->maximum - x->minimum) / x->resolution,
++				  ((double)y->maximum - y->minimum) / y->resolution,
++				  t->width_major, max(t->major, t->minor),
++				  tp->apple_force ? t->pressure : 0, bypass);
++}
++
+ static void
+ tp_unhover_size(struct tp_dispatch *tp, usec_t time)
+ {
+@@ -1240,18 +1288,26 @@
+ 		if (t->state == TOUCH_NONE)
+ 			continue;
+ 
+-		if (!t->dirty)
++		/* A button or another slot can change while this slot is still. */
++		if (!t->dirty && !t->landing.pending)
+ 			continue;
+ 
+ 		if (t->state == TOUCH_HOVERING) {
+ 			if ((t->major > high && t->minor > low) ||
+ 			    (t->major > low && t->minor > high)) {
++				if (tp->palm.check_apple_landing &&
++				    tp_hold_apple_landing(tp, t, time))
++					continue;
++
++				t->landing.pending = false;
+ 				evdev_log_debug(tp->device,
+ 						"touch-size: begin touch %d\n",
+ 						t->index);
+ 				/* avoid jumps when landing a finger */
+ 				tp_motion_history_reset(t);
+ 				tp_begin_touch(tp, t, time);
++			} else {
++				t->landing.pending = false;
+ 			}
+ 		} else {
+ 			if (t->major < low || t->minor < low) {
+@@ -2099,6 +2155,7 @@
+ 	if (!libevdev_fetch_slot_value(evdev, slot, ABS_MT_PRESSURE, &t->pressure))
+ 		t->pressure = libevdev_get_event_value(evdev, EV_ABS, ABS_PRESSURE);
+ 
++	libevdev_fetch_slot_value(evdev, slot, ABS_MT_WIDTH_MAJOR, &t->width_major);
+ 	libevdev_fetch_slot_value(evdev, slot, ABS_MT_TOUCH_MAJOR, &t->major);
+ 	libevdev_fetch_slot_value(evdev, slot, ABS_MT_TOUCH_MINOR, &t->minor);
+ 
+@@ -2905,6 +2962,7 @@
+ 		break;
+ 	case LIBINPUT_FEATURE_TOUCHPAD_PALM_DETECTION:
+ 		tp->palm.use_mt_tool = false;
++		tp->palm.check_apple_landing = false;
+ 		tp->palm.use_pressure = false;
+ 		tp->palm.use_size = false;
+ 		tp->palm.right_edge = INT_MAX;
+@@ -3613,8 +3671,13 @@
+ 
+ 	if (!tp_is_tablet(device))
+ 		tp_init_palmdetect_edge(tp, device);
+-	tp_init_palmdetect_pressure(tp, device);
++	if (!tp->apple_force)
++		tp_init_palmdetect_pressure(tp, device);
+ 	tp_init_palmdetect_size(tp, device);
++
++	if (tp->palm.check_apple_landing) {
++		evdev_log_debug(device, "checking broad Apple edge landings\n");
++	}
+ }
+ 
+ static void
+@@ -3822,10 +3885,27 @@
+ static void
+ tp_init_pressurepad(struct tp_dispatch *tp, struct evdev_device *device)
+ {
++	/* SPI and dockchannel (including pressureless C1FE) both use
++	 * size-based touch detection. Never use force as contact size. */
++	struct libevdev *evdev = device->evdev;
++	int bus = libevdev_get_id_bustype(evdev);
++	int force_res = libevdev_get_abs_resolution(evdev, ABS_MT_PRESSURE);
++
++	tp->palm.check_apple_landing =
++		tp->touch_size.use_touch_size &&
++		(device->tags & EVDEV_TAG_INTERNAL_TOUCHPAD) &&
++		(bus == BUS_SPI || bus == BUS_HOST) &&
++		evdev_device_has_model_quirk(device, QUIRK_MODEL_APPLE_TOUCHPAD) &&
++		libevdev_get_abs_maximum(evdev, ABS_MT_TOOL_TYPE) >= MT_TOOL_PALM &&
++		(force_res == 1 || !libevdev_has_event_code(evdev, EV_ABS, ABS_MT_PRESSURE)) &&
++		device->abs.absinfo_x->resolution > 0 &&
++		device->abs.absinfo_y->resolution > 0;
++	tp->apple_force = tp->palm.check_apple_landing && force_res == 1;
++
+ 	/* On traditional touchpads, the pressure value equals contact
+ 	 * size. On PressurePads, pressure is a real physical axis for the
+-	 * force down. So we disable it here because we don't do anything
+-	 * with it anyway and using it for touch size messes things up.
++	 * force down. Keep per-slot force for the Apple landing check only,
++	 * and never interpret physical force as contact size.
+ 	 *
+ 	 * The kernel/udev set the resolution to non-zero on those devices
+ 	 * to indicate that the value is in a known axis space.
+@@ -3834,7 +3914,8 @@
+ 	 */
+ 	if (libevdev_has_property(device->evdev, INPUT_PROP_PRESSUREPAD) ||
+ 	    libevdev_get_abs_resolution(device->evdev, ABS_MT_PRESSURE) != 0) {
+-		libevdev_disable_event_code(device->evdev, EV_ABS, ABS_MT_PRESSURE);
++		if (!tp->apple_force)
++			libevdev_disable_event_code(device->evdev, EV_ABS, ABS_MT_PRESSURE);
+ 		libevdev_disable_event_code(device->evdev, EV_ABS, ABS_PRESSURE);
+ 	}
+ }
+@@ -3853,13 +3934,13 @@
+ 		return false;
+ 
+ 	tp_init_default_resolution(tp, device);
+-	tp_init_pressurepad(tp, device);
+ 
+ 	if (!tp_init_slots(tp, device))
+ 		return false;
+ 
+ 	evdev_device_init_abs_range_warnings(device);
+ 	use_touch_size = tp_init_touch_size(tp, device);
++	tp_init_pressurepad(tp, device);
+ 
+ 	if (!use_touch_size)
+ 		tp_init_pressure(tp, device);

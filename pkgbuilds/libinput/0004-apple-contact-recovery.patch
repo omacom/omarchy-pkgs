@@ -1,0 +1,453 @@
+--- a/src/apple-landing.h
++++ b/src/apple-landing.h
+@@ -69,7 +69,7 @@
+ 	return s->pending;
+ }
+ 
+-/* Only admit narrow, directed strokes during typing. Count at most 1 mm
++/* Require directed strokes during typing. Count at most 1 mm
+  * per update so one displacement followed by noise cannot qualify. */
+ #define APPLE_TYPING_WINDOW_US 120000
+ #define APPLE_TYPING_STROKE_MM 2.5
+@@ -80,10 +80,10 @@
+ };
+ 
+ static inline bool
+-apple_directed_stroke(struct apple_stroke *s, bool begin, uint64_t now_us,
+-		      double x, double y)
++apple_measure_stroke(struct apple_stroke *s, bool begin, uint64_t now_us,
++		     double x, double y, double required_mm, bool timed)
+ {
+-	if (begin || now_us - s->start_us > APPLE_TYPING_WINDOW_US) {
++	if (begin || (timed && now_us - s->start_us > APPLE_TYPING_WINDOW_US)) {
+ 		s->start_us = now_us;
+ 		s->x0 = s->last_x = x;
+ 		s->y0 = s->last_y = y;
+@@ -98,28 +98,58 @@
+ 	s->credited += fmin(step, 1.0);
+ 
+ 	double distance = hypot(x - s->x0, y - s->y0);
+-	return s->credited >= APPLE_TYPING_STROKE_MM &&
+-	       distance >= APPLE_TYPING_STROKE_MM &&
+-	       distance >= APPLE_MIN_STRAIGHTNESS * s->travel;
++	if (distance < APPLE_MIN_STRAIGHTNESS * s->travel) {
++		/* Discard old jitter so it cannot poison a later slow stroke. */
++		if (!timed && s->travel >= required_mm) {
++			s->x0 = x;
++			s->y0 = y;
++			s->travel = s->credited = 0;
++		}
++		return false;
++	}
++	return s->credited >= required_mm && distance >= required_mm;
+ }
+ 
+ struct apple_typing {
+ 	bool blocked;
++	bool broad;
++	bool wait_for_timeout;
++	bool typing;
+ 	struct apple_stroke motion;
+ };
+ 
+ static inline bool
+ apple_typing_stroke(struct apple_typing *s, bool begin, uint64_t now_us,
+-		    double x, double y, int tool_width, int touch_size, bool palm)
++		    double x, double y, int tool_width, int touch_size, bool palm,
++		    bool typing)
+ {
+ 	if (begin)
+ 		*s = (struct apple_typing){0};
+ 
+-	/* A broad contact rolling onto its edge must not become a finger. */
+-	if (palm || tool_width >= APPLE_BROAD_WIDTH || touch_size >= APPLE_BROAD_TOUCH)
+-		s->blocked = true;
++	/* Only a kernel label or the configured palm-size threshold is
++	 * decisive. Tool width alone can be large on an ordinary finger. */
++	s->blocked |= palm;
+ 	if (s->blocked)
+ 		return false;
+ 
+-	return apple_directed_stroke(&s->motion, begin, now_us, x, y);
++	bool wide = tool_width >= APPLE_BROAD_WIDTH;
++	s->wait_for_timeout |= touch_size >= APPLE_BROAD_TOUCH || (s->broad && !wide);
++	s->broad |= wide || s->wait_for_timeout;
++
++	/* Measure fresh movement on either side of a typing timeout.
++	 * Never admit movement accumulated while the keyboard was active. */
++	bool restart = begin || s->typing != typing;
++	s->typing = typing;
++
++	/* A broad patch or a hand rolling onto its side waits for typing
++	 * to stop. For a wide tool with a small contact patch require
++	 * twice the usual directed travel while keys are still coming. */
++	if (typing && s->wait_for_timeout)
++		return false;
++
++	double required = APPLE_TYPING_STROKE_MM;
++	if (typing && wide)
++		required *= 2;
++
++	return apple_measure_stroke(&s->motion, restart, now_us, x, y, required, typing);
+ }
+--- a/src/evdev-mt-touchpad.c
++++ b/src/evdev-mt-touchpad.c
+@@ -560,7 +560,7 @@
+ 			t->width_major = e->value;
+ 			/* Width can change without position or touch size. */
+ 			if (t->palm.state == PALM_TYPING && e->value >= APPLE_BROAD_WIDTH)
+-				t->typing.blocked = true;
++				t->typing.broad = true;
+ 		}
+ 		break;
+ 	case EVDEV_ABS_MT_TOUCH_MAJOR:
+@@ -895,11 +895,11 @@
+ 			&t->typing, begin, usec_as_uint64_t(time),
+ 			(double)t->point.x / tp->device->abs.absinfo_x->resolution,
+ 			(double)t->point.y / tp->device->abs.absinfo_y->resolution,
+-			t->width_major, size, palm);
++			t->width_major, size, palm, begin || tp->dwt.keyboard_active);
+ 
+ 		/* Keep upstream's timeout release for a narrow finger that
+ 		 * landed after the final key, including fine pointer motion. */
+-		bool after_typing = !begin && !tp->dwt.keyboard_active &&
++		bool after_typing = !begin && !tp->dwt.keyboard_active && !t->typing.broad &&
+ 				    usec_cmp(t->palm.time, tp->dwt.keyboard_last_press_time) > 0;
+ 		if (t->typing.blocked || (!stroke && !after_typing))
+ 			return true;
+@@ -1785,9 +1785,10 @@
+ 		tp_gesture_cancel(tp, time);
+ 
+ 	t->apple.role = APPLE_RESTING;
+-	apple_directed_stroke(&t->apple.motion, true, usec_as_uint64_t(time),
+-			      (double)t->point.x / tp->device->abs.absinfo_x->resolution,
+-			      (double)t->point.y / tp->device->abs.absinfo_y->resolution);
++	apple_measure_stroke(&t->apple.motion, true, usec_as_uint64_t(time),
++			     (double)t->point.x / tp->device->abs.absinfo_x->resolution,
++			     (double)t->point.y / tp->device->abs.absinfo_y->resolution,
++			     APPLE_TYPING_STROKE_MM, true);
+ }
+ 
+ /* This finger already scrolled. Let it resume even very slow pointing.
+@@ -1886,10 +1887,12 @@
+ 			 * a thumb. Allow a stroke, including a solo drag, once
+ 			 * no other finger owns the scroll or drag. */
+ 			bool wait = scrolling || active_drag;
+-			bool stroke = apple_directed_stroke(
++			bool stroke = apple_measure_stroke(
+ 				&t->apple.motion, wait, usec_as_uint64_t(time),
+ 				(double)t->point.x / tp->device->abs.absinfo_x->resolution,
+-				(double)t->point.y / tp->device->abs.absinfo_y->resolution);
++				(double)t->point.y / tp->device->abs.absinfo_y->resolution,
++				APPLE_TYPING_STROKE_MM,
++				tp->nfingers_down > 1 || tp->dwt.keyboard_active);
+ 			if (!stroke)
+ 				continue;
+ 		}
+--- a/src/evdev-mt-touchpad-buttons.c
++++ b/src/evdev-mt-touchpad-buttons.c
+@@ -1228,6 +1228,27 @@
+ 	return 1;
+ }
+ 
++/* The pad reports one button for the entire surface. Suppress a
++ * new firmware press only when every down contact is a confirmed palm.
++ * A resting thumb can still click, even if it cannot move the pointer. */
++static bool
++tp_apple_only_palms(struct tp_dispatch *tp)
++{
++	struct tp_touch *t;
++	bool have_palm = false;
++
++	tp_for_each_touch(tp, t) {
++		if (t->state != TOUCH_BEGIN && t->state != TOUCH_UPDATE)
++			continue;
++
++		if (t->palm.state != PALM_TOOL_PALM && t->palm.state != PALM_TOUCH_SIZE &&
++		    !(t->palm.state == PALM_TYPING && t->typing.blocked))
++			return false;
++		have_palm = true;
++	}
++	return have_palm;
++}
++
+ static int
+ tp_post_clickpadbutton_buttons(struct tp_dispatch *tp, usec_t time)
+ {
+@@ -1248,6 +1269,11 @@
+ 		struct tp_touch *t;
+ 		uint32_t area = 0;
+ 
++		if (tp->palm.check_apple_landing && tp_apple_only_palms(tp)) {
++			tp->buttons.click_pending = false;
++			return 0;
++		}
++
+ 		if (evdev_device_has_model_quirk(tp->device,
+ 						 QUIRK_MODEL_TOUCHPAD_PHANTOM_CLICKS) &&
+ 		    tp->nactive_slots == 0) {
+--- a/test/litest-device-bcm5974.c
++++ b/test/litest-device-bcm5974.c
+@@ -119,6 +119,16 @@
+ };
+ /* clang-format on */
+ 
++/* litest prefixes the device name, so the production Apple*MTP*
++ * match cannot apply to the BUS_HOST fixtures in test-touchpad.c. */
++static const char quirk_file[] =
++	"[litest Apple MTP]\n"
++	"MatchName=litest Apple MTP Trackpad\n"
++	"ModelAppleTouchpad=1\n"
++	"AttrSizeHint=104x75\n"
++	"AttrTouchSizeRange=150:130\n"
++	"AttrPalmSizeThreshold=1600\n";
++
+ TEST_DEVICE(LITEST_BCM5974,
+ 	    .features = LITEST_TOUCHPAD | LITEST_CLICKPAD | LITEST_BUTTON |
+ 			LITEST_APPLE_CLICKPAD,
+@@ -128,6 +138,7 @@
+ 	    .id = &input_id,
+ 	    .events = events,
+ 	    .absinfo = absinfo,
++	    .quirk_file = quirk_file,
+ 	    .udev_properties = {
+ 		    { "ID_INTEGRATION", "internal" },
+ 		    { NULL },
+--- a/test/test-touchpad.c
++++ b/test/test-touchpad.c
+@@ -5625,30 +5625,217 @@
+ END_TEST
+ 
+ static struct litest_device *
+-apple_typing_pad(bool force)
++apple_test_pad(unsigned int bus, bool force, int size_res)
+ {
+-	struct input_id id = { .bustype = BUS_SPI, .vendor = VENDOR_ID_APPLE,
++	struct input_id id = { .bustype = bus, .vendor = VENDOR_ID_APPLE,
+ 			       .product = 0x249 };
++	/* Exercise both the 16-inch Pro's reported position ranges
++	 * and the 10-micrometre axes used by Trackpad26. */
++	bool metric = size_res > 0;
++	int max_size = metric ? 20000 : 65534;
++	int xmin = metric ? -8000 : -7456, xmax = metric ? 8000 : 7976;
++	int ymin = metric ? -10000 : -9283, ymax = metric ? 0 : 163;
++	int xres = metric ? 100 : 99, yres = metric ? 100 : 98;
+ 	struct input_absinfo axes[] = {
+ 		{ ABS_MT_TOOL_TYPE, 0, MT_TOOL_MAX, 0, 0, 0 },
+-		{ ABS_MT_WIDTH_MAJOR, 0, 65534, 0, 0, 0 },
+-		{ ABS_MT_TOUCH_MAJOR, 0, 65534, 0, 0, 0 },
++		{ ABS_MT_WIDTH_MAJOR, 0, max_size, 0, 0, size_res },
++		{ ABS_MT_TOUCH_MAJOR, 0, max_size, 0, 0, size_res },
++		{ ABS_MT_WIDTH_MINOR, 0, max_size, 0, 0, size_res },
++		{ ABS_MT_TOUCH_MINOR, 0, max_size, 0, 0, size_res },
+ 		{ ABS_MT_PRESSURE, 0, 6000, 0, 0, 1 },
++		{ ABS_X, xmin, xmax, 0, 0, xres },
++		{ ABS_Y, ymin, ymax, 0, 0, yres },
++		{ ABS_MT_POSITION_X, xmin, xmax, 0, 0, xres },
++		{ ABS_MT_POSITION_Y, ymin, ymax, 0, 0, yres },
+ 		{ .value = -1 },
+ 	};
+ 
++	/* Keep the small SPI and pressureless fixtures on the size hint. */
+ 	if (!force)
+-		axes[3].value = -1;
++		axes[5].value = -1;
++	else if (bus == BUS_SPI)
++		axes[6].value = -1;
+ 
++	const char *name = bus == BUS_SPI ? "Apple SPI Trackpad" : "Apple MTP Trackpad";
+ 	struct litest_device *pad = litest_create_device_with_overrides(
+-		LITEST_BCM5974, "Apple SPI Trackpad", &id, axes, NULL);
++		LITEST_BCM5974, name, &id, axes, NULL);
+ 	litest_assert(has_disable_while_typing(pad));
++	litest_assert(quirks_has_quirk(pad->quirks, QUIRK_MODEL_APPLE_TOUCHPAD));
++	if (bus == BUS_HOST && force) {
++		double w, h;
++
++		litest_assert_int_eq(libinput_device_get_size(pad->libinput_device, &w, &h), 0);
++		litest_assert_double_eq_epsilon(w, metric ? 160 : 155.88, 0.1);
++		litest_assert_double_eq_epsilon(h, metric ? 100 : 96.39, 0.1);
++	}
+ 	litest_enable_tap(pad->libinput_device);
+ 	litest_enable_2fg_scroll(pad);
+ 	litest_disable_hold_gestures(pad->libinput_device);
+ 	return pad;
+ }
+ 
++static struct litest_device *
++apple_typing_pad(bool force)
++{
++	return apple_test_pad(BUS_SPI, force, 0);
++}
++
++START_TEST(touchpad_apple_wide_tool)
++{
++	struct litest_device *pad = apple_test_pad(BUS_HOST, true, 0);
++	struct libinput *li = pad->libinput;
++	struct litest_device *kbd = dwt_init_paired_keyboard(li, pad);
++
++	litest_drain_events(li);
++	litest_keyboard_key(kbd, KEY_A, true);
++	litest_assert_only_typed_events(li, LIBINPUT_EVENT_KEYBOARD_KEY);
++	/* Independent tool width can be large on a narrow finger. */
++	litest_push_event_frame(pad);
++	litest_touch_down(pad, 0, 40, 50);
++	litest_event(pad, EV_ABS, ABS_MT_WIDTH_MAJOR, 4950);
++	litest_pop_event_frame(pad);
++	litest_touch_move_to(pad, 0, 40, 50, 42, 50, 6);
++	litest_assert_empty_queue(li);
++	litest_touch_move_to(pad, 0, 42, 50, 55, 50, 24);
++	litest_assert_only_typed_events(li, LIBINPUT_EVENT_POINTER_MOTION);
++	litest_touch_up(pad, 0);
++	litest_keyboard_key(kbd, KEY_A, false);
++	litest_assert_only_typed_events(li, LIBINPUT_EVENT_KEYBOARD_KEY);
++	litest_device_destroy(kbd);
++	litest_device_destroy(pad);
++}
++END_TEST
++
++START_TEST(touchpad_apple_pro_interior_palms)
++{
++	struct litest_device *pad = apple_test_pad(BUS_HOST, true, 0);
++	struct libinput *li = pad->libinput;
++	struct litest_device *kbd = dwt_init_paired_keyboard(li, pad);
++
++	litest_drain_events(li);
++	litest_keyboard_key(kbd, KEY_A, true);
++	litest_assert_only_typed_events(li, LIBINPUT_EVENT_KEYBOARD_KEY);
++
++	/* Hands about 39 mm in from either side and 31 mm below the
++	 * keyboard edge. No tool label, and below the size palm cutoff.
++	 * Both contacts narrow as the hands roll while typing. */
++	litest_push_event_frame(pad);
++	for (int i = 0; i < 2; i++) {
++		litest_touch_down(pad, i, i ? 75 : 25, 32);
++		litest_event(pad, EV_ABS, ABS_MT_TOUCH_MAJOR, 1400);
++		litest_event(pad, EV_ABS, ABS_MT_WIDTH_MAJOR, 2400);
++	}
++	litest_pop_event_frame(pad);
++	litest_dispatch(li);
++	litest_touch_move_two_touches(pad, 25, 32, 75, 32, 0, 12, 16);
++	litest_assert_empty_queue(li);
++
++	/* A third, deliberate finger can still point between the hands. */
++	litest_touch_down(pad, 2, 48, 60);
++	litest_touch_move_to(pad, 2, 48, 60, 58, 60, 20);
++	litest_assert_only_typed_events(li, LIBINPUT_EVENT_POINTER_MOTION);
++	litest_touch_up(pad, 2);
++	litest_touch_up(pad, 1);
++	litest_touch_up(pad, 0);
++	litest_keyboard_key(kbd, KEY_A, false);
++	litest_assert_only_typed_events(li, LIBINPUT_EVENT_KEYBOARD_KEY);
++	litest_device_destroy(kbd);
++	litest_device_destroy(pad);
++}
++END_TEST
++
++START_TEST(touchpad_apple_pro_scroll)
++{
++	struct litest_device *pad = apple_test_pad(BUS_HOST, true, 0);
++	struct libinput *li = pad->libinput;
++	struct litest_device *kbd = dwt_init_paired_keyboard(li, pad);
++
++	litest_drain_events(li);
++	litest_keyboard_key(kbd, KEY_A, true);
++	litest_assert_only_typed_events(li, LIBINPUT_EVENT_KEYBOARD_KEY);
++	/* The pair starts 15.6 mm apart near the right edge. */
++	litest_touch_down(pad, 0, 82, 35);
++	litest_touch_down(pad, 1, 92, 35);
++	litest_touch_move_two_touches(pad, 82, 35, 92, 35, 0, 30, 25);
++	litest_touch_up(pad, 1);
++	litest_touch_up(pad, 0);
++	litest_dispatch(li);
++	litest_assert_scroll(li,
++			     LIBINPUT_EVENT_POINTER_SCROLL_FINGER,
++			     LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL,
++			     9);
++	litest_keyboard_key(kbd, KEY_A, false);
++	litest_assert_only_typed_events(li, LIBINPUT_EVENT_KEYBOARD_KEY);
++	litest_device_destroy(kbd);
++	litest_device_destroy(pad);
++}
++END_TEST
++
++START_TEST(touchpad_apple_slow_recovery)
++{
++	struct litest_device *pad = apple_test_pad(BUS_HOST, false, 0);
++	struct libinput *li = pad->libinput;
++	struct litest_device *kbd = dwt_init_paired_keyboard(li, pad);
++
++	litest_drain_events(li);
++	litest_touch_down(pad, 0, 50, 50);
++	litest_dispatch(li);
++	litest_keyboard_key(kbd, KEY_A, true);
++	litest_keyboard_key(kbd, KEY_A, false);
++	litest_assert_only_typed_events(li, LIBINPUT_EVENT_KEYBOARD_KEY);
++	/* Width alone, even if it subsequently shrinks, is ambiguous. */
++	litest_event(pad, EV_ABS, ABS_MT_WIDTH_MAJOR, 2220);
++	litest_event(pad, EV_SYN, SYN_REPORT, 0);
++	litest_event(pad, EV_ABS, ABS_MT_WIDTH_MAJOR, 500);
++	litest_event(pad, EV_SYN, SYN_REPORT, 0);
++	litest_dispatch(li);
++	litest_timeout_dwt_long(li);
++	litest_assert_empty_queue(li);
++	for (int i = 1; i <= 16; i++) {
++		litest_touch_move(pad, 0, 50 + 0.5 * i, 50);
++		litest_dispatch(li);
++		msleep(40);
++	}
++	litest_assert_only_typed_events(li, LIBINPUT_EVENT_POINTER_MOTION);
++	litest_touch_up(pad, 0);
++	litest_assert_empty_queue(li);
++	litest_device_destroy(kbd);
++	litest_device_destroy(pad);
++}
++END_TEST
++
++START_TEST(touchpad_apple_palm_button)
++{
++	struct litest_device *pad = apple_test_pad(BUS_HOST, true, 100);
++	struct libinput *li = pad->libinput;
++
++	litest_enable_clickfinger(pad);
++	litest_drain_events(li);
++	litest_touch_down(pad, 0, 50, 50);
++	litest_event(pad, EV_ABS, ABS_MT_TOOL_TYPE, MT_TOOL_PALM);
++	litest_event(pad, EV_SYN, SYN_REPORT, 0);
++	litest_event(pad, EV_ABS, ABS_MT_TOOL_TYPE, MT_TOOL_FINGER);
++	litest_event(pad, EV_SYN, SYN_REPORT, 0);
++	litest_button_click(pad, BTN_LEFT, true);
++	litest_button_click(pad, BTN_LEFT, false);
++	litest_assert_empty_queue(li);
++
++	/* A neighbouring finger can still click. If it becomes a palm
++	 * before button-up, the release must reach the application. */
++	litest_touch_down(pad, 1, 55, 50);
++	litest_button_click(pad, BTN_LEFT, true);
++	litest_assert_button_event(li, BTN_LEFT, LIBINPUT_BUTTON_STATE_PRESSED);
++	litest_event(pad, EV_ABS, ABS_MT_TOOL_TYPE, MT_TOOL_PALM);
++	litest_event(pad, EV_SYN, SYN_REPORT, 0);
++	litest_button_click(pad, BTN_LEFT, false);
++	litest_assert_button_event(li, BTN_LEFT, LIBINPUT_BUTTON_STATE_RELEASED);
++	litest_touch_up(pad, 1);
++	litest_touch_up(pad, 0);
++	litest_assert_empty_queue(li);
++	litest_device_destroy(pad);
++}
++END_TEST
++
+ START_TEST(touchpad_apple_rest_resume)
+ {
+ 	struct litest_device *pad = apple_typing_pad(true);
+@@ -8583,6 +8770,11 @@
+ 	litest_add(touchpad_dwtp_config_default_timeout, LITEST_TOUCHPAD, LITEST_ANY);
+ 	litest_add(touchpad_dwtp_config_default_on, LITEST_TOUCHPAD, LITEST_ANY);
+ 	litest_add(touchpad_dwtp_config_default_off, LITEST_ANY, LITEST_TOUCHPAD);
++	litest_add_no_device(touchpad_apple_wide_tool);
++	litest_add_no_device(touchpad_apple_pro_scroll);
++	litest_add_no_device(touchpad_apple_pro_interior_palms);
++	litest_add_no_device(touchpad_apple_slow_recovery);
++	litest_add_no_device(touchpad_apple_palm_button);
+ 	litest_add_no_device(touchpad_apple_rest_resume);
+ 	litest_add_no_device(touchpad_apple_rest_scroll_tail);
+ 	litest_add_no_device(touchpad_apple_rest_scroll_brush);
