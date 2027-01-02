@@ -1,0 +1,98 @@
+From b65ec15958a9d52f2d0525f5b3b959d5d0d9ea1a Mon Sep 17 00:00:00 2001
+From: DjDeveloperr <hey@djdev.me>
+Date: Thu, 10 Dec 2026 21:17:26 -0500
+Subject: [PATCH] xwayland: Replace the window pixmap composite allocates on
+ resize
+
+When a window is resized, composite allocates its new backing pixmap
+with the screen CreatePixmap hook. That pixmap is allocated without the
+window dmabuf feedback, so it gets the default modifiers of the main
+device and may not be usable for direct scanout.
+
+xwl_window_set_window_pixmap() disposes the window buffers in that
+case, but keeps the new pixmap as the window pixmap. On the next commit,
+xwl_window_swap_pixmap() finds no available buffer and turns that
+pixmap into a window buffer, where it stays until the next dmabuf
+feedback event. From then on, every Nth frame is a buffer the
+compositor cannot scan out, so direct scanout keeps falling back to
+composition for one frame out of every N.
+
+Whether this happens depends on whether the per-surface feedback with
+the scanout tranche arrives before or after the last resize, since the
+feedback handler already reallocates the window pixmap.
+
+Mark the window pixmap for reallocation when composite replaces it with
+one of a different size, and reallocate it with the window feedback
+before it is first committed, so it never joins the window buffers.
+
+Signed-off-by: DjDeveloperr <hey@djdev.me>
+---
+ hw/xwayland/xwayland-dmabuf.c         | 1 +
+ hw/xwayland/xwayland-window-buffers.c | 8 ++++++++
+ hw/xwayland/xwayland-window.c         | 7 +++++++
+ hw/xwayland/xwayland-window.h         | 3 +++
+ 4 files changed, 19 insertions(+)
+
+diff --git a/hw/xwayland/xwayland-dmabuf.c b/hw/xwayland/xwayland-dmabuf.c
+index 1676a82..3fa2903 100644
+--- a/hw/xwayland/xwayland-dmabuf.c
++++ b/hw/xwayland/xwayland-dmabuf.c
+@@ -754,6 +754,7 @@ xwl_window_dmabuf_feedback_done(void *data,
+      */
+     xwl_window_buffers_dispose(xwl_window, FALSE);
+     xwl_window_realloc_pixmap(xwl_window);
++    xwl_window->window_pixmap_needs_realloc = FALSE;
+ }
+ 
+ static void
+diff --git a/hw/xwayland/xwayland-window-buffers.c b/hw/xwayland/xwayland-window-buffers.c
+index 246bf07..a29b30a 100644
+--- a/hw/xwayland/xwayland-window-buffers.c
++++ b/hw/xwayland/xwayland-window-buffers.c
+@@ -421,6 +421,14 @@ xwl_window_swap_pixmap(struct xwl_window *xwl_window, Bool handle_sync)
+ 
+     window_pixmap = (*xwl_screen->screen->GetWindowPixmap) (surface_window);
+ 
++    if (xwl_window->window_pixmap_needs_realloc) {
++        xwl_window->window_pixmap_needs_realloc = FALSE;
++        if (!xwl_is_client_pixmap(window_pixmap)) {
++            xwl_window_realloc_pixmap(xwl_window);
++            window_pixmap = (*xwl_screen->screen->GetWindowPixmap) (surface_window);
++        }
++    }
++
+     xwl_window_buffer_add_damage_region(xwl_window);
+ 
+     xwl_window_buffer = xwl_window_buffer_get_available(xwl_window);
+diff --git a/hw/xwayland/xwayland-window.c b/hw/xwayland/xwayland-window.c
+index c3cc56c..df82c9a 100644
+--- a/hw/xwayland/xwayland-window.c
++++ b/hw/xwayland/xwayland-window.c
+@@ -1842,6 +1842,13 @@ xwl_window_set_window_pixmap(WindowPtr window,
+        return;
+ 
+     xwl_window_buffers_dispose(xwl_window, FALSE);
++
++    /* Composite allocated the new pixmap with the screen's CreatePixmap, so
++     * it doesn't follow the window's dmabuf feedback and may not be suitable
++     * for scanout. Replace it before the next commit, or it would stay in the
++     * window buffer rotation.
++     */
++    xwl_window->window_pixmap_needs_realloc = TRUE;
+ }
+ 
+ Bool
+diff --git a/hw/xwayland/xwayland-window.h b/hw/xwayland/xwayland-window.h
+index 09d5305..cd4bf56 100644
+--- a/hw/xwayland/xwayland-window.h
++++ b/hw/xwayland/xwayland-window.h
+@@ -102,6 +102,9 @@ struct xwl_window {
+     struct xwl_dmabuf_feedback feedback;
+     /* If TRUE, the window buffer format supports scanout with implicit modifier */
+     Bool has_implicit_scanout_support;
++    /* If TRUE, composite gave the window a pixmap that doesn't follow the
++     * window's dmabuf feedback; replace it before the next commit */
++    Bool window_pixmap_needs_realloc;
+     struct wp_tearing_control_v1 *tearing_control;
+     struct wp_fractional_scale_v1 *fractional_scale;
+     int fractional_scale_numerator;
