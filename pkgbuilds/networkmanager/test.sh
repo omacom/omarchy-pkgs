@@ -14,6 +14,7 @@ trap 'rm -rf "$scratch"' EXIT
 mkdir -p \
   "$scratch/src/n-dhcp4/src" \
   "$scratch/src/core/dhcp" \
+  "$scratch/src/core/ndisc" \
   "$scratch/src/core/devices/wifi"
 
 # 1. Upstream 1.58.1 excerpts matching the exact hunks of 0002, 0003, 0101, 0102, 0103.
@@ -178,6 +179,50 @@ l3_cfg_notify_cb(NMDhcpClient *self)
 }
 __DHCP_CLIENT__
 
+cat >"$scratch/src/core/ndisc/nm-ndisc.h" <<'__NM_NDISC_H__'
+gboolean nm_ndisc_set_iid(NMNDisc *ndisc, const NMUtilsIPv6IfaceId iid, gboolean is_token);
+void     nm_ndisc_start(NMNDisc *ndisc);
+void     nm_ndisc_stop(NMNDisc *ndisc);
+void     nm_ndisc_set_config(NMNDisc *ndisc, const NML3ConfigData *l3cd);
+NMNDiscConfigMap
+nm_ndisc_dad_failed(NMNDisc *ndisc, GArray *addresses, gboolean emit_changed_signal);
+__NM_NDISC_H__
+
+cat >"$scratch/src/core/ndisc/nm-ndisc.c" <<'__NM_NDISC_C__'
+void
+nm_ndisc_start(NMNDisc *ndisc)
+{
+    announce_router_initial(ndisc);
+}
+
+void
+nm_ndisc_stop(NMNDisc *ndisc)
+{
+    (void) ndisc;
+}
+__NM_NDISC_C__
+
+cat >"$scratch/src/core/devices/nm-device.c" <<'__NM_DEVICE_C__'
+void
+nm_device_update_dynamic_ip_setup(NMDevice *self, const char *reason)
+{
+    NMDevicePrivate *priv = NM_DEVICE_GET_PRIVATE(self);
+    (void) reason;
+
+    if (priv->ipdhcp_data_4.state != NM_DEVICE_IP_STATE_NONE)
+        _dev_ipdhcpx_restart(self, AF_INET, FALSE);
+    if (priv->ipdhcp_data_6.state != NM_DEVICE_IP_STATE_NONE)
+        _dev_ipdhcpx_restart(self, AF_INET6, FALSE);
+
+    if (priv->ipac6_data.ndisc) {
+        /* FIXME: todo */
+    }
+    if (priv->ipshared_data_4.v4.dnsmasq_manager) {
+        /* FIXME: todo */
+    }
+}
+__NM_DEVICE_C__
+
 cat >"$scratch/src/core/nm-manager.c" <<'__NM_MANAGER__'
 static void
 wake_loop_excerpt(NMManager *self)
@@ -208,6 +253,36 @@ wake_loop_excerpt(NMManager *self)
             }
 }
 __NM_MANAGER__
+
+cat >"$scratch/src/core/devices/wifi/nm-iwd-manager.h" <<'__NM_IWD_MANAGER_H__'
+gboolean nm_iwd_manager_is_known_network(NMIwdManager        *self,
+                                         const char          *name,
+                                         NMIwdNetworkSecurity security);
+
+NMSettingsConnection *nm_iwd_manager_get_ap_mirror_connection(NMIwdManager *self, NMWifiAP *ap);
+
+GDBusProxy *
+nm_iwd_manager_get_dbus_interface(NMIwdManager *self);
+__NM_IWD_MANAGER_H__
+
+cat >"$scratch/src/core/devices/wifi/nm-iwd-manager.c" <<'__NM_IWD_MANAGER_C__'
+gboolean
+nm_iwd_manager_is_known_network(NMIwdManager *self, const char *name, NMIwdNetworkSecurity security)
+{
+    NMIwdManagerPrivate *priv  = NM_IWD_MANAGER_GET_PRIVATE(self);
+    KnownNetworkId       kn_id = {name, security};
+
+    return g_hash_table_contains(priv->known_networks, &kn_id);
+}
+
+NMSettingsConnection *
+nm_iwd_manager_get_ap_mirror_connection(NMIwdManager *self, NMWifiAP *ap)
+{
+    (void) self;
+    (void) ap;
+    return NULL;
+}
+__NM_IWD_MANAGER_C__
 
 cat >"$scratch/src/core/devices/wifi/nm-device-iwd.c" <<'__NM_DEVICE_IWD__'
 typedef struct {
@@ -275,6 +350,26 @@ cleanup_association_attempt(NMDeviceIwd *self, gboolean disconnect)
 }
 
 static gboolean
+is_connection_known_network(NMIwdManager *manager, NMConnection *connection)
+{
+    NMIwdNetworkSecurity security;
+    gs_free char        *ssid = NULL;
+
+    if (!nm_wifi_connection_get_iwd_ssid_and_security(connection, &ssid, &security))
+        return FALSE;
+
+    return nm_iwd_manager_is_known_network(manager, ssid, security);
+}
+
+static gboolean
+is_ap_known_network(NMIwdManager *manager, NMWifiAP *ap)
+{
+    (void) manager;
+    (void) ap;
+    return FALSE;
+}
+
+static gboolean
 can_auto_connect(NMDevice *device, NMSettingsConnection *sett_conn, char **specific_object)
 {
     NMDeviceIwd        *self       = NM_DEVICE_IWD(device);
@@ -293,6 +388,31 @@ can_auto_connect(NMDevice *device, NMSettingsConnection *sett_conn, char **speci
     }
 
     return TRUE;
+}
+
+static CList *
+_nm_device_iwd_get_aps(NMDeviceIwd *self)
+{
+    return &NM_DEVICE_IWD_GET_PRIVATE(self)->aps_lst_head;
+}
+
+static void
+scan_cb(GObject *source, GAsyncResult *res, gpointer user_data)
+{
+    NMDeviceIwd        *self  = user_data;
+    NMDeviceIwdPrivate *priv  = NM_DEVICE_IWD_GET_PRIVATE(self);
+    int                 error = mock_scan_error;
+    (void) source;
+    (void) res;
+
+    priv->scan_requested = FALSE;
+
+    /* If we got an error, there is no scan in progress and no retry
+     * scheduled when priv->scanning goes back to false.  On error,
+     * schedule a retry now.
+     */
+    if (error && !priv->scanning)
+        schedule_periodic_scan(self, FALSE);
 }
 
 static void
@@ -402,6 +522,17 @@ out_fail:
 }
 
 static void
+set_can_scan(NMDeviceIwd *self, gboolean can_scan)
+{
+    NMDeviceIwdPrivate *priv = NM_DEVICE_IWD_GET_PRIVATE(self);
+
+    priv->can_scan = !!can_scan;
+
+    if (!priv->iwd_autoconnect)
+        schedule_periodic_scan(self, TRUE);
+}
+
+static void
 device_state_changed(NMDevice           *device,
                      NMDeviceState       new_state,
                      NMDeviceState       old_state,
@@ -423,6 +554,43 @@ device_state_changed(NMDevice           *device,
     (void) reason;
     (void) s_wireless;
     (void) mode;
+}
+
+static void
+state_changed(NMDeviceIwd *self, const char *new_state)
+{
+    NMDeviceIwdPrivate *priv          = NM_DEVICE_IWD_GET_PRIVATE(self);
+    gboolean            nm_connection = priv->current_ap != NULL;
+    NMWifiAP           *ap            = &dummy_ap;
+    (void) new_state;
+
+    if (priv->iwd_autoconnect) {
+        /* If IWD was in the disconnected state and transitioned to
+         * "connecting" but we were already in NEED_AUTH because we handled an
+         * agent query -- IWD normally stays in "disconnected" until it has all
+         * the secrets -- we record this fact and remain in NEED_AUTH.
+         */
+        if (!nm_connection) {
+            _LOGD(LOGD_DEVICE | LOGD_WIFI, "This is a new connection, 'assuming' it");
+            assume_connection(self, ap);
+            return;
+        }
+    }
+}
+
+static void
+scanning_changed(NMDeviceIwd *self, gboolean new_scanning)
+{
+    NMDeviceIwdPrivate *priv = NM_DEVICE_IWD_GET_PRIVATE(self);
+
+    priv->scanning = !!new_scanning;
+
+    if (!priv->scanning) {
+        update_aps(self);
+
+        if (!priv->scan_requested && !priv->iwd_autoconnect)
+            schedule_periodic_scan(self, FALSE);
+    }
 }
 
 static gboolean
@@ -740,12 +908,13 @@ int main(void) {
 }
 __TEST_0003__
 
-# 4. Behavioral harness for 0101 (WoWLAN wake retention)
+# 4. Behavioral harness for 0101 (WoWLAN wake retention, SLAAC solicit, connectivity check, unmanaged guard)
 cat >"$scratch/test_0101.c" <<'__TEST_0101__'
 #include <assert.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/socket.h>
 
 #define FALSE 0
 #define TRUE 1
@@ -753,26 +922,75 @@ cat >"$scratch/test_0101.c" <<'__TEST_0101__'
 #define NM_DEVICE_STATE_UNMANAGED 10
 #define NM_DEVICE_STATE_DISCONNECTED 30
 #define NM_DEVICE_STATE_ACTIVATED 100
+#define NM_DEVICE_IP_STATE_NONE 0
+#define NM_DEVICE_IP_STATE_DONE 1
 #define NM_UNMANAGED_MANAGER_DISABLED 1
 #define NM_UNMAN_FLAG_OP_SET_UNMANAGED 1
 #define NM_DEVICE_STATE_REASON_SLEEPING 37
+#define NM_NDISC_NODE_TYPE_HOST 1
+#define NM_NDISC_NODE_TYPE_ROUTER 2
 #define _LOGD(dom, fmt, ...) do { (void)(dom); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
+#define g_return_if_fail(cond) do { if (!(cond)) return; } while (0)
+
+typedef int gboolean;
+typedef int NMUtilsIPv6IfaceId;
+typedef int NMNDiscConfigMap;
+typedef struct {} NML3ConfigData;
+typedef struct {} GArray;
 
 typedef struct {
-    const char *iface;
-    int         is_software;
-    int         wol;
-    int         state;
-    int         managed;
-    int         dynamic_ip_updates;
-    const char *last_update_reason;
-    int         unmanaged_calls;
-    int         state_changed_unmanaged;
+    struct { int node_type; } config;
+    int solicit_calls;
+} NMNDiscPrivate;
+
+typedef struct {
+    int            valid;
+    NMNDiscPrivate priv;
+} NMNDisc;
+
+#define NM_IS_NDISC(n) ((n) != NULL && (n)->valid)
+#define NM_NDISC_GET_PRIVATE(n) (&(n)->priv)
+
+static void announce_router_initial(NMNDisc *n) { (void) n; }
+static void solicit_timer_start(NMNDisc *n) { n->priv.solicit_calls++; }
+
+#include "src/core/ndisc/nm-ndisc.h"
+#include "src/core/ndisc/nm-ndisc.c"
+
+typedef struct {
+    struct { int state; } ipdhcp_data_4;
+    struct { int state; } ipdhcp_data_6;
+    struct { NMNDisc *ndisc; } ipac6_data;
+    struct { struct { void *dnsmasq_manager; } v4; } ipshared_data_4;
+} NMDevicePrivate;
+
+typedef struct {
+    const char      *iface;
+    int              is_software;
+    int              wol;
+    int              state;
+    int              managed;
+    int              dhcp4_restarts;
+    int              dhcp6_restarts;
+    int              connectivity_checks;
+    int              unmanaged_calls;
+    int              state_changed_unmanaged;
+    NMDevicePrivate  priv;
 } NMDevice;
+
+#define NM_DEVICE_GET_PRIVATE(d) (&(d)->priv)
+
+static void _dev_ipdhcpx_restart(NMDevice *d, int af, gboolean force) {
+    (void) force;
+    if (af == AF_INET) d->dhcp4_restarts++;
+    if (af == AF_INET6) d->dhcp6_restarts++;
+}
+
+#include "src/core/devices/nm-device.c"
 
 typedef struct {
     void     *platform;
-    NMDevice *devices[4];
+    NMDevice *devices[5];
     int       count;
 } NMManagerPrivate;
 
@@ -786,10 +1004,7 @@ static int device_is_wake_on_lan(void *p, NMDevice *d) { (void) p; return d->wol
 static int nm_device_get_state(NMDevice *d) { return d->state; }
 static const char *nm_device_get_ip_iface(NMDevice *d) { return d->iface; }
 static int nm_device_get_managed(NMDevice *d, int flag) { (void) flag; return d->managed; }
-static void nm_device_update_dynamic_ip_setup(NMDevice *d, const char *reason) {
-    d->dynamic_ip_updates++;
-    d->last_update_reason = reason;
-}
+static void nm_device_check_connectivity_update_interval(NMDevice *d) { d->connectivity_checks++; }
 static void nm_device_set_unmanaged_by_flags(NMDevice *d, int f, int op, int r) {
     (void) f; (void) op; (void) r;
     d->unmanaged_calls++;
@@ -805,38 +1020,66 @@ static void nm_device_state_changed(NMDevice *d, int st, int r) {
 #include "src/core/nm-manager.c"
 
 int main(void) {
-    NMDevice wowlan_active = { .iface = "wlan0", .wol = 1, .state = NM_DEVICE_STATE_ACTIVATED, .managed = 1 };
+    NMNDisc host_ndisc = { .valid = 1, .priv = { .config = { .node_type = NM_NDISC_NODE_TYPE_HOST } } };
+    NMNDisc router_ndisc = { .valid = 1, .priv = { .config = { .node_type = NM_NDISC_NODE_TYPE_ROUTER } } };
+
+    NMDevice wowlan_active = {
+        .iface = "wlan0", .wol = 1, .state = NM_DEVICE_STATE_ACTIVATED, .managed = 1,
+        .priv = {
+            .ipdhcp_data_4 = { .state = NM_DEVICE_IP_STATE_DONE },
+            .ipdhcp_data_6 = { .state = NM_DEVICE_IP_STATE_DONE },
+            .ipac6_data = { .ndisc = &host_ndisc },
+        },
+    };
+    NMDevice wowlan_unmanaged = { .iface = "wlan2", .wol = 1, .state = NM_DEVICE_STATE_ACTIVATED, .managed = 0 };
     NMDevice wowlan_dropped = { .iface = "wlan1", .wol = 1, .state = NM_DEVICE_STATE_DISCONNECTED, .managed = 1 };
     NMDevice non_wol = { .iface = "eth0", .wol = 0, .state = NM_DEVICE_STATE_ACTIVATED, .managed = 1 };
     NMDevice sw = { .iface = "lo", .is_software = 1, .wol = 1, .state = NM_DEVICE_STATE_ACTIVATED, .managed = 1 };
 
-    NMManager m = { .priv = { .devices = { &wowlan_active, &wowlan_dropped, &non_wol, &sw }, .count = 4 } };
+    NMManager m = {
+        .priv = {
+            .devices = { &wowlan_active, &wowlan_unmanaged, &wowlan_dropped, &non_wol, &sw },
+            .count = 5,
+        },
+    };
     wake_loop_excerpt(&m);
 
-    /* Activated WoWLAN device stays activated and refreshes dynamic IP. */
+    /* Activated + managed WoWLAN device stays activated, restarts DHCPv4/v6,
+     * sends IPv6 router solicitation, and re-runs connectivity check. */
     assert(wowlan_active.managed == 1);
     assert(wowlan_active.unmanaged_calls == 0);
     assert(wowlan_active.state == NM_DEVICE_STATE_ACTIVATED);
-    assert(wowlan_active.dynamic_ip_updates == 1);
-    assert(strcmp(wowlan_active.last_update_reason, "wake up") == 0);
+    assert(wowlan_active.dhcp4_restarts == 1);
+    assert(wowlan_active.dhcp6_restarts == 1);
+    assert(host_ndisc.priv.solicit_calls == 1);
+    assert(wowlan_active.connectivity_checks == 1);
+
+    /* Router-mode NMNDisc ignores nm_ndisc_solicit(). */
+    nm_ndisc_solicit(&router_ndisc);
+    assert(router_ndisc.priv.solicit_calls == 0);
+
+    /* Activated but unmanaged WoWLAN device is NOT kept; transitions to UNMANAGED. */
+    assert(wowlan_unmanaged.unmanaged_calls == 1);
+    assert(wowlan_unmanaged.state == NM_DEVICE_STATE_UNMANAGED);
+    assert(wowlan_unmanaged.connectivity_checks == 0);
 
     /* Dropped-link WoWLAN device still takes the existing teardown path. */
     assert(wowlan_dropped.unmanaged_calls == 1);
     assert(wowlan_dropped.state == NM_DEVICE_STATE_UNMANAGED);
-    assert(wowlan_dropped.dynamic_ip_updates == 0);
+    assert(wowlan_dropped.connectivity_checks == 0);
 
     /* Non-WoWLAN and software devices are untouched by the WoWLAN keep branch. */
     assert(non_wol.unmanaged_calls == 0);
-    assert(non_wol.dynamic_ip_updates == 0);
+    assert(non_wol.connectivity_checks == 0);
     assert(sw.unmanaged_calls == 0);
-    assert(sw.dynamic_ip_updates == 0);
+    assert(sw.connectivity_checks == 0);
 
-    puts("PASS: 0101 Aurora WoWLAN wake retention");
+    puts("PASS: 0101 Aurora WoWLAN wake retention, SLAAC solicit, and connectivity refresh");
     return 0;
 }
 __TEST_0101__
 
-# 5. Behavioral harness for 0102 + 0103 (iwd scan wait, lifecycle fix, known-network retry)
+# 5. Behavioral harness for 0102 + 0103 (iwd scan wait/retry, unsolicited-connect guard, known-network retry)
 cat >"$scratch/test_0102_0103.c" <<'__TEST_0102_0103__'
 #include <assert.h>
 #include <stdbool.h>
@@ -848,13 +1091,18 @@ cat >"$scratch/test_0102_0103.c" <<'__TEST_0102_0103__'
 #define TRUE 1
 #define G_SOURCE_REMOVE FALSE
 #define G_DBUS_CALL_FLAGS_NONE 0
+#define G_MAXUINT32 UINT32_MAX
+#define NM_AUTOCONNECT_RETRIES_FOREVER G_MAXUINT32
 #define LOGD_DEVICE 1
 #define LOGD_WIFI 2
 #define NM_MAX(a, b) ((a) > (b) ? (a) : (b))
 #define NM_SET_OUT(p, v) do { if (p) *(p) = (v); } while (0)
+#define _LOGD(dom, fmt, ...) do { (void)(dom); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
 #define _LOGI(dom, fmt, ...) do { (void)(dom); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
 #define _LOGW(dom, fmt, ...) do { (void)(dom); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
 #define gs_free
+#define gs_unref_variant
+#define G_VARIANT_TYPE_STRING 1
 
 typedef int gboolean;
 typedef unsigned guint;
@@ -864,12 +1112,75 @@ typedef uint32_t guint32;
 typedef void *gpointer;
 typedef struct {} GObject;
 typedef struct {} GAsyncResult;
-typedef struct {} GDBusProxy;
 typedef struct {} GCancellable;
 typedef struct {} CList;
-typedef struct {} NMIwdManager;
 typedef struct {} NMManager;
 typedef struct {} NMActRequestGetSecretsCallId;
+
+typedef enum {
+    NM_IWD_NETWORK_SECURITY_OPEN = 0,
+    NM_IWD_NETWORK_SECURITY_PSK = 1,
+} NMIwdNetworkSecurity;
+
+typedef struct {
+    int         type;
+    const char *str;
+} GVariant;
+
+typedef struct {
+    GVariant *last_connected;
+} GDBusProxy;
+
+typedef struct {
+    const char          *name;
+    NMIwdNetworkSecurity security;
+} KnownNetworkId;
+
+typedef struct {
+    GDBusProxy *known_network;
+} KnownNetworkData;
+
+typedef struct {
+    const char      *name;
+    KnownNetworkData data;
+    int              present;
+} MockKnownEntry;
+
+typedef struct {
+    MockKnownEntry entries[4];
+    int            count;
+} GHashTable;
+
+typedef struct {
+    GHashTable *known_networks;
+} NMIwdManagerPrivate;
+
+typedef struct {
+    NMIwdManagerPrivate priv;
+} NMIwdManager;
+
+#define NM_IWD_MANAGER_GET_PRIVATE(m) (&(m)->priv)
+
+static KnownNetworkData *g_hash_table_lookup(GHashTable *ht, const KnownNetworkId *id) {
+    for (int i = 0; i < ht->count; i++) {
+        if (ht->entries[i].present && strcmp(ht->entries[i].name, id->name) == 0)
+            return &ht->entries[i].data;
+    }
+    return NULL;
+}
+static gboolean g_hash_table_contains(GHashTable *ht, const KnownNetworkId *id) {
+    return g_hash_table_lookup(ht, id) != NULL;
+}
+static GVariant *g_dbus_proxy_get_cached_property(GDBusProxy *p, const char *prop) {
+    if (p && strcmp(prop, "LastConnectedTime") == 0)
+        return p->last_connected;
+    return NULL;
+}
+static gboolean g_variant_is_of_type(const GVariant *v, int t) { return v && v->type == t; }
+static const char *g_variant_get_string(const GVariant *v, size_t *len) {
+    if (len) *len = strlen(v->str);
+    return v->str;
+}
 
 typedef enum {
     NM_DEVICE_STATE_UNMANAGED = 10,
@@ -898,7 +1209,11 @@ typedef enum {
 } NMActivationReason;
 
 typedef struct { int hidden; } NMSettingWireless;
-typedef struct { NMSettingWireless wireless; int known; } NMConnection;
+typedef struct {
+    NMSettingWireless    wireless;
+    const char          *ssid;
+    NMIwdNetworkSecurity security;
+} NMConnection;
 typedef struct { NMConnection conn; int has_ts; guint64 ts; } NMSettingsConnection;
 typedef struct {
     NMConnection         *applied;
@@ -916,6 +1231,8 @@ typedef struct {
     NMDeviceStateReason  last_failed_reason;
     int                  stage1_scheduled;
     int                  scans_started;
+    int                  disconnects_sent;
+    int                  assumed_calls;
 } NMDevice;
 
 typedef struct _NMDeviceIwd NMDeviceIwd;
@@ -925,13 +1242,21 @@ typedef struct _NMDeviceIwd NMDeviceIwd;
 #define NM_ACTIVE_CONNECTION(x) (x)
 #define NM_DBUS_OBJECT(x) (x)
 
+#include "src/core/devices/wifi/nm-iwd-manager.h"
+#include "src/core/devices/wifi/nm-iwd-manager.c"
+
 static gint64 mock_now_msec = 1000;
 static guint  next_timer_id = 1;
-static guint  active_timer_id = 0;
+static guint  wait_timer_id = 0;
+static guint  scan_retry_timer_id = 0;
 static guint  last_timeout_ms = 0;
-static gboolean (*active_timer_cb)(gpointer) = NULL;
-static gpointer active_timer_ud = NULL;
+static guint  last_retry_sec = 0;
+static gboolean (*wait_timer_cb)(gpointer) = NULL;
+static gpointer wait_timer_ud = NULL;
+static gboolean (*scan_retry_cb)(gpointer) = NULL;
+static gpointer scan_retry_ud = NULL;
 static guint32 mock_retries = 4;
+static int mock_scan_error = 0;
 static const char *test_dbus_error = NULL;
 static NMWifiAP dummy_ap = { .path = "/ap/1", .fake = 0 };
 static GDBusProxy dummy_station;
@@ -944,7 +1269,8 @@ static gboolean nm_streq0(const char *a, const char *b) {
 }
 static void nm_clear_g_source(guint *id) {
     if (*id) {
-        if (*id == active_timer_id) { active_timer_id = 0; active_timer_cb = NULL; }
+        if (*id == wait_timer_id) { wait_timer_id = 0; wait_timer_cb = NULL; }
+        if (*id == scan_retry_timer_id) { scan_retry_timer_id = 0; scan_retry_cb = NULL; }
         *id = 0;
     }
 }
@@ -952,10 +1278,17 @@ static void nm_clear_g_cancellable(GCancellable **c) { *c = NULL; }
 static GCancellable *g_cancellable_new(void) { return &dummy_cancellable; }
 static guint g_timeout_add(guint ms, gboolean (*cb)(gpointer), gpointer ud) {
     last_timeout_ms = ms;
-    active_timer_id = next_timer_id++;
-    active_timer_cb = cb;
-    active_timer_ud = ud;
-    return active_timer_id;
+    wait_timer_id = next_timer_id++;
+    wait_timer_cb = cb;
+    wait_timer_ud = ud;
+    return wait_timer_id;
+}
+static guint g_timeout_add_seconds(guint sec, gboolean (*cb)(gpointer), gpointer ud) {
+    last_retry_sec = sec;
+    scan_retry_timer_id = next_timer_id++;
+    scan_retry_cb = cb;
+    scan_retry_ud = ud;
+    return scan_retry_timer_id;
 }
 static void g_dbus_proxy_call(GDBusProxy *p, const char *m, void *a, int f, int t,
                               GCancellable *c, void (*cb)(GObject *, GAsyncResult *, gpointer),
@@ -963,6 +1296,14 @@ static void g_dbus_proxy_call(GDBusProxy *p, const char *m, void *a, int f, int 
     (void) p; (void) a; (void) f; (void) t; (void) c; (void) cb;
     if (strcmp(m, "Scan") == 0)
         NM_DEVICE(ud)->scans_started++;
+}
+static gboolean nm_wifi_connection_get_iwd_ssid_and_security(NMConnection *c,
+                                                             char **ssid,
+                                                             NMIwdNetworkSecurity *sec) {
+    if (!c || !c->ssid) return FALSE;
+    *ssid = (char *) c->ssid;
+    *sec = c->security;
+    return TRUE;
 }
 static NMDeviceState nm_device_get_state(NMDevice *d) { return d->state; }
 static NMActRequest *nm_device_get_act_request(NMDevice *d) { return d->req; }
@@ -982,7 +1323,6 @@ static gboolean nm_settings_connection_get_timestamp(NMSettingsConnection *sc, g
     if (ts) *ts = sc->ts;
     return TRUE;
 }
-static gboolean is_connection_known_network(NMIwdManager *m, NMConnection *c) { (void) m; return c->known; }
 static NMManager *nm_device_get_manager(NMDevice *d) { (void) d; return NULL; }
 static guint32 nm_manager_devcon_autoconnect_retries_get(NMManager *m, NMDevice *d, NMSettingsConnection *sc) {
     (void) m; (void) d; (void) sc;
@@ -999,8 +1339,9 @@ static NMWifiAP *nm_wifi_aps_find_first_compatible(CList *l, NMConnection *c) {
 }
 static gboolean nm_wifi_ap_get_fake(NMWifiAP *ap) { return ap ? ap->fake : FALSE; }
 static void set_current_ap(NMDeviceIwd *s, NMWifiAP *ap, gboolean f) { (void) s; (void) ap; (void) f; }
-static void send_disconnect(NMDeviceIwd *s) { (void) s; }
-static void assume_connection(NMDeviceIwd *s, NMWifiAP *ap) { (void) s; (void) ap; }
+static void send_disconnect(NMDeviceIwd *s) { NM_DEVICE(s)->disconnects_sent++; }
+static void assume_connection(NMDeviceIwd *s, NMWifiAP *ap) { (void) ap; NM_DEVICE(s)->assumed_calls++; }
+static void update_aps(NMDeviceIwd *s) { (void) s; }
 static void nm_device_recheck_auto_activate_schedule(NMDevice *d) { (void) d; }
 static void nm_device_recheck_available_connections(NMDevice *d) { (void) d; }
 static void nm_device_activate_schedule_stage1_device_prepare(NMDevice *d, gboolean sync) {
@@ -1024,27 +1365,57 @@ static void g_signal_handlers_disconnect_by_func(void *a, void (*b)(void), void 
     (void) a; (void) b; (void) c;
 }
 static void nm_device_iwd_set_dbus_object(NMDeviceIwd *s, void *o) { (void) s; (void) o; }
-static void scan_cb(GObject *s, GAsyncResult *r, gpointer u) { (void) s; (void) r; (void) u; }
 static void schedule_periodic_scan(NMDeviceIwd *s, gboolean init) { (void) s; (void) init; }
 static gboolean check_scanning_prohibited(NMDeviceIwd *s, gboolean p) { (void) s; (void) p; return FALSE; }
 
 #include "src/core/devices/wifi/nm-device-iwd.c"
 
 int main(void) {
-    NMDeviceIwd dev;
-    NMSettingsConnection sett_known = { .conn = { .wireless = { .hidden = 0 }, .known = 1 }, .has_ts = 1, .ts = 0 };
-    NMSettingsConnection sett_unknown = { .conn = { .wireless = { .hidden = 0 }, .known = 0 }, .has_ts = 1, .ts = 0 };
+    GVariant v_connected = { .type = G_VARIANT_TYPE_STRING, .str = "2027-01-02T00:00:00Z" };
+    GVariant v_empty = { .type = G_VARIANT_TYPE_STRING, .str = "" };
+    GDBusProxy proxy_connected = { .last_connected = &v_connected };
+    GDBusProxy proxy_untested_empty = { .last_connected = &v_empty };
+    GDBusProxy proxy_untested_none = { .last_connected = NULL };
+
+    GHashTable known_ht = {
+        .entries = {
+            { .name = "known-connected", .data = { .known_network = &proxy_connected }, .present = 1 },
+            { .name = "known-empty", .data = { .known_network = &proxy_untested_empty }, .present = 1 },
+            { .name = "known-none", .data = { .known_network = &proxy_untested_none }, .present = 1 },
+        },
+        .count = 3,
+    };
+    NMIwdManager mgr = { .priv = { .known_networks = &known_ht } };
+
+    NMSettingsConnection sett_known = {
+        .conn = { .wireless = { .hidden = 0 }, .ssid = "known-connected", .security = NM_IWD_NETWORK_SECURITY_PSK },
+        .has_ts = 1, .ts = 0,
+    };
+    NMSettingsConnection sett_untested_empty = {
+        .conn = { .wireless = { .hidden = 0 }, .ssid = "known-empty", .security = NM_IWD_NETWORK_SECURITY_PSK },
+        .has_ts = 1, .ts = 0,
+    };
+    NMSettingsConnection sett_untested_none = {
+        .conn = { .wireless = { .hidden = 0 }, .ssid = "known-none", .security = NM_IWD_NETWORK_SECURITY_PSK },
+        .has_ts = 1, .ts = 0,
+    };
+    NMSettingsConnection sett_unknown = {
+        .conn = { .wireless = { .hidden = 0 }, .ssid = "unknown-net", .security = NM_IWD_NETWORK_SECURITY_PSK },
+        .has_ts = 1, .ts = 0,
+    };
     NMActRequest req = {
         .applied = &sett_known.conn,
         .sett_conn = &sett_known,
         .reason = NM_ACTIVATION_REASON_AUTOCONNECT,
     };
     NMDeviceStateReason fail_reason = NM_DEVICE_STATE_REASON_NONE;
+    NMDeviceIwd dev;
 
-    /* --- 0102: initial-scan wait, AP arrival, timeout, and lifecycle cleanup --- */
+    /* --- 0102: initial-scan wait, AP arrival, timeout, scan retry, and lifecycle --- */
     memset(&dev, 0, sizeof(dev));
     dev.parent.state = NM_DEVICE_STATE_PREPARE;
     dev.parent.req = &req;
+    dev.priv.manager = &mgr;
     dev.priv.dbus_station_proxy = &dummy_station;
     dev.priv.can_scan = 1;
     mock_now_msec = 10000;
@@ -1057,16 +1428,58 @@ int main(void) {
     assert(dev.priv.ap_wait_deadline_msec == 25000);
     assert(last_timeout_ms == 15000);
 
-    /* AP arrives before deadline -> ap_wait_check cancels timer and reschedules stage 1. */
+    /* Transient Scan() error while waiting (even with iwd_autoconnect=1) -> schedules 1s retry. */
+    dev.priv.iwd_autoconnect = 1;
+    mock_scan_error = 1;
+    scan_cb(NULL, NULL, &dev);
+    assert(dev.priv.scan_requested == 0);
+    assert(dev.priv.ap_wait_scan_id != 0);
+    assert(last_retry_sec == 1);
+    assert(scan_retry_cb(scan_retry_ud) == G_SOURCE_REMOVE);
+    assert(dev.parent.scans_started == 2);
+
+    /* Busy scan completes without AP (even with iwd_autoconnect=1) -> schedules 1s retry. */
+    dev.priv.scan_requested = 0;
+    dev.priv.scanning = 1;
+    scanning_changed(&dev, FALSE);
+    assert(dev.priv.ap_wait_scan_id != 0);
+    assert(scan_retry_cb(scan_retry_ud) == G_SOURCE_REMOVE);
+    assert(dev.parent.scans_started == 3);
+
+    /* Station finishes disconnecting (can_scan FALSE -> TRUE) -> schedules 1s retry. */
+    dev.priv.scan_requested = 0;
+    set_can_scan(&dev, FALSE);
+    assert(dev.priv.ap_wait_scan_id == 0);
+    set_can_scan(&dev, TRUE);
+    assert(dev.priv.ap_wait_scan_id != 0);
+
+    /* Unsolicited iwd autoconnect while waiting -> disconnects instead of assume_connection(). */
+    state_changed(&dev, "connecting");
+    assert(dev.parent.disconnects_sent == 1);
+    assert(dev.parent.assumed_calls == 0);
+
+    /* AP arrives before deadline -> ap_wait_check clears BOTH wait and scan-retry timers. */
     mock_now_msec = 12000;
     mock_found_ap = &dummy_ap;
     get_ordered_networks_cb(NULL, NULL, &dev);
     assert(dev.priv.ap_wait_id == 0);
+    assert(dev.priv.ap_wait_scan_id == 0);
     assert(dev.parent.stage1_scheduled == 1);
+    /* Still guarded during the 1-tick gap before act_stage1_prepare runs. */
+    assert(dev.priv.ap_wait_deadline_msec != 0);
+    state_changed(&dev, "connecting");
+    assert(dev.parent.disconnects_sent == 2);
+    assert(dev.parent.assumed_calls == 0);
+
     assert(act_stage1_prepare(NM_DEVICE(&dev), &fail_reason) == NM_ACT_STAGE_RETURN_SUCCESS);
     assert(dev.priv.ap_wait_deadline_msec == 0);
 
+    /* Once not waiting, unsolicited iwd connect assumes normally. */
+    state_changed(&dev, "connecting");
+    assert(dev.parent.assumed_calls == 1);
+
     /* Timeout expiry -> fails with SSID_NOT_FOUND and clears deadline. */
+    dev.priv.iwd_autoconnect = 0;
     mock_found_ap = NULL;
     dev.priv.scan_requested = 0;
     dev.parent.stage1_scheduled = 0;
@@ -1074,27 +1487,25 @@ int main(void) {
     assert(act_stage1_prepare(NM_DEVICE(&dev), &fail_reason) == NM_ACT_STAGE_RETURN_POSTPONE);
     assert(dev.priv.ap_wait_deadline_msec == 45000);
     mock_now_msec = 45000;
-    assert(active_timer_cb(active_timer_ud) == G_SOURCE_REMOVE);
+    assert(wait_timer_cb(wait_timer_ud) == G_SOURCE_REMOVE);
     assert(dev.parent.stage1_scheduled == 1);
     assert(act_stage1_prepare(NM_DEVICE(&dev), &fail_reason) == NM_ACT_STAGE_RETURN_FAILURE);
     assert(fail_reason == NM_DEVICE_STATE_REASON_SSID_NOT_FOUND);
     assert(dev.priv.ap_wait_deadline_msec == 0);
 
     /* Lifecycle regression: cancellation while iwd Station.State == "disconnected"
-     * bypasses cleanup_association_attempt() in deactivate(); device_state_changed()
-     * leaving PREPARE must cancel ap_wait_id and reset ap_wait_deadline_msec so a
-     * later activation after >15s gets a fresh 15s wait instead of immediate failure.
-     */
+     * leaves PREPARE -> clears wait timer, scan retry timer, and deadline. */
     mock_now_msec = 50000;
     dev.priv.scan_requested = 0;
     dev.parent.state = NM_DEVICE_STATE_PREPARE;
     assert(act_stage1_prepare(NM_DEVICE(&dev), &fail_reason) == NM_ACT_STAGE_RETURN_POSTPONE);
-    assert(dev.priv.ap_wait_id != 0);
-    assert(dev.priv.ap_wait_deadline_msec == 65000);
+    scan_cb(NULL, NULL, &dev);
+    assert(dev.priv.ap_wait_id != 0 && dev.priv.ap_wait_scan_id != 0);
 
     device_state_changed(NM_DEVICE(&dev), NM_DEVICE_STATE_DISCONNECTED,
                          NM_DEVICE_STATE_PREPARE, NM_DEVICE_STATE_REASON_NONE);
     assert(dev.priv.ap_wait_id == 0);
+    assert(dev.priv.ap_wait_scan_id == 0);
     assert(dev.priv.ap_wait_deadline_msec == 0);
 
     mock_now_msec = 80000;
@@ -1109,7 +1520,7 @@ int main(void) {
     assert(dev.parent.stage1_scheduled == 0);
     assert(dev.priv.ap_wait_deadline_msec == 0);
 
-    /* Network add event wakes postponed stage 1 via ap_wait_check; cleanup and dispose clear timer. */
+    /* Network add event wakes postponed stage 1 via ap_wait_check; cleanup and dispose clear timers. */
     mock_now_msec = 100000;
     dev.parent.state = NM_DEVICE_STATE_PREPARE;
     dev.parent.stage1_scheduled = 0;
@@ -1124,29 +1535,35 @@ int main(void) {
     dev.priv.ap_wait_deadline_msec = 0;
     assert(act_stage1_prepare(NM_DEVICE(&dev), &fail_reason) == NM_ACT_STAGE_RETURN_POSTPONE);
     cleanup_association_attempt(&dev, FALSE);
-    assert(dev.priv.ap_wait_id == 0 && dev.priv.ap_wait_deadline_msec == 0);
+    assert(dev.priv.ap_wait_id == 0 && dev.priv.ap_wait_scan_id == 0 && dev.priv.ap_wait_deadline_msec == 0);
 
     assert(act_stage1_prepare(NM_DEVICE(&dev), &fail_reason) == NM_ACT_STAGE_RETURN_POSTPONE);
     dispose((GObject *)&dev);
-    assert(dev.priv.ap_wait_id == 0 && dev.priv.ap_wait_deadline_msec == 0);
+    assert(dev.priv.ap_wait_id == 0 && dev.priv.ap_wait_scan_id == 0 && dev.priv.ap_wait_deadline_msec == 0);
 
     /* Unknown hidden network takes add_new path immediately without postponing. */
-    NMSettingsConnection sett_hidden = { .conn = { .wireless = { .hidden = 1 }, .known = 0 } };
+    NMSettingsConnection sett_hidden = {
+        .conn = { .wireless = { .hidden = 1 }, .ssid = "hidden-new", .security = NM_IWD_NETWORK_SECURITY_PSK },
+    };
     req.applied = &sett_hidden.conn;
     req.sett_conn = &sett_hidden;
     assert(act_stage1_prepare(NM_DEVICE(&dev), &fail_reason) == NM_ACT_STAGE_RETURN_SUCCESS);
     assert(dev.priv.ap_wait_id == 0 && dev.priv.ap_wait_deadline_msec == 0);
 
+    (void) _nm_device_iwd_get_aps;
+    (void) is_ap_known_network;
     (void) initial_check_assume;
     (void) wifi_secrets_get_one;
     (void) schedule_periodic_scan;
     (void) check_scanning_prohibited;
 
-    /* --- 0103: zero-timestamp known network + transient connect retry --- */
+    /* --- 0103: zero-timestamp connected-known-network check + transient connect retry --- */
     assert(can_auto_connect(NM_DEVICE(&dev), &sett_known, NULL) == TRUE);
+    assert(can_auto_connect(NM_DEVICE(&dev), &sett_untested_empty, NULL) == FALSE);
+    assert(can_auto_connect(NM_DEVICE(&dev), &sett_untested_none, NULL) == FALSE);
     assert(can_auto_connect(NM_DEVICE(&dev), &sett_unknown, NULL) == FALSE);
 
-    /* AUTOCONNECT + known + !iwd_autoconnect + !secrets_requested + retries > 1 -> retry */
+    /* AUTOCONNECT + known + !iwd_autoconnect + !secrets_requested + finite retries > 1 -> retry */
     dev.priv.iwd_autoconnect = 0;
     dev.priv.secrets_requested = 0;
     dev.parent.req = &req;
@@ -1157,6 +1574,11 @@ int main(void) {
     test_dbus_error = "net.connman.iwd.Failed";
     network_connect_cb(NULL, NULL, &dev);
     assert(dev.parent.last_failed_reason == NM_DEVICE_STATE_REASON_SUPPLICANT_FAILED);
+
+    /* Infinite retries (autoconnect-retries=0 -> NM_AUTOCONNECT_RETRIES_FOREVER) -> NO_SECRETS */
+    mock_retries = NM_AUTOCONNECT_RETRIES_FOREVER;
+    network_connect_cb(NULL, NULL, &dev);
+    assert(dev.parent.last_failed_reason == NM_DEVICE_STATE_REASON_NO_SECRETS);
 
     /* Last retry (retries == 1) -> NO_SECRETS */
     mock_retries = 1;
@@ -1196,7 +1618,7 @@ int main(void) {
     network_connect_cb(NULL, NULL, &dev);
     assert(dev.parent.last_failed_reason == NM_DEVICE_STATE_REASON_NO_SECRETS);
 
-    puts("PASS: 0102/0103 Aurora iwd scan-wait, lifecycle cleanup, and known-network retry");
+    puts("PASS: 0102/0103 Aurora iwd scan-wait/retry, unsolicited-connect guard, and known-network retry");
     return 0;
 }
 __TEST_0102_0103__

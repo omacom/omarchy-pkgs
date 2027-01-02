@@ -12,30 +12,32 @@ stage 1 instead: request a scan (activation prohibits the periodic
 one) and run stage 1 again as soon as iwd lists a compatible network,
 or fail with SSID_NOT_FOUND after 15 seconds.
 
-Clear the wait timer and deadline whenever the device leaves
-NM_DEVICE_STATE_PREPARE (in addition to cleanup_association_attempt()
-and dispose()) and guard ap_wait_timeout_cb() against non-PREPARE
-states, because iwd's Station.State is still "disconnected" during
-stage 1 and deactivate() returns early before calling
-cleanup_association_attempt().
+- Clear wait timers and deadline whenever the device leaves
+  NM_DEVICE_STATE_PREPARE (as well as cleanup_association_attempt() and
+  dispose()) and guard ap_wait_timeout_cb() against non-PREPARE states,
+  because iwd's Station.State is still "disconnected" during stage 1.
+- Retry Station.Scan on a 1 s timer when an activation scan returns a
+  transient error, finishes without finding the AP, or can_scan becomes
+  true after a disconnect, even when iwd owns autoconnect.
+- Refuse unsolicited iwd autoconnect assumptions while waiting in PREPARE
+  for a requested activation (disconnecting iwd instead of letting
+  assume_connection() cancel the pending user join).
 ---
- src/core/devices/wifi/nm-device-iwd.c | 124 +++++++++++++++++++++++++++++++++-
- 1 file changed, 122 insertions(+), 2 deletions(-)
-
 diff --git a/src/core/devices/wifi/nm-device-iwd.c b/src/core/devices/wifi/nm-device-iwd.c
-index 94b9a7d..9a90444 100644
+index 94b9a7d..a5d6e91 100644
 --- a/src/core/devices/wifi/nm-device-iwd.c
 +++ b/src/core/devices/wifi/nm-device-iwd.c
-@@ -62,6 +62,8 @@ typedef struct {
+@@ -62,6 +62,9 @@ typedef struct {
      NMActRequestGetSecretsCallId *wifi_secrets_id;
      guint                         periodic_scan_id;
      guint                         periodic_update_id;
 +    guint                         ap_wait_id;
++    guint                         ap_wait_scan_id;
 +    gint64                        ap_wait_deadline_msec;
      bool                          enabled : 1;
      bool                          can_scan : 1;
      bool                          nm_autoconnect : 1;
-@@ -111,6 +113,15 @@ G_DEFINE_TYPE(NMDeviceIwd, nm_device_iwd, NM_TYPE_DEVICE)
+@@ -111,6 +114,15 @@ G_DEFINE_TYPE(NMDeviceIwd, nm_device_iwd, NM_TYPE_DEVICE)
  /*****************************************************************************/
  
  static void schedule_periodic_scan(NMDeviceIwd *self, gboolean initial_scan);
@@ -51,7 +53,7 @@ index 94b9a7d..9a90444 100644
  
  static gboolean check_scanning_prohibited(NMDeviceIwd *self, gboolean periodic);
  
-@@ -405,6 +416,8 @@ get_ordered_networks_cb(GObject *source, GAsyncResult *res, gpointer user_data)
+@@ -405,6 +417,8 @@ get_ordered_networks_cb(GObject *source, GAsyncResult *res, gpointer user_data)
  
          nm_device_recheck_available_connections(NM_DEVICE(self));
      }
@@ -60,7 +62,7 @@ index 94b9a7d..9a90444 100644
  }
  
  static void
-@@ -536,6 +549,7 @@ cleanup_association_attempt(NMDeviceIwd *self, gboolean disconnect)
+@@ -536,6 +550,7 @@ cleanup_association_attempt(NMDeviceIwd *self, gboolean disconnect)
      set_current_ap(self, NULL, TRUE);
      nm_clear_g_source(&priv->periodic_update_id);
      nm_clear_g_source(&priv->assumed_ac_timeout);
@@ -68,7 +70,28 @@ index 94b9a7d..9a90444 100644
  
      if (disconnect && priv->dbus_station_proxy)
          send_disconnect(self);
-@@ -2197,6 +2211,102 @@ initial_check_assume(NMDeviceIwd *self)
+@@ -1164,6 +1179,8 @@ _nm_device_iwd_get_aps(NMDeviceIwd *self)
+     return &NM_DEVICE_IWD_GET_PRIVATE(self)->aps_lst_head;
+ }
+ 
++static void ap_wait_schedule_scan_retry(NMDeviceIwd *self);
++
+ static void
+ scan_cb(GObject *source, GAsyncResult *res, gpointer user_data)
+ {
+@@ -1186,8 +1203,10 @@ scan_cb(GObject *source, GAsyncResult *res, gpointer user_data)
+      * scheduled when priv->scanning goes back to false.  On error,
+      * schedule a retry now.
+      */
+-    if (error && !priv->scanning)
++    if (error && !priv->scanning) {
+         schedule_periodic_scan(self, FALSE);
++        ap_wait_schedule_scan_retry(self);
++    }
+ }
+ 
+ static void
+@@ -2197,6 +2216,139 @@ initial_check_assume(NMDeviceIwd *self)
      assume_connection(self, ap);
  }
  
@@ -78,7 +101,55 @@ index 94b9a7d..9a90444 100644
 +    NMDeviceIwdPrivate *priv = NM_DEVICE_IWD_GET_PRIVATE(self);
 +
 +    nm_clear_g_source(&priv->ap_wait_id);
++    nm_clear_g_source(&priv->ap_wait_scan_id);
 +    priv->ap_wait_deadline_msec = 0;
++}
++
++static void
++ap_wait_request_scan(NMDeviceIwd *self)
++{
++    NMDeviceIwdPrivate *priv = NM_DEVICE_IWD_GET_PRIVATE(self);
++
++    if (!priv->dbus_station_proxy || !priv->can_scan || priv->scanning || priv->scan_requested)
++        return;
++
++    if (!priv->cancellable)
++        priv->cancellable = g_cancellable_new();
++    g_dbus_proxy_call(priv->dbus_station_proxy,
++                      "Scan",
++                      NULL,
++                      G_DBUS_CALL_FLAGS_NONE,
++                      -1,
++                      priv->cancellable,
++                      scan_cb,
++                      self);
++    priv->scan_requested = TRUE;
++}
++
++static gboolean
++ap_wait_scan_retry_cb(gpointer user_data)
++{
++    NMDeviceIwd        *self = user_data;
++    NMDeviceIwdPrivate *priv = NM_DEVICE_IWD_GET_PRIVATE(self);
++
++    priv->ap_wait_scan_id = 0;
++    if (!priv->ap_wait_id || nm_device_get_state(NM_DEVICE(self)) != NM_DEVICE_STATE_PREPARE)
++        return G_SOURCE_REMOVE;
++
++    ap_wait_request_scan(self);
++    return G_SOURCE_REMOVE;
++}
++
++static void
++ap_wait_schedule_scan_retry(NMDeviceIwd *self)
++{
++    NMDeviceIwdPrivate *priv = NM_DEVICE_IWD_GET_PRIVATE(self);
++
++    if (!priv->ap_wait_id || priv->ap_wait_scan_id || priv->scanning || priv->scan_requested
++        || !priv->can_scan)
++        return;
++
++    priv->ap_wait_scan_id = g_timeout_add_seconds(1, ap_wait_scan_retry_cb, self);
 +}
 +
 +static gboolean
@@ -114,6 +185,7 @@ index 94b9a7d..9a90444 100644
 +        return;
 +
 +    nm_clear_g_source(&priv->ap_wait_id);
++    nm_clear_g_source(&priv->ap_wait_scan_id);
 +    nm_device_activate_schedule_stage1_device_prepare(NM_DEVICE(self), FALSE);
 +}
 +
@@ -143,35 +215,23 @@ index 94b9a7d..9a90444 100644
 +        return NM_ACT_STAGE_RETURN_FAILURE;
 +    }
 +
-+    /* Scans are prohibited while activating, so request this one directly.
-+     * If iwd is busy (scanning or autoconnecting), its own scan results
-+     * trigger the recheck.
-+     */
-+    if (priv->dbus_station_proxy && priv->can_scan && !priv->scanning && !priv->scan_requested) {
-+        if (!priv->cancellable)
-+            priv->cancellable = g_cancellable_new();
-+        g_dbus_proxy_call(priv->dbus_station_proxy,
-+                          "Scan",
-+                          NULL,
-+                          G_DBUS_CALL_FLAGS_NONE,
-+                          -1,
-+                          priv->cancellable,
-+                          scan_cb,
-+                          self);
-+        priv->scan_requested = TRUE;
-+    }
-+
 +    nm_clear_g_source(&priv->ap_wait_id);
 +    priv->ap_wait_id = g_timeout_add((guint) NM_MAX(priv->ap_wait_deadline_msec - now, (gint64) 1),
 +                                     ap_wait_timeout_cb,
 +                                     self);
++
++    /* Scans are prohibited while activating, so request this one directly.
++     * If iwd is busy (scanning or disconnecting), scan_cb/scanning_changed/
++     * set_can_scan will retry on a 1 s backoff until the deadline expires.
++     */
++    ap_wait_request_scan(self);
 +    return NM_ACT_STAGE_RETURN_POSTPONE;
 +}
 +
  static NMActStageReturn
  act_stage1_prepare(NMDevice *device, NMDeviceStateReason *out_failure_reason)
  {
-@@ -2227,12 +2337,14 @@ act_stage1_prepare(NMDevice *device, NMDeviceStateReason *out_failure_reason)
+@@ -2227,12 +2379,14 @@ act_stage1_prepare(NMDevice *device, NMDeviceStateReason *out_failure_reason)
      ap_path = nm_active_connection_get_specific_object(NM_ACTIVE_CONNECTION(req));
      ap      = ap_path ? nm_wifi_ap_lookup_for_device(NM_DEVICE(self), ap_path) : NULL;
      if (ap) {
@@ -186,7 +246,7 @@ index 94b9a7d..9a90444 100644
          nm_active_connection_set_specific_object(NM_ACTIVE_CONNECTION(req),
                                                   nm_dbus_object_get_path(NM_DBUS_OBJECT(ap)));
          set_current_ap(self, ap, TRUE);
-@@ -2241,13 +2353,16 @@ act_stage1_prepare(NMDevice *device, NMDeviceStateReason *out_failure_reason)
+@@ -2241,13 +2395,16 @@ act_stage1_prepare(NMDevice *device, NMDeviceStateReason *out_failure_reason)
  
      /* In infrastructure mode the specific object should be set by now except
       * for a first-time connection to a hidden network.  If a hidden network is
@@ -205,7 +265,16 @@ index 94b9a7d..9a90444 100644
      /* If the user is trying to connect to an AP that NM doesn't yet know about
       * (hidden network or something) or starting a Hotspot, create a fake AP
       * from the security settings in the connection.  This "fake" AP gets used
-@@ -2620,6 +2735,9 @@ device_state_changed(NMDevice           *device,
+@@ -2607,6 +2764,8 @@ set_can_scan(NMDeviceIwd *self, gboolean can_scan)
+ 
+     if (!priv->iwd_autoconnect)
+         schedule_periodic_scan(self, TRUE);
++    if (can_scan)
++        ap_wait_schedule_scan_retry(self);
+ }
+ 
+ static void
+@@ -2620,6 +2779,9 @@ device_state_changed(NMDevice           *device,
      NMSettingWireless  *s_wireless;
      const char         *mode;
  
@@ -215,7 +284,34 @@ index 94b9a7d..9a90444 100644
      switch (new_state) {
      case NM_DEVICE_STATE_UNMANAGED:
          break;
-@@ -3479,6 +3597,7 @@ nm_device_iwd_network_add_remove(NMDeviceIwd *self, GDBusProxy *network, bool ad
+@@ -2872,6 +3034,12 @@ state_changed(NMDeviceIwd *self, const char *new_state)
+          * the secrets -- we record this fact and remain in NEED_AUTH.
+          */
+         if (!nm_connection) {
++            if (priv->ap_wait_id || priv->ap_wait_deadline_msec) {
++                _LOGD(LOGD_DEVICE | LOGD_WIFI,
++                      "IWD started an unsolicited connection while waiting for scan, disconnecting");
++                send_disconnect(self);
++                return;
++            }
+             _LOGD(LOGD_DEVICE | LOGD_WIFI, "This is a new connection, 'assuming' it");
+             assume_connection(self, ap);
+             return;
+@@ -2963,8 +3131,11 @@ scanning_changed(NMDeviceIwd *self, gboolean new_scanning)
+     if (!priv->scanning) {
+         update_aps(self);
+ 
+-        if (!priv->scan_requested && !priv->iwd_autoconnect)
+-            schedule_periodic_scan(self, FALSE);
++        if (!priv->scan_requested) {
++            if (!priv->iwd_autoconnect)
++                schedule_periodic_scan(self, FALSE);
++            ap_wait_schedule_scan_retry(self);
++        }
+     }
+ }
+ 
+@@ -3479,6 +3650,7 @@ nm_device_iwd_network_add_remove(NMDeviceIwd *self, GDBusProxy *network, bool ad
          ap_add_remove(self, TRUE, ap, recheck);
          g_object_unref(ap);
          priv->networks_changed |= !recheck;
@@ -223,7 +319,7 @@ index 94b9a7d..9a90444 100644
          return;
      }
  }
-@@ -3886,6 +4005,7 @@ dispose(GObject *object)
+@@ -3886,6 +4058,7 @@ dispose(GObject *object)
      NMDeviceIwdPrivate *priv = NM_DEVICE_IWD_GET_PRIVATE(self);
  
      nm_clear_g_cancellable(&priv->cancellable);
