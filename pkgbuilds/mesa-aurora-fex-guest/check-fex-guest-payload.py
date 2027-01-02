@@ -4,11 +4,17 @@ import argparse
 import json
 from pathlib import Path, PurePosixPath
 import re
+import shutil
 import stat
 import struct
+import subprocess
 import sys
+import tempfile
 
 LAYER = 'usr/share/guestos/aurora-fex-mesa-layer'
+LAYER_IMAGE = 'usr/share/guestos/aurora-fex-mesa-layer.erofs'
+EROFS_MAGIC = b'\xe2\xe1\xf5\xe0'
+EROFS_SUPER_OFFSET = 1024
 ARCHITECTURES = (
     ('x86_64-linux-gnu', 'x86_64', 'lib', 2, 62),
     ('i386-linux-gnu', 'i686', 'lib32', 1, 3),
@@ -83,6 +89,79 @@ class Payload:
             raise ValueError(f'{name}: expected little-endian ELF{bits} '
                              f'ET_DYN library for {arch}; invalid or wrong-architecture ELF header')
 
+    def elf_needed(self, name, elf_class):
+        """Return DT_NEEDED SONAMEs from PT_DYNAMIC, or None for header-only fixtures."""
+        data = self.file(name).read_bytes()
+        if elf_class == 2:
+            if len(data) < 64:
+                return None
+            e_phoff = struct.unpack_from('<Q', data, 32)[0]
+            e_phentsize, e_phnum = struct.unpack_from('<HH', data, 54)
+        else:
+            if len(data) < 52:
+                return None
+            e_phoff = struct.unpack_from('<I', data, 28)[0]
+            e_phentsize, e_phnum = struct.unpack_from('<HH', data, 42)
+        if e_phnum == 0 or e_phoff == 0 or e_phentsize == 0:
+            return None
+        loads = []
+        dyn = None
+        for idx in range(e_phnum):
+            off = e_phoff + idx * e_phentsize
+            if off + e_phentsize > len(data):
+                break
+            if elf_class == 2:
+                p_type, _p_flags, p_offset, p_vaddr, _p_paddr, p_filesz = struct.unpack_from('<IIQQQQ', data, off)
+            else:
+                p_type, p_offset, p_vaddr, _p_paddr, p_filesz = struct.unpack_from('<IIIII', data, off)
+            if p_type == 1:  # PT_LOAD
+                loads.append((p_vaddr, p_vaddr + p_filesz, p_offset))
+            elif p_type == 2:  # PT_DYNAMIC
+                dyn = (p_offset, p_filesz)
+        if dyn is None:
+            return None
+        dyn_off, dyn_sz = dyn
+        ent_fmt = '<qQ' if elf_class == 2 else '<iI'
+        ent_sz = struct.calcsize(ent_fmt)
+        needed_offs = []
+        strtab_vaddr = None
+        strtab_sz = None
+        pos = dyn_off
+        end = min(len(data), dyn_off + dyn_sz)
+        while pos + ent_sz <= end:
+            d_tag, d_val = struct.unpack_from(ent_fmt, data, pos)
+            pos += ent_sz
+            if d_tag == 0:  # DT_NULL
+                break
+            if d_tag == 1:  # DT_NEEDED
+                needed_offs.append(d_val)
+            elif d_tag == 5:  # DT_STRTAB
+                strtab_vaddr = d_val
+            elif d_tag == 10:  # DT_STRSZ
+                strtab_sz = d_val
+        if strtab_vaddr is None:
+            return []
+        strtab_off = None
+        for vstart, vend, poff in loads:
+            if vstart <= strtab_vaddr < vend:
+                strtab_off = poff + (strtab_vaddr - vstart)
+                break
+        if strtab_off is None:
+            if strtab_vaddr < len(data):
+                strtab_off = strtab_vaddr
+            else:
+                return []
+        strtab_end = min(len(data), strtab_off + strtab_sz) if strtab_sz is not None else len(data)
+        result = []
+        for noff in needed_offs:
+            start = strtab_off + noff
+            if start >= strtab_end:
+                continue
+            nul = data.find(b'\x00', start, strtab_end)
+            raw = data[start:nul if nul != -1 else strtab_end]
+            result.append(raw.decode('utf-8', errors='replace'))
+        return result
+
 
 def check_provider(payload):
     name = 'graphics_provider.json'
@@ -149,10 +228,32 @@ def validate_payload(root):
     check(check_provider)
     for _, arch, libdir, elf_class, machine in ARCHITECTURES:
         check(check_icd, arch, libdir, elf_class, machine)
-        for library in ('libdisplay-info.so.4', 'libEGL_mesa.so.0', 'libGLX_mesa.so.0',
+        for library in ('libEGL_mesa.so.0', 'libGLX_mesa.so.0',
                         'libgbm.so.1', 'gbm/dri_gbm.so', 'dri/aurora_dri.so',
                         'dri/asahi_dri.so', 'dri/zink_dri.so', 'dri/swrast_dri.so'):
             check(Payload.elf, f'usr/{libdir}/{library}', elf_class, machine)
+
+        def display_info(payload):
+            needed = payload.elf_needed(f'usr/{libdir}/libvulkan_aurora.so', elf_class)
+            required = sorted(
+                s for s in (needed or ())
+                if re.fullmatch(r'libdisplay-info\.so\.[0-9]+', s)
+            )
+            if required:
+                for soname in required:
+                    payload.elf(f'usr/{libdir}/{soname}', elf_class, machine)
+                return
+            directory = payload.path(f'usr/{libdir}')
+            libraries = sorted(
+                p for p in directory.glob('libdisplay-info.so.*')
+                if re.fullmatch(r'libdisplay-info\.so\.[0-9]+', p.name)
+            )
+            if not libraries:
+                raise ValueError(f'usr/{libdir}/libdisplay-info.so.*: missing packaged libdisplay-info library')
+            for library in libraries:
+                payload.elf(f'usr/{libdir}/{library.name}', elf_class, machine)
+
+        check(display_info)
 
         def gallium(payload):
             directory = payload.path(f'usr/{libdir}')
@@ -166,6 +267,28 @@ def validate_payload(root):
     return errors
 
 
+def validate_erofs_image(image_path: Path):
+    """Validate EROFS magic and extract into a temporary directory for payload checks."""
+    with image_path.open('rb') as stream:
+        stream.seek(EROFS_SUPER_OFFSET)
+        magic = stream.read(4)
+    if magic != EROFS_MAGIC:
+        raise ValueError(f'{LAYER_IMAGE}: invalid EROFS superblock magic (expected 0xE0F5E1E2)')
+    fsck = shutil.which('fsck.erofs')
+    if not fsck:
+        raise ValueError(f'{LAYER_IMAGE}: fsck.erofs is required to inspect packaged EROFS image')
+    with tempfile.TemporaryDirectory(prefix='fex-guest-erofs-') as tmpdir:
+        out_dir = Path(tmpdir) / 'layer'
+        proc = subprocess.run(
+            [fsck, f'--extract={out_dir}', str(image_path)],
+            capture_output=True, text=True, check=False,
+        )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).strip()
+            raise ValueError(f'{LAYER_IMAGE}: fsck.erofs extraction failed: {detail}')
+        return validate_payload(out_dir)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     roots = parser.add_mutually_exclusive_group(required=True)
@@ -175,12 +298,24 @@ def main(argv=None):
     try:
         if args.package_root is not None:
             package = Payload(args.package_root)
-            root = package.path(LAYER)
-            if root != package.root / LAYER:
-                raise ValueError(f'{LAYER}: package layer location must not be redirected by symlinks')
+            image_candidate = package.root / LAYER_IMAGE
+            legacy_candidate = package.root / LAYER
+            if image_candidate.exists() or image_candidate.is_symlink():
+                if image_candidate.is_symlink():
+                    raise ValueError(f'{LAYER_IMAGE}: package EROFS image must not be a symlink')
+                image = package.file(LAYER_IMAGE)
+                if image != image_candidate:
+                    raise ValueError(f'{LAYER_IMAGE}: package EROFS image location must not be redirected by symlinks')
+                errors = validate_erofs_image(image)
+            elif legacy_candidate.exists() or legacy_candidate.is_symlink():
+                root = package.path(LAYER)
+                if root != legacy_candidate:
+                    raise ValueError(f'{LAYER}: package layer location must not be redirected by symlinks')
+                errors = validate_payload(root)
+            else:
+                raise ValueError(f'{LAYER_IMAGE}: missing packaged EROFS image (and legacy {LAYER} absent)')
         else:
-            root = args.layer_root
-        errors = validate_payload(root)
+            errors = validate_payload(args.layer_root)
     except (OSError, ValueError) as error:
         errors = [str(error)]
     if errors:
