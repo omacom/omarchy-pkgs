@@ -266,6 +266,11 @@ only the rules are checked there.
 A package that fails the check comes off the fast ring; nothing else about it
 changes.
 
+A fast-ring package in the hourly group (`"auto_merge": true`) that replaces
+an Arch package follows the upstream release: `bin/check-shadowed` compares
+only `epoch:pkgver`, so an Arch rebuild of the same release needs no `pkgrel`
+bump. See [Shadowed packages](docs/upstream-sources.md#shadowed-packages).
+
 ## Maintainer tasks
 
 ### Republish a package

@@ -312,6 +312,8 @@ grep -qF "ghcr.io/archlinux/archlinux:base-devel" "$wf" ||
   fail "check-shadowed.yml must use ghcr.io/archlinux/archlinux:base-devel"
 ! grep -Eq "(^|[[:space:]])archlinux:base-devel" "$wf" ||
   fail "check-shadowed.yml must not reference Docker Hub archlinux:base-devel"
+grep -qF "helpers/upstream-watch.py" "$wf" ||
+  fail "check-shadowed.yml must check the whole tree when helpers/upstream-watch.py changes"
 grep -qF "./bin/check-shadowed -- " "$wf" ||
   fail "check-shadowed.yml must pass -- before package names"
 ! grep -Eq "./bin/check-shadowed.*--arch[[:space:]]+x86_64" "$wf" ||
@@ -326,3 +328,53 @@ printf 'pkgname=(decoy)\npkgver=99.0\npkgrel=1\narch=(x86_64 aarch64)\n' > "$T/d
 PATH="$T/decoy-path:$PATH" expect_rc 1 "local PKGBUILD wins over PKGBUILD on PATH" --arch x86_64 -- foo
 assert_has "[x86_64] foo shadows extra/foo with an older build: ours 1.0-1, extra 2.0-1" "real local PKGBUILD was sourced"
 pass "check-shadowed sources ./PKGBUILD rather than searching PATH"
+
+# 11. Hourly fast-ring recipes compare epoch:pkgver only; all others compare pkgrel too
+setup_clean_tree
+cp -a "$T/arch-mirror" "$T/arch-rebuilt"
+cp -a "$T/arm-mirror" "$T/arm-rebuilt"
+make_db "$T/arch-rebuilt/extra/os/x86_64/extra.db" gzip "foo 2.0-2" "epoch-pkg 1:1.0-2"
+make_db "$T/arm-rebuilt/aarch64/extra/extra.db" gzip "foo 2.0-2" "epoch-pkg 1:1.0-2"
+ARCH_MIRROR="$T/arch-rebuilt"
+ARM_MIRROR="$T/arm-rebuilt/aarch64"
+
+watch='"upstream": {"watch": {"npm": "foo"}}'
+fast="{\"source\": \"local\", \"release_ring\": \"fast\", \"auto_merge\": true, $watch}"
+metadata() { echo "$2" > "$T/pkgbuilds/$1/.omarchy/package.json"; }
+
+metadata foo "$fast"
+metadata epoch-pkg "$fast"
+expect_rc 0 "official rebuild of the same release passes" -- foo epoch-pkg
+assert_has "[x86_64] foo shadows extra/foo at the same upstream release (ours 2.0-1, extra 2.0-2)" "x86_64 same release msg"
+assert_has "[aarch64] epoch-pkg shadows extra/epoch-pkg at the same upstream release (ours 1:1.0-1, extra 1:1.0-2)" "aarch64 same release msg"
+
+metadata foo '{"source": "local", "release_ring": "fast", "auto_merge": true}'
+expect_rc 1 "untracked fast-ring recipe stays strict" -- foo
+assert_has "[x86_64] foo shadows extra/foo with an older build: ours 2.0-1, extra 2.0-2" "untracked fast-ring msg"
+touch "$T/pkgbuilds/foo/.omarchy/upstream.sh"
+expect_rc 0 "upstream.sh hook counts as tracking" -- foo
+rm "$T/pkgbuilds/foo/.omarchy/upstream.sh"
+
+for strict in \
+  "{\"source\": \"local\", \"release_ring\": \"fast\", $watch}" \
+  "{\"source\": \"local\", \"auto_merge\": true, $watch}" \
+  "{\"source\": \"local\", \"release_ring\": \"fast\", \"auto_merge\": true, \"sync\": false, $watch}"; do
+  metadata foo "$strict"
+  expect_rc 1 "strict comparison for $strict" -- foo
+  assert_has "[x86_64] foo shadows extra/foo with an older build: ours 2.0-1, extra 2.0-2" "strict msg for $strict"
+done
+
+metadata foo 'not json'
+expect_rc 1 "unreadable metadata stays strict" -- foo
+assert_has "[x86_64] foo: could not tell whether it follows the upstream release" "unreadable metadata msg"
+assert_has "[x86_64] foo shadows extra/foo with an older build: ours 2.0-1, extra 2.0-2" "unreadable metadata strict msg"
+
+recipe foo foo 1.9 5 "x86_64 aarch64"
+metadata foo "$fast"
+expect_rc 1 "older pkgver still fails" -- foo
+assert_has "[aarch64] foo shadows extra/foo with an older build: ours 1.9-5, extra 2.0-2" "older pkgver msg"
+recipe epoch-pkg epoch-pkg 1.0 1 "any"
+metadata epoch-pkg "$fast"
+expect_rc 1 "older epoch still fails" -- epoch-pkg
+assert_has "[x86_64] epoch-pkg shadows extra/epoch-pkg with an older build: ours 1.0-1, extra 1:1.0-2" "older epoch msg"
+pass "hourly fast-ring recipes ignore the official pkgrel and still fail on an older epoch:pkgver"
