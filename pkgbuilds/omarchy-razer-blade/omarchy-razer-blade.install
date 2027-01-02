@@ -1,0 +1,31 @@
+# Arch's systemd hook reloads rules on install and upgrade. On removal,
+# losing the uaccess tag also stops logind from updating the node's ACL.
+post_remove() {
+  [[ -S /run/udev/control ]] || return 0
+  systemd-detect-virt --chroot && return 0
+
+  local path node tags seat session uid acl
+  udevadm control --reload-rules || return 1
+  for path in /sys/class/hidraw/hidraw*; do
+    grep -qx 'HID_ID=0003:00001532:0000029E' "$path/device/uevent" 2>/dev/null || continue
+    node="/dev/${path##*/}"
+    tags=$(udevadm info -q property --property=CURRENT_TAGS --value "$path") || continue
+    [[ $tags == *:uaccess:* ]] || continue
+
+    seat=$(udevadm info -q property --property=ID_SEAT --value "$path") || continue
+    session=$(loginctl show-seat "${seat:-seat0}" -p ActiveSession --value) || return 1
+    [[ -n $session ]] || continue
+    uid=$(loginctl show-session "$session" -p User --value) || return 1
+    [[ $uid =~ ^[0-9]+$ ]] || return 1
+
+    udevadm trigger --action=change --settle "$path" || return 1
+    tags=$(udevadm info -q property --property=CURRENT_TAGS --value "$path") || continue
+    [[ $tags == *:uaccess:* || $tags == *:xaccess-* ]] && continue
+
+    # Keep other users, groups and the ACL mask intact.
+    acl=$(getfacl -cpnE "$node") || return 1
+    if grep -qx "user:$uid:rw-" <<< "$acl"; then
+      setfacl -n -x "u:$uid" "$node" || return 1
+    fi
+  done
+}
