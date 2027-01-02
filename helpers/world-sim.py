@@ -18,6 +18,7 @@ import io
 import json
 import lzma
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -430,16 +431,17 @@ def open_world(arch: str, src_dir: Path, dbdir: Path) -> tuple[WorldView, int]:
     return WorldView(arch, dbs), h
 
 
-def load_pkgbuild_metadata(pkgbuilds_dir: Path | None, *, explicit: bool = False) -> tuple[dict[str, list[str]], dict[str, list[str]], set[str]]:
+def load_pkgbuild_metadata(pkgbuilds_dir: Path | None, *, explicit: bool = False) -> tuple[dict[str, list[str]], dict[str, list[str]], set[str], dict[str, list[str]]]:
+    migration_packages: dict[str, list[str]] = {}
     rebuild_on: dict[str, list[str]] = {}
     lockstep: dict[str, list[str]] = {}
     rebuild_in_pr: set[str] = set()
     if not pkgbuilds_dir:
-        return rebuild_on, lockstep, rebuild_in_pr
+        return rebuild_on, lockstep, rebuild_in_pr, migration_packages
     if not pkgbuilds_dir.is_dir():
         if explicit:
             raise SimError(f"missing --pkgbuilds-dir: {pkgbuilds_dir}")
-        return rebuild_on, lockstep, rebuild_in_pr
+        return rebuild_on, lockstep, rebuild_in_pr, migration_packages
     for meta_path in sorted(pkgbuilds_dir.glob("*/.omarchy/package.json")):
         try:
             data = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -448,13 +450,23 @@ def load_pkgbuild_metadata(pkgbuilds_dir: Path | None, *, explicit: bool = False
         if not isinstance(data, dict):
             continue
         base = meta_path.parent.parent.name
+        if base == "omarchy":
+            declared = data.get("migration_packages", {})
+            if not isinstance(declared, dict):
+                raise SimError(f"migration_packages must be an object in {meta_path}")
+            package_spec = re.compile(r"[a-z0-9@][a-z0-9@._+-]*(?:(?:>=|<=|=|>|<)[^<=>\s]+)?")
+            for timestamp, specs in declared.items():
+                if (not timestamp.isdigit() or not isinstance(specs, list) or not specs
+                        or not all(isinstance(spec, str) and package_spec.fullmatch(spec) for spec in specs)):
+                    raise SimError(f"invalid migration_packages entry {timestamp} in {meta_path}")
+                migration_packages[timestamp] = specs
         if isinstance(data.get("rebuild_on"), list) and data["rebuild_on"]:
             rebuild_on[base] = [t for t in data["rebuild_on"] if isinstance(t, str) and t]
             if data.get("rebuild_in_pr") is True:
                 rebuild_in_pr.add(base)
         if isinstance(data.get("lockstep"), str) and data["lockstep"]:
             lockstep.setdefault(data["lockstep"], []).append(base)
-    return rebuild_on, lockstep, rebuild_in_pr
+    return rebuild_on, lockstep, rebuild_in_pr, migration_packages
 
 
 # --- Gate 1: Real libalpm installs & -Syu upgrades --------------------------
@@ -857,7 +869,7 @@ def _iter_files_archive(path: Path):
                     yield pkg, f.read()
 
 
-def _scan_files_dir(world: WorldView, d: Path) -> tuple[list[dict[str, Any]], set[str], dict[str, list[str]]]:
+def _scan_files_dir(world: WorldView, d: Path, migration_packages: dict[str, list[str]]) -> tuple[list[dict[str, Any]], set[str], dict[str, list[str]]]:
     om_paths: dict[bytes, list[str]] = {}
     raw_colls: list[tuple[str, str, str, str]] = []
     seen_om: set[tuple[str, str]] = set()
@@ -895,6 +907,22 @@ def _scan_files_dir(world: WorldView, d: Path) -> tuple[list[dict[str, Any]], se
 
     om = world.dbs["omarchy"]
     findings, seen = [], set()
+    # The file list comes from the candidate build. Older releases need only
+    # the prerequisites of migrations they actually ship.
+    for timestamp, specs in migration_packages.items():
+        path = f"usr/share/omarchy/migrations/{timestamp}.sh".encode()
+        if "omarchy" not in om_paths.get(path, ()):
+            continue
+        for spec in specs:
+            name, op, want = split_dep(spec)
+            have = world.version(name)
+            if have is None or not satisfies(have, op, want):
+                findings.append({
+                    "gate": "migration-package", "kind": "migration-package",
+                    "package": "omarchy", "version": world.version("omarchy"),
+                    "key": f"migration-package:{timestamp}:{spec}",
+                    "detail": f"Omarchy migration {timestamp} needs {spec}; destination has {have or 'no such package'}",
+                })
     for om_name, other_repo, other_name, fpath in raw_colls:
         if om_name not in om or other_name not in world.effective or world.effective[other_name][0] != other_repo:
             continue
@@ -1064,7 +1092,7 @@ def run_simulation(args: argparse.Namespace) -> int:
         raise SimError("--after-omarchy cannot be combined with --before-dir")
 
     alpm = _require_libalpm()
-    rebuild_on, lockstep_groups, rebuild_in_pr = load_pkgbuild_metadata(Path(args.pkgbuilds_dir) if args.pkgbuilds_dir else (ROOT / "pkgbuilds"), explicit=bool(args.pkgbuilds_dir))
+    rebuild_on, lockstep_groups, rebuild_in_pr, migration_packages = load_pkgbuild_metadata(Path(args.pkgbuilds_dir) if args.pkgbuilds_dir else (ROOT / "pkgbuilds"), explicit=bool(args.pkgbuilds_dir))
     repos = REPO_ORDER[args.arch]
     tmp_live: tempfile.TemporaryDirectory | None = None
     try:
@@ -1123,10 +1151,10 @@ def run_simulation(args: argparse.Namespace) -> int:
             before_profile_pkgs: set[str] = set()
             after_so, before_so, before_file_findings = {}, {}, []
             if has_files:
-                file_findings, profile_pkgs, after_so = _scan_files_dir(after, after_dir)
+                file_findings, profile_pkgs, after_so = _scan_files_dir(after, after_dir, migration_packages)
                 all_findings.extend(file_findings)
                 if has_before_files and before is not None and before_dir is not None:
-                    before_file_findings, before_profile_pkgs, before_so = _scan_files_dir(before, before_dir)
+                    before_file_findings, before_profile_pkgs, before_so = _scan_files_dir(before, before_dir, migration_packages)
 
             abi_cache: dict[tuple[str, bool], tuple[Any, Any, str]] = {}
             abi_f, abi_checked = gate_rebuild_abi(after, rebuild_on, profile_pkgs, pkg_dir=pkg_dir, pkg_base_urls=pkg_base_urls, skip_rebuild_abi=args.skip_rebuild_abi, abi_cache=abi_cache)
