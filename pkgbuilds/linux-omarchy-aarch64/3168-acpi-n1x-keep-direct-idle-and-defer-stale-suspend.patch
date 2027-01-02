@@ -1,0 +1,178 @@
+ACPI: keep platform-coordinated idle and reject stale P16 suspend
+
+Keep direct _LPI composition and acknowledgement distinct from coordinated
+admission. Preserve usable per-CPU drivers when another processor lacks an
+_LPI table. Do not retry a permanent absence or commit late LPS0 while a
+notification has made the coordinated hierarchy stale.
+---
+--- a/drivers/acpi/acpi_processor.c
++++ b/drivers/acpi/acpi_processor.c
+@@ -1277,6 +1277,25 @@
+ 	return true;
+ }
+ 
++/* The direct path retains the platform-coordinated ACPI composition rules. */
++static bool acpi_combine_direct_lpi_states(const struct acpi_lpi_state *local,
++					   const struct acpi_lpi_state *parent,
++					   struct acpi_lpi_state *result)
++{
++	if (parent->entry_method == ACPI_CSTATE_INTEGER && !parent->address)
++		return false; /* Autopromotable, not an explicit idle state. */
++	if (!acpi_processor_combine_lpi_states(local, parent, result))
++		return false;
++
++	result->min_residency = max(local->min_residency, parent->min_residency);
++	result->entry_method = local->entry_method;
++	result->bit_width = local->bit_width;
++	result->bit_offset = local->bit_offset;
++	result->access_size = local->access_size;
++	result->arch_flags = parent->arch_flags;
++	return true;
++}
++
+ static unsigned int flatten_lpi_states(acpi_handle handle,
+ 				       struct acpi_lpi_state *lpi_states,
+ 				       unsigned int state_count,
+@@ -1309,7 +1328,7 @@
+ 			if (parent_lpi->index > local_lpi->enable_parent_state)
+ 				continue;
+ 
+-			if (!acpi_processor_combine_lpi_states(local_lpi,
++			if (!acpi_combine_direct_lpi_states(local_lpi,
+ 							       parent_lpi,
+ 							       flpi))
+ 				continue;
+@@ -1362,7 +1381,7 @@
+ 	int ret;
+ 
+ 	if (!osc_pc_lpi_support_confirmed &&
+-	    !osc_os_lpi_support_confirmed)
++	    (!cb || !osc_os_lpi_support_confirmed))
+ 		return -EOPNOTSUPP;
+ 
+ 	curr = &info[0];
+--- a/drivers/acpi/processor_idle.c
++++ b/drivers/acpi/processor_idle.c
+@@ -189,6 +189,12 @@
+ 	return READ_ONCE(n1x_coordinated_gate_allowed) &&
+ 		READ_ONCE(acpi_lpi_lifecycle) == ACPI_LPI_COORDINATED &&
+ 		READ_ONCE(acpi_lpi_system_sleep);
++}
++
++bool acpi_processor_n1x_s2idle_ready(void)
++{
++	return acpi_processor_n1x_s2idle_active() &&
++	       !READ_ONCE(acpi_lpi_rebuild_pending);
+ }
+ #endif
+ 
+@@ -2732,6 +2738,9 @@
+ 		if (!data || !data->base_map_entry)
+ 			return;
+ 		count = data->leaf_lpi_count;
++	} else if (data && data->n1x_private && !osc_pc_lpi_support_confirmed) {
++		/* WFI remains valid until OSI is enabled, even without PCLPI. */
++		count = 1;
+ 	}
+ 
+ 	for (i = 0; i < count && i < CPUIDLE_STATE_MAX; i++) {
+@@ -3618,12 +3627,10 @@
+ 		if (!pr)
+ 			continue;
+ 
+-		if (!pr->flags.power_setup_done || !pr->flags.power ||
+-		    !per_cpu(acpi_cpuidle_device, cpu) ||
+-		    !acpi_idle_driver_is_registered(cpu))
+-			return false;
+-
+-		found = true;
++		if (pr->flags.power_setup_done && pr->flags.power &&
++		    per_cpu(acpi_cpuidle_device, cpu) &&
++		    acpi_idle_driver_is_registered(cpu))
++			found = true;
+ 	}
+ 
+ 	return found;
+@@ -3748,9 +3755,9 @@
+ 
+ 	spin_lock_irqsave(&acpi_lpi_rebuild_request_lock, flags);
+ 	retry = !acpi_lpi_rebuild_shutdown &&
+-		(ret || generation != acpi_lpi_rebuild_generation);
++		(acpi_lpi_retryable_error(ret) || generation != acpi_lpi_rebuild_generation);
+ 	if (retry) {
+-		retry_delay = ret ? msecs_to_jiffies(1000) : 0;
++		retry_delay = acpi_lpi_retryable_error(ret) ? msecs_to_jiffies(1000) : 0;
+ 		mod_delayed_work(system_wq, &acpi_lpi_rebuild_work,
+ 				 retry_delay);
+ 	} else {
+@@ -3825,15 +3832,16 @@
+ 
+ 		if (pr != first_pr) {
+ 			ret = acpi_processor_get_power_info(pr);
++			if (ret == -ENOMEM || (ret && per_cpu(acpi_idle_data, cpu)))
++				goto unregister;
+ 			if (ret)
+-				goto unregister;
++				continue;
+ 			pr->flags.power_setup_done = 1;
+ 		}
+ 
+-		if (!pr->flags.power || !pr->flags.has_lpi) {
+-			ret = -ENODEV;
+-			goto unregister;
+-		}
++		/* A missing table must not remove other CPUs' direct idle. */
++		if (!pr->flags.power || !pr->flags.has_lpi)
++			continue;
+ 
+ 		drv = kzalloc_obj(*drv);
+ 		if (!drv) {
+--- a/drivers/soc/mediatek/power_wrap/power_wrap_lps0.c
++++ b/drivers/soc/mediatek/power_wrap/power_wrap_lps0.c
+@@ -143,6 +143,9 @@
+ 	    lps0->functions != 0x3f8 || !acpi_processor_n1x_s2idle_active())
+ 		return 0;
+ 
++	if (!acpi_processor_n1x_s2idle_ready())
++		return -EBUSY;
++
+ 	lps0->late_cycle = true;
+ 	lps0->attempted = true;
+ 	/* AML may change state even if evaluating an entry method fails. */
+@@ -162,7 +165,9 @@
+ 
+ 	/* Dispatch the delayed EC event before suspend_device_irqs(). */
+ 	msleep(3000);
+-	return 0;
++	if (acpi_processor_n1x_s2idle_ready())
++		return 0;
++	ret = -EBUSY;
+ 
+ restore:
+ 	/* A failed late callback does not receive resume_early(). */
+@@ -197,6 +202,9 @@
+ {
+ 	struct pwrap_driver_data *priv = dev_get_drvdata(dev);
+ 
++	if (priv->lps0 && priv->lps0->late_cycle &&
++	    !acpi_processor_n1x_s2idle_ready())
++		return -EBUSY;
+ 	if (priv->lps0 && !priv->lps0->late_cycle)
+ 		pwrap_lps0_prepare(priv->lps0);
+ 	return 0;
+--- a/include/acpi/processor.h
++++ b/include/acpi/processor.h
+@@ -506,8 +506,13 @@
+ 
+ #if IS_BUILTIN(CONFIG_ACPI_PROCESSOR) && defined(CONFIG_ACPI_PROCESSOR_IDLE)
+ bool acpi_processor_n1x_s2idle_active(void);
++bool acpi_processor_n1x_s2idle_ready(void);
+ #else
+ static inline bool acpi_processor_n1x_s2idle_active(void)
++{
++	return false;
++}
++static inline bool acpi_processor_n1x_s2idle_ready(void)
+ {
+ 	return false;
+ }
