@@ -8,19 +8,20 @@
    - Upstream Arch Linux `extra/gstreamer` test patch disabling known chroot-flaky GStreamer tests.
 2. `0001-codecs-vp9-error-on-unsupported-inter-frame-resize.patch`:
    - Modifies `subprojects/gst-plugins-bad/gst-libs/gst/codecs/gstvp9decoder.c` (`gst_vp9_decoder_handle_frame()`).
-   - When a stateless hardware decoder reports `!priv->support_non_kf_change` (for example Apple Silicon AVD via `v4l2slvp9dec` / `libva-v4l2-request-avd`) and encounters a non-keyframe VP9 format/resolution change (`!frame_hdr.show_existing_frame && gst_vp9_decoder_is_format_change()`), drains buffered frames, propagates non-`GST_FLOW_OK` drain status, posts `GST_ELEMENT_ERROR (STREAM, FORMAT, "VP9 format change requires a keyframe")`, and returns `GST_FLOW_ERROR`.
-   - Without this patch, `gstvp9decoder` silently drops frames and returns `GST_FLOW_OK`, causing hardware VP9 playback to stall on adaptive resolution changes instead of letting `decodebin` / players fall back to software decoding.
+   - When a stateless hardware decoder reports `!priv->support_non_kf_change` (for example Apple Silicon AVD via `v4l2slvp9dec` / `libva-v4l2-request-avd`) and encounters a non-keyframe VP9 format/resolution change (`!frame_hdr.show_existing_frame && gst_vp9_decoder_is_format_change()`), drains valid buffered frames, propagates non-`GST_FLOW_OK` drain status, posts `GST_ELEMENT_ERROR (STREAM, FORMAT, "VP9 format change requires a keyframe")`, and returns `GST_FLOW_ERROR`.
+   - Without this patch, stock `gstvp9decoder` silently drops frames and returns `GST_FLOW_OK`, resuming only if a subsequent keyframe arrives or completing with a truncated `EOS` (`exit 0`) when no later keyframe exists. With this patch, ordinary `playbin`/`decodebin` pipelines that abort on `GST_MESSAGE_ERROR` stop playback at an unsupported inter-frame resize instead of silently dropping frames until a later keyframe, while pipeline owners and applications that handle `GST_STREAM_ERROR_FORMAT` can explicitly react (for example by retrying with a software decoder) instead of seeing silent truncation.
 
 ## Split package scope and dependencies
 
 - Arch Linux ARM's `gst-plugins-bad`, `gst-plugin-gtk`, `gst-plugin-hip`, `gst-plugin-va`, and `gst-devtools` all declare an exact `gst-plugins-bad-libs=$pkgver-$pkgrel` dependency, so all six split packages are shadowed together with `gst-plugins-bad-libs=$pkgver-$pkgrel`.
-- Unmodified GStreamer sibling packages (`gstreamer`, `gst-plugins-base-libs`, `gst-devtools-libs`, `gst-rtsp-server`) stay on stock Arch Linux ARM (`>=$pkgver` dependencies and listed in `.omarchy/package.json` `rebuild_on` so `sync-rebuilds` rebuilds this recipe in step with ALARM GStreamer updates).
+- Unmodified GStreamer sibling packages (`gstreamer`, `gst-plugins-base-libs`, `gst-devtools-libs`, `gst-rtsp-server`) stay on stock Arch Linux ARM (`>=$pkgver` dependencies and listed in `.omarchy/package.json` `rebuild_on` alongside `python`, since `gst-devtools` installs `usr/lib/python*/site-packages/GstDebugViewer`, so `sync-rebuilds` rebuilds this recipe in step with ALARM GStreamer and Python minor-version updates).
+- `gst-plugin-va` retains upstream Arch Linux ARM's `replaces=('gstreamer-vaapi<=1.26.10-5')` and `conflicts=('gstreamer-vaapi<=1.26.10-5')` metadata (approved in `release/owners.json`). On `pacman -Syu`, any system still holding legacy `gstreamer-vaapi<=1.26.10-5` will be prompted to replace it with `gst-plugin-va` (defaulting to yes); `gst-plugin-va` ships the modern `va*` elements and does not ship legacy `vaapi*` elements, matching Arch Linux ARM's `extra/gst-plugin-va 1.28.10-3`.
 - Unused monorepo subprojects not packaged here (`ugly`, `libav`, `ges`, `python`, `qt5`, `qt6`, `opencv`, `wpe`) are disabled in `meson_options`.
 
 ## Non-Apple aarch64 impact
 
 - Stateless VP9 decoders that advertise `support_non_kf_change == TRUE`, keyframe resolution changes, `show_existing_frame` frames, and constant-format inter-frames follow the unmodified path.
-- Any stateless VP9 decoder on `aarch64` that cannot handle non-keyframe resolution changes gets a clean `GST_FLOW_ERROR` fallback signal instead of indefinite frame drops.
+- Stateless VP9 decoders on `aarch64` with `support_non_kf_change == FALSE` report `GST_ELEMENT_ERROR (STREAM, FORMAT)` and `GST_FLOW_ERROR` on unsupported inter-frame resizes after draining valid prefix frames; ordinary `playbin` pipelines halt on that error rather than silently dropping frames until a later keyframe, while applications handling `GST_STREAM_ERROR_FORMAT` receive an explicit signal instead of silent truncation.
 - Installed libraries, plugins, GIR/typelib metadata, pkg-config files, and tools match Arch Linux ARM's split manifests for all six packages.
 
 ## Retirement
