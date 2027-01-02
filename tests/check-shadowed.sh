@@ -348,6 +348,7 @@ assert_has "[aarch64] epoch-pkg shadows extra/epoch-pkg at the same upstream rel
 
 metadata foo '{"source": "local", "release_ring": "fast", "auto_merge": true}'
 expect_rc 1 "untracked fast-ring recipe stays strict" -- foo
+assert_has "[x86_64] foo shadows extra/foo with an older build: ours 2.0-1, extra 2.0-2" "untracked fast-ring msg"
 touch "$T/pkgbuilds/foo/.omarchy/upstream.sh"
 expect_rc 0 "upstream.sh hook counts as tracking" -- foo
 rm "$T/pkgbuilds/foo/.omarchy/upstream.sh"

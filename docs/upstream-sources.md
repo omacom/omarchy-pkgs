@@ -63,7 +63,7 @@ time cannot bypass a configured hold.
 
 A recipe listed in `release/shadowed-packages.txt` replaces the package Arch or Arch Linux ARM ships under the same name. `bin/check-shadowed` fails when the official build is newer, and the sync refuses an update whose `epoch:pkgver` is behind the official one.
 
-- **Hourly fast-ring recipes** (`"release_ring": "fast"`, `"auto_merge": true`, and an upstream watch or hook) follow the upstream release. Only `epoch:pkgver` is compared, so an official rebuild of the same release needs no action here, and a new release resets `pkgrel` to 1. Someone who installed the official build of that release keeps it until the next release, or until a channel switch or `omarchy refresh pacman` moves them to ours. To move them at once when adding such a recipe, set its first `pkgrel` above the official one.
+- **Hourly fast-ring recipes** (`"release_ring": "fast"`, `"auto_merge": true`, and an upstream watch or hook) follow the upstream release. Only `epoch:pkgver` is compared, so an official rebuild of the same release needs no action here, and a new release resets `pkgrel` to 1. Someone who installed the official build of that release keeps it until the next release. When the two `pkgrel` values differ, a channel switch or `omarchy refresh pacman` also moves them to ours. To move them at once when adding such a recipe, set its first `pkgrel` above the official one.
 - **Every other shadowed recipe**, including one held with `"sync": false`, is compared on the full version. The sync lifts its `pkgrel` above the official build of the same `epoch:pkgver`, and a later official rebuild needs a `pkgrel` bump by hand.
 
 ## Branch watches
