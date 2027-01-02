@@ -112,7 +112,8 @@ rm "$fixture/etc/sysctl.d/90-omarchy-arp.conf"
 # The aarch64 packages also reach Apple Silicon Macs, whose initramfs needs the
 # asahi hook. Source mkinitcpio.conf and the drop-ins in mkinitcpio's order and
 # compare the resulting HOOKS for each kind of aarch64 install. Aurora Macs use
-# omarchy-mac-boot's real 90-94 fragments (omacom/omarchy-mac ff7ce0d4d).
+# omarchy-mac-boot's 90-omarchy-mac.conf from omacom/omarchy-mac-pkgs 645f5a4
+# and the 91-94 fragments from omacom/omarchy-mac ff7ce0d4d.
 package_aarch64() {
   local recipe=$1 source_tree=$2 out=$3
   (
