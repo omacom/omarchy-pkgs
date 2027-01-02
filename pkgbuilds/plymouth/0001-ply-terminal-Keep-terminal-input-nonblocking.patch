@@ -18,11 +18,16 @@ write semantics.
 
 Close both descriptors on disconnect and defer reopening until the
 old event source has been removed, avoiding descriptor reuse while
-that source is still being dispatched.
+that source is still being dispatched. Register the drm and
+frame-buffer renderer terminal callbacks through
+ply_terminal_watch_for_input() so they share ply_terminal's nonblocking
+watch, survive delayed terminal reopen after hangup, and never leave a
+dangling fd watch pointer for close_input_source().
 
-Add a PTY test for stale readiness, canonical-mode input, independent
-output flags, close/reopen cleanup, and renderer terminal reads after
-the PTY is drained between readiness and read().
+Add PTY tests for stale readiness, canonical-mode input, independent
+output flags, close/reopen cleanup, renderer terminal reads after the
+PTY is drained between readiness and read(), and renderer input
+recovery and teardown across terminal hangup and delayed reopen.
 ---
 diff --git a/src/libply-splash-core/ply-keyboard.c b/src/libply-splash-core/ply-keyboard.c
 index dc19f5c..4eea8ca 100644
@@ -47,7 +52,7 @@ index dc19f5c..4eea8ca 100644
          if (terminal_fd < 0 || !ply_terminal_is_open (keyboard->provider.if_terminal->terminal)) {
                  ply_trace ("terminal associated with keyboard isn't open");
 diff --git a/src/libply-splash-core/ply-terminal.c b/src/libply-splash-core/ply-terminal.c
-index 1a9ec35..ba59810 100644
+index 1a9ec35..c4ba29b 100644
 --- a/src/libply-splash-core/ply-terminal.c
 +++ b/src/libply-splash-core/ply-terminal.c
 @@ -81,6 +81,7 @@ struct _ply_terminal
@@ -66,14 +71,19 @@ index 1a9ec35..ba59810 100644
          terminal->vt_number = -1;
          terminal->initial_vt_number = -1;
          terminal->keymap = keymap;
-@@ -429,10 +431,19 @@ on_tty_disconnected (ply_terminal_t *terminal)
+@@ -429,10 +431,23 @@ on_tty_disconnected (ply_terminal_t *terminal)
  {
          ply_trace ("tty disconnected (fd %d)", terminal->fd);
          terminal->fd_watch = NULL;
-+        close (terminal->input_fd);
-+        terminal->input_fd = -1;
-+        close (terminal->fd);
-         terminal->fd = -1;
+-        terminal->fd = -1;
++        if (terminal->input_fd >= 0) {
++                close (terminal->input_fd);
++                terminal->input_fd = -1;
++        }
++        if (terminal->fd >= 0) {
++                close (terminal->fd);
++                terminal->fd = -1;
++        }
          terminal->number_of_reopen_tries = 0;
  
 -        ply_terminal_reopen_device (terminal);
@@ -87,7 +97,7 @@ index 1a9ec35..ba59810 100644
  }
  
  bool
-@@ -597,10 +608,26 @@ ply_terminal_open_device (ply_terminal_t *terminal)
+@@ -597,10 +612,26 @@ ply_terminal_open_device (ply_terminal_t *terminal)
          assert (terminal != NULL);
          assert (terminal->name != NULL);
          assert (terminal->fd < 0);
@@ -114,7 +124,7 @@ index 1a9ec35..ba59810 100644
          if (terminal->fd < 0) {
                  ply_trace ("Unable to open terminal device '%s': %m", terminal->name);
  
-@@ -620,7 +647,7 @@ ply_terminal_open_device (ply_terminal_t *terminal)
+@@ -620,7 +651,7 @@ ply_terminal_open_device (ply_terminal_t *terminal)
  
          ply_set_fd_as_blocking (terminal->fd);
  
@@ -123,7 +133,7 @@ index 1a9ec35..ba59810 100644
                                                        PLY_EVENT_LOOP_FD_STATUS_HAS_DATA,
                                                        (ply_event_handler_t) on_tty_input,
                                                        (ply_event_handler_t) on_tty_disconnected,
-@@ -686,6 +713,12 @@ ply_terminal_get_fd (ply_terminal_t *terminal)
+@@ -686,6 +717,12 @@ ply_terminal_get_fd (ply_terminal_t *terminal)
          return terminal->fd;
  }
  
@@ -136,7 +146,7 @@ index 1a9ec35..ba59810 100644
  bool
  ply_terminal_is_vt (ply_terminal_t *terminal)
  {
-@@ -714,6 +747,11 @@ ply_terminal_close (ply_terminal_t *terminal)
+@@ -714,6 +751,11 @@ ply_terminal_close (ply_terminal_t *terminal)
  
          terminal->is_open = false;
  
@@ -148,16 +158,24 @@ index 1a9ec35..ba59810 100644
          ply_terminal_stop_watching_for_vt_changes (terminal);
  
          ply_trace ("restoring color palette");
-@@ -733,6 +771,8 @@ ply_terminal_close (ply_terminal_t *terminal)
+@@ -733,8 +775,14 @@ ply_terminal_close (ply_terminal_t *terminal)
          ply_trace ("setting buffered input");
          ply_terminal_set_buffered_input (terminal);
  
-+        close (terminal->input_fd);
-+        terminal->input_fd = -1;
-         close (terminal->fd);
-         terminal->fd = -1;
+-        close (terminal->fd);
+-        terminal->fd = -1;
++        if (terminal->input_fd >= 0) {
++                close (terminal->input_fd);
++                terminal->input_fd = -1;
++        }
++        if (terminal->fd >= 0) {
++                close (terminal->fd);
++                terminal->fd = -1;
++        }
  }
-@@ -880,11 +920,9 @@ ply_terminal_free (ply_terminal_t *terminal)
+ 
+ int
+@@ -880,11 +928,9 @@ ply_terminal_free (ply_terminal_t *terminal)
                                                         ply_terminal_detach_from_event_loop,
                                                         terminal);
  
@@ -185,56 +203,187 @@ index 8536f4a..7d4da93 100644
  bool ply_terminal_is_open (ply_terminal_t *terminal);
  bool ply_terminal_is_active (ply_terminal_t *terminal);
 diff --git a/src/plugins/renderers/drm/plugin.c b/src/plugins/renderers/drm/plugin.c
-index 52c9c16..54b6262 100644
+index 52c9c16..47780f9 100644
 --- a/src/plugins/renderers/drm/plugin.c
 +++ b/src/plugins/renderers/drm/plugin.c
-@@ -1839,7 +1839,9 @@ on_terminal_key_event (ply_renderer_input_source_t *input_source)
+@@ -93,7 +93,7 @@ struct _ply_renderer_head
+ struct _ply_renderer_input_source
+ {
+         ply_renderer_backend_t             *backend;
+-        ply_fd_watch_t                     *terminal_input_watch;
++        bool                                is_watching_terminal_input;
+         ply_list_t                         *input_devices;
+ 
+         ply_buffer_t                       *key_buffer;
+@@ -173,8 +173,6 @@ struct _ply_renderer_backend
+ ply_renderer_plugin_interface_t *ply_renderer_backend_get_interface (void);
+ 
+ static bool using_input_device (ply_renderer_input_source_t *backend);
+-static bool open_input_source (ply_renderer_backend_t      *backend,
+-                               ply_renderer_input_source_t *input_source);
+ static void flush_head (ply_renderer_backend_t *backend,
+                         ply_renderer_head_t    *head);
+ 
+@@ -1831,15 +1829,18 @@ get_input_source (ply_renderer_backend_t *backend)
+ }
+ 
+ static void
+-on_terminal_key_event (ply_renderer_input_source_t *input_source)
++on_terminal_key_event (void           *user_data,
++                       ply_terminal_t *terminal)
+ {
+-        ply_renderer_backend_t *backend = input_source->backend;
++        ply_renderer_input_source_t *input_source = user_data;
+         int terminal_fd;
+ 
          if (using_input_device (input_source))
                  return;
  
 -        terminal_fd = ply_terminal_get_fd (backend->terminal);
-+        terminal_fd = ply_terminal_get_input_fd (backend->terminal);
++        terminal_fd = ply_terminal_get_input_fd (terminal);
 +        if (terminal_fd < 0)
 +                return;
  
          ply_buffer_append_from_fd (input_source->key_buffer,
                                     terminal_fd);
-@@ -1930,9 +1932,9 @@ open_input_source (ply_renderer_backend_t      *backend,
+@@ -1878,14 +1879,6 @@ on_input_leds_changed (ply_renderer_input_source_t *input_source,
+         }
+ }
+ 
+-static void
+-on_input_source_disconnected (ply_renderer_input_source_t *input_source)
+-{
+-        ply_trace ("input source disconnected, reopening");
+-
+-        open_input_source (input_source->backend, input_source);
+-}
+-
+ static bool
+ using_input_device (ply_renderer_input_source_t *input_source)
+ {
+@@ -1930,13 +1923,11 @@ open_input_source (ply_renderer_backend_t      *backend,
          if (!backend->input_source_is_open)
                  watch_input_devices (backend);
  
 -        if (backend->terminal != NULL && ply_terminal_get_fd (backend->terminal) >= 0) {
-+        if (backend->terminal != NULL && ply_terminal_get_input_fd (backend->terminal) >= 0) {
-                 input_source->terminal_input_watch = ply_event_loop_watch_fd (backend->loop,
+-                input_source->terminal_input_watch = ply_event_loop_watch_fd (backend->loop,
 -                                                                              ply_terminal_get_fd (backend->terminal),
-+                                                                              ply_terminal_get_input_fd (backend->terminal),
-                                                                               PLY_EVENT_LOOP_FD_STATUS_HAS_DATA,
-                                                                               (ply_event_handler_t) on_terminal_key_event,
-                                                                               (ply_event_handler_t)
+-                                                                              PLY_EVENT_LOOP_FD_STATUS_HAS_DATA,
+-                                                                              (ply_event_handler_t) on_terminal_key_event,
+-                                                                              (ply_event_handler_t)
+-                                                                              on_input_source_disconnected, input_source);
++        if (backend->terminal != NULL && !input_source->is_watching_terminal_input) {
++                ply_terminal_watch_for_input (backend->terminal,
++                                              on_terminal_key_event,
++                                              input_source);
++                input_source->is_watching_terminal_input = true;
+         }
+ 
+         input_source->backend = backend;
+@@ -1981,9 +1972,11 @@ close_input_source (ply_renderer_backend_t      *backend,
+                         ply_terminal_set_unbuffered_input (backend->terminal);
+         }
+ 
+-        if (input_source->terminal_input_watch != NULL) {
+-                ply_event_loop_stop_watching_fd (backend->loop, input_source->terminal_input_watch);
+-                input_source->terminal_input_watch = NULL;
++        if (backend->terminal != NULL && input_source->is_watching_terminal_input) {
++                ply_terminal_stop_watching_for_input (backend->terminal,
++                                                      on_terminal_key_event,
++                                                      input_source);
++                input_source->is_watching_terminal_input = false;
+         }
+ 
+         input_source->backend = NULL;
 diff --git a/src/plugins/renderers/frame-buffer/plugin.c b/src/plugins/renderers/frame-buffer/plugin.c
-index 2e44812..1232a17 100644
+index 2e44812..5c1c164 100644
 --- a/src/plugins/renderers/frame-buffer/plugin.c
 +++ b/src/plugins/renderers/frame-buffer/plugin.c
-@@ -671,7 +671,9 @@ on_terminal_key_event (ply_renderer_input_source_t *input_source)
+@@ -70,7 +70,7 @@ struct _ply_renderer_head
+ struct _ply_renderer_input_source
+ {
+         ply_renderer_backend_t             *backend;
+-        ply_fd_watch_t                     *terminal_input_watch;
++        bool                                is_watching_terminal_input;
+         ply_list_t                         *input_devices;
+ 
+         ply_buffer_t                       *key_buffer;
+@@ -120,8 +120,6 @@ ply_renderer_plugin_interface_t *ply_renderer_backend_get_interface (void);
+ static void ply_renderer_head_redraw (ply_renderer_backend_t *backend,
+                                       ply_renderer_head_t    *head);
+ static bool using_input_device (ply_renderer_input_source_t *backend);
+-static bool open_input_source (ply_renderer_backend_t      *backend,
+-                               ply_renderer_input_source_t *input_source);
+ 
+ static inline uint_fast32_t
+ argb32_pixel_value_to_device_pixel_value (ply_renderer_backend_t *backend,
+@@ -663,15 +661,18 @@ get_input_source (ply_renderer_backend_t *backend)
+ }
+ 
+ static void
+-on_terminal_key_event (ply_renderer_input_source_t *input_source)
++on_terminal_key_event (void           *user_data,
++                       ply_terminal_t *terminal)
+ {
+-        ply_renderer_backend_t *backend = input_source->backend;
++        ply_renderer_input_source_t *input_source = user_data;
+         int terminal_fd;
+ 
          if (using_input_device (input_source))
                  return;
  
 -        terminal_fd = ply_terminal_get_fd (backend->terminal);
-+        terminal_fd = ply_terminal_get_input_fd (backend->terminal);
++        terminal_fd = ply_terminal_get_input_fd (terminal);
 +        if (terminal_fd < 0)
 +                return;
  
          ply_buffer_append_from_fd (input_source->key_buffer,
                                     terminal_fd);
-@@ -761,9 +763,9 @@ open_input_source (ply_renderer_backend_t      *backend,
+@@ -710,13 +711,6 @@ on_input_leds_changed (ply_renderer_input_source_t *input_source,
+         }
+ }
+ 
+-static void
+-on_input_source_disconnected (ply_renderer_input_source_t *input_source)
+-{
+-        ply_trace ("input source disconnected, reopening");
+-        open_input_source (input_source->backend, input_source);
+-}
+-
+ static bool
+ using_input_device (ply_renderer_input_source_t *input_source)
+ {
+@@ -761,13 +755,11 @@ open_input_source (ply_renderer_backend_t      *backend,
          if (!backend->input_source_is_open)
                  watch_input_devices (backend);
  
 -        if (backend->terminal != NULL && ply_terminal_get_fd (backend->terminal) >= 0) {
-+        if (backend->terminal != NULL && ply_terminal_get_input_fd (backend->terminal) >= 0) {
-                 input_source->terminal_input_watch = ply_event_loop_watch_fd (backend->loop,
+-                input_source->terminal_input_watch = ply_event_loop_watch_fd (backend->loop,
 -                                                                              ply_terminal_get_fd (backend->terminal),
-+                                                                              ply_terminal_get_input_fd (backend->terminal),
-                                                                               PLY_EVENT_LOOP_FD_STATUS_HAS_DATA,
-                                                                               (ply_event_handler_t) on_terminal_key_event,
-                                                                               (ply_event_handler_t)
+-                                                                              PLY_EVENT_LOOP_FD_STATUS_HAS_DATA,
+-                                                                              (ply_event_handler_t) on_terminal_key_event,
+-                                                                              (ply_event_handler_t)
+-                                                                              on_input_source_disconnected, input_source);
++        if (backend->terminal != NULL && !input_source->is_watching_terminal_input) {
++                ply_terminal_watch_for_input (backend->terminal,
++                                              on_terminal_key_event,
++                                              input_source);
++                input_source->is_watching_terminal_input = true;
+         }
+ 
+         input_source->backend = backend;
+@@ -812,9 +804,11 @@ close_input_source (ply_renderer_backend_t      *backend,
+                         ply_terminal_set_unbuffered_input (backend->terminal);
+         }
+ 
+-        if (input_source->terminal_input_watch != NULL) {
+-                ply_event_loop_stop_watching_fd (backend->loop, input_source->terminal_input_watch);
+-                input_source->terminal_input_watch = NULL;
++        if (backend->terminal != NULL && input_source->is_watching_terminal_input) {
++                ply_terminal_stop_watching_for_input (backend->terminal,
++                                                      on_terminal_key_event,
++                                                      input_source);
++                input_source->is_watching_terminal_input = false;
+         }
+ 
+         input_source->backend = NULL;
