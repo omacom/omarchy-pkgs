@@ -1,5 +1,5 @@
 From: Omarchy <dev@omarchy.org>
-Subject: [PATCH] ASoC: qcom: q6prm: Bound clock RPC timeout and match GPR tokens
+Subject: [PATCH] ASoC: qcom: q6prm: Bound clock RPC timeout and reclaim late grants
 
 q6prm_send_cmd_sync() is called from clk_q6dsp_prepare()/unprepare() while
 holding the Common Clock Framework's global prepare_lock mutex. Upstream
@@ -8,24 +8,48 @@ every clock consumer across the system (GPU, display, I2C touchpad/keyboard,
 USB, Wi-Fi), and matches responses by opcode alone.
 
 Bound q6prm_send_cmd_sync() to 500 ms and match responses strictly by
-monotonic GPR token and opcode under prm->rsp_lock so late replies from
-timed-out calls cannot corrupt or falsely satisfy subsequent requests.
+monotonic GPR token and response opcode under prm->rsp_lock so late replies
+cannot corrupt subsequent requests. Record timed-out REQUEST tokens in a
+preallocated fixed-size slot array (zero allocations under prepare_lock) and
+reclaim confirmed late DSP grants asynchronously via delayed_work outside
+prepare_lock, cancelling pending reclaims if a newer request or release for
+the same resource succeeds first.
 
 Signed-off-by: Omarchy <dev@omarchy.org>
 ---
 diff --git a/sound/soc/qcom/qdsp6/q6prm.c b/sound/soc/qcom/qdsp6/q6prm.c
-index bcc7312..ad4569a 100644
+index bcc7312..be94507 100644
 --- a/sound/soc/qcom/qdsp6/q6prm.c
 +++ b/sound/soc/qcom/qdsp6/q6prm.c
-@@ -9,6 +9,7 @@
+@@ -9,18 +9,45 @@
  #include <linux/delay.h>
  #include <linux/of_platform.h>
  #include <linux/jiffies.h>
 +#include <linux/spinlock.h>
++#include <linux/workqueue.h>
  #include <linux/soc/qcom/apr.h>
  #include <dt-bindings/soc/qcom,gpr.h>
  #include <dt-bindings/sound/qcom,q6dsp-lpass-ports.h>
-@@ -20,10 +21,19 @@ struct q6prm {
+ #include "q6apm.h"
++#include "q6dsp-errno.h"
+ #include "q6prm.h"
+ #include "audioreach.h"
+ 
++#define Q6PRM_CMD_TIMEOUT_MS		500
++#define Q6PRM_RECLAIM_SLOTS		8
++#define Q6PRM_RECLAIM_RETRY_MS		1000
++#define Q6PRM_MAX_RECLAIM_RETRIES	6
++
++struct q6prm_late_req {
++	uint32_t token;
++	uint32_t param_id;
++	uint32_t rsc_id;
++	unsigned int retries;
++	bool valid;
++	bool needs_release;
++};
++
+ struct q6prm {
  	struct device *dev;
  	gpr_device_t *gdev;
  	wait_queue_head_t wait;
@@ -33,32 +57,129 @@ index bcc7312..ad4569a 100644
 +	spinlock_t rsp_lock;
 +	uint32_t token;
 +	uint32_t pending_token;
-+	uint32_t pending_opcode;
 +	uint32_t pending_rsp_opcode;
 +	uint32_t rsp_status;
 +	bool cmd_pending;
 +	bool rsp_received;
++	bool shutting_down;
++	struct q6prm_late_req late_reqs[Q6PRM_RECLAIM_SLOTS];
++	unsigned int late_req_next;
++	struct delayed_work reclaim_work;
  	struct mutex lock;
  };
  
-+#define Q6PRM_CMD_TIMEOUT_MS		500
-+
- #define PRM_CMD_REQUEST_HW_RSC		0x0100100F
- #define PRM_CMD_RSP_REQUEST_HW_RSC	0x02001002
- #define PRM_CMD_RELEASE_HW_RSC		0x01001010
-@@ -57,8 +67,61 @@ struct prm_cmd_release_rsc {
+@@ -55,10 +82,247 @@ struct prm_cmd_release_rsc {
+ 	struct audio_hw_clk_rel_cfg clock_id;
+ } __packed;
  
- static int q6prm_send_cmd_sync(struct q6prm *prm, struct gpr_pkt *pkt, uint32_t rsp_opcode)
+-static int q6prm_send_cmd_sync(struct q6prm *prm, struct gpr_pkt *pkt, uint32_t rsp_opcode)
++static struct gpr_pkt *q6prm_alloc_release_pkt(gpr_device_t *gdev, uint32_t param_id,
++					       uint32_t rsc_id)
  {
 -	return audioreach_send_cmd_sync(prm->dev, prm->gdev, &prm->result, &prm->lock,
 -					NULL, &prm->wait, pkt, rsp_opcode);
++	struct apm_module_param_data *param_data;
++	struct gpr_pkt *pkt;
++
++	if (param_id == PARAM_ID_RSC_AUDIO_HW_CLK) {
++		struct prm_cmd_release_rsc *rel;
++
++		pkt = audioreach_alloc_cmd_pkt(sizeof(*rel), PRM_CMD_RELEASE_HW_RSC, 0,
++					       gdev->svc.id, GPR_PRM_MODULE_IID);
++		if (IS_ERR(pkt))
++			return pkt;
++		rel = (void *)pkt + GPR_HDR_SIZE + APM_CMD_HDR_SIZE;
++		param_data = &rel->param_data;
++		param_data->module_instance_id = GPR_PRM_MODULE_IID;
++		param_data->error_code = 0;
++		param_data->param_id = PARAM_ID_RSC_AUDIO_HW_CLK;
++		param_data->param_size = sizeof(*rel) - APM_MODULE_PARAM_DATA_SIZE;
++		rel->num_clk_id = 1;
++		rel->clock_id.clock_id = rsc_id;
++		return pkt;
++	}
++
++	if (param_id == PARAM_ID_RSC_HW_CORE || param_id == PARAM_ID_RSC_CPU_LPR) {
++		struct prm_cmd_request_hw_core *req;
++
++		pkt = audioreach_alloc_cmd_pkt(sizeof(*req), PRM_CMD_RELEASE_HW_RSC, 0,
++					       gdev->svc.id, GPR_PRM_MODULE_IID);
++		if (IS_ERR(pkt))
++			return pkt;
++		req = (void *)pkt + GPR_HDR_SIZE + APM_CMD_HDR_SIZE;
++		param_data = &req->param_data;
++		param_data->module_instance_id = GPR_PRM_MODULE_IID;
++		param_data->error_code = 0;
++		param_data->param_id = param_id;
++		param_data->param_size = sizeof(*req) - APM_MODULE_PARAM_DATA_SIZE;
++		if (param_id == PARAM_ID_RSC_CPU_LPR)
++			req->lpr_state = LPR_CPU_SS_SLEEP_DISABLE;
++		else
++			req->hw_clk_id = rsc_id;
++		return pkt;
++	}
++
++	return ERR_PTR(-EINVAL);
++}
++
++static void q6prm_record_timed_out_req_locked(struct q6prm *prm, uint32_t token,
++					      uint32_t param_id, uint32_t rsc_id)
++{
++	int i, slot = -1;
++
++	/* Prefer a free slot, then an unconfirmed slot, avoiding active reclaims */
++	for (i = 0; i < Q6PRM_RECLAIM_SLOTS; i++) {
++		if (!prm->late_reqs[i].valid) {
++			slot = i;
++			break;
++		}
++	}
++	if (slot < 0) {
++		for (i = 0; i < Q6PRM_RECLAIM_SLOTS; i++) {
++			int idx = (prm->late_req_next + i) % Q6PRM_RECLAIM_SLOTS;
++
++			if (!prm->late_reqs[idx].needs_release) {
++				slot = idx;
++				break;
++			}
++		}
++	}
++	if (slot < 0)
++		slot = prm->late_req_next % Q6PRM_RECLAIM_SLOTS;
++
++	prm->late_req_next = (slot + 1) % Q6PRM_RECLAIM_SLOTS;
++	prm->late_reqs[slot].token = token;
++	prm->late_reqs[slot].param_id = param_id;
++	prm->late_reqs[slot].rsc_id = rsc_id;
++	prm->late_reqs[slot].retries = 0;
++	prm->late_reqs[slot].needs_release = false;
++	prm->late_reqs[slot].valid = true;
++}
++
++static void q6prm_clear_late_reqs_locked(struct q6prm *prm, uint32_t param_id, uint32_t rsc_id)
++{
++	int i;
++
++	for (i = 0; i < Q6PRM_RECLAIM_SLOTS; i++) {
++		if (prm->late_reqs[i].valid &&
++		    prm->late_reqs[i].param_id == param_id &&
++		    prm->late_reqs[i].rsc_id == rsc_id) {
++			prm->late_reqs[i].valid = false;
++			prm->late_reqs[i].needs_release = false;
++		}
++	}
++}
++
++static int q6prm_send_cmd_sync_locked(struct q6prm *prm, struct gpr_pkt *pkt,
++				      uint32_t rsp_opcode, uint32_t param_id,
++				      uint32_t rsc_id, bool track_late_grant,
++				      uint32_t *dsp_status)
++{
 +	const struct gpr_hdr *hdr = &pkt->hdr;
 +	unsigned long flags;
 +	uint32_t token, status;
 +	bool got_rsp;
 +	int rc;
-+
-+	mutex_lock(&prm->lock);
 +
 +	spin_lock_irqsave(&prm->rsp_lock, flags);
 +	token = ++prm->token;
@@ -66,7 +187,6 @@ index bcc7312..ad4569a 100644
 +		token = ++prm->token;
 +	pkt->hdr.token = token;
 +	prm->pending_token = token;
-+	prm->pending_opcode = hdr->opcode;
 +	prm->pending_rsp_opcode = rsp_opcode;
 +	prm->rsp_status = 0;
 +	prm->rsp_received = false;
@@ -79,7 +199,6 @@ index bcc7312..ad4569a 100644
 +		prm->cmd_pending = false;
 +		prm->rsp_received = false;
 +		spin_unlock_irqrestore(&prm->rsp_lock, flags);
-+		mutex_unlock(&prm->lock);
 +		return rc;
 +	}
 +
@@ -91,14 +210,19 @@ index bcc7312..ad4569a 100644
 +	status = prm->rsp_status;
 +	prm->cmd_pending = false;
 +	prm->rsp_received = false;
++	if (!got_rsp && track_late_grant && !prm->shutting_down)
++		q6prm_record_timed_out_req_locked(prm, token, param_id, rsc_id);
++	else if (got_rsp && status == ADSP_EOK)
++		q6prm_clear_late_reqs_locked(prm, param_id, rsc_id);
 +	spin_unlock_irqrestore(&prm->rsp_lock, flags);
-+
-+	mutex_unlock(&prm->lock);
 +
 +	if (!got_rsp) {
 +		dev_err_ratelimited(prm->dev, "CMD timeout for [%x] opcode\n", hdr->opcode);
 +		return -ETIMEDOUT;
 +	}
++
++	if (dsp_status)
++		*dsp_status = status;
 +
 +	if (status > 0) {
 +		dev_err(prm->dev, "DSP returned error[%x] %x\n",
@@ -107,10 +231,124 @@ index bcc7312..ad4569a 100644
 +	}
 +
 +	return 0;
++}
++
++static int q6prm_send_cmd_sync(struct q6prm *prm, struct gpr_pkt *pkt, uint32_t rsp_opcode,
++			       uint32_t param_id, uint32_t rsc_id, bool is_request)
++{
++	int rc;
++
++	mutex_lock(&prm->lock);
++	rc = q6prm_send_cmd_sync_locked(prm, pkt, rsp_opcode, param_id, rsc_id,
++					is_request, NULL);
++	mutex_unlock(&prm->lock);
++	return rc;
++}
++
++static void q6prm_reclaim_work(struct work_struct *work)
++{
++	struct q6prm *prm = container_of(to_delayed_work(work), struct q6prm, reclaim_work);
++	unsigned long flags;
++	bool retry = false;
++	int i;
++
++	mutex_lock(&prm->lock);
++	for (i = 0; i < Q6PRM_RECLAIM_SLOTS; i++) {
++		uint32_t param_id, rsc_id, dsp_status = 0;
++		struct gpr_pkt *pkt;
++		bool active = false;
++		int rc;
++
++		spin_lock_irqsave(&prm->rsp_lock, flags);
++		if (!prm->shutting_down && prm->late_reqs[i].valid &&
++		    prm->late_reqs[i].needs_release) {
++			param_id = prm->late_reqs[i].param_id;
++			rsc_id = prm->late_reqs[i].rsc_id;
++			active = true;
++		}
++		spin_unlock_irqrestore(&prm->rsp_lock, flags);
++
++		if (!active)
++			continue;
++
++		pkt = q6prm_alloc_release_pkt(prm->gdev, param_id, rsc_id);
++		if (IS_ERR(pkt)) {
++			rc = PTR_ERR(pkt);
++		} else {
++			rc = q6prm_send_cmd_sync_locked(prm, pkt, PRM_CMD_RSP_RELEASE_HW_RSC,
++							param_id, rsc_id, false, &dsp_status);
++			kfree(pkt);
++		}
++
++		spin_lock_irqsave(&prm->rsp_lock, flags);
++		if (rc == 0 || (rc == -EINVAL && dsp_status != ADSP_EBUSY)) {
++			prm->late_reqs[i].valid = false;
++			prm->late_reqs[i].needs_release = false;
++		} else if (++prm->late_reqs[i].retries >= Q6PRM_MAX_RECLAIM_RETRIES) {
++			dev_err_ratelimited(prm->dev,
++					    "Dropping late PRM reclaim param 0x%x rsc %u\n",
++					    param_id, rsc_id);
++			prm->late_reqs[i].valid = false;
++			prm->late_reqs[i].needs_release = false;
++		} else if (!prm->shutting_down) {
++			retry = true;
++		}
++		spin_unlock_irqrestore(&prm->rsp_lock, flags);
++	}
++	mutex_unlock(&prm->lock);
++
++	if (retry) {
++		spin_lock_irqsave(&prm->rsp_lock, flags);
++		if (!prm->shutting_down)
++			queue_delayed_work(system_wq, &prm->reclaim_work,
++					   msecs_to_jiffies(Q6PRM_RECLAIM_RETRY_MS));
++		spin_unlock_irqrestore(&prm->rsp_lock, flags);
++	}
++}
++
++static void q6prm_cleanup_reclaim(void *data)
++{
++	struct q6prm *prm = data;
++	unsigned long flags;
++
++	spin_lock_irqsave(&prm->rsp_lock, flags);
++	prm->shutting_down = true;
++	spin_unlock_irqrestore(&prm->rsp_lock, flags);
++
++	cancel_delayed_work_sync(&prm->reclaim_work);
  }
  
  static int q6prm_set_hw_core_req(struct device *dev, uint32_t hw_block_id, bool enable)
-@@ -197,12 +260,26 @@ static int prm_callback(const struct gpr_resp_pkt *data, void *priv, int op)
+@@ -97,7 +361,7 @@ static int q6prm_set_hw_core_req(struct device *dev, uint32_t hw_block_id, bool
+ 	else
+ 		req->hw_clk_id = hw_block_id;
+ 
+-	return q6prm_send_cmd_sync(prm, pkt, rsp_opcode);
++	return q6prm_send_cmd_sync(prm, pkt, rsp_opcode, param_data->param_id, hw_block_id, enable);
+ }
+ 
+ int q6prm_vote_lpass_core_hw(struct device *dev, uint32_t hw_block_id,
+@@ -143,7 +407,8 @@ static int q6prm_request_lpass_clock(struct device *dev, int clk_id, int clk_att
+ 	req->clock_id.clock_attri = clk_attr;
+ 	req->clock_id.clock_root = clk_root;
+ 
+-	return q6prm_send_cmd_sync(prm, pkt, PRM_CMD_RSP_REQUEST_HW_RSC);
++	return q6prm_send_cmd_sync(prm, pkt, PRM_CMD_RSP_REQUEST_HW_RSC,
++				   PARAM_ID_RSC_AUDIO_HW_CLK, clk_id, true);
+ }
+ 
+ static int q6prm_release_lpass_clock(struct device *dev, int clk_id, int clk_attr, int clk_root,
+@@ -172,7 +437,8 @@ static int q6prm_release_lpass_clock(struct device *dev, int clk_id, int clk_att
+ 	rel->num_clk_id = 1;
+ 	rel->clock_id.clock_id = clk_id;
+ 
+-	return q6prm_send_cmd_sync(prm, pkt, PRM_CMD_RSP_RELEASE_HW_RSC);
++	return q6prm_send_cmd_sync(prm, pkt, PRM_CMD_RSP_RELEASE_HW_RSC,
++				   PARAM_ID_RSC_AUDIO_HW_CLK, clk_id, false);
+ }
+ 
+ int q6prm_set_lpass_clock(struct device *dev, int clk_id, int clk_attr, int clk_root,
+@@ -197,12 +463,39 @@ static int prm_callback(const struct gpr_resp_pkt *data, void *priv, int op)
  
  	switch (hdr->opcode) {
  	case PRM_CMD_RSP_REQUEST_HW_RSC:
@@ -118,6 +356,7 @@ index bcc7312..ad4569a 100644
 +	case PRM_CMD_RSP_RELEASE_HW_RSC: {
 +		unsigned long flags;
 +		bool matched = false;
++		int i;
 +
  		result = data->payload;
 -		prm->result.opcode = hdr->opcode;
@@ -126,11 +365,23 @@ index bcc7312..ad4569a 100644
 +		spin_lock_irqsave(&prm->rsp_lock, flags);
 +		if (prm->cmd_pending && !prm->rsp_received &&
 +		    hdr->token == prm->pending_token &&
-+		    (hdr->opcode == prm->pending_opcode ||
-+		     (prm->pending_rsp_opcode && hdr->opcode == prm->pending_rsp_opcode))) {
++		    hdr->opcode == prm->pending_rsp_opcode) {
 +			prm->rsp_status = result->status;
 +			prm->rsp_received = true;
 +			matched = true;
++		} else if (hdr->opcode == PRM_CMD_RSP_REQUEST_HW_RSC) {
++			for (i = 0; i < Q6PRM_RECLAIM_SLOTS; i++) {
++				if (prm->late_reqs[i].valid &&
++				    prm->late_reqs[i].token == hdr->token) {
++					if (result->status == ADSP_EOK && !prm->shutting_down) {
++						prm->late_reqs[i].needs_release = true;
++						mod_delayed_work(system_wq, &prm->reclaim_work, 0);
++					} else {
++						prm->late_reqs[i].valid = false;
++					}
++					break;
++				}
++			}
 +		}
 +		spin_unlock_irqrestore(&prm->rsp_lock, flags);
 +
@@ -141,11 +392,15 @@ index bcc7312..ad4569a 100644
  	default:
  		break;
  	}
-@@ -222,6 +299,7 @@ static int prm_probe(gpr_device_t *gdev)
+@@ -222,7 +515,11 @@ static int prm_probe(gpr_device_t *gdev)
  	cc->dev = dev;
  	cc->gdev = gdev;
  	mutex_init(&cc->lock);
 +	spin_lock_init(&cc->rsp_lock);
  	init_waitqueue_head(&cc->wait);
++	INIT_DELAYED_WORK(&cc->reclaim_work, q6prm_reclaim_work);
++	if (devm_add_action_or_reset(dev, q6prm_cleanup_reclaim, cc))
++		return -ENOMEM;
  	dev_set_drvdata(dev, cc);
  
+ 	if (!q6apm_is_adsp_ready())
