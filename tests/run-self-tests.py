@@ -98,6 +98,7 @@ def build_test_list():
         ("omarchy-release self-test", ["./bin/omarchy-release", "self-test"], {}),
         ("fast-ring-check", ["./tests/fast-ring-check.sh"], {}),
         ("check-shadowed", ["./tests/check-shadowed.sh"], {}),
+        ("check-shadowed-workflow", ["python", "tests/check-shadowed-workflow.py"], {}),
         ("check-repo-deps", ["./tests/check-repo-deps.sh"], {}),
         ("world-sim", ["python", "tests/world-sim.py"], {}),
         ("workflow-helpers-sourced", ["python", "tests/workflow-helpers-sourced.py"], {}),
