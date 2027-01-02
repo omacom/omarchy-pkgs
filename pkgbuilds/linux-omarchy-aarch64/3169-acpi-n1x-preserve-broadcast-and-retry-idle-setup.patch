@@ -1,0 +1,154 @@
+ACPI: provision timer broadcast and retry transient cpuidle setup failures
+
+Register broadcast support for the prepared coordinated states even when the
+initial direct table only exposes WFI. Keep a missing table distinct from
+resource and registration failures so working siblings do not hide errors.
+---
+--- a/drivers/acpi/processor_idle.c
++++ b/drivers/acpi/processor_idle.c
+@@ -203,7 +203,7 @@
+ 			   acpi_lpi_rebuild_workfn);
+ static bool acpi_lpi_has_resource_dependencies(void);
+ 
+-static void __acpi_processor_power_init(struct acpi_processor *pr);
++static int __acpi_processor_power_init(struct acpi_processor *pr);
+ static void acpi_processor_power_exit_locked(unsigned int cpu,
+ 					     struct acpi_processor *pr);
+ 
+@@ -3658,6 +3658,7 @@
+ 	struct acpi_processor *pr;
+ 	unsigned int sleep_flags;
+ 	bool update_started;
++	int init_ret = 0;
+ 	int activate_ret;
+ 	int cpu;
+ 	int ret;
+@@ -3685,16 +3686,20 @@
+ 			continue;
+ 
+ 		pr = per_cpu(processors, cpu);
+-		if (pr)
+-			__acpi_processor_power_init(pr);
++		if (!pr)
++			continue;
++
++		ret = __acpi_processor_power_init(pr);
++		if (acpi_lpi_retryable_error(ret) && !init_ret)
++			init_ret = ret;
+ 	}
+ 	if (!acpi_lpi_cpuidle_devices_ready()) {
+ 		acpi_lpi_unregister_cpuidle_devices();
+ 		acpi_processor_unregister_idle_driver();
+-		ret = -ENODEV;
++		ret = init_ret ?: -ENODEV;
+ 		goto out;
+ 	}
+-	ret = 0;
++	ret = init_ret;
+ 
+ out:
+ 	cpus_read_unlock();
+@@ -3811,6 +3816,27 @@
+ 	WRITE_ONCE(acpi_idle_uses_per_cpu_drivers, false);
+ }
+ 
++/* CoreIdle-OFF is introduced after registration on an OSLPI-only P16. */
++static void acpi_lpi_prepare_broadcast(struct acpi_processor *pr,
++				       struct cpuidle_driver *drv)
++{
++	struct acpi_idle_data *data = per_cpu(acpi_idle_data, pr->id);
++	struct acpi_lpi_runtime_state *state;
++	unsigned int i;
++	u32 flags = 0;
++
++	if (!data || !data->n1x_private || !data->base_map_entry)
++		return;
++
++	for (i = 0; i < data->leaf_lpi_count; i++)
++		flags |= pr->power.lpi_states[i].arch_flags;
++	list_for_each_entry(state, &data->runtime_states, node)
++		flags |= state->state.arch_flags;
++
++	if (arch_get_idle_state_flags(flags) & CPUIDLE_FLAG_TIMER_STOP)
++		drv->bctimer = 1;
++}
++
+ static int
+ acpi_processor_register_cpu_idle_drivers(struct acpi_processor *first_pr)
+ {
+@@ -3854,6 +3880,7 @@
+ 		drv->cpumask = (struct cpumask *)cpumask_of(cpu);
+ 		per_cpu(acpi_idle_cpu_driver, cpu) = drv;
+ 		acpi_processor_setup_cpuidle_states(pr);
++		acpi_lpi_prepare_broadcast(pr, drv);
+ 
+ 		ret = cpuidle_register_driver(drv);
+ 		if (ret) {
+@@ -3972,7 +3999,7 @@
+ 		cpuidle_unregister_driver(&acpi_idle_driver);
+ }
+ 
+-static void __acpi_processor_power_init(struct acpi_processor *pr)
++static int __acpi_processor_power_init(struct acpi_processor *pr)
+ {
+ 	struct cpuidle_device *dev;
+ 	int ret;
+@@ -3982,29 +4009,29 @@
+ 	 * driver.
+ 	 */
+ 	if (!acpi_idle_driver_is_registered(pr->id))
+-		return;
++		return -ENODEV;
+ 
+ 	if (disabled_by_idle_boot_param())
+-		return;
++		return -EOPNOTSUPP;
+ 
+ 	ret = acpi_processor_get_power_info(pr);
+ 	if (ret) {
+ 		acpi_processor_free_idle_data(pr);
+ 		pr->flags.power_setup_done = 0;
+-		return;
++		return ret;
+ 	}
+ 	pr->flags.power_setup_done = 1;
+ 	if (READ_ONCE(acpi_idle_uses_per_cpu_drivers))
+ 		acpi_processor_setup_cpuidle_states(pr);
+ 
+ 	if (!pr->flags.power)
+-		return;
++		return -ENODEV;
+ 
+ 	dev = kzalloc_obj(*dev);
+ 	if (!dev) {
+ 		acpi_processor_free_idle_data(pr);
+ 		pr->flags.power_setup_done = 0;
+-		return;
++		return -ENOMEM;
+ 	}
+ 
+ 	per_cpu(acpi_cpuidle_device, pr->id) = dev;
+@@ -4022,16 +4049,22 @@
+ 		pr->flags.power_setup_done = 0;
+ 		kfree(dev);
+ 	}
++
++	return ret;
+ }
+ 
+ void acpi_processor_power_init(struct acpi_processor *pr)
+ {
++	int ret;
++
+ 	/* A runtime CPU addition is rebuilt after its full start succeeds. */
+ 	if (acpi_lpi_uses_topology() &&
+ 	    READ_ONCE(acpi_lpi_lifecycle) != ACPI_LPI_BUILDING)
+ 		return;
+ 
+-	__acpi_processor_power_init(pr);
++	ret = __acpi_processor_power_init(pr);
++	if (acpi_lpi_uses_topology() && acpi_lpi_retryable_error(ret))
++		acpi_lpi_mark_rebuild_pending();
+ }
+ 
+ void acpi_processor_power_hotadd_begin(void)

@@ -40,6 +40,7 @@ typedef uint64_t u64;
 #define check_add_overflow(a, b, out) __builtin_add_overflow(a, b, out)
 #define scnprintf(...) ((void)0)
 #define CPUIDLE_FLAG_RCU_IDLE 1U
+#define CPUIDLE_FLAG_TIMER_STOP 2U
 #define CONFIG_PREEMPT_RT 0
 #define IS_ENABLED(x) (x)
 #define per_cpu(name, cpu) (name)
@@ -62,6 +63,7 @@ struct cpuidle_state {
 struct cpuidle_driver {
     struct cpuidle_state states[CPUIDLE_STATE_MAX];
     int state_count, safe_state_index;
+    unsigned int bctimer;
 };
 struct cpuidle_device {
     struct { unsigned int disable; } states_usage[CPUIDLE_STATE_MAX];
@@ -190,6 +192,10 @@ int main(void)
     acpi_idle_data = &data;
     acpi_processor_setup_lpi_states(&pr, &drv, false);
     check("only WFI before OSI when PCLPI was not acknowledged", drv.state_count == 1);
+    pr.power.lpi_states[1].arch_flags = CPUIDLE_FLAG_TIMER_STOP;
+    acpi_lpi_prepare_broadcast(&pr, &drv);
+    check("future OSI state requests broadcast before the driver is registered",
+          drv.bctimer && !(drv.states[0].flags & CPUIDLE_FLAG_TIMER_STOP));
     osc_pc_lpi_support_confirmed = true;
     acpi_processor_setup_lpi_states(&pr, &drv, false);
     check("normal direct table with PCLPI", drv.state_count == 3);
@@ -218,6 +224,7 @@ def main():
     args = parser.parse_args()
     source = args.processor_idle.read_text()
     setup = extract_function(source, "static void acpi_processor_setup_lpi_states(")
+    broadcast = extract_function(source, "static void acpi_lpi_prepare_broadcast(")
     constant = ""
     for line in source.splitlines():
         if line.startswith("#define ACPI_N1X_DRIPS_WAKE_LATENCY_US"):
@@ -230,7 +237,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="n1x-fallback-") as temporary:
         root = pathlib.Path(temporary)
         generated = root / "test.c"
-        generated.write_text("\n".join((MOCKS, constant, setup, deepest, combiner, direct, TESTS)))
+        generated.write_text("\n".join((MOCKS, constant, setup, broadcast, deepest, combiner, direct, TESTS)))
         command = ["cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
                    "-Wno-unused-function", "-g", "-o", str(root / "test"), str(generated)]
         if args.sanitize:
