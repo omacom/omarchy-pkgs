@@ -1,0 +1,526 @@
+Subject: [PATCH] PCI: qcom: retrain the PHY after a thermal excursion
+
+Look up thermal zones by node and only schedule recalibration when
+the board describes monitored zones. Serialize resets and wait for a
+speed change before restoring the link. Cancel the work on suspend.
+
+Based on work by Manivannan Sadhasivam, Toshit Chawda.
+Link: https://github.com/FixItFoundry/zenbook-a16-linux/blob/957ce7c3ad1afd9d9b814adb32a821afa3a37d78/patches/stable/0279-thermal-of-Add-thermal_zone_get_zone_by_node-API.patch
+Link: https://github.com/FixItFoundry/zenbook-a16-linux/blob/957ce7c3ad1afd9d9b814adb32a821afa3a37d78/patches/stable/0280-dt-bindings-PCI-qcom-pcie-x1e80100-Add-qcom-pcie-rec.patch
+Link: https://github.com/FixItFoundry/zenbook-a16-linux/blob/957ce7c3ad1afd9d9b814adb32a821afa3a37d78/patches/stable/0281-PCI-qcom-Recalibrate-the-PHY-on-temperature-drift.patch
+Link: https://github.com/FixItFoundry/zenbook-a16-linux/blob/957ce7c3ad1afd9d9b814adb32a821afa3a37d78/patches/stable/0283-PCI-qcom-Wait-for-the-recalibration-speed-switch-to.patch
+---
+--- a/include/linux/thermal.h
++++ b/include/linux/thermal.h
+@@ -215,8 +215,10 @@
+ devm_thermal_of_child_cooling_device_register(struct device *dev,
+ 					      struct device_node *np,
+ 					      const char *type, void *devdata,
+ 					      const struct thermal_cooling_device_ops *ops);
++
++struct thermal_zone_device *thermal_zone_get_zone_by_node(struct device_node *np);
+ #else
+ 
+ static inline
+ struct thermal_zone_device *devm_thermal_of_zone_register(struct device *dev, int id, void *data,
+@@ -253,8 +255,14 @@
+ 					      const struct thermal_cooling_device_ops *ops)
+ {
+ 	return ERR_PTR(-ENODEV);
+ }
++
++static inline struct thermal_zone_device *
++thermal_zone_get_zone_by_node(struct device_node *np)
++{
++	return ERR_PTR(-ENODEV);
++}
+ #endif
+ 
+ int for_each_thermal_trip(struct thermal_zone_device *tz,
+ 			  int (*cb)(struct thermal_trip *, void *),
+--- a/drivers/thermal/thermal_of.c
++++ b/drivers/thermal/thermal_of.c
+@@ -529,8 +529,29 @@
+ }
+ EXPORT_SYMBOL_GPL(devm_thermal_of_zone_unregister);
+ 
+ /**
++ * thermal_zone_get_zone_by_node() - get a registered zone from its OF node
++ * @np: device tree node of the thermal zone
++ *
++ * Thermal zones described in the device tree are registered using the name
++ * of their device tree node, so resolve @np to its registered thermal zone
++ * by that name.
++ *
++ * Return: a valid thermal zone on success, an ERR_PTR otherwise (-EINVAL for
++ * an invalid argument, -ENODEV if no zone matches @np and -EEXIST if the name
++ * is not unique).
++ */
++struct thermal_zone_device *thermal_zone_get_zone_by_node(struct device_node *np)
++{
++	if (!np)
++		return ERR_PTR(-EINVAL);
++
++	return thermal_zone_get_zone_by_name(np->name);
++}
++EXPORT_SYMBOL_GPL(thermal_zone_get_zone_by_node);
++
++/**
+  * thermal_of_cooling_device_register() - register an OF thermal cooling device
+  * @np:		a pointer to a device tree node.
+  * @cdev_id:	a cooling device id in the cooling controller
+  * @type:	the thermal cooling device type.
+--- a/Documentation/devicetree/bindings/pci/qcom,pcie-x1e80100.yaml
++++ b/Documentation/devicetree/bindings/pci/qcom,pcie-x1e80100.yaml
+@@ -77,15 +77,46 @@
+     items:
+       - const: pci # PCIe core reset
+       - const: link_down # PCIe link down reset
+ 
++  qcom,pcie-recalibration-thermal-zones:
++    $ref: /schemas/types.yaml#/definitions/phandle-array
++    minItems: 1
++    maxItems: 16
++    items:
++      items:
++        - description:
++            Phandle to a thermal zone corresponding to the sensor used to
++            monitor the PHY temperature drift.
++        - description:
++            Temperature drift this zone is allowed to accumulate before the
++            PHY needs a fresh calibration, in millidegree Celsius.
++          minimum: 1000
++          maximum: 100000
++    description:
++      Thermal zones whose sensors track the PCIe PHY temperature, along with
++      the temperature drift each zone is allowed to accumulate before the PHY
++      needs a fresh calibration. Applies to PCIe instances that rely on
++      periodic PHY recalibration to maintain stable link operation.
++
+ required:
+   - power-domains
+   - resets
+   - reset-names
+ 
+ allOf:
+   - $ref: qcom,pcie-common.yaml#
++  - if:
++      properties:
++        compatible:
++          contains:
++            const: qcom,glymur-pcie
++    then:
++      properties:
++        qcom,pcie-recalibration-thermal-zones: true
++    else:
++      properties:
++        qcom,pcie-recalibration-thermal-zones: false
+ 
+ unevaluatedProperties: false
+ 
+ examples:
+--- a/drivers/pci/controller/dwc/pcie-qcom.c
++++ b/drivers/pci/controller/dwc/pcie-qcom.c
+@@ -7,8 +7,9 @@
+  *
+  * Author: Stanimir Varbanov <svarbanov@mm-sol.com>
+  */
+ 
++#include <linux/atomic.h>
+ #include <linux/clk.h>
+ #include <linux/crc8.h>
+ #include <linux/debugfs.h>
+ #include <linux/delay.h>
+@@ -32,8 +33,9 @@
+ #include <linux/phy/phy.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/reset.h>
+ #include <linux/slab.h>
++#include <linux/thermal.h>
+ #include <linux/types.h>
+ #include <linux/units.h>
+ 
+ #include "../../pci.h"
+@@ -294,8 +296,20 @@
+ 	u32 l1ss_t_power_on;
+ 	struct list_head perst;
+ };
+ 
++/**
++ * struct qcom_pcie_recalib_zone - thermal zone used for recalibration
++ * @tz: thermal zone whose sensor tracks the PHY temperature
++ * @drift: drift this zone may accumulate before the PHY needs recalibrating
++ * @ref: temperature @tz reported after the last recalibration
++ */
++struct qcom_pcie_recalib_zone {
++	struct thermal_zone_device *tz;
++	int drift;
++	int ref;
++};
++
+ struct qcom_pcie {
+ 	struct dw_pcie *pci;
+ 	void __iomem *parf;			/* DT parf */
+ 	void __iomem *mhi;
+@@ -307,8 +321,13 @@
+ 	struct list_head ports;
+ 	struct gpio_desc *reset;
+ 	int global_irq;
+ 	bool use_pm_opp;
++	struct mutex reset_lock;
++	struct qcom_pcie_recalib_zone *recalib_zones;
++	unsigned int recalib_num_zones;
++	struct workqueue_struct *recalib_wq;
++	struct delayed_work recalib_work;
+ };
+ 
+ #define to_qcom_pcie(x)		dev_get_drvdata((x)->dev)
+ static int qcom_pcie_reset_root_port(struct pci_host_bridge *bridge,
+@@ -1789,8 +1808,263 @@
+ 		}
+ 	}
+ }
+ 
++static int qcom_pcie_recalib_update_ref_temp(struct qcom_pcie *pcie)
++{
++	unsigned int i;
++	int temp, ret;
++
++	for (i = 0; i < pcie->recalib_num_zones; i++) {
++		struct qcom_pcie_recalib_zone *zone = &pcie->recalib_zones[i];
++
++		ret = thermal_zone_get_temp(zone->tz, &temp);
++		if (ret)
++			return ret;
++
++		zone->ref = temp;
++	}
++
++	return 0;
++}
++
++#define QCOM_PCIE_RECALIB_INTERVAL_MS	5000
++
++static void qcom_pcie_recalib_arm_worker(struct qcom_pcie *pcie)
++{
++	if (!pcie->recalib_wq)
++		return;
++
++	queue_delayed_work(pcie->recalib_wq, &pcie->recalib_work,
++			   msecs_to_jiffies(QCOM_PCIE_RECALIB_INTERVAL_MS));
++}
++
++/*
++ * A retrain can return before the link has arrived at the requested speed, in
++ * which case the speed cached for the bus is stale as well. Wait for the Link
++ * Status to settle on a speed between @min and @max and resync the cached
++ * speed, as pcie_set_target_speed() skips a request matching the cached speed.
++ */
++static int qcom_pcie_recalib_wait_speed(struct pci_dev *port,
++					enum pci_bus_speed min,
++					enum pci_bus_speed max)
++{
++	enum pci_bus_speed speed;
++	u16 lnksta = 0;
++	int ret, err;
++
++	err = read_poll_timeout(pcie_capability_read_word, ret,
++				ret != PCIBIOS_SUCCESSFUL ||
++				(speed = pcie_link_speed[lnksta & PCI_EXP_LNKSTA_CLS],
++				 !(lnksta & PCI_EXP_LNKSTA_LT) &&
++				 speed >= min && speed <= max),
++				1000, PCIE_LINK_RETRAIN_TIMEOUT_MS * 1000, false,
++				port, PCI_EXP_LNKSTA, &lnksta);
++
++	pcie_update_link_speed(port->subordinate, PCIE_LINK_RETRAIN);
++
++	if (ret != PCIBIOS_SUCCESSFUL)
++		return pcibios_err_to_errno(ret);
++
++	return err;
++}
++
++static void qcom_pcie_recalib_work(struct work_struct *work)
++{
++	struct qcom_pcie *pcie = container_of(work, struct qcom_pcie,
++					      recalib_work.work);
++	struct dw_pcie_rp *pp = &pcie->pci->pp;
++	struct device *dev = pcie->pci->dev;
++	struct pci_dev *port __free(pci_dev_put) = pci_get_slot(pp->bridge->bus, PCI_DEVFN(0, 0));
++	enum pci_bus_speed speed;
++	bool drifted = false;
++	unsigned int i;
++	u16 lnkctl2, tls;
++	int temp, ret;
++
++	if (!port || !port->subordinate)
++		goto rearm;
++
++	scoped_guard(mutex, &pcie->reset_lock) {
++		for (i = 0; i < pcie->recalib_num_zones; i++) {
++			struct qcom_pcie_recalib_zone *zone = &pcie->recalib_zones[i];
++
++			ret = thermal_zone_get_temp(zone->tz, &temp);
++			if (ret) {
++				dev_err(dev, "Failed to read %s: %d\n",
++					thermal_zone_device_type(zone->tz), ret);
++				continue;
++			}
++
++			if (abs(temp - zone->ref) >= zone->drift)
++				drifted = true;
++		}
++
++		/* No zone has drifted far enough to need a recalibration */
++		if (!drifted)
++			break;
++
++		ret = pcie_capability_read_word(port, PCI_EXP_LNKCTL2, &lnkctl2);
++		if (ret != PCIBIOS_SUCCESSFUL)
++			break;
++
++		speed = PCIE_LNKCTL2_TLS2SPEED(lnkctl2);
++		if (!pcie_valid_speed(speed))
++			break;
++
++		/*
++		 * Equalization only runs at 8.0 GT/s and above, so a slower
++		 * link has nothing to recalibrate.
++		 */
++		if (speed >= PCIE_SPEED_8_0GT) {
++			/*
++			 * The step down can return, also with -EAGAIN, before
++			 * the link has left its old speed. Restoring the speed
++			 * at that point leaves the link at 2.5 GT/s, so wait
++			 * for the link to arrive there first.
++			 */
++			ret = pcie_set_target_speed(port, PCIE_SPEED_2_5GT, true);
++			if (ret && ret != -EAGAIN)
++				dev_err(dev, "Failed to step down the link speed: %d\n", ret);
++
++			ret = qcom_pcie_recalib_wait_speed(port, PCIE_SPEED_2_5GT,
++							   PCIE_SPEED_2_5GT);
++			if (ret)
++				dev_err(dev, "Link did not step down to 2.5 GT/s: %d\n", ret);
++
++			/*
++			 * The device below may not be able to train to the
++			 * original Target Link Speed, which is reported as
++			 * -EAGAIN even though the speed was restored.
++			 */
++			ret = pcie_set_target_speed(port, speed, true);
++			if (ret && ret != -EAGAIN)
++				dev_err(dev, "Failed to restore the link speed: %d\n", ret);
++
++			/*
++			 * The restore is skipped if the cached speed already
++			 * matches it, so never leave the stepped down Target
++			 * Link Speed behind.
++			 */
++			ret = pcie_capability_read_word(port, PCI_EXP_LNKCTL2, &tls);
++			if (ret == PCIBIOS_SUCCESSFUL &&
++			    (tls & PCI_EXP_LNKCTL2_TLS) == PCI_EXP_LNKCTL2_TLS_2_5GT) {
++				pcie_capability_clear_and_set_word(port, PCI_EXP_LNKCTL2,
++								   PCI_EXP_LNKCTL2_TLS,
++								   lnkctl2 & PCI_EXP_LNKCTL2_TLS);
++				pcie_retrain_link(port, true);
++			}
++
++			ret = qcom_pcie_recalib_wait_speed(port, PCIE_SPEED_8_0GT, speed);
++			if (ret)
++				dev_err(dev, "Link is at %s after the recalibration: %d\n",
++					pci_speed_string(port->subordinate->cur_bus_speed),
++					ret);
++			else
++				dev_info(dev, "Recalibrated the PHY, link is at %s\n",
++					 pci_speed_string(port->subordinate->cur_bus_speed));
++		}
++
++		/*
++		 * Update the reference temperature of every zone and not just
++		 * of the one that drifted, so all of them measure their next
++		 * drift from the same point in time.
++		 */
++		ret = qcom_pcie_recalib_update_ref_temp(pcie);
++		if (ret)
++			dev_err(dev, "Failed to update the reference temperature: %d\n", ret);
++	}
++
++rearm:
++	qcom_pcie_recalib_arm_worker(pcie);
++}
++
++#define QCOM_PCIE_RECALIB_ZONE_CELLS	2
++
++static int qcom_pcie_recalib_get_zones(struct qcom_pcie *pcie)
++{
++	const char *prop = "qcom,pcie-recalibration-thermal-zones";
++	struct device *dev = pcie->pci->dev;
++	struct of_phandle_args args;
++	unsigned int i, num_zones;
++	int ret;
++
++	ret = of_count_phandle_with_args(dev->of_node, prop, NULL);
++	if (ret == -ENOENT)
++		return 0;
++	if (ret < 0)
++		return ret;
++
++	if (!IS_ENABLED(CONFIG_THERMAL_OF))
++		return dev_err_probe(dev, -ENODEV,
++				     "%s requires CONFIG_THERMAL_OF\n", prop);
++
++	num_zones = ret / QCOM_PCIE_RECALIB_ZONE_CELLS;
++
++	pcie->recalib_zones = devm_kcalloc(dev, num_zones,
++					   sizeof(*pcie->recalib_zones), GFP_KERNEL);
++	if (!pcie->recalib_zones)
++		return -ENOMEM;
++
++	for (i = 0; i < num_zones; i++) {
++		struct qcom_pcie_recalib_zone *zone = &pcie->recalib_zones[i];
++		struct thermal_zone_device *tz;
++
++		ret = of_parse_phandle_with_fixed_args(dev->of_node, prop,
++						       QCOM_PCIE_RECALIB_ZONE_CELLS - 1,
++						       i, &args);
++		if (ret)
++			return ret;
++
++		tz = thermal_zone_get_zone_by_node(args.np);
++		of_node_put(args.np);
++		if (IS_ERR(tz))
++			return PTR_ERR(tz) == -ENODEV ? -EPROBE_DEFER : PTR_ERR(tz);
++
++		zone->tz = tz;
++		zone->drift = args.args[0];
++	}
++
++	pcie->recalib_num_zones = num_zones;
++
++	return 0;
++}
++
++static void qcom_pcie_recalib_deinit(void *data)
++{
++	struct qcom_pcie *pcie = data;
++
++	cancel_delayed_work_sync(&pcie->recalib_work);
++	destroy_workqueue(pcie->recalib_wq);
++}
++
++static int qcom_pcie_recalib_init(struct qcom_pcie *pcie)
++{
++	struct device *dev = pcie->pci->dev;
++	int ret;
++
++	if (!pcie->recalib_num_zones)
++		return 0;
++
++	pcie->recalib_wq = alloc_workqueue("pcie-recalib/%s",
++					   WQ_UNBOUND | WQ_HIGHPRI | WQ_MEM_RECLAIM,
++					   0, dev_name(dev));
++	if (!pcie->recalib_wq)
++		return -ENOMEM;
++
++	INIT_DELAYED_WORK(&pcie->recalib_work, qcom_pcie_recalib_work);
++
++	ret = qcom_pcie_recalib_update_ref_temp(pcie);
++	if (ret) {
++		destroy_workqueue(pcie->recalib_wq);
++		return dev_err_probe(dev, ret, "Failed to update the reference temperature\n");
++	}
++
++	qcom_pcie_recalib_arm_worker(pcie);
++
++	return devm_add_action_or_reset(dev, qcom_pcie_recalib_deinit, pcie);
++}
++
+ static int qcom_pcie_set_max_opp(struct device *dev)
+ {
+ 	unsigned long max_freq = ULONG_MAX;
+ 	struct dev_pm_opp *opp;
+@@ -1820,8 +2094,10 @@
+ 	struct dw_pcie_rp *pp = &pci->pp;
+ 	u32 val;
+ 	int ret;
+ 
++	guard(mutex)(&pcie->reset_lock);
++
+ 	/* Wait for the pending transactions to be completed */
+ 	ret = readl_relaxed_poll_timeout(pcie->parf + PARF_STATUS, val,
+ 					 val & FLUSH_COMPLETED, 10,
+ 					 FLUSH_TIMEOUT_US);
+@@ -2249,8 +2525,11 @@
+ 		goto err_pm_runtime_put;
+ 	}
+ 
+ 	INIT_LIST_HEAD(&pcie->ports);
++	ret = devm_mutex_init(dev, &pcie->reset_lock);
++	if (ret)
++		goto err_pm_runtime_put;
+ 
+ 	pci->dev = dev;
+ 	pci->ops = &dw_pcie_ops;
+ 	pp = &pci->pp;
+@@ -2302,8 +2581,12 @@
+ 		if (ret)
+ 			goto err_pm_runtime_put;
+ 	}
+ 
++	ret = qcom_pcie_recalib_get_zones(pcie);
++	if (ret)
++		goto err_pm_runtime_put;
++
+ 	ret = pcie->cfg->ops->get_resources(pcie);
+ 	if (ret)
+ 		goto err_pm_runtime_put;
+ 
+@@ -2362,8 +2645,12 @@
+ 	}
+ 
+ 	qcom_pcie_icc_opp_update(pcie);
+ 
++	ret = qcom_pcie_recalib_init(pcie);
++	if (ret)
++		goto err_host_deinit;
++
+ 	if (pcie->mhi)
+ 		qcom_pcie_init_debugfs(pcie);
+ 
+ 	return 0;
+@@ -2400,8 +2687,11 @@
+ 	} else {
+ 		pcie = platform_get_drvdata(pdev);
+ 		pci = pcie->pci;
+ 
++		if (pcie->recalib_wq)
++			cancel_delayed_work_sync(&pcie->recalib_work);
++
+ 		if (pcie->global_irq)
+ 			disable_irq(pcie->global_irq);
+ 	}
+ 
+@@ -2423,8 +2713,11 @@
+ 	pcie = dev_get_drvdata(dev);
+ 	if (!pcie)
+ 		return 0;
+ 
++	if (pcie->recalib_wq)
++		cancel_delayed_work_sync(&pcie->recalib_work);
++
+ 	ret = dw_pcie_suspend_noirq(pcie->pci, force);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -2546,8 +2839,10 @@
+ 	}
+ 
+ 	qcom_pcie_icc_opp_update(pcie);
+ 
++	qcom_pcie_recalib_arm_worker(pcie);
++
+ 	return 0;
+ disable_icc_mem:
+ 	icc_disable(pcie->icc_mem);
+ disable_icc_cpu:
