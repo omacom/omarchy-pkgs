@@ -1,0 +1,119 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: David Heinemeier Hansson <david@hey.com>
+Date: Fri, 1 Jan 2027 17:40:00 -0800
+Subject: [PATCH] cpuidle: Add support for system-suspend-only states
+
+Some DT CPU idle states are unsafe during active runtime idle (for
+example, cpu_c4 / 0x00000004 on Qualcomm Glymur/Mahua/Kalambo laptops,
+which intermittently wedges a core completely deaf to IPIs and GICv3
+pseudo-NMIs) yet must remain attached to the cpuidle driver so
+suspend-to-idle (s2idle) can enter the PSCI OSI domain hierarchy
+(cpu_c4 -> cluster_cl5 -> domain_ss3) and reach deep SoC collapse.
+
+Mirror pmdomain's system-state support (2873) in cpuidle:
+
+- Document the boolean "system-state" property in the arm,idle-state
+  binding (Documentation/devicetree/bindings/cpu/idle-states.yaml).
+- Add CPUIDLE_FLAG_SYSTEM_STATE and parse the DT boolean property
+  "system-state" in dt_idle_states.c.
+- Add CPUIDLE_STATE_DISABLED_BY_RUNTIME and set it on system-state
+  entries in __cpuidle_register_device() so the menu, teo, and ladder
+  runtime idle governors and non-s2idle find_deepest_state() callers
+  skip the state automatically, while leaving userspace's sysfs disable
+  control orthogonal.
+- Mask out CPUIDLE_STATE_DISABLED_BY_RUNTIME when find_deepest_state()
+  is called for s2idle so cpuidle_enter_s2idle() still selects the state
+  (while continuing to honor DISABLED_BY_USER and DISABLED_BY_DRIVER).
+
+Ref: https://github.com/omacom/omarchy/issues/19916
+Ref: https://github.com/omacom/omarchy/issues/22646
+Ref: https://github.com/omacom/omarchy/issues/25172
+---
+ Documentation/devicetree/bindings/cpu/idle-states.yaml | 6 ++++++
+ drivers/cpuidle/cpuidle.c                              | 8 +++++++-
+ drivers/cpuidle/dt_idle_states.c                       | 2 ++
+ include/linux/cpuidle.h                                | 2 ++
+ 4 files changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/Documentation/devicetree/bindings/cpu/idle-states.yaml b/Documentation/devicetree/bindings/cpu/idle-states.yaml
+index 59b6d0d..a693f75 100644
+--- a/Documentation/devicetree/bindings/cpu/idle-states.yaml
++++ b/Documentation/devicetree/bindings/cpu/idle-states.yaml
+@@ -427,6 +427,12 @@ patternProperties:
+         description:
+           A string used as a descriptive name for the idle state.
+ 
++      system-state:
++        description:
++          If present, this idle state is restricted to system-wide suspend
++          (such as s2idle) and must not be selected during runtime CPU idle.
++        type: boolean
++
+     additionalProperties: false
+ 
+     required:
+diff --git a/drivers/cpuidle/cpuidle.c b/drivers/cpuidle/cpuidle.c
+index 2d2f40a..e8c8151 100644
+--- a/drivers/cpuidle/cpuidle.c
++++ b/drivers/cpuidle/cpuidle.c
+@@ -88,12 +88,14 @@ static int find_deepest_state(struct cpuidle_driver *drv,
+ 			      bool s2idle)
+ {
+ 	u64 latency_req = 0;
++	u64 disable_mask = s2idle ?
++		~CPUIDLE_STATE_DISABLED_BY_RUNTIME : ~0ULL;
+ 	int i, ret = 0;
+ 
+ 	for (i = 1; i < drv->state_count; i++) {
+ 		struct cpuidle_state *s = &drv->states[i];
+ 
+-		if (dev->states_usage[i].disable ||
++		if ((dev->states_usage[i].disable & disable_mask) ||
+ 		    s->exit_latency_ns <= latency_req ||
+ 		    s->exit_latency_ns > max_latency_ns ||
+ 		    (s->flags & forbidden_flags) ||
+@@ -654,6 +656,9 @@ static int __cpuidle_register_device(struct cpuidle_device *dev)
+ 
+ 		if (drv->states[i].flags & CPUIDLE_FLAG_OFF)
+ 			dev->states_usage[i].disable |= CPUIDLE_STATE_DISABLED_BY_USER;
++
++		if (drv->states[i].flags & CPUIDLE_FLAG_SYSTEM_STATE)
++			dev->states_usage[i].disable |= CPUIDLE_STATE_DISABLED_BY_RUNTIME;
+ 	}
+ 
+ 	per_cpu(cpuidle_devices, cpu) = dev;
+diff --git a/drivers/cpuidle/dt_idle_states.c b/drivers/cpuidle/dt_idle_states.c
+index 558d498..9db6674 100644
+--- a/drivers/cpuidle/dt_idle_states.c
++++ b/drivers/cpuidle/dt_idle_states.c
+@@ -79,6 +79,8 @@ static int init_state_node(struct cpuidle_state *idle_state,
+ 	idle_state->flags = CPUIDLE_FLAG_RCU_IDLE;
+ 	if (of_property_read_bool(state_node, "local-timer-stop"))
+ 		idle_state->flags |= CPUIDLE_FLAG_TIMER_STOP;
++	if (of_property_read_bool(state_node, "system-state"))
++		idle_state->flags |= CPUIDLE_FLAG_SYSTEM_STATE;
+ 	/*
+ 	 * TODO:
+ 	 *	replace with kstrdup and pointer assignment when name
+diff --git a/include/linux/cpuidle.h b/include/linux/cpuidle.h
+index a248534..87990ab 100644
+--- a/include/linux/cpuidle.h
++++ b/include/linux/cpuidle.h
+@@ -32,6 +32,7 @@ struct cpuidle_driver;
+ 
+ #define CPUIDLE_STATE_DISABLED_BY_USER		BIT(0)
+ #define CPUIDLE_STATE_DISABLED_BY_DRIVER	BIT(1)
++#define CPUIDLE_STATE_DISABLED_BY_RUNTIME	BIT_ULL(2)
+ 
+ struct cpuidle_state_usage {
+ 	unsigned long long	disable;
+@@ -85,6 +86,7 @@ struct cpuidle_state {
+ #define CPUIDLE_FLAG_OFF		BIT(4) /* disable this state by default */
+ #define CPUIDLE_FLAG_TLB_FLUSHED	BIT(5) /* idle-state flushes TLBs */
+ #define CPUIDLE_FLAG_RCU_IDLE		BIT(6) /* idle-state takes care of RCU */
++#define CPUIDLE_FLAG_SYSTEM_STATE	BIT(7) /* system suspend (s2idle) only */
+ 
+ struct cpuidle_device_kobj;
+ struct cpuidle_state_kobj;
+-- 
+2.56.1
