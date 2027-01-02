@@ -4,12 +4,18 @@ Date: Sat, 2 Jan 2027 15:09:59 +0100
 Subject: [PATCH 2/4] url: add click-to-open option
 
 ---
- config.c           |  4 ++++
- config.h           |  1 +
- doc/foot.ini.5.scd |  7 ++++++
- input.c            | 53 +++++++++++++++++++++++++++++++++++++++++++++-
- wayland.h          |  5 +++++
- 5 files changed, 69 insertions(+), 1 deletion(-)
+ config.c           |   4 ++
+ config.h           |   1 +
+ doc/foot.ini.5.scd |   9 +++
+ input.c            |  73 +++++++++++++++++++-
+ pgo/pgo.c          |   1 +
+ terminal.c         |   3 +
+ terminal.h         |   9 +++
+ url-mode.c         | 166 +++++++++++++++++++++++++++++++++++++++++----
+ url-mode.h         |   5 ++
+ wayland.c          |   4 ++
+ wayland.h          |   5 ++
+ 11 files changed, 263 insertions(+), 17 deletions(-)
 
 diff --git a/config.c b/config.c
 index d9bbee2..487538c 100644
@@ -46,10 +52,10 @@ index f8e99df..a95d750 100644
          char *regex;
          regex_t preg;
 diff --git a/doc/foot.ini.5.scd b/doc/foot.ini.5.scd
-index 62bfe93..acaebd7 100644
+index 62bfe93..763dcc7 100644
 --- a/doc/foot.ini.5.scd
 +++ b/doc/foot.ini.5.scd
-@@ -872,6 +872,13 @@ section.
+@@ -872,6 +872,15 @@ section.
  	Command to execute when opening URLs. _${url}_ will be replaced
  	with the actual URL. Default: _xdg-open ${url}_.
  
@@ -57,17 +63,39 @@ index 62bfe93..acaebd7 100644
 +	Boolean. When enabled, a plain left click (press and release on
 +	the same cell, without modifiers) on a URL opens it, using
 +	*launch*. Both auto-detected URLs (see *regex*) and OSC-8 URLs are
-+	recognized. Dragging still selects text, and clicks are still
-+	sent to applications that grab the mouse. Default: _no_.
++	recognized. The URL is opened once the double-click interval
++	has passed, so double and triple clicks on a URL still select a
++	word and a line. Dragging still selects text, and clicks are
++	still sent to applications that grab the mouse. Default: _no_.
 +
  *osc8-underline*
  	When to underline OSC-8 URLs. Possible values are *url-mode* and
  	*always*.
 diff --git a/input.c b/input.c
-index 165d992..41bc13b 100644
+index 165d992..0f6c7b9 100644
 --- a/input.c
 +++ b/input.c
-@@ -2868,6 +2868,25 @@ fdm_csd_move(struct fdm *fdm, int fd, int events, void *data)
+@@ -44,6 +44,9 @@
+ #include "xmalloc.h"
+ #include "xsnprintf.h"
+ 
++/* Max time between two presses for them to count as a double click */
++#define MULTI_CLICK_TIMEOUT_MS 300
++
+ struct pipe_context {
+     char *text;
+     size_t idx;
+@@ -2767,6 +2770,9 @@ wl_pointer_motion(void *data, struct wl_pointer *wl_pointer,
+              * triggering if the mouse has moved "too much" (to
+              * another cell) */
+             seat->mouse.count = 0;
++
++            /* A drag is not a click, even if it ends where it began */
++            seat->mouse.url_click = false;
+         }
+ 
+         /* Cursor is inside the grid, i.e. *not* in the margins */
+@@ -2868,6 +2874,25 @@ fdm_csd_move(struct fdm *fdm, int fd, int events, void *data)
      return true;
  }
  
@@ -93,10 +121,27 @@ index 165d992..41bc13b 100644
  static const struct key_binding *
  match_mouse_binding(const struct seat *seat, const struct terminal *term,
                      int button)
-@@ -3257,6 +3276,16 @@ wl_pointer_button(void *data, struct wl_pointer *wl_pointer,
+@@ -2992,7 +3017,8 @@ wl_pointer_button(void *data, struct wl_pointer *wl_pointer,
+         timespec_sub(&now, &seat->mouse.last_time, &since_last);
+ 
+         if (seat->mouse.last_released_button == button &&
+-            since_last.tv_sec == 0 && since_last.tv_nsec <= 300 * 1000 * 1000)
++            since_last.tv_sec == 0 &&
++            since_last.tv_nsec <= MULTI_CLICK_TIMEOUT_MS * 1000 * 1000)
+         {
+             seat->mouse.count++;
+         } else
+@@ -3257,6 +3283,23 @@ wl_pointer_button(void *data, struct wl_pointer *wl_pointer,
          case WL_POINTER_BUTTON_STATE_PRESSED: {
              bool consumed = false;
  
++            /*
++             * A click that is a double (or triple) click, or any other
++             * button press, means the previous click shouldn't open a
++             * URL after all.
++             */
++            urls_open_deferred_cancel(term);
++
 +            seat->mouse.url_click =
 +                term->conf->url.click_to_open &&
 +                button == BTN_LEFT &&
@@ -110,7 +155,7 @@ index 165d992..41bc13b 100644
              if (cursor_is_on_grid && term_mouse_grabbed(term, seat)) {
                  const struct key_binding *match =
                      match_mouse_binding(seat, term, button);
-@@ -3283,7 +3312,28 @@ wl_pointer_button(void *data, struct wl_pointer *wl_pointer,
+@@ -3283,7 +3326,32 @@ wl_pointer_button(void *data, struct wl_pointer *wl_pointer,
              break;
          }
  
@@ -119,7 +164,9 @@ index 165d992..41bc13b 100644
 +            /*
 +             * A plain click (press and release on the same cell, so
 +             * not a drag) on a URL opens it, instead of leaving a
-+             * selection behind.
++             * selection behind. The launch is deferred until the
++             * multi-click window has passed, so that double and
++             * triple clicks on a URL still select.
 +             */
 +            const bool url_click =
 +                button == BTN_LEFT &&
@@ -131,7 +178,9 @@ index 165d992..41bc13b 100644
 +                seat->mouse.url_click = false;
 +
 +            if (url_click &&
-+                urls_open_at(seat, term, seat->mouse.col, seat->mouse.row, serial))
++                urls_open_at_deferred(
++                    seat, term, seat->mouse.col, seat->mouse.row, serial,
++                    MULTI_CLICK_TIMEOUT_MS))
 +            {
 +                selection_cancel(term);
 +                break;
@@ -140,7 +189,7 @@ index 165d992..41bc13b 100644
              selection_finalize(seat, term, serial);
  
              if (send_to_client && !term_mouse_grabbed(term, seat)) {
-@@ -3295,6 +3345,7 @@ wl_pointer_button(void *data, struct wl_pointer *wl_pointer,
+@@ -3295,6 +3363,7 @@ wl_pointer_button(void *data, struct wl_pointer *wl_pointer,
              }
              break;
          }
@@ -148,6 +197,307 @@ index 165d992..41bc13b 100644
          break;
      }
  
+diff --git a/pgo/pgo.c b/pgo/pgo.c
+index 4ff4111..c0c8532 100644
+--- a/pgo/pgo.c
++++ b/pgo/pgo.c
+@@ -200,6 +200,7 @@ void reaper_add(struct reaper *reaper, pid_t pid, reaper_cb cb, void *cb_data) {
+ void reaper_del(struct reaper *reaper, pid_t pid) {}
+ 
+ void urls_reset(struct terminal *term) {}
++void urls_open_deferred_cancel(struct terminal *term) {}
+ 
+ void shm_unref(struct buffer *buf) {}
+ void shm_chain_free(struct buffer_chain *chain) {}
+diff --git a/terminal.c b/terminal.c
+index e9e10e8..96b98cc 100644
+--- a/terminal.c
++++ b/terminal.c
+@@ -1310,6 +1310,7 @@ term_init(const struct config *conf, struct fdm *fdm, struct reaper *reaper,
+         .scale_before_unmap = -1,
+         .flash = {.fd = flash_fd},
+         .blink = {.fd = -1},
++        .url = {.deferred = {.fd = -1}},
+         .vt = {
+             .state = 0,  /* STATE_GROUND */
+         },
+@@ -1733,6 +1734,7 @@ term_shutdown(struct terminal *term)
+     fdm_del(term->fdm, term->delayed_render_timer.upper_fd);
+     fdm_del(term->fdm, term->blink.fd);
+     fdm_del(term->fdm, term->flash.fd);
++    urls_open_deferred_cancel(term);
+ 
+     del_utmp_record(term->conf, term->reaper, term->ptmx);
+ 
+@@ -1841,6 +1843,7 @@ term_destroy(struct terminal *term)
+     fdm_del(term->fdm, term->cursor_blink.fd);
+     fdm_del(term->fdm, term->blink.fd);
+     fdm_del(term->fdm, term->flash.fd);
++    urls_open_deferred_cancel(term);
+     fdm_del(term->fdm, term->ptmx);
+     if (term->shutdown.terminate_timeout_fd >= 0)
+         fdm_del(term->fdm, term->shutdown.terminate_timeout_fd);
+diff --git a/terminal.h b/terminal.h
+index 3b5bef7..eeb038f 100644
+--- a/terminal.h
++++ b/terminal.h
+@@ -800,6 +800,15 @@ struct terminal {
+         struct grid *grid_snapshot;
+         bool ime_reenable_after_url_mode;
+         const struct config_spawn_template *launch;
++
++        /* URL clicked on, launched once the multi-click window has
++         * passed (url.click-to-open) */
++        struct {
++            int fd;
++            struct seat *seat;
++            uint32_t serial;
++            struct url url;
++        } deferred;
+     } url;
+ 
+ #if defined(FOOT_IME_ENABLED) && FOOT_IME_ENABLED
+diff --git a/url-mode.c b/url-mode.c
+index 6981bf9..b24b410 100644
+--- a/url-mode.c
++++ b/url-mode.c
+@@ -8,6 +8,9 @@
+ 
+ #include <sys/stat.h>
+ #include <fcntl.h>
++#include <errno.h>
++#include <sys/epoll.h>
++#include <sys/timerfd.h>
+ 
+ #define LOG_MODULE "url-mode"
+ #define LOG_ENABLE_DBG 0
+@@ -615,14 +618,13 @@ generate_key_combos(const struct config *conf,
+ }
+ 
+ /*
+- * Launch the URL (auto-detected, or OSC-8) under the given cell, if
+- * any. The cell is in view-relative coordinates, as seat->mouse.
+- * Returns false when there is no URL there, so the click isn't
+- * consumed.
++ * Find the URL (auto-detected, or OSC-8) under the given cell, if
++ * any. The cell is in view-relative coordinates, as seat->mouse. On
++ * success, the URL is moved to *out, and must be freed with
++ * url_destroy().
+  */
+-bool
+-urls_open_at(struct seat *seat, struct terminal *term, int col, int row,
+-             uint32_t serial)
++static bool
++url_at(struct terminal *term, int col, int row, struct url *out)
+ {
+     if (col < 0 || row < 0 || urls_mode_is_active(term))
+         return false;
+@@ -632,7 +634,7 @@ urls_open_at(struct seat *seat, struct terminal *term, int col, int row,
+ 
+     /* URL ranges use absolute rows (view + row), and may wrap */
+     const int abs_row = term->grid->view + row;
+-    bool opened = false;
++    bool found = false;
+ 
+     tll_foreach(urls, it) {
+         const struct range *r = &it->item.range;
+@@ -644,17 +646,151 @@ urls_open_at(struct seat *seat, struct terminal *term, int col, int row,
+             abs_row < r->end.row ||
+             (abs_row == r->end.row && col <= r->end.col);
+ 
+-        if (!opened && after_start && before_end) {
+-            term->url.launch = &term->conf->url.launch;
+-            activate_url(seat, term, &it->item, serial, false);
+-            opened = true;
+-        }
++        if (!found && after_start && before_end) {
++            *out = it->item;
++            found = true;
++        } else
++            url_destroy(&it->item);
+ 
+-        url_destroy(&it->item);
+         tll_remove(urls, it);
+     }
+ 
+-    return opened;
++    return found;
++}
++
++static void
++launch_url(struct seat *seat, struct terminal *term, const struct url *url,
++           uint32_t serial)
++{
++    term->url.launch = &term->conf->url.launch;
++    activate_url(seat, term, url, serial, false);
++}
++
++/*
++ * Launch the URL under the given cell, if any (view-relative
++ * coordinates, as seat->mouse). Returns false when there is no URL
++ * there, so the click isn't consumed.
++ */
++bool
++urls_open_at(struct seat *seat, struct terminal *term, int col, int row,
++             uint32_t serial)
++{
++    struct url url;
++    if (!url_at(term, col, row, &url))
++        return false;
++
++    launch_url(seat, term, &url, serial);
++    url_destroy(&url);
++    return true;
++}
++
++static bool
++fdm_open_deferred(struct fdm *fdm, int fd, int events, void *data)
++{
++    struct terminal *term = data;
++
++    if (events & EPOLLHUP)
++        return false;
++
++    uint64_t expiration_count;
++    ssize_t ret = read(fd, &expiration_count, sizeof(expiration_count));
++
++    if (ret < 0) {
++        if (errno == EAGAIN)
++            return true;
++        LOG_ERRNO("failed to read deferred URL open timer");
++        urls_open_deferred_cancel(term);
++        return true;
++    }
++
++    struct url url = term->url.deferred.url;
++    struct seat *seat = term->url.deferred.seat;
++    uint32_t serial = term->url.deferred.serial;
++
++    /* Transfer ownership of the URL, and tear down the timer */
++    term->url.deferred.url.url = NULL;
++    term->url.deferred.url.key = NULL;
++    urls_open_deferred_cancel(term);
++
++    launch_url(seat, term, &url, serial);
++    url_destroy(&url);
++    return true;
++}
++
++/*
++ * Like urls_open_at(), but the URL under the cell is launched after
++ * delay_ms, unless urls_open_deferred_cancel() is called before that
++ * (e.g. because the click turned out to be a double click). The URL
++ * is looked up now, so that the return value tells whether there is
++ * one.
++ */
++bool
++urls_open_at_deferred(struct seat *seat, struct terminal *term,
++                      int col, int row, uint32_t serial, int delay_ms)
++{
++    urls_open_deferred_cancel(term);
++
++    struct url url;
++    if (!url_at(term, col, row, &url))
++        return false;
++
++    int fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
++    if (fd < 0) {
++        LOG_ERRNO("failed to create deferred URL open timer FD");
++        goto open_now;
++    }
++
++    const struct itimerspec timeout = {
++        .it_value = {
++            .tv_sec = delay_ms / 1000,
++            .tv_nsec = (long)(delay_ms % 1000) * 1000 * 1000,
++        },
++    };
++
++    if (timerfd_settime(fd, 0, &timeout, NULL) < 0) {
++        LOG_ERRNO("failed to arm deferred URL open timer");
++        close(fd);
++        goto open_now;
++    }
++
++    if (!fdm_add(term->fdm, fd, EPOLLIN, &fdm_open_deferred, term)) {
++        close(fd);
++        goto open_now;
++    }
++
++    term->url.deferred.fd = fd;
++    term->url.deferred.seat = seat;
++    term->url.deferred.serial = serial;
++    term->url.deferred.url = url;
++    return true;
++
++open_now:
++    launch_url(seat, term, &url, serial);
++    url_destroy(&url);
++    return true;
++}
++
++/* Cancel a pending urls_open_at_deferred(), if any */
++void
++urls_open_deferred_cancel(struct terminal *term)
++{
++    if (term->url.deferred.fd < 0)
++        return;
++
++    fdm_del(term->fdm, term->url.deferred.fd);
++    term->url.deferred.fd = -1;
++    term->url.deferred.seat = NULL;
++    url_destroy(&term->url.deferred.url);
++    term->url.deferred.url.url = NULL;
++    term->url.deferred.url.key = NULL;
++}
++
++/* A seat is going away: drop pending URL opens that would use it */
++void
++urls_open_deferred_seat_removed(struct terminal *term, const struct seat *seat)
++{
++    if (term->url.deferred.seat == seat)
++        urls_open_deferred_cancel(term);
+ }
+ 
+ void
+diff --git a/url-mode.h b/url-mode.h
+index c323590..e39c51b 100644
+--- a/url-mode.h
++++ b/url-mode.h
+@@ -21,6 +21,11 @@ void urls_assign_key_combos(const struct config *conf, url_list_t *urls);
+ void urls_render(struct terminal *term, const struct config_spawn_template *launch);
+ bool urls_open_at(struct seat *seat, struct terminal *term,
+                   int col, int row, uint32_t serial);
++bool urls_open_at_deferred(struct seat *seat, struct terminal *term,
++                           int col, int row, uint32_t serial, int delay_ms);
++void urls_open_deferred_cancel(struct terminal *term);
++void urls_open_deferred_seat_removed(
++    struct terminal *term, const struct seat *seat);
+ void urls_reset(struct terminal *term);
+ 
+ void urls_input(struct seat *seat, struct terminal *term,
+diff --git a/wayland.c b/wayland.c
+index a47764e..44d3a6e 100644
+--- a/wayland.c
++++ b/wayland.c
+@@ -33,6 +33,7 @@
+ #include "selection.h"
+ #include "shm.h"
+ #include "shm-formats.h"
++#include "url-mode.h"
+ #include "util.h"
+ #include "xmalloc.h"
+ 
+@@ -176,6 +177,9 @@ seat_destroy(struct seat *seat)
+     tll_free(seat->mouse.buttons);
+     key_binding_remove_seat(seat->wayl->key_binding_manager, seat);
+ 
++    tll_foreach(seat->wayl->terms, it)
++        urls_open_deferred_seat_removed(it->item, seat);
++
+     if (seat->kbd.xkb_compose_state != NULL)
+         xkb_compose_state_unref(seat->kbd.xkb_compose_state);
+     if (seat->kbd.xkb_compose_table != NULL)
 diff --git a/wayland.h b/wayland.h
 index 05be8eb..9a095e7 100644
 --- a/wayland.h
