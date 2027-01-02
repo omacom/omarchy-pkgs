@@ -1,0 +1,108 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Vaxry <vaxry@vaxry.net>
+Date: Sun, 13 Dec 2026 15:50:26 +0100
+Subject: [PATCH] drm: reconnect outputs whose EDID changed in place
+
+(cherry picked from commit b17d57d91ebb338830fac20358e1b4f5716c2f18)
+---
+ include/aquamarine/backend/DRM.hpp |  3 ++-
+ src/backend/drm/DRM.cpp            | 40 ++++++++++++++++++++++--------
+ 2 files changed, 32 insertions(+), 11 deletions(-)
+
+diff --git a/include/aquamarine/backend/DRM.hpp b/include/aquamarine/backend/DRM.hpp
+index 3fd351d..c8cecf1 100644
+--- a/include/aquamarine/backend/DRM.hpp
++++ b/include/aquamarine/backend/DRM.hpp
+@@ -419,6 +419,7 @@ namespace Aquamarine {
+         int32_t                                        refresh       = 0;
+         uint32_t                                       possibleCrtcs = 0;
+         std::string                                    make, serial, model;
++        std::vector<uint8_t>                           rawEDID; // as of connecting
+         bool                                           canDoVrr = false;
+ 
+         STileInfo                                      tileInfo;
+@@ -560,7 +561,7 @@ namespace Aquamarine {
+         void     scanConnectors();
+         void     scanLeases();
+         void     restoreAfterVT();
+-        void     recheckOutputs();
++        void     recheckOutputs(bool checkEDID = false);
+         void     recheckOutputsWhenIdle();
+         void     recheckCRTCs();
+         void     markRedundantTiles();
+diff --git a/src/backend/drm/DRM.cpp b/src/backend/drm/DRM.cpp
+index ec6b02d..62ee3d7 100644
+--- a/src/backend/drm/DRM.cpp
++++ b/src/backend/drm/DRM.cpp
+@@ -144,6 +144,16 @@ static std::optional<uint32_t> kmsCRTCID(int fd, SP<SDRMConnector> conn) {
+     return sc<uint32_t>(value);
+ }
+ 
++static std::vector<uint8_t> readEDID(int fd, SP<SDRMConnector> conn) {
++    size_t               len  = 0;
++    uint8_t*             data = sc<uint8_t*>(getDRMPropBlob(fd, conn->id, conn->props.values.edid, &len));
++
++    std::vector<uint8_t> edid{data, data + len};
++    free(data);
++
++    return edid;
++}
++
+ static std::string canonicalDrmPath(CBackend& backend, const std::string& path) {
+     std::error_code ec;
+     const auto      canonical = std::filesystem::canonical(path, ec);
+@@ -1268,7 +1278,7 @@ bool Aquamarine::CDRMBackend::registerGPU(SP<CSessionDevice> gpu_, SP<CDRMBacken
+ 
+         if (E.type == CSessionDevice::AQ_SESSION_EVENT_CHANGE_HOTPLUG) {
+             backend->log(AQ_LOG_DEBUG, std::format("drm: Got a hotplug event for {}", gpuName));
+-            recheckOutputs();
++            recheckOutputs(true);
+         } else if (E.type == CSessionDevice::AQ_SESSION_EVENT_CHANGE_LEASE) {
+             backend->log(AQ_LOG_DEBUG, std::format("drm: Got a lease event for {}", gpuName));
+             scanLeases();
+@@ -1465,11 +1475,27 @@ void Aquamarine::CDRMBackend::recheckOutputsWhenIdle() {
+     }));
+ }
+ 
+-void Aquamarine::CDRMBackend::recheckOutputs() {
++void Aquamarine::CDRMBackend::recheckOutputs(bool checkEDID) {
+     scanConnectors();
+     markRedundantTiles();
+     joinTiles();
+ 
++    // some monitors swap their EDID without a disconnect (e.g. when leaving PBP), rebuild those like a replug would
++    if (checkEDID) {
++        for (const auto& conn : connectors) {
++            if (conn->status != DRM_MODE_CONNECTED || !conn->output)
++                continue;
++
++            const auto EDID = readEDID(gpu->fd, conn);
++            if (EDID.empty() || EDID == conn->rawEDID)
++                continue;
++
++            backend->log(AQ_LOG_DEBUG, std::format("drm: Connector {} EDID changed, reconnecting", conn->szName));
++            conn->disconnect();
++            conn->status = DRM_MODE_CONNECTED;
++        }
++    }
++
+     // disconnect now to possibly free up crtcs
+     for (const auto& conn : connectors) {
+         if (conn->status != DRM_MODE_CONNECTED && conn->output) {
+@@ -2540,14 +2566,8 @@ void Aquamarine::SDRMConnector::connect(drmModeConnector* connector) {
+         readMaxBpcBounds(*tile);
+     }
+ 
+-    size_t               edidLen  = 0;
+-    uint8_t*             edidData = (uint8_t*)getDRMPropBlob(backend->gpu->fd, id, props.values.edid, &edidLen);
+-
+-    std::vector<uint8_t> edid{edidData, edidData + edidLen};
+-    auto                 parsedEDID = parseEDID(edid);
+-
+-    free(edidData);
+-    edid = {};
++    rawEDID         = readEDID(backend->gpu->fd, self.lock());
++    auto parsedEDID = parseEDID(rawEDID);
+ 
+     // TODO: subconnectors
+ 
