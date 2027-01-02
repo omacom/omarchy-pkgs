@@ -1,0 +1,220 @@
+Subject: [PATCH] ASoC: expose VA capture mute and fix SoundWire port accounting
+
+Keep mute across capture startup. Allow the final port to be allocated
+while bounding the number of ports. Balance SDCA runtime PM references.
+
+Based on work by Cyprien Singez, Christopher Obbard, Yige Jiang.
+Link: https://github.com/FixItFoundry/zenbook-a16-linux/blob/957ce7c3ad1afd9d9b814adb32a821afa3a37d78/patches/stable/0322-ASoC-codecs-lpass-va-macro-add-a-capture-mute-switch.patch
+Link: https://github.com/qualcomm-linux/kernel/pull/1535
+Link: https://github.com/FixItFoundry/zenbook-a16-linux/blob/957ce7c3ad1afd9d9b814adb32a821afa3a37d78/patches/stable/0298-ASoC-SDCA-keep-runtime-PM-balanced-in-fdl_owner_hand.patch
+---
+--- a/sound/soc/codecs/lpass-va-macro.c
++++ b/sound/soc/codecs/lpass-va-macro.c
+@@ -6,8 +6,9 @@
+ #include <linux/clk-provider.h>
+ #include <linux/init.h>
+ #include <linux/io.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/of_clk.h>
+ #include <linux/of_platform.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_clock.h>
+@@ -211,8 +212,14 @@
+ 	bool has_swr_master;
+ 	bool has_npl_clk;
+ 
+ 	int dec_mode[VA_MACRO_NUM_DECIMATORS];
++
++	/* Serializes the capture switch against stream mute/unmute */
++	struct mutex mute_lock;
++	bool capture_muted;
++	unsigned long running_dais;
++
+ 	struct regmap *regmap;
+ 	struct clk *mclk;
+ 	struct clk *npl;
+ 	struct clk *macro;
+@@ -925,31 +932,85 @@
+ 	}
+ 	return 0;
+ }
+ 
++static void va_macro_mute_decimator(struct snd_soc_component *component,
++				    unsigned int decimator, bool mute)
++{
++	snd_soc_component_update_bits(component,
++				      CDC_VA_TX0_TX_PATH_CTL +
++				      VA_MACRO_TX_PATH_OFFSET * decimator,
++				      CDC_VA_TX_PATH_PGA_MUTE_EN_MASK,
++				      mute ? CDC_VA_TX_PATH_PGA_MUTE_EN :
++					     CDC_VA_TX_PATH_PGA_MUTE_DISABLE);
++}
++
++static void va_macro_mute_dai(struct snd_soc_component *component,
++			      unsigned int dai_id, bool mute)
++{
++	struct va_macro *va = snd_soc_component_get_drvdata(component);
++	unsigned int decimator;
++
++	for_each_set_bit(decimator, &va->active_ch_mask[dai_id],
++			 VA_MACRO_DEC_MAX)
++		va_macro_mute_decimator(component, decimator, mute);
++}
++
+ static int va_macro_digital_mute(struct snd_soc_dai *dai, int mute, int stream)
+ {
+ 	struct snd_soc_component *component = dai->component;
+ 	struct va_macro *va = snd_soc_component_get_drvdata(component);
+-	u16 tx_vol_ctl_reg, decimator;
+ 
+-	for_each_set_bit(decimator, &va->active_ch_mask[dai->id],
+-			 VA_MACRO_DEC_MAX) {
+-		tx_vol_ctl_reg = CDC_VA_TX0_TX_PATH_CTL +
+-					VA_MACRO_TX_PATH_OFFSET * decimator;
+-		if (mute)
+-			snd_soc_component_update_bits(component, tx_vol_ctl_reg,
+-					CDC_VA_TX_PATH_PGA_MUTE_EN_MASK,
+-					CDC_VA_TX_PATH_PGA_MUTE_EN);
+-		else
+-			snd_soc_component_update_bits(component, tx_vol_ctl_reg,
+-					CDC_VA_TX_PATH_PGA_MUTE_EN_MASK,
+-					CDC_VA_TX_PATH_PGA_MUTE_DISABLE);
+-	}
++	guard(mutex)(&va->mute_lock);
++
++	__assign_bit(dai->id, &va->running_dais, !mute);
++	/* A starting stream must not undo the user's capture mute */
++	va_macro_mute_dai(component, dai->id, mute || va->capture_muted);
++
++	return 0;
++}
++
++static int va_macro_capture_switch_get(struct snd_kcontrol *kcontrol,
++				       struct snd_ctl_elem_value *ucontrol)
++{
++	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
++	struct va_macro *va = snd_soc_component_get_drvdata(component);
++
++	guard(mutex)(&va->mute_lock);
++
++	ucontrol->value.integer.value[0] = !va->capture_muted;
+ 
+ 	return 0;
+ }
+ 
++static int va_macro_capture_switch_put(struct snd_kcontrol *kcontrol,
++				       struct snd_ctl_elem_value *ucontrol)
++{
++	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
++	struct va_macro *va = snd_soc_component_get_drvdata(component);
++	bool mute = !ucontrol->value.integer.value[0];
++	unsigned int i;
++
++	guard(mutex)(&va->mute_lock);
++
++	if (va->capture_muted == mute)
++		return 0;
++
++	va->capture_muted = mute;
++
++	if (mute) {
++		/* Include idle decimators: one may be routed to a live stream */
++		for (i = 0; i < VA_MACRO_NUM_DECIMATORS; i++)
++			va_macro_mute_decimator(component, i, true);
++	} else {
++		/* The others are unmuted when their stream starts */
++		for_each_set_bit(i, &va->running_dais, VA_MACRO_MAX_DAIS)
++			va_macro_mute_dai(component, i, false);
++	}
++
++	return 1;
++}
++
+ static const struct snd_soc_dai_ops va_macro_dai_ops = {
+ 	.hw_params = va_macro_hw_params,
+ 	.get_channel_map = va_macro_get_channel_map,
+ 	.mute_stream = va_macro_digital_mute,
+@@ -1317,8 +1378,18 @@
+ 			  -84, 40, digital_gain),
+ 	SOC_SINGLE_S8_TLV("VA_DEC3 Volume", CDC_VA_TX3_TX_VOL_CTL,
+ 			  -84, 40, digital_gain),
+ 
++	{
++		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
++		.name = "VA Capture Switch",
++		.access = SNDRV_CTL_ELEM_ACCESS_READWRITE |
++			  SNDRV_CTL_ELEM_ACCESS_MIC_LED,
++		.info = snd_ctl_boolean_mono_info,
++		.get = va_macro_capture_switch_get,
++		.put = va_macro_capture_switch_put,
++	},
++
+ 	SOC_ENUM_EXT("VA_DEC0 MODE", dec_mode_mux_enum[0],
+ 		     va_macro_dec_mode_get, va_macro_dec_mode_put),
+ 	SOC_ENUM_EXT("VA_DEC1 MODE", dec_mode_mux_enum[1],
+ 		     va_macro_dec_mode_get, va_macro_dec_mode_put),
+@@ -1556,8 +1627,12 @@
+ 		return -ENOMEM;
+ 
+ 	va->dev = dev;
+ 
++	ret = devm_mutex_init(dev, &va->mute_lock);
++	if (ret)
++		return ret;
++
+ 	va->macro = devm_clk_get_optional(dev, "macro");
+ 	if (IS_ERR(va->macro))
+ 		return dev_err_probe(dev, PTR_ERR(va->macro), "unable to get macro clock\n");
+ 
+--- a/drivers/soundwire/qcom.c
++++ b/drivers/soundwire/qcom.c
+@@ -1539,11 +1539,11 @@
+ 				/* Port numbers start from 1 - 14*/
+ 				if (m_port)
+ 					pn = m_port;
+ 				else
+-					pn = find_first_zero_bit(port_mask, maxport);
++					pn = find_first_zero_bit(port_mask, maxport + 1);
+ 
+-				if (pn >= maxport || nports >= maxport) {
++				if (pn > maxport || nports >= maxport) {
+ 					dev_err(ctrl->dev, "All ports busy\n");
+ 					*port_mask &= ~allocated;
+ 					return -EBUSY;
+ 				}
+--- a/sound/soc/sdca/sdca_interrupts.c
++++ b/sound/soc/sdca/sdca_interrupts.c
+@@ -222,15 +222,19 @@
+ {
+ 	struct sdca_interrupt *interrupt = data;
+ 	struct device *dev = interrupt->dev;
+ 	irqreturn_t irqret = IRQ_NONE;
++	bool pm_get;
+ 	int ret;
+ 
+ 	/*
+ 	 * FDL has to run from the system resume handler, at which point
+-	 * we can't wait for the pm runtime.
++	 * we can't wait for the pm runtime. Decide once, so that the put
++	 * below matches the get even if a system PM transition starts or
++	 * ends while the download is running.
+ 	 */
+-	if (no_pm_in_progress(dev)) {
++	pm_get = no_pm_in_progress(dev);
++	if (pm_get) {
+ 		ret = pm_runtime_get_sync(dev);
+ 		if (ret < 0) {
+ 			dev_err(dev, "failed to resume for fdl: %d\n", ret);
+ 			goto error;
+@@ -242,9 +246,9 @@
+ 		goto error;
+ 
+ 	irqret = IRQ_HANDLED;
+ error:
+-	if (no_pm_in_progress(dev))
++	if (pm_get)
+ 		pm_runtime_put(dev);
+ 	return irqret;
+ }
+ 

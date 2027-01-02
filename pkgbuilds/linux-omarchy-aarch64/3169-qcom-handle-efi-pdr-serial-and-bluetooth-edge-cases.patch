@@ -1,0 +1,81 @@
+Subject: [PATCH] arm64: qcom: backport firmware and serial teardown fixes
+
+Bound the UEFI variable name, stop on empty PDR pages, advertise
+hardware flow control to the serial core and cancel QCA memdump work
+before destroying its queue.
+
+Based on work by Weibin Liu, Shirong Zhao, Michael McAllister, Lee Jones.
+Link: https://github.com/FixItFoundry/zenbook-a16-linux/blob/957ce7c3ad1afd9d9b814adb32a821afa3a37d78/patches/stable/0292-firmware-qcom-uefisecapp-Fix-GetNextVariableName-ove.patch
+Link: https://github.com/FixItFoundry/zenbook-a16-linux/blob/957ce7c3ad1afd9d9b814adb32a821afa3a37d78/patches/stable/0304-soc-qcom-pdr-stop-on-an-empty-domain-page.patch
+Link: https://github.com/FixItFoundry/zenbook-a16-linux/blob/957ce7c3ad1afd9d9b814adb32a821afa3a37d78/patches/stable/0300-serial-qcom-geni-Set-UPSTAT_AUTOCTS-for-hardware-flo.patch
+Link: https://github.com/FixItFoundry/zenbook-a16-linux/blob/957ce7c3ad1afd9d9b814adb32a821afa3a37d78/patches/stable/0301-Bluetooth-hci_qca-Cancel-memdump-work-items-in-qca_c.patch
+---
+--- a/drivers/firmware/qcom/qcom_qseecom_uefisecapp.c
++++ b/drivers/firmware/qcom/qcom_qseecom_uefisecapp.c
+@@ -603,12 +603,14 @@
+ 
+ 	if (rsp_data->length > rsp_size)
+ 		return EFI_DEVICE_ERROR;
+ 
+-	if (rsp_data->name_offset + rsp_data->name_size > rsp_data->length)
++	if (rsp_data->name_offset > rsp_data->length ||
++	    rsp_data->name_size > rsp_data->length - rsp_data->name_offset)
+ 		return EFI_DEVICE_ERROR;
+ 
+-	if (rsp_data->guid_offset + rsp_data->guid_size > rsp_data->length)
++	if (rsp_data->guid_offset > rsp_data->length ||
++	    rsp_data->guid_size > rsp_data->length - rsp_data->guid_offset)
+ 		return EFI_DEVICE_ERROR;
+ 
+ 	if (rsp_data->name_size > *name_size) {
+ 		*name_size = rsp_data->name_size;
+--- a/drivers/soc/qcom/pdr_interface.c
++++ b/drivers/soc/qcom/pdr_interface.c
+@@ -431,8 +431,15 @@
+ 		/* Always read total_domains from the response msg */
+ 		if (resp->domain_list_len > resp->total_domains)
+ 			resp->domain_list_len = resp->total_domains;
+ 
++		/*
++		 * A zero-length page that still claims more domains would
++		 * otherwise spin forever without advancing domains_read.
++		 */
++		if (!resp->domain_list_len)
++			break;
++
+ 		domains_read += resp->domain_list_len;
+ 	} while (domains_read < resp->total_domains);
+ 
+ 	return ret;
+--- a/drivers/tty/serial/qcom_geni_serial.c
++++ b/drivers/tty/serial/qcom_geni_serial.c
+@@ -1595,8 +1595,16 @@
+ 	writel(bits_per_char, uport->membase + SE_UART_TX_WORD_LEN);
+ 	writel(bits_per_char, uport->membase + SE_UART_RX_WORD_LEN);
+ 	writel(stop_bit_len, uport->membase + SE_UART_TX_STOP_BIT_LEN);
+ 
++	/* CTS gates TX in hardware; no CTS interrupt updates hw_stopped. */
++	scoped_guard(uart_port_lock_irqsave, uport) {
++		if (termios->c_cflag & CRTSCTS)
++			uport->status |= UPSTAT_AUTOCTS;
++		else
++			uport->status &= ~UPSTAT_AUTOCTS;
++	}
++
+ 	trace_geni_serial_set_termios(uport->dev, baud, bits_per_char,
+ 				      tx_trans_cfg, tx_parity_cfg, rx_trans_cfg,
+ 				      rx_parity_cfg, stop_bit_len);
+ }
+--- a/drivers/bluetooth/hci_qca.c
++++ b/drivers/bluetooth/hci_qca.c
+@@ -739,8 +739,10 @@
+ 	 * ignored by the timer core code.
+ 	 */
+ 	timer_shutdown_sync(&qca->tx_idle_timer);
+ 	timer_shutdown_sync(&qca->wake_retrans_timer);
++	cancel_work_sync(&qca->ctrl_memdump_evt);
++	cancel_delayed_work_sync(&qca->ctrl_memdump_timeout);
+ 	destroy_workqueue(qca->workqueue);
+ 	qca->hu = NULL;
+ 
+ 	kfree_skb(qca->rx_skb);
