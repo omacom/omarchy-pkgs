@@ -16,6 +16,7 @@
 #
 # Keep entries sorted alphabetically.
 github:Acelogic
+github:adenta
 github:birkskyum
 github:bjarneo
 github:DanWahlin
