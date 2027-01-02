@@ -1,0 +1,136 @@
+From: Ryan Murray <ryan@aurorasilicon.org>
+Subject: [PATCH] Keep splash keyboard references valid across renderer removal
+
+Notify consumers before freeing a renderer keyboard. Update the script
+library and input handler when its keyboard changes, and allow caps-lock
+queries while no keyboard is attached. Keep the selected keyboard across
+hide/show, but clear the library reference when the animation stops.
+
+The device manager otherwise leaves both the script plugin and its
+Plymouth library pointing at a freed keyboard. Hiding the splash then
+removes an input handler from freed memory.
+
+---
+ src/libply-splash-core/ply-boot-splash.c        |  1 +
+ src/libply-splash-core/ply-device-manager.c     |  2 ++
+ src/main.c                                      | 13 ++++++++++++-
+ src/plugins/splash/script/plugin.c              | 21 +++++++++++++++++++--
+ src/plugins/splash/script/script-lib-plymouth.c |  2 +-
+ 5 files changed, 35 insertions(+), 4 deletions(-)
+
+diff --git a/src/libply-splash-core/ply-boot-splash.c b/src/libply-splash-core/ply-boot-splash.c
+index 217f455e..a47cc4dd 100644
+--- a/src/libply-splash-core/ply-boot-splash.c
++++ b/src/libply-splash-core/ply-boot-splash.c
+@@ -125,6 +125,7 @@ ply_boot_splash_unset_keyboard (ply_boot_splash_t *splash)
+                 return;
+ 
+         splash->plugin_interface->unset_keyboard (splash->plugin, splash->keyboard);
++        splash->keyboard = NULL;
+ }
+ 
+ void
+diff --git a/src/libply-splash-core/ply-device-manager.c b/src/libply-splash-core/ply-device-manager.c
+index b5f793d1..26e94277 100644
+--- a/src/libply-splash-core/ply-device-manager.c
++++ b/src/libply-splash-core/ply-device-manager.c
+@@ -166,6 +166,8 @@ free_keyboards_for_renderer (ply_device_manager_t *manager,
+                 keyboard_renderer = ply_keyboard_get_renderer (keyboard);
+ 
+                 if (keyboard_renderer == renderer) {
++                        if (manager->keyboard_removed_handler != NULL)
++                                manager->keyboard_removed_handler (manager->event_handler_data, keyboard);
+                         ply_keyboard_free (keyboard);
+                         ply_list_remove_node (manager->keyboards, node);
+                 }
+diff --git a/src/main.c b/src/main.c
+index aac5125d..79066e6c 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -1146,8 +1146,19 @@ on_keyboard_removed (state_t        *state,
+                                            (ply_keyboard_enter_handler_t)
+                                            on_enter);
+ 
+-        if (state->boot_splash != NULL)
++        if (state->boot_splash != NULL) {
++                ply_list_node_t *node;
++
+                 ply_boot_splash_unset_keyboard (state->boot_splash);
++                for (node = ply_list_get_first_node (ply_device_manager_get_keyboards (state->device_manager));
++                     node != NULL;
++                     node = ply_list_get_next_node (ply_device_manager_get_keyboards (state->device_manager), node)) {
++                        ply_keyboard_t *remaining_keyboard = ply_list_node_get_data (node);
++
++                        if (remaining_keyboard != keyboard)
++                                ply_boot_splash_set_keyboard (state->boot_splash, remaining_keyboard);
++                }
++        }
+ }
+ 
+ static void
+diff --git a/src/plugins/splash/script/plugin.c b/src/plugins/splash/script/plugin.c
+index a2e7443a..0feb3610 100644
+--- a/src/plugins/splash/script/plugin.c
++++ b/src/plugins/splash/script/plugin.c
+@@ -397,7 +397,6 @@ stop_script_animation (ply_boot_splash_plugin_t *plugin)
+                 ply_keyboard_remove_input_handler (plugin->keyboard,
+                                                    (ply_keyboard_input_handler_t)
+                                                    on_keyboard_input);
+-                plugin->keyboard = NULL;
+         }
+ 
+         script_state_destroy (plugin->script_state);
+@@ -405,6 +404,7 @@ stop_script_animation (ply_boot_splash_plugin_t *plugin)
+         plugin->script_sprite_lib = NULL;
+         script_lib_image_destroy (plugin->script_image_lib);
+         script_lib_plymouth_destroy (plugin->script_plymouth_lib);
++        plugin->script_plymouth_lib = NULL;
+         script_lib_math_destroy (plugin->script_math_lib);
+         script_lib_string_destroy (plugin->script_string_lib);
+ }
+@@ -449,14 +449,31 @@ static void
+ set_keyboard (ply_boot_splash_plugin_t *plugin,
+               ply_keyboard_t           *keyboard)
+ {
++        if (plugin->keyboard == keyboard)
++                return;
++
++        if (plugin->script_plymouth_lib != NULL && plugin->keyboard != NULL)
++                ply_keyboard_remove_input_handler (plugin->keyboard,
++                                                   (ply_keyboard_input_handler_t)
++                                                   on_keyboard_input);
++
+         plugin->keyboard = keyboard;
++
++        if (plugin->script_plymouth_lib != NULL) {
++                plugin->script_plymouth_lib->keyboard = keyboard;
++                if (keyboard != NULL)
++                        ply_keyboard_add_input_handler (keyboard,
++                                                        (ply_keyboard_input_handler_t)
++                                                        on_keyboard_input, plugin);
++        }
+ }
+ 
+ static void
+ unset_keyboard (ply_boot_splash_plugin_t *plugin,
+                 ply_keyboard_t           *keyboard)
+ {
+-        plugin->keyboard = NULL;
++        if (plugin->keyboard == keyboard)
++                set_keyboard (plugin, NULL);
+ }
+ 
+ static void
+diff --git a/src/plugins/splash/script/script-lib-plymouth.c b/src/plugins/splash/script/script-lib-plymouth.c
+index 9198415c..1f25bb79 100644
+--- a/src/plugins/splash/script/script-lib-plymouth.c
++++ b/src/plugins/splash/script/script-lib-plymouth.c
+@@ -102,7 +102,7 @@ static script_return_t plymouth_get_capslock_state (script_state_t *state,
+ 
+         bool is_on = false;
+ 
+-        if (ply_keyboard_get_capslock_state != NULL) {
++        if (data->keyboard != NULL && ply_keyboard_get_capslock_state != NULL) {
+                 is_on = ply_keyboard_get_capslock_state (data->keyboard);
+         }
+ 
