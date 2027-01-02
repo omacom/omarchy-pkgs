@@ -1,0 +1,94 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ntwest <7564298+ntwest@users.noreply.github.com>
+Date: Tue, 6 Oct 2026 10:49:13 -0400
+Subject: [PATCH] service/polkit: don't activate a request while another is
+ active
+
+Fixes a request arriving during an active one replacing it, after which
+the replaced flow's completion destroyed the new flow and left its
+request unanswered.
+
+Queued requests are now activated from the event loop, as
+finishAuthenticationRequest runs inside the finished flow's property
+update group where PolkitAgent.flow is stale. Also skips to the next
+queued request when one has no supported identities.
+---
+ src/services/polkit/agentimpl.cpp | 28 +++++++++++++++++-----------
+ 1 file changed, 17 insertions(+), 11 deletions(-)
+
+diff --git a/src/services/polkit/agentimpl.cpp b/src/services/polkit/agentimpl.cpp
+index 9b4d822..73bcce3 100644
+--- a/src/services/polkit/agentimpl.cpp
++++ b/src/services/polkit/agentimpl.cpp
+@@ -5,7 +5,9 @@
+ #include <qlist.h>
+ #include <qlogging.h>
+ #include <qloggingcategory.h>
++#include <qnamespace.h>
+ #include <qobject.h>
++#include <qobjectdefs.h>
+ #include <qproperty.h>
+ #include <qtmetamacros.h>
+ 
+@@ -107,10 +109,7 @@ void PolkitAgentImpl::initiateAuthentication(AuthRequest* request) {
+ 	qCDebug(logPolkit) << "incoming authentication request for action" << request->actionId;
+ 
+ 	this->queuedRequests.emplace_back(request);
+-
+-	if (this->queuedRequests.size() == 1) {
+-		this->activateAuthenticationRequest();
+-	}
++	this->activateAuthenticationRequest();
+ }
+ 
+ void PolkitAgentImpl::cancelAuthentication(AuthRequest* request) {
+@@ -132,7 +131,7 @@ void PolkitAgentImpl::cancelAuthentication(AuthRequest* request) {
+ }
+ 
+ void PolkitAgentImpl::activateAuthenticationRequest() {
+-	if (this->queuedRequests.empty()) return;
++	if (this->queuedRequests.empty() || this->bActiveFlow.value()) return;
+ 
+ 	AuthRequest* req = this->queuedRequests.front();
+ 	this->queuedRequests.pop_front();
+@@ -150,6 +149,7 @@ void PolkitAgentImpl::activateAuthenticationRequest() {
+ 		) << "no supported identities available for authentication request, cancelling.";
+ 		req->cancel("Error requesting authentication: no supported identities available.");
+ 		delete req;
++		this->activateAuthenticationRequest();
+ 		return;
+ 	}
+ 
+@@ -166,17 +166,23 @@ void PolkitAgentImpl::activateAuthenticationRequest() {
+ }
+ 
+ void PolkitAgentImpl::finishAuthenticationRequest() {
+-	if (!this->bActiveFlow.value()) return;
++	auto* flow = this->bActiveFlow.value();
++	if (!flow || this->sender() != flow) return;
+ 
+-	qCDebug(logPolkit) << "finishing authentication request for action"
+-	                   << this->bActiveFlow.value()->actionId();
++	qCDebug(logPolkit) << "finishing authentication request for action" << flow->actionId();
+ 
+-	QObject::disconnect(this->bActiveFlow.value(), nullptr, this, nullptr);
+-	this->bActiveFlow.value()->deleteLater();
++	QObject::disconnect(flow, nullptr, this, nullptr);
++	flow->deleteLater();
+ 	this->bActiveFlow = nullptr;
+ 
++	// This runs inside the finished flow's property update group, where PolkitAgent.flow
++	// is not updated yet, so activating now would start the next request with a stale flow.
+ 	if (!this->queuedRequests.empty()) {
+-		this->activateAuthenticationRequest();
++		QMetaObject::invokeMethod(
++		    this,
++		    &PolkitAgentImpl::activateAuthenticationRequest,
++		    Qt::QueuedConnection
++		);
+ 	}
+ }
+ } // namespace qs::service::polkit
+-- 
+2.55.0
+
