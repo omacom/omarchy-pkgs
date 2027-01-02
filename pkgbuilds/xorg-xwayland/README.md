@@ -6,7 +6,7 @@
 
 1. `0001-xwayland-Replace-the-window-pixmap-composite-allocates-on-resize.patch`:
    - When an X11 window is resized, Composite allocates the new backing pixmap via `screen->CreatePixmap`, which does not consult the window's per-surface `zwp_linux_dmabuf_feedback_v1` scanout tranche. Without reallocating that pixmap before its first commit, `xwl_window_swap_pixmap()` turns it into a persistent window buffer, causing the Wayland compositor to drop out of direct scanout back to GPU composition on every Nth frame of fullscreen X11 applications and games.
-   - Marks `xwl_window->window_pixmap_needs_realloc = TRUE` in `xwl_window_set_window_pixmap()` when dimensions change, clears it in `xwl_window_dmabuf_feedback_done()` if feedback already triggered a reallocation, and reallocates non-client server pixmaps via `xwl_window_realloc_pixmap()` on the first `xwl_window_swap_pixmap()` before committing.
+   - Marks `xwl_window->window_pixmap_needs_realloc = TRUE` in `xwl_window_set_window_pixmap()` when dimensions change, clears it only after `xwl_window_realloc_pixmap()` replaces the pixmap (or when swapping in an existing scanout buffer or client pixmap), and reallocates non-client server pixmaps on the first `xwl_window_swap_pixmap()` before committing. If reallocation fails transiently, the resize pixmap is presented once and its `xwl_window_buffer` is marked `discard` so compositor release disposes it instead of adding it to `window_buffers_available`.
 
 ## Packaging notes
 

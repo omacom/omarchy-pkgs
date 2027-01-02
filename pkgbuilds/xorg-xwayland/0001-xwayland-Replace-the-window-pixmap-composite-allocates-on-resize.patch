@@ -25,45 +25,85 @@ Mark the window pixmap for reallocation when composite replaces it with
 one of a different size, and reallocate it with the window feedback
 before it is first committed, so it never joins the window buffers.
 
+Clear window_pixmap_needs_realloc only once xwl_window_realloc_pixmap()
+actually replaces the pixmap (or when swapping in an existing scanout
+window buffer or client pixmap). If reallocation fails, present the
+resize pixmap once and mark its xwl_window_buffer for disposal on
+compositor release so it never enters the reusable buffer pool.
+
 Signed-off-by: DjDeveloperr <hey@djdev.me>
 ---
- hw/xwayland/xwayland-dmabuf.c         | 1 +
- hw/xwayland/xwayland-window-buffers.c | 8 ++++++++
- hw/xwayland/xwayland-window.c         | 7 +++++++
- hw/xwayland/xwayland-window.h         | 3 +++
- 4 files changed, 19 insertions(+)
-
-diff --git a/hw/xwayland/xwayland-dmabuf.c b/hw/xwayland/xwayland-dmabuf.c
-index 1676a82..3fa2903 100644
---- a/hw/xwayland/xwayland-dmabuf.c
-+++ b/hw/xwayland/xwayland-dmabuf.c
-@@ -754,6 +754,7 @@ xwl_window_dmabuf_feedback_done(void *data,
-      */
-     xwl_window_buffers_dispose(xwl_window, FALSE);
-     xwl_window_realloc_pixmap(xwl_window);
-+    xwl_window->window_pixmap_needs_realloc = FALSE;
- }
- 
- static void
 diff --git a/hw/xwayland/xwayland-window-buffers.c b/hw/xwayland/xwayland-window-buffers.c
-index 246bf07..a29b30a 100644
+index 246bf07..c430657 100644
 --- a/hw/xwayland/xwayland-window-buffers.c
 +++ b/hw/xwayland/xwayland-window-buffers.c
-@@ -421,6 +421,14 @@ xwl_window_swap_pixmap(struct xwl_window *xwl_window, Bool handle_sync)
+@@ -52,6 +52,7 @@ struct xwl_window_buffer {
+     RegionPtr damage_region;
+     int refcnt;
+     uint32_t time;
++    Bool discard;
+     struct xorg_list link_buffer;
+ };
+ 
+@@ -208,6 +209,11 @@ xwl_window_buffer_release_callback(void *data)
+     if (xwl_window_buffer_maybe_dispose(xwl_window_buffer))
+         return;
+ 
++    if (xwl_window_buffer->discard) {
++        xwl_window_buffer_dispose(xwl_window_buffer);
++        return;
++    }
++
+     /* We append the buffers to the end of the list, as we pick the last
+      * entry again when looking for new available buffers, that means the
+      * least used buffers will remain at the beginning of the list so that
+@@ -363,6 +369,7 @@ xwl_window_realloc_pixmap(struct xwl_window *xwl_window)
+                      window_pixmap->drawable.width,
+                      window_pixmap->drawable.height);
+     xwl_window_set_pixmap(xwl_window->surface_window, new_window_pixmap);
++    xwl_window->window_pixmap_needs_realloc = FALSE;
+     screen->DestroyPixmap(window_pixmap);
+ }
+ 
+@@ -418,9 +425,21 @@ xwl_window_swap_pixmap(struct xwl_window *xwl_window, Bool handle_sync)
+     WindowPtr surface_window = xwl_window->surface_window;
+     struct xwl_window_buffer *xwl_window_buffer;
+     PixmapPtr window_pixmap;
++    Bool discard_window_buffer = FALSE;
  
      window_pixmap = (*xwl_screen->screen->GetWindowPixmap) (surface_window);
  
 +    if (xwl_window->window_pixmap_needs_realloc) {
-+        xwl_window->window_pixmap_needs_realloc = FALSE;
-+        if (!xwl_is_client_pixmap(window_pixmap)) {
++        if (xwl_is_client_pixmap(window_pixmap)) {
++            xwl_window->window_pixmap_needs_realloc = FALSE;
++        } else {
 +            xwl_window_realloc_pixmap(xwl_window);
 +            window_pixmap = (*xwl_screen->screen->GetWindowPixmap) (surface_window);
++            if (xwl_window->window_pixmap_needs_realloc)
++                discard_window_buffer = TRUE;
 +        }
 +    }
 +
      xwl_window_buffer_add_damage_region(xwl_window);
  
      xwl_window_buffer = xwl_window_buffer_get_available(xwl_window);
+@@ -445,6 +464,8 @@ xwl_window_swap_pixmap(struct xwl_window *xwl_window, Bool handle_sync)
+         RegionEmpty(xwl_window_buffer->damage_region);
+         xorg_list_del(&xwl_window_buffer->link_buffer);
+         xwl_window_set_pixmap(surface_window, xwl_window_buffer->pixmap);
++        if (discard_window_buffer)
++            xwl_window->window_pixmap_needs_realloc = FALSE;
+ 
+         /* Can't re-use client pixmap as a window buffer */
+         if (xwl_is_client_pixmap(window_pixmap)) {
+@@ -470,6 +491,7 @@ xwl_window_swap_pixmap(struct xwl_window *xwl_window, Bool handle_sync)
+     }
+ 
+     xwl_window_buffer->pixmap = window_pixmap;
++    xwl_window_buffer->discard = discard_window_buffer;
+ 
+     /* Hold a reference on the buffer until it's released by the compositor */
+     xwl_window_buffer->refcnt++;
 diff --git a/hw/xwayland/xwayland-window.c b/hw/xwayland/xwayland-window.c
 index c3cc56c..df82c9a 100644
 --- a/hw/xwayland/xwayland-window.c
