@@ -235,7 +235,7 @@ fails. The failing recipe stays unchanged and the run still reports failure.
 
 ## Tracked upstream watches
 
-Across `pkgbuilds/`, **219** active packages track upstream directly (**207** via
+Across `pkgbuilds/`, **220** active packages track upstream directly (**208** via
 `upstream.watch` and **12** via `.omarchy/upstream.sh`), plus **7** held
 (`"sync": false`) packages below. Each package's `.omarchy/package.json` is the source of
 truth for the full inventory; the tables below record the **50** active `upstream.watch`
