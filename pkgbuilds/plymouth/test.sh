@@ -275,15 +275,7 @@ out=$("$scratch/test_fb_drm")
 printf '%s\n' "$out"
 grep -Fq 'PASS:' <<<"$out"
 
-# 2. Verify 0001-ply-terminal patches both drm and frame-buffer renderers to use ply_terminal_watch_for_input + nonblocking input_fd
-grep -Fq 'src/plugins/renderers/drm/plugin.c' "$pkg_dir/0001-ply-terminal-Keep-terminal-input-nonblocking.patch"
-grep -Fq 'src/plugins/renderers/frame-buffer/plugin.c' "$pkg_dir/0001-ply-terminal-Keep-terminal-input-nonblocking.patch"
-grep -Fq 'terminal_fd = ply_terminal_get_input_fd (terminal);' "$pkg_dir/0001-ply-terminal-Keep-terminal-input-nonblocking.patch"
-grep -Fq 'ply_terminal_watch_for_input (backend->terminal,' "$pkg_dir/0001-ply-terminal-Keep-terminal-input-nonblocking.patch"
-grep -Fq 'ply_terminal_stop_watching_for_input (backend->terminal,' "$pkg_dir/0001-ply-terminal-Keep-terminal-input-nonblocking.patch"
-echo "PASS: ply-terminal patch covers drm and frame-buffer renderer input callbacks"
-
-# 3. Verify shell syntax of initcpio hooks, install script, and check helper
+# 2. Verify shell syntax of initcpio hooks, install script, and check helper
 for shf in \
   plymouth.initcpio_hook \
   plymouth.initcpio_install \

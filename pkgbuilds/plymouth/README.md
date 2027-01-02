@@ -12,10 +12,13 @@
    - Opens a separate `O_RDONLY | O_NONBLOCK | O_CLOEXEC` file description for terminal keyboard input while keeping the write descriptor blocking, uses `ply_terminal_get_input_fd()` for input reads in `ply-keyboard` and both the `drm` and `frame-buffer` renderers, and routes the renderer terminal callbacks through `ply_terminal_watch_for_input()` / `ply_terminal_stop_watching_for_input()` so terminal input survives hangup and delayed reopen without leaving a dangling `ply_fd_watch_t` pointer on `close_input_source()`. Tested by `test-terminal-input.c` and `test-renderer-terminal-input.c`.
 4. `0001-Fix-splash-keyboard-lifetime.patch` (with `provides=('plymouth-script-keyboard-lifetime=1')`):
    - Notifies consumers before freeing renderer keyboards, updates the script plugin and `script-lib-plymouth` on keyboard attach/replace/detach, guards `GetCapslockState()` when no keyboard is attached, and preserves keyboard selection across splash hide/show instead of accessing freed memory during renderer removal (`simpledrm` -> `apple-drm`). Tested by `check-keyboard-lifetime.sh`, `test-keyboard-lifetime.c`, and `test-script-keyboard.c`.
+5. `0002-ply-input-device-Buffer-input-during-renderer-handover.patch`:
+   - Tracks active watchers on `ply_input_device_t` and buffers unwatched UTF-8 evdev keystrokes (bounded to 4096 bytes and wiped on clear/free) while `ply-device-manager` has keyboards activated, flushing them in strict FIFO order once the replacement renderer attaches (`simpledrm` -> `apple-drm`) and clearing/disabling buffering immediately on `ply_device_manager_deactivate_keyboards()`.
+   - Also classifies Device Tree `simple-framebuffer` DRM devices as `PLY_RENDERER_TYPE_SIMPLEDRM` in `create_devices_for_udev_device()` (without changing `verify_drm_device()` policy) so `free_simpledrm_renderer()` cleanly replaces DT `simpledrm` even when native DRM `add` arrives before `simpledrm` `remove`. Tested by `test-input-handover.c` and `test-fb-drm-device.c`.
 
 ## Non-Apple aarch64 impact
 
-- All three fixes are hardware-agnostic Plymouth handover and input-reliability fixes (fbdev/drm handover race, nonblocking TTY reads across keyboard and DRM/fbdev renderers, and splash keyboard UAF fix) beneficial on all `aarch64` systems.
+- All four fixes are hardware-agnostic Plymouth handover and input-reliability fixes (fbdev/drm handover race, nonblocking TTY reads across keyboard and DRM/fbdev renderers, splash keyboard UAF fix, and evdev input preservation across renderer replacement) beneficial on all `aarch64` systems.
 - Installed file layout, `backup=()`, `depends=()`, `optdepends=()`, and `plymouth.install` match Arch Linux ARM `extra/plymouth`.
 
 ## Retirement

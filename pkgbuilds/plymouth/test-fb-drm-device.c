@@ -13,6 +13,8 @@
 
 #define udev_device_get_sysattr_value mock_udev_device_get_sysattr_value
 #define udev_device_get_parent mock_udev_device_get_parent
+#define udev_device_get_driver mock_udev_device_get_driver
+#define udev_device_get_syspath mock_udev_device_get_syspath
 #define udev_device_get_property_value mock_udev_device_get_property_value
 #define udev_device_new_from_syspath mock_udev_device_new_from_syspath
 #define udev_device_get_devnode mock_udev_device_get_devnode
@@ -30,6 +32,8 @@
 static const char *mock_fb_name;
 static const char *mock_drm_syspath;
 static const char *mock_drm_devnode;
+static const char *mock_dev_syspath;
+static const char *mock_parent_driver;
 static int mock_udev_scans;
 
 static struct udev_device *mock_parent_dev = (struct udev_device *) (uintptr_t) 0x1111;
@@ -51,6 +55,20 @@ mock_udev_device_get_parent (struct udev_device *dev)
 {
         (void) dev;
         return mock_parent_dev;
+}
+
+static const char *
+mock_udev_device_get_driver (struct udev_device *dev)
+{
+        assert (dev == mock_parent_dev);
+        return mock_parent_driver;
+}
+
+static const char *
+mock_udev_device_get_syspath (struct udev_device *dev)
+{
+        (void) dev;
+        return mock_dev_syspath;
 }
 
 static const char *
@@ -190,6 +208,23 @@ int main (void)
         assert (fb_device_has_drm_device (&manager, fb_dev) == false);
         mock_fb_name = NULL;
         assert (fb_device_has_drm_device (&manager, fb_dev) == false);
+
+        /* 5. udev_device_is_simpledrm recognizes both x86 simple-framebuffer.0
+         * and Device Tree simple-framebuffer parents (e.g. Apple Silicon) while
+         * leaving native apple-drm as PLY_RENDERER_TYPE_DRM and preserving
+         * verify_drm_device() policy for DT simpledrm. */
+        mock_dev_syspath = "/sys/devices/platform/simple-framebuffer.0/drm/card0";
+        mock_parent_driver = "simple-framebuffer";
+        assert (udev_device_is_simpledrm (fb_dev) == true);
+
+        mock_dev_syspath = "/sys/devices/platform/chosen/chosen:framebuffer/drm/card0";
+        mock_parent_driver = "simple-framebuffer";
+        assert (udev_device_is_simpledrm (fb_dev) == true);
+        assert (verify_drm_device (&manager, fb_dev) == true);
+
+        mock_dev_syspath = "/sys/devices/platform/soc/soc:display-subsystem/drm/card1";
+        mock_parent_driver = "apple-drm";
+        assert (udev_device_is_simpledrm (fb_dev) == false);
 
         ply_hashtable_free (manager.renderers);
         puts ("PASS: fb_device_has_drm_device matches *drmfb without udev race and falls back for truncated names");
